@@ -1761,7 +1761,12 @@ const openClawGatewayLastGoodConfigHasServerModels = (modelIds: string[]): boole
 
     const lastGoodPath = path.join(path.dirname(manager.getConfigPath()), 'openclaw.json.last-good');
     const lastGoodStat = fs.statSync(lastGoodPath);
-    if (lastGoodStat.mtimeMs < spawnedAt - 1_000) return false;
+    if (lastGoodStat.mtimeMs < spawnedAt - 1_000) {
+      console.debug(
+        `[OpenClawLastGood] stale last-good (mtime=${lastGoodStat.mtimeMs} spawned=${spawnedAt} age=${Math.round((spawnedAt - lastGoodStat.mtimeMs) / 1000)}s) for ${normalizedModelRefs.join(',')}`,
+      );
+      return false;
+    }
 
     const parsed = JSON.parse(fs.readFileSync(lastGoodPath, 'utf8')) as {
       models?: {
@@ -1786,7 +1791,13 @@ const openClawGatewayLastGoodConfigHasServerModels = (modelIds: string[]): boole
         loadedModelRefs.add(modelRef.trim());
       }
     }
-    return normalizedModelRefs.every(modelRef => loadedModelRefs.has(modelRef));
+    const missingRefs = normalizedModelRefs.filter(modelRef => !loadedModelRefs.has(modelRef));
+    if (missingRefs.length > 0) {
+      console.debug(
+        `[OpenClawLastGood] last-good loaded ${loadedModelRefs.size} refs but missing ${missingRefs.join(',')} (providerIds in last-good: ${(parsed.models?.providers?.[OpenClawProviderId.LobsteraiServer]?.models ?? []).length})`,
+      );
+    }
+    return missingRefs.length === 0;
   } catch (error) {
     console.debug('[Auth:getModels] failed to verify the gateway last-good config:', error);
     return false;
