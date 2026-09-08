@@ -19,7 +19,7 @@ function isTrustedRendererMediaUrl(requestUrl: string, isDev: boolean, startUrl?
       }
     }
 
-    return isLocalhost(url.hostname) && url.port === '5175';
+    return isLocalhost(url.hostname) && url.port === '5180';
   } catch {
     return false;
   }

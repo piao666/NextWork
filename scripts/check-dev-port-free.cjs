@@ -5,7 +5,7 @@
  */
 const net = require('net');
 
-const port = Number(process.env.VITE_DEV_PORT || 5175, 10);
+const port = Number(process.env.VITE_DEV_PORT || process.env.LOBSTERAI_DEV_PORT || 5180, 10);
 
 const server = net.createServer();
 server.once('error', (err) => {

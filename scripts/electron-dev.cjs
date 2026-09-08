@@ -6,7 +6,7 @@ const http = require('http');
 const os = require('os');
 const path = require('path');
 
-const DEFAULT_DEV_PORT = 5175;
+const DEFAULT_DEV_PORT = 5180;
 const START_TIMEOUT_MS = 120000;
 const POLL_INTERVAL_MS = 500;
 const rootDir = path.resolve(__dirname, '..');
