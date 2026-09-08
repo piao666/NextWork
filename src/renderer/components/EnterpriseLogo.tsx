@@ -88,9 +88,11 @@ export function useEnterpriseLogo(): { logoUrl: string | null; systemName: strin
         if (!cancelled && res.success) {
           // 双图各自独立设置；取到哪个设哪个，未上传深色时 dark 为 null（UI 侧回退浅色/本地兜底）
           if (res.lightIconUrl || res.darkIconUrl) {
-            setLightLogoUrl(res.lightIconUrl ?? null);
-            setDarkLogoUrl(res.darkIconUrl ?? null);
-            console.log('[EnterpriseLogo] 双图更新 → light:', !!res.lightIconUrl, 'dark:', !!res.darkIconUrl);
+            const light = resolveServerLogo(res.lightIconUrl);
+            const dark = resolveServerLogo(res.darkIconUrl);
+            console.log('[EnterpriseLogo] 双图更新 → light:', mask(res.lightIconUrl, 120), '→', mask(light, 120), '| dark:', mask(res.darkIconUrl, 120), '→', mask(dark, 120));
+            setLightLogoUrl(light);
+            setDarkLogoUrl(dark);
           } else {
             console.log('[EnterpriseLogo] response 双图均为空 → 未清空旧 logoUrl（疑似 bug：残留上一个账号的图）');
           }
@@ -132,6 +134,20 @@ export function useEnterpriseLogo(): { logoUrl: string | null; systemName: strin
 }
 
 const maskUrl = (s: string | null | undefined, n = 120) => (s ? s.slice(0, n) : String(s));
+
+/**
+ * 服务端兜底图替换：网页端上传的兜底 logo 存在脏数据（图片损坏/内容错误），
+ * 后端会返回形如 *-light.png / *-dark.png 的占位 URL；线上生产同样可能出现。
+ * 为避免脏图展示，命中这两个后缀（url 非空且长度 > 1）时直接替换成本地
+ * 对应主题图标：light.png → secondaryhomeicon-white.png，dark.png → secondaryhomeicon-black.png；
+ * 其余正常 URL 原样返回。
+ */
+const resolveServerLogo = (url: string | null | undefined): string | null => {
+  if (!url || url.length <= 1) return null;
+  if (url.endsWith('light.png')) return `${import.meta.env.BASE_URL}secondaryhomeicon-white.png`;
+  if (url.endsWith('dark.png')) return `${import.meta.env.BASE_URL}secondaryhomeicon-black.png`;
+  return url;
+};
 
 /** 跟随 <html> 上的 dark/light class（主题系统切换时触发重渲染） */
 export function useIsDark(): boolean {
