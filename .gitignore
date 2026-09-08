@@ -1,6 +1,8 @@
-# OpenClaw upstream source is ENGINE-sync managed (node_modules ~3.1G, source ~529MB).
-# Colleagues edit it locally via the engine workspace, not via this repo's git.
-openclaw/
+# OpenClaw upstream source is ENGINE-sync managed. NOTE: kept tracked so
+# colleagues can edit engine source in this share; node_modules inside openclaw/
+# is excluded by openclaw's own .gitignore. Do NOT rm --cached this again —
+# a shared branch that drops openclaw/ breaks everyone cloning it.
+# openclaw/
 
 build/*
 !build/entitlements.mac.plist
