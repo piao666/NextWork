@@ -3908,14 +3908,13 @@ export class OpenClawConfigSync {
   ): { entries: Record<string, Record<string, unknown>> } {
     const agents = agentsOverride ?? this.getAgents?.() ?? [];
     const mainAgent = agents.find(agent => agent.id === AgentId.Main);
-// v2026.8.x schema rejects agents.*.cwd; older runtimes accept it.
+    // v2026.8.x schema rejects agents.*.cwd; older runtimes accept it.
     const omitCwd = this.usesOpenClaw831ConfigSchema();
     const workspace = stateDir ? getMainAgentWorkspacePath(stateDir) : undefined;
 
     const list: Array<Record<string, unknown>> = [
       mainAgent
         ? buildAgentEntry(mainAgent, defaultPrimaryModel, { availableProviders, omitCwd, workspace })
-        : {
         : {
             id: AgentId.Main,
             ...(workspace ? { workspace } : {}),
