@@ -143,6 +143,7 @@ import {
   getAutoPreviewOpenTarget,
   selectAutoPreviewArtifact,
 } from '../artifacts/autoPreviewPolicy';
+import { localizeArtifactErrorText } from '../artifacts/renderers/errorText';
 import ComposeIcon from '../icons/ComposeIcon';
 import FileTypeIcon from '../icons/fileTypes/FileTypeIcon';
 import SidebarToggleIcon from '../icons/SidebarToggleIcon';
@@ -2918,7 +2919,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
         clearBrowserHtmlPreviewState(sessionId);
       }
       window.dispatchEvent(new CustomEvent('app:showToast', {
-        detail: error instanceof Error ? error.message : i18nService.t('artifactSourceLoadFailed'),
+        detail: localizeArtifactErrorText(error instanceof Error ? error.message : null) || i18nService.t('artifactSourceLoadFailed'),
       }));
       reportArtifactPreviewAction({
         actionType: 'browser_preview_session_create',

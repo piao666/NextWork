@@ -1,7 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 
-import type { Artifact } from '@/types/artifact';
 import { i18nService } from '@/services/i18n';
+import type { Artifact } from '@/types/artifact';
+
+import { localizeArtifactErrorText } from './errorText';
+
+const t = (key: string) => i18nService.t(key);
 
 interface HtmlRendererProps {
   artifact: Artifact;
@@ -52,7 +56,7 @@ const FileBasedHtmlRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) =
           setUseInlineFallback(true);
           setError(null);
         } else {
-          setError(result.error || 'Failed to create preview session');
+          setError(localizeArtifactErrorText(result.error) || t('artifactSourceLoadFailed'));
         }
       } catch (e) {
         if (cancelled) return;
@@ -60,7 +64,7 @@ const FileBasedHtmlRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) =
           setUseInlineFallback(true);
           setError(null);
         } else {
-          setError(e instanceof Error ? e.message : 'Failed to create preview session');
+          setError(localizeArtifactErrorText(e instanceof Error ? e.message : null) || t('artifactSourceLoadFailed'));
         }
       }
     };
@@ -110,7 +114,7 @@ const FileBasedHtmlRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) =
   if (!previewUrl) {
     return (
       <div className="flex items-center justify-center h-full text-muted text-sm">
-        Loading...
+        {t('artifactSourceLoading')}
       </div>
     );
   }
@@ -133,7 +137,7 @@ const InlineHtmlRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) => {
   if (!html) {
     return (
       <div className="flex items-center justify-center h-full text-muted text-sm">
-        Loading...
+        {t('artifactSourceLoading')}
       </div>
     );
   }

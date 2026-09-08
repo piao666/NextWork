@@ -2,6 +2,10 @@ import type { ShellOpenFailureReason as ShellOpenFailureReasonType } from '../..
 import { ShellOpenFailureReason } from '../../shared/shell/constants';
 import { i18nService } from '../services/i18n';
 
+/** Common Node.js fs failure texts that slip past `reason` mapping (e.g. OpenFailed/Unknown branches). */
+const FS_ERROR_TEXT_RE = /ENOENT|no such file or directory/i;
+const FS_PERMISSION_TEXT_RE = /EACCES|EPERM|permission denied/i;
+
 export interface ShellActionResult {
   success: boolean;
   error?: string;
@@ -24,8 +28,15 @@ export const getShellFailureMessage = (
     case ShellOpenFailureReason.OpenFailed:
     case ShellOpenFailureReason.Unknown:
     default:
-      return result?.error || i18nService.t(fallbackKey);
+      break;
   }
+  const raw = result?.error;
+  if (raw) {
+    if (FS_ERROR_TEXT_RE.test(raw)) return i18nService.t('localFileNotFound');
+    if (FS_PERMISSION_TEXT_RE.test(raw)) return i18nService.t('localFilePermissionDenied');
+    return raw;
+  }
+  return i18nService.t(fallbackKey);
 };
 
 export const showShellFailureToast = (

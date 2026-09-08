@@ -53,7 +53,6 @@ import {
   ShareDeploymentStatus,
 } from '@shared/shareDeployment/constants';
 import { findShareDeploymentPersistencePathConflict } from '@shared/shareDeployment/persistencePaths';
-import { ENABLE_ARTIFACT_SHARE } from '../../../shared/featureFlags';
 import {
   type SiteDeploymentQuota,
   SiteErrorCode,
@@ -104,6 +103,7 @@ import {
 } from '@/types/artifact';
 import { openLocalPathWithToast, revealLocalPathWithToast } from '@/utils/localFileActions';
 
+import { ENABLE_ARTIFACT_SHARE } from '../../../shared/featureFlags';
 import CopyIcon from '../icons/CopyIcon';
 import ServiceDeploymentIcon from '../icons/ServiceDeploymentIcon';
 import {
@@ -201,6 +201,7 @@ import {
   usePublishingTrialStatus,
 } from './PublishingTrialStatus';
 import CodeRenderer from './renderers/CodeRenderer';
+import { localizeArtifactErrorText } from './renderers/errorText';
 import {
   OfficePreviewActionsContext,
   type OfficePreviewZoomControlsConfig,
@@ -1784,7 +1785,7 @@ const localServiceDeploymentRequestRef = useRef(localServiceDeploymentRequest);
           if (!result?.success) {
             reportSelectedArtifactAction('copy_content', { result: 'failed' });
             window.dispatchEvent(
-              new CustomEvent('app:showToast', { detail: result?.error || t('copyFailed') }),
+              new CustomEvent('app:showToast', { detail: localizeArtifactErrorText(result?.error) || t('copyFailed') }),
             );
             return;
           }
@@ -1806,7 +1807,7 @@ const localServiceDeploymentRequestRef = useRef(localServiceDeploymentRequest);
             }
           } else {
             reportSelectedArtifactAction('copy_content', { result: 'failed' });
-            window.dispatchEvent(new CustomEvent('app:showToast', { detail: result?.error || t('copyFailed') }));
+            window.dispatchEvent(new CustomEvent('app:showToast', { detail: localizeArtifactErrorText(result?.error) || t('copyFailed') }));
             return;
           }
         } else {

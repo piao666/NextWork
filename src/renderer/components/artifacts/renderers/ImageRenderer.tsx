@@ -1,10 +1,13 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 
+import { i18nService } from '@/services/i18n';
 import type { Artifact } from '@/types/artifact';
 
 interface ImageRendererProps {
   artifact: Artifact;
 }
+
+const t = (key: string) => i18nService.t(key);
 
 const ImageRenderer: React.FC<ImageRendererProps> = ({ artifact }) => {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -30,7 +33,7 @@ const ImageRenderer: React.FC<ImageRendererProps> = ({ artifact }) => {
   if (!artifact.content) {
     return (
       <div className="flex items-center justify-center h-full text-muted text-sm">
-        Loading image...
+        {t('artifactImageLoading')}
       </div>
     );
   }
@@ -38,7 +41,7 @@ const ImageRenderer: React.FC<ImageRendererProps> = ({ artifact }) => {
   if (error) {
     return (
       <div className="flex items-center justify-center h-full text-muted text-sm">
-        Failed to load image
+        {t('artifactImageLoadFailed')}
       </div>
     );
   }

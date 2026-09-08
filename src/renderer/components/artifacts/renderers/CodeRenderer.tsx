@@ -13,6 +13,8 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { i18nService } from '@/services/i18n';
 import type { Artifact } from '@/types/artifact';
 
+import { localizeArtifactErrorText } from './errorText';
+
 const MAX_SOURCE_DISPLAY_CHARS = 2_000_000;
 
 const t = (key: string) => i18nService.t(key);
@@ -178,11 +180,11 @@ const CodeRenderer: React.FC<CodeRendererProps> = ({ artifact }) => {
           setFileReadBytes(result.readBytes);
           return;
         }
-        setLoadError(result.error || t('artifactSourceLoadFailed'));
+        setLoadError(localizeArtifactErrorText(result.error) || t('artifactSourceLoadFailed'));
       })
       .catch(error => {
         if (!cancelled) {
-          setLoadError(error instanceof Error ? error.message : t('artifactSourceLoadFailed'));
+          setLoadError(localizeArtifactErrorText(error instanceof Error ? error.message : null) || t('artifactSourceLoadFailed'));
         }
       })
       .finally(() => {

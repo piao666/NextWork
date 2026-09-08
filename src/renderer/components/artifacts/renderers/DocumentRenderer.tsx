@@ -6,6 +6,7 @@ import { openLocalPathWithToast } from '@/utils/localFileActions';
 
 import { fixPptxData } from '../share/pptxFix';
 import { getDocxExpectedPageCount, repaginateDocx, waitForDocxLayout } from './docxPagination';
+import { localizeArtifactErrorText } from './errorText';
 import {
   type OfficePreviewZoomControlsConfig,
   useRegisterOfficePreviewZoomControls,
@@ -61,7 +62,7 @@ function useFileContent(artifact: Artifact): { data: ArrayBuffer | null; loading
           const buf = dataUrlToArrayBuffer(artifact.content);
           if (!cancelled) { setData(buf); setLoading(false); }
         } catch (e) {
-          if (!cancelled) { setError(e instanceof Error ? e.message : String(e)); setLoading(false); }
+          if (!cancelled) { setError(localizeArtifactErrorText(e instanceof Error ? e.message : String(e))); setLoading(false); }
         }
         return;
       }
@@ -75,16 +76,16 @@ function useFileContent(artifact: Artifact): { data: ArrayBuffer | null; loading
             const buf = dataUrlToArrayBuffer(result.dataUrl);
             setData(buf);
           } else {
-            setError(result?.error || 'Failed to read file');
+            setError(localizeArtifactErrorText(result?.error) || '读取文件失败');
           }
         } catch (e) {
-          if (!cancelled) setError(e instanceof Error ? e.message : String(e));
+          if (!cancelled) setError(localizeArtifactErrorText(e instanceof Error ? e.message : String(e)));
         }
         setLoading(false);
         return;
       }
 
-      setError('No content available');
+      setError(t('artifactNoPreview'));
       setLoading(false);
     };
 
@@ -159,7 +160,7 @@ const DocxSubRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) => {
           setRendered(true);
         }
       } catch (e) {
-        if (!cancelled) setError(e instanceof Error ? e.message : String(e));
+        if (!cancelled) setError(localizeArtifactErrorText(e instanceof Error ? e.message : String(e)));
       }
     };
 
@@ -386,7 +387,7 @@ const PdfCanvasSubRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) =>
         setPdfDoc(pdf);
         setPageCount(pdf.numPages);
       } catch (e) {
-        if (!cancelled) setError(e instanceof Error ? e.message : String(e));
+        if (!cancelled) setError(localizeArtifactErrorText(e instanceof Error ? e.message : String(e)));
       }
     };
 
@@ -692,7 +693,7 @@ const LegacyPptxSubRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) =
           setError('render_failed');
         }
       } catch (e) {
-        if (!cancelled) setError(e instanceof Error ? e.message : String(e));
+        if (!cancelled) setError(localizeArtifactErrorText(e instanceof Error ? e.message : String(e)));
       }
     };
 
