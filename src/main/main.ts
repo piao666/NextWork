@@ -1699,9 +1699,18 @@ const openClawAgentAllowlistsHaveServerModels = (modelIds: string[]): boolean =>
     const configPath = getOpenClawEngineManager().getConfigPath();
     const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8')) as {
       agents?: {
+        defaults?: { models?: Record<string, unknown> };
         list?: Array<{ id?: string; models?: Record<string, unknown> }>;
       };
     };
+    // F1(引擎重启修复)：同步侧把模型 allowlist 写在 `agents.defaults.models`（openclawConfigSync
+    // 从不写 `agents.list[].models`），因此只判 list 会结构性缺判后续的 `main` agent。先认 defaults。
+    const defaultsModels = parsed.agents?.defaults?.models;
+    if (defaultsModels && typeof defaultsModels === 'object' && !Array.isArray(defaultsModels)) {
+      if (normalizedModelRefs.every(modelRef => Object.prototype.hasOwnProperty.call(defaultsModels, modelRef))) {
+        return true;
+      }
+    }
     const agents = parsed.agents?.list;
     if (!Array.isArray(agents) || agents.length === 0) return false;
 
@@ -8180,6 +8189,27 @@ const serverBaseUrl = getAppBackendBaseUrl();
           !== JSON.stringify(lastSyncedServerModelSnapshot.serverModelIds);
       const agentAllowlistsMissingServerModels = !openClawAgentAllowlistsHaveServerModels(serverModelIds);
       const gatewayConfigIsStale = openClawGatewayStartedBeforeConfigWrite();
+      // F5(冷启动死循环修复)：快照在首家getModels播种后不会再更新。当 openclaw.json 本身已含
+      // 这批模型（missingFromConfig=false）、allowlist 也齐全、网关又不是在配置写入前启动的——
+      // 当前加载的网关就是权威，快照与线上模型的任何差异只可能是平台侧一次不完整 fetch，直接
+      // 重播快照锚定，别再硬重启一趟。
+      // 线上日志（8.1 冷启动）标志性场景：gateway 每次 cold boot 完都立刻被
+      // `server-models-agent-allowlists-restored` kill 再起（两轮各 ~60s），根因是
+      // `openClawAgentAllowlistsHaveServerModels` 此前只认 `agents.list`、同步却写在
+      // `agents.defaults.models`，allowlist 永不 satisfiable → 每轮都判"变了"。
+      if (
+        !lastSyncedServerModelSnapshot
+        || (
+          !serverModelsMissingFromConfig
+          && !agentAllowlistsMissingServerModels
+          && !gatewayConfigIsStale
+        )
+      ) {
+        lastSyncedServerModelSnapshot = {
+          serverModelIds: [...serverModelIds].sort(),
+          appliedAt: Date.now(),
+        };
+      }
       // Diagnostic: surface exactly WHICH gate decided to restart the gateway on
       // every getModels round, so the sporadic "engine reload" can be pinned to a
       // root cause instead of guessed. Read-only — never alters the decision.
