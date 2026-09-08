@@ -2129,7 +2129,7 @@ const isDev = process.env.NODE_ENV === 'development';
 const isLinux = process.platform === 'linux';
 const isMac = process.platform === 'darwin';
 const isWindows = process.platform === 'win32';
-const DEV_SERVER_URL = process.env.ELECTRON_START_URL || 'http://localhost:5175';
+const DEV_SERVER_URL = process.env.ELECTRON_START_URL || 'http://localhost:5180';
 const shouldOpenDevTools =
   isDev && process.env.ELECTRON_OPEN_DEVTOOLS !== '0';
 const enableVerboseLogging =
@@ -5491,6 +5491,22 @@ if (!gotTheLock) {
   });
 
   // Window control IPC handlers
+
+  // renderer 渲染出对话主界面首帧后通知 main 显示窗口。首次 show 推迟到这个信号：
+  // ready-to-show 触发时 #root 还是空背景，立即 show 会闪现"空框架 + 左上角启动条"。
+  // 收到后消费 pendingShowOnFirstFrame 排队（focusMainWindow 实施显示），打开瞬间
+  // 即是对话界面数据。开机自启场景 ready-to-show 不设 pending，此处仅标记已渲染
+  //（供二次实例焦点逻辑使用），不给桌面弹窗。
+  ipcMain.on('window:renderer-first-paint', (event) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (event.sender !== mainWindow.webContents) return;
+    hasRenderedFirstFrame = true;
+    if (pendingShowOnFirstFrame) {
+      pendingShowOnFirstFrame = false;
+      focusMainWindow('renderer-first-paint');
+    }
+  });
+
   ipcMain.on('window-minimize', () => {
     mainWindow?.minimize();
   });
@@ -14391,7 +14407,7 @@ if (sessionAgentId !== 'main') {
         return;
       }
 
-      const devPort = process.env.ELECTRON_START_URL?.match(/:(\d+)/)?.[1] || '5175';
+      const devPort = process.env.ELECTRON_START_URL?.match(/:(\d+)/)?.[1] || '5180';
       const cspDirectives = [
         "default-src 'self'",
         isDev
@@ -14629,7 +14645,11 @@ if (sessionAgentId !== 'main') {
       developmentLoadRecovery?.handleDidFinishLoad();
       clearLoadWatchdog();
       loadRecoveryAttempts = 0;
-      markFirstFrameRendered('did-finish-load');
+      // NOTE: 不在此 markFirstFrameRendered。ready-to-show 之后（或之前）到达的
+      // did-finish-load 若 mark 会抢在 renderer 提交对话主界面之前消费
+      // pendingShowOnFirstFrame，导致窗口过早显示（空框架）。首次显示仅由
+      // renderer 的 window:renderer-first-paint IPC 触发；这里保持
+      // hasRenderedFirstFrame=false，第二次实例/任务栏点击等提前唤起会排队等待。
       if (
         shouldOpenDevTools
         && !hasOpenedDevelopmentTools
@@ -14745,14 +14765,16 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
 
     windowStatePersist.bindWindowEvents(initialWindowBounds, shouldRestoreMaximized);
 
-    // 等待内容加载完成后再显示窗口
+    // 首次显示改由 renderer 主导：ready-to-show 触发时 #root 尚未挂载 React（只是
+    // 空背景首帧），此时 show 会闪现"空框架 + 左上角启动条"。renderer 渲染出对话
+    // 主界面后发 window:renderer-first-paint IPC，由 markFirstFrameRendered 消费
+    // 下方 pendingShowOnFirstFrame 排队再显示，打开瞬间即是对话界面数据。
+    // 开机自启仍不弹窗，仅托盘。
     mainWindow.once('ready-to-show', () => {
       clearTimeout(showFallbackTimer);
-      // 开机自启时不显示窗口，仅显示托盘图标
       if (!isAutoLaunched()) {
-        mainWindow?.show();
+        pendingShowOnFirstFrame = true;
       }
-      markFirstFrameRendered('ready-to-show');
       // Initialize main-process i18n from stored language before creating UI elements.
       const initLang = getStore().get<{ language?: string }>('app_config')?.language;
       setLanguage(initLang === 'en' ? 'en' : 'zh');

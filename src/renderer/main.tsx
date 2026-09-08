@@ -31,6 +31,19 @@ try {
       <App />
     </Provider>
   );
+  // 对话主界面已完成首帧提交，通知 main 显示窗口（main 在 ready-to-show 时推迟了
+  // 首次 show，等这里渲染出真实素面后才展示，避免"空框架 + 启动条"闪现）。rAF 为
+  // 主路径（等一帧让已提交的 DOM 真正绘制）；show:false 窗口在后台可能节流 rAF，
+  // setTimeout 兜底保证信号一定送达，且至多提前一个宏任务，无可见差异。
+  // 窗口在首次 show 之前已关闭等极端场景下该信号被 main 侧安全忽略。
+  const notifyMainFirstPaint = (): void => {
+    const electronApi = (window as { electron?: { ipcRenderer?: { send: (channel: string) => void } } }).electron;
+    if (electronApi?.ipcRenderer) {
+      electronApi.ipcRenderer.send('window:renderer-first-paint');
+    }
+  };
+  requestAnimationFrame(notifyMainFirstPaint);
+  window.setTimeout(notifyMainFirstPaint, 50);
 } catch (error) {
   console.error('Failed to render the app:', error);
 }

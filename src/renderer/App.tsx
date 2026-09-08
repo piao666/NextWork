@@ -24,7 +24,6 @@ import { CoworkShortcutDirection, CoworkUiEvent } from './components/cowork/cons
 import CoworkPermissionModal from './components/cowork/CoworkPermissionModal';
 import CoworkQuestionWizard from './components/cowork/CoworkQuestionWizard';
 import EngineFailureOverlay from './components/cowork/EngineFailureOverlay';
-import EngineStartupOverlay from './components/cowork/EngineStartupOverlay';
 import { useEnterpriseLogo } from './components/EnterpriseLogo';
 import HarnessBadge from './components/HarnessBadge';
 import LibraryView from './components/library/LibraryView';
@@ -2362,19 +2361,6 @@ if (ENABLE_OFFICIAL_FIRST_RUN_WELCOME && privacyAgreed === false) {
         />
       )}
       {permissionModal}
-      {/*
-        Single-engine-startup overlay, mounted ONCE at the end of the full
-        render tree (after the early welcome/error returns, and independent of
-        `mainView`). `bootstrapping` is derived from `!isInitialized`, so the
-        bootstrapping phase and the post-init cowork phase share ONE instance
-        and ONE status stream — no double render, no double progress bar, no
-        white flash. Progress is real engine phase (progressPercent from the
-        main process), NOT a hardcoded 6s fake: the bar only ever shows true
-        status, avoids the engine before 100%, and closes the moment `running`
-        lands. Renders null when neither phase is active, so its fixed/inset-0
-        positioning adds no layout here.
-      */}
-      <EngineStartupOverlay bootstrapping={!isInitialized} />
       </SkinPresentationScope>
     </SkinProvider>
   );
