@@ -2553,12 +2553,22 @@ const bootstrapOpenClawEngine = async (
 let waitForPendingTokenRefresh: () => Promise<void> = async () => {};
 
 const ensureOpenClawRunningForCowork = async () => {
+  // 诊断：每步打时间戳。若会话卡在 loading 且此处某步之后的 trace 不再出现，
+  // 即定位到挂起点（waitForOpenClawConfigApply 等无超时的 await 是重点怀疑对象）。
+  const traceStart = Date.now();
+  const trace = (label: string): void => {
+    console.log(`[CoworkTrace:ensureRunning] ${label} at +${Date.now() - traceStart}ms`);
+  };
+  trace('enter');
   const configApplyStatus = await waitForOpenClawConfigApply('cowork engine startup');
+  trace('after waitForOpenClawConfigApply');
   if (configApplyStatus) {
+    trace(`returning configApplyStatus phase=${configApplyStatus.phase}`);
     return configApplyStatus;
   }
 
   const proxyConfigApplied = await ensureOpenClawTokenProxyConfigApplied();
+  trace('after ensureOpenClawTokenProxyConfigApplied');
   if (!proxyConfigApplied) {
     return getOpenClawEngineManager().setExternalError(
       'Local AI service connection recovery failed. Please try again shortly.',
@@ -2571,6 +2581,7 @@ const ensureOpenClawRunningForCowork = async () => {
     // Token proxy handles dynamic token injection — no need to restart
     // the gateway for token changes. Just wait for any in-flight refresh.
     await waitForPendingTokenRefresh();
+    trace(`returning running (after waitForPendingTokenRefresh, phase=${manager.getStatus().phase})`);
     return manager.getStatus();
   }
   if (status.phase === 'starting') {
@@ -2579,28 +2590,36 @@ const ensureOpenClawRunningForCowork = async () => {
     // exact boot reaches a terminal phase, so the renderer keeps showing the
     // optimistic loading state and the message flows through once ready.
     const inFlight = manager.getInFlightStartGatewayPromise();
-    return await (inFlight ?? manager.startGateway('ensure-running-while-starting'));
+    trace(`phase=starting, awaiting gateway boot (inFlight=${Boolean(inFlight)})`);
+    const booted = await (inFlight ?? manager.startGateway('ensure-running-while-starting'));
+    trace(`after awaiting gateway boot, phase=${booted.phase}`);
+    return booted;
   }
 
   // Wait for any in-flight token refresh so that the gateway starts with
   // a fresh token rather than the stale one that triggered the refresh.
   await waitForPendingTokenRefresh();
+  trace('after waitForPendingTokenRefresh');
 
   // Ensure AskUser server is started and config is synced before launching the gateway,
   // so that mcp.servers config is available in openclaw.json when the gateway loads.
   await startAskUserServer().catch((err: unknown) => {
     console.error('[OpenClaw] ensureRunning: AskUser server startup failed (non-fatal):', err);
   });
+  trace('after startAskUserServer');
   const syncResult = await syncOpenClawConfig({
     reason: 'ensureRunning:mcpConfig',
     restartGatewayIfRunning: false,
   });
+  trace('after syncOpenClawConfig');
   if (!syncResult.success) {
     console.error('[OpenClaw] ensureRunning: config sync failed:', syncResult.error);
   }
 
   console.log(`${gwDiagTs()} ensureRunning: gateway not running (phase=${status.phase}), starting`);
-  return await manager.startGateway('ensure-running-for-cowork');
+  const started = await manager.startGateway('ensure-running-for-cowork');
+  trace('after startGateway');
+  return started;
 };
 
 const readConfiguredOpenClawTokenProxyPort = (): number | null => {
@@ -2972,13 +2991,26 @@ const waitForOpenClawConfigApply = async (context: string): Promise<OpenClawEngi
       `Reason ${pendingApply.reason}.`,
       `Restart required ${pendingApply.restartRequired}.`,
     );
-    try {
-      await pendingApply.promise;
-    } catch (error) {
-      const message = error instanceof Error
-        ? error.message
-        : 'OpenClaw config sync failed.';
-      return buildConfigApplyPendingStatus(message);
+    // Bound the wait: on a cold openclaw 8.1 boot the sync path can block well
+    // over a minute (RPC handshake against a stalled gateway). The config file
+    // is already on disk — the gateway reads it at end of boot regardless — so
+    // a blocked entrance to a cowork message must never wait this out; treat
+    // it as nothing pending and let the boot-completion path take over.
+    const BOUNDED_CONFIG_APPLY_WAIT_MS = 15_000;
+    const settled = await Promise.race([
+      pendingApply.promise.then(() => true),
+      // Resolve false on timeout so the waiting caller proceeds without blocking.
+      new Promise<boolean>((resolve) => {
+        setTimeout(() => resolve(false), BOUNDED_CONFIG_APPLY_WAIT_MS);
+      }),
+    ]);
+    if (settled === false) {
+      console.warn(
+        '[OpenClawConfigApply] pending config sync exceeded bound',
+        `${BOUNDED_CONFIG_APPLY_WAIT_MS}ms`,
+        `(context ${context}, reason ${pendingApply.reason}); proceeding without waiting.`,
+      );
+      return null;
     }
   }
 
@@ -9857,6 +9889,11 @@ const serverBaseUrl = getAppBackendBaseUrl();
             agentId: options.agentId,
           }),
         );
+        console.log(
+          '[CoworkFirstResponseTiming] server model gate.',
+          `allowed=${modelRunGate.allowed}`,
+          `Elapsed ${Date.now() - ipcStartedAtMs}ms.`,
+        );
         if (modelRunGate.allowed === false) {
           return { success: false, error: modelRunGate.error };
         }
@@ -10104,6 +10141,11 @@ const engineWaitStartedAtMs = Date.now();
         }
         const modelRunGate = await ensureServerModelReadyForRun(
           resolveCoworkRunModelRef({ sessionId: options.sessionId }),
+        );
+        console.log(
+          '[CoworkFirstResponseTiming] continue server model gate.',
+          `allowed=${modelRunGate.allowed}`,
+          `Elapsed ${Date.now() - ipcStartedAtMs}ms.`,
         );
         if (modelRunGate.allowed === false) {
           return { success: false, error: modelRunGate.error };

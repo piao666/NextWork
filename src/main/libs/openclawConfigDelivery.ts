@@ -232,10 +232,14 @@ export async function deliverOpenClawConfigToGateway(
     }
   };
 
-  if (
-    input.gatewayPhase !== OpenClawEnginePhase.Running
-    && input.gatewayPhase !== OpenClawEnginePhase.Starting
-  ) {
+  // Only a fully booted gateway can ack config.set. For Starting, the RPC
+  // handshake + config.get/set waits against a gateway whose event loop is
+  // still blocked in its own startup stall for tens of seconds (field log:
+  // 78.5s on a cold 8.1 boot), and the gateway will read the already-written
+  // file itself at the end of boot anyway. Sending against Starting therefore
+  // only adds the wait for nothing — the boot completion path (deferred-recheck
+  // / waitForGatewayStartup) delivers afterward.
+  if (input.gatewayPhase !== OpenClawEnginePhase.Running) {
     return finish(
       OpenClawConfigDeliveryMode.Skipped,
       `gateway not running (phase=${input.gatewayPhase}); config loads at next start`,
