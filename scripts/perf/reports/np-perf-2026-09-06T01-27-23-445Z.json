@@ -1,0 +1,476 @@
+{
+  "generatedAt": "2026-09-06T01:27:23.445Z",
+  "cfg": {
+    "attach": true,
+    "gwUrl": "ws://127.0.0.1:18789",
+    "repeat": 1,
+    "timeoutMs": 240000,
+    "gwStartedMs": null,
+    "gwHelloMs": 52
+  },
+  "runs": [
+    {
+      "taskId": "L3-pptx-gen",
+      "name": "复杂任务-脚本生成PPT文件（多轮规划+工具+文件IO）",
+      "level": "L3",
+      "runId": "np-1788657975934-519da3d8",
+      "sessionKey": "L3-pptx-gen.undefined.1788657975934",
+      "startedAt": 1788657975934,
+      "events": [
+        {
+          "ms": 1788657975934,
+          "kind": "run:submit",
+          "detail": ""
+        },
+        {
+          "ms": 1788657975968,
+          "kind": "run:ack",
+          "detail": "{\"runId\":\"np-1788657975934-519da3d8\",\"status\":\"started\"}"
+        },
+        {
+          "ms": 1788657976862,
+          "sts": 1788657976839,
+          "kind": "agent:lifecycleStart",
+          "detail": ""
+        },
+        {
+          "ms": 1788657980826,
+          "sts": 1788657980808,
+          "kind": "tool:start",
+          "detail": "read",
+          "toolCallId": "call_00_GnmmwgiYIBdG7GxdVdiw1930"
+        },
+        {
+          "ms": 1788657980839,
+          "sts": 1788657980808,
+          "kind": "tool:start",
+          "detail": "read",
+          "toolCallId": "call_00_GnmmwgiYIBdG7GxdVdiw1930"
+        },
+        {
+          "ms": 1788657980863,
+          "sts": 1788657980848,
+          "kind": "tool:start",
+          "detail": "exec",
+          "toolCallId": "call_01_ib0d0vkobSZwzZ9x30C92526"
+        },
+        {
+          "ms": 1788657980875,
+          "sts": 1788657980848,
+          "kind": "tool:start",
+          "detail": "exec",
+          "toolCallId": "call_01_ib0d0vkobSZwzZ9x30C92526"
+        },
+        {
+          "ms": 1788657980882,
+          "sts": 1788657980849,
+          "kind": "tool:start",
+          "detail": "exec",
+          "toolCallId": "call_01_ib0d0vkobSZwzZ9x30C92526"
+        },
+        {
+          "ms": 1788657980993,
+          "sts": 1788657980974,
+          "kind": "tool:result",
+          "detail": "read",
+          "toolCallId": "call_00_GnmmwgiYIBdG7GxdVdiw1930"
+        },
+        {
+          "ms": 1788657981008,
+          "sts": 1788657980974,
+          "kind": "tool:result",
+          "detail": "read",
+          "toolCallId": "call_00_GnmmwgiYIBdG7GxdVdiw1930"
+        },
+        {
+          "ms": 1788657983008,
+          "sts": 1788657982989,
+          "kind": "tool:result",
+          "detail": "exec",
+          "toolCallId": "call_01_ib0d0vkobSZwzZ9x30C92526"
+        },
+        {
+          "ms": 1788657983026,
+          "sts": 1788657982989,
+          "kind": "tool:result",
+          "detail": "exec",
+          "toolCallId": "call_01_ib0d0vkobSZwzZ9x30C92526"
+        },
+        {
+          "ms": 1788657983029,
+          "sts": 1788657982989,
+          "kind": "tool:result",
+          "detail": "exec",
+          "toolCallId": "call_01_ib0d0vkobSZwzZ9x30C92526"
+        },
+        {
+          "ms": 1788657983034,
+          "sts": 1788657982989,
+          "kind": "tool:result",
+          "detail": "exec",
+          "toolCallId": "call_01_ib0d0vkobSZwzZ9x30C92526"
+        },
+        {
+          "ms": 1788657991017,
+          "sts": 1788657990998,
+          "kind": "tool:start",
+          "detail": "exec",
+          "toolCallId": "call_00_qygxkxVrtaMsuJVcvZvU3597"
+        },
+        {
+          "ms": 1788657991034,
+          "sts": 1788657990998,
+          "kind": "tool:start",
+          "detail": "exec",
+          "toolCallId": "call_00_qygxkxVrtaMsuJVcvZvU3597"
+        },
+        {
+          "ms": 1788657991038,
+          "sts": 1788657990998,
+          "kind": "tool:start",
+          "detail": "exec",
+          "toolCallId": "call_00_qygxkxVrtaMsuJVcvZvU3597"
+        },
+        {
+          "ms": 1788657994069,
+          "sts": 1788657994051,
+          "kind": "tool:result",
+          "detail": "exec",
+          "toolCallId": "call_00_qygxkxVrtaMsuJVcvZvU3597"
+        },
+        {
+          "ms": 1788657994081,
+          "sts": 1788657994051,
+          "kind": "tool:result",
+          "detail": "exec",
+          "toolCallId": "call_00_qygxkxVrtaMsuJVcvZvU3597"
+        },
+        {
+          "ms": 1788657994084,
+          "sts": 1788657994052,
+          "kind": "tool:result",
+          "detail": "exec",
+          "toolCallId": "call_00_qygxkxVrtaMsuJVcvZvU3597"
+        },
+        {
+          "ms": 1788657994088,
+          "sts": 1788657994052,
+          "kind": "tool:result",
+          "detail": "exec",
+          "toolCallId": "call_00_qygxkxVrtaMsuJVcvZvU3597"
+        },
+        {
+          "ms": 1788658001361,
+          "sts": 1788658001326,
+          "kind": "tool:start",
+          "detail": "exec",
+          "toolCallId": "call_00_PSfUhzqE0DZ1ArmTO7Pe0523"
+        },
+        {
+          "ms": 1788658001373,
+          "sts": 1788658001326,
+          "kind": "tool:start",
+          "detail": "exec",
+          "toolCallId": "call_00_PSfUhzqE0DZ1ArmTO7Pe0523"
+        },
+        {
+          "ms": 1788658001376,
+          "sts": 1788658001326,
+          "kind": "tool:start",
+          "detail": "exec",
+          "toolCallId": "call_00_PSfUhzqE0DZ1ArmTO7Pe0523"
+        },
+        {
+          "ms": 1788658002187,
+          "sts": 1788658002170,
+          "kind": "tool:result",
+          "detail": "exec",
+          "toolCallId": "call_00_PSfUhzqE0DZ1ArmTO7Pe0523"
+        },
+        {
+          "ms": 1788658002198,
+          "sts": 1788658002170,
+          "kind": "tool:result",
+          "detail": "exec",
+          "toolCallId": "call_00_PSfUhzqE0DZ1ArmTO7Pe0523"
+        },
+        {
+          "ms": 1788658002201,
+          "sts": 1788658002170,
+          "kind": "tool:result",
+          "detail": "exec",
+          "toolCallId": "call_00_PSfUhzqE0DZ1ArmTO7Pe0523"
+        },
+        {
+          "ms": 1788658002204,
+          "sts": 1788658002170,
+          "kind": "tool:result",
+          "detail": "exec",
+          "toolCallId": "call_00_PSfUhzqE0DZ1ArmTO7Pe0523"
+        },
+        {
+          "ms": 1788658036217,
+          "sts": 1788658036199,
+          "kind": "tool:start",
+          "detail": "write",
+          "toolCallId": "call_00_nKTYGw2rvXxBaYbDctVf6434"
+        },
+        {
+          "ms": 1788658036230,
+          "sts": 1788658036199,
+          "kind": "tool:start",
+          "detail": "write",
+          "toolCallId": "call_00_nKTYGw2rvXxBaYbDctVf6434"
+        },
+        {
+          "ms": 1788658036275,
+          "sts": 1788658036257,
+          "kind": "tool:result",
+          "detail": "write",
+          "toolCallId": "call_00_nKTYGw2rvXxBaYbDctVf6434"
+        },
+        {
+          "ms": 1788658036288,
+          "sts": 1788658036258,
+          "kind": "tool:result",
+          "detail": "write",
+          "toolCallId": "call_00_nKTYGw2rvXxBaYbDctVf6434"
+        },
+        {
+          "ms": 1788658037852,
+          "sts": 1788658037848,
+          "kind": "agent:assistantText",
+          "detail": "运行"
+        },
+        {
+          "ms": 1788658038722,
+          "sts": 1788658038708,
+          "kind": "tool:start",
+          "detail": "exec",
+          "toolCallId": "call_00_ET_O6x18Y33XHJIJ6ysyTkc9682"
+        },
+        {
+          "ms": 1788658038735,
+          "sts": 1788658038708,
+          "kind": "tool:start",
+          "detail": "exec",
+          "toolCallId": "call_00_ET_O6x18Y33XHJIJ6ysyTkc9682"
+        },
+        {
+          "ms": 1788658038737,
+          "sts": 1788658038709,
+          "kind": "tool:start",
+          "detail": "exec",
+          "toolCallId": "call_00_ET_O6x18Y33XHJIJ6ysyTkc9682"
+        },
+        {
+          "ms": 1788658040040,
+          "sts": 1788658040027,
+          "kind": "tool:result",
+          "detail": "exec",
+          "toolCallId": "call_00_ET_O6x18Y33XHJIJ6ysyTkc9682"
+        },
+        {
+          "ms": 1788658040053,
+          "sts": 1788658040027,
+          "kind": "tool:result",
+          "detail": "exec",
+          "toolCallId": "call_00_ET_O6x18Y33XHJIJ6ysyTkc9682"
+        },
+        {
+          "ms": 1788658040055,
+          "sts": 1788658040027,
+          "kind": "tool:result",
+          "detail": "exec",
+          "toolCallId": "call_00_ET_O6x18Y33XHJIJ6ysyTkc9682"
+        },
+        {
+          "ms": 1788658040059,
+          "sts": 1788658040027,
+          "kind": "tool:result",
+          "detail": "exec",
+          "toolCallId": "call_00_ET_O6x18Y33XHJIJ6ysyTkc9682"
+        },
+        {
+          "ms": 1788658043088,
+          "sts": 1788658043066,
+          "kind": "agent:lifecycleEnd",
+          "detail": ""
+        },
+        {
+          "ms": 1788658043088,
+          "kind": "turn:end",
+          "detail": "lifecycle-end"
+        }
+      ],
+      "nodes": {
+        "total": 67154,
+        "ack": 34,
+        "firstEvent": 894,
+        "lifecycleStart": 894,
+        "firstText": 61884,
+        "firstTextFromStart": 61918,
+        "turnDuration": 67154,
+        "ackToEnd": 67120,
+        "tools": [
+          {
+            "name": "exec",
+            "n": 16,
+            "max": 3050,
+            "mean": 1830
+          },
+          {
+            "name": "read",
+            "n": 2,
+            "max": 169,
+            "mean": 162
+          },
+          {
+            "name": "write",
+            "n": 2,
+            "max": 58,
+            "mean": 52
+          }
+        ],
+        "modelThinkMs": 222085
+      },
+      "_firstTextPushed": true,
+      "accuracy": {
+        "failed": false,
+        "failReason": "",
+        "toolErrors": [],
+        "toolSteps": 16,
+        "textLength": 120
+      },
+      "endedAt": 1788658043131
+    }
+  ],
+  "stats": {
+    "total": {
+      "name": "total",
+      "n": 1,
+      "mean": 67154,
+      "p50": 67154,
+      "p90": 67154,
+      "p95": 67154,
+      "p99": 67154,
+      "max": 67154,
+      "min": 67154,
+      "values": [
+        67154
+      ]
+    },
+    "ack": {
+      "name": "ack",
+      "n": 1,
+      "mean": 34,
+      "p50": 34,
+      "p90": 34,
+      "p95": 34,
+      "p99": 34,
+      "max": 34,
+      "min": 34,
+      "values": [
+        34
+      ]
+    },
+    "firstEvent": {
+      "name": "firstEvent",
+      "n": 1,
+      "mean": 894,
+      "p50": 894,
+      "p90": 894,
+      "p95": 894,
+      "p99": 894,
+      "max": 894,
+      "min": 894,
+      "values": [
+        894
+      ]
+    },
+    "lifecycleStart": {
+      "name": "lifecycleStart",
+      "n": 1,
+      "mean": 894,
+      "p50": 894,
+      "p90": 894,
+      "p95": 894,
+      "p99": 894,
+      "max": 894,
+      "min": 894,
+      "values": [
+        894
+      ]
+    },
+    "firstText": {
+      "name": "firstText",
+      "n": 1,
+      "mean": 61884,
+      "p50": 61884,
+      "p90": 61884,
+      "p95": 61884,
+      "p99": 61884,
+      "max": 61884,
+      "min": 61884,
+      "values": [
+        61884
+      ]
+    },
+    "firstTextFromStart": {
+      "name": "firstTextFromStart",
+      "n": 1,
+      "mean": 61918,
+      "p50": 61918,
+      "p90": 61918,
+      "p95": 61918,
+      "p99": 61918,
+      "max": 61918,
+      "min": 61918,
+      "values": [
+        61918
+      ]
+    },
+    "turnDuration": {
+      "name": "turnDuration",
+      "n": 1,
+      "mean": 67154,
+      "p50": 67154,
+      "p90": 67154,
+      "p95": 67154,
+      "p99": 67154,
+      "max": 67154,
+      "min": 67154,
+      "values": [
+        67154
+      ]
+    },
+    "ackToEnd": {
+      "name": "ackToEnd",
+      "n": 1,
+      "mean": 67120,
+      "p50": 67120,
+      "p90": 67120,
+      "p95": 67120,
+      "p99": 67120,
+      "max": 67120,
+      "min": 67120,
+      "values": [
+        67120
+      ]
+    },
+    "tool:roundtrip": {
+      "name": "tool:roundtrip",
+      "n": 1,
+      "mean": 222085,
+      "p50": 222085,
+      "p90": 222085,
+      "p95": 222085,
+      "p99": 222085,
+      "max": 222085,
+      "min": 222085,
+      "values": [
+        222085
+      ]
+    }
+  }
+}

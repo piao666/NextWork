@@ -1,0 +1,272 @@
+{
+  "appId": "com.nextwork.app",
+  "productName": "NextWork",
+  "executableName": "NextWork",
+  "directories": {
+    "output": "release"
+  },
+  "nodeGypRebuild": false,
+  "beforePack": "./scripts/electron-builder-hooks.cjs",
+  "afterPack": "./scripts/electron-builder-hooks.cjs",
+  "files": [
+    "package.json",
+    "resources/SYSTEM_PROMPT.md",
+    "sandbox/agent-runner/AGENT_SYSTEM_PROMPT.md",
+    "public/UserAgreement.md",
+    "public/PrivacyPolicy.md",
+    {
+      "from": "dist",
+      "to": "dist",
+      "filter": ["**/*"]
+    },
+    {
+      "from": "dist-electron",
+      "to": "dist-electron",
+      "filter": ["**/*"]
+    },
+    "!**/*.map",
+    "!**/*.d.ts",
+    "!**/*.d.cts",
+    "!**/*.d.mts",
+    "!**/README.md",
+    "!**/README",
+    "!**/readme.md",
+    "!**/CHANGELOG.md",
+    "!**/CHANGELOG",
+    "!**/HISTORY.md",
+    "!**/LICENSE",
+    "!**/LICENSE.md",
+    "!**/LICENSE.txt",
+    "!**/.eslintrc*",
+    "!**/.prettierrc*",
+    "!**/tsconfig.json",
+    "!**/tsconfig.*.json",
+    "!**/*.test.*",
+    "!**/*.spec.*",
+    "!**/tests/**",
+    "!**/test/**",
+    "!**/__tests__/**"
+  ],
+  "extraResources": [
+    {
+      "from": "resources/tray",
+      "to": "tray",
+      "filter": [
+        "**/*"
+      ]
+    }
+  ],
+  "protocols": [
+    {
+      "name": "NextWork",
+      "schemes": ["nextwork-dev", "nextwork-dev-prod", "nextwork-test", "nextclaw-dev", "nextclaw", "lobsterai"]
+    }
+  ],
+  "mac": {
+    "target": [
+      "dmg"
+    ],
+    "icon": "build/icons/mac/icon.icns",
+    "category": "public.app-category.productivity",
+    "hardenedRuntime": true,
+    "gatekeeperAssess": false,
+    "entitlements": "build/entitlements.mac.plist",
+    "entitlementsInherit": "build/entitlements.mac.plist",
+    "extendInfo": {
+      "CFBundleIconName": "icon",
+      "NSCalendarsUsageDescription": "NextWork needs calendar access to help view and manage your schedule.",
+      "NSRemindersUsageDescription": "NextWork needs reminders access to help manage your to-do items.",
+      "NSAppleEventsUsageDescription": "NextWork uses Apple Events to automate actions in Calendar."
+    },
+    "extraResources": [
+      {
+        "from": "SKILLs",
+        "to": "SKILLs",
+        "filter": [
+          "**/*",
+          "!**/.env",
+          "!**/.env.*",
+          "!**/.venv",
+          "!**/.venv/**",
+          "!**/*.map",
+          "!**/*.d.ts",
+          "!**/*.d.cts",
+          "!**/*.d.mts",
+          "!**/README.md",
+          "!**/README",
+          "!**/readme.md",
+          "!**/CHANGELOG.md",
+          "!**/CHANGELOG",
+          "!**/HISTORY.md",
+          "!**/LICENSE",
+          "!**/LICENSE.md",
+          "!**/LICENSE.txt",
+          "!**/.eslintrc*",
+          "!**/.prettierrc*",
+          "!**/tsconfig.json",
+          "!**/tsconfig.*.json",
+          "!**/*.test.*",
+          "!**/*.spec.*",
+          "!**/tests/**",
+          "!**/test/**",
+          "!**/__tests__/**"
+        ]
+      },
+      {
+        "from": "vendor/openclaw-runtime/current",
+        "to": "cfmind",
+        "filter": [
+          "**/*",
+          "!**/*.map",
+          "!**/*.d.ts",
+          "!**/*.d.cts",
+          "!**/*.d.mts",
+          "!**/README.md",
+          "!**/README",
+          "!**/readme.md",
+          "!**/CHANGELOG.md",
+          "!**/CHANGELOG",
+          "!**/HISTORY.md",
+          "!**/LICENSE",
+          "!**/LICENSE.md",
+          "!**/LICENSE.txt",
+          "!**/.eslintrc*",
+          "!**/.prettierrc*",
+          "!**/tsconfig.json",
+          "!**/tsconfig.*.json",
+          "!**/*.test.*",
+          "!**/*.spec.*",
+          "!**/tests/**",
+          "!**/test/**",
+          "!**/__tests__/**"
+        ]
+      }
+    ]
+  },
+  "dmg": {
+    "sign": false
+  },
+  "afterSign": "scripts/notarize.js",
+  "win": {
+    "target": [
+      "nsis"
+    ],
+    "icon": "build/icons/win/icon.ico",
+    "requestedExecutionLevel": "asInvoker",
+    "extraResources": [
+      {
+        "from": "build-tar/win-resources.tar",
+        "to": "win-resources.tar"
+      },
+      {
+        "from": "scripts/unpack-cfmind.cjs",
+        "to": "unpack-cfmind.cjs"
+      },
+      {
+        "from": "resources/mingit",
+        "to": "mingit",
+        "filter": ["**/*"]
+      }
+    ]
+  },
+  "linux": {
+    "target": [
+      "AppImage",
+      "deb"
+    ],
+    "icon": "build/icons/png",
+    "category": "Utility",
+    "extraResources": [
+      {
+        "from": "SKILLs",
+        "to": "SKILLs",
+        "filter": [
+          "**/*",
+          "!**/.env",
+          "!**/.env.*",
+          "!**/.venv",
+          "!**/.venv/**",
+          "!**/*.map",
+          "!**/*.d.ts",
+          "!**/*.d.cts",
+          "!**/*.d.mts",
+          "!**/README.md",
+          "!**/README",
+          "!**/readme.md",
+          "!**/CHANGELOG.md",
+          "!**/CHANGELOG",
+          "!**/HISTORY.md",
+          "!**/LICENSE",
+          "!**/LICENSE.md",
+          "!**/LICENSE.txt",
+          "!**/.eslintrc*",
+          "!**/.prettierrc*",
+          "!**/tsconfig.json",
+          "!**/tsconfig.*.json",
+          "!**/*.test.*",
+          "!**/*.spec.*",
+          "!**/tests/**",
+          "!**/test/**",
+          "!**/__tests__/**"
+        ]
+      },
+      {
+        "from": "vendor/openclaw-runtime/current",
+        "to": "cfmind",
+        "filter": [
+          "**/*",
+          "!**/*.map",
+          "!**/*.d.ts",
+          "!**/*.d.cts",
+          "!**/*.d.mts",
+          "!**/README.md",
+          "!**/README",
+          "!**/readme.md",
+          "!**/CHANGELOG.md",
+          "!**/CHANGELOG",
+          "!**/HISTORY.md",
+          "!**/LICENSE",
+          "!**/LICENSE.md",
+          "!**/LICENSE.txt",
+          "!**/.eslintrc*",
+          "!**/.prettierrc*",
+          "!**/tsconfig.json",
+          "!**/tsconfig.*.json",
+          "!**/*.test.*",
+          "!**/*.spec.*",
+          "!**/tests/**",
+          "!**/test/**",
+          "!**/__tests__/**"
+        ]
+      }
+    ],
+    "desktop": {
+      "Name": "NextWork",
+      "Comment": "AI-assisted coding and productivity tool",
+      "Terminal": "false"
+    }
+  },
+  "nsis": {
+    "oneClick": false,
+    "perMachine": false,
+    "allowElevation": false,
+    "allowToChangeInstallationDirectory": true,
+    "runAfterFinish": true,
+    "deleteAppDataOnUninstall": false,
+    "installerIcon": "build/icons/win/icon.ico",
+    "uninstallerIcon": "build/icons/win/icon.ico",
+    "installerHeaderIcon": "build/icons/win/icon.ico",
+    "include": "scripts/nsis-installer.nsh",
+    "differentialPackage": true
+  },
+  "electronVersion": "43.5.0",
+  "asarUnpack": [
+    "node_modules/@anthropic-ai/claude-agent-sdk/**",
+    "node_modules/@img/**",
+    "node_modules/better-sqlite3/**",
+    "node_modules/sql.js/dist/**",
+    "node_modules/node-nim/**",
+    "node_modules/npm/**"
+  ],
+  "asar": true
+}

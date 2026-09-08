@@ -1,0 +1,151 @@
+/**
+ * Centralized constants for the scheduledTask module.
+ *
+ * Every discriminated-union kind value, delivery mode, session target, wake mode,
+ * status code, IPC channel name, and magic string lives here as an `as const`
+ * object.  Types are derived from these objects so that values and types share
+ * a single source of truth.
+ *
+ * Usage:
+ *   import { ScheduleKind, SessionTarget } from './constants';
+ *   const s: SessionTarget = SessionTarget.Main;
+ */
+
+// 鈹€鈹€鈹€ Schedule Kind 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
+export const ScheduleKind = {
+  At: 'at',
+  Every: 'every',
+  Cron: 'cron',
+} as const;
+export type ScheduleKind = typeof ScheduleKind[keyof typeof ScheduleKind];
+
+// 鈹€鈹€鈹€ Payload Kind 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
+export const PayloadKind = {
+  AgentTurn: 'agentTurn',
+  SystemEvent: 'systemEvent',
+} as const;
+export type PayloadKind = typeof PayloadKind[keyof typeof PayloadKind];
+
+// OpenClaw owns these payload kinds and creates their cron jobs internally.
+// They must not be exposed as editable NextWork scheduled tasks.
+export const OpenClawSystemPayloadKind = {
+  Heartbeat: 'heartbeat',
+  SkillCollectionReview: 'skillCollectionReview',
+} as const;
+export type OpenClawSystemPayloadKind =
+  typeof OpenClawSystemPayloadKind[keyof typeof OpenClawSystemPayloadKind];
+
+// ═══ Delivery Mode ══════════════════════════════════════════════════════════════════════════════════════════════════════
+export const DeliveryMode = {
+  None: 'none',
+  Announce: 'announce',
+  Webhook: 'webhook',
+} as const;
+export type DeliveryMode = typeof DeliveryMode[keyof typeof DeliveryMode];
+
+// 鈹€鈹€鈹€ Delivery Channel (magic values) 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
+export const DeliveryChannel = {
+  Last: 'last',
+} as const;
+
+// 鈹€鈹€鈹€ Session Target 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
+export const SessionTarget = {
+  Main: 'main',
+  Isolated: 'isolated',
+} as const;
+export type SessionTarget = typeof SessionTarget[keyof typeof SessionTarget];
+
+// 鈹€鈹€鈹€ Wake Mode 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
+export const WakeMode = {
+  Now: 'now',
+  NextHeartbeat: 'next-heartbeat',
+} as const;
+export type WakeMode = typeof WakeMode[keyof typeof WakeMode];
+
+// 鈹€鈹€鈹€ Task Origin Kind 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
+export const OriginKind = {
+  Legacy: 'legacy',
+  IM: 'im',
+  Cowork: 'cowork',
+  Manual: 'manual',
+} as const;
+export type OriginKind = typeof OriginKind[keyof typeof OriginKind];
+
+// 鈹€鈹€鈹€ Execution Binding Kind 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
+export const BindingKind = {
+  NewSession: 'new_session',
+  UISession: 'ui_session',
+  IMSession: 'im_session',
+  SessionKey: 'session_key',
+} as const;
+export type BindingKind = typeof BindingKind[keyof typeof BindingKind];
+
+// 鈹€鈹€鈹€ Task / Run Status 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
+export const TaskStatus = {
+  Success: 'success',
+  Error: 'error',
+  Skipped: 'skipped',
+  Running: 'running',
+} as const;
+export type TaskStatus = typeof TaskStatus[keyof typeof TaskStatus];
+
+export const ScheduledTaskDataStatus = {
+  Starting: 'starting',
+  Loading: 'loading',
+  Ready: 'ready',
+  Error: 'error',
+} as const;
+export type ScheduledTaskDataStatus =
+  typeof ScheduledTaskDataStatus[keyof typeof ScheduledTaskDataStatus];
+
+// 鈹€鈹€鈹€ Gateway Status (OpenClaw wire format) 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€锟斤拷锟解攢
+export const GatewayStatus = {
+  Ok: 'ok',
+  Error: 'error',
+  Skipped: 'skipped',
+} as const;
+export type GatewayStatus = typeof GatewayStatus[keyof typeof GatewayStatus];
+
+// 鈹€鈹€鈹€ Default Agent ID 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
+export const DefaultAgentId = 'main' as const;
+
+// 鈹€鈹€鈹€ Internal OpenClaw Task Markers 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
+export const InternalTaskMarker = {
+  MemoryCoreManagedDescriptionPrefix: '[managed-by=memory-core',
+  MemoryCorePayloadPrefix: '__openclaw_memory_core_',
+} as const;
+
+// 鈹€鈹€鈹€ Policy Run-Behavior Descriptions 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
+export const RunBehavior = {
+  newSession: 'Creates a new session on each trigger',
+  uiSession: 'Runs within the associated UI session',
+  imSession: (platform: string) => `Triggers and delivers results via ${platform}`,
+  sessionKey: 'Runs with explicit OpenClaw session key',
+} as const;
+
+// 鈹€鈹€鈹€ IPC Channels 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
+export const IpcChannel = {
+  List: 'scheduledTask:list',
+  Get: 'scheduledTask:get',
+  Create: 'scheduledTask:create',
+  Update: 'scheduledTask:update',
+  Delete: 'scheduledTask:delete',
+  Toggle: 'scheduledTask:toggle',
+  RunManually: 'scheduledTask:runManually',
+  Stop: 'scheduledTask:stop',
+  ListRuns: 'scheduledTask:listRuns',
+  CountRuns: 'scheduledTask:countRuns',
+  ListAllRuns: 'scheduledTask:listAllRuns',
+  ResolveSession: 'scheduledTask:resolveSession',
+  ListChannels: 'scheduledTask:listChannels',
+  ListChannelConversations: 'scheduledTask:listChannelConversations',
+  StatusUpdate: 'scheduledTask:statusUpdate',
+  RunUpdate: 'scheduledTask:runUpdate',
+  Refresh: 'scheduledTask:refresh',
+} as const;
+
+// 鈹€鈹€鈹€ Migration Keys 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
+export const MigrationKey = {
+  TasksToOpenclaw: 'scheduled_tasks_migrated_to_openclaw_v1',
+  RunsToOpenclaw: 'scheduled_task_runs_migrated_to_openclaw_v1',
+} as const;

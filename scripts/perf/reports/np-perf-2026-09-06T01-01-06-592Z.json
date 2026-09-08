@@ -1,0 +1,607 @@
+{
+  "generatedAt": "2026-09-06T01:01:06.592Z",
+  "cfg": {
+    "attach": true,
+    "gwUrl": "ws://127.0.0.1:18789",
+    "repeat": 1,
+    "timeoutMs": 180000,
+    "gwStartedMs": null,
+    "gwHelloMs": 41
+  },
+  "runs": [
+    {
+      "taskId": "L1-q-calc",
+      "name": "简单数学问答（无需工具）",
+      "level": "L1",
+      "runId": "np-1788656433377-04b2f7b4",
+      "sessionKey": "L1-q-calc.undefined.1788656433377",
+      "startedAt": 1788656433377,
+      "events": [
+        {
+          "ms": 1788656433377,
+          "kind": "run:submit",
+          "detail": ""
+        },
+        {
+          "ms": 1788656433402,
+          "kind": "run:ack",
+          "detail": "{\"runId\":\"np-1788656433377-04b2f7b4\",\"status\":\"started\"}"
+        },
+        {
+          "ms": 1788656434722,
+          "sts": 1788656434699,
+          "kind": "agent:lifecycleStart",
+          "detail": ""
+        },
+        {
+          "ms": 1788656439054,
+          "sts": 1788656439033,
+          "kind": "agent:assistantText",
+          "detail": "73"
+        },
+        {
+          "ms": 1788656439182,
+          "sts": 1788656439115,
+          "kind": "agent:lifecycleEnd",
+          "detail": ""
+        },
+        {
+          "ms": 1788656439182,
+          "kind": "turn:end",
+          "detail": "lifecycle-end"
+        }
+      ],
+      "nodes": {
+        "total": 5805,
+        "ack": 25,
+        "firstEvent": 1320,
+        "lifecycleStart": 1320,
+        "firstText": 5652,
+        "firstTextFromStart": 5677,
+        "turnDuration": 5805,
+        "ackToEnd": 5780,
+        "tools": [],
+        "modelThinkMs": 0
+      },
+      "_firstTextPushed": true,
+      "accuracy": {
+        "failed": false,
+        "failReason": "",
+        "toolErrors": [],
+        "toolSteps": 0,
+        "textLength": 29
+      },
+      "endedAt": 1788656439234
+    },
+    {
+      "taskId": "L1-q-fact",
+      "name": "常识问答（无工具）",
+      "level": "L1",
+      "runId": "np-1788656439548-f29da3c8",
+      "sessionKey": "L1-q-fact.undefined.1788656439548",
+      "startedAt": 1788656439548,
+      "events": [
+        {
+          "ms": 1788656439548,
+          "kind": "run:submit",
+          "detail": ""
+        },
+        {
+          "ms": 1788656439581,
+          "kind": "run:ack",
+          "detail": "{\"runId\":\"np-1788656439548-f29da3c8\",\"status\":\"started\"}"
+        },
+        {
+          "ms": 1788656440350,
+          "sts": 1788656440327,
+          "kind": "agent:lifecycleStart",
+          "detail": ""
+        },
+        {
+          "ms": 1788656442524,
+          "sts": 1788656442506,
+          "kind": "agent:assistantText",
+          "detail": "中国共有34个省级行政区，包括23个省、5个自治区、4个直辖市和2个特别行政区。"
+        },
+        {
+          "ms": 1788656442614,
+          "sts": 1788656442590,
+          "kind": "agent:lifecycleEnd",
+          "detail": ""
+        },
+        {
+          "ms": 1788656442614,
+          "kind": "turn:end",
+          "detail": "lifecycle-end"
+        }
+      ],
+      "nodes": {
+        "total": 3066,
+        "ack": 33,
+        "firstEvent": 769,
+        "lifecycleStart": 769,
+        "firstText": 2943,
+        "firstTextFromStart": 2976,
+        "turnDuration": 3066,
+        "ackToEnd": 3033,
+        "tools": [],
+        "modelThinkMs": 0
+      },
+      "_firstTextPushed": true,
+      "accuracy": {
+        "failed": false,
+        "failReason": "",
+        "toolErrors": [],
+        "toolSteps": 0,
+        "textLength": 67
+      },
+      "endedAt": 1788656442614
+    },
+    {
+      "taskId": "L1-q-list",
+      "name": "短列表输出（LLM 吞吐）",
+      "level": "L1",
+      "runId": "np-1788656442926-4196d3e8",
+      "sessionKey": "L1-q-list.undefined.1788656442926",
+      "startedAt": 1788656442926,
+      "events": [
+        {
+          "ms": 1788656442926,
+          "kind": "run:submit",
+          "detail": ""
+        },
+        {
+          "ms": 1788656442952,
+          "kind": "run:ack",
+          "detail": "{\"runId\":\"np-1788656442926-4196d3e8\",\"status\":\"started\"}"
+        },
+        {
+          "ms": 1788656443753,
+          "sts": 1788656443728,
+          "kind": "agent:lifecycleStart",
+          "detail": ""
+        },
+        {
+          "ms": 1788656445988,
+          "sts": 1788656445973,
+          "kind": "agent:assistantText",
+          "detail": "北京\n上海\n广州\n深圳\n杭州\n成都\n重庆\n武汉\n西安\n南京"
+        },
+        {
+          "ms": 1788656446063,
+          "sts": 1788656446044,
+          "kind": "agent:lifecycleEnd",
+          "detail": ""
+        },
+        {
+          "ms": 1788656446063,
+          "kind": "turn:end",
+          "detail": "lifecycle-end"
+        }
+      ],
+      "nodes": {
+        "total": 3137,
+        "ack": 26,
+        "firstEvent": 801,
+        "lifecycleStart": 801,
+        "firstText": 3036,
+        "firstTextFromStart": 3062,
+        "turnDuration": 3137,
+        "ackToEnd": 3111,
+        "tools": [],
+        "modelThinkMs": 0
+      },
+      "_firstTextPushed": true,
+      "accuracy": {
+        "failed": false,
+        "failReason": "",
+        "toolErrors": [],
+        "toolSteps": 0,
+        "textLength": 65
+      },
+      "endedAt": 1788656446063
+    },
+    {
+      "taskId": "L2-multi",
+      "name": "多步推理（长输出、多段）",
+      "level": "L2",
+      "runId": "np-1788656446368-605ca380",
+      "sessionKey": "L2-multi.undefined.1788656446368",
+      "startedAt": 1788656446368,
+      "events": [
+        {
+          "ms": 1788656446368,
+          "kind": "run:submit",
+          "detail": ""
+        },
+        {
+          "ms": 1788656446387,
+          "kind": "run:ack",
+          "detail": "{\"runId\":\"np-1788656446368-605ca380\",\"status\":\"started\"}"
+        },
+        {
+          "ms": 1788656447131,
+          "sts": 1788656447022,
+          "kind": "agent:lifecycleStart",
+          "detail": ""
+        },
+        {
+          "ms": 1788656450540,
+          "sts": 1788656450527,
+          "kind": "agent:assistantText",
+          "detail": "**CPU 区别**\n1. 核心数量少但单核极强，擅长复杂逻辑运算。\n2. 通用任务全覆盖，操作系统与应用指令全靠它。\n"
+        },
+        {
+          "ms": 1788656450616,
+          "sts": 1788656450598,
+          "kind": "agent:lifecycleEnd",
+          "detail": ""
+        },
+        {
+          "ms": 1788656450616,
+          "kind": "turn:end",
+          "detail": "lifecycle-end"
+        }
+      ],
+      "nodes": {
+        "total": 4248,
+        "ack": 19,
+        "firstEvent": 744,
+        "lifecycleStart": 744,
+        "firstText": 4153,
+        "firstTextFromStart": 4172,
+        "turnDuration": 4248,
+        "ackToEnd": 4229,
+        "tools": [],
+        "modelThinkMs": 0
+      },
+      "_firstTextPushed": true,
+      "accuracy": {
+        "failed": false,
+        "failReason": "",
+        "toolErrors": [],
+        "toolSteps": 0,
+        "textLength": 120
+      },
+      "endedAt": 1788656450627
+    },
+    {
+      "taskId": "L2-torture",
+      "name": "长文生成（流式吞吐/大输出）",
+      "level": "L2",
+      "runId": "np-1788656450938-b659212a",
+      "sessionKey": "L2-torture.undefined.1788656450939",
+      "startedAt": 1788656450939,
+      "events": [
+        {
+          "ms": 1788656450939,
+          "kind": "run:submit",
+          "detail": ""
+        },
+        {
+          "ms": 1788656450959,
+          "kind": "run:ack",
+          "detail": "{\"runId\":\"np-1788656450938-b659212a\",\"status\":\"started\"}"
+        },
+        {
+          "ms": 1788656451753,
+          "sts": 1788656451726,
+          "kind": "agent:lifecycleStart",
+          "detail": ""
+        },
+        {
+          "ms": 1788656459456,
+          "sts": 1788656459435,
+          "kind": "agent:assistantText",
+          "detail": "**人工智能安全：发展的底线思维**\n\n人工智能正以前所未有的速度渗透进生产与生活，从智能客服到医疗诊断，从内容生成到自"
+        },
+        {
+          "ms": 1788656459547,
+          "sts": 1788656459520,
+          "kind": "agent:lifecycleEnd",
+          "detail": ""
+        },
+        {
+          "ms": 1788656459547,
+          "kind": "turn:end",
+          "detail": "lifecycle-end"
+        }
+      ],
+      "nodes": {
+        "total": 8608,
+        "ack": 20,
+        "firstEvent": 794,
+        "lifecycleStart": 794,
+        "firstText": 8497,
+        "firstTextFromStart": 8517,
+        "turnDuration": 8608,
+        "ackToEnd": 8588,
+        "tools": [],
+        "modelThinkMs": 0
+      },
+      "_firstTextPushed": true,
+      "accuracy": {
+        "failed": false,
+        "failReason": "",
+        "toolErrors": [],
+        "toolSteps": 0,
+        "textLength": 120
+      },
+      "endedAt": 1788656459547
+    },
+    {
+      "taskId": "L3-tool-sum",
+      "name": "工具调用-求和（read/exec 类）",
+      "level": "L3",
+      "runId": "np-1788656459864-61f1100e",
+      "sessionKey": "L3-tool-sum.undefined.1788656459864",
+      "startedAt": 1788656459864,
+      "events": [
+        {
+          "ms": 1788656459864,
+          "kind": "run:submit",
+          "detail": ""
+        },
+        {
+          "ms": 1788656459885,
+          "kind": "run:ack",
+          "detail": "{\"runId\":\"np-1788656459864-61f1100e\",\"status\":\"started\"}"
+        },
+        {
+          "ms": 1788656460675,
+          "sts": 1788656460654,
+          "kind": "agent:lifecycleStart",
+          "detail": ""
+        },
+        {
+          "ms": 1788656463604,
+          "sts": 1788656463589,
+          "kind": "tool:start",
+          "detail": "exec",
+          "toolCallId": "call_00_qWcFkgEuxhCFiI4HczSr7157"
+        },
+        {
+          "ms": 1788656463617,
+          "sts": 1788656463589,
+          "kind": "tool:start",
+          "detail": "exec",
+          "toolCallId": "call_00_qWcFkgEuxhCFiI4HczSr7157"
+        },
+        {
+          "ms": 1788656463621,
+          "sts": 1788656463590,
+          "kind": "tool:start",
+          "detail": "exec",
+          "toolCallId": "call_00_qWcFkgEuxhCFiI4HczSr7157"
+        },
+        {
+          "ms": 1788656464446,
+          "sts": 1788656464428,
+          "kind": "tool:result",
+          "detail": "exec",
+          "toolCallId": "call_00_qWcFkgEuxhCFiI4HczSr7157"
+        },
+        {
+          "ms": 1788656464458,
+          "sts": 1788656464428,
+          "kind": "tool:result",
+          "detail": "exec",
+          "toolCallId": "call_00_qWcFkgEuxhCFiI4HczSr7157"
+        },
+        {
+          "ms": 1788656464461,
+          "sts": 1788656464429,
+          "kind": "tool:result",
+          "detail": "exec",
+          "toolCallId": "call_00_qWcFkgEuxhCFiI4HczSr7157"
+        },
+        {
+          "ms": 1788656464463,
+          "sts": 1788656464429,
+          "kind": "tool:result",
+          "detail": "exec",
+          "toolCallId": "call_00_qWcFkgEuxhCFiI4HczSr7157"
+        },
+        {
+          "ms": 1788656466137,
+          "sts": 1788656466118,
+          "kind": "agent:assistantText",
+          "detail": "1275"
+        },
+        {
+          "ms": 1788656466231,
+          "sts": 1788656466209,
+          "kind": "agent:lifecycleEnd",
+          "detail": ""
+        },
+        {
+          "ms": 1788656466231,
+          "kind": "turn:end",
+          "detail": "lifecycle-end"
+        }
+      ],
+      "nodes": {
+        "total": 6367,
+        "ack": 21,
+        "firstEvent": 790,
+        "lifecycleStart": 790,
+        "firstText": 6252,
+        "firstTextFromStart": 6273,
+        "turnDuration": 6367,
+        "ackToEnd": 6346,
+        "tools": [
+          {
+            "name": "exec",
+            "n": 4,
+            "max": 842,
+            "mean": 836
+          }
+        ],
+        "modelThinkMs": 0
+      },
+      "_firstTextPushed": true,
+      "accuracy": {
+        "failed": false,
+        "failReason": "",
+        "toolErrors": [],
+        "toolSteps": 3,
+        "textLength": 31
+      },
+      "endedAt": 1788656466278
+    }
+  ],
+  "stats": {
+    "total": {
+      "name": "total",
+      "n": 6,
+      "mean": 5205,
+      "p50": 4248,
+      "p90": 8608,
+      "p95": 8608,
+      "p99": 8608,
+      "max": 8608,
+      "min": 3066,
+      "values": [
+        3066,
+        3137,
+        4248,
+        5805,
+        6367,
+        8608
+      ]
+    },
+    "ack": {
+      "name": "ack",
+      "n": 6,
+      "mean": 24,
+      "p50": 21,
+      "p90": 33,
+      "p95": 33,
+      "p99": 33,
+      "max": 33,
+      "min": 19,
+      "values": [
+        19,
+        20,
+        21,
+        25,
+        26,
+        33
+      ]
+    },
+    "firstEvent": {
+      "name": "firstEvent",
+      "n": 6,
+      "mean": 870,
+      "p50": 790,
+      "p90": 1320,
+      "p95": 1320,
+      "p99": 1320,
+      "max": 1320,
+      "min": 744,
+      "values": [
+        744,
+        769,
+        790,
+        794,
+        801,
+        1320
+      ]
+    },
+    "lifecycleStart": {
+      "name": "lifecycleStart",
+      "n": 6,
+      "mean": 870,
+      "p50": 790,
+      "p90": 1320,
+      "p95": 1320,
+      "p99": 1320,
+      "max": 1320,
+      "min": 744,
+      "values": [
+        744,
+        769,
+        790,
+        794,
+        801,
+        1320
+      ]
+    },
+    "firstText": {
+      "name": "firstText",
+      "n": 6,
+      "mean": 5089,
+      "p50": 4153,
+      "p90": 8497,
+      "p95": 8497,
+      "p99": 8497,
+      "max": 8497,
+      "min": 2943,
+      "values": [
+        2943,
+        3036,
+        4153,
+        5652,
+        6252,
+        8497
+      ]
+    },
+    "firstTextFromStart": {
+      "name": "firstTextFromStart",
+      "n": 6,
+      "mean": 5113,
+      "p50": 4172,
+      "p90": 8517,
+      "p95": 8517,
+      "p99": 8517,
+      "max": 8517,
+      "min": 2976,
+      "values": [
+        2976,
+        3062,
+        4172,
+        5677,
+        6273,
+        8517
+      ]
+    },
+    "turnDuration": {
+      "name": "turnDuration",
+      "n": 6,
+      "mean": 5205,
+      "p50": 4248,
+      "p90": 8608,
+      "p95": 8608,
+      "p99": 8608,
+      "max": 8608,
+      "min": 3066,
+      "values": [
+        3066,
+        3137,
+        4248,
+        5805,
+        6367,
+        8608
+      ]
+    },
+    "ackToEnd": {
+      "name": "ackToEnd",
+      "n": 6,
+      "mean": 5181,
+      "p50": 4229,
+      "p90": 8588,
+      "p95": 8588,
+      "p99": 8588,
+      "max": 8588,
+      "min": 3033,
+      "values": [
+        3033,
+        3111,
+        4229,
+        5780,
+        6346,
+        8588
+      ]
+    }
+  }
+}

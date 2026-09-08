@@ -1,0 +1,1289 @@
+import {
+  CheckIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
+  ClockIcon,
+  LockClosedIcon,
+  XMarkIcon,
+} from '@heroicons/react/24/outline';
+import { ModelRuntimeProfile, ProviderName } from '@shared/providers';
+import React from 'react';
+import { createPortal } from 'react-dom';
+import { useDispatch, useSelector } from 'react-redux';
+
+import { getProviderIcon, ProviderIconId } from '../providers/uiRegistry';
+import { authService } from '../services/auth';
+import { i18nService } from '../services/i18n';
+import { RootState } from '../store';
+import type { Model } from '../store/slices/modelSlice';
+import { getModelIdentityKey, isSameModelIdentity, setSelectedModel } from '../store/slices/modelSlice';
+import Modal from './common/Modal';
+
+interface ModelSelectorProps {
+  dropdownDirection?: 'up' | 'down' | 'auto';
+  /**
+   * Controlled mode: the currently selected Model (or `null` for "default").
+   * When provided, the component does NOT read/write Redux global state.
+   */
+  value?: Model | null;
+  /** Controlled mode callback. `null` means the user picked "default". */
+  onChange?: (model: Model | null, meta: ModelSelectorChangeMeta) => void;
+  /** Show a "default" option at the top of the dropdown (controlled mode only). */
+  defaultLabel?: string;
+  /** Disable interaction while the selected model is being persisted. */
+  disabled?: boolean;
+  /** Use a denser trigger for compact toolbars. */
+  compact?: boolean;
+  /** Collapse the trigger to a small icon-only pill when space is tight. */
+  collapsed?: boolean;
+  /** Render the dropdown outside the local stacking context. */
+  portal?: boolean;
+  /** Align the dropdown's trailing edge with the trigger's trailing edge. */
+  alignDropdownToTriggerEnd?: boolean;
+  /** Override the trigger's max width while keeping the default selector behavior. */
+  triggerMaxWidthClassName?: string;
+  /** 数值型 max-width（px，inline style），用于"跟随可用空间连续性收窄"，优先级高于 triggerMaxWidthClassName */
+  triggerMaxWidth?: number | null;
+}
+
+const DROPDOWN_MAX_HEIGHT = 440; // list max-h-72 plus the tab area and current-model footer
+const DROPDOWN_WIDTH = 300;
+const SERVER_DROPDOWN_WIDTH = 480;
+const MODEL_ITEM_HEIGHT = 36; // px-3 py-2 row with a 20px line
+const LIST_VERTICAL_PADDING = 8; // scroll container py-1
+const LIST_MAX_HEIGHT = 288; // default cap for the scrollable model list (18rem)
+const LIST_MIN_HEIGHT = MODEL_ITEM_HEIGHT * 3 + LIST_VERTICAL_PADDING; // never collapse below three rows
+const DROPDOWN_VIEWPORT_MARGIN = 8;
+const DROPDOWN_TRIGGER_GAP = 4; // matches mt-1/mb-1 and the +4 offset in portal mode
+const DROPDOWN_TABS_BLOCK_HEIGHT = 49; // group tabs block: p-2 + p-0.5 + py-1.5 + leading-4 + border-b
+const DROPDOWN_FOOTER_HEIGHT = 33; // current-model footer: py-2 + leading-4 + border-t
+const DROPDOWN_BORDER_HEIGHT = 2;
+const DROPDOWN_MIN_HEIGHT = 180;
+const HOVER_CARD_WIDTH = 220;
+const HOVER_CARD_GAP = 8;
+const HOVER_CARD_VIEWPORT_MARGIN = 8;
+const MODEL_ICON_CLASS_NAME = 'h-[18px] w-[18px]';
+const SERVER_MODEL_CATEGORIES = ['顶级模型', '主力模型', '极速模型'] as const;
+type ServerModelCategory = typeof SERVER_MODEL_CATEGORIES[number];
+
+export const ModelSelectorGroup = {
+  Server: 'server',
+  User: 'user',
+} as const;
+type ModelSelectorGroup = typeof ModelSelectorGroup[keyof typeof ModelSelectorGroup];
+
+export interface ModelSelectorSections {
+  primaryModels: Model[];
+  moreModels: Model[];
+}
+
+export const partitionModelSelectorModels = (models: Model[]): ModelSelectorSections => ({
+  primaryModels: models.filter(model => model.moreModel !== true),
+  moreModels: models.filter(model => model.moreModel === true),
+});
+
+export const countVisibleModelSelectorRows = (
+  models: Model[],
+  moreModelsExpanded: boolean,
+): number => {
+  const sections = partitionModelSelectorModels(models);
+  return sections.primaryModels.length
+    + (sections.moreModels.length > 0 ? 1 : 0)
+    + (moreModelsExpanded ? sections.moreModels.length : 0);
+};
+
+export const shouldRenderSelectedModelUnavailableFallback = (
+  availableModelCount: number,
+  selectedModel: Model | null | undefined,
+  isLoggedIn: boolean,
+): selectedModel is Model & { isServerModel: true } => (
+  isLoggedIn
+  && availableModelCount === 0
+  && selectedModel?.isServerModel === true
+);
+
+export interface ModelSelectorChangeMeta {
+  group: ModelSelectorGroup;
+}
+
+export const ModelAccessPromptKind = {
+  AgenticNotReady: 'agentic_not_ready',
+  Login: 'login',
+  Subscribe: 'subscribe',
+} as const;
+export type ModelAccessPromptKind = typeof ModelAccessPromptKind[keyof typeof ModelAccessPromptKind];
+
+interface ModelAccessPromptModalProps {
+  promptKind: ModelAccessPromptKind;
+  onClose: () => void;
+  titleKey?: string;
+  descriptionKey?: string;
+  primaryButtonKey?: string;
+  showLearnMore?: boolean;
+}
+
+export const ModelAccessPromptModal: React.FC<ModelAccessPromptModalProps> = ({
+  promptKind,
+  onClose,
+  titleKey,
+  descriptionKey,
+  primaryButtonKey,
+  showLearnMore = true,
+}) => {
+  const agenticNotReadyPrompt = promptKind === ModelAccessPromptKind.AgenticNotReady;
+  const loginPrompt = promptKind === ModelAccessPromptKind.Login;
+  const resolvedTitleKey = titleKey ?? (
+    agenticNotReadyPrompt
+      ? 'modelSelectorAgenticNotReadyTitle'
+      : loginPrompt ? 'modelSelectorLoginTitle' : 'modelSelectorSubscribeTitle'
+  );
+  const resolvedDescriptionKey = descriptionKey ?? (
+    agenticNotReadyPrompt
+      ? 'serverModelAgenticNotReady'
+      : loginPrompt ? 'modelSelectorLoginDesc' : 'modelSelectorSubscribeDesc'
+  );
+  const resolvedPrimaryButtonKey = primaryButtonKey ?? (
+    agenticNotReadyPrompt
+      ? 'modelSelectorAgenticNotReadyBtn'
+      : loginPrompt ? 'modelSelectorLoginBtn' : 'modelSelectorSubscribeBtn'
+  );
+
+  const openSubscriptionPage = async () => {
+    onClose();
+    const { getPortalPricingUrl } = await import('../services/endpoints');
+    await window.electron.shell.openExternal(getPortalPricingUrl());
+  };
+
+  const handlePrimary = async () => {
+    if (promptKind === ModelAccessPromptKind.Login) {
+      onClose();
+      await authService.login();
+      return;
+    }
+    if (promptKind === ModelAccessPromptKind.AgenticNotReady) {
+      onClose();
+      return;
+    }
+    await openSubscriptionPage();
+  };
+
+  return (
+    <Modal
+      onClose={onClose}
+      overlayClassName="fixed inset-0 z-[10050] flex items-center justify-center modal-backdrop px-4"
+      className="modal-content w-full max-w-sm rounded-2xl border border-border bg-surface p-5 shadow-modal"
+    >
+      <div className="flex items-start justify-between gap-4">
+        <div>
+          <div className="text-base font-semibold leading-6 text-foreground">
+            {i18nService.t(resolvedTitleKey)}
+          </div>
+          <div className="mt-1.5 text-sm leading-5 text-secondary">
+            {i18nService.t(resolvedDescriptionKey)}
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={onClose}
+          className="-mr-1 -mt-1 rounded-lg p-1 text-secondary transition-colors hover:bg-surface-raised hover:text-foreground"
+          aria-label={i18nService.t('close')}
+        >
+          <XMarkIcon className="h-5 w-5" />
+        </button>
+      </div>
+      <button
+        type="button"
+        onClick={() => { void handlePrimary(); }}
+        className="mt-5 w-full rounded-lg bg-primary px-3 py-2.5 text-sm font-medium text-white transition-colors hover:bg-primary/90"
+      >
+        {i18nService.t(resolvedPrimaryButtonKey)}
+      </button>
+      {loginPrompt && showLearnMore && (
+        <button
+          type="button"
+          onClick={() => { void openSubscriptionPage(); }}
+          className="mt-3 w-full text-center text-sm text-secondary transition-colors hover:text-foreground"
+        >
+          {i18nService.t('modelSelectorLearnMore')}
+        </button>
+      )}
+    </Modal>
+  );
+};
+
+export function resolveDropdownListMaxHeight(
+  availableSpace: number,
+  hasGroupTabs: boolean,
+  hasCurrentModelFooter: boolean,
+): number {
+  const chromeHeight = DROPDOWN_BORDER_HEIGHT
+    + (hasGroupTabs ? DROPDOWN_TABS_BLOCK_HEIGHT : 0)
+    + (hasCurrentModelFooter ? DROPDOWN_FOOTER_HEIGHT : 0);
+  return Math.min(Math.max(availableSpace - chromeHeight, LIST_MIN_HEIGHT), LIST_MAX_HEIGHT);
+}
+
+export function resolveHoverCardTop(
+  desiredTop: number,
+  cardHeight: number,
+  viewportHeight: number,
+  viewportMargin = HOVER_CARD_VIEWPORT_MARGIN,
+): number {
+  const maxTop = Math.max(viewportMargin, viewportHeight - cardHeight - viewportMargin);
+  return Math.min(Math.max(desiredTop, viewportMargin), maxTop);
+}
+
+export function isModelAgenticBlocked(
+  model: Pick<Model, 'agenticReady' | 'isServerModel' | 'runtimeProfile'> | null | undefined,
+): boolean {
+  return model?.isServerModel === true
+    && model.runtimeProfile === ModelRuntimeProfile.MoonshotKimiK3
+    && model.agenticReady !== true;
+}
+
+const MODEL_ICON_PROVIDER_HINTS: Array<{ pattern: RegExp; providerName: ProviderName | ProviderIconId }> = [
+  { pattern: /doubao|豆包/i, providerName: ProviderIconId.Doubao },
+  { pattern: /deepseek/i, providerName: ProviderName.DeepSeek },
+  { pattern: /minimax/i, providerName: ProviderName.Minimax },
+  { pattern: /kimi|moonshot/i, providerName: ProviderName.Moonshot },
+  { pattern: /glm|zhipu/i, providerName: ProviderName.Zhipu },
+  { pattern: /qwen|qwq|qvq/i, providerName: ProviderName.Qwen },
+  { pattern: /claude|anthropic/i, providerName: ProviderName.Anthropic },
+  { pattern: /gemini/i, providerName: ProviderName.Gemini },
+  { pattern: /gpt|openai/i, providerName: ProviderName.OpenAI },
+  { pattern: /hy3|youdao/i, providerName: ProviderName.Youdaozhiyun },
+];
+
+// 天翼云 / GLM 的 logo 是深色位图，深色模式下需要反白；其他 provider 的 logo 保留品牌色不变
+const TIANYI_CLOUD_PATTERN = /天翼|tianyi|ctyun|esurfing|e-?surfing|ecloud|chinatelecom/i;
+const GLM_PATTERN = /^glm/i;
+const needsDarkInvert = (model: Pick<Model, 'name' | 'id' | 'iconUrl'>): boolean =>
+  TIANYI_CLOUD_PATTERN.test(`${model.name} ${model.id ?? ''} ${model.iconUrl ?? ''}`)
+  || GLM_PATTERN.test(`${model.name} ${model.id ?? ''}`);
+
+const ModelSelector: React.FC<ModelSelectorProps> = ({
+  dropdownDirection = 'auto',
+  value,
+  onChange,
+  defaultLabel,
+  disabled = false,
+  compact = false,
+  collapsed = false,
+  portal = false,
+  alignDropdownToTriggerEnd = false,
+  triggerMaxWidthClassName,
+  triggerMaxWidth,
+}) => {
+  const dispatch = useDispatch();
+  const [isOpen, setIsOpen] = React.useState(false);
+  const [resolvedDirection, setResolvedDirection] = React.useState<'up' | 'down'>('down');
+  const [portalStyle, setPortalStyle] = React.useState<React.CSSProperties>({});
+  const [listMaxHeight, setListMaxHeight] = React.useState<number>(LIST_MAX_HEIGHT);
+  const [activeGroup, setActiveGroup] = React.useState<ModelSelectorGroup>(ModelSelectorGroup.Server);
+  const [moreModelsExpanded, setMoreModelsExpanded] = React.useState(false);
+  const [activeServerCategory, setActiveServerCategory] = React.useState<ServerModelCategory>('顶级模型');
+  const containerRef = React.useRef<HTMLDivElement>(null);
+  const dropdownRef = React.useRef<HTMLDivElement>(null);
+  const scrollContainerRef = React.useRef<HTMLDivElement>(null);
+  const selectedItemRef = React.useRef<HTMLButtonElement | null>(null);
+  const moreModelsSectionRef = React.useRef<HTMLDivElement>(null);
+  const revealMoreModelsOnExpandRef = React.useRef(false);
+  const serverModelItemRefs = React.useRef<Record<string, HTMLButtonElement | null>>({});
+  const categoryRefs = React.useRef<Record<ServerModelCategory, HTMLDivElement | null>>({
+    '顶级模型': null,
+    '主力模型': null,
+    '极速模型': null,
+  });
+  const isScrollingProgrammatically = React.useRef(false);
+  const [isThinkingMenuOpen, setIsThinkingMenuOpen] = React.useState(false);
+  const [thinkingMenuStyle, setThinkingMenuStyle] = React.useState<React.CSSProperties>({});
+  const thinkingMenuRef = React.useRef<HTMLDivElement>(null);
+  const hoverCloseTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [hoveredModel, setHoveredModel] = React.useState<Model | null>(null);
+  const [hoverCardStyle, setHoverCardStyle] = React.useState<React.CSSProperties>({});
+  const [restrictedPrompt, setRestrictedPrompt] = React.useState<ModelAccessPromptKind | null>(null);
+  const hoverCardRef = React.useRef<HTMLDivElement>(null);
+  const hoverTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const controlled = onChange !== undefined;
+  const globalSelectedModel = useSelector((state: RootState) => state.model.defaultSelectedModel);
+  const currentAgentId = useSelector((state: RootState) => state.agent.currentAgentId);
+  const isLoggedIn = useSelector((state: RootState) => state.auth.isLoggedIn);
+  const selectedModel = controlled ? value ?? null : globalSelectedModel;
+  const selectedModelKey = selectedModel ? getModelIdentityKey(selectedModel) : '';
+  const availableModels = useSelector((state: RootState) => state.model.availableModels);
+  const serverModels = availableModels.filter(m => m.isServerModel && !m.hideInUI && (m.modelType == null || m.modelType === 1));
+  const userModels = availableModels.filter(m => !m.isServerModel);
+  const modelGroups = [
+    ...(serverModels.length > 0
+      ? [{ key: ModelSelectorGroup.Server, label: i18nService.t('modelGroupServer') }]
+      : []),
+    ...(userModels.length > 0
+      ? [{ key: ModelSelectorGroup.User, label: i18nService.t('modelGroupUser') }]
+      : []),
+  ];
+  const shouldShowGroupTabs = serverModels.length > 0;
+  const isGroupAvailable = (group: ModelSelectorGroup): boolean => (
+    group === ModelSelectorGroup.Server ? serverModels.length > 0 : userModels.length > 0
+  );
+  const getModelGroup = (model: Model | null): ModelSelectorGroup | null => {
+    if (!model) return null;
+    return model.isServerModel ? ModelSelectorGroup.Server : ModelSelectorGroup.User;
+  };
+  const selectedModelGroup = getModelGroup(selectedModel);
+  const showCurrentModelFooter = shouldShowGroupTabs && selectedModel !== null && selectedModelGroup !== null;
+  const getPreferredGroup = (): ModelSelectorGroup => {
+    const selectedGroup = getModelGroup(selectedModel);
+    if (selectedGroup && isGroupAvailable(selectedGroup)) return selectedGroup;
+    return serverModels.length > 0 ? ModelSelectorGroup.Server : ModelSelectorGroup.User;
+  };
+  const visibleGroup = isGroupAvailable(activeGroup) ? activeGroup : getPreferredGroup();
+  const visibleModels = shouldShowGroupTabs
+    ? (visibleGroup === ModelSelectorGroup.Server ? serverModels : userModels)
+    : availableModels;
+  const visibleSections = partitionModelSelectorModels(visibleModels);
+  const isActuallyRestrictedModel = (model: Model) => (
+    model.accessible === false && model.providerKey !== ProviderName.LobsteraiServer
+  );
+  // Keep the list height identical across tabs so switching never resizes the dropdown.
+  const largestGroupRowCount = Math.max(
+    countVisibleModelSelectorRows(serverModels, moreModelsExpanded),
+    countVisibleModelSelectorRows(userModels, moreModelsExpanded),
+  ) + (defaultLabel ? 1 : 0);
+  const stableListMinHeight = shouldShowGroupTabs
+    ? Math.min(largestGroupRowCount * MODEL_ITEM_HEIGHT + LIST_VERTICAL_PADDING, LIST_MAX_HEIGHT)
+    : undefined;
+  const showSelectedModelUnavailableFallback = shouldRenderSelectedModelUnavailableFallback(
+    availableModels.length,
+    selectedModel,
+    isLoggedIn,
+  );
+  const selectedModelUnavailableFallbackLogKey = showSelectedModelUnavailableFallback
+    ? `${selectedModel.providerKey ?? ''}:${selectedModel.id}`
+    : '';
+  const selectedModelUnavailableFallbackLogKeyRef = React.useRef('');
+  const triggerMaxWidthClass = triggerMaxWidthClassName ?? (compact ? 'max-w-[220px]' : 'max-w-[280px]');
+  const triggerClassName = compact
+    ? `space-x-1.5 px-2 py-1 rounded-lg ${triggerMaxWidthClass}`
+    : `space-x-2 px-3 py-1.5 rounded-xl ${triggerMaxWidthClass}`;
+  const triggerTextClassName = compact
+    ? 'font-normal text-[13px] leading-5'
+    : 'font-medium text-sm';
+  const triggerIconClassName = compact ? 'h-3.5 w-3.5' : 'h-4 w-4';
+  const resolveModelIconProviderKey = (model: Model): string => {
+    const providerKey = model.providerKey?.trim();
+    if (providerKey && providerKey !== ProviderName.LobsteraiServer) return providerKey;
+
+    const searchableText = `${model.name} ${model.id}`;
+    return MODEL_ICON_PROVIDER_HINTS.find(({ pattern }) => pattern.test(searchableText))?.providerName
+      ?? providerKey
+      ?? '';
+  };
+  const renderProviderIcon = (model: Model): React.ReactNode => {
+    const icon = getProviderIcon(resolveModelIconProviderKey(model));
+    if (!React.isValidElement<{ className?: string }>(icon)) return icon;
+
+    const existingClassName = icon.props.className ? `${icon.props.className} ` : '';
+    return React.cloneElement(icon, {
+      className: `${existingClassName}${MODEL_ICON_CLASS_NAME}`,
+    });
+  };
+
+  const isServerGroupVisible = visibleGroup === ModelSelectorGroup.Server && serverModels.length > 0;
+  const shouldRenderDropdownInPortal = portal || isServerGroupVisible;
+
+  const getServerModelCategory = (model: Model): ServerModelCategory | null => {
+    if (model.group === '3') return '顶级模型';
+    if (model.group === '2') return '主力模型';
+    if (model.group === '1') return '极速模型';
+    return null;
+  };
+
+  const serverModelsByCategory = React.useMemo(() => {
+    const categories: Record<ServerModelCategory, Model[]> = {
+      '顶级模型': [],
+      '主力模型': [],
+      '极速模型': [],
+    };
+
+    serverModels.forEach(model => {
+      const category = getServerModelCategory(model);
+      if (category) {
+        categories[category].push(model);
+      }
+    });
+
+    SERVER_MODEL_CATEGORIES.forEach(category => {
+      categories[category].sort((a, b) => (a.sortOrder ?? 999) - (b.sortOrder ?? 999));
+    });
+
+    return categories;
+  }, [serverModels]);
+
+  // 点击外部区域关闭下拉框
+  React.useEffect(() => {
+    const handleClickOutside = (event: MouseEvent) => {
+      const target = event.target as Node;
+      const isInsideTrigger = containerRef.current?.contains(target);
+      const isInsideDropdown = dropdownRef.current?.contains(target);
+
+      if (!isInsideTrigger && !isInsideDropdown) {
+        setIsOpen(false);
+      }
+    };
+
+    if (isOpen) {
+      document.addEventListener('mousedown', handleClickOutside, true);
+    }
+
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside, true);
+    };
+  }, [isOpen]);
+
+  const resolveDirection = React.useCallback(() => {
+    if (dropdownDirection !== 'auto') return dropdownDirection;
+    if (!containerRef.current) return 'down';
+    const rect = containerRef.current.getBoundingClientRect();
+    const spaceBelow = window.innerHeight - rect.bottom;
+    return spaceBelow < DROPDOWN_MAX_HEIGHT && rect.top > spaceBelow ? 'up' : 'down';
+  }, [dropdownDirection]);
+
+  const resolveListMaxHeight = React.useCallback((direction: 'up' | 'down'): number => {
+    const container = containerRef.current;
+    if (!container) return LIST_MAX_HEIGHT;
+    const rect = container.getBoundingClientRect();
+    let topBoundary = 0;
+    let bottomBoundary = window.innerHeight;
+    if (!portal) {
+      // The in-place dropdown is clipped by overflow ancestors (e.g. the app
+      // shell below the window title bar), so clamp against them as well.
+      for (let el = container.parentElement; el && el !== document.body; el = el.parentElement) {
+        if (window.getComputedStyle(el).overflowY === 'visible') continue;
+        const ancestorRect = el.getBoundingClientRect();
+        topBoundary = Math.max(topBoundary, ancestorRect.top);
+        bottomBoundary = Math.min(bottomBoundary, ancestorRect.bottom);
+      }
+    }
+    const availableSpace = (direction === 'up'
+      ? rect.top - topBoundary
+      : bottomBoundary - rect.bottom) - DROPDOWN_TRIGGER_GAP - DROPDOWN_VIEWPORT_MARGIN;
+    return resolveDropdownListMaxHeight(availableSpace, shouldShowGroupTabs, showCurrentModelFooter);
+  }, [portal, shouldShowGroupTabs, showCurrentModelFooter]);
+
+  const updatePortalPosition = React.useCallback((direction: 'up' | 'down') => {
+    if (!containerRef.current) return;
+    const rect = containerRef.current.getBoundingClientRect();
+    const dropdownWidth = isServerGroupVisible ? SERVER_DROPDOWN_WIDTH : DROPDOWN_WIDTH;
+    const desiredLeft = alignDropdownToTriggerEnd
+      ? rect.right - dropdownWidth
+      : rect.left;
+    const left = Math.min(
+      Math.max(desiredLeft, DROPDOWN_VIEWPORT_MARGIN),
+      window.innerWidth - dropdownWidth - DROPDOWN_VIEWPORT_MARGIN
+    );
+    const availableHeight = direction === 'up'
+      ? rect.top - DROPDOWN_VIEWPORT_MARGIN - DROPDOWN_TRIGGER_GAP
+      : window.innerHeight - rect.bottom - DROPDOWN_VIEWPORT_MARGIN - DROPDOWN_TRIGGER_GAP;
+    const nextStyle: React.CSSProperties = {
+      left,
+      position: 'fixed',
+      width: dropdownWidth,
+      zIndex: 10000,
+      maxHeight: Math.min(
+        Math.max(DROPDOWN_MIN_HEIGHT, Math.floor(availableHeight)),
+        DROPDOWN_MAX_HEIGHT,
+      ),
+    };
+
+    if (direction === 'up') {
+      nextStyle.bottom = window.innerHeight - rect.top + DROPDOWN_TRIGGER_GAP;
+    } else {
+      nextStyle.top = rect.bottom + DROPDOWN_TRIGGER_GAP;
+    }
+
+    setPortalStyle(nextStyle);
+  }, [alignDropdownToTriggerEnd, isServerGroupVisible]);
+
+  React.useEffect(() => {
+    if (!isOpen) return;
+
+    setListMaxHeight(resolveListMaxHeight(resolvedDirection));
+    const handlePositionUpdate = (event?: Event) => {
+      // Scrolls inside the dropdown itself (e.g. the model list) do not move the trigger.
+      if (event && event.target instanceof Node && dropdownRef.current?.contains(event.target)) return;
+      if (shouldRenderDropdownInPortal) updatePortalPosition(resolvedDirection);
+      setListMaxHeight(resolveListMaxHeight(resolvedDirection));
+    };
+    window.addEventListener('resize', handlePositionUpdate);
+    window.addEventListener('scroll', handlePositionUpdate, true);
+
+    return () => {
+      window.removeEventListener('resize', handlePositionUpdate);
+      window.removeEventListener('scroll', handlePositionUpdate, true);
+    };
+  }, [isOpen, resolvedDirection, shouldRenderDropdownInPortal, updatePortalPosition, resolveListMaxHeight]);
+
+  React.useLayoutEffect(() => {
+    if (!isOpen || !selectedModelKey || isServerGroupVisible) return;
+
+    const scrollContainer = scrollContainerRef.current;
+    const selectedItem = selectedItemRef.current;
+    if (!scrollContainer || !selectedItem || !scrollContainer.contains(selectedItem)) return;
+
+    const containerRect = scrollContainer.getBoundingClientRect();
+    const selectedRect = selectedItem.getBoundingClientRect();
+    const selectedOffsetTop = selectedRect.top - containerRect.top + scrollContainer.scrollTop;
+    const targetScrollTop = selectedOffsetTop - ((scrollContainer.clientHeight - selectedItem.offsetHeight) / 2);
+    const maxScrollTop = Math.max(0, scrollContainer.scrollHeight - scrollContainer.clientHeight);
+    scrollContainer.scrollTop = Math.min(Math.max(0, targetScrollTop), maxScrollTop);
+  }, [isOpen, selectedModelKey, visibleGroup, visibleModels.length, isServerGroupVisible, listMaxHeight]);
+
+  React.useEffect(() => {
+    if (!isOpen || !isServerGroupVisible || !selectedModel) return;
+
+    const selectedCategory = getServerModelCategory(selectedModel);
+    if (selectedCategory) {
+      setActiveServerCategory(selectedCategory);
+    }
+
+    const timer = setTimeout(() => {
+      const selectedItem = serverModelItemRefs.current[getModelIdentityKey(selectedModel)];
+      const scrollContainer = scrollContainerRef.current;
+      if (!selectedItem || !scrollContainer || !scrollContainer.contains(selectedItem)) return;
+
+      isScrollingProgrammatically.current = true;
+      selectedItem.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      setTimeout(() => {
+        isScrollingProgrammatically.current = false;
+      }, 800);
+    }, 100);
+
+    return () => clearTimeout(timer);
+  }, [isOpen, isServerGroupVisible, selectedModel]);
+
+  React.useEffect(() => {
+    const scrollContainer = scrollContainerRef.current;
+    if (!scrollContainer || !isOpen || !isServerGroupVisible) return;
+
+    let scrollTimeout: ReturnType<typeof setTimeout> | undefined;
+    const handleScroll = () => {
+      if (isScrollingProgrammatically.current) return;
+      if (scrollTimeout) clearTimeout(scrollTimeout);
+
+      scrollTimeout = setTimeout(() => {
+        const containerRect = scrollContainer.getBoundingClientRect();
+        let closestCategory: ServerModelCategory | null = null;
+        let minDistance = Infinity;
+
+        for (const category of SERVER_MODEL_CATEGORIES) {
+          const categoryElement = categoryRefs.current[category];
+          if (!categoryElement) continue;
+
+          const rect = categoryElement.getBoundingClientRect();
+          const distance = Math.abs(rect.top - containerRect.top);
+          if (distance < minDistance && rect.top <= containerRect.top + 50) {
+            minDistance = distance;
+            closestCategory = category;
+          }
+        }
+
+        if (closestCategory) {
+          setActiveServerCategory(closestCategory);
+        }
+      }, 100);
+    };
+
+    scrollContainer.addEventListener('scroll', handleScroll);
+    return () => {
+      scrollContainer.removeEventListener('scroll', handleScroll);
+      if (scrollTimeout) clearTimeout(scrollTimeout);
+    };
+  }, [isOpen, isServerGroupVisible]);
+
+  React.useLayoutEffect(() => {
+    if (!isOpen || !moreModelsExpanded || !revealMoreModelsOnExpandRef.current) return;
+
+    const scrollContainer = scrollContainerRef.current;
+    const moreModelsSection = moreModelsSectionRef.current;
+    if (!scrollContainer || !moreModelsSection) return;
+    revealMoreModelsOnExpandRef.current = false;
+
+    const containerRect = scrollContainer.getBoundingClientRect();
+    const sectionRect = moreModelsSection.getBoundingClientRect();
+    const sectionTop = sectionRect.top - containerRect.top + scrollContainer.scrollTop;
+    const sectionBottom = sectionTop + sectionRect.height;
+    const viewportTop = scrollContainer.scrollTop;
+    const viewportBottom = viewportTop + scrollContainer.clientHeight;
+    if (sectionTop >= viewportTop && sectionBottom <= viewportBottom) return;
+
+    const targetScrollTop = sectionRect.height <= scrollContainer.clientHeight
+      ? sectionBottom - scrollContainer.clientHeight
+      : sectionTop;
+    const maxScrollTop = Math.max(0, scrollContainer.scrollHeight - scrollContainer.clientHeight);
+    scrollContainer.scrollTop = Math.min(Math.max(0, targetScrollTop), maxScrollTop);
+  }, [isOpen, moreModelsExpanded]);
+
+  const toggleOpen = () => {
+    if (disabled) return;
+    if (!isOpen) {
+      const nextDirection = resolveDirection();
+      setResolvedDirection(nextDirection);
+      setListMaxHeight(resolveListMaxHeight(nextDirection));
+      if (shouldRenderDropdownInPortal) {
+        updatePortalPosition(nextDirection);
+      }
+      const preferredGroup = getPreferredGroup();
+      setActiveGroup(preferredGroup);
+      setMoreModelsExpanded(
+        selectedModel?.moreModel === true && getModelGroup(selectedModel) === preferredGroup,
+      );
+      setIsOpen(true);
+    } else {
+      setIsOpen(false);
+    }
+  };
+
+  const handleModelSelect = (model: Model | null) => {
+    if (disabled) return;
+    if (isModelAgenticBlocked(model)) {
+      setRestrictedPrompt(ModelAccessPromptKind.AgenticNotReady);
+      setHoveredModel(null);
+      setIsOpen(false);
+      return;
+    }
+    if (model && isActuallyRestrictedModel(model)) {
+      setRestrictedPrompt(isLoggedIn ? ModelAccessPromptKind.Subscribe : ModelAccessPromptKind.Login);
+      setHoveredModel(null);
+      setIsOpen(false);
+      return;
+    }
+    if (controlled) {
+      onChange(model, { group: getModelGroup(model) ?? visibleGroup });
+    } else if (model) {
+      dispatch(setSelectedModel({ agentId: currentAgentId, model }));
+    }
+    setRestrictedPrompt(null);
+    setIsOpen(false);
+  };
+
+  React.useEffect(() => {
+    if (!isOpen) {
+      setHoveredModel(null);
+    }
+  }, [isOpen]);
+
+  React.useEffect(() => {
+    if (
+      isOpen
+      && selectedModel?.moreModel === true
+      && selectedModelGroup === visibleGroup
+    ) {
+      setMoreModelsExpanded(true);
+    }
+  }, [isOpen, selectedModel?.moreModel, selectedModelGroup, visibleGroup]);
+
+  React.useLayoutEffect(() => {
+    if (!hoveredModel || !hoverCardRef.current) return;
+
+    const cardRect = hoverCardRef.current.getBoundingClientRect();
+    const currentTop = typeof hoverCardStyle.top === 'number'
+      ? hoverCardStyle.top
+      : cardRect.top;
+    const nextTop = resolveHoverCardTop(currentTop, cardRect.height, window.innerHeight);
+
+    if (Math.abs(nextTop - currentTop) < 0.5) return;
+    setHoverCardStyle(style => ({ ...style, top: nextTop }));
+  }, [hoveredModel, hoverCardStyle.top]);
+
+  React.useLayoutEffect(() => {
+    if (!isThinkingMenuOpen || !thinkingMenuRef.current) return;
+    const menuRect = thinkingMenuRef.current.getBoundingClientRect();
+    const nextTop = resolveHoverCardTop(
+      menuRect.top,
+      menuRect.height,
+      window.innerHeight,
+    );
+    if (Math.abs(nextTop - menuRect.top) < 0.5) return;
+    setThinkingMenuStyle(style => ({ ...style, top: nextTop }));
+  }, [isThinkingMenuOpen, thinkingMenuStyle.left]);
+
+  React.useEffect(() => {
+    if (!isOpen) return;
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      if (isThinkingMenuOpen) {
+        setIsThinkingMenuOpen(false);
+      } else {
+        setIsOpen(false);
+      }
+    };
+    document.addEventListener('keydown', handleEscape);
+    return () => document.removeEventListener('keydown', handleEscape);
+  }, [isOpen, isThinkingMenuOpen]);
+
+  React.useEffect(() => () => {
+    if (hoverTimerRef.current) clearTimeout(hoverTimerRef.current);
+    if (hoverCloseTimerRef.current) clearTimeout(hoverCloseTimerRef.current);
+  }, []);
+
+  React.useEffect(() => {
+    if (!showSelectedModelUnavailableFallback) {
+      selectedModelUnavailableFallbackLogKeyRef.current = '';
+      return;
+    }
+    if (selectedModelUnavailableFallbackLogKeyRef.current === selectedModelUnavailableFallbackLogKey) {
+      return;
+    }
+    selectedModelUnavailableFallbackLogKeyRef.current = selectedModelUnavailableFallbackLogKey;
+    const message = `preserving stale server model display while authenticated model list is empty: ${selectedModelUnavailableFallbackLogKey}`;
+    console.debug(`[ModelSelector] ${message}`);
+    try {
+      window.electron?.log?.fromRenderer?.('debug', 'ModelSelector', message);
+    } catch {
+      // Diagnostics only.
+    }
+  }, [
+    selectedModelUnavailableFallbackLogKey,
+    showSelectedModelUnavailableFallback,
+  ]);
+  // 如果没有可用模型，显示提示
+  if (availableModels.length === 0) {
+    if (showSelectedModelUnavailableFallback) {
+      return (
+        <div ref={containerRef} className="relative cursor-wait">
+          <button
+            type="button"
+            disabled
+            aria-disabled="true"
+            className={`flex min-w-0 items-center overflow-hidden text-foreground transition-colors disabled:cursor-wait disabled:opacity-70 ${triggerClassName}`}
+          >
+            <span className="flex h-[18px] w-[18px] shrink-0 items-center justify-center text-secondary">
+              {renderProviderIcon(selectedModel)}
+            </span>
+            <span className={`${triggerTextClassName} min-w-0 truncate`}>{selectedModel.name}</span>
+            <ChevronDownIcon className={`${triggerIconClassName} shrink-0 dark:text-claude-darkTextSecondary text-claude-textSecondary`} />
+          </button>
+        </div>
+      );
+    }
+
+    return (
+      <div className="px-3 py-1.5 rounded-xl bg-surface text-secondary text-sm">
+        {i18nService.t('modelSelectorNoModels')}
+      </div>
+    );
+  }
+
+  const dropdownPositionClass = resolvedDirection === 'up'
+    ? 'bottom-full mb-1'
+    : 'top-full mt-1';
+  const dropdownAlignmentClass = alignDropdownToTriggerEnd ? 'right-0' : 'left-0';
+
+  const isSelected = (model: Model): boolean => {
+    if (!selectedModel) return false;
+    return isSameModelIdentity(model, selectedModel);
+  };
+  const triggerMaxWidthClassNameOrDefault = triggerMaxWidthClassName ?? (compact ? 'max-w-[220px]' : 'max-w-[280px]');
+  const triggerBodyClassName = collapsed
+    ? 'h-8 w-8 shrink-0 justify-center rounded-lg'
+    : triggerClassName;
+
+  const handleModelHover = (model: Model, event: React.MouseEvent<HTMLButtonElement>) => {
+    if (hoverTimerRef.current) clearTimeout(hoverTimerRef.current);
+    const itemRect = event.currentTarget.getBoundingClientRect();
+    hoverTimerRef.current = setTimeout(() => {
+      if (
+        !model.description
+        && !model.costMultiplier
+        && !model.supportsImage
+        && !model.supportsThinking
+        && !isModelAgenticBlocked(model)
+      ) {
+        setHoveredModel(null);
+        return;
+      }
+      const dropdownEl = dropdownRef.current;
+      if (!dropdownEl) return;
+      const dropdownRect = dropdownEl.getBoundingClientRect();
+      const spaceRight = window.innerWidth - dropdownRect.right;
+      const style: React.CSSProperties = {
+        position: 'fixed',
+        top: itemRect.top,
+        zIndex: 10001,
+      };
+      if (spaceRight >= HOVER_CARD_WIDTH + HOVER_CARD_GAP) {
+        style.left = dropdownRect.right + HOVER_CARD_GAP;
+      } else {
+        style.right = window.innerWidth - dropdownRect.left + HOVER_CARD_GAP;
+      }
+      setHoverCardStyle(style);
+      setHoveredModel(model);
+    }, 200);
+  };
+
+  const handleModelHoverEnd = () => {
+    if (hoverTimerRef.current) {
+      clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+    setHoveredModel(null);
+  };
+
+  const renderModelItem = (model: Model) => {
+    const selected = isSelected(model);
+    const agenticBlocked = isModelAgenticBlocked(model);
+    const restricted = isActuallyRestrictedModel(model);
+    const blocked = restricted || agenticBlocked;
+
+    return (
+      <button
+        ref={selected ? selectedItemRef : undefined}
+        type="button"
+        key={getModelIdentityKey(model)}
+        onClick={() => handleModelSelect(model)}
+        onMouseEnter={(e) => handleModelHover(model, e)}
+        onMouseLeave={handleModelHoverEnd}
+        aria-disabled={blocked}
+        className={`w-full px-3 py-2 text-left dark:text-claude-darkText text-claude-text flex items-center gap-2.5 transition-colors ${
+          blocked
+            ? 'cursor-pointer opacity-60 dark:hover:bg-claude-darkSurfaceHover hover:bg-claude-surfaceHover'
+            : selected
+              ? 'bg-primary/10 dark:bg-primary/15'
+              : 'dark:hover:bg-claude-darkSurfaceHover hover:bg-claude-surfaceHover'
+        }`}
+      >
+        <span className="flex h-5 w-5 shrink-0 items-center justify-center text-secondary">
+          {renderProviderIcon(model)}
+        </span>
+        <span className={`min-w-0 truncate text-[13px] leading-5 ${selected ? 'font-medium' : 'font-normal'}`}>
+          {model.name}
+        </span>
+        {model.costMultiplier != null && model.costMultiplier > 0 && (
+          <span className="shrink-0 text-[11px] text-secondary whitespace-nowrap">
+            x{model.costMultiplier}
+          </span>
+        )}
+        <span className="flex-1" />
+        {model.supportsImage && (
+          <span className="shrink-0 rounded-md bg-surface-raised px-1.5 py-0.5 text-[10px] font-medium leading-none text-secondary">
+            {i18nService.t('modelSupportsImageInputBadge')}
+          </span>
+        )}
+        {agenticBlocked && (
+          <span className="flex shrink-0 items-center gap-1 rounded-md bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium leading-none text-amber-700 dark:text-amber-300">
+            <ClockIcon className="h-3 w-3" />
+            {i18nService.t('modelSelectorAgenticVerifyingBadge')}
+          </span>
+        )}
+        {restricted && !agenticBlocked && (
+          <LockClosedIcon className="h-3.5 w-3.5 shrink-0 text-secondary" />
+        )}
+        {selected && !blocked && (
+          <CheckIcon className="h-4 w-4 shrink-0 text-primary" strokeWidth={2.5} />
+        )}
+      </button>
+    );
+  };
+
+  const renderModelRows = (models: Model[]) => {
+    const accessibleModels = models.filter(model => model.accessible !== false);
+    const restrictedModels = models.filter(model => model.accessible === false);
+    return (
+      <>
+        {accessibleModels.map(renderModelItem)}
+        {restrictedModels.length > 0 && (
+          <div>{restrictedModels.map(renderModelItem)}</div>
+        )}
+      </>
+    );
+  };
+
+  const renderMoreModelsSection = () => {
+    if (visibleSections.moreModels.length === 0) return null;
+    const handleToggle = () => {
+      const nextExpanded = !moreModelsExpanded;
+      revealMoreModelsOnExpandRef.current = nextExpanded;
+      setMoreModelsExpanded(nextExpanded);
+    };
+    return (
+      <div ref={moreModelsSectionRef}>
+        <button
+          type="button"
+          aria-expanded={moreModelsExpanded}
+          onClick={handleToggle}
+          className="mx-2 flex w-[calc(100%-1rem)] items-center justify-between rounded-lg bg-surface-raised px-3 py-2 text-left text-[13px] font-semibold leading-5 text-foreground transition-colors hover:bg-surface-hover"
+        >
+          <span>{i18nService.t('modelSelectorMoreModels')}</span>
+          <ChevronDownIcon
+            className={`h-4 w-4 shrink-0 text-secondary transition-transform ${moreModelsExpanded ? 'rotate-180' : ''}`}
+          />
+        </button>
+        {moreModelsExpanded && renderModelRows(visibleSections.moreModels)}
+      </div>
+    );
+  };
+
+  const renderServerModelIcon = (model: Model) => (
+    <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+      {model.iconUrl ? (
+        <img
+          src={model.iconUrl}
+          alt={model.name}
+          className={`h-5 w-5 rounded object-cover ${needsDarkInvert(model) ? 'dark:brightness-0 dark:invert' : ''}`}
+        />
+      ) : (
+        renderProviderIcon(model)
+      )}
+    </span>
+  );
+
+  const renderServerModelItem = (model: Model) => {
+    const selected = isSelected(model);
+    const restricted = model.accessible === false;
+
+    return (
+      <div key={getModelIdentityKey(model)} className="px-1.5">
+        <button
+          ref={(el) => {
+            serverModelItemRefs.current[getModelIdentityKey(model)] = el;
+            if (selected) {
+              selectedItemRef.current = el;
+            }
+          }}
+          type="button"
+          onClick={() => handleModelSelect(model)}
+          aria-disabled={restricted}
+          className={`group flex h-16 w-full items-start gap-2.5 rounded-lg px-3 py-3 text-left transition-colors ${
+            restricted
+              ? 'cursor-pointer opacity-60 hover:bg-[#F5F6F7] dark:hover:bg-claude-darkSurfaceHover'
+              : selected
+                ? 'bg-[#EBEDF0] dark:bg-[#212C46]'
+                : 'hover:bg-[#F5F6F7] dark:hover:bg-claude-darkSurfaceHover'
+          }`}
+        >
+          <span className="mt-0.5">{renderServerModelIcon(model)}</span>
+          <span className="min-w-0 flex-1">
+            <span className="flex h-5 items-center gap-1.5">
+              <span className="truncate text-[15px] leading-5 text-[#2B2B2B] dark:text-claude-darkText" style={{ fontFamily: 'PingFang SC' }}>{model.name}</span>
+              {model.tags && model.tags.length > 0 && model.tags.map((tag, index) => (
+                <span
+                  key={index}
+                  className="shrink-0 rounded-[10px] bg-[#EAEAEA] px-[6px] py-[3px] text-[10px] font-medium leading-none text-[#6B6B6B] dark:bg-[rgba(141,141,141,0.1)] dark:text-claude-darkTextSecondary"
+                  style={{ display: 'flex', flexDirection: 'column' }}
+                >
+                  {tag}
+                </span>
+              ))}
+            </span>
+            {model.description && (
+              <span className="mt-1 block truncate text-xs leading-4 text-[#AAAAAA] dark:text-claude-darkTextSecondary">
+                {model.description}
+              </span>
+            )}
+          </span>
+          {model.priceIndex !== undefined && (
+            <span className={`mt-2 flex shrink-0 items-center justify-center rounded text-xs px-1.5 py-[3px] ${
+              selected ? 'bg-white/80 dark:bg-white/[0.56] font-semibold text-[#294AFB]' : 'bg-[#EAEAEA] font-normal text-[#6B6B6B] dark:bg-claude-darkSurfaceHover dark:text-claude-darkTextSecondary'
+            }`}
+            >
+              {model.priceIndex}
+            </span>
+          )}
+          {restricted && (
+            <LockClosedIcon className="mt-2 h-3.5 w-3.5 shrink-0 text-secondary" />
+          )}
+        </button>
+      </div>
+    );
+  };
+
+  const renderServerCategoryDivider = (category: ServerModelCategory) => (
+    <div className="flex h-10 items-center gap-2 px-3.5">
+      <span className="h-3.5 w-1 rounded-sm bg-[#294AFB]" />
+      <span className="text-base font-semibold leading-6 text-[#1A1A1A] dark:text-claude-darkText">{category}</span>
+      <span className="h-px flex-1 bg-[#EAEAEA] dark:bg-claude-darkBorder" />
+    </div>
+  );
+
+  const renderEmptyServerCategory = () => (
+    <div className="flex h-11 items-center justify-center text-sm leading-5 text-[#AAAAAA] dark:text-claude-darkTextSecondary">
+      企业暂未开通
+    </div>
+  );
+
+  const handleServerCategoryClick = (category: ServerModelCategory) => {
+    setActiveServerCategory(category);
+    const categoryElement = categoryRefs.current[category];
+    const scrollContainer = scrollContainerRef.current;
+    if (!categoryElement || !scrollContainer) return;
+
+    const containerRect = scrollContainer.getBoundingClientRect();
+    const categoryRect = categoryElement.getBoundingClientRect();
+    const targetScrollTop = categoryRect.top - containerRect.top + scrollContainer.scrollTop;
+    const maxScrollTop = Math.max(0, scrollContainer.scrollHeight - scrollContainer.clientHeight);
+
+    isScrollingProgrammatically.current = true;
+    scrollContainer.scrollTo({
+      top: Math.min(Math.max(0, targetScrollTop), maxScrollTop),
+      behavior: 'smooth',
+    });
+    setTimeout(() => {
+      isScrollingProgrammatically.current = false;
+    }, 800);
+  };
+
+  const renderServerCategoryTabs = () => (
+    <div className="relative flex shrink-0 bg-white px-4 dark:bg-claude-darkSurface">
+      {SERVER_MODEL_CATEGORIES.map(category => {
+        const active = activeServerCategory === category;
+        return (
+          <button
+            type="button"
+            key={category}
+            role="tab"
+            aria-selected={active}
+            onMouseDown={(event) => {
+              event.preventDefault();
+              handleServerCategoryClick(category);
+            }}
+            onClick={(event) => {
+              if (event.detail === 0) {
+                handleServerCategoryClick(category);
+              }
+            }}
+            className={`relative flex-1 cursor-pointer select-none px-4 py-4 text-sm transition-colors [-webkit-app-region:no-drag] ${
+              active ? 'font-semibold text-[#244BFF] dark:text-white' : 'font-normal text-[#6B6B6B] dark:text-claude-darkTextSecondary hover:text-[#2B2B2B] dark:hover:text-claude-darkText'
+            }`}
+          >
+            <span className="pointer-events-none">{category}</span>
+            {active && (
+              <span className="pointer-events-none absolute bottom-0 left-2 right-2 h-0.5 bg-[#244BFF]" />
+            )}
+          </button>
+        );
+      })}
+      {/* 底边线：左右各留出 16px（与容器 px-4 对齐） */}
+      <div className="pointer-events-none absolute bottom-0 left-4 right-4 h-px bg-[rgba(141,141,141,0.1)]" aria-hidden="true" />
+    </div>
+  );
+
+  const renderServerModelList = () => (
+    <div
+      ref={scrollContainerRef}
+      className="model-selector-scroll min-h-0 flex-1 overflow-y-auto bg-white pt-2 dark:bg-claude-darkSurface"
+    >
+      {SERVER_MODEL_CATEGORIES.map(category => (
+        <div
+          key={category}
+          ref={(el) => { categoryRefs.current[category] = el; }}
+        >
+          {renderServerCategoryDivider(category)}
+          {serverModelsByCategory[category].length > 0
+            ? serverModelsByCategory[category].map(renderServerModelItem)
+            : renderEmptyServerCategory()}
+        </div>
+      ))}
+      <div className="h-12" />
+    </div>
+  );
+
+  const renderHoverCard = () => {
+    if (!hoveredModel) return null;
+    const card = (
+      <div ref={hoverCardRef} style={hoverCardStyle} className="w-[220px] rounded-xl border border-border bg-surface shadow-popover p-3 pointer-events-none">
+        <div className="text-[13px] font-semibold text-foreground leading-5">{hoveredModel.name}</div>
+        {hoveredModel.description && (
+          <div className="mt-1 text-[11px] text-secondary leading-4">{hoveredModel.description}</div>
+        )}
+        {isModelAgenticBlocked(hoveredModel) && (
+          <div className="mt-2 rounded-lg bg-amber-500/10 px-2 py-1.5 text-[11px] leading-4 text-amber-700 dark:text-amber-300">
+            {i18nService.t('serverModelAgenticNotReady')}
+          </div>
+        )}
+        {hoveredModel.costMultiplier != null && hoveredModel.costMultiplier > 0 && (
+          <div className="mt-2 text-[11px] text-secondary">
+            ({i18nService.t('modelCostMultiplierLabel')} x{hoveredModel.costMultiplier})
+          </div>
+        )}
+        {(hoveredModel.supportsImage || hoveredModel.supportsThinking) && (
+          <div className="mt-1.5 flex items-center gap-3 text-[11px] text-emerald-600">
+            {hoveredModel.supportsImage && (
+              <span className="flex items-center gap-1">
+                <span>✓</span>
+                <span>{i18nService.t('modelSupportsImageInputBadge')}</span>
+              </span>
+            )}
+            {hoveredModel.supportsThinking && (
+              <span className="flex items-center gap-1">
+                <span>✓</span>
+                <span>{i18nService.t('modelSupportsThinkingBadge')}</span>
+              </span>
+            )}
+          </div>
+        )}
+      </div>
+    );
+    return createPortal(card, document.body);
+  };
+
+  const renderGroupTabs = () => (
+    <div className="border-b border-border/60 p-2">
+      <div className="flex rounded-lg bg-surface-raised p-0.5" role="tablist" aria-label={i18nService.t('model')}>
+        {modelGroups.map(group => {
+          const active = visibleGroup === group.key;
+          return (
+            <button
+              type="button"
+              key={group.key}
+              role="tab"
+              aria-selected={active}
+              onClick={() => {
+                setActiveGroup(group.key);
+                setMoreModelsExpanded(
+                  selectedModel?.moreModel === true && getModelGroup(selectedModel) === group.key,
+                );
+              }}
+              className={`flex min-w-0 flex-1 items-center justify-center rounded-md px-2 py-1.5 text-[12px] leading-4 transition-colors ${
+                active
+                  ? 'bg-surface font-semibold text-foreground shadow-sm'
+                  : 'font-medium text-secondary hover:text-foreground'
+              }`}
+            >
+              <span className="truncate">{group.label}</span>
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+
+  const renderCurrentModelFooter = () => {
+    if (!showCurrentModelFooter || !selectedModel || !selectedModelGroup) return null;
+    const inOtherGroup = selectedModelGroup !== visibleGroup;
+    return (
+      <button
+        type="button"
+        onClick={() => setActiveGroup(selectedModelGroup)}
+        className="flex w-full items-center gap-1.5 border-t border-border/60 px-3 py-2 text-left transition-colors hover:bg-surface-raised"
+      >
+        <span className="shrink-0 text-[11px] leading-4 text-secondary">
+          {i18nService.t('modelSelectorCurrentModel')}
+        </span>
+        <span className="min-w-0 truncate text-[12px] font-medium leading-4 text-foreground">
+          {selectedModel.name}
+        </span>
+        {inOtherGroup && <ChevronRightIcon className="ml-auto h-3 w-3 shrink-0 text-secondary" />}
+      </button>
+    );
+  };
+
+  const renderRestrictedPrompt = () => {
+    if (!restrictedPrompt) return null;
+    return (
+      <ModelAccessPromptModal
+        promptKind={restrictedPrompt}
+        onClose={() => setRestrictedPrompt(null)}
+      />
+    );
+  };
+
+  const dropdown = isOpen ? (
+    <div
+      ref={dropdownRef}
+      style={shouldRenderDropdownInPortal ? portalStyle : undefined}
+      className={`${shouldRenderDropdownInPortal ? '' : `absolute ${dropdownPositionClass} ${dropdownAlignmentClass}`} ${isServerGroupVisible ? 'w-[480px]' : 'w-[300px]'} flex flex-col bg-surface rounded-xl popover-enter shadow-popover z-50 border-border border overflow-hidden`}
+    >
+      {isServerGroupVisible ? (
+        <>
+          {renderServerCategoryTabs()}
+          {renderServerModelList()}
+          {userModels.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setActiveGroup(ModelSelectorGroup.User)}
+              className="flex w-full shrink-0 items-center justify-between border-t border-border/60 px-3 py-2 text-left text-[12px] font-medium leading-4 text-secondary transition-colors hover:bg-surface-raised hover:text-foreground"
+            >
+              <span>{i18nService.t('modelGroupUser')}</span>
+              <ChevronRightIcon className="h-3 w-3 shrink-0" />
+            </button>
+          )}
+        </>
+      ) : (
+        <>
+          {shouldShowGroupTabs && renderGroupTabs()}
+          <div
+            ref={scrollContainerRef}
+            style={{
+              maxHeight: listMaxHeight,
+              minHeight: stableListMinHeight !== undefined
+                ? Math.min(stableListMinHeight, listMaxHeight)
+                : undefined,
+            }}
+            className="model-selector-scroll overflow-y-auto py-1"
+          >
+            {defaultLabel && (
+              <button
+                type="button"
+                onClick={() => handleModelSelect(null)}
+                className={`w-full px-3 py-2 text-left dark:text-claude-darkText text-claude-text flex items-center justify-between gap-2 transition-colors ${
+                  !selectedModel
+                    ? 'bg-primary/10 dark:bg-primary/15'
+                    : 'dark:hover:bg-claude-darkSurfaceHover hover:bg-claude-surfaceHover'
+                }`}
+              >
+                <span className={`truncate text-[13px] leading-5 ${!selectedModel ? 'font-medium' : 'font-normal'}`}>{defaultLabel}</span>
+                {!selectedModel && <CheckIcon className="h-4 w-4 shrink-0 text-primary" strokeWidth={2.5} />}
+              </button>
+            )}
+            {renderModelRows(visibleSections.primaryModels)}
+            {renderMoreModelsSection()}
+          </div>
+          {renderCurrentModelFooter()}
+        </>
+      )}
+    </div>
+  ) : null;
+
+  return (
+    <div ref={containerRef} className={`relative min-w-0 ${disabled ? 'cursor-wait' : 'cursor-pointer'}`}>
+      <button
+        type="button"
+        disabled={disabled}
+        onClick={toggleOpen}
+        className={`flex shrink-0 items-center hover:bg-surface-raised text-foreground transition-[max-width,color,background-color] duration-400 ease-out disabled:opacity-70 disabled:cursor-wait ${collapsed ? triggerBodyClassName : `${triggerClassName} ${triggerMaxWidthClassNameOrDefault}`} ${isOpen ? 'bg-surface-raised' : ''}`}
+        style={triggerMaxWidth != null ? { maxWidth: triggerMaxWidth } : undefined}
+      >
+        {selectedModel?.iconUrl && (
+          <img
+            src={selectedModel.iconUrl}
+            alt={selectedModel.name}
+            className={`h-5 w-5 shrink-0 rounded-full object-cover ${needsDarkInvert(selectedModel) ? 'dark:brightness-0 dark:invert' : ''}`}
+          />
+        )}
+        {collapsed && !selectedModel?.iconUrl && (
+          <span className="flex h-5 w-5 items-center justify-center rounded-full bg-surface-raised text-[10px] font-medium uppercase">
+            {(selectedModel?.name ?? defaultLabel ?? '?').charAt(0)}
+          </span>
+        )}
+        {collapsed ? null : (
+          <>
+            <span className={`${triggerTextClassName} min-w-0 truncate`}>{selectedModel?.name ?? defaultLabel ?? ''}</span>
+            {isModelAgenticBlocked(selectedModel) && (
+              <ClockIcon
+                className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-300"
+                aria-label={i18nService.t('serverModelAgenticNotReady')}
+              />
+            )}
+            <ChevronDownIcon className={`${triggerIconClassName} shrink-0 dark:text-claude-darkTextSecondary text-claude-textSecondary`} />
+          </>
+        )}
+      </button>
+
+      {shouldRenderDropdownInPortal && dropdown ? createPortal(dropdown, document.body) : dropdown}
+      {renderHoverCard()}
+      {renderRestrictedPrompt()}
+    </div>
+  );
+};
+
+export default ModelSelector;

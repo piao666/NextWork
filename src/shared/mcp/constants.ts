@@ -1,0 +1,16 @@
+export const McpIpcChannel = {
+  List: 'mcp:list',
+  Create: 'mcp:create',
+  Update: 'mcp:update',
+  Delete: 'mcp:delete',
+  DeleteByRegistryId: 'mcp:deleteByRegistryId',
+  SetEnabled: 'mcp:setEnabled',
+  SetEnabledByRegistryId: 'mcp:setEnabledByRegistryId',
+  RetryLaunchResolution: 'mcp:retryLaunchResolution',
+  FetchMarketplace: 'mcp:fetchMarketplace',
+  ConnectQichacha: 'mcp:qichachaConnect',
+  ConnectDingtalk: 'mcp:dingtalkConnect',
+  DingtalkAuthStatus: 'mcp:dingtalkAuthStatus',
+  Changed: 'mcp:changed',
+} as const;
+export type McpIpcChannel = typeof McpIpcChannel[keyof typeof McpIpcChannel];

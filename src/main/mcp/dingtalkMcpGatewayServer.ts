@@ -1,0 +1,427 @@
+import { app } from 'electron';
+import fs from 'fs';
+import path from 'path';
+
+import type { ResolvedMcpServer } from '../libs/openclawConfigSync';
+import { findSystemNodePath } from '../libs/resolveStdioCommand';
+import { resolvePackageRoot } from '../computerUse/computerUseMcpServer';
+import { isRefreshTokenValid, loadDingtalkToken } from './dingtalkTokenStore';
+
+/**
+ * Local stdio MCP server that bridges DingTalk's mcp-gw gateway into MCP tools.
+ *
+ * Layer B of the DingTalk integration — B2-local (customer-ready) route,
+ * replacing B2-dws. Unlike B2-dws (which shelled the `dws` CLI and relied on
+ * the customer running `dws auth login` on their own machine), B2-local uses
+ * NextWork's OWN Layer-A scan token to call `mcp-gw.dingtalk.com` directly:
+ *   - customer machine needs NO dws install, NO per-customer DingTalk app,
+ *   - reuses the public AppKey `dingmbw5n9ktkkbbjv3g` (same as dws),
+ *   - a fresh access token is fetched from the main process on every tools/call
+ *     via the McpBridgeServer `/dingtalk/token` callback (refresh-aware), so the
+ *     gateway never sends a stale 2h-expired Bearer to mcp-gw.
+ *
+ * Tool surface = generic RPC bridge (perf-safe): ONE `dingtalk_call(server,
+ * tool, args)` tool (+ `dingtalk_list_servers` discovery). This keeps the
+ * injected tool-schema footprint at +1/+2 tools instead of +50~130 (which
+ * would bloat the engine context per the architecture doc's P0 root cause).
+ *
+ * The 28 mcp-gw hex server ids are baked (extracted from dws.exe) so
+ * `dingtalk_list_servers` can enumerate them; product→hex + tool names are
+ * discovered at runtime via `tools/list` (the ids carry no product labels in the
+ * binary, so they cannot be statically mapped — see build-test ground truth).
+ *
+ * Mirrors the computer-use / dingtalk-dws built-in server pattern: the script is
+ * an ES module written to userData/mcp-bridge/bin/ and spawned with
+ * `command=node args=[scriptPath]`; SDK + zod are located via env-supplied roots.
+ */
+
+export const DingtalkMcpGatewayServerName = 'dingtalk-mcp-gateway';
+
+export const DingtalkMcpGatewayEnv = {
+  /** Absolute path to the @modelcontextprotocol/sdk package root. */
+  SdkRoot: 'LOBSTER_DINGTALK_MCP_SDK_ROOT',
+  /** Absolute path to the zod package root. */
+  ZodRoot: 'LOBSTER_DINGTALK_ZOD_ROOT',
+  /** http://127.0.0.1:<port>/dingtalk/token — main-process callback returning a fresh access token. */
+  TokenCallbackUrl: 'LOBSTER_DINGTALK_TOKEN_CALLBACK_URL',
+  /** Shared bridge secret (same name as computer-use; accepted by McpBridgeServer central auth). */
+  BridgeSecret: 'LOBSTER_MCP_BRIDGE_SECRET',
+} as const;
+
+const SERVER_SCRIPT_NAME = 'dingtalk-mcp-gateway-server.mjs';
+
+function isFile(filePath: string): boolean {
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Write the stdio MCP server script to userData and return its absolute path.
+ * Re-writes only when the content changed (full-string `!==` check, so app
+ * updates pick up the new script without touching an unchanged file).
+ */
+export function ensureDingtalkMcpGatewayServerScript(): string {
+  const scriptDir = path.join(app.getPath('userData'), 'mcp-bridge', 'bin');
+  fs.mkdirSync(scriptDir, { recursive: true });
+  const scriptPath = path.join(scriptDir, SERVER_SCRIPT_NAME);
+  const existing = isFile(scriptPath) ? fs.readFileSync(scriptPath, 'utf8') : '';
+  if (existing !== DINGTALK_MCP_GATEWAY_SCRIPT) {
+    fs.writeFileSync(scriptPath, DINGTALK_MCP_GATEWAY_SCRIPT, 'utf8');
+  }
+  return scriptPath;
+}
+
+type ResolveDingtalkMcpGatewayServerOptions = {
+  electronNodePath: string;
+  dingtalkTokenCallbackUrl: string;
+  bridgeSecret: string;
+};
+
+/**
+ * Build the resolved stdio server descriptor for the DingTalk mcp-gw bridge.
+ * Returns null when DingTalk is not "connected" (Layer A scan not done / refresh
+ * token expired) or when the MCP SDK / zod can't be located — in both cases the
+ * server is simply absent from OpenClaw's config rather than erroring.
+ *
+ * Sync: the token is fetched at RUNTIME by the .mjs (via the callback URL),
+ * not here, so resolve needs no await.
+ */
+export function resolveDingtalkMcpGatewayServer(
+  options: ResolveDingtalkMcpGatewayServerOptions,
+): ResolvedMcpServer | null {
+  // Gate on Layer A scan: the user-facing "connected" state. If the refresh
+  // token has expired the server is absent; the renderer's "连接钉钉" affordance
+  // is what re-establishes it. (A near-expiry ACCESS token is fine — the .mjs
+  // fetches a fresh one, with refresh, on every call.)
+  const stored = loadDingtalkToken();
+  if (!stored || !isRefreshTokenValid(stored)) {
+    return null;
+  }
+
+  const sdkRoot = resolvePackageRoot('@modelcontextprotocol/sdk');
+  const zodRoot = resolvePackageRoot('zod');
+  if (!sdkRoot || !zodRoot) {
+    console.warn('[DingTalk] skipped mcp-gateway server: MCP SDK or zod not found');
+    return null;
+  }
+
+  const systemNodePath = app.isPackaged ? null : findSystemNodePath();
+  const command = systemNodePath || options.electronNodePath;
+  const env: Record<string, string> = {
+    [DingtalkMcpGatewayEnv.SdkRoot]: sdkRoot,
+    [DingtalkMcpGatewayEnv.ZodRoot]: zodRoot,
+    [DingtalkMcpGatewayEnv.TokenCallbackUrl]: options.dingtalkTokenCallbackUrl,
+    [DingtalkMcpGatewayEnv.BridgeSecret]: options.bridgeSecret,
+  };
+  if (!systemNodePath) {
+    env.ELECTRON_RUN_AS_NODE = '1';
+  }
+
+  return {
+    name: DingtalkMcpGatewayServerName,
+    transportType: 'stdio',
+    command,
+    args: [ensureDingtalkMcpGatewayServerScript()],
+    env,
+  };
+}
+
+/**
+ * The stdio MCP server script. A self-contained ES module that:
+ *   - locates @modelcontextprotocol/sdk + zod via env-supplied roots (no cwd dep),
+ *   - exposes `dingtalk_call` (forward a tools/call to mcp-gw /server/<id>) and
+ *     `dingtalk_list_servers` (enumerate the 28 baked server ids via tools/list),
+ *   - fetches a FRESH access token from the main-process callback on every call
+ *     (refresh-aware; surfaces a re-scan prompt when the refresh token is dead),
+ *   - speaks bare JSON-RPC over HTTP first, falling back to a proper MCP
+ *     initialize handshake (cached per server) if mcp-gw demands a session.
+ *
+ * The MCP SDK is used only for the stdio SERVER side (McpServer +
+ * StdioServerTransport + zod inputSchema); mcp-gw calls are plain fetch.
+ */
+const DINGTALK_MCP_GATEWAY_SCRIPT = String.raw`import process from 'node:process';
+import { pathToFileURL } from 'node:url';
+import path from 'node:path';
+
+function requireEnv(name) {
+  const value = process.env[name]?.trim();
+  if (!value) { throw new Error(name + ' is required'); }
+  return value;
+}
+function moduleUrl(...parts) { return pathToFileURL(path.join(...parts)).href; }
+
+const sdkRoot = requireEnv('LOBSTER_DINGTALK_MCP_SDK_ROOT');
+const zodRoot = requireEnv('LOBSTER_DINGTALK_ZOD_ROOT');
+const tokenCallbackUrl = requireEnv('LOBSTER_DINGTALK_TOKEN_CALLBACK_URL');
+const bridgeSecret = requireEnv('LOBSTER_MCP_BRIDGE_SECRET');
+
+const { McpServer } = await import(moduleUrl(sdkRoot, 'dist', 'esm', 'server', 'mcp.js'));
+const { StdioServerTransport } = await import(moduleUrl(sdkRoot, 'dist', 'esm', 'server', 'stdio.js'));
+const { z } = await import(moduleUrl(zodRoot, 'index.js'));
+
+const MCP_GW_BASE = 'https://mcp-gw.dingtalk.com/server';
+
+// 28 hex server ids extracted from dws.exe (byte blob @ 17217003–17224339) +
+// 2 named-path servers (ai-search, doc-comment). The ids carry NO product
+// labels in the binary, so product→hex is resolved at runtime via tools/list.
+const SERVER_IDS = [
+  '89833ea5debf30c260a07ffcb5127ffa3bf0c830cd76babadb293d9861485d44',
+  'f69b54ada16c57b603c0e5e1c36f464ba73dcee28d64bb701ff2682c259c0cff',
+  'e48ff8134b3e4ff6fe3a9cbae8b440869083f0213bd8879c91b080e703162e02',
+  'd48b09ddafc89bf921b777ff428f8fc88b14805ccdd9680e02b7be318e7ed4b4',
+  '1db49ea94ffe74c25a7079a68b4df6629c79130fb9095d1b499f507015d847a9',
+  '5f0d121611f14e878f7d42c3e32bf6c4a790d433066adae38c062a657c397047',
+  'bb2984ee6b10c1560b4fe943ca620f646bed31f215c551a53abf040b52591a95',
+  '72c8e63fa17cae0ea5bf507e2594d56c7b286122a747a9a28d4c30ac430cc774',
+  '6108af5ad4a429685416e98148a1d25b52ab88ffb680b12a7b3782c25b1a1150',
+  '4717d5cbb92ecdebd89c174e4331dc17207208a97622e2004cac49c0fbedc9d1',
+  '3cb83d4ac411227c44c1abde4e4bfbae0ea2a172b83a78a33ffc3821d0d1be47',
+  '0a1609437385696b77fc4771c3ddaf5656b487f809966c0cc8d4755e7b1d3b74',
+  'db4b26cb38ea6a8739ad55d1997fa1da608cd36b33a6cf0f77884f70c49382fe',
+  '47ec90fc0db1e68d84fdd2280129c219873b51e81a23adf9fe7fa29ee9b579b3',
+  '404106cbb828de22de78bd390e7af4b2b24ec0cdc5088440ce10a41614fa328d',
+  '91e17caf44f6ca1ed9c6ce614221a518ac93300ece63ca8d7e9b133f912e0607',
+  '536f3b329ee774322b14361c666d6e9471e5bbb281b91ded8ca033b3ce7189af',
+  '377efb1093f09206cea6ccd030880d274668fb2e7a4b1bb7b96996a4fe7bb619',
+  '2494acfc37317871865c9c715664792200a52a89aeab58fee61cfc7262463c39',
+  '450eede6b54d83e030140e66ec77c98a2e89a0869ef4db481f8217a98a42f821',
+  '57fb66889659c56df8f0a1838026b9004d8f4257fbef54fd04a028426253a033',
+  '81395b96cfd92fd40858094064c1ed2f7f36eca3d7229d22aae426f74261a286',
+  '1e798e16a79e82eb7933050fbd58ed3ba8934170efb7c92565e39a1fb1c888e1',
+  '8faff71bdfc3cb5437894ada5305b48214eb56408ca31e378f4be2773ba4500c',
+  'abc3c880fb90f04b52d1426aaf093766e5fc9ec38411688cbb74df42a584d374',
+  '01d5a7b815babb03626bf3e505bad4c1e36ecf66876eaf6a7a466d9d5ccc9900',
+  'f7340bef5170f3baf97815989fc2bff68f4c293be82b2106c5d3e9cbbb14a17f',
+  '0f51140eddcd913106c5821a4d0cd577b2d1a0b6cb452dd0e51ab41facf3a83c',
+  'ai-search',
+  'doc-comment',
+];
+
+let rpcId = 0;
+// Per-server transport mode, learned on first call: 'bare' (single-shot JSON-RPC)
+// or 'handshake' (initialize → session → call). Cached so only the first call
+// per server pays the probe cost.
+const modeCache = new Map();
+// Per-server MCP session id (handshake mode only), reused across calls.
+const sessionCache = new Map();
+
+function authHeaders(token) {
+  return {
+    'content-type': 'application/json',
+    accept: 'application/json, text/event-stream',
+    authorization: 'Bearer ' + token,
+    'x-user-access-token': token,
+  };
+}
+
+async function fetchFreshToken() {
+  const r = await fetch(tokenCallbackUrl, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-mcp-bridge-secret': bridgeSecret },
+    body: '{}',
+  });
+  if (!r.ok) {
+    throw new Error('DingTalk token unavailable (HTTP ' + r.status + '). 请在 NextWork「MCP 市场」重新扫码连接钉钉。');
+  }
+  const j = await r.json();
+  if (!j.accessToken) {
+    throw new Error('DingTalk token empty — 请重新扫码连接钉钉。');
+  }
+  return j.accessToken;
+}
+
+async function parseJsonRpc(res) {
+  const ct = res.headers.get('content-type') || '';
+  const text = await res.text();
+  if (ct.includes('event-stream')) {
+    // SSE stream: merge all "data:" JSON payloads, return the last (tools/call
+    // result) — mcp-gw may frame the response as text/event-stream.
+    let last = null;
+    for (const line of text.split('\n')) {
+      const m = line.match(/^\s*data:\s*(.*)$/);
+      if (m && m[1].trim()) {
+        try { last = JSON.parse(m[1]); } catch (_) { /* keep prev */ }
+      }
+    }
+    return last || { _raw: text.slice(0, 500) };
+  }
+  try { return JSON.parse(text); } catch (_) { return { _raw: text.slice(0, 500) }; }
+}
+
+function isResultMsg(msg) { return !!msg && msg.result !== undefined && !msg.error; }
+function isInitRequired(msg, status) {
+  if (!msg) return false;
+  if (msg.error && /initial|session|handshake/i.test(JSON.stringify(msg.error))) return true;
+  if (status === 400 || status === 405) return true;
+  return false;
+}
+
+async function barePost(server, token, method, params) {
+  const res = await fetch(MCP_GW_BASE + '/' + server, {
+    method: 'POST',
+    headers: authHeaders(token),
+    body: JSON.stringify({ jsonrpc: '2.0', id: ++rpcId, method, params }),
+  });
+  return { status: res.status, msg: await parseJsonRpc(res), session: res.headers.get('mcp-session-id') };
+}
+
+async function handshakeCall(server, token, method, params, reinit) {
+  let session = sessionCache.get(server);
+  if (!session || reinit) {
+    const initRes = await fetch(MCP_GW_BASE + '/' + server, {
+      method: 'POST',
+      headers: authHeaders(token),
+      body: JSON.stringify({ jsonrpc: '2.0', id: ++rpcId, method: 'initialize', params: {
+        protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'dingtalk-mcp-gateway', version: '1.0.0' },
+      } }),
+    });
+    session = initRes.headers.get('mcp-session-id') || undefined;
+    if (session) {
+      sessionCache.set(server, session);
+      // initialized notification (fire-and-forget; ignore response).
+      try {
+        await fetch(MCP_GW_BASE + '/' + server, {
+          method: 'POST',
+          headers: { ...authHeaders(token), 'mcp-session-id': session },
+          body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+        });
+      } catch (_) { /* best-effort */ }
+    }
+  }
+  const headers = { ...authHeaders(token) };
+  if (session) headers['mcp-session-id'] = session;
+  const res = await fetch(MCP_GW_BASE + '/' + server, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ jsonrpc: '2.0', id: ++rpcId, method, params }),
+  });
+  const msg = await parseJsonRpc(res);
+  // Retry once on session-expiry-looking errors (don't loop).
+  if (!reinit && session && (res.status === 400 || res.status === 404 || (msg && msg.error && /session|initial/i.test(JSON.stringify(msg.error))))) {
+    sessionCache.delete(server);
+    return handshakeCall(server, token, method, params, true);
+  }
+  return { status: res.status, msg, session };
+}
+
+/**
+ * Dispatch a JSON-RPC method to a mcp-gw server. Tries bare single-shot POST
+ * first (cheap; mirrors the proven marketplace /rpc pattern); if mcp-gw demands
+ * an initialize handshake, falls back to (cached) session-mode and remembers
+ * the mode for subsequent calls.
+ */
+async function mcpRpc(server, method, params) {
+  const token = await fetchFreshToken();
+  const mode = modeCache.get(server);
+  if (mode === 'handshake') {
+    return handshakeCall(server, token, method, params, false);
+  }
+  const bare = await barePost(server, token, method, params);
+  if (isResultMsg(bare.msg)) {
+    modeCache.set(server, 'bare');
+    return bare;
+  }
+  // Bare didn't yield a result — mcp-gw likely needs an initialize handshake.
+  modeCache.set(server, 'handshake');
+  return handshakeCall(server, token, method, params, false);
+}
+
+function textResult(text, isError) {
+  return { content: [{ type: 'text', text }], isError: isError || undefined };
+}
+
+// Organization-level "CLI data access not enabled" error, returned by mcp-gw
+// whenever the user's DingTalk org hasn't switched on CLI data access. It can
+// appear in isolate error codes or nested message strings, so match the racy
+// variants. When hit, alternate the exact admin-enable steps instead of the
+// raw machine error the engine would otherwise relay to the user.
+const CLI_ORG_NOT_AUTHORIZED_PATTERNS = [
+  /CLI_ORG_NOT_AUTHORIZED/i,
+  /尚未开启 CLI/i,
+  /未开启CLI/i,
+  /CLI [Aa]ccess/i,
+  /CLI 数据访问权限/i,
+];
+const CLI_ORG_GUIDANCE =
+  '当前钉钉组织未开启 CLI 数据访问权限，写操作（建文档/日报/待办等）被拒绝。' +
+  '解除方法：请贵司钉钉管理员登录 open-dev.dingtalk.com →「更多」→「基本信息」→「CLI 访问管理」→ 点「开启」，开启后该组织所有成员立即生效，无需逐人配置。' +
+  '如果你尚未加入任何钉钉企业组织，日报/日志是企业内产品，请先由企业管理员把你加入组织后再试。';
+
+function annotateOrgNotAuthorized(raw) {
+  if (typeof raw !== 'string') return raw;
+  if (CLI_ORG_NOT_AUTHORIZED_PATTERNS.some(re => re.test(raw))) {
+    return raw + '\n\n' + CLI_ORG_GUIDANCE;
+  }
+  return raw;
+}
+
+function summarizeContent(result) {
+  // MCP tools/call result: { content: [{type:'text',text}|{type:'json',json}]... }
+  if (!result || !Array.isArray(result.content)) {
+    return JSON.stringify(result, null, 2);
+  }
+  return result.content.map(function (c) {
+    if (c.type === 'text') return c.text;
+    if (c.type === 'json') return JSON.stringify(c.json, null, 2);
+    return JSON.stringify(c);
+  }).join('\n');
+}
+
+const server = new McpServer({ name: 'dingtalk-mcp-gateway', version: '1.0.0' });
+
+server.registerTool('dingtalk_list_servers', {
+  description: 'Enumerate all DingTalk mcp-gw MCP servers and their tools. Returns [{server, tools:[{name,description}]}]. Call this FIRST to discover which server exposes the tool you need (e.g. the server listing get_user_todos_in_current_org is the todo product). Cached for the process lifetime after the first call.',
+  inputSchema: {},
+}, async () => {
+  // Probe all servers IN PARALLEL (28 concurrent HTTPS calls ≈ 1–3s) rather
+  // than sequentially — the first discovery is the only time this cost is paid,
+  // and the result is implicit in modeCache/sessionCache for subsequent calls.
+  const results = await Promise.all(SERVER_IDS.map(async (id) => {
+    try {
+      const r = await mcpRpc(id, 'tools/list', {});
+      const tools = r.msg && r.msg.result && Array.isArray(r.msg.result.tools)
+        ? r.msg.result.tools.map(function (t) { return { name: t.name, description: (t.description || '').slice(0, 120) }; })
+        : [];
+      return { server: id, mode: modeCache.get(id) || null, tools };
+    } catch (e) {
+      const err = e instanceof Error ? e.message : String(e);
+      return { server: id, error: annotateOrgNotAuthorized(err) };
+    }
+  }));
+  return textResult(JSON.stringify(results, null, 2));
+});
+
+server.registerTool('dingtalk_call', {
+  description: 'Call a DingTalk mcp-gw MCP tool by server id + tool name. Use dingtalk_list_servers first to find the server id that exposes the tool you need, then call this with that server id + tool name + args. Examples: list todos -> dingtalk_call("todo-server-id","get_user_todos_in_current_org",{}). For ANY write/create/send/update/delete tool, first show the user the exact server+tool+args you will call and get confirmation, then call it.',
+  inputSchema: {
+    server: z.string().min(1).describe('mcp-gw server id (hex or named) — get it from dingtalk_list_servers'),
+    tool: z.string().min(1).describe('MCP tool name (snake_case), e.g. get_user_todos_in_current_org / create_personal_todo'),
+    args: z.record(z.string(), z.unknown()).optional().describe('Tool arguments as a JSON object (passed as JSON-RPC params.arguments)'),
+  },
+}, async ({ server: srv, tool, args }) => {
+  if (!srv || !tool) {
+    return textResult('server and tool are required', true);
+  }
+  try {
+    const r = await mcpRpc(srv, 'tools/call', { name: tool, arguments: args || {} });
+    const msg = r.msg;
+    if (msg && msg.error) {
+      return textResult(annotateOrgNotAuthorized('mcp-gw error: ' + JSON.stringify(msg.error)), true);
+    }
+    if (msg && msg.result) {
+      return textResult(annotateOrgNotAuthorized(summarizeContent(msg.result)), false);
+    }
+    return textResult(annotateOrgNotAuthorized('Unexpected mcp-gw response (HTTP ' + r.status + '): ' + JSON.stringify(msg).slice(0, 800)), true);
+  } catch (e) {
+    return textResult(annotateOrgNotAuthorized('dingtalk_call failed: ' + (e instanceof Error ? e.message : String(e))), true);
+  }
+});
+
+process.once('SIGINT', () => process.exit(0));
+process.once('SIGTERM', () => process.exit(0));
+
+await server.connect(new StdioServerTransport());
+`;

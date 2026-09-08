@@ -1,0 +1,20 @@
+'use strict';
+
+const { patchRuntimePluginEntrypointsInDir } = require('./common.cjs');
+const { patchDingtalk } = require('./dingtalk.cjs');
+const { patchLark } = require('./lark.cjs');
+const { patchPopo } = require('./popo.cjs');
+const { patchWeixin } = require('./weixin.cjs');
+
+function applyOpenClawPluginPatches(context) {
+  patchRuntimePluginEntrypointsInDir(context.runtimeExtensionsDir, context.log);
+  patchWeixin(context);
+  patchPopo(context);
+  patchLark(context);
+  patchDingtalk(context);
+  patchPopo(context);
+}
+
+module.exports = {
+  applyOpenClawPluginPatches,
+};

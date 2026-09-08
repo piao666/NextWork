@@ -1,0 +1,966 @@
+import { app } from 'electron';
+import fs from 'fs';
+import path from 'path';
+
+import { cpRecursiveSync } from '../fsCompat';
+
+const LOCAL_EXTENSIONS_DIR = 'openclaw-extensions';
+const THIRD_PARTY_EXTENSIONS_DIR = 'third-party-extensions';
+const BUNDLED_EXTENSIONS_DIR = 'extensions';
+const PREINSTALLED_PLUGIN_CACHE_DIR = 'vendor/openclaw-plugins';
+const BUNDLED_THIRD_PARTY_SYNC_MARKER_FILE = '.nextwork-bundled-extensions.json';
+const SDK_EXTERNALS = [
+  'openclaw/plugin-sdk',
+  'openclaw/plugin-sdk/*',
+  'clawdbot/plugin-sdk',
+  'clawdbot/plugin-sdk/*',
+];
+const LEGACY_EXTENSION_ID_ALIASES: Record<string, string[]> = {
+  'clawemail-email': ['email'],
+  'dingtalk-connector': ['dingtalk'],
+  'openclaw-lark': ['feishu-openclaw-plugin'],
+  'openclaw-nim-channel': ['openclaw-nim', 'nimsuite-openclaw-nim-channel', 'nim'],
+};
+export type OpenClawExtensionManifest = {
+  directoryId: string;
+  pluginId: string;
+  directory: string;
+  manifestPath: string;
+  source: 'bundled' | 'local';
+};
+
+type OpenClawPackageJson = {
+  openclaw?: {
+    extensions?: unknown;
+    runtimeExtensions?: unknown;
+    setupEntry?: unknown;
+    runtimeSetupEntry?: unknown;
+    [key: string]: unknown;
+  };
+  [key: string]: unknown;
+};
+
+const readExtensionManifest = (
+  baseDir: string,
+  directoryId: string,
+  source: OpenClawExtensionManifest['source'],
+): OpenClawExtensionManifest | null => {
+  const directory = path.join(baseDir, directoryId);
+  const manifestPath = path.join(directory, 'openclaw.plugin.json');
+  try {
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as { id?: unknown };
+    const pluginId = typeof manifest.id === 'string' ? manifest.id.trim() : '';
+    if (!pluginId) {
+      return null;
+    }
+    return {
+      directoryId,
+      pluginId,
+      directory,
+      manifestPath,
+      source,
+    };
+  } catch {
+    return null;
+  }
+};
+
+const listExtensionManifests = (
+  extensionsDir: string | null,
+  source: OpenClawExtensionManifest['source'],
+): OpenClawExtensionManifest[] => {
+  if (!extensionsDir) {
+    return [];
+  }
+
+  try {
+    return fs.readdirSync(extensionsDir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => readExtensionManifest(extensionsDir, entry.name, source))
+      .filter((entry): entry is OpenClawExtensionManifest => entry !== null);
+  } catch {
+    return [];
+  }
+};
+
+const findExistingDir = (candidates: string[]): string | null => {
+  for (const candidate of candidates) {
+    try {
+      if (fs.statSync(candidate).isDirectory()) {
+        try {
+          return fs.realpathSync(candidate);
+        } catch {
+          return candidate;
+        }
+      }
+    } catch {
+      // Ignore missing candidates.
+    }
+  }
+
+  return null;
+};
+
+const samePath = (a: string, b: string): boolean => {
+  try {
+    return fs.realpathSync(a) === fs.realpathSync(b);
+  } catch {
+    return path.resolve(a) === path.resolve(b);
+  }
+};
+
+const copyExtensionDirCleanly = (sourceDir: string, targetDir: string): void => {
+  if (samePath(sourceDir, targetDir)) {
+    return;
+  }
+  fs.rmSync(targetDir, { recursive: true, force: true });
+  cpRecursiveSync(sourceDir, targetDir, { force: true });
+};
+
+/**
+ * True when `targetDir` already mirrors `sourceDir` (every source file exists in
+ * target with an equal-or-newer mtime) AND the target is a directory. This lets
+ * the startup local-extension sync skip the rm+full-copy on every launch,
+ * because the source is the developer's own workspace (copyFileSync stamps the
+ * target fresh, so a subsequent edit to the source makes it newer again).
+ *
+ * Deliberately NOT applied to bundled sources: those are build artifacts whose
+ * mtimes reflect the build machine, which can be older than a target copied on
+ * the user's machine — mtime comparison would wrongly skip an upgrade sync.
+ */
+const localExtensionDirUpToDate = (sourceDir: string, targetDir: string): boolean => {
+  let targetStat: fs.Stats;
+  try {
+    targetStat = fs.statSync(targetDir);
+  } catch {
+    return false;
+  }
+  if (!targetStat.isDirectory()) {
+    return false;
+  }
+  for (const entry of fs.readdirSync(sourceDir, { withFileTypes: true })) {
+    const sourcePath = path.join(sourceDir, entry.name);
+    const targetPath = path.join(targetDir, entry.name);
+    let sourceStat: fs.Stats;
+    try {
+      sourceStat = fs.lstatSync(sourcePath);
+    } catch {
+      return false;
+    }
+    if (entry.isDirectory()) {
+      if (!localExtensionDirUpToDate(sourcePath, targetPath)) {
+        return false;
+      }
+    } else if (entry.isFile()) {
+      let targetFileStat: fs.Stats;
+      try {
+        targetFileStat = fs.lstatSync(targetPath);
+      } catch {
+        return false;
+      }
+      if (sourceStat.mtimeMs > targetFileStat.mtimeMs) {
+        return false;
+      }
+    }
+  }
+  return true;
+};
+
+const getBundledThirdPartySyncFingerprint = (sourceDir: string): string => {
+  const runtimeRoot = path.dirname(sourceDir);
+  const buildInfoPath = path.join(runtimeRoot, 'runtime-build-info.json');
+  let runtimeBuildInfo = '';
+
+  try {
+    runtimeBuildInfo = fs.readFileSync(buildInfoPath, 'utf8');
+  } catch {
+    runtimeBuildInfo = String(fs.statSync(sourceDir).mtimeMs);
+  }
+
+  return JSON.stringify({
+    appVersion: app.getVersion(),
+    runtimeBuildInfo,
+  });
+};
+
+const hasCurrentBundledThirdPartySync = (targetDir: string, fingerprint: string): boolean => {
+  try {
+    return fs.readFileSync(path.join(targetDir, BUNDLED_THIRD_PARTY_SYNC_MARKER_FILE), 'utf8') === fingerprint;
+  } catch {
+    return false;
+  }
+};
+
+const findRepoNodeModulesDir = (): string | null => findExistingDir([
+  path.join(app.getAppPath(), 'node_modules'),
+  path.join(process.cwd(), 'node_modules'),
+]);
+
+const pickFirstExistingRelativePath = (
+  pluginDir: string,
+  candidates: Array<string | null | undefined>,
+): string | null => {
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim() && fs.existsSync(path.join(pluginDir, candidate))) {
+      return candidate;
+    }
+  }
+  return null;
+};
+
+const rewritePackageJson = (
+  pkgPath: string,
+  transform: (pkg: Record<string, any>) => boolean,
+): boolean => {
+  let pkg: Record<string, any>;
+  try {
+    pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as Record<string, any>;
+  } catch {
+    return false;
+  }
+
+  if (!transform(pkg)) {
+    return false;
+  }
+
+  try {
+    fs.writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`, 'utf8');
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+const readPluginPackageJson = (pluginDir: string): OpenClawPackageJson | null => {
+  const pkgPath = path.join(pluginDir, 'package.json');
+  try {
+    return JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as OpenClawPackageJson;
+  } catch {
+    return null;
+  }
+};
+
+const normalizeOpenClawEntryList = (value: unknown): string[] => (
+  Array.isArray(value)
+    ? value.filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0)
+    : []
+);
+
+const isRunnablePluginEntry = (pluginDir: string, entryRel: string | null | undefined): boolean => {
+  if (typeof entryRel !== 'string' || !entryRel.trim()) {
+    return false;
+  }
+  if (/\.tsx?$/i.test(entryRel)) {
+    return false;
+  }
+  return fs.existsSync(path.join(pluginDir, entryRel));
+};
+
+const hasRunnablePluginEntrypoint = (pluginDir: string): boolean => {
+  const pkg = readPluginPackageJson(pluginDir);
+  if (!pkg) {
+    return fs.existsSync(path.join(pluginDir, 'openclaw.plugin.json'));
+  }
+
+  const openclawConfig = pkg.openclaw;
+  if (!openclawConfig || typeof openclawConfig !== 'object') {
+    return false;
+  }
+
+  const runtimeExtensions = normalizeOpenClawEntryList(openclawConfig.runtimeExtensions);
+  if (runtimeExtensions.some((entry) => isRunnablePluginEntry(pluginDir, entry))) {
+    return true;
+  }
+
+  const extensions = normalizeOpenClawEntryList(openclawConfig.extensions);
+  if (extensions.some((entry) => isRunnablePluginEntry(pluginDir, entry))) {
+    return true;
+  }
+
+  return isRunnablePluginEntry(
+    pluginDir,
+    typeof openclawConfig.runtimeSetupEntry === 'string' ? openclawConfig.runtimeSetupEntry : null,
+  );
+};
+
+const compilePackagedThirdPartyEntrypoint = (
+  pluginDir: string,
+  entryRel: string,
+): string | null => {
+  const repoNodeModulesDir = findRepoNodeModulesDir();
+  if (!repoNodeModulesDir) {
+    return null;
+  }
+
+  if (!fs.existsSync(path.resolve(pluginDir, entryRel))) {
+    return null;
+  }
+
+  try {
+    const esbuild = require('esbuild') as typeof import('esbuild');
+    const normalizedEntryRel = entryRel.startsWith('.') ? entryRel : `./${entryRel}`;
+    const outRel = entryRel.replace(/\.tsx?$/, '.js');
+    const outAbs = path.resolve(pluginDir, outRel);
+    const localNodeModulesDir = path.join(pluginDir, 'node_modules');
+    esbuild.buildSync({
+      absWorkingDir: pluginDir,
+      nodePaths: [
+        ...(fs.existsSync(localNodeModulesDir) ? [localNodeModulesDir] : []),
+        repoNodeModulesDir,
+      ],
+      entryPoints: [normalizedEntryRel],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'es2023',
+      outfile: outAbs,
+      external: SDK_EXTERNALS,
+      logLevel: 'silent',
+    });
+    return outRel;
+  } catch {
+    return null;
+  }
+};
+
+const promoteRuntimePluginEntrypoints = (pluginDir: string): boolean => {
+  const pkgPath = path.join(pluginDir, 'package.json');
+  if (!fs.existsSync(pkgPath)) {
+    return false;
+  }
+
+  return rewritePackageJson(pkgPath, (pkg) => {
+    const openclawConfig = pkg.openclaw;
+    if (!openclawConfig || typeof openclawConfig !== 'object') {
+      return false;
+    }
+
+    let changed = false;
+    const runtimeExtensions = Array.isArray(openclawConfig.runtimeExtensions)
+      ? openclawConfig.runtimeExtensions.filter((entry: unknown): entry is string => typeof entry === 'string' && entry.trim().length > 0)
+      : [];
+    const currentExtensions = Array.isArray(openclawConfig.extensions)
+      ? openclawConfig.extensions.filter((entry: unknown): entry is string => typeof entry === 'string' && entry.trim().length > 0)
+      : [];
+    const runtimePrimaryExtension = pickFirstExistingRelativePath(pluginDir, [
+      ...runtimeExtensions,
+      './dist/index.js',
+      './dist/index.mjs',
+      './index.js',
+      './index.mjs',
+    ]);
+    const currentPrimaryExtension = currentExtensions[0] ?? null;
+    const hasTsSource = typeof currentPrimaryExtension === 'string'
+      && /\.tsx?$/.test(currentPrimaryExtension)
+      && fs.existsSync(path.resolve(pluginDir, currentPrimaryExtension));
+
+    if (hasTsSource) {
+      // Authoritative .ts source is present on disk (dev-synced local extension).
+      // Always rebuild from it so a stale compiled artifact (renamed tools,
+      // updated schemas) can never outlive the source it was built from.
+      const compiledRel = compilePackagedThirdPartyEntrypoint(pluginDir, currentPrimaryExtension);
+      if (compiledRel) {
+        openclawConfig.extensions = [compiledRel];
+        changed = true;
+      }
+    } else if (
+      runtimePrimaryExtension
+      && currentExtensions.some((entry: string) => /\.tsx?$/.test(entry))
+    ) {
+      openclawConfig.extensions = runtimeExtensions.length > 0 ? runtimeExtensions : [runtimePrimaryExtension];
+      changed = true;
+    }
+
+    const runtimeSetupEntry = pickFirstExistingRelativePath(pluginDir, [
+      typeof openclawConfig.runtimeSetupEntry === 'string' ? openclawConfig.runtimeSetupEntry : null,
+      './dist/setup-entry.js',
+      './setup-entry.js',
+    ]);
+    if (
+      runtimeSetupEntry
+      && (typeof openclawConfig.setupEntry !== 'string' || /\.tsx?$/.test(openclawConfig.setupEntry))
+    ) {
+      openclawConfig.setupEntry = runtimeSetupEntry;
+      changed = true;
+    }
+
+    return changed;
+  });
+};
+
+const precompileThirdPartyExtensionDir = (pluginDir: string): void => {
+  const pkgPath = path.join(pluginDir, 'package.json');
+  if (!fs.existsSync(pkgPath)) {
+    return;
+  }
+
+  const nodeModulesDir = findRepoNodeModulesDir();
+  if (!nodeModulesDir) {
+    return;
+  }
+
+  let pkg: {
+    openclaw?: {
+      extensions?: string[];
+      [key: string]: unknown;
+    };
+    [key: string]: unknown;
+  };
+  try {
+    pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as typeof pkg;
+  } catch {
+    return;
+  }
+
+  const declaredEntry = Array.isArray(pkg.openclaw?.extensions) ? pkg.openclaw?.extensions[0] : null;
+  // Prefer an on-disk .ts source whenever one exists: a compiled entry may be
+  // stale (renamed tools, updated schemas) even when package.json still points
+  // at the old ./index.js.
+  const entry = (
+    typeof declaredEntry === 'string'
+    && /\.tsx?$/.test(declaredEntry)
+    && fs.existsSync(path.resolve(pluginDir, declaredEntry))
+  )
+    ? declaredEntry
+    : fs.existsSync(path.resolve(pluginDir, 'index.ts'))
+      ? './index.ts'
+      : null;
+  if (typeof entry !== 'string') {
+    return;
+  }
+
+  const outRel = entry.replace(/\.tsx?$/, '.js');
+  const outAbs = path.resolve(pluginDir, outRel);
+  // Incremental: skip esbuild entirely when the compiled output already exists
+  // and is at least as fresh as the .ts source. The startup path calls this per
+  // plugin per launch; without this guard every launch re-runs a synchronous
+  // esbuild buildSync, which freezes the main process and makes the UI report
+  // "(Not Responding)" on low-end machines even when nothing changed.
+  if (fs.existsSync(outAbs) && fs.statSync(outAbs).mtimeMs >= fs.statSync(path.resolve(pluginDir, entry)).mtimeMs) {
+    return;
+  }
+
+  try {
+    const esbuild = require('esbuild') as typeof import('esbuild');
+    const normalizedEntryRel = entry.startsWith('.') ? entry : `./${entry}`;
+    esbuild.buildSync({
+      absWorkingDir: pluginDir,
+      nodePaths: [nodeModulesDir],
+      entryPoints: [normalizedEntryRel],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'es2023',
+      outfile: outAbs,
+      external: SDK_EXTERNALS,
+      logLevel: 'silent',
+    });
+    pkg.openclaw = {
+      ...(pkg.openclaw ?? {}),
+      extensions: [outRel],
+    };
+    fs.writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`, 'utf8');
+  } catch (error) {
+    console.warn('[OpenClaw] failed to precompile local extension for third-party dir:', pluginDir, error);
+  }
+};
+
+const findRuntimeRootDir = (): string | null => {
+  const candidates = app.isPackaged
+    ? [path.join(process.resourcesPath, 'cfmind')]
+    : [
+        path.join(app.getAppPath(), 'vendor', 'openclaw-runtime', 'current'),
+        path.join(process.cwd(), 'vendor', 'openclaw-runtime', 'current'),
+      ];
+  return findExistingDir(candidates);
+};
+
+export const findLocalExtensionsSourceDir = (): string | null => {
+  if (app.isPackaged) {
+    return null;
+  }
+
+  const candidates = [
+    path.join(app.getAppPath(), LOCAL_EXTENSIONS_DIR),
+    path.join(process.cwd(), LOCAL_EXTENSIONS_DIR),
+  ];
+
+  for (const candidate of candidates) {
+    try {
+      if (fs.statSync(candidate).isDirectory()) {
+        return candidate;
+      }
+    } catch {
+      // Ignore missing candidates.
+    }
+  }
+
+  return null;
+};
+
+export const findBundledExtensionsDir = (): string | null => {
+  const runtimeRoot = findRuntimeRootDir();
+  return runtimeRoot ? findExistingDir([path.join(runtimeRoot, BUNDLED_EXTENSIONS_DIR)]) : null;
+};
+
+export const findBundledThirdPartyExtensionsDir = (): string | null => {
+  const runtimeRoot = findRuntimeRootDir();
+  return runtimeRoot ? findExistingDir([path.join(runtimeRoot, THIRD_PARTY_EXTENSIONS_DIR)]) : null;
+};
+
+export const findPreinstalledPluginCacheDir = (): string | null => {
+  if (app.isPackaged) {
+    return null;
+  }
+
+  return findExistingDir([
+    path.join(app.getAppPath(), PREINSTALLED_PLUGIN_CACHE_DIR),
+    path.join(process.cwd(), PREINSTALLED_PLUGIN_CACHE_DIR),
+  ]);
+};
+
+/**
+ * Directory of OpenClaw's own runtime-bundled extensions (dist/extensions/…),
+ * as opposed to the third-party dir above which holds LobsterAI-synced local
+ * plugins. Bundled extensions surviving prune-openclaw-runtime.cjs live here.
+ */
+export const findRuntimeBundledExtensionsDir = (): string | null => {
+  const runtimeRoot = findRuntimeRootDir();
+  return runtimeRoot ? findExistingDir([path.join(runtimeRoot, 'dist', 'extensions')]) : null;
+};
+
+export const hasRuntimeBundledOpenClawExtension = (extensionId: string): boolean => {
+  const dir = findRuntimeBundledExtensionsDir();
+  if (!dir) {
+    return false;
+  }
+  return fs.existsSync(path.join(dir, extensionId, 'openclaw.plugin.json'));
+};
+
+/**
+ * Whether the engine runtime actually loads an extension — checks ONLY the
+ * runtime's own plugin dirs (dist/extensions + third-party-extensions), NOT the
+ * dev-local source dir. Dev mode's openclaw-extensions/ mirrors plugins into the
+ * runtime, so a plugin existing there does NOT mean the runtime ships it (e.g.
+ * 8.1 runtime dropped lobsterai-model-compat: kimi-k3 is natively supported).
+ * Gate config decisions (compat api writes, plugin availability) on this.
+ */
+export const hasRuntimeOpenClawExtension = (extensionId: string): boolean => {
+  if (hasRuntimeBundledOpenClawExtension(extensionId)) {
+    return true;
+  }
+  const dir = findBundledExtensionsDir();
+  if (!dir) {
+    return false;
+  }
+  return fs.existsSync(path.join(dir, extensionId, 'openclaw.plugin.json'));
+};
+
+export const syncLocalOpenClawExtensionsIntoRuntime = (
+  runtimeRoot: string,
+): { sourceDir: string | null; copied: string[] } => {
+  const sourceDir = findLocalExtensionsSourceDir();
+  if (!sourceDir) {
+    return { sourceDir: null, copied: [] };
+  }
+
+  const targetExtensionsDir = path.join(runtimeRoot, THIRD_PARTY_EXTENSIONS_DIR);
+  try {
+    if (!fs.statSync(targetExtensionsDir).isDirectory()) {
+      return { sourceDir, copied: [] };
+    }
+  } catch {
+    return { sourceDir, copied: [] };
+  }
+
+  const copied: string[] = [];
+  for (const entry of fs.readdirSync(sourceDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) {
+      continue;
+    }
+    const sourceEntry = path.join(sourceDir, entry.name);
+    const targetEntry = path.join(targetExtensionsDir, entry.name);
+    if (localExtensionDirUpToDate(sourceEntry, targetEntry)) {
+      // Nothing changed since the last launch — avoid rm+full-copy on startup.
+      continue;
+    }
+    copyExtensionDirCleanly(
+      sourceEntry,
+      targetEntry,
+    );
+    copied.push(entry.name);
+  }
+
+  return { sourceDir, copied };
+};
+
+export const syncLocalOpenClawExtensionsIntoThirdPartyDir = (): { sourceDir: string | null; targetDir: string | null; copied: string[] } => {
+  const sourceDir = findLocalExtensionsSourceDir();
+  const targetDir = findThirdPartyExtensionsDir();
+  if (!sourceDir || !targetDir) {
+    return { sourceDir, targetDir, copied: [] };
+  }
+
+  const copied: string[] = [];
+  try {
+    for (const entry of fs.readdirSync(sourceDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) {
+        continue;
+      }
+      const sourceEntry = path.join(sourceDir, entry.name);
+      const targetEntry = path.join(targetDir, entry.name);
+      if (localExtensionDirUpToDate(sourceEntry, targetEntry)) {
+        // Nothing changed since the last launch — avoid rm+re-copy and the
+        // synchronous esbuild precompile on the startup path.
+        continue;
+      }
+      copyExtensionDirCleanly(
+        sourceEntry,
+        targetEntry,
+      );
+      precompileThirdPartyExtensionDir(targetEntry);
+      copied.push(entry.name);
+    }
+  } catch {
+    return { sourceDir, targetDir, copied: [] };
+  }
+
+  return { sourceDir, targetDir, copied };
+};
+
+export const syncBundledThirdPartyOpenClawExtensionsIntoThirdPartyDir = async (): Promise<{ sourceDir: string | null; targetDir: string | null; copied: string[] }> => {
+  const sourceDir = findBundledThirdPartyExtensionsDir();
+  const targetDir = findThirdPartyExtensionsDir();
+  if (!sourceDir || !targetDir) {
+    return { sourceDir, targetDir, copied: [] };
+  }
+
+  if (samePath(sourceDir, targetDir)) {
+    return { sourceDir, targetDir, copied: [] };
+  }
+
+  const fingerprint = getBundledThirdPartySyncFingerprint(sourceDir);
+  if (hasCurrentBundledThirdPartySync(targetDir, fingerprint)) {
+    return { sourceDir, targetDir, copied: [] };
+  }
+
+  const copied: string[] = [];
+  try {
+    for (const entry of fs.readdirSync(sourceDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) {
+        continue;
+      }
+      if (!fs.existsSync(path.join(sourceDir, entry.name, 'openclaw.plugin.json'))) {
+        continue;
+      }
+      const sourcePluginDir = path.join(sourceDir, entry.name);
+      const targetPluginDir = path.join(targetDir, entry.name);
+      await fs.promises.rm(targetPluginDir, { recursive: true, force: true });
+      await fs.promises.cp(sourcePluginDir, targetPluginDir, { recursive: true, force: true });
+      copied.push(entry.name);
+    }
+    await fs.promises.mkdir(targetDir, { recursive: true });
+    await fs.promises.writeFile(path.join(targetDir, BUNDLED_THIRD_PARTY_SYNC_MARKER_FILE), fingerprint, 'utf8');
+  } catch {
+    return { sourceDir, targetDir, copied: [] };
+  }
+
+  return { sourceDir, targetDir, copied };
+};
+
+/**
+ * Heal third-party plugin dirs left incomplete by an interrupted
+ * `copyExtensionDirCleanly` (rm + full re-copy can be cut short by a full disk
+ * or a killed process, leaving a dir whose files exist but whose
+ * `openclaw.plugin.json` is gone). The gateway then rejects the whole config
+ * as invalid and startup dies BEFORE the background lazy sync gets a chance to
+ * run — so recovery must live on the startup path itself.
+ *
+ * This is deliberately cheap in the common case: one `existsSync` per bundled
+ * plugin dir (microseconds). A copy only fires for the rare dir that is
+ * actually broken, and it never rm's — missing files are copied in, existing
+ * ones preserved, so an interrupted heal cannot make things worse.
+ *
+ * See docs/engine-diagnostics/2026-08-14-bundled-plugin-sync-lazy-fix.md §2.5.
+ */
+export const healBrokenThirdPartyExtensionDirs = (): string[] => {
+  const sourceDir = findBundledThirdPartyExtensionsDir();
+  const targetDir = findThirdPartyExtensionsDir();
+  if (!sourceDir || !targetDir) {
+    return [];
+  }
+  if (samePath(sourceDir, targetDir)) {
+    return [];
+  }
+
+  // Critical manifests must come fresh from source even when partially written;
+  // everything else is backfilled only if missing (no overwrite), so healing a
+  // broken dir never rewrites e.g. a full node_modules tree on the startup path.
+  const healOne = (sourceEntry: string, targetEntry: string, name: string): boolean => {
+    try {
+      for (const critical of ['openclaw.plugin.json', 'package.json']) {
+        const s = path.join(sourceEntry, critical);
+        const t = path.join(targetEntry, critical);
+        if (fs.existsSync(s)) {
+          fs.mkdirSync(path.dirname(t), { recursive: true });
+          fs.copyFileSync(s, t);
+        }
+      }
+      cpRecursiveSync(sourceEntry, targetEntry, { force: false });
+      return true;
+    } catch (err) {
+      console.warn(`[OpenClaw] failed to heal broken extension dir ${name}:`, err);
+      return false;
+    }
+  };
+
+  const healed: string[] = [];
+  for (const entry of fs.readdirSync(sourceDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) {
+      continue;
+    }
+    if (!fs.existsSync(path.join(sourceDir, entry.name, 'openclaw.plugin.json'))) {
+      continue;
+    }
+    const targetEntry = path.join(targetDir, entry.name);
+    if (!fs.existsSync(path.join(targetEntry, 'openclaw.plugin.json'))) {
+      if (healOne(path.join(sourceDir, entry.name), targetEntry, entry.name)) {
+        healed.push(entry.name);
+      }
+    }
+  }
+  return healed;
+};
+
+export const promoteRuntimePluginEntrypointsInDir = (extensionsDir: string | null): string[] => {
+  if (!extensionsDir) {
+    return [];
+  }
+
+  try {
+    return fs.readdirSync(extensionsDir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .filter((entry) => promoteRuntimePluginEntrypoints(path.join(extensionsDir, entry.name)))
+      .map((entry) => entry.name);
+  } catch {
+    return [];
+  }
+};
+
+export const listRunnableOpenClawPluginIds = (): string[] => {
+  const manifests = listAvailableOpenClawExtensionManifests();
+  const runnable = new Set<string>();
+  for (const manifest of manifests) {
+    if (hasRunnablePluginEntrypoint(manifest.directory)) {
+      runnable.add(manifest.pluginId);
+    }
+  }
+  return Array.from(runnable);
+};
+
+export const isRunnableOpenClawPlugin = (pluginId: string): boolean => {
+  const normalized = pluginId.trim();
+  if (!normalized) {
+    return false;
+  }
+
+  const idsToTry = [normalized, ...(LEGACY_EXTENSION_ID_ALIASES[normalized] ?? [])];
+  const manifest = listAvailableOpenClawExtensionManifests()
+    .find((entry) => idsToTry.includes(entry.directoryId) || idsToTry.includes(entry.pluginId));
+  return manifest ? hasRunnablePluginEntrypoint(manifest.directory) : false;
+};
+
+export const listLocalOpenClawExtensionIds = (): string[] => {
+  const sourceDir = findLocalExtensionsSourceDir();
+  if (!sourceDir) {
+    return [];
+  }
+
+  try {
+    return fs.readdirSync(sourceDir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .filter((entry) => fs.existsSync(path.join(sourceDir, entry.name, 'openclaw.plugin.json')))
+      .map((entry) => entry.name);
+  } catch {
+    return [];
+  }
+};
+
+export const listLocalOpenClawExtensionManifests = (): OpenClawExtensionManifest[] => (
+  listExtensionManifests(findLocalExtensionsSourceDir(), 'local')
+);
+
+export const listBundledOpenClawExtensionIds = (): string[] => {
+  return listBundledOpenClawExtensionManifests().map((entry) => entry.directoryId);
+};
+
+export const listBundledOpenClawExtensionManifests = (): OpenClawExtensionManifest[] => (
+  [
+    ...listExtensionManifests(findRuntimeBundledExtensionsDir(), 'bundled'),
+    ...listExtensionManifests(findBundledExtensionsDir(), 'bundled'),
+    ...listExtensionManifests(findBundledThirdPartyExtensionsDir(), 'bundled'),
+    ...listExtensionManifests(findPreinstalledPluginCacheDir(), 'bundled'),
+  ]
+);
+
+export const listAvailableOpenClawExtensionManifests = (): OpenClawExtensionManifest[] => [
+  ...listBundledOpenClawExtensionManifests(),
+  ...listLocalOpenClawExtensionManifests(),
+];
+
+export const resolveOpenClawExtensionPluginId = (extensionId: string): string | null => {
+  const normalized = extensionId.trim();
+  if (!normalized) {
+    return null;
+  }
+
+  const idsToTry = [normalized, ...(LEGACY_EXTENSION_ID_ALIASES[normalized] ?? [])];
+  const manifest = listAvailableOpenClawExtensionManifests()
+    .find((entry) => idsToTry.includes(entry.directoryId) || idsToTry.includes(entry.pluginId));
+  return manifest?.pluginId ?? null;
+};
+
+export const hasBundledOpenClawExtension = (extensionId: string): boolean => {
+  return resolveOpenClawExtensionPluginId(extensionId) !== null;
+};
+
+/**
+ * Returns the absolute path to the third-party plugins directory.
+ *
+ * Third-party plugins (declared in package.json openclaw.plugins) are placed
+ * in a separate `extensions/` directory — NOT in `dist/extensions/` which is
+ * reserved for runtime-bundled plugins that satisfy the bundled-channel-entry
+ * contract.  The gateway discovers these via `plugins.load.paths`.
+ *
+ * The directory is located under userData so that user-installed plugins
+ * persist across application upgrades / reinstalls.
+ */
+export const findThirdPartyExtensionsDir = (): string | null => {
+  const dir = path.join(app.getPath('userData'), THIRD_PARTY_EXTENSIONS_DIR);
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+  } catch {
+    return null;
+  }
+  return dir;
+};
+
+/**
+ * Remove third-party plugins that may linger in directories scanned by the
+ * gateway's bundled-channel metadata loader.  Two locations are cleaned:
+ *
+ * 1. `dist/extensions/{id}` — legacy overlay installs placed plugins here.
+ * 2. `extensions/{id}` — prior versions of LobsterAI installed plugins here.
+ *    Because gateway-bundle.mjs runs from the package root (not dist/),
+ *    `RUNNING_FROM_BUILT_ARTIFACT` is false and `resolveBundledPluginScanDir`
+ *    falls back to `extensions/`.  Third-party plugins there fail the
+ *    bundled-channel-entry contract check and waste startup time.
+ */
+export const cleanupStaleThirdPartyPluginsFromBundledDir = (
+  runtimeRoot: string,
+  thirdPartyPluginIds: readonly string[],
+): string[] => {
+  const staleDirs = [
+    path.join(runtimeRoot, 'dist', 'extensions'),
+    path.join(runtimeRoot, 'extensions'),
+  ];
+  const removed: string[] = [];
+
+  for (const id of thirdPartyPluginIds) {
+    for (const baseDir of staleDirs) {
+      const staleDir = path.join(baseDir, id);
+      try {
+        if (fs.statSync(staleDir).isDirectory()) {
+          fs.rmSync(staleDir, { recursive: true, force: true });
+          removed.push(id);
+        }
+      } catch {
+        // Directory doesn't exist or can't be accessed — nothing to clean up.
+      }
+    }
+  }
+
+  return removed;
+};
+
+// ---------------------------------------------------------------------------
+// Upgrade-gated, background sync of bundled third-party extensions.
+//
+// chenjin's original `syncBundledThirdPartyOpenClawExtensionsIntoThirdPartyDir`
+// ran synchronously inside ensureReady() on the startup critical path, doing a
+// full rmSync + re-copy of every bundled plugin on EVERY launch — deadly on
+// low-end machines (512MB VRAM, disk full/slow): startup froze at the loading
+// bar. The requirement itself is sound (bundled plugins must land in userData
+// after an upgrade, resolving plugins.load.paths), so we keep it but move it
+// off the critical path: it now runs only AFTER the gateway is HTTP-ready,
+// only when the app version actually changed, and never awaited
+// (fire-and-forget). Ordinary starts read a ~40-byte json gate and return.
+// See docs/engine-diagnostics/2026-08-14-bundled-plugin-sync-lazy-fix.md
+// ---------------------------------------------------------------------------
+
+const LAST_BUNDLED_SYNC_VERSION_FILE = 'last-bundled-sync-version.json';
+
+type BundledSyncState = { version: string; syncedAt: number };
+
+let bundledSyncInFlight = false;
+
+const readBundledSyncState = (): BundledSyncState | null => {
+  const stateFile = path.join(app.getPath('userData'), LAST_BUNDLED_SYNC_VERSION_FILE);
+  try {
+    const raw = JSON.parse(fs.readFileSync(stateFile, 'utf8')) as { version?: unknown; syncedAt?: unknown };
+    if (typeof raw.version !== 'string') {
+      return null;
+    }
+    return { version: raw.version, syncedAt: typeof raw.syncedAt === 'number' ? raw.syncedAt : 0 };
+  } catch {
+    return null;
+  }
+};
+
+const writeBundledSyncState = (state: BundledSyncState): void => {
+  const stateFile = path.join(app.getPath('userData'), LAST_BUNDLED_SYNC_VERSION_FILE);
+  try {
+    fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+    fs.writeFileSync(stateFile, JSON.stringify(state, null, 2), 'utf8');
+  } catch (err) {
+    console.warn('[OpenClaw] failed to persist bundled ext sync marker:', err);
+  }
+};
+
+/**
+ * Schedule the upgrade-gated bundled-extension sync off the startup path.
+ *
+ * Call AFTER the gateway is HTTP-ready (`setStatus({ phase: 'running' })`) and
+ * do NOT await it. Same app version (no state file, or a file recording the
+ * current version) → no-op. Version changed (app upgraded) → defer one second,
+ * run the sync in the background, and only write the version marker back on
+ * success — a failure leaves the old version so the next launch retries.
+ */
+export const scheduleBundledThirdPartySync = (delayMs = 1000): void => {
+  const appVersion = app.getVersion();
+  const synced = readBundledSyncState();
+  if (synced?.version === appVersion) {
+    return;
+  }
+  if (bundledSyncInFlight) {
+    return;
+  }
+  bundledSyncInFlight = true;
+  setTimeout(async () => {
+    try {
+      // `syncBundledThirdPartyOpenClawExtensionsIntoThirdPartyDir` is async
+      // (chenjin's 2e9e28ef: fs.promises rm/cp + fingerprint marker gate).
+      const result = await syncBundledThirdPartyOpenClawExtensionsIntoThirdPartyDir();
+      if (result.copied.length > 0) {
+        console.log(`[OpenClaw] refreshed bundled third-party extensions after upgrade: ${result.copied.join(', ')}`);
+      }
+      writeBundledSyncState({ version: appVersion, syncedAt: Date.now() });
+    } catch (err) {
+      // Never throw on the background path. Version marker is NOT written on
+      // failure, so the next launch retries the sync.
+      console.warn('[OpenClaw] bundled ext sync skipped/deferred:', err);
+    } finally {
+      bundledSyncInFlight = false;
+    }
+  }, delayMs);
+};

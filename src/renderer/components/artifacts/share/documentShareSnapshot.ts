@@ -1,0 +1,777 @@
+/**
+ * Renderer-side document -> self-contained HTML snapshot for sharing.
+ *
+ * A shared document (pptx/docx/xlsx) is currently uploaded as its raw binary,
+ * so the share page can only offer a download link. To render it inline we
+ * pre-convert the document into a self-contained HTML string right before
+ * upload, using the same browser renderers as the local preview
+ * (pptx-preview / docx-preview / xlsx). The resulting HTML is sent to the
+ * main process as a `data:text/html;base64,<...>` content, and the packager
+ * emits an `index.html` archive the backend can render.
+ *
+ * This is intentionally decoupled from the on-screen DocumentRenderer: sharing
+ * can be triggered without a mounted preview, so we render off-screen.
+ */
+
+// Resolved relative to avoid the katex `exports` map; `?raw` inlines the whole
+// stylesheet (with .katex classes) into the self-contained share page.
+import DOMPurify from 'dompurify';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import ReactMarkdown from 'react-markdown';
+// @ts-ignore
+import rehypeKatex from 'rehype-katex';
+// @ts-ignore
+import rehypeRaw from 'rehype-raw';
+// @ts-ignore
+import remarkGfm from 'remark-gfm';
+// @ts-ignore
+import remarkMath from 'remark-math';
+
+// @ts-ignore
+import katexCss from '../../../../../node_modules/katex/dist/katex.min.css?raw';
+import { extractSnapshotStyles, preprocessMarkdown } from './markdownPreprocess';
+import { fixPptxData } from './pptxFix';
+
+export interface DocumentSnapshotResult {
+  html: string;
+  warnings: string[];
+}
+
+export function getDocumentShareExtension(fileName: string): string {
+  const dot = fileName.lastIndexOf('.');
+  return dot === -1 ? '' : fileName.slice(dot).toLowerCase();
+}
+
+// Resolve the share extension from fileName, falling back to filePath when
+// fileName carries no recognizable extension. The library sidebar builds
+// share candidates with `fileName = item.title` (a display title without an
+// extension, e.g. "DSH 介绍"); without this fallback the `||` short-circuit
+// would mask the real `.md`/`.txt` in filePath, skip conversion entirely, and
+// leave the packager to read a potentially stale file from disk.
+function resolveDocumentShareExtension(fileName: string, filePath?: string): string {
+  return getDocumentShareExtension(fileName) || (filePath ? getDocumentShareExtension(filePath) : '');
+}
+
+function dataUrlContentType(dataUrl: string): string {
+  const match = dataUrl.match(/^data:([^;,]+)/);
+  return match ? match[1].toLowerCase() : '';
+}
+
+function base64DataUrl(buffer: ArrayBuffer, mime = 'text/html'): string {
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode.apply(null, Array.from(bytes.subarray(i, i + chunk)));
+  }
+  return `data:${mime};base64,${btoa(binary)}`;
+}
+
+/**
+ * Snapshot a document artifact into a self-contained HTML page.
+ * `artifact.content` is the original document as a base64 data URL (binary);
+ * fall back to reading `filePath` via `window.electron.dialog.readFileAsDataUrl`
+ * when content is already Html or absent.
+ */
+export async function snapshotDocumentAsHtml(options: {
+  fileName: string;
+  content: string;
+  filePath?: string;
+}): Promise<DocumentSnapshotResult> {
+  const extension = resolveDocumentShareExtension(options.fileName, options.filePath);
+  const arrayBuffer = await resolveDocumentBuffer(options.content, options.filePath);
+  if (!arrayBuffer) {
+    return { html: '', warnings: ['Unable to read document content for sharing.'] };
+  }
+
+  if (extension === '.pptx') return snapshotPptx(options.fileName, arrayBuffer);
+  if (extension === '.docx') return snapshotDocx(options.fileName, arrayBuffer);
+  if (extension === '.xlsx' || extension === '.xls' || extension === '.xlsm' || extension === '.csv' || extension === '.tsv') {
+    return snapshotXlsx(options.fileName, arrayBuffer);
+  }
+  if (extension === '.md' || extension === '.markdown') {
+    return snapshotMarkdown(options.fileName, arrayBuffer);
+  }
+  if (extension === '.yaml' || extension === '.yml' || extension === '.txt') {
+    return snapshotText(options.fileName, arrayBuffer);
+  }
+
+  // .pdf and other documents stay as raw files (backward compatible).
+  return { html: '', warnings: [] };
+}
+
+const TEXT_SNAPSHOT_CSS = `
+  body { margin: 0; background: #f5f6f8; padding: 24px 16px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif; }
+  pre { background: #fff; color: #24292f; border-radius: 8px; box-shadow: 0 2px 10px rgba(0,0,0,0.10); padding: 20px 24px; margin: 0 auto; max-width: 860px; overflow-x: auto; font-size: 13px; line-height: 1.7; white-space: pre-wrap; word-break: break-word; }
+`;
+
+// --- MARKDOWN ---------------------------------------------------------------
+
+const MD_SNAPSHOT_CSS = `
+  .md-snapshot { box-sizing: border-box; max-width: 900px; margin: 0 auto; background: #fff; border-radius: 10px; box-shadow: 0 2px 18px rgba(0,0,0,0.08); padding: 36px 44px; color: #1f2328; font-size: 15px; line-height: 1.75; overflow-wrap: break-word; word-break: break-word; white-space: pre-line; }
+  .md-snapshot > :first-child { margin-top: 0 !important; }
+  .md-snapshot > :last-child { margin-bottom: 0 !important; }
+  .md-snapshot h1, .md-snapshot h2, .md-snapshot h3, .md-snapshot h4, .md-snapshot h5, .md-snapshot h6 { font-weight: 600; line-height: 1.3; margin: 24px 0 12px; color: #111827; }
+  .md-snapshot h1 { font-size: 24px; padding-bottom: 8px; border-bottom: 2px solid #eaecef; }
+  .md-snapshot h2 { font-size: 20px; padding-bottom: 6px; border-bottom: 1px solid #eaecef; }
+  .md-snapshot h3 { font-size: 17px; }
+  .md-snapshot h4 { font-size: 15.5px; }
+  .md-snapshot p { margin: 12px 0; }
+  .md-snapshot strong { font-weight: 600; }
+  .md-snapshot a { color: #0969da; text-decoration: none; }
+  .md-snapshot a:hover { text-decoration: underline; }
+  .md-snapshot ul, .md-snapshot ol { margin: 12px 0; padding-left: 26px; }
+  .md-snapshot li { margin: 4px 0; }
+  .md-snapshot li > ul, .md-snapshot li > ol { margin: 4px 0; }
+  .md-snapshot code { font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace; font-size: 0.88em; background: #eff1f3; border-radius: 4px; padding: 2px 5px; color: #24292f; }
+  .md-snapshot pre { background: #f6f8fa; border: 1px solid #e5e9ee; border-radius: 8px; padding: 14px 16px; overflow-x: auto; margin: 14px 0; line-height: 1.6; }
+  .md-snapshot pre code { background: transparent; border: 0; border-radius: 0; padding: 0; font-size: 13px; }
+  .md-snapshot blockquote { border-left: 4px solid #d0d7de; background: #f6f8fa; border-radius: 0 6px 6px 0; margin: 14px 0; padding: 8px 16px; color: #57606a; }
+  .md-snapshot blockquote p { margin: 6px 0; }
+  .md-snapshot hr { border: 0; border-top: 1px solid #d8dee4; margin: 24px 0; }
+  .md-snapshot table { border-collapse: collapse; margin: 14px 0; width: 100%; font-size: 14px; }
+  .md-snapshot th, .md-snapshot td { border: 1px solid #d0d7de; padding: 6px 12px; text-align: left; }
+  .md-snapshot th { background: #f6f8fa; font-weight: 600; }
+  .md-snapshot img { max-width: 100%; border-radius: 8px; }
+  .md-snapshot input[type="checkbox"] { transform: scale(1.1); margin-right: 6px; }
+  .md-snapshot .task-list-item { list-style: none; margin-left: -26px; }
+`;
+
+/**
+ * Normalize multi-line display math blocks for remark-math compatibility.
+ * Same normalization MarkdownContent applies before rendering.
+ */
+const normalizeMarkdownDisplayMath = (content: string): string => {
+  return content.replace(/\$\$([\s\S]+?)\$\$/g, (match, inner) => {
+    if (!inner.includes('\n')) {
+      return match;
+    }
+    return `$$\n${inner.trim()}\n$$`;
+  });
+};
+
+/**
+ * Sanitize the rendered markdown HTML before it ships to a shared page. Raw
+ * HTML inside the markdown is preserved (rehype-raw) so inline `<div style>`
+ * styling survives, but scripts/event handlers/javascript: URLs are stripped.
+ * Outside a DOM environment (e.g. unit tests) the HTML is passed through.
+ */
+function sanitizeSnapshotHtml(html: string): string {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return html;
+  try {
+    return DOMPurify.sanitize(html, { USE_PROFILES: { html: true } });
+  } catch {
+    return html;
+  }
+}
+
+/**
+ * rehype-raw re-tokenizes interleaved markdown blocks while repositioning the
+ * parse5 tokenizer, which synthesizes runs of `\n` text characters between a
+ * user `<div>` open tag and a GFM table inside it (roughly one extra newline
+ * per source line it "jumps"). With `white-space: pre-line` those land as tens
+ * of blank lines. Markdown block structure doesn't carry multi-blank meaning,
+ * so collapse runs of 3+ newlines to a single paragraph break, keeping
+ * `<pre>` (code) verbatim.
+ */
+function collapseExcessNewlines(html: string): string {
+  const nonPre = html.split(/(<\/?pre(?:\s[^>]*)?>)/g);
+  let inPre = false;
+  return nonPre
+    .map((part) => {
+      if (/^<\/?pre/.test(part)) {
+        inPre = /^<pre/.test(part);
+        return part;
+      }
+      return inPre ? part : part.replace(/\n{3,}/g, '\n\n');
+    })
+    .join('');
+}
+
+function renderMarkdownToHtml(markdown: string): string {
+  const normalized = normalizeMarkdownDisplayMath(markdown);
+  const element = createElement(
+    'div',
+    { className: 'md-snapshot' },
+    createElement(
+      ReactMarkdown as any,
+      {
+        remarkPlugins: [remarkGfm, remarkMath],
+        rehypePlugins: [rehypeKatex, rehypeRaw],
+        urlTransform: (url: string) => {
+          const trimmed = url.trim();
+          const match = trimmed.match(/^([a-z][a-z0-9+.-]*):/i);
+          if (match && !['http', 'https', 'mailto', 'tel'].includes(match[1].toLowerCase())) {
+            return '';
+          }
+          return url;
+        },
+      },
+      normalized,
+    ),
+  );
+  return sanitizeSnapshotHtml(collapseExcessNewlines(renderToStaticMarkup(element)));
+}
+
+async function snapshotMarkdown(
+  fileName: string,
+  arrayBuffer: ArrayBuffer,
+): Promise<DocumentSnapshotResult> {
+  try {
+    const text = new TextDecoder().decode(arrayBuffer);
+    const { overrides } = extractSnapshotStyles(text);
+    const body = renderMarkdownToHtml(preprocessMarkdown(text));
+    const overrideCss = [
+      overrides.background ? `body { background: ${overrides.background} !important; }` : '',
+      overrides.color ? `.md-snapshot { color: ${overrides.color}; }` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+    return {
+      html: wrapSnapPage(
+        buildTitle(fileName),
+        [MD_SNAPSHOT_CSS, overrideCss, katexCss].filter(Boolean).join('\n'),
+        body,
+        '',
+      ),
+      warnings: [],
+    };
+  } catch (e) {
+    return {
+      html: '',
+      warnings: [
+        `Markdown snapshot failed (${e instanceof Error ? e.message : String(e)}); sharing the raw file instead.`,
+      ],
+    };
+  }
+}
+
+async function snapshotText(
+  fileName: string,
+  arrayBuffer: ArrayBuffer,
+): Promise<DocumentSnapshotResult> {
+  try {
+    const text = new TextDecoder().decode(arrayBuffer);
+    const escaped = text
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+    return {
+      html: wrapSnapPage(buildTitle(fileName), TEXT_SNAPSHOT_CSS, `<pre>${escaped}</pre>`, ''),
+      warnings: [],
+    };
+  } catch (e) {
+    return {
+      html: '',
+      warnings: [`Text snapshot failed (${e instanceof Error ? e.message : String(e)})`],
+    };
+  }
+}
+
+async function resolveDocumentBuffer(
+  content: string,
+  filePath?: string,
+): Promise<ArrayBuffer | null> {
+  const trimmed = (content || '').trim();
+  if (trimmed.startsWith('data:')) {
+    const mime = dataUrlContentType(trimmed);
+    if (mime.startsWith('text/html')) {
+      // Already an HTML snapshot.
+      const decoded = decodeHtmlDataUrl(trimmed);
+      return decoded ? encodeToArrayBuffer(decoded) : null;
+    }
+    // Binary document data URL.
+    return dataUrlToArrayBuffer(trimmed);
+  }
+  if (trimmed) {
+    return encodeToArrayBuffer(trimmed);
+  }
+  if (filePath && window.electron?.dialog?.readFileAsDataUrl) {
+    const normalized = filePath
+      .replace(/^file:\/\//i, '')
+      .replace(/^\/[A-Za-z]:/, p => p.slice(1));
+    const result = await window.electron.dialog.readFileAsDataUrl(normalized);
+    if (result?.success && result.dataUrl) return dataUrlToArrayBuffer(result.dataUrl);
+  }
+  return null;
+}
+
+function encodeToArrayBuffer(value: string): ArrayBuffer {
+  return new TextEncoder().encode(value).buffer;
+}
+
+function decodeHtmlDataUrl(dataUrl: string): string | null {
+  const match = dataUrl.match(/^data:[^;,]+(;base64)?,([\s\S]*)$/i);
+  if (!match) return null;
+  try {
+    return match[1] ? atob(match[2]) : decodeURIComponent(match[2]);
+  } catch {
+    return null;
+  }
+}
+
+function dataUrlToArrayBuffer(dataUrl: string): ArrayBuffer {
+  const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes.buffer;
+}
+
+// --- DOCX ------------------------------------------------------------------
+
+const DOCX_SNAPSHOT_CSS = `
+  .docx-container { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+  .docx-container .docx-preview-wrapper { background: transparent !important; display: flex !important; flex-direction: column !important; align-items: center !important; width: max-content !important; min-width: 100% !important; font-family: initial !important; font-size: initial !important; line-height: normal !important; letter-spacing: normal !important; }
+  .docx-container section.docx-preview { background: white !important; color: #000; box-shadow: 0 2px 8px rgba(0,0,0,0.12); margin: 0 auto 16px !important; border-radius: 2px; box-sizing: border-box; font-family: initial !important; font-size: initial !important; line-height: normal !important; letter-spacing: normal !important; }
+  .docx-container .docx-preview table { width: auto; margin: 0; }
+  .docx-container .docx-preview th, .docx-container .docx-preview td { padding: 0; border-color: currentColor; }
+  .docx-container .docx-preview th { background-color: transparent; opacity: 1; }
+`;
+
+async function snapshotDocx(fileName: string, data: ArrayBuffer): Promise<DocumentSnapshotResult> {
+  const warnings: string[] = [];
+  const container = document.createElement('div');
+  container.className = 'docx-container';
+  container.style.cssText = 'position:fixed;left:-10000px;top:0;width:794px;visibility:hidden;';
+  const wrapper = document.createElement('div');
+  wrapper.style.cssText = 'width:794px;';
+  wrapper.appendChild(container);
+  document.body.appendChild(wrapper);
+
+  try {
+    const { renderAsync } = await import('docx-preview');
+    await renderAsync(data, container, undefined, {
+      className: 'docx-preview',
+      inWrapper: true,
+      breakPages: true,
+      ignoreLastRenderedPageBreak: false,
+      ignoreWidth: false,
+      ignoreHeight: false,
+      renderHeaders: true,
+      renderFooters: true,
+      renderFootnotes: true,
+      renderEndnotes: true,
+    });
+    const inner = container.innerHTML;
+    if (!inner.trim()) {
+      warnings.push('Document preview is empty; sharing the raw file instead.');
+      return { html: '', warnings };
+    }
+    return {
+      html: wrapSnapPage(buildTitle(fileName), DOCX_SNAPSHOT_CSS, inner, ''),
+      warnings,
+    };
+  } finally {
+    wrapper.remove();
+  }
+}
+
+// --- PPTX ------------------------------------------------------------------
+
+async function snapshotPptx(fileName: string, data: ArrayBuffer): Promise<DocumentSnapshotResult> {
+  const warnings: string[] = [];
+  const iframe = document.createElement('iframe');
+  iframe.style.cssText =
+    'position:fixed;left:-10000px;top:0;width:800px;height:600px;border:0;visibility:hidden;';
+  iframe.sandbox = 'allow-scripts allow-same-origin';
+  document.body.appendChild(iframe);
+
+  try {
+    const iframeDoc = iframe.contentDocument || iframe.contentWindow?.document;
+    if (!iframeDoc) {
+      warnings.push('Unable to create PPTX preview; sharing the raw file instead.');
+      return { html: '', warnings };
+    }
+
+    const pptxPreview = await import('pptx-preview');
+    const fixedData = await fixPptxData(data);
+
+    iframeDoc.open();
+    iframeDoc.write(PPTX_SNAPSHOT_IFRAME_SHELL);
+    iframeDoc.close();
+
+    const mainRoot = iframeDoc.getElementById('pptx-main');
+    if (!mainRoot) {
+      warnings.push('PPTX preview failed; sharing the raw file instead.');
+      return { html: '', warnings };
+    }
+
+    const mainPreviewer = pptxPreview.init(mainRoot, { width: 600, mode: 'list' });
+    await mainPreviewer.preview(fixedData);
+
+    // Replace canvases (charts / rendered text) with inline images.
+    const canvases = Array.from(mainRoot.querySelectorAll<HTMLCanvasElement>('canvas'));
+    for (const canvas of canvases) {
+      try {
+        const dataUrl = canvas.toDataURL('image/png');
+        const img = iframeDoc.createElement('img');
+        img.src = dataUrl;
+        img.style.cssText = 'max-width:100%;height:auto;display:block;';
+        canvas.parentNode?.replaceChild(img, canvas);
+      } catch {
+        /* skip unloadable canvas */
+      }
+    }
+
+    const inner = mainRoot.innerHTML;
+    if (!inner.trim()) {
+      warnings.push('PPTX preview is empty; sharing the raw file instead.');
+      return { html: '', warnings };
+    }
+    return {
+      html: wrapSnapPage(buildTitle(fileName), PPTX_SNAPSHOT_CSS, inner, ''),
+      warnings,
+    };
+  } catch (e) {
+    warnings.push(`PPTX conversion failed (${e instanceof Error ? e.message : String(e)}); sharing the raw file instead.`);
+    return { html: '', warnings };
+  } finally {
+    iframe.remove();
+  }
+}
+
+const PPTX_SNAPSHOT_IFRAME_SHELL = `<!DOCTYPE html><html><head></head><body><main id="pptx-main"><div id="pptx-layout"></div></main></body></html>`;
+
+const PPTX_SNAPSHOT_CSS = `
+  html, body { margin: 0; padding: 0; background: #f3f4f6; }
+  #pptx-main { width: 100%; box-sizing: border-box; padding: 16px; display: flex; flex-direction: column; align-items: center; }
+  .pptx-preview-wrapper { background: transparent !important; width: 100% !important; max-width: 100% !important; height: auto !important; overflow: visible !important; display: flex; flex-direction: column; align-items: center; }
+  .pptx-preview-wrapper > div { display: block !important; width: 100% !important; max-width: 600px; margin: 0 auto 16px !important; box-shadow: 0 4px 18px rgba(0,0,0,0.18); border-radius: 4px; overflow: hidden; background: #fff; }
+  .pptx-preview-wrapper > div:last-child { margin-bottom: 0 !important; }
+  .pptx-preview-wrapper canvas, .pptx-preview-wrapper img { width: 100% !important; height: auto !important; display: block; }
+`;
+
+// --- XLSX / CSV / TSV ------------------------------------------------------
+
+const MAX_SNAPSHOT_EMBEDDED_IMAGES = 50;
+
+// A cell whose entire value is an image URL-ish reference (remote raster URL or
+// inline base64 data URL) is rendered as a real <img> in the shared page instead
+// of plain escaped text. Remote SVG is deliberately excluded: an <img> pointing
+// straight at a foreign .svg can smuggle inline scripts into the shared page.
+const REMOTE_IMAGE_URL_CELL_RE = /^https?:\/\/\S+\.(png|jpe?g|gif|webp|bmp)(?:\?[^\s"]*)?$/i;
+const DATA_IMAGE_URL_CELL_RE = /^data:image\/[a-z+.-]+;base64,(?:\S+)$/i;
+
+function isImageUrlCell(value: string): boolean {
+  const trimmed = String(value ?? '').trim();
+  return DATA_IMAGE_URL_CELL_RE.test(trimmed) || REMOTE_IMAGE_URL_CELL_RE.test(trimmed);
+}
+
+function renderSpreadsheetCellContent(value: string): string {
+  const trimmed = String(value ?? '').trim();
+  if (!isImageUrlCell(trimmed)) {
+    return escapeHtml(value).replace(/\n/g, '<br>');
+  }
+  // Inline base64 image cells are already self-contained; anchor them directly.
+  if (DATA_IMAGE_URL_CELL_RE.test(trimmed)) {
+    return `<img src="${escapeAttr(trimmed)}" class="cell-img" title="${escapeAttr(value)}" alt="" loading="lazy" onerror="this.remove()">`;
+  }
+  // Remote URLs stay as the backed share page's <img src>: the viewer's browser
+  // loads them, so no client-side download / SSRF surface is introduced.
+  return `<a href="${escapeAttr(trimmed)}" target="_blank" rel="noopener noreferrer" title="${escapeAttr(value)}"><img src="${escapeAttr(trimmed)}" class="cell-img" alt="" loading="lazy" onerror="this.remove()"></a>`;
+}
+
+// SheetJS <=0.18.5 does not populate `!images` (bookImages parsing landed in
+// newer CE builds), so embedded pictures are extracted straight from the xlsx
+// zip: worksheet drawing rels -> drawing blip rIds -> media files.
+interface EmbeddedImageItem {
+  sheetIndex: number;
+  dataUrl: string;
+}
+
+async function collectEmbeddedSheetImages(data: ArrayBuffer): Promise<EmbeddedImageItem[]> {
+  const { default: JSZip } = await import('jszip');
+  const zip = await JSZip.loadAsync(data);
+  const items: EmbeddedImageItem[] = [];
+
+  const workbookXml = await readZipText(zip, 'xl/workbook.xml');
+  const workbookRelsXml = await readZipText(zip, 'xl/_rels/workbook.xml.rels');
+  if (!workbookXml || !workbookRelsXml) return items;
+
+  const sheetOrder = Array.from(workbookXml.matchAll(/<sheet[^>]*r:id="(rId\d+)"/g)).map(m => m[1]);
+  const workbookRelTargets = new Map(
+    Array.from(workbookRelsXml.matchAll(/Id="(rId\d+)"[^>]*Target="([^"]+)"/g)).map(m => [m[1], m[2]]),
+  );
+
+  for (let sheetIndex = 0; sheetIndex < sheetOrder.length; sheetIndex += 1) {
+    const sheetRel = workbookRelTargets.get(sheetOrder[sheetIndex]);
+    if (!sheetRel || !/worksheets\//i.test(sheetRel)) continue;
+    // Workbook relations are relative to xl/; resolve to a full zip path.
+    const sheetPath = resolveZipRelTarget('xl/workbook.xml', sheetRel);
+    const sheetRelsPath = sheetPathForRels(sheetPath);
+    const sheetRelsXml = await readZipText(zip, sheetRelsPath);
+    if (!sheetRelsXml) continue;
+
+    const drawingTarget = sheetRelsXml.match(/Type="[^"]*\/drawing"[^>]*Target="([^"]+)"/)?.[1];
+    if (!drawingTarget) continue;
+
+    const drawingPath = resolveZipRelTarget(sheetPath, drawingTarget);
+    const drawingXml = drawingTarget ? await readZipText(zip, drawingPath) : undefined;
+    const drawingRelBase = drawingPath.replace(/\/[^/]+$/, '');
+    const drawingName = drawingPath.split('/').filter(Boolean).pop() || '';
+    const drawingRelsXml = await readZipText(zip, `${drawingRelBase}/_rels/${drawingName}.rels`);
+    if (!drawingXml || !drawingRelsXml) continue;
+
+    const mediaTargets: string[] = [];
+    for (const m of drawingXml.matchAll(/r:(embed|link)="(rId\d+)"/g)) {
+      const relId = m[2];
+      const target = drawingRelsXml.match(new RegExp(`Id="${relId}"[^>]*Target="([^"]+)"`))?.[1];
+      if (target && /media\//i.test(target)) {
+        const mediaPath = resolveZipRelTarget(drawingPath, target);
+        mediaTargets.push(mediaPath);
+      }
+    }
+
+    for (const mediaPath of new Set(mediaTargets)) {
+      const file = zip.file(mediaPath);
+      if (!file) continue;
+      const bytes = await file.async('nodebuffer');
+      const name = mediaPath.split('/').filter(Boolean).pop() || '';
+      const mime = imageMimeFromName(name);
+      items.push({ sheetIndex, dataUrl: `data:${mime};base64,${Buffer.from(bytes).toString('base64')}` });
+    }
+  }
+  return items;
+}
+
+async function readZipText(zip: import('jszip'), path: string): Promise<string | undefined> {
+  const file = zip.file(path);
+  return file ? file.async('string') : undefined;
+}
+
+// `xl/worksheets/sheet1.xml.rels` -> `xl/worksheets/_rels/sheet1.xml.rels`.
+function sheetPathForRels(sheetPath: string): string {
+  const dir = sheetPath.replace(/\/[^/]+$/, '');
+  const fileName = sheetPath.split('/').filter(Boolean).pop() || '';
+  return `${dir}/_rels/${fileName}.rels`;
+}
+
+function resolveZipRelTarget(sourcePath: string, target: string): string {
+  if (target.startsWith('/')) return target.replace(/^\/+/, '');
+  const base = sourcePath.split('/');
+  base.pop();
+  // Resolve relative ../ segments the way a browser URL would.
+  for (const seg of target.split('/')) {
+    if (seg === '..') base.pop();
+    else if (seg !== '.') base.push(seg);
+  }
+  return base.join('/');
+}
+
+function imageMimeFromName(name: string): string {
+  const ext = (name.split('.').pop() || '').toLowerCase();
+  switch (ext) {
+    case 'png': return 'image/png';
+    case 'jpg':
+    case 'jpeg': return 'image/jpeg';
+    case 'gif': return 'image/gif';
+    case 'webp': return 'image/webp';
+    case 'bmp': return 'image/bmp';
+    case 'svg': return 'image/svg+xml';
+    default: return 'image/png';
+  }
+}
+
+async function snapshotXlsx(fileName: string, data: ArrayBuffer): Promise<DocumentSnapshotResult> {
+  const warnings: string[] = [];
+  const XLSX = await import('xlsx');
+  const extension = getDocumentShareExtension(fileName);
+  const workbook =
+    extension === '.csv' || extension === '.tsv'
+      ? XLSX.read(new TextDecoder('utf-8').decode(new Uint8Array(data)), {
+          type: 'string',
+          FS: extension === '.tsv' ? '\t' : undefined,
+        })
+      : XLSX.read(new Uint8Array(data), { type: 'array', cellStyles: true });
+
+  let embeddedImageTotal = 0;
+  let embeddedImageSkipped = 0;
+  const embeddedBySheet = new Map<number, string[]>();
+  const supportsEmbeddedImages = extension !== '.csv' && extension !== '.tsv';
+  const embeddedItems = supportsEmbeddedImages ? await collectEmbeddedSheetImages(data) : [];
+  for (const item of embeddedItems) {
+    if (!Number.isInteger(item.sheetIndex) || item.sheetIndex < 0) continue;
+    if (!/^data:image\/[a-z+.-]+;base64,[A-Za-z0-9+/=\s]+$/i.test(item.dataUrl)) continue;
+    if (embeddedImageTotal >= MAX_SNAPSHOT_EMBEDDED_IMAGES) {
+      embeddedImageSkipped += 1;
+      continue;
+    }
+    embeddedImageTotal += 1;
+    const bucket = embeddedBySheet.get(item.sheetIndex) ?? [];
+    bucket.push(`<img src="${escapeAttr(item.dataUrl)}" class="sheet-image" alt="" loading="lazy">`);
+    embeddedBySheet.set(item.sheetIndex, bucket);
+  }
+  const sheetsHtml = workbook.SheetNames.map((sheetName, sheetIndex) => {
+    const sheet = workbook.Sheets[sheetName];
+    const ref = sheet['!ref'];
+    const rows: string[] = [];
+    if (ref) {
+      const range = XLSX.utils.decode_range(ref);
+      for (let r = range.s.r; r <= range.e.r; r++) {
+        const cells: string[] = [];
+        for (let c = range.s.c; c <= range.e.c; c++) {
+          const addr = XLSX.utils.encode_cell({ r, c });
+          const cell = sheet[addr];
+          if (!cell) {
+            cells.push('<td></td>');
+            continue;
+          }
+          const style = cell.s as
+            | { fgColor?: { rgb?: string; theme?: number }; font?: { color?: { rgb?: string }; bold?: boolean } }
+            | undefined;
+          const styleParts: string[] = [];
+          if (style?.fgColor?.rgb) {
+            styleParts.push(`background-color:#${style.fgColor.rgb}`);
+          }
+          if (style?.font?.color?.rgb) {
+            styleParts.push(`color:#${style.font.color.rgb}`);
+          }
+          const bold = style?.font?.bold ? 'font-weight:bold;' : '';
+          const content = renderSpreadsheetCellContent(String(cell.w ?? cell.v ?? ''));
+          const styleAttr = styleParts.length || bold ? ` style="${bold}${styleParts.join(';')}"` : '';
+          cells.push(`<td${styleAttr}>${content}</td>`);
+        }
+        rows.push(`<tr>${cells.join('')}</tr>`);
+      }
+    }
+
+    // xlsx embedded pictures (drawings) are surfaced as a per-sheet strip. They
+    // are extracted from the zip (see collectEmbeddedSheetImages) because the
+    // bundled SheetJS does not populate `!images`, and they carry no reliable
+    // cell anchor, so sheet-level granularity is the max.
+    const embeddedImages = embeddedBySheet.get(sheetIndex) ?? [];
+    const embeddedHtml = embeddedImages.length
+      ? `<h3 class="sheet-title">${escapeHtml(sheetName)} 图片</h3><div class="sheet-images">${embeddedImages.join('')}</div>`
+      : '';
+
+    return `<section class="sheet" data-name="${escapeAttr(sheetName)}">
+      <h3 class="sheet-title">${escapeHtml(sheetName)}</h3>
+      <div class="sheet-scroll"><table>${rows.join('')}</table></div>
+      ${embeddedHtml}
+    </section>`;
+  });
+
+  if (embeddedImageSkipped > 0) {
+    warnings.push(`${embeddedImageSkipped} embedded image(s) were skipped (unsupported or over the limit).`);
+  }
+
+  if (!sheetsHtml.some(s => s.includes('<table><tr'))) {
+    warnings.push('Spreadsheet preview is empty; sharing the raw file instead.');
+    return { html: '', warnings };
+  }
+
+  const css = `
+    .sheet { margin-bottom: 24px; }
+    .sheet:last-child { margin-bottom: 0; }
+    .sheet-title { font: 600 14px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif; color: #111827; margin: 0 0 8px; }
+    .sheet-scroll { overflow-x: auto; border: 1px solid #e5e7eb; border-radius: 4px; background: #fff; }
+    .sheet table { border-collapse: collapse; font: 13px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; color: #111827; }
+    .sheet th, .sheet td { border: 1px solid #e5e7eb; padding: 4px 8px; min-width: 60px; white-space: nowrap; }
+    .sheet tr:first-child th, .sheet tr:first-child td { font-weight: 600; background: #f9fafb; }
+    .cell-img { max-width: 120px; max-height: 120px; object-fit: contain; border: 1px solid #e5e7eb; border-radius: 4px; vertical-align: middle; display: inline-block; margin: 2px; }
+    .sheet-images { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+    .sheet-images img { max-width: 160px; max-height: 160px; object-fit: contain; border: 1px solid #e5e7eb; border-radius: 4px; }
+  `;
+  const script = `
+    (function () {
+      var tabs = document.getElementById('sheet-tabs');
+      if (!tabs) return;
+      var sections = Array.prototype.slice.call(document.querySelectorAll('.sheet'));
+      tabs.addEventListener('click', function (e) {
+        var btn = e.target.closest('button');
+        if (!btn) return;
+        var i = Number(btn.getAttribute('data-index'));
+        Array.prototype.slice.call(tabs.children).forEach(function (b) { b.classList.toggle('is-active', b === btn); });
+        sections.forEach(function (s, idx) { s.style.display = idx === i ? '' : 'none'; });
+      });
+    })();
+  `;
+  return {
+    html: wrapXlsxPage(buildTitle(fileName), css, sheetsHtml, script),
+    warnings,
+  };
+}
+
+// --- HTML wrapping ---------------------------------------------------------
+
+function buildTitle(fileName: string): string {
+  const base = fileName.replace(/\.[^.]+$/, '');
+  return escapeHtml(base || 'Shared document');
+}
+
+function wrapSnapPage(title: string, css: string, body: string, script = ''): string {
+  return `<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${title}</title><style>${css}</style></head>
+<body style="margin:0;padding:24px;background:#f3f4f6;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;">${body}</body>
+${script ? `<script>${script}</script>` : ''}</html>`;
+}
+
+function wrapXlsxPage(title: string, css: string, sheetsHtml: string[], script: string): string {
+  const tabbar =
+    sheetsHtml.length > 1
+      ? `<div id="sheet-tabs" class="sheet-tabs" role="tablist">${sheetsHtml
+          .map(
+            (_, i) =>
+              `<button type="button" data-index="${i}"${i === 0 ? ' class="is-active"' : ''}>${escapeHtml(
+                (sheetsHtml[i].match(/data-name="([^"]*)"/) || [])[1] || `Sheet ${i + 1}`,
+              )}</button>`,
+          )
+          .join('')}</div>`
+      : '';
+  const root = sheetsHtml
+    .map((section, i) => {
+      // Re-apply per-sheet hidden state for tab switching.
+      return section.replace('<section', `<section${i === 0 ? '' : ' style="display:none"'}`);
+    })
+    .join('');
+  return `<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${title}</title><style>${css}.sheet-tabs{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}.sheet-tabs button{font:500 13px/1 system-ui,-apple-system,'Segoe UI',sans-serif;padding:7px 12px;border:1px solid #e5e7eb;background:#fff;color:#374151;border-radius:999px;cursor:pointer}.sheet-tabs button.is-active{background:#1f2937;color:#fff;border-color:#1f2937}</style></head>
+<body style="margin:0;padding:24px;background:#f3f4f6;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;">${tabbar}${root}</body>
+<script>${script}</script></html>`;
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function escapeAttr(value: string): string {
+  return escapeHtml(value);
+}
+
+/**
+ * Convenience: snapshot a document artifact and return the HTML as a
+ * `data:text/html;base64,<...>` string ready to send to the main process,
+ * or an empty string when the type isn't docx/pptx/xlsx (those stay raw).
+ */
+export async function snapshotDocumentShareContent(options: {
+  fileName: string;
+  content: string;
+  filePath?: string;
+}): Promise<{ content: string; warnings: string[] }> {
+  const extension = resolveDocumentShareExtension(options.fileName, options.filePath);
+  const shareable = ['.pptx', '.docx', '.xlsx', '.xls', '.xlsm', '.csv', '.tsv', '.md', '.markdown', '.yaml', '.yml', '.txt'].includes(extension);
+  if (!shareable) return { content: options.content, warnings: [] };
+
+  // If the content is already an HTML snapshot, leave it alone.
+  const trimmed = (options.content || '').trim();
+  if (trimmed.startsWith('data:') && dataUrlContentType(trimmed).startsWith('text/html')) {
+    return { content: options.content, warnings: [] };
+  }
+
+  const result = await snapshotDocumentAsHtml({ ...options });
+  if (!result.html) return { content: options.content, warnings: result.warnings };
+  return {
+    content: base64DataUrl(encodeToArrayBuffer(result.html), 'text/html'),
+    warnings: result.warnings,
+  };
+}

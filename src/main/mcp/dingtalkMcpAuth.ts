@@ -1,0 +1,710 @@
+import crypto from 'crypto';
+import { BrowserWindow } from 'electron';
+import http from 'http';
+
+import {
+  clearDingtalkToken,
+  DingtalkTokenData,
+  isAccessTokenValid,
+  isRefreshTokenValid,
+  loadDingtalkToken,
+  saveDingtalkToken,
+} from './dingtalkTokenStore';
+
+/**
+ * DingTalk OAuth (scan-to-authorize) for NextWork.
+ *
+ * Mirrors qichachaMcpAuth.ts but uses DingTalk's MCP-proxy OAuth flow as
+ * reverse-engineered from the dws CLI source (internal/auth/endpoints.go,
+ * oauth_helpers.go). Key differences from Qichacha:
+ *   - client_id is fetched at runtime from the MCP meta server (not hardcoded).
+ *   - No PKCE, no state parameter.
+ *   - Token exchange/refresh go through https://mcp.dingtalk.com (no
+ *     client_secret locally — the secret is server-side in managed mode).
+ *   - We persist access + refresh tokens and auto-refresh, whereas Qichacha
+ *     stores only an API key.
+ *
+ * All network constants below come from the dws source spike:
+ *   AuthorizeURL    = https://login.dingtalk.com/oauth2/auth
+ *   ClientIDPath     = /cli/clientId            (GET, anonymous)
+ *   MCPOAuthTokenPath     = /oauth2/getToken    (POST, code -> tokens)
+ *   MCPRefreshTokenPath   = /oauth2/refreshToken (POST)
+ *   MCPRevokeTokenPath    = /oauth2/revokeToken  (POST)
+ *   Scopes           = "openid corpid"; response_type = "code"; prompt = "consent"
+ */
+
+const DINGTALK_LOGIN_URL = 'https://login.dingtalk.com/oauth2/auth';
+const DINGTALK_MCP_BASE = 'https://mcp.dingtalk.com';
+const DINGTALK_CLIENT_ID_PATH = '/cli/clientId';
+const DINGTALK_GET_TOKEN_PATH = '/oauth2/getToken';
+const DINGTALK_REFRESH_TOKEN_PATH = '/oauth2/refreshToken';
+const DINGTALK_REVOKE_TOKEN_PATH = '/oauth2/revokeToken';
+const CALLBACK_PATH = '/callback';
+// Covers scan + (when needed) the in-window PAT approve flow: dws waits up to
+// 10min for the PAT device-flow approval, so give the combined window the same
+// headroom rather than cutting off at the old 5min scan timeout.
+const AUTH_TIMEOUT_MS = 10 * 60 * 1000;
+const DEFAULT_ACCESS_TOKEN_TTL_SEC = 7200;
+const DEFAULT_REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+// --- Supplementary PAT (org data permission) flow -----------------------------
+// The scan-to-authorize token carries ONLY identity (openid + corpid). Writing
+// org data (docs / report / todo) additionally requires "PAT" (permission
+// authorization token) bound to the same identity — dws runs this as a second
+// step (`pat.batch_plan` → `pat.batch_grant` → device-flow poll). We replicate
+// that inside the SAME login window so the user sees one flow instead of two
+// separate prompts. Origin: dws internal/pat/chmod.go (RunLoginRecommend-
+// Authorization / planLoginRecommend), internal/errors/pat.go (ClassifyMCP-
+// ResponseText / PATAuthorizationURL) and internal/app/pat_auth_retry.go
+// (pollPatDeviceFlowWithInterval).
+const DINGTALK_PAT_SERVER_ID = 'abc3c880fb90f04b52d1426aaf093766e5fc9ec38411688cbb74df42a584d374';
+const DINGTALK_MCP_GW_BASE = 'https://mcp-gw.dingtalk.com/server';
+const DINGTALK_PAT_DEVICE_POLL_PATH = '/cli/oauth/device/poll';
+const PAT_POLL_INTERVAL_MS = 2000;
+const PAT_POLL_TIMEOUT_MS = 10 * 60 * 1000;
+const PAT_GRANT_TYPE_PERMANENT = 'permanent';
+const PAT_CALLER_AUTH_LOGIN_RECOMMEND = 'auth_login_recommend';
+
+/**
+ * Marker set on errors that represent the user backing out of the scan flow
+ * (closing the auth window or letting it time out) — not a real failure.
+ * The connect IPC handler turns this into `{ success: false, cancelled: true }`
+ * so the renderer can suppress the red error banner for these expected exits.
+ */
+export const DINGTALK_AUTH_CANCELLED = 'auth_cancelled';
+
+function cancelledError(message: string): Error {
+  return Object.assign(new Error(message), { code: DINGTALK_AUTH_CANCELLED });
+}
+
+export interface DingtalkAccountInfo {
+  corpId: string;
+  corpName?: string;
+  userId?: string;
+  userName?: string;
+  expiresAt: number;
+  refreshExpiresAt: number;
+}
+
+interface TokenResponse {
+  accessToken?: string;
+  refreshToken?: string;
+  persistentCode?: string;
+  expiresIn?: number;
+  corpId?: string;
+  corpName?: string;
+  userId?: string;
+  userName?: string;
+  success?: boolean;
+  // some DingTalk payloads nest data under "result"
+  result?: TokenResponse;
+}
+
+function trimNonEmpty(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+async function fetchClientId(): Promise<string> {
+  const response = await fetch(`${DINGTALK_MCP_BASE}${DINGTALK_CLIENT_ID_PATH}`, {
+    headers: { accept: 'application/json' },
+    cache: 'no-store',
+  });
+  const text = await response.text();
+  let data: { result?: string; clientId?: string; success?: boolean } | null = null;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    data = null;
+  }
+  const clientId = trimNonEmpty(data?.result) || trimNonEmpty(data?.clientId);
+  if (!response.ok || !clientId) {
+    throw new Error(`Failed to fetch DingTalk client_id: HTTP ${response.status}`);
+  }
+  return clientId;
+}
+
+function startCallbackServer(): Promise<{ redirectUri: string; close: () => void; waitForCode: () => Promise<string> }> {
+  return new Promise((resolve, reject) => {
+    // Deferred resolved with the OAuth code when DingTalk hits /callback.
+    // Failure paths (port-in-use, timeout, window closed) are handled by the
+    // outer Promise rejection / the login-flow settle() — no reject needed here.
+    let codeResolve: ((code: string) => void) | null = null;
+    const codePromise = new Promise<string>(res => {
+      codeResolve = res;
+    });
+
+    const server = http.createServer((req, res) => {
+      const parsed = new URL(req.url || '/', 'http://localhost');
+      if (parsed.pathname !== CALLBACK_PATH) {
+        res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+        res.end('Not found');
+        return;
+      }
+      // DingTalk redirects with ?code=... (response_type=code). We did not send
+      // a state parameter, so none is validated here.
+      const code = trimNonEmpty(parsed.searchParams.get('code'));
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(
+        '<!doctype html><html><head><meta charset="utf-8"><title>NextWork</title></head>' +
+        '<body style="font-family:system-ui;display:flex;height:100vh;align-items:center;justify-content:center;margin:0;color:#0f172a">' +
+        '<div style="text-align:center"><h2>钉钉授权完成</h2><p>已返回 NextWork，可关闭此窗口。</p></div>' +
+        '</body></html>',
+      );
+      if (code && codeResolve) {
+        codeResolve(code);
+        codeResolve = null;
+      }
+    });
+
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address();
+      if (!address || typeof address === 'string') {
+        server.close();
+        reject(new Error('Failed to allocate DingTalk callback port'));
+        return;
+      }
+      const redirectUri = `http://127.0.0.1:${address.port}${CALLBACK_PATH}`;
+      resolve({
+        redirectUri,
+        close: () => {
+          try { server.close(); } catch { /* ignore close races */ }
+        },
+        waitForCode: () => codePromise,
+      });
+    });
+  });
+}
+
+function buildAuthorizeUrl(clientId: string, redirectUri: string): string {
+  const params = new URLSearchParams({
+    client_id: clientId,
+    redirect_uri: redirectUri,
+    response_type: 'code',
+    scope: 'openid corpid',
+    prompt: 'consent',
+  });
+  return `${DINGTALK_LOGIN_URL}?${params.toString()}`;
+}
+
+// --- PAT (organization data permission) supplementary authorization ----------
+// The scan token only proves identity (openid+corpid). Writing org data (docs /
+// report / todo) additionally requires a PAT (permission authorization token)
+// bound to the same identity — dws performs this as a dedicated post-login step
+// (`pat.batch_plan` -> `pat.batch_grant` -> device-flow poll). We replicate that
+// in-app so the user lands in the DingTalk approve page instead of a raw
+// CLI_ORG_NOT_AUTHORIZED error. All requests mirror what dws issues: the PAT
+// mcp-gw server id + batch tool RPCs (dws internal/pat/chmod.go:RunLogin-
+// RecommendAuthorization) and the /cli/oauth/device/poll flow (dws
+// internal/app/pat_auth_retry.go:pollPatDeviceFlowWithInterval).
+
+function sleep(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+/**
+ * Port of dws `PATAuthorizationURL` (internal/errors/pat.go): DingTalk's legacy
+ * PAT approve page uses a `/fe/old` hash-route form whose query (flowId, userCode)
+ * lives in the URL fragment. When needed, rewrite it to the query+hash shape the
+ * login page actually accepts so the BrowserWindow lands on the right screen.
+ */
+function normalizePatAuthUrl(rawUri: string): string {
+  let url: URL;
+  try {
+    url = new URL(rawUri);
+  } catch {
+    return rawUri;
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return rawUri;
+  if (!url.pathname.endsWith('/fe/old')) return rawUri;
+  if (url.searchParams.get('hash') && url.hash.includes('personalAuthorization')) return rawUri;
+
+  const routeQuery = patAuthRouteQuery(url);
+  const flowId = routeQuery.get('flowId');
+  const userCode = routeQuery.get('userCode');
+  if (!flowId || !userCode) return rawUri;
+
+  const route = `/personalAuthorization?${routeQuery.toString()}`;
+  url.searchParams.set('hash', `#${route}`);
+  url.hash = route;
+  return url.toString();
+}
+
+function patAuthRouteQuery(url: URL): URLSearchParams {
+  const candidates = [url.hash, url.searchParams.get('hash') ?? ''];
+  for (const candidate of candidates) {
+    const values = parsePersonalAuthorizationRouteQuery(candidate);
+    if (values.get('flowId') && values.get('userCode')) return values;
+    try {
+      const decoded = decodeURIComponent(candidate);
+      if (decoded !== candidate) {
+        const values = parsePersonalAuthorizationRouteQuery(decoded);
+        if (values.get('flowId') && values.get('userCode')) return values;
+      }
+    } catch {
+      // malformed encoding — try the next candidate
+    }
+  }
+  return new URLSearchParams();
+}
+
+function parsePersonalAuthorizationRouteQuery(route: string): URLSearchParams {
+  let trimmed = route.trim().replace(/^#/, '');
+  const start = trimmed.indexOf('personalAuthorization?');
+  if (start < 0) return new URLSearchParams();
+  trimmed = trimmed.slice(start + 'personalAuthorization?'.length);
+  const cut = trimmed.search(/[?#]/);
+  if (cut >= 0) trimmed = trimmed.slice(0, cut);
+  try {
+    return new URLSearchParams(trimmed);
+  } catch {
+    return new URLSearchParams();
+  }
+}
+
+function extractContentText(msg: Record<string, unknown> | null | undefined): string {
+  if (!msg) return '';
+  const content = msg.result as { content?: Array<{ type?: string; text?: string; json?: unknown }> } | undefined;
+  if (content && Array.isArray(content.content)) {
+    for (const item of content.content) {
+      if (typeof item.text === 'string' && item.text.length > 0) return item.text;
+      if (item.json !== undefined) return JSON.stringify(item.json);
+    }
+  }
+  if (msg.error) return typeof msg.error === 'string' ? msg.error : JSON.stringify(msg.error);
+  return '';
+}
+
+async function parsePatGwResponse(res: Response): Promise<Record<string, unknown>> {
+  const text = await res.text();
+  try {
+    return JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    return { _raw: text.slice(0, 800) } as Record<string, unknown>;
+  }
+}
+
+/** Issue a JSON-RPC tools/call against the PAT mcp-gw server with the scan token. */
+async function patToolsCall(accessToken: string, tool: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const url = `${DINGTALK_MCP_GW_BASE}/${DINGTALK_PAT_SERVER_ID}`;
+  const headers: Record<string, string> = {
+    'content-type': 'application/json',
+    accept: 'application/json, text/event-stream',
+    authorization: `Bearer ${accessToken}`,
+    'x-user-access-token': accessToken,
+  };
+  const body = JSON.stringify({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'tools/call',
+    params: { name: tool, arguments: args },
+  });
+  const res = await fetch(url, { method: 'POST', headers, body, cache: 'no-store' });
+  return parsePatGwResponse(res);
+}
+
+/**
+ * Replicate dws `planLoginRecommend` (recommend mode): ask the PAT server which
+ * scopes are missing for org data access. Returns the still-unauthorized scope
+ * list; empty means no supplementary authorization is needed.
+ */
+async function planPatLoginRecommend(accessToken: string): Promise<string[]> {
+  const args = {
+    productCodes: [] as string[],
+    recommend: true,
+    grantType: PAT_GRANT_TYPE_PERMANENT,
+    caller: PAT_CALLER_AUTH_LOGIN_RECOMMEND,
+    dryRun: true,
+  };
+  const msg = await patToolsCall(accessToken, 'pat.batch_plan', args);
+  const text = extractContentText(msg);
+  let data: Record<string, unknown> | undefined;
+  try {
+    data = (JSON.parse(text) as Record<string, unknown>).data as Record<string, unknown>;
+  } catch {
+    data = undefined;
+  }
+  if (!data) return [];
+  const raw = data.selectedScopes;
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((s): s is string => typeof s === 'string');
+}
+
+/**
+ * Replicate dws `RunLoginRecommendAuthorization`: for the missing scopes run
+ * `pat.batch_grant` with startFlow=true (server creates a device-flow approval
+ * request). Returns { flowId, authUrl } to drive the user-through-approval, or
+ * null when nothing needs additional approval.
+ */
+async function grantPatLoginRecommend(
+  accessToken: string,
+  scopes: string[],
+): Promise<{ flowId: string; authUrl: string } | null> {
+  const args = {
+    scopes,
+    grantType: PAT_GRANT_TYPE_PERMANENT,
+    caller: PAT_CALLER_AUTH_LOGIN_RECOMMEND,
+    clientRequestId: `auth-login-recommend-${Date.now()}`,
+    startFlow: true,
+    noWait: true,
+  };
+  const msg = await patToolsCall(accessToken, 'pat.batch_grant', args);
+  const text = extractContentText(msg);
+  let body: Record<string, unknown> | undefined;
+  try {
+    body = JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    body = undefined;
+  }
+  if (!body || body.code !== 'PAT_BATCH_AUTH_PENDING') return null;
+  const data = (body.data ?? {}) as Record<string, string>;
+  const authUrl = normalizePatAuthUrl(data.uri || data.authUrl || data.authorizationUrl || '');
+  const flowId = data.flowId || '';
+  if (!flowId || !authUrl) return null;
+  return { flowId, authUrl };
+}
+
+/**
+ * Poll the PAT device-flow status endpoint until APPROVED / REJECTED / EXPIRED.
+ * Mirrors dws internal/app/pat_auth_retry.go:pollPatDeviceFlowWithInterval
+ * (GET /cli/oauth/device/poll?flowId=..., x-user-access-token header).
+ */
+async function pollPatDeviceFlow(
+  accessToken: string,
+  flowId: string,
+  isWindowGone: () => boolean,
+): Promise<'APPROVED' | 'REJECTED' | 'EXPIRED' | 'CANCELLED'> {
+  const url = `${DINGTALK_MCP_BASE}${DINGTALK_PAT_DEVICE_POLL_PATH}?flowId=${encodeURIComponent(flowId)}`;
+  const deadline = Date.now() + PAT_POLL_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    if (isWindowGone()) return 'CANCELLED';
+    try {
+      const res = await fetch(url, {
+        headers: { accept: 'application/json', 'x-user-access-token': accessToken },
+        cache: 'no-store',
+      });
+      if (res.status === 301 || res.status === 302) {
+        await sleep(PAT_POLL_INTERVAL_MS); // SSO gateway redirect — keep polling
+        continue;
+      }
+      const body = (await parsePatGwResponse(res)) as Record<string, unknown>;
+      const data = (typeof body.data === 'object' && body.data !== null ? body.data : {}) as Record<string, unknown>;
+      const status = typeof data.status === 'string' ? data.status.toUpperCase() : '';
+      if (status === 'APPROVED' || status === 'REJECTED' || status === 'EXPIRED') {
+        return status;
+      }
+    } catch {
+      // transient network error — keep polling
+    }
+    await sleep(PAT_POLL_INTERVAL_MS);
+  }
+  return 'EXPIRED';
+}
+
+/**
+ * Run the supplementary PAT authorization inside the SAME scan window. Returns
+ * true when org data permission is confirmed (or was never needed); false when
+ * it could not be granted (window closed / rejected / expired) — the caller then
+ * still completes login, and org-level errors surface with admin guidance.
+ */
+export async function runDingtalkPatAuthorization(
+  accessToken: string,
+  isWindowGone: () => boolean,
+  navigate: (url: string) => Promise<void>,
+): Promise<boolean> {
+  try {
+    const missingScopes = await planPatLoginRecommend(accessToken);
+    if (missingScopes.length === 0) return true;
+    const pending = await grantPatLoginRecommend(accessToken, missingScopes);
+    if (!pending) return false;
+    await navigate(pending.authUrl);
+    const result = await pollPatDeviceFlow(accessToken, pending.flowId, isWindowGone);
+    return result === 'APPROVED';
+  } catch (error) {
+    console.warn('[DingTalk] PAT supplementary authorization failed (continuing with identity login):', error);
+    return false;
+  }
+}
+
+async function postMcpJson(path: string, body: Record<string, unknown>): Promise<TokenResponse> {
+  const response = await fetch(`${DINGTALK_MCP_BASE}${path}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify(body),
+    cache: 'no-store',
+  });
+  const text = await response.text();
+  let data: TokenResponse | null = null;
+  try {
+    data = JSON.parse(text) as TokenResponse;
+  } catch {
+    data = null;
+  }
+  if (!response.ok) {
+    const msg = (data && (data as { message?: string }).message) || `HTTP ${response.status}`;
+    throw new Error(`DingTalk token endpoint ${path} failed: ${msg}`);
+  }
+  // Some payloads nest the real fields under "result".
+  return (data && data.result) ? data.result : (data ?? {});
+}
+
+function toTokenData(clientId: string, t: TokenResponse): DingtalkTokenData {
+  const accessToken = trimNonEmpty(t.accessToken);
+  const refreshToken = trimNonEmpty(t.refreshToken);
+  const corpId = trimNonEmpty(t.corpId);
+  if (!accessToken || !refreshToken || !corpId) {
+    throw new Error('DingTalk token response missing required fields (accessToken/refreshToken/corpId)');
+  }
+  const expiresInSec = typeof t.expiresIn === 'number' && t.expiresIn > 0 ? t.expiresIn : DEFAULT_ACCESS_TOKEN_TTL_SEC;
+  return {
+    clientId,
+    accessToken,
+    refreshToken,
+    persistentCode: trimNonEmpty(t.persistentCode),
+    corpId,
+    corpName: trimNonEmpty(t.corpName),
+    userId: trimNonEmpty(t.userId),
+    userName: trimNonEmpty(t.userName),
+    expiresAt: Date.now() + expiresInSec * 1000,
+    refreshExpiresAt: Date.now() + DEFAULT_REFRESH_TOKEN_TTL_MS,
+  };
+}
+
+/**
+ * Run the in-app scan-to-authorize flow: fetch client_id, open an isolated
+ * BrowserWindow with the DingTalk authorize URL (which renders a QR the user
+ * scans with the DingTalk mobile app), capture the OAuth code on the local
+ * callback, exchange it for tokens, and persist them. Resolves with account
+ * info on success.
+ */
+export async function startDingtalkLogin(parentWindow?: BrowserWindow | null): Promise<DingtalkAccountInfo> {
+  const clientId = await fetchClientId();
+  const callbackServer = await startCallbackServer();
+  let authWindow: BrowserWindow | null = null;
+  let timeout: NodeJS.Timeout | null = null;
+
+  try {
+    const authorizeUrl = buildAuthorizeUrl(clientId, callbackServer.redirectUri);
+    console.log('[DingTalk] opening OAuth login window');
+
+    return await new Promise<DingtalkAccountInfo>((resolve, reject) => {
+      let settled = false;
+      const settle = (error: Error | null, account?: DingtalkAccountInfo) => {
+        if (settled) return;
+        settled = true;
+        if (timeout) clearTimeout(timeout);
+        callbackServer.close();
+        if (authWindow && !authWindow.isDestroyed()) authWindow.close();
+        if (error) reject(error);
+        else resolve(account!);
+      };
+
+      authWindow = new BrowserWindow({
+        width: 960,
+        height: 720,
+        parent: parentWindow || undefined,
+        modal: true,
+        title: '钉钉授权登录',
+        webPreferences: {
+          contextIsolation: true,
+          nodeIntegration: false,
+          sandbox: true,
+          partition: `dingtalk-auth-${crypto.randomUUID()}`,
+        },
+      });
+
+      authWindow.on('closed', () => {
+        authWindow = null;
+        settle(cancelledError('DingTalk authorization window was closed before login completed.'));
+      });
+
+      timeout = setTimeout(() => {
+        settle(cancelledError('DingTalk authorization timed out.'));
+      }, AUTH_TIMEOUT_MS);
+
+      // Wait for the OAuth code on the local callback, then exchange.
+      callbackServer.waitForCode().then(async code => {
+        try {
+          const tokenResp = await postMcpJson(DINGTALK_GET_TOKEN_PATH, {
+            clientId,
+            authCode: code,
+            grantType: 'authorization_code',
+          });
+          const tokenData = toTokenData(clientId, tokenResp);
+          saveDingtalkToken(tokenData);
+          console.log(`[DingTalk] login success: corpId=${tokenData.corpId} user=${tokenData.userName ?? tokenData.userId}`);
+          // Supplementary PAT org-permission authorization, INSIDE the same
+          // window: after the QR scan confirms identity, if the org requires
+          // an extra data-access grant we jump straight to DingTalk's approve
+          // page and wait for it — the user never sees a second prompt box.
+          if (authWindow && !authWindow.isDestroyed()) {
+            await runDingtalkPatAuthorization(
+              tokenData.accessToken,
+              () => !authWindow || authWindow.isDestroyed(),
+              async url => {
+                if (authWindow && !authWindow.isDestroyed()) {
+                  await authWindow.loadURL(url);
+                }
+              },
+            );
+          }
+          settle(null, {
+            corpId: tokenData.corpId,
+            corpName: tokenData.corpName,
+            userId: tokenData.userId,
+            userName: tokenData.userName,
+            expiresAt: tokenData.expiresAt,
+            refreshExpiresAt: tokenData.refreshExpiresAt,
+          });
+        } catch (error) {
+          settle(error instanceof Error ? error : new Error(String(error)));
+        }
+      }).catch(error => settle(error instanceof Error ? error : new Error(String(error))));
+
+      authWindow.loadURL(authorizeUrl).catch(error => settle(error));
+    });
+  } catch (error) {
+    callbackServer.close();
+    if (authWindow && !authWindow.isDestroyed()) authWindow.close();
+    throw error;
+  }
+}
+
+/**
+ * Refresh the access token using the stored refresh token. Returns the new
+ * access token. Throws if the refresh token is expired/invalid (caller should
+ * re-run startDingtalkLogin).
+ */
+export async function refreshDingtalkToken(): Promise<string> {
+  const stored = loadDingtalkToken();
+  if (!stored) throw new Error('DingTalk: not logged in.');
+  if (!isRefreshTokenValid(stored)) {
+    throw new Error('DingTalk: refresh token expired, re-login required.');
+  }
+  const tokenResp = await postMcpJson(DINGTALK_REFRESH_TOKEN_PATH, {
+    clientId: stored.clientId,
+    refreshToken: stored.refreshToken,
+    grantType: 'refresh_token',
+  });
+  const accessToken = trimNonEmpty(tokenResp.accessToken);
+  if (!accessToken) {
+    throw new Error('DingTalk: refresh returned no access token.');
+  }
+  const expiresInSec = typeof tokenResp.expiresIn === 'number' && tokenResp.expiresIn > 0 ? tokenResp.expiresIn : DEFAULT_ACCESS_TOKEN_TTL_SEC;
+  const refreshedRefresh = trimNonEmpty(tokenResp.refreshToken) || stored.refreshToken;
+  const updated: DingtalkTokenData = {
+    ...stored,
+    accessToken,
+    refreshToken: refreshedRefresh,
+    persistentCode: trimNonEmpty(tokenResp.persistentCode) ?? stored.persistentCode,
+    corpName: trimNonEmpty(tokenResp.corpName) ?? stored.corpName,
+    userId: trimNonEmpty(tokenResp.userId) ?? stored.userId,
+    userName: trimNonEmpty(tokenResp.userName) ?? stored.userName,
+    expiresAt: Date.now() + expiresInSec * 1000,
+    refreshExpiresAt: stored.refreshExpiresAt,
+  };
+  saveDingtalkToken(updated);
+  return accessToken;
+}
+
+/**
+ * Return a valid access token, refreshing first if the cached one is near
+ * expiry. Throws if the user must re-scan (refresh token expired / no token).
+ */
+export async function getValidDingtalkAccessToken(): Promise<string> {
+  const stored = loadDingtalkToken();
+  if (!stored) throw new Error('DingTalk: not logged in.');
+  if (isAccessTokenValid(stored)) return stored.accessToken;
+  return refreshDingtalkToken();
+}
+
+export function getDingtalkAuthStatus(): {
+  authenticated: boolean;
+  corpId?: string;
+  corpName?: string;
+  userId?: string;
+  userName?: string;
+  expiresAt?: number;
+  refreshExpiresAt?: number;
+} {
+  const stored = loadDingtalkToken();
+  if (!stored) return { authenticated: false };
+  return {
+    authenticated: isRefreshTokenValid(stored),
+    corpId: stored.corpId,
+    corpName: stored.corpName,
+    userId: stored.userId,
+    userName: stored.userName,
+    expiresAt: stored.expiresAt,
+    refreshExpiresAt: stored.refreshExpiresAt,
+  };
+}
+
+export async function dingtalkLogout(): Promise<void> {
+  const stored = loadDingtalkToken();
+  if (stored) {
+    // Best-effort revoke; do not block logout on a failing network call.
+    try {
+      await postMcpJson(DINGTALK_REVOKE_TOKEN_PATH, {
+        clientId: stored.clientId,
+        refreshToken: stored.refreshToken,
+      });
+    } catch (error) {
+      console.warn('[DingTalk] revoke failed (continuing with local clear):', error);
+    }
+  }
+  clearDingtalkToken();
+}
+
+/**
+ * List published DingTalk MCP server URLs for the given mcpIds, by calling the
+ * mcp-meta tool `get_mcp_server_url` (the same call dws' `mcp url get` makes).
+ * Returns a map of mcpId -> self-authenticating Streamable HTTP URL (credentials
+ * embedded in the URL path, no Bearer header needed).
+ */
+export async function getDingtalkMcpServerUrls(
+  mcpIds: string[],
+): Promise<Record<string, string>> {
+  if (mcpIds.length === 0) return {};
+  const accessToken = await getValidDingtalkAccessToken();
+  const result: Record<string, string> = {};
+  // Call the mcp-meta service's get_mcp_server_url tool for each id.
+  // dws does this as a JSON-RPC tool call; the HTTP shape is a single POST.
+  await Promise.all(
+    mcpIds.map(async mcpId => {
+      try {
+        const resp = await fetch(`${DINGTALK_MCP_BASE}/rpc`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            accept: 'application/json',
+            authorization: `Bearer ${accessToken}`,
+            'x-user-access-token': accessToken,
+          },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: mcpId,
+            method: 'tools/call',
+            params: {
+              name: 'get_mcp_server_url',
+              arguments: { mcpId },
+            },
+          }),
+          cache: 'no-store',
+        });
+        const data = await resp.json() as { result?: { content?: Array<{ text?: string }> }; error?: unknown };
+        const text = data?.result?.content?.[0]?.text;
+        if (text) {
+          const parsed = JSON.parse(text) as { mcpURL?: string };
+          const url = trimNonEmpty(parsed.mcpURL);
+          if (url) result[mcpId] = url;
+        }
+      } catch (error) {
+        console.warn(`[DingTalk] get_mcp_server_url failed for ${mcpId}:`, error);
+      }
+    }),
+  );
+  return result;
+}

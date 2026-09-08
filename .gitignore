@@ -1,0 +1,85 @@
+# OpenClaw source checked into the repo (was a nested clone; now vendored in git).
+# Only the runtime under vendor/openclaw-runtime stays build-script-managed.
+# openclaw/
+
+build/*
+!build/entitlements.mac.plist
+!build/icons/
+!build/icons/**
+release/
+node_modules
+.pnpm-store/
+dist
+dist-electron
+.DS_Store
+.env
+.claude/
+__pycache__/
+.codebuddy/
+.work/
+.idea/
+vendor/openclaw-runtime/
+vendor/openclaw-plugins/
+vendor/openclaw-runtime.backup/
+vendor/dsh-runtime/
+
+# Tar archives generated during Windows packaging
+build-tar/
+
+# Bundled PortableGit for Windows builds (downloaded via scripts/setup-mingit.js)
+resources/mingit/
+resources/MinGit-*.zip
+resources/PortableGit-*.7z.exe
+resources/python-win/
+resources/python-*.zip
+
+# SKILLs runtime files
+SKILLs/**/.connection
+SKILLs/**/.server.log
+SKILLs/**/.server.pid
+SKILLs/**/.venv/
+
+package-lock.json
+
+nul
+.work.env
+.keyfrom-build/
+
+.playwright-mcp/
+.cowork-temp/
+.sisyphus/
+.dev-run-logs/
+.codex/run-logs/
+
+# Editor-local files
+.vscode/
+
+sandbox/
+
+# Accidentally committed git hook files outside git-hooks/
+**/**/post-commit
+openspec/
+*.p12
+.superpowers/
+.diagram/
+
+# Local notes and temporary OpenClaw checkouts
+api.md
+MODEL_AUTH_CHANGED.md
+openclaw-clean-*/
+openclaw.corrupt-*/
+
+# Legacy nested project directory left by pre-flatten worktrees
+LobsterAI/
+
+# Engine diagnostic notes (local-only, not part of the codebase — user request 2026-08-10)
+docs/engine-diagnostics/
+
+# Local build/install artifacts and debug leftovers (pruned 2026-08-16)
+install-timing.log
+main-*.log
+tsconfig.node.tsbuildinfo
+win-resources.tar
+unpack-cfmind.cjs
+.claude-backup/
+release-lockfree/

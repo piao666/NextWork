@@ -1,0 +1,5167 @@
+import {
+  ArrowTurnDownRightIcon,
+  CheckIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
+  ExclamationTriangleIcon,
+  PauseCircleIcon,
+  PlayCircleIcon,
+} from '@heroicons/react/24/outline';
+import { ArrowUpIcon, FolderIcon } from '@heroicons/react/24/solid';
+import { AuthSubscriptionStatus } from '@shared/auth/constants';
+import {
+  BrowserAnnotationAnchorKind,
+  BrowserAnnotationScreenshotStatus,
+  type CoworkBrowserAnnotationBatch,
+  type CoworkBrowserAnnotationMessageBatch,
+  normalizeBrowserAnnotationBatches,
+} from '@shared/cowork/browserAnnotations';
+import { ProviderName } from '@shared/providers';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { useDispatch, useSelector } from 'react-redux';
+
+import {
+  CoworkBtwCommandValidationError,
+  createCoworkBtwRunId,
+  parseCoworkBtwCommand,
+} from '../../../shared/cowork/btw';
+import {
+  type CoworkGoal,
+  CoworkGoalStatus,
+  formatCoworkGoalUsage,
+} from '../../../shared/cowork/goal';
+import {
+  COWORK_IMAGE_ATTACHMENT_RUNTIME_SAFE_MAX_BYTES,
+  estimateBase64DecodedBytes,
+  formatCoworkImageAttachmentLimit,
+  validateCoworkImageAttachmentSize,
+} from '../../../shared/cowork/imageAttachments';
+import { isPlanImplementationApproval } from '../../../shared/cowork/planMode';
+import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
+import {
+  type CoworkPendingSteer,
+  CoworkSteerStatus,
+} from '../../../shared/cowork/steer';
+import { agentService } from '../../services/agent';
+import { authService } from '../../services/auth';
+import { configService, ConfigServiceEvent } from '../../services/config';
+import { coworkService } from '../../services/cowork';
+import { buildCoworkCapabilitySelection } from '../../services/coworkCapabilitySelection';
+import {
+  CoworkPromptPayloadFailureCode,
+  prepareCoworkPromptPayload,
+  type PreparedCoworkPromptPayload,
+} from '../../services/coworkPromptPayload';
+import { getPortalPricingUrl } from '../../services/endpoints';
+import { i18nService } from '../../services/i18n';
+import { getInstalledKitSkillIds } from '../../services/kitCapability';
+import {
+  LogReporterAction,
+  LogReporterEntry,
+  reportYdAnalyzer,
+} from '../../services/logReporter';
+import { getOnboardingErrorCode, reportOnboardingAction } from '../../services/onboardingAnalytics';
+import { resolveLocalizedText, skillService } from '../../services/skill';
+import { RootState } from '../../store';
+import { selectDraftPrompts } from '../../store/selectors/coworkSelectors';
+import {
+  AsrQuotaStatus,
+  ensureAsrQuotaFreshForDay,
+  getLocalAsrQuotaDayKey,
+  resetAsrQuota,
+} from '../../store/slices/asrQuotaSlice';
+import {
+  addDraftAttachment,
+  addPendingSteer,
+  clearDraftAttachments,
+  clearDraftBrowserAnnotationBatches,
+  clearDraftSelectedTextSnippets,
+  COWORK_STEER_QUEUE_LIMIT,
+  type DraftAttachment,
+  PlanConfirmationState,
+  removeDraftSelectedTextSnippet,
+  removePendingSteer,
+  removeRejectedSteer,
+  setDraftAttachments,
+  setDraftBrowserAnnotationBatches,
+  setDraftCollaborationMode,
+  setDraftKitIds,
+  setDraftPrompt,
+  setDraftSelectedTextSnippets,
+  setDraftSkillIds,
+  setPlanConfirmationHandled,
+  setSessionInputLocked,
+  setSteerDraft,
+  updateCurrentSessionModelOverride,
+  updateSessionGoal,
+} from '../../store/slices/coworkSlice';
+import { setActiveKitIds, toggleActiveKit } from '../../store/slices/kitSlice';
+import type { Model } from '../../store/slices/modelSlice';
+import { isSameModelIdentity } from '../../store/slices/modelSlice';
+import { setActiveSkillIds, setSkills, toggleActiveSkill } from '../../store/slices/skillSlice';
+import { CoworkCollaborationMode, CoworkImageAttachment } from '../../types/cowork';
+import type { MediaAttachmentRef } from '../../types/mediaGeneration';
+import { Skill } from '../../types/skill';
+import { isAgentImageAvatar } from '../../utils/agentAvatar';
+import { getAgentDisplayName, isDefaultAgentId } from '../../utils/agentDisplay';
+import { applyOptimisticGoalCommand } from '../../utils/goalCommand';
+import { toOpenClawModelRef } from '../../utils/openclawModelRef';
+import { getCompactFolderName } from '../../utils/path';
+import AgentAvatarIcon from '../agent/AgentAvatarIcon';
+import RecoverableAgentImageAvatar from '../agent/RecoverableAgentImageAvatar';
+import type { BrowserAnnotationPayload } from '../artifacts';
+import {
+  ACTIVE_CONTEXT_BADGE_BUTTON_CLASS,
+  ACTIVE_CONTEXT_BADGE_ICON_CLASS,
+  ACTIVE_CONTEXT_BADGE_ICON_WRAP_CLASS,
+  ACTIVE_CONTEXT_BADGE_REMOVE_ICON_CLASS,
+} from '../common/activeContextBadgeStyles';
+import Modal from '../common/Modal';
+import EditIcon from '../icons/EditIcon';
+import GoalIcon from '../icons/GoalIcon';
+import PaperClipIcon from '../icons/PaperClipIcon';
+import PlanModeIcon from '../icons/PlanModeIcon';
+import SidebarKitsIcon from '../icons/SidebarKitsIcon';
+import TaskPauseIcon from '../icons/TaskPauseIcon';
+import TrashIcon from '../icons/TrashIcon';
+import XMarkIcon from '../icons/XMarkIcon';
+import { ActiveKitBadge, KitsButton, KitsPopover } from '../kits';
+import ModelSelector, {
+  isModelAgenticBlocked,
+  ModelAccessPromptKind,
+  ModelAccessPromptModal,
+  type ModelSelectorChangeMeta,
+  ModelSelectorGroup,
+} from '../ModelSelector';
+import { ActiveSkillBadge, SkillsPopover } from '../skills';
+import Tooltip, { TooltipPosition } from '../ui/Tooltip';
+import {
+  resolveAgentModelSelection,
+  resolveEffectiveModel,
+  useAgentSelectedModel,
+} from './agentModelSelection';
+import AttachmentCard from './AttachmentCard';
+import BrowserAnnotationAttachmentBadge from './BrowserAnnotationAttachmentBadge';
+import ChatLoginExperienceModal from './ChatLoginExperienceModal';
+import { getClipboardAttachmentFiles } from './clipboardAttachments';
+import { CoworkUiEvent } from './constants';
+import FolderSelectorPopover from './FolderSelectorPopover';
+import { getCaretPixelPosition } from './getCaretPosition';
+import { isImageAttachmentLike, shouldShowImageVisionHint } from './imageVisionHint';
+import MediaMentionPicker from './MediaMentionPicker';
+import {
+  buildMediaMentionSegments,
+  computeMediaLabels,
+  type MediaLabel,
+  MediaMentionSegmentKind,
+  resolveMediaMentionTrigger,
+} from './mediaMentionUtils';
+import MediaModelPicker from './MediaModelPicker';
+import {
+  getAttachmentAnalyticsParams,
+  getKitAnalyticsParams,
+  getModelAnalyticsParams,
+  getPromptAnalyticsConversationState,
+  getPromptAnalyticsSurface,
+  getPromptTextAnalyticsParams,
+  getSkillAnalyticsParams,
+  reportPromptControlAction,
+  reportPromptSubmit,
+} from './promptAnalytics';
+import { buildSelectedKitContextPrompt } from './selectedKitContextPrompt';
+import { buildSelectedSkillRoutingPrompt } from './selectedSkillRoutingPrompt';
+import SelectedTextSnippetBadge from './SelectedTextSnippetBadge';
+import { buildPlanModeSystemPrompt } from './skillSystemPrompt';
+import { usePersistAgentModelSelection } from './usePersistAgentModelSelection';
+import { useCoworkVoiceInput } from './voiceInput/useCoworkVoiceInput';
+import VoiceInputButton from './voiceInput/VoiceInputButton';
+import VoiceInputRecordingStatus from './voiceInput/VoiceInputRecordingStatus';
+import { getCoworkVoiceRecordingUiState } from './voiceInput/voiceInputUiState';
+
+const logPromptModelSelection = (
+  level: 'debug' | 'warn',
+  message: string,
+): void => {
+  if (level === 'warn') {
+    console.warn(`[CoworkPromptInput] ${message}`);
+  } else {
+    console.debug(`[CoworkPromptInput] ${message}`);
+  }
+  window.electron?.log?.fromRenderer?.(level, 'CoworkPromptInput', message);
+};
+
+const logCoworkSteer = (
+  level: 'debug' | 'warn' | 'error',
+  message: string,
+  error?: unknown,
+): void => {
+  const taggedMessage = `[CoworkSteer] ${message}`;
+  if (level === 'error') {
+    console.error(taggedMessage, error);
+  } else if (level === 'warn') {
+    console.warn(taggedMessage);
+  } else {
+    console.debug(taggedMessage);
+  }
+
+  const persistedMessage = error === undefined
+    ? message
+    : `${message} error=${error instanceof Error ? error.message : String(error)}`;
+  window.electron?.log?.fromRenderer?.(level, 'CoworkSteer', persistedMessage);
+};
+
+const summarizePromptShape = (prompt: string): string => {
+  const lines = prompt.length > 0 ? prompt.split('\n') : [];
+  const blankLines = lines.filter(line => line.trim().length === 0).length;
+  const orderedListLines = lines.filter(line => /^\s*\d+\.\s+/.test(line)).length;
+  return `chars=${prompt.length}, lines=${lines.length}, blankLines=${blankLines}, orderedListLines=${orderedListLines}`;
+};
+
+const SteerQueueStatusIcon: React.FC<React.SVGProps<SVGSVGElement>> = ({ className, ...props }) => (
+  <svg
+    className={className}
+    viewBox="0 0 16 16"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.45"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+    {...props}
+  >
+    <path d="M3.75 3.5v6.7c0 .86.7 1.55 1.55 1.55h6.45" />
+    <path d="m10.15 10.1 1.65 1.65-1.65 1.65" />
+    <path d="M5.75 5.6h4" />
+    <path d="M5.75 7.9h3" />
+  </svg>
+);
+
+const SteerQueueIcon: React.FC<React.SVGProps<SVGSVGElement>> = ({ className, ...props }) => (
+  <svg
+    className={className}
+    viewBox="0 0 16 16"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.6"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+    {...props}
+  >
+    <path d="M3.5 3.5v3.25c0 1.52 1.23 2.75 2.75 2.75h6" />
+    <path d="m10.25 7.75 1.75 1.75-1.75 1.75" />
+  </svg>
+);
+
+const getModelAnalyticsSource = (model: Model, selectorGroup: ModelSelectorChangeMeta['group']): string => {
+  if (model.isServerModel || model.providerKey === ProviderName.LobsteraiServer || selectorGroup === ModelSelectorGroup.Server) {
+    return 'package';
+  }
+  return 'custom';
+};
+
+const reportModelSelected = (
+  model: Model,
+  selectorGroup: ModelSelectorChangeMeta['group'],
+  target: 'agent' | 'session',
+  agentId: string,
+  sessionId?: string,
+): void => {
+  void reportYdAnalyzer({
+    action: LogReporterAction.ModelSelected,
+    modelId: model.id,
+    modelName: model.name,
+    modelSource: getModelAnalyticsSource(model, selectorGroup),
+    providerKey: model.providerKey,
+    provider: model.provider,
+    selectorGroup,
+    target,
+    agentId,
+    sessionId,
+    isServerModel: model.isServerModel === true,
+  });
+};
+
+// CoworkAttachment is aliased from the Redux-persisted DraftAttachment type
+// so that attachment state survives view switches (cowork �?skills, etc.)
+type CoworkAttachment = DraftAttachment;
+
+const IMAGE_ATTACHMENT_PREVIEW_MAX_DIMENSION = 512;
+const IMAGE_ATTACHMENT_PREVIEW_QUALITY = 0.78;
+const IMAGE_ATTACHMENT_RUNTIME_SAFE_MAX_DIMENSION = 2048;
+const IMAGE_ATTACHMENT_RUNTIME_MIN_DIMENSION = 768;
+const IMAGE_ATTACHMENT_RUNTIME_QUALITY_STEPS = [0.86, 0.8, 0.74, 0.68, 0.6, 0.52, 0.46];
+const INLINE_ATTACHMENT_MAX_BYTES = 25 * 1024 * 1024;
+
+const isImagePath = (filePath: string): boolean => {
+  return isImageAttachmentLike({ path: filePath, isImage: false });
+};
+
+const isImageMimeType = (mimeType: string): boolean => {
+  return mimeType.startsWith('image/');
+};
+
+const extractBase64FromDataUrl = (dataUrl: string): { mimeType: string; base64Data: string } | null => {
+  const match = /^data:(.+);base64,(.*)$/.exec(dataUrl);
+  if (!match) return null;
+  return { mimeType: match[1], base64Data: match[2] };
+};
+
+const showToast = (message: string): void => {
+  window.dispatchEvent(new CustomEvent('app:showToast', { detail: message }));
+};
+
+const DEFAULT_FREE_ASR_LIMIT_SECONDS = 20 * 60;
+const DEFAULT_SUBSCRIBED_ASR_LIMIT_SECONDS = 200 * 60;
+
+const formatVoiceInputQuotaLimit = (seconds: number): string => {
+  const safeSeconds = Math.max(0, Math.floor(seconds));
+  if (safeSeconds >= 3600 && safeSeconds % 3600 === 0) {
+    return i18nService.t('voiceInputQuotaHours').replace('{count}', `${safeSeconds / 3600}`);
+  }
+  const minutes = Math.max(1, Math.ceil(safeSeconds / 60));
+  return i18nService.t('voiceInputQuotaMinutes').replace('{count}', `${minutes}`);
+};
+
+const createImagePreviewDataUrl = async (dataUrl: string): Promise<string> => {
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const image = new Image();
+    image.onload = () => resolve(image);
+    image.onerror = () => reject(new Error('Failed to load image preview'));
+    image.src = dataUrl;
+  });
+
+  const scale = Math.min(
+    1,
+    IMAGE_ATTACHMENT_PREVIEW_MAX_DIMENSION / Math.max(img.naturalWidth || img.width, img.naturalHeight || img.height, 1),
+  );
+  const width = Math.max(1, Math.round((img.naturalWidth || img.width || 1) * scale));
+  const height = Math.max(1, Math.round((img.naturalHeight || img.height || 1) * scale));
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('Failed to create image preview canvas');
+  }
+  ctx.drawImage(img, 0, 0, width, height);
+  return canvas.toDataURL('image/jpeg', IMAGE_ATTACHMENT_PREVIEW_QUALITY);
+};
+
+const loadImageElement = async (dataUrl: string): Promise<HTMLImageElement> => (
+  new Promise<HTMLImageElement>((resolve, reject) => {
+    const image = new Image();
+    image.onload = () => resolve(image);
+    image.onerror = () => reject(new Error('Failed to load image'));
+    image.src = dataUrl;
+  })
+);
+
+const renderImageToJpegDataUrl = (
+  image: HTMLImageElement,
+  width: number,
+  height: number,
+  quality: number,
+): string => {
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('Failed to create image compression canvas');
+  }
+  ctx.drawImage(image, 0, 0, width, height);
+  return canvas.toDataURL('image/jpeg', quality);
+};
+
+const createRuntimeSafeImageData = async (
+  dataUrl: string,
+  maxBytes = COWORK_IMAGE_ATTACHMENT_RUNTIME_SAFE_MAX_BYTES,
+): Promise<{ mimeType: string; base64Data: string; sizeBytes: number } | null> => {
+  const original = extractBase64FromDataUrl(dataUrl);
+  if (!original) return null;
+
+  const originalSizeBytes = estimateBase64DecodedBytes(original.base64Data);
+  if (originalSizeBytes > 0 && originalSizeBytes <= maxBytes) {
+    return {
+      mimeType: original.mimeType,
+      base64Data: original.base64Data,
+      sizeBytes: originalSizeBytes,
+    };
+  }
+
+  const image = await loadImageElement(dataUrl);
+  const naturalWidth = Math.max(1, image.naturalWidth || image.width || 1);
+  const naturalHeight = Math.max(1, image.naturalHeight || image.height || 1);
+  const longestSide = Math.max(naturalWidth, naturalHeight);
+  const initialScale = Math.min(1, IMAGE_ATTACHMENT_RUNTIME_SAFE_MAX_DIMENSION / longestSide);
+
+  const scaleCandidates = [initialScale, initialScale * 0.85, initialScale * 0.72, initialScale * 0.6, initialScale * 0.5]
+    .map(scale => Math.max(scale, IMAGE_ATTACHMENT_RUNTIME_MIN_DIMENSION / longestSide))
+    .map(scale => Math.min(1, scale))
+    .filter((scale, index, arr) => arr.indexOf(scale) === index)
+    .sort((a, b) => b - a);
+
+  for (const scale of scaleCandidates) {
+    const width = Math.max(1, Math.round(naturalWidth * scale));
+    const height = Math.max(1, Math.round(naturalHeight * scale));
+    for (const quality of IMAGE_ATTACHMENT_RUNTIME_QUALITY_STEPS) {
+      const compressedDataUrl = renderImageToJpegDataUrl(image, width, height, quality);
+      const compressed = extractBase64FromDataUrl(compressedDataUrl);
+      if (!compressed) continue;
+      const sizeBytes = estimateBase64DecodedBytes(compressed.base64Data);
+      if (sizeBytes > 0 && sizeBytes <= maxBytes) {
+        return {
+          mimeType: compressed.mimeType,
+          base64Data: compressed.base64Data,
+          sizeBytes,
+        };
+      }
+    }
+  }
+
+  return null;
+};
+
+const getFileNameFromPath = (path: string): string => {
+  const parts = path.split(/[/\\]/);
+  return parts[parts.length - 1] || path;
+};
+
+const SEND_SHORTCUT_OPTIONS = [
+  { value: 'Enter', label: 'Enter', labelMac: 'Enter' },
+  { value: 'Shift+Enter', label: 'Shift+Enter', labelMac: 'Shift+Enter' },
+  { value: 'Ctrl+Enter', label: 'Ctrl+Enter', labelMac: 'Cmd+Enter' },
+  { value: 'Alt+Enter', label: 'Alt+Enter', labelMac: 'Option+Enter' },
+] as const;
+
+const isMacPlatform = navigator.platform.includes('Mac');
+
+const ContextLabelMaxLength = {
+  Folder: 12,
+  Agent: 12,
+  DefaultFolder: 30,
+} as const;
+
+const READ_ONLY_CONTEXT_COMPACT_WIDTH = 168;
+const LARGE_TOOLBAR_COMPACT_WIDTH = 520;
+// Fixed textarea height while it holds quick-action template text (~7 lines
+// at 22px line-height plus padding). Shorter than maxHeight so the shortest
+// templates don't leave a large blank area; longer templates scroll inside.
+const TEMPLATE_LOCKED_TEXTAREA_HEIGHT = 170;
+type GoalInputMode = 'start' | 'set';
+
+const truncateDisplayText = (value: string, maxLength: number): string => {
+  const trimmed = value.trim();
+  const characters = Array.from(trimmed);
+  if (characters.length <= maxLength) return trimmed;
+  return `${characters.slice(0, maxLength).join('')}...`;
+};
+
+const getSendShortcutLabel = (value: string): string => {
+  if (!value) return i18nService.t('shortcutNotSet');
+  const option = SEND_SHORTCUT_OPTIONS.find(o => o.value === value);
+  if (!option) return value;
+  return isMacPlatform ? option.labelMac : option.label;
+};
+
+const getGoalStatusLabel = (goal: CoworkGoal): string => {
+  switch (goal.status) {
+    case CoworkGoalStatus.Active:
+      return i18nService.t('coworkGoalStatusActive');
+    case CoworkGoalStatus.Paused:
+      return i18nService.t('coworkGoalStatusPaused');
+    case CoworkGoalStatus.Blocked:
+      return i18nService.t('coworkGoalStatusBlocked');
+    case CoworkGoalStatus.UsageLimited:
+      return i18nService.t('coworkGoalStatusUsageLimited');
+    case CoworkGoalStatus.BudgetLimited:
+      return i18nService.t('coworkGoalStatusBudgetLimited');
+    case CoworkGoalStatus.Complete:
+      return i18nService.t('coworkGoalStatusComplete');
+  }
+};
+
+const getGoalSummary = (goal: CoworkGoal): string => {
+  const usage = formatCoworkGoalUsage(goal);
+  return [getGoalStatusLabel(goal), usage].filter(Boolean).join(' · ');
+};
+
+interface AgentSelectorOption {
+  id: string;
+  name?: string;
+  icon?: string;
+  enabled?: boolean;
+}
+
+const AgentContextAvatar: React.FC<{ agent: AgentSelectorOption; className?: string }> = ({ agent, className = 'h-4 w-4' }) => {
+  if (isDefaultAgentId(agent.id)) {
+    return (
+      <div className={`rounded-full relative overflow-hidden bg-white flex-shrink-0 ${className}`}>
+        <img
+          src={import.meta.env.BASE_URL + 'main-avatar.png'}
+          alt={getAgentDisplayName(agent)}
+          className="h-full w-full block object-cover rounded-full"
+          draggable={false}
+        />
+      </div>
+    );
+  }
+
+  if (isAgentImageAvatar(agent.icon)) {
+    return (
+      <div className={`rounded-full relative overflow-hidden bg-white border border-white dark:border-white flex-shrink-0 ${className}`}>
+        <RecoverableAgentImageAvatar
+          agentId={agent.id}
+          icon={agent.icon}
+          alt={getAgentDisplayName(agent)}
+          className="h-full w-full block object-cover rounded-full"
+        />
+      </div>
+    );
+  }
+
+  return (
+    <AgentAvatarIcon
+      value={agent.icon}
+      className={className}
+      iconClassName={className}
+      legacyClassName="text-[13px]"
+      fallbackText={getAgentDisplayName(agent).trim().slice(0, 1).toUpperCase() || 'A'}
+    />
+  );
+};
+
+export interface CoworkPromptInputRef {
+  /** 设置输入框 */
+  setValue: (value: string, inputSource?: 'template') => void;
+  /** 设置图片附件（用于重新编辑消息时还原图片） */
+  setImageAttachments: (images: CoworkImageAttachment[]) => void;
+  /** 设置选中的 assistant 文本片段（用于重新编辑消息时还原上下文） */
+  setSelectedTextSnippets: (snippets: CoworkSelectedTextSnippet[]) => void;
+  /** 插入浏览器注释截图和注释文本 */
+  insertBrowserAnnotation: (annotation: BrowserAnnotationPayload) => void;
+  /** 聚焦输入框 */
+  focus: () => void;
+  /** 提交当前输入（供外部如"发送浏览器注释"复用） */
+  submit: () => void;
+}
+
+interface CoworkPromptInputProps {
+  onSubmit: (
+    prompt: string,
+    skillPrompt?: string,
+    imageAttachments?: CoworkImageAttachment[],
+    mediaReferences?: MediaAttachmentRef[],
+    selectedTextSnippets?: CoworkSelectedTextSnippet[],
+    browserAnnotations?: CoworkBrowserAnnotationMessageBatch[],
+    collaborationMode?: CoworkCollaborationMode,
+  ) => boolean | void | Promise<boolean | void>;
+  onStop?: () => void | Promise<void>;
+  isStreaming?: boolean;
+  placeholder?: string;
+  disabled?: boolean;
+  size?: 'normal' | 'large' | 'compact';
+  workingDirectory?: string;
+  onWorkingDirectoryChange?: (dir: string) => void;
+  showFolderSelector?: boolean;
+  showModelSelector?: boolean;
+  showAgentSelector?: boolean;
+  showReadOnlyContext?: boolean;
+  readOnlyContextTrailingText?: string;
+  contextAgentId?: string;
+  onManageSkills?: () => void;
+  onManageKits?: () => void;
+  sessionId?: string;
+  contextUsageControl?: React.ReactNode;
+  goal?: CoworkGoal | null;
+  onGoalCommand?: (command: string) => boolean | void | Promise<boolean | void>;
+  goalStatusBarPortalTarget?: HTMLElement | null;
+  goalStatusBarAttached?: boolean;
+  steerPreviewPortalTarget?: HTMLElement | null;
+  canSteer?: boolean;
+  /** When true, hides attachment/skill buttons but keeps the input box visible (disabled) */
+  remoteManaged?: boolean;
+  showNewUserWelcomeLoginOverlay?: boolean;
+  /** When true (preview panel open), show simplified toolbar with only model selector + send button */
+  isPanelOpen?: boolean;
+  /** 预览/工件面板打开时的折叠上限：外部最多显示该数量个按钮（其余收进"＋"菜单）。
+   *   undefined 表示不设上限，完全按宽度响应式折叠。 */
+  foldMaxCount?: number;
+}
+
+const EMPTY_ATTACHMENTS: CoworkAttachment[] = [];
+const EMPTY_SELECTED_TEXT_SNIPPETS: CoworkSelectedTextSnippet[] = [];
+const EMPTY_BROWSER_ANNOTATION_BATCHES: CoworkBrowserAnnotationBatch[] = [];
+const EMPTY_STEERS: CoworkPendingSteer[] = [];
+const SESSION_LOCK_LONG_WAIT_MS = import.meta.env.DEV ? 5_000 : 120_000;
+
+/** 收起判定的提前余量。0 = 收起阈值等于按钮组内容实际宽度：poolContainer 被
+ *  压到真正顶住按钮组内容（如 144px）才收一个，不在撑满态（如 280px）的空白期
+ *  提前收起。按钮宽度走 getBoundingClientRect 实测，ARM 高 DPI 偏宽已反映在实测里，
+ *  不再需要额外保守余量。 */
+const FOLD_COMFORT_MARGIN = 0;
+/** 模型宽度滞回的释放余量：收敛时必须把行宽恢复到 收紧时行宽+MARGIN 才放回 220。
+ *  必须大于"模型 100↔220 对池子的自反馈量"（实测约 111px），否则放回 220 立刻又把池挤回 count<=1，死循环。
+ *  行宽不受模型宽度影响，用它做释放判断才能切断 100↔220 的自激震荡。 */
+const MODEL_TRIGGER_RELEASE_ROW_MARGIN = 160;
+
+/**
+ * 工具条溢出折叠：监听容器与"可折叠按钮"（从右往左顺序）的尺寸，
+ * 放不下时从右往左逐个隐藏、放入"＋"菜单；变宽再逐个放出来。
+ * 返回仍显示在外的按钮数量（前缀长度），配合 if-else 显示控制。
+ *
+ * 关键点：
+ * - 可折叠按钮必须"永远挂载"，隐藏用 `hidden`（display:none）而不是卸载，
+ *   否则 ref 变 null 会导致收缩后永远无法恢复显示。
+ * - 容器必须是 flex-1（占满可用宽度），否则容器随内容收缩、宽度不再是可用空间信号。
+ * - 被隐藏按钮占用天然宽度缓存（offsetWidth），用于推算"还能放下几个"。
+ * - 折叠带滞回：记下每个按钮首次收起时的容器宽度，未显著变宽前不重新展开，
+ *   避免布局其它部分让宽后按钮又冒出来。
+ */
+function useToolbarOverflowCollapse(
+  containerRef: React.RefObject<HTMLElement | null>,
+  itemRefs: ReadonlyArray<React.RefObject<HTMLElement | null>>,
+  /** 预览/紧凑面板打开时的强制上限：不管宽度多宽，外面最多显示前 maxCount 个按钮 */
+  maxCount?: number,
+  /** 池按钮左侧始终可见的前缀元素（"＋"按钮根节点）。仅在全收起态用于估算前缀宽度，
+   *  避免第一个池按钮 hidden 时前缀宽度塌 0 导致 fitCount 抖动。 */
+  prefixRef?: React.RefObject<HTMLElement | null>,
+): number {
+  const cappedMaxCount = maxCount ?? itemRefs.length;
+  const [fitCount, setFitCount] = useState<number>(itemRefs.length);
+  const naturalWidthsRef = useRef<Array<number | null>>(itemRefs.map(() => null));
+  /** 每个按钮首次收起时的容器宽度（null=当前展开） */
+  const foldedAtRef = useRef<Array<number | null>>(itemRefs.map(() => null));
+
+  useLayoutEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+
+    const measure = () => {
+      // 1) 缓存当前仍显示按钮的自然宽度
+      itemRefs.forEach((itemRef, i) => {
+        const el = itemRef.current;
+        if (!el || el.classList.contains('hidden')) return;
+        const w = el.getBoundingClientRect().width;
+        if (w > 0) naturalWidthsRef.current[i] = el.offsetWidth || w;
+      });
+
+      const containerRect = container.getBoundingClientRect();
+
+      // 2) 相邻按钮的间距（gap）：从两个当前可见的相邻按钮间实测，退化为 2px
+      //    先算 gap：全收起态估算前缀时要补"＋"按钮与首个池按钮的间距。
+      let gap = 2;
+      for (let i = 0; i + 1 < itemRefs.length; i++) {
+        const a = itemRefs[i].current;
+        const b = itemRefs[i + 1].current;
+        if (!a || !b || a.classList.contains('hidden') || b.classList.contains('hidden')) continue;
+        const ra = a.getBoundingClientRect();
+        const rb = b.getBoundingClientRect();
+        if (ra.width > 0 && rb.width > 0) {
+          const g = rb.left - ra.right;
+          if (g > 0) {
+            gap = g;
+            break;
+          }
+        }
+      }
+
+      // 3) 第一个池按钮之前的固定前缀（"＋"按钮等）已占用的宽度。
+      //    取"第一个仍可见的池按钮"的 left 来量前缀：原先固定用 itemRefs[0]，
+      //    它一旦收起（hidden）getBoundingClientRect().left 就塌成 0，前缀宽度丢失，
+      //    fitCount 被高估，按钮在"外显/收起"间反复抖动（上传按钮时而在"＋"菜单里、
+      //    时而在外侧、时而又正常）。全部池按钮都收起时回退到始终可见的 prefixRef
+      //    （"＋"按钮根节点）估算前缀宽度。
+      let x = 0;
+      for (const r of itemRefs) {
+        const el = r.current;
+        if (el && !el.classList.contains('hidden')) {
+          x = Math.max(0, el.getBoundingClientRect().left - containerRect.left);
+          break;
+        }
+      }
+      if (x === 0) {
+        const prefixEl = prefixRef?.current;
+        if (prefixEl) {
+          const pr = prefixEl.getBoundingClientRect();
+          if (pr.width > 0 || pr.height > 0) {
+            x = Math.max(0, pr.right - containerRect.left) + gap;
+          }
+        }
+      }
+
+      // 4) 从右往左逐个判定能放下几个：x 为已占宽度，w 用实测/缓存宽度。
+      //    prefixX 保存 step 3 算出的固定前缀，step 6 算展开阈值要用它——
+      //    不能用 step 4 累加后的 x（已含放下的按钮，会重复累加使阈值虚高、提前收起）。
+      const prefixX = x;
+      let count = 0;
+      for (let i = 0; i < itemRefs.length; i++) {
+        const el = itemRefs[i].current;
+        const w = el && !el.classList.contains('hidden')
+          ? el.getBoundingClientRect().width
+          : (naturalWidthsRef.current[i] ?? 0);
+        if (w <= 0) break;
+        if (x + w > containerRect.width - FOLD_COMFORT_MARGIN) break;
+        x += w + gap;
+        count += 1;
+      }
+
+      // 5) 滞回钳制：之前已收起的按钮，容器宽度没达到"展开它所需的最小宽度"就继续保持收起，
+      //    吸收布局其它部分让宽（compact 切换/窄窗回弹）造成的按钮"又冒出来"。
+      //    阈值取理论展开宽度而非收起时的 containerRect.width：拖拽过快时多个按钮可能
+      //    在同一宽度收起，理论阈值按累计宽度递增（每个 +w_i+gap），放大时逐个过阈值、
+      //    逐个展开，不会卡到同一阈值一次性全显。
+      for (let i = 0; i < itemRefs.length; i++) {
+        const fa = foldedAtRef.current[i];
+        if (fa != null && count > i && containerRect.width < fa) {
+          count = i;
+        }
+      }
+
+      // 6) 预览/紧凑面板打开时的强制上限：不贪宽度，外面最多留 maxCount 个按钮
+      let finalCount = count;
+      if (finalCount > cappedMaxCount) finalCount = cappedMaxCount;
+
+      // 只给"因宽度不足"收起的按钮记展开阈值；纯因上限收起的（pre-cap count 仍放得下）不记，
+      // 关闭预览后立即按宽度恢复，不会被滞回冻结。
+      // 阈值=前缀+放下 0..i 共 (i+1) 个按钮的宽度+舒适余量，用理论值而非当前宽度，
+      // 保证同宽度收起的多个按钮阈值仍错峰（详见 step 5）。
+      for (let i = 0; i < itemRefs.length; i++) {
+        if (count <= i) {
+          let need = prefixX;
+          for (let j = 0; j <= i; j++) need += (naturalWidthsRef.current[j] ?? 0) + gap;
+          foldedAtRef.current[i] = need - gap + FOLD_COMFORT_MARGIN;
+        } else {
+          foldedAtRef.current[i] = null;
+        }
+      }
+
+      console.debug(
+        '[useToolbarOverflowCollapse]',
+        { fitCount: finalCount, containerWidth: Math.round(containerRect.width), gap: Math.round(gap), prefixX: Math.round(prefixX), usedX: Math.round(x), widths: itemRefs.map((r, i) => r.current && !r.current.classList.contains('hidden') ? 'v' : `h(${naturalWidthsRef.current[i] ?? 0})`), foldedAt: foldedAtRef.current.map(v => v != null ? Math.round(v) : null) },
+      );
+      setFitCount(prev => (prev === finalCount ? prev : finalCount));
+    };
+
+    measure();
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', measure);
+      return () => window.removeEventListener('resize', measure);
+    }
+
+    const resizeObserver = new ResizeObserver(measure);
+    resizeObserver.observe(container);
+    for (const itemRef of itemRefs) {
+      if (itemRef.current) resizeObserver.observe(itemRef.current);
+    }
+    window.addEventListener('resize', measure);
+    return () => {
+      resizeObserver.disconnect();
+      window.removeEventListener('resize', measure);
+    };
+  }, [containerRef, itemRefs, cappedMaxCount]);
+
+  return fitCount;
+}
+
+/** "＋"菜单内的"套件"子菜单项：悬停/点击弹出右侧套件列表 */
+function KitsMenuEntry({
+  onSelectKit,
+  onManageKits,
+}: {
+  onSelectKit: (kitId: string) => void;
+  onManageKits: () => void;
+}) {
+  const [isOpen, setIsOpen] = useState(false);
+  const entryRef = useRef<HTMLButtonElement>(null);
+  const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const cancelClose = () => {
+    if (closeTimerRef.current) {
+      clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+  };
+
+  const scheduleClose = () => {
+    if (closeTimerRef.current) {
+      clearTimeout(closeTimerRef.current);
+    }
+    closeTimerRef.current = setTimeout(() => {
+      closeTimerRef.current = null;
+      // 定时器触发时指针仍停在"套件"入口上就不关（移向子菜单瞬间的 mouseleave
+      // 竞态会把子菜单"关了又开"；子菜单本体 hover 有 cancelClose 兜底）。
+      if (entryRef.current?.matches(':hover')) return;
+      setIsOpen(false);
+    }, 150);
+  };
+
+  return (
+    <>
+      <button
+        ref={entryRef}
+        type="button"
+        onMouseEnter={() => {
+          cancelClose();
+          setIsOpen(true);
+        }}
+        onMouseLeave={scheduleClose}
+        className="flex w-full items-center gap-2.5 h-[40px] py-2.5 px-2 text-left text-sm text-foreground transition-colors rounded-lg hover:bg-[#F0F1F4] dark:hover:bg-[#242830]"
+        role="menuitem"
+        aria-haspopup="menu"
+        aria-expanded={isOpen}
+      >
+        <SidebarKitsIcon className="h-5 w-5 shrink-0 text-secondary" />
+        <span className="min-w-0 flex-1 truncate">{i18nService.t('kits')}</span>
+        <ChevronRightIcon className="h-4 w-4 shrink-0 text-secondary" />
+      </button>
+      <KitsPopover
+        isOpen={isOpen}
+        onClose={() => setIsOpen(false)}
+        onSelectKit={onSelectKit}
+        onManageKits={onManageKits}
+        anchorRef={entryRef}
+        asSubmenu
+        onMouseEnter={cancelClose}
+        onMouseLeave={scheduleClose}
+      />
+    </>
+  );
+}
+
+const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInputProps>(
+  (props, ref) => {
+    const {
+      onSubmit,
+      onStop,
+      isStreaming = false,
+      placeholder = 'Enter your task...',
+      disabled: disabledProp = false,
+      size = 'normal',
+      workingDirectory = '',
+      onWorkingDirectoryChange,
+      showFolderSelector = false,
+      showModelSelector = false,
+      showAgentSelector = false,
+      showReadOnlyContext = false,
+      readOnlyContextTrailingText,
+      contextAgentId,
+      onManageSkills,
+      onManageKits,
+      sessionId,
+      contextUsageControl,
+      goal,
+      onGoalCommand,
+      goalStatusBarPortalTarget,
+      goalStatusBarAttached = true,
+      steerPreviewPortalTarget,
+      canSteer = false,
+      remoteManaged = false,
+      showNewUserWelcomeLoginOverlay = false,
+      isPanelOpen = false,
+      foldMaxCount,
+    } = props;
+    const dispatch = useDispatch();
+    const draftKey = sessionId || '__home__';
+    const draftPrompt = useSelector((state: RootState) => selectDraftPrompts(state)[draftKey] || '');
+    const steerDraft = useSelector((state: RootState) => (
+      sessionId ? state.cowork.steerDrafts[sessionId] || '' : ''
+    ));
+    const pendingSteers = useSelector((state: RootState) => (
+      sessionId ? state.cowork.pendingSteers[sessionId] || EMPTY_STEERS : EMPTY_STEERS
+    ));
+    const rejectedSteers = useSelector((state: RootState) => (
+      sessionId ? state.cowork.rejectedSteers[sessionId] || EMPTY_STEERS : EMPTY_STEERS
+    ));
+    const attachments = useSelector((state: RootState) => state.cowork.draftAttachments[draftKey] || EMPTY_ATTACHMENTS) as CoworkAttachment[];
+    const selectedTextSnippets = useSelector((state: RootState) => state.cowork.draftSelectedTextSnippets[draftKey] || EMPTY_SELECTED_TEXT_SNIPPETS);
+    const browserAnnotationBatches = useSelector(
+      (state: RootState) => (
+        state.cowork.draftBrowserAnnotationBatches[draftKey]
+        || EMPTY_BROWSER_ANNOTATION_BATCHES
+      ),
+    );
+    const queuedMediaSelection = useSelector((state: RootState) => state.cowork.mediaSelection[draftKey]);
+    const currentAgentId = useSelector((state: RootState) => state.agent.currentAgentId);
+    const agents = useSelector((state: RootState) => state.agent.agents);
+    const coworkAgentEngine = useSelector((state: RootState) => state.cowork.config.agentEngine);
+    const availableModels = useSelector((state: RootState) => state.model.availableModels);
+    const currentSession = useSelector((state: RootState) => state.cowork.currentSession);
+    const sessionInputLocked = useSelector((state: RootState) => (
+      sessionId ? state.cowork.inputLockedSessionIds.includes(sessionId) : false
+    ));
+    const disabled = disabledProp || sessionInputLocked;
+    const isPortalLoggedIn = useSelector((state: RootState) => state.auth.isLoggedIn);
+    const isCustomLoggedIn = useSelector((state: RootState) => state.login.isLoggedIn);
+    const hasCustomUserInfo = useSelector((state: RootState) => !!state.login.userInfo);
+    const isLoggedIn = isPortalLoggedIn || isCustomLoggedIn || hasCustomUserInfo;
+    const authQuota = useSelector((state: RootState) => state.auth.quota);
+    const asrQuota = useSelector((state: RootState) => state.asrQuota);
+    const [value, setValue] = useState(draftPrompt);
+    const [steerValue, setSteerValue] = useState(steerDraft);
+    const [steerInputActive, setSteerInputActive] = useState(false);
+    const [showFolderMenu, setShowFolderMenu] = useState(false);
+    const [showFolderRequiredWarning, setShowFolderRequiredWarning] = useState(false);
+    const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+    const [isAddingFile, setIsAddingFile] = useState(false);
+    const [imageVisionHint, setImageVisionHint] = useState(false);
+    const [isPatchingModel, setIsPatchingModel] = useState(false);
+    const [showAgentMenu, setShowAgentMenu] = useState(false);
+    const [isReadOnlyContextCompact, setIsReadOnlyContextCompact] = useState(false);
+    const [mentionPickerOpen, setMentionPickerOpen] = useState(false);
+    const [mentionFilter, setMentionFilter] = useState('');
+    const [mentionCursorPos, setMentionCursorPos] = useState(0);
+    const [mentionPickerPosition, setMentionPickerPosition] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+    const [textareaScrollTop, setTextareaScrollTop] = useState(0);
+    const [showAddMenu, setShowAddMenu] = useState(false);
+    const [showSkillsPopover, setShowSkillsPopover] = useState(false);
+    const [goalInputActive, setGoalInputActive] = useState(false);
+    const [goalInputMode, setGoalInputMode] = useState<GoalInputMode>('start');
+    const [goalEditModalOpen, setGoalEditModalOpen] = useState(false);
+    const [goalEditDraft, setGoalEditDraft] = useState('');
+    const [goalEditSaving, setGoalEditSaving] = useState(false);
+    const [modelAccessPrompt, setModelAccessPrompt] = useState<ModelAccessPromptKind | null>(null);
+    const [showChatLoginExperiencePrompt, setShowChatLoginExperiencePrompt] = useState(false);
+    const [chatLoginExperiencePending, setChatLoginExperiencePending] = useState(false);
+    const [showVoiceLoginPrompt, setShowVoiceLoginPrompt] = useState(false);
+    const [showVoiceQuotaPrompt, setShowVoiceQuotaPrompt] = useState(false);
+    const [isLargeToolbarCompact, setIsLargeToolbarCompact] = useState(false);
+    // 模型选择触发器是否已触碰到左侧按钮池（决定是否从 220px 压到 100px）
+    const [modelTriggerIsTight, setModelTriggerIsTight] = useState(false);
+    // 收紧期间模型的连续 max-width（px，紧跟行宽变化）；null=未收紧，走默认 220px
+    const [tightModelMaxWidth, setTightModelMaxWidth] = useState<number | null>(null);
+    // 模型 220↔100 收紧机制：基准行宽、池子地板内容宽、固定占宽、池子折叠冻结数
+    const modelTightBaseRowWidthRef = useRef(0);
+    const modelTightFloorRef = useRef(0);
+    const modelTightRightOtherRef = useRef(0);
+    const frozenPoolFitCountRef = useRef<number | null>(null);
+    const [showLongSessionLockRecovery, setShowLongSessionLockRecovery] = useState(false);
+    const [showSessionLockRecoveryConfirm, setShowSessionLockRecoveryConfirm] = useState(false);
+    const [isRecoveringSessionLock, setIsRecoveringSessionLock] = useState(false);
+    // While the input holds quick-action template text, pin the textarea to
+    // maxHeight so switching templates doesn't bounce the layout around it.
+    const [isTemplateHeightLocked, setIsTemplateHeightLocked] = useState(false);
+
+    const textareaRef = useRef<HTMLTextAreaElement>(null);
+    const handleSubmitRef = useRef<((submitMethod?: 'button' | 'keyboard' | 'voice') => Promise<void>) | null>(null);
+    const draftKeyRef = useRef(draftKey);
+    draftKeyRef.current = draftKey;
+    const addMenuButtonRef = useRef<HTMLButtonElement>(null);
+    const addMenuRef = useRef<HTMLDivElement>(null);
+    const goalEditTextareaRef = useRef<HTMLTextAreaElement>(null);
+    const skillMenuItemRef = useRef<HTMLButtonElement>(null);
+    const folderButtonRef = useRef<HTMLButtonElement>(null);
+    const agentButtonRef = useRef<HTMLButtonElement>(null);
+    const agentMenuRef = useRef<HTMLDivElement>(null);
+    const readOnlyContextGroupRef = useRef<HTMLDivElement>(null);
+    const largeToolbarRef = useRef<HTMLDivElement>(null);
+    const modelSelectorGroupRef = useRef<HTMLDivElement>(null);
+    const dragDepthRef = useRef(0);
+    const warningTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const modelPatchRequestIdRef = useRef(0);
+    const skillSubmenuCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    // "＋"菜单改为纯 hover 触发后，用该定时器在移出按钮/菜单时延迟关闭
+    const addMenuCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const showAddMenuRef = useRef(showAddMenu);
+    showAddMenuRef.current = showAddMenu;
+    const goalInputBaselineRef = useRef<string | null>(null);
+    const goalInputReturnDraftRef = useRef<string | null>(null);
+    const draftStartedAnalyticsRef = useRef(false);
+    const inputSourceOverrideRef = useRef<'template' | null>(null);
+    const prevAgentIdRef = useRef(currentAgentId);
+    // 标记是否正在切换数字员工，用于阻止 draftKey effect 恢复草稿
+    const agentSwitchDirtyRef = useRef(false);
+    // 标记刚切换过数字员工，用于阻止技能恢复 effect 沿用上个员工的会话草稿技能
+    const agentSkillSwitchRef = useRef(false);
+
+    useEffect(() => {
+      if (!sessionInputLocked) {
+        setShowLongSessionLockRecovery(false);
+        setShowSessionLockRecoveryConfirm(false);
+        return;
+      }
+      const timer = setTimeout(() => setShowLongSessionLockRecovery(true), SESSION_LOCK_LONG_WAIT_MS);
+      return () => clearTimeout(timer);
+    }, [sessionInputLocked]);
+
+    const handleStartNewConversationAfterLock = useCallback(() => {
+      window.dispatchEvent(new Event(CoworkUiEvent.ShortcutNewSession));
+    }, []);
+
+    const handleRecoverSessionLock = useCallback(async () => {
+      if (!sessionId) return;
+      setIsRecoveringSessionLock(true);
+      try {
+        await coworkService.stopSession(sessionId);
+        const status = await coworkService.restartOpenClawGateway();
+        if (status?.phase === 'running' || status?.phase === 'ready') {
+          dispatch(setSessionInputLocked({ sessionId, locked: false }));
+          setShowSessionLockRecoveryConfirm(false);
+          window.dispatchEvent(new CustomEvent('app:showToast', {
+            detail: i18nService.t('coworkSessionLockRecoverySucceeded'),
+          }));
+        } else {
+          window.dispatchEvent(new CustomEvent('app:showToast', {
+            detail: i18nService.t('coworkSessionLockRecoveryFailed'),
+          }));
+        }
+      } finally {
+        setIsRecoveringSessionLock(false);
+      }
+    }, [dispatch, sessionId]);
+
+    // 工具条响应式折叠：默认外显 [＋ 上传文件 技能 套件 图片/视频]，
+    // 容器变窄时从右往左逐个收进"＋"菜单（图片/视频 → 套件 → 技能 → 上传），变宽再放出来。
+    // refs 顺序与 DOM 视觉顺序一致：上传在最左最后折叠，确保"还剩一个按钮"= 仅剩上传。
+    const poolContainerRef = useRef<HTMLDivElement>(null);
+    const poolKitsRef = useRef<HTMLDivElement>(null);
+    const poolMediaRef = useRef<HTMLDivElement>(null);
+    const poolUploadRef = useRef<HTMLButtonElement>(null);
+    const addMenuRootRef = useRef<HTMLDivElement>(null);
+    const poolSkillsRef = useRef<HTMLDivElement>(null);
+    const poolSkillsButtonRef = useRef<HTMLButtonElement>(null);
+    const poolButtonRefs = useMemo(
+      () => [poolUploadRef, poolSkillsRef, poolKitsRef, poolMediaRef] as Array<React.RefObject<HTMLElement | null>>,
+      [],
+    );
+
+    // 预览/工件面板打开时强制收起，外面最多留 foldMaxCount 个（默认收起最后两个：上传+技能），
+    // 不看宽度；窗口再窄就继续按响应式往下收。
+    const poolFitCount = useToolbarOverflowCollapse(
+      poolContainerRef,
+      poolButtonRefs,
+      foldMaxCount,
+      addMenuRootRef,
+    );
+    // refs 左→右：上传(0) 技能(1) 套件(2) 图片/视频(3)；count 越小剩得越少。
+    // 模型收紧期间冻结折叠状态：模型变窄让出的宽度不得把已收进"＋"菜单的按钮再放出来，
+    // 否则出现"模型一缩→池子变宽→已隐藏的又显示"的抖动。
+    // 但冻结不能把 eff 钉死在 frozen——窗口真放大时 rowWidth 会涨（模型在行内，模型 220↔100
+    // 不影响 rowWidth），这时该逐个放回已隐藏按钮。用 rowWidth 相对收紧基准的增量除以单按钮
+    // 占位（约 34+2gap=36）算可放回数：模型让空间时 rowWidth 不变→不回弹，窗口放大→逐个放。
+    const effPoolFitCount = (() => {
+      if (!modelTriggerIsTight || frozenPoolFitCountRef.current == null) return poolFitCount;
+      const frozen = frozenPoolFitCountRef.current;
+      const base = modelTightBaseRowWidthRef.current;
+      const rowEl = largeToolbarRef.current;
+      if (!rowEl || base === 0) return frozen;
+      const rowWidth = rowEl.getBoundingClientRect().width;
+      // 窗口比收紧时变宽（row 涨）→ 直接用 poolFitCount 逐个放回，和收起时一样按实际
+      // 宽度判定，不会留 30+px 空白。模型 220↔100 不动 row（模型在行内，不影响
+      // largeToolbar 总宽），row<=base 时保持 frozen 不回弹，防"模型一缩→池子变宽→
+      // 已隐藏又显示"的抖动。
+      if (rowWidth > base) return Math.max(frozen, poolFitCount);
+      return frozen;
+    })();
+    const poolUploadVisible = effPoolFitCount >= 1;
+    const poolSkillsVisible = effPoolFitCount >= 2;
+    const poolKitsVisible = effPoolFitCount >= 3;
+    const poolMediaVisible = effPoolFitCount >= 4;
+
+    // ---- 折叠诊断日志（调试用）：显示 窗口/行/池子/右侧 宽度 + 四个按钮显隐 + 折叠数 ----
+    const logFoldState = useCallback((reason: string, extra?: string) => {
+      const poolEl = poolContainerRef.current;
+      const rowEl = largeToolbarRef.current;
+      const firstItem = poolKitsRef.current;
+      if (!poolEl || !rowEl || !firstItem) return;
+      const poolRect = poolEl.getBoundingClientRect();
+      const rowRect = rowEl.getBoundingClientRect();
+      const itemFlags = [
+        poolKitsRef.current,
+        poolMediaRef.current,
+        poolUploadRef.current,
+        poolSkillsRef.current,
+      ].map((el) => (el ? (el.classList.contains('hidden') ? 'H' : 'V') : 'Ø')).join('');
+      const visibleX = firstItem.classList.contains('hidden')
+        ? -1
+        : Math.round(firstItem.getBoundingClientRect().left - poolRect.left);
+      console.log(
+        `[Fold${extra ? `:${extra}` : ''}] ${reason} ` +
+          `window=${window.innerWidth} row=${Math.round(rowRect.width)} pool=${Math.round(poolRect.width)} ` +
+          `right=${Math.round(rowRect.width - (poolRect.left - rowRect.left) - poolRect.width)} ` +
+          `items=[kits:${itemFlags[0]} media:${itemFlags[1]} upload:${itemFlags[2]} skills:${itemFlags[3]}] ` +
+          `xPrefix=${visibleX} fitCount=${poolFitCount}`,
+      );
+    }, [poolFitCount]);
+
+    useEffect(() => {
+      logFoldState('transition');
+    }, [logFoldState, poolFitCount]);
+
+    useEffect(() => {
+      const onResize = () => logFoldState('resize');
+      window.addEventListener('resize', onResize);
+      return () => window.removeEventListener('resize', onResize);
+    }, [logFoldState]);
+
+  // 暴露方法给父组件
+  React.useImperativeHandle(ref, () => ({
+    setValue: (newValue: string, inputSource?: 'template') => {
+      setValue(newValue);
+      if (inputSource) {
+        inputSourceOverrideRef.current = inputSource;
+      } else if (!newValue.trim()) {
+        inputSourceOverrideRef.current = null;
+      }
+      setIsTemplateHeightLocked(inputSource === 'template' && newValue.trim().length > 0);
+      // Height sync happens in the auto-resize effect after re-render.
+      if (inputSource === 'template') {
+        // Anchor the filled template at its start so it reads top-down — the
+        // controlled value swap otherwise leaves the caret/scroll at the end.
+        requestAnimationFrame(() => {
+          const textarea = textareaRef.current;
+          if (!textarea) return;
+          textarea.setSelectionRange(0, 0);
+          textarea.scrollTop = 0;
+        });
+      }
+    },
+    setImageAttachments: (images: CoworkImageAttachment[]) => {
+      const newAttachments: CoworkAttachment[] = images.map((img, idx) => ({
+        path: img.localPath ?? `inline:${img.name}:reedit-${Date.now()}-${idx}`,
+        name: img.name,
+        isImage: true,
+        dataUrl: `data:${img.mimeType};base64,${img.base64Data}`,
+      }));
+      dispatch(setDraftAttachments({ draftKey, attachments: newAttachments }));
+    },
+    setSelectedTextSnippets: (snippets: CoworkSelectedTextSnippet[]) => {
+      dispatch(setDraftSelectedTextSnippets({ draftKey, snippets }));
+    },
+    insertBrowserAnnotation: (annotation: BrowserAnnotationPayload) => {
+      const now = Date.now();
+      const rect = {
+        x: annotation.annotation.x,
+        y: annotation.annotation.y,
+        width: annotation.annotation.width,
+        height: annotation.annotation.height,
+      };
+      const batch: CoworkBrowserAnnotationBatch = {
+        version: 1,
+        id: `legacy-browser-annotation-${now}`,
+        browserTabId: 'legacy',
+        documentId: annotation.pageUrl || 'unknown',
+        navigationVersion: 0,
+        pageUrl: annotation.pageUrl,
+        pageTitle: annotation.pageTitle,
+        annotations: [{
+          id: `legacy-browser-annotation-item-${now}`,
+          order: 0,
+          comment: annotation.comment,
+          anchor: {
+            kind: BrowserAnnotationAnchorKind.Region,
+            pageUrl: annotation.pageUrl,
+            pageTitle: annotation.pageTitle,
+            framePath: [],
+            rect,
+            documentRect: rect,
+          },
+          capture: {
+            viewportWidth: annotation.screenshot.width,
+            viewportHeight: annotation.screenshot.height,
+            viewportScale: annotation.screenshot.devicePixelRatio,
+            zoomPercent: 100,
+            scrollX: 0,
+            scrollY: 0,
+            targetRect: rect,
+          },
+          screenshot: {
+            status: BrowserAnnotationScreenshotStatus.Failed,
+            reason: 'unsupported',
+            failedAt: now,
+          },
+          createdAt: now,
+          updatedAt: now,
+        }],
+        createdAt: now,
+        updatedAt: now,
+      };
+      dispatch(setDraftBrowserAnnotationBatches({
+        draftKey,
+        batches: [...browserAnnotationBatches, batch],
+      }));
+    },
+    focus: () => {
+      textareaRef.current?.focus();
+    },
+    submit: () => {
+      void handleSubmitRef.current?.('button');
+    },
+  }));
+
+  const activeSkillIds = useSelector((state: RootState) => state.skill.activeSkillIds);
+  const skills = useSelector((state: RootState) => state.skill.skills);
+  const hasActiveSkills = activeSkillIds.some(id => skills.some(skill => skill.id === id));
+  const activeKitIds = useSelector((state: RootState) => state.kit.activeKitIds);
+  const installedKits = useSelector((state: RootState) => state.kit.installedKits);
+  const marketplaceKits = useSelector((state: RootState) => state.kit.marketplaceKits);
+  const hasActiveKits = activeKitIds.length > 0;
+  const draftKitIdsForKey = useSelector((state: RootState) => state.cowork.draftKitIds[draftKey]);
+  const draftSkillIdsForKey = useSelector((state: RootState) => state.cowork.draftSkillIds[draftKey]);
+  const draftCollaborationMode = useSelector(
+    (state: RootState) => state.cowork.draftCollaborationModes[draftKey] || CoworkCollaborationMode.Default
+  );
+  const planConfirmation = useSelector(
+    (state: RootState) => state.cowork.planConfirmations[draftKey]
+  );
+  const isPlanMode = draftCollaborationMode === CoworkCollaborationMode.Plan;
+  const currentAgent = agents.find((agent) => agent.id === currentAgentId);
+  const currentAgentSelectedModel = useAgentSelectedModel(currentAgentId, currentAgent?.model ?? '');
+  const {
+    isPersistingAgentModel,
+    persistAgentModelSelection,
+  } = usePersistAgentModelSelection({
+    agentId: currentAgentId,
+    syncDefaultModel: currentAgentId === 'main' || currentAgent?.isDefault === true,
+  });
+  const {
+    selectedModel: agentSelectedModel,
+    hasInvalidExplicitModel: agentModelIsInvalid,
+  } = resolveAgentModelSelection({
+    sessionModel: currentSession && currentSession.id === sessionId ? currentSession.modelOverride : '',
+    agentModel: currentAgent?.model ?? '',
+    availableModels,
+    fallbackModel: currentAgentSelectedModel,
+    engine: coworkAgentEngine,
+  });
+
+  const isCompact = size === 'compact';
+  const isLarge = size === 'large' || isCompact;
+  const useHomeContextLayout = isLarge && showAgentSelector;
+  const useCompactSendButton = isLarge && (useHomeContextLayout || showReadOnlyContext || isCompact);
+  const hasActiveContext = hasActiveSkills || hasActiveKits || isPlanMode || goalInputActive || steerInputActive;
+  const hasAttachments = attachments.length > 0;
+  const minHeight = isCompact
+    ? hasAttachments ? 30 : hasActiveContext ? 30 : 28
+    : isLarge
+      ? useHomeContextLayout
+        ? hasAttachments ? 34 : hasActiveContext ? 36 : 52
+        : hasAttachments ? 38 : hasActiveContext ? 44 : 60
+      : 24;
+  const maxHeight = isCompact ? 96 : 200;
+
+  const effectiveSelectedModel = resolveEffectiveModel({
+    sessionId,
+    agentSelectedModel,
+    globalSelectedModel: currentAgentSelectedModel,
+  });
+const effectiveModelIsAvailable = useMemo(() => (
+    !!effectiveSelectedModel
+    && availableModels.some(model => isSameModelIdentity(model, effectiveSelectedModel))
+  ), [availableModels, effectiveSelectedModel]);
+  const modelSelectionRefreshPending = isLoggedIn
+    && availableModels.length === 0
+    && effectiveSelectedModel?.isServerModel === true;
+  const modelSupportsImage = !!effectiveSelectedModel?.supportsImage;
+  const hasAccessibleUserModel = useMemo(
+    () => availableModels.some(model => !model.isServerModel && model.accessible !== false),
+    [availableModels],
+  );
+  const shouldShowVisionHintForCurrentState = useMemo(
+    () => shouldShowImageVisionHint(attachments, modelSupportsImage),
+    [attachments, modelSupportsImage],
+  );
+
+  const resolveSubmitModelAccessPrompt = useCallback((): ModelAccessPromptKind | null => {
+    if (!isLoggedIn && !hasAccessibleUserModel) {
+      return ModelAccessPromptKind.Login;
+    }
+    if (isModelAgenticBlocked(effectiveSelectedModel)) {
+      return ModelAccessPromptKind.AgenticNotReady;
+    }
+    if (
+      !isCustomLoggedIn
+      && effectiveSelectedModel?.providerKey === ProviderName.LobsteraiServer
+      && effectiveSelectedModel.accessible === false
+    ) {
+      return isLoggedIn ? ModelAccessPromptKind.Subscribe : ModelAccessPromptKind.Login;
+    }
+    return null;
+  }, [
+    effectiveSelectedModel,
+    hasAccessibleUserModel,
+    isCustomLoggedIn,
+    isLoggedIn,
+  ]);
+
+  const handleChatLoginExperienceStart = useCallback(async (
+    source: 'chat_login_experience_prompt' | 'new_user_welcome_task' = 'chat_login_experience_prompt',
+  ) => {
+    if (chatLoginExperiencePending) return;
+    const isNewUserWelcomeTaskSource = source === 'new_user_welcome_task';
+    if (isNewUserWelcomeTaskSource) {
+      reportOnboardingAction('welcome_task_start_experience_click', {
+        source: 'new_user_welcome_task',
+      });
+    } else {
+      reportOnboardingAction('chat_login_experience_start_click', {
+        source: 'chat_login_experience_prompt',
+      });
+    }
+    setChatLoginExperiencePending(true);
+    logPromptModelSelection(
+      'debug',
+      `${source} primary action clicked; starting login handoff`,
+    );
+    try {
+      const result = await authService.login();
+      if (!result.success) {
+        throw new Error(result.error || i18nService.t('welcomeLoginFailed'));
+      }
+      logPromptModelSelection(
+        'debug',
+        `${source} login handoff succeeded`,
+      );
+      if (isNewUserWelcomeTaskSource) {
+        reportOnboardingAction('welcome_task_login_redirect_result', {
+          source: 'new_user_welcome_task',
+          result: 'success',
+        });
+      }
+      setShowChatLoginExperiencePrompt(false);
+      setChatLoginExperiencePending(false);
+    } catch (error) {
+      logPromptModelSelection(
+        'warn',
+        `${source} login handoff failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      if (isNewUserWelcomeTaskSource) {
+        reportOnboardingAction('welcome_task_login_redirect_result', {
+          source: 'new_user_welcome_task',
+          result: 'failed',
+          errorCode: getOnboardingErrorCode(error),
+        });
+      }
+      showToast(i18nService.t('welcomeLoginFailed'));
+      setChatLoginExperiencePending(false);
+    }
+  }, [chatLoginExperiencePending]);
+
+  useEffect(() => {
+    if (!isLoggedIn) return;
+    setShowChatLoginExperiencePrompt(false);
+    setChatLoginExperiencePending(false);
+  }, [isLoggedIn]);
+
+  const {
+    handleVoiceInput,
+    stopVoiceRecordingAndRecognize,
+    isVoiceRecording,
+    isVoiceRecognizing,
+    recordingElapsedSeconds,
+    partialTranscript,
+  } = useCoworkVoiceInput({
+    draftKey,
+    value,
+    setValue,
+    textareaRef,
+    isLoggedIn,
+    disabled,
+    onQuotaExhausted: () => setShowVoiceQuotaPrompt(true),
+  });
+
+  const isAsrSubscribed = authQuota?.subscriptionStatus === AuthSubscriptionStatus.Active;
+  const isAsrQuotaExhaustedToday = asrQuota.status === AsrQuotaStatus.Exhausted
+    && asrQuota.dayKey === getLocalAsrQuotaDayKey();
+  const voiceInputLocksEditing = isVoiceRecording || isVoiceRecognizing;
+  const promptAnalyticsSurface = getPromptAnalyticsSurface(sessionId);
+  const promptAnalyticsConversationState = getPromptAnalyticsConversationState(sessionId);
+
+  const getPromptContextAnalyticsParams = useCallback(() => {
+    const matchedSession = currentSession?.id === sessionId ? currentSession : null;
+    return {
+      surface: promptAnalyticsSurface,
+      conversationState: promptAnalyticsConversationState,
+      agentId: currentAgentId,
+      isMainAgent: currentAgentId === 'main',
+      agentSource: currentAgent?.source,
+      agentSkillCount: currentAgent?.skillIds.length ?? 0,
+      hasWorkingDirectory: workingDirectory.trim().length > 0,
+      isPlanMode,
+      sessionMessageCount: matchedSession?.totalMessages,
+      sessionCreatedAt: matchedSession?.createdAt,
+    };
+  }, [
+    currentAgent?.skillIds.length,
+    currentAgent?.source,
+    currentAgentId,
+    currentSession,
+    isPlanMode,
+    promptAnalyticsConversationState,
+    promptAnalyticsSurface,
+    sessionId,
+    workingDirectory,
+  ]);
+
+  const getPromptCapabilityAnalyticsParams = useCallback(() => ({
+    ...getSkillAnalyticsParams(activeSkillIds, skills),
+    ...getKitAnalyticsParams(activeKitIds, marketplaceKits, installedKits),
+    ...getAttachmentAnalyticsParams(attachments),
+    ...getModelAnalyticsParams(effectiveSelectedModel),
+    selectedTextSnippetCount: selectedTextSnippets.length,
+  }), [
+    activeKitIds,
+    activeSkillIds,
+    attachments,
+    effectiveSelectedModel,
+    installedKits,
+    marketplaceKits,
+    selectedTextSnippets.length,
+    skills,
+  ]);
+
+  const reportPromptControl = useCallback((
+    controlType: string,
+    params?: Record<string, string | number | boolean | null | undefined>,
+  ) => {
+    console.debug(`[CoworkPromptInput] reporting prompt control analytics: ${controlType}`);
+    reportPromptControlAction({
+      controlType,
+      surface: promptAnalyticsSurface,
+      conversationState: promptAnalyticsConversationState,
+      params: {
+        agentId: currentAgentId,
+        isMainAgent: currentAgentId === 'main',
+        hasWorkingDirectory: workingDirectory.trim().length > 0,
+        isPlanMode,
+        ...params,
+      },
+    });
+  }, [
+    currentAgentId,
+    isPlanMode,
+    promptAnalyticsConversationState,
+    promptAnalyticsSurface,
+    workingDirectory,
+  ]);
+
+  const getPromptInputSource = useCallback((
+    submitMethod: 'button' | 'keyboard' | 'voice',
+    mediaReferenceCount = 0,
+  ): string => {
+    if (submitMethod === 'voice') return 'voice';
+    if (inputSourceOverrideRef.current) return inputSourceOverrideRef.current;
+    if (selectedTextSnippets.length > 0) return 'selected_text';
+    if (mediaReferenceCount > 0) return 'media_reference';
+    return sessionId ? 'history_continue' : 'typed';
+  }, [selectedTextSnippets.length, sessionId]);
+
+  const ensureFreshAsrQuota = useCallback(() => {
+    dispatch(ensureAsrQuotaFreshForDay(getLocalAsrQuotaDayKey()));
+  }, [dispatch]);
+
+  useEffect(() => {
+    if (!isLoggedIn) {
+      dispatch(resetAsrQuota());
+      return;
+    }
+    ensureFreshAsrQuota();
+  }, [dispatch, ensureFreshAsrQuota, isLoggedIn]);
+
+  const handleVoiceInputClick = useCallback(() => {
+    if (isVoiceRecording) {
+      reportPromptControl('voice_record_stop', {
+        recordingElapsedSeconds,
+      });
+      void handleVoiceInput();
+      return;
+    }
+    if (disabled) {
+      reportPromptControl('voice_record_blocked', {
+        blockedReason: 'disabled',
+      });
+      return;
+    }
+    if (!isLoggedIn) {
+      reportPromptControl('voice_record_blocked', {
+        blockedReason: 'login_required',
+      });
+      setShowVoiceLoginPrompt(true);
+      return;
+    }
+    const todayKey = getLocalAsrQuotaDayKey();
+    if (asrQuota.dayKey && asrQuota.dayKey !== todayKey) {
+      dispatch(ensureAsrQuotaFreshForDay(todayKey));
+    } else if (asrQuota.status === AsrQuotaStatus.Exhausted && asrQuota.dayKey === todayKey) {
+      reportPromptControl('voice_record_blocked', {
+        blockedReason: 'quota_exhausted',
+        asrQuotaStatus: asrQuota.status,
+      });
+      setShowVoiceQuotaPrompt(true);
+      return;
+    }
+    reportPromptControl('voice_record_start', {
+      asrQuotaStatus: asrQuota.status,
+      isAsrSubscribed,
+    });
+    void handleVoiceInput();
+  }, [
+    asrQuota.dayKey,
+    asrQuota.status,
+    disabled,
+    dispatch,
+    handleVoiceInput,
+    isAsrSubscribed,
+    isLoggedIn,
+    isVoiceRecording,
+    recordingElapsedSeconds,
+    reportPromptControl,
+  ]);
+
+  // Load skills on mount
+  useEffect(() => {
+    const loadSkills = async () => {
+      const loadedSkills = await skillService.loadSkills();
+      dispatch(setSkills(loadedSkills));
+    };
+    loadSkills();
+  }, [dispatch]);
+
+  useEffect(() => {
+    const unsubscribe = skillService.onSkillsChanged(async () => {
+      const loadedSkills = await skillService.loadSkills();
+      dispatch(setSkills(loadedSkills));
+    });
+    return () => {
+      unsubscribe();
+    };
+  }, [dispatch]);
+
+  // Release the template height lock once the input no longer holds template
+  // text (submitted, cleared, or manually deleted).
+  useEffect(() => {
+    if (isTemplateHeightLocked && !value.trim()) {
+      setIsTemplateHeightLocked(false);
+    }
+  }, [isTemplateHeightLocked, value]);
+
+  // Auto-resize textarea. Template-filled content is pinned to a fixed height
+  // so picking a different template keeps the input (and the panel below it)
+  // stable; height changes animate to avoid layout jumps.
+  useEffect(() => {
+    const textarea = textareaRef.current;
+    if (!textarea) return;
+    const previousHeight = textarea.getBoundingClientRect().height;
+    // Measure with transitions off: reading scrollHeight while height is
+    // 'auto' forces a reflow, which would otherwise shift the animation start.
+    textarea.style.transition = 'none';
+    textarea.style.height = 'auto';
+    const contentHeight = Math.min(Math.max(textarea.scrollHeight, minHeight), maxHeight);
+    const targetHeight = isTemplateHeightLocked
+      ? Math.min(TEMPLATE_LOCKED_TEXTAREA_HEIGHT, maxHeight)
+      : contentHeight;
+    if (Math.abs(targetHeight - previousHeight) < 1) {
+      textarea.style.height = `${targetHeight}px`;
+      textarea.style.transition = '';
+      return;
+    }
+    textarea.style.height = `${previousHeight}px`;
+    void textarea.offsetHeight;
+    textarea.style.transition = 'height 180ms ease-out';
+    textarea.style.height = `${targetHeight}px`;
+  }, [value, minHeight, maxHeight, isTemplateHeightLocked]);
+
+  useEffect(() => {
+    const handleFocusInput = (event: Event) => {
+      const detail = (event as CustomEvent<{ clear?: boolean; resetCollaborationMode?: boolean; text?: string }>).detail;
+      const shouldClear = detail?.clear ?? true;
+      if (detail?.resetCollaborationMode) {
+        dispatch(setDraftCollaborationMode({ draftKey, mode: CoworkCollaborationMode.Default }));
+      }
+      if (detail?.text !== undefined) {
+        setValue(detail.text);
+        setIsTemplateHeightLocked(false);
+        dispatch(clearDraftAttachments(draftKey));
+        dispatch(clearDraftSelectedTextSnippets(draftKey));
+        setImageVisionHint(false);
+      } else if (shouldClear) {
+        setValue('');
+        dispatch(clearDraftAttachments(draftKey));
+        dispatch(clearDraftSelectedTextSnippets(draftKey));
+        dispatch(setDraftKitIds({ draftKey, kitIds: [] }));
+        dispatch(setActiveKitIds([]));
+        setImageVisionHint(false);
+      }
+      requestAnimationFrame(() => {
+        textareaRef.current?.focus();
+      });
+    };
+    window.addEventListener(CoworkUiEvent.FocusInput, handleFocusInput);
+    return () => {
+      window.removeEventListener(CoworkUiEvent.FocusInput, handleFocusInput);
+      if (warningTimerRef.current) clearTimeout(warningTimerRef.current);
+      if (skillSubmenuCloseTimerRef.current) clearTimeout(skillSubmenuCloseTimerRef.current);
+      if (addMenuCloseTimerRef.current) clearTimeout(addMenuCloseTimerRef.current);
+    };
+  }, [dispatch, draftKey]);
+
+  useEffect(() => {
+    if (workingDirectory?.trim()) {
+      setShowFolderRequiredWarning(false);
+    }
+  }, [workingDirectory]);
+
+  useEffect(() => {
+    if (!isLarge || !showReadOnlyContext || useHomeContextLayout) {
+      setIsReadOnlyContextCompact(false);
+      return;
+    }
+
+    const element = readOnlyContextGroupRef.current;
+    if (!element) return;
+
+    const updateCompactState = () => {
+      setIsReadOnlyContextCompact(element.getBoundingClientRect().width < READ_ONLY_CONTEXT_COMPACT_WIDTH);
+    };
+
+    updateCompactState();
+    if (typeof ResizeObserver === 'undefined') return;
+
+    const resizeObserver = new ResizeObserver(updateCompactState);
+    resizeObserver.observe(element);
+    return () => resizeObserver.disconnect();
+  }, [isLarge, showReadOnlyContext, useHomeContextLayout]);
+
+  useEffect(() => {
+    if (!isLarge || useHomeContextLayout) {
+      setIsLargeToolbarCompact(false);
+      return;
+    }
+
+    const element = largeToolbarRef.current;
+    if (!element) return;
+
+    const updateCompactState = () => {
+      const width = element.getBoundingClientRect().width;
+      const nextCompact = width < LARGE_TOOLBAR_COMPACT_WIDTH;
+      setIsLargeToolbarCompact(current => {
+        if (current !== nextCompact) {
+          console.log(`[Fold:compact] ${nextCompact ? 'compact-on' : 'compact-off'} row=${Math.round(width)}`);
+        }
+        return current === nextCompact ? current : nextCompact;
+      });
+    };
+
+    updateCompactState();
+    if (typeof ResizeObserver === 'undefined') return;
+
+    const resizeObserver = new ResizeObserver(updateCompactState);
+    resizeObserver.observe(element);
+    return () => resizeObserver.disconnect();
+  }, [isLarge, useHomeContextLayout]);
+
+  // 模型选择宽度响应式触发：左侧池折叠到只剩上传一个按钮（fitCount<=1）时，
+  // 模型 max-w 从 220px 压到 100px。
+  // 收紧信号用 fitCount。释放信号不能用 fitCount：模型自己压到 100px 会让池多出约 111px、
+  // fitCount 立刻回弹到 4，按 fitCount 释放马上又被挤回 220 —— 正反馈死循环（实测 row=463
+  // 时 pool 136↔247、fitCount 1↔4 无限翻转）。因此收紧时记录行宽，行宽真正变宽超过
+  // MODEL_TRIGGER_RELEASE_ROW_MARGIN 才放回（行宽不受模型宽度影响）。
+  // 模型 220↔100 的收紧/放回。收紧信号用 fitCount（准确）；释放/连续宽度必须绕开
+  // "模型自己宽度影响池子宽度"的正反馈，统一以行宽为准。
+  // 收紧时刻还需定格三个常量：收紧时行宽、池子地板内容宽（前缀+上传）、行中除池子和模型外的固定占宽。
+  // 收紧期间把池子折叠数冻结（frozenPoolFitCountRef），模型让出的空间不得重新放回已隐藏按钮。
+
+  // 收紧：池子折到只剩上传（fitCount<=1）时定格基准并收紧
+  useEffect(() => {
+    if (poolFitCount > 1 || modelTriggerIsTight) return;
+    const rowEl = largeToolbarRef.current;
+    const poolEl = poolContainerRef.current;
+    if (!rowEl || !poolEl) return;
+    const rowRect = rowEl.getBoundingClientRect();
+    const poolRect = poolEl.getBoundingClientRect();
+    modelTightBaseRowWidthRef.current = rowRect.width;
+    // 收紧时刻模型仍为 220：行宽 - 池子实宽 - 220 = 其余固定占宽
+    modelTightRightOtherRef.current = rowRect.width - poolRect.width - 220;
+    const uploadEl = poolUploadRef.current;
+    modelTightFloorRef.current = uploadEl
+      ? Math.max(uploadEl.getBoundingClientRect().right - poolRect.left, 1)
+      : poolRect.width;
+    frozenPoolFitCountRef.current = poolFitCount;
+    setModelTriggerIsTight(true);
+    console.log(`[ModelTight] 收紧 baseRowWidth=${Math.round(rowRect.width)} fitCount=${poolFitCount}`);
+  }, [poolFitCount, modelTriggerIsTight]);
+
+  // 收紧期间：连续 max-width = 行宽 - 池子地板 - 固定占宽，夹在 [100,220]；
+  // 窗口每拖 1px 模型宽就变 1px，文字逐步截断。行宽超过 收紧时宽+MARGIN 才放回并解冻池子。
+  useEffect(() => {
+    if (!modelTriggerIsTight) return;
+    const rowEl = largeToolbarRef.current;
+    if (!rowEl) return;
+    const sync = () => {
+      const rowWidth = rowEl.getBoundingClientRect().width;
+      const w = Math.max(100, Math.min(220, rowWidth - modelTightFloorRef.current - modelTightRightOtherRef.current));
+      setTightModelMaxWidth(w);
+      if (rowWidth >= modelTightBaseRowWidthRef.current + MODEL_TRIGGER_RELEASE_ROW_MARGIN) {
+        const base = Math.round(modelTightBaseRowWidthRef.current);
+        modelTightBaseRowWidthRef.current = 0;
+        frozenPoolFitCountRef.current = null;
+        setModelTriggerIsTight(false);
+        setTightModelMaxWidth(null);
+        console.log(`[ModelTight] 放回 baseRowWidth=${base} rowWidth=${Math.round(rowWidth)}`);
+      }
+    };
+    sync();
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', sync);
+      return () => window.removeEventListener('resize', sync);
+    }
+    const ro = new ResizeObserver(sync);
+    ro.observe(rowEl);
+    return () => ro.disconnect();
+  }, [modelTriggerIsTight]);
+
+  useEffect(() => {
+    if (!showAgentMenu) return;
+
+    const handleClickOutside = (event: MouseEvent) => {
+      const target = event.target as Node;
+      if (!agentButtonRef.current?.contains(target) && !agentMenuRef.current?.contains(target)) {
+        setShowAgentMenu(false);
+      }
+    };
+
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setShowAgentMenu(false);
+      }
+    };
+
+    document.addEventListener('mousedown', handleClickOutside, true);
+    document.addEventListener('keydown', handleEscape, true);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside, true);
+      document.removeEventListener('keydown', handleEscape, true);
+    };
+  }, [showAgentMenu]);
+
+  useEffect(() => {
+    if (!showAddMenu) return;
+
+    const handleClickOutside = (event: MouseEvent) => {
+      const target = event.target as Node;
+      const inButton = !!addMenuButtonRef.current?.contains(target);
+      const inMenu = !!addMenuRef.current?.contains(target);
+      if (!inButton && !inMenu) {
+        setShowAddMenu(false);
+        setShowSkillsPopover(false);
+      }
+    };
+
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setShowAddMenu(false);
+        setShowSkillsPopover(false);
+      }
+    };
+
+    document.addEventListener('mousedown', handleClickOutside, true);
+    document.addEventListener('keydown', handleEscape, true);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside, true);
+      document.removeEventListener('keydown', handleEscape, true);
+    };
+  }, [showAddMenu]);
+
+  useEffect(() => {
+    if (!showAddMenu) {
+      if (skillSubmenuCloseTimerRef.current) {
+        clearTimeout(skillSubmenuCloseTimerRef.current);
+        skillSubmenuCloseTimerRef.current = null;
+      }
+      if (addMenuCloseTimerRef.current) {
+        clearTimeout(addMenuCloseTimerRef.current);
+        addMenuCloseTimerRef.current = null;
+      }
+    }
+  }, [showAddMenu]);
+
+  useEffect(() => {
+    modelPatchRequestIdRef.current += 1;
+    setIsPatchingModel(false);
+    draftStartedAnalyticsRef.current = false;
+  }, [sessionId]);
+
+  // Sync value from draft when sessionId changes
+  useEffect(() => {
+    // 如果正在切换数字员工，跳过草稿恢复，改为清空
+    if (agentSwitchDirtyRef.current) {
+      agentSwitchDirtyRef.current = false;
+      setValue('');
+      dispatch(setDraftPrompt({ sessionId: draftKey, draft: '' }));
+      dispatch(clearDraftAttachments(draftKey));
+      dispatch(clearDraftSelectedTextSnippets(draftKey));
+      setImageVisionHint(false);
+      return;
+    }
+    setValue(draftPrompt);
+    setSteerValue(steerDraft);
+    setSteerInputActive(false);
+    setIsTemplateHeightLocked(false);
+    // Re-derive imageVisionHint from the new session's draft attachments
+    const hasImageWithoutVision = !modelSupportsImage && attachments.some(a => a.isImage || isImagePath(a.path));
+    setImageVisionHint(hasImageWithoutVision);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draftKey]); // intentionally omit other deps to only trigger on session switch
+
+  // 切换数字员工时清空输入框内容
+  useEffect(() => {
+    if (prevAgentIdRef.current !== currentAgentId) {
+      prevAgentIdRef.current = currentAgentId;
+      agentSwitchDirtyRef.current = true;
+      agentSkillSwitchRef.current = true;
+      setValue('');
+      dispatch(setDraftPrompt({ sessionId: draftKey, draft: '' }));
+      dispatch(clearDraftAttachments(draftKey));
+      dispatch(clearDraftSelectedTextSnippets(draftKey));
+      setImageVisionHint(false);
+      // 技能随员工切换重置为当前员工的绑定技能，不沿用上个员工的勾选（未配置则为空）
+      const bindAgent = agents.find((a) => a.id === currentAgentId);
+      dispatch(setActiveSkillIds(bindAgent?.skillIds ?? []));
+    }
+  }, [agents, currentAgentId, dispatch, draftKey]);
+
+  useEffect(() => {
+    setImageVisionHint(shouldShowVisionHintForCurrentState);
+  }, [shouldShowVisionHintForCurrentState]);
+
+  useEffect(() => {
+    if (value !== draftPrompt) {
+      const timer = setTimeout(() => {
+        dispatch(setDraftPrompt({ sessionId: draftKey, draft: value }));
+      }, 300);
+      return () => clearTimeout(timer);
+    }
+  }, [value, draftPrompt, dispatch, draftKey]);
+
+  useEffect(() => {
+    if (!sessionId || steerValue === steerDraft) return undefined;
+    const timer = setTimeout(() => {
+      dispatch(setSteerDraft({ sessionId, draft: steerValue }));
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [dispatch, sessionId, steerDraft, steerValue]);
+
+  useEffect(() => {
+    if (!(steerInputActive ? steerValue : value)) {
+      setTextareaScrollTop(0);
+    }
+  }, [steerInputActive, steerValue, value]);
+
+  // Restore active kit/skill IDs from draft when draftKey changes
+  useEffect(() => {
+    // 刚切换过数字员工：忽略旧会话草稿技能，以当前员工绑定技能为准（未配置则为空）
+    if (agentSkillSwitchRef.current) {
+      agentSkillSwitchRef.current = false;
+      const bindAgent = agents.find((a) => a.id === currentAgentId);
+      dispatch(setActiveSkillIds(bindAgent?.skillIds ?? []));
+      dispatch(setActiveKitIds(draftKitIdsForKey || []));
+      return;
+    }
+    // 优先恢复该会话草稿里用户显式勾选的技能
+    if (draftSkillIdsForKey) {
+      dispatch(setActiveSkillIds(draftSkillIdsForKey));
+      return;
+    }
+    // 无会话草稿时，以 Agent 绑定技能为标准源兜底，
+    // 避免切员工后被陈旧/空的草稿覆盖导致弹窗不复选。
+    const bindAgent = agents.find((a) => a.id === currentAgentId);
+    if (bindAgent?.skillIds?.length) {
+      dispatch(setActiveSkillIds(bindAgent.skillIds));
+    }
+    dispatch(setActiveKitIds(draftKitIdsForKey || []));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draftKey]); // intentionally only trigger on session/draft switch
+
+  // Persist active kit IDs to draft store
+  useEffect(() => {
+    dispatch(setDraftKitIds({ draftKey, kitIds: activeKitIds }));
+  }, [activeKitIds, draftKey, dispatch]);
+
+  // Persist active skill IDs to draft store
+  useEffect(() => {
+    dispatch(setDraftSkillIds({ draftKey, skillIds: activeSkillIds }));
+  }, [activeSkillIds, draftKey, dispatch]);
+
+  const activeTextareaValue = steerInputActive ? steerValue : value;
+  const mediaLabels = useMemo(() => computeMediaLabels(attachments), [attachments]);
+  const mediaMentionSegments = useMemo(
+    () => steerInputActive ? [] : buildMediaMentionSegments(value, mediaLabels),
+    [mediaLabels, steerInputActive, value]
+  );
+  const hasMediaMentionHighlight = mediaMentionSegments.some(
+    segment => segment.kind === MediaMentionSegmentKind.Mention
+  );
+
+  const handleMentionSelect = useCallback((item: MediaLabel) => {
+    const textarea = textareaRef.current;
+    if (!textarea) return;
+    const before = value.slice(0, mentionCursorPos);
+    const after = value.slice(textarea.selectionStart);
+    // Remove the partial @filter text that the user typed
+    const atIdx = before.lastIndexOf('@');
+    const token = `@${item.label} `;
+    const newValue = before.slice(0, atIdx) + token + after;
+    const nextCursorPos = before.slice(0, atIdx).length + token.length;
+    setValue(newValue);
+    setMentionPickerOpen(false);
+    setMentionFilter('');
+    requestAnimationFrame(() => {
+      textarea.focus();
+      textarea.setSelectionRange(nextCursorPos, nextCursorPos);
+      setMentionCursorPos(nextCursorPos);
+    });
+  }, [value, mentionCursorPos]);
+
+  const handleTextareaScroll = useCallback((e: React.UIEvent<HTMLTextAreaElement>) => {
+    setTextareaScrollTop(e.currentTarget.scrollTop);
+  }, []);
+
+  const handleTextareaChange = useCallback((e: React.ChangeEvent<HTMLTextAreaElement>) => {
+    const newValue = e.target.value;
+    if (steerInputActive) {
+      setSteerValue(newValue);
+      setMentionPickerOpen(false);
+      return;
+    }
+    setValue(newValue);
+    if (!newValue.trim()) {
+      inputSourceOverrideRef.current = null;
+    }
+    if (!draftStartedAnalyticsRef.current && newValue.trim().length > 0) {
+      draftStartedAnalyticsRef.current = true;
+      reportPromptControl('draft_started', {
+        promptLength: newValue.trim().length,
+        ...getPromptTextAnalyticsParams(newValue),
+      });
+    }
+
+    // Detect @ mention trigger
+    const cursorPos = e.target.selectionStart;
+    const mentionTrigger = mediaLabels.length > 0
+      ? resolveMediaMentionTrigger(newValue, cursorPos)
+      : null;
+    if (mentionTrigger) {
+      setMentionPickerOpen(true);
+      setMentionFilter(mentionTrigger.filter);
+      setMentionCursorPos(mentionTrigger.cursorPos);
+      const caretPos = getCaretPixelPosition(e.target, mentionTrigger.atIndex);
+      setMentionPickerPosition({ top: caretPos.top, left: caretPos.left });
+      return;
+    }
+    setMentionPickerOpen(false);
+  }, [mediaLabels, reportPromptControl, steerInputActive]);
+
+  const handleTextareaFocus = useCallback(() => {
+    reportPromptControl('input_focus', {
+      hasPrompt: activeTextareaValue.trim().length > 0,
+      attachmentCount: attachments.length,
+    });
+  }, [activeTextareaValue, attachments.length, reportPromptControl]);
+
+  const resetGoalInput = useCallback((restoreDraft: boolean) => {
+    const restoredDraft = restoreDraft ? goalInputReturnDraftRef.current : null;
+    goalInputBaselineRef.current = null;
+    goalInputReturnDraftRef.current = null;
+    setGoalInputActive(false);
+    setGoalInputMode('start');
+    if (restoreDraft) {
+      const nextDraft = restoredDraft ?? '';
+      setValue(nextDraft);
+      dispatch(setDraftPrompt({ sessionId: draftKey, draft: nextDraft }));
+    }
+  }, [dispatch, draftKey]);
+
+  const preparePromptPayload = useCallback(async (options: {
+    basePrompt: string;
+    attachments: CoworkAttachment[];
+    selectedTextSnippets: CoworkSelectedTextSnippet[];
+    submitMethod: 'button' | 'keyboard' | 'voice';
+  }): Promise<PreparedCoworkPromptPayload | null> => {
+    const {
+      basePrompt,
+      attachments: sourceAttachments,
+      selectedTextSnippets: sourceSelectedTextSnippets,
+      submitMethod,
+    } = options;
+
+    console.debug('[CoworkPromptInput] preparePromptPayload: attachment diagnosis', {
+      totalAttachments: sourceAttachments.length,
+      modelSupportsImage,
+      effectiveModelId: effectiveSelectedModel?.id ?? null,
+      ...getAttachmentAnalyticsParams(sourceAttachments),
+      imageAttachmentDataUrlCount: sourceAttachments.filter(item => item.isImage && item.dataUrl).length,
+    });
+
+    const runtimeSafeAttachments: CoworkAttachment[] = [];
+    for (const attachment of sourceAttachments) {
+      if (!attachment.isImage || !attachment.dataUrl) {
+        runtimeSafeAttachments.push(attachment);
+        continue;
+      }
+
+      const sourceImage = await createRuntimeSafeImageData(attachment.dataUrl);
+      if (!sourceImage) {
+        showToast(
+          i18nService.t('coworkImageAttachmentTooLarge')
+            .replace('{name}', attachment.name)
+            .replace('{limit}', formatCoworkImageAttachmentLimit(COWORK_IMAGE_ATTACHMENT_RUNTIME_SAFE_MAX_BYTES)),
+        );
+        reportPromptControl('submit_blocked', {
+          blockedReason: 'image_attachment_runtime_limit',
+          submitMethod,
+          ...getPromptTextAnalyticsParams(basePrompt),
+          attachmentCount: sourceAttachments.length,
+          imageAttachmentCount: sourceAttachments.filter(item => item.isImage).length,
+        });
+        return null;
+      }
+
+      const sizeValidation = validateCoworkImageAttachmentSize({
+        base64Data: sourceImage.base64Data,
+        sizeBytes: sourceImage.sizeBytes,
+      });
+      if (!sizeValidation.ok) {
+        showToast(
+          i18nService.t('coworkImageAttachmentTooLarge')
+            .replace('{name}', attachment.name)
+            .replace('{limit}', formatCoworkImageAttachmentLimit(sizeValidation.maxBytes)),
+        );
+        reportPromptControl('submit_blocked', {
+          blockedReason: 'image_attachment_too_large',
+          submitMethod,
+          ...getPromptTextAnalyticsParams(basePrompt),
+          attachmentCount: sourceAttachments.length,
+          imageAttachmentCount: sourceAttachments.filter(item => item.isImage).length,
+        });
+        return null;
+      }
+
+      runtimeSafeAttachments.push({
+        ...attachment,
+        dataUrl: `data:${sourceImage.mimeType};base64,${sourceImage.base64Data}`,
+      });
+    }
+
+    const result = await prepareCoworkPromptPayload({
+      basePrompt,
+      attachments: runtimeSafeAttachments,
+      selectedTextSnippets: sourceSelectedTextSnippets,
+      modelSupportsImage,
+      readFileAsDataUrl: path => window.electron.dialog.readFileAsDataUrl(path),
+      createImagePreviewDataUrl,
+      fileLabel: i18nService.t('inputFileLabel'),
+      folderLabel: i18nService.t('inputFolderLabel'),
+    });
+    if (!result.success) {
+      const { failure } = result;
+      const blockedReason = failure.code === CoworkPromptPayloadFailureCode.ImageTooLarge
+        ? 'image_attachment_too_large'
+        : 'image_preview_failed';
+      if (failure.code === CoworkPromptPayloadFailureCode.ImageTooLarge) {
+        showToast(
+          i18nService.t('coworkImageAttachmentTooLarge')
+            .replace('{name}', failure.attachmentName)
+            .replace('{limit}', formatCoworkImageAttachmentLimit(failure.maxBytes)),
+        );
+      } else {
+        showToast(
+          i18nService.t('coworkImageAttachmentPreviewFailed')
+            .replace('{name}', failure.attachmentName),
+        );
+      }
+      reportPromptControl('submit_blocked', {
+        blockedReason,
+        submitMethod,
+        ...getPromptTextAnalyticsParams(basePrompt),
+        attachmentCount: sourceAttachments.length,
+        imageAttachmentCount: sourceAttachments.filter(item => item.isImage).length,
+      });
+      return null;
+    }
+
+    const payload = result.payload;
+
+    logPromptModelSelection(
+      'debug',
+      `prepared prompt summary: ${summarizePromptShape(payload.finalPrompt)}, `
+      + `attachments=${sourceAttachments.length}, imageAttachments=${payload.imageAttachments?.length ?? 0}, `
+      + `mediaReferences=${payload.mediaReferences?.length ?? 0}`,
+    );
+
+    if (payload.imageAttachments?.length) {
+      console.debug('[CoworkPromptInput] preparePromptPayload: passing image attachments to submit', {
+        count: payload.imageAttachments.length,
+        base64Lengths: payload.imageAttachments.map(attachment => attachment.base64Data.length),
+      });
+    } else if (sourceAttachments.some(a => a.isImage || isImagePath(a.path))) {
+      console.warn('[CoworkPromptInput] preparePromptPayload: has image-like attachments but imageAtts is EMPTY; images will not be sent as base64', {
+        imageAttachmentCount: sourceAttachments.filter(a => a.isImage || isImagePath(a.path)).length,
+        imageAttachmentDataUrlCount: sourceAttachments.filter(a => (a.isImage || isImagePath(a.path)) && a.dataUrl).length,
+      });
+    }
+
+    return payload;
+  }, [
+    effectiveSelectedModel?.id,
+    modelSupportsImage,
+    reportPromptControl,
+  ]);
+
+  const handleSubmit = useCallback(async (submitMethod: 'button' | 'keyboard' | 'voice' = 'button') => {
+    let effectiveSubmitMethod = submitMethod;
+    const btwCommand = !goalInputActive && !steerInputActive && !isVoiceRecording
+      ? parseCoworkBtwCommand(value)
+      : { matched: false } as const;
+    if (btwCommand.matched) {
+      if (btwCommand.error === CoworkBtwCommandValidationError.EmptyQuestion) {
+        showToast(i18nService.t('coworkBtwEmptyQuestion'));
+        return;
+      }
+      if (btwCommand.error === CoworkBtwCommandValidationError.MultilineUnsupported) {
+        showToast(i18nService.t('coworkBtwMultilineUnsupported'));
+        return;
+      }
+      if (!sessionId) {
+        showToast(i18nService.t('coworkBtwRequiresSession'));
+        return;
+      }
+      if (disabled || isPatchingModel) {
+        reportPromptControl('submit_blocked', {
+          blockedReason: disabled ? 'disabled' : 'model_patching',
+          submitMethod: effectiveSubmitMethod,
+          ...getPromptTextAnalyticsParams(btwCommand.question),
+        });
+        return;
+      }
+
+      const runId = createCoworkBtwRunId();
+      const submittedDraft = value;
+      const accepted = await coworkService.submitBtw({
+        sessionId,
+        question: btwCommand.question,
+        runId,
+      });
+      if (!accepted) {
+        return;
+      }
+      const currentTextareaValue = textareaRef.current?.value;
+      if (draftKeyRef.current === draftKey && currentTextareaValue === submittedDraft) {
+        setValue('');
+        dispatch(setDraftPrompt({ sessionId: draftKey, draft: '' }));
+        inputSourceOverrideRef.current = null;
+      }
+      reportPromptSubmit({
+        ...getPromptContextAnalyticsParams(),
+        submitMethod: effectiveSubmitMethod,
+        promptLength: btwCommand.question.length,
+        promptLineCount: 1,
+        hasPrompt: true,
+        params: {
+          inputSource: 'btw',
+          mediaReferenceCount: 0,
+          selectedTextSnippetCount: 0,
+          effectiveCollaborationMode: CoworkCollaborationMode.Default,
+        },
+      });
+      return;
+    }
+
+    const shouldSubmitAsSteer = isStreaming
+      && !goalInputActive
+      && !!sessionId
+      && steerInputActive
+      && canSteer
+      && !remoteManaged;
+    if (shouldSubmitAsSteer) {
+      if (!sessionId) {
+        showToast(i18nService.t('coworkSteerNoActiveTurn'));
+        return;
+      }
+      const steerText = (steerInputActive ? steerValue : value).trim();
+      if (!steerText || disabled || isPatchingModel) {
+        reportPromptControl('submit_blocked', {
+          blockedReason: !steerText ? 'empty_steer' : disabled ? 'disabled' : 'model_patching',
+          submitMethod: effectiveSubmitMethod,
+          ...getPromptTextAnalyticsParams(steerText),
+        });
+        return;
+      }
+
+      const clientSteerId = `steer-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      console.debug(
+        `[CoworkSteer] submitting steer from prompt input for session ${sessionId}; `
+        + `id=${clientSteerId}; chars=${steerText.length}; `
+        + `mode=${steerInputActive ? 'explicit' : 'inline'}.`,
+      );
+      const accepted = await coworkService.submitSteer({
+        sessionId,
+        text: steerText,
+        clientSteerId,
+      });
+      if (!accepted) {
+        return;
+      }
+      if (steerInputActive) {
+        setSteerValue('');
+        dispatch(setSteerDraft({ sessionId, draft: '' }));
+        setSteerInputActive(false);
+      } else {
+        setValue('');
+        dispatch(setDraftPrompt({ sessionId: draftKey, draft: '' }));
+      }
+      reportPromptSubmit({
+        ...getPromptContextAnalyticsParams(),
+        submitMethod: effectiveSubmitMethod,
+        promptLength: steerText.length,
+        promptLineCount: steerText.length > 0 ? steerText.split('\n').length : 0,
+        hasPrompt: true,
+        params: {
+          inputSource: 'steer',
+          mediaReferenceCount: 0,
+          selectedTextSnippetCount: 0,
+          effectiveCollaborationMode: CoworkCollaborationMode.Default,
+        },
+      });
+      return;
+    }
+
+    const shouldQueueFollowUp = isStreaming
+      && !goalInputActive
+      && !steerInputActive
+      && !!sessionId
+      && !remoteManaged;
+    if (shouldQueueFollowUp) {
+      const followUpText = value.trim();
+      if ((!followUpText && attachments.length === 0 && browserAnnotationBatches.length === 0) || disabled || isPatchingModel) {
+        reportPromptControl('submit_blocked', {
+          blockedReason: !followUpText && attachments.length === 0 && browserAnnotationBatches.length === 0
+            ? 'empty_follow_up'
+            : disabled
+              ? 'disabled'
+              : 'model_patching',
+          submitMethod: effectiveSubmitMethod,
+          ...getPromptTextAnalyticsParams(followUpText),
+        });
+        return;
+      }
+      if (pendingSteers.length >= COWORK_STEER_QUEUE_LIMIT) {
+        logCoworkSteer(
+          'warn',
+          `queued follow-up rejected because queue is full for session ${sessionId}; `
+          + `limit=${COWORK_STEER_QUEUE_LIMIT}.`,
+        );
+        reportPromptControl('submit_blocked', {
+          blockedReason: 'follow_up_queue_full',
+          submitMethod: effectiveSubmitMethod,
+          queuedFollowUpCount: pendingSteers.length,
+          ...getPromptTextAnalyticsParams(followUpText),
+        });
+        showToast(i18nService.t('coworkSteerQueueFull'));
+        return;
+      }
+      const queuedPayload = await preparePromptPayload({
+        basePrompt: followUpText,
+        attachments,
+        selectedTextSnippets,
+        submitMethod: effectiveSubmitMethod,
+      });
+      if (!queuedPayload) {
+        return;
+      }
+      const queuedAttachments = attachments.map((attachment) => ({
+        path: attachment.path,
+        name: attachment.name,
+        isImage: attachment.isImage,
+        isDirectory: attachment.isDirectory,
+        ...(attachment.path.startsWith('inline:') && attachment.dataUrl
+          ? { dataUrl: attachment.dataUrl }
+          : {}),
+      }));
+      const queuedCapabilities = buildCoworkCapabilitySelection(
+        activeSkillIds,
+        activeKitIds,
+        skills,
+        installedKits,
+        marketplaceKits,
+      );
+      const queuedKitSkillIds = activeKitIds.flatMap(kitId => getInstalledKitSkillIds(installedKits[kitId]));
+      const queuedSkillIds = [...new Set([...activeSkillIds, ...queuedKitSkillIds])];
+      const queuedSkills = queuedSkillIds
+        .map(id => skills.find(skill => skill.id === id))
+        .filter((skill): skill is Skill => skill !== undefined);
+      const queuedKitPrompt = buildSelectedKitContextPrompt(activeKitIds, marketplaceKits, installedKits);
+      const queuedSkillPrompt = [
+        queuedKitPrompt,
+        buildSelectedSkillRoutingPrompt(queuedSkills),
+      ].filter(Boolean).join('\n\n') || undefined;
+
+      const queuedSteerId = `steer-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const now = Date.now();
+      logCoworkSteer(
+        'debug',
+        `queued follow-up input for active session ${sessionId}; `
+        + `id=${queuedSteerId}; chars=${followUpText.length}; `
+        + `attachments=${attachments.length}; `
+        + `queuedAttachmentDataUrls=${queuedAttachments.filter(attachment => Boolean(attachment.dataUrl)).length}; `
+        + `mediaReferences=${queuedPayload.mediaReferences?.length ?? 0}.`,
+      );
+      dispatch(addPendingSteer({
+        id: queuedSteerId,
+        sessionId,
+        text: followUpText,
+        attachments: queuedAttachments.length > 0 ? queuedAttachments : undefined,
+        selectedTextSnippets: queuedPayload.selectedTextSnippets,
+        browserAnnotations: normalizeBrowserAnnotationBatches(browserAnnotationBatches),
+        modelSupportsImage,
+        skillPrompt: queuedSkillPrompt,
+        selectedSkillIds: activeSkillIds.length > 0 ? [...activeSkillIds] : undefined,
+        activeSkillIds: queuedCapabilities.directSkillIds.length > 0
+          ? queuedCapabilities.directSkillIds
+          : undefined,
+        runtimeSkillIds: queuedCapabilities.runtimeSkillIds.length > 0
+          ? queuedCapabilities.runtimeSkillIds
+          : undefined,
+        kitIds: activeKitIds.length > 0 ? [...activeKitIds] : undefined,
+        kitReferences: queuedCapabilities.kitReferences.length > 0
+          ? queuedCapabilities.kitReferences
+          : undefined,
+        resolvedKitCapabilities: activeKitIds.length > 0
+          ? queuedCapabilities.resolvedKitCapabilities
+          : undefined,
+        mediaSelection: queuedMediaSelection?.mode !== 'none' ? queuedMediaSelection : undefined,
+        status: CoworkSteerStatus.Pending,
+        createdAt: now,
+        updatedAt: now,
+      }));
+      setValue('');
+      dispatch(setDraftPrompt({ sessionId: draftKey, draft: '' }));
+      dispatch(clearDraftAttachments(draftKey));
+      dispatch(clearDraftSelectedTextSnippets(draftKey));
+      dispatch(clearDraftBrowserAnnotationBatches(draftKey));
+      setImageVisionHint(false);
+      draftStartedAnalyticsRef.current = false;
+      inputSourceOverrideRef.current = null;
+      reportPromptSubmit({
+        ...getPromptContextAnalyticsParams(),
+        submitMethod: effectiveSubmitMethod,
+        promptLength: followUpText.length,
+        promptLineCount: followUpText.length > 0 ? followUpText.split('\n').length : 0,
+        hasPrompt: queuedPayload.finalPrompt.length > 0,
+        params: {
+          inputSource: 'queued_follow_up',
+          mediaReferenceCount: queuedPayload.mediaReferences?.length ?? 0,
+          selectedTextSnippetCount: selectedTextSnippets.length,
+          effectiveCollaborationMode: CoworkCollaborationMode.Default,
+        },
+      });
+      return;
+    }
+
+    if (props.showFolderSelector && props.sessionId == null && props.contextAgentId === 'main'
+      && !workingDirectory?.trim()) {
+      reportPromptControl('submit_blocked', {
+        blockedReason: 'working_directory_required',
+        submitMethod: effectiveSubmitMethod,
+        ...getPromptTextAnalyticsParams(value),
+        ...getPromptCapabilityAnalyticsParams(),
+      });
+      setShowFolderRequiredWarning(true);
+      if (warningTimerRef.current) clearTimeout(warningTimerRef.current);
+      warningTimerRef.current = setTimeout(() => {
+        setShowFolderRequiredWarning(false);
+        warningTimerRef.current = null;
+      }, 3000);
+      return;
+    }
+
+    let submitValue = value;
+    if (isVoiceRecording) {
+      effectiveSubmitMethod = 'voice';
+      const recognizedValue = await stopVoiceRecordingAndRecognize();
+      if (recognizedValue === null) {
+        reportPromptControl('submit_blocked', {
+          blockedReason: 'voice_recognition_failed',
+          submitMethod: effectiveSubmitMethod,
+          ...getPromptCapabilityAnalyticsParams(),
+        });
+        return;
+      }
+      submitValue = recognizedValue;
+    }
+
+    const trimmedValue = submitValue.trim();
+    if (goalInputActive && !trimmedValue) {
+      reportPromptControl('submit_blocked', {
+        blockedReason: 'empty_goal',
+        submitMethod: effectiveSubmitMethod,
+        ...getPromptCapabilityAnalyticsParams(),
+      });
+      return;
+    }
+    if (
+      goalInputActive
+      && goalInputMode === 'set'
+      && goalInputBaselineRef.current !== null
+      && trimmedValue === goalInputBaselineRef.current
+    ) {
+      console.debug('[CoworkGoal] goal edit submitted without changes; cancelling edit mode.');
+      resetGoalInput(true);
+      return;
+    }
+    const goalCommandCanRunWhileStreaming = goalInputActive && !!sessionId && !!onGoalCommand;
+    const followUpCanQueueWhileStreaming = !!sessionId && !remoteManaged;
+    if (isStreaming && !goalCommandCanRunWhileStreaming && !followUpCanQueueWhileStreaming) {
+      reportPromptControl('submit_blocked', {
+        blockedReason: 'streaming',
+        submitMethod: effectiveSubmitMethod,
+        ...getPromptTextAnalyticsParams(trimmedValue),
+        ...getPromptCapabilityAnalyticsParams(),
+      });
+      showToast(i18nService.t('coworkSessionStillRunning'));
+      return;
+    }
+    if ((!trimmedValue && attachments.length === 0 && browserAnnotationBatches.length === 0) || disabled || isPatchingModel) {
+      reportPromptControl('submit_blocked', {
+        blockedReason: !trimmedValue && attachments.length === 0 && browserAnnotationBatches.length === 0
+          ? 'empty'
+          : disabled
+            ? 'disabled'
+            : 'model_patching',
+        submitMethod: effectiveSubmitMethod,
+        ...getPromptTextAnalyticsParams(trimmedValue),
+        ...getPromptCapabilityAnalyticsParams(),
+      });
+      return;
+    }
+    setShowFolderRequiredWarning(false);
+
+    const exitsPlanModeForImplementation = isPlanMode
+      && isPlanImplementationApproval(trimmedValue);
+    const awaitingPlanConfirmation = planConfirmation?.state === PlanConfirmationState.Awaiting
+      ? planConfirmation
+      : null;
+    const effectivePlanMode = isPlanMode && !goalInputActive && !exitsPlanModeForImplementation;
+    const effectiveCollaborationMode = effectivePlanMode
+      ? CoworkCollaborationMode.Plan
+      : CoworkCollaborationMode.Default;
+
+    const accessPrompt = resolveSubmitModelAccessPrompt();
+    if (!effectiveModelIsAvailable && accessPrompt !== ModelAccessPromptKind.Login) {
+      const message = `blocked submit because selected model is unavailable; refreshPending=${modelSelectionRefreshPending}; model=${effectiveSelectedModel?.id ?? 'none'}; provider=${effectiveSelectedModel?.providerKey ?? 'none'}`;
+      console.debug(`[CoworkPromptInput] ${message}`);
+      try {
+        window.electron?.log?.fromRenderer?.('debug', 'CoworkPromptInput', message);
+      } catch {
+        // Diagnostics only.
+      }
+      reportPromptControl('submit_blocked', {
+        blockedReason: 'model_unavailable',
+        modelRefreshPending: modelSelectionRefreshPending,
+        submitMethod: effectiveSubmitMethod,
+        ...getPromptTextAnalyticsParams(trimmedValue),
+        ...getPromptCapabilityAnalyticsParams(),
+      });
+      showToast(i18nService.t(
+        modelSelectionRefreshPending
+          ? 'coworkModelRefreshing'
+          : 'coworkModelSettingsRequired',
+      ));
+      return;
+    }
+
+    if (accessPrompt) {
+      reportPromptControl('submit_blocked', {
+        blockedReason: 'model_access_required',
+        accessPrompt,
+        submitMethod: effectiveSubmitMethod,
+        ...getPromptTextAnalyticsParams(trimmedValue),
+        ...getPromptCapabilityAnalyticsParams(),
+      });
+      if (
+        accessPrompt === ModelAccessPromptKind.Login
+        && !isLoggedIn
+        && !hasAccessibleUserModel
+      ) {
+        logPromptModelSelection(
+          'debug',
+          'showing chat login experience prompt because submit requires login and no custom model is configured',
+        );
+        setShowChatLoginExperiencePrompt(true);
+        return;
+      }
+      setModelAccessPrompt(accessPrompt);
+      return;
+    }
+
+    if (goalInputActive && sessionId && onGoalCommand) {
+      const goalCommand = `/goal ${goalInputMode} ${trimmedValue}`;
+      console.debug(`[CoworkGoal] submitting goal command via goal IPC for session ${sessionId}.`);
+      const accepted = await Promise.resolve(onGoalCommand(goalCommand)).then((result) => result !== false).catch((error) => {
+        console.warn(`[CoworkGoal] failed to submit goal command for session ${sessionId}.`, error);
+        return false;
+      });
+      if (!accepted) {
+        reportPromptControl('submit_blocked', {
+          blockedReason: 'goal_command_rejected',
+          submitMethod: effectiveSubmitMethod,
+          ...getPromptTextAnalyticsParams(trimmedValue),
+          ...getPromptCapabilityAnalyticsParams(),
+        });
+        return;
+      }
+      resetGoalInput(false);
+      setValue('');
+      dispatch(setDraftPrompt({ sessionId: draftKey, draft: '' }));
+      setShowAddMenu(false);
+      reportPromptSubmit({
+        ...getPromptContextAnalyticsParams(),
+        submitMethod: effectiveSubmitMethod,
+        promptLength: trimmedValue.length,
+        promptLineCount: trimmedValue.length > 0 ? trimmedValue.split('\n').length : 0,
+        hasPrompt: trimmedValue.length > 0,
+        params: {
+          ...getPromptCapabilityAnalyticsParams(),
+          ...getPromptTextAnalyticsParams(trimmedValue),
+          inputSource: getPromptInputSource(effectiveSubmitMethod, 0),
+          mediaReferenceCount: 0,
+          selectedTextSnippetCount: selectedTextSnippets.length,
+          effectiveCollaborationMode,
+        },
+      });
+      return;
+    }
+
+    // Get selected skill routing metadata, including skills from active kits.
+    // OpenClaw loads SKILL.md files natively; do not inline full skill bodies here.
+    const kitSkillIds = activeKitIds.flatMap(kitId => getInstalledKitSkillIds(installedKits[kitId]));
+    const allSkillIds = [...new Set([...activeSkillIds, ...kitSkillIds])];
+    const activeSkills = allSkillIds
+      .map(id => skills.find(s => s.id === id))
+      .filter((s): s is Skill => s !== undefined);
+    const kitPrompt = buildSelectedKitContextPrompt(activeKitIds, marketplaceKits, installedKits);
+    const skillPrompt = effectivePlanMode
+      ? buildPlanModeSystemPrompt()
+      : [
+        kitPrompt,
+        buildSelectedSkillRoutingPrompt(activeSkills),
+      ].filter(Boolean).join('\n\n') || undefined;
+    if (effectivePlanMode) {
+      logPromptModelSelection(
+        'debug',
+        `submitting prompt in plan mode for draft ${draftKey}; selected skill routing suppressed`
+      );
+    } else if (exitsPlanModeForImplementation) {
+      logPromptModelSelection(
+        'debug',
+        `exiting plan mode for approved implementation in draft ${draftKey}`,
+      );
+    }
+
+    const goalCommandPrompt = goalInputActive ? `/goal ${goalInputMode} ${trimmedValue}` : trimmedValue;
+    const promptPayload = await preparePromptPayload({
+      basePrompt: goalCommandPrompt,
+      attachments,
+      selectedTextSnippets,
+      submitMethod: effectiveSubmitMethod,
+    });
+    if (!promptPayload) {
+      return;
+    }
+
+    const browserAnnotations = normalizeBrowserAnnotationBatches(browserAnnotationBatches);
+    const annotationImages: CoworkImageAttachment[] = [];
+    let transportImageIndex = promptPayload.imageAttachments?.length ?? 0;
+    const preparedBrowserAnnotations: CoworkBrowserAnnotationMessageBatch[] = [];
+    for (const batch of browserAnnotations) {
+      const preparedAnnotations: CoworkBrowserAnnotationMessageBatch['annotations'] = [];
+      for (const annotation of batch.annotations) {
+        if (annotation.screenshot.status !== BrowserAnnotationScreenshotStatus.Ready) {
+          preparedAnnotations.push(annotation);
+          continue;
+        }
+        const asset = await window.electron?.artifact?.readBrowserAnnotationAsset({
+          draftKey,
+          batchId: batch.id,
+          annotationId: annotation.id,
+          assetId: annotation.screenshot.asset.assetId,
+        });
+        if (!asset?.success || !asset.dataUrl) {
+          preparedAnnotations.push({
+            ...annotation,
+            screenshot: {
+              status: BrowserAnnotationScreenshotStatus.Failed,
+              reason: 'capture-failed' as const,
+              failedAt: Date.now(),
+            },
+          });
+          continue;
+        }
+        const separator = asset.dataUrl.indexOf(',');
+        if (separator < 0) {
+          preparedAnnotations.push(annotation);
+          continue;
+        }
+        transportImageIndex += 1;
+        annotationImages.push({
+          name: `${i18nService.t('artifactBrowserAnnotationImageName')}-${transportImageIndex}.png`,
+          mimeType: annotation.screenshot.asset.mimeType,
+          base64Data: asset.dataUrl.slice(separator + 1),
+          sizeBytes: asset.byteSize,
+        });
+        preparedAnnotations.push({
+          ...annotation,
+          screenshot: {
+            ...annotation.screenshot,
+            asset: {
+              ...annotation.screenshot.asset,
+              transportImageIndex,
+            },
+          },
+        });
+      }
+      preparedBrowserAnnotations.push({ ...batch, annotations: preparedAnnotations });
+    }
+
+    const result = await onSubmit(
+      promptPayload.finalPrompt,
+      skillPrompt,
+      [...(promptPayload.imageAttachments ?? []), ...annotationImages],
+      promptPayload.mediaReferences,
+      promptPayload.selectedTextSnippets,
+      preparedBrowserAnnotations,
+      effectiveCollaborationMode,
+    );
+    if (result === false) {
+      reportPromptControl('submit_blocked', {
+        blockedReason: 'submit_rejected',
+        submitMethod: effectiveSubmitMethod,
+        ...getPromptTextAnalyticsParams(trimmedValue),
+        ...getPromptCapabilityAnalyticsParams(),
+      });
+      return;
+    }
+    if (goalInputActive && sessionId) {
+      const optimisticGoal = applyOptimisticGoalCommand(promptPayload.finalPrompt, goal, sessionId);
+      if (optimisticGoal !== undefined) {
+        console.debug(`[CoworkGoal] applying optimistic goal after submit for session ${sessionId}.`);
+        dispatch(updateSessionGoal({ sessionId, goal: optimisticGoal }));
+      }
+    }
+    const promptLineCount = trimmedValue.length > 0 ? trimmedValue.split('\n').length : 0;
+    reportPromptSubmit({
+      ...getPromptContextAnalyticsParams(),
+      submitMethod: effectiveSubmitMethod,
+      promptLength: trimmedValue.length,
+      promptLineCount,
+      hasPrompt: trimmedValue.length > 0,
+      params: {
+        ...getPromptCapabilityAnalyticsParams(),
+        ...getPromptTextAnalyticsParams(trimmedValue),
+        inputSource: getPromptInputSource(effectiveSubmitMethod, promptPayload.mediaReferences?.length ?? 0),
+        mediaReferenceCount: promptPayload.mediaReferences?.length ?? 0,
+        selectedTextSnippetCount: selectedTextSnippets.length,
+        effectiveCollaborationMode,
+      },
+    });
+    if (awaitingPlanConfirmation) {
+      dispatch(setPlanConfirmationHandled({
+        sessionId: draftKey,
+        messageId: awaitingPlanConfirmation.messageId,
+      }));
+      logPromptModelSelection(
+        'debug',
+        exitsPlanModeForImplementation
+          ? `direct input confirmed proposed plan ${awaitingPlanConfirmation.messageId} for draft ${draftKey}`
+          : `direct input adjusted proposed plan ${awaitingPlanConfirmation.messageId} for draft ${draftKey}`,
+      );
+    }
+    if (exitsPlanModeForImplementation) {
+      dispatch(setDraftCollaborationMode({ draftKey, mode: CoworkCollaborationMode.Default }));
+    }
+    setValue('');
+    dispatch(setDraftPrompt({ sessionId: draftKey, draft: '' }));
+    dispatch(clearDraftAttachments(draftKey));
+    dispatch(clearDraftSelectedTextSnippets(draftKey));
+    dispatch(clearDraftBrowserAnnotationBatches(draftKey));
+    setImageVisionHint(false);
+    resetGoalInput(false);
+    draftStartedAnalyticsRef.current = false;
+    inputSourceOverrideRef.current = null;
+}, [value, steerInputActive, steerValue, isVoiceRecording, stopVoiceRecordingAndRecognize, goalInputActive, goalInputMode, resetGoalInput, isStreaming, canSteer, remoteManaged, disabled, isPatchingModel, onSubmit, onGoalCommand, activeSkillIds, skills, activeKitIds, marketplaceKits, installedKits, attachments, browserAnnotationBatches, workingDirectory, dispatch, draftKey, selectedTextSnippets, pendingSteers.length, resolveSubmitModelAccessPrompt, isLoggedIn, hasAccessibleUserModel, isPlanMode, planConfirmation, reportPromptControl, getPromptCapabilityAnalyticsParams, getPromptContextAnalyticsParams, getPromptInputSource, goal, sessionId, preparePromptPayload, modelSupportsImage, queuedMediaSelection, effectiveModelIsAvailable, modelSelectionRefreshPending, effectiveSelectedModel?.id, effectiveSelectedModel?.providerKey, props.contextAgentId, props.sessionId, props.showFolderSelector]);
+  handleSubmitRef.current = handleSubmit;
+
+  const handleSelectSkill = useCallback((skill: Skill) => {
+    console.log('[SkillSync] handleSelectSkill 触发', {
+      skillId: skill.id,
+      skillName: skill.name,
+      agentId: currentAgentId,
+      agentName: agents.find((a) => a.id === currentAgentId)?.name,
+      currentActiveSkillIds: activeSkillIds,
+      willSelect: !activeSkillIds.includes(skill.id),
+    });
+    const willSelect = !activeSkillIds.includes(skill.id);
+    reportPromptControl('skill_toggle', {
+      skillId: skill.id,
+      skillName: skill.name,
+      skillSource: skill.isBuiltIn ? 'built_in' : skill.isOfficial ? 'official' : 'custom',
+      targetEnabled: willSelect,
+      activeSkillCount: activeSkillIds.length + (willSelect ? 1 : -1),
+    });
+    dispatch(toggleActiveSkill(skill.id));
+    // 标准源 = Agent 绑定的技能：修改弹窗勾选时即时写回当前 agent，
+    // 让「我的员工」技能列表与拨号弹窗保持同步，仅对非 main 的数字员工持久化。
+    const bindAgent = agents.find((a) => a.id === currentAgentId);
+    if (bindAgent && bindAgent.id !== 'main') {
+      const nextIds = willSelect
+        ? [...activeSkillIds, skill.id]
+        : activeSkillIds.filter((id) => id !== skill.id);
+      console.log('[SkillSync] 写回 agent', {
+        agentId: bindAgent.id,
+        nextSkillIds: nextIds,
+      });
+      void agentService.updateAgent(bindAgent.id, { skillIds: nextIds });
+    }
+  }, [activeSkillIds, agents, currentAgentId, dispatch, reportPromptControl]);
+
+  const handleManageSkills = useCallback(() => {
+    reportPromptControl('manage_skills_click', {
+      activeSkillCount: activeSkillIds.length,
+    });
+    setShowAddMenu(false);
+    setShowSkillsPopover(false);
+    if (onManageSkills) {
+      onManageSkills();
+    }
+  }, [activeSkillIds.length, onManageSkills, reportPromptControl]);
+
+  const handleSelectKit = useCallback((kitId: string) => {
+    const willSelect = !activeKitIds.includes(kitId);
+    const marketplaceKit = marketplaceKits.find(kit => kit.id === kitId);
+    const installedKit = installedKits[kitId];
+    reportPromptControl('kit_toggle', {
+      kitId,
+      kitName: marketplaceKit ? resolveLocalizedText(marketplaceKit.name) : installedKit?.id ?? kitId,
+      kitSource: marketplaceKit ? 'lobsterai-kits' : 'installed',
+      targetEnabled: willSelect,
+      isInstalled: !!installedKit,
+      skillCount: installedKit?.skills?.skillIds.length ?? marketplaceKit?.skills?.list.length,
+      mcpServerCount: installedKit?.mcpServers.length ?? marketplaceKit?.mcpServers?.length,
+      connectorCount: installedKit?.connectors.length ?? marketplaceKit?.connectors?.length,
+    });
+    dispatch(toggleActiveKit(kitId));
+    if (willSelect) {
+      void reportYdAnalyzer({
+        action: LogReporterAction.ExpertKitSelected,
+        kitId,
+        kitName: marketplaceKit ? resolveLocalizedText(marketplaceKit.name) : undefined,
+        kitSource: marketplaceKit ? 'lobsterai-kits' : 'installed',
+        isInstalled: !!installedKit,
+        skillCount: installedKit?.skills?.skillIds.length ?? marketplaceKit?.skills?.list.length,
+        mcpServerCount: installedKit?.mcpServers.length ?? marketplaceKit?.mcpServers?.length,
+        connectorCount: installedKit?.connectors.length ?? marketplaceKit?.connectors?.length,
+      });
+    }
+  }, [activeKitIds, dispatch, installedKits, marketplaceKits, reportPromptControl]);
+
+  const handleManageKits = useCallback(() => {
+    reportPromptControl('manage_kits_click', {
+      activeKitCount: activeKitIds.length,
+    });
+    if (onManageKits) {
+      onManageKits();
+    }
+  }, [activeKitIds.length, onManageKits, reportPromptControl]);
+
+  const handleSelectAgent = useCallback((agentId: string) => {
+    if (!agentId || agentId === currentAgentId) {
+      setShowAgentMenu(false);
+      return;
+    }
+    const nextAgent = agents.find(agent => agent.id === agentId);
+    reportPromptControl('agent_selected', {
+      targetAgentId: agentId,
+      targetIsMainAgent: agentId === 'main',
+      targetAgentSource: nextAgent?.source,
+      targetAgentSkillCount: nextAgent?.skillIds.length ?? 0,
+      hasAgentModel: Boolean(nextAgent?.model),
+      agentModelId: nextAgent?.model,
+    });
+    // 切换数字员工时清空输入框内容
+    setValue('');
+    dispatch(setDraftPrompt({ sessionId: draftKey, draft: '' }));
+    dispatch(clearDraftAttachments(draftKey));
+    dispatch(clearDraftSelectedTextSnippets(draftKey));
+    setImageVisionHint(false);
+    agentService.switchAgent(agentId);
+    // 切换后 session 会被清空，draftKey 变为 '__home__'，同时清空 home 草稿防止恢复
+    dispatch(setDraftPrompt({ sessionId: '__home__', draft: '' }));
+    dispatch(clearDraftAttachments('__home__'));
+    dispatch(clearDraftSelectedTextSnippets('__home__'));
+    setShowAgentMenu(false);
+  }, [agents, currentAgentId, dispatch, draftKey, reportPromptControl]);
+
+  const handleKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    const isComposing = event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229;
+
+    if (event.key === 'Backspace' && !isComposing) {
+      const textarea = event.currentTarget;
+      const cursorPos = textarea.selectionStart;
+      if (cursorPos === textarea.selectionEnd && cursorPos > 0) {
+        const textBefore = value.slice(0, cursorPos);
+        const mentionMatch = textBefore.match(/@(图片|视频|音频)\d+ ?$/);
+        if (mentionMatch) {
+          event.preventDefault();
+          const tokenStart = cursorPos - mentionMatch[0].length;
+          const newValue = value.slice(0, tokenStart) + value.slice(cursorPos);
+          setValue(newValue);
+          requestAnimationFrame(() => {
+            textarea.setSelectionRange(tokenStart, tokenStart);
+          });
+          return;
+        }
+      }
+    }
+
+    if (event.key !== 'Enter' || isComposing) return;
+
+    // Use synced state (kept up-to-date via config-updated event) so that
+    // changes made in the Settings panel are reflected immediately without
+    // requiring a configService read at event time.
+    const sendKey = currentSendShortcut;
+
+    let isSendCombo = false;
+    switch (sendKey) {
+      case '':
+        isSendCombo = false;
+        break;
+      case 'Enter':
+        isSendCombo = !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey;
+        break;
+      case 'Shift+Enter':
+        isSendCombo = event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey;
+        break;
+      case 'Ctrl+Enter':
+        isSendCombo = isMacPlatform
+          ? event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey
+          : event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey;
+        break;
+      case 'Alt+Enter':
+        isSendCombo = event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
+        break;
+      default:
+        // Unknown config value �?fall back to bare Enter so the user can always send
+        isSendCombo = !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey;
+        break;
+    }
+
+    const goalCommandCanRunWhileStreaming = goalInputActive && !!sessionId && !!onGoalCommand;
+    const followUpCanQueueWhileStreaming = !!sessionId && !remoteManaged;
+    if (isSendCombo && isStreaming && !goalCommandCanRunWhileStreaming && !followUpCanQueueWhileStreaming) {
+      event.preventDefault();
+      window.dispatchEvent(new CustomEvent('app:showToast', {
+        detail: i18nService.t('coworkSessionStillRunning'),
+      }));
+    } else if (isSendCombo && !disabled && !isPatchingModel) {
+      event.preventDefault();
+      handleSubmit('keyboard');
+    } else {
+      // Any non-send Enter combo inserts a newline.
+      // Shift+Enter inserts newline natively; for other combos use execCommand.
+      if (!event.shiftKey) {
+        event.preventDefault();
+        document.execCommand('insertText', false, '\n');
+      }
+    }
+  };
+
+  const handleStopClick = () => {
+    reportPromptControl('stop_streaming', {
+      ...getPromptCapabilityAnalyticsParams(),
+    });
+    if (onStop) {
+      void Promise.resolve(onStop()).catch((error) => {
+        logCoworkSteer('error', 'failed to stop active turn from prompt stop button.', error);
+      });
+    }
+  };
+
+  const handleToggleSteerInput = useCallback(() => {
+    if (!sessionId || disabled || voiceInputLocksEditing) return;
+    const nextActive = !steerInputActive;
+    if (nextActive) {
+      if (goalInputActive) {
+        resetGoalInput(true);
+      }
+      setShowAddMenu(false);
+      setShowSkillsPopover(false);
+      const nextSteerValue = steerDraft || value;
+      setSteerValue(nextSteerValue);
+      if (!steerDraft && value) {
+        dispatch(setSteerDraft({ sessionId, draft: nextSteerValue }));
+        setValue('');
+        dispatch(setDraftPrompt({ sessionId: draftKey, draft: '' }));
+      }
+      dispatch(setDraftCollaborationMode({ draftKey, mode: CoworkCollaborationMode.Default }));
+    }
+    console.debug(
+      `[CoworkSteer] ${nextActive ? 'opened' : 'closed'} steer input for session ${sessionId}.`,
+    );
+    setSteerInputActive(nextActive);
+    requestAnimationFrame(() => textareaRef.current?.focus());
+  }, [
+    disabled,
+    dispatch,
+    draftKey,
+    goalInputActive,
+    resetGoalInput,
+    sessionId,
+    steerDraft,
+    steerInputActive,
+    value,
+    voiceInputLocksEditing,
+  ]);
+
+  const containerClass = isCompact
+    ? 'relative rounded-2xl border border-border bg-surface shadow-subtle'
+    : isLarge
+    ? useHomeContextLayout
+      ? 'relative rounded-2xl'
+      : `relative rounded-2xl border border-border bg-surface ${showReadOnlyContext ? '' : 'shadow-card'}`
+    : 'relative flex items-end gap-2 p-3 rounded-xl border border-border bg-surface';
+
+  const textareaClass = isCompact
+    ? `w-full resize-none bg-transparent px-4 pb-1.5 text-sm leading-[var(--lobster-leading-sm)] text-foreground placeholder:dark:text-foregroundSecondary/60 placeholder:text-secondary/60 focus:outline-none min-h-[${minHeight}px] max-h-[${maxHeight}px] ${hasActiveContext ? 'pt-1.5' : 'pt-2'}`
+    : isLarge
+    ? `w-full resize-none bg-transparent px-4 pb-2 text-foreground placeholder:dark:text-foregroundSecondary/60 placeholder:text-secondary/60 focus:outline-none min-h-[${minHeight}px] max-h-[${maxHeight}px] ${
+      useHomeContextLayout
+        ? `${hasActiveContext ? 'pt-2' : 'pt-3'} text-sm leading-[var(--lobster-leading-prompt)]`
+        : `${hasActiveContext ? 'pt-2' : 'pt-2.5'} text-[length:var(--lobster-text-promptLarge)] leading-[var(--lobster-leading-promptLarge)]`
+    }`
+    : 'flex-1 resize-none bg-transparent text-foreground placeholder:placeholder:text-secondary focus:outline-none text-sm leading-relaxed min-h-[24px] max-h-[200px]';
+
+  const truncatePath = (path: string, maxLength: number = ContextLabelMaxLength.DefaultFolder): string => {
+    if (!path) return i18nService.t('noFolderSelected');
+    const folderName = getCompactFolderName(path) || i18nService.t('noFolderSelected');
+    return truncateDisplayText(folderName, maxLength);
+  };
+
+  const handleFolderSelect = (path: string) => {
+    reportPromptControl('working_directory_selected', {
+      source: showReadOnlyContext ? 'conversation_context' : 'home_context',
+      hasSelectedFolder: path.trim().length > 0,
+    });
+    if (onWorkingDirectoryChange) {
+      onWorkingDirectoryChange(path);
+    }
+  };
+
+  const handleFolderSelectButton = (isOpen: boolean) => {
+    const path = workingDirectory.trim();
+    if (!path) {
+      // 尚未选择工作目录（新会话/未开始对话）：点击打开文件夹选择弹窗
+      setShowFolderMenu(!isOpen);
+      return;
+    }
+    // 已对话过的上下文：点击直接打开当前文件夹
+    setShowFolderMenu(false);
+    reportPromptControl('working_directory_open', {
+      source: 'read_only_context',
+    });
+    void window.electron.shell.openPath(path).then(result => {
+      if (!result?.success) {
+        console.error('[CoworkPromptInput] failed to open folder:', result?.error);
+      }
+    }).catch(error => {
+      console.error('[CoworkPromptInput] failed to open folder:', error);
+    });
+  };
+
+  const addAttachment = useCallback((filePath: string, options?: { isImage?: boolean; isDirectory?: boolean; dataUrl?: string }) => {
+    if (!filePath) return;
+    dispatch(addDraftAttachment({
+      draftKey,
+      attachment: {
+        path: filePath,
+        name: getFileNameFromPath(filePath),
+        isImage: options?.isImage,
+        isDirectory: options?.isDirectory,
+        dataUrl: options?.dataUrl,
+      },
+    }));
+  }, [dispatch, draftKey]);
+
+  const addImageAttachmentFromDataUrl = useCallback((name: string, dataUrl: string) => {
+    // Use the dataUrl as the unique key (no file path for inline images)
+    const pseudoPath = `inline:${name}:${Date.now()}`;
+    dispatch(addDraftAttachment({
+      draftKey,
+      attachment: {
+        path: pseudoPath,
+        name,
+        isImage: true,
+        dataUrl,
+      },
+    }));
+  }, [dispatch, draftKey]);
+
+  const fileToDataUrl = useCallback((file: File): Promise<string> => {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const result = reader.result;
+        if (typeof result !== 'string') {
+          reject(new Error('Failed to read file'));
+          return;
+        }
+        resolve(result);
+      };
+      reader.onerror = () => reject(reader.error ?? new Error('Failed to read file'));
+      reader.readAsDataURL(file);
+    });
+  }, []);
+
+  const fileToBase64 = useCallback((file: File): Promise<string> => {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const result = reader.result;
+        if (typeof result !== 'string') {
+          reject(new Error('Failed to read file'));
+          return;
+        }
+        const commaIndex = result.indexOf(',');
+        resolve(commaIndex >= 0 ? result.slice(commaIndex + 1) : result);
+      };
+      reader.onerror = () => reject(reader.error ?? new Error('Failed to read file'));
+      reader.readAsDataURL(file);
+    });
+  }, []);
+
+  const getNativeFilePath = useCallback((file: File): string | null => {
+    const bridgePath = window.electron.dialog.getPathForFile?.(file);
+    if (typeof bridgePath === 'string' && bridgePath.trim()) {
+      return bridgePath;
+    }
+    const maybePath = (file as File & { path?: string }).path;
+    if (typeof maybePath === 'string' && maybePath.trim()) {
+      return maybePath;
+    }
+    try {
+      const filePath = window.electron.dialog.getPathForFile?.(file);
+      if (typeof filePath === 'string' && filePath.trim()) {
+        return filePath;
+      }
+    } catch (error) {
+      console.warn('[CoworkPromptInput] getPathForFile failed:', error);
+    }
+    return null;
+  }, []);
+
+  const statNativePath = useCallback(async (filePath: string): Promise<{ isFile: boolean; isDirectory: boolean } | null> => {
+    try {
+      const result = await window.electron.dialog.statFile(filePath);
+      if (!result.success) {
+        console.debug('[CoworkPromptInput] stat dropped/pasted path returned unsuccessful result:', {
+          path: filePath,
+          error: result.error,
+        });
+        return null;
+      }
+      return {
+        isFile: result.isFile === true,
+        isDirectory: result.isDirectory === true,
+      };
+    } catch (error) {
+      console.warn('[CoworkPromptInput] failed to stat dropped/pasted path:', error);
+      return null;
+    }
+  }, []);
+
+  const saveInlineFile = useCallback(async (file: File): Promise<string | null> => {
+    try {
+      if (file.size > INLINE_ATTACHMENT_MAX_BYTES) {
+        const limit = `${Math.floor(INLINE_ATTACHMENT_MAX_BYTES / (1024 * 1024))}MB`;
+        showToast(i18nService.t('coworkInlineAttachmentTooLarge').replace('{limit}', limit));
+        return null;
+      }
+      const dataBase64 = await fileToBase64(file);
+      if (!dataBase64) {
+        return null;
+      }
+      const result = await window.electron.dialog.saveInlineFile({
+        dataBase64,
+        fileName: file.name,
+        mimeType: file.type,
+        cwd: workingDirectory,
+      });
+      if (result.success && result.path) {
+        return result.path;
+      }
+      return null;
+    } catch (error) {
+      const errorName = error instanceof DOMException ? error.name : '';
+      if (errorName === 'NotFoundError') {
+        console.debug('[CoworkPromptInput] skipped inline file save because the source was unavailable to FileReader:', {
+          name: file.name,
+          type: file.type,
+          size: file.size,
+        });
+      } else {
+        console.error('Failed to save inline file:', error);
+      }
+      return null;
+    }
+  }, [fileToBase64, workingDirectory]);
+
+  const handleIncomingFiles = useCallback(async (fileList: FileList | File[], source: 'drop' | 'paste' | 'picker' | 'unknown' = 'unknown') => {
+    if (disabled || voiceInputLocksEditing) {
+      reportPromptControl('attachment_add_blocked', {
+        source,
+        blockedReason: disabled ? 'disabled' : 'voice_input_active',
+      });
+      return;
+    }
+    const files = Array.from(fileList ?? []);
+    if (files.length === 0) return;
+
+    let hasImageWithoutVision = false;
+    const incomingAttachments = files.map(file => ({
+      path: file.name,
+      name: file.name,
+      isImage: isImageMimeType(file.type) || isImagePath(file.name),
+      size: file.size,
+    }));
+    for (const file of files) {
+      const nativePath = getNativeFilePath(file);
+      const nativeStat = nativePath ? await statNativePath(nativePath) : null;
+
+      if (nativePath && nativeStat?.isDirectory) {
+        console.debug('[CoworkPromptInput] handleIncomingFiles: directory attachment added', {
+          source,
+          path: nativePath,
+          name: file.name,
+        });
+        addAttachment(nativePath, { isDirectory: true });
+        continue;
+      }
+
+      // Check if this is an image file and model supports images
+      const fileIsImage = nativePath
+        ? isImagePath(nativePath)
+        : isImageMimeType(file.type);
+
+      console.log('[CoworkPromptInput] handleIncomingFiles: processing file', {
+        name: file.name,
+        type: file.type,
+        size: file.size,
+        nativePath,
+        fileIsImage,
+        modelSupportsImage,
+        effectiveModelId: effectiveSelectedModel?.id ?? null,
+        effectiveModelSupportsImage: effectiveSelectedModel?.supportsImage ?? null,
+      });
+
+      if (fileIsImage) {
+        if (modelSupportsImage) {
+          // For images on vision-capable models, read as data URL
+          if (nativePath) {
+            try {
+              const result = await window.electron.dialog.readFileAsDataUrl(nativePath);
+              if (result.success && result.dataUrl) {
+                console.log('[CoworkPromptInput] handleIncomingFiles: native image read OK', { nativePath, dataUrlLength: result.dataUrl.length });
+                addAttachment(nativePath, { isImage: true, dataUrl: result.dataUrl });
+                continue;
+              }
+              console.warn('[CoworkPromptInput] handleIncomingFiles: readFileAsDataUrl returned falsy', { nativePath, success: result.success });
+            } catch (error) {
+              console.error('Failed to read image as data URL:', error);
+            }
+            // Fallback: add as regular file attachment
+            console.warn('[CoworkPromptInput] handleIncomingFiles: native image fallback to path-only (no dataUrl)', { nativePath });
+            addAttachment(nativePath);
+          } else {
+            // No native path (clipboard/drag from browser):
+            // 1. Read as dataUrl for preview + base64 vision
+            // 2. Save to disk so the agent can access the file in later turns
+            let dataUrl: string | null = null;
+            try {
+              dataUrl = await fileToDataUrl(file);
+              console.log('[CoworkPromptInput] handleIncomingFiles: clipboard fileToDataUrl OK', { dataUrlLength: dataUrl?.length ?? 0 });
+            } catch (error) {
+              console.error('[CoworkPromptInput] handleIncomingFiles: clipboard fileToDataUrl FAILED:', error);
+            }
+
+            const stagedPath = await saveInlineFile(file);
+            console.log('[CoworkPromptInput] handleIncomingFiles: clipboard saveInlineFile result', { stagedPath, hasDataUrl: !!dataUrl });
+
+            if (stagedPath) {
+              addAttachment(stagedPath, {
+                isImage: true,
+                dataUrl: dataUrl ?? undefined,
+              });
+            } else if (dataUrl) {
+              console.warn('Clipboard image saved only in memory (disk save failed)');
+              addImageAttachmentFromDataUrl(file.name, dataUrl);
+            } else {
+              console.error('Failed to process clipboard image: both dataUrl and disk save failed');
+            }
+          }
+          continue;
+        }
+        // Model doesn't support image input �?add as file path and show hint
+        console.warn('[CoworkPromptInput] handleIncomingFiles: image skipped vision path because modelSupportsImage=false', {
+          fileName: file.name,
+          effectiveModelId: effectiveSelectedModel?.id ?? null,
+          effectiveModelSupportsImage: effectiveSelectedModel?.supportsImage ?? null,
+        });
+        hasImageWithoutVision = true;
+      }
+
+      // Non-image file or model doesn't support images: use original flow
+      if (nativePath) {
+        addAttachment(nativePath);
+        continue;
+      }
+
+      const stagedPath = await saveInlineFile(file);
+      if (stagedPath) {
+        addAttachment(stagedPath);
+      }
+    }
+    if (hasImageWithoutVision) {
+      setImageVisionHint(true);
+    }
+    reportPromptControl('attachment_add_success', {
+      source,
+      modelSupportsImage,
+      hasImageWithoutVision,
+      ...getAttachmentAnalyticsParams(incomingAttachments),
+    });
+  }, [addAttachment, addImageAttachmentFromDataUrl, disabled, effectiveSelectedModel, fileToDataUrl, getNativeFilePath, modelSupportsImage, reportPromptControl, saveInlineFile, statNativePath, voiceInputLocksEditing]);
+
+  const handleAddFile = useCallback(async () => {
+    if (isAddingFile || disabled || voiceInputLocksEditing) {
+      reportPromptControl('attachment_add_blocked', {
+        source: 'picker',
+        blockedReason: isAddingFile ? 'adding_file' : disabled ? 'disabled' : 'voice_input_active',
+      });
+      return;
+    }
+    reportPromptControl('attach_file_click', {
+      source: 'picker',
+    });
+    setShowAddMenu(false);
+    setIsAddingFile(true);
+    try {
+      const result = await window.electron.dialog.selectFiles({
+        title: i18nService.t('coworkAddFile'),
+      });
+      if (!result.success || result.paths.length === 0) {
+        reportPromptControl('attachment_add_cancelled', {
+          source: 'picker',
+        });
+        return;
+      }
+      let hasImageWithoutVision = false;
+      for (const filePath of result.paths) {
+        if (isImagePath(filePath)) {
+          if (modelSupportsImage) {
+            try {
+              const readResult = await window.electron.dialog.readFileAsDataUrl(filePath);
+              if (readResult.success && readResult.dataUrl) {
+                console.debug('[CoworkPromptInput] handleAddFile: image read OK', {
+                  dataUrlLength: readResult.dataUrl.length,
+                });
+                addAttachment(filePath, { isImage: true, dataUrl: readResult.dataUrl });
+                continue;
+              }
+              console.warn('[CoworkPromptInput] handleAddFile: readFileAsDataUrl returned falsy');
+            } catch (error) {
+              console.error('Failed to read image as data URL:', error);
+            }
+          } else {
+            console.warn('[CoworkPromptInput] handleAddFile: image skipped vision path because modelSupportsImage=false', {
+              effectiveModelId: effectiveSelectedModel?.id ?? null,
+            });
+            hasImageWithoutVision = true;
+          }
+        }
+        addAttachment(filePath);
+      }
+      if (hasImageWithoutVision) {
+        setImageVisionHint(true);
+
+      }
+      reportPromptControl('attachment_add_success', {
+        source: 'picker',
+        selectedFileCount: result.paths.length,
+        modelSupportsImage,
+        hasImageWithoutVision,
+        ...getAttachmentAnalyticsParams(result.paths.map(filePath => ({
+          path: filePath,
+          name: getFileNameFromPath(filePath),
+          isImage: isImagePath(filePath),
+        }))),
+      });
+    } catch (error) {
+      console.error('Failed to select file:', error);
+      reportPromptControl('attachment_add_failed', {
+        source: 'picker',
+        errorCode: 'select_files_failed',
+      });
+    } finally {
+      setIsAddingFile(false);
+    }
+  }, [addAttachment, effectiveSelectedModel, isAddingFile, disabled, modelSupportsImage, reportPromptControl, voiceInputLocksEditing]);
+
+  const handleOpenAddMenu = useCallback(() => {
+    if (addMenuCloseTimerRef.current) {
+      clearTimeout(addMenuCloseTimerRef.current);
+      addMenuCloseTimerRef.current = null;
+    }
+    reportPromptControl('add_menu_open', {
+      activeSkillCount: activeSkillIds.length,
+      activeKitCount: activeKitIds.length,
+    });
+    setShowSkillsPopover(false);
+    setShowAddMenu(true);
+  }, [activeKitIds.length, activeSkillIds.length, reportPromptControl]);
+
+  const handleOpenSkillsPopover = useCallback(() => {
+    if (skillSubmenuCloseTimerRef.current) {
+      clearTimeout(skillSubmenuCloseTimerRef.current);
+      skillSubmenuCloseTimerRef.current = null;
+    }
+    reportPromptControl('skill_menu_open', {
+      activeSkillCount: activeSkillIds.length,
+    });
+    // 技能是加号菜单内的子菜单：保持主菜单开启，右侧展开技能列表
+    setShowAddMenu(true);
+    setShowSkillsPopover(true);
+  }, [activeSkillIds.length, reportPromptControl]);
+
+  const handleCloseSkillsPopover = useCallback(() => {
+    if (skillSubmenuCloseTimerRef.current) {
+      clearTimeout(skillSubmenuCloseTimerRef.current);
+      skillSubmenuCloseTimerRef.current = null;
+    }
+    setShowSkillsPopover(false);
+  }, []);
+
+  // 独立"技能"按钮（技能未收进"＋"菜单时）：只开关技能弹层，不拉起"＋"菜单
+  const handleTogglePoolSkills = useCallback(() => {
+    if (skillSubmenuCloseTimerRef.current) {
+      clearTimeout(skillSubmenuCloseTimerRef.current);
+      skillSubmenuCloseTimerRef.current = null;
+    }
+    reportPromptControl('skill_menu_open', {
+      activeSkillCount: activeSkillIds.length,
+    });
+    setShowSkillsPopover(prev => !prev);
+  }, [activeSkillIds.length, reportPromptControl]);
+
+  const cancelCloseSkillsPopover = useCallback(() => {
+    if (skillSubmenuCloseTimerRef.current) {
+      clearTimeout(skillSubmenuCloseTimerRef.current);
+      skillSubmenuCloseTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleCloseSkillsPopover = useCallback(() => {
+    if (skillSubmenuCloseTimerRef.current) {
+      clearTimeout(skillSubmenuCloseTimerRef.current);
+    }
+    skillSubmenuCloseTimerRef.current = setTimeout(() => {
+      // 与"＋"菜单相同：定时器触发时指针仍停在"技能"菜单项或"＋"菜单上就不关，
+      // 避免子菜单/mb-2 空隙处的"关了又开"闪烁。
+      const buttonEl = skillMenuItemRef.current;
+      const menuEl = addMenuRef.current;
+      if (buttonEl?.matches(':hover') || menuEl?.matches(':hover')) {
+        skillSubmenuCloseTimerRef.current = null;
+        return;
+      }
+      const activeElement = document.activeElement;
+      if (activeElement && addMenuRef.current?.contains(activeElement)) {
+        skillSubmenuCloseTimerRef.current = null;
+        return;
+      }
+      setShowSkillsPopover(false);
+      skillSubmenuCloseTimerRef.current = null;
+    }, 120);
+  }, []);
+
+  // "＋"按钮点击开关：恢复被纯 hover 触发替代掉的点击入口（点击已打开时收起）
+  const handleToggleAddMenu = useCallback(() => {
+    if (showAddMenuRef.current) {
+      if (addMenuCloseTimerRef.current) {
+        clearTimeout(addMenuCloseTimerRef.current);
+        addMenuCloseTimerRef.current = null;
+      }
+      setShowSkillsPopover(false);
+      setShowAddMenu(false);
+      return;
+    }
+    handleOpenAddMenu();
+  }, [handleOpenAddMenu]);
+
+  // "＋"菜单 hover 触发后的延迟关闭：移出按钮/菜单后 150ms 关闭（含其中的技能子菜单），
+  // 期间移回按钮或菜单（cancelCloseAddMenu）可取消。
+  const scheduleCloseAddMenu = useCallback(() => {
+    if (addMenuCloseTimerRef.current) {
+      clearTimeout(addMenuCloseTimerRef.current);
+    }
+    addMenuCloseTimerRef.current = setTimeout(() => {
+      addMenuCloseTimerRef.current = null;
+      // 定时器触发时指针若仍停在"＋"按钮或菜单上（点击/空隙/子菜单顶开命中区等
+      // 竞态产生的一次性 mouseleave），直接取消关闭——否则"关了又被 hover 重开"、
+      // 两个 hover 源互相打架，指针不动就一直闪。
+      const buttonEl = addMenuButtonRef.current;
+      const menuEl = addMenuRef.current;
+      const buttonHover = !!buttonEl?.matches(':hover');
+      const menuHover = !!menuEl?.matches(':hover');
+      if (buttonHover || menuHover) {
+        return;
+      }
+      // 焦点仍停在"＋"菜单内的输入框/按钮上（如技能搜索框正在输入）时不关：
+      // 输入过滤列表 → DOM 在指针下增删 → React 重构成 mouseleave 会白白调度关闭。
+      const activeElement = document.activeElement;
+      if (activeElement && addMenuRef.current?.contains(activeElement)) {
+        return;
+      }
+      if (showAddMenuRef.current) {
+        reportPromptControl('add_menu_close', {
+          activeSkillCount: activeSkillIds.length,
+          activeKitCount: activeKitIds.length,
+        });
+      }
+      setShowAddMenu(false);
+      setShowSkillsPopover(false);
+    }, 150);
+  }, [activeKitIds.length, activeSkillIds.length, reportPromptControl]);
+
+  const cancelCloseAddMenu = useCallback(() => {
+    if (addMenuCloseTimerRef.current) {
+      clearTimeout(addMenuCloseTimerRef.current);
+      addMenuCloseTimerRef.current = null;
+    }
+  }, []);
+
+  // 技能子菜单弹层 hover：弹层定位在主菜单右侧，DOM 仍是主菜单子节点，
+  // 指针一移进去主菜单的 mouseleave 就触发 scheduleCloseAddMenu（150ms）。
+  // 所以进入弹层必须同时取消"＋"菜单与技能两个关闭定时器，否则输入框还没点
+  // 到整个菜单就关了；移出弹层再同时重排。
+  const handleSkillSubmenuEnter = useCallback(() => {
+    cancelCloseSkillsPopover();
+    cancelCloseAddMenu();
+  }, [cancelCloseSkillsPopover, cancelCloseAddMenu]);
+
+  const handleSkillSubmenuLeave = useCallback(() => {
+    scheduleCloseSkillsPopover();
+    scheduleCloseAddMenu();
+  }, [scheduleCloseSkillsPopover, scheduleCloseAddMenu]);
+
+  const handleTogglePlanMode = useCallback(() => {
+    const nextMode = isPlanMode ? CoworkCollaborationMode.Default : CoworkCollaborationMode.Plan;
+    handleCloseSkillsPopover();
+    setShowAddMenu(false);
+    logPromptModelSelection('debug', `plan mode ${nextMode === CoworkCollaborationMode.Plan ? 'enabled' : 'disabled'} for draft ${draftKey}`);
+    reportPromptControl(nextMode === CoworkCollaborationMode.Plan ? 'plan_mode_enabled' : 'plan_mode_disabled', {
+      entry: LogReporterEntry.PromptToolsMenu,
+    });
+    if (nextMode === CoworkCollaborationMode.Plan && goalInputActive) {
+      logPromptModelSelection('debug', `goal input mode disabled because plan mode was enabled for draft ${draftKey}`);
+      resetGoalInput(true);
+    }
+    dispatch(setDraftCollaborationMode({
+      draftKey,
+      mode: nextMode,
+    }));
+    if (nextMode === CoworkCollaborationMode.Default && planConfirmation?.state === PlanConfirmationState.Awaiting) {
+      dispatch(setPlanConfirmationHandled({
+        sessionId: draftKey,
+        messageId: planConfirmation.messageId,
+      }));
+    }
+    if (nextMode === CoworkCollaborationMode.Plan) {
+      void reportYdAnalyzer({
+        action: LogReporterAction.PlanModeEnabled,
+        entry: LogReporterEntry.PromptToolsMenu,
+      });
+    }
+  }, [dispatch, draftKey, goalInputActive, handleCloseSkillsPopover, isPlanMode, planConfirmation?.messageId, planConfirmation?.state, reportPromptControl, resetGoalInput]);
+
+  const handleEnableGoalInput = useCallback((mode: GoalInputMode = 'start', initialValue?: string) => {
+    if (disabled || voiceInputLocksEditing || !onGoalCommand) return;
+    handleCloseSkillsPopover();
+    setShowAddMenu(false);
+    goalInputReturnDraftRef.current = value;
+    goalInputBaselineRef.current = mode === 'set' && initialValue !== undefined
+      ? initialValue.trim()
+      : null;
+    if (isPlanMode) {
+      logPromptModelSelection('debug', `plan mode disabled because goal input mode was enabled for draft ${draftKey}`);
+      dispatch(setDraftCollaborationMode({
+        draftKey,
+        mode: CoworkCollaborationMode.Default,
+      }));
+      if (planConfirmation?.state === PlanConfirmationState.Awaiting) {
+        dispatch(setPlanConfirmationHandled({
+          sessionId: draftKey,
+          messageId: planConfirmation.messageId,
+        }));
+      }
+      reportPromptControl('plan_mode_disabled', {
+        entry: 'goal_mode',
+      });
+    }
+    setGoalInputMode(mode);
+    setGoalInputActive(true);
+    if (initialValue !== undefined) {
+      setValue(initialValue);
+      dispatch(setDraftPrompt({ sessionId: draftKey, draft: initialValue }));
+    }
+    reportPromptControl('goal_mode_open', {
+      entry: LogReporterEntry.PromptToolsMenu,
+      hasGoal: !!goal,
+      mode,
+    });
+    requestAnimationFrame(() => textareaRef.current?.focus());
+  }, [
+    disabled,
+    dispatch,
+    draftKey,
+    goal,
+    handleCloseSkillsPopover,
+    isPlanMode,
+    onGoalCommand,
+    planConfirmation?.messageId,
+    planConfirmation?.state,
+    reportPromptControl,
+    value,
+    voiceInputLocksEditing,
+  ]);
+
+  const handleOpenGoalEditModal = useCallback((initialValue: string) => {
+    if (disabled || voiceInputLocksEditing || !onGoalCommand) return;
+    handleCloseSkillsPopover();
+    setShowAddMenu(false);
+    setGoalEditDraft(initialValue);
+    setGoalEditModalOpen(true);
+    console.debug('[CoworkGoal] opening goal edit modal.');
+    requestAnimationFrame(() => {
+      goalEditTextareaRef.current?.focus();
+      goalEditTextareaRef.current?.select();
+    });
+  }, [disabled, handleCloseSkillsPopover, onGoalCommand, voiceInputLocksEditing]);
+
+  const handleCloseGoalEditModal = useCallback(() => {
+    if (goalEditSaving) return;
+    setGoalEditModalOpen(false);
+    setGoalEditDraft('');
+    console.debug('[CoworkGoal] closing goal edit modal.');
+  }, [goalEditSaving]);
+
+  const handleSubmitGoalEditModal = useCallback(async () => {
+    if (!goal || !sessionId || !onGoalCommand || goalEditSaving) return;
+    const trimmedValue = goalEditDraft.trim();
+    if (!trimmedValue) return;
+    if (trimmedValue === goal.objective.trim()) {
+      handleCloseGoalEditModal();
+      return;
+    }
+    setGoalEditSaving(true);
+    console.debug(`[CoworkGoal] submitting goal edit modal for session ${sessionId}.`);
+    try {
+      const accepted = await Promise.resolve(onGoalCommand(`/goal set ${trimmedValue}`))
+        .then((result) => result !== false);
+      if (!accepted) {
+        console.warn(`[CoworkGoal] goal edit modal command was rejected for session ${sessionId}.`);
+        return;
+      }
+      setGoalEditModalOpen(false);
+      setGoalEditDraft('');
+    } catch (error) {
+      console.warn(`[CoworkGoal] failed to submit goal edit modal for session ${sessionId}.`, error);
+    } finally {
+      setGoalEditSaving(false);
+    }
+  }, [goal, goalEditDraft, goalEditSaving, handleCloseGoalEditModal, onGoalCommand, sessionId]);
+
+  const handleGoalCommandClick = useCallback((command: string) => {
+    if (disabled || voiceInputLocksEditing || !onGoalCommand) return;
+    const goalAction = command.split(/\s+/, 2)[1] ?? 'unknown';
+    console.debug(`[CoworkGoal] prompt goal status action=${goalAction}`);
+    reportPromptControl('goal_status_action', {
+      action: goalAction,
+      hasGoal: !!goal,
+    });
+    void Promise.resolve(onGoalCommand(command)).then((result) => {
+      if (result === false) return;
+      if (!sessionId) return;
+      const optimisticGoal = applyOptimisticGoalCommand(command, goal, sessionId);
+      if (optimisticGoal !== undefined) {
+        console.debug(`[CoworkGoal] applying optimistic goal action=${goalAction} for session ${sessionId}.`);
+        dispatch(updateSessionGoal({ sessionId, goal: optimisticGoal }));
+      }
+    }).catch((error) => {
+      console.warn(`[CoworkGoal] prompt goal status action=${goalAction} failed.`, error);
+    });
+  }, [disabled, dispatch, goal, onGoalCommand, reportPromptControl, sessionId, voiceInputLocksEditing]);
+
+  const handleDisablePlanMode = useCallback((event?: React.MouseEvent) => {
+    event?.stopPropagation();
+    if (!isPlanMode) return;
+    logPromptModelSelection('debug', `plan mode disabled from active badge for draft ${draftKey}`);
+    reportPromptControl('plan_mode_disabled', {
+      entry: 'active_context_badge',
+    });
+    dispatch(setDraftCollaborationMode({
+      draftKey,
+      mode: CoworkCollaborationMode.Default,
+    }));
+    if (planConfirmation?.state === PlanConfirmationState.Awaiting) {
+      dispatch(setPlanConfirmationHandled({
+        sessionId: draftKey,
+        messageId: planConfirmation.messageId,
+      }));
+    }
+  }, [dispatch, draftKey, isPlanMode, planConfirmation?.messageId, planConfirmation?.state, reportPromptControl]);
+
+  const handleRemoveAttachment = useCallback((path: string) => {
+    const attachment = attachments.find(item => item.path === path);
+    reportPromptControl('attachment_remove', {
+      ...getAttachmentAnalyticsParams(attachment ? [attachment] : []),
+    });
+    dispatch(setDraftAttachments({
+      draftKey,
+      attachments: attachments.filter((attachment) => attachment.path !== path),
+    }));
+  }, [attachments, dispatch, draftKey, reportPromptControl]);
+
+  const hasFileTransfer = (dataTransfer: DataTransfer | null): boolean => {
+    if (!dataTransfer) return false;
+    if (dataTransfer.files.length > 0) return true;
+    return Array.from(dataTransfer.types).includes('Files');
+  };
+
+  const handleDragEnter = (event: React.DragEvent<HTMLDivElement>) => {
+    if (!hasFileTransfer(event.dataTransfer)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    dragDepthRef.current += 1;
+    if (!disabled && !voiceInputLocksEditing) {
+      setIsDraggingFiles(true);
+    }
+  };
+
+  const handleDragOver = (event: React.DragEvent<HTMLDivElement>) => {
+    if (!hasFileTransfer(event.dataTransfer)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    event.dataTransfer.dropEffect = disabled || voiceInputLocksEditing ? 'none' : 'copy';
+  };
+
+  const handleDragLeave = (event: React.DragEvent<HTMLDivElement>) => {
+    if (!hasFileTransfer(event.dataTransfer)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsDraggingFiles(false);
+    }
+  };
+
+  const handleDrop = (event: React.DragEvent<HTMLDivElement>) => {
+    if (!hasFileTransfer(event.dataTransfer)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    dragDepthRef.current = 0;
+    setIsDraggingFiles(false);
+    if (disabled || voiceInputLocksEditing) return;
+    void handleIncomingFiles(event.dataTransfer.files, 'drop');
+  };
+
+  const handlePaste = useCallback((event: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    if (disabled || voiceInputLocksEditing) return;
+    const files = getClipboardAttachmentFiles(event.clipboardData);
+    if (files.length === 0) return;
+    event.preventDefault();
+    void handleIncomingFiles(files, 'paste');
+  }, [disabled, handleIncomingFiles, voiceInputLocksEditing]);
+
+  const canSubmit = !disabled
+    && !isVoiceRecognizing
+    && !isPatchingModel
+    && !agentModelIsInvalid
+    && (effectiveModelIsAvailable || resolveSubmitModelAccessPrompt() === ModelAccessPromptKind.Login)
+    && (!!activeTextareaValue.trim() || (!steerInputActive && (hasAttachments || browserAnnotationBatches.length > 0)));
+  const showNewUserWelcomeLockOverlay = showNewUserWelcomeLoginOverlay && !isLoggedIn;
+  const enhancedContainerClass = isDraggingFiles
+    ? `${containerClass} ring-2 ring-primary/50 border-primary/60`
+    : containerClass;
+
+  const [currentSendShortcut, setCurrentSendShortcut] = useState(
+    () => configService.getConfig().shortcuts?.sendMessage ?? 'Enter'
+  );
+  const sendButtonTitle = `${i18nService.t('sendMessage')} (${getSendShortcutLabel(currentSendShortcut)})`;
+  const stopButtonLabel = i18nService.t('stop');
+  const goalCommandCanRunWhileStreaming = goalInputActive && !!sessionId && !!onGoalCommand;
+  const followUpCanQueueWhileStreaming = !!sessionId && !remoteManaged;
+  const streamingSubmitCanRun = goalCommandCanRunWhileStreaming || followUpCanQueueWhileStreaming;
+  const currentAgentForDisplay: AgentSelectorOption = currentAgent ?? {
+    id: currentAgentId,
+    name: currentAgentId,
+    icon: '',
+    enabled: true,
+  };
+  const enabledAgentOptions = agents.filter((agent) => agent.enabled || agent.id === currentAgentId);
+  const agentOptions = enabledAgentOptions.some((agent) => agent.id === currentAgentForDisplay.id)
+    ? enabledAgentOptions
+    : [currentAgentForDisplay, ...enabledAgentOptions];
+  const currentAgentName = getAgentDisplayName(currentAgentForDisplay);
+  const homeContextAgentName = truncateDisplayText(currentAgentName, ContextLabelMaxLength.Agent);
+  const readOnlyContextAgentId = contextAgentId?.trim() || currentAgentId;
+  const readOnlyContextAgent = agents.find((agent) => agent.id === readOnlyContextAgentId);
+  const readOnlyContextAgentForDisplay: AgentSelectorOption = readOnlyContextAgent ?? {
+    id: readOnlyContextAgentId,
+    name: readOnlyContextAgentId,
+    icon: '',
+    enabled: true,
+  };
+  const readOnlyContextAgentName = getAgentDisplayName(readOnlyContextAgentForDisplay);
+  const readOnlyContextAgentLabel = truncateDisplayText(readOnlyContextAgentName, ContextLabelMaxLength.Agent);
+  const useLargeToolbarCompactLayout = isLargeToolbarCompact && !useHomeContextLayout;
+  const largeToolbarGapClass = useLargeToolbarCompactLayout ? 'gap-1.5' : '';
+  const largeToolbarControlGapClass = useLargeToolbarCompactLayout ? 'gap-1' : 'gap-2';
+  const largeModelTriggerMaxWidth = (modelTriggerIsTight && showFolderSelector) ? tightModelMaxWidth : undefined;
+
+  // Sync when config is updated elsewhere (e.g. Settings panel)
+  useEffect(() => {
+    const syncFromConfig = () => {
+      const latest = configService.getConfig().shortcuts?.sendMessage ?? 'Enter';
+      setCurrentSendShortcut(latest);
+    };
+    window.addEventListener(ConfigServiceEvent.Updated, syncFromConfig);
+    return () => window.removeEventListener(ConfigServiceEvent.Updated, syncFromConfig);
+  }, []);
+
+  const largeModelSelector = showModelSelector ? (
+    <div ref={modelSelectorGroupRef} className="flex min-w-0 flex-col items-start gap-1">
+      <ModelSelector
+        compact={useHomeContextLayout}
+        collapsed={false}
+        dropdownDirection="up"
+        alignDropdownToTriggerEnd={useHomeContextLayout}
+        portal={showReadOnlyContext}
+triggerMaxWidth={largeModelTriggerMaxWidth}
+        disabled={isPatchingModel || isPersistingAgentModel || modelSelectionRefreshPending}
+        value={agentModelIsInvalid && currentSession?.modelOverride
+          ? { id: '__invalid__', name: currentSession.modelOverride.split('/').pop() || currentSession.modelOverride } as Model
+          : effectiveSelectedModel}
+        onChange={async (nextModel, meta: ModelSelectorChangeMeta) => {
+          if (isPatchingModel || isPersistingAgentModel) return;
+          if (!nextModel) return;
+          const selectedModel = meta.group === ModelSelectorGroup.Server
+            ? availableModels.find(model => (
+              model.isServerModel
+              && model.id === nextModel.id
+              && model.accessible !== false
+            )) ?? nextModel
+            : nextModel;
+          const modelRef = toOpenClawModelRef(selectedModel);
+          if (sessionId) {
+            const requestId = modelPatchRequestIdRef.current + 1;
+            modelPatchRequestIdRef.current = requestId;
+            const previousModelOverride = currentSession?.id === sessionId
+              ? currentSession.modelOverride
+              : '';
+
+            setIsPatchingModel(true);
+            logPromptModelSelection(
+              'debug',
+              `switching session ${sessionId} to ${modelRef}; selector group is ${meta.group}; server model is ${selectedModel.isServerModel === true}`,
+            );
+            dispatch(updateCurrentSessionModelOverride({ sessionId, modelOverride: modelRef }));
+
+            try {
+              const patchedSession = await coworkService.patchSession(sessionId, { model: modelRef });
+              if (requestId !== modelPatchRequestIdRef.current) return;
+
+              if (!patchedSession) {
+                dispatch(updateCurrentSessionModelOverride({
+                  sessionId,
+                  modelOverride: previousModelOverride,
+                }));
+                logPromptModelSelection('warn', `model switch for session ${sessionId} returned no session`);
+                window.dispatchEvent(new CustomEvent('app:showToast', {
+                  detail: i18nService.t('coworkModelSwitchFailed'),
+                }));
+                return;
+              }
+
+              logPromptModelSelection('debug', `switched session ${sessionId} to ${patchedSession.modelOverride || modelRef}`);
+              reportModelSelected(selectedModel, meta.group, 'session', currentAgentId, sessionId);
+              if (currentAgent && agentModelIsInvalid) {
+                void agentService.updateAgent(currentAgent.id, { model: modelRef });
+              }
+              void coworkService.refreshContextUsage(sessionId, { notifyCompaction: false });
+            } catch (error) {
+              if (requestId === modelPatchRequestIdRef.current) {
+                dispatch(updateCurrentSessionModelOverride({
+                  sessionId,
+                  modelOverride: previousModelOverride,
+                }));
+                console.warn(`[CoworkPromptInput] model switch for session ${sessionId} failed:`, error);
+                window.electron?.log?.fromRenderer?.('warn', 'CoworkPromptInput', `model switch for session ${sessionId} failed`);
+                window.dispatchEvent(new CustomEvent('app:showToast', {
+                  detail: i18nService.t('coworkModelSwitchFailed'),
+                }));
+              }
+            } finally {
+              if (requestId === modelPatchRequestIdRef.current) {
+                setIsPatchingModel(false);
+              }
+            }
+            return;
+          }
+          logPromptModelSelection(
+            'debug',
+            `persisting agent ${currentAgentId} model ${modelRef}; selector group is ${meta.group}; server model is ${selectedModel.isServerModel === true}`,
+          );
+          await persistAgentModelSelection(selectedModel);
+          reportModelSelected(selectedModel, meta.group, 'agent', currentAgentId);
+        }}
+      />
+      {agentModelIsInvalid && (
+        <span className="max-w-60 text-[11px] leading-4 text-red-500">
+          {i18nService.t('agentModelInvalidHint')}
+        </span>
+      )}
+    </div>
+  ) : null;
+
+  const addMenuAction = !remoteManaged ? (
+    <div className="relative" ref={addMenuRootRef}>
+      <button
+        ref={addMenuButtonRef}
+        type="button"
+        onClick={handleToggleAddMenu}
+        onMouseEnter={handleOpenAddMenu}
+        onMouseLeave={scheduleCloseAddMenu}
+        className="prompt-toolbar-btn"
+        title={i18nService.t('add')}
+        aria-label={i18nService.t('add')}
+        aria-haspopup="menu"
+        aria-expanded={showAddMenu}
+      >
+        <i className="iconfont icon-NC_icon_tianjia" style={{ fontSize: 16, color: 'inherit', lineHeight: 1 }} />
+      </button>
+
+      {showAddMenu && (
+        <div
+          ref={addMenuRef}
+          className="absolute bottom-full left-0 z-50 mb-2 w-48 rounded-xl border-x border-b border-border bg-surface p-2 px-4 shadow-popover"
+          role="menu"
+          onMouseEnter={() => {
+            cancelCloseSkillsPopover();
+            cancelCloseAddMenu();
+          }}
+          onMouseLeave={() => {
+            scheduleCloseSkillsPopover();
+            scheduleCloseAddMenu();
+          }}
+        >
+          {!poolUploadVisible && (
+            <button
+              type="button"
+              onClick={() => {
+                handleCloseSkillsPopover();
+                handleAddFile();
+              }}
+              onMouseEnter={handleCloseSkillsPopover}
+              onFocus={handleCloseSkillsPopover}
+              disabled={disabled || isAddingFile || voiceInputLocksEditing}
+              className="flex w-full items-center gap-2.5 h-[40px] py-2.5 px-2 text-left text-sm text-foreground transition-colors rounded-lg hover:bg-[#F0F1F4] dark:hover:bg-[#242830] disabled:cursor-not-allowed disabled:opacity-50"
+              role="menuitem"
+            >
+              <PaperClipIcon className="h-5 w-5 shrink-0 text-secondary" />
+              <span className="min-w-0 truncate">{i18nService.t('coworkAddFile')}</span>
+            </button>
+          )}
+          {!poolUploadVisible && (
+            <div className="border-t border-[#F0F1F4] dark:border-[#242830] my-1 mx-2" />
+          )}
+          {!poolSkillsVisible && (
+            <button
+              ref={skillMenuItemRef}
+              type="button"
+              onMouseEnter={handleOpenSkillsPopover}
+              onMouseLeave={scheduleCloseSkillsPopover}
+              className={`flex w-full items-center gap-2.5 h-[40px] py-2.5 px-2 text-left text-sm text-foreground transition-colors rounded-lg ${
+                showSkillsPopover ? 'bg-[#F0F1F4] dark:bg-[#242830]' : 'hover:bg-[#F0F1F4] dark:hover:bg-[#242830]'
+              }`}
+              role="menuitem"
+              aria-haspopup="menu"
+              aria-expanded={showSkillsPopover}
+            >
+              <i
+                className="iconfont icon-ico_jineng shrink-0 text-secondary inline-flex h-5 w-5 items-center justify-center"
+                style={{ fontSize: 16, lineHeight: 1 }}
+              />
+              <span className="min-w-0 flex-1 truncate">{i18nService.t('useSkill')}</span>
+              <ChevronRightIcon className="h-4 w-4 shrink-0 text-secondary" />
+            </button>
+          )}
+          {!poolKitsVisible && (
+            <div onMouseEnter={handleCloseSkillsPopover} onFocus={handleCloseSkillsPopover}>
+              <KitsMenuEntry onSelectKit={handleSelectKit} onManageKits={handleManageKits} />
+            </div>
+          )}
+          {!poolMediaVisible && (
+            <div
+              className="w-full"
+              onMouseEnter={handleCloseSkillsPopover}
+              onFocus={handleCloseSkillsPopover}
+            >
+              <MediaModelPicker draftKey={draftKey} disabled={disabled || voiceInputLocksEditing} menuEntry />
+            </div>
+          )}
+          {!poolMediaVisible && (
+            <div className="border-t border-[#F0F1F4] dark:border-[#242830] my-1 mx-2" />
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              if (goal?.objective) {
+                handleOpenGoalEditModal(goal.objective);
+              } else {
+                handleEnableGoalInput('start');
+              }
+            }}
+            disabled={disabled || voiceInputLocksEditing || !onGoalCommand}
+            className={`flex w-full items-center gap-2.5 h-[40px] py-2.5 px-2 text-left text-sm transition-colors rounded-lg disabled:cursor-not-allowed disabled:opacity-50 ${
+                goalInputActive ? 'bg-[#F0F1F4] dark:bg-[#242830] text-foreground' : 'text-foreground hover:bg-[#F0F1F4] dark:hover:bg-[#242830]'
+              }`}
+            onMouseEnter={handleCloseSkillsPopover}
+            onFocus={handleCloseSkillsPopover}
+            role="menuitem"
+          >
+            <GoalIcon className="h-5 w-5 shrink-0 text-secondary" />
+            <span className="shrink-0 text-foreground">{i18nService.t('coworkGoal')}</span>
+            {goal?.objective && (
+              <span className="min-w-0 flex-1 truncate text-secondary">
+                {goal.objective}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={handleTogglePlanMode}
+            disabled={disabled || isStreaming || voiceInputLocksEditing}
+            onMouseEnter={handleCloseSkillsPopover}
+            onFocus={handleCloseSkillsPopover}
+            className="flex w-full items-center gap-2.5 h-[40px] py-2.5 px-2 text-left text-sm text-foreground transition-colors rounded-lg hover:bg-[#F0F1F4] dark:hover:bg-[#242830] disabled:cursor-not-allowed disabled:opacity-50"
+            role="menuitemcheckbox"
+            aria-checked={isPlanMode}
+          >
+            <PlanModeIcon className="h-5 w-5 shrink-0 text-secondary" />
+            <span className="min-w-0 flex-1 truncate">{i18nService.t('coworkPlanMode')}</span>
+          </button>
+
+          {showSkillsPopover && !poolSkillsVisible && (
+            <SkillsPopover
+              isOpen={showSkillsPopover}
+              onClose={() => setShowSkillsPopover(false)}
+              onSelectSkill={handleSelectSkill}
+              onManageSkills={handleManageSkills}
+              anchorRef={skillMenuItemRef as React.RefObject<HTMLElement>}
+              asSubmenu
+              onMouseEnter={handleSkillSubmenuEnter}
+              onMouseLeave={handleSkillSubmenuLeave}
+              autoFocusSearch={false}
+            />
+          )}
+        </div>
+      )}
+    </div>
+  ) : null;
+
+  const kitsButton = (
+    <KitsButton
+      onSelectKit={handleSelectKit}
+      onManageKits={handleManageKits}
+      onOpenChange={(open) => {
+        reportPromptControl(open ? 'kit_menu_open' : 'kit_menu_close', {
+          activeKitCount: activeKitIds.length,
+        });
+      }}
+    />
+  );
+
+  const largeInputActions = !remoteManaged ? (
+    <div className="flex min-w-0 items-center gap-0.5">
+      {addMenuAction}
+      <Tooltip content={i18nService.t('coworkAddFile')} position={TooltipPosition.Top} delay={250} contentClassName="bg-[#1d222e]/85 text-[#eef0f4] border-white/10 backdrop-blur-none">
+        <button
+          ref={poolUploadRef}
+          type="button"
+          onClick={() => {
+            handleCloseSkillsPopover();
+            handleAddFile();
+          }}
+          disabled={disabled || isAddingFile || voiceInputLocksEditing}
+          className={`prompt-toolbar-btn ${
+            poolUploadVisible ? '' : 'hidden'
+          }`}
+          aria-label={i18nService.t('coworkAddFile')}
+        >
+          <PaperClipIcon className="h-5 w-5" />
+        </button>
+      </Tooltip>
+      <div
+        ref={poolSkillsRef}
+        className={`relative shrink-0 ${poolSkillsVisible ? '' : 'hidden'}`}
+      >
+        <Tooltip content={i18nService.t('useSkill')} position={TooltipPosition.Top} delay={250} disabled={showSkillsPopover} contentClassName="bg-[#1d222e]/85 text-[#eef0f4] border-white/10 backdrop-blur-none">
+          <button
+            ref={poolSkillsButtonRef}
+            type="button"
+            onClick={handleTogglePoolSkills}
+            className={`prompt-toolbar-btn ${
+              showSkillsPopover ? 'bg-surface-raised text-foreground' : ''
+            }`}
+            aria-label={i18nService.t('useSkill')}
+            aria-haspopup="menu"
+            aria-expanded={showSkillsPopover}
+          >
+            <i className="iconfont icon-ico_jineng" style={{ fontSize: 16 }} />
+          </button>
+        </Tooltip>
+        {/* 独立技能弹层：仅当技能按钮外显时挂载。
+            收起进"＋"菜单（poolSkillsVisible=false）时必须卸载，否则这个不可见
+            实例的 document mousedown 外点监听会把可见的子菜单弹层判定为"点击外部"关掉 */}
+        {showSkillsPopover && poolSkillsVisible && (
+          <SkillsPopover
+            isOpen={showSkillsPopover}
+            onClose={() => setShowSkillsPopover(false)}
+            onSelectSkill={handleSelectSkill}
+            onManageSkills={handleManageSkills}
+            anchorRef={poolSkillsButtonRef}
+            autoFocusSearch={false}
+          />
+        )}
+      </div>
+      <Tooltip content={i18nService.t('kits')} position={TooltipPosition.Top} delay={250} contentClassName="bg-[#1d222e]/85 text-[#eef0f4] border-white/10 backdrop-blur-none">
+        <div
+          ref={poolKitsRef}
+          className={`flex h-[34px] w-[34px] shrink-0 items-center justify-center ${poolKitsVisible ? '' : 'hidden'}`}
+        >
+          {kitsButton}
+        </div>
+      </Tooltip>
+      <Tooltip content="图片/视频模型" position={TooltipPosition.Top} delay={250} contentClassName="bg-[#1d222e]/85 text-[#eef0f4] border-white/10 backdrop-blur-none">
+        <div
+          ref={poolMediaRef}
+          className={`flex h-[34px] w-[34px] shrink-0 items-center justify-center ${poolMediaVisible ? '' : 'hidden'}`}
+        >
+          <MediaModelPicker draftKey={draftKey} disabled={disabled || voiceInputLocksEditing} />
+        </div>
+      </Tooltip>
+    </div>
+  ) : null;
+
+  const renderVoiceInputButton = (buttonClassName: string, iconClassName: string) => (
+    <VoiceInputButton
+      buttonClassName={buttonClassName}
+      iconClassName={iconClassName}
+      isLoggedIn={isLoggedIn}
+      disabled={disabled}
+      isQuotaExhausted={isAsrQuotaExhaustedToday}
+      isRecording={isVoiceRecording}
+      isRecognizing={isVoiceRecognizing}
+      onClick={handleVoiceInputClick}
+    />
+  );
+  const hasPromptText = Boolean(value.trim());
+  const voiceRecordingUiState = getCoworkVoiceRecordingUiState({
+    isLarge,
+    isStreaming,
+    isVoiceRecording,
+  });
+
+  const largeInputToolActions = (
+    <div className={`flex min-w-0 items-center ${useLargeToolbarCompactLayout ? 'gap-0' : 'gap-0.5'}`}>
+      {largeInputActions}
+    </div>
+  );
+  
+  const largeSendButtonSizeClass = useCompactSendButton ? 'h-7 w-7' : 'h-8 w-8';
+  const largeSendIconSizeClass = useCompactSendButton ? 'h-4 w-4' : 'h-[18px] w-[18px]';
+  const largeVoiceInputButton = !remoteManaged ? renderVoiceInputButton(
+    `flex ${largeSendButtonSizeClass} shrink-0 items-center justify-center rounded-full`,
+    largeSendIconSizeClass,
+  ) : null;
+
+  const largeTaskStopButton = (
+    <button
+      type="button"
+      onClick={handleStopClick}
+      className="flex h-[34px] w-[34px] items-center justify-center rounded-full transition-all hover:opacity-90 active:scale-95 focus:outline-none focus:ring-2 focus:ring-primary/40"
+      aria-label={stopButtonLabel}
+      title={stopButtonLabel}
+    >
+      <TaskPauseIcon className="h-[34px] w-[34px]" aria-hidden="true" />
+    </button>
+  );
+
+  const canUseSubmitButton = canSubmit
+    && (!isStreaming || streamingSubmitCanRun);
+  const largeSubmitButton = (
+    <button
+      type="button"
+      data-onboarding-target={isLarge && useHomeContextLayout ? 'home-prompt-send' : undefined}
+      onClick={() => handleSubmit('button')}
+      disabled={!canUseSubmitButton}
+      className={`flex ${largeSendButtonSizeClass} shrink-0 items-center justify-center rounded-full transition-all ${
+        canUseSubmitButton
+          ? 'bg-neutral-950 text-white shadow-subtle hover:bg-neutral-800 active:scale-95 dark:bg-white dark:text-neutral-950 dark:hover:bg-neutral-200'
+          : 'cursor-not-allowed bg-neutral-300 text-white dark:bg-neutral-700 dark:text-neutral-500'
+      }`}
+      aria-label={i18nService.t('sendMessage')}
+      title={sendButtonTitle}
+    >
+      <ArrowUpIcon className={largeSendIconSizeClass} />
+    </button>
+  );
+
+  const largeSendButton = voiceRecordingUiState.showTaskStopButton
+    ? largeTaskStopButton
+    : largeSubmitButton;
+
+  const attachmentPreviewContent = hasAttachments ? (
+    <div className="flex flex-wrap gap-2">
+      {attachments.map((attachment) => {
+        const ml = mediaLabels.find(m => m.attachment.path === attachment.path);
+        return (
+          <AttachmentCard
+            key={attachment.path}
+            attachment={attachment}
+            onRemove={handleRemoveAttachment}
+            label={ml?.label}
+          />
+        );
+      })}
+    </div>
+  ) : null;
+
+  const largeAttachmentPreview = hasAttachments ? (
+    <div className={`${isCompact ? 'max-h-[88px] px-3 pb-1 pt-2' : 'max-h-[156px] px-4 pb-1 pt-3'} overflow-y-auto`}>
+      {attachmentPreviewContent}
+    </div>
+  ) : null;
+
+  const selectedTextSnippetPreview = selectedTextSnippets.length > 0 ? (
+    <div className={`${isCompact ? 'px-3 pt-2' : 'px-4 pt-3'}`}>
+      <SelectedTextSnippetBadge
+        snippets={selectedTextSnippets}
+        onClear={() => dispatch(clearDraftSelectedTextSnippets(draftKey))}
+        onRemove={(snippetId) => dispatch(removeDraftSelectedTextSnippet({ draftKey, snippetId }))}
+      />
+    </div>
+  ) : null;
+
+  const browserAnnotationPreview = browserAnnotationBatches.length > 0 ? (
+    <div className={`${isCompact ? 'px-3 pt-2' : 'px-4 pt-3'}`}>
+      <BrowserAnnotationAttachmentBadge
+        draftKey={draftKey}
+        batches={browserAnnotationBatches}
+        onClear={() => {
+          for (const batch of browserAnnotationBatches) {
+            void window.electron?.artifact?.deleteBrowserAnnotationBatchAssets({
+              draftKey,
+              batchId: batch.id,
+            });
+          }
+          dispatch(clearDraftBrowserAnnotationBatches(draftKey));
+        }}
+      />
+    </div>
+  ) : null;
+
+  const handleEditQueuedSteer = (steer: CoworkPendingSteer, source: 'pending' | 'rejected') => {
+    if (!sessionId) return;
+    if (source === 'pending') {
+      dispatch(removePendingSteer({ sessionId, steerId: steer.id }));
+    } else {
+      dispatch(removeRejectedSteer({ sessionId, steerId: steer.id }));
+    }
+    setValue(steer.text);
+    dispatch(setDraftPrompt({ sessionId: draftKey, draft: steer.text }));
+    dispatch(setDraftAttachments({ draftKey, attachments: steer.attachments ?? [] }));
+    dispatch(setDraftSelectedTextSnippets({ draftKey, snippets: steer.selectedTextSnippets ?? [] }));
+    dispatch(setDraftBrowserAnnotationBatches({ draftKey, batches: steer.browserAnnotations ?? [] }));
+    requestAnimationFrame(() => textareaRef.current?.focus());
+  };
+
+  const handleDeleteQueuedSteer = (steer: CoworkPendingSteer, source: 'pending' | 'rejected') => {
+    if (!sessionId) return;
+    if (source === 'pending') {
+      dispatch(removePendingSteer({ sessionId, steerId: steer.id }));
+    } else {
+      dispatch(removeRejectedSteer({ sessionId, steerId: steer.id }));
+    }
+  };
+
+  const handleSteerQueuedInput = (steer: CoworkPendingSteer) => {
+    if (!sessionId || remoteManaged || disabled) return;
+    if (!isStreaming) {
+      logCoworkSteer(
+        'debug',
+        `submitting queued follow-up from idle click; `
+        + `session=${sessionId}; id=${steer.id}; chars=${steer.text.length}.`,
+      );
+      void coworkService.submitQueuedFollowUp(sessionId, steer.id);
+      return;
+    }
+    logCoworkSteer(
+      'debug',
+      `interrupting active turn for queued steer follow-up; `
+      + `session=${sessionId}; id=${steer.id}; chars=${steer.text.length}.`,
+    );
+    void coworkService.interruptForQueuedFollowUp(sessionId, steer.id);
+  };
+
+  const shouldUseExternalSteerPreview = steerPreviewPortalTarget !== undefined;
+  const renderSteerQueueItem = (
+    steer: CoworkPendingSteer,
+    source: 'pending' | 'rejected',
+    options: { external?: boolean; separated?: boolean } = {},
+  ) => {
+    const isRejected = source === 'rejected';
+    const displayText = steer.text || steer.attachments?.map(attachment => attachment.name).join(', ') || '';
+    const title = isRejected && steer.error
+      ? `${i18nService.t('coworkSteerRejected')}: ${steer.error}`
+      : `${i18nService.t('coworkSteerQueued')}: ${displayText}`;
+    const shapeClass = options.external
+      ? ''
+      : 'rounded-lg';
+    const surfaceClass = options.external ? 'bg-transparent' : 'border border-border bg-surface-raised/70';
+    const dividerClass = options.separated ? 'border-t border-border' : '';
+    return (
+      <div
+        key={steer.id}
+        role="status"
+        title={title}
+        aria-label={title}
+        className={`flex min-w-0 items-center gap-2 px-2.5 py-1.5 text-xs ${shapeClass} ${surfaceClass} ${dividerClass} ${
+          isRejected ? 'text-warning' : 'text-secondary'
+        }`}
+      >
+        {isRejected
+          ? <ExclamationTriangleIcon className="h-4 w-4 shrink-0 text-warning" />
+          : <SteerQueueStatusIcon className="h-4 w-4 shrink-0" />}
+        <span className={`shrink-0 font-medium ${isRejected ? 'text-warning' : 'text-foreground'}`}>
+          {isRejected ? i18nService.t('coworkSteerRejected') : i18nService.t('coworkSteerQueued')}
+        </span>
+        <span className="min-w-0 flex-1 truncate">
+          {displayText}
+        </span>
+        <div className="ml-auto flex shrink-0 items-center gap-1">
+          {!isRejected && (
+            <button
+              type="button"
+              onClick={() => handleSteerQueuedInput(steer)}
+              disabled={remoteManaged}
+              className="inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[13px] font-medium text-secondary transition-colors hover:bg-surface hover:text-primary disabled:cursor-not-allowed disabled:opacity-40"
+              title={i18nService.t('coworkSteerInterruptTooltip')}
+              aria-label={i18nService.t('coworkSteerInterruptTooltip')}
+            >
+              <SteerQueueIcon className="h-3.5 w-3.5" />
+              <span>{i18nService.t('coworkSteer')}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => handleEditQueuedSteer(steer, source)}
+            className="rounded-md p-1 text-secondary transition-colors hover:bg-surface hover:text-foreground"
+            title={i18nService.t('edit')}
+            aria-label={i18nService.t('edit')}
+          >
+            <EditIcon className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => handleDeleteQueuedSteer(steer, source)}
+            className="rounded-md p-1 text-secondary transition-colors hover:bg-surface hover:text-foreground"
+            title={i18nService.t('delete')}
+            aria-label={i18nService.t('delete')}
+          >
+            <TrashIcon className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+    );
+  };
+
+  const steerPreviewItems = [
+    ...pendingSteers.map(steer => ({ steer, source: 'pending' as const })),
+    ...rejectedSteers.map(steer => ({ steer, source: 'rejected' as const })),
+  ];
+  const externalSteerPreviewClass = `${isCompact ? 'mx-3' : 'mx-5'} max-h-[156px] overflow-y-auto rounded-t-2xl rounded-b-none border border-b-0 border-border bg-surface-raised/60`;
+  const steerPreviewNode = steerPreviewItems.length > 0 ? (
+    <div className={shouldUseExternalSteerPreview ? externalSteerPreviewClass : `${isCompact ? 'px-3 pt-2' : 'px-4 pt-3'}`}>
+      <div className={shouldUseExternalSteerPreview ? '' : 'space-y-1.5'}>
+        {steerPreviewItems.map(({ steer, source }, index) => renderSteerQueueItem(steer, source, {
+          external: shouldUseExternalSteerPreview,
+          separated: shouldUseExternalSteerPreview && index > 0,
+        }))}
+      </div>
+    </div>
+  ) : null;
+  const steerPreview = steerPreviewNode
+    ? steerPreviewPortalTarget
+      ? createPortal(steerPreviewNode, steerPreviewPortalTarget)
+      : shouldUseExternalSteerPreview ? null : steerPreviewNode
+    : null;
+
+  const goalActionsDisabled = disabled || voiceInputLocksEditing || !onGoalCommand;
+  const shouldUseExternalGoalStatusBar = goalStatusBarPortalTarget !== undefined;
+  const sessionGoalStatusBarNode = goal && !goalInputActive ? (() => {
+    const summary = getGoalSummary(goal);
+    const detail = goal.lastStatusNote
+      ? `${summary}: ${goal.objective} - ${goal.lastStatusNote}`
+      : `${summary}: ${goal.objective}`;
+    const canTogglePause = goal.status !== CoworkGoalStatus.Complete;
+    const pauseCommand = goal.status === CoworkGoalStatus.Active ? '/goal pause' : '/goal resume';
+    const pauseLabel = goal.status === CoworkGoalStatus.Active
+      ? i18nService.t('coworkGoalPause')
+      : i18nService.t('coworkGoalResume');
+    return (
+      <div className={shouldUseExternalGoalStatusBar ? '' : `${isCompact ? 'px-3 pt-2' : 'px-4 pt-3'}`}>
+        <div
+          role="status"
+          title={detail}
+          aria-label={detail}
+          className={`flex min-w-0 items-center ${isPanelOpen ? 'gap-1' : 'gap-2'} border border-border bg-surface-raised/60 px-2.5 py-1.5 text-xs text-secondary ${
+            shouldUseExternalGoalStatusBar
+              ? `${isCompact ? 'mx-3' : 'mx-5'} ${goalStatusBarAttached ? 'rounded-t-2xl rounded-b-none border-b-0' : 'rounded-xl'}`
+              : 'rounded-xl shadow-subtle'
+          }`}
+        >
+          <GoalIcon className={`h-4 w-4 shrink-0 ${
+            goal.status === CoworkGoalStatus.Active
+              ? 'text-primary'
+              : goal.status === CoworkGoalStatus.Complete
+                ? 'text-green-600 dark:text-green-400'
+                : 'text-warning'
+          }`} />
+          <span className="shrink-0 font-semibold text-foreground">{summary}</span>
+          <span className="min-w-0 flex-1 truncate">{goal.objective}</span>
+          <div className="flex shrink-0 items-center gap-0.5">
+            <button
+              type="button"
+              onClick={() => handleOpenGoalEditModal(goal.objective)}
+              disabled={goalActionsDisabled}
+              className="rounded-md p-1 text-secondary transition-colors hover:bg-surface hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40"
+              title={i18nService.t('coworkGoalEdit')}
+              aria-label={i18nService.t('coworkGoalEdit')}
+            >
+              <EditIcon className="h-3.5 w-3.5" />
+            </button>
+            {canTogglePause && (
+              <button
+                type="button"
+                onClick={() => handleGoalCommandClick(pauseCommand)}
+                disabled={goalActionsDisabled}
+                className="rounded-md p-1 text-secondary transition-colors hover:bg-surface hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40"
+                title={pauseLabel}
+                aria-label={pauseLabel}
+              >
+                {goal.status === CoworkGoalStatus.Active
+                  ? <PauseCircleIcon className="h-3.5 w-3.5" />
+                  : <PlayCircleIcon className="h-3.5 w-3.5" />}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => handleGoalCommandClick('/goal clear')}
+              disabled={goalActionsDisabled}
+              className="rounded-md p-1 text-secondary transition-colors hover:bg-surface hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40"
+              title={i18nService.t('coworkGoalClear')}
+              aria-label={i18nService.t('coworkGoalClear')}
+            >
+              <TrashIcon className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  })() : null;
+  const sessionGoalStatusBar = sessionGoalStatusBarNode
+    ? goalStatusBarPortalTarget
+      ? createPortal(sessionGoalStatusBarNode, goalStatusBarPortalTarget)
+      : shouldUseExternalGoalStatusBar ? null : sessionGoalStatusBarNode
+    : null;
+
+  const planModeBadge = isPlanMode ? (
+    <button
+      type="button"
+      onClick={handleDisablePlanMode}
+      className={ACTIVE_CONTEXT_BADGE_BUTTON_CLASS}
+      title={i18nService.t('coworkClearPlanMode')}
+      aria-label={i18nService.t('coworkClearPlanMode')}
+    >
+      <span className={ACTIVE_CONTEXT_BADGE_ICON_WRAP_CLASS}>
+        <PlanModeIcon className={ACTIVE_CONTEXT_BADGE_ICON_CLASS} />
+        <XMarkIcon className={ACTIVE_CONTEXT_BADGE_REMOVE_ICON_CLASS} />
+      </span>
+      <span className="min-w-0 truncate">
+        {i18nService.t('coworkPlanMode')}
+      </span>
+    </button>
+  ) : null;
+
+  const steerModeBadge = steerInputActive ? (
+    <button
+      type="button"
+      onClick={handleToggleSteerInput}
+      className={ACTIVE_CONTEXT_BADGE_BUTTON_CLASS}
+      title={i18nService.t('coworkSteerExit')}
+      aria-label={i18nService.t('coworkSteerExit')}
+    >
+      <span className={ACTIVE_CONTEXT_BADGE_ICON_WRAP_CLASS}>
+        <ArrowTurnDownRightIcon className={ACTIVE_CONTEXT_BADGE_ICON_CLASS} />
+      </span>
+      <span className="max-w-[120px] truncate">{i18nService.t('coworkSteer')}</span>
+      <XMarkIcon className={ACTIVE_CONTEXT_BADGE_REMOVE_ICON_CLASS} />
+    </button>
+  ) : null;
+
+  const goalModeBadge = goalInputActive ? (
+    <button
+      type="button"
+      onClick={(event) => {
+        event.stopPropagation();
+        resetGoalInput(true);
+      }}
+      className={ACTIVE_CONTEXT_BADGE_BUTTON_CLASS}
+      title={i18nService.t('coworkGoalClearInputMode')}
+      aria-label={i18nService.t('coworkGoalClearInputMode')}
+    >
+      <span className={ACTIVE_CONTEXT_BADGE_ICON_WRAP_CLASS}>
+        <GoalIcon className={ACTIVE_CONTEXT_BADGE_ICON_CLASS} />
+        <XMarkIcon className={ACTIVE_CONTEXT_BADGE_REMOVE_ICON_CLASS} />
+      </span>
+      <span className="min-w-0 truncate">
+        {i18nService.t('coworkGoal')}
+      </span>
+    </button>
+  ) : null;
+
+  const compactAttachmentPreview = hasAttachments ? (
+    <div className="mb-2 max-h-[164px] overflow-y-auto rounded-xl bg-black/[0.035] p-2 dark:bg-white/[0.055]">
+      {attachmentPreviewContent}
+    </div>
+  ) : null;
+
+  const activeSkillContextRow = isLarge && hasActiveContext ? (
+    <div
+      className={`flex cursor-text flex-wrap items-center gap-x-2 gap-y-1 px-4 ${isCompact ? 'pt-2' : 'pt-4'}`}
+      onClick={() => {
+        if (!disabled && !voiceInputLocksEditing) textareaRef.current?.focus();
+      }}
+    >
+      <ActiveSkillBadge />
+      <ActiveKitBadge />
+      {goalModeBadge}
+      {planModeBadge}
+      {steerModeBadge}
+    </div>
+  ) : null;
+  const textareaPlaceholder = steerInputActive
+    ? i18nService.t('coworkSteerPlaceholder')
+    : goalInputActive
+      ? i18nService.t('coworkGoalInputPlaceholder')
+      : placeholder;
+
+  const renderMentionTextarea = ({
+    rows,
+    placeholder: textareaPlaceholderText,
+    style,
+    wrapperClassName = 'relative w-full',
+  }: {
+    rows: number;
+    placeholder: string;
+        style?: React.CSSProperties;
+        wrapperClassName?: string;
+      }) => (
+        <div className={wrapperClassName}>
+      {activeTextareaValue && hasMediaMentionHighlight && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 z-0 overflow-hidden"
+        >
+          <div
+            className={`${textareaClass} whitespace-pre-wrap break-words text-transparent`}
+            style={{
+              ...style,
+              transform: `translateY(-${textareaScrollTop}px)`,
+            }}
+          >
+            {mediaMentionSegments.map((segment, idx) => (
+              segment.kind === MediaMentionSegmentKind.Mention ? (
+                <span
+                  key={`${segment.kind}-${idx}`}
+                  className="rounded bg-primary/15 text-transparent"
+                >
+                  {segment.text}
+                </span>
+              ) : (
+                <React.Fragment key={`${segment.kind}-${idx}`}>
+                  {segment.text}
+                </React.Fragment>
+              )
+            ))}
+            <span>{'\u200b'}</span>
+          </div>
+        </div>
+      )}
+        <textarea
+          ref={textareaRef}
+          data-onboarding-target={isLarge && useHomeContextLayout ? 'home-prompt-textarea' : undefined}
+          value={activeTextareaValue}
+        onChange={handleTextareaChange}
+        onFocus={handleTextareaFocus}
+        onKeyDown={handleKeyDown}
+        onPaste={handlePaste}
+        onScroll={handleTextareaScroll}
+        placeholder={voiceRecordingUiState.shouldHideInputPlaceholder ? '' : textareaPlaceholderText}
+        disabled={disabled || voiceInputLocksEditing}
+        rows={rows}
+        className={`${textareaClass} relative z-10`}
+        style={{
+          ...style,
+          caretColor: 'var(--lobster-text-primary)',
+          }}
+        />
+      </div>
+    );
+
+  const readOnlyContextRow = isLarge && showReadOnlyContext && !useHomeContextLayout ? (
+    <div className="mt-2 grid min-h-7 grid-cols-[minmax(0,1fr)_auto] items-center px-4">
+      <div ref={readOnlyContextGroupRef} className="flex min-w-0 items-center gap-1">
+        <button
+          type="button"
+          onClick={() => handleFolderSelectButton(showFolderMenu)}
+          className={`flex h-7 items-center rounded-lg text-[13px] text-secondary transition-colors hover:bg-background/80 hover:text-foreground ${
+            isReadOnlyContextCompact
+              ? 'w-7 flex-none justify-center'
+              : 'min-w-0 shrink gap-1.5 px-2'
+          }`}
+          title={workingDirectory || i18nService.t('noFolderSelected')}
+          aria-label={i18nService.t('coworkOpenFolder')}
+        >
+          <FolderIcon className="h-4 w-4 shrink-0" />
+          {!isReadOnlyContextCompact && (
+            <span className="min-w-0 truncate">
+              {truncatePath(workingDirectory, ContextLabelMaxLength.Folder)}
+            </span>
+          )}
+          {!isReadOnlyContextCompact && !workingDirectory.trim() && <ChevronDownIcon className="h-3.5 w-3.5 shrink-0" />}
+        </button>
+        <FolderSelectorPopover
+          isOpen={showFolderMenu}
+          onClose={() => setShowFolderMenu(false)}
+          onSelectFolder={handleFolderSelect}
+          anchorRef={folderButtonRef as React.RefObject<HTMLElement>}
+          customRecentFolders={showFolderSelector && workingDirectory?.trim() ? [workingDirectory] : undefined}
+        />
+        <div
+          className={`flex h-7 items-center rounded-lg text-[13px] text-secondary ${
+            isReadOnlyContextCompact
+              ? 'w-7 flex-none justify-center'
+              : 'min-w-0 shrink gap-1.5 px-2'
+          }`}
+          title={`${i18nService.t('coworkCurrentAgent')}: ${readOnlyContextAgentName}`}
+        >
+          <AgentContextAvatar agent={readOnlyContextAgentForDisplay} />
+          {!isReadOnlyContextCompact && (
+            <span className="min-w-0 truncate">{readOnlyContextAgentLabel}</span>
+          )}
+        </div>
+      </div>
+      {readOnlyContextTrailingText ? (
+        <span className="pointer-events-none col-start-2 min-w-0 max-w-full justify-self-end select-none truncate text-right text-[13px] text-muted opacity-85">
+          {readOnlyContextTrailingText}
+        </span>
+      ) : (
+        <div aria-hidden="true" />
+      )}
+    </div>
+  ) : null;
+
+  const voiceQuotaLimitSeconds = asrQuota.limitSecondsToday
+    ?? (isAsrSubscribed ? DEFAULT_SUBSCRIBED_ASR_LIMIT_SECONDS : DEFAULT_FREE_ASR_LIMIT_SECONDS);
+  const voiceQuotaLimitText = formatVoiceInputQuotaLimit(voiceQuotaLimitSeconds);
+  const voiceSubscribedQuotaLimitText = formatVoiceInputQuotaLimit(DEFAULT_SUBSCRIBED_ASR_LIMIT_SECONDS);
+  const voiceQuotaDescription = i18nService
+    .t(isAsrSubscribed ? 'voiceInputQuotaExhaustedSubscribedDesc' : 'voiceInputQuotaExhaustedFreeDesc')
+    .replace('{limit}', voiceQuotaLimitText)
+    .replace('{subscriptionLimit}', voiceSubscribedQuotaLimitText);
+  const handleVoiceQuotaPrimary = async () => {
+    if (isAsrSubscribed) {
+      setShowVoiceQuotaPrompt(false);
+      return;
+    }
+    setShowVoiceQuotaPrompt(false);
+    await window.electron.shell.openExternal(getPortalPricingUrl());
+  };
+  const normalizedGoalEditDraft = goalEditDraft.trim();
+  const canSaveGoalEdit = Boolean(
+    goal
+    && normalizedGoalEditDraft
+    && normalizedGoalEditDraft !== goal.objective.trim()
+    && !goalEditSaving
+  );
+
+  return (
+    <div data-skin-prompt-input="true" className="relative">
+      {goalEditModalOpen && (
+        <Modal
+          onClose={handleCloseGoalEditModal}
+          overlayClassName="fixed inset-0 z-[10050] flex items-center justify-center modal-backdrop px-4"
+          className="w-full max-w-xl rounded-2xl border border-border bg-surface p-6 shadow-modal"
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="cowork-goal-edit-title"
+            onKeyDown={(event) => {
+              if (event.key === 'Escape') {
+                event.preventDefault();
+                handleCloseGoalEditModal();
+              }
+              if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+                event.preventDefault();
+                void handleSubmitGoalEditModal();
+              }
+            }}
+          >
+            <div className="mb-5 flex items-start justify-between gap-4">
+              <div className="flex flex-col gap-4">
+                <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-surface-raised text-secondary">
+                  <GoalIcon className="h-5 w-5" />
+                </div>
+                <h2 id="cowork-goal-edit-title" className="text-xl font-semibold text-foreground">
+                  {i18nService.t('coworkGoalEdit')}
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={handleCloseGoalEditModal}
+                disabled={goalEditSaving}
+                className="rounded-lg p-1.5 text-secondary transition-colors hover:bg-surface-raised hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
+                aria-label={i18nService.t('cancel')}
+                title={i18nService.t('cancel')}
+              >
+                <XMarkIcon className="h-4 w-4" />
+              </button>
+            </div>
+            <textarea
+              ref={goalEditTextareaRef}
+              value={goalEditDraft}
+              onChange={(event) => setGoalEditDraft(event.target.value)}
+              disabled={goalEditSaving}
+              placeholder={i18nService.t('coworkGoalInputPlaceholder')}
+              className="min-h-[220px] w-full resize-none rounded-xl border border-border bg-background px-4 py-3 text-sm leading-6 text-foreground outline-none transition-colors placeholder:text-muted focus:border-primary focus:ring-2 focus:ring-primary/20 disabled:cursor-not-allowed disabled:opacity-70"
+            />
+            <div className="mt-4 flex justify-end gap-3">
+              <button
+                type="button"
+                onClick={handleCloseGoalEditModal}
+                disabled={goalEditSaving}
+                className="rounded-xl bg-surface-raised px-5 py-2 text-sm font-medium text-foreground transition-colors hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {i18nService.t('cancel')}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleSubmitGoalEditModal()}
+                disabled={!canSaveGoalEdit}
+                className="rounded-xl bg-foreground px-5 py-2 text-sm font-medium text-background transition-colors hover:opacity-90 disabled:cursor-not-allowed disabled:bg-surface-hover disabled:text-muted disabled:opacity-100"
+              >
+                {i18nService.t('save')}
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
+      {showSessionLockRecoveryConfirm && (
+        <Modal
+          onClose={() => !isRecoveringSessionLock && setShowSessionLockRecoveryConfirm(false)}
+          overlayClassName="fixed inset-0 z-[10050] flex items-center justify-center modal-backdrop px-4"
+          className="w-full max-w-md rounded-xl border border-border bg-surface p-5 shadow-modal"
+        >
+          <div role="dialog" aria-modal="true" aria-labelledby="cowork-session-lock-recovery-title">
+            <h2 id="cowork-session-lock-recovery-title" className="text-base font-semibold text-foreground">
+              {i18nService.t('coworkSessionLockRecoveryTitle')}
+            </h2>
+            <p className="mt-2 text-sm leading-6 text-secondary">
+              {i18nService.t('coworkSessionLockRecoveryConfirm')}
+            </p>
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowSessionLockRecoveryConfirm(false)}
+                disabled={isRecoveringSessionLock}
+                className="rounded-md px-3 py-2 text-sm text-secondary hover:bg-surface-raised disabled:opacity-50"
+              >
+                {i18nService.t('cancel')}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleRecoverSessionLock()}
+                disabled={isRecoveringSessionLock}
+                className="rounded-md bg-destructive px-3 py-2 text-sm font-medium text-white hover:opacity-90 disabled:opacity-50"
+              >
+                {isRecoveringSessionLock
+                  ? i18nService.t('coworkSessionLockRecovering')
+                  : i18nService.t('coworkSessionLockTerminateAndRecover')}
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
+      {showLongSessionLockRecovery && (
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warning/30 bg-warning/10 px-3 py-2 text-xs text-secondary">
+          <span>{i18nService.t('coworkSessionLockLongRunning')}</span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleStartNewConversationAfterLock}
+              className="rounded-md px-2 py-1 font-medium text-primary hover:bg-background"
+            >
+              {i18nService.t('coworkSessionLockNewConversation')}
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowSessionLockRecoveryConfirm(true)}
+              className="rounded-md px-2 py-1 font-medium text-destructive hover:bg-background"
+            >
+              {i18nService.t('coworkSessionLockTerminateAndRecover')}
+            </button>
+          </div>
+        </div>
+      )}
+      {!isLarge && compactAttachmentPreview}
+      {!isLarge && selectedTextSnippetPreview}
+      {!isLarge && browserAnnotationPreview}
+      {!isLarge && steerPreview}
+      {imageVisionHint && (
+        <div className="mb-2 flex items-start gap-1.5 rounded-md bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 px-2.5 py-1.5 text-xs text-amber-700 dark:text-amber-400">
+          <ExclamationTriangleIcon className="h-3.5 w-3.5 flex-shrink-0 mt-0.5" />
+          <span>
+            {i18nService.t('imageVisionHint')}
+          </span>
+          <button
+            type="button"
+            onClick={() => setImageVisionHint(false)}
+            className="ml-auto flex-shrink-0 rounded-full p-0.5 hover:bg-amber-200/50 dark:hover:bg-amber-800/50"
+          >
+            <XMarkIcon className="h-3 w-3" />
+          </button>
+        </div>
+      )}
+      <div
+        className={enhancedContainerClass}
+        onDragEnter={handleDragEnter}
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
+      >
+        {isDraggingFiles && (
+          <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center rounded-[inherit] bg-primary/10 text-xs font-medium text-primary">
+            {i18nService.t('coworkDropFileHint')}
+          </div>
+        )}
+        {showNewUserWelcomeLockOverlay && (
+          <div className="absolute inset-0 z-40 flex items-center justify-center rounded-[inherit] bg-white/75 backdrop-blur-[1.5px] dark:bg-black/45">
+            <button
+              type="button"
+              onClick={() => { void handleChatLoginExperienceStart('new_user_welcome_task'); }}
+              disabled={chatLoginExperiencePending}
+              className="sidebar-login-rainbow chat-login-experience-action relative inline-flex h-9 w-[8.5rem] items-center justify-center whitespace-nowrap rounded-lg px-5 text-base font-medium leading-none transition-[filter,transform] disabled:cursor-wait disabled:opacity-75"
+              aria-label={i18nService.t('newUserWelcomeInputLockedLabel')}
+            >
+              <span className="relative">
+                {i18nService.t('newUserOnboardingStartExperience')}
+              </span>
+            </button>
+          </div>
+        )}
+        {isLarge ? (
+          useHomeContextLayout ? (
+            <>
+              <div
+                data-onboarding-target="home-prompt"
+                className="relative z-10 rounded-2xl border border-border bg-surface shadow-card transition-[border-color,box-shadow] duration-200 focus-within:border-primary/35 focus-within:shadow-elevated"
+              >
+                {largeAttachmentPreview}
+                {selectedTextSnippetPreview}
+                {browserAnnotationPreview}
+                {steerPreview}
+                {sessionGoalStatusBar}
+                {activeSkillContextRow}
+                {renderMentionTextarea({
+                  rows: 2,
+                  placeholder: textareaPlaceholder,
+                  style: { minHeight: `${minHeight}px` },
+                })}
+                {mentionPickerOpen && (
+                  <MediaMentionPicker
+                    items={mediaLabels}
+                    filter={mentionFilter}
+                    position={mentionPickerPosition}
+                    onSelect={handleMentionSelect}
+                    onDismiss={() => setMentionPickerOpen(false)}
+                  />
+                )}
+                <div ref={largeToolbarRef} className={`relative flex items-center justify-between ${largeToolbarGapClass} px-4 pb-2 pt-1`}>
+                  {voiceRecordingUiState.showFooterRecordingStatus && (
+                    <div className="pointer-events-none absolute inset-x-0 top-1/2 z-20 flex -translate-y-1/2 justify-center">
+                      <VoiceInputRecordingStatus
+                        elapsedSeconds={recordingElapsedSeconds}
+                        showHint={!hasPromptText}
+                        partialText={partialTranscript}
+                      />
+                    </div>
+                  )}
+                  <div ref={poolContainerRef} className={`flex min-w-0 flex-1 items-center ${largeToolbarControlGapClass}`}>
+                    {voiceRecordingUiState.showLargeInputControls && largeInputToolActions}
+                  </div>
+                  <div className={`flex min-w-0 items-center ${largeToolbarControlGapClass}`}>
+                    {contextUsageControl}
+                    {voiceRecordingUiState.showLargeModelSelector && largeModelSelector}
+                    {largeVoiceInputButton}
+                    {largeSendButton}
+                  </div>
+                </div>
+              </div>
+              <div className="-mt-2 flex min-h-10 items-center gap-1 rounded-b-2xl bg-black/[0.035] px-4 pb-2 pt-3.5 dark:bg-white/[0.05]">
+                {showFolderSelector && (
+                  <div className={`relative min-w-0 shrink ${showFolderSelector ? 'ml-2' : ''}`}>
+                    <button
+                      ref={folderButtonRef as React.RefObject<HTMLButtonElement>}
+                      type="button"
+                      onClick={() => {
+                        reportPromptControl(showFolderMenu ? 'working_directory_selector_close' : 'working_directory_selector_open', {
+                          source: 'home_context',
+                        });
+                        setShowFolderMenu(!showFolderMenu);
+                      }}
+                      className={`flex h-7 max-w-[260px] items-center gap-1.5 rounded-lg px-2 text-[13px] transition-colors ${
+                        showFolderRequiredWarning
+                          ? 'ring-1 ring-warning text-warning animate-shake'
+                          : `text-secondary hover:bg-background/80 hover:text-foreground ${
+                            showFolderMenu ? 'bg-background/80 text-foreground' : ''
+                          }`
+                      }`}
+                    >
+                      <FolderIcon className="h-4 w-4 shrink-0" />
+                      <span className="min-w-0 truncate">
+                        {truncatePath(workingDirectory, ContextLabelMaxLength.Folder)}
+                      </span>
+                      <ChevronDownIcon className="h-3.5 w-3.5 shrink-0" />
+                    </button>
+                    <FolderSelectorPopover
+                      isOpen={showFolderMenu}
+                      onClose={() => setShowFolderMenu(false)}
+                      onSelectFolder={handleFolderSelect}
+                      anchorRef={folderButtonRef as React.RefObject<HTMLElement>}
+                      portal
+                      customRecentFolders={showFolderSelector && workingDirectory?.trim() ? [workingDirectory] : undefined}
+                    />
+                    {showFolderRequiredWarning && (
+                      <div className="absolute left-0 top-full z-10 mt-1 whitespace-nowrap rounded-md bg-surface-raised px-2 py-1 text-xs text-warning shadow-subtle animate-fade-in-up">
+                        {i18nService.t('coworkSelectFolderFirst')}
+                      </div>
+                    )}
+                  </div>
+                )}
+                <div className={`relative min-w-0 shrink ${showFolderSelector ? 'ml-2' : ''}`}>
+                  <button
+                    ref={agentButtonRef}
+                    type="button"
+                    onClick={() => {
+                      reportPromptControl(showAgentMenu ? 'agent_selector_close' : 'agent_selector_open', {
+                        agentCount: agentOptions.length,
+                      });
+                      setShowAgentMenu(!showAgentMenu);
+                    }}
+                    className={`flex h-7 items-center gap-1.5 rounded-lg px-2 text-[13px] text-secondary transition-colors hover:bg-background/80 hover:text-foreground ${
+                      showAgentMenu ? 'bg-background/80 text-foreground' : ''
+                    }`}
+                    aria-label={i18nService.t('coworkSelectAgent')}
+                    title={`${i18nService.t('coworkCurrentAgent')}: ${currentAgentName}`}
+                  >
+                    <AgentContextAvatar agent={currentAgentForDisplay} />
+                    <span className="min-w-0 truncate">{homeContextAgentName}</span>
+                    <ChevronDownIcon className="h-3.5 w-3.5 shrink-0" />
+                  </button>
+                  {showAgentMenu && (
+                    <div
+                      ref={agentMenuRef}
+                      className="absolute bottom-full left-0 z-50 mb-1 max-h-64 w-64 overflow-y-auto rounded-xl border border-border bg-surface py-1 shadow-popover"
+                    >
+                      {agentOptions.map((agent) => {
+                        const isSelectedAgent = agent.id === currentAgentId;
+                        return (
+                          <button
+                            key={agent.id}
+                            type="button"
+                            onClick={() => handleSelectAgent(agent.id)}
+                            className={`flex w-full items-center gap-2 px-3 py-2 text-left text-sm transition-colors hover:bg-surface-raised ${
+                              isSelectedAgent ? 'bg-surface-raised/70 text-foreground' : 'text-foreground'
+                            }`}
+                          >
+                            <AgentContextAvatar agent={agent} />
+                            <span className="min-w-0 flex-1 truncate">{getAgentDisplayName(agent)}</span>
+                            {isSelectedAgent && <CheckIcon className="h-4 w-4 shrink-0 text-primary" />}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </>
+          ) : (
+            <>
+              {largeAttachmentPreview}
+              {selectedTextSnippetPreview}
+              {browserAnnotationPreview}
+              {steerPreview}
+              {sessionGoalStatusBar}
+              {activeSkillContextRow}
+              {renderMentionTextarea({
+                rows: isCompact ? 1 : 2,
+                placeholder: textareaPlaceholder,
+                style: { minHeight: `${minHeight}px` },
+              })}
+              {mentionPickerOpen && (
+                <MediaMentionPicker
+                  items={mediaLabels}
+                  filter={mentionFilter}
+                  position={mentionPickerPosition}
+                  onSelect={handleMentionSelect}
+                  onDismiss={() => setMentionPickerOpen(false)}
+                />
+              )}
+              <div ref={largeToolbarRef} className={`relative flex items-center justify-between ${largeToolbarGapClass} px-4 ${isCompact ? 'pb-1.5 pt-0.5' : 'pb-2 pt-1.5'}`}>
+                {voiceRecordingUiState.showFooterRecordingStatus && (
+                  <div className="pointer-events-none absolute inset-x-0 top-1/2 z-20 flex -translate-y-1/2 justify-center">
+                    <VoiceInputRecordingStatus
+                      elapsedSeconds={recordingElapsedSeconds}
+                      showHint={!hasPromptText}
+                      partialText={partialTranscript}
+                    />
+                  </div>
+                )}
+                <div ref={poolContainerRef} className={`relative flex min-w-0 flex-1 items-center ${largeToolbarControlGapClass}`}>
+                  {showFolderSelector && (
+                    <>
+                      <div className="flex items-center">
+                        <button
+                          ref={folderButtonRef as React.RefObject<HTMLButtonElement>}
+                          type="button"
+                          onClick={() => setShowFolderMenu(!showFolderMenu)}
+                          className={`flex items-center gap-1.5 pl-2.5 pr-1.5 py-1.5 rounded-lg text-sm transition-colors ${
+                            showFolderRequiredWarning
+                              ? 'ring-1 ring-warning text-warning animate-shake'
+                              : 'text-secondary hover:bg-surface-raised hover:text-foreground'
+                          }`}
+                        >
+                          <FolderIcon className="h-4 w-4 flex-shrink-0" />
+                          <span className="max-w-[150px] truncate text-xs">
+                            {truncatePath(workingDirectory)}
+                          </span>
+                          {workingDirectory && (
+                            <span
+                              role="button"
+                              tabIndex={-1}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleFolderSelect('');
+                              }}
+                              className="flex-shrink-0 ml-0.5 p-0.5 rounded hover:bg-black/10 dark:hover:bg-white/10 transition-colors"
+                            >
+                              <XMarkIcon className="h-3 w-3" />
+                            </span>
+                          )}
+                        </button>
+                      </div>
+                      <FolderSelectorPopover
+                        isOpen={showFolderMenu}
+                        onClose={() => setShowFolderMenu(false)}
+                        onSelectFolder={handleFolderSelect}
+                        anchorRef={folderButtonRef as React.RefObject<HTMLElement>}
+                        customRecentFolders={showFolderSelector && workingDirectory?.trim() ? [workingDirectory] : undefined}
+                      />
+                      {showFolderRequiredWarning && (
+                        <div className="absolute left-0 top-full mt-1 px-2 py-1 rounded-md bg-surface-raised text-warning text-xs whitespace-nowrap animate-fade-in-up shadow-subtle z-10">
+                          {i18nService.t('coworkSelectFolderFirst')}
+                        </div>
+                      )}
+                    </>
+                  )}
+                  {voiceRecordingUiState.showLargeInputControls && largeInputToolActions}
+                </div>
+                <div className={`flex min-w-0 items-center ${largeToolbarControlGapClass}`}>
+                  {contextUsageControl}
+                  {voiceRecordingUiState.showLargeModelSelector && largeModelSelector}
+                  {largeVoiceInputButton}
+                  {largeSendButton}
+                </div>
+              </div>
+            </>
+          )
+        ) : (
+          <>
+            {renderMentionTextarea({
+              rows: 1,
+              placeholder,
+              wrapperClassName: 'relative flex-1',
+            })}
+            {mentionPickerOpen && (
+              <MediaMentionPicker
+                items={mediaLabels}
+                filter={mentionFilter}
+                position={mentionPickerPosition}
+                onSelect={handleMentionSelect}
+                onDismiss={() => setMentionPickerOpen(false)}
+              />
+            )}
+
+            {!remoteManaged && (
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={handleAddFile}
+                  className="flex h-7 w-7 flex-shrink-0 items-center justify-center rounded-lg text-secondary hover:bg-surface-raised hover:text-foreground transition-colors"
+                  title={i18nService.t('coworkAddFile')}
+                  aria-label={i18nService.t('coworkAddFile')}
+                  disabled={disabled || isAddingFile || voiceInputLocksEditing}
+                >
+                  <PaperClipIcon className="h-5 w-5" />
+                </button>
+                {renderVoiceInputButton(
+                  'flex h-7 w-7 flex-shrink-0 items-center justify-center rounded-full',
+                  'h-5 w-5',
+                )}
+              </div>
+            )}
+
+            {isStreaming ? (
+              <div className="flex flex-shrink-0 items-center gap-3">
+                {contextUsageControl}
+                <button
+                  type="button"
+                  onClick={handleStopClick}
+                  className="flex h-[34px] w-[34px] items-center justify-center rounded-full transition-all hover:opacity-90 active:scale-95 focus:outline-none focus:ring-2 focus:ring-primary/40"
+                  aria-label={stopButtonLabel}
+                  title={stopButtonLabel}
+                >
+                  <TaskPauseIcon className="h-[34px] w-[34px]" aria-hidden="true" />
+                </button>
+              </div>
+            ) : (
+              <div className="flex flex-shrink-0 items-center gap-3">
+                {contextUsageControl}
+                <button
+                  type="button"
+                  onClick={() => handleSubmit('button')}
+                  disabled={!canSubmit}
+                  className={`flex h-7 w-7 flex-shrink-0 items-center justify-center rounded-full transition-all ${
+                    canSubmit
+                      ? 'bg-neutral-950 text-white shadow-subtle hover:bg-neutral-800 active:scale-95 dark:bg-white dark:text-neutral-950 dark:hover:bg-neutral-200'
+                      : 'cursor-not-allowed bg-neutral-300 text-white dark:bg-neutral-700 dark:text-neutral-500'
+                  }`}
+                  aria-label={i18nService.t('sendMessage')}
+                  title={sendButtonTitle}
+                >
+                  <ArrowUpIcon className="h-[17px] w-[17px]" />
+                </button>
+              </div>
+            )}
+          </>
+        )}
+      </div>
+      {readOnlyContextRow}
+      {showChatLoginExperiencePrompt && (
+        <ChatLoginExperienceModal
+          loginPending={chatLoginExperiencePending}
+          onClose={() => {
+            setShowChatLoginExperiencePrompt(false);
+            setChatLoginExperiencePending(false);
+          }}
+          onStart={() => { void handleChatLoginExperienceStart(); }}
+        />
+      )}
+      {modelAccessPrompt && (
+        <ModelAccessPromptModal
+          promptKind={modelAccessPrompt}
+          onClose={() => setModelAccessPrompt(null)}
+        />
+      )}
+      {showVoiceLoginPrompt && (
+        <ModelAccessPromptModal
+          promptKind={ModelAccessPromptKind.Login}
+          titleKey="voiceInputLoginTitle"
+          descriptionKey="voiceInputLoginDesc"
+          showLearnMore={false}
+          onClose={() => setShowVoiceLoginPrompt(false)}
+        />
+      )}
+      {showVoiceQuotaPrompt && (
+        <Modal
+          onClose={() => setShowVoiceQuotaPrompt(false)}
+          overlayClassName="fixed inset-0 z-[10050] flex items-center justify-center modal-backdrop px-4"
+          className="modal-content w-full max-w-sm rounded-2xl border border-border bg-surface p-5 shadow-modal"
+        >
+          <div className="flex items-start justify-between gap-4">
+            <div>
+              <div className="text-base font-semibold leading-6 text-foreground">
+                {i18nService.t('voiceInputQuotaExhaustedTitle')}
+              </div>
+              <div className="mt-1.5 text-sm leading-5 text-secondary">
+                {voiceQuotaDescription}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowVoiceQuotaPrompt(false)}
+              className="-mr-1 -mt-1 rounded-lg p-1 text-secondary transition-colors hover:bg-surface-raised hover:text-foreground"
+              aria-label={i18nService.t('close')}
+            >
+              <XMarkIcon className="h-5 w-5" />
+            </button>
+          </div>
+          <button
+            type="button"
+            onClick={() => { void handleVoiceQuotaPrimary(); }}
+            className="mt-5 w-full rounded-lg bg-primary px-3 py-2.5 text-sm font-medium text-white transition-colors hover:bg-primary/90"
+          >
+            {i18nService.t(isAsrSubscribed ? 'voiceInputQuotaAcknowledge' : 'voiceInputUpgradeSubscription')}
+          </button>
+        </Modal>
+      )}
+    </div>
+  );
+  }
+);
+
+CoworkPromptInput.displayName = 'CoworkPromptInput';
+
+export default CoworkPromptInput;
