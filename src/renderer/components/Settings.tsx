@@ -5557,7 +5557,7 @@ const Settings: React.FC<SettingsProps> = ({
   return (
     <Modal
       onClose={guardedClose}
-      overlayClassName="fixed inset-0 z-[99999] modal-backdrop flex items-center justify-center p-3 sm:p-4"
+      overlayClassName="fixed inset-0 z-[3000] modal-backdrop flex items-center justify-center p-3 sm:p-4"
       className="w-[calc(100vw-1.5rem)] min-w-0 sm:w-[85vw] max-w-[1200px]"
     >
       <SkinPresentationScope
