@@ -4948,7 +4948,6 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkOpenClawRunning: 'NextWork engine is ready',
     engineStartingTitle: 'Starting AI engine',
     engineStartingSlowHint:
-engineStartingSlowHint:
       'Preparing the runtime or recovering the gateway. First launch and upgrades may take longer.',
     engineRestartingHint: 'Engine is restarting, please wait...',
     coworkOpenClawQuickRepair: 'Quick Repair',
