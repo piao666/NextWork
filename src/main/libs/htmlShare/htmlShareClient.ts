@@ -444,12 +444,16 @@ export async function updateHtmlShare(
   form.set('sourceType', input.sourceType);
   appendHtmlShareFormData(form, input, buffer);
 
+  const uploadStartedAt = Date.now();
   const response = await fetchWithAuth(`${serverBaseUrl}/api/html-shares/${encodeURIComponent(shareId)}`, {
     method: 'PUT',
     body: form,
   });
   const payload = (await response.json().catch((): null => null)) as HtmlShareApiResponse | null;
   const result = payload ? buildHtmlShareResult(payload, publicBaseUrl) : null;
+  console.log(
+    `[ShareTiming] ${shareId} update: PUT returned in ${Date.now() - uploadStartedAt}ms (HTTP ${response.status})`,
+  );
   console.log(
     '[ShareUpdateDiag] PUT response',
     JSON.stringify({

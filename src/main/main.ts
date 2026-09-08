@@ -8964,6 +8964,7 @@ const serverBaseUrl = getAppBackendBaseUrl();
 
   ipcMain.handle(HtmlShareIpc.UpdateFromArtifactFile, async (_event, input: unknown) => {
     let archivePath: string | undefined;
+    const timingReceivedAt = Date.now();
     try {
       const options = sanitizeUpdateFromArtifactFileInput(input);
       const clientSourceKey = buildArtifactShareClientSourceKey(options);
@@ -8975,6 +8976,9 @@ const serverBaseUrl = getAppBackendBaseUrl();
         remoteUrl: options.remoteUrl,
       });
       archivePath = packaged.archivePath;
+      console.log(
+        `[ShareTiming] ${options.shareId} update: packaged in ${Date.now() - timingReceivedAt}ms (${packaged.entryFile}, ${packaged.totalBytes} bytes)`,
+      );
       let diskMtime = 0;
       let diskSize = 0;
       if (options.filePath) {
@@ -9020,6 +9024,9 @@ const serverBaseUrl = getAppBackendBaseUrl();
         },
       );
       rememberHtmlShareCode(clientSourceKey, options.shareId, result.shareCode);
+      console.log(
+        `[ShareTiming] ${options.shareId} update: upload+backend took ${Date.now() - timingReceivedAt}ms total, done`,
+      );
       return { ...result, warnings: packaged.warnings };
     } catch (error) {
       console.error('[HtmlShare] failed to update share from artifact file:', error);

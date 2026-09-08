@@ -338,12 +338,18 @@ const ArtifactFileShareDialog = ({
             {!isPreparing && isCreating && !error && (
               <span role="status">{t('artifactFileShareCreating')}</span>
             )}
+            {!isPreparing && isUpdatingFile && !error && (
+              <span className="inline-flex items-center gap-2" role="status">
+                <LoadingIndicator />
+                {t('htmlShareUpdatingFileHint')}
+              </span>
+            )}
             {!isPreparing && error && (
               <span className="text-red-500" role="alert">
                 {error}
               </span>
             )}
-            {!isPreparing && !error && !isPermissionUpdating && !isCreating && message && (
+            {!isPreparing && !error && !isPermissionUpdating && !isCreating && !isUpdatingFile && message && (
               <span role="status">{message}</span>
             )}
             {!isPreparing && !error && !message && shareCodeUnavailable && (
