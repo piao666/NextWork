@@ -1,6 +1,6 @@
-# OpenClaw source checked into the repo (was a nested clone; now vendored in git).
-# Only the runtime under vendor/openclaw-runtime stays build-script-managed.
-# openclaw/
+# OpenClaw upstream source is ENGINE-sync managed (node_modules ~3.1G, source ~529MB).
+# Colleagues edit it locally via the engine workspace, not via this repo's git.
+openclaw/
 
 build/*
 !build/entitlements.mac.plist
