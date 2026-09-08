@@ -2069,7 +2069,6 @@ const LibraryCloudView: React.FC<LibraryCloudViewProps> = ({
                       className="text-[11px] text-amber-600 dark:text-amber-400"
                       title={i18nService.t('htmlShareCodeUnavailable')}
                     >
-                      —
                     </span>
                   )
                 )}
