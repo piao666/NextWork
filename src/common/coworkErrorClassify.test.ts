@@ -113,6 +113,15 @@ test('billing: HTTP 402', () => {
   expect(classifyError('Request failed with status 402')).toBe('coworkErrorInsufficientBalance');
 });
 
+test('billing: 企业AI工作台 预扣费额度失败 (403 + Chinese balance text)', () => {
+  expect(classifyError('403预扣费额度失败，用户剩余额度：￥0.117648，需要预扣费'))
+    .toBe('coworkErrorInsufficientBalance');
+});
+
+test('billing: 额度失败 without HTTP code', () => {
+  expect(classifyError('预扣费额度失败，用户剩余额度：￥0.000000')).toBe('coworkErrorInsufficientBalance');
+});
+
 // ==================== Input too long ====================
 
 test('input: context length exceeded', () => {

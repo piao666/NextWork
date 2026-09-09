@@ -1181,11 +1181,15 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
                           <button
                             type="button"
                             onClick={() => onOpenAgentConversation?.()}
-                            className="group inline-flex items-center gap-1 px-[8px] py-1 text-xs font-medium rounded-lg text-green-600 dark:text-green-400 bg-green-500/10 hover:bg-[#294AFB] hover:text-white transition-colors"
+                            className="group relative inline-flex items-center gap-1 px-[8px] py-1 text-xs font-medium rounded-lg text-green-600 dark:text-green-400 bg-green-500/10 hover:bg-[#294AFB] hover:text-white transition-colors"
                           >
-                            <CheckCircleIcon className="h-3.5 w-3.5 group-hover:hidden" />
-                            <span className="group-hover:hidden">{i18nService.t('mcpLinked')}</span>
-                            <span className="hidden group-hover:inline">{i18nService.t('mcpGoToChat')}</span>
+                            <span className="inline-flex items-center gap-1 group-hover:opacity-0 transition-opacity">
+                              <CheckCircleIcon className="h-3.5 w-3.5" />
+                              {i18nService.t('mcpLinked')}
+                            </span>
+                            <span className="absolute inset-0 inline-flex items-center justify-center px-[8px] opacity-0 group-hover:opacity-100 transition-opacity whitespace-nowrap">
+                              {i18nService.t('mcpGoToChat')}
+                            </span>
                           </button>
                         ) : (
                           <span className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-medium rounded-lg text-green-600 dark:text-green-400 bg-green-500/10">
