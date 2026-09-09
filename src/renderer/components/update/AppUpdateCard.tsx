@@ -184,12 +184,12 @@ const AppUpdateCard: React.FC<AppUpdateCardProps> = ({
       className={`non-draggable animate-fade-in-up rounded-xl border p-3 shadow-card ${cardTone}`}
       aria-label={`${title} v${latestVersion}`}
     >
-      <div className="flex items-start gap-1.5">
-        <span className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-md ${iconTone}`} aria-hidden="true">
+      <div className="flex items-start">
+        <span className={`mr-1.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-md ${iconTone}`} aria-hidden="true">
           <Icon className="h-4 w-4" />
         </span>
-        <div className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-1.5">
-          <span className="min-w-0 break-words text-sm font-semibold leading-5 text-foreground">
+        <div className="flex min-w-0 flex-1 flex-nowrap items-baseline gap-x-1.5">
+          <span className="min-w-0 truncate text-sm font-semibold leading-5 text-foreground">
             {title}
           </span>
           <span className="shrink-0 text-xs leading-4 text-secondary dark:text-[#8B8FA4]">v{latestVersion}</span>
