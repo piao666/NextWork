@@ -229,6 +229,7 @@ import { registerCoworkSubagentHandlers } from './ipcHandlers/coworkSubagent';
 import { ensureDshEngineReady, registerDshHandlers } from './ipcHandlers/dsh/handlers';
 import { registerKitHandlers } from './ipcHandlers/kits';
 import { registerMcpHandlers } from './ipcHandlers/mcp';
+import { getDshEngineManager } from './libs/dshEngineManager';
 import { registerNimQrLoginHandlers } from './ipcHandlers/nimQrLogin';
 import { registerPermissionIpcHandlers } from './ipcHandlers/permissions/handlers';
 import { registerPluginHandlers } from './ipcHandlers/plugins';
@@ -16444,6 +16445,19 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     });
 
     stopOpenClawTokenProxy();
+
+    // Stop the DSH engine. It is spawned with our own executable
+    // (process.execPath), so an orphaned instance keeps matching the
+    // post-quit installer's `pgrep -f <App.app>` and aborts macOS installs
+    // after 120s. It must be stopped here: runAppCleanupAndExit finishes with
+    // `app.exit()`, which never emits will-quit, so the manager's
+    // kill-on-will-quit hook would never run.
+    currentAppCleanupStep = 'dsh-engine';
+    try {
+      await getDshEngineManager().stop();
+    } catch (error) {
+      console.error('[DSH] Failed to stop engine on quit:', error);
+    }
 
     currentAppCleanupStep = 'store';
     sqliteBackupManager?.stopPeriodicBackupLoop();
