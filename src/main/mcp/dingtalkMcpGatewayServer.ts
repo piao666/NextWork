@@ -429,7 +429,7 @@ server.registerTool('dingtalk_list_servers', {
   // of lines, which overflowed the agent's context so it only saw the first few
   // servers and wrongly concluded capabilities (e.g. "no send-message tool") were
   // absent. inputSchema is now fetched on demand via dingtalk_get_tool_schema.
-  // Descriptions are sliced to 60 chars: even compact, ~700 tools × long Chinese
+  // Descriptions are sliced to 200 chars: even compact, ~700 tools × long Chinese
   // descriptions can still exceed the tool-result size cap, so every char counts.
   // Servers exposing PRIORITY_TOOLS are reordered to the front (stable sort) so a
   // truncated result still shows the daily-use tools first.
@@ -441,15 +441,6 @@ server.registerTool('dingtalk_list_servers', {
             return {
               name: t.name,
               description: (t.description || '').slice(0, 200),
-              // Pass through the tool's inputSchema so the agent knows the exact
-              // parameter names, types and required fields BEFORE calling. Without
-              // this the agent only sees a tool name + short description and has to
-              // brute-force parameter permutations (observed: 37 failed dingtalk_call
-              // retries for a single send), which is both slow (each retry is a
-              // mcp-gw round-trip) and unsafe (a lucky permutation may "succeed" with
-              // malformed args). The schema is already in the tools/list response —
-              // standard MCP returns it — we were just discarding it.
-              inputSchema: t.inputSchema || undefined,
             };
           })
         : [];
@@ -471,6 +462,33 @@ server.registerTool('dingtalk_list_servers', {
   // account, so the agent (and the user reading the receipt) must know who it is
   // BEFORE acting. Receipts must quote this label verbatim.
   return textResult(who + '\n\n' + JSON.stringify(priority.concat(rest), null, 2));
+});
+
+server.registerTool('dingtalk_get_tool_schema', {
+  description: 'Get the inputSchema (exact param names, types, required fields) for ONE DingTalk MCP tool, fetched on demand so the catalog stays compact. After dingtalk_list_servers, call this with the chosen server id + tool name BEFORE constructing args — never guess parameter names. Returns {name, description, inputSchema}.',
+  inputSchema: {
+    server: z.string().min(1).describe('mcp-gw server id (hex or named) — from dingtalk_list_servers'),
+    tool: z.string().min(1).describe('MCP tool name (snake_case), e.g. send_direct_message_as_user / create_personal_todo'),
+  },
+}, async ({ server: srv, tool }) => {
+  if (!srv || !tool) {
+    return textResult('server and tool are required', true);
+  }
+  try {
+    const r = await mcpRpc(srv, 'tools/list', {});
+    const msg = r.msg;
+    if (msg && msg.error) {
+      return textResult(annotateOrgNotAuthorized('mcp-gw error: ' + JSON.stringify(msg.error)), true);
+    }
+    const tools = msg && msg.result && Array.isArray(msg.result.tools) ? msg.result.tools : [];
+    const found = tools.find(function (t) { return t.name === tool; });
+    if (!found) {
+      return textResult('tool "' + tool + '" not found on server ' + srv + '. Available: ' + tools.map(function (t) { return t.name; }).join(', '), true);
+    }
+    return textResult(JSON.stringify({ name: found.name, description: found.description || '', inputSchema: found.inputSchema || null }, null, 2));
+  } catch (e) {
+    return textResult(annotateOrgNotAuthorized('dingtalk_get_tool_schema failed: ' + (e instanceof Error ? e.message : String(e))), true);
+  }
 });
 
 server.registerTool('dingtalk_get_tool_schema', {
