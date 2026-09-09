@@ -1247,6 +1247,12 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   };
   const autoModelActive = !agentModelIsInvalid
     && (!sessionModelOverride || isSameModelRef(sessionModelOverride, agentDefaultModelRef));
+  // auto 开关（switch）：开 = auto（无模型列表，路由生效）；关 = 手选模式（点击弹
+  // 模型列表）。数据层手选 = override ≠ agent 默认（autoModelActive=false，持久）；
+  // 关但未选是 UI 瞬态——记上下文 key（会话 id 或 'home'），切会话自动回到派生态。
+  const manualModelModeContextKey = sessionId ?? 'home';
+  const [manualModelModeKey, setManualModelModeKey] = useState<string | null>(null);
+  const autoModeActive = autoModelActive && manualModelModeKey !== manualModelModeContextKey;
 
   const isCompact = size === 'compact';
   const isLarge = size === 'large' || isCompact;
@@ -3784,74 +3790,116 @@ const effectiveModelIsAvailable = useMemo(() => (
     return () => window.removeEventListener(ConfigServiceEvent.Updated, syncFromConfig);
   }, []);
 
+  // auto → 手选：开关关掉只是 UI 瞬态（等用户在列表里挑模型，数据层不动）；
+  // 手选 → auto：UI 复位，会话若真有 override 则清掉恢复 agent 默认/复杂度路由。
+  // 引擎 sessions.patch 的 model 字段 null = 官方清空语义（schema 与 label/color
+  // 同模式），空字符串会被 NonEmptyString 拒收，勿传 ''。
+  const restoreAutoModelMode = async (): Promise<void> => {
+    setManualModelModeKey(null);
+    if (!sessionId) return;
+    const previousModelOverride = currentSession?.id === sessionId
+      ? currentSession.modelOverride
+      : '';
+    // 数据层本来就是 auto（仅 UI 瞬态回位），无需落库。
+    if (!previousModelOverride) return;
+    const requestId = modelPatchRequestIdRef.current + 1;
+    modelPatchRequestIdRef.current = requestId;
+    setIsPatchingModel(true);
+    logPromptModelSelection(
+      'debug',
+      `switching session ${sessionId} back to auto (clearing model override); was=${previousModelOverride || 'auto'}`,
+    );
+    dispatch(updateCurrentSessionModelOverride({ sessionId, modelOverride: '' }));
+    try {
+      const patchedSession = await coworkService.patchSession(sessionId, { model: null });
+      if (requestId !== modelPatchRequestIdRef.current) return;
+      if (!patchedSession) {
+        dispatch(updateCurrentSessionModelOverride({
+          sessionId,
+          modelOverride: previousModelOverride,
+        }));
+        logPromptModelSelection('warn', `auto switch for session ${sessionId} returned no session`);
+        window.dispatchEvent(new CustomEvent('app:showToast', {
+          detail: i18nService.t('coworkModelSwitchFailed'),
+        }));
+        return;
+      }
+      void coworkService.refreshContextUsage(sessionId, { notifyCompaction: false });
+    } catch (error) {
+      if (requestId === modelPatchRequestIdRef.current) {
+        dispatch(updateCurrentSessionModelOverride({
+          sessionId,
+          modelOverride: previousModelOverride,
+        }));
+        logPromptModelSelection('warn', `auto switch for session ${sessionId} failed: ${error instanceof Error ? error.message : String(error)}`);
+        window.dispatchEvent(new CustomEvent('app:showToast', {
+          detail: i18nService.t('coworkModelSwitchFailed'),
+        }));
+      }
+    } finally {
+      if (requestId === modelPatchRequestIdRef.current) {
+        setIsPatchingModel(false);
+      }
+    }
+  };
+
+  const handleToggleAutoModelMode = (): void => {
+    if (isPatchingModel || isPersistingAgentModel) return;
+    if (autoModeActive) {
+      // ON → OFF：仅进手选 UI 态，等用户挑模型（挑完走正常 patch 流程）
+      setManualModelModeKey(manualModelModeContextKey);
+      return;
+    }
+    void restoreAutoModelMode();
+  };
+
   const largeModelSelector = showModelSelector ? (
     <div ref={modelSelectorGroupRef} className="flex min-w-0 flex-col items-start gap-1">
+      {autoModeActive ? (
+        // auto 常开态：点击只切换开关，不弹模型列表（复杂度路由生效中）。
+        // 视觉对齐 ModelSelector trigger（compact 与常规两档），开关样式抄
+        // ModelThinkingMenu 的 role="switch"。
+        <button
+          type="button"
+          role="switch"
+          aria-checked="true"
+          aria-label="auto"
+          disabled={isPatchingModel || isPersistingAgentModel || modelSelectionRefreshPending}
+          onClick={handleToggleAutoModelMode}
+          className={`flex shrink-0 items-center hover:bg-surface-raised text-foreground transition-colors duration-200 disabled:opacity-70 disabled:cursor-wait ${
+            useHomeContextLayout
+              ? 'gap-1.5 px-2 py-1 rounded-lg'
+              : 'gap-2 px-3 py-1.5 rounded-xl'
+          }`}
+        >
+          <span className={`min-w-0 truncate text-secondary ${
+            useHomeContextLayout ? 'font-normal text-[13px] leading-5' : 'font-medium text-sm'
+          }`}>
+            auto
+          </span>
+          <span
+            aria-hidden="true"
+            className="relative h-5 w-9 shrink-0 rounded-full bg-emerald-500 transition-colors duration-200"
+          >
+            <span className="absolute top-0.5 h-4 w-4 rounded-full bg-white shadow-sm transition-transform duration-200 translate-x-[18px]" />
+          </span>
+        </button>
+      ) : (
       <ModelSelector
         compact={useHomeContextLayout}
         collapsed={false}
         dropdownDirection="up"
         alignDropdownToTriggerEnd={useHomeContextLayout}
         portal={showReadOnlyContext}
-triggerMaxWidth={largeModelTriggerMaxWidth}
+        triggerMaxWidth={largeModelTriggerMaxWidth}
         disabled={isPatchingModel || isPersistingAgentModel || modelSelectionRefreshPending}
-        defaultLabel="auto"
-        value={autoModelActive
-          ? null
-          : agentModelIsInvalid && currentSession?.modelOverride
-            ? { id: '__invalid__', name: currentSession.modelOverride.split('/').pop() || currentSession.modelOverride } as Model
-            : effectiveSelectedModel}
-        highlightModel={agentModelIsInvalid ? null : effectiveSelectedModel}
+        value={agentModelIsInvalid && currentSession?.modelOverride
+          ? { id: '__invalid__', name: currentSession.modelOverride.split('/').pop() || currentSession.modelOverride } as Model
+          : effectiveSelectedModel}
         onChange={async (nextModel, meta: ModelSelectorChangeMeta) => {
           if (isPatchingModel || isPersistingAgentModel) return;
-          // 选 auto（下拉置顶项）：清会话 override 恢复 agent 默认/复杂度路由。
-          // 引擎 sessions.patch 的 model 字段 null = 官方清空语义（schema 与
-          // label/color 同模式），空字符串会被 NonEmptyString 拒收，勿传 ''。
-          if (!nextModel) {
-            if (!sessionId) return;
-            const requestId = modelPatchRequestIdRef.current + 1;
-            modelPatchRequestIdRef.current = requestId;
-            const previousModelOverride = currentSession?.id === sessionId
-              ? currentSession.modelOverride
-              : '';
-            setIsPatchingModel(true);
-            logPromptModelSelection(
-              'debug',
-              `switching session ${sessionId} back to auto (clearing model override); was=${previousModelOverride || 'auto'}`,
-            );
-            dispatch(updateCurrentSessionModelOverride({ sessionId, modelOverride: '' }));
-            try {
-              const patchedSession = await coworkService.patchSession(sessionId, { model: null });
-              if (requestId !== modelPatchRequestIdRef.current) return;
-              if (!patchedSession) {
-                dispatch(updateCurrentSessionModelOverride({
-                  sessionId,
-                  modelOverride: previousModelOverride,
-                }));
-                logPromptModelSelection('warn', `auto switch for session ${sessionId} returned no session`);
-                window.dispatchEvent(new CustomEvent('app:showToast', {
-                  detail: i18nService.t('coworkModelSwitchFailed'),
-                }));
-                return;
-              }
-              void coworkService.refreshContextUsage(sessionId, { notifyCompaction: false });
-            } catch (error) {
-              if (requestId === modelPatchRequestIdRef.current) {
-                dispatch(updateCurrentSessionModelOverride({
-                  sessionId,
-                  modelOverride: previousModelOverride,
-                }));
-                logPromptModelSelection('warn', `auto switch for session ${sessionId} failed: ${error instanceof Error ? error.message : String(error)}`);
-                window.dispatchEvent(new CustomEvent('app:showToast', {
-                  detail: i18nService.t('coworkModelSwitchFailed'),
-                }));
-              }
-            } finally {
-              if (requestId === modelPatchRequestIdRef.current) {
-                setIsPatchingModel(false);
-              }
-            }
-            return;
-          }
+          // auto 已由开关承载，列表不再有 auto 项；回 auto 走开关（restoreAutoModelMode）。
+          if (!nextModel) return;
           const selectedModel = meta.group === ModelSelectorGroup.Server
             ? availableModels.find(model => (
               model.isServerModel
@@ -3923,6 +3971,7 @@ triggerMaxWidth={largeModelTriggerMaxWidth}
           reportModelSelected(selectedModel, meta.group, 'agent', currentAgentId);
         }}
       />
+      )}
       {agentModelIsInvalid && (
         <span className="max-w-60 text-[11px] leading-4 text-red-500">
           {i18nService.t('agentModelInvalidHint')}
