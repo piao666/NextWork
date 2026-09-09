@@ -3,7 +3,7 @@ name: dingtalk-orchestrator
 description: |
   通过钉钉 mcp-gw 网关把跨多个钉钉产品的日常动作串成一句话编排链。当用户想"下班前收尾"、"周一 HR routine"、"PM 周五风险扫描"、"Leader 清审批排节奏"、"销售周末客户跟进+复盘"等岗位级多步流程时启用。底层工具是 dingtalk_call / dingtalk_list_servers（NextWork 自带的 stdio MCP 翻译桥，直接调钉钉 mcp-gw，不依赖本机 dws CLI），覆盖待办、群聊、日历、AI表格、文档、钉盘、听记、通讯录、审批、考勤、日志、DING 等产品。
 official: true
-version: 1.1.0
+version: 1.2.0
 nameZh: 钉钉岗位编排
 descriptionZh: |
   通过钉钉 mcp-gw 网关把跨多个钉钉产品的日常动作串成一句话编排链，覆盖下班收尾、HR 周一 routine、PM 周五风险扫描、Leader 清审批排节奏、销售周末跟进复盘五条岗位链路。
@@ -33,10 +33,10 @@ descriptionZh: |
 
 | 工具 | 用途 |
 |------|------|
-| `dingtalk_list_servers` | **每次编排先调它**。枚举钉钉 mcp-gw 全部产品 server 及各自暴露的 MCP 工具（工具名 + 描述）。返回 `[{server, tools:[{name,description}]}]`。结果在本进程内缓存，只调一次。 |
+| `dingtalk_list_servers` | **每次编排先调它**。枚举钉钉 mcp-gw 全部产品 server 及各自暴露的 MCP 工具（工具名 + 描述 + `inputSchema`）。返回 `[{server, tools:[{name, description, inputSchema}]}]`。结果在本进程内缓存，只调一次。 |
 | `dingtalk_call` | 调一个钉钉 MCP 工具。入参 `server`（mcp-gw server id，从 `dingtalk_list_servers` 拿）+ `tool`（snake_case 工具名）+ `args`（参数对象）。 |
 
-**关键工作流**：工具名不能凭猜——`dingtalk_list_servers` 先拿到实时目录，按产品/描述找到对应工具名，再 `dingtalk_call`。下文五条链给出的是**产品 + 意图**，具体 tool 名以 `dingtalk_list_servers` 实时目录为准。已知工具名（待办产品）：`get_user_todos_in_current_org`（列待办）、`create_personal_todo`（建个人待办）。其余产品的工具名从目录里按描述匹配。
+**关键工作流**：工具名和参数都不能凭猜——`dingtalk_list_servers` 先拿到实时目录，按产品/描述找到对应工具名，**同时读该工具返回的 `inputSchema`**，严格按 schema 里的参数名、类型、required 构造 `args`，再 `dingtalk_call`。禁止穷举参数排列重试：一次 `dingtalk_call` 失败说明 args 不符合 schema，应回去核对 `inputSchema` 修正后最多重试一次，而非换字段名/换收件人字段反复试。下文五条链给出的是**产品 + 意图**，具体 tool 名以 `dingtalk_list_servers` 实时目录为准。已知工具名（待办产品）：`get_user_todos_in_current_org`（列待办）、`create_personal_todo`（建个人待办）。其余产品的工具名从目录里按描述匹配。
 
 ## 安全契约（必须遵守）
 
@@ -115,3 +115,10 @@ descriptionZh: |
 - 执行中：每步完成后简报（建了几个待办、发了哪条消息、排了什么会）。
 - 执行后：给一句话总结 + 下一步建议（如"复盘会已排周五 14:00，风险待办已建 3 条"）。
 - 任何一步报鉴权错：提示用户回 NextWork「MCP 市场」重新扫码连接钉钉，把错误原文和已完成的步骤告诉用户，不要静默跳过。
+
+## 回执保真
+
+- 给用户回执里展示的接收人/群/文档/文件/日程等任何对象名称，必须来自命令真实返回字段，不得用名称相似的其他对象、最近会话/记录里的对象或列表第一条替换用户指名的对象。
+- 回执对象与用户指名不一致时，必须显式标出差异（如"用户指名 NextWork协同群，实际解析到 企业AI工作台协同群"），禁止隐瞒替换。
+- 不得仅凭退出码宣称成功；部分结果、未知投递状态与失败项必须如实保留。
+- 一次 `dingtalk_call` 失败说明 args 不符合该工具 `inputSchema`，应回去核对 `inputSchema` 修正后最多重试一次；禁止换字段名/换收件人字段反复穷举重试。

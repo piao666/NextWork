@@ -440,7 +440,16 @@ server.registerTool('dingtalk_list_servers', {
         ? r.msg.result.tools.map(function (t) {
             return {
               name: t.name,
-              description: (t.description || '').slice(0, 60),
+              description: (t.description || '').slice(0, 200),
+              // Pass through the tool's inputSchema so the agent knows the exact
+              // parameter names, types and required fields BEFORE calling. Without
+              // this the agent only sees a tool name + short description and has to
+              // brute-force parameter permutations (observed: 37 failed dingtalk_call
+              // retries for a single send), which is both slow (each retry is a
+              // mcp-gw round-trip) and unsafe (a lucky permutation may "succeed" with
+              // malformed args). The schema is already in the tools/list response —
+              // standard MCP returns it — we were just discarding it.
+              inputSchema: t.inputSchema || undefined,
             };
           })
         : [];
