@@ -403,8 +403,13 @@ export async function ensureDingtalkDwsAuth(
           },
         });
         // 授权窗右上角挂 ✕ 关闭按钮（远端页面无 close 语义，走 preload 桥 IPC）。
+        // 顶部盖说明横幅：这是第二次授权，得讲清楚"为什么还要再授权、为何还要
+        // 再选企业与人员"，不然用户以为是重复第一步、懵着操作（选对同一账号即可）。
         registerDingtalkAuthCloseChannel();
-        attachDingtalkAuthCloseButton(authWindow);
+        attachDingtalkAuthCloseButton(
+          authWindow,
+          '第二次授权说明：听记/日历/待办等工作台技能由独立的「钉钉工作台 CLI」提供，需再单独授权一次。请选择与刚才扫码同一家企业与账号，点确认即可——仅首次需要选择。',
+        );
       } catch (error) {
         settle({ authenticated: false, performed: true, message: `dws 授权窗创建失败：${error instanceof Error ? error.message : String(error)}` });
         return;

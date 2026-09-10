@@ -43,35 +43,113 @@ export function dingtalkAuthWebPreferences(): Electron.WebPreferences {
   return preload ? { preload } : {};
 }
 
-/** 在授权窗每次页面加载完成后，注入右上角 ✕ 关闭按钮。 */
-export function attachDingtalkAuthCloseButton(authWindow: BrowserWindow): void {
-  authWindow.webContents.on('did-finish-load', () => {
-    // 各页都可能重复触发，注入前先清旧按钮防重复。
+/** 在授权窗每次页面加载完成后，注入右上角 ✕ 关闭按钮。
+ *  注入脚本是纯 JS 模板字符串（executeJavaScript 在页面里是 JS 环境，
+ *  绝不能带 TS 语法，否则整段 reject 被 catch 吞掉、按钮永远出不来）。
+ *  除了 ✕，还做两件事：
+ *   - 把右上角语言切换（class/id 含 lang/语言 且贴近右上角的元素）x 轴左移
+ *     40px，给右上角关闭按钮让位——用户点名要"语言切换往左 40px"。
+ *   - 可选 bannerText：在窗口顶部居中盖一条说明横幅（B 轨二次授权时用来
+ *     解释"为什么还要再授权、为什么还要选企业/人员"，A 轨扫码不传）。
+ *  SPA 页面渲染会把 DOM 换掉，did-finish-load 之外再补 did-navigate-in-page，
+ *  幂等重挂，防丢。 */
+export function attachDingtalkAuthCloseButton(
+  authWindow: BrowserWindow,
+  bannerText?: string,
+): void {
+  const BANNER_JS = JSON.stringify(bannerText ?? null);
+  const inject = (): void => {
+    // 各页都可能重复触发，注入前先清旧元素防重复。
     authWindow.webContents.executeJavaScript(`
-      (() => {
-        const old = document.getElementById('__ddAuthClose__');
-        if (old) old.remove();
-        const btn = document.createElement('button');
+      (function () {
+        var oldBtn = document.getElementById('__ddAuthClose__');
+        if (oldBtn) oldBtn.remove();
+
+        // 右上角 ✕ 关闭按钮（系统标题栏之外的应用内关闭入口）。
+        var btn = document.createElement('button');
         btn.id = '__ddAuthClose__';
         btn.type = 'button';
         btn.setAttribute('aria-label', '关闭');
         btn.textContent = '✕';
-        btn.style.cssText = [
-          'position:fixed', 'top:12px', 'right:48px', 'z-index:2147483647',
-          'width:34px', 'height:34px', 'border:0', 'border-radius:50%',
-          'background:rgba(20,24,32,.55)', 'color:#fff',
-          'font-size:15px', 'line-height:34px', 'text-align:center',
-          'cursor:pointer', 'font-family:-apple-system,"Segoe UI",sans-serif',
-          'box-shadow:0 2px 8px rgba(0,0,0,.28)', 'padding:0',
-        ].join(';');
-        btn.addEventListener('click', () => {
-          const closer = (window as unknown as { dingtalkAuthClose?: () => void }).dingtalkAuthClose;
-          closer?.();
+        btn.style.cssText = 'position:fixed;top:12px;right:14px;z-index:2147483647;' +
+          'width:34px;height:34px;border:0;border-radius:50%;' +
+          'background:rgba(20,24,32,.55);color:#fff;font-size:15px;' +
+          'line-height:34px;text-align:center;cursor:pointer;' +
+          'font-family:-apple-system,"Segoe UI",sans-serif;' +
+          'box-shadow:0 2px 8px rgba(0,0,0,.28);padding:0;';
+        btn.addEventListener('click', function () {
+          if (window.dingtalkAuthClose) window.dingtalkAuthClose();
         });
         document.documentElement.appendChild(btn);
+
+        // 语言切换 x 轴左移 40px：找右上角一带、类名/文本像语言切换的控件，
+        // translateX(-40px) 让位给 ✕。找不到就等 SPA 渲染后再试几次。
+        function shiftLanguageLeft() {
+          var shifted = document.querySelectorAll('[data-dd-lang-shifted]');
+          if (shifted.length) return true;
+          var all = document.querySelectorAll('*');
+          var best = null;
+          var bestArea = 0;
+          for (var i = 0; i < all.length; i++) {
+            var el = all[i];
+            if (el.id === '__ddAuthClose__') continue;
+            var tag = el.tagName;
+            if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'LINK' || tag === 'META') continue;
+            var hint = String(el.className || '') + ' ' + String(el.id || '');
+            if (!/lang|language|translate|切换/i.test(hint)) continue;
+            var r = el.getBoundingClientRect();
+            if (!r.width || !r.height || r.top < 0 || r.bottom > 96) continue;
+            var rightGap = window.innerWidth - r.right;
+            if (rightGap < 0 || rightGap > 180) continue;
+            var text = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+            if (!text || text.length > 60) continue;
+            if (!/中文|English|EN|Language|\\u8bed\\u8a00/i.test(text)) continue;
+            var area = r.width * r.height;
+            if (area > bestArea) { bestArea = area; best = el; }
+          }
+          if (best) {
+            best.style.transform = (best.style.transform || '') === ''
+              ? 'translateX(-40px)'
+              : best.style.transform + ' translateX(-40px)';
+            best.setAttribute('data-dd-lang-shifted', '1');
+            return true;
+          }
+          return false;
+        }
+
+        // 顶部说明横幅（第二次授权为何还要再授权一次/选企业与人员）。
+        var bannerText = ${BANNER_JS};
+        function mountBanner() {
+          var old = document.getElementById('__ddAuthBanner__');
+          if (old) old.remove();
+          if (!bannerText) return;
+          var band = document.createElement('div');
+          band.id = '__ddAuthBanner__';
+          band.textContent = bannerText;
+          band.style.cssText = 'position:fixed;top:12px;left:50%;transform:translateX(-50%);' +
+            'z-index:2147483647;max-width:70%;box-sizing:border-box;' +
+            'background:rgba(255,255,255,.97);border:1px solid #d8e0ea;border-radius:8px;' +
+            'padding:8px 12px;font-size:12px;line-height:1.6;color:#1f2329;' +
+            'box-shadow:0 2px 10px rgba(20,24,32,.12);' +
+            'font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;';
+          document.documentElement.appendChild(band);
+        }
+
+        shiftLanguageLeft();
+        mountBanner();
+        // SPA 缓渲染：语言切换可能晚于首帧出现，最多轮询 8 次补移。
+        var retries = 0;
+        var poll = setInterval(function () {
+          retries += 1;
+          var done = shiftLanguageLeft();
+          if (done || retries >= 8) clearInterval(poll);
+        }, 500);
       })();
-    `).catch(() => {
+    `).catch((reason: unknown) => {
       // 远端页面拒绝注入（极少见）时静默跳过；窗口仍可通过系统标题栏关闭。
+      console.warn('[dingtalk-auth-window] close button inject failed:', reason);
     });
-  });
+  };
+  authWindow.webContents.on('did-finish-load', inject);
+  authWindow.webContents.on('did-navigate-in-page', inject);
 }
