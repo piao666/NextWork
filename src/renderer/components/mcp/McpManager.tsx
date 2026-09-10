@@ -179,9 +179,6 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
     return () => clearInterval(timer);
   }, [refreshDingtalkAuth]);
 
-  const [cliConnecting, setCliConnecting] = useState(false);
-  const [cliHint, setCliHint] = useState('');
-
   useEffect(() => {
     let isActive = true;
     const fetchMarketplace = async () => {
@@ -684,41 +681,6 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
     setIsFormOpen(true);
   };
 
-  // 备选授权：应用内扫码被组织策略卡住 / 用户更愿意走浏览器授权时，
-  // 直接跑 `dws auth login`（主进程会拉起系统浏览器并轮询认证结果）。
-  // 成功后卡片状态由 refreshDingtalkAuth 拉回「已链接」。
-  const handleDingtalkConnectCli = async (entry: McpRegistryEntry) => {
-    reportMcpAction('dingtalk_connect_cli', {
-      source: 'mcp_manager',
-      activeTab,
-      activeCategory,
-      ...getRegistryAnalyticsParams(entry),
-    });
-    setActionError('');
-    setCliHint(i18nService.t('mcpDingtalkConnectCliRunning'));
-    setCliConnecting(true);
-    try {
-      const result = await mcpService.connectDingtalkCli();
-      setCliHint('');
-      if (result.success) {
-        refreshDingtalkAuth();
-        reportMcpAction('dingtalk_connect_cli_success', { source: 'mcp_manager', activeTab, activeCategory, ...getRegistryAnalyticsParams(entry) });
-      } else if (result.code === 'timeout') {
-        setActionError(i18nService.t('mcpDingtalkConnectCliTimeout'));
-      } else if (result.code === 'no_dws') {
-        setActionError(i18nService.t('mcpDingtalkConnectCliNoDws'));
-      } else {
-        setActionError(`${i18nService.t('mcpDingtalkConnectCliFailed')}${result.message ?? ''}`);
-        reportMcpAction('dingtalk_connect_cli_failed', { source: 'mcp_manager', result: 'failed', errorCode: 'dingtalk_connect_cli_failed', ...getRegistryAnalyticsParams(entry) });
-      }
-    } catch (error) {
-      setCliHint('');
-      setActionError(`${i18nService.t('mcpDingtalkConnectCliFailed')}${error instanceof Error ? error.message : ''}`);
-    } finally {
-      setCliConnecting(false);
-    }
-  };
-
   const handleCloseForm = () => {
     reportMcpAction('form_close', {
       source: 'mcp_manager',
@@ -883,13 +845,6 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
           message={actionError}
           onClose={() => setActionError('')}
         />
-      )}
-
-      {cliHint && (
-        <div className="flex items-center gap-2 px-3 py-2 rounded-lg text-xs text-[#294AFB] dark:text-blue-300 bg-[#294AFB]/10">
-          <span className="inline-block w-3 h-3 border-2 border-[#294AFB]/40 border-t-[#294AFB] rounded-full animate-spin" />
-          {cliHint}
-        </div>
       )}
 
       {/* Sticky toolbar: Description + Search + Tabs + Category pills */}
@@ -1263,7 +1218,6 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
                           </span>
                         )
                       ) : isOAuthRegistryEntry(entry) ? (
-                        <>
                         <button
                           type="button"
                           onClick={() => handleInstallFromRegistry(entry)}
@@ -1274,17 +1228,6 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
                             ? i18nService.t(isDingtalkRegistryEntry(entry) ? 'mcpDingtalkConnecting' : 'mcpQichachaConnecting')
                             : i18nService.t(isDingtalkRegistryEntry(entry) ? 'mcpDingtalkConnect' : 'mcpQichachaConnect')}
                         </button>
-                        {isDingtalkRegistryEntry(entry) && (
-                          <button
-                            type="button"
-                            onClick={() => handleDingtalkConnectCli(entry)}
-                            disabled={cliConnecting || connectingRegistryId === entry.id}
-                            className="px-[8px] py-1 text-xs rounded-lg text-secondary hover:text-[#294AFB] dark:hover:text-[#294AFB] transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
-                          >
-                            {cliConnecting ? i18nService.t('mcpDingtalkConnectCliPending') : i18nService.t('mcpDingtalkConnectCli')}
-                          </button>
-                        )}
-                        </>
                       ) : (
                         <button
                           type="button"

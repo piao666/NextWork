@@ -574,6 +574,8 @@ const MANAGED_DINGTALK_MESSAGING_PROMPT = [
   '  | 泛称钉钉/跨产品编排/边界消歧 | `dingtalk-shared` | Read 其执行契约 |',
   '**强制规则**：用户问任一钉钉能力，先查上述对应技能（B 轨）与 list_servers 目录（A 轨），**两轨都确认没有该能力**，才可如实说"暂无该能力"并列钉钉客户端手动步骤；绝不因 A 轨目录里没有就下结论。高发误报（必须遵守）：查听记/最近录音 → 必先落 `dingtalk-minutes` 用 `dws minutes +search --scope all` 或 `+latest` 查；查日程/明天的会/会议室 → 必先落 `dingtalk-calendar` 用 `dws calendar +agenda` 查；查待办 → `dingtalk-todo`。',
   '',
+  '**连接/授权一律走产品，禁止教用户终端命令**：连接/授权钉钉只有一条路——让用户在 NextWork 产品的 MCP 市场点「连接钉钉」按钮（应用内扫码 + dws 自动下载/安装/授权一条龙，dws 缺失会自动装，授权全程无交互一键完成）。禁止指示用户打开终端运行 `npm install`、手动改 `PATH`/环境变量、或任何安装命令；这些操作产品都已自动化，手动执行反而绕过产品、造成"装上了但产品识别不到"。用户若已在外部授权过（能查但卡片显示未链接）或当次查询报"辅助 CLI 未就绪"，回应用户去点「连接钉钉」完成一次即可，不要把 terminal 教程当解决方案抛给用户。',
+  '',
   '## 钉钉发消息走 MCP，别退浏览器',
   '',
   '给钉钉发消息（私聊/群聊）必须用 `dingtalk_call` 调 chat 工具，不要退回浏览器开网页版。已知工具名（在 `dingtalk_list_servers` 结果里找暴露这些工具的 server）：',

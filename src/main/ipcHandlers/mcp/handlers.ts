@@ -360,8 +360,19 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
       //    网关重启（OpenClawConfigImpact.Restart）带新 PATH，B 轨技能即恢复可用。
       const dws = await ensureDingtalkDws();
 
-      // 1. Run the in-app scan-to-authorize flow; persists tokens via safeStorage.
-      await startDingtalkLogin(ownerWindow);
+      // 1. A 轨：应用内扫码授权（dingtalk-token.enc）。这一步是「mcp-gw 网关」这条
+      //    主链路的令牌来源，没它 -> 28 个 server 目录空了。
+      //    注意：用户可能跳过它（组织策略挡了扫码 / 客户已经在外部自己 dws auth login 过），
+      //    我们不因此中断——A 轨失败只是少一条路，B 轨还可以兜底，见 catch 分支。
+      let aTrackAuthed = false;
+      let aTrackError: { code?: string; message?: string } | null = null;
+      try {
+        await startDingtalkLogin(ownerWindow);
+        aTrackAuthed = true;
+      } catch (error) {
+        // 记住 A 轨失败原因（是否用户主动取消/关窗），结束后统一返回给渲染端提示。
+        aTrackError = (error ?? {}) as { code?: string; message?: string };
+      }
 
       // 1.5 B 轨：dws 是独立的一套钉钉 OAuth，刚装的客户机必然未认证。未认证时
       //    直接在应用内弹 loopback 授权窗（复用授权窗样式），完成后 ~/.dws 落令牌，
@@ -369,6 +380,24 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
       let dwsAuth = { authenticated: false, performed: false, message: '未尝试授权' };
       if (dws.present) {
         dwsAuth = await ensureDingtalkDwsAuth(ownerWindow);
+      }
+
+      // 1.6 两轨都失败 / 用户只想要一条能用的路时的兜底判断：
+      //    「已链接」= A 轨令牌有效 或 B 轨 dws 已认证，任一成立这次连接就算成功。
+      //    （客户机常见场景：应用内扫码被管理员关掉，但 dws auth login 浏览器授权是通的，
+      //     此时 A 轨 0 分、B 轨满分——卡片必须照样显示已链接。）
+      const eitherTrackAuthed = aTrackAuthed || dwsAuth.authenticated;
+      if (!eitherTrackAuthed) {
+        // 两轨都没有连接上，把 A 轨的真实失败原因透出去（取消/关窗 -> cancelled 标记，
+        // 渲染端据此抑制红色报错横幅；其余错误给具体文案）。
+        const cancelled = aTrackError?.code === DINGTALK_AUTH_CANCELLED;
+        return {
+          success: false,
+          cancelled,
+          error: cancelled
+            ? undefined
+            : (aTrackError?.message ?? 'Failed to connect DingTalk MCP'),
+        };
       }
 
       // 2. The mcp-gateway stdio MCP server is injected by mcpRuntime at resolve
