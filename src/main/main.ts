@@ -5858,6 +5858,79 @@ if (!gotTheLock) {
     }
   });
 
+  // One-click debug pack for the "调试" button next to the folder selector.
+  // Unlike log:exportZip it needs no save dialog: it writes into
+  // userData/debug-packs and reveals the file in Explorer, so a non-technical
+  // user can hit the button after an error and just send the zip back.
+  ipcMain.handle('debug:collectPack', async (_event, reportJson: unknown) => {
+    try {
+      const manager = getOpenClawEngineManager();
+      const now = new Date();
+      const stamp =
+        `${now.getFullYear()}${padTwoDigits(now.getMonth() + 1)}${padTwoDigits(now.getDate())}` +
+        `-${padTwoDigits(now.getHours())}${padTwoDigits(now.getMinutes())}${padTwoDigits(now.getSeconds())}`;
+      const packDir = path.join(app.getPath('userData'), 'debug-packs');
+      fs.mkdirSync(packDir, { recursive: true });
+      const outputPath = path.join(packDir, ensureZipFileName(`lobsterai-debug-${stamp}.zip`));
+
+      // Stash the renderer report on disk so exportLogsZip can zip it like any
+      // other entry, then remove the temp file afterwards.
+      let reportEntry: Array<{ archiveName: string; filePath: string }> = [];
+      let reportJsonContent = typeof reportJson === 'string' ? reportJson : '';
+      // Merge engine status into the report before writing it out.
+      if (reportJsonContent) {
+        try {
+          const report = JSON.parse(reportJsonContent) as Record<string, unknown>;
+          report.engine = { phase: manager.getStatus().phase };
+          reportJsonContent = JSON.stringify(report, null, 2);
+        } catch {
+          // Keep the original JSON if it is not parseable.
+        }
+      }
+      const reportPath = path.join(app.getPath('temp'), 'lobsterai', `debug-report-${Date.now()}.json`);
+      try {
+        fs.mkdirSync(path.dirname(reportPath), { recursive: true });
+        fs.writeFileSync(reportPath, reportJsonContent, 'utf8');
+        reportEntry = [{ archiveName: 'debug-report.json', filePath: reportPath }];
+      } catch (error) {
+        console.error('[DebugPack] failed to write debug report:', error);
+      }
+
+      const windowsInstallTimingLogEntries = process.platform === 'win32'
+        ? Array.from(new Set([APP_NAME, 'NextWork', 'NextWorkTest', 'LobsterAI']))
+          .map((dirName) => ({
+            archiveName: `${dirName}-install-timing.log`,
+            filePath: path.join(app.getPath('appData'), dirName, 'install-timing.log'),
+          }))
+        : [];
+
+      const archiveResult = await exportLogsZip({
+        outputPath,
+        entries: [
+          ...reportEntry,
+          ...getRecentMainLogEntries(),
+          { archiveName: 'cowork.log', filePath: getCoworkLogPath() },
+          ...getRecentComputerUseLogEntries(),
+          ...manager.getRecentGatewayLogEntries(),
+          ...getRecentOpenClawDailyLogEntries(manager.getOpenClawDailyLogDir()),
+          ...windowsInstallTimingLogEntries,
+        ],
+      });
+
+      try {
+        fs.unlinkSync(reportPath);
+      } catch {
+        // temp cleanup is best-effort
+      }
+
+      shell.showItemInFolder(outputPath);
+      return { success: true, path: outputPath, missingEntries: archiveResult.missingEntries };
+    } catch (error) {
+      console.error('[DebugPack] collect failed:', error);
+      return { success: false, error: error instanceof Error ? error.message : 'Failed to collect debug pack' };
+    }
+  });
+
   // Auto-launch IPC handlers
   ipcMain.handle(AppSettingsIpc.GetAutoLaunch, () => {
     const stored = getStore().get<boolean>('auto_launch_enabled');

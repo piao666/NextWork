@@ -1221,6 +1221,11 @@ contextBridge.exposeInMainWorld('electron', {
     fromRenderer: (level: string, tag: string, message: string) =>
       ipcRenderer.send('log:fromRenderer', level, tag, message),
   },
+  debug: {
+    // One-click debug pack: zips app+engine logs together with the renderer
+    // error report, then reveals the file in the OS file manager.
+    collectPack: (report: unknown) => ipcRenderer.invoke('debug:collectPack', JSON.stringify(report, null, 2)),
+  },
   im: {
     // Configuration
     getConfig: () => ipcRenderer.invoke('im:config:get'),

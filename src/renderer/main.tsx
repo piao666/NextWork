@@ -4,8 +4,14 @@ import ReactDOM from 'react-dom/client';
 import { Provider } from 'react-redux';
 
 import App from './App';
+import { initRendererErrorCapture } from './services/debugCollect';
 import { themeService } from './services/theme';
 import { store } from './store';
+
+// Capture window errors / unhandled rejections / console.error into a ring
+// buffer from the very first frame, so the one-click debug pack can include
+// what happened even after the fact.
+initRendererErrorCapture();
 
 const rootElement = document.getElementById('root');
 if (!rootElement) {
