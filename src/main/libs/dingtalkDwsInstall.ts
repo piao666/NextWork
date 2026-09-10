@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from 'child_process';
-import { app } from 'electron';
+import { randomUUID } from 'crypto';
+import { app, BrowserWindow } from 'electron';
 import { existsSync } from 'fs';
 import { join } from 'path';
 import { coworkLog } from './coworkLogger';
@@ -367,7 +368,7 @@ export async function ensureDingtalkDwsAuth(
           settle({ authenticated: false, performed: true, cancelled: true, message: 'dws 授权窗口已关闭' });
         }
       });
-      authWindow.loadURL(url).catch((error) => {
+      authWindow.loadURL(url).catch((error: unknown) => {
         settle({ authenticated: false, performed: true, message: `dws 授权页加载失败：${error instanceof Error ? error.message : String(error)}` });
       });
     };
