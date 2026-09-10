@@ -34,6 +34,25 @@ const TRANSPORT_BADGE_COLORS: Record<string, string> = {
   http: 'bg-purple-500/10 text-purple-600 dark:text-purple-400',
 };
 
+/** 到期时间值可能是 epoch 毫秒也可能是 ISO 字符串，统一解析成时间戳；解析不了返回 null。 */
+function parseExpiryRaw(value: string): number | null {
+  const t = /^\d+$/.test(value) ? Number(value) : new Date(value).getTime();
+  return Number.isFinite(t) ? t : null;
+}
+
+/** refresh token 剩 5 天内视为临期（与服务端 30 天周期/主进程续期窗口对齐），提示重连续期。 */
+const EXPIRY_RENEW_WINDOW_MS = 5 * 24 * 60 * 60 * 1000;
+function isRefreshExpiring(value: string): boolean {
+  const t = parseExpiryRaw(value);
+  return t !== null && t - Date.now() < EXPIRY_RENEW_WINDOW_MS;
+}
+
+/** 把 epoch 毫秒 / ISO 字符串统一格式化成本地日期，避免 A 轨裸 epoch 数字没法读。 */
+function formatExpiry(value: string): string {
+  const t = parseExpiryRaw(value);
+  return t === null ? value : new Date(t).toLocaleString('zh-CN', { hour12: false });
+}
+
 const LAUNCH_STATUS_COLORS: Record<string, string> = {
   pending: 'bg-gray-500/10 text-gray-600 dark:text-gray-300',
   installing: 'bg-amber-500/10 text-amber-600 dark:text-amber-400',
@@ -1274,13 +1293,13 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
                       {dingtalkCheckError && <div className="text-red-500 mb-1">{dingtalkCheckError}</div>}
                       <div className="font-semibold mb-1">A轨 应用令牌：{dingtalkCheck.app?.authenticated ? '✅ 有效' : '❌ 未授权'}</div>
                       {dingtalkCheck.app?.userName && <div>账号：{dingtalkCheck.app.userName}{dingtalkCheck.app?.corpName ? `（${dingtalkCheck.app.corpName}）` : ''}</div>}
-                      {dingtalkCheck.app?.refreshExpiresAt && <div>refresh 到期：{dingtalkCheck.app.refreshExpiresAt}</div>}
+                      {dingtalkCheck.app?.refreshExpiresAt && <div className={isRefreshExpiring(dingtalkCheck.app.refreshExpiresAt) ? 'text-red-500' : ''}>A轨 refresh 到期：{formatExpiry(dingtalkCheck.app.refreshExpiresAt)}{isRefreshExpiring(dingtalkCheck.app.refreshExpiresAt) ? '（临期，重连续期）' : ''}</div>}
                       {dingtalkCheck.app?.error && <div>状态异常：{dingtalkCheck.app.error}</div>}
                       <div className="font-semibold mt-1 mb-1">B轨 dws CLI：{dingtalkCheck.dws?.auth.authenticated ? '✅ 已认证' : '❌ 未认证'}</div>
                       <div>二进制：{dingtalkCheck.dws?.foundFrom === 'userData' ? 'userData 已装' : dingtalkCheck.dws?.foundFrom === 'path' ? 'PATH 上已有' : `缺失${dingtalkCheck.dws?.binDirExists === false ? '（目录未建）' : ''}`}</div>
                       <div>profiles.json：{dingtalkCheck.dws?.profileFileExists ? '✅ 存在' : '❌ 不存在'}</div>
                       {dingtalkCheck.dws?.auth.userName && <div>dws 账号：{dingtalkCheck.dws.auth.userName}{dingtalkCheck.dws?.auth.corpName ? `（${dingtalkCheck.dws.auth.corpName}）` : ''}</div>}
-                      {dingtalkCheck.dws?.auth.expiresAt && <div>dws refresh 到期：{dingtalkCheck.dws.auth.expiresAt}</div>}
+                      {dingtalkCheck.dws?.auth.expiresAt && <div className={isRefreshExpiring(dingtalkCheck.dws.auth.expiresAt) ? 'text-red-500' : ''}>dws refresh 到期：{formatExpiry(dingtalkCheck.dws.auth.expiresAt)}{isRefreshExpiring(dingtalkCheck.dws.auth.expiresAt) ? '（临期，重连续期）' : ''}</div>}
                     </div>
                   )}
 

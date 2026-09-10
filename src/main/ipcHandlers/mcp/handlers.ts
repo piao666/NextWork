@@ -7,6 +7,7 @@ import { OpenClawConfigImpact } from '../../libs/openclawConfigImpact';
 import type { McpRuntime } from '../../mcp/mcpRuntime';
 import type { McpServerFormData } from '../../mcp/mcpStore';
 import { startQichachaMcpApiKeyLogin } from '../../mcp/qichachaMcpAuth';
+import { hasDingtalkToken } from '../../mcp/dingtalkTokenStore';
 import { ensureDingtalkDws, ensureDingtalkDwsAuth, getDingtalkDwsAuth, getDwsSelfCheckInfo, runDingtalkCliLogin } from '../../libs/dingtalkDwsInstall';
 import {
   DINGTALK_AUTH_CANCELLED,
@@ -471,7 +472,7 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
           try {
             const s = getDingtalkAuthStatus();
             return {
-              tokenFileExists: s.authenticated !== undefined,
+              tokenFileExists: hasDingtalkToken(),
               authenticated: !!s.authenticated,
               corpId: s.corpId ?? null,
               corpName: s.corpName ?? null,

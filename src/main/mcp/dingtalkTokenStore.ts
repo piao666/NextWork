@@ -58,6 +58,15 @@ export function loadDingtalkToken(): DingtalkTokenData | null {
   }
 }
 
+/** 只探测 token 文件是否存在（不读、不解密），供一键自检区分「没扫码/已扫码」。 */
+export function hasDingtalkToken(): boolean {
+  try {
+    return fs.existsSync(tokenFilePath());
+  } catch {
+    return false;
+  }
+}
+
 export function saveDingtalkToken(data: DingtalkTokenData): void {
   const json = JSON.stringify(data);
   const file = tokenFilePath();
