@@ -1247,15 +1247,6 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
                             ? i18nService.t(isDingtalkRegistryEntry(entry) ? 'mcpDingtalkConnecting' : 'mcpQichachaConnecting')
                             : i18nService.t(isDingtalkRegistryEntry(entry) ? 'mcpDingtalkConnect' : 'mcpQichachaConnect')}
                         </button>
-                        {isDingtalkRegistryEntry(entry) && (
-                          <button
-                            type="button"
-                            onClick={() => handleDingtalkSelfCheck()}
-                            className="px-[8px] py-1 text-xs rounded-lg text-secondary border border-secondary/30 hover:border-[#294AFB] hover:text-[#294AFB] dark:hover:text-[#294AFB] transition-colors"
-                          >
-                            测试
-                          </button>
-                        )}
                         </>
                       ) : (
                         <button
@@ -1264,6 +1255,15 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
                           className="px-[8px] py-1 text-xs rounded-lg bg-[#294AFB]/[0.12] dark:bg-surface text-[#294AFB] hover:bg-[#294AFB] dark:hover:bg-[#294AFB] hover:text-white dark:border dark:border-[#294AFB] transition-colors"
                         >
                           {i18nService.t('mcpInstall')}
+                        </button>
+                      )}
+                      {isDingtalkRegistryEntry(entry) && (
+                        <button
+                          type="button"
+                          onClick={() => handleDingtalkSelfCheck()}
+                          className="px-[8px] py-1 text-xs rounded-lg text-secondary border border-secondary/30 hover:border-[#294AFB] hover:text-[#294AFB] dark:hover:text-[#294AFB] transition-colors"
+                        >
+                          测试
                         </button>
                       )}
                     </div>
