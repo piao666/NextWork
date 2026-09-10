@@ -394,6 +394,14 @@ export class LibraryThumbnailRenderer {
     });
     rendererWindow.setMenu(null);
     rendererWindow.setSkipTaskbar(true);
+    // macOS repositions an ordered-in window whose frame is fully outside the
+    // visible frame back onto the active screen, so our -10000 off-screen
+    // parking shows up as a small draggable frameless window (no close button,
+    // devTools disabled). Keep it invisible no matter where the window server
+    // puts it — capturePage reads the window's own frame buffer, so opacity 0
+    // and ignored mouse events don't affect the captured pixels.
+    rendererWindow.setOpacity(0);
+    rendererWindow.setIgnoreMouseEvents(true, { forward: true });
     rendererWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     rendererWindow.webContents.on('will-navigate', event => {
       event.preventDefault();
