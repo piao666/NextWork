@@ -7,7 +7,7 @@ import { OpenClawConfigImpact } from '../../libs/openclawConfigImpact';
 import type { McpRuntime } from '../../mcp/mcpRuntime';
 import type { McpServerFormData } from '../../mcp/mcpStore';
 import { startQichachaMcpApiKeyLogin } from '../../mcp/qichachaMcpAuth';
-import { hasDingtalkToken } from '../../mcp/dingtalkTokenStore';
+import { hasDingtalkToken, loadDingtalkToken } from '../../mcp/dingtalkTokenStore';
 import { ensureDingtalkDws, ensureDingtalkDwsAuth, getDingtalkDwsAuth, runDingtalkCliLogin } from '../../libs/dingtalkDwsInstall';
 import {
   DINGTALK_AUTH_CANCELLED,
