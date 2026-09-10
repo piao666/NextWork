@@ -357,6 +357,7 @@ export class OpenClawEngineManager extends EventEmitter {
   private status: OpenClawEngineStatus;
   private gatewayProcess: GatewayProcess | null = null;
   private readonly gatewayRecentOutput = new WeakMap<GatewayProcess, string[]>();
+  private readonly gatewayStartupTracePrev: { child: GatewayProcess; prevTotal: number }[] = [];
   private readonly gatewayGenerationByProcess = new WeakMap<GatewayProcess, number>();
   private readonly gatewayFailureByProcess = new WeakMap<GatewayProcess, OpenClawGatewayFailureSnapshot>();
   private readonly expectedGatewayExits = new WeakSet<object>();
@@ -2033,12 +2034,38 @@ export class OpenClawEngineManager extends EventEmitter {
 
     // Log elapsed time when gateway emits key startup milestones.
     // This fills the observability gap between "import ok" and "[gateway] ready".
+    // Each `startup trace: <seg> total=<cumMs>ms` line is printed on its own line
+    // with the per-segment increment (delta since the previous trace line), so
+    // startup phase costs are visible segment by segment.
     const logStartupMilestone = (text: string) => {
       if (!this.gatewaySpawnedAt) return;
+      const elapsed = Date.now() - this.gatewaySpawnedAt;
       if (/\[gateway\]/.test(text)) {
-        const elapsed = Date.now() - this.gatewaySpawnedAt;
         const summary = text.replace(/\n+$/g, '').split('\n')[0].trim();
         console.log(`[OpenClaw] startup milestone (${elapsed}ms since spawn): ${summary}`);
+      }
+      for (const line of text.split(/\r?\n/)) {
+        const traceMatch = line.match(
+          /startup trace: ([^ ]+) [^\n]*?total=([0-9.]+)ms/,
+        );
+        if (!traceMatch) continue;
+        const seg = traceMatch[1];
+        const cumMs = parseFloat(traceMatch[2]);
+        let prev: number | undefined;
+        for (const holder of this.gatewayStartupTracePrev) {
+          if (holder.child === child) prev = holder.prevTotal;
+        }
+        const delta = prev === undefined ? cumMs : cumMs - prev;
+        if (prev === undefined) {
+          this.gatewayStartupTracePrev.push({ child, prevTotal: cumMs });
+        } else {
+          for (const holder of this.gatewayStartupTracePrev) {
+            if (holder.child === child) holder.prevTotal = cumMs;
+          }
+        }
+        console.log(
+          `[OpenClaw] startup trace: ${seg} +${delta.toFixed(0)}ms (cum ${cumMs.toFixed(0)}ms, ${elapsed}ms since spawn)`,
+        );
       }
     };
 

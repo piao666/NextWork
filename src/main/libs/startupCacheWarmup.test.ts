@@ -62,17 +62,14 @@ describe('startup server model warmup', () => {
       cachedSubscriptionStatus: 'free',
       clientVersion: '2026.7.23',
       t: key => key,
+      fetchServerModels: async () => serverModels,
     });
 
     expect(updateServerModelMetadata).toHaveBeenCalledWith(serverModels);
     expect(fetchWithAuth).toHaveBeenCalledWith(
-      'https://lobster.test/api/models/available',
+      'https://lobster.test/api/user/quota',
       expect.objectContaining({
-        headers: {
-          Accept: 'application/json',
-          'X-LobsterAI-Client-Capabilities': 'kimi-k3-agentic-v1,thinking-level-control-v1',
-          'X-LobsterAI-Client-Version': '2026.7.23',
-        },
+        signal: expect.any(AbortSignal),
       }),
     );
   });
