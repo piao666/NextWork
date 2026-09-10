@@ -57,7 +57,7 @@ export function attachDingtalkAuthCloseButton(authWindow: BrowserWindow): void {
         btn.setAttribute('aria-label', '关闭');
         btn.textContent = '✕';
         btn.style.cssText = [
-          'position:fixed', 'top:14px', 'right:14px', 'z-index:2147483647',
+          'position:fixed', 'top:12px', 'right:48px', 'z-index:2147483647',
           'width:34px', 'height:34px', 'border:0', 'border-radius:50%',
           'background:rgba(20,24,32,.55)', 'color:#fff',
           'font-size:15px', 'line-height:34px', 'text-align:center',

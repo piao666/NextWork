@@ -415,7 +415,7 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
       const mcpRuntime = getMcpRuntime();
       const servers = mcpRuntime.getStore().listServers();
       syncMcpConfig(syncOpenClawConfig, 'dingtalk-mcp-connected');
-      return { success: true, servers, dws: { ...dws, authenticated: dwsAuth.authenticated, message: dwsAuth.message } };
+      return { success: true, servers, dws: { ...dws, authenticated: dwsAuth.authenticated, performed: dwsAuth.performed, message: dwsAuth.message } };
     } catch (error) {
       // User closed the auth window or let it time out — not a real failure.
       // Flag it so the renderer can suppress the red error banner.

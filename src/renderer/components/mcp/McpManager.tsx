@@ -662,14 +662,21 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
         // 钉钉工作台 CLI（dws，B 轨 skill 运行时）自动下载/授权结果：
         // 全部就绪正常静默；失败不阻断连接（A 轨不依赖它），但要让用户知道
         // 听记/日历/待办等 B 轨技能当前状态，而不是像以前那样去终端手动装。
-        const dwsInfo = (result as { dws?: { present: boolean; installed: boolean; authenticated?: boolean; message: string } }).dws;
+        const dwsInfo = (result as { dws?: { present: boolean; installed: boolean; authenticated?: boolean; performed?: boolean; message: string } }).dws;
         if (isDingtalk && dwsInfo) {
           if (!dwsInfo.present) {
             console.warn(`[MCP] dws unavailable:`, dwsInfo.message);
             setActionError(`钉钉已连接，但工作台 CLI 自动下载失败：${dwsInfo.message}。听记/日历等辅助能力将不可用，请稍后重试连接。`);
-          } else if (dwsInfo.authenticated === false) {
+          } else if (dwsInfo.authenticated === false && dwsInfo.performed !== false) {
+            // 真去授权了但没完成（关窗/超时/失败）——如实提示可再试。
+            const reason = (dwsInfo.message && dwsInfo.message !== '未尝试授权') ? `（${dwsInfo.message}）` : '';
             console.warn(`[MCP] dws unauthenticated:`, dwsInfo.message);
-            setActionError(`钉钉已连接，但钉钉工作台未完成授权${dwsInfo.message ? `（${dwsInfo.message}）` : ''}。听记/日历等辅助能力需先授权，可重新点连接或点卡片上的浏览器授权。`);
+            setActionError(`钉钉已连接，但钉钉工作台授权未完成${reason}。听记/日历等辅助能力暂不可用，可点卡片上的「浏览器授权」再次尝试。`);
+          } else if (dwsInfo.authenticated === false) {
+            // A 轨已连上、B 轨按一窗制主动跳过，不是失败——用中性话术说明，
+            // 不弹错误口吻，需要时再补授权即可，不影响已连上的钉钉使用。
+            console.log(`[MCP] dws auth skipped (A-track already linked):`, dwsInfo.message);
+            setActionError(`钉钉已连接。听记/日历等工作台技能首次使用需再授权一次，需要时点卡片上的「浏览器授权」即可（不影响已连上的钉钉）。`);
           }
         }
         reportMcpAction(`${actionBase}_success`, {

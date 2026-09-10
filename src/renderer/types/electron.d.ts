@@ -466,6 +466,8 @@ export interface McpDingtalkDwsInfo {
   installed: boolean;
   /** 连接流程内是否完成了 dws 认证（B 轨辅助能力可用） */
   authenticated?: boolean;
+  /** 本次是否真的走了 dws 授权流程（false = 因 A 轨已连上主动跳过，非失败） */
+  performed?: boolean;
   message: string;
 }
 
