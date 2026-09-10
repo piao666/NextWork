@@ -336,6 +336,17 @@ export async function ensureDingtalkDws(
 const DWS_AUTH_LOGIN_TIMEOUT_MS = 5 * 60 * 1000;
 // dws auth login 输出里的 authorize URL（loopback redirect 指向它自己起的端口）。
 const DWS_AUTH_URL_RE = /https:\/\/login\.dingtalk\.com\/oauth2\/auth\?[^\s"'<>]+/;
+// refresh token 服务端定死 30 天且不可配置（见记忆 [[dingtalk-mcp-layer-split]]）。
+// 剩 5 天内时「已认证秒回」要继续生效的话，B 轨在 refresh 过期后就永久静默挂掉，
+// 用户点连接又因为 authenticated 老被跳过 → 这里按到期窗口强制重走授权续期一次。
+const DWS_AUTH_RENEW_MS = 5 * 24 * 60 * 60 * 1000;
+
+/** dws auth status 吐的 expires_at 是 ISO 本地时区字符串，解析成毫秒；解析不了返回 null。 */
+export function parseDwsRefreshExpiry(expiresAt?: string): number | null {
+  if (!expiresAt) return null;
+  const t = new Date(expiresAt).getTime();
+  return Number.isFinite(t) ? t : null;
+}
 
 export interface DingtalkDwsAuthResult {
   authenticated: boolean;
@@ -347,16 +358,25 @@ export interface DingtalkDwsAuthResult {
 
 /**
  * 确保 dws 已认证；未认证时弹出应用内授权窗走 loopback login，等 auth status 转真。
- * - 已认证 → 秒回 performed:false。
+ * - 已认证且 refresh 未临期 → 秒回 performed:false。
+ * - 已认证但 refresh 剩 <5 天 → 不秒回，强制走一遍授权续期（30 天刷新周期服务端定死，
+ *   不续 B 轨会在过期后静默挂掉，而卡片因 authenticated 恒跳过低）。
  * - 授权成功 → performed:true, authenticated:true。
- * - 用户关窗/超时/失败 → authenticated:false 不抛异常（A 轨不依赖 dws）。
+ * - 用户关窗/超时/失败 → authenticated:false（续期失败时透出原状态，避免把好端端的认证降级）。
  */
 export async function ensureDingtalkDwsAuth(
   parentWindow?: BrowserWindow | null,
   onMessage?: (message: string) => void,
 ): Promise<DingtalkDwsAuthResult> {
-  if (getDingtalkDwsAuth().authenticated) {
-    return { authenticated: true, performed: false, message: 'dws 已认证' };
+  const auth = getDingtalkDwsAuth();
+  if (auth.authenticated) {
+    const expiry = parseDwsRefreshExpiry(auth.expiresAt);
+    const nearExpiry = expiry !== null && expiry - Date.now() < DWS_AUTH_RENEW_MS;
+    if (!nearExpiry) {
+      return { authenticated: true, performed: false, message: 'dws 已认证' };
+    }
+    coworkLog('INFO', 'dingtalk-dws', `dws refresh token 临期（${auth.expiresAt}），强制续期授权`);
+    onMessage?.('钉钉工作台令牌即将到期，需再授权一次续期（听记/日历/待办等辅助能力）…');
   }
   const command = resolveDwsCommand();
   if (!command) {
@@ -383,6 +403,24 @@ export async function ensureDingtalkDwsAuth(
       resolve(result);
     };
 
+    // 授权没走完（关窗/超时/进程出错）时先重新探测一次：
+    // 这次可能是「refresh 临期强制续期」，旧令牌当下仍有效——不能把还活着的
+    // 认证打成 false（ConnectDingtalk 里 eitherTrackAuthed 会因此误判整次失败）。
+    const settleWithProbe = (cancelled: boolean, reason: string): void => {
+      clearDingtalkDwsAuthCache();
+      const info = getDingtalkDwsAuth();
+      if (info.authenticated) {
+        settle({
+          authenticated: true,
+          performed: true,
+          cancelled,
+          message: `dws 授权未完成（${reason}），已沿用原有令牌`,
+        });
+      } else {
+        settle({ authenticated: false, performed: true, cancelled, message: `dws 授权未完成：${reason}` });
+      }
+    };
+
     const openAuthWindow = (url: string): void => {
       try {
         authWindow = new BrowserWindow({
@@ -405,7 +443,7 @@ export async function ensureDingtalkDwsAuth(
       authWindow.on('closed', () => {
         authWindow = null;
         if (!settled) {
-          settle({ authenticated: false, performed: true, cancelled: true, message: 'dws 授权窗口已关闭' });
+          settleWithProbe(true, '授权窗口已关闭');
         }
       });
       authWindow.loadURL(url).catch((error: unknown) => {
@@ -414,7 +452,7 @@ export async function ensureDingtalkDwsAuth(
     };
 
     const timer = setTimeout(() => {
-      settle({ authenticated: false, performed: true, cancelled: true, message: 'dws 授权超时，请重新点连接' });
+      settleWithProbe(true, '授权超时，请重新点连接');
     }, DWS_AUTH_LOGIN_TIMEOUT_MS);
 
     try {
@@ -441,7 +479,7 @@ export async function ensureDingtalkDwsAuth(
     child.stdout?.on('data', onData);
     child.stderr?.on('data', onData);
     child.on('error', (error) => {
-      settle({ authenticated: false, performed: true, message: `dws 授权失败：${error.message}` });
+      settleWithProbe(false, `dws 授权进程失败：${error.message}`);
     });
     child.on('close', (code) => {
       // dws login 完成会自行退出；关窗/超时分支已在上面的 settle 处理。
@@ -454,11 +492,7 @@ export async function ensureDingtalkDwsAuth(
           message: `dws 已认证（${info.userName ?? info.corpName ?? '钉钉账号'}）`,
         });
       } else {
-        settle({
-          authenticated: false,
-          performed: true,
-          message: `dws 授权未完成（exit=${code ?? '?'} ${(output || '').trim().slice(0, 160) || ''}`.trim() + '）',
-        });
+        settleWithProbe(false, `dws 授权未完成（exit=${code ?? '?'}）`);
       }
     });
   });
