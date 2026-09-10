@@ -464,6 +464,8 @@ export interface McpDingtalkDwsInfo {
   present: boolean;
   /** 本次是否新安装 */
   installed: boolean;
+  /** 连接流程内是否完成了 dws 认证（B 轨辅助能力可用） */
+  authenticated?: boolean;
   message: string;
 }
 
@@ -756,6 +758,12 @@ interface IElectronAPI {
     }>;
     connectQichacha: () => Promise<{ success: boolean; servers?: McpServerConfigIPC[]; error?: string }>;
     connectDingtalk: () => Promise<{ success: boolean; cancelled?: boolean; servers?: McpServerConfigIPC[]; error?: string; dws?: McpDingtalkDwsInfo }>;
+    connectDingtalkCli: () => Promise<{
+      success: boolean;
+      authenticated?: boolean;
+      code?: 'no_dws' | 'timeout' | 'error';
+      message?: string;
+    }>;
     dingtalkAuthStatus: () => Promise<{
       success: boolean;
       authenticated: boolean;

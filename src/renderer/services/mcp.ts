@@ -232,6 +232,21 @@ class McpService {
     }
   }
 
+  async connectDingtalkCli(): Promise<{
+    success: boolean;
+    authenticated?: boolean;
+    code?: 'no_dws' | 'timeout' | 'error';
+    message?: string;
+  }> {
+    try {
+      return await window.electron.mcp.connectDingtalkCli();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to start DingTalk CLI login';
+      console.error('Failed to start DingTalk CLI login:', error);
+      return { success: false, code: 'error', message };
+    }
+  }
+
   async dingtalkAuthStatus(): Promise<{
     success: boolean;
     authenticated: boolean;

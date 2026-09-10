@@ -76,6 +76,124 @@ export function injectDwsBinDirToPath(env: Record<string, string | undefined>): 
   coworkLog('INFO', 'dingtalk-dws', `Injected dws bin dir into PATH: ${binDir}`);
 }
 
+// ── dws CLI 认证探测 ──────────────────────────────────────────────
+//
+// 客户可能不走应用内扫码，而是自己装 dws 并 `dws auth login`（浏览器 OAuth 授权）。
+// dws 自己的令牌存在它的独立存储（keychain/加密文件）里，我们的 dingtalk-token.enc
+// 完全看不到 → MCP 市场卡片会误判为「未链接」。这里用 `dws auth status`（JSON 输出）
+// 探测 CLI 侧是否已认证，作为链接状态的第二信号源。相关背景见记忆
+// [[dingtalk-mcp-layer-split]] 与 [[dingtalk-sender-is-token-owner]]。
+
+export interface DingtalkDwsAuthInfo {
+  authenticated: boolean;
+  corpId?: string;
+  corpName?: string;
+  userId?: string;
+  userName?: string;
+  /** ISO 字符串（dws 返回本地时区字符串，直接透传不换算）。 */
+  expiresAt?: string;
+}
+
+let dwsAuthCache: { at: number; info: DingtalkDwsAuthInfo } | null = null;
+// `dws auth status` 每次都是 spawn + node 冷启动 + 可能触发 token 刷新，
+// 卡片挂载/配置变更都会调，加个短 TTL 缓存避免反复生起进程。
+const DWS_AUTH_CACHE_MS = 30_000;
+
+/** 找到可调用的 dws（userData 安装版优先，其次 PATH 上的全局版）。 */
+function resolveDwsCommand(): string | null {
+  const installed = getDwsBinaryPath();
+  if (existsSync(installed)) {
+    return process.platform === 'win32' ? `"${installed}"` : installed;
+  }
+  return dwsFoundOnPath() ? 'dws' : null;
+}
+
+/**
+ * 探测 dws CLI 是否已认证。解析 `dws auth status` 的 JSON 输出
+ * （{"success":true,"authenticated":true,"token_valid":true,...}）。
+ * dws 缺失 / 未认证 / 不可解析一律按未认证处理，不抛异常。
+ */
+export function getDingtalkDwsAuth(): DingtalkDwsAuthInfo {
+  const now = Date.now();
+  if (dwsAuthCache && now - dwsAuthCache.at < DWS_AUTH_CACHE_MS) {
+    return dwsAuthCache.info;
+  }
+  const info: DingtalkDwsAuthInfo = { authenticated: false };
+  try {
+    const command = resolveDwsCommand();
+    if (command) {
+      const result = spawnSync(command, ['auth', 'status'], {
+        encoding: 'utf-8',
+        timeout: 8000,
+        windowsHide: true,
+        shell: process.platform === 'win32',
+      });
+      const json = JSON.parse((result.stdout || '').trim());
+      if (json && json.authenticated === true) {
+        info.authenticated = true;
+        info.corpId = typeof json.corp_id === 'string' ? json.corp_id : undefined;
+        info.corpName = typeof json.corp_name === 'string' ? json.corp_name : undefined;
+        info.userId = typeof json.user_id === 'string' ? json.user_id : undefined;
+        info.userName = typeof json.user_name === 'string' ? json.user_name : undefined;
+        info.expiresAt = typeof json.expires_at === 'string' ? json.expires_at : undefined;
+      }
+    }
+  } catch {
+    // dws 缺失或输出不可解析 → 保持未认证
+  }
+  dwsAuthCache = { at: now, info };
+  return info;
+}
+
+/** 清掉认证缓存，让下一次 getDingtalkDwsAuth 重新探测（CLI 登录轮询用）。 */
+export function clearDingtalkDwsAuthCache(): void {
+  dwsAuthCache = null;
+}
+
+export const DINGTALK_CLI_LOGIN_TIMEOUT_MS = 6 * 60 * 1000;
+
+export type DingtalkCliLoginResult =
+  | { success: true; authenticated: boolean }
+  | { success: false; code: 'no_dws' | 'timeout' | 'error'; message: string };
+
+/**
+ * 备选授权方案：跑 `dws auth login` 走 CLI/浏览器 OAuth（应用内扫码被组织
+ * 策略卡住、或客户更愿意在浏览器里授权时的路径）。dws 自己会拉起系统浏览器，
+ * 完成后令牌写进 dws 自己的存储；这里轮询 `dws auth status` 直到认证成功。
+ */
+export async function runDingtalkCliLogin(): Promise<DingtalkCliLoginResult> {
+  const dws = await ensureDingtalkDws();
+  if (!dws.present) {
+    return { success: false, code: 'no_dws', message: dws.message };
+  }
+  const command = resolveDwsCommand();
+  if (!command) {
+    return { success: false, code: 'no_dws', message: '未能定位 dws 可执行文件' };
+  }
+  try {
+    const child = spawn(command, ['auth', 'login'], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      shell: process.platform === 'win32',
+    });
+    child.unref?.();
+  } catch (error) {
+    return { success: false, code: 'error', message: error instanceof Error ? error.message : '启动 dws 授权失败' };
+  }
+  coworkLog('INFO', 'dingtalk-dws', 'dws auth login launched, polling auth status');
+  const deadline = Date.now() + DINGTALK_CLI_LOGIN_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 2000));
+    clearDingtalkDwsAuthCache();
+    if (getDingtalkDwsAuth().authenticated) {
+      coworkLog('INFO', 'dingtalk-dws', 'dws auth login completed');
+      return { success: true, authenticated: true };
+    }
+  }
+  return { success: false, code: 'timeout', message: 'CLI 授权超时，请关闭浏览器窗口后重试' };
+}
+
 /** 定位内置 npm-cli.js：包内 app.asar.unpacked/node_modules/npm 或开发态项目 node_modules。 */
 function resolveNpmCliJs(): string | null {
   const candidates = app.isPackaged
@@ -164,4 +282,143 @@ export async function ensureDingtalkDws(
   coworkLog('INFO', 'dingtalk-dws', `dws installed to ${getDwsBinaryPath()}`);
   onMessage?.('钉钉工作台 CLI 就绪');
   return { present: true, installed: true, message: `dws ${DWS_PACKAGE_VERSION} 已就绪（B 轨技能可用）` };
+}
+
+// ── dws CLI 应用内授权 ─────────────────────────────────────────────
+//
+// 装完 dws 只是有了工具，B 轨技能跑任何查询都要 dws 先 `auth login`（与 A 轨
+// mcp-gw 的扫码是两套独立的钉钉 OAuth 授权，身份都是"这台设备上扫码/授权的那个
+// 钉钉账号"）。这里是用户点「连接钉钉」的第二步：dws 未认证时在应用内弹授权窗，
+// 复用 loopback 流（dws 自己起 127.0.0.1 回调监听），用户扫码/授权后自动回写 ~/.dws
+// 的令牌，无需去终端跑任何命令。
+
+const DWS_AUTH_LOGIN_TIMEOUT_MS = 5 * 60 * 1000;
+// dws auth login 输出里的 authorize URL（loopback redirect 指向它自己起的端口）。
+const DWS_AUTH_URL_RE = /https:\/\/login\.dingtalk\.com\/oauth2\/auth\?[^\s"'<>]+/;
+
+export interface DingtalkDwsAuthResult {
+  authenticated: boolean;
+  /** 本次是否真的走了授权流程（否则是探测到已认证秒回） */
+  performed: boolean;
+  cancelled?: boolean;
+  message: string;
+}
+
+/**
+ * 确保 dws 已认证；未认证时弹出应用内授权窗走 loopback login，等 auth status 转真。
+ * - 已认证 → 秒回 performed:false。
+ * - 授权成功 → performed:true, authenticated:true。
+ * - 用户关窗/超时/失败 → authenticated:false 不抛异常（A 轨不依赖 dws）。
+ */
+export async function ensureDingtalkDwsAuth(
+  parentWindow?: BrowserWindow | null,
+  onMessage?: (message: string) => void,
+): Promise<DingtalkDwsAuthResult> {
+  if (getDingtalkDwsAuth().authenticated) {
+    return { authenticated: true, performed: false, message: 'dws 已认证' };
+  }
+  const command = resolveDwsCommand();
+  if (!command) {
+    return { authenticated: false, performed: false, message: 'dws 不可用' };
+  }
+
+  coworkLog('INFO', 'dingtalk-dws', 'dws not authenticated, starting in-app auth login');
+  onMessage?.('钉钉工作台需要授权一次（听记/日历/待办等辅助能力）…');
+
+  return await new Promise<DingtalkDwsAuthResult>((resolve) => {
+    let settled = false;
+    let child: ReturnType<typeof spawn> | null = null;
+    let authWindow: BrowserWindow | null = null;
+    let output = '';
+
+    const settle = (result: DingtalkDwsAuthResult): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (authWindow && !authWindow.isDestroyed()) authWindow.close();
+      if (child) {
+        try { child.kill(); } catch { /* already gone */ }
+      }
+      resolve(result);
+    };
+
+    const openAuthWindow = (url: string): void => {
+      try {
+        authWindow = new BrowserWindow({
+          width: 960,
+          height: 720,
+          parent: parentWindow || undefined,
+          modal: !!parentWindow,
+          title: '钉钉工作台授权',
+          webPreferences: {
+            contextIsolation: true,
+            nodeIntegration: false,
+            sandbox: true,
+            partition: `dingtalk-dws-auth-${randomUUID()}`,
+          },
+        });
+      } catch (error) {
+        settle({ authenticated: false, performed: true, message: `dws 授权窗创建失败：${error instanceof Error ? error.message : String(error)}` });
+        return;
+      }
+      authWindow.on('closed', () => {
+        authWindow = null;
+        if (!settled) {
+          settle({ authenticated: false, performed: true, cancelled: true, message: 'dws 授权窗口已关闭' });
+        }
+      });
+      authWindow.loadURL(url).catch((error) => {
+        settle({ authenticated: false, performed: true, message: `dws 授权页加载失败：${error instanceof Error ? error.message : String(error)}` });
+      });
+    };
+
+    const timer = setTimeout(() => {
+      settle({ authenticated: false, performed: true, cancelled: true, message: 'dws 授权超时，请重新点连接' });
+    }, DWS_AUTH_LOGIN_TIMEOUT_MS);
+
+    try {
+      child = spawn(command, ['auth', 'login', '--no-browser'], {
+        env: { ...process.env },
+        windowsHide: true,
+        shell: process.platform === 'win32',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (error) {
+      settle({ authenticated: false, performed: true, message: `dws 授权启动失败：${error instanceof Error ? error.message : String(error)}` });
+      return;
+    }
+
+    let urlOpened = false;
+    const onData = (chunk: Buffer | string): void => {
+      output += chunk.toString();
+      const match = DWS_AUTH_URL_RE.exec(output);
+      if (match && !urlOpened) {
+        urlOpened = true;
+        openAuthWindow(match[0]);
+      }
+    };
+    child.stdout?.on('data', onData);
+    child.stderr?.on('data', onData);
+    child.on('error', (error) => {
+      settle({ authenticated: false, performed: true, message: `dws 授权失败：${error.message}` });
+    });
+    child.on('close', (code) => {
+      // dws login 完成会自行退出；关窗/超时分支已在上面的 settle 处理。
+      clearDingtalkDwsAuthCache();
+      const info = getDingtalkDwsAuth();
+      if (info.authenticated) {
+        settle({
+          authenticated: true,
+          performed: true,
+          message: `dws 已认证（${info.userName ?? info.corpName ?? '钉钉账号'}）`,
+        });
+      } else {
+        settle({
+          authenticated: false,
+          performed: true,
+          message: `dws 授权未完成（exit=${code ?? '?'} ${(output || '').trim().slice(0, 160) || ''}`.trim() + '）',
+        });
+      }
+    });
+  });
 }

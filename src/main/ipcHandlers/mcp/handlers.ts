@@ -7,7 +7,7 @@ import { OpenClawConfigImpact } from '../../libs/openclawConfigImpact';
 import type { McpRuntime } from '../../mcp/mcpRuntime';
 import type { McpServerFormData } from '../../mcp/mcpStore';
 import { startQichachaMcpApiKeyLogin } from '../../mcp/qichachaMcpAuth';
-import { ensureDingtalkDws } from '../../libs/dingtalkDwsInstall';
+import { ensureDingtalkDws, ensureDingtalkDwsAuth, getDingtalkDwsAuth, runDingtalkCliLogin } from '../../libs/dingtalkDwsInstall';
 import {
   DINGTALK_AUTH_CANCELLED,
   getDingtalkAuthStatus,
@@ -363,6 +363,14 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
       // 1. Run the in-app scan-to-authorize flow; persists tokens via safeStorage.
       await startDingtalkLogin(ownerWindow);
 
+      // 1.5 B 轨：dws 是独立的一套钉钉 OAuth，刚装的客户机必然未认证。未认证时
+      //    直接在应用内弹 loopback 授权窗（复用授权窗样式），完成后 ~/.dws 落令牌，
+      //    听记/日历/待办等辅助能力就有身份了。失败/关窗不阻断（A 轨不受影响）。
+      let dwsAuth = { authenticated: false, performed: false, message: '未尝试授权' };
+      if (dws.present) {
+        dwsAuth = await ensureDingtalkDwsAuth(ownerWindow);
+      }
+
       // 2. The mcp-gateway stdio MCP server is injected by mcpRuntime at resolve
       //    time (gated on the token we just stored), so there are no marketplace
       //    MCP URLs to register here. Trigger a config resync so OpenClaw picks
@@ -370,7 +378,7 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
       const mcpRuntime = getMcpRuntime();
       const servers = mcpRuntime.getStore().listServers();
       syncMcpConfig(syncOpenClawConfig, 'dingtalk-mcp-connected');
-      return { success: true, servers, dws };
+      return { success: true, servers, dws: { ...dws, authenticated: dwsAuth.authenticated, message: dwsAuth.message } };
     } catch (error) {
       // User closed the auth window or let it time out — not a real failure.
       // Flag it so the renderer can suppress the red error banner.
@@ -385,13 +393,41 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
 
   ipcMain.handle(McpIpcChannel.DingtalkAuthStatus, async () => {
     try {
+      // 链接状态 = 应用内扫码令牌（dingtalk-token.enc）有效 或 dws CLI 已认证。
+      // 客户可能绕过应用内扫码，自己装 dws + `dws auth login`（浏览器授权）先连上，
+      // 此时应用的 token 文件不存在但钉钉实际可用 —— 卡片必须显示「已链接」。
       const status = getDingtalkAuthStatus();
-      return { success: true, ...status };
+      const dwsStatus = getDingtalkDwsAuth();
+      return {
+        success: true,
+        ...status,
+        authenticated: status.authenticated || dwsStatus.authenticated,
+        // 应用 token 缺席时，用 CLI 侧的账号信息兜底展示
+        corpId: status.corpId ?? dwsStatus.corpId,
+        corpName: status.corpName ?? dwsStatus.corpName,
+        userId: status.userId ?? dwsStatus.userId,
+        userName: status.userName ?? dwsStatus.userName,
+        expiresAt: status.expiresAt !== undefined ? new Date(status.expiresAt).toISOString() : dwsStatus.expiresAt,
+        // 标记当前链接走哪条令牌，供卡片细分文案
+        source: status.authenticated ? 'app' : dwsStatus.authenticated ? 'cli' : 'none',
+      };
     } catch (error) {
       return {
         success: false,
         authenticated: false,
         error: error instanceof Error ? error.message : 'Failed to query DingTalk auth status',
+      };
+    }
+  });
+
+  ipcMain.handle(McpIpcChannel.DingtalkConnectCli, async () => {
+    try {
+      return await runDingtalkCliLogin();
+    } catch (error) {
+      return {
+        success: false,
+        code: 'error',
+        message: error instanceof Error ? error.message : 'Failed to start DingTalk CLI login',
       };
     }
   });

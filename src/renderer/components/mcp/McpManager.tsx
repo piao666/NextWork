@@ -172,6 +172,16 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
     refreshDingtalkAuth();
   }, [refreshDingtalkAuth]);
 
+  // 实时监控链接状态：用户可能绕过应用内扫码，随时在外部用 dws CLI 授权/撤销，
+  // 卡片必须能自己拖回来。轻量轮询——dws 侧有 30s TTL 缓存，app token 只读文件。
+  useEffect(() => {
+    const timer = setInterval(() => refreshDingtalkAuth(), 15_000);
+    return () => clearInterval(timer);
+  }, [refreshDingtalkAuth]);
+
+  const [cliConnecting, setCliConnecting] = useState(false);
+  const [cliHint, setCliHint] = useState('');
+
   useEffect(() => {
     let isActive = true;
     const fetchMarketplace = async () => {
@@ -642,13 +652,18 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
         // DingTalk's linked state lives in the auth-status IPC, not the store —
         // refresh it so the card flips to "已链接" immediately after a scan.
         if (isDingtalk) refreshDingtalkAuth();
-        // 钉钉工作台 CLI（dws，B 轨 skill 运行时）自动下载结果：
-        // 已就绪/已装好正常静默；下载失败不阻断连接（A 轨不依赖它），但要让用户知道
-        // 听记/日历/待办等 B 轨技能暂时不可用，而不是像以前那样去终端手动装。
-        const dwsInfo = (result as { dws?: { present: boolean; installed: boolean; message: string } }).dws;
-        if (isDingtalk && dwsInfo && !dwsInfo.present) {
-          console.warn(`[MCP] dws unavailable:`, dwsInfo.message);
-          setActionError(`钉钉已连接，但工作台 CLI 自动下载失败：${dwsInfo.message}。听记/日历等辅助能力将不可用，请稍后重试连接。`);
+        // 钉钉工作台 CLI（dws，B 轨 skill 运行时）自动下载/授权结果：
+        // 全部就绪正常静默；失败不阻断连接（A 轨不依赖它），但要让用户知道
+        // 听记/日历/待办等 B 轨技能当前状态，而不是像以前那样去终端手动装。
+        const dwsInfo = (result as { dws?: { present: boolean; installed: boolean; authenticated?: boolean; message: string } }).dws;
+        if (isDingtalk && dwsInfo) {
+          if (!dwsInfo.present) {
+            console.warn(`[MCP] dws unavailable:`, dwsInfo.message);
+            setActionError(`钉钉已连接，但工作台 CLI 自动下载失败：${dwsInfo.message}。听记/日历等辅助能力将不可用，请稍后重试连接。`);
+          } else if (dwsInfo.authenticated === false) {
+            console.warn(`[MCP] dws unauthenticated:`, dwsInfo.message);
+            setActionError(`钉钉已连接，但钉钉工作台未完成授权${dwsInfo.message ? `（${dwsInfo.message}）` : ''}。听记/日历等辅助能力需先授权，可重新点连接或点卡片上的浏览器授权。`);
+          }
         }
         reportMcpAction(`${actionBase}_success`, {
           source: 'mcp_manager',
@@ -667,6 +682,41 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
     setEditingServer(null);
     setInstallingRegistry(entry);
     setIsFormOpen(true);
+  };
+
+  // 备选授权：应用内扫码被组织策略卡住 / 用户更愿意走浏览器授权时，
+  // 直接跑 `dws auth login`（主进程会拉起系统浏览器并轮询认证结果）。
+  // 成功后卡片状态由 refreshDingtalkAuth 拉回「已链接」。
+  const handleDingtalkConnectCli = async (entry: McpRegistryEntry) => {
+    reportMcpAction('dingtalk_connect_cli', {
+      source: 'mcp_manager',
+      activeTab,
+      activeCategory,
+      ...getRegistryAnalyticsParams(entry),
+    });
+    setActionError('');
+    setCliHint(i18nService.t('mcpDingtalkConnectCliRunning'));
+    setCliConnecting(true);
+    try {
+      const result = await mcpService.connectDingtalkCli();
+      setCliHint('');
+      if (result.success) {
+        refreshDingtalkAuth();
+        reportMcpAction('dingtalk_connect_cli_success', { source: 'mcp_manager', activeTab, activeCategory, ...getRegistryAnalyticsParams(entry) });
+      } else if (result.code === 'timeout') {
+        setActionError(i18nService.t('mcpDingtalkConnectCliTimeout'));
+      } else if (result.code === 'no_dws') {
+        setActionError(i18nService.t('mcpDingtalkConnectCliNoDws'));
+      } else {
+        setActionError(`${i18nService.t('mcpDingtalkConnectCliFailed')}${result.message ?? ''}`);
+        reportMcpAction('dingtalk_connect_cli_failed', { source: 'mcp_manager', result: 'failed', errorCode: 'dingtalk_connect_cli_failed', ...getRegistryAnalyticsParams(entry) });
+      }
+    } catch (error) {
+      setCliHint('');
+      setActionError(`${i18nService.t('mcpDingtalkConnectCliFailed')}${error instanceof Error ? error.message : ''}`);
+    } finally {
+      setCliConnecting(false);
+    }
   };
 
   const handleCloseForm = () => {
@@ -833,6 +883,13 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
           message={actionError}
           onClose={() => setActionError('')}
         />
+      )}
+
+      {cliHint && (
+        <div className="flex items-center gap-2 px-3 py-2 rounded-lg text-xs text-[#294AFB] dark:text-blue-300 bg-[#294AFB]/10">
+          <span className="inline-block w-3 h-3 border-2 border-[#294AFB]/40 border-t-[#294AFB] rounded-full animate-spin" />
+          {cliHint}
+        </div>
       )}
 
       {/* Sticky toolbar: Description + Search + Tabs + Category pills */}
@@ -1206,6 +1263,7 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
                           </span>
                         )
                       ) : isOAuthRegistryEntry(entry) ? (
+                        <>
                         <button
                           type="button"
                           onClick={() => handleInstallFromRegistry(entry)}
@@ -1216,6 +1274,17 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
                             ? i18nService.t(isDingtalkRegistryEntry(entry) ? 'mcpDingtalkConnecting' : 'mcpQichachaConnecting')
                             : i18nService.t(isDingtalkRegistryEntry(entry) ? 'mcpDingtalkConnect' : 'mcpQichachaConnect')}
                         </button>
+                        {isDingtalkRegistryEntry(entry) && (
+                          <button
+                            type="button"
+                            onClick={() => handleDingtalkConnectCli(entry)}
+                            disabled={cliConnecting || connectingRegistryId === entry.id}
+                            className="px-[8px] py-1 text-xs rounded-lg text-secondary hover:text-[#294AFB] dark:hover:text-[#294AFB] transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
+                          >
+                            {cliConnecting ? i18nService.t('mcpDingtalkConnectCliPending') : i18nService.t('mcpDingtalkConnectCli')}
+                          </button>
+                        )}
+                        </>
                       ) : (
                         <button
                           type="button"

@@ -188,6 +188,9 @@ contextBridge.exposeInMainWorld('electron', {
     retryLaunchResolution: (id: string) => ipcRenderer.invoke(McpIpcChannel.RetryLaunchResolution, id),
     fetchMarketplace: () => ipcRenderer.invoke(McpIpcChannel.FetchMarketplace),
     connectQichacha: () => ipcRenderer.invoke(McpIpcChannel.ConnectQichacha),
+    connectDingtalk: () => ipcRenderer.invoke(McpIpcChannel.ConnectDingtalk),
+    connectDingtalkCli: () => ipcRenderer.invoke(McpIpcChannel.DingtalkConnectCli),
+    dingtalkAuthStatus: () => ipcRenderer.invoke(McpIpcChannel.DingtalkAuthStatus),
     onChanged: (callback: () => void) => {
       const handler = () => callback();
       ipcRenderer.on(McpIpcChannel.Changed, handler);
