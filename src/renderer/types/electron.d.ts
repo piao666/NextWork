@@ -775,6 +775,40 @@ interface IElectronAPI {
       refreshExpiresAt?: string;
       error?: string;
     }>;
+    dingtalkSelfCheck: () => Promise<{
+      success: boolean;
+      app?: {
+        tokenFileExists?: boolean;
+        authenticated?: boolean;
+        corpId?: string | null;
+        corpName?: string | null;
+        userId?: string | null;
+        userName?: string | null;
+        expiresAt?: string | null;
+        refreshExpiresAt?: string | null;
+        error?: string | null;
+      };
+      dws?: {
+        present: boolean;
+        installed: boolean;
+        binDir: string;
+        binDirExists: boolean;
+        binaryPath: string;
+        binaryExists: boolean;
+        foundFrom: 'userData' | 'path' | 'none';
+        profileFile: string;
+        profileFileExists: boolean;
+        auth: {
+          authenticated: boolean;
+          corpId?: string;
+          corpName?: string;
+          userId?: string;
+          userName?: string;
+          expiresAt?: string;
+        };
+      };
+      error?: string;
+    }>;
     onChanged: (callback: () => void) => () => void;
   };
   kits: {

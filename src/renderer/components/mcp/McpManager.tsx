@@ -179,6 +179,24 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
     return () => clearInterval(timer);
   }, [refreshDingtalkAuth]);
 
+  // 一键自检：扫码/授权完成后点「测试」按钮，把 A 轨 app 令牌 + B 轨 dws
+  // 全链路状态一次 dump 出来（纯只读），定位到底断在哪一环。
+  const [dingtalkCheck, setDingtalkCheck] = useState<null | {
+    app?: { authenticated?: boolean; corpName?: string | null; userName?: string | null; refreshExpiresAt?: string | null; error?: string | null; tokenFileExists?: boolean };
+    dws?: { present: boolean; binDirExists: boolean; binaryExists: boolean; foundFrom: string; profileFileExists: boolean; auth: { authenticated: boolean; corpName?: string; userName?: string; expiresAt?: string } };
+    error?: string;
+  }>(null);
+  const [dingtalkCheckError, setDingtalkCheckError] = useState('');
+  const handleDingtalkSelfCheck = async () => {
+    setDingtalkCheckError('');
+    const result = await mcpService.dingtalkSelfCheck();
+    if (!result.success) {
+      setDingtalkCheckError(result.error ?? '自检失败');
+      return;
+    }
+    setDingtalkCheck(result);
+  };
+
   useEffect(() => {
     let isActive = true;
     const fetchMarketplace = async () => {
@@ -1218,6 +1236,7 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
                           </span>
                         )
                       ) : isOAuthRegistryEntry(entry) ? (
+                        <>
                         <button
                           type="button"
                           onClick={() => handleInstallFromRegistry(entry)}
@@ -1228,6 +1247,16 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
                             ? i18nService.t(isDingtalkRegistryEntry(entry) ? 'mcpDingtalkConnecting' : 'mcpQichachaConnecting')
                             : i18nService.t(isDingtalkRegistryEntry(entry) ? 'mcpDingtalkConnect' : 'mcpQichachaConnect')}
                         </button>
+                        {isDingtalkRegistryEntry(entry) && (
+                          <button
+                            type="button"
+                            onClick={() => handleDingtalkSelfCheck()}
+                            className="px-[8px] py-1 text-xs rounded-lg text-secondary border border-secondary/30 hover:border-[#294AFB] hover:text-[#294AFB] dark:hover:text-[#294AFB] transition-colors"
+                          >
+                            测试
+                          </button>
+                        )}
+                        </>
                       ) : (
                         <button
                           type="button"
@@ -1239,6 +1268,21 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
                       )}
                     </div>
                   </div>
+
+                  {isDingtalkRegistryEntry(entry) && dingtalkCheck && (
+                    <div className="mt-2 mb-1 px-2.5 py-2 rounded-lg bg-[#294AFB]/[0.06] dark:bg-white/[0.04] text-[11px] leading-[20px] text-secondary whitespace-pre-wrap break-all font-mono">
+                      {dingtalkCheckError && <div className="text-red-500 mb-1">{dingtalkCheckError}</div>}
+                      <div className="font-semibold mb-1">A轨 应用令牌：{dingtalkCheck.app?.authenticated ? '✅ 有效' : '❌ 未授权'}</div>
+                      {dingtalkCheck.app?.userName && <div>账号：{dingtalkCheck.app.userName}{dingtalkCheck.app?.corpName ? `（${dingtalkCheck.app.corpName}）` : ''}</div>}
+                      {dingtalkCheck.app?.refreshExpiresAt && <div>refresh 到期：{dingtalkCheck.app.refreshExpiresAt}</div>}
+                      {dingtalkCheck.app?.error && <div>状态异常：{dingtalkCheck.app.error}</div>}
+                      <div className="font-semibold mt-1 mb-1">B轨 dws CLI：{dingtalkCheck.dws?.auth.authenticated ? '✅ 已认证' : '❌ 未认证'}</div>
+                      <div>二进制：{dingtalkCheck.dws?.foundFrom === 'userData' ? 'userData 已装' : dingtalkCheck.dws?.foundFrom === 'path' ? 'PATH 上已有' : `缺失${dingtalkCheck.dws?.binDirExists === false ? '（目录未建）' : ''}`}</div>
+                      <div>profiles.json：{dingtalkCheck.dws?.profileFileExists ? '✅ 存在' : '❌ 不存在'}</div>
+                      {dingtalkCheck.dws?.auth.userName && <div>dws 账号：{dingtalkCheck.dws.auth.userName}{dingtalkCheck.dws?.auth.corpName ? `（${dingtalkCheck.dws.auth.corpName}）` : ''}</div>}
+                      {dingtalkCheck.dws?.auth.expiresAt && <div>dws refresh 到期：{dingtalkCheck.dws.auth.expiresAt}</div>}
+                    </div>
+                  )}
 
                   <ClampedText text={getRegistryEntryDescription(entry)} className="text-[12px] leading-[22px] text-secondary mb-3" />
 

@@ -35,11 +35,11 @@ export function getDwsToolsDir(): string {
   return join(app.getPath('userData'), 'dws-tools');
 }
 
-function getDwsBinDir(): string {
+export function getDwsBinDir(): string {
   return join(getDwsToolsDir(), 'node_modules', '.bin');
 }
 
-function getDwsBinaryPath(): string {
+export function getDwsBinaryPath(): string {
   return process.platform === 'win32'
     ? join(getDwsBinDir(), 'dws.cmd')
     : join(getDwsBinDir(), 'dws');
@@ -58,6 +58,46 @@ function dwsFoundOnPath(): boolean {
   } catch {
     return false;
   }
+}
+
+function getHomeDwsDir(): string {
+  return join(app.getPath('home'), '.dws');
+}
+
+/**
+ * 一键自检：把 dws 安装/认证/PATH 注入的全链路状态一次 dump 出来，
+ * 供「扫码后点测试按钮」场景直接定位断在哪一环。
+ * 只读探测，不做任何写操作。
+ */
+export function getDwsSelfCheckInfo(): {
+  present: boolean;
+  installed: boolean;
+  binDir: string;
+  binDirExists: boolean;
+  binaryPath: string;
+  binaryExists: boolean;
+  foundFrom: 'userData' | 'path' | 'none';
+  profileFile: string;
+  profileFileExists: boolean;
+  auth: DingtalkDwsAuthInfo;
+} {
+  const binDir = getDwsBinDir();
+  const binaryPath = getDwsBinaryPath();
+  const installed = existsSync(binaryPath);
+  const onPath = dwsFoundOnPath();
+  const profileFile = join(getHomeDwsDir(), 'profiles.json');
+  return {
+    present: installed || onPath,
+    installed,
+    binDir,
+    binDirExists: existsSync(binDir),
+    binaryPath,
+    binaryExists: installed,
+    foundFrom: installed ? 'userData' : onPath ? 'path' : 'none',
+    profileFile,
+    profileFileExists: existsSync(profileFile),
+    auth: getDingtalkDwsAuth(),
+  };
 }
 
 /**

@@ -7,7 +7,7 @@ import { OpenClawConfigImpact } from '../../libs/openclawConfigImpact';
 import type { McpRuntime } from '../../mcp/mcpRuntime';
 import type { McpServerFormData } from '../../mcp/mcpStore';
 import { startQichachaMcpApiKeyLogin } from '../../mcp/qichachaMcpAuth';
-import { ensureDingtalkDws, ensureDingtalkDwsAuth, getDingtalkDwsAuth, runDingtalkCliLogin } from '../../libs/dingtalkDwsInstall';
+import { ensureDingtalkDws, ensureDingtalkDwsAuth, getDingtalkDwsAuth, getDwsSelfCheckInfo, runDingtalkCliLogin } from '../../libs/dingtalkDwsInstall';
 import {
   DINGTALK_AUTH_CANCELLED,
   getDingtalkAuthStatus,
@@ -457,6 +457,40 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
         success: false,
         code: 'error',
         message: error instanceof Error ? error.message : 'Failed to start DingTalk CLI login',
+      };
+    }
+  });
+
+  ipcMain.handle(McpIpcChannel.DingtalkSelfCheck, async () => {
+    try {
+      // 一键自检：扫码/授权完成后点「测试」按钮，把整条链路的现场状态一次
+      // dump 出来，不用再逐个终端命令。只读，不写任何文件。
+      return {
+        success: true,
+        app: (() => {
+          try {
+            const s = getDingtalkAuthStatus();
+            return {
+              tokenFileExists: s.authenticated !== undefined,
+              authenticated: !!s.authenticated,
+              corpId: s.corpId ?? null,
+              corpName: s.corpName ?? null,
+              userId: s.userId ?? null,
+              userName: s.userName ?? null,
+              expiresAt: s.expiresAt ?? null,
+              refreshExpiresAt: s.refreshExpiresAt ?? null,
+              error: null as string | null,
+            };
+          } catch (error) {
+            return { error: error instanceof Error ? error.message : String(error) };
+          }
+        })(),
+        dws: getDwsSelfCheckInfo(),
+      };
+    } catch (error) {
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : 'Failed to self-check DingTalk',
       };
     }
   });
