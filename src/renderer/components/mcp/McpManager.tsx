@@ -139,6 +139,8 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
   const [activeTab, setActiveTab] = useState<McpTab>('installed');
   const [searchQuery, setSearchQuery] = useState('');
   const [actionError, setActionError] = useState('');
+  /** 两轨都连接失败时弹出的强提示（A轨扫码 + B轨dws授权都走不通才触发）。 */
+  const [dingtalkConnectFailed, setDingtalkConnectFailed] = useState('');
   const [pendingDelete, setPendingDelete] = useState<DeleteTarget | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
   const [isFormOpen, setIsFormOpen] = useState(false);
@@ -678,6 +680,14 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
             errorCode: `${actionBase}_failed`,
             ...getRegistryAnalyticsParams(entry),
           });
+          // 钉钉两轨（应用扫码 + dws CLI 授权）全部走不通时，光靠卡片状态
+          // 用户不知道为什么连不上——弹出强提示说明两条路的结果，并给出重试/
+          // 换浏览器授权入口。扫码主动取消（cancelled）除外，那是正常退出。
+          if (isDingtalk && !(result as { cancelled?: boolean }).cancelled) {
+            setDingtalkConnectFailed(
+              `两种方式都没连上：\n· 应用内扫码：${result.error || failedKey}\n· dws 工作台授权：未完成\n\n可稍后重试连接；网络走代理时请检查代理是否可用。`,
+            );
+          }
           return;
         }
         if (result.servers) {
@@ -1262,9 +1272,14 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
                           disabled={connectingRegistryId === entry.id}
                           className="px-[8px] py-1 text-xs rounded-lg bg-[#294AFB]/[0.12] dark:bg-surface text-[#294AFB] hover:bg-[#294AFB] dark:hover:bg-[#294AFB] hover:text-white dark:border dark:border-[#294AFB] transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
                         >
-                          {connectingRegistryId === entry.id
-                            ? i18nService.t(isDingtalkRegistryEntry(entry) ? 'mcpDingtalkConnecting' : 'mcpQichachaConnecting')
-                            : i18nService.t(isDingtalkRegistryEntry(entry) ? 'mcpDingtalkConnect' : 'mcpQichachaConnect')}
+                          {connectingRegistryId === entry.id ? (
+                            <span className="inline-flex items-center gap-1.5">
+                              <span className="h-3 w-3 inline-block animate-spin rounded-full border-2 border-[#294AFB]/30 border-t-[#294AFB] dark:border-white/20 dark:border-t-white" />
+                              {i18nService.t(isDingtalkRegistryEntry(entry) ? 'mcpDingtalkConnecting' : 'mcpQichachaConnecting')}
+                            </span>
+                          ) : (
+                            i18nService.t(isDingtalkRegistryEntry(entry) ? 'mcpDingtalkConnect' : 'mcpQichachaConnect')
+                          )}
                         </button>
                         </>
                       ) : (
@@ -1431,6 +1446,30 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
         </div>
       )}
       </div>
+
+      {/* 钉钉两轨连接全失败弹窗：A轨扫码 + B轨dws授权都没通时的强提示，
+          给用户原因和下一步动作，别让卡片卡在"未链接"上毫无解释。 */}
+      {dingtalkConnectFailed && (
+        <Modal
+          onClose={() => setDingtalkConnectFailed('')}
+          overlayClassName="fixed inset-0 z-50 flex items-center justify-center bg-black/60"
+          className="w-full max-w-sm mx-4 rounded-2xl bg-surface border border-border shadow-2xl p-5"
+        >
+          <div className="text-lg font-semibold text-foreground">钉钉连接失败</div>
+          <p className="mt-2 text-xs text-secondary whitespace-pre-wrap leading-5">
+            {dingtalkConnectFailed}
+          </p>
+          <div className="mt-4 flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setDingtalkConnectFailed('')}
+              className="px-3 py-1.5 text-xs rounded-lg bg-[#294AFB] text-white hover:bg-[#294AFB]/90 transition-colors"
+            >
+              知道了
+            </button>
+          </div>
+        </Modal>
+      )}
 
       {/* Delete confirmation modal */}
       {pendingDelete && (

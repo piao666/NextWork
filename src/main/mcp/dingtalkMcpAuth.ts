@@ -489,6 +489,33 @@ function toTokenData(clientId: string, t: TokenResponse): DingtalkTokenData {
   };
 }
 
+/** 授权窗的成功页：data URL 内联 Html，显示账号/企业并提示即将关闭。 */
+function buildAuthSuccessPageUrl(userName?: string, corpName?: string): string {
+  const who = [trimNonEmpty(userName), trimNonEmpty(corpName)].filter(Boolean).join(' · ');
+  const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><style>
+    body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
+      background:#f5f6ff;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif}
+    .card{text-align:center;padding:48px 56px;background:#fff;border-radius:16px;
+      box-shadow:0 8px 32px rgba(0,0,0,.08)}
+    .ok{font-size:44px;line-height:1}
+    h1{font-size:20px;margin:16px 0 8px;color:#1f2329}
+    p{font-size:13px;color:#6b7280;margin:0}
+  </style></head><body><div class="card">
+    <div class="ok">✅</div>
+    <h1>授权成功</h1>
+    <p>${escapeHtml(who || '钉钉账号')}，窗口即将自动关闭</p>
+  </div></body></html>`;
+  return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
 /**
  * Run the in-app scan-to-authorize flow: fetch client_id, open an isolated
  * BrowserWindow with the DingTalk authorize URL (which renders a QR the user
@@ -566,6 +593,17 @@ export async function startDingtalkLogin(parentWindow?: BrowserWindow | null): P
                 }
               },
             );
+          }
+          // 扫码/授权完成后停一帧展示成功态再关窗——B 轨 dws 的授权页有明确的
+          // 「授权成功」反馈，A 轨之前是收完 code 直接关窗，用户只看到弹窗凭空
+          // 消失。这里在同窗内覆写一个成功页，停留约 1 秒再关闭，两种方式观感对齐。
+          if (authWindow && !authWindow.isDestroyed()) {
+            try {
+              await authWindow.loadURL(buildAuthSuccessPageUrl(tokenData.userName, tokenData.corpName));
+              await new Promise(resolve => setTimeout(resolve, 1200));
+            } catch {
+              // 窗口已被用户手动关掉/加载失败：不影响登录结果，正常收尾。
+            }
           }
           settle(null, {
             corpId: tokenData.corpId,
