@@ -1,4 +1,5 @@
 import { finishCoworkTurn, coworkTrace, markCoworkTurnStart } from './coworkTrace';
+import { recordGatewayConnectionEvent } from './gatewayConnectionDiagnostics';
 import { randomUUID } from 'crypto';
 import { app, BrowserWindow } from 'electron';
 import { EventEmitter } from 'events';
@@ -218,6 +219,7 @@ const OpenClawGatewayEvent = {
 } as const;
 const OpenClawGatewayMethod = {
   ChatAbort: 'chat.abort',
+  ChatHistory: 'chat.history',
   ChatSend: 'chat.send',
   SessionsSubscribe: 'sessions.subscribe',
 } as const;
@@ -303,6 +305,14 @@ type OpenClawChatSendFrameEstimate = {
 
 type ChatSendAttachmentLike = {
   content?: string;
+};
+
+// 紧急回退开关共用的 env 判定（与 sqliteBackupManager 的 isTruthyEnvValue 同语义，
+// 本文件内自持一份避免跨模块依赖）。
+const isTruthyEnvValue = (value: string | undefined): boolean => {
+  if (!value) return false;
+  const normalized = value.trim().toLowerCase();
+  return normalized === '1' || normalized === 'true';
 };
 
 function parseOpenClawGoalCommand(raw: string): { action: OpenClawGoalCommandAction; text: string } | null {
@@ -2590,6 +2600,45 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   private tickWatchdogTimer: ReturnType<typeof setInterval> | null = null;
   private static readonly TICK_WATCHDOG_INTERVAL_MS = 60_000; // check every 60s
   private static readonly TICK_TIMEOUT_MS = 90_000; // 3 tick cycles (30s each) without response → dead
+  // 刀1(热路径误杀修复)：tick 饿死 ≠ 引擎死。重工具/子任务风暴堵引擎事件循环时
+  // tick 停了、进程活得好好的、turn 还在跑——90s 就拆线是误杀（实测工具用例
+  // 34/57/180s 正好撞上）。超阈值先验尸：进程活着就宽限，宽限耗尽或进程死
+  // 才走拆线路径。上限 2 次 ≈ 90s + 2×60s ≈ 4.5 分钟容忍。
+  private tickWatchdogGraceUsed = 0;
+  private static readonly TICK_WATCHDOG_GRACE_MAX = 2;
+  /** process.env 置 1 强制回到"无宽限直接拆线"的旧行为（紧急回退开关）。 */
+  private static readonly TICK_WATCHDOG_GRACE_DISABLED = isTruthyEnvValue(
+    process.env.LOBSTERAI_DISABLE_TICK_WATCHDOG_GRACE,
+  );
+
+  // ── 刀2：容忍式断连状态（tolerant disconnect）────────────────────────────
+  // 引擎 GatewayClient 自带"断开才重连"的无限内部重连（protocol-client 1s→30s
+  // 退避），onHelloOk 每次内部重连握手都会重触发。旧代码 post-handshake onClose
+  // 一律全量 reject turn + stopGatewayClient（掐掉内部重连）→ 用户 turn 报废。
+  // 容忍模式：瞬时类 close 且进程活着时不杀 turn、不 stop 客户端，把重连还给
+  // 引擎客户端；兜底定时器窗口耗尽仍无握手才走旧破坏性路径。进程死了或
+  // LOBSTERAI_DISABLE_TOLERANT_DISCONNECT=1 立即走旧路径。
+  private static readonly TOLERANT_DISCONNECT_DISABLED = isTruthyEnvValue(
+    process.env.LOBSTERAI_DISABLE_TOLERANT_DISCONNECT,
+  );
+  /** 容忍窗口：60s 内引擎客户端自己无限重连通常早成功了；耗尽即判真死。 */
+  private static readonly TOLERANT_RECONNECT_WINDOW_MS = 60_000;
+  private static readonly TRANSIENT_CLOSE_CODES: ReadonlySet<number> = new Set([
+    1000, // normal closure (server-side recycle, often transient in practice)
+    1001, // going away (gateway self-restart / service recycle)
+    1005, // no status code received
+    1006, // abnormal closure (TCP drop — the classic network blip)
+    1011, // server error (often recoverable on retry)
+    4000, // engine client tick timeout (its own watchdog; process usually alive)
+  ]);
+  /** 非零 = 容忍模式激活中；值 = 进入时间戳（用于诊断）。 */
+  private tolerantDisconnectStartedAt: number | null = null;
+  private tolerantDisconnectCloseCode: number | null = null;
+  private tolerantFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  /** 容忍期间被 flush 的 chat.send（sessionId → 原始 params），重连后重发。 */
+  private pendingChatSendReflush: Map<string, Record<string, unknown>> = new Map();
+  /** 已触发过容忍恢复的代际（防同一代重复对账）。 */
+  private tolerantRecoveredGeneration: number | null = null;
 
   /** Throttle state for messageUpdate IPC emissions during streaming */
   private lastMessageUpdateEmitTime: Map<string, number> = new Map();
@@ -5707,6 +5756,9 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     this.startTurnTimeoutWatchdog(sessionId);
 
     const client = this.requireGatewayClient();
+    // 刀2：chatSendParams 提升到 try 外，容忍模式下被 flush 时 catch 里
+    // 需要原始 params 挂到 pendingChatSendReflush 供恢复后重发。
+    let chatSendParams: Record<string, unknown>;
     try {
       console.log('[OpenClawRuntime] chat.send params:', { sessionKey, messageLength: outboundMessage.length, runId });
       console.log('[OpenClawRuntime] chat.send imageAttachments diagnosis:', {
@@ -5728,7 +5780,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       if (attachments) {
         console.log('[OpenClawRuntime] chat.send with attachments:', attachments.length, 'images,', attachments.map(a => ({ type: a.type, mimeType: a.mimeType, contentLength: a.content?.length ?? 0 })));
       }
-      const chatSendParams = {
+      const chatSendParamsValue = {
         sessionKey,
         message: outboundMessage,
         deliver: false,
@@ -5736,6 +5788,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         ...(!this.usesOpenClaw831ConfigSchema() && runCwd ? { cwd: runCwd } : {}),
         ...(attachments ? { attachments } : {}),
       };
+      chatSendParams = chatSendParamsValue;
       assertOpenClawChatSendPayloadWithinLimit(sessionId, chatSendParams, attachments);
       const chatSendStartMs = Date.now();
       firstResponseTiming.chatSendStartedAtMs = chatSendStartMs;
@@ -5762,12 +5815,23 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         this.bindRunIdToTurn(sessionId, returnedRunId);
       }
     } catch (error) {
-      this.cleanupSessionTurn(sessionId);
-      this.store.updateSession(sessionId, { status: 'error' });
-      const message = error instanceof Error ? error.message : String(error);
-      this.emit('error', sessionId, message);
-      this.pendingTurns.delete(sessionId);
-      throw error;
+      // 刀2：容忍模式激活中且 turn 还活着 → chat.send 是被 WS flush 的（断连，
+      // 不是引擎拒了）。不判死：turn 留在 activeTurns，params 挂到
+      // pendingChatSendReflush，恢复握手后 replayHeldChatSends 会查
+      // chat.history（run 已存在 → 续流；不存在 → 同 runId 重发一次）。
+      // 兜底窗口耗尽时 fallbackFromTolerantDisconnect 已走旧报错路径。
+      if (this.shouldHoldChatSendForTolerantReflush() && this.activeTurns.has(sessionId)) {
+        this.holdChatSendForTolerantReflush(sessionId, chatSendParams);
+        // Keep awaiting the completion promise: the turn is still bound and
+        // either the replayed stream or the fallback rejection settles it.
+      } else {
+        this.cleanupSessionTurn(sessionId);
+        this.store.updateSession(sessionId, { status: 'error' });
+        const message = error instanceof Error ? error.message : String(error);
+        this.emit('error', sessionId, message);
+        this.pendingTurns.delete(sessionId);
+        throw error;
+      }
     }
 
     await completionPromise;
@@ -6106,7 +6170,14 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
           console.warn('[OpenClawRuntime] gateway ready callback failed:', error);
         }
         this.lastTickTimestamp = Date.now();
+        this.tickWatchdogGraceUsed = 0;
         this.startTickWatchdog();
+        // 刀2：容忍模式恢复——同一客户端代的内部重连握手成功。清兜底定时器、
+        // 对账每个存活 turn 的 chat.history 缺口、重放被 flush 的 chat.send。
+        if (this.tolerantDisconnectStartedAt != null) {
+          this.recoverFromTolerantDisconnect();
+          void this.replayHeldChatSends();
+        }
       },
       onConnectError: (error: Error) => {
         console.error('[ChannelSync] GatewayClient: onConnectError —', error.message);
@@ -6144,6 +6215,16 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         // If stopGatewayClient() triggered this onClose, don't do anything —
         // the caller is already handling cleanup and may be creating a new client.
         if (this.gatewayStoppingIntentionally) {
+          return;
+        }
+
+        // 刀2：瞬时类 close（网络闪断/TCP 掉线/引擎自回收）且进程活着 → 容忍模式。
+        // 不杀 turn、不改 session 状态、不 stopGatewayClient——引擎客户端自带无限
+        // 内部重连（1s→30s 退避），onHelloOk 重握手时现有逻辑自动重订阅、重置健康
+        // 状态。兜底定时器 60s 无握手才走下方旧的破坏性路径。终局类 close code
+        // （1009 payload 超限、1012 ServiceRestart、1008 鉴权）与旧路径完全一致。
+        if (this.canTolerateDisconnect(_code)) {
+          this.enterTolerantDisconnect(_code, reason);
           return;
         }
 
@@ -7031,11 +7112,264 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     const elapsed = Date.now() - this.lastTickTimestamp;
     if (elapsed <= OpenClawRuntimeAdapter.TICK_TIMEOUT_MS) return;
 
+    // 刀1：先验尸再拆线。tick 饿死最常见的原因是重工具/子任务风暴把引擎
+    // 事件循环堵住了（进程活着、turn 还在跑），直接拆线是误杀。进程已死才
+    // 无悬念；进程活着就消耗一次宽限（最多 2 次，tick 恢复即清零）。
+    const gatewayPid = typeof this.engineManager?.getGatewayProcessPid === 'function'
+      ? this.engineManager.getGatewayProcessPid()
+      : null;
+    if (
+      !OpenClawRuntimeAdapter.TICK_WATCHDOG_GRACE_DISABLED
+      && gatewayPid != null
+      && this.tickWatchdogGraceUsed < OpenClawRuntimeAdapter.TICK_WATCHDOG_GRACE_MAX
+    ) {
+      this.tickWatchdogGraceUsed++;
+      recordGatewayConnectionEvent('tick-watchdog-grace', {
+        elapsedMs: elapsed,
+        graceUsed: this.tickWatchdogGraceUsed,
+        graceMax: OpenClawRuntimeAdapter.TICK_WATCHDOG_GRACE_MAX,
+        gatewayPid,
+        activeTurns: this.activeTurns.size,
+      });
+      console.warn(
+        `[TickWatchdog] no tick for ${Math.round(elapsed / 1000)}s but gateway process (pid=${gatewayPid}) is alive — treating as busy, grace ${this.tickWatchdogGraceUsed}/${OpenClawRuntimeAdapter.TICK_WATCHDOG_GRACE_MAX}`,
+      );
+      return;
+    }
+
     console.warn(`[TickWatchdog] no tick received for ${Math.round(elapsed / 1000)}s (threshold: ${OpenClawRuntimeAdapter.TICK_TIMEOUT_MS / 1000}s) — connection is likely dead, triggering reconnect`);
+    recordGatewayConnectionEvent('tick-watchdog-timeout', {
+      elapsedMs: elapsed,
+      graceUsed: this.tickWatchdogGraceUsed,
+      graceExhausted: this.tickWatchdogGraceUsed >= OpenClawRuntimeAdapter.TICK_WATCHDOG_GRACE_MAX,
+      gatewayPid,
+    });
     this.cancelGatewayReconnect();
     this.stopGatewayClient();
     this.gatewayReconnectAttempt = 0;
     this.scheduleGatewayReconnect();
+  }
+
+  // ── 刀2：容忍式断连 ─────────────────────────────────────────────────────
+
+  /**
+   * Whether a WS close is eligible for tolerant handling: transient close code,
+   * gateway process still alive, feature not disabled by env.
+   */
+  private canTolerateDisconnect(code: number): boolean {
+    if (OpenClawRuntimeAdapter.TOLERANT_DISCONNECT_DISABLED) return false;
+    if (!OpenClawRuntimeAdapter.TRANSIENT_CLOSE_CODES.has(code)) return false;
+    const gatewayPid = typeof this.engineManager?.getGatewayProcessPid === 'function'
+      ? this.engineManager.getGatewayProcessPid()
+      : null;
+    return gatewayPid != null;
+  }
+
+  /**
+   * Enter tolerant mode: keep the engine client (its own infinite reconnect),
+   * keep active turns alive, arm the fallback timer. The old destructive path
+   * runs only if the window expires without a fresh handshake.
+   */
+  private enterTolerantDisconnect(code: number, reason: string): void {
+    this.tolerantDisconnectStartedAt = Date.now();
+    this.tolerantDisconnectCloseCode = code;
+    recordGatewayConnectionEvent('tolerant-close-enter', {
+      code,
+      reason,
+      activeTurns: this.activeTurns.size,
+      windowMs: OpenClawRuntimeAdapter.TOLERANT_RECONNECT_WINDOW_MS,
+    });
+    console.warn(
+      `[TolerantDisconnect] transient close (code=${code}) with gateway process alive — keeping ${this.activeTurns.size} active turn(s) and letting the engine client reconnect; fallback in ${OpenClawRuntimeAdapter.TOLERANT_RECONNECT_WINDOW_MS / 1000}s`,
+    );
+    this.clearTolerantFallbackTimer();
+    this.tolerantFallbackTimer = setTimeout(() => {
+      this.tolerantFallbackTimer = null;
+      if (this.tolerantDisconnectStartedAt == null) return;
+      // Window expired without a fresh handshake — fall back to the
+      // destructive path with the last known close info.
+      this.fallbackFromTolerantDisconnect();
+    }, OpenClawRuntimeAdapter.TOLERANT_RECONNECT_WINDOW_MS);
+  }
+
+  /**
+   * Recovered: a fresh handshake (onHelloOk) arrived within the window. Clear
+   * tolerant state, then reconcile every active turn's recent events from
+   * chat.history so the gap left by the disconnect is backfilled.
+   */
+  private recoverFromTolerantDisconnect(): void {
+    if (this.tolerantDisconnectStartedAt == null) return;
+    const startedAt = this.tolerantDisconnectStartedAt;
+    this.clearTolerantFallbackTimer();
+    this.tolerantDisconnectStartedAt = null;
+    this.tolerantDisconnectCloseCode = null;
+    recordGatewayConnectionEvent('tolerant-close-recovered', {
+      recoveredAfterMs: Date.now() - startedAt,
+      activeTurns: this.activeTurns.size,
+      pendingChatSendReflush: this.pendingChatSendReflush.size,
+    });
+    console.log(
+      `[TolerantDisconnect] recovered after ${Math.round((Date.now() - startedAt) / 1000)}s — backfilling ${this.activeTurns.size} active turn(s) from chat.history`,
+    );
+    // Backfill event gaps for each surviving turn (the reconcile helper is
+    // already generation-safe and no-ops for closed turns).
+    for (const sessionId of this.activeTurns.keys()) {
+      void this.reconcileTurnFromHistoryAfterRecovery(sessionId);
+    }
+  }
+
+  /**
+   * Re-check a session's turn against chat.history after a tolerant-mode
+   * recovery: events lost during the disconnect are picked up by the
+   * incremental backfill the reconcile pass already performs.
+   */
+  private async reconcileTurnFromHistoryAfterRecovery(sessionId: string): Promise<void> {
+    const turn = this.activeTurns.get(sessionId);
+    if (!turn?.sessionKey) return;
+    try {
+      await this.reconcileWithHistory(sessionId, turn.sessionKey, {});
+    } catch (error) {
+      console.warn(
+        `[TolerantDisconnect] history reconciliation failed for session ${sessionId}:`,
+        error,
+      );
+    }
+  }
+
+  /**
+   * The fallback (destructive) path from tolerant mode: window expired with no
+   * handshake. Behaves exactly like the legacy unexpected-disconnect handler.
+   */
+  private fallbackFromTolerantDisconnect(): void {
+    if (this.tolerantDisconnectStartedAt == null) return;
+    const startedAt = this.tolerantDisconnectStartedAt;
+    const code = this.tolerantDisconnectCloseCode;
+    this.clearTolerantFallbackTimer();
+    this.tolerantDisconnectStartedAt = null;
+    this.tolerantDisconnectCloseCode = null;
+    const flushedChatSends = Array.from(this.pendingChatSendReflush.keys());
+    this.pendingChatSendReflush.clear();
+    recordGatewayConnectionEvent('tolerant-close-fallback', {
+      code,
+      waitedMs: Date.now() - startedAt,
+      activeTurns: this.activeTurns.size,
+      flushedChatSends,
+    });
+    console.warn(
+      `[TolerantDisconnect] no handshake within ${OpenClawRuntimeAdapter.TOLERANT_RECONNECT_WINDOW_MS / 1000}s — falling back to destructive disconnect handling`,
+    );
+    // Reject all surviving turns with a clear message, mirror the legacy path.
+    const error = new Error('OpenClaw gateway client disconnected (tolerant window expired)');
+    const activeSessionIds = Array.from(this.activeTurns.keys());
+    activeSessionIds.forEach((sessionId) => {
+      this.store.updateSession(sessionId, { status: 'error' });
+      this.emit('error', sessionId, error.message);
+      this.cleanupSessionTurn(sessionId);
+      this.rejectTurn(sessionId, error);
+    });
+    this.stopGatewayClient();
+    this.gatewayReadyPromise = Promise.reject(error);
+    this.gatewayReadyPromise.catch(() => {
+      // suppress unhandled rejection noise; auto-reconnect will re-establish
+    });
+    this.scheduleGatewayReconnect();
+  }
+
+  private clearTolerantFallbackTimer(): void {
+    if (this.tolerantFallbackTimer) {
+      clearTimeout(this.tolerantFallbackTimer);
+      this.tolerantFallbackTimer = null;
+    }
+  }
+
+  /**
+   * Whether the chat.send catch path should hold the turn for re-sending after
+   * a tolerant-mode recovery instead of failing it immediately.
+   */
+  private shouldHoldChatSendForTolerantReflush(): boolean {
+    return this.tolerantDisconnectStartedAt != null;
+  }
+
+  /**
+   * Called when a chat.send in flight was flushed by the disconnect while in
+   * tolerant mode. The turn stays alive; after the recovery handshake we check
+   * chat.history: run exists → stream continues; run missing → re-send with
+   * the same runId (server has no dedup, but history proved absence, so no
+   * double-run); window expired → legacy error path already ran.
+   */
+  private holdChatSendForTolerantReflush(
+    sessionId: string,
+    chatSendParams: Record<string, unknown>,
+  ): void {
+    if (!this.pendingChatSendReflush.has(sessionId)) {
+      this.pendingChatSendReflush.set(sessionId, chatSendParams);
+      recordGatewayConnectionEvent('chat-send-reflush-held', {
+        sessionId,
+        runId: typeof chatSendParams.idempotencyKey === 'string' ? chatSendParams.idempotencyKey : null,
+      });
+      console.log(
+        `[TolerantDisconnect] chat.send flushed mid-disconnect for session ${sessionId}; holding turn for re-send after reconnect`,
+      );
+    }
+  }
+
+  /**
+   * After recovery, process any held chat.send: check chat.history for the
+   * runId; if absent, re-send once with the same idempotencyKey.
+   */
+  private async replayHeldChatSends(): Promise<void> {
+    const held = Array.from(this.pendingChatSendReflush.entries());
+    this.pendingChatSendReflush.clear();
+    for (const [sessionId, params] of held) {
+      const turn = this.activeTurns.get(sessionId);
+      if (!turn) continue;
+      const runId = typeof params.idempotencyKey === 'string' ? params.idempotencyKey : '';
+      if (!runId) continue;
+      try {
+        const runKnown = await this.chatHistoryContainsRun(sessionId, runId);
+        if (runKnown) {
+          console.log(
+            `[TolerantDisconnect] run ${runId} already exists server-side after reconnect — continuing event stream for session ${sessionId}`,
+          );
+          continue;
+        }
+        const client = this.gatewayClient;
+        if (!client) continue;
+        recordGatewayConnectionEvent('chat-send-reflush-resend', { sessionId, runId });
+        console.log(
+          `[TolerantDisconnect] run ${runId} missing after reconnect — re-sending chat.send for session ${sessionId}`,
+        );
+        await client.request<Record<string, unknown>>(
+          OpenClawGatewayMethod.ChatSend,
+          params,
+          { timeoutMs: 90_000 },
+        );
+      } catch (error) {
+        console.warn(
+          `[TolerantDisconnect] re-send failed for session ${sessionId} (run ${runId}):`,
+          error,
+        );
+      }
+    }
+  }
+
+  /** Check chat.history for evidence that a run exists (any messages for it). */
+  private async chatHistoryContainsRun(sessionId: string, runId: string): Promise<boolean> {
+    const client = this.gatewayClient;
+    if (!client) return false;
+    const turn = this.activeTurns.get(sessionId);
+    const sessionKey = turn?.sessionKey;
+    if (!sessionKey) return false;
+    try {
+      const history = await client.request<{ messages?: Array<{ runId?: string }> }>(
+        OpenClawGatewayMethod.ChatHistory,
+        { key: sessionKey, limit: 50 },
+        { timeoutMs: 30_000 },
+      );
+      return (history?.messages ?? []).some((m) => m?.runId === runId);
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -7306,6 +7640,8 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // events (agent, tool updates) keep flowing — causing false-positive
     // disconnect from the TickWatchdog.
     this.lastTickTimestamp = Date.now();
+    // 刀1：事件恢复 = 引擎不忙了，清空验尸宽限计数，下一轮饿死重新计 2 次。
+    this.tickWatchdogGraceUsed = 0;
 
     if (event.event === 'tick') {
       return;

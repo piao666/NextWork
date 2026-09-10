@@ -9493,3 +9493,277 @@ test('getSessionKeysForSession prefers channel keys before managed fallback', ()
     'agent:main:lobsterai:session-1',
   ]);
 });
+
+// ── 刀1/刀2：TickWatchdog 宽限 + 容忍式断连 ───────────────────────────────
+
+const createTolerantTestClient = () => {
+  let callbacks: Record<string, unknown> = {};
+  class TestGatewayClient {
+    stopped = false;
+    constructor(options: Record<string, unknown>) {
+      callbacks = options;
+    }
+
+    start() {
+      (callbacks.onHelloOk as () => void)();
+    }
+
+    stop() {
+      this.stopped = true;
+    }
+
+    async request() {
+      return { subscribed: true };
+    }
+  }
+  const triggerClose = (code: number, reason = '') =>
+    (callbacks.onClose as (code: number, reason: string) => void)(code, reason);
+  const triggerHello = () => (callbacks.onHelloOk as () => void)();
+  const triggerEvent = (event: unknown) =>
+    (callbacks.onEvent as (event: unknown) => void)(event);
+  return { TestGatewayClient, triggerClose, triggerHello, triggerEvent };
+};
+
+type AdapterInternalsForTolerant = {
+  pendingTurns: Map<string, { resolve: () => void; reject: (error: Error) => void }>;
+  activeTurns: Map<string, Record<string, unknown>>;
+  tolerantDisconnectStartedAt: number | null;
+  stopGatewayClient: () => void;
+};
+
+const createTolerantAdapter = async (
+  gatewayPid: number | null,
+): Promise<{
+  adapter: OpenClawRuntimeAdapter;
+  clientHelpers: ReturnType<typeof createTolerantTestClient>;
+}> => {
+  const clientHelpers = createTolerantTestClient();
+  const adapter = new OpenClawRuntimeAdapter({
+    updateSession: () => {},
+  } as never, {
+    getGatewayProcessPid: () => gatewayPid,
+    noteGatewaySelfRestart: () => {},
+    getLastGatewayFailure: () => null,
+  } as never);
+  adapter.loadGatewayClientCtor = async () => clientHelpers.TestGatewayClient as never;
+
+  await adapter.createGatewayClient({
+    url: 'ws://127.0.0.1:9999',
+    token: 'token',
+    version: 'test-version',
+    clientEntryPath: '/tmp/openclaw-gateway-client.js',
+    port: 9999,
+    generation: 4,
+  });
+  await adapter.gatewayReadyPromise;
+  return { adapter, clientHelpers };
+};
+
+test('刀2: transient close with live gateway process keeps turns alive and the client running', async () => {
+  vi.useFakeTimers();
+  try {
+    const { adapter, clientHelpers } = await createTolerantAdapter(4242);
+    const internals = adapter as unknown as AdapterInternalsForTolerant;
+    const clientInstance = (adapter as unknown as { gatewayClient: { stopped: boolean } }).gatewayClient;
+
+    // Simulate an in-flight turn.
+    const completion = new Promise<void>((resolve, reject) => {
+      internals.pendingTurns.set('session-1', { resolve, reject });
+    });
+    internals.activeTurns.set('session-1', {
+      sessionId: 'session-1',
+      sessionKey: 'agent:main:lobsterai:session-1',
+      runId: 'run-1',
+      knownRunIds: new Set(['run-1']),
+    });
+    const errorEvents: unknown[] = [];
+    adapter.on('error', (sessionId: string) => errorEvents.push(sessionId));
+
+    clientHelpers.triggerClose(1006, '');
+
+    // Tolerant mode: turn survives, no error emitted, client NOT stopped.
+    expect(errorEvents).toEqual([]);
+    expect(internals.activeTurns.size).toBe(1);
+    expect(clientInstance.stopped).toBe(false);
+
+    // Window expires with no handshake → destructive path fires.
+    await vi.advanceTimersByTimeAsync(61_000);
+    await expect(adapter.gatewayReadyPromise).rejects.toThrow('tolerant window expired');
+    expect(errorEvents).toEqual(['session-1']);
+    expect(internals.activeTurns.size).toBe(0);
+    await expect(completion).rejects.toThrow('tolerant window expired');
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('刀2: re-handshake within the window recovers and clears the fallback timer', async () => {
+  vi.useFakeTimers();
+  try {
+    const { adapter, clientHelpers } = await createTolerantAdapter(4242);
+    const internals = adapter as unknown as AdapterInternalsForTolerant;
+    const clientInstance = (adapter as unknown as { gatewayClient: { stopped: boolean } }).gatewayClient;
+    internals.activeTurns.set('session-1', {
+      sessionId: 'session-1',
+      sessionKey: 'agent:main:lobsterai:session-1',
+      runId: 'run-1',
+      knownRunIds: new Set(['run-1']),
+    });
+    const errorEvents: unknown[] = [];
+    adapter.on('error', (sessionId: string) => errorEvents.push(sessionId));
+
+    clientHelpers.triggerClose(1006, '');
+    // Engine client's internal reconnect completes 5s later.
+    await vi.advanceTimersByTimeAsync(5_000);
+    clientHelpers.triggerHello();
+
+    expect(errorEvents).toEqual([]);
+    expect(internals.activeTurns.size).toBe(1);
+    expect(clientInstance.stopped).toBe(false);
+    expect(internals.tolerantDisconnectStartedAt).toBeNull();
+
+    // Long past the window: no fallback fires after recovery.
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(errorEvents).toEqual([]);
+    expect(internals.activeTurns.size).toBe(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('刀2: terminal close codes (1012) skip tolerant mode and use the legacy path', async () => {
+  const { adapter, clientHelpers } = await createTolerantAdapter(4242);
+  const internals = adapter as unknown as AdapterInternalsForTolerant;
+  internals.activeTurns.set('session-1', {
+    sessionId: 'session-1',
+    sessionKey: 'agent:main:lobsterai:session-1',
+    runId: 'run-1',
+    knownRunIds: new Set(['run-1']),
+  });
+  const errorEvents: unknown[] = [];
+  adapter.on('error', (sessionId: string) => errorEvents.push(sessionId));
+
+  clientHelpers.triggerClose(1012, 'service restart');
+
+  expect(errorEvents).toEqual(['session-1']);
+  expect(internals.activeTurns.size).toBe(0);
+  await expect(adapter.gatewayReadyPromise).rejects.toThrow();
+});
+
+test('刀2: dead gateway process (pid null) skips tolerant mode', async () => {
+  const { adapter, clientHelpers } = await createTolerantAdapter(null);
+  const internals = adapter as unknown as AdapterInternalsForTolerant;
+  internals.activeTurns.set('session-1', {
+    sessionId: 'session-1',
+    sessionKey: 'agent:main:lobsterai:session-1',
+    runId: 'run-1',
+    knownRunIds: new Set(['run-1']),
+  });
+  adapter.on('error', () => {});
+
+  clientHelpers.triggerClose(1006, '');
+
+  expect(internals.activeTurns.size).toBe(0);
+  await expect(adapter.gatewayReadyPromise).rejects.toThrow();
+});
+
+test('刀1: tick watchdog grants grace when the gateway process is alive, tears down after exhaustion', async () => {
+  vi.useFakeTimers();
+  try {
+    const { adapter, clientHelpers } = await createTolerantAdapter(4242);
+    const stopSpy = vi.spyOn(
+      adapter as unknown as { stopGatewayClient: () => void },
+      'stopGatewayClient',
+    );
+    clientHelpers.triggerEvent({ event: 'tick', payload: {} });
+
+    // Watchdog interval fires at +60s/120s/180s/... with a 90s tick threshold:
+    // +120s → grace 1/2, +180s → grace 2/2, +240s → exhausted → teardown.
+    await vi.advanceTimersByTimeAsync(121_000);
+    expect(stopSpy).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(stopSpy).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(stopSpy).toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('刀1: a recovered event feed resets the grace counter', async () => {
+  vi.useFakeTimers();
+  try {
+    const { adapter, clientHelpers } = await createTolerantAdapter(4242);
+    const stopSpy = vi.spyOn(
+      adapter as unknown as { stopGatewayClient: () => void },
+      'stopGatewayClient',
+    );
+    clientHelpers.triggerEvent({ event: 'tick', payload: {} });
+
+    // Step the clock past each 60s watchdog boundary (advancing one big chunk
+    // can swallow interval ticks in this setup; small steps are reliable).
+    // +120s → grace 1/2, then a fresh event resets the counter to 0.
+    for (let i = 0; i < 12; i++) {
+      await vi.advanceTimersByTimeAsync(10_000);
+    }
+    expect(stopSpy).not.toHaveBeenCalled();
+    clientHelpers.triggerEvent({ event: 'agent', payload: {} }); // recovery resets
+    // Two full grace rounds again (≈4 boundaries), then exhaustion.
+    for (let i = 0; i < 24; i++) {
+      await vi.advanceTimersByTimeAsync(10_000);
+    }
+    // If grace reset worked, we needed 2 graces + 1 exhausted check = 3+
+    // boundaries after the reset; 240s of stepping covers them.
+    expect(stopSpy).toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('刀2: chat.send flushed during tolerant mode is held, re-checked, and re-sent with the same runId', async () => {
+  vi.useFakeTimers();
+  try {
+    const { adapter, clientHelpers } = await createTolerantAdapter(4242);
+    const requestCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    clientHelpers.TestGatewayClient.prototype.request = async function request(
+      method: string,
+      params: Record<string, unknown>,
+    ) {
+      requestCalls.push({ method, params });
+      if (method === 'chat.history') {
+        return { messages: [] }; // run NOT found → re-send expected
+      }
+      return { runId: params.idempotencyKey };
+    } as typeof clientHelpers.TestGatewayClient.prototype.request;
+
+    clientHelpers.triggerClose(1006, '');
+
+    // Simulate the flush catch path: params held for re-send.
+    adapter.holdChatSendForTolerantReflush('session-1', {
+      sessionKey: 'agent:main:lobsterai:session-1',
+      message: 'hello',
+      deliver: false,
+      idempotencyKey: 'run-42',
+    });
+    (adapter as unknown as AdapterInternalsForTolerant).activeTurns.set('session-1', {
+      sessionId: 'session-1',
+      sessionKey: 'agent:main:lobsterai:session-1',
+      runId: 'run-42',
+      knownRunIds: new Set(['run-42']),
+    });
+
+    // Reconnect: history check first (run missing) → re-send with same idempotencyKey.
+    clientHelpers.triggerHello();
+
+    await vi.waitFor(() => {
+      const chatSends = requestCalls.filter((c) => c.method === 'chat.send');
+      expect(chatSends).toHaveLength(1);
+      expect(chatSends[0].params.idempotencyKey).toBe('run-42');
+      const history = requestCalls.find((c) => c.method === 'chat.history');
+      expect(history).toBeTruthy();
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+});

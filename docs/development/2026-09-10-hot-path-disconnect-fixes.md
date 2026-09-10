@@ -1,0 +1,127 @@
+# 热路径断连修复：断开才重连、turn 不陪葬（2026-09-10）
+
+## 背景与根因
+
+用户在 2.0 拼命优化引擎**首次加载**（冷启动 ~20s+，砍了大量启动功能），同时观察到"每次任何操作，引擎在背后不断重连"。实测诊断日志（`NextWorkDev/openclaw/logs/gateway-connection-diagnostics.log`，2026-09-10）：
+
+| 事件 | 次数 | 触发点 |
+|---|---|---|
+| `model-sync-acquire/decision` | 43 次 | 每次 getModels 都跑一轮 |
+| `config-sync-hard-restart`（整杀进程） | 4 次 | server-models-restored ×3、dingtalk-mcp-connected ×2 |
+| `tick-watchdog-timeout`（拆 WS 连接） | 2 次 | 90s 无 tick 判死 |
+
+最恶劣实录：**13:44:06 → 13:44:22 十六秒内连杀两次**——第一趟硬重启还在 starting 时，第二波 getModels 又判定 changed → 再 kill。
+
+两个核心恐惧的核实结果：
+
+1. **"断开导致 turn 被废"——成立，最严重。** 旧代码 post-handshake onClose（原 openclawRuntimeAdapter.ts:6170-6176）一律把**所有活跃 turn 全量 reject**、会话标记 error，并且 `stopGatewayClient()` 把引擎客户端自带的无限自动重连也掐了。用户必须重发消息，复杂任务交互直接报废。
+2. **"引擎重启走了我裁剪的冷启动路径"——半成立。** `OPENCLAW_SKIP_STARTUP_MODEL_PREWARM=1` 旧代码在**每次 spawn 都无条件设置**，中途重启后模型预热被跳过，恢复后首 token 变慢。（`SKIP_CHANNELS` 按配置判断，无需担心。）
+
+关键已核实事实（决定了设计方向）：
+
+- 引擎 GatewayClient **本身就有"断开才重连"的无限重连**（protocol-client.js 1s→30s 退避，`handleClose` 里 `decision.retry && !stopped` 就 `scheduleReconnect`）。用户想要的"监听器"引擎侧已存在——是 app 侧 onClose 把它杀了并顺手杀了 turn。
+- `onHelloOk` 在**每次**内部重连握手成功后都会重触发（client.js:204-210），重订阅逻辑自动跑。
+- `chat.send` RPC 服务端 **ack 先返回、dispatch 后台跑**（chat-send-handler.js:293-296）——长任务断连时 RPC 早已 resolve，断的只是事件流。
+- 服务端**无 runId 幂等去重**——盲目重发会双开 run，必须先查 chat.history 确认 run 不存在再重发。
+- tick-watchdog 拆连接路径**不杀 turn**（stopGatewayClient 不动 activeTurns）——证明 turn 状态跨断连存活在现有代码里已被验证可行。
+- 断线期间事件只走 `onGap` 通知不重放；缺口由 app 侧已有的 chat.history 增量回填补。
+
+## 设计原则：冷热分离
+
+所有改动只在"引擎已运行"的**热路径**生效；冷启动首启路径**字节不变**（唯一例外是刀3 的 env flag，用"首次 spawn 判定"保证首启行为完全一致）。**openclaw/ 引擎源码与 1.0 项目零改动。**
+
+## 四刀改动（全部 app 侧）
+
+### 刀1 — TickWatchdog 先验尸再拆线
+
+文件：`src/main/libs/agentEngine/openclawRuntimeAdapter.ts` `checkTickHealth`
+
+问题：90s 无 tick 直接拆连接。但子任务风暴/重工具会堵引擎事件循环——tick 饿死时**进程活得好好的、turn 还在跑**（实测工具用例 34/57/180s 正好撞这个）。
+
+改法：
+- 超阈值先查 `engineManager.getGatewayProcessPid()`（公开方法、无 I/O）。
+- 进程活着 → 宽限：不拆线，`tickWatchdogGraceUsed++`（上限 2 次 ≈ 90s+2×60s ≈ 4.5 分钟容忍），记诊断事件 `tick-watchdog-grace`。
+- tick 恢复（handleGatewayEvent 收到任意事件）→ grace 计数清零。
+- 宽限耗尽或进程已死 → 走原有拆线路径（不变），记 `tick-watchdog-timeout`。
+
+紧急回退：env `LOBSTERAI_DISABLE_TICK_WATCHDOG_GRACE=1`。
+
+### 刀2 — 容忍式断连：断开才重连、turn 不陪葬（核心）
+
+文件：`src/main/libs/agentEngine/openclawRuntimeAdapter.ts`（onClose、runTurn 的 chat.send catch）
+
+问题：意外断开 → 全量 reject turn + `stopGatewayClient()`（掐掉引擎客户端的内部重连）→ app 自己 10 次退避重连 → 用户 turn 报废。
+
+改法——**把引擎客户端自带的"断开才重连"还给它，app 只做兜底**：
+
+1. **close code 分类**：瞬时类（1000/1001/1005/1006/1011/4000）且进程存活且开关开着 → 容忍模式；终局类（1009 MessageTooBig、1012 ServiceRestart、1008 鉴权/协议错）→ 维持旧破坏性路径不变。
+2. **容忍模式**：不 reject turn、不改 session 状态、不调 stopGatewayClient。引擎客户端自己无限重连；onHelloOk 重触发时现有代码自动重订阅、重置 RPC health、重启 tick watchdog。turn 状态跨断连存活 = watchdog 路径已验证的行为。
+3. **兜底定时器**：进入容忍模式起 60s 窗口；窗口内收到 onHelloOk → 清定时器，对每个活跃 turn 跑 chat.history 对账（复用 reconcileWithHistory 补断线期间丢的事件）。窗口耗尽仍无握手 → 执行旧破坏性路径（reject + stopGatewayClient + scheduleGatewayReconnect），行为有界不悬死。
+4. **chat.send 被 flush 的兜底**（runTurn catch）：容忍模式激活且 turn 还活着 → 不 emit error/throw，params 挂到 `pendingChatSendReflush`；恢复握手后查 chat.history——run 已存在 → 继续等事件流；run 不存在 → **用同一 runId 重发一次**（已确认不存在，不会双开）；窗口耗尽 → 旧报错路径。
+5. 每个状态迁移记诊断事件：`tolerant-close-enter` / `tolerant-close-recovered` / `tolerant-close-fallback` / `chat-send-reflush-held` / `chat-send-reflush-resend`。
+
+紧急回退：env `LOBSTERAI_DISABLE_TOLERANT_DISCONNECT=1`。
+
+### 刀3 — 预热冷热分离：首启照旧跳过，中途重启带预热
+
+文件：`src/main/libs/openclawEngineManager.ts`（env 构建）+ `src/main/main.ts`（turn 预热）
+
+问题：`OPENCLAW_SKIP_STARTUP_MODEL_PREWARM: '1'` 每次 spawn 无条件设置。引擎侧该预热在后台跑、**不阻塞 /startupz**（server-startup-post-attach.ts publishStartupModelRuntime，~15s I/O），中途重启跳过它等于恢复后首 token 白掉速。
+
+改法：
+- 只在 **app 会话首次 spawn** 设该 flag：env 构建处判 `this.gatewayGeneration === 0`（该字段 spawn 时递增，构建时 === 0 即首次）→ **首启 env 与旧版字节一致，冷启动优化成果零影响**。
+- 中途重启（config-sync/crash 恢复/自重启）不设 → 引擎后台预热照跑（重启本来就付了 ~20s 冷启成本，后台预热免费搭车）。
+- 配套：`main.ts` 的 `resetGatewayPrewarmForRestartedProcess()`——中途重启 ready 后重置一次性 `gatewayPrewarmScheduled`，让 `scheduleGatewayTurnPrewarm` 再跑一轮真·预热（新进程缓存是空的）。
+
+### 刀4 — 硬重启风暴去重：重启在途时禁止再杀
+
+文件：新建 `src/main/libs/openclawConfigSyncGate.ts` + `src/main/main.ts`
+
+问题：硬重启从 SIGTERM 到 F4 last-good 验证完成需要 ~15s。这期间快照（lastSyncedServerModelSnapshot）尚未重锚，后续 getModels 仍判"模型变了"再排一趟 sync → 第二次整进程 kill（16s 双杀实录）。F2-F6 闸门只管单轮决策，管不了"上一趟还没落地"的窗口。
+
+改法：
+- 新模块 `openclawConfigSyncGate.ts`：模块级闩锁 `withHardRestartGate(reason, fn)`——硬重启执行段（含 F4 验证循环）持锁，成功或失败 finally 释放（重启崩溃绝不能把锁卡死饿死 model-sync）。
+- getModels 在 `serverModelsActuallyChanged` 判定后、调度 sync 前：闩锁被持 or 引擎 phase === 'starting' → 跳过本轮，记 `model-sync-storm-skip`。在途那趟完成后快照已重锚，下一轮 getModels 比对相等自然 no-op。
+- 独立小模块而非塞进 main.ts 是为了可单测。
+
+## 明确不动的东西
+
+- 冷启动首启链路：bootstrapOpenClawEngine、首次 spawn env（字节一致）、启动分段埋点、SKIP_CHANNELS 逻辑。
+- `openclaw/` 引擎源码（含 vendored .js 孪生文件）。
+- 1.0（newElectron 仓库）。
+- deferred restart / 软重启 / crash-breaker 既有机制——刀4 只加闩锁，不改语义。
+
+## 测试
+
+新增 12 个测试全过：
+
+- `openclawRuntimeAdapter.test.ts` 追加 7 个（`npx vitest run ... -t "刀"`）：
+  - 瞬时 close + 进程活着 → turn 存活、无 error、客户端不 stop；60s 窗口耗尽 → 破坏性路径。
+  - 窗口内重握手 → 定时器清除、turn 存活、之后不再触发 fallback。
+  - 1012 / 进程死 → 走旧路径（回归保护）。
+  - watchdog：活着 → 两次宽限不拆线，第三次拆；事件恢复 → 计数清零。
+  - chat.send flush → 恢复后查 history、run 不存在 → 同 runId 重发。
+- `openclawEngineManager.prewarmEnv.test.ts` 2 个：首次 spawn env 含 SKIP_STARTUP_MODEL_PREWARM；第二次 spawn 不含。
+- `openclawConfigSyncGate.test.ts` 3 个：持锁/成功释放/异常释放/跨 await 持有。
+
+注：adapter 原有 8 个失败（outbound prompt capsule/429/browser 用例）改动前就存在（git stash 基线对比验证），与本次无关。
+
+## 上线验证
+
+1. 单测：`npx vitest run src/main/libs/agentEngine/openclawRuntimeAdapter.test.ts src/main/libs/openclawEngineManager.prewarmEnv.test.ts src/main/libs/openclawConfigSyncGate.test.ts -t "刀"`（或全量）。
+2. dev 起应用，盯 `NextWorkDev/openclaw/logs/gateway-connection-diagnostics.log` 新事件：`tick-watchdog-grace` / `tolerant-close-*` / `model-sync-storm-skip` / `chat-send-reflush-*`。
+3. 场景复现：对话中途断网/杀网关 → 对话应续上而非报错；连 MCP 触发 config-sync 硬重启 → turn 延迟而非陪葬；反复刷新制造 getModels 风暴 → 只有一趟重启。
+4. 冷启动回归：首启 OPENCLAW_GATEWAY_STARTUP_TRACE 分段耗时与改前一致（新会话 TTFB ≥5s 基线不劣化）；中途重启后日志出现模型预热完成、恢复对话首 token 正常。
+5. 紧急开关演练：`LOBSTERAI_DISABLE_TOLERANT_DISCONNECT=1` / `LOBSTERAI_DISABLE_TICK_WATCHDOG_GRACE=1` 各起一次，确认回到旧行为。
+
+## 涉及文件
+
+| 文件 | 改动 |
+|---|---|
+| `src/main/libs/agentEngine/openclawRuntimeAdapter.ts` | 刀1 宽限 + 刀2 容忍式断连全套 |
+| `src/main/libs/agentEngine/openclawRuntimeAdapter.test.ts` | +7 测试 |
+| `src/main/libs/openclawEngineManager.ts` | 刀3 预热 flag 首启专属 |
+| `src/main/libs/openclawEngineManager.prewarmEnv.test.ts` | 新文件，+2 测试 |
+| `src/main/libs/openclawConfigSyncGate.ts` | 新文件，刀4 闩锁 |
+| `src/main/libs/openclawConfigSyncGate.test.ts` | 新文件，+3 测试 |
+| `src/main/main.ts` | 刀3 预热重置 + 刀4 持锁接入 + getModels storm-skip |

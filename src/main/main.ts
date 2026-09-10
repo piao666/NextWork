@@ -267,6 +267,11 @@ import {
   showAppQuitConfirmation,
 } from './libs/appQuitConfirmation';
 import { recordGatewayConnectionEvent } from './libs/agentEngine/gatewayConnectionDiagnostics';
+import {
+  isHardRestartInFlight,
+  recordStormSkipDecision,
+  withHardRestartGate,
+} from './libs/openclawConfigSyncGate';
 import { AppUpdateCoordinator, INSTALLATION_UUID_KEY } from './libs/appUpdateCoordinator';
 import { AuthCallbackRouter } from './libs/authCallbackRouter';
 import {
@@ -3409,61 +3414,67 @@ const _syncOpenClawConfigImpl = async (
   if (isQuitting || isDataMigrationRestoreInProgress) {
     return { success: false, changed: true, status: manager.getStatus() };
   }
-  console.log(
-    `${D()} ──── HARD RESTART EXECUTING. reason=${options.reason}, phase=${status.phase}, port=${status.message?.match(/loopback:(\d+)/)?.[1] ?? 'unknown'}`,
-  );
-  if (openClawRuntimeAdapter) {
-    openClawRuntimeAdapter.disconnectGatewayClient();
-  }
-
-recordGatewayConnectionEvent('intentional-stop', {
-    kind: 'config-sync-hard-restart',
-    reason: options.reason,
-  });
-  const restarted = await manager.restartGateway(`config-sync:${options.reason}`);
-  if (restarted.phase !== 'running') {
-    return {
-      success: false,
-      changed: true,
-      status: restarted,
-      error: restarted.message || 'Failed to restart OpenClaw gateway after config sync.',
-    };
-  }
-  if (
-    options.expectedServerModelIds
-    && !openClawGatewayLastGoodConfigHasServerModels(options.expectedServerModelIds)
-  ) {
-    // F4(重启死循环修复)：stopGateway+startGateway 一返回就立即判 last-good，
-    // 必然误判——OpenClaw 网关完整启动要数秒，last-good 往往是 spawn 之后才落盘的。
-    // 立即判 false → 下方成功路径(见"F2 快照锚定")不执行 → 快照不更新 → 下一轮
-    // getModels 又判"模型变了" → 再硬重启，形成死循环(9s 一轮，见 2026-08-27 主日志
-    // server-models-restored)。这里轮询等到 last-good 追上 spawn 时间戳，超时才真正判失败。
-    const verifyDeadline = Date.now() + GATEWAY_LAST_GOOD_VERIFY_TIMEOUT_MS;
-    let lastGoodOk = openClawGatewayLastGoodConfigHasServerModels(options.expectedServerModelIds);
-    while (!lastGoodOk && Date.now() < verifyDeadline) {
-      await sleep(GATEWAY_LAST_GOOD_VERIFY_INTERVAL_MS);
-      lastGoodOk = openClawGatewayLastGoodConfigHasServerModels(options.expectedServerModelIds);
+  // 刀4(硬重启风暴去重)：从 SIGTERM 到 F4 last-good 验证完成整段持锁。持锁期间
+  // getModels 的 model-sync 调度跳过本轮（见 getModels 处的 storm-skip），防止
+  // 上一趟快照还没重锚、第二趟又整进程 kill 的 16s 双杀（2026-09-10 13:44 实录）。
+  // finally 释放：重启失败绝不能把锁卡死饿死后续 model-sync。
+  return withHardRestartGate(options.reason, async () => {
+    console.log(
+      `${D()} ──── HARD RESTART EXECUTING. reason=${options.reason}, phase=${status.phase}, port=${status.message?.match(/loopback:(\d+)/)?.[1] ?? 'unknown'}`,
+    );
+    if (openClawRuntimeAdapter) {
+      openClawRuntimeAdapter.disconnectGatewayClient();
     }
-    if (!lastGoodOk) {
+
+    recordGatewayConnectionEvent('intentional-stop', {
+      kind: 'config-sync-hard-restart',
+      reason: options.reason,
+    });
+    const restarted = await manager.restartGateway(`config-sync:${options.reason}`);
+    if (restarted.phase !== 'running') {
       return {
         success: false,
         changed: true,
         status: restarted,
-        error: 'OpenClaw gateway started without the latest server model allowlist.',
+        error: restarted.message || 'Failed to restart OpenClaw gateway after config sync.',
       };
     }
-  }
-  // F2：硬重启真正成功完成 → 记下已生效的预期模型清单快照。这样下一轮 getModels
-  // 能确认"内容与上次生效一致"，不再因 mtime/结构误判而重复整进程重启。
-  lastSyncedServerModelSnapshot = {
-    serverModelIds: options.expectedServerModelIds ? [...options.expectedServerModelIds].sort() : [],
-    appliedAt: Date.now(),
-  };
-  return {
-    success: true,
-    changed: true,
-    status: restarted,
-  };
+    if (
+      options.expectedServerModelIds
+      && !openClawGatewayLastGoodConfigHasServerModels(options.expectedServerModelIds)
+    ) {
+      // F4(重启死循环修复)：stopGateway+startGateway 一返回就立即判 last-good，
+      // 必然误判——OpenClaw 网关完整启动要数秒，last-good 往往是 spawn 之后才落盘的。
+      // 立即判 false → 下方成功路径(见"F2 快照锚定")不执行 → 快照不更新 → 下一轮
+      // getModels 又判"模型变了" → 再硬重启，形成死循环(9s 一轮，见 2026-08-27 主日志
+      // server-models-restored)。这里轮询等到 last-good 追上 spawn 时间戳，超时才真正判失败。
+      const verifyDeadline = Date.now() + GATEWAY_LAST_GOOD_VERIFY_TIMEOUT_MS;
+      let lastGoodOk = openClawGatewayLastGoodConfigHasServerModels(options.expectedServerModelIds);
+      while (!lastGoodOk && Date.now() < verifyDeadline) {
+        await sleep(GATEWAY_LAST_GOOD_VERIFY_INTERVAL_MS);
+        lastGoodOk = openClawGatewayLastGoodConfigHasServerModels(options.expectedServerModelIds);
+      }
+      if (!lastGoodOk) {
+        return {
+          success: false,
+          changed: true,
+          status: restarted,
+          error: 'OpenClaw gateway started without the latest server model allowlist.',
+        };
+      }
+    }
+    // F2：硬重启真正成功完成 → 记下已生效的预期模型清单快照。这样下一轮 getModels
+    // 能确认"内容与上次生效一致"，不再因 mtime/结构误判而重复整进程重启。
+    lastSyncedServerModelSnapshot = {
+      serverModelIds: options.expectedServerModelIds ? [...options.expectedServerModelIds].sort() : [],
+      appliedAt: Date.now(),
+    };
+    return {
+      success: true,
+      changed: true,
+      status: restarted,
+    };
+  });
 };
 
 const syncOpenClawConfig = async (
@@ -3542,6 +3553,18 @@ const handleGatewaySelfRestartSettled = () => {
 
 const GATEWAY_PREWARM_DELAY_MS = 4_000;
 let gatewayPrewarmScheduled = false;
+/**
+ * 刀3：中途重启（非首次 spawn）ready 后重置一次性开关，让下面这趟真·预热
+ * 再跑一轮——重启后引擎进程是全新的，老进程暖的缓存全没了，不重置就等于
+ * 中途重启后的首 turn 裸奔。配合 engineManager 侧"首启才设
+ * OPENCLAW_SKIP_STARTUP_MODEL_PREWARM"，冷启动路径字节不变。
+ */
+const resetGatewayPrewarmForRestartedProcess = () => {
+  const generation = getOpenClawEngineManager().getGatewayConnectionInfo().generation;
+  if (generation > 1) {
+    gatewayPrewarmScheduled = false;
+  }
+};
 
 /**
  * Fire one background gateway turn after the ready handshake, so the cold
@@ -3908,6 +3931,7 @@ const getCoworkEngineRouter = () => {
           onGatewayClientReady: () => {
             getCronJobService().notifyGatewayReady();
             handleGatewaySelfRestartSettled();
+            resetGatewayPrewarmForRestartedProcess();
             scheduleGatewayTurnPrewarm();
           },
           onBrowserToolEvent: event => {
@@ -4038,6 +4062,49 @@ const startAskUserServer = async (): Promise<void> => {
   runtime.setBrowserToolHandler(request => getAgentBrowserHost().handleToolRequest(request));
 };
 
+/**
+ * Wait for the OpenClaw engine to reach phase `running` (bounded). Engine boot
+ * in progress must be experienced by IM/MCP actions as a quiet wait — never a
+ * hard error. With the lazy-startup work the gateway flips ready before its
+ * plugins finish loading in the background, so rejecting these actions with an
+ * "AI engine is initializing" toast during that window only shows the user a
+ * red error while the boot is already succeeding out of view.
+ *
+ * Throws only when the engine settles into a terminal failure (error /
+ * not_installed) or the wait runs past `timeoutMs`.
+ */
+const waitForOpenClawEngineRunning = async (
+  context: string,
+  timeoutMs = 45_000,
+): Promise<OpenClawEngineStatus> => {
+  const manager = getOpenClawEngineManager();
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const status = manager.getStatus();
+    if (status.phase === 'running' || status.phase === 'ready') {
+      return status;
+    }
+    if (status.phase === 'error' || status.phase === 'not_installed') {
+      throw new Error(status.message || `OpenClaw engine is unavailable (${status.phase}).`);
+    }
+    if (Date.now() >= deadline) {
+      const last = manager.getStatus();
+      throw new Error(
+        last.message ||
+          `AI engine is taking longer than expected to be ready (${context}). Please try again in a moment.`,
+      );
+    }
+    // ensureOpenClawRunningForCowork starts the gateway when it is idle and
+    // awaits the in-flight boot when one is already underway (bounded
+    // internally); either way the non-running phase becomes running or error.
+    const driven = await ensureOpenClawRunningForCowork();
+    if (driven.phase === 'running' || driven.phase === 'ready') {
+      return driven;
+    }
+    await new Promise<void>((resolve) => setTimeout(resolve, 250));
+  }
+};
+
 const getIMGatewayManager = () => {
   if (!imGatewayManager) {
     const sqliteStore = getStore();
@@ -4050,12 +4117,7 @@ const getIMGatewayManager = () => {
       coworkRuntime: runtime,
       coworkStore: store,
       ensureCoworkReady: async () => {
-        const status = await ensureOpenClawRunningForCowork();
-        if (status.phase !== 'running') {
-          throw new Error(
-            status.message || 'AI engine is initializing. Please try again in a moment.',
-          );
-        }
+        await waitForOpenClawEngineRunning('IM gateway action');
       },
       syncOpenClawConfig: async (
         reason?: string,
@@ -4067,6 +4129,7 @@ const getIMGatewayManager = () => {
         });
       },
       ensureOpenClawGatewayConnected: async () => {
+        await waitForOpenClawEngineRunning('IM gateway client connection');
         const configApplyStatus = await waitForOpenClawConfigApply('IM gateway client connection');
         if (configApplyStatus) {
           throw new Error(configApplyStatus.message || 'OpenClaw is applying configuration changes.');
@@ -4080,6 +4143,7 @@ const getIMGatewayManager = () => {
         if (!openClawRuntimeAdapter) {
           throw new Error('OpenClaw runtime adapter not initialized.');
         }
+        await waitForOpenClawEngineRunning('IM gateway readiness check');
         const configApplyStatus = await waitForOpenClawConfigApply('IM gateway readiness check');
         if (configApplyStatus) {
           throw new Error(configApplyStatus.message || 'OpenClaw is applying configuration changes.');
@@ -8426,27 +8490,41 @@ const serverBaseUrl = getAppBackendBaseUrl();
       // config 层面 allowlist/stale 的"未就绪"信号不再单独触发 kill，让它们自然兜底
       // 到下一次真变更或不存在任何多余重启。
       if (serverModelsActuallyChanged) {
-        console.log(
-          `[Auth:getModels] scheduling OpenClaw config sync for ${serverModelIds.length} server model(s); metadataChanged=${serverModelsChanged} missingFromConfig=${serverModelsMissingFromConfig} agentAllowlistsMissing=${agentAllowlistsMissingServerModels} gatewayConfigStale=${gatewayConfigIsStale}`,
-        );
-        // 抄网易：模型同步 fire-and-forget，不 await 网关重启，getModels IPC 立即返回，
-        // 登录/UI 不再被引擎重启阻塞。F2-F6 闸门保留（只在真变更时重启，杜绝冷启动死循环）。
-        void syncOpenClawConfig({
-          reason: serverModelsChanged
-            ? 'server-models-updated'
-            : agentAllowlistsMissingServerModels
-              ? 'server-models-agent-allowlists-restored'
-            : gatewayConfigIsStale
-              ? 'server-models-config-newer-than-gateway'
-              : 'server-models-restored',
-          restartGatewayIfRunning: true,
-          expectedImpact: OpenClawConfigImpact.Restart,
-          expectedServerModelIds: serverModelIds,
-        }).then((syncResult) => {
-          if (!syncResult.success) {
-            console.warn('[Auth:getModels] background sync failed to sync OpenClaw config after loading server models:', syncResult.error);
-          }
-        });
+        // 刀4：硬重启在途（上一趟 SIGTERM→F4 验证未落地，快照未重锚）或引擎
+        // 正在 starting 时，跳过本轮调度。在途那趟完成后快照已重锚，下一轮
+        // getModels 比对相等自然 no-op；此时再排一趟只会得到第二次整进程 kill。
+        const gatewayPhase = getOpenClawEngineManager().getStatus().phase;
+        if (isHardRestartInFlight() || gatewayPhase === 'starting') {
+          recordStormSkipDecision('getModels', {
+            serverModelCount: serverModelIds.length,
+            gatewayPhase,
+          });
+          console.log(
+            `[Auth:getModels] hard restart in flight (phase=${gatewayPhase}); skipping this model-sync round, next round re-checks against re-anchored snapshot`,
+          );
+        } else {
+          console.log(
+            `[Auth:getModels] scheduling OpenClaw config sync for ${serverModelIds.length} server model(s); metadataChanged=${serverModelsChanged} missingFromConfig=${serverModelsMissingFromConfig} agentAllowlistsMissing=${agentAllowlistsMissingServerModels} gatewayConfigStale=${gatewayConfigIsStale}`,
+          );
+          // 抄网易：模型同步 fire-and-forget，不 await 网关重启，getModels IPC 立即返回，
+          // 登录/UI 不再被引擎重启阻塞。F2-F6 闸门保留（只在真变更时重启，杜绝冷启动死循环）。
+          void syncOpenClawConfig({
+            reason: serverModelsChanged
+              ? 'server-models-updated'
+              : agentAllowlistsMissingServerModels
+                ? 'server-models-agent-allowlists-restored'
+              : gatewayConfigIsStale
+                ? 'server-models-config-newer-than-gateway'
+                : 'server-models-restored',
+            restartGatewayIfRunning: true,
+            expectedImpact: OpenClawConfigImpact.Restart,
+            expectedServerModelIds: serverModelIds,
+          }).then((syncResult) => {
+            if (!syncResult.success) {
+              console.warn('[Auth:getModels] background sync failed to sync OpenClaw config after loading server models:', syncResult.error);
+            }
+          });
+        }
       } else {
         console.debug('[Auth:getModels] server model metadata unchanged (against last-applied snapshot), skipping config sync');
       }

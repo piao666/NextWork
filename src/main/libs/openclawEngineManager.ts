@@ -958,9 +958,13 @@ export class OpenClawEngineManager extends EventEmitter {
       // channel is enabled (see shouldSkipChannelStartup). Core chat rides the WS
       // gateway methods, not channels.
       ...(this.shouldSkipChannelStartup() ? { OPENCLAW_SKIP_CHANNELS: '1', OPENCLAW_SKIP_PROVIDERS: '1' } : {}),
-      // Explicit: also skip the startup model/auth prewarm even if the
-      // runtime bundling changes how SKIP_CHANNELS gates it.
-      OPENCLAW_SKIP_STARTUP_MODEL_PREWARM: '1',
+      // 刀3(预热冷热分离)：模型预热跳过只给**app 会话首次 spawn**（冷启动关键
+      // 路径，字节行为与旧版一致）。中途重启（config-sync/crash 恢复/自重启）
+      // 不再跳过：引擎侧该预热在后台跑、不阻塞 /startupz（server-startup-
+      // post-attach publishStartupModelRuntime），重启趟本来已付 ~20s 冷启成本，
+      // 后台预热免费搭车，恢复后首 token 不掉速。gatewayGeneration 在 spawn
+      // 之后才 +1，构建 env 时 === 0 即首次。
+      ...(this.gatewayGeneration === 0 ? { OPENCLAW_SKIP_STARTUP_MODEL_PREWARM: '1' } : {}),
       // Keep diagnostic detail; per-frame WebSocket traces require --verbose separately.
       OPENCLAW_LOG_LEVEL: process.env.OPENCLAW_LOG_LEVEL || 'debug',
       // Startup step timing: the 8.1 runtime has a built-in startup trace that
