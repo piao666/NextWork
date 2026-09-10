@@ -2251,6 +2251,24 @@ app.on('ready', () => {
 });
 
 // 添加错误处理
+// 渲染进程 console.error 落盘转发：renderer 的报错只存在于 DevTools（一关就
+// 没了），转发到主进程 console（electron-log 拦截后写 main-YYYY-MM-DD.log），
+// 长时间测试时 UI 侧异常才留得下记录。只转 error 级别防日志爆炸；DevTools
+// 自身的 webContents 排除；纯观察不改任何流程。
+app.on('web-contents-created', (_event, contents) => {
+  contents.on('console-message', (details) => {
+    try {
+      if (details.level !== 'error') return;
+      if ((contents.getURL() || '').startsWith('devtools://')) return;
+      const message = String(details.message ?? '').slice(0, 2000);
+      const source = details.sourceId ? `${details.sourceId}:${details.lineNumber}` : 'unknown-source';
+      console.error(`[Renderer] ${message} (${source})`);
+    } catch {
+      // 转发失败不影响渲染进程
+    }
+  });
+});
+
 app.on('render-process-gone', (_event, webContents, details) => {
   console.error('Render process gone:', details);
   const shouldReload =

@@ -2,7 +2,7 @@
 
 ## 背景与根因
 
-用户在 2.0 拼命优化引擎**首次加载**（冷启动 ~20s+，砍了大量启动功能），同时观察到"每次任何操作，引擎在背后不断重连"。实测诊断日志（`NextWorkDev/openclaw/logs/gateway-connection-diagnostics.log`，2026-09-10）：
+用户在 2.0 拼命优化引擎**首次加载**（冷启动 ~20s+，砍了大量启动功能），同时观察到"每次任何操作，引擎在背后不断重连"。实测诊断日志（当时为共享目录 `NextWorkDev/openclaw/logs/gateway-connection-diagnostics.log`，2026-09-10；注：该文件由 1.0 时代的 app 写入——2.0 的 configure 调用在 8.1 合并时丢失，自身 JSONL 直到 2026-09-11 修复后才开始落盘，见下文"日志文件全景"）：
 
 | 事件 | 次数 | 触发点 |
 |---|---|---|
@@ -84,9 +84,27 @@
 - getModels 在 `serverModelsActuallyChanged` 判定后、调度 sync 前：闩锁被持 or 引擎 phase === 'starting' → 跳过本轮，记 `model-sync-storm-skip`。在途那趟完成后快照已重锚，下一轮 getModels 比对相等自然 no-op。
 - 独立小模块而非塞进 main.ts 是为了可单测。
 
-## 排障日志索引（改动痕迹）
+## 日志文件全景（长时间测试时的全部落盘位置）
 
-四刀的每个状态迁移都有两层痕迹：**console 前缀日志**（主进程 stdout，dev 控制台）+ **JSONL 诊断事件**（`NextWorkDev/openclaw/logs/gateway-connection-diagnostics.log`，带时间戳）。出问题时按事件名 grep 这两个地方即可还原完整流程。
+四刀的每个状态迁移都有两层痕迹：**console 前缀日志**（主进程 stdout，dev 控制台）+ **JSONL 诊断事件**（引擎 logsDir 下的 `gateway-connection-diagnostics.log`，带时间戳）。出问题时按事件名 grep 这两个地方即可还原完整流程。
+
+dev（8.1 线）的完整日志清单——**整天测试时这些文件都在持续追加，异常一定有记录**：
+
+| 日志 | 路径（dev） | 内容与轮转 |
+|---|---|---|
+| **主进程全量日志**（最重要） | `%APPDATA%\NextWorkDev\logs\main-YYYY-MM-DD.log` | electron-log 拦截所有主进程 `console.*`（含四刀日志、uncaughtException/unhandledRejection、renderer error 转发）；按**UTC 日期**命名（本地凌晨的记录在前一天的文件里）；单文件 80MB 转 `.old`；保留 7 天 |
+| cowork 专项 | `%APPDATA%\NextWorkDev\logs\cowork.log` | cowork 轨道独立日志 |
+| 引擎进程日志 | `%APPDATA%\NextWorkDev\openclaw-8.1\logs\gateway-YYYY-MM-DD.log` | 网关进程 stdout/stderr（启动分段 trace、插件加载、报错栈都在这）；每日一份，保留 3 天 |
+| **连接诊断 JSONL** | `%APPDATA%\NextWorkDev\openclaw-8.1\logs\gateway-connection-diagnostics.log` | 四刀全部事件 + 既有连接事件；5MB 转 `.old` |
+
+打包版对应：主进程日志在 `%APPDATA%\<产品名>\logs\main-*.log`，引擎/诊断日志在 `<userData>\openclaw\logs\`。
+
+两个 2026-09-11 的配套修复（都是"日志没记录"问题）：
+
+1. **JSONL 落盘接线丢失**：`configureGatewayConnectionDiagnostics(this.logsDir)` 在 8.1 合并时从 openclawEngineManager 构造器里丢失（1.0 有这行，2.0 没有），导致 2.0 所有 `recordGatewayConnectionEvent` 静默 no-op——四刀事件一个都没写过盘。已补回 + 回归测试（runtimeRecovery.test.ts）。
+2. **渲染进程报错转发**：renderer 的 console.error 原本只存在于 DevTools，关掉即丢。现通过 `app.on('web-contents-created')` + `console-message`（只转 error 级别、排除 DevTools 自身）转发进主进程日志，行前缀 `[Renderer]`，带 sourceUrl:line。
+
+盯日志的姿势：PowerShell `Get-Content <文件> -Wait -Tail 50`；事后排查按事件名/前缀 grep（见下表）。
 
 ### 事件名速查表
 
@@ -145,7 +163,7 @@
 ## 上线验证
 
 1. 单测：`npx vitest run src/main/libs/agentEngine/openclawRuntimeAdapter.test.ts src/main/libs/openclawEngineManager.prewarmEnv.test.ts src/main/libs/openclawConfigSyncGate.test.ts -t "刀"`（或全量）。
-2. dev 起应用，盯 `NextWorkDev/openclaw/logs/gateway-connection-diagnostics.log` 新事件：`tick-watchdog-grace` / `tolerant-close-*` / `model-sync-storm-skip` / `chat-send-reflush-*`。
+2. dev 起应用，盯 `%APPDATA%\NextWorkDev\openclaw-8.1\logs\gateway-connection-diagnostics.log` 新事件：`tick-watchdog-grace` / `tolerant-close-*` / `model-sync-storm-skip` / `chat-send-reflush-*`。
 3. 场景复现：对话中途断网/杀网关 → 对话应续上而非报错；连 MCP 触发 config-sync 硬重启 → turn 延迟而非陪葬；反复刷新制造 getModels 风暴 → 只有一趟重启。
 4. 冷启动回归：首启 OPENCLAW_GATEWAY_STARTUP_TRACE 分段耗时与改前一致（新会话 TTFB ≥5s 基线不劣化）；中途重启后日志出现模型预热完成、恢复对话首 token 正常。
 5. 紧急开关演练：`LOBSTERAI_DISABLE_TOLERANT_DISCONNECT=1` / `LOBSTERAI_DISABLE_TICK_WATCHDOG_GRACE=1` 各起一次，确认回到旧行为。

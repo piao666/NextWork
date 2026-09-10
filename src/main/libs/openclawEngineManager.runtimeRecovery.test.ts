@@ -23,6 +23,7 @@ vi.mock('electron', () => ({
   },
 }));
 
+import { recordGatewayConnectionEvent } from './agentEngine/gatewayConnectionDiagnostics';
 import { INSTALLER_RESOURCES_TAR } from './installerResourceRecovery';
 import { OpenClawEngineManager } from './openclawEngineManager';
 import {
@@ -139,5 +140,22 @@ describe('OpenClawEngineManager startup runtime recovery', () => {
 
     expect(fs.existsSync(path.join(resourcesDir, 'cfmind', 'openclaw.mjs'))).toBe(false);
     expect(fs.existsSync(tarPath)).toBe(true);
+  });
+
+  test('constructing the manager wires recordGatewayConnectionEvent to the engine logsDir', () => {
+    // Regression for the 8.1-merge loss: the constructor must call
+    // configureGatewayConnectionDiagnostics(this.logsDir), otherwise every
+    // recordGatewayConnectionEvent call is a silent no-op and none of the
+    // gateway disconnect/storm diagnostics ever reach disk.
+    const manager = new OpenClawEngineManager();
+    const expectedLogPath = path.join(manager.getGatewayLogPath(), '..', 'gateway-connection-diagnostics.log');
+
+    recordGatewayConnectionEvent('diagnostics-wiring-check', { probe: true });
+
+    expect(fs.existsSync(expectedLogPath)).toBe(true);
+    const lines = fs.readFileSync(expectedLogPath, 'utf8').trim().split('\n');
+    const last = JSON.parse(lines[lines.length - 1]);
+    expect(last.type).toBe('diagnostics-wiring-check');
+    expect(last.probe).toBe(true);
   });
 });

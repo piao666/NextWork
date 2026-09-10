@@ -13,6 +13,7 @@ import {
   OpenClawGatewayFailureKind,
   type OpenClawGatewayFailureSnapshot,
 } from '../../shared/openclawEngine/constants';
+import { configureGatewayConnectionDiagnostics } from './agentEngine/gatewayConnectionDiagnostics';
 import { ensureElectronNodeShim, getElectronNodeRuntimePath, getSkillsRoot } from './coworkUtil';
 import {
   formatGatewayLogDateKey,
@@ -395,6 +396,12 @@ export class OpenClawEngineManager extends EventEmitter {
       ? path.resolve(baseDirOverride)
       : path.join(userDataPath, 'openclaw');
     this.logsDir = path.join(this.baseDir, 'logs');
+    // 网关连接诊断 JSONL（gateway-connection-diagnostics.log）的落盘目录。
+    // 修复 2026-09-11：这行调用在 8.1 合并时丢失，导致 2.0 全部
+    // recordGatewayConnectionEvent（四刀事件 + 既有连接事件）静默 no-op——
+    // 1.0 的构造器里有同名调用（newElectron openclawEngineManager.ts:309），
+    // 此处对齐补回。configure 是幂等的 best-effort，失败也不影响启动。
+    configureGatewayConnectionDiagnostics(this.logsDir);
     this.stateDir = path.join(this.baseDir, 'state');
 
     this.gatewayTokenPath = path.join(this.stateDir, 'gateway-token');
