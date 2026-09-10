@@ -120,8 +120,6 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
   const [activeTab, setActiveTab] = useState<McpTab>('installed');
   const [searchQuery, setSearchQuery] = useState('');
   const [actionError, setActionError] = useState('');
-  /** 钉钉工作台授权未完成时的中性提示（蓝色信息条，非报错）。 */
-  const [dingtalkNotice, setDingtalkNotice] = useState('');
   /** 两轨都连接失败时弹出的强提示（A轨扫码 + B轨dws授权都走不通才触发）。 */
   const [dingtalkConnectFailed, setDingtalkConnectFailed] = useState('');
   const [pendingDelete, setPendingDelete] = useState<DeleteTarget | null>(null);
@@ -625,7 +623,6 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
       const failedKey = isDingtalk ? 'mcpDingtalkConnectFailed' : 'mcpQichachaConnectFailed';
       const actionBase = isDingtalk ? 'dingtalk_connect' : 'qichacha_connect';
       setActionError('');
-      setDingtalkNotice('');
       setConnectingRegistryId(entry.id);
       connectFn().then(result => {
         if (!result.success) {
@@ -663,22 +660,16 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
         // refresh it so the card flips to "已链接" immediately after a scan.
         if (isDingtalk) refreshDingtalkAuth();
         // 钉钉工作台 CLI（dws，B 轨 skill 运行时）自动下载/授权结果：
-        // 授权动作现在随连接连续弹窗（一次连接把两轨授权做完），全部就绪正常
-        // 静默；只有用户关掉了 B 轨授权窗/下载失败时才落到这里。这些不是错误，
-        // 用中性提示（蓝色信息条）而不是红色报错条。
+        // 授权动作现在随连接连续弹窗（一次连接把两轨授权做完），说明也写在
+        // 第二个授权窗顶部横幅里（见 dingtalkDwsInstall），这里不再单独弹任何
+        // 提示条——需要的话用户下次在卡片上点「浏览器授权」即可补齐。
         const dwsInfo = (result as { dws?: { present: boolean; installed: boolean; authenticated?: boolean; performed?: boolean; message: string } }).dws;
         if (isDingtalk && dwsInfo) {
           if (!dwsInfo.present) {
             console.warn(`[MCP] dws unavailable:`, dwsInfo.message);
             setActionError(`钉钉已连接，但工作台 CLI 自动下载失败：${dwsInfo.message}。听记/日历等辅助能力将不可用，请稍后重试连接。`);
-          } else if (dwsInfo.authenticated === false && dwsInfo.message !== '未尝试授权') {
-            // 连续弹窗里授权未走完（关窗/超时）——已是中性的说明，不带报错口吻。
-            console.log(`[MCP] dws authorization incomplete:`, dwsInfo.message);
-            setDingtalkNotice(`钉钉工作台授权未完成，听记/日历/待办等工作台技能暂不可用。需要时可在卡片上点「浏览器授权」补齐一下就行，不影响刚连上的钉钉使用。`);
           } else if (dwsInfo.authenticated === false) {
-            // 本轮没弹 B 轨窗（A 轨取消等边缘情况）——同样中性说明，不报错。
-            console.log(`[MCP] dws auth skipped:`, dwsInfo.message);
-            setDingtalkNotice(`钉钉已连接。听记/日历/待办等工作台技能由独立的「钉钉工作台 CLI」提供，与扫码授权是两套体系；需要用时在卡片上点「浏览器授权」授权一次即可。`);
+            console.log(`[MCP] dws authorization incomplete (details in the auth window banner):`, dwsInfo.message);
           }
         }
         reportMcpAction(`${actionBase}_success`, {
@@ -864,18 +855,6 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
           message={actionError}
           onClose={() => setActionError('')}
         />
-      )}
-      {dingtalkNotice && (
-        <div className="mx-3 flex items-center justify-between rounded-xl border border-blue-500/30 bg-blue-500/10 p-4 text-foreground shadow-sm transition-all duration-200">
-          <span className="text-sm font-medium">{dingtalkNotice}</span>
-          <button
-            onClick={() => setDingtalkNotice('')}
-            aria-label="关闭提示"
-            className="ml-2 shrink-0 rounded-full p-1 text-secondary transition-colors hover:bg-black/5 hover:text-foreground dark:hover:bg-white/10"
-          >
-            ✕
-          </button>
-        </div>
       )}
 
       {/* Sticky toolbar: Description + Search + Tabs + Category pills */}
