@@ -100,6 +100,7 @@
     "start:electron": "node scripts/start-electron.cjs",
     "electron:dev": "node scripts/electron-dev.cjs --api-env test --profile dev",
     "electron:dev:test": "node scripts/electron-dev.cjs --api-env test --profile dev",
+    "electron:dev:dingtalk-ttl": "cross-env NEXTWORK_DINGTALK_ACCESS_TOKEN_TTL_SEC=120 NEXTWORK_DINGTALK_REFRESH_TOKEN_TTL_MS=120000 node scripts/electron-dev.cjs --api-env test --profile dev",
     "electron:dev:prod": "node scripts/electron-dev.cjs --api-env prod --profile dev-prod",
     "electron:dev:openclaw": "npm run openclaw:runtime:host && npm run electron:dev",
     "electron:dev:openclaw:test": "npm run openclaw:runtime:host && npm run electron:dev:test",

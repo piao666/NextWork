@@ -472,10 +472,15 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
       // 此时应用的 token 文件不存在但钉钉实际可用 —— 卡片必须显示「已链接」。
       const status = getDingtalkAuthStatus();
       const dwsStatus = getDingtalkDwsAuth();
+      // 「已过期」= 应用扫码令牌文件还在、但 refresh 已死（时间结束判定）——
+      // 区别于「从没扫过码」（文件不存在）。渲染端据此把卡片从「连接」升级成
+      // 「授权已过期，请重新连接」，让过时状态肉眼可见，不再和首次连接混淆。
+      const appExpired = hasDingtalkToken() && !status.authenticated;
       return {
         success: true,
         ...status,
         authenticated: status.authenticated || dwsStatus.authenticated,
+        expired: appExpired,
         // 应用 token 缺席时，用 CLI 侧的账号信息兜底展示
         corpId: status.corpId ?? dwsStatus.corpId,
         corpName: status.corpName ?? dwsStatus.corpName,

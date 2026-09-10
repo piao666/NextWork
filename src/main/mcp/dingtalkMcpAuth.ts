@@ -15,6 +15,7 @@ import {
   loadDingtalkToken,
   saveDingtalkToken,
 } from './dingtalkTokenStore';
+import { APP_PROFILE } from '../appConstants';
 
 /**
  * DingTalk OAuth (scan-to-authorize) for NextWork.
@@ -51,6 +52,26 @@ const CALLBACK_PATH = '/callback';
 const AUTH_TIMEOUT_MS = 10 * 60 * 1000;
 const DEFAULT_ACCESS_TOKEN_TTL_SEC = 7200;
 const DEFAULT_REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+/**
+ * 测试用 TTL 覆盖：仅 dev/test profile + 显式环境变量同时满足才生效，生产链
+ * （prod / dev-prod / 未设置环境变量）永远返回 null、走服务端给的真实 TTL。
+ * 用途：把「链接时间」压缩到 ~2 分钟，端到端验证过时/断开/重扫的状态流转。
+ *  - NEXTWORK_DINGTALK_ACCESS_TOKEN_TTL_SEC   覆盖 access token TTL（秒）
+ *  - NEXTWORK_DINGTALK_REFRESH_TOKEN_TTL_MS   覆盖 refresh token TTL（毫秒）
+ * 覆盖值会同时压掉服务端返回的 expiresIn，保证测试时间确定性。
+ */
+function dingtalkTokenTtlOverrides(): { accessTtlSec: number | null; refreshTtlMs: number | null } {
+  if (APP_PROFILE !== 'dev' && APP_PROFILE !== 'test') {
+    return { accessTtlSec: null, refreshTtlMs: null };
+  }
+  const accessRaw = Number(process.env.NEXTWORK_DINGTALK_ACCESS_TOKEN_TTL_SEC);
+  const refreshRaw = Number(process.env.NEXTWORK_DINGTALK_REFRESH_TOKEN_TTL_MS);
+  return {
+    accessTtlSec: Number.isFinite(accessRaw) && accessRaw > 0 ? accessRaw : null,
+    refreshTtlMs: Number.isFinite(refreshRaw) && refreshRaw > 0 ? refreshRaw : null,
+  };
+}
 
 // --- Supplementary PAT (org data permission) flow -----------------------------
 // The scan-to-authorize token carries ONLY identity (openid + corpid). Writing
@@ -483,7 +504,10 @@ function toTokenData(clientId: string, t: TokenResponse): DingtalkTokenData {
   if (!accessToken || !refreshToken || !corpId) {
     throw new Error('DingTalk token response missing required fields (accessToken/refreshToken/corpId)');
   }
-  const expiresInSec = typeof t.expiresIn === 'number' && t.expiresIn > 0 ? t.expiresIn : DEFAULT_ACCESS_TOKEN_TTL_SEC;
+  const overrides = dingtalkTokenTtlOverrides();
+  // 测试 TTL 覆盖压过服务端返回的 expiresIn（mcp.dingtalk.com 固定回 7200s）。
+  const expiresInSec = overrides.accessTtlSec
+    ?? (typeof t.expiresIn === 'number' && t.expiresIn > 0 ? t.expiresIn : DEFAULT_ACCESS_TOKEN_TTL_SEC);
   return {
     clientId,
     accessToken,
@@ -494,7 +518,7 @@ function toTokenData(clientId: string, t: TokenResponse): DingtalkTokenData {
     userId: trimNonEmpty(t.userId),
     userName: trimNonEmpty(t.userName),
     expiresAt: Date.now() + expiresInSec * 1000,
-    refreshExpiresAt: Date.now() + DEFAULT_REFRESH_TOKEN_TTL_MS,
+    refreshExpiresAt: Date.now() + (overrides.refreshTtlMs ?? DEFAULT_REFRESH_TOKEN_TTL_MS),
   };
 }
 
@@ -680,7 +704,9 @@ export async function refreshDingtalkToken(): Promise<string> {
   if (!accessToken) {
     throw new Error('DingTalk: refresh returned no access token.');
   }
-  const expiresInSec = typeof tokenResp.expiresIn === 'number' && tokenResp.expiresIn > 0 ? tokenResp.expiresIn : DEFAULT_ACCESS_TOKEN_TTL_SEC;
+  const overrides = dingtalkTokenTtlOverrides();
+  const expiresInSec = overrides.accessTtlSec
+    ?? (typeof tokenResp.expiresIn === 'number' && tokenResp.expiresIn > 0 ? tokenResp.expiresIn : DEFAULT_ACCESS_TOKEN_TTL_SEC);
   const refreshedRefresh = trimNonEmpty(tokenResp.refreshToken) || stored.refreshToken;
   const updated: DingtalkTokenData = {
     ...stored,

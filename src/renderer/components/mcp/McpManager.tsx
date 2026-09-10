@@ -134,10 +134,14 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
   // Use the auth-status IPC (token present + refresh valid) as the source of
   // truth for the DingTalk card's linked / not-linked affordance.
   const [dingtalkLinked, setDingtalkLinked] = useState(false);
+  // 「过期」= token 文件还在但 refresh 已死（时间结束判定）。区别于从未扫码：
+  // 文件不存在时是首次连接，卡在「连接」；文件在但 refresh 死时是「重新连接」。
+  const [dingtalkExpired, setDingtalkExpired] = useState(false);
   const refreshDingtalkAuth = useCallback(async () => {
     try {
       const status = await mcpService.dingtalkAuthStatus();
       setDingtalkLinked(status.success && status.authenticated);
+      setDingtalkExpired(Boolean(status.success && status.expired));
     } catch {
       // ignore — card stays in the not-linked state
     }
@@ -1234,6 +1238,15 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
                             {i18nService.t('mcpInstalled')}
                           </span>
                         )
+                      ) : isOAuthRegistryEntry(entry) && isDingtalkRegistryEntry(entry) && dingtalkExpired ? (
+                        <button
+                          type="button"
+                          onClick={() => handleInstallFromRegistry(entry)}
+                          disabled={connectingRegistryId === entry.id}
+                          className="px-[8px] py-1 text-xs rounded-lg bg-amber-500/10 text-amber-600 dark:text-amber-400 hover:bg-amber-500 hover:text-white dark:hover:bg-amber-500 transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
+                        >
+                          {i18nService.t('mcpDingtalkAuthExpired')}
+                        </button>
                       ) : isOAuthRegistryEntry(entry) ? (
                         <>
                         <button
