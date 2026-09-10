@@ -1312,6 +1312,7 @@ class AuthService {
       const response = await window.electron.api.fetch({
         url,
         method: 'POST',
+        noAuth: true,
         headers: {
           'Content-Type': 'application/json',
           'tenant-id': '1',
@@ -1510,6 +1511,7 @@ class AuthService {
       const response = await window.electron.api.fetch({
         url,
         method: 'POST',
+        noAuth: true,
         headers: {
           'Content-Type': 'application/json',
           'tenant-id': '1',
@@ -1633,6 +1635,7 @@ class AuthService {
       const response = await window.electron.api.fetch({
         url,
         method: 'POST',
+        noAuth: true,
         headers: {
           'Content-Type': 'application/json',
           'tenant-id': '1',
