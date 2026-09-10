@@ -369,26 +369,37 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
       //    我们不因此中断——A 轨失败只是少一条路，B 轨还可以兜底，见 catch 分支。
       let aTrackAuthed = false;
       let aTrackError: { code?: string; message?: string } | null = null;
+      // 扫码后组织数据权限是否拿到（PAT）。true=一次授权即全功能；false=只有
+      // 身份、功能缺数据权限，需 dws CLI 授权补齐——透传给渲染端提示。
+      // 已认证秒回分支从持久化 token 读回（可能为 undefined=旧 token 无记录，
+      // 视为有权限不再多弹一次窗打扰老用户）。
+      let aTrackPatGranted = loadDingtalkToken()?.patGranted ?? true;
       try {
         if (getDingtalkAuthStatus().authenticated) {
           aTrackAuthed = true;
         } else {
-          await startDingtalkLogin(ownerWindow);
+          const account = await startDingtalkLogin(ownerWindow);
           aTrackAuthed = true;
+          aTrackPatGranted = account.patGranted;
         }
       } catch (error) {
         // 记住 A 轨失败原因（是否用户主动取消/关窗），结束后统一返回给渲染端提示。
         aTrackError = (error ?? {}) as { code?: string; message?: string };
       }
 
-      // 1.5 B 轨：dws 是独立的一套钉钉 OAuth。用户要求"需要授权就直接连续弹窗，
-      //    不要提示未尝试授权"——所以 A 轨成功/降级失败后，B 轨未认证就接着弹授权
-      //    窗，一次连接动作把两轨授权连续做完（先 A 轨窗再 B 轨窗，串行不并行）。
-      //    仅 A 轨被用户主动取消（关窗/放弃）时不弹，尊重退出意图。
-      //    B 轨已认证时秒回；失败/关窗不阻断 A 轨结果。
+      // 1.5 B 轨：dws 是独立的一套钉钉 OAuth，为「听记/纪要」等补充技能提供
+      //    权限。触发条件按权限可行性判定，不无脑连弹两窗：
+      //      · A 轨成功且 PAT 已通过 → 一次扫码已含组织数据权限，功能全，
+      //        不需要 B 轨（已认证秒回也一样，不再多弹一次窗）；
+      //      · A 轨成功但 PAT 未通过 → 只有身份、写组织数据会缺权限，
+      //        才需要 B 轨补（权限多者胜出）；
+      //      · A 轨失败（扫不开/异常）→ B 轨兜底还能走通就弹。
+      //    用户主动取消（关窗/放弃）仍不弹，尊重退出意图；B 轨已认证时秒回。
+      //    PAT 成功与否由 startDingtalkLogin 返回的 aTrackPatGranted 决定。
       let dwsAuth = { authenticated: false, performed: false, message: '未尝试授权' };
       const aTrackCancelled = aTrackError?.code === DINGTALK_AUTH_CANCELLED;
-      if (dws.present && !aTrackCancelled) {
+      const bTrackNeeded = !aTrackCancelled && dws.present && (!aTrackAuthed || !aTrackPatGranted);
+      if (bTrackNeeded) {
         dwsAuth = await ensureDingtalkDwsAuth(ownerWindow);
       }
 
@@ -417,7 +428,14 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
       const mcpRuntime = getMcpRuntime();
       const servers = mcpRuntime.getStore().listServers();
       syncMcpConfig(syncOpenClawConfig, 'dingtalk-mcp-connected');
-      return { success: true, servers, dws: { ...dws, authenticated: dwsAuth.authenticated, performed: dwsAuth.performed, message: dwsAuth.message } };
+      return {
+        success: true,
+        servers,
+        // 透传 A 轨 PAT 结果给渲染端：false = 只有身份、数据权限缺，
+        // 提示用户后续可「浏览器授权」补齐。
+        patGranted: aTrackPatGranted,
+        dws: { ...dws, authenticated: dwsAuth.authenticated, performed: dwsAuth.performed, message: dwsAuth.message },
+      };
     } catch (error) {
       // User closed the auth window or let it time out — not a real failure.
       // Flag it so the renderer can suppress the red error banner.

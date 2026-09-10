@@ -218,7 +218,7 @@ class McpService {
     }
   }
 
-  async connectDingtalk(): Promise<{ success: boolean; cancelled?: boolean; servers?: McpServerConfig[]; error?: string; dws?: McpDingtalkDwsInfo }> {
+  async connectDingtalk(): Promise<{ success: boolean; cancelled?: boolean; servers?: McpServerConfig[]; error?: string; patGranted?: boolean; dws?: McpDingtalkDwsInfo }> {
     try {
       const result = await window.electron.mcp.connectDingtalk();
       if (result.success && result.servers) {

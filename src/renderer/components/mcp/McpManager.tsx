@@ -672,6 +672,13 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
             console.log(`[MCP] dws authorization incomplete (details in the auth window banner):`, dwsInfo.message);
           }
         }
+        // A 轨扫码后 PAT 组织数据权限未拿到（只有身份，无写数据权限）：
+        // 连接本身成功、卡片照常绿，但发消息/待办/文档等会缺权限报错——
+        // 此时明确提示用户后续可用「浏览器授权」补齐，避免功能瘸腿却不自知。
+        const patGranted = (result as { patGranted?: boolean }).patGranted;
+        if (isDingtalk && patGranted === false) {
+          setActionError(`钉钉已连接，但本次扫码只拿到身份权限。组织数据权限（发消息/待办/文档)未批准，后续可在卡片上点「浏览器授权」补齐后再使用。`);
+        }
         reportMcpAction(`${actionBase}_success`, {
           source: 'mcp_manager',
           activeTab,

@@ -106,6 +106,10 @@ export interface DingtalkAccountInfo {
   userName?: string;
   expiresAt: number;
   refreshExpiresAt: number;
+  /** 扫码后组织数据权限（PAT）是否已拿到。true=一次授权即全功能；
+   *  false=只有身份、读写入组织数据（发消息/待办/文档）会缺权限，
+   *  需要走 dws CLI 浏览器授权补齐。 */
+  patGranted: boolean;
 }
 
 interface TokenResponse {
@@ -600,14 +604,16 @@ export async function startDingtalkLogin(parentWindow?: BrowserWindow | null): P
             grantType: 'authorization_code',
           });
           const tokenData = toTokenData(clientId, tokenResp);
-          saveDingtalkToken(tokenData);
           console.log(`[DingTalk] login success: corpId=${tokenData.corpId} user=${tokenData.userName ?? tokenData.userId}`);
           // Supplementary PAT org-permission authorization, INSIDE the same
           // window: after the QR scan confirms identity, if the org requires
           // an extra data-access grant we jump straight to DingTalk's approve
           // page and wait for it — the user never sees a second prompt box.
+          // 成败带回给调用方：PAT 未通过时登录仍算成功，但功能缺组织数据
+          // 权限——handler 据此提示需要走 dws CLI 补齐（见 [[dingtalk-mcp-layer-split]]）。
+          let patGranted = true;
           if (authWindow && !authWindow.isDestroyed()) {
-            await runDingtalkPatAuthorization(
+            patGranted = await runDingtalkPatAuthorization(
               tokenData.accessToken,
               () => !authWindow || authWindow.isDestroyed(),
               async url => {
@@ -617,6 +623,9 @@ export async function startDingtalkLogin(parentWindow?: BrowserWindow | null): P
               },
             );
           }
+          // PAT 结果随 token 持久化：后续「已认证秒回」（不重新扫码）时也能
+          // 区分「全权限」与「仅身份、需 CLI 补齐」，让卡片状态与真实能力一致。
+          saveDingtalkToken({ ...tokenData, patGranted });
           // 扫码/授权完成后停一帧展示成功态再关窗——B 轨 dws 的授权页有明确的
           // 「授权成功」反馈，A 轨之前是收完 code 直接关窗，用户只看到弹窗凭空
           // 消失。这里在同窗内覆写一个成功页，停留约 1 秒再关闭，两种方式观感对齐。
@@ -635,6 +644,7 @@ export async function startDingtalkLogin(parentWindow?: BrowserWindow | null): P
             userName: tokenData.userName,
             expiresAt: tokenData.expiresAt,
             refreshExpiresAt: tokenData.refreshExpiresAt,
+            patGranted,
           });
         } catch (error) {
           settle(error instanceof Error ? error : new Error(String(error)));
@@ -706,6 +716,8 @@ export function getDingtalkAuthStatus(): {
   userName?: string;
   expiresAt?: number;
   refreshExpiresAt?: number;
+  /** PAT 组织数据权限是否已拿到；undefined=旧 token 未记录（视为有）。 */
+  patGranted?: boolean;
 } {
   const stored = loadDingtalkToken();
   if (!stored) return { authenticated: false };
@@ -717,6 +729,7 @@ export function getDingtalkAuthStatus(): {
     userName: stored.userName,
     expiresAt: stored.expiresAt,
     refreshExpiresAt: stored.refreshExpiresAt,
+    patGranted: stored.patGranted,
   };
 }
 

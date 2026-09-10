@@ -30,6 +30,9 @@ export interface DingtalkTokenData {
   expiresAt: number;
   /** Absolute epoch ms when refreshToken expires. */
   refreshExpiresAt: number;
+  /** 扫码后 PAT 组织数据权限是否拿到（undefined=旧 token 未记录）。
+   *  false = 只有身份、写组织数据会缺权限，需要走 dws CLI 补齐。 */
+  patGranted?: boolean;
 }
 
 function tokenFilePath(): string {
