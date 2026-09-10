@@ -806,6 +806,55 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.on(CoworkIpcChannel.OpenSessionFromNotification, handler);
       return () => ipcRenderer.removeListener(CoworkIpcChannel.OpenSessionFromNotification, handler);
     },
+    // Direct channel: stream the model through the token proxy while the
+    // engine is still booting. Renderer chooses direct vs engine per turn.
+    direct: {
+      start: (options: {
+        sessionId: string;
+        prompt: string;
+        systemPrompt?: string;
+        modelOverride?: string;
+        agentId?: string;
+      }) => ipcRenderer.invoke(CoworkIpcChannel.DirectStart, options),
+      stop: (options: { sessionId: string; handoff?: boolean }) =>
+        ipcRenderer.invoke(CoworkIpcChannel.DirectStop, options),
+      status: () => ipcRenderer.invoke(CoworkIpcChannel.DirectStatus),
+      onStreamChunk: (callback: (data: {
+        sessionId: string;
+        delta: string;
+        reasoning?: string;
+        done?: boolean;
+        error?: string;
+      }) => void) => {
+        const handler = (_event: any, data: {
+          sessionId: string;
+          delta: string;
+          reasoning?: string;
+          done?: boolean;
+          error?: string;
+        }) => callback(data);
+        ipcRenderer.on(CoworkIpcChannel.StreamDirectChunk, handler);
+        return () => ipcRenderer.removeListener(CoworkIpcChannel.StreamDirectChunk, handler);
+      },
+      onStreamState: (callback: (data: {
+        sessionId: string;
+        state: string;
+        handoff?: boolean;
+      }) => void) => {
+        const handler = (_event: any, data: {
+          sessionId: string;
+          state: string;
+          handoff?: boolean;
+        }) => callback(data);
+        ipcRenderer.on(CoworkIpcChannel.StreamDirectState, handler);
+        return () => ipcRenderer.removeListener(CoworkIpcChannel.StreamDirectState, handler);
+      },
+      onHandoffReady: (callback: (data: { sessionId: string; phase: string }) => void) => {
+        const handler = (_event: any, data: { sessionId: string; phase: string }) => callback(data);
+        ipcRenderer.on(CoworkIpcChannel.DirectHandoffReady, handler);
+        return () => ipcRenderer.removeListener(CoworkIpcChannel.DirectHandoffReady, handler);
+      },
+    },
   },
   dialog: {
     selectDirectory: () => ipcRenderer.invoke('dialog:selectDirectory'),

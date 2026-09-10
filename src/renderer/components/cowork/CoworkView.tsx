@@ -24,7 +24,7 @@ import {
   selectIsStreaming,
   selectSessionNavigationTargetId,
 } from '../../store/selectors/coworkSelectors';
-import { addMessage, setCurrentSession, setDraftCollaborationMode, setDraftKitIds, setDraftSkillIds, setStreaming, updateSessionGoal, updateSessionStatus } from '../../store/slices/coworkSlice';
+import { addMessage, deleteSession as deleteSessionAction, setCurrentSession, setDraftCollaborationMode, setDraftKitIds, setDraftSkillIds, setStreaming, updateMessageContent, updateSessionGoal, updateSessionStatus } from '../../store/slices/coworkSlice';
 import { clearActiveKits } from '../../store/slices/kitSlice';
 import { clearSelection,selectAction, setActions } from '../../store/slices/quickActionSlice';
 import { clearActiveSkills, setActiveSkillIds, setSkills } from '../../store/slices/skillSlice';
@@ -125,6 +125,25 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     cancellationAction: 'stop' | 'delete' | null;
   } | null>(null);
   const startRequestIdRef = useRef(0);
+  // Active direct-channel stream (engine not ready yet). Holds the temp
+  // session id, the rendered assistant message id and the event cleanup so a
+  // finalize (done/error/user-stop/unmount) always releases the channel once.
+  const directActiveRef = useRef<{
+    sessionId: string;
+    msgId: string;
+    cleanup: () => void;
+    processed: boolean;
+  } | null>(null);
+  // Completed direct exchange waiting to be promoted into a real engine
+  // session on the next message (engine is ready by then).
+  const directPendingRef = useRef<{
+    tempSessionId: string;
+    title: string;
+    cwd: string;
+    agentId: string;
+    systemPrompt: string;
+    text: Array<{ role: 'user' | 'assistant'; content: string }>;
+  } | null>(null);
   // Ref for CoworkPromptInput
   const promptInputRef = useRef<CoworkPromptInputRef>(null);
   const [brandSkillsDownloading, setBrandSkillsDownloading] = useState<Set<string>>(new Set());
@@ -360,8 +379,204 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     return () => {
       unsubscribe();
       unsubscribeOpenClawStatus();
+      const direct = directActiveRef.current;
+      if (direct && !direct.processed) {
+        direct.processed = true;
+        direct.cleanup();
+        void window.electron.cowork?.direct?.stop?.({ sessionId: direct.sessionId });
+        directActiveRef.current = null;
+      }
     };
   }, [autoDownloadBrandSkills, dispatch]);
+
+  const directEligibleForSend = (p: {
+    imageAttachments?: CoworkImageAttachment[];
+    mediaReferences?: MediaAttachmentRef[];
+    selectedTextSnippets?: CoworkSelectedTextSnippet[];
+    browserAnnotations?: CoworkBrowserAnnotationMessageBatch[];
+    directSkillCount: number;
+    runtimeSkillCount: number;
+    kitCount: number;
+  }): boolean => {
+    const hasRichPayload = Boolean(
+      (p.imageAttachments && p.imageAttachments.length > 0)
+      || (p.mediaReferences && p.mediaReferences.length > 0)
+      || (p.selectedTextSnippets && p.selectedTextSnippets.length > 0)
+      || (p.browserAnnotations && p.browserAnnotations.length > 0)
+      || p.directSkillCount > 0
+      || p.runtimeSkillCount > 0
+      || p.kitCount > 0,
+    );
+    if (hasRichPayload) return false;
+    const phase = coworkService.getOpenClawEngineStatusSnapshot()?.phase ?? 'unknown';
+    if (phase === 'running' || phase === 'ready') return false;
+    return phase !== 'error';
+  };
+
+  const buildDirectReplayPrompt = (
+    pending: NonNullable<typeof directPendingRef.current>,
+    newPrompt: string,
+  ): string => {
+    const rows = pending.text.map(m => `${m.role === 'user' ? '用户' : '助手'}：${m.content}`).join('\n');
+    return rows.trim()
+      ? `${newPrompt}\n\n--- 上文对话（冷启动快速通道已完成，供引擎衔接上下文） ---\n${rows}`
+      : newPrompt;
+  };
+
+  /**
+   * Tier-1 send: engine still booting and this is plain text, so stream the
+   * model through the token proxy instead of queueing behind the engine boot.
+   * Lands the reply in the temp session; a completed exchange is remembered in
+   * directPendingRef and promoted into a real engine session on the next send.
+   * Returns false when the direct channel is busy (caller falls back to the
+   * engine-queued path).
+   */
+  const runDirectStart = async (
+    tempSession: CoworkSession,
+    opts: { prompt: string; systemPrompt?: string; modelOverride?: string; agentId?: string },
+  ): Promise<boolean> => {
+    const existing = directActiveRef.current;
+    if (existing && !existing.processed) return false;
+    const sessionId = tempSession.id;
+    const msgId = `direct-${Date.now()}`;
+    const startedAtMs = Date.now();
+    let acc = '';
+    let accThinking = '';
+    let sawContent = false;
+    let firstChunkMs: number | null = null;
+    let finalized = false;
+
+    const noteFirstToken = () => {
+      if (firstChunkMs !== null) return;
+      firstChunkMs = Date.now() - startedAtMs;
+      console.log(`[CoworkDirect][firstResponse] first visible token at +${firstChunkMs}ms session=${sessionId} (${sawContent ? 'content' : 'reasoning'})`);
+    };
+
+    const cleanup = () => {
+      unsubChunk();
+      unsubState();
+      unsubHandoff();
+    };
+    const finalize = (error?: string) => {
+      if (finalized) return;
+      finalized = true;
+      cleanup();
+      dispatch(setStreaming(false));
+      if (directActiveRef.current?.sessionId === sessionId) {
+        directActiveRef.current.processed = true;
+        directActiveRef.current = null;
+      }
+      if (error) {
+        dispatch(updateMessageContent({
+          sessionId,
+          messageId: msgId,
+          content: acc || accThinking || error,
+          metadata: { error, isError: true, isThinking: false, isStreaming: false },
+        }));
+        dispatch(updateSessionStatus({ sessionId, status: 'error' }));
+        console.error(`[CoworkDirect] turn failed session=${sessionId} error=${error}`);
+        return;
+      }
+      dispatch(updateMessageContent({
+        sessionId,
+        messageId: msgId,
+        content: acc,
+        metadata: { isThinking: false, isStreaming: false, isDirect: true },
+      }));
+      dispatch(updateSessionStatus({ sessionId, status: 'completed' }));
+      const pending = directPendingRef.current;
+      if (pending && pending.tempSessionId === sessionId) {
+        pending.text.push({ role: 'assistant' as const, content: acc });
+      }
+    };
+
+    const unsubChunk = window.electron.cowork.direct.onStreamChunk(({ sessionId: sid, delta, reasoning, done, error }) => {
+      if (sid !== sessionId || finalized) return;
+      if (typeof reasoning === 'string' && reasoning.length > 0 && !sawContent) {
+        // Model thinking phase: render as a thinking block so the typewriter
+        // starts immediately instead of a silent wait.
+        accThinking += reasoning;
+        noteFirstToken();
+        dispatch(updateMessageContent({
+          sessionId,
+          messageId: msgId,
+          content: accThinking,
+          metadata: { isThinking: true, isStreaming: true, isDirect: true },
+        }));
+      }
+      if (typeof delta === 'string' && delta.length > 0) {
+        if (!sawContent) {
+          sawContent = true;
+          noteFirstToken();
+        }
+        acc += delta;
+        dispatch(updateMessageContent({
+          sessionId,
+          messageId: msgId,
+          content: acc,
+          metadata: { isThinking: false, isStreaming: true, isDirect: true },
+        }));
+      }
+      if (done) finalize(error);
+    });
+    const unsubState = window.electron.cowork.direct.onStreamState(({ sessionId: sid }) => {
+      if (sid === sessionId) console.debug('[CoworkDirect] state change', sid);
+    });
+    const unsubHandoff = window.electron.cowork.direct.onHandoffReady(({ sessionId: sid }) => {
+      if (sid === sessionId) {
+        console.log('[CoworkDirect] engine became ready mid-stream; direct turn finishes, engine takes over next message', sid);
+      }
+    });
+
+    directActiveRef.current = { sessionId, msgId, cleanup, processed: false };
+    const priorPending = directPendingRef.current;
+    if (priorPending && priorPending.tempSessionId === sessionId) {
+      // Continuing an in-progress direct conversation: reuse the transcript so
+      // the future engine promotion replays the whole exchange.
+      priorPending.text.push({ role: 'user', content: opts.prompt });
+    } else {
+      if (priorPending) {
+        console.log(`[CoworkDirect] dropping pending handoff for ${priorPending.tempSessionId}; new direct session ${sessionId}`);
+      }
+      directPendingRef.current = {
+        tempSessionId: sessionId,
+        title: tempSession.title,
+        cwd: tempSession.cwd || effectiveHomeWorkingDirectory,
+        agentId: opts.agentId || getSessionAgentId(currentAgentId),
+        systemPrompt: opts.systemPrompt || '',
+        text: [{ role: 'user', content: opts.prompt }],
+      };
+    }
+
+    dispatch(addMessage({
+      sessionId,
+      message: {
+        id: msgId,
+        type: 'assistant',
+        content: '',
+        timestamp: Date.now(),
+        metadata: { isDirect: true },
+      },
+    }));
+    dispatch(setStreaming(true));
+
+    console.log(`[CoworkDirect][firstResponse] direct send at +${startedAtMs}ms session=${sessionId}`);
+    const result = await window.electron.cowork.direct.start({
+      sessionId,
+      prompt: opts.prompt,
+      systemPrompt: opts.systemPrompt || undefined,
+      modelOverride: opts.modelOverride || undefined,
+      agentId: opts.agentId,
+    });
+    if (!result.ok && !finalized) {
+      console.log(`[CoworkDirect][firstResponse] direct failed at +${Date.now() - startedAtMs}ms error=${result.error}`);
+      finalize(result.error || 'direct_turn_failed');
+      return true;
+    }
+    if (!finalized) finalize(undefined);
+    console.log(`[CoworkDirect][firstResponse] direct finished at +${Date.now() - startedAtMs}ms chars=${acc.length}`);
+    return true;
+  };
 
   const handleStartSession = async (
     prompt: string,
@@ -532,6 +747,33 @@ const CoworkView: React.FC<CoworkViewProps> = ({
 
       // Start the actual session immediately with fallback title
       const sessionModelOverride = currentAgentSelectedModel ? toOpenClawModelRef(currentAgentSelectedModel) : '';
+
+      // Tier 1: engine still booting + plain-text payload → stream through the
+      // token proxy now instead of queueing behind the engine boot. Skills,
+      // kits, attachments, snippets and annotations require the engine, so they
+      // keep the existing engine-queued path (tiers 2/3).
+      if (directEligibleForSend({
+        imageAttachments,
+        mediaReferences,
+        selectedTextSnippets,
+        browserAnnotations,
+        directSkillCount: displayDirectSkillIds.length,
+        runtimeSkillCount: effectiveRuntimeSkillIds.length,
+        kitCount: displayKitIds.length,
+      })) {
+        console.log('[CoworkDirect] tier-1 direct send selected (engine booting, plain text)');
+        const handled = await runDirectStart(tempSession, {
+          prompt,
+          systemPrompt: combinedSystemPrompt,
+          modelOverride: sessionModelOverride || undefined,
+          agentId: startAgentId,
+        });
+        if (handled) {
+          return true;
+        }
+        console.log('[CoworkDirect] direct channel busy; falling back to engine-queued start');
+      }
+
       logCoworkViewModel(
         `creating session with model ${sessionModelOverride || 'default'}; agent model is ${currentAgent?.model || 'empty'}; server model is ${currentAgentSelectedModel?.isServerModel === true}`,
       );
@@ -644,13 +886,6 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       await agentService.markAgentAsUsed(continueAgentId);
     }
     try {
-      console.log('[CoworkView] handleContinueSession called', {
-        hasImageAttachments: !!imageAttachments,
-        imageAttachmentsCount: imageAttachments?.length ?? 0,
-        imageAttachmentsNames: imageAttachments?.map(a => a.name),
-        imageAttachmentsBase64Lengths: imageAttachments?.map(a => a.base64Data.length),
-      });
-
       // Capture active skill IDs and kit IDs before clearing
       const sessionSkillIds = [...activeSkillIds];
       const sessionKitIds = [...activeKitIds];
@@ -668,6 +903,68 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       if (isPlanMode && (directSkillIds.length > 0 || runtimeSkillIds.length > 0 || sessionKitIds.length > 0)) {
         logCoworkViewModel('suppressed selected capabilities for a plan-mode continue turn');
       }
+
+      // Promote a completed direct exchange (engine was booting when the turn
+      // ran) into a real engine session now that the engine is ready. The new
+      // engine session replays the direct transcript so context carries over;
+      // the temp session is dropped afterwards.
+      const directPending = directPendingRef.current;
+      if (directPending && currentSession.id.startsWith('temp-') && currentSession.id === directPending.tempSessionId) {
+        const enginePhaseNow = coworkService.getOpenClawEngineStatusSnapshot()?.phase ?? 'unknown';
+        const engineReadyNow = enginePhaseNow === 'running' || enginePhaseNow === 'ready';
+        if (engineReadyNow) {
+          const replayPrompt = buildDirectReplayPrompt(directPending, prompt);
+          directPendingRef.current = null;
+          const promoteStartedAtMs = Date.now();
+          console.log(
+            `[CoworkDirect] promoting direct session ${directPending.tempSessionId} into engine session at +${promoteStartedAtMs}ms`,
+          );
+          isContinuingRef.current = true;
+          try {
+            const promoted = await handleStartSession(
+              replayPrompt,
+              skillPrompt,
+              imageAttachments,
+              mediaReferences,
+              selectedTextSnippets,
+              browserAnnotations,
+              collaborationMode,
+            );
+            console.log(`[CoworkDirect] promotion finished at +${Date.now() - promoteStartedAtMs}ms ok=${Boolean(promoted)}`);
+            if (promoted) {
+              dispatch(deleteSessionAction(directPending.tempSessionId));
+            }
+            return Boolean(promoted);
+          } finally {
+            isContinuingRef.current = false;
+          }
+        }
+        // Engine still booting: keep streaming on the direct channel, carrying
+        // the accumulated transcript forward for the eventual promotion.
+        if (directEligibleForSend({
+          imageAttachments,
+          mediaReferences,
+          selectedTextSnippets,
+          browserAnnotations,
+          directSkillCount: directSkillIds.length,
+          runtimeSkillCount: effectiveRuntimeSkillIds.length,
+          kitCount: displayKitIds.length,
+        })) {
+          console.log('[CoworkDirect] tier-1 direct continue (engine still booting, plain text)');
+          return runDirectStart(currentSession, {
+            prompt,
+            systemPrompt: buildCoworkContinuationSystemPrompt(skillPrompt, currentAgentBaseSystemPrompt),
+            modelOverride: (currentSession.modelOverride || toOpenClawModelRef(currentAgentSelectedModel) || '').trim() || undefined,
+            agentId: currentSession.agentId || currentAgentId,
+          });
+        }
+      }
+      console.log('[CoworkView] handleContinueSession called', {
+        hasImageAttachments: !!imageAttachments,
+        imageAttachmentsCount: imageAttachments?.length ?? 0,
+        imageAttachmentsNames: imageAttachments?.map(a => a.name),
+        imageAttachmentsBase64Lengths: imageAttachments?.map(a => a.base64Data.length),
+      });
 
       // Only send a continuation system prompt when this turn selects new skills.
       // Otherwise the main process falls back to the session prompt created on the first turn.
@@ -705,6 +1002,17 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     if (currentSession.id.startsWith('temp-') && pendingStartRef.current) {
       pendingStartRef.current.cancelled = true;
       pendingStartRef.current.cancellationAction = 'stop';
+    }
+    // Direct channel stream (engine not ready) is stopped in-process; the
+    // engine session stop below would fail for a temp direct session.
+    const direct = directActiveRef.current;
+    if (!direct?.processed && currentSession.id === direct?.sessionId) {
+      direct.processed = true;
+      direct.cleanup();
+      directActiveRef.current = null;
+      dispatch(setStreaming(false));
+      await window.electron.cowork.direct.stop({ sessionId: currentSession.id });
+      return;
     }
     await coworkService.stopSession(currentSession.id);
   }, [currentSession]);

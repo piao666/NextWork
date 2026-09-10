@@ -99,6 +99,12 @@ import {
   CoworkIpcChannel,
   CoworkOnboardingMessageKind,
 } from '../shared/cowork/constants';
+import { DirectCoworkChannel } from './libs/agentEngine/directCoworkChannel';
+import type { DirectChannelStatus } from './libs/agentEngine/directCoworkChannel';
+import {
+  runDirectTurn,
+  setDirectChunkBroadcast,
+} from './libs/agentEngine/directCoworkStream';
 import {
   buildCoworkImageAttachmentPreviews,
   buildCoworkLocalMediaAttachments,
@@ -4798,6 +4804,90 @@ const fetchTextServerModelMetadata = async (): Promise<ServerModelMetadata[]> =>
     }));
 };
 
+// 启动预热的模型列表抓取器：走与 renderer auth:getModels IPC 同款的
+// /api/platform/modellist 端点（net.fetch + 原始 accessToken + departmentId），
+// 返回 {code:0,success,data:[...]} 信封并规整成 ServerModelMetadataInput。
+// 专供 runStartupCacheWarmup 在启动同步前填满 serverModelMetadataCache 用。
+// 不走 getServerApiBaseUrl()/api/models/available —— 那条 baseUrl 被 newapi_config
+// 覆盖成 model-api-test.maas.com.cn，返回非信封体 → cache 空 → 只写 1 模型 → 硬重启。
+const WARMUP_MODEL_FETCH_TIMEOUT_MS = 15_000;
+
+const fetchPlatformModelListForWarmup = async (
+  type: string,
+  accessToken: string,
+  departmentId: string,
+): Promise<ServerModelMetadataInput[]> => {
+  const url = new URL(getModelChannelsUrl());
+  url.searchParams.set('type', type);
+  url.searchParams.set('departmentId', departmentId);
+  let resp;
+  try {
+    resp = await net.fetch(url.toString(), {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+        'tenant-id': '1',
+      },
+      signal: AbortSignal.timeout(WARMUP_MODEL_FETCH_TIMEOUT_MS),
+    });
+  } catch (error) {
+    console.warn(
+      `[Main] startup cache warmup: ${type} modellist request failed:`,
+      error instanceof Error ? error.message : String(error),
+    );
+    return [];
+  }
+  if (!resp.ok) {
+    console.warn(`[Main] startup cache warmup: ${type} modellist non-OK (HTTP ${resp.status})`);
+    return [];
+  }
+  const body = await resp.json() as {
+    code?: number;
+    success?: boolean;
+    msg?: string | null;
+    data?: Array<Record<string, unknown>>;
+  };
+  if (body.code !== 0 && body.success !== true) {
+    console.warn(`[Main] startup cache warmup: ${type} modellist rejected:`, body.msg);
+    return [];
+  }
+  const items = Array.isArray(body.data) ? body.data : [];
+  const modelSupportsImage = (tags: unknown): boolean => (
+    Array.isArray(tags) && tags.some(tag => String(tag).trim() === '可读图')
+  );
+  const results: ServerModelMetadataInput[] = [];
+  for (const model of items) {
+    if (!model || typeof model !== 'object' || Array.isArray(model)) continue;
+    const enabled = model.enabled;
+    if (enabled === 0 || enabled === false || enabled === '0') continue;
+    const modelId = pickFirstString(model.name, model.modelId, model.id);
+    if (!modelId) continue;
+    const modelType = readFiniteNumber(model.type) ?? (type === '图像生成' ? 2 : 1);
+    const isImageModel = modelType === 2 || readBooleanFlag(model.isDefaultImage);
+    results.push({
+      modelId,
+      modelName: pickFirstString(model.modelName, model.displayName, model.name) || modelId,
+      provider: 'server',
+      apiFormat: 'openai',
+      supportsImage: isImageModel || modelSupportsImage(model.tags),
+      supportsThinking: Array.isArray(model.tags)
+        ? model.tags.some(tag => String(tag).trim() === '深度思考')
+        : undefined,
+      contextWindow: readFiniteNumber(model.contextWindow),
+      costMultiplier: readFiniteNumber(model.priceIndex ?? model.costMultiplier),
+      description: pickFirstString(model.description),
+      modelType,
+      isDefaultText: readBooleanFlag(model.isDefaultText) ? 1 : 0,
+      isDefaultImage: readBooleanFlag(model.isDefaultImage) ? 1 : 0,
+      iconUrl: pickFirstString(model.iconUrl),
+      group: pickFirstString(model.group),
+      sortOrder: readFiniteNumber(model.sortOrder),
+      tags: Array.isArray(model.tags) ? model.tags.map(tag => String(tag)) : undefined,
+    } as ServerModelMetadataInput);
+  }
+  return results;
+};
+
 type HappyHorse11Selection = {
   type: 't2v' | 'i2v' | 'r2v';
   upstreamModel: string;
@@ -5269,6 +5359,41 @@ if (!gotTheLock) {
     focusMainWindow('open-url deep link');
   });
 
+  // Deferred window show: a second-instance activation arriving while the
+  // gateway is mid-boot waits for running/ready instead of showing a blank
+  // shell. Resolves immediately if the engine is not starting.
+  const GATEWAY_SECOND_INSTANCE_WAIT_TIMEOUT_MS = 90_000;
+  let pendingOpenClawReadyWaiter: Promise<OpenClawEngineStatus> | null = null;
+  const waitForOpenClawReady = (): Promise<OpenClawEngineStatus> => {
+    if (pendingOpenClawReadyWaiter) return pendingOpenClawReadyWaiter;
+    const manager = getOpenClawEngineManager();
+    if (manager.getStatus().phase !== OpenClawEnginePhase.Starting) {
+      return Promise.resolve(manager.getStatus());
+    }
+    pendingOpenClawReadyWaiter = new Promise<OpenClawEngineStatus>((resolve, reject) => {
+      const onStatus = (status: OpenClawEngineStatus) => {
+        if (
+          status.phase !== OpenClawEnginePhase.Starting
+          && status.phase !== OpenClawEnginePhase.Installing
+        ) {
+          clearTimeout(timeout);
+          manager.removeListener('status', onStatus);
+          resolve(status);
+        }
+      };
+      // Boot timeout: match the gateway boot budget so we never hang the
+      // window indefinitely; the fallback shows an error/initializing frame.
+      const timeout = setTimeout(() => {
+        manager.removeListener('status', onStatus);
+        reject(new Error(`timed out waiting for gateway ready (phase=${manager.getStatus().phase})`));
+      }, GATEWAY_SECOND_INSTANCE_WAIT_TIMEOUT_MS);
+      manager.on('status', onStatus);
+    }).finally(() => {
+      pendingOpenClawReadyWaiter = null;
+    });
+    return pendingOpenClawReadyWaiter;
+  };
+
   app.on('second-instance', (_event, commandLine, workingDirectory) => {
     console.debug('[Main] second-instance event', { commandLine, workingDirectory });
     if (isDataMigrationRestoreInProgress) {
@@ -5280,6 +5405,22 @@ if (!gotTheLock) {
     const deepLink = getSupportedDeepLink(commandLine);
     if (deepLink) {
       handleDeepLink(deepLink);
+    }
+
+    // Auto-launched prewarm instance is usually already warm by the time the
+    // user opens the app. If the engine is still mid-boot (cold start right
+    // after OS login, or a config-sync gateway restart), keep the window
+    // hidden until the gateway reaches running/ready so the user sees a
+    // live chat surface instead of a blank shell waiting on the engine.
+    if (getOpenClawEngineManager().getStatus().phase === OpenClawEnginePhase.Starting) {
+      console.log('[Main] second-instance: engine still starting, deferring window show until ready');
+      waitForOpenClawReady()
+        .then(() => focusMainWindow('second-instance engine-ready'))
+        .catch((error: unknown) => {
+          console.warn('[Main] second-instance: engine did not become ready in time, showing anyway:', error);
+          focusMainWindow('second-instance engine-ready-fallback');
+        });
+      return;
     }
 
     focusMainWindow('second instance activation');
@@ -8194,10 +8335,6 @@ const serverBaseUrl = getAppBackendBaseUrl();
           appliedAt: Date.now(),
         };
       }
-      const serverModelsActuallyChanged =
-        !lastSyncedServerModelSnapshot
-        || JSON.stringify([...serverModelIds].sort())
-          !== JSON.stringify(lastSyncedServerModelSnapshot.serverModelIds);
       const agentAllowlistsMissingServerModels = !openClawAgentAllowlistsHaveServerModels(serverModelIds);
       const gatewayConfigIsStale = openClawGatewayStartedBeforeConfigWrite();
       // F5(冷启动死循环修复)：快照在首家getModels播种后不会再更新。当 openclaw.json 本身已含
@@ -8221,6 +8358,16 @@ const serverBaseUrl = getAppBackendBaseUrl();
           appliedAt: Date.now(),
         };
       }
+      // F6(116s 死循环根因)：serverModelsActuallyChanged 原先在 F5 重锚**之前**计算，用的是
+      // 上一轮残留的快照——run-preflight 只传单模型 expectedServerModelIds 会把快照缩成 1 个；
+      // deferred 重启不传 expectedServerModelIds 会把快照清空成 []。下一轮 getModels 24≠1 / 24≠[]
+      // 恒真 → 再 kill 一趟（每轮 ~47s 停机）→ 116s+ 死循环。把比较挪到 F5 重锚**之后**：重锚把
+      // 快照写成正好当前 serverModelIds，比较即等 → not changed → 不重启。真·模型变更时三个
+      // 闸门至少一个为 true，F5 不重锚，快照保持旧值，比较检出差异 → 照常重启。
+      const serverModelsActuallyChanged =
+        !lastSyncedServerModelSnapshot
+        || JSON.stringify([...serverModelIds].sort())
+          !== JSON.stringify(lastSyncedServerModelSnapshot.serverModelIds);
       // Diagnostic: surface exactly WHICH gate decided to restart the gateway on
       // every getModels round, so the sporadic "engine reload" can be pinned to a
       // root cause instead of guessed. Read-only — never alters the decision.
@@ -8244,7 +8391,9 @@ const serverBaseUrl = getAppBackendBaseUrl();
         console.log(
           `[Auth:getModels] scheduling OpenClaw config sync for ${serverModelIds.length} server model(s); metadataChanged=${serverModelsChanged} missingFromConfig=${serverModelsMissingFromConfig} agentAllowlistsMissing=${agentAllowlistsMissingServerModels} gatewayConfigStale=${gatewayConfigIsStale}`,
         );
-        const syncResult = await syncOpenClawConfig({
+        // 抄网易：模型同步 fire-and-forget，不 await 网关重启，getModels IPC 立即返回，
+        // 登录/UI 不再被引擎重启阻塞。F2-F6 闸门保留（只在真变更时重启，杜绝冷启动死循环）。
+        void syncOpenClawConfig({
           reason: serverModelsChanged
             ? 'server-models-updated'
             : agentAllowlistsMissingServerModels
@@ -8255,15 +8404,11 @@ const serverBaseUrl = getAppBackendBaseUrl();
           restartGatewayIfRunning: true,
           expectedImpact: OpenClawConfigImpact.Restart,
           expectedServerModelIds: serverModelIds,
-        });
-        if (!syncResult.success) {
-          console.warn('[Auth:getModels] failed to sync OpenClaw config after loading server models:', syncResult.error);
-          if (syncResult.error === 'OpenClaw gateway started without the latest server model allowlist.') {
-            console.warn('[Auth:getModels] continuing with freshly fetched server models; gateway allowlist sync will catch up on the next restart cycle.');
-            return { success: true, models: data.data };
+        }).then((syncResult) => {
+          if (!syncResult.success) {
+            console.warn('[Auth:getModels] background sync failed to sync OpenClaw config after loading server models:', syncResult.error);
           }
-          return { success: false, error: 'OPENCLAW_CONFIG_SYNC_FAILED' };
-        }
+        });
       } else {
         console.debug('[Auth:getModels] server model metadata unchanged (against last-applied snapshot), skipping config sync');
       }
@@ -10433,6 +10578,124 @@ if (sessionAgentId !== 'main') {
       }
     },
   );
+
+  // ── Direct channel: stream the model through the token proxy while the
+  // engine is still booting, then hand the same worker over to the engine's
+  // real session once it reports ready. Renderer-side messages always land in
+  // coworkStore (single source of truth) regardless of which channel produced
+  // them, so a handoff never loses or duplicates text.
+  const directChannel = new DirectCoworkChannel();
+  {
+    let startDirectRequestSeq = 0;
+    const broadcastToRenderer = (channel: string, payload: unknown): void => {
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed()) {
+          win.webContents.send(channel, payload);
+        }
+      }
+    };
+    directChannel.attachBridge((event, payload) => broadcastToRenderer(event, payload));
+
+    const resolveDirectModel = (options: {
+      sessionId?: string;
+      modelOverride?: string;
+      agentId?: string;
+    }): { modelRef: string; modelId: string } => {
+      const modelRef = resolveCoworkRunModelRef(options);
+      const serverModels = getAllServerModelMetadata();
+      const primary = serverModels.find(model => model.isDefaultText === 1)?.modelId
+        || serverModels[0]?.modelId
+        || 'qwen3.6-flash';
+      const slashAt = modelRef.lastIndexOf('/');
+      const modelId = (slashAt >= 0 ? modelRef.slice(slashAt + 1) : modelRef).trim() || primary;
+      return { modelRef, modelId };
+    };
+
+    ipcMain.handle(CoworkIpcChannel.DirectStart, async (
+      _event,
+      request: {
+        sessionId?: string;
+        prompt?: string;
+        systemPrompt?: string;
+        modelOverride?: string;
+        agentId?: string;
+      },
+    ): Promise<{ ok: boolean; error?: string; sessionId?: string }> => {
+      const sessionId = typeof request?.sessionId === 'string' && request.sessionId.trim()
+        ? request.sessionId.trim()
+        : '';
+      const prompt = typeof request?.prompt === 'string' && request.prompt.trim()
+        ? request.prompt.trim()
+        : '';
+      if (!sessionId || !prompt) {
+        return { ok: false, error: 'direct_request_incomplete' };
+      }
+      const started = directChannel.start({ sessionId, prompt });
+      if (!started.ok) {
+        return { ok: false, error: started.error };
+      }
+      const enginePhase = getOpenClawEngineManager().getStatus().phase;
+      const proxyPort = getOpenClawTokenProxyPort();
+      if (!proxyPort) {
+        directChannel.finishChunk(sessionId, 'token_proxy_unavailable');
+        return { ok: false, error: 'token_proxy_unavailable' };
+      }
+      const { modelId } = resolveDirectModel({
+        sessionId,
+        modelOverride: request.modelOverride,
+        agentId: request.agentId,
+      });
+      const requestId = ++startDirectRequestSeq;
+      console.log(
+        `[CoworkDirect] start #${requestId} session=${sessionId} enginePhase=${enginePhase} ` +
+        `model=${modelId} proxyPort=${proxyPort}`,
+      );
+      setDirectChunkBroadcast((payload) => {
+        const chunk = payload as { sessionId: string; delta: string; reasoning?: string };
+        directChannel.pushChunk(chunk.sessionId, chunk.delta, chunk.reasoning);
+      });
+      const systemPrompt = typeof request.systemPrompt === 'string' ? request.systemPrompt : undefined;
+      const turn = await runDirectTurn({
+        sessionId,
+        prompt,
+        systemPrompt,
+        model: modelId,
+        port: proxyPort,
+        fallbackModel: 'qwen3.6-flash',
+      });
+      directChannel.finishChunk(sessionId, turn.ok ? undefined : (turn.error ?? 'direct_turn_failed'));
+      console.log(
+        `[CoworkDirect] done #${requestId} session=${sessionId} ok=${turn.ok} chars=${turn.streamedChars ?? 0} ` +
+        `error=${turn.error ?? 'none'}`,
+      );
+      return { ok: turn.ok, error: turn.error, sessionId };
+    });
+
+    ipcMain.handle(CoworkIpcChannel.DirectStop, async (
+      _event,
+      request: { sessionId?: string; handoff?: boolean },
+    ): Promise<{ ok: boolean }> => {
+      const sessionId = typeof request?.sessionId === 'string' ? request.sessionId.trim() : '';
+      if (!sessionId) return { ok: false };
+      directChannel.stop({ sessionId, handoff: Boolean(request.handoff) });
+      return { ok: true };
+    });
+
+    ipcMain.handle(CoworkIpcChannel.DirectStatus, async (): Promise<{
+      status: DirectChannelStatus;
+    }> => {
+      return { status: directChannel.getStatus() };
+    });
+
+    // Surface engine-ready handoff notifications while a direct stream is live.
+    const manager = getOpenClawEngineManager();
+    const notifyEnginePhase = (phase: string): void => {
+      directChannel.notifyEnginePhase(phase);
+    };
+    manager.on?.('status', () => {
+      notifyEnginePhase(manager.getStatus().phase);
+    });
+  }
 
   ipcMain.handle(CoworkIpcChannel.SubmitBtw, async (
     _event,
@@ -15637,6 +15900,20 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
         cachedSubscriptionStatus,
         clientVersion: app.getVersion(),
         t,
+        // 走与 renderer auth:getModels 同款 platform/modellist 端点（net.fetch +
+        // 原始 accessToken + departmentId），返回 {code:0,data:[...]} 信封。
+        // 绝不沿用 getServerApiBaseUrl()/api/models/available —— 该 baseUrl 被
+        // newapi_config 覆盖成 model-api-test.maas.com.cn，/api/models/available
+        // 返回非信封体（code=undefined）→ cache 空启动同步只写 1 模型 → 硬重启。
+        fetchServerModels: async () => {
+          const tokens = getAuthTokens();
+          if (!tokens) return [];
+          const departmentId = getAuthUserDepartmentId();
+          if (!departmentId) return [];
+          const textModels = await fetchPlatformModelListForWarmup('文本生成', tokens.accessToken, departmentId);
+          const imageModels = await fetchPlatformModelListForWarmup('图像生成', tokens.accessToken, departmentId);
+          return [...textModels, ...imageModels];
+        },
       });
       cachedSubscriptionStatus = warmupResult.subscriptionStatus;
       cachedMediaGenerationEntitled = warmupResult.mediaGenerationEntitled;
@@ -15692,6 +15969,13 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
         void migrateScheduledTaskAnnounceJobs(scheduledTaskHandlerDeps).catch(err => {
           console.warn('[Main] Scheduled task IM announce job migration failed:', err);
         });
+        // IM bots (dingtalk/feishu/...) connect only AFTER the engine gateway
+        // is confirmed running — never contend with engine startup.
+        void getIMGatewayManager()
+          .startAllEnabled()
+          .catch(error => {
+            console.error('[IM] Failed to start enabled gateways after engine ready:', error);
+          });
       })
       .catch(error => {
         console.error('[OpenClaw] Failed to auto-start gateway on app startup:', error);
@@ -15735,7 +16019,7 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       (async () => {
         profiler.mark('syncBundledSkills');
         try {
-          manager.syncBundledSkillsToUserData();
+          await manager.syncBundledSkillsToUserData();
           console.log('[Main] initApp: syncBundledSkillsToUserData done');
         } catch (error) {
           console.error('[Main] initApp: syncBundledSkillsToUserData failed:', error);
@@ -15803,13 +16087,6 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     if (coldStartDeepLink) {
       handleDeepLink(coldStartDeepLink);
     }
-
-    // Auto-reconnect IM bots that were enabled before restart
-    getIMGatewayManager()
-      .startAllEnabled()
-      .catch(error => {
-        console.error('[IM] Failed to auto-start enabled gateways:', error);
-      });
 
     // Reconnect OpenClaw gateway WS after system wake from sleep/suspend
     powerMonitor.on('resume', () => {

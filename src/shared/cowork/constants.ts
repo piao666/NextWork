@@ -93,6 +93,12 @@ export const CoworkIpcChannel = {
   CancelMediaTask: 'cowork:media:cancel',
   GetMediaModels: 'media:getModels',
   ArchiveWorkspaceArtifact: 'cowork:artifact:archiveWorkspaceFile',
+  DirectStart: 'cowork:direct:start',
+  DirectStop: 'cowork:direct:stop',
+  DirectStatus: 'cowork:direct:status',
+  StreamDirectChunk: 'cowork:stream:directChunk',
+  DirectHandoffReady: 'cowork:direct:handoffReady',
+  StreamDirectState: 'cowork:stream:directState',
 } as const;
 export type CoworkIpcChannel = typeof CoworkIpcChannel[keyof typeof CoworkIpcChannel];
 

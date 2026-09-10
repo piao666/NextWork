@@ -1227,6 +1227,39 @@ interface IElectronAPI {
     onOpenSessionFromNotification: (
       callback: (data: { sessionId: string }) => void,
     ) => () => void;
+    direct: {
+      start: (options: {
+        sessionId: string;
+        prompt: string;
+        systemPrompt?: string;
+        modelOverride?: string;
+        agentId?: string;
+      }) => Promise<{ ok: boolean; error?: string; sessionId?: string }>;
+      stop: (options: { sessionId: string; handoff?: boolean }) => Promise<{ ok: boolean }>;
+      status: () => Promise<{ status: {
+        state: string;
+        sessionId: string | null;
+        enginePhase: string;
+        hasStreamedChunk: boolean;
+        error?: string;
+      } }>;
+      onStreamChunk: (callback: (data: {
+        sessionId: string;
+        delta: string;
+        reasoning?: string;
+        done?: boolean;
+        error?: string;
+      }) => void) => () => void;
+      onStreamState: (callback: (data: {
+        sessionId: string;
+        state: string;
+        handoff?: boolean;
+      }) => void) => () => void;
+      onHandoffReady: (callback: (data: {
+        sessionId: string;
+        phase: string;
+      }) => void) => () => void;
+    };
     listMemoryEntries: (input: {
       query?: string;
       limit?: number;
