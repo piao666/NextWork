@@ -9587,11 +9587,15 @@ test('刀2: transient close with live gateway process keeps turns alive and the 
     expect(clientInstance.stopped).toBe(false);
 
     // Window expires with no handshake → destructive path fires.
+    // Attach the completion rejection handler BEFORE advancing the clock: the
+    // fallback timer fires mid-advance and a rejected promise with no handler
+    // at that microtask boundary trips vitest's unhandled-rejection detector.
+    const completionRejection = expect(completion).rejects.toThrow('tolerant window expired');
     await vi.advanceTimersByTimeAsync(61_000);
     await expect(adapter.gatewayReadyPromise).rejects.toThrow('tolerant window expired');
     expect(errorEvents).toEqual(['session-1']);
     expect(internals.activeTurns.size).toBe(0);
-    await expect(completion).rejects.toThrow('tolerant window expired');
+    await completionRejection;
   } finally {
     vi.useRealTimers();
   }

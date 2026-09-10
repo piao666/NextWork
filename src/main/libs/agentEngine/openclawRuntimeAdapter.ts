@@ -7142,6 +7142,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       elapsedMs: elapsed,
       graceUsed: this.tickWatchdogGraceUsed,
       graceExhausted: this.tickWatchdogGraceUsed >= OpenClawRuntimeAdapter.TICK_WATCHDOG_GRACE_MAX,
+      graceDisabled: OpenClawRuntimeAdapter.TICK_WATCHDOG_GRACE_DISABLED,
       gatewayPid,
     });
     this.cancelGatewayReconnect();
@@ -7157,12 +7158,28 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    * gateway process still alive, feature not disabled by env.
    */
   private canTolerateDisconnect(code: number): boolean {
-    if (OpenClawRuntimeAdapter.TOLERANT_DISCONNECT_DISABLED) return false;
-    if (!OpenClawRuntimeAdapter.TRANSIENT_CLOSE_CODES.has(code)) return false;
+    if (OpenClawRuntimeAdapter.TOLERANT_DISCONNECT_DISABLED) {
+      console.log(
+        '[TolerantDisconnect] close NOT tolerated — kill-switch LOBSTERAI_DISABLE_TOLERANT_DISCONNECT is set, using legacy destructive path',
+      );
+      return false;
+    }
+    if (!OpenClawRuntimeAdapter.TRANSIENT_CLOSE_CODES.has(code)) {
+      console.log(
+        `[TolerantDisconnect] close NOT tolerated — code=${code} is not in the transient set (1000/1001/1005/1006/1011/4000), using legacy destructive path`,
+      );
+      return false;
+    }
     const gatewayPid = typeof this.engineManager?.getGatewayProcessPid === 'function'
       ? this.engineManager.getGatewayProcessPid()
       : null;
-    return gatewayPid != null;
+    if (gatewayPid == null) {
+      console.log(
+        `[TolerantDisconnect] close NOT tolerated — gateway process is gone (pid=null) for code=${code}, using legacy destructive path`,
+      );
+      return false;
+    }
+    return true;
   }
 
   /**
@@ -7173,9 +7190,13 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   private enterTolerantDisconnect(code: number, reason: string): void {
     this.tolerantDisconnectStartedAt = Date.now();
     this.tolerantDisconnectCloseCode = code;
+    const gatewayPid = typeof this.engineManager?.getGatewayProcessPid === 'function'
+      ? this.engineManager.getGatewayProcessPid()
+      : null;
     recordGatewayConnectionEvent('tolerant-close-enter', {
       code,
       reason,
+      gatewayPid,
       activeTurns: this.activeTurns.size,
       windowMs: OpenClawRuntimeAdapter.TOLERANT_RECONNECT_WINDOW_MS,
     });
@@ -7225,10 +7246,22 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    */
   private async reconcileTurnFromHistoryAfterRecovery(sessionId: string): Promise<void> {
     const turn = this.activeTurns.get(sessionId);
-    if (!turn?.sessionKey) return;
+    if (!turn?.sessionKey) {
+      console.log(
+        `[TolerantDisconnect] skipping history reconciliation for session ${sessionId} — turn already closed`,
+      );
+      return;
+    }
     try {
       await this.reconcileWithHistory(sessionId, turn.sessionKey, {});
+      console.log(
+        `[TolerantDisconnect] chat.history reconciliation completed for session ${sessionId}`,
+      );
     } catch (error) {
+      recordGatewayConnectionEvent('tolerant-reconcile-failed', {
+        sessionId,
+        error: error instanceof Error ? error.message : String(error),
+      });
       console.warn(
         `[TolerantDisconnect] history reconciliation failed for session ${sessionId}:`,
         error,
@@ -7262,6 +7295,9 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     const error = new Error('OpenClaw gateway client disconnected (tolerant window expired)');
     const activeSessionIds = Array.from(this.activeTurns.keys());
     activeSessionIds.forEach((sessionId) => {
+      console.warn(
+        `[TolerantDisconnect] fallback: rejecting turn for session ${sessionId} (code=${code}, waited ${Math.round((Date.now() - startedAt) / 1000)}s)`,
+      );
       this.store.updateSession(sessionId, { status: 'error' });
       this.emit('error', sessionId, error.message);
       this.cleanupSessionTurn(sessionId);
@@ -7320,31 +7356,76 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   private async replayHeldChatSends(): Promise<void> {
     const held = Array.from(this.pendingChatSendReflush.entries());
     this.pendingChatSendReflush.clear();
+    if (held.length === 0) return;
+    console.log(
+      `[TolerantDisconnect] replaying ${held.length} held chat.send(s) after reconnect — each will be checked against chat.history before any re-send`,
+    );
     for (const [sessionId, params] of held) {
       const turn = this.activeTurns.get(sessionId);
-      if (!turn) continue;
-      const runId = typeof params.idempotencyKey === 'string' ? params.idempotencyKey : '';
-      if (!runId) continue;
-      try {
-        const runKnown = await this.chatHistoryContainsRun(sessionId, runId);
-        if (runKnown) {
-          console.log(
-            `[TolerantDisconnect] run ${runId} already exists server-side after reconnect — continuing event stream for session ${sessionId}`,
-          );
-          continue;
-        }
-        const client = this.gatewayClient;
-        if (!client) continue;
-        recordGatewayConnectionEvent('chat-send-reflush-resend', { sessionId, runId });
+      if (!turn) {
+        recordGatewayConnectionEvent('chat-send-reflush-drop', { sessionId, cause: 'turn-closed' });
         console.log(
-          `[TolerantDisconnect] run ${runId} missing after reconnect — re-sending chat.send for session ${sessionId}`,
+          `[TolerantDisconnect] held chat.send for session ${sessionId} dropped — turn already closed`,
         );
+        continue;
+      }
+      const runId = typeof params.idempotencyKey === 'string' ? params.idempotencyKey : '';
+      if (!runId) {
+        recordGatewayConnectionEvent('chat-send-reflush-drop', { sessionId, cause: 'missing-run-id' });
+        console.warn(
+          `[TolerantDisconnect] held chat.send for session ${sessionId} has no idempotencyKey — cannot prove run absence, dropping (turn will surface its own error)`,
+        );
+        continue;
+      }
+      let runKnown: boolean;
+      try {
+        runKnown = await this.chatHistoryContainsRun(sessionId, runId);
+      } catch (error) {
+        // History check failed — run state is UNKNOWN. The server has no runId
+        // dedup, so re-sending here risks a duplicate run; a stalled turn is
+        // recoverable (timeout watchdog) while a double run is not. Hold off.
+        recordGatewayConnectionEvent('chat-send-reflush-history-unknown', {
+          sessionId,
+          runId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        console.warn(
+          `[TolerantDisconnect] chat.history check failed for session ${sessionId} (run ${runId}) — NOT re-sending to avoid a duplicate run; turn waits for its timeout watchdog`,
+          error,
+        );
+        continue;
+      }
+      if (runKnown) {
+        recordGatewayConnectionEvent('chat-send-reflush-continue', { sessionId, runId });
+        console.log(
+          `[TolerantDisconnect] run ${runId} already exists server-side after reconnect — continuing event stream for session ${sessionId}`,
+        );
+        continue;
+      }
+      const client = this.gatewayClient;
+      if (!client) {
+        recordGatewayConnectionEvent('chat-send-reflush-drop', { sessionId, runId, cause: 'no-client' });
+        console.warn(
+          `[TolerantDisconnect] gateway client gone before re-send for session ${sessionId} (run ${runId}) — dropping held chat.send`,
+        );
+        continue;
+      }
+      recordGatewayConnectionEvent('chat-send-reflush-resend', { sessionId, runId });
+      console.log(
+        `[TolerantDisconnect] run ${runId} missing after reconnect — re-sending chat.send for session ${sessionId} with the same runId`,
+      );
+      try {
         await client.request<Record<string, unknown>>(
           OpenClawGatewayMethod.ChatSend,
           params,
           { timeoutMs: 90_000 },
         );
       } catch (error) {
+        recordGatewayConnectionEvent('chat-send-reflush-resend-failed', {
+          sessionId,
+          runId,
+          error: error instanceof Error ? error.message : String(error),
+        });
         console.warn(
           `[TolerantDisconnect] re-send failed for session ${sessionId} (run ${runId}):`,
           error,
@@ -7353,23 +7434,27 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     }
   }
 
-  /** Check chat.history for evidence that a run exists (any messages for it). */
+  /**
+   * Check chat.history for evidence that a run exists (any messages for it).
+   * Throws on transport failure — callers must treat "unknown" differently
+   * from "absent" (re-sending on unknown risks a duplicate run).
+   */
   private async chatHistoryContainsRun(sessionId: string, runId: string): Promise<boolean> {
     const client = this.gatewayClient;
-    if (!client) return false;
+    if (!client) throw new Error('gateway client unavailable');
     const turn = this.activeTurns.get(sessionId);
     const sessionKey = turn?.sessionKey;
-    if (!sessionKey) return false;
-    try {
-      const history = await client.request<{ messages?: Array<{ runId?: string }> }>(
-        OpenClawGatewayMethod.ChatHistory,
-        { key: sessionKey, limit: 50 },
-        { timeoutMs: 30_000 },
-      );
-      return (history?.messages ?? []).some((m) => m?.runId === runId);
-    } catch {
-      return false;
-    }
+    if (!sessionKey) throw new Error(`turn missing sessionKey for session ${sessionId}`);
+    const history = await client.request<{ messages?: Array<{ runId?: string }> }>(
+      OpenClawGatewayMethod.ChatHistory,
+      { key: sessionKey, limit: 50 },
+      { timeoutMs: 30_000 },
+    );
+    const found = (history?.messages ?? []).some((m) => m?.runId === runId);
+    console.log(
+      `[TolerantDisconnect] chat.history run check: session=${sessionId} run=${runId} found=${found} messages=${history?.messages?.length ?? 0}`,
+    );
+    return found;
   }
 
   /**

@@ -41,16 +41,29 @@ export async function withHardRestartGate<T>(
       heldReason: hardRestartReason,
       newReason: reason,
     });
+    console.warn(
+      `[ConfigSyncGate] hard-restart re-entered while already held — heldReason=${hardRestartReason}, newReason=${reason} (running anyway)`,
+    );
   }
   hardRestartInFlight = true;
   hardRestartReason = reason;
   hardRestartStartedAt = Date.now();
+  console.log(`[ConfigSyncGate] hard-restart latch acquired — reason=${reason}`);
+  const latchAcquiredAt = hardRestartStartedAt;
   try {
     return await fn();
   } finally {
+    const heldMs = Date.now() - latchAcquiredAt;
     hardRestartInFlight = false;
     hardRestartReason = null;
     hardRestartStartedAt = 0;
+    console.log(
+      `[ConfigSyncGate] hard-restart latch released — reason=${reason}, heldMs=${heldMs}`,
+    );
+    recordGatewayConnectionEvent('hard-restart-gate-released', {
+      reason,
+      heldMs,
+    });
   }
 }
 

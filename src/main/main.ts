@@ -3563,6 +3563,9 @@ const resetGatewayPrewarmForRestartedProcess = () => {
   const generation = getOpenClawEngineManager().getGatewayConnectionInfo().generation;
   if (generation > 1) {
     gatewayPrewarmScheduled = false;
+    console.log(
+      `[OpenClawRuntime] 刀3: restarted gateway process detected (generation=${generation}) — re-armed one-shot turn prewarm so the fresh process gets its warm-up turn`,
+    );
   }
 };
 

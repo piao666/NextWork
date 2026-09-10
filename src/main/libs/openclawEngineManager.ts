@@ -916,6 +916,12 @@ export class OpenClawEngineManager extends EventEmitter {
     const electronNodeRuntimePath = getElectronNodeRuntimePath();
     const cliShimDir = this.ensureBundledCliShims();
     const skillsRoot = getSkillsRoot().replace(/\\/g, '/');
+    // 刀3 运行时印记：每次 spawn 都打印这趟是首启还是中途重启，预热 flag 跟着
+    // 哪个分支走了，出问题可直接从进程日志对出该趟冷/热身份（spawn reason 见
+    // startGateway 入口日志）。
+    console.log(
+      `[OpenClaw] spawn #${this.gatewayGeneration + 1} prewarm policy: OPENCLAW_SKIP_STARTUP_MODEL_PREWARM=${this.gatewayGeneration === 0 ? '1 (first spawn — cold-start critical path, unchanged)' : 'unset (mid-session restart — engine background prewarm rides along)'}`,
+    );
 
     const env: NodeJS.ProcessEnv = {
       // Strip direct provider API keys that would otherwise make the 8.1 runtime
