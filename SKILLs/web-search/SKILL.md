@@ -2,10 +2,22 @@
 name: web-search
 description: Use for general real-time web search when no more specific skill applies, including current information, documentation, news, and other up-to-date web content.
 official: true
-version: 1.0.2
+version: 1.0.3
 ---
 
 # Web Search Skill
+
+## HARD RULES — Search Blocking & Engine Fallback
+
+> 这些规则不可协商。违反任意一条 = 一次失败的回答。
+
+1. **NEVER use Baidu.** Do not open baidu.com or query Baidu directly, either through this skill or any other browser tool. Baidu blocks automated/Playwright browsers with a CAPTCHA/"安全验证" page — it will always fail.
+2. **Use this skill for all web searches.** Do not open google.com / bing.com yourself in a browser tool; route the query through `search.sh` (Google primary, Bing fallback) below.
+3. **If a search returns a block/CAPTCHA/verification page** (e.g. "安全验证", "unusual traffic", "verify you are human"):
+   - Retry **once** with the other engine: `WEB_SEARCH_ENGINE=bing bash "$SKILLS_ROOT/web-search/scripts/search.sh" "query"` (or `google`).
+   - If the retry also fails, try a cleaner, differently-worded query once.
+4. **Never end the turn by only reporting "search was blocked".** After a failed attempt you MUST still produce a full, useful final answer to the user's request — reuse any partial results, answer from your own knowledge with a clear note that live data could not be verified, or tell the user what to check manually. The user's request has to be answered one way or another.
+5. If a search engine fails to load results and you have no evidence why, check the bridge is up (`curl http://127.0.0.1:8923/api/health`) before concluding search is unavailable.
 
 ## When to Use This Skill
 
@@ -246,6 +258,14 @@ bash SKILLs/web-search/scripts/search.sh "Playwright page.evaluate examples" 5
 ```
 
 ## Error Handling
+
+### Search Engine Blocks / CAPTCHA Page
+
+**Symptom:** Results contain CAPTCHA, "安全验证", "unusual traffic", or a verify-you-are-human page.
+
+**Solution:**
+- Retry with the other engine: `WEB_SEARCH_ENGINE=bing bash "$SKILLS_ROOT/web-search/scripts/search.sh" "query"`
+- Never report the block as your final answer — follow **HARD RULES #4** and still answer the user.
 
 ### Server Not Running
 
