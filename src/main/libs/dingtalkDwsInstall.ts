@@ -172,7 +172,7 @@ export async function runDingtalkCliLogin(): Promise<DingtalkCliLoginResult> {
     return { success: false, code: 'no_dws', message: '未能定位 dws 可执行文件' };
   }
   try {
-    const child = spawn(command, ['auth', 'login'], {
+    const child = spawn(command, ['auth', 'login', '--recommend'], {
       detached: true,
       stdio: 'ignore',
       windowsHide: true,
@@ -378,7 +378,7 @@ export async function ensureDingtalkDwsAuth(
     }, DWS_AUTH_LOGIN_TIMEOUT_MS);
 
     try {
-      child = spawn(command, ['auth', 'login', '--no-browser'], {
+      child = spawn(command, ['auth', 'login', '--no-browser', '--recommend'], {
         env: { ...process.env },
         windowsHide: true,
         shell: process.platform === 'win32',
