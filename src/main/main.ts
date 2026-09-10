@@ -15565,15 +15565,34 @@ if (sessionAgentId !== 'main') {
       }
 
       const doFetch = async (headers: Record<string, string>) => {
-        // noAuth 请求：接口不需要携带任何登录态，先清空该源上的 cookie，
-        // 避免残留的会话 cookie 让网关误判为已登录账号（导致权限类报错）。
+        // noAuth 请求：接口不需要携带任何登录态，发之前必须把目标站点在
+        // defaultSession 上的 cookie 删干净，否则残留会话 cookie 会让网关把
+        // 验证码/登录请求判到旧账号头上（导致「账号停用」等权限类误报）。
+        // 注意 clearStorageData({ origin }) 对 domain cookie 可能漏网，这里用
+        // cookies API 按域名逐个移除，确保这条链路出去时零登录态。
         if (options.noAuth) {
           try {
-            const origin = new URL(options.url).origin;
-            await session.defaultSession.clearStorageData({
-              storages: ['cookies'],
-              origin,
-            });
+            const host = new URL(options.url).hostname.toLowerCase();
+            const cookies = await session.defaultSession.cookies.get({});
+            let removed = 0;
+            for (const cookie of cookies) {
+              const domain = (cookie.domain || '').toLowerCase();
+              const bareDomain = domain.replace(/^\./, '');
+              const isMatch = domain === host
+                || bareDomain === host
+                || host.endsWith('.' + bareDomain);
+              if (!isMatch) continue;
+              const cookieUrl = `${cookie.secure ? 'https://' : 'http://'}${bareDomain}${cookie.path || '/'}`;
+              try {
+                await session.defaultSession.cookies.remove(cookieUrl, cookie.name);
+                removed += 1;
+              } catch {
+                // 单条删除失败不阻断整链路，尽力删
+              }
+            }
+            if (removed > 0) {
+              console.log(`[api:fetch] noAuth cleared ${removed} cookie(s) for ${host}`);
+            }
           } catch (err) {
             console.warn('[api:fetch] noAuth cookie clear failed:', err);
           }
@@ -15584,7 +15603,15 @@ if (sessionAgentId !== 'main') {
           ? AbortSignal.timeout(options.timeoutMs)
           : undefined;
 
-        const response = await session.defaultSession.fetch(options.url, {
+        // noAuth 请求用全新非持久隔离 session 发出（不读 defaultSession 任何 cookie/
+        // 缓存），从根上保证请求零登录态——即使 defaultSession 里有删不干净的残留，
+        // 网关也绝不会把验证码/登录请求判到旧账号头上。非持久 partition 用完即弃，
+        // 不会污染 long-lived 会话。
+        const fetchSession = options.noAuth
+          ? session.fromPartition(`noauth-${Math.random().toString(36).slice(2)}`)
+          : session.defaultSession;
+
+        const response = await fetchSession.fetch(options.url, {
           method: options.method,
           headers,
           body: options.body,
