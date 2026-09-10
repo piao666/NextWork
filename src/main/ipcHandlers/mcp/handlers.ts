@@ -9,6 +9,7 @@ import type { McpServerFormData } from '../../mcp/mcpStore';
 import { startQichachaMcpApiKeyLogin } from '../../mcp/qichachaMcpAuth';
 import { hasDingtalkToken, loadDingtalkToken } from '../../mcp/dingtalkTokenStore';
 import { ensureDingtalkDws, ensureDingtalkDwsAuth, getDingtalkDwsAuth, runDingtalkCliLogin } from '../../libs/dingtalkDwsInstall';
+import { coworkLog } from '../../libs/coworkLogger';
 import {
   DINGTALK_AUTH_CANCELLED,
   getDingtalkAuthStatus,
@@ -387,21 +388,26 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
         aTrackError = (error ?? {}) as { code?: string; message?: string };
       }
 
-      // 1.5 B 轨：dws 是独立的一套钉钉 OAuth，为「听记/纪要」等补充技能提供
-      //    权限。触发条件按权限可行性判定，不无脑连弹两窗：
-      //      · A 轨成功且 PAT 已通过 → 一次扫码已含组织数据权限，功能全，
-      //        不需要 B 轨（已认证秒回也一样，不再多弹一次窗）；
-      //      · A 轨成功但 PAT 未通过 → 只有身份、写组织数据会缺权限，
-      //        才需要 B 轨补（权限多者胜出）；
-      //      · A 轨失败（扫不开/异常）→ B 轨兜底还能走通就弹。
-      //    用户主动取消（关窗/放弃）仍不弹，尊重退出意图；B 轨已认证时秒回。
-      //    PAT 成功与否由 startDingtalkLogin 返回的 aTrackPatGranted 决定。
+      // 1.5 B 轨：dws 是独立的一套钉钉 OAuth，为本机 dingtalk-* 技能（听记/纪要/
+      //    日历/待办/聊天…）提供权限。触发条件只看 dws 自己是否已认证，跟 A 轨
+      //    PAT 无关：
+      //      · dws 已认证 → 秒回（ensureDingtalkDwsAuth 内已处理 refresh 临期续期），
+      //        不弹授权窗；
+      //      · dws 未认证 → 弹一次浏览器授权窗，否则 B 轨技能全挂（典型症状：
+      //        "dws 缺少认证数据文件，无法访问日历"）。
+      //    用户主动取消（关窗/放弃）仍不弹，尊重退出意图。
       let dwsAuth = { authenticated: false, performed: false, message: '未尝试授权' };
       const aTrackCancelled = aTrackError?.code === DINGTALK_AUTH_CANCELLED;
-      const bTrackNeeded = !aTrackCancelled && dws.present && (!aTrackAuthed || !aTrackPatGranted);
+      const dwsAuthed = getDingtalkDwsAuth().authenticated;
+      const bTrackNeeded = !aTrackCancelled && dws.present && !dwsAuthed;
       if (bTrackNeeded) {
         dwsAuth = await ensureDingtalkDwsAuth(ownerWindow);
       }
+      coworkLog(
+        'INFO',
+        'dingtalk-connect',
+        `A轨 authed=${aTrackAuthed} patGranted=${aTrackPatGranted} cancel=${aTrackCancelled} | B轨 dws present=${dws.present} authed=${dwsAuthed} needed=${bTrackNeeded} performed=${dwsAuth.performed} auth=${dwsAuth.authenticated}`,
+      );
 
       // 1.6 两轨都失败 / 用户只想要一条能用的路时的兜底判断：
       //    「已链接」= A 轨令牌有效 或 B 轨 dws 已认证，任一成立这次连接就算成功。
