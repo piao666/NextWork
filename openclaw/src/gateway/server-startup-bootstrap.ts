@@ -463,14 +463,23 @@ export async function prepareGatewayServerBootstrap(input: {
     current: import("./server-methods/types.js").GatewayRequestContext | undefined;
   } = { current: undefined };
   const resolvePluginGatewayContext = () => pluginGatewayContext.current;
-  await startupTrace.measure("startup.maintenance", () =>
-    runGatewayStartupMaintenance({
-      cfgAtStart,
-      startupRuntimeConfig,
-      minimalTestGateway,
-      log,
-    }),
-  );
+  // Startup maintenance (per-agent SQLite open/close + transcript-index Worker
+  // reconciliation) is best-effort and can cost ~10s on first boot. It is not on
+  // the plugin-bootstrap dependency chain, so fire it without blocking the
+  // gateway listener. Failures stay warn-only, matching the channel-plugin
+  // maintenance path; anything storage-level incomplete is retried next boot.
+  void startupTrace
+    .measure("startup.maintenance", () =>
+      runGatewayStartupMaintenance({
+        cfgAtStart,
+        startupRuntimeConfig,
+        minimalTestGateway,
+        log,
+      }),
+    )
+    .catch((err: unknown) => {
+      log.warn(`startup maintenance failed; continuing startup: ${String(err)}`);
+    });
   const pluginBootstrap = await startupTrace.measure("plugins.bootstrap", () =>
     prepareGatewayPluginBootstrap({
       cfgAtStart,

@@ -156,7 +156,22 @@ export function normalizeConfigIoDeps(overrides: ConfigIoDeps = {}): NormalizedC
     homedir: overrides.homedir ?? (() => resolveRequiredHomeDir(env, os.homedir)),
     configPath: overrides.configPath ?? "",
     logger: overrides.logger ?? console,
-    measure: overrides.measure ?? (async (_name, run) => await run()),
+    measure:
+      overrides.measure ??
+      (async (name, run) => {
+        if (!isTruthyEnvValue(env.OPENCLAW_GATEWAY_STARTUP_TRACE)) {
+          return await run();
+        }
+        const startedAt = performance.now();
+        try {
+          return await run();
+        } finally {
+          const durationMs = performance.now() - startedAt;
+          const { formatConsoleDiagnosticLine } = await import("../logging/json-console-line.js");
+          const message = `[gateway] startup trace: config.snapshot.read.${name} ${durationMs.toFixed(1)}ms total=${durationMs.toFixed(1)}ms`;
+          process.stderr.write(`${formatConsoleDiagnosticLine({ level: "info", message })}\n`);
+        }
+      }),
     suppressFutureVersionWarning:
       overrides.suppressFutureVersionWarning ??
       (isTruthyEnvValue(env.OPENCLAW_UPDATE_IN_PROGRESS) ||

@@ -6,6 +6,7 @@ import {
 } from "./candidate-install-owner.js";
 import { resolveEffectivePluginActivationState } from "./config-state.js";
 import { isPluginEnabledByDefaultForPlatform } from "./default-enablement.js";
+import type { PluginCandidate } from "./discovery.types.js";
 import { isPluginRegistryCacheEnabled } from "./loader-cache.js";
 import { resolvePluginLoadDiscovery } from "./loader-discovery.js";
 import {
@@ -72,10 +73,55 @@ export function loadOpenClawPluginsWithInternalOverrides(
   return loadOpenClawPluginsInternal(options, overrides);
 }
 
-function loadOpenClawPluginsInternal(
+/**
+ * Deferred variant of {@link loadOpenClawPlugins}: every candidate still lands in
+ * one shared registry through {@link loadRuntimePluginCandidate}, but the loop lets
+ * the event loop run every `batchSize` candidates. Gateway startup uses this so the
+ * plugin module loads that dominate cold boot — jiti source transforms of large
+ * third-party dist files — never hold the gateway event loop hostage for seconds
+ * while clients are already connected and chatting.
+ */
+export async function loadOpenClawPluginsDeferred(
+  options: PluginLoadOptions = {},
+  batchSize = 1,
+): Promise<PluginRegistry> {
+  const session = openOpenClawPluginLoadSession(options);
+  if (session.kind === "empty") {
+    return session.registry;
+  }
+  try {
+    let stepped = 0;
+    for (const candidate of session.orderedCandidates) {
+      session.step(candidate);
+      stepped += 1;
+      if (batchSize > 0 && stepped % batchSize === 0) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+    }
+    return session.finish();
+  } catch (error) {
+    session.rollbackOnError();
+    throw error;
+  } finally {
+    pluginLoaderCacheState.finishLoad(session.cacheKey);
+  }
+}
+
+type OpenClawPluginLoadSession =
+  | { kind: "empty"; registry: PluginRegistry }
+  | {
+      kind: "session";
+      cacheKey: string;
+      orderedCandidates: PluginCandidate[];
+      step: (candidate: PluginCandidate) => void;
+      finish: () => PluginRegistry;
+      rollbackOnError: () => void;
+    };
+
+function openOpenClawPluginLoadSession(
   options: PluginLoadOptions,
   overrides?: InternalPluginLoadOverrides,
-): PluginRegistry {
+): OpenClawPluginLoadSession {
   const requestedOnlyPluginIds = normalizePluginIdScope(options.onlyPluginIds);
   const requestedOnlyPluginIdSet = createPluginIdScopeSet(requestedOnlyPluginIds);
   if (requestedOnlyPluginIdSet && requestedOnlyPluginIdSet.size === 0) {
@@ -89,7 +135,7 @@ function loadOpenClawPluginsInternal(
         options.workspaceDir,
       );
     }
-    return emptyRegistry;
+    return { kind: "empty", registry: emptyRegistry };
   }
 
   const context = resolvePluginLoadCacheContext(options);
@@ -109,7 +155,7 @@ function loadOpenClawPluginsInternal(
           options.workspaceDir,
         );
       }
-      return cached;
+      return { kind: "empty", registry: cached };
     }
   }
 
@@ -218,10 +264,10 @@ function loadOpenClawPluginsInternal(
       memorySlot,
     });
     const pluginLoadStartMs = performance.now();
-    for (const candidate of orderedCandidates) {
+    const step = (candidate: PluginCandidate): void => {
       const manifestRecord = manifestBySource.get(candidate.source);
       if (!manifestRecord) {
-        continue;
+        return;
       }
       loadRuntimePluginCandidate({
         candidate,
@@ -236,68 +282,89 @@ function loadOpenClawPluginsInternal(
         logger,
         state,
       });
-    }
-    const pluginLoadElapsedMs = performance.now() - pluginLoadStartMs;
-    if (state.pluginLoadAttemptCount > 0) {
-      logger.debug?.(
-        `[plugins] loaded ${registry.plugins.length} plugin(s) (${state.pluginLoadAttemptCount} attempted) in ${pluginLoadElapsedMs.toFixed(1)}ms`,
-      );
-    }
-    // Scoped snapshots may omit the configured memory plugin intentionally.
-    if (!onlyPluginIdSet && typeof memorySlot === "string" && !state.memorySlotMatched) {
-      registry.diagnostics.push({
-        level: "warn",
-        message: `memory slot plugin not found or not marked as memory: ${memorySlot}`,
-      });
-    }
-    warnAboutUntrackedLoadedPlugins(
-      recordPluginInstallOwnerLookup(
-        {
-          registry,
-          provenance,
-          allowlist: context.normalized.allow,
-          emitWarning: context.shouldActivate,
-          logger,
-          env: context.env,
-        },
-        new Map(
-          orderedCandidates.flatMap((candidate) => {
-            const pluginId = manifestBySource.get(candidate.source)?.id;
-            const installOwner = resolvePluginCandidateInstallOwner(candidate);
-            return pluginId && installOwner ? [[pluginId, installOwner] as const] : [];
-          }),
-        ),
-      ),
-    );
-    maybeThrowOnPluginLoadError(registry, options.throwOnLoadError);
-    if (context.shouldActivate && options.mode !== "validate") {
-      const failedPlugins = registry.plugins.filter((plugin) => plugin.failedAt != null);
-      if (failedPlugins.length > 0) {
-        logger.warn(
-          `[plugins] ${failedPlugins.length} plugin(s) failed to initialize (${formatPluginFailureSummary(
-            failedPlugins,
-          )}). Run 'openclaw plugins inspect <id> --runtime --json' for runtime diagnostics, 'openclaw plugins list' for registry state, and restart the Gateway after plugin code or load-path changes.`,
+    };
+    const finish = (): PluginRegistry => {
+      const pluginLoadElapsedMs = performance.now() - pluginLoadStartMs;
+      if (state.pluginLoadAttemptCount > 0) {
+        logger.debug?.(
+          `[plugins] loaded ${registry.plugins.length} plugin(s) (${state.pluginLoadAttemptCount} attempted) in ${pluginLoadElapsedMs.toFixed(1)}ms`,
         );
       }
-    }
-    if (context.shouldActivate) {
-      // Install the complete bundle before hook-runner initialization.
-      activatePluginRegistry(
-        registry,
-        context.cacheKey,
-        context.runtimeSubagentMode,
-        options.workspaceDir,
+      // Scoped snapshots may omit the configured memory plugin intentionally.
+      if (!onlyPluginIdSet && typeof memorySlot === "string" && !state.memorySlotMatched) {
+        registry.diagnostics.push({
+          level: "warn",
+          message: `memory slot plugin not found or not marked as memory: ${memorySlot}`,
+        });
+      }
+      warnAboutUntrackedLoadedPlugins(
+        recordPluginInstallOwnerLookup(
+          {
+            registry,
+            provenance,
+            allowlist: context.normalized.allow,
+            emitWarning: context.shouldActivate,
+            logger,
+            env: context.env,
+          },
+          new Map(
+            orderedCandidates.flatMap((candidate) => {
+              const pluginId = manifestBySource.get(candidate.source)?.id;
+              const installOwner = resolvePluginCandidateInstallOwner(candidate);
+              return pluginId && installOwner ? [[pluginId, installOwner] as const] : [];
+            }),
+          ),
+        ),
       );
-    }
-    // Publish only complete registries: failed activation restores the prior runtime selection,
-    // then the catch below can discard this builder without poisoning a reusable cache value.
-    if (cacheEnabled) {
-      pluginLoaderCacheState.set(context.cacheKey, registry);
-    }
-    return registry;
+      maybeThrowOnPluginLoadError(registry, options.throwOnLoadError);
+      if (context.shouldActivate && options.mode !== "validate") {
+        const failedPlugins = registry.plugins.filter((plugin) => plugin.failedAt != null);
+        if (failedPlugins.length > 0) {
+          logger.warn(
+            `[plugins] ${failedPlugins.length} plugin(s) failed to initialize (${formatPluginFailureSummary(
+              failedPlugins,
+            )}). Run 'openclaw plugins inspect <id> --runtime --json' for runtime diagnostics, 'openclaw plugins list' for registry state, and restart the Gateway after plugin code or load-path changes.`,
+          );
+        }
+      }
+      if (context.shouldActivate) {
+        // Install the complete bundle before hook-runner initialization.
+        activatePluginRegistry(
+          registry,
+          context.cacheKey,
+          context.runtimeSubagentMode,
+          options.workspaceDir,
+        );
+      }
+      // Publish only complete registries: failed activation restores the prior runtime selection,
+      // then the catch below can discard this builder without poisoning a reusable cache value.
+      if (cacheEnabled) {
+        pluginLoaderCacheState.set(context.cacheKey, registry);
+      }
+      return registry;
+    };
+    const rollbackOnError = (): void => {
+      // Registration failures discard only an inactive builder. Activation is failure-atomic, and
+      // any later cache failure must not strip the registry already serving runtime consumers.
+      if (context.shouldActivate && registryBuilder?.registry !== getActivePluginRegistry()) {
+        for (const plugin of registryBuilder?.registry.plugins.toReversed() ?? []) {
+          if (plugin.status === "loaded") {
+            registryBuilder?.rollbackPluginGlobalSideEffects(plugin.id);
+          }
+        }
+      }
+    };
+    return {
+      kind: "session",
+      cacheKey: context.cacheKey,
+      orderedCandidates,
+      step,
+      finish,
+      rollbackOnError,
+    };
   } catch (error) {
-    // Registration failures discard only an inactive builder. Activation is failure-atomic, and
-    // any later cache failure must not strip the registry already serving runtime consumers.
+    // Build-phase failures (loader/runtime/registry/discovery) discard partial
+    // registrations and finish the in-flight cache tracking before rethrowing.
     if (context.shouldActivate && registryBuilder?.registry !== getActivePluginRegistry()) {
       for (const plugin of registryBuilder?.registry.plugins.toReversed() ?? []) {
         if (plugin.status === "loaded") {
@@ -305,8 +372,28 @@ function loadOpenClawPluginsInternal(
         }
       }
     }
+    pluginLoaderCacheState.finishLoad(context.cacheKey);
+    throw error;
+  }
+}
+
+function loadOpenClawPluginsInternal(
+  options: PluginLoadOptions,
+  overrides?: InternalPluginLoadOverrides,
+): PluginRegistry {
+  const session = openOpenClawPluginLoadSession(options, overrides);
+  if (session.kind === "empty") {
+    return session.registry;
+  }
+  try {
+    for (const candidate of session.orderedCandidates) {
+      session.step(candidate);
+    }
+    return session.finish();
+  } catch (error) {
+    session.rollbackOnError();
     throw error;
   } finally {
-    pluginLoaderCacheState.finishLoad(context.cacheKey);
+    pluginLoaderCacheState.finishLoad(session.cacheKey);
   }
 }

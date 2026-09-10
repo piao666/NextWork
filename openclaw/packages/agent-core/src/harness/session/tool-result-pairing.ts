@@ -5,7 +5,7 @@ import type { SessionTreeEntry } from "../types.js";
 const TOOL_CALL_TYPES = new Set(["toolCall", "toolUse", "functionCall"]);
 const SYNTHETIC_MISSING_TOOL_RESULT_DETAIL_KEY = "openclawSyntheticMissingToolResult";
 const DEFAULT_MISSING_TOOL_RESULT_TEXT =
-  "[openclaw] missing tool result in session history; inserted synthetic error result for transcript repair.";
+  "[engine] missing tool result in session history; inserted synthetic error result for transcript repair.";
 
 type ToolCallLike = {
   id: string;

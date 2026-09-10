@@ -13,12 +13,16 @@ import { getCurrentPluginMetadataSnapshot } from "../plugins/current-plugin-meta
 import { extractPluginInstallRecordsFromInstalledPluginIndex } from "../plugins/installed-plugin-index-install-records.js";
 import { activatePluginRegistry } from "../plugins/loader-shared.js";
 import type { ChannelPluginLoadIntent } from "../plugins/loader-types.js";
-import { loadAndActivateRootPluginRegistry } from "../plugins/loader.js";
+import {
+  loadAndActivateRootPluginRegistry,
+  loadAndActivateRootPluginRegistryDeferred,
+} from "../plugins/loader.js";
 import { loadPluginLookUpTable, type PluginLookUpTable } from "../plugins/plugin-lookup-table.js";
 import type { PluginMetadataSnapshot } from "../plugins/plugin-metadata-snapshot.types.js";
 import { getPluginModuleLoaderStats } from "../plugins/plugin-module-loader-cache.js";
 import { createEmptyPluginRegistry } from "../plugins/registry-empty.js";
 import type { PluginRegistryParams } from "../plugins/registry-types.js";
+import type { PluginRegistry } from "../plugins/registry.js";
 import { getActivePluginRegistry } from "../plugins/runtime.js";
 import {
   bindGatewayContextResolver,
@@ -554,7 +558,7 @@ function createGatewayPluginRegistrationLogger(params?: {
   };
 }
 
-export function loadGatewayPlugins(params: {
+export type GatewayPluginLoadParams = {
   cfg: OpenClawConfig;
   activationSourceConfig?: OpenClawConfig;
   autoEnabledReasons?: Readonly<Record<string, string[]>>;
@@ -579,7 +583,30 @@ export function loadGatewayPlugins(params: {
   };
   ambientEnvTriggers?: AmbientEnvTriggerPolicy;
   resolveGatewayContext?: GatewayContextResolver;
-}) {
+};
+
+type PreparedGatewayPluginLoad =
+  | {
+      empty: true;
+      autoEnableMs: number;
+      resolvedConfigMs: number;
+      pluginIdsMs: number;
+      loadContext: PluginRuntimeLoadContext;
+    }
+  | {
+      empty: false;
+      autoEnableMs: number;
+      resolvedConfigMs: number;
+      pluginIdsMs: number;
+      loadOptions: Parameters<typeof loadAndActivateRootPluginRegistry>[0];
+      loadContext: PluginRuntimeLoadContext;
+      pluginIds: string[];
+      beforeLoad: number;
+      loaderStatsBefore: ReturnType<typeof getPluginModuleLoaderStats>;
+      gatewayRuntimeBindings: ReturnType<typeof createGatewayPluginRuntimeBindings>;
+    };
+
+function prepareGatewayPluginLoad(params: GatewayPluginLoadParams): PreparedGatewayPluginLoad {
   const started = performance.now();
   const allowProcessHomeSessionCatalogs = allowsProcessHomeSessionScan();
   const activationAutoEnabled =
@@ -651,24 +678,7 @@ export function loadGatewayPlugins(params: {
       : {}),
   };
   if (pluginIds.length === 0) {
-    const pluginRegistry = createEmptyPluginRegistry();
-    // An empty startup registry still owns the artifact policy for later capability loads.
-    setPluginRuntimeLoadContext(pluginRegistry, loadContext);
-    activatePluginRegistry(pluginRegistry, null, "gateway-bindable", params.workspaceDir);
-    params.startupTrace?.detail("plugins.gateway-load", [
-      ["autoEnableMs", autoEnableMs],
-      ["resolvedConfigMs", resolvedConfigMs],
-      ["pluginIdsMs", pluginIdsMs],
-      ["loadMs", 0],
-      ["pluginIds", "0"],
-      ["pluginCount", 0],
-      ["gatewayHandlerCount", 0],
-    ]);
-    return {
-      pluginRegistry,
-      gatewayMethods: [...params.baseMethods],
-      retireGatewayRuntimeBindings: () => {},
-    };
+    return { empty: true, autoEnableMs, resolvedConfigMs, pluginIdsMs, loadContext };
   }
   const beforeLoad = performance.now();
   const loaderStatsBefore = getPluginModuleLoaderStats();
@@ -676,7 +686,7 @@ export function loadGatewayPlugins(params: {
     params.resolveGatewayContext,
     resolvePluginSubagentOverridePolicies(resolvedConfig),
   );
-  const pluginRegistry = loadAndActivateRootPluginRegistry({
+  const loadOptions = {
     ...buildPluginRuntimeLoadOptions(loadContext),
     // Startup registration stays scoped; later capability loads use the complete bound generation.
     manifestRegistry: params.pluginLookUpTable?.manifestRegistry ?? loadContext.manifestRegistry,
@@ -691,31 +701,78 @@ export function loadGatewayPlugins(params: {
     },
     channelPluginLoadIntent: params.channelPluginLoadIntent,
     startupTrace: params.startupTrace,
-  });
-  setPluginRuntimeLoadContext(pluginRegistry, loadContext);
-  const loadMs = performance.now() - beforeLoad;
+  };
+  return {
+    empty: false,
+    autoEnableMs,
+    resolvedConfigMs,
+    pluginIdsMs,
+    loadOptions,
+    loadContext,
+    pluginIds,
+    beforeLoad,
+    loaderStatsBefore,
+    gatewayRuntimeBindings,
+  };
+}
+
+function emptyGatewayPluginLoadResult(
+  params: GatewayPluginLoadParams,
+  prepared: Extract<PreparedGatewayPluginLoad, { empty: true }>,
+) {
+  const pluginRegistry = createEmptyPluginRegistry();
+  // An empty startup registry still owns the artifact policy for later capability loads.
+  setPluginRuntimeLoadContext(pluginRegistry, prepared.loadContext);
+  activatePluginRegistry(pluginRegistry, null, "gateway-bindable", params.workspaceDir);
+  params.startupTrace?.detail("plugins.gateway-load", [
+    ["autoEnableMs", prepared.autoEnableMs],
+    ["resolvedConfigMs", prepared.resolvedConfigMs],
+    ["pluginIdsMs", prepared.pluginIdsMs],
+    ["loadMs", 0],
+    ["pluginIds", "0"],
+    ["pluginCount", 0],
+    ["gatewayHandlerCount", 0],
+  ]);
+  return {
+    pluginRegistry,
+    gatewayMethods: [...params.baseMethods],
+    retireGatewayRuntimeBindings: () => {},
+  };
+}
+
+function finalizeGatewayPluginLoad(
+  params: GatewayPluginLoadParams,
+  prepared: Extract<PreparedGatewayPluginLoad, { empty: false }>,
+  pluginRegistry: PluginRegistry,
+) {
+  setPluginRuntimeLoadContext(pluginRegistry, prepared.loadContext);
+  const loadMs = performance.now() - prepared.beforeLoad;
   const loaderStatsAfter = getPluginModuleLoaderStats();
   const pluginMethods = Object.keys(pluginRegistry.gatewayHandlers);
   const gatewayMethods = uniqueStrings([...params.baseMethods, ...pluginMethods]);
   params.startupTrace?.detail("plugins.gateway-load", [
-    ["autoEnableMs", autoEnableMs],
-    ["resolvedConfigMs", resolvedConfigMs],
-    ["pluginIdsMs", pluginIdsMs],
+    ["autoEnableMs", prepared.autoEnableMs],
+    ["resolvedConfigMs", prepared.resolvedConfigMs],
+    ["pluginIdsMs", prepared.pluginIdsMs],
     ["loadMs", loadMs],
-    ["pluginIds", String(pluginIds.length)],
-    ["pluginCount", pluginIds.length],
+    ["pluginIds", String(prepared.pluginIds.length)],
+    ["pluginCount", prepared.pluginIds.length],
     ["gatewayHandlers", String(pluginMethods.length)],
     ["gatewayHandlerCount", pluginMethods.length],
-    ["loaderCallsCount", loaderStatsAfter.calls - loaderStatsBefore.calls],
-    ["loaderNativeHitsCount", loaderStatsAfter.nativeHits - loaderStatsBefore.nativeHits],
-    ["loaderNativeMissesCount", loaderStatsAfter.nativeMisses - loaderStatsBefore.nativeMisses],
+    ["loaderCallsCount", loaderStatsAfter.calls - prepared.loaderStatsBefore.calls],
+    ["loaderNativeHitsCount", loaderStatsAfter.nativeHits - prepared.loaderStatsBefore.nativeHits],
+    [
+      "loaderNativeMissesCount",
+      loaderStatsAfter.nativeMisses - prepared.loaderStatsBefore.nativeMisses,
+    ],
     [
       "loaderSourceTransformForcedCount",
-      loaderStatsAfter.sourceTransformForced - loaderStatsBefore.sourceTransformForced,
+      loaderStatsAfter.sourceTransformForced - prepared.loaderStatsBefore.sourceTransformForced,
     ],
     [
       "loaderSourceTransformFallbacksCount",
-      loaderStatsAfter.sourceTransformFallbacks - loaderStatsBefore.sourceTransformFallbacks,
+      loaderStatsAfter.sourceTransformFallbacks -
+        prepared.loaderStatsBefore.sourceTransformFallbacks,
     ],
     [
       "loaderTopSourceTransformTargets",
@@ -728,6 +785,39 @@ export function loadGatewayPlugins(params: {
   return {
     pluginRegistry,
     gatewayMethods,
-    retireGatewayRuntimeBindings: gatewayRuntimeBindings.retire,
+    retireGatewayRuntimeBindings: prepared.gatewayRuntimeBindings.retire,
   };
+}
+
+export function loadGatewayPlugins(params: GatewayPluginLoadParams) {
+  const prepared = prepareGatewayPluginLoad(params);
+  if (prepared.empty) {
+    return emptyGatewayPluginLoadResult(params, prepared);
+  }
+  return finalizeGatewayPluginLoad(
+    params,
+    prepared,
+    loadAndActivateRootPluginRegistry(prepared.loadOptions),
+  );
+}
+
+/**
+ * Deferred variant of {@link loadGatewayPlugins} used by gateway startup when
+ * readiness should not wait for plugin module loads. The loader yields the
+ * event loop between candidates (see {@link loadOpenClawPluginsDeferred}), so a
+ * large third-party dist transform never stalls clients already connected.
+ */
+export async function loadGatewayPluginsDeferred(
+  params: GatewayPluginLoadParams,
+  deferredBatchSize = 1,
+) {
+  const prepared = prepareGatewayPluginLoad(params);
+  if (prepared.empty) {
+    return emptyGatewayPluginLoadResult(params, prepared);
+  }
+  const pluginRegistry = await loadAndActivateRootPluginRegistryDeferred(
+    prepared.loadOptions,
+    deferredBatchSize,
+  );
+  return finalizeGatewayPluginLoad(params, prepared, pluginRegistry);
 }

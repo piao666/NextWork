@@ -21,6 +21,24 @@ import type { GatewayHttpTransport } from "./server-transport-bridge.js";
 type GatewayLogger = ReturnType<typeof createSubsystemLogger>;
 const [POST_READY_MAINTENANCE_DELAY_MS, RETAINED_PLUGIN_CLEANUP_DELAY_MS] = [250, 30_000];
 
+/**
+ * Gateway plugin startup batch size. 0 = load all plugins in one blocking pass
+ * (legacy behavior). Default 1 = yield the event loop after every candidate so
+ * clients stay responsive while plugin modules transform/evaluate in the
+ * background. Set OPENCLAW_DEFER_STARTUP_PLUGIN_BATCHES=0 to disable.
+ */
+function resolveDeferredStartupPluginBatchSize(env: NodeJS.ProcessEnv): number {
+  const raw = env.OPENCLAW_DEFER_STARTUP_PLUGIN_BATCHES;
+  if (raw === undefined || raw === "") {
+    return 1;
+  }
+  const value = Number.parseInt(raw, 10);
+  if (Number.isNaN(value) || value < 0) {
+    return 0;
+  }
+  return value;
+}
+
 type GatewayStartedRuntime = GatewayKernelRuntime & GatewayHttpTransport;
 
 export async function finishGatewayStartup(params: {
@@ -259,6 +277,7 @@ export async function finishGatewayStartup(params: {
         refreshChatMetadata: chatMetadataLifecycle.refresh,
         loadStartupPlugins: async () => {
           const { loadGatewayStartupPluginRuntime } = await loadStartupPluginsModule();
+          const deferredBatchSize = resolveDeferredStartupPluginBatchSize(process.env);
           return loadGatewayStartupPluginRuntime({
             cfg: gatewayPluginConfigAtStart,
             activationSourceConfig: startupActivationSourceConfig,
@@ -274,6 +293,7 @@ export async function finishGatewayStartup(params: {
             resolveGatewayContext: resolvePluginGatewayContext,
             pluginRuntimeClaim: startupPluginRuntimeClaim,
             getCurrentPluginRegistry: () => pluginRuntime.registry,
+            ...(deferredBatchSize > 0 ? { deferredStartupPluginBatchSize: deferredBatchSize } : {}),
           });
         },
         onStartupPluginsLoading: () => {

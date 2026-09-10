@@ -1632,7 +1632,7 @@ describe("anthropic transport stream", () => {
     );
 
     expect(result.stopReason).toBe("error");
-    expect(result.errorMessage).toBe("OpenClaw transport error: malformed_streaming_fragment");
+    expect(result.errorMessage).toBe("Engine transport error: malformed_streaming_fragment");
   });
 
   it.each([

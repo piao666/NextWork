@@ -210,7 +210,7 @@ function buildAgentParams(params: AgentRunParams): Record<string, unknown> {
 }
 
 function unsupportedGatewayApi(api: string): never {
-  throw new Error(`${api} is not supported by the current OpenClaw Gateway yet`);
+  throw new Error(`${api} is not supported by the current gateway yet`);
 }
 
 type ChatProjectionState = "delta" | "final";
@@ -434,7 +434,7 @@ export class OpenClaw {
 
   private assertOpen(): void {
     if (this.closed) {
-      throw new Error("OpenClaw SDK client is closed");
+      throw new Error("Engine SDK client is closed");
     }
   }
 

@@ -16,7 +16,7 @@ import {
 import { resolveDurableWorkerProviderAutoEnabledReasons } from "../plugins/worker-provider-manifest.js";
 import { mergeActivationSectionsIntoRuntimeConfig } from "./plugin-activation-runtime-config.js";
 import type { GatewayContextResolver, GatewayRequestHandler } from "./server-methods/types.js";
-import { loadGatewayPlugins } from "./server-plugins.js";
+import { loadGatewayPlugins, loadGatewayPluginsDeferred } from "./server-plugins.js";
 
 // Gateway plugin bootstrap applies activation/auto-enable config, loads plugins,
 // and primes channel bindings for startup/reload paths.
@@ -151,4 +151,78 @@ export function prepareGatewayPluginLoad(params: GatewayPluginBootstrapParams) {
 /** Loads gateway plugins during normal gateway startup. */
 export function loadGatewayStartupPlugins(params: GatewayPluginBootstrapParams) {
   return prepareGatewayPluginLoad(params);
+}
+
+/**
+ * Deferred variant used when gateway readiness must not wait for plugin module
+ * loads. Same registry-building semantics as {@link loadGatewayStartupPlugins} but
+ * the loader yields the event loop between plugin candidates. `deferredBatchSize`
+ * controls how many candidates load before each yield.
+ */
+export async function loadGatewayStartupPluginsDeferred(
+  params: GatewayPluginBootstrapParams,
+  deferredBatchSize = 1,
+) {
+  const activationSourceConfig = params.activationSourceConfig ?? params.cfg;
+  const autoEnabled = applyPluginAutoEnable({
+    config: activationSourceConfig,
+    env: process.env,
+    ...(params.pluginLookUpTable?.manifestRegistry
+      ? { manifestRegistry: params.pluginLookUpTable.manifestRegistry }
+      : {}),
+    discovery: params.pluginLookUpTable?.discovery,
+    ambientEnvTriggers: params.ambientEnvTriggers,
+  });
+  const resolvedConfig =
+    activationSourceConfig === params.cfg
+      ? autoEnabled.config
+      : mergeActivationSectionsIntoRuntimeConfig({
+          runtimeConfig: params.cfg,
+          activationConfig: autoEnabled.config,
+        });
+  const durableReasons = params.pluginLookUpTable
+    ? resolveDurableWorkerProviderAutoEnabledReasons(
+        params.pluginLookUpTable.manifestRegistry,
+        params.pluginLookUpTable.workerProviderIds,
+      )
+    : {};
+  const autoEnabledReasons = { ...autoEnabled.autoEnabledReasons, ...durableReasons };
+  const loaded = await loadGatewayPluginsDeferred(
+    {
+      cfg: resolvedConfig,
+      activationSourceConfig,
+      autoEnabledReasons,
+      workspaceDir: params.workspaceDir,
+      log: params.log,
+      ...(params.coreGatewayHandlers !== undefined && {
+        coreGatewayHandlers: params.coreGatewayHandlers,
+      }),
+      ...(params.coreGatewayMethodNames !== undefined && {
+        coreGatewayMethodNames: params.coreGatewayMethodNames,
+      }),
+      ...(params.hostServices !== undefined && {
+        hostServices: params.hostServices,
+      }),
+      baseMethods: params.baseMethods,
+      pluginIds: params.pluginIds,
+      pluginLookUpTable: params.pluginLookUpTable,
+      pluginMetadataSnapshot: params.pluginMetadataSnapshot,
+      channelPluginLoadIntent: params.channelPluginLoadIntent ?? "full",
+      suppressPluginInfoLogs: params.suppressPluginInfoLogs,
+      startupTrace: params.startupTrace,
+      ambientEnvTriggers: params.ambientEnvTriggers,
+      ...(params.resolveGatewayContext
+        ? { resolveGatewayContext: params.resolveGatewayContext }
+        : {}),
+    },
+    deferredBatchSize,
+  );
+  primeConfiguredBindingRegistry({ cfg: resolvedConfig });
+  if ((params.logDiagnostics ?? true) && loaded.pluginRegistry.diagnostics.length > 0) {
+    logGatewayPluginDiagnostics({
+      diagnostics: loaded.pluginRegistry.diagnostics,
+      log: params.log,
+    });
+  }
+  return loaded;
 }

@@ -231,10 +231,18 @@ export async function loadGatewayStartupPluginRuntime(params: {
   resolveGatewayContext?: GatewayContextResolver;
   pluginRuntimeClaim?: GatewayPluginRuntimeClaim;
   getCurrentPluginRegistry?: () => PluginRegistry;
+  /**
+   * When > 0, plugin modules load in background batches (yielding the event loop
+   * between candidates) instead of one blocking pass. Readiness no longer waits
+   * for these loads; onStartupPluginsLoaded publishes the registry once complete.
+   * Disable with OPENCLAW_DEFER_STARTUP_PLUGIN_BATCHES=0.
+   */
+  deferredStartupPluginBatchSize?: number;
 }) {
   // Keep server-plugin-bootstrap behind one lazy boundary; startup config tests can exercise
   // planning without importing plugin package runtimes.
-  const { loadGatewayStartupPlugins } = await import("./server-plugin-bootstrap.js");
+  const { loadGatewayStartupPlugins, loadGatewayStartupPluginsDeferred } =
+    await import("./server-plugin-bootstrap.js");
   await params.pluginRuntimeClaim?.waitForUnblocked();
   if (params.pluginRuntimeClaim && !params.pluginRuntimeClaim.isCurrent()) {
     const currentPluginRegistry = params.getCurrentPluginRegistry?.();
@@ -246,7 +254,7 @@ export async function loadGatewayStartupPluginRuntime(params: {
       gatewayMethods: params.baseMethods,
     };
   }
-  const loaded = loadGatewayStartupPlugins({
+  const bootstrapParams: Parameters<typeof loadGatewayStartupPlugins>[0] = {
     cfg: params.cfg,
     activationSourceConfig: params.activationSourceConfig,
     workspaceDir: params.workspaceDir,
@@ -264,7 +272,12 @@ export async function loadGatewayStartupPluginRuntime(params: {
     ...(params.resolveGatewayContext
       ? { resolveGatewayContext: params.resolveGatewayContext }
       : {}),
-  });
+  };
+  const deferredBatchSize = params.deferredStartupPluginBatchSize ?? 0;
+  const loaded =
+    deferredBatchSize > 0
+      ? await loadGatewayStartupPluginsDeferred(bootstrapParams, deferredBatchSize)
+      : loadGatewayStartupPlugins(bootstrapParams);
   warnUnregisteredConfiguredMemoryEmbeddingProviders({
     config: params.cfg,
     pluginRegistry: loaded.pluginRegistry,

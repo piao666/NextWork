@@ -678,7 +678,13 @@ export async function startGatewaySidecars(params: {
   // Agent RPC remains available when transports are disabled. Publish configured/static facts before
   // accepting work; live provider catalogs stay advisory and never enter the Gateway lifecycle.
   if ((await params.pluginRuntimeClaim?.waitForUnblocked()) !== false) {
-    await measureStartup(params.startupTrace, "sidecars.model-runtime", () =>
+    // Model-runtime publication is the slowest sidecar (~15s of I/O) yet nothing
+    // downstream of it in this function consumes its output: publications
+    // serialize through the prepared-model-runtime refresh chain and request-path
+    // readers either hit the replacement gate or await it. Warm it in the
+    // background so the fast sidecars reach unlockStartupMethods/onSidecarsReady
+    // immediately and enginePhase=ready no longer waits on the batch.
+    void measureStartup(params.startupTrace, "sidecars.model-runtime", () =>
       withPluginRuntimeRegistryScope(params.pluginRegistry, () =>
         publishStartupModelRuntime(
           {
@@ -701,7 +707,9 @@ export async function startGatewaySidecars(params: {
           params.prewarmPrimaryModel,
         ),
       ),
-    );
+    ).catch((err: unknown) => {
+      params.log.warn(`startup model-runtime publication failed: ${String(err)}`);
+    });
   }
   // Gateway readiness owns process-stable reply module activation so the first operator turn
   // does not become the module loader under contention.
@@ -1393,6 +1401,19 @@ export async function startGatewayPostAttachRuntime(
             skipStartupLog();
             return emptySidecarResult();
           }
+          // Ready phase: core chat rides the WS gateway methods and the configured
+          // model runtime, neither of which requires the plugin registry. Flip the
+          // readiness probe and unlock the startup-gated methods NOW so clients can
+          // connect and start a conversation while plugins load in batched steps
+          // below. activateScheduledServicesWhenReady is a no-op until postAttach
+          // returns (server-startup-finish re-invokes it once that happens), and
+          // markSidecarsReady / unlockStartupMethods are idempotent.
+          params.startupTrace?.detail("sidecars.probe-flipped-before-plugins", [
+            ["flippedBeforePlugins", true],
+            ["loadedPluginCount", 0],
+          ]);
+          params.unlockStartupMethods();
+          params.onSidecarsReady?.();
           await loadStartupPluginsIfNeeded();
           if (params.isClosing?.()) {
             skipStartupLog();
