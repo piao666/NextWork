@@ -48,7 +48,7 @@ export function dingtalkAuthWebPreferences(): Electron.WebPreferences {
  *  绝不能带 TS 语法，否则整段 reject 被 catch 吞掉、按钮永远出不来）。
  *  除了 ✕，还做两件事：
  *   - 把右上角语言切换（class/id 含 lang/语言 且贴近右上角的元素）x 轴左移
- *     40px，给右上角关闭按钮让位——用户点名要"语言切换往左 40px"。
+ *     30px，给右上角关闭按钮让位——用户点名要求语言向左 30px。
  *   - 可选 bannerText：在窗口顶部居中盖一条说明横幅（B 轨二次授权时用来
  *     解释"为什么还要再授权、为什么还要选企业/人员"，A 轨扫码不传）。
  *  SPA 页面渲染会把 DOM 换掉，did-finish-load 之外再补 did-navigate-in-page，
@@ -89,11 +89,33 @@ export function attachDingtalkAuthCloseButton(
         });
         document.documentElement.appendChild(btn);
 
-        // 语言切换 x 轴左移 40px：找右上角一带、类名/文本像语言切换的控件，
-        // translateX(-40px) 让位给 ✕。找不到就等 SPA 渲染后再试几次。
+        // 语言切换 x 轴左移 30px：找右上角一带、类名/文本像语言切换的控件，
+        // translateX(-30px) 让位给 ✕。找不到就等 SPA 渲染后再试几次。
+        // 注意：不能靠 [data-dd-lang-shifted] 短路——SPA 重渲染会把 DOM 换掉、
+        // 位移丢失，但标记还在，短路会让轮询白白放弃。每次轮询都重新找、
+        // 重新用 !important 强压，防被页面自身样式覆盖。
+        var LANG_SHIFT_PX = -30;
+        function logCandidates(reason) {
+          var all = document.querySelectorAll('*');
+          var hits = [];
+          for (var i = 0; i < all.length; i++) {
+            var el = all[i];
+            if (el.id === '__ddAuthClose__') continue;
+            var hint = String(el.className || '') + ' ' + String(el.id || '');
+            var r = el.getBoundingClientRect();
+            if (!r.width || !r.height || r.top < 0 || r.bottom > 120) continue;
+            var rightGap = window.innerWidth - r.right;
+            if (rightGap < 0 || rightGap > 220) continue;
+            var text = (el.textContent || '').replace(/\s+/g, ' ').trim();
+            hits.push(tagStr(el) + ' cls=' + JSON.stringify(hint) + ' text=' + JSON.stringify(text.slice(0, 40)) + ' right=' + Math.round(r.right));
+          }
+          console.log('[dingtalk-auth-window] lang candidates (' + reason + '):', JSON.stringify(hits.slice(0, 8)));
+        }
+        function tagStr(el) {
+          var id = el.id ? '#' + el.id : '';
+          return el.tagName + id;
+        }
         function shiftLanguageLeft() {
-          var shifted = document.querySelectorAll('[data-dd-lang-shifted]');
-          if (shifted.length) return true;
           var all = document.querySelectorAll('*');
           var best = null;
           var bestArea = 0;
@@ -105,19 +127,18 @@ export function attachDingtalkAuthCloseButton(
             var hint = String(el.className || '') + ' ' + String(el.id || '');
             if (!/lang|language|translate|切换/i.test(hint)) continue;
             var r = el.getBoundingClientRect();
-            if (!r.width || !r.height || r.top < 0 || r.bottom > 96) continue;
+            if (!r.width || !r.height || r.top < 0 || r.bottom > 120) continue;
             var rightGap = window.innerWidth - r.right;
-            if (rightGap < 0 || rightGap > 180) continue;
-            var text = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+            if (rightGap < 0 || rightGap > 220) continue;
+            var text = (el.textContent || '').replace(/\s+/g, ' ').trim();
             if (!text || text.length > 60) continue;
-            if (!/中文|English|EN|Language|\\u8bed\\u8a00/i.test(text)) continue;
+            if (!/中文|简体|English|EN|Language|语言|繁體|繁体/i.test(text)) continue;
             var area = r.width * r.height;
             if (area > bestArea) { bestArea = area; best = el; }
           }
           if (best) {
-            best.style.transform = (best.style.transform || '') === ''
-              ? 'translateX(-40px)'
-              : best.style.transform + ' translateX(-40px)';
+            best.style.setProperty('transform', 'translateX(' + LANG_SHIFT_PX + 'px)', 'important');
+            best.style.setProperty('transition', 'transform .2s ease', 'important');
             best.setAttribute('data-dd-lang-shifted', '1');
             return true;
           }
@@ -144,12 +165,17 @@ export function attachDingtalkAuthCloseButton(
 
         shiftLanguageLeft();
         mountBanner();
-        // SPA 缓渲染：语言切换可能晚于首帧出现，最多轮询 8 次补移。
+        // SPA 缓渲染：语言切换可能晚于首帧出现，最多轮询 12 次补移。
+        // 试满还没找到候选时打一次候选清单，方便确认是「控件确实不在
+        // 右上角这几处规则内」还是注入没跑——别让用户等来等去白试。
         var retries = 0;
-        var poll = setInterval(function () {
+        var pollInterval = setInterval(function () {
           retries += 1;
           var done = shiftLanguageLeft();
-          if (done || retries >= 8) clearInterval(poll);
+          if (done || retries >= 12) {
+            if (!done) logCandidates('give up after ' + retries + ' polls');
+            clearInterval(pollInterval);
+          }
         }, 500);
       })();
     `).catch((reason: unknown) => {
