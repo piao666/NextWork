@@ -155,6 +155,18 @@ export default defineConfig(({ command }) => ({
         },
         onstart() {},
       },
+      {
+        // 钉钉授权窗 preload：唯一用途是给 A轨扫码窗/B轨授权窗挂关闭按钮。
+        entry: 'src/main/dingtalkAuthWindowPreload.ts',
+        vite: {
+          build: {
+            sourcemap: true,
+            outDir: 'dist-electron',
+            minify: false,
+          },
+        },
+        onstart() {},
+      },
     ]),
     renderer(),
   ],

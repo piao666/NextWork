@@ -3,6 +3,11 @@ import { BrowserWindow } from 'electron';
 import http from 'http';
 
 import {
+  attachDingtalkAuthCloseButton,
+  dingtalkAuthWebPreferences,
+  registerDingtalkAuthCloseChannel,
+} from '../libs/dingtalkAuthWindow';
+import {
   clearDingtalkToken,
   DingtalkTokenData,
   isAccessTokenValid,
@@ -489,21 +494,31 @@ function toTokenData(clientId: string, t: TokenResponse): DingtalkTokenData {
   };
 }
 
-/** 授权窗的成功页：data URL 内联 Html，显示账号/企业并提示即将关闭。 */
+/** 授权窗的成功页：data URL 内联 Html，风格对齐钉钉官方授权完成页——
+ *  白底、居中、系统字体、圆角对勾图标，不另搞一套花哨配色（用户点名要
+ *  参考第二个弹窗的样式，即钉钉自家授权完成页那种干净观感）。 */
 function buildAuthSuccessPageUrl(userName?: string, corpName?: string): string {
   const who = [trimNonEmpty(userName), trimNonEmpty(corpName)].filter(Boolean).join(' · ');
   const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><style>
+    :root{color-scheme:light}
+    *{box-sizing:border-box}
     body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
-      background:#f5f6ff;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif}
-    .card{text-align:center;padding:48px 56px;background:#fff;border-radius:16px;
-      box-shadow:0 8px 32px rgba(0,0,0,.08)}
-    .ok{font-size:44px;line-height:1}
-    h1{font-size:20px;margin:16px 0 8px;color:#1f2329}
-    p{font-size:13px;color:#6b7280;margin:0}
+      background:#f5f6f7;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",
+      "Microsoft YaHei","Segoe UI",sans-serif}
+    .card{background:#fff;border-radius:8px;padding:56px 72px;text-align:center;
+      box-shadow:0 2px 12px rgba(0,0,0,.06)}
+    .badge{width:52px;height:52px;margin:0 auto;border-radius:50%;
+      background:#00b96b;display:flex;align-items:center;justify-content:center}
+    .badge svg{width:26px;height:26px}
+    h1{font-size:16px;font-weight:500;color:#1f2329;margin:20px 0 6px}
+    p{font-size:13px;color:#86909c;margin:0}
+    .tip{margin-top:20px;font-size:12px;color:#a0a4ad}
   </style></head><body><div class="card">
-    <div class="ok">✅</div>
+    <div class="badge"><svg viewBox="0 0 24 24" fill="none"><path d="M5 13l4 4L19 7"
+      stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
     <h1>授权成功</h1>
-    <p>${escapeHtml(who || '钉钉账号')}，窗口即将自动关闭</p>
+    <p>${escapeHtml(who || '钉钉账号')}</p>
+    <div class="tip">窗口即将自动关闭</div>
   </div></body></html>`;
   return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
 }
@@ -556,8 +571,13 @@ export async function startDingtalkLogin(parentWindow?: BrowserWindow | null): P
           nodeIntegration: false,
           sandbox: true,
           partition: `dingtalk-auth-${crypto.randomUUID()}`,
+          ...dingtalkAuthWebPreferences(),
         },
       });
+      // 扫码窗右上角给个 ✕ 关闭按钮（页面是远端钉钉页，直接 window.close()
+      // 无效，靠 preload 桥接 IPC 关窗）；同时注册唯一的 IPC 关窗通道。
+      registerDingtalkAuthCloseChannel();
+      attachDingtalkAuthCloseButton(authWindow);
 
       authWindow.on('closed', () => {
         authWindow = null;

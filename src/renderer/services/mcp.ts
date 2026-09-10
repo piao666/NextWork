@@ -267,50 +267,6 @@ class McpService {
     }
   }
 
-  /** 一键自检：扫码/授权后把 A 轨 app 令牌 + B 轨 dws 全链路状态一次 dump 出来，只读。 */
-  async dingtalkSelfCheck(): Promise<{
-    success: boolean;
-    app?: {
-      tokenFileExists?: boolean;
-      authenticated?: boolean;
-      corpId?: string | null;
-      corpName?: string | null;
-      userId?: string | null;
-      userName?: string | null;
-      expiresAt?: string | null;
-      refreshExpiresAt?: string | null;
-      error?: string | null;
-    };
-    dws?: {
-      present: boolean;
-      installed: boolean;
-      binDir: string;
-      binDirExists: boolean;
-      binaryPath: string;
-      binaryExists: boolean;
-      foundFrom: 'userData' | 'path' | 'none';
-      profileFile: string;
-      profileFileExists: boolean;
-      auth: {
-        authenticated: boolean;
-        corpId?: string;
-        corpName?: string;
-        userId?: string;
-        userName?: string;
-        expiresAt?: string;
-      };
-    };
-    error?: string;
-  }> {
-    try {
-      return await window.electron.mcp.dingtalkSelfCheck();
-    } catch (error) {
-      const message = error instanceof Error ? error.message : 'Failed to self-check DingTalk';
-      console.error('Failed to self-check DingTalk:', error);
-      return { success: false, error: message };
-    }
-  }
-
   onChanged(callback: () => void): () => void {
     return window.electron.mcp.onChanged(callback);
   }

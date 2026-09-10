@@ -4,6 +4,11 @@ import { app, BrowserWindow } from 'electron';
 import { existsSync } from 'fs';
 import { join } from 'path';
 import { coworkLog } from './coworkLogger';
+import {
+  attachDingtalkAuthCloseButton,
+  dingtalkAuthWebPreferences,
+  registerDingtalkAuthCloseChannel,
+} from './dingtalkAuthWindow';
 
 // ── dws（钉钉工作台 CLI）按需安装 ────────────────────────────────────────
 //
@@ -58,46 +63,6 @@ function dwsFoundOnPath(): boolean {
   } catch {
     return false;
   }
-}
-
-function getHomeDwsDir(): string {
-  return join(app.getPath('home'), '.dws');
-}
-
-/**
- * 一键自检：把 dws 安装/认证/PATH 注入的全链路状态一次 dump 出来，
- * 供「扫码后点测试按钮」场景直接定位断在哪一环。
- * 只读探测，不做任何写操作。
- */
-export function getDwsSelfCheckInfo(): {
-  present: boolean;
-  installed: boolean;
-  binDir: string;
-  binDirExists: boolean;
-  binaryPath: string;
-  binaryExists: boolean;
-  foundFrom: 'userData' | 'path' | 'none';
-  profileFile: string;
-  profileFileExists: boolean;
-  auth: DingtalkDwsAuthInfo;
-} {
-  const binDir = getDwsBinDir();
-  const binaryPath = getDwsBinaryPath();
-  const installed = existsSync(binaryPath);
-  const onPath = dwsFoundOnPath();
-  const profileFile = join(getHomeDwsDir(), 'profiles.json');
-  return {
-    present: installed || onPath,
-    installed,
-    binDir,
-    binDirExists: existsSync(binDir),
-    binaryPath,
-    binaryExists: installed,
-    foundFrom: installed ? 'userData' : onPath ? 'path' : 'none',
-    profileFile,
-    profileFileExists: existsSync(profileFile),
-    auth: getDingtalkDwsAuth(),
-  };
 }
 
 /**
@@ -434,8 +399,12 @@ export async function ensureDingtalkDwsAuth(
             nodeIntegration: false,
             sandbox: true,
             partition: `dingtalk-dws-auth-${randomUUID()}`,
+            ...dingtalkAuthWebPreferences(),
           },
         });
+        // 授权窗右上角挂 ✕ 关闭按钮（远端页面无 close 语义，走 preload 桥 IPC）。
+        registerDingtalkAuthCloseChannel();
+        attachDingtalkAuthCloseButton(authWindow);
       } catch (error) {
         settle({ authenticated: false, performed: true, message: `dws 授权窗创建失败：${error instanceof Error ? error.message : String(error)}` });
         return;

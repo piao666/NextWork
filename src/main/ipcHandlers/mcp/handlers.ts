@@ -8,7 +8,7 @@ import type { McpRuntime } from '../../mcp/mcpRuntime';
 import type { McpServerFormData } from '../../mcp/mcpStore';
 import { startQichachaMcpApiKeyLogin } from '../../mcp/qichachaMcpAuth';
 import { hasDingtalkToken } from '../../mcp/dingtalkTokenStore';
-import { ensureDingtalkDws, ensureDingtalkDwsAuth, getDingtalkDwsAuth, getDwsSelfCheckInfo, runDingtalkCliLogin } from '../../libs/dingtalkDwsInstall';
+import { ensureDingtalkDws, ensureDingtalkDwsAuth, getDingtalkDwsAuth, runDingtalkCliLogin } from '../../libs/dingtalkDwsInstall';
 import {
   DINGTALK_AUTH_CANCELLED,
   getDingtalkAuthStatus,
@@ -363,23 +363,30 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
 
       // 1. A 轨：应用内扫码授权（dingtalk-token.enc）。这一步是「mcp-gw 网关」这条
       //    主链路的令牌来源，没它 -> 28 个 server 目录空了。
-      //    注意：用户可能跳过它（组织策略挡了扫码 / 客户已经在外部自己 dws auth login 过），
+      //    已认证（refresh 未过期）就直接认定成功，不重复弹扫码窗——用户已经扫过
+      //    码、连续好几周有效，没必要每次点连接都再扫一次。
+      //    注意：用户也可能跳过扫码（组织策略挡了 / 客户已经在外部 dws auth login 过），
       //    我们不因此中断——A 轨失败只是少一条路，B 轨还可以兜底，见 catch 分支。
       let aTrackAuthed = false;
       let aTrackError: { code?: string; message?: string } | null = null;
       try {
-        await startDingtalkLogin(ownerWindow);
-        aTrackAuthed = true;
+        if (getDingtalkAuthStatus().authenticated) {
+          aTrackAuthed = true;
+        } else {
+          await startDingtalkLogin(ownerWindow);
+          aTrackAuthed = true;
+        }
       } catch (error) {
         // 记住 A 轨失败原因（是否用户主动取消/关窗），结束后统一返回给渲染端提示。
         aTrackError = (error ?? {}) as { code?: string; message?: string };
       }
 
-      // 1.5 B 轨：dws 是独立的一套钉钉 OAuth，刚装的客户机必然未认证。未认证时
-      //    直接在应用内弹 loopback 授权窗（复用授权窗样式），完成后 ~/.dws 落令牌，
-      //    听记/日历/待办等辅助能力就有身份了。失败/关窗不阻断（A 轨不受影响）。
+      // 1.5 B 轨：dws 是独立的一套钉钉 OAuth。只有 A 轨失败时才会走到它——避免
+      //    一次连接弹两个授权窗（A轨扫码窗 + B轨 loopback 窗同时出现，观感重复，
+      //    用户明确不要）。A 轨成功则 B 轨不在本轮弹窗；B 轨未认证的下次点连接
+      //    （A 轨已认证，不会弹 A 窗）时自然补上。失败/关窗不阻断（A 轨不受影响）。
       let dwsAuth = { authenticated: false, performed: false, message: '未尝试授权' };
-      if (dws.present) {
+      if (dws.present && !aTrackAuthed) {
         dwsAuth = await ensureDingtalkDwsAuth(ownerWindow);
       }
 
@@ -458,40 +465,6 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
         success: false,
         code: 'error',
         message: error instanceof Error ? error.message : 'Failed to start DingTalk CLI login',
-      };
-    }
-  });
-
-  ipcMain.handle(McpIpcChannel.DingtalkSelfCheck, async () => {
-    try {
-      // 一键自检：扫码/授权完成后点「测试」按钮，把整条链路的现场状态一次
-      // dump 出来，不用再逐个终端命令。只读，不写任何文件。
-      return {
-        success: true,
-        app: (() => {
-          try {
-            const s = getDingtalkAuthStatus();
-            return {
-              tokenFileExists: hasDingtalkToken(),
-              authenticated: !!s.authenticated,
-              corpId: s.corpId ?? null,
-              corpName: s.corpName ?? null,
-              userId: s.userId ?? null,
-              userName: s.userName ?? null,
-              expiresAt: s.expiresAt ?? null,
-              refreshExpiresAt: s.refreshExpiresAt ?? null,
-              error: null as string | null,
-            };
-          } catch (error) {
-            return { error: error instanceof Error ? error.message : String(error) };
-          }
-        })(),
-        dws: getDwsSelfCheckInfo(),
-      };
-    } catch (error) {
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : 'Failed to self-check DingTalk',
       };
     }
   });
