@@ -375,6 +375,10 @@ export class OpenClawEngineManager extends EventEmitter {
   private secretEnvVars: Record<string, string> = {};
   private gatewaySpawnedAt: number | null = null;
   private gatewayLogPrunedDateKey: string | null = null;
+  /** 最近一次网关真正 ready 的时间戳（ready 之后的自愿退出不按启动崩溃计数）。 */
+  private lastGatewayReadyAt: number | null = null;
+  /** post-ready 自愿退出软重启的软上限计数（每窗口最多 3 次，超出回退 crash 路径）。 */
+  private postReadyExitSoftRestarts: number[] = [];
   private gatewaySelfRestartNotedAt: number | null = null;
 
   constructor() {
@@ -1933,6 +1937,7 @@ export class OpenClawEngineManager extends EventEmitter {
         }
         if (ready) {
           console.log(`[OpenClaw] waitForGatewayReady: gateway startup complete after ${elapsedMs}ms (${pollCount} polls)`);
+          this.lastGatewayReadyAt = Date.now();
           resolve(true);
           return;
         }
@@ -2163,6 +2168,33 @@ export class OpenClawEngineManager extends EventEmitter {
           canRetry: true,
         });
         return;
+      }
+
+      // S(冷启动修复)：一个已经成功 ready 的网关随后自愿退出（code=信号挂掉但非我们 stop，
+      // 典型是 config-sync 前后 gateway 内部触发 cp/restart 协议），不是“启动崩溃”，
+      // 不应烧 crash-breaker 的 5/5 计数——否则慢插件环境里每次冷启动后刚就绪的引擎一退，
+      // 计数就+1，5 次内 breaker 被熔断，引擎彻底不振（用户现场 08-2x 日志实录）。
+      // 这里改为“软重启”：不递增 gatewayRestartAttempt、不清 crash 语义，仅重启一次；
+      // 若 10 分钟内 rally 超过 3 次，回退正常 crash 路径让 breaker/错误面接管。
+      if (
+        this.lastGatewayReadyAt
+        && Date.now() - this.lastGatewayReadyAt < 5 * 60_000
+        && tail !== '' // 有实质输出的自愿退出，避免把无声的启动期崩溃也软处理
+      ) {
+        const windowStart = Date.now() - 10 * 60_000;
+        this.postReadyExitSoftRestarts = this.postReadyExitSoftRestarts.filter((t) => t > windowStart);
+        if (this.postReadyExitSoftRestarts.length < 3) {
+          this.postReadyExitSoftRestarts.push(Date.now());
+          console.error(
+            `${gwDiagTs()} gateway exited voluntarily ${Math.round((Date.now() - this.lastGatewayReadyAt) / 1000)}s after reaching ready; soft-restarting without burning crash counter`,
+          );
+          this.clearScheduledGatewayRestart();
+          void this.restartGateway('unexpected-exit-after-ready').catch((error) => {
+            console.error('[OpenClaw] soft restart after post-ready exit failed:', error);
+          });
+          return;
+        }
+        console.error(`${gwDiagTs()} post-ready voluntary exits exceeded soft-restart cap (3 per 10min); falling back to crash-path`);
       }
 
       this.scheduleGatewayRestart();

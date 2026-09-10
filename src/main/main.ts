@@ -3334,6 +3334,44 @@ const _syncOpenClawConfigImpl = async (
     };
   }
 
+  // S(冷启动修复)：`restartGatewayIfRunning:true` 在多数调用点只是"确保引擎拿最新配置"的
+  // 惯用手势，并不代表这次同步真的写入了需要整进程重启的新状态。当且仅当：
+  //   1. 同步内容无差异(changed=false) 且 env/bindings/restartImpact/expectedRestart 全部无变化
+  //   2. 当前 gateway 进程 spawn 晚于（或同期于）本 on-disk 配置最后一次落盘——即它启动读的
+  //      就是这份文件，重启没有任何可生效的新状态
+  // 时才抑制这次硬重启。否则真实 app 冷启动里，app 在 gateway 刚 ready(~82ms) 就 reboot，
+  // 慢插件环境(20~25s boot)下表现为"每次就绪即被杀"的 restart-loop，5/5 后 breaker 熔断引擎不醒
+  // (真实日志 2026-09-08/09, 以及 electron-smoke.log 17:31 ready→code=0 循环)。
+  const bootedFromCurrentConfig = (() => {
+    if (secretEnvVarsChanged) return false;
+    if (syncResult.bindingsChanged === true) return false;
+    if (syncRestartImpact) return false;
+    if (expectedRestartImpact) return false;
+    if (syncResult.changed) return false; // 本轮确有写入 → 交 F5 锚定门/F4 轮询正常处理
+    if (!options.restartGatewayIfRunning) return false;
+    const spawnedAt = manager.getGatewaySpawnedAt();
+    if (!spawnedAt) return false;
+    try {
+      const configMtimeMs = fs.statSync(manager.getConfigPath()).mtimeMs;
+      const bootedFromCurrent = configMtimeMs <= spawnedAt + 100;
+      console.log(
+        `${D()} bootedFromCurrentConfig=${bootedFromCurrent} (configMtime=${new Date(configMtimeMs).toISOString().slice(11, 19)} spawnedAt=${new Date(spawnedAt).toISOString().slice(11, 19)})`,
+      );
+      return bootedFromCurrent;
+    } catch (error) {
+      console.warn('[OpenClawConfigSync] failed to stat gateway config for boot-sync check:', error);
+      return false;
+    }
+  })();
+  if (bootedFromCurrentConfig) {
+    console.log(`${D()} ──── NO RESTART, gateway already running from current config. reason=${options.reason}`);
+    return {
+      success: true,
+      changed: syncResult.changed,
+      status,
+    };
+  }
+
   if (hasActiveGatewayWorkloads()) {
     console.log(`${D()} ──── RESTART DEFERRED (active workloads). reason=${options.reason}`);
     scheduleDeferredGatewayRestart(options.reason);
