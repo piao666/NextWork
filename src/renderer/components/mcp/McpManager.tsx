@@ -671,12 +671,12 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
             // 真去授权了但没完成（关窗/超时/失败）——如实提示可再试。
             const reason = (dwsInfo.message && dwsInfo.message !== '未尝试授权') ? `（${dwsInfo.message}）` : '';
             console.warn(`[MCP] dws unauthenticated:`, dwsInfo.message);
-            setActionError(`钉钉已连接，但钉钉工作台授权未完成${reason}。听记/日历等辅助能力暂不可用，可点卡片上的「浏览器授权」再次尝试。`);
+            setActionError(`钉钉已连接，但钉钉工作台授权未完成${reason}。\n\n为什么需要二次授权：听记/日历/待办等工作台技能由独立的「钉钉工作台 CLI」提供，它与刚才的扫码授权是两套授权体系，必须分别授权一次才能用。\n\n听记/日历等辅助能力暂不可用，可点卡片上的「浏览器授权」再次尝试。`);
           } else if (dwsInfo.authenticated === false) {
-            // A 轨已连上、B 轨按一窗制主动跳过，不是失败——用中性话术说明，
-            // 不弹错误口吻，需要时再补授权即可，不影响已连上的钉钉使用。
+            // A 轨已连上、B 轨按一窗制主动跳过，不是失败——先把「为什么还会
+            // 再要一次授权」讲清楚再给出入口，不让用户懵着去授权。
             console.log(`[MCP] dws auth skipped (A-track already linked):`, dwsInfo.message);
-            setActionError(`钉钉已连接。听记/日历等工作台技能首次使用需再授权一次，需要时点卡片上的「浏览器授权」即可（不影响已连上的钉钉）。`);
+            setActionError(`钉钉已连接。\n\n听记/日历/待办等工作台技能由独立的「钉钉工作台 CLI」提供，与扫码授权是两套授权体系，首次使用需再单独授权一次。\n\n需要时点卡片上的「浏览器授权」即可授权（不影响已连上的钉钉）。`);
           }
         }
         reportMcpAction(`${actionBase}_success`, {
