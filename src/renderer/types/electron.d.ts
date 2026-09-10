@@ -459,6 +459,14 @@ type CoworkPermissionResult =
       toolUseID?: string;
     };
 
+export interface McpDingtalkDwsInfo {
+  /** dws 是否可用（已装好或已在 PATH 上） */
+  present: boolean;
+  /** 本次是否新安装 */
+  installed: boolean;
+  message: string;
+}
+
 interface McpServerConfigIPC {
   id: string;
   name: string;
@@ -747,7 +755,7 @@ interface IElectronAPI {
       error?: string;
     }>;
     connectQichacha: () => Promise<{ success: boolean; servers?: McpServerConfigIPC[]; error?: string }>;
-    connectDingtalk: () => Promise<{ success: boolean; cancelled?: boolean; servers?: McpServerConfigIPC[]; error?: string }>;
+    connectDingtalk: () => Promise<{ success: boolean; cancelled?: boolean; servers?: McpServerConfigIPC[]; error?: string; dws?: McpDingtalkDwsInfo }>;
     dingtalkAuthStatus: () => Promise<{
       success: boolean;
       authenticated: boolean;

@@ -642,6 +642,14 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
         // DingTalk's linked state lives in the auth-status IPC, not the store —
         // refresh it so the card flips to "已链接" immediately after a scan.
         if (isDingtalk) refreshDingtalkAuth();
+        // 钉钉工作台 CLI（dws，B 轨 skill 运行时）自动下载结果：
+        // 已就绪/已装好正常静默；下载失败不阻断连接（A 轨不依赖它），但要让用户知道
+        // 听记/日历/待办等 B 轨技能暂时不可用，而不是像以前那样去终端手动装。
+        const dwsInfo = (result as { dws?: { present: boolean; installed: boolean; message: string } }).dws;
+        if (isDingtalk && dwsInfo && !dwsInfo.present) {
+          console.warn(`[MCP] dws unavailable:`, dwsInfo.message);
+          setActionError(`钉钉已连接，但工作台 CLI 自动下载失败：${dwsInfo.message}。听记/日历等辅助能力将不可用，请稍后重试连接。`);
+        }
         reportMcpAction(`${actionBase}_success`, {
           source: 'mcp_manager',
           activeTab,

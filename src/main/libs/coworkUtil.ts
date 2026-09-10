@@ -13,6 +13,7 @@ import {
   resolveRawApiConfig,
 } from './claudeSettings';
 import { coworkLog } from './coworkLogger';
+import { injectDwsBinDirToPath } from './dingtalkDwsInstall';
 import {
   buildAnthropicMessagesUrl,
   buildGeminiGenerateContentUrl,
@@ -1141,6 +1142,7 @@ export function applyPackagedEnvOverrides(env: Record<string, string | undefined
       env.NODE_PATH = appendEnvPath(env.NODE_PATH, [devRuntimeNodeModules]);
       coworkLog('INFO', 'applyPackagedEnvOverrides', `Dev mode: added openclaw runtime node_modules to NODE_PATH: ${devRuntimeNodeModules}`);
     }
+    injectDwsBinDirToPath(env);
     return;
   }
 
@@ -1221,6 +1223,10 @@ export function applyPackagedEnvOverrides(env: Record<string, string | undefined
   if (nodePaths.length > 0) {
     env.NODE_PATH = appendEnvPath(env.NODE_PATH, nodePaths);
   }
+
+  // 前置本机安装的 dws（dingtalk-workspace-cli）bin 目录，B 轨 dingtalk-* 技能 / 会话
+  // 才能找到 dws。目录由 ensureDingtalkDws 按需写入；不存在时注入为空操作。
+  injectDwsBinDirToPath(env);
 
   // Verify node/npx resolution in the constructed environment
   verifyNodeEnvironment(env);

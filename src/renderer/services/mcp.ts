@@ -1,4 +1,5 @@
 import { McpCategory, McpMarketplaceCategoryInfo, McpMarketplaceServer,McpRegistryEntry, McpServerConfig, McpServerFormData } from '../types/mcp';
+import type { McpDingtalkDwsInfo } from '../types/electron';
 import { LogReporterAction, reportYdAnalyzer } from './logReporter';
 
 /**
@@ -217,7 +218,7 @@ class McpService {
     }
   }
 
-  async connectDingtalk(): Promise<{ success: boolean; cancelled?: boolean; servers?: McpServerConfig[]; error?: string }> {
+  async connectDingtalk(): Promise<{ success: boolean; cancelled?: boolean; servers?: McpServerConfig[]; error?: string; dws?: McpDingtalkDwsInfo }> {
     try {
       const result = await window.electron.mcp.connectDingtalk();
       if (result.success && result.servers) {

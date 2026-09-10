@@ -7,6 +7,7 @@ import { OpenClawConfigImpact } from '../../libs/openclawConfigImpact';
 import type { McpRuntime } from '../../mcp/mcpRuntime';
 import type { McpServerFormData } from '../../mcp/mcpStore';
 import { startQichachaMcpApiKeyLogin } from '../../mcp/qichachaMcpAuth';
+import { ensureDingtalkDws } from '../../libs/dingtalkDwsInstall';
 import {
   DINGTALK_AUTH_CANCELLED,
   getDingtalkAuthStatus,
@@ -353,6 +354,12 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
   ipcMain.handle(McpIpcChannel.ConnectDingtalk, async (event) => {
     try {
       const ownerWindow = BrowserWindow.fromWebContents(event.sender);
+
+      // 0. 要点钉钉就先把 B 轨技能的 CLI 运行时 dws 检查/装好（A 轨 mcp-gw 不依赖它，
+      //    装失败不阻断登录，只把结果带给渲染端）。装完由下面 syncMcpConfig 触发的
+      //    网关重启（OpenClawConfigImpact.Restart）带新 PATH，B 轨技能即恢复可用。
+      const dws = await ensureDingtalkDws();
+
       // 1. Run the in-app scan-to-authorize flow; persists tokens via safeStorage.
       await startDingtalkLogin(ownerWindow);
 
@@ -363,7 +370,7 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
       const mcpRuntime = getMcpRuntime();
       const servers = mcpRuntime.getStore().listServers();
       syncMcpConfig(syncOpenClawConfig, 'dingtalk-mcp-connected');
-      return { success: true, servers };
+      return { success: true, servers, dws };
     } catch (error) {
       // User closed the auth window or let it time out — not a real failure.
       // Flag it so the renderer can suppress the red error banner.

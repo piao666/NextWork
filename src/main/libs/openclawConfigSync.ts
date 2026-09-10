@@ -555,7 +555,7 @@ const MANAGED_DINGTALK_MESSAGING_PROMPT = [
   '',
   '钉钉能力有两条轨，任一轨存在该能力都算"已接入"，禁止因一条轨没有就断言"未接入/暂不支持"。判断某项能力有无前，必须两轨都查过。',
   '- **A 轨 mcp-gw 网关**：`dingtalk_list_servers` 枚举的 28 个 server（桥直连 mcp-gw，覆盖聊天/通讯录/待办/考勤/审批/文档/钉盘/AI表格等，以 list_servers 实测返回为准，目录被截断要如实说"目录被截断"）。流程：list_servers 扫全 → get_tool_schema 取参 → dingtalk_call。',
-  '- **B 轨 本机 dingtalk-* 技能（走 dws CLI）**——完整能力映射表，startup 已安装以下 14 个技能：',
+  '- **B 轨 本机 dingtalk-* 技能（走 dws CLI）**——完整能力映射表（dws 为钉钉工作台 CLI：产品在用户点「连接钉钉」时自动检查/下载，缺失会自动安装，无需人工安装；若 `dws` 命令不可用，先在技能里如实告知"辅助 CLI 未就绪"而非逐条称"无此功能"）。14 个技能如下：',
   '  | 用户要做什么 | 技能 | 命令前缀 |',
   '  | --- | --- | --- |',
   '  | 查听记/会议录音转写/摘要/逐字稿/行动项/上传录音 | `dingtalk-minutes` | `dws minutes (+search/+latest/+detail/+transcript)` |',
