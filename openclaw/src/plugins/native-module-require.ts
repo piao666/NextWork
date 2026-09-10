@@ -2,7 +2,7 @@
 import fs from "node:fs";
 import Module, { createRequire } from "node:module";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { isPathInside } from "../infra/path-guards.js";
 
 const nodeRequire = createRequire(import.meta.url);
@@ -31,6 +31,30 @@ const moduleWithResolver = Module as typeof Module & {
 /** True for file extensions Node can load through the native JS module loader. */
 export function isJavaScriptModulePath(modulePath: string): boolean {
   return [".js", ".mjs", ".cjs"].includes(path.extname(modulePath).toLowerCase());
+}
+
+/**
+ * Plugin module loaders hand targets through `toSafeImportPath` on win32, so
+ * absolute paths can arrive here as file:// URLs (loader-module-runtime.ts wraps
+ * every load). Native require() does not resolve file:// URL strings — it throws
+ * MODULE_NOT_FOUND, which callers read as "missing module" and route to jiti.
+ * jiti then transforms ESM entries as CommonJS, so .mjs plugins using
+ * `import.meta` die with "SyntaxError: Cannot use 'import.meta' outside a
+ * module" (dingtalk-connector, 2026-09-10) while every other external plugin
+ * pays the source-transform cost. Convert URL forms back to native paths so the
+ * native branch keeps its contract.
+ */
+function toNativeRequirePath(modulePath: string): string {
+  if (!modulePath.startsWith("file://")) {
+    return modulePath;
+  }
+  try {
+    return fileURLToPath(modulePath);
+  } catch {
+    // Malformed URL — leave as-is so the native attempt declines and the
+    // caller falls back exactly as before.
+    return modulePath;
+  }
 }
 
 function isMissingTargetModuleError(
@@ -71,16 +95,17 @@ export function tryNativeRequireJavaScriptModule(
   if (process.platform === "win32" && options.allowWindows !== true) {
     return { ok: false };
   }
-  if (!isJavaScriptModulePath(modulePath)) {
+  const requirePath = toNativeRequirePath(modulePath);
+  if (!isJavaScriptModulePath(requirePath)) {
     return { ok: false };
   }
   try {
-    return { ok: true, moduleExport: requireWithOptionalAliases(modulePath, options.aliasMap) };
+    return { ok: true, moduleExport: requireWithOptionalAliases(requirePath, options.aliasMap) };
   } catch (error) {
     const code =
       error && typeof error === "object" ? (error as { code?: unknown }).code : undefined;
     if (
-      isSourceTransformFallbackError(error, modulePath) ||
+      isSourceTransformFallbackError(error, requirePath) ||
       options.fallbackOnNativeError ||
       (options.fallbackOnMissingDependency === true &&
         (code === "MODULE_NOT_FOUND" || code === "ERR_MODULE_NOT_FOUND"))
@@ -96,8 +121,9 @@ export function clearPluginModuleRequireCache(
   modulePath: string,
   options: { dependencyRoot?: string } = {},
 ): void {
+  const requirePath = toNativeRequirePath(modulePath);
   try {
-    const resolved = nodeRequire.resolve(modulePath);
+    const resolved = nodeRequire.resolve(requirePath);
     clearRequireCacheSubtree(
       resolved,
       resolveRequireCachePath(options.dependencyRoot ?? path.dirname(resolved)),

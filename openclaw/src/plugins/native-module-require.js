@@ -1,0 +1,150 @@
+// Resolves native module require paths for plugin runtime loading.
+import fs from "node:fs";
+import Module, { createRequire } from "node:module";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { isPathInside } from "../infra/path-guards.js";
+const nodeRequire = createRequire(import.meta.url);
+const moduleWithResolver = Module;
+/** True for file extensions Node can load through the native JS module loader. */
+export function isJavaScriptModulePath(modulePath) {
+    return [".js", ".mjs", ".cjs"].includes(path.extname(modulePath).toLowerCase());
+}
+/**
+ * Plugin module loaders hand targets through `toSafeImportPath` on win32, so
+ * absolute paths can arrive here as file:// URLs (loader-module-runtime.ts wraps
+ * every load). Native require() does not resolve file:// URL strings — it throws
+ * MODULE_NOT_FOUND, which callers read as "missing module" and route to jiti.
+ * jiti then transforms ESM entries as CommonJS, so .mjs plugins using
+ * `import.meta` die with "SyntaxError: Cannot use 'import.meta' outside a
+ * module" (dingtalk-connector, 2026-09-10) while every other external plugin
+ * pays the source-transform cost. Convert URL forms back to native paths so the
+ * native branch keeps its contract.
+ */
+function toNativeRequirePath(modulePath) {
+    if (!modulePath.startsWith("file://")) {
+        return modulePath;
+    }
+    try {
+        return fileURLToPath(modulePath);
+    }
+    catch {
+        // Malformed URL — leave as-is so the native attempt declines and the
+        // caller falls back exactly as before.
+        return modulePath;
+    }
+}
+function isMissingTargetModuleError(error, modulePath) {
+    if (error.code !== "MODULE_NOT_FOUND" || typeof error.message !== "string") {
+        return false;
+    }
+    const firstLine = error.message.split("\n", 1)[0] ?? "";
+    return firstLine.includes(`'${modulePath}'`) || firstLine.includes(`"${modulePath}"`);
+}
+function isSourceTransformFallbackError(error, modulePath) {
+    if (!error || typeof error !== "object") {
+        return false;
+    }
+    const candidate = error;
+    const code = candidate.code;
+    return (code === "ERR_REQUIRE_ESM" ||
+        code === "ERR_REQUIRE_ASYNC_MODULE" ||
+        code === "ERR_REQUIRE_ESM_RACE_CONDITION" ||
+        isMissingTargetModuleError(candidate, modulePath));
+}
+/** Attempts native require before falling back to source transform paths. */
+export function tryNativeRequireJavaScriptModule(modulePath, options = {}) {
+    if (process.platform === "win32" && options.allowWindows !== true) {
+        return { ok: false };
+    }
+    const requirePath = toNativeRequirePath(modulePath);
+    if (!isJavaScriptModulePath(requirePath)) {
+        return { ok: false };
+    }
+    try {
+        return { ok: true, moduleExport: requireWithOptionalAliases(requirePath, options.aliasMap) };
+    }
+    catch (error) {
+        const code = error && typeof error === "object" ? error.code : undefined;
+        if (isSourceTransformFallbackError(error, requirePath) ||
+            options.fallbackOnNativeError ||
+            (options.fallbackOnMissingDependency === true &&
+                (code === "MODULE_NOT_FOUND" || code === "ERR_MODULE_NOT_FOUND"))) {
+            return { ok: false };
+        }
+        throw error;
+    }
+}
+/** Clears native and source-transformed modules within the plugin dependency root. */
+export function clearPluginModuleRequireCache(modulePath, options = {}) {
+    const requirePath = toNativeRequirePath(modulePath);
+    try {
+        const resolved = nodeRequire.resolve(requirePath);
+        clearRequireCacheSubtree(resolved, resolveRequireCachePath(options.dependencyRoot ?? path.dirname(resolved)), new Set());
+    }
+    catch {
+        // Best-effort lifecycle cleanup: unresolved paths were not loaded.
+    }
+}
+function resolveRequireCachePath(targetPath) {
+    try {
+        return fs.realpathSync.native(targetPath);
+    }
+    catch {
+        return path.resolve(targetPath);
+    }
+}
+function clearRequireCacheSubtree(resolvedPath, dependencyRoot, seen) {
+    if (seen.has(resolvedPath)) {
+        return;
+    }
+    seen.add(resolvedPath);
+    const cached = nodeRequire.cache[resolvedPath];
+    if (cached) {
+        for (const child of cached.children) {
+            if (isPathInside(dependencyRoot, child.id)) {
+                clearRequireCacheSubtree(child.id, dependencyRoot, seen);
+            }
+        }
+    }
+    delete nodeRequire.cache[resolvedPath];
+}
+function requireWithOptionalAliases(modulePath, aliasMap) {
+    // A process-wide require retains evicted modules through its synthetic parent's children.
+    // Keep that parent scoped to this load so retired graphs can be collected.
+    return withNativeRequireAliases(aliasMap, () => createRequire(import.meta.url)(modulePath));
+}
+/** Runs a native require block with temporary CJS/ESM alias hooks and restores both afterward. */
+function withNativeRequireAliases(aliasMap, run) {
+    if (!aliasMap || !moduleWithResolver["_resolveFilename"]) {
+        return run();
+    }
+    const resolveAlias = typeof aliasMap === "function" ? aliasMap : (specifier) => aliasMap[specifier];
+    const originalResolveFilename = moduleWithResolver["_resolveFilename"];
+    const esmHooks = moduleWithResolver.registerHooks?.({
+        resolve(specifier, context, nextResolve) {
+            const aliasTarget = resolveAlias(specifier);
+            if (aliasTarget) {
+                return {
+                    shortCircuit: true,
+                    url: pathToFileURL(aliasTarget).href,
+                };
+            }
+            return nextResolve(specifier, context);
+        },
+    });
+    moduleWithResolver["_resolveFilename"] = ((request, parent, isMain, options) => {
+        const aliasTarget = resolveAlias(request);
+        if (aliasTarget) {
+            return aliasTarget;
+        }
+        return originalResolveFilename(request, parent, isMain, options);
+    });
+    try {
+        return run();
+    }
+    finally {
+        moduleWithResolver["_resolveFilename"] = originalResolveFilename;
+        esmHooks?.deregister();
+    }
+}

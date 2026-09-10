@@ -31,6 +31,26 @@ describe("tryNativeRequireJavaScriptModule", () => {
     expect(result).toEqual({ ok: true, moduleExport: { marker: "native" } });
   });
 
+  it("native-requires an ESM .mjs addressed by file:// URL (toSafeImportPath form)", () => {
+    const dir = tempDirs.make("openclaw-native-require-");
+    const modulePath = path.join(dir, "plugin-entry.mjs");
+    fs.writeFileSync(
+      modulePath,
+      'export const selfUrl = import.meta.url;\nexport default "url-form-loaded";\n',
+      "utf8",
+    );
+    const moduleUrl = pathToFileURL(modulePath).href;
+
+    const result = tryNativeRequireJavaScriptModule(moduleUrl, { allowWindows: true });
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      const moduleExport = result.moduleExport as { default: string; selfUrl: string };
+      expect(moduleExport.default).toBe("url-form-loaded");
+      expect(moduleExport.selfUrl).toBe(moduleUrl);
+    }
+  });
+
   it("declines modules that need source-transform fallback", () => {
     const dir = tempDirs.make("openclaw-native-require-");
     const modulePath = path.join(dir, "plugin.mjs");
@@ -210,6 +230,25 @@ describe("tryNativeRequireJavaScriptModule", () => {
     clearPluginModuleRequireCache(modulePath);
 
     expect(tryNativeRequireJavaScriptModule(modulePath, { allowWindows: true })).toEqual({
+      ok: true,
+      moduleExport: { marker: "after" },
+    });
+  });
+
+  it("clears native require cache entries addressed by file:// URL form", () => {
+    const dir = tempDirs.make("openclaw-native-require-");
+    const modulePath = path.join(dir, "plugin.cjs");
+    const moduleUrl = pathToFileURL(modulePath).href;
+    fs.writeFileSync(modulePath, 'module.exports = { marker: "before" };\n', "utf8");
+    expect(tryNativeRequireJavaScriptModule(moduleUrl, { allowWindows: true })).toEqual({
+      ok: true,
+      moduleExport: { marker: "before" },
+    });
+
+    fs.writeFileSync(modulePath, 'module.exports = { marker: "after" };\n', "utf8");
+    clearPluginModuleRequireCache(moduleUrl);
+
+    expect(tryNativeRequireJavaScriptModule(moduleUrl, { allowWindows: true })).toEqual({
       ok: true,
       moduleExport: { marker: "after" },
     });
