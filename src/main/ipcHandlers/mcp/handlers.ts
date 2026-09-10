@@ -1,4 +1,5 @@
 import { app, BrowserWindow, ipcMain } from 'electron';
+import { existsSync } from 'fs';
 import https from 'https';
 
 import { McpIpcChannel } from '../../../shared/mcp/constants';
@@ -8,7 +9,7 @@ import type { McpRuntime } from '../../mcp/mcpRuntime';
 import type { McpServerFormData } from '../../mcp/mcpStore';
 import { startQichachaMcpApiKeyLogin } from '../../mcp/qichachaMcpAuth';
 import { hasDingtalkToken, loadDingtalkToken } from '../../mcp/dingtalkTokenStore';
-import { ensureDingtalkDws, ensureDingtalkDwsAuth, getDingtalkDwsAuth, runDingtalkCliLogin } from '../../libs/dingtalkDwsInstall';
+import { ensureDingtalkDws, ensureDingtalkDwsAuth, getDingtalkDwsAuth, getDwsBinaryPath, getPathDwsVersion, runDingtalkCliLogin } from '../../libs/dingtalkDwsInstall';
 import { coworkLog } from '../../libs/coworkLogger';
 import {
   DINGTALK_AUTH_CANCELLED,
@@ -361,6 +362,14 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
       //    装失败不阻断登录，只把结果带给渲染端）。装完由下面 syncMcpConfig 触发的
       //    网关重启（OpenClawConfigImpact.Restart）带新 PATH，B 轨技能即恢复可用。
       const dws = await ensureDingtalkDws();
+      coworkLog(
+        'INFO',
+        'dingtalk-dws',
+        `连接动作定位 dws：` +
+          `${existsSync(getDwsBinaryPath()) ? `内置版（${getDwsBinaryPath()}）` : `未装内置版，PATH=${
+            getPathDwsVersion() ?? '无'
+          }`} present=${dws.present} installed=${dws.installed}`,
+      );
 
       // 1. A 轨：应用内扫码授权（dingtalk-token.enc）。这一步是「mcp-gw 网关」这条
       //    主链路的令牌来源，没它 -> 28 个 server 目录空了。

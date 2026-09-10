@@ -24,6 +24,9 @@ import {
 const DWS_PACKAGE = 'dingtalk-workspace-cli';
 // 锁定实测过的版本；后续升级在此 bump（技能契约要求 cli_version >= 0.2.14）。
 const DWS_PACKAGE_VERSION = '1.0.61';
+// dws 自该版本起走系统 keychain（macOS）/DPAPI（Windows），取代旧的 ~/.dws/.data 文件式令牌。
+// 低于它的旧版会去读「~/.dws/.data」，从而与新版存储分叉（见 getPathDwsVersion 注释）。
+const DWS_KEYCHAIN_MIN_VERSION = '1.0.53';
 // 面向国内安装源；比默认 registry.npmjs.org 可靠（npmmirror 加速）。
 const NPM_REGISTRY = 'https://registry.npmmirror.com';
 const INSTALL_TIMEOUT_MS = 5 * 60 * 1000;
@@ -65,21 +68,98 @@ function dwsFoundOnPath(): boolean {
   }
 }
 
+// ── dws 版本探测 ────────────────────────────────────────────────────
+//
+// B 轨技能契约要求 cli_version >= 1.0.6（SKILL.md），但 PATH 上存在的不一定是
+// 想要的版本：MCP 市场的 dingtalk-connector 插件自带 dingtalk-workspace-cli
+// @1.0.30（远早于 1.0.53 的 keychain 迁移），会往 PATH 全局装一份旧版。旧版 dws
+// 读「~/.dws/.data」文件式存储、新版走 macOS keychain——同一台机器上出现「新对话
+// 查得到日历、旧对话报 .data 不存在」的裂痕，根因就是两个会话解析到了不同的 dws。
+// 这里比对 PATH 版与产品锁定的版本：偏旧就一定要装足产品内置版（getDwsBinaryPath），
+// 并让 applyPackagedEnvOverrides 把它前置进 PATH，全会话统一。
+
+function parseDwsVersion(versionOutput: string): string | null {
+  const match = versionOutput.trim().match(/(\d+)\.(\d+)\.(\d+)/);
+  if (!match) {
+    return null;
+  }
+  return match.slice(1, 4).map(Number).join('.');
+}
+
+function compareDwsVersions(a: string, b: string): number {
+  const pa = a.split('.').map(Number);
+  const pb = b.split('.').map(Number);
+  for (let i = 0; i < 3; i++) {
+    if ((pa[i] || 0) !== (pb[i] || 0)) {
+      return (pa[i] || 0) - (pb[i] || 0);
+    }
+  }
+  return 0;
+}
+
+const DWS_PATH_PROBE_TTL_MS = 60_000;
+let dwsPathProbeCache: { at: number; version: string | null } | null = null;
+// 并发防重：多条 spawn 链同时触发补装时共享同一次安装，避免对同一 prefix 并发跑 npm。
+let dwsInstallInFlight: Promise<DingtalkDwsCheckResult> | null = null;
+
+/** 读 PATH 上 dws 的版本号；解析不出返回 null。带 60s 缓存（环境构造会高频调）。 */
+export function getPathDwsVersion(): string | null {
+  const now = Date.now();
+  if (dwsPathProbeCache && now - dwsPathProbeCache.at < DWS_PATH_PROBE_TTL_MS) {
+    return dwsPathProbeCache.version;
+  }
+  const command = dwsFoundOnPath() ? 'dws' : null;
+  let version: string | null = null;
+  if (command) {
+    try {
+      const result = spawnSync(command, ['--version'], {
+        encoding: 'utf-8',
+        timeout: 8000,
+        windowsHide: true,
+        shell: process.platform === 'win32',
+      });
+      version = parseDwsVersion(result.stdout || result.stderr || '');
+    } catch {
+      version = null;
+    }
+  }
+  dwsPathProbeCache = { at: now, version };
+  return version;
+}
+
 /**
- * 把本机安装版 dws 的 bin 目录前置进 env.PATH（存在才注入）。
+ * 把本机安装版 dws 的 bin 目录前置进 env.PATH。
+ * - 内置版已装 → 无条件前置（产品锁定版，keychain 存储），全会话/技能统一用它。
+ * - 内置版未装、PATH 上是旧版 → 触发一次后台补装，下个进程的 PATH 生效。
  * 在 applyPackagedEnvOverrides 里调用，覆盖引擎/网关上各条 spawn 链。
  */
 export function injectDwsBinDirToPath(env: Record<string, string | undefined>): void {
   const binDir = getDwsBinDir();
-  if (!existsSync(binDir)) {
+  if (existsSync(binDir)) {
+    const currentPath = env.PATH || env.Path || '';
+    if (!currentPath.split(process.platform === 'win32' ? ';' : ':').includes(binDir)) {
+      env.PATH = [binDir, currentPath].filter(Boolean).join(process.platform === 'win32' ? ';' : ':');
+    }
+    coworkLog(
+      'INFO',
+      'dingtalk-dws',
+      `环境 PATH 已前置内置 dws ${DWS_PACKAGE_VERSION}（${binDir}）：B 轨技能/会话统一走新版（keychain/DPAPI 存储），不再落到 PATH 旧版`,
+    );
     return;
   }
-  const currentPath = env.PATH || env.Path || '';
-  if (currentPath.split(process.platform === 'win32' ? ';' : ':').includes(binDir)) {
-    return;
+  // 内置版还没装：PATH 上若是旧版（<1.0.53），整个链路交给它就会去读 ~/.dws/.data。
+  // 后台补装，等网关/会话下个进程起来 PATH 就带上内置版目录了。
+  const pathVersion = getPathDwsVersion();
+  if (pathVersion !== null && compareDwsVersions(pathVersion, DWS_KEYCHAIN_MIN_VERSION) < 0) {
+    coworkLog(
+      'WARN',
+      'dingtalk-dws',
+      `环境构造时发现 PATH 上是旧版 dws ${pathVersion}（< ${DWS_KEYCHAIN_MIN_VERSION}）。` +
+        `已在后台补装内置版 ${DWS_PACKAGE_VERSION}，下次网关/会话重启后全会话统一走新版（keychain）`,
+    );
+    // 后台补装；失败不影响当前进程（下个连接动作会重试并透出错误）。
+    void ensureDingtalkDws().catch(() => {});
   }
-  env.PATH = [binDir, currentPath].filter(Boolean).join(process.platform === 'win32' ? ';' : ':');
-  coworkLog('INFO', 'dingtalk-dws', `Injected dws bin dir into PATH: ${binDir}`);
 }
 
 // ── dws CLI 认证探测 ──────────────────────────────────────────────
@@ -222,11 +302,42 @@ function resolveNpmCliJs(): string | null {
 export async function ensureDingtalkDws(
   onMessage?: (message: string) => void,
 ): Promise<DingtalkDwsCheckResult> {
-  if (existsSync(getDwsBinaryPath()) || dwsFoundOnPath()) {
+  // 内置锁定版已装 → 直接可用（无需探测 PATH）。
+  if (existsSync(getDwsBinaryPath())) {
     coworkLog('INFO', 'dingtalk-dws', 'dws already available, skip install');
     return { present: true, installed: false, message: 'dws 已就绪' };
   }
+  // PATH 上有 dws：仅当它是新版（>=1.0.53，keychain/DPAPI 存储）才当「可用」跳过；
+  // 旧版（<1.0.53，读 ~/.dws/.data 文件式令牌）不能省——继续装内置锁定版，
+  // 让全会话统一走新版存储，杜绝「新对话查得到日历、旧对话报 .data 不存在」的分叉。
+  if (dwsFoundOnPath()) {
+    const pathVersion = getPathDwsVersion();
+    if (pathVersion === null || compareDwsVersions(pathVersion, DWS_KEYCHAIN_MIN_VERSION) >= 0) {
+      coworkLog('INFO', 'dingtalk-dws', `dws 已在 PATH（v${pathVersion ?? '?'}），跳过安装`);
+      return { present: true, installed: false, message: `dws 已就绪（v${pathVersion ?? '?'}）` };
+    }
+    coworkLog(
+      'WARN',
+      'dingtalk-dws',
+      `PATH 上是旧版 dws ${pathVersion}（<${DWS_KEYCHAIN_MIN_VERSION}，读 ~/.dws/.data 文件式令牌）。` +
+        `继续安装内置锁定版 ${DWS_PACKAGE_VERSION}，全会话统一走新版存储`,
+    );
+  }
 
+  // 有人在装（多条 spawn 链并发触发）→ 共享同一次安装结果。
+  if (dwsInstallInFlight) {
+    return dwsInstallInFlight;
+  }
+  dwsInstallInFlight = installBundledDws(onMessage).finally(() => {
+    dwsInstallInFlight = null;
+  });
+  return dwsInstallInFlight;
+}
+
+/** 用内置 Electron Node + npm 把锁定版 dws 装进 userData/dws-tools 的实际安装体。 */
+async function installBundledDws(
+  onMessage?: (message: string) => void,
+): Promise<DingtalkDwsCheckResult> {
   const npmCliJs = resolveNpmCliJs();
   if (!npmCliJs) {
     const msg = `无法定位内置 npm（${app.isPackaged ? 'app.asar.unpacked' : '项目 node_modules'} 缺失 npm-cli.js）`;
