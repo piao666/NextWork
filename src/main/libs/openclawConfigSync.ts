@@ -551,11 +551,13 @@ const MANAGED_DINGTALK_RECEIPT_FIDELITY_PROMPT = [
 ].join('\n');
 
 const MANAGED_DINGTALK_MESSAGING_PROMPT = [
-  '## 钉钉能力：MCP 网关',
+  '## 钉钉能力双轨：MCP 网关 + 本机 dws 技能',
   '',
-  '钉钉能力统一走 A 轨 mcp-gw 网关（`dingtalk_list_servers` 枚举的 server，桥直连 mcp-gw，',
-  '覆盖聊天/通讯录/待办/考勤/审批/文档/钉盘/AI表格等，以 list_servers 实测返回为准，目录被截断要如实说"目录被截断"）。',
-  '流程：list_servers 扫全 → get_tool_schema 取参 → dingtalk_call。',
+  '钉钉能力有两条轨，任一轨存在该能力都算"已接入"，不得因一条轨没有就断言功能缺失：',
+  '- **A 轨 mcp-gw 网关**：`dingtalk_list_servers` 枚举的 28 个 server（走桥直连网关，消息/群聊/通讯录/待办/考勤/审批/文档/钉盘/AI表格等）。使用方式：list_servers 扫全 → get_tool_schema 取参 → dingtalk_call。',
+  '- **B 轨 本机 dws CLI 技能**：`dingtalk-calendar`（日历/日程/会议室）、`dingtalk-todo`（待办）、`dingtalk-attendance`（考勤)、`dingtalk-misc`（审批/直播/DING/日志日报/开放平台等长尾）等 SKILL 走 `dws` CLI。先 Read 对应 SKILL.md，按里面的 shortcuts/脚本执行。',
+  '用户问"查日程/约会议/订会议室/查闲忙/看日历"等，A 轨清单里没有日历 server 时，**必须先加载 `dingtalk-calendar` 技能用 `dws calendar` 查**，再回答有没有——绝不能在只看过 A 轨后就回复"尚未接入日历服务"。',
+  '同理查不到某能力时，先同时查 A 轨工具目录与已装的 `~/.agents/skills/dingtalk-*` 技能，两边都确认没有，才可如实说"暂无该能力"并把钉钉客户端手动操作步骤列给用户。',
   '',
   '## 钉钉发消息走 MCP，别退浏览器',
   '',
