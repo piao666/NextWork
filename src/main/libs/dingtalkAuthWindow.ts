@@ -66,17 +66,24 @@ export function attachDingtalkAuthCloseButton(
         if (oldBtn) oldBtn.remove();
 
         // 右上角 ✕ 关闭按钮（系统标题栏之外的应用内关闭入口）。
+        // 无边框窗口（frame:false）下没有系统按钮，✕ 是唯一关闭入口，
+        // 用 !important 兜底防被远端页面样式盖掉，并贴牢右上角。
         var btn = document.createElement('button');
         btn.id = '__ddAuthClose__';
         btn.type = 'button';
         btn.setAttribute('aria-label', '关闭');
         btn.textContent = '✕';
-        btn.style.cssText = 'position:fixed;top:12px;right:14px;z-index:2147483647;' +
+        btn.style.cssText = 'position:fixed !important;top:10px !important;right:12px !important;' +
+          'z-index:2147483647 !important;' +
           'width:34px;height:34px;border:0;border-radius:50%;' +
           'background:rgba(20,24,32,.55);color:#fff;font-size:15px;' +
           'line-height:34px;text-align:center;cursor:pointer;' +
           'font-family:-apple-system,"Segoe UI",sans-serif;' +
           'box-shadow:0 2px 8px rgba(0,0,0,.28);padding:0;';
+        btn.style.setProperty('position', 'fixed', 'important');
+        btn.style.setProperty('top', '10px', 'important');
+        btn.style.setProperty('right', '12px', 'important');
+        btn.style.setProperty('z-index', '2147483647', 'important');
         btn.addEventListener('click', function () {
           if (window.dingtalkAuthClose) window.dingtalkAuthClose();
         });

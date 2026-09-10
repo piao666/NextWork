@@ -565,6 +565,9 @@ export async function startDingtalkLogin(parentWindow?: BrowserWindow | null): P
         height: 720,
         parent: parentWindow || undefined,
         modal: true,
+        // 不显示系统标题栏/右上角系统按钮（只留应用内注入的 ✕ 关闭，
+        // 避免 Windows 右上角系统关闭与应用内 ✕ 并存看着乱）
+        frame: false,
         title: '钉钉授权登录',
         webPreferences: {
           contextIsolation: true,

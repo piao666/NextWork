@@ -393,6 +393,9 @@ export async function ensureDingtalkDwsAuth(
           height: 720,
           parent: parentWindow || undefined,
           modal: !!parentWindow,
+          // 与 A 轨扫码窗一致：无边框，不显示系统标题栏/右上角系统按钮，
+          // 关闭入口统一用应用内注入的 ✕（attachDingtalkAuthCloseButton 已挂牢右上角）
+          frame: false,
           title: '钉钉工作台授权',
           webPreferences: {
             contextIsolation: true,
