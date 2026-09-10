@@ -733,6 +733,7 @@ interface IElectronAPI {
       refreshExpiresAt?: string;
       error?: string;
     }>;
+    dingtalkDiagnostics: () => Promise<DingtalkDiagnosticsResult>;
     onChanged: (callback: () => void) => () => void;
   };
   kits: {
@@ -2147,7 +2148,6 @@ interface IElectronAPI {
       }>;
     };
   };
-  dingtalkDiagnostics: () => Promise<DingtalkDiagnosticsResult>;
   githubCopilot: {
     requestDeviceCode: () => Promise<{
       userCode: string;

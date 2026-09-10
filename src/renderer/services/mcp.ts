@@ -269,7 +269,7 @@ class McpService {
   }
 
   async dingtalkDiagnostics(): Promise<DingtalkDiagnosticsResult> {
-    return window.electron.dingtalkDiagnostics();
+    return window.electron.mcp.dingtalkDiagnostics();
   }
 
   onChanged(callback: () => void): () => void {
