@@ -120,6 +120,8 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
   const [activeTab, setActiveTab] = useState<McpTab>('installed');
   const [searchQuery, setSearchQuery] = useState('');
   const [actionError, setActionError] = useState('');
+  /** 钉钉工作台授权未完成时的中性提示（蓝色信息条，非报错）。 */
+  const [dingtalkNotice, setDingtalkNotice] = useState('');
   /** 两轨都连接失败时弹出的强提示（A轨扫码 + B轨dws授权都走不通才触发）。 */
   const [dingtalkConnectFailed, setDingtalkConnectFailed] = useState('');
   const [pendingDelete, setPendingDelete] = useState<DeleteTarget | null>(null);
@@ -623,6 +625,7 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
       const failedKey = isDingtalk ? 'mcpDingtalkConnectFailed' : 'mcpQichachaConnectFailed';
       const actionBase = isDingtalk ? 'dingtalk_connect' : 'qichacha_connect';
       setActionError('');
+      setDingtalkNotice('');
       setConnectingRegistryId(entry.id);
       connectFn().then(result => {
         if (!result.success) {
@@ -660,23 +663,22 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
         // refresh it so the card flips to "已链接" immediately after a scan.
         if (isDingtalk) refreshDingtalkAuth();
         // 钉钉工作台 CLI（dws，B 轨 skill 运行时）自动下载/授权结果：
-        // 全部就绪正常静默；失败不阻断连接（A 轨不依赖它），但要让用户知道
-        // 听记/日历/待办等 B 轨技能当前状态，而不是像以前那样去终端手动装。
+        // 授权动作现在随连接连续弹窗（一次连接把两轨授权做完），全部就绪正常
+        // 静默；只有用户关掉了 B 轨授权窗/下载失败时才落到这里。这些不是错误，
+        // 用中性提示（蓝色信息条）而不是红色报错条。
         const dwsInfo = (result as { dws?: { present: boolean; installed: boolean; authenticated?: boolean; performed?: boolean; message: string } }).dws;
         if (isDingtalk && dwsInfo) {
           if (!dwsInfo.present) {
             console.warn(`[MCP] dws unavailable:`, dwsInfo.message);
             setActionError(`钉钉已连接，但工作台 CLI 自动下载失败：${dwsInfo.message}。听记/日历等辅助能力将不可用，请稍后重试连接。`);
-          } else if (dwsInfo.authenticated === false && dwsInfo.performed !== false) {
-            // 真去授权了但没完成（关窗/超时/失败）——如实提示可再试。
-            const reason = (dwsInfo.message && dwsInfo.message !== '未尝试授权') ? `（${dwsInfo.message}）` : '';
-            console.warn(`[MCP] dws unauthenticated:`, dwsInfo.message);
-            setActionError(`钉钉已连接，但钉钉工作台授权未完成${reason}。\n\n为什么需要二次授权：听记/日历/待办等工作台技能由独立的「钉钉工作台 CLI」提供，它与刚才的扫码授权是两套授权体系，必须分别授权一次才能用。\n\n听记/日历等辅助能力暂不可用，可点卡片上的「浏览器授权」再次尝试。`);
+          } else if (dwsInfo.authenticated === false && dwsInfo.message !== '未尝试授权') {
+            // 连续弹窗里授权未走完（关窗/超时）——已是中性的说明，不带报错口吻。
+            console.log(`[MCP] dws authorization incomplete:`, dwsInfo.message);
+            setDingtalkNotice(`钉钉工作台授权未完成，听记/日历/待办等工作台技能暂不可用。需要时可在卡片上点「浏览器授权」补齐一下就行，不影响刚连上的钉钉使用。`);
           } else if (dwsInfo.authenticated === false) {
-            // A 轨已连上、B 轨按一窗制主动跳过，不是失败——先把「为什么还会
-            // 再要一次授权」讲清楚再给出入口，不让用户懵着去授权。
-            console.log(`[MCP] dws auth skipped (A-track already linked):`, dwsInfo.message);
-            setActionError(`钉钉已连接。\n\n听记/日历/待办等工作台技能由独立的「钉钉工作台 CLI」提供，与扫码授权是两套授权体系，首次使用需再单独授权一次。\n\n需要时点卡片上的「浏览器授权」即可授权（不影响已连上的钉钉）。`);
+            // 本轮没弹 B 轨窗（A 轨取消等边缘情况）——同样中性说明，不报错。
+            console.log(`[MCP] dws auth skipped:`, dwsInfo.message);
+            setDingtalkNotice(`钉钉已连接。听记/日历/待办等工作台技能由独立的「钉钉工作台 CLI」提供，与扫码授权是两套体系；需要用时在卡片上点「浏览器授权」授权一次即可。`);
           }
         }
         reportMcpAction(`${actionBase}_success`, {
@@ -862,6 +864,18 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
           message={actionError}
           onClose={() => setActionError('')}
         />
+      )}
+      {dingtalkNotice && (
+        <div className="mx-3 flex items-center justify-between rounded-xl border border-blue-500/30 bg-blue-500/10 p-4 text-foreground shadow-sm transition-all duration-200">
+          <span className="text-sm font-medium">{dingtalkNotice}</span>
+          <button
+            onClick={() => setDingtalkNotice('')}
+            aria-label="关闭提示"
+            className="ml-2 shrink-0 rounded-full p-1 text-secondary transition-colors hover:bg-black/5 hover:text-foreground dark:hover:bg-white/10"
+          >
+            ✕
+          </button>
+        </div>
       )}
 
       {/* Sticky toolbar: Description + Search + Tabs + Category pills */}

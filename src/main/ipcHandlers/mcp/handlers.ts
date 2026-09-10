@@ -381,12 +381,14 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
         aTrackError = (error ?? {}) as { code?: string; message?: string };
       }
 
-      // 1.5 B 轨：dws 是独立的一套钉钉 OAuth。只有 A 轨失败时才会走到它——避免
-      //    一次连接弹两个授权窗（A轨扫码窗 + B轨 loopback 窗同时出现，观感重复，
-      //    用户明确不要）。A 轨成功则 B 轨不在本轮弹窗；B 轨未认证的下次点连接
-      //    （A 轨已认证，不会弹 A 窗）时自然补上。失败/关窗不阻断（A 轨不受影响）。
+      // 1.5 B 轨：dws 是独立的一套钉钉 OAuth。用户要求"需要授权就直接连续弹窗，
+      //    不要提示未尝试授权"——所以 A 轨成功/降级失败后，B 轨未认证就接着弹授权
+      //    窗，一次连接动作把两轨授权连续做完（先 A 轨窗再 B 轨窗，串行不并行）。
+      //    仅 A 轨被用户主动取消（关窗/放弃）时不弹，尊重退出意图。
+      //    B 轨已认证时秒回；失败/关窗不阻断 A 轨结果。
       let dwsAuth = { authenticated: false, performed: false, message: '未尝试授权' };
-      if (dws.present && !aTrackAuthed) {
+      const aTrackCancelled = aTrackError?.code === DINGTALK_AUTH_CANCELLED;
+      if (dws.present && !aTrackCancelled) {
         dwsAuth = await ensureDingtalkDwsAuth(ownerWindow);
       }
 
