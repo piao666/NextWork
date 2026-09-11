@@ -22,6 +22,9 @@ import type { ResolvedMcpServer } from '../libs/openclawConfigSync';
 import { resolveLocalDesktopCoworkSessionIdByOpenClawSessionKey } from '../libs/openclawLocalSessionResolver';
 import { resolveStdioCommand } from '../libs/resolveStdioCommand';
 import type { SqliteStore } from '../sqliteStore';
+import { getDingtalkAuthStatus, getValidDingtalkAccessToken, isDefinitiveTokenFailure } from './dingtalkMcpAuth';
+import { resolveDingtalkMcpGatewayServer } from './dingtalkMcpGatewayServer';
+import { clearDingtalkToken, loadDingtalkToken } from './dingtalkTokenStore';
 import { createMcpLaunchSourceFingerprint, McpLaunchResolutionStatus } from './mcpLaunchResolution';
 import { McpLaunchResolverManager } from './mcpLaunchResolverManager';
 import { McpStore } from './mcpStore';
@@ -39,13 +42,22 @@ export interface McpRuntimeDeps {
   onAskUserRequested?: (sessionId: string, request: { requestId: string; toolName: string }) => void;
   /** Fired when a pending AskUserQuestion request is dismissed upstream. */
   onAskUserDismissed?: (requestId: string) => void;
+  /**
+   * Stable bridge secret for the loopback callback endpoints. Persisted by
+   * the caller (see stableLoopbackSecret.ts): the secret is injected as
+   * LOBSTER_MCP_BRIDGE_SECRET and substituted into the engine's resolved
+   * config, so a random-per-boot value flips the engine's migration
+   * checkpoint hash every restart. Falls back to a random UUID when not
+   * supplied.
+   */
+  bridgeSecret?: string;
 }
 
 export class McpRuntime {
   private mcpStore: McpStore | null = null;
   private launchResolverManager: McpLaunchResolverManager | null = null;
   private bridgeServer: McpBridgeServer | null = null;
-  private readonly bridgeSecret = crypto.randomUUID();
+  private readonly bridgeSecret: string;
   private resolvedServersCache: ResolvedMcpServer[] = [];
   private mediaGenerationHandler:
     | ((request: MediaGenerationRequest) => Promise<MediaGenerationResponse>)
@@ -54,7 +66,9 @@ export class McpRuntime {
     | ((request: BrowserToolRequest) => Promise<BrowserToolResponse>)
     | null = null;
 
-  constructor(private readonly deps: McpRuntimeDeps) {}
+  constructor(private readonly deps: McpRuntimeDeps) {
+    this.bridgeSecret = deps.bridgeSecret ?? crypto.randomUUID();
+  }
 
   getStore(): McpStore {
     if (!this.mcpStore) {
@@ -109,6 +123,10 @@ export class McpRuntime {
 
   getBrowserCallbackUrl(): string | null {
     return this.bridgeServer?.browserCallbackUrl ?? null;
+  }
+
+  getDingtalkTokenCallbackUrl(): string | null {
+    return this.bridgeServer?.dingtalkTokenCallbackUrl ?? null;
   }
 
   getBridgeSecret(): string {
@@ -200,6 +218,40 @@ export class McpRuntime {
     if (this.browserToolHandler) {
       this.bridgeServer.onBrowserTool(this.browserToolHandler);
     }
+
+    // DingTalk mcp-gw bridge: the stdio gateway script POSTs /dingtalk/token
+    // (refresh-aware) before every tools/call. Returns the access token PLUS
+    // the owner identity (userName/corpName/corpId) so the gateway can label
+    // send-message receipts with the account it acted as. A DEFINITIVE token
+    // failure (revoked/expired refresh token) drops the stored token and forces
+    // an immediate config resync so the dingtalk-mcp-gateway server disappears
+    // from the engine config instead of lingering with a dead token.
+    this.bridgeServer.onDingtalkToken(async () => {
+      try {
+        const accessToken = await getValidDingtalkAccessToken();
+        const stored = loadDingtalkToken();
+        return {
+          accessToken,
+          expiresAt: stored?.expiresAt ?? 0,
+          userName: stored?.userName,
+          corpName: stored?.corpName,
+          corpId: stored?.corpId,
+        };
+      } catch (error) {
+        if (isDefinitiveTokenFailure(error)) {
+          console.warn('[MCP] DingTalk token definitively failed — clearing token and resyncing config');
+          clearDingtalkToken();
+          this.broadcastServersChanged();
+          void this.deps.syncOpenClawConfig({
+            reason: 'dingtalk-token-revoked',
+            expectedImpact: OpenClawConfigImpact.Restart,
+          }).catch(err =>
+            console.error('[MCP] config sync error after DingTalk token revoke:', err),
+          );
+        }
+        throw error;
+      }
+    });
   }
 
   async askUserInternal(
@@ -354,6 +406,29 @@ export class McpRuntime {
     if (computerUseServer) {
       resolved.push(computerUseServer);
       builtInCount++;
+    }
+
+    // DingTalk mcp-gw bridge (Layer B): injected only while Layer A scan state
+    // is connected (authenticated + token resolvable) and the bridge server is
+    // up (the gateway script needs /dingtalk/token). A resolve failure (e.g.
+    // MCP SDK missing) must not break the whole config sync — it just skips
+    // this built-in server.
+    try {
+      const dingtalkTokenCallbackUrl = this.getDingtalkTokenCallbackUrl();
+      const dingtalkLinked = getDingtalkAuthStatus().authenticated;
+      const dingtalkServer = dingtalkTokenCallbackUrl && dingtalkLinked
+        ? resolveDingtalkMcpGatewayServer({
+          electronNodePath: electronPath,
+          dingtalkTokenCallbackUrl,
+          bridgeSecret: this.bridgeSecret,
+        })
+        : null;
+      if (dingtalkServer) {
+        resolved.push(dingtalkServer);
+        builtInCount++;
+      }
+    } catch (error) {
+      console.warn('[MCP] failed to resolve DingTalk mcp-gateway server:', error);
     }
 
     console.log(

@@ -26,7 +26,7 @@ interface SkinPackKitSkillManager {
   setSkillEnabled(id: string, enabled: boolean): unknown;
   startWatching(): void;
   stopWatching(): void;
-  syncBundledSkillsToUserData(): void;
+  syncBundledSkillsToUserData(): Promise<void>;
 }
 
 export interface SkinPackKitLifecycleDeps {
@@ -147,7 +147,7 @@ export function createSkinPackKitLifecycle(
     }
 
     return withPausedSkillWatcher(async (skillManager) => {
-      skillManager.syncBundledSkillsToUserData();
+      await skillManager.syncBundledSkillsToUserData();
       const skinSkill = skillManager.listSkills().find(skill => skill.id === SkinPackSkillId.BuiltIn);
       if (!skinSkill) {
         throw new Error('Bundled AI Skin Creator skill is unavailable');

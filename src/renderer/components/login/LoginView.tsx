@@ -125,12 +125,13 @@ const LoginView: React.FC<LoginViewProps> = ({
           console.log('[LoginView] Login success, dispatching...');
           console.log('[LoginView] Token:', response.user?.token);
           dispatch(loginSuccess(response.user!));
-          
-          // 🔥 手动触发模型加载
-          console.log('[LoginView] Manually triggering model load...');
-          await authService.triggerModelLoad();
-          
+
+          // 登录成功立即进对话界面，不等引擎/模型加载（模型同步放后台异步执行，
+          // 失败有降级路径，不再让登录页卡在网关重启上）
           onLoginSuccess?.();
+          void authService.triggerModelLoad().catch((error) => {
+            console.warn('[LoginView] Background model load failed (non-blocking):', error);
+          });
         }
       } else {
         console.log('[LoginView] Login failed:', response.message);
@@ -208,20 +209,20 @@ const LoginView: React.FC<LoginViewProps> = ({
         }
         
         dispatch(loginSuccess(response.user));
-        
+
         console.log('[LoginView] Token:', response.user?.token);
-        
+
         // 🔥 初始化 WebSocket 连接（企业选择确认后立即连接）
         console.log('[LoginView] ✅ Initializing WebSocket connection after enterprise selection...');
         const { websocketService } = await import('../../services/websocket');
         websocketService.disconnect(); // 先断开旧连接（如果存在）
         websocketService.connect(response.user.token!);
-        
-        // 🔥 手动触发模型加载
-        console.log('[LoginView] Manually triggering model load after enterprise selection...');
-        await authService.triggerModelLoad();
-        
+
+        // 登录成功立即进对话界面；模型加载放后台异步执行，不再让登录页等网关重启
         onLoginSuccess?.();
+        void authService.triggerModelLoad().catch((error) => {
+          console.warn('[LoginView] Background model load failed (non-blocking):', error);
+        });
       } else {
         console.log('[LoginView] Enterprise selection failed:', response.message);
         
@@ -270,7 +271,9 @@ const LoginView: React.FC<LoginViewProps> = ({
   }, [dispatch]);
 
   return (
-    <div className="fixed inset-0 z-50 overflow-hidden">
+    // z-[200] keeps the login view above every in-app overlay (onboarding
+    // spotlight, permission modals, engine overlays) — nothing may cover login.
+    <div className="fixed inset-0 z-[200] overflow-hidden">
       <div 
         className="absolute inset-0"
         style={{ 

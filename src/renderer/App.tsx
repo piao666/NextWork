@@ -244,9 +244,6 @@ const [mainView, setMainView] = useState<'cowork' | 'skills' | 'scheduledTasks' 
   const [isEngineStartupOverlayVisible, setIsEngineStartupOverlayVisible] = useState(
     () => initialOpenClawEngineStatusRef.current?.phase === OpenClawEnginePhase.Starting,
   );
-  const [hasResolvedEngineStartupOverlayState, setHasResolvedEngineStartupOverlayState] = useState(
-    () => initialOpenClawEngineStatusRef.current !== null,
-  );
   const [appUpdateState, setAppUpdateState] = useState<AppUpdateRuntimeState>({
     status: AppUpdateStatus.Idle,
     source: null,
@@ -310,11 +307,13 @@ const initPassRunningRef = useRef(false);
     isUserInitiatedUpdateFlowActive,
     appUpdateState.status,
   );
+  // Show the onboarding as soon as login completes — do NOT gate it on the
+  // engine startup overlay (~20s cold start); the app shell and the sidebar
+  // targets the spotlight points at are interactive well before the engine.
   const shouldShowNewUserOnboarding =
     privacyAgreed === false
     && !isNewUserOnboardingDismissed
-    && hasResolvedEngineStartupOverlayState
-    && !isEngineStartupOverlayVisible
+    && isLoggedIn
     && !isUpdateInteractionBlocked;
 
   useEffect(() => {
@@ -337,18 +336,13 @@ const initPassRunningRef = useRef(false);
       .then((status) => {
         if (!isCurrent) return;
         setIsEngineStartupOverlayVisible(resolveOverlayVisible(status?.phase));
-        setHasResolvedEngineStartupOverlayState(true);
       })
       .catch((error) => {
         console.debug('[App] failed to refresh OpenClaw engine status for sidebar promo timing:', error);
-        if (isCurrent) {
-          setHasResolvedEngineStartupOverlayState(true);
-        }
       });
 
     const unsubscribe = coworkService.onOpenClawEngineStatus((status) => {
       setIsEngineStartupOverlayVisible(resolveOverlayVisible(status.phase));
-      setHasResolvedEngineStartupOverlayState(true);
     });
 
     return () => {
@@ -1267,14 +1261,12 @@ useEffect(() => {
     setPrivacyAgreed(true);
   }, []);
 
-// Release the first-launch gate once login completes in an external auth flow.
-  useEffect(() => {
-    if (privacyAgreed === false && authUser) {
-      void acceptPrivacyAgreement().catch((error) => {
-        console.warn('[Onboarding] failed to persist privacy agreement after login callback:', error);
-      });
-    }
-  }, [privacyAgreed, authUser, acceptPrivacyAgreement]);
+// The new-user onboarding now shows only AFTER login completes, and the
+// onboarding itself is where the user's first-run consent is captured
+// (finishNewUserOnboarding → acceptPrivacyAgreement). Auto-accepting on an
+// auth callback would flip privacy_agreed to true before the overlay can
+// render, so no auth-driven auto-accept path may remain here. A login session
+// restored at startup is likewise not consent.
 
   const handleWelcomeLogin = useCallback(async () => {
     setWelcomeLoginPending(true);

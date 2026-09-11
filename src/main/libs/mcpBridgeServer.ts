@@ -6,8 +6,12 @@
  */
 import crypto from 'crypto';
 import http from 'http';
-import net from 'net';
 
+import {
+  listenWithLoopbackPortCandidates,
+  LOOPBACK_FIXED_PORT_BASES,
+  loopbackPortCandidates,
+} from './loopbackFixedPort';
 import { serializeForLog } from './sanitizeForLog';
 
 const log = (level: string, msg: string) => {
@@ -73,6 +77,15 @@ export type BrowserToolResponse = {
   isError?: boolean;
 };
 
+export type DingtalkTokenResponse = {
+  accessToken: string;
+  expiresAt: number;
+  /** Owner identity (non-secret) — the gateway labels send receipts with it. */
+  userName?: string;
+  corpName?: string;
+  corpId?: string;
+};
+
 export class McpBridgeServer {
   private server: http.Server | null = null;
   private _port: number | null = null;
@@ -82,6 +95,7 @@ export class McpBridgeServer {
   private onAskUserDismissCallback: ((requestId: string) => void) | null = null;
   private onMediaGenerationCallback: ((request: MediaGenerationRequest) => Promise<MediaGenerationResponse>) | null = null;
   private onBrowserToolCallback: ((request: BrowserToolRequest) => Promise<BrowserToolResponse>) | null = null;
+  private onDingtalkTokenCallback: (() => Promise<DingtalkTokenResponse>) | null = null;
 
   constructor(secret: string) {
     this.secret = secret;
@@ -102,6 +116,10 @@ export class McpBridgeServer {
 
   get browserCallbackUrl(): string | null {
     return this._port ? `http://127.0.0.1:${this._port}/browser/tool` : null;
+  }
+
+  get dingtalkTokenCallbackUrl(): string | null {
+    return this._port ? `http://127.0.0.1:${this._port}/dingtalk/token` : null;
   }
 
   /**
@@ -130,6 +148,17 @@ export class McpBridgeServer {
 
   onBrowserTool(callback: (request: BrowserToolRequest) => Promise<BrowserToolResponse>): void {
     this.onBrowserToolCallback = callback;
+  }
+
+  /**
+   * Register the DingTalk access-token provider. The dingtalk-mcp-gateway stdio
+   * server (userData/mcp-bridge/bin) POSTs /dingtalk/token before every
+   * tools/call; the provider returns a valid access token (refreshing as
+   * needed) plus the owner identity, and throws when the user must re-scan
+   * (refresh token expired).
+   */
+  onDingtalkToken(callback: () => Promise<DingtalkTokenResponse>): void {
+    this.onDingtalkTokenCallback = callback;
   }
 
   /**
@@ -179,14 +208,17 @@ export class McpBridgeServer {
   }
 
   /**
-   * Start the HTTP callback server on a free port.
+   * Start the HTTP callback server.
+   *
+   * Binds fixed candidate ports first so the callbackUrl written into the
+   * engine's openclaw.json stays byte-identical across app restarts (random
+   * ports re-triggered the engine's full startup preflight every boot). Busy
+   * candidates fall through to an OS-assigned port.
    */
   async start(): Promise<number> {
     if (this.server) {
       throw new Error('McpBridgeServer is already running');
     }
-
-    const port = await this.findFreePort();
 
     return new Promise((resolve, reject) => {
       const srv = http.createServer((req, res) => {
@@ -199,17 +231,25 @@ export class McpBridgeServer {
         });
       });
 
-      srv.on('error', (err) => {
-        log('ERROR', `HTTP server error: ${err.message}`);
-        reject(err);
-      });
-
-      srv.listen(port, '127.0.0.1', () => {
-        this._port = port;
-        this.server = srv;
-        log('INFO', `McpBridgeServer listening on http://127.0.0.1:${port}`);
-        resolve(port);
-      });
+      listenWithLoopbackPortCandidates(
+        srv,
+        '127.0.0.1',
+        loopbackPortCandidates(LOOPBACK_FIXED_PORT_BASES.mcpBridge),
+      ).then(
+        (port) => {
+          srv.on('error', (err) => {
+            log('ERROR', `HTTP server error: ${err instanceof Error ? err.message : String(err)}`);
+          });
+          this._port = port;
+          this.server = srv;
+          log('INFO', `McpBridgeServer listening on http://127.0.0.1:${port}`);
+          resolve(port);
+        },
+        (err) => {
+          log('ERROR', `HTTP server error: ${err instanceof Error ? err.message : String(err)}`);
+          reject(err);
+        },
+      );
     });
   }
 
@@ -263,6 +303,11 @@ export class McpBridgeServer {
 
     if (req.url?.startsWith('/browser/tool')) {
       await this.handleBrowserTool(req, res);
+      return;
+    }
+
+    if (req.url?.startsWith('/dingtalk/token')) {
+      await this.handleDingtalkToken(req, res);
       return;
     }
 
@@ -422,25 +467,37 @@ export class McpBridgeServer {
     }
   }
 
+  private async handleDingtalkToken(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    try {
+      // Consume the (empty) request body so the socket is not left dangling.
+      await this.readBody(req);
+
+      if (!this.onDingtalkTokenCallback) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'DingTalk token provider not registered' }));
+        return;
+      }
+
+      const token = await this.onDingtalkTokenCallback();
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(token));
+    } catch (error) {
+      // Not logged in / refresh token expired. 401 (not 503) so the gateway
+      // .mjs surfaces its 'please re-scan' error — the auth is definitively
+      // dead, not a transient service outage.
+      const errMsg = error instanceof Error ? error.message : String(error);
+      log('WARN', `DingTalk token request failed: ${errMsg}`);
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'DingTalk token unavailable', detail: errMsg }));
+    }
+  }
+
   private readBody(req: http.IncomingMessage): Promise<string> {
     return new Promise((resolve, reject) => {
       const chunks: Buffer[] = [];
       req.on('data', (chunk: Buffer) => chunks.push(chunk));
       req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
       req.on('error', reject);
-    });
-  }
-
-  private findFreePort(): Promise<number> {
-    return new Promise((resolve, reject) => {
-      const srv = net.createServer();
-      srv.once('error', reject);
-      srv.once('listening', () => {
-        const addr = srv.address();
-        const port = typeof addr === 'object' && addr ? addr.port : 0;
-        srv.close(() => resolve(port));
-      });
-      srv.listen(0, '127.0.0.1');
     });
   }
 }

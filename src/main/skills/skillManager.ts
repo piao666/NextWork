@@ -8,7 +8,7 @@ import path from 'path';
 
 import { ComputerUseSkillId } from '../../shared/computerUse/constants';
 import { isComputerUseKitInstalled } from '../computerUse/computerUseKit';
-import { cpRecursiveSync } from '../fsCompat';
+import { cpRecursiveAsync, cpRecursiveSync } from '../fsCompat';
 import { t } from '../i18n';
 import { getElectronNodeRuntimePath } from '../libs/coworkUtil';
 import { resolveNodeRuntimeForSpawn } from '../libs/nodeRuntime';
@@ -1598,7 +1598,7 @@ export class SkillManager {
     }
   }
 
-  syncBundledSkillsToUserData(): void {
+  async syncBundledSkillsToUserData(): Promise<void> {
     console.log('[skills] syncBundledSkillsToUserData: start', { packaged: app.isPackaged });
     const userRoot = this.ensureSkillsRoot();
     console.log('[skills] syncBundledSkillsToUserData: userRoot =', userRoot);
@@ -1630,11 +1630,11 @@ export class SkillManager {
 
       const bundledSkillDirs = listSkillDirs(bundledRoot);
       console.log('[skills] syncBundledSkillsToUserData: found', bundledSkillDirs.length, 'bundled skills');
-      bundledSkillDirs.forEach((dir) => {
+      for (const dir of bundledSkillDirs) {
         const id = path.basename(dir);
         if (bundledIds && !bundledIds.has(id)) {
           console.log(`[skills] syncBundledSkillsToUserData: skipping non-bundled "${id}"`);
-          return;
+          continue;
         }
         const targetDir = path.join(userRoot, id);
         const targetExists = fs.existsSync(targetDir);
@@ -1659,7 +1659,7 @@ export class SkillManager {
           }
         }
 
-        if (targetExists && !shouldRepair) return;
+        if (targetExists && !shouldRepair) continue;
         try {
           console.log(`[skills] syncBundledSkillsToUserData: copying "${id}" from ${dir} to ${targetDir}`);
 
@@ -1678,10 +1678,14 @@ export class SkillManager {
           // Version-based update: delete target dir first to remove stale files
           // (e.g. old .py scripts, __pycache__, leftover package-lock.json)
           if (needsCleanCopy) {
-            fs.rmSync(targetDir, { recursive: true, force: true });
+            await fs.promises.rm(targetDir, { recursive: true, force: true });
           }
 
-          cpRecursiveSync(dir, targetDir, {
+          // Async copy: each file copy yields to the libuv thread pool so the
+          // main-thread event loop keeps servicing IPC / UI input during the
+          // bulk sync. This is what stops the renderer from freezing (window
+          // drawn but clicks unresponsive for 30s+) at startup.
+          await cpRecursiveAsync(dir, targetDir, {
             dereference: true,
             force: shouldRepair,
           });
@@ -1701,14 +1705,14 @@ export class SkillManager {
         } catch (error) {
           console.warn(`[skills] Failed to sync bundled skill "${id}":`, error);
         }
-      });
+      }
 
       const bundledConfig = path.join(bundledRoot, SKILLS_CONFIG_FILE);
       const targetConfig = path.join(userRoot, SKILLS_CONFIG_FILE);
       if (fs.existsSync(bundledConfig)) {
         if (!fs.existsSync(targetConfig)) {
           console.log('[skills] syncBundledSkillsToUserData: copying skills.config.json');
-          cpRecursiveSync(bundledConfig, targetConfig);
+          await cpRecursiveAsync(bundledConfig, targetConfig);
         } else {
           this.mergeSkillsConfig(bundledConfig, targetConfig);
         }
@@ -1897,6 +1901,7 @@ export class SkillManager {
       '- IMPORTANT: If a description contains "Do NOT use" constraints, strictly respect them. If the user\'s request falls into a "Do NOT" category, treat that skill as non-matching — do NOT read its SKILL.md.',
       '- For the selected skill, treat <location> as the canonical SKILL.md path.',
       '- Resolve relative paths mentioned by that SKILL.md against its directory (dirname(<location>)), not the workspace root.',
+      '- Language rule: SKILL.md files and tool schemas may be written in English. Reading them NEVER changes your output language — every narration between tool calls and every reply stays in 简体中文 (Simplified Chinese), following the Language Discipline in the system prompt.',
       'Constraints: never read more than one skill up front; only read additional skills if the first one explicitly references them.',
       '',
       '<available_skills>',

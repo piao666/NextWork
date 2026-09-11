@@ -99,12 +99,6 @@ import {
   CoworkIpcChannel,
   CoworkOnboardingMessageKind,
 } from '../shared/cowork/constants';
-import { DirectCoworkChannel } from './libs/agentEngine/directCoworkChannel';
-import type { DirectChannelStatus } from './libs/agentEngine/directCoworkChannel';
-import {
-  runDirectTurn,
-  setDirectChunkBroadcast,
-} from './libs/agentEngine/directCoworkStream';
 import {
   buildCoworkImageAttachmentPreviews,
   buildCoworkLocalMediaAttachments,
@@ -232,9 +226,9 @@ import { registerAgentHandlers } from './ipcHandlers/agents';
 import { registerAsrIpcHandlers } from './ipcHandlers/asr';
 import { registerBrowserCredentialHandlers } from './ipcHandlers/browserCredentials/handlers';
 import { registerCoworkSubagentHandlers } from './ipcHandlers/coworkSubagent';
+import { ensureDshEngineReady, registerDshHandlers } from './ipcHandlers/dsh/handlers';
 import { registerKitHandlers } from './ipcHandlers/kits';
 import { registerMcpHandlers } from './ipcHandlers/mcp';
-import { ensureDshEngineReady, registerDshHandlers } from './ipcHandlers/dsh/handlers';
 import { registerNimQrLoginHandlers } from './ipcHandlers/nimQrLogin';
 import { registerPermissionIpcHandlers } from './ipcHandlers/permissions/handlers';
 import { registerPluginHandlers } from './ipcHandlers/plugins';
@@ -254,24 +248,25 @@ import { LibraryLocalStore } from './library/libraryLocalStore';
 import { AgentBrowserHost } from './libs/agentBrowserHost';
 import { showAgentBrowserHostMenu } from './libs/agentBrowserHostMenu';
 import {
-  coworkTrace,
   type CoworkAgentEngine,
   CoworkEngineRouter,
+  coworkTrace,
   OpenClawRuntimeAdapter,
   type PermissionResult,
 } from './libs/agentEngine';
+import type { DirectChannelStatus } from './libs/agentEngine/directCoworkChannel';
+import { DirectCoworkChannel } from './libs/agentEngine/directCoworkChannel';
+import {
+  runDirectTurn,
+  setDirectChunkBroadcast,
+} from './libs/agentEngine/directCoworkStream';
+import { recordGatewayConnectionEvent } from './libs/agentEngine/gatewayConnectionDiagnostics';
 import {
   appQuitConfirmationGate,
   AppQuitRequestVerdict,
   quitAppWithoutConfirmation,
   showAppQuitConfirmation,
 } from './libs/appQuitConfirmation';
-import { recordGatewayConnectionEvent } from './libs/agentEngine/gatewayConnectionDiagnostics';
-import {
-  isHardRestartInFlight,
-  recordStormSkipDecision,
-  withHardRestartGate,
-} from './libs/openclawConfigSyncGate';
 import { AppUpdateCoordinator, INSTALLATION_UUID_KEY } from './libs/appUpdateCoordinator';
 import { AuthCallbackRouter } from './libs/authCallbackRouter';
 import {
@@ -285,6 +280,11 @@ import {
 } from './libs/authSessionManager';
 import type { BrowserAnnotationAssetIdentity, SaveBrowserAnnotationAssetInput } from './libs/browserAnnotationAssetStore';
 import { BrowserAnnotationAssetStore } from './libs/browserAnnotationAssetStore';
+import {
+  clearBusinessApiCooldown,
+  isBusinessApiOnCooldown,
+  noteBusinessApiMeltdown,
+} from './libs/businessApiMeltdown';
 import {
   clearServerModelMetadata,
   evaluateServerModelRunGate,
@@ -329,11 +329,6 @@ import {
   probeCoworkModelReadiness,
 } from './libs/coworkUtil';
 import {
-  createAccountScopedFetch,
-  isMediaAccountScopeSnapshotCurrent,
-  type MediaAccountScope,
-} from './mediaAccountIsolation';
-import {
   assertDataMigrationSqliteSnapshotMatchesLiveSync,
   buildDataMigrationBackupFileName,
   consumeLastRestoreResultSync,
@@ -354,11 +349,6 @@ import {
   getSkillStoreUrl,
   refreshEndpointsTestMode,
 } from './libs/endpoints';
-import {
-  clearBusinessApiCooldown,
-  isBusinessApiOnCooldown,
-  noteBusinessApiMeltdown,
-} from './libs/businessApiMeltdown';
 import {
   mergeEnterpriseOpenclawConfig,
   resolveEnterpriseConfigPath,
@@ -403,7 +393,6 @@ import { getKeyfromAttribution, initializeKeyfromAttribution } from './libs/keyf
 import { LibraryThumbnailRenderer } from './libs/libraryThumbnailRenderer';
 import { LibraryThumbnailService } from './libs/libraryThumbnailService';
 import { isLikelyBlankThumbnailBitmap } from './libs/libraryThumbnailValidation';
-import { isBlankPngBuffer } from './libs/thumbnailBlankDetect';
 import {
   resolveLobsterBrowserMcpCommand,
   resolveLobsterBrowserMcpStdioLaunch,
@@ -440,6 +429,11 @@ import {
   removeImpactDecisionReasons,
 } from './libs/openclawConfigImpact';
 import { buildProviderSelection, OpenClawConfigSync } from './libs/openclawConfigSync';
+import {
+  isHardRestartInFlight,
+  recordStormSkipDecision,
+  withHardRestartGate,
+} from './libs/openclawConfigSyncGate';
 import { OpenClawEngineManager, type OpenClawEngineStatus } from './libs/openclawEngineManager';
 import {
   backupOpenClawConfig,
@@ -499,6 +493,7 @@ import {
 } from './libs/shareDeployment/shareDeploymentOperationCoordinator';
 import { SqliteBackupTrigger } from './libs/sqliteBackup/constants';
 import { SqliteBackupManager } from './libs/sqliteBackup/sqliteBackupManager';
+import { getOrCreateStableLoopbackSecret } from './libs/stableLoopbackSecret';
 import {
   buildServerModelCapabilityHeaders,
   runStartupCacheWarmup,
@@ -509,10 +504,16 @@ import {
   restoreOriginalProxyEnv,
   setSystemProxyEnabled,
 } from './libs/systemProxy';
+import { isBlankPngBuffer } from './libs/thumbnailBlankDetect';
 import { migrateLegacyUserDataToCurrentApp } from './libs/userDataMigration';
 import { getLogFilePath, getRecentMainLogEntries, initLogger } from './logger';
-import { type AskUserResponse, McpRuntime } from './mcp/mcpRuntime';
 import { clearDingtalkToken } from './mcp/dingtalkTokenStore';
+import { type AskUserResponse, McpRuntime } from './mcp/mcpRuntime';
+import {
+  createAccountScopedFetch,
+  isMediaAccountScopeSnapshotCurrent,
+  type MediaAccountScope,
+} from './mediaAccountIsolation';
 import {
   getMediaGenerationToolKind,
   isImageMediaGenerationTool,
@@ -4066,6 +4067,13 @@ const getMcpRuntime = (): McpRuntime => {
     mcpRuntime = new McpRuntime({
       getStore,
       syncOpenClawConfig,
+      // Persisted bridge secret: it reaches the engine as
+      // LOBSTER_MCP_BRIDGE_SECRET and is substituted into the resolved
+      // config's plugin secrets — a random-per-boot value flips the engine's
+      // migration checkpoint hash every restart.
+      bridgeSecret: getOrCreateStableLoopbackSecret(
+        path.join(getOpenClawEngineManager().getStateDir(), 'mcp-bridge-secret'),
+      ),
       onAskUserRequested: (sessionId, request) => {
         getDesktopNotificationManager().handlePermissionRequest(sessionId, request);
       },
@@ -16021,7 +16029,14 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     profiler.measure('applyProxyPreference');
 
     profiler.mark('coworkOpenAICompatProxy');
-    await startCoworkOpenAICompatProxy().catch(error => {
+    // Persisted auth token: it reaches the engine as LOBSTER_PROXY_TOKEN and
+    // is substituted into the resolved config's apiKey — a random-per-boot
+    // value flips the engine's migration checkpoint hash every restart.
+    await startCoworkOpenAICompatProxy({
+      authToken: getOrCreateStableLoopbackSecret(
+        path.join(getOpenClawEngineManager().getStateDir(), 'cowork-proxy-token'),
+      ),
+    }).catch(error => {
       console.error('Failed to start OpenAI compatibility proxy:', error);
     });
     profiler.measure('coworkOpenAICompatProxy');

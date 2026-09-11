@@ -2,9 +2,9 @@ import { app } from 'electron';
 import fs from 'fs';
 import path from 'path';
 
+import { resolvePackageRoot } from '../computerUse/computerUseMcpServer';
 import type { ResolvedMcpServer } from '../libs/openclawConfigSync';
 import { findSystemNodePath } from '../libs/resolveStdioCommand';
-import { resolvePackageRoot } from '../computerUse/computerUseMcpServer';
 import { isRefreshTokenValid, loadDingtalkToken } from './dingtalkTokenStore';
 
 /**
@@ -21,9 +21,10 @@ import { isRefreshTokenValid, loadDingtalkToken } from './dingtalkTokenStore';
  *     gateway never sends a stale 2h-expired Bearer to mcp-gw.
  *
  * Tool surface = generic RPC bridge (perf-safe): ONE `dingtalk_call(server,
- * tool, args)` tool (+ `dingtalk_list_servers` discovery). This keeps the
- * injected tool-schema footprint at +1/+2 tools instead of +50~130 (which
- * would bloat the engine context per the architecture doc's P0 root cause).
+ * tool, args)` tool (+ `dingtalk_list_servers` discovery + on-demand
+ * `dingtalk_get_tool_schema`). This keeps the injected tool-schema footprint at
+ * +3 tools instead of +50~130 (which would bloat the engine context per the
+ * architecture doc's P0 root cause).
  *
  * The 28 mcp-gw hex server ids are baked (extracted from dws.exe) so
  * `dingtalk_list_servers` can enumerate them; product→hex + tool names are
@@ -132,8 +133,9 @@ export function resolveDingtalkMcpGatewayServer(
 /**
  * The stdio MCP server script. A self-contained ES module that:
  *   - locates @modelcontextprotocol/sdk + zod via env-supplied roots (no cwd dep),
- *   - exposes `dingtalk_call` (forward a tools/call to mcp-gw /server/<id>) and
+ *   - exposes `dingtalk_call` (forward a tools/call to mcp-gw /server/<id>),
  *     `dingtalk_list_servers` (enumerate the 28 baked server ids via tools/list),
+ *     and `dingtalk_get_tool_schema` (on-demand inputSchema for ONE tool),
  *   - fetches a FRESH access token from the main-process callback on every call
  *     (refresh-aware; surfaces a re-scan prompt when the refresh token is dead),
  *   - speaks bare JSON-RPC over HTTP first, falling back to a proper MCP
@@ -217,8 +219,34 @@ function authHeaders(token) {
   };
 }
 
+// Every outbound fetch against mcp-gw (or the local token callback) MUST be
+// timeout-bounded. mcp-gw can legitimately hold a tools/call response or frame
+// it as a long-lived SSE stream; without an abort the stdio tool call never
+// settles, and the engine sees a hung tool → agent keeps retrying on a call
+// that can never return ("repeated tries, no result" report). 30s is generous
+// for a single tool call yet short enough that a dead server degrades to an
+// explicit error instead of an infinite hang.
+const FETCH_TIMEOUT_MS = 30_000;
+
+function fetchWithTimeout(url, options) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error('DingTalk request timed out after ' + FETCH_TIMEOUT_MS + 'ms')), FETCH_TIMEOUT_MS);
+  const nested = options && options.signal;
+  if (nested) {
+    if (nested.aborted) { controller.abort(nested.reason); }
+    else { nested.addEventListener('abort', () => controller.abort(nested.reason), { once: true }); }
+  }
+  return fetch(url, Object.assign(Object.assign({}, options), { signal: controller.signal })).finally(() => clearTimeout(timer));
+}
+
+// Identity of the token owner (non-secret), refreshed whenever the token is
+// fetched. Lets list_servers/dingtalk_call label the ACCOUNT the bridge acts
+// as — a user/org mismatch then shows up as "sent as 曹旭阳" instead of an
+// opaque "会话已断开" that gets misread as a connectivity/maintenance issue.
+let currentIdentity = null;
+
 async function fetchFreshToken() {
-  const r = await fetch(tokenCallbackUrl, {
+  const r = await fetchWithTimeout(tokenCallbackUrl, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-mcp-bridge-secret': bridgeSecret },
     body: '{}',
@@ -230,6 +258,11 @@ async function fetchFreshToken() {
   if (!j.accessToken) {
     throw new Error('DingTalk token empty — 请重新扫码连接钉钉。');
   }
+  currentIdentity = {
+    userName: j.userName || null,
+    corpName: j.corpName || null,
+    corpId: j.corpId || null,
+  };
   return j.accessToken;
 }
 
@@ -260,7 +293,7 @@ function isInitRequired(msg, status) {
 }
 
 async function barePost(server, token, method, params) {
-  const res = await fetch(MCP_GW_BASE + '/' + server, {
+  const res = await fetchWithTimeout(MCP_GW_BASE + '/' + server, {
     method: 'POST',
     headers: authHeaders(token),
     body: JSON.stringify({ jsonrpc: '2.0', id: ++rpcId, method, params }),
@@ -271,7 +304,7 @@ async function barePost(server, token, method, params) {
 async function handshakeCall(server, token, method, params, reinit) {
   let session = sessionCache.get(server);
   if (!session || reinit) {
-    const initRes = await fetch(MCP_GW_BASE + '/' + server, {
+    const initRes = await fetchWithTimeout(MCP_GW_BASE + '/' + server, {
       method: 'POST',
       headers: authHeaders(token),
       body: JSON.stringify({ jsonrpc: '2.0', id: ++rpcId, method: 'initialize', params: {
@@ -283,7 +316,7 @@ async function handshakeCall(server, token, method, params, reinit) {
       sessionCache.set(server, session);
       // initialized notification (fire-and-forget; ignore response).
       try {
-        await fetch(MCP_GW_BASE + '/' + server, {
+        await fetchWithTimeout(MCP_GW_BASE + '/' + server, {
           method: 'POST',
           headers: { ...authHeaders(token), 'mcp-session-id': session },
           body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
@@ -293,7 +326,7 @@ async function handshakeCall(server, token, method, params, reinit) {
   }
   const headers = { ...authHeaders(token) };
   if (session) headers['mcp-session-id'] = session;
-  const res = await fetch(MCP_GW_BASE + '/' + server, {
+  const res = await fetchWithTimeout(MCP_GW_BASE + '/' + server, {
     method: 'POST',
     headers,
     body: JSON.stringify({ jsonrpc: '2.0', id: ++rpcId, method, params }),
@@ -372,18 +405,44 @@ function summarizeContent(result) {
 
 const server = new McpServer({ name: 'dingtalk-mcp-gateway', version: '1.0.0' });
 
+// 高价值工具名：暴露这些工具的 server 排到列表最前，防止返回被上下文截断时
+// 恰恰看不到日常最常用的发消息/找人/待办能力（todo/contact 在 28 个 server 里排尾）。
+const PRIORITY_TOOLS = [
+  'send_direct_message_as_user', 'send_message_as_user', 'send_personal_message',
+  'search_groups_by_keyword', 'search_messages_by_keyword',
+  'search_user_by_key_word', 'search_contact_by_key_word', 'search_user_by_mobile',
+  'get_user_todos_in_current_org', 'create_personal_todo', 'get_my_todo_list',
+];
+
 server.registerTool('dingtalk_list_servers', {
-  description: 'Enumerate all DingTalk mcp-gw MCP servers and their tools. Returns [{server, tools:[{name,description}]}]. Call this FIRST to discover which server exposes the tool you need (e.g. the server listing get_user_todos_in_current_org is the todo product). Cached for the process lifetime after the first call.',
+  description: 'Enumerate all DingTalk mcp-gw MCP servers and their tools. Returns [{server, tools:[{name,description}]}] — compact (name+description only, NO inputSchema) so the full 28-server catalog fits in context. Servers exposing common chat/contact/todo tools are listed FIRST. Call this FIRST to find which server exposes the tool you need. Then call dingtalk_get_tool_schema(server, tool) to get the inputSchema for the specific tool BEFORE constructing args. Cached for the process lifetime after the first call.',
   inputSchema: {},
 }, async () => {
   // Probe all servers IN PARALLEL (28 concurrent HTTPS calls ≈ 1–3s) rather
   // than sequentially — the first discovery is the only time this cost is paid,
   // and the result is implicit in modeCache/sessionCache for subsequent calls.
+  // Every call is timeout-bounded (fetchWithTimeout), so a dead/hung server
+  // degrades to an error entry after ≤30s instead of hanging the whole list.
+  //
+  // Returns name+description ONLY — not inputSchema. Earlier we passed inputSchema
+  // through here too, but 28 servers × full schemas bloated the result to thousands
+  // of lines, which overflowed the agent's context so it only saw the first few
+  // servers and wrongly concluded capabilities (e.g. "no send-message tool") were
+  // absent. inputSchema is now fetched on demand via dingtalk_get_tool_schema.
+  // Descriptions are sliced to 60 chars: even compact, ~700 tools × long Chinese
+  // descriptions can still exceed the tool-result size cap, so every char counts.
+  // Servers exposing PRIORITY_TOOLS are reordered to the front (stable sort) so a
+  // truncated result still shows the daily-use tools first.
   const results = await Promise.all(SERVER_IDS.map(async (id) => {
     try {
       const r = await mcpRpc(id, 'tools/list', {});
       const tools = r.msg && r.msg.result && Array.isArray(r.msg.result.tools)
-        ? r.msg.result.tools.map(function (t) { return { name: t.name, description: (t.description || '').slice(0, 120) }; })
+        ? r.msg.result.tools.map(function (t) {
+            return {
+              name: t.name,
+              description: (t.description || '').slice(0, 60),
+            };
+          })
         : [];
       return { server: id, mode: modeCache.get(id) || null, tools };
     } catch (e) {
@@ -391,11 +450,49 @@ server.registerTool('dingtalk_list_servers', {
       return { server: id, error: annotateOrgNotAuthorized(err) };
     }
   }));
-  return textResult(JSON.stringify(results, null, 2));
+  const ok = (s) => Array.isArray(s && s.tools);
+  const priority = results
+    .filter(ok)
+    .filter(function (s) { return s.tools.some(function (t) { return PRIORITY_TOOLS.indexOf(t.name) !== -1; }); });
+  const rest = results.filter(function (s) { return priority.indexOf(s) === -1; });
+  const who = currentIdentity && (currentIdentity.userName || currentIdentity.corpName)
+    ? '当前钉钉账号：' + [currentIdentity.userName, currentIdentity.corpName].filter(Boolean).join('（') + (currentIdentity.corpName ? '）' : '') + '。'
+    : '（未取到账号身份）';
+  // Lead with the operating identity: every send/message tool executes AS this
+  // account, so the agent (and the user reading the receipt) must know who it is
+  // BEFORE acting. Receipts must quote this label verbatim.
+  return textResult(who + '\n\n' + JSON.stringify(priority.concat(rest), null, 2));
+});
+
+server.registerTool('dingtalk_get_tool_schema', {
+  description: 'Get the inputSchema (exact param names, types, required fields) for ONE DingTalk MCP tool, fetched on demand so the catalog stays compact. After dingtalk_list_servers, call this with the chosen server id + tool name BEFORE constructing args — never guess parameter names. Returns {name, description, inputSchema}.',
+  inputSchema: {
+    server: z.string().min(1).describe('mcp-gw server id (hex or named) — from dingtalk_list_servers'),
+    tool: z.string().min(1).describe('MCP tool name (snake_case), e.g. send_direct_message_as_user / create_personal_todo'),
+  },
+}, async ({ server: srv, tool }) => {
+  if (!srv || !tool) {
+    return textResult('server and tool are required', true);
+  }
+  try {
+    const r = await mcpRpc(srv, 'tools/list', {});
+    const msg = r.msg;
+    if (msg && msg.error) {
+      return textResult(annotateOrgNotAuthorized('mcp-gw error: ' + JSON.stringify(msg.error)), true);
+    }
+    const tools = msg && msg.result && Array.isArray(msg.result.tools) ? msg.result.tools : [];
+    const found = tools.find(function (t) { return t.name === tool; });
+    if (!found) {
+      return textResult('tool "' + tool + '" not found on server ' + srv + '. Available: ' + tools.map(function (t) { return t.name; }).join(', '), true);
+    }
+    return textResult(JSON.stringify({ name: found.name, description: found.description || '', inputSchema: found.inputSchema || null }, null, 2));
+  } catch (e) {
+    return textResult(annotateOrgNotAuthorized('dingtalk_get_tool_schema failed: ' + (e instanceof Error ? e.message : String(e))), true);
+  }
 });
 
 server.registerTool('dingtalk_call', {
-  description: 'Call a DingTalk mcp-gw MCP tool by server id + tool name. Use dingtalk_list_servers first to find the server id that exposes the tool you need, then call this with that server id + tool name + args. Examples: list todos -> dingtalk_call("todo-server-id","get_user_todos_in_current_org",{}). For ANY write/create/send/update/delete tool, first show the user the exact server+tool+args you will call and get confirmation, then call it.',
+  description: 'Call a DingTalk mcp-gw MCP tool by server id + tool name. Use dingtalk_list_servers first to find the server id, then dingtalk_get_tool_schema to get the inputSchema, construct args strictly per schema, then call this. Examples: list todos -> dingtalk_call("todo-server-id","get_user_todos_in_current_org",{}). For ANY write/create/send/update/delete tool, first show the user the exact server+tool+args you will call and get confirmation, then call it.',
   inputSchema: {
     server: z.string().min(1).describe('mcp-gw server id (hex or named) — get it from dingtalk_list_servers'),
     tool: z.string().min(1).describe('MCP tool name (snake_case), e.g. get_user_todos_in_current_org / create_personal_todo'),
@@ -412,7 +509,32 @@ server.registerTool('dingtalk_call', {
       return textResult(annotateOrgNotAuthorized('mcp-gw error: ' + JSON.stringify(msg.error)), true);
     }
     if (msg && msg.result) {
-      return textResult(annotateOrgNotAuthorized(summarizeContent(msg.result)), false);
+      const raw = msg.result;
+      // mcp-gw wraps business failures as HTTP-200 results {"success":false,
+      // "errorMsg":"..."} (sometimes with a non-zero errcode), NOT as JSON-RPC
+      // errors. Treat those as real errors so the agent never reports success;
+      // if the text smells like an expired/invalid login session, point the
+      // account mismatch at the actual remedy (re-scan the correct bullet).
+      if (raw.success === false
+        || (raw.errcode !== undefined && raw.errcode !== 0)
+        || (raw.errorMsg && !/^(o?k|success)$/i.test(String(raw.errorMsg).trim()))) {
+        const errText = raw.errorMsg || JSON.stringify(raw);
+        const remedy = /会话|session|登录|登录态|过期|失效|token/i.test(String(errText))
+          ? '（发送者可能是已过期的旧账号——回 NextWork「MCP 市场」断开钉钉并用本人生成二维码重新扫码后重试）'
+          : '';
+        return textResult('钉钉返回失败：' + errText + remedy, true);
+      }
+      let body = annotateOrgNotAuthorized(summarizeContent(raw));
+      // Label outbound-message tools with the ACCOUNT that did the sending —
+      // a token pointing at the wrong org/user then reads as "sent as 曹旭阳"
+      // instead of a puzzling session error.
+      if (/^(send_|notify|alert_|create_group|update_group_name|add_robot_to_group|forward_|share_)/i.test(tool || '')) {
+        const who = currentIdentity && (currentIdentity.userName || currentIdentity.corpName)
+          ? '发送者：' + [currentIdentity.userName, currentIdentity.corpName].filter(Boolean).join('（') + (currentIdentity.corpName ? '）' : '')
+          : '发送者：未知';
+        body = who + '\n' + body;
+      }
+      return textResult(body, false);
     }
     return textResult(annotateOrgNotAuthorized('Unexpected mcp-gw response (HTTP ' + r.status + '): ' + JSON.stringify(msg).slice(0, 800)), true);
   } catch (e) {

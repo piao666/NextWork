@@ -108,3 +108,88 @@ describe('McpBridgeServer browser bridge', () => {
     }
   });
 });
+
+describe('McpBridgeServer dingtalk token callback', () => {
+  testIfLoopback('authenticates and returns a fresh access token', async () => {
+    const secret = 'dingtalk-test-secret';
+    const server = new McpBridgeServer(secret);
+
+    try {
+      await server.start();
+      const url = server.dingtalkTokenCallbackUrl;
+      expect(url).toBe(`http://127.0.0.1:${server.port}/dingtalk/token`);
+
+      // Missing/wrong bridge secret → 401 (same auth wall as other routes).
+      const unauthorized = await fetch(url!, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+      });
+      expect(unauthorized.status).toBe(401);
+
+      server.onDingtalkToken(async () => ({
+        accessToken: 'fresh-access-token',
+        expiresAt: 1_234_567_890,
+        userName: '张三',
+        corpName: '测试企业',
+        corpId: 'ding123',
+      }));
+
+      const response = await fetch(url!, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-mcp-bridge-secret': secret,
+        },
+        body: '{}',
+      });
+      expect(response.ok).toBe(true);
+      // The gateway .mjs reads the identity fields to label send receipts —
+      // assert the full payload round-trips, not just the token.
+      await expect(response.json()).resolves.toEqual({
+        accessToken: 'fresh-access-token',
+        expiresAt: 1_234_567_890,
+        userName: '张三',
+        corpName: '测试企业',
+        corpId: 'ding123',
+      });
+    } finally {
+      await server.stop();
+    }
+  });
+
+  testIfLoopback('returns 401 when the provider is missing or throws (re-scan required)', async () => {
+    const secret = 'dingtalk-test-secret-2';
+    const server = new McpBridgeServer(secret);
+
+    try {
+      await server.start();
+      const url = server.dingtalkTokenCallbackUrl!;
+
+      // No provider registered yet → 401 (auth is dead, not a service outage).
+      const unregistered = await fetch(url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-mcp-bridge-secret': secret },
+        body: '{}',
+      });
+      expect(unregistered.status).toBe(401);
+
+      // Provider throwing (refresh token expired) → 401 with detail; the
+      // gateway .mjs maps 401 to its 'please re-scan' error message.
+      server.onDingtalkToken(async () => {
+        throw new Error('DingTalk: refresh token expired, re-login required.');
+      });
+      const failed = await fetch(url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-mcp-bridge-secret': secret },
+        body: '{}',
+      });
+      expect(failed.status).toBe(401);
+      const body = await failed.json();
+      expect(body.error).toBe('DingTalk token unavailable');
+      expect(body.detail).toContain('refresh token expired');
+    } finally {
+      await server.stop();
+    }
+  });
+});

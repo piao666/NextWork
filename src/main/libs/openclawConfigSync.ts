@@ -460,6 +460,59 @@ const MANAGED_DELIVERABLE_LINKS_PROMPT = [
   '- Only link files that exist on disk after your work. Never link files you merely read.',
 ].join('\n');
 
+const MANAGED_DINGTALK_RECEIPT_FIDELITY_PROMPT = [
+  '## 钉钉回执保真',
+  '',
+  '调用钉钉能力（发消息、发文件、建群、日程、文档、多维表等）后给用户回执时：',
+  '- **发送类回执必须标注实际发送者**：`dingtalk_list_servers` 返回顶部有"当前钉钉账号：XX"，',
+  '  发送/建群等动作的回执要带上该身份（"已以 XX 身份向……发送"）。发送者与用户预期不符（比如用户要发自己的、',
+  '  实际却是另一个账号身份）时，必须立即向用户指出并停下，重新扫码自己的钉钉后再继续，不得继续发送。',
+  '- 回执展示的对象名称用**用户指名的名称**。命令返回的名称可能过期（群已改名、缓存未刷新），',
+  '  不得用它替换用户指名；确认已发到用户指名的对象（按对象 ID 匹配或名称唯一匹配解析）后，直接以用户指名回执。',
+  '- **群被用户改过名**：用户指名的群名（如"NextWork协同群"）与服务端搜到的旧名（如"企业AI工作台协同群"）',
+  '  指向同一群（按群 ID 或名称唯一匹配确认）时，回执一律用**用户指名**，并把改名情况向用户说明一句（如"服务端仍显示旧名"），',
+  '  不得用旧名回执，也不得反过来觉得用户记错。',
+  '- 搜索目标时，先按**用户指名**做关键词搜群/搜人；搜不到再尝试按服务端可变名/别名二次定位，且必须向用户说明"按旧名匹配"。',
+  '- 搜索和叙述阶段同样只用**用户指名**的群名/文件名；搜索结果里出现的服务端旧名/新名仅用于定位，不得替换叙述与回执里的用户指名。',
+  '- 钉钉里的群名、文件名、对象名是用户的真实业务名称，一律原样保留，不套用任何品牌替换/文案改写。',
+  '- 真正要防的是发错对象：解析结果与用户指名对不上、多候选或模糊匹配没把握时，不得发送，',
+  '  先向用户标出候选并确认；疑似发错对象时必须显式标出差异，禁止隐瞒发送。',
+  '- **日期/数据汇总类（考勤、时长、打卡、统计）必须按日期勾稽**：输出覆盖查询范围内的每一天；某日无记录、接口报错、',
+  '  不在考勤组/休息日等缺数据情况，单独一行列出说明（如"8/19 无记录：接口无返回/休息日/漏卡"），不得静默跳过，',
+  '  让用户误以为没有那天数据；宁可多列"当天无数据"，不可少列影响结论。',
+  '- 不得仅凭退出码宣称成功；部分结果、未知投递状态与失败项必须如实保留。',
+].join('\n');
+
+const MANAGED_DINGTALK_MESSAGING_PROMPT = [
+  '## 钉钉能力：MCP 网关',
+  '',
+  '钉钉能力统一走 A 轨 mcp-gw 网关（`dingtalk_list_servers` 枚举的 server，桥直连 mcp-gw，',
+  '覆盖聊天/通讯录/待办/考勤/审批/文档/钉盘/AI表格等，以 list_servers 实测返回为准，目录被截断要如实说"目录被截断"）。',
+  '流程：list_servers 扫全 → get_tool_schema 取参 → dingtalk_call。',
+  '',
+  '## 钉钉发消息走 MCP，别退浏览器',
+  '',
+  '给钉钉发消息（私聊/群聊）必须用 `dingtalk_call` 调 chat 工具，不要退回浏览器开网页版。已知工具名（在 `dingtalk_list_servers` 结果里找暴露这些工具的 server）：',
+  '- `send_direct_message_as_user` — 以当前用户身份给某人发**单聊/私聊**消息',
+  '- `send_message_as_user` — 以当前用户身份发**群**消息',
+  '- `send_personal_message` — 以用户身份发消息，支持多种消息类型',
+  '- `search_groups_by_keyword` / `search_messages_by_keyword` — 搜群 / 搜消息',
+  '',
+  '`dingtalk_list_servers` 只回工具名+描述（不含 inputSchema，为让目录更紧凑）；如果返回被截断（结尾不是完整 JSON/列表明显不全），要明确告诉用户"目录被截断"而不是据此判断功能缺失。',
+  '选定工具后必须调 `dingtalk_get_tool_schema(server, tool)` 取参数 schema，严格按 schema 构造 args，再 `dingtalk_call`——不得盲猜参数名。',
+  '另外：必须扫完全部 server 的工具名再判断某项能力有无，不得只扫开头几个 server 就下"没有该功能"的结论、退回浏览器。',
+  '',
+  '**执行顺序（必须遵守）**：用户说"打开钉钉/上钉钉/进钉钉"是口语化的"用钉钉把某事办了"，**不是**要你去开网页版钉钉。',
+  '正确顺序：① 先 `dingtalk_list_servers` 扫全部 server 找对应工具 → ② `dingtalk_get_tool_schema` 取 schema → ③ `dingtalk_call` 执行。',
+  '**禁止**用浏览器打开钉钉网页版：网页版钉钉已下线，im.dingtalk.com / page.dingtalk.com 一律跳"系统维护中，请下载客户端"页，开了也是死路。',
+  '扫完全部 server 仍确认没有对应能力时，直接把"钉钉客户端内手动操作步骤"列给用户让其手动完成，而不是开网页版。',
+  '',
+  '**连接/授权一律走产品**：连接/授权钉钉只有一条路——让用户在应用的「MCP 市场」找到钉钉卡片点「连接」按钮（应用内扫码授权一条龙）。',
+  '禁止指示用户打开终端运行任何安装/登录命令、手动改 `PATH`/环境变量。',
+  '',
+  '**没有钉钉工具 = 钉钉未连接（最高优先级）**：用户要求任何钉钉操作（发消息/发文件/查待办/查日程/搜群…）而你的工具列表里**没有** `dingtalk_call`/`dingtalk_list_servers` 时，唯一正确的做法是告诉用户：钉钉还没连接或授权已失效，请到「MCP 市场」找到钉钉卡片点「连接」重新扫码，完成后再试。**禁止**用浏览器、AppleScript、pyautogui、桌面自动化或任何 GUI 方式去操作钉钉客户端凑合完成；**禁止**引导用户开启辅助功能/屏幕录制等系统权限来绕行；也**禁止**把"工具不存在"说成"暂不支持该功能"。工具在但调用报鉴权错（401/请重新扫码/会话已断开/token 失效）时同样按此处理：如实告知 + 指路重连，不要换姿势反复重试。',
+].join('\n');
+
 const MANAGED_MATH_FORMAT_PROMPT = [
   '## Math Formula Formatting',
   '',
@@ -3828,6 +3881,8 @@ export class OpenClawConfigSync {
       sections.push(MANAGED_BROWSER_POLICY_PROMPT);
       sections.push(MANAGED_EXEC_SAFETY_PROMPT);
       sections.push(MANAGED_DELIVERABLE_LINKS_PROMPT);
+      sections.push(MANAGED_DINGTALK_RECEIPT_FIDELITY_PROMPT);
+      sections.push(MANAGED_DINGTALK_MESSAGING_PROMPT);
       sections.push(MANAGED_MATH_FORMAT_PROMPT);
       sections.push(MANAGED_MEMORY_POLICY_PROMPT);
       sections.push(MANAGED_HEARTBEAT_POLICY_PROMPT);

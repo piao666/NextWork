@@ -167,6 +167,13 @@ echo "[openclaw-runtime] Skipping release:check (not needed for embedded builds)
 
 echo "[openclaw-runtime] Preparing OpenClaw package metadata"
 node --import ./scripts/tsx.mjs scripts/write-package-dist-inventory.ts
+# Windows Git Bash lacks the symlink privilege the smoke's installed-layout
+# re-spawn needs (EPERM symlink). Bypass it: run the smoke directly against the
+# source package root, which still validates every built bundled channel entry.
+# The installed-layout variant is still exercised on macOS/Linux builders.
+if [[ "$TARGET_PLATFORM" == "win" ]]; then
+  export OPENCLAW_BUNDLED_CHANNEL_SMOKE_INSTALLED_LAYOUT=1
+fi
 node --import ./scripts/tsx.mjs scripts/test-built-bundled-channel-entry-smoke.mts
 node scripts/package-changelog.mjs prepare
 OPENCLAW_CHANGELOG_PREPARED=1

@@ -15,6 +15,11 @@ import {
   type OpenAIStreamChunk,
   openAIToAnthropic,
 } from './coworkFormatTransform';
+import {
+  listenWithLoopbackPortCandidates,
+  LOOPBACK_FIXED_PORT_BASES,
+  loopbackPortCandidates,
+} from './loopbackFixedPort';
 
 export type OpenAICompatUpstreamConfig = {
   baseURL: string;
@@ -3013,12 +3018,18 @@ export const __openAICompatProxyTestUtils = {
   shouldRefreshProxyToken,
 };
 
-export async function startCoworkOpenAICompatProxy(): Promise<void> {
+export async function startCoworkOpenAICompatProxy(
+  options: { authToken?: string } = {},
+): Promise<void> {
   if (proxyServer) {
     return;
   }
 
-  proxyAuthToken = crypto.randomBytes(24).toString('hex');
+  // The token becomes LOBSTER_PROXY_TOKEN, which the engine substitutes into
+  // the resolved config (apiKey). Random per boot used to flip the engine's
+  // migration checkpoint hash every restart; a caller-supplied persisted
+  // token keeps it stable. Falls back to random when no caller persists.
+  proxyAuthToken = options.authToken ?? crypto.randomBytes(24).toString('hex');
 
   await new Promise<void>((resolve, reject) => {
     const server = http.createServer((req, res) => {
@@ -3033,23 +3044,31 @@ export async function startCoworkOpenAICompatProxy(): Promise<void> {
       });
     });
 
-    server.on('error', (error) => {
-      lastProxyError = error.message;
-      reject(error);
-    });
-
-    server.listen(0, PROXY_BIND_HOST, () => {
-      const addr = server.address();
-      if (!addr || typeof addr === 'string') {
-        reject(new Error('Failed to bind OpenAI compatibility proxy port'));
-        return;
-      }
-      console.log(`[CoworkProxy] Proxy server started on port ${addr.port}`);
-      proxyServer = server;
-      proxyPort = addr.port;
-      lastProxyError = null;
-      resolve();
-    });
+    // Fixed candidate ports keep the proxy base URL stable across restarts so
+    // provider baseUrls written into the engine config no longer change every
+    // boot (which re-triggered the engine's full startup preflight). Busy
+    // candidates fall through to an OS-assigned port — same as the old
+    // listen(0).
+    listenWithLoopbackPortCandidates(
+      server,
+      PROXY_BIND_HOST,
+      loopbackPortCandidates(LOOPBACK_FIXED_PORT_BASES.coworkOpenAICompatProxy),
+    ).then(
+      (port) => {
+        server.on('error', (error) => {
+          lastProxyError = error.message;
+        });
+        console.log(`[CoworkProxy] Proxy server started on port ${port}`);
+        proxyServer = server;
+        proxyPort = port;
+        lastProxyError = null;
+        resolve();
+      },
+      (error) => {
+        lastProxyError = error instanceof Error ? error.message : String(error);
+        reject(error);
+      },
+    );
   });
 }
 

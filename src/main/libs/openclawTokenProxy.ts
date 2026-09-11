@@ -13,6 +13,11 @@ import {
   LOBSTERAI_CLIENT_CAPABILITIES_HEADER,
   LOBSTERAI_CLIENT_VERSION_HEADER,
 } from '../../shared/providers/modelRuntimeProfiles';
+import {
+  listenWithLoopbackPortCandidates,
+  LOOPBACK_FIXED_PORT_BASES,
+  loopbackPortCandidates,
+} from './loopbackFixedPort';
 
 const PROXY_BIND_HOST = '127.0.0.1';
 const RECENT_QUOTA_ERROR_TTL_MS = 30_000;
@@ -80,24 +85,6 @@ export function startOpenClawTokenProxy(config: OpenClawTokenProxyConfig): Promi
 
     const server = http.createServer(handleRequest);
 
-    server.listen(0, PROXY_BIND_HOST, () => {
-      const addr = server.address();
-      if (addr && typeof addr === 'object') {
-        proxyPort = addr.port;
-        proxyServer = server;
-        console.log(`[OpenClawTokenProxy] started on ${PROXY_BIND_HOST}:${proxyPort}`);
-        resolve({ port: proxyPort });
-      } else {
-        server.close();
-        reject(new Error('Failed to bind token proxy'));
-      }
-    });
-
-    server.on('error', (err) => {
-      console.error('[OpenClawTokenProxy] server error:', err);
-      reject(err);
-    });
-
     server.on('close', () => {
       if (proxyServer === server) {
         proxyServer = null;
@@ -112,6 +99,30 @@ export function startOpenClawTokenProxy(config: OpenClawTokenProxyConfig): Promi
         queueMicrotask(() => proxyConfig?.onUnexpectedClose?.());
       }
     });
+
+    // Fixed candidate ports keep the proxy port (and therefore the engine
+    // config's lobsterai-server baseUrl) stable across restarts; random ports
+    // made every boot look like a config change and re-triggered the engine's
+    // full startup preflight. Busy candidates fall through to an OS-assigned
+    // port — same behavior as the old listen(0).
+    listenWithLoopbackPortCandidates(
+      server,
+      PROXY_BIND_HOST,
+      loopbackPortCandidates(LOOPBACK_FIXED_PORT_BASES.openClawTokenProxy),
+    ).then(
+      (port) => {
+        server.on('error', (err) => {
+          console.error('[OpenClawTokenProxy] server error:', err);
+        });
+        proxyPort = port;
+        proxyServer = server;
+        console.log(`[OpenClawTokenProxy] started on ${PROXY_BIND_HOST}:${port}`);
+        resolve({ port });
+      },
+      (err) => {
+        reject(err);
+      },
+    );
   });
 }
 

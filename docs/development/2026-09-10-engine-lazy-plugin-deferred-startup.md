@@ -211,10 +211,28 @@ spawn→可用 = 「日志里该 boot 第一行的时间」→「sidecars.probe-
 | `cli.bootstrap.plugin-convergence` | 2.4s | |
 | 其余（imports、guards、plugin-plan 等） | ~6.7s | |
 
-**为何 18:2x 场预检只要 3-4s、22:5x 后每场都要 20s+**（待钉死，两个嫌疑）：
-1. 22:51 起的 ReferenceError 崩溃循环把启动迁移检查点（state sqlite 内）打失效 → 此后每场全量重跑预检；
-2. app 侧 config-sync 每次 app 启动都改写 `openclaw.json`（state 目录里该文件 mtime=23:57，恰为 app 启动时刻）→ 配置变更守卫判定"配置变了" → 全量预检。与 [[login-config-restart-race]] 记的同步/重启竞态同族。
-
-**下一刀候选（引擎侧，未动）**：预检段瘦身——config-snapshot 缓存/去重（4 遍合并）、迁移检查点在崩溃循环后正确复标、或把 `select-environment`/`plugin-convergence` 并行化。做完这刀 spawn→可用 才有希望进 10s 内。按老规矩：方案先行、用户定时机。
+**根因已钉死（0911 夜，双路交叉验证）**：不是崩溃循环、也不是 app config-sync——是 **bundle-only 部署布局丢了 build-info.json**。`resolveStartupMigrationBuildIdentity` 只认三个候选路径（`./build-info.json`、`../build-info.json`、`../../dist/build-info.json`，见 `openclaw/src/config/startup-migration-checkpoint.ts:128-130`），而 bundle-only 布局里真身在 `win-x64/dist/build-info.json`——三候选全落空 → buildIdentity=null → 启动迁移检查点**恒判"需要全量"且成功后不落标**（直查生产 state sqlite：schema_meta 永远只有 primary 行）→ 每场全量预检。18:20 场的 8ms 快是 0909 调试 bundle 的强制跳过 hack，不是真实快路径；22:51 崩溃循环与此无因果。修复与验证见第十二节。
 
 **用户体感现状（为什么 24s 也不难受）**：app 界面 ~1.8s 可交互，消息 tier-1 直连降级（用户 23:57 场实测首 token 1.5s、完成 2.4s），引擎 ~24s 就绪后自动切引擎会话。启动优化的"感知摊薄"靠的是这条降级链，不全是引擎本身。
+
+## 十二、0911 夜：build-info 修复落地 + 两连发实验实证
+
+**修复（零引擎码改，纯部署资产补齐）**：
+1. `vendor/openclaw-runtime/win-x64/build-info.json` —— 从 `dist/build-info.json` 拷到 bundle 根（内容：version 2026.8.1 / commit ea806575… / builtAt 2026-09-08T19:19:35.782Z），命中引擎三候选中的 `./build-info.json`；
+2. [scripts/openclaw-bundle-assets.cjs](../../scripts/openclaw-bundle-assets.cjs) 加第二条 target（`build-info.json` ← `dist/build-info.json`），未来重建 bundle 自动带上。规约：**触及迁移/收敛语义的 bundle 热修必须 bump builtAt**，否则检查点不失效会留盲区。
+
+**验证实验**（`scripts/tmp-gw-twice.sh`，绕开 app 直连两连发，隔离态复制自生产 state，剥 provider key 防插件自动配置污染）：
+
+| 场 | spawn→probe-flipped | config-snapshot | 说明 |
+|---|---|---|---|
+| run1（修复后首启） | **14.3s** | 4 遍（3.1s+0.58+0.58+0.58） | 全量预检 + **落检查点**（schema_meta 新增 `state-migrations`/`startup-migrations` 两行，app_version 字段含 build identity + config hash） |
+| run2（两场间零改动） | **2.5s** | **0 遍** | 快路径：整个 `cli.bootstrap.*` 预检段被跳过，CLI 段只剩 argv(68ms)+select-env(853ms)+imports |
+| 配置 hash | 前=后（91a9fa37…） | — | 引擎两场间没改写 openclaw.json |
+
+**结论：嫌疑 1（引擎侧结构性缺陷）成立且已修复**。稳态快路径真实存在：spawn→可用 2.5s（实验环境，NODE_COMPILE_CACHE 热 + 插件目录限定）。生产 6 插件 + 冷 compile cache 下稳态预期 4-6s（select-env 生产 ~2s + server ~1.2s），正好打进 ≤10s 目标。
+
+**同一实验顺手验证了 fileURL 锚点热修（0911 02:09 run1）**：`loaderCallsCount=6 nativeHits=6 nativeMisses=0 fallbacks=0`（修复前 6/6 misses），weixin 插件 693ms（修复前 16.4s）、gateway-load 整段 1.6s（修复前 19.9s）、插件全部就位距 probe <1s、eventLoopMax=0。生产下次重启即生效（bundle 00:13 已带热修）。热修要长效需把源码孪生移植进 oc8 构建树，见 `2026-09-11-coldboot-analysis-jiti-cache.md`。
+
+**⚠️ 长效一环（app 侧 B1，已实施 0911 上午）**：检查点身份嵌 config 内容 hash（app_version 字段尾部 549047…）。实验两场 hash 不变所以快路径成立；但生产 app config-sync 每场改写 openclaw.json（token proxy / mcp bridge 两个 `listen(0)` 随机端口进 models/plugins 键）→ config hash 变 → 检查点失效 → 又回全量。**B1 已落地**：三个 loopback 服务改固定候选端口链（47880-47888，冲突回退 `listen(0)`，详见 `2026-09-11-coldboot-analysis-app-config-sync.md` §7）——生产第二次重启起 config hash 稳定、快路径长效。真改模型配置的场景检查点失效、那一场全量、之后复稳——语义正确。
+
+**引擎侧剩余可选项**（都在分析文档里，按老规矩方案先行）：select-env 三连修 ~1.2-1.6s（`2026-09-11-coldboot-analysis-select-environment.md`）、config-snapshot 4 遍 memo 合并（仅首启/配置变更场受益，`2026-09-11-coldboot-analysis-config-snapshot.md`）、Defender 排除目录（零代码杠杆）。
