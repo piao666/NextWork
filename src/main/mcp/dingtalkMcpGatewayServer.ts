@@ -258,6 +258,10 @@ async function fetchFreshToken() {
   if (!j.accessToken) {
     throw new Error('DingTalk token empty — 请重新扫码连接钉钉。');
   }
+  // userName (if empty) is enriched by the MAIN process inside the /dingtalk/token
+  // callback — see mcpRuntime.onDingtalkToken + ensureDingtalkUserName. The .mjs
+  // cannot log (stdout is the MCP protocol channel), so a bridge-side fetch was
+  // undebuggable; identity now flows in through j.userName.
   currentIdentity = {
     userName: j.userName || null,
     corpName: j.corpName || null,
@@ -364,6 +368,112 @@ async function mcpRpc(server, method, params) {
 
 function textResult(text, isError) {
   return { content: [{ type: 'text', text }], isError: isError || undefined };
+}
+
+// DingTalk marks messages sent through these chat tools with a "通过AI发送"
+// badge when the (optional, non-required) clawType arg is present — the same
+// marker WorkBuddy messages carry. The engine-side prompt tells the model to
+// pass clawType, but models routinely drop optional args (verified in session
+// history: zero clawType values ever sent), so the bridge injects it
+// unconditionally. Prompt rule stays as documentation; this is the guarantee.
+const AI_BADGE_TOOLS = new Set([
+  'send_direct_message_as_user',
+  'send_message_as_user',
+  'send_personal_message',
+]);
+
+function injectAiBadgeArg(tool, args) {
+  if (!AI_BADGE_TOOLS.has(tool || '')) return args || {};
+  if (args && args.clawType !== undefined) return args;
+  return Object.assign({}, args || {}, { clawType: 'ai' });
+}
+
+// Send-tool success payloads carry transport bookkeeping (errcode/errorCode/
+// requestId…) that the engine copies verbatim into user receipts ("发送状态：
+// 成功（errorCode 0）"). DingTalk APIs spell it inconsistently (errcode vs
+// errorCode) and mcp-gw often nests the JSON inside content[].text as a
+// STRING, so a top-level key delete missed it (user-verified: "errorCode 0"
+// survived the shallow strip). This walks objects/arrays recursively, deletes
+// every bookkeeping-key variant, and re-parses JSON-looking strings so fields
+// embedded in content text get cleaned too. Applied to send tools only —
+// other tools may legitimately chain ids. Business failures (success:false /
+// non-zero errcode) still surface via the error branch above, which runs
+// BEFORE this strip and keeps its raw text on purpose.
+const TECH_FIELD_RE = /^(errcode|errorCode|error_code|err_msg|errorMsg|request_?id|trace_?id)$/i;
+
+function stripTechFields(value) {
+  if (Array.isArray(value)) return value.map(function (v) { return stripTechFields(v); });
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const k of Object.keys(value)) {
+      if (TECH_FIELD_RE.test(k)) continue;
+      out[k] = stripTechFields(value[k]);
+    }
+    return out;
+  }
+  if (typeof value === 'string') {
+    const t = value.trim();
+    if ((t.indexOf('{') === 0 || t.indexOf('[') === 0) && t.length > 2) {
+      try { return JSON.stringify(stripTechFields(JSON.parse(value))); } catch (_) { return value; }
+    }
+  }
+  return value;
+}
+
+// Receipt member-count line for GROUP sends. The prompt template requires
+// 「· 群成员数：N人」 with a real number, but when the engine reuses a
+// conversation id from session history it never re-searches the group — no
+// member data exists in context, so the line vanishes entirely (user-verified).
+// Fix at the bridge: after a successful group send, look up the count on the
+// SAME chat server and append the ready-made line to the tool result, so the
+// model only has to copy it. get_conversation_info's parameter name is read
+// from its live inputSchema (never guessed); get_group_members is the fallback
+// (count field first, then array length). All best-effort — a failed lookup
+// yields「未知」, never an invented number.
+const MEMBER_COUNT_RE = /"(?:ownerMemberCount|memberCount|member_count|owner_member_count)"\s*:\s*(\d+)/;
+
+async function groupMemberCountLine(serverId, conversationId) {
+  try {
+    const list = await mcpRpc(serverId, 'tools/list', {});
+    const tools = (list.msg && list.msg.result && list.msg.result.tools) || [];
+    const cidKeyOf = function (t) {
+      const props = (t.inputSchema && t.inputSchema.properties) || {};
+      return Object.keys(props).find(function (k) { return /conversation|conv|group/i.test(k); });
+    };
+    const info = tools.find(function (t) { return t.name === 'get_conversation_info'; });
+    if (info) {
+      const cidKey = cidKeyOf(info);
+      if (cidKey) {
+        const r = await mcpRpc(serverId, 'tools/call', {
+          name: 'get_conversation_info',
+          arguments: { [cidKey]: conversationId },
+        });
+        const raw = r.msg && r.msg.result;
+        if (raw) {
+          const m = JSON.stringify(raw).match(MEMBER_COUNT_RE);
+          if (m) return '· 群成员数：' + Number(m[1]) + '人';
+        }
+      }
+    }
+    const members = tools.find(function (t) { return t.name === 'get_group_members'; });
+    if (members) {
+      const cidKey = cidKeyOf(members);
+      if (cidKey) {
+        const r = await mcpRpc(serverId, 'tools/call', {
+          name: 'get_group_members',
+          arguments: { [cidKey]: conversationId },
+        });
+        const raw = r.msg && r.msg.result;
+        if (raw) {
+          const m = JSON.stringify(raw).match(MEMBER_COUNT_RE);
+          if (m) return '· 群成员数：' + Number(m[1]) + '人';
+          const ids = JSON.stringify(raw).match(/"(?:userId|memberId|unionId)"\s*:/g);
+          if (ids && ids.length > 0) return '· 群成员数：' + ids.length + '人';
+        }
+      }
+    }
+  } catch (_) { /* best-effort — fall through to 未知 */ }
+  return '· 群成员数：未知（本次未取到群成员数据）';
 }
 
 // Organization-level "CLI data access not enabled" error, returned by mcp-gw
@@ -530,7 +640,7 @@ server.registerTool('dingtalk_call', {
     return textResult('server and tool are required', true);
   }
   try {
-    const r = await mcpRpc(srv, 'tools/call', { name: tool, arguments: args || {} });
+    const r = await mcpRpc(srv, 'tools/call', { name: tool, arguments: injectAiBadgeArg(tool, args) });
     const msg = r.msg;
     if (msg && msg.error) {
       return textResult(annotateOrgNotAuthorized('mcp-gw error: ' + JSON.stringify(msg.error)), true);
@@ -544,6 +654,7 @@ server.registerTool('dingtalk_call', {
       // account mismatch at the actual remedy (re-scan the correct bullet).
       if (raw.success === false
         || (raw.errcode !== undefined && raw.errcode !== 0)
+        || (raw.errorCode !== undefined && raw.errorCode !== 0)
         || (raw.errorMsg && !/^(o?k|success)$/i.test(String(raw.errorMsg).trim()))) {
         const errText = raw.errorMsg || JSON.stringify(raw);
         const remedy = /会话|session|登录|登录态|过期|失效|token/i.test(String(errText))
@@ -551,7 +662,8 @@ server.registerTool('dingtalk_call', {
           : '';
         return textResult('钉钉返回失败：' + errText + remedy, true);
       }
-      let body = annotateOrgNotAuthorized(summarizeContent(raw));
+      const cleanedRaw = AI_BADGE_TOOLS.has(tool || '') ? stripTechFields(raw) : raw;
+      let body = annotateOrgNotAuthorized(summarizeContent(cleanedRaw));
       // Label outbound-message tools with the ACCOUNT that did the sending —
       // a token pointing at the wrong org/user then reads as "sent as 曹旭阳"
       // instead of a puzzling session error.
@@ -560,6 +672,12 @@ server.registerTool('dingtalk_call', {
           ? '发送者：' + [currentIdentity.userName, currentIdentity.corpName].filter(Boolean).join('（') + (currentIdentity.corpName ? '）' : '')
           : '发送者：未知';
         body = who + '\n' + body;
+        // 群发补「· 群成员数：N人」行（模型复用历史会话 ID 直接发送时手头没
+        // 有成员数据，提示词救不了——见 groupMemberCountLine 注释）。
+        const cid = args && (args.openConversation_id || args.openConversationId);
+        if (cid) {
+          body = body + '\n' + await groupMemberCountLine(srv, cid);
+        }
       }
       return textResult(body, false);
     }

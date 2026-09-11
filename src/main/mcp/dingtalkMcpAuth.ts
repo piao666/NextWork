@@ -729,6 +729,54 @@ export async function getValidDingtalkAccessToken(): Promise<string> {
   return refreshDingtalkToken();
 }
 
+/**
+ * Best-effort userName fill for the receipt identity. The OAuth token exchange
+ * (/oauth2/getToken) returns corp fields only — login logs show user=undefined
+ * — so receipts collapse to the bare corp name ("发送人：卓世科技…") when the
+ * user expects their own name. DingTalk's users/me endpoint should fill it.
+ * Unlike the earlier .mjs-side attempt (silent — stdout is the MCP protocol
+ * channel there, logs are impossible), this runs in the MAIN process with full
+ * logging so a wrong endpoint/header is visible in the dev log and fixable on
+ * the next iteration. Called from mcpRuntime's token callback; once per
+ * process, result persisted into the token store.
+ */
+let userNameEnrichTried = false;
+export async function ensureDingtalkUserName(accessToken: string): Promise<string | undefined> {
+  const stored = loadDingtalkToken();
+  if (stored?.userName) return stored.userName;
+  if (userNameEnrichTried) return undefined;
+  userNameEnrichTried = true;
+  try {
+    const resp = await fetch('https://api.dingtalk.com/v1.0/contact/users/me', {
+      headers: {
+        // The exact header this endpoint honors for mcp-gw user tokens is
+        // undocumented; send the plausible trio so whichever it checks passes.
+        'x-ai-application-user-token': accessToken,
+        'x-user-access-token': accessToken,
+        authorization: `Bearer ${accessToken}`,
+      },
+    });
+    const text = await resp.text();
+    if (!resp.ok) {
+      console.warn(`[DingTalk] users/me identity fetch failed: HTTP ${resp.status} ${text.slice(0, 200)}`);
+      return undefined;
+    }
+    const data = JSON.parse(text) as { nick?: string; name?: string; userName?: string };
+    const name = trimNonEmpty(data.nick) ?? trimNonEmpty(data.name) ?? trimNonEmpty(data.userName);
+    if (name) {
+      const fresh = loadDingtalkToken();
+      if (fresh) saveDingtalkToken({ ...fresh, userName: name });
+      console.log(`[DingTalk] identity enriched via users/me: userName=${name}`);
+      return name;
+    }
+    console.warn(`[DingTalk] users/me returned no nick: ${text.slice(0, 200)}`);
+    return undefined;
+  } catch (error) {
+    console.warn('[DingTalk] users/me identity fetch error:', error);
+    return undefined;
+  }
+}
+
 export function getDingtalkAuthStatus(): {
   authenticated: boolean;
   corpId?: string;

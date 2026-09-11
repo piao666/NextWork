@@ -24,7 +24,7 @@ import type { ResolvedMcpServer } from '../libs/openclawConfigSync';
 import { resolveLocalDesktopCoworkSessionIdByOpenClawSessionKey } from '../libs/openclawLocalSessionResolver';
 import { resolveStdioCommand } from '../libs/resolveStdioCommand';
 import type { SqliteStore } from '../sqliteStore';
-import { getDingtalkAuthStatus, getValidDingtalkAccessToken, isDefinitiveTokenFailure } from './dingtalkMcpAuth';
+import { ensureDingtalkUserName, getDingtalkAuthStatus, getValidDingtalkAccessToken, isDefinitiveTokenFailure } from './dingtalkMcpAuth';
 import { resolveDingtalkMcpGatewayServer } from './dingtalkMcpGatewayServer';
 import { clearDingtalkToken, loadDingtalkToken } from './dingtalkTokenStore';
 import { createMcpLaunchSourceFingerprint, McpLaunchResolutionStatus } from './mcpLaunchResolution';
@@ -272,13 +272,18 @@ export class McpRuntime {
         throw error;
       }
       const stored = loadDingtalkToken();
-      // Include NON-secret identity so the stdio bridge can label every send
-      // with the account it is acting as (an org/user mismatch then surfaces as
-      // "sent as 曹旭阳" instead of an opaque "会话已断开").
+      // The token exchange never returns a userName (login logs: user=undefined),
+      // which collapses receipt identity to the bare corp name. Fill it from
+      // users/me once per process — logged in the MAIN log (the .mjs can't log:
+      // stdout is the MCP protocol channel), so endpoint failures are visible.
+      let userName = stored?.userName;
+      if (!userName) {
+        userName = await ensureDingtalkUserName(accessToken);
+      }
       return {
         accessToken,
         expiresAt: stored?.expiresAt ?? 0,
-        userName: stored?.userName,
+        userName,
         corpName: stored?.corpName,
         corpId: stored?.corpId,
       };
