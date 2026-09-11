@@ -1,0 +1,38 @@
+diff --git a/scripts/lib/dist-artifact-ownership.mts b/scripts/lib/dist-artifact-ownership.mts
+--- a/scripts/lib/dist-artifact-ownership.mts
++++ b/scripts/lib/dist-artifact-ownership.mts
+@@ -44,8 +44,11 @@ async function runOwnedDistArtifactEntry(script: string, args: string[]) {
+   fs.writeFileSync(claim, "Awaiting child completion.\n", { flag: "wx" });
+   inheritedOwnershipPath = directory;
+-  process.argv = [process.execPath, fileURLToPath(script), ...args];
++  // Accept either a plain path or a file URL: the parent entry passes plain
++  // paths so Windows cmd.exe never sees percent-encoded non-ASCII URLs.
++  const scriptPath = script.startsWith("file:") ? fileURLToPath(script) : script;
++  process.argv = [process.execPath, scriptPath, ...args];
+   try {
+-    await import(script);
++    await import(pathToFileURL(scriptPath).href);
+   } catch (error) {
+     retainUnjoinedDistArtifactWork(directory, error);
+     throw error;
+@@ -131,9 +134,18 @@
+ export function distArtifactEntryArgs(script: string, args: string[] = []) {
++  // The --import value is resolved like an import specifier: an absolute
++  // Windows path parses as a "d:" URL scheme (ERR_UNSUPPORTED_ESM_URL_SCHEME),
++  // and a percent-encoded file URL trips the Windows cmd.exe argument guard on
++  // non-ASCII checkout paths. A cwd-relative specifier is neither; the spawned
++  // child inherits this process's cwd, so it resolves to the same file.
++  const tsxImport = path.relative(
++    process.cwd(),
++    fileURLToPath(new URL("../tsx.mjs", import.meta.url)),
++  ).replace(/\\/g, "/");
+   return [
+     "--import",
+-    new URL("../tsx.mjs", import.meta.url).href,
++    path.isAbsolute(tsxImport) ? new URL("../tsx.mjs", import.meta.url).href : `./${tsxImport}`,
+     fileURLToPath(import.meta.url),
+-    pathToFileURL(path.resolve(script)).href,
++    path.resolve(script),
+     ...args,
+   ];
+ }

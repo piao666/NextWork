@@ -5,7 +5,10 @@
  * declared in package.json ("openclaw.version").
  *
  * - If OPENCLAW_SRC does not exist, clones the repo at the pinned tag.
- * - If it exists but is on a different version, fetches and checks out the tag.
+ * - If it exists as a vendored source tree (no .git — the tree is checked
+ *   into this repository), verifies the version from its package.json.
+ * - If it exists as a git checkout on a different version, fetches and
+ *   checks out the tag.
  * - If already on the correct tag, does nothing.
  *
  * Environment variables:
@@ -127,12 +130,34 @@ if (!fs.existsSync(openclawSrc)) {
   process.exit(0);
 }
 
-// Case 2: source directory exists → check current version
+// Case 2: source directory exists as a vendored tree (no .git) — the tree is
+// checked into this repository and its version is managed here, not by git.
+// Verify the vendored version matches; never run git against it (a stray
+// checkout/clean would wipe locally patched engine files).
 if (!fs.existsSync(path.join(openclawSrc, '.git'))) {
-  die(`${openclawSrc} exists but is not a git repository.`);
+  let vendoredVersion = '';
+  try {
+    vendoredVersion = (require(path.join(openclawSrc, 'package.json')).version || '').trim();
+  } catch {
+    // No readable package.json — fall through to the version check below.
+  }
+
+  if (vendoredVersion && vendoredVersion !== desiredVersion.replace(/^v/, '')) {
+    die(
+      `Vendored OpenClaw tree at ${openclawSrc} is version ${vendoredVersion}, ` +
+      `but package.json pins ${desiredVersion}. ` +
+      'Update the vendored tree or openclaw.version.'
+    );
+  }
+  if (!vendoredVersion) {
+    warn('Vendored OpenClaw tree has no readable version in package.json — skipping version check.');
+  }
+
+  log(`Vendored source tree (no .git)${vendoredVersion ? ` at ${vendoredVersion}` : ''} — skipping git version management.`);
+  process.exit(0);
 }
 
-// Check if already on the desired tag
+// Case 3: source directory exists as a git checkout → check current version
 let currentTag = '';
 try {
   currentTag = git(['describe', '--tags', '--exact-match', 'HEAD'], { cwd: openclawSrc });

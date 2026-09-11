@@ -570,6 +570,20 @@ const v20260801StrongPatchValidators = {
       ],
     },
   ],
+  'openclaw-build-nonascii-dist-artifact-args.patch': [
+    {
+      file: 'scripts/lib/dist-artifact-ownership.mts',
+      snippets: [
+        'const scriptPath = script.startsWith("file:") ? fileURLToPath(script) : script;',
+        'await import(pathToFileURL(scriptPath).href);',
+        'const tsxImport = path.relative(',
+        'path.isAbsolute(tsxImport) ? new URL("../tsx.mjs", import.meta.url).href : `./${tsxImport}`',
+      ],
+      forbiddenSnippets: [
+        'pathToFileURL(path.resolve(script)).href',
+      ],
+    },
+  ],
   'openclaw-project-memory-negative-probe.patch': [
     {
       file: 'src/agents/project-memory-bootstrap.ts',
@@ -875,14 +889,29 @@ function assertStrongPatchApplied(patchFile) {
 // Reset openclaw source to a clean tag state before applying patches.
 // This removes stale patches left by a different LobsterAI branch that may have
 // applied different patches for the same openclaw version.
-try {
-  execFileSync('git', ['reset', 'HEAD', '.'], { cwd: openclawSrc, stdio: 'pipe' });
-  execFileSync('git', ['checkout', '.'], { cwd: openclawSrc, stdio: 'pipe' });
-  execFileSync('git', ['clean', '-fd'], { cwd: openclawSrc, stdio: 'pipe' });
-  console.log('[apply-openclaw-patches] Reset openclaw source to clean state before patching.');
-} catch (err) {
-  console.warn(`[apply-openclaw-patches] Warning: failed to reset openclaw source: ${err.message}`);
+// Vendored trees (no .git) are versioned by this repository itself and must not
+// be reset — git run from a git-less subtree would discover THIS repo and act
+// on it (git clean -fd would delete the vendored files as untracked).
+if (fs.existsSync(path.join(openclawSrc, '.git'))) {
+  try {
+    execFileSync('git', ['reset', 'HEAD', '.'], { cwd: openclawSrc, stdio: 'pipe' });
+    execFileSync('git', ['checkout', '.'], { cwd: openclawSrc, stdio: 'pipe' });
+    execFileSync('git', ['clean', '-fd'], { cwd: openclawSrc, stdio: 'pipe' });
+    console.log('[apply-openclaw-patches] Reset openclaw source to clean state before patching.');
+  } catch (err) {
+    console.warn(`[apply-openclaw-patches] Warning: failed to reset openclaw source: ${err.message}`);
+  }
+} else {
+  console.log('[apply-openclaw-patches] Vendored source tree (no .git) — skipping reset.');
 }
+
+// Keep git apply in "outside a repository" mode: without this, git run from the
+// git-less vendored tree discovers the parent repo and resolves patch paths
+// against the repo root, reporting success while never touching the files.
+const gitApplyEnv = {
+  ...process.env,
+  GIT_CEILING_DIRECTORIES: path.dirname(path.resolve(openclawSrc)),
+};
 
 let applied = 0;
 let skipped = 0;
@@ -917,6 +946,7 @@ for (const patchFile of patchFiles) {
       execFileSync('git', ['apply', '--check', '--reverse', '--ignore-whitespace', patchPath], {
         cwd: openclawSrc,
         stdio: 'pipe',
+        env: gitApplyEnv,
       });
       reverseOk = true;
     } catch {
@@ -935,6 +965,7 @@ for (const patchFile of patchFiles) {
       execFileSync('git', ['apply', '--check', '--ignore-whitespace', patchPath], {
         cwd: openclawSrc,
         stdio: 'pipe',
+        env: gitApplyEnv,
       });
     } catch (err) {
       forwardErr = err;
@@ -971,6 +1002,7 @@ for (const patchFile of patchFiles) {
       execFileSync('git', ['apply', '--ignore-whitespace', patchPath], {
         cwd: openclawSrc,
         stdio: 'pipe',
+        env: gitApplyEnv,
       });
       console.log(`[apply-openclaw-patches] Applied: ${patchFile}`);
       applied++;

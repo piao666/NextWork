@@ -738,20 +738,35 @@ function main() {
           log('  Allowing Git dependencies for this NetEase Bee installation only.');
         }
 
-        runOpenClawCli(
-          buildOpenClawPluginInstallArgs(installSpec),
-          {
-            env: {
-              OPENCLAW_STATE_DIR: stagingDir,
-              ...installEnv,
-            },
-            stdio: 'inherit',
-            // OpenClaw scans and extracts large signed plugin archives before
-            // dependency installation; keep the Windows wrapper above the
-            // runtime's extended archive budget so cleanup is not interrupted.
-            timeout: OPENCLAW_PLUGIN_INSTALL_TIMEOUT_MS,
+        // Retry the CLI install: on Windows the engine's post-install temp
+        // workspace cleanup (fs.rm recursive) can hit transient ENOTEMPTY/
+        // EBUSY from antivirus locks on freshly extracted files. The failure
+        // escapes the engine's finally block and masks an otherwise
+        // successful install, so a retry usually succeeds.
+        const maxAttempts = 3;
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+          try {
+            runOpenClawCli(
+              buildOpenClawPluginInstallArgs(installSpec),
+              {
+                env: {
+                  OPENCLAW_STATE_DIR: stagingDir,
+                  ...installEnv,
+                },
+                stdio: 'inherit',
+                // OpenClaw scans and extracts large signed plugin archives before
+                // dependency installation; keep the Windows wrapper above the
+                // runtime's extended archive budget so cleanup is not interrupted.
+                timeout: OPENCLAW_PLUGIN_INSTALL_TIMEOUT_MS,
+              }
+            );
+            break;
+          } catch (err) {
+            if (attempt >= maxAttempts) throw err;
+            log(`  Install attempt ${attempt}/${maxAttempts} failed, retrying in 5s: ${err.message}`);
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5000);
           }
-        );
+        }
 
         const installedDir = findInstalledPluginDir(stagingDir, plugin);
         if (!installedDir) {
