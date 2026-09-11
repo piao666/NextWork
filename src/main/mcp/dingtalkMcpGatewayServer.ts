@@ -427,7 +427,7 @@ function stripTechFields(value) {
 }
 
 // Receipt member-count line for GROUP sends. The prompt template requires
-// 「· 群成员数：N人」 with a real number, but when the engine reuses a
+// 「- 群成员数：N人」 with a real number, but when the engine reuses a
 // conversation id from session history it never re-searches the group — no
 // member data exists in context, so the line vanishes entirely (user-verified).
 // Fix at the bridge: after a successful group send, look up the count on the
@@ -457,7 +457,7 @@ async function groupMemberCountLine(serverId, conversationId) {
         const raw = r.msg && r.msg.result;
         if (raw) {
           const m = JSON.stringify(raw).match(MEMBER_COUNT_RE);
-          if (m) return '· 群成员数：' + Number(m[1]) + '人';
+          if (m) return '- 群成员数：' + Number(m[1]) + '人';
         }
       }
     }
@@ -472,14 +472,14 @@ async function groupMemberCountLine(serverId, conversationId) {
         const raw = r.msg && r.msg.result;
         if (raw) {
           const m = JSON.stringify(raw).match(MEMBER_COUNT_RE);
-          if (m) return '· 群成员数：' + Number(m[1]) + '人';
+          if (m) return '- 群成员数：' + Number(m[1]) + '人';
           const ids = JSON.stringify(raw).match(/"(?:userId|memberId|unionId)"\s*:/g);
-          if (ids && ids.length > 0) return '· 群成员数：' + ids.length + '人';
+          if (ids && ids.length > 0) return '- 群成员数：' + ids.length + '人';
         }
       }
     }
   } catch (_) { /* best-effort — fall through to 未知 */ }
-  return '· 群成员数：未知（本次未取到群成员数据）';
+  return '- 群成员数：未知（本次未取到群成员数据）';
 }
 
 // Organization-level "CLI data access not enabled" error, returned by mcp-gw
@@ -678,7 +678,7 @@ server.registerTool('dingtalk_call', {
           ? '发送者：' + [currentIdentity.userName, currentIdentity.corpName].filter(Boolean).join('（') + (currentIdentity.corpName ? '）' : '')
           : '发送者：未知';
         body = who + '\n' + body;
-        // 群发补「· 群成员数：N人」行（模型复用历史会话 ID 直接发送时手头没
+        // 群发补「- 群成员数：N人」行（模型复用历史会话 ID 直接发送时手头没
         // 有成员数据，提示词救不了——见 groupMemberCountLine 注释）。
         const cid = args && (args.openConversation_id || args.openConversationId);
         if (cid) {
