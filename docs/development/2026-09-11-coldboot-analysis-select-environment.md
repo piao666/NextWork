@@ -1,6 +1,7 @@
 # 冷启动分析：`cli.main.gateway-run-select-environment`（实测 1.6~2.3s）构成拆解与瘦身方案
 
 - 日期：2026-09-11
+- **后续状态（0911 晚）**：本文档的方案候选已收敛为 **B-1b（trust persisted plugin index，env `OPENCLAW_TRUST_PERSISTED_PLUGIN_INDEX=1`）**，排在冷启动刀 5——实施与验证记录见 `2026-09-11-coldboot-blackhole-instrumentation.md` §4 刀 5 段（三刀 2/3/4 已落地并生产验证）。推荐顺序 A→B-1a→B-2→B-3 为历史分析结论，以主文档为准。
 - 分析对象：openclaw v2026.8.1（oc8 构建树 `D:\oc8\openclaw\src\`，与 `newElectron1\openclaw\src\` 内容一致）
 - 数据来源：`electron-smoke.log`（2026-09-10 smoke，含临时实验埋点 `[bs]/[pm]/[fw]`，见附录 A）+ 源码通读
 - 结论先行：**这 2.3s 不是 import 链、不是 dotenv 文件扫描、也不是路径 pin，而是 select 阶段那一次"全量 config 读取"里的 validate（冷态实测 1471ms / 1389ms，占全相 89~93%）**；其中插件元数据快照（注册表新鲜度 fs 扫描 + sqlite 读 installed index + 插件目录 discovery）实测 599.4ms / 599.7ms，其余 ~820~870ms 为 validate 内其它冷态开销（显式插件校验的 fs、zod 首跑 JIT、快照包装工作），需方案 A 埋点进一步切割。**会再读一遍 openclaw.json 全量（是启动链第 1 次全量读，后续 pre-bootstrap/bootstrap/run.ts 还有 3~4 次），但文件读本身仅 0.3ms，贵的从来不是读文件，是 validate。**
