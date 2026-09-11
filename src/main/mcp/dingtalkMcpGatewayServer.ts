@@ -93,6 +93,12 @@ type ResolveDingtalkMcpGatewayServerOptions = {
 export function resolveDingtalkMcpGatewayServer(
   options: ResolveDingtalkMcpGatewayServerOptions,
 ): ResolvedMcpServer | null {
+  // 脚本落盘与 token 状态无关：无条件先把最新桥脚本写进 userData（幂等，
+  // 内容不变不写盘）。否则 A 轨 token 失效期间 app 更新的脚本永远落不了盘
+  // ——旧代码退出清 token 后闸门关死，拉了新代码脚本也不重写，客户机只能
+  // 等重新扫码才追上。把写盘挪到闸门前面消掉这个窗口。
+  const scriptPath = ensureDingtalkMcpGatewayServerScript();
+
   // Gate on Layer A scan: the user-facing "connected" state. If the refresh
   // token has expired the server is absent; the renderer's "连接钉钉" affordance
   // is what re-establishes it. (A near-expiry ACCESS token is fine — the .mjs
@@ -125,7 +131,7 @@ export function resolveDingtalkMcpGatewayServer(
     name: DingtalkMcpGatewayServerName,
     transportType: 'stdio',
     command,
-    args: [ensureDingtalkMcpGatewayServerScript()],
+    args: [scriptPath],
     env,
   };
 }

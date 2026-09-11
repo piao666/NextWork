@@ -25,7 +25,7 @@ import { resolveLocalDesktopCoworkSessionIdByOpenClawSessionKey } from '../libs/
 import { resolveStdioCommand } from '../libs/resolveStdioCommand';
 import type { SqliteStore } from '../sqliteStore';
 import { ensureDingtalkUserName, getDingtalkAuthStatus, getValidDingtalkAccessToken, isDefinitiveTokenFailure } from './dingtalkMcpAuth';
-import { resolveDingtalkMcpGatewayServer } from './dingtalkMcpGatewayServer';
+import { ensureDingtalkMcpGatewayServerScript, resolveDingtalkMcpGatewayServer } from './dingtalkMcpGatewayServer';
 import { clearDingtalkToken, loadDingtalkToken } from './dingtalkTokenStore';
 import { createMcpLaunchSourceFingerprint, McpLaunchResolutionStatus } from './mcpLaunchResolution';
 import { McpLaunchResolverManager } from './mcpLaunchResolverManager';
@@ -450,6 +450,16 @@ export class McpRuntime {
     // MCP SDK missing) must not break the whole config sync — it just skips
     // this built-in server.
     try {
+      // 无论 A 轨是否已链接，先把最新桥脚本无条件落盘（幂等写，内容不变
+      // 不动文件）。之前脚本重写被 token 闸门挡住：token 失效期间拉的新代
+      // 码脚本落不了盘，客户机重扫码前一直跑旧桥。写盘是纯本地操作，与
+      // token 状态无关。
+      ensureDingtalkMcpGatewayServerScript();
+      // 只有 A 轨令牌有效（refresh 未过期）才注入 dingtalk-mcp-gateway。
+      // 未链接时网关里的 28 个 server 全是空转——每次 tools/call 都拿不到 token
+      // 报错，引擎侧代理却可能无视错误谎报「已发送」。工具直接不存在，
+      // 发送链路就从根上没有依据，想发必须先回 MCP 市场扫码连接（见
+      // [[dingtalk-mcp-layer-split]]）。
       const dingtalkTokenCallbackUrl = this.getDingtalkTokenCallbackUrl();
       const dingtalkLinked = getDingtalkAuthStatus().authenticated;
       const dingtalkServer = dingtalkTokenCallbackUrl && dingtalkLinked

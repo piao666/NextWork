@@ -2751,6 +2751,12 @@ export class OpenClawConfigSync {
           authInheritance: { agentId: AgentId.Main },
           sessionStore: { agentId: AgentId.Main },
           timeoutSeconds: OPENCLAW_AGENT_TIMEOUT_SECONDS,
+          // AGENTS.md（managed 提示词全在这文件里）默认 bootstrap 注入上限
+          // 20000 字符——我们的 AGENTS.md ~38k chars，钉钉回执/clawType 段
+          // 在文件尾部，截断后模型根本看不到。openclaw 官方配置项
+          // （doctor fixHint 即推荐调 agents.defaults.bootstrapMaxChars，
+          // 官方 preset 也有 50000 先例），60000 全量放行。
+          bootstrapMaxChars: 60000,
           model: {
             primary: primaryModel,
           },
