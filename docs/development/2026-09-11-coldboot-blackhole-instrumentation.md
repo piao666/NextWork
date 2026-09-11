@@ -177,12 +177,16 @@ bh.gateway-lock 4302.6ms
 - **预期**：registry 595ms → 10-50ms；config-snapshot 2683 → ~2100ms（其余 872ms+热读不在本刀）。B-2（select 用 core-only）待 B-1b 落地后看是否还有必要。
 - **顺序决策**：先跑三刀验证场（刀 2+3+4 叠加数据），刀 5 视大头排名再动。
 
-### 附：三刀叠加预期账（15:10 生产场已部分回填）
+### 附：三刀叠加预期账（15:10 生产场 + 15:50/15:55 裸跑两场已回填，均为实测）
 
-| 场景 | 三刀前 | 三刀后实测/预期 |
+| 场景 | 三刀前 | 三刀后实测 |
 |---|---|---|
-| bh.gateway-lock | 4302.6ms | **22.2ms ✅ 实测** |
-| bh.db-assert-state-write | 2150.0ms | **5.6ms ✅ 实测** |
-| 引擎内 listening | 5.8s | **3.9s ✅ 实测** |
-| 裸跑 spawn→listening wall-clock | ~13.8s | 待热 cache 场（第一场有 compile-cache 失效一次性成本） |
-| 生产 spawn→ready 总账 | ~13.8s | 15:10 场 19.5s（冷 cache 假象）；**热 cache 场预期 ~7-9s，待下场重启回填** |
+| bh.gateway-lock | 4302.6ms | **22.2ms ✅ 生产 / 28.1ms ✅ 裸跑** |
+| bh.db-assert-state-write | 2150.0ms | **5.6ms ✅ 生产 / 5.7-7.3ms ✅ 裸跑** |
+| 引擎内 listening | 5.8s | **生产 3.9s ✅ / 裸跑 4.5s、4.2s ✅（连续两场）** |
+| 裸跑 spawn→listening wall-clock | ~13.8s 口径对应生产 | 裸跑两场均为冷 compile-cache 场（见下） |
+| 生产 spawn→ready 总账 | ~13.8s | 15:10 场 19.53s（冷 cache 假象） |
+
+**裸跑两场实录（run-bh10.log，15:50 / 15:55）**：bh 桩全部生效（lock 28.1/35.8ms、db-assert 5.7/7.3ms）；引擎内 listening 4.5s / 4.2s。但两场 `cli.bootstrap.config-snapshot` 都在 5504/5600ms——**两场都是冷 compile-cache 场**：第一场是 bundle 编辑后首跑全 miss；第二场本应 cache 热，但第一场用 `taskkill //F` 强杀（TerminateProcess），V8 compile cache 没机会落盘 → 第二场再次全量重编译。改前 run-bh3 的 2683ms 是热场基线——**cache miss 的重编译成本 ≈ 2.9s**，一次性，不属三刀回归。
+**甄别**：15:42-15:44 的 7-8s/5.9s/7.2s 场是**老项目 newElectron** 的引擎（entry=`newElectron\vendor`，2 plugins），与本仓库无关。
+**尚缺**：生产热 cache 场（app 优雅退出引擎、cache 落盘后的重启）——那才是三刀后的稳态总账。
