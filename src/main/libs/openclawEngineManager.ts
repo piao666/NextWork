@@ -77,6 +77,16 @@ const OPENCLAW_CONFIG_STARTUP_FAILURE_PATTERNS = [
   /openclaw\.json[\s\S]{0,240}(?:syntaxerror|unexpected token|invalid)/i,
   /(?:syntaxerror|unexpected token|invalid)[\s\S]{0,240}openclaw\.json/i,
 ];
+// 网易 selfheal 簇（fix/openclaw-gateway-startup-selfheal D1）平移：插件校验
+// 失败 / manifest 路径被拒时网关"拒绝报告 ready"而退出。旧模式表只认 config
+// 语法错，这两类会被当普通 crash 盲重启 5 次——每次重启重跑同样失败的
+// upgrade convergence，最后撞引擎自己的 crash-loop breaker（5 分钟暗窗且
+// UI 无提示）。与 config 失败分开判定：失败指引不同（重装插件/清残留，非修
+// openclaw.json），错误消息不能共用。
+const OPENCLAW_GATEWAY_NON_RETRYABLE_STARTUP_FAILURE_PATTERNS = [
+  /refusing to report the gateway ready/i,
+  /unsafe plugin manifest path/i,
+];
 const OPENCLAW_GATEWAY_HEAP_OOM_PATTERNS = [
   /JavaScript heap out of memory/i,
   /Ineffective mark-compacts near heap limit/i,
@@ -111,21 +121,86 @@ export const isOpenClawConfigStartupFailure = (text: string | null | undefined):
 };
 
 /**
+ * Non-retryable gateway startup failures that are NOT config errors: the
+ * process exits after plugin verification / manifest path checks refuse to
+ * report the gateway ready. Ported from netease fix/openclaw-gateway-startup-
+ * selfheal (D1). Restarting cannot fix these — each retry re-runs the same
+ * failing upgrade convergence — so callers should enter the error state
+ * instead of auto-restarting.
+ */
+export const isOpenClawGatewayNonRetryableStartupFailure = (text: string | null | undefined): boolean => {
+  if (!text) return false;
+  return OPENCLAW_GATEWAY_NON_RETRYABLE_STARTUP_FAILURE_PATTERNS.some((pattern) => pattern.test(text));
+};
+
+/**
  * Provider API-key env vars that, when present, make the OpenClaw 8.1 runtime
  * auto-configure its official external provider plugin. Those plugins declare
  * capabilities and need explicit consent; an unconsented plugin fails plugin
  * verification and the gateway refuses to report ready. LobsterAI serves these
  * models through lobsterai-server, so the gateway never needs these keys in its
  * own environment — strip them from the forked gateway env.
+ *
+ * Full provider-key allowlist extracted from the vendored runtime catalogs
+ * (openclaw/scripts/lib/official-external-provider-catalog.json, every
+ * providers[].envVars entry — netease fix/openclaw-gateway-startup-selfheal
+ * problem 2). Channel connector keys (SLACK_BOT_TOKEN etc.) and webSearch keys
+ * (BRAVE_API_KEY etc.) are deliberately NOT stripped: those may be genuinely
+ * user-intended. App-managed keys use the LOBSTER_APIKEY_* prefix
+ * (openclawConfigSync.ts) and never collide with these names.
  */
 const STRIPPED_PROVIDER_ENV_KEYS = [
+  'AI_GATEWAY_API_KEY',
+  'ARCEEAI_API_KEY',
+  'BASETEN_API_KEY',
+  'BYTEPLUS_API_KEY',
+  'CEREBRAS_API_KEY',
+  'CHUTES_API_KEY',
+  'CHUTES_OAUTH_TOKEN',
+  'CLOUDFLARE_AI_GATEWAY_API_KEY',
+  'COMFY_API_KEY',
+  'COMFY_CLOUD_API_KEY',
+  'DASHSCOPE_API_KEY',
+  'DEEPINFRA_API_KEY',
   'DEEPSEEK_API_KEY',
+  'FEATHERLESS_API_KEY',
+  'FIREWORKS_API_KEY',
+  'GROQ_API_KEY',
+  'KIMI_API_KEY',
+  'KIMICODE_API_KEY',
+  'KILOCODE_API_KEY',
+  'LONGCAT_API_KEY',
+  'MISTRAL_API_KEY',
+  'MODEL_API_KEY',
+  'MODELSTUDIO_API_KEY',
+  'MOONSHOT_API_KEY',
+  'NOVITA_API_KEY',
+  'OPENCODE_API_KEY',
+  'OPENCODE_ZEN_API_KEY',
+  'QIANFAN_API_KEY',
+  'QWEN_API_KEY',
+  'QWEN_TOKEN_PLAN_API_KEY',
+  'STEPFUN_API_KEY',
+  'SYNTHETIC_API_KEY',
+  'TOKENHUB_API_KEY',
+  'TOKENPLAN_API_KEY',
+  'VENICE_API_KEY',
+  'VOYAGE_API_KEY',
+  'VOLCANO_ENGINE_API_KEY',
+  'VYDRA_API_KEY',
+  'XIAOMI_API_KEY',
+  'XIAOMI_TOKEN_PLAN_API_KEY',
+  'ZAI_API_KEY',
+  'Z_AI_API_KEY',
 ] as const;
+
+export const isStrippedProviderEnvKey = (key: string): boolean =>
+  (STRIPPED_PROVIDER_ENV_KEYS as readonly string[]).includes(key);
 
 const stripUnconsentedProviderEnvKeys = (source: NodeJS.ProcessEnv): NodeJS.ProcessEnv => {
   const result: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(source)) {
-    if ((STRIPPED_PROVIDER_ENV_KEYS as readonly string[]).includes(key)) continue;
+    if (isStrippedProviderEnvKey(key)) continue;
     result[key] = value;
   }
   return result;
@@ -2191,6 +2266,25 @@ export class OpenClawEngineManager extends EventEmitter {
           phase: 'error',
           version: this.status.version,
           message: 'OpenClaw gateway startup stopped because openclaw.json is invalid. Repair the config or use Quick Repair before restarting.',
+          canRetry: true,
+        });
+        return;
+      }
+
+      // 网易 selfheal D1 平移：插件校验失败（"refusing to report the gateway
+      // ready"）与 manifest 路径拒绝（"unsafe plugin manifest path"，硬链接
+      // nlink>1 被拒一族）不是瞬时性 crash，重启不能自愈——每次重启重跑同样
+      // 失败的插件收敛，白烧 crash-breaker 计数后落入 5 分钟暗窗。与 config
+      // 失败同样抑制重启、进 error 态，但指引不同：config 走 Quick Repair，
+      // 这里是插件/残留问题，重试按钮本身就是出口（用户重试会走重新部署链）。
+      if (isOpenClawGatewayNonRetryableStartupFailure(tail)) {
+        console.error(`${gwDiagTs()} gateway exited during startup due to non-retryable plugin/manifest failure; auto-restart suppressed`);
+        this.gatewayRestartAttempt = 0;
+        this.clearScheduledGatewayRestart();
+        this.setStatus({
+          phase: 'error',
+          version: this.status.version,
+          message: 'OpenClaw gateway startup stopped because plugin verification failed. A leftover or corrupt plugin install is blocking startup. Reinstall the app runtime or retry to redeploy plugins.',
           canRetry: true,
         });
         return;

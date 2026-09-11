@@ -16,6 +16,8 @@ import {
   buildOpenClawGatewayExecArgv,
   isOpenClawConfigStartupFailure,
   isOpenClawGatewayHeapOutOfMemory,
+  isOpenClawGatewayNonRetryableStartupFailure,
+  isStrippedProviderEnvKey,
   probeOpenClawGatewayStartup,
 } from './openclawEngineManager';
 
@@ -126,6 +128,40 @@ describe('isOpenClawConfigStartupFailure', () => {
       '[stderr] Invalid configuration: region from ARN does not match client region'
     )).toBe(false);
   });
+
+  // 网易 selfheal D1 平移的边界保护：插件失败文案不得混进 config 判定，
+  // 两者抑制重启但错误指引不同（Quick Repair vs 插件重装）。
+  test('does not match plugin verification refusals', () => {
+    expect(isOpenClawConfigStartupFailure(
+      '[gateway] plugin verification failed, refusing to report the gateway ready'
+    )).toBe(false);
+  });
+});
+
+describe('isOpenClawGatewayNonRetryableStartupFailure', () => {
+  test('matches the gateway refusing to report ready after plugin verification', () => {
+    expect(isOpenClawGatewayNonRetryableStartupFailure(
+      '[stderr] [gateway] refusing to report the gateway ready: plugin openai-completions failed verification'
+    )).toBe(true);
+  });
+
+  test('matches the unsafe plugin manifest path refusal', () => {
+    expect(isOpenClawGatewayNonRetryableStartupFailure(
+      '[stderr] Error: unsafe plugin manifest path: manifest.json nlink=2 outside managed root'
+    )).toBe(true);
+  });
+
+  test('does not match config validation failures', () => {
+    expect(isOpenClawGatewayNonRetryableStartupFailure(
+      '[stderr] Config validation failed: plugins.allow: unknown plugin id'
+    )).toBe(false);
+  });
+
+  test('does not classify ordinary gateway disconnects as non-retryable', () => {
+    expect(isOpenClawGatewayNonRetryableStartupFailure(
+      '[stderr] gateway websocket closed with code=1006'
+    )).toBe(false);
+  });
 });
 
 describe('isOpenClawGatewayHeapOutOfMemory', () => {
@@ -145,5 +181,38 @@ describe('isOpenClawGatewayHeapOutOfMemory', () => {
     expect(isOpenClawGatewayHeapOutOfMemory(
       'gateway websocket closed with code=1006',
     )).toBe(false);
+  });
+});
+
+describe('isStrippedProviderEnvKey', () => {
+  // 网易 selfheal 簇问题 2 平移：剥离名单必须覆盖 provider catalog 的全部
+  // providers[].envVars ——漏一个，用户系统 env 里恰有该 key 时 8.1 runtime
+  // 就自动安装对应官方 provider 插件 → unconsented → "refusing to report
+  // the gateway ready" → 命中非重试判定进 error 态（本该直接不发生）。
+  test('strips every provider-catalog model key', () => {
+    for (const key of [
+      'DEEPSEEK_API_KEY', 'QWEN_API_KEY', 'DASHSCOPE_API_KEY', 'KIMI_API_KEY',
+      'MOONSHOT_API_KEY', 'ZAI_API_KEY', 'Z_AI_API_KEY', 'VOLCANO_ENGINE_API_KEY',
+      'STEPFUN_API_KEY', 'QIANFAN_API_KEY', 'XIAOMI_API_KEY', 'GROQ_API_KEY',
+      'MISTRAL_API_KEY', 'CHUTES_OAUTH_TOKEN', 'MODEL_API_KEY',
+    ]) {
+      expect(isStrippedProviderEnvKey(key)).toBe(true);
+    }
+  });
+
+  test('keeps app-managed LOBSTER-prefixed keys (the real credential channel)', () => {
+    expect(isStrippedProviderEnvKey('LOBSTER_APIKEY_DEEPSEEK')).toBe(false);
+    expect(isStrippedProviderEnvKey('LOBSTER_EMAIL_DEEPSEEK_APIKEY')).toBe(false);
+  });
+
+  test('does not strip channel connector or webSearch keys (may be user-intended)', () => {
+    expect(isStrippedProviderEnvKey('SLACK_BOT_TOKEN')).toBe(false);
+    expect(isStrippedProviderEnvKey('DISCORD_BOT_TOKEN')).toBe(false);
+    expect(isStrippedProviderEnvKey('BRAVE_API_KEY')).toBe(false);
+    expect(isStrippedProviderEnvKey('TAVILY_API_KEY')).toBe(false);
+  });
+
+  test('is case-sensitive on exact catalog names', () => {
+    expect(isStrippedProviderEnvKey('deepseek_api_key')).toBe(false);
   });
 });
