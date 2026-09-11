@@ -545,7 +545,6 @@ import {
 import { isBlankPngBuffer } from './libs/thumbnailBlankDetect';
 import { migrateLegacyUserDataToCurrentApp } from './libs/userDataMigration';
 import { getLogFilePath, getRecentMainLogEntries, initLogger } from './logger';
-import { clearDingtalkToken } from './mcp/dingtalkTokenStore';
 import { type AskUserResponse, McpRuntime } from './mcp/mcpRuntime';
 import {
   createAccountScopedFetch,
@@ -16484,11 +16483,11 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       });
     }
 
-    // Drop the DingTalk scan token so the MCP card boots in the "链接" (not
-    // "已链接") state next launch — the user wants a fresh re-scan each time
-    // NextWork starts, rather than silently carrying the 30d refresh token.
-    // No network revoke here: a local file delete is instant and hang-proof.
-    clearDingtalkToken();
+    // DingTalk scan token now SURVIVES quit + relaunch (2026-09-11 用户拍板):
+    // the 30-day refresh window is the single source of truth. Expiry is
+    // handled by the existing machinery — isRefreshTokenValid gates injection,
+    // the server-side probe clears revoked tokens, and 401s during calls clear
+    // too. Do NOT clear the token here: quitting must not log the user out.
 
     // Stop cron polling before tearing down OpenClaw so shutdown does not race
     // with a late poll that tries to restart or read bundled gateway files.
@@ -16705,12 +16704,9 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     profiler.measure('app.whenReady');
     console.log('[Main] initApp: app is ready');
 
-    // Drop any DingTalk scan token left from a previous run so the MCP card
-    // always boots in the "链接" (not "已链接") state — the user wants a fresh
-    // re-scan each time NextWork starts. Done at startup (not only on quit)
-    // because dev runs often get hard-killed and `before-quit` never fires;
-    // a startup clear is hang-proof and quit-method-independent.
-    clearDingtalkToken();
+    // DingTalk scan token survives restarts (2026-09-11): the 30-day refresh
+    // window decides aliveness, not app lifetime. Nothing to clear here — see
+    // the matching comment in runAppCleanup.
 
     // Note: Calendar permission is checked on-demand when calendar operations are requested
     // We don't trigger permission dialogs at startup to avoid annoying users
