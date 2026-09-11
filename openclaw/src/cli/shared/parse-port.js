@@ -1,0 +1,7 @@
+// CLI-facing TCP port parser wrapper.
+import { parseTcpPort } from "../../infra/tcp-port.js";
+/** Re-export the canonical TCP port parser and limit for CLI callers. */
+/** Parse a TCP port from unknown CLI/config input, returning null for invalid values. */
+export function parsePort(raw) {
+    return parseTcpPort(raw);
+}

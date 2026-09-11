@@ -1,0 +1,536 @@
+/**
+ * Shared detached-task lifecycle for media generation tools.
+ *
+ * Image, video, and music generation use this to track tasks, wake sessions, and deliver generated media.
+ */
+import crypto from "node:crypto";
+import { getCliSessionBinding } from "../../config/sessions/cli-session-binding.js";
+import { loadSessionEntryReadOnly } from "../../config/sessions/session-accessor.js";
+import { runWithoutOwnedSessionTranscriptWrites } from "../../config/sessions/transcript-write-context.js";
+import { clearAgentRunContext, registerAgentRunContext } from "../../infra/agent-run-registry.js";
+import { formatErrorMessage } from "../../infra/errors.js";
+import { createSubsystemLogger } from "../../logging/subsystem.js";
+import { parseCronRunScopeSuffix } from "../../sessions/session-key-utils.js";
+import { removeCronRunContinuationSessionIfIdle } from "../../tasks/cron-run-continuation-cleanup.js";
+import { completeTaskRunByRunId, createRunningTaskRun, failTaskRunByRunId, recordTaskRunProgressByRunId, } from "../../tasks/detached-task-runtime.js";
+import { clearGeneratedMediaTaskActivity, registerGeneratedMediaTaskActivity, } from "../../tasks/generated-media-task-activity.js";
+import { resolveRequiredCompletionDeliveryFailureTerminalResult, } from "../../tasks/task-completion-contract.js";
+import { INTERNAL_MESSAGE_CHANNEL } from "../../utils/message-channel.js";
+import { mediaUrlsFromGeneratedAttachments, } from "../generated-attachments.js";
+import { formatAgentInternalEventsForPrompt } from "../internal-events.js";
+import { MEDIA_GENERATION_DELIVERING_COMPLETION_PROGRESS } from "../media-generation-task-status-shared.js";
+import { deliverSubagentAnnouncement, loadRequesterSessionEntry, } from "../subagents/announce/subagent-announce-delivery.js";
+import { resolveAnnounceOrigin } from "../subagents/announce/subagent-announce-origin.js";
+const log = createSubsystemLogger("agents/tools/media-generate-background-shared");
+const MEDIA_GENERATION_TASK_KEEPALIVE_INTERVAL_MS = 60000;
+const MEDIA_GENERATION_COMPLETION_HANDOFF_RETRY_DELAYS_MS = [250, 500, 1000, 2000];
+const MEDIA_GENERATION_COMPLETION_HANDOFF_TIMEOUT_MS = 120000;
+/** Returns whether a media generation request should detach for a session. */
+export function shouldDetachMediaGenerationTask(sessionKey, requesterAgentId) {
+    const normalizedSessionKey = sessionKey?.trim();
+    if (!normalizedSessionKey) {
+        return false;
+    }
+    if (!parseCronRunScopeSuffix(normalizedSessionKey).runId) {
+        return true;
+    }
+    try {
+        const entry = loadSessionEntryReadOnly({
+            sessionKey: normalizedSessionKey,
+            agentId: requesterAgentId,
+            clone: false,
+            hydrateSkillPromptRefs: false,
+            readConsistency: "latest",
+        });
+        const marker = entry?.cronRunContinuation;
+        if (!marker) {
+            // Exact cron work without a durable checkpoint cannot be resumed safely.
+            return false;
+        }
+        const cliExecutionProvider = marker.cliExecutionProvider?.trim();
+        return (!cliExecutionProvider || Boolean(getCliSessionBinding(entry, cliExecutionProvider)?.sessionId));
+    }
+    catch {
+        // Exact cron work without a readable continuation row cannot be resumed.
+        return false;
+    }
+}
+function waitForMediaGenerationCompletionHandoffRetry(delayMs) {
+    return new Promise((resolve) => {
+        const timer = setTimeout(resolve, delayMs);
+        timer.unref?.();
+    });
+}
+async function wakeMediaGenerationTaskCompletionWithRetry(params) {
+    const deadline = Date.now() + MEDIA_GENERATION_COMPLETION_HANDOFF_TIMEOUT_MS;
+    let outcome = await params.wake();
+    let retryIndex = 0;
+    while (outcome.status === "pending") {
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) {
+            throw new Error("cron continuation did not become ready before the handoff deadline");
+        }
+        // Pending means the original cron run still owns the continuation. Keep the
+        // task live and cap backoff until delivery, unavailability, or the deadline.
+        const delayMs = MEDIA_GENERATION_COMPLETION_HANDOFF_RETRY_DELAYS_MS[Math.min(retryIndex, MEDIA_GENERATION_COMPLETION_HANDOFF_RETRY_DELAYS_MS.length - 1)] ?? 2000;
+        await waitForMediaGenerationCompletionHandoffRetry(Math.min(delayMs, remainingMs));
+        params.beforeRetry?.();
+        outcome = await params.wake();
+        retryIndex += 1;
+    }
+    return outcome;
+}
+function touchMediaGenerationTaskRunContext(handle) {
+    registerGeneratedMediaTaskActivity(handle.runId, handle.requesterSessionKey);
+    registerAgentRunContext(handle.runId, {
+        sessionKey: handle.requesterSessionKey,
+        agentId: handle.requesterAgentId,
+        lastActiveAt: Date.now(),
+    });
+}
+function createMediaGenerationTaskRun(params) {
+    const sessionKey = params.sessionKey?.trim();
+    if (!sessionKey) {
+        return null;
+    }
+    const runId = `tool:${params.toolName}:${crypto.randomUUID()}`;
+    try {
+        // Pin the complete requester route when detached work starts. Completion-time
+        // session state can move to another peer while generation is still running.
+        const requesterOrigin = resolveAnnounceOrigin(loadRequesterSessionEntry(sessionKey, params.requesterAgentId).entry, params.requesterOrigin);
+        const task = createRunningTaskRun({
+            runtime: "cli",
+            taskKind: params.taskKind,
+            sourceId: params.providerId ? `${params.toolName}:${params.providerId}` : params.toolName,
+            requesterSessionKey: sessionKey,
+            requesterAgentId: params.requesterAgentId,
+            ownerKey: sessionKey,
+            scopeKind: "session",
+            requesterOrigin,
+            childSessionKey: sessionKey,
+            runId,
+            label: params.label,
+            task: params.prompt,
+            deliveryStatus: "not_applicable",
+            notifyPolicy: "silent",
+            startedAt: Date.now(),
+            lastEventAt: Date.now(),
+            progressSummary: params.queuedProgressSummary,
+        });
+        if (!task) {
+            return null;
+        }
+        const handle = {
+            taskId: task.taskId,
+            runId,
+            requesterSessionKey: sessionKey,
+            requesterAgentId: params.requesterAgentId,
+            requesterOrigin,
+            taskLabel: params.prompt,
+        };
+        touchMediaGenerationTaskRunContext(handle);
+        return handle;
+    }
+    catch (error) {
+        log.warn("Failed to create media generation task ledger record", {
+            sessionKey,
+            toolName: params.toolName,
+            providerId: params.providerId,
+            error,
+        });
+        return null;
+    }
+}
+function recordMediaGenerationTaskProgress(params) {
+    if (!params.handle) {
+        return;
+    }
+    touchMediaGenerationTaskRunContext(params.handle);
+    recordTaskRunProgressByRunId({
+        runId: params.handle.runId,
+        runtime: "cli",
+        sessionKey: params.handle.requesterSessionKey,
+        lastEventAt: Date.now(),
+        progressSummary: params.progressSummary,
+        eventSummary: params.eventSummary,
+    });
+}
+function clearMediaGenerationTaskRunContext(handle) {
+    clearGeneratedMediaTaskActivity(handle.runId);
+    clearAgentRunContext(handle.runId);
+    // A one-shot cron job can be deleted before detached media settles, leaving no
+    // later timer tick to reap its exact continuation row.
+    void removeCronRunContinuationSessionIfIdle(handle.requesterSessionKey).catch((error) => {
+        log.warn("Failed to remove settled cron media continuation", {
+            taskId: handle.taskId,
+            runId: handle.runId,
+            error: formatErrorMessage(error),
+        });
+    });
+}
+/** Periodically refreshes task progress while a media generation operation runs. */
+async function withMediaGenerationTaskKeepalive(params) {
+    if (!params.handle) {
+        return await params.run();
+    }
+    const interval = setInterval(() => {
+        recordMediaGenerationTaskProgress({
+            handle: params.handle,
+            progressSummary: params.progressSummary,
+            eventSummary: params.eventSummary,
+        });
+    }, MEDIA_GENERATION_TASK_KEEPALIVE_INTERVAL_MS);
+    interval.unref?.();
+    try {
+        return await params.run();
+    }
+    finally {
+        clearInterval(interval);
+    }
+}
+function completeMediaGenerationTaskRun(params) {
+    if (!params.handle) {
+        return;
+    }
+    try {
+        const endedAt = Date.now();
+        completeTaskRunByRunId({
+            runId: params.handle.runId,
+            runtime: "cli",
+            sessionKey: params.handle.requesterSessionKey,
+            endedAt,
+            lastEventAt: endedAt,
+            progressSummary: `Generated ${params.count} ${params.generatedLabel}${params.count === 1 ? "" : "s"}`,
+            terminalSummary: params.terminalResult?.terminalSummary ??
+                `Generated ${params.count} ${params.generatedLabel}${params.count === 1 ? "" : "s"} with ${params.provider}/${params.model}.`,
+            terminalOutcome: params.terminalResult?.terminalOutcome,
+        });
+    }
+    finally {
+        clearMediaGenerationTaskRunContext(params.handle);
+    }
+}
+function failMediaGenerationTaskRun(params) {
+    if (!params.handle) {
+        return;
+    }
+    try {
+        const endedAt = Date.now();
+        const errorText = formatErrorMessage(params.error);
+        failTaskRunByRunId({
+            runId: params.handle.runId,
+            runtime: "cli",
+            sessionKey: params.handle.requesterSessionKey,
+            endedAt,
+            lastEventAt: endedAt,
+            error: errorText,
+            progressSummary: params.progressSummary,
+            terminalSummary: errorText,
+        });
+    }
+    finally {
+        clearMediaGenerationTaskRunContext(params.handle);
+    }
+}
+function buildMediaGenerationReplyInstruction(params) {
+    if (params.status === "ok") {
+        return [
+            `The ${params.completionLabel} is ready for the original chat.`,
+            "Follow the current visible-reply contract with a short user-facing caption and every structured generated attachment from this event.",
+            "Keep internal task/session details private and do not copy the internal event text verbatim.",
+        ].join(" ");
+    }
+    return [
+        `${params.completionLabel[0]?.toUpperCase() ?? "T"}${params.completionLabel.slice(1)} generation task failed for the original chat.`,
+        "Follow the current visible-reply contract with a concise user-facing failure message.",
+        "Keep internal task/session details private and do not copy the internal event text verbatim.",
+    ].join(" ");
+}
+/** Creates the default microtask scheduler for detached media generation jobs. */
+export function createDefaultMediaGenerateBackgroundScheduler(params) {
+    return (work) => {
+        queueMicrotask(() => {
+            void work().catch((error) => {
+                params.onCrash(`Detached ${params.toolName} job crashed`, { error });
+            });
+        });
+    };
+}
+/** Builds the immediate tool result returned after a background media task starts. */
+export function buildMediaGenerationStartedToolResult(params) {
+    return {
+        content: [
+            {
+                type: "text",
+                text: [
+                    `Background task started for ${params.generationLabel} generation (${params.taskHandle?.taskId ?? "unknown"}). Do not call ${params.toolName} again for this request. Wait for the completion event; the completion agent will send the finished ${params.completionLabel} here when it's ready.`,
+                    ...(params.messages ?? []),
+                ]
+                    .filter((entry) => Boolean(entry))
+                    .join("\n"),
+            },
+        ],
+        details: {
+            async: true,
+            status: "started",
+            ...(params.taskHandle
+                ? {
+                    taskId: params.taskHandle.taskId,
+                    runId: params.taskHandle.runId,
+                    task: {
+                        taskId: params.taskHandle.taskId,
+                        runId: params.taskHandle.runId,
+                    },
+                }
+                : {}),
+            ...params.detailExtras,
+        },
+    };
+}
+/** Notifies an optional async-start observer and logs callback failures. */
+export async function notifyMediaGenerationAsyncTaskStarted(params) {
+    if (!params.callback) {
+        return;
+    }
+    try {
+        await params.callback(params.message);
+    }
+    catch (error) {
+        params.onFailure("Media generation async-start callback failed", {
+            toolName: params.toolName,
+            taskId: params.handle?.taskId,
+            runId: params.handle?.runId,
+            error,
+        });
+    }
+}
+/** Schedules media generation work and wires result/failure handling into task lifecycle. */
+export function scheduleMediaGenerationTaskCompletion(params) {
+    const runBackgroundWork = async () => {
+        let executed;
+        try {
+            executed = await withMediaGenerationTaskKeepalive({
+                handle: params.handle,
+                progressSummary: params.progressSummary,
+                run: params.run,
+            });
+        }
+        catch (error) {
+            try {
+                const wakeOutcome = await wakeMediaGenerationTaskCompletionWithRetry({
+                    wake: async () => await params.lifecycle.wakeTaskCompletion({
+                        config: params.config,
+                        handle: params.handle,
+                        status: "error",
+                        statusLabel: "failed",
+                        result: formatErrorMessage(error),
+                    }),
+                });
+                if (wakeOutcome.status !== "delivered") {
+                    params.onWakeFailure(`${params.toolName} failure completion delivery was not confirmed`, {
+                        taskId: params.handle?.taskId,
+                        runId: params.handle?.runId,
+                    });
+                }
+            }
+            catch (wakeError) {
+                params.onWakeFailure(`${params.toolName} failure wake failed`, {
+                    taskId: params.handle?.taskId,
+                    runId: params.handle?.runId,
+                    error: wakeError,
+                });
+            }
+            params.lifecycle.failTaskRun({ handle: params.handle, error });
+            return;
+        }
+        const recordCompletionDeliveryProgress = () => {
+            try {
+                params.lifecycle.recordTaskProgress({
+                    handle: params.handle,
+                    progressSummary: MEDIA_GENERATION_DELIVERING_COMPLETION_PROGRESS,
+                });
+            }
+            catch (error) {
+                params.onWakeFailure(`${params.toolName} completion progress update failed`, {
+                    taskId: params.handle?.taskId,
+                    runId: params.handle?.runId,
+                    error,
+                });
+            }
+        };
+        recordCompletionDeliveryProgress();
+        let terminalResult;
+        try {
+            const wakeOutcome = await wakeMediaGenerationTaskCompletionWithRetry({
+                wake: async () => await params.lifecycle.wakeTaskCompletion({
+                    config: params.config,
+                    handle: params.handle,
+                    status: "ok",
+                    statusLabel: "completed successfully",
+                    result: executed.wakeResult,
+                    attachments: executed.attachments,
+                    mediaUrls: executed.mediaUrls,
+                }),
+                // Keep both the detached-task ledger and process-local activity fresh
+                // while an exact cron continuation is still owned by its original run.
+                beforeRetry: recordCompletionDeliveryProgress,
+            });
+            if (wakeOutcome.status !== "delivered") {
+                const failureReason = "completion delivery was not confirmed after successful generation";
+                terminalResult = resolveRequiredCompletionDeliveryFailureTerminalResult(failureReason);
+                params.onWakeFailure(`${params.toolName} ${failureReason}`, {
+                    taskId: params.handle?.taskId,
+                    runId: params.handle?.runId,
+                });
+            }
+        }
+        catch (error) {
+            terminalResult = resolveRequiredCompletionDeliveryFailureTerminalResult(formatErrorMessage(error));
+            params.onWakeFailure(`${params.toolName} completion wake failed after successful generation`, {
+                taskId: params.handle?.taskId,
+                runId: params.handle?.runId,
+                error,
+            });
+        }
+        try {
+            params.lifecycle.completeTaskRun({
+                handle: params.handle,
+                provider: executed.provider,
+                model: executed.model,
+                count: executed.count,
+                terminalResult,
+            });
+        }
+        catch (error) {
+            params.onWakeFailure(`${params.toolName} completion state update failed`, {
+                taskId: params.handle?.taskId,
+                runId: params.handle?.runId,
+                error,
+            });
+            params.lifecycle.failTaskRun({
+                handle: params.handle,
+                error,
+            });
+        }
+    };
+    // Detached completion needs its own transcript lock after the parent attempt exits.
+    params.scheduleBackgroundWork(() => runWithoutOwnedSessionTranscriptWrites(runBackgroundWork));
+}
+async function wakeMediaGenerationTaskCompletion(params) {
+    if (!params.handle) {
+        return { status: "delivered" };
+    }
+    const announceId = `${params.toolName}:${params.handle.taskId}:${params.status}`;
+    const mediaUrls = Array.from(new Set([
+        ...(params.mediaUrls ?? []),
+        ...mediaUrlsFromGeneratedAttachments(params.attachments),
+    ]));
+    const internalEvents = [
+        {
+            type: "task_completion",
+            source: params.eventSource,
+            childSessionKey: `${params.toolName}:${params.handle.taskId}`,
+            childSessionId: params.handle.taskId,
+            announceType: params.announceType,
+            taskLabel: params.handle.taskLabel,
+            status: params.status,
+            statusLabel: params.statusLabel,
+            result: params.result,
+            ...(params.attachments?.length ? { attachments: params.attachments } : {}),
+            ...(mediaUrls.length ? { mediaUrls } : {}),
+            ...(params.statsLine?.trim() ? { statsLine: params.statsLine } : {}),
+            replyInstruction: buildMediaGenerationReplyInstruction({
+                status: params.status,
+                completionLabel: params.completionLabel,
+            }),
+        },
+    ];
+    const triggerMessage = formatAgentInternalEventsForPrompt(internalEvents) ||
+        `A ${params.completionLabel} generation task finished. Process the completion update now.`;
+    const delivery = await deliverSubagentAnnouncement({
+        requesterSessionKey: params.handle.requesterSessionKey,
+        requesterAgentId: params.handle.requesterAgentId,
+        targetRequesterSessionKey: params.handle.requesterSessionKey,
+        announceId,
+        triggerMessage,
+        steerMessage: triggerMessage,
+        internalEvents,
+        summaryLine: params.handle.taskLabel,
+        requesterSessionOrigin: params.handle.requesterOrigin,
+        requesterOrigin: params.handle.requesterOrigin,
+        completionDirectOrigin: params.handle.requesterOrigin,
+        directOrigin: params.handle.requesterOrigin,
+        sourceSessionKey: `${params.toolName}:${params.handle.taskId}`,
+        sourceChannel: INTERNAL_MESSAGE_CHANNEL,
+        sourceTool: params.toolName,
+        requesterIsSubagent: false,
+        expectsCompletionMessage: true,
+        bestEffortDeliver: true,
+        directIdempotencyKey: announceId,
+    });
+    if (delivery.delivered) {
+        return { status: "delivered" };
+    }
+    if (delivery.disposition === "session_queued" ||
+        delivery.reason === "completion_handoff_pending") {
+        return { status: "pending" };
+    }
+    if (delivery.disposition === "ambiguous") {
+        log.warn("Media generation completion delivery stopped after terminal fallback", {
+            taskId: params.handle.taskId,
+            runId: params.handle.runId,
+            toolName: params.toolName,
+            error: delivery.error,
+        });
+        // Send evidence makes another attempt unsafe even when the transport's
+        // terminal acknowledgment failed, so settle without risking a duplicate.
+        return { status: "delivered" };
+    }
+    if (delivery.error) {
+        log.error("Media generation completion wake failed; requester session was not woken", {
+            taskId: params.handle.taskId,
+            runId: params.handle.runId,
+            toolName: params.toolName,
+            error: delivery.error,
+        });
+    }
+    return { status: "permanent_failure" };
+}
+/** Creates a tool-specific detached media generation lifecycle facade. */
+export function createMediaGenerationTaskLifecycle(params) {
+    return {
+        createTaskRun(runParams) {
+            return createMediaGenerationTaskRun({
+                ...runParams,
+                toolName: params.toolName,
+                taskKind: params.taskKind,
+                label: params.label,
+                queuedProgressSummary: params.queuedProgressSummary,
+            });
+        },
+        recordTaskProgress(progressParams) {
+            recordMediaGenerationTaskProgress(progressParams);
+        },
+        completeTaskRun(completionParams) {
+            completeMediaGenerationTaskRun({
+                ...completionParams,
+                generatedLabel: params.generatedLabel,
+            });
+        },
+        failTaskRun(failureParams) {
+            failMediaGenerationTaskRun({
+                ...failureParams,
+                progressSummary: params.failureProgressSummary,
+            });
+        },
+        async wakeTaskCompletion(completionParams) {
+            return await wakeMediaGenerationTaskCompletion({
+                ...completionParams,
+                eventSource: params.eventSource,
+                announceType: params.announceType,
+                toolName: params.toolName,
+                completionLabel: params.completionLabel,
+            });
+        },
+    };
+}

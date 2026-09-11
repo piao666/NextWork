@@ -1,0 +1,42 @@
+import { createAssistantMessageEventStream } from "../llm/utils/event-stream.js";
+import { buildStreamErrorAssistantMessage } from "./stream-message-shared.js";
+const CUSTOM_API_SOURCE_PREFIX = "openclaw-custom-api:";
+/** Returns the registry source id used for a custom API stream function. */
+function getCustomApiRegistrySourceId(api) {
+    return `${CUSTOM_API_SOURCE_PREFIX}${api}`;
+}
+function adaptCustomStream(model, stream) {
+    if (!(stream instanceof Promise)) {
+        return stream;
+    }
+    const adapted = createAssistantMessageEventStream();
+    void (async () => {
+        try {
+            // Registry providers must return a stream immediately, while plugin
+            // hooks may resolve one lazily. Bridge that lifecycle at the boundary.
+            const resolved = await stream;
+            for await (const event of resolved) {
+                adapted.push(event);
+            }
+            adapted.end(await resolved.result());
+        }
+        catch (error) {
+            const errorMessage = error instanceof Error ? error.message : String(error);
+            const message = buildStreamErrorAssistantMessage({ model, errorMessage });
+            adapted.push({ type: "error", reason: "error", error: message });
+        }
+    })();
+    return adapted;
+}
+/** Registers a custom API stream function when no provider already owns it. */
+export function ensureCustomApiRegistered(registry, api, streamFn) {
+    if (registry.getApiProvider(api)) {
+        return false;
+    }
+    registry.registerApiProvider({
+        api,
+        stream: (model, context, options) => adaptCustomStream(model, streamFn(model, context, options)),
+        streamSimple: (model, context, options) => adaptCustomStream(model, streamFn(model, context, options)),
+    }, getCustomApiRegistrySourceId(api));
+    return true;
+}

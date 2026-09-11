@@ -85,3 +85,8 @@ win-resources.tar
 unpack-cfmind.cjs
 .claude-backup/
 release-lockfree/
+
+# Debug scripts and throwaway artifacts (local-only, not part of the codebase)
+_tmp_*
+delpaths.txt
+electron-smoke.log

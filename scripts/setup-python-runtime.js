@@ -16,7 +16,6 @@ const path = require('path');
 const { Readable } = require('stream');
 const { pipeline } = require('stream/promises');
 const { spawnSync } = require('child_process');
-const extractZip = require('extract-zip');
 
 const PROJECT_ROOT = path.resolve(__dirname, '..');
 const OUTPUT_DIR = path.join(PROJECT_ROOT, 'resources', 'python-win');
@@ -488,6 +487,34 @@ function runCommand(command, args, options = {}) {
   }
 }
 
+// Extract a .zip with OS-native tooling instead of extract-zip. extract-zip
+// 2.0.1 (yauzl 2.10.0) dead-hangs on modern Node — openReadStream never fires
+// its callback after the first entry, the event loop has no live handles, and
+// the promise never settles (verified against the official python.org embed
+// archive on Node 24; enumeration via yauzl works, so the archive itself is
+// healthy). Windows ships bsdtar as System32\tar.exe which reads .zip
+// natively (Win10 1803+); macOS ships the same bsdtar. Linux GNU tar cannot
+// read zip, so use unzip with a python3 zipfile fallback. Use the absolute
+// System32 path on Windows so a MSYS/GNU tar earlier on PATH cannot win.
+function extractArchiveWithSystemTools(archivePath, dir) {
+  fs.mkdirSync(dir, { recursive: true });
+  if (process.platform === 'win32') {
+    const systemTar = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
+    const tarCommand = fs.existsSync(systemTar) ? systemTar : 'tar';
+    runCommand(tarCommand, ['-xf', archivePath, '-C', dir]);
+    return;
+  }
+  if (process.platform === 'darwin') {
+    runCommand('tar', ['-xf', archivePath, '-C', dir]);
+    return;
+  }
+  try {
+    runCommand('unzip', ['-q', archivePath, '-d', dir]);
+  } catch {
+    runCommand('python3', ['-m', 'zipfile', '-e', archivePath, dir]);
+  }
+}
+
 function enableSitePackages(rootDir) {
   const pthCandidates = fs.readdirSync(rootDir).filter((name) => name.endsWith('._pth'));
   if (pthCandidates.length === 0) {
@@ -579,7 +606,7 @@ async function bootstrapRuntimeOnWindows() {
 async function extractArchiveToRuntime(archivePath) {
   const tempRoot = fs.mkdtempSync(path.join(PROJECT_ROOT, 'tmp-python-runtime-'));
   try {
-    await extractZip(archivePath, { dir: tempRoot });
+    extractArchiveWithSystemTools(archivePath, tempRoot);
     const runtimeRoot = findRuntimeRoot(tempRoot);
     if (!runtimeRoot) {
       throw new Error('Could not locate python runtime root after extraction.');

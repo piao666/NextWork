@@ -1,0 +1,66 @@
+import { normalizeConversationReadInvocationOrigin, } from "../channels/plugins/conversation-read-origin.js";
+import { normalizeDeliveryContext } from "../utils/delivery-context.shared.js";
+import { resolveAgentWorkspaceDir, resolveSessionAgentIds } from "./agent-scope.js";
+import { modelKey } from "./model-ref-shared.js";
+import { resolveWorkspaceRoot } from "./workspace-dir.js";
+/** Resolves plugin-tool context inputs from runtime options and config state. */
+export function resolveOpenClawPluginToolInputs(params) {
+    const { options, resolvedConfig, runtimeConfig, getRuntimeConfig } = params;
+    const { sessionAgentId } = resolveSessionAgentIds({
+        sessionKey: options?.agentSessionKey,
+        config: resolvedConfig,
+        agentId: options?.requesterAgentIdOverride,
+    });
+    const inferredWorkspaceDir = options?.workspaceDir || !resolvedConfig
+        ? undefined
+        : resolveAgentWorkspaceDir(resolvedConfig, sessionAgentId);
+    const workspaceDir = resolveWorkspaceRoot(options?.workspaceDir ?? inferredWorkspaceDir);
+    const modelProvider = options?.modelProvider?.trim();
+    const modelId = options?.modelId?.trim();
+    const activeModel = modelProvider || modelId
+        ? {
+            ...(modelProvider ? { provider: modelProvider } : {}),
+            ...(modelId ? { modelId } : {}),
+            ...(modelProvider && modelId ? { modelRef: modelKey(modelProvider, modelId) } : {}),
+        }
+        : undefined;
+    // Delivery context is normalized once here so plugin tools receive the same
+    // channel/account/thread shape as gateway-delivered agent tools.
+    const deliveryContext = normalizeDeliveryContext({
+        channel: options?.agentChannel,
+        to: options?.agentTo ?? options?.currentMessagingTarget ?? options?.currentChannelId,
+        accountId: options?.agentAccountId,
+        threadId: options?.agentThreadId,
+    });
+    return {
+        context: {
+            config: options?.config,
+            runtimeConfig,
+            getRuntimeConfig,
+            fsPolicy: options?.fsPolicy,
+            workspaceDir,
+            agentDir: options?.agentDir,
+            agentId: sessionAgentId,
+            sessionKey: options?.agentSessionKey,
+            sessionId: options?.sessionId,
+            toolBindings: options?.toolBindings,
+            activeProjectKeys: options?.activeProjectKeys,
+            conversationRecall: options?.conversationRecall,
+            activeModel,
+            browser: {
+                sandboxBridgeUrl: options?.sandboxBrowserBridgeUrl,
+                allowHostControl: options?.allowHostBrowserControl,
+            },
+            messageChannel: options?.agentChannel,
+            agentAccountId: options?.agentAccountId,
+            deliveryContext,
+            nativeChannelId: options?.nativeChannelId,
+            requesterSenderId: options?.requesterSenderId ?? undefined,
+            senderIsOwner: options?.senderIsOwner,
+            conversationReadOrigin: normalizeConversationReadInvocationOrigin(options?.conversationReadOrigin),
+            sandboxed: options?.sandboxed,
+            oneShotCliRun: options?.oneShotCliRun,
+        },
+        allowGatewaySubagentBinding: options?.allowGatewaySubagentBinding,
+    };
+}

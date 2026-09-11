@@ -1,0 +1,282 @@
+import { createLazyAcpElicitationHandler } from "../../auto-reply/reply/acp-elicitation-handler-lazy.js";
+import { resolveInlineAgentImageAttachments } from "../../auto-reply/reply/agent-turn-attachments.js";
+import { recordAgentRunTerminalOutcome } from "../../channels/turn/agent-run-terminal-outcome.js";
+import { assertAgentRunLifecycleGenerationCurrent } from "../../infra/agent-events.js";
+import { registerAgentRunContext } from "../../infra/agent-run-registry.js";
+import { formatErrorMessage } from "../../infra/errors.js";
+import { createSubsystemLogger } from "../../logging/subsystem.js";
+import { normalizeAgentId, resolveAgentIdFromSessionKey } from "../../routing/session-key.js";
+import { getAdmittedRunDelegatedAuthority, } from "../admitted-run-context.js";
+import { buildAgentRunTerminalOutcomeFromLifecycleEvent, classifyAgentRunTerminalOutcome, } from "../agent-run-terminal-outcome.js";
+import { prepareInternalSessionEffectsSession } from "../internal-session-effects.js";
+import { isAgentRunRestartAbortReason } from "../run-termination.js";
+import { applyAgentRunAbortMetadata } from "./lifecycle.js";
+import { loadAcpPolicyRuntime, loadAcpRuntimeErrorsRuntime, loadAcpSessionIdentifiersRuntime, loadAttemptExecutionRuntime, loadDeliveryRuntime, } from "./runtime-loaders.js";
+import { resolveInternalSessionEffectsSource } from "./session-helpers.js";
+const log = createSubsystemLogger("agents/agent-command");
+export async function runAcpAgentCommand(params) {
+    const attemptExecutionRuntime = await loadAttemptExecutionRuntime();
+    const acpToolTracker = attemptExecutionRuntime.createAcpToolLifecycleTracker();
+    const startedAt = Date.now();
+    registerAgentRunContext(params.runId, {
+        sessionKey: params.sessionKey,
+        sessionId: params.sessionId,
+        agentId: params.sessionAgentId,
+        lifecycleGeneration: params.lifecycleGeneration,
+        ...(params.suppressVisibleSessionEffects ? { isControlUiVisible: false } : {}),
+    });
+    attemptExecutionRuntime.emitAcpLifecycleStart({
+        runId: params.runId,
+        startedAt,
+        agentId: params.sessionAgentId,
+        lifecycleGeneration: params.lifecycleGeneration,
+    });
+    const visibleTextAccumulator = attemptExecutionRuntime.createAcpVisibleTextAccumulator();
+    let stopReason;
+    let resultStatus;
+    let terminalOutcome;
+    try {
+        const { resolveAcpAgentPolicyError, resolveAcpDispatchPolicyError, resolveAcpExplicitTurnPolicyError, } = await loadAcpPolicyRuntime();
+        const turnPolicyError = params.opts.acpTurnSource === "manual_spawn"
+            ? resolveAcpExplicitTurnPolicyError(params.cfg)
+            : resolveAcpDispatchPolicyError(params.cfg);
+        if (turnPolicyError) {
+            terminalOutcome = "blocked";
+            throw turnPolicyError;
+        }
+        const acpAgent = normalizeAgentId(params.acpResolution.meta.agent || resolveAgentIdFromSessionKey(params.sessionKey));
+        const agentPolicyError = resolveAcpAgentPolicyError(params.cfg, acpAgent);
+        if (agentPolicyError) {
+            terminalOutcome = "blocked";
+            throw agentPolicyError;
+        }
+        const acpImageAttachments = resolveInlineAgentImageAttachments(params.opts.images);
+        assertAgentRunLifecycleGenerationCurrent(params.lifecycleGeneration);
+        const admittedRunContext = await params.preparedRunAdmission.admit("acp");
+        const isElicitationActive = () => {
+            if (params.opts.abortSignal?.aborted === true ||
+                getAdmittedRunDelegatedAuthority(admittedRunContext) === undefined) {
+                return false;
+            }
+            try {
+                assertAgentRunLifecycleGenerationCurrent(params.lifecycleGeneration);
+                return true;
+            }
+            catch {
+                return false;
+            }
+        };
+        const onElicitation = createLazyAcpElicitationHandler({
+            sourceSessionKey: params.opts.inputProvenance?.sourceSessionKey ?? params.sessionKey,
+            targetSessionKey: params.sessionKey,
+            outerRequestId: params.runId,
+            agentId: params.sessionAgentId,
+            runId: params.runId,
+            delivery: {
+                deliver: async (_kind, payload) => {
+                    if (!isElicitationActive()) {
+                        throw new Error("ACP input request is no longer active.");
+                    }
+                    if (payload.text) {
+                        attemptExecutionRuntime.emitAcpRuntimeEvent({
+                            runId: params.runId,
+                            toolTracker: acpToolTracker,
+                            sessionKey: params.sessionKey,
+                            agentId: params.sessionAgentId,
+                            abortSignal: params.opts.abortSignal,
+                            event: { type: "status", text: payload.text, tag: "elicitation" },
+                        });
+                    }
+                    return true;
+                },
+            },
+            isActive: isElicitationActive,
+        });
+        await params.acpManager.runTurn({
+            admittedRunContext,
+            cfg: params.cfg,
+            sessionKey: params.sessionKey,
+            provenance: params.provenance,
+            text: params.body,
+            attachments: acpImageAttachments.length > 0 ? acpImageAttachments : undefined,
+            mode: "prompt",
+            requestId: params.runId,
+            signal: params.opts.abortSignal,
+            onElicitation,
+            onBeforePrompt: async () => {
+                const recorder = params.opts.userTurnTranscriptRecorder;
+                if (recorder && !recorder.hasPersisted() && !(await recorder.persistApproved())) {
+                    throw new Error("ACP input could not enter the session transcript");
+                }
+                params.opts.onExecutionStarted?.();
+            },
+            onLifecycle: (event) => {
+                if (event.type === "prompt_submitted") {
+                    attemptExecutionRuntime.emitAcpPromptSubmitted({
+                        runId: params.runId,
+                        sessionKey: params.sessionKey,
+                        at: event.at,
+                    });
+                }
+            },
+            onEvent: (event) => {
+                if (event.type !== "text_delta") {
+                    attemptExecutionRuntime.emitAcpRuntimeEvent({
+                        runId: params.runId,
+                        toolTracker: acpToolTracker,
+                        sessionKey: params.sessionKey,
+                        agentId: params.sessionAgentId,
+                        abortSignal: params.opts.abortSignal,
+                        event,
+                    });
+                }
+                if (event.type === "done") {
+                    stopReason = event.stopReason;
+                    resultStatus = event.status;
+                    return;
+                }
+                if (event.type !== "text_delta" ||
+                    (event.stream && event.stream !== "output") ||
+                    !event.text) {
+                    return;
+                }
+                const visibleUpdate = visibleTextAccumulator.consume(event.text);
+                if (visibleUpdate) {
+                    attemptExecutionRuntime.emitAcpAssistantDelta({
+                        runId: params.runId,
+                        text: visibleUpdate.text,
+                        delta: visibleUpdate.delta,
+                    });
+                }
+            },
+        });
+        if (isAgentRunRestartAbortReason(params.opts.abortSignal?.reason)) {
+            throw params.opts.abortSignal?.reason;
+        }
+    }
+    catch (error) {
+        const { toAcpRuntimeError } = await loadAcpRuntimeErrorsRuntime();
+        const acpError = toAcpRuntimeError({
+            error,
+            fallbackCode: "ACP_TURN_FAILED",
+            fallbackMessage: "ACP turn failed before completion.",
+        });
+        attemptExecutionRuntime.emitAcpLifecycleError({
+            runId: params.runId,
+            toolTracker: acpToolTracker,
+            error: acpError,
+            sessionKey: params.sessionKey,
+            agentId: params.sessionAgentId,
+            lifecycleGeneration: params.lifecycleGeneration,
+            abortSignal: params.opts.abortSignal,
+            ...(terminalOutcome ? { terminalOutcome } : {}),
+        });
+        throw acpError;
+    }
+    const finalTextRaw = visibleTextAccumulator.finalizeRaw();
+    const finalText = visibleTextAccumulator.finalize();
+    const terminalReply = visibleTextAccumulator.finalizeReplySnapshot();
+    let sessionEntry = params.sessionEntry;
+    try {
+        const { resolveAcpSessionCwd } = await loadAcpSessionIdentifiersRuntime();
+        const internalSource = params.suppressVisibleSessionEffects
+            ? resolveInternalSessionEffectsSource({
+                agentId: params.sessionAgentId,
+                sessionId: params.sessionId,
+                sessionKey: params.sessionKey,
+                storePath: params.storePath,
+            })
+            : undefined;
+        const internalTarget = params.suppressVisibleSessionEffects
+            ? await prepareInternalSessionEffectsSession({
+                agentId: params.sessionAgentId,
+                cwd: resolveAcpSessionCwd(params.acpResolution.meta) ?? params.workspaceDir,
+                runId: params.runId,
+                source: internalSource,
+                storePath: params.storePath,
+            })
+            : undefined;
+        params.trackInternalModelRunTarget(internalTarget);
+        const transcriptResult = await attemptExecutionRuntime.persistAcpTurnTranscript({
+            body: params.body,
+            transcriptBody: params.transcriptBody,
+            userTurnTranscriptRecorder: params.opts.userTurnTranscriptRecorder,
+            ...(!params.opts.userTurnTranscriptRecorder &&
+                params.opts.suppressPromptPersistence !== true &&
+                params.opts.transcriptMedia?.length
+                ? {
+                    userInput: {
+                        text: params.transcriptBody,
+                        media: params.opts.transcriptMedia,
+                    },
+                }
+                : {}),
+            finalText: finalTextRaw,
+            sessionId: internalTarget?.sessionId ?? params.sessionId,
+            sessionKey: internalTarget?.sessionKey ?? params.sessionKey,
+            sessionEntry: internalTarget?.sessionEntry ?? sessionEntry,
+            sessionStore: params.suppressVisibleSessionEffects ? undefined : params.sessionStore,
+            storePath: internalTarget?.storePath ?? params.storePath,
+            sessionAgentId: internalTarget?.agentId ?? params.sessionAgentId,
+            threadId: params.opts.threadId,
+            sessionCwd: resolveAcpSessionCwd(params.acpResolution.meta) ?? params.workspaceDir,
+            config: params.cfg,
+        });
+        if (!internalTarget) {
+            sessionEntry = transcriptResult.sessionEntry;
+        }
+    }
+    catch (error) {
+        log.warn(`ACP transcript persistence failed for ${params.sessionKey}: ${formatErrorMessage(error)}`);
+    }
+    const restartAbortReason = params.opts.abortSignal?.reason;
+    if (isAgentRunRestartAbortReason(restartAbortReason)) {
+        attemptExecutionRuntime.emitAcpLifecycleError({
+            runId: params.runId,
+            toolTracker: acpToolTracker,
+            error: restartAbortReason,
+            sessionKey: params.sessionKey,
+            agentId: params.sessionAgentId,
+            lifecycleGeneration: params.lifecycleGeneration,
+            abortSignal: params.opts.abortSignal,
+        });
+        throw restartAbortReason;
+    }
+    attemptExecutionRuntime.emitAcpLifecycleEnd({
+        runId: params.runId,
+        toolTracker: acpToolTracker,
+        agentId: params.sessionAgentId,
+        lifecycleGeneration: params.lifecycleGeneration,
+        abortSignal: params.opts.abortSignal,
+        stopReason,
+        resultStatus,
+        terminalReply,
+    });
+    const result = applyAgentRunAbortMetadata(attemptExecutionRuntime.buildAcpResult({
+        payloadText: finalText,
+        terminalReply,
+        startedAt,
+        stopReason,
+        resultStatus,
+        abortSignal: params.opts.abortSignal,
+    }), params.opts.abortSignal);
+    const { deliverAgentCommandResult } = await loadDeliveryRuntime();
+    const deliveryResult = await deliverAgentCommandResult({
+        cfg: params.cfg,
+        deps: params.deps,
+        runtime: params.runtime,
+        opts: params.opts,
+        outboundSession: params.outboundSession,
+        sessionEntry,
+        result,
+        payloads: result.payloads,
+        assertDeliveryCurrent: () => assertAgentRunLifecycleGenerationCurrent(params.lifecycleGeneration),
+    });
+    // Use the owner's status and current signal: delivery may outlive the result snapshot.
+    const outcome = buildAgentRunTerminalOutcomeFromLifecycleEvent({
+        phase: "end",
+        data: { status: resultStatus, stopReason },
+        abortSignal: params.opts.abortSignal,
+    });
+    return recordAgentRunTerminalOutcome(deliveryResult, classifyAgentRunTerminalOutcome(outcome) === "success" ? "completed" : "failed");
+}

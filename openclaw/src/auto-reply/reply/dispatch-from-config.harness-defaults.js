@@ -1,0 +1,234 @@
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import { resolveSessionAgentId } from "../../agents/agent-scope.js";
+import { selectAgentHarness } from "../../agents/harness/selection.js";
+import { buildModelAliasIndex, resolveDefaultModelForAgent, resolveModelRefFromString, } from "../../agents/model-selection.js";
+import { resolveSessionRuntimeOverrideForProvider } from "../../agents/session-runtime-compat.js";
+import { resolveChannelModelOverride } from "../../channels/model-overrides.js";
+import { logVerbose } from "../../globals.js";
+import { formatErrorMessage } from "../../infra/errors.js";
+import { resolveStoredModelOverride } from "../../sessions/stored-model-overrides.js";
+import { sessionDeliveryChannel, sessionDeliveryOrigin, } from "../../utils/delivery-context.shared.js";
+import { isNativeCommandTurn, resolveCommandTurnContext } from "../command-turn-context.js";
+import { normalizeVerboseLevel } from "../thinking.js";
+import { loadSessionStoreEntry, resolveSessionStorePathCore, } from "./dispatch-from-config.runtime.js";
+export function createShouldEmitVerboseProgress(params) {
+    const resolveCurrentExplicitLevel = () => {
+        if (params.sessionKey && params.storePath) {
+            try {
+                const entry = loadSessionStoreEntry({
+                    ...(params.agentId ? { agentId: params.agentId } : {}),
+                    storePath: params.storePath,
+                    sessionKey: params.sessionKey,
+                    readConsistency: "latest",
+                    clone: false,
+                });
+                return normalizeVerboseLevel(entry?.verboseLevel ?? "");
+            }
+            catch {
+                // Ignore transient store read failures and fall back to the current dispatch snapshot.
+            }
+        }
+        return normalizeVerboseLevel(params.initialExplicitLevel ?? "");
+    };
+    const resolveLevel = () => {
+        const explicitLevel = resolveCurrentExplicitLevel();
+        if (explicitLevel) {
+            return explicitLevel;
+        }
+        return normalizeVerboseLevel(params.fallbackLevel) ?? "off";
+    };
+    return {
+        shouldEmit: () => resolveLevel() !== "off",
+        shouldEmitFull: () => resolveLevel() === "full",
+    };
+}
+function resolveHarnessDefaultChannel(params) {
+    const originatingChannel = typeof params.ctx.OriginatingChannel === "string" ? params.ctx.OriginatingChannel : undefined;
+    return (sessionDeliveryChannel(params.entry) ??
+        originatingChannel ??
+        params.ctx.Provider ??
+        params.ctx.Surface);
+}
+function resolveHarnessDefaultParentSessionKey(params) {
+    return (params.entry?.parentSessionKey ??
+        params.ctx.ModelParentSessionKey ??
+        params.ctx.ParentSessionKey);
+}
+export function resolveTurnModelOverride(replyOptions) {
+    if (replyOptions?.isHeartbeat !== true) {
+        return undefined;
+    }
+    return normalizeOptionalString(replyOptions.heartbeatModelOverride);
+}
+function resolveChannelModelCandidate(params) {
+    if (!params.cfg.channels?.modelByChannel) {
+        return undefined;
+    }
+    const channel = resolveHarnessDefaultChannel({
+        ctx: params.ctx,
+        entry: params.entry,
+    });
+    const channelModelOverride = resolveChannelModelOverride({
+        cfg: params.cfg,
+        channel,
+        groupId: params.entry?.groupId,
+        groupChatType: params.entry?.chatType ?? params.ctx.ChatType,
+        groupChannel: params.entry?.groupChannel ?? params.ctx.GroupChannel,
+        groupSubject: params.entry?.subject ?? params.ctx.GroupSubject,
+        parentSessionKey: params.parentSessionKey,
+        directUserIds: [
+            sessionDeliveryOrigin(params.entry)?.nativeDirectUserId,
+            sessionDeliveryOrigin(params.entry)?.from,
+            sessionDeliveryOrigin(params.entry)?.to,
+            params.ctx.OriginatingTo,
+            params.ctx.From,
+            params.ctx.SenderId,
+        ],
+    });
+    if (!channelModelOverride) {
+        return undefined;
+    }
+    return resolveModelRefFromString({
+        raw: channelModelOverride.model,
+        defaultProvider: params.defaultProvider,
+        aliasIndex: params.aliasIndex,
+    })?.ref;
+}
+function resolveStoredModelCandidate(params) {
+    const storedModelRef = resolveStoredModelOverride({
+        loadSessionEntry: (sessionKey) => {
+            const agentId = resolveSessionAgentId({
+                sessionKey,
+                config: params.cfg,
+                fallbackAgentId: params.sessionAgentId,
+            });
+            const storePath = resolveSessionStorePathCore(params.cfg.session?.store, { agentId });
+            return loadSessionStoreEntry({
+                agentId,
+                storePath,
+                sessionKey,
+                readConsistency: "latest",
+                clone: false,
+            });
+        },
+        sessionEntry: params.entry,
+        sessionStore: params.sessionStore,
+        sessionKey: params.sessionKey,
+        parentSessionKey: params.parentSessionKey,
+        defaultProvider: params.defaultProvider,
+    });
+    if (!storedModelRef) {
+        return undefined;
+    }
+    return {
+        provider: storedModelRef.provider ?? params.defaultProvider,
+        model: storedModelRef.model,
+    };
+}
+function resolveModelOverrideCandidate(params) {
+    if (!params.modelOverride) {
+        return undefined;
+    }
+    return resolveModelRefFromString({
+        raw: params.modelOverride,
+        defaultProvider: params.defaultProvider,
+        aliasIndex: params.aliasIndex,
+    })?.ref;
+}
+/**
+ * Resolves the configured visible-replies mode plus the guarded harness
+ * default. One owner for dispatch and synthetic-turn binding facts: both must
+ * derive the same session-stable delivery mode or CLI session bindings
+ * ping-pong across turn kinds (#121485).
+ */
+export function resolveVisibleRepliesPolicy(params) {
+    const configuredVisibleReplies = params.chatType === "group" || params.chatType === "channel"
+        ? (params.cfg.messages?.groupChat?.visibleReplies ?? params.cfg.messages?.visibleReplies)
+        : params.cfg.messages?.visibleReplies;
+    const harnessDefaultVisibleReplies = configuredVisibleReplies === undefined &&
+        params.chatType !== "group" &&
+        params.chatType !== "channel"
+        ? resolveHarnessSourceVisibleRepliesDefault({
+            cfg: params.cfg,
+            ctx: params.ctx,
+            entry: params.entry,
+            sessionAgentId: params.sessionAgentId,
+            sessionKey: params.sessionKey,
+            sessionStore: params.sessionStore,
+            turnModelOverride: params.turnModelOverride,
+        })
+        : undefined;
+    return { configuredVisibleReplies, harnessDefaultVisibleReplies };
+}
+function resolveHarnessSourceVisibleRepliesDefault(params) {
+    if (isNativeCommandTurn(resolveCommandTurnContext(params.ctx))) {
+        return undefined;
+    }
+    try {
+        const defaultModelRef = resolveDefaultModelForAgent({
+            cfg: params.cfg,
+            agentId: params.sessionAgentId,
+        });
+        const aliasIndex = buildModelAliasIndex({
+            cfg: params.cfg,
+            agentId: params.sessionAgentId,
+            defaultProvider: defaultModelRef.provider,
+        });
+        const parentSessionKey = resolveHarnessDefaultParentSessionKey(params);
+        const channelModelCandidate = resolveChannelModelCandidate({
+            aliasIndex,
+            cfg: params.cfg,
+            ctx: params.ctx,
+            defaultProvider: defaultModelRef.provider,
+            entry: params.entry,
+            parentSessionKey,
+        });
+        const storedModelCandidate = resolveStoredModelCandidate({
+            cfg: params.cfg,
+            defaultProvider: defaultModelRef.provider,
+            entry: params.entry,
+            parentSessionKey,
+            sessionAgentId: params.sessionAgentId,
+            sessionKey: params.sessionKey,
+            sessionStore: params.sessionStore,
+        });
+        const turnModelCandidate = resolveModelOverrideCandidate({
+            aliasIndex,
+            defaultProvider: defaultModelRef.provider,
+            modelOverride: params.turnModelOverride,
+        });
+        const resolveCandidateDefault = (candidate) => {
+            const agentHarnessRuntimeOverride = resolveSessionRuntimeOverrideForProvider({
+                provider: candidate.provider,
+                entry: params.entry,
+                cfg: params.cfg,
+            });
+            const harness = selectAgentHarness({
+                provider: candidate.provider,
+                modelId: candidate.model,
+                config: params.cfg,
+                agentId: params.sessionAgentId,
+                sessionKey: params.sessionKey,
+                agentHarnessId: params.entry?.modelSelectionLocked === true ? params.entry.agentHarnessId : undefined,
+                agentHarnessRuntimeOverride,
+            });
+            return (harness.deliveryDefaults?.visibleReplies ?? harness.deliveryDefaults?.sourceVisibleReplies);
+        };
+        const selectedModelCandidate = turnModelCandidate ?? storedModelCandidate ?? channelModelCandidate;
+        if (selectedModelCandidate) {
+            return resolveCandidateDefault(selectedModelCandidate);
+        }
+        const sourceProvider = normalizeOptionalString(sessionDeliveryOrigin(params.entry)?.provider ?? params.ctx.Provider ?? params.ctx.Surface);
+        if (sourceProvider) {
+            const sourceDefault = resolveCandidateDefault({ provider: sourceProvider });
+            if (sourceDefault) {
+                return sourceDefault;
+            }
+        }
+        return resolveCandidateDefault(defaultModelRef);
+    }
+    catch (error) {
+        logVerbose(`dispatch-from-config: could not resolve harness visible-reply defaults: ${formatErrorMessage(error)}`);
+        return undefined;
+    }
+}

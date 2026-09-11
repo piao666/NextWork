@@ -1,0 +1,121 @@
+/**
+ * Realtime voice consult-question extraction and result summarization helpers.
+ *
+ * These utilities connect Talk tool calls to spoken follow-up answers by
+ * pulling human-readable questions/results out of provider-owned payloads.
+ */
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
+import { readTrimmedStringAlias } from "../utils/string-readers.js";
+const REALTIME_VOICE_CONSULT_QUESTION_STOPWORDS = new Set([
+    "a",
+    "an",
+    "and",
+    "are",
+    "can",
+    "check",
+    "could",
+    "for",
+    "in",
+    "is",
+    "it",
+    "look",
+    "me",
+    "of",
+    "on",
+    "or",
+    "please",
+    "see",
+    "that",
+    "the",
+    "this",
+    "to",
+    "would",
+    "you",
+]);
+const DEFAULT_REALTIME_VOICE_CONSULT_QUESTION_KEYS = ["question", "prompt", "query", "task"];
+const DEFAULT_REALTIME_VOICE_SPEAKABLE_RESULT_KEYS = ["text", "result", "output", "error"];
+const DEFAULT_REALTIME_VOICE_SPEAKABLE_RESULT_MAX_CHARS = 1800;
+/** Read the consult question from a raw string or selected object keys. */
+export function readRealtimeVoiceConsultQuestion(args, keys = DEFAULT_REALTIME_VOICE_CONSULT_QUESTION_KEYS) {
+    if (typeof args === "string") {
+        return normalizeOptionalString(args);
+    }
+    if (!args || typeof args !== "object" || Array.isArray(args)) {
+        return undefined;
+    }
+    return readTrimmedStringAlias(args, keys);
+}
+/** Normalize consult questions for stable matching across punctuation/casing. */
+export function normalizeRealtimeVoiceConsultQuestion(value) {
+    return (value
+        ?.toLowerCase()
+        .replace(/[^\p{L}\p{N}]+/gu, " ")
+        .replace(/\s+/gu, " ")
+        .trim() || undefined);
+}
+/** Compare two consult questions with exact, containment, and token-overlap matching. */
+export function matchRealtimeVoiceConsultQuestions(left, right, options = {}) {
+    const normalizedLeft = normalizeRealtimeVoiceConsultQuestion(left);
+    const normalizedRight = normalizeRealtimeVoiceConsultQuestion(right);
+    if (!normalizedLeft || !normalizedRight) {
+        return false;
+    }
+    // Containment catches common provider rewrites such as adding "please" or
+    // "can you" around the same short question.
+    if (normalizedLeft === normalizedRight ||
+        normalizedLeft.includes(normalizedRight) ||
+        normalizedRight.includes(normalizedLeft)) {
+        return true;
+    }
+    const leftTokens = realtimeVoiceConsultQuestionTokens(normalizedLeft);
+    const rightTokens = realtimeVoiceConsultQuestionTokens(normalizedRight);
+    if (leftTokens.size === 0 || rightTokens.size === 0) {
+        return false;
+    }
+    let overlap = 0;
+    for (const token of leftTokens) {
+        if (rightTokens.has(token)) {
+            overlap += 1;
+        }
+    }
+    const minTokenOverlapCount = options.minTokenOverlapCount ?? 2;
+    if (overlap < minTokenOverlapCount) {
+        return false;
+    }
+    const minTokenOverlapRatio = options.minTokenOverlapRatio ?? 0.6;
+    return overlap / Math.min(leftTokens.size, rightTokens.size) >= minTokenOverlapRatio;
+}
+/** Extract a bounded speakable string from a tool result payload. */
+export function readSpeakableRealtimeVoiceToolResult(result, options = {}) {
+    if (typeof result === "string") {
+        return limitSpeakableRealtimeVoiceToolResult(result, options.maxChars);
+    }
+    if (!result || typeof result !== "object" || Array.isArray(result)) {
+        return undefined;
+    }
+    const record = result;
+    const keys = options.keys ?? DEFAULT_REALTIME_VOICE_SPEAKABLE_RESULT_KEYS;
+    const value = readTrimmedStringAlias(record, keys);
+    return value ? limitSpeakableRealtimeVoiceToolResult(value, options.maxChars) : undefined;
+}
+function realtimeVoiceConsultQuestionTokens(value) {
+    // Drop short/stopword tokens so overlap is based on the semantic parts of the
+    // question instead of assistant boilerplate.
+    return new Set(value
+        .split(/[^\p{L}\p{N}]+/gu)
+        .map((token) => token.trim())
+        .filter((token) => token.length >= 2 && !REALTIME_VOICE_CONSULT_QUESTION_STOPWORDS.has(token)));
+}
+function limitSpeakableRealtimeVoiceToolResult(value, maxChars = DEFAULT_REALTIME_VOICE_SPEAKABLE_RESULT_MAX_CHARS) {
+    const trimmed = value.trim();
+    if (!trimmed) {
+        return undefined;
+    }
+    if (trimmed.length <= maxChars) {
+        return trimmed;
+    }
+    // Reserve space for the marker so callers can keep audio replies under a
+    // provider or UX limit without losing the truncation signal.
+    return `${truncateUtf16Safe(trimmed, Math.max(0, maxChars - 16)).trimEnd()} [truncated]`;
+}

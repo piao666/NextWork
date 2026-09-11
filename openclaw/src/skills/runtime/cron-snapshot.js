@@ -1,0 +1,32 @@
+import { createLazyImportLoader } from "../../shared/lazy-promise.js";
+const skillsSnapshotRuntimeLoader = createLazyImportLoader(() => import("./cron-snapshot.runtime.js"));
+async function loadSkillsSnapshotRuntime() {
+    return await skillsSnapshotRuntimeLoader.load();
+}
+export async function resolveCronSkillsSnapshot(params) {
+    if (params.isFastTestEnv) {
+        // Fast unit-test mode skips filesystem scans and snapshot refresh writes.
+        return params.existingSnapshot ?? { prompt: "", skills: [] };
+    }
+    const runtime = await loadSkillsSnapshotRuntime();
+    const skillFilter = runtime.resolveEffectiveAgentSkillFilter(params.config, params.agentId);
+    const nodeSkills = runtime.resolveNodeExecEligibility({
+        cfg: params.config,
+        agentId: params.agentId,
+    });
+    return runtime.resolveReusableWorkspaceSkillSnapshot({
+        workspaceDir: params.workspaceDir,
+        config: params.config,
+        agentId: params.agentId,
+        existingSnapshot: params.existingSnapshot,
+        skillFilter,
+        eligibility: {
+            nodeSkills,
+            remote: runtime.getRemoteSkillEligibility({
+                advertiseExecNode: nodeSkills.canExec,
+            }),
+        },
+        watch: false,
+        hydrateExisting: false,
+    }).snapshot;
+}

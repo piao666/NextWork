@@ -1,0 +1,19 @@
+import { streamSimple } from "../../stream.js";
+import { streamWithPayloadPatch } from "./stream-payload-utils.js";
+/**
+ * Inject `tool_stream=true` so tool-call deltas stream in real time.
+ * Providers can disable this by setting `params.tool_stream=false`.
+ *
+ * @deprecated Provider-owned stream helper; do not use from third-party plugins.
+ */
+export function createToolStreamWrapper(baseStreamFn, enabled) {
+    const underlying = baseStreamFn ?? streamSimple;
+    return (model, context, options) => {
+        if (!enabled) {
+            return underlying(model, context, options);
+        }
+        return streamWithPayloadPatch(underlying, model, context, options, (payloadObj) => {
+            payloadObj.tool_stream = true;
+        });
+    };
+}

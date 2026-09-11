@@ -1,0 +1,153 @@
+import { normalizeOptionalLowercaseString, normalizeOptionalString, } from "@openclaw/normalization-core/string-coerce";
+import { readAcpSessionMeta } from "../../../acp/runtime/session-meta.js";
+import { resolveSessionStorePathCore } from "../../../config/sessions/paths.js";
+import { listSessionEntriesReadOnly, loadSessionEntryReadOnly, resolveSessionTranscriptRuntimeTarget, } from "../../../config/sessions/session-accessor.js";
+import { formatErrorMessage } from "../../../infra/errors.js";
+import { getSessionBindingService } from "../../../infra/outbound/session-binding-service.js";
+import { createSubsystemLogger } from "../../../logging/subsystem.js";
+import { isSubagentSessionKey, parseAgentSessionKey } from "../../../routing/session-key.js";
+import { resolveRequesterOriginForChild } from "../../spawn-requester-origin.js";
+import { resolveInternalSessionKey, resolveMainSessionAlias, } from "../../tools/sessions-helpers.js";
+import { hasSessionLocalHeartbeatRelayRoute, isHeartbeatEnabledForSessionAgent, } from "./acp-spawn-heartbeat.js";
+const log = createSubsystemLogger("agents/acp-spawn");
+export function resolveRequesterInternalSessionKey(params) {
+    const { mainKey, alias } = resolveMainSessionAlias(params.cfg);
+    const requesterSessionKey = normalizeOptionalString(params.requesterSessionKey);
+    return requesterSessionKey
+        ? resolveInternalSessionKey({
+            key: requesterSessionKey,
+            alias,
+            mainKey,
+        })
+        : alias;
+}
+export async function persistAcpSpawnSessionFileBestEffort(params) {
+    try {
+        const resolvedSessionFile = await resolveSessionTranscriptRuntimeTarget({
+            sessionId: params.sessionId,
+            sessionKey: params.sessionKey,
+            storePath: params.storePath,
+            agentId: params.agentId,
+            threadId: params.threadId,
+        });
+        return (loadSessionEntryReadOnly({
+            storePath: params.storePath,
+            sessionKey: resolvedSessionFile.sessionKey,
+            clone: false,
+        }) ?? params.sessionEntry);
+    }
+    catch (error) {
+        log.warn(`ACP session-file persistence failed during ${params.stage} for ${params.sessionKey}: ${formatErrorMessage(error)}`);
+        return params.sessionEntry;
+    }
+}
+export function resolveAcpSpawnRequesterState(params) {
+    const bindingService = getSessionBindingService();
+    const requesterParsedSession = parseAgentSessionKey(params.parentSessionKey);
+    const isSubagentSession = Boolean(requesterParsedSession) && isSubagentSessionKey(params.parentSessionKey);
+    const hasActiveSubagentBinding = isSubagentSession && params.parentSessionKey
+        ? bindingService
+            .listBySession(params.parentSessionKey)
+            .some((record) => record.targetKind === "subagent" && record.status !== "ended")
+        : false;
+    const hasThreadContext = typeof params.ctx.agentThreadId === "string"
+        ? Boolean(normalizeOptionalString(params.ctx.agentThreadId))
+        : params.ctx.agentThreadId != null;
+    return {
+        parentSessionKey: params.parentSessionKey,
+        isSubagentSession,
+        hasActiveSubagentBinding,
+        hasThreadContext,
+        heartbeatEnabled: isHeartbeatEnabledForSessionAgent({
+            cfg: params.cfg,
+            requesterAgentId: params.requesterAgentId,
+            sessionKey: params.parentSessionKey,
+        }),
+        heartbeatRelayRouteUsable: params.parentSessionKey && params.requesterAgentId
+            ? hasSessionLocalHeartbeatRelayRoute({
+                cfg: params.cfg,
+                parentSessionKey: params.parentSessionKey,
+                requesterAgentId: params.requesterAgentId,
+            })
+            : false,
+        origin: resolveRequesterOriginForChild({
+            cfg: params.cfg,
+            targetAgentId: params.targetAgentId,
+            requesterAgentId: params.requesterAgentId,
+            requesterChannel: params.ctx.agentChannel,
+            requesterAccountId: params.ctx.agentAccountId,
+            requesterTo: params.ctx.agentTo,
+            requesterThreadId: params.ctx.agentThreadId,
+            requesterGroupSpace: params.ctx.agentGroupSpace,
+            requesterMemberRoleIds: params.ctx.agentMemberRoleIds,
+        }),
+    };
+}
+export function resolveAcpSpawnStreamPlan(params) {
+    // For mode=run without thread binding, implicitly route output to parent
+    // only for spawned subagent orchestrator sessions with heartbeat enabled
+    // AND a session-local heartbeat delivery route (target=last + usable last route).
+    // Skip requester sessions that are thread-bound (or carrying thread context)
+    // so user-facing threads do not receive unsolicited ACP progress chatter
+    // unless streamTo="parent" is explicitly requested. Use resolved spawnMode
+    // (not params.mode) so default mode selection works.
+    const implicitStreamToParent = !params.streamToParentRequested &&
+        params.spawnMode === "run" &&
+        !params.requestThreadBinding &&
+        params.requester.isSubagentSession &&
+        !params.requester.hasActiveSubagentBinding &&
+        !params.requester.hasThreadContext &&
+        params.requester.heartbeatEnabled &&
+        params.requester.heartbeatRelayRouteUsable;
+    return {
+        implicitStreamToParent,
+        effectiveStreamToParent: params.streamToParentRequested || implicitStreamToParent,
+    };
+}
+function sessionEntryMatchesAcpResumeSessionId(acp, resumeSessionId) {
+    const identity = acp?.identity;
+    return (normalizeOptionalString(identity?.agentSessionId) === resumeSessionId ||
+        normalizeOptionalString(identity?.acpxSessionId) === resumeSessionId);
+}
+function sessionEntryIsOwnedByRequester(params) {
+    return (params.sessionKey === params.requesterSessionKey ||
+        normalizeOptionalString(params.entry?.spawnedBy) === params.requesterSessionKey ||
+        normalizeOptionalString(params.entry?.parentSessionKey) === params.requesterSessionKey);
+}
+export function validateAcpResumeSessionOwnership(params) {
+    const resumeSessionId = normalizeOptionalString(params.resumeSessionId);
+    if (!resumeSessionId) {
+        return { ok: true };
+    }
+    const requesterSessionKey = normalizeOptionalString(params.requesterSessionKey);
+    if (!requesterSessionKey) {
+        return {
+            ok: false,
+            error: "sessions_spawn resumeSessionId requires an active requester session context.",
+        };
+    }
+    const configuredBackend = normalizeOptionalLowercaseString(params.backendId);
+    const storePath = resolveSessionStorePathCore(params.cfg.session?.store, {
+        agentId: params.targetAgentId,
+    });
+    for (const { sessionKey, entry } of listSessionEntriesReadOnly({ storePath, clone: false })) {
+        const acp = readAcpSessionMeta({ sessionKey, cfg: params.cfg });
+        // Resume identifiers are backend-local; requester ownership cannot authorize another backend.
+        if ((configuredBackend && normalizeOptionalLowercaseString(acp?.backend) !== configuredBackend) ||
+            !sessionEntryMatchesAcpResumeSessionId(acp, resumeSessionId)) {
+            continue;
+        }
+        if (sessionEntryIsOwnedByRequester({
+            sessionKey,
+            entry,
+            requesterSessionKey,
+        })) {
+            return { ok: true };
+        }
+        break;
+    }
+    return {
+        ok: false,
+        error: "sessions_spawn resumeSessionId is only allowed for ACP sessions previously recorded for this requester. Omit resumeSessionId to start a fresh ACP session.",
+    };
+}

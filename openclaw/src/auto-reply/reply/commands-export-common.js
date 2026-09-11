@@ -1,0 +1,60 @@
+/** Shared export-command parsing and target session resolution helpers. */
+import { resolveDefaultSessionStorePath, resolveSessionFilePathCore, resolveSessionFilePathOptions, } from "../../config/sessions/paths.js";
+import { loadSessionEntryReadOnly } from "../../config/sessions/session-accessor.js";
+import { formatErrorMessage } from "../../infra/errors.js";
+import { resolveAgentIdFromSessionKey } from "../../routing/session-key.js";
+import { escapeRegExp } from "../../shared/regexp.js";
+const MAX_EXPORT_COMMAND_OUTPUT_PATH_CHARS = 512;
+/** Parses an optional non-flag output path from export command text. */
+export function parseExportCommandOutputPath(commandBodyNormalized, aliases) {
+    const normalized = commandBodyNormalized.trim();
+    if (aliases.some((alias) => normalized === `/${alias}`)) {
+        return {};
+    }
+    const aliasPattern = aliases.map(escapeRegExp).join("|");
+    const args = normalized.replace(new RegExp(`^/(${aliasPattern})\\s*`), "").trim();
+    const outputPath = args.split(/\s+/).find((part) => !part.startsWith("-"));
+    if (outputPath && outputPath.length > MAX_EXPORT_COMMAND_OUTPUT_PATH_CHARS) {
+        return {
+            error: `❌ Output path is too long. Keep it at ${MAX_EXPORT_COMMAND_OUTPUT_PATH_CHARS} characters or less.`,
+        };
+    }
+    return { outputPath };
+}
+/** Resolves the session store entry and transcript file for an export command. */
+export function resolveExportCommandSessionTarget(params) {
+    const targetAgentId = resolveAgentIdFromSessionKey(params.sessionKey) || params.agentId;
+    if (!targetAgentId) {
+        return { text: `❌ Failed to resolve agent for session: ${params.sessionKey}` };
+    }
+    const storePath = params.storePath ?? resolveDefaultSessionStorePath(targetAgentId);
+    const entry = loadSessionEntryReadOnly({
+        storePath,
+        sessionKey: params.sessionKey,
+        clone: false,
+    });
+    const sessionId = entry?.sessionId;
+    if (!sessionId) {
+        return { text: `❌ Session not found: ${params.sessionKey}` };
+    }
+    try {
+        const sessionFile = resolveSessionFilePathCore(sessionId, entry, resolveSessionFilePathOptions({ agentId: targetAgentId, storePath }));
+        return {
+            agentId: targetAgentId,
+            entry,
+            sessionFile,
+            sessionId,
+            sessionKey: params.sessionKey,
+            storePath,
+        };
+    }
+    catch (err) {
+        return {
+            text: `❌ Failed to resolve session file: ${formatErrorMessage(err)}`,
+        };
+    }
+}
+/** Distinguishes command error replies from successful export session targets. */
+export function isReplyPayload(value) {
+    return "text" in value;
+}

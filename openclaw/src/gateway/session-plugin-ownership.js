@@ -1,0 +1,12 @@
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import { ErrorCodes, errorShape, } from "../../packages/gateway-protocol/src/index.js";
+/** Plugin callers may access an existing session only when they own its exact row. */
+export function resolvePluginSessionOwnershipError(params) {
+    const pluginOwnerId = normalizeOptionalString(params.pluginOwnerId);
+    if (!pluginOwnerId ||
+        !params.entry ||
+        normalizeOptionalString(params.entry.pluginOwnerId) === pluginOwnerId) {
+        return undefined;
+    }
+    return errorShape(ErrorCodes.INVALID_REQUEST, `Plugin "${pluginOwnerId}" cannot ${params.action} session "${params.key}" because it did not create it.`);
+}

@@ -1,0 +1,16 @@
+import { getRuntimeConfig } from "../../config/io.js";
+import { getGatewayRecoveryRuntime } from "../../gateway/server-recovery-runtime-context.js";
+/** Schedules exact-row recovery only after the caller releases its lifecycle admission. */
+export function scheduleMainSessionRecoveryPendingTarget(target) {
+    if (!target) {
+        return;
+    }
+    void import("./main-session-restart-recovery.js").then(({ scheduleRestartAbortedMainSessionRecoveryAfterOwnerRelease: schedule }) => schedule({
+        expectedSessionId: target.sessionId,
+        getConfig: getRuntimeConfig,
+        getGatewayRuntime: getGatewayRecoveryRuntime,
+        sessionKey: target.sessionKey,
+        stateDir: target.stateDir,
+        storePath: target.storePath,
+    }), () => { });
+}

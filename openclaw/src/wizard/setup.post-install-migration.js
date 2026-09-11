@@ -1,0 +1,166 @@
+// Post-install migration helpers guide users through setup after package install.
+import { formatCliCommand } from "../cli/command-format.js";
+import { formatErrorMessage } from "../infra/errors.js";
+import { readMigrationConfigPatchDetails, writeMigrationConfigPath, } from "../plugin-sdk/migration.js";
+import { createLazyRuntimeModule } from "../shared/lazy-runtime.js";
+const loadMigrationContextModule = createLazyRuntimeModule(() => import("../commands/migrate/context.js"));
+const loadConfigPathsModule = createLazyRuntimeModule(() => import("../config/paths.js"));
+async function resolveCandidates(params) {
+    if (params.installedPluginIds.length === 0) {
+        return [];
+    }
+    const [{ ensureStandaloneMigrationProviderRegistryLoaded, resolvePluginMigrationProviders }, { resolveManifestContractRuntimePluginResolution }, { createMigrationLogger }, { resolveStateDir },] = await Promise.all([
+        import("../plugins/migration-provider-runtime.js"),
+        import("../plugins/manifest-contract-runtime.js"),
+        loadMigrationContextModule(),
+        loadConfigPathsModule(),
+    ]);
+    ensureStandaloneMigrationProviderRegistryLoaded({ cfg: params.config });
+    const installedIds = new Set(params.installedPluginIds);
+    const providers = resolvePluginMigrationProviders({ cfg: params.config });
+    const stateDir = resolveStateDir();
+    const logger = createMigrationLogger(params.runtime);
+    const candidates = [];
+    for (const provider of providers) {
+        if (!provider.detect) {
+            continue;
+        }
+        // Ownership check: only offer migration for providers declared by a plugin
+        // that was just installed in this onboarding step.
+        const ownership = resolveManifestContractRuntimePluginResolution({
+            cfg: params.config,
+            contract: "migrationProviders",
+            value: provider.id,
+        });
+        if (!ownership.pluginIds.some((pluginId) => installedIds.has(pluginId))) {
+            continue;
+        }
+        try {
+            const detection = await provider.detect({
+                config: params.config,
+                stateDir,
+                logger,
+            });
+            if (!detection.found || detection.confidence === "low") {
+                continue;
+            }
+            candidates.push({
+                provider,
+                ...(detection.source ? { source: detection.source } : {}),
+            });
+        }
+        catch (error) {
+            logger.debug?.(`Post-install migration detect for ${provider.id} failed: ${formatErrorMessage(error)}`);
+        }
+    }
+    return candidates;
+}
+function describeCandidate(candidate) {
+    const parts = [candidate.provider.label];
+    if (candidate.source) {
+        parts.push(`at ${candidate.source}`);
+    }
+    return parts.join(" ");
+}
+function logMigrationHint(runtime, candidate) {
+    const command = formatCliCommand(`openclaw migrate ${candidate.provider.id} --dry-run`);
+    runtime.log(`Detected ${describeCandidate(candidate)}. Preview migration with ${command}.`);
+}
+function applyMigrationConfigPatches(config, result) {
+    const items = result?.items ?? [];
+    const patches = items
+        .filter((item) => Boolean(item &&
+        typeof item === "object" &&
+        "kind" in item &&
+        item.kind === "config" &&
+        "action" in item &&
+        item.action === "merge" &&
+        "status" in item &&
+        item.status === "migrated"))
+        .map(readMigrationConfigPatchDetails)
+        .filter((patch) => patch !== undefined);
+    if (patches.length === 0) {
+        return config;
+    }
+    const nextConfig = structuredClone(config);
+    for (const patch of patches) {
+        writeMigrationConfigPath(nextConfig, patch.path, patch.value);
+    }
+    return nextConfig;
+}
+/**
+ * Offer interactive migration for any migration provider owned by a plugin
+ * that was just installed during onboarding. In non-interactive mode this is
+ * a no-op apart from a hint line so scripted setups never mutate state
+ * unexpectedly. The actual migration UI (skill/plugin checkboxes, confirm
+ * prompt) is owned by `openclaw migrate <provider>`; this helper only owns
+ * the gate prompt.
+ */
+export async function offerPostInstallMigrations(params) {
+    const candidates = await resolveCandidates({
+        config: params.config,
+        runtime: params.runtime,
+        installedPluginIds: params.installedPluginIds,
+    });
+    if (candidates.length === 0) {
+        return { config: params.config };
+    }
+    let nextConfig = params.config;
+    const prompter = params.prompter;
+    const interactive = params.nonInteractive !== true && process.stdin.isTTY && prompter !== undefined;
+    for (const candidate of candidates) {
+        if (!interactive || !prompter) {
+            logMigrationHint(params.runtime, candidate);
+            continue;
+        }
+        const description = describeCandidate(candidate);
+        let accepted;
+        try {
+            accepted = await prompter.confirm({
+                message: `Migrate ${description} into this agent now?`,
+                initialValue: false,
+            });
+        }
+        catch (error) {
+            // Prompt cancellations / non-TTY refusals fall back to the hint path so
+            // onboarding never aborts on an optional offer.
+            params.runtime.log(`Skipping ${candidate.provider.label} migration prompt: ${formatErrorMessage(error)}`);
+            logMigrationHint(params.runtime, candidate);
+            continue;
+        }
+        if (!accepted) {
+            logMigrationHint(params.runtime, candidate);
+            continue;
+        }
+        let preparation = undefined;
+        try {
+            const [{ migrateDefaultCommand }, { createMigrationLogger }, { resolveStateDir }] = await Promise.all([
+                import("../commands/migrate.js"),
+                loadMigrationContextModule(),
+                loadConfigPathsModule(),
+            ]);
+            preparation = await candidate.provider.prepareApply?.({
+                config: nextConfig,
+                stateDir: resolveStateDir(),
+                logger: createMigrationLogger(params.runtime),
+                ...(candidate.source ? { source: candidate.source } : {}),
+                providerOptions: { configPatchMode: "return" },
+            });
+            const result = await migrateDefaultCommand(params.runtime, {
+                provider: candidate.provider.id,
+                configOverride: nextConfig,
+                configPatchMode: "return",
+                suppressPlanLog: true,
+            });
+            nextConfig = applyMigrationConfigPatches(nextConfig, result);
+        }
+        catch (error) {
+            params.runtime.log(`${candidate.provider.label} migration failed: ${formatErrorMessage(error)}. ` +
+                `Re-run with ${formatCliCommand(`openclaw migrate ${candidate.provider.id} --dry-run`)} to inspect.`);
+        }
+        finally {
+            await preparation?.dispose?.();
+        }
+    }
+    return { config: nextConfig };
+}

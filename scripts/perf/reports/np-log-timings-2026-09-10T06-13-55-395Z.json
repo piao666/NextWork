@@ -1,0 +1,175 @@
+{
+  "generatedAt": "2026-09-10T06:13:55.394Z",
+  "files": [
+    "electron-smoke.log"
+  ],
+  "runs": [
+    {
+      "key": "63bfe71f-1fc7-407f-8219-4c4414cedbe9",
+      "sessionId": "63bfe71f-1fc7-407f-8219-4c4414cedbe9",
+      "runId": "32465a50-e8f1-444c-abe3-f2a7be9f6635",
+      "nodes": [
+        {
+          "node": "turn started",
+          "total": 0,
+          "delta": 0
+        },
+        {
+          "node": "turn started",
+          "total": 0,
+          "delta": 0
+        },
+        {
+          "node": "gateway client ready",
+          "total": 8372,
+          "delta": 8372
+        },
+        {
+          "node": "session model sync finished",
+          "total": 8502,
+          "delta": 130
+        },
+        {
+          "node": "chat.history probe finished",
+          "total": 8634,
+          "delta": 132
+        },
+        {
+          "node": "outbound prompt built",
+          "total": 8636,
+          "delta": 2
+        },
+        {
+          "node": "chat.send acknowledged",
+          "total": 8684,
+          "delta": 48
+        },
+        {
+          "node": "agent lifecycle started",
+          "total": 11987,
+          "delta": 3303
+        },
+        {
+          "node": "first visible assistant content received",
+          "total": 19154,
+          "delta": 7167
+        }
+      ]
+    }
+  ],
+  "stats": [
+    {
+      "name": "gateway client ready",
+      "n": 1,
+      "min": 8372,
+      "p50": 8372,
+      "p90": 8372,
+      "p95": 8372,
+      "p99": 8372,
+      "max": 8372,
+      "mean": 8372,
+      "values": [
+        8372
+      ]
+    },
+    {
+      "name": "first visible assistant content received",
+      "n": 1,
+      "min": 7167,
+      "p50": 7167,
+      "p90": 7167,
+      "p95": 7167,
+      "p99": 7167,
+      "max": 7167,
+      "mean": 7167,
+      "values": [
+        7167
+      ]
+    },
+    {
+      "name": "agent lifecycle started",
+      "n": 1,
+      "min": 3303,
+      "p50": 3303,
+      "p90": 3303,
+      "p95": 3303,
+      "p99": 3303,
+      "max": 3303,
+      "mean": 3303,
+      "values": [
+        3303
+      ]
+    },
+    {
+      "name": "chat.history probe finished",
+      "n": 1,
+      "min": 132,
+      "p50": 132,
+      "p90": 132,
+      "p95": 132,
+      "p99": 132,
+      "max": 132,
+      "mean": 132,
+      "values": [
+        132
+      ]
+    },
+    {
+      "name": "session model sync finished",
+      "n": 1,
+      "min": 130,
+      "p50": 130,
+      "p90": 130,
+      "p95": 130,
+      "p99": 130,
+      "max": 130,
+      "mean": 130,
+      "values": [
+        130
+      ]
+    },
+    {
+      "name": "chat.send acknowledged",
+      "n": 1,
+      "min": 48,
+      "p50": 48,
+      "p90": 48,
+      "p95": 48,
+      "p99": 48,
+      "max": 48,
+      "mean": 48,
+      "values": [
+        48
+      ]
+    },
+    {
+      "name": "outbound prompt built",
+      "n": 1,
+      "min": 2,
+      "p50": 2,
+      "p90": 2,
+      "p95": 2,
+      "p99": 2,
+      "max": 2,
+      "mean": 2,
+      "values": [
+        2
+      ]
+    },
+    {
+      "name": "turn started",
+      "n": 2,
+      "min": 0,
+      "p50": 0,
+      "p90": 0,
+      "p95": 0,
+      "p99": 0,
+      "max": 0,
+      "mean": 0,
+      "values": [
+        0,
+        0
+      ]
+    }
+  ]
+}

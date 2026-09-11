@@ -1,0 +1,93 @@
+// Video generation mode helpers derive the active mode from reference inputs
+// and expose the provider capability block that applies to that mode/model.
+function resolveVideoGenerationMode(params) {
+    const inputImageCount = params.inputImageCount ?? 0;
+    const inputVideoCount = params.inputVideoCount ?? 0;
+    if (inputImageCount > 0 && inputVideoCount > 0) {
+        return null;
+    }
+    if (inputVideoCount > 0) {
+        return "videoToVideo";
+    }
+    if (inputImageCount > 0) {
+        return "imageToVideo";
+    }
+    return "generate";
+}
+export function listSupportedVideoGenerationModes(provider) {
+    const modes = ["generate"];
+    const imageToVideo = provider.capabilities.imageToVideo;
+    if (imageToVideo?.enabled) {
+        modes.push("imageToVideo");
+    }
+    const videoToVideo = provider.capabilities.videoToVideo;
+    if (videoToVideo?.enabled) {
+        modes.push("videoToVideo");
+    }
+    return modes;
+}
+export function resolveVideoGenerationModeCapabilities(params) {
+    const inputImageCount = params.inputImageCount ?? 0;
+    const inputVideoCount = params.inputVideoCount ?? 0;
+    const mode = resolveVideoGenerationMode(params);
+    const capabilities = params.provider?.capabilities;
+    const withModelLimits = (caps) => {
+        // Model-specific caps narrow the provider defaults without mutating the
+        // registered provider object shared across requests.
+        const model = params.model?.trim();
+        if (!caps || !model) {
+            return caps;
+        }
+        const maxInputImages = caps.maxInputImagesByModel?.[model];
+        const maxInputVideos = caps.maxInputVideosByModel?.[model];
+        const maxInputAudios = caps.maxInputAudiosByModel?.[model];
+        if (typeof maxInputImages !== "number" &&
+            typeof maxInputVideos !== "number" &&
+            typeof maxInputAudios !== "number") {
+            return caps;
+        }
+        return {
+            ...caps,
+            ...(typeof maxInputImages === "number" ? { maxInputImages } : {}),
+            ...(typeof maxInputVideos === "number" ? { maxInputVideos } : {}),
+            ...(typeof maxInputAudios === "number" ? { maxInputAudios } : {}),
+        };
+    };
+    if (!capabilities) {
+        return { mode, capabilities: undefined };
+    }
+    if (mode === "generate") {
+        return {
+            mode,
+            capabilities: withModelLimits(capabilities.generate),
+        };
+    }
+    if (mode === "imageToVideo") {
+        return {
+            mode,
+            capabilities: withModelLimits(capabilities.imageToVideo),
+        };
+    }
+    if (mode === "videoToVideo") {
+        return {
+            mode,
+            capabilities: withModelLimits(capabilities.videoToVideo),
+        };
+    }
+    const videoToVideoCapabilities = withModelLimits(capabilities.videoToVideo);
+    // Mixed image+video references have no first-class mode label, but providers
+    // may support them through video-to-video capabilities that also accept images.
+    if (inputImageCount > 0 &&
+        inputVideoCount > 0 &&
+        videoToVideoCapabilities?.enabled &&
+        (videoToVideoCapabilities.maxInputImages ?? 0) > 0) {
+        return {
+            mode,
+            capabilities: videoToVideoCapabilities,
+        };
+    }
+    return {
+        mode,
+        capabilities: undefined,
+    };
+}

@@ -1,0 +1,38 @@
+/** Builds normalized environment plans for managed daemon service rendering. */
+import { normalizeServiceEnvKey } from "./service-managed-env.js";
+export function createMutableServiceEnvPlan() {
+    return {
+        environment: {},
+        environmentValueSources: {},
+    };
+}
+export function addServiceEnvPlanEntries(plan, entries, options) {
+    for (const [rawKey, rawValue] of Object.entries(entries)) {
+        if (typeof rawValue !== "string" || !rawValue.trim()) {
+            if (options.includeRawKeys) {
+                // Preserve explicit blank raw keys only when callers need round-trip
+                // visibility in generated service env.
+                plan.environment[rawKey] = rawValue;
+                plan.environmentValueSources[rawKey] = "inline";
+            }
+            continue;
+        }
+        const value = rawValue;
+        const normalizedKey = normalizeServiceEnvKey(rawKey);
+        if (!normalizedKey) {
+            continue;
+        }
+        plan.environment[rawKey] = value;
+        const valueSource = typeof options.valueSource === "function"
+            ? options.valueSource({ rawKey, normalizedKey })
+            : options.valueSource;
+        plan.environmentValueSources[rawKey] = valueSource ?? "inline";
+    }
+}
+export function compactServiceEnvPlanValueSources(plan) {
+    for (const key of Object.keys(plan.environmentValueSources)) {
+        if (!Object.hasOwn(plan.environment, key)) {
+            delete plan.environmentValueSources[key];
+        }
+    }
+}
