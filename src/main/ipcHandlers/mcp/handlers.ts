@@ -452,7 +452,16 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
         // 透传 A 轨 PAT 结果给渲染端：false = 只有身份、数据权限缺，
         // 提示用户后续可「浏览器授权」补齐。
         patGranted: aTrackPatGranted,
-        dws: { ...dws, authenticated: dwsAuth.authenticated, performed: dwsAuth.performed, message: dwsAuth.message },
+        // dws 安装失败（present:false）时 dws.message 是真实原因（npm 报错原文/
+        // 超时/缺 npm-cli.js），不能被授权步骤的默认文案「未尝试授权」覆盖——
+        // 装都没装上授权本来就不会尝试，覆盖只会吞掉失败原因，让用户看到
+        // 「自动下载失败：未尝试授权」这种零信息量的话。
+        dws: {
+          ...dws,
+          authenticated: dwsAuth.authenticated,
+          performed: dwsAuth.performed,
+          message: dws.present ? dwsAuth.message : dws.message,
+        },
       };
     } catch (error) {
       // User closed the auth window or let it time out — not a real failure.

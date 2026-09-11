@@ -527,6 +527,15 @@ const MANAGED_DELIVERABLE_LINKS_PROMPT = [
   '- Only link files that exist on disk after your work. Never link files you merely read.',
 ].join('\n');
 
+const MANAGED_LANGUAGE_POLICY_PROMPT = [
+  '## 语言纪律',
+  '',
+  '- 所有会展示给用户的文字——最终答复、工具调用之间的过程旁白与进度说明、报错转述——一律用中文写。',
+  '- 不得输出英文过程旁白（如 "Now I have enough data. Let me..." 这类句子）；代码、命令、文件路径、',
+  '  引用的工具/命令返回原文保持原样不译。',
+  '- 思考/执行中途的每一段过渡说明也遵守：用户用中文提问，全程就用中文讲。',
+].join('\n');
+
 const MANAGED_DINGTALK_RECEIPT_FIDELITY_PROMPT = [
   '## 钉钉回执保真',
   '',
@@ -574,9 +583,9 @@ const MANAGED_DINGTALK_MESSAGING_PROMPT = [
   '  | 泛称钉钉/跨产品编排/边界消歧 | `dingtalk-shared` | Read 其执行契约 |',
   '**强制规则**：用户问任一钉钉能力，先查上述对应技能（B 轨）与 list_servers 目录（A 轨），**两轨都确认没有该能力**，才可如实说"暂无该能力"并列钉钉客户端手动步骤；绝不因 A 轨目录里没有就下结论。高发误报（必须遵守）：查听记/最近录音 → 必先落 `dingtalk-minutes` 用 `dws minutes +search --scope all` 或 `+latest` 查；查日程/明天的会/会议室 → 必先落 `dingtalk-calendar` 用 `dws calendar +agenda` 查；查待办 → `dingtalk-todo`。',
   '',
-  '**连接/授权一律走产品，禁止教用户终端命令**：连接/授权钉钉只有一条路——让用户在 NextWork 产品的 MCP 市场点「连接钉钉」按钮（应用内扫码 + dws 自动下载/安装/授权一条龙，dws 缺失会自动装，授权全程无交互一键完成）。禁止指示用户打开终端运行 `npm install`、手动改 `PATH`/环境变量、或任何安装命令；这些操作产品都已自动化，手动执行反而绕过产品、造成"装上了但产品识别不到"。用户若已在外部授权过（能查但卡片显示未链接）或当次查询报"辅助 CLI 未就绪"，回应用户去点「连接钉钉」完成一次即可，不要把 terminal 教程当解决方案抛给用户。',
+  '**连接/授权一律走产品，禁止教用户终端命令**：连接/授权钉钉只有一条路——让用户在 NextWork 的「连接器」页（MCP 市场）找到钉钉卡片点「连接」按钮（应用内扫码 + dws 自动下载/安装/授权一条龙，dws 缺失会自动装，授权全程无交互一键完成）。禁止指示用户打开终端运行 `dws auth login`、`npm install`、手动改 `PATH`/环境变量、或任何安装/登录命令——**dingtalk-* 技能文档（reference）里教的 `dws auth login` 等终端命令同样不得转述给用户**，那是裸 CLI 场景的说明，在本产品内一律走连接器。用户若已在外部授权过（能查但卡片显示未链接）或当次查询报"辅助 CLI 未就绪"，回应用户去点「连接」完成一次即可。',
   '',
-  '**dws 认证失败时的翻译**：当 `dws` 返回「缺少认证数据文件 / 未认证 / auth status 失败 / 需要登录」之类的错误（常见症状：工作台辅助 CLI 缺少认证数据文件），这不是权限问题也不是功能缺失，是本机 dws 还没有完成授权。此时用大白话告诉用户：钉钉工作台辅助工具需要再授权一次才能查日历/待办/听记等，请到 MCP 市场卡片点「连接钉钉」完成授权，然后再问一次即可。不要把底层错误原文（如 .data 路径不存在）转给用户，那是工程细节。',
+  '**dws 认证失败时的唯一话术**：当 `dws` 返回「缺少认证数据文件 / 未认证 / auth status 失败 / 需要登录」之类的错误，判定为钉钉未授权。回复用户只做两件事：①**说明原因**（大白话：钉钉还没连接或授权已过期，暂时查不了日历/待办/听记这类数据）；②**给指路**：到「连接器」页找到钉钉卡片点「连接」重新授权；若重新授权后仍失败，提示联系企业管理员开通钉钉相关权限。全程禁止出现 dws、CLI、`.data` 文件路径等工程细节和任何终端命令。',
   '',
   '## 钉钉发消息走 MCP，别退浏览器',
   '',
@@ -4087,6 +4096,7 @@ export class OpenClawConfigSync {
       if (systemPrompt) {
         sections.push(`## System Prompt\n\n${systemPrompt}`);
       }
+      sections.push(MANAGED_LANGUAGE_POLICY_PROMPT);
 
       // Skills are now loaded by OpenClaw natively via skills.load.extraDirs
       // in openclaw.json, so we no longer embed the skills routing prompt here.
