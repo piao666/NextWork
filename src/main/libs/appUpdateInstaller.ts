@@ -6,7 +6,34 @@ import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
 
 import {
+  APP_UPDATE_DOWNLOAD_BUSY_ERROR,
+  APP_UPDATE_DOWNLOAD_CANCELLED_ERROR,
+  APP_UPDATE_DOWNLOAD_EMPTY_ERROR,
+  APP_UPDATE_DOWNLOAD_HTTP_ERROR,
+  APP_UPDATE_DOWNLOAD_INCOMPLETE_ERROR,
+  APP_UPDATE_DOWNLOAD_NO_BODY_ERROR,
+  APP_UPDATE_DOWNLOAD_TIMEOUT_ERROR,
+  APP_UPDATE_DOWNLOAD_URL_INVALID_ERROR,
   APP_UPDATE_ELEVATION_DECLINED_ERROR,
+  APP_UPDATE_INSTALL_ARCH_MISMATCH_ERROR,
+  APP_UPDATE_INSTALL_BUNDLE_ID_MISMATCH_ERROR,
+  APP_UPDATE_INSTALL_CMD_FAILED_ERROR,
+  APP_UPDATE_INSTALL_EMPTY_ERROR,
+  APP_UPDATE_INSTALL_LAUNCH_FAILED_ERROR,
+  APP_UPDATE_INSTALL_METADATA_READ_ERROR,
+  APP_UPDATE_INSTALL_MISSING_BUNDLE_ID_ERROR,
+  APP_UPDATE_INSTALL_MISSING_EXECUTABLE_ERROR,
+  APP_UPDATE_INSTALL_MISSING_VERSION_ERROR,
+  APP_UPDATE_INSTALL_MOUNT_FAILED_ERROR,
+  APP_UPDATE_INSTALL_NO_APP_BUNDLE_ERROR,
+  APP_UPDATE_INSTALL_NOT_FOUND_ERROR,
+  APP_UPDATE_INSTALL_PERMS_ERROR,
+  APP_UPDATE_INSTALL_REFUSE_NO_METADATA_ERROR,
+  APP_UPDATE_INSTALL_REFUSE_NOT_OWNED_ERROR,
+  APP_UPDATE_INSTALL_SWAP_STRANDED_ERROR,
+  APP_UPDATE_INSTALL_UNSUPPORTED_PLATFORM_ERROR,
+  APP_UPDATE_INSTALL_VERSION_MISMATCH_ERROR,
+  APP_UPDATE_MARKER_DETAIL_SEPARATOR,
   type AppUpdateSource,
 } from '../../shared/appUpdate/constants';
 import { APP_PROFILE, APP_USER_MODEL_ID } from '../appConstants';
@@ -68,7 +95,7 @@ function execAsync(command: string, timeoutMs = 120_000): Promise<string> {
   return new Promise((resolve, reject) => {
     exec(command, { maxBuffer: 10 * 1024 * 1024, timeout: timeoutMs }, (error, stdout, stderr) => {
       if (error) {
-        reject(new Error(`${error.message}\nstderr: ${stderr}`));
+        reject(new Error(`${APP_UPDATE_INSTALL_CMD_FAILED_ERROR}${APP_UPDATE_MARKER_DETAIL_SEPARATOR}${error.message}\n${stderr}`));
       } else {
         resolve(stdout.trim());
       }
@@ -106,23 +133,23 @@ function getExpectedMacArch(): string {
 
 function validateMacBundleMetadata(metadata: { bundleId: string; executable: string; version: string }, expectedVersion?: string): void {
   if (!metadata.version) {
-    throw new Error('Mounted app is missing CFBundleShortVersionString');
+    throw new Error(APP_UPDATE_INSTALL_MISSING_VERSION_ERROR);
   }
   if (expectedVersion && metadata.version !== expectedVersion) {
     throw new Error(
-      `Mounted app version mismatch: expected ${expectedVersion} but got ${metadata.version}`,
+      `${APP_UPDATE_INSTALL_VERSION_MISMATCH_ERROR}${APP_UPDATE_MARKER_DETAIL_SEPARATOR}${expectedVersion}/${metadata.version}`,
     );
   }
   if (!metadata.bundleId) {
-    throw new Error('Mounted app is missing CFBundleIdentifier');
+    throw new Error(APP_UPDATE_INSTALL_MISSING_BUNDLE_ID_ERROR);
   }
   if (metadata.bundleId !== APP_USER_MODEL_ID) {
     throw new Error(
-      `Mounted app bundleId mismatch: expected ${APP_USER_MODEL_ID} but got ${metadata.bundleId}`,
+      `${APP_UPDATE_INSTALL_BUNDLE_ID_MISMATCH_ERROR}${APP_UPDATE_MARKER_DETAIL_SEPARATOR}${APP_USER_MODEL_ID}/${metadata.bundleId}`,
     );
   }
   if (!metadata.executable) {
-    throw new Error('Mounted app is missing CFBundleExecutable');
+    throw new Error(APP_UPDATE_INSTALL_MISSING_EXECUTABLE_ERROR);
   }
 }
 
@@ -154,7 +181,9 @@ async function assertCanReplaceMacTarget(targetApp: string): Promise<void> {
 
   const metadata = await readExistingMacBundleMetadata(targetApp);
   if (!metadata) {
-    throw new Error(`Refusing to replace existing app at ${targetApp}: unable to read bundle metadata`);
+    throw new Error(
+      `${APP_UPDATE_INSTALL_REFUSE_NO_METADATA_ERROR}${APP_UPDATE_MARKER_DETAIL_SEPARATOR}${targetApp}`,
+    );
   }
 
   if (getOwnedMacBundleIds().has(metadata.bundleId)) {
@@ -163,7 +192,7 @@ async function assertCanReplaceMacTarget(targetApp: string): Promise<void> {
   }
 
   throw new Error(
-    `Refusing to replace existing app at ${targetApp}: bundleId ${metadata.bundleId || 'unknown'} is not owned by ${APP_USER_MODEL_ID}`,
+    `${APP_UPDATE_INSTALL_REFUSE_NOT_OWNED_ERROR}${APP_UPDATE_MARKER_DETAIL_SEPARATOR}${targetApp} (${metadata.bundleId || 'unknown'})`,
   );
 }
 
@@ -362,7 +391,7 @@ export async function downloadUpdate(
   onProgress: (progress: AppUpdateDownloadProgress) => void,
 ): Promise<AppUpdateDownloadResult> {
   if (activeDownloadController) {
-    throw new Error('A download is already in progress');
+    throw new Error(APP_UPDATE_DOWNLOAD_BUSY_ERROR);
   }
 
   let validatedWindowsInputUrl: URL | null = null;
@@ -385,7 +414,7 @@ export async function downloadUpdate(
   try {
     parsedUrl = new URL(url);
   } catch {
-    throw new Error(`Invalid download URL: ${url}`);
+    throw new Error(`${APP_UPDATE_DOWNLOAD_URL_INVALID_ERROR}${APP_UPDATE_MARKER_DETAIL_SEPARATOR}${url}`);
   }
 
   const ext = path.extname(parsedUrl.pathname) || (process.platform === 'darwin' ? '.dmg' : '.exe');
@@ -430,11 +459,11 @@ export async function downloadUpdate(
     console.log(`[AppUpdate] HTTP response: ${response.status} ${response.statusText}`);
 
     if (!response.ok) {
-      throw new Error(`Download failed (HTTP ${response.status})`);
+      throw new Error(`${APP_UPDATE_DOWNLOAD_HTTP_ERROR}${APP_UPDATE_MARKER_DETAIL_SEPARATOR}${response.status}`);
     }
 
     if (!response.body) {
-      throw new Error('Response has no body');
+      throw new Error(APP_UPDATE_DOWNLOAD_NO_BODY_ERROR);
     }
 
     const totalHeader = response.headers.get('content-length');
@@ -498,10 +527,12 @@ export async function downloadUpdate(
     console.log(`[AppUpdate] Download complete: ${stat.size} bytes`);
 
     if (stat.size === 0) {
-      throw new Error('Downloaded file is empty');
+      throw new Error(APP_UPDATE_DOWNLOAD_EMPTY_ERROR);
     }
     if (total && Number.isFinite(total) && stat.size !== total) {
-      throw new Error(`Download incomplete: expected ${total} bytes but got ${stat.size}`);
+      throw new Error(
+        `${APP_UPDATE_DOWNLOAD_INCOMPLETE_ERROR}${APP_UPDATE_MARKER_DETAIL_SEPARATOR}${total}/${stat.size}`,
+      );
     }
 
     // Rename to final path (atomic on same filesystem)
@@ -544,9 +575,9 @@ export async function downloadUpdate(
 
     if (controller.signal.aborted) {
       if (controller.signal.reason === 'timeout') {
-        throw new Error('Download timed out: no data received for 60 seconds');
+        throw new Error(APP_UPDATE_DOWNLOAD_TIMEOUT_ERROR);
       }
-      throw new Error('Download cancelled');
+      throw new Error(APP_UPDATE_DOWNLOAD_CANCELLED_ERROR);
     }
     throw error;
   } finally {
@@ -576,11 +607,11 @@ export async function installUpdate(
     const stat = await fs.promises.stat(filePath);
     console.log(`[AppUpdate] Installer file size: ${stat.size} bytes`);
     if (stat.size === 0) {
-      throw new Error('Update file is empty');
+      throw new Error(APP_UPDATE_INSTALL_EMPTY_ERROR);
     }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      throw new Error('Update file not found');
+      throw new Error(APP_UPDATE_INSTALL_NOT_FOUND_ERROR);
     }
     throw error;
   }
@@ -591,7 +622,7 @@ export async function installUpdate(
   if (process.platform === 'win32') {
     return installWindowsNsis(filePath, options);
   }
-  throw new Error('Unsupported platform');
+  throw new Error(APP_UPDATE_INSTALL_UNSUPPORTED_PLATFORM_ERROR);
 }
 
 /** Prefix of explicit DMG mount point directories under userData/updates. */
@@ -693,7 +724,9 @@ function plistToJson(xml: string): Promise<string> {
       if (code === 0) {
         resolve(stdout);
       } else {
-        reject(new Error(`plutil exited with code ${code}: ${stderr.trim()}`));
+        reject(new Error(
+          `${APP_UPDATE_INSTALL_METADATA_READ_ERROR}${APP_UPDATE_MARKER_DETAIL_SEPARATOR}plutil exit ${code}: ${stderr.trim()}`,
+        ));
       }
     });
     // plutil may exit before consuming stdin; without a handler the EPIPE
@@ -854,7 +887,7 @@ function execFileAsync(file: string, args: string[], timeoutMs: number): Promise
   return new Promise((resolve, reject) => {
     execFile(file, args, { maxBuffer: 10 * 1024 * 1024, timeout: timeoutMs }, (error, stdout, stderr) => {
       if (error) {
-        reject(new Error(`${error.message}\nstderr: ${stderr}`));
+        reject(new Error(`${APP_UPDATE_INSTALL_CMD_FAILED_ERROR}${APP_UPDATE_MARKER_DETAIL_SEPARATOR}${error.message}\n${stderr}`));
       } else {
         resolve(stdout.trim());
       }
@@ -1038,7 +1071,7 @@ export async function swapInstallMacApp(sourceApp: string, targetApp: string): P
       // stranded in the backup dir); retrying with privileges could make it
       // worse, so surface the recovery path instead.
       throw new Error(
-        `Installation failed: could not restore the current version; previous version preserved at ${swapError.backupPath}`,
+        `${APP_UPDATE_INSTALL_SWAP_STRANDED_ERROR}${APP_UPDATE_MARKER_DETAIL_SEPARATOR}${swapError.backupPath}`,
       );
     }
     normalOutcome = swapError?.outcome ?? 'untouched';
@@ -1053,10 +1086,9 @@ export async function swapInstallMacApp(sourceApp: string, targetApp: string): P
     console.log('[AppUpdate] Admin swap install succeeded');
   } catch (adminError) {
     const rolledBack = isPrivilegedSwapRolledBack(adminError) || normalOutcome === 'rolled-back';
+    const adminDetail = `${adminError instanceof Error ? adminError.message : ''} (${rolledBack ? 'rolled-back' : 'untouched'})`;
     throw new Error(
-      `Installation failed: insufficient permissions. ${
-        adminError instanceof Error ? adminError.message : ''
-      } (${rolledBack ? 'rolled back to current version' : 'current version untouched'})`,
+      `${APP_UPDATE_INSTALL_PERMS_ERROR}${APP_UPDATE_MARKER_DETAIL_SEPARATOR}${adminDetail}`,
     );
   }
 }
@@ -1097,9 +1129,7 @@ async function installMacDmg(dmgPath: string, expectedVersion?: string): Promise
           `[AppUpdate] retry attach still returned no mount point, raw output:\n${attach.rawOutput}`,
         );
         await openDmgForManualInstall(dmgPath);
-        throw new Error(
-          'Failed to determine mount point from hdiutil output (volume mount failed)',
-        );
+        throw new Error(APP_UPDATE_INSTALL_MOUNT_FAILED_ERROR);
       }
     }
 
@@ -1110,7 +1140,7 @@ async function installMacDmg(dmgPath: string, expectedVersion?: string): Promise
     const entries = await fs.promises.readdir(mountPoint);
     const appBundle = entries.find((e) => e.endsWith('.app'));
     if (!appBundle) {
-      throw new Error('No .app bundle found in DMG');
+      throw new Error(APP_UPDATE_INSTALL_NO_APP_BUNDLE_ERROR);
     }
 
     const sourceApp = path.join(mountPoint, appBundle);
@@ -1130,7 +1160,7 @@ async function installMacDmg(dmgPath: string, expectedVersion?: string): Promise
     console.log(`[AppUpdate] Mounted app executable architectures: ${architectures.join(', ') || 'unknown'}`);
     if (!architectures.includes(expectedArch)) {
       throw new Error(
-        `Mounted app architecture mismatch: expected ${expectedArch} but got ${architectures.join(', ') || 'unknown'}`,
+        `${APP_UPDATE_INSTALL_ARCH_MISMATCH_ERROR}${APP_UPDATE_MARKER_DETAIL_SEPARATOR}${expectedArch}/${architectures.join(', ') || 'unknown'}`,
       );
     }
 
@@ -1439,7 +1469,7 @@ async function installWindowsNsis(
     // Leave the user a manual path instead of failing silently: reveal the
     // downloaded installer in Explorer so they can double-click it.
     shell.showItemInFolder(exePath);
-    throw new Error(launchError);
+    throw new Error(`${APP_UPDATE_INSTALL_LAUNCH_FAILED_ERROR}${APP_UPDATE_MARKER_DETAIL_SEPARATOR}${launchError}`);
   }
 
   console.log('[AppUpdate] Installer launched interactively, quitting app');

@@ -5,6 +5,8 @@ import path from 'path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import {
+  APP_UPDATE_INSTALL_NOT_FOUND_ERROR,
+  APP_UPDATE_INSTALL_NOT_READY_ERROR,
   APP_UPDATE_URL_UNTRUSTED_ERROR,
   type AppUpdateInfo,
   AppUpdateSource,
@@ -484,7 +486,7 @@ describe('AppUpdateCoordinator', () => {
 
     mocks.installUpdate.mockImplementation(async () => {
       fs.unlinkSync(filePath);
-      throw new Error('Update file not found');
+      throw new Error(APP_UPDATE_INSTALL_NOT_FOUND_ERROR);
     });
 
     const result = await coordinator.installReadyUpdate();
@@ -492,7 +494,7 @@ describe('AppUpdateCoordinator', () => {
     expect(result.success).toBe(false);
     expect(result.state.status).toBe(AppUpdateStatus.Available);
     expect(result.state.readyFilePath).toBeNull();
-    expect(result.state.errorMessage).toBe('Update file not found');
+    expect(result.state.errorMessage).toBe(APP_UPDATE_INSTALL_NOT_FOUND_ERROR);
     expect(store.get(readyFileStoreKey(AppUpdateSource.Auto))).toBeUndefined();
   });
 
@@ -573,7 +575,7 @@ describe('AppUpdateCoordinator', () => {
     const result = await coordinator.installReadyUpdate();
 
     expect(result.success).toBe(false);
-    expect(result.error).toBe('Update is not ready to install');
+    expect(result.error).toBe(APP_UPDATE_INSTALL_NOT_READY_ERROR);
     expect(mocks.installUpdate).not.toHaveBeenCalled();
   });
 

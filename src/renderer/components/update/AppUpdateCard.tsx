@@ -3,6 +3,7 @@ import React, { useEffect, useLayoutEffect, useState } from 'react';
 
 import { type AppUpdateRuntimeState, AppUpdateStatus } from '../../../shared/appUpdate/constants';
 import { i18nService } from '../../services/i18n';
+import { formatAppUpdateError } from './appUpdateErrorText';
 import {
   clearUpdateCardCollapsedVersion,
   readUpdateCardCollapsedVersion,
@@ -206,7 +207,7 @@ const AppUpdateCard: React.FC<AppUpdateCardProps> = ({
       </div>
 
       {isError && updateState.errorMessage ? (
-        <p className="mt-2 line-clamp-2 break-words text-xs text-secondary">{updateState.errorMessage}</p>
+        <p className="mt-2 line-clamp-2 break-words text-xs text-secondary">{formatAppUpdateError(updateState.errorMessage)}</p>
       ) : highlights.length > 0 ? (
         <ul className="mt-1.5 space-y-1">
           {highlights.map((item, index) => (

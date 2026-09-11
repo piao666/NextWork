@@ -64,7 +64,12 @@ vi.mock('child_process', async (importOriginal) => {
   };
 });
 
-import { APP_UPDATE_ELEVATION_DECLINED_ERROR } from '../../shared/appUpdate/constants';
+import {
+  APP_UPDATE_ELEVATION_DECLINED_ERROR,
+  APP_UPDATE_INSTALL_LAUNCH_FAILED_ERROR,
+  APP_UPDATE_INSTALL_MOUNT_FAILED_ERROR,
+  APP_UPDATE_INSTALL_NOT_FOUND_ERROR,
+} from '../../shared/appUpdate/constants';
 import {
   buildMacSwapInstallCommand,
   buildMacSwapPaths,
@@ -206,7 +211,9 @@ describe('Windows update install', () => {
     mockSilentLaunchResult(Object.assign(new Error('blocked'), { code: 1 }));
     mocks.openPath.mockResolvedValue('Access is denied.');
 
-    await expect(installUpdate(INSTALLER_PATH)).rejects.toThrow('Access is denied.');
+    await expect(installUpdate(INSTALLER_PATH)).rejects.toThrow(
+      `${APP_UPDATE_INSTALL_LAUNCH_FAILED_ERROR}: Access is denied.`,
+    );
 
     expect(mocks.showItemInFolder).toHaveBeenCalledWith(INSTALLER_PATH);
     expect(mocks.quit).not.toHaveBeenCalled();
@@ -216,7 +223,7 @@ describe('Windows update install', () => {
     const enoent = Object.assign(new Error('not found'), { code: 'ENOENT' });
     vi.spyOn(fs.promises, 'stat').mockRejectedValue(enoent);
 
-    await expect(installUpdate(INSTALLER_PATH)).rejects.toThrow('Update file not found');
+    await expect(installUpdate(INSTALLER_PATH)).rejects.toThrow(APP_UPDATE_INSTALL_NOT_FOUND_ERROR);
 
     expect(cpMocks.execFile).not.toHaveBeenCalled();
     expect(mocks.openPath).not.toHaveBeenCalled();
@@ -801,7 +808,7 @@ describe('macOS DMG install', () => {
     mocks.openPath.mockResolvedValue('');
 
     await expect(installUpdate(DMG_PATH)).rejects.toThrow(
-      'Failed to determine mount point from hdiutil output',
+      APP_UPDATE_INSTALL_MOUNT_FAILED_ERROR,
     );
 
     expect(attachCommands).toHaveLength(2);
@@ -817,7 +824,7 @@ describe('macOS DMG install', () => {
     mocks.openPath.mockResolvedValue('No application knows how to open this file.');
 
     await expect(installUpdate(DMG_PATH)).rejects.toThrow(
-      'Failed to determine mount point from hdiutil output',
+      APP_UPDATE_INSTALL_MOUNT_FAILED_ERROR,
     );
 
     expect(mocks.showItemInFolder).toHaveBeenCalledWith(DMG_PATH);
@@ -830,7 +837,7 @@ describe('macOS DMG install', () => {
     failPrivilegedInstall('execution error: User canceled. (-128)');
 
     await expect(swapInstallMacApp(SOURCE_APP, TARGET_APP)).rejects.toThrow(
-      /insufficient permissions[\s\S]*current version untouched/,
+      /update-install-perms[\s\S]*untouched/,
     );
 
     // The current install is never moved or deleted.
@@ -864,7 +871,7 @@ describe('macOS DMG install', () => {
       `execution error: 该命令退出时状态为非零。 (${MAC_SWAP_ROLLED_BACK_EXIT_CODE})`,
     );
 
-    await expect(swapInstallMacApp(SOURCE_APP, TARGET_APP)).rejects.toThrow(/rolled back to current version/);
+    await expect(swapInstallMacApp(SOURCE_APP, TARGET_APP)).rejects.toThrow(/update-install-perms[\s\S]*rolled-back/);
 
     expect(mocks.quit).not.toHaveBeenCalled();
   });
@@ -892,7 +899,7 @@ describe('macOS DMG install', () => {
     };
 
     await expect(swapInstallMacApp(SOURCE_APP, TARGET_APP)).rejects.toThrow(
-      /previous version preserved at .*\.backup-/,
+      /update-install-swap-stranded: .*\.backup-/,
     );
 
     // No privileged retry on a stranded backup: the filesystem state is unexpected.

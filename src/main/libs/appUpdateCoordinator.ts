@@ -4,11 +4,19 @@ import fs from 'fs';
 import path from 'path';
 
 import {
+  APP_UPDATE_CHECK_CODE_ERROR,
+  APP_UPDATE_CHECK_FAILED_ERROR,
+  APP_UPDATE_CHECK_HTTP_ERROR,
+  APP_UPDATE_DOWNLOAD_CANCELLED_ERROR,
+  APP_UPDATE_DOWNLOAD_FAILED_ERROR,
   APP_UPDATE_FILE_INVALID_ERROR,
+  APP_UPDATE_INSTALL_FAILED_ERROR,
+  APP_UPDATE_INSTALL_NOT_READY_ERROR,
   APP_UPDATE_URL_UNTRUSTED_ERROR,
   type AppUpdateCheckResult,
   type AppUpdateInfo,
   AppUpdateIpc,
+  APP_UPDATE_MARKER_DETAIL_SEPARATOR,
   type AppUpdateRuntimeState,
   AppUpdateSource,
   AppUpdateStatus,
@@ -299,7 +307,7 @@ export class AppUpdateCoordinator {
         return { success: true, state: this.getState(), updateFound: this.getState().info !== null };
       }
       console.error('[AppUpdate] check failed:', error);
-      const message = error instanceof Error ? error.message : 'Check failed';
+      const message = error instanceof Error ? error.message : APP_UPDATE_CHECK_FAILED_ERROR;
       // A failed availability check must not invalidate an already downloaded
       // and verified installer. Demoting Ready to Error here used to strand
       // the update: installReadyUpdate rejects non-Ready states, so every
@@ -370,7 +378,7 @@ export class AppUpdateCoordinator {
       return {
         success: false,
         state: this.getState(),
-        error: 'Update is not ready to install',
+        error: APP_UPDATE_INSTALL_NOT_READY_ERROR,
       };
     }
 
@@ -455,7 +463,7 @@ export class AppUpdateCoordinator {
       return { success: true, state: this.getState() };
     } catch (error) {
       console.error('[AppUpdate] install failed:', error);
-      const message = error instanceof Error ? error.message : 'Installation failed';
+      const message = error instanceof Error ? error.message : APP_UPDATE_INSTALL_FAILED_ERROR;
 
       // The verified installer usually survives a failed launch (e.g. the user
       // dismissed the UAC prompt on Windows), so return to Ready and let the
@@ -597,7 +605,7 @@ export class AppUpdateCoordinator {
         );
         return this.getState();
       }
-      const cancelled = error instanceof Error && error.message === 'Download cancelled';
+      const cancelled = error instanceof Error && error.message === APP_UPDATE_DOWNLOAD_CANCELLED_ERROR;
       if (cancelled) {
         console.log(`[AppUpdate] download cancelled for active flow, flowId=${flowId}, source=${source}`);
         this.clearStoredReadyFile(source);
@@ -621,7 +629,7 @@ export class AppUpdateCoordinator {
         progress: null,
         readyFilePath: null,
         readyFileHash: null,
-        errorMessage: error instanceof Error ? error.message : 'Download failed',
+        errorMessage: error instanceof Error ? error.message : APP_UPDATE_DOWNLOAD_FAILED_ERROR,
       });
     }
   }
@@ -642,12 +650,12 @@ export class AppUpdateCoordinator {
     });
 
     if (!response.ok) {
-      throw new Error(`Update check failed (HTTP ${response.status})`);
+      throw new Error(`${APP_UPDATE_CHECK_HTTP_ERROR}${APP_UPDATE_MARKER_DETAIL_SEPARATOR}${response.status}`);
     }
 
     const payload = (await response.json()) as UpdateApiResponse;
     if (payload.code !== 0) {
-      throw new Error(`Update check failed with code ${payload.code ?? 'unknown'}`);
+      throw new Error(`${APP_UPDATE_CHECK_CODE_ERROR}${APP_UPDATE_MARKER_DETAIL_SEPARATOR}${payload.code ?? 'unknown'}`);
     }
 
     const value = payload.data?.value;
