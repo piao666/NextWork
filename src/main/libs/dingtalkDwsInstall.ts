@@ -3,7 +3,12 @@ import { randomUUID } from 'crypto';
 import { app, BrowserWindow } from 'electron';
 import { existsSync } from 'fs';
 import { join } from 'path';
+
 import { coworkLog } from './coworkLogger';
+import {
+  ensureElectronNodeShim,
+  getElectronNodeRuntimePath,
+} from './coworkUtil';
 import {
   attachDingtalkAuthCloseButton,
   dingtalkAuthWebPreferences,
@@ -351,6 +356,25 @@ async function installBundledDws(
   coworkLog('INFO', 'dingtalk-dws', `Installing ${DWS_PACKAGE}@${DWS_PACKAGE_VERSION} -> ${prefixDir}`);
   onMessage?.(`未检测到钉钉工作台 CLI，正在自动下载（首次约几十秒）…`);
 
+  // dws 包带 postinstall（node install.js），npm 跑生命周期脚本时按 PATH 找
+  // `node`。GUI 启动的 app 在 macOS 上 PATH 只有 /usr/bin:/bin:/usr/sbin:/sbin
+  // ——没有 node，postinstall 直接 127「command not found」（2026-09-11 用户
+  // Intel Mac 实测：npm error code 127，2.7s 死，与网络/代理无关）。解法复用
+  // ensureElectronNodeShim：在 userData/cowork/bin 造 node/npm/npx shim（转发到
+  // Electron 内置 node），前置进本次 spawn 的 PATH。
+  const electronNodePath = getElectronNodeRuntimePath();
+  const shimDir = ensureElectronNodeShim(electronNodePath);
+  const installEnv: Record<string, string> = {
+    ...process.env,
+    ELECTRON_RUN_AS_NODE: '1',
+    LOBSTERAI_ELECTRON_PATH: electronNodePath,
+  };
+  if (shimDir) {
+    const pathSep = process.platform === 'win32' ? ';' : ':';
+    installEnv.PATH = [shimDir, process.env.PATH || ''].filter(Boolean).join(pathSep);
+    coworkLog('INFO', 'dingtalk-dws', `Install PATH 前置 node shim 目录（postinstall 需要 node）：${shimDir}`);
+  }
+
   const result = await new Promise<{ ok: boolean; output: string }>((resolve) => {
     const child = spawn(
       process.execPath,
@@ -364,7 +388,7 @@ async function installBundledDws(
       ],
       {
         cwd: app.getPath('temp'),
-        env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+        env: installEnv,
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
       },
