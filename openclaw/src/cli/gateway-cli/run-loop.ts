@@ -63,6 +63,16 @@ const gatewayLifecycleRuntimeLoader = createLazyImportLoader<GatewayLifecycleRun
 
 const loadGatewayLifecycleRuntimeModule = () => gatewayLifecycleRuntimeLoader.load();
 
+// NextWorkDev cold-boot instrumentation (bh.* spans). Mirrors the bundle-level
+// hot patch in vendor/openclaw-runtime (scripts/tmp-bh-trace-patch.cjs) so a
+// future bundle rebuild keeps the same trace output. Read-only: gated on
+// OPENCLAW_GATEWAY_STARTUP_TRACE, writes one stderr line per span.
+function bhTraceSpan(name: string, durationMs: number): void {
+  if (process.env.OPENCLAW_GATEWAY_STARTUP_TRACE) {
+    process.stderr.write(`[gateway] startup trace: bh.${name} ${durationMs.toFixed(1)}ms\n`);
+  }
+}
+
 async function waitForGatewayPortReady(host: string, port: number): Promise<boolean> {
   return await new Promise<boolean>((resolve) => {
     const socket = net.createConnection({ host, port });
@@ -127,13 +137,17 @@ export async function runGatewayLoop(params: {
   // { coalesced: true } and the gateway never restarts. Priming the loader
   // here pulls the lifecycle re-export graph into memory, immune to later disk
   // rotation.
+  const __bh0 = performance.now();
   const eagerLifecycleRuntime = await loadGatewayLifecycleRuntimeModule();
+  bhTraceSpan("lifecycle-import", performance.now() - __bh0);
   const supervisorMode = eagerLifecycleRuntime.detectGatewayRespawnSupervisor(
     process.env,
     process.platform,
     { includeLinuxOpenClawGatewayServiceMarker: true },
   );
+  const __bh1 = performance.now();
   let lock = await acquireGatewayLock({ port: params.lockPort });
+  bhTraceSpan("gateway-lock", performance.now() - __bh1);
   let server: Awaited<ReturnType<typeof startGatewayServer>> | null = null;
   let shuttingDown = false;
   let restartResolver: (() => void) | null = null;

@@ -1,0 +1,1 @@
+function hXo(e,t=VLr){if(process.env.OPENCLAW_GATEWAY_STARTUP_TRACE)process.stderr.write('[gateway] startup trace: bh.pst-call pid='+e+' '+(e===process.pid&&globalThis.__stSelfCache?.has(e)?'HIT':'MISS')+'\n');if(e===process.pid&&globalThis.__stSelfCache?.has(e))return globalThis.__stSelfCache.get(e);if(!Number.isInteger(e)||e<=0)return null;

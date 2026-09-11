@@ -72,6 +72,16 @@ function publishGatewayPluginRuntimeConfigAtStartup(params: {
   setAppliedRuntimeConfigSnapshot(params.runtimeConfig, params.sourceConfig);
 }
 
+// NextWorkDev cold-boot instrumentation (bh.* spans). Mirrors the bundle-level
+// hot patch in vendor/openclaw-runtime (scripts/tmp-bh-trace-patch.cjs) so a
+// future bundle rebuild keeps the same trace output. Read-only: gated on
+// OPENCLAW_GATEWAY_STARTUP_TRACE, writes one stderr line per span.
+function bhTraceSpan(name: string, durationMs: number): void {
+  if (process.env.OPENCLAW_GATEWAY_STARTUP_TRACE) {
+    process.stderr.write(`[gateway] startup trace: bh.${name} ${durationMs.toFixed(1)}ms\n`);
+  }
+}
+
 export async function prepareGatewayServerBootstrap(input: {
   port: number;
   opts: GatewayServerOptions;
@@ -80,13 +90,17 @@ export async function prepareGatewayServerBootstrap(input: {
   loadWorkerEnvironmentStartupModule: WorkerEnvironmentStartupLoader;
   formatRuntimeGatewayAuthTokenWarning: () => string;
 }) {
+  bhTraceSpan("bootstrap-entry", 0);
   const { port, opts, log, logSecrets, loadWorkerEnvironmentStartupModule } = input;
   const formatRuntimeGatewayAuthTokenWarning = input.formatRuntimeGatewayAuthTokenWarning;
+  const __bh0 = performance.now();
   normalizeStateDirEnv(process.env);
   await assertOpenClawStateWriteAllowedAtPath({
     databasePath: resolveOpenClawStateSqlitePath(process.env),
     env: process.env,
   });
+  bhTraceSpan("db-assert-state-write", performance.now() - __bh0);
+  const __bh1 = performance.now();
   const [
     {
       OPENCLAW_DATABASE_SCHEMA_DOCS_URL,
@@ -100,6 +114,8 @@ export async function prepareGatewayServerBootstrap(input: {
     import("../state/openclaw-agent-db.js"),
     import("../state/openclaw-state-db-contract.js"),
   ]);
+  bhTraceSpan("db-imports", performance.now() - __bh1);
+  const __bh2 = performance.now();
   const databaseSchemas = preflightOpenClawDatabaseSchemas({
     env: process.env,
     supportedVersions: {
@@ -107,6 +123,7 @@ export async function prepareGatewayServerBootstrap(input: {
       agent: agentDatabase.OPENCLAW_AGENT_SCHEMA_VERSION,
     },
   });
+  bhTraceSpan("db-preflight", performance.now() - __bh2);
   if (databaseSchemas.incompatible.length > 0) {
     for (const database of databaseSchemas.incompatible) {
       log.error("database schema preflight rejected newer schema", {

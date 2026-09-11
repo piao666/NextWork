@@ -136,11 +136,42 @@ function parseWindowsProcessStartTime(raw: Buffer | string): number | null {
   return localTimeMs - offsetMs;
 }
 
+/**
+ * Self-pid cache for process start time. The OS creation time of a live pid is
+ * constant for the process lifetime, and gateway lock payload construction
+ * reads it for process.pid once per lock file (state + config), each a
+ * synchronous PowerShell spawn (~1.7-2.2s on Windows). Caching the self-pid
+ * result collapses the second read to a Map hit. Foreign pids are never
+ * cached: a recycled pid would resolve stale owner checks to "alive".
+ * Mirrors the bundle-level hot patch (scripts/tmp-stcache-patch.cjs).
+ */
+const selfProcessStartTimeCache = new Map<number, number>();
+
+function rememberSelfProcessStartTime(pid: number, startTime: number): void {
+  if (pid === process.pid) {
+    selfProcessStartTimeCache.set(pid, startTime);
+  }
+}
+
 /** Read a stable Windows process creation time for lock-owner identity checks. */
 export function readWindowsProcessStartTimeSync(
   pid: number,
   timeoutMs = DEFAULT_TIMEOUT_MS,
 ): number | null {
+  // NextWorkDev short-circuit: the PowerShell Get-CimInstance query takes
+  // 1.3-2.2s on our Windows fleet while callers cap it at
+  // CMDLINE_EXEC_TIMEOUT_MS = 1000ms — every call ETIMEDOUTs and returns null,
+  // so lock payloads never carried a startTime in the first place. Skipping
+  // the doomed spawn is behavior-identical (owner checks fall back to the
+  // cmdline identity chain) and saves ~1s per payload build. Opt back in with
+  // OPENCLAW_KEEP_WIN_STARTTIME=1. Mirrors the bundle-level hot patch
+  // (gateway-bundle.mjs hXo entry, deployed via direct Edit).
+  if (process.env.OPENCLAW_KEEP_WIN_STARTTIME !== "1") {
+    return null;
+  }
+  if (pid === process.pid && selfProcessStartTimeCache.has(pid)) {
+    return selfProcessStartTimeCache.get(pid) ?? null;
+  }
   if (!Number.isInteger(pid) || pid <= 0) {
     return null;
   }
@@ -161,6 +192,7 @@ export function readWindowsProcessStartTimeSync(
   if (!powershell.error && powershell.status === 0) {
     const startTime = parseWindowsProcessStartTime(powershell.stdout);
     if (startTime !== null) {
+      rememberSelfProcessStartTime(pid, startTime);
       return startTime;
     }
   }
@@ -173,7 +205,14 @@ export function readWindowsProcessStartTimeSync(
       stdio: ["ignore", "pipe", "ignore"],
     },
   );
-  return !wmic.error && wmic.status === 0 ? parseWindowsProcessStartTime(wmic.stdout) : null;
+  if (!wmic.error && wmic.status === 0) {
+    const startTime = parseWindowsProcessStartTime(wmic.stdout);
+    if (startTime !== null) {
+      rememberSelfProcessStartTime(pid, startTime);
+      return startTime;
+    }
+  }
+  return null;
 }
 
 export function readWindowsProcessArgsSync(

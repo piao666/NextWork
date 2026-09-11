@@ -952,6 +952,15 @@ export class OpenClawEngineManager extends EventEmitter {
       OPENCLAW_GATEWAY_TOKEN: token,
       OPENCLAW_GATEWAY_PORT: String(port),
       OPENCLAW_NO_RESPAWN: '1',
+      // 刀3（db-assert 绕开全库 backup，~2.2s → ~0.1s）：app 就是引擎的外部
+      // 监督者（spawn/重启/runtime 更新全由 app 管理），声明 supervisor 模式
+      // 后 assertOpenClawStateWriteAllowedAtPath 走 coordinator 锁路径
+      // （inspectOwnershipWhileCoordinatorHeld 直接读活库），不再每场把
+      // 5MB openclaw.sqlite 整库 backup 到 staging 目录。这也是引擎为外部
+      // 监督形态设计的正路：claimOpenClawStateOwnership 的前置条件就是该
+      // env；respawn/自更新禁用语义与我们现状一致（已带 NO_RESPAWN、
+      // runtime 由 app 侧 sync 分发）。
+      OPENCLAW_SUPERVISOR_MODE: 'external',
       OPENCLAW_ENGINE_VERSION: runtime.version || DEFAULT_OPENCLAW_VERSION,
       // Point to dist/extensions for runtime-bundled plugins that satisfy the
       // bundled-channel-entry contract.  Third-party plugins (in extensions/)
