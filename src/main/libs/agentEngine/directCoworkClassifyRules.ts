@@ -76,6 +76,41 @@ const ANAPHORA_CHANGE_RE = new RegExp(
   '^(改成|换成|换|改|修|删)这?个?(呢|吧|试试|看)?' + TAIL + '$',
 );
 
+// Long-task shape gate for the null fallback (0913 §九): when the classifier
+// returns null (timeout — an absence, not a verdict), a message that LOOKS
+// like a long deliverable task takes the conservative strong tier for the
+// turn. Four PPT sessions (§八) all classified null and ran flash — one died
+// at 58 steps; long-null-flash is the worst combination in the system.
+// Same precision-over-recall contract as the rule layer: a false upgrade
+// costs latency/money, a missed one reruns the flash-tier failure mode.
+// Gate = length AND (task verb | deliverable noun); bare questions that
+// merely mention a topic miss.
+const MIN_LONG_TASK_CHARS = 12;
+const LONG_TASK_VERBS = [
+  '生成', '制作', '创建', '编写', '撰写', '翻译', '总结', '分析',
+  '重构', '设计', '绘制', '开发', '搭建', '整理', '排版', '规划', '导出',
+  'generate', 'create', 'write', 'build', 'translate', 'summarize', 'analyze',
+];
+const LONG_TASK_NOUNS = [
+  'ppt', 'pptx', 'word', 'docx', 'excel', 'xlsx', 'pdf', 'csv',
+  '文件', '报告', '文档', '表格', '演示', '幻灯', '图表', '海报', '清单',
+  '方案', '脚本', '代码', '网页', '网站', '应用', '视频', '音频', '图片',
+  '简历', '邮件', '文案', '说明书', '教程', '手册', '大纲',
+];
+const LONG_TASK_RE = new RegExp(
+  `${LONG_TASK_VERBS.join('|')}|${LONG_TASK_NOUNS.join('|')}`,
+  'i',
+);
+
+/** True when a null classify verdict should conservatively take the strong
+ * tier (long deliverable task shape). Never a pin — the next successful
+ * classification overrides it. */
+export function isLongTaskShaped(prompt: string): boolean {
+  const text = prompt?.trim() ?? '';
+  if (text.length < MIN_LONG_TASK_CHARS) return false;
+  return LONG_TASK_RE.test(text);
+}
+
 /** Cheap pre-gate for the ledger read: only anaphora-shaped prompts pay
  * the file lookup. Exposed for callers; matchClassificationRules re-checks. */
 export function isShortAnaphoraShaped(prompt: string): boolean {

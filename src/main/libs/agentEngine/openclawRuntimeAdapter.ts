@@ -135,6 +135,7 @@ import {
   resolveClassifyModel,
 } from './directCoworkClassify';
 import {
+  isLongTaskShaped,
   isShortAnaphoraShaped,
   matchClassificationRules,
   type ClassificationRuleHit,
@@ -5615,13 +5616,17 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
 
     // Engine-side tier routing (execution plan Step 3, sessions.patch channel).
     // One classification per session, started here so it runs in PARALLEL with
-    // the gateway client warm-up below — the added wall time is ≈0 (classify
-    // window 2.5s vs gateway ready 2s+). Fires only when routing is enabled,
-    // the session model is not a real user pick, and this session has not
-    // been classified yet — except a first-null session ('pending-null'),
-    // which gets exactly one retry turn: a null verdict is an absence, not a
-    // verdict, and pinning null to the default flash is the worst outcome for
-    // a long task (2026-09-13 three PPT sessions all-null, 58-step death).
+    // the gateway client warm-up below — classifications finishing within the
+    // gateway-ready window (~2s) are fully absorbed; the 4s window (0913 §九)
+    // means only genuinely slow classifications add wait, and those were null
+    // timeouts under the old 2.5s wall anyway. Fires only when routing is
+    // enabled, the session model is not a real user pick, and this session
+    // has not been classified yet — except a first-null session
+    // ('pending-null'), which gets exactly one retry turn: a null verdict is
+    // an absence, not a verdict, and pinning null to the default flash is
+    // the worst outcome for a long task (2026-09-13 PPT sessions all-null,
+    // 58-step death). Null + long-task shape additionally takes the strong
+    // tier for the turn (§九 fallback).
     // User-pick rule: the UI pre-fills new sessions with the agent's current
     // model as modelOverride (CoworkView session creation) — that is a
     // remembered default, not a user decision. Only a modelOverride that
@@ -5727,9 +5732,12 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // Engine-side tier routing: collect the parallel classification result
     // (in flight since before the gateway warm-up) and pin the session tier.
     // complex/reasoning upgrades the session's model for this turn through
-    // the existing sessions.patch flow below; anything else (simple/medium/
-    // null timeout) leaves the model untouched. classifyDirectComplexity
-    // never rejects, so this await cannot throw.
+    // the existing sessions.patch flow below. A null timeout leaves the
+    // verdict absent — except the §九 long-task fallback: a null on a
+    // long-deliverable-shaped prompt takes the strong tier for the turn
+    // (null-flash on a long task is the measured worst path, §八 58-step
+    // death). classifyDirectComplexity never rejects, so this await cannot
+    // throw.
     let effectiveModel = currentModel;
     if (tierClassifyPromise) {
       const classification = await tierClassifyPromise;
@@ -5738,27 +5746,39 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         : (tierClassifyStartedAtMs ? Date.now() - tierClassifyStartedAtMs : 0);
       const wantsStrongTier = classification
         && (classification.complexity === 'complex' || classification.complexity === 'reasoning');
-      if (!classification && !tierClassifyRuleHit && !tierClassifyIsRetry) {
-        // FIRST null: not a final verdict — pin 'pending-null' so the next
-        // turn gets exactly one retry. The current turn already pays nothing
-        // more (it runs on the session model as-is); only the null-retry
-        // turn re-classifies, and it pins a terminal state above.
-        this.sessionTierPinnedBySession.set(sessionId, 'pending-null');
+      // §九 null fallback: never pins 'strong' on the FIRST null (the pin
+      // stays pending-null so the retry turn's verdict still governs); only
+      // a RETRY null on the same long-task shape locks 'strong' — two nulls
+      // on a long task is exactly the 58-step death pattern.
+      const nullLongTaskFallback = !classification && !tierClassifyRuleHit && isLongTaskShaped(prompt);
+      if (!classification && !tierClassifyRuleHit) {
+        // Null path (first or retry):
+        // - retry + long-task shape → terminal 'strong' (conservative lock);
+        // - retry + short shape → terminal 'default' (two timeouts on a
+        //   short message is a proxy/model problem, not ours to keep paying);
+        // - first null → 'pending-null' (next turn gets the one retry).
+        this.sessionTierPinnedBySession.set(
+          sessionId,
+          tierClassifyIsRetry
+            ? (nullLongTaskFallback ? 'strong' : 'default')
+            : 'pending-null',
+        );
       } else {
-        // Success, rule hit, or retry-null → terminal. Retry-null lands on
-        // 'default' for good: two timeouts in a row is a proxy/model problem
-        // the ledger will surface, not something turn 3 should keep paying for.
+        // Success or rule hit → terminal, classified verdict governs.
         this.sessionTierPinnedBySession.set(sessionId, wantsStrongTier ? 'strong' : 'default');
       }
-      if (wantsStrongTier && currentModel !== DIRECT_STRONG_TIER_MODEL) {
+      if ((wantsStrongTier || nullLongTaskFallback) && currentModel !== DIRECT_STRONG_TIER_MODEL) {
         effectiveModel = DIRECT_STRONG_TIER_MODEL;
       }
       // Routing ledger W2/W3 (engine channel, 0913 decision A): the classify
       // outcome (success and null both) plus the upgrade record when this
       // turn promotes the session to the strong tier. nullRetry marks the
-      // one retry turn granted after a first classify null. Fire-and-forget,
-      // write failures silent by contract. Rule hits carry ruleId (Step 4)
-      // and zero latency — stats exclude them from the model-latency quantiles.
+      // one retry turn granted after a first classify null; a null-fallback
+      // upgrade carries via 'null-fallback' so stats can separate judged
+      // upgrades from conservative ones (tier records the EFFECTIVE tier,
+      // which for a null fallback row is strong). Fire-and-forget, write
+      // failures silent by contract. Rule hits carry ruleId (Step 4) and
+      // zero latency — stats exclude them from the model-latency quantiles.
       appendRoutingLedgerEntry({
         ts: new Date().toISOString(),
         sessionId,
@@ -5773,18 +5793,24 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         nullReason: classifyNullReason(classification, classifyTookMs, tierClassifyTimeoutMs),
         model: tierClassifyModel,
         tookMs: classifyTookMs,
-        tier: wantsStrongTier ? 'strong' : 'default',
+        tier: (wantsStrongTier || nullLongTaskFallback) ? 'strong' : 'default',
         pinned: true,
         nullRetry: tierClassifyIsRetry || undefined,
         ruleId: tierClassifyRuleHit?.ruleId,
-        upgradeTrail: wantsStrongTier && currentModel !== DIRECT_STRONG_TIER_MODEL
-          ? [{ ts: new Date().toISOString(), from: currentModel, to: DIRECT_STRONG_TIER_MODEL, via: 'engine-route' }]
+        upgradeTrail: (wantsStrongTier || nullLongTaskFallback) && currentModel !== DIRECT_STRONG_TIER_MODEL
+          ? [{
+              ts: new Date().toISOString(),
+              from: currentModel,
+              to: DIRECT_STRONG_TIER_MODEL,
+              via: wantsStrongTier ? 'engine-route' : 'null-fallback',
+            }]
           : undefined,
       });
       console.log(
         `[CoworkEngineRoute] classify session=${sessionId} ` +
         `result=${classification ? `${classification.category}/${classification.complexity}` : 'null'} ` +
-        `took=${classifyTookMs}ms tier=${wantsStrongTier ? 'strong' : 'default'}` +
+        `took=${classifyTookMs}ms tier=${(wantsStrongTier || nullLongTaskFallback) ? 'strong' : 'default'}` +
+        (nullLongTaskFallback ? ' nullFallback→strong' : '') +
         (tierClassifyIsRetry ? ' nullRetry' : '') +
         (tierClassifyRuleHit ? ` rule=${tierClassifyRuleHit.ruleId}` : ''),
       );

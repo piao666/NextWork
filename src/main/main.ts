@@ -265,6 +265,7 @@ import {
   resolveClassifyModel,
 } from './libs/agentEngine/directCoworkClassify';
 import {
+  isLongTaskShaped,
   isShortAnaphoraShaped,
   matchClassificationRules,
   type ClassificationRuleHit,
@@ -10911,9 +10912,9 @@ if (sessionAgentId !== 'main') {
             // 2026-09-13: agent → qwen3.6 meant classify → qwen3.6, which
             // always exceeded the 2.5s window).
             model: resolveClassifyModel(),
-            // Verification-only override: widen the window on a dev run to let
-            // long-thinking turns finish (cold single-shot can take ~3.5s,
-            // measured 2026-09-12). Production keeps the 2500ms default.
+            // Verification/dev override: widen or narrow the classification
+            // window (production default 4000ms since 2026-09-13 §九 — the
+            // old 2500ms wall rejected every long deliverable prompt).
             timeoutMs: process.env.COWORK_DIRECT_CLASSIFY_TIMEOUT_MS
               ? Number(process.env.COWORK_DIRECT_CLASSIFY_TIMEOUT_MS)
               : undefined,
@@ -10943,15 +10944,25 @@ if (sessionAgentId !== 'main') {
         || resolveDefaultAgentModelRef();
       const userPickedModel = Boolean(requestModelOverride) && requestModelOverride !== agentDefaultModelRef;
       let directRouteUpgraded = false;
-      if (routeTierEnabled && classification && !userPickedModel) {
-        const wantsStrongTier =
-          classification.complexity === 'complex' || classification.complexity === 'reasoning';
-        if (wantsStrongTier && modelId !== DIRECT_STRONG_TIER_MODEL) {
+      let directRouteVia: 'direct-route' | 'null-fallback' = 'direct-route';
+      if (routeTierEnabled && !userPickedModel) {
+        const wantsStrongTier = classification !== null
+          && (classification.complexity === 'complex' || classification.complexity === 'reasoning');
+        // Null fallback (0913 §九, same contract as the engine side): a null
+        // verdict is an absence, not a verdict — a long-task-shaped prompt
+        // that timed out takes the conservative strong tier for THIS turn.
+        // Direct is per-turn routing (no pin map), and one-shot long tasks
+        // never reach a retry turn: the conservative upgrade is the only
+        // safety net for the null + long deliverable combination.
+        const nullLongTaskFallback = !classification && !classifyRuleHit && isLongTaskShaped(prompt);
+        if ((wantsStrongTier || nullLongTaskFallback) && modelId !== DIRECT_STRONG_TIER_MODEL) {
           turnModelId = DIRECT_STRONG_TIER_MODEL;
           directRouteUpgraded = true;
+          if (nullLongTaskFallback) directRouteVia = 'null-fallback';
           console.log(
             `[CoworkDirect] route #${requestId} session=${sessionId} ` +
-            `${classification.complexity} → strong tier ${DIRECT_STRONG_TIER_MODEL}`,
+            `${wantsStrongTier ? classification?.complexity : 'null'}${nullLongTaskFallback ? ' nullFallback→strong' : ''}` +
+            ` → strong tier ${DIRECT_STRONG_TIER_MODEL}`,
           );
         }
       }
@@ -10963,7 +10974,7 @@ if (sessionAgentId !== 'main') {
           ? Number(process.env.COWORK_DIRECT_CLASSIFY_TIMEOUT_MS)
           : DEFAULT_CLASSIFY_TIMEOUT_MS;
         const ledgerUpgrade: RoutingLedgerUpgrade[] | undefined = directRouteUpgraded
-          ? [{ ts: new Date().toISOString(), from: modelId, to: DIRECT_STRONG_TIER_MODEL, via: 'direct-route' }]
+          ? [{ ts: new Date().toISOString(), from: modelId, to: DIRECT_STRONG_TIER_MODEL, via: directRouteVia }]
           : undefined;
         appendRoutingLedgerEntry({
           ts: new Date().toISOString(),

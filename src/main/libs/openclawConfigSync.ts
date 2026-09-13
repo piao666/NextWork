@@ -451,6 +451,21 @@ const buildManagedSkillCreationPrompt = (skillsDirPath: string): string => [
   'Do NOT create skills under the workspace `skills/` subdirectory.',
 ].join('\n');
 
+const MANAGED_PPTX_BUILD_PROMPT = [
+  '## PPTX Build Path',
+  '',
+  'The pptx skill teaches the HTML slide route, but the bundled html2pptx.js validator is strict:',
+  'a `<div>` requires a background image, and ALL visible text must be wrapped in p/h1-h6/ul/ol',
+  'semantic tags. Slides that violate this are only rejected at validation time — one rejected',
+  'HTML batch cost ~15 wasted tool calls before the agent abandoned it (2026-09-13 §八).',
+  'Pick the route up front, before writing any slide file:',
+  '- Table/data-heavy decks (weather, stats, comparisons, schedules): go straight to a PptxGenJS',
+  '  script (addTable/addText/addChart per slide). Do not draft HTML slides first.',
+  '- Design-heavy decks that genuinely need the HTML route: wrap every text node in semantic',
+  '  tags and give every layout div a background image from the start — the validator will',
+  '  reject anything else, so a loose first draft only buys a rewrite loop.',
+].join('\n');
+
 const MANAGED_DELIVERABLE_LINKS_PROMPT = [
   '## Deliverable File Links',
   '',
@@ -3892,6 +3907,7 @@ export class OpenClawConfigSync {
       sections.push(MANAGED_EXEC_SAFETY_PROMPT);
       sections.push(MANAGED_MULTISTEP_PLAN_DISCIPLINE_PROMPT);
       sections.push(MANAGED_DELIVERABLE_LINKS_PROMPT);
+      sections.push(MANAGED_PPTX_BUILD_PROMPT);
       sections.push(MANAGED_DINGTALK_RECEIPT_FIDELITY_PROMPT);
       sections.push(MANAGED_DINGTALK_MESSAGING_PROMPT);
       sections.push(MANAGED_MATH_FORMAT_PROMPT);

@@ -34,8 +34,10 @@ export type ClassifyDirectComplexityOptions = {
   historyUserMessages?: string[];
   port: number;
   model: string;
-  /** Hard ceiling for the whole classification call. Default 2500ms
-   * (measured steady-state p90 ≈ 1.6s through the proxy). */
+  /** Hard ceiling for the whole classification call. Default 4000ms
+   * (2026-09-13 §九: four PPT messages all hit the old 2500ms wall at
+   * 2511-2515ms while steady-state successes run 1618-2420ms — long
+   * deliverable prompts need the wider window). */
   timeoutMs?: number;
 };
 
@@ -53,8 +55,12 @@ complexity 枚举：simple（一句话可答）| medium（需组织知识但不�
 const VALID_COMPLEXITIES: readonly string[] = ['simple', 'medium', 'complex', 'reasoning'];
 /** Default classification window (ms) — callers re-export the resolved value
  * into the routing ledger so nullReason (timeout vs thinking-tail) is
- * derivable from the record alone. */
-export const DEFAULT_CLASSIFY_TIMEOUT_MS = 2500;
+ * derivable from the record alone. 4000ms since 2026-09-13 (§九): the old
+ * 2500ms wall rejected every long deliverable prompt (4/4 PPT messages
+ * timed out at 2511-2515ms); successful classifications run 1618-2420ms so
+ * the wider window only extends the timeout tail's wait, never the
+ * successful path. */
+export const DEFAULT_CLASSIFY_TIMEOUT_MS = 4000;
 const MAX_HISTORY = 2;
 
 /**

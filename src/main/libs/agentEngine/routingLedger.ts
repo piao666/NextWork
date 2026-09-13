@@ -29,7 +29,10 @@ export type RoutingLedgerUpgrade = {
   ts: string;
   from: string;
   to: string;
-  via: 'engine-route' | 'direct-route';
+  /** 'engine-route'/'direct-route' = judged upgrade (complex/reasoning);
+   * 'null-fallback' = conservative upgrade on a null (timeout) verdict over
+   * a long-task-shaped prompt (0913 §九) — stats must keep these separate. */
+  via: 'engine-route' | 'direct-route' | 'null-fallback';
 };
 
 export type RoutingLedgerEntry = {

@@ -10,7 +10,11 @@ import { describe, expect, test } from 'vitest';
  *   hit has no timeout/null safety net, so anything substantive must miss
  *   (fall through to the model).
  */
-import { isShortAnaphoraShaped, matchClassificationRules } from './directCoworkClassifyRules';
+import {
+  isLongTaskShaped,
+  isShortAnaphoraShaped,
+  matchClassificationRules,
+} from './directCoworkClassifyRules';
 
 describe('matchClassificationRules · greeting', () => {
   test.each(['你好', '您好！', 'hi', 'Hello.', '在吗', '谢谢啦', '好的，', 'ok', '嗯嗯嗯'])(
@@ -96,6 +100,36 @@ describe('matchClassificationRules · 精度护栏（必须落模型）', () => 
 
   test('空 prompt 不命中', () => {
     expect(matchClassificationRules({ prompt: '   ', inheritedClassification: prior })).toBeNull();
+  });
+});
+
+describe('isLongTaskShaped · null 兜底门闸（0913 §九）', () => {
+  // 精度优先契约同规则层：false upgrade 代价=延迟/成本，
+  // miss 代价=null+flash 跑长任务的失败模式（§八第四场 58 步阵亡）。
+  // 门 = 长度≥12 且（任务动词 | 交付物名词）。
+  test.each([
+    '给我生成下周北京天气的，ppt文件要七天的', // §八第四场原消息：null→flash 的真实受害形态
+    '帮我写一份项目季度总结报告',
+    '把这个数据整理成excel表格发我',
+    'Create a presentation about the quarterly results',
+    '下周北京天气的ppt文件要七天的，要有图表',
+    '请分析这份用户增长数据并给出结论',
+  ])('长任务形态「%s」→ true（null 时保守升 strong）', (prompt) => {
+    expect(isLongTaskShaped(prompt)).toBe(true);
+  });
+
+  test.each([
+    '你好', // 长度门
+    '翻译这句话', // 短翻译=simple 档，不该升
+    '北京今天天气怎么样？', // 纯主题提问：天气不在词表且长度不足
+    '这部电影演得真不错，你觉得主演的表现如何呢', // 长度够但无任务动词/交付物名词
+  ])('非任务形态「%s」→ false（null 时保持 default）', (prompt) => {
+    expect(isLongTaskShaped(prompt)).toBe(false);
+  });
+
+  test('空与空白的输入不命中', () => {
+    expect(isLongTaskShaped('')).toBe(false);
+    expect(isLongTaskShaped('   ')).toBe(false);
   });
 });
 
