@@ -52,6 +52,9 @@ export type RoutingLedgerEntry = {
   tookMs: number;
   tier: 'strong' | 'default';
   pinned: boolean;
+  /** Set when the Step 4 rule layer supplied the verdict (no model call
+   * ran); stats exclude rule rows from latency quantiles. */
+  ruleId?: 'greeting' | 'short-anaphora';
   /** Session model-change history (latest first, capped at 5). */
   upgradeTrail?: RoutingLedgerUpgrade[];
 };
@@ -247,4 +250,21 @@ export function readRecentRoutingLedgerBySession(
     }
   }
   return out;
+}
+
+/**
+ * The session's latest NON-NULL classification (Step 4 anaphora inheritance
+ * source). A null verdict is an absence, not a verdict — a timeout on the
+ * last turn must not erase the class the session was already known to have.
+ * Scans the most recent entries, first hit wins; no record → null (caller
+ * falls to the model).
+ */
+export function readLastClassificationBySession(
+  sessionId: string,
+): { category: string; complexity: string } | null {
+  const entries = readRecentRoutingLedgerBySession(sessionId, 5);
+  for (const entry of entries) {
+    if (entry.result) return entry.result;
+  }
+  return null;
 }

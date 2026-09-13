@@ -13,7 +13,7 @@ const WebSocket = require('ws');
 
 const CDP_PORT = Number(process.env.CDP_PORT || 9223);
 const MESSAGE = process.argv[2] || '这个 bug 只在并发的时候出现，帮我排查一下思路：多个线程同时写同一个 map，偶尔会丢数据';
-const SESSION_ID = 'temp-cr-verify-ipc-1';
+const SESSION_ID = process.env.CR_SESSION_ID || 'temp-cr-verify-ipc-1';
 
 function getJson(path) {
   return new Promise((resolve) => {

@@ -264,9 +264,15 @@ import {
   isEngineRouteTierEnabled,
 } from './libs/agentEngine/directCoworkClassify';
 import {
+  isShortAnaphoraShaped,
+  matchClassificationRules,
+  type ClassificationRuleHit,
+} from './libs/agentEngine/directCoworkClassifyRules';
+import {
   appendRoutingLedgerEntry,
   classifyNullReason,
   initRoutingLedger,
+  readLastClassificationBySession,
   type RoutingLedgerUpgrade,
 } from './libs/agentEngine/routingLedger';
 import {
@@ -10885,28 +10891,50 @@ if (sessionAgentId !== 'main') {
       const classifyEnabled = process.env.COWORK_DIRECT_CLASSIFY === '1' || routeTierEnabled;
       let classification: DirectClassification | null = null;
       let classifyTookMs = 0;
+      let classifyRuleHit: ClassificationRuleHit | null = null;
       if (classifyEnabled) {
-        const classifyStartedAt = Date.now();
-        classification = await classifyDirectComplexity({
+        // Step 4 rule layer (0913 decision ⑤): deterministic classes skip
+        // the model call. Anaphora inheritance restores the session's ledger
+        // verdict; the ledger read only runs for anaphora-shaped prompts.
+        classifyRuleHit = matchClassificationRules({
           prompt,
-          historyUserMessages: Array.isArray(request?.historyUserMessages)
-            ? request.historyUserMessages
-            : [],
-          port: proxyPort,
-          model: modelId,
-          // Verification-only override: widen the window on a dev run to let
-          // long-thinking turns finish (cold single-shot can take ~3.5s,
-          // measured 2026-09-12). Production keeps the 2500ms default.
-          timeoutMs: process.env.COWORK_DIRECT_CLASSIFY_TIMEOUT_MS
-            ? Number(process.env.COWORK_DIRECT_CLASSIFY_TIMEOUT_MS)
-            : undefined,
+          inheritedClassification: isShortAnaphoraShaped(prompt)
+            ? readLastClassificationBySession(sessionId)
+            : null,
         });
-        classifyTookMs = Date.now() - classifyStartedAt;
-        console.log(
-          `[CoworkDirect] classify #${requestId} session=${sessionId} ` +
-          `result=${classification ? `${classification.category}/${classification.complexity}` : 'null'} ` +
-          `took=${classifyTookMs}ms`,
-        );
+        if (classifyRuleHit) {
+          classification = {
+            category: classifyRuleHit.category,
+            complexity: classifyRuleHit.complexity,
+          };
+          console.log(
+            `[CoworkDirect] classify #${requestId} session=${sessionId} ` +
+            `result=${classification.category}/${classification.complexity} ` +
+            `rule=${classifyRuleHit.ruleId} took=0ms`,
+          );
+        } else {
+          const classifyStartedAt = Date.now();
+          classification = await classifyDirectComplexity({
+            prompt,
+            historyUserMessages: Array.isArray(request?.historyUserMessages)
+              ? request.historyUserMessages
+              : [],
+            port: proxyPort,
+            model: modelId,
+            // Verification-only override: widen the window on a dev run to let
+            // long-thinking turns finish (cold single-shot can take ~3.5s,
+            // measured 2026-09-12). Production keeps the 2500ms default.
+            timeoutMs: process.env.COWORK_DIRECT_CLASSIFY_TIMEOUT_MS
+              ? Number(process.env.COWORK_DIRECT_CLASSIFY_TIMEOUT_MS)
+              : undefined,
+          });
+          classifyTookMs = Date.now() - classifyStartedAt;
+          console.log(
+            `[CoworkDirect] classify #${requestId} session=${sessionId} ` +
+            `result=${classification ? `${classification.category}/${classification.complexity}` : 'null'} ` +
+            `took=${classifyTookMs}ms`,
+          );
+        }
       }
       // Step 2: route the direct turn to the strong tier for complex /
       // reasoning prompts. Respects an explicit model choice — mirrors the
@@ -10965,6 +10993,7 @@ if (sessionAgentId !== 'main') {
           tookMs: classifyTookMs,
           tier: directRouteUpgraded ? 'strong' : 'default',
           pinned: false,
+          ruleId: classifyRuleHit?.ruleId,
           upgradeTrail: ledgerUpgrade,
         });
       }

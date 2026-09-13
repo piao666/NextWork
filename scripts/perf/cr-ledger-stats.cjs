@@ -64,7 +64,10 @@ const by = (keyFn) => entries.reduce((acc, e) => {
 const pct = (n) => `${((n / entries.length) * 100).toFixed(1)}%`;
 
 const nullEntries = entries.filter(e => e.result === null);
-const tookMs = entries.map(e => e.tookMs || 0).sort((a, b) => a - b);
+// Latency quantiles describe the model classifier only — rule hits (Step 4)
+// are deterministic, zero-latency, and would drag the quantiles down.
+const modelEntries = entries.filter(e => !e.ruleId);
+const tookMs = modelEntries.map(e => e.tookMs || 0).sort((a, b) => a - b);
 const quantile = (q) => tookMs[Math.min(tookMs.length - 1, Math.floor(q * tookMs.length))] ?? 0;
 
 const dayBuckets = by(e => e.ts.slice(0, 10));
@@ -72,6 +75,10 @@ const channelDist = by(e => e.channel);
 const tierDist = by(e => e.tier);
 const phaseDist = by(e => e.enginePhase);
 const modelDist = by(e => e.model);
+const ruleDist = {};
+for (const e of entries) {
+  if (e.ruleId) ruleDist[e.ruleId] = (ruleDist[e.ruleId] || 0) + 1;
+}
 const reasonDist = {};
 for (const e of nullEntries) {
   const k = e.nullReason || '(unmarked)';
@@ -110,8 +117,9 @@ const report = `# 分类台账统计
 | 指标 | 值 |
 |---|---|
 | 分类总条数 | ${entries.length} |
+| 其中规则层命中（Step 4，零延迟） | ${entries.length - modelEntries.length} |
 | null 条数（决策④输入） | ${nullEntries.length}（${pct(nullEntries.length)}） |
-| tookMs p50 / p90 / max | ${quantile(0.5)} / ${quantile(0.9)} / ${tookMs[tookMs.length - 1]} |
+| 模型分类 tookMs p50 / p90 / max | ${quantile(0.5)} / ${quantile(0.9)} / ${tookMs[tookMs.length - 1] ?? 0} |
 
 ## null 原因分布（timeout vs thinking-tail 是窗口调参关键）
 
@@ -124,6 +132,12 @@ ${dist(reasonDist)}
 | phase | 总条数 | null | null率 |
 |---|---|---|---|
 ${nullPhaseRows}
+
+## 规则层分布（Step 4：greeting / short-anaphora 继承）
+
+| 规则 | 条数 |
+|---|---|
+${dist(ruleDist)}
 
 ## tier / channel / model / phase 分布
 
@@ -165,6 +179,7 @@ fs.writeFileSync(
     tornLines,
     nullCount: nullEntries.length,
     nullReasons: reasonDist,
+    ruleDist,
     nullByPhase,
     tierDist,
     channelDist,

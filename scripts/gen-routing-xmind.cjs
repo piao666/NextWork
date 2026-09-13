@@ -94,9 +94,20 @@ const root = topic('复杂度路由 · 整体链路全景（Step 0→4）', [
     topic('开关：COWORK_ENGINE_ROUTE_TIER=1'),
   ]),
 
-  topic('Step 4｜收尾加固（未做）', [
-    topic('短指代追问（「那这个呢」）继承上一轮 complexity'),
-    topic('定位：锦上添花，前三步稳了才动'),
+  topic('Step 4｜规则先行 + pinning（0913 已落地并真机验证）', [
+    topic('规则层前置拦截确定性消息，模型只判长尾（0913 决策⑤）'),
+    topic('greeting：你好/在吗/谢谢/ok → chitchat/simple', [
+      topic('跳过整个模型调用——寒暄不再付 2s+ 分类延迟与超时抽签'),
+      topic('真机：result=chitchat/simple took=0ms rule=greeting'),
+    ]),
+    topic('short-anaphora：继续/那这个呢/改成这个 → 继承台账最近判定', [
+      topic('救两类场景：模型对短指代纠结落超时长尾（§二#7）；重启后内存 pin 丢但台账还在'),
+      topic('继承取最近非 null 判定（null 压真判定缺陷真机抓到后修复）'),
+      topic('真机：rule=short-anaphora 继承 greeting 判定 took=0ms'),
+    ]),
+    topic('已知坑预案：规则位留好，等台账真实事件数据收词（不拍脑袋造规则）'),
+    topic('精度护栏：锚定匹配+长度闸，规则命中没有 null 兜底保护，宁缺勿滥'),
+    topic('台账 ruleId 字段：stats 延迟分位数剔除规则行'),
   ]),
 
   topic('安全与回滚设计', [
@@ -118,11 +129,10 @@ const root = topic('复杂度路由 · 整体链路全景（Step 0→4）', [
   ]),
 
   topic('遗留问题（0913 决策后）', [
-    topic('A：分类台账（跨通道会诊单）——0913 已实施（单测13/13），真机验收待跑'),
-    topic('B：Step 4 规则先行 + pinning——升级形态，依赖 A（A 已就位）'),
-    topic('冷态 2500ms 窗口：挂起，等台账 null 率数据（决策④）'),
+    topic('冷态 2500ms 窗口：挂起，等台账 null 率数据（决策④，首批 44%）'),
     topic('「刚登录就发消息」503 场景未实测'),
     topic('风险接受：思考双峰 / 灰区漂移 / pin 重启即失'),
+    topic('后续：C 二期 per-category / D 远期主诉→自进化闭环 / 已知坑规则收词'),
   ]),
 
   topic('0913 评审轮：六项决策（已拍板，实施待排）', [
@@ -209,8 +219,8 @@ const learnRoot = topic('复杂度路由 · 学习路径（按此顺序读，别
 
   topic('阶段六：横向主题（主线学完后看）', [
     topic('安全与回滚：三层失效安全——为什么最坏情况只是退回旧行为而不是坏'),
-    topic('验证证据链：六场全绿各在验什么（含 flag 全关的零介入回归）'),
-    topic('遗留与后续：A 分类台账 → B Step 4 规则先行 → C 二期 per-category；六项决策已拍（见 Sheet 1「0913 评审轮」分支）'),
+    topic('验证证据链：六场全绿各在验什么（含 flag 全关的零介入回归）；0913 台账+规则层双真机验证'),
+    topic('遗留与后续：C 二期 per-category；D 远期主诉→自进化闭环；六项决策已拍（见 Sheet 1「0913 评审轮」分支）'),
   ]),
 ]);
 

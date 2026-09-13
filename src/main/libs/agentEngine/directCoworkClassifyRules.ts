@@ -1,0 +1,123 @@
+/**
+ * Step 4 rule layer (0913 review decision ⑤): deterministic classifications
+ * intercept BEFORE the model classifier fires. The model stays the only
+ * judge for the long tail; rules only take messages whose class is
+ * self-evident or recoverable from the routing ledger:
+ *
+ *  - greeting  → chitchat/simple (self-evident; also skips the whole model
+ *    call — the most common trivial message stops paying the 2s+ classify
+ *    latency and the timeout-null lottery)
+ *  - short-anaphora (「继续/那这个呢/改成这个呢」) → inherit the session's
+ *    latest ledger classification. This is the manual's checklist-10 weak
+ *    spot (the model over-deliberates anaphora and lands on the timeout
+ *    tail, §二#7) and the pin-loss case after app restart: in-memory pin is
+ *    gone, but the ledger still holds this session's earlier verdict.
+ *
+ * Precision over recall: a rule hit bypasses the timeout/null safety net,
+ * so patterns are anchored full-matches with hard length gates. Anything
+ * not obviously in-scope falls through to the model. The "known-pit
+ * playbook" rules (值班护士 proposal) extend here later — each entry needs
+ * real incident data from the ledger first, none invented.
+ *
+ * Pure module: no fs, no ledger access. Callers gate the ledger read on
+ * isShortAnaphoraShaped() (cheap regex) so the file read only happens for
+ * anaphora-shaped prompts, never on the generic hot path.
+ */
+import type { DirectComplexity } from './directCoworkClassify';
+
+export type ClassificationRuleId = 'greeting' | 'short-anaphora';
+
+export type ClassificationRuleHit = {
+  ruleId: ClassificationRuleId;
+  category: string;
+  complexity: DirectComplexity;
+  /** true when the values came from the ledger record (anaphora), false
+   * when self-evident (greeting). */
+  inherited: boolean;
+};
+
+const COMPLEXITIES: readonly DirectComplexity[] = ['simple', 'medium', 'complex', 'reasoning'];
+
+const MAX_ANAPHORA_CHARS = 16;
+const MAX_GREETING_CHARS = 12;
+
+// Trailing punctuation tolerated on both rule families.
+const TAIL = '[\\s。.，,！!？?~～]*';
+// Greetings also tolerate sentence-final particles (谢谢啦/你好呀/在吗哈).
+const GREETING_TAIL = '[\\s。.，,！!？?~～啦呀哟呗哈嗯哦]*';
+
+const GREETING_RE = new RegExp(
+  '^(你好|您好|hi|hello|嗨|哈喽|在吗|在么|谢谢|多谢|辛苦了|收到|好的|好滴|嗯+|哦+|ok|okay)'
+  + GREETING_TAIL
+  + '$',
+  'i',
+);
+
+// "继续" family: explicit continuation commands with nothing else attached.
+const ANAPHORA_CONTINUE_RE = new RegExp(
+  '^(继续|接着(说|来|讲|写|做|跑)?|再来(一次|一遍)|再(问|说|跑|试|发|看)一(次|遍)|go on|go ahead)'
+  + TAIL
+  + '$',
+  'i',
+);
+
+// "那这个呢" family: a pointing word (+ optional noun) turned into a
+// question — references history, no standalone substance.
+const ANAPHORA_POINTING_RE = new RegExp(
+  '^那?(这个|那个|这|那|它|上面(的)?|刚才(的)?|之前(的)?|前(面|一个)?)'
+  + '(方案|问题|思路|做法|代码|bug|报错|需求|文件|答案|结果)?'
+  + '(呢|怎么样|如何|咋样|对吗|行吗|可以吗)?'
+  + TAIL
+  + '$',
+);
+
+// "改成这个" family: re-do/swap commands referencing the current subject.
+const ANAPHORA_CHANGE_RE = new RegExp(
+  '^(改成|换成|换|改|修|删)这?个?(呢|吧|试试|看)?' + TAIL + '$',
+);
+
+/** Cheap pre-gate for the ledger read: only anaphora-shaped prompts pay
+ * the file lookup. Exposed for callers; matchClassificationRules re-checks. */
+export function isShortAnaphoraShaped(prompt: string): boolean {
+  const text = prompt.trim();
+  if (!text || text.length > MAX_ANAPHORA_CHARS) return false;
+  return ANAPHORA_CONTINUE_RE.test(text) || ANAPHORA_POINTING_RE.test(text) || ANAPHORA_CHANGE_RE.test(text);
+}
+
+function isGreeting(prompt: string): boolean {
+  const text = prompt.trim();
+  return text.length <= MAX_GREETING_CHARS && GREETING_RE.test(text);
+}
+
+/**
+ * Evaluate the rule layer. Returns null on any miss — the caller then runs
+ * the model classifier as before. Anaphora hits require a valid
+ * inheritedClassification (from the session's latest ledger record); without
+ * one there is nothing to inherit, so the model keeps the case.
+ */
+export function matchClassificationRules(input: {
+  prompt: string;
+  inheritedClassification: { category: string; complexity: string } | null;
+}): ClassificationRuleHit | null {
+  const text = input.prompt?.trim() ?? '';
+  if (!text) return null;
+
+  if (isGreeting(text)) {
+    return { ruleId: 'greeting', category: 'chitchat', complexity: 'simple', inherited: false };
+  }
+
+  if (isShortAnaphoraShaped(text) && input.inheritedClassification) {
+    const inherited = input.inheritedClassification;
+    const complexity = COMPLEXITIES.find(c => c === inherited.complexity);
+    if (complexity && typeof inherited.category === 'string' && inherited.category) {
+      return {
+        ruleId: 'short-anaphora',
+        category: inherited.category,
+        complexity,
+        inherited: true,
+      };
+    }
+  }
+
+  return null;
+}

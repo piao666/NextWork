@@ -134,8 +134,14 @@ import {
   isEngineRouteTierEnabled,
 } from './directCoworkClassify';
 import {
+  isShortAnaphoraShaped,
+  matchClassificationRules,
+  type ClassificationRuleHit,
+} from './directCoworkClassifyRules';
+import {
   appendRoutingLedgerEntry,
   classifyNullReason,
+  readLastClassificationBySession,
 } from './routingLedger';
 import {
   findRedundantFinalPrefixMessageId,
@@ -5619,6 +5625,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     let tierClassifyModel = '';
     let tierClassifyTimeoutMs = DEFAULT_CLASSIFY_TIMEOUT_MS;
     let tierClassifyHistoryUserMessages: string[] = [];
+    let tierClassifyRuleHit: ClassificationRuleHit | null = null;
     if (
       isEngineRouteTierEnabled()
       && !this.isSessionModelUserPicked(session)
@@ -5642,17 +5649,34 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         }
         tierClassifyHistoryUserMessages = userContents.slice(-2);
         tierClassifyModel = classifyModel.trim();
-        tierClassifyStartedAtMs = Date.now();
         tierClassifyTimeoutMs = process.env.COWORK_DIRECT_CLASSIFY_TIMEOUT_MS
           ? Number(process.env.COWORK_DIRECT_CLASSIFY_TIMEOUT_MS)
           : DEFAULT_CLASSIFY_TIMEOUT_MS;
-        tierClassifyPromise = classifyDirectComplexity({
+        // Step 4 rule layer (0913 decision ⑤): deterministic classes skip
+        // the model call. Anaphora inheritance restores the pin verdict
+        // across app restarts (in-memory pin is gone, ledger survives).
+        // The ledger read only runs for anaphora-shaped prompts.
+        tierClassifyRuleHit = matchClassificationRules({
           prompt,
-          historyUserMessages: tierClassifyHistoryUserMessages,
-          port: classifyProxyPort,
-          model: tierClassifyModel,
-          timeoutMs: tierClassifyTimeoutMs,
+          inheritedClassification: isShortAnaphoraShaped(prompt)
+            ? readLastClassificationBySession(sessionId)
+            : null,
         });
+        if (tierClassifyRuleHit) {
+          tierClassifyPromise = Promise.resolve({
+            category: tierClassifyRuleHit.category,
+            complexity: tierClassifyRuleHit.complexity,
+          });
+        } else {
+          tierClassifyStartedAtMs = Date.now();
+          tierClassifyPromise = classifyDirectComplexity({
+            prompt,
+            historyUserMessages: tierClassifyHistoryUserMessages,
+            port: classifyProxyPort,
+            model: tierClassifyModel,
+            timeoutMs: tierClassifyTimeoutMs,
+          });
+        }
       }
     }
 
@@ -5693,7 +5717,9 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     let effectiveModel = currentModel;
     if (tierClassifyPromise) {
       const classification = await tierClassifyPromise;
-      const classifyTookMs = tierClassifyStartedAtMs ? Date.now() - tierClassifyStartedAtMs : 0;
+      const classifyTookMs = tierClassifyRuleHit
+        ? 0
+        : (tierClassifyStartedAtMs ? Date.now() - tierClassifyStartedAtMs : 0);
       const wantsStrongTier = classification
         && (classification.complexity === 'complex' || classification.complexity === 'reasoning');
       this.sessionTierPinnedBySession.set(sessionId, wantsStrongTier ? 'strong' : 'default');
@@ -5703,7 +5729,8 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       // Routing ledger W2/W3 (engine channel, 0913 decision A): the classify
       // outcome (success and null both) plus the upgrade record when this
       // turn promotes the session to the strong tier. Fire-and-forget, write
-      // failures silent by contract.
+      // failures silent by contract. Rule hits carry ruleId (Step 4) and
+      // zero latency — stats exclude them from the model-latency quantiles.
       appendRoutingLedgerEntry({
         ts: new Date().toISOString(),
         sessionId,
@@ -5720,6 +5747,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         tookMs: classifyTookMs,
         tier: wantsStrongTier ? 'strong' : 'default',
         pinned: true,
+        ruleId: tierClassifyRuleHit?.ruleId,
         upgradeTrail: wantsStrongTier && currentModel !== DIRECT_STRONG_TIER_MODEL
           ? [{ ts: new Date().toISOString(), from: currentModel, to: DIRECT_STRONG_TIER_MODEL, via: 'engine-route' }]
           : undefined,
@@ -5727,7 +5755,8 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       console.log(
         `[CoworkEngineRoute] classify session=${sessionId} ` +
         `result=${classification ? `${classification.category}/${classification.complexity}` : 'null'} ` +
-        `took=${classifyTookMs}ms tier=${wantsStrongTier ? 'strong' : 'default'}`,
+        `took=${classifyTookMs}ms tier=${wantsStrongTier ? 'strong' : 'default'}` +
+        (tierClassifyRuleHit ? ` rule=${tierClassifyRuleHit.ruleId}` : ''),
       );
     } else if (
       isEngineRouteTierEnabled()

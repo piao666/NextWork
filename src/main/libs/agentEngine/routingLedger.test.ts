@@ -19,6 +19,7 @@ import {
   classifyNullReason,
   closeRoutingLedger,
   initRoutingLedger,
+  readLastClassificationBySession,
   readRecentRoutingLedgerBySession,
   resetRoutingLedgerForTest,
   type RoutingLedgerEntry,
@@ -151,6 +152,37 @@ describe('classifyNullReason', () => {
 
   test('窗口内仍 null → thinking-tail', () => {
     expect(classifyNullReason(null, 1200, 2500)).toBe('thinking-tail');
+  });
+});
+
+describe('readLastClassificationBySession', () => {
+  test('跳过更新的 null 记录，取最近一条非 null（继承语义）', () => {
+    // 序列：greeting 成功 → 恢复期 ping 超时 null → 继承必须拿到 greeting 的判定
+    appendRoutingLedgerEntry(makeEntry({
+      sessionId: 's-inherit',
+      result: { category: 'chitchat', complexity: 'simple' },
+      ruleId: 'greeting',
+      tookMs: 0,
+    }));
+    appendRoutingLedgerEntry(makeEntry({
+      sessionId: 's-inherit',
+      result: null,
+      nullReason: 'timeout',
+      tookMs: 2511,
+    }));
+    expect(readLastClassificationBySession('s-inherit')).toEqual({
+      category: 'chitchat',
+      complexity: 'simple',
+    });
+  });
+
+  test('全部 null → 返回 null（无可继承，落模型）', () => {
+    appendRoutingLedgerEntry(makeEntry({ sessionId: 's-allnull', result: null, nullReason: 'timeout' }));
+    expect(readLastClassificationBySession('s-allnull')).toBeNull();
+  });
+
+  test('无记录 → null', () => {
+    expect(readLastClassificationBySession('no-such')).toBeNull();
   });
 });
 
