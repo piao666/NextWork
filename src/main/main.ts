@@ -262,6 +262,7 @@ import {
   DIRECT_STRONG_TIER_MODEL,
   type DirectClassification,
   isEngineRouteTierEnabled,
+  resolveClassifyModel,
 } from './libs/agentEngine/directCoworkClassify';
 import {
   isShortAnaphoraShaped,
@@ -2215,30 +2216,15 @@ const prewarmTokenProxyUpstream = (port: number): void => {
     const timer = setTimeout(() => controller.abort(), 20_000);
     const startedAt = Date.now();
     try {
-      // Align the warm request's model with what classifyDirectComplexity
-      // will actually use: resolveDirectModel takes the agent modelRef
-      // (agent config / LobsterAI default) first — the server-default
-      // isDefaultText model (qwen3.6-flash here) is only the tail fallback.
-      // The agent model data lands after startup (config sync), so poll
-      // briefly (≤30s); per-model routing warmth, not just the TLS/TCP layer.
-      // Gives up silently (offline / not logged in — the user's first real
-      // request surfaces it).
-      const resolvePrewarmModel = (): string => {
-        const agentModelRef = getAgentManager().getAgent('main')?.model?.trim()
-          || resolveDefaultAgentModelRef();
-        const slashAt = agentModelRef.lastIndexOf('/');
-        return (slashAt >= 0 ? agentModelRef.slice(slashAt + 1) : agentModelRef).trim()
-          || getAllServerModelMetadata().find(m => m.isDefaultText === 1)?.modelId
-          || 'qwen3.6-flash';
-      };
-      let model = resolvePrewarmModel();
-      if (!getAgentManager().getAgent('main')?.model?.trim() && !resolveDefaultAgentModelRef()) {
-        for (let attempt = 0; attempt < 15; attempt++) {
-          await new Promise(resolve => setTimeout(resolve, 2000));
-          model = resolvePrewarmModel();
-          if (getAgentManager().getAgent('main')?.model?.trim() || resolveDefaultAgentModelRef()) break;
-        }
-      }
+      // The warm request's model matches what classifyDirectComplexity
+      // actually uses — the FIXED classifier model (resolveClassifyModel),
+      // no longer the agent modelRef (2026-09-13 drift fix: an agent model
+      // swap dragged the classifier onto qwen3.6, which always timed out).
+      // Fixed model also means no waiting for the agent config to land.
+      // Per-model routing warmth, not just the TLS/TCP layer. Gives up
+      // silently (offline / not logged in — the user's first real request
+      // surfaces it).
+      const model = resolveClassifyModel();
       const response = await net.fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -10920,7 +10906,11 @@ if (sessionAgentId !== 'main') {
               ? request.historyUserMessages
               : [],
             port: proxyPort,
-            model: modelId,
+            // FIXED classifier model — the direct turn's modelId may follow
+            // the user's model pick, but the classifier must not (drift fix
+            // 2026-09-13: agent → qwen3.6 meant classify → qwen3.6, which
+            // always exceeded the 2.5s window).
+            model: resolveClassifyModel(),
             // Verification-only override: widen the window on a dev run to let
             // long-thinking turns finish (cold single-shot can take ~3.5s,
             // measured 2026-09-12). Production keeps the 2500ms default.
@@ -10989,7 +10979,10 @@ if (sessionAgentId !== 'main') {
             ? { category: classification.category, complexity: classification.complexity }
             : null,
           nullReason: classifyNullReason(classification, classifyTookMs, classifyTimeoutMs),
-          model: modelId,
+          // Ledger records the classifier's model (fixed), not the turn
+          // model — the field's contract is "model actually used" by the
+          // classify call (drift fix 2026-09-13).
+          model: resolveClassifyModel(),
           tookMs: classifyTookMs,
           tier: directRouteUpgraded ? 'strong' : 'default',
           pinned: false,

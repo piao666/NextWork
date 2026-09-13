@@ -132,6 +132,7 @@ import {
   DIRECT_STRONG_TIER_MODEL,
   type DirectClassification,
   isEngineRouteTierEnabled,
+  resolveClassifyModel,
 } from './directCoworkClassify';
 import {
   isShortAnaphoraShaped,
@@ -2496,7 +2497,12 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   // either way (success or null) so every turn does not re-pay the classify
   // request. 'strong' keeps later turns on the strong tier; 'default' means
   // classified-as-simple/medium or failed — leave the session model alone.
-  private readonly sessionTierPinnedBySession = new Map<string, 'strong' | 'default'>();
+  // 'pending-null' is a FIRST classify null: the next turn gets exactly ONE
+  // retry (a null-pinned default flash is the worst outcome for a long task —
+  // 2026-09-13 three PPT sessions all-null, one died at 58 steps). The retry
+  // turn pins a final state whatever the outcome, so a session pays at most
+  // one extra classify request.
+  private readonly sessionTierPinnedBySession = new Map<string, 'strong' | 'default' | 'pending-null'>();
   private readonly gatewayHistoryCountBySession = new Map<string, number>();
   private readonly gatewayHistoryCountByCronSessionKey = new Map<string, number>();
   private readonly latestTurnTokenBySession = new Map<string, number>();
@@ -5612,9 +5618,10 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // the gateway client warm-up below — the added wall time is ≈0 (classify
     // window 2.5s vs gateway ready 2s+). Fires only when routing is enabled,
     // the session model is not a real user pick, and this session has not
-    // been classified yet. The pin survives both success and failure: a turn
-    // that lands on the timeout/null path must not make every later turn
-    // re-pay the classify request.
+    // been classified yet — except a first-null session ('pending-null'),
+    // which gets exactly one retry turn: a null verdict is an absence, not a
+    // verdict, and pinning null to the default flash is the worst outcome for
+    // a long task (2026-09-13 three PPT sessions all-null, 58-step death).
     // User-pick rule: the UI pre-fills new sessions with the agent's current
     // model as modelOverride (CoworkView session creation) — that is a
     // remembered default, not a user decision. Only a modelOverride that
@@ -5626,17 +5633,26 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     let tierClassifyTimeoutMs = DEFAULT_CLASSIFY_TIMEOUT_MS;
     let tierClassifyHistoryUserMessages: string[] = [];
     let tierClassifyRuleHit: ClassificationRuleHit | null = null;
+    let tierClassifyIsRetry = false;
+    const tierClassifyPinned = this.sessionTierPinnedBySession.get(sessionId);
     if (
       isEngineRouteTierEnabled()
       && !this.isSessionModelUserPicked(session)
-      && !this.sessionTierPinnedBySession.has(sessionId)
+      && (tierClassifyPinned === undefined || tierClassifyPinned === 'pending-null')
     ) {
+      if (tierClassifyPinned === 'pending-null') {
+        // Retry turn: pin a final placeholder NOW so this turn's own outcome
+        // (5725-block below) or an exception before it still lands on a
+        // terminal state — a session can never pay more than one retry.
+        tierClassifyIsRetry = true;
+        this.sessionTierPinnedBySession.set(sessionId, 'default');
+      }
       const classifyProxyPort = getOpenClawTokenProxyPort();
-      const classifyAgentModelRef = this.store.getAgent(agentId)?.model?.trim() || '';
-      const classifySlashAt = classifyAgentModelRef.lastIndexOf('/');
-      const classifyModel = classifySlashAt >= 0
-        ? classifyAgentModelRef.slice(classifySlashAt + 1)
-        : classifyAgentModelRef;
+      // Classifier model is FIXED (resolveClassifyModel), NOT the agent
+      // modelRef: an agent model swap must not drag the classifier onto an
+      // unsuitable model (2026-09-13: agent → qwen3.6-flash meant classify
+      // also on qwen3.6 — guaranteed timeout, then null-pinned the session).
+      const classifyModel = resolveClassifyModel();
       if (classifyProxyPort && classifyModel.trim()) {
         const userContents = session.messages
           .filter(m => m.type === 'user')
@@ -5722,15 +5738,27 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         : (tierClassifyStartedAtMs ? Date.now() - tierClassifyStartedAtMs : 0);
       const wantsStrongTier = classification
         && (classification.complexity === 'complex' || classification.complexity === 'reasoning');
-      this.sessionTierPinnedBySession.set(sessionId, wantsStrongTier ? 'strong' : 'default');
+      if (!classification && !tierClassifyRuleHit && !tierClassifyIsRetry) {
+        // FIRST null: not a final verdict — pin 'pending-null' so the next
+        // turn gets exactly one retry. The current turn already pays nothing
+        // more (it runs on the session model as-is); only the null-retry
+        // turn re-classifies, and it pins a terminal state above.
+        this.sessionTierPinnedBySession.set(sessionId, 'pending-null');
+      } else {
+        // Success, rule hit, or retry-null → terminal. Retry-null lands on
+        // 'default' for good: two timeouts in a row is a proxy/model problem
+        // the ledger will surface, not something turn 3 should keep paying for.
+        this.sessionTierPinnedBySession.set(sessionId, wantsStrongTier ? 'strong' : 'default');
+      }
       if (wantsStrongTier && currentModel !== DIRECT_STRONG_TIER_MODEL) {
         effectiveModel = DIRECT_STRONG_TIER_MODEL;
       }
       // Routing ledger W2/W3 (engine channel, 0913 decision A): the classify
       // outcome (success and null both) plus the upgrade record when this
-      // turn promotes the session to the strong tier. Fire-and-forget, write
-      // failures silent by contract. Rule hits carry ruleId (Step 4) and
-      // zero latency — stats exclude them from the model-latency quantiles.
+      // turn promotes the session to the strong tier. nullRetry marks the
+      // one retry turn granted after a first classify null. Fire-and-forget,
+      // write failures silent by contract. Rule hits carry ruleId (Step 4)
+      // and zero latency — stats exclude them from the model-latency quantiles.
       appendRoutingLedgerEntry({
         ts: new Date().toISOString(),
         sessionId,
@@ -5747,6 +5775,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         tookMs: classifyTookMs,
         tier: wantsStrongTier ? 'strong' : 'default',
         pinned: true,
+        nullRetry: tierClassifyIsRetry || undefined,
         ruleId: tierClassifyRuleHit?.ruleId,
         upgradeTrail: wantsStrongTier && currentModel !== DIRECT_STRONG_TIER_MODEL
           ? [{ ts: new Date().toISOString(), from: currentModel, to: DIRECT_STRONG_TIER_MODEL, via: 'engine-route' }]
@@ -5756,6 +5785,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         `[CoworkEngineRoute] classify session=${sessionId} ` +
         `result=${classification ? `${classification.category}/${classification.complexity}` : 'null'} ` +
         `took=${classifyTookMs}ms tier=${wantsStrongTier ? 'strong' : 'default'}` +
+        (tierClassifyIsRetry ? ' nullRetry' : '') +
         (tierClassifyRuleHit ? ` rule=${tierClassifyRuleHit.ruleId}` : ''),
       );
     } else if (

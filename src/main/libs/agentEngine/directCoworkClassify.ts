@@ -68,6 +68,23 @@ const MAX_HISTORY = 2;
 export const DIRECT_STRONG_TIER_MODEL = 'g-5.5';
 
 /**
+ * FIXED classifier model. The classifier is routing infrastructure, not part
+ * of the user's conversation: deriving it from the agent modelRef made the
+ * classifier drift with agent model swaps (2026-09-13 ledger line 22: agent
+ * moved to qwen3.6-flash → classify also on qwen3.6 → guaranteed timeout —
+ * the Step 0 rejected pick, long English thinking vs the 2.5s window).
+ * deepseek-v4-flash-0731 is the measured primary (§三 Step 0). Override for
+ * experiments: COWORK_DIRECT_CLASSIFY_MODEL.
+ */
+export const DIRECT_CLASSIFY_MODEL = 'deepseek-v4-flash-0731';
+
+/** Classifier model with the env override applied (empty env → default). */
+export function resolveClassifyModel(): string {
+  return (process.env.COWORK_DIRECT_CLASSIFY_MODEL || '').trim()
+    || DIRECT_CLASSIFY_MODEL;
+}
+
+/**
  * Engine-side tier routing is ON by default in production (0913 review
  * decision ①). Opt out explicitly with COWORK_ENGINE_ROUTE_TIER=0. The
  * literal '1' keeps working (verification symmetry with the direct-channel
