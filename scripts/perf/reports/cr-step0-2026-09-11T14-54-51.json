@@ -1,0 +1,119 @@
+{
+  "ts": "2026-09-11T14-54-51",
+  "port": 47880,
+  "model": "deepseek-v4-flash-0731",
+  "ttftStats": null,
+  "classifyCases": [
+    {
+      "name": "打招呼",
+      "latencyMs": 1659,
+      "ok": true,
+      "parsed": {
+        "complexity": "simple",
+        "category": "chitchat"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们需要判断当前请求。根据规则，我们只对当前请求进行分类。当前请求是\"你好\"，这是闲聊。复杂度简单。{\"category\": \"chitchat\", \"complexity\": \"simple\"}"
+    },
+    {
+      "name": "简单事实",
+      "latencyMs": 1468,
+      "ok": true,
+      "parsed": {
+        "complexity": "medium",
+        "category": "qa:knowledge"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们需要判断用户消息的类别和复杂度。用户问\"JavaScript 的闭包是什么？\" 这是一个知识问答，关于编程概念。复杂度：虽然问题本身简短，但闭包是一个需要解释的概念，涉及作用域、函数、变量引用等。但根据规则，简单只用于一句可答的事实。闭包解释需要组织知识，但不算复杂代码或多步，所以 medium。category: qa:knowledge。{\"category\": \"qa:knowledge"
+    },
+    {
+      "name": "反低估-润色",
+      "latencyMs": 1022,
+      "ok": true,
+      "parsed": {
+        "complexity": "medium",
+        "category": "writing:draft"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们只需要对当前请求进行分类。当前请求是：\"帮我把这段产品文案润色一下：我们的软件很快，功能很多，界面好看，大家快来用。\"\n\n这是一个写作任务，涉及润色文案。类别应该是writing:draft。复杂度：虽然原文很短，但润色动作本身是写作任务，内容简短但需要组织语言。根据规则，润色属于写作，复杂度取决于内容。这里内容很短，但需要创意和语言组织，可以视为medium。注意规则说\"润色一段长文案\"才m"
+    },
+    {
+      "name": "反低估-翻译",
+      "latencyMs": 1556,
+      "ok": true,
+      "parsed": null,
+      "complexityOk": false,
+      "categoryOk": null,
+      "raw": "我们需要根据规则对当前请求进行分类。当前请求是：“翻译这段技术文档：The gateway serializes requests through a single event loop and applies token-bucket rate limiting per session.”\n\n这是一个翻译任务，类别应为 translation。\n\n复杂度：被翻译的内容是一段技术文档，涉及网关、事"
+    },
+    {
+      "name": "代码重构",
+      "latencyMs": 1490,
+      "ok": true,
+      "parsed": {
+        "complexity": "complex",
+        "category": "code:generation"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们只需要处理当前请求。当前请求是“帮我重构这段代码，现在耦合太重了，改一处崩三处”。没有历史提问。这是代码生成/重构？类别应该是code:generation还是code:debugging？重构代码属于代码生成，因为要写新代码。也可能是code:debugging？但调试是修bug。这里明确说重构，所以是code:generation。复杂度是complex，因为涉及重构，技术深度高。输出JS"
+    },
+    {
+      "name": "并发排查",
+      "latencyMs": 1392,
+      "ok": true,
+      "parsed": null,
+      "complexityOk": false,
+      "categoryOk": null,
+      "raw": "我们只需要处理当前请求，没有历史提问。当前请求是：\"这个 bug 为什么只在并发的时候出现？帮我排查一下思路\"\n\n这属于代码调试/排查问题。类别：code:debugging。复杂度：涉及并发bug排查，多步分析，需要思路，属于复杂或reasoning？复杂度选项：complex（涉及代码/多步/技术深度），reasoning（需逐步推理/权衡/证明）。这里用户要求排查思路，涉及并发，需要逐步推理"
+    },
+    {
+      "name": "写周报",
+      "latencyMs": 1079,
+      "ok": true,
+      "parsed": {
+        "complexity": "medium",
+        "category": "writing:draft"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们只需要输出一个JSON，包含category和complexity。当前请求是“帮我写个周报，把这几个项目的进展汇总一下”。这个请求是写作任务，可能需要汇总多个项目进展，属于写作:draft。复杂度：需要组织信息，可能涉及多个项目，medium或complex？没有提供具体内容，但动作是写周报汇总进展，通常需要组织知识，不是简单一句话。判定为medium。注意不要被“写”这个动作迷惑，要看内容"
+    },
+    {
+      "name": "方案权衡",
+      "latencyMs": 1309,
+      "ok": true,
+      "parsed": {
+        "complexity": "reasoning",
+        "category": "reasoning:analysis"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们只需要对当前请求分类。这是一个权衡问题，需要分析方案，属于 reasoning:analysis。复杂度为 reasoning。{\"category\": \"reasoning:analysis\", \"complexity\": \"reasoning\"}"
+    },
+    {
+      "name": "纯指代（历史延续）",
+      "latencyMs": 1180,
+      "ok": true,
+      "parsed": null,
+      "complexityOk": false,
+      "categoryOk": null,
+      "raw": "我们需要判断当前请求“那这个方案呢”的意图和复杂度。用户之前问过“我们缓存层想换成分布式缓存”和“redis 和 memcached 怎么选”。当前请求“那这个方案呢”很可能是指代某个方案，但历史中没有明确给出方案。可能是用户想讨论某个方案（比如用Redis Cluster？）但历史里没有。也许用户是在问“那这个方案呢”指代前面提到的“redis 和 memcached”的选择，还是指另一个方案？"
+    },
+    {
+      "name": "总结上文",
+      "latencyMs": 1114,
+      "ok": true,
+      "parsed": {
+        "complexity": "medium",
+        "category": "summary:short"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们只需要输出当前请求的分类。历史提问没有给出，当前请求是“总结一下上面聊的内容”。这是要求总结之前的对话，但没有具体内容，可能是简短总结。类别应为“summary:short”，复杂度取决于被总结内容的复杂度，但这里没有具体内容，默认简单或中等。考虑到要求总结对话，可能涉及上下文中需要归纳，但指令说“不要被动作的简单程度迷惑，看被处理内容”。这里被处理内容是“上面聊的内容”，未给出，但根据上下文"
+    }
+  ]
+}

@@ -815,7 +815,13 @@ contextBridge.exposeInMainWorld('electron', {
         systemPrompt?: string;
         modelOverride?: string;
         agentId?: string;
-      }) => ipcRenderer.invoke(CoworkIpcChannel.DirectStart, options),
+        historyUserMessages?: string[];
+      }) => ipcRenderer.invoke(CoworkIpcChannel.DirectStart, options) as Promise<{
+        ok: boolean;
+        error?: string;
+        sessionId?: string;
+        classification?: { category: string; complexity: string } | null;
+      }>,
       stop: (options: { sessionId: string; handoff?: boolean }) =>
         ipcRenderer.invoke(CoworkIpcChannel.DirectStop, options),
       status: () => ipcRenderer.invoke(CoworkIpcChannel.DirectStatus),

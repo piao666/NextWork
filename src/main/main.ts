@@ -257,6 +257,11 @@ import {
 import type { DirectChannelStatus } from './libs/agentEngine/directCoworkChannel';
 import { DirectCoworkChannel } from './libs/agentEngine/directCoworkChannel';
 import {
+  classifyDirectComplexity,
+  DIRECT_STRONG_TIER_MODEL,
+  type DirectClassification,
+} from './libs/agentEngine/directCoworkClassify';
+import {
   runDirectTurn,
   setDirectChunkBroadcast,
 } from './libs/agentEngine/directCoworkStream';
@@ -2174,6 +2179,71 @@ const disableGpu =
 const reloadOnChildProcessGone =
   process.env.ELECTRON_RELOAD_ON_CHILD_PROCESS_GONE === '1' ||
   process.env.ELECTRON_RELOAD_ON_CHILD_PROCESS_GONE === 'true';
+// Dev-only CDP attach point for scripts/perf/cdp-snap.cjs & perf probing.
+const remoteDebuggingPort =
+  process.env.ELECTRON_REMOTE_DEBUGGING_PORT
+  && /^\d+$/.test(process.env.ELECTRON_REMOTE_DEBUGGING_PORT)
+    ? Number(process.env.ELECTRON_REMOTE_DEBUGGING_PORT)
+    : null;
+// Warm the token-proxy upstream connection right after the proxy starts
+// listening (gated by the direct-channel classify/route flags). The first
+// chat completion of an app session otherwise pays the gateway's
+// cold-connection cost (measured 2.5s+ — classify timeout is 2500ms), and
+// that first request is exactly the tier-1 direct window. Fire-and-forget:
+// failures (e.g. not logged in yet) stay silent; the user's first real
+// request surfaces them. See docs/复杂度路由/问题统计与处置台账.md §二 #6.
+const prewarmTokenProxyUpstream = (port: number): void => {
+  void (async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 20_000);
+    const startedAt = Date.now();
+    try {
+      // Align the warm request's model with what classifyDirectComplexity
+      // will actually use: resolveDirectModel takes the agent modelRef
+      // (agent config / LobsterAI default) first — the server-default
+      // isDefaultText model (qwen3.6-flash here) is only the tail fallback.
+      // The agent model data lands after startup (config sync), so poll
+      // briefly (≤30s); per-model routing warmth, not just the TLS/TCP layer.
+      // Gives up silently (offline / not logged in — the user's first real
+      // request surfaces it).
+      const resolvePrewarmModel = (): string => {
+        const agentModelRef = getAgentManager().getAgent('main')?.model?.trim()
+          || resolveDefaultAgentModelRef();
+        const slashAt = agentModelRef.lastIndexOf('/');
+        return (slashAt >= 0 ? agentModelRef.slice(slashAt + 1) : agentModelRef).trim()
+          || getAllServerModelMetadata().find(m => m.isDefaultText === 1)?.modelId
+          || 'qwen3.6-flash';
+      };
+      let model = resolvePrewarmModel();
+      if (!getAgentManager().getAgent('main')?.model?.trim() && !resolveDefaultAgentModelRef()) {
+        for (let attempt = 0; attempt < 15; attempt++) {
+          await new Promise(resolve => setTimeout(resolve, 2000));
+          model = resolvePrewarmModel();
+          if (getAgentManager().getAgent('main')?.model?.trim() || resolveDefaultAgentModelRef()) break;
+        }
+      }
+      const response = await net.fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model,
+          max_tokens: 16,
+          messages: [{ role: 'user', content: '1' }],
+        }),
+        signal: controller.signal,
+      });
+      console.log(
+        `[CoworkDirect] prewarm status=${response.status} model=${model} ` +
+        `took=${Date.now() - startedAt}ms`,
+      );
+    } catch {
+      // Not logged in / gateway unreachable / data not ready — silent;
+      // prewarm is best-effort.
+    } finally {
+      clearTimeout(timer);
+    }
+  })();
+};
 const TITLEBAR_HEIGHT = 48;
 const TITLEBAR_COLORS = {
   dark: { color: '#0F1117', symbolColor: '#E4E5E9' },
@@ -2240,6 +2310,9 @@ if (disableGpu) {
 if (enableVerboseLogging) {
   app.commandLine.appendSwitch('enable-logging');
   app.commandLine.appendSwitch('v', '1');
+}
+if (remoteDebuggingPort) {
+  app.commandLine.appendSwitch('remote-debugging-port', String(remoteDebuggingPort));
 }
 
 // 配置网络服务
@@ -10731,6 +10804,7 @@ if (sessionAgentId !== 'main') {
   // them, so a handoff never loses or duplicates text.
   const directChannel = new DirectCoworkChannel();
   {
+    // Strong-tier model for Step 2 complexity routing on the direct channel.
     let startDirectRequestSeq = 0;
     const broadcastToRenderer = (channel: string, payload: unknown): void => {
       for (const win of BrowserWindow.getAllWindows()) {
@@ -10764,8 +10838,9 @@ if (sessionAgentId !== 'main') {
         systemPrompt?: string;
         modelOverride?: string;
         agentId?: string;
+        historyUserMessages?: string[];
       },
-    ): Promise<{ ok: boolean; error?: string; sessionId?: string }> => {
+    ): Promise<{ ok: boolean; error?: string; sessionId?: string; classification?: DirectClassification | null }> => {
       const sessionId = typeof request?.sessionId === 'string' && request.sessionId.trim()
         ? request.sessionId.trim()
         : '';
@@ -10791,9 +10866,65 @@ if (sessionAgentId !== 'main') {
         agentId: request.agentId,
       });
       const requestId = ++startDirectRequestSeq;
+      // Complexity classifier (Step 1 signal, off by default; enable with
+      // COWORK_DIRECT_CLASSIFY=1 — or implicitly via COWORK_DIRECT_ROUTE_TIER=1,
+      // Step 2 needs its output). Runs before the model turn; a slow/failed
+      // call silently yields null and the direct turn proceeds as before.
+      const routeTierEnabled = process.env.COWORK_DIRECT_ROUTE_TIER === '1';
+      const classifyEnabled = process.env.COWORK_DIRECT_CLASSIFY === '1' || routeTierEnabled;
+      let classification: DirectClassification | null = null;
+      if (classifyEnabled) {
+        const classifyStartedAt = Date.now();
+        classification = await classifyDirectComplexity({
+          prompt,
+          historyUserMessages: Array.isArray(request?.historyUserMessages)
+            ? request.historyUserMessages
+            : [],
+          port: proxyPort,
+          model: modelId,
+          // Verification-only override: widen the window on a dev run to let
+          // long-thinking turns finish (cold single-shot can take ~3.5s,
+          // measured 2026-09-12). Production keeps the 2500ms default.
+          timeoutMs: process.env.COWORK_DIRECT_CLASSIFY_TIMEOUT_MS
+            ? Number(process.env.COWORK_DIRECT_CLASSIFY_TIMEOUT_MS)
+            : undefined,
+        });
+        console.log(
+          `[CoworkDirect] classify #${requestId} session=${sessionId} ` +
+          `result=${classification ? `${classification.category}/${classification.complexity}` : 'null'} ` +
+          `took=${Date.now() - classifyStartedAt}ms`,
+        );
+      }
+      // Step 2: route the direct turn to the strong tier for complex /
+      // reasoning prompts. Respects an explicit model choice — mirrors the
+      // engine-side rule that a user-selected model suppresses automatic
+      // fallback chains. "Explicit" means the modelOverride diverges from the
+      // agent default: the UI pre-fills new sessions/direct calls with the
+      // agent's current model as modelOverride (CoworkView), which is a
+      // remembered default, not a user decision.
+      // Strong-tier pick g-5.5: measured gateway ttft 1.88s (vs flash 1.59s),
+      // the only strong candidate whose first-token cost stays flat;
+      // glm-5 14.8s / qwen3.7-max 9.0s disqualified.
+      let turnModelId = modelId;
+      const requestModelOverride = request.modelOverride?.trim() || '';
+      const agentDefaultModelRef = getAgentManager()
+        .getAgent(request.agentId?.trim() || 'main')?.model?.trim()
+        || resolveDefaultAgentModelRef();
+      const userPickedModel = Boolean(requestModelOverride) && requestModelOverride !== agentDefaultModelRef;
+      if (routeTierEnabled && classification && !userPickedModel) {
+        const wantsStrongTier =
+          classification.complexity === 'complex' || classification.complexity === 'reasoning';
+        if (wantsStrongTier && modelId !== DIRECT_STRONG_TIER_MODEL) {
+          turnModelId = DIRECT_STRONG_TIER_MODEL;
+          console.log(
+            `[CoworkDirect] route #${requestId} session=${sessionId} ` +
+            `${classification.complexity} → strong tier ${DIRECT_STRONG_TIER_MODEL}`,
+          );
+        }
+      }
       console.log(
         `[CoworkDirect] start #${requestId} session=${sessionId} enginePhase=${enginePhase} ` +
-        `model=${modelId} proxyPort=${proxyPort}`,
+        `model=${turnModelId} proxyPort=${proxyPort}`,
       );
       setDirectChunkBroadcast((payload) => {
         const chunk = payload as { sessionId: string; delta: string; reasoning?: string };
@@ -10804,7 +10935,7 @@ if (sessionAgentId !== 'main') {
         sessionId,
         prompt,
         systemPrompt,
-        model: modelId,
+        model: turnModelId,
         port: proxyPort,
         fallbackModel: 'qwen3.6-flash',
       });
@@ -10813,7 +10944,7 @@ if (sessionAgentId !== 'main') {
         `[CoworkDirect] done #${requestId} session=${sessionId} ok=${turn.ok} chars=${turn.streamedChars ?? 0} ` +
         `error=${turn.error ?? 'none'}`,
       );
-      return { ok: turn.ok, error: turn.error, sessionId };
+      return { ok: turn.ok, error: turn.error, sessionId, classification };
     });
 
     ipcMain.handle(CoworkIpcChannel.DirectStop, async (
@@ -15914,6 +16045,17 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
         },
       });
       console.log('[Main] OpenClaw token proxy started');
+      // Upstream warmup — see prewarmTokenProxyUpstream above. Gated by the
+      // tier-routing flags (direct channel + engine sessions.patch channel)
+      // so default runs are untouched.
+      if (
+        process.env.COWORK_DIRECT_CLASSIFY === '1'
+        || process.env.COWORK_DIRECT_ROUTE_TIER === '1'
+        || process.env.COWORK_ENGINE_ROUTE_TIER === '1'
+      ) {
+        const prewarmPort = getOpenClawTokenProxyPort();
+        if (prewarmPort) prewarmTokenProxyUpstream(prewarmPort);
+      }
     } catch (err) {
       console.warn('[Main] OpenClaw token proxy failed to start (non-fatal):', err);
     }

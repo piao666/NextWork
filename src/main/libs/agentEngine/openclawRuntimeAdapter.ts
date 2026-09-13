@@ -125,7 +125,12 @@ import {
 } from '../openclawHistory';
 import { buildOpenClawLocalTimeContextPrompt } from '../openclawLocalTimeContextPrompt';
 import { resolveOpenClawThinkingLevelForModel } from '../openclawModelThinkingLevels';
-import { consumeRecentOpenClawTokenProxyQuotaError } from '../openclawTokenProxy';
+import { consumeRecentOpenClawTokenProxyQuotaError, getOpenClawTokenProxyPort } from '../openclawTokenProxy';
+import {
+  classifyDirectComplexity,
+  DIRECT_STRONG_TIER_MODEL,
+  type DirectClassification,
+} from './directCoworkClassify';
 import {
   findRedundantFinalPrefixMessageId,
   findReusableCommittedAssistantMessageId,
@@ -2475,6 +2480,11 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   private readonly lastSystemPromptBySession = new Map<string, string>();
   private readonly sessionModelPatchStateBySession = new Map<string, SessionModelPatchState>();
   private readonly sessionModelPatchQueue = new Map<string, Promise<void>>();
+  // Engine-side tier routing (Step 3): one classification per session, pinned
+  // either way (success or null) so every turn does not re-pay the classify
+  // request. 'strong' keeps later turns on the strong tier; 'default' means
+  // classified-as-simple/medium or failed — leave the session model alone.
+  private readonly sessionTierPinnedBySession = new Map<string, 'strong' | 'default'>();
   private readonly gatewayHistoryCountBySession = new Map<string, number>();
   private readonly gatewayHistoryCountByCronSessionKey = new Map<string, number>();
   private readonly latestTurnTokenBySession = new Map<string, number>();
@@ -3831,6 +3841,20 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     const agent = this.store.getAgent(session.agentId || 'main') as Agent | null;
     const rawModel = agent?.model?.trim() ?? '';
     return rawModel ? this.normalizeModelRef(rawModel) : '';
+  }
+
+  /**
+   * True only when the session's modelOverride is a real user decision. The
+   * UI pre-fills new sessions with the agent's current model as
+   * modelOverride (CoworkView session creation) — a remembered default, not
+   * a pick. Same comparison rule as the channel-sync model handling above.
+   */
+  private isSessionModelUserPicked(session: CoworkSession): boolean {
+    const override = session.modelOverride?.trim();
+    if (!override) return false;
+    const agentDefault = this.resolveAgentDefaultModelRef(session);
+    if (!agentDefault) return true;
+    return this.normalizeModelRef(override) !== agentDefault;
   }
 
   private notifySessionModelOverrideChanged(sessionId: string, modelOverride: string): void {
@@ -5570,6 +5594,54 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     this.store.updateSession(sessionId, { status: 'running' });
     this.emitSessionStatus(sessionId, 'running');
     setCoworkProxySessionId(sessionId);
+
+    // Engine-side tier routing (execution plan Step 3, sessions.patch channel).
+    // One classification per session, started here so it runs in PARALLEL with
+    // the gateway client warm-up below — the added wall time is ≈0 (classify
+    // window 2.5s vs gateway ready 2s+). Fires only when routing is enabled,
+    // the session model is not a real user pick, and this session has not
+    // been classified yet. The pin survives both success and failure: a turn
+    // that lands on the timeout/null path must not make every later turn
+    // re-pay the classify request.
+    // User-pick rule: the UI pre-fills new sessions with the agent's current
+    // model as modelOverride (CoworkView session creation) — that is a
+    // remembered default, not a user decision. Only a modelOverride that
+    // diverges from the agent default counts as user-picked (same rule as
+    // the channel-sync model comparison above).
+    let tierClassifyPromise: Promise<DirectClassification | null> | null = null;
+    if (
+      process.env.COWORK_ENGINE_ROUTE_TIER === '1'
+      && !this.isSessionModelUserPicked(session)
+      && !this.sessionTierPinnedBySession.has(sessionId)
+    ) {
+      const classifyProxyPort = getOpenClawTokenProxyPort();
+      const classifyAgentModelRef = this.store.getAgent(agentId)?.model?.trim() || '';
+      const classifySlashAt = classifyAgentModelRef.lastIndexOf('/');
+      const classifyModel = classifySlashAt >= 0
+        ? classifyAgentModelRef.slice(classifySlashAt + 1)
+        : classifyAgentModelRef;
+      if (classifyProxyPort && classifyModel.trim()) {
+        const userContents = session.messages
+          .filter(m => m.type === 'user')
+          .map(m => m.content);
+        // The current prompt was just appended to the store above (unless
+        // skipInitialUserMessage); the classifier takes it separately as the
+        // "current request" — drop it from the history slice.
+        if (userContents.length && userContents[userContents.length - 1] === prompt) {
+          userContents.pop();
+        }
+        tierClassifyPromise = classifyDirectComplexity({
+          prompt,
+          historyUserMessages: userContents.slice(-2),
+          port: classifyProxyPort,
+          model: classifyModel.trim(),
+          timeoutMs: process.env.COWORK_DIRECT_CLASSIFY_TIMEOUT_MS
+            ? Number(process.env.COWORK_DIRECT_CLASSIFY_TIMEOUT_MS)
+            : undefined,
+        });
+      }
+    }
+
     firstResponseTiming.gatewayReadyStartedAtMs = Date.now();
     await this.ensureGatewayClientReady();
     if (this.cancelTurnStartupIfStopped(sessionId, 'gateway client became ready')) {
@@ -5597,12 +5669,47 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     if (!session.modelOverride && currentModel && currentModel !== rawCurrentModel && agent?.id) {
       this.store.updateAgent(agent.id, { model: currentModel });
     }
+
+    // Engine-side tier routing: collect the parallel classification result
+    // (in flight since before the gateway warm-up) and pin the session tier.
+    // complex/reasoning upgrades the session's model for this turn through
+    // the existing sessions.patch flow below; anything else (simple/medium/
+    // null timeout) leaves the model untouched. classifyDirectComplexity
+    // never rejects, so this await cannot throw.
+    let effectiveModel = currentModel;
+    if (tierClassifyPromise) {
+      const classifyStartedAt = Date.now();
+      const classification = await tierClassifyPromise;
+      const wantsStrongTier = classification
+        && (classification.complexity === 'complex' || classification.complexity === 'reasoning');
+      this.sessionTierPinnedBySession.set(sessionId, wantsStrongTier ? 'strong' : 'default');
+      if (wantsStrongTier && currentModel !== DIRECT_STRONG_TIER_MODEL) {
+        effectiveModel = DIRECT_STRONG_TIER_MODEL;
+      }
+      console.log(
+        `[CoworkEngineRoute] classify session=${sessionId} ` +
+        `result=${classification ? `${classification.category}/${classification.complexity}` : 'null'} ` +
+        `took=${Date.now() - classifyStartedAt}ms tier=${wantsStrongTier ? 'strong' : 'default'}`,
+      );
+    } else if (
+      process.env.COWORK_ENGINE_ROUTE_TIER === '1'
+      && this.sessionTierPinnedBySession.get(sessionId) === 'strong'
+      && !this.isSessionModelUserPicked(session)
+      && currentModel !== DIRECT_STRONG_TIER_MODEL
+    ) {
+      // Later turns of a strong-pinned session stay on the strong tier: the
+      // model was upgraded on the first turn, and switching back to the
+      // default mid-session would churn the model under the conversation
+      // (context/continuity cost, visible model flip in the UI).
+      effectiveModel = DIRECT_STRONG_TIER_MODEL;
+    }
+
     try {
       firstResponseTiming.modelPatchStartedAtMs = Date.now();
       await this.ensureSessionModelForTurn({
         sessionId,
         sessionKey,
-        model: currentModel,
+        model: effectiveModel,
         thinkingLevel: session.thinkingLevel || undefined,
         source: session.modelOverride
           ? SessionModelPatchSource.SessionOverride
@@ -5615,7 +5722,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       console.log(
         '[OpenClawRuntimeTiming] session model sync finished.',
         `Session ${sessionId}.`,
-        `Model ${currentModel || 'none'}.`,
+        `Model ${effectiveModel || 'none'}.`,
         `Elapsed ${formatTimingDuration(firstResponseTiming.modelPatchStartedAtMs, firstResponseTiming.modelPatchEndedAtMs)}.`,
         `Total ${formatTimingOffset(firstResponseTiming.turnStartedAtMs, firstResponseTiming.modelPatchEndedAtMs)}.`,
       );
@@ -12190,6 +12297,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     this.confirmationModeBySession.delete(sessionId);
     this.manuallyStoppedSessions.delete(sessionId);
     this.sessionModelPatchStateBySession.delete(sessionId);
+    this.sessionTierPinnedBySession.delete(sessionId);
     this.contextUsageInFlightBySession.delete(sessionId);
     this.sessionModelPatchQueue.delete(sessionId);
 

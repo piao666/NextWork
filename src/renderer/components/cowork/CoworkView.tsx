@@ -143,6 +143,10 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     agentId: string;
     systemPrompt: string;
     text: Array<{ role: 'user' | 'assistant'; content: string }>;
+    // Complexity classification from the direct-channel classifier (Step 1
+    // signal-only); per-session by construction — it lives inside this ref
+    // entry, never a module global.
+    classification?: { category: string; complexity: string } | null;
   } | null>(null);
   // Ref for CoworkPromptInput
   const promptInputRef = useRef<CoworkPromptInputRef>(null);
@@ -561,13 +565,31 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     dispatch(setStreaming(true));
 
     console.log(`[CoworkDirect][firstResponse] direct send at +${startedAtMs}ms session=${sessionId}`);
+    // Hand the classifier the last couple of user-side questions from this
+    // pending direct transcript (assistant replies stripped — classifier
+    // guidance from the routing research: they add noise, not signal).
+    const historyUserMessages = (directPendingRef.current?.text ?? [])
+      .filter((m) => m.role === 'user')
+      .map((m) => m.content)
+      .slice(-2);
     const result = await window.electron.cowork.direct.start({
       sessionId,
       prompt: opts.prompt,
       systemPrompt: opts.systemPrompt || undefined,
       modelOverride: opts.modelOverride || undefined,
       agentId: opts.agentId,
+      historyUserMessages,
     });
+    if (result.classification) {
+      const pending = directPendingRef.current;
+      if (pending && pending.tempSessionId === sessionId) {
+        pending.classification = result.classification;
+      }
+      console.log(
+        `[CoworkDirect][firstResponse] classification session=${sessionId} ` +
+        `${result.classification.category}/${result.classification.complexity}`,
+      );
+    }
     if (!result.ok && !finalized) {
       console.log(`[CoworkDirect][firstResponse] direct failed at +${Date.now() - startedAtMs}ms error=${result.error}`);
       finalize(result.error || 'direct_turn_failed');

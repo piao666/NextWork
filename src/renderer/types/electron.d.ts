@@ -1234,7 +1234,13 @@ interface IElectronAPI {
         systemPrompt?: string;
         modelOverride?: string;
         agentId?: string;
-      }) => Promise<{ ok: boolean; error?: string; sessionId?: string }>;
+        historyUserMessages?: string[];
+      }) => Promise<{
+        ok: boolean;
+        error?: string;
+        sessionId?: string;
+        classification?: { category: string; complexity: string } | null;
+      }>;
       stop: (options: { sessionId: string; handoff?: boolean }) => Promise<{ ok: boolean }>;
       status: () => Promise<{ status: {
         state: string;

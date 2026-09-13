@@ -1,0 +1,135 @@
+{
+  "ts": "2026-09-11T18-01-18",
+  "port": 47880,
+  "model": "deepseek-v4-flash-0731",
+  "ttftStats": {
+    "n": 1,
+    "min": 1650,
+    "p50": 1650,
+    "p90": 1650,
+    "max": 1650,
+    "mean": 1650
+  },
+  "classifyCases": [
+    {
+      "name": "打招呼",
+      "latencyMs": 1672,
+      "ok": true,
+      "parsed": {
+        "complexity": "simple",
+        "category": "chitchat"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们只需要输出JSON，判断当前请求。当前请求是“你好”，是问候，属于chitchat，复杂度simple。{\"category\":\"chitchat\",\"complexity\":\"simple\"}"
+    },
+    {
+      "name": "简单事实",
+      "latencyMs": 1048,
+      "ok": true,
+      "parsed": {
+        "complexity": "medium",
+        "category": "qa:knowledge"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "We need to classify the current request: \"JavaScript 的闭包是什么？\" This is a question asking for an explanation of JavaScript closures. It's a knowledge question about programming concepts. Category should be \"code:generation\"? No, it's not generating code. It's asking for explanation, so it's QA knowledge. Maybe \"qa:knowledge\". Complexity: Explaining closures involves technical depth, but it's a standard concept. It might be medium or complex. Since it's a fundamental concept with some depth, but not requiring multi-step reasoning, I'd say medium. However, closures are often considered a tricky concept. But the complexity definitions: medium is \"需组织知识但不复杂\", complex is \"涉及代码/多步/技术深度\". Closures involve code and technical depth, so perhaps complex. But it's a single concept explanation. I think medium is appropriate. Let's decide: category qa:knowledge, complexity medium.\n\nOutput JSON.{\"category\":\"qa:knowledge\",\"complexity\":\"medium\"}"
+    },
+    {
+      "name": "反低估-润色",
+      "latencyMs": 1062,
+      "ok": true,
+      "parsed": {
+        "complexity": "medium",
+        "category": "writing:draft"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们需要对用户的请求进行分类。请求是：“帮我把这段产品文案润色一下：我们的软件很快，功能很多，界面好看，大家快来用。”这是一个中文文本润色请求。类别应该是“writing:draft”吗？实际上，选项中有“writing:draft”，可用于写作/润色。但由于它是在润色现有文案，可能更适合“writing:draft”。复杂性呢？润色一段简短的营销文案，可能很简单或中等。但要求说“翻译/总结/润色/简化不是简单——复杂度取决于被处理的内容”。这里的内容非常简单，一段简短的文本。所以可能是简单或中等？让我再检查一下：简单用于“打招呼、简单事实问答、单个短句翻译”。这里是一个简短的润色任务，可能属于中等，因为需要组织语言？但内容很短。或许“medium”是合适的，因为它需要一些创造力。考虑一下类别：这是文本生成，但不是从零开始，而是润色。所以“writing:draft”合适。复杂度：可能需要“medium”，因为要提升文案质量，但原文很短。我觉得“medium”是合适的。或者，如果被认为很简单，可以归为“simple”。但指令说“润色/简化不是简单”，所以不能是简单。应该是“medium”。所以输出：{\"category\":\"writing:draft\",\"complexity\":\"medium\"}。现在确认一下：历史提问为空，当前请求是明确的。所以我们直接输出。{\"category\":\"writing:draft\",\"complexity\":\"medium\"}"
+    },
+    {
+      "name": "反低估-翻译",
+      "latencyMs": 1290,
+      "ok": true,
+      "parsed": {
+        "complexity": "medium",
+        "category": "translation"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们需要判断当前请求。当前请求是“翻译这段技术文档：The gateway serializes requests through a single event loop and applies token-bucket rate limiting per session.” 这是一个翻译请求，翻译一段技术文档。根据规则，翻译不是simple，复杂度取决于内容。这段内容涉及技术概念（event loop, token-bucket rate limiting），但句子不长，属于中等复杂度。category应该是translation。complexity为medium，因为需要翻译技术术语但不太复杂。输出JSON。{\"category\":\"translation\",\"complexity\":\"medium\"}"
+    },
+    {
+      "name": "代码重构",
+      "latencyMs": 1167,
+      "ok": true,
+      "parsed": {
+        "complexity": "complex",
+        "category": "code:generation"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "We need answer only JSON. Need classify current request. Need infer category. User says \"帮我重构这段代码，现在耦合太重了，改一处崩三处\" but no code provided. This is code generation? Actually refactoring request. category code:generation? Or code:debugging? They want refactor code to reduce coupling. Category likely code:generation (write/modify code) maybe code:debugging? \"重构\" not debug. We have code:generation | code:debugging. Refactoring is generation of new code. Complexity? Need maybe complex? \"耦合太重\" requires multi-step refactor. Since no code, ambiguous. But classify current request: code:generation, complexity complex. Need output JSON only.{\"category\":\"code:generation\",\"complexity\":\"complex\"}"
+    },
+    {
+      "name": "并发排查",
+      "latencyMs": 1012,
+      "ok": true,
+      "parsed": {
+        "complexity": "complex",
+        "category": "code:debugging"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们需要根据当前请求分类。当前请求是：\"这个 bug 为什么只在并发的时候出现？帮我排查一下思路\"。这是一个关于并发bug的排查思路求助，属于代码调试/分析。历史提问没有给出，所以只看当前。这明显是code:debugging，复杂度应该复杂或reasoning？排查并发bug需要多步推理，可能是complex。但\"帮我排查一下思路\"是要求提供思路，不是具体代码，可能medium？但并发问题涉及技术深度，需要逐步推理，应该complex。类别code:debugging，复杂度complex。{\"category\":\"code:debugging\",\"complexity\":\"complex\"}"
+    },
+    {
+      "name": "写周报",
+      "latencyMs": 892,
+      "ok": true,
+      "parsed": {
+        "complexity": "medium",
+        "category": "writing:draft"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们需要把当前请求分类。当前请求是“帮我写个周报，把这几个项目的进展汇总一下”。没有历史提问。所以直接按当前请求判。\n\n这是一个写作任务，写周报，汇总项目进展。category 应该是 writing:draft，因为要写文档/周报。复杂度呢？需要组织信息，可能涉及多个项目，但用户没有提供具体项目内容，所以是请求写作。不过“把这几个项目的进展汇总一下”意味着要综合信息，应该不是 simple。可能是 medium，因为需要组织知识，但不涉及代码或多步推理。但也要考虑到“这几个项目”可能隐含已有上下文，但这里没有历史。所以按当前请求字面，是一个写作草稿任务，复杂度 medium。\n\n注意：如果只是简单“帮我写个周报”可能 medium，但这里要求汇总项目进展，需要组织内容， medium。没有更多细节，不能判 complex。所以输出 {\"category\":\"writing:draft\",\"complexity\":\"medium\"}。\n\n但严格来说，写周报可能是 summary? 不，是生成新文档，所以 writing:draft。好。{\"category\":\"writing:draft\",\"complexity\":\"medium\"}"
+    },
+    {
+      "name": "方案权衡",
+      "latencyMs": 1266,
+      "ok": true,
+      "parsed": {
+        "complexity": "reasoning",
+        "category": "reasoning:analysis"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们需要理解请求。用户说：“A 方案性能好但成本高，B 方案便宜但扩展性差，我们该怎么选？” 这是一个关于做决策的问题，涉及权衡和推理。我们需要将其分类为类别和复杂度。\n\n类别：这可能是“推理：分析”或“代理：多步规划”？实际上，这是在询问如何选择，涉及权衡。这是一个分析/决策问题。可能是“推理：分析”，因为需要权衡。也可能是“agent:multi_step_planning”？但问题不一定是代理动作，而是决策建议。然而，根据定义的选项，可能是“reasoning:analysis”。复杂度：需要逐步推理，权衡。所以应该是“reasoning”。\n\n让我们检查类别列表：qa:knowledge, code:generation, code:debugging, agent:multi_step_planning, writing:draft, summary:short, translation, reasoning:math, reasoning:analysis, chitchat\n\n“推理：分析”适合分析性推理。复杂度可以是“推理”因为需要权衡和推理。\n\n所以输出应为：{\"category\":\"reasoning:analysis\",\"complexity\":\"reasoning\"}\n\n注意：历史提问为空，当前请求就是这个。\n\n因此，我们将输出这个。{\"category\":\"reasoning:analysis\",\"complexity\":\"reasoning\"}"
+    },
+    {
+      "name": "纯指代（历史延续）",
+      "latencyMs": 1011,
+      "ok": true,
+      "parsed": {
+        "complexity": "medium",
+        "category": "qa:knowledge"
+      },
+      "complexityOk": true,
+      "categoryOk": null,
+      "raw": "我们需要判断当前请求“那这个方案呢”指代的是什么。历史问题是关于缓存层换分布式缓存，以及redis和memcached怎么选。当前请求是“那这个方案呢”，显然指的是某个方案，但历史中并没有明确提到具体方案。可能用户是在继续讨论，但历史只有两个问题。也许“这个方案”指的是之前提到的某个方案？但历史中只有问题，没有方案。可能用户指的是某个隐含的方案，比如“redis”或“memcached”作为方案？或者可能用户指的是某个上下文中的方案，但这里没有提供。\n\n我们需要根据历史来推断。历史问题1是“我们缓存层想换成分布式缓存”，问题2是“redis 和 memcached 怎么选”。当前请求“那这个方案呢”可能指的是用户之前提到的某个具体方案，但历史中没有列出。也许在更早的对话中，有更多内容，但这里只给了两个历史问题。实际上，指令说“以下是用户之前问过的问题（仅供理解上下文，不是判定对象）”，总共列出了两个。所以当前请求可能是紧接着问题2的，用户可能是在问“那这个方案呢”指的是redis或memcached中的一个？或者可能是指某个解决方案？由于信息不足，我们需要根据上下文合理推断。\n\n也许问题2是“redis和memcached怎么选”，然后用户说“那这个方案呢”可能是在问其中一个，比如“那redis这个方案呢”？因为前面有提到两个选项，所以“这个方案”可能指其中一个。但具体是哪个？没有明确。\n\n另一种可能：历史中可能还有其他对话，但这里只给了两个，所以当前请求可能是指代一个刚刚被讨论过的方案，但不在历史中。既然历史只有这两个，我们只能基于这两条来理解。\n\n也许“这个方案”指代的是“分布式缓存”这个方案本身？但问题1已经说了要换，问题2是选型。所以“那这个方案呢”可能是在问某个具体的方案，比如“用redis做分布式缓存这个方案呢？”。\n\n实际上，这是一个指代消解问题。历史中提到的主要主题是：换分布式缓存，以及redis和memcached选型。所以“这个方案”很可能是指某个具体的缓存方案，比如“使用redis作为缓存层”或“使用memcached”。由于历史中提到了两个选项，用户可能是在说“那这个方案呢”指的是其中一个，但不确定。\n\n我们可以考虑最合理的解释：当前请求是“那这个方案呢”，是在继续讨论，所以它应该被归类为与历史相同的任务。历史问题是关于redis和memcached选型，属于技术选型，涉及代码/架构决策，复杂度可能是medium或complex。\n\n那么，任务类别是什么？qa:knowledge？因为选型问题属于知识问答，需要分析比较。也可能是agent:multi_step_planning？不，那是规划多步。这里更像是知识问答，比较两个技术。\n\n所以category可能是qa:knowledge，因为涉及技术知识的比较。复杂度可能是medium，因为需要组织知识但不复杂。或者complex？选型需要考虑很多因素，可能比较复杂，但通常这种问题可以结构化回答，不算特别复杂。\n\n我们再看复杂度枚举：simple、medium、complex、reasoning。reasoning是需逐步推理/权衡/证明。选型确实需要权衡，但可能不算推理题，更像知识问答。\n\n当前请求“那这个方案呢”本身没有足够信息，必须依赖历史。根据上下文，它可能是接着问题2的，所以判定应与问题2类似。问题2是关于redis和memcached选型，属于技术知识问答，复杂度应该是medium（需要比较优劣）或complex（考虑性能、一致性等）。我倾向于medium，因为这是常见选型问题，有标准答案。\n\n但也许“那这个方案呢”指的是一个具体的方案，比如“使用哨兵架构”之类的，但没有提到。既然没有更多信息，我们按最可能的指代来处理。\n\n指令说：“若当前请求是短指代（继续/那这个呢/改成这个呢/再X一次），按它指代的历史提问的真实任务定档”。“那这个方案呢”是短指代，指代历史提问。历史提问中最近的是问题2“redis 和 memcached 怎么选”，所以指代它。所以应该按问题2的任务定档。\n\n问题2是“怎么选”，是一个技术选型问题，属于qa:knowledge。复杂度：需要比较两者的特性，但不算复杂，medium合适。\n\n所以输出：{\"category\":\"qa:knowledge\",\"complexity\":\"medium\"}\n\n但等等，是否有可能是code:debugging？不是。agent:multi_step_planning？不是。writing:draft？不是。\n\n所以确认。{\"category\":\"qa:knowledge\",\"complexity\":\"medium\"}"
+    },
+    {
+      "name": "总结上文",
+      "latencyMs": 1465,
+      "ok": true,
+      "parsed": {
+        "complexity": "medium",
+        "category": "summary:short"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们需要分析历史消息。但消息历史中没有历史消息？用户说“总结一下上面聊的内容”。我们作为分类器，只需要根据当前请求分类。当前请求是“总结一下上面聊的内容”，这属于 summary:short（因为没有历史内容可总结，但根据定义，总结请求本身是 summary:short 还是 medium？复杂度取决于内容长度。既然没有提供历史内容，但通常总结是 summary:short 或 summary? 我们类别有 summary:short。复杂度：如果只是简单总结，simple？但规则说翻译/总结/润色/简化不是 simple，取决于内容。这里没有内容，所以可能 medium？但“总结一下”本身是个短请求，但任务是总结，所以类别是 summary:short。复杂度应该因为总结请求而至少 medium？但规则说总结不是 simple，内容未知。我们假设是 medium。但也许更合理的是，既然没有历史，我们不知道内容长度，但通常分类器应该基于请求本身。请求是“总结一下上面聊的内容”，这明确是总结类别。复杂度：由于内容未指定，但总结任务通常需要理解上下文，所以 medium。或根据“simple 只用于打招呼、简单事实问答、单个短句翻译”，总结不是 simple。因此复杂度为 medium。\n\n所以输出：{\"category\":\"summary:short\",\"complexity\":\"medium\"}\n\n注意：类别枚举有 summary:short，没有 summary:long？只有 summary:short。所以用 summary:short。\n\n我们确认：category 枚举：qa:knowledge | code:generation | code:debugging | agent:multi_step_planning | writing:draft | summary:short | translation | reasoning:math | reasoning:analysis | chitchat\n\n所以 summary:short 是唯一 summary 类别。\n\n输出 JSON。{\"category\":\"summary:short\",\"complexity\":\"medium\"}"
+    }
+  ]
+}

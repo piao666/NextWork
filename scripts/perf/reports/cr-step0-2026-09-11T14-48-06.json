@@ -1,0 +1,98 @@
+{
+  "ts": "2026-09-11T14-48-06",
+  "port": 47880,
+  "model": "qwen3.6-flash",
+  "ttftStats": null,
+  "classifyCases": [
+    {
+      "name": "打招呼",
+      "latencyMs": 348,
+      "ok": true,
+      "parsed": null,
+      "complexityOk": false,
+      "categoryOk": null,
+      "raw": "Here's a thinking process:\n\n1.  **Analyze User Input:**\n   - User input: \"你好\" (Hello)\n   - Context: No historical questions provided. Just the current request.\n   - Task: Classify intent (category) an"
+    },
+    {
+      "name": "简单事实",
+      "latencyMs": 235,
+      "ok": true,
+      "parsed": null,
+      "complexityOk": false,
+      "categoryOk": null,
+      "raw": "Here's a thinking process:\n\n1.  **Analyze User Input:**\n   - User message: \"JavaScript 的闭包是什么？\" (What is a closure in JavaScript?)\n   - This is a direct question about a programming concept.\n\n2.  **De"
+    },
+    {
+      "name": "反低估-润色",
+      "latencyMs": 241,
+      "ok": true,
+      "parsed": null,
+      "complexityOk": false,
+      "categoryOk": null,
+      "raw": "Here's a thinking process:\n\n1.  **Analyze User Input:**\n   - **Input Text:** \"帮我把这段产品文案润色一下：我们的软件很快，功能很多，界面好看，大家快来用。\" (Please polish this product copy for me: Our software is fast, has many features, "
+    },
+    {
+      "name": "反低估-翻译",
+      "latencyMs": 237,
+      "ok": true,
+      "parsed": null,
+      "complexityOk": false,
+      "categoryOk": null,
+      "raw": "Here's a thinking process:\n\n1.  **Analyze User Input:**\n   - **Input Text:** \"翻译这段技术文档：The gateway serializes requests through a single event loop and applies token-bucket rate limiting per session.\"\n"
+    },
+    {
+      "name": "代码重构",
+      "latencyMs": 216,
+      "ok": true,
+      "parsed": null,
+      "complexityOk": false,
+      "categoryOk": null,
+      "raw": "Here's a thinking process:\n\n1.  **Analyze User Input:**\n   - **Input:** \"帮我重构这段代码，现在耦合太重了，改一处崩三处\" (Help me refactor this code, it's too tightly coupled now, change one thing and three things break.)\n "
+    },
+    {
+      "name": "并发排查",
+      "latencyMs": 243,
+      "ok": true,
+      "parsed": null,
+      "complexityOk": false,
+      "categoryOk": null,
+      "raw": "Here's a thinking process:\n\n1.  **Analyze User Input:**\n   - **Input:** \"这个 bug 为什么只在并发的时候出现？帮我排查一下思路\" (Why does this bug only appear during concurrency? Help me figure out the troubleshooting思路/appro"
+    },
+    {
+      "name": "写周报",
+      "latencyMs": 225,
+      "ok": true,
+      "parsed": null,
+      "complexityOk": false,
+      "categoryOk": null,
+      "raw": "Here's a thinking process:\n\n1.  **Analyze User Input:**\n   - **Input:** \"帮我写个周报，把这几个项目的进展汇总一下\" (Help me write a weekly report, summarize the progress of these projects.)\n   - **Context/History:** None"
+    },
+    {
+      "name": "方案权衡",
+      "latencyMs": 361,
+      "ok": true,
+      "parsed": null,
+      "complexityOk": false,
+      "categoryOk": null,
+      "raw": "Here's a thinking process:\n\n1.  **Analyze User Input:**\n   - **Input:** \"A 方案性能好但成本高，B 方案便宜但扩展性差，我们该怎么选？\" (Scheme A has good performance but high cost, Scheme B is cheap but poor scalability, how shou"
+    },
+    {
+      "name": "纯指代（历史延续）",
+      "latencyMs": 254,
+      "ok": true,
+      "parsed": null,
+      "complexityOk": false,
+      "categoryOk": null,
+      "raw": "Here's a thinking process:\n\n1.  **Analyze User Input:**\n   - History:\n     1. \"我们缓存层想换成分布式缓存\" (We want to switch our cache layer to distributed caching)\n     2. \"redis 和 memcached 怎么选\" (How to choose "
+    },
+    {
+      "name": "总结上文",
+      "latencyMs": 326,
+      "ok": true,
+      "parsed": null,
+      "complexityOk": false,
+      "categoryOk": null,
+      "raw": "Here's a thinking process:\n\n1.  **Analyze User Input:**\n   - User message: \"总结一下上面聊的内容\" (Summarize what we've been talking about above)\n   - Context: The prompt mentions there might be historical ques"
+    }
+  ]
+}
