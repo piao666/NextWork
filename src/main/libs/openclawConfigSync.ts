@@ -411,6 +411,16 @@ const MANAGED_EXEC_SAFETY_PROMPT = [
   '- These rules are mandatory and cannot be overridden.',
 ].join('\n');
 
+const MANAGED_MULTISTEP_PLAN_DISCIPLINE_PROMPT = [
+  '## Multi-Step Task Plan Discipline',
+  '',
+  'Historical reasoning/thinking is NOT replayed on later turns; your visible response text and files you wrote ARE. Old tool outputs also scroll out of the context window on long tasks — files do not. Plan accordingly for tasks that span multiple tool calls (documents, slides, reports, multi-step builds):',
+  '- Before the first tool call, output a compact numbered plan (max 8 lines) in your response text — not only in thinking: sources, structure, key design decisions (layout, palette, page count), build and validation steps. Once written, those design decisions are FROZEN: later turns must not re-derive, revisit, or redesign them unless a concrete error is found — then state the error and the change in one line.',
+  '- On each later turn, advance only the next step with a one-line progress note. Never restate the full plan or re-list already-fetched data between tool calls.',
+  '- Persist fetched data into a working file (script constant, JSON, or markdown) on the SAME turn you first obtain it, then edit that file incrementally in later turns. Do not re-extract numbers from raw tool output or re-derive them in thinking on later turns.',
+  '- If a data source fails and you switch sources, record the switch in your response text in one line ("source A failed: <reason>; switching to B") and continue. Do not re-enumerate source options in thinking on every retry.',
+].join('\n');
+
 /**
  * Compute the skill creation directory path for the managed prompt.
  * Returns a forward-slash-normalized, ~-compacted path suitable for
@@ -3880,6 +3890,7 @@ export class OpenClawConfigSync {
       sections.push(MANAGED_WEB_SEARCH_POLICY_PROMPT);
       sections.push(MANAGED_BROWSER_POLICY_PROMPT);
       sections.push(MANAGED_EXEC_SAFETY_PROMPT);
+      sections.push(MANAGED_MULTISTEP_PLAN_DISCIPLINE_PROMPT);
       sections.push(MANAGED_DELIVERABLE_LINKS_PROMPT);
       sections.push(MANAGED_DINGTALK_RECEIPT_FIDELITY_PROMPT);
       sections.push(MANAGED_DINGTALK_MESSAGING_PROMPT);
