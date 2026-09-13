@@ -258,9 +258,17 @@ import type { DirectChannelStatus } from './libs/agentEngine/directCoworkChannel
 import { DirectCoworkChannel } from './libs/agentEngine/directCoworkChannel';
 import {
   classifyDirectComplexity,
+  DEFAULT_CLASSIFY_TIMEOUT_MS,
   DIRECT_STRONG_TIER_MODEL,
   type DirectClassification,
+  isEngineRouteTierEnabled,
 } from './libs/agentEngine/directCoworkClassify';
+import {
+  appendRoutingLedgerEntry,
+  classifyNullReason,
+  initRoutingLedger,
+  type RoutingLedgerUpgrade,
+} from './libs/agentEngine/routingLedger';
 import {
   runDirectTurn,
   setDirectChunkBroadcast,
@@ -2157,6 +2165,9 @@ try {
 }
 initLogger();
 cleanupStaleDisplayNameUserDataPath();
+// Routing ledger (0913 decision A): lazy dir init — appends no-op until
+// initRoutingLedger ran; every write failure is silent (never blocks turns).
+initRoutingLedger(app.getPath('userData'));
 if (startupDataMigrationRestoreResult) {
   const status = startupDataMigrationRestoreResult.status;
   console.log(`[DataMigration] pending restore finished with status ${status}`);
@@ -10873,6 +10884,7 @@ if (sessionAgentId !== 'main') {
       const routeTierEnabled = process.env.COWORK_DIRECT_ROUTE_TIER === '1';
       const classifyEnabled = process.env.COWORK_DIRECT_CLASSIFY === '1' || routeTierEnabled;
       let classification: DirectClassification | null = null;
+      let classifyTookMs = 0;
       if (classifyEnabled) {
         const classifyStartedAt = Date.now();
         classification = await classifyDirectComplexity({
@@ -10889,10 +10901,11 @@ if (sessionAgentId !== 'main') {
             ? Number(process.env.COWORK_DIRECT_CLASSIFY_TIMEOUT_MS)
             : undefined,
         });
+        classifyTookMs = Date.now() - classifyStartedAt;
         console.log(
           `[CoworkDirect] classify #${requestId} session=${sessionId} ` +
           `result=${classification ? `${classification.category}/${classification.complexity}` : 'null'} ` +
-          `took=${Date.now() - classifyStartedAt}ms`,
+          `took=${classifyTookMs}ms`,
         );
       }
       // Step 2: route the direct turn to the strong tier for complex /
@@ -10911,16 +10924,49 @@ if (sessionAgentId !== 'main') {
         .getAgent(request.agentId?.trim() || 'main')?.model?.trim()
         || resolveDefaultAgentModelRef();
       const userPickedModel = Boolean(requestModelOverride) && requestModelOverride !== agentDefaultModelRef;
+      let directRouteUpgraded = false;
       if (routeTierEnabled && classification && !userPickedModel) {
         const wantsStrongTier =
           classification.complexity === 'complex' || classification.complexity === 'reasoning';
         if (wantsStrongTier && modelId !== DIRECT_STRONG_TIER_MODEL) {
           turnModelId = DIRECT_STRONG_TIER_MODEL;
+          directRouteUpgraded = true;
           console.log(
             `[CoworkDirect] route #${requestId} session=${sessionId} ` +
             `${classification.complexity} → strong tier ${DIRECT_STRONG_TIER_MODEL}`,
           );
         }
+      }
+      // Routing ledger W1 (direct channel, 0913 decision A): success and null
+      // both land — the record is the cross-channel consultation sheet. Write
+      // is fire-and-forget and its failure is silent by contract.
+      if (classifyEnabled) {
+        const classifyTimeoutMs = process.env.COWORK_DIRECT_CLASSIFY_TIMEOUT_MS
+          ? Number(process.env.COWORK_DIRECT_CLASSIFY_TIMEOUT_MS)
+          : DEFAULT_CLASSIFY_TIMEOUT_MS;
+        const ledgerUpgrade: RoutingLedgerUpgrade[] | undefined = directRouteUpgraded
+          ? [{ ts: new Date().toISOString(), from: modelId, to: DIRECT_STRONG_TIER_MODEL, via: 'direct-route' }]
+          : undefined;
+        appendRoutingLedgerEntry({
+          ts: new Date().toISOString(),
+          sessionId,
+          channel: 'direct',
+          enginePhase,
+          input: {
+            recentUserMessages: Array.isArray(request?.historyUserMessages)
+              ? [...request.historyUserMessages, prompt].slice(-3)
+              : [prompt],
+          },
+          result: classification
+            ? { category: classification.category, complexity: classification.complexity }
+            : null,
+          nullReason: classifyNullReason(classification, classifyTookMs, classifyTimeoutMs),
+          model: modelId,
+          tookMs: classifyTookMs,
+          tier: directRouteUpgraded ? 'strong' : 'default',
+          pinned: false,
+          upgradeTrail: ledgerUpgrade,
+        });
       }
       console.log(
         `[CoworkDirect] start #${requestId} session=${sessionId} enginePhase=${enginePhase} ` +
@@ -16051,7 +16097,7 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       if (
         process.env.COWORK_DIRECT_CLASSIFY === '1'
         || process.env.COWORK_DIRECT_ROUTE_TIER === '1'
-        || process.env.COWORK_ENGINE_ROUTE_TIER === '1'
+        || isEngineRouteTierEnabled()
       ) {
         const prewarmPort = getOpenClawTokenProxyPort();
         if (prewarmPort) prewarmTokenProxyUpstream(prewarmPort);

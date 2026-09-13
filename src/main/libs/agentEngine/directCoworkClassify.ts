@@ -51,7 +51,10 @@ complexity 枚举：simple（一句话可答）| medium（需组织知识但不�
 禁止输出分析过程，直接输出 JSON。`;
 
 const VALID_COMPLEXITIES: readonly string[] = ['simple', 'medium', 'complex', 'reasoning'];
-const DEFAULT_TIMEOUT_MS = 2500;
+/** Default classification window (ms) — callers re-export the resolved value
+ * into the routing ledger so nullReason (timeout vs thinking-tail) is
+ * derivable from the record alone. */
+export const DEFAULT_CLASSIFY_TIMEOUT_MS = 2500;
 const MAX_HISTORY = 2;
 
 /**
@@ -63,6 +66,16 @@ const MAX_HISTORY = 2;
  * docs/复杂度路由/问题统计与处置台账.md §三.
  */
 export const DIRECT_STRONG_TIER_MODEL = 'g-5.5';
+
+/**
+ * Engine-side tier routing is ON by default in production (0913 review
+ * decision ①). Opt out explicitly with COWORK_ENGINE_ROUTE_TIER=0. The
+ * literal '1' keeps working (verification symmetry with the direct-channel
+ * flags, which stay opt-in — decision ① leaves those default-off).
+ */
+export function isEngineRouteTierEnabled(): boolean {
+  return process.env.COWORK_ENGINE_ROUTE_TIER !== '0';
+}
 
 function buildClassifyUserMessage(options: ClassifyDirectComplexityOptions): string {
   const history = (options.historyUserMessages ?? [])
@@ -116,7 +129,7 @@ function extractFirstJsonObject(text: string): { category?: unknown; complexity?
 export async function classifyDirectComplexity(
   options: ClassifyDirectComplexityOptions,
 ): Promise<DirectClassification | null> {
-  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_CLASSIFY_TIMEOUT_MS;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   // Diag switch: turn on with CR_CLASSIFY_DIAG=1 to see where time goes

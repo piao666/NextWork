@@ -128,9 +128,15 @@ import { resolveOpenClawThinkingLevelForModel } from '../openclawModelThinkingLe
 import { consumeRecentOpenClawTokenProxyQuotaError, getOpenClawTokenProxyPort } from '../openclawTokenProxy';
 import {
   classifyDirectComplexity,
+  DEFAULT_CLASSIFY_TIMEOUT_MS,
   DIRECT_STRONG_TIER_MODEL,
   type DirectClassification,
+  isEngineRouteTierEnabled,
 } from './directCoworkClassify';
+import {
+  appendRoutingLedgerEntry,
+  classifyNullReason,
+} from './routingLedger';
 import {
   findRedundantFinalPrefixMessageId,
   findReusableCommittedAssistantMessageId,
@@ -5609,8 +5615,12 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // diverges from the agent default counts as user-picked (same rule as
     // the channel-sync model comparison above).
     let tierClassifyPromise: Promise<DirectClassification | null> | null = null;
+    let tierClassifyStartedAtMs = 0;
+    let tierClassifyModel = '';
+    let tierClassifyTimeoutMs = DEFAULT_CLASSIFY_TIMEOUT_MS;
+    let tierClassifyHistoryUserMessages: string[] = [];
     if (
-      process.env.COWORK_ENGINE_ROUTE_TIER === '1'
+      isEngineRouteTierEnabled()
       && !this.isSessionModelUserPicked(session)
       && !this.sessionTierPinnedBySession.has(sessionId)
     ) {
@@ -5630,14 +5640,18 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         if (userContents.length && userContents[userContents.length - 1] === prompt) {
           userContents.pop();
         }
+        tierClassifyHistoryUserMessages = userContents.slice(-2);
+        tierClassifyModel = classifyModel.trim();
+        tierClassifyStartedAtMs = Date.now();
+        tierClassifyTimeoutMs = process.env.COWORK_DIRECT_CLASSIFY_TIMEOUT_MS
+          ? Number(process.env.COWORK_DIRECT_CLASSIFY_TIMEOUT_MS)
+          : DEFAULT_CLASSIFY_TIMEOUT_MS;
         tierClassifyPromise = classifyDirectComplexity({
           prompt,
-          historyUserMessages: userContents.slice(-2),
+          historyUserMessages: tierClassifyHistoryUserMessages,
           port: classifyProxyPort,
-          model: classifyModel.trim(),
-          timeoutMs: process.env.COWORK_DIRECT_CLASSIFY_TIMEOUT_MS
-            ? Number(process.env.COWORK_DIRECT_CLASSIFY_TIMEOUT_MS)
-            : undefined,
+          model: tierClassifyModel,
+          timeoutMs: tierClassifyTimeoutMs,
         });
       }
     }
@@ -5678,21 +5692,45 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // never rejects, so this await cannot throw.
     let effectiveModel = currentModel;
     if (tierClassifyPromise) {
-      const classifyStartedAt = Date.now();
       const classification = await tierClassifyPromise;
+      const classifyTookMs = tierClassifyStartedAtMs ? Date.now() - tierClassifyStartedAtMs : 0;
       const wantsStrongTier = classification
         && (classification.complexity === 'complex' || classification.complexity === 'reasoning');
       this.sessionTierPinnedBySession.set(sessionId, wantsStrongTier ? 'strong' : 'default');
       if (wantsStrongTier && currentModel !== DIRECT_STRONG_TIER_MODEL) {
         effectiveModel = DIRECT_STRONG_TIER_MODEL;
       }
+      // Routing ledger W2/W3 (engine channel, 0913 decision A): the classify
+      // outcome (success and null both) plus the upgrade record when this
+      // turn promotes the session to the strong tier. Fire-and-forget, write
+      // failures silent by contract.
+      appendRoutingLedgerEntry({
+        ts: new Date().toISOString(),
+        sessionId,
+        channel: 'engine',
+        enginePhase: this.getEngineStatusSnapshot().phase || 'unknown',
+        input: {
+          recentUserMessages: [...tierClassifyHistoryUserMessages, prompt].slice(-3),
+        },
+        result: classification
+          ? { category: classification.category, complexity: classification.complexity }
+          : null,
+        nullReason: classifyNullReason(classification, classifyTookMs, tierClassifyTimeoutMs),
+        model: tierClassifyModel,
+        tookMs: classifyTookMs,
+        tier: wantsStrongTier ? 'strong' : 'default',
+        pinned: true,
+        upgradeTrail: wantsStrongTier && currentModel !== DIRECT_STRONG_TIER_MODEL
+          ? [{ ts: new Date().toISOString(), from: currentModel, to: DIRECT_STRONG_TIER_MODEL, via: 'engine-route' }]
+          : undefined,
+      });
       console.log(
         `[CoworkEngineRoute] classify session=${sessionId} ` +
         `result=${classification ? `${classification.category}/${classification.complexity}` : 'null'} ` +
-        `took=${Date.now() - classifyStartedAt}ms tier=${wantsStrongTier ? 'strong' : 'default'}`,
+        `took=${classifyTookMs}ms tier=${wantsStrongTier ? 'strong' : 'default'}`,
       );
     } else if (
-      process.env.COWORK_ENGINE_ROUTE_TIER === '1'
+      isEngineRouteTierEnabled()
       && this.sessionTierPinnedBySession.get(sessionId) === 'strong'
       && !this.isSessionModelUserPicked(session)
       && currentModel !== DIRECT_STRONG_TIER_MODEL
