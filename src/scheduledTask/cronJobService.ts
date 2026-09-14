@@ -432,12 +432,7 @@ function toGatewayDelivery(
   delivery?: ScheduledTaskDelivery,
   options: { forCreate?: boolean } = {},
 ): GatewayDelivery | undefined {
-  console.log(
-    '[CronJobService][toGatewayDelivery] input delivery:',
-    JSON.stringify(delivery, null, 2),
-  );
   if (!delivery) {
-    console.log('[CronJobService][toGatewayDelivery] no delivery, returning undefined');
     return undefined;
   }
   if (delivery.mode === DeliveryMode.None) {
@@ -446,7 +441,6 @@ function toGatewayDelivery(
       // string / string|number, an explicit null fails its schema with
       // "must be string ... must match a schema in anyOf". A brand-new job
       // has no residue to clear, so a bare { mode: 'none' } is enough.
-      console.log('[CronJobService][toGatewayDelivery] mode=none (create): bare mode object');
       return { mode: DeliveryMode.None };
     }
     // mode='none' means no notification; explicitly null out the routing
@@ -457,18 +451,13 @@ function toGatewayDelivery(
     // fails) delivery on every run (openclaw run.ts skips delivery only when
     // mode=none has NO explicit target). null is the gateway's documented
     // "clear this field" sentinel. (cron.update only — see forCreate above.)
-    const result: GatewayDelivery = {
+    return {
       mode: DeliveryMode.None,
       channel: null,
       to: null,
       threadId: null,
       accountId: null,
     };
-    console.log(
-      '[CronJobService][toGatewayDelivery] mode=none, cleared channel/to:',
-      JSON.stringify(result),
-    );
-    return result;
   }
 
   // Translate logical UI channel names to OpenClaw channel names.
@@ -487,10 +476,6 @@ function toGatewayDelivery(
     ...(delivery.accountId ? { accountId: delivery.accountId } : {}),
     ...(typeof delivery.bestEffort === 'boolean' ? { bestEffort: delivery.bestEffort } : {}),
   };
-  console.log(
-    '[CronJobService][toGatewayDelivery] output gatewayDelivery:',
-    JSON.stringify(result, null, 2),
-  );
   return result;
 }
 
@@ -868,30 +853,10 @@ export class CronJobService {
   }
 
   async addJob(input: ScheduledTaskInput): Promise<ScheduledTask> {
-    console.log('[CronJobService][addJob] full input:', JSON.stringify(input, null, 2));
-    console.log(
-      '[CronJobService][addJob] delivery details:',
-      JSON.stringify(
-        {
-          deliveryMode: input.delivery?.mode,
-          deliveryChannel: input.delivery?.channel,
-          deliveryTo: input.delivery?.to,
-          deliveryAccountId: input.delivery?.accountId,
-          sessionTarget: input.sessionTarget,
-          sessionKey: input.sessionKey,
-        },
-        null,
-        2,
-      ),
-    );
     const client = await this.client();
     // forCreate: cron.add's schema rejects null routing fields (unlike the
     // patch semantics of cron.update, which uses null to clear residue).
     const gatewayDelivery = toGatewayDelivery(input.delivery, { forCreate: true });
-    console.log(
-      '[CronJobService][addJob] resolved gatewayDelivery:',
-      JSON.stringify(gatewayDelivery),
-    );
     const job = await client.request<GatewayJob>('cron.add', {
       name: input.name,
       description: input.description || undefined,
@@ -907,27 +872,10 @@ export class CronJobService {
     const mapped = mapGatewayJob(job);
     this.jobNameCache.set(mapped.id, mapped.name);
     this.cacheJobDelivery(mapped.id, mapped.delivery);
-    console.log('[CronJobService][addJob] created job id:', mapped.id, 'name:', mapped.name);
     return mapped;
   }
 
   async updateJob(id: string, input: Partial<ScheduledTaskInput>): Promise<ScheduledTask> {
-    console.log('[CronJobService][updateJob] id:', id, 'input:', JSON.stringify(input, null, 2));
-    console.log(
-      '[CronJobService][updateJob] delivery details:',
-      JSON.stringify(
-        {
-          deliveryMode: input.delivery?.mode,
-          deliveryChannel: input.delivery?.channel,
-          deliveryTo: input.delivery?.to,
-          deliveryAccountId: input.delivery?.accountId,
-          sessionTarget: input.sessionTarget,
-          sessionKey: input.sessionKey,
-        },
-        null,
-        2,
-      ),
-    );
     const client = await this.client();
     const patch: Record<string, unknown> = {};
 
@@ -945,12 +893,10 @@ export class CronJobService {
     if (input.agentId !== undefined) patch.agentId = input.agentId?.trim() || null;
     if (input.sessionKey !== undefined) patch.sessionKey = input.sessionKey?.trim() || null;
 
-    console.log('[CronJobService][updateJob] final patch:', JSON.stringify(patch, null, 2));
     const job = await client.request<GatewayJob>('cron.update', { id, patch });
     const mapped = mapGatewayJob(job);
     this.jobNameCache.set(mapped.id, mapped.name);
     this.cacheJobDelivery(mapped.id, mapped.delivery);
-    console.log('[CronJobService][updateJob] updated job id:', mapped.id, 'name:', mapped.name);
     return mapped;
   }
 

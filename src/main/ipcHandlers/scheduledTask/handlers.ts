@@ -148,82 +148,6 @@ function asGatewayRpcClient(value: unknown): GatewayRpcClient | null {
   return null;
 }
 
-function summarizeAccountId(value: string | undefined): string | null {
-  const trimmed = value?.trim();
-  if (!trimmed) return null;
-  return trimmed.length <= 16 ? trimmed : `${trimmed.slice(0, 8)}...${trimmed.slice(-4)}`;
-}
-
-function summarizeGroupMappings(
-  mappings: readonly ConversationMappingForList[],
-): Array<{ peerId: string; agentId: string }> {
-  return mappings
-    .map((mapping) => {
-      const parsed = parseImConversationId(mapping.imConversationId);
-      if (parsed.accountId || parsed.peerKind !== 'group') return null;
-      return {
-        peerId: summarizeAccountId(parsed.peerId) ?? parsed.peerId,
-        agentId: mapping.agentId,
-      };
-    })
-    .filter((entry): entry is { peerId: string; agentId: string } => Boolean(entry))
-    .slice(0, 8);
-}
-
-function summarizeRelevantBindings(
-  platformAgentBindings: Record<string, string> | undefined,
-  platform: string,
-  selectedAccountId: string | undefined,
-): Array<{ key: string; agentId: string }> {
-  if (!platformAgentBindings) return [];
-  const selectedPrefix = selectedAccountId ? `${platform}:${selectedAccountId}` : null;
-  return Object.entries(platformAgentBindings)
-    .filter(([key]) => (
-      key === platform ||
-      (selectedPrefix ? key.startsWith(selectedPrefix) : key.startsWith(`${platform}:`))
-    ))
-    .map(([key, agentId]) => ({ key: summarizeAccountId(key) ?? key, agentId }))
-    .slice(0, 8);
-}
-
-function logChannelConversationList(params: {
-  channel: string;
-  platform: string;
-  accountId?: string;
-  filterAccountId?: string;
-  selectedAccountId?: string;
-  platformAgentBindings?: Record<string, string>;
-  rawMappings: readonly ConversationMappingForList[];
-  filteredMappings: readonly ConversationMappingForList[];
-  dedupedMappings: readonly ConversationMappingForList[];
-}): void {
-  const filteredSet = new Set(params.filteredMappings);
-  const droppedMappings = params.rawMappings.filter(mapping => !filteredSet.has(mapping));
-  console.debug(
-    '[ScheduledTask] listed channel conversations:',
-    JSON.stringify({
-      channel: params.channel,
-      platform: params.platform,
-      accountId: summarizeAccountId(params.accountId),
-      filterAccountId: summarizeAccountId(params.filterAccountId),
-      selectedAccountId: summarizeAccountId(params.selectedAccountId),
-      rawCount: params.rawMappings.length,
-      filteredCount: params.filteredMappings.length,
-      dedupedCount: params.dedupedMappings.length,
-      bindingCount: Object.keys(params.platformAgentBindings ?? {}).length,
-      rawGroups: summarizeGroupMappings(params.rawMappings),
-      filteredGroups: summarizeGroupMappings(params.filteredMappings),
-      dedupedGroups: summarizeGroupMappings(params.dedupedMappings),
-      droppedGroups: summarizeGroupMappings(droppedMappings),
-      relevantBindings: summarizeRelevantBindings(
-        params.platformAgentBindings,
-        params.platform,
-        params.selectedAccountId,
-      ),
-    }),
-  );
-}
-
 /**
  * Fast, local-only announce normalization. It never queries gateway session
  * history, so it is safe for background migration and manual-run repair.
@@ -298,17 +222,6 @@ function applyLocalAnnounceDeliveryNormalization(
   }
 
   return { platform, rawTo, parsedConversation };
-}
-
-function describeRunFilter(
-  filter?: import('../../../scheduledTask/types').RunFilter,
-): Record<string, string | undefined> | null {
-  if (!filter) return null;
-  return {
-    startDate: filter.startDate,
-    endDate: filter.endDate,
-    status: filter.status,
-  };
 }
 
 async function restoreAnnounceDeliveryHintsFromGateway(
@@ -585,14 +498,12 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
   ipcMain.handle(ScheduledTaskIpc.Create, async (_event, input: any) => {
     try {
       const normalizedInput = input && typeof input === 'object' ? { ...input } : {};
-      console.debug('[ScheduledTask] create input:', JSON.stringify(normalizedInput, null, 2));
       await applyAnnounceDeliveryNormalization(normalizedInput, {
         getIMGatewayManager,
         getOpenClawRuntimeAdapter,
       });
 
       const task = await getCronJobService().addJob(normalizedInput);
-      console.log('[IPC][scheduledTask:create] result task id:', task?.id, 'name:', task?.name);
       return { success: true, task };
     } catch (error) {
       return {
@@ -605,18 +516,12 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
   ipcMain.handle(ScheduledTaskIpc.Update, async (_event, id: string, input: any) => {
     try {
       const normalizedInput = input && typeof input === 'object' ? { ...input } : {};
-      console.debug(
-        '[ScheduledTask] update input id:',
-        id,
-        JSON.stringify(normalizedInput, null, 2),
-      );
       await applyAnnounceDeliveryNormalization(normalizedInput, {
         getIMGatewayManager,
         getOpenClawRuntimeAdapter,
       });
 
       const task = await getCronJobService().updateJob(id, normalizedInput);
-      console.log('[IPC][scheduledTask:update] result task id:', task?.id, 'name:', task?.name);
       return { success: true, task };
     } catch (error) {
       return {
@@ -686,28 +591,10 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
       filter?: import('../../../scheduledTask/types').RunFilter,
     ) => {
       try {
-        console.debug('[ScheduledTask] list job run history request:', JSON.stringify({
-          taskId,
-          limit,
-          offset,
-          filter: describeRunFilter(filter),
-        }));
         const runs = await getCronJobService().listRuns(taskId, limit, offset, filter);
-        console.debug('[ScheduledTask] list job run history result:', JSON.stringify({
-          taskId,
-          limit,
-          offset,
-          returnedCount: runs.length,
-        }));
         return { success: true, runs };
       } catch (error) {
-        console.warn('[ScheduledTask] list job run history failed:', JSON.stringify({
-          taskId,
-          limit,
-          offset,
-          filter: describeRunFilter(filter),
-          error: error instanceof Error ? error.message : String(error),
-        }));
+        console.warn('[ScheduledTask] list job run history failed:', taskId, error);
         return {
           success: false,
           error: error instanceof Error ? error.message : 'Failed to list runs',
@@ -737,29 +624,13 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
       filter?: import('../../../scheduledTask/types').RunFilter,
     ) => {
       try {
-        console.debug('[ScheduledTask] list all run history request:', JSON.stringify({
-          limit,
-          offset,
-          filter: describeRunFilter(filter),
-        }));
         if (!(await ensureScheduledTaskGatewayClient(getOpenClawRuntimeAdapter))) {
-          console.debug('[ScheduledTask] list all run history deferred; gateway is not ready.');
           return { success: true, ready: false, runs: [] };
         }
         const runs = await getCronJobService().listAllRuns(limit, offset, filter);
-        console.debug('[ScheduledTask] list all run history result:', JSON.stringify({
-          limit,
-          offset,
-          returnedCount: runs.length,
-        }));
         return { success: true, ready: true, runs };
       } catch (error) {
-        console.warn('[ScheduledTask] list all run history failed:', JSON.stringify({
-          limit,
-          offset,
-          filter: describeRunFilter(filter),
-          error: error instanceof Error ? error.message : String(error),
-        }));
+        console.warn('[ScheduledTask] list all run history failed:', error);
         return {
           success: false,
           error: error instanceof Error ? error.message : 'Failed to list all runs',
@@ -824,19 +695,6 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
           platformAgentBindings,
         );
         const mappings = dedupeConversationMappings(filteredMappings);
-        logChannelConversationList(
-          {
-            channel,
-            platform,
-            accountId,
-            filterAccountId,
-            selectedAccountId,
-            platformAgentBindings,
-            rawMappings,
-            filteredMappings,
-            dedupedMappings: mappings,
-          },
-        );
         const conversations = mappings.map(m => {
           const parsed = parseImConversationId(m.imConversationId);
           const sessionTitle = getCoworkSessionTitle(m.coworkSessionId)?.trim();
