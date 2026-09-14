@@ -10479,8 +10479,17 @@ const engineWaitStartedAtMs = Date.now();
           && !options.mediaReferences?.length
           && !selectedTextSnippets?.length
           && !browserAnnotations?.length
-          && (!normalizedMediaSelection || normalizedMediaSelection.mode === 'none')
           && !workflowKind;
+        // mediaSelection deliberately NOT part of this check (2026-09-14 night,
+        // root cause of the "correction still answered dessert" regression):
+        // it is a skin-panel CONFIGURATION state, not per-turn payload. A
+        // weather ask typed with the media panel open is still a plain text
+        // turn. Counting it as "rich" silently disabled BOTH gate halves —
+        // the ask reached the engine via the adapter-level gate while the
+        // follow-up city answer skipped the compose branch entirely, so a
+        // bare "北京" hit the engine and the model kept recommending
+        // desserts. Same root cause as the 20:39 IPC leak mystery
+        // (start passthrough logged mediaSelectionMode:"image").
         // Promote path: the renderer composes "newPrompt + MARKER + direct
         // history" as one replay prompt. Gate on the NEW PROMPT only — the
         // composed form is long, so the 200-char guard inside
@@ -10801,8 +10810,16 @@ if (sessionAgentId !== 'main') {
           && !options.mediaReferences?.length
           && !selectedTextSnippets?.length
           && !browserAnnotations?.length
-          && (!normalizedMediaSelection || normalizedMediaSelection.mode === 'none')
           && !workflowKind;
+        // mediaSelection is NOT a bypass condition here either (same 2026-09-14
+        // night root cause as the start gate): the skin media panel being open
+        // made this false, which short-circuited BOTH the compose branch AND
+        // the weather intercept — the adapter-level gate caught the ask (pending
+        // was recorded), but the city answer then took the normal path as a
+        // bare "北京" and the engine, anchored on an earlier mistyped
+        // "今日啥甜腻去" dessert exchange, answered desserts three rounds in a
+        // row. Rich payload means actual attachments/references/selections/
+        // browser batches/workflow — not a panel mode.
         const pendingWeatherPrompt = pendingCityClarifications.get(options.sessionId);
         if (continuePayloadIsTextual && pendingWeatherPrompt !== undefined && isCityClarificationAnswer(options.prompt)) {
           pendingCityClarifications.delete(options.sessionId);
