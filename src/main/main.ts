@@ -257,11 +257,12 @@ import {
 import type { DirectChannelStatus } from './libs/agentEngine/directCoworkChannel';
 import { DirectCoworkChannel } from './libs/agentEngine/directCoworkChannel';
 import {
-  classifyDirectComplexity,
+  classifyDirectComplexityRace,
   DEFAULT_CLASSIFY_TIMEOUT_MS,
   DIRECT_STRONG_TIER_MODEL,
   type DirectClassification,
   isEngineRouteTierEnabled,
+  resolveClassifyExtraBody,
   resolveClassifyModel,
 } from './libs/agentEngine/directCoworkClassify';
 import {
@@ -10878,6 +10879,9 @@ if (sessionAgentId !== 'main') {
       const classifyEnabled = process.env.COWORK_DIRECT_CLASSIFY === '1' || routeTierEnabled;
       let classification: DirectClassification | null = null;
       let classifyTookMs = 0;
+      /** Winning race leg's model (dual-model classify, 0914 领导评审#2) —
+       * the ledger's model field records the classifier actually used. */
+      let classifyRaceModel = '';
       let classifyRuleHit: ClassificationRuleHit | null = null;
       if (classifyEnabled) {
         // Step 4 rule layer (0913 decision ⑤): deterministic classes skip
@@ -10901,7 +10905,11 @@ if (sessionAgentId !== 'main') {
           );
         } else {
           const classifyStartedAt = Date.now();
-          classification = await classifyDirectComplexity({
+          // Dual-model race (0914 领导评审#2): the fixed classifier must not
+          // be a single point of failure — a 429/slow tail on one leg is
+          // covered by the other. extraBody lets thinking-disable experiments
+          // run without code changes (§十#3).
+          const race = await classifyDirectComplexityRace({
             prompt,
             historyUserMessages: Array.isArray(request?.historyUserMessages)
               ? request.historyUserMessages
@@ -10912,18 +10920,23 @@ if (sessionAgentId !== 'main') {
             // 2026-09-13: agent → qwen3.6 meant classify → qwen3.6, which
             // always exceeded the 2.5s window).
             model: resolveClassifyModel(),
-            // Verification/dev override: widen or narrow the classification
-            // window (production default 4000ms since 2026-09-13 §九 — the
-            // old 2500ms wall rejected every long deliverable prompt).
+            extraBody: resolveClassifyExtraBody(),
+            // Dev/verification override for the classification window
+            // (production default 2500ms since 2026-09-14 §十#3 — the
+            // dual-model race covers 429/slow tails, long deliverable
+            // prompts are handled by the long-task fallback).
             timeoutMs: process.env.COWORK_DIRECT_CLASSIFY_TIMEOUT_MS
               ? Number(process.env.COWORK_DIRECT_CLASSIFY_TIMEOUT_MS)
               : undefined,
           });
+          classification = race.classification;
+          classifyRaceModel = race.model;
           classifyTookMs = Date.now() - classifyStartedAt;
           console.log(
             `[CoworkDirect] classify #${requestId} session=${sessionId} ` +
             `result=${classification ? `${classification.category}/${classification.complexity}` : 'null'} ` +
-            `took=${classifyTookMs}ms`,
+            `took=${classifyTookMs}ms` +
+            (classifyRaceModel && classifyRaceModel !== resolveClassifyModel() ? ` raceWon=${classifyRaceModel}` : ''),
           );
         }
       }
@@ -10934,9 +10947,10 @@ if (sessionAgentId !== 'main') {
       // agent default: the UI pre-fills new sessions/direct calls with the
       // agent's current model as modelOverride (CoworkView), which is a
       // remembered default, not a user decision.
-      // Strong-tier pick g-5.5: measured gateway ttft 1.88s (vs flash 1.59s),
-      // the only strong candidate whose first-token cost stays flat;
-      // glm-5 14.8s / qwen3.7-max 9.0s disqualified.
+      // Strong-tier pick deepseek-v4-pro-0813 (domestic only, 0914 领导评审#1):
+      // measured gateway ttft 2.71s (vs flash 1.59s) — +1.1s first-token;
+      // qwen3.7-max 9.0s / glm-5 14.8s disqualified. g-5.5 was the faster pick
+      // (1.88s) but is GPT-5.5 (overseas) — excluded from auto mode.
       let turnModelId = modelId;
       const requestModelOverride = request.modelOverride?.trim() || '';
       const agentDefaultModelRef = getAgentManager()
@@ -10990,10 +11004,10 @@ if (sessionAgentId !== 'main') {
             ? { category: classification.category, complexity: classification.complexity }
             : null,
           nullReason: classifyNullReason(classification, classifyTookMs, classifyTimeoutMs),
-          // Ledger records the classifier's model (fixed), not the turn
-          // model — the field's contract is "model actually used" by the
-          // classify call (drift fix 2026-09-13).
-          model: resolveClassifyModel(),
+          // Ledger records the classifier that actually produced the verdict
+          // (the winning race leg); an all-null race keeps the primary —
+          // that is the leg whose timeout the row's tookMs measures.
+          model: classifyRaceModel || resolveClassifyModel(),
           tookMs: classifyTookMs,
           tier: directRouteUpgraded ? 'strong' : 'default',
           pinned: false,

@@ -58,9 +58,10 @@ export type RoutingLedgerEntry = {
   /** Set when the Step 4 rule layer supplied the verdict (no model call
    * ran); stats exclude rule rows from latency quantiles. */
   ruleId?: 'greeting' | 'short-anaphora';
-  /** True on the engine channel when this row is the one retry turn granted
-   * after a FIRST classify null ('pending-null' pin): distinguishes
-   * retry-null (terminal default) from first-null (retry next turn). */
+  /** Engine-channel rows from the 2026-09-13 null-retry era: the retry turn
+   * granted after a first classify null. Kept for historical data only —
+   * per-turn routing (0914 领导评审#4, no session pin) retired the
+   * mechanism, new rows never set it. */
   nullRetry?: boolean;
   /** Session model-change history (latest first, capped at 5). */
   upgradeTrail?: RoutingLedgerUpgrade[];

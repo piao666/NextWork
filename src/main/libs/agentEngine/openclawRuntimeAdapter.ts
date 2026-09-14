@@ -127,11 +127,12 @@ import { buildOpenClawLocalTimeContextPrompt } from '../openclawLocalTimeContext
 import { resolveOpenClawThinkingLevelForModel } from '../openclawModelThinkingLevels';
 import { consumeRecentOpenClawTokenProxyQuotaError, getOpenClawTokenProxyPort } from '../openclawTokenProxy';
 import {
-  classifyDirectComplexity,
+  classifyDirectComplexityRace,
   DEFAULT_CLASSIFY_TIMEOUT_MS,
   DIRECT_STRONG_TIER_MODEL,
-  type DirectClassification,
+  type ClassifyDirectRaceResult,
   isEngineRouteTierEnabled,
+  resolveClassifyExtraBody,
   resolveClassifyModel,
 } from './directCoworkClassify';
 import {
@@ -2494,16 +2495,6 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   private readonly lastSystemPromptBySession = new Map<string, string>();
   private readonly sessionModelPatchStateBySession = new Map<string, SessionModelPatchState>();
   private readonly sessionModelPatchQueue = new Map<string, Promise<void>>();
-  // Engine-side tier routing (Step 3): one classification per session, pinned
-  // either way (success or null) so every turn does not re-pay the classify
-  // request. 'strong' keeps later turns on the strong tier; 'default' means
-  // classified-as-simple/medium or failed — leave the session model alone.
-  // 'pending-null' is a FIRST classify null: the next turn gets exactly ONE
-  // retry (a null-pinned default flash is the worst outcome for a long task —
-  // 2026-09-13 three PPT sessions all-null, one died at 58 steps). The retry
-  // turn pins a final state whatever the outcome, so a session pays at most
-  // one extra classify request.
-  private readonly sessionTierPinnedBySession = new Map<string, 'strong' | 'default' | 'pending-null'>();
   private readonly gatewayHistoryCountBySession = new Map<string, number>();
   private readonly gatewayHistoryCountByCronSessionKey = new Map<string, number>();
   private readonly latestTurnTokenBySession = new Map<string, number>();
@@ -5615,43 +5606,29 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     setCoworkProxySessionId(sessionId);
 
     // Engine-side tier routing (execution plan Step 3, sessions.patch channel).
-    // One classification per session, started here so it runs in PARALLEL with
-    // the gateway client warm-up below — classifications finishing within the
-    // gateway-ready window (~2s) are fully absorbed; the 4s window (0913 §九)
-    // means only genuinely slow classifications add wait, and those were null
-    // timeouts under the old 2.5s wall anyway. Fires only when routing is
-    // enabled, the session model is not a real user pick, and this session
-    // has not been classified yet — except a first-null session
-    // ('pending-null'), which gets exactly one retry turn: a null verdict is
-    // an absence, not a verdict, and pinning null to the default flash is
-    // the worst outcome for a long task (2026-09-13 PPT sessions all-null,
-    // 58-step death). Null + long-task shape additionally takes the strong
-    // tier for the turn (§九 fallback).
+    // PER-TURN classification (0914 领导评审#4: sessions mix trivial and heavy
+    // requests — greeting → capability question → "design a PPT" → term
+    // lookup — so a first-turn verdict must never pin the session). The rule
+    // layer (Step 4) intercepts the cheapest shapes at 0ms (greetings, short
+    // anaphora inherit the ledger verdict); everything else classifies fresh
+    // each turn, started here so it runs in PARALLEL with the gateway client
+    // warm-up below — classifications finishing within the gateway-ready
+    // window (~2s) are fully absorbed; the 4s window (0913 §九) means only
+    // genuinely slow classifications add wait, and those were null timeouts
+    // under the old 2.5s wall anyway. Null + long-task shape takes the strong
+    // tier for the turn (§九 fallback); null + short shape stays default.
     // User-pick rule: the UI pre-fills new sessions with the agent's current
     // model as modelOverride (CoworkView session creation) — that is a
     // remembered default, not a user decision. Only a modelOverride that
     // diverges from the agent default counts as user-picked (same rule as
     // the channel-sync model comparison above).
-    let tierClassifyPromise: Promise<DirectClassification | null> | null = null;
+    let tierClassifyPromise: Promise<ClassifyDirectRaceResult> | null = null;
     let tierClassifyStartedAtMs = 0;
     let tierClassifyModel = '';
     let tierClassifyTimeoutMs = DEFAULT_CLASSIFY_TIMEOUT_MS;
     let tierClassifyHistoryUserMessages: string[] = [];
     let tierClassifyRuleHit: ClassificationRuleHit | null = null;
-    let tierClassifyIsRetry = false;
-    const tierClassifyPinned = this.sessionTierPinnedBySession.get(sessionId);
-    if (
-      isEngineRouteTierEnabled()
-      && !this.isSessionModelUserPicked(session)
-      && (tierClassifyPinned === undefined || tierClassifyPinned === 'pending-null')
-    ) {
-      if (tierClassifyPinned === 'pending-null') {
-        // Retry turn: pin a final placeholder NOW so this turn's own outcome
-        // (5725-block below) or an exception before it still lands on a
-        // terminal state — a session can never pay more than one retry.
-        tierClassifyIsRetry = true;
-        this.sessionTierPinnedBySession.set(sessionId, 'default');
-      }
+    if (isEngineRouteTierEnabled() && !this.isSessionModelUserPicked(session)) {
       const classifyProxyPort = getOpenClawTokenProxyPort();
       // Classifier model is FIXED (resolveClassifyModel), NOT the agent
       // modelRef: an agent model swap must not drag the classifier onto an
@@ -5674,9 +5651,10 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
           ? Number(process.env.COWORK_DIRECT_CLASSIFY_TIMEOUT_MS)
           : DEFAULT_CLASSIFY_TIMEOUT_MS;
         // Step 4 rule layer (0913 decision ⑤): deterministic classes skip
-        // the model call. Anaphora inheritance restores the pin verdict
-        // across app restarts (in-memory pin is gone, ledger survives).
-        // The ledger read only runs for anaphora-shaped prompts.
+        // the model call. Anaphora inherits the ledger's latest non-null
+        // verdict — which also makes inheritance restart-safe (the ledger
+        // survives, in-memory state does not). The ledger read only runs
+        // for anaphora-shaped prompts.
         tierClassifyRuleHit = matchClassificationRules({
           prompt,
           inheritedClassification: isShortAnaphoraShaped(prompt)
@@ -5690,11 +5668,16 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
           });
         } else {
           tierClassifyStartedAtMs = Date.now();
-          tierClassifyPromise = classifyDirectComplexity({
+          // Dual-model race (0914 领导评审#2): the fixed classifier must not
+          // be a single point of failure — a 429/slow tail on one leg is
+          // covered by the other. extraBody lets thinking-disable
+          // experiments run without code changes (§十#3).
+          tierClassifyPromise = classifyDirectComplexityRace({
             prompt,
             historyUserMessages: tierClassifyHistoryUserMessages,
             port: classifyProxyPort,
             model: tierClassifyModel,
+            extraBody: resolveClassifyExtraBody(),
             timeoutMs: tierClassifyTimeoutMs,
           });
         }
@@ -5730,55 +5713,41 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     }
 
     // Engine-side tier routing: collect the parallel classification result
-    // (in flight since before the gateway warm-up) and pin the session tier.
-    // complex/reasoning upgrades the session's model for this turn through
-    // the existing sessions.patch flow below. A null timeout leaves the
-    // verdict absent — except the §九 long-task fallback: a null on a
-    // long-deliverable-shaped prompt takes the strong tier for the turn
-    // (null-flash on a long task is the measured worst path, §八 58-step
-    // death). classifyDirectComplexity never rejects, so this await cannot
-    // throw.
+    // (in flight since before the gateway warm-up) and route THIS TURN.
+    // complex/reasoning upgrades the turn's model through the existing
+    // sessions.patch flow below. A null timeout leaves the verdict absent —
+    // except the §九 long-task fallback: a null on a long-deliverable-shaped
+    // prompt takes the strong tier for the turn (null-flash on a long task is
+    // the measured worst path, §八 58-step death). Per-turn routing means no
+    // pin: the next turn re-classifies (0914 领导评审#4 — mixed sessions must
+    // flip tiers per message). classifyDirectComplexity never rejects, so
+    // this await cannot throw.
     let effectiveModel = currentModel;
     if (tierClassifyPromise) {
-      const classification = await tierClassifyPromise;
+      const race = await tierClassifyPromise;
+      const classification = race.classification;
+      // Ledger records the model that actually produced the verdict (the
+      // WINNING leg of the race); an all-null race keeps the primary leg's
+      // id — that is the leg whose timeout the row's tookMs measures.
+      if (race.model) tierClassifyModel = race.model;
       const classifyTookMs = tierClassifyRuleHit
         ? 0
         : (tierClassifyStartedAtMs ? Date.now() - tierClassifyStartedAtMs : 0);
       const wantsStrongTier = classification
         && (classification.complexity === 'complex' || classification.complexity === 'reasoning');
-      // §九 null fallback: never pins 'strong' on the FIRST null (the pin
-      // stays pending-null so the retry turn's verdict still governs); only
-      // a RETRY null on the same long-task shape locks 'strong' — two nulls
-      // on a long task is exactly the 58-step death pattern.
       const nullLongTaskFallback = !classification && !tierClassifyRuleHit && isLongTaskShaped(prompt);
-      if (!classification && !tierClassifyRuleHit) {
-        // Null path (first or retry):
-        // - retry + long-task shape → terminal 'strong' (conservative lock);
-        // - retry + short shape → terminal 'default' (two timeouts on a
-        //   short message is a proxy/model problem, not ours to keep paying);
-        // - first null → 'pending-null' (next turn gets the one retry).
-        this.sessionTierPinnedBySession.set(
-          sessionId,
-          tierClassifyIsRetry
-            ? (nullLongTaskFallback ? 'strong' : 'default')
-            : 'pending-null',
-        );
-      } else {
-        // Success or rule hit → terminal, classified verdict governs.
-        this.sessionTierPinnedBySession.set(sessionId, wantsStrongTier ? 'strong' : 'default');
-      }
       if ((wantsStrongTier || nullLongTaskFallback) && currentModel !== DIRECT_STRONG_TIER_MODEL) {
         effectiveModel = DIRECT_STRONG_TIER_MODEL;
       }
       // Routing ledger W2/W3 (engine channel, 0913 decision A): the classify
       // outcome (success and null both) plus the upgrade record when this
-      // turn promotes the session to the strong tier. nullRetry marks the
-      // one retry turn granted after a first classify null; a null-fallback
-      // upgrade carries via 'null-fallback' so stats can separate judged
-      // upgrades from conservative ones (tier records the EFFECTIVE tier,
-      // which for a null fallback row is strong). Fire-and-forget, write
-      // failures silent by contract. Rule hits carry ruleId (Step 4) and
-      // zero latency — stats exclude them from the model-latency quantiles.
+      // turn promotes to the strong tier. Per-turn routing (0914 评审#4)
+      // means pinned is always false; a null-fallback upgrade carries via
+      // 'null-fallback' so stats can separate judged upgrades from
+      // conservative ones (tier records the EFFECTIVE tier, which for a null
+      // fallback row is strong). Fire-and-forget, write failures silent by
+      // contract. Rule hits carry ruleId (Step 4) and zero latency — stats
+      // exclude them from the model-latency quantiles.
       appendRoutingLedgerEntry({
         ts: new Date().toISOString(),
         sessionId,
@@ -5794,8 +5763,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         model: tierClassifyModel,
         tookMs: classifyTookMs,
         tier: (wantsStrongTier || nullLongTaskFallback) ? 'strong' : 'default',
-        pinned: true,
-        nullRetry: tierClassifyIsRetry || undefined,
+        pinned: false,
         ruleId: tierClassifyRuleHit?.ruleId,
         upgradeTrail: (wantsStrongTier || nullLongTaskFallback) && currentModel !== DIRECT_STRONG_TIER_MODEL
           ? [{
@@ -5811,20 +5779,8 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         `result=${classification ? `${classification.category}/${classification.complexity}` : 'null'} ` +
         `took=${classifyTookMs}ms tier=${(wantsStrongTier || nullLongTaskFallback) ? 'strong' : 'default'}` +
         (nullLongTaskFallback ? ' nullFallback→strong' : '') +
-        (tierClassifyIsRetry ? ' nullRetry' : '') +
         (tierClassifyRuleHit ? ` rule=${tierClassifyRuleHit.ruleId}` : ''),
       );
-    } else if (
-      isEngineRouteTierEnabled()
-      && this.sessionTierPinnedBySession.get(sessionId) === 'strong'
-      && !this.isSessionModelUserPicked(session)
-      && currentModel !== DIRECT_STRONG_TIER_MODEL
-    ) {
-      // Later turns of a strong-pinned session stay on the strong tier: the
-      // model was upgraded on the first turn, and switching back to the
-      // default mid-session would churn the model under the conversation
-      // (context/continuity cost, visible model flip in the UI).
-      effectiveModel = DIRECT_STRONG_TIER_MODEL;
     }
 
     try {
@@ -12420,7 +12376,6 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     this.confirmationModeBySession.delete(sessionId);
     this.manuallyStoppedSessions.delete(sessionId);
     this.sessionModelPatchStateBySession.delete(sessionId);
-    this.sessionTierPinnedBySession.delete(sessionId);
     this.contextUsageInFlightBySession.delete(sessionId);
     this.sessionModelPatchQueue.delete(sessionId);
 

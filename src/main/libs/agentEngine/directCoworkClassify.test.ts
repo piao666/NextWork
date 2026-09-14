@@ -1,4 +1,4 @@
-import { describe, expect, test, vi } from 'vitest';
+import { beforeEach, describe, expect, test, vi } from 'vitest';
 
 /**
  * directCoworkClassify's pure parts, locked by the Step 0 measurement
@@ -17,7 +17,11 @@ vi.mock('electron', () => ({
   net: { fetch: (...args: unknown[]) => fetchMock(...args) },
 }));
 
-import { classifyDirectComplexity } from './directCoworkClassify';
+import {
+  classifyDirectComplexity,
+  classifyDirectComplexityRace,
+  resolveClassifyExtraBody,
+} from './directCoworkClassify';
 
 type FetchCall = { url: string; init: RequestInit };
 
@@ -134,6 +138,108 @@ describe('classifyDirectComplexity 解析', () => {
     expect(result?.complexity).toBe('simple');
     expect(calls.length).toBe(1);
     expect(calls[0].init.signal).toBeInstanceOf(AbortSignal);
+  });
+});
+
+describe('classifyDirectComplexityRace 双路并发（0914 领导评审#2）', () => {
+  const PRIMARY = 'deepseek-v4-flash-0731';
+  const FALLBACK = 'doubao-seed-2-0-lite';
+
+  beforeEach(() => {
+    delete process.env.COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL;
+  });
+
+  /** 按 body.model 分流两路 mock。 */
+  function mockTwoLegs(byModel: Record<string, string[]>): FetchCall[] {
+    const calls: FetchCall[] = [];
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      const call = { url: String(url), init: init ?? {} };
+      calls.push(call);
+      const model = (JSON.parse(String(init?.body ?? '{}')) as { model?: string }).model ?? '';
+      return sseResponse(byModel[model] ?? []);
+    });
+    return calls;
+  }
+
+  test('主路有效即赢（两路并发都发请求）', async () => {
+    const calls = mockTwoLegs({
+      [PRIMARY]: [chunkEvent('{"category": "chitchat", "complexity": "simple"}'), DONE],
+      [FALLBACK]: [chunkEvent('{"category": "chitchat", "complexity": "simple"}'), DONE],
+    });
+    const race = await classifyDirectComplexityRace({ ...OPTIONS });
+    expect(race.classification).toEqual({ category: 'chitchat', complexity: 'simple' });
+    expect(race.model).toBe(OPTIONS.model);
+    expect(calls.length).toBe(2);
+  });
+
+  test('主路 null 备路有效 → 备路赢（429/慢尾兜底）', async () => {
+    mockTwoLegs({
+      [PRIMARY]: [chunkEvent('主路思考未出结果')],  // 截断 → null
+      [FALLBACK]: [chunkEvent('{"category": "code:debugging", "complexity": "complex"}'), DONE],
+    });
+    const race = await classifyDirectComplexityRace({ ...OPTIONS });
+    expect(race.classification).toEqual({ category: 'code:debugging', complexity: 'complex' });
+    expect(race.model).toBe(FALLBACK);
+  });
+
+  test('双路全 null → classification null、model 空', async () => {
+    mockTwoLegs({
+      [PRIMARY]: [chunkEvent('截断')],
+      [FALLBACK]: [chunkEvent('截断')],
+    });
+    const race = await classifyDirectComplexityRace({ ...OPTIONS });
+    expect(race.classification).toBeNull();
+    expect(race.model).toBe('');
+  });
+
+  test('备路禁用（env 空串）→ 单路行为', async () => {
+    process.env.COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL = '';
+    try {
+      const calls = mockTwoLegs({
+        [PRIMARY]: [chunkEvent('{"category": "chitchat", "complexity": "simple"}'), DONE],
+        [FALLBACK]: [chunkEvent('{"category": "chitchat", "complexity": "simple"}'), DONE],
+      });
+      const race = await classifyDirectComplexityRace({ ...OPTIONS });
+      expect(race.classification).toEqual({ category: 'chitchat', complexity: 'simple' });
+      expect(calls.length).toBe(1);
+    } finally {
+      delete process.env.COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL;
+    }
+  });
+
+  test('主路与备路同模型 → 去重单路', async () => {
+    const calls = mockTwoLegs({
+      [PRIMARY]: [chunkEvent('{"category": "chitchat", "complexity": "simple"}'), DONE],
+      [FALLBACK]: [chunkEvent('{"category": "chitchat", "complexity": "simple"}'), DONE],
+    });
+    const race = await classifyDirectComplexityRace({ ...OPTIONS, model: FALLBACK });
+    expect(race.classification).toEqual({ category: 'chitchat', complexity: 'simple' });
+    expect(calls.length).toBe(1);
+  });
+});
+
+describe('resolveClassifyExtraBody（思考关闭实验钩子 §十#3）', () => {
+  test('空 env → 空对象', () => {
+    delete process.env.COWORK_DIRECT_CLASSIFY_EXTRA_BODY;
+    expect(resolveClassifyExtraBody()).toEqual({});
+  });
+
+  test('合法 JSON → 注入', () => {
+    process.env.COWORK_DIRECT_CLASSIFY_EXTRA_BODY = '{"enable_thinking":false}';
+    try {
+      expect(resolveClassifyExtraBody()).toEqual({ enable_thinking: false });
+    } finally {
+      delete process.env.COWORK_DIRECT_CLASSIFY_EXTRA_BODY;
+    }
+  });
+
+  test('坏 JSON → 静默空对象（实验开关绝不弄死分类器）', () => {
+    process.env.COWORK_DIRECT_CLASSIFY_EXTRA_BODY = '{oops';
+    try {
+      expect(resolveClassifyExtraBody()).toEqual({});
+    } finally {
+      delete process.env.COWORK_DIRECT_CLASSIFY_EXTRA_BODY;
+    }
   });
 });
 

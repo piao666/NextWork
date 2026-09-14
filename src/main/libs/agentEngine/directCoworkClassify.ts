@@ -34,10 +34,15 @@ export type ClassifyDirectComplexityOptions = {
   historyUserMessages?: string[];
   port: number;
   model: string;
-  /** Hard ceiling for the whole classification call. Default 4000ms
-   * (2026-09-13 §九: four PPT messages all hit the old 2500ms wall at
-   * 2511-2515ms while steady-state successes run 1618-2420ms — long
-   * deliverable prompts need the wider window). */
+  /** Extra request-body fields (e.g. thinking-disable switches — the MaaS
+   * gateway passes vendor params through; which one works is an experiment,
+   * hence env-driven, see resolveClassifyExtraBody). */
+  extraBody?: Record<string, unknown>;
+  /** Hard ceiling for the whole classification call. Default 2500ms
+   * (0914 领导评审#3: the 4s window felt too long — with the dual-model race
+   * (§十#2) a short/medium prompt resolves well inside 2.5s, and a long
+   * deliverable prompt that nulls is caught by the long-task fallback
+   * instead of the window). */
   timeoutMs?: number;
 };
 
@@ -55,23 +60,25 @@ complexity 枚举：simple（一句话可答）| medium（需组织知识但不�
 const VALID_COMPLEXITIES: readonly string[] = ['simple', 'medium', 'complex', 'reasoning'];
 /** Default classification window (ms) — callers re-export the resolved value
  * into the routing ledger so nullReason (timeout vs thinking-tail) is
- * derivable from the record alone. 4000ms since 2026-09-13 (§九): the old
- * 2500ms wall rejected every long deliverable prompt (4/4 PPT messages
- * timed out at 2511-2515ms); successful classifications run 1618-2420ms so
- * the wider window only extends the timeout tail's wait, never the
- * successful path. */
-export const DEFAULT_CLASSIFY_TIMEOUT_MS = 4000;
+ * derivable from the record alone. 2500ms since 2026-09-14 (§十#3): with the
+ * dual-model race the first VALID verdict wins, so one model's slow/429 tail
+ * no longer costs the whole window; a long deliverable prompt that still
+ * nulls is handled by the long-task-shape fallback, not a wider window. */
+export const DEFAULT_CLASSIFY_TIMEOUT_MS = 2500;
 const MAX_HISTORY = 2;
 
 /**
  * Strong-tier model for complexity routing (direct channel Step 2 and engine
- * sessions.patch channel Step 3). Chosen from measured ttft through the token
- * proxy (2026-09-11, max_tokens=256): g-5.5 ttft 1.88s total 2.05s — the
- * flagship pick costs only +0.3s first-token over the flash baseline.
- * Rejected: qwen3.7-max ttft 8.99s, glm-5 14.83s. See
- * docs/复杂度路由/问题统计与处置台账.md §三.
+ * sessions.patch channel Step 3). DOMESTIC ONLY (0914 领导评审#1: auto mode
+ * never routes to overseas models — the previous pick g-5.5 is GPT-5.5,
+ * region 'global' in providers). deepseek-v4-pro-0813 is the only domestic
+ * strong candidate with measured numbers (2026-09-11, max_tokens=256 via
+ * token proxy): ttft 2.71s total 3.05s — +1.1s first-token over the flash
+ * baseline. Rejected: qwen3.7-max ttft 8.99s, glm-5 14.83s. Candidates
+ * still unmeasured (qwen3.6-plus / glm-5.1 / kimi-k2.6) may replace it
+ * after the ttft probe runs. See docs/复杂度路由/问题统计与处置台账.md §三.
  */
-export const DIRECT_STRONG_TIER_MODEL = 'g-5.5';
+export const DIRECT_STRONG_TIER_MODEL = 'deepseek-v4-pro-0813';
 
 /**
  * FIXED classifier model. The classifier is routing infrastructure, not part
@@ -88,6 +95,89 @@ export const DIRECT_CLASSIFY_MODEL = 'deepseek-v4-flash-0731';
 export function resolveClassifyModel(): string {
   return (process.env.COWORK_DIRECT_CLASSIFY_MODEL || '').trim()
     || DIRECT_CLASSIFY_MODEL;
+}
+
+/**
+ * Second leg of the dual-model race (0914 领导评审#2: a fixed single
+ * classifier is a single point of failure — a 429 on it inverts the fix).
+ * doubao-seed-2-0-lite is the §三 measured runner-up: stable thinking
+ * (~219 tokens), clean JSON, just slower (total 5.6s) — as the second leg
+ * only its fast tail matters; the slow tail loses the race harmlessly.
+ * Disable the second leg (single-model behavior) by setting
+ * COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL to an empty value.
+ */
+export const DIRECT_CLASSIFY_FALLBACK_MODEL = 'doubao-seed-2-0-lite';
+
+export function resolveClassifyFallbackModel(): string {
+  const raw = process.env.COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL;
+  if (raw === undefined) return DIRECT_CLASSIFY_FALLBACK_MODEL;
+  return raw.trim();
+}
+
+/**
+ * Env-injected extra request-body fields for the classifier (§十#3
+ * experiment hook: which thinking-disable parameter the MaaS gateway
+ * honors has to be measured, e.g.
+ * COWORK_DIRECT_CLASSIFY_EXTRA_BODY='{"enable_thinking":false}').
+ * Malformed JSON is ignored (empty object) — the classifier must never
+ * die on an experiment knob.
+ */
+export function resolveClassifyExtraBody(): Record<string, unknown> {
+  const raw = (process.env.COWORK_DIRECT_CLASSIFY_EXTRA_BODY || '').trim();
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? parsed as Record<string, unknown>
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+/** Outcome of the dual-model race: the winning classification plus WHICH
+ * model produced it (the ledger's model field records the classifier
+ * actually used). */
+export type ClassifyDirectRaceResult = {
+  classification: DirectClassification | null;
+  /** Winning leg's model ('' when every leg failed). */
+  model: string;
+};
+
+/**
+ * Dual-model classification race (0914 领导评审#2/#3): primary and fallback
+ * classifiers fire CONCURRENTLY with the same window; the first VALID
+ * verdict wins. Losing legs are left to their own timeout abort — the race
+ * window bounds them, no cross-leg cancellation needed. All legs null →
+ * null (callers run the long-task fallback). Never rejects.
+ */
+export async function classifyDirectComplexityRace(
+  options: ClassifyDirectComplexityOptions,
+): Promise<ClassifyDirectRaceResult> {
+  const fallbackModel = resolveClassifyFallbackModel();
+  const models = options.model === fallbackModel || !fallbackModel
+    ? [options.model]
+    : [options.model, fallbackModel];
+  const legs = models.map(model =>
+    classifyDirectComplexity({ ...options, model })
+      .then(classification => ({ classification, model })),
+  );
+  return new Promise<ClassifyDirectRaceResult>((resolve) => {
+    let pending = legs.length;
+    let settled = false;
+    for (const leg of legs) {
+      void leg.then(({ classification, model }) => {
+        if (settled) return;
+        if (classification) {
+          settled = true;
+          resolve({ classification, model });
+        } else if (--pending === 0) {
+          settled = true;
+          resolve({ classification: null, model: '' });
+        }
+      });
+    }
+  });
 }
 
 /**
@@ -176,6 +266,7 @@ export async function classifyDirectComplexity(
       stream: true,
       temperature: 0,
       max_tokens: 1024,
+      ...(options.extraBody ?? {}),
       messages: [
         { role: 'system', content: CLASSIFY_PROMPT },
         { role: 'user', content: buildClassifyUserMessage(options) },

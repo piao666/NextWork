@@ -409,7 +409,12 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       || (p.browserAnnotations && p.browserAnnotations.length > 0)
       || p.directSkillCount > 0
       || p.runtimeSkillCount > 0
-      || p.kitCount > 0,
+      || p.kitCount > 0
+      // Agent-configured skills (数字员工/预置员工 with a fixed skill set)
+      // require the engine's native skill loading — the direct channel has
+      // no skill orchestration, so such agents must never fall to it
+      // (0914 领导评审#6: fixed-flow context injection goes through the engine).
+      || (currentAgent?.skillIds?.length ?? 0) > 0,
     );
     if (hasRichPayload) return false;
     const phase = coworkService.getOpenClawEngineStatusSnapshot()?.phase ?? 'unknown';
