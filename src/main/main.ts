@@ -4522,9 +4522,16 @@ function normalizeSelectedTextSnippetsForIpc(value: unknown): CoworkSelectedText
 }
 
 // 获取正确的预加载脚本路径
+// dev 首选项目根（历史行为）；root 产物缺失时回落 dist-electron（tsc/vite
+// 实际产出位置——2026-09-14 真机 renderer 全家 undefined 即 root 无
+// preload.js 所致，对齐 browserAnnotationPreload 的多候选兜底模式）。
 const PRELOAD_PATH = app.isPackaged
   ? path.join(__dirname, 'preload.js')
-  : path.join(__dirname, '..', 'preload.js');
+  : ([
+    path.join(__dirname, '..', 'preload.js'),
+    path.join(__dirname, 'preload.js'),
+  ].find(p => fs.existsSync(p))
+    ?? path.join(__dirname, 'preload.js'));
 
 const resolveBrowserAnnotationPreloadPath = (): string => {
   const candidates = [
