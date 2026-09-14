@@ -788,3 +788,22 @@ export function isScheduledTaskModelUnavailable(
   if (!modelRef) return false;
   return resolveOpenClawModelRef(modelRef, availableModels) === null;
 }
+
+/**
+ * Trust the saved model ref in the edit form while it is untouched and the
+ * task's last run succeeded: the engine's allowlist just accepted the ref,
+ * and the renderer catalog (login-delivered model list) can lag or disagree
+ * with the engine. Flagging it as invalid would block saving unrelated
+ * edits (schedule, prompt) and force the user to re-pick a model that
+ * actually works. Once the user picks a different model, normal form
+ * validation resumes.
+ */
+export function isSavedTaskModelRefTrusted(
+  task: ScheduledTask,
+  modelId: string | undefined,
+): boolean {
+  const savedRef = task.payload.kind === 'agentTurn' ? task.payload.model?.trim() : '';
+  if (!savedRef || !modelId?.trim()) return false;
+  if (modelId.trim() !== savedRef) return false;
+  return task.state.lastStatus === 'success';
+}

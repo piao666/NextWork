@@ -40,6 +40,7 @@ import {
   formatConversationOptionLabel,
   formatDeliveryTarget,
   formatScheduleLabel,
+  isSavedTaskModelRefTrusted,
   pickDefaultConversation,
   type PlanType,
   scheduleToPlanInfo,
@@ -528,7 +529,15 @@ const TaskForm: React.FC<TaskFormProps> = ({
   const resolvedSelectedModelValue: Model | null = form.modelId
     ? resolveOpenClawModelRef(form.modelId, availableModels)
     : null;
-  const selectedModelIsInvalid = Boolean(form.modelId.trim() && !resolvedSelectedModelValue);
+  // Untouched saved model ref whose last run succeeded is trusted — see
+  // isSavedTaskModelRefTrusted. Flagging it red would block saving unrelated
+  // edits and force re-picking a model the engine actually accepts.
+  const savedModelRefIsTrusted = task
+    ? isSavedTaskModelRefTrusted(task, form.modelId)
+    : false;
+  const selectedModelIsInvalid = Boolean(
+    form.modelId.trim() && !resolvedSelectedModelValue && !savedModelRefIsTrusted,
+  );
   const selectedModelValue: Model | null = resolvedSelectedModelValue
     ?? (form.modelId.trim()
       ? { id: '__invalid__', name: form.modelId.split('/').pop() || form.modelId } as Model
@@ -545,7 +554,7 @@ const TaskForm: React.FC<TaskFormProps> = ({
     }
     if (!isSystemEventTask && !form.modelId.trim()) {
       nextErrors.modelId = i18nService.t('scheduledTasksFormValidationModelRequired');
-    } else if (!isSystemEventTask && !resolvedSelectedModelValue) {
+    } else if (!isSystemEventTask && !resolvedSelectedModelValue && !savedModelRefIsTrusted) {
       nextErrors.modelId = i18nService.t('scheduledTasksFormValidationModelUnavailable');
     }
 

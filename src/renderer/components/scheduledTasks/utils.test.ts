@@ -13,6 +13,7 @@ import {
   formatScheduledTaskLastError,
   formatScheduledTaskRunError,
   getTaskDisplayStatus,
+  isSavedTaskModelRefTrusted,
   isScheduledTaskModelUnavailable,
   stripCronMetadataPrefix,
   TaskDisplayStatus,
@@ -132,6 +133,29 @@ describe('isScheduledTaskModelUnavailable', () => {
     expect(isScheduledTaskModelUnavailable(
       makeTask({ payloadModel: 'lobsterai-server/kimi-k2.5', lastStatus: 'success' }),
       syncedModels,
+    )).toBe(false);
+  });
+});
+
+describe('isSavedTaskModelRefTrusted', () => {
+  test('trusts an untouched ref whose last run succeeded', () => {
+    expect(isSavedTaskModelRefTrusted(
+      makeTask({ payloadModel: 'lobsterai-server/kimi-k2.5', lastStatus: 'success' }),
+      'lobsterai-server/kimi-k2.5',
+    )).toBe(true);
+  });
+
+  test('does not trust the ref when the last run failed', () => {
+    expect(isSavedTaskModelRefTrusted(
+      makeTask({ payloadModel: 'lobsterai-server/kimi-k2.5', lastStatus: 'error' }),
+      'lobsterai-server/kimi-k2.5',
+    )).toBe(false);
+  });
+
+  test('does not trust a ref the user changed away from and back to a different value', () => {
+    expect(isSavedTaskModelRefTrusted(
+      makeTask({ payloadModel: 'lobsterai-server/kimi-k2.5', lastStatus: 'success' }),
+      'lobsterai-server/glm-5.1',
     )).toBe(false);
   });
 });
