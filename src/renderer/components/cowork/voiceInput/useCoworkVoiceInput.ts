@@ -6,7 +6,6 @@ import {
   applyVoiceInputQuotaConsumption,
   AsrClientError,
   getAsrErrorMessage,
-  type RealtimeVoiceInputSession,
   startRealtimeVoiceInput,
   startUploadVoiceInput,
   VOICE_INPUT_MAX_RECORDING_MS,
@@ -15,7 +14,6 @@ import {
 import {
   getLocalAsrQuotaDayKey,
   markAsrQuotaExhausted,
-  updateAsrQuotaFromSession,
 } from '../../../store/slices/asrQuotaSlice';
 import { setDraftPrompt } from '../../../store/slices/coworkSlice';
 
@@ -28,7 +26,11 @@ const VoiceInputState = {
 type VoiceInputState = typeof VoiceInputState[keyof typeof VoiceInputState];
 
 const VOICE_INPUT_TIMER_INTERVAL_MS = 250;
-const VOICE_INPUT_MODE_LABEL = 'realtime';
+
+// 0914 语音输入两条链路：volc-realtime（火山 sauc 直连实时会话，真·边说边出字，
+// 免费）与 upload（后端接口分段转写，接口欠费时段级还有 volcOneShot 兜底）。
+// 启动时实时优先，起不来再降级 upload；两条链路 onText 都回调累计全文，UI 逻辑复用。
+type VoiceInputMode = 'volc-realtime' | 'upload';
 
 interface UseCoworkVoiceInputOptions {
   draftKey: string;
@@ -66,7 +68,7 @@ export const useCoworkVoiceInput = ({
   const [voiceInputState, setVoiceInputState] = useState<VoiceInputState>(VoiceInputState.Idle);
   const [recordingElapsedSeconds, setRecordingElapsedSeconds] = useState(0);
   const [partialTranscript, setPartialTranscript] = useState('');
-  const voiceRecordingRef = useRef<RealtimeVoiceInputSession | VoiceInputSession | null>(null);
+  const voiceRecordingRef = useRef<VoiceInputSession | null>(null);
   const voiceAutoStopTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const voiceRecordingStartedAtRef = useRef<number | null>(null);
   const voiceRecordingMaxMsRef = useRef(VOICE_INPUT_MAX_RECORDING_MS);
@@ -79,6 +81,7 @@ export const useCoworkVoiceInput = ({
   const partialTranscriptRef = useRef('');
   const partialTextRafRef = useRef<number | null>(null);
   const realtimeErrorHandledRef = useRef(false);
+  const voiceInputModeRef = useRef<VoiceInputMode>('upload');
   latestDraftKeyRef.current = draftKey;
 
   const setPromptValue = useCallback((targetDraftKey: string, nextValue: string) => {
@@ -192,7 +195,7 @@ const schedulePartialTextUpdate = useCallback(() => {
       return null;
     }
     const generation = voiceInputGenerationRef.current;
-    logVoiceInputDiagnostic('info', `voice input stop requested for draft ${targetDraftKey} in ${VOICE_INPUT_MODE_LABEL} mode.`);
+    logVoiceInputDiagnostic('info', `voice input stop requested for draft ${targetDraftKey} in ${voiceInputModeRef.current} mode.`);
     voiceInputStartingRef.current = false;
     voiceRecordingRef.current = null;
     voiceRecordingStartedAtRef.current = null;
@@ -206,7 +209,7 @@ const schedulePartialTextUpdate = useCallback(() => {
       if (generation !== voiceInputGenerationRef.current) return null;
       const nextValue = replaceRealtimeRecognizedVoiceText(targetDraftKey, text);
       updateQuotaAfterRecording(activeRecording);
-      logVoiceInputDiagnostic('debug', `voice input was finalized for draft ${targetDraftKey} in ${VOICE_INPUT_MODE_LABEL} mode.`);
+      logVoiceInputDiagnostic('debug', `voice input was finalized for draft ${targetDraftKey} in ${voiceInputModeRef.current} mode.`);
       realtimeVoiceBaseValueRef.current = null;
       return nextValue ?? valueRef.current;
     } catch (error) {
@@ -256,41 +259,62 @@ const quotaExhausted = markQuotaExhaustedIfNeeded(error)
       realtimeVoiceBaseValueRef.current = valueRef.current;
       realtimeErrorHandledRef.current = false;
       resetPartialTranscriptState();
-      logVoiceInputDiagnostic('info', `voice input start requested for draft ${draftKey} in ${VOICE_INPUT_MODE_LABEL} mode.`);
+      logVoiceInputDiagnostic('info', `voice input start requested for draft ${draftKey} in auto mode (volc-realtime preferred, upload fallback).`);
 
-      let voiceSession: RealtimeVoiceInputSession | VoiceInputSession;
-      let usedFallback = false;
-      try {
-        voiceSession = await startRealtimeVoiceInput({
-          onText: (text) => {
-            if (generation !== voiceInputGenerationRef.current) return;
-            const targetDraftKey = activeVoiceDraftKeyRef.current;
-            if (!targetDraftKey) return;
-            partialTranscriptRef.current = text;
-            replaceRealtimeRecognizedVoiceText(targetDraftKey, text);
-            schedulePartialTextUpdate();
-          },
-          onError: (error) => {
-            if (generation !== voiceInputGenerationRef.current) return;
-            if (realtimeErrorHandledRef.current) return;
-            realtimeErrorHandledRef.current = true;
-            const quotaExhausted = markQuotaExhaustedIfNeeded(error);
-            if (!quotaExhausted) {
-              showToast(getAsrErrorMessage(error));
-            }
-          },
-        });
-        if ('quota' in voiceSession) {
-          dispatch(updateAsrQuotaFromSession({
-            dayKey: getLocalAsrQuotaDayKey(),
-            data: voiceSession.quota,
-          }));
-        }
-      } catch {
+      const handleSessionText = (text: string) => {
         if (generation !== voiceInputGenerationRef.current) return;
-        logVoiceInputDiagnostic('warn', `realtime ASR unavailable, falling back to upload mode.`);
-        voiceSession = await startUploadVoiceInput();
-        usedFallback = true;
+        const targetDraftKey = activeVoiceDraftKeyRef.current;
+        if (!targetDraftKey) return;
+        partialTranscriptRef.current = text;
+        replaceRealtimeRecognizedVoiceText(targetDraftKey, text);
+        schedulePartialTextUpdate();
+      };
+
+      // 调试开关（devtools console 切换，立即生效）：跳过火山实时直连、强制走
+      // upload 链路——配合 debug:asrSimulateApiFailure 可完整验证「接口挂 +
+      // 实时挂 → one-shot 兜底出字」的最深降级路径。
+      //   localStorage.setItem('debug:asrDisableRealtime', '1')  // 强制 upload 模式
+      //   localStorage.removeItem('debug:asrDisableRealtime')    // 恢复实时优先
+      const isRealtimeDisabledForDebug = (() => {
+        try {
+          return window.localStorage?.getItem('debug:asrDisableRealtime') === '1';
+        } catch {
+          return false;
+        }
+      })();
+
+      // 0914 真实时优先（用户要「一边说一边转」）：先开火山 sauc 直连会话
+      // （免费、即时上屏）；起不来（未配凭证/连接失败）再降级 upload 分段
+      // 转写（接口欠费期间段级还有 volcOneShot 兜底）。两条链路 onText 都是
+      // 累计全文，UI 逻辑共用。
+      let voiceSession: VoiceInputSession;
+      if (isRealtimeDisabledForDebug) {
+        logVoiceInputDiagnostic('info', 'volc-realtime disabled by debug switch; starting upload transcription directly.');
+        voiceSession = await startUploadVoiceInput({ onText: handleSessionText });
+        voiceInputModeRef.current = 'upload';
+      } else {
+        try {
+          voiceSession = await startRealtimeVoiceInput({
+            onText: handleSessionText,
+            onError: (error) => {
+              if (generation !== voiceInputGenerationRef.current) return;
+              // 实时会话中途出错：终止本次语音输入并提示，已识别文本保留在
+              // 输入框（录音中途无缝切 upload 的状态机太复杂，不做）。
+              // realtimeErrorHandledRef 置位防 stop 路径重复 toast。
+              realtimeErrorHandledRef.current = true;
+              const message = error instanceof Error ? error.message : String(error);
+              cancelActiveVoiceInput(`the realtime ASR session failed: ${message}`);
+              const quotaExhausted = markQuotaExhaustedIfNeeded(error);
+              if (!quotaExhausted) showToast(getAsrErrorMessage(error));
+            },
+          });
+          voiceInputModeRef.current = 'volc-realtime';
+        } catch (realtimeError) {
+          const realtimeMessage = realtimeError instanceof Error ? realtimeError.message : String(realtimeError);
+          logVoiceInputDiagnostic('warn', `volcengine realtime voice input unavailable, falling back to upload transcription: ${realtimeMessage}`);
+          voiceSession = await startUploadVoiceInput({ onText: handleSessionText });
+          voiceInputModeRef.current = 'upload';
+        }
       }
 
       if (generation !== voiceInputGenerationRef.current || activeVoiceDraftKeyRef.current !== latestDraftKeyRef.current) {
@@ -303,7 +327,7 @@ const quotaExhausted = markQuotaExhaustedIfNeeded(error)
       voiceInputStartingRef.current = false;
       setRecordingElapsedSeconds(0);
       setVoiceInputState(VoiceInputState.Recording);
-      logVoiceInputDiagnostic('info', `voice input started for draft ${draftKey} in ${usedFallback ? 'upload' : VOICE_INPUT_MODE_LABEL} mode.`);
+      logVoiceInputDiagnostic('info', `voice input started for draft ${draftKey} in ${voiceInputModeRef.current} mode.`);
       voiceAutoStopTimerRef.current = setTimeout(() => {
         void stopVoiceRecordingAndRecognize();
       }, voiceRecordingMaxMsRef.current);
@@ -329,9 +353,9 @@ const quotaExhausted = markQuotaExhaustedIfNeeded(error)
       }
     }
   }, [
+    cancelActiveVoiceInput,
     clearVoiceAutoStopTimer,
     disabled,
-    dispatch,
     draftKey,
     isLoggedIn,
     markQuotaExhaustedIfNeeded,

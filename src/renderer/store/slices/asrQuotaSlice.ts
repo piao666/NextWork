@@ -1,6 +1,6 @@
 import { createSlice, type PayloadAction } from '@reduxjs/toolkit';
 
-import { AsrApiCode, type AsrRealtimeSessionData } from '../../../shared/asr/constants';
+import { AsrApiCode } from '../../../shared/asr/constants';
 import { setLoggedOut } from './authSlice';
 
 export const AsrQuotaStatus = {
@@ -19,15 +19,6 @@ export interface AsrQuotaState {
   limitSecondsToday: number | null;
   lastUpdatedAt: number | null;
   lastErrorCode: number | null;
-}
-
-interface UpdateAsrQuotaFromSessionPayload {
-  dayKey: string;
-  data: Pick<
-    AsrRealtimeSessionData,
-    'usedSecondsToday' | 'remainingSecondsToday' | 'limitSecondsToday'
-  >;
-  updatedAt?: number;
 }
 
 interface MarkAsrQuotaExhaustedPayload {
@@ -75,18 +66,6 @@ const asrQuotaSlice = createSlice({
     resetAsrQuota(state) {
       resetState(state);
     },
-    updateAsrQuotaFromSession(state, action: PayloadAction<UpdateAsrQuotaFromSessionPayload>) {
-      const { dayKey, data, updatedAt = Date.now() } = action.payload;
-      state.dayKey = dayKey;
-      state.usedSecondsToday = data.usedSecondsToday;
-      state.remainingSecondsToday = data.remainingSecondsToday;
-      state.limitSecondsToday = data.limitSecondsToday;
-      state.status = data.remainingSecondsToday <= 0
-        ? AsrQuotaStatus.Exhausted
-        : AsrQuotaStatus.Available;
-      state.lastUpdatedAt = updatedAt;
-      state.lastErrorCode = null;
-    },
     markAsrQuotaExhausted(state, action: PayloadAction<MarkAsrQuotaExhaustedPayload>) {
       const { dayKey, errorCode = AsrApiCode.DailyLimitExceeded, updatedAt = Date.now() } = action.payload;
       state.dayKey = dayKey;
@@ -105,7 +84,6 @@ export const {
   ensureAsrQuotaFreshForDay,
   markAsrQuotaExhausted,
   resetAsrQuota,
-  updateAsrQuotaFromSession,
 } = asrQuotaSlice.actions;
 
 export default asrQuotaSlice.reducer;

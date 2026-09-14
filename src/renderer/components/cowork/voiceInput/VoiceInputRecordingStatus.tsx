@@ -17,6 +17,12 @@ interface VoiceInputRecordingStatusProps {
 
 const PARTIAL_TEXT_MAX_LENGTH = 120;
 
+const formatPartialText = (partialText: string): string => (
+  partialText.length > PARTIAL_TEXT_MAX_LENGTH
+    ? `…${partialText.slice(-PARTIAL_TEXT_MAX_LENGTH)}`
+    : partialText
+);
+
 const VoiceInputRecordingStatus: React.FC<VoiceInputRecordingStatusProps> = ({
   elapsedSeconds,
   showHint,
@@ -45,9 +51,7 @@ const VoiceInputRecordingStatus: React.FC<VoiceInputRecordingStatusProps> = ({
       </span>
       {partialText && (
         <span className="ml-1 max-w-[200px] truncate text-left text-[13px] leading-none text-tertiary">
-          {partialText.length > PARTIAL_TEXT_MAX_LENGTH
-            ? `${partialText.slice(0, PARTIAL_TEXT_MAX_LENGTH)}…`
-            : partialText}
+          {formatPartialText(partialText)}
         </span>
       )}
     </div>

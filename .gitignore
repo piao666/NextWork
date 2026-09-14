@@ -99,3 +99,5 @@ release-lockfree/
 _tmp_*
 delpaths.txt
 electron-smoke.log
+# Volcengine ASR 本地凭证（dev/userData 手工放置，绝不入库）
+volcAsrCredentials.local.json

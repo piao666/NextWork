@@ -26,6 +26,10 @@ export interface BufferedVoiceRecordingSession {
   stop: () => Promise<Uint8Array>;
   cancel: () => void;
   getOutputSampleCount: () => number;
+  // 分段转写用：取走「自上次成功消费以来新增的音频」组成的 WAV；没有新增时返回 null。
+  // 注意是 take 语义——取走即推进游标；转写失败要调 giveBackLastSegment 退回，否则该段丢失。
+  takeNextSegmentWav: () => Promise<Uint8Array | null>;
+  giveBackLastSegment: () => void;
 }
 
 interface RealtimeVoiceRecordingOptions {
@@ -116,6 +120,19 @@ const decodeAudioBytesToSamples = async (audioBytes: Uint8Array): Promise<Float3
   } finally {
     await audioContext.close();
   }
+};
+
+export const buildWavFromPcmChunks = (pcmChunks: Uint8Array[], sampleRate: number): Uint8Array => {
+  const dataSize = pcmChunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
+  const header = buildPcm16WavHeader(sampleRate, dataSize);
+  const wavBytes = new Uint8Array(header.byteLength + dataSize);
+  wavBytes.set(header, 0);
+  let offset = header.byteLength;
+  for (const chunk of pcmChunks) {
+    wavBytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return wavBytes;
 };
 
 export const startRealtimeVoiceRecording = async ({
@@ -270,74 +287,7 @@ export const startRealtimeVoiceRecording = async ({
   };
 };
 
-export const startBufferedVoiceRecording = async (): Promise<BufferedVoiceRecordingSession> => {
-  const mediaRecorderMimeType = resolveMediaRecorderMimeType();
-  if (mediaRecorderMimeType !== null && navigator.mediaDevices) {
-    try {
-      const stream = await createMicrophoneStream();
-      const recorder = mediaRecorderMimeType
-        ? new MediaRecorder(stream, { mimeType: mediaRecorderMimeType })
-        : new MediaRecorder(stream);
-      const audioChunks: Blob[] = [];
-      let stopped = false;
-      let outputSampleCount = 0;
-
-      recorder.addEventListener('dataavailable', (event) => {
-        if (event.data && event.data.size > 0) {
-          audioChunks.push(event.data);
-        }
-      });
-
-      recorder.start(200);
-      console.debug(`[VoiceInput] started MediaRecorder buffered recording with mimeType=${recorder.mimeType || 'default'}`);
-
-      const cleanup = () => {
-        if (stopped) return;
-        stopped = true;
-        stream.getTracks().forEach((track) => track.stop());
-      };
-
-      return {
-        stop: async () => {
-          if (recorder.state !== 'inactive') {
-            await new Promise<void>((resolve, reject) => {
-              recorder.addEventListener('stop', () => resolve(), { once: true });
-              recorder.addEventListener('error', () => reject(new AsrClientError(i18nService.t('voiceInputFailed'))), { once: true });
-              recorder.stop();
-            });
-          }
-
-          cleanup();
-
-          const audioBlob = new Blob(audioChunks, {
-            type: recorder.mimeType || mediaRecorderMimeType || 'audio/webm',
-          });
-          const audioBytes = new Uint8Array(await audioBlob.arrayBuffer());
-          const pcmSamples = await decodeAudioBytesToSamples(audioBytes);
-          outputSampleCount = pcmSamples.length;
-          assertRecordedAudio(outputSampleCount);
-
-          const pcmBytes = encodePcm16Bytes(pcmSamples);
-          const header = buildPcm16WavHeader(VOICE_INPUT_TARGET_SAMPLE_RATE, pcmBytes.byteLength);
-          const wavBytes = new Uint8Array(header.byteLength + pcmBytes.byteLength);
-          wavBytes.set(header, 0);
-          wavBytes.set(pcmBytes, header.byteLength);
-          console.debug(`[VoiceInput] MediaRecorder buffered recording produced samples=${outputSampleCount}, wavBytes=${wavBytes.byteLength}`);
-          return wavBytes;
-        },
-        cancel: () => {
-          if (recorder.state !== 'inactive') {
-            recorder.stop();
-          }
-          cleanup();
-        },
-        getOutputSampleCount: () => outputSampleCount,
-      };
-    } catch (error) {
-      console.warn('[VoiceInput] failed to initialize MediaRecorder buffered recording, falling back to PCM capture:', error);
-    }
-  }
-
+const startPcmBufferedRecording = async (): Promise<BufferedVoiceRecordingSession> => {
   const pcmChunks: Uint8Array[] = [];
   const session = await startRealtimeVoiceRecording({
     chunkIntervalMillis: 200,
@@ -346,24 +296,160 @@ export const startBufferedVoiceRecording = async (): Promise<BufferedVoiceRecord
     },
   });
 
+  // 增量游标：pcmChunks 是原始 PCM16 流，按累计字节切分即可，无需解码。
+  // take 体内没有 await，同一 JS 线程原子执行，天然与 stop 的 take 互斥。
+  let consumedBytes = 0;
+  let lastTakeStartBytes = 0;
+
   return {
     stop: async () => {
       await session.stop();
-      const dataSize = pcmChunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
       assertRecordedAudio(session.getOutputSampleCount());
-      const header = buildPcm16WavHeader(VOICE_INPUT_TARGET_SAMPLE_RATE, dataSize);
-      const wavBytes = new Uint8Array(header.byteLength + dataSize);
-      wavBytes.set(header, 0);
-      let offset = header.byteLength;
-      for (const chunk of pcmChunks) {
-        wavBytes.set(chunk, offset);
-        offset += chunk.byteLength;
-      }
-      return wavBytes;
+      return buildWavFromPcmChunks(pcmChunks, VOICE_INPUT_TARGET_SAMPLE_RATE);
     },
     cancel: () => {
       session.cancel();
     },
     getOutputSampleCount: () => session.getOutputSampleCount(),
+    takeNextSegmentWav: async () => {
+      const newChunks: Uint8Array[] = [];
+      let skipBytes = consumedBytes;
+      for (const chunk of pcmChunks) {
+        if (skipBytes >= chunk.byteLength) {
+          skipBytes -= chunk.byteLength;
+          continue;
+        }
+        newChunks.push(skipBytes > 0 ? chunk.subarray(skipBytes) : chunk);
+        skipBytes = 0;
+      }
+      const segmentBytes = newChunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
+      if (segmentBytes === 0) return null;
+      lastTakeStartBytes = consumedBytes;
+      consumedBytes += segmentBytes;
+      return buildWavFromPcmChunks(newChunks, VOICE_INPUT_TARGET_SAMPLE_RATE);
+    },
+    giveBackLastSegment: () => {
+      consumedBytes = lastTakeStartBytes;
+    },
   };
+};
+
+const startMediaRecorderBufferedRecording = async (): Promise<BufferedVoiceRecordingSession> => {
+  const mediaRecorderMimeType = resolveMediaRecorderMimeType();
+  if (mediaRecorderMimeType === null) {
+    throw new AsrClientError(i18nService.t('voiceInputFailed'));
+  }
+  const stream = await createMicrophoneStream();
+  const recorder = mediaRecorderMimeType
+    ? new MediaRecorder(stream, { mimeType: mediaRecorderMimeType })
+    : new MediaRecorder(stream);
+  const audioChunks: Blob[] = [];
+  let stopped = false;
+  let outputSampleCount = 0;
+
+  recorder.addEventListener('dataavailable', (event) => {
+    if (event.data && event.data.size > 0) {
+      audioChunks.push(event.data);
+    }
+  });
+
+  recorder.start(200);
+  console.debug(`[VoiceInput] started MediaRecorder buffered recording with mimeType=${recorder.mimeType || 'default'}`);
+
+  // 增量游标按解码后的 16k 样本数计。webm 只有首个 chunk 带 header，快照必须
+  // 全量拼接解码（本地解码快，远轻于转写），再 subarray 出新增样本。
+  // take 体内有 await（解码），需要 in-flight 锁防与 stop 的 take 并发解码写乱游标。
+  let confirmedSamples = 0;
+  let lastTakeStartSamples = 0;
+  let takeInFlight = false;
+  const AudioContextImpl = resolveAudioContext();
+  if (!AudioContextImpl) {
+    throw new AsrClientError(i18nService.t('voiceInputFailed'));
+  }
+  const snapshotDecodeContext = new AudioContextImpl();
+  const decodeSnapshotSamples = async (audioBytes: Uint8Array): Promise<Float32Array | null> => {
+    try {
+      const sourceBuffer = new ArrayBuffer(audioBytes.byteLength);
+      new Uint8Array(sourceBuffer).set(audioBytes);
+      const decodedAudio = await snapshotDecodeContext.decodeAudioData(sourceBuffer);
+      const monoPcm = downmixToMono(decodedAudio);
+      return resampleLinear(monoPcm, decodedAudio.sampleRate, VOICE_INPUT_TARGET_SAMPLE_RATE);
+    } catch {
+      return null;
+    }
+  };
+
+  const cleanup = () => {
+    if (stopped) return;
+    stopped = true;
+    void snapshotDecodeContext.close();
+    stream.getTracks().forEach((track) => track.stop());
+  };
+
+  return {
+    stop: async () => {
+      if (recorder.state !== 'inactive') {
+        await new Promise<void>((resolve, reject) => {
+          recorder.addEventListener('stop', () => resolve(), { once: true });
+          recorder.addEventListener('error', () => reject(new AsrClientError(i18nService.t('voiceInputFailed'))), { once: true });
+          recorder.stop();
+        });
+      }
+
+      cleanup();
+
+      const audioBlob = new Blob(audioChunks, {
+        type: recorder.mimeType || mediaRecorderMimeType || 'audio/webm',
+      });
+      const audioBytes = new Uint8Array(await audioBlob.arrayBuffer());
+      const pcmSamples = await decodeAudioBytesToSamples(audioBytes);
+      outputSampleCount = pcmSamples.length;
+      assertRecordedAudio(outputSampleCount);
+
+      const pcmBytes = encodePcm16Bytes(pcmSamples);
+      return buildWavFromPcmChunks([pcmBytes], VOICE_INPUT_TARGET_SAMPLE_RATE);
+    },
+    cancel: () => {
+      if (recorder.state !== 'inactive') {
+        recorder.stop();
+      }
+      cleanup();
+    },
+    getOutputSampleCount: () => outputSampleCount,
+    takeNextSegmentWav: async () => {
+      if (takeInFlight || stopped || audioChunks.length === 0) return null;
+      takeInFlight = true;
+      try {
+        const audioBlob = new Blob(audioChunks, {
+          type: recorder.mimeType || mediaRecorderMimeType || 'audio/webm',
+        });
+        const audioBytes = new Uint8Array(await audioBlob.arrayBuffer());
+        const samples = await decodeSnapshotSamples(audioBytes);
+        if (!samples || samples.length <= confirmedSamples) return null;
+        const segmentSamples = samples.subarray(confirmedSamples);
+        lastTakeStartSamples = confirmedSamples;
+        confirmedSamples = samples.length;
+        const pcmBytes = encodePcm16Bytes(segmentSamples);
+        return buildWavFromPcmChunks([pcmBytes], VOICE_INPUT_TARGET_SAMPLE_RATE);
+      } finally {
+        takeInFlight = false;
+      }
+    },
+    giveBackLastSegment: () => {
+      confirmedSamples = lastTakeStartSamples;
+    },
+  };
+};
+
+export const startBufferedVoiceRecording = async (): Promise<BufferedVoiceRecordingSession> => {
+  // 2026-09-11 分段转写改增量：优先 PCM 直采路（AudioWorklet/ScriptProcessor）。
+  // PCM 路天然支持字节级增量游标（零解码、单轮耗时恒定，长录音不劣化）；
+  // MediaRecorder（有损编码+每次快照全量解码）降级为 PCM 图初始化失败时的兜底。
+  // 麦克风权限错误两路同源，兜底重试后抛出即可。
+  try {
+    return await startPcmBufferedRecording();
+  } catch (pcmError) {
+    console.warn('[VoiceInput] failed to initialize PCM capture recorder, falling back to MediaRecorder:', pcmError);
+  }
+  return startMediaRecorderBufferedRecording();
 };

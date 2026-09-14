@@ -11,10 +11,15 @@ import type {
 import type { AppUpdateActiveWorkloads, AppUpdateCheckResult, AppUpdateRuntimeState } from '../../shared/appUpdate/constants';
 import type { DingtalkDiagnosticsResult } from '../../shared/diagnostics/constants';
 import type {
-  AsrRealtimeSessionRequest,
-  AsrRealtimeSessionResult,
   AsrTranscribeAudioRequest,
   AsrTranscribeAudioResult,
+  VolcAsrCancelRequest,
+  VolcAsrErrorEvent,
+  VolcAsrFinishRequest,
+  VolcAsrRealtimeFinishResult,
+  VolcAsrRealtimeStartResult,
+  VolcAsrSendAudioRequest,
+  VolcAsrTextEvent,
 } from '../../shared/asr/constants';
 import type {
   AuthLifecycleEvent,
@@ -1673,8 +1678,17 @@ interface IElectronAPI {
     onChanged: (callback: (payload: LibraryChangedPayload) => void) => () => void;
   };
   asr: {
-    createRealtimeSession: (options: AsrRealtimeSessionRequest) => Promise<AsrRealtimeSessionResult>;
     transcribeAudio: (options: AsrTranscribeAudioRequest) => Promise<AsrTranscribeAudioResult>;
+    /** 火山 one-shot 兜底转写（免费）：TranscribeAudio 报错时代替之。 */
+    volcOneShotTranscribe: (options: AsrTranscribeAudioRequest) => Promise<AsrTranscribeAudioResult>;
+    volcRealtime: {
+      start: () => Promise<VolcAsrRealtimeStartResult>;
+      sendAudio: (options: VolcAsrSendAudioRequest) => Promise<void>;
+      finish: (options: VolcAsrFinishRequest) => Promise<VolcAsrRealtimeFinishResult>;
+      cancel: (options: VolcAsrCancelRequest) => Promise<void>;
+      onText: (callback: (data: VolcAsrTextEvent) => void) => () => void;
+      onError: (callback: (data: VolcAsrErrorEvent) => void) => () => void;
+    };
   };
   artifact: {
     watchFile: (filePath: string) => Promise<void>;

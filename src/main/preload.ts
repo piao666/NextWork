@@ -14,7 +14,12 @@ import { AppUpdateIpc } from '../shared/appUpdate/constants';
 import { ArtifactPreviewIpc } from '../shared/artifactPreview/constants';
 import {
   AsrIpcChannel,
-  type AsrRealtimeSessionRequest,
+  type AsrTranscribeAudioRequest,
+  type VolcAsrCancelRequest,
+  type VolcAsrErrorEvent,
+  type VolcAsrFinishRequest,
+  type VolcAsrSendAudioRequest,
+  type VolcAsrTextEvent,
 } from '../shared/asr/constants';
 import {
   AuthIpcChannel,
@@ -1107,8 +1112,39 @@ contextBridge.exposeInMainWorld('electron', {
     },
   },
   asr: {
-    createRealtimeSession: (options: AsrRealtimeSessionRequest) =>
-      ipcRenderer.invoke(AsrIpcChannel.CreateRealtimeSession, options),
+    transcribeAudio: (options: AsrTranscribeAudioRequest) =>
+      ipcRenderer.invoke(AsrIpcChannel.TranscribeAudio, options),
+    // 火山 one-shot 兜底转写：TranscribeAudio 报错（欠费/网络）时代替之，
+    // 由 uploadAsrClient 的 transcribeWav 段级降级调用。
+    volcOneShotTranscribe: (options: AsrTranscribeAudioRequest) =>
+      ipcRenderer.invoke(AsrIpcChannel.VolcOneShotTranscribe, options),
+    volcRealtime: {
+      start: () => ipcRenderer.invoke(AsrIpcChannel.VolcRealtimeStart),
+      sendAudio: (options: VolcAsrSendAudioRequest) =>
+        ipcRenderer.invoke(AsrIpcChannel.VolcRealtimeSendAudio, options),
+      finish: (options: VolcAsrFinishRequest) =>
+        ipcRenderer.invoke(AsrIpcChannel.VolcRealtimeFinish, options),
+      cancel: (options: VolcAsrCancelRequest) =>
+        ipcRenderer.invoke(AsrIpcChannel.VolcRealtimeCancel, options),
+      onText: (callback: (data: VolcAsrTextEvent) => void) => {
+        const handler = (_event: Electron.IpcRendererEvent, data: VolcAsrTextEvent) => {
+          callback(data);
+        };
+        ipcRenderer.on(AsrIpcChannel.VolcRealtimeTextEvent, handler);
+        return () => {
+          ipcRenderer.removeListener(AsrIpcChannel.VolcRealtimeTextEvent, handler);
+        };
+      },
+      onError: (callback: (data: VolcAsrErrorEvent) => void) => {
+        const handler = (_event: Electron.IpcRendererEvent, data: VolcAsrErrorEvent) => {
+          callback(data);
+        };
+        ipcRenderer.on(AsrIpcChannel.VolcRealtimeErrorEvent, handler);
+        return () => {
+          ipcRenderer.removeListener(AsrIpcChannel.VolcRealtimeErrorEvent, handler);
+        };
+      },
+    },
   },
   artifact: {
     watchFile: (filePath: string) => ipcRenderer.invoke('artifact:watchFile', filePath),

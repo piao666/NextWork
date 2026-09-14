@@ -1,15 +1,18 @@
 export const AsrIpcChannel = {
-  CreateRealtimeSession: 'asr:realtime:createSession',
   TranscribeAudio: 'asr:transcribeAudio',
+  // 2026-09-14：火山引擎一次性转写（one-shot）——作为 TranscribeAudio 报错
+  // （账户欠费/网络故障）时的免费兜底，每次调用独立完成整段转写。实时会话
+  // 三件套（VolcRealtime*）仍处 2026-09-11 停用状态，两者互不依赖。
+  VolcOneShotTranscribe: 'asr:volcOneShot:transcribe',
+  VolcRealtimeStart: 'asr:volcRealtime:start',
+  VolcRealtimeSendAudio: 'asr:volcRealtime:sendAudio',
+  VolcRealtimeFinish: 'asr:volcRealtime:finish',
+  VolcRealtimeCancel: 'asr:volcRealtime:cancel',
+  VolcRealtimeTextEvent: 'asr:volcRealtime:text',
+  VolcRealtimeErrorEvent: 'asr:volcRealtime:error',
 } as const;
 
 export type AsrIpcChannel = typeof AsrIpcChannel[keyof typeof AsrIpcChannel];
-
-export const AsrLangType = {
-  ZhChs: 'zh-CHS',
-} as const;
-
-export type AsrLangType = typeof AsrLangType[keyof typeof AsrLangType];
 
 export const AsrApiCode = {
   Unauthorized: 401,
@@ -29,10 +32,6 @@ export const AsrApiCode = {
 
 export type AsrApiCode = typeof AsrApiCode[keyof typeof AsrApiCode];
 
-export interface AsrRealtimeSessionRequest {
-  langType?: AsrLangType;
-}
-
 export interface AsrTranscribeAudioRequest {
   audioData: Uint8Array | number[];
   fileName?: string;
@@ -43,48 +42,46 @@ export type AsrTranscribeAudioResult =
   | { success: true; text: string }
   | { success: false; code?: number; error?: string; message?: string };
 
-export interface AsrRealtimeSessionData {
-  requestId: string;
-  wsUrl: string;
-  expiresInSeconds: number;
-  chunkIntervalMillis: number;
-  maxSessionSeconds: number;
-  maxConcurrentSessions: number;
-  usedSecondsToday: number;
-  remainingSecondsToday: number;
-  limitSecondsToday: number;
-}
+// Volcengine (Doubao) streaming ASR — the client connects directly to
+// openspeech.bytedance.com with long-lived console credentials, so no backend
+// session ticket is required. Credentials live in the main process only.
+export const VOLC_ASR_WS_URL = 'wss://openspeech.bytedance.com/api/v3/sauc/bigmodel';
+export const VOLC_ASR_RESOURCE_ID = 'volc.bigasr.sauc.duration';
+export const VOLC_ASR_MODEL_NAME = 'bigmodel';
+export const VOLC_ASR_SAMPLE_RATE = 16000;
+export const VOLC_ASR_BITS = 16;
+export const VOLC_ASR_CHANNELS = 1;
+export const VOLC_ASR_CHUNK_INTERVAL_MS = 200;
+export const VOLC_ASR_MAX_SESSION_SECONDS = 60;
 
-export type AsrRealtimeSessionResult =
-  | { success: true; data: AsrRealtimeSessionData }
+export type VolcAsrRealtimeStartResult =
+  | { success: true; sessionId: string; maxSessionSeconds: number }
   | { success: false; code?: number; error?: string; message?: string };
 
-export const AsrRealtimeEventType = {
-  Started: 'started',
-  Recognition: 'recognition',
-  Closed: 'closed',
-  Error: 'error',
-} as const;
-
-export type AsrRealtimeEventType = typeof AsrRealtimeEventType[keyof typeof AsrRealtimeEventType];
-
-export interface AsrRealtimeRecognitionRawItem {
-  seg_id?: number;
-  st?: {
-    sentence?: string;
-    partial?: boolean;
-  };
+export interface VolcAsrSendAudioRequest {
+  sessionId: string;
+  chunk: Uint8Array;
 }
 
-export interface AsrRealtimeEvent {
-  type?: AsrRealtimeEventType | string;
+export interface VolcAsrFinishRequest {
+  sessionId: string;
+}
+
+export interface VolcAsrCancelRequest {
+  sessionId: string;
+}
+
+export type VolcAsrRealtimeFinishResult =
+  | { success: true; text: string }
+  | { success: false; code?: number; error?: string; message?: string };
+
+export interface VolcAsrTextEvent {
+  sessionId: string;
+  text: string;
+}
+
+export interface VolcAsrErrorEvent {
+  sessionId: string;
   code?: number;
   message?: string;
-  requestId?: string;
-  text?: string;
-  raw?: {
-    action?: string;
-    errorCode?: string;
-    result?: AsrRealtimeRecognitionRawItem[];
-  };
 }
