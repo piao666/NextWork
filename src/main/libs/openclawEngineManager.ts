@@ -464,12 +464,20 @@ export class OpenClawEngineManager extends EventEmitter {
     // Isolated engine data dir for co-existing runtime generations. The shared
     // %APPDATA%/NextWorkDev/openclaw is owned by the 6.1-era runtime (schema 1);
     // the 8.1 (2.0) engine writes schema 15 and must NOT share it — otherwise
-    // whichever ran last migrates the sqlite and the other refuses to boot.
-    // Injected by the dev script (scripts/electron-dev.cjs) for the 8.1 line.
+    // whichever ran last migrates the sqlite and the other refuses to boot
+    // ("uses newer schema version 15; this OpenClaw build supports 1" — hit by
+    // a teammate 2026-09-14 after launching outside scripts/electron-dev.cjs).
+    //
+    // The dev script sets NEXTWORK_OPENCLAW_BASE_DIR to this same value, but
+    // that env only covers launches going through electron-dev.cjs. Any other
+    // entry (npm run start:electron directly, npx electron ., a packaged app)
+    // has no env and used to fall back to the SHARED openclaw/ dir, letting the
+    // 8.1 runtime migrate the 6.1 database. Default to the isolated dir so the
+    // separation holds on every launch path; the env stays as an override.
     const baseDirOverride = process.env.NEXTWORK_OPENCLAW_BASE_DIR;
     this.baseDir = baseDirOverride
       ? path.resolve(baseDirOverride)
-      : path.join(userDataPath, 'openclaw');
+      : path.join(userDataPath, 'openclaw-8.1');
     this.logsDir = path.join(this.baseDir, 'logs');
     // 网关连接诊断 JSONL（gateway-connection-diagnostics.log）的落盘目录。
     // 修复 2026-09-11：这行调用在 8.1 合并时丢失，导致 2.0 全部
