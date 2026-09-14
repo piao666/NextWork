@@ -10534,6 +10534,11 @@ const engineWaitStartedAtMs = Date.now();
           const clarifyMessage = coworkStoreInstance.addMessage(session.id, {
             type: 'assistant',
             content: CITY_CLARIFY_REPLY,
+            // Structured fingerprint for history-based recovery (see
+            // isClarifyReplyMessage): the transcript scanners identify the
+            // gate's own reply by this flag, NOT by matching the wording —
+            // rewording the reply must not blind the scanners.
+            metadata: { clarifyGateReply: true },
           });
           coworkStoreInstance.updateSession(session.id, { status: 'completed' });
           BrowserWindow.getAllWindows().forEach(win => {
@@ -10947,6 +10952,9 @@ if (sessionAgentId !== 'main') {
           const clarifyMessage = coworkStoreInstance.addMessage(options.sessionId, {
             type: 'assistant',
             content: CITY_CLARIFY_REPLY,
+            // Structured fingerprint for history-based recovery (see
+            // isClarifyReplyMessage) — wording-independent.
+            metadata: { clarifyGateReply: true },
           });
           coworkStoreInstance.updateSession(options.sessionId, { status: 'completed' });
           BrowserWindow.getAllWindows().forEach(win => {

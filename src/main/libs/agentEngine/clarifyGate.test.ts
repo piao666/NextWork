@@ -205,10 +205,28 @@ describe('resolveCityFromHistory (restart-proof city memory)', () => {
 
 describe('resolveOpenClarificationOriginalAsk (restart-proof pending)', () => {
   const clarify = { type: 'assistant', content: '你想查哪个城市的天气？告诉我城市名，马上帮你查。' };
+  // New transcripts carry the structured fingerprint; the wording no longer
+  // matters (i18n/product copy changes must not blind the scanners).
+  const clarifyFingerprinted = {
+    type: 'assistant',
+    content: '【改过文案也能认】哪个城市？',
+    metadata: { clarifyGateReply: true },
+  };
 
-  it('recovers the original ask when the newest clarify reply is still open', () => {
-    // Restart case: the gate asked, the user restarted the app, then will
-    // answer the still-open question — the in-memory pending is gone.
+  it('identifies the gate reply by metadata fingerprint, not wording', () => {
+    const messages = [
+      { type: 'user', content: '明天天气如何' },
+      clarifyFingerprinted, // open
+    ];
+    expect(resolveOpenClarificationOriginalAsk(messages)).toBe('明天天气如何');
+    expect(resolveCityFromHistory([
+      { type: 'user', content: '今日啥天气' },
+      clarifyFingerprinted,
+      { type: 'user', content: '北京' },
+    ])).toBe('北京');
+  });
+
+  it('still recognizes legacy pre-fingerprint transcripts by wording (fallback)', () => {
     const messages = [
       { type: 'user', content: '今日啥天气' },
       clarify,

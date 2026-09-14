@@ -162,6 +162,20 @@ export function buildCityResolvedPrompt(weatherPrompt: string, city: string): st
 export interface CityMemoryMessage {
   type?: string;
   content?: string;
+  metadata?: Record<string, unknown>;
+}
+
+/**
+ * Is this assistant message the gate's own clarify reply? Identified by the
+ * structured fingerprint (metadata.clarifyGateReply) stamped at addMessage
+ * time — NOT by the wording, so rewording the reply (i18n, product copy
+ * tweaks) never blinds the history scanners. The content fallback only
+ * exists for transcripts written before the flag existed.
+ */
+function isClarifyReplyMessage(message: CityMemoryMessage | undefined): boolean {
+  if (!message || message.type !== 'assistant') return false;
+  if (message.metadata?.clarifyGateReply === true) return true;
+  return (message.content ?? '').trim() === CITY_CLARIFY_REPLY;
 }
 
 /**
@@ -182,8 +196,7 @@ export function resolveCityFromHistory(
 ): string | null {
   if (!Array.isArray(messages) || messages.length === 0) return null;
   for (let i = messages.length - 1; i >= 0; i--) {
-    const message = messages[i];
-    if (message?.type !== 'assistant' || (message?.content ?? '').trim() !== CITY_CLARIFY_REPLY) {
+    if (!isClarifyReplyMessage(messages[i])) {
       continue;
     }
     const answer = messages
@@ -214,8 +227,7 @@ export function resolveOpenClarificationOriginalAsk(
 ): string | null {
   if (!Array.isArray(messages) || messages.length === 0) return null;
   for (let i = messages.length - 1; i >= 0; i--) {
-    const message = messages[i];
-    if (message?.type !== 'assistant' || (message?.content ?? '').trim() !== CITY_CLARIFY_REPLY) {
+    if (!isClarifyReplyMessage(messages[i])) {
       continue;
     }
     // Only the newest clarify reply can be open — an earlier one is by

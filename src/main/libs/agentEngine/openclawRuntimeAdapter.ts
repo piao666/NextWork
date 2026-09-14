@@ -5590,6 +5590,9 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         const clarifyMessage = this.store.addMessage(sessionId, {
           type: 'assistant',
           content: CITY_CLARIFY_REPLY,
+          // Structured fingerprint for history-based recovery (see
+          // isClarifyReplyMessage) — wording-independent.
+          metadata: { clarifyGateReply: true },
         });
         this.store.updateSession(sessionId, { status: 'completed' });
         this.emit('message', sessionId, clarifyMessage);
