@@ -65,7 +65,6 @@ import EmbeddingSettingsSection from './cowork/EmbeddingSettingsSection';
 import ErrorMessage from './ErrorMessage';
 import BrainIcon from './icons/BrainIcon';
 import EditIcon from './icons/EditIcon';
-import MessageCopyIcon from './icons/MessageCopyIcon';
 import PlugIcon from './icons/PlugIcon';
 import PlusCircleIcon from './icons/PlusCircleIcon';
 import IMSettings from './im/IMSettings';
@@ -1026,40 +1025,6 @@ async function generateMiniMaxPkce(): Promise<{ verifier: string; challenge: str
   return { verifier, challenge, state };
 }
 
-const copyTextFallback = (text: string): boolean => {
-  const textarea = document.createElement('textarea');
-  textarea.value = text;
-  textarea.setAttribute('readonly', '');
-  textarea.style.position = 'fixed';
-  textarea.style.opacity = '0';
-  textarea.style.pointerEvents = 'none';
-  document.body.appendChild(textarea);
-  textarea.focus();
-  textarea.select();
-  textarea.setSelectionRange(0, text.length);
-  const copied = document.execCommand('copy');
-  document.body.removeChild(textarea);
-  return copied;
-};
-
-const copyTextToClipboard = async (text: string): Promise<boolean> => {
-  if (navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch (clipboardError) {
-      console.warn('Navigator clipboard write failed, trying fallback:', clipboardError);
-    }
-  }
-
-  try {
-    return copyTextFallback(text);
-  } catch (fallbackError) {
-    console.error('Fallback clipboard copy failed:', fallbackError);
-    return false;
-  }
-};
-
 const getUpdateCheckStatusFromRuntimeStatus = (
   state: AppUpdateRuntimeState,
 ): 'idle' | 'checking' | 'upToDate' | 'error' | 'downloading' | 'ready' => {
@@ -1535,7 +1500,6 @@ const Settings: React.FC<SettingsProps> = ({
   // 内容区下方仍有未滚出的内容时，在底部按钮区上方显示渐隐遮罩
   const [footerFadeVisible, setFooterFadeVisible] = useState(false);
   const importInputRef = useRef<HTMLInputElement>(null);
-  const openClawGatewayCopiedTimerRef = useRef<number | null>(null);
   const updateCheckTimerRef = useRef<number | null>(null);
 
   // 快捷键设置
@@ -1728,7 +1692,6 @@ const Settings: React.FC<SettingsProps> = ({
   const [showOpenClawRepairConfirm, setShowOpenClawRepairConfirm] = useState<boolean>(false);
   const [isRepairingOpenClaw, setIsRepairingOpenClaw] = useState<boolean>(false);
   const [openClawRepairResult, setOpenClawRepairResult] = useState<OpenClawGatewayRepairResult | null>(null);
-  const [openClawGatewayCopied, setOpenClawGatewayCopied] = useState<boolean>(false);
   const [isBackingUpOpenClawData, setIsBackingUpOpenClawData] = useState<boolean>(false);
   const [isRestoringOpenClawData, setIsRestoringOpenClawData] = useState<boolean>(false);
   const [openClawDataBackupResult, setOpenClawDataBackupResult] = useState<{ path: string; sizeBytes?: number } | null>(null);
@@ -1857,9 +1820,6 @@ const Settings: React.FC<SettingsProps> = ({
   }, [isCleaningTempStorage, refreshTempStorageUsage, tempCleanSelectedDirs]);
 
   useEffect(() => () => {
-    if (openClawGatewayCopiedTimerRef.current != null) {
-      window.clearTimeout(openClawGatewayCopiedTimerRef.current);
-    }
     if (updateCheckTimerRef.current != null) {
       window.clearTimeout(updateCheckTimerRef.current);
     }
@@ -2857,26 +2817,6 @@ const Settings: React.FC<SettingsProps> = ({
   }, [openClawEngineStatus?.phase]);
 
   const OpenClawStatusIcon = openClawStatusTone.Icon;
-  const openClawGatewayHttpUrl = openClawEngineStatus?.gatewayHttpUrl?.trim() || null;
-
-  const handleCopyOpenClawGatewayUrl = useCallback(async () => {
-    if (!openClawGatewayHttpUrl) return;
-    const copied = await copyTextToClipboard(openClawGatewayHttpUrl);
-    if (!copied) return;
-
-    setOpenClawGatewayCopied(true);
-    if (openClawGatewayCopiedTimerRef.current != null) {
-      window.clearTimeout(openClawGatewayCopiedTimerRef.current);
-    }
-    openClawGatewayCopiedTimerRef.current = window.setTimeout(() => {
-      setOpenClawGatewayCopied(false);
-      openClawGatewayCopiedTimerRef.current = null;
-    }, 1200);
-  }, [openClawGatewayHttpUrl]);
-
-  useEffect(() => {
-    setOpenClawGatewayCopied(false);
-  }, [openClawGatewayHttpUrl]);
 
   const resolveOpenClawStatusText = (status: OpenClawEngineStatus | null): string => {
     if (!status) {
@@ -5026,34 +4966,9 @@ const Settings: React.FC<SettingsProps> = ({
                           </span>
                         </div>
 
-                        {openClawGatewayHttpUrl ? (
-                          <div className="mt-3 flex max-w-full items-center gap-2 rounded-lg border border-border-subtle bg-surface-raised/60 p-1.5">
-                            <span className="shrink-0 rounded-md bg-background px-2 py-1 text-[11px] font-medium text-secondary">
-                              {i18nService.t('openClawGatewayAddress')}
-                            </span>
-                            <code
-                              className="min-w-0 flex-1 select-all truncate px-1 font-mono text-[13px] leading-6 text-foreground"
-                              title={openClawGatewayHttpUrl}
-                            >
-                              {openClawGatewayHttpUrl}
-                            </code>
-                            <button
-                              type="button"
-                              onClick={handleCopyOpenClawGatewayUrl}
-                              title={openClawGatewayCopied ? i18nService.t('copied') : i18nService.t('copyToClipboard')}
-                              aria-label={openClawGatewayCopied ? i18nService.t('copied') : i18nService.t('copyToClipboard')}
-                              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-secondary transition-colors hover:bg-background hover:text-primary focus:outline-none focus:ring-2 focus:ring-primary/25"
-                            >
-                              {openClawGatewayCopied
-                                ? <CheckCircleIcon className="h-4 w-4 text-primary" />
-                                : <MessageCopyIcon className="h-4 w-4" />}
-                            </button>
-                          </div>
-                        ) : (
-                          <p className="mt-2 text-sm text-secondary">
-                            {resolveOpenClawStatusDescription(openClawEngineStatus)}
-                          </p>
-                        )}
+                        <p className="mt-2 text-sm text-secondary">
+                          {resolveOpenClawStatusDescription(openClawEngineStatus)}
+                        </p>
 
                         {openClawStatusTone.inProgress && openClawProgressPercent !== null && (
                           <div className="mt-3 space-y-1.5">
