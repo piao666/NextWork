@@ -28,6 +28,7 @@ import {
   updateTaskState,
 } from '../store/slices/scheduledTaskSlice';
 import { resolveOpenClawModelRef } from '../utils/openclawModelRef';
+import { authService } from './auth';
 import { i18nService } from './i18n';
 
 function showToast(message: string): void {
@@ -244,6 +245,9 @@ export class ScheduledTaskService {
     if (!api) return;
 
     const task = store.getState().scheduledTask.tasks.find(t => t.id === id);
+    // 刷新服务端模型目录再预检：管理端禁用模型后，store 里的目录可能还是
+    // focus/WS 触发前的旧快照，不刷新的话预检会拿旧目录放行"已死"的模型。
+    await authService.refreshServerModels();
     // Fail fast when the task's model was disabled upstream: the engine's
     // config-synced allowlist can lag behind the server-side disable (it
     // catches up on a later sync/restart), so sending the run would either

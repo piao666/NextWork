@@ -4,6 +4,7 @@ import { createPortal } from 'react-dom';
 import { useDispatch, useSelector } from 'react-redux';
 
 import { ScheduledTaskDataStatus } from '../../../scheduledTask/constants';
+import { authService } from '../../services/auth';
 import { i18nService } from '../../services/i18n';
 import { scheduledTaskService } from '../../services/scheduledTask';
 import { RootState } from '../../store';
@@ -122,6 +123,14 @@ const ScheduledTasksView: React.FC<ScheduledTasksViewProps> = ({
   useEffect(() => {
     scheduledTaskService.loadTasks();
   }, []);
+
+  // 打开新建/编辑表单前刷新服务端模型目录：管理端禁用模型后，目录若停留在
+  // 旧快照，表单会展示并允许保存一个后端已不可用的模型。
+  useEffect(() => {
+    if (viewMode === 'create' || viewMode === 'edit') {
+      void authService.refreshServerModels();
+    }
+  }, [viewMode]);
 
   const requestLeave = useCallback((action: () => void) => {
     if (isFormDirtyRef.current) {

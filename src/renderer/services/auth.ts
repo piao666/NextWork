@@ -1191,6 +1191,19 @@ class AuthService {
   }
 
   /**
+   * Force a server model catalog refresh (auth:getModels) outside the
+   * login / focus / WebSocket-driven flows. Surfaces that need a fresh
+   * verdict on a saved model (scheduled-task run preflight, task edit form,
+   * diagnostics) call this — the cached catalog may predate an admin
+   * disabling the model, which none of the passive refresh triggers
+   * (focus is throttled to 30s, the WS push may never fire) would catch.
+   */
+  async refreshServerModels(): Promise<boolean> {
+    this.lastRefreshTime = Date.now();
+    return this.loadServerModels();
+  }
+
+  /**
    * Load public pricing catalog models for unauthenticated read-only display.
    */
   private async loadPublicPricingCatalogModels() {
