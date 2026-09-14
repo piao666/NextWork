@@ -67,7 +67,6 @@ export const useCoworkVoiceInput = ({
   const dispatch = useDispatch();
   const [voiceInputState, setVoiceInputState] = useState<VoiceInputState>(VoiceInputState.Idle);
   const [recordingElapsedSeconds, setRecordingElapsedSeconds] = useState(0);
-  const [partialTranscript, setPartialTranscript] = useState('');
   const voiceRecordingRef = useRef<VoiceInputSession | null>(null);
   const voiceAutoStopTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const voiceRecordingStartedAtRef = useRef<number | null>(null);
@@ -78,8 +77,6 @@ export const useCoworkVoiceInput = ({
   const voiceInputGenerationRef = useRef(0);
   const latestDraftKeyRef = useRef(draftKey);
   const valueRef = useRef(value);
-  const partialTranscriptRef = useRef('');
-  const partialTextRafRef = useRef<number | null>(null);
   const realtimeErrorHandledRef = useRef(false);
   const voiceInputModeRef = useRef<VoiceInputMode>('upload');
   latestDraftKeyRef.current = draftKey;
@@ -112,23 +109,6 @@ export const useCoworkVoiceInput = ({
     onQuotaExhausted?.();
     return true;
   }, [dispatch, onQuotaExhausted]);
-
-const schedulePartialTextUpdate = useCallback(() => {
-    if (partialTextRafRef.current !== null) return;
-    partialTextRafRef.current = requestAnimationFrame(() => {
-      partialTextRafRef.current = null;
-      setPartialTranscript(partialTranscriptRef.current);
-    });
-  }, []);
-
-  const resetPartialTranscriptState = useCallback(() => {
-    if (partialTextRafRef.current !== null) {
-      cancelAnimationFrame(partialTextRafRef.current);
-      partialTextRafRef.current = null;
-    }
-    partialTranscriptRef.current = '';
-    setPartialTranscript('');
-  }, []);
 
   const updateQuotaAfterRecording = useCallback((recording: RealtimeVoiceInputSession | VoiceInputSession) => {
     if (!('quota' in recording)) return false;
@@ -176,7 +156,6 @@ const schedulePartialTextUpdate = useCallback(() => {
     realtimeVoiceBaseValueRef.current = null;
     activeVoiceDraftKeyRef.current = null;
     realtimeErrorHandledRef.current = false;
-    resetPartialTranscriptState();
     if (resetUiState) {
       setVoiceInputState(VoiceInputState.Idle);
       setRecordingElapsedSeconds(0);
@@ -184,7 +163,7 @@ const schedulePartialTextUpdate = useCallback(() => {
     if (hadActiveVoiceInput) {
       logVoiceInputDiagnostic('info', `voice input was cancelled because ${reason}.`);
     }
-  }, [clearVoiceAutoStopTimer, resetPartialTranscriptState]);
+  }, [clearVoiceAutoStopTimer]);
 
   const stopVoiceRecordingAndRecognize = useCallback(async (): Promise<string | null> => {
     const activeRecording = voiceRecordingRef.current;
@@ -226,7 +205,6 @@ const quotaExhausted = markQuotaExhaustedIfNeeded(error)
       if (generation === voiceInputGenerationRef.current) {
         realtimeVoiceBaseValueRef.current = null;
         realtimeErrorHandledRef.current = false;
-        resetPartialTranscriptState();
         setVoiceInputState(VoiceInputState.Idle);
       }
     }
@@ -236,7 +214,6 @@ const quotaExhausted = markQuotaExhaustedIfNeeded(error)
     markQuotaExhaustedIfNeeded,
     replaceRealtimeRecognizedVoiceText,
     updateQuotaAfterRecording,
-    resetPartialTranscriptState,
   ]);
 
   const handleVoiceInput = useCallback(async () => {
@@ -258,16 +235,13 @@ const quotaExhausted = markQuotaExhaustedIfNeeded(error)
       textareaRef.current?.focus();
       realtimeVoiceBaseValueRef.current = valueRef.current;
       realtimeErrorHandledRef.current = false;
-      resetPartialTranscriptState();
       logVoiceInputDiagnostic('info', `voice input start requested for draft ${draftKey} in auto mode (volc-realtime preferred, upload fallback).`);
 
       const handleSessionText = (text: string) => {
         if (generation !== voiceInputGenerationRef.current) return;
         const targetDraftKey = activeVoiceDraftKeyRef.current;
         if (!targetDraftKey) return;
-        partialTranscriptRef.current = text;
         replaceRealtimeRecognizedVoiceText(targetDraftKey, text);
-        schedulePartialTextUpdate();
       };
 
       // 调试开关（devtools console 切换，立即生效）：跳过火山实时直连、强制走
@@ -344,7 +318,6 @@ const quotaExhausted = markQuotaExhaustedIfNeeded(error)
       realtimeVoiceBaseValueRef.current = null;
       activeVoiceDraftKeyRef.current = null;
       realtimeErrorHandledRef.current = false;
-      resetPartialTranscriptState();
       clearVoiceAutoStopTimer();
       setVoiceInputState(VoiceInputState.Idle);
       setRecordingElapsedSeconds(0);
@@ -360,8 +333,6 @@ const quotaExhausted = markQuotaExhaustedIfNeeded(error)
     isLoggedIn,
     markQuotaExhaustedIfNeeded,
     replaceRealtimeRecognizedVoiceText,
-    resetPartialTranscriptState,
-    schedulePartialTextUpdate,
     stopVoiceRecordingAndRecognize,
     textareaRef,
     voiceInputState,
@@ -406,6 +377,5 @@ const quotaExhausted = markQuotaExhaustedIfNeeded(error)
     isVoiceRecording: voiceInputState === VoiceInputState.Recording,
     isVoiceRecognizing: voiceInputState === VoiceInputState.Recognizing,
     recordingElapsedSeconds,
-    partialTranscript,
   };
 };

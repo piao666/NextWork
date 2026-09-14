@@ -1380,7 +1380,6 @@ const effectiveModelIsAvailable = useMemo(() => (
     isVoiceRecording,
     isVoiceRecognizing,
     recordingElapsedSeconds,
-    partialTranscript,
   } = useCoworkVoiceInput({
     draftKey,
     value,
@@ -4956,7 +4955,6 @@ const effectiveModelIsAvailable = useMemo(() => (
                       <VoiceInputRecordingStatus
                         elapsedSeconds={recordingElapsedSeconds}
                         showHint={!hasPromptText}
-                        partialText={partialTranscript}
                       />
                     </div>
                   )}
@@ -5087,7 +5085,6 @@ const effectiveModelIsAvailable = useMemo(() => (
                     <VoiceInputRecordingStatus
                       elapsedSeconds={recordingElapsedSeconds}
                       showHint={!hasPromptText}
-                      partialText={partialTranscript}
                     />
                   </div>
                 )}

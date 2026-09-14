@@ -12,21 +12,11 @@ const formatElapsedSeconds = (elapsedSeconds: number): string => {
 interface VoiceInputRecordingStatusProps {
   elapsedSeconds: number;
   showHint: boolean;
-  partialText?: string;
 }
-
-const PARTIAL_TEXT_MAX_LENGTH = 120;
-
-const formatPartialText = (partialText: string): string => (
-  partialText.length > PARTIAL_TEXT_MAX_LENGTH
-    ? `…${partialText.slice(-PARTIAL_TEXT_MAX_LENGTH)}`
-    : partialText
-);
 
 const VoiceInputRecordingStatus: React.FC<VoiceInputRecordingStatusProps> = ({
   elapsedSeconds,
   showHint,
-  partialText,
 }) => (
   <div className="pointer-events-none relative flex min-w-0 flex-1 select-none items-center justify-center text-center">
     {showHint && (
@@ -49,11 +39,6 @@ const VoiceInputRecordingStatus: React.FC<VoiceInputRecordingStatusProps> = ({
       <span className="w-11 text-left text-[13px] tabular-nums leading-none text-secondary">
         {formatElapsedSeconds(elapsedSeconds)}
       </span>
-      {partialText && (
-        <span className="ml-1 max-w-[200px] truncate text-left text-[13px] leading-none text-tertiary">
-          {formatPartialText(partialText)}
-        </span>
-      )}
     </div>
   </div>
 );
