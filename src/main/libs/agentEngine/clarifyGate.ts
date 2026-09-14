@@ -158,6 +158,40 @@ export function buildCityResolvedPrompt(weatherPrompt: string, city: string): st
   return `用户询问${ask}。本会话用户此前已确认要查${city}的天气——无需再次询问城市，直接查询${city}的天气并给出结果。`;
 }
 
+/** Minimal message shape for history-based city recovery. */
+export interface CityMemoryMessage {
+  type?: string;
+  content?: string;
+}
+
+/**
+ * Recover a session's resolved city from its transcript (restart-proof city
+ * memory). The in-memory map dies with the process, so after an app restart
+ * a repeat "今日啥天气" got the "which city?" reply again even though the
+ * transcript right above shows the clarify reply followed by the user's
+ * "北京" (2026-09-14 night live case). Scans for the MOST RECENT clarify
+ * reply and the first user answer after it: if that answer was a city, the
+ * session's city is still that; if the user deflected instead (thread moved
+ * on), the exchange is spent and we return null — do not guess.
+ */
+export function resolveCityFromHistory(
+  messages: readonly CityMemoryMessage[] | null | undefined,
+): string | null {
+  if (!Array.isArray(messages) || messages.length === 0) return null;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (message?.type === 'assistant' && (message?.content ?? '').trim() === CITY_CLARIFY_REPLY) {
+      const answer = messages
+        .slice(i + 1)
+        .find(m => m?.type === 'user' && (m?.content ?? '').trim().length > 0);
+      if (!answer) return null;
+      const text = (answer.content ?? '').trim();
+      return isCityClarificationAnswer(text) ? findCityToken(text) : null;
+    }
+  }
+  return null;
+}
+
 /**
  * Should the user's reply be treated as the city answer for a pending
  * clarification? True when the reply names a city and does not itself

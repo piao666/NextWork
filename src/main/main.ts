@@ -293,6 +293,7 @@ import {
   isWeatherQueryWithoutCity,
   lastResolvedCityBySession,
   pendingCityClarifications,
+  resolveCityFromHistory,
 } from './libs/agentEngine/clarifyGate';
 import {
   appQuitConfirmationGate,
@@ -10888,8 +10889,17 @@ if (sessionAgentId !== 'main') {
           );
         }
         if (continuePayloadIsTextual && isWeatherQueryWithoutCity(options.prompt)) {
-          const rememberedCity = lastResolvedCityBySession.get(options.sessionId);
+          // Memory first, transcript second: the in-memory map dies with the
+          // process, so after a dev/app restart fall back to the session's
+          // own transcript (clarify reply followed by the city answer) —
+          // otherwise a repeat ask after restart re-asks "which city?" even
+          // though the answer sits right there in the history above.
+          const rememberedCity = lastResolvedCityBySession.get(options.sessionId)
+            ?? resolveCityFromHistory(
+              coworkStoreInstance.getSession(options.sessionId)?.messages,
+            );
           if (rememberedCity) {
+            lastResolvedCityBySession.set(options.sessionId, rememberedCity);
             // City already resolved in this session — compose the weather turn
             // with it instead of asking again. Re-asking after the user just
             // answered reads as forgetting the conversation; switching cities

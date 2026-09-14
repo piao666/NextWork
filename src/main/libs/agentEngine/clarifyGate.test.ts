@@ -7,6 +7,7 @@ import {
   findCityToken,
   isCityClarificationAnswer,
   isWeatherQueryWithoutCity,
+  resolveCityFromHistory,
 } from './clarifyGate';
 
 describe('isWeatherQueryWithoutCity', () => {
@@ -133,6 +134,50 @@ describe('buildCityFollowUpPrompt', () => {
     // "今日啥甜腻去" dessert detour) cannot drag the answer off-course.
     expect(composed).toContain('以本次查询为准');
     expect(composed).toContain('忽略');
+  });
+});
+
+describe('resolveCityFromHistory (restart-proof city memory)', () => {
+  const clarify = { type: 'assistant', content: '你想查哪个城市的天气？告诉我城市名，马上帮你查。' };
+
+  it('recovers the city from the most recent clarify exchange', () => {
+    // Live case: restart wiped the in-memory map, but the transcript above
+    // shows the clarify reply followed by the user's answer.
+    const messages = [
+      { type: 'user', content: '今日啥天气' },
+      clarify,
+      { type: 'user', content: '北京' },
+      { type: 'assistant', content: '今天的北京天气查到了……' },
+    ];
+    expect(resolveCityFromHistory(messages)).toBe('北京');
+  });
+
+  it('prefers the latest exchange when the city changed mid-session', () => {
+    const messages = [
+      { type: 'user', content: '今日啥天气' },
+      clarify,
+      { type: 'user', content: '北京' },
+      { type: 'assistant', content: '北京晴。' },
+      { type: 'user', content: '再查下天气' },
+      clarify,
+      { type: 'user', content: '上海' },
+    ];
+    expect(resolveCityFromHistory(messages)).toBe('上海');
+  });
+
+  it('returns null when the user deflected instead of answering the city', () => {
+    const messages = [
+      { type: 'user', content: '今日啥天气' },
+      clarify,
+      { type: 'user', content: '算了帮我写段代码' },
+    ];
+    expect(resolveCityFromHistory(messages)).toBeNull();
+  });
+
+  it('returns null with no clarify exchange in the history', () => {
+    expect(resolveCityFromHistory([{ type: 'user', content: '你好' }])).toBeNull();
+    expect(resolveCityFromHistory([])).toBeNull();
+    expect(resolveCityFromHistory(null)).toBeNull();
   });
 });
 
