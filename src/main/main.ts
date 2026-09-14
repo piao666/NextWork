@@ -10906,19 +10906,26 @@ if (sessionAgentId !== 'main') {
         // engine raw.
         const gateHistorySession = coworkStoreInstance.getSession(options.sessionId, CITY_MEMORY_SCAN_LIMIT);
         const gateHistoryMessages = gateHistorySession?.messages;
+        // resolveOpenClarificationOriginalAsk returns null (not undefined) for
+        // "nothing open" — normalize to undefined so every `??`/`!== undefined`
+        // below behaves (a raw null leaked into the log line's .slice and
+        // crashed the whole continue handler on 2026-09-15 morning: every
+        // message in every session failed with "Cannot read properties of
+        // null (reading 'slice')").
+        const openRecoveredAsk = resolveOpenClarificationOriginalAsk(
+          // Explicit scan limit: getSession() defaults to a 30-message page,
+          // which truncated the window on a real 40-message transcript and
+          // blinded the recovery (2026-09-14 night live case).
+          gateHistoryMessages,
+        ) ?? undefined;
         const pendingWeatherPrompt = pendingCityClarifications.get(options.sessionId)
-          ?? resolveOpenClarificationOriginalAsk(
-            // Explicit scan limit: getSession() defaults to a 30-message page,
-            // which truncated the window on a real 40-message transcript and
-            // blinded the recovery (2026-09-14 night live case).
-            gateHistoryMessages,
-          );
+          ?? openRecoveredAsk;
         console.log(
           '[CoworkClarifyGate] pending lookup:',
           `session=${options.sessionId}`,
           `inMemory=${pendingCityClarifications.has(options.sessionId) ? 'hit' : 'miss'}`,
           `transcript=${gateHistoryMessages?.length ?? 0}/${gateHistorySession?.totalMessages ?? 0} messages`,
-          `openRecovered=${pendingWeatherPrompt !== undefined && !pendingCityClarifications.has(options.sessionId) ? `"${pendingWeatherPrompt.slice(0, 40)}"` : 'none'}`,
+          `openRecovered=${openRecoveredAsk ? `"${openRecoveredAsk.slice(0, 40)}"` : 'none'}`,
         );
         if (continuePayloadIsTextual && pendingWeatherPrompt !== undefined && isCityClarificationAnswer(options.prompt)) {
           pendingCityClarifications.delete(options.sessionId);
