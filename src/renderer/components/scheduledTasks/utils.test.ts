@@ -155,6 +155,14 @@ describe('formatScheduledTaskLastError', () => {
     );
   });
 
+  test('replaces the engine channel-required delivery error with friendly copy', () => {
+    const rawError = 'Channel is required (no configured channels detected). Run 企业AI工作台 channels add to configure one, or pass --channel <channel> after enabling a channel. Use 企业AI工作台 channels list --all to see available channel ids. Set delivery.channel explicitly or use a main session with a previous channel.';
+
+    expect(formatScheduledTaskLastError(rawError)).toBe(
+      i18nService.t('scheduledTasksDeliveryChannelRequired'),
+    );
+  });
+
   test('keeps unrelated task errors unchanged', () => {
     expect(formatScheduledTaskLastError('Custom scheduler error: job-state-corrupted')).toBe(
       'Custom scheduler error: job-state-corrupted',

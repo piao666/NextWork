@@ -16,13 +16,17 @@ import {
   parseImConversationId,
   PlatformRegistry,
 } from '../../../shared/platform';
+import { i18nService } from '../../services/i18n';
+import type { Model } from '../../store/slices/modelSlice';
 import { sanitizeUserVisibleBrandText } from '../../utils/brandSanitizer';
 import { resolveOpenClawModelRef } from '../../utils/openclawModelRef';
-import type { Model } from '../../store/slices/modelSlice';
-import { i18nService } from '../../services/i18n';
 
 const LOCAL_PROVIDER_PRECHECK_SKIPPED_RE = /local provider endpoint is not reachable/i;
 const CRON_MODEL_ALLOWLIST_RE = /cron payload\.model .* rejected by agents\.defaults\.models allowlist/i;
+// OpenClaw cron 投递前置校验：引擎侧一个可用渠道都没有（常见于任务投递
+// 平台的连接已断开/失效）。原文是一大段带 CLI 指引的英文，用户看不懂，
+// 归类成一句可行动的中文提示。
+const CRON_DELIVERY_CHANNEL_REQUIRED_RE = /Channel is required|no configured channels detected/i;
 
 // OpenClaw appends a "Current time: ... (tz)\nReference UTC: ..." block to cron
 // prompts as agent-facing context. Match either line anywhere so display paths
@@ -30,6 +34,9 @@ const CRON_MODEL_ALLOWLIST_RE = /cron payload\.model .* rejected by agents\.defa
 const CRON_TIME_CONTEXT_LINES_RE = /^(Current time:|Reference UTC:).*$/gm;
 
 export function formatScheduledTaskLastError(lastError: string): string {
+  if (CRON_DELIVERY_CHANNEL_REQUIRED_RE.test(lastError)) {
+    return i18nService.t('scheduledTasksDeliveryChannelRequired');
+  }
   if (LOCAL_PROVIDER_PRECHECK_SKIPPED_RE.test(lastError)) {
     return i18nService.t('scheduledTasksLocalProviderRetrying');
   }
