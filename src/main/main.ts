@@ -287,9 +287,11 @@ import { recordGatewayConnectionEvent } from './libs/agentEngine/gatewayConnecti
 import {
   CITY_CLARIFY_REPLY,
   buildCityFollowUpPrompt,
+  buildCityResolvedPrompt,
   findCityToken,
   isCityClarificationAnswer,
   isWeatherQueryWithoutCity,
+  lastResolvedCityBySession,
   pendingCityClarifications,
 } from './libs/agentEngine/clarifyGate';
 import {
@@ -10820,13 +10822,10 @@ if (sessionAgentId !== 'main') {
         // "今日啥甜腻去" dessert exchange, answered desserts three rounds in a
         // row. Rich payload means actual attachments/references/selections/
         // browser batches/workflow — not a panel mode.
-        const pendingWeatherPrompt = pendingCityClarifications.get(options.sessionId);
-        if (continuePayloadIsTextual && pendingWeatherPrompt !== undefined && isCityClarificationAnswer(options.prompt)) {
-          pendingCityClarifications.delete(options.sessionId);
-          const composedPrompt = buildCityFollowUpPrompt(pendingWeatherPrompt, options.prompt);
-          console.log(
-            `[CoworkClarifyGate] composing city follow-up for session ${options.sessionId}; engine prompt length ${composedPrompt.length}.`,
-          );
+        /** Shared sender for composed weather turns: transcript keeps the
+         * user's verbatim text, only the ENGINE sees the composed prompt. */
+        const dispatchComposedWeatherTurn = (composedPrompt: string, logLine: string) => {
+          console.log(logLine);
           const userMessage = coworkStoreInstance.addMessage(options.sessionId, {
             type: 'user',
             content: options.prompt,
@@ -10868,8 +10867,39 @@ if (sessionAgentId !== 'main') {
             });
           const gatedSession = coworkStoreInstance.getSession(options.sessionId);
           return { success: true, session: gatedSession };
+        };
+        const pendingWeatherPrompt = pendingCityClarifications.get(options.sessionId);
+        if (continuePayloadIsTextual && pendingWeatherPrompt !== undefined && isCityClarificationAnswer(options.prompt)) {
+          pendingCityClarifications.delete(options.sessionId);
+          // Remember the resolved city for the session: a later city-less
+          // weather ask in this session reuses it instead of re-asking
+          // (2026-09-14 night live case: the user answered 北京, got the
+          // forecast, asked "今日啥天气" again and got the "which city?"
+          // reply a second time — the app appeared to forget its own
+          // conversation).
+          const resolvedCity = findCityToken(options.prompt);
+          if (resolvedCity) {
+            lastResolvedCityBySession.set(options.sessionId, resolvedCity);
+          }
+          const composedPrompt = buildCityFollowUpPrompt(pendingWeatherPrompt, options.prompt);
+          return dispatchComposedWeatherTurn(
+            composedPrompt,
+            `[CoworkClarifyGate] composing city follow-up for session ${options.sessionId}; engine prompt length ${composedPrompt.length}.`,
+          );
         }
         if (continuePayloadIsTextual && isWeatherQueryWithoutCity(options.prompt)) {
+          const rememberedCity = lastResolvedCityBySession.get(options.sessionId);
+          if (rememberedCity) {
+            // City already resolved in this session — compose the weather turn
+            // with it instead of asking again. Re-asking after the user just
+            // answered reads as forgetting the conversation; switching cities
+            // stays trivial because a prompt naming a city passes the gate.
+            const composedPrompt = buildCityResolvedPrompt(options.prompt, rememberedCity);
+            return dispatchComposedWeatherTurn(
+              composedPrompt,
+              `[CoworkClarifyGate] session ${options.sessionId} already resolved city ${rememberedCity}; composing the weather turn without re-asking.`,
+            );
+          }
           console.log(
             `[CoworkClarifyGate] intercepted city-less weather ask on continue for session ${options.sessionId}; replying locally.`,
           );

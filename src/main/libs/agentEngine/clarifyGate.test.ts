@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   buildCityFollowUpPrompt,
+  buildCityResolvedPrompt,
   containsCityToken,
   findCityToken,
   isCityClarificationAnswer,
@@ -113,5 +114,17 @@ describe('buildCityFollowUpPrompt', () => {
     // "今日啥甜腻去" dessert detour) cannot drag the answer off-course.
     expect(composed).toContain('以本次查询为准');
     expect(composed).toContain('忽略');
+  });
+});
+
+describe('buildCityResolvedPrompt', () => {
+  it('composes a remembered-city weather turn that skips re-asking', () => {
+    const composed = buildCityResolvedPrompt('今日啥天气', '北京');
+    expect(composed).toContain('今日啥天气');
+    expect(composed).toContain('北京');
+    // The engine must be told the city is already settled — otherwise the
+    // skill discipline (ask when no city) fires and the user gets a
+    // "which city?" loop inside one session (2026-09-14 night live case).
+    expect(composed).toContain('无需再次询问城市');
   });
 });

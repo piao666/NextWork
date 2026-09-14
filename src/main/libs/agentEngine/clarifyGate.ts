@@ -77,6 +77,20 @@ const WEATHER_QUERY_SIGNAL_PATTERN = /啥|什么|怎么|怎样|怎么样|如何|
  */
 export const pendingCityClarifications = new Map<string, string>();
 
+/**
+ * Session-scoped city memory (2026-09-14 night). Once the user answers a
+ * "which city?" clarification in a session, later city-less weather asks in
+ * the SAME session reuse that city instead of re-asking. Live case: the user
+ * clarified 北京, got the forecast, then asked "今日啥天气" again minutes
+ * later — and got the "which city?" reply a second time ("我之前是不是查过
+ * 了？…后面不知道前面问了啥？"). Asking again reads as the app forgetting
+ * its own conversation; the user already told us. Session lifetime only —
+ * never persisted, never shared across sessions, and a fresh ask that NAMES
+ * a city passes the gate untouched anyway (so switching cities is just
+ * "查上海天气").
+ */
+export const lastResolvedCityBySession = new Map<string, string>();
+
 /** Fixed clarifying reply — deterministic, never phrased by a model. */
 export const CITY_CLARIFY_REPLY = '你想查哪个城市的天气？告诉我城市名，马上帮你查。';
 
@@ -118,6 +132,16 @@ export function buildCityFollowUpPrompt(originalWeatherPrompt: string, cityReply
   const original = originalWeatherPrompt.trim();
   const city = cityReply.trim();
   return `用户澄清了此前的询问（"${original}"）：请查询${city}的天气并直接给出结果。这就是用户当前想要的任务——以本次查询为准，忽略会话中此前的模糊或已被纠正的话题。`;
+}
+
+/**
+ * Composed engine prompt for a city-less weather ask in a session whose city
+ * was already resolved earlier: the engine receives the city explicitly, so
+ * it neither re-asks the user nor picks a default city on its own.
+ */
+export function buildCityResolvedPrompt(weatherPrompt: string, city: string): string {
+  const ask = weatherPrompt.trim();
+  return `用户询问${ask}。本会话用户此前已确认要查${city}的天气——无需再次询问城市，直接查询${city}的天气并给出结果。`;
 }
 
 /**
