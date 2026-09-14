@@ -52,6 +52,25 @@ describe('isWeatherQueryWithoutCity', () => {
     }
   });
 
+  describe('passes history-reference asks about weather already discussed (misfire direction, 2026-09-14 night)', () => {
+    const passed = [
+      // Live misfire: minutes after a Beijing forecast the user asked about
+      // the PREVIOUS result — the gate re-asked "which city?" ("驴唇不对马嘴，
+      // 我不需要查"). These refer back to the session, engine answers from
+      // context.
+      '之前的天气是什么',
+      '刚才的天气是什么',
+      '你刚说的天气怎么样来着',
+      '上面提到的天气是多少度',
+      '上次查的天气呢',
+    ];
+    for (const prompt of passed) {
+      it(`passes ${JSON.stringify(prompt)}`, () => {
+        expect(isWeatherQueryWithoutCity(prompt)).toBe(false);
+      });
+    }
+  });
+
   describe('passes everything that is not a city-less ask', () => {
     const passed = [
       // City already named → engine handles it.

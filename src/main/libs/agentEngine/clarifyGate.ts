@@ -68,6 +68,19 @@ const WEATHER_TASK_REFERENCE_PATTERN = new RegExp(
 const WEATHER_QUERY_SIGNAL_PATTERN = /啥|什么|怎么|怎样|怎么样|如何|呢|吧|吗|查|看看|看下|报|预报|告诉|播|了解|知道|几度|多少度|下雨|下雪|what|how|will|does|tell|check|today|tomorrow|forecast/i;
 
 /**
+ * Sentences that REFER BACK to weather already discussed in this session —
+ * the user is asking about the previous RESULT, not issuing a new query.
+ * Live case (2026-09-14 night): minutes after a Beijing forecast the user
+ * asked "之前的天气是什么？" — the gate matched it as a city-less weather
+ * ask and re-asked "which city?", which is both off-topic and condescending
+ * ("驴唇不对马嘴，我不需要查"). These pass straight to the engine, whose
+ * session context holds the earlier forecast. Same err-toward-passing
+ * rationale as WEATHER_TASK_REFERENCE_PATTERN: a false pass lands on a
+ * model that can see the conversation; a false intercept blocks the user.
+ */
+const WEATHER_HISTORY_REFERENCE_PATTERN = /之前|刚才|刚刚|前面|此前|上次|刚说|刚查|上面的|上面说|上面提到|上文/i;
+
+/**
  * Pending city clarifications, keyed by session id → the original city-less
  * weather prompt. Lives here (not in main.ts) so BOTH the IPC handlers and
  * the runtime adapter can read/write it: the adapter-level gate is the last
@@ -110,6 +123,7 @@ export function isWeatherQueryWithoutCity(prompt: string): boolean {
   if (!WEATHER_QUERY_PATTERN.test(text)) return false;
   if (containsCityToken(text)) return false;
   if (WEATHER_TASK_REFERENCE_PATTERN.test(text)) return false;
+  if (WEATHER_HISTORY_REFERENCE_PATTERN.test(text)) return false;
   return WEATHER_QUERY_SIGNAL_PATTERN.test(text);
 }
 
