@@ -13,8 +13,11 @@
  *
  * Scope is deliberately narrow (weather + city): the gate must never
  * misfire on a turn the engine could handle correctly. A request that
- * already names a city, or that carries skills/kits/attachments, passes
- * straight through untouched.
+ * already names a city, or that carries a genuinely rich payload (images,
+ * media, browser selection, workflow), passes straight through untouched.
+ * Skills/kits do NOT exempt a turn: a weather ask riding the weather skill
+ * burned 50+ tool calls before defaulting to Shanghai (2026-09-14 night),
+ * so skills were dropped from the bypass conditions on both gates.
  */
 
 const WEATHER_QUERY_PATTERN = /天气|气温|降雨|下雨|下雪|weather|forecast/i;
@@ -32,8 +35,9 @@ const CITY_TOKENS = [
 export const CITY_CLARIFY_REPLY = '你想查哪个城市的天气？告诉我城市名，马上帮你查。';
 
 /**
- * True when the prompt is a weather-style ask but names no city. Only plain
- * turns qualify; callers gate skills/kits/attachments separately.
+ * True when the prompt is a weather-style ask but names no city. Skills and
+ * kits do not exempt a turn (see header); callers gate only genuinely rich
+ * payloads (attachments, media, workflow) separately.
  */
 export function isWeatherQueryWithoutCity(prompt: string): boolean {
   const text = prompt.trim();

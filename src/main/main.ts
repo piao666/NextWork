@@ -10474,10 +10474,13 @@ const engineWaitStartedAtMs = Date.now();
         // fixed clarifying reply, no model call, session completed. The
         // follow-up city answer is composed back into a full engine query
         // (see the continue handler below).
-        const gatePayloadIsPlain =
-          !runtimeSkillIds?.length
-          && !options.kitIds?.length
-          && !options.imageAttachments?.length
+        // Weather-city gate applies even when skills/kits are attached — a
+        // city-less weather ask is missing its city either way (2026-09-14
+        // evening: skill-attached weather turns slipped past the earlier
+        // "fully plain" guard and the engine burned 25+ tool calls defaulting
+        // to Shanghai again). Only genuinely rich payloads skip the gate.
+        const gatePayloadIsTextual =
+          !options.imageAttachments?.length
           && !options.mediaReferences?.length
           && !selectedTextSnippets?.length
           && !browserAnnotations?.length
@@ -10491,7 +10494,7 @@ const engineWaitStartedAtMs = Date.now();
         const gateWeatherPrompt = prompt.includes(DIRECT_REPLAY_PROMPT_MARKER)
           ? prompt.slice(0, prompt.indexOf(DIRECT_REPLAY_PROMPT_MARKER)).trim()
           : prompt;
-        if (gatePayloadIsPlain && isWeatherQueryWithoutCity(gateWeatherPrompt)) {
+        if (gatePayloadIsTextual && isWeatherQueryWithoutCity(gateWeatherPrompt)) {
           console.log(
             `[CoworkClarifyGate] intercepted city-less weather ask for session ${session.id}; replying locally.`,
           );
@@ -10775,18 +10778,21 @@ if (sessionAgentId !== 'main') {
         //     AGENTS.md ask-first rule verified live in the workspace). A
         //     plain city-less weather ask gets the same local clarify reply
         //     here, on every channel, regardless of pending state.
-        const continuePayloadIsPlain =
-          !options.runtimeSkillIds?.length
-          && !options.activeSkillIds?.length
-          && !options.kitIds?.length
-          && !options.imageAttachments?.length
+        // Textual — NOT plain: skills/kits no longer exempt a turn from the
+        // gate. 2026-09-14 night: a weather ask carrying the weather skill
+        // sailed through this path and burned 50+ tool calls before defaulting
+        // to Shanghai. Missing-city is orthogonal to payload richness: only
+        // genuinely rich payloads (images/media/selections/browser/ workflow)
+        // bypass.
+        const continuePayloadIsTextual =
+          !options.imageAttachments?.length
           && !options.mediaReferences?.length
           && !selectedTextSnippets?.length
           && !browserAnnotations?.length
           && (!normalizedMediaSelection || normalizedMediaSelection.mode === 'none')
           && !workflowKind;
         const pendingWeatherPrompt = pendingCityClarifications.get(options.sessionId);
-        if (continuePayloadIsPlain && pendingWeatherPrompt !== undefined && isCityClarificationAnswer(options.prompt)) {
+        if (continuePayloadIsTextual && pendingWeatherPrompt !== undefined && isCityClarificationAnswer(options.prompt)) {
           pendingCityClarifications.delete(options.sessionId);
           const composedPrompt = buildCityFollowUpPrompt(pendingWeatherPrompt, options.prompt);
           console.log(
@@ -10833,7 +10839,7 @@ if (sessionAgentId !== 'main') {
           const gatedSession = coworkStoreInstance.getSession(options.sessionId);
           return { success: true, session: gatedSession };
         }
-        if (continuePayloadIsPlain && isWeatherQueryWithoutCity(options.prompt)) {
+        if (continuePayloadIsTextual && isWeatherQueryWithoutCity(options.prompt)) {
           console.log(
             `[CoworkClarifyGate] intercepted city-less weather ask on continue for session ${options.sessionId}; replying locally.`,
           );

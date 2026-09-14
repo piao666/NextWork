@@ -9256,6 +9256,25 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     }
 
     if (!turn.toolUseMessageIdByToolCallId.has(toolCallId)) {
+      // Runaway tool-loop cap: the engine keeps retrying on its own when an
+      // external service is dead (2026-09-14: a city-less weather ask burned
+      // 25-50 tool calls cycling wttr.in/moji/tianqi.com after every fetch
+      // timed out). Stop the turn once distinct tool calls exceed the cap —
+      // legitimate heavy tasks stay far below it, and the user gets an
+      // explanation instead of a spinner that never ends.
+      const maxToolCalls = Number(process.env.COWORK_MAX_TOOL_CALLS_PER_TURN) || 60;
+      if (turn.toolUseMessageIdByToolCallId.size >= maxToolCalls) {
+        console.warn(
+          `[OpenClawRuntime] runaway tool loop: session ${sessionId} hit ${turn.toolUseMessageIdByToolCallId.size} distinct tool calls (cap ${maxToolCalls}); stopping the turn.`,
+        );
+        const runawayMessage = this.store.addMessage(sessionId, {
+          type: 'assistant',
+          content: `已自动停止：本次对话的工具调用次数超过上限（${maxToolCalls} 次系统上限），疑似外部服务不可用导致的循环重试。请稍后再试，或换一种问法。`,
+        });
+        this.emit('message', sessionId, runawayMessage);
+        this.stopSession(sessionId);
+        return;
+      }
       this.splitAssistantSegmentBeforeTool(sessionId, turn, toolCallId);
       turn.agentAssistantTextLength = 0;
 
