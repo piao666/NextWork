@@ -1,6 +1,5 @@
 import { ArrowPathIcon, ExclamationTriangleIcon } from '@heroicons/react/24/outline';
 import type { CoworkBrowserAnnotationMessageBatch } from '@shared/cowork/browserAnnotations';
-import { findCityToken } from '@shared/cowork/cityTokens';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 
@@ -616,30 +615,27 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     if (result.clarifyReply) {
       acc = result.clarifyReply;
       finalize(undefined);
-      // City answer with the engine armed: the ack just promised "马上帮你
-      // 查" — deliver on it by promoting the whole direct exchange into a
-      // real engine session as soon as the engine is actually ready (2026-09-14
-      // v1: the ack fired but nothing followed, and the direct model — no
-      // tools — told the user to check a phone weather app instead).
-      if (result.engineHandoff) {
-        // Carry the city into the handoff prompt: a city-less "（继续）查询天气"
-        // would trip the city-clarification gates (IPC and adapter level) and
-        // turn the promised "马上帮你查" into another clarifying question.
-        const handoffCity = findCityToken(opts.prompt);
-        const handoffPrompt = handoffCity
-          ? `（继续）查询${handoffCity}的天气`
-          : '（继续）查询天气';
-        const pollHandoff = () => {
-          const phase = coworkService.getOpenClawEngineStatusSnapshot()?.phase ?? 'unknown';
-          if (phase === 'running' || phase === 'ready') {
-            void handleContinueSession(handoffPrompt, undefined, undefined, undefined, undefined, undefined, CoworkCollaborationMode.Default);
-            return;
-          }
-          if (phase === 'error') return;
-          window.setTimeout(pollHandoff, 1000);
-        };
-        window.setTimeout(pollHandoff, 500);
-      }
+      return true;
+    }
+    // City answer with the engine armed: NO ack bubble — the user's "北京" is
+    // echoed as a user bubble and the engine takes over immediately. The
+    // main process composes the handoff prompt (with the city); the renderer
+    // only waits for engine readiness and fires it. An ack filler turn
+    // ("好嘞，马上帮你查…稍等。") was removed 2026-09-14 night — it padded the
+    // wait without doing anything.
+    if (result.engineHandoff) {
+      const handoffPrompt = result.handoffPrompt || '（继续）查询天气';
+      const pollHandoff = () => {
+        const phase = coworkService.getOpenClawEngineStatusSnapshot()?.phase ?? 'unknown';
+        if (phase === 'running' || phase === 'ready') {
+          void handleContinueSession(handoffPrompt, undefined, undefined, undefined, undefined, undefined, CoworkCollaborationMode.Default);
+          return;
+        }
+        if (phase === 'error') return;
+        window.setTimeout(pollHandoff, 1000);
+      };
+      window.setTimeout(pollHandoff, 500);
+      if (!finalized) finalize(undefined);
       return true;
     }
     if (result.classification) {

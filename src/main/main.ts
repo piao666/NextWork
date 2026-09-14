@@ -11064,7 +11064,7 @@ if (sessionAgentId !== 'main') {
         historyUserMessages?: string[];
         conversationHistory?: Array<{ role: 'user' | 'assistant'; content: string }>;
       },
-    ): Promise<{ ok: boolean; error?: string; sessionId?: string; classification?: DirectClassification | null; clarifyReply?: string; engineHandoff?: boolean }> => {
+    ): Promise<{ ok: boolean; error?: string; sessionId?: string; classification?: DirectClassification | null; clarifyReply?: string; engineHandoff?: boolean; handoffPrompt?: string }> => {
       const sessionId = typeof request?.sessionId === 'string' && request.sessionId.trim()
         ? request.sessionId.trim()
         : '';
@@ -11110,21 +11110,24 @@ if (sessionAgentId !== 'main') {
       // direct channel has no tools, so the model's honest best degenerates
       // into deflecting the user elsewhere (2026-09-14: "北京今日天气需实时
       // 数据支持，建议直接查看手机天气App" — immediately after the gate itself
-      // promised "马上帮你查"). Fixed ack + engine handoff: the renderer
-      // auto-promotes the whole exchange into a real engine session as soon
-      // as the engine is ready, and the engine actually queries the weather.
+      // promised "马上帮你查"). No ack bubble: the user said "北京" and the
+      // engine handoff starts immediately — a "好嘞，马上帮你查…稍等" filler
+      // turn (2026-09-14 night) only padded the wait; the renderer polls
+      // engine readiness and fires the composed engine turn directly.
       const lastAssistantTurn = [...conversationHistory].reverse().find(t => t.role === 'assistant');
       if (
         lastAssistantTurn?.content?.trim() === CITY_CLARIFY_REPLY
         && isCityClarificationAnswer(prompt)
       ) {
         const city = findCityToken(prompt);
-        const ack = city ? `好嘞，马上帮你查${city}的天气，稍等。` : '好嘞，马上帮你查，稍等。';
+        const handoffPrompt = city
+          ? `用户此前询问城市天气，用户回答：${city}。请查询${city}的天气并直接给出结果。`
+          : '用户此前询问城市天气，用户已确认城市。请查询该城市的天气并直接给出结果。';
         console.log(
           `[CoworkClarifyGate] direct city answer intercepted for session ${sessionId}; engine handoff armed.`,
         );
         directChannel.stop({ sessionId });
-        return { ok: true, sessionId, classification: null, clarifyReply: ack, engineHandoff: true };
+        return { ok: true, sessionId, classification: null, clarifyReply: '', engineHandoff: true, handoffPrompt };
       }
       const enginePhase = getOpenClawEngineManager().getStatus().phase;
       const proxyPort = getOpenClawTokenProxyPort();

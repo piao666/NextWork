@@ -824,6 +824,7 @@ contextBridge.exposeInMainWorld('electron', {
         classification?: { category: string; complexity: string } | null;
         clarifyReply?: string;
         engineHandoff?: boolean;
+        handoffPrompt?: string;
       }>,
       stop: (options: { sessionId: string; handoff?: boolean }) =>
         ipcRenderer.invoke(CoworkIpcChannel.DirectStop, options),
