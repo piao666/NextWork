@@ -1,4 +1,4 @@
-import { ArchiveBoxIcon, ArrowPathIcon, ArrowPathRoundedSquareIcon, ChatBubbleLeftIcon, CheckCircleIcon, CpuChipIcon, CubeIcon, EnvelopeIcon, ExclamationTriangleIcon, GlobeAltIcon, InformationCircleIcon, MagnifyingGlassIcon, SignalIcon, SunIcon, TrashIcon, WrenchScrewdriverIcon, XMarkIcon } from '@heroicons/react/24/outline';
+import { ArchiveBoxIcon, ArrowPathIcon, ArrowPathRoundedSquareIcon, ChatBubbleLeftIcon, CpuChipIcon, CubeIcon, EnvelopeIcon, ExclamationTriangleIcon, GlobeAltIcon, InformationCircleIcon, MagnifyingGlassIcon, SignalIcon, SunIcon, TrashIcon, WrenchScrewdriverIcon, XMarkIcon } from '@heroicons/react/24/outline';
 import React, { useCallback,useEffect, useMemo, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 
@@ -14,7 +14,7 @@ import {
   normalizeNotificationSettings,
   TaskCompletionNotificationMode,
 } from '../../shared/notifications/constants';
-import { OpenClawEnginePhase, OpenClawGatewayRepairErrorCode } from '../../shared/openclawEngine/constants';
+import { OpenClawGatewayRepairErrorCode } from '../../shared/openclawEngine/constants';
 import {
   applyModelRuntimeProfileMetadata,
   findKimiK3ReservedCustomParamKeys,
@@ -53,7 +53,6 @@ import type {
   CoworkMemoryStats,
   CoworkTempDirPreview,
   CoworkUserMemoryEntry,
-  OpenClawEngineStatus,
   OpenClawGatewayRepairResult,
   OpenClawSessionKeepAlive,
 } from '../types/cowork';
@@ -1688,7 +1687,6 @@ const Settings: React.FC<SettingsProps> = ({
   const [coworkMemoryRawText, setCoworkMemoryRawText] = useState<string>('');
   const [coworkMemoryRawSaving, setCoworkMemoryRawSaving] = useState<boolean>(false);
   const [coworkMemoryExpandedIds, setCoworkMemoryExpandedIds] = useState<Set<string>>(new Set());
-  const [openClawEngineStatus, setOpenClawEngineStatus] = useState<OpenClawEngineStatus | null>(null);
   const [showOpenClawRepairConfirm, setShowOpenClawRepairConfirm] = useState<boolean>(false);
   const [isRepairingOpenClaw, setIsRepairingOpenClaw] = useState<boolean>(false);
   const [openClawRepairResult, setOpenClawRepairResult] = useState<OpenClawGatewayRepairResult | null>(null);
@@ -1843,22 +1841,6 @@ const Settings: React.FC<SettingsProps> = ({
     });
     return () => {
       active = false;
-    };
-  }, []);
-
-  useEffect(() => {
-    let active = true;
-    void coworkService.getOpenClawEngineStatus().then((status) => {
-      if (!active || !status) return;
-      setOpenClawEngineStatus(status);
-    });
-    const unsubscribe = coworkService.onOpenClawEngineStatus((status) => {
-      if (!active) return;
-      setOpenClawEngineStatus(status);
-    });
-    return () => {
-      active = false;
-      unsubscribe();
     };
   }, []);
 
@@ -2750,99 +2732,6 @@ const Settings: React.FC<SettingsProps> = ({
     || dreamingEnabled !== (coworkConfig.dreamingEnabled ?? false)
     || dreamingFrequency !== (coworkConfig.dreamingFrequency ?? '0 3 * * *');
   const isOpenClawAgentEngine = coworkAgentEngine === 'openclaw';
-
-  const openClawProgressPercent = useMemo(() => {
-    if (typeof openClawEngineStatus?.progressPercent !== 'number' || !Number.isFinite(openClawEngineStatus.progressPercent)) {
-      return null;
-    }
-    return Math.max(0, Math.min(100, Math.round(openClawEngineStatus.progressPercent)));
-  }, [openClawEngineStatus]);
-
-  const openClawStatusTone = useMemo(() => {
-    const phase = openClawEngineStatus?.phase;
-
-    if (phase === OpenClawEnginePhase.Error) {
-      return {
-        Icon: ExclamationTriangleIcon,
-        iconClassName: 'bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300',
-        progressClassName: 'bg-red-500',
-        spinIcon: false,
-        inProgress: false,
-        badgeLabelKey: 'openClawStatusBadgeError',
-        badgeClassName: 'bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300',
-        badgeDotClassName: 'bg-red-500',
-      };
-    }
-
-    if (phase === OpenClawEnginePhase.Running || phase === OpenClawEnginePhase.Ready) {
-      return {
-        Icon: CheckCircleIcon,
-        iconClassName: 'bg-primary-muted text-primary',
-        progressClassName: 'bg-primary',
-        spinIcon: false,
-        inProgress: false,
-        badgeLabelKey: phase === OpenClawEnginePhase.Running
-          ? 'openClawStatusBadgeRunning'
-          : 'openClawStatusBadgeReady',
-        badgeClassName: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300',
-        badgeDotClassName: 'bg-emerald-500',
-      };
-    }
-
-    if (phase === OpenClawEnginePhase.Installing || phase === OpenClawEnginePhase.Starting) {
-      return {
-        Icon: ArrowPathIcon,
-        iconClassName: 'bg-primary-muted text-primary',
-        progressClassName: 'bg-primary',
-        spinIcon: true,
-        inProgress: true,
-        badgeLabelKey: phase === OpenClawEnginePhase.Installing
-          ? 'openClawStatusBadgeInstalling'
-          : 'openClawStatusBadgeStarting',
-        badgeClassName: 'bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300',
-        badgeDotClassName: 'bg-amber-500',
-      };
-    }
-
-    return {
-      Icon: CpuChipIcon,
-      iconClassName: 'bg-surface-raised text-secondary',
-      progressClassName: 'bg-primary',
-      spinIcon: false,
-      inProgress: false,
-      badgeLabelKey: 'openClawStatusBadgeNotInstalled',
-      badgeClassName: 'bg-surface-raised text-secondary',
-      badgeDotClassName: 'bg-secondary/60',
-    };
-  }, [openClawEngineStatus?.phase]);
-
-  const OpenClawStatusIcon = openClawStatusTone.Icon;
-
-  const resolveOpenClawStatusText = (status: OpenClawEngineStatus | null): string => {
-    if (!status) {
-      return i18nService.t('coworkOpenClawNotInstalledNotice');
-    }
-    switch (status.phase) {
-      case OpenClawEnginePhase.NotInstalled:
-        return i18nService.t('coworkOpenClawNotInstalledNotice');
-      case OpenClawEnginePhase.Installing:
-        return i18nService.t('coworkOpenClawInstalling');
-      case OpenClawEnginePhase.Ready:
-        return i18nService.t('coworkOpenClawReadyNotice');
-      case OpenClawEnginePhase.Starting:
-        return i18nService.t('coworkOpenClawStarting');
-      case OpenClawEnginePhase.Error:
-        return i18nService.t('coworkOpenClawError');
-      case OpenClawEnginePhase.Running:
-        return i18nService.t('coworkOpenClawRunning');
-      default:
-        return status.message?.trim() || i18nService.t('coworkOpenClawRunning');
-    }
-  };
-
-  const resolveOpenClawStatusDescription = (status: OpenClawEngineStatus | null): string => {
-    return status?.gatewayHttpUrl || i18nService.t('coworkOpenClawInstallHint');
-  };
 
   const resolveOpenClawRepairMessage = (result: OpenClawGatewayRepairResult): string => {
     if (result.success) {
@@ -4945,50 +4834,6 @@ const Settings: React.FC<SettingsProps> = ({
           <div className="space-y-8 pb-2">
             {isOpenClawAgentEngine && (
               <>
-                <section className="space-y-3">
-                  <h4 className="text-sm font-medium text-foreground">
-                    {i18nService.t('openClawRuntimeStatusTitle')}
-                  </h4>
-
-                  <div className="rounded-xl border border-border bg-surface p-4">
-                    <div className="flex items-start gap-3.5">
-                      <span className={`inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${openClawStatusTone.iconClassName}`}>
-                        <OpenClawStatusIcon className={`h-5 w-5 ${openClawStatusTone.spinIcon ? 'animate-spin' : ''}`} />
-                      </span>
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center justify-between gap-3">
-                          <div className="min-w-0 text-sm font-medium leading-5 text-foreground">
-                            {resolveOpenClawStatusText(openClawEngineStatus)}
-                          </div>
-                          <span className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium ${openClawStatusTone.badgeClassName}`}>
-                            <span className={`h-1.5 w-1.5 rounded-full ${openClawStatusTone.badgeDotClassName} ${openClawStatusTone.inProgress ? 'animate-pulse' : ''}`} />
-                            {i18nService.t(openClawStatusTone.badgeLabelKey)}
-                          </span>
-                        </div>
-
-                        <p className="mt-2 text-sm text-secondary">
-                          {resolveOpenClawStatusDescription(openClawEngineStatus)}
-                        </p>
-
-                        {openClawStatusTone.inProgress && openClawProgressPercent !== null && (
-                          <div className="mt-3 space-y-1.5">
-                            <div className="flex items-center justify-between text-xs">
-                              <span className="text-secondary">{i18nService.t('openClawStartupProgressLabel')}</span>
-                              <span className="font-medium tabular-nums text-foreground">{openClawProgressPercent}%</span>
-                            </div>
-                            <div className="h-1.5 overflow-hidden rounded-full bg-surface-raised">
-                              <div
-                                className={`h-full rounded-full transition-all ${openClawStatusTone.progressClassName}`}
-                                style={{ width: `${openClawProgressPercent}%` }}
-                              />
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                </section>
-
                 <section className="space-y-3">
                   <h4 className="text-sm font-medium text-foreground">
                     {i18nService.t('openClawBackgroundRuntimeTitle')}
