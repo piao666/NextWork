@@ -267,46 +267,69 @@ function matchesRunFilter(run: ScheduledTaskRun, filter?: RunFilter): boolean {
 }
 
 // Engine delivery-channel resolution failure text (channel-selection.ts):
-// "Channel is required (no configured channels detected). ...". For
-// delivery.mode=none jobs the engine never fills lastDeliveryError (delivery
-// is "not-requested" in engine state), so the error===deliveryError check in
-// isDeliveryOnlyError can never fire; match the text directly instead.
+// "Channel is required (no configured channels detected). ...". For jobs
+// without an explicit delivery target the engine never fills lastDeliveryError
+// (delivery is "not-requested" in engine state), so the error===deliveryError
+// check in isDeliveryOnlyError can never fire; match the text directly instead.
 const DELIVERY_CHANNEL_FAILURE_RE = /Channel is required|no configured channels detected/i;
 
 /**
- * True when the error text is the engine's delivery-channel failure and the
- * job's delivery mode is "none" — the user asked for no notification, so a
- * failed delivery attempt (legacy channel residue on the engine-side job)
- * must not surface as a task failure: the agent turn itself completed.
+ * True when the delivery config names a concrete channel + conversation — the
+ * user explicitly picked "notify via this IM bot/chat". Jobs WITHOUT an
+ * explicit target (mode=none, or announce falling back to the engine's
+ * default "channel: last" routing) resolve their target at delivery time, so
+ * a channel-resolution failure there is not a task failure the user can act
+ * on: the agent turn itself completed and the user never picked a target.
  */
-function isNoneModeDeliveryFailure(
-  error: string | null | undefined,
-  deliveryMode: DeliveryModeType | undefined,
-): boolean {
-  if (deliveryMode !== DeliveryMode.None) return false;
-  if (!error) return false;
-  return DELIVERY_CHANNEL_FAILURE_RE.test(error);
+function hasExplicitDeliveryTarget(delivery: GatewayDelivery | undefined): boolean {
+  if (!delivery) return false;
+  if (delivery.mode !== DeliveryMode.Announce) return false;
+  // channel='last' (最近会话) is not a concrete target either — it resolves
+  // to whatever session was active most recently, same failure shape as the
+  // no-channel default.
+  return Boolean(delivery.channel && delivery.channel !== DeliveryChannel.Last && delivery.to);
 }
+
+interface DeliveryFailureContext {
+  mode?: DeliveryModeType;
+  hasExplicitTarget: boolean;
+}
+
 /**
- * Returns true when a gateway error is exclusively a delivery failure 閳?
- * the agent turn itself completed successfully but the gateway reports an
- * error because delivery was attempted and failed (or was not requested).
- *
- * The gateway currently conflates delivery failure with job failure for
- * `delivery.mode: "none"` jobs, setting `status: "error"` even though the
- * agent turn produced a valid summary.  This helper lets callers downgrade
- * such errors to success.
+ * Normalizes the legacy `mapGatewayTaskState` / `mapGatewayRun` delivery arg.
+ * Production callers pass the full GatewayDelivery (target-aware); the bare
+ * mode string survives only in tests, where announce is treated as
+ * "explicit target" (conservative: keep the failure visible).
  */
-function isDeliveryOnlyError(opts: {
-  status?: GatewayStatusType;
-  error?: string;
-  deliveryError?: string;
-  deliveryStatus?: string;
+function resolveDeliveryFailureContext(
+  input?: DeliveryModeType | GatewayDelivery,
+): DeliveryFailureContext {
+  if (!input) return { hasExplicitTarget: false };
+  if (typeof input === 'string') {
+    return { mode: input, hasExplicitTarget: input === DeliveryMode.Announce };
+  }
+  return { mode: input.mode, hasExplicitTarget: hasExplicitDeliveryTarget(input) };
+}
+
+/**
+ * True when a gateway error is a delivery failure that should NOT count as a
+ * task failure because the job has no explicit delivery target (the user
+ * never picked a channel/conversation). Two shapes:
+ * - the engine's channel-resolution failure text (none-mode jobs and
+ *   no-target announce jobs never get deliveryError filled);
+ * - error === deliveryError (delivery fields filled — pure delivery failure).
+ * For jobs WITH an explicit target this returns false: the user asked for a
+ * notification that never arrived, which must stay visible as a failure.
+ */
+function isNoTargetDeliveryFailure(opts: {
+  error?: string | null;
+  ctx: DeliveryFailureContext;
+  deliveryOnlyError: boolean;
 }): boolean {
-  if (opts.status !== GatewayStatus.Error) return false;
-  if (!opts.error) return false;
-  // The error is delivery-only when its text matches the deliveryError exactly.
-  return !!opts.deliveryError && opts.error === opts.deliveryError;
+  if (opts.ctx.mode === DeliveryMode.Webhook) return false;
+  if (opts.ctx.hasExplicitTarget) return false;
+  if (opts.deliveryOnlyError) return true;
+  return Boolean(opts.error) && DELIVERY_CHANNEL_FAILURE_RE.test(opts.error ?? '');
 }
 
 export function mapGatewaySchedule(schedule: GatewaySchedule): Schedule {
@@ -481,32 +504,29 @@ function toGatewayDelivery(
 
 export function mapGatewayTaskState(
   state: GatewayJobState,
-  deliveryMode?: DeliveryModeType,
+  delivery?: DeliveryModeType | GatewayDelivery,
 ): TaskState {
   let lastStatus = state.runningAtMs
     ? TaskStatus.Running
     : mapGatewayResultStatus(state.lastRunStatus ?? state.lastStatus);
 
-  // When delivery.mode is "none" and the gateway reports an error that is
-  // purely a delivery failure, downgrade to success. Two shapes:
-  // - error === deliveryError (delivery fields filled), covered by
-  //   isDeliveryOnlyError;
-  // - none-mode jobs never get deliveryError filled by the engine ("delivery
-  //   not requested"), so match the channel-resolution failure text directly.
-  // In both the agent turn itself completed; the user asked for no
-  // notification, so a failed delivery attempt (e.g. legacy channel residue)
-  // must not surface as a task failure.
+  // The gateway conflates delivery failure with job failure: status=error even
+  // though the agent turn completed. For jobs WITHOUT an explicit delivery
+  // target (mode=none, or announce defaulting to "channel: last") a delivery
+  // failure is not actionable — the user never picked a channel, so "no
+  // configured channels" must not surface as a task failure. Jobs WITH an
+  // explicit target keep the failure: the user asked for a notification that
+  // never arrived.
+  const ctx = resolveDeliveryFailureContext(delivery);
+  const deliveryOnly = Boolean(
+    state.lastError &&
+    (state.lastRunStatus ?? state.lastStatus) === GatewayStatus.Error &&
+    state.lastError === state.lastDeliveryError,
+  );
   let suppressedToSuccess = false;
   if (
     lastStatus === TaskStatus.Error &&
-    deliveryMode === DeliveryMode.None &&
-    (isNoneModeDeliveryFailure(state.lastError, deliveryMode) ||
-      isDeliveryOnlyError({
-        status: state.lastRunStatus ?? state.lastStatus,
-        error: state.lastError,
-        deliveryError: state.lastDeliveryError,
-        deliveryStatus: state.lastDeliveryStatus,
-      }))
+    isNoTargetDeliveryFailure({ error: state.lastError, ctx, deliveryOnlyError: deliveryOnly })
   ) {
     lastStatus = TaskStatus.Success;
     suppressedToSuccess = true;
@@ -609,7 +629,7 @@ export function mapGatewayJob(job: GatewayJob): ScheduledTask {
     delivery: mappedDelivery,
     agentId: job.agentId ?? null,
     sessionKey: job.sessionKey ?? null,
-    state: mapGatewayTaskState(job.state, delivery.mode),
+    state: mapGatewayTaskState(job.state, delivery),
     createdAt: new Date(safeFiniteNumber(job.createdAtMs, Date.now())).toISOString(),
     updatedAt: new Date(safeFiniteNumber(job.updatedAtMs, Date.now())).toISOString(),
   };
@@ -617,28 +637,27 @@ export function mapGatewayJob(job: GatewayJob): ScheduledTask {
 
 export function mapGatewayRun(
   entry: GatewayRunLogEntry,
-  deliveryMode?: DeliveryModeType,
+  delivery?: DeliveryModeType | GatewayDelivery,
 ): ScheduledTaskRun {
   let status =
     entry.action && entry.action !== 'finished'
       ? TaskStatus.Running
       : (mapGatewayResultStatus(entry.status) ?? TaskStatus.Error);
 
-  // Suppress delivery-only errors: the agent turn succeeded but the
-  // gateway conflated a delivery failure with the job status. For
-  // none-mode jobs the engine never fills deliveryError (delivery is
-  // "not-requested"), so also match the channel-resolution failure text —
-  // the user asked for no notification, a failed delivery attempt must not
-  // show up as a failed run in the history either.
+  // Same downgrade rule as mapGatewayTaskState: jobs without an explicit
+  // delivery target (mode=none, or announce defaulting to "channel: last")
+  // must not show delivery failures as failed runs — the agent turn completed
+  // and the user never picked a channel to be notified through. Jobs with an
+  // explicit target keep the failure and the raw error text.
+  const ctx = resolveDeliveryFailureContext(delivery);
+  const deliveryOnly = Boolean(
+    entry.error &&
+    entry.status === GatewayStatus.Error &&
+    entry.error === entry.deliveryError,
+  );
   if (
     status === TaskStatus.Error &&
-    (isNoneModeDeliveryFailure(entry.error, deliveryMode) ||
-      isDeliveryOnlyError({
-        status: entry.status,
-        error: entry.error,
-        deliveryError: entry.deliveryError,
-        deliveryStatus: entry.deliveryStatus,
-      }))
+    isNoTargetDeliveryFailure({ error: entry.error, ctx, deliveryOnlyError: deliveryOnly })
   ) {
     status = TaskStatus.Success;
   }
@@ -984,7 +1003,7 @@ export class CronJobService {
       if (entries.length === 0) break;
 
       for (const entry of entries) {
-        const run = mapGatewayRun(entry, job?.delivery?.mode);
+        const run = mapGatewayRun(entry, job?.delivery);
         if (!matchesRunFilter(run, filter)) continue;
         visibleRuns.push(run);
         if (visibleRuns.length >= targetCount) break;
@@ -1031,9 +1050,9 @@ export class CronJobService {
       jobs.filter(job => isInternalScheduledTaskJob(job)).map(job => job.id),
     );
     const nameMap = new Map(jobs.map(job => [job.id, job.name]));
-    // Run-history suppression needs each job's delivery mode (none-mode jobs
-    // must not show delivery-channel failures as failed runs).
-    const deliveryModeMap = new Map(jobs.map(job => [job.id, job.delivery?.mode]));
+    // Run-history suppression needs each job's full delivery config (jobs
+    // without an explicit delivery target must not show delivery failures).
+    const deliveryMap = new Map(jobs.map(job => [job.id, job.delivery]));
     const targetCount = visibleOffset + visibleLimit;
     const visibleRuns: ScheduledTaskRunWithName[] = [];
     for (const job of jobs) {
@@ -1061,7 +1080,7 @@ export class CronJobService {
 
       for (const entry of entries) {
         if (internalJobIds.has(entry.jobId)) continue;
-        const run = mapGatewayRun(entry, deliveryModeMap.get(entry.jobId));
+        const run = mapGatewayRun(entry, deliveryMap.get(entry.jobId));
         if (!matchesRunFilter(run, filter)) continue;
         visibleRuns.push({
           ...run,

@@ -652,6 +652,52 @@ describe('mapGatewayRun', () => {
     expect(run.error).toBe(rawError);
   });
 
+  test('downgrades channel-required failure for an announce run without an explicit target', () => {
+    // The job has no channel/to: the engine routes it to "channel: last"
+    // (whatever session was recently active). The user never picked a channel,
+    // so a channel-resolution failure must not show up as a failed run.
+    const run = mapGatewayRun(
+      {
+        ...baseEntry,
+        status: GatewayStatus.Error,
+        error: 'Channel is required (no configured channels detected).',
+        summary: 'Agent produced a valid summary',
+      },
+      { mode: DeliveryMode.Announce },
+    );
+    expect(run.status).toBe(TaskStatus.Success);
+    expect(run.error).toBeNull();
+  });
+
+  test('downgrades channel-required failure for an announce run routed to last', () => {
+    const run = mapGatewayRun(
+      {
+        ...baseEntry,
+        status: GatewayStatus.Error,
+        error: 'Channel is required (no configured channels detected).',
+        summary: 'Agent produced a valid summary',
+      },
+      { mode: DeliveryMode.Announce, channel: 'last' },
+    );
+    expect(run.status).toBe(TaskStatus.Success);
+    expect(run.error).toBeNull();
+  });
+
+  test('keeps delivery failure visible for an announce run with an explicit target', () => {
+    const rawError = 'Channel is required (no configured channels detected).';
+    const run = mapGatewayRun(
+      {
+        ...baseEntry,
+        status: GatewayStatus.Error,
+        error: rawError,
+        summary: 'Agent produced a valid summary',
+      },
+      { mode: DeliveryMode.Announce, channel: 'moltbot-dingtalk', to: 'user-1' },
+    );
+    expect(run.status).toBe(TaskStatus.Error);
+    expect(run.error).toBe(rawError);
+  });
+
   test('does not suppress error when error differs from deliveryError', () => {
     const run = mapGatewayRun({
       ...baseEntry,
@@ -881,6 +927,40 @@ describe('mapGatewayTaskState', () => {
         consecutiveErrors: 3,
       },
       DeliveryMode.Announce,
+    );
+    expect(state.lastStatus).toBe(TaskStatus.Error);
+    expect(state.lastError).toBe(rawError);
+    expect(state.consecutiveErrors).toBe(3);
+  });
+
+  test('downgrades channel-required failure for announce tasks without an explicit target', () => {
+    const rawError =
+      'Channel is required (no configured channels detected). Run 企业AI工作台 channels add to configure one.';
+    const state = mapGatewayTaskState(
+      {
+        lastRunStatus: GatewayStatus.Error,
+        lastError: rawError,
+        lastDeliveryStatus: 'not-requested',
+        consecutiveErrors: 16,
+      },
+      { mode: DeliveryMode.Announce },
+    );
+    expect(state.lastStatus).toBe(TaskStatus.Success);
+    expect(state.lastError).toBeNull();
+    expect(state.consecutiveErrors).toBe(0);
+  });
+
+  test('keeps delivery failure visible for announce tasks with an explicit target', () => {
+    const rawError =
+      'Channel is required (no configured channels detected). Run 企业AI工作台 channels add to configure one.';
+    const state = mapGatewayTaskState(
+      {
+        lastRunStatus: GatewayStatus.Error,
+        lastError: rawError,
+        lastDeliveryStatus: 'not-requested',
+        consecutiveErrors: 3,
+      },
+      { mode: DeliveryMode.Announce, channel: 'moltbot-dingtalk', to: 'user-1' },
     );
     expect(state.lastStatus).toBe(TaskStatus.Error);
     expect(state.lastError).toBe(rawError);

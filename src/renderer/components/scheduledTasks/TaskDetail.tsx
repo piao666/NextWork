@@ -202,6 +202,10 @@ const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
 
   const lastStatus = task.state.lastStatus;
   const nextRunRelative = formatNextRunRelative(task.state.nextRunAtMs);
+  // Delivery failures of jobs WITHOUT an explicit channel target are already
+  // downgraded (state.lastError null) in the main process; whatever lastError
+  // survives belongs to jobs that picked a channel/conversation or real
+  // failures — show the banner for those.
   const showErrorBanner = Boolean(task.state.lastError && lastStatus === TaskStatus.Error);
   const showConsecutiveWarning = task.state.consecutiveErrors >= 2;
   // Saved model no longer resolves against the current catalog: the next

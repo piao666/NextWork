@@ -71,6 +71,9 @@ const RunSessionModal: React.FC<RunSessionModalProps> = ({
   const [retryCount, setRetryCount] = useState(0);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cancelledRef = useRef(false);
+  // Error text here only exists for jobs that picked an explicit channel
+  // target (delivery failures of no-target jobs are downgraded to success in
+  // the main process) or real run failures — both are worth showing.
   const runFallbackContent = useMemo(
     () => runSummary?.trim() || formatScheduledTaskRunError(runError) || '',
     [runError, runSummary],

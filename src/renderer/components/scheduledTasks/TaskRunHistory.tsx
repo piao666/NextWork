@@ -218,6 +218,11 @@ const TaskRunHistory: React.FC<TaskRunHistoryProps> = ({ task, runs }) => {
       ) : (
         <div className="divide-y divide-border/50">
           {displayedRuns.map(run => {
+            // Delivery failures are already downgraded to success in the main
+            // process for jobs without an explicit channel target (no channel
+            // connected → no error shown, per product decision). Whatever
+            // error text survives here belongs to jobs that DID pick a
+            // channel/conversation (or real run failures) — show it.
             const canView = Boolean(run.sessionId || run.sessionKey || run.summary || run.error);
             return (
               <button
