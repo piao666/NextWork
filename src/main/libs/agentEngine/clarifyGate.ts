@@ -149,6 +149,18 @@ export function buildCityFollowUpPrompt(originalWeatherPrompt: string, cityReply
 }
 
 /**
+ * How many trailing transcript messages the history scanners may read. The
+ * store's getSession() pages at COWORK_MESSAGE_PAGE_SIZE (30), which silently
+ * truncated the scan window on a real session (2026-09-14 night live case:
+ * 40-message transcript, the successful "clarify→北京" exchange at message
+ * ~15 sat OUTSIDE the 30-message window, the memory derivation saw only the
+ * truncated tail and the gate re-asked the city). Callers must pass an
+ * explicit, generous limit — the scans are cheap string comparisons over
+ * O(n) messages; blocking the user's task is the expensive failure.
+ */
+export const CITY_MEMORY_SCAN_LIMIT = 500;
+
+/**
  * Composed engine prompt for a city-less weather ask in a session whose city
  * was already resolved earlier: the engine receives the city explicitly, so
  * it neither re-asks the user nor picks a default city on its own.

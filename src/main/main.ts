@@ -286,6 +286,7 @@ import {
 import { recordGatewayConnectionEvent } from './libs/agentEngine/gatewayConnectionDiagnostics';
 import {
   CITY_CLARIFY_REPLY,
+  CITY_MEMORY_SCAN_LIMIT,
   buildCityFollowUpPrompt,
   buildCityResolvedPrompt,
   cityTokenFromShortWeatherPrompt,
@@ -10525,6 +10526,9 @@ const engineWaitStartedAtMs = Date.now();
         // re-asking (see lastResolvedCityBySession).
         const startStatedCity = cityTokenFromShortWeatherPrompt(gateWeatherPrompt);
         if (startStatedCity) {
+          console.log(
+            `[CoworkClarifyGate] start turn feeds session city memory: session=${session.id} city=${startStatedCity}.`,
+          );
           lastResolvedCityBySession.set(session.id, startStatedCity);
         }
         if (gatePayloadIsTextual && isWeatherQueryWithoutCity(gateWeatherPrompt)) {
@@ -10828,6 +10832,18 @@ if (sessionAgentId !== 'main') {
           && !selectedTextSnippets?.length
           && !browserAnnotations?.length
           && !workflowKind;
+        console.log(
+          '[CoworkClarifyGate] continue turn inputs:',
+          `session=${options.sessionId}`,
+          `prompt="${options.prompt.slice(0, 60)}"`,
+          `textual=${continuePayloadIsTextual}`,
+          `images=${options.imageAttachments?.length ?? 0}`,
+          `mediaRefs=${options.mediaReferences?.length ?? 0}`,
+          `snippets=${selectedTextSnippets?.length ?? 0}`,
+          `browserAnn=${browserAnnotations?.length ?? 0}`,
+          `workflow=${workflowKind ?? 'none'}`,
+          `statedCity=${cityTokenFromShortWeatherPrompt(options.prompt) ?? 'none'}`,
+        );
         // mediaSelection is NOT a bypass condition here either (same 2026-09-14
         // night root cause as the start gate): the skin media panel being open
         // made this false, which short-circuited BOTH the compose branch AND
@@ -10888,10 +10904,22 @@ if (sessionAgentId !== 'main') {
         // city?", the user restarted, then answered) is recovered from
         // history so the bare city answer composes instead of reaching the
         // engine raw.
+        const gateHistorySession = coworkStoreInstance.getSession(options.sessionId, CITY_MEMORY_SCAN_LIMIT);
+        const gateHistoryMessages = gateHistorySession?.messages;
         const pendingWeatherPrompt = pendingCityClarifications.get(options.sessionId)
           ?? resolveOpenClarificationOriginalAsk(
-            coworkStoreInstance.getSession(options.sessionId)?.messages,
+            // Explicit scan limit: getSession() defaults to a 30-message page,
+            // which truncated the window on a real 40-message transcript and
+            // blinded the recovery (2026-09-14 night live case).
+            gateHistoryMessages,
           );
+        console.log(
+          '[CoworkClarifyGate] pending lookup:',
+          `session=${options.sessionId}`,
+          `inMemory=${pendingCityClarifications.has(options.sessionId) ? 'hit' : 'miss'}`,
+          `transcript=${gateHistoryMessages?.length ?? 0}/${gateHistorySession?.totalMessages ?? 0} messages`,
+          `openRecovered=${pendingWeatherPrompt !== undefined && !pendingCityClarifications.has(options.sessionId) ? `"${pendingWeatherPrompt.slice(0, 40)}"` : 'none'}`,
+        );
         if (continuePayloadIsTextual && pendingWeatherPrompt !== undefined && isCityClarificationAnswer(options.prompt)) {
           pendingCityClarifications.delete(options.sessionId);
           // Remember the resolved city for the session: a later city-less
@@ -10907,7 +10935,7 @@ if (sessionAgentId !== 'main') {
           const composedPrompt = buildCityFollowUpPrompt(pendingWeatherPrompt, options.prompt);
           return dispatchComposedWeatherTurn(
             composedPrompt,
-            `[CoworkClarifyGate] composing city follow-up for session ${options.sessionId}; engine prompt length ${composedPrompt.length}.`,
+            `[CoworkClarifyGate] composing city follow-up for session ${options.sessionId}; original="${pendingWeatherPrompt.slice(0, 40)}" city=${resolvedCity ?? 'n/a'}; engine prompt length ${composedPrompt.length}.`,
           );
         }
         // Same memory feed as the start gate: a short weather prompt naming
@@ -10917,6 +10945,9 @@ if (sessionAgentId !== 'main') {
         // untouched; only the memory gains.
         const continueStatedCity = cityTokenFromShortWeatherPrompt(options.prompt);
         if (continueStatedCity) {
+          console.log(
+            `[CoworkClarifyGate] continue turn feeds session city memory: session=${options.sessionId} city=${continueStatedCity}.`,
+          );
           lastResolvedCityBySession.set(options.sessionId, continueStatedCity);
         }
         if (continuePayloadIsTextual && isWeatherQueryWithoutCity(options.prompt)) {
@@ -10927,8 +10958,18 @@ if (sessionAgentId !== 'main') {
           // though the answer sits right there in the history above.
           const rememberedCity = lastResolvedCityBySession.get(options.sessionId)
             ?? resolveCityFromHistory(
-              coworkStoreInstance.getSession(options.sessionId)?.messages,
+              // Same explicit scan limit as the pending recovery above — the
+              // 30-message default page cut off the successful exchange and
+              // the gate re-asked a city the user had already given.
+              gateHistoryMessages,
             );
+          console.log(
+            '[CoworkClarifyGate] memory lookup:',
+            `session=${options.sessionId}`,
+            `inMemory=${lastResolvedCityBySession.has(options.sessionId) ? lastResolvedCityBySession.get(options.sessionId) : 'miss'}`,
+            `transcript=${gateHistoryMessages?.length ?? 0}/${gateHistorySession?.totalMessages ?? 0} messages`,
+            `derived=${rememberedCity ?? 'none'}`,
+          );
           if (rememberedCity) {
             lastResolvedCityBySession.set(options.sessionId, rememberedCity);
             // City already resolved in this session — compose the weather turn
