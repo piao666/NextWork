@@ -459,6 +459,91 @@ describe('CronJobService delivery cache', () => {
   });
 });
 
+describe('CronJobService none-mode delivery residue self-heal', () => {
+  const residualJob = makeGatewayJob({
+    id: 'none-job',
+    delivery: {
+      mode: DeliveryMode.None,
+      channel: 'moltbot-dingtalk',
+      to: 'user-123',
+      accountId: 'acct-1',
+    },
+  });
+
+  test('clears gateway residue on none-mode jobs when listing', async () => {
+    const request = vi.fn(async <T>(method: string) => {
+      if (method === 'cron.list') return { jobs: [residualJob] } as T;
+      if (method === 'cron.update') return residualJob as T;
+      return {} as T;
+    });
+    const service = new CronJobService({
+      getGatewayClient: () => ({ request }),
+      ensureGatewayReady: async () => {},
+    });
+
+    const jobs = await service.listJobs();
+
+    expect(jobs[0].delivery).toEqual({ mode: DeliveryMode.None });
+    expect(request).toHaveBeenCalledWith('cron.update', {
+      id: 'none-job',
+      patch: {
+        delivery: {
+          mode: DeliveryMode.None,
+          channel: null,
+          to: null,
+          threadId: null,
+          accountId: null,
+        },
+      },
+    });
+  });
+
+  test('does not send the repair patch again once the residue is gone', async () => {
+    const cleanJob = makeGatewayJob({ id: 'none-job', delivery: { mode: DeliveryMode.None } });
+    const request = vi.fn(async <T>(method: string) => {
+      if (method === 'cron.list') return { jobs: [cleanJob] } as T;
+      return {} as T;
+    });
+    const service = new CronJobService({
+      getGatewayClient: () => ({ request }),
+      ensureGatewayReady: async () => {},
+    });
+
+    await service.listJobs();
+
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request).toHaveBeenCalledWith('cron.list', {
+      includeDisabled: true,
+      limit: 200,
+    });
+  });
+
+  test('patches explicit null routing fields when editing a task to none', async () => {
+    const updated = makeGatewayJob({ id: 'wx-job', delivery: { mode: DeliveryMode.None } });
+    const request = vi.fn(async <T>(method: string) => (method === 'cron.update' ? updated : ({} as T)));
+    const service = new CronJobService({
+      getGatewayClient: () => ({ request }),
+      ensureGatewayReady: async () => {},
+    });
+
+    await service.updateJob('wx-job', { delivery: { mode: DeliveryMode.None } });
+
+    const updateCall = request.mock.calls.find(([method]) => method === 'cron.update');
+    expect(updateCall?.[1]).toEqual({
+      id: 'wx-job',
+      patch: {
+        delivery: {
+          mode: DeliveryMode.None,
+          channel: null,
+          to: null,
+          threadId: null,
+          accountId: null,
+        },
+      },
+    });
+  });
+});
+
 describe('mapGatewayRun', () => {
   const baseEntry = {
     ts: 1700000000000,

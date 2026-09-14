@@ -85,9 +85,10 @@ type GatewayPayload =
 
 interface GatewayDelivery {
   mode: DeliveryModeType;
-  channel?: string;
-  to?: string;
-  accountId?: string;
+  channel?: string | null;
+  to?: string | null;
+  threadId?: string | number | null;
+  accountId?: string | null;
   bestEffort?: boolean;
 }
 
@@ -416,11 +417,21 @@ function toGatewayDelivery(delivery?: ScheduledTaskDelivery): GatewayDelivery | 
     return undefined;
   }
   if (delivery.mode === DeliveryMode.None) {
-    // mode='none' means no notification; send a clean { mode: 'none' } patch.
-    // The gateway patch-merges delivery and cannot clear a previously-set
-    // channel/to, but mapGatewayJob strips any residual target on the way back
-    // so the UI never surfaces a notification target for none-mode tasks.
-    const result: GatewayDelivery = { mode: DeliveryMode.None };
+    // mode='none' means no notification; explicitly null out the routing
+    // fields. The gateway patch-merges delivery field-by-field, and a missing
+    // field means "keep the old value" — a bare { mode: 'none' } patch leaves
+    // a previously-set channel/to in place. The engine then treats the job as
+    // "none mode with an explicit delivery target" and still attempts (and
+    // fails) delivery on every run (openclaw run.ts skips delivery only when
+    // mode=none has NO explicit target). null is the gateway's documented
+    // "clear this field" sentinel.
+    const result: GatewayDelivery = {
+      mode: DeliveryMode.None,
+      channel: null,
+      to: null,
+      threadId: null,
+      accountId: null,
+    };
     console.log(
       '[CronJobService][toGatewayDelivery] mode=none, cleared channel/to:',
       JSON.stringify(result),
@@ -730,7 +741,56 @@ export class CronJobService {
     });
     const jobs = Array.isArray(result.jobs) ? result.jobs : [];
     await this.repairGatewayJobs(jobs, client);
+    await this.repairNoneModeDeliveryResidue(jobs, client);
     return jobs;
+  }
+
+  /**
+   * Self-heal legacy jobs saved as mode='none' while their gateway delivery
+   * still carries a channel/to residue (jobs edited before the null-clearing
+   * patch existed — the gateway keeps unmentioned fields on merge). The engine
+   * treats such a job as "none mode WITH an explicit target" and attempts
+   * delivery on every run, so a disconnected channel turns the task into a
+   * permanent "Channel is required" failure even though the UI shows "no
+   * notification". Idempotent: once cleared, the residue is gone and the
+   * patch is no longer sent.
+   */
+  private async repairNoneModeDeliveryResidue(
+    jobs: GatewayJob[],
+    client: GatewayClientLike,
+  ): Promise<void> {
+    for (const job of jobs) {
+      const delivery = job.delivery;
+      if (delivery?.mode !== DeliveryMode.None) continue;
+      const hasResidue =
+        Boolean(delivery.channel) ||
+        Boolean(delivery.to) ||
+        delivery.threadId != null ||
+        Boolean(delivery.accountId);
+      if (!hasResidue) continue;
+      const deliveryPatch: GatewayDelivery = {
+        mode: DeliveryMode.None,
+        channel: null,
+        to: null,
+        threadId: null,
+        accountId: null,
+      };
+      const patch = { delivery: deliveryPatch };
+      try {
+        await client.request('cron.update', { id: job.id, patch });
+        job.delivery = { mode: DeliveryMode.None };
+        console.log(
+          '[CronJobService] cleared legacy delivery residue on none-mode job:',
+          job.id,
+        );
+      } catch (error) {
+        console.warn(
+          '[CronJobService] failed to clear delivery residue on none-mode job:',
+          job.id,
+          error,
+        );
+      }
+    }
   }
 
   private async repairGatewayJobs(
