@@ -18,6 +18,14 @@
  * Skills/kits do NOT exempt a turn: a weather ask riding the weather skill
  * burned 50+ tool calls before defaulting to Shanghai (2026-09-14 night),
  * so skills were dropped from the bypass conditions on both gates.
+ *
+ * Misfire direction (2026-09-14 night, packaged build): "根据这个天气做个
+ * ppt" — a follow-up task referencing the forecast the engine just produced —
+ * was intercepted as a city-less weather ask. A false intercept blocks the
+ * user's real task outright; a false pass only degrades to the model-layer
+ * discipline. The gate therefore errs toward passing through: follow-up task
+ * shapes (see WEATHER_TASK_REFERENCE_PATTERN) and non-asking noun phrases
+ * never intercept.
  */
 
 import { CITY_TOKENS, containsCityToken, findCityToken } from '../../../shared/cowork/cityTokens';
@@ -25,6 +33,39 @@ import { CITY_TOKENS, containsCityToken, findCityToken } from '../../../shared/c
 export { CITY_TOKENS, containsCityToken, findCityToken };
 
 const WEATHER_QUERY_PATTERN = /天气|气温|降雨|下雨|下雪|weather|forecast/i;
+
+/**
+ * Sentences that USE the word 天气 but are not weather QUERIES — they are
+ * follow-up tasks built on weather data (usually the result from an earlier
+ * turn in the same session). Live misfire (2026-09-14 night, packaged build):
+ * "根据这个天气做个ppt" matched the old pattern (contains 天气, no city,
+ * short) and got the "which city?" reply — the user was obviously referring
+ * to the Beijing forecast the engine just produced. The gate MUST NOT
+ * misfire like this: a false intercept blocks the user's real task outright,
+ * while a false pass merely falls back to the model-layer discipline (skill
+ * rules + retry caps + the 60-call tool limit). So anything deliverable-ish
+ * or reference-shaped passes through to the engine.
+ */
+const WEATHER_TASK_REFERENCE_PATTERN = new RegExp(
+  [
+    // deliverable nouns: the user is producing an artifact out of weather data
+    'ppt|pptx|docx|word|excel|pdf|表格|报表|报告|周报|日报|月报|总结|摘要',
+    '幻灯片|演示|图表|chart|海报|文案|推文|邮件|壁纸|对比表',
+    // task verbs that turn data into something else
+    '做个|做一|做成|转成|生成|导出|整理|翻译|画|绘制|写|编写|记下|记录|备忘',
+    '分析|对比|提醒|安排|计划|行程|建议|推荐|存|保存|发',
+  ].join('|'),
+  'i',
+);
+
+/**
+ * A weather QUERY has an asking shape — question particles or lookup verbs.
+ * "今日啥天气" (啥), "明天天气如何" (如何), "查下天气" (查). A bare noun
+ * phrase like "今日天气" with no asking signal passes through; the model
+ * layer's discipline (ask-first rules in the weather skill prompt) covers
+ * that residue.
+ */
+const WEATHER_QUERY_SIGNAL_PATTERN = /啥|什么|怎么|怎样|怎么样|如何|呢|吧|吗|查|看看|看下|报|预报|告诉|播|了解|知道|几度|多少度|下雨|下雪|what|how|will|does|tell|check|today|tomorrow|forecast/i;
 
 /**
  * Pending city clarifications, keyed by session id → the original city-less
@@ -43,12 +84,19 @@ export const CITY_CLARIFY_REPLY = '你想查哪个城市的天气？告诉我城
  * True when the prompt is a weather-style ask but names no city. Skills and
  * kits do not exempt a turn (see header); callers gate only genuinely rich
  * payloads (attachments, media, workflow) separately.
+ *
+ * Three-stage filter, tuned to NEVER misfire on follow-up tasks built on
+ * weather data (see WEATHER_TASK_REFERENCE_PATTERN): a false intercept
+ * blocks the user's task outright, a false pass only falls back to the
+ * model-layer discipline.
  */
 export function isWeatherQueryWithoutCity(prompt: string): boolean {
   const text = prompt.trim();
   if (!text || text.length > 200) return false;
   if (!WEATHER_QUERY_PATTERN.test(text)) return false;
-  return !containsCityToken(text);
+  if (containsCityToken(text)) return false;
+  if (WEATHER_TASK_REFERENCE_PATTERN.test(text)) return false;
+  return WEATHER_QUERY_SIGNAL_PATTERN.test(text);
 }
 
 /**

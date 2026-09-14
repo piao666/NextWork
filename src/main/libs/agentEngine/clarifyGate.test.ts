@@ -1,0 +1,112 @@
+import { describe, expect, it } from 'vitest';
+
+import {
+  buildCityFollowUpPrompt,
+  containsCityToken,
+  findCityToken,
+  isCityClarificationAnswer,
+  isWeatherQueryWithoutCity,
+} from './clarifyGate';
+
+describe('isWeatherQueryWithoutCity', () => {
+  describe("intercepts city-less weather asks (the gate's purpose)", () => {
+    const intercepted = [
+      '今日啥天气',
+      '明天啥天气',
+      '明天天气如何',
+      '今天天气怎么样',
+      '查下天气',
+      '帮我看看天气',
+      '今天会下雨吗',
+      'weather today',
+      'weather forecast',
+      '明日气温呢',
+    ];
+    for (const prompt of intercepted) {
+      it(`intercepts ${JSON.stringify(prompt)}`, () => {
+        expect(isWeatherQueryWithoutCity(prompt)).toBe(true);
+      });
+    }
+  });
+
+  describe('passes follow-up tasks built on weather data (misfire direction, 2026-09-14 night)', () => {
+    const passed = [
+      // Live misfire: the packaged build intercepted this and replied
+      // "which city?" right after the engine had produced a Beijing forecast.
+      '根据这个天气做个ppt',
+      '把这个天气做成表格',
+      '根据上面的天气生成周报',
+      '把天气数据整理成excel',
+      '帮我画个天气趋势图',
+      '对刚才的天气做个总结',
+      '把这份天气预报翻译成英文',
+      '天气数据保存到文件',
+      '根据天气给我穿搭建议',
+      '根据天气安排明天的行程',
+    ];
+    for (const prompt of passed) {
+      it(`passes ${JSON.stringify(prompt)}`, () => {
+        expect(isWeatherQueryWithoutCity(prompt)).toBe(false);
+      });
+    }
+  });
+
+  describe('passes everything that is not a city-less ask', () => {
+    const passed = [
+      // City already named → engine handles it.
+      '北京天气',
+      '查上海的天气',
+      '上海明天天气如何',
+      '北京 明天天气怎么样',
+      // Not weather at all.
+      '你好',
+      '帮我写段代码',
+      '明天冷吗',
+      // Long composed promote prompts (direct replay) — guarded by length.
+      '明'.repeat(201),
+      // Bare noun phrase without an asking signal — model-layer discipline
+      // covers the residue; the gate must not block a possible task.
+      '今日天气',
+    ];
+    for (const prompt of passed) {
+      it(`passes ${JSON.stringify(prompt.slice(0, 24))}`, () => {
+        expect(isWeatherQueryWithoutCity(prompt)).toBe(false);
+      });
+    }
+  });
+});
+
+describe('city token helpers', () => {
+  it('detects cities anywhere in the text', () => {
+    expect(containsCityToken('我要去深圳出差')).toBe(true);
+    expect(containsCityToken('随便哪里')).toBe(false);
+  });
+
+  it('finds the first named city', () => {
+    expect(findCityToken('从北京到上海')).toBe('北京');
+    expect(findCityToken('没有城市')).toBeNull();
+  });
+});
+
+describe('isCityClarificationAnswer', () => {
+  it('accepts a short bare city reply', () => {
+    expect(isCityClarificationAnswer('北京')).toBe(true);
+    expect(isCityClarificationAnswer('查上海')).toBe(true);
+  });
+
+  it('rejects replies that re-ask weather or carry no city', () => {
+    expect(isCityClarificationAnswer('北京天气怎么样')).toBe(false);
+    expect(isCityClarificationAnswer('随便')).toBe(false);
+    // Names a city within the short-reply budget — a valid (if chatty) city
+    // answer; composition hands "北京和周边" to the engine to resolve.
+    expect(isCityClarificationAnswer('我想查一下北京和周边几个城市今天的详细情况')).toBe(true);
+  });
+});
+
+describe('buildCityFollowUpPrompt', () => {
+  it('composes the original ask with the city answer', () => {
+    const composed = buildCityFollowUpPrompt('今日啥天气', '北京');
+    expect(composed).toContain('今日啥天气');
+    expect(composed).toContain('北京');
+  });
+});
