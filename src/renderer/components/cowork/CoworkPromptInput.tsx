@@ -2624,6 +2624,17 @@ const effectiveModelIsAvailable = useMemo(() => (
       preparedBrowserAnnotations.push({ ...batch, annotations: preparedAnnotations });
     }
 
+    // 乐观清空（2026-09-14 夜）：清空输入框不能等 IPC 往返——冷启动窗口里
+    // 主进程 continue/start handler 会被引擎 boot 与模型 preflight 阻塞数秒
+    // （实测 6.7s，main log "continue server model gate … Elapsed 6698ms"），
+    // 期间会话状态已置 running、转圈已出现，输入框的字却挂着不动，看起来
+    // 像没发出去。按下发送即清空；submit 被拒时把文本放回输入框，用户改完
+    // 可直接重发。附件/选中文本/批注不乐观清空：失败时留在原处、成功后才
+    // 摘——拒绝场景用户上下文完整，重发体验反而更好。
+    const optimisticPromptText = promptPayload.finalPrompt;
+    setValue('');
+    dispatch(setDraftPrompt({ sessionId: draftKey, draft: '' }));
+
     const result = await onSubmit(
       promptPayload.finalPrompt,
       skillPrompt,
@@ -2640,6 +2651,8 @@ const effectiveModelIsAvailable = useMemo(() => (
         ...getPromptTextAnalyticsParams(trimmedValue),
         ...getPromptCapabilityAnalyticsParams(),
       });
+      setValue(optimisticPromptText);
+      dispatch(setDraftPrompt({ sessionId: draftKey, draft: optimisticPromptText }));
       return;
     }
     if (goalInputActive && sessionId) {
