@@ -4015,26 +4015,55 @@ export class OpenClawConfigSync {
   }
 
   /**
-   * Append the managed weather-tool policy to the DEPLOYED weather skill
-   * file (userData/SKILLs/weather/SKILL.md).
+   * Append the managed weather-tool policy to the deployed weather skill
+   * files. TWO copies get annotated (2026-09-14 night, live evidence):
+   *
+   * 1. userData/SKILLs/weather/SKILL.md — the `skills.load.extraDirs` copy.
+   * 2. vendor/openclaw-runtime/current/skills/weather/SKILL.md — the runtime's
+   *    BUILT-IN skills directory. A live engine turn's thinking explicitly
+   *    read the vendor copy ("有一个 weather skill 可用，位于
+   *    vendor\openclaw-runtime\win-x64\skills\weather\SKILL.md"), so annotating
+   *    only the extraDirs copy leaves the model reading an un-annotated file.
    *
    * Product decision (2026-09-14): tool-shaped constraints live in the TOOL
-   * prompt, not the system prompt. The repo's SKILLs/ tree is a store
-   * downstream copy — edits there get pushed back — so the injection targets
-   * the deployed copy under userData, under a managed marker, structurally
-   * identical to the AGENTS.md managed section. A store reinstall overwrites
-   * the file and drops the section; the next sync re-appends it (idempotent).
+   * prompt, not the system prompt. Both targets are DEPLOYED copies under a
+   * managed marker — the repo's SKILLs/ store-downstream tree is never
+   * touched. A store reinstall or runtime rebuild overwrites the file and
+   * drops the section; the next sync re-appends it (idempotent).
    */
   private syncWeatherSkillManagedSection(): string | undefined {
+    const targets: string[] = [
+      path.join(app.getPath('userData'), 'SKILLs', 'weather', 'SKILL.md'),
+    ];
+    const runtimeRoots =
+      app.isPackaged === true
+        ? [path.join(process.resourcesPath, 'cfmind')]
+        : [
+            path.join(app.getAppPath(), 'vendor', 'openclaw-runtime', 'current'),
+            path.join(process.cwd(), 'vendor', 'openclaw-runtime', 'current'),
+          ];
+    for (const runtimeRoot of runtimeRoots) {
+      targets.push(path.join(runtimeRoot, 'skills', 'weather', 'SKILL.md'));
+    }
+
+    const warnings: string[] = [];
+    for (const skillMdPath of targets) {
+      const warning = this.annotateWeatherSkillFile(skillMdPath);
+      if (warning) warnings.push(warning);
+    }
+    return warnings.length > 0 ? warnings.join('; ') : undefined;
+  }
+
+  private annotateWeatherSkillFile(skillMdPath: string): string | undefined {
     const MARKER = '<!-- LobsterAI managed skill section: do not edit below this line -->';
     try {
-      const skillMdPath = path.join(app.getPath('userData'), 'SKILLs', 'weather', 'SKILL.md');
       let existingContent: string;
       try {
         existingContent = fs.readFileSync(skillMdPath, 'utf8');
       } catch {
-        // Weather skill not installed — nothing to annotate. The clarify gate
-        // in main.ts still covers city-less asks regardless.
+        // Weather skill not installed at this location — nothing to annotate.
+        // The clarify gate in main.ts + the adapter-level gate still cover
+        // city-less asks regardless.
         return;
       }
       const markerIdx = existingContent.indexOf(MARKER);
@@ -4046,7 +4075,7 @@ export class OpenClawConfigSync {
       console.log('[OpenClawConfigSync] weather skill managed section updated:', skillMdPath);
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
-      console.warn('[OpenClawConfigSync] Failed to sync weather skill managed section:', msg);
+      console.warn('[OpenClawConfigSync] Failed to sync weather skill managed section:', skillMdPath, msg);
       return msg;
     }
   }

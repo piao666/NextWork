@@ -107,6 +107,8 @@ export type CoworkMediaSelection = {
 
 export type CoworkStartOptions = {
   skipInitialUserMessage?: boolean;
+  /** Opt in to the adapter-level city-clarification gate (app cowork turns only). */
+  clarifyGate?: boolean;
   skillIds?: string[];
   messageSkillIds?: string[];
   kitIds?: string[];
@@ -129,6 +131,8 @@ export type CoworkContinueOptions = {
   skipInitialUserMessage?: boolean;
   /** Marks the turn as the hidden prewarm ping (guards the prewarm abort timer). */
   isPrewarmTurn?: boolean;
+  /** Opt in to the adapter-level city-clarification gate (app cowork turns only). */
+  clarifyGate?: boolean;
   systemPrompt?: string;
   skillIds?: string[];
   messageSkillIds?: string[];

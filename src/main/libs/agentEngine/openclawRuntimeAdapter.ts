@@ -42,8 +42,14 @@ import {
 } from '../../../shared/cowork/btw';
 import {
   CoworkIpcChannel,
+  DIRECT_REPLAY_PROMPT_MARKER,
   type CoworkSessionsChangedPayload,
 } from '../../../shared/cowork/constants';
+import {
+  CITY_CLARIFY_REPLY,
+  isWeatherQueryWithoutCity,
+  pendingCityClarifications,
+} from './clarifyGate';
 import {
   buildCoworkErrorDetail,
   type CoworkErrorDetail,
@@ -4670,6 +4676,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   async startSession(sessionId: string, prompt: string, options: CoworkStartOptions = {}): Promise<void> {
     await this.runTurn(sessionId, stripNullChars(prompt), {
       skipInitialUserMessage: options.skipInitialUserMessage,
+      clarifyGate: options.clarifyGate,
       skillIds: options.skillIds,
       messageSkillIds: options.messageSkillIds,
       kitIds: options.kitIds,
@@ -4691,6 +4698,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     await this.runTurn(sessionId, stripNullChars(prompt), {
       skipInitialUserMessage: options.skipInitialUserMessage ?? false,
       isPrewarmTurn: options.isPrewarmTurn,
+      clarifyGate: options.clarifyGate,
       systemPrompt: options.systemPrompt,
       skillIds: options.skillIds,
       messageSkillIds: options.messageSkillIds,
@@ -5498,6 +5506,8 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       skipInitialUserMessage?: boolean;
       /** Marks the turn as the hidden prewarm ping (guards the abort timer). */
       isPrewarmTurn?: boolean;
+      /** Opt in to the adapter-level city-clarification gate (app cowork turns only). */
+      clarifyGate?: boolean;
       systemPrompt?: string;
       skillIds?: string[];
       messageSkillIds?: string[];
@@ -5549,6 +5559,44 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       ?? this.confirmationModeBySession.get(sessionId)
       ?? 'modal';
     this.confirmationModeBySession.set(sessionId, confirmationMode);
+
+    // City-clarification gate — LAST LINE OF DEFENSE (2026-09-14 night).
+    //
+    // The IPC handlers in main.ts already gate city-less weather asks, but a
+    // 20:39 live session proved a "明天啥天气" start turn can still reach this
+    // adapter (root cause of the IPC-level miss still being diagnosed — see
+    // the gate-condition diagnostic log there). Whatever slips through must
+    // not reach the engine: two models burned 17-50 tool calls defaulting to
+    // Shanghai on exactly this shape today. Gated only when the caller opts
+    // in (options.clarifyGate): IM/native-channel turns have no clarify-reply
+    // → city-answer composition loop, so they keep the engine path.
+    if (options.clarifyGate) {
+      const gateText = prompt.includes(DIRECT_REPLAY_PROMPT_MARKER)
+        ? prompt.slice(0, prompt.indexOf(DIRECT_REPLAY_PROMPT_MARKER)).trim()
+        : prompt;
+      if (isWeatherQueryWithoutCity(gateText)) {
+        console.warn(
+          '[OpenClawRuntime] clarify gate (adapter level) intercepted a city-less weather ask '
+          + `for session ${sessionId}; the IPC-level gate missed it. Replying locally.`,
+        );
+        pendingCityClarifications.set(sessionId, gateText);
+        if (!options.skipInitialUserMessage) {
+          const gatedUserMessage = this.store.addMessage(sessionId, {
+            type: 'user',
+            content: prompt,
+          });
+          this.emit('message', sessionId, gatedUserMessage);
+        }
+        const clarifyMessage = this.store.addMessage(sessionId, {
+          type: 'assistant',
+          content: CITY_CLARIFY_REPLY,
+        });
+        this.store.updateSession(sessionId, { status: 'completed' });
+        this.emit('message', sessionId, clarifyMessage);
+        this.emit('sessionStatus', sessionId, 'completed');
+        return;
+      }
+    }
 
     if (!options.skipInitialUserMessage) {
       const messageSkillIds = options.messageSkillIds ?? options.skillIds;

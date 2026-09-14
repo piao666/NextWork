@@ -20,16 +20,21 @@
  * so skills were dropped from the bypass conditions on both gates.
  */
 
+import { CITY_TOKENS, containsCityToken, findCityToken } from '../../../shared/cowork/cityTokens';
+
+export { CITY_TOKENS, containsCityToken, findCityToken };
+
 const WEATHER_QUERY_PATTERN = /天气|气温|降雨|下雨|下雪|weather|forecast/i;
 
-const CITY_TOKENS = [
-  '北京', '上海', '天津', '重庆', '广州', '深圳', '杭州', '南京', '成都', '武汉',
-  '西安', '郑州', '长沙', '青岛', '大连', '厦门', '苏州', '无锡', '宁波', '合肥',
-  '福州', '昆明', '贵阳', '兰州', '西宁', '南宁', '海口', '石家庄', '太原', '沈阳',
-  '长春', '哈尔滨', '济南', '南昌', '乌鲁木齐', '拉萨', '呼和浩特', '银川', '香港',
-  '澳门', '台北', '佛山', '东莞', '珠海', '温州', '绍兴', '嘉兴', '泉州', '洛阳',
-  '徐州', '烟台', '威海', '南通', '常州', '扬州', '保定', '邯郸', '大同', '珠海',
-] as const;
+/**
+ * Pending city clarifications, keyed by session id → the original city-less
+ * weather prompt. Lives here (not in main.ts) so BOTH the IPC handlers and
+ * the runtime adapter can read/write it: the adapter-level gate is the last
+ * line of defense and must record state the same way the IPC-level gate does,
+ * or the follow-up city answer would arrive with no pending entry to compose
+ * against and the engine would get a bare "北京" with no context.
+ */
+export const pendingCityClarifications = new Map<string, string>();
 
 /** Fixed clarifying reply — deterministic, never phrased by a model. */
 export const CITY_CLARIFY_REPLY = '你想查哪个城市的天气？告诉我城市名，马上帮你查。';
@@ -44,15 +49,6 @@ export function isWeatherQueryWithoutCity(prompt: string): boolean {
   if (!text || text.length > 200) return false;
   if (!WEATHER_QUERY_PATTERN.test(text)) return false;
   return !containsCityToken(text);
-}
-
-export function containsCityToken(text: string): boolean {
-  return CITY_TOKENS.some(city => text.includes(city));
-}
-
-/** The first city named in the text, or null — used to personalize the ack. */
-export function findCityToken(text: string): string | null {
-  return CITY_TOKENS.find(city => text.includes(city)) ?? null;
 }
 
 /**

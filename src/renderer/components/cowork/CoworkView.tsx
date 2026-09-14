@@ -1,5 +1,6 @@
 import { ArrowPathIcon, ExclamationTriangleIcon } from '@heroicons/react/24/outline';
 import type { CoworkBrowserAnnotationMessageBatch } from '@shared/cowork/browserAnnotations';
+import { findCityToken } from '@shared/cowork/cityTokens';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 
@@ -621,10 +622,17 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       // v1: the ack fired but nothing followed, and the direct model — no
       // tools — told the user to check a phone weather app instead).
       if (result.engineHandoff) {
+        // Carry the city into the handoff prompt: a city-less "（继续）查询天气"
+        // would trip the city-clarification gates (IPC and adapter level) and
+        // turn the promised "马上帮你查" into another clarifying question.
+        const handoffCity = findCityToken(opts.prompt);
+        const handoffPrompt = handoffCity
+          ? `（继续）查询${handoffCity}的天气`
+          : '（继续）查询天气';
         const pollHandoff = () => {
           const phase = coworkService.getOpenClawEngineStatusSnapshot()?.phase ?? 'unknown';
           if (phase === 'running' || phase === 'ready') {
-            void handleContinueSession('（继续）查询天气', undefined, undefined, undefined, undefined, undefined, CoworkCollaborationMode.Default);
+            void handleContinueSession(handoffPrompt, undefined, undefined, undefined, undefined, undefined, CoworkCollaborationMode.Default);
             return;
           }
           if (phase === 'error') return;

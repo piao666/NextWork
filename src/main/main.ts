@@ -290,6 +290,7 @@ import {
   findCityToken,
   isCityClarificationAnswer,
   isWeatherQueryWithoutCity,
+  pendingCityClarifications,
 } from './libs/agentEngine/clarifyGate';
 import {
   appQuitConfirmationGate,
@@ -4676,15 +4677,9 @@ const activeStreamControllers = new Map<string, AbortController>();
 
 // Media generation selection per session (for turn-level tool gating)
 const mediaSelectionBySession = new Map<string, MediaSelectionState>();
-/**
- * Sessions whose last turn was intercepted by the city-clarification hard
- * gate (weather ask with no city): sessionId -> original weather prompt.
- * The next short city-bearing reply gets composed into the full engine
- * query; any other reply clears the pending state.
- */
-const pendingCityClarifications = new Map<string, string>();
-
 // Media attachment references per session (for @ mentions, FR-9)
+// (pendingCityClarifications now lives in clarifyGate.ts, shared with the
+// adapter-level last-line-of-defense gate.)
 const mediaReferencesBySession = new Map<string, MediaAttachmentRefMain[]>();
 const persistedGeneratedImageAssetsByUrl = new Map<string, PersistedGeneratedImageAsset>();
 const persistedGeneratedVideoAssetsByUrl = new Map<string, PersistedGeneratedImageAsset>();
@@ -10494,6 +10489,22 @@ const engineWaitStartedAtMs = Date.now();
         const gateWeatherPrompt = prompt.includes(DIRECT_REPLAY_PROMPT_MARKER)
           ? prompt.slice(0, prompt.indexOf(DIRECT_REPLAY_PROMPT_MARKER)).trim()
           : prompt;
+        if (!isWeatherQueryWithoutCity(gateWeatherPrompt) || !gatePayloadIsTextual) {
+          // Diagnostic (2026-09-14 night): a live "明天啥天气" start turn beat
+          // this gate and reached the engine — every static check says it
+          // cannot, so log the six inputs verbatim for the next occurrence.
+          console.log('[CoworkClarifyGate] start passthrough:', serializeForLog({
+            sessionId: session.id,
+            promptHead: gateWeatherPrompt.slice(0, 60),
+            weatherHit: isWeatherQueryWithoutCity(gateWeatherPrompt),
+            imageAttachments: options.imageAttachments?.length ?? 0,
+            mediaReferences: options.mediaReferences?.length ?? 0,
+            selectedTextSnippets: selectedTextSnippets?.length ?? 0,
+            browserAnnotations: browserAnnotations?.length ?? 0,
+            mediaSelectionMode: normalizedMediaSelection?.mode ?? 'none',
+            workflowKind: workflowKind ?? 'none',
+          }));
+        }
         if (gatePayloadIsTextual && isWeatherQueryWithoutCity(gateWeatherPrompt)) {
           console.log(
             `[CoworkClarifyGate] intercepted city-less weather ask for session ${session.id}; replying locally.`,
@@ -10531,6 +10542,7 @@ const engineWaitStartedAtMs = Date.now();
         runtime
           .startSession(session.id, prompt, {
             skipInitialUserMessage: true,
+            clarifyGate: true,
             systemPrompt,
             skillIds: runtimeSkillIds,
             messageSkillIds: options.activeSkillIds,
@@ -10814,6 +10826,7 @@ if (sessionAgentId !== 'main') {
             .continueSession(options.sessionId, composedPrompt, {
               systemPrompt: continuationSystemPrompt,
               skipInitialUserMessage: true,
+              clarifyGate: true,
             })
             .catch(error => {
               console.error('[Cowork] continue error:', error);
@@ -10879,6 +10892,7 @@ if (sessionAgentId !== 'main') {
         runtime
           .continueSession(options.sessionId, options.prompt, {
             systemPrompt: continuationSystemPrompt,
+            clarifyGate: true,
             skillIds: options.runtimeSkillIds ?? options.activeSkillIds,
             messageSkillIds: options.activeSkillIds,
             kitIds: options.kitIds,
