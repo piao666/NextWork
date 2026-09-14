@@ -800,16 +800,14 @@ export function isScheduledTaskModelUnavailable(
   const lastError = task.state.lastError;
   if (lastError && isScheduledTaskModelUnavailableError(lastError)) return true;
 
-  // Catalog verdict: the ref no longer resolves. That alone is not enough —
-  // the renderer catalog (login-delivered model list) and the engine allowlist
-  // (config-synced) are two sources that can disagree or lag. Require the
-  // engine's run status to corroborate (failed, or never ran); a successful
-  // last run is hard evidence the engine's allowlist accepted this model, and
-  // shouting "the next run will fail" over a green run is the exact
-  // contradiction this banner must never show.
-  if (resolveOpenClawModelRef(modelRef, availableModels) !== null) return false;
-  const lastStatus = task.state.lastStatus;
-  return lastStatus !== 'success';
+  // Catalog verdict: the ref no longer resolves against the synced model list.
+  // This fires regardless of run status: an admin disabling a model removes it
+  // from the list while the engine's config-synced allowlist still admits it
+  // (until the next login/sync), so runs can even stay green for a while —
+  // which is exactly why the user needs the hint. The banner copy states the
+  // fact ("no longer in the list, consider switching") instead of predicting
+  // the next run will fail, so it never contradicts a successful last run.
+  return resolveOpenClawModelRef(modelRef, availableModels) === null;
 }
 
 /**

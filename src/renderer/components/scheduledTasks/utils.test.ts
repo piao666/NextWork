@@ -127,14 +127,17 @@ describe('isScheduledTaskModelUnavailable', () => {
     );
   });
 
-  test('keeps quiet when the last run succeeded even if the catalog misses the model', () => {
-    // The engine allowlist accepted the model (the run went green), so the
-    // catalog mismatch is a false alarm: shouting "the next run will fail"
-    // next to a green run status contradicts what the user is looking at.
+  test('flags a catalog miss even when the last run succeeded', () => {
+    // An admin disabling a model removes it from the synced list while the
+    // engine's config-synced allowlist still admits it (until the next
+    // login/sync), so runs can stay green for a while — the banner is the only
+    // signal the model is gone. Its copy states the fact and suggests
+    // switching (no "next run will fail" prediction), so showing it next to a
+    // green run status is not a contradiction.
     expect(isScheduledTaskModelUnavailable(
       makeTask({ payloadModel: 'lobsterai-server/kimi-k2.5', lastStatus: 'success' }),
       syncedModels,
-    )).toBe(false);
+    )).toBe(true);
   });
 
   test('flags the task when the engine allowlist rejected the model', () => {

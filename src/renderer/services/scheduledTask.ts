@@ -27,6 +27,7 @@ import {
   updateTask,
   updateTaskState,
 } from '../store/slices/scheduledTaskSlice';
+import { resolveOpenClawModelRef } from '../utils/openclawModelRef';
 import { i18nService } from './i18n';
 
 function showToast(message: string): void {
@@ -243,6 +244,23 @@ export class ScheduledTaskService {
     if (!api) return;
 
     const task = store.getState().scheduledTask.tasks.find(t => t.id === id);
+    // Fail fast when the task's model was disabled upstream: the engine's
+    // config-synced allowlist can lag behind the server-side disable (it
+    // catches up on a later sync/restart), so sending the run would either
+    // "succeed" on a dead model or fail with an engine error. Surface the
+    // model-unavailable message directly instead.
+    const availableModels = store.getState().model.availableModels;
+    const modelRef = task?.payload.kind === 'agentTurn' ? task.payload.model?.trim() : '';
+    if (
+      task && modelRef &&
+      availableModels.some(model => model.isServerModel) &&
+      resolveOpenClawModelRef(modelRef, availableModels) === null
+    ) {
+      const message = i18nService.t('scheduledTasksFormValidationModelUnavailable');
+      showToast(`${i18nService.t('scheduledTasksRunFailed')}: ${message}`);
+      store.dispatch(setError(message));
+      throw new Error(message);
+    }
     // Optimistic: flip the task to "running" right away so the button/status
     // react instantly instead of waiting for the next gateway status poll.
     store.dispatch(markTaskRunning(id));
