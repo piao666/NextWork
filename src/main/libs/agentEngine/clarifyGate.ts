@@ -169,10 +169,13 @@ export interface CityMemoryMessage {
  * memory). The in-memory map dies with the process, so after an app restart
  * a repeat "今日啥天气" got the "which city?" reply again even though the
  * transcript right above shows the clarify reply followed by the user's
- * "北京" (2026-09-14 night live case). Scans for the MOST RECENT clarify
- * reply and the first user answer after it: if that answer was a city, the
- * session's city is still that; if the user deflected instead (thread moved
- * on), the exchange is spent and we return null — do not guess.
+ * "北京" (2026-09-14 night live case). Scans clarify replies from newest to
+ * oldest and takes the newest SUCCESSFUL exchange (clarify reply followed by
+ * a city answer). A clarify reply the user talked past — answered with a
+ * re-asked question or another non-city turn (live case: a misfired
+ * intercept left a stale "which city?" in the transcript and the next user
+ * message was the re-sent question) — is SPENT: it must not shadow the
+ * earlier good exchange, so the scan continues backwards past it.
  */
 export function resolveCityFromHistory(
   messages: readonly CityMemoryMessage[] | null | undefined,
@@ -180,16 +183,67 @@ export function resolveCityFromHistory(
   if (!Array.isArray(messages) || messages.length === 0) return null;
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i];
-    if (message?.type === 'assistant' && (message?.content ?? '').trim() === CITY_CLARIFY_REPLY) {
-      const answer = messages
-        .slice(i + 1)
-        .find(m => m?.type === 'user' && (m?.content ?? '').trim().length > 0);
-      if (!answer) return null;
-      const text = (answer.content ?? '').trim();
-      return isCityClarificationAnswer(text) ? findCityToken(text) : null;
+    if (message?.type !== 'assistant' || (message?.content ?? '').trim() !== CITY_CLARIFY_REPLY) {
+      continue;
+    }
+    const answer = messages
+      .slice(i + 1)
+      .find(m => m?.type === 'user' && (m?.content ?? '').trim().length > 0);
+    if (!answer) continue;
+    const text = (answer.content ?? '').trim();
+    if (isCityClarificationAnswer(text)) {
+      return findCityToken(text);
     }
   }
   return null;
+}
+
+/**
+ * An OPEN clarify reply — the newest CITY_CLARIFY_REPLY with no user message
+ * after it — means the app asked "which city?" and the process restarted
+ * before the user answered: the in-memory pending entry died with the
+ * process, but the transcript still shows the question (2026-09-14 night:
+ * the gate asked, the user restarted to pick up a fix, then answered the
+ * still-open question — the in-memory pending was gone and a bare "北京"
+ * would have reached the engine with no composed context). Returns the user
+ * message right BEFORE that reply (the original weather ask) so the compose
+ * branch can rebuild the follow-up exactly as the in-memory path would.
+ */
+export function resolveOpenClarificationOriginalAsk(
+  messages: readonly CityMemoryMessage[] | null | undefined,
+): string | null {
+  if (!Array.isArray(messages) || messages.length === 0) return null;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (message?.type !== 'assistant' || (message?.content ?? '').trim() !== CITY_CLARIFY_REPLY) {
+      continue;
+    }
+    // Only the newest clarify reply can be open — an earlier one is by
+    // definition followed by something. Answered or talked past → nothing open.
+    const hasUserAfter = messages
+      .slice(i + 1)
+      .some(m => m?.type === 'user' && (m?.content ?? '').trim().length > 0);
+    if (hasUserAfter) return null;
+    const original = [...messages.slice(0, i)]
+      .reverse()
+      .find(m => m?.type === 'user' && (m?.content ?? '').trim().length > 0);
+    return original ? (original.content ?? '').trim() : null;
+  }
+  return null;
+}
+
+/**
+ * City named in a SHORT weather prompt: feeds session city memory so ANY way
+ * of stating the city updates it — answering the clarify reply with "查北京
+ * 天气怎么样" (carries a weather word, so the compose branch skips it) or a
+ * fresh "上海天气" ask — not just the bare-city compose path. Later
+ * city-less asks in the session reuse the memory instead of re-asking.
+ */
+export function cityTokenFromShortWeatherPrompt(prompt: string): string | null {
+  const text = prompt.trim();
+  if (!text || text.length > 40) return null;
+  if (!WEATHER_QUERY_PATTERN.test(text)) return null;
+  return findCityToken(text);
 }
 
 /**

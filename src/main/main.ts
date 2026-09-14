@@ -288,12 +288,14 @@ import {
   CITY_CLARIFY_REPLY,
   buildCityFollowUpPrompt,
   buildCityResolvedPrompt,
+  cityTokenFromShortWeatherPrompt,
   findCityToken,
   isCityClarificationAnswer,
   isWeatherQueryWithoutCity,
   lastResolvedCityBySession,
   pendingCityClarifications,
   resolveCityFromHistory,
+  resolveOpenClarificationOriginalAsk,
 } from './libs/agentEngine/clarifyGate';
 import {
   appQuitConfirmationGate,
@@ -10517,11 +10519,18 @@ const engineWaitStartedAtMs = Date.now();
             workflowKind: workflowKind ?? 'none',
           }));
         }
+        // A short weather prompt that NAMES a city feeds session city memory
+        // (any phrasing counts — a bare ask or one answering the clarify
+        // reply). Later city-less asks in the session reuse it instead of
+        // re-asking (see lastResolvedCityBySession).
+        const startStatedCity = cityTokenFromShortWeatherPrompt(gateWeatherPrompt);
+        if (startStatedCity) {
+          lastResolvedCityBySession.set(session.id, startStatedCity);
+        }
         if (gatePayloadIsTextual && isWeatherQueryWithoutCity(gateWeatherPrompt)) {
           console.log(
             `[CoworkClarifyGate] intercepted city-less weather ask for session ${session.id}; replying locally.`,
-          );
-          pendingCityClarifications.set(session.id, gateWeatherPrompt);
+          );          pendingCityClarifications.set(session.id, gateWeatherPrompt);
           const clarifyMessage = coworkStoreInstance.addMessage(session.id, {
             type: 'assistant',
             content: CITY_CLARIFY_REPLY,
@@ -10869,7 +10878,15 @@ if (sessionAgentId !== 'main') {
           const gatedSession = coworkStoreInstance.getSession(options.sessionId);
           return { success: true, session: gatedSession };
         };
-        const pendingWeatherPrompt = pendingCityClarifications.get(options.sessionId);
+        // Pending dies with the process: after a restart, an open clarify
+        // reply still sitting at the transcript tail (the app asked "which
+        // city?", the user restarted, then answered) is recovered from
+        // history so the bare city answer composes instead of reaching the
+        // engine raw.
+        const pendingWeatherPrompt = pendingCityClarifications.get(options.sessionId)
+          ?? resolveOpenClarificationOriginalAsk(
+            coworkStoreInstance.getSession(options.sessionId)?.messages,
+          );
         if (continuePayloadIsTextual && pendingWeatherPrompt !== undefined && isCityClarificationAnswer(options.prompt)) {
           pendingCityClarifications.delete(options.sessionId);
           // Remember the resolved city for the session: a later city-less
@@ -10887,6 +10904,15 @@ if (sessionAgentId !== 'main') {
             composedPrompt,
             `[CoworkClarifyGate] composing city follow-up for session ${options.sessionId}; engine prompt length ${composedPrompt.length}.`,
           );
+        }
+        // Same memory feed as the start gate: a short weather prompt naming
+        // a city ("上海天气", or answering the clarify reply with "查北京天
+        // 气怎么样" — which carries a weather word so the compose branch skips
+        // it) updates the session city. The turn itself passes through
+        // untouched; only the memory gains.
+        const continueStatedCity = cityTokenFromShortWeatherPrompt(options.prompt);
+        if (continueStatedCity) {
+          lastResolvedCityBySession.set(options.sessionId, continueStatedCity);
         }
         if (continuePayloadIsTextual && isWeatherQueryWithoutCity(options.prompt)) {
           // Memory first, transcript second: the in-memory map dies with the

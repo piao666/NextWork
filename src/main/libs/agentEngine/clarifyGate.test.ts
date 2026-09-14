@@ -3,11 +3,13 @@ import { describe, expect, it } from 'vitest';
 import {
   buildCityFollowUpPrompt,
   buildCityResolvedPrompt,
+  cityTokenFromShortWeatherPrompt,
   containsCityToken,
   findCityToken,
   isCityClarificationAnswer,
   isWeatherQueryWithoutCity,
   resolveCityFromHistory,
+  resolveOpenClarificationOriginalAsk,
 } from './clarifyGate';
 
 describe('isWeatherQueryWithoutCity', () => {
@@ -178,6 +180,71 @@ describe('resolveCityFromHistory (restart-proof city memory)', () => {
     expect(resolveCityFromHistory([{ type: 'user', content: '你好' }])).toBeNull();
     expect(resolveCityFromHistory([])).toBeNull();
     expect(resolveCityFromHistory(null)).toBeNull();
+  });
+
+  it('skips a clarify reply the user talked past and recovers the earlier good exchange', () => {
+    // Live case (2026-09-14 night): after a successful 北京 exchange, a
+    // misfired intercept left a stale clarify reply in the transcript; the
+    // next user message was the re-sent question (not a city), so the newest
+    // exchange is spent — the scan must continue backwards to the good one,
+    // or "明天天气如何" gets re-asked a city the user already gave.
+    const messages = [
+      { type: 'user', content: '今日啥天气' },
+      clarify,
+      { type: 'user', content: '北京' },
+      { type: 'assistant', content: '今天的北京天气查到了……' },
+      { type: 'user', content: '我之前是不是查过了？天气？' },
+      clarify,
+      { type: 'user', content: '我之前是不是查过了？天气？' },
+      { type: 'assistant', content: '是的，你之前查过了……' },
+      { type: 'user', content: '明天天气如何' },
+    ];
+    expect(resolveCityFromHistory(messages)).toBe('北京');
+  });
+});
+
+describe('resolveOpenClarificationOriginalAsk (restart-proof pending)', () => {
+  const clarify = { type: 'assistant', content: '你想查哪个城市的天气？告诉我城市名，马上帮你查。' };
+
+  it('recovers the original ask when the newest clarify reply is still open', () => {
+    // Restart case: the gate asked, the user restarted the app, then will
+    // answer the still-open question — the in-memory pending is gone.
+    const messages = [
+      { type: 'user', content: '今日啥天气' },
+      clarify,
+      { type: 'user', content: '北京' },
+      { type: 'assistant', content: '北京晴。' },
+      { type: 'user', content: '明天天气如何' },
+      clarify, // open — nothing after it
+    ];
+    expect(resolveOpenClarificationOriginalAsk(messages)).toBe('明天天气如何');
+  });
+
+  it('returns null when the newest clarify was already answered or talked past', () => {
+    const messages = [
+      { type: 'user', content: '今日啥天气' },
+      clarify,
+      { type: 'user', content: '我之前是不是查过了？天气？' }, // talked past
+    ];
+    expect(resolveOpenClarificationOriginalAsk(messages)).toBeNull();
+    expect(resolveOpenClarificationOriginalAsk([{ type: 'user', content: '你好' }])).toBeNull();
+    expect(resolveOpenClarificationOriginalAsk(null)).toBeNull();
+  });
+});
+
+describe('cityTokenFromShortWeatherPrompt (memory feed for any stated city)', () => {
+  it('extracts the city from a short weather prompt in any phrasing', () => {
+    expect(cityTokenFromShortWeatherPrompt('上海天气')).toBe('上海');
+    // Answering the clarify reply with a full weather ask also feeds memory —
+    // the compose branch skips it (weather word), so without this the session
+    // forgets the city the user just stated.
+    expect(cityTokenFromShortWeatherPrompt('查北京天气怎么样')).toBe('北京');
+  });
+
+  it('ignores prompts without a weather word, without a city, or too long', () => {
+    expect(cityTokenFromShortWeatherPrompt('北京')).toBeNull();
+    expect(cityTokenFromShortWeatherPrompt('今日啥天气')).toBeNull();
+    expect(cityTokenFromShortWeatherPrompt('天'.repeat(41))).toBeNull();
   });
 });
 
