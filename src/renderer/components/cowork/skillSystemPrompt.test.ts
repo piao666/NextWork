@@ -1,37 +1,17 @@
 import { describe, expect, test } from 'vitest';
 
-import { NEXTWORK_IDENTITY_POLICY_PROMPT } from '../../../shared/branding/identityPrompt';
 import {
-  buildCoworkAgentBaseSystemPrompt,
-  buildCoworkContinuationSystemPrompt,
   buildCoworkSystemPrompt,
   buildPlanModeSystemPrompt,
 } from './skillSystemPrompt';
 
-describe('buildCoworkAgentBaseSystemPrompt', () => {
-  test('prefers the current agent prompt and identity over the global prompt', () => {
-    expect(buildCoworkAgentBaseSystemPrompt({
-      systemPrompt: 'daily intelligence system prompt',
-      identity: 'daily intelligence identity',
-    }, 'global main prompt')).toBe(`daily intelligence system prompt\n\ndaily intelligence identity\n\n${NEXTWORK_IDENTITY_POLICY_PROMPT}`);
-  });
-
-  test('falls back to the global prompt and still appends the identity policy', () => {
-    expect(buildCoworkAgentBaseSystemPrompt({
-      systemPrompt: ' ',
-      identity: '',
-    }, 'global main prompt')).toBe(`global main prompt\n\n${NEXTWORK_IDENTITY_POLICY_PROMPT}`);
-  });
-});
-
 describe('buildCoworkSystemPrompt', () => {
-  test('combines selected skill routing and base system prompts for a new session', () => {
-    expect(buildCoworkSystemPrompt('selected skill routing', 'base prompt')).toBe('selected skill routing\n\nbase prompt');
+  test('returns only the capability prompt for the current turn', () => {
+    expect(buildCoworkSystemPrompt('selected skill routing')).toBe('selected skill routing');
   });
 
-  test('omits empty prompt parts', () => {
-    expect(buildCoworkSystemPrompt('  ', 'base prompt')).toBe('base prompt');
-    expect(buildCoworkSystemPrompt('selected skill routing', '')).toBe('selected skill routing');
+  test('omits an empty capability prompt', () => {
+    expect(buildCoworkSystemPrompt('  ')).toBeUndefined();
     expect(buildCoworkSystemPrompt()).toBeUndefined();
   });
 });
@@ -60,16 +40,5 @@ describe('buildPlanModeSystemPrompt', () => {
     expect(prompt).toContain('Validation');
     expect(prompt).toContain('Assumptions or Questions');
     expect(prompt).toContain('8-16 bullets');
-  });
-});
-
-describe('buildCoworkContinuationSystemPrompt', () => {
-  test('does not override the existing session prompt when no new skill is selected', () => {
-    expect(buildCoworkContinuationSystemPrompt(undefined, 'base prompt')).toBeUndefined();
-    expect(buildCoworkContinuationSystemPrompt('', 'base prompt')).toBeUndefined();
-  });
-
-  test('sends a refreshed prompt when the user selects a skill for this turn', () => {
-    expect(buildCoworkContinuationSystemPrompt('selected skill routing', 'base prompt')).toBe('selected skill routing\n\nbase prompt');
   });
 });

@@ -1,6 +1,6 @@
 ---
 name: seedance
-description: Generate AI videos using Volcengine Seedance model. Supports text-to-video (T2V), image-to-video (I2V), and audio-synced video generation. Use this skill when the user wants to create or generate videos.
+description: Use Seedance video model for text-to-video, image-to-video, and audio-synced video generation. Not for static image generation.
 official: true
 version: 1.0.1
 ---

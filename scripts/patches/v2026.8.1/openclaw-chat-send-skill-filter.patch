@@ -1,0 +1,48 @@
+diff --git a/packages/gateway-protocol/src/schema/logs-chat.ts b/packages/gateway-protocol/src/schema/logs-chat.ts
+--- a/packages/gateway-protocol/src/schema/logs-chat.ts
++++ b/packages/gateway-protocol/src/schema/logs-chat.ts
+@@ -180,6 +180,7 @@ export const ChatSendParamsSchema = closedObject({
+   sessionId: Type.Optional(NonEmptyString),
+   message: Type.String(),
+   cwd: Type.Optional(Type.String()),
++  skillFilter: Type.Optional(Type.Array(NonEmptyString)),
+   intent: Type.Optional(ChatSendIntentSchema),
+   thinking: Type.Optional(Type.String()),
+   fastMode: Type.Optional(Type.Union([Type.Boolean(), Type.Literal("auto")])),
+diff --git a/src/gateway/server-methods/chat-send-request.ts b/src/gateway/server-methods/chat-send-request.ts
+--- a/src/gateway/server-methods/chat-send-request.ts
++++ b/src/gateway/server-methods/chat-send-request.ts
+@@ -38,6 +38,7 @@ type ChatSendRequestParams = {
+   sessionId?: string;
+   message: string;
+   cwd?: string;
++  skillFilter?: string[];
+   intent?: ChatSendIntent;
+   thinking?: string;
+   fastMode?: FastMode;
+diff --git a/src/gateway/server-methods/chat-send-agent-dispatch.ts b/src/gateway/server-methods/chat-send-agent-dispatch.ts
+--- a/src/gateway/server-methods/chat-send-agent-dispatch.ts
++++ b/src/gateway/server-methods/chat-send-agent-dispatch.ts
+@@ -325,6 +325,7 @@ export function startChatDispatch(params: StartChatDispatchParams): void {
+                 imageOrder: imageOrder.length > 0 ? imageOrder : undefined,
+                 media: replyOptionMedia,
+                 cwd: normalizeOptionalText(p.cwd),
++                skillFilter: p.skillFilter,
+                 thinkingLevelOverride: p.thinking,
+                 fastModeOverride: p.fastMode,
+                 queueModeOverride: p.queueMode,
+diff --git a/packages/gateway-protocol/src/schema/logs-chat.test.ts b/packages/gateway-protocol/src/schema/logs-chat.test.ts
+--- a/packages/gateway-protocol/src/schema/logs-chat.test.ts
++++ b/packages/gateway-protocol/src/schema/logs-chat.test.ts
+@@ -102,4 +102,11 @@ describe("ChatSendParamsSchema", () => {
+     ).toBe(true);
+     expect(Value.Check(ChatSendParamsSchema, { ...send, unknown: true })).toBe(false);
+   });
++
++  it("accepts explicit skill filters while preserving the empty-list semantic", () => {
++    expect(Value.Check(ChatSendParamsSchema, { ...send, skillFilter: ["xlsx"] })).toBe(true);
++    expect(Value.Check(ChatSendParamsSchema, { ...send, skillFilter: [] })).toBe(true);
++    expect(Value.Check(ChatSendParamsSchema, { ...send, skillFilter: [""] })).toBe(false);
++    expect(Value.Check(ChatSendParamsSchema, { ...send, skillFilter: "xlsx" })).toBe(false);
++  });
+ });

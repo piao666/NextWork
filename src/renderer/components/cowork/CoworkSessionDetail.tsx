@@ -25,7 +25,10 @@ import {
   normalizeCoworkBtwQuestion,
   resolveCoworkBtwSelectedTextSnippets,
 } from '../../../shared/cowork/btw';
-import { CoworkOnboardingMessageKind } from '../../../shared/cowork/constants';
+import {
+  CoworkActivityStage,
+  CoworkOnboardingMessageKind,
+} from '../../../shared/cowork/constants';
 import { CoworkGoalStatus } from '../../../shared/cowork/goal';
 import type { CoworkImageAttachmentPreview } from '../../../shared/cowork/imageAttachments';
 import {
@@ -62,6 +65,8 @@ import { readLocalServiceProjectDirectoryCandidate } from '../../services/localS
 import { RootState } from '../../store';
 import {
   selectCoworkConfig,
+  selectCurrentActivity,
+  selectCurrentActivityTimeline,
   selectCurrentMessagesLength,
   selectCurrentSession,
   selectIsStreaming,
@@ -166,7 +171,6 @@ import {
   type ConversationTurn,
   COWORK_DETAIL_CONTENT_CLASS,
   COWORK_DETAIL_GUTTER_CLASS,
-  getStreamingActivityStatusText,
   getTurnMessageIds,
   hasRenderableAssistantContent,
   MEDIA_TOKEN_DISPLAY_RE,
@@ -207,6 +211,16 @@ interface CoworkSessionDetailProps {
   onRestorePermission?: () => void;
   onRespondToPermission?: (result: CoworkPermissionResult) => void;
 }
+
+const VISIBLE_ACTIVITY_STAGES = new Set<CoworkActivityStage>([
+  CoworkActivityStage.PreparingRequest,
+  CoworkActivityStage.ConnectingService,
+  CoworkActivityStage.PreparingSession,
+  CoworkActivityStage.BuildingContext,
+  CoworkActivityStage.SendingRequest,
+  CoworkActivityStage.WaitingForModel,
+  CoworkActivityStage.ProcessingToolResult,
+]);
 
 interface BrowserLocalServiceContext {
   artifactId?: string;
@@ -1149,49 +1163,6 @@ class ArtifactPanelErrorBoundary extends React.Component<
   }
 }
 
-const MODEL_RESPONSE_WAITING_HINT_DELAY_MS = 30_000;
-
-// Streaming activity bar shown between messages and input
-const StreamingActivityBar: React.FC<{ messages: CoworkMessage[]; isContextMaintenance?: boolean }> = ({
-  messages,
-  isContextMaintenance = false,
-}) => {
-  const [showLongWaitHint, setShowLongWaitHint] = useState(false);
-
-  useEffect(() => {
-    setShowLongWaitHint(false);
-    if (isContextMaintenance) {
-      return undefined;
-    }
-
-    const timeoutId = window.setTimeout(() => {
-      setShowLongWaitHint(true);
-    }, MODEL_RESPONSE_WAITING_HINT_DELAY_MS);
-    return () => window.clearTimeout(timeoutId);
-  }, [messages, isContextMaintenance]);
-
-  const statusText = getStreamingActivityStatusText(
-    messages,
-    isContextMaintenance,
-    showLongWaitHint,
-  );
-
-  return (
-    <div className={`shrink-0 animate-fade-in ${COWORK_DETAIL_GUTTER_CLASS}`}>
-      <div className={COWORK_DETAIL_CONTENT_CLASS}>
-        <div className="streaming-bar" />
-        {statusText && (
-          <div className="py-1">
-            <span className="text-xs text-secondary" aria-live="polite">
-              {statusText}
-            </span>
-          </div>
-        )}
-      </div>
-    </div>
-  );
-};
-
 // 鈹€鈹€ Path resolution utilities (used by resolveLocalFilePath) 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 
 const safeDecodeURIComponent = (value: string): string => {
@@ -1296,6 +1267,8 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const isWindows = window.electron?.platform === 'win32';
   const currentSession = useSelector(selectCurrentSession);
   const isStreaming = useSelector(selectIsStreaming);
+  const currentActivity = useSelector(selectCurrentActivity);
+  const currentActivityTimeline = useSelector(selectCurrentActivityTimeline);
   const [subagents, setSubagents] = useState<SubagentSessionSummary[]>([]);
   const [subagentsLoading, setSubagentsLoading] = useState(false);
   const [selectedSubagent, setSelectedSubagent] = useState<SubagentSessionSummary | null>(null);
@@ -3628,7 +3601,13 @@ if (isAgentBrowserPreviewTabOpen) {
         }
       }
 
-      const toLoad = detected.filter(a => a.filePath && !loadedFileIdsRef.current.has(a.id));
+      // Keep ordinary file artifacts private until the turn is complete. A
+      // write tool can create a readable but incomplete document long before
+      // the agent finishes validating and revising it. Live media progress is
+      // handled separately by the tool-result effect below.
+      const toLoad = isStreaming
+        ? []
+        : detected.filter(a => a.filePath && !loadedFileIdsRef.current.has(a.id));
       if (toLoad.length === 0) return;
 
       const loadFiles = async () => {
@@ -5072,6 +5051,7 @@ if (isAgentBrowserPreviewTabOpen) {
             resolveLocalFilePath={resolveLocalFilePath}
             localServiceDirectory={currentSession?.cwd}
             showTypingIndicator
+            activityTimeline={currentActivityTimeline}
             showCopyButtons={!isSessionBusy}
             completedGoal={
               currentSession.goal?.status === CoworkGoalStatus.Complete
@@ -5088,7 +5068,10 @@ if (isAgentBrowserPreviewTabOpen) {
 
     return turns.map((turn, index) => {
       const isLastTurn = index === turns.length - 1;
-      const showTypingIndicator = isSessionBusy && isLastTurn && !hasRenderableAssistantContent(turn);
+      const showTypingIndicator = isSessionBusy && isLastTurn && (
+        !hasRenderableAssistantContent(turn)
+        || (currentActivity ? VISIBLE_ACTIVITY_STAGES.has(currentActivity.stage) : false)
+      );
       const showAssistantBlock = turn.assistantItems.length > 0 || showTypingIndicator;
       // Always render last 3 turns (needed for streaming, auto-scroll, and smooth UX)
       const alwaysRender = index >= turns.length - 3 || index === forcedRailTurnIndex;
@@ -5152,6 +5135,9 @@ if (isAgentBrowserPreviewTabOpen) {
                   );
                 }}
                 showTypingIndicator={showTypingIndicator}
+                activityTimeline={isLastTurn ? currentActivityTimeline : []}
+                subagents={isLastTurn ? subagents : []}
+                isStreamingTurn={isSessionBusy && isLastTurn}
                 showCopyButtons={!isSessionBusy || !isLastTurn}
                 completedGoal={
                   isLastTurn && currentSession.goal?.status === CoworkGoalStatus.Complete
@@ -5821,9 +5807,6 @@ if (isAgentBrowserPreviewTabOpen) {
           </button>
         )}
       </div>
-
-      {/* Streaming Activity Bar */}
-      {isSessionBusy && <StreamingActivityBar messages={currentSession.messages} isContextMaintenance={isContextMaintenance} />}
 
       {/* Input Area */}
       <div

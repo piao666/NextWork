@@ -217,6 +217,11 @@ export class CoworkEngineRouter extends EventEmitter implements CoworkRuntime {
   }
 
   private bindRuntimeEvents(engine: CoworkAgentEngine, runtime: CoworkRuntime): void {
+    runtime.on('activity', (event) => {
+      this.sessionEngine.set(event.sessionId, engine);
+      this.emit('activity', event);
+    });
+
     runtime.on('message', (sessionId, message, beforeMessageId) => {
       this.sessionEngine.set(sessionId, engine);
       this.emit('message', sessionId, message, beforeMessageId);

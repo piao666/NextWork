@@ -47,10 +47,21 @@ export interface Config {
 export const defaultConfig: Config = {
   browser: {
     cdpPort: 9222,
-    headless: false, // Always visible for transparency
+    // Search and fetch do not require a visible window. Headless mode avoids
+    // desktop/GPU session failures while remaining configurable by callers.
+    headless: true,
     chromeFlags: [
       '--no-first-run',
       '--no-default-browser-check',
+      // Some Windows environments cannot initialize Chrome's GPU process.
+      // Keep the managed browser usable for CDP even when hardware graphics
+      // acceleration is unavailable.
+      '--disable-gpu',
+      '--disable-gpu-compositing',
+      '--in-process-gpu',
+      '--disable-gpu-sandbox',
+      '--use-angle=swiftshader',
+      '--remote-allow-origins=*',
       '--disable-background-timer-throttling',
       '--disable-backgrounding-occluded-windows',
       '--disable-renderer-backgrounding'

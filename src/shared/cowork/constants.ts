@@ -57,6 +57,7 @@ export const COWORK_TEMP_DIR_NAME = '.cowork-temp';
 export const COWORK_TEMP_ATTACHMENTS_DIR_NAME = 'attachments';
 
 export const CoworkIpcChannel = {
+  StreamActivity: 'cowork:stream:activity',
   StreamSessionStatus: 'cowork:stream:sessionStatus',
   MediaStatusPollUpdate: 'cowork:media:statusPollUpdate',
   ForkSession: 'cowork:session:fork',
@@ -95,6 +96,32 @@ export const CoworkIpcChannel = {
   ArchiveWorkspaceArtifact: 'cowork:artifact:archiveWorkspaceFile',
 } as const;
 export type CoworkIpcChannel = typeof CoworkIpcChannel[keyof typeof CoworkIpcChannel];
+
+export const CoworkActivityStage = {
+  PreparingRequest: 'preparing_request',
+  ConnectingService: 'connecting_service',
+  PreparingSession: 'preparing_session',
+  BuildingContext: 'building_context',
+  SendingRequest: 'sending_request',
+  WaitingForModel: 'waiting_for_model',
+  Thinking: 'thinking',
+  Generating: 'generating',
+  ProcessingToolResult: 'processing_tool_result',
+  Completed: 'completed',
+  Failed: 'failed',
+} as const;
+export type CoworkActivityStage = typeof CoworkActivityStage[keyof typeof CoworkActivityStage];
+
+export interface CoworkActivityEvent {
+  sessionId: string;
+  runId?: string;
+  stage: CoworkActivityStage;
+  timestamp: number;
+}
+
+export interface CoworkActivityTimelineEntry extends CoworkActivityEvent {
+  endedAt?: number;
+}
 
 export interface CoworkSessionsChangedPayload {
   sessionIds: string[];

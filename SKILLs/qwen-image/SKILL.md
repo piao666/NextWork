@@ -1,6 +1,6 @@
 ---
 name: qwen-image
-description: Generate AI images using Qwen/Wan image models via DashScope (Alibaba Cloud). Supports text-to-image (T2I), image editing (I2I), and multi-image output. Use this skill when the user wants to create, generate, or edit images.
+description: Use Qwen/Wan Image models for text-to-image generation, image editing, and multi-image output. Not for video generation.
 official: true
 version: 1.0.0
 ---

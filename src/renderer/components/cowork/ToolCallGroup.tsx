@@ -17,8 +17,9 @@ import {
   getLargeToolResultSummary,
   getMediaToolKind,
   getRetainedMediaPollCount,
+  getToolActivityDetail,
+  getToolActivityText,
   getToolDisplayName,
-  getToolInputSummary,
   getToolResultCollapsedDisplay,
   getToolResultDisplay,
   getToolResultLineCountSummary,
@@ -158,12 +159,14 @@ const ToolCallGroup: React.FC<{
   mapDisplayText?: (value: string) => string;
   retainedMediaPollCounts?: Map<string, number>;
   footer?: React.ReactNode;
+  initiallyExpanded?: boolean;
 }> = ({
   group,
   isLastInSequence = true,
   mapDisplayText,
   retainedMediaPollCounts,
   footer,
+  initiallyExpanded = false,
 }) => {
   const { toolUse, toolResult } = group;
   const shouldExpandByDefault = isMediaStatusPoll(group);
@@ -178,9 +181,7 @@ const ToolCallGroup: React.FC<{
   const friendlyMediaSummary = getFriendlyMediaSummary(rawToolName, toolInput);
   const toolInputDisplayRaw = friendlyMediaSummary ?? formatToolInput(rawToolName, toolInput);
   const toolInputDisplay = toolInputDisplayRaw ? mapText(toolInputDisplayRaw) : null;
-  const toolInputSummaryRaw = friendlyMediaSummary ?? getToolInputSummary(rawToolName, toolInput) ?? toolInputDisplayRaw;
-  const toolInputSummary = toolInputSummaryRaw ? mapText(toolInputSummaryRaw) : null;
-  const [isExpanded, setIsExpanded] = useState(shouldExpandByDefault);
+  const [isExpanded, setIsExpanded] = useState(shouldExpandByDefault || initiallyExpanded);
   const collapsedToolResult = useMemo(
     () => toolResult ? getToolResultCollapsedDisplay(toolResult) : null,
     [toolResult],
@@ -213,7 +214,20 @@ const ToolCallGroup: React.FC<{
   })();
 
   const isBashTool = isBashLikeToolName(rawToolName);
-  const collapsedHeaderSummary = isBashTool ? null : toolInputSummary;
+  const activityState = !toolResult
+    ? 'running'
+    : isToolError
+      ? 'failed'
+      : 'completed';
+  const activityText = getToolActivityText(
+    rawToolName,
+    toolInput as Record<string, unknown> | undefined,
+    activityState,
+  );
+  const activityDetail = getToolActivityDetail(
+    rawToolName,
+    toolInput as Record<string, unknown> | undefined,
+  );
 
   const diffDataList = useMemo(
     () => extractDiffFromToolInput(rawToolName, toolInput as Record<string, unknown> | undefined),
@@ -266,12 +280,12 @@ const ToolCallGroup: React.FC<{
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2 flex-wrap">
             <span className="text-sm font-medium text-secondary">
-              {toolName}
+              {activityText}
             </span>
-            {collapsedHeaderSummary && (
-              <code className="text-code text-muted font-mono truncate max-w-full">
-                {collapsedHeaderSummary}
-              </code>
+            {activityDetail && (
+              <span className="max-w-full truncate text-xs text-muted" title={activityDetail}>
+                {activityDetail}
+              </span>
             )}
           </div>
           {toolResult && !isTodoWriteTool && (hasToolResultText || showNoDetailError) && (
@@ -285,11 +299,6 @@ const ToolCallGroup: React.FC<{
               {hasToolResultText
                 ? toolResultSummary
                 : toolResultFallback}
-            </div>
-          )}
-          {!toolResult && isSessionStreaming && (
-            <div className="text-xs text-muted mt-0.5">
-              {i18nService.t('coworkToolRunning')}
             </div>
           )}
         </div>

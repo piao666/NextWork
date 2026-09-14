@@ -53,6 +53,15 @@ nul
 .dev-run-logs/
 .codex/run-logs/
 
+# Local package-manager caches and development logs
+.cache/
+electron-*.log
+npm-install*.log
+vite-dev.log
+.port5175-run.log
+.tmp-*.log
+SKILLs/**/.qa-server.*.log
+
 # Editor-local files
 .vscode/
 

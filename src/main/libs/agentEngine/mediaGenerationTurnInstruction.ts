@@ -40,10 +40,14 @@ const buildSkinPackInstruction = (selection?: CoworkMediaSelection): string => {
   return lines.join('\n');
 };
 
-const MEDIA_INTENT_PATTERN = /图片|图像|海报|logo|画画|画个|插画|壁纸|图标|avatar|image|picture|photo|draw|generate\s+(an?\s+)?(image|picture)|图片生成|生图|视频|动画|video|clip|短视频|视频生成/i;
+const MEDIA_OUTPUT_PATTERN = /图片|图像|海报|logo|插画|壁纸|图标|头像|视频|动画|短视频|image|picture|photo|poster|logo|illustration|wallpaper|icon|avatar|video|clip|animation/i;
+const MEDIA_GENERATION_ACTION_PATTERN = /生成|制作|创建|创作|画(?:一|个|张|幅|出|下)|绘制|渲染|做(?:一|个|张|段|下)|generate|create|make|draw|render/i;
+const EXPLICIT_MEDIA_GENERATION_PATTERN = /生图|文生图|图生图|图片生成|图像生成|视频生成|文生视频|图生视频|画画|画个/i;
 
 const hasMediaGenerationIntent = (userPrompt?: string): boolean =>
-  typeof userPrompt === 'string' && MEDIA_INTENT_PATTERN.test(userPrompt);
+  typeof userPrompt === 'string'
+  && (EXPLICIT_MEDIA_GENERATION_PATTERN.test(userPrompt)
+    || (MEDIA_OUTPUT_PATTERN.test(userPrompt) && MEDIA_GENERATION_ACTION_PATTERN.test(userPrompt)));
 
 export const buildMediaGenerationTurnInstruction = (
   selection?: CoworkMediaSelection,
@@ -55,6 +59,10 @@ export const buildMediaGenerationTurnInstruction = (
     return buildSkinPackInstruction(selection);
   }
 
+  if (!hasMediaGenerationIntent(userPrompt)) {
+    return '';
+  }
+
   if (!selection || selection.mode === 'none') {
     if (hasMediaSkillActive) {
       return [
@@ -64,18 +72,12 @@ export const buildMediaGenerationTurnInstruction = (
         'However, a media generation skill (e.g. seedream, seedance) is provided in the system prompt. You may use it to fulfill image or video generation requests.',
       ].join('\n');
     }
-    // 兜底：会话未启用媒体能力但用户明确请求生成媒体时，
-    // 禁止模型反问「图片还是视频」；有可用工具就用，否则直接告知不可用。
-    // 普通对话不注入任何媒体指令（保持零干扰）。
-    if (hasMediaGenerationIntent(userPrompt)) {
-      return [
-        '[LobsterAI media generation - not selected]',
-        'No LobsterAI media generation model is selected for this session, and no media generation skill is active.',
-        'Do NOT ask the user whether they want an image or a video, and do NOT ask any clarifying question about media type.',
-        'If an image or video generation tool is available in your tool list, use it; otherwise, directly tell the user that media generation is not available in this session.',
-      ].join('\n');
-    }
-    return '';
+    return [
+      '[LobsterAI media generation - not selected]',
+      'No LobsterAI media generation model is selected for this session, and no media generation skill is active.',
+      'Do NOT call any image or video generation tool or use any media generation skill as a fallback.',
+      'Do NOT ask the user whether they want an image or a video. Directly tell the user that media generation is not available in this session.',
+    ].join('\n');
   }
 
   const lines = [

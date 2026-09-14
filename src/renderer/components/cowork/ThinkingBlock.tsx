@@ -12,7 +12,8 @@ import {
 const ThinkingBlock: React.FC<{
   message: CoworkMessage;
   mapDisplayText?: (value: string) => string;
-}> = ({ message, mapDisplayText }) => {
+  compact?: boolean;
+}> = ({ message, mapDisplayText, compact = false }) => {
   const isCurrentlyStreaming = Boolean(message.metadata?.isStreaming);
   const [isExpanded, setIsExpanded] = useState(isCurrentlyStreaming);
   const displayContent = mapDisplayText ? mapDisplayText(message.content) : message.content;
@@ -40,10 +41,12 @@ const ThinkingBlock: React.FC<{
   }, [isCurrentlyStreaming]);
 
   return (
-    <div className="rounded-lg border border-border bg-surface-sunken/50 overflow-hidden">
+    <div className={compact ? 'overflow-hidden py-1' : 'rounded-lg border border-border bg-surface-sunken/50 overflow-hidden'}>
       <button
         onClick={handleToggleExpanded}
-        className="w-full flex items-center gap-2 px-3 py-2 text-left hover:bg-surface-raised/50 transition-colors"
+        className={`w-full flex items-center gap-2 text-left hover:bg-surface-raised/50 transition-colors ${
+          compact ? 'rounded-md px-1 py-1' : 'px-3 py-2'
+        }`}
       >
         <LightBulbIcon className="h-3.5 w-3.5 text-secondary flex-shrink-0" />
         <span className="text-xs font-medium text-secondary">
@@ -59,7 +62,9 @@ const ThinkingBlock: React.FC<{
         />
       </button>
       {isExpanded && (
-        <div className="px-3 pb-3 max-h-[300px] overflow-y-auto border-t border-border/50">
+        <div className={compact
+          ? 'ml-2 mt-1 max-h-[300px] overflow-y-auto border-l border-border/60 px-3 pb-2'
+          : 'px-3 pb-3 max-h-[300px] overflow-y-auto border-t border-border/50'}>
           <div className="text-xs leading-relaxed text-muted whitespace-pre-wrap pt-2">
             {displayContent}
           </div>

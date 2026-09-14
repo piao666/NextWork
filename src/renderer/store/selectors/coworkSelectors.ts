@@ -17,6 +17,14 @@ export const selectSessionNavigationTargetId = (
   state: RootState,
 ) => state.cowork.sessionNavigationTargetId;
 export const selectIsStreaming = (state: RootState) => state.cowork.isStreaming;
+export const selectCurrentActivity = (state: RootState) => (
+  state.cowork.currentSessionId ? state.cowork.activityBySessionId[state.cowork.currentSessionId] ?? null : null
+);
+export const selectCurrentActivityTimeline = (state: RootState) => (
+  state.cowork.currentSessionId
+    ? state.cowork.activityTimelineBySessionId[state.cowork.currentSessionId] ?? []
+    : []
+);
 export const selectIsCoworkActive = (state: RootState) => state.cowork.isCoworkActive;
 export const selectRemoteManaged = (state: RootState) => state.cowork.remoteManaged;
 export const selectCoworkConfig = (state: RootState) => state.cowork.config;

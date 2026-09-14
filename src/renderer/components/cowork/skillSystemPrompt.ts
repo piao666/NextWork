@@ -1,35 +1,7 @@
 import { PLAN_MODE_PROMPT_MARKER } from '../../../shared/cowork/planMode';
-import { NEXTWORK_IDENTITY_POLICY_PROMPT } from '../../../shared/branding/identityPrompt';
 import { sanitizeBrandText } from '../../utils/brandText';
 
 const normalizePromptPart = (value?: string): string => sanitizeBrandText(value).trim();
-
-export interface CoworkAgentPromptSource {
-  systemPrompt?: string;
-  identity?: string;
-}
-
-export const buildCoworkAgentBaseSystemPrompt = (
-  agent?: CoworkAgentPromptSource | null,
-  fallbackSystemPrompt?: string,
-): string | undefined => {
-  const agentPromptParts = [
-    normalizePromptPart(agent?.systemPrompt),
-    normalizePromptPart(agent?.identity),
-  ]
-    .filter(Boolean);
-  const basePrompt = agentPromptParts.length > 0
-    ? agentPromptParts.join('\n\n')
-    : normalizePromptPart(fallbackSystemPrompt);
-  const combinedPrompt = [
-    basePrompt,
-    NEXTWORK_IDENTITY_POLICY_PROMPT,
-  ]
-    .filter(Boolean)
-    .join('\n\n');
-
-  return combinedPrompt || undefined;
-};
 
 export const buildPlanModeSystemPrompt = (): string => [
   PLAN_MODE_PROMPT_MARKER,
@@ -55,25 +27,6 @@ export const buildPlanModeSystemPrompt = (): string => [
 
 export const buildCoworkSystemPrompt = (
   skillPrompt?: string,
-  baseSystemPrompt?: string,
 ): string | undefined => {
-  const combined = [
-    normalizePromptPart(skillPrompt),
-    normalizePromptPart(baseSystemPrompt),
-  ]
-    .filter(Boolean)
-    .join('\n\n');
-
-  return combined || undefined;
-};
-
-export const buildCoworkContinuationSystemPrompt = (
-  skillPrompt?: string,
-  baseSystemPrompt?: string,
-): string | undefined => {
-  if (!normalizePromptPart(skillPrompt)) {
-    return undefined;
-  }
-
-  return buildCoworkSystemPrompt(skillPrompt, baseSystemPrompt);
+  return normalizePromptPart(skillPrompt) || undefined;
 };

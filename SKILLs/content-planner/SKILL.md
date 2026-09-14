@@ -1,9 +1,6 @@
 ---
 name: content-planner
-description: |
-  WeChat Official Account topic planning and content calendar management. Based on WeChat article search and trending analysis,
-  generates differentiated topic recommendations and outputs structured content calendars. Activated when users mention
-  "topic", "planning", "content calendar", "trending", or "what to write next week".
+description: Use for WeChat Official Account topic planning, article-topic recommendations, and content calendars. Not for general planning or writing full articles.
 version: 1.0.0
 official: true
 ---

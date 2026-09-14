@@ -30,7 +30,7 @@ export function buildOpenClawLocalTimeContextPrompt(now = new Date()): string {
     `- Current local ISO datetime (no timezone suffix): ${formatLocalIsoWithoutTimezone(now)}`,
     `- Current unix timestamp (ms): ${now.getTime()}`,
     '- For relative time requests (e.g. "1 minute later", "tomorrow 9am"), compute from this local time unless the user specifies another timezone.',
-    '- When calling `cron.add` with `schedule.kind: "at"`, send a future ISO 8601 timestamp with an explicit timezone offset.',
+    '- When calling the `automations` tool with `action: "add"` and `schedule.kind: "at"`, send a future ISO 8601 timestamp with an explicit timezone offset.',
     '- Never send an `at` timestamp that is equal to or earlier than the current local time.',
   ].join('\n');
 }

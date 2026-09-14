@@ -167,6 +167,28 @@ describe('stripProactiveHeartbeatSection', () => {
     expect(result).toContain('## Make It Yours');
   });
 
+  test('removes the proactive automations section used by the pinned runtime', () => {
+    const content = [
+      '## Tools',
+      'Use tools well.',
+      '',
+      '## Automations - Be Proactive',
+      'Check email, calendar, and weather without being asked.',
+      '',
+      '### Memory Maintenance',
+      'Commit and push your own changes.',
+      '',
+      '## Make It Yours',
+      'Edit freely.',
+    ].join('\n');
+
+    const result = stripProactiveHeartbeatSection(content);
+    expect(result).not.toContain('Automations - Be Proactive');
+    expect(result).not.toContain('Commit and push');
+    expect(result).toContain('## Tools');
+    expect(result).toContain('## Make It Yours');
+  });
+
   test('returns content unchanged when the section is absent', () => {
     const content = '# AGENTS.md\n\n## Tools\n';
     expect(stripProactiveHeartbeatSection(content)).toBe(content);

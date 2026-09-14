@@ -2,6 +2,7 @@ import { afterEach, expect, test, vi } from 'vitest';
 
 import { configService } from './config';
 import {
+  getEmployeeCascadeUrl,
   getPortalCreditsResetActivityUrl,
   getPortalInvitationUrl,
   getPortalPricingUrl,
@@ -46,5 +47,21 @@ test('portal pricing url can include html share keyfrom', () => {
 
   expect(getPortalPricingUrl(PortalPricingKeyfrom.HtmlShare)).toBe(
     'https://c.youdao.com/dict/hardware/octopus/nextclaw-portal.html#/pricing?keyfrom=html_share',
+  );
+});
+
+test('employee cascade url uses the production backend directly', () => {
+  mockTestMode(false);
+
+  expect(getEmployeeCascadeUrl()).toBe(
+    'https://nextclaw-server.maas.com.cn/api/admin/digital-employee/primary-category/cascade',
+  );
+});
+
+test('employee cascade url uses the test backend directly', () => {
+  mockTestMode(true);
+
+  expect(getEmployeeCascadeUrl()).toBe(
+    'https://nextclaw-server-test.maas.com.cn/api/admin/digital-employee/primary-category/cascade',
   );
 });

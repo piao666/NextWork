@@ -1,0 +1,123 @@
+import { describe, expect, test } from 'vitest';
+
+import {
+  buildTurnCapabilityPrompt,
+  resolveTurnCapabilities,
+  TurnCapability,
+} from './turnCapabilityPrompt';
+
+describe('resolveTurnCapabilities', () => {
+  test('keeps ordinary questions core-only', () => {
+    expect(resolveTurnCapabilities({ prompt: '解释一下 React 的状态更新机制' })).toEqual([]);
+  });
+
+  test('does not treat capability questions as execution requests', () => {
+    expect(resolveTurnCapabilities({ prompt: '你能做 Word 吗？' })).toEqual([]);
+    expect(resolveTurnCapabilities({ prompt: '你能设置提醒吗？' })).toEqual([]);
+    expect(resolveTurnCapabilities({ prompt: '你会运行 Python 吗？' })).toEqual([]);
+  });
+
+  test('activates office and delivery for an Office artifact request', () => {
+    expect(resolveTurnCapabilities({ prompt: '把这份内容制作成 Word' })).toEqual([
+      TurnCapability.Office,
+      TurnCapability.FileDelivery,
+    ]);
+  });
+
+  test('uses explicit Office skills without assuming a file output', () => {
+    expect(resolveTurnCapabilities({ prompt: '按要求处理', skillIds: ['docx'] })).toEqual([
+      TurnCapability.Office,
+    ]);
+  });
+
+  test('delivers created or modified Office files but not analysis-only inputs', () => {
+    expect(resolveTurnCapabilities({ prompt: '修改我上传的 PPT' })).toEqual([
+      TurnCapability.Office,
+      TurnCapability.FileDelivery,
+    ]);
+    expect(resolveTurnCapabilities({ prompt: '分析这个 xlsx 工作簿' })).toEqual([
+      TurnCapability.Office,
+    ]);
+  });
+
+  test('separates search discovery from browser interaction', () => {
+    expect(resolveTurnCapabilities({ prompt: '搜索今天的 AI 新闻' })).toEqual([
+      TurnCapability.WebSearch,
+    ]);
+    expect(resolveTurnCapabilities({ prompt: '打开公司后台并登录后填写表单' })).toEqual([
+      TurnCapability.Browser,
+    ]);
+  });
+
+  test('activates scheduled tasks and memory only for explicit intent', () => {
+    expect(resolveTurnCapabilities({ prompt: '每周一提醒我交周报' })).toEqual([
+      TurnCapability.ScheduledTask,
+    ]);
+    expect(resolveTurnCapabilities({ prompt: '我每天跑步' })).toEqual([]);
+    expect(resolveTurnCapabilities({ prompt: '记住我每天跑步' })).toEqual([
+      TurnCapability.Memory,
+    ]);
+  });
+
+  test('defers future task capabilities until the scheduled run', () => {
+    expect(resolveTurnCapabilities({ prompt: '每天 9 点搜索 AI 新闻' })).toEqual([
+      TurnCapability.ScheduledTask,
+    ]);
+    expect(resolveTurnCapabilities({ prompt: '每天 9 点搜索 AI 新闻，现在先搜索一次' })).toEqual([
+      TurnCapability.WebSearch,
+      TurnCapability.ScheduledTask,
+    ]);
+  });
+
+  test('activates skill creation without fixed second approval', () => {
+    expect(resolveTurnCapabilities({ prompt: '把这个流程做成一个 Skill' })).toEqual([
+      TurnCapability.SkillCreation,
+    ]);
+  });
+
+  test('does not activate formula formatting for ordinary numbers', () => {
+    expect(resolveTurnCapabilities({ prompt: '2026 年增长 15%' })).toEqual([]);
+    expect(resolveTurnCapabilities({ prompt: '告诉我 Excel 公式 =SUM(A1:A10) 怎么写' })).toEqual([]);
+    expect(resolveTurnCapabilities({ prompt: '请原样给出 LaTeX 源码' })).toEqual([]);
+    expect(resolveTurnCapabilities({ prompt: '推导一下二次方程公式' })).toEqual([
+      TurnCapability.FormulaFormatting,
+    ]);
+  });
+
+  test('does not load command execution for explanation or code-only requests', () => {
+    expect(resolveTurnCapabilities({ prompt: '解释这段 Python' })).toEqual([]);
+    expect(resolveTurnCapabilities({ prompt: '给我一段 shell 命令' })).toEqual([]);
+    expect(resolveTurnCapabilities({ prompt: '你会运行 Python 吗？' })).toEqual([]);
+    expect(resolveTurnCapabilities({ prompt: '运行这个 Python 脚本看看结果' })).toEqual([
+      TurnCapability.CommandExecution,
+    ]);
+    expect(resolveTurnCapabilities({ prompt: '在本地项目里跑测试' })).toEqual([
+      TurnCapability.CommandExecution,
+    ]);
+  });
+});
+
+describe('buildTurnCapabilityPrompt', () => {
+  test('prefers native web tools and keeps browser and skill as fallbacks', () => {
+    const prompt = buildTurnCapabilityPrompt({ prompt: 'Search the web for the latest NextWork news' });
+    expect(prompt).toContain('优先使用内置 `web_search`');
+    expect(prompt).toContain('直接使用 `browser` 搜索');
+    expect(prompt).toContain('不要改用 `web_fetch` 请求搜索引擎');
+    expect(prompt).toContain('只有已经获得明确目标 URL 且只需读取静态内容时，才优先使用 `web_fetch`');
+    expect(prompt).toContain('`web-search` Skill 仅作为最后兜底');
+    expect(prompt).not.toContain('内置 `web_search` 当前已禁用');
+  });
+
+  test('uses the model-facing automations tool name', () => {
+    const prompt = buildTurnCapabilityPrompt({ prompt: '两小时后提醒我开会' });
+    expect(prompt).toContain('`automations` Tool');
+    expect(prompt).not.toContain('`cron`');
+  });
+
+  test('includes Office validity and user cwd delivery constraints', () => {
+    const prompt = buildTurnCapabilityPrompt({ prompt: '生成一个项目周报.docx' });
+    expect(prompt).toContain('不得使用纯文本写入能力直接伪造 Office 文件');
+    expect(prompt).toContain('最终成果必须保存在会话工作目录中');
+    expect(prompt).toContain('内部 Agent workspace 不是用户交付目录');
+  });
+});

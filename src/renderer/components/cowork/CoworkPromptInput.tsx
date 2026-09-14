@@ -47,7 +47,10 @@ import { agentService } from '../../services/agent';
 import { authService } from '../../services/auth';
 import { configService, ConfigServiceEvent } from '../../services/config';
 import { coworkService } from '../../services/cowork';
-import { buildCoworkCapabilitySelection } from '../../services/coworkCapabilitySelection';
+import {
+  buildCoworkCapabilitySelection,
+  resolveCoworkRuntimeSkillFilter,
+} from '../../services/coworkCapabilitySelection';
 import {
   CoworkPromptPayloadFailureCode,
   prepareCoworkPromptPayload,
@@ -761,7 +764,7 @@ function useToolbarOverflowCollapse(
       resizeObserver.disconnect();
       window.removeEventListener('resize', measure);
     };
-  }, [containerRef, itemRefs, cappedMaxCount]);
+  }, [containerRef, itemRefs, prefixRef, cappedMaxCount]);
 
   return fitCount;
 }
@@ -2296,6 +2299,11 @@ const effectiveModelIsAvailable = useMemo(() => (
         queuedKitPrompt,
         buildSelectedSkillRoutingPrompt(queuedSkills),
       ].filter(Boolean).join('\n\n') || undefined;
+      const queuedRuntimeSkillFilter = resolveCoworkRuntimeSkillFilter(
+        props.contextAgentId ?? currentAgentId,
+        queuedCapabilities.runtimeSkillIds,
+        isPlanMode,
+      );
 
       const queuedSteerId = `steer-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       const now = Date.now();
@@ -2320,9 +2328,7 @@ const effectiveModelIsAvailable = useMemo(() => (
         activeSkillIds: queuedCapabilities.directSkillIds.length > 0
           ? queuedCapabilities.directSkillIds
           : undefined,
-        runtimeSkillIds: queuedCapabilities.runtimeSkillIds.length > 0
-          ? queuedCapabilities.runtimeSkillIds
-          : undefined,
+        runtimeSkillIds: queuedRuntimeSkillFilter,
         kitIds: activeKitIds.length > 0 ? [...activeKitIds] : undefined,
         kitReferences: queuedCapabilities.kitReferences.length > 0
           ? queuedCapabilities.kitReferences
@@ -2689,7 +2695,7 @@ const effectiveModelIsAvailable = useMemo(() => (
     resetGoalInput(false);
     draftStartedAnalyticsRef.current = false;
     inputSourceOverrideRef.current = null;
-}, [value, steerInputActive, steerValue, isVoiceRecording, stopVoiceRecordingAndRecognize, goalInputActive, goalInputMode, resetGoalInput, isStreaming, canSteer, remoteManaged, disabled, isPatchingModel, onSubmit, onGoalCommand, activeSkillIds, skills, activeKitIds, marketplaceKits, installedKits, attachments, browserAnnotationBatches, workingDirectory, dispatch, draftKey, selectedTextSnippets, pendingSteers.length, resolveSubmitModelAccessPrompt, isLoggedIn, hasAccessibleUserModel, isPlanMode, planConfirmation, reportPromptControl, getPromptCapabilityAnalyticsParams, getPromptContextAnalyticsParams, getPromptInputSource, goal, sessionId, preparePromptPayload, modelSupportsImage, queuedMediaSelection, effectiveModelIsAvailable, modelSelectionRefreshPending, effectiveSelectedModel?.id, effectiveSelectedModel?.providerKey, props.contextAgentId, props.sessionId, props.showFolderSelector]);
+}, [value, steerInputActive, steerValue, isVoiceRecording, stopVoiceRecordingAndRecognize, goalInputActive, goalInputMode, resetGoalInput, isStreaming, canSteer, remoteManaged, disabled, isPatchingModel, onSubmit, onGoalCommand, activeSkillIds, skills, activeKitIds, marketplaceKits, installedKits, attachments, browserAnnotationBatches, workingDirectory, dispatch, draftKey, selectedTextSnippets, pendingSteers.length, resolveSubmitModelAccessPrompt, isLoggedIn, hasAccessibleUserModel, isPlanMode, planConfirmation, reportPromptControl, getPromptCapabilityAnalyticsParams, getPromptContextAnalyticsParams, getPromptInputSource, goal, sessionId, preparePromptPayload, modelSupportsImage, queuedMediaSelection, effectiveModelIsAvailable, modelSelectionRefreshPending, effectiveSelectedModel?.id, effectiveSelectedModel?.providerKey, currentAgentId, props.contextAgentId, props.sessionId, props.showFolderSelector]);
   handleSubmitRef.current = handleSubmit;
 
   const handleSelectSkill = useCallback((skill: Skill) => {

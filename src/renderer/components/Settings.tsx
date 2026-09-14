@@ -6,6 +6,8 @@ import { AppSettingsAutoLaunchErrorCode } from '../../shared/appSettings/constan
 import { type AppUpdateInfo,type AppUpdateRuntimeState,AppUpdateSource,AppUpdateStatus } from '../../shared/appUpdate/constants';
 import {
   type BrowserWebAccessConfig,
+  BrowserWebSearchProvider,
+  type BrowserWebSearchProvider as BrowserWebSearchProviderValue,
   defaultBrowserWebAccessConfig,
   normalizeBrowserWebAccessConfig,
 } from '../../shared/browserWebAccess/constants';
@@ -60,8 +62,8 @@ import type {
 import { OpenClawSessionKeepAlive as OpenClawSessionKeepAliveValues } from '../types/cowork';
 import Modal from './common/Modal';
 import DreamingSettingsSection from './cowork/DreamingSettingsSection';
-import DshExperimentalSettings from './DshExperimentalSettings';
 import EmbeddingSettingsSection from './cowork/EmbeddingSettingsSection';
+import DshExperimentalSettings from './DshExperimentalSettings';
 import ErrorMessage from './ErrorMessage';
 import BrainIcon from './icons/BrainIcon';
 import EditIcon from './icons/EditIcon';
@@ -163,6 +165,22 @@ const formatBackupSize = (sizeBytes?: number): string => {
   }
   return `${value.toFixed(unitIndex === 0 ? 0 : 1)} ${units[unitIndex]}`;
 };
+
+const WEB_SEARCH_PROVIDER_CONFIG_KEYS: Partial<Record<BrowserWebSearchProviderValue, ProviderType>> = {
+  [BrowserWebSearchProvider.Gemini]: ProviderName.Gemini,
+  [BrowserWebSearchProvider.Grok]: ProviderName.Xai,
+  [BrowserWebSearchProvider.Minimax]: ProviderName.Minimax,
+};
+
+const getConfiguredWebSearchProviders = (
+  providers: ProvidersConfig,
+): BrowserWebSearchProviderValue[] => Object.entries(WEB_SEARCH_PROVIDER_CONFIG_KEYS)
+  .filter((entry): entry is [BrowserWebSearchProviderValue, ProviderType] => Boolean(entry[1]))
+  .filter(([, providerKey]) => {
+    const provider = providers[providerKey];
+    return Boolean(provider?.enabled && hasProviderAuthConfigured(providerKey, provider));
+  })
+  .map(([searchProvider]) => searchProvider);
 
 const normalizeProvidersForSettingsSave = (providers: ProvidersConfig): ProvidersConfig => (
   Object.fromEntries(
@@ -1434,6 +1452,7 @@ const Settings: React.FC<SettingsProps> = ({
   const [questionNotificationsEnabled, setQuestionNotificationsEnabled] = useState(true);
   const [browserWebAccess, setBrowserWebAccess] = useState<BrowserWebAccessConfig>(() => ({
     ...defaultBrowserWebAccessConfig,
+    webSearch: { ...defaultBrowserWebAccessConfig.webSearch },
     webFetch: { ...defaultBrowserWebAccessConfig.webFetch },
   }));
   const [isUpdatingAutoLaunch, setIsUpdatingAutoLaunch] = useState(false);
@@ -5527,6 +5546,7 @@ const Settings: React.FC<SettingsProps> = ({
         return (
           <BrowserWebAccessSettings
             value={browserWebAccess}
+            configuredWebSearchProviders={getConfiguredWebSearchProviders(providers)}
             onChange={setBrowserWebAccess}
           />
         );

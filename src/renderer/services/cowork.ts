@@ -14,6 +14,7 @@ import {
 import {
   COWORK_MESSAGE_PAGE_SIZE,
   COWORK_SESSION_PAGE_SIZE,
+  CoworkActivityStage,
   CoworkContextUsageRefreshMode,
   type CoworkContextUsageRefreshMode as CoworkContextUsageRefreshModeType,
   CoworkContextUsageSource,
@@ -43,6 +44,7 @@ import {
   markCompactionNotified,
   openBtwThread,
   prependMessages,
+  setActivity,
   setConfig,
   setContextCompacting,
   setContextMaintenance,
@@ -252,6 +254,35 @@ class CoworkService {
     // Clean up any existing listeners
     this.cleanupListeners();
 
+    const activityCleanup = cowork.onStreamActivity?.((activity) => {
+      const stateBeforeActivity = store.getState().cowork;
+      const currentSessionId = stateBeforeActivity.currentSessionId;
+      if (
+        currentSessionId?.startsWith('temp-')
+        && currentSessionId !== activity.sessionId
+        && !stateBeforeActivity.activityTimelineBySessionId[activity.sessionId]?.length
+      ) {
+        const pendingActivity = stateBeforeActivity.activityBySessionId[currentSessionId];
+        if (pendingActivity) {
+          store.dispatch(setActivity({
+            ...pendingActivity,
+            sessionId: activity.sessionId,
+            runId: activity.runId,
+          }));
+        }
+      }
+      store.dispatch(setActivity(activity));
+      if (currentSessionId?.startsWith('temp-') && currentSessionId !== activity.sessionId) {
+        store.dispatch(setActivity({
+          ...activity,
+          sessionId: currentSessionId,
+        }));
+      }
+    });
+    if (activityCleanup) {
+      this.streamListenerCleanups.push(activityCleanup);
+    }
+
     // Message listener - also check if session exists (for IM-created sessions)
     const messageCleanup = cowork.onStreamMessage(async ({ sessionId, message, beforeMessageId }) => {
       // Debug: log user messages to check if imageAttachments are preserved
@@ -446,6 +477,13 @@ class CoworkService {
 
     // Complete listener
     const completeCleanup = cowork.onStreamComplete(({ sessionId }) => {
+      const currentActivity = store.getState().cowork.activityBySessionId[sessionId];
+      store.dispatch(setActivity({
+        sessionId,
+        runId: currentActivity?.runId,
+        stage: CoworkActivityStage.Completed,
+        timestamp: Date.now(),
+      }));
       store.dispatch(updateSessionStatus({ sessionId, status: 'completed' }));
       this.setCurrentSessionStreaming(sessionId, false, 'stream_complete');
       this.scheduleFinalContextUsageRefresh(sessionId, true);
@@ -464,6 +502,13 @@ class CoworkService {
         }));
         return;
       }
+      const currentActivity = store.getState().cowork.activityBySessionId[sessionId];
+      store.dispatch(setActivity({
+        sessionId,
+        runId: currentActivity?.runId,
+        stage: CoworkActivityStage.Failed,
+        timestamp: Date.now(),
+      }));
       store.dispatch(updateSessionStatus({ sessionId, status: 'error' }));
       this.setCurrentSessionStreaming(sessionId, false, 'stream_error');
       this.queuedFollowUpCoordinator.handleSessionError(sessionId);
@@ -1051,6 +1096,14 @@ class CoworkService {
     }
 
     store.dispatch(setStreaming(true));
+    const pendingSessionId = store.getState().cowork.currentSessionId;
+    if (pendingSessionId) {
+      store.dispatch(setActivity({
+        sessionId: pendingSessionId,
+        stage: CoworkActivityStage.PreparingRequest,
+        timestamp: Date.now(),
+      }));
+    }
 
     const result = await cowork.startSession(options);
     if (result.success && result.session) {
@@ -1074,6 +1127,13 @@ class CoworkService {
     }
 
     store.dispatch(setStreaming(false));
+    if (pendingSessionId) {
+      store.dispatch(setActivity({
+        sessionId: pendingSessionId,
+        stage: CoworkActivityStage.Failed,
+        timestamp: Date.now(),
+      }));
+    }
     console.error('Failed to start session:', result.error);
     return { session: null, error: result.error };
   }
@@ -1096,6 +1156,11 @@ class CoworkService {
 
     this.setCurrentSessionStreaming(options.sessionId, true, 'continue_session_requested');
     store.dispatch(updateSessionStatus({ sessionId: options.sessionId, status: 'running' }));
+    store.dispatch(setActivity({
+      sessionId: options.sessionId,
+      stage: CoworkActivityStage.PreparingRequest,
+      timestamp: Date.now(),
+    }));
 
     const result = await cowork.continueSession({
       sessionId: options.sessionId,
@@ -1113,6 +1178,13 @@ class CoworkService {
       browserAnnotations: options.browserAnnotations,
     });
     if (!result.success) {
+      const currentActivity = store.getState().cowork.activityBySessionId[options.sessionId];
+      store.dispatch(setActivity({
+        sessionId: options.sessionId,
+        runId: currentActivity?.runId,
+        stage: CoworkActivityStage.Failed,
+        timestamp: Date.now(),
+      }));
       this.setCurrentSessionStreaming(options.sessionId, false, 'continue_session_failed');
       if (result.engineStatus) {
         this.notifyOpenClawStatus(result.engineStatus);

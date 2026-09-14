@@ -1,3 +1,4 @@
+import { AgentId } from '../../shared/agent';
 import type {
   KitReference,
   ResolvedKitCapabilities,
@@ -15,6 +16,21 @@ export interface CoworkCapabilitySelection {
   kitReferences: KitReference[];
   resolvedKitCapabilities: ResolvedKitCapabilities;
 }
+
+export const resolveCoworkRuntimeSkillFilter = (
+  agentId: string,
+  runtimeSkillIds: string[],
+  isPlanMode: boolean,
+): string[] | undefined => {
+  if (isPlanMode) {
+    return [];
+  }
+  if (runtimeSkillIds.length > 0) {
+    return runtimeSkillIds;
+  }
+
+  return agentId === AgentId.Main ? [] : undefined;
+};
 
 export const buildCoworkCapabilitySelection = (
   skillIds: string[],

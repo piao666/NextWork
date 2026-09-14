@@ -743,7 +743,8 @@ test('ensureDefaultIdentity: overwrites the engine English scaffold with the Chi
     ensureDefaultIdentity(dir);
 
     const written = fs.readFileSync(filePath, 'utf8');
-    expect(written).toContain('你的名字是 NextWork');
+    expect(written).toContain('## Role');
+    expect(written).toContain('全场景通用智能协作助手');
     expect(written).not.toContain('_Fill this in during your first conversation_');
     // The lingering bootstrap script is removed so the English first-run
     // ritual can never fire again.
@@ -763,7 +764,8 @@ test('ensureDefaultIdentity: writes the Chinese default into a missing file and 
     ensureDefaultIdentity(dir);
 
     const written = fs.readFileSync(filePath, 'utf8');
-    expect(written).toContain('你的名字是 NextWork');
+    expect(written).toContain('## Role');
+    expect(written).toContain('全场景通用智能协作助手');
     expect(fs.existsSync(bootstrapPath)).toBe(false);
   } finally {
     cleanupDir(dir);
@@ -779,7 +781,50 @@ test('ensureDefaultIdentity: empty identity file is treated as uninitialized', (
     ensureDefaultIdentity(dir);
 
     const written = fs.readFileSync(filePath, 'utf8');
-    expect(written).toContain('你的名字是 NextWork');
+    expect(written).toContain('## Role');
+    expect(written).toContain('全场景通用智能协作助手');
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('ensureDefaultIdentity: migrates the legacy generated identity without touching user content', () => {
+  const dir = makeTmpDir();
+  try {
+    const filePath = identityFilePath(dir);
+    fs.writeFileSync(
+      filePath,
+      '你的名字是 NextWork，一个由卓世科技开发的全场景个人助理 Agent。你 7×24 小时在线，能够自主处理日常生产力任务，包括数据分析、PPT 制作、视频生成、文档撰写、信息搜索、邮件工作流、定时任务等。你和用户共享同一个工作空间，协同完成用户的目标。',
+      'utf8',
+    );
+
+    ensureDefaultIdentity(dir);
+
+    const written = fs.readFileSync(filePath, 'utf8');
+    expect(written).toContain('## Primary Goal');
+    expect(written).not.toContain('卓世科技');
+    expect(written).not.toContain('7×24');
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('ensureDefaultIdentity: removes only the pristine OpenClaw SOUL persona', () => {
+  const dir = makeTmpDir();
+  try {
+    const soulPath = path.join(dir, 'SOUL.md');
+    fs.writeFileSync(soulPath, [
+      '# SOUL.md - Who You Are',
+      '',
+      "_You're not a chatbot. You're becoming someone._",
+      '',
+      '## Core Truths',
+      'Default runtime persona.',
+    ].join('\n'), 'utf8');
+
+    ensureDefaultIdentity(dir);
+
+    expect(fs.readFileSync(soulPath, 'utf8')).toBe('');
   } finally {
     cleanupDir(dir);
   }

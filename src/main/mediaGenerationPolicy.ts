@@ -9,6 +9,27 @@ export const NextclawMediaGenerationTool = {
   Video: 'nextclaw_video_generate',
 } as const;
 
+export const MediaGenerationRequestHeader = {
+  ContentType: 'Content-Type',
+  IdempotencyKey: 'Idempotency-Key',
+} as const;
+
+export const buildMediaGenerationRequestHeaders = (
+  idempotencyKey: string,
+): Record<string, string> => ({
+  [MediaGenerationRequestHeader.ContentType]: 'application/json',
+  [MediaGenerationRequestHeader.IdempotencyKey]: idempotencyKey,
+});
+
+export const MediaGenerationSkillId = {
+  QwenImage: 'qwen-image',
+  Seedance: 'seedance',
+  Seedream: 'seedream',
+} as const;
+export type MediaGenerationSkillId = typeof MediaGenerationSkillId[keyof typeof MediaGenerationSkillId];
+
+const MEDIA_GENERATION_SKILL_IDS = new Set<string>(Object.values(MediaGenerationSkillId));
+
 const normalizeMediaToolName = (value: string): string => value.trim().toLowerCase();
 
 export const isImageMediaGenerationTool = (tool: string): boolean => {
@@ -52,6 +73,26 @@ export type MediaSelectionState = {
   modelName?: string;
   imageModelId?: string;
   videoModelId?: string;
+};
+
+export const isMediaGenerationSkillId = (skillId: string): boolean =>
+  MEDIA_GENERATION_SKILL_IDS.has(skillId.trim().toLowerCase());
+
+export const hasActiveMediaGenerationSelection = (
+  selection?: MediaSelectionState,
+): boolean => Boolean(selection && selection.mode !== MediaSelectionMode.None);
+
+export const resolveMediaExclusiveSkillFilter = (input: {
+  skillFilter?: string[];
+  agentSkillIds?: string[];
+  selection?: MediaSelectionState;
+}): string[] | undefined => {
+  if (!hasActiveMediaGenerationSelection(input.selection)) {
+    return input.skillFilter;
+  }
+
+  const effectiveSkillIds = input.skillFilter ?? input.agentSkillIds ?? [];
+  return effectiveSkillIds.filter(skillId => !isMediaGenerationSkillId(skillId));
 };
 
 export type MediaGenerationGateResult =

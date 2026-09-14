@@ -1,9 +1,10 @@
-import { test, expect } from 'vitest';
+import { expect,test } from 'vitest';
+
+import {
+BindingKind, DeliveryChannel, DeliveryMode,   OriginKind, SessionTarget,
+} from '../constants';
 import { makeModel } from '../fixtures';
 import { CoworkTaskPolicy } from './coworkPolicy';
-import {
-  OriginKind, BindingKind, DeliveryMode, DeliveryChannel, SessionTarget,
-} from '../constants';
 
 test('CoworkPolicy.getCreateDefaults: with cowork origin -> sessionTarget main + channel last', () => {
   const policy = new CoworkTaskPolicy();
@@ -69,11 +70,21 @@ test('CoworkPolicy.onDeliveryChanged: webhook delivery -> binding still unchange
   expect(result.binding).toEqual(draft.binding);
 });
 
-test('CoworkPolicy.toWireBinding: ui_session binding -> managed sessionKey', () => {
+test('CoworkPolicy.toWireBinding: ui_session binding -> persistent managed session target', () => {
   const policy = new CoworkTaskPolicy();
   const result = policy.toWireBinding({ kind: BindingKind.UISession, sessionId: 'sess-x' });
-  expect(result.sessionTarget).toBe(SessionTarget.Main);
+  expect(result.sessionTarget).toBe('session:agent:main:lobsterai:sess-x');
   expect(result.sessionKey).toBe('agent:main:lobsterai:sess-x');
+});
+
+test('CoworkPolicy.toWireBinding: uses the task agent for a UI session', () => {
+  const policy = new CoworkTaskPolicy();
+  const result = policy.toWireBinding(
+    { kind: BindingKind.UISession, sessionId: 'sess-x' },
+    'research-agent',
+  );
+  expect(result.sessionTarget).toBe('session:agent:research-agent:lobsterai:sess-x');
+  expect(result.sessionKey).toBe('agent:research-agent:lobsterai:sess-x');
 });
 
 test('CoworkPolicy.toWireBinding: session_key binding -> isolated + original sessionKey', () => {

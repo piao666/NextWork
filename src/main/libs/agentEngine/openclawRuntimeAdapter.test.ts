@@ -4063,6 +4063,67 @@ test('continueSession sends the session cwd to OpenClaw chat.send', async () => 
   });
 });
 
+test('continueSession keeps an ordinary question free of turn capability policy', async () => {
+  const { adapter, requests } = createRunTurnAdapter();
+
+  await adapter.continueSession('session-1', '解释一下 React 的状态更新机制', {
+    skillIds: [],
+  });
+
+  const chatSend = requests.find(request => request.method === 'chat.send');
+  expect(chatSend?.params.message).not.toContain('[Turn capability policy]');
+  expect(chatSend?.params.message).not.toContain('## Office 文件');
+});
+
+test('continueSession injects Office policy only for the current Office request', async () => {
+  const { adapter, requests } = createRunTurnAdapter({
+    sessionCwd: '/tmp/lobsterai-selected-project',
+  });
+
+  await adapter.continueSession('session-1', '把这份内容制作成 Word', {
+    skillIds: ['docx'],
+  });
+
+  const chatSend = requests.find(request => request.method === 'chat.send');
+  expect(chatSend?.params.message).toContain('[Turn capability policy]');
+  expect(chatSend?.params.message).toContain('## Office 文件');
+  expect(chatSend?.params.message).toContain('最终成果必须保存在会话工作目录中');
+  expect(chatSend?.params).toMatchObject({
+    cwd: path.resolve('/tmp/lobsterai-selected-project'),
+    skillFilter: ['docx'],
+  });
+});
+
+test('continueSession forwards an explicit skill filter to OpenClaw chat.send', async () => {
+  const { adapter, requests } = createRunTurnAdapter();
+
+  await adapter.continueSession('session-1', 'analyze the spreadsheet', {
+    skillIds: ['xlsx'],
+  });
+
+  const chatSend = requests.find(request => request.method === 'chat.send');
+  expect(chatSend?.params).toMatchObject({ skillFilter: ['xlsx'] });
+});
+
+test('continueSession preserves an explicit empty skill filter', async () => {
+  const { adapter, requests } = createRunTurnAdapter();
+
+  await adapter.continueSession('session-1', 'answer directly', { skillIds: [] });
+
+  const chatSend = requests.find(request => request.method === 'chat.send');
+  expect(chatSend?.params).toHaveProperty('skillFilter');
+  expect(chatSend?.params.skillFilter).toEqual([]);
+});
+
+test('continueSession omits the skill filter when agent defaults should apply', async () => {
+  const { adapter, requests } = createRunTurnAdapter();
+
+  await adapter.continueSession('session-1', 'use the agent defaults');
+
+  const chatSend = requests.find(request => request.method === 'chat.send');
+  expect(chatSend?.params).not.toHaveProperty('skillFilter');
+});
+
 test('continueSession clears the pending turn when chat.send fails immediately', async () => {
   const { adapter } = createRunTurnAdapter({
     chatSendError: new Error('attachment image: exceeds size limit'),
@@ -6532,6 +6593,67 @@ test('delivered cron event syncs the resolved delivery mirror conversation', asy
   }
 });
 
+test('finished cron event syncs its persistent managed UI session', async () => {
+  vi.useFakeTimers();
+  try {
+    const { session, store } = createReconcileStore([]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    const syncSessionHistory = vi.fn().mockResolvedValue(undefined);
+    adapter.syncSessionHistoryFromGateway = syncSessionHistory;
+
+    adapter.handleGatewayEvent({
+      event: 'cron',
+      payload: {
+        action: 'finished',
+        status: 'error',
+        error: 'LLM request timed out',
+        job: {
+          sessionTarget: `session:${sessionKey}`,
+          sessionKey,
+        },
+      },
+    });
+
+    expect(syncSessionHistory).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(syncSessionHistory).toHaveBeenCalledWith(session.id, sessionKey);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('finished isolated cron event syncs the stable scheduled-task conversation', async () => {
+  vi.useFakeTimers();
+  try {
+    const { session, store } = createReconcileStore([], { sessionId: 'cron-session-1' });
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const cronSessionKey = 'agent:main:cron:job-1:run:run-1';
+    const resolveCronSession = vi.fn(() => session.id);
+    const syncSessionHistory = vi.fn().mockResolvedValue(undefined);
+    adapter.channelSessionSync = {
+      resolveOrCreateCronSession: resolveCronSession,
+    } as never;
+    adapter.syncSessionHistoryFromGateway = syncSessionHistory;
+
+    adapter.handleGatewayEvent({
+      event: 'cron',
+      payload: {
+        action: 'finished',
+        status: 'ok',
+        sessionKey: cronSessionKey,
+        job: { sessionTarget: 'isolated' },
+      },
+    });
+
+    expect(resolveCronSession).toHaveBeenCalledWith(cronSessionKey);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(syncSessionHistory).toHaveBeenCalledWith(session.id, cronSessionKey);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 test('late event for a closed run does not recreate a managed session turn', () => {
   const { session, store } = createReconcileStore([
     { id: 'msg-1', type: 'user', content: 'hello', timestamp: 1, metadata: {} },
@@ -7005,6 +7127,11 @@ test('tool-use chat final inserts later tools after the preceding assistant segm
       'assistant',
     ]);
     expect(session.messages[1].content).toBe('Verify:');
+    expect(session.messages[1].metadata).toMatchObject({
+      isStreaming: false,
+      isFinal: true,
+      isCommentary: true,
+    });
     expect(session.messages[4].content).toBe('Done.');
     expect(session.messages[4].metadata).toMatchObject({
       isStreaming: false,

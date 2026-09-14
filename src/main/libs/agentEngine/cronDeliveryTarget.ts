@@ -51,3 +51,26 @@ export function extractCronDeliveredTarget(payload: unknown): CronDeliveredTarge
     ...(agentId ? { agentId } : {}),
   };
 }
+
+/** Returns the execution transcript key that should be reconciled after a cron run. */
+export function extractCronFinishedSessionKey(payload: unknown): string | null {
+  if (!isRecord(payload) || payload.action !== 'finished') return null;
+  if (extractCronDeliveredTarget(payload)) return null;
+
+  const job = isRecord(payload.job) ? payload.job : null;
+  const sessionTarget = typeof job?.sessionTarget === 'string' ? job.sessionTarget.trim() : '';
+  if (sessionTarget.startsWith('session:')) {
+    const persistentKey = sessionTarget.slice('session:'.length).trim();
+    if (persistentKey) return persistentKey;
+  }
+
+  const jobSessionKey = typeof job?.sessionKey === 'string' ? job.sessionKey.trim() : '';
+  if ((sessionTarget === 'current' || sessionTarget === 'main') && jobSessionKey) {
+    return jobSessionKey;
+  }
+
+  const eventSessionKey = typeof payload.sessionKey === 'string' ? payload.sessionKey.trim() : '';
+  if (eventSessionKey) return eventSessionKey;
+
+  return jobSessionKey || null;
+}

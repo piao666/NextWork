@@ -53,7 +53,18 @@ export const SessionTarget = {
   Main: 'main',
   Isolated: 'isolated',
 } as const;
-export type SessionTarget = typeof SessionTarget[keyof typeof SessionTarget];
+export const SessionTargetPrefix = {
+  Persistent: 'session:',
+} as const;
+export type PersistentSessionTarget = `${typeof SessionTargetPrefix.Persistent}${string}`;
+export type SessionTarget =
+  | typeof SessionTarget.Main
+  | typeof SessionTarget.Isolated
+  | PersistentSessionTarget;
+
+export function buildPersistentSessionTarget(sessionKey: string): PersistentSessionTarget {
+  return `${SessionTargetPrefix.Persistent}${sessionKey.trim()}`;
+}
 
 // 鈹€鈹€鈹€ Wake Mode 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 export const WakeMode = {

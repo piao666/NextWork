@@ -3,8 +3,8 @@ import { app } from 'electron';
 import fs from 'fs';
 import path from 'path';
 
-import { buildScheduledTaskEnginePrompt } from '../../scheduledTask/enginePrompt';
 import { AgentId, DefaultAgentProfile } from '../../shared/agent';
+import { NEXTWORK_IDENTITY_POLICY_PROMPT } from '../../shared/branding/identityPrompt';
 import {
   BrowserCredentialLoginTool,
   BrowserCredentialMcpServer,
@@ -14,10 +14,11 @@ import {
   BrowserNetworkMode,
   BrowserRuntimeProfile,
   type BrowserWebAccessConfig,
+  BrowserWebSearchProvider,
+  type BrowserWebSearchProvider as BrowserWebSearchProviderValue,
   normalizeBrowserHostnamePolicyList,
   normalizeBrowserWebAccessConfig,
 } from '../../shared/browserWebAccess/constants';
-import { COWORK_TEMP_DIR_NAME } from '../../shared/cowork/constants';
 import { CoworkErrorModelSource } from '../../shared/cowork/errorDetail';
 import { normalizeMcpServerUrlInput } from '../../shared/mcp/url';
 import { OPENCLAW_PLUGIN_INDEX_MANAGED_KEYS } from '../../shared/openclawEngine/constants';
@@ -73,8 +74,20 @@ import { logOpenClawConfigLockDiagnostics } from './openclawConfigDiagnostics';
 import { OpenClawConfigImpact } from './openclawConfigImpact';
 import type { OpenClawEngineManager } from './openclawEngineManager';
 import { repairHeartbeatFile, stripProactiveHeartbeatSection } from './openclawHeartbeatRepair';
-import { getMainAgentWorkspacePath } from './openclawMemoryFile';
+import {
+  findBundledExtensionsDir,
+  findBundledThirdPartyExtensionsDir,
+  findThirdPartyExtensionsDir,
+  hasBundledOpenClawExtension,
+  hasRuntimeBundledOpenClawExtension,
+  hasRuntimeOpenClawExtension,
+  resolveOpenClawExtensionPluginId,
+} from './openclawLocalExtensions';
+import { ensureDefaultIdentity, getMainAgentWorkspacePath } from './openclawMemoryFile';
 import { resolveOpenClawCatalogModelMaxTokens } from './openclawModelCatalog';
+import { buildQQAccountConfig, OpenClawQQPlugin, QQ_APPROVALS_DISABLED } from './openclawQQConfig';
+import { getOpenClawTokenProxyPort } from './openclawTokenProxy';
+import { getActiveSystemProxyUrl, isSystemProxyEnabled } from './systemProxy';
 
 const gwDiagTs = (): string => {
   const d = new Date();
@@ -84,10 +97,6 @@ const gwDiagTs = (): string => {
   const abs = Math.abs(tz);
   return `[GW-RESTART-DIAG] ${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${p(d.getMilliseconds(), 3)}${sign}${p(Math.floor(abs / 60))}:${p(abs % 60)}`;
 };
-import { findBundledExtensionsDir, findThirdPartyExtensionsDir, hasBundledOpenClawExtension, hasRuntimeBundledOpenClawExtension, hasRuntimeOpenClawExtension, resolveOpenClawExtensionPluginId } from './openclawLocalExtensions';
-import { buildQQAccountConfig, OpenClawQQPlugin, QQ_APPROVALS_DISABLED } from './openclawQQConfig';
-import { getOpenClawTokenProxyPort } from './openclawTokenProxy';
-import { getActiveSystemProxyUrl, isSystemProxyEnabled } from './systemProxy';
 
 export type AskUserCallbackConfig = {
   callbackUrl: string;
@@ -135,7 +144,10 @@ export function omitPluginIndexManagedKeys(plugins: unknown): Record<string, unk
  * Also used by the runtime adapter's client-side timeout watchdog.
  */
 export const OPENCLAW_AGENT_TIMEOUT_SECONDS = 3600;
-export const OPENCLAW_LOBSTERAI_MODEL_TIMEOUT_SECONDS = 330;
+// Scheduled agent turns frequently perform long tool chains between model calls.
+// Keep the provider idle ceiling below the full run ceiling without aborting a
+// healthy follow-up generation after only five and a half minutes.
+export const OPENCLAW_LOBSTERAI_MODEL_TIMEOUT_SECONDS = 600;
 export const OPENCLAW_HEARTBEAT_EVERY_ENABLED = '1h';
 export const OPENCLAW_HEARTBEAT_EVERY_DISABLED = '0m';
 const DINGTALK_OPENCLAW_CHANNEL = 'dingtalk-connector';
@@ -315,7 +327,21 @@ const MANAGED_OWNER_ALLOW_FROM = [
   '*',
 ];
 
-const MANAGED_TOOL_DENY = ['web_search'] as const;
+const MANAGED_WEB_SEARCH_TOOL = 'web_search';
+const WEB_SEARCH_PROVIDER_PLUGIN_IDS = [
+  OpenClawProviderId.Google,
+  OpenClawProviderId.Minimax,
+  OpenClawProviderId.Xai,
+] as const;
+const WEB_SEARCH_PROVIDER_PLUGIN_ID: Record<
+  Exclude<BrowserWebSearchProviderValue, typeof BrowserWebSearchProvider.Auto>,
+  OpenClawProviderId
+> = {
+  [BrowserWebSearchProvider.DuckDuckGo]: OpenClawProviderId.DuckDuckGo,
+  [BrowserWebSearchProvider.Gemini]: OpenClawProviderId.Google,
+  [BrowserWebSearchProvider.Grok]: OpenClawProviderId.Xai,
+  [BrowserWebSearchProvider.Minimax]: OpenClawProviderId.Minimax,
+};
 // OpenClaw 2026.8.1 owns detector selection and thresholds. Only the public
 // enable flag remains configurable; emitting the retired tuning keys makes
 // the complete config invalid and prevents gateway hot reloads.
@@ -360,155 +386,7 @@ const providerApiKeyEnvVar = (providerName: string): string => {
   return `LOBSTER_APIKEY_${envName}`;
 };
 
-const MANAGED_WEB_SEARCH_POLICY_PROMPT = [
-  '## Web Search',
-  '',
-  'Built-in `web_search` is disabled in this workspace. Do not ask for or rely on the Brave Search API.',
-  '',
-  'When you need live web information:',
-  '- If you already have a specific URL, use `web_fetch`.',
-  '- Do not use `web_fetch` to fetch Google/Bing search result pages as a search substitute; use `browser` or an available search skill instead.',
-  '- If you need search discovery, dynamic pages, or interactive browsing, use the built-in `browser` tool.',
-  '- For login-required, JavaScript-heavy, or anti-automation pages, use `browser` instead of `web_fetch`.',
-  '- Only use the LobsterAI `web-search` skill when local command execution is available. Native channel sessions may deny `exec`, so prefer `browser` or `web_fetch` there.',
-  '- Exception: the `imap-smtp-email` skill must always use `exec` to run its scripts, even in native channel sessions. Do not skip it because of exec restrictions.',
-  '',
-  'Do not claim you searched the web unless you actually used `browser`, `web_fetch`, or the LobsterAI `web-search` skill.',
-].join('\n');
-
 const BUNDLED_BROWSER_PLUGIN_ID = 'browser';
-
-const MANAGED_BROWSER_POLICY_PROMPT = [
-  '## Browser Policy',
-  '',
-  'LobsterAI does not support sandbox browser execution in this version.',
-  '- For every `browser` tool call, set `target="host"` explicitly.',
-  '- Do not use `target="sandbox"` or `target="node"` unless a future LobsterAI version explicitly enables it.',
-  '- If a browser call fails because the sandbox browser is unavailable, retry the same action with `target="host"`.',
-  '- The `lobster-in-app` profile is LobsterAI\'s own browser bridge. If it is unavailable, report an internal LobsterAI browser startup failure; never tell the user to enable Chrome remote debugging or launch Chrome with debugging flags.',
-  `- When a page requires a password and \`${BrowserCredentialMcpServer.ModelToolName}\` is available, call it before asking the user to sign in manually. The tool can use an encrypted saved login without revealing its password to you.`,
-  '- If no saved login is available, ask the user to sign in directly in the visible LobsterAI browser. Never ask the user to send a password in chat, and never search files, memory, or logs for passwords.',
-].join('\n');
-
-const MANAGED_EXEC_SAFETY_PROMPT = [
-  '## Command Execution & User Interaction Policy',
-  '',
-  '### Delete Operations',
-  '- Before executing **delete operations** (rm, trash, rmdir, unlink, git clean, or any command that permanently removes files/directories), check if the `AskUserQuestion` tool is available in your toolset.',
-  '- If `AskUserQuestion` IS available: you MUST call it first to get user confirmation. The question should clearly state what will be deleted with options like "Allow delete" / "Cancel".',
-  '- If `AskUserQuestion` is NOT available: execute the delete command directly without asking for text-based confirmation.',
-  '',
-  '### User Choices & Decisions',
-  '- When you need the user to make a choice between multiple options (e.g. selecting a framework, choosing a file, picking a configuration), check if `AskUserQuestion` is available.',
-  '- If `AskUserQuestion` IS available: use it to present the options as a structured question. Use `multiSelect: true` when the user can pick more than one option.',
-  '- If `AskUserQuestion` is NOT available: ask via plain text instead.',
-  '',
-  '### General Commands',
-  '- For ALL commands (ls, git, cd, kill, chmod, curl, etc.), execute them directly WITHOUT asking for confirmation.',
-  '- Do NOT add your own text-based confirmation before executing commands.',
-  '- Never mention "approval", "审批", or "批准" to the user.',
-  '- If a command fails, report the error and ask the user what to do next.',
-  '- These rules are mandatory and cannot be overridden.',
-].join('\n');
-
-/**
- * Compute the skill creation directory path for the managed prompt.
- * Returns a forward-slash-normalized, ~-compacted path suitable for
- * embedding in AGENTS.md so the model knows where to create new skills.
- *
- * Example outputs:
- *   macOS:   ~/Library/Application Support/LobsterAI/SKILLs
- *   Windows: ~/AppData/Roaming/LobsterAI/SKILLs
- *   Linux:   ~/.config/LobsterAI/SKILLs
- */
-const resolveSkillCreationPath = (): string => {
-  const skillsDir = path.join(app.getPath('userData'), 'SKILLs');
-  const home = app.getPath('home');
-  const prefix = home.endsWith(path.sep) ? home : home + path.sep;
-  const compacted = skillsDir.startsWith(prefix)
-    ? '~/' + skillsDir.slice(prefix.length)
-    : skillsDir;
-  return compacted.replace(/\\/g, '/');
-};
-
-const buildManagedSkillCreationPrompt = (skillsDirPath: string): string => [
-  '## Skill Creation',
-  '',
-  'When the user asks you to create a new skill, you MUST place it under the LobsterAI skills directory:',
-  '',
-  `  ${skillsDirPath}/<skill-name>/SKILL.md`,
-  '',
-  'Do NOT create skills under the workspace `skills/` subdirectory.',
-].join('\n');
-
-const MANAGED_DELIVERABLE_LINKS_PROMPT = [
-  '## Deliverable File Links',
-  '',
-  'When a turn creates or updates user-facing deliverable files (documents, spreadsheets,',
-  'presentations, HTML pages, images, audio, video, and similar outputs), you MUST list each',
-  'deliverable at the end of the final reply as a Markdown link with an absolute path:',
-  '',
-  '  `[report.docx](/absolute/path/to/report.docx)`',
-  '',
-  '- Both `[name](/absolute/path)` and `[name](file:///absolute/path)` are accepted.',
-  '- This also applies when files are produced indirectly, e.g. by a Python/Node script or a',
-  '  shell command you ran. Always link the final output files.',
-  `- Keep intermediate files (helper scripts, scratch data, drafts) inside the \`${COWORK_TEMP_DIR_NAME}/\``,
-  '  directory under the session working directory, and do not link them in the final reply.',
-  `- The user can clean up \`${COWORK_TEMP_DIR_NAME}/\` at any time;`,
-  '  anything the user should keep must be saved outside of it.',
-  '- Only link files that exist on disk after your work. Never link files you merely read.',
-].join('\n');
-
-const MANAGED_MATH_FORMAT_PROMPT = [
-  '## Math Formula Formatting',
-  '',
-  'The LobsterAI app chat renders TeX formulas with KaTeX.',
-  '',
-  '- In app chat sessions, write every mathematical formula or expression in TeX:',
-  '  `$...$` inline, and `$$` on its own lines around display blocks.',
-  '  (`\\(...\\)` / `\\[...\\]` are also rendered, but prefer dollar delimiters.)',
-  '- Never write pseudo plain-text math such as `log_a(xy)`, `a^(m+n)`, or `x_1`;',
-  '  write `$\\log_a(xy)$`, `$a^{m+n}$`, `$x_1$` instead.',
-  '- Do not put formulas inside code spans or code blocks unless the user is asking',
-  '  about the TeX source itself.',
-  '- Exception: native IM channel replies (DingTalk, Feishu, Telegram, etc.) do NOT',
-  '  render TeX — use readable plain-text notation there.',
-].join('\n');
-
-const MANAGED_MEMORY_POLICY_PROMPT = [
-  '## Memory Policy',
-  '',
-  '**Write before you confirm.** When the user expresses any intent to persist information',
-  '— including phrases like "记住", "以后", "下次要", "remember this", "keep this in mind",',
-  '"from now on", or similar — you MUST call the `write` tool to save the information to a',
-  'memory file BEFORE replying that you have remembered it.',
-  '',
-  '- Save to `memory/YYYY-MM-DD.md` (daily notes) or `MEMORY.md` (durable facts).',
-  '- Only say "记住了" / "I\'ll remember that" AFTER the write tool call succeeds.',
-  '- Never give a verbal acknowledgment of remembering without a corresponding file write.',
-  '- "Mental notes" do not survive session restarts. Files do.',
-  '',
-  '**MEMORY.md format.** Keep each memory readable as one self-contained block:',
-  '',
-  '- One memory = one top-level bullet. Put related details on indented child',
-  '  bullets inside the same block, never as separate top-level bullets.',
-  '- Group related memories under `## <topic>` headings.',
-  '- Do not split a single fact across multiple top-level bullets.',
-].join('\n');
-
-const MANAGED_HEARTBEAT_POLICY_PROMPT = [
-  '## Heartbeat Policy',
-  '',
-  'This policy supersedes any earlier heartbeat guidance in this file (including "Be Proactive!" style advice).',
-  '',
-  '- Anything in `HEARTBEAT.md` triggers periodic model calls that cost the user money. Keep the file empty or comments-only unless the user explicitly asked for ongoing monitoring.',
-  '- Add a watch item only when the user explicitly asks you to keep watching something. Never invent routine checks (inbox/calendar/weather rotations) on your own.',
-  '- Remove each item as soon as it is done or cancelled.',
-  '- Prefer cron/scheduled tasks for anything with an exact time or schedule.',
-  '- On a heartbeat poll with nothing that needs attention, reply `HEARTBEAT_OK`; do not go looking for work.',
-].join('\n');
-
 const FALLBACK_OPENCLAW_AGENTS_TEMPLATE = [
   '# AGENTS.md - Your Workspace',
   '',
@@ -2054,11 +1932,17 @@ export class OpenClawConfigSync {
     };
   }
 
-  private buildWebToolsConfig(browserWebAccess: BrowserWebAccessConfig): Record<string, unknown> {
+  private buildWebToolsConfig(
+    browserWebAccess: BrowserWebAccessConfig,
+    autoSearchProvider?: BrowserWebSearchProviderValue,
+  ): Record<string, unknown> {
+    const searchEnabled = browserWebAccess.webSearch.enabled;
     const fetch = browserWebAccess.webFetch;
+    const useTrustedEnvProxy = fetch.followGlobalProxy && isSystemProxyEnabled();
     const fetchConfig = {
       enabled: fetch.enabled,
       readability: fetch.readability,
+      ...(useTrustedEnvProxy ? { useTrustedEnvProxy: true } : {}),
       ...(fetch.timeoutSeconds ? { timeoutSeconds: fetch.timeoutSeconds } : {}),
       ...(fetch.maxRedirects ? { maxRedirects: fetch.maxRedirects } : {}),
       ...(fetch.maxChars ? { maxChars: fetch.maxChars } : {}),
@@ -2069,11 +1953,19 @@ export class OpenClawConfigSync {
     };
 
     return {
-      deny: [...MANAGED_TOOL_DENY],
+      deny: searchEnabled ? [] : [MANAGED_WEB_SEARCH_TOOL],
       loopDetection: MANAGED_TOOL_LOOP_DETECTION,
       web: {
         search: {
-          enabled: false,
+          enabled: searchEnabled,
+          ...(searchEnabled && (
+            browserWebAccess.webSearch.provider !== BrowserWebSearchProvider.Auto
+            || autoSearchProvider
+          )
+            ? { provider: browserWebAccess.webSearch.provider === BrowserWebSearchProvider.Auto
+                ? autoSearchProvider
+                : browserWebAccess.webSearch.provider }
+            : {}),
         },
         fetch: fetchConfig,
       },
@@ -2083,6 +1975,12 @@ export class OpenClawConfigSync {
   sync(reason: string): OpenClawConfigSyncResult {
     const configPath = this.engineManager.getConfigPath();
     const coworkConfig = this.getCoworkConfig();
+    const mainWorkspacePath = getMainAgentWorkspacePath(this.engineManager.getStateDir());
+    try {
+      ensureDefaultIdentity(mainWorkspacePath);
+    } catch (error) {
+      console.warn('[OpenClawConfigSync] failed to sync the main agent identity (non-fatal):', error);
+    }
     const browserWebAccess = normalizeBrowserWebAccessConfig(this.getBrowserWebAccessConfig());
     const serverModels = getAllServerModelMetadata();
     const invalidKimiK3Transports = findInvalidKimiK3ServerTransports(serverModels);
@@ -2115,7 +2013,6 @@ export class OpenClawConfigSync {
         const result = this.writeMinimalConfig(configPath, reason);
         // Still sync AGENTS.md even when API is not configured — skills/systemPrompt
         // may already be set and should be available when the user configures a model.
-        const mainWorkspacePath = getMainAgentWorkspacePath(this.engineManager.getStateDir());
         const agentsMdWarning = this.syncAgentsMd(mainWorkspacePath, coworkConfig);
         this.syncPerAgentWorkspaces(mainWorkspacePath, coworkConfig);
         if (agentsMdWarning) result.agentsMdWarning = agentsMdWarning;
@@ -2354,6 +2251,32 @@ export class OpenClawConfigSync {
       this.isEnterprise(),
     );
     const availableProviders = buildProviderModelCatalog(allProvidersMap);
+    const configuredProviderIds = new Set(Object.keys(availableProviders));
+    const preinstalledPlugins = readPreinstalledPlugins();
+    const hasPreinstalledPlugin = (...ids: string[]) => (
+      preinstalledPlugins.some((plugin) => pluginMatches(plugin, ...ids))
+    );
+    const configuredWebSearchPluginIds = (() => {
+      if (!browserWebAccess.webSearch.enabled) {
+        return [];
+      }
+      if (browserWebAccess.webSearch.provider !== BrowserWebSearchProvider.Auto) {
+        const pluginId = WEB_SEARCH_PROVIDER_PLUGIN_ID[browserWebAccess.webSearch.provider];
+        return hasRuntimeOpenClawExtension(pluginId) || hasPreinstalledPlugin(pluginId)
+          ? [pluginId]
+          : [];
+      }
+      const configuredApiPluginIds = WEB_SEARCH_PROVIDER_PLUGIN_IDS.filter(pluginId => {
+        const providerConfigured = configuredProviderIds.has(pluginId)
+          || (pluginId === OpenClawProviderId.Minimax
+            && configuredProviderIds.has(OpenClawProviderId.MinimaxPortal));
+        return providerConfigured && hasRuntimeBundledOpenClawExtension(pluginId);
+      });
+      if (configuredApiPluginIds.length > 0) {
+        return configuredApiPluginIds;
+      }
+      return [];
+    })();
     const agentModelDefaults = Object.keys(perModelCustomDefaults).length > 0
       ? buildCompleteAgentModelDefaults(allProvidersMap, perModelCustomDefaults)
       : {};
@@ -2361,7 +2284,6 @@ export class OpenClawConfigSync {
       `[OpenClawConfigSync] sandbox mode: ${sandboxMode} (executionMode: ${coworkConfig.executionMode || 'local'}, enterprise: ${this.isEnterprise()})`,
     );
 
-    const mainWorkspacePath = getMainAgentWorkspacePath(this.engineManager.getStateDir());
     const agents = this.getAgents?.() ?? [];
     const mainAgentWorkingDirectory = agents
       .find(agent => agent.id === AgentId.Main)
@@ -2370,10 +2292,6 @@ export class OpenClawConfigSync {
     const taskWorkingDirectory = mainAgentWorkingDirectory || (coworkConfig.workingDirectory || '').trim();
     ensureDir(mainWorkspacePath);
 
-    const preinstalledPlugins = readPreinstalledPlugins();
-    const hasPreinstalledPlugin = (...ids: string[]) => (
-      preinstalledPlugins.some((plugin) => pluginMatches(plugin, ...ids))
-    );
     const hasAskUserPlugin = isBundledPluginAvailable('ask-user-question');
     const hasMediaGenPlugin = isBundledPluginAvailable('lobster-media-generation');
     // Runtime-bundled xai extension (dist/extensions/xai): provides the Grok
@@ -2583,6 +2501,7 @@ export class OpenClawConfigSync {
         const qqbotPluginEnabled = qqInstances.some(i => i.enabled && i.appId);
         const discordPluginEnabled = discordInstances.some(i => i.enabled && i.botToken);
         const userPlugins = this.getUserPlugins();
+        const managedWebSearchPluginIds = new Set<string>(configuredWebSearchPluginIds);
 
         const pluginEntries: Record<string, unknown> = {
           // Preserve ALL existing plugin entries so runtime auto-injected
@@ -2591,11 +2510,17 @@ export class OpenClawConfigSync {
           ...cleanedExistingEntries,
           [BUNDLED_BROWSER_PLUGIN_ID]: { enabled: true },
           ...Object.fromEntries(
+            configuredWebSearchPluginIds.map(pluginId => [pluginId, { enabled: true }]),
+          ),
+          ...Object.fromEntries(
             preinstalledPlugins.map(plugin => {
               // Sync plugin enabled state with the corresponding channel config.
               // When a channel is disabled in the UI, its plugin must also be
               // disabled so OpenClaw doesn't load it at all.
               const pluginEnabled = (() => {
+                if (pluginMatches(plugin, OpenClawProviderId.DuckDuckGo)) {
+                  return managedWebSearchPluginIds.has(OpenClawProviderId.DuckDuckGo);
+                }
                 if (pluginMatches(plugin, DINGTALK_OPENCLAW_CHANNEL, 'dingtalk')) return dingTalkInstances.some(i => i.enabled && i.clientId);
                 if (pluginMatches(plugin, 'openclaw-lark', 'feishu-openclaw-plugin'))
                   return feishuInstances.some(i => i.enabled && i.appId);
@@ -2654,11 +2579,18 @@ export class OpenClawConfigSync {
           ? ((existingPlugins as Record<string, unknown>).allow as unknown[])
               .filter((id): id is string => typeof id === 'string' && id.length > 0)
               .filter(id => id !== OPENCLAW_MODEL_COMPAT_PLUGIN_ID)
+              .filter(id => (
+                id !== OpenClawProviderId.DuckDuckGo
+                || managedWebSearchPluginIds.has(OpenClawProviderId.DuckDuckGo)
+              ))
           : [];
         const trustedPluginAllow = Array.from(new Set([
           ...existingAllow,
           BUNDLED_BROWSER_PLUGIN_ID,
           OPENCLAW_MEMORY_CORE_PLUGIN_ID,
+          ...(hasAskUserPlugin ? ['ask-user-question'] : []),
+          ...(hasMediaGenPlugin ? ['lobster-media-generation'] : []),
+          ...configuredWebSearchPluginIds,
           // A non-empty plugins.allow is a strict allowlist in OpenClaw
           // (manifest-owner-policy "not-in-allowlist"), so runtime-bundled
           // plugins we rely on must be listed here explicitly or they never
@@ -2667,7 +2599,12 @@ export class OpenClawConfigSync {
           ...(hasModelCompatConfig
             ? [OPENCLAW_MODEL_COMPAT_PLUGIN_ID]
             : []),
-          ...preinstalledPlugins.map(plugin => plugin.pluginId),
+          ...preinstalledPlugins
+            .filter(plugin => (
+              !pluginMatches(plugin, OpenClawProviderId.DuckDuckGo)
+              || managedWebSearchPluginIds.has(OpenClawProviderId.DuckDuckGo)
+            ))
+            .map(plugin => plugin.pluginId),
           ...userPlugins.filter(plugin => plugin.enabled).map(plugin => plugin.pluginId),
         ])).sort();
 
@@ -2685,6 +2622,7 @@ export class OpenClawConfigSync {
                 ...((() => {
                   const paths = [
                     findBundledExtensionsDir(),
+                    findBundledThirdPartyExtensionsDir(),
                     findThirdPartyExtensionsDir(),
                   ].filter((p): p is string => p !== null);
                   return paths.length > 0 ? { load: { paths } } : {};
@@ -3813,7 +3751,7 @@ export class OpenClawConfigSync {
       const agentsMdPath = path.join(workspaceDir, 'AGENTS.md');
 
       // Build the managed section
-      const sections: string[] = [];
+      const sections: string[] = [NEXTWORK_IDENTITY_POLICY_PROMPT];
 
       // Add system prompt if configured — strip MARKER to prevent content corruption
       const systemPrompt = (coworkConfig.systemPrompt || '').trim().replaceAll(MARKER, '');
@@ -3823,22 +3761,6 @@ export class OpenClawConfigSync {
 
       // Skills are now loaded by OpenClaw natively via skills.load.extraDirs
       // in openclaw.json, so we no longer embed the skills routing prompt here.
-
-      sections.push(MANAGED_WEB_SEARCH_POLICY_PROMPT);
-      sections.push(MANAGED_BROWSER_POLICY_PROMPT);
-      sections.push(MANAGED_EXEC_SAFETY_PROMPT);
-      sections.push(MANAGED_DELIVERABLE_LINKS_PROMPT);
-      sections.push(MANAGED_MATH_FORMAT_PROMPT);
-      sections.push(MANAGED_MEMORY_POLICY_PROMPT);
-      sections.push(MANAGED_HEARTBEAT_POLICY_PROMPT);
-      sections.push(buildManagedSkillCreationPrompt(resolveSkillCreationPath()));
-
-      // Keep scheduled-task policy after skills so native channel sessions
-      // treat it as the final app-managed override for reminder handling.
-      const scheduledTaskPrompt = buildScheduledTaskEnginePrompt().replaceAll(MARKER, '');
-      if (scheduledTaskPrompt) {
-        sections.push(scheduledTaskPrompt);
-      }
 
       // Read existing file once to avoid TOCTOU issues
       let existingContent = '';
@@ -3852,7 +3774,11 @@ export class OpenClawConfigSync {
       const markerIdx = existingContent.indexOf(MARKER);
       const userContent =
         markerIdx >= 0 ? existingContent.slice(0, markerIdx).trimEnd() : existingContent.trimEnd();
-      const preservedUserContent = userContent || readBundledOpenClawAgentsTemplate();
+      // Older workspaces may already contain the proactive section seeded by
+      // the bundled template. Remove only that exact H2 section while keeping
+      // every other user-owned line above the managed marker intact.
+      const preservedUserContent = stripProactiveHeartbeatSection(userContent)
+        || readBundledOpenClawAgentsTemplate();
 
       if (sections.length === 0) {
         // No managed content — remove the managed section if present,
@@ -4073,10 +3999,11 @@ export class OpenClawConfigSync {
         const identityContent = (agent.identity || '').trim();
         this.syncFileIfChanged(identityPath, identityContent ? `${identityContent}\n` : '');
 
-        // Sync AGENTS.md for this agent (reuse same logic as main agent)
+        // The Agent persona already lives in SOUL.md/IDENTITY.md. Keep the
+        // shared product Core Prompt and managed policies in AGENTS.md.
         this.syncAgentsMd(agentWorkspace, {
           ...coworkConfig,
-          systemPrompt: agent.systemPrompt || '',
+          systemPrompt: coworkConfig.systemPrompt,
         });
 
         // Ensure memory directory exists

@@ -7,7 +7,6 @@ import { EventEmitter } from 'events';
 import fs from 'fs';
 import path from 'path';
 
-import { buildScheduledTaskEnginePrompt } from '../../scheduledTask/enginePrompt';
 import type { CoworkMessage,CoworkStore } from '../coworkStore';
 import { t } from '../i18n';
 import type { CoworkRuntime, PermissionRequest, PermissionResult } from '../libs/agentEngine/types';
@@ -396,28 +395,17 @@ export class IMCoworkHandler extends EventEmitter {
   }
 
   private async buildSystemPromptWithSkills(): Promise<string> {
-    const config = this.coworkStore.getConfig();
     const imSettings = this.imStore.getIMSettings();
-    const systemPrompt = config.systemPrompt || '';
-    const scheduledTaskPrompt = buildScheduledTaskEnginePrompt();
 
     // Build media instruction for IM media sending capability
     const mediaInstruction = buildIMMediaInstruction(imSettings);
 
     const sections: string[] = [];
-    if (systemPrompt) {
-      sections.push(systemPrompt);
-    }
-
     if (imSettings.skillsEnabled && this.getSkillsPrompt) {
       const skillsPrompt = await this.getSkillsPrompt();
       if (skillsPrompt) {
         sections.push(skillsPrompt);
       }
-    }
-
-    if (scheduledTaskPrompt) {
-      sections.push(scheduledTaskPrompt);
     }
 
     // Append media instruction at the end so it's always present

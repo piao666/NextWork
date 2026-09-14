@@ -53,6 +53,7 @@ import type {
   CoworkBtwSubmitResponse,
 } from '../shared/cowork/btw';
 import {
+  type CoworkActivityEvent,
   CoworkIpcChannel,
   type CoworkSessionsChangedPayload,
 } from '../shared/cowork/constants';
@@ -704,6 +705,11 @@ contextBridge.exposeInMainWorld('electron', {
     writeBootstrapFile: (filename: string, content: string, options?: { agentId?: string }) =>
       ipcRenderer.invoke(CoworkIpcChannel.BootstrapWrite, filename, content, options),
     // Stream event listeners
+    onStreamActivity: (callback: (data: CoworkActivityEvent) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, data: CoworkActivityEvent) => callback(data);
+      ipcRenderer.on(CoworkIpcChannel.StreamActivity, handler);
+      return () => ipcRenderer.removeListener(CoworkIpcChannel.StreamActivity, handler);
+    },
     onStreamMessage: (callback: (data: { sessionId: string; message: any; beforeMessageId?: string }) => void) => {
       const handler = (_event: any, data: { sessionId: string; message: any; beforeMessageId?: string }) => callback(data);
       ipcRenderer.on('cowork:stream:message', handler);

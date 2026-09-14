@@ -4,6 +4,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { classifyErrorKey, CoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
 import { ContextCompactionStatus } from '../../../common/coworkSystemMessages';
 import { getScheduledReminderDisplayText } from '../../../scheduledTask/reminderText';
+import type { CoworkActivityTimelineEntry } from '../../../shared/cowork/constants';
 import {
   type CoworkErrorDetail,
   CoworkErrorModelSource,
@@ -12,21 +13,27 @@ import {
 } from '../../../shared/cowork/errorDetail';
 import type { CoworkGoal } from '../../../shared/cowork/goal';
 import { dedupeArtifactsForDisplay } from '../../services/artifactParser';
-import { getPortalPricingUrl } from '../../services/endpoints';
 import { resolveFriendlyCoworkErrorText } from '../../services/coworkErrorDisplay';
+import { getPortalPricingUrl } from '../../services/endpoints';
 import { i18nService } from '../../services/i18n';
 import type { Artifact } from '../../types/artifact';
-import type { CoworkMessage, CoworkMessageMetadata } from '../../types/cowork';
+import type {
+  CoworkMessage,
+  CoworkMessageMetadata,
+  SubagentSessionSummary,
+} from '../../types/cowork';
 import { revealLocalPathWithToast } from '../../utils/localFileActions';
 import { ArtifactPreviewCard } from '../artifacts';
 import AbnormalIcon from '../icons/AbnormalIcon';
 import ExclamationTriangleIcon from '../icons/ExclamationTriangleIcon';
 import InformationCircleIcon from '../icons/InformationCircleIcon';
 import MarkdownContent from '../MarkdownContent';
+import ActivityGroupBlock from './ActivityGroupBlock';
 import AssistantMessageItem from './AssistantMessageItem';
 import MediaPollingIndicator from './MediaPollingIndicator';
 import { MessageCopyButton } from './MessageActionButton';
 import {
+  chunkConsolidatedItemsForDisplay,
   collectMediaPollCounts,
   consolidateMediaPolling,
   type ConversationTurn,
@@ -45,6 +52,7 @@ import {
   isDuplicateGeneratedVideoAssistantMessage,
   type ToolGroupItem,
 } from './messageDisplayUtils';
+import RuntimeActivityTimeline, { RuntimeActivityPlacement } from './RuntimeActivityTimeline';
 import ThinkingBlock from './ThinkingBlock';
 import ToolCallGroup from './ToolCallGroup';
 
@@ -136,6 +144,28 @@ const TypingDots: React.FC = () => (
     <div className="w-2 h-2 rounded-full bg-primary animate-bounce" style={{ animationDelay: '300ms' }} />
   </div>
 );
+
+const CommentaryBlock: React.FC<{
+  message: CoworkMessage;
+  mapDisplayText?: (value: string) => string;
+  resolveLocalFilePath?: (href: string, text: string) => string | null;
+}> = ({ message, mapDisplayText, resolveLocalFilePath }) => {
+  const content = mapDisplayText ? mapDisplayText(message.content) : message.content;
+  if (!content.trim()) return null;
+  return (
+    <div
+      className="py-1 text-sm leading-6 text-foreground/90"
+      data-commentary-block
+      aria-label={i18nService.t('coworkCommentary')}
+    >
+      <MarkdownContent
+        content={content}
+        resolveLocalFilePath={resolveLocalFilePath}
+        className="[&_p]:!my-1 [&_p]:!leading-6 [&_ul]:!my-1 [&_ol]:!my-1"
+      />
+    </div>
+  );
+};
 
 const getSystemMessageDisplayContent = (message: CoworkMessage, content: string): string => {
   return resolveFriendlyCoworkErrorText({
@@ -351,21 +381,6 @@ const MediaImageInline: React.FC<{ artifacts: Artifact[] }> = ({ artifacts }) =>
   );
 };
 
-const ExecutionProcessToggle: React.FC<{
-  expanded: boolean;
-  count: number;
-  onToggle: () => void;
-}> = ({ expanded, count, onToggle }) => (
-  <button
-    type="button"
-    onClick={onToggle}
-    className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium text-secondary hover:bg-black/[0.04] hover:text-foreground dark:hover:bg-white/[0.035] transition-colors"
-  >
-    {expanded ? <ChevronUpIcon className="h-3.5 w-3.5" /> : <ChevronDownIcon className="h-3.5 w-3.5" />}
-    <span>{expanded ? '收起执行过程' : `已折叠执行过程（${count}）`}</span>
-  </button>
-);
-
 // ── AssistantTurnBlock ───────────────────────────────────────────────────────
 
 const AssistantTurnBlock: React.FC<{
@@ -384,6 +399,8 @@ const AssistantTurnBlock: React.FC<{
   onAdjustPlan?: (messageId: string) => void;
   renderToolGroupFooter?: (group: ToolGroupItem) => React.ReactNode;
   showTypingIndicator?: boolean;
+  activityTimeline?: CoworkActivityTimelineEntry[];
+  subagents?: SubagentSessionSummary[];
   showCopyButtons?: boolean;
   showActivityIndicator?: boolean;
   isStreamingTurn?: boolean;
@@ -404,30 +421,42 @@ const AssistantTurnBlock: React.FC<{
   onAdjustPlan,
   renderToolGroupFooter,
   showTypingIndicator = false,
+  activityTimeline = [],
+  subagents = [],
   showCopyButtons = true,
   showActivityIndicator = false,
   isStreamingTurn = false,
   completedGoal,
 }) => {
   const [artifactCardsExpanded, setArtifactCardsExpanded] = useState(false);
-  const [processExpanded, setProcessExpanded] = useState(false);
   const visibleAssistantItems = getVisibleAssistantItems(turn.assistantItems);
   const consolidatedItems = useMemo(
     () => consolidateMediaPolling(visibleAssistantItems),
     [visibleAssistantItems],
   );
+  const displayChunks = useMemo(
+    () => chunkConsolidatedItemsForDisplay(consolidatedItems),
+    [consolidatedItems],
+  );
+  const activityMessages = useMemo(() => consolidatedItems.flatMap((item) => (
+    item.type === 'tool_group'
+      ? [item.group.toolUse, ...(item.group.toolResult ? [item.group.toolResult] : [])]
+      : item.type === 'assistant' || item.type === 'system' || item.type === 'tool_result'
+        ? [item.message]
+        : []
+  )), [consolidatedItems]);
   const videoPathArtifacts = useMemo(
     () => getVideoPathArtifacts(artifacts),
     [artifacts],
   );
   const artifactCards = useMemo(
-    () => artifacts
+    () => !isStreamingTurn && artifacts
       ? dedupeArtifactsForDisplay(
           artifacts,
           { defaultProjectDirectory: localServiceDirectory },
         )
       : [],
-    [artifacts, localServiceDirectory],
+    [artifacts, isStreamingTurn, localServiceDirectory],
   );
   const visibleArtifactCards = useMemo(() => {
     return artifactCardsExpanded ? artifactCards : artifactCards.slice(0, 3);
@@ -452,7 +481,6 @@ const AssistantTurnBlock: React.FC<{
 
   useEffect(() => {
     setArtifactCardsExpanded(false);
-    setProcessExpanded(false);
   }, [turn.id]);
 
   const renderSystemMessage = (message: CoworkMessage) => {
@@ -561,41 +589,12 @@ const AssistantTurnBlock: React.FC<{
     );
   };
 
-  const shouldTreatAsFinalVisibleAssistant = (message: CoworkMessage): boolean => {
-    if (message.metadata?.isThinking) return false;
-    if (isDuplicateGeneratedVideoAssistantMessage(message, videoPathArtifacts)) return false;
-    const imageArtifacts = artifacts?.filter(a => a.type === 'image' && a.messageId === message.id) ?? [];
-    if (imageArtifacts.length > 0 && !message.content.replace(/\s*MEDIA\s*/gi, '').trim()) {
-      return false;
-    }
-    return true;
-  };
-
-  const finalVisibleAssistantIndex = (() => {
-    for (let index = consolidatedItems.length - 1; index >= 0; index -= 1) {
-      const item = consolidatedItems[index];
-      if (item.type === 'assistant' && shouldTreatAsFinalVisibleAssistant(item.message)) {
-        return index;
-      }
-    }
-    return -1;
-  })();
-
-  const processItems = finalVisibleAssistantIndex > 0
-    ? consolidatedItems.slice(0, finalVisibleAssistantIndex)
-    : [];
-  const contentItems = finalVisibleAssistantIndex > 0
-    ? consolidatedItems.slice(finalVisibleAssistantIndex)
-    : consolidatedItems;
-  const hasNonThinkingProcessItems = processItems.some(item =>
-    item.type === 'tool_group'
-      || item.type === 'media_polling_group'
-      || item.type === 'tool_result'
-      || item.type === 'system',
-  );
-  const shouldCollapseProcessByDefault = hasNonThinkingProcessItems;
-
-  const renderConversationItem = (item: typeof consolidatedItems[number], index: number, items: typeof consolidatedItems) => {
+  const renderConversationItem = (
+    item: typeof consolidatedItems[number],
+    index: number,
+    items: typeof consolidatedItems,
+    options: { initiallyExpanded?: boolean; compact?: boolean } = {},
+  ) => {
     if (item.type === 'media_polling_group') {
       const nextItem = items[index + 1];
       const isLastInSequence = !nextItem || (nextItem.type !== 'tool_group' && nextItem.type !== 'media_polling_group');
@@ -622,6 +621,7 @@ const AssistantTurnBlock: React.FC<{
             key={item.message.id}
             message={item.message}
             mapDisplayText={mapDisplayText}
+            compact={options.compact}
           />
         );
       }
@@ -648,19 +648,28 @@ const AssistantTurnBlock: React.FC<{
         .some(laterItem => laterItem.type === 'assistant');
 
       return (
-        <AssistantMessageItem
-          key={item.message.id}
-          message={item.message}
-          resolveLocalFilePath={resolveLocalFilePath}
-          mapDisplayText={mapDisplayText}
-          showCopyButton={isLastAssistant}
-          onFork={isLastAssistant ? onForkMessage : undefined}
-          turnMetadata={isLastAssistant ? (item.message.metadata as CoworkMessageMetadata) : undefined}
-          completedGoal={isLastAssistant && !hasAssistantAfter ? completedGoal : null}
-          planConfirmationMessageId={planConfirmationMessageId}
-          onConfirmPlan={onConfirmPlan}
-          onAdjustPlan={onAdjustPlan}
-        />
+        item.message.metadata?.isCommentary || hasToolGroupAfter ? (
+          <CommentaryBlock
+            key={item.message.id}
+            message={item.message}
+            mapDisplayText={mapDisplayText}
+            resolveLocalFilePath={resolveLocalFilePath}
+          />
+        ) : (
+          <AssistantMessageItem
+            key={item.message.id}
+            message={item.message}
+            resolveLocalFilePath={resolveLocalFilePath}
+            mapDisplayText={mapDisplayText}
+            showCopyButton={isLastAssistant}
+            onFork={isLastAssistant ? onForkMessage : undefined}
+            turnMetadata={isLastAssistant ? (item.message.metadata as CoworkMessageMetadata) : undefined}
+            completedGoal={isLastAssistant && !hasAssistantAfter ? completedGoal : null}
+            planConfirmationMessageId={planConfirmationMessageId}
+            onConfirmPlan={onConfirmPlan}
+            onAdjustPlan={onAdjustPlan}
+          />
+        )
       );
     }
 
@@ -675,6 +684,7 @@ const AssistantTurnBlock: React.FC<{
           mapDisplayText={mapDisplayText}
           retainedMediaPollCounts={retainedMediaPollCounts}
           footer={renderToolGroupFooter?.(item.group)}
+          initiallyExpanded={options.initiallyExpanded}
         />
       );
     }
@@ -703,28 +713,28 @@ const AssistantTurnBlock: React.FC<{
       <div className={COWORK_DETAIL_CONTENT_CLASS}>
         <div className="flex items-start gap-3">
           <div className="flex-1 min-w-0 py-3 space-y-3">
-            {processItems.length > 0 && shouldCollapseProcessByDefault && (
-              <div className="space-y-2">
-                <ExecutionProcessToggle
-                  expanded={processExpanded}
-                  count={processItems.length}
-                  onToggle={() => setProcessExpanded(value => !value)}
+            {activityTimeline.length > 0 ? (
+              <RuntimeActivityTimeline
+                entries={activityTimeline}
+                messages={activityMessages}
+                placement={RuntimeActivityPlacement.Preparation}
+              />
+            ) : null}
+            {displayChunks.map((chunk, chunkIndex) => (
+              chunk.kind === 'activity_group' ? (
+                <ActivityGroupBlock
+                  key={`activity-group-${chunk.entries[0]?.index ?? chunkIndex}`}
+                  entries={chunk.entries}
+                  isStreamingTail={isStreamingTurn && chunkIndex === displayChunks.length - 1}
+                  renderEntry={(entry, options) => renderConversationItem(
+                    entry.item,
+                    entry.index,
+                    consolidatedItems,
+                    options,
+                  )}
                 />
-                {processExpanded && (
-                  <div className="space-y-3 rounded-lg border border-border bg-background px-3 py-3">
-                    {processItems.map((item, index) => renderConversationItem(item, index, processItems))}
-                  </div>
-                )}
-              </div>
-            )}
-            {(processItems.length > 0 && shouldCollapseProcessByDefault ? contentItems : consolidatedItems)
-              .map((item, index, items) => renderConversationItem(item, index, items))}
-            {showTypingIndicator && <TypingDots />}
-            {!showTypingIndicator && (showActivityIndicator || isStreamingTurn) && (
-              <div className="flex items-center gap-2 py-1" data-activity-indicator>
-                <TypingDots />
-              </div>
-            )}
+              ) : renderConversationItem(chunk.item, chunk.index, consolidatedItems)
+            ))}
             {artifacts && artifacts.length > 0 && (
               <div className="space-y-2 pt-1">
                 <VideoArtifactPathList artifacts={videoPathArtifacts} />
@@ -768,6 +778,16 @@ const AssistantTurnBlock: React.FC<{
                 </div>
               </div>
             )}
+            {activityTimeline.length > 0 ? (
+              <RuntimeActivityTimeline
+                entries={activityTimeline}
+                messages={activityMessages}
+                placement={RuntimeActivityPlacement.Execution}
+                subagents={subagents}
+              />
+            ) : (showTypingIndicator || showActivityIndicator || isStreamingTurn) ? (
+              <TypingDots />
+            ) : null}
           </div>
         </div>
       </div>

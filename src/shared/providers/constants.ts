@@ -49,6 +49,7 @@ export type ProviderName = typeof ProviderName[keyof typeof ProviderName];
 // ─── OpenClaw Provider ID ───────────────────────────────────────────────
 // OpenClaw gateway provider identifiers. May differ from ProviderName.
 export const OpenClawProviderId = {
+  DuckDuckGo: 'duckduckgo',
   LobsteraiServer: 'lobsterai-server',
   Moonshot: 'moonshot',
   Google: 'google',

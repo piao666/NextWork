@@ -350,6 +350,41 @@ test('falls back to normal agent execution when detector does not recognize a sc
   handler.destroy();
 });
 
+test('sends only IM turn capabilities instead of repeating workspace instructions', async () => {
+  const runtime = new FakeRuntime();
+  const coworkStore = new FakeCoworkStore();
+  const imStore = new FakeIMStore();
+  coworkStore.config.systemPrompt = 'global workspace instructions';
+  imStore.settings.skillsEnabled = true;
+
+  const handler = new IMCoworkHandler({
+    coworkRuntime: runtime,
+    coworkStore,
+    imStore,
+    getSkillsPrompt: async () => '<available_skills>IM skills</available_skills>',
+  });
+
+  const pending = handler.processMessage(createMessage({ content: '总结附件' }));
+  await new Promise((resolve) => setImmediate(resolve));
+
+  expect(runtime.startCalls).toHaveLength(1);
+  expect(runtime.startCalls[0].options.systemPrompt).toContain('<available_skills>');
+  expect(runtime.startCalls[0].options.systemPrompt).not.toContain('global workspace instructions');
+  expect(runtime.startCalls[0].options.systemPrompt).not.toContain('## Scheduled Tasks');
+
+  runtime.emit('message', 'session-1', {
+    id: 'assistant-1',
+    type: 'assistant',
+    content: '附件摘要。',
+    timestamp: Date.now(),
+    metadata: {},
+  });
+  runtime.emit('complete', 'session-1', null);
+
+  await expect(pending).resolves.toBe('附件摘要。');
+  handler.destroy();
+});
+
 test('uses only current-turn store messages when completing an IM reply', async () => {
   const runtime = new FakeRuntime();
   const coworkStore = new FakeCoworkStore();

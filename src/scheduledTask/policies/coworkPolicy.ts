@@ -1,7 +1,16 @@
-import type { TaskOrigin, ExecutionBinding } from '../origin';
-import type { TaskPolicy, PolicyTaskModel, PolicyTaskInput, PolicyDelivery, WireBinding } from './types';
 import { buildManagedSessionKey } from '../../main/libs/openclawChannelSessionSync';
-import { OriginKind, BindingKind, SessionTarget, WakeMode, DeliveryMode, DeliveryChannel, RunBehavior } from '../constants';
+import {
+  BindingKind,
+  buildPersistentSessionTarget,
+  DeliveryChannel,
+  DeliveryMode,
+  OriginKind,
+  RunBehavior,
+  SessionTarget,
+  WakeMode,
+} from '../constants';
+import type { ExecutionBinding, TaskOrigin } from '../origin';
+import type { PolicyDelivery, PolicyTaskInput, PolicyTaskModel, TaskPolicy, WireBinding } from './types';
 
 export class CoworkTaskPolicy implements TaskPolicy {
   readonly kind = OriginKind.Cowork;
@@ -26,9 +35,10 @@ export class CoworkTaskPolicy implements TaskPolicy {
     return { ...draft, delivery: newDelivery };
   }
 
-  toWireBinding(binding: ExecutionBinding): WireBinding {
+  toWireBinding(binding: ExecutionBinding, agentId?: string | null): WireBinding {
     if (binding.kind === BindingKind.UISession) {
-      return { sessionTarget: SessionTarget.Main, sessionKey: buildManagedSessionKey(binding.sessionId) };
+      const sessionKey = buildManagedSessionKey(binding.sessionId, agentId ?? undefined);
+      return { sessionTarget: buildPersistentSessionTarget(sessionKey), sessionKey };
     }
     if (binding.kind === BindingKind.SessionKey) {
       return { sessionTarget: SessionTarget.Isolated, sessionKey: binding.sessionKey };
