@@ -428,7 +428,10 @@ export function buildGatewayJobRepairPatch(
   return Object.keys(patch).length > 0 ? patch : null;
 }
 
-function toGatewayDelivery(delivery?: ScheduledTaskDelivery): GatewayDelivery | undefined {
+function toGatewayDelivery(
+  delivery?: ScheduledTaskDelivery,
+  options: { forCreate?: boolean } = {},
+): GatewayDelivery | undefined {
   console.log(
     '[CronJobService][toGatewayDelivery] input delivery:',
     JSON.stringify(delivery, null, 2),
@@ -438,6 +441,14 @@ function toGatewayDelivery(delivery?: ScheduledTaskDelivery): GatewayDelivery | 
     return undefined;
   }
   if (delivery.mode === DeliveryMode.None) {
+    if (options.forCreate) {
+      // cron.add validates the full delivery object: routing fields must be
+      // string / string|number, an explicit null fails its schema with
+      // "must be string ... must match a schema in anyOf". A brand-new job
+      // has no residue to clear, so a bare { mode: 'none' } is enough.
+      console.log('[CronJobService][toGatewayDelivery] mode=none (create): bare mode object');
+      return { mode: DeliveryMode.None };
+    }
     // mode='none' means no notification; explicitly null out the routing
     // fields. The gateway patch-merges delivery field-by-field, and a missing
     // field means "keep the old value" — a bare { mode: 'none' } patch leaves
@@ -445,7 +456,7 @@ function toGatewayDelivery(delivery?: ScheduledTaskDelivery): GatewayDelivery | 
     // "none mode with an explicit delivery target" and still attempts (and
     // fails) delivery on every run (openclaw run.ts skips delivery only when
     // mode=none has NO explicit target). null is the gateway's documented
-    // "clear this field" sentinel.
+    // "clear this field" sentinel. (cron.update only — see forCreate above.)
     const result: GatewayDelivery = {
       mode: DeliveryMode.None,
       channel: null,
@@ -874,7 +885,9 @@ export class CronJobService {
       ),
     );
     const client = await this.client();
-    const gatewayDelivery = toGatewayDelivery(input.delivery);
+    // forCreate: cron.add's schema rejects null routing fields (unlike the
+    // patch semantics of cron.update, which uses null to clear residue).
+    const gatewayDelivery = toGatewayDelivery(input.delivery, { forCreate: true });
     console.log(
       '[CronJobService][addJob] resolved gatewayDelivery:',
       JSON.stringify(gatewayDelivery),

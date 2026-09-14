@@ -542,6 +542,33 @@ describe('CronJobService none-mode delivery residue self-heal', () => {
       },
     });
   });
+
+  test('creates a none-mode job without null routing fields', async () => {
+    // cron.add validates the full delivery object: null routing fields fail
+    // its schema ("must be string ... must match a schema in anyOf"). Only
+    // cron.update's patch semantics want null as the clear-this-field
+    // sentinel, so a create must send a bare { mode: 'none' }.
+    const added = makeGatewayJob({ id: 'none-new-job', delivery: { mode: DeliveryMode.None } });
+    const request = vi.fn(async <T>(method: string) => (method === 'cron.add' ? added : ({} as T)));
+    const service = new CronJobService({
+      getGatewayClient: () => ({ request }),
+      ensureGatewayReady: async () => {},
+    });
+
+    await service.addJob({
+      name: 'Silent job',
+      description: '',
+      enabled: true,
+      schedule: { kind: 'cron', expr: '0 9 * * *' },
+      sessionTarget: SessionTarget.Isolated,
+      wakeMode: WakeMode.Now,
+      payload: { kind: PayloadKind.AgentTurn, message: 'run' },
+      delivery: { mode: DeliveryMode.None },
+    });
+
+    const addCall = request.mock.calls.find(([method]) => method === 'cron.add');
+    expect(addCall?.[1].delivery).toEqual({ mode: DeliveryMode.None });
+  });
 });
 
 describe('mapGatewayRun', () => {
