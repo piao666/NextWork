@@ -70,7 +70,7 @@
       }
     }
   },
-  "main": "dist-electron/main/main.js",
+  "main": "dist-electron/main.js",
   "engines": {
     "node": ">=24.15.0 <25"
   },
@@ -110,6 +110,7 @@
     "dist:mac:x64:test": "cross-env NEXTWORK_API_ENV=test NEXTWORK_APP_PROFILE=test NEXTWORK_MAC_NOTARIZE=false npm run build && cross-env NEXTWORK_API_ENV=test NEXTWORK_APP_PROFILE=test NEXTWORK_MAC_NOTARIZE=false npm run compile:electron && npm run build:skills && npm run openclaw:runtime:mac-x64 && cross-env NEXTWORK_API_ENV=test NEXTWORK_APP_PROFILE=test NEXTWORK_MAC_NOTARIZE=false electron-builder --mac --x64 --config scripts/electron-builder-config.cjs",
     "dist:mac:arm64:test": "cross-env NEXTWORK_API_ENV=test NEXTWORK_APP_PROFILE=test NEXTWORK_MAC_NOTARIZE=false npm run build && cross-env NEXTWORK_API_ENV=test NEXTWORK_APP_PROFILE=test NEXTWORK_MAC_NOTARIZE=false npm run compile:electron && npm run build:skills && npm run openclaw:runtime:mac-arm64 && cross-env NEXTWORK_API_ENV=test NEXTWORK_APP_PROFILE=test NEXTWORK_MAC_NOTARIZE=false electron-builder --mac --arm64 --config scripts/electron-builder-config.cjs",
     "dist:mac:universal": "npm run build && npm run compile:electron && npm run build:skills && electron-builder --mac --universal --config scripts/electron-builder-config.cjs",
+    "fix:white-screen": "node scripts/fix-installed-white-screen.cjs",
     "predist:win": "npm run openclaw:runtime:win-x64",
     "dist:win": "npm run verify:installer-patches && npm run setup:python-runtime && npm run build && npm run compile:electron && npm run build:skills && electron-builder --win --x64 --config scripts/electron-builder-config.cjs",
     "dist:win:unpacked": "npm run openclaw:runtime:win-x64 && npm run setup:python-runtime && npm run build && npm run compile:electron && npm run build:skills && electron-builder --win --x64 --dir --config scripts/electron-builder-config.cjs",
