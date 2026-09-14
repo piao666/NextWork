@@ -776,6 +776,14 @@ export function isScheduledTaskModelUnavailable(
   // false-positive as "unavailable" during the first seconds after launch.
   // (Same gate as the resolveOpenClawModelRef diagnostic.)
   if (!availableModels.some(model => model.isServerModel)) return false;
+  // A successful last run is hard evidence the engine's allowlist accepted
+  // this model: the renderer catalog (login-delivered model list) and the
+  // engine allowlist (config-synced) can disagree, and the catalog check
+  // above can lag. Shouting "the next run will fail" over a task that just
+  // ran green contradicts the run status the user is looking at. When the
+  // model is genuinely dropped, the next run fails, lastStatus flips to
+  // error, and this check stops being suppressed — the banner shows then.
+  if (task.state.lastStatus === 'success') return false;
   const modelRef = task.payload.kind === 'agentTurn' ? task.payload.model?.trim() : '';
   if (!modelRef) return false;
   return resolveOpenClawModelRef(modelRef, availableModels) === null;
