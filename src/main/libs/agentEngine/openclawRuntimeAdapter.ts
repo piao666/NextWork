@@ -5662,9 +5662,14 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
             : null,
         });
         if (tierClassifyRuleHit) {
+          // Rule hit never called a model — empty model keeps the ledger's
+          // model field on the primary leg (the id set above).
           tierClassifyPromise = Promise.resolve({
-            category: tierClassifyRuleHit.category,
-            complexity: tierClassifyRuleHit.complexity,
+            classification: {
+              category: tierClassifyRuleHit.category,
+              complexity: tierClassifyRuleHit.complexity,
+            },
+            model: '',
           });
         } else {
           tierClassifyStartedAtMs = Date.now();
