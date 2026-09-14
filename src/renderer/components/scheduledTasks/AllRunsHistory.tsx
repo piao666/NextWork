@@ -326,7 +326,6 @@ const AllRunsHistory: React.FC = () => {
             sessionId={viewingRun.sessionId}
             sessionKey={viewingRun.sessionKey}
             runSummary={viewingRun.summary}
-            runError={viewingRun.error}
             onClose={() => setViewingRun(null)}
           />
         )}
