@@ -451,6 +451,12 @@ const buildManagedSkillCreationPrompt = (skillsDirPath: string): string => [
   'Do NOT create skills under the workspace `skills/` subdirectory.',
 ].join('\n');
 
+// General "missing parameter → ask" discipline only. The weather-specific
+// rules (city confirmation, no IP fallback, retry caps) moved OUT of the
+// system prompt and INTO the weather tool prompt (see
+// MANAGED_WEATHER_TOOL_POLICY_PROMPT) per product decision 2026-09-14:
+// tool-shaped constraints belong next to the tool, not diluted into every
+// turn's system prompt.
 const MANAGED_ASK_BEFORE_ASSUME_PROMPT = [
   '## Ask Before Assuming',
   '',
@@ -459,17 +465,29 @@ const MANAGED_ASK_BEFORE_ASSUME_PROMPT = [
   '  person/group/file, unit, count, output format), that value is required. End the turn with ONE',
   '  short clarifying question covering what you need, and do not call tools yet.',
   '- Never fill a missing parameter with a guessed default and present the result as the answer.',
-  '  Real case (2026-09-14): "今日天气如何" without a city — the model silently picked Shanghai while',
-  '  the user was in Beijing, and closed the exchange before the user could answer. A default guess',
-  '  is almost always wrong AND it ends the conversation prematurely.',
-  '- IP-geolocation is NOT a stand-in for a missing city (same day: the engine reasoned "没有指定',
-  '  城市，默认查当前位置" and auto-located instead of asking). For weather / air quality /',
-  '  nearby-anything requests where the user did not NAME a city, ask which city first — corporate',
-  '  proxies and VPNs silently relocate the answer. ONLY exception: the user explicitly asked about',
-  '  their current/nearest surroundings ("外面", "我附近", "这里") — then auto-locating IS the request,',
-  '  do not ask.',
+  '  A default guess is almost always wrong AND it ends the conversation prematurely.',
   '- Ask only what is actually blocking — no interrogation, no optional preferences.',
   '- Once the user answers, proceed directly with their value; do not re-ask or re-confirm it.',
+].join('\n');
+
+// Injected into the DEPLOYED weather skill file (userData/SKILLs/weather/
+// SKILL.md) under a managed marker — NOT into the repo's SKILLs/ store
+// downstream copy (edits there get pushed back) and NOT into AGENTS.md
+// (system prompt). This is the tool prompt layer.
+const MANAGED_WEATHER_TOOL_POLICY_PROMPT = [
+  '## 天气查询纪律（应用托管，必须遵守）',
+  '',
+  '- 用户没有明确说出城市名时，禁止自行挑选城市查询（包括但不限于默认上海、默认北京、',
+  '  “当前位置”）。必须先用一句话反问用户想查哪个城市，得到城市名之后才查询。严禁先斩后奏：',
+  '  不许先按猜测城市查完再附带问一句。',
+  '- 禁止用 IP 归属地、时区（如 Asia/Shanghai 是全中国统一时区，推不出城市）等任何方式',
+  '  推断用户所在城市来兜底。没有城市 = 反问，没有例外。',
+  '- 查询失败的重试上限：同一个城市 + 同一个数据源（wttr.in、Open-Meteo、moji.com、',
+  '  tianqi.com、weather.com.cn 等）最多尝试 2 次；一次回答内换数据源的总数不超过 3 个。',
+  '  超过上限立即停止重试，直接告诉用户“当前网络无法访问天气服务，请稍后再试”。',
+  '  严禁在一个源上反复超时还继续换 URL 参数格式重试（curl 改 web_fetch、改 format 参数',
+  '  都算同源重试）。',
+  '- 用户已经说了城市就直接查，不要再确认一遍。',
 ].join('\n');
 
 const MANAGED_PPTX_BUILD_PROMPT = [
@@ -2216,6 +2234,7 @@ export class OpenClawConfigSync {
         // may already be set and should be available when the user configures a model.
         const mainWorkspacePath = getMainAgentWorkspacePath(this.engineManager.getStateDir());
         const agentsMdWarning = this.syncAgentsMd(mainWorkspacePath, coworkConfig);
+        this.syncWeatherSkillManagedSection();
         this.syncPerAgentWorkspaces(mainWorkspacePath, coworkConfig);
         if (agentsMdWarning) result.agentsMdWarning = agentsMdWarning;
         return result;
@@ -3460,6 +3479,7 @@ export class OpenClawConfigSync {
     // This runs on every sync regardless of openclaw.json changes, because skills
     // may have been installed/enabled/disabled independently.
     const agentsMdWarning = this.syncAgentsMd(mainWorkspacePath, coworkConfig);
+    this.syncWeatherSkillManagedSection();
 
     // Sync per-agent workspace files (SOUL.md, IDENTITY.md, AGENTS.md) for non-main agents
     this.syncPerAgentWorkspaces(mainWorkspacePath, coworkConfig);
@@ -3990,6 +4010,43 @@ export class OpenClawConfigSync {
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       console.warn('[OpenClawConfigSync] Failed to sync AGENTS.md:', msg);
+      return msg;
+    }
+  }
+
+  /**
+   * Append the managed weather-tool policy to the DEPLOYED weather skill
+   * file (userData/SKILLs/weather/SKILL.md).
+   *
+   * Product decision (2026-09-14): tool-shaped constraints live in the TOOL
+   * prompt, not the system prompt. The repo's SKILLs/ tree is a store
+   * downstream copy — edits there get pushed back — so the injection targets
+   * the deployed copy under userData, under a managed marker, structurally
+   * identical to the AGENTS.md managed section. A store reinstall overwrites
+   * the file and drops the section; the next sync re-appends it (idempotent).
+   */
+  private syncWeatherSkillManagedSection(): string | undefined {
+    const MARKER = '<!-- LobsterAI managed skill section: do not edit below this line -->';
+    try {
+      const skillMdPath = path.join(app.getPath('userData'), 'SKILLs', 'weather', 'SKILL.md');
+      let existingContent: string;
+      try {
+        existingContent = fs.readFileSync(skillMdPath, 'utf8');
+      } catch {
+        // Weather skill not installed — nothing to annotate. The clarify gate
+        // in main.ts still covers city-less asks regardless.
+        return;
+      }
+      const markerIdx = existingContent.indexOf(MARKER);
+      const storeContent =
+        markerIdx >= 0 ? existingContent.slice(0, markerIdx).trimEnd() : existingContent.trimEnd();
+      const nextContent = `${storeContent}\n\n${MARKER}\n\n${MANAGED_WEATHER_TOOL_POLICY_PROMPT}\n`;
+      if (existingContent === nextContent) return;
+      this.atomicWriteFile(skillMdPath, nextContent);
+      console.log('[OpenClawConfigSync] weather skill managed section updated:', skillMdPath);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      console.warn('[OpenClawConfigSync] Failed to sync weather skill managed section:', msg);
       return msg;
     }
   }
