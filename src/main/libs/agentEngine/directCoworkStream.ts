@@ -7,6 +7,7 @@
 import { net } from 'electron';
 
 import { CoworkIpcChannel } from '../../../shared/cowork/constants';
+import { buildDateAnchorInstruction } from './dateAnchorInstruction';
 
 export type DirectConversationTurn = {
   role: 'user' | 'assistant';
@@ -139,11 +140,15 @@ const DIRECT_CHANNEL_HONESTY_PROMPT = [
 
 function buildMessages(options: DirectTurnOptions): ChatMessage[] {
   const messages: ChatMessage[] = [];
-  const system = options.systemPrompt?.trim();
-  if (system) {
-    messages.push({ role: 'system', content: `${system}\n\n${DIRECT_CHANNEL_HONESTY_PROMPT}` });
-  } else {
-    messages.push({ role: 'system', content: DIRECT_CHANNEL_HONESTY_PROMPT });
+  // Direct 轮不走引擎 system prompt（无 "Current date" 注入），星期锚点必须
+  // 在这里补——无工具轮里模型心算日期更没有兜底。
+  const systemParts = [
+    options.systemPrompt?.trim(),
+    DIRECT_CHANNEL_HONESTY_PROMPT,
+    buildDateAnchorInstruction(),
+  ].filter(Boolean) as string[];
+  if (systemParts.length > 0) {
+    messages.push({ role: 'system', content: systemParts.join('\n\n') });
   }
   // Multi-turn context: replay the prior direct exchange before the current
   // prompt so short follow-ups ("北京" answering a clarify question) carry

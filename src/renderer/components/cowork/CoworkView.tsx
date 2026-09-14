@@ -653,8 +653,12 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       finalize(result.error || 'direct_turn_failed');
       return true;
     }
-    if (!finalized) finalize(undefined);
-    console.log(`[CoworkDirect][firstResponse] direct finished at +${Date.now() - startedAtMs}ms chars=${acc.length}`);
+    // main dispatches the model turn with void — this result only says
+    // "accepted". Streamed deltas and the terminal done/error arrive on the
+    // chunk stream and finalize from there. Finalizing here would tear down
+    // the chunk subscription before the first token and swallow the whole
+    // reply (2026-09-15: first direct turn after cold boot rendered an empty
+    // bubble and the temp session never promoted).
     return true;
   };
 
@@ -1036,9 +1040,17 @@ const CoworkView: React.FC<CoworkViewProps> = ({
           kitCount: displayKitIds.length,
         })) {
           console.log('[CoworkDirect] tier-1 direct continue (engine still booting, plain text)');
+          // Full base prompt (identity included) — NOT the continuation variant.
+          // The continuation variant returns undefined without a skill prompt,
+          // relying on the main process to fall back to the session prompt;
+          // that fallback exists for ENGINE turns (adapter reads
+          // session.systemPrompt) but NOT for direct turns, which are
+          // stateless chat/completions calls. A bare direct continue turn
+          // (2026-09-15: "你是谁？" answered with the raw DeepSeek
+          // self-introduction) must carry the identity policy itself.
           return runDirectStart(currentSession, {
             prompt,
-            systemPrompt: buildCoworkContinuationSystemPrompt(skillPrompt, currentAgentBaseSystemPrompt),
+            systemPrompt: buildCoworkSystemPrompt(skillPrompt, currentAgentBaseSystemPrompt),
             modelOverride: (currentSession.modelOverride || toOpenClawModelRef(currentAgentSelectedModel) || '').trim() || undefined,
             agentId: currentSession.agentId || currentAgentId,
           });

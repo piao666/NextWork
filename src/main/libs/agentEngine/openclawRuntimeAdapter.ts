@@ -5960,6 +5960,34 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       `Total ${formatTimingOffset(firstResponseTiming.turnStartedAtMs, firstResponseTiming.promptBuildEndedAtMs)}.`,
     );
     const runCwd = session.cwd?.trim() ? path.resolve(session.cwd.trim()) : undefined;
+    // ── Turn-slot race guard (2026-09-15 incident) ──
+    // The entry check (activeTurns.has near runTurn entry) and the registration
+    // below are separated by async work (prompt build, gateway warm-up), so a
+    // prewarm ping and a real user turn can pass the check back-to-back and the
+    // SECOND registration silently overwrites the first. In the incident the
+    // ping's overwrite left isPrewarmTurn=true on the slot, the 4s abort guard
+    // then stopSession'd the session — killing the user's in-flight run
+    // (renderer showed nothing; every later event suppressed under the
+    // manually-stopped flag). Contract: a real user turn always owns the slot;
+    // the best-effort prewarm ping always loses.
+    const incumbentTurn = this.activeTurns.get(sessionId);
+    if (incumbentTurn) {
+      if (options.isPrewarmTurn === true) {
+        // Ping arrived after a real turn registered: self-abort before any
+        // dispatch — no gateway run, nothing to clean (skipInitialUserMessage
+        // left no store record; the status set above mirrors the real turn).
+        console.log(
+          '[OpenClawRuntime] prewarm ping lost the turn-slot race to a real turn '
+          + `on session ${sessionId}; skipping dispatch.`,
+        );
+        return;
+      }
+      if (incumbentTurn.isPrewarmTurn) {
+        this.retirePrewarmPingTurn(sessionId, incumbentTurn);
+      } else {
+        throw new Error(`Session ${sessionId} is still running.`);
+      }
+    }
     const completionPromise = new Promise<void>((resolve, reject) => {
       this.pendingTurns.set(sessionId, { resolve, reject });
     });
@@ -6805,6 +6833,36 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       if (!oldestRunId) return;
       this.recentlyClosedRunIds.delete(oldestRunId);
     }
+  }
+
+  /**
+   * Displace an in-flight prewarm ping turn so a real user turn can take the
+   * session slot (2026-09-15). The ping is best-effort and always loses the
+   * slot: settle its completion promise (its runTurn continuation then just
+   * returns), mark every runId it knows as recently-closed (late gateway
+   * events and re-binds get dropped client-side), and free the slot. No
+   * session-level stop — stopSession would set the manually-stopped flag and
+   * suppress the displacing real turn's own events.
+   */
+  private retirePrewarmPingTurn(sessionId: string, pingTurn: ActiveTurn): void {
+    for (const knownRunId of pingTurn.knownRunIds) {
+      this.rememberRecentlyClosedRunId(knownRunId, {
+        sessionId,
+        sessionKey: pingTurn.sessionKey,
+      });
+      this.sessionIdByRunId.delete(knownRunId);
+    }
+    if (pingTurn.timeoutTimer) {
+      clearTimeout(pingTurn.timeoutTimer);
+    }
+    this.activeTurns.delete(sessionId);
+    const pending = this.pendingTurns.get(sessionId);
+    this.pendingTurns.delete(sessionId);
+    pending?.resolve();
+    console.log(
+      `[OpenClawRuntime] real turn displaced the prewarm ping on session ${sessionId} `
+      + `(ping run ${pingTurn.runId}).`,
+    );
   }
 
   private rememberRecentlyClosedRunId(
@@ -12932,7 +12990,10 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       }
       // Never send the ping when a real turn is already active on the prewarm
       // session: the queued ping would race the user's run on the gateway and
-      // the abort guard would have to distinguish them anyway.
+      // the abort guard would have to distinguish them anyway. (The remaining
+      // check-to-registration race is closed at runTurn's registration: a real
+      // turn that slips past this check displaces the ping, and a ping that
+      // slips past it self-aborts — see the turn-slot race guard there.)
       if (this.activeTurns.has(session.id)) {
         console.log('[OpenClawRuntime] prewarm skipped: user turn already active on the prewarm session.');
         return false;
