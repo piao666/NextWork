@@ -108,5 +108,10 @@ describe('buildCityFollowUpPrompt', () => {
     const composed = buildCityFollowUpPrompt('今日啥天气', '北京');
     expect(composed).toContain('今日啥天气');
     expect(composed).toContain('北京');
+    // Correction-proofing: the composed prompt must pin the query as the
+    // current task so stale mistyped turns in the engine context (e.g. a
+    // "今日啥甜腻去" dessert detour) cannot drag the answer off-course.
+    expect(composed).toContain('以本次查询为准');
+    expect(composed).toContain('忽略');
   });
 });

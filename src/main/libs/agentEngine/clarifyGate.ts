@@ -104,11 +104,20 @@ export function isWeatherQueryWithoutCity(prompt: string): boolean {
  * has no prior context for this exchange, so the city answer alone ("北京")
  * would leave it guessing what to do with it. This text is NEVER stored as a
  * transcript message — only handed to the engine as turn input.
+ *
+ * Correction-proofing (2026-09-14 night, live case): the user first sent a
+ * mistyped "今日啥甜腻去" (no 天气 token → gate passed → the model answered
+ * with dessert recommendations), then corrected to "今日啥天气" and answered
+ * the city — yet the engine turn still came back with dessert picks, dragged
+ * off-task by the stale mistyped exchange sitting in its context. The
+ * composed prompt therefore states the query AND explicitly pins it as the
+ * corrected intent, so earlier ambiguous/abandoned turns cannot pull the
+ * answer off course.
  */
 export function buildCityFollowUpPrompt(originalWeatherPrompt: string, cityReply: string): string {
   const original = originalWeatherPrompt.trim();
   const city = cityReply.trim();
-  return `用户此前询问："${original}"。用户补充：${city}。请据此完成用户想要的天气查询并直接给出结果。`;
+  return `用户澄清了此前的询问（"${original}"）：请查询${city}的天气并直接给出结果。这就是用户当前想要的任务——以本次查询为准，忽略会话中此前的模糊或已被纠正的话题。`;
 }
 
 /**

@@ -11111,9 +11111,12 @@ if (sessionAgentId !== 'main') {
       // into deflecting the user elsewhere (2026-09-14: "北京今日天气需实时
       // 数据支持，建议直接查看手机天气App" — immediately after the gate itself
       // promised "马上帮你查"). No ack bubble: the user said "北京" and the
-      // engine handoff starts immediately — a "好嘞，马上帮你查…稍等" filler
-      // turn (2026-09-14 night) only padded the wait; the renderer polls
-      // engine readiness and fires the composed engine turn directly.
+      // engine handoff starts immediately. The handoff prompt pins the
+      // corrected intent explicitly: the direct transcript replayed into the
+      // engine may carry earlier mistyped turns (2026-09-14 night: "今日啥甜
+      // 腻去" → dessert recommendations dragged the final answer off-task
+      // even AFTER the user corrected to the weather ask) — the pin keeps
+      // the engine on the query the user actually meant.
       const lastAssistantTurn = [...conversationHistory].reverse().find(t => t.role === 'assistant');
       if (
         lastAssistantTurn?.content?.trim() === CITY_CLARIFY_REPLY
@@ -11121,8 +11124,8 @@ if (sessionAgentId !== 'main') {
       ) {
         const city = findCityToken(prompt);
         const handoffPrompt = city
-          ? `用户此前询问城市天气，用户回答：${city}。请查询${city}的天气并直接给出结果。`
-          : '用户此前询问城市天气，用户已确认城市。请查询该城市的天气并直接给出结果。';
+          ? `用户澄清了此前的询问：请查询${city}的天气并直接给出结果。这就是用户当前想要的任务——以本次查询为准，忽略会话中此前的模糊或已被纠正的话题。`
+          : '用户澄清了此前的询问：请查询该城市的天气并直接给出结果。以本次查询为准，忽略此前被纠正的话题。';
         console.log(
           `[CoworkClarifyGate] direct city answer intercepted for session ${sessionId}; engine handoff armed.`,
         );
