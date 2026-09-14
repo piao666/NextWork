@@ -593,6 +593,38 @@ describe('mapGatewayRun', () => {
     expect(run.deliveryError).toBe(deliveryError);
   });
 
+  test('downgrades engine channel-required failure for a none-mode job run', () => {
+    const rawError =
+      'Channel is required (no configured channels detected). Run 企业AI工作台 channels add to configure one.';
+    const run = mapGatewayRun(
+      {
+        ...baseEntry,
+        status: GatewayStatus.Error,
+        error: rawError,
+        summary: 'Agent produced a valid summary',
+      },
+      DeliveryMode.None,
+    );
+    expect(run.status).toBe(TaskStatus.Success);
+    expect(run.error).toBeNull();
+    expect(run.summary).toBe('Agent produced a valid summary');
+  });
+
+  test('keeps the channel-required failure visible for an announce job run', () => {
+    const rawError = 'Channel is required (no configured channels detected).';
+    const run = mapGatewayRun(
+      {
+        ...baseEntry,
+        status: GatewayStatus.Error,
+        error: rawError,
+        summary: 'Agent produced a valid summary',
+      },
+      DeliveryMode.Announce,
+    );
+    expect(run.status).toBe(TaskStatus.Error);
+    expect(run.error).toBe(rawError);
+  });
+
   test('does not suppress error when error differs from deliveryError', () => {
     const run = mapGatewayRun({
       ...baseEntry,
@@ -787,5 +819,44 @@ describe('mapGatewayTaskState', () => {
     );
     expect(state.lastStatus).toBe(TaskStatus.Error);
     expect(state.lastError).toBe('agent timeout');
+  });
+
+  test('downgrades engine channel-required failure to success for mode none', () => {
+    const rawError =
+      'Channel is required (no configured channels detected). Run 企业AI工作台 channels add to configure one, or pass --channel <channel> after enabling a channel.';
+    const state = mapGatewayTaskState(
+      {
+        lastRunStatus: GatewayStatus.Error,
+        lastError: rawError,
+        // The engine marks none-mode delivery "not-requested" and never fills
+        // lastDeliveryError, so the error===deliveryError suppression cannot
+        // fire — this is the shape that leaked red rows to users.
+        lastDeliveryStatus: 'not-requested',
+        consecutiveErrors: 16,
+      },
+      DeliveryMode.None,
+    );
+    expect(state.lastStatus).toBe(TaskStatus.Success);
+    expect(state.lastError).toBeNull();
+    // The visible streak must reset with the downgrade, or the auto-disable
+    // hint keeps showing "16 consecutive failures".
+    expect(state.consecutiveErrors).toBe(0);
+  });
+
+  test('keeps the channel-required failure visible for announce tasks', () => {
+    const rawError =
+      'Channel is required (no configured channels detected). Run 企业AI工作台 channels add to configure one.';
+    const state = mapGatewayTaskState(
+      {
+        lastRunStatus: GatewayStatus.Error,
+        lastError: rawError,
+        lastDeliveryStatus: 'not-requested',
+        consecutiveErrors: 3,
+      },
+      DeliveryMode.Announce,
+    );
+    expect(state.lastStatus).toBe(TaskStatus.Error);
+    expect(state.lastError).toBe(rawError);
+    expect(state.consecutiveErrors).toBe(3);
   });
 });

@@ -266,6 +266,27 @@ function matchesRunFilter(run: ScheduledTaskRun, filter?: RunFilter): boolean {
   return true;
 }
 
+// Engine delivery-channel resolution failure text (channel-selection.ts):
+// "Channel is required (no configured channels detected). ...". For
+// delivery.mode=none jobs the engine never fills lastDeliveryError (delivery
+// is "not-requested" in engine state), so the error===deliveryError check in
+// isDeliveryOnlyError can never fire; match the text directly instead.
+const DELIVERY_CHANNEL_FAILURE_RE = /Channel is required|no configured channels detected/i;
+
+/**
+ * True when the error text is the engine's delivery-channel failure and the
+ * job's delivery mode is "none" — the user asked for no notification, so a
+ * failed delivery attempt (legacy channel residue on the engine-side job)
+ * must not surface as a task failure: the agent turn itself completed.
+ */
+function isNoneModeDeliveryFailure(
+  error: string | null | undefined,
+  deliveryMode: DeliveryModeType | undefined,
+): boolean {
+  if (deliveryMode !== DeliveryMode.None) return false;
+  if (!error) return false;
+  return DELIVERY_CHANNEL_FAILURE_RE.test(error);
+}
 /**
  * Returns true when a gateway error is exclusively a delivery failure 閳?
  * the agent turn itself completed successfully but the gateway reports an
@@ -471,18 +492,28 @@ export function mapGatewayTaskState(
     : mapGatewayResultStatus(state.lastRunStatus ?? state.lastStatus);
 
   // When delivery.mode is "none" and the gateway reports an error that is
-  // purely a delivery failure, downgrade to success.
+  // purely a delivery failure, downgrade to success. Two shapes:
+  // - error === deliveryError (delivery fields filled), covered by
+  //   isDeliveryOnlyError;
+  // - none-mode jobs never get deliveryError filled by the engine ("delivery
+  //   not requested"), so match the channel-resolution failure text directly.
+  // In both the agent turn itself completed; the user asked for no
+  // notification, so a failed delivery attempt (e.g. legacy channel residue)
+  // must not surface as a task failure.
+  let suppressedToSuccess = false;
   if (
     lastStatus === TaskStatus.Error &&
     deliveryMode === DeliveryMode.None &&
-    isDeliveryOnlyError({
-      status: state.lastRunStatus ?? state.lastStatus,
-      error: state.lastError,
-      deliveryError: state.lastDeliveryError,
-      deliveryStatus: state.lastDeliveryStatus,
-    })
+    (isNoneModeDeliveryFailure(state.lastError, deliveryMode) ||
+      isDeliveryOnlyError({
+        status: state.lastRunStatus ?? state.lastStatus,
+        error: state.lastError,
+        deliveryError: state.lastDeliveryError,
+        deliveryStatus: state.lastDeliveryStatus,
+      }))
   ) {
     lastStatus = TaskStatus.Success;
+    suppressedToSuccess = true;
   }
 
   return {
@@ -492,7 +523,13 @@ export function mapGatewayTaskState(
     lastError: lastStatus === TaskStatus.Success ? null : (state.lastError ?? null),
     lastDurationMs: safeFiniteNumberOrNull(state.lastDurationMs),
     runningAtMs: safeFiniteNumberOrNull(state.runningAtMs),
-    consecutiveErrors: safeFiniteNumber(state.consecutiveErrors ?? 0, 0),
+    // The consecutive-error counter fed on suppressed pseudo-failures; once
+    // the last run is treated as success the visible streak must reset too,
+    // or the "will be auto-disabled after too many consecutive errors" hint
+    // keeps scaring users over failures that were never real.
+    consecutiveErrors: suppressedToSuccess
+      ? 0
+      : safeFiniteNumber(state.consecutiveErrors ?? 0, 0),
   };
 }
 
@@ -582,22 +619,30 @@ export function mapGatewayJob(job: GatewayJob): ScheduledTask {
   };
 }
 
-export function mapGatewayRun(entry: GatewayRunLogEntry): ScheduledTaskRun {
+export function mapGatewayRun(
+  entry: GatewayRunLogEntry,
+  deliveryMode?: DeliveryModeType,
+): ScheduledTaskRun {
   let status =
     entry.action && entry.action !== 'finished'
       ? TaskStatus.Running
       : (mapGatewayResultStatus(entry.status) ?? TaskStatus.Error);
 
   // Suppress delivery-only errors: the agent turn succeeded but the
-  // gateway conflated a delivery failure with the job status.
+  // gateway conflated a delivery failure with the job status. For
+  // none-mode jobs the engine never fills deliveryError (delivery is
+  // "not-requested"), so also match the channel-resolution failure text —
+  // the user asked for no notification, a failed delivery attempt must not
+  // show up as a failed run in the history either.
   if (
     status === TaskStatus.Error &&
-    isDeliveryOnlyError({
-      status: entry.status,
-      error: entry.error,
-      deliveryError: entry.deliveryError,
-      deliveryStatus: entry.deliveryStatus,
-    })
+    (isNoneModeDeliveryFailure(entry.error, deliveryMode) ||
+      isDeliveryOnlyError({
+        status: entry.status,
+        error: entry.error,
+        deliveryError: entry.deliveryError,
+        deliveryStatus: entry.deliveryStatus,
+      }))
   ) {
     status = TaskStatus.Success;
   }
@@ -980,7 +1025,7 @@ export class CronJobService {
       if (entries.length === 0) break;
 
       for (const entry of entries) {
-        const run = mapGatewayRun(entry);
+        const run = mapGatewayRun(entry, job?.delivery?.mode);
         if (!matchesRunFilter(run, filter)) continue;
         visibleRuns.push(run);
         if (visibleRuns.length >= targetCount) break;
@@ -1027,6 +1072,9 @@ export class CronJobService {
       jobs.filter(job => isInternalScheduledTaskJob(job)).map(job => job.id),
     );
     const nameMap = new Map(jobs.map(job => [job.id, job.name]));
+    // Run-history suppression needs each job's delivery mode (none-mode jobs
+    // must not show delivery-channel failures as failed runs).
+    const deliveryModeMap = new Map(jobs.map(job => [job.id, job.delivery?.mode]));
     const targetCount = visibleOffset + visibleLimit;
     const visibleRuns: ScheduledTaskRunWithName[] = [];
     for (const job of jobs) {
@@ -1054,7 +1102,7 @@ export class CronJobService {
 
       for (const entry of entries) {
         if (internalJobIds.has(entry.jobId)) continue;
-        const run = mapGatewayRun(entry);
+        const run = mapGatewayRun(entry, deliveryModeMap.get(entry.jobId));
         if (!matchesRunFilter(run, filter)) continue;
         visibleRuns.push({
           ...run,
