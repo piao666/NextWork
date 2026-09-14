@@ -716,6 +716,13 @@ type ActiveTurn = {
   model: string;
   turnToken: number;
   planMode: boolean;
+  /**
+   * True only for the hidden prewarm ping turn (prewarmGatewayTurn). The
+   * prewarm abort guard must never fire on a real user turn that raced into
+   * the prewarm window — 2026-09-14 misfire: the guard only checked
+   * session.id and killed the user's in-flight weather run.
+   */
+  isPrewarmTurn?: boolean;
   /** Prevents repeated model retries when a plan response is incomplete. */
   planModeRecoveryAttempted?: boolean;
   /** Expected abort while replacing a blocked mutating tool run with a plan-only recovery. */
@@ -4683,6 +4690,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   async continueSession(sessionId: string, prompt: string, options: CoworkContinueOptions = {}): Promise<void> {
     await this.runTurn(sessionId, stripNullChars(prompt), {
       skipInitialUserMessage: options.skipInitialUserMessage ?? false,
+      isPrewarmTurn: options.isPrewarmTurn,
       systemPrompt: options.systemPrompt,
       skillIds: options.skillIds,
       messageSkillIds: options.messageSkillIds,
@@ -5488,6 +5496,8 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     prompt: string,
     options: {
       skipInitialUserMessage?: boolean;
+      /** Marks the turn as the hidden prewarm ping (guards the abort timer). */
+      isPrewarmTurn?: boolean;
       systemPrompt?: string;
       skillIds?: string[];
       messageSkillIds?: string[];
@@ -5909,6 +5919,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       model: currentModel,
       turnToken,
       planMode,
+      isPrewarmTurn: options.isPrewarmTurn === true,
       knownRunIds: new Set([runId]),
       assistantMessageId: null,
       committedAssistantText: '',
@@ -12849,6 +12860,13 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         console.log('[OpenClawRuntime] prewarm skipped: no default main-agent session yet.');
         return false;
       }
+      // Never send the ping when a real turn is already active on the prewarm
+      // session: the queued ping would race the user's run on the gateway and
+      // the abort guard would have to distinguish them anyway.
+      if (this.activeTurns.has(session.id)) {
+        console.log('[OpenClawRuntime] prewarm skipped: user turn already active on the prewarm session.');
+        return false;
+      }
       const startedAt = Date.now();
 
       // Abort the prewarm run shortly after dispatch so await never blocks on
@@ -12856,7 +12874,12 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       // (skill snapshot => MCP bundle => plugin setup) warm the caches. The
       // stop also clears the activeTurn, so it cannot collide with a real turn.
       const abortTimer = setTimeout(() => {
-        if (this.activeTurns.has(session.id)) {
+        const activeTurn = this.activeTurns.get(session.id);
+        // Only abort our own ping turn. A real user turn that raced into the
+        // prewarm window replaced the ping in activeTurns (or was set after
+        // it) and must survive — 2026-09-14 misfire: checking session.id
+        // alone killed the user's in-flight weather run 4s in.
+        if (activeTurn?.isPrewarmTurn) {
           console.log(
             `[OpenClawRuntime] prewarm abort guard firing for session ${session.id} `
             + `after ${OpenClawRuntimeAdapter.GATEWAY_PREWARM_ABORT_DELAY_MS}ms.`,
@@ -12866,7 +12889,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       }, OpenClawRuntimeAdapter.GATEWAY_PREWARM_ABORT_DELAY_MS);
 
       try {
-        await this.continueSession(session.id, 'ping', { skipInitialUserMessage: true });
+        await this.continueSession(session.id, 'ping', { skipInitialUserMessage: true, isPrewarmTurn: true });
       } finally {
         clearTimeout(abortTimer);
         // If the model answered before the guard fired, the turn already ended

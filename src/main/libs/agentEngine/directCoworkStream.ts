@@ -8,6 +8,11 @@ import { net } from 'electron';
 
 import { CoworkIpcChannel } from '../../../shared/cowork/constants';
 
+export type DirectConversationTurn = {
+  role: 'user' | 'assistant';
+  content: string;
+};
+
 export type DirectTurnOptions = {
   sessionId: string;
   prompt: string;
@@ -15,6 +20,14 @@ export type DirectTurnOptions = {
   model?: string;
   port: number;
   fallbackModel?: string;
+  /**
+   * Prior direct-channel turns of this conversation (renderer keeps the
+   * transcript in directPendingRef). Without it every continue turn is
+   * context-free: 2026-09-14 the user answered "北京" to the assistant's
+   * "which city?" question and the model, seeing only "北京", asked
+   * "你想了解北京的什么信息？" — the clarifying exchange was thrown away.
+   */
+  conversationHistory?: DirectConversationTurn[];
 };
 
 export type DirectTurnResult = {
@@ -98,11 +111,47 @@ function parseDelta(data: string): ParsedDelta {
   }
 }
 
+/**
+ * Appended to every direct-turn system prompt. The direct channel streams
+ * plain chat completions WITHOUT tools while the engine boots, so it needs
+ * its own honesty rules: no fabricated live data, no guessed defaults for
+ * required parameters, and no leaking of internal state. Kept SHORT and
+ * command-shaped on purpose — 2026-09-14 field results: qwen3.6-flash
+ * ignored the longer reasoned variant ("抱歉，我无法实时查询…没有联网获取
+ * 实时数据的能力" — still claiming inability instead of asking).
+ */
+const DIRECT_CHANNEL_HONESTY_PROMPT = [
+  '## Direct Channel — HARD RULES',
+  '',
+  'You are answering WITHOUT tools this turn. Obey exactly:',
+  '1. NEVER say you cannot / lack the ability / cannot access the internet /',
+  '   are not connected / are still loading or preparing. The next user',
+  '   message gets answered with full capabilities, so any such claim is',
+  '   false and will be contradicted one turn later.',
+  '2. NEVER fabricate live data (weather, prices, news, scores, rates) and',
+  '   NEVER fill a missing city/date/target with a guessed default.',
+  '3. If the request needs live data or a missing parameter, reply with ONE',
+  '   short line, e.g. 「你想查哪个城市的天气？告诉我，马上帮你查。」 —',
+  '   nothing else. Copy this pattern, adapt the noun.',
+  '4. Everything else (knowledge, reasoning, drafting, translation): answer',
+  '   normally and completely.',
+].join('\n');
+
 function buildMessages(options: DirectTurnOptions): ChatMessage[] {
   const messages: ChatMessage[] = [];
   const system = options.systemPrompt?.trim();
   if (system) {
-    messages.push({ role: 'system', content: system });
+    messages.push({ role: 'system', content: `${system}\n\n${DIRECT_CHANNEL_HONESTY_PROMPT}` });
+  } else {
+    messages.push({ role: 'system', content: DIRECT_CHANNEL_HONESTY_PROMPT });
+  }
+  // Multi-turn context: replay the prior direct exchange before the current
+  // prompt so short follow-ups ("北京" answering a clarify question) carry
+  // the conversation instead of landing as isolated one-word prompts.
+  for (const turn of options.conversationHistory ?? []) {
+    const content = turn.content?.trim();
+    if (!content) continue;
+    messages.push({ role: turn.role, content });
   }
   messages.push({ role: 'user', content: options.prompt });
   return messages;

@@ -98,6 +98,7 @@ import {
   CoworkForkMode,
   CoworkIpcChannel,
   CoworkOnboardingMessageKind,
+  DIRECT_REPLAY_PROMPT_MARKER,
 } from '../shared/cowork/constants';
 import {
   buildCoworkImageAttachmentPreviews,
@@ -283,6 +284,13 @@ import {
   setDirectChunkBroadcast,
 } from './libs/agentEngine/directCoworkStream';
 import { recordGatewayConnectionEvent } from './libs/agentEngine/gatewayConnectionDiagnostics';
+import {
+  CITY_CLARIFY_REPLY,
+  buildCityFollowUpPrompt,
+  findCityToken,
+  isCityClarificationAnswer,
+  isWeatherQueryWithoutCity,
+} from './libs/agentEngine/clarifyGate';
 import {
   appQuitConfirmationGate,
   AppQuitRequestVerdict,
@@ -4668,6 +4676,13 @@ const activeStreamControllers = new Map<string, AbortController>();
 
 // Media generation selection per session (for turn-level tool gating)
 const mediaSelectionBySession = new Map<string, MediaSelectionState>();
+/**
+ * Sessions whose last turn was intercepted by the city-clarification hard
+ * gate (weather ask with no city): sessionId -> original weather prompt.
+ * The next short city-bearing reply gets composed into the full engine
+ * query; any other reply clears the pending state.
+ */
+const pendingCityClarifications = new Map<string, string>();
 
 // Media attachment references per session (for @ mentions, FR-9)
 const mediaReferencesBySession = new Map<string, MediaAttachmentRefMain[]>();
@@ -10452,6 +10467,55 @@ const engineWaitStartedAtMs = Date.now();
           metadata: messageMetadata,
         });
 
+        // City-clarification hard gate (2026-09-14): a plain-text weather ask
+        // with no named city never reaches the engine — both configured models
+        // ignored the AGENTS.md ask-first rule three times today and defaulted
+        // to Shanghai while the user is in Beijing. The code decides here:
+        // fixed clarifying reply, no model call, session completed. The
+        // follow-up city answer is composed back into a full engine query
+        // (see the continue handler below).
+        const gatePayloadIsPlain =
+          !runtimeSkillIds?.length
+          && !options.kitIds?.length
+          && !options.imageAttachments?.length
+          && !options.mediaReferences?.length
+          && !selectedTextSnippets?.length
+          && !browserAnnotations?.length
+          && (!normalizedMediaSelection || normalizedMediaSelection.mode === 'none')
+          && !workflowKind;
+        // Promote path: the renderer composes "newPrompt + MARKER + direct
+        // history" as one replay prompt. Gate on the NEW PROMPT only — the
+        // composed form is long, so the 200-char guard inside
+        // isWeatherQueryWithoutCity silently waved it through and the engine
+        // ran 23 tool calls defaulting to Shanghai again (2026-09-14 evening).
+        const gateWeatherPrompt = prompt.includes(DIRECT_REPLAY_PROMPT_MARKER)
+          ? prompt.slice(0, prompt.indexOf(DIRECT_REPLAY_PROMPT_MARKER)).trim()
+          : prompt;
+        if (gatePayloadIsPlain && isWeatherQueryWithoutCity(gateWeatherPrompt)) {
+          console.log(
+            `[CoworkClarifyGate] intercepted city-less weather ask for session ${session.id}; replying locally.`,
+          );
+          pendingCityClarifications.set(session.id, gateWeatherPrompt);
+          const clarifyMessage = coworkStoreInstance.addMessage(session.id, {
+            type: 'assistant',
+            content: CITY_CLARIFY_REPLY,
+          });
+          coworkStoreInstance.updateSession(session.id, { status: 'completed' });
+          BrowserWindow.getAllWindows().forEach(win => {
+            if (win.isDestroyed()) return;
+            win.webContents.send('cowork:stream:message', {
+              sessionId: session.id,
+              message: clarifyMessage,
+            });
+            win.webContents.send('cowork:stream:sessionStatus', {
+              sessionId: session.id,
+              status: 'completed',
+            });
+          });
+          const gatedSession = coworkStoreInstance.getSession(session.id) || session;
+          return { success: true, session: gatedSession };
+        }
+
         coworkStoreInstance.updateSession(session.id, { status: 'running' });
 
         const runtime = getCoworkEngineRouter();
@@ -10506,6 +10570,21 @@ const engineWaitStartedAtMs = Date.now();
           ...session,
           status: 'running' as const,
         };
+        // Split the composed direct-replay message (promote path) back into
+        // per-turn bubbles before the renderer receives it — setCurrentSession
+        // puts these messages straight into the UI, so an unsplit blob would
+        // render as one giant user bubble (2026-09-14: exactly what users saw).
+        // Same expansion as the getMessages handler; the store keeps the
+        // composed form because the engine needs it for context.
+        const beforeStartCount = (sessionWithMessages.messages ?? []).length;
+        sessionWithMessages.messages = expandDirectReplayMessages(
+          sessionWithMessages.messages ?? [],
+        );
+        if (sessionWithMessages.messages.length !== beforeStartCount) {
+          console.log(
+            `[CoworkIPC] startSession expanded direct-replay message for ${session.id}: ${beforeStartCount} -> ${sessionWithMessages.messages.length} bubbles.`,
+          );
+        }
         return { success: true, session: sessionWithMessages };
       } catch (error) {
         return {
@@ -10679,6 +10758,118 @@ if (sessionAgentId !== 'main') {
           `Session ${options.sessionId}.`,
           `Elapsed ${Date.now() - ipcStartedAtMs}ms.`,
         );
+
+        // City-clarification hard gate (2026-09-14). Both halves live here:
+        //
+        // (A) Follow-up: the previous turn was a locally-answered "which
+        //     city?" question. A short city-bearing reply gets composed into
+        //     the full weather query the engine needs (the engine session has
+        //     no context of the gated exchange). The transcript keeps the
+        //     user's short reply verbatim — the composed prompt goes to the
+        //     engine only.
+        // (B) Fresh ask in an EXISTING session: "你好" then "今日啥天气" is a
+        //     continue turn, not a start turn — the start-session gate never
+        //     saw it, so it reached the engine, which burned 10+ tool calls
+        //     and defaulted to Shanghai AGAIN (2026-09-14 evening: three
+        //     consecutive Shanghai defaults across two models, with the
+        //     AGENTS.md ask-first rule verified live in the workspace). A
+        //     plain city-less weather ask gets the same local clarify reply
+        //     here, on every channel, regardless of pending state.
+        const continuePayloadIsPlain =
+          !options.runtimeSkillIds?.length
+          && !options.activeSkillIds?.length
+          && !options.kitIds?.length
+          && !options.imageAttachments?.length
+          && !options.mediaReferences?.length
+          && !selectedTextSnippets?.length
+          && !browserAnnotations?.length
+          && (!normalizedMediaSelection || normalizedMediaSelection.mode === 'none')
+          && !workflowKind;
+        const pendingWeatherPrompt = pendingCityClarifications.get(options.sessionId);
+        if (continuePayloadIsPlain && pendingWeatherPrompt !== undefined && isCityClarificationAnswer(options.prompt)) {
+          pendingCityClarifications.delete(options.sessionId);
+          const composedPrompt = buildCityFollowUpPrompt(pendingWeatherPrompt, options.prompt);
+          console.log(
+            `[CoworkClarifyGate] composing city follow-up for session ${options.sessionId}; engine prompt length ${composedPrompt.length}.`,
+          );
+          const userMessage = coworkStoreInstance.addMessage(options.sessionId, {
+            type: 'user',
+            content: options.prompt,
+          });
+          BrowserWindow.getAllWindows().forEach(win => {
+            if (win.isDestroyed()) return;
+            win.webContents.send('cowork:stream:message', {
+              sessionId: options.sessionId,
+              message: userMessage,
+            });
+          });
+          coworkStoreInstance.updateSession(options.sessionId, { status: 'running' });
+          runtime
+            .continueSession(options.sessionId, composedPrompt, {
+              systemPrompt: continuationSystemPrompt,
+              skipInitialUserMessage: true,
+            })
+            .catch(error => {
+              console.error('[Cowork] continue error:', error);
+              try {
+                const existing = getCoworkStore().getSession(options.sessionId);
+                if (existing?.status === 'error') return;
+                const errorMessage = error instanceof Error ? error.message : String(error);
+                const windows = BrowserWindow.getAllWindows();
+                windows.forEach(win => {
+                  if (win.isDestroyed()) return;
+                  win.webContents.send('cowork:stream:error', {
+                    sessionId: options.sessionId,
+                    error: errorMessage,
+                  });
+                });
+              } catch (handlerError) {
+                console.error(
+                  '[Cowork] failed to send error notification to renderer:',
+                  handlerError,
+                );
+              }
+            });
+          const gatedSession = coworkStoreInstance.getSession(options.sessionId);
+          return { success: true, session: gatedSession };
+        }
+        if (continuePayloadIsPlain && isWeatherQueryWithoutCity(options.prompt)) {
+          console.log(
+            `[CoworkClarifyGate] intercepted city-less weather ask on continue for session ${options.sessionId}; replying locally.`,
+          );
+          pendingCityClarifications.set(options.sessionId, options.prompt);
+          const userMessage = coworkStoreInstance.addMessage(options.sessionId, {
+            type: 'user',
+            content: options.prompt,
+          });
+          const clarifyMessage = coworkStoreInstance.addMessage(options.sessionId, {
+            type: 'assistant',
+            content: CITY_CLARIFY_REPLY,
+          });
+          coworkStoreInstance.updateSession(options.sessionId, { status: 'completed' });
+          BrowserWindow.getAllWindows().forEach(win => {
+            if (win.isDestroyed()) return;
+            win.webContents.send('cowork:stream:message', {
+              sessionId: options.sessionId,
+              message: userMessage,
+            });
+            win.webContents.send('cowork:stream:message', {
+              sessionId: options.sessionId,
+              message: clarifyMessage,
+            });
+            win.webContents.send('cowork:stream:sessionStatus', {
+              sessionId: options.sessionId,
+              status: 'completed',
+            });
+          });
+          const gatedSession = coworkStoreInstance.getSession(options.sessionId);
+          return { success: true, session: gatedSession };
+        }
+        // Not a gate case — drop any stale pending state and take the normal
+        // engine path.
+        if (pendingWeatherPrompt !== undefined) {
+          pendingCityClarifications.delete(options.sessionId);
+        }
         runtime
           .continueSession(options.sessionId, options.prompt, {
             systemPrompt: continuationSystemPrompt,
@@ -10851,8 +11042,9 @@ if (sessionAgentId !== 'main') {
         modelOverride?: string;
         agentId?: string;
         historyUserMessages?: string[];
+        conversationHistory?: Array<{ role: 'user' | 'assistant'; content: string }>;
       },
-    ): Promise<{ ok: boolean; error?: string; sessionId?: string; classification?: DirectClassification | null }> => {
+    ): Promise<{ ok: boolean; error?: string; sessionId?: string; classification?: DirectClassification | null; clarifyReply?: string; engineHandoff?: boolean }> => {
       const sessionId = typeof request?.sessionId === 'string' && request.sessionId.trim()
         ? request.sessionId.trim()
         : '';
@@ -10865,6 +11057,54 @@ if (sessionAgentId !== 'main') {
       const started = directChannel.start({ sessionId, prompt });
       if (!started.ok) {
         return { ok: false, error: started.error };
+      }
+      // Prior direct turns of this conversation, sanitized and bounded. The
+      // renderer owns the transcript (directPendingRef) and passes it so
+      // continue turns keep context (see DirectConversationTurn docs).
+      const conversationHistory = (Array.isArray(request?.conversationHistory) ? request.conversationHistory : [])
+        .filter((turn): turn is { role: 'user' | 'assistant'; content: string } =>
+          (turn?.role === 'user' || turn?.role === 'assistant')
+          && typeof turn?.content === 'string'
+          && turn.content.trim().length > 0)
+        .slice(-10)
+        .map(turn => ({ role: turn.role, content: turn.content.slice(0, 2000) }));
+      // City-clarification hard gate, direct-channel half: a FIRST direct
+      // turn asking about weather without naming a city never calls the
+      // model. The fixed reply rides the IPC RESULT, not the chunk stream —
+      // chunk events and the invoke result race in the renderer (2026-09-14:
+      // the reply streamed via pushChunk/finishChunk arrived after the invoke
+      // had already finalized the turn, leaving an EMPTY assistant bubble).
+      // Continue turns are NOT gated here: with the conversation history
+      // threaded the model already sees its own clarify question.
+      if (conversationHistory.length === 0 && isWeatherQueryWithoutCity(prompt)) {
+        console.log(
+          `[CoworkClarifyGate] direct channel intercepted city-less weather ask for session ${sessionId}; replying via IPC result.`,
+        );
+        // Reset channel state without emitting a done chunk (which would
+        // race the renderer's finalize): stop() only flips to idle.
+        directChannel.stop({ sessionId });
+        return { ok: true, sessionId, classification: null, clarifyReply: CITY_CLARIFY_REPLY };
+      }
+      // City-answer interception, direct half: the user just answered the
+      // hard gate's "which city?" — do NOT hand this turn to a model. The
+      // direct channel has no tools, so the model's honest best degenerates
+      // into deflecting the user elsewhere (2026-09-14: "北京今日天气需实时
+      // 数据支持，建议直接查看手机天气App" — immediately after the gate itself
+      // promised "马上帮你查"). Fixed ack + engine handoff: the renderer
+      // auto-promotes the whole exchange into a real engine session as soon
+      // as the engine is ready, and the engine actually queries the weather.
+      const lastAssistantTurn = [...conversationHistory].reverse().find(t => t.role === 'assistant');
+      if (
+        lastAssistantTurn?.content?.trim() === CITY_CLARIFY_REPLY
+        && isCityClarificationAnswer(prompt)
+      ) {
+        const city = findCityToken(prompt);
+        const ack = city ? `好嘞，马上帮你查${city}的天气，稍等。` : '好嘞，马上帮你查，稍等。';
+        console.log(
+          `[CoworkClarifyGate] direct city answer intercepted for session ${sessionId}; engine handoff armed.`,
+        );
+        directChannel.stop({ sessionId });
+        return { ok: true, sessionId, classification: null, clarifyReply: ack, engineHandoff: true };
       }
       const enginePhase = getOpenClawEngineManager().getStatus().phase;
       const proxyPort = getOpenClawTokenProxyPort();
@@ -11031,20 +11271,33 @@ if (sessionAgentId !== 'main') {
         directChannel.pushChunk(chunk.sessionId, chunk.delta, chunk.reasoning);
       });
       const systemPrompt = typeof request.systemPrompt === 'string' ? request.systemPrompt : undefined;
-      const turn = await runDirectTurn({
+      // Dispatch the model turn WITHOUT awaiting it: the renderer's submit
+      // path clears the input box only after this IPC resolves, so awaiting
+      // the full stream held the submitted text in the input box for the
+      // whole 1.6-6.3s+ turn (2026-09-14: "北京" lingered in the box while
+      // the reply streamed, then vanished only when the turn ended). Deltas
+      // and the terminal done/error already travel on the chunk stream; the
+      // IPC result only needs to say "accepted".
+      void runDirectTurn({
         sessionId,
         prompt,
         systemPrompt,
         model: turnModelId,
         port: proxyPort,
         fallbackModel: 'qwen3.6-flash',
-      });
-      directChannel.finishChunk(sessionId, turn.ok ? undefined : (turn.error ?? 'direct_turn_failed'));
-      console.log(
-        `[CoworkDirect] done #${requestId} session=${sessionId} ok=${turn.ok} chars=${turn.streamedChars ?? 0} ` +
-        `error=${turn.error ?? 'none'}`,
-      );
-      return { ok: turn.ok, error: turn.error, sessionId, classification };
+        conversationHistory,
+      })
+        .then(turn => {
+          directChannel.finishChunk(sessionId, turn.ok ? undefined : (turn.error ?? 'direct_turn_failed'));
+          console.log(
+            `[CoworkDirect] done #${requestId} session=${sessionId} ok=${turn.ok} chars=${turn.streamedChars ?? 0} ` +
+            `error=${turn.error ?? 'none'}`,
+          );
+        })
+        .catch(error => {
+          directChannel.finishChunk(sessionId, error instanceof Error ? error.message : 'direct_turn_failed');
+        });
+      return { ok: true, sessionId, classification };
     });
 
     ipcMain.handle(CoworkIpcChannel.DirectStop, async (
@@ -11654,6 +11907,19 @@ if (sessionAgentId !== 'main') {
     try {
       const session = getCoworkStore().getSession(sessionId);
       if (session) {
+        // Same composed-replay expansion as startSession/getMessages: this
+        // handler backs coworkService.loadSession, which onSessionsChanged and
+        // window-focus re-fire constantly while a promoted session runs. An
+        // unsplit return here re-injected the composed blob over the already
+        // expanded bubbles (2026-09-14: survived two fixes because those only
+        // covered the other two read paths).
+        const beforeCount = session.messages.length;
+        session.messages = expandDirectReplayMessages(session.messages);
+        if (session.messages.length !== beforeCount) {
+          console.log(
+            `[CoworkIPC] session:get expanded direct-replay message for ${sessionId}: ${beforeCount} -> ${session.messages.length} bubbles.`,
+          );
+        }
         console.log(
           `[CoworkIPC] loaded session ${sessionId}; returned ${session.messages.length} of ${session.totalMessages} messages from offset ${session.messagesOffset}.`,
         );
@@ -11716,6 +11982,65 @@ if (sessionAgentId !== 'main') {
     },
   );
 
+  /**
+   * Expand a composed direct-replay user message back into per-turn bubbles.
+   *
+   * When a direct-channel (cold-start) exchange is promoted into an engine
+   * session, the replay prompt is stored as ONE user message
+   * ("<newPrompt>\n\n<MARKER>\n用户：…\n助手：…"). The engine needs that
+   * composed form, but the transcript UI must show the original exchange as
+   * separate bubbles (2026-09-14: users saw their history collapse into a
+   * quoted blob). This splits the stored message back into:
+   *   user: <newPrompt> (the turn that triggered promotion)
+   *   user/assistant: each replayed line as its own bubble.
+   * Non-matching pages pass through untouched.
+   */
+  const expandDirectReplayMessages = (messages: CoworkMessage[]): CoworkMessage[] => {
+    const expanded: CoworkMessage[] = [];
+    for (const message of messages) {
+      if (
+        message.type === 'user'
+        && typeof message.content === 'string'
+        && message.content.includes(DIRECT_REPLAY_PROMPT_MARKER)
+      ) {
+        const markerIdx = message.content.indexOf(DIRECT_REPLAY_PROMPT_MARKER);
+        const newPrompt = message.content.slice(0, markerIdx).trim();
+        const historyBlock = message.content.slice(markerIdx + DIRECT_REPLAY_PROMPT_MARKER.length);
+        // Conversation order: the replayed history happened BEFORE the new
+        // prompt, so bubbles go history-lines first, new prompt last — matching
+        // how the exchange actually unfolded (2026-09-14 order fix: newPrompt
+        // used to be pushed first, landing the newest turn above its history).
+        let lineIdx = 0;
+        for (const rawLine of historyBlock.split('\n')) {
+          const line = rawLine.trim();
+          if (!line) continue;
+          const userMatch = line.startsWith('用户：') ? line.slice(3).trim() : null;
+          const assistantMatch = line.startsWith('助手：') ? line.slice(3).trim() : null;
+          const role = userMatch !== null ? 'user' : (assistantMatch !== null ? 'assistant' : null);
+          const text = userMatch ?? assistantMatch;
+          if (role && text) {
+            expanded.push({
+              id: `${message.id}-replay-${lineIdx}`,
+              type: role as CoworkMessage['type'],
+              content: text,
+              // Keep the bubbles inside the same turn: base timestamp minus
+              // remaining count so ordering stays stable without DB changes.
+              timestamp: message.timestamp - 1000 + lineIdx,
+              metadata: { replayedFromDirect: true },
+            });
+            lineIdx += 1;
+          }
+        }
+        if (newPrompt) {
+          expanded.push({ ...message, content: newPrompt });
+        }
+        continue;
+      }
+      expanded.push(message);
+    }
+    return expanded;
+  };
+
   ipcMain.handle(
     'cowork:session:getMessages',
     async (_event, options: { sessionId: string; limit?: number; offset?: number }) => {
@@ -11723,7 +12048,7 @@ if (sessionAgentId !== 'main') {
         const { sessionId, limit = COWORK_MESSAGE_PAGE_SIZE, offset = 0 } = options;
         const store = getCoworkStore();
         const total = store.countSessionMessages(sessionId);
-        const messages = store.getPagedSessionMessages(sessionId, limit, offset);
+        const messages = expandDirectReplayMessages(store.getPagedSessionMessages(sessionId, limit, offset));
         console.log(
           `[CoworkIPC] loaded message page for session ${sessionId}; returned ${messages.length} of ${total} messages from offset ${offset} with limit ${limit}.`,
         );

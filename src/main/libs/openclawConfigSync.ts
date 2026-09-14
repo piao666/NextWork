@@ -451,6 +451,27 @@ const buildManagedSkillCreationPrompt = (skillsDirPath: string): string => [
   'Do NOT create skills under the workspace `skills/` subdirectory.',
 ].join('\n');
 
+const MANAGED_ASK_BEFORE_ASSUME_PROMPT = [
+  '## Ask Before Assuming',
+  '',
+  'A request missing a required parameter is NOT ready to execute — ask first:',
+  '- If the answer would differ depending on the missing value (city/location, date range, target',
+  '  person/group/file, unit, count, output format), that value is required. End the turn with ONE',
+  '  short clarifying question covering what you need, and do not call tools yet.',
+  '- Never fill a missing parameter with a guessed default and present the result as the answer.',
+  '  Real case (2026-09-14): "今日天气如何" without a city — the model silently picked Shanghai while',
+  '  the user was in Beijing, and closed the exchange before the user could answer. A default guess',
+  '  is almost always wrong AND it ends the conversation prematurely.',
+  '- IP-geolocation is NOT a stand-in for a missing city (same day: the engine reasoned "没有指定',
+  '  城市，默认查当前位置" and auto-located instead of asking). For weather / air quality /',
+  '  nearby-anything requests where the user did not NAME a city, ask which city first — corporate',
+  '  proxies and VPNs silently relocate the answer. ONLY exception: the user explicitly asked about',
+  '  their current/nearest surroundings ("外面", "我附近", "这里") — then auto-locating IS the request,',
+  '  do not ask.',
+  '- Ask only what is actually blocking — no interrogation, no optional preferences.',
+  '- Once the user answers, proceed directly with their value; do not re-ask or re-confirm it.',
+].join('\n');
+
 const MANAGED_PPTX_BUILD_PROMPT = [
   '## PPTX Build Path',
   '',
@@ -3906,6 +3927,7 @@ export class OpenClawConfigSync {
       sections.push(MANAGED_BROWSER_POLICY_PROMPT);
       sections.push(MANAGED_EXEC_SAFETY_PROMPT);
       sections.push(MANAGED_MULTISTEP_PLAN_DISCIPLINE_PROMPT);
+      sections.push(MANAGED_ASK_BEFORE_ASSUME_PROMPT);
       sections.push(MANAGED_DELIVERABLE_LINKS_PROMPT);
       sections.push(MANAGED_PPTX_BUILD_PROMPT);
       sections.push(MANAGED_DINGTALK_RECEIPT_FIDELITY_PROMPT);

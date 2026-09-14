@@ -18,6 +18,7 @@ import {
   type CoworkContextUsageRefreshMode as CoworkContextUsageRefreshModeType,
   CoworkContextUsageSource,
   CoworkOnboardingMessageKind,
+  DIRECT_REPLAY_PROMPT_MARKER,
 } from '../../shared/cowork/constants';
 import { normalizeCoworkGoal } from '../../shared/cowork/goal';
 import type { CoworkMessageRailIndexItem } from '../../shared/cowork/rail';
@@ -288,6 +289,16 @@ class CoworkService {
       }
       if (beforeMessageId) {
         console.log('[ThinkingOrder] renderer received message with beforeMessageId=', beforeMessageId, 'messageId=', message.id, 'isThinking=', !!(message.metadata as any)?.isThinking);
+      }
+      // A promoted direct session replays its history to the engine as ONE
+      // composed user message (DIRECT_REPLAY_PROMPT_MARKER) so the model keeps
+      // context. The engine echoes that composed message back through this
+      // stream, but the renderer already migrated the original per-turn
+      // bubbles into the session (CoworkView promote) — displaying the
+      // composed block too would duplicate the whole exchange as one blob.
+      if (message.type === 'user' && typeof message.content === 'string' && message.content.includes(DIRECT_REPLAY_PROMPT_MARKER)) {
+        console.log('[CoworkService] skipping composed direct-replay user message for session', sessionId);
+        return;
       }
       store.dispatch(addMessage({ sessionId, message, beforeMessageId }));
     });

@@ -127,6 +127,8 @@ export type CoworkStartOptions = {
 
 export type CoworkContinueOptions = {
   skipInitialUserMessage?: boolean;
+  /** Marks the turn as the hidden prewarm ping (guards the prewarm abort timer). */
+  isPrewarmTurn?: boolean;
   systemPrompt?: string;
   skillIds?: string[];
   messageSkillIds?: string[];

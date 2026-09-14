@@ -58,6 +58,7 @@ import {
 } from '../startupCreditCampaignBridge';
 import { useAgentSelectedModel } from './agentModelSelection';
 import { CoworkUiEvent } from './constants';
+import { DIRECT_REPLAY_PROMPT_MARKER } from '../../../shared/cowork/constants';
 import CoworkPromptInput, { type CoworkPromptInputRef } from './CoworkPromptInput';
 import CoworkSessionDetail from './CoworkSessionDetail';
 import { reportPromptTemplateAction } from './promptAnalytics';
@@ -428,7 +429,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   ): string => {
     const rows = pending.text.map(m => `${m.role === 'user' ? '用户' : '助手'}：${m.content}`).join('\n');
     return rows.trim()
-      ? `${newPrompt}\n\n--- 上文对话（冷启动快速通道已完成，供引擎衔接上下文） ---\n${rows}`
+      ? `${newPrompt}\n\n${DIRECT_REPLAY_PROMPT_MARKER}\n${rows}`
       : newPrompt;
   };
 
@@ -539,6 +540,13 @@ const CoworkView: React.FC<CoworkViewProps> = ({
 
     directActiveRef.current = { sessionId, msgId, cleanup, processed: false };
     const priorPending = directPendingRef.current;
+    const isDirectContinue = Boolean(priorPending && priorPending.tempSessionId === sessionId);
+    // Full prior exchange BEFORE this turn — the direct model turn needs it
+    // for context (a bare "北京" answering the assistant's "which city?"
+    // question is meaningless without the question).
+    const conversationHistory = isDirectContinue
+      ? priorPending!.text.map(m => ({ role: m.role, content: m.content }))
+      : [];
     if (priorPending && priorPending.tempSessionId === sessionId) {
       // Continuing an in-progress direct conversation: reuse the transcript so
       // the future engine promotion replays the whole exchange.
@@ -555,6 +563,22 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         systemPrompt: opts.systemPrompt || '',
         text: [{ role: 'user', content: opts.prompt }],
       };
+    }
+
+    // The first turn's user bubble already lives in the temp session's
+    // optimistic messages; CONTINUE turns had none — 2026-09-14 the user's
+    // "北京" reply vanished entirely (eaten) while the assistant answered
+    // around it. Echo every continue turn as a real user bubble.
+    if (isDirectContinue) {
+      dispatch(addMessage({
+        sessionId,
+        message: {
+          id: `direct-user-${Date.now()}`,
+          type: 'user',
+          content: opts.prompt,
+          timestamp: Date.now(),
+        },
+      }));
     }
 
     dispatch(addMessage({
@@ -584,7 +608,32 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       modelOverride: opts.modelOverride || undefined,
       agentId: opts.agentId,
       historyUserMessages,
+      conversationHistory,
     });
+    // Hard-gated turn (city-less weather ask): the fixed reply rides the IPC
+    // result — no chunk stream, no race, no empty bubble.
+    if (result.clarifyReply) {
+      acc = result.clarifyReply;
+      finalize(undefined);
+      // City answer with the engine armed: the ack just promised "马上帮你
+      // 查" — deliver on it by promoting the whole direct exchange into a
+      // real engine session as soon as the engine is actually ready (2026-09-14
+      // v1: the ack fired but nothing followed, and the direct model — no
+      // tools — told the user to check a phone weather app instead).
+      if (result.engineHandoff) {
+        const pollHandoff = () => {
+          const phase = coworkService.getOpenClawEngineStatusSnapshot()?.phase ?? 'unknown';
+          if (phase === 'running' || phase === 'ready') {
+            void handleContinueSession('（继续）查询天气', undefined, undefined, undefined, undefined, undefined, CoworkCollaborationMode.Default);
+            return;
+          }
+          if (phase === 'error') return;
+          window.setTimeout(pollHandoff, 1000);
+        };
+        window.setTimeout(pollHandoff, 500);
+      }
+      return true;
+    }
     if (result.classification) {
       const pending = directPendingRef.current;
       if (pending && pending.tempSessionId === sessionId) {
@@ -959,6 +1008,11 @@ const CoworkView: React.FC<CoworkViewProps> = ({
             );
             console.log(`[CoworkDirect] promotion finished at +${Date.now() - promoteStartedAtMs}ms ok=${Boolean(promoted)}`);
             if (promoted) {
+              // No local migration needed: the startSession IPC handler now
+              // expands the composed replay message server-side, so the
+              // setCurrentSession(startedSession) call inside handleStartSession
+              // already delivered the per-turn bubbles (2026-09-14: the earlier
+              // local dispatch duplicated them on top of the composed blob).
               dispatch(deleteSessionAction(directPending.tempSessionId));
             }
             return Boolean(promoted);

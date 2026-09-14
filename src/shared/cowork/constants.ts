@@ -141,3 +141,12 @@ export const CoworkContextUsageRefreshMode = {
 } as const;
 export type CoworkContextUsageRefreshMode =
   typeof CoworkContextUsageRefreshMode[keyof typeof CoworkContextUsageRefreshMode];
+
+/**
+ * Marker embedded in the replay prompt when a completed direct-channel
+ * (cold-start) exchange is promoted into a real engine session. The engine
+ * stores the composed prompt for context; the renderer filters this message
+ * out of the stream (the migrated per-turn history is displayed instead —
+ * 2026-09-14: users lost their original chat bubbles to this composed block).
+ */
+export const DIRECT_REPLAY_PROMPT_MARKER = '--- 上文对话（冷启动快速通道已完成，供引擎衔接上下文） ---';

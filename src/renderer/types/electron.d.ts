@@ -1235,11 +1235,14 @@ interface IElectronAPI {
         modelOverride?: string;
         agentId?: string;
         historyUserMessages?: string[];
+        conversationHistory?: Array<{ role: 'user' | 'assistant'; content: string }>;
       }) => Promise<{
         ok: boolean;
         error?: string;
         sessionId?: string;
         classification?: { category: string; complexity: string } | null;
+        clarifyReply?: string;
+        engineHandoff?: boolean;
       }>;
       stop: (options: { sessionId: string; handoff?: boolean }) => Promise<{ ok: boolean }>;
       status: () => Promise<{ status: {

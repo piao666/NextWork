@@ -25,8 +25,8 @@ const translations: Record<LanguageType, Record<string, string>> = {
     trayQuit: '退出',
 
     // Quit confirmation (native dialog shown on user-initiated quit)
-    appQuitConfirmTitle: '退出 LobsterAI？',
-    appQuitConfirmDetail: 'LobsterAI 关闭期间，定时任务不会运行，也无法回复 IM 消息。',
+    appQuitConfirmTitle: '退出 NextWork？',
+    appQuitConfirmDetail: 'NextWork 关闭期间，定时任务不会运行，也无法回复 IM 消息。',
     appQuitConfirmQuit: '退出',
     appQuitConfirmCancel: '取消',
     taskCompletionNotificationTitle: '任务已完成',
@@ -387,8 +387,8 @@ browserCredentialApprovalHeader: '保存的登录信息',
     trayQuit: 'Quit',
 
     // Quit confirmation (native dialog shown on user-initiated quit)
-    appQuitConfirmTitle: 'Quit LobsterAI?',
-    appQuitConfirmDetail: 'While LobsterAI is closed, scheduled tasks will not run and IM messages will not be answered.',
+    appQuitConfirmTitle: 'Quit NextWork?',
+    appQuitConfirmDetail: 'While NextWork is closed, scheduled tasks will not run and IM messages will not be answered.',
     appQuitConfirmQuit: 'Quit',
     appQuitConfirmCancel: 'Cancel',
     taskCompletionNotificationTitle: 'Task Complete',
