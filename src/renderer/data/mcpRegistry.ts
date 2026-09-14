@@ -35,7 +35,8 @@ export const mcpRegistry: McpRegistryEntry[] = [
     defaultArgs: ['24 services'],
     oauthProvider: 'dingtalk',
     kind: McpRegistryEntryKind.Bundle,
-    marketplacePosition: 5,
+    // 排第一：连接器市场首屏第一张卡（mergeMarketplaceRegistry 按 1-based 位置插入）。
+    marketplacePosition: 1,
   },
 ];
 
