@@ -23,6 +23,7 @@ function makeTask(overrides: {
   enabled?: boolean;
   runningAtMs?: number | null;
   lastStatus?: ScheduledTask['state']['lastStatus'];
+  lastError?: string | null;
   payloadModel?: string;
 }): ScheduledTask {
   return {
@@ -45,7 +46,7 @@ function makeTask(overrides: {
       nextRunAtMs: null,
       lastRunAtMs: null,
       lastStatus: overrides.lastStatus ?? null,
-      lastError: null,
+      lastError: overrides.lastError ?? null,
       lastDurationMs: null,
       runningAtMs: overrides.runningAtMs ?? null,
       consecutiveErrors: 0,
@@ -132,6 +133,43 @@ describe('isScheduledTaskModelUnavailable', () => {
     // next to a green run status contradicts what the user is looking at.
     expect(isScheduledTaskModelUnavailable(
       makeTask({ payloadModel: 'lobsterai-server/kimi-k2.5', lastStatus: 'success' }),
+      syncedModels,
+    )).toBe(false);
+  });
+
+  test('flags the task when the engine allowlist rejected the model', () => {
+    // The engine's own verdict (payload.model rejected by allowlist) is the
+    // strongest signal — it fires even while the catalog still lists the model.
+    expect(isScheduledTaskModelUnavailable(
+      makeTask({
+        payloadModel: 'lobsterai-server/glm-5.1',
+        lastStatus: 'error',
+        lastError: 'cron payload.model "lobsterai-server/glm-5.1" rejected by agents.defaults.models allowlist',
+      }),
+      syncedModels,
+    )).toBe(true);
+  });
+
+  test('flags the task when the engine says model not found even if the catalog lists it', () => {
+    expect(isScheduledTaskModelUnavailable(
+      makeTask({
+        payloadModel: 'lobsterai-server/glm-5.1',
+        lastStatus: 'error',
+        lastError: 'FailoverError: model "glm-5.1" not found',
+      }),
+      syncedModels,
+    )).toBe(true);
+  });
+
+  test('engine hiccup errors do not trigger the model-unavailable banner', () => {
+    // 502/timeouts are server-side trouble, not "the model is gone" — the
+    // model still resolves and the red error banner already covers them.
+    expect(isScheduledTaskModelUnavailable(
+      makeTask({
+        payloadModel: 'lobsterai-server/glm-5.1',
+        lastStatus: 'error',
+        lastError: 'FailoverError: HTTP 502: "Token proxy upstream error"',
+      }),
       syncedModels,
     )).toBe(false);
   });

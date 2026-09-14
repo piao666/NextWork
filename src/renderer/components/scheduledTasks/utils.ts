@@ -767,26 +767,49 @@ export const taskDisplayStatusLabelKey: Record<TaskDisplayStatus, string> = {
  * next run — the engine rejects payload.model outside its allowlist instead
  * of falling back to the default model.
  */
+/**
+ * True when the engine's own error text says the task's model is unavailable:
+ * either the cron allowlist rejected payload.model (the engine's exact
+ * "model not allowed" verdict) or the provider said model-not-found /
+ * access-denied. This is the strongest signal that the model is genuinely
+ * dead upstream — the renderer catalog can lag behind the engine.
+ */
+function isScheduledTaskModelUnavailableError(lastError: string): boolean {
+  if (CRON_MODEL_ALLOWLIST_RE.test(lastError)) return true;
+  const errorKey = classifyErrorKey(lastError);
+  return errorKey === 'coworkErrorModelNotFound' || errorKey === CoworkErrorI18nKey.ModelAccessDenied;
+}
+
 export function isScheduledTaskModelUnavailable(
   task: ScheduledTask,
   availableModels: Model[],
 ): boolean {
-  // Only trust the check once the server model list has synced: the local
+  // Only trust the catalog check once the server model list has synced: the local
   // bootstrap list has no server entries, so every server-model task would
   // false-positive as "unavailable" during the first seconds after launch.
   // (Same gate as the resolveOpenClawModelRef diagnostic.)
   if (!availableModels.some(model => model.isServerModel)) return false;
-  // A successful last run is hard evidence the engine's allowlist accepted
-  // this model: the renderer catalog (login-delivered model list) and the
-  // engine allowlist (config-synced) can disagree, and the catalog check
-  // above can lag. Shouting "the next run will fail" over a task that just
-  // ran green contradicts the run status the user is looking at. When the
-  // model is genuinely dropped, the next run fails, lastStatus flips to
-  // error, and this check stops being suppressed — the banner shows then.
-  if (task.state.lastStatus === 'success') return false;
   const modelRef = task.payload.kind === 'agentTurn' ? task.payload.model?.trim() : '';
   if (!modelRef) return false;
-  return resolveOpenClawModelRef(modelRef, availableModels) === null;
+
+  // Engine verdict: the last run failed with a model-availability error (model
+  // deleted upstream, access revoked). The renderer catalog can lag behind the
+  // engine's allowlist, so the engine's own error text is the strongest signal —
+  // show the "re-pick the model" guidance even while the catalog still lists
+  // the model. Success nulls out lastError, so this never contradicts a green run.
+  const lastError = task.state.lastError;
+  if (lastError && isScheduledTaskModelUnavailableError(lastError)) return true;
+
+  // Catalog verdict: the ref no longer resolves. That alone is not enough —
+  // the renderer catalog (login-delivered model list) and the engine allowlist
+  // (config-synced) are two sources that can disagree or lag. Require the
+  // engine's run status to corroborate (failed, or never ran); a successful
+  // last run is hard evidence the engine's allowlist accepted this model, and
+  // shouting "the next run will fail" over a green run is the exact
+  // contradiction this banner must never show.
+  if (resolveOpenClawModelRef(modelRef, availableModels) !== null) return false;
+  const lastStatus = task.state.lastStatus;
+  return lastStatus !== 'success';
 }
 
 /**
