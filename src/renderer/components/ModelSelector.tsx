@@ -18,6 +18,7 @@ import { RootState } from '../store';
 import type { Model } from '../store/slices/modelSlice';
 import { getModelIdentityKey, isSameModelIdentity, setSelectedModel } from '../store/slices/modelSlice';
 import Modal from './common/Modal';
+import { getModelSelectorModels, getServerModelCategory, SERVER_MODEL_CATEGORIES, type ServerModelCategory } from './modelSelectorModels';
 
 interface ModelSelectorProps {
   dropdownDirection?: 'up' | 'down' | 'auto';
@@ -73,8 +74,6 @@ const HOVER_CARD_WIDTH = 220;
 const HOVER_CARD_GAP = 8;
 const HOVER_CARD_VIEWPORT_MARGIN = 8;
 const MODEL_ICON_CLASS_NAME = 'h-[18px] w-[18px]';
-const SERVER_MODEL_CATEGORIES = ['顶级模型', '主力模型', '极速模型'] as const;
-type ServerModelCategory = typeof SERVER_MODEL_CATEGORIES[number];
 
 export const ModelSelectorGroup = {
   Server: 'server',
@@ -324,8 +323,10 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   const selectedModel = controlled ? value ?? null : globalSelectedModel;
   const selectedModelKey = selectedModel ? getModelIdentityKey(selectedModel) : '';
   const availableModels = useSelector((state: RootState) => state.model.availableModels);
-  const serverModels = availableModels.filter(m => m.isServerModel && !m.hideInUI && (m.modelType == null || m.modelType === 1));
-  const userModels = availableModels.filter(m => !m.isServerModel);
+  const { serverModels, userModels, serverModelsByCategory } = React.useMemo(
+    () => getModelSelectorModels(availableModels),
+    [availableModels],
+  );
   const modelGroups = [
     ...(serverModels.length > 0
       ? [{ key: ModelSelectorGroup.Server, label: i18nService.t('modelGroupServer') }]
@@ -403,34 +404,6 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
 
   const isServerGroupVisible = visibleGroup === ModelSelectorGroup.Server && serverModels.length > 0;
   const shouldRenderDropdownInPortal = portal || isServerGroupVisible;
-
-  const getServerModelCategory = (model: Model): ServerModelCategory | null => {
-    if (model.group === '3') return '顶级模型';
-    if (model.group === '2') return '主力模型';
-    if (model.group === '1') return '极速模型';
-    return null;
-  };
-
-  const serverModelsByCategory = React.useMemo(() => {
-    const categories: Record<ServerModelCategory, Model[]> = {
-      '顶级模型': [],
-      '主力模型': [],
-      '极速模型': [],
-    };
-
-    serverModels.forEach(model => {
-      const category = getServerModelCategory(model);
-      if (category) {
-        categories[category].push(model);
-      }
-    });
-
-    SERVER_MODEL_CATEGORIES.forEach(category => {
-      categories[category].sort((a, b) => (a.sortOrder ?? 999) - (b.sortOrder ?? 999));
-    });
-
-    return categories;
-  }, [serverModels]);
 
   // 点击外部区域关闭下拉框
   React.useEffect(() => {

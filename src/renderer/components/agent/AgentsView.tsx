@@ -27,6 +27,7 @@ import SidebarToggleIcon from '../icons/SidebarToggleIcon';
 // AgentSummary 类型现在�?Redux store 导入，不需要在这里重复定义
 // �?src/renderer/store/slices/agentSlice.ts
 import MarkdownContent from '../MarkdownContent';
+import { getModelSelectorModels } from '../modelSelectorModels';
 import WindowTitleBar from '../window/WindowTitleBar';
 import AgentAvatar from './AgentAvatar';
 import AgentCreateModal from './AgentCreateModal';
@@ -1881,8 +1882,8 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
         .filter((d): d is string => !!d)
     )
   ).slice(0, 10);
-  const textModels = availableModels.filter(m => m.modelType == null || m.modelType === 1);
   const selectedEditedModel = resolveOpenClawModelRef(editedModel, availableModels);
+  const textModels = useMemo(() => getModelSelectorModels(availableModels).orderedModels, [availableModels]);
   const selectedModelLabel = selectedEditedModel?.name
     || selectedEditedModel?.id
     || (editedModel.includes('/') ? editedModel.slice(editedModel.indexOf('/') + 1) : editedModel)
@@ -1915,7 +1916,6 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
     return () => clearTimeout(timer);
   }, [presetAvatars]);
 
-  // 点击外部区域关闭模型下拉�?
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
       if (modelDropdownRef.current && !modelDropdownRef.current.contains(event.target as Node)) {

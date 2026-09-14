@@ -10,8 +10,10 @@ import { RootState } from '../../store';
 import { selectCoworkConfig } from '../../store/selectors/coworkSelectors';
 import type { IMGatewayConfig, IMPlatform } from '../../types/im';
 import { FALLBACK_AGENT_AVATAR_FILENAME } from '../../utils/agentAvatar';
+import { matchesOpenClawModelRef, resolveOpenClawModelRef, toOpenClawModelRef } from '../../utils/openclawModelRef';
 import { getVisibleIMPlatforms } from '../../utils/regionFilter';
 import Toast from '../common/Toast';
+import { getModelSelectorModels } from '../modelSelectorModels';
 import AgentSkillSelector from './AgentSkillSelector';
 import AvatarPicker from './AvatarPicker';
 
@@ -59,6 +61,7 @@ const AgentCreateModal: React.FC<AgentCreateModalProps> = ({ isOpen, onClose, on
   const [settingsSubTab, setSettingsSubTab] = useState<'systemPrompt' | 'identity'>('systemPrompt');
   const [errorToast, setErrorToast] = useState<string | null>(null);
   const modelDropdownRef = React.useRef<HTMLDivElement>(null);
+  const modelOptions = React.useMemo(() => getModelSelectorModels(availableModels).orderedModels, [availableModels]);
 
   const [imConfig, setImConfig] = useState<IMGatewayConfig | null>(null);
   // 存「完整绑定 key」：多实例渠道为 `platform:instanceId`，单实例渠道为裸 `platform`
@@ -91,13 +94,11 @@ const isDarkMode = (): boolean => document.documentElement.classList.contains('d
     if (!isOpen) {
       resetForm();
     }
-    // resetForm 每次渲染重建引用，这里仅按开合状态触发即可
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen]);
 
   useEffect(() => {
-    if (isOpen && selectedModel?.id) {
-      setAgentModel(selectedModel.id);
+    if (isOpen && selectedModel) {
+      setAgentModel(toOpenClawModelRef(selectedModel));
     }
   }, [isOpen, selectedModel]);
 
@@ -122,6 +123,8 @@ const isDarkMode = (): boolean => document.documentElement.classList.contains('d
   }, [isModelDropdownOpen]);
 
   if (!isOpen) return null;
+
+  const selectedAgentModel = resolveOpenClawModelRef(agentModel, availableModels);
 
   const showRequiredFieldToast = (fieldLabel: string) => {
     setErrorToast(`请填写${fieldLabel}`);
@@ -352,7 +355,7 @@ const isDarkMode = (): boolean => document.documentElement.classList.contains('d
                   >
                     <span className="text-foreground">
                       {agentModel
-                        ? (availableModels.find(m => m.id === agentModel)?.name || agentModel)
+                        ? (selectedAgentModel?.name || agentModel)
                         : (selectedModel?.name || '请选择模型')
                       }
                     </span>
@@ -364,20 +367,20 @@ const isDarkMode = (): boolean => document.documentElement.classList.contains('d
                   {isModelDropdownOpen && (
                     <div className="absolute bottom-full mb-1 w-full bg-white dark:bg-surface rounded-xl shadow-lg z-50 border border-border overflow-hidden">
                       <div className="max-h-64 overflow-y-auto">
-                        {availableModels.filter(m => m.modelType === 1).map((m) => (
+                        {modelOptions.map((m) => (
                           <button
-                            key={m.id}
+                            key={toOpenClawModelRef(m)}
                             type="button"
                             onClick={() => {
-                              setAgentModel(m.id);
+                              setAgentModel(toOpenClawModelRef(m));
                               setIsModelDropdownOpen(false);
                             }}
                             className={`w-full px-4 py-2.5 text-left text-foreground hover:bg-surface-raised flex items-center justify-between transition-colors ${
-                              agentModel === m.id ? 'bg-surface-raised/50' : ''
+                              matchesOpenClawModelRef(agentModel, m) ? 'bg-surface-raised/50' : ''
                             }`}
                           >
                             <span className="text-sm">{m.name || m.id}</span>
-                            {agentModel === m.id && (
+                            {matchesOpenClawModelRef(agentModel, m) && (
                               <svg className="h-4 w-4 text-primary" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
                               </svg>
