@@ -136,16 +136,12 @@ export function useEnterpriseLogo(): { logoUrl: string | null; systemName: strin
 const maskUrl = (s: string | null | undefined, n = 120) => (s ? s.slice(0, n) : String(s));
 
 /**
- * 服务端兜底图替换：网页端上传的兜底 logo 存在脏数据（图片损坏/内容错误），
- * 后端会返回形如 *-light.png / *-dark.png 的占位 URL；线上生产同样可能出现。
- * 为避免脏图展示，命中这两个后缀（url 非空且长度 > 1）时直接替换成本地
- * 对应主题图标：light.png → secondaryhomeicon-white.png，dark.png → secondaryhomeicon-black.png；
- * 其余正常 URL 原样返回。
+ * 空/无效 URL 清洗：后端偶发返回 "1" 之类的占位值，视为无图。
+ * 真实上传 URL（含 -light.png / -dark.png 后缀的 OSS 图）原样返回：
+ * 后端命名规范就是 <hash>-light.png / <hash>-dark.png，不能按后缀拦截。
  */
 const resolveServerLogo = (url: string | null | undefined): string | null => {
   if (!url || url.length <= 1) return null;
-  if (url.endsWith('light.png')) return `${import.meta.env.BASE_URL}secondaryhomeicon-white.png`;
-  if (url.endsWith('dark.png')) return `${import.meta.env.BASE_URL}secondaryhomeicon-black.png`;
   return url;
 };
 
