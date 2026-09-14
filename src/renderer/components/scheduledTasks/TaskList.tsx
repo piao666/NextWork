@@ -2,6 +2,7 @@ import { XCircleIcon as XCircleIconSolid } from '@heroicons/react/20/solid';
 import {
   ClockIcon,
   EllipsisVerticalIcon,
+  ExclamationTriangleIcon,
   MagnifyingGlassIcon,
   PlayIcon,
   PlusIcon,
@@ -33,6 +34,7 @@ import {
   formatScheduleLabel,
   getTaskDisplayStatus,
   getTaskPromptText,
+  isScheduledTaskModelUnavailable,
 } from './utils';
 
 const listPageClass = 'px-6 py-5';
@@ -134,6 +136,9 @@ const TaskCard: React.FC<TaskCardProps> = ({ task, onRequestDelete }) => {
   const isRunning = displayStatus === 'running';
   const promptText = getTaskPromptText(task);
   const nextRunLabel = task.enabled ? formatNextRunRelative(task.state.nextRunAtMs) : null;
+  // Saved model no longer resolves: flag it on the card so the problem is
+  // visible from the list, not only after opening the edit form.
+  const modelUnavailable = isScheduledTaskModelUnavailable(task, availableModels);
   const analyticsParams = React.useMemo(
     () => getTaskAnalyticsParams(task, availableModels),
     [availableModels, task],
@@ -323,14 +328,25 @@ const TaskCard: React.FC<TaskCardProps> = ({ task, onRequestDelete }) => {
             {nextRunLabel && <span className="text-secondary/60"> · {nextRunLabel}</span>}
           </span>
         </div>
-        <TaskStatusChip
-          status={displayStatus}
-          title={
-            task.state.lastRunAtMs
-              ? `${i18nService.t('scheduledTasksLastRun')} · ${formatDateTimeMinute(new Date(task.state.lastRunAtMs))}`
-              : undefined
-          }
-        />
+        <div className="flex shrink-0 items-center gap-1.5">
+          {modelUnavailable && (
+            <span
+              title={i18nService.t('scheduledTasksModelUnavailableBanner')}
+              className="inline-flex shrink-0 items-center gap-1 rounded-full bg-yellow-500/10 px-2 py-0.5 text-xs font-medium text-yellow-600 dark:text-yellow-400"
+            >
+              <ExclamationTriangleIcon className="h-3 w-3" />
+              {i18nService.t('scheduledTasksModelUnavailableChip')}
+            </span>
+          )}
+          <TaskStatusChip
+            status={displayStatus}
+            title={
+              task.state.lastRunAtMs
+                ? `${i18nService.t('scheduledTasksLastRun')} · ${formatDateTimeMinute(new Date(task.state.lastRunAtMs))}`
+                : undefined
+            }
+          />
+        </div>
       </div>
     </div>
   );

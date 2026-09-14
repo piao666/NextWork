@@ -3,6 +3,7 @@ import { describe, expect, test } from 'vitest';
 import { DeliveryMode } from '../../../scheduledTask/constants';
 import type { ScheduledTask, ScheduledTaskConversationOption } from '../../../scheduledTask/types';
 import { i18nService } from '../../services/i18n';
+import type { Model } from '../../store/slices/modelSlice';
 import {
   channelOptionMatchesSelection,
   conversationOptionMatchesValue,
@@ -12,6 +13,7 @@ import {
   formatScheduledTaskLastError,
   formatScheduledTaskRunError,
   getTaskDisplayStatus,
+  isScheduledTaskModelUnavailable,
   stripCronMetadataPrefix,
   TaskDisplayStatus,
 } from './utils';
@@ -20,6 +22,7 @@ function makeTask(overrides: {
   enabled?: boolean;
   runningAtMs?: number | null;
   lastStatus?: ScheduledTask['state']['lastStatus'];
+  payloadModel?: string;
 }): ScheduledTask {
   return {
     id: 'task-1',
@@ -29,7 +32,11 @@ function makeTask(overrides: {
     schedule: { kind: 'cron', expr: '0 9 * * *' },
     sessionTarget: 'isolated',
     wakeMode: 'now',
-    payload: { kind: 'agentTurn', message: 'hello' },
+    payload: {
+      kind: 'agentTurn',
+      message: 'hello',
+      ...(overrides.payloadModel !== undefined ? { model: overrides.payloadModel } : {}),
+    },
     delivery: { mode: 'none' },
     agentId: null,
     sessionKey: null,
@@ -45,6 +52,10 @@ function makeTask(overrides: {
     createdAt: '2026-01-01T00:00:00.000Z',
     updatedAt: '2026-01-01T00:00:00.000Z',
   } as ScheduledTask;
+}
+
+function makeServerModel(id: string): Model {
+  return { id, name: id, isServerModel: true };
 }
 
 describe('getTaskDisplayStatus', () => {
@@ -75,6 +86,43 @@ describe('getTaskDisplayStatus', () => {
 
   test('enabled task without any run shows never', () => {
     expect(getTaskDisplayStatus(makeTask({}))).toBe(TaskDisplayStatus.Never);
+  });
+});
+
+describe('isScheduledTaskModelUnavailable', () => {
+  const syncedModels = [makeServerModel('glm-5.1'), makeServerModel('qwen3.7-max')];
+
+  test('flags a saved model that no longer resolves after the catalog synced', () => {
+    expect(isScheduledTaskModelUnavailable(
+      makeTask({ payloadModel: 'lobsterai-server/kimi-k2.5' }),
+      syncedModels,
+    )).toBe(true);
+  });
+
+  test('keeps quiet while the server model list has not synced yet', () => {
+    const bootstrapOnly = [{ id: 'local-model', name: 'local' }];
+    expect(isScheduledTaskModelUnavailable(
+      makeTask({ payloadModel: 'lobsterai-server/kimi-k2.5' }),
+      bootstrapOnly,
+    )).toBe(false);
+  });
+
+  test('a still-resolvable model (ref or bare id) is not flagged', () => {
+    expect(isScheduledTaskModelUnavailable(
+      makeTask({ payloadModel: 'lobsterai-server/glm-5.1' }),
+      syncedModels,
+    )).toBe(false);
+    expect(isScheduledTaskModelUnavailable(
+      makeTask({ payloadModel: 'glm-5.1' }),
+      syncedModels,
+    )).toBe(false);
+  });
+
+  test('tasks without a saved payload model are never flagged', () => {
+    expect(isScheduledTaskModelUnavailable(makeTask({}), syncedModels)).toBe(false);
+    expect(isScheduledTaskModelUnavailable(makeTask({ payloadModel: '' }), syncedModels)).toBe(
+      false,
+    );
   });
 });
 

@@ -1,4 +1,4 @@
-import { PlayIcon } from '@heroicons/react/24/outline';
+import { ExclamationTriangleIcon, PlayIcon } from '@heroicons/react/24/outline';
 import React, { useEffect, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 
@@ -29,6 +29,7 @@ import {
   formatScheduledTaskLastError,
   formatScheduleLabel,
   getTaskDisplayStatus,
+  isScheduledTaskModelUnavailable,
 } from './utils';
 
 const lastRunStatusLabelKeys: Record<TaskStatus, string> = {
@@ -203,6 +204,11 @@ const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
   const nextRunRelative = formatNextRunRelative(task.state.nextRunAtMs);
   const showErrorBanner = Boolean(task.state.lastError && lastStatus === TaskStatus.Error);
   const showConsecutiveWarning = task.state.consecutiveErrors >= 2;
+  // Saved model no longer resolves against the current catalog: the next
+  // trigger fails at the engine allowlist, so surface it here (not only in
+  // the edit form) — otherwise the detail page looks healthy while the task
+  // is effectively dead.
+  const modelUnavailable = isScheduledTaskModelUnavailable(task, availableModels);
 
   const sectionClass = 'rounded-xl border border-border bg-surface p-4';
   const sectionTitleClass = 'text-sm font-semibold text-foreground mb-3';
@@ -271,6 +277,25 @@ const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
         </div>
       )}
 
+      {/* Model-unavailable warning: the saved model no longer resolves, so the
+          next trigger will fail at the engine allowlist. Shown here (not only
+          in the edit form) with a shortcut to edit the task. */}
+      {modelUnavailable && (
+        <div className="flex items-start gap-2 rounded-lg border border-yellow-500/20 bg-yellow-500/[0.06] px-3 py-2 text-sm text-yellow-700 dark:text-yellow-400">
+          <ExclamationTriangleIcon className="mt-0.5 h-4 w-4 shrink-0" />
+          <span className="min-w-0 flex-1">
+            {i18nService.t('scheduledTasksModelUnavailableBanner')}
+          </span>
+          <button
+            type="button"
+            onClick={handleEdit}
+            className="shrink-0 rounded-md px-2 py-0.5 text-xs font-medium text-yellow-700 transition-colors hover:bg-yellow-500/10 dark:text-yellow-400"
+          >
+            {i18nService.t('scheduledTasksEdit')}
+          </button>
+        </div>
+      )}
+
       {/* Prompt */}
       <div className={sectionClass}>
         <h3 className={sectionTitleClass}>{i18nService.t('scheduledTasksPrompt')}</h3>
@@ -288,9 +313,16 @@ const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
             <div className={valueClass}>{formatScheduleLabel(task.schedule)}</div>
           </div>
           {taskModelLabel && (
-            <div>
+            <div className="min-w-0">
               <div className={labelClass}>{i18nService.t('scheduledTasksDetailModel')}</div>
-              <div className={valueClass}>{taskModelLabel}</div>
+              <div className={`${valueClass} truncate`} title={taskModelLabel}>
+                {taskModelLabel}
+              </div>
+              {modelUnavailable && (
+                <p className="text-xs text-red-500 mt-1">
+                  {i18nService.t('scheduledTasksFormValidationModelUnavailable')}
+                </p>
+              )}
             </div>
           )}
           <div className="min-w-0">

@@ -17,6 +17,8 @@ import {
   PlatformRegistry,
 } from '../../../shared/platform';
 import { sanitizeUserVisibleBrandText } from '../../utils/brandSanitizer';
+import { resolveOpenClawModelRef } from '../../utils/openclawModelRef';
+import type { Model } from '../../store/slices/modelSlice';
 import { i18nService } from '../../services/i18n';
 
 const LOCAL_PROVIDER_PRECHECK_SKIPPED_RE = /local provider endpoint is not reachable/i;
@@ -749,3 +751,25 @@ export const taskDisplayStatusLabelKey: Record<TaskDisplayStatus, string> = {
   [TaskDisplayStatus.Skipped]: 'scheduledTasksStatusSkipped',
   [TaskDisplayStatus.Never]: 'scheduledTasksStatusNever',
 };
+
+/**
+ * Whether the task's saved payload model no longer resolves against the
+ * current model catalog (package reshuffle, provider removal, ...).
+ * Mirrors the TaskForm validation so the list/detail surfaces can flag the
+ * same condition without opening the editor: a task in this state fails its
+ * next run — the engine rejects payload.model outside its allowlist instead
+ * of falling back to the default model.
+ */
+export function isScheduledTaskModelUnavailable(
+  task: ScheduledTask,
+  availableModels: Model[],
+): boolean {
+  // Only trust the check once the server model list has synced: the local
+  // bootstrap list has no server entries, so every server-model task would
+  // false-positive as "unavailable" during the first seconds after launch.
+  // (Same gate as the resolveOpenClawModelRef diagnostic.)
+  if (!availableModels.some(model => model.isServerModel)) return false;
+  const modelRef = task.payload.kind === 'agentTurn' ? task.payload.model?.trim() : '';
+  if (!modelRef) return false;
+  return resolveOpenClawModelRef(modelRef, availableModels) === null;
+}
