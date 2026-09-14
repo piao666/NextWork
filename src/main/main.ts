@@ -15468,7 +15468,13 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     if (isDev) {
       developmentLoadRecovery?.start();
     } else {
-      void createdMainWindow.loadFile(path.join(__dirname, '../dist/index.html')).catch(error => {
+      // The packaged main bundle lives at dist-electron/main/main.js (tsc emits
+      // with its src/main/ structure preserved), so __dirname is dist-electron/main
+      // and a relative ../dist climb lands in dist-electron/dist — wrong (the
+      // 20260911 white-screen root cause). Resolve from the asar root instead so
+      // the path is correct regardless of how deep main.js is nested (same
+      // pattern as LibraryThumbnailRenderer's productionHtmlPath).
+      void createdMainWindow.loadFile(path.join(app.getAppPath(), 'dist', 'index.html')).catch(error => {
         console.error('[Main] failed to start loading the packaged renderer:', error);
       });
     }
