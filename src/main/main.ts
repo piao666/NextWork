@@ -223,7 +223,7 @@ import type {
 } from './im/types';
 import { registerActivityIpcHandlers } from './ipcHandlers/activity';
 import { registerAgentHandlers } from './ipcHandlers/agents';
-import { registerAsrIpcHandlers } from './ipcHandlers/asr';
+import { registerAsrIpcHandlers, registerVolcAsrIpcHandlers, registerVolcOneShotAsrIpcHandler } from './ipcHandlers/asr';
 import { registerBrowserCredentialHandlers } from './ipcHandlers/browserCredentials/handlers';
 import { registerCoworkSubagentHandlers } from './ipcHandlers/coworkSubagent';
 import { ensureDshEngineReady, registerDshHandlers } from './ipcHandlers/dsh/handlers';
@@ -15308,8 +15308,16 @@ if (sessionAgentId !== 'main') {
   registerAsrIpcHandlers({
     getAuthTokens,
     fetchWithAuth,
-    getServerApiBaseUrl,
   });
+
+  // 2026-09-14 恢复实时（用户要求「一边说一边转」）：火山 sauc 直连实时会话
+  // （免费），渲染端 useCoworkVoiceInput 实时优先、起不来降级 upload 分段转写。
+  registerVolcAsrIpcHandlers();
+
+  // 2026-09-14：火山 one-shot 转写兜底——TranscribeAudio 接口报错（欠费/网络）
+  // 时，uploadAsrClient 的每次转写就地降级火山直连（免费）；接口充值后主链路
+  // 自动恢复，火山失败则回落现有容错（退段/全量重转/toast）。
+  registerVolcOneShotAsrIpcHandler();
 
   registerSiteIpcHandlers({
     fetchWithAuth,

@@ -14,7 +14,7 @@ const HarnessBadge: React.FC<HarnessBadgeProps> = ({ className, onClick }) => {
       onClick={onClick}
       role={onClick ? 'button' : undefined}
       aria-label="Harness"
-      className={`bg-[#F8F9FB] border border-[#EAEAEA] dark:bg-[rgba(255,255,255,0.06)] dark:border-[#242731] flex shrink-0 items-center justify-between ${onClick ? 'cursor-pointer' : ''} ${className ?? ''}`}
+      className={`select-none bg-[#F8F9FB] border border-[#EAEAEA] dark:bg-[rgba(255,255,255,0.06)] dark:border-[#242731] flex shrink-0 items-center justify-between ${onClick ? 'cursor-pointer' : ''} ${className ?? ''}`}
       style={{
         height: '34px',
         display: 'flex',

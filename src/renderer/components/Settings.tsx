@@ -944,6 +944,8 @@ export type SettingsOpenOptions = {
   notice?: string;
   noticeI18nKey?: string;
   noticeExtra?: string;
+  /** 跳转到实验功能时自动触发一次 dsh「打开工作台」（Harness 徽标入口用）。 */
+  dshAutoOpenWorkbench?: boolean;
 };
 
 interface SettingsProps extends SettingsOpenOptions {
@@ -1388,6 +1390,7 @@ const Settings: React.FC<SettingsProps> = ({
   notice,
   noticeI18nKey,
   noticeExtra,
+  dshAutoOpenWorkbench,
   onUpdateFound,
   enterpriseConfig,
 }) => {
@@ -5474,7 +5477,7 @@ const Settings: React.FC<SettingsProps> = ({
         );
 
       case 'experimental':
-        return <DshExperimentalSettings />;
+        return <DshExperimentalSettings autoOpenRequestId={dshAutoOpenWorkbench ? initialTabRequestId : undefined} />;
 
       case 'about':
         return (

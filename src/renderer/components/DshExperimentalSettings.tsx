@@ -84,7 +84,16 @@ async function readEnginePhase(fallback: string): Promise<string> {
   return (await readEngineState())?.phase ?? fallback;
 }
 
-export const DshExperimentalSettings: React.FC = () => {
+interface DshExperimentalSettingsProps {
+  /**
+   * 值变化时自动触发一次「打开工作台」（等同用户点击按钮）。
+   * 外部入口（Harness 徽标）在跳转到本卡片时传入，用来把点击链路收尾；
+   * 配合 requestId 递增实现「每次跳转触发一次」。
+   */
+  autoOpenRequestId?: number;
+}
+
+export const DshExperimentalSettings: React.FC<DshExperimentalSettingsProps> = ({ autoOpenRequestId }) => {
   const [enabled, setEnabled] = useState(false);
   const [engineState, setEngineState] = useState<DshEngineStateView>({ phase: DshEnginePhase.Stopped, version: null, errorCode: null });
   const [opening, setOpening] = useState(false);
@@ -158,6 +167,16 @@ export const DshExperimentalSettings: React.FC = () => {
       void refresh();
     }
   }, [engineState.phase, refresh]);
+
+  // 外部入口（Harness 徽标）跳转过来时自动点一次「打开工作台」。
+  // ref 守卫按 requestId 只触发一次：handleOpenWorkbench 的引用随轮询的
+  // phase 变化，effect 会重跑，但信号未变时不能再触发。
+  const lastAutoOpenRequestIdRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (autoOpenRequestId == null || lastAutoOpenRequestIdRef.current === autoOpenRequestId) return;
+    lastAutoOpenRequestIdRef.current = autoOpenRequestId;
+    void handleOpenWorkbench();
+  }, [autoOpenRequestId, handleOpenWorkbench]);
 
   const install = engineState.install ?? null;
   const phaseLabel = i18nService.t(PHASE_LABEL_KEY[engineState.phase] ?? 'dshStatusStopped');

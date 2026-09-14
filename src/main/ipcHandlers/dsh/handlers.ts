@@ -4,7 +4,7 @@
 // server and no task is forwarded to it through LobsterAI. Keeps all dsh
 // wiring out of main.ts except one register call.
 
-import { BrowserWindow, ipcMain, shell } from 'electron';
+import { BrowserWindow, ipcMain } from 'electron';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -139,6 +139,10 @@ function openOrFocusWorkbench(url: string, title: string): void {
       void workbenchWindow.loadURL(url);
     }
     if (workbenchWindow.isMinimized()) workbenchWindow.restore();
+    // Windows 前台锁定策略下，仅 focus() 可能只让任务栏闪烁而不真正置前，
+    // moveTop + show + focus 三连确保用户看到窗口被切了过来。
+    workbenchWindow.moveTop();
+    workbenchWindow.show();
     workbenchWindow.focus();
     return;
   }
@@ -147,6 +151,9 @@ function openOrFocusWorkbench(url: string, title: string): void {
     height: 880,
     title,
     autoHideMenuBar: true,
+    // 先隐藏，等页面渲染出首帧再显示并抢前台：既避免白屏窗口，也保证
+    // 引擎慢启动几秒后窗口出现时仍能切到用户面前，而不是默默挂在任务栏。
+    show: false,
     webPreferences: {
       // The dsh web UI is a plain same-origin page: no preload, no Node, and a
       // dedicated persistent partition so its storage stays out of the app's.
@@ -157,8 +164,22 @@ function openOrFocusWorkbench(url: string, title: string): void {
     },
   });
   workbenchWindow.on('closed', () => {
+    clearTimeout(showFallbackTimer);
     workbenchWindow = null;
   });
+  let workbenchShown = false;
+  const bringToFront = (): void => {
+    if (workbenchShown || !workbenchWindow || workbenchWindow.isDestroyed()) return;
+    workbenchShown = true;
+    clearTimeout(showFallbackTimer);
+    workbenchWindow.moveTop();
+    workbenchWindow.show();
+    workbenchWindow.focus();
+  };
+  // 兜底：URL 加载卡死时 ready-to-show 不会来，超时后也把窗口亮出来，
+  // 免得 hidden 窗口一直占着引用、用户以为点击没反应。
+  const showFallbackTimer = setTimeout(bringToFront, 8000);
+  workbenchWindow.once('ready-to-show', bringToFront);
   void workbenchWindow.loadURL(url);
 }
 
@@ -203,14 +224,15 @@ export function registerDshHandlers(deps: DshHandlerDeps): void {
     return { url };
   });
 
-  // 外部徽标/快捷入口：引擎未运行就先启动，再在系统默认浏览器打开 harness 网页。
-  // 与 OpenWorkbench 不同，不落在应用内的 workbench 窗口。
-  ipcMain.handle(DshIpcChannel.OpenExternal, async () => {
-    if (!isDshFeatureEnabled(deps.getStore())) {
-      throw new Error('DeepSeek Harness is not enabled');
-    }
-    const url = await ensureDshEngineReady();
-    await shell.openExternal(url);
-    return { url };
-  });
+  // [已禁用 0911] Harness 徽标改走 OpenWorkbench 应用内工作台窗口，渲染端已无
+  // openExternal 调用方；且引擎侧已加 --no-open 禁止 dsh web 自己拉浏览器。
+  // 双保险下系统浏览器不再被这个功能唤起，按需求注释保留以备回滚。
+  // ipcMain.handle(DshIpcChannel.OpenExternal, async () => {
+  //   if (!isDshFeatureEnabled(deps.getStore())) {
+  //     throw new Error('DeepSeek Harness is not enabled');
+  //   }
+  //   const url = await ensureDshEngineReady();
+  //   await shell.openExternal(url);
+  //   return { url };
+  // });
 }

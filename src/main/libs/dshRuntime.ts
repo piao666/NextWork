@@ -129,7 +129,9 @@ export function buildDshSpawnEnv(options: DshSpawnEnvOptions): Record<string, st
 }
 
 export function buildDshWebArgs(entryPath: string, port: number): string[] {
-  return [entryPath, 'web', '--port', String(port)];
+  // --no-open：dsh web 默认会在就绪后用系统默认浏览器打开工作台 URL（openBrowser 默认 true）。
+  // 应用内由 openOrFocusWorkbench 弹工作台窗口承载同一页面，浏览器弹出属于重复打扰，关掉。
+  return [entryPath, 'web', '--port', String(port), '--no-open'];
 }
 
 // The child's cwd becomes the workbench's default session directory and the

@@ -728,16 +728,21 @@ const initPassRunningRef = useRef(false);
       notice: options?.notice,
       noticeI18nKey: options?.noticeI18nKey,
       noticeExtra: options?.noticeExtra,
+      dshAutoOpenWorkbench: options?.dshAutoOpenWorkbench,
       requestId: current.requestId + 1,
     }));
     setShowSettings(true);
   }, []);
 
   // Harness 徽标点击：
-  // 1) 尚未安装运行时（runtimeInstalled=false）-> 跳转到 设置→实验功能 的 dsh 卡片，
-  //    由用户确认安装，不隐式触发下载。
-  // 2) 已安装但未运行 -> openExternal 会先启动引擎，再在系统浏览器打开 harness。
-  // 3) 已运行 -> openExternal 直接在系统浏览器打开 harness 网页。
+  // 1) 开关没开 -> 先替用户拨上实验功能里的 dsh 开关（等同 setEnabled(true)，
+  //    持久化 + OpenClaw 配置同步），否则 OpenWorkbench 在主进程会因未启用直接抛错。
+  // 2) 尚未安装运行时（runtimeInstalled=false）-> 跳转到 设置→实验功能 的 dsh 卡片，
+  //    并带上 dshAutoOpenWorkbench 信号：卡片挂载后自动触发一次「打开工作台」按钮的
+  //    点击事件（含首次下载/进度/错误展示），用户不需要再手动点。
+  // 3) 已安装 -> openWorkbench 打开应用内工作台窗口（引擎未运行会先启动），
+  //    与 设置→实验功能 的「打开工作台」按钮行为一致，不落系统浏览器。
+  // 4) 失败 -> 落到 设置→实验功能。
   const handleHarnessBadgeClick = useCallback(async () => {
     const dsh = window.electron?.dsh;
     if (!dsh) {
@@ -745,15 +750,18 @@ const initPassRunningRef = useRef(false);
       return;
     }
     try {
-      const state = await dsh.getState();
+      const [state, config] = await Promise.all([dsh.getState(), dsh.getConfig()]);
+      if (!config.enabled) {
+        await dsh.setEnabled(true);
+      }
       // 只信 runtimeInstalled 字段（主进程持久化的磁盘探测结果）。不要用 phase 兜底：
       // 刚启动时 manager 初始 phase 是 'stopped' 而非 'not_installed'，会让"未安装"
       // 被误判成已安装而触发下载。
       if (state.runtimeInstalled !== true) {
-        handleShowSettings({ initialTab: 'experimental' });
+        handleShowSettings({ initialTab: 'experimental', dshAutoOpenWorkbench: true });
         return;
       }
-      await dsh.openExternal();
+      await dsh.openWorkbench();
     } catch (error) {
       console.warn('[HarnessBadge] 打开工作台失败，转到实验功能设置', error);
       handleShowSettings({ initialTab: 'experimental' });
@@ -2126,6 +2134,7 @@ useEffect(() => {
                 initialTab={settingsOptions.initialTab}
                 initialTabRequestId={settingsOptions.requestId}
                 notice={settingsOptions.notice}
+                dshAutoOpenWorkbench={settingsOptions.dshAutoOpenWorkbench}
                 onUpdateFound={handleUpdateFound}
                 enterpriseConfig={enterpriseConfig}
               />
@@ -2322,6 +2331,7 @@ if (ENABLE_OFFICIAL_FIRST_RUN_WELCOME && privacyAgreed === false) {
           initialTab={settingsOptions.initialTab}
           initialTabRequestId={settingsOptions.requestId}
           notice={settingsOptions.notice}
+          dshAutoOpenWorkbench={settingsOptions.dshAutoOpenWorkbench}
           onUpdateFound={handleUpdateFound}
           enterpriseConfig={enterpriseConfig}
         />
