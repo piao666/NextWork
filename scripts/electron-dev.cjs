@@ -186,7 +186,19 @@ async function main() {
     process.exit(1);
   }
 
-  fs.rmSync(path.join(rootDir, 'dist-electron'), { recursive: true, force: true });
+  // Windows 上残留的 electron/杀毒/索引服务会短暂占用 dist-electron 里的文件，
+  // 单次 rmSync 撞 ENOTEMPTY/EBUSY 就崩。rmSync 的 maxRetries/retryDelay 恰好
+  // 覆盖 ENOTEMPTY、EBUSY、EPERM 等错误码的重试，留给句柄释放一个窗口。
+  const distElectronDir = path.join(rootDir, 'dist-electron');
+  try {
+    fs.rmSync(distElectronDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  } catch (error) {
+    console.error(
+      '[electron:dev] Failed to clear dist-electron — a previous dev/electron process may still hold files open. Close it and retry:',
+      error,
+    );
+    process.exit(1);
+  }
   runOrExit(nodeBin, [npmCli, 'run', 'compile:electron'], env);
 
   const children = new Set();
