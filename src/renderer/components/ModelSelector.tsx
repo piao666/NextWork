@@ -30,6 +30,13 @@ interface ModelSelectorProps {
   onChange?: (model: Model | null, meta: ModelSelectorChangeMeta) => void;
   /** Show a "default" option at the top of the dropdown (controlled mode only). */
   defaultLabel?: string;
+  /**
+   * Drives the in-list selection highlight only (auto mode: trigger keeps
+   * showing defaultLabel while the effective model stays highlighted in the
+   * list, scrolled to, and shown in the footer). `undefined` falls back to
+   * the controlled value.
+   */
+  highlightModel?: Model | null;
   /** Disable interaction while the selected model is being persisted. */
   disabled?: boolean;
   /** Use a denser trigger for compact toolbars. */
@@ -265,6 +272,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   value,
   onChange,
   defaultLabel,
+  highlightModel,
   disabled = false,
   compact = false,
   collapsed = false,
@@ -309,7 +317,10 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   const currentAgentId = useSelector((state: RootState) => state.agent.currentAgentId);
   const isLoggedIn = useSelector((state: RootState) => state.auth.isLoggedIn);
   const selectedModel = controlled ? value ?? null : globalSelectedModel;
-  const selectedModelKey = selectedModel ? getModelIdentityKey(selectedModel) : '';
+  // Auto mode: trigger keeps "auto" (selectedModel=null) while the list
+  // highlights the effective model.
+  const listSelectedModel = highlightModel !== undefined ? highlightModel : selectedModel;
+  const selectedModelKey = listSelectedModel ? getModelIdentityKey(listSelectedModel) : '';
   const availableModels = useSelector((state: RootState) => state.model.availableModels);
   const serverModels = availableModels.filter(m => m.isServerModel && !m.hideInUI && (m.modelType == null || m.modelType === 1));
   const userModels = availableModels.filter(m => !m.isServerModel);
@@ -329,8 +340,8 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     if (!model) return null;
     return model.isServerModel ? ModelSelectorGroup.Server : ModelSelectorGroup.User;
   };
-  const selectedModelGroup = getModelGroup(selectedModel);
-  const showCurrentModelFooter = shouldShowGroupTabs && selectedModel !== null && selectedModelGroup !== null;
+  const selectedModelGroup = getModelGroup(listSelectedModel);
+  const showCurrentModelFooter = shouldShowGroupTabs && listSelectedModel !== null && selectedModelGroup !== null;
   const getPreferredGroup = (): ModelSelectorGroup => {
     const selectedGroup = getModelGroup(selectedModel);
     if (selectedGroup && isGroupAvailable(selectedGroup)) return selectedGroup;
@@ -539,15 +550,15 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   }, [isOpen, selectedModelKey, visibleGroup, visibleModels.length, isServerGroupVisible, listMaxHeight]);
 
   React.useEffect(() => {
-    if (!isOpen || !isServerGroupVisible || !selectedModel) return;
+    if (!isOpen || !isServerGroupVisible || !listSelectedModel) return;
 
-    const selectedCategory = getServerModelCategory(selectedModel);
+    const selectedCategory = getServerModelCategory(listSelectedModel);
     if (selectedCategory) {
       setActiveServerCategory(selectedCategory);
     }
 
     const timer = setTimeout(() => {
-      const selectedItem = serverModelItemRefs.current[getModelIdentityKey(selectedModel)];
+      const selectedItem = serverModelItemRefs.current[getModelIdentityKey(listSelectedModel)];
       const scrollContainer = scrollContainerRef.current;
       if (!selectedItem || !scrollContainer || !scrollContainer.contains(selectedItem)) return;
 
@@ -675,12 +686,12 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   React.useEffect(() => {
     if (
       isOpen
-      && selectedModel?.moreModel === true
+      && listSelectedModel?.moreModel === true
       && selectedModelGroup === visibleGroup
     ) {
       setMoreModelsExpanded(true);
     }
-  }, [isOpen, selectedModel?.moreModel, selectedModelGroup, visibleGroup]);
+  }, [isOpen, listSelectedModel?.moreModel, selectedModelGroup, visibleGroup]);
 
   React.useLayoutEffect(() => {
     if (!hoveredModel || !hoverCardRef.current) return;
@@ -780,8 +791,8 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   const dropdownAlignmentClass = alignDropdownToTriggerEnd ? 'right-0' : 'left-0';
 
   const isSelected = (model: Model): boolean => {
-    if (!selectedModel) return false;
-    return isSameModelIdentity(model, selectedModel);
+    if (!listSelectedModel) return false;
+    return isSameModelIdentity(model, listSelectedModel);
   };
   const triggerMaxWidthClassNameOrDefault = triggerMaxWidthClassName ?? (compact ? 'max-w-[220px]' : 'max-w-[280px]');
   const triggerBodyClassName = collapsed
@@ -1170,7 +1181,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
           {i18nService.t('modelSelectorCurrentModel')}
         </span>
         <span className="min-w-0 truncate text-[12px] font-medium leading-4 text-foreground">
-          {selectedModel.name}
+          {listSelectedModel!.name}
         </span>
         {inOtherGroup && <ChevronRightIcon className="ml-auto h-3 w-3 shrink-0 text-secondary" />}
       </button>
@@ -1267,7 +1278,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
         )}
         {collapsed ? null : (
           <>
-            <span className={`${triggerTextClassName} min-w-0 truncate`}>{selectedModel?.name ?? defaultLabel ?? ''}</span>
+            <span className={`${triggerTextClassName} ${!selectedModel && defaultLabel ? 'text-secondary' : ''} min-w-0 truncate`}>{selectedModel?.name ?? defaultLabel ?? ''}</span>
             {isModelAgenticBlocked(selectedModel) && (
               <ClockIcon
                 className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-300"

@@ -2289,6 +2289,21 @@ this.writeSessionProjections([id], () => {
     });
   }
 
+  /** Read one message's persisted metadata without materializing the session. */
+  getMessageMetadata(sessionId: string, messageId: string): CoworkMessageMetadata | null {
+    const rows = this.getAll<{ metadata: string | null }>(
+      'SELECT metadata FROM cowork_messages WHERE id = ? AND session_id = ?',
+      [messageId, sessionId],
+    );
+    const raw = rows[0]?.metadata;
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw) as CoworkMessageMetadata;
+    } catch {
+      return null;
+    }
+  }
+
   updateMessage(
     sessionId: string,
     messageId: string,
