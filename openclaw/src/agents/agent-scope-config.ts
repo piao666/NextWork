@@ -56,6 +56,7 @@ export class AgentSelectionRequiredError extends Error {
 export type ResolvedAgentConfig = {
   name?: string;
   workspace?: string;
+  cwd?: string;
   agentDir?: string;
   model?: AgentEntry["model"];
   models?: AgentEntry["models"];
@@ -340,6 +341,7 @@ export function resolveAgentConfig(
   return {
     name: readStringValue(entry.name),
     workspace: readStringValue(entry.workspace),
+    cwd: readStringValue(entry.cwd),
     agentDir: readStringValue(entry.agentDir),
     model:
       typeof entry.model === "string" || (entry.model && typeof entry.model === "object")
@@ -382,6 +384,23 @@ export function resolveAgentConfig(
     sandbox: entry.sandbox,
     tools: entry.tools,
   };
+}
+
+/** Resolves the invocation cwd without coupling it to the agent's managed workspace. */
+export function resolveAgentRunCwd(
+  cfg: OpenClawConfig,
+  agentId: string,
+  overrideCwd?: unknown,
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  const explicit = readStringValue(overrideCwd)?.trim();
+  if (explicit) {
+    return stripNullBytes(resolveUserPath(explicit, env));
+  }
+  const configured = resolveAgentConfig(cfg, normalizeAgentId(agentId))?.cwd?.trim();
+  const fallback = cfg.agents?.defaults?.cwd?.trim();
+  const resolved = configured || fallback;
+  return resolved ? stripNullBytes(resolveUserPath(resolved, env)) : undefined;
 }
 
 export function resolveAgentContextLimits(

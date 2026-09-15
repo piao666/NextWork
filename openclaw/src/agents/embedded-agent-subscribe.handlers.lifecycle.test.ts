@@ -255,10 +255,10 @@ describe("handleAgentEnd", () => {
     expect(userFacingLifecycleText).toContain("LLM request failed.");
     expect(onAgentEvent).toHaveBeenCalledWith({
       stream: "lifecycle",
-      data: {
+      data: expect.objectContaining({
         phase: "error",
         error: "LLM request failed.",
-      },
+      }),
     });
   });
 
@@ -285,10 +285,10 @@ describe("handleAgentEnd", () => {
     expect(userFacingLifecycleText).not.toContain("LLM error server_error");
     expect(onAgentEvent).toHaveBeenCalledWith({
       stream: "lifecycle",
-      data: {
+      data: expect.objectContaining({
         phase: "error",
         error: "LLM request failed.",
-      },
+      }),
     });
   });
 
@@ -316,11 +316,11 @@ describe("handleAgentEnd", () => {
     );
     expect(onAgentEvent).toHaveBeenCalledWith({
       stream: "lifecycle",
-      data: {
+      data: expect.objectContaining({
         phase: "error",
         error: "LLM request failed: connection refused by the provider endpoint.",
         livenessState: "blocked",
-      },
+      }),
     });
   });
 
@@ -476,14 +476,19 @@ describe("handleAgentEnd", () => {
   });
 
   it("attaches raw provider error metadata and includes model/provider in console output", async () => {
-    const ctx = createContext({
-      role: "assistant",
-      stopReason: "error",
-      provider: "anthropic",
-      model: "claude-test",
-      errorMessage: '{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}',
-      content: [{ type: "text", text: "" }],
-    });
+    const onAgentEvent = vi.fn();
+    const ctx = createContext(
+      {
+        role: "assistant",
+        stopReason: "error",
+        provider: "anthropic",
+        model: "claude-test",
+        errorMessage:
+          '{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}',
+        content: [{ type: "text", text: "" }],
+      },
+      { onAgentEvent },
+    );
 
     const warnMeta = await handleAgentEndAndReadWarnMeta(ctx);
     expect(warnMeta.event).toBe("embedded_run_agent_end");
@@ -497,6 +502,17 @@ describe("handleAgentEnd", () => {
     expect(warnMeta.consoleMessage).toBe(
       'embedded run agent end: runId=run-1 isError=true model=claude-test provider=anthropic error=The AI service is temporarily overloaded. Please try again in a moment. rawError={"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}',
     );
+    expect(onAgentEvent).toHaveBeenCalledWith({
+      stream: "lifecycle",
+      data: expect.objectContaining({
+        phase: "error",
+        provider: "anthropic",
+        model: "claude-test",
+        failoverReason: "overloaded",
+        providerRuntimeFailureKind: "timeout",
+        providerErrorType: "overloaded_error",
+      }),
+    });
   });
 
   it("sanitizes model and provider before writing consoleMessage", async () => {
@@ -541,10 +557,10 @@ describe("handleAgentEnd", () => {
     expect(meta.rawErrorPreview).toBe("x-api-key: ***");
     expect(onAgentEvent).toHaveBeenCalledWith({
       stream: "lifecycle",
-      data: {
+      data: expect.objectContaining({
         phase: "error",
         error: "LLM request failed.",
-      },
+      }),
     });
   });
 
@@ -1230,10 +1246,10 @@ describe("handleAgentEnd", () => {
 
     expect(onAgentEvent).toHaveBeenCalledWith({
       stream: "lifecycle",
-      data: {
+      data: expect.objectContaining({
         phase: "error",
         error: "LLM request failed: connection refused by the provider endpoint.",
-      },
+      }),
     });
   });
 

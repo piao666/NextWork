@@ -107,6 +107,14 @@ browserCredentialApprovalHeader: '保存的登录信息',
     coworkErrorFreeQuotaExhausted:
       '积分额度已用完，请升级套餐后继续使用。[立即升级/充值](https://lobsterai.youdao.com/portal#/pricing)',
     coworkErrorInsufficientBalance: 'API 余额不足，请充值后重试。',
+    // 企业套餐额度耗尽（41606~41608）。缺失这三条时 getEnterpriseQuotaErrorMessage
+    // 会把 i18n key 原样透出到对话里，用户看到 coworkErrorEnterprise... 这种裸 key。
+    coworkErrorEnterpriseMemberQuotaExhausted:
+      '企业成员周期额度已用完，请联系企业管理员提升额度或等待下个周期重置。',
+    coworkErrorEnterprisePoolExhausted:
+      '企业共享额度已用完，请联系企业管理员充值后继续使用。',
+    coworkErrorEnterpriseCreditBatchesExpired:
+      '企业积分包已过期，请联系企业管理员续期后继续使用。',
     coworkErrorImageAttachmentTooLarge: '图片过大，超出当前模型可接收的范围。请压缩图片后再发送。',
     coworkErrorInputTooLong: '输入内容过长，超出模型上下文限制。',
     coworkErrorMessageTooLarge:
@@ -480,6 +488,14 @@ browserCredentialApprovalHeader: 'Saved login',
     coworkErrorFreeQuotaExhausted:
       'Your credits have been used up. Upgrade your plan to continue.\n\n[Upgrade or recharge](https://lobsterai.youdao.com/portal#/pricing)',
     coworkErrorInsufficientBalance: 'Insufficient API balance. Please top up and try again.',
+    // Enterprise plan quota exhaustion (41606~41608). Without these entries
+    // getEnterpriseQuotaErrorMessage leaks the raw i18n key into the chat.
+    coworkErrorEnterpriseMemberQuotaExhausted:
+      'Your member quota for this cycle has been used up. Ask your enterprise admin to raise the quota, or wait for the next cycle.',
+    coworkErrorEnterprisePoolExhausted:
+      'The enterprise shared quota has been used up. Ask your enterprise admin to top up to continue.',
+    coworkErrorEnterpriseCreditBatchesExpired:
+      'The enterprise credit batches have expired. Ask your enterprise admin to renew them.',
     coworkErrorImageAttachmentTooLarge:
       'The image is too large for the current model. Compress it and try again.',
     coworkErrorInputTooLong: 'Input too long, exceeding model context limit.',

@@ -239,7 +239,7 @@ describe("process start times", () => {
           "-Command",
           "(Get-Process -Id 42).StartTime.ToString('o')",
         ],
-        expect.objectContaining({ timeout: 1000, windowsHide: true }),
+        expect.objectContaining({ timeout: 5000, windowsHide: true }),
       );
       execSpy.mockReturnValueOnce("invalid\n");
       expect(getFileLockProcessStartTime(42)).toBeNull();

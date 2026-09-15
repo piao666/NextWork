@@ -82,3 +82,27 @@ export const SessionsGoalMutationResultSchema = closedObject({
 export type SessionsGoalUpdateParams = Static<typeof SessionsGoalUpdateParamsSchema>;
 export type SessionsGoalClearParams = Static<typeof SessionsGoalClearParamsSchema>;
 export type SessionsGoalMutationResult = Static<typeof SessionsGoalMutationResultSchema>;
+
+/** LobsterAI compatibility request for the pre-2026.8 Goal control surface. */
+export const SessionsGoalCompatParamsSchema = closedObject({
+  key: NonEmptyString,
+  agentId: Type.Optional(NonEmptyString),
+  action: Type.Optional(
+    Type.Union([
+      Type.Literal("block"),
+      Type.Literal("blocked"),
+      Type.Literal("clear"),
+      Type.Literal("complete"),
+      Type.Literal("create"),
+      Type.Literal("done"),
+      Type.Literal("pause"),
+      Type.Literal("resume"),
+      Type.Literal("set"),
+      Type.Literal("start"),
+      Type.Literal("status"),
+    ]),
+  ),
+  text: Type.Optional(Type.String()),
+  tokenBudget: Type.Optional(Type.Integer({ minimum: 1 })),
+});
+export type SessionsGoalCompatParams = Static<typeof SessionsGoalCompatParamsSchema>;

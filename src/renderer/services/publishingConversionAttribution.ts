@@ -175,6 +175,7 @@ export const rememberPublishingConversionAttribution = (
 
 const isPaidSubscriptionStatus = (subscriptionStatus: string | null | undefined): boolean => (
   subscriptionStatus === AuthSubscriptionStatus.Active
+  || subscriptionStatus === AuthSubscriptionStatus.Enterprise
 );
 
 const isEligibleSubscriptionObservation = (

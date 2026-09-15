@@ -78,6 +78,7 @@ const electronMocks = vi.hoisted(() => {
       on: vi.fn(),
       setContentSize: vi.fn(),
       setMenu: vi.fn(),
+      setSkipTaskbar: vi.fn(),
       webContents,
     };
     windows.push(instance);

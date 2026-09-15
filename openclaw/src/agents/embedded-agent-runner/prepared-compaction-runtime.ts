@@ -607,6 +607,7 @@ export async function buildPreparedCompactionRuntime(prepared: DirectCompactionP
         config: params.config,
         agentId: sessionAgentId,
         workspaceDir: effectiveWorkspace,
+        runtimeCwd: effectiveCwd,
         defaultThinkLevel,
         reasoningLevel: params.reasoningLevel ?? "off",
         extraSystemPrompt: params.extraSystemPrompt,

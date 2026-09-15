@@ -100,6 +100,7 @@ export type RunPreparedReplyParams = {
   sessionId?: string;
   storePath?: string;
   workspaceDir: string;
+  cwd?: string;
   abortedLastRun: boolean;
   explicitSkillSelections?: ExplicitSkillSelection[];
   autoFallbackPrimaryProbe?: AutoFallbackPrimaryProbe;

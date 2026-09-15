@@ -14,6 +14,7 @@ import {
   loadPluginManifestRegistryCore,
   type PluginManifestRecord,
 } from "../../plugins/manifest-registry.js";
+import { normalizeResolvedTransportApi } from "./model.inline-provider.js";
 import { staticModelIdMatches } from "./model.static-id.js";
 
 function hasModelCatalogAliasTransportOverride(alias: ModelCatalogAlias): boolean {
@@ -82,7 +83,7 @@ function resolveConfiguredModelCatalogProviderApi(params: {
           staticModelIdMatches({ candidateId: candidate.id, provider, modelId }),
         )
       : undefined;
-  return model?.api ?? config?.api;
+  return model?.api ?? normalizeResolvedTransportApi(config?.api);
 }
 
 function hasUnconditionalManifestModelCatalogSuppression(params: {

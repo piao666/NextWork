@@ -37,7 +37,10 @@ export type BrowserExtensionRelayConfig = {
   /** Temporarily accept legacy relay bearer/basic/subprotocol auth. Default: true. */
   allowLegacyAuth?: boolean;
 };
-export type BrowserSsrFPolicyConfig = SsrFPolicyConfig;
+export type BrowserSsrFPolicyConfig = SsrFPolicyConfig & {
+  /** Hostnames blocked for browser navigation, including "*.example.com" subdomain patterns. */
+  blockedHostnames?: string[];
+};
 export type BrowserConfig = {
   /** @deprecated Doctor-only legacy input; canonical schema rejects this field. */
   color?: string;

@@ -58,13 +58,24 @@ describe('WindowsAppTitleBar', () => {
 
   test('uses uniform Windows caption glyphs with full-size hit targets', () => {
     const html = renderTitleBar('win32');
+    const captionButton = (label: string): string => {
+      const match = html.match(new RegExp(`<button[^>]*aria-label="${label}"[^>]*>`));
+      expect(match, `caption button ${label} missing`).not.toBeNull();
+      return match![0];
+    };
 
-    expect(html.match(/w-\[46px\]/g)).toHaveLength(3);
+    // 标题栏已从 Windows 原生方角 caption（w-[46px]、关闭键 hover 纯红）改成统一的
+    // 圆角小方块按钮；这里保的是"三个键尺寸/字形/圆角一致"，不是旧的像素值。
+    // 注意标题栏里还有别的 h-8 w-8 按钮（侧边栏开关），所以按 aria-label 逐个取，
+    // 不能对整个 HTML 计数。
+    for (const label of ['Minimize', 'Maximize', 'Close']) {
+      const button = captionButton(label);
+      expect(button).toContain('h-8 w-8');
+      expect(button).toContain('rounded-lg');
+      expect(button).toContain('non-draggable');
+      expect(button).toContain('hover:bg-');
+    }
     expect(html.match(/h-3 w-3/g)).toHaveLength(3);
-    expect(html.match(/hover:bg-surface/g)).toHaveLength(3);
-    expect(html).toContain('aria-label="Minimize"');
-    expect(html).toContain('aria-label="Maximize"');
-    expect(html).toContain('aria-label="Close"');
     expect(html).toContain('bg-surface-raised pl-3');
   });
 });

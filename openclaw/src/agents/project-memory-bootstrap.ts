@@ -131,6 +131,20 @@ export async function prepareProjectMemoryBootstrap(params: {
   if (!runtime) {
     return [];
   }
+  if (runtime.probeProjectMemoryPresence) {
+    try {
+      const presence = await runtime.probeProjectMemoryPresence({
+        cfg: params.cfg,
+        agentId: params.agentId,
+      });
+      if (presence === "none") {
+        return [];
+      }
+    } catch {
+      // A probe may only prove absence. Any uncertainty preserves the existing
+      // manager path so schema repair, indexing, and provenance checks still run.
+    }
+  }
   try {
     const lookup = await runtime.getMemorySearchManager({
       cfg: params.cfg,

@@ -377,6 +377,7 @@ describe("lazy protocol validators", () => {
         agentId: "work",
         sessionId: "session-work",
         message: "hello",
+        cwd: "/tmp/work",
         idempotencyKey: "run-global-work",
       },
     ]);

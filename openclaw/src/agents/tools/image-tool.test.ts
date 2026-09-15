@@ -2351,6 +2351,65 @@ describe("image tool implicit imageModel config", () => {
     });
   });
 
+  it("resolves and authorizes local image paths against the runtime cwd", async () => {
+    const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-image-cwd-"));
+    try {
+      const workspaceDirRaw = path.join(rootDir, "workspace");
+      const cwdRaw = path.join(rootDir, "project");
+      const outsideDirRaw = path.join(rootDir, "outside");
+      await Promise.all(
+        [workspaceDirRaw, cwdRaw, outsideDirRaw].map((dir) => fs.mkdir(dir, { recursive: true })),
+      );
+      const [workspaceDir, cwd, outsideDir] = await Promise.all(
+        [workspaceDirRaw, cwdRaw, outsideDirRaw].map((dir) => fs.realpath(dir)),
+      );
+      const slidesDir = path.join(cwd, "slides");
+      await fs.mkdir(slidesDir, { recursive: true });
+      const imagePath = path.join(slidesDir, "slide.png");
+      const outsideImage = path.join(outsideDir, "secret.png");
+      await Promise.all(
+        [imagePath, outsideImage].map((filePath) =>
+          fs.writeFile(filePath, Buffer.from(ONE_PIXEL_PNG_B64, "base64")),
+        ),
+      );
+
+      const fetch = stubMinimaxOkFetch();
+      await withTempAgentDir(async (agentDir) => {
+        const tool = createRequiredImageTool({
+          config: createMinimaxImageConfig(),
+          agentDir,
+          workspaceDir,
+          cwd,
+          fsPolicy: { workspaceOnly: false },
+        });
+
+        await expectImageToolExecOk(tool, "slides/slide.png");
+        await expectImageToolExecOk(tool, imagePath);
+        await expect(
+          tool.execute("outside", { prompt: "Describe.", path: outsideImage }),
+        ).rejects.toThrow(/not under an allowed directory/i);
+
+        const workspaceOnlyTool = createRequiredImageTool({
+          config: createMinimaxImageConfig(),
+          agentDir,
+          workspaceDir,
+          cwd,
+          fsPolicy: { workspaceOnly: true },
+        });
+        await expectImageToolExecOk(workspaceOnlyTool, imagePath);
+        await expect(
+          workspaceOnlyTool.execute("workspace-only-outside", {
+            prompt: "Describe.",
+            path: outsideImage,
+          }),
+        ).rejects.toThrow(/not under an allowed directory/i);
+        expect(fetch).toHaveBeenCalledTimes(3);
+      });
+    } finally {
+      await fs.rm(rootDir, { recursive: true, force: true });
+    }
+  });
+
   it("passes web_fetch SSRF policy to remote image references", async () => {
     const fetch = vi.fn(async (input: RequestInfo | URL) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;

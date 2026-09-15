@@ -22,6 +22,8 @@ export type CronFailureDestinationConfig = {
 
 export type CronConfig = {
   enabled?: boolean;
+  /** Skip startup catch-up for recurring jobs that became due while the gateway was offline. */
+  skipMissedJobs?: boolean;
   triggers?: {
     enabled?: boolean;
   };

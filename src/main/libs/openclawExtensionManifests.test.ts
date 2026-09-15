@@ -64,8 +64,18 @@ describe('OpenClaw extension manifests', () => {
             enum: ['moonshot-kimi-k3'],
           },
         },
+        // 插件侧已不再消费 thinkingProfiles（index.ts 只保留 Kimi K3 的硬编码档位），
+        // 但 config-sync 仍会把服务端 thinkingConfig 写进来——hasModelCompatConfig
+        // 允许"只带 thinkingProfiles"的条目，所以 schema 必须宽松接受它，且顶层
+        // 不能要求 modelProfiles 必填（anyOf 才是对的：两者至少有一个）。
+        thinkingProfiles: {
+          type: 'object',
+        },
       },
-      required: ['modelProfiles'],
+      anyOf: [
+        { required: ['modelProfiles'] },
+        { required: ['thinkingProfiles'] },
+      ],
     });
   });
 });

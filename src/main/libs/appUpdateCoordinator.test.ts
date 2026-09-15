@@ -344,7 +344,22 @@ describe('AppUpdateCoordinator', () => {
     const symlinkPath = path.join(updatesDir, 'nextwork-update-auto-2.exe');
     const targetBytes = 'symlink-target';
     fs.writeFileSync(targetPath, targetBytes);
-    fs.symlinkSync(targetPath, symlinkPath);
+    // Windows 上真正创建文件符号链接需要 SeCreateSymbolicLinkPrivilege，普通
+    // 账户只会拿到 EPERM，测试就没法在开发机上跑。这里要喂给生产的其实只有
+    // 一个输入事实——"缓存里的安装包是个符号链接"——所以把 lstatSync 的结果
+    // 钉死，比真去创建链接更贴合被测条件，也不依赖平台权限。
+    fs.copyFileSync(targetPath, symlinkPath);
+    const realLstatSync = fs.lstatSync as unknown as (target: fs.PathLike) => fs.Stats;
+    vi.spyOn(fs, 'lstatSync').mockImplementation(((target: fs.PathLike) => {
+      if (path.resolve(String(target)) === path.resolve(symlinkPath)) {
+        return {
+          isFile: () => true,
+          isSymbolicLink: () => true,
+          size: targetBytes.length,
+        } as fs.Stats;
+      }
+      return realLstatSync(target);
+    }) as never);
     store.set(readyFileStoreKey(AppUpdateSource.Auto), {
       version: READY_VERSION,
       filePath: symlinkPath,

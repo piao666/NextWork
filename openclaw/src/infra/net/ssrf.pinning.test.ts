@@ -214,6 +214,30 @@ describe("ssrf pinning", () => {
     expect(lookup).not.toHaveBeenCalled();
   });
 
+  it("blocks configured hostnames before DNS lookup", async () => {
+    const lookup = createPublicLookupMock();
+
+    await expect(
+      resolvePinnedHostnameWithPolicy("www.baidu.com", {
+        lookupFn: lookup,
+        policy: { blockedHostnames: ["www.baidu.com"] },
+      }),
+    ).rejects.toThrow(/blocked hostname/i);
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
+  it("supports wildcard hostname blocklist patterns", async () => {
+    const lookup = createPublicLookupMock();
+
+    await expect(
+      resolvePinnedHostnameWithPolicy("ads.example.com", {
+        lookupFn: lookup,
+        policy: { blockedHostnames: ["*.example.com"] },
+      }),
+    ).rejects.toThrow(/blocked hostname/i);
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
   it("supports wildcard hostname allowlist patterns", async () => {
     const lookup = vi.fn(async () => [
       { address: "93.184.216.34", family: 4 },

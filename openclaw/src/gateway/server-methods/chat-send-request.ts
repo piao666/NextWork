@@ -37,6 +37,8 @@ type ChatSendRequestParams = {
   agentId?: string;
   sessionId?: string;
   message: string;
+  cwd?: string;
+  skillFilter?: string[];
   intent?: ChatSendIntent;
   thinking?: string;
   fastMode?: FastMode;

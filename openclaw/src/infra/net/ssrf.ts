@@ -65,6 +65,7 @@ export type SsrFPolicy = {
    */
   allowedOrigins?: string[];
   hostnameAllowlist?: string[];
+  blockedHostnames?: string[];
 };
 
 function normalizeSsrFPolicyHostnames(values?: string[]): string[] {
@@ -89,6 +90,7 @@ function normalizeSsrFPolicyForComparison(policy?: SsrFPolicy) {
     allowedHostnames: normalizeSsrFPolicyHostnames(policy.allowedHostnames),
     allowedOrigins: normalizeSsrFPolicyOrigins(policy.allowedOrigins),
     hostnameAllowlist: [...normalizeHostnameAllowlist(policy.hostnameAllowlist)].toSorted(),
+    blockedHostnames: [...normalizeHostnameAllowlist(policy.blockedHostnames)].toSorted(),
   };
 }
 
@@ -132,6 +134,11 @@ export function mergeSsrFPolicies(
     if (policy.hostnameAllowlist?.length) {
       merged.hostnameAllowlist = Array.from(
         new Set([...(merged.hostnameAllowlist ?? []), ...policy.hostnameAllowlist]),
+      );
+    }
+    if (policy.blockedHostnames?.length) {
+      merged.blockedHostnames = Array.from(
+        new Set([...(merged.blockedHostnames ?? []), ...policy.blockedHostnames]),
       );
     }
   }
@@ -234,6 +241,11 @@ function shouldSkipPrivateNetworkChecks(hostname: string, policy?: SsrFPolicy): 
     isPrivateNetworkAllowedByPolicy(policy) ||
     normalizeHostnameSet(policy?.allowedHostnames).has(hostname)
   );
+}
+
+function isHostnameBlockedByPolicy(hostname: string, policy?: SsrFPolicy): boolean {
+  const blockedHostnames = normalizeHostnameAllowlist(policy?.blockedHostnames);
+  return blockedHostnames.length > 0 && matchesHostnameAllowlist(hostname, blockedHostnames);
 }
 
 export function resolveSsrFPolicyForUrl(url: URL, policy?: SsrFPolicy): SsrFPolicy | undefined {
@@ -385,6 +397,10 @@ function resolveHostnamePolicyChecks(
 
   const hostnameAllowlist = normalizeHostnameAllowlist(policy?.hostnameAllowlist);
   const skipPrivateNetworkChecks = shouldSkipPrivateNetworkChecks(normalized, policy);
+
+  if (isHostnameBlockedByPolicy(normalized, policy)) {
+    throw new SsrFBlockedError(`Blocked hostname (configured blocklist): ${hostname}`);
+  }
 
   if (!matchesHostnameAllowlist(normalized, hostnameAllowlist)) {
     throw new SsrFBlockedError(

@@ -166,6 +166,7 @@ export function createOpenClawTools(options?: OpenClawToolsOptions): AnyAgentToo
           preparedModelRuntime: options?.preparedModelRuntime,
           authProfileStore: options?.authProfileStore,
           workspaceDir,
+          cwd: options?.cwd,
           sandbox,
           fsPolicy: options?.fsPolicy,
           agentChannel: options?.agentChannel,

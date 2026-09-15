@@ -16,6 +16,8 @@ vi.mock("./embedded-agent-messaging.js", () => ({
 }));
 import { reconcileToolCallExecutionParams } from "./tool-loop-call-reconciliation.js";
 import {
+  ABORTED_TOOL_LOOP_CRITICAL_THRESHOLD,
+  ABORTED_TOOL_LOOP_TOTAL_THRESHOLD,
   UNKNOWN_TOOL_THRESHOLD,
   detectToolCallLoop,
   recordToolCall,
@@ -129,6 +131,17 @@ function createNoProgressPollFixture(sessionId: string) {
       details: { status: "running", aggregated: "steady" },
     },
   };
+}
+
+function createAbortedExecFixture() {
+  return {
+    toolName: "exec",
+    params: { command: "dir" },
+    result: {
+      content: [{ type: "text", text: "Aborted" }],
+      details: { ok: false },
+    },
+  } as const;
 }
 
 function createReadNoProgressFixture() {
@@ -446,6 +459,54 @@ describe("tool-loop-detection", () => {
         expect(loopResult.level).toBe("critical");
         expect(loopResult.detector).toBe("generic_repeat");
         expect(loopResult.message).toContain("identical outcomes");
+      }
+    });
+
+    it("blocks repeated aborted tool results before the generic critical threshold", () => {
+      const fixture = createAbortedExecFixture();
+      const loopResult = detectLoopAfterRepeatedCalls({
+        toolName: fixture.toolName,
+        toolParams: fixture.params,
+        result: fixture.result,
+        count: ABORTED_TOOL_LOOP_CRITICAL_THRESHOLD,
+      });
+
+      expect(loopResult.stuck).toBe(true);
+      if (loopResult.stuck) {
+        expect(loopResult.level).toBe("critical");
+        expect(loopResult.detector).toBe("aborted_tool_loop");
+        expect(loopResult.message).toContain("aborted outcomes");
+      }
+    });
+
+    it("blocks excessive aborted results across different signatures", () => {
+      const state = createState();
+
+      for (let index = 0; index < ABORTED_TOOL_LOOP_TOTAL_THRESHOLD; index += 1) {
+        recordSuccessfulCall(
+          state,
+          "exec",
+          { command: `dir ${index}` },
+          {
+            content: [{ type: "text", text: "Operation aborted" }],
+            details: { ok: false },
+          },
+          index,
+        );
+      }
+
+      const loopResult = detectToolCallLoop(
+        state,
+        "exec",
+        { command: "dir final" },
+        enabledLoopDetectionConfig,
+      );
+
+      expect(loopResult.stuck).toBe(true);
+      if (loopResult.stuck) {
+        expect(loopResult.level).toBe("critical");
+        expect(loopResult.detector).toBe("aborted_tool_loop");
+        expect(loopResult.message).toContain("aborted outcomes");
       }
     });
 

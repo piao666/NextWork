@@ -141,6 +141,8 @@ export type GetReplyOptions = {
   promptCacheKey?: string;
   /** Abort signal for the underlying agent run. */
   abortSignal?: AbortSignal;
+  /** Override the working directory for this agent run. */
+  cwd?: string;
   /** Optional inbound images (used for webchat attachments). */
   images?: ImageContent[];
   /** Original inline/offloaded attachment order for inbound images. */

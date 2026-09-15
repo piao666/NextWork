@@ -50,6 +50,16 @@ describe("runtime-import", () => {
     ).toBe("file:///C:/Users/alice/openclaw/dist/subagent-registry.runtime.js");
   });
 
+  it("resolves runtime modules under dist when the base module is the gateway bundle", async () => {
+    vi.spyOn(process, "platform", "get").mockReturnValue("win32");
+
+    expect(
+      await captureRuntimeImportSpecifier("file:///C:/Users/alice/openclaw/gateway-bundle.mjs", [
+        "./subagent-registry.runtime.js",
+      ]),
+    ).toBe("file:///C:/Users/alice/openclaw/dist/subagent-registry.runtime.js");
+  });
+
   it("resolves absolute Windows runtime import parts directly", async () => {
     vi.spyOn(process, "platform", "get").mockReturnValue("win32");
 

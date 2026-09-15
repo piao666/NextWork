@@ -831,8 +831,9 @@ export async function resolveRuntimeWebTools(params: {
     });
   }
   const rawProvider = normalizeLowercaseStringOrEmpty(search?.provider);
+  const searchEnabled = search?.enabled !== false;
   let configuredBundledWebSearchPluginIdHint: string | undefined;
-  if (hasPluginWebSearchConfig && !(await getHasCustomWebSearchRisk())) {
+  if (searchEnabled && hasPluginWebSearchConfig && !(await getHasCustomWebSearchRisk())) {
     if (rawProvider) {
       configuredBundledWebSearchPluginIdHint = inferExactBundledPluginScopedWebToolConfigOwner({
         config: params.sourceConfig,
@@ -849,7 +850,7 @@ export async function resolveRuntimeWebTools(params: {
     providerSource: "none",
     diagnostics: [],
   };
-  if (search || hasPluginWebSearchConfig) {
+  if (searchEnabled && (search || hasPluginWebSearchConfig)) {
     const searchSurface = await resolveRuntimeWebProviderSurface({
       contract: "webSearchProviders",
       rawProvider,

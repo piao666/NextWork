@@ -28,7 +28,7 @@ export type InlineModelEntry = Omit<ModelDefinitionConfig, "api" | "contextWindo
 
 export type InlineProviderConfig = {
   baseUrl?: string;
-  api?: ModelDefinitionConfig["api"];
+  api?: ModelProviderConfig["api"];
   models?: ModelDefinitionConfig[];
   maxTokens?: ModelProviderConfig["maxTokens"];
   params?: ModelProviderConfig["params"];
@@ -127,7 +127,7 @@ export function resolveProviderModelInput(params: {
   return normalizedInput.length > 0 ? normalizedInput : ["text"];
 }
 
-function resolveInlineProviderTransport(params: { api?: Api | null; baseUrl?: string }): {
+function resolveInlineProviderTransport(params: { api?: unknown; baseUrl?: string }): {
   api?: Api;
   baseUrl?: string;
 } {

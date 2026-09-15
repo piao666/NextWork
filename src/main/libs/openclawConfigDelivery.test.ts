@@ -142,7 +142,7 @@ describe('deliverOpenClawConfigToGateway', () => {
     expect(scheduleDeferredRestart).toHaveBeenCalledTimes(2);
   });
 
-  test('starting gateway still attempts rpc delivery', async () => {
+  test('starting gateway skips rpc delivery and defers to boot completion', async () => {
     const { client, calls } = createClient({});
     const ensureRpcClient = vi.fn(async () => client);
     const result = await deliverOpenClawConfigToGateway(baseInput({
@@ -150,9 +150,9 @@ describe('deliverOpenClawConfigToGateway', () => {
       ensureRpcClient,
     }));
 
-    expect(ensureRpcClient).toHaveBeenCalledTimes(1);
-    expect(result.mode).toBe(OpenClawConfigDeliveryMode.Rpc);
-    expect(calls.map((call) => call.method)).toEqual(['config.get', 'config.set']);
+    expect(ensureRpcClient).not.toHaveBeenCalled();
+    expect(result.mode).toBe(OpenClawConfigDeliveryMode.Skipped);
+    expect(calls).toEqual([]);
   });
 
   test('stopped gateway skips delivery without touching the rpc client', async () => {

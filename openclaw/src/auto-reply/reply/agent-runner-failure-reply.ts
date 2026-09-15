@@ -302,9 +302,7 @@ export function buildExternalRunFailureReply(
     return { text: codexAppServerFailure, isGenericRunnerFailure: false };
   }
   return {
-    text: options?.includeDetails
-      ? formatForwardedExternalRunFailureText(normalizedMessage)
-      : GENERIC_EXTERNAL_RUN_FAILURE_TEXT,
+    text: formatForwardedExternalRunFailureText(normalizedMessage),
     isGenericRunnerFailure: true,
   };
 }

@@ -172,28 +172,30 @@ describe("secrets runtime fast path", () => {
     expect(snapshot.webTools.fetch.providerSource).toBe("none");
   });
 
-  it("uses the fast path when web fetch is explicitly disabled", async () => {
-    const { prepareSecretsRuntimeSnapshot } = await import("./runtime.js");
+  it.each(["search", "fetch"] as const)(
+    "uses the fast path when web %s is explicitly disabled",
+    async (surface) => {
+      const { prepareSecretsRuntimeSnapshot } = await import("./runtime.js");
 
-    await prepareSecretsRuntimeSnapshot({
-      config: asConfig({
-        ...explicitMainRoster(),
-        tools: {
-          web: {
-            fetch: {
-              enabled: false,
-              maxChars: 200_000,
+      await prepareSecretsRuntimeSnapshot({
+        config: asConfig({
+          ...explicitMainRoster(),
+          tools: {
+            web: {
+              [surface]: {
+                enabled: false,
+              },
             },
           },
-        },
-      }),
-      env: {},
-      agentDirs: ["/tmp/openclaw-agent-main"],
-      loadAuthStore: emptyAuthStore,
-    });
+        }),
+        env: {},
+        agentDirs: ["/tmp/openclaw-agent-main"],
+        loadAuthStore: emptyAuthStore,
+      });
 
-    expect(runtimePrepareImportMock).not.toHaveBeenCalled();
-  });
+      expect(runtimePrepareImportMock).not.toHaveBeenCalled();
+    },
+  );
 
   it("uses the resolver path when an auth profile store contains a SecretRef", async () => {
     const { prepareSecretsRuntimeSnapshot } = await import("./runtime.js");

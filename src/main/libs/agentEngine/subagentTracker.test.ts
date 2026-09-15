@@ -16,6 +16,7 @@ const setupDb = (): void => {
       id TEXT PRIMARY KEY,
       parent_session_id TEXT NOT NULL,
       session_key TEXT,
+      child_cowork_session_id TEXT,
       agent_id TEXT,
       task TEXT,
       label TEXT,

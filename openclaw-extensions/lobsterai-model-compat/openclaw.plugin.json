@@ -22,6 +22,6 @@
         "type": "object"
       }
     },
-    "required": ["modelProfiles"]
+    "anyOf": [{ "required": ["modelProfiles"] }, { "required": ["thinkingProfiles"] }]
   }
 }

@@ -103,6 +103,7 @@ export async function executePreparedReplyRun(state: PreparedReplyRunAdmission) 
     effectiveResetTriggered,
     isBareSessionReset,
     workspaceDir,
+    cwd,
     hasUserBody,
     shouldInjectGroupIntro,
     typingMode,
@@ -326,7 +327,10 @@ export async function executePreparedReplyRun(state: PreparedReplyRunAdmission) 
             ...(sessionStore ? { sessionStore } : {}),
             ...(storePath ? { storePath } : {}),
             agentId,
-            cwd: workspaceDir,
+            cwd:
+              normalizeOptionalString(preparedSessionState.sessionEntry?.spawnedCwd) ??
+              cwd ??
+              workspaceDir,
             config: cfg,
           }),
           errorContext: "reply user turn transcript",
@@ -436,7 +440,8 @@ export async function executePreparedReplyRun(state: PreparedReplyRunAdmission) 
       approvalReviewerDeviceId: normalizeOptionalString(ctx.ApprovalReviewerDeviceId),
       sessionFile: preparedSessionState.sessionFile,
       workspaceDir,
-      cwd: normalizeOptionalString(state.sessionEntry?.spawnedCwd),
+      cwd:
+        normalizeOptionalString(preparedSessionState.sessionEntry?.spawnedCwd) ?? cwd,
       permissionMode: preparedSessionState.sessionEntry?.permissionMode,
       sessionRoot: normalizeOptionalString(preparedSessionState.sessionEntry?.sessionRoot),
       config: cfg,

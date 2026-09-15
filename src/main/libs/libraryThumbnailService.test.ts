@@ -104,7 +104,6 @@ releaseThumbnail?.(PNG_BYTES);
       PNG_DATA_URL,
       PNG_DATA_URL,
     ]);
-    ]);
   });
 
   test('limits concurrent thumbnail generation', async () => {

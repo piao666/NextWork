@@ -110,15 +110,20 @@ describe('pptxFix - dangling chart frames', () => {
 
     const JSZip = (await import('jszip')).default;
     const zip = await JSZip.loadAsync(fixed);
+    const sourceZip = await JSZip.loadAsync(source);
+    const slideNames = (archive: InstanceType<typeof JSZip>) =>
+      Object.keys(archive.files).filter(name => /^ppt\/slides\/slide\d+\.xml$/.test(name)).sort();
 
-    // This file genuinely embeds its chart parts, so the frames survive the fix.
-    expect(zip.file('ppt/charts/chart1.xml')).toBeDefined();
-    expect(zip.file('ppt/charts/chart2.xml')).toBeDefined();
-    expect((await zip.file('ppt/slides/slide5.xml')!.async('string'))).toContain('c:chart');
-
-    // Slides survive and the archive is still loadable after re-compression.
-    for (let i = 1; i <= 6; i++) {
-      expect(zip.file(`ppt/slides/slide${i}.xml`)).toBeDefined();
+    // 这份真实文件现在的形态是纯文本天气卡片：ppt/charts 只有空目录、各 slide
+    // 都没有 <c:chart>，所以能验的不是"图表帧存活"，而是"真实的已生成文件过一遍
+    // 修复后结构零改动"——slide 集合不丢、每个 slide 的 XML 逐字节保持原样。
+    // （原来的 `zip.file('ppt/charts/chartN.xml')` + toBeDefined() 是恒真断言：
+    // JSZip 对缺失条目返回 null，null 也是 defined。）
+    expect(slideNames(zip)).toEqual(slideNames(sourceZip));
+    expect(slideNames(zip).length).toBeGreaterThan(0);
+    for (const name of slideNames(sourceZip)) {
+      expect(await zip.file(name)!.async('string'))
+        .toBe(await sourceZip.file(name)!.async('string'));
     }
     expect(zip.file('ppt/presentation.xml')).toBeDefined();
   });

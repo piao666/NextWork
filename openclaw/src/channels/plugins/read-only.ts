@@ -28,6 +28,7 @@ import { getPluginCache } from "../../plugins/plugin-cache.js";
 import { resolvePluginMetadataSnapshot } from "../../plugins/plugin-metadata-snapshot.js";
 import type { PluginMetadataSnapshot } from "../../plugins/plugin-metadata-snapshot.types.js";
 import { getCachedPluginModuleLoader } from "../../plugins/plugin-module-loader-cache.js";
+import { installOpenClawPluginSdkNativeResolver } from "../../plugins/plugin-sdk-native-resolver.js";
 import { resolveNormalizedAccountEntry } from "../../routing/account-lookup.js";
 import {
   DEFAULT_ACCOUNT_ID,
@@ -351,6 +352,12 @@ function loadSetupChannelPluginFromManifestRecord(params: {
     return {};
   }
   try {
+    // Setup adapters can import doctor modules after this synchronous load returns.
+    // Keep their native SDK imports scoped to the plugin, as the runtime loader does.
+    installOpenClawPluginSdkNativeResolver({
+      pluginModulePath: params.record.setupSource,
+      moduleUrl: import.meta.url,
+    });
     const moduleLoader = getCachedPluginModuleLoader({
       modulePath: params.record.setupSource,
       rootDir: params.record.rootDir,

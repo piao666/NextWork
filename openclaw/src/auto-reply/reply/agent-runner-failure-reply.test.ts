@@ -2,11 +2,20 @@ import { describe, expect, it } from "vitest";
 import { SILENT_REPLY_TOKEN } from "../tokens.js";
 import {
   buildEmptyInteractiveReplyPayload,
+  buildExternalRunFailureReply,
   buildPreflightCompactionFailureText,
 } from "./agent-runner-failure-reply.js";
 
 const EMPTY_INTERACTIVE_REPLY_TEXT =
   "I finished the turn, but it did not produce a visible reply. Please try again, or start a new session if this keeps happening.";
+
+describe("buildExternalRunFailureReply", () => {
+  it("forwards sanitized failure detail even when verbose details are not requested", () => {
+    expect(buildExternalRunFailureReply("INVALID_ARGUMENT: some other failure").text).toBe(
+      "⚠️ Agent failed before reply: INVALID_ARGUMENT: some other failure. Please try again, or use /new to start a fresh session.",
+    );
+  });
+});
 
 describe("buildEmptyInteractiveReplyPayload", () => {
   const baseParams = {

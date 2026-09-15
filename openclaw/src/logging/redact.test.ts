@@ -288,6 +288,12 @@ describe("redactSensitiveText", () => {
     expect(output).toContain(`"SecretAccessKey":"${masked}"`);
     expect(output).toContain(`bare ${masked}`);
     expect(output).not.toContain(secret);
+
+    const windowsPath = "C:/Users/tester/lobsterai/project/chinajoy-ppt/deck.pptx";
+    const fileLink = `[deck](file:///${windowsPath})`;
+
+    expect(redactSensitiveText(windowsPath, { mode: "tools" })).toBe(windowsPath);
+    expect(redactSensitiveText(fileLink, { mode: "tools" })).toBe(fileLink);
   });
 
   it("masks structured AWS secret access key fields", () => {

@@ -3,6 +3,7 @@ import childProcess from "node:child_process";
 import fsSync from "node:fs";
 
 const PROCESS_START_TIMEOUT_MS = 1000;
+const WINDOWS_PROCESS_START_TIMEOUT_MS = 5000;
 
 function isValidPid(pid: number): boolean {
   return Number.isInteger(pid) && pid > 0;
@@ -68,7 +69,7 @@ function getPlatformProcessStartTime(pid: number): number | null {
         encoding: "utf8",
         env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
         stdio: ["ignore", "pipe", "ignore"],
-        timeout: PROCESS_START_TIMEOUT_MS,
+        timeout: windows ? WINDOWS_PROCESS_START_TIMEOUT_MS : PROCESS_START_TIMEOUT_MS,
         killSignal: "SIGKILL",
         windowsHide: windows,
       })

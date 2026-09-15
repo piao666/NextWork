@@ -829,6 +829,8 @@ export function createImageTool(options?: {
   agentDir?: string;
   authProfileStore?: AuthProfileStore;
   workspaceDir?: string;
+  /** Current runtime directory used to resolve and authorize task-local images. */
+  cwd?: string;
   preparedModelRuntime?: PreparedModelRuntimeSnapshot;
   sandbox?: ImageSandboxConfig;
   fsPolicy?: ToolFsPolicy;
@@ -844,6 +846,7 @@ export function createImageTool(options?: {
   deferAutoModelResolution?: boolean;
 }): AnyAgentTool | null {
   const agentDir = options?.agentDir?.trim();
+  const runtimeCwd = options?.cwd?.trim() || options?.workspaceDir;
   const modelHasVision = options?.modelHasVision === true;
   const explicit = coerceImageModelConfig(options?.config);
   if (!agentDir) {
@@ -1045,9 +1048,8 @@ export function createImageTool(options?: {
           if (normalizedRef.startsWith("~")) {
             return resolveUserPath(normalizedRef);
           }
-          // Resolve relative paths against workspaceDir so agents can reference
-          // workspace-relative paths (e.g. "inbox/photo.png") without needing to
-          // know the absolute workspace location — matching the read tool behaviour.
+          // Resolve relative paths against the runtime cwd, matching the read tool.
+          // Fall back to workspaceDir for callers that do not provide a separate cwd.
           if (
             !isDataUrl &&
             !isFileUrl &&
@@ -1055,9 +1057,9 @@ export function createImageTool(options?: {
             !isMediaStoreUrl &&
             !refInfo.looksLikeWindowsDrivePath &&
             !isAbsolute(normalizedRef) &&
-            options?.workspaceDir
+            runtimeCwd
           ) {
-            return resolve(options.workspaceDir, normalizedRef);
+            return resolve(runtimeCwd, normalizedRef);
           }
           return normalizedRef;
         })();
@@ -1071,6 +1073,7 @@ export function createImageTool(options?: {
           workspaceDir: options?.workspaceDir,
           sandbox: sandboxConfig,
           rootOptions: {
+            containmentRoot: sandboxConfig ? undefined : (options?.fsPolicy?.root ?? runtimeCwd),
             workspaceOnly: options?.fsPolicy?.workspaceOnly === true,
             cfg: options?.config,
             channelId: options?.agentChannel ?? options?.currentChannelId,

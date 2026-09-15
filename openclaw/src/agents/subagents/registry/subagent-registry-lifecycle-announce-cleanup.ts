@@ -56,6 +56,28 @@ const shouldSuspendPendingFinalDelivery = (entry: SubagentRunRecord) =>
   entry.endedReason === SUBAGENT_ENDED_REASON_COMPLETE &&
   entry.execution.outcome?.status === "ok";
 
+const emitCompletionEndedHookBestEffort = async (
+  context: SubagentLifecycleAnnounceCleanupContext,
+  entry: SubagentRunRecord,
+  reason: Parameters<typeof emitCompletionEndedHookIfNeeded>[2],
+  phase:
+    | "announced-cleanup-finalize"
+    | "deferred-announce-give-up"
+    | "resumed-announce-give-up",
+  isCurrent?: () => boolean,
+) => {
+  try {
+    await emitCompletionEndedHookIfNeeded(context.options, entry, reason, isCurrent);
+  } catch (error) {
+    context.options.warn("failed to emit subagent ended hook during cleanup", {
+      error: buildSafeLifecycleErrorMeta(error),
+      runId: maskLifecycleIdentifier(entry.runId, "run"),
+      childSessionKey: maskLifecycleIdentifier(entry.childSessionKey, "session"),
+      phase,
+    });
+  }
+};
+
 export const finalizeResumedAnnounceGiveUp = async (
   context: SubagentLifecycleAnnounceCleanupContext,
   giveUpParams: {
@@ -123,10 +145,11 @@ export const finalizeResumedAnnounceGiveUp = async (
     completedAt: completedAt ?? Date.now(),
   });
   if (!shouldSuppressSubagentRecoverySessionEffects(entry)) {
-    await emitCompletionEndedHookIfNeeded(
-      params,
+    await emitCompletionEndedHookBestEffort(
+      context,
       entry,
       completionReason,
+      "resumed-announce-give-up",
       () =>
         context.isEndedHookOwnerCurrent(runId, entry) &&
         !shouldSuppressSubagentRecoverySessionEffects(entry),
@@ -227,10 +250,11 @@ const finalizeSubagentCleanup = async (
       skipRequesterSettleWake: skipRequesterDelivery,
     });
     if (!shouldSuppressSubagentRecoverySessionEffects(entry)) {
-      await emitCompletionEndedHookIfNeeded(
-        params,
+      await emitCompletionEndedHookBestEffort(
+        context,
         entry,
         resolveCleanupCompletionReason(entry),
+        "deferred-announce-give-up",
         () =>
           context.isEndedHookOwnerCurrent(runId, entry) &&
           !shouldSuppressSubagentRecoverySessionEffects(entry),
@@ -310,10 +334,11 @@ const finalizeSubagentCleanup = async (
     // Hook loading is best-effort; durable delivery and cleanup must already
     // be terminal before plugin code can fail or stall.
     if (!shouldSuppressSubagentRecoverySessionEffects(entry)) {
-      await emitCompletionEndedHookIfNeeded(
-        params,
+      await emitCompletionEndedHookBestEffort(
+        context,
         entry,
         completionReason,
+        "announced-cleanup-finalize",
         () =>
           context.isEndedHookOwnerCurrent(runId, entry) &&
           !shouldSuppressSubagentRecoverySessionEffects(entry),

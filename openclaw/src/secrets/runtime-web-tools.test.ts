@@ -1517,14 +1517,23 @@ describe("runtime web tools resolution", () => {
     expect(resolvePluginWebFetchProvidersMock).not.toHaveBeenCalled();
   });
 
-  it("keeps configured provider metadata and inactive warnings when search is disabled", async () => {
-    const { metadata, context } = await runRuntimeWebTools({
+  it("skips provider discovery when web search is explicitly disabled", async () => {
+    loadInstalledPluginIndexInstallRecordsSyncMock.mockReturnValue({
+      "external-search": {
+        source: "npm",
+        spec: "@openclaw/external-search",
+      },
+    });
+
+    const { metadata, resolvedConfig, context } = await runRuntimeWebTools({
       config: asConfig({
         tools: {
           web: {
             search: {
               enabled: false,
-              provider: "gemini",
+            },
+            fetch: {
+              provider: "firecrawl",
             },
           },
         },
@@ -1538,51 +1547,36 @@ describe("runtime web tools resolution", () => {
                 },
               },
             },
-          },
-        },
-      }),
-    });
-
-    expect(metadata.search.providerConfigured).toBe("gemini");
-    expect(metadata.search.providerSource).toBe("configured");
-    expectDiagnostic(context.warnings, {
-      code: "SECRETS_REF_IGNORED_INACTIVE_SURFACE",
-      path: "plugins.entries.google.config.webSearch.apiKey",
-    });
-  });
-
-  it("emits inactive warnings for configured and lower-priority web-search providers when search is disabled", async () => {
-    const { context } = await runRuntimeWebTools({
-      config: asConfig({
-        tools: {
-          web: {
-            search: {
-              enabled: false,
-            },
-          },
-        },
-        plugins: {
-          entries: {
-            google: {
+            firecrawl: {
               config: {
-                webSearch: {
-                  apiKey: {
-                    source: "env",
-                    provider: "default",
-                    id: "DISABLED_WEB_SEARCH_GEMINI_API_KEY",
-                  },
+                webFetch: {
+                  apiKey: { source: "env", provider: "default", id: "FIRECRAWL_API_KEY" },
                 },
               },
             },
           },
         },
       }),
+      env: {
+        FIRECRAWL_API_KEY: "firecrawl-runtime-key", // pragma: allowlist secret
+      },
     });
 
-    expectDiagnostic(context.warnings, {
-      code: "SECRETS_REF_IGNORED_INACTIVE_SURFACE",
-      path: "plugins.entries.google.config.webSearch.apiKey",
-    });
+    expect(metadata.search.providerSource).toBe("none");
+    expect(metadata.search.selectedProvider).toBeUndefined();
+    expect(metadata.fetch.selectedProvider).toBe("firecrawl");
+    expect(metadata.fetch.selectedProviderKeySource).toBe("secretRef");
+    expect(
+      (
+        resolvedConfig.plugins?.entries?.firecrawl?.config as
+          | { webFetch?: { apiKey?: unknown } }
+          | undefined
+      )?.webFetch?.apiKey,
+    ).toBe("firecrawl-runtime-key");
+    expect(context.warnings).toStrictEqual([]);
+    expect(resolveBundledExplicitWebSearchProvidersFromPublicArtifactsMock).not.toHaveBeenCalled();
+    expect(resolveBundledWebSearchProvidersFromPublicArtifactsMock).not.toHaveBeenCalled();
+    expect(resolvePluginWebSearchProvidersMock).not.toHaveBeenCalled();
   });
 
   it("does not auto-enable search when tools.web.search is absent", async () => {

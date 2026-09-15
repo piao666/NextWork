@@ -7,6 +7,7 @@ import {
   resolveAutoFallbackPrimaryProbe,
   resolveAgentConfig,
   resolveAgentDir,
+  resolveAgentRunCwd,
   resolveAgentWorkspaceDir,
   resolveSessionAgentId,
   resolveAgentSkillsFilter,
@@ -544,6 +545,8 @@ export async function getReplyFromConfig(
         }),
   );
   const workspaceDir = workspace.dir;
+  const runCwd =
+    resolveAgentRunCwd(cfg, agentId, optsWithCommandQueueOverride?.cwd) ?? workspaceDir;
 
   if (
     !isFastTestEnv &&
@@ -979,6 +982,7 @@ export async function getReplyFromConfig(
         sessionId,
         storePath,
         workspaceDir,
+        cwd: runCwd,
         abortedLastRun,
         autoFallbackPrimaryProbe,
       }),
@@ -1328,6 +1332,7 @@ export async function getReplyFromConfig(
       sessionId,
       storePath,
       workspaceDir,
+      cwd: runCwd,
       abortedLastRun,
       explicitSkillSelections,
       autoFallbackPrimaryProbe: runAutoFallbackPrimaryProbe,

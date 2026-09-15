@@ -59,6 +59,12 @@ describe("runEmbeddedAttempt cwd/workspace split", () => {
     expect(toolsCall?.workspaceDir).toBe(bootstrapCall?.workspaceDir);
     expect(toolsCall?.spawnWorkspaceDir).toBe(bootstrapCall?.workspaceDir);
 
+    const promptCall = hoisted.embeddedSystemPromptInputs[0] as
+      | { runtimeCwd?: string; workspaceDir?: string }
+      | undefined;
+    expect(promptCall?.runtimeCwd).toBe(taskRepo);
+    expect(promptCall?.workspaceDir).toBe(bootstrapCall?.workspaceDir);
+
     const resourceLoaderInit = hoisted.defaultResourceLoaderInitMock.mock.calls[0]?.[0] as
       | { cwd?: string }
       | undefined;

@@ -854,7 +854,7 @@ test('resolveOpenClawRuntimeErrorMessage prefers Qwen 503 capacity evidence over
   );
 
   expect(displayMessage).toContain('模型服务当前繁忙或容量不足');
-  expect(displayMessage).not.toContain('请求过于频繁');
+  expect(displayMessage).not.toContain('访问流量太密集');
 });
 
 test('resolveOpenClawRuntimeErrorMessage keeps genuine HTTP 429 errors as rate limits', () => {
@@ -868,7 +868,7 @@ test('resolveOpenClawRuntimeErrorMessage keeps genuine HTTP 429 errors as rate l
       httpCode: '429',
       rawErrorPreview: '429 Too Many Requests',
     },
-  )).toContain('请求过于频繁');
+  )).toContain('访问流量太密集');
 });
 
 test('resolveOpenClawRuntimeErrorMessage prefers safe metadata over stale quota signal', () => {
@@ -1154,10 +1154,10 @@ test('outbound prompt injects continuity capsule bridge before the current reque
 
   const prompt = await internal.buildOutboundPrompt('session-1', '继续');
 
-  expect(prompt).toContain('[LobsterAI continuity context after context compaction]');
+  expect(prompt).toContain('[NextClaw continuity context after context compaction]');
   expect(prompt).toContain('Improve compaction continuity.');
   expect(prompt).toContain('src/main/libs/agentEngine/openclawRuntimeAdapter.ts');
-  expect(prompt.indexOf('[LobsterAI continuity context after context compaction]')).toBeLessThan(
+  expect(prompt.indexOf('[NextClaw continuity context after context compaction]')).toBeLessThan(
     prompt.indexOf('[Current user request]'),
   );
 });
@@ -1202,10 +1202,10 @@ test('outbound prompt injects full capsule first and mini capsule on later turns
   const firstPrompt = await internal.buildOutboundPrompt('session-1', '继续');
   const secondPrompt = await internal.buildOutboundPrompt('session-1', '再继续');
 
-  expect(firstPrompt).toContain('[LobsterAI continuity context after context compaction]');
+  expect(firstPrompt).toContain('[NextClaw continuity context after context compaction]');
   expect(firstPrompt).toContain('Touched files:');
   expect(firstPrompt).toContain('src/main/libs/agentEngine/openclawRuntimeAdapter.ts');
-  expect(secondPrompt).toContain('[LobsterAI brief continuity context after context compaction]');
+  expect(secondPrompt).toContain('[NextClaw brief continuity context after context compaction]');
   expect(secondPrompt).toContain('Improve compaction continuity.');
   expect(secondPrompt).toContain('Inject capsule bridge.');
   expect(secondPrompt).not.toContain('Touched files:');
@@ -1254,9 +1254,9 @@ test('outbound prompt injects workspace rehydration bridge before the current re
 
   const prompt = await internal.buildOutboundPrompt('session-1', '继续');
 
-  expect(prompt).toContain('[LobsterAI workspace state after context compaction]');
+  expect(prompt).toContain('[NextClaw workspace state after context compaction]');
   expect(prompt).toContain('src/main/libs/agentEngine/coworkWorkspaceRehydration.ts');
-  expect(prompt.indexOf('[LobsterAI workspace state after context compaction]')).toBeLessThan(
+  expect(prompt.indexOf('[NextClaw workspace state after context compaction]')).toBeLessThan(
     prompt.indexOf('[Current user request]'),
   );
 });
@@ -1304,8 +1304,8 @@ test('outbound prompt injects workspace rehydration bridge once per compaction',
   const firstPrompt = await internal.buildOutboundPrompt('session-1', '继续');
   const secondPrompt = await internal.buildOutboundPrompt('session-1', '再继续');
 
-  expect(firstPrompt).toContain('[LobsterAI workspace state after context compaction]');
-  expect(secondPrompt).not.toContain('[LobsterAI workspace state after context compaction]');
+  expect(firstPrompt).toContain('[NextClaw workspace state after context compaction]');
+  expect(secondPrompt).not.toContain('[NextClaw workspace state after context compaction]');
 });
 
 test('outbound prompt injects top-k evidence bridge before the current request', async () => {
@@ -1364,9 +1364,9 @@ test('outbound prompt injects top-k evidence bridge before the current request',
 
   const prompt = await internal.buildOutboundPrompt('session-1', '继续处理 src/pages/Bakery.tsx 的 npm test failed');
 
-  expect(prompt).toContain('[LobsterAI retrieved evidence after context compaction]');
+  expect(prompt).toContain('[NextClaw retrieved evidence after context compaction]');
   expect(prompt).toContain('npm test failed in src/pages/Bakery.tsx');
-  expect(prompt.indexOf('[LobsterAI retrieved evidence after context compaction]')).toBeLessThan(
+  expect(prompt.indexOf('[NextClaw retrieved evidence after context compaction]')).toBeLessThan(
     prompt.indexOf('[Current user request]'),
   );
 });
@@ -1408,7 +1408,7 @@ test('outbound prompt skips continuity capsule bridge before compaction', async 
 
   const prompt = await internal.buildOutboundPrompt('session-1', 'hello');
 
-  expect(prompt).not.toContain('[LobsterAI continuity context after context compaction]');
+  expect(prompt).not.toContain('[NextClaw continuity context after context compaction]');
 });
 
 test('context usage ignores non-checkpoint compactionCount', () => {
@@ -4090,11 +4090,13 @@ test('continueSession injects Office policy only for the current Office request'
   expect(chatSend?.params.message).toContain('最终成果必须保存在会话工作目录中');
   expect(chatSend?.params).toMatchObject({
     cwd: path.resolve('/tmp/lobsterai-selected-project'),
-    skillFilter: ['docx'],
   });
+  // 引擎 gateway 的 chat.send 是严格校验，尚未接受 skillFilter（见 adapter 内注释），
+  // 默认不发 —— 否则整轮报 "unexpected property 'skillFilter'"。
+  expect(chatSend?.params).not.toHaveProperty('skillFilter');
 });
 
-test('continueSession forwards an explicit skill filter to OpenClaw chat.send', async () => {
+test('continueSession omits the skill filter because the gateway rejects the field', async () => {
   const { adapter, requests } = createRunTurnAdapter();
 
   await adapter.continueSession('session-1', 'analyze the spreadsheet', {
@@ -4102,17 +4104,19 @@ test('continueSession forwards an explicit skill filter to OpenClaw chat.send', 
   });
 
   const chatSend = requests.find(request => request.method === 'chat.send');
-  expect(chatSend?.params).toMatchObject({ skillFilter: ['xlsx'] });
+  // 引擎 chat.send 参数校验是严格模式，多余的 skillFilter 会让整轮失败
+  // （2026-09-15 实测："at root: unexpected property 'skillFilter'"）。
+  // 引擎侧补齐后，设 COWORK_GATEWAY_SKILL_FILTER=1 即可恢复下发。
+  expect(chatSend?.params).not.toHaveProperty('skillFilter');
 });
 
-test('continueSession preserves an explicit empty skill filter', async () => {
+test('continueSession still runs when the caller passes an empty skill filter', async () => {
   const { adapter, requests } = createRunTurnAdapter();
 
   await adapter.continueSession('session-1', 'answer directly', { skillIds: [] });
 
   const chatSend = requests.find(request => request.method === 'chat.send');
-  expect(chatSend?.params).toHaveProperty('skillFilter');
-  expect(chatSend?.params.skillFilter).toEqual([]);
+  expect(chatSend?.params).not.toHaveProperty('skillFilter');
 });
 
 test('continueSession omits the skill filter when agent defaults should apply', async () => {

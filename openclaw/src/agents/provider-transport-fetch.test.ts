@@ -758,6 +758,60 @@ describe("buildGuardedModelFetch", () => {
     expect(release).toHaveBeenCalledTimes(1);
   });
 
+  it("retries a replayable request once after a transient transport failure", async () => {
+    const transient = new TypeError("fetch failed") as TypeError & {
+      cause?: { name: string; code: string };
+    };
+    transient.cause = { name: "SocketError", code: "UND_ERR_SOCKET" };
+    const release = vi.fn(async () => undefined);
+    fetchWithSsrFGuardMock
+      .mockRejectedValueOnce(transient)
+      .mockResolvedValueOnce({
+        response: new Response('{"ok":true}', {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+        finalUrl: "https://api.openai.com/v1/chat/completions",
+        release,
+      });
+    const model = makeProviderModelFixture<"openai-completions">({
+      id: "gpt-5.4",
+      provider: "openai",
+      api: "openai-completions",
+      baseUrl: "https://api.openai.com/v1",
+    });
+
+    const response = await buildGuardedModelFetch(model)(
+      "https://api.openai.com/v1/chat/completions",
+      { method: "POST", body: '{"stream":true}' },
+    );
+
+    expect(await response.text()).toContain('"ok":true');
+    expect(fetchWithSsrFGuardMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not retry a transient failure when the body cannot be replayed", async () => {
+    const transient = new TypeError("fetch failed") as TypeError & {
+      cause?: { name: string; code: string };
+    };
+    transient.cause = { name: "SocketError", code: "UND_ERR_SOCKET" };
+    fetchWithSsrFGuardMock.mockRejectedValue(transient);
+    const model = makeProviderModelFixture<"openai-completions">({
+      id: "gpt-5.4",
+      provider: "openai",
+      api: "openai-completions",
+      baseUrl: "https://api.openai.com/v1",
+    });
+
+    await expect(
+      buildGuardedModelFetch(model)("https://api.openai.com/v1/chat/completions", {
+        method: "POST",
+        body: new ReadableStream<Uint8Array>(),
+      } as RequestInit),
+    ).rejects.toThrow("fetch failed");
+    expect(fetchWithSsrFGuardMock).toHaveBeenCalledTimes(1);
+  });
+
   it("scopes fake-IP DNS exemptions to the configured provider host", async () => {
     const model = makeProviderModelFixture<"openai-responses">({
       id: "gpt-5.4",

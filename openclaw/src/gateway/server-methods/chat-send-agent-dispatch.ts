@@ -43,6 +43,7 @@ import type { PreparedChatSendSession } from "./chat-send-session.js";
 import { finalizeChatSendSourceReplies } from "./chat-send-source-finalization.js";
 import { createChatSendTurnAdoptionLifecycle } from "./chat-send-turn-adoption.js";
 import { applyChatSendManagedMedia, type prepareChatSendUserTurn } from "./chat-send-user-turn.js";
+import { normalizeOptionalChatText as normalizeOptionalText } from "./chat-text-normalization.js";
 import {
   emitOperatorChatSendServerTiming,
   roundedChatSendTimingMs,
@@ -324,6 +325,8 @@ export function startChatDispatch(params: StartChatDispatchParams): void {
                 images: replyOptionImages,
                 imageOrder: imageOrder.length > 0 ? imageOrder : undefined,
                 media: replyOptionMedia,
+                cwd: normalizeOptionalText(p.cwd),
+                skillFilter: p.skillFilter,
                 thinkingLevelOverride: p.thinking,
                 fastModeOverride: p.fastMode,
                 queueModeOverride: p.queueMode,

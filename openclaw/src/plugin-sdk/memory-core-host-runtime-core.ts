@@ -31,6 +31,7 @@ export type { MemoryCitationsMode } from "../config/types.memory.js";
 export type {
   MemoryCorpusSearchResult,
   MemoryFlushPlan,
+  MemoryProjectPresence,
   MemoryPluginRuntime,
   MemoryPromptSectionBuilder,
 } from "../plugins/memory-state.js";

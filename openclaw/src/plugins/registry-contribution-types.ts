@@ -220,7 +220,18 @@ export type RegisteredMemorySearchManager = Omit<MemorySearchManager, "readFile"
 
 type MemoryRuntimeBackendConfig = { backend: "builtin" };
 
+export type MemoryProjectPresence = "none" | "present" | "unknown";
+
 export type MemoryPluginRuntime = {
+  /**
+   * Cheap, conservative probe used before project-memory bootstrap. Returning
+   * `none` must prove that no project memory can be injected; `unknown` keeps
+   * the existing full-manager path.
+   */
+  probeProjectMemoryPresence?(params: {
+    cfg: OpenClawConfig;
+    agentId: string;
+  }): Promise<MemoryProjectPresence>;
   getMemorySearchManager(params: {
     cfg: OpenClawConfig;
     agentId: string;
