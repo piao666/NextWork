@@ -30,6 +30,16 @@ interface ModelSelectorProps {
   onChange?: (model: Model | null, meta: ModelSelectorChangeMeta) => void;
   /** Show a "default" option at the top of the dropdown (controlled mode only). */
   defaultLabel?: string;
+  /**
+   * auto 开关行（复杂度路由）：渲染在下拉顶部、模型列表上方。on = auto（父层
+   * 需同时传 selectionDisabled 禁掉手选）；off = 手选模式。开关样式与数字
+   * 员工/IM 机器人的 renderIMToggle 一致。
+   */
+  autoSwitch?: { on: boolean; onToggle: () => void };
+  /** 禁用手选（auto 生效中）：列表项只可浏览、悬停查看，不可点选。 */
+  selectionDisabled?: boolean;
+  /** 下拉开合回调（父层用来清理"关了开关但没选模型"的 UI 瞬态）。 */
+  onOpenChange?: (open: boolean) => void;
   /** Disable interaction while the selected model is being persisted. */
   disabled?: boolean;
   /** Use a denser trigger for compact toolbars. */
@@ -265,6 +275,9 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   value,
   onChange,
   defaultLabel,
+  autoSwitch,
+  selectionDisabled = false,
+  onOpenChange,
   disabled = false,
   compact = false,
   collapsed = false,
@@ -645,6 +658,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
 
   const handleModelSelect = (model: Model | null) => {
     if (disabled) return;
+    if (selectionDisabled) return;
     if (isModelAgenticBlocked(model)) {
       setRestrictedPrompt(ModelAccessPromptKind.AgenticNotReady);
       setHoveredModel(null);
@@ -671,6 +685,14 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
       setHoveredModel(null);
     }
   }, [isOpen]);
+
+  // 只在开合真正变化时报一次（父层传 inline 回调也不会重复触发）。
+  const lastReportedOpenRef = React.useRef<boolean | null>(null);
+  React.useEffect(() => {
+    if (lastReportedOpenRef.current === isOpen) return;
+    lastReportedOpenRef.current = isOpen;
+    onOpenChange?.(isOpen);
+  }, [isOpen, onOpenChange]);
 
   React.useEffect(() => {
     if (
@@ -840,16 +862,18 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
         ref={selected ? selectedItemRef : undefined}
         type="button"
         key={getModelIdentityKey(model)}
-        onClick={() => handleModelSelect(model)}
+        onClick={() => { if (selectionDisabled) return; handleModelSelect(model); }}
         onMouseEnter={(e) => handleModelHover(model, e)}
         onMouseLeave={handleModelHoverEnd}
-        aria-disabled={blocked}
+        aria-disabled={blocked || selectionDisabled}
         className={`w-full px-3 py-2 text-left dark:text-claude-darkText text-claude-text flex items-center gap-2.5 transition-colors ${
-          blocked
-            ? 'cursor-pointer opacity-60 dark:hover:bg-claude-darkSurfaceHover hover:bg-claude-surfaceHover'
-            : selected
-              ? 'bg-primary/10 dark:bg-primary/15'
-              : 'dark:hover:bg-claude-darkSurfaceHover hover:bg-claude-surfaceHover'
+          selectionDisabled
+            ? 'cursor-not-allowed opacity-50'
+            : blocked
+              ? 'cursor-pointer opacity-60 dark:hover:bg-claude-darkSurfaceHover hover:bg-claude-surfaceHover'
+              : selected
+                ? 'bg-primary/10 dark:bg-primary/15'
+                : 'dark:hover:bg-claude-darkSurfaceHover hover:bg-claude-surfaceHover'
         }`}
       >
         <span className="flex h-5 w-5 shrink-0 items-center justify-center text-secondary">
@@ -951,14 +975,16 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
             }
           }}
           type="button"
-          onClick={() => handleModelSelect(model)}
-          aria-disabled={restricted}
+          onClick={() => { if (selectionDisabled) return; handleModelSelect(model); }}
+          aria-disabled={restricted || selectionDisabled}
           className={`group flex h-16 w-full items-start gap-2.5 rounded-lg px-3 py-3 text-left transition-colors ${
-            restricted
-              ? 'cursor-pointer opacity-60 hover:bg-[#F5F6F7] dark:hover:bg-claude-darkSurfaceHover'
-              : selected
-                ? 'bg-[#EBEDF0] dark:bg-[#212C46]'
-                : 'hover:bg-[#F5F6F7] dark:hover:bg-claude-darkSurfaceHover'
+            selectionDisabled
+              ? 'cursor-not-allowed opacity-50'
+              : restricted
+                ? 'cursor-pointer opacity-60 hover:bg-[#F5F6F7] dark:hover:bg-claude-darkSurfaceHover'
+                : selected
+                  ? 'bg-[#EBEDF0] dark:bg-[#212C46]'
+                  : 'hover:bg-[#F5F6F7] dark:hover:bg-claude-darkSurfaceHover'
           }`}
         >
           <span className="mt-0.5">{renderServerModelIcon(model)}</span>
@@ -1187,12 +1213,40 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     );
   };
 
+  // auto 开关行：置于下拉最顶部、列表/分组页签之上（server/user 两种布局共用）。
+  // 样式照抄数字员工/IM 机器人的 renderIMToggle（AgentsView.tsx）。
+  const renderAutoSwitchRow = () => autoSwitch && (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={autoSwitch.on}
+      aria-label="auto"
+      onClick={autoSwitch.onToggle}
+      className="flex w-full shrink-0 items-center justify-between gap-3 border-b border-border/60 px-3 py-2.5 text-left text-[13px] font-medium leading-5 text-foreground transition-colors hover:bg-surface-raised"
+    >
+      <span>auto</span>
+      <span
+        aria-hidden="true"
+        className={`relative w-9 h-5 shrink-0 rounded-full transition-colors ${
+          autoSwitch.on ? 'bg-[#294AFB]' : 'bg-gray-300 dark:bg-gray-600'
+        }`}
+      >
+        <span
+          className={`absolute top-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${
+            autoSwitch.on ? 'translate-x-4' : 'translate-x-0.5'
+          }`}
+        />
+      </span>
+    </button>
+  );
+
   const dropdown = isOpen ? (
     <div
       ref={dropdownRef}
       style={shouldRenderDropdownInPortal ? portalStyle : undefined}
       className={`${shouldRenderDropdownInPortal ? '' : `absolute ${dropdownPositionClass} ${dropdownAlignmentClass}`} ${isServerGroupVisible ? 'w-[480px]' : 'w-[300px]'} flex flex-col bg-surface rounded-xl popover-enter shadow-popover z-50 border-border border overflow-hidden`}
     >
+      {renderAutoSwitchRow()}
       {isServerGroupVisible ? (
         <>
           {renderServerCategoryTabs()}
@@ -1221,7 +1275,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
             }}
             className="model-selector-scroll overflow-y-auto py-1"
           >
-            {defaultLabel && (
+            {defaultLabel && !autoSwitch && (
               <button
                 type="button"
                 onClick={() => handleModelSelect(null)}
