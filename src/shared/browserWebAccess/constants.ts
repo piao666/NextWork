@@ -155,6 +155,7 @@ export interface BrowserWebFetchConfig {
 
 export const BrowserWebSearchProvider = {
   Auto: 'auto',
+  NextWork: 'nextwork',
   DuckDuckGo: 'duckduckgo',
   Gemini: 'gemini',
   Grok: 'grok',

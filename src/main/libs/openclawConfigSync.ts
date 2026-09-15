@@ -3,9 +3,8 @@ import { app } from 'electron';
 import fs from 'fs';
 import path from 'path';
 
-import { AgentId, DefaultAgentProfile } from '../../shared/agent';
-import { COWORK_TEMP_DIR_NAME } from '../../shared/cowork/constants';
 import { buildScheduledTaskEnginePrompt } from '../../scheduledTask/enginePrompt';
+import { AgentId, DefaultAgentProfile } from '../../shared/agent';
 import { NEXTWORK_IDENTITY_POLICY_PROMPT } from '../../shared/branding/identityPrompt';
 import {
   BrowserCredentialLoginTool,
@@ -21,6 +20,7 @@ import {
   normalizeBrowserHostnamePolicyList,
   normalizeBrowserWebAccessConfig,
 } from '../../shared/browserWebAccess/constants';
+import { COWORK_TEMP_DIR_NAME } from '../../shared/cowork/constants';
 import { CoworkErrorModelSource } from '../../shared/cowork/errorDetail';
 import { normalizeMcpServerUrlInput } from '../../shared/mcp/url';
 import { OPENCLAW_PLUGIN_INDEX_MANAGED_KEYS } from '../../shared/openclawEngine/constants';
@@ -51,6 +51,7 @@ import type { DiscordInstanceConfig, IMSettings, TelegramInstanceConfig } from '
 import type { DingTalkInstanceConfig, EmailMultiInstanceConfig, FeishuInstanceConfig, NeteaseBeeChanConfig, NimInstanceConfig, PopoInstanceConfig, QQInstanceConfig, WecomInstanceConfig, WeixinOpenClawConfig } from '../im/types';
 import { OpenClawSessionKeepAlive } from '../openclawSessionPolicy/constants';
 import { buildOpenClawSessionConfig } from '../openclawSessionPolicy/store';
+import { isCityClarifyGateEnabled } from './agentEngine/clarifyGate';
 import {
   getAllServerModelMetadata,
   listProviderSourceEntries,
@@ -90,7 +91,6 @@ import { resolveOpenClawCatalogModelMaxTokens } from './openclawModelCatalog';
 import { buildQQAccountConfig, OpenClawQQPlugin, QQ_APPROVALS_DISABLED } from './openclawQQConfig';
 import { getOpenClawTokenProxyPort } from './openclawTokenProxy';
 import { getActiveSystemProxyUrl, isSystemProxyEnabled } from './systemProxy';
-import { isCityClarifyGateEnabled } from './agentEngine/clarifyGate';
 
 const gwDiagTs = (): string => {
   const d = new Date();
@@ -331,6 +331,7 @@ const MANAGED_OWNER_ALLOW_FROM = [
 ];
 
 const MANAGED_WEB_SEARCH_TOOL = 'web_search';
+const NEXTWORK_WEB_SEARCH_PLUGIN_ID = 'nextwork-web-search';
 const WEB_SEARCH_PROVIDER_PLUGIN_IDS = [
   OpenClawProviderId.Google,
   OpenClawProviderId.Minimax,
@@ -338,8 +339,9 @@ const WEB_SEARCH_PROVIDER_PLUGIN_IDS = [
 ] as const;
 const WEB_SEARCH_PROVIDER_PLUGIN_ID: Record<
   Exclude<BrowserWebSearchProviderValue, typeof BrowserWebSearchProvider.Auto>,
-  OpenClawProviderId
+  string
 > = {
+  [BrowserWebSearchProvider.NextWork]: NEXTWORK_WEB_SEARCH_PLUGIN_ID,
   [BrowserWebSearchProvider.DuckDuckGo]: OpenClawProviderId.DuckDuckGo,
   [BrowserWebSearchProvider.Gemini]: OpenClawProviderId.Google,
   [BrowserWebSearchProvider.Grok]: OpenClawProviderId.Xai,
@@ -2012,6 +2014,7 @@ type OpenClawConfigSyncDeps = {
   getResolvedMcpServers?: () => ResolvedMcpServer[];
   getAskUserCallbackUrl?: () => string | null;
   getMediaCallbackUrl?: () => string | null;
+  getWebSearchCallbackUrl?: () => string | null;
   getBrowserCallbackUrl?: () => string | null;
   getLobsterBrowserMcpCommand?: () => string | null;
   getLobsterBrowserMcpStdioLaunch?: () => LobsterBrowserMcpStdioLaunch | null;
@@ -2043,6 +2046,7 @@ export class OpenClawConfigSync {
   private readonly getResolvedMcpServers?: () => ResolvedMcpServer[];
   private readonly getAskUserCallbackUrl?: () => string | null;
   private readonly getMediaCallbackUrl?: () => string | null;
+  private readonly getWebSearchCallbackUrl?: () => string | null;
   private readonly getBrowserCallbackUrl?: () => string | null;
   private readonly getLobsterBrowserMcpCommand?: () => string | null;
   private readonly getLobsterBrowserMcpStdioLaunch?: () => LobsterBrowserMcpStdioLaunch | null;
@@ -2075,6 +2079,7 @@ export class OpenClawConfigSync {
     this.getResolvedMcpServers = deps.getResolvedMcpServers;
     this.getAskUserCallbackUrl = deps.getAskUserCallbackUrl;
     this.getMediaCallbackUrl = deps.getMediaCallbackUrl;
+    this.getWebSearchCallbackUrl = deps.getWebSearchCallbackUrl;
     this.getBrowserCallbackUrl = deps.getBrowserCallbackUrl;
     this.getLobsterBrowserMcpCommand = deps.getLobsterBrowserMcpCommand;
     this.getLobsterBrowserMcpStdioLaunch = deps.getLobsterBrowserMcpStdioLaunch;
@@ -2203,7 +2208,7 @@ export class OpenClawConfigSync {
 
   private buildWebToolsConfig(
     browserWebAccess: BrowserWebAccessConfig,
-    autoSearchProvider?: BrowserWebSearchProviderValue,
+    resolvedSearchProvider?: BrowserWebSearchProviderValue,
   ): Record<string, unknown> {
     const searchEnabled = browserWebAccess.webSearch.enabled;
     const fetch = browserWebAccess.webFetch;
@@ -2227,13 +2232,8 @@ export class OpenClawConfigSync {
       web: {
         search: {
           enabled: searchEnabled,
-          ...(searchEnabled && (
-            browserWebAccess.webSearch.provider !== BrowserWebSearchProvider.Auto
-            || autoSearchProvider
-          )
-            ? { provider: browserWebAccess.webSearch.provider === BrowserWebSearchProvider.Auto
-                ? autoSearchProvider
-                : browserWebAccess.webSearch.provider }
+          ...(searchEnabled && resolvedSearchProvider
+            ? { provider: resolvedSearchProvider }
             : {}),
         },
         fetch: fetchConfig,
@@ -2526,15 +2526,28 @@ export class OpenClawConfigSync {
     const hasPreinstalledPlugin = (...ids: string[]) => (
       preinstalledPlugins.some((plugin) => pluginMatches(plugin, ...ids))
     );
+    const webSearchCallbackUrl = this.getWebSearchCallbackUrl?.() ?? null;
+    const nextWorkWebSearchAvailable = Boolean(
+      webSearchCallbackUrl && isBundledPluginAvailable(NEXTWORK_WEB_SEARCH_PLUGIN_ID),
+    );
     const configuredWebSearchPluginIds = (() => {
       if (!browserWebAccess.webSearch.enabled) {
         return [];
       }
       if (browserWebAccess.webSearch.provider !== BrowserWebSearchProvider.Auto) {
         const pluginId = WEB_SEARCH_PROVIDER_PLUGIN_ID[browserWebAccess.webSearch.provider];
-        return hasRuntimeOpenClawExtension(pluginId) || hasPreinstalledPlugin(pluginId)
+        if (
+          browserWebAccess.webSearch.provider === BrowserWebSearchProvider.NextWork
+          && !nextWorkWebSearchAvailable
+        ) {
+          return [];
+        }
+        return isBundledPluginAvailable(pluginId) || hasPreinstalledPlugin(pluginId)
           ? [pluginId]
           : [];
+      }
+      if (nextWorkWebSearchAvailable) {
+        return [NEXTWORK_WEB_SEARCH_PLUGIN_ID];
       }
       const configuredApiPluginIds = WEB_SEARCH_PROVIDER_PLUGIN_IDS.filter(pluginId => {
         const providerConfigured = configuredProviderIds.has(pluginId)
@@ -2547,6 +2560,13 @@ export class OpenClawConfigSync {
       }
       return [];
     })();
+    const resolvedSearchProvider = browserWebAccess.webSearch.provider === BrowserWebSearchProvider.Auto
+      ? (configuredWebSearchPluginIds.includes(NEXTWORK_WEB_SEARCH_PLUGIN_ID)
+          ? BrowserWebSearchProvider.NextWork
+          : undefined)
+      : (configuredWebSearchPluginIds.length > 0
+          ? browserWebAccess.webSearch.provider
+          : undefined);
     const agentModelDefaults = Object.keys(perModelCustomDefaults).length > 0
       ? buildCompleteAgentModelDefaults(allProvidersMap, perModelCustomDefaults)
       : {};
@@ -2726,7 +2746,7 @@ export class OpenClawConfigSync {
       commands: {
         ownerAllowFrom: MANAGED_OWNER_ALLOW_FROM,
       },
-      tools: this.buildWebToolsConfig(browserWebAccess),
+      tools: this.buildWebToolsConfig(browserWebAccess, resolvedSearchProvider),
       browser: this.buildBrowserConfig(browserWebAccess),
       skills: {
         entries: {
@@ -2951,6 +2971,23 @@ export class OpenClawConfigSync {
         config: {
           callbackUrl: askUserCallbackUrl,
           secret: '${LOBSTER_MCP_BRIDGE_SECRET}',
+        },
+      };
+    }
+
+    if (
+      configuredWebSearchPluginIds.includes(NEXTWORK_WEB_SEARCH_PLUGIN_ID)
+      && webSearchCallbackUrl
+      && managedConfig.plugins
+    ) {
+      const plugins = managedConfig.plugins as Record<string, unknown>;
+      const entries = plugins.entries as Record<string, Record<string, unknown>>;
+      entries[NEXTWORK_WEB_SEARCH_PLUGIN_ID] = {
+        enabled: true,
+        config: {
+          callbackUrl: webSearchCallbackUrl,
+          secret: '${LOBSTER_MCP_BRIDGE_SECRET}',
+          requestTimeoutMs: 20_000,
         },
       };
     }

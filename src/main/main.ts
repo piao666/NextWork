@@ -254,6 +254,21 @@ import {
   OpenClawRuntimeAdapter,
   type PermissionResult,
 } from './libs/agentEngine';
+import {
+  buildCityFollowUpPrompt,
+  buildCityResolvedPrompt,
+  CITY_CLARIFY_REPLY,
+  CITY_MEMORY_SCAN_LIMIT,
+  cityTokenFromShortWeatherPrompt,
+  findCityToken,
+  isCityClarificationAnswer,
+  isCityClarifyGateEnabled,
+  isWeatherQueryWithoutCity,
+  lastResolvedCityBySession,
+  pendingCityClarifications,
+  resolveCityFromHistory,
+  resolveOpenClarificationOriginalAsk,
+} from './libs/agentEngine/clarifyGate';
 import type { DirectChannelStatus } from './libs/agentEngine/directCoworkChannel';
 import { DirectCoworkChannel } from './libs/agentEngine/directCoworkChannel';
 import {
@@ -266,11 +281,16 @@ import {
   resolveClassifyModel,
 } from './libs/agentEngine/directCoworkClassify';
 import {
+  type ClassificationRuleHit,
   isLongTaskShaped,
   isShortAnaphoraShaped,
   matchClassificationRules,
-  type ClassificationRuleHit,
 } from './libs/agentEngine/directCoworkClassifyRules';
+import {
+  runDirectTurn,
+  setDirectChunkBroadcast,
+} from './libs/agentEngine/directCoworkStream';
+import { recordGatewayConnectionEvent } from './libs/agentEngine/gatewayConnectionDiagnostics';
 import {
   appendRoutingLedgerEntry,
   classifyNullReason,
@@ -278,26 +298,6 @@ import {
   readLastClassificationBySession,
   type RoutingLedgerUpgrade,
 } from './libs/agentEngine/routingLedger';
-import {
-  runDirectTurn,
-  setDirectChunkBroadcast,
-} from './libs/agentEngine/directCoworkStream';
-import { recordGatewayConnectionEvent } from './libs/agentEngine/gatewayConnectionDiagnostics';
-import {
-  CITY_CLARIFY_REPLY,
-  CITY_MEMORY_SCAN_LIMIT,
-  buildCityFollowUpPrompt,
-  buildCityResolvedPrompt,
-  cityTokenFromShortWeatherPrompt,
-  findCityToken,
-  isCityClarificationAnswer,
-  isCityClarifyGateEnabled,
-  isWeatherQueryWithoutCity,
-  lastResolvedCityBySession,
-  pendingCityClarifications,
-  resolveCityFromHistory,
-  resolveOpenClarificationOriginalAsk,
-} from './libs/agentEngine/clarifyGate';
 import {
   appQuitConfirmationGate,
   AppQuitRequestVerdict,
@@ -318,7 +318,6 @@ import {
 import type { BrowserAnnotationAssetIdentity, SaveBrowserAnnotationAssetInput } from './libs/browserAnnotationAssetStore';
 import { BrowserAnnotationAssetStore } from './libs/browserAnnotationAssetStore';
 import {
-  clearBusinessApiCooldown,
   isBusinessApiOnCooldown,
   noteBusinessApiMeltdown,
 } from './libs/businessApiMeltdown';
@@ -441,6 +440,7 @@ import {
   MainWindowLoadErrorCode,
 } from './libs/mainWindowLoadRecovery';
 import { inferImageMimeTypeFromDataUrl, type PersistedGeneratedImageAsset, persistGeneratedImageAssets, type PersistGeneratedImageAssetsResult, persistGeneratedVideoAssets, type RemoteGeneratedMediaAsset } from './libs/mediaAssetPersistence';
+import { createNextWorkWebSearchHandler } from './libs/nextWorkWebSearch';
 import {
   migrateAgentModelRefs,
   parsePrimaryModelRef,
@@ -3012,6 +3012,7 @@ const getOpenClawConfigSync = (): OpenClawConfigSync => {
       },
       getAskUserCallbackUrl: () => getMcpRuntime().getAskUserCallbackUrl(),
       getMediaCallbackUrl: () => getMcpRuntime().getMediaCallbackUrl(),
+      getWebSearchCallbackUrl: () => getMcpRuntime().getWebSearchCallbackUrl(),
       getBrowserCallbackUrl: () => getMcpRuntime().getBrowserCallbackUrl(),
       getLobsterBrowserMcpCommand: () => {
         const mcpRuntime = getMcpRuntime();
@@ -6210,6 +6211,11 @@ if (!gotTheLock) {
 
   const fetchWithAuth = (url: string, options?: RequestInit): Promise<Response> =>
     authSessionManager.fetchWithAuth(url, options);
+
+  getMcpRuntime().setWebSearchHandler(createNextWorkWebSearchHandler({
+    fetchWithAuth,
+    getBaseUrl: getAppBackendBaseUrl,
+  }));
 
   type AvailableServerModel = ServerModelMetadataInput & {
     modelId: string;

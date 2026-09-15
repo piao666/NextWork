@@ -367,7 +367,12 @@ describe('OpenClawConfigSync runtime config output', () => {
   test.runIf(fs.existsSync(path.resolve('vendor/openclaw-runtime/current/openclaw.mjs')))(
     'passes validation from the pinned OpenClaw runtime',
     async () => {
-      const sync = await createSync();
+      mockRuntimeState.bundledThirdPartyExtensionsDir = path.resolve(
+        'vendor/openclaw-runtime/current/third-party-extensions',
+      );
+      const sync = await createSync({
+        getWebSearchCallbackUrl: () => 'http://127.0.0.1:3210/web-search',
+      });
       const result = sync.sync('pinned-runtime-schema-validation');
       expect(result.ok).toBe(true);
 
@@ -3024,6 +3029,48 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(config.tools.web.search).toEqual({ enabled: true });
     expect(config.plugins.allow).not.toContain('duckduckgo');
     expect(config.plugins.entries.duckduckgo).toEqual({ enabled: false });
+  });
+
+  test('prefers the managed NextWork provider when its local bridge is ready', async () => {
+    const callbackUrl = 'http://127.0.0.1:3210/web-search';
+    const sync = await createSync({
+      getWebSearchCallbackUrl: () => callbackUrl,
+    });
+
+    expect(sync.sync('managed-nextwork-search').ok).toBe(true);
+    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    expect(config.tools.web.search).toEqual({
+      enabled: true,
+      provider: BrowserWebSearchProvider.NextWork,
+    });
+    expect(config.plugins.allow).toContain('nextwork-web-search');
+    expect(config.plugins.entries['nextwork-web-search']).toEqual({
+      enabled: true,
+      config: {
+        callbackUrl,
+        secret: '${LOBSTER_MCP_BRIDGE_SECRET}',
+        requestTimeoutMs: 20_000,
+      },
+    });
+  });
+
+  test('does not select NextWork before its local bridge is ready', async () => {
+    const sync = await createSync({
+      getBrowserWebAccessConfig: () => ({
+        ...defaultBrowserWebAccessConfig,
+        webSearch: {
+          enabled: true,
+          provider: BrowserWebSearchProvider.NextWork,
+        },
+      }),
+      getWebSearchCallbackUrl: () => null,
+    });
+
+    expect(sync.sync('nextwork-search-bridge-not-ready').ok).toBe(true);
+    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    expect(config.tools.web.search).toEqual({ enabled: true });
+    expect(config.plugins.allow).not.toContain('nextwork-web-search');
+    expect(config.plugins.entries['nextwork-web-search']).toBeUndefined();
   });
 
   test('enables DuckDuckGo only when it is explicitly selected', async () => {

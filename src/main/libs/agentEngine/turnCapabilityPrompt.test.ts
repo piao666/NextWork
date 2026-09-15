@@ -49,6 +49,28 @@ describe('resolveTurnCapabilities', () => {
     ]);
   });
 
+  test('routes ambiguous and specific real-time weather questions to web search', () => {
+    expect(resolveTurnCapabilities({ prompt: '今天天气怎么样' })).toEqual([
+      TurnCapability.WebSearch,
+    ]);
+    expect(resolveTurnCapabilities({ prompt: '杭州明天气温多少' })).toEqual([
+      TurnCapability.WebSearch,
+    ]);
+    expect(resolveTurnCapabilities({ prompt: 'What is the weather today?' })).toEqual([
+      TurnCapability.WebSearch,
+    ]);
+  });
+
+  test('routes other current external facts without treating timeless questions as search', () => {
+    expect(resolveTurnCapabilities({ prompt: '当前美元人民币汇率是多少' })).toEqual([
+      TurnCapability.WebSearch,
+    ]);
+    expect(resolveTurnCapabilities({ prompt: '今天比赛比分怎么样' })).toEqual([
+      TurnCapability.WebSearch,
+    ]);
+    expect(resolveTurnCapabilities({ prompt: '解释一下什么是空气质量指数' })).toEqual([]);
+  });
+
   test('activates scheduled tasks and memory only for explicit intent', () => {
     expect(resolveTurnCapabilities({ prompt: '每周一提醒我交周报' })).toEqual([
       TurnCapability.ScheduledTask,
@@ -106,6 +128,14 @@ describe('buildTurnCapabilityPrompt', () => {
     expect(prompt).toContain('只有已经获得明确目标 URL 且只需读取静态内容时，才优先使用 `web_fetch`');
     expect(prompt).toContain('`web-search` Skill 仅作为最后兜底');
     expect(prompt).not.toContain('内置 `web_search` 当前已禁用');
+  });
+
+  test('executes real-time lookups directly and asks only for missing required context', () => {
+    const prompt = buildTurnCapabilityPrompt({ prompt: '今天天气怎么样' });
+    expect(prompt).toContain('不要先输出搜索计划、任务分解或能力说明');
+    expect(prompt).toContain('立即调用一次 `web_search`');
+    expect(prompt).toContain('天气缺少城市');
+    expect(prompt).toContain('只向用户询问这一项关键信息');
   });
 
   test('uses the model-facing automations tool name', () => {

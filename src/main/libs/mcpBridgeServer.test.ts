@@ -193,3 +193,80 @@ describe('McpBridgeServer dingtalk token callback', () => {
     }
   });
 });
+
+describe('McpBridgeServer web search bridge', () => {
+  testIfLoopback('authenticates and forwards web search requests', async () => {
+    const secret = 'web-search-test-secret';
+    const server = new McpBridgeServer(secret);
+
+    try {
+      await server.start();
+      server.onWebSearch(async request => ({
+        success: true,
+        provider: 'doubao',
+        query: request.query,
+        count: request.count,
+        results: [],
+      }));
+
+      const unauthorized = await fetch(server.webSearchCallbackUrl!, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ query: 'Hangzhou weather today' }),
+      });
+      expect(unauthorized.status).toBe(401);
+
+      const response = await fetch(server.webSearchCallbackUrl!, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-mcp-bridge-secret': secret,
+        },
+        body: JSON.stringify({
+          query: 'Hangzhou weather today',
+          count: 3,
+          freshness: 'day',
+        }),
+      });
+      expect(response.ok).toBe(true);
+      await expect(response.json()).resolves.toEqual({
+        success: true,
+        provider: 'doubao',
+        query: 'Hangzhou weather today',
+        count: 3,
+        results: [],
+      });
+    } finally {
+      await server.stop();
+    }
+  });
+
+  testIfLoopback('returns a stable error while the web search handler is unavailable', async () => {
+    const secret = 'web-search-test-secret';
+    const server = new McpBridgeServer(secret);
+
+    try {
+      await server.start();
+      const response = await fetch(server.webSearchCallbackUrl!, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-mcp-bridge-secret': secret,
+        },
+        body: JSON.stringify({ query: 'latest NextWork release' }),
+      });
+
+      expect(response.status).toBe(503);
+      await expect(response.json()).resolves.toEqual({
+        success: false,
+        error: {
+          code: 'DOUBAO_UNAVAILABLE',
+          message: 'Web search is not ready',
+          retryable: true,
+        },
+      });
+    } finally {
+      await server.stop();
+    }
+  });
+});

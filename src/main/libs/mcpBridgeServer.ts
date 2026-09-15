@@ -86,6 +86,18 @@ export type DingtalkTokenResponse = {
   corpId?: string;
 };
 
+export type WebSearchRequest = {
+  query: string;
+  count?: number;
+  language?: string;
+  country?: string;
+  freshness?: string;
+};
+
+export type WebSearchResponse = Record<string, unknown> & {
+  success: boolean;
+};
+
 export class McpBridgeServer {
   private server: http.Server | null = null;
   private _port: number | null = null;
@@ -96,6 +108,7 @@ export class McpBridgeServer {
   private onMediaGenerationCallback: ((request: MediaGenerationRequest) => Promise<MediaGenerationResponse>) | null = null;
   private onBrowserToolCallback: ((request: BrowserToolRequest) => Promise<BrowserToolResponse>) | null = null;
   private onDingtalkTokenCallback: (() => Promise<DingtalkTokenResponse>) | null = null;
+  private onWebSearchCallback: ((request: WebSearchRequest) => Promise<WebSearchResponse>) | null = null;
 
   constructor(secret: string) {
     this.secret = secret;
@@ -120,6 +133,10 @@ export class McpBridgeServer {
 
   get dingtalkTokenCallbackUrl(): string | null {
     return this._port ? `http://127.0.0.1:${this._port}/dingtalk/token` : null;
+  }
+
+  get webSearchCallbackUrl(): string | null {
+    return this._port ? `http://127.0.0.1:${this._port}/web-search` : null;
   }
 
   /**
@@ -148,6 +165,10 @@ export class McpBridgeServer {
 
   onBrowserTool(callback: (request: BrowserToolRequest) => Promise<BrowserToolResponse>): void {
     this.onBrowserToolCallback = callback;
+  }
+
+  onWebSearch(callback: (request: WebSearchRequest) => Promise<WebSearchResponse>): void {
+    this.onWebSearchCallback = callback;
   }
 
   /**
@@ -308,6 +329,11 @@ export class McpBridgeServer {
 
     if (req.url?.startsWith('/dingtalk/token')) {
       await this.handleDingtalkToken(req, res);
+      return;
+    }
+
+    if (req.url?.startsWith('/web-search')) {
+      await this.handleWebSearch(req, res);
       return;
     }
 
@@ -489,6 +515,45 @@ export class McpBridgeServer {
       log('WARN', `DingTalk token request failed: ${errMsg}`);
       res.writeHead(401, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'DingTalk token unavailable', detail: errMsg }));
+    }
+  }
+
+  private async handleWebSearch(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const startedAt = Date.now();
+    try {
+      const body = await this.readBody(req);
+      const input = JSON.parse(body) as Partial<WebSearchRequest>;
+      if (typeof input.query !== 'string' || !input.query.trim()) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          success: false,
+          error: { code: 'INVALID_QUERY', message: 'query is required', retryable: false },
+        }));
+        return;
+      }
+      if (!this.onWebSearchCallback) {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          success: false,
+          error: { code: 'DOUBAO_UNAVAILABLE', message: 'Web search is not ready', retryable: true },
+        }));
+        return;
+      }
+
+      const result = await this.onWebSearchCallback(input as WebSearchRequest);
+      log('INFO', `Web search completed in ${Date.now() - startedAt}ms, success=${result.success}`);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(result));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      log('ERROR', `Web search failed after ${Date.now() - startedAt}ms: ${message}`);
+      if (!res.writableEnded) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          success: false,
+          error: { code: 'INTERNAL_ERROR', message: 'Web search request failed', retryable: true },
+        }));
+      }
     }
   }
 

@@ -16,6 +16,8 @@ import {
   McpBridgeServer,
   type MediaGenerationRequest,
   type MediaGenerationResponse,
+  type WebSearchRequest,
+  type WebSearchResponse,
 } from '../libs/mcpBridgeServer';
 import { OpenClawConfigImpact } from '../libs/openclawConfigImpact';
 import type { ResolvedMcpServer } from '../libs/openclawConfigSync';
@@ -65,6 +67,9 @@ export class McpRuntime {
   private browserToolHandler:
     | ((request: BrowserToolRequest) => Promise<BrowserToolResponse>)
     | null = null;
+  private webSearchHandler:
+    | ((request: WebSearchRequest) => Promise<WebSearchResponse>)
+    | null = null;
 
   constructor(private readonly deps: McpRuntimeDeps) {
     this.bridgeSecret = deps.bridgeSecret ?? crypto.randomUUID();
@@ -113,6 +118,13 @@ export class McpRuntime {
     this.bridgeServer?.onBrowserTool(handler);
   }
 
+  setWebSearchHandler(
+    handler: (request: WebSearchRequest) => Promise<WebSearchResponse>,
+  ): void {
+    this.webSearchHandler = handler;
+    this.bridgeServer?.onWebSearch(handler);
+  }
+
   getAskUserCallbackUrl(): string | null {
     return this.bridgeServer?.askUserCallbackUrl ?? null;
   }
@@ -127,6 +139,10 @@ export class McpRuntime {
 
   getDingtalkTokenCallbackUrl(): string | null {
     return this.bridgeServer?.dingtalkTokenCallbackUrl ?? null;
+  }
+
+  getWebSearchCallbackUrl(): string | null {
+    return this.bridgeServer?.webSearchCallbackUrl ?? null;
   }
 
   getBridgeSecret(): string {
@@ -217,6 +233,10 @@ export class McpRuntime {
 
     if (this.browserToolHandler) {
       this.bridgeServer.onBrowserTool(this.browserToolHandler);
+    }
+
+    if (this.webSearchHandler) {
+      this.bridgeServer.onWebSearch(this.webSearchHandler);
     }
 
     // DingTalk mcp-gw bridge: the stdio gateway script POSTs /dingtalk/token

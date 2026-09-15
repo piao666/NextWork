@@ -175,6 +175,10 @@ const BrowserWebAccessSettings: React.FC<BrowserWebAccessSettingsProps> = ({
       label: i18nService.t('browserWebSearchProviderAuto'),
     },
     {
+      value: BrowserWebSearchProvider.NextWork,
+      label: i18nService.t('browserWebSearchProviderNextWork'),
+    },
+    {
       value: BrowserWebSearchProvider.DuckDuckGo,
       label: `DuckDuckGo (${i18nService.t('browserWebSearchProviderKeyFreeExperimental')})`,
     },
