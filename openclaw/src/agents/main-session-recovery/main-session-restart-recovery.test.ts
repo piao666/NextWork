@@ -207,6 +207,8 @@ beforeEach(async () => {
 
 afterEach(async () => {
   resetGatewayWorkAdmission();
+  closeOpenClawAgentDatabasesForTest();
+  closeOpenClawStateDatabaseForTest();
   await fs.rm(tmpDir, { recursive: true, force: true });
 });
 
@@ -2965,6 +2967,146 @@ describe("main-session-restart-recovery", () => {
     expect(callGateway).toHaveBeenCalledOnce();
     const store = readStore(path.join(sessionsDir, "sessions.json"));
     expect(store["agent:main:main"]?.abortedLastRun).toBe(false);
+  });
+
+  describe("LobsterAI startup recovery", () => {
+    const managedSessions = [
+      { agentId: "main", sessionKey: "agent:main:lobsterai:desktop" },
+      { agentId: "writer", sessionKey: "agent:writer:lobsterai:desktop" },
+      { agentId: "main", sessionKey: "lobsterai:legacy" },
+      { agentId: "main", sessionKey: "agent:main:lobsterai:desktop:fork" },
+    ];
+
+    it.each(
+      managedSessions.flatMap((session) => [
+        { ...session, age: "historical", ageMs: 100 * 24 * 60 * 60 * 1_000 },
+        { ...session, age: "recent", ageMs: 10_000 },
+      ]),
+    )(
+      "does not revive unmarked $age running session $sessionKey",
+      async ({ agentId, sessionKey, ageMs }) => {
+        const sessionsDir = await makeSessionsDir(agentId);
+        const storePath = path.join(sessionsDir, "sessions.json");
+        const cutoff = Date.now();
+        await writeStore(sessionsDir, {
+          [sessionKey]: runningSessionEntry("desktop-session", { updatedAt: cutoff - ageMs }),
+        });
+        await writeTranscript(sessionsDir, "desktop-session", [
+          makeUserMessage("continue the old task"),
+          makeToolResultMessage(),
+        ]);
+        const before = readStore(storePath);
+
+        await expect(
+          markStartupOrphanedMainSessionsForRecovery({ stateDir: tmpDir, updatedBeforeMs: cutoff }),
+        ).resolves.toEqual({ marked: 0, skipped: 0 });
+        await expectRecovery({ started: 0, settled: 0, failed: 0, skipped: 0 });
+
+        expect(callGateway).not.toHaveBeenCalled();
+        expect(readStore(storePath)).toEqual(before);
+      },
+    );
+
+    it.each(managedSessions)(
+      "preserves explicit recovery of $sessionKey across consecutive gateway restarts",
+      async ({ agentId, sessionKey }) => {
+        const sessionsDir = await makeSessionsDir(agentId);
+        const storePath = path.join(sessionsDir, "sessions.json");
+        // SQLite canonicalizes legacy desktop keys when persisting the session.
+        const storedSessionKey = sessionKey.startsWith("agent:")
+          ? sessionKey
+          : `agent:${agentId}:${sessionKey}`;
+        await writeStore(sessionsDir, {
+          [sessionKey]: runningSessionEntry("desktop-session", { updatedAt: 100 }),
+        });
+        await writeTranscript(sessionsDir, "desktop-session", [
+          makeUserMessage("finish the interrupted task"),
+          { role: "assistant", content: [{ type: "toolCall", id: "exec-1", name: "exec" }] },
+        ]);
+        let activeRun = activeRestartRun(storedSessionKey, "desktop-session");
+
+        for (let restart = 0; restart < 2; restart++) {
+          await expect(
+            markRestartAbortedMainSessions({ stateDir: tmpDir, activeRuns: [activeRun] }),
+          ).resolves.toEqual({ marked: 1, skipped: 0 });
+          const interrupted = readStore(storePath)[storedSessionKey];
+          expect(interrupted?.abortedLastRun).toBe(true);
+          expect(interrupted?.restartRecoveryRuns).toContainEqual({
+            runId: activeRun.runId,
+            lifecycleGeneration: activeRun.lifecycleGeneration,
+          });
+
+          rotateAgentEventLifecycleGeneration();
+          await expect(
+            markStartupOrphanedMainSessionsForRecovery({ stateDir: tmpDir }),
+          ).resolves.toEqual({ marked: 0, skipped: 0 });
+          expect(readStore(storePath)[storedSessionKey]).toEqual(interrupted);
+          await expectRecovery({ started: 1, settled: 0, failed: 0, skipped: 0 });
+
+          expect(callGateway).toHaveBeenCalledTimes(restart + 1);
+          const request = vi.mocked(callGateway).mock.calls[restart]?.[0];
+          expect(request).toMatchObject({
+            method: "agent",
+            params: { sessionKey: storedSessionKey, forceRestartSafeTools: true },
+          });
+          const resumed = readStore(storePath)[storedSessionKey];
+          expect(resumed).toMatchObject({ abortedLastRun: false, status: "running" });
+          expect(resumed?.lifecycleRunId).toEqual(expect.any(String));
+          expect(resumed?.lifecycleRunId).toBe(
+            expectRecord(request?.params, "recovery dispatch params").idempotencyKey,
+          );
+          expect(resumed?.restartRecoveryRuns).toContainEqual({
+            runId: resumed?.lifecycleRunId,
+            lifecycleGeneration: getAgentEventLifecycleGeneration(),
+          });
+          activeRun = activeRestartRun(storedSessionKey, "desktop-session", {
+            runId: resumed?.lifecycleRunId,
+          });
+        }
+      },
+    );
+
+    it("retires terminal-only managed recovery residue before skipping new orphan marks", async () => {
+      const sessionsDir = await makeSessionsDir();
+      const sessionKey = "agent:main:lobsterai:desktop";
+      await writeStore(sessionsDir, {
+        [sessionKey]: runningSessionEntry("desktop-session", {
+          abortedLastRun: false,
+          mainRestartRecovery: { cycleId: "settled-cycle", revision: 1, chargedAttempts: 0 },
+          restartRecoveryRuns: [{ runId: "settled-run", lifecycleGeneration: "prior-process" }],
+          restartRecoveryTerminalRunIds: ["settled-run"],
+        }),
+      });
+
+      await expect(
+        markStartupOrphanedMainSessionsForRecovery({ stateDir: tmpDir }),
+      ).resolves.toEqual({ marked: 0, skipped: 1 });
+      const entry = readStore(path.join(sessionsDir, "sessions.json"))[sessionKey];
+      expect(entry?.abortedLastRun).toBe(false);
+      expect(entry?.mainRestartRecovery).toBeUndefined();
+      expect(entry?.restartRecoveryRuns).toBeUndefined();
+      await expectRecovery({ started: 0, settled: 0, failed: 0, skipped: 0 });
+      expect(callGateway).not.toHaveBeenCalled();
+    });
+
+    it.each(["agent:main:telegram:direct:lobsterai:peer", "agent:main:lobsterai-other:desktop"])(
+      "keeps upstream orphan recovery for unrelated namespace %s",
+      async (sessionKey) => {
+        const sessionsDir = await makeSessionsDir();
+        await writeStore(sessionsDir, { [sessionKey]: runningSessionEntry("other-session") });
+        await writeTranscript(sessionsDir, "other-session", [
+          makeUserMessage(),
+          makeToolResultMessage(),
+        ]);
+
+        await expect(
+          markStartupOrphanedMainSessionsForRecovery({ stateDir: tmpDir }),
+        ).resolves.toEqual({ marked: 1, skipped: 0 });
+        await expectRecovery({ started: 1, settled: 0, failed: 0, skipped: 0 });
+        expect(callGateway).toHaveBeenCalledOnce();
+        expect(gatewayParams().sessionKey).toBe(sessionKey);
+      },
+    );
   });
 
   it("marks startup-orphaned running main sessions before recovery", async () => {

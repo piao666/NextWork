@@ -85,6 +85,7 @@ const mocks = vi.hoisted(() => ({
   loadInstalledPluginIndex: vi.fn(),
   loadInstalledPluginIndexInstallRecords: vi.fn(),
   loadPluginMetadataSnapshot: vi.fn(),
+  getOfficialExternalPluginCatalogEntry: vi.fn(),
   getOfficialExternalPluginCatalogManifest: vi.fn(
     (entry: { openclaw?: unknown }) => entry.openclaw,
   ),
@@ -291,6 +292,7 @@ vi.mock("../../../plugins/official-external-plugin-catalog.js", async (importOri
   ...(await importOriginal<
     typeof import("../../../plugins/official-external-plugin-catalog.js")
   >()),
+  getOfficialExternalPluginCatalogEntry: mocks.getOfficialExternalPluginCatalogEntry,
   getOfficialExternalPluginCatalogManifest: mocks.getOfficialExternalPluginCatalogManifest,
   listOfficialExternalChannelEnvVars: mocks.listOfficialExternalChannelEnvVars,
   listOfficialExternalPluginCatalogEntries: mocks.listOfficialExternalPluginCatalogEntries,
@@ -665,6 +667,7 @@ describe("repairMissingConfiguredPluginInstalls", () => {
     mocks.loadInstalledPluginIndexInstallRecords.mockResolvedValue({});
     mocks.listChannelPluginCatalogEntries.mockReturnValue([]);
     mocks.listOfficialExternalPluginCatalogEntries.mockReturnValue([]);
+    mocks.getOfficialExternalPluginCatalogEntry.mockReturnValue(undefined);
     mocks.resolveDefaultPluginExtensionsDir.mockReturnValue("/tmp/openclaw-plugins");
     mocks.resolveDefaultPluginNpmDir.mockReturnValue("/tmp/openclaw-npm");
     mocks.resolveProviderInstallCatalogEntries.mockReturnValue([]);
@@ -3300,12 +3303,12 @@ describe("repairMissingConfiguredPluginInstalls", () => {
       installs: false,
     },
     {
-      name: "still installs a channel catalog plugin when the configured owner is blocked by the allowlist",
+      name: "does not install a channel catalog plugin when the configured owner is blocked by the allowlist",
       plugins: {
         allow: ["some-other-plugin"],
         entries: { "openclaw-lark": { enabled: true } },
       },
-      installs: true,
+      installs: false,
     },
     {
       name: "still installs a channel catalog plugin when that plugin is explicitly configured",
@@ -4398,6 +4401,128 @@ describe("repairMissingConfiguredPluginInstalls", () => {
           `Installed missing configured plugin "${pluginId}" from ${expectedNpmInstallSpec(npmSpec)}.`,
       ),
     );
+  });
+
+  it.each([
+    { allow: ["browser"], install: false },
+    { allow: ["vydra"], install: true },
+    { allow: [" VYDRA "], install: true },
+    { allow: [], install: true },
+    { allow: undefined, install: true },
+  ])(
+    "honors plugins.allow=$allow for env-only provider installation",
+    async ({ allow, install }) => {
+      const env = { VYDRA_API_KEY: "synthetic-vydra-key" };
+      mocks.resolveOfficialExternalProviderPluginIdsForEnv.mockReturnValue(["vydra"]);
+      mocks.listOfficialExternalPluginCatalogEntries.mockReturnValue([
+        officialPluginEntry({ id: "vydra", npmSpec: "@openclaw/vydra-provider" }),
+      ]);
+      mocks.installPluginFromNpmSpec.mockResolvedValue(
+        successfulInstall({ pluginId: "vydra", npmSpec: "@openclaw/vydra-provider" }),
+      );
+      const cfg: OpenClawConfig = { plugins: { ...(allow ? { allow } : {}) } };
+      const original = structuredClone(cfg);
+
+      const result = await repairConfiguredPlugins(cfg, env);
+
+      expect(mocks.installPluginFromNpmSpec).toHaveBeenCalledTimes(install ? 1 : 0);
+      expect(mocks.installPluginFromClawHub).not.toHaveBeenCalled();
+      expect(result.warnings).toEqual([]);
+      expect(cfg).toEqual(original);
+      expect(env.VYDRA_API_KEY).toBe("synthetic-vydra-key");
+      if (!install) {
+        expect(result.records).toEqual({});
+        expect(result.changes).toEqual([]);
+      }
+    },
+  );
+
+  it("does not let an enabled plugin entry bypass a restrictive installation allowlist", async () => {
+    mocks.listOfficialExternalPluginCatalogEntries.mockReturnValue([
+      officialPluginEntry({ id: "vydra", npmSpec: "@openclaw/vydra-provider" }),
+    ]);
+
+    const result = await repairConfiguredPlugins({
+      plugins: { allow: ["browser"], entries: { vydra: { enabled: true } } },
+    });
+
+    expect(mocks.installPluginFromNpmSpec).not.toHaveBeenCalled();
+    expect(mocks.installPluginFromClawHub).not.toHaveBeenCalled();
+    expect(result.warnings).toEqual([]);
+    expect(result.records).toEqual({});
+  });
+
+  it.each([
+    { allowedId: "qqbot", candidateId: "openclaw-qqbot" },
+    { allowedId: "openclaw-qqbot", candidateId: "qqbot" },
+  ])(
+    "resolves catalog aliases for allowed $allowedId and candidate $candidateId",
+    async ({ allowedId, candidateId }) => {
+      const official = officialPluginEntry({
+        id: "openclaw-qqbot",
+        npmSpec: "@tencent-connect/openclaw-qqbot@2.0.1",
+      });
+      mocks.getOfficialExternalPluginCatalogEntry.mockImplementation((id: string) =>
+        ["qqbot", "openclaw-qqbot"].includes(id) ? official : undefined,
+      );
+      mocks.listChannelPluginCatalogEntries.mockReturnValue([
+        {
+          ...channelPluginEntry({ id: "qqbot", npmSpec: "@tencent-connect/openclaw-qqbot@2.0.1" }),
+          pluginId: candidateId,
+        },
+      ]);
+      mocks.installPluginFromNpmSpec.mockResolvedValue(
+        successfulInstall({
+          pluginId: candidateId,
+          npmSpec: "@tencent-connect/openclaw-qqbot@2.0.1",
+        }),
+      );
+
+      const result = await repairConfiguredPlugins({
+        plugins: { allow: [allowedId], entries: { [candidateId]: { enabled: true } } },
+      });
+
+      expect(mocks.installPluginFromNpmSpec).toHaveBeenCalledTimes(1);
+      expectRecordFields(mockCallArg(mocks.installPluginFromNpmSpec), {
+        expectedPluginId: candidateId,
+      });
+      expect(result.warnings).toEqual([]);
+    },
+  );
+
+  it("preserves a skipped existing npm record outside the installation allowlist", async () => {
+    const records = installedRecords("vydra", {
+      spec: "@openclaw/vydra-provider",
+      installPath: "/missing/vydra",
+    });
+    mocks.loadInstalledPluginIndexInstallRecords.mockResolvedValue(records);
+    mocks.resolveOfficialExternalProviderPluginIdsForEnv.mockReturnValue(["vydra"]);
+    mocks.listOfficialExternalPluginCatalogEntries.mockReturnValue([
+      officialPluginEntry({ id: "vydra", npmSpec: "@openclaw/vydra-provider" }),
+    ]);
+    mocks.updateNpmInstalledPlugins.mockResolvedValue({
+      changed: false,
+      config: { plugins: { installs: records } },
+      outcomes: [
+        { pluginId: "vydra", status: "skipped", message: 'Skipping "vydra" (not in allowlist).' },
+      ],
+    });
+
+    const result = await repairConfiguredPlugins(
+      { plugins: { allow: ["browser"] } },
+      { VYDRA_API_KEY: "synthetic-vydra-key" },
+    );
+
+    expect(mocks.updateNpmInstalledPlugins).toHaveBeenCalledWith(
+      expect.objectContaining({
+        pluginIds: ["vydra"],
+        skipDisabledPlugins: true,
+      }),
+    );
+    expect(mocks.installPluginFromNpmSpec).not.toHaveBeenCalled();
+    expect(mocks.installPluginFromClawHub).not.toHaveBeenCalled();
+    expect(result.records).toEqual(records);
+    expect(result.warnings).toEqual([]);
   });
 
   it("installs env-only provider plugins before model discovery", async () => {

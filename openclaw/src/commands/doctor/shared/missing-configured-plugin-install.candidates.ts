@@ -8,6 +8,7 @@ import {
   resolveRegistryUpdateChannel,
   type UpdateChannel,
 } from "../../../infra/update-channels.js";
+import { normalizePluginId, normalizePluginsConfig } from "../../../plugins/config-state.js";
 import {
   resolveDefaultPluginExtensionsDir,
   resolvePluginInstallDir,
@@ -18,6 +19,7 @@ import { readLegacyNpmPluginDeclaration } from "../../../plugins/legacy-npm-decl
 import { loadManifestMetadataSnapshot } from "../../../plugins/manifest-contract-eligibility.js";
 import type { PluginPackageInstall } from "../../../plugins/manifest.js";
 import {
+  getOfficialExternalPluginCatalogEntry,
   listOfficialExternalPluginCatalogEntries,
   resolveOfficialExternalPluginId,
   resolveOfficialExternalPluginInstall,
@@ -181,6 +183,15 @@ function setDownloadableInstallCandidate(params: {
   });
 }
 
+/** Match catalog aliases before applying the host's restrictive install policy. */
+function resolveInstallPolicyPluginId(pluginId: string): string {
+  const normalized = normalizePluginId(pluginId);
+  const official = getOfficialExternalPluginCatalogEntry(normalized);
+  return official
+    ? normalizePluginId(resolveOfficialExternalPluginId(official) ?? normalized)
+    : normalized;
+}
+
 export function collectDownloadableInstallCandidates(params: {
   cfg: OpenClawConfig;
   env?: NodeJS.ProcessEnv;
@@ -306,9 +317,18 @@ export function collectDownloadableInstallCandidates(params: {
     }
   }
 
-  return [...candidates.values()].toSorted((left, right) =>
-    left.pluginId.localeCompare(right.pluginId),
+  // Config/environment discovery is not permission to install a plugin outside
+  // an explicit allowlist. Keep the candidate's actual id for installation; only
+  // policy comparison resolves catalog aliases (for example qqbot/openclaw-qqbot).
+  const allow = new Set(
+    normalizePluginsConfig(params.cfg.plugins).allow.map(resolveInstallPolicyPluginId),
   );
+  return [...candidates.values()]
+    .filter(
+      (candidate) =>
+        allow.size === 0 || allow.has(resolveInstallPolicyPluginId(candidate.pluginId)),
+    )
+    .toSorted((left, right) => left.pluginId.localeCompare(right.pluginId));
 }
 
 function addLegacyNpmDeclarationInstallCandidate(params: {

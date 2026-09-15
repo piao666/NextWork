@@ -1,5 +1,4 @@
 /** Doctor repairs for stale plugin registry entries, managed npm shadows, and peer links. */
-import fs from "node:fs";
 import path from "node:path";
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import { note } from "../../packages/terminal-core/src/note.js";
@@ -38,6 +37,7 @@ import {
   listPluginOpenClawHostLinkIssues,
   maybeRepairPluginOpenClawHostLinks,
 } from "./doctor-plugin-host-links.js";
+import { removeManagedNpmPackages } from "./doctor-plugin-npm-cleanup.js";
 import type { DoctorPrompter } from "./doctor-prompter.js";
 import {
   InvalidPluginInstallRecordStateError,
@@ -251,15 +251,6 @@ function removeManagedNpmDependency(params: {
         };
   writeJsonTarget(npmPackageJsonPath, nextPackageJson);
   removeManagedNpmPackageLockDependency(params);
-  fs.rmSync(params.packageDir, { recursive: true, force: true });
-  const scopeDir = path.dirname(params.packageDir);
-  if (path.basename(path.dirname(scopeDir)) === "node_modules") {
-    try {
-      fs.rmdirSync(scopeDir);
-    } catch {
-      // Other packages can still live under the scope directory.
-    }
-  }
 }
 
 function removeManagedNpmPackageLockDependency(params: {
@@ -335,9 +326,7 @@ export function maybeRepairStaleManagedNpmBundledPlugins(
   for (const pluginId of removedPluginIds) {
     installRecords = removePluginInstallRecordFromRecords(installRecords, pluginId);
   }
-  for (const plugin of stale) {
-    removeManagedNpmDependency(plugin);
-  }
+  removeManagedNpmPackages(stale, removeManagedNpmDependency);
   note(
     [
       "Removed stale managed npm plugin package(s) shadowing bundled plugins:",

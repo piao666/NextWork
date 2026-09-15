@@ -18,6 +18,10 @@ import { recomputeJobNextRunAtMs } from "./jobs-scheduling.js";
 import { locked } from "./locked.js";
 import { runWithCronAdmission } from "./run-admission-capacity.js";
 import {
+  finishCronRunPreparationFailure,
+  type CronPreparationFailureHandler,
+} from "./run-admission-failure.js";
+import {
   activateServiceCronRunReceiptInDatabase,
   claimServiceCronRunReceiptInDatabase,
   cronRunReceiptPersistHooks,
@@ -227,18 +231,35 @@ export async function persistQueuedCronRunReservations(params: {
   candidates: readonly CronJob[];
   immediateJobIds?: ReadonlySet<string>;
   reservedAtMs: number;
+  scheduleOwnershipAtMs?: number;
+  onPreparationFailure?: CronPreparationFailureHandler;
 }): Promise<Array<{ job: CronJob; runReceipt: CronRunReceiptHandle }>> {
   const pendingJobs = new Map(params.candidates.map((job) => [job.id, structuredClone(job)]));
-  const preparedClaims = new Map(
-    [...pendingJobs].map(([jobId, job]) => [
-      jobId,
-      prepareServiceCronRunReceiptClaim({
+  const lifecycleGeneration = params.state.lifecycleGeneration;
+  const preparedClaims = new Map<string, ReturnType<typeof prepareServiceCronRunReceiptClaim>>();
+  for (const [jobId, job] of pendingJobs) {
+    try {
+      preparedClaims.set(
+        jobId,
+        prepareServiceCronRunReceiptClaim({
+          state: params.state,
+          job,
+          startedAtMs: params.reservedAtMs,
+        }),
+      );
+    } catch (error) {
+      pendingJobs.delete(jobId);
+      finishCronRunPreparationFailure({
         state: params.state,
         job,
-        startedAtMs: params.reservedAtMs,
-      }),
-    ]),
-  );
+        error,
+        lifecycleGeneration,
+        scheduleMode: params.immediateJobIds?.has(jobId) ? "preserve" : "advance",
+        scheduleOwnershipAtMs: params.scheduleOwnershipAtMs ?? params.reservedAtMs,
+        onFailure: params.onPreparationFailure,
+      });
+    }
+  }
   while (pendingJobs.size > 0) {
     const replacedReceipts: CronRunReceiptHandle[] = [];
     try {

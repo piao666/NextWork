@@ -9,6 +9,7 @@ import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import type { RestartRecoveryCandidate } from "../../gateway/chat-abort.js";
 import { getAgentEventLifecycleGeneration } from "../../infra/agent-events.js";
 import { listAgentRunsForSession } from "../../infra/agent-run-registry.js";
+import { parseAgentSessionKey } from "../../sessions/session-key-utils.js";
 import {
   collectActiveSessionWorkAdmissions,
   isSessionWorkAdmissionTargetActive,
@@ -31,6 +32,8 @@ import {
   normalizeStringSet,
   resolveRestartRecoveryStorePaths,
 } from "./main-session-restart-recovery-shared.js";
+
+const LOBSTERAI_SESSION_PREFIX = "lobsterai:";
 
 async function markRecoveryStore(params: {
   storePath: string;
@@ -249,9 +252,20 @@ export async function markStartupOrphanedMainSessionsForRecovery(params: {
         ) {
           return undefined;
         }
-        return isMainRestartRecoveryAggregateTerminalOnly(entry)
-          ? { action: "retire_terminal" }
-          : { action: "mark" };
+        if (isMainRestartRecoveryAggregateTerminalOnly(entry)) {
+          return { action: "retire_terminal" };
+        }
+        // LobsterAI desktop rows may retain historical running state. Only an explicit
+        // restart interruption marker may authorize their recovery; the shutdown marker
+        // and recovery of already-marked rows remain unchanged.
+        const sessionNamespace = parseAgentSessionKey(sessionKey)?.rest ?? sessionKey.trim();
+        if (
+          sessionNamespace.startsWith(LOBSTERAI_SESSION_PREFIX) &&
+          sessionNamespace.slice(LOBSTERAI_SESSION_PREFIX.length).trim()
+        ) {
+          return undefined;
+        }
+        return { action: "mark" };
       },
     });
     result.marked += storeResult.marked;
