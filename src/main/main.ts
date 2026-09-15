@@ -1854,6 +1854,25 @@ const openClawGatewayLastGoodConfigHasServerModels = (modelIds: string[]): boole
   }
 };
 
+const waitForGatewayLastGoodServerModels = async (
+  modelIds: string[],
+  timeoutMs = 25_000,
+): Promise<boolean> => {
+  if (openClawGatewayLastGoodConfigHasServerModels(modelIds)) return true;
+  // F4 同款竞态的 run-gate 补齐：网关冷启动 ~13s 内 last-good 尚未落盘，
+  // 立即判 false 会把"引擎还在启动"误报成"套餐模型信息暂不可用"。
+  // 引擎在 starting/running 时轮询等它写完；引擎已停/出错时不再空等。
+  const manager = getOpenClawEngineManager();
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await sleep(GATEWAY_LAST_GOOD_VERIFY_INTERVAL_MS);
+    if (openClawGatewayLastGoodConfigHasServerModels(modelIds)) return true;
+    const phase = manager.getStatus().phase;
+    if (phase !== 'running' && phase !== 'starting' && phase !== 'ready') return false;
+  }
+  return false;
+};
+
 const normalizeOpenClawModelRef = (modelRef: string): string => {
   const normalized = modelRef.trim();
   if (!normalized) return normalized;
@@ -6460,7 +6479,17 @@ if (!gotTheLock) {
       gate = evaluateServerModelRunGate(resolution.modelId);
     }
     if (gate.allowed === true) {
-      if (!openClawGatewayLastGoodConfigHasServerModels([resolution.modelId])) {
+      let lastGoodOk = openClawGatewayLastGoodConfigHasServerModels([resolution.modelId]);
+      if (!lastGoodOk) {
+        // 冷启动窗口（spawn→last-good ~13s）内先等待而非立刻报错；等不到才走 recovery。
+        lastGoodOk = await waitForGatewayLastGoodServerModels([resolution.modelId]);
+        if (lastGoodOk) {
+          console.info(
+            `[Cowork] server model "${resolution.modelId}" last-good arrived after cold-start wait.`,
+          );
+        }
+      }
+      if (!lastGoodOk) {
         console.warn(
           `[Cowork] gateway has not loaded server model "${resolution.modelId}"; forcing config apply before run.`,
         );
