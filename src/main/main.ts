@@ -551,11 +551,6 @@ import {
   type MediaAccountScope,
 } from './mediaAccountIsolation';
 import {
-  createAccountScopedFetch,
-  isMediaAccountScopeSnapshotCurrent,
-  type MediaAccountScope,
-} from './mediaAccountIsolation';
-import {
   buildMediaGenerationRequestHeaders,
   getMediaGenerationToolKind,
   isImageMediaGenerationTool,

@@ -176,7 +176,6 @@ import {
   formatCoworkMiniContinuityCapsuleBridge,
 } from './coworkContinuityCapsule';
 import { buildCoworkTopKEvidenceBridgeResult } from './coworkTopKEvidence';
-import { coworkTrace, finishCoworkTurn, markCoworkTurnStart } from './coworkTrace';
 import { buildCoworkWorkspaceRehydrationBridge } from './coworkWorkspaceRehydration';
 import {
   extractCronDeliveredTarget,
@@ -5762,6 +5761,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     );
     this.startChannelPolling();
 
+    const runId = randomUUID();
     const turnToken = this.nextTurnToken(sessionId);
 
     const agent = this.store.getAgent(agentId);

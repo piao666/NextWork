@@ -4,6 +4,8 @@ import fs from 'fs';
 import path from 'path';
 
 import { AgentId, DefaultAgentProfile } from '../../shared/agent';
+import { COWORK_TEMP_DIR_NAME } from '../../shared/cowork/constants';
+import { buildScheduledTaskEnginePrompt } from '../../scheduledTask/enginePrompt';
 import { NEXTWORK_IDENTITY_POLICY_PROMPT } from '../../shared/branding/identityPrompt';
 import {
   BrowserCredentialLoginTool,
@@ -388,18 +390,6 @@ const providerApiKeyEnvVar = (providerName: string): string => {
 
 const BUNDLED_BROWSER_PLUGIN_ID = 'browser';
 
-const MANAGED_BROWSER_POLICY_PROMPT = [
-  '## Browser Policy',
-  '',
-  'LobsterAI does not support sandbox browser execution in this version.',
-  '- For every `browser` tool call, set `target="host"` explicitly.',
-  '- Do not use `target="sandbox"` or `target="node"` unless a future LobsterAI version explicitly enables it.',
-  '- If a browser call fails because the sandbox browser is unavailable, retry the same action with `target="host"`.',
-  '- The `lobster-in-app` profile is LobsterAI\'s own browser bridge. If it is unavailable, report an internal LobsterAI browser startup failure; never tell the user to enable Chrome remote debugging or launch Chrome with debugging flags.',
-  `- When a page requires a password and \`${BrowserCredentialMcpServer.ModelToolName}\` is available, call it before asking the user to sign in manually. The tool can use an encrypted saved login without revealing its password to you.`,
-  '- If no saved login is available, ask the user to sign in directly in the visible LobsterAI browser. Never ask the user to send a password in chat, and never search files, memory, or logs for passwords.',
-].join('\n');
-
 const MANAGED_EXEC_SAFETY_PROMPT = [
   '## Command Execution & User Interaction Policy',
   '',
@@ -622,18 +612,6 @@ const MANAGED_MEMORY_POLICY_PROMPT = [
   '  bullets inside the same block, never as separate top-level bullets.',
   '- Group related memories under `## <topic>` headings.',
   '- Do not split a single fact across multiple top-level bullets.',
-].join('\n');
-
-const MANAGED_HEARTBEAT_POLICY_PROMPT = [
-  '## Heartbeat Policy',
-  '',
-  'This policy supersedes any earlier heartbeat guidance in this file (including "Be Proactive!" style advice).',
-  '',
-  '- Anything in `HEARTBEAT.md` triggers periodic model calls that cost the user money. Keep the file empty or comments-only unless the user explicitly asked for ongoing monitoring.',
-  '- Add a watch item only when the user explicitly asks you to keep watching something. Never invent routine checks (inbox/calendar/weather rotations) on your own.',
-  '- Remove each item as soon as it is done or cancelled.',
-  '- Prefer cron/scheduled tasks for anything with an exact time or schedule.',
-  '- On a heartbeat poll with nothing that needs attention, reply `HEARTBEAT_OK`; do not go looking for work.',
 ].join('\n');
 
 const FALLBACK_OPENCLAW_AGENTS_TEMPLATE = [
@@ -4012,9 +3990,6 @@ export class OpenClawConfigSync {
 
       // Skills are now loaded by OpenClaw natively via skills.load.extraDirs
       // in openclaw.json, so we no longer embed the skills routing prompt here.
-
-      sections.push(MANAGED_WEB_SEARCH_POLICY_PROMPT);
-      sections.push(MANAGED_BROWSER_POLICY_PROMPT);
       sections.push(MANAGED_EXEC_SAFETY_PROMPT);
       sections.push(MANAGED_MULTISTEP_PLAN_DISCIPLINE_PROMPT);
       sections.push(MANAGED_ASK_BEFORE_ASSUME_PROMPT);
@@ -4024,7 +3999,6 @@ export class OpenClawConfigSync {
       sections.push(MANAGED_DINGTALK_MESSAGING_PROMPT);
       sections.push(MANAGED_MATH_FORMAT_PROMPT);
       sections.push(MANAGED_MEMORY_POLICY_PROMPT);
-      sections.push(MANAGED_HEARTBEAT_POLICY_PROMPT);
       sections.push(buildManagedSkillCreationPrompt(resolveSkillCreationPath()));
 
       // Keep scheduled-task policy after skills so native channel sessions
