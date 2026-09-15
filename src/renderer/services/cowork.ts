@@ -1959,7 +1959,17 @@ class CoworkService {
         return session;
       }
 
-      console.error('Failed to load session:', result.error);
+      // result.success 但 session 为空 = 库里没有这一行（内存 temp 会话/已删除/
+      // 跨 home 的陈旧 id），与 IPC 失败不同——此时 result.error 是 undefined，
+      // 原文案 'Failed to load session: undefined' 毫无信息量。
+      if (result.success && !result.session) {
+        this.logDiagnostic(
+          'warn',
+          `session ${sessionId} was not found in the store; keeping the current view.`,
+        );
+      } else {
+        console.error('Failed to load session:', result.error);
+      }
       return null;
     } finally {
       this.finishSessionNavigation(sessionId);

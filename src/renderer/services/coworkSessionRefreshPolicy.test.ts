@@ -21,6 +21,13 @@ describe('coworkSessionRefreshPolicy', () => {
     expect(shouldReloadCurrentSessionForChange(null, { sessionIds: ['session-1'] })).toBe(false);
   });
 
+  test('never reloads an in-memory temp session (not backed by the store)', () => {
+    const tempId = 'temp-1789469352596';
+    expect(shouldReloadCurrentSessionForChange(tempId)).toBe(false);
+    expect(shouldReloadCurrentSessionForChange(tempId, { sessionIds: [] })).toBe(false);
+    expect(shouldReloadCurrentSessionForChange(tempId, { sessionIds: [tempId] })).toBe(false);
+  });
+
   test('preserves a history window that starts before the refreshed default page', () => {
     expect(getPreservedMessageWindow(0, 9, 39)).toEqual({
       offset: 0,
