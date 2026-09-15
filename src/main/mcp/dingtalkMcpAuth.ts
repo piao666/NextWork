@@ -115,23 +115,6 @@ function cancelledError(message: string): Error {
   return Object.assign(new Error(message), { code: DINGTALK_AUTH_CANCELLED });
 }
 
-/**
- * Heuristic: does this error from the token/refresh endpoints mean the stored
- * token is DEFINITIVELY dead (revoked / expired / unauthorized), as opposed to
- * a transient network hiccup? Callers use this to decide whether to drop the
- * stored token and force an immediate config resync (so the dingtalk-mcp-gateway
- * server disappears from the engine config) versus just surfacing the error.
- * Matches the error-text variants mcp.dingtalk.com and mcp-gw actually return
- * (OAuth error codes in English, user-facing messages in Chinese).
- */
-export function isDefinitiveTokenFailure(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error);
-  return (
-    /invalid_grant|invalid token|invalid_token|invalid_request|unauthorized|access_denied|revok|refresh.*expir|authoriz.*expir|已失效|已过期|已撤销|未授权/i.test(message)
-    || /HTTP 401/.test(message)
-  );
-}
-
 export interface DingtalkAccountInfo {
   corpId: string;
   corpName?: string;
