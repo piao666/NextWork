@@ -263,7 +263,6 @@ class McpService {
     userName?: string;
     expiresAt?: string;
     refreshExpiresAt?: string;
-    source?: 'app' | 'cli' | 'none';
     expired?: boolean;
     error?: string;
   }> {

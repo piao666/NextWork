@@ -3,7 +3,6 @@ import { useDispatch } from 'react-redux';
 
 import { AsrApiCode } from '../../../../shared/asr/constants';
 import {
-  applyVoiceInputQuotaConsumption,
   AsrClientError,
   getAsrErrorMessage,
   startRealtimeVoiceInput,
@@ -110,23 +109,6 @@ export const useCoworkVoiceInput = ({
     return true;
   }, [dispatch, onQuotaExhausted]);
 
-  const updateQuotaAfterRecording = useCallback((recording: RealtimeVoiceInputSession | VoiceInputSession) => {
-    if (!('quota' in recording)) return false;
-    const consumedSeconds = recording.getConsumedSeconds();
-    if (consumedSeconds <= 0) return false;
-    const quota = applyVoiceInputQuotaConsumption(recording.quota, consumedSeconds);
-    dispatch(updateAsrQuotaFromSession({
-      dayKey: getLocalAsrQuotaDayKey(),
-      data: quota,
-    }));
-    const quotaExhausted = recording.quota.remainingSecondsToday > 0
-      && quota.remainingSecondsToday <= 0;
-    if (quotaExhausted) {
-      onQuotaExhausted?.();
-    }
-    return quotaExhausted;
-  }, [dispatch, onQuotaExhausted]);
-
   const replaceRealtimeRecognizedVoiceText = useCallback((targetDraftKey: string, recognizedText: string): string | null => {
     const text = recognizedText.trim();
     if (!text) return null;
@@ -187,7 +169,6 @@ export const useCoworkVoiceInput = ({
       const text = await activeRecording.stop();
       if (generation !== voiceInputGenerationRef.current) return null;
       const nextValue = replaceRealtimeRecognizedVoiceText(targetDraftKey, text);
-      updateQuotaAfterRecording(activeRecording);
       logVoiceInputDiagnostic('debug', `voice input was finalized for draft ${targetDraftKey} in ${voiceInputModeRef.current} mode.`);
       realtimeVoiceBaseValueRef.current = null;
       return nextValue ?? valueRef.current;
@@ -195,8 +176,7 @@ export const useCoworkVoiceInput = ({
       if (generation !== voiceInputGenerationRef.current) return null;
       console.warn('[VoiceInput] voice input recognition failed:', error);
       window.electron?.log?.fromRenderer?.('warn', 'VoiceInput', `voice input recognition failed for draft ${targetDraftKey}.`);
-const quotaExhausted = markQuotaExhaustedIfNeeded(error)
-        || updateQuotaAfterRecording(activeRecording);
+const quotaExhausted = markQuotaExhaustedIfNeeded(error);
       if (!quotaExhausted && !realtimeErrorHandledRef.current) {
         showToast(getAsrErrorMessage(error));
       }
@@ -213,7 +193,6 @@ const quotaExhausted = markQuotaExhaustedIfNeeded(error)
     clearVoiceAutoStopTimer,
     markQuotaExhaustedIfNeeded,
     replaceRealtimeRecognizedVoiceText,
-    updateQuotaAfterRecording,
   ]);
 
   const handleVoiceInput = useCallback(async () => {

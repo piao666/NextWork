@@ -1,10 +1,12 @@
-import type { AsrRealtimeSessionData } from '../../../shared/asr/constants';
 import { VOICE_INPUT_TARGET_SAMPLE_RATE } from './constants';
 
-export type VoiceInputQuotaSnapshot = Pick<
-  AsrRealtimeSessionData,
-  'usedSecondsToday' | 'remainingSecondsToday' | 'limitSecondsToday'
->;
+// e441cca9 删了旧网易式 realtimeAsrClient 及其 AsrRealtimeSessionData 类型
+// （火山链路不用）；快照字段独立声明，语义与原 Pick 等价。
+export interface VoiceInputQuotaSnapshot {
+  usedSecondsToday: number;
+  remainingSecondsToday: number;
+  limitSecondsToday: number;
+}
 
 const normalizeSeconds = (seconds: number): number => (
   Number.isFinite(seconds) ? Math.max(0, Math.ceil(seconds)) : 0
