@@ -5,6 +5,7 @@ import { useDispatch, useSelector } from 'react-redux';
 
 import { buildGoalSettingMessageMetadata } from '../../../common/goalCommandDisplay';
 import { buildSessionTitleFromInput } from '../../../common/sessionTitle';
+import { DIRECT_REPLAY_PROMPT_MARKER } from '../../../shared/cowork/constants';
 import { buildCoworkImageAttachmentPreviews } from '../../../shared/cowork/imageAttachments';
 import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
 import { SkinAssetSlot } from '../../../shared/skin/constants';
@@ -61,9 +62,9 @@ import {
 } from '../startupCreditCampaignBridge';
 import { useAgentSelectedModel } from './agentModelSelection';
 import { CoworkUiEvent } from './constants';
-import { DIRECT_REPLAY_PROMPT_MARKER } from '../../../shared/cowork/constants';
 import CoworkPromptInput, { type CoworkPromptInputRef } from './CoworkPromptInput';
 import CoworkSessionDetail from './CoworkSessionDetail';
+import { createDirectTypewriter } from './directTypewriter';
 import { reportPromptTemplateAction } from './promptAnalytics';
 import { buildCoworkSystemPrompt } from './skillSystemPrompt';
 
@@ -71,6 +72,12 @@ const BRAND_SKILLS_CONFIG = [
   { id: 'frontend-design', legacyIds: [] as string[] },
   { id: '88char-search', legacyIds: ['enterprise-research-88'] },
 ];
+
+/**
+ * 直连 → 引擎交接的最长等待。引擎冷启动实测 20-25s，留一倍余量；超时后
+ * 把等待指示器关掉并提示引擎未就绪，避免用户对着一个永远转的圆点干等。
+ */
+const DIRECT_HANDOFF_TIMEOUT_MS = 60_000;
 
 const logCoworkViewModel = (message: string): void => {
   console.debug(`[CoworkView] ${message}`);
@@ -405,6 +412,12 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     runtimeSkillCount: number;
     kitCount: number;
   }): boolean => {
+    // 首次直连总开关（0915 领导评审）：引擎启动窗口期不再走模型直连。
+    // 这条通道没有工具/技能/工作目录能力，任务程度判定又用的是业务模型而不是
+    // 意图分类器，效果与引擎路径不一致 —— 领导要求第一次加载跟新建对话一样：
+    // 排进引擎的队，慢就慢。走这条路径时消息会挂在 ensureOpenClawRunningForCowork
+    // 上等引擎启动完成，期间界面显示"环境准备中"。默认关闭，对照实验见 preload。
+    if (window.electron?.cowork?.directTier1Enabled !== true) return false;
     const hasRichPayload = Boolean(
       (p.imageAttachments && p.imageAttachments.length > 0)
       || (p.mediaReferences && p.mediaReferences.length > 0)
@@ -457,6 +470,17 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     let sawContent = false;
     let firstChunkMs: number | null = null;
     let finalized = false;
+    // 直连的 SSE 到达粒度很粗（首轮常常整段一起到），直接 dispatch 会让用户看到
+    // "一下子就蹦出来一整个"。这里只平滑 content 的显示节奏，思考块（reasoning）
+    // 仍即时渲染 —— 长思考被拖成打字机会很难受。
+    const typewriter = createDirectTypewriter((visible) => {
+      dispatch(updateMessageContent({
+        sessionId,
+        messageId: msgId,
+        content: visible,
+        metadata: { isThinking: false, isStreaming: true, isDirect: true },
+      }));
+    });
 
     const noteFirstToken = () => {
       if (firstChunkMs !== null) return;
@@ -473,6 +497,9 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       if (finalized) return;
       finalized = true;
       cleanup();
+      // 收敛打字机：把队列里剩下的字一次性放完，否则流结束后会停在一段半截文本上。
+      typewriter.flush();
+      typewriter.stop();
       dispatch(setStreaming(false));
       if (directActiveRef.current?.sessionId === sessionId) {
         directActiveRef.current.processed = true;
@@ -500,6 +527,11 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       if (pending && pending.tempSessionId === sessionId) {
         pending.text.push({ role: 'assistant' as const, content: acc });
       }
+      // 已落库的直连会话（非 temp- 前缀）要把这一轮回复也写进去，否则用户重启
+      // 后点开会话是空的。temp- 会话没有库记录，跳过。
+      if (!sessionId.startsWith('temp-') && acc.trim()) {
+        void coworkService.appendDirectReply(sessionId, acc);
+      }
     };
 
     const unsubChunk = window.electron.cowork.direct.onStreamChunk(({ sessionId: sid, delta, reasoning, done, error }) => {
@@ -522,12 +554,8 @@ const CoworkView: React.FC<CoworkViewProps> = ({
           noteFirstToken();
         }
         acc += delta;
-        dispatch(updateMessageContent({
-          sessionId,
-          messageId: msgId,
-          content: acc,
-          metadata: { isThinking: false, isStreaming: true, isDirect: true },
-        }));
+        // 交给打字机放出：到达粒度由上游决定，显示节奏由这里兜住。
+        typewriter.push(acc);
       }
       if (done) finalize(error);
     });
@@ -627,17 +655,42 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     // wait without doing anything.
     if (result.engineHandoff) {
       const handoffPrompt = result.handoffPrompt || '（继续）查询天气';
+      // 交接窗口必须由 UI 承担等待感：finalize 先把 setStreaming(false) 打下去，
+      // 而引擎可能还要好几秒才 listening（2026-09-14 实测空窗 10s，pollHandoff
+      // 每 1s 才探一次）。此前这段等待没有任何指示器，用户看到的是"半天没反应
+      // 然后突然出结果"（2026-09-15 反馈）。这里在 finalize 之后立刻把等待态
+      // 重新点亮 —— 只亮指示器，不加任何填充文案（2026-09-14 夜删掉的 ack
+      // 气泡就是反面教材：占位却不做事）。
+      const handoffWaitStartedAtMs = Date.now();
       const pollHandoff = () => {
         const phase = coworkService.getOpenClawEngineStatusSnapshot()?.phase ?? 'unknown';
         if (phase === 'running' || phase === 'ready') {
+          // 引擎接手：handleContinueSession 内部会把 streaming 态接管过去。
           void handleContinueSession(handoffPrompt, undefined, undefined, undefined, undefined, undefined, CoworkCollaborationMode.Default);
           return;
         }
-        if (phase === 'error') return;
+        if (phase === 'error') {
+          // 引擎起不来就到此为止 —— 以前这里是静默 return，指示器永远转下去。
+          console.error('[CoworkDirect] handoff aborted: engine entered error phase', sessionId);
+          dispatch(setStreaming(false));
+          window.dispatchEvent(new CustomEvent('app:showToast', { detail: i18nService.t('coworkErrorEngineNotReady') }));
+          return;
+        }
+        if (Date.now() - handoffWaitStartedAtMs > DIRECT_HANDOFF_TIMEOUT_MS) {
+          console.error(
+            `[CoworkDirect] handoff timed out after ${Date.now() - handoffWaitStartedAtMs}ms (phase=${phase})`,
+            sessionId,
+          );
+          dispatch(setStreaming(false));
+          window.dispatchEvent(new CustomEvent('app:showToast', { detail: i18nService.t('coworkErrorEngineNotReady') }));
+          return;
+        }
         window.setTimeout(pollHandoff, 1000);
       };
       window.setTimeout(pollHandoff, 500);
       if (!finalized) finalize(undefined);
+      // finalize 之后调用，顺序不能反：finalize 里会 dispatch(setStreaming(false))。
+      dispatch(setStreaming(true));
       return true;
     }
     if (result.classification) {
@@ -723,14 +776,11 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         console.error('Failed to check cowork API config:', error);
       }
 
-      // Create a temporary session with user message to show immediately
-      const tempSessionId = `temp-${Date.now()}`;
       const fallbackTitle = buildSessionTitleFromInput(
         prompt,
         i18nService.t('coworkDefaultSessionTitle')
       );
       const now = Date.now();
-      const optimisticGoal = applyOptimisticGoalCommand(prompt, null, tempSessionId, now);
 
       // Capture active skill IDs and kit IDs before clearing them
       const sessionSkillIds = [...activeSkillIds];
@@ -756,6 +806,43 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         logCoworkViewModel('suppressed selected capabilities for a plan-mode start turn');
       }
       const imageAttachmentPreviews = buildCoworkImageAttachmentPreviews(imageAttachments);
+
+      // Persistent product and Agent instructions are loaded from the OpenClaw
+      // workspace. Only this turn's selected capability context crosses IPC.
+      const combinedSystemPrompt = buildCoworkSystemPrompt(skillPrompt);
+      const sessionModelOverride = currentAgentSelectedModel ? toOpenClawModelRef(currentAgentSelectedModel) : '';
+
+      // 直连资格判定必须赶在建会话之前：引擎启动窗口期的这一轮走 token proxy，
+      // 但会话本身要先落库 —— 旧实现只在 renderer 内存里建 `temp-` 会话，左侧
+      // 列表要等 promote 才看得到，重启则直接丢失（2026-09-15 用户实测）。
+      // 落库失败就退回内存 temp 会话，不让它挡住对话本身。
+      const directEligible = directEligibleForSend({
+        imageAttachments,
+        mediaReferences,
+        selectedTextSnippets,
+        browserAnnotations,
+        directSkillCount: displayDirectSkillIds.length,
+        runtimeSkillCount: effectiveRuntimeSkillIds.length,
+        kitCount: displayKitIds.length,
+      });
+      const directPersistedSession = directEligible
+        ? await coworkService.createDirectSession({
+            prompt,
+            title: fallbackTitle,
+            cwd: effectiveHomeWorkingDirectory || undefined,
+            systemPrompt: combinedSystemPrompt,
+            agentId: startAgentId,
+            modelOverride: sessionModelOverride || undefined,
+          })
+        : null;
+      if (directEligible && !directPersistedSession) {
+        logCoworkViewModel('direct session pre-persist failed; falling back to an in-memory temp session');
+      }
+
+      // Create a session with user message to show immediately. 直连轮直接用已落库
+      // 的真会话 id：左侧列表立刻可见，后续 promote 也不必迁移 id。
+      const tempSessionId = directPersistedSession?.id ?? `temp-${Date.now()}`;
+      const optimisticGoal = applyOptimisticGoalCommand(prompt, null, tempSessionId, now);
 
       const tempSession: CoworkSession = {
         id: tempSessionId,
@@ -829,26 +916,12 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       dispatch(setDraftSkillIds({ draftKey: '__home__', skillIds: [] }));
       dispatch(clearSelection());
 
-      // Persistent product and Agent instructions are loaded from the OpenClaw
-      // workspace. Only this turn's selected capability context crosses IPC.
-      const combinedSystemPrompt = buildCoworkSystemPrompt(skillPrompt);
-
-      // Start the actual session immediately with fallback title
-      const sessionModelOverride = currentAgentSelectedModel ? toOpenClawModelRef(currentAgentSelectedModel) : '';
-
-      // Tier 1: engine still booting + plain-text payload → stream through the
+// Tier 1: engine still booting + plain-text payload → stream through the
       // token proxy now instead of queueing behind the engine boot. Skills,
       // kits, attachments, snippets and annotations require the engine, so they
       // keep the existing engine-queued path (tiers 2/3).
-      if (directEligibleForSend({
-        imageAttachments,
-        mediaReferences,
-        selectedTextSnippets,
-        browserAnnotations,
-        directSkillCount: displayDirectSkillIds.length,
-        runtimeSkillCount: effectiveRuntimeSkillIds.length,
-        kitCount: displayKitIds.length,
-      })) {
+      // `directEligible` 在本函数开头就算好了 —— 直连会话要先落库，判定不能等到这里。
+      if (directEligible) {
         console.log('[CoworkDirect] tier-1 direct send selected (engine booting, plain text)');
         const handled = await runDirectStart(tempSession, {
           prompt,
@@ -1002,18 +1075,51 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       // engine session replays the direct transcript so context carries over;
       // the temp session is dropped afterwards.
       const directPending = directPendingRef.current;
-      if (directPending && currentSession.id.startsWith('temp-') && currentSession.id === directPending.tempSessionId) {
+      // 不再要求 `temp-` 前缀：直连会话现在会先落库（真 id），交接必须照样发生，
+      // 否则引擎侧看不到这段上下文。
+      if (directPending && currentSession.id === directPending.tempSessionId) {
         const enginePhaseNow = coworkService.getOpenClawEngineStatusSnapshot()?.phase ?? 'unknown';
         const engineReadyNow = enginePhaseNow === 'running' || enginePhaseNow === 'ready';
         if (engineReadyNow) {
           const replayPrompt = buildDirectReplayPrompt(directPending, prompt);
           directPendingRef.current = null;
           const promoteStartedAtMs = Date.now();
-          console.log(
-            `[CoworkDirect] promoting direct session ${directPending.tempSessionId} into engine session at +${promoteStartedAtMs}ms`,
-          );
           isContinuingRef.current = true;
           try {
+            if (!currentSession.id.startsWith('temp-')) {
+              // 就地接管：会话已经在库里，直接在同一个 id 上把转录作为一条组合
+              // 消息发给引擎（引擎侧第一次见到这个 sessionId，没有历史，靠它
+              // 衔接上下文）。读消息时 expandDirectReplayMessages 会把组合消息
+              // 展开成逐条气泡，并与库里已有的直连消息按指纹去重。
+              // 这样 id 稳定、列表不跳动，也不需要"新建一条再删掉旧的一条"。
+              console.log(
+                `[CoworkDirect] handing persisted session ${currentSession.id} over to the engine at +${promoteStartedAtMs}ms`,
+              );
+              // continueSession 不返回会话对象，而引擎回显的是那条组合消息
+              // （coworkService 会整条跳过，避免把转录当成一坨气泡渲染）——
+              // 所以这一轮的 user 气泡要在这里补上，否则用户刚发的话在当前视图里
+              // 不显示。刷新/重进后由 expandDirectReplayMessages 还原成同样的形状。
+              dispatch(addMessage({
+                sessionId: currentSession.id,
+                message: {
+                  id: `direct-handoff-user-${Date.now()}`,
+                  type: 'user',
+                  content: prompt,
+                  timestamp: Date.now(),
+                },
+              }));
+              const handedOver = await coworkService.continueSession({
+                sessionId: currentSession.id,
+                prompt: replayPrompt,
+              });
+              console.log(`[CoworkDirect] handoff finished at +${Date.now() - promoteStartedAtMs}ms ok=${Boolean(handedOver)}`);
+              return Boolean(handedOver);
+            }
+            // 兜底路径（落库失败，会话还是内存里的 temp-）：沿用旧做法 —— 新建
+            // 一条引擎会话并把内存 temp 会话丢掉。
+            console.log(
+              `[CoworkDirect] promoting in-memory session ${directPending.tempSessionId} into a new engine session at +${promoteStartedAtMs}ms`,
+            );
             const promoted = await handleStartSession(
               replayPrompt,
               skillPrompt,
@@ -1025,11 +1131,6 @@ const CoworkView: React.FC<CoworkViewProps> = ({
             );
             console.log(`[CoworkDirect] promotion finished at +${Date.now() - promoteStartedAtMs}ms ok=${Boolean(promoted)}`);
             if (promoted) {
-              // No local migration needed: the startSession IPC handler now
-              // expands the composed replay message server-side, so the
-              // setCurrentSession(startedSession) call inside handleStartSession
-              // already delivered the per-turn bubbles (2026-09-14: the earlier
-              // local dispatch duplicated them on top of the composed blob).
               dispatch(deleteSessionAction(directPending.tempSessionId));
             }
             return Boolean(promoted);
@@ -1050,16 +1151,12 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         })) {
           console.log('[CoworkDirect] tier-1 direct continue (engine still booting, plain text)');
           // Full base prompt (identity included) — NOT the continuation variant.
-          // The continuation variant returns undefined without a skill prompt,
-          // relying on the main process to fall back to the session prompt;
-          // that fallback exists for ENGINE turns (adapter reads
-          // session.systemPrompt) but NOT for direct turns, which are
-          // stateless chat/completions calls. A bare direct continue turn
-          // (2026-09-15: "你是谁？" answered with the raw DeepSeek
-          // self-introduction) must carry the identity policy itself.
+          // 直连轮是 stateless 的 chat/completions 调用，主进程读不到 session
+          // 的 systemPrompt（那条兜底只对引擎轮有效），所以本轮选中的能力上下文
+          // 必须自己带上。产品与 Agent 指令已改由 OpenClaw workspace 加载。
           return runDirectStart(currentSession, {
             prompt,
-            systemPrompt: buildCoworkSystemPrompt(skillPrompt, currentAgentBaseSystemPrompt),
+            systemPrompt: buildCoworkSystemPrompt(skillPrompt),
             modelOverride: (currentSession.modelOverride || toOpenClawModelRef(currentAgentSelectedModel) || '').trim() || undefined,
             agentId: currentSession.agentId || currentAgentId,
           });
@@ -1074,7 +1171,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
 
       // Only send a continuation system prompt when this turn selects new skills.
       // Otherwise the main process falls back to the session prompt created on the first turn.
-      const combinedSystemPrompt = buildCoworkContinuationSystemPrompt(skillPrompt, currentAgentBaseSystemPrompt);
+      const combinedSystemPrompt = buildCoworkSystemPrompt(skillPrompt);
 
       const sent = await coworkService.continueSession({
         sessionId: currentSession.id,
@@ -1105,7 +1202,10 @@ const CoworkView: React.FC<CoworkViewProps> = ({
 
   const handleStopSession = useCallback(async () => {
     if (!currentSession) return;
-    if (currentSession.id.startsWith('temp-') && pendingStartRef.current) {
+    // 曾经的判据是 `temp-` 前缀，但首轮直连的会话现在会先落库（真 id），不再
+    // 有那个形状 —— 改用"这轮 start 是否还在飞"本身来判断，效果相同且不依赖
+    // id 前缀。pendingStartRef 在 handleStartSession 的 finally 里清掉，窗口很短。
+    if (pendingStartRef.current && !pendingStartRef.current.cancelled) {
       pendingStartRef.current.cancelled = true;
       pendingStartRef.current.cancellationAction = 'stop';
     }
@@ -1536,6 +1636,9 @@ const CoworkView: React.FC<CoworkViewProps> = ({
             minimizedPermission={minimizedPermission}
             onRestorePermission={onRestorePermission}
             onRespondToPermission={onRespondToPermission}
+            // 引擎启动窗口期：这一轮正排在 ensureOpenClawRunningForCowork 上等引擎
+            // 就绪（冷启动 20～40 秒）。此时把等待指示器换成"环境准备中"面板。
+            enginePreparing={isStreaming && openClawStatus?.phase === 'starting'}
           />
         </div>
       ) : (

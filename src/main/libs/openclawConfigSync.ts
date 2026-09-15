@@ -90,6 +90,7 @@ import { resolveOpenClawCatalogModelMaxTokens } from './openclawModelCatalog';
 import { buildQQAccountConfig, OpenClawQQPlugin, QQ_APPROVALS_DISABLED } from './openclawQQConfig';
 import { getOpenClawTokenProxyPort } from './openclawTokenProxy';
 import { getActiveSystemProxyUrl, isSystemProxyEnabled } from './systemProxy';
+import { isCityClarifyGateEnabled } from './agentEngine/clarifyGate';
 
 const gwDiagTs = (): string => {
   const d = new Date();
@@ -461,7 +462,7 @@ const MANAGED_ASK_BEFORE_ASSUME_PROMPT = [
   '## Ask Before Assuming',
   '',
   'A request missing a required parameter is NOT ready to execute — ask first:',
-  '- If the answer would differ depending on the missing value (city/location, date range, target',
+  '- If the answer would differ depending on the missing value (date range, target',
   '  person/group/file, unit, count, output format), that value is required. End the turn with ONE',
   '  short clarifying question covering what you need, and do not call tools yet.',
   '- Never fill a missing parameter with a guessed default and present the result as the answer.',
@@ -758,6 +759,19 @@ type OpenClawModelCompat = {
   requiresStringContent?: boolean;
   supportsReasoningEffort?: boolean;
   supportedReasoningEfforts?: string[];
+  /**
+   * Reasoning/thinking 参数形态。取值与引擎侧 llm-core 的 thinkingFormat 对齐；
+   * app 目前只在 DeepSeek v4 系上设置它（见 resolveDeepSeekDsmlThinkingFormat），
+   * 用来打开引擎的 DSML 文本过滤 + 工具调用复原。
+   */
+  thinkingFormat?:
+    | 'openai'
+    | 'openrouter'
+    | 'deepseek'
+    | 'together'
+    | 'zai'
+    | 'qwen'
+    | 'qwen-chat-template';
 };
 
 type OpenClawThinkingRuntimeConfig = {
@@ -958,6 +972,25 @@ const resolveDeepSeekModelReasoning = (modelId: string): boolean | undefined => 
     return true;
   }
   return undefined;
+};
+
+/**
+ * DeepSeek v4 系模型在工具语境下会用 DSML 文本（`｜DSML｜tool_calls`）表达工具
+ * 调用，而不是走标准 tool_calls 字段。引擎只有在 `compat.thinkingFormat`
+ * 为 `"deepseek"` 时才启用 DSML 文本过滤 + 工具调用复原
+ * （openai-completions-stream.ts:107 的 shouldFilterDeepSeekDsmlText）；不声明
+ * 这层 compat，DSML 标记会原样流进 assistant 气泡（2026-09-15 实测泄漏）。
+ *
+ * 只对 v4 系生效：`deepseek-reasoner` / `deepseek-r1` 走的可能是用户自带
+ * provider，改它们的 thinking 语义风险大于收益。
+ */
+const resolveDeepSeekDsmlThinkingFormat = (
+  modelId: string,
+): { thinkingFormat: 'deepseek' } | undefined => {
+  const normalized = modelId.trim().toLowerCase();
+  return normalized && DEEPSEEK_V4_MODEL_PATTERN.test(normalized)
+    ? { thinkingFormat: 'deepseek' }
+    : undefined;
 };
 
 const isPositiveModelLimit = (value: unknown): value is number =>
@@ -1316,6 +1349,29 @@ export const buildProviderSelection = (options: {
     : descriptor.modelDefaults?.reasoning;
   const reasoning = runtimeProfileDefinition?.reasoning
     ?? (resolvedSupportsThinking ? true : descriptorReasoning);
+  // DSML 过滤开关（见 resolveDeepSeekDsmlThinkingFormat）。
+  const deepseekDsmlCompat = resolveDeepSeekDsmlThinkingFormat(sessionModelId);
+  // Model compat 字段单独算出来（不内联进 models 字面量）。runtime profile 的
+  // compat 用的是 readonly 元组，直接 spread 会把 supportedReasoningEfforts
+  // 推成 readonly 从而不满足 OpenClawModelCompat —— 所以先 Object.assign 搬运，
+  // 再把该字段展开成可变副本覆盖掉。
+  const modelCompatFields: OpenClawModelCompat = {};
+  if (runtimeProfileDefinition) {
+    Object.assign(modelCompatFields, runtimeProfileDefinition.compat);
+    modelCompatFields.supportedReasoningEfforts = [
+      ...(runtimeProfileDefinition.compat.supportedReasoningEfforts ?? []),
+    ];
+  }
+  if (thinkingRuntimeConfig) {
+    modelCompatFields.supportsReasoningEffort = true;
+    modelCompatFields.supportedReasoningEfforts = [
+      ...thinkingRuntimeConfig.supportedReasoningEfforts,
+    ];
+  }
+  if (deepseekDsmlCompat) {
+    modelCompatFields.thinkingFormat = deepseekDsmlCompat.thinkingFormat;
+  }
+  const hasModelCompat = Object.keys(modelCompatFields).length > 0;
   const contextWindow = runtimeProfileDefinition?.contextWindow
     ?? ProviderRegistry.resolveModelContextWindow(
       providerName,
@@ -1371,23 +1427,9 @@ export const buildProviderSelection = (options: {
                   ...(runtimeProfileDefinition?.thinkingLevelMap ?? {}),
                   ...(thinkingRuntimeConfig?.thinkingLevelMap ?? {}),
                 },
-                compat: {
-                  ...(runtimeProfileDefinition?.compat ?? {}),
-                  ...(thinkingRuntimeConfig
-                    ? {
-                        supportsReasoningEffort: true,
-                        supportedReasoningEfforts: [
-                          ...thinkingRuntimeConfig.supportedReasoningEfforts,
-                        ],
-                      }
-                    : {
-                        supportedReasoningEfforts: [
-                          ...(runtimeProfileDefinition?.compat.supportedReasoningEfforts ?? []),
-                        ],
-                      }),
-                },
               }
             : {}),
+          ...(hasModelCompat ? { compat: modelCompatFields } : {}),
           ...(descriptor.modelDefaults?.cost ? { cost: descriptor.modelDefaults.cost } : {}),
           ...(contextWindow !== undefined ? { contextWindow } : {}),
           ...(modelMaxTokens !== undefined
@@ -4110,11 +4152,22 @@ export class OpenClawConfigSync {
         existingContent = fs.readFileSync(skillMdPath, 'utf8');
       } catch {
         // Weather skill not installed at this location — nothing to annotate.
-        // The clarify gate in main.ts + the adapter-level gate still cover
-        // city-less asks regardless.
         return;
       }
       const markerIdx = existingContent.indexOf(MARKER);
+      if (!isCityClarifyGateEnabled()) {
+        // Gate OFF (product decision 2026-09-15): weather handling is handed
+        // entirely to the engine — strip our injected discipline instead of
+        // appending it, so the skill file returns to its store state. Without
+        // this the previously injected section would linger in deployed
+        // copies after the switch is flipped off.
+        if (markerIdx < 0) return;
+        const stripped = `${existingContent.slice(0, markerIdx).trimEnd()}\n`;
+        if (existingContent === stripped) return;
+        this.atomicWriteFile(skillMdPath, stripped);
+        console.log('[OpenClawConfigSync] weather skill managed section removed:', skillMdPath);
+        return;
+      }
       const storeContent =
         markerIdx >= 0 ? existingContent.slice(0, markerIdx).trimEnd() : existingContent.trimEnd();
       const nextContent = `${storeContent}\n\n${MARKER}\n\n${MANAGED_WEATHER_TOOL_POLICY_PROMPT}\n`;

@@ -5,6 +5,7 @@ import {
   OpenClawProviderId,
   ProviderName,
 } from '../../shared/providers';
+import { buildProviderSelection } from './openclawConfigSync';
 
 const providerApiKeyEnvVar = (providerName: string): string => {
   const envName = providerName.toUpperCase().replace(/[^A-Z0-9]/g, '_');
@@ -379,5 +380,29 @@ describe('provider registry coverage', () => {
       const d = resolveDescriptor(name, false);
       expect(d.providerId.length).toBeGreaterThan(0);
     }
+  });
+});
+
+describe('buildProviderSelection — DeepSeek DSML compat', () => {
+  const buildModel = (modelId: string) => buildProviderSelection({
+    apiKey: 'test-key',
+    baseURL: 'https://example.com/v1',
+    modelId,
+    apiType: 'openai',
+    providerName: ProviderName.LobsteraiServer,
+  }).providerConfig.models[0];
+
+  // 不声明 compat.thinkingFormat='deepseek' 时，引擎不会启用 DSML 文本过滤
+  // （openai-completions-stream.ts:107），模型吐出的 `<|DSML|tool_calls>` 会
+  // 原样流进 assistant 气泡 —— 2026-09-15 实测泄漏。
+  test('declares the deepseek thinking format for v4 models so DSML markup is stripped', () => {
+    expect(buildModel('deepseek-v4-flash-0731')?.compat).toMatchObject({ thinkingFormat: 'deepseek' });
+    expect(buildModel('deepseek-v4-pro-0813')?.compat).toMatchObject({ thinkingFormat: 'deepseek' });
+  });
+
+  test('leaves non-v4 models on their existing compat path', () => {
+    expect(buildModel('qwen3.6-flash')?.compat?.thinkingFormat).toBeUndefined();
+    // deepseek-reasoner/r1 可能挂在用户自带 provider 上，不动它们的 thinking 语义。
+    expect(buildModel('deepseek-reasoner')?.compat?.thinkingFormat).toBeUndefined();
   });
 });

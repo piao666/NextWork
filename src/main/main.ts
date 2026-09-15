@@ -200,7 +200,7 @@ import { type AutoLaunchStatus, getAutoLaunchStatus, isAutoLaunched, setAutoLaun
 import { BrowserCredentialApprovalService } from './browserCredentials/browserCredentialApprovalService';
 import { BrowserCredentialService } from './browserCredentials/browserCredentialService';
 import { getRecentComputerUseLogEntries } from './computerUse/computerUseLogs';
-import { type CoworkForkContextMessage, type CoworkMessage, CoworkStore } from './coworkStore';
+import { type CoworkForkContextMessage, type CoworkMessage, type CoworkSession, CoworkStore } from './coworkStore';
 import { setLanguage, t } from './i18n';
 import { IMGatewayConfig, IMGatewayManager } from './im';
 import {
@@ -291,6 +291,7 @@ import {
   cityTokenFromShortWeatherPrompt,
   findCityToken,
   isCityClarificationAnswer,
+  isCityClarifyGateEnabled,
   isWeatherQueryWithoutCity,
   lastResolvedCityBySession,
   pendingCityClarifications,
@@ -10524,7 +10525,7 @@ const engineWaitStartedAtMs = Date.now();
           );
           lastResolvedCityBySession.set(session.id, startStatedCity);
         }
-        if (gatePayloadIsTextual && isWeatherQueryWithoutCity(gateWeatherPrompt)) {
+        if (isCityClarifyGateEnabled() && gatePayloadIsTextual && isWeatherQueryWithoutCity(gateWeatherPrompt)) {
           console.log(
             `[CoworkClarifyGate] intercepted city-less weather ask for session ${session.id}; replying locally.`,
           );          pendingCityClarifications.set(session.id, gateWeatherPrompt);
@@ -10617,6 +10618,12 @@ const engineWaitStartedAtMs = Date.now();
         const beforeStartCount = (sessionWithMessages.messages ?? []).length;
         sessionWithMessages.messages = expandDirectReplayMessages(
           sessionWithMessages.messages ?? [],
+          () => {
+            const existingTotal = coworkStoreInstance.countSessionMessages(session.id);
+            return existingTotal > 0
+              ? coworkStoreInstance.getPagedSessionMessages(session.id, existingTotal, 0)
+              : [];
+          },
         );
         if (sessionWithMessages.messages.length !== beforeStartCount) {
           console.log(
@@ -10915,7 +10922,7 @@ if (sessionAgentId !== 'main') {
           `transcript=${gateHistoryMessages?.length ?? 0}/${gateHistorySession?.totalMessages ?? 0} messages`,
           `openRecovered=${openRecoveredAsk ? `"${openRecoveredAsk.slice(0, 40)}"` : 'none'}`,
         );
-        if (continuePayloadIsTextual && pendingWeatherPrompt !== undefined && isCityClarificationAnswer(options.prompt)) {
+        if (isCityClarifyGateEnabled() && continuePayloadIsTextual && pendingWeatherPrompt !== undefined && isCityClarificationAnswer(options.prompt)) {
           pendingCityClarifications.delete(options.sessionId);
           // Remember the resolved city for the session: a later city-less
           // weather ask in this session reuses it instead of re-asking
@@ -10945,7 +10952,7 @@ if (sessionAgentId !== 'main') {
           );
           lastResolvedCityBySession.set(options.sessionId, continueStatedCity);
         }
-        if (continuePayloadIsTextual && isWeatherQueryWithoutCity(options.prompt)) {
+        if (isCityClarifyGateEnabled() && continuePayloadIsTextual && isWeatherQueryWithoutCity(options.prompt)) {
           // Memory first, transcript second: the in-memory map dies with the
           // process, so after a dev/app restart fall back to the session's
           // own transcript (clarify reply followed by the city answer) —
@@ -11201,6 +11208,17 @@ if (sessionAgentId !== 'main') {
       if (!sessionId || !prompt) {
         return { ok: false, error: 'direct_request_incomplete' };
       }
+      // 已落库的直连会话（真 id）：每一轮的 user 消息都在这里写库，assistant
+      // 回复由 renderer 在 finalize 时经 appendDirectReply 补上。会话行本身由
+      // 'cowork:session:createDirect' 建好（它只建行、不写消息，避免首轮重复）。
+      // temp- 会话没有库记录，跳过。
+      if (!sessionId.startsWith('temp-')) {
+        try {
+          getCoworkStore().addMessage(sessionId, { type: 'user', content: prompt });
+        } catch (error) {
+          console.error('[CoworkDirect] failed to persist direct user message:', error);
+        }
+      }
       const started = directChannel.start({ sessionId, prompt });
       if (!started.ok) {
         return { ok: false, error: started.error };
@@ -11451,6 +11469,89 @@ if (sessionAgentId !== 'main') {
           directChannel.finishChunk(sessionId, error instanceof Error ? error.message : 'direct_turn_failed');
         });
       return { ok: true, sessionId, classification };
+    });
+
+    // ── Direct-channel persistence (2026-09-15) ──────────────────────────
+    // 引擎启动窗口期的直连轮以前只活在 renderer 内存里（`temp-` 前缀），既进不了
+    // 左侧会话列表（列表只认 cowork_sessions 表），重启也找不回来 —— 用户实测：
+    // "产生的对话不在左侧的对话列表里面，等引擎出来才有"。这两个 handler 给直连
+    // 路径一条**纯落库**通道：不 gate 引擎、不触发 run，只建会话行 / 追加消息。
+    // 引擎侧真正的交接仍由 renderer 的 promote 完成（它负责把转录重放给引擎）。
+    ipcMain.handle('cowork:session:createDirect', async (
+      _event,
+      options: {
+        prompt?: string;
+        cwd?: string;
+        systemPrompt?: string;
+        title?: string;
+        agentId?: string;
+        modelOverride?: string;
+      },
+    ): Promise<{ success: boolean; session?: CoworkSession; error?: string }> => {
+      try {
+        const prompt = stripNullChars(options?.prompt ?? '');
+        if (!prompt.trim()) {
+          return { success: false, error: 'direct_session_prompt_missing' };
+        }
+        const store = getCoworkStore();
+        const config = store.getConfig();
+        // 产品与 Agent 指令现在由 OpenClaw workspace 承载（app 侧不再拼装），
+        // 这里只落库本轮选中的能力上下文，与 'cowork:session:start' 保持一致。
+        const systemPrompt = options.systemPrompt?.trim() || undefined;
+        const selectedTaskDirectory = resolveSessionWorkingDirectory({
+          cwd: options.cwd,
+          agentId: options.agentId,
+        });
+        if (!selectedTaskDirectory) {
+          return { success: false, error: 'Please select a task folder before submitting.' };
+        }
+        const title = options.title?.trim()
+          || buildSessionTitleFromInput(prompt, t('coworkDefaultSessionTitle'));
+        const session = store.createSession(
+          title,
+          resolveTaskWorkingDirectory(selectedTaskDirectory),
+          systemPrompt,
+          config.executionMode || 'local',
+          [],
+          options.agentId || 'main',
+          options.modelOverride || '',
+        );
+        // 这里只建会话行（标题由 prompt 推出），不写消息：user 消息统一由
+        // DirectStart 处理器落库，避免首轮被写两次。
+        console.log(
+          `[CoworkDirect] persisted session ${session.id} for the booting-engine window `
+          + `(promptChars=${prompt.length}, agent=${options.agentId || 'main'})`,
+        );
+        return { success: true, session };
+      } catch (error) {
+        console.error('[CoworkDirect] failed to persist direct session:', error);
+        return {
+          success: false,
+          error: error instanceof Error ? error.message : 'direct_session_create_failed',
+        };
+      }
+    });
+
+    ipcMain.handle('cowork:session:appendDirectReply', async (
+      _event,
+      options: { sessionId?: string; content?: string; error?: string },
+    ): Promise<{ ok: boolean }> => {
+      const sessionId = typeof options?.sessionId === 'string' ? options.sessionId.trim() : '';
+      const content = typeof options?.content === 'string' ? options.content : '';
+      if (!sessionId || !content.trim()) return { ok: false };
+      try {
+        getCoworkStore().addMessage(sessionId, {
+          type: 'assistant',
+          content,
+          metadata: options.error
+            ? { isDirect: true, error: options.error, isError: true }
+            : { isDirect: true },
+        });
+        return { ok: true };
+      } catch (error) {
+        console.error('[CoworkDirect] failed to persist direct reply:', error);
+        return { ok: false };
+      }
     });
 
     ipcMain.handle(CoworkIpcChannel.DirectStop, async (
@@ -12067,7 +12168,13 @@ if (sessionAgentId !== 'main') {
         // expanded bubbles (2026-09-14: survived two fixes because those only
         // covered the other two read paths).
         const beforeCount = session.messages.length;
-        session.messages = expandDirectReplayMessages(session.messages);
+        // getSession 返回的是会话全量消息，正好可以当作去重基准（展开会往同一
+        // 数组上写，所以先留一份引用）。
+        const existingMessagesForDedup = session.messages;
+        session.messages = expandDirectReplayMessages(
+          session.messages,
+          () => existingMessagesForDedup,
+        );
         if (session.messages.length !== beforeCount) {
           console.log(
             `[CoworkIPC] session:get expanded direct-replay message for ${sessionId}: ${beforeCount} -> ${session.messages.length} bubbles.`,
@@ -12148,7 +12255,24 @@ if (sessionAgentId !== 'main') {
    *   user/assistant: each replayed line as its own bubble.
    * Non-matching pages pass through untouched.
    */
-  const expandDirectReplayMessages = (messages: CoworkMessage[]): CoworkMessage[] => {
+  const expandDirectReplayMessages = (
+    messages: CoworkMessage[],
+    loadExistingMessages?: () => CoworkMessage[],
+  ): CoworkMessage[] => {
+    // 直连会话现在会先落库（2026-09-15），所以重放的转录行在库里往往已经有对应的
+    // 原始消息 —— 展开时按 role+content 指纹跳过已经存在的那一份，否则交接之后
+    // 整段历史会出现两遍。惰性求值：只有真的遇到组合消息才去查库。
+    let existingFingerprints: Set<string> | null = null;
+    const fingerprintsOfExistingMessages = (): Set<string> => {
+      if (!existingFingerprints) {
+        existingFingerprints = new Set(
+          (loadExistingMessages?.() ?? [])
+            .filter(existing => !existing.metadata?.replayedFromDirect)
+            .map(existing => `${existing.type} ${existing.content ?? ''}`),
+        );
+      }
+      return existingFingerprints;
+    };
     const expanded: CoworkMessage[] = [];
     for (const message of messages) {
       if (
@@ -12172,6 +12296,7 @@ if (sessionAgentId !== 'main') {
           const role = userMatch !== null ? 'user' : (assistantMatch !== null ? 'assistant' : null);
           const text = userMatch ?? assistantMatch;
           if (role && text) {
+            if (fingerprintsOfExistingMessages().has(`${role} ${text}`)) continue;
             expanded.push({
               id: `${message.id}-replay-${lineIdx}`,
               type: role as CoworkMessage['type'],
@@ -12201,7 +12326,10 @@ if (sessionAgentId !== 'main') {
         const { sessionId, limit = COWORK_MESSAGE_PAGE_SIZE, offset = 0 } = options;
         const store = getCoworkStore();
         const total = store.countSessionMessages(sessionId);
-        const messages = expandDirectReplayMessages(store.getPagedSessionMessages(sessionId, limit, offset));
+        const messages = expandDirectReplayMessages(
+          store.getPagedSessionMessages(sessionId, limit, offset),
+          () => (total > 0 ? store.getPagedSessionMessages(sessionId, total, 0) : []),
+        );
         console.log(
           `[CoworkIPC] loaded message page for session ${sessionId}; returned ${messages.length} of ${total} messages from offset ${offset} with limit ${limit}.`,
         );

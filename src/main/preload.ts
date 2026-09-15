@@ -598,6 +598,23 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke('cowork:session:list', options),
     getSessionMessages: (options: { sessionId: string; limit?: number; offset?: number }) =>
       ipcRenderer.invoke('cowork:session:getMessages', options),
+    // Direct-channel persistence: engine still booting, so the turn streams through
+    // the token proxy. Persist the session/messages anyway so the conversation shows
+    // up in the sidebar immediately instead of only after the engine handoff.
+    createDirectSession: (options: {
+      prompt: string;
+      cwd?: string;
+      systemPrompt?: string;
+      title?: string;
+      agentId?: string;
+      modelOverride?: string;
+    }) => ipcRenderer.invoke('cowork:session:createDirect', options) as Promise<{
+      success: boolean;
+      session?: unknown;
+      error?: string;
+    }>,
+    appendDirectReply: (options: { sessionId: string; content: string; error?: string }) =>
+      ipcRenderer.invoke('cowork:session:appendDirectReply', options) as Promise<{ ok: boolean }>,
     getSessionSearchMessages: (options: {
       sessionId: string;
       limit?: number;

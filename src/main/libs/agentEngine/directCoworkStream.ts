@@ -8,6 +8,7 @@ import { net } from 'electron';
 
 import { CoworkIpcChannel } from '../../../shared/cowork/constants';
 import { buildDateAnchorInstruction } from './dateAnchorInstruction';
+import { createDsmlTextFilter } from './deepseekDsmlText';
 
 export type DirectConversationTurn = {
   role: 'user' | 'assistant';
@@ -131,11 +132,18 @@ const DIRECT_CHANNEL_HONESTY_PROMPT = [
   '   false and will be contradicted one turn later.',
   '2. NEVER fabricate live data (weather, prices, news, scores, rates) and',
   '   NEVER fill a missing city/date/target with a guessed default.',
-  '3. If the request needs live data or a missing parameter, reply with ONE',
+  '3. NEVER claim you created, saved, wrote, generated or opened a file, ran',
+  '   a command, inspected the working directory, or produced a deliverable.',
+  '   You have no tools this turn, so nothing was actually written — saying',
+  '   otherwise leaves the user with a path to a file that does not exist.',
+  '   Do not narrate steps you did not take and do not invent output paths.',
+  '4. If the request needs live data or a missing parameter, reply with ONE',
   '   short line, e.g. 「你想查哪个城市的天气？告诉我，马上帮你查。」 —',
   '   nothing else. Copy this pattern, adapt the noun.',
-  '4. Everything else (knowledge, reasoning, drafting, translation): answer',
-  '   normally and completely.',
+  '5. Everything else (knowledge, reasoning, drafting, translation): answer',
+  '   normally and completely. For deliverable requests (slides, documents,',
+  '   spreadsheets), put the real content inline in your reply — the actual',
+  '   outline or text — instead of pretending to save it to a file.',
 ].join('\n');
 
 function buildMessages(options: DirectTurnOptions): ChatMessage[] {
@@ -196,10 +204,24 @@ export async function runDirectTurn(options: DirectTurnOptions): Promise<DirectT
     }
 
     if (response.body) {
+      // DSML 过滤：直连是主进程自己发的裸 chat/completions，不经过引擎的
+      // transport，所以引擎那份过滤器管不到这里 —— deepseek 模型吐出的
+      // 伪工具调用标记必须在入口就剥掉，否则会原样进 assistant 气泡，
+      // 还会顺着 directPendingRef 的转录重放给引擎。按轮实例化，不跨轮串状态。
+      const dsmlFilter = createDsmlTextFilter();
       await readSseStream(response.body, (delta, reasoning) => {
-        streamedChars += delta.length;
-        onStreamChunk(options, delta, reasoning);
+        const visible = delta ? dsmlFilter.push(delta) : '';
+        streamedChars += visible.length;
+        if (visible || reasoning) {
+          onStreamChunk(options, visible, reasoning);
+        }
       });
+      // 收尾：未闭合块整体丢弃，正常文本补发（可能是被前缀缓冲扣住的那截）。
+      const tail = dsmlFilter.flush();
+      if (tail) {
+        streamedChars += tail.length;
+        onStreamChunk(options, tail, '');
+      }
     }
     return { ok: true, streamedChars };
   } catch (error) {

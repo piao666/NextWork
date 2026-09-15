@@ -49,6 +49,7 @@ import {
 } from '../../../shared/cowork/constants';
 import {
   CITY_CLARIFY_REPLY,
+  isCityClarifyGateEnabled,
   isWeatherQueryWithoutCity,
   pendingCityClarifications,
 } from './clarifyGate';
@@ -249,6 +250,16 @@ import type {
 
 const OPENCLAW_GATEWAY_TOOL_EVENTS_CAP = 'tool-events';
 const OPENCLAW_BTW_SESSION_KEY_MAX_CHARS = 4_096;
+/**
+ * 是否把本轮的技能过滤发给 gateway 的 chat.send。
+ *
+ * 引擎 gateway 的参数校验是严格模式：多一个未知字段整轮直接失败（2026-09-15 实测
+ * "invalid chat.send params: at root: unexpected property 'skillFilter'"）。运行时的
+ * gateway 层与源码树都不认 skillFilter，只有引擎内部（agent-command 等）在流转它，
+ * 所以带上这个字段会让**每一轮带技能的对话**报错。等引擎把它纳入 chat.send schema
+ * 后再设 COWORK_GATEWAY_SKILL_FILTER=1 打开。
+ */
+const OPENCLAW_GATEWAY_ACCEPTS_SKILL_FILTER = process.env.COWORK_GATEWAY_SKILL_FILTER === '1';
 const OpenClawGatewayEvent = {
   ChatSideResult: 'chat.side_result',
   SessionsChanged: 'sessions.changed',
@@ -2551,6 +2562,36 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   private gatewayClient: GatewayClientLike | null = null;
   private gatewayClientVersion: string | null = null;
   private gatewayClientEntryPath: string | null = null;
+  /**
+   * True when the running engine uses the v2026.8.x gateway schema, which
+   * removed the top-level `cwd` from chat.send params (and the agents.*.cwd /
+   * cron keys). The 8.1 SDK rejects an unexpected `cwd` at the root of
+   * chat.send, so callers must omit it on 8.1. Mirrors openclawConfigSync's
+   * usesOpenClaw831ConfigSchema.
+   *
+   * 2026-09-15 回归：合并陈京 910dd0b22 时这段被删除、四处调用改成无条件下发
+   * cwd，在本机 2026.8.1 运行时上会导致每一轮 chat.send 报
+   * "invalid chat.send params: at root: unexpected property 'cwd'"。
+   */
+  private usesOpenClaw831ConfigSchema(): boolean {
+    let version: string | null = null;
+    try {
+      const status = this.engineManager.getStatus();
+      version = status?.version || this.engineManager.getDesiredVersion();
+    } catch {
+      return false;
+    }
+    if (!version) {
+      return false;
+    }
+    const match = /v?(\d+)\.(\d+)\.(\d+)/.exec(version);
+    if (!match) {
+      return false;
+    }
+    const year = Number(match[1]);
+    const minor = Number(match[2]);
+    return year >= 2027 || (year === 2026 && minor >= 8);
+  }
   private gatewayClientGeneration = 0;
   /** Holds the client between start() and onHelloOk so stopGatewayClient can clean it up. */
   private pendingGatewayClient: GatewayClientLike | null = null;
@@ -4804,7 +4845,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         message: `/btw ${normalizedQuestion}`,
         deliver: false,
         idempotencyKey: normalizedRunId,
-        ...(runCwd ? { cwd: runCwd } : {}),
+        ...(!this.usesOpenClaw831ConfigSchema() && runCwd ? { cwd: runCwd } : {}),
       };
       assertOpenClawChatSendPayloadWithinLimit(normalizedSessionId, chatSendParams);
       this.rememberSessionKey(normalizedSessionId, sessionKey);
@@ -5567,7 +5608,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // Shanghai on exactly this shape today. Gated only when the caller opts
     // in (options.clarifyGate): IM/native-channel turns have no clarify-reply
     // → city-answer composition loop, so they keep the engine path.
-    if (options.clarifyGate) {
+    if (options.clarifyGate && isCityClarifyGateEnabled()) {
       const gateText = prompt.includes(DIRECT_REPLAY_PROMPT_MARKER)
         ? prompt.slice(0, prompt.indexOf(DIRECT_REPLAY_PROMPT_MARKER)).trim()
         : prompt;
@@ -6078,8 +6119,10 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         message: outboundMessage,
         deliver: false,
         idempotencyKey: runId,
-        ...(effectiveSkillIds !== undefined ? { skillFilter: effectiveSkillIds } : {}),
-        ...(runCwd ? { cwd: runCwd } : {}),
+        ...(OPENCLAW_GATEWAY_ACCEPTS_SKILL_FILTER && effectiveSkillIds !== undefined
+          ? { skillFilter: effectiveSkillIds }
+          : {}),
+        ...(!this.usesOpenClaw831ConfigSchema() && runCwd ? { cwd: runCwd } : {}),
         ...(attachments ? { attachments } : {}),
       };
       chatSendParams = chatSendParamsValue;
@@ -10638,7 +10681,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       message: recoveryPrompt,
       deliver: false,
       idempotencyKey: recoveryRunId,
-      ...(runCwd ? { cwd: runCwd } : {}),
+      ...(!this.usesOpenClaw831ConfigSchema() && runCwd ? { cwd: runCwd } : {}),
     };
 
     turn.runId = recoveryRunId;
@@ -10820,7 +10863,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       ].join('\n'),
       deliver: false,
       idempotencyKey: recoveryRunId,
-      ...(runCwd ? { cwd: runCwd } : {}),
+      ...(!this.usesOpenClaw831ConfigSchema() && runCwd ? { cwd: runCwd } : {}),
     };
 
     turn.runId = recoveryRunId;

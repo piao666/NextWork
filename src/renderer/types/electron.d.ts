@@ -1125,6 +1125,24 @@ interface IElectronAPI {
       rect: { x: number; y: number; width: number; height: number };
       defaultFileName?: string;
     }) => Promise<{ success: boolean; canceled?: boolean; path?: string; error?: string }>;
+    /**
+     * 直连会话落库（引擎启动窗口期）。只建会话行，不触发引擎 —— 让这段对话
+     * 立刻出现在左侧列表里，而不是等 promote 之后才可见。
+     */
+    createDirectSession: (options: {
+      prompt: string;
+      cwd?: string;
+      systemPrompt?: string;
+      title?: string;
+      agentId?: string;
+      modelOverride?: string;
+    }) => Promise<{ success: boolean; session?: CoworkSession; error?: string }>;
+    /** 把直连轮的助手回复写进已落库的会话。 */
+    appendDirectReply: (options: {
+      sessionId: string;
+      content: string;
+      error?: string;
+    }) => Promise<{ ok: boolean }>;
     captureImageChunk: (options: {
       rect: { x: number; y: number; width: number; height: number };
     }) => Promise<{

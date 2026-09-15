@@ -1149,6 +1149,47 @@ class CoworkService {
     return { session: null, error: result.error };
   }
 
+  /**
+   * 直连会话落库：引擎还在启动窗口期时，这一轮走 token proxy 直连，但会话本身
+   * 必须立刻写进库 —— 否则它只活在 renderer 内存里，左侧列表看不到、重启也找
+   * 不回来（2026-09-15 用户实测）。不触发引擎，纯落库。
+   */
+  async createDirectSession(options: {
+    prompt: string;
+    cwd?: string;
+    systemPrompt?: string;
+    title?: string;
+    agentId?: string;
+    modelOverride?: string;
+  }): Promise<CoworkSession | null> {
+    const cowork = window.electron?.cowork;
+    if (!cowork?.createDirectSession) return null;
+    try {
+      const result = await cowork.createDirectSession(options);
+      if (result?.success && result.session) {
+        const session = result.session as CoworkSession;
+        store.dispatch(addSession(session));
+        return session;
+      }
+      console.error('[CoworkService] createDirectSession failed:', result?.error);
+      return null;
+    } catch (error) {
+      console.error('[CoworkService] createDirectSession threw:', error);
+      return null;
+    }
+  }
+
+  /** 把直连轮的助手回复写进库，让会话在 promote 之前也是完整的。 */
+  async appendDirectReply(sessionId: string, content: string, error?: string): Promise<void> {
+    const cowork = window.electron?.cowork;
+    if (!cowork?.appendDirectReply) return;
+    try {
+      await cowork.appendDirectReply({ sessionId, content, ...(error ? { error } : {}) });
+    } catch (err) {
+      console.error('[CoworkService] appendDirectReply threw:', err);
+    }
+  }
+
   async continueSession(options: CoworkContinueOptions): Promise<boolean> {
     const cowork = window.electron?.cowork;
     if (!cowork) {

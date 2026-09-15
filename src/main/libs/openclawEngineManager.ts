@@ -27,6 +27,7 @@ import { mergeNoProxyValue } from './noProxyEnv';
 import { getCodexHomeDir } from './openaiCodexAuth';
 import { migrateLegacyCronStorageWithDoctor } from './openclawCronLegacyMigration';
 import { cleanupStaleGatewayLocks, GatewayLockCleanupAction } from './openclawGatewayLock';
+import { migrateOpenClaw6xAgentDatabasesTo81Home } from './openclawHomeAgentDbMigration';
 import { spawnOpenClawGatewayProcess, stopOpenClawGatewayProcess } from './openclawGatewayProcess';
 import { cleanupStaleThirdPartyPluginsFromBundledDir, listLocalOpenClawExtensionIds,syncLocalOpenClawExtensionsIntoRuntime } from './openclawLocalExtensions';
 import { migrateAllFtsOnlyMemoryIndexes } from './openclawMemoryIndexMigration';
@@ -1139,6 +1140,21 @@ export class OpenClawEngineManager extends EventEmitter {
     }
 
     if (this.shutdownRequested) return this.getStatus();
+    // Cross-home carry-over BEFORE any in-home doctor migration and before
+    // the gateway spawns (it takes sqlite locks): copies the richer agent
+    // databases from the 6.1-era openclaw/ home into this isolated 8.1 home,
+    // once, guarded by a marker file. Best-effort — failures retry next boot.
+    const homeAgentDbMigration = migrateOpenClaw6xAgentDatabasesTo81Home({
+      userDataPath: app.getPath('userData'),
+      newHomeDir: this.baseDir,
+    });
+    if (homeAgentDbMigration.status === 'failed') {
+      console.error(
+        `[OpenClaw] agent-db 6.1→8.1 migration failed; will retry next boot: ${homeAgentDbMigration.error}`,
+      );
+    }
+    if (this.shutdownRequested) return this.getStatus();
+
     await migrateLegacyCronStorageWithDoctor({
       stateDir: this.stateDir,
       runtimeRoot: runtime.root,

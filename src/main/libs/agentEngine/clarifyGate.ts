@@ -108,6 +108,20 @@ export const lastResolvedCityBySession = new Map<string, string>();
 export const CITY_CLARIFY_REPLY = '你想查哪个城市的天气？告诉我城市名，马上帮你查。';
 
 /**
+ * City-clarification gate master switch (product decision 2026-09-15):
+ * OFF by default — a city-less weather ask is handed straight to the model /
+ * weather skill, no local "which city?" reply, no city memory. Set
+ * COWORK_CITY_CLARIFY_GATE=1 to restore the 2026-09-14 behavior.
+ *
+ * The gate code below stays intact so the decision is reversible with one
+ * env var; every gate entry point (IPC start/continue, adapter-level) and the
+ * weather-skill managed-section injection honor this switch.
+ */
+export function isCityClarifyGateEnabled(): boolean {
+  return process.env.COWORK_CITY_CLARIFY_GATE === '1';
+}
+
+/**
  * True when the prompt is a weather-style ask but names no city. Skills and
  * kits do not exempt a turn (see header); callers gate only genuinely rich
  * payloads (attachments, media, workflow) separately.
