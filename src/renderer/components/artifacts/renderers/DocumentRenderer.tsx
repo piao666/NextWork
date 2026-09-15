@@ -3,6 +3,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { i18nService } from '@/services/i18n';
 import type { Artifact } from '@/types/artifact';
 import { openLocalPathWithToast } from '@/utils/localFileActions';
+import { getPdfJsDocumentOptions, getPdfJsWorkerSrc } from '@/utils/pdfjsAssets';
 
 import { fixPptxData } from '../share/pptxFix';
 import { getDocxExpectedPageCount, repaginateDocx, waitForDocxLayout } from './docxPagination';
@@ -310,14 +311,6 @@ function supplementDocxPageNumberText(text: string, pageNumber: number, totalPag
 
 const PDF_PAGE_GAP = 16;
 
-function getPdfJsAssetUrl(assetPath: string): string {
-  if (import.meta.env.DEV) {
-    return new URL(`/pdfjs/${assetPath}`, window.location.origin).href;
-  }
-
-  return new URL(`../pdfjs/${assetPath}`, import.meta.url).href;
-}
-
 const PdfCanvasSubRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) => {
   const { data, loading, error: loadError } = useFileContent(artifact);
   const [pageCount, setPageCount] = useState(0);
@@ -372,15 +365,11 @@ const PdfCanvasSubRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) =>
     const loadPdf = async () => {
       try {
         const pdfjsLib = await import('pdfjs-dist');
-        pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('pdfjs-dist/build/pdf.worker.mjs', import.meta.url).href;
+        pdfjsLib.GlobalWorkerOptions.workerSrc = getPdfJsWorkerSrc();
 
         const pdf = await pdfjsLib.getDocument({
           data: new Uint8Array(data),
-          cMapUrl: getPdfJsAssetUrl('cmaps/'),
-          cMapPacked: true,
-          standardFontDataUrl: getPdfJsAssetUrl('standard_fonts/'),
-          disableFontFace: false,
-          useSystemFonts: true,
+          ...getPdfJsDocumentOptions(),
         }).promise;
         if (cancelled) return;
 

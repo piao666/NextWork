@@ -18,6 +18,7 @@ import {
   waitForPptxSlideReady,
 } from './pptxThumbnailRenderer';
 import { calculateRasterThumbnailDrawRect } from './rasterThumbnailLayout';
+import { getPdfJsDocumentOptions, getPdfJsWorkerSrc } from '../utils/pdfjsAssets';
 
 declare global {
   interface Window {
@@ -262,14 +263,12 @@ const renderPdf = async (
   bytes: Uint8Array,
 ): Promise<string> => {
   const pdfjs = await import('pdfjs-dist');
-  pdfjs.GlobalWorkerOptions.workerSrc = new URL(
-    'pdfjs-dist/build/pdf.worker.mjs',
-    import.meta.url,
-  ).href;
+  pdfjs.GlobalWorkerOptions.workerSrc = getPdfJsWorkerSrc();
   const loadingTask = pdfjs.getDocument({
     data: bytes,
-    disableFontFace: false,
-    useSystemFonts: true,
+    // 必须带上 cmaps/standard_fonts：缺少时中文 CID 字体 PDF 会渲染成
+    // 「只有表格线、没有文字」。
+    ...getPdfJsDocumentOptions(),
   });
   const pdf = await loadingTask.promise;
   activeCleanup = () => {
