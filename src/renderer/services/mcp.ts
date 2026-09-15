@@ -254,6 +254,9 @@ class McpService {
     serverProbe?: 'connected' | 'revoked' | 'unknown' | 'none';
     revoked?: boolean;
     dwsAuthenticated?: boolean;
+    /** 账号信息来源：app=应用内扫码，cli=本机 dws CLI，none=都没有。仅供诊断，
+     *  不参与卡片的状态判定（卡片状态只认 A 轨）。 */
+    source?: 'app' | 'cli' | 'none';
     corpId?: string;
     corpName?: string;
     userId?: string;

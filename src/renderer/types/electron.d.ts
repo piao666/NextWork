@@ -775,6 +775,15 @@ interface IElectronAPI {
     dingtalkAuthStatus: () => Promise<{
       success: boolean;
       authenticated: boolean;
+      /** 服务端探活结论：connected=令牌链有效 / revoked=被服务端撤销 /
+       *  unknown=网络抖动（保守视为已连接） / none=本地无 token。 */
+      serverProbe?: 'connected' | 'revoked' | 'unknown' | 'none';
+      /** 服务端撤销已被确认并在本轮清理了本地 token（卡片应翻回「连接」）。 */
+      revoked?: boolean;
+      dwsAuthenticated?: boolean;
+      /** 账号信息来源：app=应用内扫码，cli=本机 dws CLI，none=都没有。仅供诊断，
+       *  不参与卡片状态判定（卡片只认 A 轨应用内扫码）。 */
+      source?: 'app' | 'cli' | 'none';
       corpId?: string;
       corpName?: string;
       userId?: string;

@@ -477,9 +477,8 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
 
   ipcMain.handle(McpIpcChannel.DingtalkAuthStatus, async () => {
     try {
-      // 链接状态 = 应用内扫码令牌（dingtalk-token.enc）有效 或 dws CLI 已认证。
-      // 客户可能绕过应用内扫码，自己装 dws + `dws auth login`（浏览器授权）先连上，
-      // 此时应用的 token 文件不存在但钉钉实际可用 —— 卡片必须显示「已链接」。
+      // 链接状态：两轨（应用内扫码 dingtalk-token.enc / 本机 dws CLI）都有效才算
+      // 「已链接」；任一轨断开即「未连接」，让用户能重新授权（见下方 needsReauth）。
       const status = getDingtalkAuthStatus();
       const dwsStatus = getDingtalkDwsAuth();
       // 「已过期」= 应用扫码令牌文件还在、但 refresh 已死（时间结束判定）——
@@ -496,14 +495,15 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
       if (serverProbe === 'revoked') {
         console.warn('[DingTalk] server probe revoked our token — clearing local token so the card can re-connect.');
         clearDingtalkToken();
-        // 清理后立刻重读两轨：A 轨已清（必然未认证），但 B 轨 dws 是独立 OAuth，
-        // 可能仍有效——此时卡片应继续显示「已链接」，只是 A 轨市场 MCP server 没了。
+        // A 轨 token 已被服务端撤销并清除 → 应用内钉钉能力必然不可用，状态一律
+        // 返回未连接，卡片翻回「连接」让用户能重新扫码。B 轨 dws 是独立 OAuth 可能
+        // 仍有效，但只作 dwsAuthenticated 诊断透出，不顶显示。
         const after = getDingtalkAuthStatus();
         const dwsAfter = getDingtalkDwsAuth();
         return {
           success: true,
           ...after,
-          authenticated: dwsAfter.authenticated,
+          authenticated: false,
           revoked: true,
           serverProbe: 'revoked',
           dwsAuthenticated: dwsAfter.authenticated,
@@ -513,24 +513,33 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
           userName: after.userName ?? dwsAfter.userName,
           expiresAt: undefined,
           refreshExpiresAt: undefined,
-          source: dwsAfter.authenticated ? 'cli' : 'none',
-          error: dwsAfter.authenticated ? undefined : '钉钉授权已被服务端撤销，请重新扫码连接',
+          source: 'none',
+          error: '钉钉授权已被服务端撤销，请重新扫码连接',
         };
       }
+
+      // 需要重新授权 → 连接器状态重置。
+      // 两轨（A 应用内扫码 / B 本机 dws CLI）任一断开都算「未连接」：不同用户依赖
+      // 的轨不同（有的权限在 A、有的日志/日报全在 B），断哪条都有人的功能失效，
+      // 必须让用户能重新授权。此时卡片翻回「连接」——否则模型提示重连、卡片却说
+      // 已链接，用户找不到连接按钮，功能卡死。两轨都有效才显示「已链接」。
+      const eitherTrackAuthed = status.authenticated || dwsStatus.authenticated;
+      const needsReauth = !(status.authenticated && dwsStatus.authenticated);
 
       return {
         success: true,
         ...status,
-        authenticated: status.authenticated || dwsStatus.authenticated,
+        authenticated: needsReauth ? false : eitherTrackAuthed,
         expired: appExpired,
+        dwsAuthenticated: dwsStatus.authenticated,
         serverProbe,
-        // 应用 token 缺席时，用 CLI 侧的账号信息兜底展示
+        // 账号信息：A 轨有就用 A 轨，没有则用 CLI 侧兜底展示
         corpId: status.corpId ?? dwsStatus.corpId,
         corpName: status.corpName ?? dwsStatus.corpName,
         userId: status.userId ?? dwsStatus.userId,
         userName: status.userName ?? dwsStatus.userName,
         expiresAt: status.expiresAt !== undefined ? new Date(status.expiresAt).toISOString() : dwsStatus.expiresAt,
-        // 标记当前链接走哪条令牌，供卡片细分文案
+        // 标记账号信息来源，供诊断（不再用于卡片状态细分）
         source: status.authenticated ? 'app' : dwsStatus.authenticated ? 'cli' : 'none',
       };
     } catch (error) {
