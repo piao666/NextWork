@@ -231,6 +231,33 @@ describe("openai completions params", () => {
     expect(defaultRetention).not.toHaveProperty("prompt_cache_retention");
   });
 
+  it("adds Anthropic cache-control markers for opted-in compatible providers", () => {
+    const params = buildOpenAICompletionsParams(
+      makeCompletionsModel({
+        provider: "lobsterai-server",
+        baseUrl: "http://127.0.0.1:17890/v1",
+        compat: { cacheControlFormat: "anthropic" },
+      }),
+      {
+        systemPrompt: "stable instructions",
+        messages: [{ role: "user", content: "cache this", timestamp: 1 }],
+        tools: [
+          { name: "read", description: "Read a file", parameters: { type: "object" } },
+        ],
+      } as never,
+      { cacheRetention: "short" },
+    ) as {
+      messages?: Array<{ role?: string; content?: Array<Record<string, unknown>> }>;
+      tools?: Array<Record<string, unknown>>;
+    };
+
+    const systemMessage = params.messages?.find((message) => message.role === "system");
+    const userMessage = params.messages?.find((message) => message.role === "user");
+    expect(systemMessage?.content?.[0]?.cache_control).toEqual({ type: "ephemeral" });
+    expect(userMessage?.content?.[0]?.cache_control).toEqual({ type: "ephemeral" });
+    expect(params.tools?.at(-1)?.cache_control).toEqual({ type: "ephemeral" });
+  });
+
   it("keeps Mistral prompt cache keys without unsupported long retention", () => {
     const model = {
       id: "mistral-large-latest",

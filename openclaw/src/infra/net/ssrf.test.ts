@@ -355,6 +355,7 @@ describe("isSameSsrFPolicy", () => {
           allowedOrigins: ["https://A.example.com/v1", "https://b.example.com"],
           allowedHostnames: ["b.example.com", "A.example.com"],
           hostnameAllowlist: ["*.example.com", "api.example.com"],
+          blockedHostnames: ["tracker.example.com", "*.ads.example.com"],
         },
         {
           allowPrivateNetwork: true,
@@ -362,9 +363,17 @@ describe("isSameSsrFPolicy", () => {
           allowedOrigins: ["https://b.example.com", "https://a.example.com/other"],
           allowedHostnames: ["a.example.com", "B.EXAMPLE.COM"],
           hostnameAllowlist: ["api.example.com", "*.example.com"],
+          blockedHostnames: ["*.ads.example.com", "TRACKER.example.com"],
         },
       ),
     ).toBe(true);
+
+    expect(
+      isSameSsrFPolicy(
+        { blockedHostnames: ["tracker.example.com"] },
+        { blockedHostnames: ["analytics.example.com"] },
+      ),
+    ).toBe(false);
 
     expect(
       isSameSsrFPolicy(

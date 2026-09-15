@@ -19,6 +19,7 @@ export const BUNDLED_SKILL_DISPLAY_NAMES: Record<string, LocalizedText> = {
   'create-plan': { zh: '计划生成', en: 'Create Plan' },
   'daily-trending': { zh: '每日热点', en: 'Daily Trending' },
   'develop-web-game': { zh: '网页游戏开发', en: 'Web Game Development' },
+  'dingtalk-orchestrator': { zh: '钉钉编排', en: 'DingTalk Orchestrator' },
   'docx': { zh: 'Word 文档处理', en: 'Word Documents' },
   'films-search': { zh: '影视资源搜索', en: 'Films Search' },
   'frontend-design': { zh: '前端页面设计', en: 'Frontend Design' },

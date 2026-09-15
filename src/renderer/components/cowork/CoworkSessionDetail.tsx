@@ -210,6 +210,11 @@ interface CoworkSessionDetailProps {
   minimizedPermission?: CoworkPermissionRequest | null;
   onRestorePermission?: () => void;
   onRespondToPermission?: (result: CoworkPermissionResult) => void;
+  /**
+   * 引擎还在启动窗口期、消息正排队等它就绪。为真时把等待指示器换成
+   * "环境准备中"面板（冷启动 20～40 秒，只转圈会被当成卡死）。
+   */
+  enginePreparing?: boolean;
 }
 
 const VISIBLE_ACTIVITY_STAGES = new Set<CoworkActivityStage>([
@@ -1261,6 +1266,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   minimizedPermission,
   onRestorePermission,
   onRespondToPermission,
+  enginePreparing = false,
 }) => {
   const dispatch = useDispatch();
   const isMac = window.electron?.platform === 'darwin';
@@ -5051,6 +5057,7 @@ if (isAgentBrowserPreviewTabOpen) {
             resolveLocalFilePath={resolveLocalFilePath}
             localServiceDirectory={currentSession?.cwd}
             showTypingIndicator
+            enginePreparing={enginePreparing}
             activityTimeline={currentActivityTimeline}
             showCopyButtons={!isSessionBusy}
             completedGoal={
@@ -5135,6 +5142,7 @@ if (isAgentBrowserPreviewTabOpen) {
                   );
                 }}
                 showTypingIndicator={showTypingIndicator}
+                enginePreparing={enginePreparing && isLastTurn}
                 activityTimeline={isLastTurn ? currentActivityTimeline : []}
                 subagents={isLastTurn ? subagents : []}
                 isStreamingTurn={isSessionBusy && isLastTurn}

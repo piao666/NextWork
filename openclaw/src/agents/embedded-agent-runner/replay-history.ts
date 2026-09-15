@@ -74,6 +74,9 @@ import {
 } from "./thinking.js";
 
 const MODEL_SNAPSHOT_CUSTOM_TYPE = "model-snapshot";
+const MAX_PRESERVED_ABORTED_TOOL_HISTORY_PAIRS = 3;
+const ABORTED_TOOL_HISTORY_TEXT_RE =
+  /^(?:aborted|operation (?:was )?aborted|request was aborted|cancelled|canceled)$/i;
 type CustomEntryLike = { type?: unknown; customType?: unknown; data?: unknown };
 type ModelSnapshotEntry = {
   timestamp: number;
@@ -638,6 +641,143 @@ function createProviderReplaySessionState(
   };
 }
 
+function getMessageRole(message: AgentMessage | undefined): string | undefined {
+  if (!message || typeof message !== "object") {
+    return undefined;
+  }
+  return (message as { role?: unknown }).role as string | undefined;
+}
+
+function getTextFromContent(content: unknown): string {
+  if (typeof content === "string") {
+    return content;
+  }
+  if (!Array.isArray(content)) {
+    return "";
+  }
+  return content
+    .map((block) => {
+      if (typeof block === "string") {
+        return block;
+      }
+      if (!block || typeof block !== "object") {
+        return "";
+      }
+      const text = (block as { text?: unknown }).text;
+      return typeof text === "string" ? text : "";
+    })
+    .join("\n")
+    .trim();
+}
+
+function hasAssistantVisibleText(message: Extract<AgentMessage, { role: "assistant" }>): boolean {
+  return getTextFromContent((message as { content?: unknown }).content).trim().length > 0;
+}
+
+function getToolOnlyAssistantCallIds(message: AgentMessage): Set<string> | null {
+  if (getMessageRole(message) !== "assistant") {
+    return null;
+  }
+  const assistant = message as Extract<AgentMessage, { role: "assistant" }>;
+  if (hasAssistantVisibleText(assistant)) {
+    return null;
+  }
+  const toolCalls = extractToolCallsFromAssistant(assistant);
+  if (toolCalls.length === 0) {
+    return null;
+  }
+  return new Set(toolCalls.map((call) => call.id).filter(Boolean));
+}
+
+function extractReplayToolResultId(message: AgentMessage): string | null {
+  if (getMessageRole(message) === "toolResult") {
+    return extractToolResultId(message as Extract<AgentMessage, { role: "toolResult" }>);
+  }
+  const record = message as unknown as Record<string, unknown>;
+  for (const value of [
+    record.toolUseId,
+    record.toolCallId,
+    record.tool_use_id,
+    record.tool_call_id,
+    record.callId,
+    record.call_id,
+  ]) {
+    if (typeof value === "string" && value.trim()) {
+      return value.trim();
+    }
+  }
+  return null;
+}
+
+function isAbortedToolResultMessage(message: AgentMessage): boolean {
+  const role = getMessageRole(message);
+  if (role !== "toolResult" && role !== "tool") {
+    return false;
+  }
+  return ABORTED_TOOL_HISTORY_TEXT_RE.test(
+    getTextFromContent((message as { content?: unknown }).content).trim(),
+  );
+}
+
+function sanitizeAbortedToolLoopHistory(messages: AgentMessage[]): AgentMessage[] {
+  const pairs: Array<{ start: number; endExclusive: number }> = [];
+
+  for (let index = 0; index < messages.length; index += 1) {
+    const message = messages[index];
+    if (!message) {
+      continue;
+    }
+    const expectedIds = getToolOnlyAssistantCallIds(message);
+    if (!expectedIds || expectedIds.size === 0) {
+      continue;
+    }
+
+    const seenIds = new Set<string>();
+    let nextIndex = index + 1;
+    let toolResultCount = 0;
+    let allResultsAborted = true;
+    while (nextIndex < messages.length) {
+      const candidate = messages[nextIndex];
+      if (!candidate) {
+        break;
+      }
+      const role = getMessageRole(candidate);
+      if (role !== "toolResult" && role !== "tool") {
+        break;
+      }
+      toolResultCount += 1;
+      if (!isAbortedToolResultMessage(candidate)) {
+        allResultsAborted = false;
+        break;
+      }
+      const toolResultId = extractReplayToolResultId(candidate);
+      if (toolResultId) {
+        seenIds.add(toolResultId);
+      }
+      nextIndex += 1;
+    }
+
+    const allExpectedIdsSeen = [...expectedIds].every((id) => seenIds.has(id));
+    if (toolResultCount > 0 && allResultsAborted && allExpectedIdsSeen) {
+      pairs.push({ start: index, endExclusive: nextIndex });
+      index = nextIndex - 1;
+    }
+  }
+
+  if (pairs.length <= MAX_PRESERVED_ABORTED_TOOL_HISTORY_PAIRS) {
+    return messages;
+  }
+
+  const dropIndexes = new Set<number>();
+  for (const pair of pairs.slice(0, -MAX_PRESERVED_ABORTED_TOOL_HISTORY_PAIRS)) {
+    for (let index = pair.start; index < pair.endExclusive; index += 1) {
+      dropIndexes.add(index);
+    }
+  }
+
+  return messages.filter((_, index) => !dropIndexes.has(index));
+}
+
 function readModelSnapshotState(sessionManager: SessionManager): ModelSnapshotState {
   let lastSnapshot: ModelSnapshotEntry | null = null;
   let latestSwitchTimestamp: number | null = null;
@@ -815,8 +955,9 @@ export async function sanitizeSessionHistory(params: {
     ? currentSnapshot?.timestamp
     : snapshotState.latestSwitchTimestamp;
   const normalizedAssistantReplay = normalizeAssistantReplayContent(withInterSessionMarkers);
+  const sanitizedAbortedToolLoops = sanitizeAbortedToolLoopHistory(normalizedAssistantReplay);
   const sanitizedImages = await sanitizeSessionMessagesImages(
-    normalizedAssistantReplay,
+    sanitizedAbortedToolLoops,
     "session:history",
     {
       sanitizeMode: policy.sanitizeMode,

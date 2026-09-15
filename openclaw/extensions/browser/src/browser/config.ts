@@ -249,6 +249,7 @@ function resolveBrowserSsrFPolicy(cfg: BrowserConfig | undefined): SsrFPolicy | 
   const resolved = mergeSsrFPolicies({
     ...rawPolicy,
     allowedHostnames: normalizeStringList(rawPolicy?.allowedHostnames),
+    blockedHostnames: normalizeStringList(rawPolicy?.blockedHostnames),
   });
   if (resolved && hasExplicitPrivateSetting) {
     delete resolved.allowPrivateNetwork;

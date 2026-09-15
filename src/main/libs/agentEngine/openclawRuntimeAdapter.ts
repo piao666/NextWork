@@ -282,7 +282,10 @@ const FORK_COMPACTION_SUMMARY_MAX_CHARS = 40_000;
 // attempt.  Keep a broad timeout to accommodate plugin loading and runtime
 // warmup on slow machines.
 const GATEWAY_READY_TIMEOUT_MS = 60_000;
-const BROWSER_GATEWAY_REQUEST_TIMEOUT_MS = 15_000;
+// 冷启动后浏览器服务的首次初始化实测可能超过 20 秒（见 requestBrowserControl 的用例）。
+// 这里给浏览器服务自己的操作截止时间留足余量；15s 会让首次 /profiles、/ 请求
+// 在冷启动时提前返回 "request deadline exceeded"。RPC 层再加 5s slack。
+const BROWSER_GATEWAY_REQUEST_TIMEOUT_MS = 30_000;
 const BROWSER_GATEWAY_REQUEST_TIMEOUT_SLACK_MS = 5_000;
 const FINAL_HISTORY_SYNC_LIMIT = 50;
 const CHANNEL_SESSION_DISCOVERY_LIMIT = 200;

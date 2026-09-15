@@ -2,6 +2,7 @@ import * as viewerPresence from "./sessions-viewer-presence.js";
 import * as sessions from "./sessions.js";
 
 export const SessionLifecycleProtocolSchemas = {
+  SessionsGoalCompatParams: sessions.SessionsGoalCompatParamsSchema,
   SessionsGoalUpdateParams: sessions.SessionsGoalUpdateParamsSchema,
   SessionsGoalClearParams: sessions.SessionsGoalClearParamsSchema,
   SessionsGoalMutationResult: sessions.SessionsGoalMutationResultSchema,

@@ -8,6 +8,7 @@ import {
   getMemorySearchManager,
 } from "./memory/index.js";
 import type { MemoryCoreRuntimeHost } from "./memory/runtime-host.js";
+import { probeProjectMemoryPresence } from "./project-memory-probe.js";
 import { classifyWorkspaceMemoryPaths } from "./workspace-path-classifier.js";
 
 export function createMemoryRuntime(host: MemoryCoreRuntimeHost = {}): MemoryPluginRuntime {
@@ -16,6 +17,7 @@ export function createMemoryRuntime(host: MemoryCoreRuntimeHost = {}): MemoryPlu
   }
 
   return {
+    probeProjectMemoryPresence,
     async getMemorySearchManager(params) {
       const { manager, debug, error } = await getMemorySearchManager({
         ...params,

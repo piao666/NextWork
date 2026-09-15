@@ -9,17 +9,22 @@ import {
 const runtimeMocks = vi.hoisted(() => ({
   getManager: vi.fn(),
   listCurated: vi.fn(),
+  probeProjectMemoryPresence: vi.fn(),
   search: vi.fn(),
 }));
 
 vi.mock("../plugins/memory-state.js", () => ({
-  getMemoryRuntime: () => ({ getMemorySearchManager: runtimeMocks.getManager }),
+  getMemoryRuntime: () => ({
+    getMemorySearchManager: runtimeMocks.getManager,
+    probeProjectMemoryPresence: runtimeMocks.probeProjectMemoryPresence,
+  }),
 }));
 
 describe("project memory bootstrap", () => {
   beforeEach(() => {
     runtimeMocks.getManager.mockReset();
     runtimeMocks.listCurated.mockReset();
+    runtimeMocks.probeProjectMemoryPresence.mockReset();
     runtimeMocks.search.mockReset();
   });
 
@@ -130,6 +135,45 @@ describe("project memory bootstrap", () => {
     await expect(prepareEntries(entries, [])).resolves.toEqual([]);
     expect(runtimeMocks.getManager).not.toHaveBeenCalled();
     expect(buildProjectMemoryWriteInstruction(undefined)).toBe("");
+  });
+
+  it("skips full manager initialization when the runtime proves project memory is absent", async () => {
+    runtimeMocks.probeProjectMemoryPresence.mockResolvedValue("none");
+
+    await expect(
+      prepareProjectMemoryBootstrap({
+        cfg: {},
+        agentId: "main",
+        activeProjectKeys: ["github.com/OpenClaw/OpenClaw"],
+      }),
+    ).resolves.toEqual([]);
+
+    expect(runtimeMocks.probeProjectMemoryPresence).toHaveBeenCalledWith({
+      cfg: {},
+      agentId: "main",
+    });
+    expect(runtimeMocks.getManager).not.toHaveBeenCalled();
+  });
+
+  it.each(["present", "unknown"])(
+    "keeps the existing manager path when the project-memory probe returns %s",
+    async (presence) => {
+      runtimeMocks.probeProjectMemoryPresence.mockResolvedValue(presence);
+
+      const rendered = (await prepareEntries([entries[0]!])).join("\n");
+
+      expect(rendered).toContain("Use the release helper.");
+      expect(runtimeMocks.getManager).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("fails open to the existing manager path when the project-memory probe throws", async () => {
+    runtimeMocks.probeProjectMemoryPresence.mockRejectedValue(new Error("source unavailable"));
+
+    const rendered = (await prepareEntries([entries[0]!])).join("\n");
+
+    expect(rendered).toContain("Use the release helper.");
+    expect(runtimeMocks.getManager).toHaveBeenCalledOnce();
   });
 
   it("filters tagged raw entries fail-closed with the all-keys rule", () => {

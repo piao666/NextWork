@@ -2,7 +2,11 @@
  * Runtime import helpers for lazy modules that may be loaded from file URLs or platform paths.
  * Windows paths need normalization before Node's ESM loader can import them safely.
  */
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { toSafeImportPath } from "./import-specifier.js";
+
+const GATEWAY_BUNDLE_BASENAME = "gateway-bundle.mjs";
 
 /**
  * Resolves lazy runtime import parts against the caller's module URL or path.
@@ -16,7 +20,17 @@ function resolveRuntimeImportSpecifier(baseUrl: string, parts: readonly string[]
   if (safeJoined !== joined) {
     return safeJoined;
   }
-  return new URL(joined, toSafeImportPath(baseUrl)).href;
+  const safeBase = toSafeImportPath(baseUrl);
+  if (joined.startsWith("./")) {
+    try {
+      if (path.basename(fileURLToPath(safeBase)) === GATEWAY_BUNDLE_BASENAME) {
+        return new URL(`./dist/${joined.slice(2)}`, safeBase).href;
+      }
+    } catch {
+      // Keep default URL resolution for non-file URLs and malformed bases.
+    }
+  }
+  return new URL(joined, safeBase).href;
 }
 
 /**

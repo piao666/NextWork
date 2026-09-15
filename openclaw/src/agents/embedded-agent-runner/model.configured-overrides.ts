@@ -464,6 +464,7 @@ export function applyConfiguredProviderOverrides(params: {
     workspaceDir: params.workspaceDir,
     runtimeHooks: params.runtimeHooks,
   });
+  const providerConfiguredApi = normalizeResolvedTransportApi(providerConfig.api);
   const metadataOverrideBaseUrl = normalizeTransportBaseUrl(metadataOverrideModel?.baseUrl);
   const providerConfiguredBaseUrl = normalizeTransportBaseUrl(providerConfig.baseUrl);
   const discoveredBaseUrl = normalizeTransportBaseUrl(discoveredModel.baseUrl);
@@ -477,11 +478,11 @@ export function applyConfiguredProviderOverrides(params: {
   const resolvedTransportApi = preferDiscoveredTransport
     ? (discoveredModel.api ??
       metadataOverrideModel?.api ??
-      providerConfig.api ??
+      providerConfiguredApi ??
       configuredStaticCatalogModel?.api ??
       providerDefaultApi)
     : (metadataOverrideModel?.api ??
-      providerConfig.api ??
+      providerConfiguredApi ??
       manifestAliasTransport?.api ??
       discoveredModel.api ??
       configuredStaticCatalogModel?.api ??

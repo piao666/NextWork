@@ -1,6 +1,8 @@
-import { describe, test } from 'vitest';
+import fs from 'fs';
+import path from 'path';
+import { describe, expect, test } from 'vitest';
 
-import { expectPatchContains } from './patchTestUtils';
+import { expectCurrentOpenClawPatchMissing, expectPatchContains } from './patchTestUtils';
 
 describe('final OpenClaw v2026.8.1 patch decisions', () => {
   test('carries aborted tool loop breaker because upstream generic loop detection is not enough', () => {
@@ -28,14 +30,19 @@ describe('final OpenClaw v2026.8.1 patch decisions', () => {
     ]);
   });
 
-  test('carries Kimi K3 length-limited continuation because OpenClaw 6.1 lacks 7.1 terminal handling', () => {
-    expectPatchContains('openclaw-kimi-k3-length-continuation.patch', [
-      'DEFAULT_LENGTH_LIMITED_RETRY_LIMIT',
-      'resolveLengthLimitedRetryInstruction',
-      'length-limited assistant turn detected',
-      'retries length-limited turns only when replay remains safe',
-      'thinkingLevelMap: ThinkingLevelMapSchema.optional()',
-      'accepts the official Kimi K3 model entry carrying thinkingLevelMap',
-    ]);
+  test('does not carry the Kimi K3 length-continuation patch because 8.1 handles length stops natively', () => {
+    // 6.1 时代靠这个补丁去续写"被输出预算截断的 Kimi K3 回复"；8.1 的
+    // isIncompleteTerminalAssistantTurn 已原生把 stopReason === "length"
+    // （且没有任何可见输出）判定为 incomplete turn，覆盖了同一场景，
+    // 所以补丁只留在 6.1 目录里，8.1 的 27 个补丁集不携带它。
+    expectCurrentOpenClawPatchMissing('openclaw-kimi-k3-length-continuation.patch');
+
+    const retiredPatch = fs.readFileSync(
+      path.resolve('scripts', 'patches', 'v2026.6.1', 'openclaw-kimi-k3-length-continuation.patch'),
+      'utf8',
+    );
+    // 补丁实体仍在 6.1 目录里留档（6.1 分支仍需要它），别被顺手删掉。
+    expect(retiredPatch).toContain('DEFAULT_LENGTH_LIMITED_RETRY_LIMIT');
+    expect(retiredPatch).toContain('resolveLengthLimitedRetryInstruction');
   });
 });

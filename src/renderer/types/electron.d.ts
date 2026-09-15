@@ -1143,6 +1143,12 @@ interface IElectronAPI {
       content: string;
       error?: string;
     }) => Promise<{ ok: boolean }>;
+    /**
+     * 首次直连总开关（引擎启动窗口期的模型直连）。
+     * 0915 领导评审后默认关闭：首次加载改走与新建对话相同的排队等待，
+     * 任务程度判定交给引擎侧的意图分类器。对照实验时设 COWORK_DIRECT_TIER1=1 重启。
+     */
+    directTier1Enabled: boolean;
     captureImageChunk: (options: {
       rect: { x: number; y: number; width: number; height: number };
     }) => Promise<{

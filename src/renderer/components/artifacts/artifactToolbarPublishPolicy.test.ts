@@ -50,9 +50,12 @@ describe('artifactToolbarPublishPolicy', () => {
     });
 
     expect(resolveArtifactPreviewToolbarPublishTarget(artifact, false)).toBeNull();
+    // Text artifact 现在也能分享（artifactFileSharePolicy 把它映射成
+    // DocumentFile，见 artifactFileSharePolicy.test.ts 的映射表），
+    // 真正不可分享的是 Code / LocalService / Video 这类没有落盘来源的类型。
     expect(
       resolveArtifactPreviewToolbarPublishTarget(
-        makeArtifact(ArtifactTypeValue.Text, { content: 'text' }),
+        makeArtifact(ArtifactTypeValue.Code, { content: 'text' }),
         true,
       ),
     ).toBeNull();

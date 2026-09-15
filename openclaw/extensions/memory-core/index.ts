@@ -42,6 +42,9 @@ const loadStandingIntentToolModule = createLazyRuntimeModule(
 const loadRuntimeProviderModule = createLazyRuntimeModule(
   () => import("./src/runtime-provider.js"),
 );
+const loadProjectMemoryProbeModule = createLazyRuntimeModule(
+  () => import("./src/project-memory-probe.js"),
+);
 
 function createLazyMemoryTool(params: {
   options: MemoryToolOptions;
@@ -189,6 +192,10 @@ function resolveMemoryToolOptions(
 
 function createLazyMemoryRuntime(host: MemoryCoreRuntimeHost): MemoryPluginRuntime {
   return {
+    async probeProjectMemoryPresence(params) {
+      const { probeProjectMemoryPresence } = await loadProjectMemoryProbeModule();
+      return await probeProjectMemoryPresence(params);
+    },
     async getMemorySearchManager(params) {
       const { createMemoryRuntime } = await loadRuntimeProviderModule();
       return await createMemoryRuntime(host).getMemorySearchManager(params);

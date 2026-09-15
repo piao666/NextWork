@@ -54,6 +54,7 @@ import {
 import { getProviderTransportDispatcherPool } from "./provider-transport-dispatcher-pool.js";
 
 const DEFAULT_MAX_SDK_RETRY_WAIT_SECONDS = 60;
+const TRANSIENT_PROVIDER_FETCH_RETRY_DELAY_MS = 750;
 const OPENAI_SDK_STREAM_CONTENT_SNIFF_BYTES = 2 * 1024;
 const log = createSubsystemLogger("provider-transport-fetch");
 
@@ -70,6 +71,69 @@ const SSE_SANITIZE_BUFFER_MAX_CHARS = 16 * 1024 * 1024;
 
 const BLOCKED_EXACT_ORIGIN_TRUST_HOSTNAME_LABELS = new Set(["instance-data"]);
 const PLAIN_DECIMAL_NUMBER_RE = /^\d+(?:\.\d+)?$/;
+const TRANSIENT_PROVIDER_FETCH_ERROR_CODES = new Set([
+  "ECONNRESET",
+  "ECONNABORTED",
+  "EPIPE",
+  "ETIMEDOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_SOCKET",
+]);
+
+function readErrorStringField(error: unknown, key: "code" | "message" | "name") {
+  if (!error || typeof error !== "object") {
+    return undefined;
+  }
+  const value = (error as Record<string, unknown>)[key];
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+function isTransientProviderFetchTransportError(error: unknown): boolean {
+  const cause = error && typeof error === "object" ? (error as { cause?: unknown }).cause : undefined;
+  const code = readErrorStringField(error, "code") ?? readErrorStringField(cause, "code");
+  if (code && TRANSIENT_PROVIDER_FETCH_ERROR_CODES.has(code)) {
+    return true;
+  }
+  const causeName = readErrorStringField(cause, "name");
+  if (causeName === "ConnectTimeoutError" || causeName === "SocketError") {
+    return true;
+  }
+  const message = error instanceof Error ? error.message : (readErrorStringField(error, "message") ?? "");
+  return (
+    /\b(?:socket hang up|connection reset|connection aborted|fetch failed)\b/i.test(message) &&
+    (causeName === "ConnectTimeoutError" || causeName === "SocketError" || Boolean(code))
+  );
+}
+
+function isReplayableProviderFetchBody(body: BodyInit | null | undefined): boolean {
+  return (
+    body === undefined ||
+    body === null ||
+    typeof body === "string" ||
+    body instanceof URLSearchParams ||
+    body instanceof Blob ||
+    body instanceof FormData ||
+    body instanceof ArrayBuffer ||
+    ArrayBuffer.isView(body)
+  );
+}
+
+function shouldRetryProviderFetch(error: unknown, init: RequestInit | undefined): boolean {
+  return (
+    init?.signal?.aborted !== true &&
+    isReplayableProviderFetchBody(init?.body as BodyInit | null | undefined) &&
+    isTransientProviderFetchTransportError(error)
+  );
+}
+
+function delayProviderFetchRetry(): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, TRANSIENT_PROVIDER_FETCH_RETRY_DELAY_MS);
+    timer.unref?.();
+  });
+}
 
 function hasReadableSseData(block: string): boolean {
   const dataLines = block
@@ -916,11 +980,25 @@ export function buildGuardedModelFetch(
         rawHeaders,
         localServiceSignal,
       );
-      result = await fetchWithSsrFGuard(
-        useEnvProxy
-          ? withTrustedEnvProxyGuardedFetchMode(guardedFetchOptions)
-          : guardedFetchOptions,
-      );
+      for (let attempt = 1; ; attempt += 1) {
+        try {
+          result = await fetchWithSsrFGuard(
+            useEnvProxy
+              ? withTrustedEnvProxyGuardedFetchMode(guardedFetchOptions)
+              : guardedFetchOptions,
+          );
+          break;
+        } catch (error) {
+          if (attempt >= 2 || !shouldRetryProviderFetch(error, baseInit)) {
+            throw error;
+          }
+          log.warn(
+            `[model-fetch] transient transport failure; retrying provider=${model.provider} ` +
+              `api=${model.api} model=${model.id} attempt=${attempt + 1} ${summarizeError(error)}`,
+          );
+          await delayProviderFetchRetry();
+        }
+      }
     } catch (error) {
       const remediatedError = withModelProviderNetworkRemediation(error, {
         baseUrl: model.baseUrl,

@@ -143,6 +143,26 @@ describe("buildInlineProviderModels", () => {
     ]);
   });
 
+  it("keeps a provider API owner out of model transport resolution", () => {
+    const providers: Parameters<typeof buildInlineProviderModels>[0] = {
+      custom: {
+        baseUrl: "https://gateway.example.com/v1",
+        api: "lobsterai-model-compat",
+        models: [
+          { ...makeModel("kimi-k3"), api: "openai-completions" },
+          makeModel("missing-transport"),
+        ],
+      },
+    };
+
+    const result = buildInlineProviderModels(providers);
+
+    expect(result.map((model) => ({ id: model.id, api: model.api }))).toEqual([
+      { id: "kimi-k3", api: "openai-completions" },
+      { id: "missing-transport", api: undefined },
+    ]);
+  });
+
   it("inherits both baseUrl and api from provider config", () => {
     const providers: Parameters<typeof buildInlineProviderModels>[0] = {
       custom: {

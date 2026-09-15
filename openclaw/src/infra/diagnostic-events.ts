@@ -477,6 +477,7 @@ export type DiagnosticToolLoopEvent = DiagnosticBaseEvent & {
     | "argument_churn"
     | "unknown_tool_repeat"
     | "known_poll_no_progress"
+    | "aborted_tool_loop"
     | "global_circuit_breaker"
     | "ping_pong";
   count: number;

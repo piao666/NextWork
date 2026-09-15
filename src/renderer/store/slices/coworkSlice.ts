@@ -193,6 +193,40 @@ const initialState: CoworkState = {
 
 export const COWORK_STEER_QUEUE_LIMIT = 20;
 const COWORK_STEER_REJECTED_PREVIEW_LIMIT = 20;
+// 窗口化分页时被切出窗口的"尾部消息"上限。用户翻看旧窗口期间新到达的消息
+// 会落到 detachedTailMessagesBySessionId，由 selectCurrentMessagesWithDetachedTail
+// 拼回视图；不设上限会让长会话里这个数组无限增长。
+const DETACHED_TAIL_MESSAGE_LIMIT = 100;
+
+const mergeMessagesById = (
+  existing: CoworkMessage[],
+  incoming: CoworkMessage[],
+): CoworkMessage[] => {
+  if (existing.length === 0) return incoming.slice(-DETACHED_TAIL_MESSAGE_LIMIT);
+  if (incoming.length === 0) return existing.slice(-DETACHED_TAIL_MESSAGE_LIMIT);
+  const incomingById = new Map(incoming.map(message => [message.id, message]));
+  const existingIds = new Set(existing.map(message => message.id));
+  return [
+    ...existing.map(message => incomingById.get(message.id) ?? message),
+    ...incoming.filter(message => !existingIds.has(message.id)),
+  ].slice(-DETACHED_TAIL_MESSAGE_LIMIT);
+};
+
+const removeLoadedDetachedTailMessages = (
+  state: CoworkState,
+  sessionId: string,
+  loadedMessages: CoworkMessage[],
+): void => {
+  const detachedMessages = state.detachedTailMessagesBySessionId[sessionId];
+  if (!detachedMessages?.length || loadedMessages.length === 0) return;
+  const loadedIds = new Set(loadedMessages.map(message => message.id));
+  const remaining = detachedMessages.filter(message => !loadedIds.has(message.id));
+  if (remaining.length > 0) {
+    state.detachedTailMessagesBySessionId[sessionId] = remaining;
+  } else {
+    delete state.detachedTailMessagesBySessionId[sessionId];
+  }
+};
 
 const markSessionRead = (state: CoworkState, sessionId: string | null) => {
   if (!sessionId) return;
@@ -996,13 +1030,41 @@ const coworkSlice = createSlice({
         messages: CoworkMessage[];
         messagesOffset: number;
         totalMessages: number;
+        /** Keep a newer live total when this window request started before it changed. */
+        preserveCurrentTotal?: boolean;
       }>,
     ) {
-      const { sessionId, messages, messagesOffset, totalMessages } = action.payload;
+      const {
+        sessionId,
+        messages,
+        messagesOffset,
+        totalMessages,
+        preserveCurrentTotal = false,
+      } = action.payload;
       if (state.currentSession?.id !== sessionId) return;
+      const previousSession = state.currentSession;
+      const nextTotalMessages = Math.max(
+        totalMessages,
+        messagesOffset + messages.length,
+        preserveCurrentTotal ? previousSession.totalMessages : 0,
+      );
+      const previousWindowIncludedSessionEnd = previousSession.messagesOffset
+        + previousSession.messages.length >= previousSession.totalMessages;
+      const nextWindowIncludesSessionEnd = messagesOffset + messages.length >= nextTotalMessages;
+      // 从"已含会话尾部"翻到"只含中间一段"时，被切出去的那些尾部消息必须留下来：
+      // 配额错误提示等只挂在尾部消息上的信号一旦丢了，用户就再也看不到。
+      if (previousWindowIncludedSessionEnd && !nextWindowIncludesSessionEnd) {
+        state.detachedTailMessagesBySessionId[sessionId] = mergeMessagesById(
+          state.detachedTailMessagesBySessionId[sessionId] ?? [],
+          previousSession.messages,
+        );
+      } else if (nextWindowIncludesSessionEnd) {
+        delete state.detachedTailMessagesBySessionId[sessionId];
+      }
       state.currentSession.messages = messages;
       state.currentSession.messagesOffset = messagesOffset;
-      state.currentSession.totalMessages = totalMessages;
+      state.currentSession.totalMessages = nextTotalMessages;
+      removeLoadedDetachedTailMessages(state, sessionId, messages);
       for (const message of state.currentSession.messages) {
         applyPendingMediaStatusUpdates(state, sessionId, message);
       }
@@ -1012,8 +1074,12 @@ const coworkSlice = createSlice({
       const { sessionId, message, beforeMessageId } = action.payload;
 
       if (state.currentSession?.id === sessionId) {
-        const exists = state.currentSession.messages.some((item) => item.id === message.id);
-        if (!exists) {
+        const existsInWindow = state.currentSession.messages.some((item) => item.id === message.id);
+        const detachedMessages = state.detachedTailMessagesBySessionId[sessionId] ?? [];
+        const detachedMessageIndex = detachedMessages.findIndex(item => item.id === message.id);
+        if (!existsInWindow && detachedMessageIndex < 0) {
+          const hasLoadedSessionEnd = state.currentSession.messagesOffset
+            + state.currentSession.messages.length >= state.currentSession.totalMessages;
           // If beforeMessageId is specified, insert before that message to maintain correct order
           // (e.g. thinking block should appear before the assistant text)
           let inserted = false;
@@ -1025,14 +1091,34 @@ const coworkSlice = createSlice({
               inserted = true;
             }
           }
-          if (!inserted) {
+          // A message emitted while the user is viewing an older window belongs
+          // to the session tail. Keep that window contiguous so its length can
+          // continue to serve as the cursor for loading the following page.
+          if (!inserted && hasLoadedSessionEnd) {
             state.currentSession.messages.push(message);
+            inserted = true;
           }
-          applyPendingMediaStatusUpdates(state, sessionId, message);
+          if (inserted) {
+            applyPendingMediaStatusUpdates(state, sessionId, message);
+            removeLoadedDetachedTailMessages(state, sessionId, [message]);
+          } else {
+            state.detachedTailMessagesBySessionId[sessionId] = mergeMessagesById(
+              detachedMessages,
+              [message],
+            );
+            const detachedMessage = state.detachedTailMessagesBySessionId[sessionId]
+              .find(item => item.id === message.id);
+            if (detachedMessage) {
+              applyPendingMediaStatusUpdates(state, sessionId, detachedMessage);
+            }
+          }
           if (message.type === 'user') {
             state.currentSession.updatedAt = message.timestamp;
           }
           state.currentSession.totalMessages += 1;
+        } else if (!existsInWindow && detachedMessageIndex >= 0) {
+          detachedMessages[detachedMessageIndex] = message;
+          applyPendingMediaStatusUpdates(state, sessionId, detachedMessages[detachedMessageIndex]);
         }
       }
       upsertRailIndexItem(state, sessionId, message);

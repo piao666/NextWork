@@ -12274,7 +12274,7 @@ if (sessionAgentId !== 'main') {
         existingFingerprints = new Set(
           (loadExistingMessages?.() ?? [])
             .filter(existing => !existing.metadata?.replayedFromDirect)
-            .map(existing => `${existing.type} ${existing.content ?? ''}`),
+            .map(existing => `${existing.type}\u0000${existing.content ?? ''}`),
         );
       }
       return existingFingerprints;
@@ -12302,7 +12302,7 @@ if (sessionAgentId !== 'main') {
           const role = userMatch !== null ? 'user' : (assistantMatch !== null ? 'assistant' : null);
           const text = userMatch ?? assistantMatch;
           if (role && text) {
-            if (fingerprintsOfExistingMessages().has(`${role} ${text}`)) continue;
+            if (fingerprintsOfExistingMessages().has(`${role}\u0000${text}`)) continue;
             expanded.push({
               id: `${message.id}-replay-${lineIdx}`,
               type: role as CoworkMessage['type'],

@@ -782,6 +782,8 @@ export function appendModelIdentitySystemPrompt(params: {
 
 export function buildAgentSystemPrompt(params: {
   workspaceDir: string;
+  /** Runtime cwd for user task files. Defaults to workspaceDir. */
+  runtimeCwd?: string;
   defaultThinkLevel?: ThinkLevel;
   reasoningLevel?: ReasoningLevel;
   extraSystemPrompt?: string;
@@ -1081,6 +1083,7 @@ export function buildAgentSystemPrompt(params: {
     : (params.silentReplyPromptMode ?? "generic");
   const sandboxContainerWorkspace = params.sandboxInfo?.containerWorkspaceDir?.trim();
   const sanitizedWorkspaceDir = sanitizeForPromptLiteral(params.workspaceDir);
+  const sanitizedRuntimeCwd = sanitizeForPromptLiteral(params.runtimeCwd ?? params.workspaceDir);
   const sanitizedSandboxContainerWorkspace = sandboxContainerWorkspace
     ? sanitizeForPromptLiteral(sandboxContainerWorkspace)
     : "";
@@ -1097,10 +1100,25 @@ export function buildAgentSystemPrompt(params: {
     params.sandboxInfo?.enabled && sanitizedSandboxContainerWorkspace
       ? `File tools use host workspace ${sanitizedWorkspaceDir}.${hasExec ? ` exec uses container ${sanitizedSandboxContainerWorkspace} or relative workdir paths; never host paths. Prefer relative paths for both.` : ""}`
       : "Single global file workspace unless explicitly told otherwise.";
+  const hasSeparateRuntimeCwd =
+    params.sandboxInfo?.enabled !== true && sanitizedRuntimeCwd !== sanitizedWorkspaceDir;
   const workspaceOnlyGuidance =
     params.fsWorkspaceOnly === true
-      ? "tools.fs.workspaceOnly ON: file-tool scratch/temp/meta stays in workspace, preferably `.openclaw/tmp/`. If file tools need it later, never exec-write `/tmp`; use workspace path."
+      ? hasSeparateRuntimeCwd
+        ? "tools.fs.workspaceOnly ON: file-tool scratch/temp/meta stays in the task working directory, preferably `.openclaw/tmp/`. If file tools need it later, never exec-write `/tmp`; use a task working directory path."
+        : "tools.fs.workspaceOnly ON: file-tool scratch/temp/meta stays in workspace, preferably `.openclaw/tmp/`. If file tools need it later, never exec-write `/tmp`; use workspace path."
       : "";
+  const directorySection = hasSeparateRuntimeCwd
+    ? [
+        "## Directory Roles",
+        `Task working directory: ${sanitizedRuntimeCwd}`,
+        `Agent workspace: ${sanitizedWorkspaceDir}`,
+        "Use the task working directory for user-requested files, source code, generated documents, images, build intermediates, temporary files, and final deliverables.",
+        "Use the agent workspace only for OpenClaw persistent agent files: AGENTS.md, SOUL.md, IDENTITY.md, USER.md, TOOLS.md, HEARTBEAT.md, MEMORY.md, and memory/**.",
+        "Relative paths used by normal file and shell tools resolve against the task working directory. For persistent agent files, use their absolute path under the agent workspace.",
+        "Never use the agent workspace as a scratch, build, export, or deliverables directory unless the user explicitly requests it.",
+      ]
+    : ["## Workspace", `Working directory: ${displayWorkspaceDir}`, workspaceGuidance];
   const safetySection = [
     "## Safety",
     "No independent goals, self-preservation, replication, resource acquisition, power-seeking, or plans beyond user request.",
@@ -1150,6 +1168,15 @@ export function buildAgentSystemPrompt(params: {
     hasGateway,
   });
   const workspaceNotes = normalizeStringEntries(params.workspaceNotes);
+  if (hasSeparateRuntimeCwd) {
+    const commitReminderIndex = workspaceNotes.indexOf(
+      "Reminder: commit your changes in this workspace after edits.",
+    );
+    if (commitReminderIndex >= 0) {
+      workspaceNotes[commitReminderIndex] =
+        "Reminder: commit task changes in the task working directory after edits. If you edit persistent agent files, commit those changes in the agent workspace.";
+    }
+  }
 
   const contextFiles = sortContextFilesForPrompt(
     filterProjectScopedCuratedContextFiles({
@@ -1164,6 +1191,7 @@ export function buildAgentSystemPrompt(params: {
   });
   const stablePrefixCacheKey = hashStablePromptInput({
     workspaceDir: params.workspaceDir,
+    runtimeCwd: sanitizedRuntimeCwd,
     promptMode,
     promptSurface,
     toolLines,
@@ -1190,6 +1218,7 @@ export function buildAgentSystemPrompt(params: {
     displayWorkspaceDir,
     workspaceGuidance,
     workspaceOnlyGuidance,
+    directorySection,
     workspaceNotes,
     bootstrapMode: params.bootstrapMode,
     bootstrapSystemPromptSections,
@@ -1342,9 +1371,7 @@ export function buildAgentSystemPrompt(params: {
         ? params.modelAliasLines.join("\n")
         : "",
       params.modelAliasLines && params.modelAliasLines.length > 0 && !isMinimal ? "" : "",
-      "## Workspace",
-      `Working directory: ${displayWorkspaceDir}`,
-      workspaceGuidance,
+      ...directorySection,
       workspaceOnlyGuidance,
       ...workspaceNotes,
       "",

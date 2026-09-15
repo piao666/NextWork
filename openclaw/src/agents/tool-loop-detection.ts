@@ -30,6 +30,7 @@ type LoopDetectorKind =
   | "argument_churn"
   | "unknown_tool_repeat"
   | "known_poll_no_progress"
+  | "aborted_tool_loop"
   | "global_circuit_breaker"
   | "ping_pong";
 
@@ -50,6 +51,11 @@ const TOOL_CALL_HISTORY_SIZE = 30;
 export const UNKNOWN_TOOL_THRESHOLD = 10;
 const CRITICAL_THRESHOLD = 20;
 const GLOBAL_CIRCUIT_BREAKER_THRESHOLD = 30;
+export const ABORTED_TOOL_LOOP_WARNING_THRESHOLD = 5;
+export const ABORTED_TOOL_LOOP_CRITICAL_THRESHOLD = 8;
+export const ABORTED_TOOL_LOOP_TOTAL_THRESHOLD = 20;
+const ABORTED_OUTCOME_RE =
+  /\b(?:aborterror|aborted|operation aborted|request was aborted|operation was aborted|cancelled|canceled)\b/i;
 
 type ToolLoopDetectionScope = {
   runId?: string;
@@ -286,6 +292,18 @@ function isLoopVetoResult(details: Record<string, unknown>): boolean {
   return details.status === "blocked" && details.deniedReason === "tool-loop";
 }
 
+function normalizeAbortedOutcomeText(text: string): string | undefined {
+  const normalized = text.replace(/\s+/g, " ").trim();
+  if (!normalized || !ABORTED_OUTCOME_RE.test(normalized)) {
+    return undefined;
+  }
+  return "aborted";
+}
+
+function isAbortedOutcomeHash(resultHash?: string): boolean {
+  return typeof resultHash === "string" && resultHash.startsWith("aborted:");
+}
+
 type ToolCallOutcome = Pick<
   ToolCallRecord,
   "failureIdentityHash" | "outcomeKind" | "resultHash" | "noProgress" | "unknownToolName"
@@ -299,14 +317,25 @@ function hashToolOutcome(
 ): ToolCallOutcome {
   if (error !== undefined) {
     const unknownToolName = extractUnknownToolName(error);
+    const errorText = formatErrorForHash(error);
+    const abortedOutcome = normalizeAbortedOutcomeText(errorText);
     return {
-      resultHash: `error:${digestToolOutcome(formatErrorForHash(error))}`,
+      resultHash: abortedOutcome ? `aborted:${abortedOutcome}` : `error:${digestToolOutcome(errorText)}`,
       noProgress: true,
       unknownToolName,
     };
   }
   if (!isPlainObject(result)) {
-    return { resultHash: result === undefined ? undefined : digestToolOutcome(result) };
+    if (result === undefined) {
+      return { resultHash: undefined };
+    }
+    if (typeof result === "string") {
+      const abortedOutcome = normalizeAbortedOutcomeText(result);
+      if (abortedOutcome) {
+        return { resultHash: `aborted:${abortedOutcome}`, noProgress: true };
+      }
+    }
+    return { resultHash: digestToolOutcome(result) };
   }
 
   const details = isPlainObject(result.details) ? result.details : {};
@@ -315,6 +344,10 @@ function hashToolOutcome(
   // Keep it typed so it cannot reset the streak or collide with plugin/approval denials.
   if (isLoopVetoResult(details)) {
     return { outcomeKind: "tool-loop-veto" };
+  }
+  const abortedOutcome = normalizeAbortedOutcomeText(text);
+  if (abortedOutcome) {
+    return { resultHash: `aborted:${abortedOutcome}`, noProgress: true };
   }
   if (toolName === "exec") {
     const execHash = hashExecToolOutcome(details, text);
@@ -516,6 +549,36 @@ function canonicalPairKey(signatureA: string, signatureB: string): string {
   return [signatureA, signatureB].toSorted().join("|");
 }
 
+function getAbortedToolLoopStats(
+  history: readonly ToolCallRecord[],
+  toolName: string,
+  argsHash: string,
+): { signatureStreak: number; total: number } {
+  let signatureStreak = 0;
+  let total = 0;
+  let signatureStreakOpen = true;
+
+  for (let index = history.length - 1; index >= 0; index -= 1) {
+    const record = history[index];
+    if (!record) {
+      continue;
+    }
+    const aborted = isAbortedOutcomeHash(record.resultHash);
+    if (aborted) {
+      total += 1;
+    }
+    if (signatureStreakOpen && record.toolName === toolName && record.argsHash === argsHash) {
+      if (!aborted) {
+        signatureStreakOpen = false;
+      } else {
+        signatureStreak += 1;
+      }
+    }
+  }
+
+  return { signatureStreak, total };
+}
+
 /**
  * Detect if an agent is stuck in a repetitive tool call loop.
  * Checks if the same tool+params combination has been called excessively.
@@ -537,6 +600,7 @@ export function detectToolCallLoop(
   const noProgressStreak = noProgress.count;
   const argumentChurn = getArgumentChurnNoProgressStreak(history, toolName, currentHash);
   const knownPollTool = isKnownPollToolCall(toolName, params);
+  const abortedLoop = getAbortedToolLoopStats(history, toolName, currentHash);
   const pingPong = getPingPongStreak(history, currentHash);
   const argumentChurnLivenessSignal =
     argumentChurn.count >= TOOL_LOOP_WARNING_THRESHOLD ? ("argument_churn" as const) : undefined;
@@ -563,6 +627,48 @@ export function detectToolCallLoop(
       count: noProgressStreak,
       message: `CRITICAL: ${toolName} repeated identical no-progress outcomes ${noProgressStreak} times. Session execution blocked by global circuit breaker to prevent runaway loops.`,
       warningKey: `global:${toolName}:${currentHash}:${noProgress.latestResultHash ?? "none"}`,
+    };
+  }
+
+  if (abortedLoop.total >= ABORTED_TOOL_LOOP_TOTAL_THRESHOLD) {
+    log.error(
+      `Aborted tool loop breaker triggered: ${abortedLoop.total} aborted tool outcomes recorded`,
+    );
+    return {
+      stuck: true,
+      level: "critical",
+      detector: "aborted_tool_loop",
+      count: abortedLoop.total,
+      message: `CRITICAL: tool calls have returned aborted outcomes ${abortedLoop.total} times. Session execution blocked to prevent runaway retry loops.`,
+      warningKey: `aborted-total:${abortedLoop.total}`,
+    };
+  }
+
+  if (abortedLoop.signatureStreak >= ABORTED_TOOL_LOOP_CRITICAL_THRESHOLD) {
+    log.error(
+      `Critical aborted tool loop detected: ${toolName} repeated ${abortedLoop.signatureStreak} times`,
+    );
+    return {
+      stuck: true,
+      level: "critical",
+      detector: "aborted_tool_loop",
+      count: abortedLoop.signatureStreak,
+      message: `CRITICAL: ${toolName} has returned aborted outcomes ${abortedLoop.signatureStreak} times for identical arguments. Session execution blocked to prevent runaway retry loops.`,
+      warningKey: `aborted:${toolName}:${currentHash}:${noProgress.latestResultHash ?? "aborted"}`,
+    };
+  }
+
+  if (abortedLoop.signatureStreak >= ABORTED_TOOL_LOOP_WARNING_THRESHOLD) {
+    log.warn(
+      `Aborted tool loop warning: ${toolName} repeated ${abortedLoop.signatureStreak} times`,
+    );
+    return {
+      stuck: true,
+      level: "warning",
+      detector: "aborted_tool_loop",
+      count: abortedLoop.signatureStreak,
+      message: `WARNING: ${toolName} has returned aborted outcomes ${abortedLoop.signatureStreak} times for identical arguments. Stop retrying the same call and choose a different approach or report the task as failed.`,
+      warningKey: `aborted:${toolName}:${currentHash}:${noProgress.latestResultHash ?? "aborted"}`,
     };
   }
 

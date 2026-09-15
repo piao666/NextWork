@@ -88,4 +88,6 @@ if (parentPort) {
   const sendToParent: (message: ProviderAuthWarmWorkerResult) => void =
     parentPort.postMessage.bind(parentPort);
   sendToParent(await runProviderAuthWarmWorkerInput(workerData));
+  // Avoid an Electron worker-isolate teardown race caused by immediate parent termination.
+  process.exit(0);
 }

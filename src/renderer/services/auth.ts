@@ -5,7 +5,8 @@ import {
   type AuthSessionChangedEvent,
   AuthSessionStatus,
 } from '@shared/auth/constants';
-import { ProviderName } from '@shared/providers';
+import { parseModelThinkingConfig, ProviderName } from '@shared/providers';
+import { parseLobsterAIRequestCapabilities } from '@shared/providers/lobsterAIRequestOptions';
 import type { ModelRuntimeProfile } from '@shared/providers/modelRuntimeProfiles';
 
 import { store } from '../store';
@@ -293,6 +294,9 @@ export function mapPricingCatalogTextModelsToServerModels(
       || 'NextWork';
     const contextWindow = readPositiveNumber(model.contextWindow);
     const costMultiplier = readPositiveNumber(model.costMultiplier);
+    const thinkingConfig = model.supportsThinking === true
+      ? parseModelThinkingConfig(model.thinkingConfig)
+      : undefined;
 
     return [{
       id: modelId,
@@ -302,10 +306,12 @@ export function mapPricingCatalogTextModelsToServerModels(
       isServerModel: true,
       supportsImage: model.supportsImage === true,
       supportsThinking: model.supportsThinking === true,
+      thinkingConfig,
       explicitContextCache: model.explicitContextCache === true,
       description: readString(model.description) || undefined,
       costMultiplier,
       contextWindow,
+      moreModel: model.moreModel === true,
       accessible: false,
     }];
   });
@@ -328,36 +334,45 @@ export interface LogoutResponse {
 export function mapAvailableServerModelsToModels(
   models: AvailableServerModelEntry[],
 ): Model[] {
-  return models.map(model => ({
-    id: model.modelId,
-    name: model.modelName,
-    provider: model.provider,
-    providerKey: ProviderName.LobsteraiServer,
-    isServerModel: true,
-    serverApiFormat: model.apiFormat,
-    runtimeProfile: model.runtimeProfile,
-    supportsImage: model.supportsImage ?? false,
-    supportsVideo: model.supportsVideo ?? false,
-    supportsThinking: model.supportsThinking ?? false,
-    supportsToolCalling: model.supportsToolCalling,
-    agenticReady: model.agenticReady,
-    contextWindow: model.contextWindow,
-    maxTokens: model.maxTokens,
-    explicitContextCache: model.explicitContextCache ?? false,
-    description: model.description,
-    costMultiplier: model.costMultiplier,
-    accessible: model.accessible ?? true,
-    restrictionHint: model.restrictionHint ?? undefined,
-    isDefault: model.isDefaultText === 1,
-    isDefaultImageModel: model.isDefaultImage === 1,
-    modelType: model.modelType,
-    hideInUI: model.hideInUI ?? false,
-    iconUrl: model.iconUrl,
-    group: model.group,
-    priceIndex: model.priceIndex,
-    sortOrder: model.sortOrder,
-    tags: model.tags,
-  }));
+  return models.map(model => {
+    const thinkingConfig = model.supportsThinking === true
+      ? parseModelThinkingConfig(model.thinkingConfig)
+      : undefined;
+    const requestCapabilities = parseLobsterAIRequestCapabilities(model.requestCapabilities);
+    return {
+      id: model.modelId,
+      name: model.modelName,
+      provider: model.provider,
+      providerKey: ProviderName.LobsteraiServer,
+      isServerModel: true,
+      serverApiFormat: model.apiFormat,
+      runtimeProfile: model.runtimeProfile,
+      supportsImage: model.supportsImage ?? false,
+      supportsVideo: model.supportsVideo ?? false,
+      supportsThinking: model.supportsThinking ?? false,
+      thinkingConfig,
+      requestCapabilities,
+      supportsToolCalling: model.supportsToolCalling,
+      agenticReady: model.agenticReady,
+      contextWindow: model.contextWindow,
+      maxTokens: model.maxTokens,
+      explicitContextCache: model.explicitContextCache ?? false,
+      description: model.description,
+      costMultiplier: model.costMultiplier,
+      moreModel: model.moreModel === true,
+      accessible: model.accessible ?? true,
+      restrictionHint: model.restrictionHint ?? undefined,
+      isDefault: model.isDefaultText === 1,
+      isDefaultImageModel: model.isDefaultImage === 1,
+      modelType: model.modelType,
+      hideInUI: model.hideInUI ?? false,
+      iconUrl: model.iconUrl,
+      group: model.group,
+      priceIndex: model.priceIndex,
+      sortOrder: model.sortOrder,
+      tags: model.tags,
+    };
+  });
 }
 
 class AuthService {

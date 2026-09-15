@@ -2858,6 +2858,43 @@ describe("subagent registry lifecycle hardening", () => {
     expect(persistOrThrow).toHaveBeenCalled();
   });
 
+  it("does not reject cleanup after bookkeeping when the ended hook throws", async () => {
+    const warn = vi.fn();
+    const entry = createRunEntry({
+      endedAt: 4_000,
+      expectsCompletionMessage: false,
+      retainAttachmentsOnKeep: true,
+    });
+    const emitSubagentEndedHookForRun = vi.fn(async () => {
+      throw new Error("ended hook boom");
+    });
+    const controller = createLifecycleController({
+      entry,
+      warn,
+      shouldEmitEndedHookForRun: () => true,
+      emitSubagentEndedHookForRun,
+    });
+
+    await expect(
+      controller.finalizeResumedAnnounceGiveUp({
+        runId: entry.runId,
+        entry,
+        reason: "expiry",
+      }),
+    ).resolves.toBeUndefined();
+
+    expect(entry.cleanupCompletedAt).toBeTypeOf("number");
+    expect(warn).toHaveBeenCalledWith(
+      "failed to emit subagent ended hook during cleanup",
+      expect.objectContaining({
+        error: { name: "Error", message: "ended hook boom" },
+        runId: "***",
+        childSessionKey: "agent:main:…",
+        phase: "resumed-announce-give-up",
+      }),
+    );
+  });
+
   it("cleans up tracked browser sessions before subagent cleanup flow", async () => {
     const persist = vi.fn();
     const entry = createRunEntry({

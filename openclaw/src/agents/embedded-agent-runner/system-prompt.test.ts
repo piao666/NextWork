@@ -33,6 +33,27 @@ describe("buildEmbeddedSystemPrompt", () => {
     clearMemoryPluginState();
   });
 
+  it("forwards a separate runtime cwd into directory role guidance", () => {
+    const prompt = buildEmbeddedSystemPrompt({
+      workspaceDir: "/tmp/openclaw-agent",
+      runtimeCwd: "/tmp/user-project",
+      reasoningTagHint: false,
+      runtimeInfo: {
+        host: "local",
+        os: "darwin",
+        arch: "arm64",
+        node: "24",
+        model: "test",
+      },
+      tools: [],
+      userTimezone: "UTC",
+      userDate: "2026-01-05",
+    });
+
+    expect(prompt).toContain("Task working directory: /tmp/user-project");
+    expect(prompt).toContain("Agent workspace: /tmp/openclaw-agent");
+  });
+
   it("forwards provider prompt contributions into the embedded prompt", () => {
     const prompt = buildEmbeddedSystemPrompt({
       workspaceDir: "/tmp/openclaw",

@@ -1057,6 +1057,31 @@ describe("buildAgentSystemPrompt", () => {
     expect(prompt).toContain("Reminder: commit your changes in this workspace after edits.");
   });
 
+  it("separates the task working directory from the persistent agent workspace", () => {
+    const prompt = buildAgentSystemPrompt({
+      workspaceDir: "/tmp/openclaw-agent",
+      runtimeCwd: "/tmp/user-project",
+      workspaceNotes: ["Reminder: commit your changes in this workspace after edits."],
+    });
+
+    expect(prompt).toContain("## Directory Roles");
+    expect(prompt).toContain("Task working directory: /tmp/user-project");
+    expect(prompt).toContain("Agent workspace: /tmp/openclaw-agent");
+    expect(prompt).toContain("generated documents, images, build intermediates");
+    expect(prompt).toContain("MEMORY.md, and memory/**");
+    expect(prompt).toContain("commit task changes in the task working directory");
+    expect(prompt).not.toContain("\n## Workspace\n");
+  });
+
+  it("preserves workspace guidance when task cwd is not separate", () => {
+    const prompt = buildAgentSystemPrompt({ workspaceDir: "/tmp/openclaw" });
+
+    expect(prompt).toContain("## Workspace");
+    expect(prompt).toContain("Working directory: /tmp/openclaw");
+    expect(prompt).toContain("Single global file workspace");
+    expect(prompt).not.toContain("## Directory Roles");
+  });
+
   it("includes bootstrap instructions in system prompt when bootstrap is pending", () => {
     const prompt = buildAgentSystemPrompt({
       workspaceDir: "/tmp/openclaw",
@@ -2108,6 +2133,7 @@ describe("buildAgentSystemPrompt", () => {
   it("describes sandboxed runtime and elevated when allowed", () => {
     const prompt = buildAgentSystemPrompt({
       workspaceDir: "/tmp/openclaw",
+      runtimeCwd: "/tmp/user-project",
       toolNames: ["exec"],
       sandboxInfo: {
         enabled: true,
@@ -2120,6 +2146,7 @@ describe("buildAgentSystemPrompt", () => {
     });
 
     expect(prompt).toContain("Working directory: /workspace");
+    expect(prompt).not.toContain("## Directory Roles");
     expect(prompt).toContain(
       "File tools use host workspace /tmp/openclaw. exec uses container /workspace or relative workdir paths; never host paths.",
     );

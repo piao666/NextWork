@@ -11,7 +11,9 @@ import type { ConfiguredModelProviderRequest } from "./types.provider-request.js
 import type { SecretInput } from "./types.secrets.js";
 
 /** Provider API adapter ids accepted by model/provider config and schema generation. */
-export const MODEL_APIS = [
+export const LOBSTERAI_MODEL_COMPAT_API = "lobsterai-model-compat";
+
+export const MODEL_TRANSPORT_APIS = [
   "openai-completions",
   "openai-responses",
   "openai-chatgpt-responses",
@@ -24,6 +26,9 @@ export const MODEL_APIS = [
   "azure-openai-responses",
 ] as const;
 
+export const MODEL_APIS = [...MODEL_TRANSPORT_APIS, LOBSTERAI_MODEL_COMPAT_API] as const;
+
+export type ModelTransportApi = (typeof MODEL_TRANSPORT_APIS)[number];
 export type ModelApi = (typeof MODEL_APIS)[number];
 
 type SupportedOpenAICompatFields = Pick<
@@ -158,7 +163,7 @@ export type ModelDefinitionConfig = {
   /** Human-readable display name. */
   name: string;
   /** Optional API adapter override for this model. */
-  api?: ModelApi;
+  api?: ModelTransportApi;
   /** Optional base URL override for this model. */
   baseUrl?: string;
   /** Whether the model supports reasoning/thinking controls. */

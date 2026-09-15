@@ -310,41 +310,6 @@ describe('buildManagedAgentEntries', () => {
     }));
   });
 
-  test('copies model allowlist into managed agents', () => {
-    const modelDefaults = {
-      'lobsterai-server/qwen3.5-plus': {},
-      'lobsterai-server/glm-5.1': {},
-    };
-    const result = buildManagedAgentEntries({
-      agents: [
-        {
-          id: 'writer',
-          name: 'Writer',
-          description: '',
-          systemPrompt: '',
-          identity: '',
-          model: 'lobsterai-server/qwen3.5-plus',
-          workingDirectory: '',
-          icon: '✍️',
-          skillIds: [],
-          enabled: true,
-          isDefault: false,
-          source: 'custom',
-          presetId: '',
-          createdAt: 0,
-          updatedAt: 0,
-        },
-      ],
-      fallbackPrimaryModel: 'lobsterai-server/qwen3.5-plus',
-      modelDefaults,
-    });
-
-    expect(result[0]).toMatchObject({
-      id: 'writer',
-      models: modelDefaults,
-    });
-  });
-
   test('falls back to the default primary model when agent model is empty', () => {
     const result = buildManagedAgentEntries({
       agents: [

@@ -89,7 +89,7 @@ function operation(action: string, extra: Record<string, unknown> = {}) {
 async function invoke(
   request: Record<string, unknown>,
   options: {
-    method?: "sessions.goal.update" | "sessions.goal.clear";
+    method?: "sessions.goal" | "sessions.goal.update" | "sessions.goal.clear";
     client?: GatewayClient;
     commitGuard?: () => void;
   } = {},
@@ -124,6 +124,31 @@ afterEach(() => {
 });
 
 describe("typed Goal management RPCs", () => {
+  it("keeps the LobsterAI compatibility RPC as a mutation-only Goal surface", async () => {
+    await withOpenClawTestState({ scenario: "minimal" }, async () => {
+      await seedSession();
+      const result = await invoke(
+        { key: sessionKey, action: "resume", text: "continue carefully" },
+        { method: "sessions.goal" },
+      );
+
+      expect(result).toHaveBeenCalledWith(
+        true,
+        expect.objectContaining({
+          ok: true,
+          goal: expect.objectContaining({
+            id: "original-goal",
+            status: "active",
+            lastStatusNote: "continue carefully",
+          }),
+        }),
+        undefined,
+      );
+      expect(loadSessionEntry({ agentId: "main", sessionKey })?.goal?.status).toBe("active");
+      expect(resumeChat).not.toHaveBeenCalled();
+    });
+  });
+
   it("edits literal objectives without chat rows and rejects a changed retry", async () => {
     await withOpenClawTestState({ scenario: "minimal" }, async () => {
       await seedSession();

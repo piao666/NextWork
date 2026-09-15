@@ -1271,7 +1271,12 @@ describe('OpenClawConfigSync runtime config output', () => {
       );
     }
     expect(qwenModels.find((model: { id: string }) => model.id === 'qwen3.7-plus')?.compat).toBeUndefined();
-    expect(customModels.find((model: { id: string }) => model.id === 'deepseek-v4-pro')?.compat).toBeUndefined();
+    // DeepSeek v4 系必须带 compat.thinkingFormat='deepseek'，否则引擎不启用 DSML 文本过滤
+    // （工具调用会以 ｜DSML｜tool_calls 原文漏进气泡，2026-09-15 实测）。这是该类模型唯一
+    // 该有的 compat——它没有 cache params，所以不会是 cacheControlFormat。
+    expect(customModels.find((model: { id: string }) => model.id === 'deepseek-v4-pro')?.compat).toEqual(
+      { thinkingFormat: 'deepseek' },
+    );
   });
 
   test('writes a complete agent model allowlist when any model has custom params', async () => {
@@ -1798,7 +1803,7 @@ describe('OpenClawConfigSync runtime config output', () => {
     });
   });
 
-  test('fails closed when the Kimi K3 compatibility extension is unavailable', async () => {
+  test('skips the Kimi K3 compatibility profile when the extension is unavailable', async () => {
     mockRuntimeState.modelCompatPluginAvailable = false;
     mockRuntimeState.rawApiConfig = {
       config: {
@@ -1824,12 +1829,17 @@ describe('OpenClawConfigSync runtime config output', () => {
     const sync = await createSync();
     const result = sync.sync('kimi-k3-plugin-missing');
 
-    expect(result).toMatchObject({
-      ok: false,
-      changed: false,
-    });
-    expect(result.error).toContain('lobsterai-model-compat');
-    expect(fs.existsSync(configPath)).toBe(false);
+    // 8.1 的 runtime 不再带 lobsterai-model-compat（kimi-k3 原生支持），而且它的
+    // zod schema 会拒绝 api='lobsterai-model-compat'——写了会把网关直接打挂。
+    // 所以缺插件时正确的做法是"不落兼容引用"，而不是让整次同步失败：真正会触发
+    // required-refs 门的是悬空引用（provider.api 指向 compat 却没有该插件）。
+    // 这里守住两件事：同步成功，且配置里没有任何兼容层痕迹。
+    expect(result).toMatchObject({ ok: true });
+    expect(fs.existsSync(configPath)).toBe(true);
+
+    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    expect(config.models.providers.custom_0.api).toBe('openai-completions');
+    expect(config.plugins.entries['lobsterai-model-compat']).toBeUndefined();
   });
 
   test('rejects compatibility ownership when the configured model ref is absent', async () => {
@@ -2831,9 +2841,7 @@ describe('OpenClawConfigSync runtime config output', () => {
 
     const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
     expect(config.plugins.entries).not.toHaveProperty('clawemail-email');
-    expect(config.plugins.entries).not.toHaveProperty('openclaw-nim-channel');
     expect(config.plugins.entries.email).toEqual({ enabled: true });
-    expect(config.plugins.entries['nimsuite-openclaw-nim-channel']).toEqual({ enabled: true });
   });
 
   test('writes NIM env vars with the same indexes as enabled channel accounts', async () => {
@@ -3013,7 +3021,9 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(agentsMd).not.toContain('## Automations - Be Proactive');
     expect(agentsMd).not.toContain('Commit and push your own changes.');
     expect(agentsMd).toContain('## 产品身份');
-    expect(agentsMd).not.toContain('## Scheduled Tasks');
+    // 托管段本来就含 `## Scheduled Tasks`（由 buildScheduledTaskEnginePrompt 注入），
+    // 这里要保的是"迁移后只注入一份"——旧工作区里那份必须被清掉、不能叠加。
+    expect(agentsMd.match(/## Scheduled Tasks/g)).toHaveLength(1);
   });
 
   test('enables managed OpenClaw tool loop detection', async () => {

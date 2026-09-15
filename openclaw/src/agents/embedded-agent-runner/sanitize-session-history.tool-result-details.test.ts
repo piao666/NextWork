@@ -20,6 +20,51 @@ vi.mock("../../plugins/provider-hook-runtime.js", () => ({
 }));
 
 describe("sanitizeSessionHistory toolResult details stripping", () => {
+  it("drops old aborted tool-only turns while preserving recent diagnostic pairs", async () => {
+    const sm = SessionManager.inMemory();
+
+    const messages: AgentMessage[] = [];
+    for (let i = 0; i < 10; i += 1) {
+      messages.push(
+        makeAgentAssistantMessage({
+          content: [
+            { type: "toolCall", id: `call_${i}`, name: "exec", arguments: { command: "dir" } },
+          ],
+          model: "gpt-5.4",
+          stopReason: "toolUse",
+          timestamp: i * 2,
+        }),
+        {
+          role: "toolResult",
+          toolCallId: `call_${i}`,
+          toolName: "exec",
+          isError: true,
+          content: [{ type: "text", text: "Aborted" }],
+          timestamp: i * 2 + 1,
+        } as AgentMessage,
+      );
+    }
+    messages.push({
+      role: "user",
+      content: "continue",
+      timestamp: 30,
+    } satisfies UserMessage);
+
+    const sanitized = await sanitizeSessionHistory({
+      messages,
+      modelApi: "anthropic-messages",
+      provider: "anthropic",
+      modelId: "claude-opus-4-6",
+      sessionManager: sm,
+      sessionId: "test",
+    });
+
+    expect(sanitized).toHaveLength(7);
+    expect(sanitized.map((message) => message.timestamp)).toEqual([
+      14, 15, 16, 17, 18, 19, 30,
+    ]);
+  });
+
   it("strips toolResult.details so untrusted payloads are not fed back to the model", async () => {
     // details can contain raw tool metadata or untrusted data; only normalized
     // tool content should be replayed to the model.

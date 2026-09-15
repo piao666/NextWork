@@ -12,6 +12,31 @@ const {
 
 type LockPackages = Record<string, Record<string, unknown>>;
 
+function tryCreateFileSymlink(targetPath: string, linkPath: string): boolean {
+  try {
+    fs.symlinkSync(targetPath, linkPath);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'EPERM' || code === 'EACCES' || code === 'ENOTSUP') return false;
+    throw error;
+  }
+}
+
+// 本机能否创建文件符号链接：Windows 上要 SeCreateSymbolicLinkPrivilege（管理员
+// 或开发者模式），否则 EPERM。「剪枝后 .bin 里悬空的入口被清掉」这条用例的输入
+// 就是那两个链接，造不出来就只能显式跳过，不能让它在开发机上永远红着。
+const canCreateFileSymlink = ((): boolean => {
+  const probeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openclaw-host-peer-symlink-probe-'));
+  try {
+    const probeTarget = path.join(probeDir, 'target.js');
+    fs.writeFileSync(probeTarget, '');
+    return tryCreateFileSymlink(probeTarget, path.join(probeDir, 'link.js'));
+  } finally {
+    fs.rmSync(probeDir, { recursive: true, force: true });
+  }
+})();
+
 // Mirrors what npm leaves behind after installing a plugin whose required
 // `openclaw` peer was auto-installed and hoisted: the plugin's own tree
 // (alpha -> beta -> nested gamma@2, shared) plus the peer tree (openclaw,
@@ -58,8 +83,11 @@ function createPluginFixture(options: { withLockfile?: boolean } = {}): string {
 
   const binDir = path.join(pluginDir, 'node_modules', '.bin');
   fs.mkdirSync(binDir, { recursive: true });
-  fs.symlinkSync(path.join('..', 'alpha', 'cli.js'), path.join(binDir, 'alpha-cli'));
-  fs.symlinkSync(path.join('..', 'gamma', 'cli.js'), path.join(binDir, 'gamma-cli'));
+  // Windows 上创建文件符号链接需要 SeCreateSymbolicLinkPrivilege，普通账户只会
+  // 拿到 EPERM。这两个 .bin 入口是 npm 真实布局的一部分，但下面的断言都不读
+  // .bin，所以无权创建时安静跳过即可，不必因此丢掉整条用例。
+  tryCreateFileSymlink(path.join('..', 'alpha', 'cli.js'), path.join(binDir, 'alpha-cli'));
+  tryCreateFileSymlink(path.join('..', 'gamma', 'cli.js'), path.join(binDir, 'gamma-cli'));
 
   if (options.withLockfile !== false) {
     fs.writeFileSync(
@@ -100,7 +128,7 @@ describe('openclaw-plugin-host-peer-leftovers', () => {
     fs.rmSync(pluginDir, { recursive: true, force: true });
   });
 
-  test('prunes the leftover tree and keeps the plugin dependencies intact', () => {
+  test.skipIf(!canCreateFileSymlink)('prunes the leftover tree and keeps the plugin dependencies intact', () => {
     const pluginDir = createPluginFixture();
     const nodeModulesDir = path.join(pluginDir, 'node_modules');
 

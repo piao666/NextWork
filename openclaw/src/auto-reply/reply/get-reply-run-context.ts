@@ -84,6 +84,7 @@ export async function prepareReplyRunContext(params: RunPreparedReplyParams) {
     sessionKey,
     storePath,
     workspaceDir: configuredWorkspaceDir,
+    cwd: configuredCwd,
     sessionEntryHandle,
     sessionStore,
   } = params;
@@ -469,6 +470,7 @@ export async function prepareReplyRunContext(params: RunPreparedReplyParams) {
     startupContextPrelude,
     softResetTail,
     workspaceDir,
+    cwd: configuredCwd,
     skillsWorkspaceDir: configuredWorkspaceDir,
     baseBodyFinal,
     hasUserBody,

@@ -150,15 +150,11 @@ function hasActiveRuntimeWebFetchProviderSurface(
 function hasRuntimeWebToolConfigSurface(config: OpenClawConfig): boolean {
   const web = config.tools?.web;
   const defaults = config.secrets?.defaults;
-  const fetchExplicitlyDisabled =
-    web &&
-    typeof web === "object" &&
-    !Array.isArray(web) &&
-    typeof (web as Record<string, unknown>).fetch === "object" &&
-    (web as { fetch?: { enabled?: unknown } }).fetch?.enabled === false;
+  const searchExplicitlyDisabled = web?.search?.enabled === false;
+  const fetchExplicitlyDisabled = web?.fetch?.enabled === false;
   if (web && typeof web === "object" && !Array.isArray(web)) {
     const webRecord = web as Record<string, unknown>;
-    if ("search" in webRecord) {
+    if ("search" in webRecord && !searchExplicitlyDisabled) {
       return true;
     }
     if (

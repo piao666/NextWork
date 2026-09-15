@@ -90,6 +90,33 @@ const CHAT_STATE_BY_TERMINAL_CLASSIFICATION = {
   failure: "error",
 } as const;
 const RESTART_RECOVERY_LIFECYCLE_PHASES = new Set(["start", "end", "error"]);
+const SAFE_CHAT_ERROR_METADATA_KEYS = [
+  "provider",
+  "model",
+  "failoverReason",
+  "providerRuntimeFailureKind",
+  "providerErrorType",
+  "httpCode",
+  "rawErrorHash",
+  "rawErrorFingerprint",
+  "requestIdHash",
+] as const;
+
+function extractSafeChatErrorMetadata(data: unknown): Record<string, string> | undefined {
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    return undefined;
+  }
+
+  const source = data as Record<string, unknown>;
+  const metadata: Record<string, string> = {};
+  for (const key of SAFE_CHAT_ERROR_METADATA_KEYS) {
+    const value = source[key];
+    if (typeof value === "string" && value.trim()) {
+      metadata[key] = value;
+    }
+  }
+  return Object.keys(metadata).length > 0 ? metadata : undefined;
+}
 
 function readChatRunStartupPhase(value: unknown): ChatRunStartupPhase | undefined {
   switch (value) {
@@ -773,6 +800,7 @@ export function createAgentEventHandler({
               firstAssistantTimingEntry: finished,
               abortErrorMessage: readToolValidationErrorSummary(evt.data?.toolErrorSummary),
               yielded: yieldedWaiting ? true : undefined,
+              errorMetadata: extractSafeChatErrorMetadata(evt.data),
             },
           );
         }
@@ -1130,6 +1158,7 @@ export function createAgentEventHandler({
       firstAssistantTimingEntry?: ChatRunEntry;
       abortErrorMessage?: string;
       yielded?: true;
+      errorMetadata?: Record<string, string>;
     },
   ) => {
     const { text, shouldSuppressSilent } = resolveBufferedChatTextState(clientRunId, sourceRunId, {
@@ -1180,6 +1209,7 @@ export function createAgentEventHandler({
       errorMessage: error ? formatForLog(error) : undefined,
       ...(errorKind && { errorKind }),
       ...(stopReason && { stopReason }),
+      ...opts?.errorMetadata,
     };
     sendChatPayload(sessionKey, payload, opts);
   };

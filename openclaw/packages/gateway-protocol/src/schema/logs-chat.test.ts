@@ -103,4 +103,11 @@ describe("ChatSendParamsSchema", () => {
     ).toBe(true);
     expect(Value.Check(ChatSendParamsSchema, { ...send, unknown: true })).toBe(false);
   });
+
+  it("accepts explicit skill filters while preserving the empty-list semantic", () => {
+    expect(Value.Check(ChatSendParamsSchema, { ...send, skillFilter: ["xlsx"] })).toBe(true);
+    expect(Value.Check(ChatSendParamsSchema, { ...send, skillFilter: [] })).toBe(true);
+    expect(Value.Check(ChatSendParamsSchema, { ...send, skillFilter: [""] })).toBe(false);
+    expect(Value.Check(ChatSendParamsSchema, { ...send, skillFilter: "xlsx" })).toBe(false);
+  });
 });

@@ -555,6 +555,51 @@ describe("listReadOnlyChannelPluginsForConfig", () => {
     });
   });
 
+  it("resolves SDK imports made by a setup doctor after native loading returns", async () => {
+    const hostRoot = makePluginLoaderTempDir();
+    const sdkDir = path.join(hostRoot, "dist", "plugin-sdk");
+    const pluginDir = path.join(hostRoot, "third-party-extensions", "external-chat");
+    fs.mkdirSync(sdkDir, { recursive: true });
+    fs.mkdirSync(pluginDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(hostRoot, "package.json"),
+      JSON.stringify({
+        name: "openclaw",
+        type: "module",
+        bin: { openclaw: "./openclaw.mjs" },
+        exports: { "./plugin-sdk/channel-outbound": "./dist/plugin-sdk/channel-outbound.js" },
+      }),
+    );
+    fs.writeFileSync(path.join(hostRoot, "openclaw.mjs"), "// fixture host\n");
+    fs.writeFileSync(
+      path.join(sdkDir, "channel-outbound.js"),
+      'export const doctorWarning = "SDK resolved after setup";\n',
+    );
+    const fixture = writeExternalSetupChannelPlugin({ pluginDir });
+    fs.appendFileSync(
+      path.join(pluginDir, "setup-entry.cjs"),
+      '\nmodule.exports.plugin.doctor = { collectPreviewWarnings: async () => (await import("./doctor.mjs")).warnings };\n',
+    );
+    fs.writeFileSync(
+      path.join(pluginDir, "doctor.mjs"),
+      'import { doctorWarning } from "openclaw/plugin-sdk/channel-outbound";\nexport const warnings = [doctorWarning];\n',
+    );
+    const cfg = createExternalChannelTestConfig({ pluginDir });
+    const plugins = listReadOnlyChannelPluginsForConfig(cfg, {
+      env: { ...process.env },
+      includePersistedAuthState: false,
+      includeSetupFallbackPlugins: true,
+    });
+
+    expectExternalChatSetupOnlyPluginLoaded({ plugins, ...fixture });
+    expect(fs.existsSync(path.join(pluginDir, "node_modules", "openclaw"))).toBe(false);
+    const doctor = plugins.find((plugin) => plugin.id === "external-chat")?.doctor;
+    expect(doctor?.collectPreviewWarnings).toBeTypeOf("function");
+    await expect(
+      doctor!.collectPreviewWarnings!({ cfg, doctorFixCommand: "openclaw doctor --fix" }),
+    ).resolves.toEqual(["SDK resolved after setup"]);
+  });
+
   it("uses activation source config to discover channel setup metadata after secret stripping", () => {
     const { pluginDir, fullMarker, setupMarker } = writeExternalSetupChannelPlugin();
     const plugins = listReadOnlyChannelPluginsForConfig(

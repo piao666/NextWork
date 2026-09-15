@@ -12,6 +12,7 @@ import type { MemoryCoreRuntimeHost } from "./src/memory/runtime-host.js";
 const closeMemorySearchManagerMock = vi.hoisted(() => vi.fn(async () => {}));
 const getMemorySearchManagerMock = vi.hoisted(() => vi.fn(async () => null));
 const authorizeSearchHitsMock = vi.hoisted(() => vi.fn(async ({ hits }) => hits));
+const probeProjectMemoryPresenceMock = vi.hoisted(() => vi.fn(async () => "none" as const));
 const createMemoryRuntimeMock = vi.hoisted(() =>
   vi.fn((_host: MemoryCoreRuntimeHost = {}) => ({
     authorizeSearchHits: authorizeSearchHitsMock,
@@ -28,6 +29,10 @@ vi.mock("./src/runtime-provider.js", () => ({
     closeMemorySearchManager: closeMemorySearchManagerMock,
     getMemorySearchManager: getMemorySearchManagerMock,
   },
+}));
+
+vi.mock("./src/project-memory-probe.js", () => ({
+  probeProjectMemoryPresence: probeProjectMemoryPresenceMock,
 }));
 
 import plugin from "./index.js";
@@ -366,6 +371,19 @@ describe("memory-core plugin runtime registration", () => {
       }),
     );
 
+    expect(createMemoryRuntimeMock).not.toHaveBeenCalled();
+    expect(getMemorySearchManagerMock).not.toHaveBeenCalled();
+  });
+
+  it("probes project memory without loading the full manager runtime", async () => {
+    const runtime = registerMemoryCoreRuntime();
+    const cfg = {} as OpenClawConfig;
+
+    await expect(runtime.probeProjectMemoryPresence?.({ cfg, agentId: "main" })).resolves.toBe(
+      "none",
+    );
+
+    expect(probeProjectMemoryPresenceMock).toHaveBeenCalledWith({ cfg, agentId: "main" });
     expect(createMemoryRuntimeMock).not.toHaveBeenCalled();
     expect(getMemorySearchManagerMock).not.toHaveBeenCalled();
   });

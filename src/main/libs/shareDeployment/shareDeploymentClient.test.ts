@@ -99,7 +99,7 @@ describe('deployment response normalization', () => {
       'https://server.test',
       'https://server.test/s',
       async () => new Response(
-        JSON.stringify({ code: 0, data }),
+        JSON.stringify({ code: 200, data }),
         { status: 200, headers: { 'Content-Type': 'application/json' } },
       ),
       String(data.deploymentId),

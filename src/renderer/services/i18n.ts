@@ -5079,6 +5079,13 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     engineStartingTitle: 'Starting AI engine',
     engineStartingSlowHint:
       'Preparing the runtime or recovering the gateway. First launch and upgrades may take longer.',
+    engineStartingTipLabel: 'Tip',
+    engineStartingTip1: 'Ask the AI to generate HTML, SVG or Mermaid diagrams — the side panel previews them live',
+    engineStartingTip2: 'Turn on the Word, Excel or PPT skill and the AI can produce office documents directly',
+    engineStartingTip3: 'Use Scheduled Tasks to have the AI run routine work at fixed times',
+    engineStartingTip4: 'Connect WeChat, Feishu or DingTalk to summon the AI from your chat app',
+    engineStartingTip5: 'Say "remember …" and important details go into long-term memory for later chats',
+    engineStartingTip6: 'The AI asks for your confirmation before sensitive actions, so you can hand things over safely',
     engineRestartingHint: 'Engine is restarting, please wait...',
     coworkOpenClawQuickRepair: 'Quick Repair',
     coworkOpenClawErrorRepairHint:
@@ -7892,6 +7899,9 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
 class I18nService {
   private currentLanguage: LanguageType = 'zh';
   private listeners = new Set<() => void>();
+  // 应用可能在超时某次 IPC 调用后重开一轮初始化；只有最新那轮才能改语言、
+  // 落盘和启动屏提示，晚到的旧轮必须原样退场（见 initialize/setLanguage）。
+  private initializeGeneration = 0;
 
   constructor() {
     // 默认使用中文
@@ -7900,6 +7910,10 @@ class I18nService {
 
   // 初始化语言设置
   async initialize(): Promise<void> {
+    const initializeGeneration = ++this.initializeGeneration;
+    let nextLanguage: LanguageType = 'en';
+    let configUpdate: { language?: LanguageType; language_initialized?: boolean } | undefined;
+
     try {
       const config = configService.getConfig();
 
@@ -7914,10 +7928,10 @@ class I18nService {
         if (hasCustomLanguage) {
           // 旧用户已手动设置过语言(非默认值),保留他们的设置
           console.log(`[i18n] Legacy user detected with custom language: ${config.language}`);
-          this.currentLanguage = config.language;
-          configService.updateConfig({
+          nextLanguage = config.language;
+          configUpdate = {
             language_initialized: true,
-          });
+          };
         } else {
           // 新用户或使用默认中文的旧用户:检测系统语言
           try {
@@ -7928,41 +7942,64 @@ class I18nService {
               `[i18n] First run detected. System locale: ${systemLocale}, default language: ${defaultLanguage}`,
             );
 
-            this.currentLanguage = defaultLanguage;
+            nextLanguage = defaultLanguage;
 
             // 保存语言配置和初始化标记
-            configService.updateConfig({
+            configUpdate = {
               language: defaultLanguage,
               language_initialized: true,
-            });
+            };
           } catch (error) {
-            console.error('Failed to get system locale:', error);
+            console.error('[i18n] Failed to get system locale:', error);
             // 如果获取系统语言失败,默认使用英文
-            this.currentLanguage = 'en';
-            configService.updateConfig({
+            nextLanguage = 'en';
+            configUpdate = {
               language: 'en',
               language_initialized: true,
-            });
+            };
           }
         }
       } else {
         // 非首次启动:使用已保存的语言配置
         if (config.language && (config.language === 'zh' || config.language === 'en')) {
-          this.currentLanguage = config.language;
+          nextLanguage = config.language;
         } else {
           // 如果配置无效,fallback 到英文
-          this.currentLanguage = 'en';
-          configService.updateConfig({
+          nextLanguage = 'en';
+          configUpdate = {
             language: 'en',
-          });
+          };
         }
       }
     } catch (error) {
-      console.error('Failed to initialize language:', error);
+      console.error('[i18n] Failed to initialize language:', error);
       // 默认使用英文
-      this.currentLanguage = 'en';
+      nextLanguage = 'en';
     }
-    this.persistLanguageHint(this.currentLanguage);
+
+    // 只允许最新一轮初始化落地：期间用户手动选过语言、或应用重开了一轮，
+    // 这一轮的结果就已经过期，不能再覆盖。
+    if (initializeGeneration !== this.initializeGeneration) {
+      return;
+    }
+
+    this.applyLanguage(nextLanguage);
+    this.persistLanguageHint(nextLanguage);
+    if (configUpdate) {
+      try {
+        await configService.updateConfig(configUpdate);
+      } catch (error) {
+        console.error('[i18n] Failed to persist initialized language:', error);
+      }
+    }
+  }
+
+  private applyLanguage(language: LanguageType): void {
+    const hasChanged = this.currentLanguage !== language;
+    this.currentLanguage = language;
+    if (hasChanged) {
+      this.listeners.forEach(listener => listener());
+    }
   }
 
   // 持久化语言提示，供 index.html 的启动屏在下次启动时读取
@@ -7985,24 +8022,23 @@ class I18nService {
 
   // 设置语言
   setLanguage(language: LanguageType, options: { persist?: boolean } = {}): void {
+    // 用户显式选择（或修复流程应用已存配置）优先于任何还在途中的系统语言查询。
+    this.initializeGeneration += 1;
     const { persist = true } = options;
-    const hasChanged = this.currentLanguage !== language;
-    this.currentLanguage = language;
+    this.applyLanguage(language);
 
-    if (hasChanged) {
-      this.listeners.forEach(listener => listener());
-    }
+    // 启动屏提示只是轻量 localStorage 写入；即使调用方要求 persist:false
+    // （不想再写一次 config），这个提示也该刷新。
+    this.persistLanguageHint(language);
 
     if (!persist) {
       return;
     }
 
-    // 更新配置
+    // 更新配置；只提交语言字段，避免用旧快照覆盖并发设置修改。
     try {
-      const config = configService.getConfig();
-      configService.updateConfig({
-        ...config,
-        language,
+      void configService.updateConfig({ language }).catch((error) => {
+        console.error('[i18n] Failed to save language setting:', error);
       });
     } catch (error) {
       console.error('Failed to save language setting:', error);

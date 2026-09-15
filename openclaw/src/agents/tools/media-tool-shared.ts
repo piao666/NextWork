@@ -88,6 +88,7 @@ type TaskRunDetailHandle = {
 
 type MediaToolLocalRootOptions = {
   workspaceOnly?: boolean;
+  containmentRoot?: string;
   cfg?: OpenClawConfig;
   channelId?: string | null;
   accountId?: string | null;
@@ -549,13 +550,14 @@ function resolveMediaToolLocalRoots(
   options?: MediaToolLocalRootOptions,
 ): string[] {
   const workspaceDir = normalizeWorkspaceDir(workspaceDirRaw);
+  const containmentRoot = normalizeWorkspaceDir(options?.containmentRoot);
   if (options?.workspaceOnly) {
-    return workspaceDir ? [workspaceDir] : [];
+    return containmentRoot ? [containmentRoot] : workspaceDir ? [workspaceDir] : [];
   }
   // Channel inbound attachment roots stay separate: those paths are scoped to inbound media
   // access, not broad host-local file reads.
   const roots = getDefaultLocalRootsCore();
-  return uniqueStrings([...roots, ...(workspaceDir ? [workspaceDir] : [])]);
+  return uniqueStrings(roots.concat(workspaceDir ?? [], containmentRoot ?? []));
 }
 
 /**

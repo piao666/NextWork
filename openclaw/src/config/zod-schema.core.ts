@@ -13,7 +13,7 @@ import {
 } from "../secrets/ref-contract.js";
 import { isBuiltInModelProviderOverlayId } from "./model-provider-config.js";
 import type { ModelCompatConfig } from "./types.models.js";
-import { MODEL_APIS, MODEL_THINKING_FORMATS } from "./types.models.js";
+import { MODEL_APIS, MODEL_THINKING_FORMATS, MODEL_TRANSPORT_APIS } from "./types.models.js";
 import { ENV_SECRET_REF_ID_RE } from "./types.secrets.js";
 import { createAllowDenyChannelRulesSchema } from "./zod-schema.allowdeny.js";
 import { sensitive } from "./zod-schema.sensitive.js";
@@ -263,6 +263,7 @@ const ModelApiSchema = z.enum(MODEL_APIS, {
       ? `"${LEGACY_OPENAI_CODEX_RESPONSES_API}" is a removed api id; use "${OPENAI_CHATGPT_RESPONSES_API}"`
       : undefined,
 });
+const ModelTransportApiSchema = z.enum(MODEL_TRANSPORT_APIS);
 
 const RoutingPercentileCutoffsSchema = z
   .object({
@@ -480,7 +481,7 @@ const ModelDefinitionSchema = z
   .object({
     id: z.string().min(1),
     name: z.string().min(1),
-    api: ModelApiSchema.optional(),
+    api: ModelTransportApiSchema.optional(),
     baseUrl: z.string().min(1).optional(),
     reasoning: z.boolean().optional(),
     input: z

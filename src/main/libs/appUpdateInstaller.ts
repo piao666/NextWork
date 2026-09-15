@@ -1156,32 +1156,18 @@ async function installMacDmg(dmgPath: string, expectedVersion?: string): Promise
       mountPoint,
       dmgPath,
     });
-    // The helper owns the mounted DMG and downloaded file from this point on.
-    // Quit before replacing the app bundle so the running process never reads
-    // resources from a half-replaced /Applications/NextWork.app.
+    // The helper owns the mounted DMG, the downloaded file and the relaunch
+    // from this point on: the script detaches the image, removes the DMG and
+    // starts the new bundle once the copy lands. Doing any of that here races
+    // the helper — unlinking the DMG removes the source it still needs, and
+    // app.relaunch() would start a second instance next to the helper's own.
     mountPoint = null;
     attachedDevEntries = [];
     await removeMountDirBestEffort(explicitMountDir);
     explicitMountDir = null;
-// Clean up downloaded DMG
-    try {
-      await fs.promises.unlink(dmgPath);
-    } catch {
-      // Best effort
-    }
 
-    // Relaunch from the new app location
-    const executablePath = path.join(targetApp, 'Contents', 'MacOS');
-    const execEntries = await fs.promises.readdir(executablePath);
-    const executable = execEntries[0]; // Should be the app executable
-
-    if (executable) {
-      console.log(`[AppUpdate] Relaunching: ${path.join(executablePath, executable)}`);
-      app.relaunch({ execPath: path.join(executablePath, executable) });
-    } else {
-      console.log('[AppUpdate] Relaunching (default)');
-      app.relaunch();
-    }
+    // Quit before replacing the app bundle so the running process never reads
+    // resources from a half-replaced /Applications/NextWork.app.
     quitAppWithoutConfirmation('macOS update install');
   } catch (error) {
     console.error('[AppUpdate] macOS install error:', error);

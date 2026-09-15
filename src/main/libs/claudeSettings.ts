@@ -195,6 +195,8 @@ const serializeServerModelMetadata = (
       supportsImage: model.supportsImage,
       supportsVideo: model.supportsVideo,
       supportsThinking: model.supportsThinking,
+      thinkingConfig: model.thinkingConfig,
+      requestCapabilities: model.requestCapabilities,
       supportsToolCalling: model.supportsToolCalling,
       agenticReady: model.agenticReady,
       contextWindow: model.contextWindow,
@@ -220,6 +222,8 @@ const getComparableServerModelMetadata = (
   supportsImage: meta.supportsImage,
   supportsVideo: meta.supportsVideo,
   supportsThinking: meta.supportsThinking,
+  thinkingConfig: meta.thinkingConfig,
+  requestCapabilities: meta.requestCapabilities,
   supportsToolCalling: meta.supportsToolCalling,
   agenticReady: meta.agenticReady,
   contextWindow: meta.contextWindow,
@@ -258,6 +262,10 @@ export function updateServerModelMetadata(models: ServerModelMetadataInput[]): b
       contextWindow: model.contextWindow,
       maxTokens: model.maxTokens,
     }, runtimeProfile);
+    const thinkingConfig = runtimeMetadata.supportsThinking === true
+      ? parseModelThinkingConfig(model.thinkingConfig)
+      : undefined;
+    const requestCapabilities = parseLobsterAIRequestCapabilities(model.requestCapabilities);
 
     nextCache.set(modelId, {
       modelName: model.modelName,
@@ -270,6 +278,8 @@ export function updateServerModelMetadata(models: ServerModelMetadataInput[]): b
       supportsImage: runtimeMetadata.supportsImage,
       supportsVideo: runtimeMetadata.supportsVideo,
       supportsThinking: runtimeMetadata.supportsThinking,
+      thinkingConfig,
+      requestCapabilities,
       supportsToolCalling: model.supportsToolCalling,
       agenticReady: model.agenticReady,
       contextWindow: runtimeMetadata.contextWindow,
@@ -314,6 +324,8 @@ export function getAllServerModelMetadata(): ServerModelMetadata[] {
     supportsImage: meta.supportsImage,
     supportsVideo: meta.supportsVideo,
     supportsThinking: meta.supportsThinking,
+    thinkingConfig: meta.thinkingConfig,
+    requestCapabilities: meta.requestCapabilities,
     supportsToolCalling: meta.supportsToolCalling,
     agenticReady: meta.agenticReady,
     contextWindow: meta.contextWindow,
@@ -341,6 +353,8 @@ export function getServerModelMetadata(modelId: string): ServerModelMetadata | n
     supportsImage: metadata.supportsImage,
     supportsVideo: metadata.supportsVideo,
     supportsThinking: metadata.supportsThinking,
+    thinkingConfig: metadata.thinkingConfig,
+    requestCapabilities: metadata.requestCapabilities,
     supportsToolCalling: metadata.supportsToolCalling,
     agenticReady: metadata.agenticReady,
     contextWindow: metadata.contextWindow,

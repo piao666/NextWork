@@ -30,6 +30,7 @@ import InformationCircleIcon from '../icons/InformationCircleIcon';
 import MarkdownContent from '../MarkdownContent';
 import ActivityGroupBlock from './ActivityGroupBlock';
 import AssistantMessageItem from './AssistantMessageItem';
+import EnginePreparingPanel from './EnginePreparingPanel';
 import MediaPollingIndicator from './MediaPollingIndicator';
 import { MessageCopyButton } from './MessageActionButton';
 import {
@@ -399,6 +400,11 @@ const AssistantTurnBlock: React.FC<{
   onAdjustPlan?: (messageId: string) => void;
   renderToolGroupFooter?: (group: ToolGroupItem) => React.ReactNode;
   showTypingIndicator?: boolean;
+  /**
+   * 引擎还在启动窗口期（消息正排队等引擎就绪）。此时把跳动的圆点换成
+   * "环境准备中"面板 —— 冷启动要 20～40 秒，只转圈会被当成卡死。
+   */
+  enginePreparing?: boolean;
   activityTimeline?: CoworkActivityTimelineEntry[];
   subagents?: SubagentSessionSummary[];
   showCopyButtons?: boolean;
@@ -421,6 +427,7 @@ const AssistantTurnBlock: React.FC<{
   onAdjustPlan,
   renderToolGroupFooter,
   showTypingIndicator = false,
+  enginePreparing = false,
   activityTimeline = [],
   subagents = [],
   showCopyButtons = true,
@@ -785,6 +792,8 @@ const AssistantTurnBlock: React.FC<{
                 placement={RuntimeActivityPlacement.Execution}
                 subagents={subagents}
               />
+            ) : enginePreparing ? (
+              <EnginePreparingPanel />
             ) : (showTypingIndicator || showActivityIndicator || isStreamingTurn) ? (
               <TypingDots />
             ) : null}

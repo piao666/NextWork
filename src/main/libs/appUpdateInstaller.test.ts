@@ -691,7 +691,9 @@ describe('macOS DMG install', () => {
         } else if (cmd.startsWith('plutil -extract CFBundleShortVersionString raw')) {
           finish(null, '2.0.0');
         } else if (cmd.startsWith('lipo -archs')) {
-          finish(null, 'arm64');
+          // 产品用宿主 process.arch 换算出的期望架构校验包（x64 → x86_64），
+          // 所以 mock 必须跟着宿主走，否则在 x64 机器上必然被判架构不符。
+          finish(null, process.arch === 'x64' ? 'x86_64' : process.arch);
         } else {
           finish(null, '');
         }
@@ -764,9 +766,9 @@ describe('macOS DMG install', () => {
     expect(detachCommands).toHaveLength(0);
     expect(fs.promises.unlink).not.toHaveBeenCalled();
     expect(cpMocks.execFile).not.toHaveBeenCalled();
-expect(mocks.relaunch).toHaveBeenCalledExactlyOnceWith({
-      execPath: `${TARGET_APP}/Contents/MacOS/NextWork`,
-    });
+    // 重启由 helper 脚本负责（复制完成后它自己启动新 bundle），主进程不再
+    // app.relaunch()，否则会和 helper 抢着开第二个实例。
+    expect(mocks.relaunch).not.toHaveBeenCalled();
     expect(mocks.quit).toHaveBeenCalledOnce();
     expect(mocks.openPath).not.toHaveBeenCalled();
     expect(fs.promises.mkdir).not.toHaveBeenCalled();
@@ -940,8 +942,13 @@ expect(mocks.relaunch).toHaveBeenCalledExactlyOnceWith({
 
 describe('update download cache', () => {
   let tmpDir: string;
+  const originalPlatform = process.platform;
 
   beforeEach(() => {
+    // 这里的 fixture 是 macOS 的 .dmg 包，而 downloadUpdate 在 win32 上会强制
+    // Windows 安装包 URL 策略（只认 .exe），不钉平台就会在 Windows 宿主上被
+    // update-url-untrusted 拦掉。本 describe 测的是 userData 下的落盘命名。
+    Object.defineProperty(process, 'platform', { value: 'darwin' });
     mocks.getPath.mockReset();
     mocks.fetch.mockReset();
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nextwork-update-download-test-'));
@@ -952,6 +959,7 @@ describe('update download cache', () => {
   });
 
   afterEach(() => {
+    Object.defineProperty(process, 'platform', { value: originalPlatform });
     fs.rmSync(tmpDir, { recursive: true, force: true });
     vi.restoreAllMocks();
   });

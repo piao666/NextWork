@@ -615,6 +615,14 @@ contextBridge.exposeInMainWorld('electron', {
     }>,
     appendDirectReply: (options: { sessionId: string; content: string; error?: string }) =>
       ipcRenderer.invoke('cowork:session:appendDirectReply', options) as Promise<{ ok: boolean }>,
+    /**
+     * 首次直连总开关（引擎启动窗口期的模型直连）。
+     * 0915 领导评审：这条通道的能力与任务判定口径都和引擎路径不一致（无工具/
+     * 技能/工作目录，任务程度判定用的是业务模型而非意图分类器），默认关闭 ——
+     * 首次加载改为与新建对话相同的排队等待。代码保留备查，暂不删除；
+     * 需要做对照实验时设 COWORK_DIRECT_TIER1=1 后重启。
+     */
+    directTier1Enabled: process.env.COWORK_DIRECT_TIER1 === '1',
     getSessionSearchMessages: (options: {
       sessionId: string;
       limit?: number;

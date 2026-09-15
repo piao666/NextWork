@@ -82,6 +82,8 @@ type ProviderAuthWarmWorkerRunner = (params: {
 
 const PROVIDER_AUTH_WARM_WORKER_TIMEOUT_MS = 120_000;
 const PROVIDER_AUTH_WARM_CANCEL_POLL_MS = 25;
+// Give Electron-hosted workers time to exit cooperatively after posting a result.
+const PROVIDER_AUTH_WARM_EXIT_GRACE_MS = 2_000;
 
 const configFingerprintCache = new WeakMap<OpenClawConfig, string>();
 /** Clears process-current warmed provider auth state. */
@@ -653,7 +655,13 @@ function runProviderAuthWarmWorker(params: {
     }, PROVIDER_AUTH_WARM_CANCEL_POLL_MS);
     cancelTimer.unref?.();
     worker.once("message", (message: unknown) => {
-      void worker.terminate();
+      const terminateFallback = setTimeout(() => {
+        void worker.terminate();
+      }, PROVIDER_AUTH_WARM_EXIT_GRACE_MS);
+      terminateFallback.unref?.();
+      worker.once("exit", () => {
+        clearTimeout(terminateFallback);
+      });
       finish(() => {
         if (handle.cancelled) {
           resolve({ agents: [] });

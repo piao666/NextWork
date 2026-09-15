@@ -18,6 +18,7 @@ const getMemorySearchManagerMock = vi.hoisted(() =>
 );
 const filterMemorySearchHitsBySessionVisibilityMock = vi.hoisted(() => vi.fn());
 const configureMemoryCoreDreamingStateMock = vi.hoisted(() => vi.fn());
+const probeProjectMemoryPresenceMock = vi.hoisted(() => vi.fn(async () => "none" as const));
 
 vi.mock("./memory/index.js", () => ({
   closeAllMemorySearchManagers: vi.fn(async () => {}),
@@ -33,9 +34,23 @@ vi.mock("./dreaming-state.js", () => ({
   configureMemoryCoreDreamingState: configureMemoryCoreDreamingStateMock,
 }));
 
+vi.mock("./project-memory-probe.js", () => ({
+  probeProjectMemoryPresence: probeProjectMemoryPresenceMock,
+}));
+
 import { createMemoryRuntime, memoryRuntime } from "./runtime-provider.js";
 
 describe("memoryRuntime", () => {
+  it("exposes the lightweight project-memory probe", async () => {
+    const cfg = {} as OpenClawConfig;
+
+    await expect(
+      memoryRuntime.probeProjectMemoryPresence?.({ cfg, agentId: "main" }),
+    ).resolves.toBe("none");
+    expect(probeProjectMemoryPresenceMock).toHaveBeenCalledWith({ cfg, agentId: "main" });
+    expect(getMemorySearchManagerMock).not.toHaveBeenCalled();
+  });
+
   it("preserves manager debug metadata", async () => {
     const cfg = {} as OpenClawConfig;
 

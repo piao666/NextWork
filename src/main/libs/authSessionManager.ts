@@ -10,6 +10,7 @@ import {
   AuthSessionStatus,
   type AuthSessionStatus as AuthSessionStatusValue,
 } from '../../shared/auth/constants';
+import { EnterpriseApiErrorCode } from '../../shared/enterpriseAccount/constants';
 
 export type AuthTokens = {
   accessToken: string;
@@ -54,7 +55,13 @@ type PendingRefresh = {
 };
 
 const DEFAULT_REFRESH_TIMEOUT_MS = 15_000;
-const TERMINAL_REFRESH_ERROR_CODES = new Set([40100, 40101]);
+// 41602（企业成员已被移出/本地企业上下文失效）必须走终态失败：继续重试只会
+// 拿着已失效的企业上下文反复打刷新接口，客户端该做的是登出并让用户重新登录。
+const TERMINAL_REFRESH_ERROR_CODES = new Set([
+  40100,
+  40101,
+  EnterpriseApiErrorCode.NotMember,
+]);
 
 function readNumber(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined;

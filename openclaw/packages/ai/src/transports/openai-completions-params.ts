@@ -18,7 +18,10 @@ import {
   reconcileOpenAICompletionsToolChoice,
 } from "../providers/openai-tool-projection.js";
 import { normalizeOpenAIStrictToolParameters } from "../providers/openai-tool-schema.js";
-import { stripSystemPromptCacheBoundary } from "../utils/system-prompt-cache-boundary.js";
+import {
+  splitSystemPromptCacheBoundary,
+  stripSystemPromptCacheBoundary,
+} from "../utils/system-prompt-cache-boundary.js";
 import { resolveOpenAIStrictToolSetting, resolveProviderEndpoint } from "./host-policy.js";
 import { resolveMaxTokensParam } from "./model-max-tokens-params.js";
 import { emitModelTransportDebug } from "./model-transport-debug.js";
@@ -289,6 +292,97 @@ function convertTools(
   };
 }
 
+type OpenAICompatCacheControl = {
+  type: "ephemeral";
+  ttl?: "1h";
+};
+
+function resolveAnthropicCacheControl(
+  compat: ReturnType<typeof getCompat>,
+  cacheRetention: ReturnType<typeof resolveCacheRetention>,
+): OpenAICompatCacheControl | undefined {
+  if (compat.cacheControlFormat !== "anthropic" || cacheRetention === "none") {
+    return undefined;
+  }
+  return {
+    type: "ephemeral",
+    ...(cacheRetention === "long" && compat.supportsLongCacheRetention ? { ttl: "1h" } : {}),
+  };
+}
+
+function addCacheControlToTextContent(
+  message: Record<string, unknown>,
+  cacheControl: OpenAICompatCacheControl,
+): boolean {
+  const content = message.content;
+  if (typeof content === "string") {
+    if (content.length === 0) {
+      return false;
+    }
+    const split = splitSystemPromptCacheBoundary(content);
+    message.content = split
+      ? [
+          ...(split.stablePrefix
+            ? [{ type: "text", text: split.stablePrefix, cache_control: cacheControl }]
+            : []),
+          ...(split.dynamicSuffix ? [{ type: "text", text: split.dynamicSuffix }] : []),
+        ]
+      : [{ type: "text", text: content, cache_control: cacheControl }];
+    return true;
+  }
+  if (!Array.isArray(content)) {
+    return false;
+  }
+  for (let i = content.length - 1; i >= 0; i--) {
+    const part = content[i];
+    if (part && typeof part === "object" && "type" in part && part.type === "text") {
+      (part as Record<string, unknown>).cache_control = cacheControl;
+      return true;
+    }
+  }
+  return false;
+}
+
+function applyAnthropicCacheControl(
+  messages: unknown,
+  tools: unknown,
+  cacheControl: OpenAICompatCacheControl,
+  cacheOptOutIndexes: ReadonlySet<number>,
+): void {
+  if (Array.isArray(messages)) {
+    for (const message of messages) {
+      if (
+        message &&
+        typeof message === "object" &&
+        "role" in message &&
+        (message.role === "system" || message.role === "developer")
+      ) {
+        addCacheControlToTextContent(message as Record<string, unknown>, cacheControl);
+        break;
+      }
+    }
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const message = messages[i];
+      if (
+        !cacheOptOutIndexes.has(i) &&
+        message &&
+        typeof message === "object" &&
+        "role" in message &&
+        (message.role === "user" || message.role === "assistant") &&
+        addCacheControlToTextContent(message as Record<string, unknown>, cacheControl)
+      ) {
+        break;
+      }
+    }
+  }
+  if (Array.isArray(tools)) {
+    const lastTool = tools.at(-1);
+    if (lastTool && typeof lastTool === "object") {
+      (lastTool as Record<string, unknown>).cache_control = cacheControl;
+    }
+  }
+}
+
 export function buildOpenAICompletionsParams(
   model: OpenAIModeModel,
   context: Context,
@@ -296,18 +390,23 @@ export function buildOpenAICompletionsParams(
 ) {
   const compat = getCompat(model);
   const compatDetection = detectOpenAICompletionsCompat(model);
-  const completionsContext = context.systemPrompt
+  const cacheRetention = resolveCacheRetention(options?.cacheRetention);
+  const cacheControl = resolveAnthropicCacheControl(compat, cacheRetention);
+  const cacheOptOutIndexes = new Set<number>();
+  const completionsContext = context.systemPrompt && !cacheControl
     ? {
         ...context,
         systemPrompt: stripSystemPromptCacheBoundary(context.systemPrompt),
       }
     : context;
-  let messages = convertMessages(model as never, completionsContext, compat as never);
+  let messages = convertMessages(model as never, completionsContext, compat as never, {
+    cacheOptOutIndexes,
+    preserveSystemPromptCacheBoundary: cacheControl !== undefined,
+  });
   applyCompletionsReplay(messages as unknown[], context, model, compat);
   if (compat.strictMessageKeys) {
     messages = stripCompletionMessagesToRoleContent(messages) as typeof messages;
   }
-  const cacheRetention = resolveCacheRetention(options?.cacheRetention);
   const promptCacheKey = resolvePromptCacheKey(options, cacheRetention);
   const params: Record<string, unknown> = {
     model: model.id,
@@ -401,6 +500,9 @@ export function buildOpenAICompletionsParams(
       delete params.tools;
       delete params.tool_choice;
     }
+  }
+  if (cacheControl) {
+    applyAnthropicCacheControl(params.messages, params.tools, cacheControl, cacheOptOutIndexes);
   }
   {
     const maxTokenBudget = resolveOpenAICompletionsMaxTokens(model, options);

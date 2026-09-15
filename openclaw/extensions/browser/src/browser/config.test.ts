@@ -683,6 +683,7 @@ describe("browser config", () => {
           allowRfc2544BenchmarkRange: true,
           allowIpv6UniqueLocalRange: true,
           allowedHostnames: [" localhost ", " *.trusted.example ", ""],
+          blockedHostnames: [" www.baidu.com ", ""],
         },
       } as unknown as BrowserConfig,
       expected: {
@@ -690,6 +691,7 @@ describe("browser config", () => {
         allowRfc2544BenchmarkRange: true,
         allowIpv6UniqueLocalRange: true,
         allowedHostnames: ["localhost", "*.trusted.example"],
+        blockedHostnames: ["www.baidu.com"],
       },
     },
     {

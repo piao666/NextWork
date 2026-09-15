@@ -311,9 +311,14 @@ describe('storeEmailAttachments', () => {
   });
 
   test('preserves relative output paths in returned results', () => {
-    const root = createTemporaryDirectory();
+    // 这个用例的前提是 outputDir 真的是相对路径；而 path.relative 在跨盘符时
+    // （cwd 在 D:、系统临时目录在 C:）会直接返回绝对路径，前提就不成立了。
+    // 所以临时目录必须建在 cwd 同盘下，并在下面显式断言前提成立。
+    const root = fs.mkdtempSync(path.join(process.cwd(), '.tmp-imap-relative-'));
+    temporaryDirectories.push(root);
     const absoluteOutputDir = path.join(root, 'downloads');
     const relativeOutputDir = path.relative(process.cwd(), absoluteOutputDir);
+    expect(path.isAbsolute(relativeOutputDir)).toBe(false);
     const downloaded = storeEmailAttachments({
       attachments: [{ filename: 'relative.txt', content: Buffer.from('ok'), size: 2 }],
       outputDir: relativeOutputDir,

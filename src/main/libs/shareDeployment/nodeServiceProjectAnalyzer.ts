@@ -267,7 +267,10 @@ async function findNearestProjectDirectory(startDirectory: string): Promise<stri
   while (true) {
     if (await hasPackageJson(current)) return current;
     const parent = path.dirname(current);
-    if (parent === current) return null;
+    // 与 findNearestStaticSiteDirectory 对称：向上搜索不能越过系统/用户根目录。
+    // 否则从临时目录或任意子系统目录上溯时，会命中用户级 package.json（例如
+    // C:\Users\<user>\package.json），把用户主目录误当成待部署项目。
+    if (parent === current || isBlockedRootDirectory(parent)) return null;
     current = parent;
   }
 }

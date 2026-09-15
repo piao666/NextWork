@@ -725,7 +725,7 @@ describe('htmlShareClient', () => {
       'https://lobsterai-server.inner.youdao.com',
       'https://lobsterai-server.inner.youdao.com/s',
       async () => new Response(
-        JSON.stringify({ code: 0, data }),
+        JSON.stringify({ code: 200, data }),
         { status: 200, headers: { 'Content-Type': 'application/json' } },
       ),
       HtmlShareSourceType.HtmlFile,

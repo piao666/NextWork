@@ -69,6 +69,7 @@ export function handleAgentEnd(
   const lastAssistant = ctx.state.lastAssistant;
   const isError = isAssistantMessage(lastAssistant) && lastAssistant.stopReason === "error";
   let lifecycleErrorText: string | undefined;
+  let lifecycleErrorMetadata: Record<string, string> | undefined;
   // Terminal delivery does not depend on streamed text alone: when the streamed
   // assistant texts are empty, payload building falls back to the completed
   // assistant message's visible text, so such a turn still reaches the user.
@@ -165,6 +166,23 @@ export function handleAgentEnd(
         provider: lastAssistant.provider,
       }).textPreview ?? GENERIC_ASSISTANT_ERROR_TEXT;
     lifecycleErrorText = safeErrorText;
+    lifecycleErrorMetadata = {
+      ...(failoverReason ? { failoverReason } : {}),
+      ...(lastAssistant.model ? { model: lastAssistant.model } : {}),
+      ...(lastAssistant.provider ? { provider: lastAssistant.provider } : {}),
+      ...(observedError.providerRuntimeFailureKind
+        ? { providerRuntimeFailureKind: observedError.providerRuntimeFailureKind }
+        : {}),
+      ...(observedError.providerErrorType
+        ? { providerErrorType: observedError.providerErrorType }
+        : {}),
+      ...(observedError.httpCode ? { httpCode: observedError.httpCode } : {}),
+      ...(observedError.rawErrorHash ? { rawErrorHash: observedError.rawErrorHash } : {}),
+      ...(observedError.rawErrorFingerprint
+        ? { rawErrorFingerprint: observedError.rawErrorFingerprint }
+        : {}),
+      ...(observedError.requestIdHash ? { requestIdHash: observedError.requestIdHash } : {}),
+    };
     const safeRunId = sanitizeForConsole(ctx.params.runId) ?? "-";
     const safeModel = sanitizeForConsole(lastAssistant.model) ?? "unknown";
     const safeProvider = sanitizeForConsole(lastAssistant.provider) ?? "unknown";
@@ -230,6 +248,7 @@ export function handleAgentEnd(
       data: {
         phase,
         ...errorData,
+        ...lifecycleErrorMetadata,
         ...terminalMeta,
         ...(livenessState ? { livenessState } : {}),
         ...(replayInvalid ? { replayInvalid } : {}),
@@ -245,6 +264,7 @@ export function handleAgentEnd(
           data: {
             phase,
             ...errorData,
+            ...lifecycleErrorMetadata,
             ...terminalMeta,
             ...(livenessState ? { livenessState } : {}),
             ...(replayInvalid ? { replayInvalid } : {}),
