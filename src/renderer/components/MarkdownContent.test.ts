@@ -55,8 +55,28 @@ test('kit links are treated as safe internal links', () => {
   expect(isInternalHref('kit://design@lobsterai-kits')).toBe(true);
 });
 
+test('dingtalk deep links survive the whitelist as external links', () => {
+  // The 日报/日志 receipt links back into the DingTalk client. Stripping the
+  // scheme left an empty href, so clicking did nothing.
+  const deepLink = 'dingtalk://dingtalkclient/page/link?url=https%3A%2F%2Fexample.com&pc_slide=true';
+  expect(safeUrlTransform(deepLink)).toBe(deepLink);
+  expect(isInternalHref(deepLink)).toBe(false);
+});
+
+test('renders a dingtalk receipt link with a non-empty href', () => {
+  const deepLink = 'dingtalk://dingtalkclient/page/link?url=https%3A%2F%2Fexample.com';
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, {
+    content: `快速链接：[在钉钉中查看日志](${deepLink})`,
+  }));
+
+  // An empty href is what made the link unclickable.
+  expect(html).toContain('href="dingtalk://dingtalkclient/page/link?url=https%3A%2F%2Fexample.com"');
+  expect(html).toContain('在钉钉中查看日志');
+});
+
 test('unsafe markdown protocols are still stripped', () => {
   expect(safeUrlTransform('javascript:alert(1)')).toBe('');
+  expect(safeUrlTransform('data:text/html;base64,PHNjcmlwdD4=')).toBe('');
 });
 
 test('renders raw HTML elements with inline styles instead of escaping them', () => {

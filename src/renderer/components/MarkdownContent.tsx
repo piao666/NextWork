@@ -18,7 +18,12 @@ import { type ShellActionResult, showShellFailureToast, showToast } from '../uti
 import { preprocessMarkdown } from './artifacts/share/markdownPreprocess';
 import CodeBlock from './CodeBlock';
 
-const SAFE_URL_PROTOCOLS = new Set(['http', 'https', 'mailto', 'tel', 'file', 'localfile', 'kit']);
+// DingTalk's client deep-link scheme (dingtalk://dingtalkclient/...) arrives in
+// tool output — e.g. the 日报/日志 receipt's "在钉钉中查看" link — and has to
+// survive this XSS whitelist, otherwise the href is rewritten to an empty
+// string and clicking the link does nothing. Like mailto/tel it is handed to
+// the OS, never evaluated inside the renderer.
+const SAFE_URL_PROTOCOLS = new Set(['http', 'https', 'mailto', 'tel', 'file', 'localfile', 'kit', 'dingtalk']);
 const INTERNAL_URL_PROTOCOLS = new Set(['kit']);
 const LINK_CLASS_NAME = 'text-primary hover:text-primary-hover underline decoration-primary/50 hover:decoration-primary transition-colors break-words [overflow-wrap:anywhere]';
 const LARGE_MARKDOWN_RENDER_THRESHOLD = 8 * 1024;
