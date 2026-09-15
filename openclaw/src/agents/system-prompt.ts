@@ -1613,8 +1613,8 @@ function buildRuntimeLine(
     runtimeInfo?.activeNode
       ? `active_node=${sanitizeForPromptLiteral(runtimeInfo.activeNode)}`
       : "",
+    // Shared defaults can change in other sessions and invalidate this run's history cache.
     runtimeInfo?.model ? `model=${runtimeInfo.model}` : "",
-    runtimeInfo?.defaultModel ? `default_model=${runtimeInfo.defaultModel}` : "",
     runtimeInfo?.shell ? `shell=${runtimeInfo.shell}` : "",
     runtimeChannel ? `channel=${runtimeChannel}` : "",
     runtimeChannel

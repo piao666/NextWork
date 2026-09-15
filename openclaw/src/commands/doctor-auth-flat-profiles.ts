@@ -895,6 +895,8 @@ export async function maybeMigrateAuthProfileJsonStoresToSqlite(params: {
   now?: () => number;
   env?: NodeJS.ProcessEnv;
   openAICodexAuthProfileIdMap?: ReadonlyMap<string, string>;
+  /** Commit migrated config before retiring its legacy credential sources. */
+  persistConfig?: (cfg: OpenClawConfig) => Promise<void>;
   deps?: {
     loadPersistedAuthProfileStore?: typeof loadPersistedAuthProfileStore;
   };
@@ -980,6 +982,7 @@ export async function maybeMigrateAuthProfileJsonStoresToSqlite(params: {
     params.openAICodexAuthProfileIdMap ??
     collectOpenAICodexAuthProfileStoreIdMap({ cfg: params.cfg, env });
   for (const candidate of detected) {
+    let candidateConfigChanged = false;
     const configOwnerCandidate = isDefaultAgentCandidate(candidate, params.cfg, env);
     let releaseSources: (() => void) | undefined;
     try {
@@ -1061,6 +1064,7 @@ export async function maybeMigrateAuthProfileJsonStoresToSqlite(params: {
           awsSdkMarkerStore.profiles.map((profile) => profile.profileId),
         );
         result.configChanged = true;
+        candidateConfigChanged = true;
       }
       normalizeLegacyApiKeyAliasesForImport(rawStore);
       const maybeCanonicalStore =
@@ -1264,7 +1268,14 @@ export async function maybeMigrateAuthProfileJsonStoresToSqlite(params: {
           stripImportedConfigAuthProfileCredentials(params.cfg, configCanonicalStore)
         ) {
           result.configChanged = true;
+          candidateConfigChanged = true;
         }
+      }
+
+      // The source still owns recovery until both SQLite and its config metadata
+      // are durable. A failed host commit leaves the original source for retry.
+      if (candidateConfigChanged) {
+        await params.persistConfig?.(params.cfg);
       }
 
       const expectedProfileSha256 = Object.fromEntries(

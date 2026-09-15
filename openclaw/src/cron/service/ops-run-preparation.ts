@@ -376,6 +376,12 @@ export async function prepareManualRun(
       candidates: [job],
       ...(isImmediateCronRunMode(mode) ? { immediateJobIds: new Set([job.id]) } : {}),
       reservedAtMs: reservationAt,
+      scheduleOwnershipAtMs: opts?.scheduleOwnershipAtMs,
+      onPreparationFailure: (event, error) => {
+        emitCronRunFinished(state, { ...event, runId: opts?.runId }, opts?.terminalTracker);
+        armTimer(state);
+        throw error;
+      },
     });
     if (!reserved) {
       return { ok: true, ran: false, reason: "already-running" as const };

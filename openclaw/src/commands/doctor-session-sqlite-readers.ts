@@ -71,10 +71,8 @@ export function countTranscriptEventsForPath(
   }
   let events = 0;
   try {
-    for (const line of iterateJsonlLinesSync(transcriptPath)) {
-      if (!parseJsonlLine(line)) {
-        continue;
-      }
+    const transcript = iterateTranscriptEvents(transcriptPath, false);
+    while (!transcript.next().done) {
       events += 1;
     }
     return { status: "ok", events };
@@ -267,17 +265,31 @@ function* iterateTranscriptEvents(
   allowMalformedPrefix: boolean,
 ): Generator<{ event: FileEntry; originalIndex: number }> {
   let originalIndex = 0;
+  let firstSessionHeader: Record<string, unknown> | undefined;
   try {
     for (const line of iterateJsonlLinesSync(transcriptPath)) {
       const parsed = parseJsonlLine(line);
       if (!parsed) {
         continue;
       }
+      // Keep raw indexes for v1 compaction links even when a repeated header is skipped.
+      const eventIndex = originalIndex++;
+      if (isRecord(parsed) && parsed.type === "session") {
+        // Legacy writers could append another header for the same session. SQLite
+        // keeps the first identity; import and validation must count it only once.
+        if (
+          typeof parsed.id === "string" &&
+          parsed.id.trim() &&
+          parsed.id === firstSessionHeader?.id
+        ) {
+          continue;
+        }
+        firstSessionHeader ??= parsed;
+      }
       yield {
         event: normalizeLoadedFileEntry(parsed as FileEntry),
-        originalIndex,
+        originalIndex: eventIndex,
       };
-      originalIndex += 1;
     }
   } catch (error) {
     if (!allowMalformedPrefix || error instanceof TranscriptImportLimitError) {

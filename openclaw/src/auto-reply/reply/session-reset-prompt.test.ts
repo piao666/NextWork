@@ -25,6 +25,7 @@ describe("resolveBareSessionResetPromptState", () => {
     expect(prompt).toContain("read the required files before responding to the user");
     expect(prompt).toContain("If BOOTSTRAP.md exists in the provided Project Context");
     expect(prompt).toContain("read it and follow its instructions first");
+    expect(prompt).not.toContain("default_model");
     expect(prompt).not.toContain(
       "If runtime-provided startup context is included for this first turn",
     );
@@ -42,6 +43,7 @@ describe("resolveBareSessionResetPromptState", () => {
     expect(prompt).toContain("Never claim completion early");
     expect(prompt).toContain("Your first user-visible reply must follow BOOTSTRAP.md");
     expect(prompt).not.toContain("Then greet the user in your configured persona");
+    expect(prompt).not.toContain("default_model");
   });
 
   it("uses limited bootstrap wording for constrained reset runs", async () => {
@@ -53,6 +55,7 @@ describe("resolveBareSessionResetPromptState", () => {
     expect(prompt).toContain("no generic first greeting");
     expect(prompt).toContain("switching to a primary interactive run with normal workspace access");
     expect(prompt).not.toContain("Please read BOOTSTRAP.md from the workspace now");
+    expect(prompt).not.toContain("default_model");
   });
 
   it("appends current time line so agents know the date", async () => {

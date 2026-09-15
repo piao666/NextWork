@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import type { Dirent } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { root, type Root } from "@openclaw/fs-safe";
 import { reclaimDefinitelyStaleFileLock } from "openclaw/plugin-sdk/file-lock";
 import { resolveUserPath } from "openclaw/plugin-sdk/memory-core-host-engine-fs";
 // Doctor enumeration cold-loads this closure; the host engine schema pulls the
@@ -207,25 +208,48 @@ async function archiveLegacyMemorySidecar(params: {
   if (existingSources.length === 0) {
     return;
   }
-  const existingArchives = (
-    await Promise.all(
-      existingSources.map(async (sourcePath) => {
-        const archivedPath = `${sourcePath}.migrated`;
-        return (await legacyStateFileExists(archivedPath)) ? archivedPath : null;
-      }),
-    )
-  ).filter((filePath): filePath is string => filePath !== null);
-  if (existingArchives.length > 0) {
+  let archiveRoot: Root;
+  let archiveSuffix = ".migrated";
+  try {
+    archiveRoot = await root(path.dirname(params.source.legacyPath), {
+      hardlinks: "reject",
+      symlinks: "reject",
+    });
+    // Import/canonical conflict resolution has already completed. Keep earlier
+    // backups and select one free generation for the entire SQLite family,
+    // including companions absent from this source, so generations cannot mix.
+    for (let generation = 1; ; generation++) {
+      archiveSuffix = generation === 1 ? ".migrated" : `.migrated.${generation}`;
+      const occupied = await Promise.all(
+        LEGACY_MEMORY_SIDECAR_SUFFIXES.map(async (suffix) => {
+          try {
+            await fs.lstat(`${params.source.legacyPath}${suffix}${archiveSuffix}`);
+            return true;
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+              return false;
+            }
+            throw err;
+          }
+        }),
+      );
+      if (!occupied.some(Boolean)) {
+        break;
+      }
+    }
+  } catch (err) {
     params.warnings.push(
-      `Left migrated Memory Core legacy memory index sidecar in place because ${existingArchives[0]} already exists`,
+      `Failed preparing Memory Core legacy memory index archive for ${params.source.legacyPath}: ${String(err)}`,
     );
     return;
   }
   const renamed: Array<{ sourcePath: string; archivedPath: string }> = [];
   for (const sourcePath of existingSources) {
-    const archivedPath = `${sourcePath}.migrated`;
+    const archivedPath = `${sourcePath}${archiveSuffix}`;
     try {
-      await fs.rename(sourcePath, archivedPath);
+      // move defaults to no-clobber, including a destination created after the
+      // generation check. Rollback uses the same rule to preserve new sources.
+      await archiveRoot.move(path.basename(sourcePath), path.basename(archivedPath));
       renamed.push({ sourcePath, archivedPath });
     } catch (err) {
       for (const entry of renamed.toReversed()) {
@@ -234,7 +258,10 @@ async function archiveLegacyMemorySidecar(params: {
             (await legacyStateFileExists(entry.archivedPath)) &&
             !(await legacyStateFileExists(entry.sourcePath))
           ) {
-            await fs.rename(entry.archivedPath, entry.sourcePath);
+            await archiveRoot.move(
+              path.basename(entry.archivedPath),
+              path.basename(entry.sourcePath),
+            );
           }
         } catch (rollbackErr) {
           params.warnings.push(
@@ -249,7 +276,7 @@ async function archiveLegacyMemorySidecar(params: {
     }
   }
   params.changes.push(
-    `Archived Memory Core legacy memory index sidecar -> ${params.source.legacyPath}.migrated`,
+    `Archived Memory Core legacy memory index sidecar -> ${params.source.legacyPath}${archiveSuffix}`,
   );
 }
 
