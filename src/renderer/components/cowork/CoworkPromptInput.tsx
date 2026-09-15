@@ -3800,6 +3800,7 @@ triggerMaxWidth={largeModelTriggerMaxWidth}
           : agentModelIsInvalid && currentSession?.modelOverride
             ? { id: '__invalid__', name: currentSession.modelOverride.split('/').pop() || currentSession.modelOverride } as Model
             : effectiveSelectedModel}
+        highlightModel={agentModelIsInvalid ? null : effectiveSelectedModel}
         onChange={async (nextModel, meta: ModelSelectorChangeMeta) => {
           if (isPatchingModel || isPersistingAgentModel) return;
           // 选 auto（下拉置顶项）：清会话 override 恢复 agent 默认/复杂度路由。

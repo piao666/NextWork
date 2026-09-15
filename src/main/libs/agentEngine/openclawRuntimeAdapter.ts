@@ -10305,9 +10305,17 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         turn.hasSeenAgentAssistantStream,
       );
       if (persistedSegmentText) {
-        const finalMetadata = {
+        // Preserve model/usage already persisted by usage events and record
+        // the turn's model: updateMessage replaces metadata wholesale, so a
+        // bare {isStreaming,isFinal} here would clobber the model label the
+        // message meta row displays (2026-09-15: auto-mode messages showed
+        // no model under the bubble).
+        const existingFinalMetadata = this.store.getMessageMetadata(sessionId, turn.assistantMessageId) ?? {};
+        const finalMetadata: CoworkMessageMetadata = {
+          ...existingFinalMetadata,
           isStreaming: false,
           isFinal: true,
+          model: existingFinalMetadata.model || turn.model,
         };
         console.debug(
           '[OpenClawRuntime] persisting assistant segment at chat.final',
@@ -10338,6 +10346,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
           metadata: {
             isStreaming: false,
             isFinal: true,
+            model: turn.model,
           },
         }, msgTimestamp);
         turn.assistantMessageId = assistantMessage.id;
