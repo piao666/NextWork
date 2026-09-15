@@ -1,5 +1,0 @@
-/** Logical input for raw transports, policy hooks, and bounded diagnostics. */
-export function composeCliPromptContext(prompt, context) {
-    const prepended = context?.prependContext ? `${context.prependContext}\n\n${prompt}` : prompt;
-    return context?.appendContext ? `${prepended}\n\n${context.appendContext}` : prepended;
-}
