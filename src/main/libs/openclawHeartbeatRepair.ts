@@ -125,7 +125,10 @@ export const repairHeartbeatFile = (workspaceDir: string): boolean => {
 // them into HEARTBEAT.md — the opposite of LobsterAI's heartbeat cost policy.
 // Must match the heading in the pinned runtime's
 // docs/reference/templates/AGENTS.md.
-const PROACTIVE_HEARTBEAT_SECTION_HEADING = '## 💓 Heartbeats - Be Proactive!';
+const PROACTIVE_HEARTBEAT_SECTION_HEADINGS = new Set([
+  '## 💓 Heartbeats - Be Proactive!',
+  '## Automations - Be Proactive',
+]);
 
 /**
  * Remove the bundled template's "Heartbeats - Be Proactive!" section (from its
@@ -134,7 +137,7 @@ const PROACTIVE_HEARTBEAT_SECTION_HEADING = '## 💓 Heartbeats - Be Proactive!'
  */
 export const stripProactiveHeartbeatSection = (content: string): string => {
   const lines = content.split('\n');
-  const start = lines.findIndex((line) => line.trim() === PROACTIVE_HEARTBEAT_SECTION_HEADING);
+  const start = lines.findIndex((line) => PROACTIVE_HEARTBEAT_SECTION_HEADINGS.has(line.trim()));
   if (start < 0) {
     return content;
   }

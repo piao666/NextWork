@@ -1,5 +1,5 @@
-import type { TaskOrigin, ExecutionBinding } from '../origin';
-import type { SessionTarget, WakeMode, DeliveryMode } from '../constants';
+import type { DeliveryMode, SessionTarget, WakeMode } from '../constants';
+import type { ExecutionBinding, TaskOrigin } from '../origin';
 
 export interface WireBinding {
   sessionTarget: SessionTarget;
@@ -62,7 +62,7 @@ export interface TaskPolicy {
   onDeliveryChanged(draft: PolicyTaskModel, newDelivery: PolicyDelivery): PolicyTaskModel;
 
   /** Map ExecutionBinding → wire format sessionTarget/sessionKey */
-  toWireBinding(binding: ExecutionBinding): WireBinding;
+  toWireBinding(binding: ExecutionBinding, agentId?: string | null): WireBinding;
 
   /** Human-readable description of run behavior */
   describeRunBehavior(task: PolicyTaskModel): string;

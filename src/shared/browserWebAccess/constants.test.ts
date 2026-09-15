@@ -8,6 +8,7 @@ import {
   BrowserDisplayMode,
   BrowserNetworkMode,
   BrowserProfileMode,
+  BrowserWebSearchProvider,
   normalizeBrowserCdpUrl,
   normalizeBrowserHostnameList,
   normalizeBrowserHostnamePolicyList,
@@ -60,6 +61,10 @@ describe('browser web access constants', () => {
       blockedHostnames: ['tracking.example/path'],
       cdpUrl: 'ftp://browser.example.com',
       remoteCdpTimeoutMs: -1,
+      webSearch: {
+        enabled: false,
+        provider: BrowserWebSearchProvider.Gemini,
+      },
       webFetch: {
         enabled: false,
         followGlobalProxy: false,
@@ -76,12 +81,30 @@ describe('browser web access constants', () => {
     expect(config.blockedHostnames).toEqual(['https://tracking.example']);
     expect(config.cdpUrl).toBeUndefined();
     expect(config.remoteCdpTimeoutMs).toBeUndefined();
+    expect(config.webSearch.enabled).toBe(false);
+    expect(config.webSearch.provider).toBe(BrowserWebSearchProvider.Gemini);
     expect(config.webFetch).toMatchObject({
       enabled: false,
       followGlobalProxy: false,
       timeoutSeconds: 30,
       readability: false,
     });
+  });
+
+  test('enables web search by default and preserves an explicit opt-out', () => {
+    expect(normalizeBrowserWebAccessConfig(undefined).webSearch.enabled).toBe(true);
+    expect(normalizeBrowserWebAccessConfig({
+      webSearch: { enabled: false, provider: BrowserWebSearchProvider.Auto },
+    }).webSearch.enabled).toBe(false);
+  });
+
+  test('defaults legacy or invalid web search providers to auto', () => {
+    expect(normalizeBrowserWebAccessConfig({
+      webSearch: { enabled: true } as never,
+    }).webSearch.provider).toBe(BrowserWebSearchProvider.Auto);
+    expect(normalizeBrowserWebAccessConfig({
+      webSearch: { enabled: true, provider: 'unsupported' as BrowserWebSearchProvider },
+    }).webSearch.provider).toBe(BrowserWebSearchProvider.Auto);
   });
 
   test('defaults to external display while preserving explicit display choices', () => {

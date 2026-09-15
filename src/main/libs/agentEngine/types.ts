@@ -5,6 +5,7 @@ import type {
   CoworkBtwEntry,
   CoworkBtwSubmitResponse,
 } from '../../../shared/cowork/btw';
+import type { CoworkActivityEvent } from '../../../shared/cowork/constants';
 import type { CoworkGoal } from '../../../shared/cowork/goal';
 import type { CoworkImageAttachmentPayload } from '../../../shared/cowork/imageAttachments';
 import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
@@ -42,6 +43,7 @@ export interface PermissionRequest {
 }
 
 export interface CoworkRuntimeEvents {
+  activity: (event: CoworkActivityEvent) => void;
   message: (sessionId: string, message: CoworkMessage, beforeMessageId?: string) => void;
   messageUpdate: (sessionId: string, messageId: string, content: string, metadata?: Record<string, unknown>) => void;
   sessionStatus: (sessionId: string, status: CoworkSessionStatus, inputLocked?: boolean) => void;

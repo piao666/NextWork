@@ -992,6 +992,32 @@ select::-ms-expand {
   box-shadow: 0 0 6px var(--lobster-primary-muted);
 }
 
+.activity-indicator-dot {
+  animation: activity-indicator-breathe 1.6s ease-in-out infinite;
+  box-shadow: 0 0 0 0 var(--lobster-primary-muted);
+}
+
+@keyframes activity-indicator-breathe {
+  0%,
+  100% {
+    opacity: 0.55;
+    transform: scale(0.82);
+    box-shadow: 0 0 0 0 var(--lobster-primary-muted);
+  }
+
+  50% {
+    opacity: 1;
+    transform: scale(1);
+    box-shadow: 0 0 0 4px var(--lobster-primary-muted);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .activity-indicator-dot {
+    animation: none;
+  }
+}
+
 .context-compaction-progress {
   position: relative;
   height: 3px;

@@ -1,6 +1,6 @@
 ---
 name: web-search
-description: Real-time web search using Playwright-controlled browser. Use this skill when you need current information, latest documentation, recent news, or any data beyond your knowledge cutoff (January 2025).
+description: Use for general real-time web search when no more specific skill applies, including current information, documentation, news, and other up-to-date web content.
 official: true
 version: 1.0.2
 ---

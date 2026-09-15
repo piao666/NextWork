@@ -9,8 +9,12 @@ import {
   CoworkSystemMessageKind,
   isInternalCompactionSystemText,
 } from '../../../common/coworkSystemMessages';
-import { hasToolResultMediaAssets, normalizeFilePathForDedup } from '../../services/artifactParser';
+import {
+  CoworkActivityStage,
+  type CoworkActivityStage as CoworkActivityStageValue,
+} from '../../../shared/cowork/constants';
 import { getBrandedToolDisplayName } from '../../../shared/toolDisplayName';
+import { hasToolResultMediaAssets, normalizeFilePathForDedup } from '../../services/artifactParser';
 import { i18nService } from '../../services/i18n';
 import type { Artifact } from '../../types/artifact';
 import type { CoworkMessage, CoworkMessageMetadata } from '../../types/cowork';
@@ -111,10 +115,272 @@ export const getStringArray = (value: unknown): string | null => {
 
 export const normalizeToolName = (value: string): string => value.toLowerCase().replace(/[\s_]+/g, '');
 
+const getToolTargetBasename = (input?: Record<string, unknown>): string | null => {
+  if (!input) return null;
+  const path = getToolInputString(input, [
+    'file_path',
+    'path',
+    'filePath',
+    'target_file',
+    'targetFile',
+  ]);
+  return path ? getFileBasename(path) : null;
+};
+
+const getCommandActivityKey = (command: string): string => {
+  if (/\b(?:npm|pnpm|yarn|bun|npx|vitest|jest|pytest|cargo|go)\b[^\n]*(?:\btest\b|vitest|jest|pytest)/i.test(command)) {
+    return 'coworkActivityRunTests';
+  }
+  if (/\b(?:npm|pnpm|yarn|bun)\b[^\n]*\b(?:install|add|i)\b/i.test(command)) {
+    return 'coworkActivityInstallDependencies';
+  }
+  if (/\b(?:npm|pnpm|yarn|bun|cargo|go)\b[^\n]*\b(?:build|compile)\b|\btsc\b/i.test(command)) {
+    return 'coworkActivityBuildProject';
+  }
+  if (/\bgit\s+(?:status|diff|log|show)\b/i.test(command)) {
+    return 'coworkActivityInspectProject';
+  }
+  return 'coworkActivityRunCommand';
+};
+
+type SemanticStepKind = 'analyze' | 'create' | 'fetch' | 'view' | 'edit' | 'search' | 'delete' | 'copy' | 'move' | 'run' | 'task';
+
+const getSemanticStepText = (
+  kind: SemanticStepKind,
+  target: string | null,
+  state: 'running' | 'completed' | 'failed',
+): string => {
+  const suffix = state === 'running' ? 'Running' : state === 'failed' ? 'Failed' : 'Completed';
+  if (kind === 'task' && !target) {
+    return i18nService.t(`coworkActivityStepTaskGeneric${suffix}`);
+  }
+  return i18nService.t(`coworkActivityStep${kind.charAt(0).toUpperCase()}${kind.slice(1)}${suffix}`)
+    .replace('{target}', target ?? i18nService.t('coworkActivityStepTarget'));
+};
+
+const getSafeCommandTarget = (command: string): string | null => {
+  const candidate = getSafeCommandTargets(command)[0] ?? '';
+  if (!candidate || candidate.includes('=') || candidate.startsWith('$') || /^https?:\/\//i.test(candidate)) {
+    return null;
+  }
+  return candidate;
+};
+
+const getSafeCommandTargets = (command: string): string[] => {
+  const firstLine = command.split(/\r?\n/)[0]?.trim() ?? '';
+  const quoted = [...firstLine.matchAll(/["']([^"']+)["']/g)]
+    .map(match => match[1])
+    .filter(Boolean);
+  const tokens = firstLine
+    .replace(/["']([^"']+)["']/g, ' $1 ')
+    .split(/\s+/)
+    .filter(token => token && !token.startsWith('-'));
+  const candidates = [...quoted, ...tokens]
+    .filter(token => !token.includes('=') && !token.startsWith('$') && !/^https?:\/\//i.test(token))
+    .filter(token => /[\\/]|\.[a-z0-9]{1,12}$/i.test(token))
+    .map(token => truncatePreview(getFileBasename(token.replace(/[;,)]$/, '')), 64));
+  return [...new Set(candidates)];
+};
+
+const getCopyOrMoveTargetText = (command: string): string | null => {
+  const targets = getSafeCommandTargets(command);
+  if (targets.length < 2) return targets[0] ?? null;
+  const source = targets[targets.length - 2];
+  const destination = targets[targets.length - 1];
+  return `${source} ${i18nService.t('coworkActivityStepDestinationSeparator')} ${destination}`;
+};
+
+const getCommandSemanticActivityText = (
+  command: string,
+  state: 'running' | 'completed' | 'failed',
+): string => {
+  const commandKey = getCommandActivityKey(command);
+  if (commandKey !== 'coworkActivityRunCommand') {
+    return i18nService.t(state === 'running'
+      ? commandKey
+      : `${commandKey}${state === 'failed' ? 'Failed' : 'Completed'}`);
+  }
+
+  const target = getSafeCommandTarget(command);
+  const spreadsheetTarget = command.match(/(?:[A-Za-z]:)?[^\s"']*[^\s\\/"']+\.(?:xlsx|xls|csv)/i)?.[0];
+  const documentTarget = command.match(/(?:[A-Za-z]:)?[^\s"']*[^\s\\/"']+\.(?:docx|pdf|pptx|html|md)/i)?.[0];
+  const safeSpreadsheetTarget = spreadsheetTarget ? getFileBasename(spreadsheetTarget) : target;
+  const safeDocumentTarget = documentTarget ? getFileBasename(documentTarget) : target;
+
+  if (/\b(?:read_excel|read_csv|load_workbook)\b/i.test(command)) {
+    return getSemanticStepText('analyze', safeSpreadsheetTarget, state);
+  }
+  if (/\b(?:python-docx|from\s+docx|Document\s*\(|reportlab|python-pptx|Presentation\s*\()\b/i.test(command)) {
+    return getSemanticStepText('create', safeDocumentTarget, state);
+  }
+  if (/\b(?:new-item|mkdir|md|touch)\b|\b(?:set-content|out-file)\b/i.test(command)) {
+    return getSemanticStepText('create', target, state);
+  }
+  if (/\b(?:curl|wget|invoke-webrequest|invoke-restmethod)\b/i.test(command)) {
+    const url = command.match(/https?:\/\/[^\s"']+/i)?.[0];
+    let host: string | null = null;
+    if (url) {
+      try {
+        host = new URL(url).hostname;
+      } catch {
+        host = null;
+      }
+    }
+    return getSemanticStepText('fetch', host, state);
+  }
+  if (/\b(?:get-content|cat|type|head|tail)\b/i.test(command)) {
+    return getSemanticStepText('view', target, state);
+  }
+  if (/\b(?:add-content)\b/i.test(command)) {
+    return getSemanticStepText('edit', target, state);
+  }
+  if (/\b(?:python(?:3)?|node|deno)\b/i.test(command) && target) {
+    return getSemanticStepText(/\b(?:check|test|verify|validate|lint)\b/i.test(command) || /\.(?:py|spec\.|test\.)/i.test(target)
+      ? 'run'
+      : 'task', target, state);
+  }
+  if (/\b(?:rg|grep|findstr|select-string|get-childitem|ls|dir)\b/i.test(command)) {
+    return getSemanticStepText('search', target, state);
+  }
+  if (/\b(?:remove-item|rm|del|erase)\b/i.test(command)) {
+    return getSemanticStepText('delete', target, state);
+  }
+  if (/\b(?:copy-item|copy|cp)\b/i.test(command)) {
+    return getSemanticStepText('copy', getCopyOrMoveTargetText(command), state);
+  }
+  if (/\b(?:move-item|move|mv|rename-item|ren)\b/i.test(command)) {
+    return getSemanticStepText('move', getCopyOrMoveTargetText(command), state);
+  }
+  const executable = command.trim().match(/^(?:&\s*)?["']?([^\s"';|]+)/)?.[1];
+  const safeExecutable = executable && !executable.includes('=')
+    ? truncatePreview(getFileBasename(executable), 48)
+    : null;
+  return getSemanticStepText('task', target ?? safeExecutable, state);
+};
+
+export const getToolActivityText = (
+  rawToolName: string | undefined,
+  toolInput: Record<string, unknown> | undefined,
+  state: 'running' | 'completed' | 'failed',
+): string => {
+  const normalized = rawToolName ? normalizeToolName(rawToolName) : '';
+  const target = getToolTargetBasename(toolInput);
+  const suffix = state === 'failed'
+    ? 'Failed'
+    : state === 'completed'
+      ? 'Completed'
+      : 'Running';
+  let key: string;
+
+  if (normalized === 'read' || normalized === 'readfile' || normalized === 'notebookread') {
+    return getSemanticStepText('view', target, state);
+  } else if (normalized === 'write' || normalized === 'writefile') {
+    return getSemanticStepText('create', target, state);
+  } else if (normalized === 'edit' || normalized === 'editfile' || normalized === 'multiedit') {
+    return getSemanticStepText('edit', target, state);
+  } else if (isBashLikeToolName(rawToolName)) {
+    const command = toolInput
+      ? getToolInputString(toolInput, ['command', 'cmd', 'script']) ?? ''
+      : '';
+    return getCommandSemanticActivityText(command, state);
+  } else if (
+    normalized === 'glob'
+    || normalized === 'grep'
+    || normalized.includes('websearch')
+    || normalized.includes('memorysearch')
+    || normalized === 'search'
+  ) {
+    const query = toolInput
+      ? getToolInputString(toolInput, ['pattern', 'query', 'searchQuery', 'search_query', 'q', 'keyword'])
+      : null;
+    return getSemanticStepText('search', query ? truncatePreview(query, 64) : null, state);
+  } else if (normalized.includes('webfetch') || normalized === 'browser') {
+    const url = toolInput ? getToolInputString(toolInput, ['url', 'href']) : null;
+    let host: string | null = null;
+    if (url) {
+      try {
+        host = new URL(url).hostname;
+      } catch {
+        host = null;
+      }
+    }
+    return getSemanticStepText('fetch', host, state);
+  } else if (normalized === 'todowrite') {
+    key = `coworkActivityTodo${suffix}`;
+  } else if (normalized === 'sessionsspawn') {
+    key = `coworkActivitySubagent${suffix}`;
+  } else if (normalized === 'sessionsyield') {
+    key = `coworkActivityWaitSubagent${suffix}`;
+  } else {
+    key = `coworkActivityTool${suffix}`;
+  }
+
+  return i18nService.t(key)
+    .replace('{file}', target ?? i18nService.t('coworkActivityFile'))
+    .replace('{tool}', getToolDisplayName(rawToolName));
+};
+
+export const getToolActivityDetail = (
+  rawToolName: string | undefined,
+  toolInput: Record<string, unknown> | undefined,
+): string | null => {
+  if (!rawToolName || !toolInput) return null;
+  const normalized = normalizeToolName(rawToolName);
+  if (normalized.includes('websearch') || normalized === 'search') {
+    const query = getToolInputString(toolInput, ['query', 'searchQuery', 'search_query', 'q', 'keyword']);
+    return query ? truncatePreview(query.replace(/\s+/g, ' '), 80) : null;
+  }
+  if (normalized.includes('webfetch') || normalized === 'browser') {
+    const url = getToolInputString(toolInput, ['url', 'href']);
+    if (!url) return null;
+    try {
+      return new URL(url).hostname || null;
+    } catch {
+      return null;
+    }
+  }
+  if (normalized === 'sessionsspawn') {
+    return getToolInputString(toolInput, ['agentId', 'agent_id', 'label']);
+  }
+  return null;
+};
+
+export const getActivityStageStatusText = (
+  stage?: CoworkActivityStageValue,
+  completed = false,
+): string | null => {
+  if (stage === CoworkActivityStage.Completed) return i18nService.t('coworkActivityCompleted');
+  if (stage === CoworkActivityStage.Failed) return i18nService.t('coworkActivityFailed');
+  const suffix = completed ? 'Completed' : '';
+  switch (stage) {
+    case CoworkActivityStage.PreparingRequest:
+      return i18nService.t(`coworkActivityPreparingRequest${suffix}`);
+    case CoworkActivityStage.ConnectingService:
+      return i18nService.t(`coworkActivityConnectingService${suffix}`);
+    case CoworkActivityStage.PreparingSession:
+      return i18nService.t(`coworkActivityPreparingSession${suffix}`);
+    case CoworkActivityStage.BuildingContext:
+      return i18nService.t(`coworkActivityBuildingContext${suffix}`);
+    case CoworkActivityStage.SendingRequest:
+      return i18nService.t(`coworkActivitySendingRequest${suffix}`);
+    case CoworkActivityStage.WaitingForModel:
+      return i18nService.t(`coworkActivityWaitingForModel${suffix}`);
+    case CoworkActivityStage.Thinking:
+      return i18nService.t(`coworkActivityThinking${suffix}`);
+    case CoworkActivityStage.Generating:
+      return i18nService.t(`coworkActivityGenerating${suffix}`);
+    case CoworkActivityStage.ProcessingToolResult:
+      return i18nService.t(`coworkActivityProcessingToolResult${suffix}`);
+    default:
+      return null;
+  }
+};
+
 export const getStreamingActivityStatusText = (
   messages: CoworkMessage[],
   isContextMaintenance = false,
   isLongWaiting = false,
+  activityStage?: CoworkActivityStageValue,
 ): string => {
   if (isContextMaintenance) {
     return i18nService.t('coworkContextMaintenanceRunning');
@@ -138,15 +404,86 @@ export const getStreamingActivityStatusText = (
     const toolName = typeof message.metadata?.toolName === 'string'
       ? message.metadata.toolName.trim()
       : '';
-    const displayToolName = getToolDisplayName(toolName);
     return toolName
-      ? `${i18nService.t('coworkToolRunning')} ${displayToolName}...`
+      ? getToolExecutionStatusText(toolName)
       : getGenericRunningStatusText();
   }
 
-  return isLongWaiting
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (message.type === 'tool_result') {
+      if (message.metadata?.isError || message.metadata?.error) {
+        return i18nService.t('coworkActivityToolFailedContinuing');
+      }
+      break;
+    }
+    if (message.type === 'tool_use') break;
+    if (message.type === 'assistant' && hasText(message.content)) break;
+  }
+
+  const stageStatus = getActivityStageStatusText(activityStage);
+  return isLongWaiting && (
+    activityStage === CoworkActivityStage.WaitingForModel
+    || activityStage === CoworkActivityStage.Thinking
+    || !activityStage
+  )
     ? i18nService.t('coworkModelResponseWaitingLong')
-    : getGenericRunningStatusText();
+    : stageStatus ?? getGenericRunningStatusText();
+};
+
+/**
+ * Bottom-of-turn status text intentionally describes the current operation at
+ * a user-facing category level. Concrete tool names, commands, paths and file
+ * names belong to the expandable execution record above it.
+ */
+export const getToolExecutionStatusText = (rawToolName: string): string => {
+  const normalized = normalizeToolName(rawToolName);
+
+  if (isBashLikeToolName(rawToolName) || normalized === 'slashcommand') {
+    return i18nService.t('coworkActivityLiveCommandGeneric');
+  }
+  if (READ_TOOL_NAMES.has(normalized) || normalized === 'notebookread' || normalized === 'readme') {
+    return i18nService.t('coworkActivityLiveReadGeneric');
+  }
+  if (WRITE_TOOL_NAMES.has(normalized)) {
+    return i18nService.t('coworkActivityLiveWriteGeneric');
+  }
+  if (EDIT_ONLY_TOOL_NAMES.has(normalized) || normalized === 'notebookedit') {
+    return i18nService.t('coworkActivityLiveEditGeneric');
+  }
+  if (normalized === 'ls' || normalized === 'glob') {
+    return i18nService.t('coworkActivityLiveSearchFiles');
+  }
+  if (
+    normalized === 'grep'
+    || normalized.includes('websearch')
+    || normalized.includes('memorysearch')
+    || normalized === 'search'
+  ) {
+    return i18nService.t('coworkActivityLiveSearchContent');
+  }
+  if (normalized.includes('webfetch') || normalized === 'browser' || normalized === 'previewurl') {
+    return i18nService.t('coworkActivityLiveFetchPage');
+  }
+  if (normalized === 'sessionsspawn' || normalized === 'agent') {
+    return i18nService.t('coworkActivityLiveRunSubagent');
+  }
+  if (normalized === 'sessionsyield' || normalized === 'taskoutput') {
+    return i18nService.t('coworkActivityLiveWaitSubagents');
+  }
+  if (normalized.includes('imagegenerate') || normalized === 'imagegen') {
+    return i18nService.t('coworkActivityLiveRenderModel');
+  }
+  if (normalized.includes('imageedit')) {
+    return i18nService.t('coworkActivityLiveEditImage');
+  }
+  if (normalized === 'todowrite' || normalized.startsWith('task')) {
+    return i18nService.t('coworkActivityLiveUpdateTask');
+  }
+  if (normalized === 'lsp') {
+    return i18nService.t('coworkActivityLiveAnalyzeData');
+  }
+  return i18nService.t('coworkActivityLiveToolGeneric');
 };
 
 const IMAGE_MEDIA_TOOL_NAMES = new Set([
@@ -1309,7 +1646,79 @@ export const isActivityConsolidatedItem = (item: ConsolidatedItem): boolean => {
   if (item.type === 'tool_group' || item.type === 'tool_result') {
     return true;
   }
-  return item.type === 'assistant' && item.message.metadata?.isThinking === true;
+  return item.type === 'assistant' && (
+    item.message.metadata?.isThinking === true
+    || item.message.metadata?.isCommentary === true
+  );
+};
+
+type ActivityPhaseKind = 'analysis' | 'creation' | 'validation' | 'delivery' | 'subtask' | 'other';
+
+const getToolActivityPhaseKind = (
+  rawToolName: string | undefined,
+  toolInput: Record<string, unknown> | undefined,
+): ActivityPhaseKind => {
+  const normalized = rawToolName ? normalizeToolName(rawToolName) : '';
+  if (READ_TOOL_NAMES.has(normalized)
+    || normalized === 'glob'
+    || normalized === 'grep'
+    || normalized.includes('search')
+    || normalized.includes('fetch')
+    || normalized === 'browser') {
+    return 'analysis';
+  }
+  if (WRITE_TOOL_NAMES.has(normalized) || EDIT_ONLY_TOOL_NAMES.has(normalized)) {
+    return 'creation';
+  }
+  if (normalized === 'sessionsspawn' || normalized === 'sessionsyield' || normalized === 'agent') {
+    return 'subtask';
+  }
+  if (!isBashLikeToolName(rawToolName)) return 'other';
+
+  const command = toolInput
+    ? getToolInputString(toolInput, ['command', 'cmd', 'script']) ?? ''
+    : '';
+  if (/\b(?:test|pytest|vitest|jest|check|verify|validate|lint|tsc)\b/i.test(command)
+    || /(?:^|[\\/])[^\s"']*(?:test|check|verify|validate)[^\s"']*\.(?:py|js|cjs|mjs|ts|tsx)\b/i.test(command)) {
+    return 'validation';
+  }
+  if (/\b(?:copy-item|copy|cp|move-item|move|mv|rename-item|ren)\b/i.test(command)) {
+    return 'delivery';
+  }
+  if (/\b(?:python-docx|from\s+docx|Document\s*\(|reportlab|python-pptx|Presentation\s*\()\b/i.test(command)
+    || /\b(?:new-item|mkdir|md|touch|set-content|out-file|add-content)\b/i.test(command)) {
+    return 'creation';
+  }
+  if (/\b(?:read_excel|read_csv|load_workbook|pandas|openpyxl)\b/i.test(command)
+    || /\.(?:xlsx|xls|csv)\b/i.test(command)) {
+    return 'analysis';
+  }
+  return 'other';
+};
+
+const getItemActivityPhaseKind = (item: ConsolidatedItem): ActivityPhaseKind | null => {
+  if (item.type !== 'tool_group') return null;
+  const rawToolName = typeof item.group.toolUse.metadata?.toolName === 'string'
+    ? item.group.toolUse.metadata.toolName
+    : undefined;
+  return getToolActivityPhaseKind(rawToolName, item.group.toolUse.metadata?.toolInput);
+};
+
+const shouldStartNewActivityPhase = (
+  pending: ActivityChunkEntry[],
+  nextItem: ConsolidatedItem,
+): boolean => {
+  if (pending.length === 0) return false;
+  if (nextItem.type === 'assistant' && nextItem.message.metadata?.isCommentary === true) {
+    return pending.some(entry => entry.item.type === 'tool_group');
+  }
+  const nextKind = getItemActivityPhaseKind(nextItem);
+  if (!nextKind || nextKind === 'other') return false;
+  const previousKinds = pending
+    .map(entry => getItemActivityPhaseKind(entry.item))
+    .filter((kind): kind is ActivityPhaseKind => Boolean(kind && kind !== 'other'));
+  const previousKind = previousKinds[previousKinds.length - 1];
+  return Boolean(previousKind && previousKind !== nextKind);
 };
 
 export const chunkConsolidatedItemsForDisplay = (
@@ -1333,6 +1742,9 @@ export const chunkConsolidatedItemsForDisplay = (
 
   items.forEach((item, index) => {
     if (isGroupable(item, index)) {
+      if (shouldStartNewActivityPhase(pending, item)) {
+        flushPending();
+      }
       pending.push({ item, index });
       return;
     }
@@ -1449,9 +1861,33 @@ const countActivityCategories = (items: ConsolidatedItem[]): ActivityCategoryCou
  * A single-step group shows the concrete action ("Read App.tsx") instead.
  */
 export const getActivityGroupHeaderLabel = (items: ConsolidatedItem[]): string => {
-  if (items.length === 1 && items[0].type !== 'assistant') {
-    const step = getActivityStepDisplay(items[0]);
-    return step.summary ? `${step.name} ${step.summary}` : step.name;
+  let semanticCandidate: { label: string; score: number } | null = null;
+  for (const item of items) {
+    if (item.type !== 'tool_group') continue;
+    const rawToolName = typeof item.group.toolUse.metadata?.toolName === 'string'
+      ? item.group.toolUse.metadata.toolName
+      : undefined;
+    const input = item.group.toolUse.metadata?.toolInput;
+    const kind = getToolActivityPhaseKind(rawToolName, input);
+    const normalized = rawToolName ? normalizeToolName(rawToolName) : '';
+    const label = getToolActivityText(rawToolName, input, 'completed');
+    const score = kind === 'validation'
+      ? 100
+      : kind === 'creation'
+        ? WRITE_TOOL_NAMES.has(normalized) ? 95 : 90
+        : kind === 'delivery'
+          ? 85
+          : kind === 'analysis'
+            ? isBashLikeToolName(rawToolName) ? 80 : 70
+            : kind === 'subtask'
+              ? 60
+              : 20;
+    if (!semanticCandidate || score >= semanticCandidate.score) {
+      semanticCandidate = { label, score };
+    }
+  }
+  if (semanticCandidate) {
+    return semanticCandidate.label;
   }
   const counts = countActivityCategories(items);
   const segment = (count: number, oneKey: string, manyKey: string): string =>

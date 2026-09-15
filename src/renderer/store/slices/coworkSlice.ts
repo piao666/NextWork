@@ -9,6 +9,11 @@ import {
   CoworkBtwStatus,
   type CoworkBtwThread,
 } from '../../../shared/cowork/btw';
+import {
+  type CoworkActivityEvent,
+  CoworkActivityStage,
+  type CoworkActivityTimelineEntry,
+} from '../../../shared/cowork/constants';
 import type { CoworkGoal } from '../../../shared/cowork/goal';
 import {
   COWORK_RAIL_TOOLTIP_PREVIEW_MAX_LENGTH,
@@ -116,6 +121,8 @@ interface CoworkState {
   /** Media generation mode selection per draft key */
   mediaSelection: Record<string, MediaGenerationSelection>;
   pendingMediaStatusUpdates: Record<string, Array<{ toolCallId: string; details: Record<string, unknown> }>>;
+  activityBySessionId: Record<string, CoworkActivityEvent>;
+  activityTimelineBySessionId: Record<string, CoworkActivityTimelineEntry[]>;
 }
 
 const initialState: CoworkState = {
@@ -180,6 +187,8 @@ const initialState: CoworkState = {
   mediaModels: { image: [], video: [] },
   mediaSelection: {},
   pendingMediaStatusUpdates: {},
+  activityBySessionId: {},
+  activityTimelineBySessionId: {},
 };
 
 export const COWORK_STEER_QUEUE_LIMIT = 20;
@@ -518,6 +527,7 @@ const coworkSlice = createSlice({
     },
 
     setCurrentSession(state, action: PayloadAction<CoworkSession | null>) {
+      const previousSessionId = state.currentSessionId;
       state.sessionNavigationTargetId = null;
       if (action.payload) {
         const session = action.payload;
@@ -536,6 +546,10 @@ const coworkSlice = createSlice({
       }
       if (action.payload) {
         state.currentSessionId = action.payload.id;
+        if (previousSessionId?.startsWith('temp-') && previousSessionId !== action.payload.id) {
+          delete state.activityBySessionId[previousSessionId];
+          delete state.activityTimelineBySessionId[previousSessionId];
+        }
         if (!action.payload.id.startsWith('temp-')) {
           const summary = toSessionSummary(action.payload);
           const sessionIndex = state.sessions.findIndex((session) => session.id === summary.id);
@@ -941,6 +955,8 @@ const coworkSlice = createSlice({
       delete state.rejectedSteers[action.payload];
       delete state.messageRailIndexBySessionId[action.payload];
       delete state.messageRailIndexLoadingBySessionId[action.payload];
+      delete state.activityBySessionId[action.payload];
+      delete state.activityTimelineBySessionId[action.payload];
     },
 
     deleteSessions(state, action: PayloadAction<string[]>) {
@@ -953,6 +969,8 @@ const coworkSlice = createSlice({
         delete state.rejectedSteers[sessionId];
         delete state.messageRailIndexBySessionId[sessionId];
         delete state.messageRailIndexLoadingBySessionId[sessionId];
+        delete state.activityBySessionId[sessionId];
+        delete state.activityTimelineBySessionId[sessionId];
       }
     },
 
@@ -1090,6 +1108,50 @@ const coworkSlice = createSlice({
       state.isStreaming = action.payload;
     },
 
+    setActivity(state, action: PayloadAction<CoworkActivityEvent>) {
+      const event = action.payload;
+      const existingTimeline = state.activityTimelineBySessionId[event.sessionId] ?? [];
+      const latestEntry = existingTimeline[existingTimeline.length - 1];
+      const startsNewRun = event.stage === CoworkActivityStage.PreparingRequest
+        || Boolean(event.runId && latestEntry?.runId && event.runId !== latestEntry.runId);
+      const timeline = startsNewRun ? [] : existingTimeline;
+      const previousEntry = timeline[timeline.length - 1];
+      const previousRunFinished = previousEntry?.stage === CoworkActivityStage.Completed
+        || previousEntry?.stage === CoworkActivityStage.Failed;
+
+      if (previousRunFinished && !startsNewRun) {
+        return;
+      }
+
+      state.activityBySessionId[event.sessionId] = event;
+      if (
+        previousEntry
+        && previousEntry.stage === event.stage
+        && (!event.runId || !previousEntry.runId || previousEntry.runId === event.runId)
+      ) {
+        if (event.runId && !previousEntry.runId) {
+          previousEntry.runId = event.runId;
+        }
+        return;
+      }
+
+      if (event.runId) {
+        for (const entry of timeline) {
+          if (!entry.runId) entry.runId = event.runId;
+        }
+      }
+      if (previousEntry && previousEntry.endedAt === undefined) {
+        previousEntry.endedAt = Math.max(previousEntry.timestamp, event.timestamp);
+      }
+      timeline.push({ ...event });
+      state.activityTimelineBySessionId[event.sessionId] = timeline.slice(-32);
+    },
+
+    clearActivity(state, action: PayloadAction<string>) {
+      delete state.activityBySessionId[action.payload];
+      delete state.activityTimelineBySessionId[action.payload];
+    },
+
     setContextUsage(state, action: PayloadAction<CoworkContextUsage>) {
       state.contextUsageBySessionId[action.payload.sessionId] = action.payload;
     },
@@ -1198,11 +1260,15 @@ const coworkSlice = createSlice({
       state,
       action: PayloadAction<{ sessionNavigationTargetId: string } | undefined>,
     ) {
+      const previousSessionId = state.currentSessionId;
       state.currentSessionId = null;
       state.currentSession = null;
       state.sessionNavigationTargetId = action.payload?.sessionNavigationTargetId ?? null;
       state.isStreaming = false;
       state.remoteManaged = false;
+      if (previousSessionId) {
+        delete state.activityBySessionId[previousSessionId];
+      }
     },
 
     setPlanConfirmationAwaiting(
@@ -1424,6 +1490,8 @@ export const {
   updateMessageContent,
   updateToolUseMediaStatus,
   setStreaming,
+  setActivity,
+  clearActivity,
   setContextUsage,
   setContextCompacting,
   setContextMaintenance,

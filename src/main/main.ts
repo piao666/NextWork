@@ -26,7 +26,6 @@ import { CoworkSystemMessageKind } from '../common/coworkSystemMessages';
 import { buildGoalSettingMessageMetadata } from '../common/goalCommandDisplay';
 import type { OpenClawSessionPatch } from '../common/openclawSession';
 import { buildSessionTitleFromInput } from '../common/sessionTitle';
-import { buildScheduledTaskEnginePrompt } from '../scheduledTask/enginePrompt';
 import {
   migrateScheduledTaskRunsToOpenclaw,
   migrateScheduledTasksToOpenclaw,
@@ -93,6 +92,7 @@ import {
   COWORK_SESSION_PAGE_SIZE,
   COWORK_TEMP_ATTACHMENTS_DIR_NAME,
   COWORK_TEMP_DIR_NAME,
+  type CoworkActivityEvent,
   CoworkContextUsageFailureReason,
   CoworkContextUsageSource,
   CoworkForkMode,
@@ -107,7 +107,6 @@ import {
   formatCoworkImageAttachmentLimit,
   validateCoworkImageAttachmentSize,
 } from '../shared/cowork/imageAttachments';
-import { containsPlanModePrompt } from '../shared/cowork/planMode';
 import {
   type CoworkSelectedTextSnippet,
   normalizeCoworkSelectedTextSnippets,
@@ -552,6 +551,12 @@ import {
   type MediaAccountScope,
 } from './mediaAccountIsolation';
 import {
+  createAccountScopedFetch,
+  isMediaAccountScopeSnapshotCurrent,
+  type MediaAccountScope,
+} from './mediaAccountIsolation';
+import {
+  buildMediaGenerationRequestHeaders,
   getMediaGenerationToolKind,
   isImageMediaGenerationTool,
   isVideoMediaGenerationTool,
@@ -3841,6 +3846,17 @@ const bindCoworkRuntimeForwarder = (): void => {
   if (coworkRuntimeForwarderBound) return;
   const runtime = getCoworkEngineRouter();
 
+  runtime.on('activity', (activity: CoworkActivityEvent) => {
+    BrowserWindow.getAllWindows().forEach((win) => {
+      if (win.isDestroyed()) return;
+      try {
+        win.webContents.send(CoworkIpcChannel.StreamActivity, activity);
+      } catch (error) {
+        console.error('[CoworkRuntime] failed to forward activity:', error);
+      }
+    });
+  });
+
   runtime.on('message', (sessionId: string, message: unknown, beforeMessageId?: string) => {
     const safeMessage = sanitizeCoworkMessageForIpc(message);
     const windows = BrowserWindow.getAllWindows();
@@ -4450,16 +4466,6 @@ const refreshImSessionWorkingDirectoriesForAgent = (agentId: string): number => 
   }
 };
 
-function mergeCoworkSystemPrompt(systemPrompt?: string): string | undefined {
-  const scheduledTaskPrompt = buildScheduledTaskEnginePrompt();
-  const normalizedSystemPrompt = systemPrompt?.trim() || '';
-  if (normalizedSystemPrompt && normalizedSystemPrompt.includes(scheduledTaskPrompt)) {
-    return normalizedSystemPrompt;
-  }
-  const sections = [scheduledTaskPrompt, normalizedSystemPrompt].filter(Boolean);
-  return sections.length > 0 ? sections.join('\n\n') : undefined;
-}
-
 type CoworkImageAttachmentMain = {
   name: string;
   mimeType: string;
@@ -4798,20 +4804,15 @@ const mediaModelIdForOutput = (model: unknown, fallback?: string): string => {
   return mediaModelDisplayName(rawModel, rawModel) || 'default';
 };
 
-const QWEN_IMAGE_DEFAULT_SIZES: Record<string, string> = {
+const IMAGE_MODEL_DEFAULT_SIZES: Record<string, string> = {
   'qwen-image-2.0-pro': '1792x1024',
   'qwen-image-2.0': '1792x1024',
   'wan2.7-image': '1792x1024',
   'wan2.7-image-pro': '1792x1024',
 };
 
-const isDirectNewapiImageModel = (modelId: string): boolean => {
-  const normalized = canonicalizeMediaModelId(modelId).toLowerCase();
-  return normalized.startsWith('doubao-seedream')
-    || normalized.startsWith('qwen-image')
-    || normalized.startsWith('wan2.')
-    || normalized.includes('-image');
-};
+const shouldUseDirectNewapiImageGeneration = (mediaType: 'image' | 'video'): boolean =>
+  mediaType === 'image';
 
 const isDirectNewapiVideoModel = (modelId: string): boolean => {
   const normalized = canonicalizeMediaModelId(modelId).toLowerCase();
@@ -6814,7 +6815,7 @@ if (!gotTheLock) {
       // action === 'generate'
       const mediaType = toolKind;
 
-      if (mediaType === 'image' && isDirectNewapiImageModel(selectedModel)) {
+      if (shouldUseDirectNewapiImageGeneration(mediaType)) {
         const newapiConfig = getStore().get<{ apiKey?: string; apiUrl?: string }>('newapi_config');
         const newapiApiKey = typeof newapiConfig?.apiKey === 'string' ? newapiConfig.apiKey.trim() : '';
         const newapiApiUrl = typeof newapiConfig?.apiUrl === 'string' ? newapiConfig.apiUrl.trim() : '';
@@ -6982,7 +6983,7 @@ if (!gotTheLock) {
         params.media = await Promise.all((params.media as unknown[]).map(resolveMediaItem));
       }
 
-      if (mediaType === 'image' && isDirectNewapiImageModel(selectedModel)) {
+      if (shouldUseDirectNewapiImageGeneration(mediaType)) {
         const newapiConfig = getStore().get<{ apiKey?: string; apiUrl?: string }>('newapi_config');
         const baseUrl = normalizeNewapiBaseUrl(String(newapiConfig?.apiUrl || ''));
         const apiKey = String(newapiConfig?.apiKey || '').trim();
@@ -6995,7 +6996,7 @@ if (!gotTheLock) {
             ? params.imageSize.trim()
             : typeof params.aspectRatio === 'string' && params.aspectRatio.trim() === '16:9'
               ? '1792x1024'
-              : QWEN_IMAGE_DEFAULT_SIZES[selectedModel] || '1792x1024';
+              : IMAGE_MODEL_DEFAULT_SIZES[selectedModel] || '1792x1024';
         const count = typeof params.n === 'number'
           ? Math.max(1, Math.min(params.n, 6))
           : typeof params.count === 'number'
@@ -7278,7 +7279,7 @@ if (!gotTheLock) {
       }));
       const resp = await fetchWithAuth(`${serverBaseUrl}${endpoint}`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: buildMediaGenerationRequestHeaders(crypto.randomUUID()),
         body: JSON.stringify(generateReq),
       });
       console.log(`[MediaGeneration] server returned HTTP ${resp.status} for ${mediaType} generate request.`);
@@ -10354,10 +10355,7 @@ const engineWaitStartedAtMs = Date.now();
 
         const coworkStoreInstance = getCoworkStore();
         const config = coworkStoreInstance.getConfig();
-        const systemPrompt = mergeCoworkSystemPrompt(options.systemPrompt ?? config.systemPrompt);
-        const persistedSystemPrompt = containsPlanModePrompt(systemPrompt)
-          ? mergeCoworkSystemPrompt(config.systemPrompt)
-          : systemPrompt;
+        const systemPrompt = options.systemPrompt?.trim() || undefined;
         const selectedTaskDirectory = resolveSessionWorkingDirectory({
           cwd: options.cwd,
           agentId: options.agentId,
@@ -10399,7 +10397,7 @@ const engineWaitStartedAtMs = Date.now();
         const session = coworkStoreInstance.createSession(
           title,
           taskWorkingDirectory,
-          persistedSystemPrompt,
+          '',
           config.executionMode || 'local',
           runtimeSkillIds || [],
           options.agentId || 'main',
@@ -10716,7 +10714,6 @@ const engineWaitStartedAtMs = Date.now();
         const runtime = getCoworkEngineRouter();
         const coworkStoreInstance = getCoworkStore();
         const existingSession = coworkStoreInstance.getSession(options.sessionId);
-        const config = coworkStoreInstance.getConfig();
         // 数字员工：继续对话时把 agent 库里的 working_directory 同步进会话 cwd（保持原行为，
 // 让 agent 设置里的改动能作用于其已有会话）。
 // 主 agent：会话 cwd 由各会话自行维护（历史选择/会话内修改），不再被 agent 默认目录覆盖，
@@ -10731,17 +10728,13 @@ if (sessionAgentId !== 'main') {
     );
   }
 }
-        const hasLegacyPersistedPlanMode = containsPlanModePrompt(existingSession?.systemPrompt);
-        const continuationSystemPrompt = mergeCoworkSystemPrompt(
-          options.systemPrompt
-            ?? (hasLegacyPersistedPlanMode ? config.systemPrompt : existingSession?.systemPrompt),
-        );
-        if (hasLegacyPersistedPlanMode) {
+        const continuationSystemPrompt = options.systemPrompt?.trim() || undefined;
+        if (existingSession?.systemPrompt) {
           coworkStoreInstance.updateSession(options.sessionId, {
-            systemPrompt: mergeCoworkSystemPrompt(config.systemPrompt) ?? '',
+            systemPrompt: '',
           });
           console.log(
-            `[Cowork] removed a legacy persisted plan mode prompt from session ${options.sessionId}.`,
+            `[Cowork] removed legacy persisted turn instructions from session ${options.sessionId}.`,
           );
         }
         const selectedTextSnippets = normalizeSelectedTextSnippetsForIpc(options.selectedTextSnippets);
@@ -15778,14 +15771,6 @@ if (sessionAgentId !== 'main') {
       mainWindow.maximize();
     }
 
-    const markFirstFrameRendered = (source: string) => {
-      hasRenderedFirstFrame = true;
-      if (pendingShowOnFirstFrame && mainWindow && !mainWindow.isDestroyed()) {
-        pendingShowOnFirstFrame = false;
-        focusMainWindow(`deferred activation (${source})`);
-      }
-    };
-
     // Packaged builds keep the bounded watchdog for first launches delayed by
     // antivirus scanning. Development uses an explicit-failure retry controller
     // below so an actively loading Vite page is never cancelled by the watchdog.
@@ -15846,7 +15831,9 @@ if (sessionAgentId !== 'main') {
     const developmentLoadRecovery: DevelopmentMainWindowLoadRecovery | null = isDev
       ? createDevelopmentMainWindowLoadRecovery({
           isTargetAvailable: () => !createdMainWindow.isDestroyed(),
-          loadDevelopmentUrl: () => createdMainWindow.loadURL(DEV_SERVER_URL),
+          loadDevelopmentUrl: () => createdMainWindow.loadURL(
+            withInitialThemeQuery(DEV_SERVER_URL, getInitialTheme()),
+          ),
           loadErrorPage: () => createdMainWindow.loadFile(
             path.join(__dirname, '../resources/error.html'),
           ),
@@ -15985,7 +15972,7 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
 
     // 首次显示改由 renderer 主导：ready-to-show 触发时 #root 尚未挂载 React（只是
     // 空背景首帧），此时 show 会闪现"空框架 + 左上角启动条"。renderer 渲染出对话
-    // 主界面后发 window:renderer-first-paint IPC，由 markFirstFrameRendered 消费
+    // 主界面后发 window:renderer-first-paint IPC，由对应 IPC 处理器消费
     // 下方 pendingShowOnFirstFrame 排队再显示，打开瞬间即是对话界面数据。
     // 开机自启仍不弹窗，仅托盘。
     mainWindow.once('ready-to-show', () => {

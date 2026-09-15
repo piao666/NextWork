@@ -1,16 +1,13 @@
 import { ChevronRightIcon } from '@heroicons/react/24/outline';
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 
 import { bucketCount, reportConversationBlockAction } from './conversationAnalytics';
 import { computeDiffStats, type DiffStats, extractDiffFromToolInput } from './DiffView';
 import {
   type ActivityChunkEntry,
   type ConsolidatedItem,
-  getActivityCurrentActionText,
   getActivityGroupHeaderLabel,
   getActivityGroupSummary,
-  isMediaGenerateRunning,
-  isMediaStatusPollRunning,
   normalizeToolName,
 } from './messageDisplayUtils';
 
@@ -47,22 +44,6 @@ const getActivityGroupDiffStats = (items: ConsolidatedItem[]): DiffStats | null 
   return hasStats && (added > 0 || removed > 0) ? { added, removed } : null;
 };
 
-// Mirrors turnHasSelfIndicatingActivity: whether the step still carries its
-// own running state. While live, the header shimmers and the turn-level
-// activity indicator stays hidden; in quiet gaps the header goes static and
-// the indicator takes over, keeping a single animation on screen.
-const isItemLive = (item: ConsolidatedItem): boolean => {
-  if (item.type === 'tool_group') {
-    return !item.group.toolResult
-      || isMediaGenerateRunning(item.group)
-      || isMediaStatusPollRunning(item.group);
-  }
-  if (item.type === 'media_polling_group') {
-    return !item.group.isComplete;
-  }
-  return item.type === 'assistant' && Boolean(item.message.metadata?.isStreaming);
-};
-
 /**
  * Collapses a run of consecutive agent work items (tool calls, thinking,
  * media polling) behind a single summary line, following the Codex /
@@ -77,7 +58,7 @@ const ActivityGroupBlock: React.FC<{
   isStreamingTail?: boolean;
   renderEntry: (
     entry: ActivityChunkEntry,
-    options?: { initiallyExpanded?: boolean },
+    options?: { initiallyExpanded?: boolean; compact?: boolean },
   ) => React.ReactNode;
 }> = ({ entries, isStreamingTail = false, renderEntry }) => {
   const [isExpanded, setIsExpanded] = useState(false);
@@ -86,11 +67,8 @@ const ActivityGroupBlock: React.FC<{
   const summary = useMemo(() => getActivityGroupSummary(items), [items]);
   const diffStats = useMemo(() => getActivityGroupDiffStats(items), [items]);
 
-  const lastItem = items[items.length - 1];
-  const showLiveAction = isStreamingTail && isItemLive(lastItem);
-  const headerLabel = showLiveAction
-    ? getActivityCurrentActionText(lastItem)
-    : getActivityGroupHeaderLabel(items);
+  const showLiveAction = isStreamingTail;
+  const headerLabel = getActivityGroupHeaderLabel(items);
 
   const handleToggle = () => {
     const nextExpanded = !isExpanded;
@@ -106,6 +84,13 @@ const ActivityGroupBlock: React.FC<{
     });
     setIsExpanded(nextExpanded);
   };
+
+  useEffect(() => {
+    // The whole execution section follows the turn lifecycle. A tool result
+    // only completes one row; it must not collapse the section between two
+    // agent steps. Collapse once, when the complete turn stops streaming.
+    setIsExpanded(isStreamingTail);
+  }, [isStreamingTail]);
 
   return (
     <div className="py-1">
@@ -133,8 +118,8 @@ const ActivityGroupBlock: React.FC<{
         />
       </button>
       {isExpanded && (
-        <div className="mt-2 w-full overflow-hidden rounded-lg border border-border divide-y divide-border">
-          {entries.map((entry) => renderEntry(entry, { initiallyExpanded: entries.length === 1 }))}
+        <div className="ml-1.5 mt-2 w-[calc(100%-0.375rem)] space-y-1 border-l border-border/70 pl-3">
+          {entries.map((entry) => renderEntry(entry, { compact: true }))}
         </div>
       )}
     </div>

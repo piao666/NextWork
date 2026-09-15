@@ -93,6 +93,7 @@ export interface CoworkMessageMetadata {
   isStreaming?: boolean;
   isFinal?: boolean;
   isThinking?: boolean;
+  isCommentary?: boolean;
   skillIds?: string[];
   kitIds?: string[];
   kitReferences?: KitReference[];

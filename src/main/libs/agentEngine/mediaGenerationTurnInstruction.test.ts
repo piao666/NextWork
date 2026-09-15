@@ -8,7 +8,7 @@ describe('buildMediaGenerationTurnInstruction', () => {
     const instruction = buildMediaGenerationTurnInstruction({
       mode: 'image',
       imageModelId: 'image-model',
-    });
+    }, false, undefined, '生成一张海报');
 
     expect(instruction).toContain('exactly once with action="generate"');
     expect(instruction).toContain('nextclaw_image_generate');
@@ -69,7 +69,12 @@ describe('buildMediaGenerationTurnInstruction', () => {
   });
 
   test('preserves the media-skill fallback when selected tools are unavailable', () => {
-    const instruction = buildMediaGenerationTurnInstruction(undefined, true);
+    const instruction = buildMediaGenerationTurnInstruction(
+      undefined,
+      true,
+      undefined,
+      '生成一张图片',
+    );
 
     expect(instruction).toContain('Media generation tools - NOT AVAILABLE');
     expect(instruction).toContain('You may use it');
@@ -79,11 +84,45 @@ describe('buildMediaGenerationTurnInstruction', () => {
     const instruction = buildMediaGenerationTurnInstruction(undefined, false, undefined, '帮我生成一张小老鼠的图片');
 
     expect(instruction).toContain('Do NOT ask the user whether they want an image or a video');
+    expect(instruction).toContain('Do NOT call any image or video generation tool');
     expect(instruction).not.toContain('You may use it');
   });
 
   test('injects nothing for an ordinary conversation when no media is selected', () => {
     const instruction = buildMediaGenerationTurnInstruction(undefined, false, undefined, '今天天气怎么样');
+
+    expect(instruction).toBe('');
+  });
+
+  test('injects nothing for an ordinary conversation when an image model preference is selected', () => {
+    const instruction = buildMediaGenerationTurnInstruction(
+      { mode: 'image', imageModelId: 'image-model' },
+      false,
+      undefined,
+      '今天天气怎么样',
+    );
+
+    expect(instruction).toBe('');
+  });
+
+  test('injects nothing for an ordinary conversation when a media skill is active', () => {
+    const instruction = buildMediaGenerationTurnInstruction(
+      undefined,
+      true,
+      undefined,
+      '今天天气怎么样',
+    );
+
+    expect(instruction).toBe('');
+  });
+
+  test('does not treat media analysis as a generation request', () => {
+    const instruction = buildMediaGenerationTurnInstruction(
+      { mode: 'image', imageModelId: 'image-model' },
+      false,
+      undefined,
+      '帮我解释一下这张图片的内容',
+    );
 
     expect(instruction).toBe('');
   });

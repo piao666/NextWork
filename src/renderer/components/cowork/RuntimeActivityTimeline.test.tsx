@@ -1,0 +1,103 @@
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { expect, test } from 'vitest';
+
+import {
+  CoworkActivityStage,
+  type CoworkActivityTimelineEntry,
+} from '../../../shared/cowork/constants';
+import RuntimeActivityTimeline, { RuntimeActivityPlacement } from './RuntimeActivityTimeline';
+
+test('renders a truthful current runtime stage with elapsed time', () => {
+  const entries: CoworkActivityTimelineEntry[] = [{
+    sessionId: 'session-1',
+    runId: 'run-1',
+    stage: CoworkActivityStage.WaitingForModel,
+    timestamp: Date.now() - 5_000,
+  }];
+
+  const html = renderToStaticMarkup(React.createElement(RuntimeActivityTimeline, {
+    entries,
+    messages: [],
+    placement: RuntimeActivityPlacement.Preparation,
+  }));
+
+  expect(html).toContain('正在等待模型响应');
+  expect(html).toContain('5s');
+  expect(html).toContain('data-runtime-activity-timeline="true"');
+});
+
+test('shows only the current preparation stage instead of stacking completed stages', () => {
+  const entries: CoworkActivityTimelineEntry[] = [{
+    sessionId: 'session-1',
+    runId: 'run-1',
+    stage: CoworkActivityStage.ConnectingService,
+    timestamp: 100,
+    endedAt: 200,
+  }, {
+    sessionId: 'session-1',
+    runId: 'run-1',
+    stage: CoworkActivityStage.WaitingForModel,
+    timestamp: Date.now() - 1_000,
+  }];
+
+  const html = renderToStaticMarkup(React.createElement(RuntimeActivityTimeline, {
+    entries,
+    messages: [],
+    placement: RuntimeActivityPlacement.Preparation,
+  }));
+
+  expect(html).toContain('正在等待模型响应');
+  expect(html).not.toContain('AI 服务已连接');
+});
+
+test('removes the transient tracker once the final result is available', () => {
+  const entries: CoworkActivityTimelineEntry[] = [{
+    sessionId: 'session-1',
+    runId: 'run-1',
+    stage: CoworkActivityStage.ConnectingService,
+    timestamp: 100,
+    endedAt: 200,
+  }, {
+    sessionId: 'session-1',
+    runId: 'run-1',
+    stage: CoworkActivityStage.Completed,
+    timestamp: 2_100,
+  }];
+
+  const html = renderToStaticMarkup(React.createElement(RuntimeActivityTimeline, {
+    entries,
+    messages: [],
+  }));
+
+  expect(html).toBe('');
+  expect(html).not.toContain('AI 服务已连接');
+});
+
+test('maps running subagents to the bottom execution status', () => {
+  const entries: CoworkActivityTimelineEntry[] = [{
+    sessionId: 'session-1',
+    runId: 'run-1',
+    stage: CoworkActivityStage.Completed,
+    timestamp: 2_100,
+  }];
+
+  const html = renderToStaticMarkup(React.createElement(RuntimeActivityTimeline, {
+    entries,
+    messages: [],
+    subagents: [{
+      id: 'child-1',
+      agentId: 'researcher',
+      task: 'Research',
+      label: null,
+      sessionKey: 'agent:researcher:subagent:child-1',
+      parentSessionId: 'session-1',
+      status: 'running',
+      createdAt: 1_000,
+      endedAt: null,
+    }],
+  }));
+
+  expect(html).toContain('1 个子 Agent 正在后台执行');
+  expect(html).not.toContain('任务已完成');
+});

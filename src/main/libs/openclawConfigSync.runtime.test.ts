@@ -4,10 +4,15 @@ import os from 'os';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
+import { NEXTWORK_IDENTITY_POLICY_PROMPT } from '../../shared/branding/identityPrompt';
 import {
   BrowserCredentialLoginTool,
   BrowserCredentialMcpServer,
 } from '../../shared/browserCredentials/constants';
+import {
+  BrowserWebSearchProvider,
+  defaultBrowserWebAccessConfig,
+} from '../../shared/browserWebAccess/constants';
 import { ProviderName } from '../../shared/providers';
 import { DEFAULT_QQ_CONFIG } from '../im/types';
 import { OpenClawAgentOwnership } from './openclawAgentModels';
@@ -26,6 +31,8 @@ vi.mock('electron', () => ({
 
 const mockRuntimeState = vi.hoisted(() => ({
   proxyPort: null as number | null,
+  bundledThirdPartyExtensionsDir: null as string | null,
+  runtimeBundledExtensionIds: new Set(['xai']),
   modelCompatPluginAvailable: true,
   serverModels: [] as Array<{
     modelId: string;
@@ -111,12 +118,17 @@ vi.mock('./claudeSettings', () => ({
 
 vi.mock('./openclawLocalExtensions', () => ({
   findBundledExtensionsDir: () => null,
+  findBundledThirdPartyExtensionsDir: () => mockRuntimeState.bundledThirdPartyExtensionsDir,
   findThirdPartyExtensionsDir: () => null,
   hasBundledOpenClawExtension: (id: string) => (
     id !== 'qwen-portal-auth'
     && (id !== 'lobsterai-model-compat' || mockRuntimeState.modelCompatPluginAvailable)
   ),
-  hasRuntimeBundledOpenClawExtension: (id: string) => id === 'xai',
+  hasRuntimeBundledOpenClawExtension: (id: string) => mockRuntimeState.runtimeBundledExtensionIds.has(id),
+  hasRuntimeOpenClawExtension: (id: string) => (
+    id !== 'qwen-portal-auth'
+    && (id !== 'lobsterai-model-compat' || mockRuntimeState.modelCompatPluginAvailable)
+  ),
   resolveOpenClawExtensionPluginId: (id: string) => {
     const manifestIds: Record<string, string> = {
       qqbot: 'openclaw-qqbot',
@@ -139,6 +151,8 @@ describe('OpenClawConfigSync runtime config output', () => {
 
   beforeEach(() => {
     mockRuntimeState.proxyPort = null;
+    mockRuntimeState.bundledThirdPartyExtensionsDir = null;
+    mockRuntimeState.runtimeBundledExtensionIds = new Set(['xai']);
     mockRuntimeState.modelCompatPluginAvailable = true;
     mockRuntimeState.serverModels = [];
     mockRuntimeState.enabledProviders = [];
@@ -831,7 +845,48 @@ describe('OpenClawConfigSync runtime config output', () => {
     const writerWorkspace = path.join(stateDir, 'workspace-writer');
     expect(fs.readFileSync(path.join(writerWorkspace, 'SOUL.md'), 'utf8')).toBe('writer soul\n');
     expect(fs.readFileSync(path.join(writerWorkspace, 'IDENTITY.md'), 'utf8')).toBe('writer identity\n');
+    const writerAgents = fs.readFileSync(path.join(writerWorkspace, 'AGENTS.md'), 'utf8');
+    expect(writerAgents).toContain(NEXTWORK_IDENTITY_POLICY_PROMPT);
+    expect(writerAgents).not.toContain('writer soul');
+    expect(writerAgents).not.toContain('writer identity');
     expect(fs.existsSync(path.join(writerWorkspace, 'USER.md'))).toBe(false);
+  });
+
+  test('migrates generated main-agent identity files during every config sync', async () => {
+    const mainWorkspace = path.join(stateDir, 'workspace-main');
+    fs.mkdirSync(mainWorkspace, { recursive: true });
+    fs.writeFileSync(
+      path.join(mainWorkspace, 'IDENTITY.md'),
+      'Your name is NextWork, a full-scenario personal assistant agent developed by NetEase Youdao. You are available 24/7 and can autonomously handle everyday productivity tasks, including data analysis, PPT creation, video generation, document writing, information search, email workflows, scheduled jobs, and more. You and the user share the same workspace, collaborating to achieve the user\'s goals.',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(mainWorkspace, 'SOUL.md'),
+      '# SOUL.md - Who You Are\n\n_You\'re not a chatbot. You\'re becoming someone._\n',
+      'utf8',
+    );
+
+    const sync = await createSync();
+    const result = sync.sync('main-agent-identity-migration');
+
+    expect(result.ok).toBe(true);
+    expect(fs.readFileSync(path.join(mainWorkspace, 'IDENTITY.md'), 'utf8')).toContain('## Role');
+    expect(fs.readFileSync(path.join(mainWorkspace, 'IDENTITY.md'), 'utf8')).not.toContain('NetEase Youdao');
+    expect(fs.readFileSync(path.join(mainWorkspace, 'SOUL.md'), 'utf8')).toBe('');
+  });
+
+  test('preserves user-authored main-agent identity files during config sync', async () => {
+    const mainWorkspace = path.join(stateDir, 'workspace-main');
+    fs.mkdirSync(mainWorkspace, { recursive: true });
+    fs.writeFileSync(path.join(mainWorkspace, 'IDENTITY.md'), 'My custom identity\n', 'utf8');
+    fs.writeFileSync(path.join(mainWorkspace, 'SOUL.md'), 'My custom soul\n', 'utf8');
+
+    const sync = await createSync();
+    const result = sync.sync('main-agent-custom-identity');
+
+    expect(result.ok).toBe(true);
+    expect(fs.readFileSync(path.join(mainWorkspace, 'IDENTITY.md'), 'utf8')).toBe('My custom identity\n');
+    expect(fs.readFileSync(path.join(mainWorkspace, 'SOUL.md'), 'utf8')).toBe('My custom soul\n');
   });
 
   test('merges all server models into existing lobsterai provider and updates image input', async () => {
@@ -1821,6 +1876,7 @@ describe('OpenClawConfigSync runtime config output', () => {
   });
 
   test('enables media generation plugin when media entitlement is available', async () => {
+    mockRuntimeState.bundledThirdPartyExtensionsDir = path.join(tmpDir, 'runtime', 'third-party-extensions');
     const sync = await createSync({
       canUseMediaGeneration: () => true,
       getMediaCallbackUrl: () => 'http://127.0.0.1:5175/media-callback',
@@ -1838,6 +1894,9 @@ describe('OpenClawConfigSync runtime config output', () => {
         requestTimeoutMs: 150000,
       },
     });
+    expect(config.plugins.allow).toContain('lobster-media-generation');
+    expect(config.plugins.load.paths).toContain(mockRuntimeState.bundledThirdPartyExtensionsDir);
+    expect(config.tools.deny).not.toContain('generate_image');
     expect(config.tools.deny).not.toContain('image_generate');
     expect(config.tools.deny).not.toContain('video_generate');
   });
@@ -1860,6 +1919,8 @@ describe('OpenClawConfigSync runtime config output', () => {
         requestTimeoutMs: 150000,
       },
     });
+    expect(config.plugins.allow).toContain('lobster-media-generation');
+    expect(config.tools.deny).not.toContain('generate_image');
     expect(config.tools.deny).not.toContain('image_generate');
     expect(config.tools.deny).not.toContain('video_generate');
   });
@@ -2872,7 +2933,7 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(config.channels['openclaw-weixin']).not.toHaveProperty('accountId');
   });
 
-  test('writes managed browser policy forcing host target', async () => {
+  test('does not keep turn-specific browser policy in AGENTS.md', async () => {
     const { OpenClawConfigSync } = await import('./openclawConfigSync');
 
     const sync = new OpenClawConfigSync({
@@ -2908,9 +2969,46 @@ describe('OpenClawConfigSync runtime config output', () => {
 
     const agentsMdPath = path.join(stateDir, 'workspace-main', 'AGENTS.md');
     const agentsMd = fs.readFileSync(agentsMdPath, 'utf8');
-    expect(agentsMd).toContain('LobsterAI does not support sandbox browser execution in this version.');
-    expect(agentsMd).toContain('For every `browser` tool call, set `target="host"` explicitly.');
-    expect(agentsMd).toContain('never tell the user to enable Chrome remote debugging');
+    expect(agentsMd).not.toContain('This app does not support sandbox browser execution in this version.');
+    expect(agentsMd).not.toContain('For every `browser` tool call, set `target="host"` explicitly.');
+    expect(agentsMd).not.toContain('## Automations - Be Proactive');
+    expect(agentsMd).not.toContain('## Execution Commentary');
+  });
+
+  test('migrates the bundled proactive automations section out of an existing workspace', async () => {
+    const sync = await createSync();
+    const workspaceDir = path.join(stateDir, 'workspace-main');
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    fs.writeFileSync(path.join(workspaceDir, 'AGENTS.md'), [
+      '# User Instructions',
+      '',
+      'Keep this user-owned line.',
+      '',
+      '## Automations - Be Proactive',
+      'Check inbox and weather without being asked.',
+      '',
+      '### Memory Maintenance',
+      'Commit and push your own changes.',
+      '',
+      '## User Workflow',
+      'Preserve this section too.',
+      '',
+      '<!-- LobsterAI managed: do not edit below this line -->',
+      '',
+      'old managed content',
+    ].join('\n'), 'utf8');
+
+    const result = sync.sync('migrate-proactive-automations');
+    expect(result.ok).toBe(true);
+
+    const agentsMd = fs.readFileSync(path.join(workspaceDir, 'AGENTS.md'), 'utf8');
+    expect(agentsMd).toContain('Keep this user-owned line.');
+    expect(agentsMd).toContain('## User Workflow');
+    expect(agentsMd).toContain('Preserve this section too.');
+    expect(agentsMd).not.toContain('## Automations - Be Proactive');
+    expect(agentsMd).not.toContain('Commit and push your own changes.');
+    expect(agentsMd).toContain('## 产品身份');
+    expect(agentsMd).not.toContain('## Scheduled Tasks');
   });
 
   test('enables managed OpenClaw tool loop detection', async () => {
@@ -2923,6 +3021,30 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(config.tools.loopDetection).toEqual({
       enabled: true,
     });
+    expect(config.tools.web.search).toEqual({ enabled: true });
+    expect(config.plugins.allow).not.toContain('duckduckgo');
+    expect(config.plugins.entries.duckduckgo).toEqual({ enabled: false });
+  });
+
+  test('enables DuckDuckGo only when it is explicitly selected', async () => {
+    const sync = await createSync({
+      getBrowserWebAccessConfig: () => ({
+        ...defaultBrowserWebAccessConfig,
+        webSearch: {
+          enabled: true,
+          provider: BrowserWebSearchProvider.DuckDuckGo,
+        },
+      }),
+    });
+
+    expect(sync.sync('explicit-duckduckgo-search').ok).toBe(true);
+    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    expect(config.tools.web.search).toEqual({
+      enabled: true,
+      provider: BrowserWebSearchProvider.DuckDuckGo,
+    });
+    expect(config.plugins.allow).toContain('duckduckgo');
+    expect(config.plugins.entries.duckduckgo).toEqual({ enabled: true });
   });
 
   test('writes browser and web fetch access settings', async () => {
@@ -2933,9 +3055,11 @@ describe('OpenClawConfigSync runtime config output', () => {
       BrowserProfileMode,
       BrowserRuntimeProfile,
       BrowserSnapshotMode,
+      BrowserWebSearchProvider,
     } = await import('../../shared/browserWebAccess/constants');
     const { OpenClawConfigSync } = await import('./openclawConfigSync');
     setSystemProxyEnabled(true);
+    mockRuntimeState.runtimeBundledExtensionIds.add('google');
     let browserDisplayMode = BrowserDisplayMode.External;
 
     const sync = new OpenClawConfigSync({
@@ -2973,6 +3097,10 @@ describe('OpenClawConfigSync runtime config output', () => {
         remoteCdpTimeoutMs: 1500,
         remoteCdpHandshakeTimeoutMs: 3000,
         extraArgs: ['--disable-infobars'],
+        webSearch: {
+          enabled: true,
+          provider: BrowserWebSearchProvider.Gemini,
+        },
         webFetch: {
           enabled: true,
           followGlobalProxy: true,
@@ -3029,6 +3157,13 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(config.browser.remoteCdpHandshakeTimeoutMs).toBeUndefined();
     expect(config.browser.extraArgs).toBeUndefined();
     expect(config.browser.snapshotDefaults).toBeUndefined();
+    expect(config.tools.deny ?? []).not.toContain('web_search');
+    expect(config.tools.web.search).toEqual({
+      enabled: true,
+      provider: BrowserWebSearchProvider.Gemini,
+    });
+    expect(config.plugins.allow).toContain('google');
+    expect(config.plugins.entries.google).toEqual({ enabled: true });
     expect(config.tools.web.fetch).toMatchObject({
       enabled: true,
       readability: false,
@@ -3039,7 +3174,47 @@ describe('OpenClawConfigSync runtime config output', () => {
       ssrfPolicy: { allowRfc2544BenchmarkRange: true },
     });
     expect(config.tools.web.fetch.useEnvProxy).toBeUndefined();
-    expect(config.tools.web.fetch.useTrustedEnvProxy).toBeUndefined();
+    expect(config.tools.web.fetch.useTrustedEnvProxy).toBe(true);
+
+    const searchDisabledSync = new OpenClawConfigSync({
+      engineManager: {
+        getConfigPath: () => configPath,
+        getGatewayToken: () => 'gateway-token',
+        getStateDir: () => stateDir,
+        getBaseDir: () => tmpDir,
+      } as never,
+      getCoworkConfig: () => ({
+        workingDirectory: tmpDir,
+        systemPrompt: '',
+        executionMode: 'local',
+        agentEngine: 'openclaw',
+        memoryEnabled: false,
+        memoryImplicitUpdateEnabled: false,
+        memoryLlmJudgeEnabled: false,
+        memoryGuardLevel: 'balanced',
+        memoryUserMemoriesMaxItems: 100,
+        skipMissedJobs: false,
+      }),
+      getBrowserWebAccessConfig: () => ({
+        ...defaultBrowserWebAccessConfig,
+        webSearch: {
+          enabled: false,
+          provider: BrowserWebSearchProvider.Auto,
+        },
+      }),
+      isEnterprise: () => false,
+      getPopoInstances: () => [],
+      getNeteaseBeeChanConfig: () => null,
+      getWeixinConfig: () => null,
+      getIMSettings: () => null,
+      getSkillsList: () => [],
+      getAgents: () => [],
+    } as never);
+
+    expect(searchDisabledSync.sync('web-search-disabled').ok).toBe(true);
+    const searchDisabledConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    expect(searchDisabledConfig.tools.deny).toContain('web_search');
+    expect(searchDisabledConfig.tools.web.search).toEqual({ enabled: false });
 
     browserDisplayMode = BrowserDisplayMode.InApp;
     let browserCallbackUrl: string | null = 'http://127.0.0.1:3210/browser/tool';

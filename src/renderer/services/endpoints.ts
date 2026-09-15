@@ -262,8 +262,8 @@ export const getEmployeeQuickCommandListUrl = (employeeId: number) => {
 // 替代旧的 C1(一级分类)/C2(二级分类)/C3(员工列表) 三趟往返。
 export const getEmployeeCascadeUrl = () => {
   const baseUrl = isTestMode()
-    ? 'https://zs-agi-admin-test.maas.com.cn'
-    : 'https://zs-agi-admin.maas.com.cn';
+    ? 'https://nextclaw-server-test.maas.com.cn'
+    : 'https://nextclaw-server.maas.com.cn';
   return `${baseUrl}/api/admin/digital-employee/primary-category/cascade`;
 };
 

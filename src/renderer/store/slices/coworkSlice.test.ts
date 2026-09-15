@@ -6,6 +6,7 @@ import {
   COWORK_BTW_THREAD_ENTRY_LIMIT,
   CoworkBtwStatus,
 } from '../../../shared/cowork/btw';
+import { CoworkActivityStage } from '../../../shared/cowork/constants';
 import {
   type CoworkSelectedTextSnippet,
   CoworkSelectedTextSource,
@@ -21,6 +22,7 @@ import coworkReducer, {
   deleteSession,
   finishSessionNavigation,
   openBtwThread,
+  setActivity,
   setBtwDraft,
   setBtwSelectedTextSnippets,
   setConfig,
@@ -78,6 +80,100 @@ test('defaults hidden OpenClaw session policy to thirty days', () => {
   });
   expect(state.config.skipMissedJobs).toBe(true);
   expect(state.config.openClawHeartbeatEnabled).toBe(false);
+});
+
+test('records runtime activity as a timed run timeline', () => {
+  let state = coworkReducer(undefined, setActivity({
+    sessionId: 'session-1',
+    stage: CoworkActivityStage.PreparingRequest,
+    timestamp: 100,
+  }));
+  state = coworkReducer(state, setActivity({
+    sessionId: 'session-1',
+    runId: 'run-1',
+    stage: CoworkActivityStage.ConnectingService,
+    timestamp: 250,
+  }));
+  state = coworkReducer(state, setActivity({
+    sessionId: 'session-1',
+    runId: 'run-1',
+    stage: CoworkActivityStage.WaitingForModel,
+    timestamp: 600,
+  }));
+
+  expect(state.activityTimelineBySessionId['session-1']).toEqual([
+    {
+      sessionId: 'session-1',
+      runId: 'run-1',
+      stage: CoworkActivityStage.PreparingRequest,
+      timestamp: 100,
+      endedAt: 250,
+    },
+    {
+      sessionId: 'session-1',
+      runId: 'run-1',
+      stage: CoworkActivityStage.ConnectingService,
+      timestamp: 250,
+      endedAt: 600,
+    },
+    {
+      sessionId: 'session-1',
+      runId: 'run-1',
+      stage: CoworkActivityStage.WaitingForModel,
+      timestamp: 600,
+    },
+  ]);
+});
+
+test('keeps a terminal activity result until the next run starts', () => {
+  let state = coworkReducer(undefined, setActivity({
+    sessionId: 'session-1',
+    runId: 'run-1',
+    stage: CoworkActivityStage.Thinking,
+    timestamp: 100,
+  }));
+  state = coworkReducer(state, setActivity({
+    sessionId: 'session-1',
+    runId: 'run-1',
+    stage: CoworkActivityStage.Completed,
+    timestamp: 500,
+  }));
+  const completedTimeline = state.activityTimelineBySessionId['session-1'];
+  expect(completedTimeline[completedTimeline.length - 1]?.stage).toBe(CoworkActivityStage.Completed);
+
+  const stateAfterLateEvent = coworkReducer(state, setActivity({
+    sessionId: 'session-1',
+    runId: 'run-1',
+    stage: CoworkActivityStage.Generating,
+    timestamp: 700,
+  }));
+  const timelineAfterLateEvent = stateAfterLateEvent.activityTimelineBySessionId['session-1'];
+  expect(timelineAfterLateEvent[timelineAfterLateEvent.length - 1]?.stage)
+    .toBe(CoworkActivityStage.Completed);
+
+  state = coworkReducer(state, setActivity({
+    sessionId: 'session-1',
+    stage: CoworkActivityStage.PreparingRequest,
+    timestamp: 1_000,
+  }));
+  expect(state.activityTimelineBySessionId['session-1']).toEqual([{
+    sessionId: 'session-1',
+    stage: CoworkActivityStage.PreparingRequest,
+    timestamp: 1_000,
+  }]);
+});
+
+test('preserves the latest runtime timeline while navigating between sessions', () => {
+  let state = coworkReducer(undefined, setCurrentSession(makeSession()));
+  state = coworkReducer(state, setActivity({
+    sessionId: 'session-1',
+    runId: 'run-1',
+    stage: CoworkActivityStage.Completed,
+    timestamp: 500,
+  }));
+  state = coworkReducer(state, clearCurrentSession());
+
+  expect(state.activityTimelineBySessionId['session-1']).toHaveLength(1);
 });
 
 test('keeps a cross-agent session presentation target until the session loads', () => {

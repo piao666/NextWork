@@ -1,6 +1,9 @@
 import { BrowserWindow } from 'electron';
 
-import { parseChannelSessionKey } from '../main/libs/openclawChannelSessionSync';
+import {
+  isManagedSessionKey,
+  parseChannelSessionKey,
+} from '../main/libs/openclawChannelSessionSync';
 import { PlatformRegistry } from '../shared/platform';
 import type {
   DeliveryMode as DeliveryModeType,
@@ -9,6 +12,8 @@ import type {
   WakeMode as WakeModeType,
 } from './constants';
 import {
+  buildPersistentSessionTarget,
+  DeliveryChannel,
   DeliveryMode,
   GatewayStatus,
   InternalTaskMarker,
@@ -16,6 +21,7 @@ import {
   OpenClawSystemPayloadKind,
   PayloadKind,
   ScheduleKind,
+  SessionTarget,
   TaskStatus,
 } from './constants';
 import type {
@@ -369,6 +375,37 @@ function buildRuntimePathPatch(job: GatewayJob, appDataName?: string): { payload
     : { payload: normalizedPayload };
 }
 
+type GatewayJobRepairPatch = {
+  payload?: GatewayPayload;
+  sessionTarget?: SessionTargetType;
+};
+
+export function buildGatewayJobRepairPatch(
+  job: GatewayJob,
+  appDataName?: string,
+): GatewayJobRepairPatch | null {
+  const patch: GatewayJobRepairPatch = {};
+  const runtimePathPatch = buildRuntimePathPatch(job, appDataName);
+  if (runtimePathPatch) {
+    patch.payload = runtimePathPatch.payload;
+  }
+
+  const sessionKey = job.sessionKey?.trim() ?? '';
+  const isImAnnounce = job.delivery?.mode === DeliveryMode.Announce
+    && Boolean(job.delivery.channel)
+    && job.delivery.channel !== DeliveryChannel.Last;
+  if (
+    job.sessionTarget === SessionTarget.Main
+    && sessionKey
+    && !isImAnnounce
+    && isManagedSessionKey(sessionKey)
+  ) {
+    patch.sessionTarget = buildPersistentSessionTarget(sessionKey);
+  }
+
+  return Object.keys(patch).length > 0 ? patch : null;
+}
+
 function toGatewayDelivery(delivery?: ScheduledTaskDelivery): GatewayDelivery | undefined {
   console.log(
     '[CronJobService][toGatewayDelivery] input delivery:',
@@ -692,23 +729,24 @@ export class CronJobService {
       ...params,
     });
     const jobs = Array.isArray(result.jobs) ? result.jobs : [];
-    await this.repairRuntimePathAliases(jobs, client);
+    await this.repairGatewayJobs(jobs, client);
     return jobs;
   }
 
-  private async repairRuntimePathAliases(
+  private async repairGatewayJobs(
     jobs: GatewayJob[],
     client: GatewayClientLike,
   ): Promise<void> {
     for (const job of jobs) {
-      const patch = buildRuntimePathPatch(job, this.appDataName);
+      const patch = buildGatewayJobRepairPatch(job, this.appDataName);
       if (!patch) continue;
       try {
         await client.request('cron.update', { id: job.id, patch });
-        job.payload = patch.payload;
-        console.log('[CronJobService] normalized scheduled task runtime paths:', job.id);
+        if (patch.payload) job.payload = patch.payload;
+        if (patch.sessionTarget) job.sessionTarget = patch.sessionTarget;
+        console.log('[CronJobService] repaired scheduled task gateway fields:', job.id);
       } catch (error) {
-        console.warn('[CronJobService] failed to normalize scheduled task runtime paths:', job.id, error);
+        console.warn('[CronJobService] failed to repair scheduled task gateway fields:', job.id, error);
       }
     }
   }
@@ -1036,7 +1074,7 @@ export class CronJobService {
         limit: 200,
       });
       const jobs = Array.isArray(result.jobs) ? result.jobs : [];
-      await this.repairRuntimePathAliases(jobs, client);
+      await this.repairGatewayJobs(jobs, client);
       const visibleJobs = jobs.filter(job => !isInternalScheduledTaskJob(job));
 
       // Refresh jobId -> name/delivery caches for synchronous lookups

@@ -1,0 +1,152 @@
+import {
+  CheckIcon,
+  ExclamationCircleIcon,
+} from '@heroicons/react/20/solid';
+import React, { useEffect, useState } from 'react';
+
+import {
+  CoworkActivityStage,
+  type CoworkActivityTimelineEntry,
+} from '../../../shared/cowork/constants';
+import { i18nService } from '../../services/i18n';
+import type { CoworkMessage, SubagentSessionSummary } from '../../types/cowork';
+import {
+  formatElapsedDuration,
+  getActivityStageStatusText,
+  getStreamingActivityStatusText,
+} from './messageDisplayUtils';
+
+const MODEL_RESPONSE_WAITING_HINT_DELAY_MS = 30_000;
+
+export const RuntimeActivityPlacement = {
+  Preparation: 'preparation',
+  Execution: 'execution',
+} as const;
+export type RuntimeActivityPlacement = (
+  typeof RuntimeActivityPlacement[keyof typeof RuntimeActivityPlacement]
+);
+
+const PREPARATION_STAGES = new Set<CoworkActivityTimelineEntry['stage']>([
+  CoworkActivityStage.PreparingRequest,
+  CoworkActivityStage.ConnectingService,
+  CoworkActivityStage.PreparingSession,
+  CoworkActivityStage.BuildingContext,
+  CoworkActivityStage.SendingRequest,
+  CoworkActivityStage.WaitingForModel,
+]);
+
+const isTerminalStage = (stage: CoworkActivityTimelineEntry['stage']): boolean => (
+  stage === CoworkActivityStage.Completed || stage === CoworkActivityStage.Failed
+);
+
+const RuntimeActivityTimeline: React.FC<{
+  entries: CoworkActivityTimelineEntry[];
+  messages: CoworkMessage[];
+  placement?: RuntimeActivityPlacement;
+  subagents?: SubagentSessionSummary[];
+}> = ({
+  entries,
+  messages,
+  placement = RuntimeActivityPlacement.Execution,
+  subagents = [],
+}) => {
+  const [now, setNow] = useState(() => Date.now());
+  const [showLongWaitHint, setShowLongWaitHint] = useState(false);
+  const latestEntry = entries[entries.length - 1];
+  const isFinished = latestEntry ? isTerminalStage(latestEntry.stage) : false;
+
+  useEffect(() => {
+    if (!latestEntry || isFinished) return undefined;
+    setNow(Date.now());
+    const intervalId = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(intervalId);
+  }, [isFinished, latestEntry]);
+
+  useEffect(() => {
+    setShowLongWaitHint(false);
+    if (!latestEntry || isFinished) return undefined;
+    const timeoutId = window.setTimeout(
+      () => setShowLongWaitHint(true),
+      MODEL_RESPONSE_WAITING_HINT_DELAY_MS,
+    );
+    return () => window.clearTimeout(timeoutId);
+  }, [isFinished, latestEntry]);
+
+  const runStartedAt = entries[0]?.timestamp ?? latestEntry?.timestamp ?? now;
+
+  if (!latestEntry) return null;
+
+  const isPreparation = PREPARATION_STAGES.has(latestEntry.stage);
+  const runningSubagents = subagents.filter(subagent => subagent.status === 'running');
+  // The tracker is transient. Once the run succeeds, the final assistant
+  // answer is the only result shown to the user.
+  if (latestEntry.stage === CoworkActivityStage.Completed && runningSubagents.length === 0) {
+    return null;
+  }
+  if (
+    placement === RuntimeActivityPlacement.Preparation
+      ? !isPreparation
+      : isPreparation && runningSubagents.length === 0
+  ) {
+    return null;
+  }
+
+  const failedSubagents = subagents.filter(subagent => (
+    subagent.status === 'error' && subagent.createdAt >= runStartedAt
+  ));
+  const durationMs = isFinished
+    ? Math.max(0, latestEntry.timestamp - runStartedAt)
+    : Math.max(0, now - latestEntry.timestamp);
+  const displayDurationMs = runningSubagents.length > 0
+    ? Math.max(0, now - Math.min(...runningSubagents.map(subagent => subagent.createdAt)))
+    : durationMs;
+  const statusText = runningSubagents.length > 0
+    ? i18nService.t(
+        runningSubagents.length === 1
+          ? 'coworkActivitySubagentBackgroundRunning'
+          : 'coworkActivitySubagentsBackgroundRunning',
+      ).replace('{count}', String(runningSubagents.length))
+    : failedSubagents.length > 0 && !isFinished
+      ? i18nService.t('coworkActivitySubagentFailedContinuing')
+      : isFinished
+        ? getActivityStageStatusText(latestEntry.stage) ?? ''
+        : getStreamingActivityStatusText(messages, false, showLongWaitHint, latestEntry.stage);
+  const isFailed = latestEntry.stage === CoworkActivityStage.Failed && runningSubagents.length === 0;
+  const isCompleted = latestEntry.stage === CoworkActivityStage.Completed;
+  const isActive = !isFinished || runningSubagents.length > 0;
+
+  return (
+    <div
+      className={`flex min-h-7 items-center gap-2 py-1 pl-1 ${
+        placement === RuntimeActivityPlacement.Execution && isActive
+          ? 'sticky bottom-0 z-10 bg-background'
+          : ''
+      }`}
+      data-runtime-activity-timeline
+      data-runtime-activity-placement={placement}
+      role={isActive ? 'status' : undefined}
+      aria-live={isActive ? 'polite' : undefined}
+    >
+      {isFailed ? (
+        <ExclamationCircleIcon className="h-4 w-4 shrink-0 text-red-500" aria-hidden="true" />
+      ) : isActive ? (
+        <span className="activity-indicator-dot ml-1 h-2 w-2 shrink-0 rounded-full bg-primary" aria-hidden="true" />
+      ) : (
+        <CheckIcon
+          className={`h-4 w-4 shrink-0 ${isCompleted ? 'text-green-600 dark:text-green-400' : 'text-muted'}`}
+          aria-hidden="true"
+        />
+      )}
+      <span className={`min-w-0 flex-1 truncate text-sm ${isActive ? 'text-secondary' : 'text-muted'}`}>
+        {statusText}
+      </span>
+      {(displayDurationMs >= 1_000 || isFinished) && (
+        <span className="shrink-0 text-xs tabular-nums text-muted">
+          {formatElapsedDuration(displayDurationMs)}
+        </span>
+      )}
+    </div>
+  );
+};
+
+export default RuntimeActivityTimeline;

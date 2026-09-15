@@ -12,7 +12,10 @@ import startupCreditEntryGiftUrl from '../../assets/startup-credit-entry-gift.sv
 import { useSkinAsset } from '../../providers/SkinProvider';
 import { agentService } from '../../services/agent';
 import { coworkService } from '../../services/cowork';
-import { buildCoworkCapabilitySelection } from '../../services/coworkCapabilitySelection';
+import {
+  buildCoworkCapabilitySelection,
+  resolveCoworkRuntimeSkillFilter,
+} from '../../services/coworkCapabilitySelection';
 import { resolveFriendlyCoworkErrorText } from '../../services/coworkErrorDisplay';
 import { i18nService } from '../../services/i18n';
 import { quickActionService } from '../../services/quickAction';
@@ -62,7 +65,7 @@ import { DIRECT_REPLAY_PROMPT_MARKER } from '../../../shared/cowork/constants';
 import CoworkPromptInput, { type CoworkPromptInputRef } from './CoworkPromptInput';
 import CoworkSessionDetail from './CoworkSessionDetail';
 import { reportPromptTemplateAction } from './promptAnalytics';
-import { buildCoworkAgentBaseSystemPrompt, buildCoworkContinuationSystemPrompt, buildCoworkSystemPrompt } from './skillSystemPrompt';
+import { buildCoworkSystemPrompt } from './skillSystemPrompt';
 
 const BRAND_SKILLS_CONFIG = [
   { id: 'frontend-design', legacyIds: [] as string[] },
@@ -192,7 +195,6 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   const [failedHomeEmblemUrl, setFailedHomeEmblemUrl] = useState<string | null>(null);
   const shouldUseHomeEmblem = currentAgentId === 'main'
     && Boolean(homeEmblemUrl && failedHomeEmblemUrl !== homeEmblemUrl);
-  const currentAgentBaseSystemPrompt = buildCoworkAgentBaseSystemPrompt(currentAgent, config.systemPrompt);
   const homeDraftCollaborationMode = useSelector((state: RootState) => (
     state.cowork.draftCollaborationModes.__home__ || CoworkCollaborationMode.Default
   ));
@@ -745,6 +747,11 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       const displayDirectSkillIds = directSkillIds;
       const displayKitIds = sessionKitIds;
       const effectiveRuntimeSkillIds = isPlanMode ? [] : runtimeSkillIds;
+      const runtimeSkillFilter = resolveCoworkRuntimeSkillFilter(
+        startAgentId,
+        effectiveRuntimeSkillIds,
+        isPlanMode,
+      );
       if (isPlanMode && (directSkillIds.length > 0 || runtimeSkillIds.length > 0 || sessionKitIds.length > 0)) {
         logCoworkViewModel('suppressed selected capabilities for a plan-mode start turn');
       }
@@ -822,12 +829,9 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       dispatch(setDraftSkillIds({ draftKey: '__home__', skillIds: [] }));
       dispatch(clearSelection());
 
-      // Combine skill prompt with system prompt.
-      // OpenClaw loads skills natively via skills.load.extraDirs, so skip the
-      // auto-routing prompt to avoid injecting Claude SDK tool-calling instructions
-      // that confuse non-Claude models (e.g. kimi-k2.5 falls back to text-based
-      // tool calls, producing empty tool names and err=true failures).
-      const combinedSystemPrompt = buildCoworkSystemPrompt(skillPrompt, currentAgentBaseSystemPrompt);
+      // Persistent product and Agent instructions are loaded from the OpenClaw
+      // workspace. Only this turn's selected capability context crosses IPC.
+      const combinedSystemPrompt = buildCoworkSystemPrompt(skillPrompt);
 
       // Start the actual session immediately with fallback title
       const sessionModelOverride = currentAgentSelectedModel ? toOpenClawModelRef(currentAgentSelectedModel) : '';
@@ -867,7 +871,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         cwd: effectiveHomeWorkingDirectory || undefined,
         systemPrompt: combinedSystemPrompt,
         activeSkillIds: displayDirectSkillIds.length > 0 ? displayDirectSkillIds : undefined,
-        runtimeSkillIds: isPlanMode ? [] : (effectiveRuntimeSkillIds.length > 0 ? effectiveRuntimeSkillIds : undefined),
+        runtimeSkillIds: runtimeSkillFilter,
         kitIds: displayKitIds.length > 0 ? displayKitIds : undefined,
         kitReferences: displayKitIds.length > 0 ? kitReferences : undefined,
         resolvedKitCapabilities: displayKitIds.length > 0 ? resolvedKitCapabilities : undefined,
@@ -984,6 +988,11 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       const displayDirectSkillIds = directSkillIds;
       const displayKitIds = sessionKitIds;
       const effectiveRuntimeSkillIds = isPlanMode ? [] : runtimeSkillIds;
+      const runtimeSkillFilter = resolveCoworkRuntimeSkillFilter(
+        continueAgentId,
+        effectiveRuntimeSkillIds,
+        isPlanMode,
+      );
       if (isPlanMode && (directSkillIds.length > 0 || runtimeSkillIds.length > 0 || sessionKitIds.length > 0)) {
         logCoworkViewModel('suppressed selected capabilities for a plan-mode continue turn');
       }
@@ -1072,7 +1081,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         prompt,
         systemPrompt: combinedSystemPrompt,
         activeSkillIds: displayDirectSkillIds.length > 0 ? displayDirectSkillIds : undefined,
-        runtimeSkillIds: isPlanMode ? [] : (effectiveRuntimeSkillIds.length > 0 ? effectiveRuntimeSkillIds : undefined),
+        runtimeSkillIds: runtimeSkillFilter,
         kitIds: displayKitIds.length > 0 ? displayKitIds : undefined,
         kitReferences: displayKitIds.length > 0 ? kitReferences : undefined,
         resolvedKitCapabilities: displayKitIds.length > 0 ? resolvedKitCapabilities : undefined,

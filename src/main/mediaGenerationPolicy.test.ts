@@ -1,11 +1,22 @@
 import { expect, test } from 'vitest';
 
 import {
+  buildMediaGenerationRequestHeaders,
   MediaGenerationGateReason,
+  MediaGenerationRequestHeader,
+  MediaGenerationSkillId,
   MediaGenerationTool,
   MediaSelectionMode,
+  resolveMediaExclusiveSkillFilter,
   resolveMediaGenerationGate,
 } from './mediaGenerationPolicy';
+
+test('builds authenticated media request protocol headers with an idempotency key', () => {
+  expect(buildMediaGenerationRequestHeaders('request-id')).toEqual({
+    [MediaGenerationRequestHeader.ContentType]: 'application/json',
+    [MediaGenerationRequestHeader.IdempotencyKey]: 'request-id',
+  });
+});
 
 test('media generation gate blocks generate without selection or explicit model', () => {
   expect(resolveMediaGenerationGate({
@@ -47,4 +58,29 @@ test('media generation gate blocks wrong media type from selected turn model', (
     reason: MediaGenerationGateReason.WrongMediaType,
     message: 'Image generation is not available. The user selected a video generation model for this turn.',
   });
+});
+
+test('media selection removes competing media skills from an explicit skill filter', () => {
+  expect(resolveMediaExclusiveSkillFilter({
+    skillFilter: [
+      'docx',
+      MediaGenerationSkillId.Seedream,
+      MediaGenerationSkillId.QwenImage,
+      MediaGenerationSkillId.Seedance,
+    ],
+    selection: { mode: MediaSelectionMode.Image, modelId: 'image-model' },
+  })).toEqual(['docx']);
+});
+
+test('media selection resolves and filters non-main agent default skills', () => {
+  expect(resolveMediaExclusiveSkillFilter({
+    agentSkillIds: [MediaGenerationSkillId.Seedream, 'browser-automation'],
+    selection: { mode: MediaSelectionMode.Video, modelId: 'video-model' },
+  })).toEqual(['browser-automation']);
+});
+
+test('media skills remain available when no UI media model is selected', () => {
+  const skillFilter = [MediaGenerationSkillId.Seedream];
+
+  expect(resolveMediaExclusiveSkillFilter({ skillFilter })).toBe(skillFilter);
 });

@@ -11,7 +11,7 @@
  *   node scripts/apply-openclaw-patches.cjs [openclaw-src-dir]
  *
  * If openclaw-src-dir is not specified, OPENCLAW_SRC is used when present,
- * otherwise the source defaults to ../openclaw relative to the LobsterAI
+ * otherwise the source defaults to ./openclaw relative to the LobsterAI
  * project root.
  *
  * Safe to run multiple times — already-applied patches are skipped.
@@ -27,7 +27,7 @@ const openclawSrc = process.argv[2]
   ? path.resolve(process.argv[2])
   : process.env.OPENCLAW_SRC
     ? path.resolve(process.env.OPENCLAW_SRC)
-    : path.resolve(rootDir, '..', 'openclaw');
+    : path.resolve(rootDir, 'openclaw');
 
 // Read pinned openclaw version from package.json.
 const pkg = require(path.join(rootDir, 'package.json'));
@@ -465,6 +465,24 @@ const v20260801StrongPatchValidators = {
     {
       file: 'packages/gateway-protocol/src/index.test.ts',
       snippets: ['cwd: "/tmp/work"'],
+    },
+  ],
+  'openclaw-chat-send-skill-filter.patch': [
+    {
+      file: 'packages/gateway-protocol/src/schema/logs-chat.ts',
+      snippets: ['skillFilter: Type.Optional(Type.Array(NonEmptyString))'],
+    },
+    {
+      file: 'src/gateway/server-methods/chat-send-request.ts',
+      snippets: ['skillFilter?: string[]'],
+    },
+    {
+      file: 'src/gateway/server-methods/chat-send-agent-dispatch.ts',
+      snippets: ['skillFilter: p.skillFilter'],
+    },
+    {
+      file: 'packages/gateway-protocol/src/schema/logs-chat.test.ts',
+      snippets: ['accepts explicit skill filters while preserving the empty-list semantic'],
     },
   ],
   'openclaw-cli-startup-metadata-windows-timeout.patch': [

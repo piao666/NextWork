@@ -56,6 +56,7 @@ import type {
   CoworkBtwSubmitResponse,
 } from '../../shared/cowork/btw';
 import type {
+  CoworkActivityEvent,
   CoworkContextUsageFailureReason,
   CoworkContextUsageSource,
   CoworkSessionsChangedPayload,
@@ -67,7 +68,6 @@ import type {
 } from '../../shared/dataMigration/constants';
 import type { EnterpriseQuotaRequestType } from '../../shared/enterpriseAccount/constants';
 import type {
-  EnterpriseAccountContext,
   EnterpriseAccountContextResult,
   EnterpriseAccountIdentitiesResult,
   EnterpriseQuotaRequestResult,
@@ -1297,6 +1297,7 @@ interface IElectronAPI {
       content: string,
       options?: { agentId?: string },
     ) => Promise<{ success: boolean; error?: string }>;
+    onStreamActivity: (callback: (data: CoworkActivityEvent) => void) => () => void;
     onStreamMessage: (
       callback: (data: { sessionId: string; message: CoworkMessage; beforeMessageId?: string }) => void,
     ) => () => void;

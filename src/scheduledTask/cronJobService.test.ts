@@ -14,6 +14,7 @@ import {
   WakeMode,
 } from './constants';
 import {
+  buildGatewayJobRepairPatch,
   CronJobService,
   isInternalScheduledTaskJob,
   mapGatewayJob,
@@ -615,6 +616,30 @@ describe('normalizeScheduledTaskRuntimePaths', () => {
   test('leaves ordinary project paths unchanged', () => {
     const input = 'write /Users/du/NextClaw/project/report.md and C:/Users/du/NextWork/project/out.html';
     expect(normalizeScheduledTaskRuntimePaths(input)).toBe(input);
+  });
+});
+
+describe('buildGatewayJobRepairPatch', () => {
+  test('upgrades a legacy managed UI session binding to a persistent session target', () => {
+    const patch = buildGatewayJobRepairPatch(makeGatewayJob({
+      sessionTarget: SessionTarget.Main,
+      sessionKey: 'agent:research:lobsterai:session-42',
+      delivery: { mode: DeliveryMode.None },
+    }) as never);
+
+    expect(patch).toEqual({
+      sessionTarget: 'session:agent:research:lobsterai:session-42',
+    });
+  });
+
+  test('does not retarget an IM announce job', () => {
+    const patch = buildGatewayJobRepairPatch(makeGatewayJob({
+      sessionTarget: SessionTarget.Main,
+      sessionKey: 'agent:main:lobsterai:session-42',
+      delivery: { mode: DeliveryMode.Announce, channel: 'feishu', to: 'oc_group' },
+    }) as never);
+
+    expect(patch).toBeNull();
   });
 });
 

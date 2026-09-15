@@ -1,6 +1,9 @@
 import { describe, expect, test } from 'vitest';
 
-import { extractCronDeliveredTarget } from './cronDeliveryTarget';
+import {
+  extractCronDeliveredTarget,
+  extractCronFinishedSessionKey,
+} from './cronDeliveryTarget';
 
 function finishedPayload(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
@@ -87,5 +90,51 @@ describe('extractCronDeliveredTarget', () => {
       to: 'ou_c167',
       agentId: 'main',
     });
+  });
+});
+
+describe('extractCronFinishedSessionKey', () => {
+  test('prefers a persistent UI session target', () => {
+    expect(extractCronFinishedSessionKey({
+      action: 'finished',
+      sessionKey: 'agent:main:cron:job-1:run:run-1',
+      job: {
+        sessionTarget: 'session:agent:research:lobsterai:session-42',
+        sessionKey: 'agent:research:lobsterai:session-42',
+      },
+    })).toBe('agent:research:lobsterai:session-42');
+  });
+
+  test('returns an isolated cron run key for local history sync', () => {
+    expect(extractCronFinishedSessionKey({
+      action: 'finished',
+      sessionKey: 'agent:main:cron:job-1:run:run-1',
+      job: { sessionTarget: 'isolated' },
+    })).toBe('agent:main:cron:job-1:run:run-1');
+  });
+
+  test('skips a delivered IM run to avoid duplicate conversation sync', () => {
+    expect(extractCronFinishedSessionKey(finishedPayload())).toBeNull();
+  });
+
+  test('uses the legacy managed job session key when the event omits one', () => {
+    expect(extractCronFinishedSessionKey({
+      action: 'finished',
+      job: {
+        sessionTarget: 'main',
+        sessionKey: 'agent:main:lobsterai:session-42',
+      },
+    })).toBe('agent:main:lobsterai:session-42');
+  });
+
+  test('syncs a current-target run back to its original managed conversation', () => {
+    expect(extractCronFinishedSessionKey({
+      action: 'finished',
+      sessionKey: 'agent:research:cron:job-1:run:run-1',
+      job: {
+        sessionTarget: 'current',
+        sessionKey: 'agent:research:lobsterai:session-42',
+      },
+    })).toBe('agent:research:lobsterai:session-42');
   });
 });

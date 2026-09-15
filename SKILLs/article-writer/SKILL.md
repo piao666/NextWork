@@ -1,8 +1,6 @@
 ---
 name: article-writer
-description: |
-  Multi-style article creation skill. Supports 5 writing styles (deep analysis, practical guide, story-driven, opinion, news brief),
-  including complete workflow: material collection → outline → content → formatting. Activated when users mention "write article", "write post", "create", or "draft".
+description: Use for writing reader-facing articles or posts such as blogs, tutorials, reviews, or opinion pieces. Not for internal documents or content planning.
 version: 1.0.0
 official: true
 ---

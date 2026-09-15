@@ -7,7 +7,11 @@ const os = require('os');
 const path = require('path');
 
 const DEFAULT_DEV_PORT = 5180;
-const START_TIMEOUT_MS = 120000;
+const DEFAULT_START_TIMEOUT_MS = 300000;
+const configuredStartTimeoutMs = Number.parseInt(process.env.LOBSTERAI_DEV_START_TIMEOUT_MS || '', 10);
+const START_TIMEOUT_MS = Number.isFinite(configuredStartTimeoutMs) && configuredStartTimeoutMs > 0
+  ? configuredStartTimeoutMs
+  : DEFAULT_START_TIMEOUT_MS;
 const POLL_INTERVAL_MS = 500;
 const rootDir = path.resolve(__dirname, '..');
 const distElectronReadyFile = path.join(rootDir, 'dist-electron', '.electron-ready');
@@ -199,7 +203,7 @@ async function main() {
   process.on('SIGINT', () => stopChildren('SIGINT'));
   process.on('SIGTERM', () => stopChildren('SIGTERM'));
 
-  const viteChild = spawn(nodeBin, [viteCli], {
+  const viteChild = spawn(nodeBin, [viteCli, '--port', String(devPort)], {
     cwd: rootDir,
     env,
     stdio: 'inherit',

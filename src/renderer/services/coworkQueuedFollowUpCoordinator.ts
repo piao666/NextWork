@@ -4,7 +4,7 @@ import {
   CoworkSteerRejectReason,
   CoworkSteerStatus,
 } from '../../shared/cowork/steer';
-import { buildCoworkContinuationSystemPrompt } from '../components/cowork/skillSystemPrompt';
+import { buildCoworkSystemPrompt } from '../components/cowork/skillSystemPrompt';
 import type { AppDispatch, RootState } from '../store';
 import {
   removePendingSteer,
@@ -261,10 +261,7 @@ export class CoworkQueuedFollowUpCoordinator {
       const sent = await this.dependencies.continueSession({
         sessionId,
         prompt: prepared.payload.finalPrompt,
-        systemPrompt: buildCoworkContinuationSystemPrompt(
-          queuedSteer.skillPrompt,
-          this.dependencies.getState().cowork.config.systemPrompt,
-        ),
+        systemPrompt: buildCoworkSystemPrompt(queuedSteer.skillPrompt),
         activeSkillIds: queuedSteer.activeSkillIds,
         runtimeSkillIds: queuedSteer.runtimeSkillIds,
         kitIds: queuedSteer.kitIds,

@@ -34,6 +34,34 @@ test('turns only transient refresh failures into temporary service errors', () =
   })).toBe(false);
 });
 
+test('retries an upstream connect failure once', async () => {
+  const connectError = Object.assign(new Error('fetch failed'), {
+    cause: Object.assign(new Error('connect timeout'), { code: 'UND_ERR_CONNECT_TIMEOUT' }),
+  });
+  const request = vi.fn()
+    .mockRejectedValueOnce(connectError)
+    .mockResolvedValueOnce('ok');
+
+  await expect(testUtils.retryTransientUpstreamRequest(request)).resolves.toBe('ok');
+  expect(request).toHaveBeenCalledTimes(2);
+});
+
+test('does not retry a connection reset that may have reached the upstream', async () => {
+  const resetError = Object.assign(new Error('socket reset'), { code: 'ECONNRESET' });
+  const request = vi.fn().mockRejectedValue(resetError);
+
+  await expect(testUtils.retryTransientUpstreamRequest(request)).rejects.toBe(resetError);
+  expect(request).toHaveBeenCalledTimes(1);
+  expect(testUtils.isTransientUpstreamConnectError(resetError)).toBe(false);
+});
+
+test('recognizes Chromium connect errors reported only in the message', () => {
+  const chromiumError = new Error('net::ERR_NAME_NOT_RESOLVED');
+
+  expect(testUtils.isTransientUpstreamConnectError(chromiumError)).toBe(true);
+  expect(testUtils.getTransportErrorCode(chromiumError)).toBe('ERR_NAME_NOT_RESOLVED');
+});
+
 type MockProxyResponse = {
   write: ReturnType<typeof vi.fn>;
   end: ReturnType<typeof vi.fn>;

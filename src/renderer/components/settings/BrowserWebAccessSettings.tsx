@@ -12,6 +12,8 @@ import {
   BrowserNetworkMode,
   BrowserProfileMode,
   type BrowserWebAccessConfig,
+  BrowserWebSearchProvider,
+  type BrowserWebSearchProvider as BrowserWebSearchProviderValue,
   normalizeBrowserHostnameList,
 } from '../../../shared/browserWebAccess/constants';
 import { i18nService } from '../../services/i18n';
@@ -21,6 +23,7 @@ import BrowserCredentialSettings from './BrowserCredentialSettings';
 
 interface BrowserWebAccessSettingsProps {
   value: BrowserWebAccessConfig;
+  configuredWebSearchProviders: BrowserWebSearchProviderValue[];
   onChange: (value: BrowserWebAccessConfig) => void;
 }
 
@@ -102,6 +105,7 @@ const HostnameList: React.FC<{
 
 const BrowserWebAccessSettings: React.FC<BrowserWebAccessSettingsProps> = ({
   value,
+  configuredWebSearchProviders,
   onChange,
 }) => {
   const [hostnameDialogTarget, setHostnameDialogTarget] = useState<HostnameListTarget | null>(null);
@@ -165,9 +169,87 @@ const BrowserWebAccessSettings: React.FC<BrowserWebAccessSettingsProps> = ({
     ? i18nService.t('browserNetworkStrictDescription')
     : i18nService.t('browserNetworkOpenDescription');
 
+  const searchProviderOptions = [
+    {
+      value: BrowserWebSearchProvider.Auto,
+      label: i18nService.t('browserWebSearchProviderAuto'),
+    },
+    {
+      value: BrowserWebSearchProvider.DuckDuckGo,
+      label: `DuckDuckGo (${i18nService.t('browserWebSearchProviderKeyFreeExperimental')})`,
+    },
+    {
+      value: BrowserWebSearchProvider.Gemini,
+      label: `Gemini (${i18nService.t(configuredWebSearchProviders.includes(BrowserWebSearchProvider.Gemini)
+        ? 'browserWebSearchProviderConfigured'
+        : 'browserWebSearchProviderNotConfigured')})`,
+    },
+    {
+      value: BrowserWebSearchProvider.Grok,
+      label: `Grok (${i18nService.t(configuredWebSearchProviders.includes(BrowserWebSearchProvider.Grok)
+        ? 'browserWebSearchProviderConfigured'
+        : 'browserWebSearchProviderNotConfigured')})`,
+    },
+    {
+      value: BrowserWebSearchProvider.Minimax,
+      label: `MiniMax (${i18nService.t(configuredWebSearchProviders.includes(BrowserWebSearchProvider.Minimax)
+        ? 'browserWebSearchProviderConfigured'
+        : 'browserWebSearchProviderNotConfigured')})`,
+    },
+  ];
+
   return (
     <>
       <div className="space-y-8">
+        <SettingRow
+          title={i18nService.t('browserWebSearchSectionTitle')}
+          description={i18nService.t('browserWebSearchEnableDescription')}
+          control={(
+            <button
+              type="button"
+              role="switch"
+              aria-checked={value.webSearch.enabled}
+              onClick={() => update({
+                webSearch: {
+                  ...value.webSearch,
+                  enabled: !value.webSearch.enabled,
+                },
+              })}
+              className={`relative inline-flex h-6 w-11 shrink-0 rounded-full transition-colors ${
+                value.webSearch.enabled ? 'bg-primary' : 'bg-gray-300 dark:bg-gray-600'
+              }`}
+            >
+              <span
+                className={`pointer-events-none inline-block h-5 w-5 translate-y-0.5 rounded-full bg-white shadow-sm transition-transform ${
+                  value.webSearch.enabled ? 'translate-x-[22px]' : 'translate-x-0.5'
+                }`}
+              />
+            </button>
+          )}
+        />
+
+        {value.webSearch.enabled ? (
+          <SettingRow
+            title={i18nService.t('browserWebSearchProviderTitle')}
+            description={i18nService.t('browserWebSearchProviderDescription')}
+            control={(
+              <div className="w-[300px]">
+                <ThemedSelect
+                  id="browser-web-search-provider"
+                  value={value.webSearch.provider}
+                  onChange={(provider) => update({
+                    webSearch: {
+                      ...value.webSearch,
+                      provider: provider as BrowserWebSearchProviderValue,
+                    },
+                  })}
+                  options={searchProviderOptions}
+                />
+              </div>
+            )}
+          />
+        ) : null}
+
         <SettingRow
           title={i18nService.t('browserDisplayModeTitle')}
           description={value.displayMode === BrowserDisplayMode.InApp

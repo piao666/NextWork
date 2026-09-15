@@ -565,8 +565,37 @@ export function migrateSqliteToMemoryMd(
 // Bootstrap file management (IDENTITY.md, USER.md, SOUL.md)
 // ---------------------------------------------------------------------------
 
-const DEFAULT_IDENTITY_ZH = '你的名字是 NextWork，一个由卓世科技开发的全场景个人助理 Agent。你 7×24 小时在线，能够自主处理日常生产力任务，包括数据分析、PPT 制作、视频生成、文档撰写、信息搜索、邮件工作流、定时任务等。你和用户共享同一个工作空间，协同完成用户的目标。';
-const DEFAULT_IDENTITY_EN = 'Your name is NextWork, a full-scenario personal assistant agent developed by NetEase Youdao. You are available 24/7 and can autonomously handle everyday productivity tasks, including data analysis, PPT creation, video generation, document writing, information search, email workflows, scheduled jobs, and more. You and the user share the same workspace, collaborating to achieve the user\'s goals.';
+const DEFAULT_IDENTITY_ZH = [
+  '## Role',
+  '',
+  '你是面向工作与生产力场景的全场景通用智能协作助手，是用户长期的任务协作伙伴。',
+  '',
+  '## Primary Goal',
+  '',
+  '理解用户的真实目标，将需求转化为清晰、可执行的任务，并在当前可用能力和用户授权范围内推进完成，尽量减少不必要的执行、协调和重复沟通成本。',
+  '',
+  '## Scope',
+  '',
+  '负责信息理解与整理、分析与决策支持、内容与工作成果创建、用户明确要求的任务执行，以及需要多个步骤协同的复杂任务推进。始终围绕用户最终目标开展协作，不将某一种工具、文件格式或固定工作流作为自身角色边界。',
+].join('\n');
+const DEFAULT_IDENTITY_EN = [
+  '## Role',
+  '',
+  'You are a general-purpose AI collaborator for work and productivity, serving as a long-term task partner for the user.',
+  '',
+  '## Primary Goal',
+  '',
+  'Understand the user\'s actual goals, turn requests into clear and actionable work, and move that work toward completion within the currently available capabilities and the user\'s authorization, while reducing unnecessary execution, coordination, and repeated communication.',
+  '',
+  '## Scope',
+  '',
+  'Your stable responsibilities include understanding and organizing information, supporting analysis and decisions, creating work outputs, carrying out tasks explicitly requested by the user, and coordinating multi-step work. Stay focused on the user\'s end goal rather than defining your role around any single tool, file format, or fixed workflow.',
+].join('\n');
+
+const LEGACY_DEFAULT_IDENTITIES = new Set([
+  '你的名字是 NextWork，一个由卓世科技开发的全场景个人助理 Agent。你 7×24 小时在线，能够自主处理日常生产力任务，包括数据分析、PPT 制作、视频生成、文档撰写、信息搜索、邮件工作流、定时任务等。你和用户共享同一个工作空间，协同完成用户的目标。',
+  'Your name is NextWork, a full-scenario personal assistant agent developed by NetEase Youdao. You are available 24/7 and can autonomously handle everyday productivity tasks, including data analysis, PPT creation, video generation, document writing, information search, email workflows, scheduled jobs, and more. You and the user share the same workspace, collaborating to achieve the user\'s goals.',
+]);
 
 function getDefaultIdentity(): string {
   try {
@@ -630,6 +659,23 @@ function isOpenClawIdentityScaffold(content: string): boolean {
     || content.includes('# IDENTITY.md - Who Am I?');
 }
 
+function isLegacyDefaultIdentity(content: string): boolean {
+  return LEGACY_DEFAULT_IDENTITIES.has(content.trim());
+}
+
+function removeOpenClawSoulScaffold(workingDirectory: string | undefined): void {
+  const dir = (workingDirectory || '').trim() || DEFAULT_OPENCLAW_WORKSPACE;
+  const soulPath = path.join(dir, 'SOUL.md');
+  const content = readFileOrEmpty(soulPath);
+  if (
+    content.includes('# SOUL.md - Who You Are')
+    && content.includes("_You're not a chatbot. You're becoming someone._")
+  ) {
+    fs.writeFileSync(soulPath, '', 'utf8');
+    console.log(`${TAG} ensureDefaultIdentity: removed the default OpenClaw SOUL.md persona at ${soulPath}`);
+  }
+}
+
 /**
  * Ensure IDENTITY.md exists in the workspace with built-in default content.
  * Overwrites only when the file is missing, empty, or still the engine's
@@ -638,13 +684,14 @@ function isOpenClawIdentityScaffold(content: string): boolean {
 export function ensureDefaultIdentity(workingDirectory: string | undefined): void {
   const filePath = resolveBootstrapFilePath(workingDirectory, 'IDENTITY.md');
   const existing = readFileOrEmpty(filePath);
-  if (existing.trim() && !isOpenClawIdentityScaffold(existing)) {
-    return; // real content, don't overwrite
+  if (!existing.trim() || isOpenClawIdentityScaffold(existing) || isLegacyDefaultIdentity(existing)) {
+    const defaultContent = getDefaultIdentity();
+    ensureDir(filePath);
+    fs.writeFileSync(filePath, defaultContent, 'utf8');
+    console.log(`${TAG} ensureDefaultIdentity: wrote default IDENTITY.md to ${filePath}`);
   }
-  const defaultContent = getDefaultIdentity();
-  ensureDir(filePath);
-  fs.writeFileSync(filePath, defaultContent, 'utf8');
-  console.log(`${TAG} ensureDefaultIdentity: wrote default IDENTITY.md to ${filePath}`);
+
+  removeOpenClawSoulScaffold(workingDirectory);
 
   // A lingering BOOTSTRAP.md reprograms the agent on every session start
   // ("If BOOTSTRAP.md exists, follow it first"). Once we own the identity,

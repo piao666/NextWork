@@ -58,7 +58,17 @@ export class PlaywrightManager {
       const wsUrl = await this.getCDPWebSocketUrl(port);
       console.log(`[Playwright] CDP WebSocket URL: ${wsUrl}`);
 
-      const browser = await chromium.connectOverCDP(wsUrl);
+      // Connecting through the HTTP CDP endpoint lets Playwright negotiate
+      // the WebSocket transport itself. This is more reliable with Chrome
+      // builds that expose a valid /json/version URL but time out on a direct
+      // WebSocket handshake.
+      let browser;
+      try {
+        browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
+      } catch (httpError) {
+        console.warn('[Playwright] HTTP CDP connection failed; retrying WebSocket endpoint:', httpError);
+        browser = await chromium.connectOverCDP(wsUrl);
+      }
       console.log(`[Playwright] Connected to browser`);
 
       // Get or create browser context

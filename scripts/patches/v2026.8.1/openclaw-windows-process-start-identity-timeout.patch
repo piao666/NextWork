@@ -1,0 +1,34 @@
+diff --git a/src/shared/pid-alive.test.ts b/src/shared/pid-alive.test.ts
+index 98a26316..d032fb89 100644
+--- a/src/shared/pid-alive.test.ts
++++ b/src/shared/pid-alive.test.ts
+@@ -239,7 +239,7 @@ describe("process start times", () => {
+           "-Command",
+           "(Get-Process -Id 42).StartTime.ToString('o')",
+         ],
+-        expect.objectContaining({ timeout: 1000, windowsHide: true }),
++        expect.objectContaining({ timeout: 5000, windowsHide: true }),
+       );
+       execSpy.mockReturnValueOnce("invalid\n");
+       expect(getFileLockProcessStartTime(42)).toBeNull();
+diff --git a/src/shared/pid-alive.ts b/src/shared/pid-alive.ts
+index 4294ef65..3a65b456 100644
+--- a/src/shared/pid-alive.ts
++++ b/src/shared/pid-alive.ts
+@@ -3,6 +3,7 @@ import childProcess from "node:child_process";
+ import fsSync from "node:fs";
+ 
+ const PROCESS_START_TIMEOUT_MS = 1000;
++const WINDOWS_PROCESS_START_TIMEOUT_MS = 5000;
+ 
+ function isValidPid(pid: number): boolean {
+   return Number.isInteger(pid) && pid > 0;
+@@ -68,7 +69,7 @@ function getPlatformProcessStartTime(pid: number): number | null {
+         encoding: "utf8",
+         env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
+         stdio: ["ignore", "pipe", "ignore"],
+-        timeout: PROCESS_START_TIMEOUT_MS,
++        timeout: windows ? WINDOWS_PROCESS_START_TIMEOUT_MS : PROCESS_START_TIMEOUT_MS,
+         killSignal: "SIGKILL",
+         windowsHide: windows,
+       })

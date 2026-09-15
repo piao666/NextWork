@@ -41,6 +41,8 @@ import {
   normalizeCoworkBtwQuestion,
 } from '../../../shared/cowork/btw';
 import {
+  type CoworkActivityEvent,
+  CoworkActivityStage,
   CoworkIpcChannel,
   DIRECT_REPLAY_PROMPT_MARKER,
   type CoworkSessionsChangedPayload,
@@ -94,7 +96,11 @@ import { OpenClawTranscriptSafetyStatus } from '../../../shared/openclawTranscri
 import { ProviderName } from '../../../shared/providers';
 import type { Agent, CoworkExecutionMode, CoworkMessage, CoworkMessageMetadata, CoworkSession, CoworkSessionStatus, CoworkStore } from '../../coworkStore';
 import { t } from '../../i18n';
-import { MediaGenerationTool } from '../../mediaGenerationPolicy';
+import {
+  isMediaGenerationSkillId,
+  MediaGenerationTool,
+  resolveMediaExclusiveSkillFilter,
+} from '../../mediaGenerationPolicy';
 import type { SubagentMessageStore } from '../../subagentMessageStore';
 import type { SubagentRunStore } from '../../subagentRunStore';
 import { setCoworkProxySessionId } from '../coworkOpenAICompatProxy';
@@ -170,8 +176,12 @@ import {
   formatCoworkMiniContinuityCapsuleBridge,
 } from './coworkContinuityCapsule';
 import { buildCoworkTopKEvidenceBridgeResult } from './coworkTopKEvidence';
+import { coworkTrace, finishCoworkTurn, markCoworkTurnStart } from './coworkTrace';
 import { buildCoworkWorkspaceRehydrationBridge } from './coworkWorkspaceRehydration';
-import { extractCronDeliveredTarget } from './cronDeliveryTarget';
+import {
+  extractCronDeliveredTarget,
+  extractCronFinishedSessionKey,
+} from './cronDeliveryTarget';
 import { buildMediaGenerationTurnInstruction } from './mediaGenerationTurnInstruction';
 import { OpenClawApprovalController } from './openclawApprovalController';
 import {
@@ -223,6 +233,7 @@ import {
   summarizeCurrentTurnThinkingHistoryForDiagnostics,
   summarizeThinkingMessageForDiagnostics,
 } from './thinking/diagnostics';
+import { buildTurnCapabilityPrompt } from './turnCapabilityPrompt';
 import type {
   CoworkContextUsage,
   CoworkContinueOptions,
@@ -2541,32 +2552,6 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   private gatewayClient: GatewayClientLike | null = null;
   private gatewayClientVersion: string | null = null;
   private gatewayClientEntryPath: string | null = null;
-  /**
-   * True when the running engine uses the v2026.8.x gateway schema, which
-   * removed the top-level `cwd` from chat.send params (and the agents.*.cwd /
-   * cron keys). The 8.1 SDK rejects an unexpected `cwd` at the root of
-   * chat.send, so callers must omit it on 8.1. Mirrors openclawConfigSync's
-   * usesOpenClaw831ConfigSchema.
-   */
-  private usesOpenClaw831ConfigSchema(): boolean {
-    let version: string | null = null;
-    try {
-      const status = this.engineManager.getStatus();
-      version = status?.version || this.engineManager.getDesiredVersion();
-    } catch {
-      return false;
-    }
-    if (!version) {
-      return false;
-    }
-    const match = /v?(\d+)\.(\d+)\.(\d+)/.exec(version);
-    if (!match) {
-      return false;
-    }
-    const year = Number(match[1]);
-    const minor = Number(match[2]);
-    return year >= 2027 || (year === 2026 && minor >= 8);
-  }
   private gatewayClientGeneration = 0;
   /** Holds the client between start() and onHelloOk so stopGatewayClient can clean it up. */
   private pendingGatewayClient: GatewayClientLike | null = null;
@@ -2726,6 +2711,19 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
 
   private emitSessionStatus(sessionId: string, status: CoworkSessionStatus): void {
     this.emit('sessionStatus', sessionId, status);
+  }
+
+  private emitActivity(
+    sessionId: string,
+    stage: CoworkActivityEvent['stage'],
+    runId?: string,
+  ): void {
+    this.emit('activity', {
+      sessionId,
+      ...(runId ? { runId } : {}),
+      stage,
+      timestamp: Date.now(),
+    } satisfies CoworkActivityEvent);
   }
 
   private emitContextMaintenance(sessionId: string, active: boolean): void {
@@ -4807,7 +4805,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         message: `/btw ${normalizedQuestion}`,
         deliver: false,
         idempotencyKey: normalizedRunId,
-        ...(!this.usesOpenClaw831ConfigSchema() && runCwd ? { cwd: runCwd } : {}),
+        ...(runCwd ? { cwd: runCwd } : {}),
       };
       assertOpenClawChatSendPayloadWithinLimit(normalizedSessionId, chatSendParams);
       this.rememberSessionKey(normalizedSessionId, sessionKey);
@@ -5764,7 +5762,6 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     );
     this.startChannelPolling();
 
-    const runId = randomUUID();
     const turnToken = this.nextTurnToken(sessionId);
 
     const agent = this.store.getAgent(agentId);
@@ -5850,6 +5847,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     }
 
     try {
+      this.emitActivity(sessionId, CoworkActivityStage.PreparingSession, runId);
       firstResponseTiming.modelPatchStartedAtMs = Date.now();
       await this.ensureSessionModelForTurn({
         sessionId,
@@ -5913,10 +5911,21 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     }
 
     const systemPromptText = options.systemPrompt ?? session.systemPrompt ?? '';
-    const hasMediaSkillActive = /\bseedream\b|\bseedance\b/i.test(systemPromptText);
+    const requestedSkillIds = options.skillIds ?? agent?.skillIds;
+    const hasMediaSkillActive = requestedSkillIds?.some(isMediaGenerationSkillId) ?? false;
+    const effectiveSkillIds = resolveMediaExclusiveSkillFilter({
+      skillFilter: options.skillIds,
+      agentSkillIds: agent?.skillIds,
+      selection: options.mediaSelection,
+    });
     const planModeExecutionApproved = containsPlanModePrompt(systemPromptText)
       && isPlanImplementationApproval(effectivePrompt)
       && sessionHasProposedPlan(session.messages);
+    const turnCapabilityPrompt = buildTurnCapabilityPrompt({
+      prompt: effectivePrompt,
+      skillIds: effectiveSkillIds ?? requestedSkillIds,
+      skillsDirPath: path.join(app.getPath('userData'), 'SKILLs').replace(/\\/g, '/'),
+    });
     const outboundSystemPrompt = [
       systemPromptText,
       planModeExecutionApproved ? buildPlanModeExecutionOverridePrompt() : '',
@@ -5934,6 +5943,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       );
     }
 
+    this.emitActivity(sessionId, CoworkActivityStage.BuildingContext, runId);
     firstResponseTiming.promptBuildStartedAtMs = Date.now();
     // Strip NUL at the final outbound boundary so bridge content rebuilt from
     // already-poisoned local history cannot trigger the gateway rejection.
@@ -5946,6 +5956,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       options.selectedTextSnippets,
       options.browserAnnotations,
       firstResponseTiming,
+      turnCapabilityPrompt,
     ));
     if (this.cancelTurnStartupIfStopped(sessionId, 'outbound prompt built')) {
       return;
@@ -5956,6 +5967,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       `Session ${sessionId}.`,
       `Message length ${outboundMessage.length}.`,
       `System prompt length ${outboundSystemPrompt.length}.`,
+      `Capability prompt length ${turnCapabilityPrompt.length}.`,
       `Elapsed ${formatTimingDuration(firstResponseTiming.promptBuildStartedAtMs, firstResponseTiming.promptBuildEndedAtMs)}.`,
       `Total ${formatTimingOffset(firstResponseTiming.turnStartedAtMs, firstResponseTiming.promptBuildEndedAtMs)}.`,
     );
@@ -6066,11 +6078,13 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         message: outboundMessage,
         deliver: false,
         idempotencyKey: runId,
-        ...(!this.usesOpenClaw831ConfigSchema() && runCwd ? { cwd: runCwd } : {}),
+        ...(effectiveSkillIds !== undefined ? { skillFilter: effectiveSkillIds } : {}),
+        ...(runCwd ? { cwd: runCwd } : {}),
         ...(attachments ? { attachments } : {}),
       };
       chatSendParams = chatSendParamsValue;
       assertOpenClawChatSendPayloadWithinLimit(sessionId, chatSendParams, attachments);
+      this.emitActivity(sessionId, CoworkActivityStage.SendingRequest, runId);
       const chatSendStartMs = Date.now();
       firstResponseTiming.chatSendStartedAtMs = chatSendStartMs;
       const sendResult = await client.request<Record<string, unknown>>(
@@ -6080,6 +6094,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       );
       const chatSendElapsedMs = Date.now() - chatSendStartMs;
       firstResponseTiming.chatSendAckAtMs = Date.now();
+      this.emitActivity(sessionId, CoworkActivityStage.WaitingForModel, runId);
       coworkTrace(sessionId, 'adapter.ack', `run=${runId} elapsed=${chatSendElapsedMs}ms`);
       console.log(
         '[OpenClawRuntimeTiming] chat.send acknowledged.',
@@ -6127,6 +6142,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     selectedTextSnippets?: CoworkSelectedTextSnippet[],
     browserAnnotations?: CoworkBrowserAnnotationMessageBatch[],
     firstResponseTiming?: FirstResponseTiming,
+    turnCapabilityPrompt?: string,
   ): Promise<string> {
     const normalizedSystemPrompt = (systemPrompt ?? '').trim();
     const planMode = isPlanModeSystemPrompt(normalizedSystemPrompt);
@@ -6161,6 +6177,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     }
     const selectedTextSection = buildSelectedTextPromptSection(selectedTextSnippets);
     const browserAnnotationSection = buildBrowserAnnotationPromptSection(browserAnnotations);
+    const normalizedTurnCapabilityPrompt = turnCapabilityPrompt?.trim();
     if (selectedTextSnippets?.length && selectedTextSection) {
       console.log(
         `[OpenClawRuntime] appended ${selectedTextSnippets.length} selected text excerpts with `
@@ -6187,6 +6204,9 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       }
       if (browserAnnotationSection) {
         sections.push(browserAnnotationSection);
+      }
+      if (normalizedTurnCapabilityPrompt) {
+        sections.push(`[Turn capability policy]\nApplies only to the current user request.\n\n${normalizedTurnCapabilityPrompt}`);
       }
       if (prompt.trim()) {
         sections.push(`[Current user request]\n${prompt}`);
@@ -6251,6 +6271,9 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     }
     if (browserAnnotationSection) {
       sections.push(browserAnnotationSection);
+    }
+    if (normalizedTurnCapabilityPrompt) {
+      sections.push(`[Turn capability policy]\nApplies only to the current user request.\n\n${normalizedTurnCapabilityPrompt}`);
     }
     if (prompt.trim()) {
       sections.push(`[Current user request]\n${prompt}`);
@@ -8106,6 +8129,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     if (event.event === 'cron') {
       console.debug('[OpenClawRuntime] received cron event:', JSON.stringify(event));
       this.scheduleImConversationSyncAfterCronDelivery(event.payload);
+      this.scheduleCronSessionSyncAfterFinish(event.payload);
     }
   }
 
@@ -8266,6 +8290,42 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         })
         .catch((error) => {
           console.warn('[ChannelSync] failed to sync IM conversation after cron delivery:', error);
+        });
+    }, OpenClawRuntimeAdapter.CRON_DELIVERY_SYNC_DELAY_MS);
+  }
+
+  private scheduleCronSessionSyncAfterFinish(payload: unknown): void {
+    const sessionKey = extractCronFinishedSessionKey(payload);
+    if (!sessionKey) return;
+
+    const managedSession = parseManagedSessionKey(sessionKey);
+    let sessionId = managedSession?.sessionId ?? null;
+    if (sessionId && !this.store.getSession(sessionId)) {
+      sessionId = null;
+    }
+    if (!sessionId && isCronSessionKey(sessionKey) && this.channelSessionSync) {
+      sessionId = this.channelSessionSync.resolveOrCreateCronSession(sessionKey);
+    }
+    if (!sessionId) {
+      console.debug('[CronHistorySync] no local session resolved for finished cron run:', sessionKey);
+      return;
+    }
+
+    const resolvedSessionId = sessionId;
+    this.rememberSessionKey(resolvedSessionId, sessionKey);
+    setTimeout(() => {
+      void this.syncSessionHistoryFromGateway(resolvedSessionId, sessionKey)
+        .then(() => {
+          this.store.updateSession(resolvedSessionId, {}, { touchUpdatedAt: true });
+          this.notifySessionsChanged(resolvedSessionId);
+          console.log(
+            '[CronHistorySync] synced local session after cron finish.',
+            `Session ${resolvedSessionId}.`,
+            `SessionKey ${sessionKey}.`,
+          );
+        })
+        .catch((error) => {
+          console.warn('[CronHistorySync] failed to sync finished cron session:', error);
         });
     }, OpenClawRuntimeAdapter.CRON_DELIVERY_SYNC_DELAY_MS);
   }
@@ -8748,6 +8808,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     const now = Date.now();
     timing.firstVisibleAssistantAtMs = now;
     timing.firstVisibleAssistantSource = source;
+    this.emitActivity(sessionId, CoworkActivityStage.Generating, turn.runId);
     console.log(
       '[OpenClawRuntimeTiming] first visible assistant content received.',
       `Session ${sessionId}.`,
@@ -8864,6 +8925,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       this.emitSessionStatus(sessionId, 'running');
       const startingTurn = this.activeTurns.get(sessionId);
       if (startingTurn) {
+        this.emitActivity(sessionId, CoworkActivityStage.Thinking, startingTurn.runId);
         const timing = this.ensureFirstResponseTiming(startingTurn);
         if (timing.lifecycleStartedAtMs) {
           return;
@@ -9504,6 +9566,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         this.emit('message', sessionId, resultMessage);
       }
       turn.toolResultTextByToolCallId.set(toolCallId, finalContent);
+      this.emitActivity(sessionId, CoworkActivityStage.ProcessingToolResult, turn.runId);
 
       // Track subagent session keys from sessions_spawn results
       if (toolNameRaw.toLowerCase() === 'sessions_spawn' && finalContent) {
@@ -9955,7 +10018,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       turn.lastCommittedAssistantMessageId = messageId;
     }
 
-    const finalMetadata = { isStreaming: false, isFinal: true };
+    const finalMetadata = { isStreaming: false, isFinal: true, isCommentary: true };
     this.store.updateMessage(sessionId, messageId, {
       metadata: finalMetadata,
     });
@@ -10575,7 +10638,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       message: recoveryPrompt,
       deliver: false,
       idempotencyKey: recoveryRunId,
-      ...(!this.usesOpenClaw831ConfigSchema() && runCwd ? { cwd: runCwd } : {}),
+      ...(runCwd ? { cwd: runCwd } : {}),
     };
 
     turn.runId = recoveryRunId;
@@ -10757,7 +10820,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       ].join('\n'),
       deliver: false,
       idempotencyKey: recoveryRunId,
-      ...(!this.usesOpenClaw831ConfigSchema() && runCwd ? { cwd: runCwd } : {}),
+      ...(runCwd ? { cwd: runCwd } : {}),
     };
 
     turn.runId = recoveryRunId;

@@ -153,6 +153,22 @@ export interface BrowserWebFetchConfig {
   allowRfc2544BenchmarkRange?: boolean;
 }
 
+export const BrowserWebSearchProvider = {
+  Auto: 'auto',
+  DuckDuckGo: 'duckduckgo',
+  Gemini: 'gemini',
+  Grok: 'grok',
+  Minimax: 'minimax',
+} as const;
+
+export type BrowserWebSearchProvider =
+  typeof BrowserWebSearchProvider[keyof typeof BrowserWebSearchProvider];
+
+export interface BrowserWebSearchConfig {
+  enabled: boolean;
+  provider: BrowserWebSearchProvider;
+}
+
 export interface BrowserWebAccessConfig {
   browserEnabled: boolean;
   profileMode: BrowserProfileMode;
@@ -172,6 +188,7 @@ export interface BrowserWebAccessConfig {
   remoteCdpTimeoutMs?: number;
   remoteCdpHandshakeTimeoutMs?: number;
   extraArgs?: string[];
+  webSearch: BrowserWebSearchConfig;
   webFetch: BrowserWebFetchConfig;
 }
 
@@ -294,6 +311,10 @@ export const defaultBrowserWebAccessConfig: BrowserWebAccessConfig = {
   evaluateEnabled: true,
   credentialUseMode: BrowserCredentialUseMode.AlwaysAsk,
   credentialSaveMode: BrowserCredentialSaveMode.Ask,
+  webSearch: {
+    enabled: true,
+    provider: BrowserWebSearchProvider.Auto,
+  },
   webFetch: {
     enabled: true,
     followGlobalProxy: true,
@@ -513,6 +534,7 @@ export const normalizeBrowserCdpUrl = (value: unknown): string | undefined => {
 export const normalizeBrowserWebAccessConfig = (
   value: Partial<BrowserWebAccessConfig> | undefined | null,
 ): BrowserWebAccessConfig => {
+  const webSearch: Partial<BrowserWebSearchConfig> = value?.webSearch ?? {};
   const webFetch: Partial<BrowserWebFetchConfig> = value?.webFetch ?? {};
   const profileMode = Object.values(BrowserProfileMode).includes(value?.profileMode as BrowserProfileMode)
     ? value?.profileMode as BrowserProfileMode
@@ -547,6 +569,11 @@ export const normalizeBrowserWebAccessConfig = (
   const maxRedirects = normalizeOptionalNumber(webFetch.maxRedirects);
   const maxChars = normalizeOptionalNumber(webFetch.maxChars);
   const userAgent = normalizeOptionalString(webFetch.userAgent);
+  const webSearchProvider = Object.values(BrowserWebSearchProvider).includes(
+    webSearch.provider as BrowserWebSearchProvider,
+  )
+    ? webSearch.provider as BrowserWebSearchProvider
+    : defaultBrowserWebAccessConfig.webSearch.provider;
 
   return {
     browserEnabled: value?.browserEnabled ?? defaultBrowserWebAccessConfig.browserEnabled,
@@ -566,6 +593,10 @@ export const normalizeBrowserWebAccessConfig = (
     ...(remoteCdpTimeoutMs ? { remoteCdpTimeoutMs } : {}),
     ...(remoteCdpHandshakeTimeoutMs ? { remoteCdpHandshakeTimeoutMs } : {}),
     ...(extraArgs.length ? { extraArgs } : {}),
+    webSearch: {
+      enabled: webSearch.enabled ?? defaultBrowserWebAccessConfig.webSearch.enabled,
+      provider: webSearchProvider,
+    },
     webFetch: {
       enabled: webFetch.enabled ?? defaultBrowserWebAccessConfig.webFetch.enabled,
       followGlobalProxy: webFetch.followGlobalProxy ?? defaultBrowserWebAccessConfig.webFetch.followGlobalProxy,

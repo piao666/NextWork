@@ -1,0 +1,178 @@
+export const TurnCapability = {
+  Office: 'office',
+  WebSearch: 'web-search',
+  Browser: 'browser',
+  ScheduledTask: 'scheduled-task',
+  Memory: 'memory',
+  SkillCreation: 'skill-creation',
+  FormulaFormatting: 'formula-formatting',
+  FileDelivery: 'file-delivery',
+  CommandExecution: 'command-execution',
+} as const;
+
+export type TurnCapability = typeof TurnCapability[keyof typeof TurnCapability];
+
+type TurnCapabilityPromptInput = {
+  prompt: string;
+  skillIds?: string[];
+  skillsDirPath?: string;
+};
+
+const OFFICE_SKILL_IDS = new Set(['docx', 'xlsx', 'pptx']);
+const WEB_SEARCH_SKILL_IDS = new Set(['web-search', 'technology-search']);
+const SKILL_CREATION_SKILL_IDS = new Set(['skill-creator', 'skill-workshop']);
+
+const CAPABILITY_QUESTION_PATTERN = /^(?:(?:你|您)(?:能否|能不能|可以|会不会|会|支持|有没有)|(?:能否|能不能|是否可以|支不支持)|can you\b|are you able to\b|do you support\b|is it possible\b)/i;
+
+const isCapabilityQuestionOnly = (prompt: string): boolean => CAPABILITY_QUESTION_PATTERN.test(prompt.trim());
+
+const hasAnySkill = (skillIds: string[], candidates: Set<string>): boolean => (
+  skillIds.some(skillId => candidates.has(skillId.trim().toLowerCase()))
+);
+
+const OFFICE_ACTION_PATTERN = /(?:\.docx\b|\.xlsx\b|\.pptx\b|(?:做成|制作成|转换成|导出(?:为|成)?|生成|创建|编辑|修改|分析|读取|处理).{0,16}(?:Word|Excel|PPT|PowerPoint|Office|文档|工作簿|演示文稿)|(?:Word|Excel|PPT|PowerPoint|Office|文档|工作簿|演示文稿).{0,16}(?:文件|创建|生成|制作|编辑|修改|转换|导出|分析|读取|处理)|(?:create|generate|make|edit|modify|convert|export|analy[sz]e|read|process).{0,24}(?:\.docx|\.xlsx|\.pptx|word document|excel workbook|powerpoint|office file))/i;
+const OFFICE_OUTPUT_PATTERN = /(?:做成|制作成|转换成|导出(?:为|成)?|生成|创建|编辑|修改).{0,16}(?:Word|Excel|PPT|PowerPoint|Office|\.docx|\.xlsx|\.pptx)|(?:Word|Excel|PPT|PowerPoint|Office|\.docx|\.xlsx|\.pptx).{0,16}(?:创建|生成|制作|编辑|修改|转换|导出)|(?:create|generate|make|edit|modify|convert|export).{0,24}(?:\.docx|\.xlsx|\.pptx|word document|excel workbook|powerpoint|office file)/i;
+const WEB_SEARCH_PATTERN = /(?:搜索|搜一下|查找|查一下|查询|检索|联网|网上找|最新|今天的.{0,12}(?:新闻|消息|资讯)|search(?: the)? web|web search|look up|find online|latest (?:news|version|information))/i;
+const BROWSER_PATTERN = /(?:浏览器|网页交互|打开.{0,24}(?:网站|网页|后台)|登录.{0,24}(?:网站|网页|后台)|点击|填写.{0,12}(?:表单|网页)|提交.{0,12}(?:表单|网页)|browser|open .{0,24}(?:website|webpage)|log in|sign in|click|fill (?:in |out )?(?:the )?form|submit (?:the )?form)/i;
+const SCHEDULED_TASK_PATTERN = /(?:提醒我|定时(?:提醒|执行|运行|发送|任务)?|周期(?:提醒|执行|运行|发送)|每(?:天|周|月|年|个工作日|隔).{0,16}(?:提醒|执行|运行|发送|检查|搜索|汇报)|(?:分钟|小时|天|周|月)后.{0,12}(?:提醒|执行|运行|发送)|明天.{0,12}(?:提醒|执行|运行|发送)|schedule|remind me|every (?:day|week|month|year).{0,20}(?:remind|run|execute|send|check|search|report)|in \d+ (?:minutes?|hours?|days?).{0,20}(?:remind|run|execute|send))/i;
+const IMMEDIATE_EXECUTION_PATTERN = /(?:现在|立即|马上|先.{0,8}(?:执行|运行|搜索|查|打开).{0,4}(?:一次|一遍)?|right now|run it now|do it now|first.{0,16}(?:run|search|open))/i;
+const MEMORY_PATTERN = /(?:记住|以后都|下次(?:要|记得)|从现在起|保存.{0,12}(?:偏好|习惯|决定)|remember this|keep this in mind|from now on)/i;
+const SKILL_CREATION_PATTERN = /(?:(?:创建|新建|制作|修改|编辑|升级|删除).{0,20}(?:Skill|技能)|把.{0,30}(?:做成|制成).{0,8}(?:Skill|技能)|(?:create|make|modify|edit|upgrade|delete).{0,24}(?:agent )?skill)/i;
+const FORMULA_PATTERN = /(?:数学公式|公式推导|推导.{0,12}公式|数学证明|LaTeX|TeX|equation|derive.{0,16}formula|mathematical proof)/i;
+const FORMULA_SOURCE_PATTERN = /(?:Excel\s*公式|(?:LaTeX|TeX).{0,12}(?:源码|源代码|原文)|(?:源码|源代码|原文).{0,12}(?:LaTeX|TeX)|(?:raw|source).{0,12}(?:LaTeX|TeX)|(?:Excel|spreadsheet).{0,12}formula)/i;
+const FILE_DELIVERY_PATTERN = /(?:生成|创建|制作|导出|转换|修改|编辑).{0,24}(?:文件|文档|报告|表格|工作簿|演示文稿|网页|图片|音频|视频|\.\w{2,8}\b)|(?:create|generate|make|export|convert|edit|modify).{0,24}(?:file|document|report|spreadsheet|workbook|presentation|webpage|image|audio|video|\.\w{2,8}\b)/i;
+const COMMAND_EXECUTION_PATTERN = /(?:(?:帮我|请|现在|立即|直接).{0,12}(?:运行|执行|跑(?:一下)?|测试|构建|编译|安装)|(?:在本地|在.{0,16}项目).{0,16}(?:运行|执行|跑(?:一下)?|测试|构建|编译|安装)|(?:运行|执行|跑一下)(?:这个|该|以下|本地)?(?:命令|脚本|代码|Python|Node|npm|pnpm|yarn|git)?|\b(?:please\s+)?(?:run|execute)\b)/i;
+const COMMAND_NON_EXECUTION_PATTERN = /(?:解释|说明|介绍|怎么|如何|给我.{0,8}(?:代码|命令|脚本)|只.{0,8}(?:示例|代码)|explain|how (?:do|to)|give me|show me|write (?:a|the).{0,12}(?:command|script|code))/i;
+
+export function resolveTurnCapabilities(input: TurnCapabilityPromptInput): TurnCapability[] {
+  const prompt = input.prompt.trim();
+  const skillIds = input.skillIds ?? [];
+  const capabilities = new Set<TurnCapability>();
+  const questionOnly = isCapabilityQuestionOnly(prompt);
+
+  const officeSelected = hasAnySkill(skillIds, OFFICE_SKILL_IDS);
+  const webSearchSelected = hasAnySkill(skillIds, WEB_SEARCH_SKILL_IDS);
+  const skillCreationSelected = hasAnySkill(skillIds, SKILL_CREATION_SKILL_IDS);
+  const scheduledTaskRequested = !questionOnly && SCHEDULED_TASK_PATTERN.test(prompt);
+  const immediateExecutionRequested = IMMEDIATE_EXECUTION_PATTERN.test(prompt);
+
+  if (officeSelected || (!questionOnly && OFFICE_ACTION_PATTERN.test(prompt))) {
+    capabilities.add(TurnCapability.Office);
+  }
+  if (webSearchSelected || (!questionOnly && WEB_SEARCH_PATTERN.test(prompt) && (!scheduledTaskRequested || immediateExecutionRequested))) {
+    capabilities.add(TurnCapability.WebSearch);
+  }
+  if (!questionOnly && BROWSER_PATTERN.test(prompt) && (!scheduledTaskRequested || immediateExecutionRequested)) {
+    capabilities.add(TurnCapability.Browser);
+  }
+  if (scheduledTaskRequested) {
+    capabilities.add(TurnCapability.ScheduledTask);
+  }
+  if (!questionOnly && MEMORY_PATTERN.test(prompt)) {
+    capabilities.add(TurnCapability.Memory);
+  }
+  if (skillCreationSelected || (!questionOnly && SKILL_CREATION_PATTERN.test(prompt))) {
+    capabilities.add(TurnCapability.SkillCreation);
+  }
+  if (!questionOnly && FORMULA_PATTERN.test(prompt) && !FORMULA_SOURCE_PATTERN.test(prompt)) {
+    capabilities.add(TurnCapability.FormulaFormatting);
+  }
+
+  const createsOfficeOutput = OFFICE_OUTPUT_PATTERN.test(prompt);
+  if (!questionOnly && (createsOfficeOutput || FILE_DELIVERY_PATTERN.test(prompt))) {
+    capabilities.add(TurnCapability.FileDelivery);
+  }
+  if (!questionOnly && COMMAND_EXECUTION_PATTERN.test(prompt) && !COMMAND_NON_EXECUTION_PATTERN.test(prompt)) {
+    capabilities.add(TurnCapability.CommandExecution);
+  }
+
+  return Object.values(TurnCapability).filter(capability => capabilities.has(capability));
+}
+
+const OFFICE_PROMPT = [
+  '## Office 文件',
+  '',
+  '创建、编辑或分析 `.docx`、`.xlsx` 或 `.pptx` 文件时，使用能够正确处理对应 Office 格式的可用能力。',
+  '不得使用纯文本写入能力直接伪造 Office 文件，也不得通过将 Markdown、HTML、JSON 或其他纯文本内容改名为 Office 扩展名来冒充有效文件。',
+  '只有在实际生成或修改了有效的 Office 文件后，才能确认完成；交付前应验证文件格式有效。',
+].join('\n');
+
+const WEB_SEARCH_PROMPT = [
+  '## 网络搜索',
+  '',
+  '需要搜索发现、查找最新信息或定位来源时，优先使用内置 `web_search`。如果 `web_search` 不可用或调用失败，直接使用 `browser` 搜索，不要改用 `web_fetch` 请求搜索引擎、猜测 URL 或继续做搜索发现。',
+  '只有已经获得明确目标 URL 且只需读取静态内容时，才优先使用 `web_fetch`。如果 `web_fetch` 失败，或页面需要登录、点击、填写、提交、动态渲染或处理反自动化限制，再使用 `browser`。',
+  '`web-search` Skill 仅作为最后兜底：只有内置 `web_search` 和 `browser` 均不可用或失败时才使用。`imap-smtp-email` Skill 的脚本执行方式不受这一通用限制影响。',
+  '只有相应操作实际成功后，才能表示已经搜索或获取网页。',
+].join('\n');
+
+const BROWSER_PROMPT = [
+  '## 浏览器',
+  '',
+  '网页需要登录、点击、填写、提交、导航或动态交互时使用 `browser`。当前版本每次调用都显式使用 `target="host"`，不要使用 `target="sandbox"` 或 `target="node"`。',
+  '如果浏览器调用因 sandbox browser 不可用而失败，使用 `target="host"` 重试相同操作。',
+  '已知 URL 且只需读取静态内容时使用 `web_fetch`，不要仅因存在 URL 就启动浏览器。',
+].join('\n');
+
+const SCHEDULED_TASK_PROMPT = [
+  '## 定时任务',
+  '',
+  '用户明确要求未来、延迟或周期执行时，使用运行时提供的原生 `automations` Tool，并遵循当前 Tool Schema。',
+  '不要用 `sleep`、后台进程、临时 Agent、CLI 或手工进程冒充可靠调度。一次性任务必须设置为未来时间并正确解析用户时区。',
+  '调度运行直接输出结果，由调度系统按配置投递。Tool 不可用或操作失败时如实说明，不得声称任务已经生效。',
+].join('\n');
+
+const MEMORY_PROMPT = [
+  '## 记忆',
+  '',
+  '只有用户明确表达跨会话持久记忆意图时才保存，不要自动保存普通事实陈述。先将阶段记录写入 `memory/YYYY-MM-DD.md`，或将长期事实、偏好和决定写入 `MEMORY.md`，写入成功后才能确认已经记住。',
+  '在 `MEMORY.md` 中，一项记忆使用一个顶层条目，相关细节放入其子项，并使用 `## <topic>` 对相关记忆分组。',
+].join('\n');
+
+const buildSkillCreationPrompt = (skillsDirPath?: string): string => [
+  '## Skill 创建与修改',
+  '',
+  '用户明确要求新建、普通修改或升级 Skill 后直接推进，无需因内部 proposal / pending / apply 状态固定增加二次确认。删除、破坏性覆盖或其他不可逆操作必须先获得明确确认。',
+  ...(skillsDirPath ? [`正式用户 Skill 应保存到：\`${skillsDirPath}/<skill-name>/SKILL.md\`。`] : []),
+  '`SKILL.md` frontmatter 必须包含 `name`、`description`、`nameZh` 和 `descriptionZh`。只有正式 Skill 实际生效并完成必要验证后才能确认完成。',
+].join('\n');
+
+const FORMULA_PROMPT = [
+  '## 数学公式展示',
+  '',
+  '仅对当前可见回答中需要作为数学公式阅读的内容应用本规则。支持 TeX 的渠道使用 `$...$` 和 `$$...$$`，且不要把待渲染公式放入代码格式。',
+  '不支持 TeX 的渠道使用清晰的纯文本表达；用户要求代码、Excel 公式或 TeX 源码时保留原始格式。',
+].join('\n');
+
+const FILE_DELIVERY_PROMPT = [
+  '## 文件交付',
+  '',
+  '最终成果必须保存在会话工作目录中、位于 `.cowork-temp/` 之外；内部 Agent workspace 不是用户交付目录。只交付已确认真实存在的最终文件，不交付输入文件、中间脚本、临时数据或草稿。',
+  '桌面 App 使用真实完整绝对路径的 Markdown 链接；IM 渠道遵循当前渠道规则。提供路径前先验证，不要猜测、遗漏目录或要求用户再次保存已存在的文件。',
+].join('\n');
+
+const COMMAND_EXECUTION_PROMPT = [
+  '## 命令执行与用户交互',
+  '',
+  '用户已经明确要求的低风险本地命令或代码执行可以直接进行，但必须遵守当前权限、安全和 Tool 限制。删除、破坏性覆盖或其他不可逆操作需要用户确认。',
+  '只有缺少会阻碍任务继续的用户选择时才询问；用户要求建议、比较或代为判断时直接给出判断。',
+].join('\n');
+
+export function buildTurnCapabilityPrompt(input: TurnCapabilityPromptInput): string {
+  const capabilities = resolveTurnCapabilities(input);
+  const sections = capabilities.map(capability => {
+    switch (capability) {
+      case TurnCapability.Office: return OFFICE_PROMPT;
+      case TurnCapability.WebSearch: return WEB_SEARCH_PROMPT;
+      case TurnCapability.Browser: return BROWSER_PROMPT;
+      case TurnCapability.ScheduledTask: return SCHEDULED_TASK_PROMPT;
+      case TurnCapability.Memory: return MEMORY_PROMPT;
+      case TurnCapability.SkillCreation: return buildSkillCreationPrompt(input.skillsDirPath);
+      case TurnCapability.FormulaFormatting: return FORMULA_PROMPT;
+      case TurnCapability.FileDelivery: return FILE_DELIVERY_PROMPT;
+      case TurnCapability.CommandExecution: return COMMAND_EXECUTION_PROMPT;
+    }
+  });
+
+  return sections.join('\n\n');
+}

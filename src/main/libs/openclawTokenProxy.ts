@@ -22,6 +22,18 @@ import {
 const PROXY_BIND_HOST = '127.0.0.1';
 const RECENT_QUOTA_ERROR_TTL_MS = 30_000;
 const GEMINI_FALLBACK_THOUGHT_SIGNATURE = 'skip_thought_signature_validator';
+const TRANSIENT_UPSTREAM_CONNECT_ERROR_CODES = new Set([
+  'EAI_AGAIN',
+  'ECONNREFUSED',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'ERR_ADDRESS_UNREACHABLE',
+  'ERR_CONNECTION_REFUSED',
+  'ERR_CONNECTION_TIMED_OUT',
+  'ERR_NAME_NOT_RESOLVED',
+  'UND_ERR_CONNECT_TIMEOUT',
+]);
+const CHROMIUM_CONNECT_ERROR_CODE_RE = /\b(ERR_(?:ADDRESS_UNREACHABLE|CONNECTION_REFUSED|CONNECTION_TIMED_OUT|NAME_NOT_RESOLVED))\b/i;
 
 let proxyServer: http.Server | null = null;
 let proxyPort: number | null = null;
@@ -200,6 +212,42 @@ function writeTemporaryAuthRefreshFailure(res: http.ServerResponse): void {
   }));
 }
 
+function getTransportErrorCode(error: unknown): string | null {
+  let current = error;
+  const visited = new Set<unknown>();
+  while (current && typeof current === 'object' && !visited.has(current)) {
+    visited.add(current);
+    const record = current as Record<string, unknown>;
+    if (typeof record.code === 'string' && record.code.trim()) {
+      return record.code.trim().toUpperCase();
+    }
+    if (typeof record.message === 'string') {
+      const chromiumCode = record.message.match(CHROMIUM_CONNECT_ERROR_CODE_RE)?.[1];
+      if (chromiumCode) return chromiumCode.toUpperCase();
+    }
+    current = record.cause;
+  }
+  return null;
+}
+
+function isTransientUpstreamConnectError(error: unknown): boolean {
+  const code = getTransportErrorCode(error);
+  return code !== null && TRANSIENT_UPSTREAM_CONNECT_ERROR_CODES.has(code);
+}
+
+async function retryTransientUpstreamRequest<T>(request: () => Promise<T>): Promise<T> {
+  try {
+    return await request();
+  } catch (error) {
+    if (!isTransientUpstreamConnectError(error)) throw error;
+    console.warn(
+      '[OpenClawTokenProxy] transient upstream connection failed; retrying once:',
+      getTransportErrorCode(error),
+    );
+    return request();
+  }
+}
+
 function isModelsProbeRequest(method: string | undefined, url: string | undefined): boolean {
   if (method !== 'GET') return false;
   const path = (url ?? '').split('?')[0].replace(/\/+$/, '');
@@ -270,7 +318,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
 
     const clientVersion = clientVersionGetter?.() ?? '';
     let requestBody = upstreamBody;
-    let result = await forwardRequest(
+    let result = await forwardRequestWithTransientRetry(
       upstreamUrl,
       req.method || 'POST',
       apiKey,
@@ -284,7 +332,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
       const thinkingBudgetFixResult = fixThinkingBudgetConstraintInBuffer(requestBody, firstErrorMessage);
       if (thinkingBudgetFixResult.changed) {
         requestBody = thinkingBudgetFixResult.body;
-        result = await forwardRequest(
+        result = await forwardRequestWithTransientRetry(
           upstreamUrl,
           req.method || 'POST',
           apiKey,
@@ -304,7 +352,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     if (!isNewAPI && shouldRefreshLobsterAIToken(result.status) && tokenRefresher) {
       const latestAccessToken = tokenGetter?.()?.accessToken;
       if (latestAccessToken && latestAccessToken !== tokens.accessToken) {
-        result = await forwardRequest(
+        result = await forwardRequestWithTransientRetry(
           upstreamUrl,
           req.method || 'POST',
           latestAccessToken,
@@ -321,7 +369,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
       console.log(`[OpenClawTokenProxy] received ${result.status}, attempting token refresh`);
       const refreshResult = await tokenRefresher(AuthRefreshReason.OpenClawProxy);
       if (refreshResult.accessToken) {
-        const retryResult = await forwardRequest(
+        const retryResult = await forwardRequestWithTransientRetry(
           upstreamUrl,
           req.method || 'POST',
           refreshResult.accessToken,
@@ -342,8 +390,20 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
   } catch (err) {
     console.error('[OpenClawTokenProxy] request handling error:', err);
     if (!res.headersSent) {
-      res.writeHead(502, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Token proxy upstream error' }));
+      const errorCode = getTransportErrorCode(err);
+      const isTransient = isTransientUpstreamConnectError(err);
+      res.writeHead(isTransient ? 503 : 502, {
+        'Content-Type': 'application/json',
+        ...(isTransient ? { 'Retry-After': '1' } : {}),
+      });
+      res.end(JSON.stringify({
+        error: {
+          message: 'Token proxy upstream error',
+          type: 'upstream_transport_error',
+          ...(errorCode ? { code: errorCode } : {}),
+          retryable: isTransient,
+        },
+      }));
     }
   }
 }
@@ -885,6 +945,24 @@ async function forwardRequest(
   };
 }
 
+async function forwardRequestWithTransientRetry(
+  url: string,
+  method: string,
+  accessToken: string,
+  body: Buffer,
+  incomingHeaders: http.IncomingHttpHeaders,
+  clientVersion: string,
+): Promise<UpstreamResult> {
+  return retryTransientUpstreamRequest(() => forwardRequest(
+    url,
+    method,
+    accessToken,
+    body,
+    incomingHeaders,
+    clientVersion,
+  ));
+}
+
 function buildUpstreamRequestHeaders(
   accessToken: string,
   incomingHeaders: http.IncomingHttpHeaders,
@@ -1140,4 +1218,7 @@ export const __openClawTokenProxyTestUtils = {
   shouldRefreshLobsterAIToken,
   isModelsProbeRequest,
   buildModelsProbeBody,
+  getTransportErrorCode,
+  isTransientUpstreamConnectError,
+  retryTransientUpstreamRequest,
 };
