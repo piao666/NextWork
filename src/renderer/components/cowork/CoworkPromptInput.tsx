@@ -109,7 +109,7 @@ import { Skill } from '../../types/skill';
 import { isAgentImageAvatar } from '../../utils/agentAvatar';
 import { getAgentDisplayName, isDefaultAgentId } from '../../utils/agentDisplay';
 import { applyOptimisticGoalCommand } from '../../utils/goalCommand';
-import { toOpenClawModelRef } from '../../utils/openclawModelRef';
+import { resolveOpenClawModelRef, toOpenClawModelRef } from '../../utils/openclawModelRef';
 import { getCompactFolderName } from '../../utils/path';
 import AgentAvatarIcon from '../agent/AgentAvatarIcon';
 import RecoverableAgentImageAvatar from '../agent/RecoverableAgentImageAvatar';
@@ -1229,6 +1229,24 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     fallbackModel: currentAgentSelectedModel,
     engine: coworkAgentEngine,
   });
+  // auto 模式判定（与主进程 isSessionModelUserPicked 同规则）：会话无 override，
+  // 或 override 指向 agent 当前默认模型（新建会话预填即此态）。auto 时复杂度
+  // 路由生效（简单消息轻量档、复杂自动升旗舰档）；真手选（≠agent 默认）则路由让位。
+  const sessionModelOverride = currentSession && currentSession.id === sessionId
+    ? currentSession.modelOverride?.trim() ?? ''
+    : '';
+  const agentDefaultModelRef = currentAgent?.model?.trim() ?? '';
+  const isSameModelRef = (a: string, b: string): boolean => {
+    if (!a || !b) return false;
+    if (a === b) return true;
+    // 一侧带 provider 前缀一侧裸 id 时（旧数据 qualification 边缘），解析回
+    // Model 对象按 id+isServerModel 比对，与 resolveOpenClawModelRef 的宽容度一致。
+    const ra = resolveOpenClawModelRef(a, availableModels);
+    const rb = resolveOpenClawModelRef(b, availableModels);
+    return !!ra && !!rb && ra.id === rb.id && ra.isServerModel === rb.isServerModel;
+  };
+  const autoModelActive = !agentModelIsInvalid
+    && (!sessionModelOverride || isSameModelRef(sessionModelOverride, agentDefaultModelRef));
 
   const isCompact = size === 'compact';
   const isLarge = size === 'large' || isCompact;
@@ -3776,12 +3794,63 @@ const effectiveModelIsAvailable = useMemo(() => (
         portal={showReadOnlyContext}
 triggerMaxWidth={largeModelTriggerMaxWidth}
         disabled={isPatchingModel || isPersistingAgentModel || modelSelectionRefreshPending}
-        value={agentModelIsInvalid && currentSession?.modelOverride
-          ? { id: '__invalid__', name: currentSession.modelOverride.split('/').pop() || currentSession.modelOverride } as Model
-          : effectiveSelectedModel}
+        defaultLabel="auto"
+        value={autoModelActive
+          ? null
+          : agentModelIsInvalid && currentSession?.modelOverride
+            ? { id: '__invalid__', name: currentSession.modelOverride.split('/').pop() || currentSession.modelOverride } as Model
+            : effectiveSelectedModel}
         onChange={async (nextModel, meta: ModelSelectorChangeMeta) => {
           if (isPatchingModel || isPersistingAgentModel) return;
-          if (!nextModel) return;
+          // 选 auto（下拉置顶项）：清会话 override 恢复 agent 默认/复杂度路由。
+          // 引擎 sessions.patch 的 model 字段 null = 官方清空语义（schema 与
+          // label/color 同模式），空字符串会被 NonEmptyString 拒收，勿传 ''。
+          if (!nextModel) {
+            if (!sessionId) return;
+            const requestId = modelPatchRequestIdRef.current + 1;
+            modelPatchRequestIdRef.current = requestId;
+            const previousModelOverride = currentSession?.id === sessionId
+              ? currentSession.modelOverride
+              : '';
+            setIsPatchingModel(true);
+            logPromptModelSelection(
+              'debug',
+              `switching session ${sessionId} back to auto (clearing model override); was=${previousModelOverride || 'auto'}`,
+            );
+            dispatch(updateCurrentSessionModelOverride({ sessionId, modelOverride: '' }));
+            try {
+              const patchedSession = await coworkService.patchSession(sessionId, { model: null });
+              if (requestId !== modelPatchRequestIdRef.current) return;
+              if (!patchedSession) {
+                dispatch(updateCurrentSessionModelOverride({
+                  sessionId,
+                  modelOverride: previousModelOverride,
+                }));
+                logPromptModelSelection('warn', `auto switch for session ${sessionId} returned no session`);
+                window.dispatchEvent(new CustomEvent('app:showToast', {
+                  detail: i18nService.t('coworkModelSwitchFailed'),
+                }));
+                return;
+              }
+              void coworkService.refreshContextUsage(sessionId, { notifyCompaction: false });
+            } catch (error) {
+              if (requestId === modelPatchRequestIdRef.current) {
+                dispatch(updateCurrentSessionModelOverride({
+                  sessionId,
+                  modelOverride: previousModelOverride,
+                }));
+                logPromptModelSelection('warn', `auto switch for session ${sessionId} failed: ${error instanceof Error ? error.message : String(error)}`);
+                window.dispatchEvent(new CustomEvent('app:showToast', {
+                  detail: i18nService.t('coworkModelSwitchFailed'),
+                }));
+              }
+            } finally {
+              if (requestId === modelPatchRequestIdRef.current) {
+                setIsPatchingModel(false);
+              }
+            }
+            return;
+          }
           const selectedModel = meta.group === ModelSelectorGroup.Server
             ? availableModels.find(model => (
               model.isServerModel
