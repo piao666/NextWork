@@ -44,11 +44,13 @@ describe('VoiceInputButton', () => {
     expect(html).not.toContain('<svg');
   });
 
-  test('keeps the microphone visually available when quota is exhausted', () => {
+  test('keeps the microphone clickable when quota is exhausted', () => {
     const html = renderButton({ isQuotaExhausted: true });
 
     expect(html).toContain('aria-label="暂无语音输入时长"');
-    expect(html).toContain('text-secondary hover:bg-surface-raised hover:text-foreground');
+    // 对方终版样式：quota 耗尽色淡（text-secondary/30）但仍可点击，
+    // 点击后由 toast 解释剩余时长状态。
+    expect(html).toContain('text-secondary/30 hover:bg-surface-raised');
     expect(html).not.toContain('opacity-40');
     expect(html).not.toContain('disabled=""');
   });

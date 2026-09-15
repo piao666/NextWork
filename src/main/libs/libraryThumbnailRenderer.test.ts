@@ -76,6 +76,10 @@ const electronMocks = vi.hoisted(() => {
       loadFile: vi.fn(() => Promise.resolve()),
       loadURL: vi.fn(() => Promise.resolve()),
       on: vi.fn(),
+      // 93814a539e 起渲染窗用 opacity 0 + 忽略鼠标事件兜底 macOS 窗口服务器
+      // 拽回可见区域的问题（capturePage 读的是窗口自身帧缓冲，不受影响）。
+      setIgnoreMouseEvents: vi.fn(),
+      setOpacity: vi.fn(),
       setContentSize: vi.fn(),
       setMenu: vi.fn(),
       setSkipTaskbar: vi.fn(),
