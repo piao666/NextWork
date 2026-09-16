@@ -56,8 +56,12 @@ export type RoutingLedgerEntry = {
   tier: 'strong' | 'default';
   pinned: boolean;
   /** Set when the Step 4 rule layer supplied the verdict (no model call
-   * ran); stats exclude rule rows from latency quantiles. */
-  ruleId?: 'greeting' | 'short-anaphora';
+   * ran); stats exclude rule rows from latency quantiles.
+   * 'short-anaphora-tier' = anaphora turn inheriting the latest row's
+   * effective TIER (no non-null classification existed — 2026-09-16);
+   * 'skill-forced' = skill/plugin/digital-employee forcing (2026-09-16
+   * algorithm-team alignment rule ①), set by the engine adapter. */
+  ruleId?: 'greeting' | 'short-anaphora' | 'short-anaphora-tier' | 'skill-forced';
   /** Engine-channel rows from the 2026-09-13 null-retry era: the retry turn
    * granted after a first classify null. Kept for historical data only —
    * per-turn routing (0914 领导评审#4, no session pin) retired the
@@ -261,18 +265,30 @@ export function readRecentRoutingLedgerBySession(
 }
 
 /**
- * The session's latest NON-NULL classification (Step 4 anaphora inheritance
- * source). A null verdict is an absence, not a verdict — a timeout on the
- * last turn must not erase the class the session was already known to have.
- * Scans the most recent entries, first hit wins; no record → null (caller
- * falls to the model).
+ * The session's latest verdict for Step 4 anaphora inheritance (2026-09-16):
+ * `classification` walks back for the latest NON-NULL result — a null verdict
+ * is an absence, not a verdict; a timeout on the last turn must not erase the
+ * class the session was already known to have. `tier` is the LATEST row's
+ * effective tier, null-fallback upgrades included: 0916 live incident — a
+ * long task upgraded via nullFallback→strong, then the「继续」turn found no
+ * non-null classification to inherit and fell back to flash, rerunning the
+ * long task on the baseline. Tier inheritance closes that hole: continue
+ * turns keep the tier the task already ran. No record → classification null
+ * / tier null (caller falls to the model).
  */
-export function readLastClassificationBySession(
+export function readLastRoutingVerdictBySession(
   sessionId: string,
-): { category: string; complexity: string } | null {
+): {
+  classification: { category: string; complexity: string } | null;
+  tier: 'strong' | 'default' | null;
+} {
   const entries = readRecentRoutingLedgerBySession(sessionId, 5);
+  let classification: { category: string; complexity: string } | null = null;
   for (const entry of entries) {
-    if (entry.result) return entry.result;
+    if (entry.result) {
+      classification = entry.result;
+      break;
+    }
   }
-  return null;
+  return { classification, tier: entries[0]?.tier ?? null };
 }

@@ -157,7 +157,7 @@ import {
 import {
   appendRoutingLedgerEntry,
   classifyNullReason,
-  readLastClassificationBySession,
+  readLastRoutingVerdictBySession,
 } from './routingLedger';
 import {
   findRedundantFinalPrefixMessageId,
@@ -5721,6 +5721,10 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     }
 
     const agentId = options.agentId || session.agentId || 'main';
+    // Loaded before the classify block below — the skill-forcing rule
+    // (2026-09-16 alignment ①) needs agent.skillIds, and the model block
+    // further down reuses the same lookup.
+    const agent = this.store.getAgent(agentId);
     const persistedSessionKey = session.claudeSessionId?.trim() || '';
     const sessionKey = persistedSessionKey || this.toSessionKey(sessionId, agentId);
     this.rememberSessionKey(sessionId, sessionKey);
@@ -5767,13 +5771,45 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     let tierClassifyHistoryUserMessages: string[] = [];
     let tierClassifyRuleHit: ClassificationRuleHit | null = null;
     if (isEngineRouteTierEnabled() && !this.isSessionModelUserPicked(session)) {
+      // 2026-09-16 algorithm-team alignment ①: 插件/技能/数字员工相关都是
+      // 复杂任务。The turn carries message-level skills/kits (draft toggles),
+      // or the agent itself has 固有技能 (skillIds — the digital-employee
+      // skill-orchestration shape) → unconditional strong tier, no model
+      // call. Skill-carrying sessions are already forced onto the engine
+      // channel (0914 #5 direct-eligibility gate); this rule decides which
+      // TIER they run once here. User-picked models still suppress it (the
+      // outer gate above) — an explicit pick is a user decision, not a task
+      // property.
+      const messageSkillIds = options.messageSkillIds ?? options.skillIds;
+      const skillForcedComplex = Boolean(
+        messageSkillIds?.length
+        || options.kitIds?.length
+        || agent?.skillIds?.length
+      );
       const classifyProxyPort = getOpenClawTokenProxyPort();
       // Classifier model is FIXED (resolveClassifyModel), NOT the agent
       // modelRef: an agent model swap must not drag the classifier onto an
       // unsuitable model (2026-09-13: agent → qwen3.6-flash meant classify
       // also on qwen3.6 — guaranteed timeout, then null-pinned the session).
       const classifyModel = resolveClassifyModel();
-      if (classifyProxyPort && classifyModel.trim()) {
+      if (skillForcedComplex) {
+        tierClassifyRuleHit = {
+          ruleId: 'skill-forced',
+          category: 'agent:multi_step_planning',
+          complexity: 'complex',
+          inherited: false,
+        };
+        // Rule hit never called a model — empty model keeps the ledger's
+        // model field on the primary leg (same contract as the branches
+        // below).
+        tierClassifyPromise = Promise.resolve({
+          classification: {
+            category: tierClassifyRuleHit.category,
+            complexity: tierClassifyRuleHit.complexity,
+          },
+          model: '',
+        });
+      } else if (classifyProxyPort && classifyModel.trim()) {
         const userContents = session.messages
           .filter(m => m.type === 'user')
           .map(m => m.content);
@@ -5789,15 +5825,18 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
           ? Number(process.env.COWORK_DIRECT_CLASSIFY_TIMEOUT_MS)
           : DEFAULT_CLASSIFY_TIMEOUT_MS;
         // Step 4 rule layer (0913 decision ⑤): deterministic classes skip
-        // the model call. Anaphora inherits the ledger's latest non-null
-        // verdict — which also makes inheritance restart-safe (the ledger
-        // survives, in-memory state does not). The ledger read only runs
-        // for anaphora-shaped prompts.
+        // the model call. Anaphora inherits the ledger's latest verdict —
+        // the non-null classification when one exists, otherwise the latest
+        // row's effective tier (2026-09-16: a「继续」on a nullFallback→strong
+        // long task stays strong instead of falling back to flash). The
+        // ledger read only runs for anaphora-shaped prompts.
+        const anaphoraLedgerVerdict = isShortAnaphoraShaped(prompt)
+          ? readLastRoutingVerdictBySession(sessionId)
+          : null;
         tierClassifyRuleHit = matchClassificationRules({
           prompt,
-          inheritedClassification: isShortAnaphoraShaped(prompt)
-            ? readLastClassificationBySession(sessionId)
-            : null,
+          inheritedClassification: anaphoraLedgerVerdict?.classification ?? null,
+          inheritedTier: anaphoraLedgerVerdict?.tier ?? null,
         });
         if (tierClassifyRuleHit) {
           // Rule hit never called a model — empty model keeps the ledger's
@@ -5844,7 +5883,6 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     const runId = randomUUID();
     const turnToken = this.nextTurnToken(sessionId);
 
-    const agent = this.store.getAgent(agentId);
     const rawCurrentModel = session.modelOverride || agent?.model || '';
     // Normalize only agent-level model refs (may need provider migration).
     // Session modelOverride is user-selected and must not be rewritten.

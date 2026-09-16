@@ -19,7 +19,7 @@ import {
   classifyNullReason,
   closeRoutingLedger,
   initRoutingLedger,
-  readLastClassificationBySession,
+  readLastRoutingVerdictBySession,
   readRecentRoutingLedgerBySession,
   resetRoutingLedgerForTest,
   type RoutingLedgerEntry,
@@ -155,34 +155,57 @@ describe('classifyNullReason', () => {
   });
 });
 
-describe('readLastClassificationBySession', () => {
-  test('跳过更新的 null 记录，取最近一条非 null（继承语义）', () => {
+describe('readLastRoutingVerdictBySession', () => {
+  test('跳过更新的 null 记录取最近非 null（分类继承语义），tier 取最新行', () => {
     // 序列：greeting 成功 → 恢复期 ping 超时 null → 继承必须拿到 greeting 的判定
     appendRoutingLedgerEntry(makeEntry({
       sessionId: 's-inherit',
       result: { category: 'chitchat', complexity: 'simple' },
       ruleId: 'greeting',
+      tier: 'default',
       tookMs: 0,
     }));
     appendRoutingLedgerEntry(makeEntry({
       sessionId: 's-inherit',
       result: null,
       nullReason: 'timeout',
+      tier: 'default',
       tookMs: 2511,
     }));
-    expect(readLastClassificationBySession('s-inherit')).toEqual({
-      category: 'chitchat',
-      complexity: 'simple',
+    expect(readLastRoutingVerdictBySession('s-inherit')).toEqual({
+      classification: { category: 'chitchat', complexity: 'simple' },
+      tier: 'default',
     });
   });
 
-  test('全部 null → 返回 null（无可继承，落模型）', () => {
-    appendRoutingLedgerEntry(makeEntry({ sessionId: 's-allnull', result: null, nullReason: 'timeout' }));
-    expect(readLastClassificationBySession('s-allnull')).toBeNull();
+  test('0916 档位继承：全 null 但最新行 nullFallback→strong → tier=strong 可继承', () => {
+    // 0916 实测形态：null 超时 + 兜底闸升强档，之后「继续」没得继承落回 flash
+    appendRoutingLedgerEntry(makeEntry({
+      sessionId: 's-tier-strong',
+      result: null,
+      nullReason: 'timeout',
+      tier: 'strong',
+      tookMs: 2504,
+    }));
+    expect(readLastRoutingVerdictBySession('s-tier-strong')).toEqual({
+      classification: null,
+      tier: 'strong',
+    });
   });
 
-  test('无记录 → null', () => {
-    expect(readLastClassificationBySession('no-such')).toBeNull();
+  test('全部 null 且 default 档 → classification null / tier default（落模型）', () => {
+    appendRoutingLedgerEntry(makeEntry({ sessionId: 's-allnull', result: null, nullReason: 'timeout', tier: 'default' }));
+    expect(readLastRoutingVerdictBySession('s-allnull')).toEqual({
+      classification: null,
+      tier: 'default',
+    });
+  });
+
+  test('无记录 → classification null / tier null', () => {
+    expect(readLastRoutingVerdictBySession('no-such')).toEqual({
+      classification: null,
+      tier: null,
+    });
   });
 });
 

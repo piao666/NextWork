@@ -56,6 +56,44 @@ describe('matchClassificationRules · short-anaphora 继承', () => {
     expect(matchClassificationRules({ prompt: '继续', inheritedClassification: null })).toBeNull();
   });
 
+  test('0916 档位继承：无可继承分类但最新行 strong → 继承强档', () => {
+    // 0916 实测形态：上轮 null 超时被兜底闸升 strong，「继续」不得落回 flash
+    expect(
+      matchClassificationRules({ prompt: '继续', inheritedClassification: null, inheritedTier: 'strong' }),
+    ).toEqual({
+      ruleId: 'short-anaphora-tier',
+      category: 'inherited:strong',
+      complexity: 'complex',
+      inherited: true,
+    });
+  });
+
+  test('档位继承：分类值非法（脏台账）但 tier=strong → 仍继承强档', () => {
+    expect(
+      matchClassificationRules({
+        prompt: '那这个呢',
+        inheritedClassification: { category: 'chitchat', complexity: 'ultra' },
+        inheritedTier: 'strong',
+      }),
+    ).toEqual({
+      ruleId: 'short-anaphora-tier',
+      category: 'inherited:strong',
+      complexity: 'complex',
+      inherited: true,
+    });
+  });
+
+  test('档位继承：tier=default / null 不触发（保持落模型）', () => {
+    expect(matchClassificationRules({ prompt: '继续', inheritedClassification: null, inheritedTier: 'default' })).toBeNull();
+    expect(matchClassificationRules({ prompt: '继续', inheritedClassification: null, inheritedTier: null })).toBeNull();
+  });
+
+  test('档位继承：非指代形态不触发', () => {
+    expect(
+      matchClassificationRules({ prompt: '你好，请帮我写一个 Python 脚本', inheritedClassification: null, inheritedTier: 'strong' }),
+    ).toBeNull();
+  });
+
   test('继承值 complexity 非法 → 拒绝继承（防脏台账）', () => {
     expect(
       matchClassificationRules({

@@ -296,7 +296,7 @@ import {
   appendRoutingLedgerEntry,
   classifyNullReason,
   initRoutingLedger,
-  readLastClassificationBySession,
+  readLastRoutingVerdictBySession,
   type RoutingLedgerUpgrade,
 } from './libs/agentEngine/routingLedger';
 import {
@@ -11461,12 +11461,16 @@ if (sessionAgentId !== 'main') {
       if (classifyEnabled) {
         // Step 4 rule layer (0913 decision ⑤): deterministic classes skip
         // the model call. Anaphora inheritance restores the session's ledger
-        // verdict; the ledger read only runs for anaphora-shaped prompts.
+        // verdict — the non-null classification when one exists, otherwise
+        // the latest row's effective tier (2026-09-16, engine-side parity);
+        // the ledger read only runs for anaphora-shaped prompts.
+        const anaphoraLedgerVerdict = isShortAnaphoraShaped(prompt)
+          ? readLastRoutingVerdictBySession(sessionId)
+          : null;
         classifyRuleHit = matchClassificationRules({
           prompt,
-          inheritedClassification: isShortAnaphoraShaped(prompt)
-            ? readLastClassificationBySession(sessionId)
-            : null,
+          inheritedClassification: anaphoraLedgerVerdict?.classification ?? null,
+          inheritedTier: anaphoraLedgerVerdict?.tier ?? null,
         });
         if (classifyRuleHit) {
           classification = {

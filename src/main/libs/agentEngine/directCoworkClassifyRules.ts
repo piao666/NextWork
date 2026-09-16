@@ -12,6 +12,14 @@
  *    spot (the model over-deliberates anaphora and lands on the timeout
  *    tail, §二#7) and the pin-loss case after app restart: in-memory pin is
  *    gone, but the ledger still holds this session's earlier verdict.
+ *    2026-09-16 tier fallback: when no non-null classification exists but
+ *    the latest row ran strong (null-fallback upgrade), the anaphora
+ *    continues strong — a「继续」must not rerun a long task on flash.
+ *
+ *  2026-09-16 algorithm-team alignment rule ① (skill/plugin/digital-
+ *  employee involvement is ALWAYS complex) lives at the engine-adapter call
+ *  site, not here: it needs agent/options context (skillIds) this pure
+ *  prompt module does not have. The hit carries ruleId 'skill-forced'.
  *
  * Precision over recall: a rule hit bypasses the timeout/null safety net,
  * so patterns are anchored full-matches with hard length gates. Anything
@@ -25,7 +33,7 @@
  */
 import type { DirectComplexity } from './directCoworkClassify';
 
-export type ClassificationRuleId = 'greeting' | 'short-anaphora';
+export type ClassificationRuleId = 'greeting' | 'short-anaphora' | 'short-anaphora-tier' | 'skill-forced';
 
 export type ClassificationRuleHit = {
   ruleId: ClassificationRuleId;
@@ -134,11 +142,19 @@ function isGreeting(prompt: string): boolean {
  * Evaluate the rule layer. Returns null on any miss — the caller then runs
  * the model classifier as before. Anaphora hits require a valid
  * inheritedClassification (from the session's latest ledger record); without
- * one there is nothing to inherit, so the model keeps the case.
+ * one the tier fallback applies (inheritedTier === 'strong', 2026-09-16),
+ * and without either there is nothing to inherit, so the model keeps the
+ * case.
  */
 export function matchClassificationRules(input: {
   prompt: string;
   inheritedClassification: { category: string; complexity: string } | null;
+  /** Latest ledger row's effective tier, null-fallback upgrades included
+   * (2026-09-16): an anaphora turn on a session whose last turn ran strong
+   * continues strong — the previous classify timing out must not demote the
+   * long task the user is explicitly continuing (0916 live incident:
+   * nullFallback→strong, then「继续」inherited nothing and reran flash). */
+  inheritedTier?: 'strong' | 'default' | null;
 }): ClassificationRuleHit | null {
   const text = input.prompt?.trim() ?? '';
   if (!text) return null;
@@ -147,16 +163,25 @@ export function matchClassificationRules(input: {
     return { ruleId: 'greeting', category: 'chitchat', complexity: 'simple', inherited: false };
   }
 
-  if (isShortAnaphoraShaped(text) && input.inheritedClassification) {
+  if (isShortAnaphoraShaped(text)) {
     const inherited = input.inheritedClassification;
-    const complexity = COMPLEXITIES.find(c => c === inherited.complexity);
-    if (complexity && typeof inherited.category === 'string' && inherited.category) {
-      return {
-        ruleId: 'short-anaphora',
-        category: inherited.category,
-        complexity,
-        inherited: true,
-      };
+    if (inherited) {
+      const complexity = COMPLEXITIES.find(c => c === inherited.complexity);
+      if (complexity && typeof inherited.category === 'string' && inherited.category) {
+        return {
+          ruleId: 'short-anaphora',
+          category: inherited.category,
+          complexity,
+          inherited: true,
+        };
+      }
+    }
+    // Tier-only inheritance: no non-null classification to carry, but the
+    // session's latest turn ran strong. 'complex' is the tier-honest
+    // stand-in (both complex and reasoning map to strong); the ruleId keeps
+    // stats and post-mortems honest about the origin.
+    if (input.inheritedTier === 'strong') {
+      return { ruleId: 'short-anaphora-tier', category: 'inherited:strong', complexity: 'complex', inherited: true };
     }
   }
 
