@@ -1427,10 +1427,25 @@ export class OpenClawEngineManager extends EventEmitter {
 
     // Resolve symlinks so the gateway doesn't refuse to traverse them
     // (e.g. vendor/openclaw-runtime/current -> win-x64).
+    // 2026-09-16 hardening: a namespaced (\\?\ or \??\ prefixed) realpath
+    // result is rejected — those forms are Win32 device paths that plain
+    // fs calls on downstream trees (third-party-extensions sync/copy)
+    // resolve as ERROR_INVALID_NAME on some Node/Electron builds, and a
+    // mojibake'd CJK segment rode along in the same incident. The
+    // unresolved candidate is a perfectly usable tree root.
     const runtimeRoot = (() => {
       const found = findPath(candidateRoots);
       if (!found) return null;
-      try { return fs.realpathSync(found); } catch { return found; }
+      try {
+        const resolved = fs.realpathSync(found);
+        if (process.platform === 'win32' && /^\\\\\?\\|^\\\?\?\\/.test(resolved)) {
+          console.warn(
+            `[OpenClaw] resolveRuntimeMetadata: rejecting namespaced realpath result, using unresolved path. resolved=${JSON.stringify(resolved)} found=${JSON.stringify(found)}`,
+          );
+          return found;
+        }
+        return resolved;
+      } catch { return found; }
     })();
     const expectedPathHint = app.isPackaged
       ? path.join(process.resourcesPath, 'cfmind')

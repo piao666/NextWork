@@ -88,7 +88,14 @@ const findExistingDir = (candidates: string[]): string | null => {
     try {
       if (fs.statSync(candidate).isDirectory()) {
         try {
-          return fs.realpathSync(candidate);
+          const resolved = fs.realpathSync(candidate);
+          // Reject namespaced results (see resolveRuntimeMetadata hardening,
+          // 2026-09-16): a \\?\-prefixed path breaks every later plain fs call
+          // in this tree on Windows.
+          if (process.platform === 'win32' && /^\\\\\?\\|^\\\?\?\\/.test(resolved)) {
+            return candidate;
+          }
+          return resolved;
         } catch {
           return candidate;
         }
@@ -103,7 +110,15 @@ const findExistingDir = (candidates: string[]): string | null => {
 
 const samePath = (a: string, b: string): boolean => {
   try {
-    return fs.realpathSync(a) === fs.realpathSync(b);
+    const ra = fs.realpathSync(a);
+    const rb = fs.realpathSync(b);
+    // Namespaced results can't be compared meaningfully (2026-09-16): fall
+    // through to the plain resolve() comparison instead of trusting them.
+    const namespaced = /^\\\\\?\\|^\\\?\?\\/;
+    if (process.platform === 'win32' && (namespaced.test(ra) || namespaced.test(rb))) {
+      return path.resolve(a) === path.resolve(b);
+    }
+    return ra === rb;
   } catch {
     return path.resolve(a) === path.resolve(b);
   }
@@ -574,6 +589,14 @@ export const syncLocalOpenClawExtensionsIntoRuntime = (
   }
 
   const copied: string[] = [];
+  // 2026-09-16 incident: one poisoned extension copy (namespaced link target
+  // propagated by cpRecursiveSync) threw ERROR_INVALID_NAME here — and because
+  // this loop had no try/catch (unlike its sibling
+  // syncLocalOpenClawExtensionsIntoThirdPartyDir), the error killed
+  // ensureReady → startGateway on EVERY subsequent launch: the engine could
+  // never boot again until manual repair. One bad plugin must never gate the
+  // whole runtime sync.
+  console.log(`[OpenClaw] syncLocalOpenClawExtensionsIntoRuntime: runtimeRoot=${JSON.stringify(runtimeRoot)} sourceDir=${JSON.stringify(sourceDir)}`);
   for (const entry of fs.readdirSync(sourceDir, { withFileTypes: true })) {
     if (!entry.isDirectory()) {
       continue;
@@ -584,11 +607,15 @@ export const syncLocalOpenClawExtensionsIntoRuntime = (
       // Nothing changed since the last launch — avoid rm+full-copy on startup.
       continue;
     }
-    copyExtensionDirCleanly(
-      sourceEntry,
-      targetEntry,
-    );
-    copied.push(entry.name);
+    try {
+      copyExtensionDirCleanly(
+        sourceEntry,
+        targetEntry,
+      );
+      copied.push(entry.name);
+    } catch (err) {
+      console.warn(`[OpenClaw] local extension sync failed for ${entry.name} (left as-is, engine start continues):`, err);
+    }
   }
 
   return { sourceDir, copied };
