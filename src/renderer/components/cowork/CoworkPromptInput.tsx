@@ -1249,12 +1249,13 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     && (!sessionModelOverride || isSameModelRef(sessionModelOverride, agentDefaultModelRef));
   // auto 开关行在下拉顶部（ModelSelector autoSwitch）：开 = auto（列表项禁
   // 手选，复杂度路由生效，外面按钮显示"auto"）；关 = 手选模式（列表可点选，
-  // 选完外面按钮显示模型名）。数据层手选 = override ≠ agent 默认（持久）；
-  // "关了开关但还没选模型"是 UI 瞬态——记上下文 key（会话 id 或 'home'），
-  // 下拉关闭（onOpenChange）或切会话即回到派生态。
-  const manualModelModeContextKey = sessionId ?? 'home';
-  const [manualModelModeKey, setManualModelModeKey] = useState<string | null>(null);
-  const autoModeActive = autoModelActive && manualModelModeKey !== manualModelModeContextKey;
+  // 选完外面按钮显示模型名）。数据层手选 = override ≠ agent 默认（持久）。
+  // 手选 UI 态跨上下文保持：关掉开关后切对话/新建对话不再弹回 auto，直到
+  // 用户把开关拨回 ON（用户点名要的保持语义——"我之前改的啥，新对话要是
+  // 改过以后的"）。注意引擎侧 isSessionModelUserPicked 仍看数据层 override，
+  // UI 保持的只是开关显示态。
+  const [manualModelMode, setManualModelMode] = useState(false);
+  const autoModeActive = autoModelActive && !manualModelMode;
 
   const isCompact = size === 'compact';
   const isLarge = size === 'large' || isCompact;
@@ -3791,12 +3792,12 @@ const effectiveModelIsAvailable = useMemo(() => (
     return () => window.removeEventListener(ConfigServiceEvent.Updated, syncFromConfig);
   }, []);
 
-  // auto → 手选：开关关掉只是 UI 瞬态（等用户在列表里挑模型，数据层不动）；
-  // 手选 → auto：UI 复位，会话若真有 override 则清掉恢复 agent 默认/复杂度路由。
-  // 引擎 sessions.patch 的 model 字段 null = 官方清空语义（schema 与 label/color
-  // 同模式），空字符串会被 NonEmptyString 拒收，勿传 ''。
+  // 手选 → auto：UI 全局复位（跨上下文的手选保持态一并退出），会话若真有
+  // override 则清掉恢复 agent 默认/复杂度路由。引擎 sessions.patch 的 model
+  // 字段 null = 官方清空语义（schema 与 label/color 同模式），空字符串会被
+  // NonEmptyString 拒收，勿传 ''。
   const restoreAutoModelMode = async (): Promise<void> => {
-    setManualModelModeKey(null);
+    setManualModelMode(false);
     if (!sessionId) return;
     const previousModelOverride = currentSession?.id === sessionId
       ? currentSession.modelOverride
@@ -3847,8 +3848,8 @@ const effectiveModelIsAvailable = useMemo(() => (
   const handleToggleAutoModelMode = (): void => {
     if (isPatchingModel || isPersistingAgentModel) return;
     if (autoModeActive) {
-      // ON → OFF：仅进手选 UI 态，等用户挑模型（挑完走正常 patch 流程）
-      setManualModelModeKey(manualModelModeContextKey);
+      // ON → OFF：进手选模式并跨上下文保持（切对话/新对话不弹回，直到拨回 ON）
+      setManualModelMode(true);
       return;
     }
     void restoreAutoModelMode();
@@ -3875,10 +3876,6 @@ const effectiveModelIsAvailable = useMemo(() => (
           onToggle: handleToggleAutoModelMode,
         }}
         selectionDisabled={autoModeActive}
-        onOpenChange={(open) => {
-          // 关下拉却没选模型：开关瞬态回位（数据层从未动过）。
-          if (!open) setManualModelModeKey(null);
-        }}
         onChange={async (nextModel, meta: ModelSelectorChangeMeta) => {
           if (isPatchingModel || isPersistingAgentModel) return;
           // auto 由下拉顶部的开关行承载，列表本身不再有 auto 项；回 auto 走
@@ -3923,9 +3920,8 @@ const effectiveModelIsAvailable = useMemo(() => (
               }
 
               logPromptModelSelection('debug', `switched session ${sessionId} to ${patchedSession.modelOverride || modelRef}`);
-              // 手选已落库：把开关的 UI 手选态钉死（瞬态转正），外面按钮
-              // 按模型名显示（否则首页/新会话路径 override==默认仍显示 auto）。
-              setManualModelModeKey(manualModelModeContextKey);
+              // 手选已落库：钉死手选模式（跨上下文保持），外面按钮按模型名显示。
+              setManualModelMode(true);
               reportModelSelected(selectedModel, meta.group, 'session', currentAgentId, sessionId);
               if (currentAgent && agentModelIsInvalid) {
                 void agentService.updateAgent(currentAgent.id, { model: modelRef });
@@ -3956,8 +3952,8 @@ const effectiveModelIsAvailable = useMemo(() => (
           );
           if (await persistAgentModelSelection(selectedModel)) {
             // 首页路径：改的是 agent 默认模型本身，数据层仍"等于默认=auto"，
-            // 靠 UI 手选态让外面按钮显示模型名（切会话/重开会自动回 auto 派生态）。
-            setManualModelModeKey(manualModelModeContextKey);
+            // 钉死手选模式让外面按钮显示模型名（跨上下文保持，拨回 ON 才退出）。
+            setManualModelMode(true);
           }
           reportModelSelected(selectedModel, meta.group, 'agent', currentAgentId);
         }}
