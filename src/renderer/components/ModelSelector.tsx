@@ -1294,7 +1294,9 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
         )}
         {collapsed ? null : (
           <>
-            <span className={`${triggerTextClassName} min-w-0 truncate`}>{selectedModel?.name ?? defaultLabel ?? ''}</span>
+            {/* auto（defaultLabel）态文字与工具栏图标同色（prompt-toolbar-btn
+                的 --lobster-text-secondary）；手选模型名保持前景色。 */}
+            <span className={`${triggerTextClassName} min-w-0 truncate ${!selectedModel ? 'text-secondary' : ''}`}>{selectedModel?.name ?? defaultLabel ?? ''}</span>
             {isModelAgenticBlocked(selectedModel) && (
               <ClockIcon
                 className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-300"
