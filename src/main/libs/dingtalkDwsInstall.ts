@@ -124,6 +124,8 @@ export function getPathDwsVersion(): string | null {
         timeout: 8000,
         windowsHide: true,
         shell: process.platform === 'win32',
+        // dws 是 node 脚本，缺 node 时版本探测同样会 127 秒退（误判为「无版本」）。
+        env: buildDwsRuntimeEnv(),
       });
       version = parseDwsVersion(result.stdout || result.stderr || '');
     } catch {
@@ -201,6 +203,55 @@ function resolveDwsCommand(): string | null {
   return dwsFoundOnPath() ? 'dws' : null;
 }
 
+// node shim 目录只解析一次（建 shim 是文件写 + 日志追加，探测路径 15s 轮询会反复调）。
+let dwsNodeShimDirCache: string | null | undefined;
+
+function dwsNodeShimDir(): string | null {
+  if (dwsNodeShimDirCache === undefined) {
+    dwsNodeShimDirCache = ensureElectronNodeShim(getElectronNodeRuntimePath());
+  }
+  return dwsNodeShimDirCache;
+}
+
+/**
+ * 运行 dws 时的 env：必须把 Electron 的 node shim 前置进 PATH，并带上 shim 脚本
+ * 依赖的 LOBSTERAI_ELECTRON_PATH。
+ *
+ * dws 的 bin 是 `#!/usr/bin/env node` 脚本，而 GUI 启动的 app 在 macOS 上 PATH
+ * 只有 /usr/bin:/bin:/usr/sbin:/sbin —— 没有 node，直接 spawn 会在 127 上秒退。
+ * 安装路径（installBundledDws）早已前置 shim，但探测（auth status）与授权
+ * （auth login）这两条运行时路径漏了：表现为 B 轨恒 authed=false，且点「连接」
+ * 时 dws 进程启动即退、授权链接从未输出、**授权窗永远不弹**（客户机 2026-09-16
+ * 报的「点钉钉没有授权弹窗」即此），与 9-11 修的 npm 127 是同一根因。
+ */
+function buildDwsRuntimeEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    LOBSTERAI_ELECTRON_PATH: getElectronNodeRuntimePath(),
+  };
+  const shimDir = dwsNodeShimDir();
+  if (shimDir) {
+    const pathSep = process.platform === 'win32' ? ';' : ':';
+    env.PATH = [shimDir, process.env.PATH || ''].filter(Boolean).join(pathSep);
+  }
+  return env;
+}
+
+/**
+ * B 轨探测结论的去重日志。
+ *
+ * getDingtalkDwsAuth 挂在「连接器卡片」的 15s 轮询上，失败原因不变时若每次都记，
+ * 一天就能把 cowork.log 刷满。所以按「失败签名」去重：同样的 exit/stdout/stderr
+ * 只记第一次，原因变了（比如装上 dws 后换了种失败方式）才再记一条。
+ */
+let lastDwsProbeLogKey = '';
+
+function logDwsProbeOnce(key: string, message: string): void {
+  if (key === lastDwsProbeLogKey) return;
+  lastDwsProbeLogKey = key;
+  coworkLog('WARN', 'dingtalk-dws', message);
+}
+
 /**
  * 探测 dws CLI 是否已认证。解析 `dws auth status` 的 JSON 输出
  * （{"success":true,"authenticated":true,"token_valid":true,...}）。
@@ -212,16 +263,29 @@ export function getDingtalkDwsAuth(): DingtalkDwsAuthInfo {
     return dwsAuthCache.info;
   }
   const info: DingtalkDwsAuthInfo = { authenticated: false };
-  try {
-    const command = resolveDwsCommand();
-    if (command) {
+  const command = resolveDwsCommand();
+  if (!command) {
+    logDwsProbeOnce(
+      'no-command',
+      'B轨探测：未能定位 dws（内置版未安装，PATH 上也没有）→ 按未认证处理',
+    );
+  } else {
+    try {
       const result = spawnSync(command, ['auth', 'status'], {
         encoding: 'utf-8',
         timeout: 8000,
         windowsHide: true,
         shell: process.platform === 'win32',
+        // 缺 node shim 时 dws 在 127 上秒退，探测恒为未认证（B 轨永远 authed=false）。
+        env: buildDwsRuntimeEnv(),
       });
-      const json = JSON.parse((result.stdout || '').trim());
+      const stdout = (result.stdout || '').trim();
+      let json: Record<string, unknown> | null = null;
+      try {
+        json = JSON.parse(stdout) as Record<string, unknown>;
+      } catch {
+        json = null;
+      }
       if (json && json.authenticated === true) {
         info.authenticated = true;
         info.corpId = typeof json.corp_id === 'string' ? json.corp_id : undefined;
@@ -229,10 +293,21 @@ export function getDingtalkDwsAuth(): DingtalkDwsAuthInfo {
         info.userId = typeof json.user_id === 'string' ? json.user_id : undefined;
         info.userName = typeof json.user_name === 'string' ? json.user_name : undefined;
         info.expiresAt = typeof json.expires_at === 'string' ? json.expires_at : undefined;
+      } else {
+        // 未认证的**原因**必须落盘：dws 秒退（缺 node / 架构不符）时 stdout 是空的，
+        // 只知道「未认证」根本分不清是「没授权」还是「dws 压根跑不起来」。
+        const stderr = String(result.stderr || '').trim();
+        logDwsProbeOnce(
+          `${result.status ?? '?'}|${stdout.slice(0, 300)}|${stderr.slice(0, 300)}|${result.error?.message ?? ''}`,
+          `B轨探测：dws auth status 未认证 · command=${command} · exit=${result.status ?? '?'} · stdout=${stdout || '(空)'} · stderr=${stderr.slice(0, 300) || '(空)'} · error=${result.error ? result.error.message : '(无)'}`,
+        );
       }
+    } catch (error) {
+      logDwsProbeOnce(
+        `throw:${error instanceof Error ? error.message : String(error)}`,
+        `B轨探测异常：${error instanceof Error ? error.message : String(error)} · command=${command}`,
+      );
     }
-  } catch {
-    // dws 缺失或输出不可解析 → 保持未认证
   }
   dwsAuthCache = { at: now, info };
   return info;
@@ -269,6 +344,8 @@ export async function runDingtalkCliLogin(): Promise<DingtalkCliLoginResult> {
       stdio: 'ignore',
       windowsHide: true,
       shell: process.platform === 'win32',
+      // 与 in-app 授权同一根因：缺 node shim 时 dws 秒退，浏览器授权页开不出来。
+      env: buildDwsRuntimeEnv(),
     });
     child.unref?.();
   } catch (error) {
@@ -482,10 +559,16 @@ export async function ensureDingtalkDwsAuth(
   }
   const command = resolveDwsCommand();
   if (!command) {
+    // 装了但找不到可执行文件同样表现为「点连接没弹窗」，跟「dws 假装没装」要能分开。
+    coworkLog(
+      'WARN',
+      'dingtalk-dws',
+      `dws 不可用（未安装且 PATH 上没有）→ 跳过 B 轨授权 · installDir=${getDwsToolsDir()}`,
+    );
     return { authenticated: false, performed: false, message: 'dws 不可用' };
   }
 
-  coworkLog('INFO', 'dingtalk-dws', 'dws not authenticated, starting in-app auth login');
+  coworkLog('INFO', 'dingtalk-dws', `dws not authenticated, starting in-app auth login · command=${command}`);
   onMessage?.('钉钉工作台需要授权一次（听记/日历/待办等辅助能力）…');
 
   return await new Promise<DingtalkDwsAuthResult>((resolve) => {
@@ -498,6 +581,13 @@ export async function ensureDingtalkDwsAuth(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      // 收尾结果落盘：授权窗没能弹出（dws 进程启动即退）这类失败，上层只会把它
+      // 压成 dwsInfo.authenticated=false，日志里若没有 message 就查不出原因。
+      coworkLog(
+        result.authenticated ? 'INFO' : 'WARN',
+        'dingtalk-dws',
+        `dws 授权结束：authenticated=${result.authenticated} performed=${result.performed} cancelled=${result.cancelled ?? false} · ${result.message}`,
+      );
       if (authWindow && !authWindow.isDestroyed()) authWindow.close();
       if (child) {
         try { child.kill(); } catch { /* already gone */ }
@@ -551,18 +641,41 @@ export async function ensureDingtalkDwsAuth(
           '第二次授权说明：听记/日历/待办等工作台技能由独立的「钉钉工作台 CLI」提供，需再单独授权一次。请选择与刚才扫码同一家企业与账号，点确认即可——仅首次需要选择。',
         );
       } catch (error) {
+        coworkLog(
+          'ERROR',
+          'dingtalk-dws',
+          `dws 授权窗创建失败：${error instanceof Error ? error.message : String(error)} · url=${url.slice(0, 160)}`,
+        );
         settle({ authenticated: false, performed: true, message: `dws 授权窗创建失败：${error instanceof Error ? error.message : String(error)}` });
         return;
       }
+      // 「收到授权链接」与「窗口真建出来了」是两回事，必须分开记：客户机报
+      // 「点连接没弹窗」时，配上 close 分支那条「未输出链接即退出」，一眼就能看出
+      // 卡在 dws 没吐链接，还是卡在窗口创建/加载。
+      coworkLog(
+        'INFO',
+        'dingtalk-dws',
+        `dws 授权窗已创建（parent=${parentWindow ? '有' : '无'} modal=${!!parentWindow}）· url=${url.slice(0, 160)}`,
+      );
       authWindow.on('closed', () => {
         authWindow = null;
         if (!settled) {
           settleWithProbe(true, '授权窗口已关闭');
         }
       });
-      authWindow.loadURL(url).catch((error: unknown) => {
-        settle({ authenticated: false, performed: true, message: `dws 授权页加载失败：${error instanceof Error ? error.message : String(error)}` });
-      });
+      authWindow.loadURL(url).then(
+        () => {
+          coworkLog('INFO', 'dingtalk-dws', 'dws 授权页加载完成，等待用户在窗口内扫码/确认');
+        },
+        (error: unknown) => {
+          coworkLog(
+            'ERROR',
+            'dingtalk-dws',
+            `dws 授权页加载失败：${error instanceof Error ? error.message : String(error)} · url=${url.slice(0, 160)}`,
+          );
+          settle({ authenticated: false, performed: true, message: `dws 授权页加载失败：${error instanceof Error ? error.message : String(error)}` });
+        },
+      );
     };
 
     const timer = setTimeout(() => {
@@ -571,7 +684,8 @@ export async function ensureDingtalkDwsAuth(
 
     try {
       child = spawn(command, ['auth', 'login', '--no-browser', '--recommend'], {
-        env: { ...process.env },
+        // 必须带 node shim：缺了 dws 秒退，授权链接不输出 → 授权窗永不创建。
+        env: buildDwsRuntimeEnv(),
         windowsHide: true,
         shell: process.platform === 'win32',
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -593,6 +707,7 @@ export async function ensureDingtalkDwsAuth(
     child.stdout?.on('data', onData);
     child.stderr?.on('data', onData);
     child.on('error', (error) => {
+      coworkLog('ERROR', 'dingtalk-dws', `dws auth login 进程错误：${error.message} · command=${command}`);
       settleWithProbe(false, `dws 授权进程失败：${error.message}`);
     });
     child.on('close', (code) => {
@@ -606,6 +721,16 @@ export async function ensureDingtalkDwsAuth(
           message: `dws 已认证（${info.userName ?? info.corpName ?? '钉钉账号'}）`,
         });
       } else {
+        // 从没输出过 authorize URL 就退出 = 授权窗从未创建，用户那边看到的就是
+        // 「点了连接什么都没发生」。把 dws 的原始输出记下来，才能区分是架构不符 /
+        // 缺 node / 安装不完整（2026-09-16 客户机正是这个症状）。
+        if (!urlOpened) {
+          coworkLog(
+            'WARN',
+            'dingtalk-dws',
+            `dws auth login 未输出授权链接即退出（exit=${code ?? '?'}）· command=${command} · 输出：${output.trim().slice(-500) || '(空)'}`,
+          );
+        }
         settleWithProbe(false, `dws 授权未完成（exit=${code ?? '?'}）`);
       }
     });

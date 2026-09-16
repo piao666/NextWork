@@ -360,6 +360,13 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
   ipcMain.handle(McpIpcChannel.ConnectDingtalk, async (event) => {
     try {
       const ownerWindow = BrowserWindow.fromWebContents(event.sender);
+      // handler 入口埋点：客户端「点连接没有任何弹窗」时，第一件事就是确认点击
+      // 到底有没有走到主进程。没有这行就只能靠猜是不是前端拦掉了。
+      coworkLog(
+        'INFO',
+        'dingtalk-connect',
+        `收到连接请求（ownerWindow=${ownerWindow ? '有' : '无'}）`,
+      );
 
       // 0. 要点钉钉就先把 B 轨技能的 CLI 运行时 dws 检查/装好（A 轨 mcp-gw 不依赖它，
       //    装失败不阻断登录，只把结果带给渲染端）。装完由下面 syncMcpConfig 触发的
@@ -388,16 +395,35 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
       // 视为有权限不再多弹一次窗打扰老用户）。
       let aTrackPatGranted = loadDingtalkToken()?.patGranted ?? true;
       try {
-        if (getDingtalkAuthStatus().authenticated) {
+        const aStatus = getDingtalkAuthStatus();
+        if (aStatus.authenticated) {
           aTrackAuthed = true;
+          // 「秒回」必须记账：客户端点连接后屏幕上没有任何窗口时，要靠这行区分
+          // 是「A 轨本就有效、按设计跳过了扫码窗」还是「该弹却没弹」。
+          coworkLog(
+            'INFO',
+            'dingtalk-connect',
+            `A轨本地令牌有效（refreshExpiresAt=${
+              aStatus.refreshExpiresAt ? new Date(aStatus.refreshExpiresAt).toISOString() : '?'
+            }）→ 跳过扫码窗，直接算已连接`,
+          );
         } else {
+          coworkLog('INFO', 'dingtalk-connect', 'A轨本地无有效令牌 → 弹应用内扫码窗');
           const account = await startDingtalkLogin(ownerWindow);
           aTrackAuthed = true;
           aTrackPatGranted = account.patGranted;
+          coworkLog('INFO', 'dingtalk-connect', `A轨扫码完成 patGranted=${aTrackPatGranted}`);
         }
       } catch (error) {
         // 记住 A 轨失败原因（是否用户主动取消/关窗），结束后统一返回给渲染端提示。
         aTrackError = (error ?? {}) as { code?: string; message?: string };
+        // 失败原因以前只透传渲染端（而渲染端对 cancelled 是静默的），日志里查不到，
+        // 客户机报「点了没反应」时无从判断是关窗、加载失败还是超时。
+        coworkLog(
+          'WARN',
+          'dingtalk-connect',
+          `A轨未完成：code=${aTrackError.code ?? '(无)'} · message=${aTrackError.message ?? '(无)'}`,
+        );
       }
 
       // 1.5 B 轨：dws 是独立的一套钉钉 OAuth，为本机 dingtalk-* 技能（听记/纪要/
@@ -418,7 +444,10 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
       coworkLog(
         'INFO',
         'dingtalk-connect',
-        `A轨 authed=${aTrackAuthed} patGranted=${aTrackPatGranted} cancel=${aTrackCancelled} | B轨 dws present=${dws.present} authed=${dwsAuthed} needed=${bTrackNeeded} performed=${dwsAuth.performed} auth=${dwsAuth.authenticated}`,
+        `A轨 authed=${aTrackAuthed} patGranted=${aTrackPatGranted} cancel=${aTrackCancelled} | B轨 dws present=${dws.present} authed=${dwsAuthed} needed=${bTrackNeeded} performed=${dwsAuth.performed} auth=${dwsAuth.authenticated}` +
+          // B 轨失败原因一定要落盘：授权窗没弹出来（dws 进程启动即退）时，
+          // 用户看到的是「点了连接什么都没发生」，没有 message 就只能靠猜。
+          ` | B轨说明=${dwsAuth.message}`,
       );
 
       // 1.6 两轨都失败 / 用户只想要一条能用的路时的兜底判断：
@@ -430,6 +459,11 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
         // 两轨都没有连接上，把 A 轨的真实失败原因透出去（取消/关窗 -> cancelled 标记，
         // 渲染端据此抑制红色报错横幅；其余错误给具体文案）。
         const cancelled = aTrackError?.code === DINGTALK_AUTH_CANCELLED;
+        coworkLog(
+          'WARN',
+          'dingtalk-connect',
+          `两轨都没连上 → 返回成功=false cancelled=${cancelled} · A轨=${aTrackError?.message ?? '(无错误)'} · B轨=${dwsAuth.message}`,
+        );
         return {
           success: false,
           cancelled,
@@ -446,6 +480,13 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
       const mcpRuntime = getMcpRuntime();
       const servers = mcpRuntime.getStore().listServers();
       syncMcpConfig(syncOpenClawConfig, 'dingtalk-mcp-connected');
+      // 成功返回也记账：客户端报「卡片显示已连接但对话里说未连接」时，要能对上
+      // 本次连接到底通了哪条轨、dws 授权是否真的完成。
+      coworkLog(
+        'INFO',
+        'dingtalk-connect',
+        `连接返回 成功=true · A轨=${aTrackAuthed} · B轨=${dwsAuth.authenticated}（performed=${dwsAuth.performed}）· dws=${dws.present ? 'present' : 'absent'}`,
+      );
       return {
         success: true,
         servers,

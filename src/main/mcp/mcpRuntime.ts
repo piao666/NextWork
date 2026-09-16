@@ -7,6 +7,7 @@ import { McpIpcChannel } from '../../shared/mcp/constants';
 import { isComputerUseKitInstalled } from '../computerUse/computerUseKit';
 import { resolveComputerUseMcpServer } from '../computerUse/computerUseMcpServer';
 import { installComputerUseRuntime } from '../computerUse/computerUseRuntime';
+import { coworkLog } from '../libs/coworkLogger';
 import { getElectronNodeRuntimePath } from '../libs/coworkUtil';
 import {
   type AskUserRequest,
@@ -461,7 +462,8 @@ export class McpRuntime {
       // 发送链路就从根上没有依据，想发必须先回 MCP 市场扫码连接（见
       // [[dingtalk-mcp-layer-split]]）。
       const dingtalkTokenCallbackUrl = this.getDingtalkTokenCallbackUrl();
-      const dingtalkLinked = getDingtalkAuthStatus().authenticated;
+      const dingtalkAuthStatus = getDingtalkAuthStatus();
+      const dingtalkLinked = dingtalkAuthStatus.authenticated;
       const dingtalkServer = dingtalkTokenCallbackUrl && dingtalkLinked
         ? resolveDingtalkMcpGatewayServer({
           electronNodePath: electronPath,
@@ -469,6 +471,15 @@ export class McpRuntime {
           bridgeSecret: this.bridgeSecret,
         })
         : null;
+      // 引擎侧注入判定落盘：客户端报「卡片显示已连接、对话里却说未连接」时，
+      // 卡片口径与本处不同（卡片看 A||B 两轨，此处只看 A 轨 + 回调 URL），
+      // 日志里必须能对上这次同步到底注没注入 dingtalk-mcp-gateway ——
+      // 没这行就只能靠「工具列表里没钉钉工具」反推。
+      coworkLog(
+        'INFO',
+        'dingtalk-inject',
+        `引擎注入判定：callbackUrl=${dingtalkTokenCallbackUrl ? '有' : '无'} 本地令牌valid=${dingtalkAuthStatus.authenticated} → 注入dingtalk-mcp-gateway=${dingtalkServer ? '是' : '否'}`,
+      );
       if (dingtalkServer) {
         resolved.push(dingtalkServer);
         builtInCount++;
