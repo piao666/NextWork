@@ -3,6 +3,7 @@ import { existsSync } from 'fs';
 import https from 'https';
 
 import { McpIpcChannel } from '../../../shared/mcp/constants';
+import { DingtalkDiagnosticsIpcChannel } from '../../../shared/diagnostics/constants';
 import { normalizeMcpServerUrlInput } from '../../../shared/mcp/url';
 import { OpenClawConfigImpact } from '../../libs/openclawConfigImpact';
 import type { McpRuntime } from '../../mcp/mcpRuntime';
@@ -10,6 +11,7 @@ import type { McpServerFormData } from '../../mcp/mcpStore';
 import { startQichachaMcpApiKeyLogin } from '../../mcp/qichachaMcpAuth';
 import { hasDingtalkToken, loadDingtalkToken } from '../../mcp/dingtalkTokenStore';
 import { ensureDingtalkDws, ensureDingtalkDwsAuth, getDingtalkDwsAuth, getDwsBinaryPath, getPathDwsVersion, runDingtalkCliLogin } from '../../libs/dingtalkDwsInstall';
+import { collectDingtalkDiagnostics } from '../../libs/dingtalkDiagnostics';
 import { coworkLog } from '../../libs/coworkLogger';
 import {
   DINGTALK_AUTH_CANCELLED,
@@ -500,6 +502,23 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
         success: false,
         code: 'error',
         message: error instanceof Error ? error.message : 'Failed to start DingTalk CLI login',
+      };
+    }
+  });
+
+  ipcMain.handle(DingtalkDiagnosticsIpcChannel.Run, async () => {
+    try {
+      return await collectDingtalkDiagnostics();
+    } catch (error) {
+      coworkLog(
+        'ERROR',
+        'dingtalk-dws',
+        `诊断采集失败：${error instanceof Error ? error.stack || error.message : String(error)}`,
+      );
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : 'Failed to collect DingTalk diagnostics',
+        collectedAt: Date.now(),
       };
     }
   });

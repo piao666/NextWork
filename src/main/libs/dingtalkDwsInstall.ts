@@ -31,6 +31,8 @@ const DWS_KEYCHAIN_MIN_VERSION = '1.0.53';
 const NPM_REGISTRY = 'https://registry.npmmirror.com';
 const INSTALL_TIMEOUT_MS = 5 * 60 * 1000;
 
+export { DWS_PACKAGE_VERSION, DWS_KEYCHAIN_MIN_VERSION, NPM_REGISTRY };
+
 export interface DingtalkDwsCheckResult {
   /** dws 是否可用（已装好或已在 PATH 上） */
   present: boolean;

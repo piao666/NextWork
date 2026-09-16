@@ -1,5 +1,6 @@
 import { McpCategory, McpMarketplaceCategoryInfo, McpMarketplaceServer,McpRegistryEntry, McpServerConfig, McpServerFormData } from '../types/mcp';
 import type { McpDingtalkDwsInfo } from '../types/electron';
+import type { DingtalkDiagnosticsResult } from '../../shared/diagnostics/constants';
 import { LogReporterAction, reportYdAnalyzer } from './logReporter';
 
 /**
@@ -265,6 +266,10 @@ class McpService {
       console.error('Failed to query DingTalk auth status:', error);
       return { success: false, authenticated: false, error: message };
     }
+  }
+
+  async dingtalkDiagnostics(): Promise<DingtalkDiagnosticsResult> {
+    return window.electron.dingtalkDiagnostics();
   }
 
   onChanged(callback: () => void): () => void {
