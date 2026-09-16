@@ -3189,6 +3189,48 @@ const waitForOpenClawConfigApply = async (context: string): Promise<OpenClawEngi
 
 const DEFERRED_SYNC_REASON_PREFIX = 'deferred:';
 
+// Session patch（切 auto/切模型）遇到 pending config apply / deferred 重启时
+// 的有界等待。重启通常数秒完成（deferred 重启只挑空闲时机），一拒了之会把
+// 一次普通的开关切换变成用户可见报错（toast "切换失败"），等完再 patch 才
+// 符合"开关拨了就该生效"的语义。15s 与消息发送路径的 BOUNDED_CONFIG_APPLY_WAIT_MS 同量级。
+const SESSION_PATCH_CONFIG_APPLY_WAIT_MS = 15_000;
+
+/**
+ * Session patch 专用：pending config apply / deferred 重启期间等待而不是
+ * 立刻拒绝。apply promise 与 deferredRestartReason（重启执行时才清空）都
+ * 轮询等待，超时后仍挂着才返回错误（与旧行为一致）。
+ */
+const waitOrRejectForSessionPatch = async (): Promise<OpenClawEngineStatus | null> => {
+  const deadline = Date.now() + SESSION_PATCH_CONFIG_APPLY_WAIT_MS;
+  while (Date.now() < deadline) {
+    const pendingApply = openClawConfigApplyState;
+    if (pendingApply) {
+      await Promise.race([
+        pendingApply.promise.then(() => true),
+        new Promise<boolean>((resolve) => {
+          setTimeout(() => resolve(false), deadline - Date.now());
+        }),
+      ]);
+    }
+    if (pendingApply) {
+      // apply 还挂着（超时）：按旧语义报错。
+      if (openClawConfigApplyState) {
+        return buildConfigApplyPendingStatus(
+          'OpenClaw is applying MCP configuration. Please try again shortly.',
+        );
+      }
+    }
+    if (!deferredRestartReason && !openClawConfigApplyState) {
+      return null;
+    }
+    // deferred 重启挂着（等空闲轮询触发执行）：短间隔再查，避免空转。
+    await new Promise((resolve) => {
+      setTimeout(resolve, 500);
+    });
+  }
+  return waitForOpenClawConfigApply('OpenClaw session patch (post-wait)');
+};
+
 /**
  * Re-attempt the RPC config delivery that a fallback restart was scheduled to
  * work around, using only an already-connected client.
@@ -12859,7 +12901,10 @@ if (sessionAgentId !== 'main') {
           }
         }
       }
-      const pendingConfigApply = await waitForOpenClawConfigApply('OpenClaw session patch');
+      // 开关拨回 auto/切模型撞上引擎配置重启（deferred 重启只挑空闲时机，用户
+      // 点开关恰恰是"空闲"）：有界等待重启完成再 patch，而不是立刻报
+      // "applying MCP configuration" 让用户重试。
+      const pendingConfigApply = await waitOrRejectForSessionPatch();
       if (pendingConfigApply) {
         throw new Error(pendingConfigApply.message || 'OpenClaw is applying model configuration. Please try again shortly.');
       }
