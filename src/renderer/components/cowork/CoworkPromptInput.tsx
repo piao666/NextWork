@@ -3865,7 +3865,7 @@ const effectiveModelIsAvailable = useMemo(() => (
         triggerMaxWidth={largeModelTriggerMaxWidth}
         disabled={isPatchingModel || isPersistingAgentModel || modelSelectionRefreshPending}
         defaultLabel="auto"
-        value={autoModelActive
+        value={autoModeActive
           ? null
           : agentModelIsInvalid && currentSession?.modelOverride
             ? { id: '__invalid__', name: currentSession.modelOverride.split('/').pop() || currentSession.modelOverride } as Model
