@@ -404,7 +404,10 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   };
 
   const isServerGroupVisible = visibleGroup === ModelSelectorGroup.Server && serverModels.length > 0;
-  const shouldRenderDropdownInPortal = portal || isServerGroupVisible;
+  // 始终 portal 到 document.body：auto 开关引入后（且非 server 组时也向上弹），
+  // 就地渲染的下拉会被 App 主内容卡的 overflow-hidden 裁剪（顶部开关行被
+  // 物理裁掉，点击落空），portal 同时脱离裁剪与层级竞争。
+  const shouldRenderDropdownInPortal = true;
 
   // 点击外部区域关闭下拉框
   React.useEffect(() => {
