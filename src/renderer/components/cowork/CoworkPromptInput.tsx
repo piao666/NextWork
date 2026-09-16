@@ -101,7 +101,7 @@ import {
 } from '../../store/slices/coworkSlice';
 import { setActiveKitIds, toggleActiveKit } from '../../store/slices/kitSlice';
 import type { Model } from '../../store/slices/modelSlice';
-import { isSameModelIdentity } from '../../store/slices/modelSlice';
+import { isSameModelIdentity, setDefaultSelectedModel, setSelectedModel } from '../../store/slices/modelSlice';
 import { setActiveSkillIds, setSkills, toggleActiveSkill } from '../../store/slices/skillSlice';
 import { CoworkCollaborationMode, CoworkImageAttachment } from '../../types/cowork';
 import type { MediaAttachmentRef } from '../../types/mediaGeneration';
@@ -3809,12 +3809,44 @@ const effectiveModelIsAvailable = useMemo(() => (
     return () => window.removeEventListener(ConfigServiceEvent.Updated, syncFromConfig);
   }, []);
 
-  // 手选 → auto：UI 全局复位（跨上下文的手选保持态一并退出），会话若真有
-  // override 则清掉恢复 agent 默认/复杂度路由。引擎 sessions.patch 的 model
-  // 字段 null = 官方清空语义（schema 与 label/color 同模式），空字符串会被
-  // NonEmptyString 拒收，勿传 ''。
+  // 手选 → auto：UI 全局复位（跨上下文的手选保持态一并退出），模型实际切回
+  // auto 基线：① 会话真有 override → patchSession model:null 清掉；② agent
+  // 默认被首页手选改写过 → 恢复成服务端默认文本模型（isDefault，即引擎侧
+  // resolveDirectModel 的 primary，auto 每轮"简单用默认/复杂升旗舰"的基线）。
+  // 引擎 sessions.patch 的 model 字段 null = 官方清空语义（schema 与 label/
+  // color 同模式），空字符串会被 NonEmptyString 拒收，勿传 ''。
   const restoreAutoModelMode = async (): Promise<void> => {
     setManualModelMode(false);
+    // ② agent 默认模型恢复到服务端默认（仅当被手选改写过）。
+    if (currentAgent && agentDefaultModelRef) {
+      const autoBaseline = availableModels.find(model => (
+        model.isServerModel === true
+        && model.isDefault === true
+        && model.accessible !== false
+      ));
+      if (autoBaseline && !isSameModelRef(agentDefaultModelRef, toOpenClawModelRef(autoBaseline))) {
+        logPromptModelSelection(
+          'debug',
+          `restoring agent ${currentAgent.id} default model to auto baseline ${toOpenClawModelRef(autoBaseline)}; was=${agentDefaultModelRef}`,
+        );
+        try {
+          const updated = await agentService.updateAgent(currentAgent.id, {
+            model: toOpenClawModelRef(autoBaseline),
+          });
+          if (updated) {
+            dispatch(setSelectedModel({ agentId: currentAgent.id, model: autoBaseline }));
+            if (currentAgentId === 'main' || currentAgent.isDefault === true) {
+              dispatch(setDefaultSelectedModel(autoBaseline));
+            }
+          } else {
+            logPromptModelSelection('warn', `restoring agent ${currentAgent.id} auto baseline returned no agent`);
+          }
+        } catch (error) {
+          logPromptModelSelection('warn', `restoring agent ${currentAgent.id} auto baseline failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+    }
+    // ① 会话 override 清空。
     if (!sessionId) return;
     const previousModelOverride = currentSession?.id === sessionId
       ? currentSession.modelOverride
