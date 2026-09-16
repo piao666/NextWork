@@ -765,47 +765,62 @@ function detachStaleProductVolumes() {
   }
 }
 
-function warnIfDiskSpaceLowForDmg() {
+function ensureDiskSpaceForDmg() {
   if (typeof statfsSync !== 'function') return;
+  let freeGB = null;
   try {
     const projectRoot = path.join(__dirname, '..');
     const releaseDir = path.join(projectRoot, 'release');
     const st = statfsSync(existsSync(releaseDir) ? releaseDir : projectRoot);
-    const freeGB = (Number(st.bavail) * Number(st.bsize)) / 1024 ** 3;
-    if (freeGB < 8) {
-      console.warn(
-        `[electron-builder-hooks] ⚠️ 输出盘剩余空间仅 ${freeGB.toFixed(1)}GB`
-        + ' — dmg 构建需要约 2× app 体积的临时空间，不足时 hdiutil 会以 exit 1 零输出静默失败',
-      );
-    } else {
-      console.log(`[electron-builder-hooks] 输出盘剩余 ${freeGB.toFixed(0)}GB，满足 dmg 构建临时空间`);
-    }
+    freeGB = (Number(st.bavail) * Number(st.bsize)) / 1024 ** 3;
   } catch {
-    // statfs 不可用或路径不存在，跳过
+    return; // statfs 不可用或路径不存在，跳过
+  }
+  // 峰值需求 ≈ app 体积的 UDRW 临时镜像 + 最终 dmg（app ~1.2GB 时 ≈ 2GB）。
+  // 低于 2GB 时 hdiutil create 必挂且报错被 -quiet 吞掉（2026-09-16 实锤：
+  // 剩 0.6GB 时静默 exit 1 连挂 6 次）——直接中断，别浪费十几分钟跑到最后一步。
+  if (freeGB < 2) {
+    throw new Error(
+      `[electron-builder-hooks] 输出盘剩余空间仅 ${freeGB.toFixed(1)}GB —`
+      + ' dmg 构建需要约 2× app 体积的临时空间（UDRW 临时镜像 + 最终 dmg ≈ 2GB），'
+      + '不足时 hdiutil 会以 exit 1 零输出静默失败。'
+      + '请先清理磁盘（release/ 下的历史 dmg/blockmap 通常就有 2GB+）再重新打包。',
+    );
+  }
+  if (freeGB < 6) {
+    console.warn(
+      `[electron-builder-hooks] ⚠️ 输出盘剩余空间仅 ${freeGB.toFixed(1)}GB，接近 dmg 构建临时空间下限（≈2GB），建议清理`,
+    );
+  } else {
+    console.log(`[electron-builder-hooks] 输出盘剩余 ${freeGB.toFixed(0)}GB，满足 dmg 构建临时空间`);
   }
 }
 
 function runHdiutilSmokeTest() {
   const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'eb-dmg-preflight-'));
   try {
+    // 与 dmg-builder createStageDmg 同参数：-srcfolder + -fs APFS + -format UDRW。
+    // 不能用 -size 裸建空盘——新 macOS 的 hdiutil 要求 -format 必须搭配
+    // -srcfolder/-srcdevice，否则 create 直接拒绝（首轮预检在这上面误报过一次）。
+    const srcDir = path.join(tmpDir, 'src');
+    mkdirSync(srcDir, { recursive: true });
+    writeFileSync(path.join(srcDir, 'preflight.txt'), 'dmg-preflight');
     const dmgPath = path.join(tmpDir, 'preflight.dmg');
     const volName = 'eb-preflight';
     const run = (args) => {
       const r = spawnSync('hdiutil', args, { encoding: 'utf-8', timeout: 30_000 });
       return { ok: r.status === 0, output: `${r.stdout || ''}${r.stderr || ''}`.trim() };
     };
-    // 与 dmg-builder createStageDmg 同参数。arm 宿主上 dmg-builder 自动走 APFS
-    // （正是实际失败的那条路径），这里显式用 APFS 保持一致。
     const create = run([
-      'create', '-fs', 'APFS', '-anyowners', '-nospotlight',
-      '-volname', volName, '-size', '1m', '-format', 'UDRW', dmgPath,
+      'create', '-srcfolder', srcDir, '-volname', volName,
+      '-anyowners', '-nospotlight', '-fs', 'APFS', '-format', 'UDRW', dmgPath,
     ]);
     if (!create.ok) {
       throw new Error(
         '[electron-builder-hooks] hdiutil 冒烟测试失败 — hdiutil 在这台机器上造不出 dmg，'
         + '正式构建的 dmg 步骤必然失败（electron-builder 会吞掉原始报错，这里是唯一能看到真实原因的地方）：\n'
-        + `  hdiutil create 输出：${create.output || '(空 — 无输出的 exit 1 通常是 diskimages 后台服务卡死，重启机器后重试)'}\n`
-        + '  注意：.app 签名公证与 zip 保底产物不受此影响。',
+        + `  hdiutil create 输出：${create.output || '(空 — 无输出的 exit 1 通常是 diskimages 后台服务卡死或磁盘满，重启/清空间后重试)'}\n`
+        + '  注意：.app 签名公证不受此影响。',
       );
     }
     const attach = run(['attach', '-noverify', '-noautoopen', dmgPath]);
@@ -825,7 +840,7 @@ function runHdiutilSmokeTest() {
 
 function preflightDmgBuild() {
   detachStaleProductVolumes();
-  warnIfDiskSpaceLowForDmg();
+  ensureDiskSpaceForDmg();
   runHdiutilSmokeTest();
 }
 
