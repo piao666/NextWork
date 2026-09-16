@@ -1,7 +1,11 @@
 'use strict';
 
 const path = require('path');
-const { existsSync, readdirSync, statSync, mkdirSync, readFileSync, rmSync, lstatSync, renameSync, symlinkSync, writeFileSync } = require('fs');
+const os = require('os');
+const {
+  existsSync, readdirSync, statSync, mkdirSync, readFileSync, rmSync, lstatSync, renameSync, symlinkSync,
+  mkdtempSync, statfsSync, writeFileSync,
+} = require('fs');
 const { spawnSync } = require('child_process');
 const asar = require('@electron/asar');
 const { OPENCLAW_BUNDLE_ASSET_TARGETS } = require('./openclaw-bundle-assets.cjs');
@@ -722,7 +726,114 @@ function writeWindowsPayloadSizeFragment(context) {
   );
 }
 
+// ── macOS dmg 构建预检 ─────────────────────────────────────────────────────
+//
+// 背景：arm Mac 打 x64 包时 `hdiutil create` 会以 exit 1、零输出连挂 6 次，
+// electron-builder 只报 ERR_ELECTRON_BUILDER_CANNOT_EXECUTE 并吞掉 hdiutil 的
+// 原始 stderr，事后无从定位（2026-09-14/16 两次实锤；09-15 同机成功 = 环境性、
+// 间歇性）。在 beforePack 最前做三件事，能清的提前清、能暴露的提前暴露：
+//   1. 卸掉上次失败构建残留在 /Volumes 上的产品卷（残留卷让 attach 挂出
+//      "NextWork 1" 之类的副本，是 hdiutil 反复失败的头号原因）；
+//   2. 检查输出盘剩余空间（dmg 需要约 2× app 体积的临时空间，不足同样静默失败）；
+//   3. 用与 dmg-builder 相同的参数做一次 1MB 冒烟 dmg（create/attach/detach），
+//      失败时把 hdiutil 的原始输出打到构建日志——快速失败并留下唯一真实证据，
+//      而不是等几分钟跑到最后一步再吞掉报错。
+// 冒烟失败直接 throw：此时 .app 尚未打包，早失败省时间；zip 保底产物同样依赖
+// hdiutil 之外的路（zip 不走 hdiutil），不受影响。
+
+function detachStaleProductVolumes() {
+  let volumes;
+  try {
+    volumes = readdirSync('/Volumes');
+  } catch {
+    return;
+  }
+  const stale = volumes.filter(name => /^(NextWork|NextClaw|LobsterAI)/.test(name));
+  for (const name of stale) {
+    const volPath = path.join('/Volumes', name);
+    console.log(`[electron-builder-hooks] Detaching stale dmg volume: ${volPath}`);
+    let result = spawnSync('hdiutil', ['detach', volPath], { encoding: 'utf-8' });
+    if (result.status !== 0) {
+      result = spawnSync('hdiutil', ['detach', '-force', volPath], { encoding: 'utf-8' });
+    }
+    if (result.status !== 0) {
+      console.warn(
+        `[electron-builder-hooks] ⚠️ 无法卸载 ${volPath}（${String(result.stderr || '').trim() || '无输出'}）`
+        + ' — 残留卷可能导致本次 dmg 构建继续失败，建议手动处理后重试',
+      );
+    }
+  }
+}
+
+function warnIfDiskSpaceLowForDmg() {
+  if (typeof statfsSync !== 'function') return;
+  try {
+    const projectRoot = path.join(__dirname, '..');
+    const releaseDir = path.join(projectRoot, 'release');
+    const st = statfsSync(existsSync(releaseDir) ? releaseDir : projectRoot);
+    const freeGB = (Number(st.bavail) * Number(st.bsize)) / 1024 ** 3;
+    if (freeGB < 8) {
+      console.warn(
+        `[electron-builder-hooks] ⚠️ 输出盘剩余空间仅 ${freeGB.toFixed(1)}GB`
+        + ' — dmg 构建需要约 2× app 体积的临时空间，不足时 hdiutil 会以 exit 1 零输出静默失败',
+      );
+    } else {
+      console.log(`[electron-builder-hooks] 输出盘剩余 ${freeGB.toFixed(0)}GB，满足 dmg 构建临时空间`);
+    }
+  } catch {
+    // statfs 不可用或路径不存在，跳过
+  }
+}
+
+function runHdiutilSmokeTest() {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'eb-dmg-preflight-'));
+  try {
+    const dmgPath = path.join(tmpDir, 'preflight.dmg');
+    const volName = 'eb-preflight';
+    const run = (args) => {
+      const r = spawnSync('hdiutil', args, { encoding: 'utf-8', timeout: 30_000 });
+      return { ok: r.status === 0, output: `${r.stdout || ''}${r.stderr || ''}`.trim() };
+    };
+    // 与 dmg-builder createStageDmg 同参数。arm 宿主上 dmg-builder 自动走 APFS
+    // （正是实际失败的那条路径），这里显式用 APFS 保持一致。
+    const create = run([
+      'create', '-fs', 'APFS', '-anyowners', '-nospotlight',
+      '-volname', volName, '-size', '1m', '-format', 'UDRW', dmgPath,
+    ]);
+    if (!create.ok) {
+      throw new Error(
+        '[electron-builder-hooks] hdiutil 冒烟测试失败 — hdiutil 在这台机器上造不出 dmg，'
+        + '正式构建的 dmg 步骤必然失败（electron-builder 会吞掉原始报错，这里是唯一能看到真实原因的地方）：\n'
+        + `  hdiutil create 输出：${create.output || '(空 — 无输出的 exit 1 通常是 diskimages 后台服务卡死，重启机器后重试)'}\n`
+        + '  注意：.app 签名公证与 zip 保底产物不受此影响。',
+      );
+    }
+    const attach = run(['attach', '-noverify', '-noautoopen', dmgPath]);
+    if (attach.ok) {
+      const deviceMatch = /^(\/dev\/\w+)/m.exec(attach.output);
+      if (deviceMatch) {
+        run(['detach', '-force', deviceMatch[1]]);
+      }
+    }
+    console.log('[electron-builder-hooks] ✓ hdiutil 冒烟测试通过（create/attach/detach）');
+  } finally {
+    try {
+      rmSync(tmpDir, { recursive: true, force: true });
+    } catch { /* 临时目录清理失败不影响构建 */ }
+  }
+}
+
+function preflightDmgBuild() {
+  detachStaleProductVolumes();
+  warnIfDiskSpaceLowForDmg();
+  runHdiutilSmokeTest();
+}
+
 async function beforePack(context) {
+  // dmg 预检放最前：hdiutil 冒烟不过时 .app 还没开始打，几分钟的构建时间直接省下。
+  if (isMacTarget(context)) {
+    preflightDmgBuild();
+  }
   ensureBundledOpenClawRuntime(context);
   // Install skill dependencies first (for all platforms)
   installSkillDependencies();

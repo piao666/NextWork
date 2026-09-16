@@ -1,0 +1,17 @@
+diff --git a/node_modules/dmg-builder/out/dmg.js b/node_modules/dmg-builder/out/dmg.js
+index 533e95b..a071046 100644
+--- a/node_modules/dmg-builder/out/dmg.js
++++ b/node_modules/dmg-builder/out/dmg.js
+@@ -184,7 +184,11 @@ async function createStageDmg(tempDmg, appPath, volumeName) {
+     imageArgs.push(tempDmg);
+     // The reason for retrying up to ten times is that hdiutil create in some cases fail to unmount due to "resource busy".
+     // https://github.com/electron-userland/electron-builder/issues/5431
+-    await (0, builder_util_1.retry)(() => (0, builder_util_1.spawn)("hdiutil", imageArgs), 5, 1000);
++    // Upstream comment says "ten times" but code only retries 5 × 1s (~15s total),
++    // which is not enough to outlast Spotlight indexing a just-copied multi-GB app
++    // on recent macOS; arm hosts building x64 hit this repeatedly (silent exit 1,
++    // no output because of -quiet above). 10 × 2s ≈ 75s window.
++    await (0, builder_util_1.retry)(() => (0, builder_util_1.spawn)("hdiutil", imageArgs), 10, 2000);
+     return tempDmg;
+ }
+ function addLogLevel(args) {
