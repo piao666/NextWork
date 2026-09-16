@@ -1224,7 +1224,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     <div
       ref={dropdownRef}
       style={shouldRenderDropdownInPortal ? portalStyle : undefined}
-      className={`${shouldRenderDropdownInPortal ? '' : `absolute ${dropdownPositionClass} ${dropdownAlignmentClass}`} ${isServerGroupVisible ? 'w-[480px]' : 'w-[300px]'} flex flex-col bg-surface rounded-xl popover-enter shadow-popover z-50 border-border border overflow-hidden`}
+      className={`${shouldRenderDropdownInPortal ? '' : `absolute ${dropdownPositionClass} ${dropdownAlignmentClass}`} ${isServerGroupVisible ? 'w-[480px]' : 'w-[300px]'} flex flex-col bg-surface rounded-xl popover-enter shadow-popover z-[9999] border-border border overflow-hidden`}
     >
       {renderAutoSwitchRow()}
       {isServerGroupVisible ? (
