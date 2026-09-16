@@ -1196,7 +1196,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
       aria-checked={autoSwitch.on}
       aria-label="Auto Model"
       onClick={autoSwitch.onToggle}
-      className="flex w-full shrink-0 items-center justify-between gap-3 border-b border-border/60 px-3 py-2.5 text-left text-[13px] font-medium leading-5 text-secondary transition-colors hover:bg-surface-raised hover:text-foreground"
+      className="flex w-full shrink-0 items-center justify-between gap-3 border-b border-border/60 pl-3 pr-5 py-2.5 text-left text-[13px] font-medium leading-5 text-secondary transition-colors hover:bg-surface-raised hover:text-foreground"
     >
       <span className="flex min-w-0 items-center gap-2">
         <SparklesIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
