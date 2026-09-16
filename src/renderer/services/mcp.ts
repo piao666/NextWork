@@ -279,6 +279,27 @@ class McpService {
     return window.electron.mcp.dingtalkDiagnostics();
   }
 
+  /**
+   * 重置钉钉授权（连接器卡片右上角「重置」）。
+   * 只清钉钉自己的两条链路凭证（A 轨应用内令牌 + B 轨 dws 令牌），
+   * 其他连接器/登录态不受影响。返回清理后的校验回读结果。
+   */
+  async resetDingtalkAuth(): Promise<{
+    success: boolean;
+    aTrackAuthenticated?: boolean;
+    dwsAuthenticated?: boolean;
+    dws?: { loggedOut: boolean; removedLegacyToken: boolean; message: string };
+    error?: string;
+  }> {
+    try {
+      return await window.electron.mcp.resetDingtalkAuth();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to reset DingTalk authorization';
+      console.error('Failed to reset DingTalk authorization:', error);
+      return { success: false, error: message };
+    }
+  }
+
   onChanged(callback: () => void): () => void {
     return window.electron.mcp.onChanged(callback);
   }

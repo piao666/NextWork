@@ -198,6 +198,7 @@ contextBridge.exposeInMainWorld('electron', {
     connectDingtalkCli: () => ipcRenderer.invoke(McpIpcChannel.DingtalkConnectCli),
     dingtalkAuthStatus: () => ipcRenderer.invoke(McpIpcChannel.DingtalkAuthStatus),
     dingtalkDiagnostics: () => ipcRenderer.invoke(DingtalkDiagnosticsIpcChannel.Run),
+    resetDingtalkAuth: () => ipcRenderer.invoke(McpIpcChannel.ResetDingtalkAuth),
     onChanged: (callback: () => void) => {
       const handler = () => callback();
       ipcRenderer.on(McpIpcChannel.Changed, handler);

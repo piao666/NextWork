@@ -1,5 +1,5 @@
 import { XCircleIcon as XCircleIconSolid } from '@heroicons/react/20/solid';
-import { CheckCircleIcon } from '@heroicons/react/24/outline';
+import { CheckCircleIcon, XMarkIcon } from '@heroicons/react/24/outline';
 import React, { useCallback,useEffect, useMemo, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 
@@ -128,6 +128,9 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
   const [editingServer, setEditingServer] = useState<McpServerConfig | null>(null);
   const [installingRegistry, setInstallingRegistry] = useState<McpRegistryEntry | null>(null);
   const [connectingRegistryId, setConnectingRegistryId] = useState<string | null>(null);
+  // 钉钉卡片右上角的「重置」：悬停已链接卡片时出现，点了直接清本机 A/B 两轨
+  // 授权数据（产品要求一键直达，不做二次确认弹窗）。
+  const [isResettingDingtalk, setIsResettingDingtalk] = useState(false);
   // DingTalk's mcp-gateway server is injected at resolve time (gated on the
   // scan token) and is NOT persisted to the store with a registryId, so the
   // card's linked state can't come from `installedRegistryIds` like qichacha.
@@ -519,6 +522,24 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
       });
     }
     setPendingDelete(null);
+  };
+
+  const handleResetDingtalkAuth = async () => {
+    if (isResettingDingtalk) return;
+    setIsResettingDingtalk(true);
+    setActionError('');
+    const result = await mcpService.resetDingtalkAuth();
+    setIsResettingDingtalk(false);
+    if (!result.success) {
+      // 失败不上面：IPC 层会吐 "Error invoking remote method …"、
+      // "No handler registered" 这类工程细节，用户看不懂也不该看——只留控制台
+      // 与主进程 cowork.log（那边有 dingtalk-connect 的清理明细可查）。
+      console.error('[DingTalk] reset auth failed:', result.error);
+      return;
+    }
+    // 回读校验：后端清完会带回 A/B 两轨的真实状态，这里刷新卡片，
+    // 让「已链接」当场翻回「连接」（失败/残留的情况后端也已如实回读）。
+    refreshDingtalkAuth();
   };
 
   const handleConfirmDelete = async () => {
@@ -1216,9 +1237,10 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
                         {entry.name}
                       </span>
                     </div>
-                    <div className="flex items-center gap-1.5 flex-shrink-0">
+                    <div className="group/dingtalk-reset relative flex items-center gap-1.5 flex-shrink-0">
                       {isEntryLinked(entry) ? (
                         isOAuthRegistryEntry(entry) ? (
+                          <>
                           <button
                             type="button"
                             onClick={() => onOpenAgentConversation?.()}
@@ -1232,6 +1254,22 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
                               {i18nService.t('mcpGoToChat')}
                             </span>
                           </button>
+                          {/* 重置入口：仅钉钉 + 仅「已链接」时存在，悬停卡片才显形。
+                              12×12 压在卡片按钮右上角上（-6px 偏移 = 内外各露一半）。
+                              上线救援用——授权卡死时一键清本机 A/B 两轨，重新扫码即可。 */}
+                          {isDingtalkRegistryEntry(entry) && (
+                            <button
+                              type="button"
+                              onClick={() => handleResetDingtalkAuth()}
+                              disabled={isResettingDingtalk}
+                              title={i18nService.t('mcpDingtalkReset')}
+                              aria-label={i18nService.t('mcpDingtalkReset')}
+                              className="absolute -right-1.5 -top-1.5 z-10 inline-flex h-3 w-3 items-center justify-center rounded-full border border-border bg-surface text-secondary opacity-0 shadow-subtle transition-opacity group-hover/dingtalk-reset:opacity-100"
+                            >
+                              <XMarkIcon className="h-2 w-2" />
+                            </button>
+                          )}
+                          </>
                         ) : (
                           <span className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-medium rounded-lg text-green-600 dark:text-green-400 bg-green-500/10">
                             <CheckCircleIcon className="h-3.5 w-3.5" />

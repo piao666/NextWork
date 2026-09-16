@@ -12,6 +12,7 @@ export const McpIpcChannel = {
   ConnectDingtalk: 'mcp:dingtalkConnect',
   DingtalkAuthStatus: 'mcp:dingtalkAuthStatus',
   DingtalkConnectCli: 'mcp:dingtalkConnectCli',
+  ResetDingtalkAuth: 'mcp:dingtalkResetAuth',
   Changed: 'mcp:changed',
 } as const;
 export type McpIpcChannel = typeof McpIpcChannel[keyof typeof McpIpcChannel];

@@ -1,7 +1,8 @@
 import { spawn, spawnSync } from 'child_process';
 import { randomUUID } from 'crypto';
 import { app, BrowserWindow } from 'electron';
-import { existsSync } from 'fs';
+import { existsSync, rmSync } from 'fs';
+import { homedir } from 'os';
 import { join } from 'path';
 
 import { coworkLog } from './coworkLogger';
@@ -316,6 +317,83 @@ export function getDingtalkDwsAuth(): DingtalkDwsAuthInfo {
 /** 清掉认证缓存，让下一次 getDingtalkDwsAuth 重新探测（CLI 登录轮询用）。 */
 export function clearDingtalkDwsAuthCache(): void {
   dwsAuthCache = null;
+}
+
+export interface DingtalkDwsResetResult {
+  /** `dws auth logout` 是否成功（dws 没有该子命令 / 未安装时为 false） */
+  loggedOut: boolean;
+  /** 是否清掉了旧版 dws 遗留的 ~/.dws/.data 令牌 */
+  removedLegacyToken: boolean;
+  message: string;
+}
+
+/**
+ * 重置 B 轨 dws 授权（连接器卡片右上角「重置」的救援入口）。
+ *
+ * dws 的令牌存在它自己的存储里：新版（>=1.0.53）走 macOS keychain / Windows DPAPI，
+ * 旧版走 `~/.dws/.data` 文件。这里优先让 CLI 自己登出（它最清楚该清哪条 keychain），
+ * 再兜底删 `~/.dws` 覆盖混装过旧版的机器。
+ * 不碰 dws 的安装目录（dws-tools）——重置的是授权，不是把 CLI 卸了重装。
+ */
+export function resetDingtalkDwsAuth(): DingtalkDwsResetResult {
+  const command = resolveDwsCommand();
+  let loggedOut = false;
+  if (command) {
+    try {
+      const result = spawnSync(command, ['auth', 'logout'], {
+        encoding: 'utf-8',
+        timeout: 15_000,
+        windowsHide: true,
+        shell: process.platform === 'win32',
+        env: buildDwsRuntimeEnv(),
+      });
+      loggedOut = result.status === 0;
+      // 成败都记账：dws 若不支持 auth logout（旧版 / 子命令改名），这行是唯一能
+      // 看出「B 轨其实没清掉」的地方——否则界面显示重置成功、实际还连着。
+      coworkLog(
+        loggedOut ? 'INFO' : 'WARN',
+        'dingtalk-dws',
+        loggedOut
+          ? '重置 B 轨：dws auth logout 成功'
+          : `重置 B 轨：dws auth logout 未成功（exit=${result.status ?? '?'}）· stdout=${(result.stdout || '').trim().slice(0, 200) || '(空)'} · stderr=${String(result.stderr || '').trim().slice(0, 200) || '(空)'}`,
+      );
+    } catch (error) {
+      coworkLog(
+        'WARN',
+        'dingtalk-dws',
+        `重置 B 轨：dws auth logout 调用异常：${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  } else {
+    coworkLog('WARN', 'dingtalk-dws', '重置 B 轨：未定位到 dws，仅做 ~/.dws 兜底清理');
+  }
+
+  // 兜底：旧版 dws（<1.0.53）的 ~/.dws/.data 文件式令牌。**只删这一个令牌路径，
+  // 不删整个 ~/.dws 目录**——同目录下还可能放 dws 自己的配置，删宽了会连带毁掉。
+  const dwsLegacyToken = join(homedir(), '.dws', '.data');
+  let removedLegacyToken = false;
+  if (existsSync(dwsLegacyToken)) {
+    try {
+      rmSync(dwsLegacyToken, { recursive: true, force: true });
+      removedLegacyToken = true;
+    } catch (error) {
+      coworkLog(
+        'WARN',
+        'dingtalk-dws',
+        `重置 B 轨：删除 ~/.dws/.data 失败：${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  clearDingtalkDwsAuthCache();
+  return {
+    loggedOut,
+    removedLegacyToken,
+    message: [
+      loggedOut ? 'dws 已登出' : 'dws 登出未生效',
+      removedLegacyToken ? '已清理旧版 .data 令牌' : '无旧版令牌残留',
+    ].join('、'),
+  };
 }
 
 export const DINGTALK_CLI_LOGIN_TIMEOUT_MS = 6 * 60 * 1000;

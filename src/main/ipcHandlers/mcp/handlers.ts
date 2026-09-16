@@ -6,7 +6,7 @@ import { McpIpcChannel } from '../../../shared/mcp/constants';
 import { DingtalkDiagnosticsIpcChannel } from '../../../shared/diagnostics/constants';
 import { normalizeMcpServerUrlInput } from '../../../shared/mcp/url';
 import { coworkLog } from '../../libs/coworkLogger';
-import { ensureDingtalkDws, ensureDingtalkDwsAuth, getDingtalkDwsAuth, getDwsBinaryPath, getPathDwsVersion, runDingtalkCliLogin } from '../../libs/dingtalkDwsInstall';
+import { ensureDingtalkDws, ensureDingtalkDwsAuth, getDingtalkDwsAuth, getDwsBinaryPath, getPathDwsVersion, resetDingtalkDwsAuth, runDingtalkCliLogin } from '../../libs/dingtalkDwsInstall';
 import { collectDingtalkDiagnostics } from '../../libs/dingtalkDiagnostics';
 import { OpenClawConfigImpact } from '../../libs/openclawConfigImpact';
 import {
@@ -618,6 +618,42 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
         error: error instanceof Error ? error.message : 'Failed to collect DingTalk diagnostics',
         collectedAt: Date.now(),
       };
+    }
+  });
+
+  ipcMain.handle(McpIpcChannel.ResetDingtalkAuth, async () => {
+    // 连接器卡片右上角「重置」（仅已链接 + hover 时出现）——上线救援入口：
+    // 把本机两条钉钉链路的授权数据一次清干净，让卡片回到「连接」、用户能重新扫码。
+    //
+    // 删除范围严格限定在钉钉自己的两处凭证，绝不碰任何其他数据：
+    //   A 轨 = <userData>/dingtalk-token.enc —— clearDingtalkToken 只 unlink 这一个文件；
+    //   B 轨 = dws 自己的令牌存储（dws auth logout + 旧版 ~/.dws/.data）。
+    // 登录态、其他连接器配置（mcpStore）、技能、云端缓存一概不动。
+    try {
+      clearDingtalkToken();
+      const dwsReset = resetDingtalkDwsAuth();
+      // 重算配置：A 轨没了就不再注入 dingtalk-mcp-gateway，引擎侧钉钉工具随即消失。
+      syncMcpConfig(syncOpenClawConfig, 'dingtalk-mcp-auth-reset');
+      // 回读校验：清完立刻重新探测，把**真实**状态返回给渲染端，而不是假定清成功。
+      // B 轨 dws 若无 auth logout 子命令，这里会如实带回 dwsAuthenticated=true，
+      // 卡片和被清掉的 A 轨一起决定最终显示。
+      const aAfter = getDingtalkAuthStatus();
+      const dwsAfter = getDingtalkDwsAuth();
+      coworkLog(
+        'INFO',
+        'dingtalk-connect',
+        `重置钉钉授权：A轨令牌已清 → 校验 authenticated=${aAfter.authenticated} | B轨 ${dwsReset.message} → 校验 authenticated=${dwsAfter.authenticated}`,
+      );
+      return {
+        success: true,
+        aTrackAuthenticated: aAfter.authenticated,
+        dwsAuthenticated: dwsAfter.authenticated,
+        dws: dwsReset,
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      coworkLog('ERROR', 'dingtalk-connect', `重置钉钉授权失败：${message}`);
+      return { success: false, error: message };
     }
   });
 

@@ -795,6 +795,16 @@ interface IElectronAPI {
       error?: string;
     }>;
     dingtalkDiagnostics: () => Promise<DingtalkDiagnosticsResult>;
+    resetDingtalkAuth: () => Promise<{
+      success: boolean;
+      /** 校验回读：A 轨（应用内扫码令牌）清理后是否仍认证 */
+      aTrackAuthenticated?: boolean;
+      /** 校验回读：B 轨（dws CLI）清理后是否仍认证 */
+      dwsAuthenticated?: boolean;
+      /** B 轨清理明细：dws auth logout 是否成功、是否清掉旧版 .data 令牌 */
+      dws?: { loggedOut: boolean; removedLegacyToken: boolean; message: string };
+      error?: string;
+    }>;
     onChanged: (callback: () => void) => () => void;
   };
   kits: {
