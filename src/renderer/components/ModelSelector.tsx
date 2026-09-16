@@ -4,6 +4,7 @@ import {
   ChevronRightIcon,
   ClockIcon,
   LockClosedIcon,
+  SparklesIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
 import { ModelRuntimeProfile, ProviderName } from '@shared/providers';
@@ -1193,11 +1194,14 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
       type="button"
       role="switch"
       aria-checked={autoSwitch.on}
-      aria-label="auto"
+      aria-label="Auto Model"
       onClick={autoSwitch.onToggle}
-      className="flex w-full shrink-0 items-center justify-between gap-3 border-b border-border/60 px-3 py-2.5 text-left text-[13px] font-medium leading-5 text-foreground transition-colors hover:bg-surface-raised"
+      className="flex w-full shrink-0 items-center justify-between gap-3 border-b border-border/60 px-3 py-2.5 text-left text-[13px] font-medium leading-5 text-secondary transition-colors hover:bg-surface-raised hover:text-foreground"
     >
-      <span>auto</span>
+      <span className="flex min-w-0 items-center gap-2">
+        <SparklesIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
+        <span className="truncate">Auto Model</span>
+      </span>
       <span
         aria-hidden="true"
         className={`relative w-9 h-5 shrink-0 rounded-full transition-colors ${
