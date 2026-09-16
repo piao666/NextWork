@@ -5,19 +5,20 @@ import https from 'https';
 import { McpIpcChannel } from '../../../shared/mcp/constants';
 import { DingtalkDiagnosticsIpcChannel } from '../../../shared/diagnostics/constants';
 import { normalizeMcpServerUrlInput } from '../../../shared/mcp/url';
-import { OpenClawConfigImpact } from '../../libs/openclawConfigImpact';
-import type { McpRuntime } from '../../mcp/mcpRuntime';
-import type { McpServerFormData } from '../../mcp/mcpStore';
-import { startQichachaMcpApiKeyLogin } from '../../mcp/qichachaMcpAuth';
-import { hasDingtalkToken, loadDingtalkToken } from '../../mcp/dingtalkTokenStore';
+import { coworkLog } from '../../libs/coworkLogger';
 import { ensureDingtalkDws, ensureDingtalkDwsAuth, getDingtalkDwsAuth, getDwsBinaryPath, getPathDwsVersion, runDingtalkCliLogin } from '../../libs/dingtalkDwsInstall';
 import { collectDingtalkDiagnostics } from '../../libs/dingtalkDiagnostics';
-import { coworkLog } from '../../libs/coworkLogger';
+import { OpenClawConfigImpact } from '../../libs/openclawConfigImpact';
 import {
   DINGTALK_AUTH_CANCELLED,
   getDingtalkAuthStatus,
+  probeDingtalkServerAuth,
   startDingtalkLogin,
 } from '../../mcp/dingtalkMcpAuth';
+import { clearDingtalkToken, hasDingtalkToken, loadDingtalkToken } from '../../mcp/dingtalkTokenStore';
+import type { McpRuntime } from '../../mcp/mcpRuntime';
+import type { McpServerFormData } from '../../mcp/mcpStore';
+import { startQichachaMcpApiKeyLogin } from '../../mcp/qichachaMcpAuth';
 
 export interface McpHandlerDeps {
   getMcpRuntime: () => McpRuntime;
@@ -476,11 +477,44 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
       // 区别于「从没扫过码」（文件不存在）。渲染端据此把卡片从「连接」升级成
       // 「授权已过期，请重新连接」，让过时状态肉眼可见，不再和首次连接混淆。
       const appExpired = hasDingtalkToken() && !status.authenticated;
+
+      // 断开检测：本机 token 文件在且 refresh 未过期时，向钉钉服务端做一次真实
+      // refresh 探活——客户在钉钉侧登出/被回收授权时本地时钟毫无感知（refresh 只
+      // 有 30d 本地窗口），只有服务端握手能看穿。服务端明确拒收时清掉本地死 token，
+      // 状态会以「未连接」返回，MCP 卡片随即翻回「连接」按钮让用户能重新扫码；
+      // 网络抖动（未知）则保守保持已连接，绝不误登出。
+      const serverProbe = await probeDingtalkServerAuth();
+      if (serverProbe === 'revoked') {
+        console.warn('[DingTalk] server probe revoked our token — clearing local token so the card can re-connect.');
+        clearDingtalkToken();
+        // 清理后立刻重读两轨：A 轨已清（必然未认证），但 B 轨 dws 是独立 OAuth，
+        // 可能仍有效——此时卡片应继续显示「已链接」，只是 A 轨市场 MCP server 没了。
+        const after = getDingtalkAuthStatus();
+        const dwsAfter = getDingtalkDwsAuth();
+        return {
+          success: true,
+          ...after,
+          authenticated: dwsAfter.authenticated,
+          revoked: true,
+          serverProbe: 'revoked',
+          dwsAuthenticated: dwsAfter.authenticated,
+          corpId: after.corpId ?? dwsAfter.corpId,
+          corpName: after.corpName ?? dwsAfter.corpName,
+          userId: after.userId ?? dwsAfter.userId,
+          userName: after.userName ?? dwsAfter.userName,
+          expiresAt: undefined,
+          refreshExpiresAt: undefined,
+          source: dwsAfter.authenticated ? 'cli' : 'none',
+          error: dwsAfter.authenticated ? undefined : '钉钉授权已被服务端撤销，请重新扫码连接',
+        };
+      }
+
       return {
         success: true,
         ...status,
         authenticated: status.authenticated || dwsStatus.authenticated,
         expired: appExpired,
+        serverProbe,
         // 应用 token 缺席时，用 CLI 侧的账号信息兜底展示
         corpId: status.corpId ?? dwsStatus.corpId,
         corpName: status.corpName ?? dwsStatus.corpName,

@@ -247,21 +247,21 @@ export class McpRuntime {
     // an immediate config resync so the dingtalk-mcp-gateway server disappears
     // from the engine config instead of lingering with a dead token.
     this.bridgeServer.onDingtalkToken(async () => {
+      let accessToken: string;
       try {
-        const accessToken = await getValidDingtalkAccessToken();
-        const stored = loadDingtalkToken();
-        return {
-          accessToken,
-          expiresAt: stored?.expiresAt ?? 0,
-          userName: stored?.userName,
-          corpName: stored?.corpName,
-          corpId: stored?.corpId,
-        };
+        accessToken = await getValidDingtalkAccessToken();
       } catch (error) {
+        // 服务端明确拒收（客户登出/授权被撤销，refresh 失败报 401/invalid_grant）：
+        // 这次 tools/call 已经要失败了（会走 401 → 引擎提示重扫），顺手把本地死 token
+        // 清掉并广播状态变更，让所有窗口的 MCP 卡片立即从「已链接」翻回「连接」——
+        // 否则用户在对话里看到重扫提示、回到 MCP 页却还是假的绿色已链接（见闭环
+        // [[dingtalk-mcp-layer-split]]）。网络抖动等非拒收错误保持原样，不赖用户。
         if (isDefinitiveTokenFailure(error)) {
-          console.warn('[MCP] DingTalk token definitively failed — clearing token and resyncing config');
+          console.warn('[DingTalk] bridge token fetch rejected by server — clearing token + broadcasting disconnected state.');
           clearDingtalkToken();
           this.broadcastServersChanged();
+          // 8.1 特有：清 token 后重同步配置（预期重启网关），让引擎侧钉钉
+          // MCP server 注册状态跟卡片一起翻面，而非只改了卡片状态。
           void this.deps.syncOpenClawConfig({
             reason: 'dingtalk-token-revoked',
             expectedImpact: OpenClawConfigImpact.Restart,
@@ -271,6 +271,17 @@ export class McpRuntime {
         }
         throw error;
       }
+      const stored = loadDingtalkToken();
+      // Include NON-secret identity so the stdio bridge can label every send
+      // with the account it is acting as (an org/user mismatch then surfaces as
+      // "sent as 曹旭阳" instead of an opaque "会话已断开").
+      return {
+        accessToken,
+        expiresAt: stored?.expiresAt ?? 0,
+        userName: stored?.userName,
+        corpName: stored?.corpName,
+        corpId: stored?.corpId,
+      };
     });
   }
 

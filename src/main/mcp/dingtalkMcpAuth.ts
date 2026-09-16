@@ -99,6 +99,18 @@ const PAT_CALLER_AUTH_LOGIN_RECOMMEND = 'auth_login_recommend';
  */
 export const DINGTALK_AUTH_CANCELLED = 'auth_cancelled';
 
+/** 判断一次 token 失败是不是钉钉「明确拒收」——token 被撤销/客户登出/授权失效
+ *  （invalid_grant、HTTP 401 等），区别于瞬断 / 5xx / 限流。只有这种才该清本地
+ *  死 token、把卡片翻回「连接」；其余情况宁可多等一轮也不把自己登出
+ *  （见 [[dingtalk-mcp-layer-split]]）。 */
+export function isDefinitiveTokenFailure(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return (
+    /invalid_grant|invalid token|invalid_token|invalid_request|unauthorized|access_denied|revok|refresh.*expir|authoriz.*expir|已失效|已过期|已撤销|未授权/i.test(message)
+    || /HTTP 401/.test(message)
+  );
+}
+
 function cancelledError(message: string): Error {
   return Object.assign(new Error(message), { code: DINGTALK_AUTH_CANCELLED });
 }
@@ -757,6 +769,59 @@ export function getDingtalkAuthStatus(): {
     refreshExpiresAt: stored.refreshExpiresAt,
     patGranted: stored.patGranted,
   };
+}
+
+export type DingtalkProbeResult = 'connected' | 'revoked' | 'unknown' | 'none';
+
+// 探活结果短缓存（主进程单例）：多窗口的 MCP 页各自 15s 轮询，全落到同一主
+// 进程，缓存把对钉钉 /oauth2/refreshToken 的重复 POST 压到 60s 一次（auth 端点
+// 不该被频繁刷）；「revoked」是必须立刻上报的事实，不缓存。
+const PROBE_CACHE_MS = 60_000;
+let probeCache: { at: number; result: DingtalkProbeResult } | null = null;
+// 并发守卫：同一次探活未结束时再来调用就沿用同一个 Promise，防双写 token 竞态。
+let inFlightProbe: Promise<DingtalkProbeResult> | null = null;
+
+/**
+ * 服务端探活：真实调一次 /oauth2/refreshToken，确认钉钉侧是否仍接受我们的令牌。
+ *
+ * 本地 `getDingtalkAuthStatus().authenticated` 只看 refreshExpiresAt 时钟（30d），
+ * 客户在钉钉移动端登出 / 管理员回收授权时本地完全无感——卡片就会停在假的
+ * 「已链接」。只有服务端握手能看穿（见 [[dingtalk-mcp-layer-split]]）。
+ *
+ * 返回四态：
+ *  - 'connected'：服务端接受了 refresh，令牌链仍有效（顺带把 access token 续新
+ *    并存回本地，refresh 的 30d 时钟不被延长）。
+ *  - 'revoked'： 服务端明确拒收（401 / invalid_grant 等）——调用方应清本地 token，
+ *    把 MCP 卡片翻回「连接」让用户能重新扫码。
+ *  - 'unknown'： 网络错误 / 超时 / 5xx，无法判定——保守视为仍连接，别误登出。
+ *  - 'none'：    本地没有 token 或 refresh 已过期，无需探测。
+ */
+export async function probeDingtalkServerAuth(): Promise<DingtalkProbeResult> {
+  if (inFlightProbe) return inFlightProbe;
+  const stored = loadDingtalkToken();
+  if (!stored || !isRefreshTokenValid(stored)) return 'none';
+  if (probeCache && Date.now() - probeCache.at < PROBE_CACHE_MS) return probeCache.result;
+  inFlightProbe = (async (): Promise<DingtalkProbeResult> => {
+    try {
+      await refreshDingtalkToken();
+      probeCache = { at: Date.now(), result: 'connected' };
+      return 'connected';
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      const result: DingtalkProbeResult = isDefinitiveTokenFailure(error) ? 'revoked' : 'unknown';
+      if (result === 'revoked') {
+        console.warn('[DingTalk] server rejected our token (revoked?), marking disconnected:', msg);
+      } else {
+        console.warn('[DingTalk] server probe indeterminate (network/5xx), keeping link:', msg);
+      }
+      // 撤销是确定事实，不缓存——下一次轮询立即再审确认。
+      probeCache = result === 'revoked' ? null : { at: Date.now(), result };
+      return result;
+    } finally {
+      inFlightProbe = null;
+    }
+  })();
+  return inFlightProbe;
 }
 
 export async function dingtalkLogout(): Promise<void> {

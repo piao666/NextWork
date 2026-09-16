@@ -8,7 +8,7 @@ import type {
   ActivityResult,
   ActivitySlotResponse,
 } from '../../shared/activity/constants';
-import type { AppUpdateCheckResult, AppUpdateRuntimeState } from '../../shared/appUpdate/constants';
+import type { AppUpdateActiveWorkloads, AppUpdateCheckResult, AppUpdateRuntimeState } from '../../shared/appUpdate/constants';
 import type { DingtalkDiagnosticsResult } from '../../shared/diagnostics/constants';
 import type {
   AsrRealtimeSessionRequest,
@@ -24,6 +24,23 @@ import type {
   AuthSessionStatus,
 } from '../../shared/auth/constants';
 import type {
+  BrowserCredentialAvailabilityResponse,
+  BrowserCredentialDeleteRequest,
+  BrowserCredentialListResponse,
+  BrowserCredentialMutationResponse,
+  BrowserCredentialSaveRequest,
+} from '../../shared/browserCredentials/constants';
+import type {
+  AgentBrowserCredentialSavePromptRequest,
+  AgentBrowserHostMenuRequest,
+  AgentBrowserHostMenuResponse,
+  AgentBrowserHostNavigateRequest,
+  AgentBrowserHostPageRequest,
+  AgentBrowserHostRequest,
+  AgentBrowserHostResponse,
+  AgentBrowserHostSetViewRequest,
+  AgentBrowserHostStateEvent,
+  AgentBrowserHostZoomRequest,
   BrowserDiagnosticResult,
   BrowserRuntimeProfile,
 } from '../../shared/browserWebAccess/constants';
@@ -40,6 +57,7 @@ import type {
   CoworkBtwSubmitResponse,
 } from '../../shared/cowork/btw';
 import type {
+  CoworkActivityEvent,
   CoworkContextUsageFailureReason,
   CoworkContextUsageSource,
   CoworkSessionsChangedPayload,
@@ -49,12 +67,21 @@ import type {
   DataMigrationLastRestoreResponse,
   DataMigrationRestoreScheduleResult,
 } from '../../shared/dataMigration/constants';
+import type { EnterpriseQuotaRequestType } from '../../shared/enterpriseAccount/constants';
+import type {
+  EnterpriseAccountContextResult,
+  EnterpriseAccountIdentitiesResult,
+  EnterpriseQuotaRequestResult,
+} from '../../shared/enterpriseAccount/types';
 import type {
   HtmlShareAccessMode,
   // HtmlShareAnalyticsInput, // 数据分析暂未开放（后端无此功能），已注释 2026-09-02
   // HtmlShareAnalyticsResult,
   HtmlShareConfigurableStatus,
   HtmlShareDisabledSource,
+  HtmlShareFailureDetails,
+  HtmlShareFailureKind,
+  HtmlSharePermanentDeleteResult,
   HtmlShareSourceType,
   HtmlShareStatus,
 } from '../../shared/htmlShare/constants';
@@ -78,6 +105,10 @@ import type {
   LibraryLocalDetailData,
   LibraryLocalListData,
   LibraryLocalListOptions,
+  LibraryLocalTaskGroupsData,
+  LibraryLocalTaskGroupsOptions,
+  LibraryLocalTaskItemsData,
+  LibraryLocalTaskItemsOptions,
   LibraryRecordCandidatesData,
   LibraryResult,
 } from '../../shared/library/types';
@@ -93,6 +124,7 @@ import type {
 import type {
   PublishingQuota,
   PublishingQuotaErrorData,
+  PublishingSubscriptionRecoveryMode,
   PublishingTrialPolicy,
 } from '../../shared/publishing/constants';
 import type {
@@ -572,11 +604,21 @@ interface ClientBannerData {
   activityDescription: string;
   weight?: number;
   status?: number;
+  minClientVersion?: string | null;
+  onlineAt?: string;
+  offlineAt?: string;
   linkUrl: string;
   imageUrl: string;
   imageWidth?: number;
   imageHeight?: number;
   updatedAt?: string;
+}
+
+interface ClientBannerSnapshotData {
+  serverTime: string;
+  nextRefreshAt: string | null;
+  clientVersion: string;
+  banners: ClientBannerData[];
 }
 
 interface ProfileSummaryData {
@@ -602,12 +644,15 @@ interface HtmlShareResult {
   updatedAt?: string;
   contentUpdatedAt?: string;
   accessExpiresAt?: string | null;
+  subscriptionRecoveryMode?: PublishingSubscriptionRecoveryMode;
   disabledAt?: string | null;
   disabledReason?: string | null;
   disabledSource?: HtmlShareDisabledSource | null;
   restoredByUpdate?: boolean;
   error?: string;
   code?: number;
+  failureKind?: HtmlShareFailureKind;
+  details?: HtmlShareFailureDetails;
   quota?: PublishingQuotaErrorData;
   warnings?: string[];
 }
@@ -905,6 +950,34 @@ interface IElectronAPI {
       listProfiles: () => Promise<{ success: boolean; profiles?: unknown[]; error?: string }>;
       test: (options?: { profile?: BrowserRuntimeProfile }) => Promise<BrowserDiagnosticResult>;
       resetProfile: (options?: { profile?: BrowserRuntimeProfile }) => Promise<{ success: boolean; result?: Record<string, unknown>; error?: string }>;
+      getHostState: (request?: AgentBrowserHostRequest) => Promise<AgentBrowserHostResponse>;
+      setHostView: (request: AgentBrowserHostSetViewRequest) => Promise<AgentBrowserHostResponse>;
+      navigateHost: (request: AgentBrowserHostNavigateRequest) => Promise<AgentBrowserHostResponse>;
+      goBackHost: (request?: AgentBrowserHostRequest) => Promise<AgentBrowserHostResponse>;
+      goForwardHost: (request?: AgentBrowserHostRequest) => Promise<AgentBrowserHostResponse>;
+      reloadHost: (request?: AgentBrowserHostRequest) => Promise<AgentBrowserHostResponse>;
+      stopHost: (request?: AgentBrowserHostRequest) => Promise<AgentBrowserHostResponse>;
+      createHostPage: (request?: AgentBrowserHostRequest) => Promise<AgentBrowserHostResponse>;
+      selectHostPage: (request: AgentBrowserHostPageRequest) => Promise<AgentBrowserHostResponse>;
+      closeHostPage: (request: AgentBrowserHostPageRequest) => Promise<AgentBrowserHostResponse>;
+      showHostMenu: (request: AgentBrowserHostMenuRequest) => Promise<AgentBrowserHostMenuResponse>;
+      captureHostScreenshot: (request?: AgentBrowserHostRequest) => Promise<AgentBrowserHostResponse>;
+      setHostZoom: (request: AgentBrowserHostZoomRequest) => Promise<AgentBrowserHostResponse>;
+      clearHostCookies: (request?: AgentBrowserHostRequest) => Promise<AgentBrowserHostResponse>;
+      clearHostCache: (request?: AgentBrowserHostRequest) => Promise<AgentBrowserHostResponse>;
+      dismissCredentialLoginStatus: (
+        request?: AgentBrowserHostRequest,
+      ) => Promise<AgentBrowserHostResponse>;
+      resolveCredentialSavePrompt: (
+        request: AgentBrowserCredentialSavePromptRequest,
+      ) => Promise<AgentBrowserHostResponse>;
+      onHostState: (callback: (event: AgentBrowserHostStateEvent) => void) => () => void;
+      credentials: {
+        getAvailability: () => Promise<BrowserCredentialAvailabilityResponse>;
+        list: () => Promise<BrowserCredentialListResponse>;
+        save: (request: BrowserCredentialSaveRequest) => Promise<BrowserCredentialMutationResponse>;
+        delete: (request: BrowserCredentialDeleteRequest) => Promise<BrowserCredentialMutationResponse>;
+      };
     };
     dataMigration: {
       backup: () => Promise<DataMigrationBackupResult>;
@@ -1026,6 +1099,12 @@ interface IElectronAPI {
     setActiveSession: (
       sessionId: string | null,
     ) => Promise<{ success: boolean; error?: string }>;
+    seedNewUserWelcomeTask: (options: { title: string; content: string }) => Promise<{
+      success: boolean;
+      session?: CoworkSession;
+      created?: boolean;
+      error?: string;
+    }>;
     remoteManaged: (
       sessionId: string,
     ) => Promise<{ success: boolean; remoteManaged: boolean; error?: string }>;
@@ -1068,6 +1147,30 @@ interface IElectronAPI {
       rect: { x: number; y: number; width: number; height: number };
       defaultFileName?: string;
     }) => Promise<{ success: boolean; canceled?: boolean; path?: string; error?: string }>;
+    /**
+     * 直连会话落库（引擎启动窗口期）。只建会话行，不触发引擎 —— 让这段对话
+     * 立刻出现在左侧列表里，而不是等 promote 之后才可见。
+     */
+    createDirectSession: (options: {
+      prompt: string;
+      cwd?: string;
+      systemPrompt?: string;
+      title?: string;
+      agentId?: string;
+      modelOverride?: string;
+    }) => Promise<{ success: boolean; session?: CoworkSession; error?: string }>;
+    /** 把直连轮的助手回复写进已落库的会话。 */
+    appendDirectReply: (options: {
+      sessionId: string;
+      content: string;
+      error?: string;
+    }) => Promise<{ ok: boolean }>;
+    /**
+     * 首次直连总开关（引擎启动窗口期的模型直连）。
+     * 0915 领导评审后默认关闭：首次加载改走与新建对话相同的排队等待，
+     * 任务程度判定交给引擎侧的意图分类器。对照实验时设 COWORK_DIRECT_TIER1=1 重启。
+     */
+    directTier1Enabled: boolean;
     captureImageChunk: (options: {
       rect: { x: number; y: number; width: number; height: number };
     }) => Promise<{
@@ -1170,6 +1273,49 @@ interface IElectronAPI {
     onOpenSessionFromNotification: (
       callback: (data: { sessionId: string }) => void,
     ) => () => void;
+    direct: {
+      start: (options: {
+        sessionId: string;
+        prompt: string;
+        systemPrompt?: string;
+        modelOverride?: string;
+        agentId?: string;
+        historyUserMessages?: string[];
+        conversationHistory?: Array<{ role: 'user' | 'assistant'; content: string }>;
+      }) => Promise<{
+        ok: boolean;
+        error?: string;
+        sessionId?: string;
+        classification?: { category: string; complexity: string } | null;
+        clarifyReply?: string;
+        engineHandoff?: boolean;
+        handoffPrompt?: string;
+      }>;
+      stop: (options: { sessionId: string; handoff?: boolean }) => Promise<{ ok: boolean }>;
+      status: () => Promise<{ status: {
+        state: string;
+        sessionId: string | null;
+        enginePhase: string;
+        hasStreamedChunk: boolean;
+        error?: string;
+      } }>;
+      onStreamChunk: (callback: (data: {
+        sessionId: string;
+        delta: string;
+        reasoning?: string;
+        done?: boolean;
+        error?: string;
+      }) => void) => () => void;
+      onStreamState: (callback: (data: {
+        sessionId: string;
+        state: string;
+        handoff?: boolean;
+      }) => void) => () => void;
+      onHandoffReady: (callback: (data: {
+        sessionId: string;
+        phase: string;
+      }) => void) => () => void;
+    };
     listMemoryEntries: (input: {
       query?: string;
       limit?: number;
@@ -1197,6 +1343,7 @@ interface IElectronAPI {
       content: string,
       options?: { agentId?: string },
     ) => Promise<{ success: boolean; error?: string }>;
+    onStreamActivity: (callback: (data: CoworkActivityEvent) => void) => () => void;
     onStreamMessage: (
       callback: (data: { sessionId: string; message: CoworkMessage; beforeMessageId?: string }) => void,
     ) => () => void;
@@ -1294,8 +1441,11 @@ interface IElectronAPI {
       error?: string;
     }>;
     generateThumbnail: (
-      filePath: string,
-    ) => Promise<{ success: boolean; dataUrl?: string; error?: string }>;
+      request: import('../../shared/library/thumbnail').LibraryThumbnailGenerateRequest,
+    ) => Promise<import('../../shared/library/thumbnail').LibraryThumbnailGenerateResponse>;
+    cancelThumbnail: (
+      requestId: string,
+    ) => Promise<{ success: boolean; canceled: boolean }>;
     saveFileCopy: (
       filePath: string,
     ) => Promise<{ success: boolean; canceled?: boolean; path?: string; error?: string }>;
@@ -1388,6 +1538,36 @@ interface IElectronAPI {
       artifactId?: string;
       filePath?: string;
     }) => Promise<{ success: boolean; share?: HtmlShareResult | null; error?: string; code?: number }>;
+    createFromGeneratedVideo: (options: {
+      taskId: string;
+      outputIndex: number;
+      sessionId: string;
+      artifactId: string;
+      title: string;
+      accessMode?: HtmlShareAccessMode;
+    }) => Promise<HtmlShareResult>;
+    getGeneratedVideoSource: (options: {
+      taskId: string;
+      outputIndex: number;
+    }) => Promise<{
+      success: boolean;
+      share?: HtmlShareResult | null;
+      state?: string;
+      assetStatus?: string;
+      retryAfterMs?: number;
+      failureReason?: string;
+      error?: string;
+      code?: number;
+    }>;
+    resolveLegacyGeneratedVideoSource: (options: {
+      resultUrl: string;
+    }) => Promise<{
+      success: boolean;
+      taskId?: string;
+      outputIndex?: number;
+      error?: string;
+      code?: number;
+    }>;
     getBySource: (options: {
       sourceType: HtmlShareSourceType;
       clientSourceKey: string;
@@ -1401,6 +1581,7 @@ interface IElectronAPI {
       accessMode: HtmlShareAccessMode;
     }) => Promise<HtmlShareResult>;
     disable: (shareId: string) => Promise<HtmlShareResult>;
+    deletePermanently: (shareId: string) => Promise<HtmlSharePermanentDeleteResult>;
     get: (shareId: string) => Promise<{ success: boolean; share?: unknown; error?: string }>;
     getQuota: () => Promise<{
       success: boolean;
@@ -1459,6 +1640,12 @@ interface IElectronAPI {
     listLocal: (
       options?: LibraryLocalListOptions,
     ) => Promise<LibraryResult<LibraryLocalListData>>;
+    listLocalTaskGroups: (
+      options?: LibraryLocalTaskGroupsOptions,
+    ) => Promise<LibraryResult<LibraryLocalTaskGroupsData>>;
+    listLocalTaskItems: (
+      options: LibraryLocalTaskItemsOptions,
+    ) => Promise<LibraryResult<LibraryLocalTaskItemsData>>;
     listCloud: (
       options?: LibraryCloudListOptions,
     ) => Promise<LibraryResult<LibraryCloudListData>>;
@@ -1558,9 +1745,9 @@ interface IElectronAPI {
       userId?: string | null;
     }) => Promise<AppUpdateCheckResult>;
     retryDownload: () => Promise<{ success: boolean; state: AppUpdateRuntimeState }>;
-    cancelDownload: () => Promise<{ success: boolean; state: AppUpdateRuntimeState }>;
     installReady: () => Promise<{ success: boolean; state: AppUpdateRuntimeState; error?: string }>;
     getCompletedUpdate: () => Promise<{ version: string | null }>;
+    getActiveWorkloads: () => Promise<AppUpdateActiveWorkloads>;
     onStateChanged: (callback: (data: AppUpdateRuntimeState) => void) => () => void;
   };
   readDocument: (documentName: string) => Promise<{ success: boolean; content?: string; error?: string }>;
@@ -1998,6 +2185,7 @@ interface IElectronAPI {
         contextWindow?: number;
         costMultiplier?: number;
         description?: string;
+        moreModel?: boolean;
         accessible?: boolean;
         restrictionHint?: string;
         isDefaultText?: number;
@@ -2023,6 +2211,35 @@ interface IElectronAPI {
         supportsThinking?: boolean;
         contextWindow?: number | null;
         costMultiplier?: number;
+        moreModel?: boolean;
+      }>;
+      imageModels?: Array<{
+        modelId: string;
+        modelName: string;
+        provider?: string;
+        providerLabel?: string;
+        mediaType?: string;
+        description?: string;
+        capabilities?: string | null;
+        billingUnit?: string;
+        unitLabel?: string;
+        unitCredits?: number;
+        unitPriceYuan?: number;
+        pricingDescription?: string | null;
+      }>;
+      videoModels?: Array<{
+        modelId: string;
+        modelName: string;
+        provider?: string;
+        providerLabel?: string;
+        mediaType?: string;
+        description?: string;
+        capabilities?: string | null;
+        billingUnit?: string;
+        unitLabel?: string;
+        unitCredits?: number;
+        unitPriceYuan?: number;
+        pricingDescription?: string | null;
       }>;
       error?: string;
     }>;
@@ -2030,6 +2247,10 @@ interface IElectronAPI {
     claimCreditsFinalReward: (campaignCode: string) => Promise<{ success: boolean; data?: CreditsFinalRewardClaimData; error?: string }>;
     getActiveClientBanner: () => Promise<{ success: boolean; data?: ClientBannerData | null }>;
     getActiveClientBanners: () => Promise<{ success: boolean; data?: ClientBannerData[] }>;
+    getClientBannerSnapshot: () => Promise<{
+      success: boolean;
+      data?: ClientBannerSnapshotData;
+    }>;
     getPendingCallback: () => Promise<string | null>;
     onCallback: (callback: (data: { code: string }) => void) => () => void;
     onQuotaChanged: (callback: () => void) => () => void;
@@ -2047,6 +2268,15 @@ interface IElectronAPI {
       version: string;
       name: string;
     } | null>;
+  };
+  enterpriseAccount: {
+    getContext: () => Promise<EnterpriseAccountContextResult>;
+    getIdentities: () => Promise<EnterpriseAccountIdentitiesResult>;
+    requestQuotaIncrease: (
+      enterpriseId: number,
+      requestType: EnterpriseQuotaRequestType,
+    ) => Promise<EnterpriseQuotaRequestResult>;
+    onContextInvalidated: (callback: () => void) => () => void;
   };
   networkStatus: {
     send: (status: 'online' | 'offline') => void;

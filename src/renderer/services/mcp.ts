@@ -1,6 +1,6 @@
-import { McpCategory, McpMarketplaceCategoryInfo, McpMarketplaceServer,McpRegistryEntry, McpServerConfig, McpServerFormData } from '../types/mcp';
 import type { McpDingtalkDwsInfo } from '../types/electron';
 import type { DingtalkDiagnosticsResult } from '../../shared/diagnostics/constants';
+import { McpCategory, McpMarketplaceCategoryInfo, McpMarketplaceServer, McpRegistryEntry, McpServerConfig, McpServerFormData } from '../types/mcp';
 import { LogReporterAction, reportYdAnalyzer } from './logReporter';
 
 /**
@@ -251,6 +251,9 @@ class McpService {
   async dingtalkAuthStatus(): Promise<{
     success: boolean;
     authenticated: boolean;
+    serverProbe?: 'connected' | 'revoked' | 'unknown' | 'none';
+    revoked?: boolean;
+    dwsAuthenticated?: boolean;
     corpId?: string;
     corpName?: string;
     userId?: string;
