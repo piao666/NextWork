@@ -718,7 +718,17 @@ export async function startGatewaySidecars(params: {
     await prewarmConfigDrivenReplyRuntime();
   });
   await measureStartup(params.startupTrace, "sidecars.chat-metadata", async () => {
-    await params.refreshChatMetadata?.();
+    try {
+      await params.refreshChatMetadata?.();
+    } catch (err) {
+      // The prepared owner is published after attachment during ordinary startup, so this
+      // vacuum is expected and the publication listener performs the first refresh. Every
+      // other sidecar here tolerates its own expected failure; this one must not be fatal.
+      if (!(err instanceof Error) || err.name !== "ChatMetadataSnapshotUnavailableError") {
+        throw err;
+      }
+      params.log.warn(`startup chat metadata refresh deferred: ${String(err)}`);
+    }
   });
   const shouldStartChannels = params.shouldStartChannels?.() !== false;
   await measureStartup(params.startupTrace, "sidecars.channels", async () => {
