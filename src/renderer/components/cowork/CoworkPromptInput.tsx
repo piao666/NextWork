@@ -1250,11 +1250,28 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   // auto 开关行在下拉顶部（ModelSelector autoSwitch）：开 = auto（列表项禁
   // 手选，复杂度路由生效，外面按钮显示"auto"）；关 = 手选模式（列表可点选，
   // 选完外面按钮显示模型名）。数据层手选 = override ≠ agent 默认（持久）。
-  // 手选 UI 态跨上下文保持：关掉开关后切对话/新建对话不再弹回 auto，直到
-  // 用户把开关拨回 ON（用户点名要的保持语义——"我之前改的啥，新对话要是
-  // 改过以后的"）。注意引擎侧 isSessionModelUserPicked 仍看数据层 override，
-  // UI 保持的只是开关显示态。
-  const [manualModelMode, setManualModelMode] = useState(false);
+  // 手选 UI 态跨上下文保持且持久化到 localStorage（刷新不丢）：关掉开关后
+  // 切对话/新建对话不再弹回 auto，直到用户把开关拨回 ON。注意引擎侧
+  // isSessionModelUserPicked 仍看数据层 override，UI 保持的只是开关显示态。
+  const [manualModelMode, setManualModelModeState] = useState(() => {
+    try {
+      return window.localStorage.getItem('cowork.manualModelMode') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const setManualModelMode = (manual: boolean): void => {
+    setManualModelModeState(manual);
+    try {
+      if (manual) {
+        window.localStorage.setItem('cowork.manualModelMode', '1');
+      } else {
+        window.localStorage.removeItem('cowork.manualModelMode');
+      }
+    } catch {
+      // localStorage 不可用（隐私模式等）时退化为内存态。
+    }
+  };
   const autoModeActive = autoModelActive && !manualModelMode;
 
   const isCompact = size === 'compact';
