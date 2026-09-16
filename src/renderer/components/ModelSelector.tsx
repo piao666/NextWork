@@ -404,10 +404,19 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   };
 
   const isServerGroupVisible = visibleGroup === ModelSelectorGroup.Server && serverModels.length > 0;
-  // 始终 portal 到 document.body：auto 开关引入后（且非 server 组时也向上弹），
-  // 就地渲染的下拉会被 App 主内容卡的 overflow-hidden 裁剪（顶部开关行被
-  // 物理裁掉，点击落空），portal 同时脱离裁剪与层级竞争。
-  const shouldRenderDropdownInPortal = true;
+  const shouldRenderDropdownInPortal = portal || isServerGroupVisible;
+
+  // 下拉打开期间禁用窗口标题栏拖拽区（-webkit-app-region: drag，见 index.css
+  // 的 body.model-dropdown-open 规则）：向上弹的下拉顶部（Auto Model 开关行）
+  // 会伸进 CoworkView 顶部 h-12 拖拽带，点击在原生输入层被窗口拖动吞掉，
+  // z-index/portal 都救不了——只能临时禁 drag。选完模型/收起下拉即恢复。
+  React.useEffect(() => {
+    if (!isOpen) return undefined;
+    document.body.classList.add('model-dropdown-open');
+    return () => {
+      document.body.classList.remove('model-dropdown-open');
+    };
+  }, [isOpen]);
 
   // 点击外部区域关闭下拉框
   React.useEffect(() => {
@@ -1224,7 +1233,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     <div
       ref={dropdownRef}
       style={shouldRenderDropdownInPortal ? portalStyle : undefined}
-      className={`${shouldRenderDropdownInPortal ? '' : `absolute ${dropdownPositionClass} ${dropdownAlignmentClass}`} ${isServerGroupVisible ? 'w-[480px]' : 'w-[300px]'} flex flex-col bg-surface rounded-xl popover-enter shadow-popover z-[9999] border-border border overflow-hidden`}
+      className={`${shouldRenderDropdownInPortal ? '' : `absolute ${dropdownPositionClass} ${dropdownAlignmentClass}`} ${isServerGroupVisible ? 'w-[480px]' : 'w-[300px]'} flex flex-col bg-surface rounded-xl popover-enter shadow-popover z-50 border-border border overflow-hidden`}
     >
       {renderAutoSwitchRow()}
       {isServerGroupVisible ? (
