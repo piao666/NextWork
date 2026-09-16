@@ -14,13 +14,47 @@ import { i18nService } from '../../services/i18n';
 import { localStore } from '../../services/store';
 import { RootState } from '../../store';
 import { setMediaModels, setMediaSelection } from '../../store/slices/coworkSlice';
-import type { MediaGenerationMode, MediaModel } from '../../types/mediaGeneration';
+import type { MediaGenerationMode, MediaGenerationSelection, MediaModel } from '../../types/mediaGeneration';
 import mediaGenAnimation from '../icons/MediaGenIcon.json';
 
 interface SavedMediaSelection {
   image?: { modelId: string; modelName: string };
   video?: { modelId: string; modelName: string };
 }
+
+/**
+ * auto 模式的媒体模型自主选择：平台默认图/视频模型（isDefaultImage/
+ * isDefaultVideo 标记）拼成 selection。图侧无标记时沿用 fetchModels 的
+ * qwen 兜底链；视频侧无标记不预填（保守——mode 退化为只带 image，绝不
+ * 因为找不到默认而把媒体生成禁掉）。返回 undefined = 没有任何默认可填
+ * （调用方保持现状不动 selection）。
+ */
+const buildAutoMediaSelection = (
+  imageModels: MediaModel[],
+  videoModels: MediaModel[],
+): MediaGenerationSelection | undefined => {
+  const imageDefault = imageModels.find(m => m.isDefaultImage)
+    || imageModels.find(m => {
+      const id = m.modelId.toLowerCase();
+      return id === 'qwen2.0' || id === 'qwen-2.0';
+    })
+    || imageModels.find(m => m.modelId.toLowerCase().includes('qwen'));
+  const videoDefault = videoModels.find(m => m.isDefaultVideo);
+  if (!imageDefault && !videoDefault) return undefined;
+  if (imageDefault && videoDefault) {
+    return {
+      mode: 'auto',
+      modelId: imageDefault.modelId,
+      modelName: imageDefault.displayName,
+      imageModelId: imageDefault.modelId,
+      videoModelId: videoDefault.modelId,
+    };
+  }
+  if (imageDefault) {
+    return { mode: 'image', modelId: imageDefault.modelId, modelName: imageDefault.displayName };
+  }
+  return { mode: 'video', modelId: videoDefault!.modelId, modelName: videoDefault!.displayName };
+};
 
 interface MediaModelListResponseItem {
   name?: unknown;
@@ -32,6 +66,7 @@ interface MediaModelListResponseItem {
   sortOrder?: unknown;
   enabled?: unknown;
   isDefaultImage?: unknown;
+  isDefaultVideo?: unknown;
   provider?: unknown;
   providerLabel?: unknown;
   pricing?: unknown;
@@ -647,6 +682,7 @@ const mapPlatformModelToMediaModel = (
     capabilities: readString(item.capabilities),
     description: readString(item.description),
     isDefaultImage: item.isDefaultImage === true || readNumber(item.isDefaultImage) === 1,
+    isDefaultVideo: item.isDefaultVideo === true || readNumber(item.isDefaultVideo) === 1,
     unitCredits: readNumber(item.unitCredits) ?? readNumber(item.priceIndex),
     unitLabel: readString(item.unitLabel),
     price: readNumber(item.price), // 映射价格字段
@@ -687,9 +723,13 @@ interface MediaModelPickerProps {
   disabled?: boolean;
   /** 作为"＋"菜单内子菜单项渲染（菜单行 + 右侧弹出下拉） */
   menuEntry?: boolean;
+  /** auto 模式（文本模型开关 ON）：媒体模型自主选择——用平台默认
+   * 图/视频模型填充 selection，不写手选记忆（localStore），列表禁选；
+   * OFF 时恢复现有手选行为。 */
+  autoModelMode?: boolean;
 }
 
-const MediaModelPicker: React.FC<MediaModelPickerProps> = ({ draftKey, disabled, menuEntry = false }) => {
+const MediaModelPicker: React.FC<MediaModelPickerProps> = ({ draftKey, disabled, menuEntry = false, autoModelMode = false }) => {
   const dispatch = useDispatch();
   const [isOpen, setIsOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<'image' | 'video'>('image');
@@ -730,7 +770,7 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({ draftKey, disabled,
         video: videoModels,
       }));
       const currentSelection = selectionRef.current;
-      if (!currentSelection || currentSelection.mode === 'none') {
+      if (!autoModelMode && (!currentSelection || currentSelection.mode === 'none')) {
         const rawSaved = await localStore.getItem<SavedMediaSelection>(MEDIA_SELECTION_KV_KEY);
         const saved = normalizeSavedMediaSelection(rawSaved);
         if (!isSameSavedMediaSelection(rawSaved, saved)) {
@@ -797,7 +837,7 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({ draftKey, disabled,
     } finally {
       setIsLoading(false);
     }
-  }, [dispatch, draftKey, mediaModels.image.length, mediaModels.video.length]);
+  }, [autoModelMode, dispatch, draftKey, mediaModels.image.length, mediaModels.video.length]);
 
   useEffect(() => {
     if (isOpen && isLoggedIn) {
@@ -827,8 +867,48 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({ draftKey, disabled,
     }
   }, [isOpen]);
 
+  // auto 模式媒体模型自主选择（2026-09-16）：ON = 用平台默认图/视频模型
+  // 覆盖 selection（绝不写 localStore——手选记忆原样保留，拨回 OFF 即恢复）；
+  // OFF = 若当前 selection 仍是 auto 覆盖值（ON 期间禁选不可能被改动）重置为
+  // mode:'none'，让上方 localStore 恢复 effect 接管（没有记忆就等价"从未选过"）。
+  // 模型列表未拉到（未登录/加载中）时不动 selection。
+  const lastAutoSelectionRef = useRef<MediaGenerationSelection | null>(null);
+  useEffect(() => {
+    if (autoModelMode) {
+      const auto = buildAutoMediaSelection(mediaModels.image, mediaModels.video);
+      if (auto) {
+        lastAutoSelectionRef.current = auto;
+        const current = selectionRef.current;
+        const unchanged = current
+          && current.mode === auto.mode
+          && current.modelId === auto.modelId
+          && current.imageModelId === auto.imageModelId
+          && current.videoModelId === auto.videoModelId;
+        if (!unchanged) {
+          dispatch(setMediaSelection({ draftKey, selection: auto }));
+        }
+      }
+      return;
+    }
+    const lastAuto = lastAutoSelectionRef.current;
+    if (lastAuto) {
+      const current = selectionRef.current;
+      const stillAuto = current
+        && current.mode === lastAuto.mode
+        && current.modelId === lastAuto.modelId
+        && current.imageModelId === lastAuto.imageModelId
+        && current.videoModelId === lastAuto.videoModelId;
+      if (stillAuto) {
+        dispatch(setMediaSelection({ draftKey, selection: { mode: 'none' } }));
+      }
+      lastAutoSelectionRef.current = null;
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoModelMode, draftKey, dispatch, mediaModels.image, mediaModels.video]);
+
   useEffect(() => {
     if (selection && selection.mode !== 'none') return;
+    if (autoModelMode) return;
 
     let cancelled = false;
     (async () => {
@@ -869,6 +949,8 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({ draftKey, disabled,
   }, [draftKey, dispatch]);
 
   const handleSelect = async (mode: MediaGenerationMode, model?: MediaModel) => {
+    // auto 模式媒体模型自主选择——列表只读展示（勾的是平台默认），手选入口关闭
+    if (autoModelMode) return;
     const saved = normalizeSavedMediaSelection(await localStore.getItem<SavedMediaSelection>(MEDIA_SELECTION_KV_KEY));
     const currentModelId = mode === 'image'
       ? canonicalizeMediaModelId(selection?.imageModelId ?? (selection?.mode === 'image' ? selection?.modelId : undefined))
@@ -1229,6 +1311,26 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({ draftKey, disabled,
 
     return (
       <>
+        {/* auto 模式提示行：媒体模型自主选择中（列表只读，勾的是平台默认） */}
+        {autoModelMode && (
+          <div className="flex items-center gap-2 border-b border-border/60 bg-surface-raised/60 px-3 py-2 text-[12px] leading-4 text-secondary">
+            <svg
+              aria-hidden="true"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              className="h-3.5 w-3.5 shrink-0"
+            >
+              <path
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                d="M9.813 15.904 9 18.75l-.813-2.846a4.5 4.5 0 0 0-3.09-3.09L2.25 12l2.846-.813a4.5 4.5 0 0 0 3.09-3.09L9 5.25l.813 2.846a4.5 4.5 0 0 0 3.09 3.09L15.75 12l-2.846.813a4.5 4.5 0 0 0-3.09 3.09ZM18.259 8.715 18 9.75l-.259-1.035a3.375 3.375 0 0 0-2.455-2.456L14.25 6l1.036-.259a3.375 3.375 0 0 0 2.455-2.456L18 2.25l.259 1.035a3.375 3.375 0 0 0 2.456 2.456L21.75 6l-1.035.259a3.375 3.375 0 0 0-2.456 2.456Z"
+              />
+            </svg>
+            <span className="truncate">Auto 模式：已自动使用平台默认模型，关闭 auto 后可手动选择</span>
+          </div>
+        )}
         {/* Tabs */}
         <div className="border-b border-border/60 p-2">
           <div className="flex rounded-lg bg-surface-raised p-0.5" role="tablist">
@@ -1297,6 +1399,8 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({ draftKey, disabled,
                   onMouseEnter={(e) => handleModelHover(model, e)}
                   onMouseLeave={handleModelHoverEnd}
                   className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs transition-colors ${
+                    autoModelMode ? 'cursor-not-allowed' : ''
+                  } ${
                     isSelected
                       ? 'bg-[#D9E5FF] dark:bg-[#212C46]'
                       : 'hover:bg-claude-surfaceHover dark:hover:bg-claude-darkSurfaceHover'

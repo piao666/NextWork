@@ -11,6 +11,8 @@ export interface MediaModel {
   capabilities?: string;
   description?: string;
   isDefaultImage?: boolean;
+  /** 服务端 isDefaultVideo 标记（auto 模式媒体模型自主选择的默认视频模型）。 */
+  isDefaultVideo?: boolean;
   unitCredits?: number;
   unitLabel?: string;
   price?: number; // 价格（元）

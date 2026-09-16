@@ -4098,7 +4098,7 @@ const effectiveModelIsAvailable = useMemo(() => (
               onMouseEnter={handleCloseSkillsPopover}
               onFocus={handleCloseSkillsPopover}
             >
-              <MediaModelPicker draftKey={draftKey} disabled={disabled || voiceInputLocksEditing} menuEntry />
+              <MediaModelPicker draftKey={draftKey} disabled={disabled || voiceInputLocksEditing} menuEntry autoModelMode={autoModeActive} />
             </div>
           )}
           {!poolMediaVisible && (
@@ -4239,7 +4239,7 @@ const effectiveModelIsAvailable = useMemo(() => (
           ref={poolMediaRef}
           className={`flex h-[34px] w-[34px] shrink-0 items-center justify-center ${poolMediaVisible ? '' : 'hidden'}`}
         >
-          <MediaModelPicker draftKey={draftKey} disabled={disabled || voiceInputLocksEditing} />
+          <MediaModelPicker draftKey={draftKey} disabled={disabled || voiceInputLocksEditing} autoModelMode={autoModeActive} />
         </div>
       </Tooltip>
     </div>
