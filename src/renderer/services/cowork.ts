@@ -1643,6 +1643,18 @@ class CoworkService {
     if (result.success) {
       this.setCurrentSessionStreaming(sessionId, false, 'stop_session_completed');
       store.dispatch(updateSessionStatus({ sessionId, status: 'idle' }));
+      // Manual stop must also land a terminal activity entry. The main process
+      // emits one via the activity channel, but the renderer-side stop IPC can
+      // win the race (or the main-process forward can be lost on reload); a
+      // lingering Thinking/Generating entry keeps RuntimeActivityTimeline
+      // spinning "thinking" with a ticking clock forever.
+      const currentActivity = store.getState().cowork.activityBySessionId[sessionId];
+      store.dispatch(setActivity({
+        sessionId,
+        runId: currentActivity?.runId,
+        stage: CoworkActivityStage.Completed,
+        timestamp: Date.now(),
+      }));
       this.queuedFollowUpCoordinator.handleSessionIdle(sessionId);
       this.logDiagnostic('info', `stop completed for session ${sessionId}.`);
       return true;

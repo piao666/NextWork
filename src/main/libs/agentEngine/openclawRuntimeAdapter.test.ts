@@ -4768,6 +4768,67 @@ test('stopSession finalizes streamed assistant metadata with the active model', 
   expect(session.status).toBe('idle');
 });
 
+test('stopSession emits a terminal activity entry so the timeline stops spinning', () => {
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: 'hello', timestamp: 1, metadata: {} },
+  ]);
+  session.status = 'running';
+
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.gatewayClient = {
+    start: () => {},
+    stop: () => {},
+    request: async () => ({ aborted: true }),
+  };
+  const activityListener = vi.fn();
+  adapter.on('activity', activityListener);
+
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  adapter.activeTurns.set(session.id, createActiveTurn(session.id, sessionKey, 'run-stop'));
+
+  adapter.stopSession(session.id);
+
+  // 没有这条终态 entry，RuntimeActivityTimeline 的"思考中"+计时器
+  // 在手动停止后会永久转下去（渲染只看 timeline 最后一条 entry 的 stage）。
+  expect(activityListener).toHaveBeenCalledWith({
+    sessionId: session.id,
+    runId: 'run-stop',
+    stage: 'completed',
+    timestamp: expect.any(Number),
+  });
+});
+
+test('stopSession falls back to a session-scoped abort when the run-scoped abort misses', async () => {
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: 'hello', timestamp: 1, metadata: {} },
+  ]);
+  session.status = 'running';
+
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const abortCalls: Array<Record<string, unknown>> = [];
+  adapter.gatewayClient = {
+    start: () => {},
+    stop: () => {},
+    request: async (method: string, params?: unknown) => {
+      if (method === 'chat.abort') {
+        abortCalls.push((params ?? {}) as Record<string, unknown>);
+        // run 级 abort miss：runId 已注销/冻结/引擎 retry 换新 runId 都会走到这里。
+        return { aborted: false };
+      }
+      return {};
+    },
+  };
+
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  adapter.activeTurns.set(session.id, createActiveTurn(session.id, sessionKey, 'run-stale'));
+
+  adapter.stopSession(session.id);
+
+  await vi.waitFor(() => expect(abortCalls).toHaveLength(2));
+  expect(abortCalls[0]).toEqual({ sessionKey, runId: 'run-stale' });
+  expect(abortCalls[1]).toEqual({ sessionKey, preserveSideRuns: true });
+});
+
 test('reconcileWithHistory: already in sync — skips replace', async () => {
   const { session, store, getReplaceCallCount } = createReconcileStore([
     { id: 'msg-1', type: 'user', content: 'Hello', timestamp: 1, metadata: {} },

@@ -5317,12 +5317,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       const client = this.gatewayClient;
       if (client) {
         console.log(`[OpenClawRuntime] user requested stop, aborting gateway run ${turn.runId}.`);
-        void client.request('chat.abort', {
-          sessionKey: turn.sessionKey,
-          runId: turn.runId,
-        }).catch((error) => {
-          console.warn('[OpenClawRuntime] Failed to abort chat run:', error);
-        });
+        this.abortGatewayChatRunWithFallback(client, turn);
       }
     } else {
       console.log(
@@ -5335,12 +5330,53 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // (e.g. from POPO/Telegram channels) don't re-create the ActiveTurn.
     this.stoppedSessions.set(sessionId, Date.now());
 
+    // The activity timeline only stops its spinner/timer on a terminal stage.
+    // Without this, a stop mid-stream (Thinking/Generating) leaves the renderer's
+    // RuntimeActivityTimeline "thinking" forever with a ticking clock.
+    this.emitActivity(sessionId, CoworkActivityStage.Completed, turn?.runId);
+
     this.cleanupSessionTurn(sessionId);
     this.approvalController.clearBySession(sessionId);
     this.store.updateSession(sessionId, { status: 'idle' });
     this.emitSessionStatus(sessionId, 'idle');
     this.emit('sessionStopped', sessionId);
     this.resolveTurn(sessionId);
+  }
+
+  /**
+   * chat.abort with a runId can silently miss (runId already deregistered,
+   * frozen during finalization, or an engine-side retry adopted a fresh runId).
+   * The renderer has already shown "stopped" at that point, so a missed abort
+   * leaves the engine running with no UI feedback. Fall back to a session-scoped
+   * abort (preserveSideRuns keeps btw side turns on their own stop button).
+   */
+  private abortGatewayChatRunWithFallback(client: GatewayClientLike, turn: ActiveTurn): void {
+    void (async () => {
+      try {
+        const result = await client.request<{ aborted?: boolean }>('chat.abort', {
+          sessionKey: turn.sessionKey,
+          runId: turn.runId,
+        });
+        if (result?.aborted) {
+          return;
+        }
+        console.warn(
+          `[OpenClawRuntime] run-scoped chat.abort missed run ${turn.runId}; `
+          + 'falling back to a session-scoped abort for session key '
+          + `${turn.sessionKey}.`,
+        );
+        const fallback = await client.request<{ aborted?: boolean }>('chat.abort', {
+          sessionKey: turn.sessionKey,
+          preserveSideRuns: true,
+        });
+        console.log(
+          '[OpenClawRuntime] session-scoped stop fallback completed; '
+          + `aborted=${fallback?.aborted ? 'yes' : 'no'}.`,
+        );
+      } catch (error) {
+        console.warn('[OpenClawRuntime] Failed to abort chat run:', error);
+      }
+    })();
   }
 
   private cancelTurnStartupIfStopped(sessionId: string, checkpoint: string): boolean {
