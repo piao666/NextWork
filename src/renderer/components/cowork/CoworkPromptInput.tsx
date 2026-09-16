@@ -3923,6 +3923,9 @@ const effectiveModelIsAvailable = useMemo(() => (
               }
 
               logPromptModelSelection('debug', `switched session ${sessionId} to ${patchedSession.modelOverride || modelRef}`);
+              // 手选已落库：把开关的 UI 手选态钉死（瞬态转正），外面按钮
+              // 按模型名显示（否则首页/新会话路径 override==默认仍显示 auto）。
+              setManualModelModeKey(manualModelModeContextKey);
               reportModelSelected(selectedModel, meta.group, 'session', currentAgentId, sessionId);
               if (currentAgent && agentModelIsInvalid) {
                 void agentService.updateAgent(currentAgent.id, { model: modelRef });
@@ -3951,7 +3954,11 @@ const effectiveModelIsAvailable = useMemo(() => (
             'debug',
             `persisting agent ${currentAgentId} model ${modelRef}; selector group is ${meta.group}; server model is ${selectedModel.isServerModel === true}`,
           );
-          await persistAgentModelSelection(selectedModel);
+          if (await persistAgentModelSelection(selectedModel)) {
+            // 首页路径：改的是 agent 默认模型本身，数据层仍"等于默认=auto"，
+            // 靠 UI 手选态让外面按钮显示模型名（切会话/重开会自动回 auto 派生态）。
+            setManualModelModeKey(manualModelModeContextKey);
+          }
           reportModelSelected(selectedModel, meta.group, 'agent', currentAgentId);
         }}
       />
