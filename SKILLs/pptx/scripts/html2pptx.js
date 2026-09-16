@@ -27,6 +27,7 @@
 
 const { chromium } = require('playwright');
 const path = require('path');
+const { fileURLToPath } = require('url');
 const sharp = require('sharp');
 
 const PT_PER_PX = 0.75;
@@ -117,12 +118,31 @@ function validateTextBoxPosition(slideData, bodyDimensions) {
   return errors;
 }
 
+// Helper: Resolve an image src/URL to a Windows-safe filesystem path.
+// Handles file:///C:/... (strip via fileURLToPath, which also percent-decodes
+// non-ASCII paths), absolute paths, and paths relative to the HTML file
+// (NOT process.cwd — the browser resolves them against the HTML's directory).
+function toFsPath(src, baseDir) {
+  if (typeof src === 'string' && src.startsWith('file://')) {
+    try {
+      return fileURLToPath(src);
+    } catch (e) {
+      // fall through to the heuristics below
+    }
+  }
+  if (typeof src !== 'string' || src.length === 0) {
+    return src;
+  }
+  if (path.isAbsolute(src)) {
+    return src;
+  }
+  return path.resolve(baseDir, src);
+}
+
 // Helper: Add background to slide
-async function addBackground(slideData, targetSlide, tmpDir) {
+async function addBackground(slideData, targetSlide, htmlDir) {
   if (slideData.background.type === 'image' && slideData.background.path) {
-    let imagePath = slideData.background.path.startsWith('file://')
-      ? slideData.background.path.replace('file://', '')
-      : slideData.background.path;
+    const imagePath = toFsPath(slideData.background.path, htmlDir);
     targetSlide.background = { path: imagePath };
   } else if (slideData.background.type === 'color' && slideData.background.value) {
     targetSlide.background = { color: slideData.background.value };
@@ -130,10 +150,10 @@ async function addBackground(slideData, targetSlide, tmpDir) {
 }
 
 // Helper: Add elements to slide
-function addElements(slideData, targetSlide, pres) {
+function addElements(slideData, targetSlide, pres, htmlDir) {
   for (const el of slideData.elements) {
     if (el.type === 'image') {
-      let imagePath = el.src.startsWith('file://') ? el.src.replace('file://', '') : el.src;
+      const imagePath = toFsPath(el.src, htmlDir);
       targetSlide.addImage({
         path: imagePath,
         x: el.position.x,
@@ -964,8 +984,9 @@ async function html2pptx(htmlFile, pres, options = {}) {
 
     const targetSlide = slide || pres.addSlide();
 
-    await addBackground(slideData, targetSlide, tmpDir);
-    addElements(slideData, targetSlide, pres);
+    const htmlDir = path.dirname(filePath);
+    await addBackground(slideData, targetSlide, htmlDir);
+    addElements(slideData, targetSlide, pres, htmlDir);
 
     return { slide: targetSlide, placeholders: slideData.placeholders };
   } catch (error) {
