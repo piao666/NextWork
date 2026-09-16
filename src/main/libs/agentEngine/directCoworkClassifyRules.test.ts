@@ -106,7 +106,7 @@ describe('matchClassificationRules · 精度护栏（必须落模型）', () => 
 describe('isLongTaskShaped · null 兜底门闸（0913 §九）', () => {
   // 精度优先契约同规则层：false upgrade 代价=延迟/成本，
   // miss 代价=null+flash 跑长任务的失败模式（§八第四场 58 步阵亡）。
-  // 门 = 长度≥12 且（任务动词 | 交付物名词）。
+  // 门 = （长度≥12 且 动词|名词）或（动词+名词同现）。
   test.each([
     '给我生成下周北京天气的，ppt文件要七天的', // §八第四场原消息：null→flash 的真实受害形态
     '帮我写一份项目季度总结报告',
@@ -114,13 +114,16 @@ describe('isLongTaskShaped · null 兜底门闸（0913 §九）', () => {
     'Create a presentation about the quarterly results',
     '下周北京天气的ppt文件要七天的，要有图表',
     '请分析这份用户增长数据并给出结论',
+    '帮我生成一个ppt文件', // 0916 实测：11 字符，null 后曾卡在 12 字长度门外跑 flash
+    '制作ppt', // 短显式命令：动词+名词同现
   ])('长任务形态「%s」→ true（null 时保守升 strong）', (prompt) => {
     expect(isLongTaskShaped(prompt)).toBe(true);
   });
 
   test.each([
     '你好', // 长度门
-    '翻译这句话', // 短翻译=simple 档，不该升
+    '翻译这句话', // 短消息只有动词无交付物名词
+    '这个ppt不错', // 短消息只有名词无任务动词（裸提及不升档）
     '北京今天天气怎么样？', // 纯主题提问：天气不在词表且长度不足
     '这部电影演得真不错，你觉得主演的表现如何呢', // 长度够但无任务动词/交付物名词
   ])('非任务形态「%s」→ false（null 时保持 default）', (prompt) => {

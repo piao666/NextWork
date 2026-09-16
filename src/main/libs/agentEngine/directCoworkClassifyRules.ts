@@ -83,8 +83,13 @@ const ANAPHORA_CHANGE_RE = new RegExp(
 // at 58 steps; long-null-flash is the worst combination in the system.
 // Same precision-over-recall contract as the rule layer: a false upgrade
 // costs latency/money, a missed one reruns the flash-tier failure mode.
-// Gate = length AND (task verb | deliverable noun); bare questions that
-// merely mention a topic miss.
+// Gate = (length≥12 AND (task verb | deliverable noun)) OR (task verb AND
+// deliverable noun). The second arm (2026-09-16 live incident
+// 「帮我生成一个ppt文件」= 11 chars) keeps explicit short commands inside:
+// null+flash on a real task is the §八 failure mode, and a verb+noun pair
+// ("生成…文件"/"制作ppt") is an explicit command shape — bare questions that
+// merely mention a topic ("这个ppt不错") carry a noun without a task verb and
+// still miss.
 const MIN_LONG_TASK_CHARS = 12;
 const LONG_TASK_VERBS = [
   '生成', '制作', '创建', '编写', '撰写', '翻译', '总结', '分析',
@@ -97,18 +102,19 @@ const LONG_TASK_NOUNS = [
   '方案', '脚本', '代码', '网页', '网站', '应用', '视频', '音频', '图片',
   '简历', '邮件', '文案', '说明书', '教程', '手册', '大纲',
 ];
-const LONG_TASK_RE = new RegExp(
-  `${LONG_TASK_VERBS.join('|')}|${LONG_TASK_NOUNS.join('|')}`,
-  'i',
-);
+const LONG_TASK_VERB_RE = new RegExp(LONG_TASK_VERBS.join('|'), 'i');
+const LONG_TASK_NOUN_RE = new RegExp(LONG_TASK_NOUNS.join('|'), 'i');
 
 /** True when a null classify verdict should conservatively take the strong
  * tier (long deliverable task shape). Never a pin — the next successful
  * classification overrides it. */
 export function isLongTaskShaped(prompt: string): boolean {
   const text = prompt?.trim() ?? '';
-  if (text.length < MIN_LONG_TASK_CHARS) return false;
-  return LONG_TASK_RE.test(text);
+  if (!text) return false;
+  const hitVerb = LONG_TASK_VERB_RE.test(text);
+  const hitNoun = LONG_TASK_NOUN_RE.test(text);
+  if (text.length >= MIN_LONG_TASK_CHARS) return hitVerb || hitNoun;
+  return hitVerb && hitNoun;
 }
 
 /** Cheap pre-gate for the ledger read: only anaphora-shaped prompts pay
