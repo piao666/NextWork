@@ -3035,9 +3035,8 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(agentsMd).not.toContain('## Automations - Be Proactive');
     expect(agentsMd).not.toContain('Commit and push your own changes.');
     expect(agentsMd).toContain('## 产品身份');
-    // 托管段本来就含 `## Scheduled Tasks`（由 buildScheduledTaskEnginePrompt 注入），
-    // 这里要保的是"迁移后只注入一份"——旧工作区里那份必须被清掉、不能叠加。
-    expect(agentsMd.match(/## Scheduled Tasks/g)).toHaveLength(1);
+    // Scheduled-task policy is turn-specific and must not survive in the managed workspace prompt.
+    expect(agentsMd.match(/## Scheduled Tasks/g)).toBeNull();
   });
 
   test('enables managed OpenClaw tool loop detection', async () => {

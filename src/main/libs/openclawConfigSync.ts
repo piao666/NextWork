@@ -3,7 +3,6 @@ import { app } from 'electron';
 import fs from 'fs';
 import path from 'path';
 
-import { buildScheduledTaskEnginePrompt } from '../../scheduledTask/enginePrompt';
 import { AgentId, DefaultAgentProfile } from '../../shared/agent';
 import { NEXTWORK_IDENTITY_POLICY_PROMPT } from '../../shared/branding/identityPrompt';
 import {
@@ -403,7 +402,7 @@ const MANAGED_MULTISTEP_PLAN_DISCIPLINE_PROMPT = [
   '- If a data source fails and you switch sources, record the switch in your response text in one line ("source A failed: <reason>; switching to B") and continue. Do not re-enumerate source options in thinking on every retry.',
 ].join('\n');
 
-const resolveSkillCreationPath = (): string => {
+const _resolveSkillCreationPath = (): string => {
   const skillsDir = path.join(app.getPath('userData'), 'SKILLs');
   const home = app.getPath('home');
   const prefix = home.endsWith(path.sep) ? home : home + path.sep;
@@ -413,7 +412,7 @@ const resolveSkillCreationPath = (): string => {
   return compacted.replace(/\\/g, '/');
 };
 
-const buildManagedSkillCreationPrompt = (skillsDirPath: string): string => [
+const _buildManagedSkillCreationPrompt = (skillsDirPath: string): string => [
   '## Skill Creation',
   '',
   'When the user asks you to create a new skill, you MUST place it under the LobsterAI skills directory:',
@@ -462,7 +461,7 @@ const MANAGED_WEATHER_TOOL_POLICY_PROMPT = [
   '- 用户已经说了城市就直接查，不要再确认一遍。',
 ].join('\n');
 
-const MANAGED_PPTX_BUILD_PROMPT = [
+const _MANAGED_PPTX_BUILD_PROMPT = [
   '## PPTX Build Path',
   '',
   'The pptx skill teaches the HTML slide route, but the bundled html2pptx.js validator is strict:',
@@ -477,7 +476,7 @@ const MANAGED_PPTX_BUILD_PROMPT = [
   '  reject anything else, so a loose first draft only buys a rewrite loop.',
 ].join('\n');
 
-const MANAGED_DELIVERABLE_LINKS_PROMPT = [
+const _MANAGED_DELIVERABLE_LINKS_PROMPT = [
   '## Deliverable File Links',
   '',
   'When a turn creates or updates user-facing deliverable files (documents, spreadsheets,',
@@ -590,7 +589,7 @@ const MANAGED_DINGTALK_MESSAGING_PROMPT = [
   '**没有钉钉工具 = 钉钉未连接（最高优先级）**：用户要求任何钉钉操作（发消息/发文件/查待办/查日程/搜群…）而你的工具列表里**没有** `dingtalk_call`/`dingtalk_list_servers` 时，唯一正确的做法是告诉用户：钉钉还没连接或授权已失效，请到「连接器」页找到钉钉卡片点「连接」重新扫码，完成后再试。**禁止**用浏览器、AppleScript、pyautogui、桌面自动化或任何 GUI 方式去操作钉钉客户端凑合完成；**禁止**引导用户开启辅助功能/屏幕录制等系统权限来绕行；也**禁止**把"工具不存在"说成"暂不支持该功能"。**注意：B 轨 dingtalk-* 技能文档存在 ≠ 已连接**——没有 A 轨工具时不要因为提示词里有 dws 命令映射表就直接跑 `dws` 命令碰运气；先如实告知未连接、指路连接器。工具在但调用报鉴权错（401/请重新扫码/会话已断开/token 失效）时同样按此处理：如实告知 + 指路重连，不要换姿势反复重试。',
 ].join('\n');
 
-const MANAGED_MATH_FORMAT_PROMPT = [
+const _MANAGED_MATH_FORMAT_PROMPT = [
   '## Math Formula Formatting',
   '',
   'The LobsterAI app chat renders TeX formulas with KaTeX.',
@@ -606,7 +605,7 @@ const MANAGED_MATH_FORMAT_PROMPT = [
   '  render TeX — use readable plain-text notation there.',
 ].join('\n');
 
-const MANAGED_MEMORY_POLICY_PROMPT = [
+const _MANAGED_MEMORY_POLICY_PROMPT = [
   '## Memory Policy',
   '',
   '**Write before you confirm.** When the user expresses any intent to persist information',
@@ -4103,18 +4102,8 @@ export class OpenClawConfigSync {
       // in openclaw.json, so we no longer embed the skills routing prompt here.
       sections.push(MANAGED_MULTISTEP_PLAN_DISCIPLINE_PROMPT);
       sections.push(MANAGED_ASK_BEFORE_ASSUME_PROMPT);
-      sections.push(MANAGED_DELIVERABLE_LINKS_PROMPT);
-      sections.push(MANAGED_PPTX_BUILD_PROMPT);
       sections.push(MANAGED_DINGTALK_RECEIPT_FIDELITY_PROMPT);
       sections.push(MANAGED_DINGTALK_MESSAGING_PROMPT);
-      sections.push(MANAGED_MATH_FORMAT_PROMPT);
-      sections.push(MANAGED_MEMORY_POLICY_PROMPT);
-      sections.push(buildManagedSkillCreationPrompt(resolveSkillCreationPath()));
-
-      const scheduledTaskPrompt = buildScheduledTaskEnginePrompt().replaceAll(MARKER, '');
-      if (scheduledTaskPrompt) {
-        sections.push(scheduledTaskPrompt);
-      }
 
       // Read existing file once to avoid TOCTOU issues
       let existingContent = '';
