@@ -503,7 +503,7 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
     <div className="pb-3" role="tree" aria-label={i18nService.t('myAgentSidebarTitle')}>
       {hasPinnedAgents && (
         <div className="space-y-0.5">
-          <div className="sticky top-0 z-30 -ml-[6px] flex h-10 w-[calc(100%+12px)] items-center bg-surface-raised pl-3 pr-1">
+          <div className="sticky top-0 z-30 -ml-[6px] flex h-10 w-[calc(100%+12px)] items-center bg-[#F3F4F6] pl-3 pr-1 dark:bg-surface-raised">
             <h2 className="min-w-0 truncate text-sm font-normal text-secondary">
               {i18nService.t('myAgentSidebarPinned')}
             </h2>

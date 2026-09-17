@@ -11,6 +11,7 @@ import {
   AppUpdateStatus,
   isManualDownloadUrl,
 } from '../shared/appUpdate/constants';
+import { ASK_USER_QUESTION_TOOL_NAME } from '../shared/cowork/constants';
 import {
   LibraryNavigationEvent,
   LibrarySourceFilter,
@@ -27,12 +28,11 @@ import EngineFailureOverlay from './components/cowork/EngineFailureOverlay';
 import { useEnterpriseLogo } from './components/EnterpriseLogo';
 import HarnessBadge from './components/HarnessBadge';
 import LibraryView from './components/library/LibraryView';
+import { LoginView } from './components/login';
 import NewUserOnboardingOverlay, {
   NewUserOnboardingStep,
   type NewUserOnboardingStep as NewUserOnboardingStepType,
 } from './components/NewUserOnboardingOverlay';
-import { LoginView } from './components/login';
-import WelcomeDialog from './components/WelcomeDialog';
 import { ScheduledTasksView } from './components/scheduledTasks';
 import Settings, { type SettingsOpenOptions } from './components/Settings';
 import Sidebar from './components/Sidebar';
@@ -54,6 +54,7 @@ import {
 } from './components/update/appUpdateInteractionState';
 import AppUpdateModal from './components/update/AppUpdateModal';
 import { shouldShowAppUpdateNotice } from './components/update/appUpdateNoticeState';
+import WelcomeDialog from './components/WelcomeDialog';
 import WindowsAppTitleBar from './components/window/WindowsAppTitleBar';
 import WindowTitleBar from './components/window/WindowTitleBar';
 import { defaultConfig, getProviderDisplayName, ShortcutAction } from './config';
@@ -295,7 +296,22 @@ const initPassRunningRef = useRef(false);
   const isLoggedIn = isPortalLoggedIn || isCustomLoggedIn;
 
   const { logoUrl, systemName } = useEnterpriseLogo();
+  const [appVersion, setAppVersion] = useState('');
   const isWindows = platform === 'win32';
+
+  useEffect(() => {
+    let cancelled = false;
+    void window.electron.appInfo.getVersion()
+      .then((version) => {
+        if (!cancelled) setAppVersion(version.trim());
+      })
+      .catch((error) => {
+        console.warn('[App] failed to load application version:', error);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const isLoginRequired = enterpriseConfig?.ui?.login !== 'hide' && !isLoggedIn;
   const [minimizedPermissionIds, setMinimizedPermissionIds] = useState<string[]>([]);
@@ -1596,8 +1612,8 @@ useEffect(() => {
   }, [finishNewUserOnboarding, newUserOnboardingStep, showToast]);
 
   const handlePermissionResponse = useCallback(async (result: CoworkPermissionResult) => {
-    if (!pendingPermission) return;
-    await coworkService.respondToPermission(pendingPermission.requestId, result);
+    if (!pendingPermission) return false;
+    return coworkService.respondToPermission(pendingPermission.requestId, result);
   }, [pendingPermission]);
 
   const handleMinimizePermission = useCallback(() => {
@@ -2026,23 +2042,17 @@ useEffect(() => {
   const permissionModal = useMemo(() => {
     if (!pendingPermission) return null;
 
-    // AskUserQuestion 且包含多个问题时使用向导式组件。
-    const isQuestionTool = pendingPermission.toolName === 'AskUserQuestion';
-    if (isQuestionTool && pendingPermission.toolInput) {
-      const rawQuestions = (pendingPermission.toolInput as Record<string, unknown>).questions;
-      const hasMultipleQuestions = Array.isArray(rawQuestions) && rawQuestions.length > 1;
-
-      if (hasMultipleQuestions) {
-        return (
-          <CoworkQuestionWizard
-            key={pendingPermission.requestId}
-            permission={pendingPermission}
-            onRespond={handlePermissionResponse}
-            onMinimize={handleMinimizePermission}
-            hidden={isPendingPermissionMinimized}
-          />
-        );
-      }
+    // Structured questions are user input, not execution permissions.
+    if (pendingPermission.toolName === ASK_USER_QUESTION_TOOL_NAME) {
+      return (
+        <CoworkQuestionWizard
+          key={pendingPermission.requestId}
+          permission={pendingPermission}
+          onRespond={handlePermissionResponse}
+          onMinimize={handleMinimizePermission}
+          hidden={isPendingPermissionMinimized}
+        />
+      );
     }
 
     // 其他情况使用原有的权限模态框。
@@ -2088,7 +2098,8 @@ useEffect(() => {
       isOverlayActive={isOverlayActive}
       isSidebarCollapsed={isSidebarCollapsed}
       sidebarWidth={sidebarWidth}
-      logoUrl={logoUrl}
+      systemName={systemName}
+      appVersion={appVersion}
       onToggleSidebar={canUseWindowsTopBarActions ? handleToggleSidebar : undefined}
       onNewChat={canUseWindowsCollapsedTopBarActions ? handleNewChat : undefined}
       sidebarToggleLabel={isSidebarCollapsed ? i18nService.t('expand') : i18nService.t('collapse')}
@@ -2199,6 +2210,7 @@ if (ENABLE_OFFICIAL_FIRST_RUN_WELCOME && privacyAgreed === false) {
           onShowLogin={handleShowLogin}
           onShowSettings={handleShowSettings}
           systemName={systemName}
+          appVersion={appVersion}
           logoUrl={logoUrl}
           activeView={mainView}
           onShowSkills={handleShowSkills}
@@ -2220,7 +2232,9 @@ if (ENABLE_OFFICIAL_FIRST_RUN_WELCOME && privacyAgreed === false) {
           <div
             data-skin-cowork-frame={mainView === 'cowork' ? 'true' : undefined}
             data-skin-management-frame={mainView !== 'cowork' ? 'true' : undefined}
-            className="relative h-full min-h-0 rounded-xl border border-border bg-background dark:bg-[#0F1117] overflow-hidden"
+            className={`relative h-full min-h-0 bg-background dark:bg-[#0F1117] overflow-hidden ${
+              isWindows ? '' : 'rounded-xl border border-border'
+            }`}
           >
             <div className="flex h-full flex-col">
               <div className="flex-1 min-h-0">

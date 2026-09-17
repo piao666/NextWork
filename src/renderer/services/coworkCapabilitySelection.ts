@@ -32,6 +32,18 @@ export const resolveCoworkRuntimeSkillFilter = (
   return agentId === AgentId.Main ? [] : undefined;
 };
 
+export const shouldAllowAutomaticSkillRouting = (
+  agentId: string,
+  runtimeSkillIds: string[],
+  kitIds: string[],
+  isPlanMode: boolean,
+): boolean => (
+  agentId === AgentId.Main
+  && !isPlanMode
+  && runtimeSkillIds.length === 0
+  && kitIds.length === 0
+);
+
 export const buildCoworkCapabilitySelection = (
   skillIds: string[],
   kitIds: string[],

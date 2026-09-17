@@ -16,6 +16,7 @@ import { coworkService } from '../../services/cowork';
 import {
   buildCoworkCapabilitySelection,
   resolveCoworkRuntimeSkillFilter,
+  shouldAllowAutomaticSkillRouting,
 } from '../../services/coworkCapabilitySelection';
 import { resolveFriendlyCoworkErrorText } from '../../services/coworkErrorDisplay';
 import { i18nService } from '../../services/i18n';
@@ -802,6 +803,12 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         effectiveRuntimeSkillIds,
         isPlanMode,
       );
+      const allowAutomaticSkillRouting = shouldAllowAutomaticSkillRouting(
+        startAgentId,
+        runtimeSkillIds,
+        sessionKitIds,
+        isPlanMode,
+      );
       if (isPlanMode && (directSkillIds.length > 0 || runtimeSkillIds.length > 0 || sessionKitIds.length > 0)) {
         logCoworkViewModel('suppressed selected capabilities for a plan-mode start turn');
       }
@@ -816,7 +823,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       // 但会话本身要先落库 —— 旧实现只在 renderer 内存里建 `temp-` 会话，左侧
       // 列表要等 promote 才看得到，重启则直接丢失（2026-09-15 用户实测）。
       // 落库失败就退回内存 temp 会话，不让它挡住对话本身。
-      const directEligible = directEligibleForSend({
+      const directEligible = !allowAutomaticSkillRouting && directEligibleForSend({
         imageAttachments,
         mediaReferences,
         selectedTextSnippets,
@@ -945,6 +952,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         systemPrompt: combinedSystemPrompt,
         activeSkillIds: displayDirectSkillIds.length > 0 ? displayDirectSkillIds : undefined,
         runtimeSkillIds: runtimeSkillFilter,
+        allowAutomaticSkillRouting,
         kitIds: displayKitIds.length > 0 ? displayKitIds : undefined,
         kitReferences: displayKitIds.length > 0 ? kitReferences : undefined,
         resolvedKitCapabilities: displayKitIds.length > 0 ? resolvedKitCapabilities : undefined,
@@ -1179,6 +1187,12 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         systemPrompt: combinedSystemPrompt,
         activeSkillIds: displayDirectSkillIds.length > 0 ? displayDirectSkillIds : undefined,
         runtimeSkillIds: runtimeSkillFilter,
+        allowAutomaticSkillRouting: shouldAllowAutomaticSkillRouting(
+          continueAgentId,
+          runtimeSkillIds,
+          sessionKitIds,
+          isPlanMode,
+        ),
         kitIds: displayKitIds.length > 0 ? displayKitIds : undefined,
         kitReferences: displayKitIds.length > 0 ? kitReferences : undefined,
         resolvedKitCapabilities: displayKitIds.length > 0 ? resolvedKitCapabilities : undefined,
@@ -1221,7 +1235,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       return;
     }
     await coworkService.stopSession(currentSession.id);
-  }, [currentSession]);
+  }, [currentSession, dispatch]);
 
   // Get selected quick action
   const selectedAction = React.useMemo(() => {

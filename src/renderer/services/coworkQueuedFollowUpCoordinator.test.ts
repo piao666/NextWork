@@ -97,6 +97,23 @@ describe('CoworkQueuedFollowUpCoordinator', () => {
     expect(harness.getCoworkState().pendingSteers['session-a']).toBeUndefined();
   });
 
+  test('preserves automatic Skill routing for a queued follow-up', async () => {
+    const harness = createHarness();
+    harness.enqueue({
+      ...makeSteer('steer-auto'),
+      runtimeSkillIds: [],
+      allowAutomaticSkillRouting: true,
+    });
+
+    harness.coordinator.handleSessionCompleted('session-a');
+
+    await vi.waitFor(() => expect(harness.continueSession).toHaveBeenCalledTimes(1));
+    expect(harness.continueSession).toHaveBeenCalledWith(expect.objectContaining({
+      runtimeSkillIds: [],
+      allowAutomaticSkillRouting: true,
+    }));
+  });
+
   test('processes queued follow-ups one at a time in FIFO order', async () => {
     const harness = createHarness();
     harness.enqueue(makeSteer('steer-1'));

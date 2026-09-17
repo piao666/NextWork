@@ -1,0 +1,55 @@
+diff --git a/src/shared/text/assistant-visible-text.ts b/src/shared/text/assistant-visible-text.ts
+--- a/src/shared/text/assistant-visible-text.ts
++++ b/src/shared/text/assistant-visible-text.ts
+@@ -43,8 +43,8 @@ const TOOL_CALL_TAG_NAMES = new Set([
+   "function_response",
+   "function",
+   "tool_calls",
+-  "antml:invoke",
+-  "antml:parameter",
++  "invoke",
++  "parameter",
+ ]);
+ const TOOL_CALL_JSON_PAYLOAD_START_RE =
+   /^(?:\s+[A-Za-z_:][-A-Za-z0-9_:.]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))*\s*(?:\r?\n\s*)?[[{]/;
+@@ -100,7 +100,10 @@ function parseXmlTagAt(text: string, start: number): ParsedToolCallTag | null {
+     cursor += 1;
+   }
+ 
+-  const tagName = normalizeLowercaseStringOrEmpty(text.slice(nameStart, cursor));
++  const rawTagName = normalizeLowercaseStringOrEmpty(text.slice(nameStart, cursor));
++  const tagName = rawTagName.startsWith("antml:")
++    ? rawTagName.slice("antml:".length)
++    : rawTagName;
+   if (!isToolCallBoundary(text[cursor])) {
+     return null;
+   }
+@@ -427,7 +430,7 @@ export function stripToolCallXmlTags(
+       const shouldDetectXmlPayload =
+         tag.tagName === "tool_call" ||
+         tag.tagName === "function" ||
+-        tag.tagName === "antml:invoke" ||
++        tag.tagName === "invoke" ||
+         ((options.stripFunctionCallsXmlPayloads === true ||
+           shouldStripPluralWrapperBeforeResponse) &&
+           isPluralToolCallWrapper);
+diff --git a/src/agents/embedded-agent-helpers.sanitizeuserfacingtext.test.ts b/src/agents/embedded-agent-helpers.sanitizeuserfacingtext.test.ts
+--- a/src/agents/embedded-agent-helpers.sanitizeuserfacingtext.test.ts
++++ b/src/agents/embedded-agent-helpers.sanitizeuserfacingtext.test.ts
+@@ -368,6 +368,16 @@ describe("sanitizeUserFacingText", () => {
+     expect(sanitizeUserFacingText(input)).toBe("Before\n\nAfter");
+   });
+ 
++  it("strips Anthropic-namespaced XML function-call wrappers", () => {
++    const input = [
++      "Before",
++      '<antml:function_calls><antml:invoke name="exec"><antml:parameter name="command">Get-ChildItem</antml:parameter></antml:invoke></antml:function_calls>',
++      "After",
++    ].join("\n");
++
++    expect(sanitizeUserFacingText(input)).toBe("Before\n\nAfter");
++  });
++
+   it("strips workflow function response wrappers before user-facing delivery", () => {
+     const input = [
+       "Before",

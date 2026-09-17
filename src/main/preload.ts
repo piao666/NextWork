@@ -64,6 +64,7 @@ import {
 } from '../shared/cowork/constants';
 import type { CoworkSearchMessageCursor } from '../shared/cowork/search';
 import { DataMigrationIpc } from '../shared/dataMigration/constants';
+import { DingtalkDiagnosticsIpcChannel } from '../shared/diagnostics/constants';
 import { DialogIpc } from '../shared/dialog/constants';
 import { DshIpcChannel } from '../shared/dshEngine/constants';
 import {
@@ -101,7 +102,6 @@ import {
   LocalWebServicesIpc,
 } from '../shared/localWebServices/constants';
 import { McpIpcChannel } from '../shared/mcp/constants';
-import { DingtalkDiagnosticsIpcChannel } from '../shared/diagnostics/constants';
 import { OpenClawEngineIpc } from '../shared/openclawEngine/constants';
 import { PermissionIpcChannel } from '../shared/permissions/constants';
 import type { Platform } from '../shared/platform';
@@ -536,6 +536,7 @@ contextBridge.exposeInMainWorld('electron', {
       title?: string;
       activeSkillIds?: string[];
       runtimeSkillIds?: string[];
+      allowAutomaticSkillRouting?: boolean;
       kitIds?: string[];
       kitReferences?: KitReference[];
       resolvedKitCapabilities?: ResolvedKitCapabilities;
@@ -553,6 +554,7 @@ contextBridge.exposeInMainWorld('electron', {
       systemPrompt?: string;
       activeSkillIds?: string[];
       runtimeSkillIds?: string[];
+      allowAutomaticSkillRouting?: boolean;
       kitIds?: string[];
       kitReferences?: KitReference[];
       resolvedKitCapabilities?: ResolvedKitCapabilities;

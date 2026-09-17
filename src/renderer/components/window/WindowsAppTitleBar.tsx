@@ -1,6 +1,8 @@
+import { MagnifyingGlassIcon } from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect } from 'react';
 
-import { useIsDark, WebpLogo } from '../EnterpriseLogo';
+import { i18nService } from '../../services/i18n';
+import { CoworkTaskSearchRequestSource, CoworkUiEvent } from '../cowork/constants';
 import ComposeIcon from '../icons/ComposeIcon';
 import SidebarToggleIcon from '../icons/SidebarToggleIcon';
 import WindowTitleBar from './WindowTitleBar';
@@ -9,7 +11,8 @@ interface WindowsAppTitleBarProps {
   isOverlayActive?: boolean;
   isSidebarCollapsed?: boolean;
   sidebarWidth?: number;
-  logoUrl?: string | null;
+  systemName?: string | null;
+  appVersion?: string;
   onToggleSidebar?: () => void;
   onNewChat?: () => void;
   sidebarToggleLabel?: string;
@@ -21,14 +24,14 @@ const WindowsAppTitleBar: React.FC<WindowsAppTitleBarProps> = ({
   isOverlayActive = false,
   isSidebarCollapsed = false,
   sidebarWidth = 244,
-  logoUrl,
+  systemName,
+  appVersion,
   onToggleSidebar,
   onNewChat,
   sidebarToggleLabel,
   newChatLabel,
   updateBadge,
 }) => {
-  const isDark = useIsDark();
   useEffect(() => {
     if (window.electron.platform !== 'win32') return;
 
@@ -52,6 +55,12 @@ const WindowsAppTitleBar: React.FC<WindowsAppTitleBarProps> = ({
     onNewChat?.();
   }, [isSidebarCollapsed, onNewChat]);
 
+  const handleSearchClick = useCallback(() => {
+    window.dispatchEvent(new CustomEvent(CoworkUiEvent.ShortcutSearch, {
+      detail: { source: CoworkTaskSearchRequestSource.WindowsTitleBar },
+    }));
+  }, []);
+
   if (window.electron.platform !== 'win32') {
     return null;
   }
@@ -59,66 +68,73 @@ const WindowsAppTitleBar: React.FC<WindowsAppTitleBarProps> = ({
   return (
     <div
       data-skin-app-titlebar="true"
-      className="draggable flex h-12 shrink-0 items-center justify-between bg-surface-raised pl-3 pr-3 py-3"
+      className="draggable flex h-[78px] shrink-0 items-start justify-between bg-background pr-3"
     >
       <div
-        className={`flex h-full shrink-0 items-start ${isSidebarCollapsed ? 'gap-1' : ''}`}
-        style={isSidebarCollapsed ? undefined : { width: Math.max(0, sidebarWidth - 24), justifyContent: 'flex-end' }}
+        className={`flex h-full shrink-0 ${
+          isSidebarCollapsed ? 'items-start gap-1 pl-3 pt-5' : 'flex-col bg-[#F3F4F6] px-3 pt-5 dark:bg-surface-raised'
+        }`}
+        style={isSidebarCollapsed ? undefined : { width: sidebarWidth }}
       >
-        <div className="flex shrink-0 items-center gap-2 w-full">
+        <div className="flex h-4 w-full shrink-0 items-center justify-end">
           {(onToggleSidebar || onNewChat || updateBadge) && (
-            <div
-              className={`non-draggable flex shrink-0 items-center gap-1 w-full ${
-                (onToggleSidebar || onNewChat) && (updateBadge || !isSidebarCollapsed)
-                  ? 'justify-between'
-                  : 'justify-end'
-              }`}
-            >
-              {!isSidebarCollapsed && (
-                <div className="flex shrink-0 items-center gap-[9px] min-w-0">
-                  {logoUrl ? (
-                    <WebpLogo
-                      iconUrl={logoUrl}
-                      style={{ width: 'auto', height: 'auto', maxHeight: 36, maxWidth: 208, objectFit: 'contain' }}
-                    />
-                  ) : (
-                    <img
-                      src={`${import.meta.env.BASE_URL}secondaryhomeicon-${isDark ? 'black' : 'white'}.png`}
-                      alt=""
-                      style={{ width: 'auto', height: 'auto', maxHeight: 36, maxWidth: 208, objectFit: 'contain' }}
-                      draggable={false}
-                    />
-                  )}
-                </div>
-              )}
-              {updateBadge}
-              {onToggleSidebar && (
-                <button
-                  type="button"
-                  onClick={onToggleSidebar}
-                  className="h-8 w-8 inline-flex items-center justify-center rounded-lg text-secondary transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
-                  aria-label={sidebarToggleLabel}
-                  title={sidebarToggleLabel}
-                >
-                  <SidebarToggleIcon className="h-4 w-4" isCollapsed={isSidebarCollapsed} />
-                </button>
-              )}
-              {onNewChat && (
-                <button
-                  type="button"
-                  onClick={handleNewChatClick}
-                  className="h-8 w-8 inline-flex items-center justify-center rounded-lg text-secondary transition-colors hover:bg-surface focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
-                  aria-label={newChatLabel}
-                  title={newChatLabel}
-                >
-                  <ComposeIcon className="h-4 w-4" />
-                </button>
-              )}
+            <div className="non-draggable flex shrink-0 items-center gap-2">
+              <div className="flex shrink-0 items-center gap-2">
+                {updateBadge}
+                {onToggleSidebar && (
+                  <button
+                    type="button"
+                    onClick={onToggleSidebar}
+                    className="inline-flex h-4 w-4 items-center justify-center text-secondary transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+                    aria-label={sidebarToggleLabel}
+                    title={sidebarToggleLabel}
+                  >
+                    <SidebarToggleIcon className="h-4 w-4" isCollapsed={isSidebarCollapsed} />
+                  </button>
+                )}
+                {!isSidebarCollapsed && (
+                  <button
+                    type="button"
+                    onClick={handleSearchClick}
+                    className="inline-flex h-4 w-4 shrink-0 items-center justify-center text-secondary transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+                    aria-label={i18nService.t('search')}
+                    title={i18nService.t('search')}
+                  >
+                    <MagnifyingGlassIcon className="h-4 w-4" />
+                  </button>
+                )}
+                {onNewChat && (
+                  <button
+                    type="button"
+                    onClick={handleNewChatClick}
+                    className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-secondary transition-colors hover:bg-surface focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+                    aria-label={newChatLabel}
+                    title={newChatLabel}
+                  >
+                    <ComposeIcon className="h-4 w-4" />
+                  </button>
+                )}
+              </div>
             </div>
           )}
         </div>
+        {!isSidebarCollapsed && (
+          <div className="mt-1 flex h-[38px] min-w-0 flex-col gap-1 self-stretch pl-2">
+            <span
+              className="truncate text-[18px] font-bold leading-[22px] text-[#181818] dark:text-foreground"
+              title={systemName ?? undefined}
+            >
+              {systemName || i18nService.t('cowork')}
+            </span>
+            {appVersion && (
+              <span className="truncate text-xs font-normal leading-3 text-[#797979] dark:text-secondary">
+                {appVersion}
+              </span>
+            )}
+          </div>
+        )}
       </div>
-      <WindowTitleBar inline isOverlayActive={isOverlayActive} />
+      <WindowTitleBar inline isOverlayActive={isOverlayActive} className="mt-2" />
     </div>
   );
 };

@@ -25,7 +25,7 @@ Use the web-search skill when you need:
 
 - **Current information** - Events, news, or data after January 2025
 - **Latest documentation** - Up-to-date framework/library docs (React 19, Next.js 15, etc.)
-- **Real-time data** - Stock prices, weather, sports scores, etc.
+- **Real-time data** - Stock prices, sports scores, exchange rates, etc.
 - **Fact verification** - Check current status of projects, companies, or technologies
 - **Recent discussions** - Community opinions, GitHub issues, Stack Overflow answers
 - **Product comparisons** - Latest reviews and comparisons

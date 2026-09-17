@@ -1,5 +1,3 @@
-import { finishCoworkTurn, coworkTrace, markCoworkTurnStart } from './coworkTrace';
-import { recordGatewayConnectionEvent } from './gatewayConnectionDiagnostics';
 import { randomUUID } from 'crypto';
 import { app, BrowserWindow } from 'electron';
 import { EventEmitter } from 'events';
@@ -41,18 +39,13 @@ import {
   normalizeCoworkBtwQuestion,
 } from '../../../shared/cowork/btw';
 import {
+  ASK_USER_QUESTION_TOOL_NAME,
   type CoworkActivityEvent,
   CoworkActivityStage,
   CoworkIpcChannel,
-  DIRECT_REPLAY_PROMPT_MARKER,
   type CoworkSessionsChangedPayload,
+  DIRECT_REPLAY_PROMPT_MARKER,
 } from '../../../shared/cowork/constants';
-import {
-  CITY_CLARIFY_REPLY,
-  isCityClarifyGateEnabled,
-  isWeatherQueryWithoutCity,
-  pendingCityClarifications,
-} from './clarifyGate';
 import {
   buildCoworkErrorDetail,
   type CoworkErrorDetail,
@@ -140,26 +133,6 @@ import { buildOpenClawLocalTimeContextPrompt } from '../openclawLocalTimeContext
 import { resolveOpenClawThinkingLevelForModel } from '../openclawModelThinkingLevels';
 import { consumeRecentOpenClawTokenProxyQuotaError, getOpenClawTokenProxyPort } from '../openclawTokenProxy';
 import {
-  classifyDirectComplexityRace,
-  DEFAULT_CLASSIFY_TIMEOUT_MS,
-  DIRECT_STRONG_TIER_MODEL,
-  type ClassifyDirectRaceResult,
-  isEngineRouteTierEnabled,
-  resolveClassifyExtraBody,
-  resolveClassifyModel,
-} from './directCoworkClassify';
-import {
-  isLongTaskShaped,
-  isShortAnaphoraShaped,
-  matchClassificationRules,
-  type ClassificationRuleHit,
-} from './directCoworkClassifyRules';
-import {
-  appendRoutingLedgerEntry,
-  classifyNullReason,
-  readLastRoutingVerdictBySession,
-} from './routingLedger';
-import {
   findRedundantFinalPrefixMessageId,
   findReusableCommittedAssistantMessageId,
   findReusableFinalAssistantMessageId,
@@ -168,6 +141,12 @@ import {
   resolveChannelSessionNextStatus,
   resolveChannelSessionTerminalStatus,
 } from './channelSessionRunStatus';
+import {
+  CITY_CLARIFY_REPLY,
+  isCityClarifyGateEnabled,
+  isWeatherQueryWithoutCity,
+  pendingCityClarifications,
+} from './clarifyGate';
 import { AgentLifecyclePhase, type AgentLifecyclePhase as AgentLifecyclePhaseValue } from './constants';
 import {
   buildCoworkContinuityCapsule,
@@ -177,11 +156,28 @@ import {
   formatCoworkMiniContinuityCapsuleBridge,
 } from './coworkContinuityCapsule';
 import { buildCoworkTopKEvidenceBridgeResult } from './coworkTopKEvidence';
+import { coworkTrace, finishCoworkTurn, markCoworkTurnStart } from './coworkTrace';
 import { buildCoworkWorkspaceRehydrationBridge } from './coworkWorkspaceRehydration';
 import {
   extractCronDeliveredTarget,
   extractCronFinishedSessionKey,
 } from './cronDeliveryTarget';
+import {
+  classifyDirectComplexityRace,
+  type ClassifyDirectRaceResult,
+  DEFAULT_CLASSIFY_TIMEOUT_MS,
+  DIRECT_STRONG_TIER_MODEL,
+  isEngineRouteTierEnabled,
+  resolveClassifyExtraBody,
+  resolveClassifyModel,
+} from './directCoworkClassify';
+import {
+  type ClassificationRuleHit,
+  isLongTaskShaped,
+  isShortAnaphoraShaped,
+  matchClassificationRules,
+} from './directCoworkClassifyRules';
+import { recordGatewayConnectionEvent } from './gatewayConnectionDiagnostics';
 import { buildMediaGenerationTurnInstruction } from './mediaGenerationTurnInstruction';
 import { OpenClawApprovalController } from './openclawApprovalController';
 import {
@@ -204,6 +200,11 @@ import {
   inspectOpenClawTranscriptSafety,
 } from './openclawTranscriptSafety';
 import { OpenClawTurnHistorySync } from './openclawTurnHistorySync';
+import {
+  appendRoutingLedgerEntry,
+  classifyNullReason,
+  readLastRoutingVerdictBySession,
+} from './routingLedger';
 import {
   buildSubagentChildHistorySyncPlan,
 } from './subagent/childHistorySync';
@@ -233,7 +234,16 @@ import {
   summarizeCurrentTurnThinkingHistoryForDiagnostics,
   summarizeThinkingMessageForDiagnostics,
 } from './thinking/diagnostics';
-import { buildTurnCapabilityPrompt } from './turnCapabilityPrompt';
+import { buildTurnCapabilityPrompt, resolveTurnSkillIds } from './turnCapabilityPrompt';
+import {
+  rankTurnSkillCandidates,
+  routeTurnSkill,
+  type RouteTurnSkillOptions,
+  shortlistTurnSkills,
+  type ShortlistTurnSkillsOptions,
+  type TurnSkillIndexEntry,
+} from './turnSkillRouter';
+import { resolveTurnToolsAllow } from './turnToolPolicy';
 import type {
   CoworkContextUsage,
   CoworkContinueOptions,
@@ -250,24 +260,18 @@ import type {
 
 const OPENCLAW_GATEWAY_TOOL_EVENTS_CAP = 'tool-events';
 const OPENCLAW_BTW_SESSION_KEY_MAX_CHARS = 4_096;
-/**
- * 是否把本轮的技能过滤发给 gateway 的 chat.send。
- *
- * 引擎 gateway 的参数校验是严格模式：多一个未知字段整轮直接失败（2026-09-15 实测
- * "invalid chat.send params: at root: unexpected property 'skillFilter'"）。运行时的
- * gateway 层与源码树都不认 skillFilter，只有引擎内部（agent-command 等）在流转它，
- * 所以带上这个字段会让**每一轮带技能的对话**报错。等引擎把它纳入 chat.send schema
- * 后再设 COWORK_GATEWAY_SKILL_FILTER=1 打开。
- */
-const OPENCLAW_GATEWAY_ACCEPTS_SKILL_FILTER = process.env.COWORK_GATEWAY_SKILL_FILTER === '1';
 const OpenClawGatewayEvent = {
   ChatSideResult: 'chat.side_result',
+  QuestionRequested: 'question.requested',
+  QuestionResolved: 'question.resolved',
   SessionsChanged: 'sessions.changed',
 } as const;
 const OpenClawGatewayMethod = {
   ChatAbort: 'chat.abort',
   ChatHistory: 'chat.history',
   ChatSend: 'chat.send',
+  QuestionList: 'question.list',
+  QuestionResolve: 'question.resolve',
   SessionsSubscribe: 'sessions.subscribe',
 } as const;
 const OpenClawChatQueueMode = {
@@ -525,6 +529,27 @@ type GatewayEventFrame = {
   payload?: unknown;
 };
 
+type NativeQuestionItem = {
+  questionId: string;
+  header?: string;
+  question: string;
+  options: Array<{ label: string; description?: string }>;
+  multiSelect?: boolean;
+  isOther?: boolean;
+  isSecret?: boolean;
+  secretStore?: {
+    name: string;
+    allowedHosts?: string[];
+    reason?: string;
+  };
+};
+
+type PendingNativeQuestion = {
+  requestId: string;
+  sessionId: string;
+  questions: NativeQuestionItem[];
+};
+
 type GatewayClientLike = {
   start: () => void;
   stop: () => void;
@@ -552,6 +577,10 @@ type OpenClawRuntimeAdapterOptions = {
   }) => void;
   onGatewayClientReady?: () => void;
   onBrowserToolEvent?: (event: AgentBrowserToolEvent) => void;
+  getEnabledSkillIndex?: () => readonly TurnSkillIndexEntry[];
+  getSkillRouterPort?: () => number | null;
+  routeTurnSkill?: (options: RouteTurnSkillOptions) => Promise<string | null>;
+  shortlistTurnSkills?: (options: ShortlistTurnSkillsOptions) => Promise<TurnSkillIndexEntry[]>;
 };
 
 const SessionModelPatchSource = {
@@ -2521,6 +2550,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   private readonly pendingBtwRuns = new Map<string, PendingBtwRun>();
   private readonly pendingBtwRunBySessionId = new Map<string, PendingBtwRun>();
   private readonly terminalBtwRunIds = new Map<string, number>();
+  private readonly pendingNativeQuestions = new Map<string, PendingNativeQuestion>();
   private readonly pendingTurns = new Map<
     string,
     { resolve: () => void; reject: (error: Error) => void }
@@ -4719,6 +4749,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       skipInitialUserMessage: options.skipInitialUserMessage,
       clarifyGate: options.clarifyGate,
       skillIds: options.skillIds,
+      allowAutomaticSkillRouting: options.allowAutomaticSkillRouting,
       messageSkillIds: options.messageSkillIds,
       kitIds: options.kitIds,
       kitReferences: options.kitReferences,
@@ -4742,6 +4773,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       clarifyGate: options.clarifyGate,
       systemPrompt: options.systemPrompt,
       skillIds: options.skillIds,
+      allowAutomaticSkillRouting: options.allowAutomaticSkillRouting,
       messageSkillIds: options.messageSkillIds,
       kitIds: options.kitIds,
       kitReferences: options.kitReferences,
@@ -5404,7 +5436,12 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     });
   }
 
-  respondToPermission(requestId: string, result: PermissionResult): void {
+  async respondToPermission(requestId: string, result: PermissionResult): Promise<void> {
+    const nativeQuestion = this.pendingNativeQuestions.get(requestId);
+    if (nativeQuestion) {
+      await this.resolveNativeQuestion(nativeQuestion, result);
+      return;
+    }
     this.approvalController.respondToPermission(requestId, result);
   }
 
@@ -5587,6 +5624,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       clarifyGate?: boolean;
       systemPrompt?: string;
       skillIds?: string[];
+      allowAutomaticSkillRouting?: boolean;
       messageSkillIds?: string[];
       kitIds?: string[];
       kitReferences?: KitReference[];
@@ -6036,25 +6074,90 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       agentSkillIds: agent?.skillIds,
       selection: options.mediaSelection,
     });
+    const mediaGenerationTurnInstruction = buildMediaGenerationTurnInstruction(
+      options.mediaSelection,
+      hasMediaSkillActive,
+      options.workflowKind,
+      effectivePrompt,
+    );
+    let turnSkillIds = resolveTurnSkillIds({
+      prompt: effectivePrompt,
+      skillIds: effectiveSkillIds ?? requestedSkillIds,
+    });
+    const automaticSkillRoutingAllowed = options.allowAutomaticSkillRouting === true
+      && !options.isPrewarmTurn
+      && !options.workflowKind
+      && !mediaGenerationTurnInstruction
+      && !containsPlanModePrompt(systemPromptText)
+      && (turnSkillIds?.length ?? 0) === 0;
+    if (automaticSkillRoutingAllowed) {
+      const routeStartedAtMs = Date.now();
+      let candidates: TurnSkillIndexEntry[] = [];
+      let selectedSkillId: string | null = null;
+      try {
+        const skillIndex = this.options.getEnabledSkillIndex?.() ?? [];
+        candidates = rankTurnSkillCandidates(effectivePrompt, skillIndex);
+        const proxyPort = this.options.getSkillRouterPort
+          ? this.options.getSkillRouterPort()
+          : getOpenClawTokenProxyPort();
+        if (candidates.length === 0 && skillIndex.length > 0 && proxyPort) {
+          candidates = await (this.options.shortlistTurnSkills ?? shortlistTurnSkills)({
+            prompt: effectivePrompt,
+            index: skillIndex,
+            port: proxyPort,
+            model: resolveClassifyModel(),
+            extraBody: resolveClassifyExtraBody(),
+          });
+        }
+        if (candidates.length > 0 && proxyPort) {
+          selectedSkillId = await (this.options.routeTurnSkill ?? routeTurnSkill)({
+            prompt: effectivePrompt,
+            candidates,
+            port: proxyPort,
+            model: resolveClassifyModel(),
+            extraBody: resolveClassifyExtraBody(),
+          });
+        }
+      } catch (error) {
+        console.warn('[SkillRouter] routing failed; using no skill.', error);
+      }
+      turnSkillIds = selectedSkillId ? [selectedSkillId] : [];
+      console.log(
+        '[SkillRouter] routing completed.',
+        `Candidates ${candidates.map(candidate => candidate.id).join(',') || 'none'}.`,
+        `Selected ${selectedSkillId ?? 'none'}.`,
+        `Elapsed ${Date.now() - routeStartedAtMs}ms.`,
+      );
+    }
     const planModeExecutionApproved = containsPlanModePrompt(systemPromptText)
       && isPlanImplementationApproval(effectivePrompt)
       && sessionHasProposedPlan(session.messages);
     const turnCapabilityPrompt = buildTurnCapabilityPrompt({
       prompt: effectivePrompt,
-      skillIds: effectiveSkillIds ?? requestedSkillIds,
+      skillIds: turnSkillIds,
       skillsDirPath: path.join(app.getPath('userData'), 'SKILLs').replace(/\\/g, '/'),
     });
     const outboundSystemPrompt = [
       systemPromptText,
       planModeExecutionApproved ? buildPlanModeExecutionOverridePrompt() : '',
-      buildMediaGenerationTurnInstruction(
-        options.mediaSelection,
-        hasMediaSkillActive,
-        options.workflowKind,
-        effectivePrompt,
-      ),
+      mediaGenerationTurnInstruction,
     ].filter(p => p?.trim()).join('\n\n');
     const planMode = isPlanModeSystemPrompt(outboundSystemPrompt);
+    const resolvedKitCapabilities = options.resolvedKitCapabilities;
+    const toolsAllow = resolveTurnToolsAllow({
+      prompt: effectivePrompt,
+      skillIds: turnSkillIds,
+      mediaSelection: options.mediaSelection,
+      mediaInstructionActive: Boolean(mediaGenerationTurnInstruction),
+      workflowKind: options.workflowKind,
+      hasExternalKitCapabilities: Boolean(
+        resolvedKitCapabilities
+        && (resolvedKitCapabilities.mcpServers.length > 0
+          || resolvedKitCapabilities.connectors.length > 0)
+      ),
+      planMode,
+      planModeExecutionApproved,
+    });
     if (planModeExecutionApproved) {
       console.log(
         `[OpenClawRuntime] exited plan mode for an approved implementation in session ${sessionId}.`,
@@ -6196,9 +6299,8 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         message: outboundMessage,
         deliver: false,
         idempotencyKey: runId,
-        ...(OPENCLAW_GATEWAY_ACCEPTS_SKILL_FILTER && effectiveSkillIds !== undefined
-          ? { skillFilter: effectiveSkillIds }
-          : {}),
+        ...(turnSkillIds !== undefined ? { skillFilter: turnSkillIds } : {}),
+        ...(toolsAllow !== undefined ? { toolsAllow } : {}),
         ...(!this.usesOpenClaw831ConfigSchema() && runCwd ? { cwd: runCwd } : {}),
         ...(attachments ? { attachments } : {}),
       };
@@ -6288,6 +6390,16 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       sections.push(this.buildSystemPromptPrefix(normalizedSystemPrompt));
     }
     sections.push(buildOpenClawLocalTimeContextPrompt());
+    const sessionCwd = session?.cwd?.trim() ? path.resolve(session.cwd.trim()) : '';
+    if (sessionCwd) {
+      sections.push([
+        '[Session working directory]',
+        `Absolute path: ${JSON.stringify(sessionCwd)}`,
+        'Treat this path as the cwd for the current session. Resolve relative local paths against it,',
+        'set command cwd to it when the tool supports cwd, and save final deliverables inside it.',
+        'The agent workspace is internal runtime storage; do not place user deliverables there.',
+      ].join('\n'));
+    }
     if (currentModel) {
       sections.push(`[Session info]\nCurrent model: ${currentModel}`);
     }
@@ -6587,6 +6699,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         this.gatewayReconnectAttempt = 0;
         this.resetGatewayRpcHealth();
         this.subscribeToGatewaySessionEvents(client);
+        void this.syncPendingNativeQuestions(client);
         settleResolve();
         try {
           this.options.onGatewayClientReady?.();
@@ -8172,6 +8285,192 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       && (this.pendingBtwRuns.has(runId) || this.isTerminalBtwRunId(runId)),
     );
   }
+
+  private parseNativeQuestion(payload: unknown): PendingNativeQuestion | null {
+    if (!isRecord(payload)) return null;
+
+    const requestId = typeof payload.id === 'string' ? payload.id.trim() : '';
+    const sessionKey = typeof payload.sessionKey === 'string' ? payload.sessionKey.trim() : '';
+    const runId = typeof payload.runId === 'string' ? payload.runId.trim() : '';
+    const rawQuestions = Array.isArray(payload.questions) ? payload.questions : [];
+    if (!requestId || rawQuestions.length === 0) return null;
+
+    const questions = rawQuestions.flatMap((rawQuestion): NativeQuestionItem[] => {
+      if (!isRecord(rawQuestion)) return [];
+      const questionIdRaw = typeof rawQuestion.questionId === 'string'
+        ? rawQuestion.questionId
+        : typeof rawQuestion.id === 'string'
+          ? rawQuestion.id
+          : '';
+      const questionId = questionIdRaw.trim();
+      const question = typeof rawQuestion.question === 'string' ? rawQuestion.question.trim() : '';
+      if (!questionId || !question) return [];
+
+      const options = Array.isArray(rawQuestion.options)
+        ? rawQuestion.options.flatMap((rawOption): NativeQuestionItem['options'] => {
+            if (!isRecord(rawOption) || typeof rawOption.label !== 'string') return [];
+            const label = rawOption.label.trim();
+            if (!label) return [];
+            return [{
+              label,
+              ...(typeof rawOption.description === 'string' && rawOption.description.trim()
+                ? { description: rawOption.description.trim() }
+                : {}),
+            }];
+          })
+        : [];
+
+      return [{
+        questionId,
+        question,
+        options,
+        ...(typeof rawQuestion.header === 'string' && rawQuestion.header.trim()
+          ? { header: rawQuestion.header.trim() }
+          : {}),
+        ...(rawQuestion.multiSelect === true ? { multiSelect: true } : {}),
+        ...(typeof rawQuestion.isOther === 'boolean' ? { isOther: rawQuestion.isOther } : {}),
+        ...(rawQuestion.isSecret === true ? { isSecret: true } : {}),
+        ...(isRecord(rawQuestion.secretStore) && typeof rawQuestion.secretStore.name === 'string'
+          ? {
+              secretStore: {
+                name: rawQuestion.secretStore.name,
+                ...(Array.isArray(rawQuestion.secretStore.allowedHosts)
+                  ? {
+                      allowedHosts: rawQuestion.secretStore.allowedHosts.filter(
+                        (host): host is string => typeof host === 'string' && Boolean(host.trim()),
+                      ),
+                    }
+                  : {}),
+                ...(typeof rawQuestion.secretStore.reason === 'string'
+                  && rawQuestion.secretStore.reason.trim()
+                  ? { reason: rawQuestion.secretStore.reason.trim() }
+                  : {}),
+              },
+            }
+          : {}),
+      }];
+    });
+    if (questions.length === 0) return null;
+
+    const sessionId = (runId ? this.sessionIdByRunId.get(runId) : undefined)
+      ?? (sessionKey ? this.resolveApprovalSessionId(sessionKey) : undefined);
+    if (!sessionId) {
+      console.warn('[OpenClawRuntime] ignored native question without a mapped session:', requestId);
+      return null;
+    }
+
+    return { requestId, sessionId, questions };
+  }
+
+  private handleNativeQuestionRequested(payload: unknown): void {
+    const pending = this.parseNativeQuestion(payload);
+    if (!pending) return;
+
+    this.pendingNativeQuestions.set(pending.requestId, pending);
+    this.emit('permissionRequest', pending.sessionId, {
+      requestId: pending.requestId,
+      toolName: ASK_USER_QUESTION_TOOL_NAME,
+      toolInput: {
+        questions: pending.questions.map(question => ({
+          id: question.questionId,
+          question: question.question,
+          options: question.options,
+          ...(question.header ? { header: question.header } : {}),
+          ...(question.multiSelect ? { multiSelect: true } : {}),
+          ...(typeof question.isOther === 'boolean' ? { isOther: question.isOther } : {}),
+          ...(question.isSecret ? { isSecret: true } : {}),
+          ...(question.secretStore ? { secretStore: question.secretStore } : {}),
+        })),
+      },
+    });
+  }
+
+  private handleNativeQuestionResolved(payload: unknown): void {
+    if (!isRecord(payload) || typeof payload.id !== 'string') return;
+    const requestId = payload.id.trim();
+    const pending = this.pendingNativeQuestions.get(requestId);
+    if (!requestId || !pending) return;
+
+    this.pendingNativeQuestions.delete(requestId);
+    this.emit('permissionResolved', pending.sessionId, requestId);
+  }
+
+  private async resolveNativeQuestion(
+    pending: PendingNativeQuestion,
+    result: PermissionResult,
+  ): Promise<void> {
+    const client = this.gatewayClient;
+    if (!client) {
+      throw new Error('OpenClaw gateway is not connected.');
+    }
+
+    let params: Record<string, unknown>;
+    if (result.behavior === 'allow') {
+      const rawAnswers = isRecord(result.updatedInput)
+        && isRecord(result.updatedInput.answers)
+        ? result.updatedInput.answers
+        : {};
+      const answers: Record<string, string[]> = {};
+      for (const question of pending.questions) {
+        const rawValue = rawAnswers[question.questionId];
+        const values = Array.isArray(rawValue)
+          ? rawValue.filter((value): value is string => typeof value === 'string' && Boolean(value.trim()))
+          : typeof rawValue === 'string'
+            ? question.isSecret
+              ? (rawValue.trim() ? [rawValue] : [])
+              : rawValue.split('|||').map(value => value.trim()).filter(Boolean)
+            : [];
+        if (values.length === 0) {
+          throw new Error(`Question ${question.questionId} requires an answer.`);
+        }
+        answers[question.questionId] = values;
+      }
+      const secretStoreAllowedHosts = isRecord(result.updatedInput)
+        && Array.isArray(result.updatedInput.secretStoreAllowedHosts)
+        ? result.updatedInput.secretStoreAllowedHosts.filter(
+            (host): host is string => typeof host === 'string' && Boolean(host.trim()),
+          )
+        : undefined;
+      params = {
+        id: pending.requestId,
+        answers: { answers },
+        ...(secretStoreAllowedHosts ? { secretStoreAllowedHosts } : {}),
+      };
+    } else {
+      params = { id: pending.requestId, cancel: true };
+    }
+
+    await client.request(OpenClawGatewayMethod.QuestionResolve, params);
+    this.handleNativeQuestionResolved({ id: pending.requestId });
+  }
+
+  private async syncPendingNativeQuestions(client: GatewayClientLike): Promise<void> {
+    const localRequestIdsAtStart = new Set(this.pendingNativeQuestions.keys());
+    try {
+      const result = await client.request<{ questions?: unknown[] }>(
+        OpenClawGatewayMethod.QuestionList,
+        {},
+        { timeoutMs: 5_000 },
+      );
+      const remotePendingRequestIds = new Set<string>();
+      for (const question of result.questions ?? []) {
+        if (isRecord(question) && question.status === 'pending') {
+          if (typeof question.id === 'string' && question.id.trim()) {
+            remotePendingRequestIds.add(question.id.trim());
+          }
+          this.handleNativeQuestionRequested(question);
+        }
+      }
+      for (const requestId of localRequestIdsAtStart) {
+        if (!remotePendingRequestIds.has(requestId)) {
+          this.handleNativeQuestionResolved({ id: requestId });
+        }
+      }
+    } catch (error) {
+      console.debug('[OpenClawRuntime] native question recovery is unavailable:', error);
+    }
+  }
+
   private handleGatewayEvent(event: GatewayEventFrame): void {
     // Any event from the gateway proves the connection is alive.
     // Previously only 'tick' updated this timestamp, but during heavy exec
@@ -8201,6 +8500,16 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
 
     if (event.event === OpenClawGatewayEvent.ChatSideResult) {
       this.handleBtwSideResult(event.payload);
+      return;
+    }
+
+    if (event.event === OpenClawGatewayEvent.QuestionRequested) {
+      this.handleNativeQuestionRequested(event.payload);
+      return;
+    }
+
+    if (event.event === OpenClawGatewayEvent.QuestionResolved) {
+      this.handleNativeQuestionResolved(event.payload);
       return;
     }
 
@@ -10384,7 +10693,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         // bare {isStreaming,isFinal} here would clobber the model label the
         // message meta row displays (2026-09-15: auto-mode messages showed
         // no model under the bubble).
-        const existingFinalMetadata = this.store.getMessageMetadata(sessionId, turn.assistantMessageId) ?? {};
+        const existingFinalMetadata = this.store.getMessageMetadata?.(sessionId, turn.assistantMessageId) ?? {};
         const finalMetadata: CoworkMessageMetadata = {
           ...existingFinalMetadata,
           isStreaming: false,

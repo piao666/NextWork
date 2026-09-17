@@ -3,6 +3,7 @@ import { describe, expect, test } from 'vitest';
 import {
   buildTurnCapabilityPrompt,
   resolveTurnCapabilities,
+  resolveTurnSkillIds,
   TurnCapability,
 } from './turnCapabilityPrompt';
 
@@ -49,16 +50,11 @@ describe('resolveTurnCapabilities', () => {
     ]);
   });
 
-  test('routes ambiguous and specific real-time weather questions to web search', () => {
-    expect(resolveTurnCapabilities({ prompt: '今天天气怎么样' })).toEqual([
-      TurnCapability.WebSearch,
-    ]);
-    expect(resolveTurnCapabilities({ prompt: '杭州明天气温多少' })).toEqual([
-      TurnCapability.WebSearch,
-    ]);
-    expect(resolveTurnCapabilities({ prompt: 'What is the weather today?' })).toEqual([
-      TurnCapability.WebSearch,
-    ]);
+  test('routes weather requests to the dedicated weather capability', () => {
+    expect(resolveTurnCapabilities({ prompt: '今天天气怎么样' })).toEqual([TurnCapability.Weather]);
+    expect(resolveTurnCapabilities({ prompt: '杭州明天气温多少' })).toEqual([TurnCapability.Weather]);
+    expect(resolveTurnCapabilities({ prompt: 'What is the weather today?' })).toEqual([TurnCapability.Weather]);
+    expect(resolveTurnCapabilities({ prompt: '查一下今天天气' })).toEqual([TurnCapability.Weather]);
   });
 
   test('routes other current external facts without treating timeless questions as search', () => {
@@ -117,6 +113,19 @@ describe('resolveTurnCapabilities', () => {
       TurnCapability.CommandExecution,
     ]);
   });
+
+  test('loads command execution for explicit local directory inspection', () => {
+    expect(resolveTurnCapabilities({ prompt: '给我 5 个已安装技能的目录路径，以表格形式输出' })).toEqual([
+      TurnCapability.CommandExecution,
+    ]);
+    expect(resolveTurnCapabilities({ prompt: '列出本机的 Skill 目录' })).toEqual([
+      TurnCapability.CommandExecution,
+    ]);
+    expect(resolveTurnCapabilities({ prompt: '你倒是查呀' })).toEqual([
+      TurnCapability.CommandExecution,
+    ]);
+    expect(resolveTurnCapabilities({ prompt: '解释一下技能目录是什么' })).toEqual([]);
+  });
 });
 
 describe('buildTurnCapabilityPrompt', () => {
@@ -130,12 +139,19 @@ describe('buildTurnCapabilityPrompt', () => {
     expect(prompt).not.toContain('内置 `web_search` 当前已禁用');
   });
 
-  test('executes real-time lookups directly and asks only for missing required context', () => {
+  test('adds weather guidance without the generic web-search prompt', () => {
     const prompt = buildTurnCapabilityPrompt({ prompt: '今天天气怎么样' });
-    expect(prompt).toContain('不要先输出搜索计划、任务分解或能力说明');
-    expect(prompt).toContain('立即调用一次 `web_search`');
-    expect(prompt).toContain('天气缺少城市');
-    expect(prompt).toContain('只向用户询问这一项关键信息');
+    expect(prompt).toContain('直接读取技能提示中列出的 `SKILL.md` 路径一次');
+    expect(prompt).toContain('不要扫描目录或搜索 Skill 文件');
+    expect(prompt).toContain('不要调用 `web_search` 或 `web_fetch`');
+    expect(prompt).not.toContain('## 网络搜索');
+  });
+
+  test('automatically selects weather only when no skill was selected', () => {
+    expect(resolveTurnSkillIds({ prompt: '今天天气怎么样', skillIds: [] })).toEqual(['weather']);
+    expect(resolveTurnSkillIds({ prompt: '杭州明天气温多少' })).toEqual(['weather']);
+    expect(resolveTurnSkillIds({ prompt: '今天天气怎么样', skillIds: ['docx'] })).toEqual(['docx']);
+    expect(resolveTurnSkillIds({ prompt: '解释一下光合作用', skillIds: [] })).toEqual([]);
   });
 
   test('uses the model-facing automations tool name', () => {
@@ -149,5 +165,13 @@ describe('buildTurnCapabilityPrompt', () => {
     expect(prompt).toContain('不得使用纯文本写入能力直接伪造 Office 文件');
     expect(prompt).toContain('最终成果必须保存在会话工作目录中');
     expect(prompt).toContain('内部 Agent workspace 不是用户交付目录');
+  });
+
+  test('requires real tools instead of textual progress for local inspection', () => {
+    const prompt = buildTurnCapabilityPrompt({
+      prompt: '给我 5 个已安装技能的目录路径，以表格形式输出',
+    });
+    expect(prompt).toContain('必须实际调用可用 Tool');
+    expect(prompt).toContain('不得用文字、HTML/XML 标签、折叠块或伪 Tool Call 假装正在执行');
   });
 });

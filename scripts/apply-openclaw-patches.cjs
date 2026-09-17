@@ -485,6 +485,38 @@ const v20260801StrongPatchValidators = {
       snippets: ['accepts explicit skill filters while preserving the empty-list semantic'],
     },
   ],
+  'openclaw-chat-send-tools-allow.patch': [
+    {
+      file: 'packages/gateway-protocol/src/schema/logs-chat.ts',
+      snippets: ['toolsAllow: Type.Optional(Type.Array(NonEmptyString))'],
+    },
+    {
+      file: 'src/gateway/server-methods/chat-send-request.ts',
+      snippets: ['toolsAllow?: string[]'],
+    },
+    {
+      file: 'src/gateway/server-methods/chat-send-handler.ts',
+      snippets: ['toolsAllow: normalizedRequest.value.p.toolsAllow ?? options?.toolsAllow'],
+    },
+    {
+      file: 'src/agents/embedded-agent-runner/run/attempt-system-prompt-prepare.ts',
+      snippets: ['lobsterai_preserve_selected_skills_prompt'],
+    },
+    {
+      file: 'packages/gateway-protocol/src/schema/logs-chat.test.ts',
+      snippets: ['accepts explicit runtime tool allowlists while preserving the empty-list semantic'],
+    },
+  ],
+  'openclaw-antml-tool-call-sanitizer.patch': [
+    {
+      file: 'src/shared/text/assistant-visible-text.ts',
+      snippets: ['rawTagName.startsWith("antml:")', 'tag.tagName === "invoke"'],
+    },
+    {
+      file: 'src/agents/embedded-agent-helpers.sanitizeuserfacingtext.test.ts',
+      snippets: ['strips Anthropic-namespaced XML function-call wrappers'],
+    },
+  ],
   'openclaw-cli-startup-metadata-windows-timeout.patch': [
     {
       file: 'scripts/write-cli-startup-metadata.ts',

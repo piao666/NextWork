@@ -389,7 +389,7 @@ function launchGateway(port, token) {
 // ---------------------------------------------------------------- 单个任务执行
 async function runTask(client, task, ctx) {
   const runId = `np-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
-  const sessionKey = `${task.id || 'task'}.${ctx.taskNo}.${Date.now()}`;
+  const sessionKey = `agent:${task.agentId || 'main'}:np-perf:${task.id || 'task'}.${Date.now()}`;
   const trace = {
     taskId: task.id,
     name: task.name,
@@ -504,6 +504,7 @@ async function runTask(client, task, ctx) {
       message: task.message,
       deliver: false,
       idempotencyKey: runId,
+      ...(Array.isArray(task.skillFilter) ? { skillFilter: task.skillFilter } : {}),
       timeoutMs: CFG.timeoutMs,
     }, { timeoutMs: Math.min(CFG.timeoutMs, 90000) });
 

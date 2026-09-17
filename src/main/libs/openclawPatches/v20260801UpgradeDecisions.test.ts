@@ -11,10 +11,13 @@ import {
 const RETAINED_PATCHES = [
   'openclaw-aborted-tool-loop-breaker.patch',
   'openclaw-auth-migration-config-commit.patch',
+  'openclaw-antml-tool-call-sanitizer.patch',
   'openclaw-browser-blocked-hostnames.patch',
   'openclaw-build-nonascii-dist-artifact-args.patch',
   'openclaw-chat-send-cwd-decoupling.patch',
   'openclaw-chat-send-skill-filter.patch',
+  'openclaw-chat-send-tools-allow.patch',
+  'openclaw-chat-metadata-startup-sidecar-guard.patch',
   'openclaw-cli-startup-metadata-windows-timeout.patch',
   'openclaw-cron-preparation-failure-state.patch',
   'openclaw-cron-skip-missed-jobs.patch',
@@ -41,6 +44,7 @@ const RETAINED_PATCHES = [
   'openclaw-skip-derive-prompt-segments-deadloop.patch',
   'openclaw-subagent-cleanup-finalize-best-effort.patch',
   'openclaw-view-image-task-cwd.patch',
+  'openclaw-weather-ip-curl.patch',
   'openclaw-windows-file-path-redaction.patch',
   'openclaw-windows-process-start-identity-timeout.patch',
   'zz-openclaw-task-cwd-system-prompt.patch',
@@ -63,7 +67,7 @@ const RETIRED_PATCHES = [
 ] as const;
 
 describe('OpenClaw v2026.8.1 upgrade decisions', () => {
-  test('ships exactly the reviewed 35-patch set', () => {
+  test('ships exactly the reviewed 39-patch set', () => {
     const patchFiles = fs.readdirSync(getCurrentOpenClawPatchDir())
       .filter((file) => file.endsWith('.patch'))
       .sort();

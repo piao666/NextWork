@@ -161,18 +161,24 @@ export class CoworkEngineRouter extends EventEmitter implements CoworkRuntime {
     this.requestSession.clear();
   }
 
-  respondToPermission(requestId: string, result: PermissionResult): void {
+  respondToPermission(requestId: string, result: PermissionResult): void | Promise<void> {
     const engine = this.requestEngine.get(requestId);
-    if (engine) {
-      this.runtime.respondToPermission(requestId, result);
+    const clearRequestRouting = () => {
       if (result.behavior === 'allow' || result.behavior === 'deny') {
         this.requestEngine.delete(requestId);
         this.requestSession.delete(requestId);
       }
+    };
+    if (engine) {
+      const response = this.runtime.respondToPermission(requestId, result);
+      if (response) {
+        return response.then(clearRequestRouting);
+      }
+      clearRequestRouting();
       return;
     }
 
-    this.runtime.respondToPermission(requestId, result);
+    return this.runtime.respondToPermission(requestId, result);
   }
 
   isSessionActive(sessionId: string): boolean {

@@ -475,6 +475,12 @@ const createMarkdownComponents = (
   onImageClick?: (image: { src: string; alt?: string | null }) => void,
   spacing: MarkdownSpacing = 'normal',
 ) => ({
+  details: ({ node: _node, className: _className, children, ...props }: any) => (
+    <div className="my-2" {...props}>{children}</div>
+  ),
+  summary: ({ node: _node, className: _className, children, ...props }: any) => (
+    <p className="my-2 font-medium text-foreground" {...props}>{children}</p>
+  ),
   p: ({ node: _node, className: _className, children, ...props }: any) => (
     <p className={`${spacing === 'compact' ? 'my-1' : 'my-3'} first:mt-0 last:mb-0 text-foreground/90`} {...props}>
       {children}

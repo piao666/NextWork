@@ -1,4 +1,4 @@
-import { ExclamationTriangleIcon, UserCircleIcon } from '@heroicons/react/24/outline';
+import { ExclamationTriangleIcon, MagnifyingGlassIcon } from '@heroicons/react/24/outline';
 import { AgentId } from '@shared/agent';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
@@ -24,10 +24,10 @@ import {
 } from './agentSidebar/batchSelection';
 import MyAgentSidebarTree from './agentSidebar/MyAgentSidebarTree';
 import CopyButton from './common/CopyButton';
-import { useIsDark, WebpLogo } from './EnterpriseLogo';
 import Modal from './common/Modal';
 import { CoworkUiEvent } from './cowork/constants';
 import CoworkSearchModal from './cowork/CoworkSearchModal';
+import { WebpLogo } from './EnterpriseLogo';
 import Cog6ToothIcon from './icons/Cog6ToothIcon';
 import SidebarAgentsIcon from './icons/SidebarAgentsIcon';
 import SidebarToggleIcon from './icons/SidebarToggleIcon';
@@ -41,6 +41,7 @@ interface SidebarProps {
   onShowSettings: () => void;
   onShowLogin?: () => void;
   systemName?: string | null;
+  appVersion?: string;
   activeView: 'cowork' | 'skills' | 'scheduledTasks' | 'kits' | 'mcp' | 'agents' | 'sites' | 'library';
   onShowSkills: () => void;
   onShowCowork: () => void;
@@ -142,6 +143,16 @@ const sidebarNavItemClassName =
   'w-full inline-flex h-7 items-center gap-2 rounded-md px-1.5 text-left text-sm font-normal text-foreground transition-colors hover:bg-[rgba(5,19,62,0.08)] dark:hover:bg-[rgba(255,255,255,0.08)]';
 const activeSidebarNavItemClassName =
   `${sidebarNavItemClassName} bg-[rgba(5,19,62,0.08)] font-medium hover:bg-[rgba(5,19,62,0.08)] dark:bg-[rgba(255,255,255,0.08)] dark:hover:bg-[rgba(255,255,255,0.08)]`;
+const sidebarMenuIconStyle: React.CSSProperties = {
+  alignItems: 'center',
+  color: '#3A3A3A',
+  display: 'inline-flex',
+  fontSize: 14,
+  height: 14,
+  justifyContent: 'center',
+  lineHeight: '14px',
+  width: 14,
+};
 const sidebarBottomIconButtonClassName =
   'inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-foreground/80 transition-colors hover:bg-black/[0.03] dark:hover:bg-white/[0.04]';
 
@@ -225,6 +236,8 @@ const Sidebar: React.FC<SidebarProps> = ({
   onNewChat,
   isCollapsed,
   onToggleCollapse,
+  systemName,
+  appVersion,
   logoUrl,
   onWidthChange,
   hideAdBanner,
@@ -233,7 +246,6 @@ const Sidebar: React.FC<SidebarProps> = ({
   isEngineStartupOverlayVisible = false,
 }) => {
   const electronApi = window.electron;
-  const isDark = useIsDark();
   const isMac = electronApi?.platform === 'darwin';
   const isWindows = electronApi?.platform === 'win32';
   const showHeaderRow = !isWindows;
@@ -458,11 +470,6 @@ const Sidebar: React.FC<SidebarProps> = ({
       }, 2000);
     }
   }, [electronApi, isRecharging, userInfo]);
-
-  const getTruncatedPhone = useCallback((phone?: string) => {
-    if (!phone) return '';
-    return phone.length > 8 ? `${phone.slice(0, 8)}...` : phone;
-  }, []);
 
   useEffect(() => {
     const handleSearch = () => {
@@ -741,7 +748,7 @@ const Sidebar: React.FC<SidebarProps> = ({
   return (
     <aside
       data-skin-sidebar="true"
-      className={`relative shrink-0 overflow-hidden bg-surface-raised ${
+      className={`relative shrink-0 overflow-hidden bg-[#F3F4F6] dark:bg-surface-raised ${
         isResizing ? '' : 'sidebar-transition'
       }`}
       style={{ width: isCollapsed ? 0 : sidebarWidth }}
@@ -755,42 +762,48 @@ const Sidebar: React.FC<SidebarProps> = ({
           transitionDuration: `${SIDEBAR_COLLAPSE_TRANSITION_MS}ms`,
         }}
       >
-      <div className="pt-3 pb-3">
+      <div className={showHeaderRow ? 'pb-4' : 'pb-4 pt-4'}>
         {showHeaderRow && (
-          <>
-            <div className="draggable sidebar-header-drag -mt-1 h-8 flex items-center justify-between px-3">
-              <div className={isMac ? 'pl-[68px]' : ''} />
-              <div className="flex shrink-0 items-center gap-2">
-                <button
-                  type="button"
-                  onClick={onToggleCollapse}
-                  className="non-draggable h-8 w-8 inline-flex items-center justify-center rounded-lg text-secondary hover:bg-surface-raised transition-colors"
-                  aria-label={isCollapsed ? i18nService.t('expand') : i18nService.t('collapse')}
-                >
-                  <SidebarToggleIcon className="h-4 w-4" isCollapsed={isCollapsed} />
-                </button>
-              </div>
+          <div className="draggable sidebar-header-drag h-[78px] px-3 pt-5">
+            <div className={`flex h-4 items-center justify-end gap-2 ${isMac ? 'pl-[68px]' : ''}`}>
+              <button
+                type="button"
+                onClick={onToggleCollapse}
+                className="non-draggable inline-flex h-4 w-4 items-center justify-center text-secondary transition-colors hover:text-foreground"
+                aria-label={isCollapsed ? i18nService.t('expand') : i18nService.t('collapse')}
+              >
+                <SidebarToggleIcon className="h-4 w-4" isCollapsed={isCollapsed} />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  reportSidebarAction('open_search', { activeView, isCollapsed });
+                  onShowCowork();
+                  setIsSearchOpen(true);
+                }}
+                className="non-draggable inline-flex h-4 w-4 items-center justify-center text-secondary transition-colors hover:text-foreground"
+                aria-label={i18nService.t('search')}
+                title={i18nService.t('search')}
+              >
+                <MagnifyingGlassIcon className="h-4 w-4" />
+              </button>
             </div>
-          </>
-        )}
-        {!isWindows && (
-          <div className="flex items-center gap-2 pt-2 pb-2 px-3">
-            {logoUrl ? (
-              <WebpLogo
-                iconUrl={logoUrl}
-                style={{ width: 'auto', height: 'auto', maxHeight: 36, maxWidth: 208, objectFit: 'contain' }}
-              />
-            ) : (
-              <img
-                src={`${import.meta.env.BASE_URL}secondaryhomeicon-${isDark ? 'black' : 'white'}.png`}
-                alt=""
-                style={{ width: 'auto', height: 'auto', maxHeight: 36, maxWidth: 208, objectFit: 'contain' }}
-                draggable={false}
-              />
-            )}
+            <div className="mt-1 flex h-[38px] min-w-0 flex-col gap-1 pl-2">
+              <div
+                className="truncate text-[18px] font-bold leading-[22px] text-[#181818] dark:text-foreground"
+                title={systemName ?? undefined}
+              >
+                {systemName || i18nService.t('cowork')}
+              </div>
+              {appVersion && (
+                <div className="truncate text-xs font-normal leading-3 text-[#797979] dark:text-secondary">
+                  {appVersion}
+                </div>
+              )}
+            </div>
           </div>
         )}
-        <div className="space-y-0.5 px-3">
+        <div className={`space-y-0.5 px-3 ${showHeaderRow ? 'mt-4' : ''}`}>
           <button
             type="button"
             data-onboarding-target="new-task"
@@ -800,20 +813,8 @@ const Sidebar: React.FC<SidebarProps> = ({
             }}
             className={sidebarNavItemClassName}
           >
-            <i className="iconfont icon-NC_icon_xinjianrenwu1 shrink-0" style={{ fontSize: 16 }} />
+            <i className="iconfont icon-NW_icon_xinjian shrink-0" style={sidebarMenuIconStyle} aria-hidden="true" />
             {i18nService.t('newChat')}
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              reportSidebarAction('open_search', { activeView, isCollapsed });
-              onShowCowork();
-              setIsSearchOpen(true);
-            }}
-            className={sidebarNavItemClassName}
-          >
-            <i className="iconfont icon-NC_icon_sousuo1 shrink-0" style={{ fontSize: 16 }} />
-            {i18nService.t('search')}
           </button>
           <button
             type="button"
@@ -825,7 +826,7 @@ const Sidebar: React.FC<SidebarProps> = ({
             className={activeView === 'scheduledTasks' ? activeSidebarNavItemClassName : sidebarNavItemClassName}
             aria-current={activeView === 'scheduledTasks' ? 'page' : undefined}
           >
-            <i className="iconfont icon-NC_icon_dingshirenwu1 shrink-0" style={{ fontSize: 16 }} />
+            <i className="iconfont icon-NW_icon_dingshi shrink-0" style={sidebarMenuIconStyle} aria-hidden="true" />
             {i18nService.t('scheduledTasks')}
           </button>
           <button
@@ -835,10 +836,10 @@ const Sidebar: React.FC<SidebarProps> = ({
               setIsSearchOpen(false);
               onShowSkills();
             }}
-            className={`${activeView === 'skills' || activeView === 'mcp' || activeView === 'kits' ? activeSidebarNavItemClassName : sidebarNavItemClassName} w-[50px] h-[30px] mt-1`}
+            className={`${activeView === 'skills' || activeView === 'mcp' || activeView === 'kits' ? activeSidebarNavItemClassName : sidebarNavItemClassName} h-[30px] mt-1`}
             aria-current={activeView === 'skills' || activeView === 'mcp' || activeView === 'kits' ? 'page' : undefined}
           >
-            <i className="iconfont icon-ico_jineng shrink-0" style={{ fontSize: 14, width: 14, height: 14, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }} />
+            <i className="iconfont icon-NW_icon_jineng shrink-0" style={sidebarMenuIconStyle} aria-hidden="true" />
             <span className="min-w-0 truncate">{i18nService.t('skillsAndConnectors')}</span>
           </button>
           <button
@@ -848,11 +849,18 @@ const Sidebar: React.FC<SidebarProps> = ({
               setIsSearchOpen(false);
               onShowAgents();
             }}
-            className={`${activeView === 'agents' ? activeSidebarNavItemClassName : sidebarNavItemClassName} w-[50px] h-[30px] mt-1`}
+            className={`${activeView === 'agents' ? activeSidebarNavItemClassName : sidebarNavItemClassName} h-[30px] mt-1`}
+            style={{ paddingRight: 0 }}
             aria-current={activeView === 'agents' ? 'page' : undefined}
           >
             <SidebarAgentsIcon className="h-4 w-4 shrink-0" />
             {i18nService.t('myAgents')}
+            <span
+              className="ml-auto shrink-0 text-[11px] font-normal text-[#7E7E7E]"
+              style={{ lineHeight: '14px', padding: '6px 10px 6px 0' }}
+            >
+              {i18nService.t('soloCompany')}
+            </span>
           </button>
           {/* [网站功能已注释] 隐藏侧边栏「网站」入口
           <button
@@ -879,7 +887,7 @@ const Sidebar: React.FC<SidebarProps> = ({
             className={activeView === 'library' ? activeSidebarNavItemClassName : sidebarNavItemClassName}
             aria-current={activeView === 'library' ? 'page' : undefined}
           >
-            <i className="iconfont icon-NC_icon_wodewenjian shrink-0" style={{ fontSize: 16 }} />
+            <i className="iconfont icon-NW_icon_wenjian1 shrink-0" style={sidebarMenuIconStyle} aria-hidden="true" />
             <span className="min-w-0 truncate">{i18nService.t('librarySidebarTitle')}</span>
           </button>
         </div>
@@ -926,12 +934,12 @@ const Sidebar: React.FC<SidebarProps> = ({
           />
         )}
         <div
-          className={`pointer-events-none absolute inset-x-0 top-0 z-10 h-24 bg-gradient-to-b from-surface-raised to-transparent transition-opacity duration-150 ${
+          className={`pointer-events-none absolute inset-x-0 top-0 z-10 h-24 bg-gradient-to-b from-[#F3F4F6] to-transparent transition-opacity duration-150 dark:from-surface-raised ${
             agentScrollEdges.top ? 'opacity-100' : 'opacity-0'
           }`}
         />
         <div
-          className={`pointer-events-none absolute inset-x-0 top-[68px] z-10 h-3 bg-gradient-to-b from-surface-raised to-transparent transition-opacity duration-150 ${
+          className={`pointer-events-none absolute inset-x-0 top-[68px] z-10 h-3 bg-gradient-to-b from-[#F3F4F6] to-transparent transition-opacity duration-150 dark:from-surface-raised ${
             agentScrollEdges.top ? 'opacity-40' : 'opacity-0'
           }`}
         />
@@ -1013,11 +1021,18 @@ const Sidebar: React.FC<SidebarProps> = ({
                         void handleUserMenuClick();
                       }}
                     >
-                      <UserCircleIcon className="h-5 w-5 shrink-0 text-secondary" />
+                      <WebpLogo
+                        iconUrl={logoUrl}
+                        className="rounded-lg"
+                        style={{ width: 36, height: 36, objectFit: 'contain' }}
+                      />
                       <div className="min-w-0 flex-1">
-                        <div className="truncate text-sm text-secondary">
-                          {getTruncatedPhone(userInfo.phone)}
+                        <div className="truncate text-sm font-medium text-foreground">
+                          {userInfo.userName || userInfo.nickname || i18nService.t('user')}
                         </div>
+                        {userInfo.role && (
+                          <div className="mt-0.5 truncate text-xs text-secondary">{userInfo.role}</div>
+                        )}
                       </div>
                     </div>
                     {showUserMenu && userMenuPosition && (

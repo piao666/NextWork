@@ -79,6 +79,17 @@ test('unsafe markdown protocols are still stripped', () => {
   expect(safeUrlTransform('data:text/html;base64,PHNjcmlwdD4=')).toBe('');
 });
 
+test('assistant details markup is rendered as static content instead of a fake action', () => {
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, {
+    content: '<details><summary>查找技能目录中...</summary>尚未执行工具。</details>',
+  }));
+
+  expect(html).toContain('查找技能目录中...');
+  expect(html).toContain('尚未执行工具。');
+  expect(html).not.toContain('<details');
+  expect(html).not.toContain('<summary');
+});
+
 test('renders raw HTML elements with inline styles instead of escaping them', () => {
   const content =
     '<div style="background:#e8f4fd;color:#1a3a5c">日期： 2026年9月1日（周二）</div>\n';

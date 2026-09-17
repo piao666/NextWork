@@ -1,5 +1,6 @@
 export const TurnCapability = {
   Office: 'office',
+  Weather: 'weather',
   WebSearch: 'web-search',
   Browser: 'browser',
   ScheduledTask: 'scheduled-task',
@@ -19,6 +20,7 @@ type TurnCapabilityPromptInput = {
 };
 
 const OFFICE_SKILL_IDS = new Set(['docx', 'xlsx', 'pptx']);
+const WEATHER_SKILL_ID = 'weather';
 const WEB_SEARCH_SKILL_IDS = new Set(['web-search', 'technology-search']);
 const SKILL_CREATION_SKILL_IDS = new Set(['skill-creator', 'skill-workshop']);
 
@@ -32,7 +34,8 @@ const hasAnySkill = (skillIds: string[], candidates: Set<string>): boolean => (
 
 const OFFICE_ACTION_PATTERN = /(?:\.docx\b|\.xlsx\b|\.pptx\b|(?:做成|制作成|转换成|导出(?:为|成)?|生成|创建|编辑|修改|分析|读取|处理).{0,16}(?:Word|Excel|PPT|PowerPoint|Office|文档|工作簿|演示文稿)|(?:Word|Excel|PPT|PowerPoint|Office|文档|工作簿|演示文稿).{0,16}(?:文件|创建|生成|制作|编辑|修改|转换|导出|分析|读取|处理)|(?:create|generate|make|edit|modify|convert|export|analy[sz]e|read|process).{0,24}(?:\.docx|\.xlsx|\.pptx|word document|excel workbook|powerpoint|office file))/i;
 const OFFICE_OUTPUT_PATTERN = /(?:做成|制作成|转换成|导出(?:为|成)?|生成|创建|编辑|修改).{0,16}(?:Word|Excel|PPT|PowerPoint|Office|\.docx|\.xlsx|\.pptx)|(?:Word|Excel|PPT|PowerPoint|Office|\.docx|\.xlsx|\.pptx).{0,16}(?:创建|生成|制作|编辑|修改|转换|导出)|(?:create|generate|make|edit|modify|convert|export).{0,24}(?:\.docx|\.xlsx|\.pptx|word document|excel workbook|powerpoint|office file)/i;
-const WEB_SEARCH_PATTERN = /(?:搜索|搜一下|查找|查一下|查询|检索|联网|网上找|最新|(?:今天|今日|明天|本周|当前|实时).{0,16}(?:天气|气温|温度|降雨|空气质量|新闻|消息|资讯|价格|汇率|股价|行情|赛程|比分|路况)|(?:天气|气温|温度|降雨|空气质量|价格|汇率|股价|行情|赛程|比分|路况).{0,16}(?:怎么样|如何|多少|几度|情况|预报|实时|今天|今日|明天|当前)|search(?: the)? web|web search|look up|find online|latest (?:news|version|information)|(?:today(?:'s)?|tomorrow(?:'s)?|current|live).{0,20}(?:weather|temperature|forecast|news|price|exchange rate|stock|score|traffic)|(?:weather|temperature|forecast|exchange rate|stock price|live score|traffic).{0,20}(?:today|tomorrow|now|current))/i;
+const WEATHER_QUERY_PATTERN = /(?:(?:今天|今日|明天|本周|当前|实时).{0,16}(?:天气|气温|温度|降雨|下雨|下雪)|(?:天气|气温|温度|降雨|下雨|下雪).{0,16}(?:怎么样|如何|多少|几度|情况|预报|实时|今天|今日|明天|当前)|(?:查|查询|看看|告诉我).{0,12}(?:天气|气温|温度|降雨|下雨|下雪)|(?:today(?:'s)?|tomorrow(?:'s)?|current).{0,20}(?:weather|temperature|forecast|rain|snow)|(?:weather|temperature|forecast|rain|snow).{0,20}(?:today|tomorrow|now|current|like|how|what))/i;
+const WEB_SEARCH_PATTERN = /(?:搜索|搜一下|查找|查一下|查询|检索|联网|网上找|最新|(?:今天|今日|本周|当前|实时).{0,16}(?:新闻|消息|资讯|价格|汇率|股价|行情|赛程|比分|路况)|(?:价格|汇率|股价|行情|赛程|比分|路况).{0,16}(?:怎么样|如何|多少|情况|实时|今天|今日|当前)|search(?: the)? web|web search|look up|find online|latest (?:news|version|information)|(?:today(?:'s)?|current|live).{0,20}(?:news|price|exchange rate|stock|score|traffic)|(?:exchange rate|stock price|live score|traffic).{0,20}(?:today|now|current))/i;
 const BROWSER_PATTERN = /(?:浏览器|网页交互|打开.{0,24}(?:网站|网页|后台)|登录.{0,24}(?:网站|网页|后台)|点击|填写.{0,12}(?:表单|网页)|提交.{0,12}(?:表单|网页)|browser|open .{0,24}(?:website|webpage)|log in|sign in|click|fill (?:in |out )?(?:the )?form|submit (?:the )?form)/i;
 const SCHEDULED_TASK_PATTERN = /(?:提醒我|定时(?:提醒|执行|运行|发送|任务)?|周期(?:提醒|执行|运行|发送)|每(?:天|周|月|年|个工作日|隔).{0,16}(?:提醒|执行|运行|发送|检查|搜索|汇报)|(?:分钟|小时|天|周|月)后.{0,12}(?:提醒|执行|运行|发送)|明天.{0,12}(?:提醒|执行|运行|发送)|schedule|remind me|every (?:day|week|month|year).{0,20}(?:remind|run|execute|send|check|search|report)|in \d+ (?:minutes?|hours?|days?).{0,20}(?:remind|run|execute|send))/i;
 const IMMEDIATE_EXECUTION_PATTERN = /(?:现在|立即|马上|先.{0,8}(?:执行|运行|搜索|查|打开).{0,4}(?:一次|一遍)?|right now|run it now|do it now|first.{0,16}(?:run|search|open))/i;
@@ -43,6 +46,8 @@ const FORMULA_SOURCE_PATTERN = /(?:Excel\s*公式|(?:LaTeX|TeX).{0,12}(?:源码|
 const FILE_DELIVERY_PATTERN = /(?:生成|创建|制作|导出|转换|修改|编辑).{0,24}(?:文件|文档|报告|表格|工作簿|演示文稿|网页|图片|音频|视频|\.\w{2,8}\b)|(?:create|generate|make|export|convert|edit|modify).{0,24}(?:file|document|report|spreadsheet|workbook|presentation|webpage|image|audio|video|\.\w{2,8}\b)/i;
 const COMMAND_EXECUTION_PATTERN = /(?:(?:帮我|请|现在|立即|直接).{0,12}(?:运行|执行|跑(?:一下)?|测试|构建|编译|安装)|(?:在本地|在.{0,16}项目).{0,16}(?:运行|执行|跑(?:一下)?|测试|构建|编译|安装)|(?:运行|执行|跑一下)(?:这个|该|以下|本地)?(?:命令|脚本|代码|Python|Node|npm|pnpm|yarn|git)?|\b(?:please\s+)?(?:run|execute)\b)/i;
 const COMMAND_NON_EXECUTION_PATTERN = /(?:解释|说明|介绍|怎么|如何|给我.{0,8}(?:代码|命令|脚本)|只.{0,8}(?:示例|代码)|explain|how (?:do|to)|give me|show me|write (?:a|the).{0,12}(?:command|script|code))/i;
+const LOCAL_INSPECTION_PATTERN = /(?:(?:查找|查看|查一下|找出|列出|显示|获取|给我).{0,24}(?:本机|本地|已安装|技能目录|Skill\s*目录|目录路径|文件路径|安装路径|工作目录|项目目录)|(?:本机|本地|已安装|技能目录|Skill\s*目录|目录路径|文件路径|安装路径|工作目录|项目目录).{0,24}(?:查找|查看|查一下|找出|列出|显示|获取)|(?:find|list|show|inspect|locate).{0,24}(?:installed|local|skill|director(?:y|ies)|file paths?|install paths?))/i;
+const EXECUTION_RETRY_PATTERN = /(?:你倒是|请|现在|立即|马上|实际|真正).{0,8}(?:查|查找|查看|执行|运行|跑)|(?:go ahead and|actually|really).{0,12}(?:check|find|inspect|run|execute)/i;
 
 export function resolveTurnCapabilities(input: TurnCapabilityPromptInput): TurnCapability[] {
   const prompt = input.prompt.trim();
@@ -51,6 +56,7 @@ export function resolveTurnCapabilities(input: TurnCapabilityPromptInput): TurnC
   const questionOnly = isCapabilityQuestionOnly(prompt);
 
   const officeSelected = hasAnySkill(skillIds, OFFICE_SKILL_IDS);
+  const weatherSelected = skillIds.some(skillId => skillId.trim().toLowerCase() === WEATHER_SKILL_ID);
   const webSearchSelected = hasAnySkill(skillIds, WEB_SEARCH_SKILL_IDS);
   const skillCreationSelected = hasAnySkill(skillIds, SKILL_CREATION_SKILL_IDS);
   const scheduledTaskRequested = !questionOnly && SCHEDULED_TASK_PATTERN.test(prompt);
@@ -59,7 +65,11 @@ export function resolveTurnCapabilities(input: TurnCapabilityPromptInput): TurnC
   if (officeSelected || (!questionOnly && OFFICE_ACTION_PATTERN.test(prompt))) {
     capabilities.add(TurnCapability.Office);
   }
-  if (webSearchSelected || (!questionOnly && WEB_SEARCH_PATTERN.test(prompt) && (!scheduledTaskRequested || immediateExecutionRequested))) {
+  const weatherRequested = weatherSelected || (!questionOnly && WEATHER_QUERY_PATTERN.test(prompt));
+  if (weatherRequested) {
+    capabilities.add(TurnCapability.Weather);
+  }
+  if (webSearchSelected || (!weatherRequested && !questionOnly && WEB_SEARCH_PATTERN.test(prompt) && (!scheduledTaskRequested || immediateExecutionRequested))) {
     capabilities.add(TurnCapability.WebSearch);
   }
   if (!questionOnly && BROWSER_PATTERN.test(prompt) && (!scheduledTaskRequested || immediateExecutionRequested)) {
@@ -82,11 +92,22 @@ export function resolveTurnCapabilities(input: TurnCapabilityPromptInput): TurnC
   if (!questionOnly && (createsOfficeOutput || FILE_DELIVERY_PATTERN.test(prompt))) {
     capabilities.add(TurnCapability.FileDelivery);
   }
-  if (!questionOnly && COMMAND_EXECUTION_PATTERN.test(prompt) && !COMMAND_NON_EXECUTION_PATTERN.test(prompt)) {
+  const commandExecutionRequested = COMMAND_EXECUTION_PATTERN.test(prompt)
+    || LOCAL_INSPECTION_PATTERN.test(prompt)
+    || EXECUTION_RETRY_PATTERN.test(prompt);
+  if (!questionOnly && commandExecutionRequested && !COMMAND_NON_EXECUTION_PATTERN.test(prompt)) {
     capabilities.add(TurnCapability.CommandExecution);
   }
 
   return Object.values(TurnCapability).filter(capability => capabilities.has(capability));
+}
+
+export function resolveTurnSkillIds(input: TurnCapabilityPromptInput): string[] | undefined {
+  const skillIds = input.skillIds;
+  if ((skillIds?.length ?? 0) > 0) return skillIds;
+  return resolveTurnCapabilities(input).includes(TurnCapability.Weather)
+    ? [WEATHER_SKILL_ID]
+    : skillIds;
 }
 
 const OFFICE_PROMPT = [
@@ -97,11 +118,19 @@ const OFFICE_PROMPT = [
   '只有在实际生成或修改了有效的 Office 文件后，才能确认完成；交付前应验证文件格式有效。',
 ].join('\n');
 
+const WEATHER_PROMPT = [
+  '## 天气查询',
+  '',
+  '这是天气查询任务。`weather` Skill 已由本轮技能路由选中，直接读取技能提示中列出的 `SKILL.md` 路径一次；不要扫描目录或搜索 Skill 文件。',
+  '随后按 Skill 说明用一次命令获取真实天气数据；没有城市时使用 IP 定位，并在回答中说明定位结果。',
+  '天气查询不要调用 `web_search` 或 `web_fetch`，也不要在查询前固定追问城市。',
+].join('\n');
+
 const WEB_SEARCH_PROMPT = [
   '## 网络搜索',
   '',
   '这是需要外部实时信息的当前任务，不要先输出搜索计划、任务分解或能力说明。信息足够时立即调用一次 `web_search`，根据结果直接回答并给出来源。',
-  '如果查询缺少无法可靠推断的必要条件（例如天气缺少城市），只向用户询问这一项关键信息；不要猜测地点，也不要展开多步规划。上下文已经提供该信息时不要重复询问。',
+  '如果查询缺少无法可靠推断的必要条件，只向用户询问这一项关键信息；不要猜测，也不要展开多步规划。上下文已经提供该信息时不要重复询问。',
   '需要搜索发现、查找最新信息或定位来源时，优先使用内置 `web_search`。如果 `web_search` 不可用或调用失败，直接使用 `browser` 搜索，不要改用 `web_fetch` 请求搜索引擎、猜测 URL 或继续做搜索发现。',
   '只有已经获得明确目标 URL 且只需读取静态内容时，才优先使用 `web_fetch`。如果 `web_fetch` 失败，或页面需要登录、点击、填写、提交、动态渲染或处理反自动化限制，再使用 `browser`。',
   '`web-search` Skill 仅作为最后兜底：只有内置 `web_search` 和 `browser` 均不可用或失败时才使用。`imap-smtp-email` Skill 的脚本执行方式不受这一通用限制影响。',
@@ -158,6 +187,7 @@ const COMMAND_EXECUTION_PROMPT = [
   '',
   '用户已经明确要求的低风险本地命令或代码执行可以直接进行，但必须遵守当前权限、安全和 Tool 限制。删除、破坏性覆盖或其他不可逆操作需要用户确认。',
   '只有缺少会阻碍任务继续的用户选择时才询问；用户要求建议、比较或代为判断时直接给出判断。',
+  '涉及本机文件、目录、安装位置或命令结果时，必须实际调用可用 Tool 并依据真实结果回答。不得用文字、HTML/XML 标签、折叠块或伪 Tool Call 假装正在执行。',
 ].join('\n');
 
 export function buildTurnCapabilityPrompt(input: TurnCapabilityPromptInput): string {
@@ -165,6 +195,7 @@ export function buildTurnCapabilityPrompt(input: TurnCapabilityPromptInput): str
   const sections = capabilities.map(capability => {
     switch (capability) {
       case TurnCapability.Office: return OFFICE_PROMPT;
+      case TurnCapability.Weather: return WEATHER_PROMPT;
       case TurnCapability.WebSearch: return WEB_SEARCH_PROMPT;
       case TurnCapability.Browser: return BROWSER_PROMPT;
       case TurnCapability.ScheduledTask: return SCHEDULED_TASK_PROMPT;

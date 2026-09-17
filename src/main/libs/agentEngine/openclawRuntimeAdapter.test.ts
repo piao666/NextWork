@@ -32,6 +32,9 @@ import {
   COWORK_BTW_RESULT_MAX_CHARS,
   CoworkBtwStatus,
 } from '../../../shared/cowork/btw';
+import {
+  ASK_USER_QUESTION_TOOL_NAME,
+} from '../../../shared/cowork/constants';
 import { CoworkSelectedTextSource } from '../../../shared/cowork/selectedText';
 import { CoworkSteerRejectReason, CoworkSteerStatus } from '../../../shared/cowork/steer';
 import { OpenClawTranscriptSafetyLimit } from '../../../shared/openclawTranscript/constants';
@@ -3172,6 +3175,16 @@ function createRunTurnAdapter(options: {
   autoFinalizeChatSend?: boolean;
   holdChatSend?: boolean;
   stateDir?: string;
+  engineVersion?: string;
+  skillIndex?: Array<{ id: string; name: string; description: string }>;
+  routeTurnSkill?: (options: {
+    prompt: string;
+    candidates: Array<{ id: string; name: string; description: string }>;
+  }) => Promise<string | null>;
+  shortlistTurnSkills?: (options: {
+    prompt: string;
+    index: Array<{ id: string; name: string; description: string }>;
+  }) => Promise<Array<{ id: string; name: string; description: string }>>;
 } = {}) {
   const session = {
     id: 'session-1',
@@ -3241,6 +3254,8 @@ function createRunTurnAdapter(options: {
   const engineManager = {
     startGateway: async () => ({ phase: 'running', message: '' }),
     ...(options.stateDir ? { getStateDir: () => options.stateDir } : {}),
+    getStatus: () => ({ version: options.engineVersion ?? 'test-version' }),
+    getDesiredVersion: () => options.engineVersion ?? 'test-version',
     getGatewayConnectionInfo: () => ({
       url: 'ws://127.0.0.1:9999',
       token: 'token',
@@ -3248,7 +3263,17 @@ function createRunTurnAdapter(options: {
       clientEntryPath: '/tmp/openclaw-gateway-client.js',
     }),
   };
-  const adapter = new OpenClawRuntimeAdapter(store as never, engineManager as never);
+  const adapter = new OpenClawRuntimeAdapter(store as never, engineManager as never, {
+    ...(options.skillIndex ? { getEnabledSkillIndex: () => options.skillIndex ?? [] } : {}),
+    ...(options.routeTurnSkill ? {
+      getSkillRouterPort: () => 1234,
+      routeTurnSkill: options.routeTurnSkill as never,
+    } : {}),
+    ...(options.shortlistTurnSkills ? {
+      getSkillRouterPort: () => 1234,
+      shortlistTurnSkills: options.shortlistTurnSkills as never,
+    } : {}),
+  });
   adapter.gatewayClient = {
     start: () => {},
     stop: () => {},
@@ -4061,6 +4086,26 @@ test('continueSession sends the session cwd to OpenClaw chat.send', async () => 
   expect(chatSend?.params).toMatchObject({
     cwd: path.resolve('/tmp/lobsterai-selected-project'),
   });
+  expect(chatSend?.params.message).toContain('[Session working directory]');
+  expect(chatSend?.params.message).toContain(JSON.stringify(path.resolve('/tmp/lobsterai-selected-project')));
+  expect(chatSend?.params.message).toContain('do not place user deliverables there');
+});
+
+test('OpenClaw v2026.8.1 receives the session cwd as runtime context without an invalid cwd field', async () => {
+  const { adapter, requests } = createRunTurnAdapter({
+    sessionCwd: '/tmp/lobsterai-selected-project',
+    engineVersion: 'v2026.8.1',
+  });
+
+  await adapter.continueSession('session-1', 'create a Word document', {
+    skillIds: ['docx'],
+  });
+
+  const chatSend = requests.find((request) => request.method === 'chat.send');
+  expect(chatSend?.params).not.toHaveProperty('cwd');
+  expect(chatSend?.params.message).toContain('[Session working directory]');
+  expect(chatSend?.params.message).toContain(JSON.stringify(path.resolve('/tmp/lobsterai-selected-project')));
+  expect(chatSend?.params.message).toContain('save final deliverables inside it');
 });
 
 test('continueSession keeps an ordinary question free of turn capability policy', async () => {
@@ -4073,6 +4118,27 @@ test('continueSession keeps an ordinary question free of turn capability policy'
   const chatSend = requests.find(request => request.method === 'chat.send');
   expect(chatSend?.params.message).not.toContain('[Turn capability policy]');
   expect(chatSend?.params.message).not.toContain('## Office 文件');
+  expect(chatSend?.params.toolsAllow).toEqual(['ask_user']);
+});
+
+test('continueSession exposes execution tools for an explicit local directory inspection', async () => {
+  const { adapter, requests } = createRunTurnAdapter();
+
+  await adapter.continueSession(
+    'session-1',
+    '给我 5 个已安装技能的目录路径，以表格形式输出',
+    { skillIds: [] },
+  );
+
+  const chatSend = requests.find(request => request.method === 'chat.send');
+  expect(chatSend?.params.message).toContain('必须实际调用可用 Tool');
+  expect(chatSend?.params.toolsAllow).toEqual([
+    'ask_user',
+    'read',
+    'exec',
+    'process',
+    'terminal',
+  ]);
 });
 
 test('continueSession injects Office policy only for the current Office request', async () => {
@@ -4091,12 +4157,17 @@ test('continueSession injects Office policy only for the current Office request'
   expect(chatSend?.params).toMatchObject({
     cwd: path.resolve('/tmp/lobsterai-selected-project'),
   });
-  // 引擎 gateway 的 chat.send 是严格校验，尚未接受 skillFilter（见 adapter 内注释），
-  // 默认不发 —— 否则整轮报 "unexpected property 'skillFilter'"。
-  expect(chatSend?.params).not.toHaveProperty('skillFilter');
+  expect(chatSend?.params.skillFilter).toEqual(['docx']);
+  expect(chatSend?.params.toolsAllow).toEqual(expect.arrayContaining([
+    'read',
+    'write',
+    'exec',
+    'lobsterai_preserve_selected_skills_prompt',
+  ]));
+  expect(chatSend?.params.toolsAllow).not.toContain('web_search');
 });
 
-test('continueSession omits the skill filter because the gateway rejects the field', async () => {
+test('continueSession forwards an explicit skill filter to OpenClaw chat.send', async () => {
   const { adapter, requests } = createRunTurnAdapter();
 
   await adapter.continueSession('session-1', 'analyze the spreadsheet', {
@@ -4104,19 +4175,16 @@ test('continueSession omits the skill filter because the gateway rejects the fie
   });
 
   const chatSend = requests.find(request => request.method === 'chat.send');
-  // 引擎 chat.send 参数校验是严格模式，多余的 skillFilter 会让整轮失败
-  // （2026-09-15 实测："at root: unexpected property 'skillFilter'"）。
-  // 引擎侧补齐后，设 COWORK_GATEWAY_SKILL_FILTER=1 即可恢复下发。
-  expect(chatSend?.params).not.toHaveProperty('skillFilter');
+  expect(chatSend?.params.skillFilter).toEqual(['xlsx']);
 });
 
-test('continueSession still runs when the caller passes an empty skill filter', async () => {
+test('continueSession forwards an empty skill filter', async () => {
   const { adapter, requests } = createRunTurnAdapter();
 
   await adapter.continueSession('session-1', 'answer directly', { skillIds: [] });
 
   const chatSend = requests.find(request => request.method === 'chat.send');
-  expect(chatSend?.params).not.toHaveProperty('skillFilter');
+  expect(chatSend?.params.skillFilter).toEqual([]);
 });
 
 test('continueSession omits the skill filter when agent defaults should apply', async () => {
@@ -4126,6 +4194,17 @@ test('continueSession omits the skill filter when agent defaults should apply', 
 
   const chatSend = requests.find(request => request.method === 'chat.send');
   expect(chatSend?.params).not.toHaveProperty('skillFilter');
+});
+
+test('continueSession leaves tools unrestricted for an unmapped third-party skill', async () => {
+  const { adapter, requests } = createRunTurnAdapter();
+
+  await adapter.continueSession('session-1', 'run the selected integration', {
+    skillIds: ['third-party-skill'],
+  });
+
+  const chatSend = requests.find(request => request.method === 'chat.send');
+  expect(chatSend?.params).not.toHaveProperty('toolsAllow');
 });
 
 test('continueSession clears the pending turn when chat.send fails immediately', async () => {
@@ -6863,6 +6942,437 @@ test('plugin approval request is forwarded as a cowork permission and resolves t
     id: 'plugin:approval-1',
     decision: 'allow-once',
   });
+});
+
+test('native ask_user request opens the cowork question flow and resolves by question id', async () => {
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: '今天天气怎么样', timestamp: 1, metadata: {} },
+  ]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  const request = vi.fn().mockResolvedValue({ status: 'answered' });
+  const permissionListener = vi.fn();
+  const resolvedListener = vi.fn();
+
+  adapter.gatewayClient = {
+    start: () => {},
+    stop: () => {},
+    request,
+  };
+  adapter.rememberSessionKey(session.id, sessionKey);
+  adapter.on('permissionRequest', permissionListener);
+  adapter.on('permissionResolved', resolvedListener);
+
+  adapter.handleGatewayEvent({
+    event: 'question.requested',
+    seq: 1,
+    payload: {
+      id: 'question-1',
+      sessionKey,
+      runId: 'weather-run',
+      status: 'pending',
+      questions: [{
+        questionId: 'city',
+        header: '所在城市',
+        question: '请问您想查询哪个城市的天气？',
+        options: [],
+      }],
+    },
+  });
+
+  expect(permissionListener).toHaveBeenCalledWith(session.id, {
+    requestId: 'question-1',
+    toolName: ASK_USER_QUESTION_TOOL_NAME,
+    toolInput: {
+      questions: [{
+        id: 'city',
+        header: '所在城市',
+        question: '请问您想查询哪个城市的天气？',
+        options: [],
+      }],
+    },
+  });
+
+  await adapter.respondToPermission('question-1', {
+    behavior: 'allow',
+    updatedInput: {
+      answers: { city: '北京' },
+    },
+  });
+
+  expect(request).toHaveBeenCalledWith('question.resolve', {
+    id: 'question-1',
+    answers: { answers: { city: ['北京'] } },
+  });
+  expect(resolvedListener).toHaveBeenCalledWith(session.id, 'question-1');
+});
+
+test('native ask_user cancellation resolves through the gateway and clears the question', async () => {
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: '需要确认', timestamp: 1, metadata: {} },
+  ]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  const request = vi.fn().mockResolvedValue({ status: 'cancelled' });
+
+  adapter.gatewayClient = { start: () => {}, stop: () => {}, request };
+  adapter.rememberSessionKey(session.id, sessionKey);
+  adapter.handleGatewayEvent({
+    event: 'question.requested',
+    payload: {
+      id: 'question-2',
+      sessionKey,
+      questions: [{
+        questionId: 'choice',
+        question: '请选择',
+        options: [{ label: '继续' }, { label: '取消' }],
+      }],
+    },
+  });
+
+  await adapter.respondToPermission('question-2', {
+    behavior: 'deny',
+    message: 'Permission denied',
+  });
+
+  expect(request).toHaveBeenCalledWith('question.resolve', {
+    id: 'question-2',
+    cancel: true,
+  });
+});
+
+test('continueSession automatically routes one matching skill from the lightweight index', async () => {
+  const routeTurnSkill = vi.fn(async () => 'article-writer');
+  const { adapter, requests } = createRunTurnAdapter({
+    skillIndex: [
+      { id: 'article-writer', name: '公众号文章写作', description: '撰写微信公众号文章' },
+      { id: 'stock-analyzer', name: '股票分析', description: '分析股票行情' },
+    ],
+    routeTurnSkill,
+  });
+
+  await adapter.continueSession('session-1', '帮我写一篇公众号文章', {
+    skillIds: [],
+    allowAutomaticSkillRouting: true,
+  });
+
+  const chatSend = requests.find(request => request.method === 'chat.send');
+  expect(routeTurnSkill).toHaveBeenCalledWith(expect.objectContaining({
+    candidates: [expect.objectContaining({ id: 'article-writer' })],
+  }));
+  expect(chatSend?.params.skillFilter).toEqual(['article-writer']);
+  expect(chatSend?.params.message).not.toContain('stock-analyzer');
+  expect(chatSend?.params.message).not.toContain('撰写微信公众号文章');
+});
+
+test('continueSession still routes a business skill when the default media selection is auto', async () => {
+  const routeTurnSkill = vi.fn(async () => '88char-search');
+  const { adapter, requests } = createRunTurnAdapter({
+    skillIndex: [{
+      id: '88char-search',
+      name: 'Enterprise research',
+      description: 'Research company registration, shareholders, risks, and public information.',
+    }],
+    routeTurnSkill,
+  });
+
+  await adapter.continueSession('session-1', 'Research Acme as a company', {
+    skillIds: [],
+    allowAutomaticSkillRouting: true,
+    mediaSelection: {
+      mode: 'auto',
+      imageModelId: 'default-image-model',
+      videoModelId: 'default-video-model',
+    },
+  });
+
+  const chatSend = requests.find(request => request.method === 'chat.send');
+  expect(routeTurnSkill).toHaveBeenCalledWith(expect.objectContaining({
+    candidates: [expect.objectContaining({ id: '88char-search' })],
+  }));
+  expect(chatSend?.params.skillFilter).toEqual(['88char-search']);
+});
+
+test('continueSession falls back to semantic shortlisting for a cross-language Skill match', async () => {
+  const articleWriter = {
+    id: 'article-writer',
+    name: 'article-writer',
+    description: 'Multi-style article creation skill for writing posts and drafts.',
+  };
+  const shortlistTurnSkills = vi.fn(async () => [articleWriter]);
+  const routeTurnSkill = vi.fn(async () => 'article-writer');
+  const { adapter, requests } = createRunTurnAdapter({
+    skillIndex: [articleWriter],
+    shortlistTurnSkills,
+    routeTurnSkill,
+  });
+
+  await adapter.continueSession('session-1', '帮我写一篇公众号文章', {
+    skillIds: [],
+    allowAutomaticSkillRouting: true,
+  });
+
+  const chatSend = requests.find(request => request.method === 'chat.send');
+  expect(shortlistTurnSkills).toHaveBeenCalledWith(expect.objectContaining({
+    prompt: '帮我写一篇公众号文章',
+  }));
+  expect(routeTurnSkill).toHaveBeenCalledWith(expect.objectContaining({
+    candidates: [articleWriter],
+  }));
+  expect(chatSend?.params.skillFilter).toEqual(['article-writer']);
+});
+
+test('continueSession keeps the explicit skill and skips automatic routing', async () => {
+  const routeTurnSkill = vi.fn(async () => 'article-writer');
+  const { adapter, requests } = createRunTurnAdapter({
+    skillIndex: [{ id: 'article-writer', name: '公众号文章写作', description: '撰写微信公众号文章' }],
+    routeTurnSkill,
+  });
+
+  await adapter.continueSession('session-1', '制作 Word', {
+    skillIds: ['docx'],
+    allowAutomaticSkillRouting: true,
+  });
+
+  const chatSend = requests.find(request => request.method === 'chat.send');
+  expect(routeTurnSkill).not.toHaveBeenCalled();
+  expect(chatSend?.params.skillFilter).toEqual(['docx']);
+});
+
+test('continueSession uses an empty skill filter when automatic routing declines', async () => {
+  const routeTurnSkill = vi.fn(async () => null);
+  const { adapter, requests } = createRunTurnAdapter({
+    skillIndex: [{ id: 'article-writer', name: '公众号文章写作', description: '撰写微信公众号文章' }],
+    routeTurnSkill,
+  });
+
+  await adapter.continueSession('session-1', '公众号文章这个技能是什么？', {
+    skillIds: [],
+    allowAutomaticSkillRouting: true,
+  });
+
+  const chatSend = requests.find(request => request.method === 'chat.send');
+  expect(chatSend?.params.skillFilter).toEqual([]);
+});
+
+test('native ask_user keeps answers separate when question text is duplicated', async () => {
+  const { session, store } = createReconcileStore([]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  const request = vi.fn().mockResolvedValue({ status: 'answered' });
+
+  adapter.gatewayClient = { start: () => {}, stop: () => {}, request };
+  adapter.rememberSessionKey(session.id, sessionKey);
+  adapter.handleGatewayEvent({
+    event: 'question.requested',
+    payload: {
+      id: 'question-duplicate',
+      sessionKey,
+      questions: [
+        { questionId: 'first', question: 'Choose a value', options: [] },
+        { questionId: 'second', question: 'Choose a value', options: [] },
+      ],
+    },
+  });
+
+  await adapter.respondToPermission('question-duplicate', {
+    behavior: 'allow',
+    updatedInput: { answers: { first: 'alpha', second: 'beta' } },
+  });
+
+  expect(request).toHaveBeenCalledWith('question.resolve', {
+    id: 'question-duplicate',
+    answers: { answers: { first: ['alpha'], second: ['beta'] } },
+  });
+});
+
+test('native ask_user preserves secret metadata and allowed hosts', async () => {
+  const { session, store } = createReconcileStore([]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  const request = vi.fn().mockResolvedValue({ status: 'answered' });
+  const permissionListener = vi.fn();
+
+  adapter.gatewayClient = { start: () => {}, stop: () => {}, request };
+  adapter.rememberSessionKey(session.id, sessionKey);
+  adapter.on('permissionRequest', permissionListener);
+  adapter.handleGatewayEvent({
+    event: 'question.requested',
+    payload: {
+      id: 'question-secret',
+      sessionKey,
+      questions: [{
+        questionId: 'token',
+        question: 'API token',
+        options: [],
+        isOther: false,
+        isSecret: true,
+        secretStore: {
+          name: 'service-token',
+          allowedHosts: ['api.example.com'],
+          reason: 'Authenticate API requests',
+        },
+      }],
+    },
+  });
+
+  expect(permissionListener).toHaveBeenCalledWith(session.id, {
+    requestId: 'question-secret',
+    toolName: ASK_USER_QUESTION_TOOL_NAME,
+    toolInput: {
+      questions: [{
+        id: 'token',
+        question: 'API token',
+        options: [],
+        isOther: false,
+        isSecret: true,
+        secretStore: {
+          name: 'service-token',
+          allowedHosts: ['api.example.com'],
+          reason: 'Authenticate API requests',
+        },
+      }],
+    },
+  });
+
+  await adapter.respondToPermission('question-secret', {
+    behavior: 'allow',
+    updatedInput: {
+      answers: { token: ' top-secret ' },
+      secretStoreAllowedHosts: ['api.example.com'],
+    },
+  });
+
+  expect(request).toHaveBeenCalledWith('question.resolve', {
+    id: 'question-secret',
+    answers: { answers: { token: [' top-secret '] } },
+    secretStoreAllowedHosts: ['api.example.com'],
+  });
+});
+
+test('native ask_user rejects incomplete answers without resolving the gateway question', async () => {
+  const { session, store } = createReconcileStore([]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  const request = vi.fn().mockResolvedValue({ status: 'answered' });
+
+  adapter.gatewayClient = { start: () => {}, stop: () => {}, request };
+  adapter.rememberSessionKey(session.id, sessionKey);
+  adapter.handleGatewayEvent({
+    event: 'question.requested',
+    payload: {
+      id: 'question-incomplete',
+      sessionKey,
+      questions: [
+        { questionId: 'first', question: 'First', options: [] },
+        { questionId: 'second', question: 'Second', options: [] },
+      ],
+    },
+  });
+
+  await expect(adapter.respondToPermission('question-incomplete', {
+    behavior: 'allow',
+    updatedInput: { answers: { first: 'answered' } },
+  })).rejects.toThrow('Question second requires an answer.');
+  expect(request).not.toHaveBeenCalled();
+});
+
+test('native ask_user stays pending when gateway resolution fails and can be retried', async () => {
+  const { session, store } = createReconcileStore([]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  const request = vi.fn()
+    .mockRejectedValueOnce(new Error('gateway unavailable'))
+    .mockResolvedValueOnce({ status: 'answered' });
+
+  adapter.gatewayClient = { start: () => {}, stop: () => {}, request };
+  adapter.rememberSessionKey(session.id, sessionKey);
+  adapter.handleGatewayEvent({
+    event: 'question.requested',
+    payload: {
+      id: 'question-retry',
+      sessionKey,
+      questions: [{ questionId: 'answer', question: 'Answer', options: [] }],
+    },
+  });
+
+  const result = {
+    behavior: 'allow' as const,
+    updatedInput: { answers: { answer: 'value' } },
+  };
+  await expect(adapter.respondToPermission('question-retry', result))
+    .rejects.toThrow('gateway unavailable');
+  await expect(adapter.respondToPermission('question-retry', result)).resolves.toBeUndefined();
+  expect(request).toHaveBeenCalledTimes(2);
+});
+
+test('native question recovery clears local questions no longer pending on the gateway', async () => {
+  const { session, store } = createReconcileStore([]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  const resolvedListener = vi.fn();
+  const request = vi.fn().mockResolvedValue({ questions: [] });
+
+  adapter.rememberSessionKey(session.id, sessionKey);
+  adapter.on('permissionResolved', resolvedListener);
+  adapter.handleGatewayEvent({
+    event: 'question.requested',
+    payload: {
+      id: 'question-expired',
+      sessionKey,
+      questions: [{ questionId: 'choice', question: 'Choose', options: [] }],
+    },
+  });
+
+  const internals = adapter as unknown as {
+    syncPendingNativeQuestions(client: {
+      request: typeof request;
+    }): Promise<void>;
+  };
+  await internals.syncPendingNativeQuestions({ request });
+
+  expect(request).toHaveBeenCalledWith('question.list', {}, { timeoutMs: 5_000 });
+  expect(resolvedListener).toHaveBeenCalledWith(session.id, 'question-expired');
+});
+
+test('native question recovery does not clear a question received during synchronization', async () => {
+  const { session, store } = createReconcileStore([]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  const resolvedListener = vi.fn();
+  let resolveList!: (value: { questions: unknown[] }) => void;
+  const request = vi.fn(() => new Promise<{ questions: unknown[] }>((resolve) => {
+    resolveList = resolve;
+  }));
+
+  adapter.rememberSessionKey(session.id, sessionKey);
+  adapter.on('permissionResolved', resolvedListener);
+  adapter.handleGatewayEvent({
+    event: 'question.requested',
+    payload: {
+      id: 'question-before-sync',
+      sessionKey,
+      questions: [{ questionId: 'before', question: 'Before', options: [] }],
+    },
+  });
+
+  const internals = adapter as unknown as {
+    syncPendingNativeQuestions(client: { request: typeof request }): Promise<void>;
+  };
+  const synchronization = internals.syncPendingNativeQuestions({ request });
+  adapter.handleGatewayEvent({
+    event: 'question.requested',
+    payload: {
+      id: 'question-during-sync',
+      sessionKey,
+      questions: [{ questionId: 'during', question: 'During', options: [] }],
+    },
+  });
+  resolveList({ questions: [] });
+  await synchronization;
+
+  expect(resolvedListener).toHaveBeenCalledWith(session.id, 'question-before-sync');
+  expect(resolvedListener).not.toHaveBeenCalledWith(session.id, 'question-during-sync');
 });
 
 test('plugin approval resolved event clears pending plugin approval', () => {

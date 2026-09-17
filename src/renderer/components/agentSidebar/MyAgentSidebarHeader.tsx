@@ -14,7 +14,7 @@ const MyAgentSidebarHeader: React.FC<MyAgentSidebarHeaderProps> = ({
   showCreateAgentButton = true,
 }) => {
   return (
-    <div className="group sticky top-0 z-30 -ml-[6px] flex h-9 w-[calc(100%+12px)] items-center justify-between rounded-lg bg-surface-raised pl-3 pr-1">
+    <div className="group sticky top-0 z-30 -ml-[6px] flex h-9 w-[calc(100%+12px)] items-center justify-between rounded-lg bg-[#F3F4F6] pl-3 pr-1 dark:bg-surface-raised">
       <h2 className="min-w-0 truncate text-[13px] text-[#6B6B6B] dark:text-white">
         {i18nService.t('myAgentSidebarTitle')}
       </h2>

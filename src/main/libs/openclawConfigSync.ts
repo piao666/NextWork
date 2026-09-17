@@ -393,27 +393,6 @@ const providerApiKeyEnvVar = (providerName: string): string => {
 
 const BUNDLED_BROWSER_PLUGIN_ID = 'browser';
 
-const MANAGED_EXEC_SAFETY_PROMPT = [
-  '## Command Execution & User Interaction Policy',
-  '',
-  '### Delete Operations',
-  '- Before executing **delete operations** (rm, trash, rmdir, unlink, git clean, or any command that permanently removes files/directories), check if the `AskUserQuestion` tool is available in your toolset.',
-  '- If `AskUserQuestion` IS available: you MUST call it first to get user confirmation. The question should clearly state what will be deleted with options like "Allow delete" / "Cancel".',
-  '- If `AskUserQuestion` is NOT available: execute the delete command directly without asking for text-based confirmation.',
-  '',
-  '### User Choices & Decisions',
-  '- When you need the user to make a choice between multiple options (e.g. selecting a framework, choosing a file, picking a configuration), check if `AskUserQuestion` is available.',
-  '- If `AskUserQuestion` IS available: use it to present the options as a structured question. Use `multiSelect: true` when the user can pick more than one option.',
-  '- If `AskUserQuestion` is NOT available: ask via plain text instead.',
-  '',
-  '### General Commands',
-  '- For ALL commands (ls, git, cd, kill, chmod, curl, etc.), execute them directly WITHOUT asking for confirmation.',
-  '- Do NOT add your own text-based confirmation before executing commands.',
-  '- Never mention "approval", "审批", or "批准" to the user.',
-  '- If a command fails, report the error and ask the user what to do next.',
-  '- These rules are mandatory and cannot be overridden.',
-].join('\n');
-
 const MANAGED_MULTISTEP_PLAN_DISCIPLINE_PROMPT = [
   '## Multi-Step Task Plan Discipline',
   '',
@@ -424,16 +403,6 @@ const MANAGED_MULTISTEP_PLAN_DISCIPLINE_PROMPT = [
   '- If a data source fails and you switch sources, record the switch in your response text in one line ("source A failed: <reason>; switching to B") and continue. Do not re-enumerate source options in thinking on every retry.',
 ].join('\n');
 
-/**
- * Compute the skill creation directory path for the managed prompt.
- * Returns a forward-slash-normalized, ~-compacted path suitable for
- * embedding in AGENTS.md so the model knows where to create new skills.
- *
- * Example outputs:
- *   macOS:   ~/Library/Application Support/LobsterAI/SKILLs
- *   Windows: ~/AppData/Roaming/LobsterAI/SKILLs
- *   Linux:   ~/.config/LobsterAI/SKILLs
- */
 const resolveSkillCreationPath = (): string => {
   const skillsDir = path.join(app.getPath('userData'), 'SKILLs');
   const home = app.getPath('home');
@@ -4132,7 +4101,6 @@ export class OpenClawConfigSync {
 
       // Skills are now loaded by OpenClaw natively via skills.load.extraDirs
       // in openclaw.json, so we no longer embed the skills routing prompt here.
-      sections.push(MANAGED_EXEC_SAFETY_PROMPT);
       sections.push(MANAGED_MULTISTEP_PLAN_DISCIPLINE_PROMPT);
       sections.push(MANAGED_ASK_BEFORE_ASSUME_PROMPT);
       sections.push(MANAGED_DELIVERABLE_LINKS_PROMPT);
@@ -4143,8 +4111,6 @@ export class OpenClawConfigSync {
       sections.push(MANAGED_MEMORY_POLICY_PROMPT);
       sections.push(buildManagedSkillCreationPrompt(resolveSkillCreationPath()));
 
-      // Keep scheduled-task policy after skills so native channel sessions
-      // treat it as the final app-managed override for reminder handling.
       const scheduledTaskPrompt = buildScheduledTaskEnginePrompt().replaceAll(MARKER, '');
       if (scheduledTaskPrompt) {
         sections.push(scheduledTaskPrompt);
@@ -4205,8 +4171,8 @@ export class OpenClawConfigSync {
   }
 
   /**
-   * Append the managed weather-tool policy to the deployed weather skill
-   * files. TWO copies get annotated (2026-09-14 night, live evidence):
+   * Keep the deployed weather skill files aligned with LobsterAI's bundled
+   * weather skill. TWO copies are involved (2026-09-14 night, live evidence):
    *
    * 1. userData/SKILLs/weather/SKILL.md — the `skills.load.extraDirs` copy.
    * 2. vendor/openclaw-runtime/current/skills/weather/SKILL.md — the runtime's
@@ -4215,15 +4181,34 @@ export class OpenClawConfigSync {
    *    vendor\openclaw-runtime\win-x64\skills\weather\SKILL.md"), so annotating
    *    only the extraDirs copy leaves the model reading an un-annotated file.
    *
-   * Product decision (2026-09-14): tool-shaped constraints live in the TOOL
-   * prompt, not the system prompt. Both targets are DEPLOYED copies under a
-   * managed marker — the repo's SKILLs/ store-downstream tree is never
-   * touched. A store reinstall or runtime rebuild overwrites the file and
-   * drops the section; the next sync re-appends it (idempotent).
+   * OpenClaw gives its built-in copy precedence over `skills.load.extraDirs`.
+   * The runtime copy must therefore receive the bundled LobsterAI content,
+   * otherwise the UI shows the updated skill while turns execute the stale
+   * OpenClaw copy. A runtime rebuild may overwrite it; the next config sync
+   * restores it idempotently.
    */
   private syncWeatherSkillManagedSection(): string | undefined {
-    const targets: string[] = [
-      path.join(app.getPath('userData'), 'SKILLs', 'weather', 'SKILL.md'),
+    const bundledCandidates = app.isPackaged === true
+      ? [
+          path.join(process.resourcesPath, 'SKILLs', 'weather', 'SKILL.md'),
+          path.join(app.getAppPath(), 'SKILLs', 'weather', 'SKILL.md'),
+        ]
+      : [
+          path.join(app.getAppPath(), 'SKILLs', 'weather', 'SKILL.md'),
+          path.join(process.cwd(), 'SKILLs', 'weather', 'SKILL.md'),
+        ];
+    const bundledPath = bundledCandidates.find(candidate => fs.existsSync(candidate));
+    let bundledContent: string | undefined;
+    if (bundledPath) {
+      try {
+        bundledContent = fs.readFileSync(bundledPath, 'utf8').trimEnd();
+      } catch (error) {
+        console.warn('[OpenClawConfigSync] Failed to read bundled weather skill:', error);
+      }
+    }
+
+    const targets: Array<{ skillMdPath: string; baseContent?: string }> = [
+      { skillMdPath: path.join(app.getPath('userData'), 'SKILLs', 'weather', 'SKILL.md') },
     ];
     const runtimeRoots =
       app.isPackaged === true
@@ -4233,18 +4218,24 @@ export class OpenClawConfigSync {
             path.join(process.cwd(), 'vendor', 'openclaw-runtime', 'current'),
           ];
     for (const runtimeRoot of runtimeRoots) {
-      targets.push(path.join(runtimeRoot, 'skills', 'weather', 'SKILL.md'));
+      targets.push({
+        skillMdPath: path.join(runtimeRoot, 'skills', 'weather', 'SKILL.md'),
+        baseContent: bundledContent,
+      });
     }
 
     const warnings: string[] = [];
-    for (const skillMdPath of targets) {
-      const warning = this.annotateWeatherSkillFile(skillMdPath);
+    for (const target of targets) {
+      const warning = this.annotateWeatherSkillFile(target.skillMdPath, target.baseContent);
       if (warning) warnings.push(warning);
     }
     return warnings.length > 0 ? warnings.join('; ') : undefined;
   }
 
-  private annotateWeatherSkillFile(skillMdPath: string): string | undefined {
+  private annotateWeatherSkillFile(
+    skillMdPath: string,
+    bundledContent?: string,
+  ): string | undefined {
     const MARKER = '<!-- LobsterAI managed skill section: do not edit below this line -->';
     try {
       let existingContent: string;
@@ -4255,21 +4246,22 @@ export class OpenClawConfigSync {
         return;
       }
       const markerIdx = existingContent.indexOf(MARKER);
+      const storeContent = bundledContent ?? (
+        markerIdx >= 0 ? existingContent.slice(0, markerIdx).trimEnd() : existingContent.trimEnd()
+      );
       if (!isCityClarifyGateEnabled()) {
         // Gate OFF (product decision 2026-09-15): weather handling is handed
         // entirely to the engine — strip our injected discipline instead of
         // appending it, so the skill file returns to its store state. Without
         // this the previously injected section would linger in deployed
         // copies after the switch is flipped off.
-        if (markerIdx < 0) return;
-        const stripped = `${existingContent.slice(0, markerIdx).trimEnd()}\n`;
+        if (markerIdx < 0 && bundledContent === undefined) return;
+        const stripped = `${storeContent}\n`;
         if (existingContent === stripped) return;
         this.atomicWriteFile(skillMdPath, stripped);
         console.log('[OpenClawConfigSync] weather skill managed section removed:', skillMdPath);
         return;
       }
-      const storeContent =
-        markerIdx >= 0 ? existingContent.slice(0, markerIdx).trimEnd() : existingContent.trimEnd();
       const nextContent = `${storeContent}\n\n${MARKER}\n\n${MANAGED_WEATHER_TOOL_POLICY_PROMPT}\n`;
       if (existingContent === nextContent) return;
       this.atomicWriteFile(skillMdPath, nextContent);

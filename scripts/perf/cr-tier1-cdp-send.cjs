@@ -11,6 +11,8 @@ const http = require('http');
 const WebSocket = require('ws');
 
 const CDP_PORT = Number(process.env.CDP_PORT || 9222);
+const SKILL_QUERY = (process.env.CR_SKILL_QUERY || '').trim();
+const RESPONSE_WAIT_MS = Number(process.env.CR_WAIT_MS || 25_000);
 const MESSAGE = process.argv[2] || '帮我把这段产品文案润色一下：我们的软件很快，功能很多，界面好看，大家快来用。';
 
 function getJson(path) {
@@ -122,6 +124,36 @@ async function waitForPage(deadlineMs) {
 
   // 发消息：native setter 塞值（让 React onChange 感知）→ 派发 Enter。
   // 发完轮询消息是否真进了会话视图；没进则重派（最多 3 次）。
+  if (SKILL_QUERY) {
+    const selectSkillExpr = `(async () => {
+      const skillButton = [...document.querySelectorAll('button')]
+        .find(button => (button.getAttribute('aria-label') || '').includes('\u6280\u80fd'));
+      if (!skillButton) return 'no_skill_button';
+      skillButton.click();
+      await new Promise(resolve => setTimeout(resolve, 500));
+      const popover = document.querySelector('[data-skill-popover]');
+      const input = popover?.querySelector('input[type="text"]');
+      if (!popover || !input) return 'no_skill_popover';
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(input, ${JSON.stringify(SKILL_QUERY)});
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      await new Promise(resolve => setTimeout(resolve, 500));
+      const query = ${JSON.stringify(SKILL_QUERY.toLowerCase())};
+      const item = [...popover.querySelectorAll('button')]
+        .find(button => (button.textContent || '').trim().toLowerCase().includes(query));
+      if (!item) return 'skill_not_found';
+      item.click();
+      await new Promise(resolve => setTimeout(resolve, 300));
+      return 'selected:' + (item.textContent || '').trim().slice(0, 80);
+    })()`;
+    const selected = await send('Runtime.evaluate', {
+      expression: selectSkillExpr,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    console.log(`[driver] skill: ${selected?.result?.value}`);
+  }
+
   const sendExpr = `(() => {
     const tas = Array.from(document.querySelectorAll('textarea'))
       .filter(t => t.offsetParent !== null && !t.disabled && t.getClientRects().length > 0);
@@ -169,7 +201,7 @@ async function waitForPage(deadlineMs) {
   console.log(`[driver] 发送确认=${confirmed}`);
 
   // 等响应渲染（direct 流式回复开始），给分类+模型 25s
-  await sleep(25_000);
+  await sleep(RESPONSE_WAIT_MS);
   const resultExpr = `(() => {
     const root = document.getElementById('root');
     return root ? root.innerText.slice(0, 600) : '';

@@ -1,6 +1,6 @@
 @font-face {
   font-family: "iconfont"; /* Project id 5158110 */
-  src: url('iconfont.woff2?t=1788241145684') format('woff2'),
+  src: url('iconfont-nw.woff2?t=1789630040690') format('woff2'),
        url('iconfont.woff?t=1788241145684') format('woff'),
        url('iconfont.ttf?t=1788241145684') format('truetype');
 }
@@ -11,6 +11,26 @@
   font-style: normal;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+}
+
+.icon-NW_icon_wenjian1:before {
+  content: "\e648";
+}
+
+.icon-NW_icon_shuziyuangong:before {
+  content: "\e638";
+}
+
+.icon-NW_icon_xinjian:before {
+  content: "\e63a";
+}
+
+.icon-NW_icon_jineng:before {
+  content: "\e63e";
+}
+
+.icon-NW_icon_dingshi:before {
+  content: "\e640";
 }
 
 .icon-NC_icon_wodewenjian:before {

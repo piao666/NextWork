@@ -2946,8 +2946,12 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(config.channels['openclaw-weixin']).not.toHaveProperty('accountId');
   });
 
-  test('does not keep turn-specific browser policy in AGENTS.md', async () => {
+  test('does not keep turn-specific capability policies in AGENTS.md', async () => {
     const { OpenClawConfigSync } = await import('./openclawConfigSync');
+    const corePrompt = fs.readFileSync(
+      path.join(process.cwd(), 'resources', 'SYSTEM_PROMPT.md'),
+      'utf8',
+    );
 
     const sync = new OpenClawConfigSync({
       engineManager: {
@@ -2958,7 +2962,7 @@ describe('OpenClawConfigSync runtime config output', () => {
       } as never,
       getCoworkConfig: () => ({
         workingDirectory: tmpDir,
-        systemPrompt: '',
+        systemPrompt: corePrompt,
         executionMode: 'local',
         agentEngine: 'openclaw',
         memoryEnabled: false,
@@ -2982,10 +2986,20 @@ describe('OpenClawConfigSync runtime config output', () => {
 
     const agentsMdPath = path.join(stateDir, 'workspace-main', 'AGENTS.md');
     const agentsMd = fs.readFileSync(agentsMdPath, 'utf8');
+    expect(agentsMd.length).toBeLessThanOrEqual(20_000);
+    expect(agentsMd).toContain('## Core Prompt');
+    expect(agentsMd).not.toMatch(/generate_image|nextclaw_image_generate|seedream|qwen-image/i);
     expect(agentsMd).not.toContain('This app does not support sandbox browser execution in this version.');
     expect(agentsMd).not.toContain('For every `browser` tool call, set `target="host"` explicitly.');
     expect(agentsMd).not.toContain('## Automations - Be Proactive');
     expect(agentsMd).not.toContain('## Execution Commentary');
+    expect(agentsMd).not.toContain('## Command Execution & User Interaction Policy');
+    expect(agentsMd).not.toContain('## Deliverable File Links');
+    expect(agentsMd).not.toContain('## PPTX Build Path');
+    expect(agentsMd).not.toContain('## Math Formula Formatting');
+    expect(agentsMd).not.toContain('## Memory Policy');
+    expect(agentsMd).not.toContain('## Skill Creation');
+    expect(agentsMd).not.toContain('## Scheduled Tasks');
   });
 
   test('migrates the bundled proactive automations section out of an existing workspace', async () => {

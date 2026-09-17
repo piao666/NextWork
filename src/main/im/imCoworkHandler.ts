@@ -690,6 +690,12 @@ export class IMCoworkHandler extends EventEmitter {
     keysToRemove.forEach((key) => this.clearPendingPermissionByKey(key));
   }
 
+  private respondToPermissionSafely(requestId: string, result: PermissionResult): void {
+    void Promise.resolve(this.coworkRuntime.respondToPermission(requestId, result)).catch((error) => {
+      console.error('[IMCowork] failed to respond to permission request:', error);
+    });
+  }
+
   private buildIMPermissionPrompt(request: PermissionRequest): string {
     const questions = Array.isArray(request.toolInput?.questions)
       ? (request.toolInput.questions as Array<Record<string, unknown>>)
@@ -725,6 +731,9 @@ export class IMCoworkHandler extends EventEmitter {
     rawQuestions.forEach((question) => {
       const questionTitle = typeof question?.question === 'string' ? question.question : '';
       if (!questionTitle) return;
+      const answerKey = typeof question?.id === 'string' && question.id.trim()
+        ? question.id
+        : questionTitle;
       const options = Array.isArray(question?.options)
         ? (question.options as Array<Record<string, unknown>>)
         : [];
@@ -736,7 +745,7 @@ export class IMCoworkHandler extends EventEmitter {
       const selectedLabel = typeof preferredOption?.label === 'string'
         ? preferredOption.label
         : (typeof fallbackOption?.label === 'string' ? fallbackOption.label : IM_ALLOW_OPTION_LABEL);
-      answers[questionTitle] = selectedLabel;
+      answers[answerKey] = selectedLabel;
     });
 
     return {
@@ -767,7 +776,7 @@ export class IMCoworkHandler extends EventEmitter {
 
     if (IM_DENY_RESPONSE_RE.test(normalizedReply)) {
       this.clearPendingPermissionByKey(key);
-      this.coworkRuntime.respondToPermission(pending.request.requestId, {
+      this.respondToPermissionSafely(pending.request.requestId, {
         behavior: 'deny',
         message: 'Operation denied by IM user confirmation.',
       });
@@ -780,7 +789,7 @@ export class IMCoworkHandler extends EventEmitter {
 
     this.clearPendingPermissionByKey(key);
     const responsePromise = this.createAccumulatorPromise(pending.sessionId);
-    this.coworkRuntime.respondToPermission(
+    this.respondToPermissionSafely(
       pending.request.requestId,
       this.buildAllowPermissionResult(pending.request)
     );
@@ -795,7 +804,7 @@ export class IMCoworkHandler extends EventEmitter {
     if (!this.ensureTrackedSession(sessionId)) return;
     const conversation = this.sessionConversationMap.get(sessionId);
     if (!conversation) {
-      this.coworkRuntime.respondToPermission(request.requestId, {
+      this.respondToPermissionSafely(request.requestId, {
         behavior: 'deny',
         message: 'IM session mapping missing for permission request.',
       });
@@ -805,7 +814,7 @@ export class IMCoworkHandler extends EventEmitter {
     const key = this.createConversationKey(conversation.conversationId, conversation.platform);
     const existingPending = this.clearPendingPermissionByKey(key);
     if (existingPending) {
-      this.coworkRuntime.respondToPermission(existingPending.request.requestId, {
+      this.respondToPermissionSafely(existingPending.request.requestId, {
         behavior: 'deny',
         message: 'Superseded by a newer permission request.',
       });
@@ -817,7 +826,7 @@ export class IMCoworkHandler extends EventEmitter {
         return;
       }
       this.clearPendingPermissionByKey(key);
-      this.coworkRuntime.respondToPermission(request.requestId, {
+      this.respondToPermissionSafely(request.requestId, {
         behavior: 'deny',
         message: 'Permission request timed out after 60s',
       });

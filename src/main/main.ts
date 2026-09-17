@@ -229,7 +229,6 @@ import { registerCoworkSubagentHandlers } from './ipcHandlers/coworkSubagent';
 import { ensureDshEngineReady, registerDshHandlers } from './ipcHandlers/dsh/handlers';
 import { registerKitHandlers } from './ipcHandlers/kits';
 import { registerMcpHandlers } from './ipcHandlers/mcp';
-import { getDshEngineManager } from './libs/dshEngineManager';
 import { registerNimQrLoginHandlers } from './ipcHandlers/nimQrLogin';
 import { registerPermissionIpcHandlers } from './ipcHandlers/permissions/handlers';
 import { registerPluginHandlers } from './ipcHandlers/plugins';
@@ -376,6 +375,7 @@ import {
   performPendingDataMigrationRestoreSync,
 } from './libs/dataMigration/dataMigrationService';
 import { DesktopNotificationManager } from './libs/desktopNotificationManager';
+import { getDshEngineManager } from './libs/dshEngineManager';
 import {
   getAppBackendBaseUrl,
   getHtmlSharePublicBaseUrl,
@@ -4131,6 +4131,16 @@ const getCoworkEngineRouter = () => {
               getAgentBrowserHost().handleToolEvent(event);
             }
           },
+          getEnabledSkillIndex: () => getSkillManager()
+            .listSkills()
+            .filter(skill => skill.enabled && skill.skillPath.trim())
+            .map(skill => ({
+              id: skill.id,
+              name: skill.nameZh?.trim() || skill.name,
+              description: (skill.descriptionZh?.trim() || skill.description)
+                .replace(/\s+/g, ' ')
+                .trim(),
+            })),
         },
         new SubagentRunStore(getStore().getDatabase()),
         new SubagentMessageStore(getStore().getDatabase()),
@@ -10438,6 +10448,7 @@ const serverBaseUrl = getAppBackendBaseUrl();
         title?: string;
         activeSkillIds?: string[];
         runtimeSkillIds?: string[];
+        allowAutomaticSkillRouting?: boolean;
         kitIds?: string[];
         kitReferences?: KitReference[];
         resolvedKitCapabilities?: ResolvedKitCapabilities;
@@ -10726,6 +10737,7 @@ const engineWaitStartedAtMs = Date.now();
             clarifyGate: true,
             systemPrompt,
             skillIds: runtimeSkillIds,
+            allowAutomaticSkillRouting: options.allowAutomaticSkillRouting,
             messageSkillIds: options.activeSkillIds,
             kitIds: options.kitIds,
             kitReferences: options.kitReferences,
@@ -10807,6 +10819,7 @@ const engineWaitStartedAtMs = Date.now();
         systemPrompt?: string;
         activeSkillIds?: string[];
         runtimeSkillIds?: string[];
+        allowAutomaticSkillRouting?: boolean;
         kitIds?: string[];
         kitReferences?: KitReference[];
         resolvedKitCapabilities?: ResolvedKitCapabilities;
@@ -11185,6 +11198,7 @@ if (sessionAgentId !== 'main') {
             systemPrompt: continuationSystemPrompt,
             clarifyGate: true,
             skillIds: options.runtimeSkillIds ?? options.activeSkillIds,
+            allowAutomaticSkillRouting: options.allowAutomaticSkillRouting,
             messageSkillIds: options.activeSkillIds,
             kitIds: options.kitIds,
             kitReferences: options.kitReferences,
@@ -11398,7 +11412,11 @@ if (sessionAgentId !== 'main') {
       // had already finalized the turn, leaving an EMPTY assistant bubble).
       // Continue turns are NOT gated here: with the conversation history
       // threaded the model already sees its own clarify question.
-      if (conversationHistory.length === 0 && isWeatherQueryWithoutCity(prompt)) {
+      if (
+        isCityClarifyGateEnabled()
+        && conversationHistory.length === 0
+        && isWeatherQueryWithoutCity(prompt)
+      ) {
         console.log(
           `[CoworkClarifyGate] direct channel intercepted city-less weather ask for session ${sessionId}; replying via IPC result.`,
         );
@@ -11421,7 +11439,8 @@ if (sessionAgentId !== 'main') {
       // the engine on the query the user actually meant.
       const lastAssistantTurn = [...conversationHistory].reverse().find(t => t.role === 'assistant');
       if (
-        lastAssistantTurn?.content?.trim() === CITY_CLARIFY_REPLY
+        isCityClarifyGateEnabled()
+        && lastAssistantTurn?.content?.trim() === CITY_CLARIFY_REPLY
         && isCityClarificationAnswer(prompt)
       ) {
         const city = findCityToken(prompt);
@@ -12783,7 +12802,7 @@ if (sessionAgentId !== 'main') {
         }
 
         const runtime = getCoworkEngineRouter();
-        runtime.respondToPermission(options.requestId, options.result);
+        await runtime.respondToPermission(options.requestId, options.result);
         // Close the desktop notification for this request regardless of which
         // subsystem handled it (runtime approvals emit permissionResolved on
         // their own; AskUserQuestion bridge requests do not).
@@ -16298,7 +16317,6 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     // 下方 pendingShowOnFirstFrame 排队再显示，打开瞬间即是对话界面数据。
     // 开机自启仍不弹窗，仅托盘。
     mainWindow.once('ready-to-show', () => {
-      clearTimeout(showFallbackTimer);
       if (!isAutoLaunched()) {
         pendingShowOnFirstFrame = true;
       }

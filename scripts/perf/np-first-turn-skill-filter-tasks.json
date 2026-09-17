@@ -1,0 +1,20 @@
+[
+  {
+    "id": "first-turn-core-only",
+    "name": "Core-only first turn with no skills",
+    "level": "L1",
+    "message": "Use three short sentences to explain photosynthesis.",
+    "skillFilter": [],
+    "timeoutMs": 90000
+  },
+  {
+    "id": "first-turn-docx-only",
+    "name": "First turn with only the DOCX skill",
+    "level": "L2",
+    "message": "Create a short Word document titled First Turn Regression Test, save it in the current working directory, and return the file path.",
+    "skillFilter": [
+      "docx"
+    ],
+    "timeoutMs": 180000
+  }
+]

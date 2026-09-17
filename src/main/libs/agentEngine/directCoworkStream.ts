@@ -8,7 +8,6 @@ import { net } from 'electron';
 
 import { CoworkIpcChannel } from '../../../shared/cowork/constants';
 import { buildDateAnchorInstruction } from './dateAnchorInstruction';
-import { createDsmlTextFilter } from './deepseekDsmlText';
 
 export type DirectConversationTurn = {
   role: 'user' | 'assistant';
@@ -204,24 +203,10 @@ export async function runDirectTurn(options: DirectTurnOptions): Promise<DirectT
     }
 
     if (response.body) {
-      // DSML 过滤：直连是主进程自己发的裸 chat/completions，不经过引擎的
-      // transport，所以引擎那份过滤器管不到这里 —— deepseek 模型吐出的
-      // 伪工具调用标记必须在入口就剥掉，否则会原样进 assistant 气泡，
-      // 还会顺着 directPendingRef 的转录重放给引擎。按轮实例化，不跨轮串状态。
-      const dsmlFilter = createDsmlTextFilter();
       await readSseStream(response.body, (delta, reasoning) => {
-        const visible = delta ? dsmlFilter.push(delta) : '';
-        streamedChars += visible.length;
-        if (visible || reasoning) {
-          onStreamChunk(options, visible, reasoning);
-        }
+        streamedChars += delta.length;
+        onStreamChunk(options, delta, reasoning);
       });
-      // 收尾：未闭合块整体丢弃，正常文本补发（可能是被前缀缓冲扣住的那截）。
-      const tail = dsmlFilter.flush();
-      if (tail) {
-        streamedChars += tail.length;
-        onStreamChunk(options, tail, '');
-      }
     }
     return { ok: true, streamedChars };
   } catch (error) {

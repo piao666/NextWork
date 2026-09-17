@@ -2,6 +2,7 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, test } from 'vitest';
 
+import { i18nService } from '../../services/i18n';
 import WindowsAppTitleBar from './WindowsAppTitleBar';
 
 const originalWindowDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'window');
@@ -30,26 +31,33 @@ const renderTitleBar = (
 };
 
 describe('WindowsAppTitleBar', () => {
-  test('collapsed: no enterprise logo; keeps collapsed actions at content width', () => {
+  test('collapsed: no enterprise name; keeps collapsed actions at content width', () => {
     const html = renderTitleBar('win32', {
       isSidebarCollapsed: true,
       onNewChat: () => undefined,
       updateBadge: React.createElement('button', null, 'Restart to update'),
     });
 
-    expect(html).not.toContain('secondaryhomeicon');
+    expect(html).not.toContain('Example Enterprise');
     expect(html).not.toContain('style="width:220px"');
   });
 
   test.each([
-    { sidebarWidth: 220, titleBarWidth: 196 },
-    { sidebarWidth: 244, titleBarWidth: 220 },
-    { sidebarWidth: 420, titleBarWidth: 396 },
-  ])('keeps the expanded title bar aligned at sidebar width $sidebarWidth with fallback icon', ({ sidebarWidth, titleBarWidth }) => {
-    const html = renderTitleBar('win32', { sidebarWidth });
+    { sidebarWidth: 220, titleBarWidth: 220 },
+    { sidebarWidth: 244, titleBarWidth: 244 },
+    { sidebarWidth: 420, titleBarWidth: 420 },
+  ])('keeps the expanded title bar aligned at sidebar width $sidebarWidth with enterprise name', ({ sidebarWidth, titleBarWidth }) => {
+    const html = renderTitleBar('win32', {
+      sidebarWidth,
+      systemName: 'Example Enterprise',
+      appVersion: '0.3.10',
+    });
 
     expect(html).toContain(`style="width:${titleBarWidth}px`);
-    expect(html).toContain('secondaryhomeicon');
+    expect(html).toContain('Example Enterprise');
+    expect(html).toContain('0.3.10');
+    expect(html).toContain(`aria-label="${i18nService.t('search')}"`);
+    expect(html).not.toContain('secondaryhomeicon');
   });
 
   test.each(['darwin', 'linux'])('does not render on %s', (platform) => {
@@ -57,7 +65,7 @@ describe('WindowsAppTitleBar', () => {
   });
 
   test('uses uniform Windows caption glyphs with full-size hit targets', () => {
-    const html = renderTitleBar('win32');
+    const html = renderTitleBar('win32', { appVersion: '0.3.10' });
     const captionButton = (label: string): string => {
       const match = html.match(new RegExp(`<button[^>]*aria-label="${label}"[^>]*>`));
       expect(match, `caption button ${label} missing`).not.toBeNull();
@@ -76,6 +84,12 @@ describe('WindowsAppTitleBar', () => {
       expect(button).toContain('hover:bg-');
     }
     expect(html.match(/h-3 w-3/g)).toHaveLength(3);
-    expect(html).toContain('bg-surface-raised pl-3');
+    expect(html).toContain('h-[78px]');
+    expect(html).toContain('bg-background pr-3');
+    expect(html).toContain('bg-[#F3F4F6] px-3 pt-5 dark:bg-surface-raised');
+    expect(html).toContain('h-4 w-full shrink-0');
+    expect(html).toContain('mt-1 flex h-[38px] min-w-0 flex-col gap-1 self-stretch pl-2');
+    expect(html).toContain('text-[18px] font-bold leading-[22px] text-[#181818]');
+    expect(html).toContain('text-xs font-normal leading-3 text-[#797979]');
   });
 });

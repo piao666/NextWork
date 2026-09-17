@@ -4,6 +4,7 @@ import type { Skill } from '../types/skill';
 import {
   buildCoworkCapabilitySelection,
   resolveCoworkRuntimeSkillFilter,
+  shouldAllowAutomaticSkillRouting,
 } from './coworkCapabilitySelection';
 
 const makeSkill = (id: string, enabled = true): Skill => ({
@@ -49,5 +50,15 @@ describe('resolveCoworkRuntimeSkillFilter', () => {
 
   test('falls back to a non-main agent configured skills when this turn has no override', () => {
     expect(resolveCoworkRuntimeSkillFilter('writer', [], false)).toBeUndefined();
+  });
+});
+
+describe('shouldAllowAutomaticSkillRouting', () => {
+  test('allows discovery only for an unselected main-agent execution turn', () => {
+    expect(shouldAllowAutomaticSkillRouting('main', [], [], false)).toBe(true);
+    expect(shouldAllowAutomaticSkillRouting('main', ['docx'], [], false)).toBe(false);
+    expect(shouldAllowAutomaticSkillRouting('main', [], ['office-kit'], false)).toBe(false);
+    expect(shouldAllowAutomaticSkillRouting('main', [], [], true)).toBe(false);
+    expect(shouldAllowAutomaticSkillRouting('writer', [], [], false)).toBe(false);
   });
 });

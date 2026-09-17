@@ -9,7 +9,6 @@ import type {
   ActivitySlotResponse,
 } from '../../shared/activity/constants';
 import type { AppUpdateActiveWorkloads, AppUpdateCheckResult, AppUpdateRuntimeState } from '../../shared/appUpdate/constants';
-import type { DingtalkDiagnosticsResult } from '../../shared/diagnostics/constants';
 import type {
   AsrTranscribeAudioRequest,
   AsrTranscribeAudioResult,
@@ -72,6 +71,7 @@ import type {
   DataMigrationLastRestoreResponse,
   DataMigrationRestoreScheduleResult,
 } from '../../shared/dataMigration/constants';
+import type { DingtalkDiagnosticsResult } from '../../shared/diagnostics/constants';
 import type { EnterpriseQuotaRequestType } from '../../shared/enterpriseAccount/constants';
 import type {
   EnterpriseAccountContextResult,
@@ -1034,6 +1034,7 @@ interface IElectronAPI {
       title?: string;
       activeSkillIds?: string[];
       runtimeSkillIds?: string[];
+      allowAutomaticSkillRouting?: boolean;
       kitIds?: string[];
       kitReferences?: KitReference[];
       resolvedKitCapabilities?: ResolvedKitCapabilities;
@@ -1056,6 +1057,7 @@ interface IElectronAPI {
       systemPrompt?: string;
       activeSkillIds?: string[];
       runtimeSkillIds?: string[];
+      allowAutomaticSkillRouting?: boolean;
       kitIds?: string[];
       kitReferences?: KitReference[];
       resolvedKitCapabilities?: ResolvedKitCapabilities;

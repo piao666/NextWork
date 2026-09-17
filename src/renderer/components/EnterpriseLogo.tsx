@@ -130,7 +130,10 @@ export function useEnterpriseLogo(): { logoUrl: string | null; systemName: strin
     };
   }, [userInfo?.token]);
 
-  return { logoUrl, systemName };
+  return {
+    logoUrl,
+    systemName: systemName?.trim() || userInfo?.enterpriseName?.trim() || null,
+  };
 }
 
 const maskUrl = (s: string | null | undefined, n = 120) => (s ? s.slice(0, n) : String(s));

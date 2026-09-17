@@ -112,6 +112,7 @@ export type CoworkStartOptions = {
   /** Opt in to the adapter-level city-clarification gate (app cowork turns only). */
   clarifyGate?: boolean;
   skillIds?: string[];
+  allowAutomaticSkillRouting?: boolean;
   messageSkillIds?: string[];
   kitIds?: string[];
   kitReferences?: KitReference[];
@@ -137,6 +138,7 @@ export type CoworkContinueOptions = {
   clarifyGate?: boolean;
   systemPrompt?: string;
   skillIds?: string[];
+  allowAutomaticSkillRouting?: boolean;
   messageSkillIds?: string[];
   kitIds?: string[];
   kitReferences?: KitReference[];
@@ -175,7 +177,7 @@ export interface CoworkRuntime {
   getForkCompactionSummary?(sessionId: string, beforeCreatedAt?: number): Promise<CoworkForkCompactionSummary | null>;
   stopSession(sessionId: string): void;
   stopAllSessions(): void;
-  respondToPermission(requestId: string, result: PermissionResult): void;
+  respondToPermission(requestId: string, result: PermissionResult): void | Promise<void>;
   isSessionActive(sessionId: string): boolean;
   getSessionConfirmationMode(sessionId: string): 'modal' | 'text' | null;
   deleteSubagentSession?(parentSessionId: string, runId: string): Promise<boolean>;
