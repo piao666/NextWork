@@ -38,8 +38,26 @@ export function cpRecursiveSync(
       if (!force) return;
       fs.unlinkSync(dest);
     }
-    const target = fs.readlinkSync(src);
-    fs.symlinkSync(target, dest);
+    // Windows junctions/mount points store the link target in namespaced form
+    // (\??\ or \\?\ prefixed substitute name). If readlinkSync hands that raw
+    // form back (behavior varies across Node/Electron builds — 2026-09-16
+    // incident: a prefixed + mojibake'd target was used verbatim and every
+    // later fs call on the copied tree failed with ERROR_INVALID_NAME
+    // "系统无法识别文件名"), strip the prefix so the copy stays a plain
+    // drive-letter path. Recreate directory links as junctions: 'file'
+    // symlinks need admin on Windows, junctions don't.
+    let target = fs.readlinkSync(src);
+    if (process.platform === 'win32') {
+      const rawTarget = target;
+      target = target.replace(/^(?:\\\\\?\\|\\\?\?\\)/, '');
+      if (rawTarget !== target) {
+        console.warn(
+          `[fsCompat] cpRecursiveSync stripped a namespaced link target: ${JSON.stringify(rawTarget)} -> ${JSON.stringify(target)}`,
+        );
+      }
+    }
+    const looksLikeDir = /[\\/]$/.test(target) || fs.existsSync(target);
+    fs.symlinkSync(target, dest, looksLikeDir && !path.extname(dest) ? 'junction' : 'file');
   }
 }
 
@@ -84,7 +102,11 @@ export async function cpRecursiveAsync(
       if (!force) return;
       await fs.promises.unlink(dest);
     }
-    const target = await fs.promises.readlink(src);
-    await fs.promises.symlink(target, dest);
+    let target = await fs.promises.readlink(src);
+    if (process.platform === 'win32') {
+      target = target.replace(/^(?:\\\\\?\\|\\\?\?\\)/, '');
+    }
+    const looksLikeDir = /[\\/]$/.test(target) || fs.existsSync(target);
+    await fs.promises.symlink(target, dest, looksLikeDir && !path.extname(dest) ? 'junction' : 'file');
   }
 }

@@ -88,7 +88,14 @@ const findExistingDir = (candidates: string[]): string | null => {
     try {
       if (fs.statSync(candidate).isDirectory()) {
         try {
-          return fs.realpathSync(candidate);
+          const resolved = fs.realpathSync(candidate);
+          // Reject namespaced results (see resolveRuntimeMetadata hardening,
+          // 2026-09-16): a \\?\-prefixed path breaks every later plain fs call
+          // in this tree on Windows.
+          if (process.platform === 'win32' && /^\\\\\?\\|^\\\?\?\\/.test(resolved)) {
+            return candidate;
+          }
+          return resolved;
         } catch {
           return candidate;
         }
@@ -103,7 +110,15 @@ const findExistingDir = (candidates: string[]): string | null => {
 
 const samePath = (a: string, b: string): boolean => {
   try {
-    return fs.realpathSync(a) === fs.realpathSync(b);
+    const ra = fs.realpathSync(a);
+    const rb = fs.realpathSync(b);
+    // Namespaced results can't be compared meaningfully (2026-09-16): fall
+    // through to the plain resolve() comparison instead of trusting them.
+    const namespaced = /^\\\\\?\\|^\\\?\?\\/;
+    if (process.platform === 'win32' && (namespaced.test(ra) || namespaced.test(rb))) {
+      return path.resolve(a) === path.resolve(b);
+    }
+    return ra === rb;
   } catch {
     return path.resolve(a) === path.resolve(b);
   }
@@ -574,6 +589,14 @@ export const syncLocalOpenClawExtensionsIntoRuntime = (
   }
 
   const copied: string[] = [];
+  // 2026-09-16 incident: one poisoned extension copy (namespaced link target
+  // propagated by cpRecursiveSync) threw ERROR_INVALID_NAME here — and because
+  // this loop had no try/catch (unlike its sibling
+  // syncLocalOpenClawExtensionsIntoThirdPartyDir), the error killed
+  // ensureReady → startGateway on EVERY subsequent launch: the engine could
+  // never boot again until manual repair. One bad plugin must never gate the
+  // whole runtime sync.
+  console.log(`[OpenClaw] syncLocalOpenClawExtensionsIntoRuntime: runtimeRoot=${JSON.stringify(runtimeRoot)} sourceDir=${JSON.stringify(sourceDir)}`);
   for (const entry of fs.readdirSync(sourceDir, { withFileTypes: true })) {
     if (!entry.isDirectory()) {
       continue;
@@ -584,11 +607,15 @@ export const syncLocalOpenClawExtensionsIntoRuntime = (
       // Nothing changed since the last launch — avoid rm+full-copy on startup.
       continue;
     }
-    copyExtensionDirCleanly(
-      sourceEntry,
-      targetEntry,
-    );
-    copied.push(entry.name);
+    try {
+      copyExtensionDirCleanly(
+        sourceEntry,
+        targetEntry,
+      );
+      copied.push(entry.name);
+    } catch (err) {
+      console.warn(`[OpenClaw] local extension sync failed for ${entry.name} (left as-is, engine start continues):`, err);
+    }
   }
 
   return { sourceDir, copied };
@@ -626,158 +653,6 @@ export const syncLocalOpenClawExtensionsIntoThirdPartyDir = (): { sourceDir: str
   }
 
   return { sourceDir, targetDir, copied };
-};
-
-/**
- * Heal missing `node_modules/openclaw` peer links in third-party-extensions.
- *
- * The engine's own plugin-peer-link (linkOpenClawPeerDependencies) only runs
- * during the plugin INSTALL flow. Runtime-tree rebuilds (patch re-apply /
- * payload re-bundle / tar restore) rewrite third-party-extensions wholesale,
- * which silently drops those junctions — market-installed plugins (e.g.
- * dingtalk-connector) then die on load with ERR_MODULE_NOT_FOUND for their
- * top-level `import "openclaw/plugin-sdk/..."` and the gateway gives up after
- * its restart budget (2026-09-15: 234 consecutive failures, connector channel
- * dead all day). Runs on every engine start; existsSync makes it ~free when
- * nothing changed. The junction points back at `runtimeRoot` itself, whose
- * package.json name is "openclaw" — same host root resolveOpenClawPackageRootSync
- * would pick from the plugin's perspective.
- */
-export const ensureThirdPartyPluginPeerLinks = (runtimeRoot: string): string[] => {
-  const thirdPartyDir = path.join(runtimeRoot, THIRD_PARTY_EXTENSIONS_DIR);
-  let entries: fs.Dirent[];
-  try {
-    entries = fs.readdirSync(thirdPartyDir, { withFileTypes: true });
-  } catch {
-    return [];
-  }
-
-  const linked: string[] = [];
-  for (const entry of entries) {
-    if (!entry.isDirectory()) {
-      continue;
-    }
-    const pluginDir = path.join(thirdPartyDir, entry.name);
-    // Only touch directories that declare the openclaw plugin contract, so we
-    // never disturb unrelated packages dropped next to the plugins.
-    if (!fs.existsSync(path.join(pluginDir, 'openclaw.plugin.json'))) {
-      continue;
-    }
-    const nodeModulesDir = path.join(pluginDir, 'node_modules');
-    const linkPath = path.join(nodeModulesDir, 'openclaw');
-    try {
-      let linkStat: fs.Stats;
-      try {
-        linkStat = fs.lstatSync(linkPath);
-      } catch {
-        // No entry at all — the common case after a runtime-tree rebuild.
-        linkStat = undefined as unknown as fs.Stats;
-      }
-      if (linkStat && !linkStat.isSymbolicLink()) {
-        // Real directory or file (a packed copy, not a link) — leave it alone.
-        continue;
-      }
-      if (linkStat) {
-        try {
-          if (fs.statSync(linkPath).isDirectory()) {
-            // Live link (junction follows statSync) — already healthy.
-            continue;
-          }
-        } catch {
-          // statSync threw: dangling link — fall through to recreate.
-        }
-        fs.rmSync(linkPath, { force: true });
-      }
-      fs.mkdirSync(nodeModulesDir, { recursive: true });
-      fs.symlinkSync(runtimeRoot, linkPath, 'junction');
-      linked.push(entry.name);
-    } catch (err) {
-      // Startup must never die here — a broken plugin stays broken, warn only.
-      console.warn(`[OpenClaw] peer link heal failed for ${entry.name}:`, err);
-    }
-  }
-
-  if (linked.length > 0) {
-    console.log(`[OpenClaw] healed openclaw peer links for: ${linked.join(', ')}`);
-  }
-  return linked;
-};
-
-/**
- * Plugin-dist SDK subpaths that this runtime no longer exports, mapped to the
- * module that now provides the same symbols. Market-installed plugins are
- * compiled against whatever engine the marketplace built with — e.g.
- * dingtalk-connector's message-handler does a top-level
- * `await import("openclaw/plugin-sdk/channel-runtime")`, a barrel the
- * v2026.8.1 runtime never shipped (createReplyPrefixOptions /
- * createTypingCallbacks / logTypingFailure live in channel-message). The
- * channel monitor loads that file the moment the plugin starts, so the
- * subpath gap kills the channel even once the peer link exists.
- * Applied to the vendored runtime tree only (gitignored, rebuilt often) —
- * a re-install from the marketplace restores the original dist, and this
- * pass simply re-applies. Idempotent: no match, no write.
- */
-const PLUGIN_DIST_SDK_SUBPATH_ALIASES: Record<string, string> = {
-  'openclaw/plugin-sdk/channel-runtime': 'openclaw/plugin-sdk/channel-message',
-};
-
-export const healThirdPartyPluginSdkSubpaths = (runtimeRoot: string): string[] => {
-  const thirdPartyDir = path.join(runtimeRoot, THIRD_PARTY_EXTENSIONS_DIR);
-  let entries: fs.Dirent[];
-  try {
-    entries = fs.readdirSync(thirdPartyDir, { withFileTypes: true });
-  } catch {
-    return [];
-  }
-
-  const patchedFiles: string[] = [];
-  for (const entry of entries) {
-    if (!entry.isDirectory()) {
-      continue;
-    }
-    const pluginDir = path.join(thirdPartyDir, entry.name);
-    if (!fs.existsSync(path.join(pluginDir, 'openclaw.plugin.json'))) {
-      continue;
-    }
-    const distDir = path.join(pluginDir, 'dist');
-    let distEntries: fs.Dirent[];
-    try {
-      distEntries = fs.readdirSync(distDir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const distEntry of distEntries) {
-      if (!distEntry.isFile() || !/\.(?:js|mjs|cjs)$/.test(distEntry.name)) {
-        continue;
-      }
-      const filePath = path.join(distDir, distEntry.name);
-      let source: string;
-      try {
-        source = fs.readFileSync(filePath, 'utf8');
-      } catch {
-        continue;
-      }
-      let next = source;
-      for (const [legacy, replacement] of Object.entries(PLUGIN_DIST_SDK_SUBPATH_ALIASES)) {
-        // Match the subpath only inside quotes, so a plain comment mention
-        // can never be rewritten.
-        next = next.replaceAll(`"${legacy}"`, `"${replacement}"`).replaceAll(`'${legacy}'`, `'${replacement}'`);
-      }
-      if (next !== source) {
-        try {
-          fs.writeFileSync(filePath, next, 'utf8');
-          patchedFiles.push(`${entry.name}/dist/${distEntry.name}`);
-        } catch (err) {
-          console.warn(`[OpenClaw] SDK subpath heal failed for ${entry.name}/dist/${distEntry.name}:`, err);
-        }
-      }
-    }
-  }
-
-  if (patchedFiles.length > 0) {
-    console.log(`[OpenClaw] healed plugin SDK subpaths in: ${patchedFiles.join(', ')}`);
-  }
-  return patchedFiles;
 };
 
 export const syncBundledThirdPartyOpenClawExtensionsIntoThirdPartyDir = async (): Promise<{ sourceDir: string | null; targetDir: string | null; copied: string[] }> => {

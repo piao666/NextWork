@@ -8,6 +8,7 @@ import {
   type PptxDocumentSourceLike,
   type PptxSourceVisualContent,
 } from './pptxSourceVisualContent';
+import { sanitizePptxForPreview } from './pptxContentTypesSanitizer';
 
 export const PptxThumbnailTiming = {
   MediaReadyTimeoutMs: 3_000,
@@ -243,7 +244,9 @@ export const renderPptxFirstSlide = async (
   try {
     let presentation: PptxDocumentSourceLike | undefined;
     try {
-      presentation = await previewer.load(content);
+      // 先剔除 pptxgenjs 多 slide 产物里的幽灵 Override 声明，否则
+      // pptx-preview 读到不存在的 slideMaster{N}.xml 会静默丢弃全部 slides
+      presentation = await previewer.load(await sanitizePptxForPreview(content));
     } catch (error) {
       throw new LibraryThumbnailError(
         LibraryThumbnailFailureCode.PptxParseFailed,

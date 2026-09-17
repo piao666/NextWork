@@ -3,7 +3,8 @@
 > 结论先行：pptx 技能的 `scripts/html2pptx.js` 在 Windows 上把图片的 `file:///` URL
 > 剥成 `/C:/...` 非法路径，导致所有图片进不了 PPTX（"Unable to read media"）。
 > macOS 不触发（`/Users/...` 是合法 POSIX 路径），属上游平台盲区。
-> 本次只诊断不改码，修改时机由用户决定（引擎/技能侧协作方式）。
+> **修复状态：已落地**（同日，用户拍板后实施），三份副本同步、整机验证通过，
+> 含修前老版本失败对照复现。详见文末「七、修复落地记录」。
 
 ## 一、影响面：三份副本逐字节一致，全部带病
 
@@ -147,3 +148,38 @@ weather-ppt」，怀疑重复调用。**结论：无重复调用**，三层取�
 
 即：**引擎与落库干净；如果面板确认渲染出同一条消息两次，才需要另查渲染层，
 目前无证据指向"网关事件重复推送"**（0913 待验证事项，本案不是它的实例）。
+
+## 七、修复落地记录（2026-09-16 同日）
+
+按第五节方案实施，共 5 处改动（`newElectron1/SKILLs/pptx/scripts/html2pptx.js`）：
+
+1. 顶部引入 `const { fileURLToPath } = require('url');`
+2. 新增 `toFsPath(src, baseDir)` helper：`file://` 前缀走 `fileURLToPath`
+   （同时解决三斜杠/盘符前导斜杠/percent-encoding 三坑），绝对路径原样，
+   相对路径 `path.resolve(baseDir, src)`；
+3. `addBackground` 第三参由从未使用的 `tmpDir` 改为 `htmlDir`，病灶行改调
+   `toFsPath`；
+4. `addElements` 增加 `htmlDir` 参数，病灶行改调 `toFsPath`；
+5. `html2pptx()` 内 `const htmlDir = path.dirname(filePath);` 并传入两处调用。
+
+**同步范围**（md5 `0aee79e375df451414c96dc6475e8f93` 三份一致）：
+
+- `newElectron1/SKILLs/pptx/scripts/html2pptx.js`（openclaw2 仓库，git 工作区待推）
+- `newElectron/SKILLs/pptx/scripts/html2pptx.js`（openclaw1 仓库）
+- `%APPDATA%\NextWorkDev\SKILLs\pptx\scripts\html2pptx.js`（2.0 引擎实际加载的运行时副本，即时生效）
+
+**整机验证**（按 0914 检讨规则：改完跑通整链 + 真实数据验整机，不许只单测）：
+
+- 验证脚本构造真实链路：sharp 栅格化 gradient/icon/bg PNG → HTML（相对
+  `<img src>`、相对 `background-image: url()`、`file:///` 绝对 src 三形态混合）
+  → playwright 渲染 → html2pptx 转换 → pptxgenjs 写盘 → zipfile 解包数 media；
+- 进程 cwd 故意设在工作目录之外，验证相对路径按 HTML 目录而非 cwd 解析；
+- 两用例：ASCII 路径、中文目录路径——各 3 张图全部进包
+  （`ppt/media/Slide-1-image-1.png` 背景图 7148B + image-1-2 3503B + image-1-3 1375B）；
+- **修前对照**：`git show HEAD:...` 取老版本跑同一用例，复现
+  `ERROR: Unable to read media: "/C:/Users/cy599/.../bg.png"` +
+  `ENOENT: C:\C:\Users\...` 双盘符错——与真机 transcript seq 41 报错原样一致，
+  证明用例真实覆盖病灶。
+
+**遗留提醒**：SKILLs 属商店下游副本，若日后技能市场重新分发 pptx 技能，
+此修复可能被打回（同 vendor 重建自愈的思路），届时以本节为锚重放修复。

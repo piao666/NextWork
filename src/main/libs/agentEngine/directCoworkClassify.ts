@@ -20,6 +20,12 @@
  */
 import { net } from 'electron';
 
+import {
+  isAutoFailoverEnabled,
+  normalizeModelIdForFailover,
+  resolveNextAutoFailoverModel,
+} from './coworkAutoFailover';
+
 export type DirectComplexity = 'simple' | 'medium' | 'complex' | 'reasoning';
 
 export type DirectClassification = {
@@ -32,6 +38,11 @@ export type ClassifyDirectComplexityOptions = {
   /** Recent user-side questions (assistant replies stripped) for reference
    * resolution; at most the last 2 are used. */
   historyUserMessages?: string[];
+  /** Session-level skill/agent context (2026-09-17 leader decision: skill /
+   * digital-employee involvement must be JUDGED by the classifier, not
+   * hard-forced to the strong tier). A short line describing what the
+   * session carries; empty when the session has none. */
+  skillContextHint?: string;
   port: number;
   model: string;
   /** Extra request-body fields (e.g. thinking-disable switches — the MaaS
@@ -48,7 +59,7 @@ export type ClassifyDirectComplexityOptions = {
 
 const CLASSIFY_PROMPT = `你是模型路由系统的意图与复杂度分类器。只对「当前请求」输出 JSON，格式 {"category":"...","complexity":"..."}。
 
-输入分两部分：「历史提问」仅供理解上下文，不是判定对象；「当前请求」才是判定对象。若当前请求是短指代（继续/那这个呢/改成这个呢/再X一次），按它指代的历史提问的真实任务定档；当前请求字面已足够时按它本身判。
+输入分两部分：「历史提问」仅供理解上下文，不是判定对象；「当前请求」才是判定对象。若当前请求是短指代（继续/那这个呢/改成这个呢/再X一次），按它指代的历史提问的真实任务定档；当前请求字面已足够时按它本身判。输入还可能带「会话环境」——说明本会话挂载了技能或数字员工。这只意味着任务可能涉及多步工具编排，是先验不是结论：复杂度仍以当前请求本身为准（挂了技能的会话里发“你好”依然是 simple；布置一个需要多步技能编排的任务则是 complex）。
 
 category 枚举：qa:knowledge | code:generation | code:debugging | agent:multi_step_planning | writing:draft | summary:short | translation | reasoning:math | reasoning:analysis | chitchat
 complexity 枚举：simple（一句话可答）| medium（需组织知识但不复杂）| complex（涉及代码/多步/技术深度）| reasoning（需逐步推理/权衡/证明）
@@ -144,20 +155,117 @@ export type ClassifyDirectRaceResult = {
   model: string;
 };
 
+/** Race options: the single-leg options plus the live model-catalog
+ * snapshot for leg pre-check and chain-candidate filtering. */
+export type ClassifyDirectRaceOptions = ClassifyDirectComplexityOptions & {
+  /** Live server-model catalog snapshot (short ids) from main.ts; a leg or
+   * chain candidate missing from it is treated as retired server-side.
+   * null / undefined / EMPTY SET = no snapshot (legs and chain run as-is —
+   * an empty set is a transient fetch state, not "everything retired"). */
+  availableModelIds?: ReadonlySet<string> | null;
+};
+
 /**
  * Dual-model classification race (0914 领导评审#2/#3): primary and fallback
  * classifiers fire CONCURRENTLY with the same window; the first VALID
  * verdict wins. Losing legs are left to their own timeout abort — the race
- * window bounds them, no cross-leg cancellation needed. All legs null →
- * null (callers run the long-task fallback). Never rejects.
+ * window bounds them, no cross-leg cancellation needed. Never rejects.
+ *
+ * 2026-09-17 failover chaining (leader follow-up to "auto 模式不能写死，
+ * 需要有保底" — the classifier's two legs are no longer hard-wired):
+ * - Catalog pre-check: a leg missing from the snapshot (retired server-side,
+ *   the "后端把模型关了" case) is replaced by the next live candidate from
+ *   the auto-failover default chain BEFORE the race fires — a dead leg
+ *   would otherwise burn its HTTP-error path every single turn.
+ * - Both legs null (429/overload double-hit or no snapshot) → exactly ONE
+ *   more single-leg attempt on the next untried chain candidate. One, not
+ *   the whole chain: each extra leg costs a full classify window (2.5s) of
+ *   turn latency, and the null fallback (default tier + long-task shape
+ *   upgrade) is already a designed-safe path — the chain keeps the
+ *   CLASSIFIER alive, it must not buy that with user-visible latency.
+ *   COWORK_AUTO_FAILOVER=0 disables the chaining (incident rollback, the
+ *   same switch as the main-conversation failover).
  */
 export async function classifyDirectComplexityRace(
-  options: ClassifyDirectComplexityOptions,
+  options: ClassifyDirectRaceOptions,
 ): Promise<ClassifyDirectRaceResult> {
   const fallbackModel = resolveClassifyFallbackModel();
-  const models = options.model === fallbackModel || !fallbackModel
-    ? [options.model]
-    : [options.model, fallbackModel];
+  const availableModelIds = options.availableModelIds && options.availableModelIds.size > 0
+    ? options.availableModelIds
+    : null;
+  const { legs, usedModels } = resolveRaceLegs(options.model, fallbackModel, availableModelIds);
+  // Both legs retired with no live replacement on the chain: nothing to
+  // fire. Return the honest all-null shape (callers fall to the default
+  // tier) instead of hanging on an empty race.
+  if (!legs.length) {
+    return { classification: null, model: '' };
+  }
+  const result = await runRaceLegs(legs, options);
+  if (result.classification || !isAutoFailoverEnabled()) {
+    return result;
+  }
+  const chainedModel = resolveNextAutoFailoverModel({
+    tier: 'default',
+    triedModels: usedModels,
+    availableModelIds,
+  });
+  if (!chainedModel) {
+    return result;
+  }
+  const chained = await classifyDirectComplexity({ ...options, model: chainedModel });
+  return chained ? { classification: chained, model: chainedModel } : result;
+}
+
+/**
+ * Resolve the legs the race actually fires. Without a snapshot the legs run
+ * as configured (a dead leg fails fast on its HTTP error and the other leg
+ * covers; the post-race chain retry still applies). With a snapshot, a leg
+ * absent from the catalog is replaced by the next live default-chain
+ * candidate — the replacement, not the dead name, is what gets called.
+ */
+function resolveRaceLegs(
+  primaryModel: string,
+  fallbackModel: string,
+  availableModelIds: ReadonlySet<string> | null,
+): { legs: string[]; usedModels: string[] } {
+  const dedupe = (models: string[]): string[] => [...new Set(models.filter(Boolean))];
+  if (!availableModelIds) {
+    const legs = dedupe([primaryModel, fallbackModel]);
+    return { legs, usedModels: legs };
+  }
+  const inCatalog = (model: string): boolean =>
+    availableModelIds.has(normalizeModelIdForFailover(model));
+  const livePrimary = inCatalog(primaryModel)
+    ? primaryModel
+    : resolveNextAutoFailoverModel({
+        tier: 'default',
+        triedModels: [primaryModel],
+        availableModelIds,
+      }) ?? '';
+  const liveFallback = fallbackModel && fallbackModel !== primaryModel
+    ? (inCatalog(fallbackModel)
+        ? fallbackModel
+        : resolveNextAutoFailoverModel({
+            tier: 'default',
+            triedModels: [primaryModel, fallbackModel],
+            availableModelIds,
+          }) ?? '')
+    : '';
+  // usedModels feeds the post-race chain retry: every leg that actually
+  // ran (or was about to) must be excluded, so the retry never re-selects
+  // a known-dead model. The dead names stay in the list too — harmless
+  // when a catalog filter exists, load-bearing when it does not.
+  return {
+    legs: dedupe([livePrimary, liveFallback]),
+    usedModels: dedupe([primaryModel, fallbackModel, livePrimary, liveFallback]),
+  };
+}
+
+/** The concurrent two-leg race itself (0914 评审#2 mechanics, unchanged). */
+async function runRaceLegs(
+  models: string[],
+  options: ClassifyDirectComplexityOptions,
+): Promise<ClassifyDirectRaceResult> {
   const legs = models.map(model =>
     classifyDirectComplexity({ ...options, model })
       .then(classification => ({ classification, model })),
@@ -190,13 +298,50 @@ export function isEngineRouteTierEnabled(): boolean {
   return process.env.COWORK_ENGINE_ROUTE_TIER !== '0';
 }
 
+/**
+ * Builds the session-environment line fed to the classifier (2026-09-17
+ * leader decision: skills / digital employees must be judged, not
+ * hard-forced). Empty string when the session carries nothing — the hint is
+ * then omitted entirely so plain sessions see the same prompt as before.
+ */
+export function buildSkillContextHint(input: {
+  skillIds?: string[];
+  kitIds?: string[];
+  agentName?: string;
+  agentSkillIds?: string[];
+}): string {
+  const parts: string[] = [];
+  const messageSkillIds = (input.skillIds ?? []).filter(id => id?.trim());
+  const agentSkillIds = (input.agentSkillIds ?? []).filter(id => id?.trim());
+  const kitIds = (input.kitIds ?? []).filter(id => id?.trim());
+  const carried = [...new Set([...messageSkillIds, ...agentSkillIds, ...kitIds])];
+  if (carried.length) {
+    parts.push(`技能：${carried.slice(0, 12).join('、')}`);
+  }
+  if (input.agentName?.trim()) {
+    parts.push(`数字员工：${input.agentName.trim()}`);
+  }
+  return parts.length ? `本会话挂载了 ${parts.join('；')}` : '';
+}
+
 function buildClassifyUserMessage(options: ClassifyDirectComplexityOptions): string {
   const history = (options.historyUserMessages ?? [])
     .filter((h) => typeof h === 'string' && h.trim())
     .slice(-MAX_HISTORY);
-  if (!history.length) return options.prompt;
-  const lines = history.map((h, i) => `${i + 1}. ${h}`).join('\n');
-  return `以下是用户之前问过的问题（仅供理解上下文，不是判定对象）：\n${lines}\n\n当前请求：${options.prompt}`;
+  const hint = options.skillContextHint?.trim();
+  // No hint and no history → the bare prompt (historical contract: plain
+  // sessions see exactly the current request text).
+  if (!hint && !history.length) return options.prompt;
+  const blocks: string[] = [];
+  if (hint) {
+    blocks.push(`【会话环境】${hint}`);
+  }
+  if (history.length) {
+    const lines = history.map((h, i) => `${i + 1}. ${h}`).join('\n');
+    blocks.push(`以下是用户之前问过的问题（仅供理解上下文，不是判定对象）：\n${lines}`);
+  }
+  blocks.push(`当前请求：${options.prompt}`);
+  return blocks.join('\n\n');
 }
 
 /**

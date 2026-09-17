@@ -269,6 +269,11 @@ import {
   resolveCityFromHistory,
   resolveOpenClarificationOriginalAsk,
 } from './libs/agentEngine/clarifyGate';
+import {
+  isAutoFailoverEnabled,
+  normalizeModelIdForFailover,
+  resolveNextAutoFailoverModel,
+} from './libs/agentEngine/coworkAutoFailover';
 import type { DirectChannelStatus } from './libs/agentEngine/directCoworkChannel';
 import { DirectCoworkChannel } from './libs/agentEngine/directCoworkChannel';
 import {
@@ -4109,6 +4114,15 @@ const bindCoworkRuntimeForwarder = (): void => {
   coworkRuntimeForwarderBound = true;
 };
 
+// Live catalog snapshot for the auto-failover candidate filter (an empty
+// catalog means "no snapshot" → the chain runs unfiltered). Module-level on
+// purpose: both the runtime adapter hook and the pre-run gate helper (in the
+// auth closure below) must see the SAME availability view.
+const getAutoFailoverAvailableModelIds = (): ReadonlySet<string> | null => {
+  const models = getAllServerModelMetadata();
+  return models.length ? new Set(models.map(model => model.modelId)) : null;
+};
+
 const getCoworkEngineRouter = () => {
   if (!coworkEngineRouter) {
     if (!openClawRuntimeAdapter) {
@@ -4117,6 +4131,7 @@ const getCoworkEngineRouter = () => {
         getOpenClawEngineManager(),
         {
           normalizeModelRef: normalizeOpenClawModelRef,
+          getAutoFailoverAvailableModelIds: () => getAutoFailoverAvailableModelIds(),
           onGatewayClientReady: () => {
             getCronJobService().notifyGatewayReady();
             handleGatewaySelfRestartSettled();
@@ -6646,6 +6661,68 @@ if (!gotTheLock) {
       allowed: false,
       error: getServerModelRunGateError(gate.reason),
     };
+  };
+
+  // Live catalog snapshot for the auto-failover candidate filter comes from
+  // the module-level getAutoFailoverAvailableModelIds above so the pre-run
+  // gate here and the adapter's in-turn failover see the SAME view.
+
+  /**
+   * Pre-run server-model gate with the auto-mode failover (2026-09-17
+   * leader decision ①: "auto 模式不能写死，需要有保底" — a model the backend
+   * disabled must not surface an error on an auto session). When the gate
+   * blocks an AUTO session's baseline before the turn starts, the agent
+   * baseline (the auto-mode runtime default — replacing a disabled one is
+   * self-healing, not a user decision) switches to the next domestic
+   * candidate and the gate re-runs; an exhausted chain returns the block as
+   * before. User-picked model overrides never switch — an explicit pick is
+   * the user's call, they see the error and choose.
+   */
+  const ensureServerModelReadyForRunWithAutoFailover = async (options: {
+    sessionId?: string;
+    modelOverride?: string;
+    agentId?: string;
+  }): Promise<{ allowed: true } | { allowed: false; error: string }> => {
+    const hasUserOverride = Boolean(options.modelOverride?.trim());
+    let modelRef = resolveCoworkRunModelRef(options);
+    let gate = await ensureServerModelReadyForRun(modelRef);
+    if (
+      gate.allowed === true
+      || hasUserOverride
+      || !isAutoFailoverEnabled()
+      || !isEngineRouteTierEnabled()
+    ) {
+      return gate;
+    }
+    const agentId = options.agentId?.trim()
+      || (options.sessionId ? getCoworkStore().getSession(options.sessionId)?.agentId : '')
+      || 'main';
+    const tried: string[] = [];
+    for (;;) {
+      tried.push(modelRef);
+      const next = resolveNextAutoFailoverModel({
+        tier: normalizeModelIdForFailover(modelRef) === DIRECT_STRONG_TIER_MODEL
+          ? 'strong'
+          : 'default',
+        triedModels: tried,
+        availableModelIds: getAutoFailoverAvailableModelIds(),
+      });
+      if (!next) {
+        console.warn(
+          `[CoworkAutoFailover] pre-run gate blocked model "${modelRef}" and the candidate chain is exhausted `
+          + `(tried: ${tried.map(normalizeModelIdForFailover).join(', ')}); surfacing the gate error.`,
+        );
+        return gate;
+      }
+      console.warn(
+        `[CoworkAutoFailover] pre-run gate blocked model "${modelRef}"; switching the agent baseline `
+        + `for "${agentId}" to "${next}" and re-gating.`,
+      );
+      modelRef = next;
+      getCoworkStore().updateAgent(agentId, { model: next });
+      gate = await ensureServerModelReadyForRun(modelRef);
+      if (gate.allowed === true) return gate;
+    }
   };
 
   const extractSessionIdFromKey = (sessionKey: string): string | null =>
@@ -10480,12 +10557,10 @@ const serverBaseUrl = getAppBackendBaseUrl();
         if (engineStatus.phase !== 'running') {
           return getEngineNotReadyResponse(engineStatus);
         }
-        const modelRunGate = await ensureServerModelReadyForRun(
-          resolveCoworkRunModelRef({
-            modelOverride: options.modelOverride,
-            agentId: options.agentId,
-          }),
-        );
+        const modelRunGate = await ensureServerModelReadyForRunWithAutoFailover({
+          modelOverride: options.modelOverride,
+          agentId: options.agentId,
+        });
         console.log(
           '[CoworkFirstResponseTiming] server model gate.',
           `allowed=${modelRunGate.allowed}`,
@@ -10849,9 +10924,9 @@ const engineWaitStartedAtMs = Date.now();
         if (engineStatus.phase !== 'running') {
           return getEngineNotReadyResponse(engineStatus);
         }
-        const modelRunGate = await ensureServerModelReadyForRun(
-          resolveCoworkRunModelRef({ sessionId: options.sessionId }),
-        );
+        const modelRunGate = await ensureServerModelReadyForRunWithAutoFailover({
+          sessionId: options.sessionId,
+        });
         console.log(
           '[CoworkFirstResponseTiming] continue server model gate.',
           `allowed=${modelRunGate.allowed}`,
@@ -11526,6 +11601,10 @@ if (sessionAgentId !== 'main') {
             timeoutMs: process.env.COWORK_DIRECT_CLASSIFY_TIMEOUT_MS
               ? Number(process.env.COWORK_DIRECT_CLASSIFY_TIMEOUT_MS)
               : undefined,
+            // Catalog snapshot (2026-09-17): classifier legs retired
+            // server-side are chain-replaced instead of erroring every
+            // turn — same source the auto-failover candidate filter uses.
+            availableModelIds: getAutoFailoverAvailableModelIds(),
           });
           classification = race.classification;
           classifyRaceModel = race.model;

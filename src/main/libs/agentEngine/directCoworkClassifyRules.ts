@@ -17,9 +17,12 @@
  *    continues strong — a「继续」must not rerun a long task on flash.
  *
  *  2026-09-16 algorithm-team alignment rule ① (skill/plugin/digital-
- *  employee involvement is ALWAYS complex) lives at the engine-adapter call
- *  site, not here: it needs agent/options context (skillIds) this pure
- *  prompt module does not have. The hit carries ruleId 'skill-forced'.
+ *  employee involvement is ALWAYS complex) originally lived at the engine-
+ *  adapter call site as ruleId 'skill-forced'. 2026-09-17 leader decision
+ *  retired it: the session's skills/agent context now rides the classifier
+ *  prompt as an environment hint (buildSkillContextHint) and the classifier
+ *  judges the current request. The 'skill-forced' ruleId stays in the union
+ *  only so historical ledger rows keep deserializing.
  *
  * Precision over recall: a rule hit bypasses the timeout/null safety net,
  * so patterns are anchored full-matches with hard length gates. Anything

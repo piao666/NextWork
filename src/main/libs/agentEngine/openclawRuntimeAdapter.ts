@@ -149,6 +149,12 @@ import {
 } from './clarifyGate';
 import { AgentLifecyclePhase, type AgentLifecyclePhase as AgentLifecyclePhaseValue } from './constants';
 import {
+  isAutoFailoverEligibleError,
+  isAutoFailoverEnabled,
+  normalizeModelIdForFailover,
+  resolveNextAutoFailoverModel,
+} from './coworkAutoFailover';
+import {
   buildCoworkContinuityCapsule,
   ContinuityCapsuleSource,
   type ContinuityCapsuleSource as ContinuityCapsuleSourceValue,
@@ -163,6 +169,7 @@ import {
   extractCronFinishedSessionKey,
 } from './cronDeliveryTarget';
 import {
+  buildSkillContextHint,
   classifyDirectComplexityRace,
   type ClassifyDirectRaceResult,
   DEFAULT_CLASSIFY_TIMEOUT_MS,
@@ -581,6 +588,10 @@ type OpenClawRuntimeAdapterOptions = {
   getSkillRouterPort?: () => number | null;
   routeTurnSkill?: (options: RouteTurnSkillOptions) => Promise<string | null>;
   shortlistTurnSkills?: (options: ShortlistTurnSkillsOptions) => Promise<TurnSkillIndexEntry[]>;
+  /** Live server-model catalog snapshot (short ids) for auto failover
+   * candidate filtering; null when no snapshot is loaded (chain runs
+   * as-is). Injected from main.ts (2026-09-17 leader decision ①). */
+  getAutoFailoverAvailableModelIds?: () => ReadonlySet<string> | null;
 };
 
 const SessionModelPatchSource = {
@@ -768,6 +779,36 @@ const OpenClawHistoryRole = {
   ToolResult: 'toolResult',
 } as const;
 
+/** Options for the engine turn dispatch (runTurn) — the shared shape
+ * between startSession / continueSession and the auto-failover re-send
+ * (which adds the tried-model list and re-uses the original payload). */
+type RunTurnOptions = {
+  skipInitialUserMessage?: boolean;
+  /** Marks the turn as the hidden prewarm ping (guards the abort timer). */
+  isPrewarmTurn?: boolean;
+  /** Opt in to the adapter-level city-clarification gate (app cowork turns only). */
+  clarifyGate?: boolean;
+  systemPrompt?: string;
+  skillIds?: string[];
+  allowAutomaticSkillRouting?: boolean;
+  messageSkillIds?: string[];
+  kitIds?: string[];
+  kitReferences?: KitReference[];
+  resolvedKitCapabilities?: ResolvedKitCapabilities;
+  confirmationMode?: 'modal' | 'text';
+  imageAttachments?: CoworkImageAttachment[];
+  agentId?: string;
+  mediaSelection?: CoworkMediaSelection;
+  workflowKind?: CoworkStartOptions['workflowKind'];
+  mediaReferences?: CoworkMediaAttachmentRef[];
+  selectedTextSnippets?: CoworkSelectedTextSnippet[];
+  browserAnnotations?: CoworkBrowserAnnotationMessageBatch[];
+  /** Models that already failed this user turn (auto failover re-send
+   * only — startSession/continueSession never set it). The effective
+   * model resolution replaces a tried baseline with the next candidate. */
+  autoFailoverTriedModels?: string[];
+};
+
 type ActiveTurn = {
   sessionId: string;
   sessionKey: string;
@@ -782,6 +823,20 @@ type ActiveTurn = {
    * session.id and killed the user's in-flight weather run.
    */
   isPrewarmTurn?: boolean;
+  /**
+   * Auto-mode failover re-send payload (2026-09-17 leader decision ①: a
+   * disabled/overloaded model must switch candidates and retry, not surface
+   * the error). Present on non-prewarm turns; consumed by the
+   * stopped-by-error path when the failure is switchable and the session is
+   * auto-routed.
+   */
+  autoFailover?: {
+    prompt: string;
+    options: RunTurnOptions;
+    /** Model refs/ids that already failed this user turn — resolution
+     * skips them so retries never loop. */
+    triedModels: string[];
+  };
   /** Prevents repeated model retries when a plan response is incomplete. */
   planModeRecoveryAttempted?: boolean;
   /** Expected abort while replacing a blocked mutating tool run with a plan-only recovery. */
@@ -5616,28 +5671,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   private async runTurn(
     sessionId: string,
     prompt: string,
-    options: {
-      skipInitialUserMessage?: boolean;
-      /** Marks the turn as the hidden prewarm ping (guards the abort timer). */
-      isPrewarmTurn?: boolean;
-      /** Opt in to the adapter-level city-clarification gate (app cowork turns only). */
-      clarifyGate?: boolean;
-      systemPrompt?: string;
-      skillIds?: string[];
-      allowAutomaticSkillRouting?: boolean;
-      messageSkillIds?: string[];
-      kitIds?: string[];
-      kitReferences?: KitReference[];
-      resolvedKitCapabilities?: ResolvedKitCapabilities;
-      confirmationMode?: 'modal' | 'text';
-      imageAttachments?: CoworkImageAttachment[];
-      agentId?: string;
-      mediaSelection?: CoworkMediaSelection;
-      workflowKind?: CoworkStartOptions['workflowKind'];
-      mediaReferences?: CoworkMediaAttachmentRef[];
-      selectedTextSnippets?: CoworkSelectedTextSnippet[];
-      browserAnnotations?: CoworkBrowserAnnotationMessageBatch[];
-    },
+    options: RunTurnOptions,
   ): Promise<void> {
     if (
       !prompt.trim()
@@ -5759,9 +5793,10 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     }
 
     const agentId = options.agentId || session.agentId || 'main';
-    // Loaded before the classify block below — the skill-forcing rule
-    // (2026-09-16 alignment ①) needs agent.skillIds, and the model block
-    // further down reuses the same lookup.
+    // Loaded before the classify block below — the skill-context hint
+    // (2026-09-17 leader decision: judged, not forced) needs agent.skillIds
+    // and the agent's display name, and the model block further down reuses
+    // the same lookup.
     const agent = this.store.getAgent(agentId);
     const persistedSessionKey = session.claudeSessionId?.trim() || '';
     const sessionKey = persistedSessionKey || this.toSessionKey(sessionId, agentId);
@@ -5809,45 +5844,33 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     let tierClassifyHistoryUserMessages: string[] = [];
     let tierClassifyRuleHit: ClassificationRuleHit | null = null;
     if (isEngineRouteTierEnabled() && !this.isSessionModelUserPicked(session)) {
-      // 2026-09-16 algorithm-team alignment ①: 插件/技能/数字员工相关都是
-      // 复杂任务。The turn carries message-level skills/kits (draft toggles),
-      // or the agent itself has 固有技能 (skillIds — the digital-employee
-      // skill-orchestration shape) → unconditional strong tier, no model
-      // call. Skill-carrying sessions are already forced onto the engine
-      // channel (0914 #5 direct-eligibility gate); this rule decides which
-      // TIER they run once here. User-picked models still suppress it (the
-      // outer gate above) — an explicit pick is a user decision, not a task
-      // property.
+      // 2026-09-17 leader decision: skill / digital-employee involvement is
+      // no longer hard-forced to the strong tier (0916's skill-forced rule
+      // fabricated a complex verdict and skipped the classifier — a
+      // "你好" in a digital-employee session paid strong-tier latency/cost).
+      // The session's skills/agent context now rides the classifier prompt as
+      // an environment hint and the classifier judges the CURRENT request.
+      // The null fallback below still upgrades long-deliverable shapes.
+      // Skill-carrying sessions remain forced onto the engine channel (0914
+      // #5 direct-eligibility gate) — this only decides the TIER. User-picked
+      // models still suppress routing (the outer gate above) — an explicit
+      // pick is a user decision, not a task property.
       const messageSkillIds = options.messageSkillIds ?? options.skillIds;
-      const skillForcedComplex = Boolean(
-        messageSkillIds?.length
-        || options.kitIds?.length
-        || agent?.skillIds?.length
-      );
       const classifyProxyPort = getOpenClawTokenProxyPort();
       // Classifier model is FIXED (resolveClassifyModel), NOT the agent
       // modelRef: an agent model swap must not drag the classifier onto an
       // unsuitable model (2026-09-13: agent → qwen3.6-flash meant classify
       // also on qwen3.6 — guaranteed timeout, then null-pinned the session).
       const classifyModel = resolveClassifyModel();
-      if (skillForcedComplex) {
-        tierClassifyRuleHit = {
-          ruleId: 'skill-forced',
-          category: 'agent:multi_step_planning',
-          complexity: 'complex',
-          inherited: false,
-        };
-        // Rule hit never called a model — empty model keeps the ledger's
-        // model field on the primary leg (same contract as the branches
-        // below).
-        tierClassifyPromise = Promise.resolve({
-          classification: {
-            category: tierClassifyRuleHit.category,
-            complexity: tierClassifyRuleHit.complexity,
-          },
-          model: '',
-        });
-      } else if (classifyProxyPort && classifyModel.trim()) {
+      const skillContextHint = buildSkillContextHint({
+        skillIds: messageSkillIds,
+        kitIds: options.kitIds,
+        // 'main' is the plain assistant, not a digital employee — the agent
+        // name only rides the hint for configured employees.
+        agentName: agentId !== 'main' ? agent?.name : undefined,
+        agentSkillIds: agent?.skillIds,
+      });
+      if (classifyProxyPort && classifyModel.trim()) {
         const userContents = session.messages
           .filter(m => m.type === 'user')
           .map(m => m.content);
@@ -5895,10 +5918,15 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
           tierClassifyPromise = classifyDirectComplexityRace({
             prompt,
             historyUserMessages: tierClassifyHistoryUserMessages,
+            skillContextHint,
             port: classifyProxyPort,
             model: tierClassifyModel,
             extraBody: resolveClassifyExtraBody(),
             timeoutMs: tierClassifyTimeoutMs,
+            // Catalog snapshot (2026-09-17): classifier legs retired
+            // server-side are chain-replaced instead of erroring every
+            // turn — same source the auto-failover candidate filter uses.
+            availableModelIds: this.options.getAutoFailoverAvailableModelIds?.() ?? null,
           });
         }
       }
@@ -6000,6 +6028,38 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         (nullLongTaskFallback ? ' nullFallback→strong' : '') +
         (tierClassifyRuleHit ? ` rule=${tierClassifyRuleHit.ruleId}` : ''),
       );
+    }
+
+    // Auto failover re-send (2026-09-17 leader decision ①): the resolved
+    // model must not be one that already failed this user turn. Swap in the
+    // next domestic candidate of the SAME tier (the classify verdict is
+    // about the message, not about the failure). A chain exhausted here
+    // leaves the model as-is — the re-send then fails with the honest
+    // error, which is the no-loop contract.
+    if (options.autoFailoverTriedModels?.length && effectiveModel) {
+      const triedIds = options.autoFailoverTriedModels
+        .map(model => normalizeModelIdForFailover(model))
+        .filter(Boolean);
+      const normalizedEffective = normalizeModelIdForFailover(effectiveModel);
+      if (triedIds.includes(normalizedEffective)) {
+        const nextModel = resolveNextAutoFailoverModel({
+          tier: normalizedEffective === DIRECT_STRONG_TIER_MODEL ? 'strong' : 'default',
+          triedModels: options.autoFailoverTriedModels,
+          availableModelIds: this.options.getAutoFailoverAvailableModelIds?.() ?? null,
+        });
+        if (nextModel) {
+          console.warn(
+            `[CoworkAutoFailover] session=${sessionId} retry turn replaces tried model ` +
+            `"${effectiveModel}" with "${nextModel}" (tried: ${triedIds.join(', ')}).`,
+          );
+          effectiveModel = nextModel;
+        } else {
+          console.warn(
+            `[CoworkAutoFailover] session=${sessionId} retry turn found no untried candidate ` +
+            `for "${effectiveModel}" (tried: ${triedIds.join(', ')}); re-running unchanged.`,
+          );
+        }
+      }
     }
 
     try {
@@ -6232,6 +6292,17 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       turnToken,
       planMode,
       isPrewarmTurn: options.isPrewarmTurn === true,
+      // Re-send payload for the auto failover path (2026-09-17): real turns
+      // only — the prewarm ping never fails a user turn over. The options
+      // object is reused verbatim on re-send; skipInitialUserMessage is
+      // overridden there (the user message is already persisted).
+      autoFailover: options.isPrewarmTurn === true
+        ? undefined
+        : {
+          prompt,
+          options,
+          triedModels: options.autoFailoverTriedModels ?? [],
+        },
       knownRunIds: new Set([runId]),
       assistantMessageId: null,
       committedAssistantText: '',
@@ -10868,6 +10939,70 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         || errorMessageFromMessage?.trim()
         || 'OpenClaw run failed';
       const errorMetadata = normalizeOpenClawSafeRuntimeErrorMetadata(payload);
+      // Auto failover (2026-09-17 leader decision ①: "auto 模式不能写死，
+      // 需要有保底"): an auto-routed turn that died on a SWITCHABLE model
+      // failure (backend-disabled model / overload / rate limit / 5xx)
+      // re-sends on the next domestic candidate instead of surfacing the
+      // error. Excluded: user-picked models (an explicit pick is the user's
+      // call — they see the error and choose), prewarm turns, manual stops
+      // racing the failure, unclassifiable failures (no metadata → honest
+      // error), and an exhausted candidate chain (never loop).
+      const failoverSession = this.store.getSession(sessionId);
+      if (
+        isAutoFailoverEnabled()
+        && isEngineRouteTierEnabled()
+        && failoverSession
+        && !this.isSessionModelUserPicked(failoverSession)
+        && turn.autoFailover
+        && !turn.isPrewarmTurn
+        && !this.stoppedSessions.has(sessionId)
+        && !this.manuallyStoppedSessions.has(sessionId)
+        && isAutoFailoverEligibleError(errorMetadata)
+      ) {
+        const failedModel = turn.model || '';
+        const triedModels = [...turn.autoFailover.triedModels, failedModel].filter(Boolean);
+        const nextModel = resolveNextAutoFailoverModel({
+          tier: normalizeModelIdForFailover(failedModel) === DIRECT_STRONG_TIER_MODEL
+            ? 'strong'
+            : 'default',
+          triedModels,
+          availableModelIds: this.options.getAutoFailoverAvailableModelIds?.() ?? null,
+        });
+        if (nextModel) {
+          const switchReason = errorMetadata.failoverReason
+            || errorMetadata.providerRuntimeFailureKind
+            || errorMetadata.httpCode
+            || 'unknown';
+          console.warn(
+            `[CoworkAutoFailover] session=${sessionId} model "${failedModel}" failed `
+            + `(reason=${switchReason}); re-sending the turn on "${nextModel}" `
+            + `(tried: ${triedModels.map(normalizeModelIdForFailover).join(', ')}).`,
+          );
+          this.cleanupSessionTurn(sessionId);
+          this.resolveTurn(sessionId);
+          this.store.updateSession(sessionId, { status: 'running' });
+          this.emitSessionStatus(sessionId, 'running');
+          void this.runTurn(sessionId, turn.autoFailover.prompt, {
+            ...turn.autoFailover.options,
+            // The user message is already persisted from the first attempt.
+            skipInitialUserMessage: true,
+            autoFailoverTriedModels: triedModels,
+          }).catch(retryError => {
+            const retryMessage = retryError instanceof Error ? retryError.message : String(retryError);
+            console.error(
+              `[CoworkAutoFailover] re-send failed for session ${sessionId}:`,
+              retryError,
+            );
+            this.store.updateSession(sessionId, { status: 'error' });
+            this.emit('error', sessionId, retryMessage);
+          });
+          return;
+        }
+        console.warn(
+          `[CoworkAutoFailover] session=${sessionId} model "${failedModel}" failed with a switchable error, `
+          + `but the candidate chain is exhausted (tried: ${triedModels.map(normalizeModelIdForFailover).join(', ')}); surfacing the error.`,
+        );
+      }
       const resolved = this.resolveTurnErrorMessageWithToolLoopContext(
         turn,
         rawErrorMessage,

@@ -28,7 +28,7 @@ import { getCodexHomeDir } from './openaiCodexAuth';
 import { migrateLegacyCronStorageWithDoctor } from './openclawCronLegacyMigration';
 import { cleanupStaleGatewayLocks, GatewayLockCleanupAction } from './openclawGatewayLock';
 import { spawnOpenClawGatewayProcess, stopOpenClawGatewayProcess } from './openclawGatewayProcess';
-import { cleanupStaleThirdPartyPluginsFromBundledDir, ensureThirdPartyPluginPeerLinks, healThirdPartyPluginSdkSubpaths, listLocalOpenClawExtensionIds,syncLocalOpenClawExtensionsIntoRuntime } from './openclawLocalExtensions';
+import { cleanupStaleThirdPartyPluginsFromBundledDir, listLocalOpenClawExtensionIds,syncLocalOpenClawExtensionsIntoRuntime } from './openclawLocalExtensions';
 import { migrateAllFtsOnlyMemoryIndexes } from './openclawMemoryIndexMigration';
 import { migrateLegacySessionStorageWithDoctor } from './openclawSessionLegacyMigration';
 import { ensureOpenClawWorkerShims } from './openclawWorkerShims';
@@ -762,13 +762,6 @@ export class OpenClawEngineManager extends EventEmitter {
       console.log(`[OpenClaw] synced local extensions: ${localExtensionSync.copied.join(', ')}`);
     }
 
-    // Runtime-tree rebuilds drop the market-installed plugins' openclaw peer
-    // junctions (engine only creates them during install); heal on every start.
-    ensureThirdPartyPluginPeerLinks(runtime.root);
-    // Market plugin dists may import SDK subpaths this runtime never shipped
-    // (e.g. the legacy channel-runtime barrel) — rewrite to live subpaths.
-    healThirdPartyPluginSdkSubpaths(runtime.root);
-
     // Clean up third-party plugins that may linger in dist/extensions/ after an
     // overlay upgrade from a version that placed them there.
     try {
@@ -1411,10 +1404,25 @@ export class OpenClawEngineManager extends EventEmitter {
 
     // Resolve symlinks so the gateway doesn't refuse to traverse them
     // (e.g. vendor/openclaw-runtime/current -> win-x64).
+    // 2026-09-16 hardening: a namespaced (\\?\ or \??\ prefixed) realpath
+    // result is rejected — those forms are Win32 device paths that plain
+    // fs calls on downstream trees (third-party-extensions sync/copy)
+    // resolve as ERROR_INVALID_NAME on some Node/Electron builds, and a
+    // mojibake'd CJK segment rode along in the same incident. The
+    // unresolved candidate is a perfectly usable tree root.
     const runtimeRoot = (() => {
       const found = findPath(candidateRoots);
       if (!found) return null;
-      try { return fs.realpathSync(found); } catch { return found; }
+      try {
+        const resolved = fs.realpathSync(found);
+        if (process.platform === 'win32' && /^\\\\\?\\|^\\\?\?\\/.test(resolved)) {
+          console.warn(
+            `[OpenClaw] resolveRuntimeMetadata: rejecting namespaced realpath result, using unresolved path. resolved=${JSON.stringify(resolved)} found=${JSON.stringify(found)}`,
+          );
+          return found;
+        }
+        return resolved;
+      } catch { return found; }
     })();
     const expectedPathHint = app.isPackaged
       ? path.join(process.resourcesPath, 'cfmind')
