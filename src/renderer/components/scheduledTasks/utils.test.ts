@@ -238,6 +238,14 @@ describe('formatScheduledTaskLastError', () => {
     );
   });
 
+  test('replaces the missing engine provider credentials error with friendly copy', () => {
+    const rawError = 'FailoverError: No API key found for provider "企业AI工作台". Auth store: C:\\Users\\cy599\\AppData\\Roaming\\NextWorkDev\\openclaw\\state\\agents\\main\\agent\\auth-profiles.json (agentDir: C:\\Users\\cy599\\AppData\\Roaming\\NextWorkDev\\openclaw\\state\\agents\\main\\agent). Configure auth for this agent (openclaw agents add <id>) or copy only portable static auth profiles from the main agentDir.';
+
+    expect(formatScheduledTaskLastError(rawError)).toBe(
+      i18nService.t('coworkErrorAuthMissing'),
+    );
+  });
+
   test('keeps unrelated task errors unchanged', () => {
     expect(formatScheduledTaskLastError('Custom scheduler error: job-state-corrupted')).toBe(
       'Custom scheduler error: job-state-corrupted',

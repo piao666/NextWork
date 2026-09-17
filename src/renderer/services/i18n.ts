@@ -2115,6 +2115,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
 
     // Cowork 错误消息
     coworkErrorAuthInvalid: 'API 密钥无效或已过期，请在设置中检查并更新您的 API 密钥。',
+    coworkErrorAuthMissing: '模型凭证未同步成功，请重启应用或重新登录后再试。',
     coworkErrorNextWorkLoginExpired: '登录状态已过期，请重新登录后继续使用 NextWork 套餐模型。',
     coworkErrorOAuthInvalid: 'OAuth 授权已失效或权限不足，请重新授权后重试。',
     coworkErrorModelAccessDenied: '当前账号无权访问该模型，请切换模型或检查服务商账号权限。',
@@ -6136,6 +6137,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // Cowork error messages
     coworkErrorAuthInvalid:
       'Invalid or expired API key. Please check and update your API key in settings.',
+    coworkErrorAuthMissing:
+      'Model credentials did not sync. Restart the app or sign in again, then retry.',
     coworkErrorNextWorkLoginExpired:
       'Your login session has expired. Sign in again to continue using NextWork plan models.',
     coworkErrorOAuthInvalid:

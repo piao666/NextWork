@@ -54,6 +54,11 @@ test('auth: invalid parameter mentioning max_completion_tokens is not OAuth', ()
   expect(classifyError('HTTP 400: InvalidParameter: max_completion_tokens [8192] must be greater than thinking_budget [8192]')).toBe('HTTP 400: InvalidParameter: max_completion_tokens [8192] must be greater than thinking_budget [8192]');
 });
 
+test('auth: engine reports provider key missing (not invalid)', () => {
+  const rawError = 'FailoverError: No API key found for provider "企业AI工作台". Auth store: C:\\Users\\cy599\\AppData\\Roaming\\NextWorkDev\\openclaw\\state\\agents\\main\\agent\\auth-profiles.json (agentDir: C:\\Users\\cy599\\AppData\\Roaming\\NextWorkDev\\openclaw\\state\\agents\\main\\agent). Configure auth for this agent (openclaw agents add <id>) or copy only portable static auth profiles from the main agentDir.';
+  expect(classifyError(rawError)).toBe('coworkErrorAuthMissing');
+});
+
 test('auth: provider model access denied', () => {
   expect(classifyError('403 您无权访问glm-x-preview。')).toBe('coworkErrorModelAccessDenied');
 });
