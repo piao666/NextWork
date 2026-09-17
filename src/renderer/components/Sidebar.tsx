@@ -29,7 +29,7 @@ import { CoworkUiEvent } from './cowork/constants';
 import CoworkSearchModal from './cowork/CoworkSearchModal';
 import { WebpLogo } from './EnterpriseLogo';
 import Cog6ToothIcon from './icons/Cog6ToothIcon';
-import SidebarAgentsIcon from './icons/SidebarAgentsIcon';
+import SidebarMenuIcon, { SidebarMenuIconName } from './icons/SidebarMenuIcon';
 import SidebarToggleIcon from './icons/SidebarToggleIcon';
 // [网站功能已注释] 联系人侧边栏入口隐藏站点管理
 // import SidebarSitesIcon from './icons/SidebarSitesIcon';
@@ -143,16 +143,7 @@ const sidebarNavItemClassName =
   'w-full inline-flex h-7 items-center gap-2 rounded-md px-1.5 text-left text-sm font-normal text-foreground transition-colors hover:bg-[rgba(5,19,62,0.08)] dark:hover:bg-[rgba(255,255,255,0.08)]';
 const activeSidebarNavItemClassName =
   `${sidebarNavItemClassName} bg-[rgba(5,19,62,0.08)] font-medium hover:bg-[rgba(5,19,62,0.08)] dark:bg-[rgba(255,255,255,0.08)] dark:hover:bg-[rgba(255,255,255,0.08)]`;
-const sidebarMenuIconStyle: React.CSSProperties = {
-  alignItems: 'center',
-  color: '#3A3A3A',
-  display: 'inline-flex',
-  fontSize: 14,
-  height: 14,
-  justifyContent: 'center',
-  lineHeight: '14px',
-  width: 14,
-};
+const sidebarMenuIconClassName = 'h-3.5 w-3.5 shrink-0 text-[#3A3A3A]';
 const sidebarBottomIconButtonClassName =
   'inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-foreground/80 transition-colors hover:bg-black/[0.03] dark:hover:bg-white/[0.04]';
 
@@ -813,7 +804,7 @@ const Sidebar: React.FC<SidebarProps> = ({
             }}
             className={sidebarNavItemClassName}
           >
-            <i className="iconfont icon-NW_icon_xinjian shrink-0" style={sidebarMenuIconStyle} aria-hidden="true" />
+            <SidebarMenuIcon name={SidebarMenuIconName.NewTask} className={sidebarMenuIconClassName} />
             {i18nService.t('newChat')}
           </button>
           <button
@@ -826,7 +817,7 @@ const Sidebar: React.FC<SidebarProps> = ({
             className={activeView === 'scheduledTasks' ? activeSidebarNavItemClassName : sidebarNavItemClassName}
             aria-current={activeView === 'scheduledTasks' ? 'page' : undefined}
           >
-            <i className="iconfont icon-NW_icon_dingshi shrink-0" style={sidebarMenuIconStyle} aria-hidden="true" />
+            <SidebarMenuIcon name={SidebarMenuIconName.ScheduledTask} className={sidebarMenuIconClassName} />
             {i18nService.t('scheduledTasks')}
           </button>
           <button
@@ -839,7 +830,7 @@ const Sidebar: React.FC<SidebarProps> = ({
             className={`${activeView === 'skills' || activeView === 'mcp' || activeView === 'kits' ? activeSidebarNavItemClassName : sidebarNavItemClassName} h-[30px] mt-1`}
             aria-current={activeView === 'skills' || activeView === 'mcp' || activeView === 'kits' ? 'page' : undefined}
           >
-            <i className="iconfont icon-NW_icon_jineng shrink-0" style={sidebarMenuIconStyle} aria-hidden="true" />
+            <SidebarMenuIcon name={SidebarMenuIconName.Skills} className={sidebarMenuIconClassName} />
             <span className="min-w-0 truncate">{i18nService.t('skillsAndConnectors')}</span>
           </button>
           <button
@@ -853,7 +844,7 @@ const Sidebar: React.FC<SidebarProps> = ({
             style={{ paddingRight: 0 }}
             aria-current={activeView === 'agents' ? 'page' : undefined}
           >
-            <SidebarAgentsIcon className="h-4 w-4 shrink-0" />
+            <SidebarMenuIcon name={SidebarMenuIconName.DigitalEmployee} className={sidebarMenuIconClassName} />
             {i18nService.t('myAgents')}
             <span
               className="ml-auto shrink-0 text-[11px] font-normal text-[#7E7E7E]"
@@ -887,7 +878,7 @@ const Sidebar: React.FC<SidebarProps> = ({
             className={activeView === 'library' ? activeSidebarNavItemClassName : sidebarNavItemClassName}
             aria-current={activeView === 'library' ? 'page' : undefined}
           >
-            <i className="iconfont icon-NW_icon_wenjian1 shrink-0" style={sidebarMenuIconStyle} aria-hidden="true" />
+            <SidebarMenuIcon name={SidebarMenuIconName.File} className={sidebarMenuIconClassName} />
             <span className="min-w-0 truncate">{i18nService.t('librarySidebarTitle')}</span>
           </button>
         </div>
