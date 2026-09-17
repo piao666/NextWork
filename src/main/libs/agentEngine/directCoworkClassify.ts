@@ -20,6 +20,12 @@
  */
 import { net } from 'electron';
 
+import {
+  isAutoFailoverEnabled,
+  normalizeModelIdForFailover,
+  resolveNextAutoFailoverModel,
+} from './coworkAutoFailover';
+
 export type DirectComplexity = 'simple' | 'medium' | 'complex' | 'reasoning';
 
 export type DirectClassification = {
@@ -149,20 +155,117 @@ export type ClassifyDirectRaceResult = {
   model: string;
 };
 
+/** Race options: the single-leg options plus the live model-catalog
+ * snapshot for leg pre-check and chain-candidate filtering. */
+export type ClassifyDirectRaceOptions = ClassifyDirectComplexityOptions & {
+  /** Live server-model catalog snapshot (short ids) from main.ts; a leg or
+   * chain candidate missing from it is treated as retired server-side.
+   * null / undefined / EMPTY SET = no snapshot (legs and chain run as-is —
+   * an empty set is a transient fetch state, not "everything retired"). */
+  availableModelIds?: ReadonlySet<string> | null;
+};
+
 /**
  * Dual-model classification race (0914 领导评审#2/#3): primary and fallback
  * classifiers fire CONCURRENTLY with the same window; the first VALID
  * verdict wins. Losing legs are left to their own timeout abort — the race
- * window bounds them, no cross-leg cancellation needed. All legs null →
- * null (callers run the long-task fallback). Never rejects.
+ * window bounds them, no cross-leg cancellation needed. Never rejects.
+ *
+ * 2026-09-17 failover chaining (leader follow-up to "auto 模式不能写死，
+ * 需要有保底" — the classifier's two legs are no longer hard-wired):
+ * - Catalog pre-check: a leg missing from the snapshot (retired server-side,
+ *   the "后端把模型关了" case) is replaced by the next live candidate from
+ *   the auto-failover default chain BEFORE the race fires — a dead leg
+ *   would otherwise burn its HTTP-error path every single turn.
+ * - Both legs null (429/overload double-hit or no snapshot) → exactly ONE
+ *   more single-leg attempt on the next untried chain candidate. One, not
+ *   the whole chain: each extra leg costs a full classify window (2.5s) of
+ *   turn latency, and the null fallback (default tier + long-task shape
+ *   upgrade) is already a designed-safe path — the chain keeps the
+ *   CLASSIFIER alive, it must not buy that with user-visible latency.
+ *   COWORK_AUTO_FAILOVER=0 disables the chaining (incident rollback, the
+ *   same switch as the main-conversation failover).
  */
 export async function classifyDirectComplexityRace(
-  options: ClassifyDirectComplexityOptions,
+  options: ClassifyDirectRaceOptions,
 ): Promise<ClassifyDirectRaceResult> {
   const fallbackModel = resolveClassifyFallbackModel();
-  const models = options.model === fallbackModel || !fallbackModel
-    ? [options.model]
-    : [options.model, fallbackModel];
+  const availableModelIds = options.availableModelIds && options.availableModelIds.size > 0
+    ? options.availableModelIds
+    : null;
+  const { legs, usedModels } = resolveRaceLegs(options.model, fallbackModel, availableModelIds);
+  // Both legs retired with no live replacement on the chain: nothing to
+  // fire. Return the honest all-null shape (callers fall to the default
+  // tier) instead of hanging on an empty race.
+  if (!legs.length) {
+    return { classification: null, model: '' };
+  }
+  const result = await runRaceLegs(legs, options);
+  if (result.classification || !isAutoFailoverEnabled()) {
+    return result;
+  }
+  const chainedModel = resolveNextAutoFailoverModel({
+    tier: 'default',
+    triedModels: usedModels,
+    availableModelIds,
+  });
+  if (!chainedModel) {
+    return result;
+  }
+  const chained = await classifyDirectComplexity({ ...options, model: chainedModel });
+  return chained ? { classification: chained, model: chainedModel } : result;
+}
+
+/**
+ * Resolve the legs the race actually fires. Without a snapshot the legs run
+ * as configured (a dead leg fails fast on its HTTP error and the other leg
+ * covers; the post-race chain retry still applies). With a snapshot, a leg
+ * absent from the catalog is replaced by the next live default-chain
+ * candidate — the replacement, not the dead name, is what gets called.
+ */
+function resolveRaceLegs(
+  primaryModel: string,
+  fallbackModel: string,
+  availableModelIds: ReadonlySet<string> | null,
+): { legs: string[]; usedModels: string[] } {
+  const dedupe = (models: string[]): string[] => [...new Set(models.filter(Boolean))];
+  if (!availableModelIds) {
+    const legs = dedupe([primaryModel, fallbackModel]);
+    return { legs, usedModels: legs };
+  }
+  const inCatalog = (model: string): boolean =>
+    availableModelIds.has(normalizeModelIdForFailover(model));
+  const livePrimary = inCatalog(primaryModel)
+    ? primaryModel
+    : resolveNextAutoFailoverModel({
+        tier: 'default',
+        triedModels: [primaryModel],
+        availableModelIds,
+      }) ?? '';
+  const liveFallback = fallbackModel && fallbackModel !== primaryModel
+    ? (inCatalog(fallbackModel)
+        ? fallbackModel
+        : resolveNextAutoFailoverModel({
+            tier: 'default',
+            triedModels: [primaryModel, fallbackModel],
+            availableModelIds,
+          }) ?? '')
+    : '';
+  // usedModels feeds the post-race chain retry: every leg that actually
+  // ran (or was about to) must be excluded, so the retry never re-selects
+  // a known-dead model. The dead names stay in the list too — harmless
+  // when a catalog filter exists, load-bearing when it does not.
+  return {
+    legs: dedupe([livePrimary, liveFallback]),
+    usedModels: dedupe([primaryModel, fallbackModel, livePrimary, liveFallback]),
+  };
+}
+
+/** The concurrent two-leg race itself (0914 评审#2 mechanics, unchanged). */
+async function runRaceLegs(
+  models: string[],
+  options: ClassifyDirectComplexityOptions,
+): Promise<ClassifyDirectRaceResult> {
   const legs = models.map(model =>
     classifyDirectComplexity({ ...options, model })
       .then(classification => ({ classification, model })),

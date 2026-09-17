@@ -11582,6 +11582,10 @@ if (sessionAgentId !== 'main') {
             timeoutMs: process.env.COWORK_DIRECT_CLASSIFY_TIMEOUT_MS
               ? Number(process.env.COWORK_DIRECT_CLASSIFY_TIMEOUT_MS)
               : undefined,
+            // Catalog snapshot (2026-09-17): classifier legs retired
+            // server-side are chain-replaced instead of erroring every
+            // turn — same source the auto-failover candidate filter uses.
+            availableModelIds: getAutoFailoverAvailableModelIds(),
           });
           classification = race.classification;
           classifyRaceModel = race.model;

@@ -5885,6 +5885,10 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
             model: tierClassifyModel,
             extraBody: resolveClassifyExtraBody(),
             timeoutMs: tierClassifyTimeoutMs,
+            // Catalog snapshot (2026-09-17): classifier legs retired
+            // server-side are chain-replaced instead of erroring every
+            // turn — same source the auto-failover candidate filter uses.
+            availableModelIds: this.options.getAutoFailoverAvailableModelIds?.() ?? null,
           });
         }
       }

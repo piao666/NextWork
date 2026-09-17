@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 /**
  * directCoworkClassify's pure parts, locked by the Step 0 measurement
@@ -216,6 +216,133 @@ describe('classifyDirectComplexityRace 双路并发（0914 领导评审#2）', (
     const race = await classifyDirectComplexityRace({ ...OPTIONS, model: FALLBACK });
     expect(race.classification).toEqual({ category: 'chitchat', complexity: 'simple' });
     expect(calls.length).toBe(1);
+  });
+});
+
+describe('classifyDirectComplexityRace 候选链化（0917 领导跟进：分类器腿不写死）', () => {
+  const PRIMARY = 'deepseek-v4-flash-0731';
+  const FALLBACK = 'doubao-seed-2-0-lite';
+  const CHAIN_NEXT = 'qwen3.6-flash';
+  const TRUNCATED = [chunkEvent('截断')]; // 无 [DONE] 无 JSON → null
+  const VALID = [chunkEvent('{"category": "chitchat", "complexity": "simple"}'), DONE];
+
+  beforeEach(() => {
+    delete process.env.COWORK_AUTO_FAILOVER;
+    delete process.env.COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL;
+  });
+
+  afterEach(() => {
+    delete process.env.COWORK_AUTO_FAILOVER;
+    delete process.env.COWORK_DIRECT_CLASSIFY_FALLBACK_MODEL;
+  });
+
+  function mockByModel(byModel: Record<string, string[]>): FetchCall[] {
+    const calls: FetchCall[] = [];
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      const call = { url: String(url), init: init ?? {} };
+      calls.push(call);
+      const model = (JSON.parse(String(init?.body ?? '{}')) as { model?: string }).model ?? '';
+      return sseResponse(byModel[model] ?? []);
+    });
+    return calls;
+  }
+
+  test('预检：主路不在目录 → 换链上活候选跑（死名字不发包）', async () => {
+    const calls = mockByModel({
+      [PRIMARY]: VALID, // 死主路：若仍发包会赢，用于证伪
+      [CHAIN_NEXT]: VALID,
+      [FALLBACK]: TRUNCATED,
+    });
+    const race = await classifyDirectComplexityRace({
+      ...OPTIONS,
+      availableModelIds: new Set([CHAIN_NEXT, FALLBACK]),
+    });
+    expect(race.classification).toEqual({ category: 'chitchat', complexity: 'simple' });
+    expect(race.model).toBe(CHAIN_NEXT);
+    const sentModels = calls.map(c => (JSON.parse(String(c.init.body)) as { model?: string }).model);
+    expect(sentModels).not.toContain(PRIMARY);
+    expect(sentModels).toContain(CHAIN_NEXT);
+  });
+
+  test('预检：备路不在目录且链上无替补 → 单腿跑（不再补发死备路）', async () => {
+    const calls = mockByModel({
+      [PRIMARY]: VALID,
+      [FALLBACK]: VALID, // 死备路：若仍发包会是两条
+    });
+    const race = await classifyDirectComplexityRace({
+      ...OPTIONS,
+      availableModelIds: new Set([PRIMARY]), // 只有主路活着
+    });
+    expect(race.classification).toEqual({ category: 'chitchat', complexity: 'simple' });
+    expect(race.model).toBe(PRIMARY);
+    expect(calls.length).toBe(1);
+  });
+
+  test('空 Set 当无快照：两腿照旧（瞬态拉取态不清腿）', async () => {
+    const calls = mockByModel({
+      [PRIMARY]: VALID,
+      [FALLBACK]: VALID,
+    });
+    const race = await classifyDirectComplexityRace({
+      ...OPTIONS,
+      availableModelIds: new Set<string>(),
+    });
+    expect(race.classification).toEqual({ category: 'chitchat', complexity: 'simple' });
+    expect(calls.length).toBe(2);
+  });
+
+  test('双 null → 链上下一个候选补跑一轮（qwen3.6-flash 赢，model 记它）', async () => {
+    const calls = mockByModel({
+      [PRIMARY]: TRUNCATED,
+      [FALLBACK]: TRUNCATED,
+      [CHAIN_NEXT]: VALID,
+    });
+    const race = await classifyDirectComplexityRace({ ...OPTIONS });
+    expect(race.classification).toEqual({ category: 'chitchat', complexity: 'simple' });
+    expect(race.model).toBe(CHAIN_NEXT);
+    expect(calls.length).toBe(3); // 双腿 + 一次补跑，不多不少
+  });
+
+  test('补跑也 null → 维持全 null（不再拉链上第二个）', async () => {
+    const calls = mockByModel({
+      [PRIMARY]: TRUNCATED,
+      [FALLBACK]: TRUNCATED,
+      [CHAIN_NEXT]: TRUNCATED,
+    });
+    const race = await classifyDirectComplexityRace({ ...OPTIONS });
+    expect(race.classification).toBeNull();
+    expect(race.model).toBe('');
+    expect(calls.length).toBe(3);
+  });
+
+  test('COWORK_AUTO_FAILOVER=0 → 双 null 不补跑（事故回退与主对话同闸）', async () => {
+    process.env.COWORK_AUTO_FAILOVER = '0';
+    try {
+      const calls = mockByModel({
+        [PRIMARY]: TRUNCATED,
+        [FALLBACK]: TRUNCATED,
+        [CHAIN_NEXT]: VALID, // 若补跑会赢，用于证伪
+      });
+      const race = await classifyDirectComplexityRace({ ...OPTIONS });
+      expect(race.classification).toBeNull();
+      expect(calls.length).toBe(2);
+    } finally {
+      delete process.env.COWORK_AUTO_FAILOVER;
+    }
+  });
+
+  test('双腿全下架且链上无活候选 → 不发任何请求，直接全 null', async () => {
+    const calls = mockByModel({
+      [PRIMARY]: VALID,
+      [FALLBACK]: VALID,
+    });
+    const race = await classifyDirectComplexityRace({
+      ...OPTIONS,
+      availableModelIds: new Set(['some-unrelated-model']),
+    });
+    expect(race.classification).toBeNull();
+    expect(race.model).toBe('');
+    expect(calls.length).toBe(0);
   });
 });
 
