@@ -55,6 +55,8 @@ nul
 
 # Local package-manager caches and development logs
 .cache/
+.tmp/
+debug.log
 electron-*.log
 npm-install*.log
 vite-dev.log
