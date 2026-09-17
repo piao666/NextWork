@@ -72,6 +72,7 @@ import {
   normalizeBrowserWebAccessConfig,
 } from '../shared/browserWebAccess/constants';
 import { ClipboardIpc } from '../shared/clipboard/constants';
+import { CommandPlatform } from '../shared/commandDispatcher/constants';
 import {
   type CoworkBrowserAnnotationMessageBatch,
   normalizeBrowserAnnotationBatches,
@@ -225,6 +226,7 @@ import { registerActivityIpcHandlers } from './ipcHandlers/activity';
 import { registerAgentHandlers } from './ipcHandlers/agents';
 import { registerAsrIpcHandlers, registerVolcAsrIpcHandlers, registerVolcOneShotAsrIpcHandler } from './ipcHandlers/asr';
 import { registerBrowserCredentialHandlers } from './ipcHandlers/browserCredentials/handlers';
+import { registerCommandDispatcherIpcHandlers } from './ipcHandlers/commandDispatcher';
 import { registerCoworkSubagentHandlers } from './ipcHandlers/coworkSubagent';
 import { ensureDshEngineReady, registerDshHandlers } from './ipcHandlers/dsh/handlers';
 import { registerKitHandlers } from './ipcHandlers/kits';
@@ -8247,6 +8249,69 @@ if (!gotTheLock) {
     fetchPublic: (url, options) => net.fetch(url, options),
     fetchWithAuth,
     developmentServerBaseUrl: process.env.LOBSTER_ACTIVITY_SERVER_BASE_URL,
+  });
+
+  const getInstallationUuidForCommand = (): string | undefined => {
+    try {
+      const existing = getStore().get<string>('installation_uuid');
+      if (typeof existing === 'string' && existing.trim()) {
+        return existing;
+      }
+      const nextId = crypto.randomUUID();
+      getStore().set('installation_uuid', nextId);
+      return nextId;
+    } catch (error) {
+      console.warn('[CommandDispatcher] failed to read installation uuid:', error);
+      return undefined;
+    }
+  };
+
+  const getAuthUserIdForCommand = (): string | undefined => {
+    const user = getAuthUser();
+    const yid = typeof user?.yid === 'string' ? user.yid.trim() : '';
+    if (yid) return yid;
+    const userId = typeof user?.userId === 'string' ? user.userId.trim() : '';
+    return userId || undefined;
+  };
+
+  registerCommandDispatcherIpcHandlers({
+    fetchImpl: (url, init) => net.fetch(url, init),
+    getCommandReportUrl: () => `${getAppBackendBaseUrl()}/api/command/report`,
+    getInstallationUuid: getInstallationUuidForCommand,
+    getClientVersion: () => app.getVersion(),
+    getAuthUserId: getAuthUserIdForCommand,
+    getTenantId: () => '1',
+    getPlatformParam: () =>
+      process.platform === 'win32'
+        ? CommandPlatform.Windows
+        : process.platform === 'darwin'
+          ? CommandPlatform.Mac
+          : 'linux',
+    requestLogoutAndExit: async () => {
+      // Mirrors the AuthIpcChannel.Logout handler: best-effort server logout,
+      // then local cleanup, then the full shutdown path (plain app.quit would
+      // be intercepted by the before-quit confirmation gate).
+      const tokens = getAuthTokens();
+      if (tokens) {
+        await net
+          .fetch(`${getServerApiBaseUrl()}/api/auth/logout`, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${tokens.accessToken}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify(withKeyfromBody({})),
+          })
+          .catch(() => {
+            /* best-effort */
+          });
+      }
+      clearLocalAuthSession({
+        reason: AuthSessionChangeReason.UserLogout,
+        notifyRenderer: false,
+      });
+      runAppCleanupAndExit('force-exit');
+    },
   });
 
   ipcMain.handle(AuthIpcChannel.Exchange, async (_event, { code }: { code: string }) => {

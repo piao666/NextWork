@@ -25,6 +25,16 @@ const translations: Record<LanguageType, Record<string, string>> = {
     login: '登录',
     inDevelopment: '正在开发中',
 
+    // 管理指令（Command Dispatcher）
+    'commandDispatcher.forceExit.title': '强制下线通知',
+    'commandDispatcher.forceExit.countdown': '{seconds} 秒后自动退出',
+    'commandDispatcher.forceExit.exitNow': '立即退出',
+    'commandDispatcher.kickOffline.newDeviceLogin': '您的账号在新设备登录，如非本人操作请联系管理员',
+    'commandDispatcher.kickOffline.adminAction': '管理员已将您下线',
+    'commandDispatcher.kickOffline.licenseExpired': '您的授权已过期，请续费后重新登录',
+    'commandDispatcher.kickOffline.complianceViolation': '您的账号涉嫌违规操作，已暂时封禁',
+    'commandDispatcher.kickOffline.fallback': '您已被下线，请重新登录',
+
     // 设置
     settings: '设置',
     general: '通用',
@@ -3910,6 +3920,16 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     myAccount: 'Me',
     login: 'Login',
     inDevelopment: 'In development',
+
+    // Command Dispatcher
+    'commandDispatcher.forceExit.title': 'Forced Sign-Out Notice',
+    'commandDispatcher.forceExit.countdown': 'Exiting automatically in {seconds}s',
+    'commandDispatcher.forceExit.exitNow': 'Exit Now',
+    'commandDispatcher.kickOffline.newDeviceLogin': 'Your account signed in on a new device. Contact an administrator if this was not you.',
+    'commandDispatcher.kickOffline.adminAction': 'An administrator has signed you out.',
+    'commandDispatcher.kickOffline.licenseExpired': 'Your license has expired. Please renew and sign in again.',
+    'commandDispatcher.kickOffline.complianceViolation': 'Your account is temporarily suspended for a policy violation.',
+    'commandDispatcher.kickOffline.fallback': 'You have been signed out. Please sign in again.',
 
     // Settings
     settings: 'Settings',

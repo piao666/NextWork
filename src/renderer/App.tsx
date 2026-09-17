@@ -20,6 +20,7 @@ import type { LibrarySessionRef } from '../shared/library/types';
 import { OpenClawEnginePhase } from '../shared/openclawEngine/constants';
 import { ProviderAuthType, ProviderName, ProviderRegistry } from '../shared/providers';
 import AgentsView from './components/agent/AgentsView';
+import ForceExitDialog from './components/commandDispatcher/ForceExitDialog';
 import { CoworkView } from './components/cowork';
 import { CoworkShortcutDirection, CoworkUiEvent } from './components/cowork/constants';
 import CoworkPermissionModal from './components/cowork/CoworkPermissionModal';
@@ -63,6 +64,7 @@ import { agentService } from './services/agent';
 import type { ApiConfig } from './services/api';
 import { apiService } from './services/api';
 import { authService } from './services/auth';
+import { commandDispatcherService } from './services/commandDispatcher';
 import { configService } from './services/config';
 import { coworkService } from './services/cowork';
 import { type EmployeeProtocolOpenRequest, employeeProtocolService } from './services/employeeProtocol';
@@ -578,6 +580,10 @@ const initPassRunningRef = useRef(false);
       void waitWithTimeout(scheduledTaskService.init(), 5000, 'scheduledTaskService.init').catch((error) => {
         console.error('[App] initializeApp: scheduledTaskService.init failed:', error);
       });
+
+      // Registers WebSocket command-dispatch forwarding and the KICK_OFFLINE
+      // logout listener; safe to run after authService.init either way.
+      commandDispatcherService.init();
 
       if (!configReady) {
         // Schedule only after the startup pass releases its in-flight guard;
@@ -2128,6 +2134,7 @@ if (ENABLE_OFFICIAL_FIRST_RUN_WELCOME && privacyAgreed === false) {
           onLoginSuccess={() => setShowLoginView(false)}
         />
       )}
+      <ForceExitDialog />
       {permissionModal}
       </SkinPresentationScope>
     </SkinProvider>
