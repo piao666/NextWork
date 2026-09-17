@@ -32,6 +32,11 @@ export type ClassifyDirectComplexityOptions = {
   /** Recent user-side questions (assistant replies stripped) for reference
    * resolution; at most the last 2 are used. */
   historyUserMessages?: string[];
+  /** Session-level skill/agent context (2026-09-17 leader decision: skill /
+   * digital-employee involvement must be JUDGED by the classifier, not
+   * hard-forced to the strong tier). A short line describing what the
+   * session carries; empty when the session has none. */
+  skillContextHint?: string;
   port: number;
   model: string;
   /** Extra request-body fields (e.g. thinking-disable switches — the MaaS
@@ -48,7 +53,7 @@ export type ClassifyDirectComplexityOptions = {
 
 const CLASSIFY_PROMPT = `你是模型路由系统的意图与复杂度分类器。只对「当前请求」输出 JSON，格式 {"category":"...","complexity":"..."}。
 
-输入分两部分：「历史提问」仅供理解上下文，不是判定对象；「当前请求」才是判定对象。若当前请求是短指代（继续/那这个呢/改成这个呢/再X一次），按它指代的历史提问的真实任务定档；当前请求字面已足够时按它本身判。
+输入分两部分：「历史提问」仅供理解上下文，不是判定对象；「当前请求」才是判定对象。若当前请求是短指代（继续/那这个呢/改成这个呢/再X一次），按它指代的历史提问的真实任务定档；当前请求字面已足够时按它本身判。输入还可能带「会话环境」——说明本会话挂载了技能或数字员工。这只意味着任务可能涉及多步工具编排，是先验不是结论：复杂度仍以当前请求本身为准（挂了技能的会话里发“你好”依然是 simple；布置一个需要多步技能编排的任务则是 complex）。
 
 category 枚举：qa:knowledge | code:generation | code:debugging | agent:multi_step_planning | writing:draft | summary:short | translation | reasoning:math | reasoning:analysis | chitchat
 complexity 枚举：simple（一句话可答）| medium（需组织知识但不复杂）| complex（涉及代码/多步/技术深度）| reasoning（需逐步推理/权衡/证明）
@@ -190,13 +195,50 @@ export function isEngineRouteTierEnabled(): boolean {
   return process.env.COWORK_ENGINE_ROUTE_TIER !== '0';
 }
 
+/**
+ * Builds the session-environment line fed to the classifier (2026-09-17
+ * leader decision: skills / digital employees must be judged, not
+ * hard-forced). Empty string when the session carries nothing — the hint is
+ * then omitted entirely so plain sessions see the same prompt as before.
+ */
+export function buildSkillContextHint(input: {
+  skillIds?: string[];
+  kitIds?: string[];
+  agentName?: string;
+  agentSkillIds?: string[];
+}): string {
+  const parts: string[] = [];
+  const messageSkillIds = (input.skillIds ?? []).filter(id => id?.trim());
+  const agentSkillIds = (input.agentSkillIds ?? []).filter(id => id?.trim());
+  const kitIds = (input.kitIds ?? []).filter(id => id?.trim());
+  const carried = [...new Set([...messageSkillIds, ...agentSkillIds, ...kitIds])];
+  if (carried.length) {
+    parts.push(`技能：${carried.slice(0, 12).join('、')}`);
+  }
+  if (input.agentName?.trim()) {
+    parts.push(`数字员工：${input.agentName.trim()}`);
+  }
+  return parts.length ? `本会话挂载了 ${parts.join('；')}` : '';
+}
+
 function buildClassifyUserMessage(options: ClassifyDirectComplexityOptions): string {
   const history = (options.historyUserMessages ?? [])
     .filter((h) => typeof h === 'string' && h.trim())
     .slice(-MAX_HISTORY);
-  if (!history.length) return options.prompt;
-  const lines = history.map((h, i) => `${i + 1}. ${h}`).join('\n');
-  return `以下是用户之前问过的问题（仅供理解上下文，不是判定对象）：\n${lines}\n\n当前请求：${options.prompt}`;
+  const hint = options.skillContextHint?.trim();
+  // No hint and no history → the bare prompt (historical contract: plain
+  // sessions see exactly the current request text).
+  if (!hint && !history.length) return options.prompt;
+  const blocks: string[] = [];
+  if (hint) {
+    blocks.push(`【会话环境】${hint}`);
+  }
+  if (history.length) {
+    const lines = history.map((h, i) => `${i + 1}. ${h}`).join('\n');
+    blocks.push(`以下是用户之前问过的问题（仅供理解上下文，不是判定对象）：\n${lines}`);
+  }
+  blocks.push(`当前请求：${options.prompt}`);
+  return blocks.join('\n\n');
 }
 
 /**

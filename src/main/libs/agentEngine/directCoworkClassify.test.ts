@@ -18,6 +18,7 @@ vi.mock('electron', () => ({
 }));
 
 import {
+  buildSkillContextHint,
   classifyDirectComplexity,
   classifyDirectComplexityRace,
   resolveClassifyExtraBody,
@@ -284,5 +285,67 @@ describe('classifyDirectComplexity 输入构造', () => {
     mockFetch([chunkEvent('思考中……')]);
     const result = await classifyDirectComplexity({ ...OPTIONS, timeoutMs: 50 });
     expect(result).toBeNull();
+  });
+});
+
+describe('skillContextHint 注入（0917 领导决策：技能/数字员工由分类器判定）', () => {
+  test('带技能环境提示 → user message 首块为【会话环境】', async () => {
+    const calls = mockFetch([chunkEvent('{"category": "chitchat", "complexity": "simple"}'), DONE]);
+    await classifyDirectComplexity({
+      ...OPTIONS,
+      historyUserMessages: ['之前的问题'],
+      skillContextHint: '本会话挂载了 技能：docx、ppt；数字员工：张三',
+    });
+    const body = JSON.parse(String(calls[0].init.body)) as { messages: Array<{ role: string; content: string }> };
+    const user = body.messages.find((m) => m.role === 'user')!;
+    // 环境块在最前，历史与当前请求保持原有顺序。
+    expect(user.content.indexOf('【会话环境】本会话挂载了')).toBeGreaterThanOrEqual(0);
+    expect(user.content.indexOf('【会话环境】')).toBeLessThan(user.content.indexOf('仅供理解上下文'));
+    expect(user.content.indexOf('仅供理解上下文')).toBeLessThan(user.content.indexOf('当前请求：'));
+    expect(user.content).toContain('当前请求：当前请求文本');
+  });
+
+  test('无 hint → user message 无环境块（普通会话提示词不变）', async () => {
+    const calls = mockFetch([chunkEvent('{"category": "chitchat", "complexity": "simple"}'), DONE]);
+    await classifyDirectComplexity({ ...OPTIONS, historyUserMessages: [] });
+    const body = JSON.parse(String(calls[0].init.body)) as { messages: Array<{ content: string }> };
+    const user = body.messages.find((m) => m.role === 'user')!;
+    expect(user.content).not.toContain('【会话环境】');
+    expect(user.content).toBe(OPTIONS.prompt);
+  });
+
+  test('空白 hint 视为无（不产生空环境块）', async () => {
+    const calls = mockFetch([chunkEvent('{"category": "chitchat", "complexity": "simple"}'), DONE]);
+    await classifyDirectComplexity({ ...OPTIONS, skillContextHint: '   ' });
+    const body = JSON.parse(String(calls[0].init.body)) as { messages: Array<{ content: string }> };
+    const user = body.messages.find((m) => m.role === 'user')!;
+    expect(user.content).not.toContain('【会话环境】');
+  });
+});
+
+describe('buildSkillContextHint 拼装', () => {
+  test('消息技能 + agent 固有技能去重合并', () => {
+    const hint = buildSkillContextHint({
+      skillIds: ['docx', 'ppt'],
+      agentSkillIds: ['ppt', 'web-search'],
+      kitIds: ['marketing-kit'],
+      agentName: '张三',
+    });
+    expect(hint).toBe('本会话挂载了 技能：docx、ppt、web-search、marketing-kit；数字员工：张三');
+  });
+
+  test('只挂技能无数字员工 → 无数字员工段', () => {
+    const hint = buildSkillContextHint({ skillIds: ['docx'], agentName: undefined });
+    expect(hint).toBe('本会话挂载了 技能：docx');
+  });
+
+  test('agent 名字单独出现（无技能）也成段', () => {
+    const hint = buildSkillContextHint({ agentName: '客服小助手' });
+    expect(hint).toBe('本会话挂载了 数字员工：客服小助手');
+  });
+
+  test('全空 → 空串（不进 prompt）', () => {
+    expect(buildSkillContextHint({})).toBe('');
+    expect(buildSkillContextHint({ skillIds: [], kitIds: [], agentSkillIds: [], agentName: '' })).toBe('');
   });
 });

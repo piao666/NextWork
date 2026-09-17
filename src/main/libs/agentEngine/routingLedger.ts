@@ -59,8 +59,10 @@ export type RoutingLedgerEntry = {
    * ran); stats exclude rule rows from latency quantiles.
    * 'short-anaphora-tier' = anaphora turn inheriting the latest row's
    * effective TIER (no non-null classification existed — 2026-09-16);
-   * 'skill-forced' = skill/plugin/digital-employee forcing (2026-09-16
-   * algorithm-team alignment rule ①), set by the engine adapter. */
+   * 'skill-forced' = retired 2026-09-17 (leader decision: skills/digital
+   * employees are judged by the classifier via the session-environment
+   * hint, no longer hard-forced to strong) — kept in the union so
+   * historical rows keep deserializing. */
   ruleId?: 'greeting' | 'short-anaphora' | 'short-anaphora-tier' | 'skill-forced';
   /** Engine-channel rows from the 2026-09-13 null-retry era: the retry turn
    * granted after a first classify null. Kept for historical data only —
