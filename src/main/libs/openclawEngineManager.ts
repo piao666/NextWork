@@ -29,7 +29,7 @@ import { migrateLegacyCronStorageWithDoctor } from './openclawCronLegacyMigratio
 import { cleanupStaleGatewayLocks, GatewayLockCleanupAction } from './openclawGatewayLock';
 import { migrateOpenClaw6xAgentDatabasesTo81Home } from './openclawHomeAgentDbMigration';
 import { spawnOpenClawGatewayProcess, stopOpenClawGatewayProcess } from './openclawGatewayProcess';
-import { cleanupStaleThirdPartyPluginsFromBundledDir, ensureThirdPartyPluginPeerLinks, healThirdPartyPluginSdkSubpaths, listLocalOpenClawExtensionIds,syncLocalOpenClawExtensionsIntoRuntime } from './openclawLocalExtensions';
+import { cleanupStaleThirdPartyPluginsFromBundledDir, listLocalOpenClawExtensionIds,syncLocalOpenClawExtensionsIntoRuntime } from './openclawLocalExtensions';
 import { migrateAllFtsOnlyMemoryIndexes } from './openclawMemoryIndexMigration';
 import { migrateLegacySessionStorageWithDoctor } from './openclawSessionLegacyMigration';
 import { ensureOpenClawWorkerShims } from './openclawWorkerShims';
@@ -762,13 +762,6 @@ export class OpenClawEngineManager extends EventEmitter {
     if (localExtensionSync.copied.length > 0) {
       console.log(`[OpenClaw] synced local extensions: ${localExtensionSync.copied.join(', ')}`);
     }
-
-    // Runtime-tree rebuilds drop the market-installed plugins' openclaw peer
-    // junctions (engine only creates them during install); heal on every start.
-    ensureThirdPartyPluginPeerLinks(runtime.root);
-    // Market plugin dists may import SDK subpaths this runtime never shipped
-    // (e.g. the legacy channel-runtime barrel) — rewrite to live subpaths.
-    healThirdPartyPluginSdkSubpaths(runtime.root);
 
     // Clean up third-party plugins that may linger in dist/extensions/ after an
     // overlay upgrade from a version that placed them there.

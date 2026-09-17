@@ -109,50 +109,6 @@ const AGENT_TASK_SLOT_SHORTCUT_ACTIONS = [
   ShortcutAction.OpenAgentTask9,
 ] as const;
 
-const NEW_USER_WELCOME_AFTER_LOGIN_STORAGE_KEY = 'lobsterai:newUserWelcomeAfterLogin';
-const NEW_USER_WELCOME_AFTER_LOGIN_RESTART_GRACE_MS = 1800;
-const NEW_USER_WELCOME_AFTER_LOGIN_ENGINE_SETTLE_MS = 700;
-const NEW_USER_WELCOME_UNAUTHENTICATED_RETURN_DELAY_MS = 600;
-const NEW_USER_WELCOME_AUTH_CALLBACK_SUPPRESSION_MS = 5000;
-
-const setNewUserWelcomeAfterLoginPending = (): void => {
-  try {
-    window.localStorage.setItem(NEW_USER_WELCOME_AFTER_LOGIN_STORAGE_KEY, String(Date.now()));
-  } catch {
-    // Best-effort only; the login flow can still succeed without this handoff marker.
-  }
-};
-
-const getNewUserWelcomeAfterLoginPendingAgeMs = (): number | null => {
-  try {
-    const rawValue = window.localStorage.getItem(NEW_USER_WELCOME_AFTER_LOGIN_STORAGE_KEY);
-    if (!rawValue) return null;
-    const startedAt = Number(rawValue);
-    if (!Number.isFinite(startedAt) || startedAt <= 0) {
-      return Number.POSITIVE_INFINITY;
-    }
-    return Math.max(Date.now() - startedAt, 0);
-  } catch {
-    return null;
-  }
-};
-
-const hasNewUserWelcomeAfterLoginPending = (): boolean => (
-  getNewUserWelcomeAfterLoginPendingAgeMs() !== null
-);
-
-const consumeNewUserWelcomeAfterLoginPending = (): boolean => {
-  try {
-    if (!hasNewUserWelcomeAfterLoginPending()) {
-      return false;
-    }
-    window.localStorage.removeItem(NEW_USER_WELCOME_AFTER_LOGIN_STORAGE_KEY);
-    return true;
-  } catch {
-    return false;
-  }
-};
-
 const SETTINGS_TAB_SHORTCUT_ACTIONS: Array<{
   action: ShortcutAction;
   initialTab: NonNullable<SettingsOpenOptions['initialTab']>;
@@ -261,7 +217,6 @@ const [mainView, setMainView] = useState<'cowork' | 'skills' | 'scheduledTasks' 
   const [newUserOnboardingStep, setNewUserOnboardingStep] =
     useState<NewUserOnboardingStepType>(NewUserOnboardingStep.NewTask);
   const [isNewUserOnboardingDismissed, setIsNewUserOnboardingDismissed] = useState(false);
-  const [newUserWelcomeAfterLoginSignal, setNewUserWelcomeAfterLoginSignal] = useState(0);
   const [enterpriseConfig, setEnterpriseConfig] = useState<{
     ui?: Record<string, 'hide' | 'disable' | 'readonly'>;
     disableUpdate?: boolean;
@@ -279,9 +234,6 @@ const initPassRunningRef = useRef(false);
   const coreStartupServicesInitializedRef = useRef(false);
   const enterpriseGateRequestIdRef = useRef(0);
   const privacyGateRequestIdRef = useRef(0);
-  const pendingNewUserWelcomeAfterLoginSawStartupRef = useRef(false);
-  const pendingNewUserWelcomeAfterLoginWaitingLoggedRef = useRef(false);
-  const pendingNewUserWelcomeAuthCallbackAtRef = useRef(0);
   const previousUpdateStatusRef = useRef<AppUpdateRuntimeState['status']>(AppUpdateStatus.Idle);
   const isUserInitiatedUpdateFlowActiveRef = useRef(false);
   const dispatch = useDispatch();
@@ -1355,178 +1307,6 @@ useEffect(() => {
       });
   }, [showToast]);
 
-  useEffect(() => {
-    const unsubscribe = window.electron.auth.onCallback(() => {
-      pendingNewUserWelcomeAuthCallbackAtRef.current = Date.now();
-      if (hasNewUserWelcomeAfterLoginPending()) {
-        console.log('[Onboarding] auth callback observed during new user login handoff');
-        reportOnboardingAction('auth_callback_observed', {
-          source: 'new_user_onboarding',
-        });
-      }
-    });
-
-    return () => {
-      unsubscribe();
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!authUser || !hasNewUserWelcomeAfterLoginPending()) {
-      pendingNewUserWelcomeAfterLoginSawStartupRef.current = false;
-      pendingNewUserWelcomeAfterLoginWaitingLoggedRef.current = false;
-      return;
-    }
-
-    const snapshotPhase = coworkService.getOpenClawEngineStatusSnapshot()?.phase ?? null;
-    const isOpenClawStarting =
-      isEngineStartupOverlayVisible || snapshotPhase === OpenClawEnginePhase.Starting;
-
-    if (isOpenClawStarting) {
-      pendingNewUserWelcomeAfterLoginSawStartupRef.current = true;
-      if (!pendingNewUserWelcomeAfterLoginWaitingLoggedRef.current) {
-        console.log(
-          '[Onboarding] login callback detected; waiting for OpenClaw startup before opening '
-          + `new user welcome task phase=${snapshotPhase ?? 'unknown'}`,
-        );
-        reportOnboardingAction('login_success_wait_gateway', {
-          source: 'new_user_onboarding',
-          phase: snapshotPhase ?? 'unknown',
-        });
-        pendingNewUserWelcomeAfterLoginWaitingLoggedRef.current = true;
-      }
-      return;
-    }
-
-    const delayMs = pendingNewUserWelcomeAfterLoginSawStartupRef.current
-      ? NEW_USER_WELCOME_AFTER_LOGIN_ENGINE_SETTLE_MS
-      : NEW_USER_WELCOME_AFTER_LOGIN_RESTART_GRACE_MS;
-
-    if (!pendingNewUserWelcomeAfterLoginWaitingLoggedRef.current) {
-      console.log(
-        '[Onboarding] login callback detected; delaying new user welcome task open for '
-        + `gateway restart grace delay=${delayMs}ms phase=${snapshotPhase ?? 'unknown'}`,
-      );
-      pendingNewUserWelcomeAfterLoginWaitingLoggedRef.current = true;
-    }
-
-    const timer = window.setTimeout(() => {
-      const latestPhase = coworkService.getOpenClawEngineStatusSnapshot()?.phase ?? null;
-      if (latestPhase === OpenClawEnginePhase.Starting) {
-        pendingNewUserWelcomeAfterLoginSawStartupRef.current = true;
-        setNewUserWelcomeAfterLoginSignal((value) => value + 1);
-        return;
-      }
-
-      if (!consumeNewUserWelcomeAfterLoginPending()) {
-        pendingNewUserWelcomeAfterLoginSawStartupRef.current = false;
-        pendingNewUserWelcomeAfterLoginWaitingLoggedRef.current = false;
-        return;
-      }
-
-      console.log(
-        '[Onboarding] OpenClaw startup settled; opening pending new user welcome task '
-        + `phase=${latestPhase ?? 'unknown'} sawStartup=${pendingNewUserWelcomeAfterLoginSawStartupRef.current}`,
-      );
-      reportOnboardingAction('login_success_gateway_settled', {
-        source: 'new_user_onboarding',
-        phase: latestPhase ?? 'unknown',
-        sawStartup: pendingNewUserWelcomeAfterLoginSawStartupRef.current,
-      });
-      pendingNewUserWelcomeAfterLoginSawStartupRef.current = false;
-      pendingNewUserWelcomeAfterLoginWaitingLoggedRef.current = false;
-      setIsNewUserOnboardingDismissed(true);
-      openNewUserWelcomeTask('start_experience_login_callback');
-    }, delayMs);
-
-    return () => {
-      window.clearTimeout(timer);
-    };
-  }, [
-    authUser,
-    isEngineStartupOverlayVisible,
-    newUserWelcomeAfterLoginSignal,
-    openNewUserWelcomeTask,
-  ]);
-
-  useEffect(() => {
-    if (authUser) return undefined;
-
-    let returnTimer: number | null = null;
-
-    const clearReturnTimer = () => {
-      if (returnTimer === null) return;
-      window.clearTimeout(returnTimer);
-      returnTimer = null;
-    };
-
-    const scheduleUnauthenticatedReturnOpen = (source: string) => {
-      const pendingAgeMs = getNewUserWelcomeAfterLoginPendingAgeMs();
-      if (pendingAgeMs === null) return;
-
-      clearReturnTimer();
-      const delayMs = NEW_USER_WELCOME_UNAUTHENTICATED_RETURN_DELAY_MS;
-      console.log(
-        '[Onboarding] app returned during new user login handoff; verifying auth state '
-        + `source=${source} delay=${delayMs}ms pendingAge=${Math.round(pendingAgeMs)}ms`,
-      );
-
-      returnTimer = window.setTimeout(() => {
-        returnTimer = null;
-        if (!hasNewUserWelcomeAfterLoginPending()) return;
-        if (store.getState().auth.isLoggedIn) return;
-
-        const lastCallbackAgeMs = Date.now() - pendingNewUserWelcomeAuthCallbackAtRef.current;
-        if (lastCallbackAgeMs >= 0 && lastCallbackAgeMs < NEW_USER_WELCOME_AUTH_CALLBACK_SUPPRESSION_MS) {
-          console.log(
-            '[Onboarding] auth callback recently observed; waiting for login exchange before '
-            + `opening fallback welcome task callbackAge=${lastCallbackAgeMs}ms`,
-          );
-          return;
-        }
-
-        if (!consumeNewUserWelcomeAfterLoginPending()) return;
-
-        console.log(
-          '[Onboarding] login handoff returned without authenticated callback; opening '
-          + `new user welcome task source=${source}`,
-        );
-        reportOnboardingAction('login_return_without_auth', {
-          source,
-          pendingAge: Math.round(getNewUserWelcomeAfterLoginPendingAgeMs() ?? 0),
-        });
-        pendingNewUserWelcomeAfterLoginSawStartupRef.current = false;
-        pendingNewUserWelcomeAfterLoginWaitingLoggedRef.current = false;
-        setIsNewUserOnboardingDismissed(true);
-        openNewUserWelcomeTask(source);
-      }, delayMs);
-    };
-
-    const unsubscribeWindowState = window.electron.window.onStateChanged((state) => {
-      if (!state.isFocused) return;
-      scheduleUnauthenticatedReturnOpen('start_experience_window_focus_without_login');
-    });
-
-    const handleWindowFocus = () => {
-      scheduleUnauthenticatedReturnOpen('start_experience_dom_focus_without_login');
-    };
-
-    const handleVisibilityChange = () => {
-      if (document.visibilityState !== 'visible') return;
-      scheduleUnauthenticatedReturnOpen('start_experience_visibility_without_login');
-    };
-
-    window.addEventListener('focus', handleWindowFocus);
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-
-    return () => {
-      clearReturnTimer();
-      unsubscribeWindowState();
-      window.removeEventListener('focus', handleWindowFocus);
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-    };
-  }, [authUser, openNewUserWelcomeTask]);
-
   const handleNewUserOnboardingSkip = useCallback(() => {
     reportOnboardingAction('guide_skip_click', {
       source: 'new_user_onboarding',
@@ -1552,48 +1332,20 @@ useEffect(() => {
     finishNewUserOnboarding('next');
   }, [finishNewUserOnboarding, newUserOnboardingStep]);
 
+  // The overlay only renders while isLoggedIn is true, so the legacy browser
+  // login handoff here was redundant: it re-opened the portal login page in
+  // the system browser even though the user is already logged in. Start
+  // experience now finishes the guide and opens the welcome task directly —
+  // no external browser.
   const handleNewUserOnboardingStartExperience = useCallback(() => {
-    console.log('[Onboarding] start experience clicked; starting login handoff');
+    console.log('[Onboarding] start experience clicked; opening welcome task directly');
     reportOnboardingAction('guide_start_experience_click', {
       source: 'new_user_onboarding',
       step: newUserOnboardingStep,
     });
-    setNewUserWelcomeAfterLoginPending();
-    setNewUserWelcomeAfterLoginSignal((value) => value + 1);
     finishNewUserOnboarding('start_experience');
-    void authService.login()
-      .then((result) => {
-        if (!result.success) {
-          console.warn(
-            `[Onboarding] login handoff from new user onboarding failed: ${result.error ?? 'unknown error'}`,
-          );
-          reportOnboardingAction('login_redirect_result', {
-            source: 'new_user_onboarding',
-            result: 'failed',
-            errorCode: result.error ? 'login_redirect_failed' : 'unknown',
-          });
-          consumeNewUserWelcomeAfterLoginPending();
-          showToast(i18nService.t('welcomeLoginFailed'));
-          return;
-        }
-        console.log('[Onboarding] login handoff from new user onboarding succeeded');
-        reportOnboardingAction('login_redirect_result', {
-          source: 'new_user_onboarding',
-          result: 'success',
-        });
-        setNewUserWelcomeAfterLoginSignal((value) => value + 1);
-      })
-      .catch((error) => {
-        console.warn('[Onboarding] failed to start login from new user onboarding:', error);
-        reportOnboardingAction('login_redirect_result', {
-          source: 'new_user_onboarding',
-          result: 'failed',
-          errorCode: getOnboardingErrorCode(error),
-        });
-        consumeNewUserWelcomeAfterLoginPending();
-        showToast(i18nService.t('welcomeLoginFailed'));
-      });
-  }, [finishNewUserOnboarding, newUserOnboardingStep, showToast]);
+    openNewUserWelcomeTask('start_experience');
+  }, [finishNewUserOnboarding, newUserOnboardingStep, openNewUserWelcomeTask]);
 
   const handlePermissionResponse = useCallback(async (result: CoworkPermissionResult) => {
     if (!pendingPermission) return;
