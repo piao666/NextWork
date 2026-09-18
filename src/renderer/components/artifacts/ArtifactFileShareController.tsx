@@ -160,6 +160,10 @@ interface ArtifactFileShareOpenContext {
   entryPoint: ArtifactPublishEntryPointValue;
   surface?: string;
   pageViewId?: string;
+  /** Session working directory; LocalService artifacts without a stored
+   *  project directory fall back to it when sharing (mirrors the card's
+   *  displayed-directory fallback). */
+  localServiceDirectory?: string;
 }
 
 interface ArtifactFileShareProviderProps {
@@ -813,8 +817,15 @@ const failure = getFailureFromError(error);
         },
       });
 
-      const request = isArtifactFileShareable(artifact)
-        ? buildArtifactFileShareRequest(artifact, sessionId, t('htmlShare'))
+      const request = isArtifactFileShareable(artifact, {
+        localServiceDirectory: context.localServiceDirectory,
+      })
+        ? buildArtifactFileShareRequest(
+          artifact,
+          sessionId,
+          t('htmlShare'),
+          { localServiceDirectory: context.localServiceDirectory },
+        )
         : null;
       if (!request) {
         reportPublishingOperationResult(analyticsAttempt, {
