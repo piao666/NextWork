@@ -98,10 +98,13 @@ const readOptionalString = (value: unknown): string | undefined => (
   typeof value === 'string' && value.trim() ? value.trim() : undefined
 );
 
-const readBackendErrorCode = (value: unknown): string => {
-  if (!isRecord(value)) return 'INTERNAL_ERROR';
+const readBackendError = (value: unknown): { code: string; retryable?: boolean } => {
+  if (!isRecord(value)) return { code: 'INTERNAL_ERROR' };
   const code = readOptionalString(value.code)?.toUpperCase();
-  return code && ERROR_CODES.has(code) ? code : 'INTERNAL_ERROR';
+  return {
+    code: code && ERROR_CODES.has(code) ? code : 'INTERNAL_ERROR',
+    ...(typeof value.retryable === 'boolean' ? { retryable: value.retryable } : {}),
+  };
 };
 
 const normalizeResult = (value: BackendSearchResult): Record<string, unknown> | null => {
@@ -161,8 +164,12 @@ const callSearchBridge = async (
     signal?.throwIfAborted();
 
     if (!response.ok || body.success !== true) {
-      const code = readBackendErrorCode(body.error);
-      throw new Error(`NextWork web search failed (${code}). Use the browser tool for this search.`);
+      const error = readBackendError(body.error);
+      const retryability = error.retryable === undefined ? '' : `; retryable=${error.retryable}`;
+      const nextAction = error.retryable
+        ? 'Retry once with a concise query, then use the browser tool if it still fails.'
+        : 'Do not retry this provider; use the browser tool for this search.';
+      throw new Error(`NextWork web search failed (${error.code}${retryability}). ${nextAction}`);
     }
 
     const results = Array.isArray(body.results)
@@ -231,6 +238,12 @@ export default definePluginEntry({
   register(api) {
     const config = parsePluginConfig(api.pluginConfig);
     api.registerWebSearchProvider(createNextWorkWebSearchProvider(config));
-    api.logger.info('[nextwork-web-search] registered managed web search provider.');
+    if (!config.secret) {
+      api.logger.warn('[nextwork-web-search] provider registered without an active tool: bridge secret is missing.');
+    } else if (!isTrustedLoopbackCallback(config.callbackUrl)) {
+      api.logger.warn('[nextwork-web-search] provider registered without an active tool: callback URL is not a trusted loopback URL.');
+    } else {
+      api.logger.info('[nextwork-web-search] registered managed web search provider.');
+    }
   },
 });

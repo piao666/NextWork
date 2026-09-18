@@ -67,6 +67,14 @@ describe('resolveTurnCapabilities', () => {
     expect(resolveTurnCapabilities({ prompt: '解释一下什么是空气质量指数' })).toEqual([]);
   });
 
+  test('routes current-year market research even when the requested output is a PDF', () => {
+    expect(resolveTurnCapabilities({
+      prompt: '统计今年销量比较好的月饼品牌，以pdf的形式给我（至少20页）',
+    })).toEqual([
+      TurnCapability.WebSearch,
+    ]);
+  });
+
   test('activates scheduled tasks and memory only for explicit intent', () => {
     expect(resolveTurnCapabilities({ prompt: '每周一提醒我交周报' })).toEqual([
       TurnCapability.ScheduledTask,

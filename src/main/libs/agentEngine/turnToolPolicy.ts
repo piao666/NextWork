@@ -105,11 +105,22 @@ export function resolveTurnToolsAllow(input: TurnToolPolicyInput): string[] | un
 
   // Structured user input must remain reachable even when a turn-specific
   // allowlist narrows the rest of the runtime tool surface.
-  const tools = new Set<string>([OpenClawToolName.AskUser]);
   const capabilities = resolveTurnCapabilities({
     prompt: input.prompt,
     skillIds,
   });
+  const weatherSkillSelected = skillIds.some(skillId => KNOWN_WEATHER_SKILL_IDS.has(skillId));
+  const baselineWebSearchAllowed = !weatherSkillSelected
+    && !input.workflowKind
+    && !input.mediaInstructionActive;
+  // Managed web search is a low-risk read-only primitive. Keep it visible so
+  // the model can recognize research intent semantically even when a different
+  // output Skill (for example PDF) owns the turn. Regex capabilities still add
+  // routing guidance and fallbacks, but no longer decide whether search exists.
+  const tools = new Set<string>([
+    OpenClawToolName.AskUser,
+    ...(baselineWebSearchAllowed ? [OpenClawToolName.WebSearch] : []),
+  ]);
 
   const add = (...names: readonly string[]): void => {
     names.forEach(name => tools.add(name));

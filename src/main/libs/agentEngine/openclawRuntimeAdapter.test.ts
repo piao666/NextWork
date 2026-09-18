@@ -4118,7 +4118,7 @@ test('continueSession keeps an ordinary question free of turn capability policy'
   const chatSend = requests.find(request => request.method === 'chat.send');
   expect(chatSend?.params.message).not.toContain('[Turn capability policy]');
   expect(chatSend?.params.message).not.toContain('## Office 文件');
-  expect(chatSend?.params.toolsAllow).toEqual(['ask_user']);
+  expect(chatSend?.params.toolsAllow).toEqual(['ask_user', 'web_search']);
 });
 
 test('continueSession exposes execution tools for an explicit local directory inspection', async () => {
@@ -4134,6 +4134,7 @@ test('continueSession exposes execution tools for an explicit local directory in
   expect(chatSend?.params.message).toContain('必须实际调用可用 Tool');
   expect(chatSend?.params.toolsAllow).toEqual([
     'ask_user',
+    'web_search',
     'read',
     'exec',
     'process',
@@ -4164,7 +4165,28 @@ test('continueSession injects Office policy only for the current Office request'
     'exec',
     'lobsterai_preserve_selected_skills_prompt',
   ]));
-  expect(chatSend?.params.toolsAllow).not.toContain('web_search');
+  expect(chatSend?.params.toolsAllow).toContain('web_search');
+});
+
+test('continueSession keeps web search available when PDF owns a current-market research turn', async () => {
+  const { adapter, requests } = createRunTurnAdapter();
+
+  await adapter.continueSession(
+    'session-1',
+    '统计今年销量比较好的月饼品牌，以pdf的形式给我（至少20页）',
+    { skillIds: ['pdf'] },
+  );
+
+  const chatSend = requests.find(request => request.method === 'chat.send');
+  expect(chatSend?.params.message).toContain('## 网络搜索');
+  expect(chatSend?.params.skillFilter).toEqual(['pdf']);
+  expect(chatSend?.params.toolsAllow).toEqual(expect.arrayContaining([
+    'web_search',
+    'read',
+    'write',
+    'exec',
+    'lobsterai_preserve_selected_skills_prompt',
+  ]));
 });
 
 test('continueSession forwards an explicit skill filter to OpenClaw chat.send', async () => {

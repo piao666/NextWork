@@ -5,19 +5,20 @@ import { MediaSelectionMode } from '../../mediaGenerationPolicy';
 import { OpenClawToolName, resolveTurnToolsAllow } from './turnToolPolicy';
 
 describe('resolveTurnToolsAllow', () => {
-  test('keeps structured user input available on an ordinary answer-only turn', () => {
+  test('keeps structured user input and read-only web search available on an ordinary turn', () => {
     expect(resolveTurnToolsAllow({ prompt: '用三句话解释什么是光合作用。', skillIds: [] })).toEqual([
       OpenClawToolName.AskUser,
+      OpenClawToolName.WebSearch,
     ]);
   });
 
-  test('keeps only file and command tools for a docx turn', () => {
+  test('keeps file, command, and baseline web search tools for a docx turn', () => {
     const tools = resolveTurnToolsAllow({ prompt: '创建一个 Word 文档', skillIds: ['docx'] });
     expect(tools).toContain(OpenClawToolName.Read);
     expect(tools).toContain(OpenClawToolName.Write);
     expect(tools).toContain(OpenClawToolName.Exec);
     expect(tools).toContain(OpenClawToolName.PreserveSelectedSkillsPrompt);
-    expect(tools).not.toContain(OpenClawToolName.WebSearch);
+    expect(tools).toContain(OpenClawToolName.WebSearch);
     expect(tools).not.toContain(OpenClawToolName.NextClawImageGenerate);
   });
 
@@ -30,12 +31,25 @@ describe('resolveTurnToolsAllow', () => {
     ]);
   });
 
+  test('keeps web search visible when an output skill owns a research turn', () => {
+    const tools = resolveTurnToolsAllow({
+      prompt: '统计今年销量比较好的月饼品牌，以 pdf 的形式给我（至少 20 页）',
+      skillIds: ['pdf'],
+    });
+
+    expect(tools).toContain(OpenClawToolName.WebSearch);
+    expect(tools).toContain(OpenClawToolName.Read);
+    expect(tools).toContain(OpenClawToolName.Write);
+    expect(tools).toContain(OpenClawToolName.Exec);
+  });
+
   test('keeps local inspection tools for an installed skill directory request', () => {
     expect(resolveTurnToolsAllow({
       prompt: '给我 5 个已安装技能的目录路径，以表格形式输出',
       skillIds: [],
     })).toEqual([
       OpenClawToolName.AskUser,
+      OpenClawToolName.WebSearch,
       OpenClawToolName.Read,
       OpenClawToolName.Exec,
       OpenClawToolName.Process,
