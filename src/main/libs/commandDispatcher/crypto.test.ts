@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 
-import { describe, expect, test } from 'vitest';
+import { afterEach, describe, expect, test } from 'vitest';
 
 import type { CommandPayload, RemediationScriptParams } from '../../../shared/commandDispatcher/constants';
 import {
@@ -8,7 +8,6 @@ import {
   computeScriptBodySignature,
   constantTimeEqual,
   getCommandSecret,
-  stableStringify,
   verifyLinkSignature,
   verifyScriptBodySignature,
 } from './crypto';
@@ -17,6 +16,7 @@ const buildPayload = (overrides: Partial<CommandPayload> = {}): CommandPayload =
   commandId: 'cmd-1',
   action: 'FORCE_EXIT',
   params: { delaySec: 30 },
+  paramsJson: '{"delaySec":30}',
   signature: '',
   expiresAt: 1_900_000_000_000,
   issuedBy: 'admin',
@@ -34,29 +34,17 @@ const buildScriptParams = (overrides: Partial<RemediationScriptParams> = {}): Re
 });
 
 describe('getCommandSecret', () => {
+  afterEach(() => {
+    delete process.env.NEXTCLAW_TEST_SIGN_SECRET;
+  });
+
   test('joins the agreed test secret parts', () => {
     expect(getCommandSecret()).toBe('nextclaw-test-secret-20260917');
   });
-});
 
-describe('stableStringify', () => {
-  test('sorts object keys alphabetically regardless of insertion order', () => {
-    expect(stableStringify({ b: 1, a: 2 })).toBe('{"a":2,"b":1}');
-    expect(stableStringify({ a: 2, b: 1 })).toBe('{"a":2,"b":1}');
-  });
-
-  test('handles nested objects and arrays recursively', () => {
-    expect(stableStringify({ z: { y: 1, x: 2 }, a: [3, { c: 1, b: 2 }] })).toBe(
-      '{"a":[3,{"b":2,"c":1}],"z":{"x":2,"y":1}}',
-    );
-  });
-
-  test('serializes primitives and null/undefined', () => {
-    expect(stableStringify(42)).toBe('42');
-    expect(stableStringify(true)).toBe('true');
-    expect(stableStringify('x')).toBe('"x"');
-    expect(stableStringify(null)).toBe('');
-    expect(stableStringify(undefined)).toBe('');
+  test('prefers the NEXTCLAW_TEST_SIGN_SECRET injection (v3.3 FAQ Q11)', () => {
+    process.env.NEXTCLAW_TEST_SIGN_SECRET = 'unit-test-secret-12345';
+    expect(getCommandSecret()).toBe('unit-test-secret-12345');
   });
 });
 
@@ -72,9 +60,9 @@ describe('constantTimeEqual', () => {
 });
 
 describe('link signature input', () => {
-  test('signs action:commandId:paramsJson:expiresAt:issuedBy:mustAck', () => {
+  test('signs action:commandId:paramsJson:expiresAt:issuedBy:mustAck (v3.3: server-issued paramsJson verbatim)', () => {
     const payload = buildPayload();
-    const input = `FORCE_EXIT:cmd-1:${stableStringify(payload.params)}:${payload.expiresAt}:admin:true`;
+    const input = `FORCE_EXIT:cmd-1:${payload.paramsJson}:${payload.expiresAt}:admin:true`;
     const expected = crypto.createHmac('sha256', getCommandSecret()).update(input).digest('hex');
     expect(computeLinkSignature(payload)).toBe(expected);
   });
@@ -103,22 +91,46 @@ describe('verifyLinkSignature', () => {
     const tamperedIssuedBy = buildPayload({ ...payload, issuedBy: 'attacker' });
     expect(verifyLinkSignature(tamperedIssuedBy)).toBe(false);
 
-    const tamperedParams = buildPayload({ ...payload, params: { delaySec: 60 } });
-    expect(verifyLinkSignature(tamperedParams)).toBe(false);
+    const tamperedParamsJson = buildPayload({ ...payload, paramsJson: '{"delaySec":60}' });
+    expect(verifyLinkSignature(tamperedParamsJson)).toBe(false);
+  });
+
+  test('a tampered params field with untouched paramsJson still verifies (execution uses paramsJson)', () => {
+    // v3.3: the signature covers paramsJson, not params. A tampered params
+    // field is neutralized because handlers execute the parsed paramsJson.
+    const payload = buildPayload();
+    payload.signature = computeLinkSignature(payload);
+    const tampered = buildPayload({ ...payload, params: { delaySec: 60 } });
+    expect(verifyLinkSignature(tampered)).toBe(true);
+  });
+
+  test('rejects a missing paramsJson or signature (v3.3 §8.1 rule 2)', () => {
+    const payload = buildPayload();
+    payload.signature = computeLinkSignature(payload);
+
+    const noParamsJson = buildPayload({ ...payload, paramsJson: '' });
+    expect(verifyLinkSignature(noParamsJson)).toBe(false);
+
+    const missingParamsJson = { ...payload } as Partial<CommandPayload>;
+    delete missingParamsJson.paramsJson;
+    expect(verifyLinkSignature(missingParamsJson as CommandPayload)).toBe(false);
+
+    const noSignature = buildPayload({ ...payload, signature: '' });
+    expect(verifyLinkSignature(noSignature)).toBe(false);
   });
 });
 
 describe('script body signature', () => {
-  test('signs code:platform:scriptBody:timeoutSec:fromVersion:toVersion', () => {
+  test('signs script:code:platform:timeoutSec:fromVersion:toVersion:scriptBody (v3.3 §8.2)', () => {
     const params = buildScriptParams({ fromVersion: '0.3.0', toVersion: '0.4.0' });
-    const input = `FIX-001:windows:Write-Output ok:30:0.3.0:0.4.0`;
+    const input = `script:FIX-001:windows:30:0.3.0:0.4.0:Write-Output ok`;
     const expected = crypto.createHmac('sha256', getCommandSecret()).update(input).digest('hex');
     expect(computeScriptBodySignature(params)).toBe(expected);
   });
 
   test('empty strings for missing version bounds', () => {
     const params = buildScriptParams();
-    const input = `FIX-001:windows:Write-Output ok:30::`;
+    const input = `script:FIX-001:windows:30:::Write-Output ok`;
     const expected = crypto.createHmac('sha256', getCommandSecret()).update(input).digest('hex');
     expect(computeScriptBodySignature(params)).toBe(expected);
   });

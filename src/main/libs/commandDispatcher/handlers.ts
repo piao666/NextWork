@@ -62,6 +62,14 @@ const DEFAULT_FORCE_EXIT_DELAY_SEC = 30;
 const RECEIPT_ERROR_LIMIT = 512;
 const COMMAND_ID_LIMIT = 128;
 
+/**
+ * v3.3: paramsJson is the authoritative, signed param source. Execution must
+ * always use the parsed paramsJson value — a tampered `params` field with an
+ * untouched paramsJson/signature would otherwise bypass the signature check.
+ */
+const authoritativeParamsOf = (payload: CommandPayload): unknown =>
+  JSON.parse(payload.paramsJson);
+
 const compareVersionSegments = (a: string, b: string): number => {
   const parse = (value: string): number[] => value.split('.').map((part) => Number.parseInt(part, 10) || 0);
   const left = parse(a);
@@ -99,6 +107,10 @@ const isValidCommandPayload = (payload: unknown): payload is CommandPayload => {
     candidate.commandId.length <= COMMAND_ID_LIMIT &&
     typeof candidate.action === 'string' &&
     typeof candidate.signature === 'string' &&
+    // v3.3 §8.1 rule 2: a missing paramsJson is tampering or protocol
+    // downgrade — drop the command entirely.
+    typeof candidate.paramsJson === 'string' &&
+    candidate.paramsJson.length > 0 &&
     typeof candidate.expiresAt === 'number' &&
     typeof candidate.issuedBy === 'string' &&
     typeof candidate.mustAck === 'boolean' &&
@@ -157,14 +169,24 @@ export const createCommandDispatcher = (deps: CommandDispatcherDeps) => {
     params: RemediationScriptParams,
   ): Promise<CommandHandleResult> => {
     if (!platformMatches(params.platform, deps.getPlatformParam())) {
-      // Contract: non-matching platform is silently ignored (reported as
-      // "not delivered" on the server side, never as a receipt).
-      console.log('[CommandDispatcher] remediation script skipped: platform mismatch');
+      // v3.3 §5.6: report UNDELIVERED (success: null, never false — false
+      // would classify as FAILED server-side) instead of silently dropping.
+      await reportReceipt(payload, {
+        success: null,
+        costMs: 0,
+        scriptCode: params.code,
+        errorMessage: `PLATFORM_MISMATCH: client=${deps.getPlatformParam()}, required=${params.platform}`,
+      });
       return { status: CommandHandleStatus.SkippedPlatform };
     }
 
     if (!versionInRange(deps.getClientVersion(), params.fromVersion, params.toVersion)) {
-      console.log('[CommandDispatcher] remediation script skipped: version out of range');
+      await reportReceipt(payload, {
+        success: null,
+        costMs: 0,
+        scriptCode: params.code,
+        errorMessage: `VERSION_MISMATCH: client=${deps.getClientVersion()}, range=${params.fromVersion ?? ''}~${params.toVersion ?? ''}`,
+      });
       return { status: CommandHandleStatus.SkippedVersion };
     }
 
@@ -197,7 +219,7 @@ export const createCommandDispatcher = (deps: CommandDispatcherDeps) => {
   };
 
   const handleForceExit = async (payload: CommandPayload): Promise<CommandHandleResult> => {
-    const params = payload.params as Record<string, unknown>;
+    const params = authoritativeParamsOf(payload) as Record<string, unknown>;
     const rawDelay = typeof params.delaySec === 'number' ? params.delaySec : DEFAULT_FORCE_EXIT_DELAY_SEC;
     const delaySec = Math.min(MAX_DELAY_SEC, Math.max(MIN_DELAY_SEC, Math.trunc(rawDelay)));
     const userMessage =
@@ -217,7 +239,7 @@ export const createCommandDispatcher = (deps: CommandDispatcherDeps) => {
   };
 
   const handleKickOffline = async (payload: CommandPayload): Promise<CommandHandleResult> => {
-    const params = payload.params as Record<string, unknown>;
+    const params = authoritativeParamsOf(payload) as Record<string, unknown>;
     const reason = (typeof params.reason === 'string' ? params.reason : '') as KickOfflineReason;
     const userMessage = typeof params.userMessage === 'string' ? params.userMessage : undefined;
 
@@ -255,13 +277,23 @@ export const createCommandDispatcher = (deps: CommandDispatcherDeps) => {
       return { status: CommandHandleStatus.BadSignature };
     }
 
+    // v3.3: verify against paramsJson, execute what paramsJson says — never
+    // the (unsigned) params field.
+    let authoritativeParams: unknown;
+    try {
+      authoritativeParams = authoritativeParamsOf(payload);
+    } catch {
+      console.warn('[CommandDispatcher] dropped command with unparseable paramsJson');
+      return { status: CommandHandleStatus.InvalidParams };
+    }
+
     switch (payload.action) {
       case CommandAction.RemediationScript: {
-        if (!isValidRemediationParams(payload.params)) {
+        if (!isValidRemediationParams(authoritativeParams)) {
           await reportReceipt(payload, { success: false, errorMessage: 'INVALID_PARAMS' });
           return { status: CommandHandleStatus.InvalidParams };
         }
-        return handleRemediationScript(payload, payload.params);
+        return handleRemediationScript(payload, authoritativeParams);
       }
       case CommandAction.ForceExit:
         return handleForceExit(payload);

@@ -38,6 +38,13 @@ export interface CommandPayload<T = unknown> {
   commandId: string;
   action: CommandAction;
   params: T;
+  /**
+   * Server-authoritative serialized params (CLIENT_GUIDE.md v3.3 §4.2): the
+   * link signature is computed over this exact string. Clients must never
+   * re-serialize params themselves; a missing value is tampering or protocol
+   * downgrade and must be dropped.
+   */
+  paramsJson: string;
   signature: string;
   expiresAt: number;
   issuedBy: string;
@@ -76,7 +83,10 @@ export interface CommandReceipt {
   platform?: string;
   tenantId?: string;
   userId?: string;
-  success: boolean;
+  /** v3.3 §5.6/§10 Q10: null (never false) marks UNDELIVERED — the server
+   * classifies PLATFORM_MISMATCH / VERSION_MISMATCH receipts as undelivered,
+   * not failed. */
+  success: boolean | null;
   exitCode?: number;
   costMs?: number;
   stdout?: string;

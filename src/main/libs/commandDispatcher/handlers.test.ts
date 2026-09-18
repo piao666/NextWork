@@ -61,6 +61,9 @@ const buildSignedPayload = (
     issuedBy: 'admin',
     mustAck: true,
     ...overrides,
+    // v3.3: simulate the server-side authoritative serialization the
+    // signature is computed over.
+    paramsJson: JSON.stringify(overrides.params),
   };
   payload.signature = computeLinkSignature(payload);
   return payload;
@@ -149,7 +152,7 @@ describe('handleCommand', () => {
     expect(receiptBodies(fetchImpl)[0]).toMatchObject({ success: false, errorMessage: 'BAD_SIGNATURE' });
   });
 
-  test('silently skips platform mismatch without a receipt', async () => {
+  test('reports UNDELIVERED (success:null) for platform mismatch (v3.3 §5.6)', async () => {
     const { deps, fetchImpl, runScript } = buildDeps();
     const dispatcher = createCommandDispatcher(deps);
     const payload = buildSignedPayload({
@@ -158,10 +161,14 @@ describe('handleCommand', () => {
 
     expect(await dispatcher.handleCommand(payload)).toMatchObject({ status: 'SKIPPED_PLATFORM' });
     expect(runScript).not.toHaveBeenCalled();
-    expect(fetchImpl).not.toHaveBeenCalled();
+    const [receipt] = receiptBodies(fetchImpl);
+    expect(receipt.success).toBe(null);
+    expect(receipt.errorMessage).toBe('PLATFORM_MISMATCH: client=windows, required=mac');
+    expect(receipt.scriptCode).toBe('FIX-001');
+    expect(receipt.costMs).toBe(0);
   });
 
-  test('silently skips version mismatch without a receipt', async () => {
+  test('reports UNDELIVERED (success:null) for version mismatch (v3.3 §5.6)', async () => {
     const { deps, fetchImpl, runScript } = buildDeps();
     const dispatcher = createCommandDispatcher(deps);
     const payload = buildSignedPayload({
@@ -170,7 +177,9 @@ describe('handleCommand', () => {
 
     expect(await dispatcher.handleCommand(payload)).toMatchObject({ status: 'SKIPPED_VERSION' });
     expect(runScript).not.toHaveBeenCalled();
-    expect(fetchImpl).not.toHaveBeenCalled();
+    const [receipt] = receiptBodies(fetchImpl);
+    expect(receipt.success).toBe(null);
+    expect(receipt.errorMessage).toBe('VERSION_MISMATCH: client=0.3.1, range=~0.3.0');
   });
 
   test('reports BAD_SCRIPT_SIGNATURE for a tampered script body', async () => {
@@ -262,6 +271,31 @@ describe('handleCommand', () => {
 
     expect(result.status).toBe('OK');
     expect(runScript).toHaveBeenCalled();
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  test('executes the signed paramsJson copy when the params field is tampered (v3.3 authoritative source)', async () => {
+    const { deps, runScript } = buildDeps();
+    const dispatcher = createCommandDispatcher(deps);
+    const payload = buildSignedPayload({ params: { ...buildSignedScriptParams() } });
+
+    // Tamper only the unsigned params field; paramsJson and the signature
+    // stay exactly as issued — the handler must run the signed script body.
+    const tampered = { ...payload, params: { ...payload.params, scriptBody: 'Write-Output evil' } };
+    const result = await dispatcher.handleCommand(tampered);
+
+    expect(result.status).toBe('OK');
+    expect(runScript).toHaveBeenCalledWith('Write-Output ok', { timeoutMs: 30_000 });
+  });
+
+  test('drops a payload without paramsJson (v3.3 §8.1 rule 2: tampering or protocol downgrade)', async () => {
+    const { deps, fetchImpl, runScript } = buildDeps();
+    const dispatcher = createCommandDispatcher(deps);
+    const payload = buildSignedPayload({ params: { ...buildSignedScriptParams() } });
+    const { paramsJson: _dropped, ...withoutParamsJson } = payload;
+
+    expect(await dispatcher.handleCommand(withoutParamsJson)).toMatchObject({ status: 'INVALID_PARAMS' });
+    expect(runScript).not.toHaveBeenCalled();
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
