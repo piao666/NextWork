@@ -207,7 +207,7 @@ async function handleRemediationScript(payload: CommandPayload) {
   }
 
   // 5. 脚本内容签名校验(防 DB 文本被改)
-  if (!verifyScriptBodySignature(payload.params)) {
+  if (!verifyScriptBodySignature(params)) {
     reportReceipt(payload, { success: false, errorMessage: 'BAD_SCRIPT_SIGNATURE' });
     return;
   }
@@ -218,8 +218,8 @@ async function handleRemediationScript(payload: CommandPayload) {
   let stdout = '';
   let stderr = '';
   try {
-    const result = await runInSandbox(payload.params.scriptBody, {
-      timeoutMs: payload.params.timeoutSec * 1000,
+    const result = await runInSandbox(params.scriptBody, {
+      timeoutMs: params.timeoutSec * 1000,
     });
     exitCode = result.exitCode;
     stdout = result.stdout;
@@ -248,7 +248,7 @@ async function handleForceExit(payload: CommandPayload) {
   // v3.4:params 不再下发,统一从 paramsJson 解析强类型对象
   const params = JSON.parse(payload.paramsJson) as ForceExitParams;
 
-  if (Date.now() > payload.expiresAt) {
+  if (Date.now() > payload.expiresAt + 60_000) {
     reportReceipt(payload, { success: false, errorMessage: 'EXPIRED' });
     return;
   }
@@ -322,7 +322,7 @@ async function handleKickOffline(payload: CommandPayload) {
   // v3.4:params 不再下发,统一从 paramsJson 解析强类型对象
   const params = JSON.parse(payload.paramsJson) as KickOfflineParams;
 
-  if (Date.now() > payload.expiresAt) {
+  if (Date.now() > payload.expiresAt + 60_000) {
     reportReceipt(payload, { success: false, errorMessage: 'EXPIRED' });
     return;
   }
