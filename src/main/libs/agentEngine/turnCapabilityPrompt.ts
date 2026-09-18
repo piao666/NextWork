@@ -103,11 +103,7 @@ export function resolveTurnCapabilities(input: TurnCapabilityPromptInput): TurnC
 }
 
 export function resolveTurnSkillIds(input: TurnCapabilityPromptInput): string[] | undefined {
-  const skillIds = input.skillIds;
-  if ((skillIds?.length ?? 0) > 0) return skillIds;
-  return resolveTurnCapabilities(input).includes(TurnCapability.Weather)
-    ? [WEATHER_SKILL_ID]
-    : skillIds;
+  return input.skillIds;
 }
 
 const OFFICE_PROMPT = [

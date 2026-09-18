@@ -350,6 +350,23 @@ const MANAGED_OWNER_ALLOW_FROM = [
 ];
 
 const MANAGED_WEB_SEARCH_TOOL = 'web_search';
+/**
+ * Tools that administer the runtime or expose credentials/devices are not
+ * part of a normal desktop work session. Keep this list at the config policy
+ * boundary so Tool Search cannot make these tools reachable by discovery.
+ * Session, subagent, messaging, voice, and transcript tools stay available
+ * because they are product capabilities rather than runtime administration.
+ */
+export const MANAGED_CONTROL_PLANE_DENY_TOOLS = [
+  'secrets',
+  'portal',
+  'gateway',
+  'openclaw',
+  'nodes',
+  'mobile_ui',
+  'dashboard',
+  'github_identity_status',
+] as const;
 const NEXTWORK_WEB_SEARCH_PLUGIN_ID = 'nextwork-web-search';
 const WEB_SEARCH_PROVIDER_PLUGIN_IDS = [
   OpenClawProviderId.Google,
@@ -371,6 +388,13 @@ const WEB_SEARCH_PROVIDER_PLUGIN_ID: Record<
 // the complete config invalid and prevents gateway hot reloads.
 const MANAGED_TOOL_LOOP_DETECTION = {
   enabled: true,
+} as const;
+const OpenClawToolSearchMode = {
+  Directory: 'directory',
+} as const;
+const MANAGED_TOOL_SEARCH = {
+  enabled: true,
+  mode: OpenClawToolSearchMode.Directory,
 } as const;
 const EMAIL_PLUGIN_ID = 'email';
 const NIM_CHANNEL_PLUGIN_ID = 'nimsuite-openclaw-nim-channel';
@@ -2295,8 +2319,16 @@ export class OpenClawConfigSync {
     };
 
     return {
-      deny: searchEnabled ? [] : [MANAGED_WEB_SEARCH_TOOL],
+      deny: [
+        ...MANAGED_CONTROL_PLANE_DENY_TOOLS,
+        ...(searchEnabled ? [] : [MANAGED_WEB_SEARCH_TOOL]),
+      ],
       loopDetection: MANAGED_TOOL_LOOP_DETECTION,
+      // Keep core file/shell tools directly visible while exposing every other
+      // effective tool through a bounded name + description directory. The
+      // model can search, inspect, and call deferred tools without a prompt
+      // regex deciding which capabilities exist.
+      toolSearch: MANAGED_TOOL_SEARCH,
       web: {
         search: {
           enabled: searchEnabled,

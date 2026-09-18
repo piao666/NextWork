@@ -3822,6 +3822,41 @@ test('approved implementation exits plan mode and does not request another plan'
   expect(chatSendRequests).toHaveLength(1);
   expect(chatSendRequests[0].params.message).toContain('# Plan Mode Execution Override');
   expect(chatSendRequests[0].params.message).not.toContain('[Plan Mode reminder]');
+  expect(chatSendRequests[0].params).not.toHaveProperty('toolsAllow');
+});
+
+test('unapproved plan mode keeps a read-only per-turn tool boundary', async () => {
+  const { adapter, requests } = createRunTurnAdapter();
+
+  const previousToolsAllowFlag = process.env.OPENCLAW_CHAT_SEND_TOOLS_ALLOW;
+  process.env.OPENCLAW_CHAT_SEND_TOOLS_ALLOW = '1';
+  try {
+    await adapter.continueSession('session-1', '先规划如何创建一个 Word 文档', {
+      systemPrompt: '# Plan Mode\nDo not edit files. Output a proposed plan.',
+      skillIds: ['docx'],
+    });
+  } finally {
+    if (previousToolsAllowFlag === undefined) delete process.env.OPENCLAW_CHAT_SEND_TOOLS_ALLOW;
+    else process.env.OPENCLAW_CHAT_SEND_TOOLS_ALLOW = previousToolsAllowFlag;
+  }
+
+  const chatSendRequests = requests.filter((request) => request.method === 'chat.send');
+  expect(chatSendRequests.length).toBeGreaterThan(0);
+  expect(chatSendRequests[0].params.toolsAllow).toEqual(expect.arrayContaining([
+    'ask_user',
+    'web_search',
+    'read',
+    'exec',
+    'process',
+  ]));
+  for (const request of chatSendRequests) {
+    expect(request.params.toolsAllow).toBeDefined();
+    expect(request.params.toolsAllow).not.toEqual(expect.arrayContaining([
+      'write',
+      'edit',
+      'apply_patch',
+    ]));
+  }
 });
 
 test('normal conversation does not receive plan mode instructions', async () => {
@@ -4108,7 +4143,7 @@ test('OpenClaw v2026.8.1 receives the session cwd as runtime context without an 
   expect(chatSend?.params.message).toContain('save final deliverables inside it');
 });
 
-test('continueSession keeps an ordinary question free of turn capability policy', async () => {
+test('continueSession leaves the complete runtime tool inventory discoverable on an ordinary turn', async () => {
   const { adapter, requests } = createRunTurnAdapter();
 
   await adapter.continueSession('session-1', '解释一下 React 的状态更新机制', {
@@ -4120,6 +4155,22 @@ test('continueSession keeps an ordinary question free of turn capability policy'
   expect(chatSend?.params.message).not.toContain('## Office 文件');
   // 0918: toolsAllow is engine-rejected by the vendored v2026.8.1 closed
   // schema, so it must not be forwarded by default (see the env-gated test).
+  expect(chatSend?.params).not.toHaveProperty('toolsAllow');
+});
+
+test.each([
+  '写一个 txt 文本给我',
+  '查资料',
+  '打开这个网址',
+  'web_search 能用吗',
+  '把这个文件转成 PDF',
+  '帮我完成一个你从未见过的新需求',
+])('continueSession never removes runtime tools based on wording: %s', async (prompt) => {
+  const { adapter, requests } = createRunTurnAdapter();
+
+  await adapter.continueSession('session-1', prompt, { skillIds: [] });
+
+  const chatSend = requests.find(request => request.method === 'chat.send');
   expect(chatSend?.params).not.toHaveProperty('toolsAllow');
 });
 
@@ -4172,7 +4223,7 @@ test('continueSession keeps web search available when PDF owns a current-market 
   expect(chatSend?.params).not.toHaveProperty('toolsAllow');
 });
 
-test('continueSession forwards toolsAllow only when the engine support flag is enabled', async () => {
+test('continueSession does not reintroduce a turn allowlist when forwarding is enabled', async () => {
   const { adapter, requests } = createRunTurnAdapter();
   process.env.OPENCLAW_CHAT_SEND_TOOLS_ALLOW = '1';
   try {
@@ -4186,13 +4237,7 @@ test('continueSession forwards toolsAllow only when the engine support flag is e
   }
 
   const chatSend = requests.find(request => request.method === 'chat.send');
-  expect(chatSend?.params.toolsAllow).toEqual(expect.arrayContaining([
-    'web_search',
-    'read',
-    'write',
-    'exec',
-    'lobsterai_preserve_selected_skills_prompt',
-  ]));
+  expect(chatSend?.params).not.toHaveProperty('toolsAllow');
 });
 
 test('continueSession forwards an explicit skill filter to OpenClaw chat.send', async () => {
@@ -4620,6 +4665,7 @@ test('incomplete plan mode output requests one hidden completion retry', async (
       expect.objectContaining({
         sessionKey,
         deliver: false,
+        toolsAllow: [],
         message: expect.stringContaining('Plan Mode recovery instruction'),
       }),
       { timeoutMs: 90_000 },
@@ -7070,12 +7116,15 @@ test('native ask_user cancellation resolves through the gateway and clears the q
 });
 
 test('continueSession automatically routes one matching skill from the lightweight index', async () => {
+  const skillIndex = [
+    { id: 'article-writer', name: '公众号文章写作', description: '撰写微信公众号文章' },
+    { id: 'stock-analyzer', name: '股票分析', description: '分析股票行情' },
+  ];
+  const shortlistTurnSkills = vi.fn(async () => [skillIndex[0]]);
   const routeTurnSkill = vi.fn(async () => 'article-writer');
   const { adapter, requests } = createRunTurnAdapter({
-    skillIndex: [
-      { id: 'article-writer', name: '公众号文章写作', description: '撰写微信公众号文章' },
-      { id: 'stock-analyzer', name: '股票分析', description: '分析股票行情' },
-    ],
+    skillIndex,
+    shortlistTurnSkills,
     routeTurnSkill,
   });
 
@@ -7085,6 +7134,9 @@ test('continueSession automatically routes one matching skill from the lightweig
   });
 
   const chatSend = requests.find(request => request.method === 'chat.send');
+  expect(shortlistTurnSkills).toHaveBeenCalledWith(expect.objectContaining({
+    index: skillIndex,
+  }));
   expect(routeTurnSkill).toHaveBeenCalledWith(expect.objectContaining({
     candidates: [expect.objectContaining({ id: 'article-writer' })],
   }));
@@ -7093,14 +7145,45 @@ test('continueSession automatically routes one matching skill from the lightweig
   expect(chatSend?.params.message).not.toContain('撰写微信公众号文章');
 });
 
+test('continueSession records the runtime tool surface diagnostic', async () => {
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  try {
+    const { adapter } = createRunTurnAdapter({
+      skillIndex: [{
+        id: 'article-writer',
+        name: '公众号文章写作',
+        description: '撰写微信公众号文章',
+      }],
+    });
+
+    await adapter.continueSession('session-1', '解释一下 React 的状态更新机制', {
+      skillIds: [],
+    });
+
+    expect(log).toHaveBeenCalledWith('[ToolSurface]', expect.objectContaining({
+      toolSearchMode: 'directory',
+      toolsAllowMode: 'runtime-inventory',
+      restrictionReason: 'none',
+      skillIndexCount: 1,
+      candidateSkillIds: [],
+      selectedSkillId: null,
+    }));
+  } finally {
+    log.mockRestore();
+  }
+});
+
 test('continueSession still routes a business skill when the default media selection is auto', async () => {
+  const businessSkill = {
+    id: '88char-search',
+    name: 'Enterprise research',
+    description: 'Research company registration, shareholders, risks, and public information.',
+  };
+  const shortlistTurnSkills = vi.fn(async () => [businessSkill]);
   const routeTurnSkill = vi.fn(async () => '88char-search');
   const { adapter, requests } = createRunTurnAdapter({
-    skillIndex: [{
-      id: '88char-search',
-      name: 'Enterprise research',
-      description: 'Research company registration, shareholders, risks, and public information.',
-    }],
+    skillIndex: [businessSkill],
+    shortlistTurnSkills,
     routeTurnSkill,
   });
 
@@ -7121,7 +7204,7 @@ test('continueSession still routes a business skill when the default media selec
   expect(chatSend?.params.skillFilter).toEqual(['88char-search']);
 });
 
-test('continueSession falls back to semantic shortlisting for a cross-language Skill match', async () => {
+test('continueSession always uses semantic shortlisting for a cross-language Skill match', async () => {
   const articleWriter = {
     id: 'article-writer',
     name: 'article-writer',
@@ -7168,9 +7251,16 @@ test('continueSession keeps the explicit skill and skips automatic routing', asy
 });
 
 test('continueSession uses an empty skill filter when automatic routing declines', async () => {
+  const articleWriter = {
+    id: 'article-writer',
+    name: '公众号文章写作',
+    description: '撰写微信公众号文章',
+  };
+  const shortlistTurnSkills = vi.fn(async () => [articleWriter]);
   const routeTurnSkill = vi.fn(async () => null);
   const { adapter, requests } = createRunTurnAdapter({
-    skillIndex: [{ id: 'article-writer', name: '公众号文章写作', description: '撰写微信公众号文章' }],
+    skillIndex: [articleWriter],
+    shortlistTurnSkills,
     routeTurnSkill,
   });
 
@@ -9133,6 +9223,7 @@ test('blocked plan mode mutation waits for lifecycle end before safety recovery'
     expect(recoveryRequest?.params).toMatchObject({
       sessionKey,
       deliver: false,
+      toolsAllow: [],
       message: expect.stringContaining('Plan Mode safety recovery instruction'),
     });
     expect(recoveryRequest?.params.message).toContain('Do not call any tools');

@@ -249,14 +249,17 @@ import {
 } from './thinking/diagnostics';
 import { buildTurnCapabilityPrompt, resolveTurnSkillIds } from './turnCapabilityPrompt';
 import {
-  rankTurnSkillCandidates,
   routeTurnSkill,
   type RouteTurnSkillOptions,
   shortlistTurnSkills,
   type ShortlistTurnSkillsOptions,
   type TurnSkillIndexEntry,
 } from './turnSkillRouter';
-import { isChatSendToolsAllowForwardingEnabled, resolveTurnToolsAllow } from './turnToolPolicy';
+import {
+  buildTurnToolSurfaceDiagnostic,
+  isChatSendToolsAllowForwardingEnabled,
+  resolveTurnToolsAllow,
+} from './turnToolPolicy';
 import type {
   CoworkContextUsage,
   CoworkContinueOptions,
@@ -6177,6 +6180,15 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       prompt: effectivePrompt,
       skillIds: effectiveSkillIds ?? requestedSkillIds,
     });
+    let enabledSkillIndex: readonly TurnSkillIndexEntry[] = [];
+    if (this.options.getEnabledSkillIndex) {
+      try {
+        enabledSkillIndex = this.options.getEnabledSkillIndex() ?? [];
+      } catch (error) {
+        console.warn('[SkillRouter] failed to read enabled Skill index; continuing without automatic routing.', error);
+      }
+    }
+    let routedCandidateSkillIds: string[] = [];
     const automaticSkillRoutingAllowed = options.allowAutomaticSkillRouting === true
       && !options.isPrewarmTurn
       && !options.workflowKind
@@ -6188,15 +6200,13 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       let candidates: TurnSkillIndexEntry[] = [];
       let selectedSkillId: string | null = null;
       try {
-        const skillIndex = this.options.getEnabledSkillIndex?.() ?? [];
-        candidates = rankTurnSkillCandidates(effectivePrompt, skillIndex);
         const proxyPort = this.options.getSkillRouterPort
           ? this.options.getSkillRouterPort()
           : getOpenClawTokenProxyPort();
-        if (candidates.length === 0 && skillIndex.length > 0 && proxyPort) {
+        if (enabledSkillIndex.length > 0 && proxyPort) {
           candidates = await (this.options.shortlistTurnSkills ?? shortlistTurnSkills)({
             prompt: effectivePrompt,
-            index: skillIndex,
+            index: enabledSkillIndex,
             port: proxyPort,
             model: resolveClassifyModel(),
             extraBody: resolveClassifyExtraBody(),
@@ -6214,6 +6224,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       } catch (error) {
         console.warn('[SkillRouter] routing failed; using no skill.', error);
       }
+      routedCandidateSkillIds = candidates.map(candidate => candidate.id);
       turnSkillIds = selectedSkillId ? [selectedSkillId] : [];
       console.log(
         '[SkillRouter] routing completed.',
@@ -6236,21 +6247,14 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       mediaGenerationTurnInstruction,
     ].filter(p => p?.trim()).join('\n\n');
     const planMode = isPlanModeSystemPrompt(outboundSystemPrompt);
-    const resolvedKitCapabilities = options.resolvedKitCapabilities;
-    const toolsAllow = resolveTurnToolsAllow({
-      prompt: effectivePrompt,
-      skillIds: turnSkillIds,
-      mediaSelection: options.mediaSelection,
-      mediaInstructionActive: Boolean(mediaGenerationTurnInstruction),
-      workflowKind: options.workflowKind,
-      hasExternalKitCapabilities: Boolean(
-        resolvedKitCapabilities
-        && (resolvedKitCapabilities.mcpServers.length > 0
-          || resolvedKitCapabilities.connectors.length > 0)
-      ),
+    const toolsAllow = resolveTurnToolsAllow({ planMode, planModeExecutionApproved });
+    console.log('[ToolSurface]', buildTurnToolSurfaceDiagnostic({
       planMode,
       planModeExecutionApproved,
-    });
+      skillIndexCount: this.options.getEnabledSkillIndex ? enabledSkillIndex.length : null,
+      candidateSkillIds: routedCandidateSkillIds,
+      selectedSkillId: turnSkillIds?.[0] ?? null,
+    }));
     if (planModeExecutionApproved) {
       console.log(
         `[OpenClawRuntime] exited plan mode for an approved implementation in session ${sessionId}.`,
@@ -11261,6 +11265,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       message: recoveryPrompt,
       deliver: false,
       idempotencyKey: recoveryRunId,
+      toolsAllow: [] as string[],
       ...(!this.usesOpenClaw831ConfigSchema() && runCwd ? { cwd: runCwd } : {}),
     };
 
@@ -11443,6 +11448,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       ].join('\n'),
       deliver: false,
       idempotencyKey: recoveryRunId,
+      toolsAllow: [] as string[],
       ...(!this.usesOpenClaw831ConfigSchema() && runCwd ? { cwd: runCwd } : {}),
     };
 

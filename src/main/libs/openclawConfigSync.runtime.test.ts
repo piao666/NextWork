@@ -3333,6 +3333,28 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(config.browser.extraArgs).toBeUndefined();
     expect(config.browser.snapshotDefaults).toBeUndefined();
     expect(config.tools.deny ?? []).not.toContain('web_search');
+    expect(config.tools.deny).toEqual(expect.arrayContaining([
+      'secrets',
+      'portal',
+      'gateway',
+      'openclaw',
+      'nodes',
+      'mobile_ui',
+      'dashboard',
+      'github_identity_status',
+    ]));
+    expect(config.tools.deny).not.toEqual(expect.arrayContaining([
+      'read',
+      'write',
+      'exec',
+      'sessions_spawn',
+      'subagents',
+      'tts',
+    ]));
+    expect(config.tools.toolSearch).toEqual({
+      enabled: true,
+      mode: 'directory',
+    });
     expect(config.tools.web.search).toEqual({
       enabled: true,
       provider: BrowserWebSearchProvider.Gemini,
@@ -3389,6 +3411,15 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(searchDisabledSync.sync('web-search-disabled').ok).toBe(true);
     const searchDisabledConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
     expect(searchDisabledConfig.tools.deny).toContain('web_search');
+    expect(searchDisabledConfig.tools.deny).toEqual(expect.arrayContaining([
+      'secrets',
+      'gateway',
+      'openclaw',
+    ]));
+    expect(searchDisabledConfig.tools.toolSearch).toEqual({
+      enabled: true,
+      mode: 'directory',
+    });
     expect(searchDisabledConfig.tools.web.search).toEqual({ enabled: false });
 
     browserDisplayMode = BrowserDisplayMode.InApp;
