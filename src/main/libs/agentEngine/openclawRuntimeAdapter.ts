@@ -256,7 +256,7 @@ import {
   type ShortlistTurnSkillsOptions,
   type TurnSkillIndexEntry,
 } from './turnSkillRouter';
-import { resolveTurnToolsAllow } from './turnToolPolicy';
+import { isChatSendToolsAllowForwardingEnabled, resolveTurnToolsAllow } from './turnToolPolicy';
 import type {
   CoworkContextUsage,
   CoworkContinueOptions,
@@ -6404,7 +6404,10 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         deliver: false,
         idempotencyKey: runId,
         ...(turnSkillIds !== undefined ? { skillFilter: turnSkillIds } : {}),
-        ...(toolsAllow !== undefined ? { toolsAllow } : {}),
+        // 0918: vendored OpenClaw v2026.8.1 closedObject schema rejects the
+        // unknown `toolsAllow` property with INVALID_REQUEST (turn dies at
+        // chat.send). Forward only after an engine build that accepts it.
+        ...(toolsAllow !== undefined && isChatSendToolsAllowForwardingEnabled() ? { toolsAllow } : {}),
         ...(!this.usesOpenClaw831ConfigSchema() && runCwd ? { cwd: runCwd } : {}),
         ...(attachments ? { attachments } : {}),
       };

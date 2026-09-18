@@ -2,7 +2,7 @@ import { describe, expect, test } from 'vitest';
 
 import { SkinWorkflowKind } from '../../../shared/skin/constants';
 import { MediaSelectionMode } from '../../mediaGenerationPolicy';
-import { OpenClawToolName, resolveTurnToolsAllow } from './turnToolPolicy';
+import { isChatSendToolsAllowForwardingEnabled, OpenClawToolName, resolveTurnToolsAllow } from './turnToolPolicy';
 
 describe('resolveTurnToolsAllow', () => {
   test('keeps structured user input and read-only web search available on an ordinary turn', () => {
@@ -102,5 +102,30 @@ describe('resolveTurnToolsAllow', () => {
       skillIds: [],
       hasExternalKitCapabilities: true,
     })).toBeUndefined();
+  });
+});
+
+describe('isChatSendToolsAllowForwardingEnabled', () => {
+  test('is off by default so the vendored v2026.8.1 closed schema never rejects chat.send', () => {
+    const saved = process.env.OPENCLAW_CHAT_SEND_TOOLS_ALLOW;
+    delete process.env.OPENCLAW_CHAT_SEND_TOOLS_ALLOW;
+    try {
+      expect(isChatSendToolsAllowForwardingEnabled()).toBe(false);
+    } finally {
+      if (saved !== undefined) process.env.OPENCLAW_CHAT_SEND_TOOLS_ALLOW = saved;
+    }
+  });
+
+  test('turns on only for the explicit opt-in value', () => {
+    const saved = process.env.OPENCLAW_CHAT_SEND_TOOLS_ALLOW;
+    for (const [value, expected] of [['1', true], ['0', false], ['true', false]] as const) {
+      process.env.OPENCLAW_CHAT_SEND_TOOLS_ALLOW = value;
+      try {
+        expect(isChatSendToolsAllowForwardingEnabled()).toBe(expected);
+      } finally {
+        if (saved === undefined) delete process.env.OPENCLAW_CHAT_SEND_TOOLS_ALLOW;
+        else process.env.OPENCLAW_CHAT_SEND_TOOLS_ALLOW = saved;
+      }
+    }
   });
 });

@@ -4118,7 +4118,9 @@ test('continueSession keeps an ordinary question free of turn capability policy'
   const chatSend = requests.find(request => request.method === 'chat.send');
   expect(chatSend?.params.message).not.toContain('[Turn capability policy]');
   expect(chatSend?.params.message).not.toContain('## Office 文件');
-  expect(chatSend?.params.toolsAllow).toEqual(['ask_user', 'web_search']);
+  // 0918: toolsAllow is engine-rejected by the vendored v2026.8.1 closed
+  // schema, so it must not be forwarded by default (see the env-gated test).
+  expect(chatSend?.params).not.toHaveProperty('toolsAllow');
 });
 
 test('continueSession exposes execution tools for an explicit local directory inspection', async () => {
@@ -4132,14 +4134,7 @@ test('continueSession exposes execution tools for an explicit local directory in
 
   const chatSend = requests.find(request => request.method === 'chat.send');
   expect(chatSend?.params.message).toContain('必须实际调用可用 Tool');
-  expect(chatSend?.params.toolsAllow).toEqual([
-    'ask_user',
-    'web_search',
-    'read',
-    'exec',
-    'process',
-    'terminal',
-  ]);
+  expect(chatSend?.params).not.toHaveProperty('toolsAllow');
 });
 
 test('continueSession injects Office policy only for the current Office request', async () => {
@@ -4159,13 +4154,7 @@ test('continueSession injects Office policy only for the current Office request'
     cwd: path.resolve('/tmp/lobsterai-selected-project'),
   });
   expect(chatSend?.params.skillFilter).toEqual(['docx']);
-  expect(chatSend?.params.toolsAllow).toEqual(expect.arrayContaining([
-    'read',
-    'write',
-    'exec',
-    'lobsterai_preserve_selected_skills_prompt',
-  ]));
-  expect(chatSend?.params.toolsAllow).toContain('web_search');
+  expect(chatSend?.params).not.toHaveProperty('toolsAllow');
 });
 
 test('continueSession keeps web search available when PDF owns a current-market research turn', async () => {
@@ -4180,6 +4169,23 @@ test('continueSession keeps web search available when PDF owns a current-market 
   const chatSend = requests.find(request => request.method === 'chat.send');
   expect(chatSend?.params.message).toContain('## 网络搜索');
   expect(chatSend?.params.skillFilter).toEqual(['pdf']);
+  expect(chatSend?.params).not.toHaveProperty('toolsAllow');
+});
+
+test('continueSession forwards toolsAllow only when the engine support flag is enabled', async () => {
+  const { adapter, requests } = createRunTurnAdapter();
+  process.env.OPENCLAW_CHAT_SEND_TOOLS_ALLOW = '1';
+  try {
+    await adapter.continueSession(
+      'session-1',
+      '统计今年销量比较好的月饼品牌，以pdf的形式给我（至少20页）',
+      { skillIds: ['pdf'] },
+    );
+  } finally {
+    delete process.env.OPENCLAW_CHAT_SEND_TOOLS_ALLOW;
+  }
+
+  const chatSend = requests.find(request => request.method === 'chat.send');
   expect(chatSend?.params.toolsAllow).toEqual(expect.arrayContaining([
     'web_search',
     'read',

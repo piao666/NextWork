@@ -93,3 +93,69 @@ route the query through search.sh」。技能开着时这套规则注入模型�
 - 工具链：不开技能（或新会话不选该技能）问同样问题，模型调 `web_search`
   工具 → McpBridge → 服务端 /api/web-search，日志链路可见。
 - 用户 09-14 原话：「统计今年销量比较好的月饼品牌，以pdf的形式给我」。
+
+---
+
+## 09-18 下午阻断修复：chat.send 的 toolsAllow 字段引擎不认（全部 turn 卡死）
+
+**现象**：09-18 14:02 起 dev 实例上所有新轮次全部卡死（无响应、无 outcome、
+transcript 零事件）。引擎 ws 响应实锤：
+
+```
+⇄ res ✗ chat.send 7ms errorCode=INVALID_REQUEST
+errorMessage=invalid chat.send params: at root: unexpected property 'toolsAllow'
+```
+
+**根因**：`466042f38`（per-turn capability and skill routing，09-17 15:55）在
+app 侧 chat.send 组装时注入 `toolsAllow` 字段（openclawRuntimeAdapter 6407 行）。
+**我们 vendored 的 OpenClaw v2026.8.1 网关协议是 closedObject 严格校验**
+（gateway-protocol ChatSendParamsSchema，字段清单里没有 toolsAllow）——带这个
+字段的请求 7ms 内被整条拒绝，turn 直接死亡。上游 openclaw 主线（v2026.8.1
+源码）同样没有 chat.send toolsAllow 支持（只有 copilot 扩展内部和 clickclack
+channel 配置有同名概念）。
+
+**时间线**（为什么 09-17 晚复测没炸）：466042f38 提交在 nextclaw-web 远端，
+09-18 早上随 rebase 进入我们分支（62f972b8b 的祖先）——09-17 晚月饼复测
+（91s completed）跑的是 rebase 前的树，不含此字段。
+
+**app 侧已修复**（引擎零改动）：
+- `turnToolPolicy.ts` 新增 `isChatSendToolsAllowForwardingEnabled()`：
+  env `OPENCLAW_CHAT_SEND_TOOLS_ALLOW=1` 才转发，**默认关**。
+- chat.send 组装改为条件转发；`resolveTurnToolsAllow` 的 allowlist 计算
+  与 prompt 侧 [Turn capability policy] 注入**全部保留**（引擎配套落地后
+  开 env 即恢复原设计）。
+- 单测 288 例全绿（adapter 277 + turnToolPolicy 11），electron-tsconfig
+  类型零错。
+
+**给你的建议**（如果中午改的就是这块）：方向二选一——
+1. 引擎侧配套：gateway-protocol ChatSendParamsSchema 加 `toolsAllow` 字段
+   + gateway 消费逻辑（需要部署新引擎，走算法侧流程）；
+2. 纯 app 侧：接受 env 门控现状，allowlist 只走 prompt policy 文本
+   （当前默认行为）。
+如果你们的引擎版本已经支持这个字段，告诉我开启条件，我把默认值翻过来。
+
+**顺带的技能链活跃证据**：月饼重跑轮（14:11）模型真的跑了 search.sh 自启
+Express server——8923 被它起的 server（electron PID 24584）占住。技能链
+在模型侧的使用频率与 §一 的判断一致。
+
+---
+
+## 09-18 失效测试：你的错误回退设计被模型逐字执行（正面验证）
+
+把服务端域名黑洞（连接拒绝）模拟「websearch 不行」，跑月饼 PDF 任务，
+模型收到你 642398f1b 的结构化错误：
+
+```
+NextWork web search failed (DOUBAO_UNAVAILABLE; retryable=true).
+Retry once with a concise query, then use the browser tool if it still fails.
+```
+
+模型行为**逐字照做**：并行 2 次 web_search（失败）→ 按指引重试 1 次（失败）
+→ 换 browser 工具（开真实 Bing 搜索成功）→ web_fetch 抓品牌网/CNPP 真实
+2026 榜单 → 157.2s completed，PDF 照常产出（多源真实数据交叉）。
+
+零盲重试爆炸、零卡死、零 error 终态——「失败可读+替代路径明确」时模型
+的自救是收敛的。你这条错误回退设计 + web_search 常驻暴露，在真机失效
+场景下完整生效，不用再改。
+
+---

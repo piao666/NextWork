@@ -91,6 +91,18 @@ const isKnownSkill = (skillId: string): boolean => (
 );
 
 /**
+ * The vendored OpenClaw v2026.8.1 gateway validates chat.send params with a
+ * closed schema and rejects an unknown `toolsAllow` property with
+ * INVALID_REQUEST, killing the whole turn at send time. Keep resolving the
+ * allowlist (it feeds the prompt-side policy) but only forward it to
+ * chat.send once an engine build that accepts the field is deployed.
+ * Default off; set OPENCLAW_CHAT_SEND_TOOLS_ALLOW=1 to re-enable.
+ */
+export function isChatSendToolsAllowForwardingEnabled(): boolean {
+  return process.env.OPENCLAW_CHAT_SEND_TOOLS_ALLOW === '1';
+}
+
+/**
  * Returns undefined only when filtering would be unsafe because the selected
  * third-party capability cannot be mapped to concrete OpenClaw tool names.
  */
