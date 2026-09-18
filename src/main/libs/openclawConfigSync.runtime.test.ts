@@ -1272,11 +1272,19 @@ describe('OpenClawConfigSync runtime config output', () => {
     }
     expect(qwenModels.find((model: { id: string }) => model.id === 'qwen3.7-plus')?.compat).toBeUndefined();
     // DeepSeek v4 系必须带 compat.thinkingFormat='deepseek'，否则引擎不启用 DSML 文本过滤
-    // （工具调用会以 ｜DSML｜tool_calls 原文漏进气泡，2026-09-15 实测）。这是该类模型唯一
-    // 该有的 compat——它没有 cache params，所以不会是 cacheControlFormat。
+    // （工具调用会以 ｜DSML｜tool_calls 原文漏进气泡，2026-09-15 实测）。它没有 cache
+    // params，所以不会是 cacheControlFormat。0918 外层兜底改动 A：无服务端
+    // thinkingConfig 时该系模型额外带 reasoning_effort 兜底总闸（四档），开
+    // thinkingLevel 档位控制的传递链（断点 A：proxy 端点默认关闸丢 effort）。
     expect(customModels.find((model: { id: string }) => model.id === 'deepseek-v4-pro')?.compat).toEqual(
-      { thinkingFormat: 'deepseek' },
+      {
+        thinkingFormat: 'deepseek',
+        supportsReasoningEffort: true,
+        supportedReasoningEfforts: ['minimal', 'low', 'medium', 'high'],
+      },
     );
+    // 非 deepseek 模型不扩面（effort 值域未知）。
+    expect(customModels.find((model: { id: string }) => model.id === 'gpt-5.5-2026-04-24')?.compat).toBeUndefined();
   });
 
   test('writes a complete agent model allowlist when any model has custom params', async () => {
@@ -1769,6 +1777,51 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(config.plugins.allow).toContain('lobsterai-model-compat');
   });
 
+  test('fills the deepseek DSML reasoning-effort fallback only when the server has no thinkingConfig', async () => {
+    // 0918 外层兜底改动 A：断点 A 根治——本地 token proxy 端点让引擎
+    // supportsReasoningEffort 默认 false，reasoning_effort 被丢。app 侧在服务端
+    // 没下发 thinkingConfig 的 deepseek-v4 系上补总闸+四档；服务端下发时服务端
+    // 优先（上一测试的 ['high','xhigh'] 已锁），非 deepseek 不扩面。
+    mockRuntimeState.proxyPort = 56646;
+    mockRuntimeState.serverModels = [
+      {
+        modelId: 'deepseek-v4-flash',
+        modelName: 'DeepSeek V4 Flash',
+        apiFormat: 'openai',
+        supportsThinking: true,
+        // 无 thinkingConfig —— 兜底应当生效
+      },
+      {
+        modelId: 'qwen3.6-flash',
+        modelName: 'Qwen3.6 Flash',
+        apiFormat: 'openai',
+        supportsThinking: true,
+      },
+    ];
+
+    const sync = await createSync();
+    expect(sync.sync('deepseek-effort-fallback')).toMatchObject({ ok: true });
+
+    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    const models = config.models.providers['lobsterai-server'].models;
+    expect(models.find((model: { id: string }) => model.id === 'deepseek-v4-flash')).toEqual(
+      expect.objectContaining({
+        compat: expect.objectContaining({
+          thinkingFormat: 'deepseek',
+          supportsReasoningEffort: true,
+          supportedReasoningEfforts: ['minimal', 'low', 'medium', 'high'],
+        }),
+      }),
+    );
+    // 非 deepseek：无 thinkingConfig 也不开 effort（值域未知不扩面；qwen 系自带
+    // cacheControlFormat 与本断言无关）
+    const qwenCompat = models.find((model: { id: string }) => model.id === 'qwen3.6-flash')?.compat ?? {};
+    expect(qwenCompat).toEqual(expect.not.objectContaining({
+      supportsReasoningEffort: expect.anything(),
+      supportedReasoningEfforts: expect.anything(),
+    }));
+  });
+
   test('keeps legacy thinking transport when the server does not advertise request options', async () => {
     mockRuntimeState.proxyPort = 56646;
     mockRuntimeState.serverModels = [{
@@ -2093,6 +2146,58 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(selection.providerConfig.auth).toBe(AuthType.OAuth);
     expect(selection.providerConfig.apiKey).toBe('${LOBSTER_APIKEY_MINIMAX}');
     expect(selection.providerConfig.models[0].maxTokens).toBe(131_072);
+  });
+
+  // 2026-09-17 月饼 PDF 案例：LobsterAI completions 路目录不带 maxTokens 时
+  // 请求体缺 max_tokens，网关默认 8192 顶 → reasoning 挤占后工具调用截断。
+  // 兜底值 16384（网关实测 16384/32768 均 200，保守起步）。
+  test('LobsterAI completions models default to a 16384 output cap when no maxTokens is supplied', async () => {
+    const { OpenClawProviderId, ProviderName } = await import('../../shared/providers');
+    const { buildProviderSelection } = await import('./openclawConfigSync');
+
+    const selection = buildProviderSelection({
+      apiKey: '',
+      baseURL: 'https://api.lobsterai.com/v1',
+      modelId: 'deepseek-v4-flash-0731',
+      apiType: 'openai',
+      providerName: ProviderName.LobsteraiServer,
+      supportsThinking: true,
+    });
+
+    expect(selection.providerId).toBe(OpenClawProviderId.LobsteraiServer);
+    expect(selection.providerConfig.models[0].maxTokens).toBe(16_384);
+  });
+
+  test('server-supplied maxTokens still overrides the LobsterAI completions default', async () => {
+    const { ProviderName } = await import('../../shared/providers');
+    const { buildProviderSelection } = await import('./openclawConfigSync');
+
+    const selection = buildProviderSelection({
+      apiKey: '',
+      baseURL: 'https://api.lobsterai.com/v1',
+      modelId: 'qwen3.6-flash',
+      apiType: 'openai',
+      providerName: ProviderName.LobsteraiServer,
+      maxTokens: 32_000,
+      contextWindow: 1_000_000,
+    });
+
+    expect(selection.providerConfig.models[0].maxTokens).toBe(32_000);
+  });
+
+  test('non-LobsterAI completions providers keep their own maxTokens defaults', async () => {
+    const { ProviderName } = await import('../../shared/providers');
+    const { buildProviderSelection } = await import('./openclawConfigSync');
+
+    const selection = buildProviderSelection({
+      apiKey: '',
+      baseURL: 'https://api.moonshot.cn/v1',
+      modelId: 'kimi-k3',
+      apiType: 'openai',
+      providerName: ProviderName.Moonshot,
+    });
+
+    expect(selection.providerConfig.models[0].maxTokens).toBe(8_192);
   });
 
   test('maps xAI OAuth mode to the xai provider without an apiKey', async () => {
