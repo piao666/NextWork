@@ -62,7 +62,12 @@ export interface RemediationScriptParams {
   fromVersion?: string;
   toVersion?: string;
   scriptBody: string;
-  signature: string;
+  /**
+   * Script-content signature (CLIENT_GUIDE v3.4 round 4): written into
+   * paramsJson by the server directly — read this field and compare, no
+   * extra API call. Guards against scriptBody tampering in the DB.
+   */
+  scriptBodySignature: string;
   timeoutSec: number;
 }
 

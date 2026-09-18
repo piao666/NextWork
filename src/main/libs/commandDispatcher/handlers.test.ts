@@ -78,11 +78,11 @@ const buildSignedScriptParams = (
     code: 'FIX-001',
     platform: CommandPlatform.Windows,
     scriptBody: 'Write-Output ok',
-    signature: '',
+    scriptBodySignature: '',
     timeoutSec: 30,
     ...overrides,
   };
-  params.signature = computeScriptBodySignature(params);
+  params.scriptBodySignature = computeScriptBodySignature(params);
   return params;
 };
 

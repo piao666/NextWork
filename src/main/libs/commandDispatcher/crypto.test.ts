@@ -27,7 +27,7 @@ const buildScriptParams = (overrides: Partial<RemediationScriptParams> = {}): Re
   code: 'FIX-001',
   platform: 'windows',
   scriptBody: 'Write-Output ok',
-  signature: '',
+  scriptBodySignature: '',
   timeoutSec: 30,
   ...overrides,
 });
@@ -137,7 +137,7 @@ describe('script body signature', () => {
 
   test('verifies authentic params and rejects a swapped script body', () => {
     const params = buildScriptParams();
-    params.signature = computeScriptBodySignature(params);
+    params.scriptBodySignature = computeScriptBodySignature(params);
     expect(verifyScriptBodySignature(params)).toBe(true);
 
     const tampered = buildScriptParams({ ...params, scriptBody: 'Remove-Item C:\\ -Recurse' });
@@ -146,7 +146,7 @@ describe('script body signature', () => {
 
   test('rejects a tampered timeout', () => {
     const params = buildScriptParams();
-    params.signature = computeScriptBodySignature(params);
+    params.scriptBodySignature = computeScriptBodySignature(params);
     const tampered = buildScriptParams({ ...params, timeoutSec: 600 });
     expect(verifyScriptBodySignature(tampered)).toBe(false);
   });

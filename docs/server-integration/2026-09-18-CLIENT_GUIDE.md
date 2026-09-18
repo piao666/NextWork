@@ -108,7 +108,7 @@ interface RemediationScriptParams {
   fromVersion?: string;        // 最低版本(含),缺省=不限
   toVersion?: string;          // 最高版本(含),缺省=不限
   scriptBody: string;          // 脚本内容
-  signature: string;           // 脚本内容签名(防篡改),需单独校验
+  scriptBodySignature: string; // 脚本内容签名(防篡改),直接读此字段对比,无需额外 API
   timeoutSec: number;          // 超时秒数 [5, 600]
 }
 ```
@@ -447,12 +447,13 @@ function verifySignature(payload: CommandPayload<any>): boolean {
 > 输入共 **6 段**,全部来自 `RemediationScriptParams`:
 > `code + ":" + platform + ":" + timeoutSec + ":" + fromVersion + ":" + toVersion + ":" + scriptBody`
 > 服务端 HMAC 前会额外拼前缀 `script:`,客户端要保持一致。
+> 对比基准:直接读 `params.scriptBodySignature`(服务端下发时写入,无需额外 API)。
 
 #### 8.2.1 浏览器 / Web Crypto API
 
 ```ts
 async function verifyScriptBodySignature(params: RemediationScriptParams): Promise<boolean> {
-  if (!params.signature) return false;
+  if (!params.scriptBodySignature) return false;
   const input =
     `${params.code}:${params.platform}:${params.timeoutSec}` +
     `:${params.fromVersion ?? ''}:${params.toVersion ?? ''}:${params.scriptBody}`;
@@ -466,7 +467,7 @@ async function verifyScriptBodySignature(params: RemediationScriptParams): Promi
   const sig = await crypto.subtle.sign('HMAC', keyMaterial, enc.encode('script:' + input));
   const expected = Array.from(new Uint8Array(sig))
     .map(b => b.toString(16).padStart(2, '0')).join('');
-  return constantTimeEqual(expected, params.signature);
+  return constantTimeEqual(expected, params.scriptBodySignature);
 }
 ```
 
@@ -479,7 +480,7 @@ function verifyScriptBodySignature(params: RemediationScriptParams): boolean {
     `:${params.fromVersion ?? ''}:${params.toVersion ?? ''}:${params.scriptBody}`;
   const expected = createHmac('sha256', getCommandSecret())
     .update('script:' + input).digest('hex');
-  return constantTimeEqual(expected, params.signature);
+  return constantTimeEqual(expected, params.scriptBodySignature);
 }
 ```
 
@@ -653,6 +654,9 @@ A:**不需要补报**。客户端只报正常退出的那一笔 `success:true`�
 > 当前方案:不管用户怎么退出,只报 `success:true`,超时归 TIMEOUT 由服务端处理。
 > ✅ **v3.4 已实现**:Dispatcher 下发时在 `remediation_report` 插 pending 行(success=null, status=SUCCESS)，
 > DispatchTimeoutScanner 扫描超时行并回填 TIMEOUT。
+>
+> ⚠️ **mustAck=false 的例外**:`payload.mustAck=false` 时,Dispatcher **不会**插 pending 行,
+> scanner 也不会扫到。这种命令协议层不要求客户端上报回执,服务端不统计超时。
 
 **Q2:回执上报失败怎么办?**
 A:本地重试 3 次,失败则丢弃。不影响业务,但服务端审计会缺一笔。

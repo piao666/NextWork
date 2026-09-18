@@ -69,7 +69,9 @@ export const verifyLinkSignature = (payload: CommandPayload): boolean => {
 };
 
 export const verifyScriptBodySignature = (params: RemediationScriptParams): boolean => {
-  if (!params.signature) return false;
+  // CLIENT_GUIDE v3.4 round 4: the server writes the content signature into
+  // paramsJson as `scriptBodySignature` — read it directly, no extra API.
+  if (!params.scriptBodySignature) return false;
   const expected = computeScriptBodySignature(params);
-  return constantTimeEqual(expected, params.signature);
+  return constantTimeEqual(expected, params.scriptBodySignature);
 };
