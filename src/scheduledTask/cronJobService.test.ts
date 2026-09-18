@@ -967,3 +967,136 @@ describe('mapGatewayTaskState', () => {
     expect(state.consecutiveErrors).toBe(3);
   });
 });
+
+describe('CronJobService model-unavailable auto retry', () => {
+  const MODEL_ALLOWLIST_ERROR =
+    'cron payload.model "qwen3.6-plus" rejected by agents.defaults.models allowlist';
+
+  function makePollingService(options: {
+    jobs: () => Array<ReturnType<typeof makeGatewayJob>>;
+    onModelUnavailableFailure?: (info: { jobId: string; modelRef: string }) => Promise<boolean>;
+  }) {
+    const request = vi.fn(async <T>(method: string) => {
+      if (method === 'cron.list') {
+        return { jobs: options.jobs() } as T;
+      }
+      return {} as T;
+    });
+    const service = new CronJobService({
+      getGatewayClient: () => ({ request }),
+      ensureGatewayReady: async () => {},
+      onModelUnavailableFailure: options.onModelUnavailableFailure,
+    });
+    return { service, request };
+  }
+
+  test('invokes the auto-retry hook when a run fails on the model allowlist', async () => {
+    let job = makeGatewayJob({
+      id: 'job-1',
+      payload: { kind: PayloadKind.AgentTurn, message: 'Report', model: 'qwen3.6-plus' },
+      state: { lastRunAtMs: 1, lastRunStatus: GatewayStatus.Ok },
+    });
+    const hook = vi.fn(async () => true);
+    const { service, request } = makePollingService({ jobs: () => [job], onModelUnavailableFailure: hook });
+
+    service.startPolling();
+    await vi.waitFor(() => expect(request).toHaveBeenCalled());
+    // Engine-side run fails with the allowlist rejection → state changes.
+    job = { ...job, state: { lastRunAtMs: 2, lastRunStatus: GatewayStatus.Error, lastError: MODEL_ALLOWLIST_ERROR } };
+    service.notifyGatewayReady();
+
+    await vi.waitFor(() =>
+      expect(hook).toHaveBeenCalledWith({ jobId: 'job-1', modelRef: 'qwen3.6-plus' }),
+    );
+    service.stopPolling();
+  });
+
+  test('does not auto-retry failures observed on the very first poll', async () => {
+    // App launched after the task had already failed: no state transition is
+    // observed, so the failure is left to the existing UI guidance.
+    const job = makeGatewayJob({
+      id: 'job-1',
+      payload: { kind: PayloadKind.AgentTurn, message: 'Report', model: 'qwen3.6-plus' },
+      state: { lastRunAtMs: 2, lastRunStatus: GatewayStatus.Error, lastError: MODEL_ALLOWLIST_ERROR },
+    });
+    const hook = vi.fn(async () => true);
+    const { service } = makePollingService({ jobs: () => [job], onModelUnavailableFailure: hook });
+
+    service.startPolling();
+    await new Promise(resolve => setTimeout(resolve, 20));
+
+    expect(hook).not.toHaveBeenCalled();
+    service.stopPolling();
+  });
+
+  test('rate-limits retries: one hook call per cooldown window', async () => {
+    let job = makeGatewayJob({
+      id: 'job-1',
+      payload: { kind: PayloadKind.AgentTurn, message: 'Report', model: 'qwen3.6-plus' },
+      state: { lastRunAtMs: 1, lastRunStatus: GatewayStatus.Ok },
+    });
+    const hook = vi.fn(async () => true);
+    const { service } = makePollingService({ jobs: () => [job], onModelUnavailableFailure: hook });
+
+    service.startPolling();
+    await new Promise(resolve => setTimeout(resolve, 20));
+
+    job = { ...job, state: { lastRunAtMs: 2, lastRunStatus: GatewayStatus.Error, lastError: MODEL_ALLOWLIST_ERROR } };
+    service.notifyGatewayReady();
+    await vi.waitFor(() => expect(hook).toHaveBeenCalledTimes(1));
+
+    // The retried run fails again (model genuinely gone): no second retry.
+    job = { ...job, state: { lastRunAtMs: 3, lastRunStatus: GatewayStatus.Error, lastError: MODEL_ALLOWLIST_ERROR, consecutiveErrors: 2 } };
+    service.notifyGatewayReady();
+    await new Promise(resolve => setTimeout(resolve, 20));
+
+    expect(hook).toHaveBeenCalledTimes(1);
+    service.stopPolling();
+  });
+
+  test('ignores non-model failures and jobs without a model ref', async () => {
+    let job = makeGatewayJob({
+      id: 'job-1',
+      payload: { kind: PayloadKind.AgentTurn, message: 'Report', model: 'qwen3.6-plus' },
+      state: { lastRunAtMs: 1, lastRunStatus: GatewayStatus.Ok },
+    });
+    let noModelJob = makeGatewayJob({
+      id: 'job-2',
+      payload: { kind: PayloadKind.AgentTurn, message: 'Report' },
+      state: { lastRunAtMs: 1, lastRunStatus: GatewayStatus.Ok },
+    });
+    const hook = vi.fn(async () => true);
+    const { service } = makePollingService({
+      jobs: () => [job, noModelJob],
+      onModelUnavailableFailure: hook,
+    });
+
+    service.startPolling();
+    job = { ...job, state: { lastRunAtMs: 2, lastRunStatus: GatewayStatus.Error, lastError: 'agent timeout' } };
+    noModelJob = { ...noModelJob, state: { lastRunAtMs: 2, lastRunStatus: GatewayStatus.Error, lastError: MODEL_ALLOWLIST_ERROR } };
+    service.notifyGatewayReady();
+    await new Promise(resolve => setTimeout(resolve, 20));
+
+    expect(hook).not.toHaveBeenCalled();
+    service.stopPolling();
+  });
+
+  test('ignores disabled jobs', async () => {
+    let job = makeGatewayJob({
+      id: 'job-1',
+      enabled: false,
+      payload: { kind: PayloadKind.AgentTurn, message: 'Report', model: 'qwen3.6-plus' },
+      state: { lastRunAtMs: 1, lastRunStatus: GatewayStatus.Ok },
+    });
+    const hook = vi.fn(async () => true);
+    const { service } = makePollingService({ jobs: () => [job], onModelUnavailableFailure: hook });
+
+    service.startPolling();
+    job = { ...job, state: { lastRunAtMs: 2, lastRunStatus: GatewayStatus.Error, lastError: MODEL_ALLOWLIST_ERROR } };
+    service.notifyGatewayReady();
+    await new Promise(resolve => setTimeout(resolve, 20));
+
+    expect(hook).not.toHaveBeenCalled();
+    service.stopPolling();
+  });
+});

@@ -217,8 +217,11 @@ describe('formatScheduledTaskLastError', () => {
   });
 
   test('replaces an unavailable task model error with friendly copy', () => {
+    // Model-not-found and the cron allowlist rejection share one root cause
+    // (task's stored model ref is unavailable), so both route to the
+    // re-pick-the-model copy instead of the generic settings guidance.
     expect(formatScheduledTaskLastError('Model qwen3.6-plus was not found')).toBe(
-      i18nService.t('coworkErrorModelNotFound'),
+      i18nService.t('scheduledTasksFormValidationModelUnavailable'),
     );
   });
 

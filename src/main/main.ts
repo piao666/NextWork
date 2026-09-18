@@ -6496,6 +6496,35 @@ if (!gotTheLock) {
     return pendingServerModelPreflightRefresh;
   };
 
+  // 自动重试：定时任务因“模型不可用”失败时，系统替用户执行手动重试的动作
+  // （刷新服务端模型目录 + 强制配置同步更新引擎 allowlist，然后重跑任务）。
+  // 模型真被下架时不重跑，交给定时任务 UI 的“请重新选择模型”提示。
+  const handleCronModelUnavailableFailure = async (options: {
+    jobId: string;
+    modelRef: string;
+  }): Promise<boolean> => {
+    try {
+      const models = await refreshServerModelsForRunPreflight();
+      const slashIndex = options.modelRef.indexOf('/');
+      const modelId = slashIndex >= 0 ? options.modelRef.slice(slashIndex + 1) : options.modelRef;
+      if (!models.some(model => model.modelId === modelId)) {
+        console.warn(
+          `[CronJobService] model "${options.modelRef}" is gone after refresh; leaving job ${options.jobId} for manual model re-selection`,
+        );
+        return false;
+      }
+      await getCronJobService().runJob(options.jobId);
+      console.log(`[CronJobService] auto-retried job ${options.jobId} after model catalog refresh`);
+      return true;
+    } catch (error) {
+      console.warn(
+        `[CronJobService] model-unavailable auto retry failed for job ${options.jobId}:`,
+        error,
+      );
+      return false;
+    }
+  };
+
   const resolveCoworkRunModelRef = (options: {
     sessionId?: string;
     modelOverride?: string;
@@ -13573,6 +13602,7 @@ if (sessionAgentId !== 'main') {
 
   initCronJobServiceManager({
     getOpenClawRuntimeAdapter: () => openClawRuntimeAdapter,
+    onModelUnavailableFailure: handleCronModelUnavailableFailure,
   });
   initScheduledTaskHelpers({
     getIMGatewayManager: () => ({
