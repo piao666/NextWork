@@ -1,6 +1,6 @@
 # Command Dispatcher — 前端集成手册
 
-> **v3.3** · 2026-09-18 · 前端专用 · 仅包含客户端实现所需内容
+> **v3.4** · 2026-09-18 · 前端专用 · 仅包含客户端实现所需内容
 
 ---
 
@@ -16,9 +16,10 @@
 | §10 | ✅ | FAQ |
 | §11 | ⚠️ 选读 | §11.1 密钥注入;§11.2–§11.5 是 **服务端/CI 维护者** 才需要看,前端可跳过 |
 
-> **v3.3 重大变更**:`CommandPayload` 新增 `paramsJson` 字段,**服务端权威下发**。
-> 客户端验签**直接用 `payload.paramsJson`**,不再自行拼 JSON / 不再 stableStringify。
-> 序列化兼容性风险从客户端转移到服务端。
+> **v3.4 重大变更**:
+> 1. `CommandPayload.params` **不再下发给客户端**(加 `@JsonIgnore`),前端所有取值必须 `JSON.parse(paramsJson)`
+> 2. `paramsJson` 由服务端直接透传管理端入参,**不走反序列化→再序列化**,保证验签一致性
+> 3. `DispatchTimeoutScanner` **真正生效**:Dispatcher 下发时插 pending 行(success=null, status=SUCCESS),30 分钟超时自动归 TIMEOUT
 
 ---
 
@@ -70,25 +71,32 @@ stompClient.subscribe('/user/queue/notifications', (frame) => {
 ```ts
 interface WebSocketMessage<T = unknown> {
   type: 'REMEDIATION_SCRIPT' | 'FORCE_EXIT' | 'KICK_OFFLINE';
-  data: CommandPayload<T>;
+  data: CommandPayload;
 }
 ```
 
-### 4.2 `CommandPayload<T>`
+### 4.2 `CommandPayload`
 
 ```ts
-interface CommandPayload<T = unknown> {
+interface CommandPayload {
   commandId: string;     // UUID,用于幂等去重
   action: string;        // 同 wsMsg.type
-  params: T;            // 见各 action 参数定义
-  paramsJson: string;    // 【v3.3+ 新增】服务端权威序列化的 params JSON 字符串。
-                         //  客户端验签时直接取此字段,不要自行拼 JSON。详见 §8.1。
+  paramsJson: string;    // 服务端权威下发的 params JSON 字符串(v3.3+ 新增)。
+                         // 验签直接用此字段,**所有取值用 JSON.parse(paramsJson) 解析**。
+                         // 不要期待服务端同时下发强类型 `params` 字段(v3.4 起已 @JsonIgnore)。
   signature: string;     // HMAC-SHA256 hex,防伪造下发
-  expiresAt: number;    // 过期时间戳(epoch ms),超时应丢弃
-  issuedBy: string;     // 下发者标识
+  expiresAt: number;     // 过期时间戳(epoch ms),超时应丢弃
+  issuedBy: string;      // 下发者标识
   mustAck: boolean;      // 是否要求上报回执
 }
 ```
+
+> **v3.4 关键变更**:`CommandPayload.params`(强类型对象)**已不再下发给客户端**。
+> 后端加 `@JsonIgnore` 防止泄漏,前端**不要**依赖 `payload.params`,也**不要**写 `payload as any`。
+> 所有字段取值走 `JSON.parse(paramsJson)`,从解析后的对象里读。
+>
+> 原因:服务端"反序列化→再序列化"无法 100% 保证一致性(字段顺序、转义、空值),客户端如果同时读 `params`
+> 和 `paramsJson` 可能读到不一致值,且攻击者可能构造"篡改 params、保持签名"的伪 payload。
 
 ### 4.3 `RemediationScriptParams`
 
@@ -152,8 +160,22 @@ interface CommandReceipt {
 
 ## 五、REMEDIATION_SCRIPT handler
 
+> **⚠️ 检查顺序铁律**:过期校验 → **签名校验** → 平台/版本匹配 → 脚本内容签名校验 → 沙箱执行。
+> 验签在最前面,目的是**在解析任何 params 字段之前先排除伪造指令**(攻击者拿到真实 payload
+> 才能构造有效签名,先验签可以防止恶意 params 字段被提前解析导致注入风险)。
+>
+> **报表口径说明**:平台/版本不匹配上报 UNDELIVERED(`success:null`),是前端主动送的,
+> 不走"过期/验签/脚本签名"那条失败链;两者泾渭分明,互不干扰。
+
 ```ts
-async function handleRemediationScript(payload: CommandPayload<RemediationScriptParams>) {
+async function handleRemediationScript(payload: CommandPayload) {
+  // v3.4:params 不再下发,统一从 paramsJson 解析强类型对象
+  const params = JSON.parse(payload.paramsJson) as RemediationScriptParams;
+
+  // 环境信息(跨运行时统一,来自 §8.5 detectPlatform + getAppVersion)
+  const clientPlatform = detectPlatform();   // 'windows' | 'mac' | 'linux' | 'unknown'
+  const clientVersion = getAppVersion();    // e.g. '3.2.1'
+
   // 1. 过期校验(±60s 时钟容忍,见 FAQ Q8)
   if (Date.now() > payload.expiresAt + 60_000) {
     reportReceipt(payload, { success: false, errorMessage: 'EXPIRED' });
@@ -166,13 +188,21 @@ async function handleRemediationScript(payload: CommandPayload<RemediationScript
     return;
   }
 
-  // 3. 平台匹配
-  if (!platformMatches(payload.params.platform)) {
-    return; // 本平台不匹配,静默忽略(误:§5.6 要求主动上报 UNDELIVERED)
+  // 3. 平台匹配(不匹配→上报 UNDELIVERED)
+  if (!matchesPlatform(params.platform, clientPlatform)) {
+    reportReceipt(payload, {
+      success: null,
+      errorMessage: `PLATFORM_MISMATCH: client=${clientPlatform}, required=${params.platform}`,
+    });
+    return;
   }
 
-  // 4. 版本匹配(可选)
-  if (!versionInRange(currentVersion, payload.params.fromVersion, payload.params.toVersion)) {
+  // 4. 版本匹配(不匹配→上报 UNDELIVERED)
+  if (!matchesVersionRange(params.fromVersion, params.toVersion, clientVersion)) {
+    reportReceipt(payload, {
+      success: null,
+      errorMessage: `VERSION_MISMATCH: client=${clientVersion}, range=${params.fromVersion}~${params.toVersion}`,
+    });
     return;
   }
 
@@ -209,58 +239,15 @@ async function handleRemediationScript(payload: CommandPayload<RemediationScript
 }
 ```
 
-### 5.6 平台/版本不匹配:主动上报 UNDELIVERED(不要静默丢弃)
-
-```ts
-async function handleRemediationScript(payload: CommandPayload<RemediationScriptParams>) {
-  // clientPlatform 取自 §8.6 的 detectPlatform(),跨运行时统一返回 'windows' | 'mac' | 'linux' | 'unknown'
-  const clientPlatform = detectPlatform();
-  const clientVersion = getAppVersion();                // e.g. '3.2.1'
-
-  // 1. 平台不匹配
-  if (!matchesPlatform(params.platform, clientPlatform)) {
-    await reportReceipt({
-      dispatchId: payload.commandId,
-      action: 'REMEDIATION_SCRIPT',
-      scriptCode: params.code,
-      success: null,                                   // ← 显式 null
-      costMs: 0,
-      errorMessage: `PLATFORM_MISMATCH: client=${clientPlatform}, required=${params.platform}`,
-    });
-    return;
-  }
-
-  // 2. 版本不匹配
-  if (!matchesVersionRange(params.fromVersion, params.toVersion, clientVersion)) {
-    await reportReceipt({
-      dispatchId: payload.commandId,
-      action: 'REMEDIATION_SCRIPT',
-      scriptCode: params.code,
-      success: null,
-      costMs: 0,
-      errorMessage: `VERSION_MISMATCH: client=${clientVersion}, range=${params.fromVersion}~${params.toVersion}`,
-    });
-    return;
-  }
-
-  // 3. 过期
-  if (Date.now() > payload.expiresAt + 60_000) {
-    await reportReceipt({ ...payload, success: false, errorMessage: 'EXPIRED' });
-    return;
-  }
-
-  // ... 进入正常派发(签名校验 + 沙箱执行 + 上报回执)
-}
-```
-
-> ⚠️ **注意**:`success: null` 必须显式传,**不要传 `false`**(否则会被服务端归为 FAILED,不是 UNDELIVERED)。
-
 ---
 
 ## 六、FORCE_EXIT handler
 
 ```ts
-async function handleForceExit(payload: CommandPayload<ForceExitParams>) {
+async function handleForceExit(payload: CommandPayload) {
+  // v3.4:params 不再下发,统一从 paramsJson 解析强类型对象
+  const params = JSON.parse(payload.paramsJson) as ForceExitParams;
+
   if (Date.now() > payload.expiresAt) {
     reportReceipt(payload, { success: false, errorMessage: 'EXPIRED' });
     return;
@@ -271,7 +258,7 @@ async function handleForceExit(payload: CommandPayload<ForceExitParams>) {
     return;
   }
 
-  const { delaySec = 30, userMessage = '管理员已强制您退出登录' } = payload.params;
+  const { delaySec = 30, userMessage = '管理员已强制您退出登录' } = params;
 
   // 幂等去重
   if (localStorage.getItem(`force_exit_${payload.commandId}`)) return;
@@ -331,7 +318,10 @@ async function logout(): Promise<void> {
 ## 七、KICK_OFFLINE handler
 
 ```ts
-async function handleKickOffline(payload: CommandPayload<KickOfflineParams>) {
+async function handleKickOffline(payload: CommandPayload) {
+  // v3.4:params 不再下发,统一从 paramsJson 解析强类型对象
+  const params = JSON.parse(payload.paramsJson) as KickOfflineParams;
+
   if (Date.now() > payload.expiresAt) {
     reportReceipt(payload, { success: false, errorMessage: 'EXPIRED' });
     return;
@@ -355,7 +345,7 @@ async function handleKickOffline(payload: CommandPayload<KickOfflineParams>) {
     COMPLIANCE_VIOLATION: { msg: '您的账号涉嫌违规操作,已暂时封禁', url: '/login?reason=COMPLIANCE_VIOLATION' },
   };
 
-  const { reason, userMessage } = payload.params;
+  const { reason, userMessage } = params;
   const info = reasonMap[reason] ?? { msg: userMessage || '您已被下线,请重新登录', url: '/login' };
 
   showToast(info.msg, 'warning');
@@ -645,9 +635,8 @@ function isProcessed(commandId: string): boolean {
 - [ ] 实现 `verifySignature()` (链路签名,HMAC-SHA256,6 段输入:**直接用 `payload.paramsJson`** —— v3.3 起服务端下发)
 - [ ] ~~实现 `stableStringify()` (JSON 字段字典序排序)~~ —— **v3.3 已废弃,服务端下发 paramsJson 字段,客户端零序列化责任**
 - [ ] 实现 `constantTimeEqual()` (防时序攻击)
-- [ ] `REMEDIATION_SCRIPT`: 过期校验(**+60s 容忍**)+ 签名校验 + 平台匹配 + 版本匹配 + 脚本内容签名校验(6 段输入)+ 沙箱执行 + 上报回执
-- [ ] `REMEDIATION_SCRIPT` 平台/版本不匹配时**主动上报 UNDELIVERED**(`success:null` + `errorMessage:'PLATFORM_MISMATCH'` / `'VERSION_MISMATCH'`),不静默 return — 详见 §5.6
-- [ ] `FORCE_EXIT`: 过期校验 + 签名校验 + 幂等去重 + 倒计时弹窗 + logout + 杀进程 + 上报**一笔**回执(`success:true`,USER_FORCED 不补报,服务端超时兜底)
+- [ ] `REMEDIATION_SCRIPT`: 过期校验(**+60s 容忍**)→ 签名校验 → 平台/版本匹配 → 脚本内容签名校验 → 沙箱执行 → 上报回执;平台/版本不匹配上报 UNDELIVERED(`success:null`),详见 §5
+- [ ] `FORCE_EXIT`: 过期校验 + 签名校验 + 幂等去重 + 倒计时弹窗 + logout + 杀进程 + 只报一笔 `success:true`(超时由服务端 `DispatchTimeoutScanner` 兜底,客户端不补报)
 - [ ] `KICK_OFFLINE`: 过期校验 + 签名校验 + 幂等去重 + 清凭证 + reason 路由跳转 + 上报回执
 - [ ] **SECRET 不走下发接口,改用客户端白盒混淆**(密钥拆段拼接,散在代码里) — 见 §11.1
 - [ ] 所有 handler 内 `reportReceipt()` 在失败时也必须调用
@@ -657,7 +646,13 @@ function isProcessed(commandId: string): boolean {
 ## 十、FAQ
 
 **Q1:FORCE_EXIT 倒计时期间用户强制关客户端怎么办?**
-A:可以关闭,但仍需上报回执(errorMessage='USER_FORCED')。
+A:**不需要补报**。客户端只报正常退出的那一笔 `success:true`。服务端靠 `DispatchTimeoutScanner`
+(阈值默认 30 分钟)兜底:若未收到回执,自动回填 `status=TIMEOUT`。
+
+> ⚠️ `errorMessage='USER_FORCED'` 是 Phase 2 补报逻辑(用户主动关闭弹窗才算)。Phase 1
+> 当前方案:不管用户怎么退出,只报 `success:true`,超时归 TIMEOUT 由服务端处理。
+> ✅ **v3.4 已实现**:Dispatcher 下发时在 `remediation_report` 插 pending 行(success=null, status=SUCCESS)，
+> DispatchTimeoutScanner 扫描超时行并回填 TIMEOUT。
 
 **Q2:回执上报失败怎么办?**
 A:本地重试 3 次,失败则丢弃。不影响业务,但服务端审计会缺一笔。
@@ -702,7 +697,7 @@ A:四种,服务端按 `errorMessage` 前缀自动归类,客户端不用算 statu
 
 **关键约束**:
 1. UNDELIVERED 时 `success` 必须显式传 `null`,**不能传 `false`**(否则会被归为 FAILED)。
-2. UNDELIVERED 的客户端上报在 `§5.6`,见匹配函数 `matchesPlatform` / `matchesVersionRange`。
+2. UNDELIVERED 的客户端上报在 `§5`(REMEDIATION_SCRIPT handler 步骤 3/4)。
 3. TIMEOUT 由服务端定时任务 `DispatchTimeoutScanner` 回填,客户端不需要做。
 
 **Q11:密钥(SECRET)在客户端怎么注入?**
@@ -756,4 +751,4 @@ const KEY_HASH = '<哈希值,由 obfuscate_key.js 生成>';
 
 ---
 
-**最后更新**:2026-09-18 · v3.3
+**最后更新**:2026-09-18 · v3.4

@@ -34,15 +34,19 @@ export const KickOfflineReason = {
 
 export type KickOfflineReason = typeof KickOfflineReason[keyof typeof KickOfflineReason];
 
-export interface CommandPayload<T = unknown> {
+/**
+ * v3.4: the backend stopped sending the typed `params` field (@JsonIgnore).
+ * The wire payload carries params only as `paramsJson`; never read (or send)
+ * a `params` field — treat one as attacker-supplied garbage.
+ */
+export interface CommandPayload {
   commandId: string;
   action: CommandAction;
-  params: T;
   /**
-   * Server-authoritative serialized params (CLIENT_GUIDE.md v3.3 §4.2): the
-   * link signature is computed over this exact string. Clients must never
-   * re-serialize params themselves; a missing value is tampering or protocol
-   * downgrade and must be dropped.
+   * Server-authoritative serialized params (CLIENT_GUIDE.md v3.3 §4.2, v3.4
+   * pass-through of admin input): the link signature is computed over this
+   * exact string. Clients must never re-serialize params themselves; a
+   * missing value is tampering or protocol downgrade and must be dropped.
    */
   paramsJson: string;
   signature: string;

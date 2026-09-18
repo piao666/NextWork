@@ -51,8 +51,9 @@ const buildDeps = (): {
 };
 
 const buildSignedPayload = (
-  overrides: Partial<CommandPayload> & { params: Record<string, unknown> },
+  overrides: { params: Record<string, unknown> } & Partial<CommandPayload>,
 ): CommandPayload => {
+  const { params: paramsRecord, ...rest } = overrides;
   const payload: CommandPayload = {
     commandId: 'cmd-1',
     action: CommandAction.RemediationScript,
@@ -60,10 +61,11 @@ const buildSignedPayload = (
     expiresAt: NOW + 600_000,
     issuedBy: 'admin',
     mustAck: true,
-    ...overrides,
-    // v3.3: simulate the server-side authoritative serialization the
-    // signature is computed over.
-    paramsJson: JSON.stringify(overrides.params),
+    ...rest,
+    // v3.3/v3.4: simulate the server-side authoritative serialization the
+    // signature is computed over. The wire payload itself carries no `params`
+    // field (v3.4 @JsonIgnore).
+    paramsJson: JSON.stringify(paramsRecord),
   };
   payload.signature = computeLinkSignature(payload);
   return payload;
@@ -274,14 +276,18 @@ describe('handleCommand', () => {
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
-  test('executes the signed paramsJson copy when the params field is tampered (v3.3 authoritative source)', async () => {
+  test('ignores an injected params field; execution follows paramsJson (v3.4 authoritative source)', async () => {
     const { deps, runScript } = buildDeps();
     const dispatcher = createCommandDispatcher(deps);
     const payload = buildSignedPayload({ params: { ...buildSignedScriptParams() } });
 
-    // Tamper only the unsigned params field; paramsJson and the signature
-    // stay exactly as issued — the handler must run the signed script body.
-    const tampered = { ...payload, params: { ...payload.params, scriptBody: 'Write-Output evil' } };
+    // v3.4 no longer issues `params` (@JsonIgnore). A forged extra key with a
+    // malicious script body must not reach execution — only the signed
+    // paramsJson does.
+    const tampered = {
+      ...payload,
+      params: { ...JSON.parse(payload.paramsJson), scriptBody: 'Write-Output evil' },
+    } as CommandPayload;
     const result = await dispatcher.handleCommand(tampered);
 
     expect(result.status).toBe('OK');

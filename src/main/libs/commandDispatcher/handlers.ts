@@ -63,9 +63,10 @@ const RECEIPT_ERROR_LIMIT = 512;
 const COMMAND_ID_LIMIT = 128;
 
 /**
- * v3.3: paramsJson is the authoritative, signed param source. Execution must
- * always use the parsed paramsJson value — a tampered `params` field with an
- * untouched paramsJson/signature would otherwise bypass the signature check.
+ * v3.3/v3.4: paramsJson is the authoritative, signed param source — the
+ * backend no longer sends a typed `params` field at all (@JsonIgnore). A
+ * `params` key that still shows up on the wire is attacker-supplied and must
+ * never reach execution; always use the parsed paramsJson value.
  */
 const authoritativeParamsOf = (payload: CommandPayload): unknown =>
   JSON.parse(payload.paramsJson);
@@ -113,10 +114,10 @@ const isValidCommandPayload = (payload: unknown): payload is CommandPayload => {
     candidate.paramsJson.length > 0 &&
     typeof candidate.expiresAt === 'number' &&
     typeof candidate.issuedBy === 'string' &&
-    typeof candidate.mustAck === 'boolean' &&
-    candidate.params !== null &&
-    typeof candidate.params === 'object' &&
-    !Array.isArray(candidate.params)
+    typeof candidate.mustAck === 'boolean'
+    // v3.4: no `params` requirement — the backend stopped sending it
+    // (@JsonIgnore). Extra unknown keys (including a fake `params`) are
+    // ignored: only the signed paramsJson is ever parsed.
   );
 };
 
@@ -277,8 +278,8 @@ export const createCommandDispatcher = (deps: CommandDispatcherDeps) => {
       return { status: CommandHandleStatus.BadSignature };
     }
 
-    // v3.3: verify against paramsJson, execute what paramsJson says — never
-    // the (unsigned) params field.
+    // v3.4: the wire payload carries no `params` field anymore; execution
+    // reads exactly what the signed paramsJson says.
     let authoritativeParams: unknown;
     try {
       authoritativeParams = authoritativeParamsOf(payload);

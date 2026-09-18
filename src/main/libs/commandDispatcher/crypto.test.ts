@@ -15,7 +15,6 @@ import {
 const buildPayload = (overrides: Partial<CommandPayload> = {}): CommandPayload => ({
   commandId: 'cmd-1',
   action: 'FORCE_EXIT',
-  params: { delaySec: 30 },
   paramsJson: '{"delaySec":30}',
   signature: '',
   expiresAt: 1_900_000_000_000,
@@ -95,12 +94,13 @@ describe('verifyLinkSignature', () => {
     expect(verifyLinkSignature(tamperedParamsJson)).toBe(false);
   });
 
-  test('a tampered params field with untouched paramsJson still verifies (execution uses paramsJson)', () => {
-    // v3.3: the signature covers paramsJson, not params. A tampered params
-    // field is neutralized because handlers execute the parsed paramsJson.
+  test('an injected params field is ignored by verification (v3.4: the field is no longer issued)', () => {
+    // v3.4 stopped sending `params` (@JsonIgnore). The signature covers
+    // paramsJson only, so a forged extra `params` key changes nothing — and
+    // handlers execute the parsed paramsJson, never that key.
     const payload = buildPayload();
     payload.signature = computeLinkSignature(payload);
-    const tampered = buildPayload({ ...payload, params: { delaySec: 60 } });
+    const tampered = { ...payload, params: { delaySec: 60 } } as CommandPayload;
     expect(verifyLinkSignature(tampered)).toBe(true);
   });
 
