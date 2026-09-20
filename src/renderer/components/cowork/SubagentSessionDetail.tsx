@@ -83,6 +83,19 @@ const SubagentSessionDetail: React.FC<SubagentSessionDetailProps> = ({ subagent,
     return getSubagentDisplayName(subagent, agents);
   }, [agents, subagent]);
 
+  // 回复区头部行（头像+名字）：优先取绑定的数字员工，取不到时用展示名兜底。
+  const headerAgent = useMemo(() => {
+    const matched = subagent.agentId
+      ? agents.find((agent) => agent.id === subagent.agentId)
+      : undefined;
+    if (matched) return matched;
+    return {
+      id: subagent.agentId?.trim() || subagent.id,
+      name: displayTitle,
+      icon: '',
+    };
+  }, [agents, subagent, displayTitle]);
+
   // When messages are empty but task exists, synthesize a user message so
   // the view shows the initial prompt instead of "暂无对话记录"
   const effectiveMessages = useMemo(() => {
@@ -172,6 +185,7 @@ const SubagentSessionDetail: React.FC<SubagentSessionDetailProps> = ({ subagent,
             messages={effectiveMessages}
             isStreaming={status === 'running'}
             readOnly={true}
+            headerAgent={headerAgent}
           />
         )}
       </div>

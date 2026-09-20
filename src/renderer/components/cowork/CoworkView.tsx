@@ -68,6 +68,7 @@ import CoworkSessionDetail from './CoworkSessionDetail';
 import { createDirectTypewriter } from './directTypewriter';
 import { reportPromptTemplateAction } from './promptAnalytics';
 import { buildCoworkSystemPrompt } from './skillSystemPrompt';
+import { useStyleDebugState } from './StyleDebugToggle';
 
 const BRAND_SKILLS_CONFIG = [
   { id: 'frontend-design', legacyIds: [] as string[] },
@@ -168,12 +169,24 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   const currentSession = useSelector(selectCurrentSession);
   const sessionNavigationTargetId = useSelector(selectSessionNavigationTargetId);
   const isStreaming = useSelector(selectIsStreaming);
+  // 样式调试假会话（仅 dev 生效，生产恒为 null）。
+  const styleDebug = useStyleDebugState();
+  // 取稳定字段：hook 每次 render 返回新对象，整个当依赖会让下面的比较失效。
+  const styleDebugEnabled = styleDebug.enabled;
+  const toggleStyleDebug = styleDebug.toggle;
   const isLoggedIn = useSelector((state: RootState) => state.auth.isLoggedIn);
-  const currentSessionIdRef = useRef<string | null>(null);
+  const currentSessionIdRef = useRef<string | null>(currentSession?.id ?? null);
 
   useEffect(() => {
-    currentSessionIdRef.current = currentSession?.id ?? null;
-  }, [currentSession?.id]);
+    const previousId = currentSessionIdRef.current;
+    const nextId = currentSession?.id ?? null;
+    currentSessionIdRef.current = nextId;
+    // 调试态下假会话会接管会话数据源，点会话列表切换看起来「切不动」——
+    // 用户真的换了会话就自动退出调试态（重挂载时 previous 有初值，不会误关）。
+    if (styleDebugEnabled && nextId !== previousId) {
+      toggleStyleDebug();
+    }
+  }, [currentSession?.id, styleDebugEnabled, toggleStyleDebug]);
   const config = useSelector(selectCoworkConfig);
 
   const activeSkillIds = useSelector((state: RootState) => state.skill.activeSkillIds);
@@ -1635,10 +1648,14 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       )}
       {isEngineReady && <SkinAmbientEffects visible={!shouldPresentConversation} />}
 
-      {currentSession ? (
+      {/* 样式调试悬浮条由 App 统一渲染：除假会话外它还要管确认弹窗的形态，
+          那些弹窗可能在任意页弹出，挂在这一层就会看不到条。 */}
+
+      {(currentSession || styleDebug.payload) ? (
         <div className="relative z-10 flex-1 flex flex-col h-full">
           {engineStatusBanner}
           <CoworkSessionDetail
+            debugPayload={styleDebug.payload}
             onManageSkills={() => onShowSkills?.()}
             onManageKits={() => onShowKits?.()}
             onContinue={handleContinueSession}

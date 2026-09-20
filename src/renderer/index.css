@@ -103,7 +103,7 @@ blockquote {
 }
 
 .artifact-preview-card-group {
-  background-color: #ffffff;
+  background-color: #f2f2f2;
 }
 
 .dark .artifact-preview-card-group {
@@ -115,7 +115,7 @@ blockquote {
 }
 
 .artifact-preview-card-row:hover {
-  background-color: #fbfbfb;
+  background-color: #e6e6e6;
 }
 
 .dark .artifact-preview-card-row:hover {

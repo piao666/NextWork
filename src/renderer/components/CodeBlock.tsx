@@ -641,6 +641,54 @@ const oneLightHighlightStyle = HighlightStyle.define([
   { tag: t.invalid, color: '#ca1243' },
 ]);
 
+/**
+ * Diff 视图专用色板 —— 对齐 GitHub 提交 diff 的显示效果：
+ * 标签/实体绿、字符串深蓝、属性名蓝、关键字红、注释灰，代码正文近黑。
+ * 只作用于 merge diff 块，普通代码块仍走 One Light / One Dark。
+ */
+const githubDiffLightHighlightStyle = HighlightStyle.define([
+  { tag: [t.name, t.tagName, t.typeName, t.className, t.namespace], color: '#116329' },
+  { tag: [t.propertyName, t.attributeName], color: '#0550ae' },
+  { tag: t.keyword, color: '#cf222e' },
+  { tag: [t.string, t.special(t.string), t.attributeValue], color: '#0a3069' },
+  { tag: [t.number, t.atom, t.bool, t.color, t.constant(t.name), t.standard(t.name)], color: '#0550ae' },
+  { tag: [t.variableName, t.special(t.variableName), t.changed, t.annotation, t.modifier, t.self], color: '#953800' },
+  { tag: [t.function(t.variableName), t.labelName], color: '#8250df' },
+  { tag: [t.operator, t.operatorKeyword, t.escape, t.regexp], color: '#0550ae' },
+  { tag: [t.link, t.url], color: '#0969da', textDecoration: 'underline' },
+  { tag: [t.definition(t.name), t.separator], color: '#24292f' },
+  { tag: [t.meta, t.comment, t.processingInstruction], color: '#6e7781' },
+  { tag: t.heading, fontWeight: 'bold', color: '#0550ae' },
+  { tag: t.strong, fontWeight: 'bold' },
+  { tag: t.emphasis, fontStyle: 'italic' },
+  { tag: t.strikethrough, textDecoration: 'line-through' },
+  { tag: t.inserted, color: '#116329' },
+  { tag: t.deleted, color: '#82071e' },
+  { tag: t.invalid, color: '#cf222e' },
+]);
+
+/** GitHub Dark 版本的 diff 色板（深色模式）。 */
+const githubDiffDarkHighlightStyle = HighlightStyle.define([
+  { tag: [t.name, t.tagName, t.typeName, t.className, t.namespace], color: '#7ee787' },
+  { tag: [t.propertyName, t.attributeName], color: '#79c0ff' },
+  { tag: t.keyword, color: '#ff7b72' },
+  { tag: [t.string, t.special(t.string), t.attributeValue], color: '#a5d6ff' },
+  { tag: [t.number, t.atom, t.bool, t.color, t.constant(t.name), t.standard(t.name)], color: '#79c0ff' },
+  { tag: [t.variableName, t.special(t.variableName), t.changed, t.annotation, t.modifier, t.self], color: '#ffa657' },
+  { tag: [t.function(t.variableName), t.labelName], color: '#d2a8ff' },
+  { tag: [t.operator, t.operatorKeyword, t.escape, t.regexp], color: '#79c0ff' },
+  { tag: [t.link, t.url], color: '#a5d6ff', textDecoration: 'underline' },
+  { tag: [t.definition(t.name), t.separator], color: '#c9d1d9' },
+  { tag: [t.meta, t.comment, t.processingInstruction], color: '#8b949e' },
+  { tag: t.heading, fontWeight: 'bold', color: '#79c0ff' },
+  { tag: t.strong, fontWeight: 'bold' },
+  { tag: t.emphasis, fontStyle: 'italic' },
+  { tag: t.strikethrough, textDecoration: 'line-through' },
+  { tag: t.inserted, color: '#7ee787' },
+  { tag: t.deleted, color: '#ffdcd7' },
+  { tag: t.invalid, color: '#ff7b72' },
+]);
+
 const baseTheme = EditorView.theme({
   '&': {
     fontSize: 'var(--lobster-code-font-size)',
@@ -788,11 +836,12 @@ const darkThemeExt = EditorView.theme({
   '&.cm-focused .cm-selectionBackground, .cm-selectionBackground': {
     backgroundColor: 'color-mix(in srgb, var(--lobster-primary) 30%, transparent) !important',
   },
+  // 增删底色（设计稿）：新增 #06BC64、删除 #FFEFF0，深色下同色相降透明度
   '.cm-deletedChunk .cm-line, .cm-changedChunk .cm-deletedLine': {
-    backgroundColor: 'rgba(255,80,80,0.18)',
+    backgroundColor: 'rgba(255,239,240,0.10)',
   },
   '.cm-insertedChunk .cm-line, .cm-changedChunk .cm-insertedLine': {
-    backgroundColor: 'rgba(60,200,100,0.15)',
+    backgroundColor: 'rgba(6,188,100,0.20)',
   },
   '.cm-indent-markers': {
     '--indent-marker-bg-color': 'rgba(255,255,255,0.08)',
@@ -804,6 +853,13 @@ const darkThemeExt = EditorView.theme({
 const syntaxHighlightExt = (isDark: boolean): Extension =>
   syntaxHighlighting(isDark ? oneDarkHighlightStyle : oneLightHighlightStyle);
 
+/**
+ * Diff 块专用高亮 —— 走 GitHub 提交 diff 的色板（标签绿 / 字符串深蓝 / 关键字红）。
+ * 普通代码块仍用 One Light / One Dark，两者互不影响。
+ */
+const diffSyntaxHighlightExt = (isDark: boolean): Extension =>
+  syntaxHighlighting(isDark ? githubDiffDarkHighlightStyle : githubDiffLightHighlightStyle);
+
 const lightThemeExt = EditorView.theme({
   '&': { backgroundColor: 'transparent', color: '#383a42' },
   '.cm-gutters': { backgroundColor: 'transparent', color: 'var(--lobster-text-muted)' },
@@ -811,10 +867,10 @@ const lightThemeExt = EditorView.theme({
     backgroundColor: 'color-mix(in srgb, var(--lobster-primary) 16%, transparent) !important',
   },
   '.cm-deletedChunk .cm-line, .cm-changedChunk .cm-deletedLine': {
-    backgroundColor: 'rgba(220,40,40,0.12)',
+    backgroundColor: '#FFEFF0',
   },
   '.cm-insertedChunk .cm-line, .cm-changedChunk .cm-insertedLine': {
-    backgroundColor: 'rgba(30,160,60,0.12)',
+    backgroundColor: 'rgba(6,188,100,0.12)',
   },
   '.cm-indent-markers': {
     '--indent-marker-bg-color': 'rgba(0,0,0,0.08)',
@@ -1125,7 +1181,7 @@ const DiffView: React.FC<DiffViewProps> = ({ original, modified, langSupport, is
     const exts: Extension[] = [
       baseTheme,
       isDark ? darkThemeExt : lightThemeExt,
-      syntaxHighlightExt(isDark),
+      diffSyntaxHighlightExt(isDark),
       EditorView.editable.of(false),
       unifiedMergeView({
         original,

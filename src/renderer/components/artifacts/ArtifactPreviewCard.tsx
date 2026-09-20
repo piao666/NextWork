@@ -1,5 +1,5 @@
 import { ArrowTopRightOnSquareIcon } from '@heroicons/react/20/solid';
-import { ChevronDownIcon, FolderIcon, ShareIcon } from '@heroicons/react/24/outline';
+import { FolderIcon } from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useDispatch } from 'react-redux';
@@ -406,8 +406,8 @@ const ArtifactPreviewCard: React.FC<ArtifactPreviewCardProps> = ({
   const canShare = ENABLE_OFFICIAL_SHARE_ENTRY &&
     Boolean(artifactFileShare) &&
     isArtifactFileShareable(artifact, { localServiceDirectory });
-  const cardClassName = 'artifact-preview-card-row group flex min-h-[58px] items-center gap-3 px-4 py-3 transition-colors w-full text-left';
-  const iconClassName = 'w-5 h-5';
+  const cardClassName = 'artifact-preview-card-row group flex min-h-[66px] items-center gap-3 px-4 py-3 transition-colors w-full text-left';
+  const iconClassName = 'h-full w-full';
   const localServiceUrl = artifact.type === ArtifactTypeValue.LocalService
     ? artifact.url || artifact.content
     : '';
@@ -439,7 +439,7 @@ const ArtifactPreviewCard: React.FC<ArtifactPreviewCardProps> = ({
           descriptor={descriptor}
           subtitle={subtitle}
           subtitleTitle={effectiveLocalServiceDirectory || undefined}
-          iconContainerClassName="flex-shrink-0 w-8 h-8 rounded-md bg-surface dark:bg-white/[0.04] flex items-center justify-center"
+          iconContainerClassName="flex-shrink-0 w-6 h-6 flex items-center justify-center px-0.5"
           iconClassName={iconClassName}
           titleClassName="text-sm font-medium text-foreground truncate"
           subtitleClassName="text-xs text-secondary truncate"
@@ -468,20 +468,28 @@ const ArtifactPreviewCard: React.FC<ArtifactPreviewCardProps> = ({
               return nextOpen;
             });
           }}
-          className="ml-auto inline-flex h-9 min-w-[96px] flex-shrink-0 items-center justify-center gap-1 rounded-lg border border-border bg-transparent px-3 text-sm font-medium text-foreground transition-colors hover:bg-surface"
+          className="ml-auto inline-flex h-9 min-w-[96px] flex-shrink-0 items-center justify-center gap-1 rounded-lg border-[0.5px] border-[#B5B5B5] bg-transparent px-3 text-sm font-medium text-foreground transition-colors hover:bg-[#D8D8D8]"
           aria-label={t('artifactPreviewCardOpenWith')}
         >
+          <i
+            className="iconfont icon-NW_icon_dakaifangshi"
+            style={{ fontSize: 16, lineHeight: 1 }}
+            aria-hidden="true"
+          />
           <span>{t('artifactPreviewCardOpenWith')}</span>
-          <ChevronDownIcon className="w-3.5 h-3.5" />
         </button>
         {canShare && (
           <button
             type="button"
             onClick={handleShareClick}
-            className="inline-flex h-9 min-w-[82px] flex-shrink-0 items-center justify-center gap-1.5 rounded-lg border border-border bg-transparent px-3 text-sm font-medium text-foreground transition-colors hover:bg-surface"
+            className="inline-flex h-9 min-w-[82px] flex-shrink-0 items-center justify-center gap-1.5 rounded-lg border-[0.5px] border-[#B5B5B5] bg-transparent px-3 text-sm font-medium text-foreground transition-colors hover:bg-[#D8D8D8]"
             aria-label={t('htmlShare')}
           >
-            <ShareIcon className="h-4 w-4" />
+            <i
+              className="iconfont icon-NC_icon_dakaixinyeqian"
+              style={{ fontSize: 16, lineHeight: 1 }}
+              aria-hidden="true"
+            />
             <span>{t('htmlShare')}</span>
           </button>
         )}
@@ -521,7 +529,7 @@ const ArtifactPreviewCard: React.FC<ArtifactPreviewCardProps> = ({
           descriptor={descriptor}
           subtitle={subtitle}
           subtitleTitle={effectiveLocalServiceDirectory || undefined}
-          iconContainerClassName="flex-shrink-0 w-8 h-8 rounded-md bg-surface dark:bg-white/[0.04] flex items-center justify-center"
+          iconContainerClassName="flex-shrink-0 w-6 h-6 flex items-center justify-center px-0.5"
           iconClassName={iconClassName}
           contentClassName="flex-1 min-w-0"
           titleClassName="text-sm font-medium text-foreground truncate"
@@ -537,10 +545,14 @@ const ArtifactPreviewCard: React.FC<ArtifactPreviewCardProps> = ({
         <button
           type="button"
           onClick={handleShareClick}
-          className="inline-flex h-9 min-w-[82px] flex-shrink-0 items-center justify-center gap-1.5 rounded-lg border border-border bg-transparent px-3 text-sm font-medium text-foreground transition-colors hover:bg-surface"
+          className="inline-flex h-9 min-w-[82px] flex-shrink-0 items-center justify-center gap-1.5 rounded-lg border-[0.5px] border-[#B5B5B5] bg-transparent px-3 text-sm font-medium text-foreground transition-colors hover:bg-[#D8D8D8]"
           aria-label={t('htmlShare')}
         >
-          <ShareIcon className="h-4 w-4" />
+          <i
+            className="iconfont icon-NC_icon_dakaixinyeqian"
+            style={{ fontSize: 16, lineHeight: 1 }}
+            aria-hidden="true"
+          />
           <span>{t('htmlShare')}</span>
         </button>
       )}

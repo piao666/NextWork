@@ -107,13 +107,10 @@ import { setActiveSkillIds, setSkills, toggleActiveSkill } from '../../store/sli
 import { CoworkCollaborationMode, CoworkImageAttachment } from '../../types/cowork';
 import type { MediaAttachmentRef } from '../../types/mediaGeneration';
 import { Skill } from '../../types/skill';
-import { isAgentImageAvatar } from '../../utils/agentAvatar';
-import { getAgentDisplayName, isDefaultAgentId } from '../../utils/agentDisplay';
+import { getAgentDisplayName } from '../../utils/agentDisplay';
 import { applyOptimisticGoalCommand } from '../../utils/goalCommand';
 import { resolveOpenClawModelRef, toOpenClawModelRef } from '../../utils/openclawModelRef';
 import { getCompactFolderName } from '../../utils/path';
-import AgentAvatarIcon from '../agent/AgentAvatarIcon';
-import RecoverableAgentImageAvatar from '../agent/RecoverableAgentImageAvatar';
 import type { BrowserAnnotationPayload } from '../artifacts';
 import {
   ACTIVE_CONTEXT_BADGE_BUTTON_CLASS,
@@ -140,6 +137,7 @@ import ModelSelector, {
 } from '../ModelSelector';
 import { ActiveSkillBadge, SkillsPopover } from '../skills';
 import Tooltip, { TooltipPosition } from '../ui/Tooltip';
+import AgentContextAvatar, { type AgentSelectorOption } from './AgentContextAvatar';
 import {
   resolveAgentModelSelection,
   resolveEffectiveModel,
@@ -490,51 +488,6 @@ const getGoalStatusLabel = (goal: CoworkGoal): string => {
 const getGoalSummary = (goal: CoworkGoal): string => {
   const usage = formatCoworkGoalUsage(goal);
   return [getGoalStatusLabel(goal), usage].filter(Boolean).join(' · ');
-};
-
-interface AgentSelectorOption {
-  id: string;
-  name?: string;
-  icon?: string;
-  enabled?: boolean;
-}
-
-const AgentContextAvatar: React.FC<{ agent: AgentSelectorOption; className?: string }> = ({ agent, className = 'h-4 w-4' }) => {
-  if (isDefaultAgentId(agent.id)) {
-    return (
-      <div className={`rounded-full relative overflow-hidden bg-white flex-shrink-0 ${className}`}>
-        <img
-          src={import.meta.env.BASE_URL + 'main-avatar.png'}
-          alt={getAgentDisplayName(agent)}
-          className="h-full w-full block object-cover rounded-full"
-          draggable={false}
-        />
-      </div>
-    );
-  }
-
-  if (isAgentImageAvatar(agent.icon)) {
-    return (
-      <div className={`rounded-full relative overflow-hidden bg-white border border-white dark:border-white flex-shrink-0 ${className}`}>
-        <RecoverableAgentImageAvatar
-          agentId={agent.id}
-          icon={agent.icon}
-          alt={getAgentDisplayName(agent)}
-          className="h-full w-full block object-cover rounded-full"
-        />
-      </div>
-    );
-  }
-
-  return (
-    <AgentAvatarIcon
-      value={agent.icon}
-      className={className}
-      iconClassName={className}
-      legacyClassName="text-[13px]"
-      fallbackText={getAgentDisplayName(agent).trim().slice(0, 1).toUpperCase() || 'A'}
-    />
-  );
 };
 
 export interface CoworkPromptInputRef {

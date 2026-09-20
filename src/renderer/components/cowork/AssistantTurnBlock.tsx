@@ -22,6 +22,7 @@ import type {
   CoworkMessageMetadata,
   SubagentSessionSummary,
 } from '../../types/cowork';
+import { getAgentDisplayName, isDefaultAgentId } from '../../utils/agentDisplay';
 import { revealLocalPathWithToast } from '../../utils/localFileActions';
 import { ArtifactPreviewCard } from '../artifacts';
 import AbnormalIcon from '../icons/AbnormalIcon';
@@ -29,7 +30,9 @@ import ExclamationTriangleIcon from '../icons/ExclamationTriangleIcon';
 import InformationCircleIcon from '../icons/InformationCircleIcon';
 import MarkdownContent from '../MarkdownContent';
 import ActivityGroupBlock from './ActivityGroupBlock';
+import AgentContextAvatar, { type AgentSelectorOption } from './AgentContextAvatar';
 import AssistantMessageItem from './AssistantMessageItem';
+import AssistantMessageMeta from './AssistantMessageMeta';
 import EnginePreparingPanel from './EnginePreparingPanel';
 import MediaPollingIndicator from './MediaPollingIndicator';
 import { MessageCopyButton } from './MessageActionButton';
@@ -40,6 +43,7 @@ import {
   type ConversationTurn,
   COWORK_DETAIL_CONTENT_CLASS,
   COWORK_DETAIL_GUTTER_CLASS,
+  getActivityGroupHeaderLabel,
   getContextCompactionMessageLabel,
   getMediaCompletionDisplayText,
   getRetainedMediaPollCount,
@@ -384,6 +388,31 @@ const MediaImageInline: React.FC<{ artifacts: Artifact[] }> = ({ artifacts }) =>
 
 // ── AssistantTurnBlock ───────────────────────────────────────────────────────
 
+/** 默认（非数字员工）回复方的展示名，与 brandText 的品牌替换口径一致。 */
+const ASSISTANT_DEFAULT_HEADER_NAME = '企业AI工作台';
+
+/**
+ * 回复区头部行：头像 24×24 + 名字（行高 22）。
+ * 数字员工会话显示数字员工名与头像，其余显示「企业AI工作台」+ 主头像。
+ */
+const AssistantTurnHeader: React.FC<{ agent: AgentSelectorOption }> = ({ agent }) => {
+  const name = isDefaultAgentId(agent.id)
+    ? ASSISTANT_DEFAULT_HEADER_NAME
+    : getAgentDisplayName(agent);
+  return (
+    <div className="flex items-center gap-2">
+      <AgentContextAvatar
+        agent={agent}
+        className="h-6 w-6"
+        iconClassName="h-4 w-4"
+      />
+      <span className="min-w-0 truncate text-sm font-medium leading-[22px] text-foreground">
+        {name}
+      </span>
+    </div>
+  );
+};
+
 const AssistantTurnBlock: React.FC<{
   turn: ConversationTurn;
   artifacts?: Artifact[];
@@ -401,6 +430,11 @@ const AssistantTurnBlock: React.FC<{
   renderToolGroupFooter?: (group: ToolGroupItem) => React.ReactNode;
   showTypingIndicator?: boolean;
   /**
+   * 回复方（数字员工或默认主 agent）。传入即在该轮回复顶部渲染
+   * 「头像 24×24 + 名字」头部行（未绑数字员工时显示「企业AI工作台」）。
+   */
+  headerAgent?: AgentSelectorOption | null;
+  /**
    * 引擎还在启动窗口期（消息正排队等引擎就绪）。此时把跳动的圆点换成
    * "环境准备中"面板 —— 冷启动要 20～40 秒，只转圈会被当成卡死。
    */
@@ -411,6 +445,11 @@ const AssistantTurnBlock: React.FC<{
   showActivityIndicator?: boolean;
   isStreamingTurn?: boolean;
   completedGoal?: CoworkGoal | null;
+  /**
+   * 已被输入框上方错误条接管的错误消息 id。这条错误不在对话流里再重复一遍
+   * （历史里的老错误不受影响，仍照常显示）。
+   */
+  suppressedMessageId?: string | null;
 }> = ({
   turn,
   artifacts,
@@ -427,6 +466,7 @@ const AssistantTurnBlock: React.FC<{
   onAdjustPlan,
   renderToolGroupFooter,
   showTypingIndicator = false,
+  headerAgent = null,
   enginePreparing = false,
   activityTimeline = [],
   subagents = [],
@@ -434,6 +474,7 @@ const AssistantTurnBlock: React.FC<{
   showActivityIndicator = false,
   isStreamingTurn = false,
   completedGoal,
+  suppressedMessageId = null,
 }) => {
   const [artifactCardsExpanded, setArtifactCardsExpanded] = useState(false);
   const visibleAssistantItems = getVisibleAssistantItems(turn.assistantItems);
@@ -445,6 +486,20 @@ const AssistantTurnBlock: React.FC<{
     () => chunkConsolidatedItemsForDisplay(consolidatedItems),
     [consolidatedItems],
   );
+  // 「深度思考」折叠组（只含思考项）不在原位置渲染 —— 它要落在本轮正文与底部
+  // meta 行（复制 / 分叉 / 模型名 / 时间）之间，由承接消息的 belowContentSlot 输出。
+  const indexedChunks = displayChunks.map((chunk, index) => ({ chunk, index }));
+  const isThoughtGroupChunk = (chunk: typeof displayChunks[number]): boolean => (
+    chunk.kind === 'activity_group'
+    && getActivityGroupHeaderLabel(chunk.entries.map((entry) => entry.item))
+      === i18nService.t('coworkActivityThoughtProcess')
+  );
+  const inlineChunks = indexedChunks.filter(({ chunk }) => !isThoughtGroupChunk(chunk));
+  const thoughtGroupChunks = indexedChunks.flatMap(({ chunk, index }) => (
+    isThoughtGroupChunk(chunk) && chunk.kind === 'activity_group' ? [{ chunk, index }] : []
+  ));
+  // 渲染期标记：思考组只被一条消息承接；没有消息承接时兜底渲染在内容末尾。
+  let thoughtGroupSettled = false;
   const activityMessages = useMemo(() => consolidatedItems.flatMap((item) => (
     item.type === 'tool_group'
       ? [item.group.toolUse, ...(item.group.toolResult ? [item.group.toolResult] : [])]
@@ -469,6 +524,34 @@ const AssistantTurnBlock: React.FC<{
     return artifactCardsExpanded ? artifactCards : artifactCards.slice(0, 3);
   }, [artifactCards, artifactCardsExpanded]);
   const hiddenArtifactCardCount = Math.max(0, artifactCards.length - visibleArtifactCards.length);
+  // 本轮的 meta 行（复制 / 分叉 / 模型名 / 时间）不贴在正文下面 —— 设计上它排在整轮
+  // 结果（正文、思考组、产物卡片）之后，因此轮到哪条消息承接就由这里定，正文里 defer 掉。
+  const deferredMetaTarget = useMemo(() => {
+    if (!showCopyButtons) return null;
+    for (let index = consolidatedItems.length - 1; index >= 0; index -= 1) {
+      const item = consolidatedItems[index];
+      if (item.type !== 'assistant') continue;
+      if (item.message.metadata?.isThinking || item.message.metadata?.isCommentary) continue;
+      if (isDuplicateGeneratedVideoAssistantMessage(item.message, videoPathArtifacts)) continue;
+      const laterItems = consolidatedItems.slice(index + 1);
+      // 后面还有工具组时正文归 CommentaryBlock，那条消息不承接 meta 行。
+      if (laterItems.some((laterItem) => (
+        laterItem.type === 'tool_group' || laterItem.type === 'media_polling_group'
+      ))) continue;
+      // 整条消息只有内联图片产出时走 MediaImageInline，同样没有 meta 行。
+      const imageArtifacts = artifacts?.filter(artifact => (
+        artifact.type === 'image' && artifact.messageId === item.message.id
+      ));
+      if (imageArtifacts && imageArtifacts.length > 0
+        && !item.message.content.replace(/\s*MEDIA\s*/gi, '').trim()) continue;
+      return {
+        message: item.message,
+        turnMetadata: item.message.metadata as CoworkMessageMetadata,
+        hasAssistantAfter: laterItems.some((laterItem) => laterItem.type === 'assistant'),
+      };
+    }
+    return null;
+  }, [artifacts, consolidatedItems, showCopyButtons, videoPathArtifacts]);
   const retainedMediaPollCountsRef = useRef<Map<string, number>>(new Map());
   const currentMediaPollCounts = useMemo(
     () => collectMediaPollCounts(consolidatedItems),
@@ -602,6 +685,10 @@ const AssistantTurnBlock: React.FC<{
     items: typeof consolidatedItems,
     options: { initiallyExpanded?: boolean; compact?: boolean } = {},
   ) => {
+    // 已被输入框上方的错误条接管的错误消息，不在对话流里重复渲染。
+    const itemMessageId = 'message' in item && item.message ? item.message.id : null;
+    if (itemMessageId && itemMessageId === suppressedMessageId) return null;
+
     if (item.type === 'media_polling_group') {
       const nextItem = items[index + 1];
       const isLastInSequence = !nextItem || (nextItem.type !== 'tool_group' && nextItem.type !== 'media_polling_group');
@@ -653,6 +740,8 @@ const AssistantTurnBlock: React.FC<{
       const hasAssistantAfter = items
         .slice(index + 1)
         .some(laterItem => laterItem.type === 'assistant');
+      // 承接本轮 meta 行的那条消息：正文里不渲染，改由末尾统一输出（排在产物卡片后）。
+      const defersMeta = deferredMetaTarget?.message.id === item.message.id;
 
       return (
         item.message.metadata?.isCommentary || hasToolGroupAfter ? (
@@ -675,6 +764,8 @@ const AssistantTurnBlock: React.FC<{
             planConfirmationMessageId={planConfirmationMessageId}
             onConfirmPlan={onConfirmPlan}
             onAdjustPlan={onAdjustPlan}
+            belowContentSlot={isLastAssistant ? takeThoughtGroupSlot() : undefined}
+            deferMeta={defersMeta}
           />
         )
       );
@@ -715,11 +806,37 @@ const AssistantTurnBlock: React.FC<{
     );
   };
 
+  const renderActivityGroupChunk = (
+    chunk: Extract<typeof displayChunks[number], { kind: 'activity_group' }>,
+    chunkIndex: number,
+  ): React.ReactNode => (
+    <ActivityGroupBlock
+      key={`activity-group-${chunk.entries[0]?.index ?? chunkIndex}`}
+      entries={chunk.entries}
+      isStreamingTail={isStreamingTurn && chunkIndex === displayChunks.length - 1}
+      renderEntry={(entry, options) => renderConversationItem(
+        entry.item,
+        entry.index,
+        consolidatedItems,
+        options,
+      )}
+    />
+  );
+
+  /** 交出「深度思考」组（只交一次）；没有消息承接时返回 null，由末尾兜底渲染。 */
+  const takeThoughtGroupSlot = (): React.ReactNode => {
+    if (thoughtGroupSettled || thoughtGroupChunks.length === 0) return null;
+    thoughtGroupSettled = true;
+    return thoughtGroupChunks.map(({ chunk, index }) => renderActivityGroupChunk(chunk, index));
+  };
+
   return (
     <div className={`py-2 ${COWORK_DETAIL_GUTTER_CLASS}`}>
       <div className={COWORK_DETAIL_CONTENT_CLASS}>
         <div className="flex items-start gap-3">
-          <div className="flex-1 min-w-0 py-3 space-y-3">
+          <div className="flex-1 min-w-0 py-3">
+            {headerAgent && <AssistantTurnHeader agent={headerAgent} />}
+            <div className={headerAgent ? 'mt-4 space-y-3' : 'space-y-3'}>
             {activityTimeline.length > 0 ? (
               <RuntimeActivityTimeline
                 entries={activityTimeline}
@@ -727,25 +844,19 @@ const AssistantTurnBlock: React.FC<{
                 placement={RuntimeActivityPlacement.Preparation}
               />
             ) : null}
-            {displayChunks.map((chunk, chunkIndex) => (
+            {inlineChunks.map(({ chunk, index: chunkIndex }) => (
               chunk.kind === 'activity_group' ? (
-                <ActivityGroupBlock
-                  key={`activity-group-${chunk.entries[0]?.index ?? chunkIndex}`}
-                  entries={chunk.entries}
-                  isStreamingTail={isStreamingTurn && chunkIndex === displayChunks.length - 1}
-                  renderEntry={(entry, options) => renderConversationItem(
-                    entry.item,
-                    entry.index,
-                    consolidatedItems,
-                    options,
-                  )}
-                />
+                renderActivityGroupChunk(chunk, chunkIndex)
               ) : renderConversationItem(chunk.item, chunk.index, consolidatedItems)
             ))}
+            {/* 没有任何消息承接（例如不显示 meta 行）时，「深度思考」组仍要渲染出来。 */}
+            {!thoughtGroupSettled && thoughtGroupChunks.map(
+              ({ chunk, index }) => renderActivityGroupChunk(chunk, index),
+            )}
             {artifacts && artifacts.length > 0 && (
               <div className="space-y-2 pt-1">
                 <VideoArtifactPathList artifacts={videoPathArtifacts} />
-                <div className="artifact-preview-card-group w-full overflow-hidden rounded-lg border border-border">
+                <div className="artifact-preview-card-group w-full overflow-hidden rounded-xl">
                   <div className="divide-y divide-border">
                     {visibleArtifactCards.map(artifact => (
                       <ArtifactPreviewCard
@@ -785,6 +896,16 @@ const AssistantTurnBlock: React.FC<{
                 </div>
               </div>
             )}
+            {/* 整轮结果的收尾：复制 / 分叉 / 模型名 / 时间，排在产物卡片之后。 */}
+            {deferredMetaTarget && (
+              <AssistantMessageMeta
+                message={deferredMetaTarget.message}
+                turnMetadata={deferredMetaTarget.turnMetadata}
+                completedGoal={deferredMetaTarget.hasAssistantAfter ? null : completedGoal}
+                mapDisplayText={mapDisplayText}
+                onFork={onForkMessage}
+              />
+            )}
             {activityTimeline.length > 0 ? (
               <RuntimeActivityTimeline
                 entries={activityTimeline}
@@ -797,6 +918,7 @@ const AssistantTurnBlock: React.FC<{
             ) : (showTypingIndicator || showActivityIndicator || isStreamingTurn) ? (
               <TypingDots />
             ) : null}
+            </div>
           </div>
         </div>
       </div>

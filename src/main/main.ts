@@ -9260,7 +9260,6 @@ const serverBaseUrl = getAppBackendBaseUrl();
 
   ipcMain.handle(HtmlShareIpc.UpdateFromArtifactFile, async (_event, input: unknown) => {
     let archivePath: string | undefined;
-    const timingReceivedAt = Date.now();
     try {
       const options = sanitizeUpdateFromArtifactFileInput(input);
       const clientSourceKey = buildArtifactShareClientSourceKey(options);
@@ -9272,36 +9271,6 @@ const serverBaseUrl = getAppBackendBaseUrl();
         remoteUrl: options.remoteUrl,
       });
       archivePath = packaged.archivePath;
-      console.log(
-        `[ShareTiming] ${options.shareId} update: packaged in ${Date.now() - timingReceivedAt}ms (${packaged.entryFile}, ${packaged.totalBytes} bytes)`,
-      );
-      let diskMtime = 0;
-      let diskSize = 0;
-      if (options.filePath) {
-        try {
-          const stat = await fs.promises.stat(options.filePath);
-          diskMtime = stat.mtimeMs;
-          diskSize = stat.size;
-        } catch {
-          // File may be missing; the upload will surface the error downstream.
-        }
-      }
-      console.log(
-        '[ShareUpdateDiag]',
-        JSON.stringify({
-          shareId: options.shareId,
-          sourceType: options.sourceType,
-          fileName: options.fileName,
-          filePath: options.filePath,
-          artifactId: options.artifactId,
-          contentLength: options.content ? options.content.length : undefined,
-          diskMtime,
-          diskSize,
-          archiveBytes: packaged.totalBytes,
-          sourceSha256: packaged.sourceSha256,
-          entryFile: packaged.entryFile,
-        }),
-      );
       const result = await updateHtmlShare(
         getShareApiBaseUrl(),
         getHtmlSharePublicBaseUrl(),
@@ -9320,9 +9289,6 @@ const serverBaseUrl = getAppBackendBaseUrl();
         },
       );
       rememberHtmlShareCode(clientSourceKey, options.shareId, result.shareCode);
-      console.log(
-        `[ShareTiming] ${options.shareId} update: upload+backend took ${Date.now() - timingReceivedAt}ms total, done`,
-      );
       return { ...result, warnings: packaged.warnings };
     } catch (error) {
       console.error('[HtmlShare] failed to update share from artifact file:', error);

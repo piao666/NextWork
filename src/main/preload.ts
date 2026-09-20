@@ -519,6 +519,10 @@ contextBridge.exposeInMainWorld('electron', {
       const result = await ipcRenderer.invoke(AgentIpcChannel.Delete, id);
       return result?.success ? result.deleted : false;
     },
+    markReadAtEntry: async (id: string, entry: 'sidebar' | 'agentsView') => {
+      const result = await ipcRenderer.invoke(AgentIpcChannel.MarkReadAtEntry, id, entry);
+      return result?.success ?? false;
+    },
     presets: async () => {
       const result = await ipcRenderer.invoke(AgentIpcChannel.Presets);
       return result?.success ? result.presets : [];

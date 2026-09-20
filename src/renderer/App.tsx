@@ -24,8 +24,8 @@ import ForceExitDialog from './components/commandDispatcher/ForceExitDialog';
 import { CoworkView } from './components/cowork';
 import { CoworkShortcutDirection, CoworkUiEvent } from './components/cowork/constants';
 import CoworkPermissionModal from './components/cowork/CoworkPermissionModal';
-import CoworkQuestionWizard from './components/cowork/CoworkQuestionWizard';
 import EngineFailureOverlay from './components/cowork/EngineFailureOverlay';
+import StyleDebugToggle, { useStyleDebugState } from './components/cowork/StyleDebugToggle';
 import { useEnterpriseLogo } from './components/EnterpriseLogo';
 import HarnessBadge from './components/HarnessBadge';
 import LibraryView from './components/library/LibraryView';
@@ -269,10 +269,19 @@ const initPassRunningRef = useRef(false);
 
   const isLoginRequired = enterpriseConfig?.ui?.login !== 'hide' && !isLoggedIn;
   const [minimizedPermissionIds, setMinimizedPermissionIds] = useState<string[]>([]);
+  // ── 确认弹窗的样式调试（dev-only）──────────────────────────────────────────
+  // 与假会话共用同一个「样式调试」开关（状态在 styleDebugToggle 的模块级 store 里，
+  // 这里和 CoworkView 读的是同一份）。提问类的确认（ask_user_question）已经内联到
+  // 对话流里渲染，假请求由 CoworkSessionDetail 直接读 store；这一层只留执行权限那个
+  // 浮层（CoworkPermissionModal）。生产构建下恒为 null。
+  const styleDebug = useStyleDebugState();
+  const isQuestionPermissionInline = pendingPermission?.toolName === ASK_USER_QUESTION_TOOL_NAME;
   const isPendingPermissionMinimized = pendingPermission
     ? minimizedPermissionIds.includes(pendingPermission.requestId)
     : false;
-  const isPermissionModalOpen = pendingPermission !== null && !isPendingPermissionMinimized;
+  const isPermissionModalOpen = pendingPermission !== null
+    && !isPendingPermissionMinimized
+    && !isQuestionPermissionInline;
   const isUpdateInteractionBlocked = shouldBlockAppInteractionForUpdate(
     isUserInitiatedUpdateFlowActive,
     appUpdateState.status,
@@ -1800,20 +1809,12 @@ useEffect(() => {
   const permissionModal = useMemo(() => {
     if (!pendingPermission) return null;
 
-    // Structured questions are user input, not execution permissions.
+    // 提问类确认（AskUserQuestion）不是执行权限，而是对话里的一问一答：
+    // 它内联渲染在对话流末尾（CoworkSessionDetail），这里不出浮层。
     if (pendingPermission.toolName === ASK_USER_QUESTION_TOOL_NAME) {
-      return (
-        <CoworkQuestionWizard
-          key={pendingPermission.requestId}
-          permission={pendingPermission}
-          onRespond={handlePermissionResponse}
-          onMinimize={handleMinimizePermission}
-          hidden={isPendingPermissionMinimized}
-        />
-      );
+      return null;
     }
 
-    // 其他情况使用原有的权限模态框。
     return (
       <CoworkPermissionModal
         key={pendingPermission.requestId}
@@ -1823,7 +1824,12 @@ useEffect(() => {
         hidden={isPendingPermissionMinimized}
       />
     );
-  }, [pendingPermission, handlePermissionResponse, handleMinimizePermission, isPendingPermissionMinimized]);
+  }, [
+    pendingPermission,
+    handlePermissionResponse,
+    handleMinimizePermission,
+    isPendingPermissionMinimized,
+  ]);
 
   const isOverlayActive = showSettings
     || showUpdateModal
@@ -2134,6 +2140,15 @@ if (ENABLE_OFFICIAL_FIRST_RUN_WELCOME && privacyAgreed === false) {
       )}
       <ForceExitDialog />
       {permissionModal}
+      {/* 样式调试悬浮条（dev-only，内部自带 DEV 门禁）：假会话 + 确认弹窗形态。 */}
+      <StyleDebugToggle
+        enabled={styleDebug.enabled}
+        bottomState={styleDebug.bottomState}
+        permissionKind={styleDebug.permissionKind}
+        toggle={styleDebug.toggle}
+        setBottomState={styleDebug.setBottomState}
+        setPermissionKind={styleDebug.setPermissionKind}
+      />
       </SkinPresentationScope>
     </SkinProvider>
   );

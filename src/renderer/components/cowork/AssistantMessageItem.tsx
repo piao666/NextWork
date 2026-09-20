@@ -1,53 +1,16 @@
 import React, { useCallback, useEffect, useState } from 'react';
 
-import {
-  type CoworkGoal,
-  formatCoworkGoalCompletionDuration,
-} from '../../../shared/cowork/goal';
-import { i18nService } from '../../services/i18n';
+import { type CoworkGoal } from '../../../shared/cowork/goal';
 import type { CoworkMessage, CoworkMessageMetadata } from '../../types/cowork';
-import { formatMessageDateTime } from '../../utils/tokenFormat';
-import GoalIcon from '../icons/GoalIcon';
-import MessageForkIcon from '../icons/MessageForkIcon';
 import MarkdownContent from '../MarkdownContent';
+import AssistantMessageMeta from './AssistantMessageMeta';
 import { reportConversationMessageAction } from './conversationAnalytics';
 import ImagePreviewModal, { type ImagePreviewSource } from './ImagePreviewModal';
-import { MessageCopyButton } from './MessageActionButton';
-import {
-  getMessageModelLabel,
-  MEDIA_TOKEN_DISPLAY_RE,
-  messageMetaClassName,
-} from './messageDisplayUtils';
+import { MEDIA_TOKEN_DISPLAY_RE } from './messageDisplayUtils';
 import ProposedPlanBlock from './ProposedPlanBlock';
 import { parseProposedPlanBlock } from './proposedPlanParser';
 
 export { MessageCopyButton as CopyButton } from './MessageActionButton';
-
-const ForkButton: React.FC<{
-  message: CoworkMessage;
-  visible: boolean;
-  onFork: () => void;
-}> = ({ message, visible, onFork }) => (
-  <button
-    type="button"
-    onClick={(event) => {
-      event.stopPropagation();
-      reportConversationMessageAction({
-        actionType: 'fork_from_assistant_message',
-        message,
-      });
-      onFork();
-    }}
-    className={`p-1.5 rounded-md hover:bg-surface-raised transition-all duration-200 ${
-      visible ? 'opacity-100' : 'opacity-0 pointer-events-none'
-    }`}
-    tabIndex={visible ? 0 : -1}
-    title={i18nService.t('coworkForkFromMessage')}
-    aria-label={i18nService.t('coworkForkFromMessage')}
-  >
-    <MessageForkIcon className="h-4 w-4 text-secondary" />
-  </button>
-);
 
 // ── AssistantMessageItem ─────────────────────────────────────────────────────
 
@@ -63,6 +26,16 @@ const AssistantMessageItem: React.FC<{
   onConfirmPlan?: (messageId: string) => void;
   onAdjustPlan?: (messageId: string) => void;
   forceSearchExpanded?: boolean;
+  /**
+   * 插在正文与底部 meta 行（复制 / 分叉 / 模型名 / 时间）之间 ——
+   * 「深度思考」折叠组要落在正文下面、操作行上面。
+   */
+  belowContentSlot?: React.ReactNode;
+  /**
+   * 把 meta 行交给父级渲染（排在整轮结果最后，即产物卡片之后）。
+   * 父级用 AssistantMessageMeta 自行渲染，这里就一个都不输出。
+   */
+  deferMeta?: boolean;
 }> = ({
   message,
   resolveLocalFilePath,
@@ -75,24 +48,14 @@ const AssistantMessageItem: React.FC<{
   onConfirmPlan,
   onAdjustPlan,
   forceSearchExpanded = false,
+  belowContentSlot,
+  deferMeta = false,
 }) => {
-  const [isHovered, setIsHovered] = useState(false);
   const [expandedImage, setExpandedImage] = useState<ImagePreviewSource | null>(null);
   const rawContent = mapDisplayText ? mapDisplayText(message.content) : message.content;
   const proposedPlan = parseProposedPlanBlock(rawContent);
   const displayContent = proposedPlan.visibleText.replace(MEDIA_TOKEN_DISPLAY_RE, '').trimEnd();
-  const copyContent = [
-    displayContent,
-    proposedPlan.planText,
-  ].filter((part): part is string => Boolean(part)).join('\n\n');
-  const modelLabel = getMessageModelLabel(turnMetadata);
-  const goalCompletionDuration = completedGoal
-    ? formatCoworkGoalCompletionDuration(completedGoal)
-    : null;
-  const goalCompletionLabel = goalCompletionDuration
-    ? i18nService.t('coworkGoalCompletedIn').replace('{duration}', goalCompletionDuration)
-    : null;
-  const metaVisible = isHovered || !!goalCompletionLabel;
+  const showMeta = showCopyButton && !deferMeta;
   const showPlanConfirmationActions = planConfirmationMessageId === message.id;
   const handleImageClick = useCallback((image: ImagePreviewSource) => {
     reportConversationMessageAction({
@@ -120,17 +83,6 @@ const AssistantMessageItem: React.FC<{
       `Ignored ${proposedPlan.ignoredInlineOpenTagCount} inline proposed plan tag mention(s) before block in message ${message.id}.`,
     );
   }, [message.id, proposedPlan.ignoredInlineOpenTagCount]);
-  const handleBlur = useCallback((event: React.FocusEvent<HTMLDivElement>) => {
-    const nextTarget = event.relatedTarget;
-    if (nextTarget instanceof Node && event.currentTarget.contains(nextTarget)) return;
-    setIsHovered(false);
-  }, []);
-  const handleMouseLeave = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
-    if (document.activeElement instanceof HTMLElement && event.currentTarget.contains(document.activeElement)) {
-      document.activeElement.blur();
-    }
-    setIsHovered(false);
-  }, []);
 
   return (
     <div
@@ -138,10 +90,6 @@ const AssistantMessageItem: React.FC<{
       data-cowork-assistant-message-id={message.id}
       data-cowork-search-message-id={message.id}
       tabIndex={showCopyButton ? 0 : undefined}
-      onMouseEnter={() => setIsHovered(true)}
-      onMouseLeave={handleMouseLeave}
-      onFocus={() => setIsHovered(true)}
-      onBlur={handleBlur}
     >
       <div className="text-foreground">
         {displayContent && (
@@ -153,41 +101,15 @@ const AssistantMessageItem: React.FC<{
               forceExpanded={forceSearchExpanded}
               onImageClick={handleImageClick}
             />
-            {showCopyButton && (
-              <div
-                className={messageMetaClassName(metaVisible)}
-                aria-hidden={!metaVisible}
-                data-cowork-search-exclude="true"
-              >
-                {goalCompletionLabel && (
-                  <span className="inline-flex items-center gap-1 text-secondary">
-                    <GoalIcon className="h-3.5 w-3.5" />
-                    <span>{goalCompletionLabel}</span>
-                  </span>
-                )}
-                <span>{formatMessageDateTime(message.timestamp)}</span>
-                {modelLabel && <span>{modelLabel}</span>}
-                {onFork && (
-                  <ForkButton
-                    message={message}
-                    visible={isHovered}
-                    onFork={() => onFork(message.id)}
-                  />
-                )}
-                <MessageCopyButton
-                  content={copyContent}
-                  onCopy={(result) => reportConversationMessageAction({
-                    actionType: 'copy_message',
-                    message,
-                    params: {
-                      result,
-                      copySource: 'assistant_message',
-                      copiedLength: copyContent.length,
-                    },
-                  })}
-                  visible={isHovered}
-                />
-              </div>
+            {belowContentSlot}
+            {showMeta && (
+              <AssistantMessageMeta
+                message={message}
+                turnMetadata={turnMetadata}
+                completedGoal={completedGoal}
+                mapDisplayText={mapDisplayText}
+                onFork={onFork}
+              />
             )}
           </div>
         )}
@@ -205,41 +127,14 @@ const AssistantMessageItem: React.FC<{
           </div>
         )}
       </div>
-      {showCopyButton && !displayContent && (
-        <div
-          className={messageMetaClassName(metaVisible)}
-          aria-hidden={!metaVisible}
-          data-cowork-search-exclude="true"
-        >
-          {goalCompletionLabel && (
-            <span className="inline-flex items-center gap-1 text-secondary">
-              <GoalIcon className="h-3.5 w-3.5" />
-              <span>{goalCompletionLabel}</span>
-            </span>
-          )}
-          <span>{formatMessageDateTime(message.timestamp)}</span>
-          {modelLabel && <span>{modelLabel}</span>}
-          {onFork && (
-            <ForkButton
-              message={message}
-              visible={isHovered}
-              onFork={() => onFork(message.id)}
-            />
-          )}
-          <MessageCopyButton
-            content={copyContent}
-            onCopy={(result) => reportConversationMessageAction({
-              actionType: 'copy_message',
-              message,
-              params: {
-                result,
-                copySource: 'assistant_message',
-                copiedLength: copyContent.length,
-              },
-            })}
-            visible={isHovered}
-          />
-        </div>
+      {showMeta && !displayContent && (
+        <AssistantMessageMeta
+          message={message}
+          turnMetadata={turnMetadata}
+          completedGoal={completedGoal}
+          mapDisplayText={mapDisplayText}
+          onFork={onFork}
+        />
       )}
       <ImagePreviewModal image={expandedImage} onClose={() => setExpandedImage(null)} />
     </div>
