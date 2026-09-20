@@ -213,7 +213,7 @@ const OPENCLAW_DEFAULT_MODEL_MAX_TOKENS = 8192;
  * 16384/32768 都 HTTP 200，抬窗不需要动引擎。服务端将来下发 maxTokens 仍然优先
  * （resolve 链 ?? 顺序保证），这里只是没下发时的兜底。
  */
-const OPENCLAW_LOBSTERAI_COMPLETIONS_DEFAULT_MAX_TOKENS = 16384;
+const OPENCLAW_LOBSTERAI_COMPLETIONS_DEFAULT_MAX_TOKENS = 32768;
 /**
  * deepseek-v4 系（DSML）无服务端 thinkingConfig 下发时的 reasoning_effort 档位
  * 兜底（0918 外层兜底方案改动 A）。引擎 openai-completions DSML 分支只认
