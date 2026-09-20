@@ -249,6 +249,23 @@ describe('formatScheduledTaskLastError', () => {
     );
   });
 
+  test('replaces the engine legacy workspace-state block with friendly copy', () => {
+    // Copied verbatim off a real failing task's state_json. The engine throws
+    // this on every agent turn while a retired workspace-state file sits in the
+    // workspace, and it tells the user to run a CLI they have no way to run.
+    const rawError =
+      'Legacy workspace setup state requires migration for c:\\users\\cy599\\appdata\\roaming\\nextworkdev\\openclaw-8.1\\state\\workspace-main; run openclaw doctor --fix.';
+
+    expect(formatScheduledTaskLastError(rawError)).toBe(
+      i18nService.t('scheduledTasksLegacyWorkspaceData'),
+    );
+    // Run-history rows and the run-session modal reach the same copy through
+    // this sibling, which delegates to the rewrite above.
+    expect(formatScheduledTaskRunError(rawError)).toBe(
+      i18nService.t('scheduledTasksLegacyWorkspaceData'),
+    );
+  });
+
   test('keeps unrelated task errors unchanged', () => {
     expect(formatScheduledTaskLastError('Custom scheduler error: job-state-corrupted')).toBe(
       'Custom scheduler error: job-state-corrupted',

@@ -30,6 +30,13 @@ const LOCAL_PROVIDER_PRECHECK_SKIPPED_RE = /local provider endpoint is not reach
 // 归类成一句可行动的中文提示。
 const CRON_DELIVERY_CHANNEL_REQUIRED_RE = /Channel is required|no configured channels detected/i;
 
+// 引擎的 fail-closed 检查：工作区里出现旧版本遗留的迁移状态文件时，每个 agent
+// turn 都会被拒（openclaw/src/agents/workspace-legacy-state.ts）。原文是一整句
+// 带 CLI 指引的英文（... requires migration for <path>; run openclaw doctor
+// --fix.），用户既看不懂，也不该被要求去跑命令行。用「重启应用」收口——清理
+// 发生在启动时。
+const LEGACY_WORKSPACE_STATE_RE = /Legacy workspace setup state requires migration/i;
+
 // OpenClaw appends a "Current time: ... (tz)\nReference UTC: ..." block to cron
 // prompts as agent-facing context. Match either line anywhere so display paths
 // can strip it. Display-only.
@@ -38,6 +45,9 @@ const CRON_TIME_CONTEXT_LINES_RE = /^(Current time:|Reference UTC:).*$/gm;
 export function formatScheduledTaskLastError(lastError: string): string {
   if (CRON_DELIVERY_CHANNEL_REQUIRED_RE.test(lastError)) {
     return i18nService.t('scheduledTasksDeliveryChannelRequired');
+  }
+  if (LEGACY_WORKSPACE_STATE_RE.test(lastError)) {
+    return i18nService.t('scheduledTasksLegacyWorkspaceData');
   }
   if (LOCAL_PROVIDER_PRECHECK_SKIPPED_RE.test(lastError)) {
     return i18nService.t('scheduledTasksLocalProviderRetrying');
