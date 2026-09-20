@@ -28,6 +28,8 @@ import { getCodexHomeDir } from './openaiCodexAuth';
 import { migrateLegacyCronStorageWithDoctor } from './openclawCronLegacyMigration';
 import { cleanupStaleGatewayLocks, GatewayLockCleanupAction } from './openclawGatewayLock';
 import { spawnOpenClawGatewayProcess, stopOpenClawGatewayProcess } from './openclawGatewayProcess';
+import { migrateOpenClaw6xAgentDatabasesTo81Home } from './openclawHomeAgentDbMigration';
+import { adoptLegacyOpenClawHome } from './openclawLegacyHomeAdoption';
 import { cleanupStaleThirdPartyPluginsFromBundledDir, listLocalOpenClawExtensionIds,syncLocalOpenClawExtensionsIntoRuntime } from './openclawLocalExtensions';
 import { migrateAllFtsOnlyMemoryIndexes } from './openclawMemoryIndexMigration';
 import { migrateLegacySessionStorageWithDoctor } from './openclawSessionLegacyMigration';
@@ -1139,6 +1141,32 @@ export class OpenClawEngineManager extends EventEmitter {
     }
 
     if (this.shutdownRequested) return this.getStatus();
+
+    // Cross-home adoption must run BEFORE the in-home doctors below: it is what
+    // moves the 6.1-era assets (agent JSONL transcripts, cron run logs, memory
+    // index, device identity) into the 8.1 home, which is exactly where those
+    // doctors look, and merges the legacy shared state database (cron jobs, IM
+    // pairings, plugin state, MCP OAuth) into the 8.1 one. Without it an upgrade
+    // from 1.0 shows an empty cron list even though every row is still on disk.
+    await adoptLegacyOpenClawHome({
+      userDataPath: app.getPath('userData'),
+      newHomeDir: this.baseDir,
+      runtimeRoot: runtime.root,
+      electronNodeRuntimePath,
+      env,
+    });
+    if (this.shutdownRequested) return this.getStatus();
+
+    // Carries richer per-agent sqlite databases across the same home pair. The
+    // adoption above handles the file-shaped assets; this covers the case where
+    // the old home was itself written by an 8.1-era build, and is a no-op for a
+    // pure 1.0 home (which has no openclaw-agent.sqlite at all).
+    migrateOpenClaw6xAgentDatabasesTo81Home({
+      userDataPath: app.getPath('userData'),
+      newHomeDir: this.baseDir,
+    });
+    if (this.shutdownRequested) return this.getStatus();
+
     await migrateLegacyCronStorageWithDoctor({
       stateDir: this.stateDir,
       runtimeRoot: runtime.root,

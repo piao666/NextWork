@@ -1,0 +1,691 @@
+import fs from 'fs';
+import path from 'path';
+
+import Database from 'better-sqlite3';
+
+import { runProcess, type LegacyCronMigrationRunner } from './openclawCronLegacyMigration';
+import { safelyReplaceTextFileSync } from './safeFileReplace';
+
+// Cross-home adoption of the 6.1-era OpenClaw home (`<userData>/openclaw`) into
+// the isolated 8.1 home (`<userData>/openclaw-8.1`).
+//
+// Why this exists: the 8.1 runtime moved to its own home dir (see the baseDir
+// comment in openclawEngineManager.ts) because the two generations' shared
+// state SQLite schemas are incompatible (user_version 1 vs 15). That split is
+// correct, but every migration that ships with the app targets the NEW home
+// only — `migrateLegacyCronStorageWithDoctor`, `migrateLegacySessionStorageWithDoctor`
+// and `migrateAllFtsOnlyMemoryIndexes` all take `this.stateDir`. The old home
+// was copied to `<userData>/openclaw` by userDataMigration and then sat there
+// unread. Users upgrading from 1.0 therefore saw their cron jobs, IM pairings,
+// inbound queues, plugin state and MCP OAuth credentials vanish.
+//
+// The approach is "put the old data in front of the engine's own migrations"
+// rather than reimplementing them:
+//
+//   1. Copy the file-shaped assets (agent JSONL transcripts, cron run logs,
+//      memory index, device identity, workspaces) into the new home. The
+//      existing session/cron/memory doctors then pick them up on their normal
+//      startup pass, because they scan `<stateDir>/agents/*/sessions/...`.
+//   2. Merge the shared state SQLite. Its schema may be 1 (a pure 1.0 user) or
+//      already 15 (a user who ran a pre-2026-09-14 0.3.4, which still used the
+//      old home). A schema-1 database is first upgraded by the engine's own
+//      `doctor --fix` inside a staging copy, so the app never has to map the
+//      ~60 legacy cron columns the 8.1 schema no longer has.
+//   3. Rewrite embedded absolute paths. `cron_jobs.store_key` is
+//      `path.resolve(<stateDir>/cron/jobs.json)` and the engine filters rows by
+//      it, so rows carried over verbatim stay invisible forever. This is the
+//      single most important transform in this module.
+//
+// Safety properties:
+// - The old home is opened read-only and never written to.
+// - A marker file makes the whole thing run at most once per home pair; a hard
+//   error leaves no marker so the next app boot retries.
+// - Nothing is ever overwritten: asset copies skip existing destinations, and
+//   the SQLite merge is `INSERT OR IGNORE` against primary keys, so cron jobs
+//   the user created in the new app always win over old ones.
+// - Never throws: failures are logged and reported so the gateway still starts.
+
+const MIGRATION_MARKER_FILENAME = '.adopted-from-legacy-home.json';
+const LEGACY_HOME_DIRNAME = 'openclaw';
+const EXPECTED_NEW_HOME_DIRNAME = 'openclaw-8.1';
+const STAGING_DIRNAME = '.legacy-adoption';
+const LEGACY_DB_RELATIVE_PATH = path.join('state', 'state', 'openclaw.sqlite');
+const LEGACY_DB_SIDECAR_SUFFIXES = ['-wal'];
+const DOCTOR_TIMEOUT_MS = 180_000;
+// The 8.1 shared state schema. `doctor --fix` is only needed below this.
+const TARGET_SCHEMA_VERSION = 15;
+const LOG_TAIL_LIMIT = 2_000;
+
+// Directories under the old home's `state/` that carry user data rather than
+// engine-generated transients. `workspace-*` is enumerated separately because
+// it holds one workspace per agent.
+//
+// `identity` is deliberately ABSENT. The engine stores the canonical device
+// identity in the `device_identities` table and aborts startup when a legacy
+// `state/identity/device.json` disagrees with it:
+//   "Failed migrating legacy device identity: canonical SQLite device identity
+//    differs from the legacy identity" -> "startup migrations did not complete
+//    cleanly; refusing to report the gateway ready"
+// Verified for real on 2026-09-20 against a 1.0-era home. Device identity is
+// per-home state that the engine regenerates on demand, not user content.
+const ASSET_STATE_DIRNAMES = ['agents', 'cron', 'memory', 'canvas'];
+const ASSET_STATE_DIRNAME_PREFIXES = ['workspace-'];
+
+// Files outside `state/` worth carrying over. Deliberately excludes
+// openclaw.json / openclaw.json.last-good: the config schema differs between
+// generations and the app re-issues its own config on every start, so importing
+// a 6.1 config would risk the gateway refusing to boot.
+const ASSET_HOME_FILE_RELATIVE_PATHS = [path.join('.openclaw', 'exec-approvals.json')];
+
+// Tables whose `store_key` is unconditionally normalized to the new home. The
+// engine only ever queries cron state by the store key it computes itself, so
+// every carried-over row has to be re-pointed regardless of which home path it
+// originally came from (it may even name a pre-NextWork home).
+//
+// `cron_job_runtime_authorities` matters as much as `cron_jobs` does: it holds
+// the per-job tool-authorization grants and is keyed by the same
+// (store_key, job_id). Leaving its key pointing at the old home means the
+// engine cannot find the grant for a job it can see, so the user is asked to
+// re-authorize sensitive tools that they already approved.
+const CRON_STORE_KEY_TABLES = [
+  'cron_jobs',
+  'cron_run_receipts',
+  'cron_run_logs',
+  'cron_job_runtime_authorities',
+];
+
+// Never merged. These hold schema versions, migration checkpoints, leases and
+// transient gateway state — importing them would either make the engine believe
+// migrations already ran (the build-info.json / checkpoint class of bug), or
+// resurrect a stale lock.
+const BLACKLIST_TABLES = new Set([
+  'schema_meta',
+  'migration_runs',
+  'migration_sources',
+  'state_leases',
+  'agent_database_leases',
+  'gateway_boot_lifecycle',
+  'gateway_restart_handoff',
+  'gateway_restart_intent',
+  'gateway_restart_sentinel',
+  'config_machine_state',
+  'config_revision_keys',
+  'cron_job_scratch',
+  'diagnostic_events',
+  // Outbound message retry queue. Carrying these over makes the new app
+  // re-deliver messages the user's old home had already queued — visible,
+  // unwanted messages sent on the user's behalf. Losing an unsent queue is the
+  // strictly better failure.
+  'delivery_queue_entries',
+]);
+
+// The subset of the blacklist that records THIS database's schema history
+// rather than runtime state. A seeded (not merged) database is a direct
+// continuation of the legacy one — same lineage, same schema — so its history
+// must stay or the engine would think migrations had never run. Everything
+// else in the blacklist describes runtime state bound to the OLD home path and
+// is cleared before seeding.
+const SCHEMA_HISTORY_TABLES = new Set(['schema_meta', 'migration_runs', 'migration_sources']);
+
+// Runtime state that must not survive the home rename even on the seeding path.
+const TRANSIENT_STATE_TABLES = [...BLACKLIST_TABLES].filter((table) => !SCHEMA_HISTORY_TABLES.has(table));
+
+export const LegacyHomeAdoptionStatus = {
+  NotNeeded: 'not_needed',
+  Adopted: 'adopted',
+  Failed: 'failed',
+} as const;
+
+export type LegacyHomeAdoptionStatus =
+  typeof LegacyHomeAdoptionStatus[keyof typeof LegacyHomeAdoptionStatus];
+
+export type LegacyHomeAdoptionResult =
+  | { status: typeof LegacyHomeAdoptionStatus.NotNeeded; reason: string }
+  | {
+      status: typeof LegacyHomeAdoptionStatus.Adopted;
+      copiedFiles: number;
+      mergedTables: number;
+      mergedRows: number;
+      pathRewrites: number;
+      upgradedWithDoctor: boolean;
+    }
+  | { status: typeof LegacyHomeAdoptionStatus.Failed; error: string };
+
+function tailLog(text: string): string {
+  const trimmed = text.trim();
+  return trimmed.length <= LOG_TAIL_LIMIT ? trimmed : trimmed.slice(-LOG_TAIL_LIMIT);
+}
+
+function resolveDefaultNewHome(userDataPath: string): string {
+  return path.resolve(path.join(userDataPath, EXPECTED_NEW_HOME_DIRNAME));
+}
+
+export function resolveLegacyOpenClawHome(userDataPath: string): string {
+  return path.resolve(path.join(userDataPath, LEGACY_HOME_DIRNAME));
+}
+
+function quoteIdent(name: string): string {
+  return `"${name.replace(/"/g, '""')}"`;
+}
+
+function quoteLiteral(value: string): string {
+  return `'${value.replace(/'/g, "''")}'`;
+}
+
+function listTables(db: Database.Database): string[] {
+  return (db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+    .all() as Array<{ name: string }>).map((row) => row.name);
+}
+
+function listTableColumns(db: Database.Database, table: string, schema = 'main'): Array<{ name: string; type: string }> {
+  return db
+    .prepare('SELECT name, type FROM pragma_table_info(?, ?)')
+    .all(table, schema) as Array<{ name: string; type: string }>;
+}
+
+function readUserVersion(dbPath: string): number {
+  const db = new Database(dbPath);
+  try {
+    const row = db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined;
+    return typeof row?.user_version === 'number' ? row.user_version : 0;
+  } finally {
+    db.close();
+  }
+}
+
+// Retired workspace setup state, relative to a workspace root. The engine
+// fail-closes on the mere PRESENCE of either name on EVERY agent turn:
+//   "Legacy workspace setup state requires migration for <workspace>; run
+//    openclaw doctor --fix."
+// It never writes them — only its own migration code removes them — so a file
+// at one of these paths can only be the leftover of a home that never migrated.
+// Verified for real on 2026-09-20: copying `.openclaw/workspace-state.json` out
+// of a 1.0-era workspace left the new app unable to answer a single message.
+const RETIRED_WORKSPACE_STATE_RELATIVE_PATHS = new Set([
+  'openclaw-workspace-state.json',
+  path.join('.openclaw', 'workspace-state.json'),
+]);
+
+// OpenClaw-owned directory of per-workspace migration proofs. Its files are
+// named after the hash of the workspace path they certify, so everything in it
+// is dead on arrival in a renamed home — the engine looks up the NEW path's
+// hash — and `.attested` markers are presence-checked owned state besides.
+const LEGACY_WORKSPACE_ATTESTATION_DIRNAME = 'workspace-attestations';
+const SKIPPED_ASSET_DIRNAMES = new Set([LEGACY_WORKSPACE_ATTESTATION_DIRNAME]);
+
+const SKIPPED_ASSET_SUFFIXES = ['.migrated', '.attested', '.doctor-importing'];
+
+function isSkippedAssetEntry(entry: fs.Dirent, relativeDir: string): boolean {
+  if (entry.isSymbolicLink()) return true;
+  const relativePath = relativeDir === '' ? entry.name : path.join(relativeDir, entry.name);
+  if (RETIRED_WORKSPACE_STATE_RELATIVE_PATHS.has(relativePath)) return true;
+  if (entry.isDirectory()) return SKIPPED_ASSET_DIRNAMES.has(entry.name);
+  // `*.migrated` are archives the engine already consumed (e.g.
+  // cron/jobs.json.migrated); carrying them over only re-triggers
+  // legacy-detection heuristics.
+  return SKIPPED_ASSET_SUFFIXES.some((suffix) => entry.name.endsWith(suffix));
+}
+
+/**
+ * Recursive copy that never overwrites an existing destination and never
+ * follows symlinks/junctions (Windows dev homes contain junctions that point
+ * outside the home).
+ */
+function copyTree(srcDir: string, dstDir: string, counter: { files: number }, relativeDir = ''): void {
+  // Directories are created lazily: a subtree whose every entry is skipped must
+  // not leave an empty directory behind in the new home.
+  let createdDst = false;
+  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    if (isSkippedAssetEntry(entry, relativeDir)) continue;
+    const childRelativeDir = relativeDir === '' ? entry.name : path.join(relativeDir, entry.name);
+    const src = path.join(srcDir, entry.name);
+    const dst = path.join(dstDir, entry.name);
+    if (entry.isDirectory()) {
+      copyTree(src, dst, counter, childRelativeDir);
+    } else if (entry.isFile()) {
+      if (fs.existsSync(dst)) continue;
+      if (!createdDst) {
+        fs.mkdirSync(dstDir, { recursive: true });
+        createdDst = true;
+      }
+      fs.copyFileSync(src, dst);
+      counter.files += 1;
+    }
+  }
+}
+
+function copyLegacyHomeAssets(legacyHomeDir: string, newHomeDir: string): number {
+  const counter = { files: 0 };
+  const legacyStateDir = path.join(legacyHomeDir, 'state');
+  const newStateDir = path.join(newHomeDir, 'state');
+
+  const stateDirNames = [...ASSET_STATE_DIRNAMES];
+  try {
+    for (const entry of fs.readdirSync(legacyStateDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+      if (!ASSET_STATE_DIRNAME_PREFIXES.some((prefix) => entry.name.startsWith(prefix))) continue;
+      if (!stateDirNames.includes(entry.name)) stateDirNames.push(entry.name);
+    }
+  } catch {
+    // No state dir in the old home — the per-name existence checks below no-op.
+  }
+
+  for (const name of stateDirNames) {
+    const src = path.join(legacyStateDir, name);
+    if (!fs.existsSync(src)) continue;
+    copyTree(src, path.join(newStateDir, name), counter);
+  }
+
+  for (const relativePath of ASSET_HOME_FILE_RELATIVE_PATHS) {
+    const src = path.join(legacyHomeDir, relativePath);
+    if (!fs.existsSync(src)) continue;
+    const dst = path.join(newHomeDir, relativePath);
+    if (fs.existsSync(dst)) continue;
+    fs.mkdirSync(path.dirname(dst), { recursive: true });
+    fs.copyFileSync(src, dst);
+    counter.files += 1;
+  }
+
+  return counter.files;
+}
+
+/**
+ * Prefixes a carried-over row may use to name the old home. Besides the current
+ * userData's own `openclaw` dir (the copy userDataMigration makes), rows written
+ * before the NextClaw→NextWork rename still name the NextClaw home, because a
+ * directory copy does not rewrite what is already inside the database.
+ */
+function buildLegacyHomePrefixes(userDataPath: string, legacyHomeDir: string): string[] {
+  const prefixes = new Set<string>([path.resolve(legacyHomeDir)]);
+  const appDataRoot = path.dirname(path.resolve(userDataPath));
+  prefixes.add(path.resolve(path.join(appDataRoot, 'NextClaw', LEGACY_HOME_DIRNAME)));
+  return [...prefixes];
+}
+
+/**
+ * Re-points every absolute home path stored inside the staging database at the
+ * new home. Returns the number of updated values.
+ */
+function rewriteStoredHomePaths(params: {
+  db: Database.Database;
+  legacyPrefixes: string[];
+  newHomeDir: string;
+  newStateDir: string;
+}): number {
+  const { db, legacyPrefixes, newHomeDir, newStateDir } = params;
+  let rewrites = 0;
+  const tables = listTables(db);
+  const newPrefix = path.resolve(newHomeDir);
+  // A prefix that already equals the new home is a no-op; dropping it up front
+  // also keeps a value that points at the new home from being rewritten twice.
+  const legacyPrefixesToReplace = legacyPrefixes
+    .map((prefix) => path.resolve(prefix))
+    .filter((prefix) => prefix !== newPrefix);
+
+  // Cron rows are normalized unconditionally: the engine computes the store key
+  // itself (`path.resolve(<stateDir>/cron/jobs.json)`) and filters by it, so any
+  // other value is invisible no matter how close it looks.
+  const cronStoreKey = path.resolve(path.join(newStateDir, 'cron', 'jobs.json'));
+  for (const table of CRON_STORE_KEY_TABLES) {
+    if (!tables.includes(table)) continue;
+    if (!listTableColumns(db, table).some((column) => column.name === 'store_key')) continue;
+    const info = db
+      .prepare(`UPDATE ${quoteIdent(table)} SET store_key = ? WHERE store_key IS NOT ?`)
+      .run(cronStoreKey, cronStoreKey);
+    rewrites += info.changes;
+  }
+
+  for (const table of tables) {
+    if (BLACKLIST_TABLES.has(table) || CRON_STORE_KEY_TABLES.includes(table)) continue;
+    for (const column of listTableColumns(db, table)) {
+      if (!/TEXT/i.test(column.type)) continue;
+      for (const legacyPrefix of legacyPrefixesToReplace) {
+        // substr-based comparison rather than LIKE: Windows paths contain `_`
+        // and `%` is a LIKE wildcard, and no ESCAPE clause is needed here.
+        // The trailing NOT-prefix guard keeps a value that already points at
+        // the new home from being rewritten a second time.
+        const info = db
+          .prepare(
+            `UPDATE ${quoteIdent(table)} SET ${quoteIdent(column.name)} = ? || substr(${quoteIdent(column.name)}, ?)`
+            + ` WHERE substr(${quoteIdent(column.name)}, 1, ?) = ? COLLATE NOCASE`
+            + ` AND substr(${quoteIdent(column.name)}, 1, ?) <> ? COLLATE NOCASE`,
+          )
+          .run(
+            newPrefix,
+            legacyPrefix.length + 1,
+            legacyPrefix.length,
+            legacyPrefix,
+            newPrefix.length,
+            newPrefix,
+          );
+        rewrites += info.changes;
+      }
+    }
+  }
+
+  return rewrites;
+}
+
+/**
+ * Empties the runtime-state tables that must not survive the home rename even
+ * on the seeding path. Returns how many of them actually held rows, so the log
+ * carries evidence rather than a silent no-op.
+ */
+function clearTransientStateTables(db: Database.Database): number {
+  const present = new Set(listTables(db));
+  let cleared = 0;
+  for (const table of TRANSIENT_STATE_TABLES) {
+    if (!present.has(table)) continue;
+    const info = db.prepare(`DELETE FROM ${quoteIdent(table)}`).run();
+    if (info.changes > 0) cleared += 1;
+  }
+  return cleared;
+}
+
+function mergeStagingIntoExistingTarget(db: Database.Database, targetDbPath: string): { tables: number; rows: number } {
+  db.prepare('ATTACH DATABASE ? AS target').run(targetDbPath);
+  let tables = 0;
+  let rows = 0;
+  try {
+    const targetTables = new Set(
+      (db.prepare("SELECT name FROM target.sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+        .all() as Array<{ name: string }>).map((row) => row.name),
+    );
+
+    for (const table of listTables(db)) {
+      if (BLACKLIST_TABLES.has(table) || !targetTables.has(table)) continue;
+      const targetColumns = new Set(listTableColumns(db, table, 'target').map((column) => column.name));
+      const sharedColumns = listTableColumns(db, table)
+        .filter((column) => targetColumns.has(column.name))
+        .map((column) => column.name);
+      if (sharedColumns.length === 0) continue;
+
+      const columnList = sharedColumns.map(quoteIdent).join(', ');
+      const info = db
+        .prepare(
+          `INSERT OR IGNORE INTO target.${quoteIdent(table)} (${columnList})`
+          + ` SELECT ${columnList} FROM main.${quoteIdent(table)}`,
+        )
+        .run();
+      if (info.changes > 0) {
+        tables += 1;
+        rows += info.changes;
+      }
+    }
+  } finally {
+    db.exec('DETACH DATABASE target');
+  }
+  return { tables, rows };
+}
+
+async function mergeLegacyStateDatabase(params: {
+  legacyHomeDir: string;
+  newHomeDir: string;
+  userDataPath: string;
+  runtimeRoot: string;
+  electronNodeRuntimePath: string;
+  env: NodeJS.ProcessEnv;
+  runner: LegacyCronMigrationRunner;
+}): Promise<{ mergedTables: number; mergedRows: number; pathRewrites: number; upgradedWithDoctor: boolean }> {
+  const legacyDbPath = path.join(params.legacyHomeDir, LEGACY_DB_RELATIVE_PATH);
+  if (!fs.existsSync(legacyDbPath)) {
+    return { mergedTables: 0, mergedRows: 0, pathRewrites: 0, upgradedWithDoctor: false };
+  }
+
+  const newDbPath = path.join(params.newHomeDir, LEGACY_DB_RELATIVE_PATH);
+  const newStateDir = path.join(params.newHomeDir, 'state');
+  const stagingRoot = path.join(params.newHomeDir, STAGING_DIRNAME);
+  const stagingHome = path.join(stagingRoot, 'home');
+  const stagingStateDir = path.join(stagingHome, 'state');
+  const stagingDbPath = path.join(stagingStateDir, 'state', 'openclaw.sqlite');
+
+  // Always work on a copy: the old home is never written to, and `doctor --fix`
+  // rewrites the database it is pointed at.
+  fs.rmSync(stagingRoot, { recursive: true, force: true });
+  fs.mkdirSync(path.dirname(stagingDbPath), { recursive: true });
+  fs.copyFileSync(legacyDbPath, stagingDbPath);
+  for (const suffix of LEGACY_DB_SIDECAR_SUFFIXES) {
+    const sidecar = `${legacyDbPath}${suffix}`;
+    // The old home may hold uncheckpointed rows in its -wal (an engine killed
+    // without a clean close). The -shm is deliberately not copied: SQLite
+    // rebuilds that index from the wal on open.
+    if (fs.existsSync(sidecar)) fs.copyFileSync(sidecar, `${stagingDbPath}${suffix}`);
+  }
+
+  const sourceSchemaVersion = readUserVersion(stagingDbPath);
+  if (sourceSchemaVersion > TARGET_SCHEMA_VERSION) {
+    throw new Error(
+      `legacy home state schema ${sourceSchemaVersion} is newer than the supported ${TARGET_SCHEMA_VERSION}`,
+    );
+  }
+
+  let upgradedWithDoctor = false;
+  if (sourceSchemaVersion < TARGET_SCHEMA_VERSION) {
+    const cliPath = path.join(params.runtimeRoot, 'openclaw.mjs');
+    if (!fs.existsSync(cliPath)) {
+      throw new Error(`legacy home needs a schema upgrade but the OpenClaw CLI is missing: ${cliPath}`);
+    }
+    const configPath = path.join(stagingStateDir, 'openclaw.json');
+    fs.writeFileSync(
+      configPath,
+      `${JSON.stringify({ gateway: { mode: 'local' }, cron: { enabled: true } }, null, 2)}\n`,
+      'utf8',
+    );
+    console.log(
+      `[OpenClaw] legacy home adoption: state schema ${sourceSchemaVersion} < ${TARGET_SCHEMA_VERSION},`
+      + ' running the engine doctor on a staging copy',
+    );
+    const result = await params.runner(
+      params.electronNodeRuntimePath,
+      [cliPath, 'doctor', '--non-interactive', '--fix'],
+      {
+        cwd: params.runtimeRoot,
+        env: {
+          ...params.env,
+          OPENCLAW_HOME: stagingHome,
+          OPENCLAW_STATE_DIR: stagingStateDir,
+          OPENCLAW_CONFIG_PATH: configPath,
+          ELECTRON_RUN_AS_NODE: '1',
+        },
+        timeoutMs: DOCTOR_TIMEOUT_MS,
+      },
+    );
+    if (result.code !== 0) {
+      throw new Error(
+        `legacy home doctor upgrade failed with exit code ${result.code}:`
+        + ` ${tailLog(result.stderr || result.stdout)}`,
+      );
+    }
+    const upgraded = readUserVersion(stagingDbPath);
+    if (upgraded < TARGET_SCHEMA_VERSION) {
+      throw new Error(`legacy home doctor upgrade stopped at schema ${upgraded}, expected ${TARGET_SCHEMA_VERSION}`);
+    }
+    upgradedWithDoctor = true;
+  }
+
+  const db = new Database(stagingDbPath);
+  try {
+    // better-sqlite3 leaves foreign keys OFF by default; make it explicit so
+    // the merge behaves the same everywhere. With enforcement on, crediting a
+    // child row whose parent is legitimately absent would be dropped silently
+    // as a constraint violation rather than inserted.
+    db.pragma('foreign_keys = OFF');
+    const pathRewrites = rewriteStoredHomePaths({
+      db,
+      legacyPrefixes: buildLegacyHomePrefixes(params.userDataPath, params.legacyHomeDir),
+      newHomeDir: params.newHomeDir,
+      newStateDir,
+    });
+
+    if (!fs.existsSync(newDbPath)) {
+      // No 8.1 home yet (a user upgrading straight from 1.0). This database is
+      // about to BECOME the new home's database, so its schema history stays —
+      // but runtime state bound to the old home path must not come with it.
+      // Verified on 2026-09-20 against a real 8.1-shaped legacy home: the raw
+      // copy carried 3 `gateway_boot_lifecycle` rows and 2
+      // `config_machine_state` rows before this cleanup existed.
+      const clearedTables = clearTransientStateTables(db);
+      // VACUUM INTO gives a single consistent file with the wal folded in, so
+      // the copy carries every committed row.
+      fs.mkdirSync(path.dirname(newDbPath), { recursive: true });
+      db.exec(`VACUUM INTO ${quoteLiteral(newDbPath)}`);
+      console.log(
+        '[OpenClaw] legacy home adoption: seeded a fresh 8.1 state db from the legacy home'
+        + ` (${pathRewrites} path rewrite(s), ${clearedTables} transient table(s) cleared)`,
+      );
+      return { mergedTables: 0, mergedRows: 0, pathRewrites, upgradedWithDoctor };
+    }
+
+    const merged = mergeStagingIntoExistingTarget(db, newDbPath);
+    console.log(
+      `[OpenClaw] legacy home adoption: merged ${merged.rows} row(s) across ${merged.tables} table(s),`
+      + ` ${pathRewrites} path rewrite(s)`,
+    );
+    return { mergedTables: merged.tables, mergedRows: merged.rows, pathRewrites, upgradedWithDoctor };
+  } finally {
+    db.close();
+    fs.rmSync(stagingRoot, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Repairs homes adopted before retired workspace state was excluded from the
+ * asset copy. Such a file makes the engine refuse every agent turn, and because
+ * the marker short-circuits the rest of adoption it would stay there forever.
+ *
+ * A file is only removed when the SAME relative path also exists in the legacy
+ * home. That is what proves it was copied here rather than produced by the
+ * engine, which never writes either name.
+ */
+function removeCopiedRetiredWorkspaceStateFiles(params: {
+  legacyHomeDir: string;
+  newHomeDir: string;
+}): number {
+  const legacyStateDir = path.join(params.legacyHomeDir, 'state');
+  const newStateDir = path.join(params.newHomeDir, 'state');
+  let workspaceNames: string[];
+  try {
+    workspaceNames = fs
+      .readdirSync(legacyStateDir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && entry.name.startsWith('workspace-'))
+      .map((entry) => entry.name);
+  } catch {
+    return 0;
+  }
+  let removed = 0;
+  for (const name of workspaceNames) {
+    for (const relativePath of RETIRED_WORKSPACE_STATE_RELATIVE_PATHS) {
+      if (!fs.existsSync(path.join(legacyStateDir, name, relativePath))) continue;
+      const target = path.join(newStateDir, name, relativePath);
+      try {
+        fs.rmSync(target);
+        removed += 1;
+        console.log(`[OpenClaw] legacy home adoption: removed retired workspace state ${target}`);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+          console.warn(`[OpenClaw] legacy home adoption: could not remove ${target}`, error);
+        }
+      }
+    }
+  }
+  return removed;
+}
+
+function writeMarker(markerPath: string, report: unknown): void {
+  try {
+    // On a fresh install the new home may not exist yet, and the "no legacy
+    // home" short-circuit writes its marker before anything else creates it.
+    fs.mkdirSync(path.dirname(markerPath), { recursive: true });
+    safelyReplaceTextFileSync({
+      filePath: markerPath,
+      content: `${JSON.stringify(report, null, 2)}\n`,
+      mode: 0o644,
+      tempLabel: 'legacy-home-adoption',
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(`[OpenClaw] legacy home adoption: could not write marker ${markerPath}: ${message}`);
+  }
+}
+
+/**
+ * One-shot adoption of the 6.1-era home into the isolated 8.1 home. Safe to call
+ * on every gateway start: guarded by a marker file, and every step is
+ * non-destructive. Never throws — failures are logged and reported so the next
+ * boot can retry without blocking the gateway.
+ */
+export async function adoptLegacyOpenClawHome(params: {
+  userDataPath: string;
+  newHomeDir: string;
+  runtimeRoot: string;
+  electronNodeRuntimePath: string;
+  env: NodeJS.ProcessEnv;
+  runner?: LegacyCronMigrationRunner;
+}): Promise<LegacyHomeAdoptionResult> {
+  const newHomeDir = path.resolve(params.newHomeDir);
+  if (newHomeDir !== resolveDefaultNewHome(params.userDataPath)) {
+    // NEXTWORK_OPENCLAW_BASE_DIR pointing somewhere custom must not receive a
+    // copy of the default old home's data. Same rule as the agent-db module.
+    return { status: LegacyHomeAdoptionStatus.NotNeeded, reason: 'non-default-new-home' };
+  }
+
+  const markerPath = path.join(newHomeDir, MIGRATION_MARKER_FILENAME);
+  const legacyHomeDir = resolveLegacyOpenClawHome(params.userDataPath);
+
+  // Deliberately ahead of the marker check: a home adopted by an earlier build
+  // of this module is exactly the case this repairs, and the marker would
+  // otherwise short-circuit before the cleanup could run.
+  removeCopiedRetiredWorkspaceStateFiles({ legacyHomeDir, newHomeDir });
+
+  if (fs.existsSync(markerPath)) {
+    return { status: LegacyHomeAdoptionStatus.NotNeeded, reason: 'marker-present' };
+  }
+
+  if (!fs.existsSync(legacyHomeDir)) {
+    // A fresh install with no 1.0 history. Record it so the scan is not
+    // repeated on every boot.
+    writeMarker(markerPath, { finishedAt: new Date().toISOString(), note: 'no-legacy-home' });
+    return { status: LegacyHomeAdoptionStatus.NotNeeded, reason: 'no-legacy-home' };
+  }
+
+  try {
+    fs.mkdirSync(newHomeDir, { recursive: true });
+    const copiedFiles = copyLegacyHomeAssets(legacyHomeDir, newHomeDir);
+    const merged = await mergeLegacyStateDatabase({
+      legacyHomeDir,
+      newHomeDir,
+      userDataPath: params.userDataPath,
+      runtimeRoot: params.runtimeRoot,
+      electronNodeRuntimePath: params.electronNodeRuntimePath,
+      env: params.env,
+      runner: params.runner ?? runProcess,
+    });
+
+    const report = {
+      finishedAt: new Date().toISOString(),
+      legacyHomeDir,
+      newHomeDir,
+      copiedFiles,
+      ...merged,
+    };
+    writeMarker(markerPath, report);
+    console.log(
+      `[OpenClaw] legacy home adoption complete: ${copiedFiles} asset file(s) copied,`
+      + ` ${merged.mergedRows} row(s) merged, ${merged.pathRewrites} path rewrite(s)`
+      + `${merged.upgradedWithDoctor ? ', schema upgraded by doctor' : ''}`,
+    );
+    return {
+      status: LegacyHomeAdoptionStatus.Adopted,
+      copiedFiles,
+      mergedTables: merged.mergedTables,
+      mergedRows: merged.mergedRows,
+      pathRewrites: merged.pathRewrites,
+      upgradedWithDoctor: merged.upgradedWithDoctor,
+    };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error('[OpenClaw] legacy home adoption failed; no marker written, retrying next boot:', error);
+    return { status: LegacyHomeAdoptionStatus.Failed, error: message };
+  }
+}
