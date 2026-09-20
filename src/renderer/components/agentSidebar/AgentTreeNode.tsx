@@ -73,11 +73,11 @@ const AGENT_TASKS_TRANSITION_MS = 200;
 const AgentAvatar: React.FC<{ agent: AgentSidebarAgentNode }> = ({ agent }) => {
   if (isDefaultAgentId(agent.id)) {
     return (
-      <div className="relative h-4 w-4 flex-shrink-0 overflow-hidden rounded-full border border-white bg-white dark:border-white">
+      <div className="relative h-4 w-4 flex-shrink-0 overflow-hidden rounded-full border border-black bg-black dark:border-black">
         <img
-          src={`${import.meta.env.BASE_URL}main-logo.png`}
+          src={`${import.meta.env.BASE_URL}new/main-Logo.png`}
           alt={i18nService.t('defaultAgentDisplayName')}
-          className="h-full w-full block object-cover rounded-full scale-[1.65]"
+          className="h-full w-full block object-cover rounded-full"
           draggable={false}
         />
       </div>

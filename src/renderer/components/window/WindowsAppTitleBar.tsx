@@ -68,10 +68,10 @@ const WindowsAppTitleBar: React.FC<WindowsAppTitleBarProps> = ({
   return (
     <div
       data-skin-app-titlebar="true"
-      className="draggable flex h-[78px] shrink-0 items-start justify-between bg-background pr-3"
+      className="draggable relative flex h-12 shrink-0 items-center justify-end bg-[#F3F4F6] px-3 py-3 dark:bg-surface-raised"
     >
       <div
-        className={`flex h-full shrink-0 ${
+        className={`absolute left-0 top-0 z-10 flex h-[78px] shrink-0 ${
           isSidebarCollapsed ? 'items-start gap-1 pl-3 pt-5' : 'flex-col bg-[#F3F4F6] px-3 pt-5 dark:bg-surface-raised'
         }`}
         style={isSidebarCollapsed ? undefined : { width: sidebarWidth }}
@@ -134,7 +134,7 @@ const WindowsAppTitleBar: React.FC<WindowsAppTitleBarProps> = ({
           </div>
         )}
       </div>
-      <WindowTitleBar inline isOverlayActive={isOverlayActive} className="mt-2" />
+      <WindowTitleBar inline isOverlayActive={isOverlayActive} />
     </div>
   );
 };

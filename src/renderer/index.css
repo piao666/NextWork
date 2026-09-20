@@ -248,6 +248,36 @@ body {
   }
 }
 
+.cowork-home-main-layout .cowork-home-heading .cowork-home-avatar {
+  width: 3.75rem;
+  height: 3.75rem;
+  margin: 0;
+}
+
+.cowork-home-main-layout .cowork-home-heading .cowork-home-emoji-avatar {
+  font-size: 3.75rem;
+}
+
+.cowork-home-main-layout .cowork-home-title {
+  margin-top: 0;
+  font-size: 32px;
+  line-height: 48px;
+}
+
+.cowork-home-main-layout .cowork-home-prompt {
+  margin-top: 24px;
+}
+
+.cowork-home-main-layout .cowork-home-actions {
+  margin-top: 20px;
+}
+
+[data-skin-sidebar] [role="treeitem"] {
+  width: calc(100% - 12px);
+  margin-left: 6px;
+  margin-right: 6px;
+}
+
 /* Custom scrollbar styles - cold modern */
 ::-webkit-scrollbar {
   width: 6px;

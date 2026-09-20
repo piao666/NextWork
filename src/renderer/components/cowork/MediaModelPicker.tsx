@@ -727,9 +727,17 @@ interface MediaModelPickerProps {
    * 图/视频模型填充 selection，不写手选记忆（localStore），列表禁选；
    * OFF 时恢复现有手选行为。 */
   autoModelMode?: boolean;
+  /** 首页同时展示独立的图片生成、视频生成入口。 */
+  splitTriggers?: boolean;
 }
 
-const MediaModelPicker: React.FC<MediaModelPickerProps> = ({ draftKey, disabled, menuEntry = false, autoModelMode = false }) => {
+const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
+  draftKey,
+  disabled,
+  menuEntry = false,
+  autoModelMode = false,
+  splitTriggers = false,
+}) => {
   const dispatch = useDispatch();
   const [isOpen, setIsOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<'image' | 'video'>('image');
@@ -737,6 +745,7 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({ draftKey, disabled,
   const [loadError, setLoadError] = useState<string | null>(null);
   const dropdownRef = useRef<HTMLDivElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
+  const splitTriggerRef = useRef<HTMLDivElement>(null);
   const [hoveredModel, setHoveredModel] = useState<MediaModel | null>(null);
   const [hoverCardStyle, setHoverCardStyle] = useState<React.CSSProperties>({});
   const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -857,7 +866,8 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({ draftKey, disabled,
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
       if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node) &&
-          buttonRef.current && !buttonRef.current.contains(e.target as Node)) {
+          buttonRef.current && !buttonRef.current.contains(e.target as Node) &&
+          (!splitTriggerRef.current || !splitTriggerRef.current.contains(e.target as Node))) {
         setIsOpen(false);
       }
     };
@@ -903,7 +913,6 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({ draftKey, disabled,
       }
       lastAutoSelectionRef.current = null;
     }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoModelMode, draftKey, dispatch, mediaModels.image, mediaModels.video]);
 
   useEffect(() => {
@@ -1483,6 +1492,34 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({ draftKey, disabled,
           <span className="min-w-0 flex-1 truncate">图片/视频模型</span>
           <ChevronRightIcon className="h-4 w-4 shrink-0 text-secondary" />
         </button>
+      ) : splitTriggers ? (
+        <div ref={splitTriggerRef} className="flex items-center gap-1.5">
+          {(['image', 'video'] as const).map((mediaType) => (
+            <button
+              key={mediaType}
+              ref={mediaType === 'image' ? buttonRef : undefined}
+              type="button"
+              disabled={disabled}
+              onClick={() => {
+                setActiveTab(mediaType);
+                setIsOpen(true);
+              }}
+              aria-label={mediaType === 'image' ? '图像模型' : '视频模型'}
+              aria-expanded={isOpen && activeTab === mediaType}
+              className={`flex h-8 w-[104px] shrink-0 items-center gap-1.5 rounded-lg px-2 text-[13px] text-[#000000] transition-colors hover:bg-surface-raised hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50 ${
+                isOpen && activeTab === mediaType ? 'bg-surface-raised text-foreground' : ''
+              }`}
+            >
+              <i
+                aria-hidden="true"
+                className={`iconfont ${mediaType === 'image' ? 'icon-Nw_icon_tupianshengcheng' : 'icon-Nw_icon_shipinshengcheng'}`}
+                style={{ fontSize: 16, lineHeight: 1 }}
+              />
+              <span>{mediaType === 'image' ? '图像模型' : '视频模型'}</span>
+              <i aria-hidden="true" className="iconfont icon-icon_xiala ml-auto inline-flex h-3 w-3 items-center justify-center" style={{ fontSize: 12, lineHeight: 1 }} />
+            </button>
+          ))}
+        </div>
       ) : (
         <button
           ref={buttonRef}

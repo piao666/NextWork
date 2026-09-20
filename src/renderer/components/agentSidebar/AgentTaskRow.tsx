@@ -265,7 +265,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
   const isActivityRow = !!contextLabel;
   const scheduledTaskLabel = i18nService.t('myAgentSidebarScheduledTask');
   const showRunningStatus = task.status === CoworkSessionStatusValue.Running;
-  const showCompletedStatus = task.status === CoworkSessionStatusValue.Completed;
+  const showCompletedStatus = task.indicator === AgentSidebarIndicator.CompletedUnread;
   const showErrorStatus = task.status === CoworkSessionStatusValue.Error;
   const statusLabel = showRunningStatus
     ? i18nService.t('myAgentSidebarRunning')
@@ -309,7 +309,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
             <img
               src={`${import.meta.env.BASE_URL}icon_loading.png`}
               alt=""
-              className="h-3.5 w-3.5 animate-spin"
+              className="h-3.5 w-3.5 animate-spin [animation-direction:reverse]"
               aria-hidden="true"
               draggable={false}
             />

@@ -502,9 +502,9 @@ interface AgentSelectorOption {
 const AgentContextAvatar: React.FC<{ agent: AgentSelectorOption; className?: string }> = ({ agent, className = 'h-4 w-4' }) => {
   if (isDefaultAgentId(agent.id)) {
     return (
-      <div className={`rounded-full relative overflow-hidden bg-white flex-shrink-0 ${className}`}>
+      <div className={`rounded-full relative overflow-hidden bg-black flex-shrink-0 ${className}`}>
         <img
-          src={import.meta.env.BASE_URL + 'main-avatar.png'}
+          src={import.meta.env.BASE_URL + 'new/main-right.png'}
           alt={getAgentDisplayName(agent)}
           className="h-full w-full block object-cover rounded-full"
           draggable={false}
@@ -867,6 +867,9 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       isPanelOpen = false,
       foldMaxCount,
     } = props;
+    const isCompact = size === 'compact';
+    const isLarge = size === 'large' || isCompact;
+    const useHomeContextLayout = isLarge && showAgentSelector;
     const dispatch = useDispatch();
     const draftKey = sessionId || '__home__';
     const draftPrompt = useSelector((state: RootState) => selectDraftPrompts(state)[draftKey] || '');
@@ -1059,10 +1062,10 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       if (rowWidth > base) return Math.max(frozen, poolFitCount);
       return frozen;
     })();
-    const poolUploadVisible = effPoolFitCount >= 1;
-    const poolSkillsVisible = effPoolFitCount >= 2;
-    const poolKitsVisible = effPoolFitCount >= 3;
-    const poolMediaVisible = effPoolFitCount >= 4;
+    const poolUploadVisible = !useHomeContextLayout && effPoolFitCount >= 1;
+    const poolSkillsVisible = !useHomeContextLayout && effPoolFitCount >= 2;
+    const poolKitsVisible = !useHomeContextLayout && effPoolFitCount >= 3;
+    const poolMediaVisible = useHomeContextLayout || effPoolFitCount >= 4;
 
     // ---- 折叠诊断日志（调试用）：显示 窗口/行/池子/右侧 宽度 + 四个按钮显隐 + 折叠数 ----
     const logFoldState = useCallback((reason: string, extra?: string) => {
@@ -1275,9 +1278,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   };
   const autoModeActive = autoModelActive && !manualModelMode;
 
-  const isCompact = size === 'compact';
-  const isLarge = size === 'large' || isCompact;
-  const useHomeContextLayout = isLarge && showAgentSelector;
   const useCompactSendButton = isLarge && (useHomeContextLayout || showReadOnlyContext || isCompact);
   const hasActiveContext = hasActiveSkills || hasActiveKits || isPlanMode || goalInputActive || steerInputActive;
   const hasAttachments = attachments.length > 0;
@@ -1288,7 +1288,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         ? hasAttachments ? 34 : hasActiveContext ? 36 : 52
         : hasAttachments ? 38 : hasActiveContext ? 44 : 60
       : 24;
-  const maxHeight = isCompact ? 96 : 200;
+  const maxHeight = isCompact ? 96 : useHomeContextLayout ? 275 : 200;
 
   const effectiveSelectedModel = resolveEffectiveModel({
     sessionId,
@@ -3005,7 +3005,7 @@ const effectiveModelIsAvailable = useMemo(() => (
     : isLarge
     ? `w-full resize-none bg-transparent px-4 pb-2 text-foreground placeholder:dark:text-foregroundSecondary/60 placeholder:text-secondary/60 focus:outline-none min-h-[${minHeight}px] max-h-[${maxHeight}px] ${
       useHomeContextLayout
-        ? `${hasActiveContext ? 'pt-2' : 'pt-3'} text-sm leading-[var(--lobster-leading-prompt)]`
+        ? `${hasActiveContext ? 'pt-2' : 'pt-3'} overflow-y-auto text-sm leading-[var(--lobster-leading-prompt)]`
         : `${hasActiveContext ? 'pt-2' : 'pt-2.5'} text-[length:var(--lobster-text-promptLarge)] leading-[var(--lobster-leading-promptLarge)]`
     }`
     : 'flex-1 resize-none bg-transparent text-foreground placeholder:placeholder:text-secondary focus:outline-none text-sm leading-relaxed min-h-[24px] max-h-[200px]';
@@ -4036,7 +4036,7 @@ const effectiveModelIsAvailable = useMemo(() => (
         aria-haspopup="menu"
         aria-expanded={showAddMenu}
       >
-        <i className="iconfont icon-NC_icon_tianjia" style={{ fontSize: 16, color: 'inherit', lineHeight: 1 }} />
+        <i className="iconfont icon-NC_icon_tianjia" style={{ fontSize: 16, color: '#000000', lineHeight: 1 }} />
       </button>
 
       {showAddMenu && (
@@ -4244,9 +4244,14 @@ const effectiveModelIsAvailable = useMemo(() => (
       <Tooltip content="图片/视频模型" position={TooltipPosition.Top} delay={250} contentClassName="bg-[#1d222e]/85 text-[#eef0f4] border-white/10 backdrop-blur-none">
         <div
           ref={poolMediaRef}
-          className={`flex h-[34px] w-[34px] shrink-0 items-center justify-center ${poolMediaVisible ? '' : 'hidden'}`}
+          className={`flex h-[34px] shrink-0 items-center justify-center ${useHomeContextLayout ? 'w-auto' : 'w-[34px]'} ${poolMediaVisible ? '' : 'hidden'}`}
         >
-          <MediaModelPicker draftKey={draftKey} disabled={disabled || voiceInputLocksEditing} autoModelMode={autoModeActive} />
+          <MediaModelPicker
+            draftKey={draftKey}
+            disabled={disabled || voiceInputLocksEditing}
+            autoModelMode={autoModeActive}
+            splitTriggers={useHomeContextLayout}
+          />
         </div>
       </Tooltip>
     </div>
@@ -4986,7 +4991,7 @@ const effectiveModelIsAvailable = useMemo(() => (
             <>
               <div
                 data-onboarding-target="home-prompt"
-                className="relative z-10 rounded-2xl border border-border bg-surface shadow-card transition-[border-color,box-shadow] duration-200 focus-within:border-primary/35 focus-within:shadow-elevated"
+                className="relative z-10 flex min-h-[140px] max-h-[320px] flex-col overflow-hidden rounded-2xl border border-[#EBEBEB] bg-surface shadow-[0px_4px_10px_0px_rgba(0,0,0,0.02)] transition-[border-color,box-shadow] duration-200 focus-within:border-primary/35 focus-within:shadow-elevated"
               >
                 {largeAttachmentPreview}
                 {selectedTextSnippetPreview}
@@ -4998,6 +5003,7 @@ const effectiveModelIsAvailable = useMemo(() => (
                   rows: 2,
                   placeholder: textareaPlaceholder,
                   style: { minHeight: `${minHeight}px` },
+                  wrapperClassName: 'relative min-h-0 w-full flex-1 overflow-hidden',
                 })}
                 {mentionPickerOpen && (
                   <MediaMentionPicker
@@ -5049,9 +5055,7 @@ const effectiveModelIsAvailable = useMemo(() => (
                       }`}
                     >
                       <FolderIcon className="h-4 w-4 shrink-0" />
-                      <span className="min-w-0 truncate">
-                        {truncatePath(workingDirectory, ContextLabelMaxLength.Folder)}
-                      </span>
+                      <span className="min-w-0 truncate">{i18nService.t('folderAttachmentType')}</span>
                       <ChevronDownIcon className="h-3.5 w-3.5 shrink-0" />
                     </button>
                     <FolderSelectorPopover
@@ -5114,6 +5118,9 @@ const effectiveModelIsAvailable = useMemo(() => (
                     </div>
                   )}
                 </div>
+                <span className="ml-auto shrink-0 text-[11px] leading-4 text-[#B5B5B5]">
+                  {i18nService.t('aiGeneratedDisclaimer')}
+                </span>
               </div>
             </>
           ) : (
