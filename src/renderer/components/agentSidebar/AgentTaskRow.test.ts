@@ -80,6 +80,7 @@ test('task rows render running, completed, and error status markers in the fixed
   });
   expect(runningHtml).toContain('src="/icon_loading.png"');
   expect(runningHtml).toContain('animate-spin');
+  expect(runningHtml).toContain('[animation-direction:reverse]');
 
   const completedHtml = renderTask(false, {
     status: CoworkSessionStatusValue.Completed,
@@ -87,6 +88,12 @@ test('task rows render running, completed, and error status markers in the fixed
   });
   expect(completedHtml).toContain('h-[7px] w-[7px] rounded-full bg-[#179958]');
   expect(completedHtml).not.toContain('bg-blue-500');
+
+  const viewedCompletedHtml = renderTask(false, {
+    status: CoworkSessionStatusValue.Completed,
+    indicator: AgentSidebarIndicator.None,
+  });
+  expect(viewedCompletedHtml).not.toContain('bg-[#179958]');
 
   const errorHtml = renderTask(false, { status: CoworkSessionStatusValue.Error });
   expect(errorHtml).toContain('icon-a-icon_renwu_error');

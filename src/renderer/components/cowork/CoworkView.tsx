@@ -99,7 +99,6 @@ export interface CoworkViewProps {
   onNewChat?: () => void;
   updateBadge?: React.ReactNode;
   /** 顶部栏右侧的 Harness 胶囊徽标（主页同排展示） */
-  harnessBadge?: React.ReactNode;
   minimizedPermission?: CoworkPermissionRequest | null;
   onRestorePermission?: () => void;
   onRespondToPermission?: (result: CoworkPermissionResult) => void;
@@ -115,7 +114,6 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   onToggleSidebar,
   onNewChat,
   updateBadge,
-  harnessBadge,
   minimizedPermission,
   onRestorePermission,
   onRespondToPermission,
@@ -1290,10 +1288,14 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         className="cowork-home-avatar mx-auto rounded-full relative overflow-hidden bg-white flex-shrink-0"
         style={{ boxShadow: '0px 4px 10px 0px rgba(0, 0, 0, 0.1)' }}
       >
-        <img
-          src={import.meta.env.BASE_URL + 'main-avatar.png'}
-          alt="main agent"
-          className="h-full w-full block object-cover rounded-full"
+        <video
+          src={`${import.meta.env.BASE_URL}new/main-video.webm`}
+          autoPlay
+          loop
+          muted
+          playsInline
+          aria-label="main agent"
+          className="h-full w-full object-cover"
         />
       </div>
     );
@@ -1559,7 +1561,6 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         )}
       </div>
       <div className="non-draggable flex items-center">
-        {harnessBadge && <div className="mr-2">{harnessBadge}</div>}
         {startupCreditEntry.available && (
           <button
             type="button"
@@ -1627,7 +1628,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   ) : null;
 
   return (
-    <div data-skin-cowork="true" className="relative flex-1 flex flex-col bg-background h-full">
+    <div data-skin-cowork="true" className="relative flex-1 flex flex-col bg-white dark:bg-background h-full">
       {/*
         Skin backdrop/ambient are deferred until the engine is running. During
         the startup splash they sit hidden under the opaque z-100 overlay, yet
@@ -1682,36 +1683,62 @@ const CoworkView: React.FC<CoworkViewProps> = ({
 
           {/* Main content */}
           <div className="relative z-10 flex-1 overflow-y-auto min-h-0">
-            <div className="cowork-home-content relative flex min-h-full w-full min-w-[320px] flex-col items-center justify-center px-4">
+            <div className={`cowork-home-content relative flex min-h-full w-full min-w-[320px] flex-col items-center justify-center px-4 ${
+              currentAgentId === 'main' ? 'cowork-home-main-layout' : ''
+            }`}>
               {/* Welcome Section - staggered entrance animation */}
-              <div data-skin-home-copy="true" className="w-full max-w-3xl text-center">
-                {shouldUseHomeEmblem ? (
-                  <img
-                    src={homeEmblemUrl ?? ''}
-                    alt="NextWork"
-                    draggable={false}
-                    onError={() => {
-                      if (homeEmblemUrl) setFailedHomeEmblemUrl(homeEmblemUrl);
-                    }}
-                    className="mx-auto h-12 w-12 rounded-xl object-cover animate-fade-in-up"
-                  />
-                ) : (
-                  <div className="animate-fade-in-up">
-                    {renderHomeAgentAvatar()}
+              <div data-skin-home-copy="true" className={`w-full max-w-3xl ${currentAgentId === 'main' ? 'text-left' : 'text-center'}`}>
+                {currentAgentId === 'main' ? (
+                  <div className="cowork-home-heading flex min-h-[60px] items-center gap-[18px] animate-fade-in-up">
+                    {shouldUseHomeEmblem ? (
+                      <img
+                        src={homeEmblemUrl ?? ''}
+                        alt="NextWork"
+                        draggable={false}
+                        onError={() => {
+                          if (homeEmblemUrl) setFailedHomeEmblemUrl(homeEmblemUrl);
+                        }}
+                        className="h-12 w-12 shrink-0 rounded-xl object-cover"
+                      />
+                    ) : renderHomeAgentAvatar()}
+                    <h2
+                      className="cowork-home-title min-w-0 text-[32px] leading-[48px] text-[#181818] dark:text-foreground"
+                      style={{ fontWeight: 650 }}
+                    >
+                      {i18nService.t('coworkHomeQuestion')}
+                    </h2>
                   </div>
+                ) : (
+                  <>
+                    {shouldUseHomeEmblem ? (
+                      <img
+                        src={homeEmblemUrl ?? ''}
+                        alt="NextWork"
+                        draggable={false}
+                        onError={() => {
+                          if (homeEmblemUrl) setFailedHomeEmblemUrl(homeEmblemUrl);
+                        }}
+                        className="mx-auto h-12 w-12 rounded-xl object-cover animate-fade-in-up"
+                      />
+                    ) : (
+                      <div className="animate-fade-in-up">
+                        {renderHomeAgentAvatar()}
+                      </div>
+                    )}
+                    <h2
+                      className="cowork-home-title text-[32px] leading-[48px] text-[#181818] dark:text-foreground animate-fade-in-up"
+                      style={{ animationDelay: '70ms', animationFillMode: 'both', fontWeight: 650 }}
+                    >
+                      {homeDialogMainTitle}
+                    </h2>
+                    <p
+                      className="cowork-home-subtitle mx-auto max-w-2xl text-base font-normal leading-7 text-secondary animate-fade-in-up"
+                      style={{ animationDelay: '120ms', animationFillMode: 'both' }}
+                    >
+                      {homeDialogSubTitle}
+                    </p>
+                  </>
                 )}
-                <h2
-                  className="cowork-home-title text-3xl font-semibold leading-tight tracking-tight text-foreground animate-fade-in-up"
-                  style={{ animationDelay: '70ms', animationFillMode: 'both' }}
-                >
-                  {homeDialogMainTitle}
-                </h2>
-                <p
-                  className="cowork-home-subtitle mx-auto max-w-2xl text-base font-normal leading-7 text-secondary animate-fade-in-up"
-                  style={{ animationDelay: '120ms', animationFillMode: 'both' }}
-                >
-                  {homeDialogSubTitle}
-                </p>
               </div>
 
               {/* Prompt Input Area - Large version with folder selector */}
@@ -1749,7 +1776,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
               {/* Quick Actions */}
               {currentAgentId === 'main' ? (
                 <div
-                  className="cowork-home-actions relative z-0 flex w-full max-w-3xl flex-col items-center animate-fade-in-up"
+                  className="cowork-home-actions relative z-0 flex w-full max-w-3xl flex-col items-start animate-fade-in-up"
                   style={{ animationDelay: '260ms', animationFillMode: 'both' }}
                 >
                   {selectedAction ? (

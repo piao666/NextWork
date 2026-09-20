@@ -20,7 +20,7 @@ const CalendarUnit = {
 
 const formatDuration = (value: number, unitKey: string): AgentTaskRelativeTime => {
   const unit = i18nService.t(unitKey);
-  const compact = i18nService.getLanguage() === 'zh' ? `${value} ${unit}` : `${value}${unit}`;
+  const compact = `${value}${unit}${i18nService.t('myAgentSidebarAgoSuffix')}`;
   return {
     compact,
     full: compact,
@@ -30,6 +30,10 @@ const formatDuration = (value: number, unitKey: string): AgentTaskRelativeTime =
 export const formatAgentTaskRelativeTime = (timestamp: number): AgentTaskRelativeTime => {
   const safeTimestamp = Number.isFinite(timestamp) && timestamp > 0 ? timestamp : Date.now();
   const diff = Math.max(0, Date.now() - safeTimestamp);
+  if (diff < Milliseconds.Minute) {
+    const justNow = i18nService.t('justNow');
+    return { compact: justNow, full: justNow };
+  }
   const minutes = Math.max(1, Math.floor(diff / Milliseconds.Minute));
   if (minutes <= 60) {
     return formatDuration(minutes, 'myAgentSidebarMinuteShort');

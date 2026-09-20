@@ -64,6 +64,25 @@
   ) !important;
 }
 
+html:not(.dark) [data-skin-presentation="immersive_shell"] [data-skin-cowork-frame="true"],
+html:not(.dark) [data-skin-presentation="immersive_shell"] [data-skin-cowork="true"],
+html:not(.dark) [data-skin-presentation="immersive_shell"] [data-skin-management-frame="true"],
+html:not(.dark) [data-skin-presentation="immersive_shell"] [data-skin-management-page="true"] {
+  background-color: #ffffff !important;
+}
+
+html:not(.dark) [data-skin-presentation="immersive_shell"] [data-skin-backdrop],
+html:not(.dark) [data-skin-presentation="immersive_shell"] .skin-ambient-effects {
+  display: none !important;
+}
+
+html:not(.dark) [data-skin-cowork-frame="true"],
+html:not(.dark) [data-skin-cowork="true"],
+html:not(.dark) [data-skin-management-frame="true"],
+html:not(.dark) [data-skin-management-page="true"] {
+  background-color: #ffffff !important;
+}
+
 [data-skin-presentation="immersive_shell"] [data-skin-management-toolbar="true"] {
   background: linear-gradient(
     to bottom,
@@ -121,6 +140,11 @@
 [data-skin-presentation="immersive_shell"] [data-skin-home-copy] h2 {
   color: var(--lobster-skin-foreground) !important;
   text-shadow: 0 1px 10px color-mix(in srgb, var(--lobster-skin-canvas) 72%, transparent);
+}
+
+html:not(.dark) [data-skin-presentation="immersive_shell"] [data-skin-home-copy] h2 {
+  color: #181818 !important;
+  text-shadow: none;
 }
 
 [data-skin-presentation="immersive_shell"] [data-skin-home-copy] p {

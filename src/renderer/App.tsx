@@ -27,7 +27,6 @@ import CoworkPermissionModal from './components/cowork/CoworkPermissionModal';
 import EngineFailureOverlay from './components/cowork/EngineFailureOverlay';
 import StyleDebugToggle, { useStyleDebugState } from './components/cowork/StyleDebugToggle';
 import { useEnterpriseLogo } from './components/EnterpriseLogo';
-import HarnessBadge from './components/HarnessBadge';
 import LibraryView from './components/library/LibraryView';
 import { LoginView } from './components/login';
 import NewUserOnboardingOverlay, {
@@ -723,34 +722,6 @@ const initPassRunningRef = useRef(false);
   // 2) 尚未安装运行时（runtimeInstalled=false）-> 跳转到 设置→实验功能 的 dsh 卡片，
   //    并带上 dshAutoOpenWorkbench 信号：卡片挂载后自动触发一次「打开工作台」按钮的
   //    点击事件（含首次下载/进度/错误展示），用户不需要再手动点。
-  // 3) 已安装 -> openWorkbench 打开应用内工作台窗口（引擎未运行会先启动），
-  //    与 设置→实验功能 的「打开工作台」按钮行为一致，不落系统浏览器。
-  // 4) 失败 -> 落到 设置→实验功能。
-  const handleHarnessBadgeClick = useCallback(async () => {
-    const dsh = window.electron?.dsh;
-    if (!dsh) {
-      handleShowSettings({ initialTab: 'experimental' });
-      return;
-    }
-    try {
-      const [state, config] = await Promise.all([dsh.getState(), dsh.getConfig()]);
-      if (!config.enabled) {
-        await dsh.setEnabled(true);
-      }
-      // 只信 runtimeInstalled 字段（主进程持久化的磁盘探测结果）。不要用 phase 兜底：
-      // 刚启动时 manager 初始 phase 是 'stopped' 而非 'not_installed'，会让"未安装"
-      // 被误判成已安装而触发下载。
-      if (state.runtimeInstalled !== true) {
-        handleShowSettings({ initialTab: 'experimental', dshAutoOpenWorkbench: true });
-        return;
-      }
-      await dsh.openWorkbench();
-    } catch (error) {
-      console.warn('[HarnessBadge] 打开工作台失败，转到实验功能设置', error);
-      handleShowSettings({ initialTab: 'experimental' });
-    }
-  }, [handleShowSettings]);
-
   const handleShowSkills = useCallback(() => {
     setMainView('skills');
   }, []);
@@ -1978,6 +1949,8 @@ if (ENABLE_OFFICIAL_FIRST_RUN_WELCOME && privacyAgreed === false) {
           logoUrl={logoUrl}
           activeView={mainView}
           onShowSkills={handleShowSkills}
+          onShowMcp={handleShowMcp}
+          onShowKits={() => setMainView('kits')}
           onShowCowork={handleShowCowork}
           onShowScheduledTasks={handleShowScheduledTasks}
           onShowAgents={handleShowAgents}
@@ -1992,11 +1965,11 @@ if (ENABLE_OFFICIAL_FIRST_RUN_WELCOME && privacyAgreed === false) {
           hideLogin={enterpriseConfig?.ui?.login === 'hide'}
           isEngineStartupOverlayVisible={isEngineStartupOverlayVisible}
         />
-        <div className={`flex-1 min-w-0 ${isWindows ? '-mt-[30px] h-[calc(100%+30px)]' : ''}`}>
+        <div className="flex-1 min-w-0">
           <div
             data-skin-cowork-frame={mainView === 'cowork' ? 'true' : undefined}
             data-skin-management-frame={mainView !== 'cowork' ? 'true' : undefined}
-            className="relative h-full min-h-0 rounded-xl border border-border bg-background dark:bg-[#0F1117] overflow-hidden"
+            className="relative h-full min-h-0 rounded-xl border border-border bg-white dark:bg-[#0F1117] overflow-hidden"
           >
             <div className="flex h-full flex-col">
               <div className="flex-1 min-h-0">
@@ -2061,11 +2034,6 @@ if (ENABLE_OFFICIAL_FIRST_RUN_WELCOME && privacyAgreed === false) {
                     onToggleSidebar={handleToggleSidebar}
                     onNewChat={handleNewChat}
                     updateBadge={collapsedHeaderUpdateBadge}
-                    harnessBadge={
-                      mainView === 'cowork' && !currentSessionId ? (
-                        <HarnessBadge onClick={() => void handleHarnessBadgeClick()} />
-                      ) : undefined
-                    }
                     minimizedPermission={isPendingPermissionMinimized ? pendingPermission : null}
                     onRestorePermission={handleRestorePermission}
                     onRespondToPermission={handlePermissionResponse}
