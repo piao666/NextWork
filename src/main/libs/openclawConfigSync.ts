@@ -57,6 +57,7 @@ import {
   resolveAllEnabledProviderConfigs,
   resolveAllProviderApiKeys,
   resolveRawApiConfig,
+  type ServerModelMetadata,
 } from './claudeSettings';
 import {
   getCoworkOpenAICompatProxyBaseURL,
@@ -1845,6 +1846,45 @@ const normalizeServerApiType = (apiFormat?: string): 'anthropic' | 'openai' => (
   apiFormat === 'anthropic' ? 'anthropic' : 'openai'
 );
 
+// ─── 默认图片理解模型兜底 ────────────────────────────────────────────
+/**
+ * 引擎侧 `agents.defaults.imageModel` 是 image / pdf 工具用来「看图」的模型，
+ * 跟「用户发图会不会被接受」是两码事：用户给纯文本模型（如 qwen3.7-max）发图时，
+ * 引擎把图 offload 成 `[media attached: media://inbound/<id>]` 文本标记
+ * （gateway/chat-attachments.ts，这条路径不报错），模型要真读到内容就得调
+ * image 工具；此时若没配 imageModel，image-tool 会直接抛
+ * `No image model configured. Set agents.defaults.imageModel.primary or ...`
+ * （agents/model-fallback.ts:1713），用户看到的就又是一个报错。
+ *
+ * 客户端此前从不写这个键，所以这里挑一个服务端清单里的视觉模型兜底。
+ * 顺序即优先级，取第一个「在清单里、且真能读图」的候选。
+ */
+export const SERVER_IMAGE_FALLBACK_MODEL_IDS: readonly string[] = [
+  'doubao-seed-2-0-pro-260215',
+  'doubao-seed-2-0-lite-260215',
+];
+
+/**
+ * 挑选兜底图片理解模型；挑不到返回 null（调用方据此不写 imageModel）。
+ *
+ * 必须排除 modelType === 2：服务端清单把 doubao-seedream / g-image-2 /
+ * qwen-image-2.0 / wan2.7-image 这些**文生图**模型也标了 supportsImage=true，
+ * 但它们不接受图片输入，配成 imageModel 会让读图直接失败。
+ */
+export function pickServerImageFallbackModelId(
+  serverModels: readonly ServerModelMetadata[],
+): string | null {
+  const byId = new Map(serverModels.map(model => [model.modelId, model]));
+  for (const candidateId of SERVER_IMAGE_FALLBACK_MODEL_IDS) {
+    const candidate = byId.get(candidateId);
+    if (!candidate) continue;
+    if (candidate.modelType === 2) continue;
+    if (!candidate.supportsImage) continue;
+    return candidateId;
+  }
+  return null;
+}
+
 const stripExplicitContextCacheProviderSuffix = (modelId: string, provider?: string): string => {
   const normalizedProvider = provider?.trim();
   if (!normalizedProvider) return modelId;
@@ -2750,6 +2790,19 @@ export class OpenClawConfigSync {
 
     this.canUseMediaGeneration();
 
+    // 图片理解兜底（见 SERVER_IMAGE_FALLBACK_MODEL_IDS 的说明）：仅当本次同步
+    // 确实写出了 lobsterai-server provider（走套餐服务端模型）时才写。用户自带
+    // key 的其他 provider 场景下写这个 ref 会指向不存在的 provider，引擎解析
+    // model ref 会失败，所以两个条件都满足才落键。
+    const imageFallbackModelId = pickServerImageFallbackModelId(serverModels);
+    const imageModelRef =
+      imageFallbackModelId && allProvidersMap[OpenClawProviderId.LobsteraiServer]
+        ? `${OpenClawProviderId.LobsteraiServer}/${imageFallbackModelId}`
+        : null;
+    console.log(
+      `[OpenClawConfigSync] agents.defaults.imageModel = ${imageModelRef ?? '(未配置)'}`,
+    );
+
     const managedConfig: Record<string, unknown> = {
       gateway: {
         // Preserve ALL existing gateway fields so runtime-seeded values
@@ -2820,6 +2873,11 @@ export class OpenClawConfigSync {
           model: {
             primary: primaryModel,
           },
+          // 图片理解兜底：纯文本模型（qwen3.7-max 等）收到图后引擎会 offload 成
+          // `[media attached: media://...]`（不报错），但模型真去调 image 工具读它
+          // 时需要一个理解模型，否则抛 No image model configured（见
+          // SERVER_IMAGE_FALLBACK_MODEL_IDS 的注释）。
+          ...(imageModelRef ? { imageModel: { primary: imageModelRef } } : {}),
           sandbox: {
             mode: sandboxMode,
           },

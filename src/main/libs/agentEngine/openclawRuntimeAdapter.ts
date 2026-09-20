@@ -10826,6 +10826,12 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         // bare {isStreaming,isFinal} here would clobber the model label the
         // message meta row displays (2026-09-15: auto-mode messages showed
         // no model under the bubble).
+        //
+        // Label rule (2026-09-20): a model already on the message wins over
+        // turn.model (the composer selection), because a usage event may have
+        // reported the model that actually ran the turn after complexity
+        // routing swapped it. turn.model is only the fallback for when the
+        // engine never reports one.
         const existingFinalMetadata = this.store.getMessageMetadata?.(sessionId, turn.assistantMessageId) ?? {};
         const finalMetadata: CoworkMessageMetadata = {
           ...existingFinalMetadata,
@@ -11644,6 +11650,23 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
 
       if (inputTokens == null && outputTokens == null && !model) return;
 
+      const targetMessageId = this.resolveAssistantMessageIdForUsage(sessionId, assistantMessageId);
+      if (!targetMessageId) return;
+
+      // updateMessage replaces metadata wholesale, so this event has to carry
+      // the model label itself or it wipes the one chat.final persisted
+      // (2026-09-15). When the engine reports no model, fall back to the label
+      // already on the message rather than dropping it.
+      //
+      // The reported model wins on purpose (2026-09-20): complexity routing can
+      // swap the session onto a stronger model before the turn runs, so the meta
+      // row must show the model that actually produced the answer, not the one
+      // the user picked in the composer. Both writers therefore converge on
+      // "actual model first, selected model as fallback" regardless of which
+      // event lands first.
+      const existingModel = this.store.getMessageMetadata?.(sessionId, targetMessageId)?.model;
+      const resolvedModel = model ?? (typeof existingModel === 'string' ? existingModel : undefined);
+
       const usageMetadata: Record<string, unknown> = {
         isStreaming: false,
         isFinal: true,
@@ -11655,18 +11678,15 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
           },
         } : {}),
         ...(contextPercent != null && { contextPercent }),
-        ...(model && { model }),
+        ...(resolvedModel && { model: resolvedModel }),
         ...(agentName && { agentName }),
       };
-
-      const targetMessageId = this.resolveAssistantMessageIdForUsage(sessionId, assistantMessageId);
-      if (!targetMessageId) return;
 
       this.store.updateMessage(sessionId, targetMessageId, {
         metadata: usageMetadata as CoworkMessageMetadata,
       });
 
-      console.debug('[OpenClawRuntime] syncUsageMetadata success:', sessionId, model ?? 'unknown-model', `in=${inputTokens ?? '-'} out=${outputTokens ?? '-'} ctx=${contextPercent ?? '-'}% cacheRead=${cacheReadTokens ?? '-'} agent=${agentName ?? '-'}`);
+      console.debug('[OpenClawRuntime] syncUsageMetadata success:', sessionId, resolvedModel ?? 'unknown-model', `in=${inputTokens ?? '-'} out=${outputTokens ?? '-'} ctx=${contextPercent ?? '-'}% cacheRead=${cacheReadTokens ?? '-'} agent=${agentName ?? '-'}`);
 
       // Notify renderer to re-render the message with usage data
       const session = this.store.getSession(sessionId);

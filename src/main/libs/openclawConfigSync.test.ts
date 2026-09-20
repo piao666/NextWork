@@ -5,7 +5,7 @@ import {
   OpenClawProviderId,
   ProviderName,
 } from '../../shared/providers';
-import { buildProviderSelection } from './openclawConfigSync';
+import { buildProviderSelection,pickServerImageFallbackModelId,SERVER_IMAGE_FALLBACK_MODEL_IDS } from './openclawConfigSync';
 
 const providerApiKeyEnvVar = (providerName: string): string => {
   const envName = providerName.toUpperCase().replace(/[^A-Z0-9]/g, '_');
@@ -404,5 +404,41 @@ describe('buildProviderSelection — DeepSeek DSML compat', () => {
     expect(buildModel('qwen3.6-flash')?.compat?.thinkingFormat).toBeUndefined();
     // deepseek-reasoner/r1 可能挂在用户自带 provider 上，不动它们的 thinking 语义。
     expect(buildModel('deepseek-reasoner')?.compat?.thinkingFormat).toBeUndefined();
+  });
+});
+
+describe('pickServerImageFallbackModelId', () => {
+  test('prefers the first configured vision candidate present in the manifest', () => {
+    expect(pickServerImageFallbackModelId([
+      { modelId: 'qwen3.6-flash', supportsImage: true, modelType: 1 },
+      { modelId: 'doubao-seed-2-0-lite-260215', supportsImage: true, modelType: 1 },
+      { modelId: 'doubao-seed-2-0-pro-260215', supportsImage: true, modelType: 1 },
+    ])).toBe('doubao-seed-2-0-pro-260215');
+  });
+
+  test('skips text-to-image models even though the manifest marks them image-capable', () => {
+    // 清单给文生图模型也标了 supportsImage=true，配成 imageModel 会让读图直接失败。
+    expect(pickServerImageFallbackModelId([
+      { modelId: 'doubao-seed-2-0-pro-260215', supportsImage: true, modelType: 2 },
+      { modelId: 'doubao-seed-2-0-lite-260215', supportsImage: true, modelType: 1 },
+    ])).toBe('doubao-seed-2-0-lite-260215');
+  });
+
+  test('skips candidates that cannot read images at all', () => {
+    // qwen3.7-max 现在被强制按纯文本处理，不该被选成图片理解兜底。
+    expect(pickServerImageFallbackModelId([
+      { modelId: 'qwen3.7-max', supportsImage: false, modelType: 1 },
+    ])).toBeNull();
+  });
+
+  test('returns null when no candidate is present so callers leave imageModel unset', () => {
+    expect(pickServerImageFallbackModelId([])).toBeNull();
+    expect(pickServerImageFallbackModelId([
+      { modelId: 'g-image-2', supportsImage: true, modelType: 2 },
+    ])).toBeNull();
+  });
+
+  test('candidate list stays ordered by preference', () => {
+    expect(SERVER_IMAGE_FALLBACK_MODEL_IDS[0]).toBe('doubao-seed-2-0-pro-260215');
   });
 });

@@ -4425,6 +4425,11 @@ function createReconcileStore(
         return session.messages
           .filter((message) => message.type === 'user' || message.type === 'assistant');
       },
+      getMessageMetadata: (sessionId: string, messageId: string) => {
+        if (sessionId !== session.id) return null;
+        const message = session.messages.find((m) => m.id === messageId);
+        return (message?.metadata as Record<string, unknown>) ?? null;
+      },
       getAgent: () => ({
         id: session.agentId,
         name: 'Main',
@@ -8996,6 +9001,82 @@ test('usage metadata sync ignores silent latest assistant history entries', asyn
 
   expect(session.messages[1].metadata).toEqual({});
   expect(session.messages[2].metadata).toEqual({});
+});
+
+// Label rule (2026-09-20): the meta row under an assistant bubble shows the
+// model that actually produced the answer. Complexity routing can swap the
+// session onto a stronger model before the turn runs, so a usage event that
+// reports a different model must win over the composer selection — and a usage
+// event that reports none must not wipe the label already persisted.
+test('usage metadata sync lets the engine-reported model replace the composer selection', async () => {
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: 'Hello', timestamp: 1, metadata: {} },
+    {
+      id: 'msg-2',
+      type: 'assistant',
+      content: 'Visible answer',
+      timestamp: 2,
+      metadata: { isStreaming: false, isFinal: true, model: 'lobsterai-server/qwen3.7-max' },
+    },
+  ]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.gatewayClient = {
+    start: () => {},
+    stop: () => {},
+    request: async () => ({
+      messages: [
+        { role: 'user', content: 'Hello' },
+        {
+          role: 'assistant',
+          content: 'Visible answer',
+          model: 'lobsterai-server/deepseek-v4-pro-0813',
+          usage: { input: 120, output: 30 },
+        },
+      ],
+    }),
+  };
+
+  await (adapter as unknown as {
+    syncUsageMetadata: (sessionId: string, sessionKey: string, assistantMessageId: string) => Promise<void>;
+  }).syncUsageMetadata(session.id, `agent:main:lobsterai:${session.id}`, 'msg-2');
+
+  expect(session.messages[1].metadata).toMatchObject({
+    model: 'lobsterai-server/deepseek-v4-pro-0813',
+    usage: { inputTokens: 120, outputTokens: 30 },
+  });
+});
+
+test('usage metadata sync keeps the persisted model label when the engine reports none', async () => {
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: 'Hello', timestamp: 1, metadata: {} },
+    {
+      id: 'msg-2',
+      type: 'assistant',
+      content: 'Visible answer',
+      timestamp: 2,
+      metadata: { isStreaming: false, isFinal: true, model: 'lobsterai-server/qwen3.7-max' },
+    },
+  ]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.gatewayClient = {
+    start: () => {},
+    stop: () => {},
+    request: async () => ({
+      messages: [
+        { role: 'user', content: 'Hello' },
+        { role: 'assistant', content: 'Visible answer', usage: { input: 120, output: 30 } },
+      ],
+    }),
+  };
+
+  await (adapter as unknown as {
+    syncUsageMetadata: (sessionId: string, sessionKey: string, assistantMessageId: string) => Promise<void>;
+  }).syncUsageMetadata(session.id, `agent:main:lobsterai:${session.id}`, 'msg-2');
+
+  expect(session.messages[1].metadata).toMatchObject({
+    model: 'lobsterai-server/qwen3.7-max',
+    usage: { inputTokens: 120, outputTokens: 30 },
+  });
 });
 
 test('memory maintenance wait is canceled when a follow-up run starts', async () => {
