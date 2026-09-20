@@ -2344,6 +2344,8 @@ export class OpenClawConfigSync {
   sync(reason: string): OpenClawConfigSyncResult {
     const configPath = this.engineManager.getConfigPath();
     const coworkConfig = this.getCoworkConfig();
+    const dingTalkInstances = this.getDingTalkInstances();
+    const hasDingTalkOpenClaw = dingTalkInstances.some(i => i.enabled && i.clientId);
     const mainWorkspacePath = getMainAgentWorkspacePath(this.engineManager.getStateDir());
     try {
       ensureDefaultIdentity(mainWorkspacePath);
@@ -2382,9 +2384,9 @@ export class OpenClawConfigSync {
         const result = this.writeMinimalConfig(configPath, reason);
         // Still sync AGENTS.md even when API is not configured — skills/systemPrompt
         // may already be set and should be available when the user configures a model.
-        const agentsMdWarning = this.syncAgentsMd(mainWorkspacePath, coworkConfig);
+        const agentsMdWarning = this.syncAgentsMd(mainWorkspacePath, coworkConfig, hasDingTalkOpenClaw);
         this.syncWeatherSkillManagedSection();
-        this.syncPerAgentWorkspaces(mainWorkspacePath, coworkConfig);
+        this.syncPerAgentWorkspaces(mainWorkspacePath, coworkConfig, hasDingTalkOpenClaw);
         if (agentsMdWarning) result.agentsMdWarning = agentsMdWarning;
         return result;
       }
@@ -2721,9 +2723,7 @@ export class OpenClawConfigSync {
     console.log(`${gwDiagTs()} existingPlugins keys:`, Object.keys(existingPlugins).sort().join(',') || '(empty)');
     console.log(`${gwDiagTs()} existingPluginEntries keys:`, Object.keys(existingPluginEntries).sort().join(',') || '(empty)');
 
-    const dingTalkInstances = this.getDingTalkInstances();
     // DingTalk runs through OpenClaw plugin but still needs the gateway HTTP endpoint (chatCompletions)
-    const hasDingTalkOpenClaw = dingTalkInstances.some(i => i.enabled && i.clientId);
 
     const feishuInstances = this.getFeishuInstances();
 
@@ -3711,11 +3711,11 @@ export class OpenClawConfigSync {
     // Sync AGENTS.md with skills routing prompt to the OpenClaw workspace directory.
     // This runs on every sync regardless of openclaw.json changes, because skills
     // may have been installed/enabled/disabled independently.
-    const agentsMdWarning = this.syncAgentsMd(mainWorkspacePath, coworkConfig);
+    const agentsMdWarning = this.syncAgentsMd(mainWorkspacePath, coworkConfig, hasDingTalkOpenClaw);
     this.syncWeatherSkillManagedSection();
 
     // Sync per-agent workspace files (SOUL.md, IDENTITY.md, AGENTS.md) for non-main agents
-    this.syncPerAgentWorkspaces(mainWorkspacePath, coworkConfig);
+    this.syncPerAgentWorkspaces(mainWorkspacePath, coworkConfig, hasDingTalkOpenClaw);
 
     return {
       ok: true,
@@ -4157,7 +4157,11 @@ export class OpenClawConfigSync {
    * native channel connectors (DingTalk, Feishu, etc.) can discover and
    * invoke LobsterAI skills.
    */
-  private syncAgentsMd(workspaceDir: string, coworkConfig: CoworkConfig): string | undefined {
+  private syncAgentsMd(
+    workspaceDir: string,
+    coworkConfig: CoworkConfig,
+    includeDingTalkPolicies = false,
+  ): string | undefined {
     const MARKER = '<!-- LobsterAI managed: do not edit below this line -->';
 
     try {
@@ -4178,8 +4182,10 @@ export class OpenClawConfigSync {
       // in openclaw.json, so we no longer embed the skills routing prompt here.
       sections.push(MANAGED_MULTISTEP_PLAN_DISCIPLINE_PROMPT);
       sections.push(MANAGED_ASK_BEFORE_ASSUME_PROMPT);
-      sections.push(MANAGED_DINGTALK_RECEIPT_FIDELITY_PROMPT);
-      sections.push(MANAGED_DINGTALK_MESSAGING_PROMPT);
+      if (includeDingTalkPolicies) {
+        sections.push(MANAGED_DINGTALK_RECEIPT_FIDELITY_PROMPT);
+        sections.push(MANAGED_DINGTALK_MESSAGING_PROMPT);
+      }
 
       // Read existing file once to avoid TOCTOU issues
       let existingContent = '';
@@ -4484,7 +4490,11 @@ export class OpenClawConfigSync {
    * The main agent's workspace is synced by `syncAgentsMd`. Non-main agents
    * get their own workspace directories under the openclaw state directory.
    */
-  private syncPerAgentWorkspaces(mainWorkspaceDir: string, coworkConfig: CoworkConfig): void {
+  private syncPerAgentWorkspaces(
+    mainWorkspaceDir: string,
+    coworkConfig: CoworkConfig,
+    includeDingTalkPolicies = false,
+  ): void {
     const agents = this.getAgents?.() ?? [];
     // Use the openclaw state directory as base, matching OpenClaw's own fallback
     // logic: {STATE_DIR}/workspace-{agentId}/
@@ -4526,7 +4536,7 @@ export class OpenClawConfigSync {
         this.syncAgentsMd(agentWorkspace, {
           ...coworkConfig,
           systemPrompt: coworkConfig.systemPrompt,
-        });
+        }, includeDingTalkPolicies);
 
         // Ensure memory directory exists
         const memoryDir = path.join(agentWorkspace, 'memory');

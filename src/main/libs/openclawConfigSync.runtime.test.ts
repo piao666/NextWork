@@ -3105,6 +3105,27 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(agentsMd).not.toContain('## Memory Policy');
     expect(agentsMd).not.toContain('## Skill Creation');
     expect(agentsMd).not.toContain('## Scheduled Tasks');
+    expect(agentsMd).not.toContain('dingtalk_list_servers');
+  });
+
+  test('injects DingTalk policies only when a DingTalk instance is configured', async () => {
+    const sync = await createSync({
+      getDingTalkInstances: () => [{
+        enabled: true,
+        clientId: 'ding-client-id',
+        clientSecret: 'ding-secret',
+        dmPolicy: 'open',
+        allowFrom: ['*'],
+        groupPolicy: 'open',
+        instanceId: 'ding-instance-001',
+        instanceName: 'DingTalk Bot',
+      }],
+    });
+
+    expect(sync.sync('dingtalk-policies').ok).toBe(true);
+    const agentsMd = fs.readFileSync(path.join(stateDir, 'workspace-main', 'AGENTS.md'), 'utf8');
+    expect(agentsMd).toContain('dingtalk_list_servers');
+    expect(agentsMd).toContain('dingtalk_call');
   });
 
   test('migrates the bundled proactive automations section out of an existing workspace', async () => {
