@@ -12,10 +12,10 @@ import AgentConfirmDialog from '../agent/AgentConfirmDialog';
 import { AgentConfirmDialogVariant } from '../agent/constants';
 import RecoverableAgentImageAvatar from '../agent/RecoverableAgentImageAvatar';
 import { CoworkUiEvent } from '../cowork/constants';
-import ComposeIcon from '../icons/ComposeIcon';
 import EllipsisHorizontalIcon from '../icons/EllipsisHorizontalIcon';
 import PencilIcon from '../icons/PencilIcon';
 import PushPinIcon from '../icons/PushPinIcon';
+import SidebarMenuIcon, { SidebarMenuIconName } from '../icons/SidebarMenuIcon';
 import TrashIcon from '../icons/TrashIcon';
 import AgentTaskRow from './AgentTaskRow';
 import { createSessionBatchKey } from './batchSelection';
@@ -24,6 +24,7 @@ import type { AgentSidebarAgentNode, AgentSidebarTaskNode } from './types';
 
 interface AgentTreeNodeProps {
   agent: AgentSidebarAgentNode;
+  isSelected: boolean;
   isBatchMode: boolean;
   batchAgentId: string | null;
   selectedKeys: Set<string>;
@@ -72,7 +73,7 @@ const AGENT_TASKS_TRANSITION_MS = 200;
 const AgentAvatar: React.FC<{ agent: AgentSidebarAgentNode }> = ({ agent }) => {
   if (isDefaultAgentId(agent.id)) {
     return (
-      <div className="rounded-full relative overflow-hidden bg-white border border-white dark:border-white flex-shrink-0 h-6 w-6">
+      <div className="relative h-4 w-4 flex-shrink-0 overflow-hidden rounded-full border border-white bg-white dark:border-white">
         <img
           src={`${import.meta.env.BASE_URL}main-logo.png`}
           alt={i18nService.t('defaultAgentDisplayName')}
@@ -85,7 +86,7 @@ const AgentAvatar: React.FC<{ agent: AgentSidebarAgentNode }> = ({ agent }) => {
 
   if (isAgentImageAvatar(agent.icon)) {
     return (
-      <div className="rounded-full relative overflow-hidden bg-white border border-white dark:border-white flex-shrink-0 h-6 w-6">
+      <div className="relative h-4 w-4 flex-shrink-0 overflow-hidden rounded-full border border-white bg-white dark:border-white">
         <RecoverableAgentImageAvatar
           agentId={agent.id}
           icon={agent.icon}
@@ -99,9 +100,9 @@ const AgentAvatar: React.FC<{ agent: AgentSidebarAgentNode }> = ({ agent }) => {
   return (
     <AgentAvatarIcon
       value={agent.icon}
-      className="h-6 w-6"
-      iconClassName="h-6 w-6"
-      legacyClassName="text-[14px]"
+      className="h-4 w-4"
+      iconClassName="h-4 w-4"
+      legacyClassName="text-[11px]"
       fallbackText={getAgentDisplayName(agent).trim().slice(0, 1).toUpperCase() || 'A'}
     />
   );
@@ -109,6 +110,7 @@ const AgentAvatar: React.FC<{ agent: AgentSidebarAgentNode }> = ({ agent }) => {
 
 const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
   agent,
+  isSelected,
   isBatchMode,
   batchAgentId,
   selectedKeys,
@@ -358,9 +360,13 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
               void handleAgentHeaderClick();
             }
           }}
-          className="relative flex h-full w-full cursor-pointer items-center gap-2 rounded-lg py-0 pl-3 pr-3 text-left text-sm text-secondary transition-colors hover:bg-[rgba(5,19,62,0.08)] dark:hover:bg-[rgba(255,255,255,0.08)] hover:text-foreground"
+          className={`relative flex h-full w-full cursor-pointer items-center gap-2 rounded-lg py-0 pl-3 pr-3 text-left text-sm text-secondary transition-colors hover:text-foreground dark:hover:bg-[rgba(255,255,255,0.08)] ${
+            isSelected
+              ? 'bg-[#E1E3E8] hover:bg-[#E1E3E8] dark:bg-[rgba(255,255,255,0.08)]'
+              : 'hover:bg-[rgba(225,227,232,0.5)]'
+          }`}
         >
-          <span className="flex h-6 w-6 shrink-0 items-center justify-center leading-none text-foreground">
+          <span className="flex h-4 w-4 shrink-0 items-center justify-center leading-none text-foreground">
             <AgentAvatar agent={agent} />
           </span>
           <span className="flex min-w-0 flex-1 items-center gap-1.5 text-left">
@@ -405,7 +411,10 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
                 className={rowEditActionButtonClassName}
                 aria-label={i18nService.t('myAgentSidebarNewTask')}
               >
-                <ComposeIcon className="h-3.5 w-3.5" />
+                <SidebarMenuIcon
+                  name={SidebarMenuIconName.NewTask}
+                  className="h-3 w-3 text-[#3A3A3A]"
+                />
               </button>
             </div>
             </span>

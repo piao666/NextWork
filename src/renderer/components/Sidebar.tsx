@@ -28,7 +28,6 @@ import Modal from './common/Modal';
 import { CoworkUiEvent } from './cowork/constants';
 import CoworkSearchModal from './cowork/CoworkSearchModal';
 import { WebpLogo } from './EnterpriseLogo';
-import Cog6ToothIcon from './icons/Cog6ToothIcon';
 import SidebarMenuIcon, { SidebarMenuIconName } from './icons/SidebarMenuIcon';
 import SidebarToggleIcon from './icons/SidebarToggleIcon';
 // [网站功能已注释] 联系人侧边栏入口隐藏站点管理
@@ -140,9 +139,9 @@ const SidebarPromoStar: React.FC<{ className?: string; idPrefix: string }> = ({
 
 const normalizeAgentId = (agentId?: string | null) => agentId?.trim() || AgentId.Main;
 const sidebarNavItemClassName =
-  'w-full inline-flex h-7 items-center gap-2 rounded-md px-1.5 text-left text-sm font-normal text-foreground transition-colors hover:bg-[rgba(5,19,62,0.08)] dark:hover:bg-[rgba(255,255,255,0.08)]';
+  'w-full inline-flex h-7 items-center gap-2 rounded-md px-1.5 text-left text-[14px] font-normal text-foreground transition-colors hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-[rgba(255,255,255,0.08)]';
 const activeSidebarNavItemClassName =
-  `${sidebarNavItemClassName} bg-[rgba(5,19,62,0.08)] font-medium hover:bg-[rgba(5,19,62,0.08)] dark:bg-[rgba(255,255,255,0.08)] dark:hover:bg-[rgba(255,255,255,0.08)]`;
+  `${sidebarNavItemClassName} bg-[#E1E3E8] font-medium hover:bg-[#E1E3E8] dark:bg-[rgba(255,255,255,0.08)] dark:hover:bg-[rgba(255,255,255,0.08)]`;
 const sidebarMenuIconClassName = 'h-3.5 w-3.5 shrink-0 text-[#3A3A3A]';
 const sidebarBottomIconButtonClassName =
   'inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-foreground/80 transition-colors hover:bg-black/[0.03] dark:hover:bg-white/[0.04]';
@@ -794,7 +793,7 @@ const Sidebar: React.FC<SidebarProps> = ({
             </div>
           </div>
         )}
-        <div className={`space-y-0.5 px-3 ${showHeaderRow ? 'mt-4' : ''}`}>
+        <div className={`space-y-0.5 px-[10px] ${showHeaderRow ? 'mt-4' : ''}`}>
           <button
             type="button"
             data-onboarding-target="new-task"
@@ -996,18 +995,18 @@ const Sidebar: React.FC<SidebarProps> = ({
         </div>
       ) : (
         <div
-          className={`pb-2.5 transition-[padding-top] duration-200 ease-out ${
+          className={`pb-6 transition-[padding-top] duration-200 ease-out ${
             shouldReserveLoginPromoTipSpace ? 'pt-3.5' : 'pt-2'
           }`}
         >
-          <div className="flex items-end pl-3 pr-2 pt-1">
+          <div className="flex items-center pl-5 pr-2 pt-1">
             {!hideLogin && (
               <div className="relative min-w-0 flex-1">
                 {isLoggedIn && userInfo ? (
                   <>
                     <div
                       ref={userMenuTriggerRef}
-                      className="flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 transition-colors hover:bg-black/[0.03] dark:hover:bg-white/[0.04]"
+                      className="flex cursor-pointer items-center gap-2 rounded-lg py-2 pr-2"
                       onClick={() => {
                         void handleUserMenuClick();
                       }}
@@ -1015,14 +1014,16 @@ const Sidebar: React.FC<SidebarProps> = ({
                       <WebpLogo
                         iconUrl={logoUrl}
                         className="rounded-lg"
-                        style={{ width: 36, height: 36, objectFit: 'contain' }}
+                        style={{ width: 32, height: 32, objectFit: 'contain' }}
                       />
                       <div className="min-w-0 flex-1">
-                        <div className="truncate text-sm font-medium text-foreground">
+                        <div className="truncate text-[13px] font-medium leading-[18px] text-[#181818] dark:text-foreground">
                           {userInfo.userName || userInfo.nickname || i18nService.t('user')}
                         </div>
                         {userInfo.role && (
-                          <div className="mt-0.5 truncate text-xs text-secondary">{userInfo.role}</div>
+                          <div className="mt-0.5 truncate text-[11px] leading-3 text-[#797979] dark:text-secondary">
+                            {userInfo.role}
+                          </div>
                         )}
                       </div>
                     </div>
@@ -1232,7 +1233,11 @@ const Sidebar: React.FC<SidebarProps> = ({
                 className={sidebarBottomIconButtonClassName}
                 aria-label={i18nService.t('settings')}
               >
-                <Cog6ToothIcon className="h-4 w-4 shrink-0" />
+                <i
+                  className="iconfont icon-icon_shezhi h-5 w-5 shrink-0"
+                  style={{ color: '#6B6B6B', fontSize: 20, lineHeight: 1 }}
+                  aria-hidden="true"
+                />
               </button>
             </div>
           </div>

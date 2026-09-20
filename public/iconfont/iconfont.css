@@ -17,6 +17,10 @@
   content: "\e648";
 }
 
+.icon-a-icon_renwu_error:before {
+  content: "\e647";
+}
+
 .icon-NW_icon_shuziyuangong:before {
   content: "\e638";
 }
@@ -223,6 +227,10 @@
 
 .icon-NC_icon_shezhi:before {
   content: "\e6bf";
+}
+
+.icon-icon_shezhi:before {
+  content: "\e643";
 }
 
 .icon-NC_icon_jiantouyou:before {

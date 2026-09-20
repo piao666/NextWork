@@ -1980,13 +1980,11 @@ if (ENABLE_OFFICIAL_FIRST_RUN_WELCOME && privacyAgreed === false) {
           hideLogin={enterpriseConfig?.ui?.login === 'hide'}
           isEngineStartupOverlayVisible={isEngineStartupOverlayVisible}
         />
-        <div className="flex-1 min-w-0">
+        <div className={`flex-1 min-w-0 ${isWindows ? '-mt-[30px] h-[calc(100%+30px)]' : ''}`}>
           <div
             data-skin-cowork-frame={mainView === 'cowork' ? 'true' : undefined}
             data-skin-management-frame={mainView !== 'cowork' ? 'true' : undefined}
-            className={`relative h-full min-h-0 bg-background dark:bg-[#0F1117] overflow-hidden ${
-              isWindows ? '' : 'rounded-xl border border-border'
-            }`}
+            className="relative h-full min-h-0 rounded-xl border border-border bg-background dark:bg-[#0F1117] overflow-hidden"
           >
             <div className="flex h-full flex-col">
               <div className="flex-1 min-h-0">

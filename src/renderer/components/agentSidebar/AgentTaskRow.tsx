@@ -3,6 +3,7 @@ import { ExclamationTriangleIcon } from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 
 import { i18nService } from '../../services/i18n';
+import { CoworkSessionStatusValue } from '../../types/cowork';
 import Modal from '../common/Modal';
 import {
   getIMSessionDisplayTitle,
@@ -259,10 +260,18 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
     'flex w-full items-center gap-2 whitespace-nowrap px-2.5 py-1.5 text-left text-[13px] text-foreground transition-colors hover:bg-black/[0.03] dark:hover:bg-white/[0.04]';
   const menuIconClassName = 'h-3.5 w-3.5';
   const relativeTime = formatAgentTaskRelativeTime(task.updatedAt || task.createdAt);
-  const showRelativeTime = !contextLabel && task.indicator === AgentSidebarIndicator.None;
+  const showRelativeTime = !contextLabel && task.indicator !== AgentSidebarIndicator.PendingPermission;
   const pinLabel = task.pinned ? i18nService.t('coworkUnpinSession') : i18nService.t('coworkPinSession');
   const isActivityRow = !!contextLabel;
   const scheduledTaskLabel = i18nService.t('myAgentSidebarScheduledTask');
+  const showRunningStatus = task.status === CoworkSessionStatusValue.Running;
+  const showCompletedStatus = task.status === CoworkSessionStatusValue.Completed;
+  const showErrorStatus = task.status === CoworkSessionStatusValue.Error;
+  const statusLabel = showRunningStatus
+    ? i18nService.t('myAgentSidebarRunning')
+    : showCompletedStatus
+      ? i18nService.t('coworkActivityCompleted')
+      : i18nService.t('coworkActivityFailed');
 
   return (
     <div
@@ -270,12 +279,12 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
         isActivityRow ? 'min-h-[48px] py-1.5' : 'h-[30px]'
       } ${
         isBatchMode ? 'pl-4' : isActivityRow ? 'pl-3.5' : 'pl-[38px]'
-      } pr-2.5 text-sm font-normal transition-colors ${
+      } ${isActivityRow ? 'pr-2.5' : 'pr-[52px]'} text-sm font-normal transition-colors ${
         isSelectionDisabled
           ? 'cursor-default text-foreground/30'
           : task.isSelected && !hasActiveSubagent
-          ? 'cursor-pointer bg-[rgba(5,19,62,0.08)] text-foreground dark:bg-[rgba(255,255,255,0.08)]'
-          : 'cursor-pointer text-[#6B6B6B] hover:bg-[rgba(5,19,62,0.08)] dark:text-foreground dark:hover:bg-[rgba(255,255,255,0.08)]'
+          ? 'cursor-pointer bg-[#E1E3E8] text-foreground hover:bg-[#E1E3E8] dark:bg-[rgba(255,255,255,0.08)]'
+          : 'cursor-pointer text-[#6B6B6B] hover:bg-[rgba(225,227,232,0.5)] dark:text-foreground dark:hover:bg-[rgba(255,255,255,0.08)]'
       }`}
       onClick={handleRowClick}
       onKeyDown={handleRowKeyDown}
@@ -287,28 +296,35 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
       aria-selected={task.isSelected}
       aria-disabled={isSelectionDisabled || undefined}
     >
-      {!isActivityRow && !isBatchMode && !isRenaming && !isSelectionDisabled && (
-        <button
-          type="button"
-          onClick={(event) => {
-            event.stopPropagation();
-            const nextPinned = !task.pinned;
-            setSuppressPinHover(true);
-            event.currentTarget.blur();
-            void onTogglePin(nextPinned);
-          }}
-          className={`absolute left-[13px] top-1/2 inline-flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded text-foreground transition-opacity hover:opacity-[0.46] focus:outline-none ${
-            suppressPinHover
-              ? 'pointer-events-none opacity-0'
-              : task.pinned
-                ? 'opacity-[0.46]'
-                : 'pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-[0.3] focus-visible:pointer-events-auto focus-visible:opacity-[0.46]'
-          }`}
-          aria-label={pinLabel}
-          title={pinLabel}
+      {!isActivityRow
+        && !isBatchMode
+        && !isRenaming
+        && (showRunningStatus || showCompletedStatus || showErrorStatus) && (
+        <span
+          className="absolute left-[13px] top-1/2 inline-flex h-5 w-5 -translate-y-1/2 items-center justify-center"
+          title={statusLabel}
+          aria-label={statusLabel}
         >
-          <PushPinIcon className="h-3.5 w-3.5" />
-        </button>
+          {showRunningStatus && (
+            <img
+              src={`${import.meta.env.BASE_URL}icon_loading.png`}
+              alt=""
+              className="h-3.5 w-3.5 animate-spin"
+              aria-hidden="true"
+              draggable={false}
+            />
+          )}
+          {showCompletedStatus && (
+            <span className="h-[7px] w-[7px] rounded-full bg-[#179958]" aria-hidden="true" />
+          )}
+          {showErrorStatus && (
+            <i
+              className="iconfont icon-a-icon_renwu_error inline-flex h-3.5 w-3.5 items-center justify-center rounded-full border border-[#F00E0E] text-[#F00E0E]"
+              style={{ fontSize: 10, lineHeight: 1 }}
+              aria-hidden="true"
+            />
+          )}
+        </span>
       )}
 
       {isBatchMode && (
@@ -370,6 +386,15 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
               />
             </span>
           )}
+          {isActivityRow && task.indicator === AgentSidebarIndicator.Running && (
+            <span
+              className="inline-flex h-3 w-3 shrink-0 items-center justify-center"
+              title={indicatorLabel}
+              aria-label={indicatorLabel}
+            >
+              <LoadingIcon className="h-3 w-3 animate-spin text-secondary" aria-hidden="true" />
+            </span>
+          )}
           <span className={`min-w-0 flex-1 ${isActivityRow ? 'flex flex-col gap-0.5' : 'truncate'}`}>
             <span className="truncate">{displayTitle}</span>
             {contextLabel && (
@@ -393,22 +418,6 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
               {indicatorLabel}
             </span>
           )}
-          {task.indicator === AgentSidebarIndicator.Running && (
-            <span
-              className="inline-flex h-3 w-3 shrink-0 items-center justify-center transition-opacity group-hover:opacity-0"
-              title={indicatorLabel}
-              aria-label={indicatorLabel}
-            >
-              <LoadingIcon className="h-3 w-3 animate-spin text-secondary" aria-hidden="true" />
-            </span>
-          )}
-          {task.indicator === AgentSidebarIndicator.CompletedUnread && (
-            <span
-              className="h-[7px] w-[7px] shrink-0 rounded-full bg-blue-500 transition-opacity group-hover:opacity-0"
-              title={indicatorLabel}
-              aria-label={indicatorLabel}
-            />
-          )}
           {showRelativeTime && (
             <span
               className="shrink-0 whitespace-nowrap text-[12px] font-normal text-foreground/45 transition-opacity group-hover:opacity-0"
@@ -420,7 +429,44 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
         </>
       )}
 
-      {!isBatchMode && !isRenaming && !isSelectionDisabled && (
+      {!isActivityRow && !isBatchMode && !isRenaming && !isSelectionDisabled && (
+        <div className="absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5">
+          <button
+            ref={actionButtonRef}
+            type="button"
+            onClick={toggleMenu}
+            className={`inline-flex h-5 w-5 items-center justify-center rounded text-foreground transition-opacity hover:opacity-[0.46] ${
+              isMenuOpen ? 'opacity-[0.46]' : 'opacity-0 group-hover:opacity-[0.3] focus-visible:opacity-[0.46]'
+            }`}
+            aria-label={i18nService.t('coworkSessionActions')}
+          >
+            <EllipsisHorizontalIcon className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            onClick={(event) => {
+              event.stopPropagation();
+              const nextPinned = !task.pinned;
+              setSuppressPinHover(true);
+              event.currentTarget.blur();
+              void onTogglePin(nextPinned);
+            }}
+            className={`inline-flex h-5 w-5 items-center justify-center rounded text-foreground transition-opacity hover:opacity-[0.46] focus:outline-none ${
+              suppressPinHover
+                ? 'pointer-events-none opacity-0'
+                : task.pinned
+                  ? 'opacity-[0.46]'
+                  : 'pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-[0.3] focus-visible:pointer-events-auto focus-visible:opacity-[0.46]'
+            }`}
+            aria-label={pinLabel}
+            title={pinLabel}
+          >
+            <PushPinIcon className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      {isActivityRow && !isBatchMode && !isRenaming && !isSelectionDisabled && (
         <button
           ref={actionButtonRef}
           type="button"
