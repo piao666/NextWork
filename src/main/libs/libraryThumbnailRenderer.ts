@@ -266,6 +266,11 @@ export class LibraryThumbnailRenderer {
             width: size.width,
             height: size.height,
             renderGeneration,
+            // Sandboxed srcdoc iframes composite out-of-process: the frame that
+            // first passes the stamp check can still predate the iframe pixels
+            // (observed as a ~1KB blank fill). Hold HTML captures until the
+            // content region shows luminance variance.
+            ...(extension === '.html' ? { requireDivergentContent: true } : {}),
           },
         );
         image = presentedImage.crop({

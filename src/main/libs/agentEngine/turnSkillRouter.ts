@@ -3,7 +3,6 @@ import { net } from 'electron';
 import type { TurnSkillIndexEntry } from '../../../shared/skillRouting';
 
 export type { TurnSkillIndexEntry } from '../../../shared/skillRouting';
-export { rankTurnSkillCandidates } from '../../../shared/skillRouting';
 
 export type RouteTurnSkillOptions = {
   prompt: string;
@@ -21,7 +20,7 @@ export type ShortlistTurnSkillsOptions = Omit<RouteTurnSkillOptions, 'candidates
 
 const DEFAULT_ROUTE_TIMEOUT_MS = 2_500;
 const MAX_CANDIDATES = 3;
-const MAX_DESCRIPTION_CHARS = 600;
+const MAX_DESCRIPTION_CHARS = 320;
 
 const SHORTLIST_PROMPT = `You shortlist Skills for a later conservative routing decision.
 Read only the supplied lightweight Skill index. Each entry contains id, name, and description.
@@ -120,8 +119,8 @@ export async function shortlistTurnSkills(
   }
   const index = options.index.map(entry => ({
     id: entry.id,
-    name: entry.name,
-    description: entry.description.slice(0, MAX_DESCRIPTION_CHARS),
+    name: entry.name.replace(/\s+/g, ' ').trim(),
+    description: entry.description.replace(/\s+/g, ' ').trim().slice(0, MAX_DESCRIPTION_CHARS),
   }));
   const parsed = await requestRouterJson(options, SHORTLIST_PROMPT, {
     request: options.prompt,

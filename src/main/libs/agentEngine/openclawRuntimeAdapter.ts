@@ -130,7 +130,10 @@ import {
   stripTrailingSilentReplyToken,
 } from '../openclawHistory';
 import { buildOpenClawLocalTimeContextPrompt } from '../openclawLocalTimeContextPrompt';
-import { resolveOpenClawThinkingLevelForModel } from '../openclawModelThinkingLevels';
+import {
+  resolveOpenClawThinkingLevelForModel,
+  resolveSessionDefaultThinkingLevel,
+} from '../openclawModelThinkingLevels';
 import { consumeRecentOpenClawTokenProxyQuotaError, getOpenClawTokenProxyPort } from '../openclawTokenProxy';
 import {
   findRedundantFinalPrefixMessageId,
@@ -163,6 +166,12 @@ import {
 } from './coworkContinuityCapsule';
 import { buildCoworkTopKEvidenceBridgeResult } from './coworkTopKEvidence';
 import { coworkTrace, finishCoworkTurn, markCoworkTurnStart } from './coworkTrace';
+import {
+  buildTurnRecoveryPrompt,
+  isTurnRecoveryEligibleError,
+  isTurnRecoveryEnabled,
+  resolveTurnRecoveryMaxSteps,
+} from './coworkTurnRecovery';
 import { buildCoworkWorkspaceRehydrationBridge } from './coworkWorkspaceRehydration';
 import {
   extractCronDeliveredTarget,
@@ -243,14 +252,17 @@ import {
 } from './thinking/diagnostics';
 import { buildTurnCapabilityPrompt, resolveTurnSkillIds } from './turnCapabilityPrompt';
 import {
-  rankTurnSkillCandidates,
   routeTurnSkill,
   type RouteTurnSkillOptions,
   shortlistTurnSkills,
   type ShortlistTurnSkillsOptions,
   type TurnSkillIndexEntry,
 } from './turnSkillRouter';
-import { resolveTurnToolsAllow } from './turnToolPolicy';
+import {
+  buildTurnToolSurfaceDiagnostic,
+  isChatSendToolsAllowForwardingEnabled,
+  resolveTurnToolsAllow,
+} from './turnToolPolicy';
 import type {
   CoworkContextUsage,
   CoworkContinueOptions,
@@ -606,6 +618,13 @@ type SessionModelPatchState = {
   confirmedAt: number;
   source: SessionModelPatchSource;
   sessionKey: string;
+  /**
+   * 0918 断点 B 修复：确认态记录 resolve 后的引擎思考档（resolveOpenClaw-
+   * ThinkingLevelForModel 产物）。skip 判定含它——模型没变、用户只改思考档时
+   * 每轮预写不再被跳过（此前只比对 model+source，thinkingLevel 变更会被
+   * confirmed-skip 拦下，引擎 session entry 停在旧档，用户感知"改了没反应"）。
+   */
+  thinkingLevel?: string;
 };
 
 type ChannelSessionModelSyncSource =
@@ -2629,6 +2648,13 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    * after the user clicked Stop).  Entries expire after STOP_COOLDOWN_MS.
    */
   private readonly stoppedSessions = new Map<string, number>();
+  /**
+   * 0918 外层兜底（coworkTurnRecovery）：会话级自动重试步数计数。运行时态，
+   * 不落库——进程重启清零（重启后不应盲目续跑失败轮）。累计制：一个会话从
+   * 启动起最多 resolveTurnRecoveryMaxSteps() 次自动恢复（防死循环的硬闸），
+   * 不在恢复成功时清零（累计上限即可，语义更保守也更安全）。
+   */
+  private readonly turnRecoveryStepCounters = new Map<string, number>();
   private static readonly STOP_COOLDOWN_MS = 10_000; // 10 seconds
   private static readonly RECENTLY_CLOSED_RUN_ID_TTL_MS = 120_000;
   private static readonly RECENTLY_CLOSED_RUN_ID_LIMIT = 1000;
@@ -3385,10 +3411,20 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     sessionKey: string,
     model: string,
     source: SessionModelPatchSource,
+    /** 0918 断点 B：产品档原值，内部 resolve 成引擎档后与确认态比对。 */
+    thinkingLevel?: string,
   ): SessionModelPatchState | null {
     const state = this.sessionModelPatchStateBySession.get(sessionId);
     if (!state) return null;
     if (state.model !== model || state.sessionKey !== sessionKey || state.source !== source) {
+      return null;
+    }
+    // 空值归一到 undefined（resolve 对空串原样返回 ''，不归一会让
+    // undefined !== '' 恒真，confirmed-skip 整体失效）。
+    const resolvedThinkingLevel = thinkingLevel
+      ? (resolveOpenClawThinkingLevelForModel(model, thinkingLevel) || undefined)
+      : undefined;
+    if (state.thinkingLevel !== resolvedThinkingLevel) {
       return null;
     }
     if (Date.now() - state.confirmedAt > OpenClawRuntimeAdapter.SESSION_MODEL_PATCH_CONFIRMED_TTL_MS) {
@@ -3403,12 +3439,15 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     sessionKey: string,
     model: string,
     source: SessionModelPatchSource,
+    /** 0918 断点 B：resolve 后的引擎思考档（与 patch 出去的值同源）。 */
+    thinkingLevel?: string,
   ): void {
     this.sessionModelPatchStateBySession.set(sessionId, {
       model,
       sessionKey,
       source,
       confirmedAt: Date.now(),
+      ...(thinkingLevel ? { thinkingLevel } : {}),
     });
   }
 
@@ -5539,7 +5578,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       return;
     }
 
-    const confirmedState = this.getConfirmedSessionModelPatch(sessionId, sessionKey, model, source);
+    const confirmedState = this.getConfirmedSessionModelPatch(sessionId, sessionKey, model, source, thinkingLevel);
     if (source === SessionModelPatchSource.AgentModel && confirmedState) {
       console.debug(
         '[OpenClawRuntime] skipped sessions.patch before chat.send because the agent model is already confirmed.',
@@ -5562,7 +5601,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
 
     try {
       await this.enqueueSessionModelPatch(sessionId, async () => {
-        const currentConfirmedState = this.getConfirmedSessionModelPatch(sessionId, sessionKey, model, source);
+        const currentConfirmedState = this.getConfirmedSessionModelPatch(sessionId, sessionKey, model, source, thinkingLevel);
         if (source === SessionModelPatchSource.AgentModel && currentConfirmedState) {
           console.debug(
             '[OpenClawRuntime] skipped queued sessions.patch before chat.send because the agent model is already confirmed.',
@@ -5601,7 +5640,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
           timeoutMs: OpenClawRuntimeAdapter.SESSION_PATCH_SEND_TIMEOUT_MS,
         });
         this.markGatewayRpcSuccess();
-        this.rememberSessionModelPatch(sessionId, sessionKey, model, source);
+        this.rememberSessionModelPatch(sessionId, sessionKey, model, source, openClawThinkingLevel || undefined);
       });
     } catch (error) {
       this.recordGatewayRpcFailure('sessions.patch', error);
@@ -6069,7 +6108,10 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         sessionId,
         sessionKey,
         model: effectiveModel,
-        thinkingLevel: session.thinkingLevel || undefined,
+        // 0920 截断缓解：会话未选档时 deepseek-v4 系默认 low（见
+        // openclawModelThinkingLevels.resolveSessionDefaultThinkingLevel）。
+        thinkingLevel: session.thinkingLevel
+          || resolveSessionDefaultThinkingLevel(effectiveModel),
         source: session.modelOverride
           ? SessionModelPatchSource.SessionOverride
           : SessionModelPatchSource.AgentModel,
@@ -6144,6 +6186,15 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       prompt: effectivePrompt,
       skillIds: effectiveSkillIds ?? requestedSkillIds,
     });
+    let enabledSkillIndex: readonly TurnSkillIndexEntry[] = [];
+    if (this.options.getEnabledSkillIndex) {
+      try {
+        enabledSkillIndex = this.options.getEnabledSkillIndex() ?? [];
+      } catch (error) {
+        console.warn('[SkillRouter] failed to read enabled Skill index; continuing without automatic routing.', error);
+      }
+    }
+    let routedCandidateSkillIds: string[] = [];
     const automaticSkillRoutingAllowed = options.allowAutomaticSkillRouting === true
       && !options.isPrewarmTurn
       && !options.workflowKind
@@ -6155,15 +6206,13 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       let candidates: TurnSkillIndexEntry[] = [];
       let selectedSkillId: string | null = null;
       try {
-        const skillIndex = this.options.getEnabledSkillIndex?.() ?? [];
-        candidates = rankTurnSkillCandidates(effectivePrompt, skillIndex);
         const proxyPort = this.options.getSkillRouterPort
           ? this.options.getSkillRouterPort()
           : getOpenClawTokenProxyPort();
-        if (candidates.length === 0 && skillIndex.length > 0 && proxyPort) {
+        if (enabledSkillIndex.length > 0 && proxyPort) {
           candidates = await (this.options.shortlistTurnSkills ?? shortlistTurnSkills)({
             prompt: effectivePrompt,
-            index: skillIndex,
+            index: enabledSkillIndex,
             port: proxyPort,
             model: resolveClassifyModel(),
             extraBody: resolveClassifyExtraBody(),
@@ -6181,6 +6230,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       } catch (error) {
         console.warn('[SkillRouter] routing failed; using no skill.', error);
       }
+      routedCandidateSkillIds = candidates.map(candidate => candidate.id);
       turnSkillIds = selectedSkillId ? [selectedSkillId] : [];
       console.log(
         '[SkillRouter] routing completed.',
@@ -6203,21 +6253,14 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       mediaGenerationTurnInstruction,
     ].filter(p => p?.trim()).join('\n\n');
     const planMode = isPlanModeSystemPrompt(outboundSystemPrompt);
-    const resolvedKitCapabilities = options.resolvedKitCapabilities;
-    const toolsAllow = resolveTurnToolsAllow({
-      prompt: effectivePrompt,
-      skillIds: turnSkillIds,
-      mediaSelection: options.mediaSelection,
-      mediaInstructionActive: Boolean(mediaGenerationTurnInstruction),
-      workflowKind: options.workflowKind,
-      hasExternalKitCapabilities: Boolean(
-        resolvedKitCapabilities
-        && (resolvedKitCapabilities.mcpServers.length > 0
-          || resolvedKitCapabilities.connectors.length > 0)
-      ),
+    const toolsAllow = resolveTurnToolsAllow({ planMode, planModeExecutionApproved });
+    console.log('[ToolSurface]', buildTurnToolSurfaceDiagnostic({
       planMode,
       planModeExecutionApproved,
-    });
+      skillIndexCount: this.options.getEnabledSkillIndex ? enabledSkillIndex.length : null,
+      candidateSkillIds: routedCandidateSkillIds,
+      selectedSkillId: turnSkillIds?.[0] ?? null,
+    }));
     if (planModeExecutionApproved) {
       console.log(
         `[OpenClawRuntime] exited plan mode for an approved implementation in session ${sessionId}.`,
@@ -6371,7 +6414,10 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         deliver: false,
         idempotencyKey: runId,
         ...(turnSkillIds !== undefined ? { skillFilter: turnSkillIds } : {}),
-        ...(toolsAllow !== undefined ? { toolsAllow } : {}),
+        // 0918: vendored OpenClaw v2026.8.1 closedObject schema rejects the
+        // unknown `toolsAllow` property with INVALID_REQUEST (turn dies at
+        // chat.send). Forward only after an engine build that accepts it.
+        ...(toolsAllow !== undefined && isChatSendToolsAllowForwardingEnabled() ? { toolsAllow } : {}),
         ...(!this.usesOpenClaw831ConfigSchema() && runCwd ? { cwd: runCwd } : {}),
         ...(attachments ? { attachments } : {}),
       };
@@ -6469,6 +6515,17 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         'Treat this path as the cwd for the current session. Resolve relative local paths against it,',
         'set command cwd to it when the tool supports cwd, and save final deliverables inside it.',
         'The agent workspace is internal runtime storage; do not place user deliverables there.',
+        // 0920 交付可见性修复：交付文件必须以 markdown 链接列进最终回复，聊天 UI 由
+        // MarkdownContent 渲染成可点击/可预览的文件卡片（MEDIA: 指令被引擎剥离且
+        // 事件流不携带 attachment，20 PDF 实测 UI 零卡片；markdown 链接直达 UI）。
+        'At the end of the turn you MUST list every user-facing deliverable file (PDF/Word/',
+        'Excel/images/etc. produced this turn) in the final reply as a clickable Markdown link',
+        'with its absolute path, one file per line:',
+        '  `[01_report.pdf](file:///C:/Users/.../01_report.pdf)`',
+        '- Use forward slashes in the link target and percent-encode spaces (e.g. `%20`).',
+        '- A directory name, a file count, or prose listing filenames is NOT delivery — files',
+        'without a Markdown link are invisible to the user.',
+        '- Helper scripts, scratch data, and intermediate drafts are not deliverables; do not link them.',
       ].join('\n'));
     }
     if (currentModel) {
@@ -9521,6 +9578,11 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         if (!turn) return; // Already handled by handleChatError
         // If a different run started while the fallback was pending, leave it alone.
         if (errorRunId && !turn.knownRunIds.has(errorRunId)) return;
+        // 0918 外层兜底入口 2/3：lifecycle error 兜底杀 run 前先过 turn
+        // recovery——能自愈就不用 abort+终态。
+        if (this.maybeTurnRecovery(sessionId, turn, { errorMessage: rawErrorMessage })) {
+          return;
+        }
         const resolved = this.resolveTurnErrorMessageWithToolLoopContext(turn, rawErrorMessage, errorMetadata);
         const resolvedError = resolved.resolvedError;
         const errorMessage = resolvedError.message;
@@ -11003,6 +11065,15 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
           + `but the candidate chain is exhausted (tried: ${triedModels.map(normalizeModelIdForFailover).join(', ')}); surfacing the error.`,
         );
       }
+      // 0918 外层兜底入口 3/3：failover 换模型优先（上面分支 return 了）；
+      // 链耗尽 / 非 auto 会话 / 形态不 eligible 时，这里做同模型重试——月饼
+      // 案例的 "LLM request failed."（stopReason=error）形态就在这一层兜住。
+      if (this.maybeTurnRecovery(sessionId, turn, {
+        errorMessage: rawErrorMessage,
+        stopReason: payload.stopReason,
+      })) {
+        return;
+      }
       const resolved = this.resolveTurnErrorMessageWithToolLoopContext(
         turn,
         rawErrorMessage,
@@ -11211,6 +11282,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       message: recoveryPrompt,
       deliver: false,
       idempotencyKey: recoveryRunId,
+      toolsAllow: [] as string[],
       ...(!this.usesOpenClaw831ConfigSchema() && runCwd ? { cwd: runCwd } : {}),
     };
 
@@ -11393,6 +11465,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       ].join('\n'),
       deliver: false,
       idempotencyKey: recoveryRunId,
+      toolsAllow: [] as string[],
       ...(!this.usesOpenClaw831ConfigSchema() && runCwd ? { cwd: runCwd } : {}),
     };
 
@@ -11742,6 +11815,71 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     return classifyErrorKey(errorText) === CoworkErrorI18nKey.ModelResponseTimeout;
   }
 
+  /**
+   * 0918 外层兜底（改动 B）：会话 error 终态时的同模型自动重驱动。
+   *
+   * 分工（与 autoFailover 层叠）：failover 管「换模型」（服务不可用类错误，
+   * 白名单窄）；本方法管「同模型重试」——通用 LLM 失败形态，含 0917 月饼案例
+   * 的 stopReason=error 死亡链（输出截断→工具调用收敛失败→引擎 agent-loop 零
+   * 恢复）。入口三处（handleChatError / lifecycle error fallback /
+   * chat.final+stoppedByError），后者在 autoFailover 之后判定：换模型优先于
+   * 同模型重试，链耗尽或形态不 eligible 才轮到这里。
+   *
+   * 恢复 prompt 用 buildTurnRecoveryPrompt 包一层「从中断处继续」——引擎
+   * session 历史还在，原样重发会让模型把整个任务重做一遍（重复工具调用）。
+   * 重发形态仿 autoFailover：cleanup → resolve → status running → runTurn
+   * skipInitialUserMessage（用户消息已持久化）。
+   *
+   * 防死循环：turnRecoveryStepCounters 累计硬上限（默认 2，
+   * COWORK_TURN_RECOVERY_MAX_STEPS）；COWORK_TURN_RECOVERY=0 一键回退。
+   * 用户主动停止（stoppedSessions / manuallyStoppedSessions）与 prewarm 轮
+   * 永不恢复；无 autoFailover 重发载荷的 turn（异常形态）不恢复，走原终态。
+   */
+  private maybeTurnRecovery(
+    sessionId: string,
+    turn: ActiveTurn,
+    input: { errorMessage?: string | null; stopReason?: string | null },
+  ): boolean {
+    if (!isTurnRecoveryEnabled()) return false;
+    if (turn.isPrewarmTurn) return false;
+    if (this.stoppedSessions.has(sessionId) || this.manuallyStoppedSessions.has(sessionId)) {
+      return false;
+    }
+    const usedSteps = this.turnRecoveryStepCounters.get(sessionId) ?? 0;
+    const maxSteps = resolveTurnRecoveryMaxSteps();
+    if (usedSteps >= maxSteps) return false;
+    if (!isTurnRecoveryEligibleError(input)) return false;
+
+    const resendPayload = turn.autoFailover;
+    if (!resendPayload) return false;
+    const recoveryPrompt = buildTurnRecoveryPrompt(resendPayload.prompt);
+
+    this.turnRecoveryStepCounters.set(sessionId, usedSteps + 1);
+    console.warn(
+      `[CoworkTurnRecovery] session=${sessionId} turn failed `
+      + `(error=${String(input.errorMessage ?? input.stopReason ?? '').slice(0, 120)}); `
+      + `auto re-driving the turn (recovery step ${usedSteps + 1}/${maxSteps}).`,
+    );
+    this.cleanupSessionTurn(sessionId);
+    this.resolveTurn(sessionId);
+    this.store.updateSession(sessionId, { status: 'running' });
+    this.emitSessionStatus(sessionId, 'running');
+    void this.runTurn(sessionId, recoveryPrompt, {
+      ...resendPayload.options,
+      // The user message is already persisted from the first attempt.
+      skipInitialUserMessage: true,
+    }).catch(retryError => {
+      const retryMessage = retryError instanceof Error ? retryError.message : String(retryError);
+      console.error(
+        `[CoworkTurnRecovery] re-drive failed for session ${sessionId}:`,
+        retryError,
+      );
+      this.store.updateSession(sessionId, { status: 'error' });
+      this.emit('error', sessionId, retryMessage);
+    });
+    return true;
+  }
+
   private handleChatError(sessionId: string, turn: ActiveTurn, payload: ChatEventPayload): void {
     console.log('[OpenClawRuntime] handleChatError payload:', JSON.stringify(payload).slice(0, 1000));
     const rawErrorMessage = payload.errorMessage?.trim() || 'OpenClaw run failed';
@@ -11760,6 +11898,11 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     const errorDetail = this.buildTurnErrorDetail(sessionId, turn, resolved.detailRawErrorMessage, errorMessage, errorMetadata);
 
     const erroredSessionKey = turn.sessionKey;
+    // 0918 外层兜底入口 1/3：chat.error 终态先过 turn recovery（同模型重驱，
+    // 有步数硬闸），恢复不了再走原终态（行为与现状一致）。
+    if (this.maybeTurnRecovery(sessionId, turn, { errorMessage: rawErrorMessage })) {
+      return;
+    }
     this.clearContextMaintenanceState(sessionId, turn, 'chat error');
     this.store.updateSession(sessionId, { status: 'error' });
     // Persist error message to SQLite so it survives session switches

@@ -217,8 +217,11 @@ describe('formatScheduledTaskLastError', () => {
   });
 
   test('replaces an unavailable task model error with friendly copy', () => {
+    // Model-not-found and the cron allowlist rejection share one root cause
+    // (task's stored model ref is unavailable), so both route to the
+    // re-pick-the-model copy instead of the generic settings guidance.
     expect(formatScheduledTaskLastError('Model qwen3.6-plus was not found')).toBe(
-      i18nService.t('coworkErrorModelNotFound'),
+      i18nService.t('scheduledTasksFormValidationModelUnavailable'),
     );
   });
 
@@ -235,6 +238,14 @@ describe('formatScheduledTaskLastError', () => {
 
     expect(formatScheduledTaskLastError(rawError)).toBe(
       i18nService.t('scheduledTasksDeliveryChannelRequired'),
+    );
+  });
+
+  test('replaces the missing engine provider credentials error with friendly copy', () => {
+    const rawError = 'FailoverError: No API key found for provider "企业AI工作台". Auth store: C:\\Users\\cy599\\AppData\\Roaming\\NextWorkDev\\openclaw\\state\\agents\\main\\agent\\auth-profiles.json (agentDir: C:\\Users\\cy599\\AppData\\Roaming\\NextWorkDev\\openclaw\\state\\agents\\main\\agent). Configure auth for this agent (openclaw agents add <id>) or copy only portable static auth profiles from the main agentDir.';
+
+    expect(formatScheduledTaskLastError(rawError)).toBe(
+      i18nService.t('coworkErrorAuthMissing'),
     );
   });
 

@@ -67,7 +67,9 @@ SKILLs/**/.qa-server.*.log
 # Editor-local files
 .vscode/
 
-sandbox/
+# 历史上的根目录 sandbox 运行时目录（现已不存在）。必须锚定 /，否则会误伤
+# openclaw/src/agents/sandbox、openclaw/scripts/docker/sandbox 等源码子树。
+/sandbox/
 
 # Accidentally committed git hook files outside git-hooks/
 **/**/post-commit

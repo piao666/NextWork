@@ -8,9 +8,8 @@ import { i18nService } from '@/services/i18n';
 import { openArtifactPreviewTab } from '@/store/slices/artifactSlice';
 import { type Artifact, ArtifactTypeValue } from '@/types/artifact';
 import { revealLocalPathWithToast, showShellFailureToast } from '@/utils/localFileActions';
-import { ENABLE_ARTIFACT_SHARE } from '../../../shared/featureFlags';
 
-import ServiceDeploymentIcon from '../icons/ServiceDeploymentIcon';
+import { ENABLE_ARTIFACT_SHARE } from '../../../shared/featureFlags';
 import {
   ArtifactPreviewActionSource,
   ArtifactPublishEntryPoint,
@@ -357,7 +356,6 @@ const ArtifactPreviewCard: React.FC<ArtifactPreviewCardProps> = ({
   artifact,
   localServiceDirectory,
   onOpenLocalService,
-  onDeployLocalService,
   onOpenHtmlFile,
   onOpenPreview,
 }) => {
@@ -397,23 +395,17 @@ const ArtifactPreviewCard: React.FC<ArtifactPreviewCardProps> = ({
     void artifactFileShare?.openShare(artifact, {
       source: ArtifactPreviewActionSource.ConversationArtifactCard,
       entryPoint: ArtifactPublishEntryPoint.PreviewCard,
+      localServiceDirectory,
     });
-  }, [artifact, artifactFileShare]);
-
-  const handleDeployClick = useCallback((event: React.MouseEvent<HTMLButtonElement>) => {
-    event.stopPropagation();
-    onDeployLocalService?.(artifact);
-  }, [artifact, onDeployLocalService]);
+  }, [artifact, artifactFileShare, localServiceDirectory]);
 
   const descriptor = getPreviewCardDescriptor(artifact);
   const supportsOpenMenu = descriptor.supportsOpenMenu;
-  const canShare = artifact.type !== ArtifactTypeValue.LocalService &&
-    ENABLE_OFFICIAL_SHARE_ENTRY &&
+  // 本地服务卡片走"分享"（分享项目目录的入口 index.html，目录与卡片展示
+  // 一样做会话工作目录回退），部署入口已于 2026-09-03 下线。
+  const canShare = ENABLE_OFFICIAL_SHARE_ENTRY &&
     Boolean(artifactFileShare) &&
-    isArtifactFileShareable(artifact);
-  const canDeploy = artifact.type === ArtifactTypeValue.LocalService &&
-    ENABLE_OFFICIAL_SHARE_ENTRY &&
-    Boolean(onDeployLocalService);
+    isArtifactFileShareable(artifact, { localServiceDirectory });
   const cardClassName = 'artifact-preview-card-row group flex min-h-[58px] items-center gap-3 px-4 py-3 transition-colors w-full text-left';
   const iconClassName = 'w-5 h-5';
   const localServiceUrl = artifact.type === ArtifactTypeValue.LocalService
@@ -491,17 +483,6 @@ const ArtifactPreviewCard: React.FC<ArtifactPreviewCardProps> = ({
           >
             <ShareIcon className="h-4 w-4" />
             <span>{t('htmlShare')}</span>
-          </button>
-        )}
-        {canDeploy && (
-          <button
-            type="button"
-            onClick={handleDeployClick}
-            className="inline-flex h-9 min-w-[82px] flex-shrink-0 items-center justify-center gap-1.5 rounded-lg border border-border bg-transparent px-3 text-sm font-medium text-foreground transition-colors hover:bg-surface"
-            aria-label={t('nodeDeploymentProgressDeploy')}
-          >
-            <ServiceDeploymentIcon className="h-4 w-4 translate-y-px" />
-            <span>{t('nodeDeploymentProgressDeploy')}</span>
           </button>
         )}
         {dropdownOpen && (

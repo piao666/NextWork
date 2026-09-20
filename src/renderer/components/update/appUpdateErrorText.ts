@@ -81,8 +81,7 @@ export const MARKER_I18N_KEYS: ReadonlyArray<readonly [string, string, boolean]>
 /**
  * Known OS-level error texts mapped to localized text. Windows elevates
  * "Access is denied." / "The operation was canceled by the user." from the
- * spawned installer/AppleScript processes; everything else from the OS is
- * shown as-is (typically net::ERR_* identifiers or localized system strings).
+ * spawned installer/AppleScript processes.
  */
 const OS_ERROR_OVERRIDES: Readonly<Record<string, string>> = {
   'Access is denied.': 'updateOsAccessDenied',
@@ -90,10 +89,31 @@ const OS_ERROR_OVERRIDES: Readonly<Record<string, string>> = {
 };
 
 /**
+ * Chromium network error codes (net::ERR_*) mapped to localized text. The
+ * update check/download failures surface these verbatim (e.g. when the
+ * machine is offline), and without this map users would see the raw code.
+ */
+const NET_ERROR_I18N_KEYS: Readonly<Record<string, string>> = {
+  'net::ERR_NAME_NOT_RESOLVED': 'updateNetNameNotResolved',
+  'net::ERR_INTERNET_DISCONNECTED': 'updateNetDisconnected',
+  'net::ERR_CONNECTION_TIMED_OUT': 'updateNetTimedOut',
+  'net::ERR_TIMED_OUT': 'updateNetTimedOut',
+  'net::ERR_CONNECTION_REFUSED': 'updateNetConnectionRefused',
+  'net::ERR_CONNECTION_RESET': 'updateNetConnectionReset',
+  'net::ERR_CONNECTION_CLOSED': 'updateNetConnectionReset',
+  'net::ERR_NETWORK_CHANGED': 'updateNetConnectionReset',
+  'net::ERR_PROXY_CONNECTION_FAILED': 'updateNetProxyFailed',
+};
+
+const NET_ERROR_PREFIX = 'net::ERR_';
+
+/**
  * Maps stable main-process error markers to localized text. Markers carrying
  * a dynamic tail ("<marker>: <detail>") localize the prefix while keeping the
- * detail (URLs, paths, codes, byte counts) verbatim. Unknown messages are
- * OS/network messages shown as-is.
+ * detail (URLs, paths, codes, byte counts) verbatim. net::ERR_* network
+ * failures are localized too (unknown codes keep the raw code as the
+ * {detail} of a generic message). Other unknown messages are OS-level texts
+ * shown as-is.
  */
 export const formatAppUpdateError = (message: string): string => {
   if (typeof message !== 'string' || message.length === 0) {
@@ -103,6 +123,14 @@ export const formatAppUpdateError = (message: string): string => {
   const osOverrideKey = OS_ERROR_OVERRIDES[message];
   if (osOverrideKey) {
     return i18nService.t(osOverrideKey);
+  }
+
+  const netErrorKey = NET_ERROR_I18N_KEYS[message];
+  if (netErrorKey) {
+    return i18nService.t(netErrorKey);
+  }
+  if (message.startsWith(NET_ERROR_PREFIX)) {
+    return i18nService.t('updateNetErrorGeneric').replace('{detail}', message);
   }
 
   for (const [marker, i18nKey, hasDetail] of MARKER_I18N_KEYS) {

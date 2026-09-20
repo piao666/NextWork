@@ -72,6 +72,7 @@ import {
   normalizeBrowserWebAccessConfig,
 } from '../shared/browserWebAccess/constants';
 import { ClipboardIpc } from '../shared/clipboard/constants';
+import { CommandPlatform } from '../shared/commandDispatcher/constants';
 import {
   type CoworkBrowserAnnotationMessageBatch,
   normalizeBrowserAnnotationBatches,
@@ -225,6 +226,7 @@ import { registerActivityIpcHandlers } from './ipcHandlers/activity';
 import { registerAgentHandlers } from './ipcHandlers/agents';
 import { registerAsrIpcHandlers, registerVolcAsrIpcHandlers, registerVolcOneShotAsrIpcHandler } from './ipcHandlers/asr';
 import { registerBrowserCredentialHandlers } from './ipcHandlers/browserCredentials/handlers';
+import { registerCommandDispatcherIpcHandlers } from './ipcHandlers/commandDispatcher';
 import { registerCoworkSubagentHandlers } from './ipcHandlers/coworkSubagent';
 import { ensureDshEngineReady, registerDshHandlers } from './ipcHandlers/dsh/handlers';
 import { registerKitHandlers } from './ipcHandlers/kits';
@@ -6494,6 +6496,35 @@ if (!gotTheLock) {
     return pendingServerModelPreflightRefresh;
   };
 
+  // 自动重试：定时任务因“模型不可用”失败时，系统替用户执行手动重试的动作
+  // （刷新服务端模型目录 + 强制配置同步更新引擎 allowlist，然后重跑任务）。
+  // 模型真被下架时不重跑，交给定时任务 UI 的“请重新选择模型”提示。
+  const handleCronModelUnavailableFailure = async (options: {
+    jobId: string;
+    modelRef: string;
+  }): Promise<boolean> => {
+    try {
+      const models = await refreshServerModelsForRunPreflight();
+      const slashIndex = options.modelRef.indexOf('/');
+      const modelId = slashIndex >= 0 ? options.modelRef.slice(slashIndex + 1) : options.modelRef;
+      if (!models.some(model => model.modelId === modelId)) {
+        console.warn(
+          `[CronJobService] model "${options.modelRef}" is gone after refresh; leaving job ${options.jobId} for manual model re-selection`,
+        );
+        return false;
+      }
+      await getCronJobService().runJob(options.jobId);
+      console.log(`[CronJobService] auto-retried job ${options.jobId} after model catalog refresh`);
+      return true;
+    } catch (error) {
+      console.warn(
+        `[CronJobService] model-unavailable auto retry failed for job ${options.jobId}:`,
+        error,
+      );
+      return false;
+    }
+  };
+
   const resolveCoworkRunModelRef = (options: {
     sessionId?: string;
     modelOverride?: string;
@@ -8247,6 +8278,69 @@ if (!gotTheLock) {
     fetchPublic: (url, options) => net.fetch(url, options),
     fetchWithAuth,
     developmentServerBaseUrl: process.env.LOBSTER_ACTIVITY_SERVER_BASE_URL,
+  });
+
+  const getInstallationUuidForCommand = (): string | undefined => {
+    try {
+      const existing = getStore().get<string>('installation_uuid');
+      if (typeof existing === 'string' && existing.trim()) {
+        return existing;
+      }
+      const nextId = crypto.randomUUID();
+      getStore().set('installation_uuid', nextId);
+      return nextId;
+    } catch (error) {
+      console.warn('[CommandDispatcher] failed to read installation uuid:', error);
+      return undefined;
+    }
+  };
+
+  const getAuthUserIdForCommand = (): string | undefined => {
+    const user = getAuthUser();
+    const yid = typeof user?.yid === 'string' ? user.yid.trim() : '';
+    if (yid) return yid;
+    const userId = typeof user?.userId === 'string' ? user.userId.trim() : '';
+    return userId || undefined;
+  };
+
+  registerCommandDispatcherIpcHandlers({
+    fetchImpl: (url, init) => net.fetch(url, init),
+    getCommandReportUrl: () => `${getAppBackendBaseUrl()}/api/command/report`,
+    getInstallationUuid: getInstallationUuidForCommand,
+    getClientVersion: () => app.getVersion(),
+    getAuthUserId: getAuthUserIdForCommand,
+    getTenantId: () => '1',
+    getPlatformParam: () =>
+      process.platform === 'win32'
+        ? CommandPlatform.Windows
+        : process.platform === 'darwin'
+          ? CommandPlatform.Mac
+          : 'linux',
+    requestLogoutAndExit: async () => {
+      // Mirrors the AuthIpcChannel.Logout handler: best-effort server logout,
+      // then local cleanup, then the full shutdown path (plain app.quit would
+      // be intercepted by the before-quit confirmation gate).
+      const tokens = getAuthTokens();
+      if (tokens) {
+        await net
+          .fetch(`${getServerApiBaseUrl()}/api/auth/logout`, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${tokens.accessToken}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify(withKeyfromBody({})),
+          })
+          .catch(() => {
+            /* best-effort */
+          });
+      }
+      clearLocalAuthSession({
+        reason: AuthSessionChangeReason.UserLogout,
+        notifyRenderer: false,
+      });
+      runAppCleanupAndExit('force-exit');
+    },
   });
 
   ipcMain.handle(AuthIpcChannel.Exchange, async (_event, { code }: { code: string }) => {
@@ -13508,6 +13602,7 @@ if (sessionAgentId !== 'main') {
 
   initCronJobServiceManager({
     getOpenClawRuntimeAdapter: () => openClawRuntimeAdapter,
+    onModelUnavailableFailure: handleCronModelUnavailableFailure,
   });
   initScheduledTaskHelpers({
     getIMGatewayManager: () => ({

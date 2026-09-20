@@ -49,6 +49,10 @@ import type {
   BrowserRuntimeProfile,
 } from '../../shared/browserWebAccess/constants';
 import type {
+  ForceExitDialogEvent,
+  KickOfflineEvent,
+} from '../../shared/commandDispatcher/constants';
+import type {
   BrowserAnnotationRect,
   BrowserAnnotationScreenshotRef,
   CoworkBrowserAnnotationMessageBatch,
@@ -2291,6 +2295,16 @@ interface IElectronAPI {
     onQuotaChanged: (callback: () => void) => () => void;
     onSessionChanged: (callback: (event: AuthSessionChangedEvent) => void) => () => void;
     onLifecycleEvent: (callback: (event: AuthLifecycleEvent) => void) => () => void;
+  };
+  commandDispatcher: {
+    handleCommand: (payload: unknown) => Promise<{
+      status: string;
+      exitCode?: number;
+      costMs?: number;
+    }>;
+    confirmForceExit: (commandId: string) => Promise<{ success: boolean }>;
+    onForceExitDialog: (callback: (event: ForceExitDialogEvent) => void) => () => void;
+    onKickOffline: (callback: (event: KickOfflineEvent) => void) => () => void;
   };
   media: {
     getModels: (type: 'image' | 'video') => Promise<{ success: boolean; models?: Array<{ modelId: string; displayName: string; provider: string; mediaType: string; generationTimeout: number; pricing: Record<string, unknown> }>; error?: string }>;

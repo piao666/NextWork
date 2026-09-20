@@ -8,6 +8,9 @@ export const NextWorkWebSearchErrorCode = {
   Internal: 'INTERNAL_ERROR',
 } as const;
 
+export type NextWorkWebSearchErrorCode =
+  typeof NextWorkWebSearchErrorCode[keyof typeof NextWorkWebSearchErrorCode];
+
 export type NextWorkWebSearchRequest = {
   query: string;
   count?: number;
@@ -74,11 +77,67 @@ const readJsonObject = async (response: Response): Promise<Record<string, unknow
   }
 };
 
+const buildWebSearchErrorResponse = (
+  code: NextWorkWebSearchErrorCode,
+  message: string,
+  retryable: boolean,
+): NextWorkWebSearchResponse => ({
+  success: false,
+  error: { code, message, retryable },
+});
+
+const mapHttpError = (status: number): NextWorkWebSearchResponse => {
+  if (status === 400) {
+    return buildWebSearchErrorResponse(
+      NextWorkWebSearchErrorCode.InvalidQuery,
+      'Web search request was rejected',
+      false,
+    );
+  }
+  if (status === 401 || status === 403) {
+    return buildWebSearchErrorResponse(
+      NextWorkWebSearchErrorCode.Unauthorized,
+      'Web search authorization failed',
+      false,
+    );
+  }
+  if (status === 408 || status === 504) {
+    return buildWebSearchErrorResponse(
+      NextWorkWebSearchErrorCode.Timeout,
+      'Web search request timed out',
+      true,
+    );
+  }
+  if (status === 429) {
+    return buildWebSearchErrorResponse(
+      NextWorkWebSearchErrorCode.RateLimited,
+      'Web search is rate limited',
+      true,
+    );
+  }
+  if (status === 502 || status === 503) {
+    return buildWebSearchErrorResponse(
+      NextWorkWebSearchErrorCode.Unavailable,
+      'Web search service is temporarily unavailable',
+      true,
+    );
+  }
+  return buildWebSearchErrorResponse(
+    NextWorkWebSearchErrorCode.Internal,
+    'Web search backend returned an invalid response',
+    true,
+  );
+};
+
 export const createNextWorkWebSearchHandler = (deps: NextWorkWebSearchDeps) => {
   return async (input: NextWorkWebSearchRequest): Promise<NextWorkWebSearchResponse> => {
     const request = normalizeNextWorkWebSearchRequest(input);
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), deps.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+    let timedOut = false;
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, deps.timeoutMs ?? DEFAULT_TIMEOUT_MS);
 
     try {
       const baseUrl = deps.getBaseUrl().replace(/\/+$/, '');
@@ -90,11 +149,36 @@ export const createNextWorkWebSearchHandler = (deps: NextWorkWebSearchDeps) => {
       });
       const body = await readJsonObject(response);
 
-      if (!response.ok || typeof body?.success !== 'boolean') {
-        throw new Error(`Web search backend returned HTTP ${response.status}`);
+      // Preserve structured business errors whether the backend transports
+      // them as HTTP 200 or as their equivalent 4xx/5xx status.
+      if (body?.success === false) {
+        return body as NextWorkWebSearchResponse;
+      }
+      if (!response.ok) {
+        return mapHttpError(response.status);
+      }
+      if (body?.success !== true) {
+        return buildWebSearchErrorResponse(
+          NextWorkWebSearchErrorCode.Internal,
+          'Web search backend returned an invalid response',
+          true,
+        );
       }
 
       return body as NextWorkWebSearchResponse;
+    } catch {
+      if (timedOut) {
+        return buildWebSearchErrorResponse(
+          NextWorkWebSearchErrorCode.Timeout,
+          'Web search request timed out',
+          true,
+        );
+      }
+      return buildWebSearchErrorResponse(
+        NextWorkWebSearchErrorCode.Unavailable,
+        'Web search service is temporarily unavailable',
+        true,
+      );
     } finally {
       clearTimeout(timeout);
     }

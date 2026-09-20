@@ -71,23 +71,61 @@ describe('createNextWorkWebSearchHandler', () => {
     );
   });
 
-  test('preserves stable backend business errors for provider fallback', async () => {
-    const handler = createNextWorkWebSearchHandler({
-      fetchWithAuth: async () => new Response(JSON.stringify({
+  test.each([200, 429])(
+    'preserves stable backend business errors transported with HTTP %i',
+    async (status) => {
+      const handler = createNextWorkWebSearchHandler({
+        fetchWithAuth: async () => new Response(JSON.stringify({
+          success: false,
+          error: {
+            code: NextWorkWebSearchErrorCode.RateLimited,
+            message: 'rate limited',
+            retryable: true,
+          },
+          requestId: 'req-2',
+        }), { status }),
+        getBaseUrl: () => 'https://nextclaw.example',
+      });
+
+      await expect(handler({ query: 'today AI news' })).resolves.toMatchObject({
         success: false,
-        error: {
-          code: NextWorkWebSearchErrorCode.RateLimited,
-          message: 'rate limited',
-          retryable: true,
-        },
-        requestId: 'req-2',
-      }), { status: 200 }),
+        error: { code: NextWorkWebSearchErrorCode.RateLimited, retryable: true },
+      });
+    },
+  );
+
+  test('maps an unstructured gateway status to a stable fallback error', async () => {
+    const handler = createNextWorkWebSearchHandler({
+      fetchWithAuth: async () => new Response('bad gateway', { status: 502 }),
       getBaseUrl: () => 'https://nextclaw.example',
     });
 
-    await expect(handler({ query: 'today AI news' })).resolves.toMatchObject({
+    await expect(handler({ query: 'today AI news' })).resolves.toEqual({
       success: false,
-      error: { code: NextWorkWebSearchErrorCode.RateLimited, retryable: true },
+      error: {
+        code: NextWorkWebSearchErrorCode.Unavailable,
+        message: 'Web search service is temporarily unavailable',
+        retryable: true,
+      },
+    });
+  });
+
+  test('returns SEARCH_TIMEOUT when the local request deadline expires', async () => {
+    const handler = createNextWorkWebSearchHandler({
+      fetchWithAuth: async (_url, options) => await new Promise<Response>((_resolve, reject) => {
+        options?.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+      }),
+      getBaseUrl: () => 'https://nextclaw.example',
+      timeoutMs: 5,
+    });
+
+    await expect(handler({ query: 'today AI news' })).resolves.toEqual({
+      success: false,
+      error: {
+        code: NextWorkWebSearchErrorCode.Timeout,
+        message: 'Web search request timed out',
+        retryable: true,
+      },
     });
   });
 });

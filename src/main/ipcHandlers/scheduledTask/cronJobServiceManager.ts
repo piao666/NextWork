@@ -14,6 +14,12 @@ export interface CronJobServiceDeps {
     getGatewayClient: () => GatewayClientLike | null;
     ensureReady: () => Promise<void>;
   } | null;
+  /** Auto-retry hook for model-unavailable run failures; mirrors the manual
+   *  retry (refresh model catalog + config sync, then re-run the job). */
+  onModelUnavailableFailure?: (info: {
+    jobId: string;
+    modelRef: string;
+  }) => Promise<boolean>;
 }
 
 let cronJobService: CronJobService | null = null;
@@ -36,6 +42,7 @@ export function getCronJobService(): CronJobService {
       getGatewayClient: () => adapter.getGatewayClient(),
       ensureGatewayReady: () => adapter.ensureReady(),
       appDataName: APP_NAME,
+      onModelUnavailableFailure: deps.onModelUnavailableFailure,
     });
   }
   return cronJobService;

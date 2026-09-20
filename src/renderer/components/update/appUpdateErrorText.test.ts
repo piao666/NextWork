@@ -91,7 +91,28 @@ describe('formatAppUpdateError', () => {
     expect(formatAppUpdateError('The operation was canceled by the user.')).toContain('取消');
   });
 
+  test('localizes known network error codes in both languages', () => {
+    i18nService.setLanguage('zh', { persist: false });
+
+    expect(formatAppUpdateError('net::ERR_NAME_NOT_RESOLVED')).toContain('域名解析失败');
+    expect(formatAppUpdateError('net::ERR_INTERNET_DISCONNECTED')).toContain('网络已断开');
+    expect(formatAppUpdateError('net::ERR_CONNECTION_TIMED_OUT')).toContain('超时');
+    expect(formatAppUpdateError('net::ERR_PROXY_CONNECTION_FAILED')).toContain('代理');
+
+    i18nService.setLanguage('en', { persist: false });
+    expect(formatAppUpdateError('net::ERR_NAME_NOT_RESOLVED')).toContain('name resolution failed');
+    expect(formatAppUpdateError('net::ERR_INTERNET_DISCONNECTED')).toContain('offline');
+  });
+
+  test('folds unknown network error codes into a generic message keeping the code', () => {
+    i18nService.setLanguage('zh', { persist: false });
+
+    const localized = formatAppUpdateError('net::ERR_SOMETHING_ODD');
+    expect(localized).toContain('网络异常');
+    expect(localized).toContain('net::ERR_SOMETHING_ODD');
+  });
+
   test('preserves unknown operating-system messages', () => {
-    expect(formatAppUpdateError('net::ERR_CONNECTION_RESET')).toBe('net::ERR_CONNECTION_RESET');
+    expect(formatAppUpdateError('Some unexpected system message.')).toBe('Some unexpected system message.');
   });
 });

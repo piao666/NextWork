@@ -203,6 +203,26 @@ export const modelCompatConfigChangeRequiresRestart = (
 );
 export const OPENCLAW_BINDING_ANY_ACCOUNT_ID = '*';
 const OPENCLAW_DEFAULT_MODEL_MAX_TOKENS = 8192;
+/**
+ * LobsterAI（openai-completions 路）的默认输出上限兜底。
+ *
+ * 2026-09-17 月饼 PDF 案例根因：LobsterAI 模型目录不带 maxTokens（catalog 查询
+ * 只盖 anthropic-messages 路，服务端 providerMetadata 也没下发），请求装配三个
+ * 来源全空 → 请求体不带 max_tokens → 网关默认 8192 顶 → reasoning 吃掉 ~73%
+ * 后工具调用 JSON 被截断 → 收敛失败 stopReason=error。网关实测 max_tokens=
+ * 16384/32768 都 HTTP 200，抬窗不需要动引擎。服务端将来下发 maxTokens 仍然优先
+ * （resolve 链 ?? 顺序保证），这里只是没下发时的兜底。
+ */
+const OPENCLAW_LOBSTERAI_COMPLETIONS_DEFAULT_MAX_TOKENS = 32768;
+/**
+ * deepseek-v4 系（DSML）无服务端 thinkingConfig 下发时的 reasoning_effort 档位
+ * 兜底（0918 外层兜底方案改动 A）。引擎 openai-completions DSML 分支只认
+ * minimal/low/medium/high 一类的通用档位，值域超出网关不认会 400（真机 curl
+ * 先验），只投保守四档。
+ */
+const OPENCLAW_DEEPSEEK_FALLBACK_REASONING_EFFORTS: readonly string[] = [
+  'minimal', 'low', 'medium', 'high',
+];
 const CHROME_PROXY_SERVER_ARG_PREFIX = '--proxy-server=';
 
 const EXPLICIT_CONTEXT_CACHE_LOG_PREFIX = '********************';
@@ -330,6 +350,23 @@ const MANAGED_OWNER_ALLOW_FROM = [
 ];
 
 const MANAGED_WEB_SEARCH_TOOL = 'web_search';
+/**
+ * Tools that administer the runtime or expose credentials/devices are not
+ * part of a normal desktop work session. Keep this list at the config policy
+ * boundary so Tool Search cannot make these tools reachable by discovery.
+ * Session, subagent, messaging, voice, and transcript tools stay available
+ * because they are product capabilities rather than runtime administration.
+ */
+export const MANAGED_CONTROL_PLANE_DENY_TOOLS = [
+  'secrets',
+  'portal',
+  'gateway',
+  'openclaw',
+  'nodes',
+  'mobile_ui',
+  'dashboard',
+  'github_identity_status',
+] as const;
 const NEXTWORK_WEB_SEARCH_PLUGIN_ID = 'nextwork-web-search';
 const WEB_SEARCH_PROVIDER_PLUGIN_IDS = [
   OpenClawProviderId.Google,
@@ -351,6 +388,13 @@ const WEB_SEARCH_PROVIDER_PLUGIN_ID: Record<
 // the complete config invalid and prevents gateway hot reloads.
 const MANAGED_TOOL_LOOP_DETECTION = {
   enabled: true,
+} as const;
+const OpenClawToolSearchMode = {
+  Directory: 'directory',
+} as const;
+const MANAGED_TOOL_SEARCH = {
+  enabled: true,
+  mode: OpenClawToolSearchMode.Directory,
 } as const;
 const EMAIL_PLUGIN_ID = 'email';
 const NIM_CHANNEL_PLUGIN_ID = 'nimsuite-openclaw-nim-channel';
@@ -1081,6 +1125,15 @@ const resolveModelMaxTokensForOpenClaw = (options: {
       options.api === OpenClawApiConst.AnthropicMessages
         ? OPENCLAW_DEFAULT_MODEL_MAX_TOKENS
         : undefined
+    )
+    // LobsterAI completions 路兜底（见常量注释：网关默认 8192 顶是月饼案例根因）。
+    // 只盖 LobsterAI：第三方 openai-completions 提供方（moonshot 等有各自
+    // modelDefaults）行为保持原样，不扩面。
+    ?? (
+      options.api !== OpenClawApiConst.AnthropicMessages
+      && options.descriptor.providerId === OpenClawProviderId.LobsteraiServer
+        ? OPENCLAW_LOBSTERAI_COMPLETIONS_DEFAULT_MAX_TOKENS
+        : undefined
     );
   return clampModelMaxTokens(rawMaxTokens, options.contextWindow);
 };
@@ -1396,6 +1449,21 @@ export const buildProviderSelection = (options: {
   }
   if (deepseekDsmlCompat) {
     modelCompatFields.thinkingFormat = deepseekDsmlCompat.thinkingFormat;
+    // 0918 兜底参数（外层兜底方案改动 A）：思考档"传不过去"的根因在断点 A——
+    // LobsterAI baseUrl 被改写为本地 token proxy 端点后，引擎
+    // openclaw-completions-compat 的 supportsReasoningEffort 因
+    // usesExplicitProxyLikeEndpoint 默认 false，deepseek DSML 分支只发
+    // thinking={enabled}、reasoning_effort 被丢，模型用自家默认强度思考吃满输出
+    // 窗口（0917 实测 reasoning_tokens=16384 = max_tokens 全额）。服务端
+    // thinkingConfig 下发时上面分支已置 true（服务端优先），这里只在没下发的
+    // deepseek-v4 系上补总闸，值域取引擎 DSML 分支认识的最小集，非 deepseek
+    // 模型不扩面（effort 值域未知）。
+    if (!thinkingRuntimeConfig) {
+      modelCompatFields.supportsReasoningEffort = true;
+      modelCompatFields.supportedReasoningEfforts = [
+        ...OPENCLAW_DEEPSEEK_FALLBACK_REASONING_EFFORTS,
+      ];
+    }
   }
   const hasModelCompat = Object.keys(modelCompatFields).length > 0;
   const contextWindow = runtimeProfileDefinition?.contextWindow
@@ -2251,8 +2319,16 @@ export class OpenClawConfigSync {
     };
 
     return {
-      deny: searchEnabled ? [] : [MANAGED_WEB_SEARCH_TOOL],
+      deny: [
+        ...MANAGED_CONTROL_PLANE_DENY_TOOLS,
+        ...(searchEnabled ? [] : [MANAGED_WEB_SEARCH_TOOL]),
+      ],
       loopDetection: MANAGED_TOOL_LOOP_DETECTION,
+      // Keep core file/shell tools directly visible while exposing every other
+      // effective tool through a bounded name + description directory. The
+      // model can search, inspect, and call deferred tools without a prompt
+      // regex deciding which capabilities exist.
+      toolSearch: MANAGED_TOOL_SEARCH,
       web: {
         search: {
           enabled: searchEnabled,

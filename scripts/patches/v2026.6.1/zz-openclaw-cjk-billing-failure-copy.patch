@@ -1,0 +1,314 @@
+diff --git a/src/agents/embedded-agent-helpers.formatassistanterrortext.test.ts b/src/agents/embedded-agent-helpers.formatassistanterrortext.test.ts
+index 38abac8c538..668202b1947 100644
+--- a/src/agents/embedded-agent-helpers.formatassistanterrortext.test.ts
++++ b/src/agents/embedded-agent-helpers.formatassistanterrortext.test.ts
+@@ -152,7 +152,7 @@ describe("formatAssistantErrorText", () => {
+     const result = formatAssistantErrorText(msg, { provider: "Anthropic" });
+     expect(result).toBe(formatBillingErrorMessage("Anthropic", "test-model"));
+     expect(result).toContain("Anthropic");
+-    expect(result).not.toContain("API provider");
++    expect(result).not.toContain("API 服务商");
+   });
+   it("uses the active assistant model for billing message context", () => {
+     const msg = makeAssistantError("insufficient credits");
+@@ -163,9 +163,22 @@ describe("formatAssistantErrorText", () => {
+   it("returns generic billing message when provider is not given", () => {
+     const msg = makeAssistantError("insufficient credits");
+     const result = formatAssistantErrorText(msg);
+-    expect(result).toContain("API provider");
++    expect(result).toContain("API 服务商");
+     expect(result).toBe(BILLING_ERROR_USER_MESSAGE);
+   });
++  it("hides the internal gateway provider id in billing copy", () => {
++    const msg = makeAssistantError(
++      "403 预扣费额度失败, 用户剩余额度: ¥0.048022, 需要预扣费额度: ¥0.116437",
++    );
++    const result = formatAssistantErrorText(msg, {
++      provider: "lobsterai-server",
++      model: "deepseek-v4-flash-0731",
++    });
++    expect(result).toBe(formatBillingErrorMessage("lobsterai-server", "deepseek-v4-flash-0731"));
++    expect(result).toContain("账户额度不足");
++    expect(result).not.toContain("lobsterai-server");
++    expect(result).not.toContain("deepseek-v4-flash-0731");
++  });
+   it("returns a friendly billing message for flat JSON insufficient_balance payloads (#74079)", () => {
+     const msg = makeAssistantError(
+       '{"error":"insufficient_balance","message":"Insufficient MBT balance. Top up or upgrade your subscription to continue.","upgradeUrl":"/settings/billing"}',
+diff --git a/src/agents/embedded-agent-helpers/failover-matches.test.ts b/src/agents/embedded-agent-helpers/failover-matches.test.ts
+index f957155857e..14b3a53186c 100644
+--- a/src/agents/embedded-agent-helpers/failover-matches.test.ts
++++ b/src/agents/embedded-agent-helpers/failover-matches.test.ts
+@@ -100,6 +100,18 @@ describe("Z.ai vendor error codes (#48988)", () => {
+   });
+ });
+ 
++describe("Chinese gateway pre-deduction billing failures", () => {
++  it("classifies the HTTP 403 pre-deduction failure text as billing", () => {
++    const raw =
++      "403 预扣费额度失败, 用户剩余额度: ¥0.048022, 需要预扣费额度: ¥0.116437 (request id: 202609170642059842062358268d9d6zCr3b1Op)";
++    expect(isBillingErrorMessage(raw)).toBe(true);
++  });
++
++  it("classifies generic 额度不足 prose as billing", () => {
++    expect(isBillingErrorMessage("额度不足，无法发起请求")).toBe(true);
++  });
++});
++
+ describe("server error status classification", () => {
+   it("classifies a bare internal server error status as server error", () => {
+     expect(isServerErrorMessage("status: internal server error")).toBe(true);
+diff --git a/src/agents/embedded-agent-helpers/failover-matches.ts b/src/agents/embedded-agent-helpers/failover-matches.ts
+index 49952e3e1b2..d8ae191e9e0 100644
+--- a/src/agents/embedded-agent-helpers/failover-matches.ts
++++ b/src/agents/embedded-agent-helpers/failover-matches.ts
+@@ -204,6 +204,10 @@ const ERROR_PATTERNS = {
+     "账户余额不足",
+     "欠费",
+     "账户已欠费",
++    // Chinese gateway pre-deduction failure (HTTP 403, not 402): e.g.
++    // "预扣费额度失败, 用户剩余额度: ¥0.04, 需要预扣费额度: ¥0.11"
++    "预扣费额度失败",
++    "额度不足",
+     // Z.ai: error 1311 = model not included in current subscription plan (#48988)
+     ZAI_BILLING_CODE_1311_RE,
+     /\bcurrent\s+subscription\s+plan\b.*\b(?:does\s+not|doesn't|not)\b.*\binclude\s+access\b/i,
+diff --git a/src/agents/embedded-agent-helpers/sanitize-user-facing-text.ts b/src/agents/embedded-agent-helpers/sanitize-user-facing-text.ts
+index 2d8da4be50f..319e5ce2440 100644
+--- a/src/agents/embedded-agent-helpers/sanitize-user-facing-text.ts
++++ b/src/agents/embedded-agent-helpers/sanitize-user-facing-text.ts
+@@ -30,15 +30,25 @@ import {
+   isTimeoutErrorMessage,
+ } from "./failover-matches.js";
+ 
++/**
++ * Internal gateway provider ids. These are our own server-side proxies, not
++ * real vendor APIs the user could open a billing dashboard for, so failure
++ * copy must not surface the id or point at a "provider billing dashboard".
++ */
++const INTERNAL_GATEWAY_PROVIDERS = new Set(["lobsterai-server"]);
++
+ export function formatBillingErrorMessage(provider?: string, model?: string): string {
+   const providerName = provider?.trim();
+   const modelName = model?.trim();
++  if (providerName && INTERNAL_GATEWAY_PROVIDERS.has(providerName.toLowerCase())) {
++    return "⚠️ 账户额度不足，本次模型调用失败。请充值账户额度后重试，或联系管理员处理。";
++  }
+   const providerLabel =
+     providerName && modelName ? `${providerName} (${modelName})` : providerName || undefined;
+   if (providerLabel) {
+-    return `⚠️ ${providerLabel} returned a billing error — your API key has run out of credits or has an insufficient balance. Check your ${providerName} billing dashboard and top up or switch to a different API key.`;
++    return `⚠️ ${providerLabel} 返回了计费错误——API 额度已耗尽或余额不足。请前往 ${providerName} 的计费面板充值，或切换到其他可用的 API 密钥。`;
+   }
+-  return "⚠️ API provider returned a billing error — your API key has run out of credits or has an insufficient balance. Check your provider's billing dashboard and top up or switch to a different API key.";
++  return "⚠️ API 服务商返回了计费错误——API 额度已耗尽或余额不足。请前往服务商计费面板充值，或切换到其他可用的 API 密钥。";
+ }
+ 
+ export const BILLING_ERROR_USER_MESSAGE = formatBillingErrorMessage();
+diff --git a/src/cron/service.failure-alert.test.ts b/src/cron/service.failure-alert.test.ts
+index e7f4ee6b832..41738c835c0 100644
+--- a/src/cron/service.failure-alert.test.ts
++++ b/src/cron/service.failure-alert.test.ts
+@@ -133,7 +133,7 @@ describe("CronService failure alerts", () => {
+       to: "19098680",
+     });
+     expect((firstAlert.job as { id?: string } | undefined)?.id).toBe(job.id);
+-    expectAlertTextContaining(sendCronFailureAlert, 'Cron job "daily report" failed 2 times');
++    expectAlertTextContaining(sendCronFailureAlert, '定时任务「daily report」已连续失败 2 次');
+ 
+     await cron.run(job.id, "force");
+     expect(sendCronFailureAlert).toHaveBeenCalledTimes(1);
+@@ -141,7 +141,7 @@ describe("CronService failure alerts", () => {
+     vi.advanceTimersByTime(60_000);
+     await cron.run(job.id, "force");
+     expect(sendCronFailureAlert).toHaveBeenCalledTimes(2);
+-    expectAlertTextContaining(sendCronFailureAlert, 'Cron job "daily report" failed 4 times');
++    expectAlertTextContaining(sendCronFailureAlert, '定时任务「daily report」已连续失败 4 次');
+ 
+     cron.stop();
+     await store.cleanup();
+@@ -288,7 +288,7 @@ describe("CronService failure alerts", () => {
+     });
+     expectAlertTextContaining(
+       sendCronFailureAlert,
+-      'Cron job "updated skipped alert job" skipped 1 times',
++      '定时任务「updated skipped alert job」已连续跳过 1 次',
+     );
+ 
+     cron.stop();
+@@ -404,7 +404,7 @@ describe("CronService failure alerts", () => {
+     if (typeof alertText !== "string") {
+       throw new Error("expected failure alert text");
+     }
+-    expect(alertText).toMatch(/Cron job "gateway restart" skipped 2 times\nSkip reason: disabled/);
++    expect(alertText).toMatch(/定时任务「gateway restart」已连续跳过 2 次\n跳过原因：disabled/);
+ 
+     const skippedJob = cron.getJob(job.id);
+     expect(skippedJob?.state.consecutiveSkipped).toBe(2);
+@@ -449,9 +449,9 @@ describe("CronService failure alerts", () => {
+     expect(sendCronFailureAlert).toHaveBeenCalledTimes(1);
+     const alertText = alertCallArg(sendCronFailureAlert).text;
+     expect(alertText).toBe(
+-      'Cron job "timeout cause alert" failed 1 times\n' +
+-        "Cause: timeout\n" +
+-        "Last error: cron: job execution timed out",
++      '定时任务「timeout cause alert」已连续失败 1 次\n' +
++        "原因：请求超时\n" +
++        "最近错误：cron: job execution timed out",
+     );
+ 
+     cron.stop();
+@@ -494,9 +494,9 @@ describe("CronService failure alerts", () => {
+     expect(sendCronFailureAlert).toHaveBeenCalledTimes(1);
+     const alertText = alertCallArg(sendCronFailureAlert).text;
+     expect(alertText).toBe(
+-      'Cron job "provider limit alert" failed 1 times\n' +
+-        "Cause: billing\n" +
+-        "Last error: 403 Key limit exceeded (monthly limit)",
++      '定时任务「provider limit alert」已连续失败 1 次\n' +
++        "原因：额度不足\n" +
++        "最近错误：403 Key limit exceeded (monthly limit)",
+     );
+ 
+     cron.stop();
+@@ -539,7 +539,7 @@ describe("CronService failure alerts", () => {
+     expect(sendCronFailureAlert).toHaveBeenCalledTimes(1);
+     const alertText = alertCallArg(sendCronFailureAlert).text;
+     expect(alertText).toBe(
+-      'Cron job "skipped timeout" skipped 1 times\nSkip reason: cron: job execution timed out',
++      '定时任务「skipped timeout」已连续跳过 1 次\n跳过原因：cron: job execution timed out',
+     );
+ 
+     cron.stop();
+diff --git a/src/cron/service/failure-alerts.ts b/src/cron/service/failure-alerts.ts
+index 7615859a13e..b892a091717 100644
+--- a/src/cron/service/failure-alerts.ts
++++ b/src/cron/service/failure-alerts.ts
+@@ -6,6 +6,29 @@ import type { CronServiceState } from "./state.js";
+ const DEFAULT_FAILURE_ALERT_AFTER = 2;
+ const DEFAULT_FAILURE_ALERT_COOLDOWN_MS = 60 * 60_000; // 1 hour
+ 
++// LobsterAI patch: user-facing Chinese labels for failover reasons surfaced
++// in failure alerts. Unknown values pass through verbatim.
++const FAILOVER_REASON_LABELS_ZH: Record<string, string> = {
++  auth: "登录/鉴权失败",
++  auth_permanent: "登录已失效",
++  format: "请求格式错误",
++  rate_limit: "请求频率超限",
++  overloaded: "服务过载",
++  billing: "额度不足",
++  server_error: "服务端错误",
++  timeout: "请求超时",
++  model_not_found: "模型不存在",
++  session_expired: "会话已过期",
++  empty_response: "模型返回为空",
++  no_error_details: "错误详情缺失",
++  unclassified: "未分类错误",
++  unknown: "未知错误",
++};
++
++function formatFailoverReasonText(reason: string): string {
++  return FAILOVER_REASON_LABELS_ZH[reason] ?? reason;
++}
++
+ type ResolvedFailureAlert = {
+   after: number;
+   cooldownMs: number;
+@@ -110,19 +133,24 @@ function emitFailureAlert(
+   },
+ ) {
+   const safeJobName = params.job.name || params.job.id;
+-  const truncatedError = (params.error?.trim() || "unknown reason").slice(0, 200);
++  // LobsterAI patch: strip internal error class prefixes ("FailoverError:")
++  // and localize the alert body; the raw error text is preserved in logs.
++  const truncatedError = (params.error?.trim() || "unknown reason")
++    .replace(/^(?:[A-Za-z][A-Za-z0-9]*Error|Error)\s*:\s*/u, "")
++    .trim()
++    .slice(0, 200) || "unknown reason";
+   const errorReason =
+     params.status === "error" && typeof params.error === "string"
+       ? (resolveFailoverReasonFromError(params.error, params.provider) ?? undefined)
+       : undefined;
+   // Keep alert bodies compact because they may route through chat channels
+   // with notification previews and provider-specific message limits.
+-  const statusVerb = params.status === "skipped" ? "skipped" : "failed";
+-  const detailLabel = params.status === "skipped" ? "Skip reason" : "Last error";
++  const statusLabel = params.status === "skipped" ? "已连续跳过" : "已连续失败";
++  const detailLabel = params.status === "skipped" ? "跳过原因" : "最近错误";
+   const text = [
+-    `Cron job "${safeJobName}" ${statusVerb} ${params.consecutiveErrors} times`,
+-    ...(errorReason ? [`Cause: ${errorReason}`] : []),
+-    `${detailLabel}: ${truncatedError}`,
++    `定时任务「${safeJobName}」${statusLabel} ${params.consecutiveErrors} 次`,
++    ...(errorReason ? [`原因：${formatFailoverReasonText(errorReason)}`] : []),
++    `${detailLabel}：${truncatedError}`,
+   ].join("\n");
+ 
+   if (state.deps.sendCronFailureAlert) {
+diff --git a/src/gateway/server-cron-notifications.ts b/src/gateway/server-cron-notifications.ts
+index 1418cd78c7d..44b3c883448 100644
+--- a/src/gateway/server-cron-notifications.ts
++++ b/src/gateway/server-cron-notifications.ts
+@@ -293,7 +293,14 @@ function dispatchCronFailureDestinationNotifications(params: {
+     return;
+   }
+ 
+-  const failureMessage = `Cron job "${params.job.name}" failed: ${params.evt.error ?? "unknown error"}`;
++  // LobsterAI patch: localized failure copy. Error class prefixes such as
++  // "FailoverError:" are internal scaffolding — strip them from the
++  // user-facing notice (the raw evt.error stays untouched for webhook
++  // consumers and logs).
++  const failureDetail = (params.evt.error ?? "unknown error")
++    .replace(/^(?:[A-Za-z][A-Za-z0-9]*Error|Error)\s*:\s*/u, "")
++    .trim() || "unknown error";
++  const failureMessage = `定时任务「${params.job.name}」执行失败：${failureDetail}`;
+   const failureDest = resolveFailureDestination(params.job, params.globalFailureDestination);
+   const deliverySessionKey = resolveCronDeliverySessionKey(params.job);
+ 
+diff --git a/src/gateway/server.cron.test.ts b/src/gateway/server.cron.test.ts
+index b3f24d6a263..b80a5562f61 100644
+--- a/src/gateway/server.cron.test.ts
++++ b/src/gateway/server.cron.test.ts
+@@ -1496,7 +1496,7 @@ describe("gateway server cron", () => {
+       expect(failureDestCall.url).toBe("https://example.invalid/failure-destination");
+       const failureDestBody = failureDestCall.body;
+       expect(failureDestBody.message).toBe(
+-        'Cron job "failure destination webhook" failed: unknown error',
++        '定时任务「failure destination webhook」执行失败：unknown error',
+       );
+ 
+       fetchWithSsrFGuardMock.mockClear();
+@@ -1584,7 +1584,7 @@ describe("gateway server cron", () => {
+         jobId,
+         channel: "last",
+         sessionKey: "agent:main:telegram:direct:123:thread:99",
+-        message: '⚠️ Cron job "primary delivery fallback" failed: unknown error',
++        message: '⚠️ 定时任务「primary delivery fallback」执行失败：unknown error',
+       });
+     } finally {
+       await cleanupCronTestRun({ ws, server, prevSkipCron });
+@@ -1637,7 +1637,7 @@ describe("gateway server cron", () => {
+         channel: "feishu",
+         to: "ou_founder",
+         sessionKey: "agent:avery:feishu:direct:ou_founder",
+-        message: '⚠️ Cron job "session target failure fallback" failed: unknown error',
++        message: '⚠️ 定时任务「session target failure fallback」执行失败：unknown error',
+       });
+     } finally {
+       await cleanupCronTestRun({ ws, server, prevSkipCron });
+diff --git a/src/cron/service/jobs.ts b/src/cron/service/jobs.ts
+index 215af06c9a3..3e5248f14f2 100644
+--- a/src/cron/service/jobs.ts
++++ b/src/cron/service/jobs.ts
+@@ -484,7 +484,10 @@ export function recordScheduleComputeError(params: {
+     );
+ 
+     // Notify the user so the auto-disable is not silent (#28861).
+-    const notifyText = `⚠️ Cron job "${job.name}" has been auto-disabled after ${errorCount} consecutive schedule errors. Last error: ${errText}`;
++    // LobsterAI patch: localized copy; strip the internal error class prefix.
++    const notifyText = `⚠️ 定时任务「${job.name}」已因连续 ${errorCount} 次调度错误被自动停用。最近错误：${
++      errText.replace(/^(?:[A-Za-z][A-Za-z0-9]*Error|Error)\s*:\s*/u, "").trim() || errText
++    }`;
+     state.deps.enqueueSystemEvent(notifyText, {
+       agentId: job.agentId,
+       sessionKey: job.sessionKey,
