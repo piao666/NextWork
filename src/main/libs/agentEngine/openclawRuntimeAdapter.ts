@@ -130,7 +130,10 @@ import {
   stripTrailingSilentReplyToken,
 } from '../openclawHistory';
 import { buildOpenClawLocalTimeContextPrompt } from '../openclawLocalTimeContextPrompt';
-import { resolveOpenClawThinkingLevelForModel } from '../openclawModelThinkingLevels';
+import {
+  resolveOpenClawThinkingLevelForModel,
+  resolveSessionDefaultThinkingLevel,
+} from '../openclawModelThinkingLevels';
 import { consumeRecentOpenClawTokenProxyQuotaError, getOpenClawTokenProxyPort } from '../openclawTokenProxy';
 import {
   findRedundantFinalPrefixMessageId,
@@ -6105,7 +6108,10 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         sessionId,
         sessionKey,
         model: effectiveModel,
-        thinkingLevel: session.thinkingLevel || undefined,
+        // 0920 截断缓解：会话未选档时 deepseek-v4 系默认 low（见
+        // openclawModelThinkingLevels.resolveSessionDefaultThinkingLevel）。
+        thinkingLevel: session.thinkingLevel
+          || resolveSessionDefaultThinkingLevel(effectiveModel),
         source: session.modelOverride
           ? SessionModelPatchSource.SessionOverride
           : SessionModelPatchSource.AgentModel,
@@ -6509,6 +6515,17 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         'Treat this path as the cwd for the current session. Resolve relative local paths against it,',
         'set command cwd to it when the tool supports cwd, and save final deliverables inside it.',
         'The agent workspace is internal runtime storage; do not place user deliverables there.',
+        // 0920 交付可见性修复：交付文件必须以 markdown 链接列进最终回复，聊天 UI 由
+        // MarkdownContent 渲染成可点击/可预览的文件卡片（MEDIA: 指令被引擎剥离且
+        // 事件流不携带 attachment，20 PDF 实测 UI 零卡片；markdown 链接直达 UI）。
+        'At the end of the turn you MUST list every user-facing deliverable file (PDF/Word/',
+        'Excel/images/etc. produced this turn) in the final reply as a clickable Markdown link',
+        'with its absolute path, one file per line:',
+        '  `[01_report.pdf](file:///C:/Users/.../01_report.pdf)`',
+        '- Use forward slashes in the link target and percent-encode spaces (e.g. `%20`).',
+        '- A directory name, a file count, or prose listing filenames is NOT delivery — files',
+        'without a Markdown link are invisible to the user.',
+        '- Helper scripts, scratch data, and intermediate drafts are not deliverables; do not link them.',
       ].join('\n'));
     }
     if (currentModel) {

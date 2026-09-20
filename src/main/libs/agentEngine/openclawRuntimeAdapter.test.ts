@@ -4141,6 +4141,8 @@ test('OpenClaw v2026.8.1 receives the session cwd as runtime context without an 
   expect(chatSend?.params.message).toContain('[Session working directory]');
   expect(chatSend?.params.message).toContain(JSON.stringify(path.resolve('/tmp/lobsterai-selected-project')));
   expect(chatSend?.params.message).toContain('save final deliverables inside it');
+  expect(chatSend?.params.message).toContain('clickable Markdown link');
+  expect(chatSend?.params.message).toContain('percent-encode spaces');
 });
 
 test('continueSession leaves the complete runtime tool inventory discoverable on an ordinary turn', async () => {
