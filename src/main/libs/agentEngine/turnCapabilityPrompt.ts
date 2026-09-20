@@ -1,3 +1,5 @@
+import { SkillCatalog } from '../../../shared/skills/constants';
+
 export const TurnCapability = {
   Office: 'office',
   Weather: 'weather',
@@ -16,6 +18,7 @@ export type TurnCapability = typeof TurnCapability[keyof typeof TurnCapability];
 type TurnCapabilityPromptInput = {
   prompt: string;
   skillIds?: string[];
+  skillCatalogSkillKeys?: readonly string[];
   skillsDirPath?: string;
 };
 
@@ -103,13 +106,17 @@ export function resolveTurnCapabilities(input: TurnCapabilityPromptInput): TurnC
 }
 
 export function resolveTurnSkillIds(input: TurnCapabilityPromptInput): string[] | undefined {
-  return input.skillIds;
+  const normalized = Array.from(new Set(
+    (input.skillIds ?? []).map(skillId => skillId.trim()).filter(Boolean),
+  ));
+  return normalized.length > 0 ? normalized : undefined;
 }
 
 const OFFICE_PROMPT = [
   '## Office 文件',
   '',
-  '创建、编辑或分析 `.docx`、`.xlsx` 或 `.pptx` 文件时，使用能够正确处理对应 Office 格式的可用能力。',
+  '创建、编辑或分析 `.docx`、`.xlsx` 或 `.pptx` 文件时，先按技能发现规则查找并读取对应的 `docx`、`xlsx` 或 `pptx` Skill，再遵循 Skill 流程执行。',
+  '不得跳过已有 Office Skill 而直接自行编写 Python 或其他通用脚本；只有目标 Skill 明确要求脚本或目录中没有匹配技能时才能采用通用实现。',
   '不得使用纯文本写入能力直接伪造 Office 文件，也不得通过将 Markdown、HTML、JSON 或其他纯文本内容改名为 Office 扩展名来冒充有效文件。',
   '只有在实际生成或修改了有效的 Office 文件后，才能确认完成；交付前应验证文件格式有效。',
 ].join('\n');
@@ -117,10 +124,30 @@ const OFFICE_PROMPT = [
 const WEATHER_PROMPT = [
   '## 天气查询',
   '',
-  '这是天气查询任务。`weather` Skill 已由本轮技能路由选中，直接读取技能提示中列出的 `SKILL.md` 路径一次；不要扫描目录或搜索 Skill 文件。',
+  '这是天气查询任务。先按技能发现规则从 `INDEX.md` 定位并读取 `weather` Skill 的 `SKILL.md`；不要扫描其他目录或搜索 Skill 文件。',
   '随后按 Skill 说明用一次命令获取真实天气数据；没有城市时使用 IP 定位，并在回答中说明定位结果。',
   '天气查询不要调用 `web_search` 或 `web_fetch`，也不要在查询前固定追问城市。',
 ].join('\n');
+
+function buildSkillDiscoveryPrompt(input: TurnCapabilityPromptInput): string {
+  const skillKeys = Array.from(new Set(
+    (input.skillCatalogSkillKeys ?? []).map(skillKey => skillKey.trim()).filter(Boolean),
+  ));
+  const indexPath = input.skillsDirPath
+    ? `${input.skillsDirPath}/${SkillCatalog.Id}/${SkillCatalog.IndexFileName}`
+    : `${SkillCatalog.Id}/${SkillCatalog.IndexFileName}`;
+
+  return [
+    '## 技能发现',
+    '',
+    ...(skillKeys.length > 0
+      ? [`当前可用技能键名（仅轻量索引，不是完整说明）：${skillKeys.map(skillKey => `\`${skillKey.replaceAll('`', '')}\``).join('、')}。`]
+      : []),
+    `当用户点名技能，或任务与上述任一技能的用途可能匹配时，必须先读取 \`${indexPath}\`，再读取其中最匹配技能的 \`SKILL.md\` 后执行。`,
+    '在完成技能发现前，不要直接使用 Python、Shell 或其他通用工具另行实现，也不要声称用户点名的技能不存在。',
+    '技能选择由当前模型根据索引自主完成；普通知识问答以及确认没有匹配技能后，可以直接使用通用能力。',
+  ].join('\n');
+}
 
 const WEB_SEARCH_PROMPT = [
   '## 网络搜索',
@@ -188,20 +215,26 @@ const COMMAND_EXECUTION_PROMPT = [
 
 export function buildTurnCapabilityPrompt(input: TurnCapabilityPromptInput): string {
   const capabilities = resolveTurnCapabilities(input);
-  const sections = capabilities.map(capability => {
-    switch (capability) {
-      case TurnCapability.Office: return OFFICE_PROMPT;
-      case TurnCapability.Weather: return WEATHER_PROMPT;
-      case TurnCapability.WebSearch: return WEB_SEARCH_PROMPT;
-      case TurnCapability.Browser: return BROWSER_PROMPT;
-      case TurnCapability.ScheduledTask: return SCHEDULED_TASK_PROMPT;
-      case TurnCapability.Memory: return MEMORY_PROMPT;
-      case TurnCapability.SkillCreation: return buildSkillCreationPrompt(input.skillsDirPath);
-      case TurnCapability.FormulaFormatting: return FORMULA_PROMPT;
-      case TurnCapability.FileDelivery: return FILE_DELIVERY_PROMPT;
-      case TurnCapability.CommandExecution: return COMMAND_EXECUTION_PROMPT;
-    }
-  });
+  const usesSkillCatalog = input.skillIds?.some(
+    skillId => skillId.trim().toLowerCase() === SkillCatalog.Id,
+  ) ?? false;
+  const sections = [
+    ...(usesSkillCatalog ? [buildSkillDiscoveryPrompt(input)] : []),
+    ...capabilities.map(capability => {
+      switch (capability) {
+        case TurnCapability.Office: return OFFICE_PROMPT;
+        case TurnCapability.Weather: return WEATHER_PROMPT;
+        case TurnCapability.WebSearch: return WEB_SEARCH_PROMPT;
+        case TurnCapability.Browser: return BROWSER_PROMPT;
+        case TurnCapability.ScheduledTask: return SCHEDULED_TASK_PROMPT;
+        case TurnCapability.Memory: return MEMORY_PROMPT;
+        case TurnCapability.SkillCreation: return buildSkillCreationPrompt(input.skillsDirPath);
+        case TurnCapability.FormulaFormatting: return FORMULA_PROMPT;
+        case TurnCapability.FileDelivery: return FILE_DELIVERY_PROMPT;
+        case TurnCapability.CommandExecution: return COMMAND_EXECUTION_PROMPT;
+      }
+    }),
+  ];
 
   return sections.join('\n\n');
 }

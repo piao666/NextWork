@@ -88,11 +88,13 @@ import type {
 import { OpenClawGatewayFailureKind } from '../../../shared/openclawEngine/constants';
 import { OpenClawTranscriptSafetyStatus } from '../../../shared/openclawTranscript/constants';
 import { ProviderName } from '../../../shared/providers';
+import { SkillCatalog } from '../../../shared/skills/constants';
 import type { Agent, CoworkExecutionMode, CoworkMessage, CoworkMessageMetadata, CoworkSession, CoworkSessionStatus, CoworkStore } from '../../coworkStore';
 import { t } from '../../i18n';
 import {
   isMediaGenerationSkillId,
   MediaGenerationTool,
+  resolveExplicitMediaGenerationSkillIds,
   resolveMediaExclusiveSkillFilter,
 } from '../../mediaGenerationPolicy';
 import type { SubagentMessageStore } from '../../subagentMessageStore';
@@ -251,13 +253,6 @@ import {
   summarizeThinkingMessageForDiagnostics,
 } from './thinking/diagnostics';
 import { buildTurnCapabilityPrompt, resolveTurnSkillIds } from './turnCapabilityPrompt';
-import {
-  routeTurnSkill,
-  type RouteTurnSkillOptions,
-  shortlistTurnSkills,
-  type ShortlistTurnSkillsOptions,
-  type TurnSkillIndexEntry,
-} from './turnSkillRouter';
 import {
   buildTurnToolSurfaceDiagnostic,
   isChatSendToolsAllowForwardingEnabled,
@@ -586,6 +581,22 @@ type ChannelSessionLifecycleRun = {
   observedAtMs: number;
 };
 
+function normalizeSkillFilterKeys(
+  skillIds: readonly string[] | undefined,
+  resolveSkillFilterKeys?: (ids: readonly string[]) => string[],
+): string[] | undefined {
+  if (!skillIds?.length) return undefined;
+
+  const requested = Array.from(new Set(skillIds.map(rawId => rawId.trim()).filter(Boolean)));
+  const resolved = resolveSkillFilterKeys ? resolveSkillFilterKeys(requested) : requested;
+  const normalized = Array.from(new Set(resolved.map(skillId => skillId.trim()).filter(Boolean)));
+  return normalized.length > 0 ? normalized : undefined;
+}
+
+function appendSkillCatalog(skillIds: readonly string[] | undefined): string[] {
+  return Array.from(new Set([...(skillIds ?? []), SkillCatalog.Id]));
+}
+
 type OpenClawRuntimeAdapterOptions = {
   normalizeModelRef?: (modelRef: string) => string;
   onChannelPromptSubmit?: (event: {
@@ -596,10 +607,9 @@ type OpenClawRuntimeAdapterOptions = {
   }) => void;
   onGatewayClientReady?: () => void;
   onBrowserToolEvent?: (event: AgentBrowserToolEvent) => void;
-  getEnabledSkillIndex?: () => readonly TurnSkillIndexEntry[];
-  getSkillRouterPort?: () => number | null;
-  routeTurnSkill?: (options: RouteTurnSkillOptions) => Promise<string | null>;
-  shortlistTurnSkills?: (options: ShortlistTurnSkillsOptions) => Promise<TurnSkillIndexEntry[]>;
+  resolveSkillFilterKeys?: (ids: readonly string[]) => string[];
+  getSkillCatalogEntryCount?: () => number;
+  getSkillCatalogSkillKeys?: () => string[];
   /** Live server-model catalog snapshot (short ids) for auto failover
    * candidate filtering; null when no snapshot is loaded (chain runs
    * as-is). Injected from main.ts (2026-09-17 leader decision ①). */
@@ -809,7 +819,6 @@ type RunTurnOptions = {
   clarifyGate?: boolean;
   systemPrompt?: string;
   skillIds?: string[];
-  allowAutomaticSkillRouting?: boolean;
   messageSkillIds?: string[];
   kitIds?: string[];
   kitReferences?: KitReference[];
@@ -4843,7 +4852,6 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       skipInitialUserMessage: options.skipInitialUserMessage,
       clarifyGate: options.clarifyGate,
       skillIds: options.skillIds,
-      allowAutomaticSkillRouting: options.allowAutomaticSkillRouting,
       messageSkillIds: options.messageSkillIds,
       kitIds: options.kitIds,
       kitReferences: options.kitReferences,
@@ -4867,7 +4875,6 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       clarifyGate: options.clarifyGate,
       systemPrompt: options.systemPrompt,
       skillIds: options.skillIds,
-      allowAutomaticSkillRouting: options.allowAutomaticSkillRouting,
       messageSkillIds: options.messageSkillIds,
       kitIds: options.kitIds,
       kitReferences: options.kitReferences,
@@ -6170,9 +6177,17 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
 
     const systemPromptText = options.systemPrompt ?? session.systemPrompt ?? '';
     const requestedSkillIds = options.skillIds ?? agent?.skillIds;
-    const hasMediaSkillActive = requestedSkillIds?.some(isMediaGenerationSkillId) ?? false;
-    const effectiveSkillIds = resolveMediaExclusiveSkillFilter({
+    const explicitMediaSkillIds = resolveExplicitMediaGenerationSkillIds({
+      prompt: effectivePrompt,
       skillFilter: options.skillIds,
+    });
+    const hasExplicitMediaSkillRequest = explicitMediaSkillIds.length > 0;
+    const requestedTurnSkillIds = hasExplicitMediaSkillRequest
+      ? Array.from(new Set([...(options.skillIds ?? []), ...explicitMediaSkillIds]))
+      : requestedSkillIds;
+    const hasMediaSkillActive = requestedTurnSkillIds?.some(isMediaGenerationSkillId) ?? false;
+    const effectiveSkillIds = resolveMediaExclusiveSkillFilter({
+      skillFilter: hasExplicitMediaSkillRequest ? requestedTurnSkillIds : options.skillIds,
       agentSkillIds: agent?.skillIds,
       selection: options.mediaSelection,
     });
@@ -6181,63 +6196,39 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       hasMediaSkillActive,
       options.workflowKind,
       effectivePrompt,
+      hasExplicitMediaSkillRequest,
     );
     let turnSkillIds = resolveTurnSkillIds({
       prompt: effectivePrompt,
-      skillIds: effectiveSkillIds ?? requestedSkillIds,
+      skillIds: effectiveSkillIds ?? requestedTurnSkillIds,
     });
-    let enabledSkillIndex: readonly TurnSkillIndexEntry[] = [];
-    if (this.options.getEnabledSkillIndex) {
+    try {
+      turnSkillIds = normalizeSkillFilterKeys(turnSkillIds, this.options.resolveSkillFilterKeys);
+    } catch (error) {
+      console.warn('[SkillCatalog] Failed to resolve skill filter keys; using requested keys.', error);
+      turnSkillIds = normalizeSkillFilterKeys(turnSkillIds);
+    }
+    const usesDedicatedSkillSurface = options.isPrewarmTurn === true
+      || Boolean(options.workflowKind)
+      || Boolean(mediaGenerationTurnInstruction);
+    if (!usesDedicatedSkillSurface) {
+      turnSkillIds = appendSkillCatalog(turnSkillIds);
+    }
+    let skillCatalogEntryCount: number | null = null;
+    let skillCatalogSkillKeys: string[] = [];
+    if (this.options.getSkillCatalogEntryCount) {
       try {
-        enabledSkillIndex = this.options.getEnabledSkillIndex() ?? [];
+        skillCatalogEntryCount = this.options.getSkillCatalogEntryCount();
       } catch (error) {
-        console.warn('[SkillRouter] failed to read enabled Skill index; continuing without automatic routing.', error);
+        console.warn('[SkillCatalog] Failed to read catalog entry count.', error);
       }
     }
-    let routedCandidateSkillIds: string[] = [];
-    const automaticSkillRoutingAllowed = options.allowAutomaticSkillRouting === true
-      && !options.isPrewarmTurn
-      && !options.workflowKind
-      && !mediaGenerationTurnInstruction
-      && !containsPlanModePrompt(systemPromptText)
-      && (turnSkillIds?.length ?? 0) === 0;
-    if (automaticSkillRoutingAllowed) {
-      const routeStartedAtMs = Date.now();
-      let candidates: TurnSkillIndexEntry[] = [];
-      let selectedSkillId: string | null = null;
+    if (this.options.getSkillCatalogSkillKeys) {
       try {
-        const proxyPort = this.options.getSkillRouterPort
-          ? this.options.getSkillRouterPort()
-          : getOpenClawTokenProxyPort();
-        if (enabledSkillIndex.length > 0 && proxyPort) {
-          candidates = await (this.options.shortlistTurnSkills ?? shortlistTurnSkills)({
-            prompt: effectivePrompt,
-            index: enabledSkillIndex,
-            port: proxyPort,
-            model: resolveClassifyModel(),
-            extraBody: resolveClassifyExtraBody(),
-          });
-        }
-        if (candidates.length > 0 && proxyPort) {
-          selectedSkillId = await (this.options.routeTurnSkill ?? routeTurnSkill)({
-            prompt: effectivePrompt,
-            candidates,
-            port: proxyPort,
-            model: resolveClassifyModel(),
-            extraBody: resolveClassifyExtraBody(),
-          });
-        }
+        skillCatalogSkillKeys = this.options.getSkillCatalogSkillKeys();
       } catch (error) {
-        console.warn('[SkillRouter] routing failed; using no skill.', error);
+        console.warn('[SkillCatalog] Failed to read catalog skill keys.', error);
       }
-      routedCandidateSkillIds = candidates.map(candidate => candidate.id);
-      turnSkillIds = selectedSkillId ? [selectedSkillId] : [];
-      console.log(
-        '[SkillRouter] routing completed.',
-        `Candidates ${candidates.map(candidate => candidate.id).join(',') || 'none'}.`,
-        `Selected ${selectedSkillId ?? 'none'}.`,
-        `Elapsed ${Date.now() - routeStartedAtMs}ms.`,
-      );
     }
     const planModeExecutionApproved = containsPlanModePrompt(systemPromptText)
       && isPlanImplementationApproval(effectivePrompt)
@@ -6245,6 +6236,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     const turnCapabilityPrompt = buildTurnCapabilityPrompt({
       prompt: effectivePrompt,
       skillIds: turnSkillIds,
+      skillCatalogSkillKeys,
       skillsDirPath: path.join(app.getPath('userData'), 'SKILLs').replace(/\\/g, '/'),
     });
     const outboundSystemPrompt = [
@@ -6257,9 +6249,8 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     console.log('[ToolSurface]', buildTurnToolSurfaceDiagnostic({
       planMode,
       planModeExecutionApproved,
-      skillIndexCount: this.options.getEnabledSkillIndex ? enabledSkillIndex.length : null,
-      candidateSkillIds: routedCandidateSkillIds,
-      selectedSkillId: turnSkillIds?.[0] ?? null,
+      skillCatalogEntryCount,
+      skillFilterIds: turnSkillIds,
     }));
     if (planModeExecutionApproved) {
       console.log(

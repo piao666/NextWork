@@ -2,8 +2,9 @@ import { ipcMain } from 'electron';
 import fs from 'fs';
 import path from 'path';
 
+import { SkillCatalog } from '../../../shared/skills/constants';
 import { updatePluginSkillIdsFromReport } from '../../skills';
-import type { SkillManager } from '../../skills/skillManager';
+import type { OpenClawSkillStatusEntry, SkillManager } from '../../skills/skillManager';
 
 export interface SkillHandlerDeps {
   getSkillManager: () => SkillManager;
@@ -25,7 +26,7 @@ export function registerSkillHandlers(deps: SkillHandlerDeps): void {
 
   ipcMain.handle('skills:list', () => {
     try {
-      const skills = getSkillManager().listSkills();
+      const skills = getSkillManager().listSkills().filter(skill => skill.id !== SkillCatalog.Id);
       return { success: true, skills };
     } catch (error) {
       return { success: false, error: error instanceof Error ? error.message : 'Failed to load skills' };
@@ -221,9 +222,10 @@ export function registerSkillHandlers(deps: SkillHandlerDeps): void {
       if (!client) {
         return { skills: [], error: 'Gateway client not connected' };
       }
-      const report = await client.request<{ skills: Array<Record<string, unknown>> }>('skills.status', {}, { timeoutMs: 10_000 });
+      const report = await client.request<{ skills: OpenClawSkillStatusEntry[] }>('skills.status', {}, { timeoutMs: 10_000 });
       const sm = getSkillManager();
       updatePluginSkillIdsFromReport(sm, report as any);
+      sm.syncSkillCatalogFromOpenClaw(report.skills);
       return sm.detectSkillsFromOpenClaw(report as any);
     } catch (error) {
       return { skills: [], error: error instanceof Error ? error.message : 'Detection failed' };
@@ -241,9 +243,10 @@ export function registerSkillHandlers(deps: SkillHandlerDeps): void {
       if (!client) {
         return { synced: [], error: 'Gateway client not connected' };
       }
-      const report = await client.request<{ skills: Array<Record<string, unknown>> }>('skills.status', {}, { timeoutMs: 10_000 });
+      const report = await client.request<{ skills: OpenClawSkillStatusEntry[] }>('skills.status', {}, { timeoutMs: 10_000 });
       const sm = getSkillManager();
       updatePluginSkillIdsFromReport(sm, report as any);
+      sm.syncSkillCatalogFromOpenClaw(report.skills);
       return sm.syncSkillsFromOpenClaw(report as any);
     } catch (error) {
       return { synced: [], error: error instanceof Error ? error.message : 'Sync failed' };
@@ -261,9 +264,10 @@ export function registerSkillHandlers(deps: SkillHandlerDeps): void {
       if (!client) {
         return { success: false, error: 'Gateway client not connected' };
       }
-      const report = await client.request<{ skills: Array<Record<string, unknown>> }>('skills.status', {}, { timeoutMs: 10_000 });
+      const report = await client.request<{ skills: OpenClawSkillStatusEntry[] }>('skills.status', {}, { timeoutMs: 10_000 });
       const sm = getSkillManager();
       updatePluginSkillIdsFromReport(sm, report as any);
+      sm.syncSkillCatalogFromOpenClaw(report.skills);
       return { success: true, pluginSkillIds: [...sm.getPluginSkillIds()] };
     } catch (error) {
       return { success: false, error: error instanceof Error ? error.message : 'Refresh failed' };

@@ -29,6 +29,7 @@ export const MediaGenerationSkillId = {
 export type MediaGenerationSkillId = typeof MediaGenerationSkillId[keyof typeof MediaGenerationSkillId];
 
 const MEDIA_GENERATION_SKILL_IDS = new Set<string>(Object.values(MediaGenerationSkillId));
+const EXPLICIT_SKILL_NEGATION_PATTERN = /(?:不要|别|禁止|避免|无需|不必|不使用|不用|不调用|do not|don't|without)(?:\s*(?:使用|用|调用|选择|use|call|select))?\s*$/i;
 
 const normalizeMediaToolName = (value: string): string => value.trim().toLowerCase();
 
@@ -78,6 +79,35 @@ export type MediaSelectionState = {
 export const isMediaGenerationSkillId = (skillId: string): boolean =>
   MEDIA_GENERATION_SKILL_IDS.has(skillId.trim().toLowerCase());
 
+export const resolveExplicitMediaGenerationSkillIds = (input: {
+  prompt?: string;
+  skillFilter?: readonly string[];
+}): MediaGenerationSkillId[] => {
+  const explicitSkillIds = new Set<MediaGenerationSkillId>();
+
+  for (const skillId of input.skillFilter ?? []) {
+    const normalized = skillId.trim().toLowerCase();
+    if (isMediaGenerationSkillId(normalized)) {
+      explicitSkillIds.add(normalized as MediaGenerationSkillId);
+    }
+  }
+
+  const normalizedPrompt = input.prompt?.toLowerCase() ?? '';
+  for (const skillId of Object.values(MediaGenerationSkillId)) {
+    let matchIndex = normalizedPrompt.indexOf(skillId);
+    while (matchIndex >= 0) {
+      const prefix = normalizedPrompt.slice(Math.max(0, matchIndex - 24), matchIndex);
+      if (!EXPLICIT_SKILL_NEGATION_PATTERN.test(prefix)) {
+        explicitSkillIds.add(skillId);
+        break;
+      }
+      matchIndex = normalizedPrompt.indexOf(skillId, matchIndex + skillId.length);
+    }
+  }
+
+  return [...explicitSkillIds];
+};
+
 export const hasActiveMediaGenerationSelection = (
   selection?: MediaSelectionState,
 ): boolean => Boolean(selection && selection.mode !== MediaSelectionMode.None);
@@ -92,6 +122,9 @@ export const resolveMediaExclusiveSkillFilter = (input: {
   }
 
   const effectiveSkillIds = input.skillFilter ?? input.agentSkillIds ?? [];
+  if (input.skillFilter?.some(isMediaGenerationSkillId)) {
+    return effectiveSkillIds;
+  }
   return effectiveSkillIds.filter(skillId => !isMediaGenerationSkillId(skillId));
 };
 

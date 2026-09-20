@@ -50,7 +50,6 @@ import { coworkService } from '../../services/cowork';
 import {
   buildCoworkCapabilitySelection,
   resolveCoworkRuntimeSkillFilter,
-  shouldAllowAutomaticSkillRouting,
 } from '../../services/coworkCapabilitySelection';
 import {
   CoworkPromptPayloadFailureCode,
@@ -2373,12 +2372,6 @@ const effectiveModelIsAvailable = useMemo(() => (
           ? queuedCapabilities.directSkillIds
           : undefined,
         runtimeSkillIds: queuedRuntimeSkillFilter,
-        allowAutomaticSkillRouting: shouldAllowAutomaticSkillRouting(
-          props.contextAgentId ?? currentAgentId,
-          queuedCapabilities.runtimeSkillIds,
-          activeKitIds,
-          isPlanMode,
-        ),
         kitIds: activeKitIds.length > 0 ? [...activeKitIds] : undefined,
         kitReferences: queuedCapabilities.kitReferences.length > 0
           ? queuedCapabilities.kitReferences

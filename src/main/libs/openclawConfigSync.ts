@@ -2111,7 +2111,7 @@ type OpenClawConfigSyncDeps = {
   getLobsterBrowserMcpCommand?: () => string | null;
   getLobsterBrowserMcpStdioLaunch?: () => LobsterBrowserMcpStdioLaunch | null;
   getMcpBridgeSecret?: () => string;
-  getSkillsList?: () => Array<{ id: string; name: string; enabled: boolean }>;
+  getSkillsList?: () => Array<{ id: string; name: string; skillKey?: string; enabled: boolean }>;
   getAgents?: () => Agent[];
   getUserPlugins?: () => Array<{ pluginId: string; enabled: boolean; config?: Record<string, unknown> }>;
   canUseMediaGeneration?: () => boolean;
@@ -2143,7 +2143,7 @@ export class OpenClawConfigSync {
   private readonly getLobsterBrowserMcpCommand?: () => string | null;
   private readonly getLobsterBrowserMcpStdioLaunch?: () => LobsterBrowserMcpStdioLaunch | null;
   private readonly getMcpBridgeSecret?: () => string;
-  private readonly getSkillsList?: () => Array<{ id: string; name: string; enabled: boolean }>;
+  private readonly getSkillsList?: () => Array<{ id: string; name: string; skillKey?: string; enabled: boolean }>;
   private readonly getAgents?: () => Agent[];
   private readonly getUserPlugins: () => Array<{ pluginId: string; enabled: boolean; config?: Record<string, unknown> }>;
   private readonly canUseMediaGeneration: () => boolean;
@@ -4140,13 +4140,14 @@ export class OpenClawConfigSync {
     const skills = this.getSkillsList?.() ?? [];
     const entries: Record<string, { enabled: boolean }> = {};
     for (const skill of skills) {
-      const existing = entries[skill.name];
+      const skillKey = skill.skillKey?.trim() || skill.name;
+      const existing = entries[skillKey];
       if (existing && existing.enabled !== skill.enabled) {
         console.warn(
-          `[OpenClawConfigSync] Skills with duplicate name "${skill.name}" disagree on enabled state; last one wins`,
+          `[OpenClawConfigSync] Skills with duplicate key "${skillKey}" disagree on enabled state; last one wins`,
         );
       }
-      entries[skill.name] = { enabled: skill.enabled };
+      entries[skillKey] = { enabled: skill.enabled };
     }
     return entries;
   }
@@ -4361,6 +4362,13 @@ export class OpenClawConfigSync {
     agentsOverride?: Agent[],
   ): { entries: Record<string, Record<string, unknown>> } {
     const agents = agentsOverride ?? this.getAgents?.() ?? [];
+    const skillKeyById = new Map(
+      (this.getSkillsList?.() ?? []).map(skill => [
+        skill.id,
+        skill.skillKey?.trim() || skill.name,
+      ]),
+    );
+    const resolveSkillKey = (skillId: string): string => skillKeyById.get(skillId) ?? skillId;
     const mainAgent = agents.find(agent => agent.id === AgentId.Main);
     // v2026.8.x schema rejects agents.*.cwd; older runtimes accept it.
     const omitCwd = this.usesOpenClaw831ConfigSchema();
@@ -4368,7 +4376,12 @@ export class OpenClawConfigSync {
 
     const list: Array<Record<string, unknown>> = [
       mainAgent
-        ? buildAgentEntry(mainAgent, defaultPrimaryModel, { availableProviders, omitCwd, workspace })
+        ? buildAgentEntry(mainAgent, defaultPrimaryModel, {
+            availableProviders,
+            omitCwd,
+            workspace,
+            resolveSkillKey,
+          })
         : {
             id: AgentId.Main,
             ...(workspace ? { workspace } : {}),
@@ -4385,6 +4398,7 @@ export class OpenClawConfigSync {
         stateDir,
         availableProviders,
         omitCwd,
+        resolveSkillKey,
       }),
     ];
 

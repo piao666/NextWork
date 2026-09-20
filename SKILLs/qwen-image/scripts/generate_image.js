@@ -53,7 +53,7 @@ const MODEL_SIZE_CONFIG = {
 };
 
 // 默认参数
-const DEFAULT_MODEL = 'gpt-image-2';
+const DEFAULT_MODEL = 'qwen-image-2.0-pro';
 const DEFAULT_SIZE = MODEL_SIZE_CONFIG[DEFAULT_MODEL] || '1024x1024';
 
 // ==================== 工具函数 ====================

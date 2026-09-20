@@ -1038,7 +1038,6 @@ interface IElectronAPI {
       title?: string;
       activeSkillIds?: string[];
       runtimeSkillIds?: string[];
-      allowAutomaticSkillRouting?: boolean;
       kitIds?: string[];
       kitReferences?: KitReference[];
       resolvedKitCapabilities?: ResolvedKitCapabilities;
@@ -1061,7 +1060,6 @@ interface IElectronAPI {
       systemPrompt?: string;
       activeSkillIds?: string[];
       runtimeSkillIds?: string[];
-      allowAutomaticSkillRouting?: boolean;
       kitIds?: string[];
       kitReferences?: KitReference[];
       resolvedKitCapabilities?: ResolvedKitCapabilities;

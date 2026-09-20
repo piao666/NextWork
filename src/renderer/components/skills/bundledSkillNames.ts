@@ -29,6 +29,7 @@ export const BUNDLED_SKILL_DISPLAY_NAMES: Record<string, LocalizedText> = {
   'pdf': { zh: 'PDF 处理', en: 'PDF Toolkit' },
   'playwright': { zh: 'Playwright 自动化', en: 'Playwright' },
   'pptx': { zh: 'PPT 制作', en: 'PowerPoint Slides' },
+  'qwen-image': { zh: '通义图像生成', en: 'Qwen Image' },
   'remotion': { zh: '程序化视频', en: 'Programmatic Video' },
   'seedance': { zh: 'Seedance 视频生成', en: 'Seedance' },
   'seedream': { zh: 'Seedream 图像生成', en: 'Seedream' },

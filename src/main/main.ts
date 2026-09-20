@@ -582,7 +582,7 @@ import {
 } from './openclawSessionPolicy/store';
 import { registerVoiceInputPermissionHandler } from './permissions/voiceInputPermission';
 import { isHiddenUserPluginId } from './plugins/pluginManager';
-import { SkillManager } from './skills/skillManager';
+import { type OpenClawSkillStatusEntry, SkillManager } from './skills/skillManager';
 import { getSkillServiceManager } from './skills/skillServices';
 import {
   notifySkinChanged,
@@ -2946,7 +2946,7 @@ const getOpenClawConfigSync = (): OpenClawConfigSync => {
       getSkillsList: () =>
         getSkillManager()
           .listSkills()
-          .map(s => ({ id: s.id, name: s.name, enabled: s.enabled })),
+          .map(s => ({ id: s.id, name: s.name, skillKey: s.skillKey, enabled: s.enabled })),
       getTelegramInstances: () => {
         try {
           return getIMGatewayManager().getIMStore().getTelegramInstances();
@@ -4139,6 +4139,9 @@ const getCoworkEngineRouter = () => {
             handleGatewaySelfRestartSettled();
             resetGatewayPrewarmForRestartedProcess();
             scheduleGatewayTurnPrewarm();
+            setTimeout(() => {
+              void refreshSkillCatalogFromGateway('gateway-ready');
+            }, 0);
           },
           onBrowserToolEvent: event => {
             const displayMode = normalizeBrowserWebAccessConfig(
@@ -4148,16 +4151,9 @@ const getCoworkEngineRouter = () => {
               getAgentBrowserHost().handleToolEvent(event);
             }
           },
-          getEnabledSkillIndex: () => getSkillManager()
-            .listSkills()
-            .filter(skill => skill.enabled && skill.skillPath.trim())
-            .map(skill => ({
-              id: skill.id,
-              name: skill.nameZh?.trim() || skill.name,
-              description: (skill.descriptionZh?.trim() || skill.description)
-                .replace(/\s+/g, ' ')
-                .trim(),
-            })),
+          resolveSkillFilterKeys: skillIds => getSkillManager().resolveSkillKeys(skillIds),
+          getSkillCatalogEntryCount: () => getSkillManager().getSkillCatalogEntryCount(),
+          getSkillCatalogSkillKeys: () => getSkillManager().getSkillCatalogSkillKeys(),
         },
         new SubagentRunStore(getStore().getDatabase()),
         new SubagentMessageStore(getStore().getDatabase()),
@@ -4254,6 +4250,36 @@ const getSkillManager = () => {
     skillManager = new SkillManager(getStore);
   }
   return skillManager;
+};
+
+let skillCatalogRefreshPromise: Promise<void> | null = null;
+
+const refreshSkillCatalogFromGateway = (reason: string): Promise<void> => {
+  if (skillCatalogRefreshPromise) return skillCatalogRefreshPromise;
+  skillCatalogRefreshPromise = (async () => {
+    try {
+      const adapter = openClawRuntimeAdapter;
+      if (!adapter) return;
+      await adapter.connectGatewayIfNeeded();
+      const client = adapter.getGatewayClient();
+      if (!client) return;
+      const report = await client.request<{ skills: OpenClawSkillStatusEntry[] }>(
+        'skills.status',
+        { agentId: AgentId.Main },
+        { timeoutMs: 10_000 },
+      );
+      const manager = getSkillManager();
+      manager.syncSkillCatalogFromOpenClaw(report.skills ?? []);
+      console.log(
+        `[SkillCatalog] Refreshed from OpenClaw (${reason}); visible=${manager.getSkillCatalogEntryCount()}.`,
+      );
+    } catch (error) {
+      console.warn(`[SkillCatalog] Failed to refresh from OpenClaw (${reason}):`, error);
+    } finally {
+      skillCatalogRefreshPromise = null;
+    }
+  })();
+  return skillCatalogRefreshPromise;
 };
 
 const getMcpRuntime = (): McpRuntime => {
@@ -9897,7 +9923,7 @@ const serverBaseUrl = getAppBackendBaseUrl();
         await adapter.connectGatewayIfNeeded();
         const client = adapter.getGatewayClient();
         if (!client) return;
-        const report = await client.request<{ skills: Array<Record<string, unknown>> }>(
+        const report = await client.request<{ skills: OpenClawSkillStatusEntry[] }>(
           'skills.status',
           {},
           { timeoutMs: 10_000 },
@@ -9905,6 +9931,7 @@ const serverBaseUrl = getAppBackendBaseUrl();
         // syncSkillsFromOpenClaw 内部幂等；有新增时才会 notifySkillsChanged 广播
         // skills:changed → 渲染端（CoworkPromptInput/SkillsManager）自动刷新列表。
         getSkillManager().syncSkillsFromOpenClaw(report as any);
+        getSkillManager().syncSkillCatalogFromOpenClaw(report.skills);
       } catch (error) {
         console.warn('[skills] Auto-sync engine workspace skills failed:', error);
       }
@@ -10619,7 +10646,6 @@ const serverBaseUrl = getAppBackendBaseUrl();
         title?: string;
         activeSkillIds?: string[];
         runtimeSkillIds?: string[];
-        allowAutomaticSkillRouting?: boolean;
         kitIds?: string[];
         kitReferences?: KitReference[];
         resolvedKitCapabilities?: ResolvedKitCapabilities;
@@ -10906,7 +10932,6 @@ const engineWaitStartedAtMs = Date.now();
             clarifyGate: true,
             systemPrompt,
             skillIds: runtimeSkillIds,
-            allowAutomaticSkillRouting: options.allowAutomaticSkillRouting,
             messageSkillIds: options.activeSkillIds,
             kitIds: options.kitIds,
             kitReferences: options.kitReferences,
@@ -10988,7 +11013,6 @@ const engineWaitStartedAtMs = Date.now();
         systemPrompt?: string;
         activeSkillIds?: string[];
         runtimeSkillIds?: string[];
-        allowAutomaticSkillRouting?: boolean;
         kitIds?: string[];
         kitReferences?: KitReference[];
         resolvedKitCapabilities?: ResolvedKitCapabilities;
@@ -11367,7 +11391,6 @@ if (sessionAgentId !== 'main') {
             systemPrompt: continuationSystemPrompt,
             clarifyGate: true,
             skillIds: options.runtimeSkillIds ?? options.activeSkillIds,
-            allowAutomaticSkillRouting: options.allowAutomaticSkillRouting,
             messageSkillIds: options.activeSkillIds,
             kitIds: options.kitIds,
             kitReferences: options.kitReferences,
@@ -17409,9 +17432,11 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     // When skills change (install/enable/disable/delete), re-sync AGENTS.md
     // so OpenClaw's IM channel agents pick up the latest skill list.
     manager.onSkillsChanged(() => {
-      syncOpenClawConfig({ reason: 'skills-changed' }).catch(error => {
-        console.warn('[Main] Failed to sync OpenClaw config after skills change:', error);
-      });
+      syncOpenClawConfig({ reason: 'skills-changed' })
+        .then(() => refreshSkillCatalogFromGateway('skills-changed'))
+        .catch(error => {
+          console.warn('[Main] Failed to sync OpenClaw config after skills change:', error);
+        });
     });
 
     // Parallelise independent skill sub-tasks (Step 4).
@@ -17421,6 +17446,7 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
         profiler.mark('syncBundledSkills');
         try {
           await manager.syncBundledSkillsToUserData();
+          manager.syncSkillCatalogFromLocalSkills();
           console.log('[Main] initApp: syncBundledSkillsToUserData done');
         } catch (error) {
           console.error('[Main] initApp: syncBundledSkillsToUserData failed:', error);

@@ -17,6 +17,18 @@ describe('buildMediaGenerationTurnInstruction', () => {
     expect(instruction).not.toContain('lobsterai_skin_manage');
   });
 
+  test('does not override an explicitly requested media skill with the built-in tool', () => {
+    const instruction = buildMediaGenerationTurnInstruction(
+      { mode: 'image', imageModelId: 'g-image-2' },
+      true,
+      undefined,
+      '用 qwen-image 技能生成一张小猫图片',
+      true,
+    );
+
+    expect(instruction).toBe('');
+  });
+
   test('guides a two-slot serial skin flow without a hard generation quota', () => {
     const instruction = buildMediaGenerationTurnInstruction(
       { mode: 'image', imageModelId: 'image-model' },

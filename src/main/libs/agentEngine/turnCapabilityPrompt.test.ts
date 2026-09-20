@@ -148,18 +148,39 @@ describe('buildTurnCapabilityPrompt', () => {
   });
 
   test('adds weather guidance without the generic web-search prompt', () => {
-    const prompt = buildTurnCapabilityPrompt({ prompt: '今天天气怎么样', skillIds: ['weather'] });
-    expect(prompt).toContain('直接读取技能提示中列出的 `SKILL.md` 路径一次');
-    expect(prompt).toContain('不要扫描目录或搜索 Skill 文件');
+    const prompt = buildTurnCapabilityPrompt({
+      prompt: '今天天气怎么样',
+      skillIds: ['weather', 'skill-catalog'],
+      skillCatalogSkillKeys: ['weather'],
+    });
+    expect(prompt).toContain('从 `INDEX.md` 定位并读取 `weather` Skill');
+    expect(prompt).toContain('不要扫描其他目录或搜索 Skill 文件');
     expect(prompt).toContain('不要调用 `web_search` 或 `web_fetch`');
     expect(prompt).not.toContain('## 网络搜索');
   });
 
+  test('exposes lightweight skill keys and requires discovery before generic tools', () => {
+    const prompt = buildTurnCapabilityPrompt({
+      prompt: '帮我写个 Excel 文件',
+      skillIds: ['skill-catalog'],
+      skillCatalogSkillKeys: ['docx', 'xlsx', 'weather'],
+      skillsDirPath: 'C:/Users/test/AppData/Roaming/NextWork/SKILLs',
+    });
+
+    expect(prompt).toContain('当前可用技能键名（仅轻量索引，不是完整说明）');
+    expect(prompt).toContain('`docx`、`xlsx`、`weather`');
+    expect(prompt).toContain('skill-catalog/INDEX.md');
+    expect(prompt).toContain('必须先读取');
+    expect(prompt).toContain('不要直接使用 Python、Shell');
+    expect(prompt).toContain('技能选择由当前模型根据索引自主完成');
+  });
+
   test('does not use capability regexes to select a Skill', () => {
-    expect(resolveTurnSkillIds({ prompt: '今天天气怎么样', skillIds: [] })).toEqual([]);
+    expect(resolveTurnSkillIds({ prompt: '今天天气怎么样', skillIds: [] })).toBeUndefined();
     expect(resolveTurnSkillIds({ prompt: '杭州明天气温多少' })).toBeUndefined();
     expect(resolveTurnSkillIds({ prompt: '今天天气怎么样', skillIds: ['docx'] })).toEqual(['docx']);
-    expect(resolveTurnSkillIds({ prompt: '解释一下光合作用', skillIds: [] })).toEqual([]);
+    expect(resolveTurnSkillIds({ prompt: '解释一下光合作用', skillIds: [] })).toBeUndefined();
+    expect(resolveTurnSkillIds({ prompt: '制作文档', skillIds: [' docx ', 'docx', ''] })).toEqual(['docx']);
   });
 
   test('uses the model-facing automations tool name', () => {

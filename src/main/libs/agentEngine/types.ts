@@ -112,7 +112,6 @@ export type CoworkStartOptions = {
   /** Opt in to the adapter-level city-clarification gate (app cowork turns only). */
   clarifyGate?: boolean;
   skillIds?: string[];
-  allowAutomaticSkillRouting?: boolean;
   messageSkillIds?: string[];
   kitIds?: string[];
   kitReferences?: KitReference[];
@@ -138,7 +137,6 @@ export type CoworkContinueOptions = {
   clarifyGate?: boolean;
   systemPrompt?: string;
   skillIds?: string[];
-  allowAutomaticSkillRouting?: boolean;
   messageSkillIds?: string[];
   kitIds?: string[];
   kitReferences?: KitReference[];

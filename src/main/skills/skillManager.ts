@@ -7,6 +7,7 @@ import yaml from 'js-yaml';
 import path from 'path';
 
 import { ComputerUseSkillId } from '../../shared/computerUse/constants';
+import { SkillCatalog } from '../../shared/skills/constants';
 import { isComputerUseKitInstalled } from '../computerUse/computerUseKit';
 import { cpRecursiveAsync, cpRecursiveSync } from '../fsCompat';
 import { t } from '../i18n';
@@ -16,6 +17,7 @@ import { appendPythonRuntimeToEnv } from '../libs/pythonRuntime';
 import { mergeReports,scanMultipleSkillDirs } from '../libs/skillSecurity/skillSecurityScanner';
 import type { SecurityReportAction,SkillSecurityReport } from '../libs/skillSecurity/skillSecurityTypes';
 import { SqliteStore } from '../sqliteStore';
+import { type SkillCatalogEntry, writeSkillCatalog } from './skillCatalog';
 
 /**
  * Resolve the user's login shell PATH on macOS/Linux.
@@ -387,6 +389,8 @@ function buildSkillEnv(): Record<string, string | undefined> {
 
 export type SkillRecord = {
   id: string;
+  /** OpenClaw filter key from the SKILL.md frontmatter name. */
+  skillKey: string;
   name: string;
   description: string;
   enabled: boolean;
@@ -467,6 +471,7 @@ export interface OpenClawSkillStatusEntry {
   baseDir: string;
   skillKey: string;
   disabled?: boolean;
+  modelVisible?: boolean;
 }
 
 const SKILLS_DIR_NAME = 'SKILLs';
@@ -1534,8 +1539,16 @@ export class SkillManager {
   private upgradingSkillIds = new Set<string>();
   private deletingSkillIds = new Set<string>();
   private pluginSkillIds = new Set<string>();
+  private skillCatalogEntryCount = 0;
+  private skillCatalogSkillKeys: string[] = [];
 
-  constructor(private getStore: () => SqliteStore) {}
+  constructor(private getStore: () => SqliteStore) {
+    try {
+      this.writeSkillCatalogEntries([]);
+    } catch (error) {
+      console.warn('[SkillCatalog] Failed to create bootstrap catalog:', error);
+    }
+  }
 
   /**
    * Update the cached set of plugin-provided skill IDs (from OpenClaw plugins).
@@ -1559,6 +1572,56 @@ export class SkillManager {
       fs.mkdirSync(root, { recursive: true });
     }
     return root;
+  }
+
+  private writeSkillCatalogEntries(entries: readonly SkillCatalogEntry[]): void {
+    const result = writeSkillCatalog(this.ensureSkillsRoot(), entries);
+    this.skillCatalogEntryCount = result.count;
+    this.skillCatalogSkillKeys = result.skillKeys;
+    if (result.changed) {
+      console.log(`[SkillCatalog] Updated catalog with ${result.count} visible skills.`);
+    }
+  }
+
+  syncSkillCatalogFromLocalSkills(): void {
+    const entries = this.listSkills()
+      .filter(skill => skill.id !== SkillCatalog.Id && skill.enabled && skill.skillPath.trim())
+      .map(skill => ({
+        skillKey: skill.skillKey,
+        name: skill.nameZh?.trim() || skill.name,
+        description: skill.descriptionZh?.trim() || skill.description,
+        filePath: skill.skillPath,
+        modelVisible: true,
+      }));
+    this.writeSkillCatalogEntries(entries);
+  }
+
+  syncSkillCatalogFromOpenClaw(entries: readonly OpenClawSkillStatusEntry[]): void {
+    this.writeSkillCatalogEntries(entries.map(entry => ({
+      skillKey: entry.skillKey,
+      name: entry.name,
+      description: entry.description,
+      filePath: entry.filePath,
+      modelVisible: entry.modelVisible === true,
+    })));
+  }
+
+  getSkillCatalogEntryCount(): number {
+    return this.skillCatalogEntryCount;
+  }
+
+  getSkillCatalogSkillKeys(): string[] {
+    return [...this.skillCatalogSkillKeys];
+  }
+
+  resolveSkillKeys(ids: readonly string[]): string[] {
+    const skills = this.listSkills();
+    const byId = new Map(skills.map(skill => [skill.id, skill.skillKey]));
+    const bySkillKey = new Map(skills.map(skill => [skill.skillKey, skill.skillKey]));
+    return Array.from(new Set(ids
+      .map(id => id.trim())
+      .filter(Boolean)
+      .map(id => byId.get(id) ?? bySkillKey.get(id) ?? id)));
   }
 
   recoverInterruptedUpgrades(): void {
@@ -2023,7 +2086,7 @@ export class SkillManager {
     if (id !== path.basename(id)) {
       throw new Error('Invalid skill id');
     }
-    if (this.isBuiltInSkillId(id)) {
+    if (id === SkillCatalog.Id || this.isBuiltInSkillId(id)) {
       throw new Error('Built-in skills cannot be deleted');
     }
     if (this.deletingSkillIds.has(id)) {
@@ -2775,6 +2838,7 @@ export class SkillManager {
       console.log(`[skills:nameZh] id=${id} name="${name}" nameZh="${nameZh ?? ''}" descZh="${descriptionZh ?? ''}"`);
       return {
         id,
+        skillKey: name,
         name,
         description,
         enabled,

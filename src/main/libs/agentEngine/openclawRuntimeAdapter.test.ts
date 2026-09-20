@@ -3176,15 +3176,9 @@ function createRunTurnAdapter(options: {
   holdChatSend?: boolean;
   stateDir?: string;
   engineVersion?: string;
-  skillIndex?: Array<{ id: string; name: string; description: string }>;
-  routeTurnSkill?: (options: {
-    prompt: string;
-    candidates: Array<{ id: string; name: string; description: string }>;
-  }) => Promise<string | null>;
-  shortlistTurnSkills?: (options: {
-    prompt: string;
-    index: Array<{ id: string; name: string; description: string }>;
-  }) => Promise<Array<{ id: string; name: string; description: string }>>;
+  resolveSkillFilterKeys?: (ids: readonly string[]) => string[];
+  skillCatalogEntryCount?: number;
+  skillCatalogSkillKeys?: string[];
 } = {}) {
   const session = {
     id: 'session-1',
@@ -3264,15 +3258,15 @@ function createRunTurnAdapter(options: {
     }),
   };
   const adapter = new OpenClawRuntimeAdapter(store as never, engineManager as never, {
-    ...(options.skillIndex ? { getEnabledSkillIndex: () => options.skillIndex ?? [] } : {}),
-    ...(options.routeTurnSkill ? {
-      getSkillRouterPort: () => 1234,
-      routeTurnSkill: options.routeTurnSkill as never,
-    } : {}),
-    ...(options.shortlistTurnSkills ? {
-      getSkillRouterPort: () => 1234,
-      shortlistTurnSkills: options.shortlistTurnSkills as never,
-    } : {}),
+    ...(options.resolveSkillFilterKeys
+      ? { resolveSkillFilterKeys: options.resolveSkillFilterKeys }
+      : {}),
+    ...(options.skillCatalogEntryCount !== undefined
+      ? { getSkillCatalogEntryCount: () => options.skillCatalogEntryCount ?? 0 }
+      : {}),
+    ...(options.skillCatalogSkillKeys
+      ? { getSkillCatalogSkillKeys: () => options.skillCatalogSkillKeys ?? [] }
+      : {}),
   });
   adapter.gatewayClient = {
     start: () => {},
@@ -4206,7 +4200,7 @@ test('continueSession injects Office policy only for the current Office request'
   expect(chatSend?.params).toMatchObject({
     cwd: path.resolve('/tmp/lobsterai-selected-project'),
   });
-  expect(chatSend?.params.skillFilter).toEqual(['docx']);
+  expect(chatSend?.params.skillFilter).toEqual(['docx', 'skill-catalog']);
   expect(chatSend?.params).not.toHaveProperty('toolsAllow');
 });
 
@@ -4221,7 +4215,7 @@ test('continueSession keeps web search available when PDF owns a current-market 
 
   const chatSend = requests.find(request => request.method === 'chat.send');
   expect(chatSend?.params.message).toContain('## 网络搜索');
-  expect(chatSend?.params.skillFilter).toEqual(['pdf']);
+  expect(chatSend?.params.skillFilter).toEqual(['pdf', 'skill-catalog']);
   expect(chatSend?.params).not.toHaveProperty('toolsAllow');
 });
 
@@ -4250,25 +4244,25 @@ test('continueSession forwards an explicit skill filter to OpenClaw chat.send', 
   });
 
   const chatSend = requests.find(request => request.method === 'chat.send');
-  expect(chatSend?.params.skillFilter).toEqual(['xlsx']);
+  expect(chatSend?.params.skillFilter).toEqual(['xlsx', 'skill-catalog']);
 });
 
-test('continueSession forwards an empty skill filter', async () => {
+test('continueSession uses the skill catalog for an explicitly empty skill filter', async () => {
   const { adapter, requests } = createRunTurnAdapter();
 
   await adapter.continueSession('session-1', 'answer directly', { skillIds: [] });
 
   const chatSend = requests.find(request => request.method === 'chat.send');
-  expect(chatSend?.params.skillFilter).toEqual([]);
+  expect(chatSend?.params.skillFilter).toEqual(['skill-catalog']);
 });
 
-test('continueSession omits the skill filter when agent defaults should apply', async () => {
+test('continueSession uses the skill catalog when no agent skill defaults exist', async () => {
   const { adapter, requests } = createRunTurnAdapter();
 
   await adapter.continueSession('session-1', 'use the agent defaults');
 
   const chatSend = requests.find(request => request.method === 'chat.send');
-  expect(chatSend?.params).not.toHaveProperty('skillFilter');
+  expect(chatSend?.params.skillFilter).toEqual(['skill-catalog']);
 });
 
 test('continueSession leaves tools unrestricted for an unmapped third-party skill', async () => {
@@ -7117,45 +7111,24 @@ test('native ask_user cancellation resolves through the gateway and clears the q
   });
 });
 
-test('continueSession automatically routes one matching skill from the lightweight index', async () => {
-  const skillIndex = [
-    { id: 'article-writer', name: '公众号文章写作', description: '撰写微信公众号文章' },
-    { id: 'stock-analyzer', name: '股票分析', description: '分析股票行情' },
-  ];
-  const shortlistTurnSkills = vi.fn(async () => [skillIndex[0]]);
-  const routeTurnSkill = vi.fn(async () => 'article-writer');
+test('continueSession exposes the catalog and lightweight skill keys for discovery', async () => {
   const { adapter, requests } = createRunTurnAdapter({
-    skillIndex,
-    shortlistTurnSkills,
-    routeTurnSkill,
+    skillCatalogSkillKeys: ['article-writer', 'xlsx'],
   });
 
-  await adapter.continueSession('session-1', '帮我写一篇公众号文章', {
-    skillIds: [],
-    allowAutomaticSkillRouting: true,
-  });
+  await adapter.continueSession('session-1', '你有哪些技能？', { skillIds: [] });
 
   const chatSend = requests.find(request => request.method === 'chat.send');
-  expect(shortlistTurnSkills).toHaveBeenCalledWith(expect.objectContaining({
-    index: skillIndex,
-  }));
-  expect(routeTurnSkill).toHaveBeenCalledWith(expect.objectContaining({
-    candidates: [expect.objectContaining({ id: 'article-writer' })],
-  }));
-  expect(chatSend?.params.skillFilter).toEqual(['article-writer']);
-  expect(chatSend?.params.message).not.toContain('stock-analyzer');
-  expect(chatSend?.params.message).not.toContain('撰写微信公众号文章');
+  expect(chatSend?.params.skillFilter).toEqual(['skill-catalog']);
+  expect(chatSend?.params.message).toContain('`article-writer`、`xlsx`');
+  expect(chatSend?.params.message).toContain('skill-catalog/INDEX.md');
 });
 
 test('continueSession records the runtime tool surface diagnostic', async () => {
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});
   try {
     const { adapter } = createRunTurnAdapter({
-      skillIndex: [{
-        id: 'article-writer',
-        name: '公众号文章写作',
-        description: '撰写微信公众号文章',
-      }],
+      skillCatalogEntryCount: 24,
     });
 
     await adapter.continueSession('session-1', '解释一下 React 的状态更新机制', {
@@ -7166,32 +7139,19 @@ test('continueSession records the runtime tool surface diagnostic', async () => 
       toolSearchMode: 'directory',
       toolsAllowMode: 'runtime-inventory',
       restrictionReason: 'none',
-      skillIndexCount: 1,
-      candidateSkillIds: [],
-      selectedSkillId: null,
+      skillCatalogEntryCount: 24,
+      skillFilterIds: ['skill-catalog'],
     }));
   } finally {
     log.mockRestore();
   }
 });
 
-test('continueSession still routes a business skill when the default media selection is auto', async () => {
-  const businessSkill = {
-    id: '88char-search',
-    name: 'Enterprise research',
-    description: 'Research company registration, shareholders, risks, and public information.',
-  };
-  const shortlistTurnSkills = vi.fn(async () => [businessSkill]);
-  const routeTurnSkill = vi.fn(async () => '88char-search');
-  const { adapter, requests } = createRunTurnAdapter({
-    skillIndex: [businessSkill],
-    shortlistTurnSkills,
-    routeTurnSkill,
-  });
+test('continueSession keeps catalog discovery when the default media selection is auto', async () => {
+  const { adapter, requests } = createRunTurnAdapter();
 
   await adapter.continueSession('session-1', 'Research Acme as a company', {
     skillIds: [],
-    allowAutomaticSkillRouting: true,
     mediaSelection: {
       mode: 'auto',
       imageModelId: 'default-image-model',
@@ -7200,79 +7160,97 @@ test('continueSession still routes a business skill when the default media selec
   });
 
   const chatSend = requests.find(request => request.method === 'chat.send');
-  expect(routeTurnSkill).toHaveBeenCalledWith(expect.objectContaining({
-    candidates: [expect.objectContaining({ id: '88char-search' })],
-  }));
-  expect(chatSend?.params.skillFilter).toEqual(['88char-search']);
+  expect(chatSend?.params.skillFilter).toEqual(['skill-catalog']);
 });
 
-test('continueSession always uses semantic shortlisting for a cross-language Skill match', async () => {
-  const articleWriter = {
-    id: 'article-writer',
-    name: 'article-writer',
-    description: 'Multi-style article creation skill for writing posts and drafts.',
-  };
-  const shortlistTurnSkills = vi.fn(async () => [articleWriter]);
-  const routeTurnSkill = vi.fn(async () => 'article-writer');
-  const { adapter, requests } = createRunTurnAdapter({
-    skillIndex: [articleWriter],
-    shortlistTurnSkills,
-    routeTurnSkill,
-  });
-
-  await adapter.continueSession('session-1', '帮我写一篇公众号文章', {
-    skillIds: [],
-    allowAutomaticSkillRouting: true,
-  });
-
-  const chatSend = requests.find(request => request.method === 'chat.send');
-  expect(shortlistTurnSkills).toHaveBeenCalledWith(expect.objectContaining({
-    prompt: '帮我写一篇公众号文章',
-  }));
-  expect(routeTurnSkill).toHaveBeenCalledWith(expect.objectContaining({
-    candidates: [articleWriter],
-  }));
-  expect(chatSend?.params.skillFilter).toEqual(['article-writer']);
-});
-
-test('continueSession keeps the explicit skill and skips automatic routing', async () => {
-  const routeTurnSkill = vi.fn(async () => 'article-writer');
-  const { adapter, requests } = createRunTurnAdapter({
-    skillIndex: [{ id: 'article-writer', name: '公众号文章写作', description: '撰写微信公众号文章' }],
-    routeTurnSkill,
-  });
+test('continueSession keeps an explicit skill alongside the discovery catalog', async () => {
+  const { adapter, requests } = createRunTurnAdapter();
 
   await adapter.continueSession('session-1', '制作 Word', {
     skillIds: ['docx'],
-    allowAutomaticSkillRouting: true,
   });
 
   const chatSend = requests.find(request => request.method === 'chat.send');
-  expect(routeTurnSkill).not.toHaveBeenCalled();
+  expect(chatSend?.params.skillFilter).toEqual(['docx', 'skill-catalog']);
+});
+
+test('continueSession normalizes an explicit directory id to the OpenClaw skill key', async () => {
+  const { adapter, requests } = createRunTurnAdapter({
+    resolveSkillFilterKeys: ids => ids.map(id => (
+      id === 'remotion' ? 'remotion-best-practices' : id
+    )),
+  });
+
+  await adapter.continueSession('session-1', 'Follow the selected Remotion workflow', {
+    skillIds: ['remotion'],
+  });
+
+  const chatSend = requests.find(request => request.method === 'chat.send');
+  expect(chatSend?.params.skillFilter).toEqual(['remotion-best-practices', 'skill-catalog']);
+});
+
+test('continueSession does not add the catalog to a dedicated media generation turn', async () => {
+  const { adapter, requests } = createRunTurnAdapter();
+
+  await adapter.continueSession('session-1', '生成一张海报', {
+    skillIds: ['docx'],
+    mediaSelection: {
+      mode: 'image',
+      imageModelId: 'image-model',
+    },
+  });
+
+  const chatSend = requests.find(request => request.method === 'chat.send');
   expect(chatSend?.params.skillFilter).toEqual(['docx']);
 });
 
-test('continueSession uses an empty skill filter when automatic routing declines', async () => {
-  const articleWriter = {
-    id: 'article-writer',
-    name: '公众号文章写作',
-    description: '撰写微信公众号文章',
-  };
-  const shortlistTurnSkills = vi.fn(async () => [articleWriter]);
-  const routeTurnSkill = vi.fn(async () => null);
+test('continueSession preserves an explicitly named media skill over the selected built-in model', async () => {
   const { adapter, requests } = createRunTurnAdapter({
-    skillIndex: [articleWriter],
-    shortlistTurnSkills,
-    routeTurnSkill,
+    skillCatalogSkillKeys: ['qwen-image', 'xlsx'],
   });
 
-  await adapter.continueSession('session-1', '公众号文章这个技能是什么？', {
+  await adapter.continueSession('session-1', '用 qwen-image 技能生成一张小猫图片', {
     skillIds: [],
-    allowAutomaticSkillRouting: true,
+    mediaSelection: {
+      mode: 'image',
+      imageModelId: 'g-image-2',
+    },
   });
 
   const chatSend = requests.find(request => request.method === 'chat.send');
-  expect(chatSend?.params.skillFilter).toEqual([]);
+  expect(chatSend?.params.skillFilter).toEqual(['qwen-image', 'skill-catalog']);
+  expect(chatSend?.params.message).toContain('skill-catalog/INDEX.md');
+  expect(chatSend?.params.message).not.toContain('[Media generation turn instruction]');
+  expect(chatSend?.params.message).not.toContain('You MUST use model "g-image-2"');
+});
+
+test('continueSession keeps the selected built-in model for an ordinary image request', async () => {
+  const { adapter, requests } = createRunTurnAdapter();
+
+  await adapter.continueSession('session-1', '生成一张小猫图片', {
+    skillIds: [],
+    mediaSelection: {
+      mode: 'image',
+      imageModelId: 'g-image-2',
+    },
+  });
+
+  const chatSend = requests.find(request => request.method === 'chat.send');
+  expect(chatSend?.params).not.toHaveProperty('skillFilter');
+  expect(chatSend?.params.message).toContain('[Media generation turn instruction]');
+  expect(chatSend?.params.message).toContain('You MUST use model "g-image-2"');
+});
+
+test('continueSession does not add the catalog to a prewarm turn', async () => {
+  const { adapter, requests } = createRunTurnAdapter();
+
+  await adapter.continueSession('session-1', 'ping', {
+    isPrewarmTurn: true,
+    skillIds: [],
+  });
+
+  const chatSend = requests.find(request => request.method === 'chat.send');
+  expect(chatSend?.params).not.toHaveProperty('skillFilter');
 });
 
 test('native ask_user keeps answers separate when question text is duplicated', async () => {
