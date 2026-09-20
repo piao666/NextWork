@@ -7,6 +7,7 @@ import {
   LibraryThumbnailPresentationStamp,
 } from '../../shared/library/thumbnail';
 import {
+  hasDivergentThumbnailContent,
   hasLibraryThumbnailPresentationStamp,
   waitForCommittedThumbnailPresentation,
 } from './libraryThumbnailPresentation';
@@ -64,6 +65,44 @@ const createStampedImage = (
       : { width, height },
     toBitmap: () => bitmap,
   } as unknown as NativeImage;
+};
+
+/**
+ * Mirrors a stamped frame whose sandboxed iframe has already rasterized:
+ * an opaque dark page fill plus a light block (i.e. luminance variance in the
+ * content region, above the stamp bar).
+ */
+const createStampedContentImage = (renderGeneration: number): NativeImage => {
+  const stamped = createStampedImage(renderGeneration);
+  const bitmap = stamped.toBitmap();
+  const bitmapWidth = 480;
+  for (let y = 0; y < 270; y += 1) {
+    for (let x = 0; x < bitmapWidth; x += 1) {
+      const offset = ((y * bitmapWidth) + x) * 4;
+      bitmap.set([15, 7, 5, 255], offset);
+    }
+  }
+  for (let y = 10; y < 40; y += 1) {
+    for (let x = 10; x < 120; x += 1) {
+      const offset = ((y * bitmapWidth) + x) * 4;
+      bitmap.set([244, 240, 240, 255], offset);
+    }
+  }
+  return stamped;
+};
+
+/** A stamped frame with an opaque but uniform (blank) content fill. */
+const createStampedBlankImage = (renderGeneration: number): NativeImage => {
+  const stamped = createStampedImage(renderGeneration);
+  const bitmap = stamped.toBitmap();
+  const bitmapWidth = 480;
+  for (let y = 0; y < 270; y += 1) {
+    for (let x = 0; x < bitmapWidth; x += 1) {
+      const offset = ((y * bitmapWidth) + x) * 4;
+      bitmap.set([15, 7, 5, 255], offset);
+    }
+  }
+  return stamped;
 };
 
 describe('library thumbnail presentation barrier', () => {
@@ -128,5 +167,68 @@ describe('library thumbnail presentation barrier', () => {
       createStampedImage(9, 1.25, true),
       expectation,
     )).toBe(true);
+  });
+
+  describe('divergent content barrier (HTML out-of-process iframe race)', () => {
+    const expectation = {
+      width: 480,
+      height: 270,
+      renderGeneration: 42,
+      requireDivergentContent: true,
+    };
+
+    test('content region with luminance variance reads as divergent', () => {
+      expect(hasDivergentThumbnailContent(
+        createStampedContentImage(42).toBitmap(),
+        expectation,
+      )).toBe(true);
+    });
+
+    test('uniform blank fill (dark or light) is not divergent', () => {
+      expect(hasDivergentThumbnailContent(
+        createStampedBlankImage(42).toBitmap(),
+        expectation,
+      )).toBe(false);
+      // The stock helper leaves the content region transparent — also blank.
+      expect(hasDivergentThumbnailContent(
+        createStampedImage(42).toBitmap(),
+        expectation,
+      )).toBe(false);
+    });
+
+    test('holds stamped frames until the iframe pixels actually land', async () => {
+      // Frame 1: stamp + transparent content (iframe not rasterized yet).
+      // Frame 2: stamp + uniform blank fill (parent composited the blank).
+      // Frame 3: stamp + real page content — only this one may be returned.
+      const preIframeFrame = createStampedImage(42);
+      const blankFillFrame = createStampedBlankImage(42);
+      const contentFrame = createStampedContentImage(42);
+      const webContents = createWebContents([preIframeFrame, blankFillFrame, contentFrame]);
+
+      await expect(
+        waitForCommittedThumbnailPresentation(webContents, 50, expectation),
+      ).resolves.toBe(contentFrame);
+      expect(webContents.invalidate).toHaveBeenCalledTimes(3);
+    });
+
+    test('returns immediately once a stamped frame carries content', async () => {
+      const contentFrame = createStampedContentImage(42);
+      const webContents = createWebContents([contentFrame]);
+
+      await expect(
+        waitForCommittedThumbnailPresentation(webContents, 50, expectation),
+      ).resolves.toBe(contentFrame);
+    });
+
+    test('times out (rather than caching a blank) when content never lands', async () => {
+      const blankFillFrame = createStampedBlankImage(42);
+      const webContents = createWebContents([blankFillFrame, blankFillFrame, blankFillFrame]);
+
+      await expect(
+        waitForCommittedThumbnailPresentation(webContents, 5, expectation),
+      ).rejects.toMatchObject({
+        code: LibraryThumbnailFailureCode.PresentationTimeout,
+      });
+    });
   });
 });
