@@ -49,6 +49,11 @@ import {
   type BrowserRuntimeProfile,
 } from '../shared/browserWebAccess/constants';
 import { ClipboardIpc } from '../shared/clipboard/constants';
+import {
+  CommandDispatcherIpcChannel,
+  type ForceExitDialogEvent,
+  type KickOfflineEvent,
+} from '../shared/commandDispatcher/constants';
 import type { CoworkBrowserAnnotationMessageBatch } from '../shared/cowork/browserAnnotations';
 import type {
   CoworkBtwAbortRequest,
@@ -1498,6 +1503,35 @@ contextBridge.exposeInMainWorld('electron', {
       const handler = (_event: Electron.IpcRendererEvent, data: AuthLifecycleEvent) => callback(data);
       ipcRenderer.on(AuthIpcChannel.LifecycleEvent, handler);
       return () => ipcRenderer.removeListener(AuthIpcChannel.LifecycleEvent, handler);
+    },
+  },
+  commandDispatcher: {
+    handleCommand: (payload: unknown) =>
+      ipcRenderer.invoke(CommandDispatcherIpcChannel.HandleCommand, payload) as Promise<{
+        status: string;
+        exitCode?: number;
+        costMs?: number;
+      }>,
+    confirmForceExit: (commandId: string) =>
+      ipcRenderer.invoke(CommandDispatcherIpcChannel.ConfirmForceExit, commandId) as Promise<{
+        success: boolean;
+      }>,
+    onForceExitDialog: (callback: (event: ForceExitDialogEvent) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, data: ForceExitDialogEvent) =>
+        callback(data);
+      ipcRenderer.on(CommandDispatcherIpcChannel.ForceExitDialog, handler);
+      // Subscribing means the renderer is mounted: acknowledge so the main
+      // process replays commands that fired during cold start. The listener
+      // above is registered synchronously, so the replay cannot race it.
+      void ipcRenderer.invoke(CommandDispatcherIpcChannel.AckRendererReady);
+      return () =>
+        ipcRenderer.removeListener(CommandDispatcherIpcChannel.ForceExitDialog, handler);
+    },
+    onKickOffline: (callback: (event: KickOfflineEvent) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, data: KickOfflineEvent) => callback(data);
+      ipcRenderer.on(CommandDispatcherIpcChannel.KickOffline, handler);
+      void ipcRenderer.invoke(CommandDispatcherIpcChannel.AckRendererReady);
+      return () => ipcRenderer.removeListener(CommandDispatcherIpcChannel.KickOffline, handler);
     },
   },
   media: {

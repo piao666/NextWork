@@ -1,6 +1,7 @@
 import cronstrue from 'cronstrue/i18n';
 
 import { classifyErrorKey, CoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
+import { isScheduledTaskModelUnavailableError } from '../../../scheduledTask/modelUnavailable';
 import type {
   Schedule,
   ScheduleCron,
@@ -22,7 +23,8 @@ import { sanitizeUserVisibleBrandText } from '../../utils/brandSanitizer';
 import { resolveOpenClawModelRef } from '../../utils/openclawModelRef';
 
 const LOCAL_PROVIDER_PRECHECK_SKIPPED_RE = /local provider endpoint is not reachable/i;
-const CRON_MODEL_ALLOWLIST_RE = /cron payload\.model .* rejected by agents\.defaults\.models allowlist/i;
+// 模型不可用类失败的判定（含 cron allowlist 拒绝）与 main 侧自动重试共用，
+// 见 src/scheduledTask/modelUnavailable.ts。
 // OpenClaw cron 投递前置校验：引擎侧一个可用渠道都没有（常见于任务投递
 // 平台的连接已断开/失效）。原文是一大段带 CLI 指引的英文，用户看不懂，
 // 归类成一句可行动的中文提示。
@@ -40,7 +42,7 @@ export function formatScheduledTaskLastError(lastError: string): string {
   if (LOCAL_PROVIDER_PRECHECK_SKIPPED_RE.test(lastError)) {
     return i18nService.t('scheduledTasksLocalProviderRetrying');
   }
-  if (CRON_MODEL_ALLOWLIST_RE.test(lastError)) {
+  if (isScheduledTaskModelUnavailableError(lastError)) {
     return i18nService.t('scheduledTasksFormValidationModelUnavailable');
   }
   const errorKey = classifyErrorKey(lastError);
@@ -774,12 +776,6 @@ export const taskDisplayStatusLabelKey: Record<TaskDisplayStatus, string> = {
  * access-denied. This is the strongest signal that the model is genuinely
  * dead upstream — the renderer catalog can lag behind the engine.
  */
-function isScheduledTaskModelUnavailableError(lastError: string): boolean {
-  if (CRON_MODEL_ALLOWLIST_RE.test(lastError)) return true;
-  const errorKey = classifyErrorKey(lastError);
-  return errorKey === 'coworkErrorModelNotFound' || errorKey === CoworkErrorI18nKey.ModelAccessDenied;
-}
-
 export function isScheduledTaskModelUnavailable(
   task: ScheduledTask,
   availableModels: Model[],

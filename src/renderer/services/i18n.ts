@@ -25,6 +25,16 @@ const translations: Record<LanguageType, Record<string, string>> = {
     login: '登录',
     inDevelopment: '正在开发中',
 
+    // 管理指令（Command Dispatcher）
+    'commandDispatcher.forceExit.title': '强制下线通知',
+    'commandDispatcher.forceExit.countdown': '{seconds} 秒后自动退出',
+    'commandDispatcher.forceExit.exitNow': '立即退出',
+    'commandDispatcher.kickOffline.newDeviceLogin': '您的账号在新设备登录，如非本人操作请联系管理员',
+    'commandDispatcher.kickOffline.adminAction': '管理员已将您下线',
+    'commandDispatcher.kickOffline.licenseExpired': '您的授权已过期，请续费后重新登录',
+    'commandDispatcher.kickOffline.complianceViolation': '您的账号涉嫌违规操作，已暂时封禁',
+    'commandDispatcher.kickOffline.fallback': '您已被下线，请重新登录',
+
     // 设置
     settings: '设置',
     general: '通用',
@@ -1927,6 +1937,13 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     updateChecking: '检查中...',
     updateUpToDate: '已是最新版本',
     updateCheckFailed: '检查失败',
+    updateNetNameNotResolved: '无法连接更新服务器（域名解析失败），请检查网络后重试',
+    updateNetDisconnected: '网络已断开，请检查网络连接后重试',
+    updateNetTimedOut: '连接更新服务器超时，请检查网络后重试',
+    updateNetConnectionRefused: '更新服务器拒绝连接，请稍后重试',
+    updateNetConnectionReset: '网络连接异常，请检查网络后重试',
+    updateNetProxyFailed: '代理连接失败，请检查代理设置后重试',
+    updateNetErrorGeneric: '网络异常（{detail}），请检查网络后重试',
     coworkStartingSession: '正在启动会话...',
     coworkPreparingEnvironment: '准备环境中，请稍候',
     coworkAddFile: '上传文件',
@@ -2100,6 +2117,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
 
     // Cowork 错误消息
     coworkErrorAuthInvalid: 'API 密钥无效或已过期，请在设置中检查并更新您的 API 密钥。',
+    coworkErrorAuthMissing: '模型凭证未同步成功，请重启应用或重新登录后再试。',
     coworkErrorNextWorkLoginExpired: '登录状态已过期，请重新登录后继续使用 NextWork 套餐模型。',
     coworkErrorOAuthInvalid: 'OAuth 授权已失效或权限不足，请重新授权后重试。',
     coworkErrorModelAccessDenied: '当前账号无权访问该模型，请切换模型或检查服务商账号权限。',
@@ -3912,6 +3930,16 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     myAccount: 'Me',
     login: 'Login',
     inDevelopment: 'In development',
+
+    // Command Dispatcher
+    'commandDispatcher.forceExit.title': 'Forced Sign-Out Notice',
+    'commandDispatcher.forceExit.countdown': 'Exiting automatically in {seconds}s',
+    'commandDispatcher.forceExit.exitNow': 'Exit Now',
+    'commandDispatcher.kickOffline.newDeviceLogin': 'Your account signed in on a new device. Contact an administrator if this was not you.',
+    'commandDispatcher.kickOffline.adminAction': 'An administrator has signed you out.',
+    'commandDispatcher.kickOffline.licenseExpired': 'Your license has expired. Please renew and sign in again.',
+    'commandDispatcher.kickOffline.complianceViolation': 'Your account is temporarily suspended for a policy violation.',
+    'commandDispatcher.kickOffline.fallback': 'You have been signed out. Please sign in again.',
 
     // Settings
     settings: 'Settings',
@@ -5920,6 +5948,13 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     updateChecking: 'Checking...',
     updateUpToDate: 'Up to date',
     updateCheckFailed: 'Check failed',
+    updateNetNameNotResolved: 'Could not reach the update server (name resolution failed). Check your connection and retry.',
+    updateNetDisconnected: 'You appear to be offline. Check your connection and retry.',
+    updateNetTimedOut: 'The update server timed out. Check your connection and retry.',
+    updateNetConnectionRefused: 'The update server refused the connection. Try again later.',
+    updateNetConnectionReset: 'The connection dropped. Check your connection and retry.',
+    updateNetProxyFailed: 'The proxy connection failed. Check your proxy settings and retry.',
+    updateNetErrorGeneric: 'A network error occurred ({detail}). Check your connection and retry.',
     coworkStartingSession: 'Starting session...',
     coworkPreparingEnvironment: 'Preparing environment, please wait',
     coworkAddFile: 'Add File',
@@ -6106,6 +6141,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // Cowork error messages
     coworkErrorAuthInvalid:
       'Invalid or expired API key. Please check and update your API key in settings.',
+    coworkErrorAuthMissing:
+      'Model credentials did not sync. Restart the app or sign in again, then retry.',
     coworkErrorNextWorkLoginExpired:
       'Your login session has expired. Sign in again to continue using NextWork plan models.',
     coworkErrorOAuthInvalid:

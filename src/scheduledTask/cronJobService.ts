@@ -24,6 +24,7 @@ import {
   SessionTarget,
   TaskStatus,
 } from './constants';
+import { isScheduledTaskModelUnavailableError } from './modelUnavailable';
 import type {
   RunFilter,
   Schedule,
@@ -144,6 +145,11 @@ interface CronJobServiceDeps {
   getGatewayClient: () => GatewayClientLike | null;
   ensureGatewayReady: () => Promise<void>;
   appDataName?: string;
+  /** Auto-retry hook for model-unavailable run failures (see field docs). */
+  onModelUnavailableFailure?: (info: {
+    jobId: string;
+    modelRef: string;
+  }) => Promise<boolean>;
 }
 
 /** Delivery routing summary cached per job for synchronous lookups. */
@@ -721,11 +727,22 @@ export class CronJobService {
   private readonly getGatewayClient: () => GatewayClientLike | null;
   private readonly ensureGatewayReady: () => Promise<void>;
   private readonly appDataName: string;
+  /** Optional auto-retry hook: invoked when polling observes a run fail with a
+   *  model-unavailable error. The main process implements the manual-retry
+   *  behavior (refresh server model catalog + force config sync, then re-run
+   *  the job if the model is still listed). */
+  private readonly onModelUnavailableFailure?: (info: {
+    jobId: string;
+    modelRef: string;
+  }) => Promise<boolean>;
   private pollingTimer: ReturnType<typeof setTimeout> | null = null;
   private lastKnownStates: Map<string, string> = new Map();
   private lastKnownRunAtMs: Map<string, number> = new Map();
   private polling = false;
   private firstPollDone = false;
+  /** jobId -> timestamp of the last auto model-retry, used to rate-limit the
+   *  hook so one failing run only triggers one automatic re-run. */
+  private lastModelAutoRetryAtMs: Map<string, number> = new Map();
   /** Synchronous jobId -> name cache, populated during polling. */
   private jobNameCache: Map<string, string> = new Map();
   /** Synchronous jobId → delivery routing cache, populated during polling.
@@ -743,11 +760,16 @@ export class CronJobService {
   /** Fast-poll window after a manual trigger, covering the gap before the
    *  gateway reports the job as running. */
   private static readonly MANUAL_RUN_BOOST_MS = 30_000;
+  /** Cooldown between auto model-retries per job: one failed run triggers at
+   *  most one automatic re-run, and a retry that fails again (model genuinely
+   *  gone) stays quiet for this window instead of looping. */
+  private static readonly MODEL_RETRY_COOLDOWN_MS = 10 * 60_000;
 
   constructor(deps: CronJobServiceDeps) {
     this.getGatewayClient = deps.getGatewayClient;
     this.ensureGatewayReady = deps.ensureGatewayReady;
     this.appDataName = deps.appDataName?.trim() || 'NextWork';
+    this.onModelUnavailableFailure = deps.onModelUnavailableFailure;
   }
 
   /**
@@ -1122,6 +1144,7 @@ export class CronJobService {
     }
     this.lastKnownStates.clear();
     this.lastKnownRunAtMs.clear();
+    this.lastModelAutoRetryAtMs.clear();
     this.jobNameCache.clear();
     this.jobDeliveryCache.clear();
     this.runningJobIds.clear();
@@ -1184,6 +1207,7 @@ export class CronJobService {
           if (previousHash !== undefined) {
             const task = mapGatewayJob(job);
             this.emitStatusUpdate(task.id, task.state);
+            this.maybeAutoRetryModelUnavailable(job, task);
           }
         }
 
@@ -1241,6 +1265,29 @@ export class CronJobService {
       if (!window.isDestroyed()) {
         window.webContents.send(IpcChannel.Refresh);
       }
+    });
+  }
+
+  /**
+   * Mirror the manual retry path when a run fails with a model-unavailable
+   * error: the engine's config-synced allowlist can lag behind the server
+   * model catalog, so engine-triggered runs keep failing while a manual retry
+   * (which refreshes the catalog + syncs config first) succeeds. Hand the job
+   * to the hook once per cooldown window so the system performs that retry
+   * itself; a genuinely dead model is left to the existing UI guidance.
+   */
+  private maybeAutoRetryModelUnavailable(job: GatewayJob, task: ScheduledTask): void {
+    const hook = this.onModelUnavailableFailure;
+    if (!hook || !job.enabled) return;
+    const lastError = task.state.lastError;
+    if (!lastError || !isScheduledTaskModelUnavailableError(lastError)) return;
+    const modelRef = task.payload.kind === 'agentTurn' ? task.payload.model?.trim() || '' : '';
+    if (!modelRef) return;
+    const lastRetryAtMs = this.lastModelAutoRetryAtMs.get(job.id) ?? 0;
+    if (Date.now() - lastRetryAtMs < CronJobService.MODEL_RETRY_COOLDOWN_MS) return;
+    this.lastModelAutoRetryAtMs.set(job.id, Date.now());
+    void hook({ jobId: job.id, modelRef }).catch(error => {
+      console.warn('[CronJobService] model-unavailable auto retry failed:', job.id, error);
     });
   }
 }

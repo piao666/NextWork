@@ -5,7 +5,6 @@ vi.mock('electron', () => ({
 }));
 
 import {
-  rankTurnSkillCandidates,
   routeTurnSkill,
   shortlistTurnSkills,
   type TurnSkillIndexEntry,
@@ -17,19 +16,6 @@ const index: TurnSkillIndexEntry[] = [
   { id: 'meeting-notes', name: 'Meeting notes', description: 'Turn meeting transcripts into action items' },
   { id: 'poster-maker', name: '海报制作', description: '设计活动宣传海报' },
 ];
-
-describe('rankTurnSkillCandidates', () => {
-  test('recalls Chinese and English skills from lightweight metadata', () => {
-    expect(rankTurnSkillCandidates('帮我写一篇公众号文章', index)[0]?.id).toBe('article-writer');
-    expect(rankTurnSkillCandidates('Create action items from these meeting transcripts', index)[0]?.id)
-      .toBe('meeting-notes');
-  });
-
-  test('returns at most three candidates and avoids unrelated ordinary questions', () => {
-    expect(rankTurnSkillCandidates('帮我制作并润色分析宣传文章和海报', index)).toHaveLength(3);
-    expect(rankTurnSkillCandidates('解释一下光合作用', index)).toEqual([]);
-  });
-});
 
 describe('routeTurnSkill', () => {
   const candidates = index.slice(0, 3);
@@ -116,6 +102,36 @@ describe('shortlistTurnSkills', () => {
     expect(requestBody.enable_thinking).toBe(false);
     expect(requestBody.messages[1].content).not.toContain('SKILL.md');
     expect(requestBody.messages[1].content).not.toContain('skillPath');
+    const routerInput = JSON.parse(requestBody.messages[1].content);
+    expect(routerInput.skills).toEqual(index);
+  });
+
+  test('keeps index entries compact without removing any enabled skill', async () => {
+    const compactIndex = [
+      ...index,
+      {
+        id: 'long-description',
+        name: 'Long\nSkill',
+        description: `First line.\n${'x'.repeat(500)}`,
+      },
+    ];
+    const fetchFn = vi.fn(async () => new Response(JSON.stringify({
+      choices: [{ message: { content: '{"candidateIds":[]}' } }],
+    }), { status: 200 }));
+
+    await shortlistTurnSkills({
+      prompt: '一个与技能名称没有字面重合的需求',
+      index: compactIndex,
+      port: 1234,
+      model: 'router-model',
+      fetchFn: fetchFn as typeof fetch,
+    });
+
+    const requestBody = JSON.parse(fetchFn.mock.calls[0]?.[1]?.body as string);
+    const routerInput = JSON.parse(requestBody.messages[1].content);
+    expect(routerInput.skills).toHaveLength(compactIndex.length);
+    expect(routerInput.skills.at(-1).name).toBe('Long Skill');
+    expect(routerInput.skills.at(-1).description).toHaveLength(320);
   });
 
   test('rejects unknown ids, removes duplicates, and caps candidates at three', async () => {

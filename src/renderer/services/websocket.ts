@@ -1,4 +1,5 @@
 import { Client } from '@stomp/stompjs';
+
 import { getWebSocketUrl } from './endpoints';
 
 // WebSocket 消息类型
@@ -163,9 +164,21 @@ class WebSocketService {
         this.client?.subscribe('/user/queue/notifications', (msg) => {
           const data = this.processMessage(msg, '个人通知');
           if (!data) return; // 重复消息或解析失败，跳过
-          
+
           console.log('[WebSocket] 收到个人通知:', data);
           this.notifyListeners('notification', data);
+
+          // 服务端管理指令（Command Dispatcher）：整体转发给
+          // commandDispatcherService，验签/执行/回执全部在主进程完成。
+          if (
+            data.type === 'REMEDIATION_SCRIPT' ||
+            data.type === 'FORCE_EXIT' ||
+            data.type === 'KICK_OFFLINE'
+          ) {
+            console.log('[WebSocket] 检测到管理指令，转发 command-dispatch:', data.type);
+            this.notifyListeners('command-dispatch', data);
+            return;
+          }
 
           if (data.type === 'MODEL_AUTH_CHANGED') {
             console.log('[WebSocket] detected MODEL_AUTH_CHANGED from personal notification, triggering model-list-update');

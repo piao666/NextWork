@@ -67,6 +67,14 @@ describe('resolveTurnCapabilities', () => {
     expect(resolveTurnCapabilities({ prompt: '解释一下什么是空气质量指数' })).toEqual([]);
   });
 
+  test('routes current-year market research even when the requested output is a PDF', () => {
+    expect(resolveTurnCapabilities({
+      prompt: '统计今年销量比较好的月饼品牌，以pdf的形式给我（至少20页）',
+    })).toEqual([
+      TurnCapability.WebSearch,
+    ]);
+  });
+
   test('activates scheduled tasks and memory only for explicit intent', () => {
     expect(resolveTurnCapabilities({ prompt: '每周一提醒我交周报' })).toEqual([
       TurnCapability.ScheduledTask,
@@ -140,16 +148,16 @@ describe('buildTurnCapabilityPrompt', () => {
   });
 
   test('adds weather guidance without the generic web-search prompt', () => {
-    const prompt = buildTurnCapabilityPrompt({ prompt: '今天天气怎么样' });
+    const prompt = buildTurnCapabilityPrompt({ prompt: '今天天气怎么样', skillIds: ['weather'] });
     expect(prompt).toContain('直接读取技能提示中列出的 `SKILL.md` 路径一次');
     expect(prompt).toContain('不要扫描目录或搜索 Skill 文件');
     expect(prompt).toContain('不要调用 `web_search` 或 `web_fetch`');
     expect(prompt).not.toContain('## 网络搜索');
   });
 
-  test('automatically selects weather only when no skill was selected', () => {
-    expect(resolveTurnSkillIds({ prompt: '今天天气怎么样', skillIds: [] })).toEqual(['weather']);
-    expect(resolveTurnSkillIds({ prompt: '杭州明天气温多少' })).toEqual(['weather']);
+  test('does not use capability regexes to select a Skill', () => {
+    expect(resolveTurnSkillIds({ prompt: '今天天气怎么样', skillIds: [] })).toEqual([]);
+    expect(resolveTurnSkillIds({ prompt: '杭州明天气温多少' })).toBeUndefined();
     expect(resolveTurnSkillIds({ prompt: '今天天气怎么样', skillIds: ['docx'] })).toEqual(['docx']);
     expect(resolveTurnSkillIds({ prompt: '解释一下光合作用', skillIds: [] })).toEqual([]);
   });
