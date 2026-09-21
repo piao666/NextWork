@@ -195,6 +195,7 @@ import type { ShellOpenFailureReason as ShellOpenFailureReasonType } from '../sh
 import { type ShellGetBrowserAppsInput, ShellIpc, ShellOpenFailureReason } from '../shared/shell/constants';
 import { AgentManager } from './agentManager';
 import { APP_NAME, APP_USER_MODEL_ID, DB_FILENAME, DEEP_LINK_PROTOCOLS, PRODUCT_NAME } from './appConstants';
+import { applyMacAppMenu } from './appMenu';
 import { createLocalFileProtocolResponse } from './artifactLocalFileProtocol';
 import { authQuotaGateStateFromQuota, AuthSubscriptionStatus, createDefaultAuthQuotaGateState, normalizeAuthQuota } from './authQuota';
 import { type AutoLaunchStatus, getAutoLaunchStatus, isAutoLaunched, setAutoLaunchEnabled } from './autoLaunchManager';
@@ -5499,11 +5500,11 @@ const showSystemMenu = (position?: { x?: number; y?: number }) => {
 
   const isMaximized = mainWindow.isMaximized();
   const menu = Menu.buildFromTemplate([
-    { label: 'Restore', enabled: isMaximized, click: () => mainWindow.restore() },
-    { role: 'minimize' },
-    { label: 'Maximize', enabled: !isMaximized, click: () => mainWindow.maximize() },
+    { label: t('windowMenuRestore'), enabled: isMaximized, click: () => mainWindow.restore() },
+    { role: 'minimize', label: t('windowMenuMinimize') },
+    { label: t('windowMenuMaximize'), enabled: !isMaximized, click: () => mainWindow.maximize() },
     { type: 'separator' },
-    { role: 'close' },
+    { role: 'close', label: t('windowMenuClose') },
   ]);
 
   menu.popup({
@@ -16471,6 +16472,9 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       // Initialize main-process i18n from stored language before creating UI elements.
       const initLang = getStore().get<{ language?: string }>('app_config')?.language;
       setLanguage(initLang === 'en' ? 'en' : 'zh');
+      // macOS 的应用菜单是应用级的，窗口上的 setMenu(null) 管不到它：不显式设置就会
+      // 挂上 Electron 内置的英文默认菜单（Electron/File/Edit/View/Window）。
+      applyMacAppMenu({ productName: PRODUCT_NAME, isDev });
       // 窗口就绪后创建系统托盘
       createTray(() => mainWindow);
 
@@ -17517,12 +17521,13 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     );
     getStore().onDidChange<AppConfigSettings>('app_config', (newConfig, oldConfig) => {
       updateTitleBarOverlay();
-      // 仅在语言变更时刷新托盘菜单文本
+      // 仅在语言变更时刷新托盘菜单与应用菜单文本
       const currentLanguage = newConfig?.language;
       if (currentLanguage !== lastLanguage) {
         lastLanguage = currentLanguage;
         setLanguage(currentLanguage === 'en' ? 'en' : 'zh');
         updateTrayMenu(() => mainWindow);
+        applyMacAppMenu({ productName: PRODUCT_NAME, isDev });
       }
 
       const previousUseSystemProxy = oldConfig
