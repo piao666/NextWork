@@ -234,7 +234,7 @@ describe('htmlShareClient', () => {
       async (url, options) => {
         requestedUrl = url;
         requestedMethod = options?.method || '';
-        return new Response(JSON.stringify({ code: 0, data: null }), {
+        return new Response(JSON.stringify({ code: 200, message: '操作成功' }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         });
@@ -246,6 +246,19 @@ describe('htmlShareClient', () => {
       'https://lobsterai-server.inner.youdao.com/api/html-shares/shr_file%2Fwith%20space/permanent',
     );
     expect(requestedMethod).toBe('DELETE');
+    expect(result).toEqual({ success: true, httpStatus: 200 });
+  });
+
+  test('treats an already-deleted share as success so a retry stays idempotent', async () => {
+    const result = await deleteHtmlSharePermanently(
+      'https://lobsterai-server.inner.youdao.com',
+      async () => new Response(JSON.stringify({
+        code: 41302,
+        message: '分享不存在',
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } }),
+      'shr_gone',
+    );
+
     expect(result).toEqual({ success: true, httpStatus: 200 });
   });
 

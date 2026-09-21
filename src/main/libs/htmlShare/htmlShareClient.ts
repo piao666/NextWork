@@ -539,7 +539,12 @@ export async function deleteHtmlSharePermanently(
     { method: 'DELETE' },
   );
   const payload = (await response.json().catch((): null => null)) as HtmlShareApiResponse | null;
-  if (!response.ok || payload?.code !== 0) {
+  // nextclaw-server 的 HTTP 状态恒为 200（业务错误也走 200 + 信封 code），
+  // 成败只看 StandardResponse 信封的成功码 200，不能用 response.ok/response.status 判定。
+  const deleted = response.ok && isEnvelopeOk(payload);
+  // 41302 = 不存在 / 非本人 / 已删过：重删幂等，按"已删除"的成功结果处理。
+  const alreadyGone = response.ok && payload?.code === HtmlShareErrorCode.PermanentDeleteMissing;
+  if (!deleted && !alreadyGone) {
     return {
       success: false,
       error: payload?.message || `Share deletion failed: ${response.status}`,

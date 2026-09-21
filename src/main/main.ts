@@ -9447,7 +9447,7 @@ const serverBaseUrl = getAppBackendBaseUrl();
     try {
       const id = sanitizeHtmlShareString(shareId, 'shareId', 64);
       return await deleteHtmlSharePermanently(
-        getServerApiBaseUrl(),
+        getShareApiBaseUrl(),
         fetchWithAuth,
         id,
       );
