@@ -142,6 +142,7 @@ import LibraryCloudView from './LibrarySharedFilesView';
 import { groupLibraryItemsByTask } from './libraryTaskGrouping';
 import LibraryThumbnail from './LibraryThumbnail';
 import LibraryVirtualizedGroups, {
+  LIBRARY_GRID_STYLE,
   type LibraryDateGroup,
 } from './LibraryVirtualizedGroups';
 import {
@@ -183,10 +184,7 @@ type CardDetailLoadState =
   | { status: typeof CardDetailLoadStatus.Ready; data: LibraryLocalDetailData }
   | { status: typeof CardDetailLoadStatus.Error };
 
-const LIBRARY_GRID_CLASSNAME = 'grid justify-start gap-3';
-const LIBRARY_GRID_STYLE: React.CSSProperties = {
-  gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 240px), 264px))',
-};
+const LIBRARY_GRID_CLASSNAME = 'grid justify-start';
 const EMPTY_LOCAL: LibraryLocalListData = {
   protocolVersion: LibraryLocalProtocol.Version,
   sort: LibraryLocalSort.RecentTask,
