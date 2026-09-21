@@ -814,6 +814,8 @@ const OpenClawHistoryRole = {
  * (which adds the tried-model list and re-uses the original payload). */
 type RunTurnOptions = {
   skipInitialUserMessage?: boolean;
+  /** Internal loop guard for retrying a terminal response with no visible content or tool work. */
+  emptyResponseRetryAttempt?: number;
   /** Marks the turn as the hidden prewarm ping (guards the abort timer). */
   isPrewarmTurn?: boolean;
   /** Opt in to the adapter-level city-clarification gate (app cowork turns only). */
@@ -852,6 +854,8 @@ type ActiveTurn = {
    * session.id and killed the user's in-flight weather run.
    */
   isPrewarmTurn?: boolean;
+  /** Number of app-level pure-empty response retries already attempted for this user turn. */
+  emptyResponseRetryAttempt?: number;
   /**
    * Auto-mode failover re-send payload (2026-09-17 leader decision ①: a
    * disabled/overloaded model must switch candidates and retry, not surface
@@ -2672,6 +2676,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   private static readonly TERMINAL_BTW_RUN_ID_LIMIT = 1000;
   private static readonly LIFECYCLE_ERROR_FALLBACK_DELAY_MS = 20_000;
   private static readonly CHAT_FINAL_COMPLETION_GRACE_MS = 800;
+  private static readonly EMPTY_RESPONSE_RETRY_LIMIT = 1;
   private static readonly PLAN_MODE_RECOVERY_FOLLOWUP_GRACE_MS = 15_000;
   private static readonly TOOL_USE_FINAL_LIFECYCLE_END_GRACE_MS = 45_000;
   private static readonly SILENT_MAINTENANCE_FOLLOWUP_GRACE_MS = 60_000;
@@ -6327,6 +6332,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       turnToken,
       planMode,
       isPrewarmTurn: options.isPrewarmTurn === true,
+      emptyResponseRetryAttempt: options.emptyResponseRetryAttempt ?? 0,
       // Re-send payload for the auto failover path (2026-09-17): real turns
       // only — the prewarm ping never fails a user turn over. The options
       // object is reused verbatim on re-send; skipInitialUserMessage is
@@ -11414,6 +11420,35 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         console.warn(`[OpenClawRuntime] thinking-only response detected after waiting for follow-up in session ${sessionId}.`);
       }
     }
+    if (
+      !turn.planMode
+      && !turn.currentText.trim()
+      && !turn.currentAssistantSegmentText.trim()
+      && !this.hasTurnToolWork(sessionId, turn)
+      && !turn.hasContextMaintenanceTool
+      && !turn.hasContextCompactionEvent
+      && !turn.pendingRecoverableFollowup
+      && !turn.pendingOpenClawRetry
+    ) {
+      // The gateway can commit chat.history shortly after chat.final. Recheck
+      // once at the end of the grace window before starting a fresh run.
+      await this.syncFinalAssistantWithHistory(sessionId, turn, { requireActiveTurn: true });
+      if (this.activeTurns.get(sessionId) !== turn || turn.stopRequested) return;
+
+      const recoveredText = turn.currentAssistantSegmentText.trim() || turn.currentText.trim();
+      if (
+        !recoveredText
+        && !this.hasTurnToolWork(sessionId, turn)
+        && !turn.hasContextMaintenanceTool
+        && !turn.hasContextCompactionEvent
+        && !turn.pendingRecoverableFollowup
+        && !turn.pendingOpenClawRetry
+      ) {
+        if (this.retryPureEmptyResponse(sessionId, turn)) return;
+        this.failPureEmptyResponse(sessionId, turn);
+        return;
+      }
+    }
     if (turn.finalCompletionAllowLateContinuation) {
       turn.allowRecentlyClosedRunRetryReopenOnCleanup = true;
     }
@@ -11425,6 +11460,74 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     this.emit('complete', sessionId, runId);
     this.cleanupSessionTurn(sessionId);
     this.resolveTurn(sessionId);
+  }
+
+  private retryPureEmptyResponse(sessionId: string, turn: ActiveTurn): boolean {
+    if (
+      turn.isPrewarmTurn
+      || (turn.emptyResponseRetryAttempt ?? 0) >= OpenClawRuntimeAdapter.EMPTY_RESPONSE_RETRY_LIMIT
+      || this.stoppedSessions.has(sessionId)
+      || this.manuallyStoppedSessions.has(sessionId)
+    ) {
+      return false;
+    }
+
+    const resendPayload = turn.autoFailover;
+    if (!resendPayload) return false;
+
+    const nextAttempt = (turn.emptyResponseRetryAttempt ?? 0) + 1;
+    const recoveryPrompt = buildTurnRecoveryPrompt(resendPayload.prompt);
+    console.warn(
+      '[OpenClawRuntime] retrying a terminal response with no visible content.',
+      `sessionId=${sessionId}`,
+      `runId=${turn.runId}`,
+      `attempt=${nextAttempt}/${OpenClawRuntimeAdapter.EMPTY_RESPONSE_RETRY_LIMIT}`,
+    );
+
+    this.cleanupSessionTurn(sessionId);
+    this.resolveTurn(sessionId);
+    this.store.updateSession(sessionId, { status: 'running' });
+    this.emitSessionStatus(sessionId, 'running');
+    void this.runTurn(sessionId, recoveryPrompt, {
+      ...resendPayload.options,
+      skipInitialUserMessage: true,
+      emptyResponseRetryAttempt: nextAttempt,
+    }).catch((retryError) => {
+      const retryMessage = retryError instanceof Error ? retryError.message : String(retryError);
+      console.error(
+        `[OpenClawRuntime] pure-empty response retry failed for session ${sessionId}:`,
+        retryError,
+      );
+      if (this.store.getSession(sessionId)?.status !== 'error') {
+        this.store.updateSession(sessionId, { status: 'error' });
+        this.emit('error', sessionId, retryMessage);
+      }
+    });
+    return true;
+  }
+
+  private failPureEmptyResponse(sessionId: string, turn: ActiveTurn): void {
+    const emptyResponseMessage = t('taskEmptyModelResponse');
+    console.warn(
+      '[OpenClawRuntime] terminal model response remained empty and cannot be retried.',
+      `sessionId=${sessionId}`,
+      `runId=${turn.runId}`,
+      `retryAttempt=${turn.emptyResponseRetryAttempt ?? 0}`,
+    );
+    this.store.updateSession(sessionId, { status: 'error' });
+    const errorMessage = this.store.addMessage(sessionId, {
+      type: 'system',
+      content: emptyResponseMessage,
+      metadata: {
+        error: emptyResponseMessage,
+        reason: 'empty_model_response',
+        retryAttempt: turn.emptyResponseRetryAttempt ?? 0,
+      },
+    });
+    this.emit('message', sessionId, errorMessage);
+    this.emit('error', sessionId, emptyResponseMessage);
+    this.cleanupSessionTurn(sessionId);
+    this.rejectTurn(sessionId, new Error(emptyResponseMessage));
   }
 
   private async recoverPlanModeAfterSafetyAbort(sessionId: string, turn: ActiveTurn): Promise<void> {

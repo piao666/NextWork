@@ -4621,6 +4621,7 @@ function createActiveTurn(sessionId: string, sessionKey: string, runId: string) 
     runId,
     model: '',
     turnToken: 1,
+    emptyResponseRetryAttempt: 0,
     startedAtMs: 1,
     knownRunIds: new Set([runId]),
     assistantMessageId: undefined,
@@ -7641,6 +7642,157 @@ test('chat final completes after the retry grace window', async () => {
   } finally {
     vi.useRealTimers();
   }
+});
+
+test('pure empty chat final retries once after the completion grace window', async () => {
+  vi.useFakeTimers();
+  try {
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: 'summarize the dashboard method', timestamp: 1, metadata: {} },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    const turn = createActiveTurn(session.id, sessionKey, 'run-empty-first');
+    turn.autoFailover = {
+      prompt: 'summarize the dashboard method',
+      options: {},
+      triedModels: [],
+    };
+    const retryAdapter = adapter as unknown as {
+      runTurn(sessionId: string, prompt: string, options: Record<string, unknown>): Promise<void>;
+      syncFinalAssistantWithHistory(): Promise<void>;
+    };
+    const runTurnSpy = vi.spyOn(retryAdapter, 'runTurn').mockResolvedValue();
+    vi.spyOn(retryAdapter, 'syncFinalAssistantWithHistory').mockResolvedValue();
+    const completeSpy = vi.fn();
+    const errorSpy = vi.fn();
+
+    session.status = 'running';
+    adapter.on('complete', completeSpy);
+    adapter.on('error', errorSpy);
+    adapter.activeTurns.set(session.id, turn);
+    adapter.sessionIdByRunId.set(turn.runId, session.id);
+
+    adapter.handleChatEvent({
+      state: 'final',
+      runId: turn.runId,
+      sessionKey,
+      message: { role: 'assistant', content: '' },
+    }, 1);
+    await Promise.resolve();
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(800);
+
+    expect(runTurnSpy).toHaveBeenCalledOnce();
+    expect(runTurnSpy).toHaveBeenCalledWith(
+      session.id,
+      expect.stringContaining('summarize the dashboard method'),
+      expect.objectContaining({
+        skipInitialUserMessage: true,
+        emptyResponseRetryAttempt: 1,
+      }),
+    );
+    expect(session.status).toBe('running');
+    expect(completeSpy).not.toHaveBeenCalled();
+    expect(errorSpy).not.toHaveBeenCalled();
+    expect(session.messages.some(message => message.metadata?.reason === 'empty_model_response')).toBe(false);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('pure empty chat final fails visibly after its single automatic retry', async () => {
+  vi.useFakeTimers();
+  try {
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: 'summarize the dashboard method', timestamp: 1, metadata: {} },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    const turn = createActiveTurn(session.id, sessionKey, 'run-empty-retry');
+    turn.emptyResponseRetryAttempt = 1;
+    turn.autoFailover = {
+      prompt: 'summarize the dashboard method',
+      options: { emptyResponseRetryAttempt: 1 },
+      triedModels: [],
+    };
+    const retryAdapter = adapter as unknown as {
+      runTurn(sessionId: string, prompt: string, options: Record<string, unknown>): Promise<void>;
+      syncFinalAssistantWithHistory(): Promise<void>;
+    };
+    const runTurnSpy = vi.spyOn(retryAdapter, 'runTurn').mockResolvedValue();
+    vi.spyOn(retryAdapter, 'syncFinalAssistantWithHistory').mockResolvedValue();
+    const completeSpy = vi.fn();
+    const errorSpy = vi.fn();
+
+    session.status = 'running';
+    adapter.on('complete', completeSpy);
+    adapter.on('error', errorSpy);
+    adapter.activeTurns.set(session.id, turn);
+    adapter.sessionIdByRunId.set(turn.runId, session.id);
+
+    adapter.handleChatEvent({
+      state: 'final',
+      runId: turn.runId,
+      sessionKey,
+      message: { role: 'assistant', content: '' },
+    }, 1);
+    await Promise.resolve();
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(800);
+
+    expect(runTurnSpy).not.toHaveBeenCalled();
+    expect(completeSpy).not.toHaveBeenCalled();
+    expect(errorSpy).toHaveBeenCalledWith(session.id, t('taskEmptyModelResponse'));
+    expect(session.status).toBe('error');
+    expect(session.messages.at(-1)).toMatchObject({
+      type: 'system',
+      metadata: {
+        reason: 'empty_model_response',
+        retryAttempt: 1,
+      },
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('pure empty completion does not retry when final history reveals context maintenance', async () => {
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: 'continue the task', timestamp: 1, metadata: {} },
+  ]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  const turn = createActiveTurn(session.id, sessionKey, 'run-empty-maintenance');
+  turn.autoFailover = {
+    prompt: 'continue the task',
+    options: {},
+    triedModels: [],
+  };
+  const retryAdapter = adapter as unknown as {
+    runTurn(sessionId: string, prompt: string, options: Record<string, unknown>): Promise<void>;
+    syncFinalAssistantWithHistory(): Promise<void>;
+  };
+  const runTurnSpy = vi.spyOn(retryAdapter, 'runTurn').mockResolvedValue();
+  vi.spyOn(retryAdapter, 'syncFinalAssistantWithHistory').mockImplementation(async () => {
+    turn.hasContextMaintenanceTool = true;
+  });
+  const completeSpy = vi.fn();
+  const errorSpy = vi.fn();
+
+  session.status = 'running';
+  adapter.on('complete', completeSpy);
+  adapter.on('error', errorSpy);
+  adapter.activeTurns.set(session.id, turn);
+  adapter.latestTurnTokenBySession.set(session.id, turn.turnToken);
+
+  await adapter.completeDeferredChatFinalNow(session.id, turn, turn.runId);
+
+  expect(runTurnSpy).not.toHaveBeenCalled();
+  expect(errorSpy).not.toHaveBeenCalled();
+  expect(completeSpy).toHaveBeenCalledWith(session.id, turn.runId);
+  expect(session.status).toBe('completed');
+  expect(session.messages.some(message => message.metadata?.reason === 'empty_model_response')).toBe(false);
 });
 
 test('chat final completion is postponed when the same run continues streaming', async () => {
