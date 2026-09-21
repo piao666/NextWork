@@ -2873,6 +2873,13 @@ export class OpenClawConfigSync {
           model: {
             primary: primaryModel,
           },
+          // 引擎 sticky-model-selection 会把路由每轮升档的 sessions.patch
+          // 提升写进 agent 配置，与 app 侧 syncOpenClawConfig 并发改写同一份
+          // 文件，引擎 reload 互相 supersede → 正在跑的 turn 抛
+          // "prepared model runtime plugin generation was superseded"(2026-09-21)。
+          // 'session' 命中引擎 sessions-patch-model-selection.ts 的守卫，
+          // 直接 return 不落笔；UI 手选模型走 app 自己的 updateAgent，不受影响。
+          modelSelectionScope: 'session',
           // 图片理解兜底：纯文本模型（qwen3.7-max 等）收到图后引擎会 offload 成
           // `[media attached: media://...]`（不报错），但模型真去调 image 工具读它
           // 时需要一个理解模型，否则抛 No image model configured（见
