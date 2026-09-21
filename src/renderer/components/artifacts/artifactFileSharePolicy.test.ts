@@ -211,37 +211,13 @@ describe('artifactFileSharePolicy', () => {
     expect(request?.legacyResultUrl).toBe(artifact.remoteUrl);
   });
 
-  test('never shares a local service without a project directory', () => {
-    const artifact = makeArtifact(ArtifactTypeValue.LocalService, {
+  test('never shares local service artifacts', () => {
+    // Local services are not file artifacts: the card offers no share entry,
+    // with or without a known project directory or a session working directory.
+    const withoutDirectory = makeArtifact(ArtifactTypeValue.LocalService, {
       url: 'http://127.0.0.1:8123/index.html',
     });
-
-    expect(getArtifactFileShareSourceType(artifact)).toBeNull();
-    expect(isArtifactFileShareable(artifact)).toBe(false);
-    expect(buildArtifactFileShareRequest(artifact, 'fallback-session', 'Share')).toBeNull();
-  });
-
-  test('falls back to the session working directory for a local service share', () => {
-    // Artifacts registered from a preview server can lack a stored project
-    // directory; the card shows (and now shares) the session cwd instead.
-    const artifact = makeArtifact(ArtifactTypeValue.LocalService, {
-      url: 'http://127.0.0.1:8123/index.html',
-    });
-    const context = { localServiceDirectory: 'C:\\Users\\cy599\\NextWork\\project' };
-
-    expect(isArtifactFileShareable(artifact, context)).toBe(true);
-    expect(
-      buildArtifactFileShareRequest(artifact, 'fallback-session', 'Share', context),
-    ).toMatchObject({
-      source: ArtifactFileShareRequestSource.HtmlFile,
-      sourceType: HtmlShareSourceType.HtmlFile,
-      lookupKey: 'html_file:file:c:/users/cy599/nextwork/project/index.html',
-      filePath: 'C:\\Users\\cy599\\NextWork\\project/index.html',
-    });
-  });
-
-  test('shares a local service project as its entry HTML file', () => {
-    const artifact = makeArtifact(ArtifactTypeValue.LocalService, {
+    const withDirectory = makeArtifact(ArtifactTypeValue.LocalService, {
       url: 'http://127.0.0.1:8123/index.html',
       localService: {
         url: 'http://127.0.0.1:8123/index.html',
@@ -249,19 +225,11 @@ describe('artifactFileSharePolicy', () => {
         projectDirectory: 'C:\\Users\\dev\\project',
       },
     });
-
-    expect(getArtifactFileShareSourceType(artifact)).toBe(HtmlShareSourceType.HtmlFile);
-    expect(isArtifactFileShareable(artifact)).toBe(true);
-    expect(buildArtifactFileShareRequest(artifact, 'fallback-session', 'Share')).toEqual({
-      source: ArtifactFileShareRequestSource.HtmlFile,
-      sourceType: HtmlShareSourceType.HtmlFile,
-      sessionId: 'session-1',
-      artifactId: 'artifact-1',
-      lookupKey: 'html_file:file:c:/users/dev/project/index.html',
-      filePath: 'C:\\Users\\dev\\project/index.html',
-      title: 'Artifact title',
-      accessMode: HtmlShareAccessMode.Code,
-    });
+    for (const artifact of [withoutDirectory, withDirectory]) {
+      expect(getArtifactFileShareSourceType(artifact)).toBeNull();
+      expect(isArtifactFileShareable(artifact)).toBe(false);
+      expect(buildArtifactFileShareRequest(artifact, 'fallback-session', 'Share')).toBeNull();
+    }
   });
 
   test('rejects missing and whitespace-only inline sources', () => {

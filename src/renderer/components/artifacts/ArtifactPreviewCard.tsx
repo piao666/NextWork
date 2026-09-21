@@ -32,6 +32,25 @@ const AppIcon: React.FC<{ className?: string }> = ({ className }) => (
   </svg>
 );
 
+/**
+ * Reserves the share button's footprint on cards that have no share entry, so
+ * the open action stays aligned across every card in a session. The real button
+ * is mirrored invisibly instead of using a fixed-width spacer because its
+ * minimum width still grows with longer translations.
+ */
+const ShareButtonPlaceholder: React.FC = () => (
+  <span
+    aria-hidden="true"
+    className="invisible inline-flex h-9 min-w-[82px] flex-shrink-0 items-center justify-center gap-1.5 rounded-lg border-[0.5px] border-[#B5B5B5] bg-transparent px-3 text-sm font-medium"
+  >
+    <i
+      className="iconfont icon-NC_icon_dakaixinyeqian"
+      style={{ fontSize: 16, lineHeight: 1 }}
+    />
+    <span>{t('htmlShare')}</span>
+  </span>
+);
+
 function normalizeFilePath(filePath: string): string {
   let normalized = filePath;
   if (normalized.startsWith('file:///')) {
@@ -395,17 +414,13 @@ const ArtifactPreviewCard: React.FC<ArtifactPreviewCardProps> = ({
     void artifactFileShare?.openShare(artifact, {
       source: ArtifactPreviewActionSource.ConversationArtifactCard,
       entryPoint: ArtifactPublishEntryPoint.PreviewCard,
-      localServiceDirectory,
     });
-  }, [artifact, artifactFileShare, localServiceDirectory]);
+  }, [artifact, artifactFileShare]);
 
   const descriptor = getPreviewCardDescriptor(artifact);
   const supportsOpenMenu = descriptor.supportsOpenMenu;
-  // 本地服务卡片走"分享"（分享项目目录的入口 index.html，目录与卡片展示
-  // 一样做会话工作目录回退），部署入口已于 2026-09-03 下线。
-  const canShare = ENABLE_OFFICIAL_SHARE_ENTRY &&
-    Boolean(artifactFileShare) &&
-    isArtifactFileShareable(artifact, { localServiceDirectory });
+  const shareEntryAvailable = ENABLE_OFFICIAL_SHARE_ENTRY && Boolean(artifactFileShare);
+  const canShare = shareEntryAvailable && isArtifactFileShareable(artifact);
   const cardClassName = 'artifact-preview-card-row group flex min-h-[66px] items-center gap-3 px-4 py-3 transition-colors w-full text-left';
   const iconClassName = 'h-full w-full';
   const localServiceUrl = artifact.type === ArtifactTypeValue.LocalService
@@ -478,7 +493,7 @@ const ArtifactPreviewCard: React.FC<ArtifactPreviewCardProps> = ({
           />
           <span>{t('artifactPreviewCardOpenWith')}</span>
         </button>
-        {canShare && (
+        {canShare ? (
           <button
             type="button"
             onClick={handleShareClick}
@@ -492,7 +507,9 @@ const ArtifactPreviewCard: React.FC<ArtifactPreviewCardProps> = ({
             />
             <span>{t('htmlShare')}</span>
           </button>
-        )}
+        ) : shareEntryAvailable ? (
+          <ShareButtonPlaceholder />
+        ) : null}
         {dropdownOpen && (
           <OpenDropdown
             anchorRef={dropdownAnchorRef as React.RefObject<HTMLElement>}
@@ -541,7 +558,7 @@ const ArtifactPreviewCard: React.FC<ArtifactPreviewCardProps> = ({
           <span>{t('artifactOpen')}</span>
         </div>
       </button>
-      {canShare && (
+      {canShare ? (
         <button
           type="button"
           onClick={handleShareClick}
@@ -555,7 +572,9 @@ const ArtifactPreviewCard: React.FC<ArtifactPreviewCardProps> = ({
           />
           <span>{t('htmlShare')}</span>
         </button>
-      )}
+      ) : shareEntryAvailable ? (
+        <ShareButtonPlaceholder />
+      ) : null}
     </div>
   );
 };

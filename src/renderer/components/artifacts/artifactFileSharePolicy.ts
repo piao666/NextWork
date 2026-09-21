@@ -57,30 +57,12 @@ const ARTIFACT_FILE_SHARE_SOURCE_TYPES: Partial<Record<ArtifactType, ArtifactFil
     [ArtifactTypeValue.Text]: HtmlShareSourceType.DocumentFile,
   };
 
-// 本地服务产物的分享入口：部署入口已于 2026-09-03 下线（服务端不支持
-// static_service_deployment），本地服务卡片改走分享，把项目目录当作静态
-// 站分享（与 HTML 文件分享同链路，打包时只收集入口引用到的资源）。
-// 项目目录两级回退：artifact 自带的 projectDirectory 优先，其次会话工作
-// 目录（与卡片展示目录的回退语义一致）。
-export interface ArtifactFileShareLocalServiceContext {
-  localServiceDirectory?: string;
-}
-
-function getLocalServiceShareEntryPath(
-  artifact: Artifact,
-  localServiceDirectory?: string,
-): string | null {
-  if (artifact.type !== ArtifactTypeValue.LocalService) return null;
-  const projectDirectory =
-    artifact.localService?.projectDirectory?.trim() ||
-    localServiceDirectory?.trim();
-  if (!projectDirectory) return null;
-  return `${projectDirectory.replace(/[\\/]+$/, '')}/index.html`;
-}
+// 本地服务（LocalService）不属于文件产物，卡片上不提供分享入口：它既没有
+// 可打包的单文件，分享项目目录也与「分享这个产物」的语义不符。部署入口已于
+// 2026-09-03 下线后这里曾临时改走目录分享，2026-09-21 按产品决定移除。
 
 export function getArtifactFileShareSourceType(
   artifact: Artifact,
-  context: ArtifactFileShareLocalServiceContext = {},
 ): ArtifactFileShareSourceType | null {
   if (
     artifact.type === ArtifactTypeValue.Video
@@ -94,18 +76,12 @@ export function getArtifactFileShareSourceType(
   ) {
     return HtmlShareSourceType.GeneratedVideoFile;
   }
-  if (artifact.type === ArtifactTypeValue.LocalService) {
-    return getLocalServiceShareEntryPath(artifact, context.localServiceDirectory)
-      ? HtmlShareSourceType.HtmlFile
-      : null;
-  }
   return ARTIFACT_FILE_SHARE_SOURCE_TYPES[artifact.type] ?? null;
 }
 
 function hasShareableSource(
   artifact: Artifact,
   sourceType: ArtifactFileShareSourceType,
-  context: ArtifactFileShareLocalServiceContext = {},
 ): boolean {
   if (sourceType === HtmlShareSourceType.GeneratedVideoFile) {
     return artifact.mediaOrigin?.type === ArtifactMediaOriginType.GeneratedVideo
@@ -115,10 +91,6 @@ function hasShareableSource(
       );
   }
   if (sourceType === HtmlShareSourceType.HtmlFile) {
-    // LocalService artifacts carry a project directory instead of a file path.
-    if (artifact.type === ArtifactTypeValue.LocalService) {
-      return Boolean(getLocalServiceShareEntryPath(artifact, context.localServiceDirectory));
-    }
     return Boolean(artifact.filePath);
   }
   if (
@@ -131,13 +103,7 @@ function hasShareableSource(
   return Boolean(artifact.filePath || artifact.content.trim() || artifact.remoteUrl?.trim());
 }
 
-export function isArtifactFileShareable(
-  artifact: Artifact,
-  context: ArtifactFileShareLocalServiceContext = {},
-): boolean {
-  if (artifact.type === ArtifactTypeValue.LocalService) {
-    return Boolean(getLocalServiceShareEntryPath(artifact, context.localServiceDirectory));
-  }
+export function isArtifactFileShareable(artifact: Artifact): boolean {
   const sourceType = getArtifactFileShareSourceType(artifact);
   return sourceType ? hasShareableSource(artifact, sourceType) : false;
 }
@@ -179,10 +145,9 @@ export function buildArtifactFileShareRequest(
   artifact: Artifact,
   fallbackSessionId: string,
   fallbackTitle = '',
-  context: ArtifactFileShareLocalServiceContext = {},
 ): ArtifactFileShareRequest | null {
-  const sourceType = getArtifactFileShareSourceType(artifact, context);
-  if (!sourceType || !hasShareableSource(artifact, sourceType, context)) return null;
+  const sourceType = getArtifactFileShareSourceType(artifact);
+  if (!sourceType || !hasShareableSource(artifact, sourceType)) return null;
 
   const sessionId = artifact.sessionId || fallbackSessionId;
   const title = artifact.title || artifact.fileName || fallbackTitle;
@@ -207,11 +172,7 @@ export function buildArtifactFileShareRequest(
   }
 
   if (sourceType === HtmlShareSourceType.HtmlFile) {
-    // LocalService shares the project directory's entry HTML instead of a
-    // file the artifact itself carries.
-    const entryPath = artifact.type === ArtifactTypeValue.LocalService
-      ? getLocalServiceShareEntryPath(artifact, context.localServiceDirectory)
-      : artifact.filePath;
+    const entryPath = artifact.filePath;
     if (!entryPath) return null;
     return {
       source: ArtifactFileShareRequestSource.HtmlFile,
