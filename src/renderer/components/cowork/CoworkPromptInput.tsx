@@ -3847,6 +3847,17 @@ const effectiveModelIsAvailable = useMemo(() => (
       : '';
     // 数据层本来就是 auto（仅 UI 瞬态回位），无需落库。
     if (!previousModelOverride) return;
+    // temp- 会话尚未落库（首条消息发出之前），patchSession 必然失败并把 override
+    // 回滚成原值——2026-09-21 实测「auto 态下重试永远失败」就是这么来的。
+    // 这类会话只需清内存态，落库要等它拿到真实 id 之后。
+    if (sessionId.startsWith('temp-')) {
+      logPromptModelSelection(
+        'debug',
+        `switching temp session ${sessionId} back to auto (in-memory only, no patch); was=${previousModelOverride}`,
+      );
+      dispatch(updateCurrentSessionModelOverride({ sessionId, modelOverride: '' }));
+      return;
+    }
     const requestId = modelPatchRequestIdRef.current + 1;
     modelPatchRequestIdRef.current = requestId;
     setIsPatchingModel(true);
@@ -3903,11 +3914,11 @@ const effectiveModelIsAvailable = useMemo(() => (
       && !isModelRefResolvable(agentDefaultModelRef, availableModels);
     const overrideInvalid = !!sessionModelOverride
       && !isModelRefResolvable(sessionModelOverride, availableModels);
-    // agent 默认模型只在 auto 态下动（手选态改它等于替用户做选择）。但会话
-    // override 失效时**不分手选还是 auto 都要清**：指向已下架模型的"显式选择"
-    // 不可能再生效，留着只会让每一轮都在主进程前置校验里被拒（"套餐模型信息
-    // 暂不可用"），重试永远无效 —— 0921 用户实测就是这个现场。
-    const shouldHeal = overrideInvalid || (!manualModelMode && agentDefaultInvalid);
+    // agent 默认模型只在 auto 态下动（手选态改它等于替用户做选择）。会话
+    // override 失效也**只在 auto 态下清**：手选态下那是用户自己的选择，模型
+    // 不可用就如实报错、由用户自己改，绝不能替他拨回 auto —— 2026-09-21 用户
+    // 明确要求："不是 auto 模式时，模型报错就展示报错，不要切换成 auto"。
+    const shouldHeal = !manualModelMode && (agentDefaultInvalid || overrideInvalid);
     if (!shouldHeal) {
       autoHealSignatureRef.current = '';
       return;

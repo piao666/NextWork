@@ -4118,19 +4118,73 @@ const bindCoworkRuntimeForwarder = (): void => {
     }
   });
 
+  /**
+   * 把运行期错误补落成一条 system 消息。
+   *
+   * 引擎侧有几处错误落库（openclawRuntimeAdapter 的 emit('error') 前一行），但并非
+   * 所有失败路径都走到——用户实测：上游把模型关掉后那几轮报错，库里一条 system
+   * 都没有。renderer 那边只把错误放进内存（coworkService 的 onStreamError →
+   * dispatch(addMessage)），一旦会话消息重载（切模型触发 reconcile、切走再回来、
+   * 刷新），内存那条就被库里的历史顶掉——用户看到的就是"报错记录被隐藏了"。
+   * 这里兜底写库，任何重载都能读回来。命中已有同文案错误时跳过，不与引擎自己那条重复。
+   */
+  const persistCoworkRunErrorMessage = (
+    store: ReturnType<typeof getCoworkStore>,
+    sessionId: string,
+    rawError: string,
+  ): CoworkMessage | null => {
+    const errorText = (rawError ?? '').trim();
+    if (!errorText) return null;
+    try {
+      const recent = store.getRecentConversationMessages(sessionId, 5);
+      const duplicated = recent.some((message) => {
+        if (message.type !== 'system') return false;
+        const metadataError = typeof message.metadata?.error === 'string'
+          ? message.metadata.error.trim()
+          : '';
+        return metadataError === errorText || message.content.trim() === errorText;
+      });
+      if (duplicated) return null;
+      return store.addMessage(sessionId, {
+        type: 'system',
+        content: errorText,
+        metadata: { error: errorText },
+      });
+    } catch (error) {
+      console.warn('[Cowork] failed to persist run error message:', error);
+      return null;
+    }
+  };
+
   runtime.on('error', (sessionId: string, error: string) => {
     mediaSelectionBySession.delete(sessionId);
     skinRuntimeController?.handleRuntimeError(sessionId);
     mediaReferencesBySession.delete(sessionId);
     // Mark session as error in store so the .catch() fallback can detect duplicates.
+    let persistedError: CoworkMessage | null = null;
     try {
-      getCoworkStore().updateSession(sessionId, { status: 'error' });
+      const store = getCoworkStore();
+      store.updateSession(sessionId, { status: 'error' });
+      persistedError = persistCoworkRunErrorMessage(store, sessionId, error);
     } catch {
       /* ignore */
     }
     const windows = BrowserWindow.getAllWindows();
     windows.forEach(win => {
       if (win.isDestroyed()) return;
+      // 先推这条已落库的错误消息（带库里真实 id），再推 error 事件：renderer 的
+      // onStreamError 有同文案去重（hasRecentMatchingErrorMessage），看到它就不会
+      // 再补一条只在内存里的重复消息。
+      if (persistedError) {
+        try {
+          win.webContents.send('cowork:stream:message', {
+            sessionId,
+            message: sanitizeCoworkMessageForIpc(persistedError),
+          });
+        } catch (sendError) {
+          console.error('Failed to forward persisted cowork error message:', sendError);
+        }
+      }
       win.webContents.send('cowork:stream:error', { sessionId, error });
     });
   });

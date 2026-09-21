@@ -18,7 +18,6 @@ import {
   resolveCoworkRuntimeSkillFilter,
   shouldAllowAutomaticSkillRouting,
 } from '../../services/coworkCapabilitySelection';
-import { resolveFriendlyCoworkErrorText } from '../../services/coworkErrorDisplay';
 import { i18nService } from '../../services/i18n';
 import { quickActionService } from '../../services/quickAction';
 import { skillService } from '../../services/skill';
@@ -31,6 +30,7 @@ import {
 } from '../../store/selectors/coworkSelectors';
 import { addMessage, deleteSession as deleteSessionAction, setCurrentSession, setDraftCollaborationMode, setDraftKitIds, setDraftSkillIds, setStreaming, updateMessageContent, updateSessionGoal, updateSessionStatus } from '../../store/slices/coworkSlice';
 import { clearActiveKits } from '../../store/slices/kitSlice';
+import type { Model } from '../../store/slices/modelSlice';
 import { clearSelection,selectAction, setActions } from '../../store/slices/quickActionSlice';
 import { clearActiveSkills, setActiveSkillIds, setSkills } from '../../store/slices/skillSlice';
 import {
@@ -61,7 +61,11 @@ import {
   openStartupCreditCampaign,
   useStartupCreditCampaignEntry,
 } from '../startupCreditCampaignBridge';
-import { useAgentSelectedModel } from './agentModelSelection';
+import {
+  isModelRefResolvable,
+  useAgentSelectedModel,
+} from './agentModelSelection';
+
 import { CoworkUiEvent } from './constants';
 import CoworkPromptInput, { type CoworkPromptInputRef } from './CoworkPromptInput';
 import CoworkSessionDetail from './CoworkSessionDetail';
@@ -69,6 +73,21 @@ import { createDirectTypewriter } from './directTypewriter';
 import { reportPromptTemplateAction } from './promptAnalytics';
 import { buildCoworkSystemPrompt } from './skillSystemPrompt';
 import { useStyleDebugState } from './StyleDebugToggle';
+
+/**
+ * 过滤掉指向已下架模型的陈旧引用：可用则原样返回，失效则返回空串。
+ * 上游下架模型后，会话/agent 里残留的旧引用会让主进程前置校验把整轮拒成
+ * "套餐模型信息暂不可用"，用户重试多少次都无效（0921 实测），所以发送前统一
+ * 在这里过滤，交给主进程回落到 agent 默认模型。
+ */
+function resolveUsableModelRef(
+  modelRef: string,
+  availableModels: Model[],
+): string {
+  const trimmed = modelRef?.trim() ?? '';
+  if (!trimmed) return '';
+  return isModelRefResolvable(trimmed, availableModels) ? trimmed : '';
+}
 
 const BRAND_SKILLS_CONFIG = [
   { id: 'frontend-design', legacyIds: [] as string[] },
@@ -217,6 +236,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   }, [currentAgentId]);
   const startupCreditEntry = useStartupCreditCampaignEntry();
   const agents = useSelector((state: RootState) => state.agent.agents);
+  const availableModels = useSelector((state: RootState) => state.model.availableModels);
   // 交给 getSessionAgentId 做归属校验：列表里的 agent 才算存在。
   const knownAgentIds = useMemo(() => new Set(agents.map((agent) => agent.id)), [agents]);
   const currentAgent = agents.find((agent) => agent.id === currentAgentId);
@@ -248,10 +268,6 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       marketplaceKits,
     );
   }, [installedKits, marketplaceKits, skills]);
-
-  const getFriendlyCoworkError = (error: string): string => {
-    return resolveFriendlyCoworkErrorText({ error, localizeUnclassified: true });
-  };
 
   const resolveEngineStatusText = (status: OpenClawEngineStatus): string => {
     switch (status.phase) {
@@ -845,7 +861,12 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       // Persistent product and Agent instructions are loaded from the OpenClaw
       // workspace. Only this turn's selected capability context crosses IPC.
       const combinedSystemPrompt = buildCoworkSystemPrompt(skillPrompt);
-      const sessionModelOverride = currentAgentSelectedModel ? toOpenClawModelRef(currentAgentSelectedModel) : '';
+      // 选中模型已失效（上游下架，如 qwen3.6-flash）时不能拿它当 override 发下去：
+      // 主进程会按会话 override 做前置校验并整轮拒绝（"套餐模型信息暂不可用"），
+      // 用户重试多少次都无效。失效就留空，让主进程回落到 agent 默认模型（此时
+      // 已是自愈过的可用基线）。
+      const selectedModelRef = currentAgentSelectedModel ? toOpenClawModelRef(currentAgentSelectedModel) : '';
+      const sessionModelOverride = isModelRefResolvable(selectedModelRef, availableModels) ? selectedModelRef : '';
 
       // 直连资格判定必须赶在建会话之前：引擎启动窗口期的这一轮走 token proxy，
       // 但会话本身要先落库 —— 旧实现只在 renderer 内存里建 `temp-` 会话，左侧
@@ -890,7 +911,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         updatedAt: now,
         cwd: effectiveHomeWorkingDirectory,
         systemPrompt: '',
-        modelOverride: currentAgentSelectedModel ? toOpenClawModelRef(currentAgentSelectedModel) : '',
+        modelOverride: sessionModelOverride,
         executionMode: config.executionMode || 'local',
         activeSkillIds: effectiveRuntimeSkillIds,
         activeKitIds: displayKitIds.length > 0 ? displayKitIds : undefined,
@@ -994,21 +1015,10 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       });
 
       if (!startedSession && startError) {
-        // Show the error inline like a normal assistant reply.
-        const friendlyError = getFriendlyCoworkError(startError);
-        dispatch(addMessage({
-          sessionId: tempSessionId,
-          message: {
-            id: `error-${Date.now()}`,
-            type: 'assistant',
-            content: friendlyError,
-            timestamp: Date.now(),
-            metadata: {
-              error: startError,
-              isError: true,
-            },
-          },
-        }));
+        // 启动失败只走全局 toast（coworkService.startSession 已发 app:showToast），
+        // 不再往对话里补一条 isError 的 assistant 消息——同一条错误出现两次，
+        // 用户看到的"报错重复"就是这个。会话状态置 error 保住输入区的重试入口。
+        logCoworkViewModel(`session start failed: ${startError}`);
         dispatch(updateSessionStatus({ sessionId: tempSessionId, status: 'error' }));
         return false;
       }
@@ -1193,11 +1203,31 @@ const CoworkView: React.FC<CoworkViewProps> = ({
           return runDirectStart(currentSession, {
             prompt,
             systemPrompt: buildCoworkSystemPrompt(skillPrompt),
-            modelOverride: (currentSession.modelOverride || toOpenClawModelRef(currentAgentSelectedModel) || '').trim() || undefined,
+            modelOverride: resolveUsableModelRef(currentSession.modelOverride || toOpenClawModelRef(currentAgentSelectedModel), availableModels) || undefined,
             agentId: currentSession.agentId || currentAgentId,
           });
         }
       }
+      // temp- 前缀 = 这条会话从未成功落库（首轮 startSession 就失败了，比如当时的
+      // 模型不可用），引擎侧根本没有它。对它发 continue 只会拿到
+      // `Session <id> not found`，被包成"模型请求失败，请检查网络后重试"——用户
+      // 反复点"重试"永远无效就是这么来的（2026-09-21 主进程日志实测）。这里改走
+      // 新建：等价于把这一轮重发一次，成功后会拿到真会话 id 并替换掉这条 temp。
+      if (currentSession.id.startsWith('temp-')) {
+        logCoworkViewModel(
+          `continue on unpersisted session ${currentSession.id}; restarting as a new session instead`,
+        );
+        return Boolean(await handleStartSession(
+          prompt,
+          skillPrompt,
+          imageAttachments,
+          mediaReferences,
+          selectedTextSnippets,
+          browserAnnotations,
+          collaborationMode,
+        ));
+      }
+
       console.log('[CoworkView] handleContinueSession called', {
         hasImageAttachments: !!imageAttachments,
         imageAttachmentsCount: imageAttachments?.length ?? 0,
