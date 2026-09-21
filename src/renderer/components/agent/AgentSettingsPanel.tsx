@@ -394,6 +394,15 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
         icon: icon.trim(),
         skillIds,
         subagentAllowAgentIds,
+        // 非主 Agent 的对话页大标题/副标题就是名称与描述的镜像（创建时即按此写入），
+        // 这里若不跟着写，dialogMainTitle 仍是非空的旧值，首页标题不会回落到 name，
+        // 会出现「改了名字、对话页还是旧名」。主 Agent 的这两个字段是独立配置，不动。
+        ...(isMainAgent
+          ? {}
+          : {
+              dialogMainTitle: name.trim(),
+              dialogSubTitle: description.trim(),
+            }),
       });
       if (!result) {
         reportAgentSettingsAction('save_failed', {
