@@ -41,7 +41,25 @@ const DOCUMENT_CONTENT_TYPES: Record<string, string> = {
   csv: 'text/csv;charset=UTF-8',
   tsv: 'text/tab-separated-values;charset=UTF-8',
   txt: 'text/plain;charset=UTF-8',
+  json: 'application/json;charset=UTF-8',
+  yaml: 'application/yaml;charset=UTF-8',
+  yml: 'application/yaml;charset=UTF-8',
+  log: 'text/plain;charset=UTF-8',
 };
+// Document types whose payload is plain UTF-8 text: the extension decides the
+// share type, so validation only rejects binary content (NUL bytes) instead of
+// requiring a magic number. `.json`/`.yaml`/`.yml`/`.log` reach this path
+// because the renderer maps them to the Text artifact type, which shares as a
+// document file.
+const TEXT_DOCUMENT_EXTENSIONS = new Set([
+  'csv',
+  'tsv',
+  'txt',
+  'json',
+  'yaml',
+  'yml',
+  'log',
+]);
 const IMAGE_CONTENT_TYPES: Record<string, string> = {
   'image/png': 'png',
   'image/jpeg': 'jpg',
@@ -812,7 +830,7 @@ function matchesDocumentMagic(extension: string, bytes: Buffer): boolean {
   if (extension === 'pdf') {
     return bytes.length >= 5 && bytes.subarray(0, 5).toString('ascii') === '%PDF-';
   }
-  if (extension === 'csv' || extension === 'tsv' || extension === 'txt') {
+  if (TEXT_DOCUMENT_EXTENSIONS.has(extension)) {
     return !bytes.includes(0);
   }
   if (extension === 'docx' || extension === 'pptx' || extension === 'xlsx') {

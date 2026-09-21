@@ -236,6 +236,54 @@ test('returns a structured failure when a document exceeds the existing limit', 
     );
   });
 
+  test('packages a JSON document as a shareable file', async () => {
+    const root = await createTempRoot();
+    const jsonPath = path.join(root, 'users.json');
+    const content = JSON.stringify({ users: ['alice', 'bob'] }, null, 2);
+    await writeFile(jsonPath, content);
+
+    const packaged = await packageArtifactFile({
+      sourceType: HtmlShareSourceType.DocumentFile,
+      filePath: jsonPath,
+      fileName: 'users.json',
+    });
+    const zip = await loadZip(packaged.archivePath);
+
+    expect(packaged.entryFile).toBe('users.json');
+    expect(packaged.contentType).toContain('application/json');
+    expect(await zip.file('users.json')!.async('string')).toBe(content);
+  });
+
+  test('packages other plain-text artifacts as document files', async () => {
+    const root = await createTempRoot();
+    const yamlPath = path.join(root, 'config.yaml');
+    const content = 'server:\n  port: 4000\n';
+    await writeFile(yamlPath, content);
+
+    const packaged = await packageArtifactFile({
+      sourceType: HtmlShareSourceType.DocumentFile,
+      filePath: yamlPath,
+      fileName: 'config.yaml',
+    });
+
+    expect(packaged.entryFile).toBe('config.yaml');
+    expect(packaged.contentType).toContain('application/yaml');
+  });
+
+  test('rejects binary content shared as a JSON document', async () => {
+    const root = await createTempRoot();
+    const jsonPath = path.join(root, 'binary.json');
+    await writeFile(jsonPath, Buffer.from([0x7b, 0x00, 0x7d]));
+
+    await expect(
+      packageArtifactFile({
+        sourceType: HtmlShareSourceType.DocumentFile,
+        filePath: jsonPath,
+        fileName: 'binary.json',
+      }),
+    ).rejects.toThrow('Document extension does not match the file content.');
+  });
+
   test('packages a raw binary document when no HTML snapshot is supplied', async () => {
     const root = await createTempRoot();
     const docPath = path.join(root, 'deck.pptx');
