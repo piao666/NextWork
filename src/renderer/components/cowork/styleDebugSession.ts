@@ -631,7 +631,6 @@ const STYLE_DEBUG_PERMISSION_REQUEST_ID_PREFIX = 'style-debug-permission:';
 export const StyleDebugPermissionKind = {
   ModelConfirm: 'modelConfirm',
   ModelPicker: 'modelPicker',
-  CostConfirm: 'costConfirm',
   MultiStep: 'multiStep',
   MultiSelect: 'multiSelect',
   FreeText: 'freeText',
@@ -656,12 +655,7 @@ export const STYLE_DEBUG_PERMISSION_ENTRIES: StyleDebugPermissionEntry[] = [
   {
     kind: StyleDebugPermissionKind.ModelPicker,
     label: '选模型',
-    hint: 'header 药丸 + 带积分的选项',
-  },
-  {
-    kind: StyleDebugPermissionKind.CostConfirm,
-    label: '积分确认',
-    hint: '消耗前确认，选项带说明',
+    hint: 'header 药丸 + 带说明的选项',
   },
   {
     kind: StyleDebugPermissionKind.MultiStep,
@@ -720,25 +714,14 @@ const PERMISSION_QUESTION_SETS: Record<StyleDebugPermissionKind, RawQuestion[]> 
       question: '用哪个模型生成这张主视觉？',
       header: '图片模型',
       options: [
-        { label: 'g-image-2', description: '≈30 积分/次 · 默认' },
-        { label: 'banana-2', description: '≈49 积分/次 · 6 折' },
-        { label: 'banana-pro', description: '≈94 积分/次 · 高保真，出图更慢' },
+        { label: 'g-image-2', description: '默认 · 出图快' },
+        { label: 'banana-2', description: '画面更稳 · 推荐' },
+        { label: 'banana-pro', description: '高保真，出图更慢' },
       ],
     },
   ],
 
-  [StyleDebugPermissionKind.CostConfirm]: [
-    {
-      question: '本次要出 4 张竖版主视觉，预计消耗 120 积分，确认继续？',
-      header: '积分确认',
-      options: [
-        { label: '继续生成', description: '消耗 120 积分，出图后不可退回' },
-        { label: '取消', description: '不消耗积分' },
-      ],
-    },
-  ],
-
-  // 多问题：Wizard 会切成进度条 + 上一步/下一步。
+  // 多问题：卡片右上角切成 n / N 步进 + 跳过。
   [StyleDebugPermissionKind.MultiStep]: [
     {
       question: '主视觉要什么尺寸？',

@@ -34,7 +34,7 @@ const SINGLE_QUESTION = [
   {
     question: '确认用 banana-2 生成这张图？',
     subtitle: '当前模型：banana-2',
-    options: [{ label: '确认生成', description: '约消耗 2 积分' }],
+    options: [{ label: '确认生成', description: '高清一档，出图约 20 秒' }],
   },
 ];
 
@@ -63,7 +63,7 @@ describe('CoworkQuestionWizard（对话内联的提问卡片）', () => {
     expect(html).toContain('确认用 banana-2 生成这张图？');
     expect(html).toContain('当前模型：banana-2');
     expect(html).toContain('确认生成');
-    expect(html).toContain('约消耗 2 积分');
+    expect(html).toContain('高清一档，出图约 20 秒');
   });
 
   test('多步提问显示 n / N 与跳过，最后一步才显示提交', () => {
