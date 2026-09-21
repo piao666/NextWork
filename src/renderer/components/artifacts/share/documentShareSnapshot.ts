@@ -91,7 +91,7 @@ export async function snapshotDocumentAsHtml(options: {
     return snapshotXlsx(options.fileName, arrayBuffer);
   }
   if (extension === '.md' || extension === '.markdown') {
-    return snapshotMarkdown(options.fileName, arrayBuffer);
+    return snapshotMarkdown(options.fileName, arrayBuffer, options.filePath);
   }
   if (extension === '.yaml' || extension === '.yml' || extension === '.txt') {
     return snapshotText(options.fileName, arrayBuffer);
@@ -151,6 +151,216 @@ const normalizeMarkdownDisplayMath = (content: string): string => {
   });
 };
 
+// --- MARKDOWN LOCAL IMAGE INLINING ------------------------------------------
+//
+// The share page is rebuilt on the server from this HTML blob alone, so a
+// picture that the markdown points at on disk can never resolve there: a
+// relative path would be requested from the share origin, and `file:` /
+// `localfile:` / `C:\` destinations are dropped by the URL whitelist below.
+// Every picture referenced by the document is read once and embedded as a
+// data URL, which makes the snapshot genuinely self-contained.
+
+const INLINE_IMAGE_MIME_BY_EXT: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.bmp': 'image/bmp',
+  '.svg': 'image/svg+xml',
+  '.avif': 'image/avif',
+  '.ico': 'image/x-icon',
+};
+
+// Mirrors the server-side promise for a shared single asset; the total is kept
+// well under the archive limit so the snapshot itself still fits.
+const MAX_INLINE_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_INLINE_IMAGE_TOTAL_BYTES = 15 * 1024 * 1024;
+const MAX_INLINE_IMAGE_COUNT = 100;
+
+// `![alt](dest)`, `![alt](<dest>)` and `![alt](dest "title")` — the same shapes
+// the in-app viewer renders, so both ends agree on which reference is a picture.
+const MARKDOWN_IMAGE_DEST_RE =
+  /!\[[^\]\n]*\]\(\s*(?:<([^>\n]*)>|([^)\s]+))(?:\s+(?:"[^"]*"|'[^']*'|\([^()]*\)))?\s*\)/g;
+// Raw HTML pictures, which LLM-authored weather/report markdown emits often.
+const HTML_IMAGE_SRC_RE = /(<img\b[^>]*?\bsrc[ \t]*=[ \t]*)(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
+
+function safeDecodePath(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+/** Resolve `.`/`..` segments while keeping the absolute prefix intact. */
+function resolvePathSegments(value: string): string {
+  const normalized = value.replace(/\\/g, '/');
+  const isWindowsAbsolute = /^[A-Za-z]:\//.test(normalized);
+  const prefix = isWindowsAbsolute ? normalized.slice(0, 3) : normalized.startsWith('/') ? '/' : '';
+  const rest = isWindowsAbsolute
+    ? normalized.slice(3)
+    : prefix === '/'
+      ? normalized.slice(1)
+      : normalized;
+  const parts: string[] = [];
+  for (const segment of rest.split('/')) {
+    if (!segment || segment === '.') continue;
+    if (segment === '..') {
+      parts.pop();
+      continue;
+    }
+    parts.push(segment);
+  }
+  return `${prefix}${parts.join('/')}`;
+}
+
+/**
+ * Directory the document's relative references are resolved against. Returns
+ * null for inline artifacts (`filePath` absent) — callers then keep such
+ * references untouched rather than guessing a base directory.
+ */
+function getShareBaseDirectory(filePath?: string): string | null {
+  const trimmed = (filePath || '').trim();
+  if (!trimmed) return null;
+  let normalized = safeDecodePath(trimmed).replace(/\\/g, '/');
+  normalized = normalized.replace(/^(?:file|localfile):\/\//i, '');
+  if (/^\/[A-Za-z]:/.test(normalized)) normalized = normalized.slice(1);
+  const index = normalized.lastIndexOf('/');
+  if (index <= 0) return null;
+  return normalized.slice(0, index);
+}
+
+/** Absolute on-disk path for a destination, or null when it isn't a local file. */
+function resolveShareImageAbsolutePath(dest: string, baseDir: string | null): string | null {
+  const trimmed = dest.trim();
+  if (!trimmed) return null;
+  // Remote and inline payloads are already reachable (or deliberately remote);
+  // only filesystem references are embedded.
+  if (/^(?:https?|data|blob|mailto|tel|javascript):/i.test(trimmed)) return null;
+
+  const withoutSuffix = trimmed.split('#')[0].split('?')[0];
+  if (!withoutSuffix) return null;
+
+  const decoded = safeDecodePath(withoutSuffix);
+  const stripped = decoded
+    .replace(/^(?:file|localfile):\/\//i, '')
+    .replace(/^\/[A-Za-z]:/, match => match.slice(1));
+  const normalized = stripped.replace(/\\/g, '/');
+
+  if (/^[A-Za-z]:\//.test(normalized) || normalized.startsWith('/')) {
+    return resolvePathSegments(normalized);
+  }
+  if (!baseDir) return null;
+  return resolvePathSegments(`${baseDir}/${normalized}`);
+}
+
+async function readShareImageAsDataUrl(absolutePath: string): Promise<string | null> {
+  if (typeof window === 'undefined') return null;
+  const api = window.electron?.dialog?.readFileAsDataUrl;
+  if (typeof api !== 'function') return null;
+  try {
+    const result = await api(absolutePath);
+    return result?.success && typeof result.dataUrl === 'string' ? result.dataUrl : null;
+  } catch {
+    return null;
+  }
+}
+
+function collectLocalImageDestinations(markdown: string): string[] {
+  const found = new Set<string>();
+  for (const match of markdown.matchAll(MARKDOWN_IMAGE_DEST_RE)) {
+    const dest = match[1] ?? match[2];
+    if (dest) found.add(dest);
+  }
+  for (const match of markdown.matchAll(HTML_IMAGE_SRC_RE)) {
+    const dest = match[2] ?? match[3] ?? match[4];
+    if (dest) found.add(dest);
+  }
+  return [...found];
+}
+
+function rewriteImageDestinations(markdown: string, replacements: Map<string, string>): string {
+  if (!replacements.size) return markdown;
+
+  const withMarkdownImages = markdown.replace(
+    MARKDOWN_IMAGE_DEST_RE,
+    (match, angle: string | undefined, plain: string | undefined) => {
+      const dest = angle ?? plain;
+      const dataUrl = dest ? replacements.get(dest) : undefined;
+      return dataUrl ? match.replace(dest as string, () => dataUrl) : match;
+    },
+  );
+
+  return withMarkdownImages.replace(
+    HTML_IMAGE_SRC_RE,
+    (match, prefix: string, doubleQuoted?: string, singleQuoted?: string, bare?: string) => {
+      const dest = doubleQuoted ?? singleQuoted ?? bare;
+      const dataUrl = dest ? replacements.get(dest) : undefined;
+      return dataUrl ? `${prefix}"${dataUrl}"` : match;
+    },
+  );
+}
+
+async function inlineMarkdownLocalImages(
+  markdown: string,
+  filePath?: string,
+): Promise<{ markdown: string; warnings: string[] }> {
+  const warnings: string[] = [];
+  const destinations = collectLocalImageDestinations(markdown);
+  if (!destinations.length) return { markdown, warnings };
+
+  const baseDir = getShareBaseDirectory(filePath);
+  const replacements = new Map<string, string>();
+  let totalBytes = 0;
+  let unreadable = 0;
+  let skipped = 0;
+
+  for (const dest of destinations) {
+    const absolutePath = resolveShareImageAbsolutePath(dest, baseDir);
+    if (!absolutePath) continue;
+    const dotIndex = absolutePath.lastIndexOf('.');
+    const extension = dotIndex === -1 ? '' : absolutePath.slice(dotIndex).toLowerCase();
+    if (!INLINE_IMAGE_MIME_BY_EXT[extension]) continue;
+    if (replacements.size >= MAX_INLINE_IMAGE_COUNT) {
+      skipped += 1;
+      continue;
+    }
+
+    const dataUrl = await readShareImageAsDataUrl(absolutePath);
+    if (!dataUrl) {
+      unreadable += 1;
+      continue;
+    }
+
+    const base64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
+    const bytes = Math.floor((base64.length * 3) / 4);
+    if (
+      bytes > MAX_INLINE_IMAGE_BYTES ||
+      totalBytes + bytes > MAX_INLINE_IMAGE_TOTAL_BYTES
+    ) {
+      skipped += 1;
+      continue;
+    }
+
+    totalBytes += bytes;
+    replacements.set(dest, dataUrl);
+  }
+
+  if (unreadable > 0) {
+    warnings.push(
+      `${unreadable} local image(s) could not be read and will be missing from the shared page.`,
+    );
+  }
+  if (skipped > 0) {
+    warnings.push(
+      `${skipped} local image(s) were skipped (over the size or count limit).`,
+    );
+  }
+
+  return { markdown: rewriteImageDestinations(markdown, replacements), warnings };
+}
+
 /**
  * Sanitize the rendered markdown HTML before it ships to a shared page. Raw
  * HTML inside the markdown is preserved (rehype-raw) so inline `<div style>`
@@ -199,13 +409,26 @@ function renderMarkdownToHtml(markdown: string): string {
       {
         remarkPlugins: [remarkGfm, remarkMath],
         rehypePlugins: [rehypeKatex, rehypeRaw],
-        urlTransform: (url: string) => {
+        urlTransform: (url: string, _key?: string, node?: { tagName?: string }) => {
           const trimmed = url.trim();
           const match = trimmed.match(/^([a-z][a-z0-9+.-]*):/i);
-          if (match && !['http', 'https', 'mailto', 'tel'].includes(match[1].toLowerCase())) {
-            return '';
+          if (!match) {
+            return url;
           }
-          return url;
+          if (['http', 'https', 'mailto', 'tel'].includes(match[1].toLowerCase())) {
+            return url;
+          }
+          // Inlined document pictures ship as data URLs (see
+          // inlineMarkdownLocalImages); every other data type — notably
+          // data:text/html — stays blocked.
+          if (
+            match[1].toLowerCase() === 'data' &&
+            node?.tagName === 'img' &&
+            /^data:image\//i.test(trimmed)
+          ) {
+            return url;
+          }
+          return '';
         },
       },
       normalized,
@@ -217,11 +440,16 @@ function renderMarkdownToHtml(markdown: string): string {
 async function snapshotMarkdown(
   fileName: string,
   arrayBuffer: ArrayBuffer,
+  filePath?: string,
 ): Promise<DocumentSnapshotResult> {
   try {
     const text = new TextDecoder().decode(arrayBuffer);
     const { overrides } = extractSnapshotStyles(text);
-    const body = renderMarkdownToHtml(preprocessMarkdown(text));
+    const { markdown: withImages, warnings } = await inlineMarkdownLocalImages(
+      preprocessMarkdown(text),
+      filePath,
+    );
+    const body = renderMarkdownToHtml(withImages);
     const overrideCss = [
       overrides.background ? `body { background: ${overrides.background} !important; }` : '',
       overrides.color ? `.md-snapshot { color: ${overrides.color}; }` : '',
@@ -235,7 +463,7 @@ async function snapshotMarkdown(
         body,
         '',
       ),
-      warnings: [],
+      warnings,
     };
   } catch (e) {
     return {

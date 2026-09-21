@@ -67,7 +67,7 @@ import {
 } from '../../services/logReporter';
 import { getOnboardingErrorCode, reportOnboardingAction } from '../../services/onboardingAnalytics';
 import { resolveLocalizedText, skillService } from '../../services/skill';
-import { RootState } from '../../store';
+import { RootState, store } from '../../store';
 import { selectDraftPrompts } from '../../store/selectors/coworkSelectors';
 import {
   AsrQuotaStatus,
@@ -2143,14 +2143,23 @@ const effectiveModelIsAvailable = useMemo(() => (
         question: btwCommand.question,
         runId,
       });
+      // 问题一旦作为气泡进了侧边聊天，主输入框就该清空 —— 引擎侧拒绝时
+      // accepted 同样是 false，那时不清会把 '/btw …' 留在输入框里，看起来像
+      // 发出去了却没清。只有被拦在气泡之前（API 不可用、已有 pending）才保留。
+      const btwEntryCreated = Boolean(
+        store.getState().cowork.btwThreadsBySessionId[sessionId]
+          ?.entries.some(entry => entry.runId === runId),
+      );
+      if (btwEntryCreated) {
+        const currentTextareaValue = textareaRef.current?.value;
+        if (draftKeyRef.current === draftKey && currentTextareaValue === submittedDraft) {
+          setValue('');
+          dispatch(setDraftPrompt({ sessionId: draftKey, draft: '' }));
+          inputSourceOverrideRef.current = null;
+        }
+      }
       if (!accepted) {
         return;
-      }
-      const currentTextareaValue = textareaRef.current?.value;
-      if (draftKeyRef.current === draftKey && currentTextareaValue === submittedDraft) {
-        setValue('');
-        dispatch(setDraftPrompt({ sessionId: draftKey, draft: '' }));
-        inputSourceOverrideRef.current = null;
       }
       reportPromptSubmit({
         ...getPromptContextAnalyticsParams(),

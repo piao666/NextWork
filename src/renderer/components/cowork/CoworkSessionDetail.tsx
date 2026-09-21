@@ -98,7 +98,6 @@ import {
 } from '../../store/slices/artifactSlice';
 import {
   addDraftSelectedTextSnippet,
-  clearBtwComposerIfUnchanged,
   clearBtwEntries,
   closeBtwThread,
   openBtwThread,
@@ -2027,15 +2026,14 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       displayQuestion,
       selectedTextSnippets,
       runId,
-    }).then((accepted) => {
-      if (!accepted) return;
-      dispatch(clearBtwComposerIfUnchanged({
-        sessionId,
-        expectedDraft: btwThread.draft,
-        expectedSelectedTextSnippetIds: selectedTextSnippets.map(snippet => snippet.id),
-      }));
+      // 清除交给 service，在问题落进浮窗气泡之后执行：引擎侧拒绝（网关未就绪、
+      // 会话不可用、run 冲突）时同样要清，挂在 accepted 上会让草稿与胶囊滞留。
+      composerSnapshot: {
+        draft: btwThread.draft,
+        selectedTextSnippetIds: selectedTextSnippets.map(snippet => snippet.id),
+      },
     });
-  }, [btwThread, currentSession?.id, dispatch, debugActive]);
+  }, [btwThread, currentSession?.id, debugActive]);
 
   const handleLocateSelectedText = useCallback((sourceMessageId: string) => {
     const container = scrollContainerRef.current;

@@ -56,10 +56,13 @@ import {
   isPlanModeResponseComplete,
   isPlanModeSafeExecCommand,
   isSignificantAssistantStreamReset,
+  isStructuredToolFailure,
   normalizeOpenClawRuntimeErrorMessage,
   OPENCLAW_CHAT_SEND_PAYLOAD_SAFE_LIMIT_BYTES,
   OpenClawRuntimeAdapter,
   pickPersistedAssistantSegment,
+  resolveMaxConsecutiveToolErrors,
+  resolveMaxToolCallsPerTurn,
   resolveOpenClawRuntimeError,
   resolveOpenClawRuntimeErrorMessage,
   resolveOpenClawToolLoopErrorOverride,
@@ -1929,6 +1932,56 @@ test('resolveToolEventIsError reads nested tool result errors', () => {
   expect(resolveToolEventIsError({ isError: true })).toBe(true);
   expect(resolveToolEventIsError({ isError: false, result: { isError: true } })).toBe(true);
   expect(resolveToolEventIsError({ isError: false, result: { isError: false } })).toBe(false);
+});
+
+test('runaway breaker tolerates long successful turns and catches failure streaks', () => {
+  // The old flat 60-call cap killed legitimate long tasks (2026-09-21
+  // mid-autumn PPT case); the honest runaway signal is a failure streak.
+  expect(resolveMaxToolCallsPerTurn()).toBe(500);
+  expect(resolveMaxConsecutiveToolErrors()).toBe(12);
+
+  const previousCallsCap = process.env.COWORK_MAX_TOOL_CALLS_PER_TURN;
+  const previousErrorCap = process.env.COWORK_MAX_CONSECUTIVE_TOOL_ERRORS;
+  try {
+    process.env.COWORK_MAX_TOOL_CALLS_PER_TURN = '1200';
+    process.env.COWORK_MAX_CONSECUTIVE_TOOL_ERRORS = '5';
+    expect(resolveMaxToolCallsPerTurn()).toBe(1200);
+    expect(resolveMaxConsecutiveToolErrors()).toBe(5);
+    // Garbage and non-positive overrides fall back to the defaults instead of
+    // disabling the guard.
+    process.env.COWORK_MAX_TOOL_CALLS_PER_TURN = 'nope';
+    process.env.COWORK_MAX_CONSECUTIVE_TOOL_ERRORS = '0';
+    expect(resolveMaxToolCallsPerTurn()).toBe(500);
+    expect(resolveMaxConsecutiveToolErrors()).toBe(12);
+  } finally {
+    if (previousCallsCap === undefined) delete process.env.COWORK_MAX_TOOL_CALLS_PER_TURN;
+    else process.env.COWORK_MAX_TOOL_CALLS_PER_TURN = previousCallsCap;
+    if (previousErrorCap === undefined) delete process.env.COWORK_MAX_CONSECUTIVE_TOOL_ERRORS;
+    else process.env.COWORK_MAX_CONSECUTIVE_TOOL_ERRORS = previousErrorCap;
+  }
+});
+
+test('isStructuredToolFailure mirrors the engine tool-result failure contract', () => {
+  // Mirrors openclaw/src/agents/tool-result-error.ts — the engine treats these
+  // as failures even when the event's isError flag stays false.
+  expect(isStructuredToolFailure({ details: { ok: false } })).toBe(true);
+  expect(isStructuredToolFailure({ details: { success: false } })).toBe(true);
+  expect(isStructuredToolFailure({ details: { status: 'timed_out' } })).toBe(true);
+  expect(isStructuredToolFailure({ details: { status: 'blocked' } })).toBe(true);
+  expect(isStructuredToolFailure({ details: { timedOut: true } })).toBe(true);
+  expect(isStructuredToolFailure({ details: { error: 'connect ETIMEDOUT' } })).toBe(true);
+  expect(isStructuredToolFailure({ details: { exitCode: 1 } })).toBe(true);
+
+  // A failing status that also declares success stays a success (engine rule).
+  expect(isStructuredToolFailure({ details: { status: 'completed' } })).toBe(false);
+  expect(isStructuredToolFailure({ details: { status: 'error', ok: true } })).toBe(false);
+  expect(isStructuredToolFailure({ details: {} })).toBe(false);
+  expect(isStructuredToolFailure({ details: { exitCode: 0 } })).toBe(false);
+  expect(isStructuredToolFailure({ details: { status: 'completed', exitCode: 0 } })).toBe(false);
+  // No details at all is not evidence of failure.
+  expect(isStructuredToolFailure({ output: 'build finished' })).toBe(false);
+  expect(isStructuredToolFailure('plain text result')).toBe(false);
+  expect(isStructuredToolFailure(undefined)).toBe(false);
 });
 
 // ==================== Session patch tests ====================
@@ -4561,6 +4614,8 @@ function createActiveTurn(sessionId: string, sessionKey: string, runId: string) 
     toolUseMessageIdByToolCallId: new Map(),
     toolResultMessageIdByToolCallId: new Map(),
     toolResultTextByToolCallId: new Map(),
+    toolResultFinalizedToolCallIds: new Set(),
+    consecutiveToolErrorCount: 0,
     mediaStatusPollCountByToolCallId: new Map(),
     mediaStatusPollCountByTaskId: new Map(),
     mediaStatusPollBaseByToolCallId: new Map(),
@@ -5478,6 +5533,8 @@ test('lifecycle fallback repairs managed session assistant text from history', a
     toolUseMessageIdByToolCallId: new Map(),
     toolResultMessageIdByToolCallId: new Map(),
     toolResultTextByToolCallId: new Map(),
+    toolResultFinalizedToolCallIds: new Set(),
+    consecutiveToolErrorCount: 0,
     mediaStatusPollCountByToolCallId: new Map(),
     mediaStatusPollCountByTaskId: new Map(),
     mediaStatusPollBaseByToolCallId: new Map(),
