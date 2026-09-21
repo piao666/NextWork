@@ -876,6 +876,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     const [mentionPickerPosition, setMentionPickerPosition] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
     const [textareaScrollTop, setTextareaScrollTop] = useState(0);
     const [showAddMenu, setShowAddMenu] = useState(false);
+    const [addMenuPosition, setAddMenuPosition] = useState({ left: 0, bottom: 0 });
     const [showSkillsPopover, setShowSkillsPopover] = useState(false);
     const [goalInputActive, setGoalInputActive] = useState(false);
     const [goalInputMode, setGoalInputMode] = useState<GoalInputMode>('start');
@@ -1761,6 +1762,32 @@ const effectiveModelIsAvailable = useMemo(() => (
     return () => {
       document.removeEventListener('mousedown', handleClickOutside, true);
       document.removeEventListener('keydown', handleEscape, true);
+    };
+  }, [showAddMenu]);
+
+  useLayoutEffect(() => {
+    if (!showAddMenu) return;
+
+    const updatePosition = () => {
+      const buttonRect = addMenuButtonRef.current?.getBoundingClientRect();
+      if (!buttonRect) return;
+      const menuWidth = 192;
+      const viewportGap = 8;
+      setAddMenuPosition({
+        left: Math.min(
+          Math.max(viewportGap, buttonRect.left),
+          Math.max(viewportGap, window.innerWidth - menuWidth - viewportGap),
+        ),
+        bottom: window.innerHeight - buttonRect.top + viewportGap,
+      });
+    };
+
+    updatePosition();
+    window.addEventListener('resize', updatePosition);
+    window.addEventListener('scroll', updatePosition, true);
+    return () => {
+      window.removeEventListener('resize', updatePosition);
+      window.removeEventListener('scroll', updatePosition, true);
     };
   }, [showAddMenu]);
 
@@ -3992,10 +4019,11 @@ const effectiveModelIsAvailable = useMemo(() => (
         <i className="iconfont icon-NC_icon_tianjia" style={{ fontSize: 16, color: '#000000', lineHeight: 1 }} />
       </button>
 
-      {showAddMenu && (
+      {showAddMenu && createPortal(
         <div
           ref={addMenuRef}
-          className="absolute bottom-full left-0 z-50 mb-2 w-48 rounded-xl border-x border-b border-border bg-surface p-2 px-4 shadow-popover"
+          className="fixed z-[10000] w-48 rounded-xl border-x border-b border-border bg-surface p-2 px-4 shadow-popover"
+          style={addMenuPosition}
           role="menu"
           onMouseEnter={() => {
             cancelCloseSkillsPopover();
@@ -4116,7 +4144,8 @@ const effectiveModelIsAvailable = useMemo(() => (
               autoFocusSearch={false}
             />
           )}
-        </div>
+        </div>,
+        document.body,
       )}
     </div>
   ) : null;

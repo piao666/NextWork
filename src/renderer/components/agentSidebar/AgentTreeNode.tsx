@@ -513,7 +513,7 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
             role="group"
             aria-hidden={!agent.isExpanded}
           >
-            <div className="min-w-0 max-w-full space-y-0.5">
+            <div className="-ml-[6px] min-w-0 max-w-full space-y-0.5 w-[calc(100%+12px)]">
               {agent.hasLoadError && !hasVisibleTasks && (
                 <button
                   type="button"

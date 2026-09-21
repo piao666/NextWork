@@ -275,11 +275,11 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
 
   return (
     <div
-      className={`group relative -ml-[6px] flex w-[calc(100%+12px)] items-center gap-2 rounded-md ${
+      className={`group relative -ml-[6px] flex w-[calc(100%+12px)] items-center gap-2 rounded-lg ${
         isActivityRow ? 'min-h-[48px] py-1.5' : 'h-[30px]'
       } ${
-        isBatchMode ? 'pl-4' : isActivityRow ? 'pl-3.5' : 'pl-[38px]'
-      } ${isActivityRow ? 'pr-2.5' : 'pr-[52px]'} text-sm font-normal transition-colors ${
+        isBatchMode ? 'pl-4' : isActivityRow ? 'pl-3.5' : 'pl-[23px]'
+      } ${isActivityRow ? 'pr-2.5' : 'pr-2.5'} text-sm font-normal transition-colors ${
         isSelectionDisabled
           ? 'cursor-default text-foreground/30'
           : task.isSelected && !hasActiveSubagent
@@ -301,7 +301,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
         && !isRenaming
         && (showRunningStatus || showCompletedStatus || showErrorStatus) && (
         <span
-          className="absolute left-[13px] top-1/2 inline-flex h-5 w-5 -translate-y-1/2 items-center justify-center"
+          className="absolute left-[10px] top-1/2 inline-flex h-5 w-5 -translate-y-1/2 items-center justify-center"
           title={statusLabel}
           aria-label={statusLabel}
         >
@@ -454,14 +454,12 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
             className={`inline-flex h-5 w-5 items-center justify-center rounded text-foreground transition-opacity hover:opacity-[0.46] focus:outline-none ${
               suppressPinHover
                 ? 'pointer-events-none opacity-0'
-                : task.pinned
-                  ? 'opacity-[0.46]'
-                  : 'pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-[0.3] focus-visible:pointer-events-auto focus-visible:opacity-[0.46]'
+                : 'pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-[0.3] focus-visible:pointer-events-auto focus-visible:opacity-[0.46]'
             }`}
             aria-label={pinLabel}
             title={pinLabel}
           >
-            <PushPinIcon className="h-3.5 w-3.5" />
+            <PushPinIcon slashed={!task.pinned} className="h-3.5 w-3.5" />
           </button>
         </div>
       )}

@@ -1285,17 +1285,13 @@ const CoworkView: React.FC<CoworkViewProps> = ({
 
     return (
       <div
-        className="cowork-home-avatar mx-auto rounded-full relative overflow-hidden bg-white flex-shrink-0"
-        style={{ boxShadow: '0px 4px 10px 0px rgba(0, 0, 0, 0.1)' }}
+        className="cowork-home-avatar relative mx-auto flex-shrink-0 overflow-visible"
       >
-        <video
-          src={`${import.meta.env.BASE_URL}new/main-video.webm`}
-          autoPlay
-          loop
-          muted
-          playsInline
-          aria-label="main agent"
-          className="h-full w-full object-cover"
+        <img
+          src={`${import.meta.env.BASE_URL}new/logo-input.gif`}
+          alt="main agent"
+          draggable={false}
+          className="block h-full w-full object-contain"
         />
       </div>
     );
@@ -1698,7 +1694,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
                         onError={() => {
                           if (homeEmblemUrl) setFailedHomeEmblemUrl(homeEmblemUrl);
                         }}
-                        className="h-12 w-12 shrink-0 rounded-xl object-cover"
+                        className="h-12 w-[60.54px] shrink-0 rounded-xl object-contain"
                       />
                     ) : renderHomeAgentAvatar()}
                     <h2

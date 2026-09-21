@@ -1506,17 +1506,17 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
               }}
               aria-label={mediaType === 'image' ? '图像模型' : '视频模型'}
               aria-expanded={isOpen && activeTab === mediaType}
-              className={`flex h-8 w-[104px] shrink-0 items-center gap-1.5 rounded-lg px-2 text-[13px] text-[#000000] transition-colors hover:bg-surface-raised hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50 ${
-                isOpen && activeTab === mediaType ? 'bg-surface-raised text-foreground' : ''
+              className={`flex h-8 w-[116px] shrink-0 items-center gap-1.5 rounded-lg px-2 text-[13px] text-[#000000] transition-colors hover:bg-surface-raised disabled:cursor-not-allowed disabled:opacity-50 ${
+                isOpen && activeTab === mediaType ? 'bg-surface-raised' : ''
               }`}
             >
               <i
                 aria-hidden="true"
                 className={`iconfont ${mediaType === 'image' ? 'icon-Nw_icon_tupianshengcheng' : 'icon-Nw_icon_shipinshengcheng'}`}
-                style={{ fontSize: 16, lineHeight: 1 }}
+                style={{ color: '#000000', fontSize: 16, lineHeight: 1 }}
               />
-              <span>{mediaType === 'image' ? '图像模型' : '视频模型'}</span>
-              <i aria-hidden="true" className="iconfont icon-icon_xiala ml-auto inline-flex h-3 w-3 items-center justify-center" style={{ fontSize: 12, lineHeight: 1 }} />
+              <span className="whitespace-nowrap">{mediaType === 'image' ? '图像模型' : '视频模型'}</span>
+              <i aria-hidden="true" className="iconfont icon-icon_xiala ml-auto inline-flex h-3 w-3 items-center justify-center" style={{ color: '#000000', fontSize: 12, lineHeight: 1 }} />
             </button>
           ))}
         </div>

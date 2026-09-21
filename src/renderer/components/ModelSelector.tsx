@@ -376,7 +376,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     ? `${selectedModel.providerKey ?? ''}:${selectedModel.id}`
     : '';
   const selectedModelUnavailableFallbackLogKeyRef = React.useRef('');
-  const triggerMaxWidthClass = triggerMaxWidthClassName ?? (compact ? 'max-w-[220px]' : 'max-w-[280px]');
+  const triggerMaxWidthClass = triggerMaxWidthClassName ?? (compact ? 'max-w-[280px]' : 'max-w-[320px]');
   const triggerClassName = compact
     ? `space-x-1.5 px-2 py-1 rounded-lg ${triggerMaxWidthClass}`
     : `space-x-2 px-3 py-1.5 rounded-xl ${triggerMaxWidthClass}`;
@@ -791,7 +791,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     if (!selectedModel) return false;
     return isSameModelIdentity(model, selectedModel);
   };
-  const triggerMaxWidthClassNameOrDefault = triggerMaxWidthClassName ?? (compact ? 'max-w-[220px]' : 'max-w-[280px]');
+  const triggerMaxWidthClassNameOrDefault = triggerMaxWidthClassName ?? (compact ? 'max-w-[280px]' : 'max-w-[320px]');
   const triggerBodyClassName = collapsed
     ? 'h-8 w-8 shrink-0 justify-center rounded-lg'
     : triggerClassName;
