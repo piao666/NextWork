@@ -48,6 +48,10 @@ type AgentSettingsActionType =
 
 const AGENT_SETTINGS_ANALYTICS_SOURCE = 'agent_settings_panel';
 
+// 与「我的员工」编辑页（AgentsView）和新建数字员工弹窗（AgentCreateModal）保持同一套长度规则
+const AGENT_NAME_MAX_LENGTH = 20;
+const AGENT_DESCRIPTION_MAX_LENGTH = 100;
+
 const serializeAnalyticsList = (values: string[]): string | undefined => {
   const normalizedValues = values
     .map(value => value.trim())
@@ -375,7 +379,8 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
   };
 
   const handleSave = async () => {
-    if (!name.trim()) return;
+    // 与「我的员工」编辑页 / 新建数字员工弹窗同一套规则：名称、描述均为必填
+    if (!name.trim() || !description.trim()) return;
     const changedFields = getChangedFields();
     reportAgentSettingsAction('save_submit', {
       changedFields,
@@ -808,25 +813,34 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
           <div className="flex min-w-0 flex-1 items-start gap-3">
             <AgentAvatarPicker value={icon} onChange={setIcon} />
             <div className="min-w-0 flex-1 pt-0.5">
-              <input
-                type="text"
-                value={nameInputValue}
-                onChange={(e) => {
-                  setNameTouched(true);
-                  setName(e.target.value);
-                }}
-                placeholder={i18nService.t('agentNamePlaceholder')}
-                aria-label={i18nService.t('agentName')}
-                className="w-full bg-transparent text-lg font-semibold leading-6 text-foreground placeholder:text-secondary/40 focus:outline-none"
-              />
-              <input
-                type="text"
-                value={description}
-                onChange={(e) => setDescription(e.target.value)}
-                placeholder={i18nService.t('agentDescriptionPlaceholder')}
-                aria-label={i18nService.t('agentDescription')}
-                className="mt-0.5 w-full bg-transparent text-sm leading-5 text-secondary placeholder:text-secondary/50 focus:outline-none"
-              />
+              <div className="relative">
+                <input
+                  type="text"
+                  value={nameInputValue}
+                  onChange={(e) => {
+                    setNameTouched(true);
+                    // 硬截断：不受 IME 组合输入/受控回写时序影响，超长一律砍掉
+                    setName(e.target.value.slice(0, AGENT_NAME_MAX_LENGTH));
+                  }}
+                  maxLength={AGENT_NAME_MAX_LENGTH}
+                  placeholder={i18nService.t('agentNamePlaceholder')}
+                  aria-label={i18nService.t('agentName')}
+                  className="w-full bg-transparent text-lg font-semibold leading-6 text-foreground placeholder:text-secondary/40 focus:outline-none"
+                />
+              </div>
+              <div className="relative mt-0.5">
+                <input
+                  type="text"
+                  value={description}
+                  onChange={(e) => {
+                    setDescription(e.target.value.slice(0, AGENT_DESCRIPTION_MAX_LENGTH));
+                  }}
+                  maxLength={AGENT_DESCRIPTION_MAX_LENGTH}
+                  placeholder={i18nService.t('agentDescriptionPlaceholder')}
+                  aria-label={i18nService.t('agentDescription')}
+                  className="w-full bg-transparent text-sm leading-5 text-secondary placeholder:text-secondary/50 focus:outline-none"
+                />
+              </div>
             </div>
           </div>
           <button type="button" onClick={handleClose} className="mt-1 p-2 rounded-lg hover:bg-surface-raised transition-colors">
@@ -925,7 +939,7 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
             <button
               type="button"
               onClick={handleSave}
-              disabled={!name.trim() || saving}
+              disabled={!name.trim() || !description.trim() || saving}
               className="h-9 px-5 text-sm font-medium rounded-lg bg-primary text-white hover:bg-primary-hover disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
             >
               {saving ? i18nService.t('saving') : i18nService.t('save')}
