@@ -204,7 +204,7 @@ const BrowserCredentialSettings: React.FC = () => {
         <Modal
           onClose={closeAddDialog}
           onEscape={closeAddDialog}
-          overlayClassName="fixed inset-0 z-[70] flex items-center justify-center bg-black/25"
+          overlayClassName="fixed inset-0 z-[3100] flex items-center justify-center bg-black/25"
           className="w-full max-w-[460px] rounded-2xl border border-border bg-background p-5 shadow-modal"
         >
           <form onSubmit={saveCredential}>
@@ -281,7 +281,7 @@ const BrowserCredentialSettings: React.FC = () => {
         <Modal
           onClose={() => !deleting && setDeleteTarget(null)}
           onEscape={() => !deleting && setDeleteTarget(null)}
-          overlayClassName="fixed inset-0 z-[70] flex items-center justify-center bg-black/25"
+          overlayClassName="fixed inset-0 z-[3100] flex items-center justify-center bg-black/25"
           className="w-full max-w-[420px] rounded-2xl border border-border bg-background p-5 shadow-modal"
         >
           <h3 className="text-base font-semibold text-foreground">

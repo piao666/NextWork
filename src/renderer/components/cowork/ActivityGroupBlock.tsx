@@ -116,9 +116,13 @@ const ActivityGroupBlock: React.FC<{
         </span>
         {!showLiveAction && diffStats && (
           <span className="text-sm tabular-nums flex-shrink-0">
-            <span className="text-green-600 dark:text-green-400">+{diffStats.added}</span>
-            {' '}
-            <span className="text-red-500 dark:text-red-400">-{diffStats.removed}</span>
+            {diffStats.added > 0 && (
+              <span className="text-green-600 dark:text-green-400">+{diffStats.added}</span>
+            )}
+            {diffStats.added > 0 && diffStats.removed > 0 && ' '}
+            {diffStats.removed > 0 && (
+              <span className="text-red-500 dark:text-red-400">-{diffStats.removed}</span>
+            )}
           </span>
         )}
         <ChevronRightIcon

@@ -49,6 +49,17 @@ const agentSlice = createSlice({
   reducers: {
     setAgents(state, action: PayloadAction<AgentSummary[]>) {
       state.agents = action.payload;
+      // 当前选中的数字员工可能已经被删掉了（删除动作来自别处，或者列表是外部刷新的）：
+      // 留在它上面会让新会话落成一条孤儿会话，引擎随后必然报 patch 失败 —— 2026-09-21
+      // 线上那句 `Session patch failed unexpectedly. Retry the request.` 就是这么来的。
+      // 列表为空时不动：那是还没加载出来的中间态，不能拿它判定 agent 不存在。
+      if (
+        state.currentAgentId !== 'main'
+        && action.payload.length > 0
+        && !action.payload.some((agent) => agent.id === state.currentAgentId)
+      ) {
+        state.currentAgentId = 'main';
+      }
     },
 
     setCurrentAgentId(state, action: PayloadAction<string>) {

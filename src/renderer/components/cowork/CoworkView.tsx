@@ -1,6 +1,6 @@
 import { ArrowPathIcon, ExclamationTriangleIcon } from '@heroicons/react/24/outline';
 import type { CoworkBrowserAnnotationMessageBatch } from '@shared/cowork/browserAnnotations';
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 
 import { buildGoalSettingMessageMetadata } from '../../../common/goalCommandDisplay';
@@ -86,7 +86,22 @@ const logCoworkViewModel = (message: string): void => {
   window.electron?.log?.fromRenderer?.('debug', 'CoworkView', message);
 };
 
-const getSessionAgentId = (agentId?: string | null): string => agentId?.trim() || 'main';
+/**
+ * 会话归属的 agent 必须是真实存在的数字员工。数字员工被删掉之后，renderer 的记忆里
+ * 可能还留着它的 id，用它建出来的会话引擎打不通模型 —— 2026-09-21 线上那句
+ * `Session patch failed unexpectedly. Retry the request.` 就是这么来的
+ * （真实异常：published model catalog owner did not identify one configured agent）。
+ * 查不到就回落 main；knownAgentIds 为空时不判定 —— 那是列表还没加载出来的中间态。
+ */
+const getSessionAgentId = (
+  agentId: string | null | undefined,
+  knownAgentIds?: ReadonlySet<string>,
+): string => {
+  const trimmed = agentId?.trim();
+  if (!trimmed || trimmed === 'main') return 'main';
+  if (!knownAgentIds || knownAgentIds.size === 0) return trimmed;
+  return knownAgentIds.has(trimmed) ? trimmed : 'main';
+};
 
 export interface CoworkViewProps {
   onRequestAppSettings?: (options?: SettingsOpenOptions) => void;
@@ -202,6 +217,8 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   }, [currentAgentId]);
   const startupCreditEntry = useStartupCreditCampaignEntry();
   const agents = useSelector((state: RootState) => state.agent.agents);
+  // 交给 getSessionAgentId 做归属校验：列表里的 agent 才算存在。
+  const knownAgentIds = useMemo(() => new Set(agents.map((agent) => agent.id)), [agents]);
   const currentAgent = agents.find((agent) => agent.id === currentAgentId);
   const shouldPresentConversation = Boolean(currentSession || sessionNavigationTargetId);
   // 首页工作目录：优先带出当前 agent 配的默认文件夹(workingDirectory)，
@@ -601,7 +618,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         tempSessionId: sessionId,
         title: tempSession.title,
         cwd: tempSession.cwd || effectiveHomeWorkingDirectory,
-        agentId: opts.agentId || getSessionAgentId(currentAgentId),
+        agentId: opts.agentId || getSessionAgentId(currentAgentId, knownAgentIds),
         systemPrompt: opts.systemPrompt || '',
         text: [{ role: 'user', content: opts.prompt }],
       };
@@ -754,7 +771,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     // Prevent duplicate submissions
     if (isStartingRef.current) return false;
     isStartingRef.current = true;
-    const startAgentId = getSessionAgentId(currentAgentId);
+    const startAgentId = getSessionAgentId(currentAgentId, knownAgentIds);
     if (startAgentId !== 'main') {
       await agentService.markAgentAsUsed(startAgentId);
     }

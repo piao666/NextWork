@@ -1038,6 +1038,43 @@ test('deleteAgent removes its task history before an agent with the same name is
   expect(store.listSessions(20, 0, recreated.id)).toEqual([]);
 });
 
+test('deleteOrphanAgentSessions clears task history of agents that no longer exist', () => {
+  // 复刻 2026-09-21 的现场：数字员工先被删掉，会话是在删除动作之后才建出来的，
+  // 所以 deleteAgent 那一步没机会清它，库里只剩一条没有归属的孤儿会话 ——
+  // 引擎随后拿它的 agent 去打 model patch，必然回 `Session patch failed unexpectedly`。
+  // 默认 agent 恒在（生产库里它不可删除），它是「agents 表已播种」的信号。
+  const seededAt = Date.now();
+  db.prepare(
+    `INSERT INTO agents (id, name, model, icon, skill_ids, enabled, is_default, source, preset_id, description, system_prompt, identity, created_at, updated_at)
+     VALUES ('main', 'main', '', '', '[]', 1, 1, 'custom', '', '', '', '', ?, ?)`,
+  ).run(seededAt, seededAt);
+
+  const agent = store.createAgent({ name: 'zz 237384' });
+  // 顺带锁住 id 规则：名字里的 ASCII 会被 slug 化，中文才回落 uuid（见 createAgent）。
+  expect(agent.id).toBe('zz-237384');
+  db.prepare('DELETE FROM agents WHERE id = ?').run(agent.id);
+  const orphan = store.createSession('Orphan Task', '/tmp/docs-project', '', 'local', [], agent.id);
+  insertMessage('msg-orphan', orphan.id, 'assistant', 'never delivered', '{}', 1);
+  const kept = store.createSession('Main Task', '/tmp/docs-project', '', 'local', [], 'main');
+
+  expect(store.deleteOrphanAgentSessions()).toContain(orphan.id);
+
+  const messageCount = db
+    .prepare('SELECT COUNT(*) AS count FROM cowork_messages WHERE session_id = ?')
+    .get(orphan.id) as { count: number };
+  expect(messageCount.count).toBe(0);
+  expect(store.listSessions(20, 0, 'main').map(session => session.id)).toContain(kept.id);
+});
+
+test('deleteOrphanAgentSessions keeps everything when no agent has been seeded yet', () => {
+  // agents 表为空是「还没播种完」的中间态，不能据此判定 agent 不存在而误删用户数据。
+  db.prepare('DELETE FROM agents').run();
+  const session = store.createSession('Main Task', '/tmp/docs-project', '', 'local', [], 'main');
+
+  expect(store.deleteOrphanAgentSessions()).toEqual([]);
+  expect(store.listSessions(20, 0, 'main').map(item => item.id)).toContain(session.id);
+});
+
 test('createAgent clears orphaned task history left by legacy agent deletion', () => {
   const agent = store.createAgent({ name: 'Legacy Deleted Agent' });
   const session = store.createSession('Legacy Orphan Task', '/tmp/docs-project', '', 'local', [], agent.id);
@@ -1218,6 +1255,35 @@ test('resetRunningSessions batches changed projections and leaves no-op reset si
   expect(listener.mock.calls[0][0].changedSessionIds.sort()).toEqual(['reset-a', 'reset-b']);
   expect(store.resetRunningSessions()).toBe(0);
   expect(listener).toHaveBeenCalledTimes(1);
+});
+
+test('resetRunningSessions marks a turn cut off mid-tool-call and leaves a clean turn unmarked', () => {
+  // A turn never ends on a tool_use — that shape means the process died while
+  // the tool was still running (2026-09-21: an app restart swallowed a
+  // `node convert.js` result and the next turn had no way to know).
+  insertSession('cut-mid-tool', 'main', 'A', 1);
+  store.addMessage('cut-mid-tool', { type: 'user', content: '做一个pptx' });
+  store.addMessage('cut-mid-tool', { type: 'tool_use', content: 'Using tool: exec' });
+  // A completed turn ends on an assistant message and must stay unmarked.
+  insertSession('ended-clean', 'main', 'B', 1);
+  store.addMessage('ended-clean', { type: 'assistant', content: '已完成' });
+  db.prepare("UPDATE cowork_sessions SET status = 'running'").run();
+
+  expect(store.resetRunningSessions()).toBe(2);
+
+  const lastOf = (id: string) => db.prepare(
+    'SELECT type, content, metadata FROM cowork_messages WHERE session_id = ? ORDER BY sequence DESC LIMIT 1',
+  ).get(id) as { type: string; content: string; metadata: string | null };
+
+  const marked = lastOf('cut-mid-tool');
+  expect(marked.type).toBe('system');
+  expect(JSON.parse(marked.metadata ?? '{}').kind).toBe(CoworkSystemMessageKind.InterruptedTurn);
+  expect(marked.content.trim()).not.toBe('');
+  expect(store.getSession('cut-mid-tool')?.status).toBe('idle');
+
+  const clean = lastOf('ended-clean');
+  expect(clean.type).toBe('assistant');
+  expect(clean.metadata).toBeNull();
 });
 
 test('subagent upsert notifies creation and actual repeated running timestamp writes', () => {

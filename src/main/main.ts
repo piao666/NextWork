@@ -2900,6 +2900,26 @@ const resolveSessionWorkingDirectory = (options: { cwd?: string; agentId?: strin
   return resolveAgentDefaultWorkingDirectory(options.agentId);
 };
 
+/**
+ * 会话归属的 agent 必须是真实存在的数字员工。数字员工被删掉之后，renderer 记忆里的
+ * currentAgentId（以及已经落库的会话记录）仍可能指着它的 id，于是新会话落库成孤儿
+ * 会话，引擎随后打 model patch 时必然失败 —— 2026-09-21 线上那句
+ * `Session patch failed unexpectedly. Retry the request.` 就是这么来的（真实异常：
+ * published model catalog owner did not identify one configured agent）。
+ * 这里按 store 现状归一：查不到的 agent 一律回落 main，宁可落到默认 agent，
+ * 也不让孤儿会话产生。
+ */
+const resolveKnownCoworkAgentId = (agentId?: string | null): string => {
+  const trimmed = agentId?.trim();
+  if (!trimmed || trimmed === AgentId.Main) return AgentId.Main;
+  try {
+    return getCoworkStore().getAgent(trimmed) ? trimmed : AgentId.Main;
+  } catch {
+    // store 还没就绪时不要武断改写归属，落到默认 agent 是安全解。
+    return AgentId.Main;
+  }
+};
+
 const NEW_USER_WELCOME_SESSION_ID_STORE_KEY = 'new_user_welcome_session_id';
 const NEW_USER_WELCOME_CONTENT_MAX_LENGTH = 4000;
 
@@ -10605,6 +10625,9 @@ const serverBaseUrl = getAppBackendBaseUrl();
       },
     ) => {
       try {
+        // 数字员工可能刚被删掉，而 renderer 还记着它（见 resolveKnownCoworkAgentId）。
+        // 入口处先归一，后面的工作目录、model gate、落库、下发引擎用的是同一个值。
+        options.agentId = resolveKnownCoworkAgentId(options.agentId);
         const ipcStartedAtMs = Date.now();
         const requestAccountScope = getCurrentMediaAccountScope();
         console.log(
@@ -11026,6 +11049,24 @@ const engineWaitStartedAtMs = Date.now();
 // 主 agent：会话 cwd 由各会话自行维护（历史选择/会话内修改），不再被 agent 默认目录覆盖，
 // 否则改默认文件夹会连带改掉所有历史主对话、并让新建对话跟着历史会话走。
 const sessionAgentId = existingSession?.agentId?.trim() || 'main';
+        // 会话所属的数字员工已经被删掉：继续轮会拿这个不存在的 agent 去打 model patch，
+        // 引擎必然回 `Session patch failed unexpectedly`（2026-09-21 实测下来的报错）。
+        // 这种会话恢复不了（引擎侧 transcript 也绑在那个 agent 上），所以直接给出中文
+        // 原因，别让用户对着一个「重试」按钮反复点。
+        if (
+          existingSession
+          && sessionAgentId !== 'main'
+          && resolveKnownCoworkAgentId(sessionAgentId) !== sessionAgentId
+        ) {
+          console.warn(
+            `[Cowork] refusing to continue session ${options.sessionId}: `
+            + `agent ${sessionAgentId} no longer exists`,
+          );
+          return {
+            success: false,
+            error: t('coworkErrorAgentMissing'),
+          };
+        }
 if (sessionAgentId !== 'main') {
   const agentWorkingDir = getAgentManager().getAgent(sessionAgentId)?.workingDirectory?.trim();
   if (agentWorkingDir && existingSession && existingSession.cwd?.trim() !== agentWorkingDir) {
@@ -11817,6 +11858,8 @@ if (sessionAgentId !== 'main') {
       },
     ): Promise<{ success: boolean; session?: CoworkSession; error?: string }> => {
       try {
+        // 同 'cowork:session:start'：agent 已经不存在的话，这条直连会话永远打不通模型。
+        options.agentId = resolveKnownCoworkAgentId(options.agentId);
         const prompt = stripNullChars(options?.prompt ?? '');
         if (!prompt.trim()) {
           return { success: false, error: 'direct_session_prompt_missing' };
@@ -16975,6 +17018,13 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       getMetadata: key => store?.get(key),
       setMetadata: (key, value) => store?.set(key, value),
     });
+    // 清掉历史遗留的孤儿会话（挂在已删除数字员工上的那些）：它们没有归属、点进去也
+    // 打不通模型，引擎只会回 `Session patch failed unexpectedly`（2026-09-21 实测）。
+    try {
+      getCoworkStore().deleteOrphanAgentSessions();
+    } catch (error) {
+      console.warn('[Main] orphan session cleanup failed:', error);
+    }
     unsubscribeLibrarySessionChanges?.();
     unsubscribeLibrarySessionChanges = getCoworkStore().onSessionProjectionChanges(changes => {
       libraryIndexService?.notifySessionProjectionChanges(changes);

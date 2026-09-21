@@ -8,6 +8,7 @@ import {
   SkinPackKitMetadata,
   SkinPackSkillId,
 } from '../../shared/skin/kit';
+import { ProtectedBrandPhrase } from '../../shared/branding/protectedBrandPhrases';
 
 const SKIN_CREATOR_SKILL_METADATA: KitSkillMetadata = {
   id: SkinPackSkillId.BuiltIn,
@@ -30,8 +31,8 @@ export function buildSkinPackMarketplaceKit(): Record<string, unknown> {
   return {
     id: SkinPackKitId.BuiltIn,
     name: {
-      en: 'Customize NextWork',
-      zh: 'NextWork 外观定制',
+      en: ProtectedBrandPhrase.SkinKitEn,
+      zh: ProtectedBrandPhrase.SkinKitZh,
     },
     description: {
       en: 'Describe the look you want. AI creates a custom backdrop and emblem, coordinates the interface colors, and applies it to NextWork.',

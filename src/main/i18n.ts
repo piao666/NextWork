@@ -125,6 +125,8 @@ browserCredentialApprovalHeader: '保存的登录信息',
       '[未收到有效回复] AI 服务未返回可展示内容，请稍后重试或切换模型。',
     taskOutputTruncated:
       '[输出未完成] 模型已达到本次输出长度上限。部分结果已保留，但任务未确认完成；你可以继续对话以从中断处继续。',
+    taskInterruptedByAppRestart:
+      '[任务被中断] 上一轮任务执行到一半时应用退出了，这一轮没有跑完（工具结果没有返回）。可以回复「继续」让我接着做。',
 
     // Feishu bot install
     feishuVerifyCredentialsFailed: '凭证验证失败，请检查 App ID 和 App Secret 是否正确',
@@ -177,6 +179,7 @@ browserCredentialApprovalHeader: '保存的登录信息',
     coworkErrorConversationContentInvalid: '对话内容校验失败，请新建对话后重试。',
     coworkErrorServerError: '服务端出现错误，请稍后重试。',
     coworkErrorEngineNotReady: 'AI 引擎正在启动中，请稍等几秒后重试。',
+    coworkErrorAgentMissing: '这个数字员工已被删除，对话无法继续。请在左侧新建对话再试。',
     serverModelMetadataUnavailable: '套餐模型信息暂不可用，请刷新后重试。',
     serverModelRuntimeProfileUnsupported: '该套餐模型的任务兼容配置不受当前版本支持。',
     serverModelToolCallingUnavailable: '该模型尚未开放任务工具调用。',
@@ -537,6 +540,8 @@ browserCredentialApprovalHeader: 'Saved login',
       '[No usable reply] The AI service did not return displayable content. Please try again later or switch models.',
     taskOutputTruncated:
       '[Output incomplete] The model reached the output limit for this response. The partial result was preserved, but the task is not confirmed complete. Continue the conversation to resume.',
+    taskInterruptedByAppRestart:
+      '[Task interrupted] The app exited while the previous task was still running, so that turn never finished (its tool result never came back). Reply "continue" to resume.',
 
     // Feishu bot install
     feishuVerifyCredentialsFailed:
@@ -595,6 +600,8 @@ browserCredentialApprovalHeader: 'Saved login',
     coworkErrorConversationContentInvalid: 'Conversation content validation failed. Start a new conversation and try again.',
     coworkErrorServerError: 'Server error occurred. Please try again later.',
     coworkErrorEngineNotReady: 'AI engine is starting up. Please wait a few seconds and try again.',
+    coworkErrorAgentMissing:
+      'This digital employee has been deleted, so this conversation cannot continue. Start a new conversation from the sidebar.',
     serverModelMetadataUnavailable:
       'Package model information is temporarily unavailable. Refresh and try again.',
     serverModelRuntimeProfileUnsupported:
