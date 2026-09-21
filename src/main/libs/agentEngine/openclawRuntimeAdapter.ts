@@ -156,6 +156,8 @@ import {
   isAutoFailoverEnabled,
   normalizeModelIdForFailover,
   resolveNextAutoFailoverModel,
+  resolveStrongTierModel,
+  resolveTierForModel,
 } from './coworkAutoFailover';
 import {
   buildCoworkContinuityCapsule,
@@ -182,7 +184,6 @@ import {
   classifyDirectComplexityRace,
   type ClassifyDirectRaceResult,
   DEFAULT_CLASSIFY_TIMEOUT_MS,
-  DIRECT_STRONG_TIER_MODEL,
   isEngineRouteTierEnabled,
   resolveClassifyExtraBody,
   resolveClassifyModel,
@@ -892,6 +893,13 @@ type ActiveTurn = {
   toolUseMessageIdByToolCallId: Map<string, string>;
   toolResultMessageIdByToolCallId: Map<string, string>;
   toolResultTextByToolCallId: Map<string, string>;
+  /** Tool call ids that already produced a final (phase=result) outcome. */
+  toolResultFinalizedToolCallIds: Set<string>;
+  /**
+   * Consecutive failed tool results in this turn; any success resets it to 0.
+   * Unlike a flat call count, this separates "long task" from "dead service".
+   */
+  consecutiveToolErrorCount: number;
   /**
    * Reason text of a critical tool-loop veto seen in this turn. The runtime
    * ends such runs with its generic incomplete-turn copy, so this context is
@@ -1455,6 +1463,75 @@ export const resolveToolEventIsError = (data: unknown): boolean => {
   if (!isRecord(data)) return false;
   if (data.isError) return true;
   return isRecord(data.result) && data.result.isError === true;
+};
+
+/**
+ * Consecutive failed tool results that mark a turn as a runaway retry loop.
+ * This is the real signal for "an external service is dead and the engine keeps
+ * retrying" (2026-09-14 weather case: every fetch timed out and the engine
+ * cycled wttr.in/moji/tianqi.com on its own). A single successful call resets
+ * the streak, so a long task that keeps making progress never trips it.
+ */
+export const resolveMaxConsecutiveToolErrors = (): number => {
+  const raw = Number(process.env.COWORK_MAX_CONSECUTIVE_TOOL_ERRORS);
+  return Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : 12;
+};
+
+/**
+ * Backstop for a turn that keeps calling tools *successfully* yet never
+ * finishes. Legitimate long-running tasks (build a deck, render thumbnails,
+ * poll a media task) need hundreds of calls, so this sits far above the old
+ * flat 60-call cap and only exists to bound a genuinely infinite loop.
+ */
+export const resolveMaxToolCallsPerTurn = (): number => {
+  const raw = Number(process.env.COWORK_MAX_TOOL_CALLS_PER_TURN);
+  return Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : 500;
+};
+
+/** Failure statuses the engine itself reports through tool result details. */
+const TOOL_RESULT_FAILURE_STATUSES = new Set([
+  'error',
+  'failed',
+  'failure',
+  'timeout',
+  'timed_out',
+  'blocked',
+  'denied',
+  'forbidden',
+  'unavailable',
+  'approval-unavailable',
+  'disabled',
+  'aborted',
+  'cancelled',
+  'canceled',
+  'killed',
+  'invalid',
+]);
+
+/**
+ * Structured failure signal, mirroring the engine's own `isToolResultError`
+ * (openclaw/src/agents/tool-result-error.ts). The event's `isError` is the
+ * primary signal, but the engine also treats a result whose details carry
+ * ok/success=false, a failure status, timedOut, an error, or a non-zero exit
+ * code as failed. The breaker has to see the same failures the engine does —
+ * otherwise a dead service that answers with structured errors would never
+ * trip it. Text sniffing is deliberately excluded: a successful call whose
+ * output merely mentions an error must stay a success.
+ */
+export const isStructuredToolFailure = (result: unknown): boolean => {
+  if (!isRecord(result)) return false;
+  const details = isRecord(result.details) ? result.details : null;
+  if (!details) return false;
+  const ok = details.ok;
+  const success = details.success;
+  const explicitlySuccessful = ok === true || success === true;
+  if (ok === false || success === false) return true;
+  const status = typeof details.status === 'string' ? details.status.trim().toLowerCase() : '';
+  if (TOOL_RESULT_FAILURE_STATUSES.has(status) && !explicitlySuccessful) return true;
+  if (details.timedOut === true || Boolean(details.error)) return true;
+  if (status === 'completed') return false;
+  const exitCode = details.exitCode;
+  return typeof exitCode === 'number' && Number.isFinite(exitCode) && exitCode !== 0;
 };
 
 const extractAgentNameFromSessionKey = (sessionKey: string | undefined | null): string | undefined => {
@@ -6022,8 +6099,19 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       const wantsStrongTier = classification
         && (classification.complexity === 'complex' || classification.complexity === 'reasoning');
       const nullLongTaskFallback = !classification && !tierClassifyRuleHit && isLongTaskShaped(prompt);
-      if ((wantsStrongTier || nullLongTaskFallback) && currentModel !== DIRECT_STRONG_TIER_MODEL) {
-        effectiveModel = DIRECT_STRONG_TIER_MODEL;
+      // Upgrade target comes from the STRONG CHAIN HEAD (2026-09-21), no
+      // longer the frozen DIRECT_STRONG_TIER_MODEL constant — a product
+      // reorder of the chain now decides which model complex turns actually
+      // run on. Catalog-filtered: a head retired server-side upgrades to the
+      // next live candidate instead of failing every complex turn.
+      const strongTierModel = resolveStrongTierModel(
+        this.options.getAutoFailoverAvailableModelIds?.() ?? null,
+      );
+      const upgradedToStrongTier = (wantsStrongTier || nullLongTaskFallback)
+        && !!strongTierModel
+        && currentModel !== strongTierModel;
+      if (upgradedToStrongTier) {
+        effectiveModel = strongTierModel;
       }
       // Routing ledger W2/W3 (engine channel, 0913 decision A): the classify
       // outcome (success and null both) plus the upgrade record when this
@@ -6051,11 +6139,11 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         tier: (wantsStrongTier || nullLongTaskFallback) ? 'strong' : 'default',
         pinned: false,
         ruleId: tierClassifyRuleHit?.ruleId,
-        upgradeTrail: (wantsStrongTier || nullLongTaskFallback) && currentModel !== DIRECT_STRONG_TIER_MODEL
+        upgradeTrail: upgradedToStrongTier
           ? [{
               ts: new Date().toISOString(),
               from: currentModel,
-              to: DIRECT_STRONG_TIER_MODEL,
+              to: strongTierModel,
               via: wantsStrongTier ? 'engine-route' : 'null-fallback',
             }]
           : undefined,
@@ -6082,7 +6170,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       const normalizedEffective = normalizeModelIdForFailover(effectiveModel);
       if (triedIds.includes(normalizedEffective)) {
         const nextModel = resolveNextAutoFailoverModel({
-          tier: normalizedEffective === DIRECT_STRONG_TIER_MODEL ? 'strong' : 'default',
+          tier: resolveTierForModel(normalizedEffective),
           triedModels: options.autoFailoverTriedModels,
           availableModelIds: this.options.getAutoFailoverAvailableModelIds?.() ?? null,
         });
@@ -6361,6 +6449,8 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       toolUseMessageIdByToolCallId: new Map(),
       toolResultMessageIdByToolCallId: new Map(),
       toolResultTextByToolCallId: new Map(),
+      toolResultFinalizedToolCallIds: new Set(),
+      consecutiveToolErrorCount: 0,
       mediaStatusPollCountByToolCallId: new Map(),
       mediaStatusPollCountByTaskId: new Map(),
       mediaStatusPollBaseByToolCallId: new Map(),
@@ -9989,20 +10079,21 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     }
 
     if (!turn.toolUseMessageIdByToolCallId.has(toolCallId)) {
-      // Runaway tool-loop cap: the engine keeps retrying on its own when an
-      // external service is dead (2026-09-14: a city-less weather ask burned
-      // 25-50 tool calls cycling wttr.in/moji/tianqi.com after every fetch
-      // timed out). Stop the turn once distinct tool calls exceed the cap —
-      // legitimate heavy tasks stay far below it, and the user gets an
-      // explanation instead of a spinner that never ends.
-      const maxToolCalls = Number(process.env.COWORK_MAX_TOOL_CALLS_PER_TURN) || 60;
+      // Absolute backstop only. Legitimate long tasks (build a deck, render
+      // thumbnails, poll a media task) fire hundreds of tool calls, so a flat
+      // cap this low used to kill successful work mid-flight (2026-09-21
+      // mid-autumn PPT case). The real runaway signal — a dead external
+      // service making the engine retry forever — is handled by the
+      // consecutive-failure breaker in the result branch below; this counter
+      // just bounds a genuinely infinite loop.
+      const maxToolCalls = resolveMaxToolCallsPerTurn();
       if (turn.toolUseMessageIdByToolCallId.size >= maxToolCalls) {
         console.warn(
           `[OpenClawRuntime] runaway tool loop: session ${sessionId} hit ${turn.toolUseMessageIdByToolCallId.size} distinct tool calls (cap ${maxToolCalls}); stopping the turn.`,
         );
         const runawayMessage = this.store.addMessage(sessionId, {
           type: 'assistant',
-          content: `已自动停止：本次对话的工具调用次数超过上限（${maxToolCalls} 次系统上限），疑似外部服务不可用导致的循环重试。请稍后再试，或换一种问法。`,
+          content: `已自动停止：本次对话的工具调用次数超过上限（${maxToolCalls} 次系统上限）。建议把任务拆成几个更小的步骤再试。`,
         });
         this.emit('message', sessionId, runawayMessage);
         this.stopSession(sessionId);
@@ -10130,6 +10221,19 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       turn.toolResultTextByToolCallId.set(toolCallId, finalContent);
       this.emitActivity(sessionId, CoworkActivityStage.ProcessingToolResult, turn.runId);
 
+      // Count each tool call's final outcome once (updates and backfills can
+      // re-enter this branch). A success clears the streak so a task that is
+      // still making progress keeps running; an unbroken failure streak is the
+      // signature of a dead external service.
+      if (!turn.toolResultFinalizedToolCallIds.has(toolCallId)) {
+        turn.toolResultFinalizedToolCallIds.add(toolCallId);
+        if (isError || isStructuredToolFailure(data.result)) {
+          turn.consecutiveToolErrorCount += 1;
+        } else {
+          turn.consecutiveToolErrorCount = 0;
+        }
+      }
+
       // Track subagent session keys from sessions_spawn results
       if (toolNameRaw.toLowerCase() === 'sessions_spawn' && finalContent) {
         this.subagentTracker.onSpawnResult(toolCallId, finalContent, toToolInputRecord(data.args));
@@ -10145,7 +10249,32 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       if (!finalContent.trim()) {
         this.turnHistorySync.scheduleToolResultBackfill(sessionId, toolCallId);
       }
+      if (turn.consecutiveToolErrorCount >= resolveMaxConsecutiveToolErrors()) {
+        this.stopTurnOnConsecutiveToolErrors(sessionId, turn);
+        return;
+      }
     }
+  }
+
+  /**
+   * Stop a turn whose tools keep failing back to back. This replaces the old
+   * flat "60 tool calls per turn" cap as the primary runaway guard: the failure
+   * mode we actually hit (a dead external service making the engine retry on
+   * its own — 2026-09-14 weather case) shows up as an unbroken streak of failed
+   * results, not as a large call count. Because any success clears the streak,
+   * a long task that keeps making progress is never cut off here.
+   */
+  private stopTurnOnConsecutiveToolErrors(sessionId: string, turn: ActiveTurn): void {
+    const cap = resolveMaxConsecutiveToolErrors();
+    console.warn(
+      `[OpenClawRuntime] runaway tool loop: session ${sessionId} hit ${turn.consecutiveToolErrorCount} consecutive failed tool calls (cap ${cap}); stopping the turn.`,
+    );
+    const runawayMessage = this.store.addMessage(sessionId, {
+      type: 'assistant',
+      content: `已自动停止：连续 ${turn.consecutiveToolErrorCount} 次工具调用失败，疑似外部服务不可用导致的循环重试。请稍后再试，或换一种问法。`,
+    });
+    this.emit('message', sessionId, runawayMessage);
+    this.stopSession(sessionId);
   }
 
   private handleChatEvent(payload: unknown, seq?: number): void {
@@ -11030,9 +11159,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         const failedModel = turn.model || '';
         const triedModels = [...turn.autoFailover.triedModels, failedModel].filter(Boolean);
         const nextModel = resolveNextAutoFailoverModel({
-          tier: normalizeModelIdForFailover(failedModel) === DIRECT_STRONG_TIER_MODEL
-            ? 'strong'
-            : 'default',
+          tier: resolveTierForModel(failedModel),
           triedModels,
           availableModelIds: this.options.getAutoFailoverAvailableModelIds?.() ?? null,
         });
@@ -13430,6 +13557,8 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       toolUseMessageIdByToolCallId: new Map(),
       toolResultMessageIdByToolCallId: new Map(),
       toolResultTextByToolCallId: new Map(),
+      toolResultFinalizedToolCallIds: new Set(),
+      consecutiveToolErrorCount: 0,
       mediaStatusPollCountByToolCallId: new Map(),
       mediaStatusPollCountByTaskId: new Map(),
       mediaStatusPollBaseByToolCallId: new Map(),

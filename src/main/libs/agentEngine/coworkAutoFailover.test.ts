@@ -6,6 +6,8 @@ import {
   isAutoFailoverEnabled,
   normalizeModelIdForFailover,
   resolveNextAutoFailoverModel,
+  resolveStrongTierModel,
+  resolveTierForModel,
 } from './coworkAutoFailover';
 
 /**
@@ -59,26 +61,26 @@ describe('resolveNextAutoFailoverModel 候选解析', () => {
   test('strong 链按序取下一候选，跳过已试', () => {
     expect(resolveNextAutoFailoverModel({
       tier: 'strong',
-      triedModels: ['deepseek-v4-pro-0813'],
-    })).toBe('glm-5.3');
+      triedModels: ['glm-5.3'],
+    })).toBe('deepseek-v4-pro-0813');
     expect(resolveNextAutoFailoverModel({
       tier: 'strong',
-      triedModels: ['deepseek-v4-pro-0813', 'glm-5.3'],
-    })).toBe('glm-5.2');
+      triedModels: ['glm-5.3', 'deepseek-v4-pro-0813'],
+    })).toBe('kimi-k2.6');
   });
 
   test('default 链独立解析', () => {
     expect(resolveNextAutoFailoverModel({
       tier: 'default',
-      triedModels: ['deepseek-v4-flash-0731'],
+      triedModels: ['MiniMax-M2.5'],
     })).toBe('qwen3.6-flash');
   });
 
   test('ref 归一化：lobsterai-server/ 前缀的 tried 同样命中', () => {
     expect(resolveNextAutoFailoverModel({
       tier: 'strong',
-      triedModels: ['lobsterai-server/deepseek-v4-pro-0813', 'lobsterai-server/glm-5.3'],
-    })).toBe('glm-5.2');
+      triedModels: ['lobsterai-server/glm-5.3', 'lobsterai-server/deepseek-v4-pro-0813'],
+    })).toBe('kimi-k2.6');
   });
 
   test('目录过滤：不在目录里的候选跳过（后端已下架不选）', () => {
@@ -129,6 +131,52 @@ describe('normalizeModelIdForFailover', () => {
   test('空串安全', () => {
     expect(normalizeModelIdForFailover('')).toBe('');
     expect(normalizeModelIdForFailover(undefined as unknown as string)).toBe('');
+  });
+});
+
+describe('resolveStrongTierModel 升档目标', () => {
+  test('无目录快照 → 链首（glm-5.3 产品指定）', () => {
+    expect(resolveStrongTierModel(null)).toBe('glm-5.3');
+    expect(resolveStrongTierModel(undefined)).toBe('glm-5.3');
+  });
+
+  test('目录里有链首 → 链首', () => {
+    expect(resolveStrongTierModel(new Set(['glm-5.3']))).toBe('glm-5.3');
+  });
+
+  test('链首被下架 → 顺延到下一个在目录里的候选', () => {
+    expect(resolveStrongTierModel(new Set(['kimi-k2.6', 'glm-5.2']))).toBe('kimi-k2.6');
+  });
+
+  test('目录里一个 strong 候选都没有 → 回落链首（不升级会漏，但仍是强档首选）', () => {
+    expect(resolveStrongTierModel(new Set(['some-other-model']))).toBe('glm-5.3');
+  });
+
+  test('目录为空集 → 回落链首', () => {
+    expect(resolveStrongTierModel(new Set())).toBe('glm-5.3');
+  });
+});
+
+describe('resolveTierForModel 档位归属', () => {
+  test('strong 链成员 → strong（含 ref 前缀）', () => {
+    expect(resolveTierForModel('glm-5.3')).toBe('strong');
+    expect(resolveTierForModel('lobsterai-server/deepseek-v4-pro-0813')).toBe('strong');
+    expect(resolveTierForModel('kimi-k2.6')).toBe('strong');
+  });
+
+  test('default 链成员 → default', () => {
+    expect(resolveTierForModel('qwen3.6-flash')).toBe('default');
+    expect(resolveTierForModel('MiniMax-M2.5')).toBe('default');
+  });
+
+  test('两条链都不在 → default（保持既有行为）', () => {
+    expect(resolveTierForModel('some-unknown-model')).toBe('default');
+    expect(resolveTierForModel('')).toBe('default');
+  });
+
+  test('链首即当前强档，失败后被判 strong 而不是被降级进 fast 链', () => {
+    const head = resolveStrongTierModel(null);
+    expect(resolveTierForModel(head)).toBe('strong');
   });
 });
 

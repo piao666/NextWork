@@ -275,13 +275,14 @@ import {
   isAutoFailoverEnabled,
   normalizeModelIdForFailover,
   resolveNextAutoFailoverModel,
+  resolveStrongTierModel,
+  resolveTierForModel,
 } from './libs/agentEngine/coworkAutoFailover';
 import type { DirectChannelStatus } from './libs/agentEngine/directCoworkChannel';
 import { DirectCoworkChannel } from './libs/agentEngine/directCoworkChannel';
 import {
   classifyDirectComplexityRace,
   DEFAULT_CLASSIFY_TIMEOUT_MS,
-  DIRECT_STRONG_TIER_MODEL,
   type DirectClassification,
   isEngineRouteTierEnabled,
   resolveClassifyExtraBody,
@@ -6732,9 +6733,7 @@ if (!gotTheLock) {
     for (;;) {
       tried.push(modelRef);
       const next = resolveNextAutoFailoverModel({
-        tier: normalizeModelIdForFailover(modelRef) === DIRECT_STRONG_TIER_MODEL
-          ? 'strong'
-          : 'default',
+        tier: resolveTierForModel(modelRef),
         triedModels: tried,
         availableModelIds: getAutoFailoverAvailableModelIds(),
       });
@@ -11684,10 +11683,15 @@ if (sessionAgentId !== 'main') {
       // agent default: the UI pre-fills new sessions/direct calls with the
       // agent's current model as modelOverride (CoworkView), which is a
       // remembered default, not a user decision.
-      // Strong-tier pick deepseek-v4-pro-0813 (domestic only, 0914 领导评审#1):
-      // measured gateway ttft 2.71s (vs flash 1.59s) — +1.1s first-token;
-      // qwen3.7-max 9.0s / glm-5 14.8s disqualified. g-5.5 was the faster pick
-      // (1.88s) but is GPT-5.5 (overseas) — excluded from auto mode.
+      // Strong-tier pick = the STRONG CHAIN HEAD (2026-09-21), no longer the
+      // frozen deepseek-v4-pro-0813 constant: the chain order decides which
+      // model complex turns run on, and a head retired server-side falls
+      // through to the next live candidate. Domestic only (0914 领导评审#1:
+      // auto mode never routes to overseas models). Chain-head history —
+      // deepseek-v4-pro-0813 measured gateway ttft 2.71s (vs flash 1.59s),
+      // qwen3.7-max 9.0s / glm-5 14.8s disqualified; g-5.5 was faster (1.88s)
+      // but is GPT-5.5 (overseas) and stays excluded.
+      const strongTierModel = resolveStrongTierModel(getAutoFailoverAvailableModelIds());
       let turnModelId = modelId;
       const requestModelOverride = request.modelOverride?.trim() || '';
       const agentDefaultModelRef = getAgentManager()
@@ -11706,14 +11710,18 @@ if (sessionAgentId !== 'main') {
         // never reach a retry turn: the conservative upgrade is the only
         // safety net for the null + long deliverable combination.
         const nullLongTaskFallback = !classification && !classifyRuleHit && isLongTaskShaped(prompt);
-        if ((wantsStrongTier || nullLongTaskFallback) && modelId !== DIRECT_STRONG_TIER_MODEL) {
-          turnModelId = DIRECT_STRONG_TIER_MODEL;
+        if (
+          (wantsStrongTier || nullLongTaskFallback)
+          && !!strongTierModel
+          && modelId !== strongTierModel
+        ) {
+          turnModelId = strongTierModel;
           directRouteUpgraded = true;
           if (nullLongTaskFallback) directRouteVia = 'null-fallback';
           console.log(
             `[CoworkDirect] route #${requestId} session=${sessionId} ` +
             `${wantsStrongTier ? classification?.complexity : 'null'}${nullLongTaskFallback ? ' nullFallback→strong' : ''}` +
-            ` → strong tier ${DIRECT_STRONG_TIER_MODEL}`,
+            ` → strong tier ${strongTierModel}`,
           );
         }
       }
@@ -11725,7 +11733,7 @@ if (sessionAgentId !== 'main') {
           ? Number(process.env.COWORK_DIRECT_CLASSIFY_TIMEOUT_MS)
           : DEFAULT_CLASSIFY_TIMEOUT_MS;
         const ledgerUpgrade: RoutingLedgerUpgrade[] | undefined = directRouteUpgraded
-          ? [{ ts: new Date().toISOString(), from: modelId, to: DIRECT_STRONG_TIER_MODEL, via: directRouteVia }]
+          ? [{ ts: new Date().toISOString(), from: modelId, to: strongTierModel, via: directRouteVia }]
           : undefined;
         appendRoutingLedgerEntry({
           ts: new Date().toISOString(),

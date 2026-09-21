@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'vitest';
+import { afterEach, describe, expect, test, vi } from 'vitest';
 
 import { snapshotDocumentShareContent } from './documentShareSnapshot';
 
@@ -398,5 +398,124 @@ describe('documentShareSnapshot', () => {
     expect(decoded).toContain('class="sheet-images"');
     expect(decoded).toContain(`data:image/png;base64,${PNG_BASE64}`);
     expect(decoded).toContain('Sheet1 图片');
+  });
+});
+
+describe('documentShareSnapshot markdown local images', () => {
+  const PNG_DATA_URL = `data:image/png;base64,${PNG_BASE64}`;
+  const DOCUMENT_PATH = 'C:\\Users\\cy599\\NextWork\\project\\北京天气.md';
+
+  function stubReadFile(result: { dataUrl?: string } = { dataUrl: PNG_DATA_URL }) {
+    const readFileAsDataUrl = vi.fn(async () =>
+      result.dataUrl ? { success: true, dataUrl: result.dataUrl } : { success: false, error: 'not a file' },
+    );
+    vi.stubGlobal('window', { electron: { dialog: { readFileAsDataUrl } } });
+    return readFileAsDataUrl;
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  // The shared page is rebuilt on the server from this HTML alone, so a sibling
+  // picture has to travel inside the snapshot as a data URL.
+  test('inlines a raw HTML <img> pointing at a sibling file', async () => {
+    const readFileAsDataUrl = stubReadFile();
+    const result = await snapshotDocumentShareContent({
+      fileName: '北京天气.md',
+      filePath: DOCUMENT_PATH,
+      content:
+        '# 今日北京天气\n\n<img src="beijing-weather-100x100.png" alt="北京天气图标" width="100" height="100" />\n',
+    });
+    const decoded = decodeSnapshot(result.content);
+
+    expect(readFileAsDataUrl).toHaveBeenCalledWith(
+      'C:/Users/cy599/NextWork/project/beijing-weather-100x100.png',
+    );
+    expect(decoded).toContain(`src="${PNG_DATA_URL}"`);
+    // The declared size attributes survive the swap.
+    expect(decoded).toContain('width="100"');
+    expect(result.warnings).toEqual([]);
+  });
+
+  test('inlines a markdown image with a relative subdirectory path', async () => {
+    const readFileAsDataUrl = stubReadFile();
+    const result = await snapshotDocumentShareContent({
+      fileName: 'report.md',
+      filePath: DOCUMENT_PATH,
+      content: '![图标](./assets/icon.png "标题")\n',
+    });
+    const decoded = decodeSnapshot(result.content);
+
+    expect(readFileAsDataUrl).toHaveBeenCalledWith(
+      'C:/Users/cy599/NextWork/project/assets/icon.png',
+    );
+    expect(decoded).toContain(`src="${PNG_DATA_URL}"`);
+  });
+
+  test('inlines a markdown image referenced by an absolute file URL', async () => {
+    const readFileAsDataUrl = stubReadFile();
+    const result = await snapshotDocumentShareContent({
+      fileName: 'report.md',
+      filePath: DOCUMENT_PATH,
+      content: '![图标](file:///C:/Users/cy599/NextWork/project/assets/icon.png)\n',
+    });
+    const decoded = decodeSnapshot(result.content);
+
+    expect(readFileAsDataUrl).toHaveBeenCalledWith(
+      'C:/Users/cy599/NextWork/project/assets/icon.png',
+    );
+    expect(decoded).toContain(`src="${PNG_DATA_URL}"`);
+  });
+
+  test('keeps an already-inlined data URL image visible', async () => {
+    stubReadFile();
+    const result = await snapshotDocumentShareContent({
+      fileName: 'report.md',
+      filePath: DOCUMENT_PATH,
+      content: `![图标](${PNG_DATA_URL})\n`,
+    });
+    const decoded = decodeSnapshot(result.content);
+
+    expect(decoded).toContain(`src="${PNG_DATA_URL}"`);
+  });
+
+  test('leaves remote images and unreadable files alone, and warns', async () => {
+    stubReadFile({});
+    const result = await snapshotDocumentShareContent({
+      fileName: 'report.md',
+      filePath: DOCUMENT_PATH,
+      content: '![远端](https://example.com/icon.png)\n\n![本地](missing.png)\n',
+    });
+    const decoded = decodeSnapshot(result.content);
+
+    expect(decoded).toContain('src="https://example.com/icon.png"');
+    expect(decoded).toContain('src="missing.png"');
+    expect(result.warnings.join(' ')).toContain('could not be read');
+  });
+
+  // Without a filePath there is no directory to resolve against, so relative
+  // references are left untouched instead of being guessed.
+  test('does not inline when the document has no filePath', async () => {
+    const readFileAsDataUrl = stubReadFile();
+    const result = await snapshotDocumentShareContent({
+      fileName: 'report.md',
+      content: '![本地](beijing-weather-100x100.png)\n',
+    });
+    const decoded = decodeSnapshot(result.content);
+
+    expect(readFileAsDataUrl).not.toHaveBeenCalled();
+    expect(decoded).toContain('beijing-weather-100x100.png');
+  });
+
+  test('still blocks scripting data URLs', async () => {
+    stubReadFile();
+    const result = await snapshotDocumentShareContent({
+      fileName: 'report.md',
+      content: '![x](data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==)\n',
+    });
+    const decoded = decodeSnapshot(result.content);
+
+    expect(decoded).not.toContain('data:text/html');
   });
 });

@@ -170,6 +170,30 @@ export const collapseAgentSidebarTaskList = (
     : expandedTaskListAgentIds;
 };
 
+/**
+ * Page depth used when re-reading an agent's task list after local deletions.
+ *
+ * `hasMore` is only meaningful relative to the page depth it was fetched with,
+ * so a refresh must ask for at least what the user can currently see; otherwise
+ * a task list that shrank below the preview size would keep advertising an
+ * "expand" row.
+ */
+export const resolveAgentSidebarReloadLimit = ({
+  visibleLimit,
+  isTaskListExpanded,
+  loadedCount,
+}: {
+  visibleLimit?: number;
+  isTaskListExpanded: boolean;
+  loadedCount: number;
+}): number => {
+  const effectiveVisibleLimit = visibleLimit
+    ?? (isTaskListExpanded
+      ? AgentSidebarPageSize.Preview + AgentSidebarPageSize.ExpandBatch
+      : AgentSidebarPageSize.Preview);
+  return Math.max(AgentSidebarPageSize.Preview, effectiveVisibleLimit, loadedCount);
+};
+
 export const removeAgentSidebarTaskPreviews = (
   previewsByAgentId: Record<string, CoworkSessionSummary[]>,
   sessionIds: Iterable<string>,
@@ -228,6 +252,25 @@ export const useAgentSidebarState = ({
   const activeAgentIdsRef = useRef(new Set<string>());
   const loggedScheduledMarkerSignatureByAgentIdRef = useRef(new Map<string, string>());
   const initializedDefaultExpansionRef = useRef(false);
+  /**
+   * Latest committed sidebar state, readable from callbacks that must not
+   * re-create on every render (task deletion needs it to pick the reload depth).
+   */
+  const latestTaskPreviewsRef = useRef<Record<string, CoworkSessionSummary[]>>({});
+  const latestVisibleTaskLimitRef = useRef<Record<string, number>>({});
+  const latestExpandedTaskListRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    latestTaskPreviewsRef.current = taskPreviewsByAgentId;
+  }, [taskPreviewsByAgentId]);
+
+  useEffect(() => {
+    latestVisibleTaskLimitRef.current = visibleTaskLimitByAgentId;
+  }, [visibleTaskLimitByAgentId]);
+
+  useEffect(() => {
+    latestExpandedTaskListRef.current = new Set(expandedTaskListAgentIds);
+  }, [expandedTaskListAgentIds]);
 
   useEffect(() => {
     return () => {
@@ -338,17 +381,28 @@ export const useAgentSidebarState = ({
 
   const loadAgentTasks = useCallback(async (
     agentId: string,
-    options: { offset?: number; limit?: number; replace?: boolean } = {},
+    options: {
+      offset?: number;
+      limit?: number;
+      replace?: boolean;
+      /** Refresh in place without toggling the loading/failed UI state. */
+      silent?: boolean;
+      /** Override the in-flight dedupe key so a refresh never collides with paging. */
+      dedupeKey?: string;
+    } = {},
   ) => {
     const offset = options.offset ?? 0;
     const limit = options.limit ?? AgentSidebarPageSize.Preview;
     const replace = options.replace ?? offset === 0;
-    const loadingKey = `${agentId}:${offset}:${limit}`;
+    const silent = options.silent ?? false;
+    const loadingKey = options.dedupeKey ?? `${agentId}:${offset}:${limit}`;
     if (loadingKeysRef.current.has(loadingKey)) return;
 
     loadingKeysRef.current.add(loadingKey);
-    setAgentLoading(agentId, true);
-    setAgentFailed(agentId, false);
+    if (!silent) {
+      setAgentLoading(agentId, true);
+      setAgentFailed(agentId, false);
+    }
 
     try {
       const result = await coworkService.listSessionsForAgentPreview(agentId, limit, offset);
@@ -358,7 +412,9 @@ export const useAgentSidebarState = ({
           'warn',
           `failed to load task preview for agent ${agentId}: ${result.error ?? 'unknown error'}.`,
         );
-        setAgentFailed(agentId, true);
+        if (!silent) {
+          setAgentFailed(agentId, true);
+        }
         return;
       }
       if (offset === 0) {
@@ -398,16 +454,38 @@ export const useAgentSidebarState = ({
         `task preview request rejected for agent ${agentId}.`,
         error,
       );
-      if (activeAgentIdsRef.current.has(agentId)) {
+      if (!silent && activeAgentIdsRef.current.has(agentId)) {
         setAgentFailed(agentId, true);
       }
     } finally {
       loadingKeysRef.current.delete(loadingKey);
-      if (activeAgentIdsRef.current.has(agentId)) {
+      if (!silent && activeAgentIdsRef.current.has(agentId)) {
         setAgentLoading(agentId, false);
       }
     }
   }, [setAgentFailed, setAgentLoading]);
+
+  /**
+   * Re-read one agent's preview page after its task list shrank locally (a task
+   * was deleted). The server response is authoritative for `hasMore`, and the
+   * request depth is chosen to cover what the user can currently see, so the
+   * "expand / collapse" row disappears as soon as the remaining tasks fit.
+   */
+  const revalidateAgentTasks = useCallback((agentId: string) => {
+    const loadedCount = (latestTaskPreviewsRef.current[agentId] ?? []).length;
+    const limit = resolveAgentSidebarReloadLimit({
+      visibleLimit: latestVisibleTaskLimitRef.current[agentId],
+      isTaskListExpanded: latestExpandedTaskListRef.current.has(agentId),
+      loadedCount,
+    });
+    return loadAgentTasks(agentId, {
+      offset: 0,
+      limit,
+      replace: false,
+      silent: true,
+      dedupeKey: `${agentId}:revalidate:${limit}`,
+    });
+  }, [loadAgentTasks]);
 
   useEffect(() => {
     sortedEnabledAgents.forEach((agent) => {
@@ -653,17 +731,32 @@ export const useAgentSidebarState = ({
     });
   }, []);
 
-  const removeTaskPreview = useCallback((sessionId: string) => {
-    setTaskPreviewsByAgentId((previous) => {
-      return removeAgentSidebarTaskPreviews(previous, [sessionId]);
-    });
-  }, []);
-
   const removeTaskPreviews = useCallback((sessionIds: string[]) => {
+    if (sessionIds.length === 0) return;
+
+    const sessionIdSet = new Set(sessionIds);
+    const affectedAgentIds = new Set<string>();
+    Object.entries(latestTaskPreviewsRef.current).forEach(([agentId, tasks]) => {
+      if (tasks.some((task) => sessionIdSet.has(task.id))) {
+        affectedAgentIds.add(agentId);
+      }
+    });
+
     setTaskPreviewsByAgentId((previous) => {
       return removeAgentSidebarTaskPreviews(previous, sessionIds);
     });
-  }, []);
+
+    // Deleting tasks can drop an agent below the preview page size, which leaves
+    // the "expand / collapse" row stale until the next paging request. Re-read
+    // the page for every agent a removed task belonged to.
+    affectedAgentIds.forEach((agentId) => {
+      void revalidateAgentTasks(agentId);
+    });
+  }, [revalidateAgentTasks]);
+
+  const removeTaskPreview = useCallback((sessionId: string) => {
+    removeTaskPreviews([sessionId]);
+  }, [removeTaskPreviews]);
 
   const removeAgentTaskPreviews = useCallback((agentId: string) => {
     loadedAgentIdsRef.current.delete(agentId);

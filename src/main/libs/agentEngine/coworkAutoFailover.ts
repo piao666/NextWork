@@ -80,19 +80,43 @@ export type AutoFailoverTier = 'strong' | 'default';
  * Domestic candidate chains, quality-ordered within each tier. The failing
  * model is skipped by the tried-list, not by chain position — a chain entry
  * that is the session's baseline simply never wins resolution.
+ *
+ * Ordering source (2026-09-21): the algorithm handbook's composite leaderboard
+ * (docs/复杂度路由/复杂度路由技术开发手册.md §榜单) — sorted by 综合分
+ * descending, tier boundary at 60 (≥60 strong, <60 fast), overseas models
+ * excluded per the 0914 red line. The handbook's own tier pools are replaced
+ * by this ranking; `glm-5.2` / `glm-5.3` / `kimi-k2.6` stay in the chain even
+ * though the local test catalog lacks them (test and production catalogs
+ * differ; the catalog filter below drops genuinely retired ids at runtime).
+ *
+ * `glm-5.3` leads the strong chain and `deepseek-v4-pro-0813` follows: an
+ * explicit 2026-09-21 product call (Zhipu preferred in real use), overriding
+ * the leaderboard's score order for these two slots only. `glm-5.3` carries
+ * no leaderboard score; the rest of the chain keeps the descending-score
+ * order. `qwen3.7-max` ranks 67.6 here but measured ttft 8.99s in the 0911
+ * probe; it stays because the handbook ranks it, and the latency dimension
+ * that would demote it is not implemented.
  */
 export const AUTO_FAILOVER_CANDIDATE_CHAINS: Record<AutoFailoverTier, readonly string[]> = {
   strong: [
-    'deepseek-v4-pro-0813',
-    'glm-5.3',
-    'glm-5.2',
-    'kimi-k2.6',
-    'qwen3.6-plus',
+    'glm-5.3',                    // product pick — Zhipu first
+    'deepseek-v4-pro-0813',       // 69.1
+    'kimi-k2.6',                  // 70.9
+    'glm-5.2',                    // 68.1
+    'qwen3.7-max',                // 67.6 (ttft 8.99s measured)
+    'kimi-k2.5',                  // 65.2
+    'doubao-seed-2-0-pro-260215', // 63.5
+    'glm-5.1',                    // 62.9
+    'deepseek-v4-flash-0731',     // 61.6
+    'qwen3.5-flash',              // 61.4
+    'qwen3.6-plus',               // 60.9
   ],
   default: [
-    'deepseek-v4-flash-0731',
-    'qwen3.6-flash',
-    'doubao-seed-2-0-lite',
+    'MiniMax-M2.5',                // 54.9
+    'qwen3.6-flash',               // 54.3
+    'doubao-seed-2-0-lite-260215', // 50.1
+    'doubao-seed-2-0-mini-260215', // 44.6
+    'qwen3.5-plus',                // 42.3
   ],
 };
 
@@ -132,6 +156,50 @@ export function resolveNextAutoFailoverModel(input: {
     return candidate;
   }
   return null;
+}
+
+/**
+ * Strong-tier model a routing upgrade switches to.
+ *
+ * 2026-09-21: the CHAIN HEAD drives upgrades — it replaces the hardcoded
+ * `DIRECT_STRONG_TIER_MODEL = 'deepseek-v4-pro-0813'` (which lived in
+ * directCoworkClassify.ts and made a product reorder of the strong chain
+ * affect only failover order, never the model complex turns actually ran
+ * on). The head is now glm-5.3 by product call. With a catalog snapshot the
+ * first live candidate wins, so a chain head retired server-side upgrades
+ * to the next live model instead of failing every complex turn; without a
+ * snapshot the head is used as-is.
+ *
+ * Historical note on the chain's measured candidates (0911 probe via the
+ * token proxy, max_tokens=256): deepseek-v4-pro-0813 ttft 2.71s / total
+ * 3.05s (+1.1s first-token over the flash baseline); rejected picks
+ * qwen3.7-max ttft 8.99s, glm-5 14.83s. Overseas models are excluded by the
+ * 0914 red line, so the chain is domestic-only.
+ */
+export function resolveStrongTierModel(
+  availableModelIds?: ReadonlySet<string> | null,
+): string {
+  const chain = AUTO_FAILOVER_CANDIDATE_CHAINS.strong;
+  if (availableModelIds) {
+    const live = chain.find(candidate => availableModelIds.has(candidate));
+    if (live) return live;
+  }
+  return chain[0] ?? '';
+}
+
+/**
+ * Tier a model belongs to, decided by chain membership.
+ *
+ * 2026-09-21: replaces the `=== DIRECT_STRONG_TIER_MODEL` equality checks
+ * (openclawRuntimeAdapter, main.ts). Once the upgrade target is resolved
+ * from the chain head, "is this the strong model" can no longer be a
+ * single-id comparison — a failed glm-5.3 would have been classed 'default'
+ * and demoted into the fast chain, the exact opposite of intended. Ids
+ * absent from both chains keep the previous default-tier behaviour.
+ */
+export function resolveTierForModel(model: string): AutoFailoverTier {
+  const id = normalizeModelIdForFailover(model);
+  return AUTO_FAILOVER_CANDIDATE_CHAINS.strong.includes(id) ? 'strong' : 'default';
 }
 
 /**

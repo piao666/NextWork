@@ -6,8 +6,9 @@
  * {category, complexity}. Consumed by both routing steps: the direct channel
  * (Step 2, main.ts DirectStart) and the engine sessions.patch channel
  * (Step 3, openclawRuntimeAdapter runTurn) — complex/reasoning upgrades the
- * turn to DIRECT_STRONG_TIER_MODEL. Also stored on the pending direct
- * transcript by the renderer for observability.
+ * turn to the strong-tier model (resolveStrongTierModel, coworkAutoFailover.ts
+ * — the strong chain head, no longer a frozen constant). Also stored on the
+ * pending direct transcript by the renderer for observability.
  *
  * Design constraints (from docs/复杂度路由/问题统计与处置台账.md, measured):
  * - Thinking text arrives on the content channel with no marker and the JSON
@@ -79,17 +80,15 @@ export const DEFAULT_CLASSIFY_TIMEOUT_MS = 2500;
 const MAX_HISTORY = 2;
 
 /**
- * Strong-tier model for complexity routing (direct channel Step 2 and engine
- * sessions.patch channel Step 3). DOMESTIC ONLY (0914 领导评审#1: auto mode
- * never routes to overseas models — the previous pick g-5.5 is GPT-5.5,
- * region 'global' in providers). deepseek-v4-pro-0813 is the only domestic
- * strong candidate with measured numbers (2026-09-11, max_tokens=256 via
- * token proxy): ttft 2.71s total 3.05s — +1.1s first-token over the flash
- * baseline. Rejected: qwen3.7-max ttft 8.99s, glm-5 14.83s. Candidates
- * still unmeasured (qwen3.6-plus / glm-5.1 / kimi-k2.6) may replace it
- * after the ttft probe runs. See docs/复杂度路由/问题统计与处置台账.md §三.
+ * The strong-tier model is NO LONGER a constant here (2026-09-21): it is the
+ * strong chain head in coworkAutoFailover.ts (`resolveStrongTierModel`, now
+ * glm-5.3 by product call), so a reorder of that chain actually changes
+ * which model complex turns run on. The measured-pick history that used to
+ * live in this comment — deepseek-v4-pro-0813 ttft 2.71s vs rejected
+ * qwen3.7-max 8.99s / glm-5 14.83s (0911 probe, token proxy,
+ * max_tokens=256), domestic-only per the 0914 red line — moved to
+ * coworkAutoFailover.ts alongside the chain.
  */
-export const DIRECT_STRONG_TIER_MODEL = 'deepseek-v4-pro-0813';
 
 /**
  * FIXED classifier model. The classifier is routing infrastructure, not part

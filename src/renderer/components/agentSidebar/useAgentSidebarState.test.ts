@@ -5,7 +5,7 @@ import {
   CoworkSessionStatusValue,
   type CoworkSessionSummary,
 } from '../../types/cowork';
-import { AgentSidebarIndicator } from './constants';
+import { AgentSidebarIndicator, AgentSidebarPageSize } from './constants';
 import type { AgentSidebarAgentSummary } from './types';
 import {
   collapseAgentSidebarTaskList,
@@ -13,6 +13,7 @@ import {
   logAgentSidebarDebug,
   removeAgentSidebarAgentTaskPreviews,
   removeAgentSidebarTaskPreviews,
+  resolveAgentSidebarReloadLimit,
   sortAgentSidebarAgents,
   sortAgentSidebarTasks,
   toAgentSidebarTaskNode,
@@ -224,6 +225,38 @@ test('toAgentSidebarTaskNode carries IM platform for display', () => {
 
 test('collapseAgentSidebarTaskList resets one agent history list to preview mode', () => {
   expect(collapseAgentSidebarTaskList(['agent-1', 'agent-2'], 'agent-1')).toEqual(['agent-2']);
+});
+
+test('resolveAgentSidebarReloadLimit keeps the preview page size after tasks are deleted', () => {
+  // Two tasks left after deleting four: the reload must still ask for a full
+  // preview page, so `hasMore` reflects the server rather than the shrunken list.
+  expect(resolveAgentSidebarReloadLimit({
+    isTaskListExpanded: false,
+    loadedCount: 2,
+  })).toBe(AgentSidebarPageSize.Preview);
+});
+
+test('resolveAgentSidebarReloadLimit follows an expanded task list', () => {
+  expect(resolveAgentSidebarReloadLimit({
+    isTaskListExpanded: true,
+    loadedCount: 3,
+  })).toBe(AgentSidebarPageSize.Preview + AgentSidebarPageSize.ExpandBatch);
+});
+
+test('resolveAgentSidebarReloadLimit prefers the explicit visible limit', () => {
+  expect(resolveAgentSidebarReloadLimit({
+    visibleLimit: 26,
+    isTaskListExpanded: true,
+    loadedCount: 4,
+  })).toBe(26);
+});
+
+test('resolveAgentSidebarReloadLimit never asks for less than what is loaded', () => {
+  expect(resolveAgentSidebarReloadLimit({
+    visibleLimit: 6,
+    isTaskListExpanded: false,
+    loadedCount: 12,
+  })).toBe(12);
 });
 
 test('removeAgentSidebarTaskPreviews removes selected tasks across loaded agents', () => {
