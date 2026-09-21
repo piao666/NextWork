@@ -116,7 +116,7 @@ const classifyError = (error: string): string => {
     ? normalized
     : classifyErrorKey(normalized);
   maybeHandleAuthError(key);
-  return resolveFriendlyCoworkErrorText({ error });
+  return resolveFriendlyCoworkErrorText({ error, localizeUnclassified: true });
 };
 
 const normalizeErrorText = (text: string): string => text.trim();

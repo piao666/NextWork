@@ -72,6 +72,7 @@ const resolveErrorTitle = (message: CoworkMessage): string => {
     content: message.content,
     error: errorText || undefined,
     errorDetail: message.metadata?.errorDetail,
+    localizeUnclassified: true,
   });
   if (friendly.trim()) return friendly.trim();
   const key = classifyErrorKey(errorText || message.content);

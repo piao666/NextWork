@@ -270,7 +270,7 @@ test('plan mode treats OpenClaw failure finals as system errors instead of propo
   expect(session.status).toBe('error');
   expect(session.messages.some((message) => message.type === 'assistant')).toBe(false);
   const systemMessage = session.messages.find((message) => message.type === 'system');
-  expect(systemMessage?.content).toContain('session file locked');
+  expect(systemMessage?.content).toContain('任务在执行');
   expect(systemMessage?.content).not.toContain('<proposed_plan>');
   expect(adapter.activeTurns.has(session.id)).toBe(false);
 });
@@ -892,13 +892,13 @@ test('resolveOpenClawRuntimeErrorMessage prefers safe metadata over stale quota 
   expect(consumeRecentOpenClawTokenProxyQuotaError()).toBeNull();
 });
 
-test('resolveOpenClawRuntimeErrorMessage keeps generic error when safe metadata is unclassified', () => {
+test('resolveOpenClawRuntimeErrorMessage localizes the generic error when safe metadata is unclassified', () => {
   expect(resolveOpenClawRuntimeErrorMessage('LLM request failed.', {
     provider: 'minimax',
     model: 'MiniMax-M2.7',
     providerRuntimeFailureKind: 'unclassified',
     rawErrorPreview: 'provider returned a surprising response',
-  })).toBe('LLM request failed.');
+  })).toContain('模型请求失败');
 });
 
 test('buildOpenClawRuntimeErrorDetail preserves safe metadata behind the normalized copy', () => {
@@ -5805,10 +5805,10 @@ test('chat error maps non-managed OpenClaw session key to existing local session
 
   expect(session.status).toBe('error');
   expect(adapter.activeTurns.has(session.id)).toBe(false);
-  expect(errorSpy).toHaveBeenCalledWith(session.id, 'Unknown model: qwen-oauth/qwen3.6-plus');
+  expect(errorSpy).toHaveBeenCalledWith(session.id, expect.stringContaining('请求的模型不存在或不可用'));
   expect(session.messages.some((message) => (
     message.type === 'system'
-    && message.content === 'Unknown model: qwen-oauth/qwen3.6-plus'
+    && message.content.includes('请求的模型不存在或不可用')
   ))).toBe(true);
 });
 

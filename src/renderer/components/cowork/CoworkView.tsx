@@ -250,7 +250,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   }, [installedKits, marketplaceKits, skills]);
 
   const getFriendlyCoworkError = (error: string): string => {
-    return resolveFriendlyCoworkErrorText({ error });
+    return resolveFriendlyCoworkErrorText({ error, localizeUnclassified: true });
   };
 
   const resolveEngineStatusText = (status: OpenClawEngineStatus): string => {

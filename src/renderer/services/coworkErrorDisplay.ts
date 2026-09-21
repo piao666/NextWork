@@ -2,6 +2,7 @@ import {
   classifyErrorKey,
   CoworkErrorI18nKey,
   isCoworkErrorI18nKey,
+  looksLikeLocalizedErrorCopy,
 } from '../../common/coworkErrorClassify';
 import { parseCoworkErrorDetail } from '../../shared/cowork/errorDetail';
 import { i18nService } from './i18n';
@@ -10,6 +11,13 @@ type FriendlyCoworkErrorInput = {
   content?: string;
   error?: string;
   errorDetail?: unknown;
+  /**
+   * Set by callers that *know* they are rendering an error (the error banner, an
+   * error-bearing system message, an error toast). Only then is unclassified
+   * English text replaced by localized copy. Plain system messages leave it off
+   * so ordinary English content is never rewritten.
+   */
+  localizeUnclassified?: boolean;
 };
 
 const hasBalanceEvidence = (errorDetail: unknown): boolean => {
@@ -69,6 +77,7 @@ export const resolveFriendlyCoworkErrorText = ({
   content,
   error,
   errorDetail,
+  localizeUnclassified = false,
 }: FriendlyCoworkErrorInput): string => {
   if (hasBalanceEvidence(errorDetail)) {
     return translateCoworkErrorKey(CoworkErrorI18nKey.InsufficientBalance);
@@ -86,5 +95,16 @@ export const resolveFriendlyCoworkErrorText = ({
     ?? (normalizedContent ? classifyErrorKey(normalizedContent) : null);
 
   if (key) return translateCoworkErrorKey(key);
-  return content ?? error ?? '';
+
+  // Nothing classified the text. Engine copy that already reads as Chinese (its
+  // own friendly messages) is shown as-is either way. Anything else is a raw
+  // upstream template: only callers that know they render an error ask for the
+  // localized fallback, so ordinary English message content passes through
+  // untouched. The original stays available in the technical-details disclosure.
+  const localizedCandidate = [normalizedError, normalizedContent]
+    .find(candidate => candidate && looksLikeLocalizedErrorCopy(candidate));
+  if (localizedCandidate) return localizedCandidate;
+  if (!localizeUnclassified) return content ?? error ?? '';
+  if (!normalizedError && !normalizedContent) return content ?? error ?? '';
+  return translateCoworkErrorKey(CoworkErrorI18nKey.ModelRequestFailed);
 };
