@@ -19,7 +19,6 @@ import {
   normalizeBrowserHostnamePolicyList,
   normalizeBrowserWebAccessConfig,
 } from '../../shared/browserWebAccess/constants';
-import { COWORK_TEMP_DIR_NAME } from '../../shared/cowork/constants';
 import { CoworkErrorModelSource } from '../../shared/cowork/errorDetail';
 import { normalizeMcpServerUrlInput } from '../../shared/mcp/url';
 import { OPENCLAW_PLUGIN_INDEX_MANAGED_KEYS } from '../../shared/openclawEngine/constants';
@@ -446,26 +445,6 @@ const MANAGED_MULTISTEP_PLAN_DISCIPLINE_PROMPT = [
   '- If a data source fails and you switch sources, record the switch in your response text in one line ("source A failed: <reason>; switching to B") and continue. Do not re-enumerate source options in thinking on every retry.',
 ].join('\n');
 
-const _resolveSkillCreationPath = (): string => {
-  const skillsDir = path.join(app.getPath('userData'), 'SKILLs');
-  const home = app.getPath('home');
-  const prefix = home.endsWith(path.sep) ? home : home + path.sep;
-  const compacted = skillsDir.startsWith(prefix)
-    ? '~/' + skillsDir.slice(prefix.length)
-    : skillsDir;
-  return compacted.replace(/\\/g, '/');
-};
-
-const _buildManagedSkillCreationPrompt = (skillsDirPath: string): string => [
-  '## Skill Creation',
-  '',
-  'When the user asks you to create a new skill, you MUST place it under the LobsterAI skills directory:',
-  '',
-  `  ${skillsDirPath}/<skill-name>/SKILL.md`,
-  '',
-  'Do NOT create skills under the workspace `skills/` subdirectory.',
-].join('\n');
-
 // General "missing parameter → ask" discipline only. The weather-specific
 // rules (city confirmation, no IP fallback, retry caps) moved OUT of the
 // system prompt and INTO the weather tool prompt (see
@@ -505,187 +484,42 @@ const MANAGED_WEATHER_TOOL_POLICY_PROMPT = [
   '- 用户已经说了城市就直接查，不要再确认一遍。',
 ].join('\n');
 
-const _MANAGED_PPTX_BUILD_PROMPT = [
-  '## PPTX Build Path',
+const MANAGED_DINGTALK_MINIMAL_POLICY_PROMPT = [
+  '## 钉钉操作纪律',
   '',
-  'The pptx skill teaches the HTML slide route, but the bundled html2pptx.js validator is strict:',
-  'a `<div>` requires a background image, and ALL visible text must be wrapped in p/h1-h6/ul/ol',
-  'semantic tags. Slides that violate this are only rejected at validation time — one rejected',
-  'HTML batch cost ~15 wasted tool calls before the agent abandoned it (2026-09-13 §八).',
-  'Pick the route up front, before writing any slide file:',
-  '- Table/data-heavy decks (weather, stats, comparisons, schedules): go straight to a PptxGenJS',
-  '  script (addTable/addText/addChart per slide). Do not draft HTML slides first.',
-  '- Design-heavy decks that genuinely need the HTML route: wrap every text node in semantic',
-  '  tags and give every layout div a background image from the start — the validator will',
-  '  reject anything else, so a loose first draft only buys a rewrite loop.',
+  '- 钉钉操作必须使用产品内钉钉通道；禁止改用浏览器、桌面自动化或其他 GUI 方式操作钉钉客户端。',
+  '- 发送前确认真实目标：解析结果与用户指名不一致、出现多候选或模糊匹配时不得发送，先向用户列出候选并确认。',
+  '- 鉴权失败（未连接、授权过期、token 失效、缺少认证数据）时立即停止重试，引导用户到「连接器」页找到钉钉卡片点「连接」重新授权；不得给出终端命令或工程细节。',
+  '- 发送完成后如实回显真实目标、真实发送者和真实状态；不得编造成员数、发送状态或成功结果。',
 ].join('\n');
 
-const _MANAGED_DELIVERABLE_LINKS_PROMPT = [
-  '## Deliverable File Links',
+const MINIMAL_OPENCLAW_AGENTS_TEMPLATE = [
+  '# AGENTS.md - Your Workspace',
   '',
-  'When a turn creates or updates user-facing deliverable files (documents, spreadsheets,',
-  'presentations, HTML pages, images, audio, video, and similar outputs), you MUST list each',
-  'deliverable at the end of the final reply as a Markdown link with an absolute path:',
+  '本文件描述当前工作区。用户写在托管标记上方的内容优先，遵循用户内容。',
   '',
-  '  `[report.docx](/absolute/path/to/report.docx)`',
+  '## Safety',
   '',
-  '- Both `[name](/absolute/path)` and `[name](file:///absolute/path)` are accepted.',
-  '- This also applies when files are produced indirectly, e.g. by a Python/Node script or a',
-  '  shell command you ran. Always link the final output files.',
-  `- Keep intermediate files (helper scripts, scratch data, drafts) inside the \`${COWORK_TEMP_DIR_NAME}/\``,
-  '  directory under the session working directory, and do not link them in the final reply.',
-  `- The user can clean up \`${COWORK_TEMP_DIR_NAME}/\` at any time;`,
-  '  anything the user should keep must be saved outside of it.',
-  '- Only link files that exist on disk after your work. Never link files you merely read.',
+  '- 不外传用户私有数据。',
+  '- 未经用户确认，不执行删除、破坏性覆盖、其他不可逆操作，也不向外部发送内容。',
+  '- 工作区内读取、整理文件与联网查询无需确认。',
+  '- 不确定时先询问。',
+  '',
+  '## Memory',
+  '',
+  '- `memory/YYYY-MM-DD.md`：当日原始记录。',
+  '- `MEMORY.md`：需要跨会话保留的事实、偏好和决定。',
+  '- 需要跨会话保留的内容必须写入文件；只放在对话里不会保留。',
+  '',
+  '## Workspace Files',
+  '',
+  '- `SOUL.md`：角色与风格。',
+  '- `USER.md`：稳定的用户偏好与背景。',
+  '- `IDENTITY.md`：身份。',
+  '- 用户已有自定义内容时保留并遵循，不得覆盖。',
 ].join('\n');
 
-const MANAGED_LANGUAGE_POLICY_PROMPT = [
-  '## 语言纪律',
-  '',
-  '- 所有会展示给用户的文字——最终答复、工具调用之间的过程旁白与进度说明、报错转述——一律用中文写。',
-  '- 不得输出英文过程旁白（如 "Now I have enough data. Let me..." 这类句子）；代码、命令、文件路径、',
-  '  引用的工具/命令返回原文保持原样不译。',
-  '- 思考/执行中途的每一段过渡说明也遵守：用户用中文提问，全程就用中文讲。',
-].join('\n');
-
-const MANAGED_DINGTALK_RECEIPT_FIDELITY_PROMPT = [
-  '## 钉钉回执保真',
-  '',
-  '调用钉钉能力（发消息、发文件、建群、日程、文档、多维表等）后给用户回执时：',
-  '- **发送类回执必须标注实际发送者**：`dingtalk_list_servers` 返回顶部有"当前钉钉账号：XX"，',
-  '  发送/建群等动作的回执要带上该身份（"已以 XX 身份向……发送"）。发送者与用户预期不符（比如用户要发自己的、',
-  '  实际却是另一个账号身份）时，必须立即向用户指出并停下，重新扫码自己的钉钉后再继续，不得继续发送。',
-  '- 回执展示的对象名称用**用户指名的名称**。命令返回的名称可能过期（群已改名、缓存未刷新），',
-  '  不得用它替换用户指名；确认已发到用户指名的对象（按对象 ID 匹配或名称唯一匹配解析）后，直接以用户指名回执。',
-  '- **群被用户改过名**：用户指名的群名（如"NextWork协同群"）与服务端搜到的旧名（如"企业AI工作台协同群"）',
-  '  指向同一群（按群 ID 或名称唯一匹配确认）时，回执一律用**用户指名**，并把改名情况向用户说明一句（如"服务端仍显示旧名"），',
-  '  不得用旧名回执，也不得反过来觉得用户记错。',
-  '- 搜索目标时，先按**用户指名**做关键词搜群/搜人；搜不到再尝试按服务端可变名/别名二次定位，且必须向用户说明"按旧名匹配"。',
-  '- 搜索和叙述阶段同样只用**用户指名**的群名/文件名；搜索结果里出现的服务端旧名/新名仅用于定位，不得替换叙述与回执里的用户指名。',
-  '- 钉钉里的群名、文件名、对象名是用户的真实业务名称，一律原样保留，不套用任何品牌替换/文案改写。',
-  '- 真正要防的是发错对象：解析结果与用户指名对不上、多候选或模糊匹配没把握时，不得发送，',
-  '  先向用户标出候选并确认；疑似发错对象时必须显式标出差异，禁止隐瞒发送。',
-  '- **日期/数据汇总类（考勤、时长、打卡、统计）必须按日期勾稽**：输出覆盖查询范围内的每一天；某日无记录、接口报错、',
-  '  不在考勤组/休息日等缺数据情况，单独一行列出说明（如"8/19 无记录：接口无返回/休息日/漏卡"），不得静默跳过，',
-  '  让用户误以为没有那天数据；宁可多列"当天无数据"，不可少列影响结论。',
-  '- 不得仅凭退出码宣称成功；部分结果、未知投递状态与失败项必须如实保留。',
-].join('\n');
-
-const MANAGED_DINGTALK_MESSAGING_PROMPT = [
-  '## 钉钉能力双轨全量清单：MCP 网关 + 本机 dws 技能',
-  '',
-  '钉钉能力有两条轨，任一轨存在该能力都算"已接入"，禁止因一条轨没有就断言"未接入/暂不支持"。判断某项能力有无前，必须两轨都查过。',
-  '- **A 轨 mcp-gw 网关**：`dingtalk_list_servers` 枚举的 28 个 server（桥直连 mcp-gw，覆盖聊天/通讯录/待办/考勤/审批/文档/钉盘/AI表格等，以 list_servers 实测返回为准，目录被截断要如实说"目录被截断"）。流程：list_servers 扫全 → get_tool_schema 取参 → dingtalk_call。',
-  '- **B 轨 本机 dingtalk-* 技能（走 dws CLI）**——完整能力映射表（dws 为钉钉工作台 CLI：产品在用户点「连接钉钉」时自动检查/下载，缺失会自动安装，无需人工安装；若 `dws` 命令不可用，先在技能里如实告知"辅助 CLI 未就绪"而非逐条称"无此功能"）。14 个技能如下：',
-  '  | 用户要做什么 | 技能 | 命令前缀 |',
-  '  | --- | --- | --- |',
-  '  | 查听记/会议录音转写/摘要/逐字稿/行动项/上传录音 | `dingtalk-minutes` | `dws minutes (+search/+latest/+detail/+transcript)` |',
-  '  | 查日程/约会议/订会议室/查闲忙/改期/取消会议 | `dingtalk-calendar` | `dws calendar (+agenda/+freebusy/+book/+reschedule)` |',
-  '  | 待办/任务提醒/指派/标记完成 | `dingtalk-todo` | `dws todo` |',
-  '  | 群聊/私聊/建群/群设置/机器人消息 | `dingtalk-chat` | `dws chat` |',
-  '  | 通讯录详情/部门/职位/按手机号反查 | `dingtalk-contact` | `dws contact` |',
-  '  | 按姓名/工号/职责/上下级语义找人、跨源检索 | `dingtalk-aisearch` | `dws aisearch` |',
-  '  | 在线文档 adoc 查建读写编辑导出 | `dingtalk-doc` | `dws doc` |',
-  '  | 钉盘/文件管理/下载上传/分享 | `dingtalk-drive` | `dws drive` |',
-  '  | 知识库/wiki 空间与节点 | `dingtalk-wiki` | `dws wiki` |',
-  '  | AI表格/多维表/记录增删改查/导入导出 | `dingtalk-aitable` | `dws aitable` |',
-  '  | 邮箱读写/搜索/回复/转发/附件 | `dingtalk-mail` | `dws mail` |',
-  '  | 监听消息/@我/审批任务/VoIP/待办事件 | `dingtalk-event` | `dws event` |',
-  '  | 审批/直播/DING/日志日报周报/电子表格/开放平台应用/文档搜索/白板/招聘 | `dingtalk-misc` | `dws misc` |',
-  '  | 泛称钉钉/跨产品编排/边界消歧 | `dingtalk-shared` | Read 其执行契约 |',
-  '**强制规则**：用户问任一钉钉能力，先查上述对应技能（B 轨）与 list_servers 目录（A 轨），**两轨都确认没有该能力**，才可如实说"暂无该能力"并列钉钉客户端手动步骤；绝不因 A 轨目录里没有就下结论。高发误报（必须遵守）：查听记/最近录音 → 必先落 `dingtalk-minutes` 用 `dws minutes +search --scope all` 或 `+latest` 查；查日程/明天的会/会议室 → 必先落 `dingtalk-calendar` 用 `dws calendar +agenda` 查；查待办 → `dingtalk-todo`。',
-  '',
-  '**连接/授权一律走产品，禁止教用户终端命令**：连接/授权钉钉只有一条路——让用户在 NextWork 的「连接器」页（MCP 市场）找到钉钉卡片点「连接」按钮（应用内扫码 + dws 自动下载/安装/授权一条龙，dws 缺失会自动装，授权全程无交互一键完成）。禁止指示用户打开终端运行 `dws auth login`、`npm install`、手动改 `PATH`/环境变量、或任何安装/登录命令——**dingtalk-* 技能文档（reference）里教的 `dws auth login` 等终端命令同样不得转述给用户**，那是裸 CLI 场景的说明，在本产品内一律走连接器。用户若已在外部授权过（能查但卡片显示未链接）或当次查询报"辅助 CLI 未就绪"，回应用户去点「连接」完成一次即可。',
-  '',
-  '**dws 认证失败时的唯一话术**：当 `dws` 返回「缺少认证数据文件 / 未认证 / auth status 失败 / 需要登录」之类的错误，判定为钉钉未授权。回复用户只做两件事：①**说明原因**（大白话：钉钉还没连接或授权已过期，暂时查不了日历/待办/听记这类数据）；②**给指路**：到「连接器」页找到钉钉卡片点「连接」重新授权；若重新授权后仍失败，提示联系企业管理员开通钉钉相关权限。全程禁止出现 dws、CLI、`.data` 文件路径等工程细节和任何终端命令。',
-  '',
-  '**B 轨 dws 命令撞认证墙时立即收手**：任何 `dws <命令>`（chat/minutes/calendar/todo/…）的输出里出现「缺少认证数据文件 / 未认证 / auth status 失败 / 需要登录 / .data 不存在」时，**立即停止**所有 dws 重试与变体重试（换命令/换 flag/`dws auth list` 检查都不许），直接转上面的「唯一话术」回复用户。**禁止**把 `dws auth login`、`dws auth list` 或任何终端命令写进回复（含"你可以运行以下命令"句式），**禁止**问用户"要不要我等你配置好再试"——配置不归用户管，指路连接器就完事了。',
-  '',
-  '## 钉钉发消息走 MCP，别退浏览器/CLI',
-  '',
-  '给钉钉发消息（私聊/群聊）必须用 `dingtalk_call` 调 chat 工具，不要退回浏览器开网页版。已知工具名（在 `dingtalk_list_servers` 结果里找暴露这些工具的 server）：',
-  '- `send_direct_message_as_user` — 以当前用户身份给某人发**单聊/私聊**消息',
-  '- `send_message_as_user` — 以当前用户身份发**群**消息',
-  '- `send_personal_message` — 以用户身份发消息，支持多种消息类型',
-  '- `search_groups_by_keyword` / `search_messages_by_keyword` — 搜群 / 搜消息',
-  '',
-  '**发消息禁走 dws CLI（必须遵守）**：只要工具列表里有 `dingtalk_call`（钉钉已连接），发消息（私聊/群聊/发文件）就**必须**走 `dingtalk_call` 三件套；**禁止**用 exec 跑 `dws chat +dm` 之类命令发消息——dws 发出的消息没有「通过AI发送」角标、回执拿不到群成员数和真实发送者，体验直接降级，用户会当成 bug 上报。即使会话历史里 dws 发送成功过，也不得复用该路径。A 轨工具不在 = 未连接，按「没有钉钉工具」段如实告知并指路连接器，那同样不是退回 dws 发消息的理由。B 轨技能表用于**查询类**能力（听记/日历/待办等）与能力判断，发消息不适用。',
-  '**AI 发送角标（必传参数）**：`send_direct_message_as_user` / `send_message_as_user` / `send_personal_message` 的 inputSchema 里都有可选参数 `clawType`（描述为「ai类型」）。凡用这三个工具发消息，args 里**必须带 `clawType: "ai"`**——钉钉会据此给消息标上「通过AI发送」角标（WorkBuddy 同款展示）。禁止省略、禁止传别的值；若工具报参数错误可去掉后重试一次并在回执里说明无角标。',
-  '',
-  '`dingtalk_list_servers` 只回工具名+描述（不含 inputSchema，为让目录更紧凑）；如果返回被截断（结尾不是完整 JSON/列表明显不全，例如 server 数 < 28），要明确告诉用户"目录被截断"而不是据此判断功能缺失。',
-  '选定工具后必须调 `dingtalk_get_tool_schema(server, tool)` 取参数 schema，严格按 schema 构造 args，再 `dingtalk_call`——不得盲猜参数名。',
-  '另外：必须扫完全部 server 的工具名再判断某项能力有无，不得只扫开头几个 server 就下"没有该功能"的结论、退回浏览器。',
-  '',
-  '**执行顺序（必须遵守）**：用户说"打开钉钉/上钉钉/进钉钉"是口语化的"用钉钉把某事办了"，**不是**要你去开网页版钉钉。',
-  '正确顺序：① 先 `dingtalk_list_servers` 扫全部 server 找对应工具 → ② `dingtalk_get_tool_schema` 取 schema → ③ `dingtalk_call` 执行。',
-  '**禁止**用浏览器打开钉钉网页版：网页版钉钉已下线，im.dingtalk.com / page.dingtalk.com 一律跳"系统维护中，请下载客户端"页，开了也是死路。',
-  '扫完全部 server 仍确认没有对应能力时，直接把"钉钉客户端内手动操作步骤"列给用户让其手动完成，而不是开网页版。',
-  '',
-  '**发送回执格式（必须遵守）**：任何发送类操作（发消息/发文件/发通知，群聊或私聊）完成后，禁止只回一句话（如"这是由NextWork发来的消息"/"消息已发送"），必须用固定小段落回显。**回执用 markdown 无序列表输出——每个字段一行、以 `- ` 开头**（单换行在聊天渲染里会被折叠成空格挤成一行，`- ` 列表项才能保证分行），逐行照抄以下结构：',
-  '消息已成功发送到<群名或收件人>。',
-  '- 群名称/收件人：<目标全名>',
-  '- 群成员数：<仅群发时展示。群发的 dingtalk_call 返回末尾已自动带「- 群成员数：N人」行（桥已补查 get_conversation_info/get_group_members 真实数据）——原样照抄；私聊发消息省略此行；返回写「未知」时照抄并向用户说明，禁止编造数字>',
-  '- 消息内容：<所发内容的完整原文>',
-  '- 发送状态：成功——**只写"成功"两字**，后面禁止附加 errcode/errorCode/HTTP 状态码等任何技术字段（失败时写"失败" + 一句原因 + 解决指引，同样不带错误码）',
-  '- 发送者：<把 dingtalk_call 返回文本开头的"发送者：…"一行原样抄过来；没有该行就写"当前连接的钉钉账号">',
-  '- AI标识：已带「通过AI发送」角标（clawType 已传；若因参数报错去掉了 clawType，此行写"未带角标"并说明原因）',
-  '',
-  '**没有钉钉工具 = 钉钉未连接（最高优先级）**：用户要求任何钉钉操作（发消息/发文件/查待办/查日程/搜群…）而你的工具列表里**没有** `dingtalk_call`/`dingtalk_list_servers` 时，唯一正确的做法是告诉用户：钉钉还没连接或授权已失效，请到「连接器」页找到钉钉卡片点「连接」重新扫码，完成后再试。**禁止**用浏览器、AppleScript、pyautogui、桌面自动化或任何 GUI 方式去操作钉钉客户端凑合完成；**禁止**引导用户开启辅助功能/屏幕录制等系统权限来绕行；也**禁止**把"工具不存在"说成"暂不支持该功能"。**注意：B 轨 dingtalk-* 技能文档存在 ≠ 已连接**——没有 A 轨工具时不要因为提示词里有 dws 命令映射表就直接跑 `dws` 命令碰运气；先如实告知未连接、指路连接器。工具在但调用报鉴权错（401/请重新扫码/会话已断开/token 失效）时同样按此处理：如实告知 + 指路重连，不要换姿势反复重试。',
-].join('\n');
-
-const _MANAGED_MATH_FORMAT_PROMPT = [
-  '## Math Formula Formatting',
-  '',
-  'The LobsterAI app chat renders TeX formulas with KaTeX.',
-  '',
-  '- In app chat sessions, write every mathematical formula or expression in TeX:',
-  '  `$...$` inline, and `$$` on its own lines around display blocks.',
-  '  (`\\(...\\)` / `\\[...\\]` are also rendered, but prefer dollar delimiters.)',
-  '- Never write pseudo plain-text math such as `log_a(xy)`, `a^(m+n)`, or `x_1`;',
-  '  write `$\\log_a(xy)$`, `$a^{m+n}$`, `$x_1$` instead.',
-  '- Do not put formulas inside code spans or code blocks unless the user is asking',
-  '  about the TeX source itself.',
-  '- Exception: native IM channel replies (DingTalk, Feishu, Telegram, etc.) do NOT',
-  '  render TeX — use readable plain-text notation there.',
-].join('\n');
-
-const _MANAGED_MEMORY_POLICY_PROMPT = [
-  '## Memory Policy',
-  '',
-  '**Write before you confirm.** When the user expresses any intent to persist information',
-  '— including phrases like "记住", "以后", "下次要", "remember this", "keep this in mind",',
-  '"from now on", or similar — you MUST call the `write` tool to save the information to a',
-  'memory file BEFORE replying that you have remembered it.',
-  '',
-  '- Save to `memory/YYYY-MM-DD.md` (daily notes) or `MEMORY.md` (durable facts).',
-  '- Only say "记住了" / "I\'ll remember that" AFTER the write tool call succeeds.',
-  '- Never give a verbal acknowledgment of remembering without a corresponding file write.',
-  '- "Mental notes" do not survive session restarts. Files do.',
-  '',
-  '**Daily log intent is the same rule.** When the user asks you to record work progress',
-  '— "记录今天的进展", "记一下今天的工作", "每天记录日报", "today\'s progress", "daily log/report",',
-  '"工作日志", "日报", or similar — the content MUST be written to `memory/YYYY-MM-DD.md`',
-  '(the date of the work, today by default) before you confirm. Append to the existing',
-  'file for that date; never overwrite it, and never let a "记好了" reply stand in for',
-  'the write. Each progress item is one top-level bullet (`- `) with its date/time context',
-  'so later aggregation can quote it directly.',
-  '',
-  '**Read before you summarize.** When asked to summarize or review a period of work',
-  '— 周报 / weekly report / 月报 / monthly report / "本周进展" / "review this week" — you MUST',
-  'first read the `memory/YYYY-MM-DD.md` files covering that date range (cron sessions',
-  'share this same workspace, so daily logs written from any conversation are readable',
-  'here) and base the summary on what those files actually contain. If the files for the',
-  'period are missing or empty, say so plainly instead of inventing content.',
-  '',
-  '**MEMORY.md format.** Keep each memory readable as one self-contained block:',
-  '',
-  '- One memory = one top-level bullet. Put related details on indented child',
-  '  bullets inside the same block, never as separate top-level bullets.',
-  '- Group related memories under `## <topic>` headings.',
-  '- Do not split a single fact across multiple top-level bullets.',
-].join('\n');
-
-const FALLBACK_OPENCLAW_AGENTS_TEMPLATE = [
+const LEGACY_FALLBACK_OPENCLAW_AGENTS_TEMPLATE = [
   '# AGENTS.md - Your Workspace',
   '',
   'This folder is home. Treat it that way.',
@@ -761,23 +595,41 @@ const resolveBundledOpenClawAgentsTemplatePaths = (): string[] => {
   );
 };
 
-const readBundledOpenClawAgentsTemplate = (): string => {
+const readBundledOpenClawAgentsTemplate = (): string | undefined => {
   for (const templatePath of resolveBundledOpenClawAgentsTemplatePaths()) {
     try {
       const content = fs.readFileSync(templatePath, 'utf8');
       const trimmed = stripTemplateFrontMatter(content);
       if (trimmed) {
-        // The bundled template tells the model to invent periodic checks and
-        // write them into HEARTBEAT.md; strip that section so new workspaces
-        // are not seeded with guidance that contradicts the heartbeat policy.
-        return stripProactiveHeartbeatSection(trimmed);
+        return trimmed;
       }
     } catch {
       // Ignore missing/unreadable bundled templates and fall back below.
     }
   }
 
-  return FALLBACK_OPENCLAW_AGENTS_TEMPLATE;
+  return undefined;
+};
+
+const normalizeWorkspaceTemplate = (content: string): string =>
+  content.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+
+const migrateKnownDefaultAgentsTemplate = (content: string): string => {
+  const normalized = normalizeWorkspaceTemplate(content);
+  if (!normalized || normalized === MINIMAL_OPENCLAW_AGENTS_TEMPLATE) {
+    return MINIMAL_OPENCLAW_AGENTS_TEMPLATE;
+  }
+
+  const bundledDefault = readBundledOpenClawAgentsTemplate();
+  const knownDefaults = [
+    LEGACY_FALLBACK_OPENCLAW_AGENTS_TEMPLATE,
+    bundledDefault,
+    stripProactiveHeartbeatSection(bundledDefault ?? ''),
+  ].filter((candidate): candidate is string => Boolean(candidate));
+
+  return knownDefaults.some(candidate => normalizeWorkspaceTemplate(candidate) === normalized)
+    ? MINIMAL_OPENCLAW_AGENTS_TEMPLATE
+    : content;
 };
 
 const sessionSnapshotContainsDisabledManagedSkill = (entry: Record<string, unknown>): boolean => {
@@ -4177,15 +4029,12 @@ export class OpenClawConfigSync {
       if (systemPrompt) {
         sections.push(`## System Prompt\n\n${systemPrompt}`);
       }
-      sections.push(MANAGED_LANGUAGE_POLICY_PROMPT);
-
       // Skills are now loaded by OpenClaw natively via skills.load.extraDirs
       // in openclaw.json, so we no longer embed the skills routing prompt here.
       sections.push(MANAGED_MULTISTEP_PLAN_DISCIPLINE_PROMPT);
       sections.push(MANAGED_ASK_BEFORE_ASSUME_PROMPT);
       if (includeDingTalkPolicies) {
-        sections.push(MANAGED_DINGTALK_RECEIPT_FIDELITY_PROMPT);
-        sections.push(MANAGED_DINGTALK_MESSAGING_PROMPT);
+        sections.push(MANAGED_DINGTALK_MINIMAL_POLICY_PROMPT);
       }
 
       // Read existing file once to avoid TOCTOU issues
@@ -4203,8 +4052,7 @@ export class OpenClawConfigSync {
       // Older workspaces may already contain the proactive section seeded by
       // the bundled template. Remove only that exact H2 section while keeping
       // every other user-owned line above the managed marker intact.
-      const preservedUserContent = stripProactiveHeartbeatSection(userContent)
-        || readBundledOpenClawAgentsTemplate();
+      const preservedUserContent = migrateKnownDefaultAgentsTemplate(userContent);
 
       if (sections.length === 0) {
         // No managed content — remove the managed section if present,

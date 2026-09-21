@@ -1,3 +1,4 @@
+import Database from 'better-sqlite3';
 import { randomUUID } from 'crypto';
 import { app, BrowserWindow } from 'electron';
 import { EventEmitter } from 'events';
@@ -6506,17 +6507,11 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         'Treat this path as the cwd for the current session. Resolve relative local paths against it,',
         'set command cwd to it when the tool supports cwd, and save final deliverables inside it.',
         'The agent workspace is internal runtime storage; do not place user deliverables there.',
-        // 0920 交付可见性修复：交付文件必须以 markdown 链接列进最终回复，聊天 UI 由
-        // MarkdownContent 渲染成可点击/可预览的文件卡片（MEDIA: 指令被引擎剥离且
-        // 事件流不携带 attachment，20 PDF 实测 UI 零卡片；markdown 链接直达 UI）。
-        'At the end of the turn you MUST list every user-facing deliverable file (PDF/Word/',
-        'Excel/images/etc. produced this turn) in the final reply as a clickable Markdown link',
-        'with its absolute path, one file per line:',
-        '  `[01_report.pdf](file:///C:/Users/.../01_report.pdf)`',
-        '- Use forward slashes in the link target and percent-encode spaces (e.g. `%20`).',
-        '- A directory name, a file count, or prose listing filenames is NOT delivery — files',
-        'without a Markdown link are invisible to the user.',
-        '- Helper scripts, scratch data, and intermediate drafts are not deliverables; do not link them.',
+        '- List every user-facing file you produced this turn as a clickable Markdown link in the',
+        '  final reply, one file per line, with its absolute path; a directory name, a file count, or',
+        '  prose listing filenames is not delivery.',
+        '- Percent-encode spaces in the link target (`%20`). Scripts, scratch data, and intermediate',
+        '  drafts are not deliverables.',
       ].join('\n'));
     }
     if (currentModel) {
@@ -11206,6 +11201,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
           }, 2000);
         }
       }
+      void this.logPromptMetrics(turn.sessionKey, payload.runId ?? turn.runId);
     }
 
     const visibleFinalTextForDecision = turn.currentText.trim() ? turn.currentText : finalText;
@@ -11669,6 +11665,105 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       }
     } catch (error) {
       console.debug('[OpenClawRuntime] syncUsageMetadata failed:', error);
+    }
+  }
+
+  private async logPromptMetrics(
+    sessionKey: string,
+    runId: string,
+  ): Promise<void> {
+    let stateDir = '';
+    try {
+      stateDir = this.engineManager.getStateDir();
+    } catch {
+      return;
+    }
+    const agentId = extractAgentIdFromKey(sessionKey) ?? 'main';
+    if (!stateDir || !/^[a-zA-Z0-9_-]+$/.test(agentId)) return;
+
+    const legacySessionStorePath = path.join(
+      stateDir,
+      'agents',
+      agentId,
+      'sessions',
+      'sessions.json',
+    );
+
+    try {
+      let entry: Record<string, unknown> | null = null;
+      try {
+        const store = JSON.parse(
+          await fs.promises.readFile(legacySessionStorePath, 'utf8'),
+        ) as unknown;
+        if (isRecord(store) && isRecord(store[sessionKey])) {
+          entry = store[sessionKey];
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error;
+      }
+
+      if (!entry) {
+        const agentDbPath = path.join(
+          stateDir,
+          'agents',
+          agentId,
+          'agent',
+          'openclaw-agent.sqlite',
+        );
+        let db: Database.Database | null = null;
+        try {
+          db = new Database(agentDbPath, { readonly: true, fileMustExist: true });
+          const row = db.prepare(
+            'SELECT entry_json FROM session_nodes WHERE session_key = ? LIMIT 1',
+          ).get(sessionKey) as { entry_json?: unknown } | undefined;
+          if (typeof row?.entry_json === 'string') {
+            const parsed = JSON.parse(row.entry_json) as unknown;
+            if (isRecord(parsed)) entry = parsed;
+          }
+        } finally {
+          db?.close();
+        }
+      }
+
+      if (!entry) return;
+      const report = isRecord(entry.systemPromptReport) ? entry.systemPromptReport : null;
+      const systemPrompt = report && isRecord(report.systemPrompt) ? report.systemPrompt : null;
+      const skills = report && isRecord(report.skills) ? report.skills : null;
+      const tools = report && isRecord(report.tools) ? report.tools : null;
+      const currentTurn = report && isRecord(report.currentTurn) ? report.currentTurn : null;
+      const contextBudget = isRecord(entry.contextBudgetStatus) ? entry.contextBudgetStatus : null;
+
+      const systemPromptChars = systemPrompt?.chars;
+      const projectContextChars = systemPrompt?.projectContextChars;
+      const skillsPromptChars = skills?.promptChars;
+      const toolsSchemaChars = tools?.schemaChars;
+      const promptChars = currentTurn?.promptChars;
+      const estimatedPromptTokens = contextBudget?.estimatedPromptTokens;
+      if (
+        ![systemPromptChars, projectContextChars, skillsPromptChars, toolsSchemaChars, promptChars]
+          .some(value => typeof value === 'number')
+        && typeof estimatedPromptTokens !== 'number'
+      ) {
+        return;
+      }
+
+      console.log('[PromptMetrics]', {
+        sessionKey,
+        runId,
+        systemPromptChars: typeof systemPromptChars === 'number' ? systemPromptChars : null,
+        projectContextChars: typeof projectContextChars === 'number' ? projectContextChars : null,
+        'skills.promptChars': typeof skillsPromptChars === 'number' ? skillsPromptChars : null,
+        'tools.schemaChars': typeof toolsSchemaChars === 'number' ? toolsSchemaChars : null,
+        promptChars: typeof promptChars === 'number' ? promptChars : null,
+        estimatedPromptTokens:
+          typeof estimatedPromptTokens === 'number' ? estimatedPromptTokens : null,
+        promptCharsScope: 'current-turn',
+        estimatedPromptTokensSource: 'openclaw-pre-prompt-estimate',
+      });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        console.debug('[PromptMetrics] unable to read OpenClaw session metrics:', error);
+      }
     }
   }
 

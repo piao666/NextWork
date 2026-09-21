@@ -18,6 +18,15 @@ describe('resolveTurnCapabilities', () => {
     expect(resolveTurnCapabilities({ prompt: '你会运行 Python 吗？' })).toEqual([]);
   });
 
+  test('keeps explicit requests actionable when phrased as a polite question', () => {
+    expect(resolveTurnCapabilities({ prompt: '你能帮我生成一份 Word 报告吗？' })).toEqual([
+      TurnCapability.Office,
+      TurnCapability.FileDelivery,
+    ]);
+    expect(resolveTurnCapabilities({ prompt: 'Can you create a PDF report for me?' }))
+      .toContain(TurnCapability.FileDelivery);
+  });
+
   test('activates office and delivery for an Office artifact request', () => {
     expect(resolveTurnCapabilities({ prompt: '把这份内容制作成 Word' })).toEqual([
       TurnCapability.Office,
@@ -41,6 +50,21 @@ describe('resolveTurnCapabilities', () => {
     ]);
   });
 
+  test.each([
+    '帮我做 20 份月饼礼盒的产品 PDF',
+    '批量生成 20 份 PDF 放到桌面',
+    '把结果存到桌面',
+    '生成一份月报',
+    '写一份第三季度复盘报告，Word 格式',
+    '做一份 10 页的季度汇报 PPT',
+    '重新生成一下这三个附件',
+    '把上面的内容整理成文件',
+    '批量产出 20 个 HTML 单页',
+    '用通义万相生成一张国风封面图',
+  ])('loads detailed delivery rules for common file-output wording: %s', (prompt) => {
+    expect(resolveTurnCapabilities({ prompt })).toContain(TurnCapability.FileDelivery);
+  });
+
   test('separates search discovery from browser interaction', () => {
     expect(resolveTurnCapabilities({ prompt: '搜索今天的 AI 新闻' })).toEqual([
       TurnCapability.WebSearch,
@@ -48,6 +72,8 @@ describe('resolveTurnCapabilities', () => {
     expect(resolveTurnCapabilities({ prompt: '打开公司后台并登录后填写表单' })).toEqual([
       TurnCapability.Browser,
     ]);
+    expect(resolveTurnCapabilities({ prompt: '介绍一下网页搜索是怎么工作的' })).toEqual([]);
+    expect(resolveTurnCapabilities({ prompt: 'How does web search work?' })).toEqual([]);
   });
 
   test('routes weather requests to the dedicated weather capability', () => {
@@ -72,6 +98,7 @@ describe('resolveTurnCapabilities', () => {
       prompt: '统计今年销量比较好的月饼品牌，以pdf的形式给我（至少20页）',
     })).toEqual([
       TurnCapability.WebSearch,
+      TurnCapability.FileDelivery,
     ]);
   });
 
@@ -99,6 +126,8 @@ describe('resolveTurnCapabilities', () => {
     expect(resolveTurnCapabilities({ prompt: '把这个流程做成一个 Skill' })).toEqual([
       TurnCapability.SkillCreation,
     ]);
+    expect(resolveTurnCapabilities({ prompt: '如何创建 Skill？' })).toEqual([]);
+    expect(resolveTurnCapabilities({ prompt: 'How do I create an agent skill?' })).toEqual([]);
   });
 
   test('does not activate formula formatting for ordinary numbers', () => {
@@ -192,8 +221,10 @@ describe('buildTurnCapabilityPrompt', () => {
   test('includes Office validity and user cwd delivery constraints', () => {
     const prompt = buildTurnCapabilityPrompt({ prompt: '生成一个项目周报.docx' });
     expect(prompt).toContain('不得使用纯文本写入能力直接伪造 Office 文件');
-    expect(prompt).toContain('最终成果必须保存在会话工作目录中');
+    expect(prompt).toContain('最终成果保存在会话工作目录');
     expect(prompt).toContain('内部 Agent workspace 不是用户交付目录');
+    expect(prompt).toContain('桌面 App 遵循常驻交付规则提供链接');
+    expect(prompt).toContain('不要交付输入文件');
   });
 
   test('requires real tools instead of textual progress for local inspection', () => {

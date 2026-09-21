@@ -1,8 +1,8 @@
 ---
-name: technology-search
-description: Search tech blogs, developer forums, and IT media (TechCrunch, Hacker News, 36氪, etc.) for software and hardware industry updates with heat ranking and EN↔CN translation. Use this skill only when the topic is clearly about programming, software, hardware, AI, or IT infrastructure.
+name: technology-news-search
+description: 'Search tech media and developer forums with heat ranking and EN-CN translation. Only for programming, software, hardware, AI, or IT topics; not general news.'
 official: false
-version: 1.0.2
+version: 1.0.3
 ---
 
 # Technology News Search

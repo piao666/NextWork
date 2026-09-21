@@ -1,6 +1,6 @@
 ---
 name: films-search
-description: Search cloud drives for downloadable film and TV resources (movies, TV series, anime). Use this skill when the user wants to download a specific movie or TV show. Do NOT use for general movie information, schedules, reviews, or recommendations.
+description: 'Finding and downloading a specific film or TV title from cloud-drive resources. Do not use for movie news, schedules, reviews, or recommendations.'
 official: false
 version: 1.0.2
 ---

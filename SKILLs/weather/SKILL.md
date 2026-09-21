@@ -1,6 +1,6 @@
 ---
 name: weather
-description: "Current weather and forecasts with curl (wttr.in), falling back to open-meteo for locations, rain, temperature, travel planning."
+description: 'Current weather and forecasts for a named place: temperature, rain, snow, travel conditions. Do not use for climate research or historical weather data.'
 homepage: https://wttr.in/:help
 official: true
 version: 2.0.0

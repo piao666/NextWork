@@ -1,6 +1,6 @@
 ---
 name: imap-smtp-email
-description: Read and send email via IMAP/SMTP. Check for new/unread messages, fetch content, search mailboxes, mark as read/unread, and send emails with attachments. Works with any IMAP/SMTP server including Gmail, Outlook, 163.com, vip.163.com, 126.com, vip.126.com, 188.com, and vip.188.com.
+description: 'Reading and sending email over IMAP/SMTP: new or unread mail, content, mailbox search, read state, attachments. Do not use for DingTalk, chat apps, or calendar.'
 official: true
 version: 1.0.7
 ---

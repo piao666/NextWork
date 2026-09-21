@@ -1,6 +1,6 @@
 ---
 name: technology-search
-description: Use to search for current technology-industry news and updates on AI, software, hardware, and IT infrastructure.
+description: 'Technology news search for AI, software, hardware, and IT infrastructure. Use only for clearly technical topics, not general news or non-tech topics.'
 official: false
 version: 1.0.2
 ---

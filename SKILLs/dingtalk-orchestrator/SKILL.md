@@ -5,8 +5,7 @@ description: |
 official: true
 version: 1.2.0
 nameZh: 钉钉岗位编排
-descriptionZh: |
-  通过钉钉 mcp-gw 网关把跨多个钉钉产品的日常动作串成一句话编排链，覆盖下班收尾、HR 周一 routine、PM 周五风险扫描、Leader 清审批排节奏、销售周末跟进复盘五条岗位链路。
+descriptionZh: '适用于：把跨多个钉钉产品的岗位级多步流程合成一句话编排（下班收尾、HR 周 routine、PM 风险扫描、Leader 清审批、销售跟进复盘）。主要完成：串起待办、群聊、日历、表格、听记、审批等动作，逐条确认后执行。仅在：多步岗位流程时使用；单条查询或单条发消息不适用。'
 ---
 
 # 钉钉岗位编排技能
@@ -25,18 +24,50 @@ descriptionZh: |
 
 ## 前置条件
 
-1. NextWork 内已在 MCP 市场点过"连接钉钉"并完成扫码授权（NextWork 用自己的 token 直接调钉钉 mcp-gw，**客户机无需安装 dws、无需本机 `dws auth login`**）。
-2. 本技能工具来自 NextWork 内置的 `dingtalk-mcp-gateway` stdio MCP server；它会自动注入，无需用户配置。
-3. 若工具调用报鉴权错（token 失效），提示用户回 NextWork「MCP 市场」重新扫码连接钉钉。
+1. 用户已在产品「连接器」页通过钉钉卡片完成连接和扫码授权。产品会自动准备所需组件，禁止让用户运行 `dws auth login`、`npm install`、修改 `PATH` 或执行其他终端安装/登录命令。
+2. 钉钉能力有两条轨：A 轨是产品内 `dingtalk-mcp-gateway`，B 轨是产品托管的 `dingtalk-*` 技能。任一轨存在某项能力都算已接入；判断“不支持”前必须检查两轨。
+3. 鉴权失败、授权过期或辅助 CLI 未就绪时立即停止重试，引导用户到「连接器」页找到钉钉卡片点「连接」重新授权；重新授权后仍失败再提示联系企业管理员。对用户不得展示 CLI、认证文件路径或工程细节。
 
 ## 工具
 
 | 工具 | 用途 |
 |------|------|
-| `dingtalk_list_servers` | **每次编排先调它**。枚举钉钉 mcp-gw 全部产品 server 及各自暴露的 MCP 工具（工具名 + 描述 + `inputSchema`）。返回 `[{server, tools:[{name, description, inputSchema}]}]`。结果在本进程内缓存，只调一次。 |
+| `dingtalk_list_servers` | **每次编排先调它**。枚举钉钉 mcp-gw 全部产品 server 及工具名、描述。目录明显不全或被截断时必须如实说明，不能据此判断能力不存在。 |
+| `dingtalk_get_tool_schema` | 选定 server 和 tool 后读取实时参数 schema。 |
 | `dingtalk_call` | 调一个钉钉 MCP 工具。入参 `server`（mcp-gw server id，从 `dingtalk_list_servers` 拿）+ `tool`（snake_case 工具名）+ `args`（参数对象）。 |
 
-**关键工作流**：工具名和参数都不能凭猜——`dingtalk_list_servers` 先拿到实时目录，按产品/描述找到对应工具名，**同时读该工具返回的 `inputSchema`**，严格按 schema 里的参数名、类型、required 构造 `args`，再 `dingtalk_call`。禁止穷举参数排列重试：一次 `dingtalk_call` 失败说明 args 不符合 schema，应回去核对 `inputSchema` 修正后最多重试一次，而非换字段名/换收件人字段反复试。下文五条链给出的是**产品 + 意图**，具体 tool 名以 `dingtalk_list_servers` 实时目录为准。已知工具名（待办产品）：`get_user_todos_in_current_org`（列待办）、`create_personal_todo`（建个人待办）。其余产品的工具名从目录里按描述匹配。
+**关键工作流**：工具名和参数都不能凭猜——`dingtalk_list_servers` 先拿到实时目录，按产品/描述找到对应工具名，再调用 `dingtalk_get_tool_schema`，严格按 schema 里的参数名、类型和 required 构造 `args`，最后调用 `dingtalk_call`。禁止穷举参数排列重试：一次调用失败后应核对 schema，修正后最多重试一次。必须扫完目录再判断能力是否存在，不得只看开头几个 server。
+
+### B 轨能力映射
+
+下列能力由产品托管的 `dingtalk-*` 技能承载，主要用于查询和跨产品能力判断。技能存在不代表已经连接；A 轨工具不存在时，先告知用户重新连接，不得直接执行 CLI 碰运气。
+
+| 用户任务 | 技能 | 内部命令族 |
+| --- | --- | --- |
+| 听记、录音转写、摘要、逐字稿、行动项 | `dingtalk-minutes` | `dws minutes` |
+| 日程、会议、会议室、闲忙、改期 | `dingtalk-calendar` | `dws calendar` |
+| 待办、任务提醒、指派、完成 | `dingtalk-todo` | `dws todo` |
+| 群聊、私聊、建群、群设置 | `dingtalk-chat` | `dws chat` |
+| 通讯录、部门、职位、手机号反查 | `dingtalk-contact` | `dws contact` |
+| 按姓名、工号、职责或上下级找人 | `dingtalk-aisearch` | `dws aisearch` |
+| 在线文档的查询、创建、读写和导出 | `dingtalk-doc` | `dws doc` |
+| 钉盘文件管理、下载、上传和分享 | `dingtalk-drive` | `dws drive` |
+| 知识库、Wiki 空间与节点 | `dingtalk-wiki` | `dws wiki` |
+| AI 表格、多维表及记录增删改查 | `dingtalk-aitable` | `dws aitable` |
+| 邮箱读写、搜索、回复、转发和附件 | `dingtalk-mail` | `dws mail` |
+| 消息、@我、审批、VoIP 和待办事件 | `dingtalk-event` | `dws event` |
+| 审批、直播、DING、日志、报表、白板、招聘等 | `dingtalk-misc` | `dws misc` |
+| 泛称钉钉、跨产品编排和边界消歧 | `dingtalk-shared` | 读取其执行契约 |
+
+高频查询必须先检查对应 B 轨技能：听记用 `dingtalk-minutes`，日程和会议室用 `dingtalk-calendar`，待办用 `dingtalk-todo`。两轨均确认没有能力后，才可说明当前无法执行并给出钉钉客户端内的手动步骤。
+
+### 发消息专用路径
+
+发私聊、群聊或文件必须走 A 轨 `dingtalk_call`，不得用浏览器、桌面自动化、GUI 或 `dws chat` 发送。常见工具包括 `send_direct_message_as_user`、`send_message_as_user`、`send_personal_message`；目标定位可使用 `search_groups_by_keyword` 或 `search_messages_by_keyword`。实际工具以目录和 schema 为准。
+
+三个发送工具的 schema 支持时必须传 `clawType: "ai"`，用于展示「通过AI发送」角标。若工具明确因该参数报错，可去掉后重试一次，并在回执中说明未带角标。
+
+用户说“打开钉钉”“上钉钉”或“进钉钉”，应理解为使用产品内钉钉能力办事，不是打开网页版。禁止访问钉钉网页版或改用其他 GUI 路径。
 
 ## 安全契约（必须遵守）
 
@@ -116,9 +147,25 @@ descriptionZh: |
 - 执行后：给一句话总结 + 下一步建议（如"复盘会已排周五 14:00，风险待办已建 3 条"）。
 - 任何一步报鉴权错：提示用户回 NextWork「MCP 市场」重新扫码连接钉钉，把错误原文和已完成的步骤告诉用户，不要静默跳过。
 
+发送类操作完成后使用以下固定结构，每个字段单独使用 Markdown 无序列表项：
+
+消息已成功发送到<群名或收件人>。
+- 群名称/收件人：<目标全名>
+- 群成员数：<仅群发时展示真实返回值；未知就写未知，禁止编造>
+- 消息内容：<所发内容的完整原文>
+- 发送状态：<成功，或失败加一句用户可理解的原因和指引；不要附错误码>
+- 发送者：<真实返回的发送者；没有时写当前连接的钉钉账号>
+- AI标识：<已带「通过AI发送」角标；未带时说明原因>
+
+鉴权失败时只向用户说明“钉钉未连接或授权已过期，暂时无法读取或操作钉钉数据”，并指引其到「连接器」页重新连接。出现缺少认证数据、未认证、授权失败或需要登录时，立即停止全部命令和参数变体重试。
+
 ## 回执保真
 
-- 给用户回执里展示的接收人/群/文档/文件/日程等任何对象名称，必须来自命令真实返回字段，不得用名称相似的其他对象、最近会话/记录里的对象或列表第一条替换用户指名的对象。
-- 回执对象与用户指名不一致时，必须显式标出差异（如"用户指名 NextWork协同群，实际解析到 企业AI工作台协同群"），禁止隐瞒替换。
+- 发送类回执必须标注实际发送者。实际账号与用户预期不符时立即指出并停止，不得继续发送。
+- 回执优先使用用户指名的对象名称。服务端返回旧名时，以对象 ID 或唯一匹配确认是否为同一对象；确认后继续使用用户指名，并说明服务端仍显示旧名。
+- 搜索目标时先按用户指名搜索，找不到再按旧名或别名定位，并明确说明匹配方式。搜索、叙述和回执都不得用服务端旧名替换用户指名。
+- 钉钉中的群名、文件名和对象名属于用户业务数据，必须原样保留，不得做品牌替换或文案改写。
+- 解析结果与用户指名不一致、出现多个候选或模糊匹配时不得发送，必须列出候选并确认；疑似发错对象时必须显式说明差异。
+- 日期和数据汇总任务必须覆盖查询范围内每一天。无记录、接口报错、休息日或漏卡等缺失情况应单列说明，不得静默跳过。
 - 不得仅凭退出码宣称成功；部分结果、未知投递状态与失败项必须如实保留。
 - 一次 `dingtalk_call` 失败说明 args 不符合该工具 `inputSchema`，应回去核对 `inputSchema` 修正后最多重试一次；禁止换字段名/换收件人字段反复穷举重试。

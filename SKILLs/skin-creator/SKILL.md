@@ -1,6 +1,6 @@
 ---
 name: skin-creator
-description: Create and apply a two-asset NextWork visual skin from the user's style description. Use only when the AI Skin Designer kit supplies the structured skin_pack workflow marker; do not use for ordinary theme or image requests.
+description: 'Build and apply a two-asset visual skin only when the AI Skin Designer kit supplies the skin_pack marker. Not for ordinary theme, color, or image requests.'
 official: true
 version: 0.3.0
 ---

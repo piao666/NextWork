@@ -1,6 +1,6 @@
 ---
 name: xlsx
-description: Use for creating, editing, analyzing, or recalculating spreadsheet files such as .xlsx, .xlsm, .csv, and .tsv.
+description: 'Spreadsheets (.xlsx, .xlsm, .csv, .tsv): create, edit, analyze, recalculate. Do not use for Word documents, presentations, or PDFs.'
 license: Proprietary. LICENSE.txt has complete terms
 official: true
 ---

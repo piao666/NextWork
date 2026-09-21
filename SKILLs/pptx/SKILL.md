@@ -1,6 +1,6 @@
 ---
 name: pptx
-description: Use for creating, editing, or analyzing .pptx presentations, including layouts, comments, and speaker notes.
+description: 'PowerPoint presentations (.pptx): create, edit, analyze, layouts, comments, speaker notes. Do not use for documents, spreadsheets, or PDFs.'
 license: Proprietary. LICENSE.txt has complete terms
 official: true
 ---

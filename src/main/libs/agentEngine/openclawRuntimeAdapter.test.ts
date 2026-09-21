@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import Database from 'better-sqlite3';
 import { expect, test, vi } from 'vitest';
 
 vi.mock('electron', () => ({
@@ -4136,7 +4137,9 @@ test('OpenClaw v2026.8.1 receives the session cwd as runtime context without an 
   expect(chatSend?.params.message).toContain(JSON.stringify(path.resolve('/tmp/lobsterai-selected-project')));
   expect(chatSend?.params.message).toContain('save final deliverables inside it');
   expect(chatSend?.params.message).toContain('clickable Markdown link');
-  expect(chatSend?.params.message).toContain('percent-encode spaces');
+  expect(chatSend?.params.message).toContain('Percent-encode spaces');
+  expect(chatSend?.params.message).toContain('a directory name, a file count, or');
+  expect(chatSend?.params.message).toContain('drafts are not deliverables');
 });
 
 test('continueSession leaves the complete runtime tool inventory discoverable on an ordinary turn', async () => {
@@ -4147,8 +4150,10 @@ test('continueSession leaves the complete runtime tool inventory discoverable on
   });
 
   const chatSend = requests.find(request => request.method === 'chat.send');
-  expect(chatSend?.params.message).not.toContain('[Turn capability policy]');
+  expect(chatSend?.params.message).toContain('[Turn capability policy]');
+  expect(chatSend?.params.message).toContain('## 技能发现');
   expect(chatSend?.params.message).not.toContain('## Office 文件');
+  expect(chatSend?.params.message).not.toContain('## 网络搜索');
   // 0918: toolsAllow is engine-rejected by the vendored v2026.8.1 closed
   // schema, so it must not be forwarded by default (see the env-gated test).
   expect(chatSend?.params).not.toHaveProperty('toolsAllow');
@@ -4196,12 +4201,94 @@ test('continueSession injects Office policy only for the current Office request'
   const chatSend = requests.find(request => request.method === 'chat.send');
   expect(chatSend?.params.message).toContain('[Turn capability policy]');
   expect(chatSend?.params.message).toContain('## Office 文件');
-  expect(chatSend?.params.message).toContain('最终成果必须保存在会话工作目录中');
+  expect(chatSend?.params.message).toContain('最终成果保存在会话工作目录');
   expect(chatSend?.params).toMatchObject({
     cwd: path.resolve('/tmp/lobsterai-selected-project'),
   });
   expect(chatSend?.params.skillFilter).toEqual(['docx', 'skill-catalog']);
   expect(chatSend?.params).not.toHaveProperty('toolsAllow');
+});
+
+test('continueSession records the six OpenClaw prompt metrics for the completed turn', async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nextwork-prompt-metrics-'));
+  const sessionsDir = path.join(stateDir, 'agents', 'main', 'sessions');
+  fs.mkdirSync(sessionsDir, { recursive: true });
+  fs.writeFileSync(path.join(sessionsDir, 'sessions.json'), JSON.stringify({
+    'agent:main:lobsterai:session-1': {
+      systemPromptReport: {
+        systemPrompt: { chars: 30_000, projectContextChars: 8_000 },
+        skills: { promptChars: 4_218 },
+        tools: { schemaChars: 12_000 },
+        currentTurn: { promptChars: 42 },
+      },
+      contextBudgetStatus: { estimatedPromptTokens: 13_500 },
+    },
+  }), 'utf8');
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+  try {
+    const { adapter } = createRunTurnAdapter({ stateDir });
+    await adapter.continueSession('session-1', '你好', { skillIds: [] });
+
+    await vi.waitFor(() => {
+      expect(log).toHaveBeenCalledWith('[PromptMetrics]', expect.objectContaining({
+        sessionKey: 'agent:main:lobsterai:session-1',
+        systemPromptChars: 30_000,
+        projectContextChars: 8_000,
+        'skills.promptChars': 4_218,
+        'tools.schemaChars': 12_000,
+        promptChars: 42,
+        estimatedPromptTokens: 13_500,
+        promptCharsScope: 'current-turn',
+        estimatedPromptTokensSource: 'openclaw-pre-prompt-estimate',
+      }));
+    });
+  } finally {
+    log.mockRestore();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('continueSession records prompt metrics from the OpenClaw SQLite session store', async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nextwork-prompt-metrics-sqlite-'));
+  const agentDir = path.join(stateDir, 'agents', 'main', 'agent');
+  fs.mkdirSync(agentDir, { recursive: true });
+  const db = new Database(path.join(agentDir, 'openclaw-agent.sqlite'));
+  db.exec('CREATE TABLE session_nodes (session_key TEXT PRIMARY KEY, entry_json TEXT NOT NULL)');
+  db.prepare('INSERT INTO session_nodes (session_key, entry_json) VALUES (?, ?)').run(
+    'agent:main:lobsterai:session-1',
+    JSON.stringify({
+      systemPromptReport: {
+        systemPrompt: { chars: 30_100, projectContextChars: 8_100 },
+        skills: { promptChars: 225 },
+        tools: { schemaChars: 5_124 },
+        currentTurn: { promptChars: 43 },
+      },
+      contextBudgetStatus: { estimatedPromptTokens: 9_500 },
+    }),
+  );
+  db.close();
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+  try {
+    const { adapter } = createRunTurnAdapter({ stateDir });
+    await adapter.continueSession('session-1', '你好', { skillIds: [] });
+
+    await vi.waitFor(() => {
+      expect(log).toHaveBeenCalledWith('[PromptMetrics]', expect.objectContaining({
+        sessionKey: 'agent:main:lobsterai:session-1',
+        systemPromptChars: 30_100,
+        projectContextChars: 8_100,
+        'skills.promptChars': 225,
+        'tools.schemaChars': 5_124,
+        promptChars: 43,
+        estimatedPromptTokens: 9_500,
+      }));
+    });
+  } finally {
+    log.mockRestore();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
 });
 
 test('continueSession keeps web search available when PDF owns a current-market research turn', async () => {

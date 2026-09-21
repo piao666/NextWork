@@ -1,6 +1,6 @@
 ﻿---
 name: local-tools
-description: Access local system resources including Calendar on macOS and Windows. Use this skill when you need to manage user's schedule directly on their device.
+description: 'Local device calendar: view, create, update, delete events. Do not use for DingTalk or online calendars, email, or files.'
 official: true
 ---
 

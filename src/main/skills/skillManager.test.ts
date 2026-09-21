@@ -382,6 +382,10 @@ test('does not refresh bundled skills when versions match', () => {
   expect(__skillManagerTestUtils.shouldRefreshBundledSkill('1.0.0', '1.0.0')).toBe(false);
 });
 
+test('refreshes bundled skill metadata when the bundled patch version increases', () => {
+  expect(__skillManagerTestUtils.shouldRefreshBundledSkill('1.0.3', '1.0.2')).toBe(true);
+});
+
 test('does not refresh bundled skills without a bundled version', () => {
   expect(__skillManagerTestUtils.shouldRefreshBundledSkill('', '')).toBe(false);
 });

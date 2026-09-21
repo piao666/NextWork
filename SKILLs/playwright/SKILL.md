@@ -1,6 +1,6 @@
 ﻿---
 name: "playwright"
-description: "Use when the task requires automating a real browser from the terminal (navigation, form filling, snapshots, screenshots, data extraction, UI-flow debugging) via `playwright-cli` or the bundled wrapper script."
+description: 'Real-browser navigation, form filling, snapshots, screenshots, and UI-flow debugging. Do not use to read a static page the user already has open.'
 official: true
 ---
 

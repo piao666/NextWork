@@ -1,6 +1,6 @@
 ---
 name: qwen-image
-description: Use Qwen/Wan Image models for text-to-image generation, image editing, and multi-image output. Not for video generation.
+description: 'Image generation and editing: text-to-image, image editing, multi-image output. Do not use for video. Pick by provider when the user names one.'
 official: true
 version: 1.0.0
 ---

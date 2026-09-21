@@ -1,6 +1,6 @@
 ---
 name: docx
-description: Use for creating, editing, or analyzing .docx documents, including tracked changes and comments.
+description: 'Word documents (.docx): create, edit, analyze, tracked changes, comments. Do not use for spreadsheets, presentations, or PDFs.'
 license: Proprietary. LICENSE.txt has complete terms
 official: true
 ---
