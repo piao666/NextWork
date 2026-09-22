@@ -112,6 +112,7 @@ import {
   type CoworkSelectedTextSnippet,
   normalizeCoworkSelectedTextSnippets,
 } from '../shared/cowork/selectedText';
+import { buildIsolatedSessionWorkspaceName } from '../shared/cowork/sessionWorkspace';
 import {
   CoworkSteerRejectReason,
   CoworkSteerStatus,
@@ -2895,10 +2896,19 @@ const resolveAgentDefaultWorkingDirectory = (agentId?: string): string => {
   return getCoworkStore().getConfig().workingDirectory.trim();
 };
 
+// 新会话独占的工作子目录名（buildIsolatedSessionWorkspaceName）定义在
+// shared/cowork/sessionWorkspace.ts，这样 listRecentCwds 的"最近使用"归一逻辑
+// 能共用同一套命名约定。
+
 const resolveSessionWorkingDirectory = (options: { cwd?: string; agentId?: string }): string => {
   const explicitWorkingDirectory = options.cwd?.trim();
-  if (explicitWorkingDirectory) return explicitWorkingDirectory;
-  return resolveAgentDefaultWorkingDirectory(options.agentId);
+  // 用户在输入区显式选的目录、agent 配置的默认目录、全局默认目录，在这里都只是
+  // "工作区根"。每个新会话再往下独占一层子目录，避免同名产物跨会话互相覆盖。
+  const workspaceRoot = explicitWorkingDirectory
+    || resolveAgentDefaultWorkingDirectory(options.agentId).trim();
+  // 根目录本身就缺失时原样返回空串，让上层继续报"请先选择任务目录"。
+  if (!workspaceRoot) return workspaceRoot;
+  return path.join(workspaceRoot, buildIsolatedSessionWorkspaceName());
 };
 
 /**
