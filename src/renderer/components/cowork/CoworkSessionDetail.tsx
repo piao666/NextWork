@@ -61,6 +61,7 @@ import { copyTextToClipboard } from '../../services/clipboard';
 import { configService, ConfigServiceEvent } from '../../services/config';
 import { coworkService } from '../../services/cowork';
 import { i18nService } from '../../services/i18n';
+import { resolveOpenClawModelRef } from '../../utils/openclawModelRef';
 import { getInstalledKitSkillIds } from '../../services/kitCapability';
 import { readLocalServiceProjectDirectoryCandidate } from '../../services/localServiceProjectDirectoryCache';
 import { RootState } from '../../store';
@@ -105,7 +106,9 @@ import {
   setBtwDraft,
   setBtwSelectedTextSnippets,
   setDraftCollaborationMode,
+  setActivity,
   setPlanConfirmationAwaiting,
+  setStreaming,
   setPlanConfirmationHandled,
 } from '../../store/slices/coworkSlice';
 import { setActiveKitIds } from '../../store/slices/kitSlice';
@@ -165,7 +168,7 @@ import {
   isWheelScrollingAwayFromBottom,
   shouldAutoScrollForPosition,
 } from './conversationScrollPolicy';
-import { resolveActiveCoworkError } from './coworkActiveError';
+import { resolveActiveCoworkError, type ActiveCoworkError } from './coworkActiveError';
 import CoworkBtwFloatingPanel from './CoworkBtwFloatingPanel';
 import CoworkModelErrorNotice from './CoworkModelErrorNotice';
 import CoworkPromptInput, { type CoworkPromptInputRef } from './CoworkPromptInput';
@@ -1267,6 +1270,39 @@ const ARTIFACT_FILE_LOAD_RETRY_DELAY_MS = 1_000;
 const ARTIFACT_FILE_LOAD_RETRY_LIMIT = 5;
 const POST_PARENT_SUBAGENT_REFRESH_DELAYS_MS = [500, 2_000, 5_000] as const;
 
+// 内置浏览器支持多标签页：每个标签页各自保留地址、URL、本地服务上下文与 HTML 预览会话，
+// 面板侧那份单例状态始终是"当前激活标签页"的镜像。
+type CoworkBrowserTabSnapshot = {
+  address: string;
+  url: string;
+  title: string;
+  localServiceContext: BrowserLocalServiceContext | null;
+  htmlPreviewArtifactId: string | null;
+  htmlPreviewSessionId: string | null;
+  htmlPreviewUrl: string | null;
+};
+
+type CoworkBrowserTab = {
+  id: string;
+  snapshot: CoworkBrowserTabSnapshot;
+};
+
+const createEmptyBrowserTabSnapshot = (): CoworkBrowserTabSnapshot => ({
+  address: '',
+  url: '',
+  title: '',
+  localServiceContext: null,
+  htmlPreviewArtifactId: null,
+  htmlPreviewSessionId: null,
+  htmlPreviewUrl: null,
+});
+
+let browserTabSequence = 0;
+const createBrowserTabId = (): string => {
+  browserTabSequence += 1;
+  return `browser-tab-${browserTabSequence}`;
+};
+
 const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   onManageSkills,
   onManageKits,
@@ -2075,6 +2111,8 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const [isArtifactPanelTransitioning, setIsArtifactPanelTransitioning] = useState(false);
   const [isFileListPreviewTabOpen, setIsFileListPreviewTabOpen] = useState(isPanelOpen);
   const [isBrowserPreviewTabOpen, setIsBrowserPreviewTabOpen] = useState(false);
+  const [browserPreviewTabs, setBrowserPreviewTabs] = useState<CoworkBrowserTab[]>([]);
+  const [activeBrowserPreviewTabId, setActiveBrowserPreviewTabId] = useState<string | null>(null);
   const [isAgentBrowserPreviewTabOpen, setIsAgentBrowserPreviewTabOpen] = useState(false);
   const [browserDisplayMode, setBrowserDisplayMode] = useState(
     () => normalizeBrowserWebAccessConfig(
@@ -2088,7 +2126,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const [activeSpecialPreviewTab, setActiveSpecialPreviewTab] = useState<ArtifactSpecialTab>(ArtifactSpecialTab.FileList);
   const [browserPreviewAddress, setBrowserPreviewAddress] = useState('');
   const [browserPreviewUrl, setBrowserPreviewUrl] = useState('');
-  const [browserPreviewTitle, setBrowserPreviewTitle] = useState('');
+  const [, setBrowserPreviewTitle] = useState('');
   const [browserLocalServiceContext, setBrowserLocalServiceContext] =
     useState<BrowserLocalServiceContext | null>(null);
   const [localServiceDeploymentRequest, setLocalServiceDeploymentRequest] =
@@ -2110,7 +2148,9 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const [steerPreviewPortalTarget, setSteerPreviewPortalTarget] = useState<HTMLDivElement | null>(null);
   const previousArtifactPanelOpenRef = useRef(isPanelOpen);
   const fileListPreviewTabOpenBySessionRef = useRef<Record<string, boolean>>({});
-  const browserPreviewTabOpenBySessionRef = useRef<Record<string, boolean>>({});
+  const browserPreviewTabsBySessionRef = useRef<Record<string, CoworkBrowserTab[]>>({});
+  const activeBrowserPreviewTabIdBySessionRef = useRef<Record<string, string | null>>({});
+  const activeBrowserPreviewTabIdRef = useRef<string | null>(null);
   const agentBrowserPreviewTabOpenBySessionRef = useRef<Record<string, boolean>>({});
   const unreadAgentBrowserActivityBySessionRef = useRef<Record<string, boolean>>({});
   const subagentPreviewTabOpenBySessionRef = useRef<Record<string, boolean>>({});
@@ -2121,9 +2161,9 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const browserPreviewUrlBySessionRef = useRef<Record<string, string>>({});
   const browserPreviewTitleBySessionRef = useRef<Record<string, string>>({});
   const browserLocalServiceContextBySessionRef = useRef<Record<string, BrowserLocalServiceContext>>({});
-  const browserHtmlPreviewArtifactIdBySessionRef = useRef<Record<string, string>>({});
-  const browserHtmlPreviewSessionIdBySessionRef = useRef<Record<string, string>>({});
-  const browserHtmlPreviewUrlBySessionRef = useRef<Record<string, string>>({});
+  const browserHtmlPreviewArtifactIdByTabRef = useRef<Record<string, string>>({});
+  const browserHtmlPreviewSessionIdByTabRef = useRef<Record<string, string>>({});
+  const browserHtmlPreviewUrlByTabRef = useRef<Record<string, string>>({});
   const browserHtmlPreviewRequestIdRef = useRef(0);
   const localServiceDeploymentRequestIdRef = useRef(0);
   const artifactAddButtonRef = useRef<HTMLButtonElement>(null);
@@ -2157,7 +2197,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       .filter((item): item is { tab: typeof artifactPreviewTabs[number]; artifact: Artifact } => Boolean(item.artifact));
   }, [artifactPreviewTabs, sessionArtifacts]);
   const shouldPinArtifactAddTab = artifactTabsIsOverflowing || artifactTabsCanScrollLeft || artifactTabsCanScrollRight;
-  const browserPreviewTabTitle = browserPreviewTitle.trim() || i18nService.t('artifactBrowserTab');
   const fetchSubagents = useCallback(async (targetSessionId: string, options: { showLoading?: boolean } = {}) => {
     if (!targetSessionId) return;
     // 样式调试态：假会话没有子代理可查，也不该打真实 IPC。
@@ -2517,7 +2556,14 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
 
   useEffect(() => {
     setIsFileListPreviewTabOpen(sessionId ? fileListPreviewTabOpenBySessionRef.current[sessionId] ?? false : false);
-    setIsBrowserPreviewTabOpen(sessionId ? browserPreviewTabOpenBySessionRef.current[sessionId] ?? false : false);
+    const restoredBrowserTabs = sessionId ? browserPreviewTabsBySessionRef.current[sessionId] ?? [] : [];
+    const restoredActiveBrowserTab = restoredBrowserTabs.find(
+      tab => tab.id === (sessionId ? activeBrowserPreviewTabIdBySessionRef.current[sessionId] : null),
+    ) ?? restoredBrowserTabs[0] ?? null;
+    activeBrowserPreviewTabIdRef.current = restoredActiveBrowserTab?.id ?? null;
+    setBrowserPreviewTabs(restoredBrowserTabs);
+    setActiveBrowserPreviewTabId(restoredActiveBrowserTab?.id ?? null);
+    setIsBrowserPreviewTabOpen(restoredBrowserTabs.length > 0);
     setIsAgentBrowserPreviewTabOpen(sessionId
       ? agentBrowserPreviewTabOpenBySessionRef.current[sessionId] ?? false
       : false);
@@ -2530,11 +2576,11 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     setActiveSpecialPreviewTab(sessionId
       ? activeSpecialPreviewTabBySessionRef.current[sessionId] ?? ArtifactSpecialTab.FileList
       : ArtifactSpecialTab.FileList);
-    setBrowserPreviewAddress(sessionId ? browserPreviewAddressBySessionRef.current[sessionId] ?? '' : '');
-    setBrowserPreviewUrl(sessionId ? browserPreviewUrlBySessionRef.current[sessionId] ?? '' : '');
-    setBrowserPreviewTitle(sessionId ? browserPreviewTitleBySessionRef.current[sessionId] ?? '' : '');
-    setBrowserLocalServiceContext(sessionId ? browserLocalServiceContextBySessionRef.current[sessionId] ?? null : null);
-    setBrowserHtmlPreviewArtifactId(sessionId ? browserHtmlPreviewArtifactIdBySessionRef.current[sessionId] ?? null : null);
+    setBrowserPreviewAddress(restoredActiveBrowserTab?.snapshot.address ?? '');
+    setBrowserPreviewUrl(restoredActiveBrowserTab?.snapshot.url ?? '');
+    setBrowserPreviewTitle(restoredActiveBrowserTab?.snapshot.title ?? '');
+    setBrowserLocalServiceContext(restoredActiveBrowserTab?.snapshot.localServiceContext ?? null);
+    setBrowserHtmlPreviewArtifactId(restoredActiveBrowserTab?.snapshot.htmlPreviewArtifactId ?? null);
     setIsArtifactPanelExpanded(false);
     setIsExpandedPromptInputHidden(false);
     setIsExpandedConversationPreviewOpen(false);
@@ -2556,12 +2602,12 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
 
   useEffect(() => (
     () => {
-      for (const previewSessionId of Object.values(browserHtmlPreviewSessionIdBySessionRef.current)) {
+      for (const previewSessionId of Object.values(browserHtmlPreviewSessionIdByTabRef.current)) {
         void window.electron?.artifact?.destroyPreviewSession(previewSessionId);
       }
-      browserHtmlPreviewSessionIdBySessionRef.current = {};
-      browserHtmlPreviewUrlBySessionRef.current = {};
-      browserHtmlPreviewArtifactIdBySessionRef.current = {};
+      browserHtmlPreviewSessionIdByTabRef.current = {};
+      browserHtmlPreviewUrlByTabRef.current = {};
+      browserHtmlPreviewArtifactIdByTabRef.current = {};
       for (const timer of localServiceProjectRetryTimersRef.current.values()) {
         window.clearTimeout(timer);
       }
@@ -2576,11 +2622,62 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     }
   }, [sessionId]);
 
-  const setSessionBrowserPreviewTabOpen = useCallback((open: boolean) => {
-    setIsBrowserPreviewTabOpen(open);
+  // 浏览器标签页集合的统一提交入口：同步 state 与 per-session ref，并维护 isBrowserPreviewTabOpen。
+  const commitBrowserTabs = useCallback((
+    updater: (tabs: CoworkBrowserTab[]) => CoworkBrowserTab[],
+  ): CoworkBrowserTab[] => {
+    const current = sessionId ? browserPreviewTabsBySessionRef.current[sessionId] ?? [] : [];
+    const next = updater(current);
     if (sessionId) {
-      browserPreviewTabOpenBySessionRef.current[sessionId] = open;
+      browserPreviewTabsBySessionRef.current[sessionId] = next;
     }
+    setBrowserPreviewTabs(next);
+    setIsBrowserPreviewTabOpen(next.length > 0);
+    return next;
+  }, [sessionId]);
+
+  // 面板每次改动浏览器视图状态都写回"当前激活标签页"的快照，切换标签页时才能还原。
+  const patchActiveBrowserTabSnapshot = useCallback((patch: Partial<CoworkBrowserTabSnapshot>) => {
+    const tabId = activeBrowserPreviewTabIdRef.current;
+    if (!tabId) return;
+    commitBrowserTabs(tabs => tabs.map(tab => (
+      tab.id === tabId ? { ...tab, snapshot: { ...tab.snapshot, ...patch } } : tab
+    )));
+  }, [commitBrowserTabs]);
+
+  // 新建一个空白浏览器标签页并激活（不触碰已存在的标签页）。
+  const createBrowserPreviewTab = useCallback((): string => {
+    const tab: CoworkBrowserTab = { id: createBrowserTabId(), snapshot: createEmptyBrowserTabSnapshot() };
+    activeBrowserPreviewTabIdRef.current = tab.id;
+    setActiveBrowserPreviewTabId(tab.id);
+    if (sessionId) {
+      activeBrowserPreviewTabIdBySessionRef.current[sessionId] = tab.id;
+    }
+    commitBrowserTabs(tabs => [...tabs, tab]);
+    setBrowserPreviewAddress('');
+    setBrowserPreviewUrl('');
+    setBrowserPreviewTitle('');
+    setBrowserLocalServiceContext(null);
+    setBrowserHtmlPreviewArtifactId(null);
+    return tab.id;
+  }, [commitBrowserTabs, sessionId]);
+
+  // 切换激活的浏览器标签页：面板那份单例状态换成目标标签页的快照。
+  const activateBrowserPreviewTabById = useCallback((tabId: string) => {
+    if (tabId === activeBrowserPreviewTabIdRef.current) return;
+    const tabs = sessionId ? browserPreviewTabsBySessionRef.current[sessionId] ?? [] : [];
+    const target = tabs.find(tab => tab.id === tabId);
+    if (!target) return;
+    activeBrowserPreviewTabIdRef.current = tabId;
+    setActiveBrowserPreviewTabId(tabId);
+    if (sessionId) {
+      activeBrowserPreviewTabIdBySessionRef.current[sessionId] = tabId;
+    }
+    setBrowserPreviewAddress(target.snapshot.address);
+    setBrowserPreviewUrl(target.snapshot.url);
+    setBrowserPreviewTitle(target.snapshot.title);
+    setBrowserLocalServiceContext(target.snapshot.localServiceContext);
+    setBrowserHtmlPreviewArtifactId(target.snapshot.htmlPreviewArtifactId);
   }, [sessionId]);
 
   const setSessionAgentBrowserPreviewTabOpen = useCallback((open: boolean) => {
@@ -2667,20 +2764,22 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
 
   const handleBrowserPreviewAddressChange = useCallback((value: string) => {
     setBrowserPreviewAddress(value);
+    patchActiveBrowserTabSnapshot({ address: value });
     if (sessionId) {
       browserPreviewAddressBySessionRef.current[sessionId] = value;
     }
-  }, [sessionId]);
+  }, [patchActiveBrowserTabSnapshot, sessionId]);
 
   const setSessionBrowserLocalServiceContext = useCallback((context: BrowserLocalServiceContext | null) => {
     setBrowserLocalServiceContext(context);
+    patchActiveBrowserTabSnapshot({ localServiceContext: context });
     if (!sessionId) return;
     if (context) {
       browserLocalServiceContextBySessionRef.current[sessionId] = context;
     } else {
       delete browserLocalServiceContextBySessionRef.current[sessionId];
     }
-  }, [sessionId]);
+  }, [patchActiveBrowserTabSnapshot, sessionId]);
 
   useEffect(() => {
     const artifactId = browserLocalServiceContext?.artifactId;
@@ -2707,27 +2806,34 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     setSessionBrowserLocalServiceContext,
   ]);
 
-  const clearBrowserHtmlPreviewState = useCallback((targetSessionId = sessionId) => {
-    if (!targetSessionId) return;
-    const previewSessionId = browserHtmlPreviewSessionIdBySessionRef.current[targetSessionId];
+  const clearBrowserHtmlPreviewState = useCallback((targetTabId = activeBrowserPreviewTabIdRef.current) => {
+    if (!targetTabId) return;
+    const previewSessionId = browserHtmlPreviewSessionIdByTabRef.current[targetTabId];
     if (previewSessionId) {
       void window.electron?.artifact?.destroyPreviewSession(previewSessionId);
     }
-    delete browserHtmlPreviewSessionIdBySessionRef.current[targetSessionId];
-    delete browserHtmlPreviewUrlBySessionRef.current[targetSessionId];
-    delete browserHtmlPreviewArtifactIdBySessionRef.current[targetSessionId];
-    if (targetSessionId === sessionId) {
+    delete browserHtmlPreviewSessionIdByTabRef.current[targetTabId];
+    delete browserHtmlPreviewUrlByTabRef.current[targetTabId];
+    delete browserHtmlPreviewArtifactIdByTabRef.current[targetTabId];
+    if (targetTabId === activeBrowserPreviewTabIdRef.current) {
+      patchActiveBrowserTabSnapshot({
+        htmlPreviewArtifactId: null,
+        htmlPreviewSessionId: null,
+        htmlPreviewUrl: null,
+      });
       setBrowserHtmlPreviewArtifactId(null);
     }
-  }, [sessionId]);
+  }, [patchActiveBrowserTabSnapshot]);
 
   const handleBrowserPreviewUrlChange = useCallback((value: string) => {
     setBrowserPreviewUrl(value);
+    patchActiveBrowserTabSnapshot({ url: value });
     if (sessionId) {
       browserPreviewUrlBySessionRef.current[sessionId] = value;
-      const htmlPreviewUrl = browserHtmlPreviewUrlBySessionRef.current[sessionId];
+      const tabId = activeBrowserPreviewTabIdRef.current;
+      const htmlPreviewUrl = tabId ? browserHtmlPreviewUrlByTabRef.current[tabId] : undefined;
       if (htmlPreviewUrl && !isSameBrowserPreviewUrl(value, htmlPreviewUrl)) {
-        clearBrowserHtmlPreviewState(sessionId);
+        clearBrowserHtmlPreviewState(tabId);
       }
     }
     setBrowserLocalServiceContext(current => {
@@ -2743,6 +2849,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const handleBrowserPreviewTitleChange = useCallback((value: string) => {
     const nextTitle = value.trim();
     setBrowserPreviewTitle(nextTitle);
+    patchActiveBrowserTabSnapshot({ title: nextTitle });
     if (sessionId) {
       if (nextTitle) {
         browserPreviewTitleBySessionRef.current[sessionId] = nextTitle;
@@ -2751,20 +2858,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       }
     }
   }, [sessionId]);
-
-  const clearBrowserPreviewState = useCallback(() => {
-    setBrowserPreviewAddress('');
-    setBrowserPreviewUrl('');
-    setBrowserPreviewTitle('');
-    setBrowserLocalServiceContext(null);
-    if (sessionId) {
-      delete browserPreviewAddressBySessionRef.current[sessionId];
-      delete browserPreviewUrlBySessionRef.current[sessionId];
-      delete browserPreviewTitleBySessionRef.current[sessionId];
-      delete browserLocalServiceContextBySessionRef.current[sessionId];
-      clearBrowserHtmlPreviewState(sessionId);
-    }
-  }, [clearBrowserHtmlPreviewState, sessionId]);
 
   const handleOpenArtifactFileListTab = useCallback(() => {
     reportArtifactPreviewAction({
@@ -2806,12 +2899,15 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
         tabCount: artifactTabsWithArtifacts.length,
       },
     });
+    // 「+」是新建标签页语义：在已有标签页之外新开一张空白标签页，绝不覆盖原来的。
+    createBrowserPreviewTab();
     setShowArtifactAddMenu(false);
-    setSessionBrowserPreviewTabOpen(true);
     setSessionActiveSpecialPreviewTab(ArtifactSpecialTab.Browser);
-    if (!sessionId) return;
+    if (!sessionId) {
+      return;
+    }
     dispatch(activateArtifactBrowserTab({ sessionId }));
-  }, [artifactTabsWithArtifacts.length, dispatch, sessionId, setSessionActiveSpecialPreviewTab, setSessionBrowserPreviewTabOpen]);
+  }, [artifactTabsWithArtifacts.length, createBrowserPreviewTab, dispatch, sessionId, setSessionActiveSpecialPreviewTab]);
 
   const handleOpenArtifactSubagentTab = useCallback(() => {
     reportArtifactPreviewAction({
@@ -2924,14 +3020,15 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     });
 
     setShowArtifactAddMenu(false);
-    setSessionBrowserPreviewTabOpen(true);
+    // 每个 HTML 产物单独开一个浏览器标签页：互不覆盖，也互不销毁对方的预览会话
+    const targetTabId = createBrowserPreviewTab();
     setSessionActiveSpecialPreviewTab(ArtifactSpecialTab.Browser);
     setSessionBrowserLocalServiceContext(null);
     dispatch(activateArtifactBrowserTab({ sessionId }));
 
     const requestId = browserHtmlPreviewRequestIdRef.current + 1;
     browserHtmlPreviewRequestIdRef.current = requestId;
-    const previousPreviewSessionId = browserHtmlPreviewSessionIdBySessionRef.current[sessionId];
+    const previousPreviewSessionId = browserHtmlPreviewSessionIdByTabRef.current[targetTabId];
     try {
       const result = await window.electron?.artifact?.createPreviewSession(artifact.filePath);
       if (
@@ -2954,7 +3051,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
           && currentSession?.id === sessionId
         ) {
           if (!previousPreviewSessionId) {
-            clearBrowserHtmlPreviewState(sessionId);
+            clearBrowserHtmlPreviewState();
           }
           void window.electron?.shell?.openHtmlInBrowser(artifact.content);
           reportArtifactPreviewAction({
@@ -2972,9 +3069,26 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       if (previousPreviewSessionId && previousPreviewSessionId !== result.sessionId) {
         void window.electron?.artifact?.destroyPreviewSession(previousPreviewSessionId);
       }
-      browserHtmlPreviewArtifactIdBySessionRef.current[sessionId] = artifact.id;
-      browserHtmlPreviewSessionIdBySessionRef.current[sessionId] = result.sessionId;
-      browserHtmlPreviewUrlBySessionRef.current[sessionId] = result.url;
+      const resolvedPreviewSessionId = result.sessionId;
+      const resolvedPreviewUrl = result.url;
+      if (targetTabId) {
+        browserHtmlPreviewArtifactIdByTabRef.current[targetTabId] = artifact.id;
+        browserHtmlPreviewSessionIdByTabRef.current[targetTabId] = resolvedPreviewSessionId;
+        browserHtmlPreviewUrlByTabRef.current[targetTabId] = resolvedPreviewUrl;
+        commitBrowserTabs(tabs => tabs.map(tab => (
+          tab.id === targetTabId
+            ? {
+                ...tab,
+                snapshot: {
+                  ...tab.snapshot,
+                  htmlPreviewArtifactId: artifact.id,
+                  htmlPreviewSessionId: resolvedPreviewSessionId,
+                  htmlPreviewUrl: resolvedPreviewUrl,
+                },
+              }
+            : tab
+        )));
+      }
       setBrowserHtmlPreviewArtifactId(artifact.id);
       handleBrowserPreviewAddressChange(artifact.filePath);
       handleBrowserPreviewUrlChange(result.url);
@@ -2989,7 +3103,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       });
     } catch (error) {
       if (!previousPreviewSessionId) {
-        clearBrowserHtmlPreviewState(sessionId);
+        clearBrowserHtmlPreviewState();
       }
       window.dispatchEvent(new CustomEvent('app:showToast', {
         detail: localizeArtifactErrorText(error instanceof Error ? error.message : null) || i18nService.t('artifactSourceLoadFailed'),
@@ -3005,6 +3119,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     }
   }, [
     clearBrowserHtmlPreviewState,
+    createBrowserPreviewTab,
     currentSession?.id,
     dispatch,
     handleBrowserPreviewAddressChange,
@@ -3012,7 +3127,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     handleBrowserPreviewUrlChange,
     sessionId,
     setSessionActiveSpecialPreviewTab,
-    setSessionBrowserPreviewTabOpen,
     setSessionBrowserLocalServiceContext,
   ]);
 
@@ -3139,7 +3253,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     setSessionFileListPreviewTabOpen,
   ]);
 
-  const handleActivateArtifactBrowserTab = useCallback(() => {
+  const handleActivateArtifactBrowserTab = useCallback((targetTabId: string) => {
     if (!sessionId) return;
     reportArtifactPreviewAction({
       actionType: 'panel_tab_switch',
@@ -3149,10 +3263,10 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
         tabCount: artifactTabsWithArtifacts.length,
       },
     });
-    setSessionBrowserPreviewTabOpen(true);
+    activateBrowserPreviewTabById(targetTabId);
     setSessionActiveSpecialPreviewTab(ArtifactSpecialTab.Browser);
     dispatch(activateArtifactBrowserTab({ sessionId }));
-  }, [artifactTabsWithArtifacts.length, dispatch, sessionId, setSessionActiveSpecialPreviewTab, setSessionBrowserPreviewTabOpen]);
+  }, [activateBrowserPreviewTabById, artifactTabsWithArtifacts.length, dispatch, sessionId, setSessionActiveSpecialPreviewTab]);
 
   const handleActivateArtifactAgentBrowserTab = useCallback(() => {
     if (!sessionId) return;
@@ -3201,8 +3315,10 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     subagents.length,
   ]);
 
-  const handleCloseArtifactBrowserTab = useCallback(() => {
-    const wasActive = !activeArtifactPreviewTab && activeSpecialPreviewTab === ArtifactSpecialTab.Browser;
+  const handleCloseArtifactBrowserTab = useCallback((targetTabId: string) => {
+    const wasActive = !activeArtifactPreviewTab
+      && activeSpecialPreviewTab === ArtifactSpecialTab.Browser
+      && targetTabId === activeBrowserPreviewTabIdRef.current;
     reportArtifactPreviewAction({
       actionType: 'panel_tab_close',
       source: 'artifact_panel',
@@ -3212,14 +3328,39 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
         tabCount: artifactTabsWithArtifacts.length,
       },
     });
-    setSessionBrowserPreviewTabOpen(false);
-    clearBrowserPreviewState();
+    // 只关掉这一个标签页，其余浏览器标签页原样保留。
+    const closingTab = (sessionId ? browserPreviewTabsBySessionRef.current[sessionId] ?? [] : [])
+      .find(tab => tab.id === targetTabId);
+    if (closingTab?.snapshot.htmlPreviewSessionId) {
+      void window.electron?.artifact?.destroyPreviewSession(closingTab.snapshot.htmlPreviewSessionId);
+    }
+    delete browserHtmlPreviewSessionIdByTabRef.current[targetTabId];
+    delete browserHtmlPreviewUrlByTabRef.current[targetTabId];
+    delete browserHtmlPreviewArtifactIdByTabRef.current[targetTabId];
+    const remainingBrowserTabs = commitBrowserTabs(tabs => tabs.filter(tab => tab.id !== targetTabId));
+
     if (!sessionId) {
       dispatch(closePanel(undefined));
       return;
     }
 
     if (!wasActive) return;
+
+    // 关掉的是当前标签页：优先落到相邻的浏览器标签页
+    const nextBrowserTab = remainingBrowserTabs[remainingBrowserTabs.length - 1];
+    if (nextBrowserTab) {
+      activeBrowserPreviewTabIdRef.current = nextBrowserTab.id;
+      setActiveBrowserPreviewTabId(nextBrowserTab.id);
+      activeBrowserPreviewTabIdBySessionRef.current[sessionId] = nextBrowserTab.id;
+      setBrowserPreviewAddress(nextBrowserTab.snapshot.address);
+      setBrowserPreviewUrl(nextBrowserTab.snapshot.url);
+      setBrowserPreviewTitle(nextBrowserTab.snapshot.title);
+      setBrowserLocalServiceContext(nextBrowserTab.snapshot.localServiceContext);
+      setBrowserHtmlPreviewArtifactId(nextBrowserTab.snapshot.htmlPreviewArtifactId);
+      setSessionActiveSpecialPreviewTab(ArtifactSpecialTab.Browser);
+      dispatch(activateArtifactBrowserTab({ sessionId }));
+      return;
+    }
 
     const nextTabId = artifactTabsWithArtifacts[0]?.tab.id;
     if (nextTabId) {
@@ -3250,14 +3391,13 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     activeArtifactPreviewTab,
     activeSpecialPreviewTab,
     artifactTabsWithArtifacts,
+    commitBrowserTabs,
     dispatch,
-    clearBrowserPreviewState,
     isAgentBrowserPreviewTabOpen,
     isFileListPreviewTabOpen,
     isSubagentPreviewTabOpen,
     sessionId,
     setSessionActiveSpecialPreviewTab,
-    setSessionBrowserPreviewTabOpen,
   ]);
 
   const handleCloseArtifactAgentBrowserTab = useCallback(() => {
@@ -4799,25 +4939,88 @@ if (isAgentBrowserPreviewTabOpen) {
   const displayItems = useMemo(() => messages ? buildDisplayItems(messages) : [], [messages]);
   const turns = useMemo(() => buildConversationTurns(displayItems), [displayItems]);
   // 输入框上方错误条的当前状态：会话尾部最新一条有内容的对话消息是错误时才非空。
-  const activeError = useMemo(
-    () => resolveActiveCoworkError(messages, currentSession?.status),
-    [currentSession?.status, messages],
-  );
+  // 「重试」点下去要先把当前这条收起来：重试是乐观的，新一轮跑起来之前会话尾部
+  // 还挂着那条旧错误，不排除掉的话错误条会一直杵在那儿（2026-09-22 用户反馈：
+  // 点重试半天不关闭）。重试若再失败会落一条**新**的错误消息（新的 messageId），
+  // 错误条照常弹出来；换会话时这条排除记录作废。
+  const [dismissedErrorMessageId, setDismissedErrorMessageId] = useState<string | null>(null);
+  useEffect(() => {
+    setDismissedErrorMessageId(null);
+  }, [currentSession?.id]);
+  // 模型选择器下面那行红字的判据（与 CoworkPromptInput 的 hasInvalidExplicitModel
+  // 同规则）：会话显式选的模型在可用模型列表里解析不出来。这里独立算一次，好让
+  // 输入框上面的 warning 能在「还没等到对话报错」的时候先弹出来。
+  const availableModels = useSelector((state: RootState) => state.model.availableModels);
+  const modelUnavailableError = useMemo<ActiveCoworkError | null>(() => {
+    const override = currentSession?.modelOverride?.trim() ?? '';
+    if (!override || resolveOpenClawModelRef(override, availableModels)) return null;
+    // 重试要发的内容：优先用输入框里的草稿（handleRetryActiveError 负责），
+    // 草稿为空时回落到这里——出错前最近一条有内容的用户消息。
+    const lastUserMessage = [...(messages ?? [])].reverse().find(
+      message => message.type === 'user' && Boolean(message.content?.trim()),
+    );
+    return {
+      messageId: 'model-unavailable',
+      title: i18nService.t('agentModelInvalidHint'),
+      detailLine: null,
+      detailText: null,
+      retryPrompt: lastUserMessage?.content?.trim() || null,
+      retryPayload: {
+        imageAttachments: lastUserMessage?.metadata?.imageAttachments,
+        selectedTextSnippets: lastUserMessage?.metadata?.selectedTextSnippets,
+        browserAnnotations: lastUserMessage?.metadata?.browserAnnotations,
+      },
+    };
+  }, [availableModels, currentSession?.modelOverride, messages]);
+  const activeError = useMemo(() => {
+    // 模型选择器下面那行红字（当前模型已不可用）一出现，输入框上面的 warning 就
+    // 要跟着展示 —— 不等对话里先落一条错误消息（2026-09-22 用户要求：模型列表
+    // 这块报错，warning 就得弹，而不是等对话报错）。这条是常驻的：模型不可用期间
+    // 一直在，重试也收不掉，因为问题还没解决。
+    if (modelUnavailableError) return modelUnavailableError;
+    const resolved = resolveActiveCoworkError(messages, currentSession?.status);
+    if (resolved && resolved.messageId === dismissedErrorMessageId) return null;
+    return resolved;
+  }, [currentSession?.status, dismissedErrorMessageId, messages, modelUnavailableError]);
 
-  // 错误条的「重试」：把该错误之前最近一条用户消息原样再发一次（含当时带的图片/选文）。
+  // 错误条的「重试」：把出错之前最近一条用户消息原样再发一次（含当时带的图片/
+  // 选文）。**不看输入框里的草稿** —— 2026-09-22 用户明确改回这条规则：模型不可用
+  // 时的重试就是重试之前那一轮对话。
   const handleRetryActiveError = useCallback(() => {
     const pendingError = activeError;
     if (!pendingError?.retryPrompt || isSessionBusy || debugActive) return;
-    void onContinue(
-      pendingError.retryPrompt,
-      undefined,
-      pendingError.retryPayload.imageAttachments,
-      // mediaReferences 不在消息 metadata 里，无法还原
-      undefined,
-      pendingError.retryPayload.selectedTextSnippets,
-      pendingError.retryPayload.browserAnnotations,
-    );
-  }, [activeError, debugActive, isSessionBusy, onContinue]);
+    setDismissedErrorMessageId(pendingError.messageId);
+    // 点下去立刻点亮「正在准备请求…」。重试要走过一段异步链路（技能/kit 解析、
+    // 引擎就绪检查、IPC）才轮到 coworkService 去设状态，中间几秒对话下面是空的：
+    // warning 收了、loading 还没来，用户不知道点上没点上（2026-09-22 用户反馈：
+    // 三秒真空期）。这里就地先设成准备中，发送没成功再撤回来。
+    const retrySessionId = currentSession?.id;
+    if (retrySessionId) {
+      dispatch(setActivity({
+        sessionId: retrySessionId,
+        stage: CoworkActivityStage.PreparingRequest,
+        timestamp: Date.now(),
+      }));
+      dispatch(setStreaming(true));
+    }
+    void (async () => {
+      try {
+        const started = await onContinue(
+          pendingError.retryPrompt as string,
+          undefined,
+          pendingError.retryPayload.imageAttachments,
+          // mediaReferences 不在消息 metadata 里，无法还原
+          undefined,
+          pendingError.retryPayload.selectedTextSnippets,
+          pendingError.retryPayload.browserAnnotations,
+        );
+        // 没发出去就把 loading 撤回来，别让它一直转。
+        if (started === false) dispatch(setStreaming(false));
+      } catch {
+        dispatch(setStreaming(false));
+      }
+    })();
+  }, [activeError, currentSession?.id, debugActive, dispatch, isSessionBusy, onContinue]);
   const latestAssistantTurn = useMemo(() => findLatestAssistantTurn(turns), [turns]);
   const loadedRailTurnMap = useMemo(() => buildLoadedRailTurnMap(turns), [turns]);
   const messageOffsetById = useMemo(() => {
@@ -5382,33 +5585,38 @@ if (isAgentBrowserPreviewTabOpen) {
                       </button>
                     </div>
                   )}
-                  {isBrowserPreviewTabOpen && (
+                  {browserPreviewTabs.map(tab => (
                     <div
+                      key={tab.id}
                       data-artifact-preview-active={
-                        !activeArtifactPreviewTab && activeSpecialPreviewTab === ArtifactSpecialTab.Browser
+                        !activeArtifactPreviewTab
+                          && activeSpecialPreviewTab === ArtifactSpecialTab.Browser
+                          && tab.id === activeBrowserPreviewTabId
                           ? 'true'
                           : undefined
                       }
                       className={`non-draggable group flex h-7 max-w-[190px] items-center rounded-lg text-xs transition-colors ${
-                        activeArtifactPreviewTab || activeSpecialPreviewTab !== ArtifactSpecialTab.Browser
+                        activeArtifactPreviewTab
+                          || activeSpecialPreviewTab !== ArtifactSpecialTab.Browser
+                          || tab.id !== activeBrowserPreviewTabId
                           ? 'text-secondary hover:bg-surface hover:text-foreground'
                           : 'bg-surface-raised text-foreground shadow-sm'
                       }`}
                     >
                       <button
                         type="button"
-                        onClick={handleActivateArtifactBrowserTab}
+                        onClick={() => handleActivateArtifactBrowserTab(tab.id)}
                         className="flex min-w-0 items-center gap-1.5 px-2 text-left"
-                        title={browserPreviewTabTitle}
+                        title={tab.snapshot.title.trim() || i18nService.t('artifactBrowserTab')}
                       >
                         <ArtifactBrowserTabIcon className="h-3.5 w-3.5 shrink-0" />
-                        <span className="truncate">{browserPreviewTabTitle}</span>
+                        <span className="truncate">{tab.snapshot.title.trim() || i18nService.t('artifactBrowserTab')}</span>
                       </button>
                       <button
                         type="button"
                         onClick={(event) => {
                           event.stopPropagation();
-                          handleCloseArtifactBrowserTab();
+                          handleCloseArtifactBrowserTab(tab.id);
                         }}
                         className={artifactTabCloseButtonClassName}
                         title={i18nService.t('artifactCloseTab')}
@@ -5416,7 +5624,7 @@ if (isAgentBrowserPreviewTabOpen) {
                         <ArtifactTabCloseIcon className="h-2.5 w-2.5" />
                       </button>
                     </div>
-                  )}
+                  ))}
                   {isAgentBrowserPreviewTabOpen && (
                     <div
                       data-artifact-preview-active={
@@ -5637,7 +5845,9 @@ if (isAgentBrowserPreviewTabOpen) {
         >
           <button
             type="button"
-            onClick={handleOpenArtifactFileListFromMenu}
+            onClick={() => {
+              handleOpenArtifactFileListFromMenu();
+            }}
             className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm text-foreground transition-colors hover:bg-surface"
           >
             <DocumentArrowUpIcon className="h-4 w-4 shrink-0" />
@@ -5645,7 +5855,9 @@ if (isAgentBrowserPreviewTabOpen) {
           </button>
           <button
             type="button"
-            onClick={handleOpenArtifactBrowserTab}
+            onClick={() => {
+              handleOpenArtifactBrowserTab();
+            }}
             className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm text-foreground transition-colors hover:bg-surface"
           >
             <ArtifactBrowserTabIcon className="h-4 w-4 shrink-0" />
@@ -5653,7 +5865,9 @@ if (isAgentBrowserPreviewTabOpen) {
           </button>
           <button
             type="button"
-            onClick={handleOpenArtifactSubagentTab}
+            onClick={() => {
+              handleOpenArtifactSubagentTab();
+            }}
             className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm text-foreground transition-colors hover:bg-surface"
           >
             <SubagentIcon className="h-4 w-4 shrink-0" />
