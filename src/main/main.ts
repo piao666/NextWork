@@ -9074,6 +9074,15 @@ const serverBaseUrl = getAppBackendBaseUrl();
           );
           // 抄网易：模型同步 fire-and-forget，不 await 网关重启，getModels IPC 立即返回，
           // 登录/UI 不再被引擎重启阻塞。F2-F6 闸门保留（只在真变更时重启，杜绝冷启动死循环）。
+          // 注意这里**不再**传 restartGatewayIfRunning/expectedImpact: Restart：模型清单
+          // 变更本来就不要求整进程重启（restartImpact 只对 mcp 键升级为 Restart，
+          // models/agents 走热载 —— 见 openclawConfigImpact 与
+          // specs/bugfixes/openclaw-config-hot-reload-delivery/）。显式要求 Restart 会把
+          // 本该热载的清单变更升级成 kill+respawn：2026-09-22 实测 latch 13:45:01.120
+          // → 新进程 spawn 13:45:01.29，这期间用户在对话里"能打字、发不出去"（5~20s）。
+          // 现在交给热投递：写文件 + config.set RPC 正向 ack（秒级生效）；RPC 不可用时
+          // deliverOpenClawConfigToGateway 会自行降级到 workload 感知的延迟重启（等空闲），
+          // 不打断正在跑的轮次。expectedServerModelIds 照旧传，用于快照重锚。
           void syncOpenClawConfig({
             reason: serverModelsChanged
               ? 'server-models-updated'
@@ -9082,8 +9091,6 @@ const serverBaseUrl = getAppBackendBaseUrl();
               : gatewayConfigIsStale
                 ? 'server-models-config-newer-than-gateway'
                 : 'server-models-restored',
-            restartGatewayIfRunning: true,
-            expectedImpact: OpenClawConfigImpact.Restart,
             expectedServerModelIds: serverModelIds,
           }).then((syncResult) => {
             if (!syncResult.success) {
