@@ -2238,6 +2238,7 @@ interface IElectronAPI {
         modelType?: number;
         hideInUI?: boolean;
         iconUrl?: string;
+        iconUrlDark?: string;
         group?: string;
         priceIndex?: number;
         sortOrder?: number;
@@ -2257,6 +2258,8 @@ interface IElectronAPI {
         contextWindow?: number | null;
         costMultiplier?: number;
         moreModel?: boolean;
+        iconUrl?: string;
+        iconUrlDark?: string;
       }>;
       imageModels?: Array<{
         modelId: string;

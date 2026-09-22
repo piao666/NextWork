@@ -30,6 +30,7 @@ import CoworkSearchModal from './cowork/CoworkSearchModal';
 import { WebpLogo } from './EnterpriseLogo';
 import SidebarMenuIcon, { SidebarMenuIconName } from './icons/SidebarMenuIcon';
 import SidebarToggleIcon from './icons/SidebarToggleIcon';
+import SkillSelectionIcon from './icons/SkillSelectionIcon';
 // [网站功能已注释] 联系人侧边栏入口隐藏站点管理
 // import SidebarSitesIcon from './icons/SidebarSitesIcon';
 import TrashIcon from './icons/TrashIcon';
@@ -144,7 +145,7 @@ const sidebarNavItemClassName =
   'w-[calc(100%-12px)] ml-[6px] mr-[6px] inline-flex h-7 items-center gap-2 rounded-md px-1.5 text-left text-[14px] font-normal text-foreground transition-colors hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-[rgba(255,255,255,0.08)]';
 const activeSidebarNavItemClassName =
   `${sidebarNavItemClassName} bg-[#E1E3E8] font-medium hover:bg-[#E1E3E8] dark:bg-[rgba(255,255,255,0.08)] dark:hover:bg-[rgba(255,255,255,0.08)]`;
-const sidebarMenuIconClassName = 'h-3.5 w-3.5 shrink-0 text-[#3A3A3A]';
+const sidebarMenuIconClassName = 'h-3.5 w-3.5 shrink-0 text-[#3A3A3A] dark:text-foreground';
 const sidebarBottomIconButtonClassName =
   'inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-foreground/80 transition-colors hover:bg-black/[0.03] dark:hover:bg-white/[0.04]';
 
@@ -857,7 +858,7 @@ const Sidebar: React.FC<SidebarProps> = ({
               aria-haspopup="menu"
               aria-expanded={skillsMenuPosition !== null}
             >
-              <SidebarMenuIcon name={SidebarMenuIconName.Skills} className={sidebarMenuIconClassName} />
+              <SkillSelectionIcon className={sidebarMenuIconClassName} />
               <span className="min-w-0 truncate">{i18nService.t('skillsAndConnectors')}</span>
             </button>
             {skillsMenuPosition && (

@@ -65,7 +65,6 @@ import {
   isModelRefResolvable,
   useAgentSelectedModel,
 } from './agentModelSelection';
-
 import { CoworkUiEvent } from './constants';
 import CoworkPromptInput, { type CoworkPromptInputRef } from './CoworkPromptInput';
 import CoworkSessionDetail from './CoworkSessionDetail';
@@ -1321,7 +1320,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       if (isAgentImageAvatar(icon)) {
         return (
           <div
-            className="cowork-home-avatar mx-auto rounded-full relative overflow-hidden bg-white border-2 border-white dark:border-white flex-shrink-0"
+            className="cowork-home-avatar cowork-home-avatar-custom relative mx-auto flex-shrink-0 overflow-hidden rounded-full border-2 border-white bg-white dark:border-white"
             style={{ boxShadow: '0px 4px 10px 0px rgba(0, 0, 0, 0.1)' }}
           >
             <RecoverableAgentImageAvatar
@@ -1337,7 +1336,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       return (
         <AgentAvatarIcon
           value={icon}
-          className="cowork-home-avatar mx-auto rounded-full"
+          className="cowork-home-avatar cowork-home-avatar-custom mx-auto rounded-full"
           iconClassName="h-12 w-12"
           legacyClassName="cowork-home-emoji-avatar"
           fallbackText={currentAgent ? (getAgentDisplayName(currentAgent).trim().slice(0, 1).toUpperCase() || 'A') : 'A'}
@@ -1741,62 +1740,35 @@ const CoworkView: React.FC<CoworkViewProps> = ({
 
           {/* Main content */}
           <div className="relative z-10 flex-1 overflow-y-auto min-h-0">
-            <div className={`cowork-home-content relative flex min-h-full w-full min-w-[320px] flex-col items-center justify-center px-4 ${
-              currentAgentId === 'main' ? 'cowork-home-main-layout' : ''
-            }`}>
+            <div className="cowork-home-content cowork-home-main-layout relative flex min-h-full w-full min-w-[320px] flex-col items-center justify-center px-4">
               {/* Welcome Section - staggered entrance animation */}
-              <div data-skin-home-copy="true" className={`w-full max-w-3xl ${currentAgentId === 'main' ? 'text-left' : 'text-center'}`}>
-                {currentAgentId === 'main' ? (
-                  <div className="cowork-home-heading flex min-h-[60px] items-center gap-[18px] animate-fade-in-up">
-                    {shouldUseHomeEmblem ? (
-                      <img
-                        src={homeEmblemUrl ?? ''}
-                        alt="NextWork"
-                        draggable={false}
-                        onError={() => {
-                          if (homeEmblemUrl) setFailedHomeEmblemUrl(homeEmblemUrl);
-                        }}
-                        className="h-12 w-[60.54px] shrink-0 rounded-xl object-contain"
-                      />
-                    ) : renderHomeAgentAvatar()}
+              <div data-skin-home-copy="true" className="w-full max-w-3xl text-left">
+                <div className="cowork-home-heading flex min-h-[60px] items-center gap-[18px] animate-fade-in-up">
+                  {shouldUseHomeEmblem ? (
+                    <img
+                      src={homeEmblemUrl ?? ''}
+                      alt="NextWork"
+                      draggable={false}
+                      onError={() => {
+                        if (homeEmblemUrl) setFailedHomeEmblemUrl(homeEmblemUrl);
+                      }}
+                      className="h-12 w-[60.54px] shrink-0 rounded-xl object-contain"
+                    />
+                  ) : renderHomeAgentAvatar()}
+                  <div className="min-w-0">
                     <h2
                       className="cowork-home-title min-w-0 text-[32px] leading-[48px] text-[#181818] dark:text-foreground"
                       style={{ fontWeight: 650 }}
                     >
-                      {i18nService.t('coworkHomeQuestion')}
+                      {currentAgentId === 'main' ? i18nService.t('coworkHomeQuestion') : homeDialogMainTitle}
                     </h2>
-                  </div>
-                ) : (
-                  <>
-                    {shouldUseHomeEmblem ? (
-                      <img
-                        src={homeEmblemUrl ?? ''}
-                        alt="NextWork"
-                        draggable={false}
-                        onError={() => {
-                          if (homeEmblemUrl) setFailedHomeEmblemUrl(homeEmblemUrl);
-                        }}
-                        className="mx-auto h-12 w-12 rounded-xl object-cover animate-fade-in-up"
-                      />
-                    ) : (
-                      <div className="animate-fade-in-up">
-                        {renderHomeAgentAvatar()}
-                      </div>
+                    {currentAgentId !== 'main' && homeDialogSubTitle && (
+                      <p className="truncate text-sm font-normal leading-5 text-secondary">
+                        {homeDialogSubTitle}
+                      </p>
                     )}
-                    <h2
-                      className="cowork-home-title text-[32px] leading-[48px] text-[#181818] dark:text-foreground animate-fade-in-up"
-                      style={{ animationDelay: '70ms', animationFillMode: 'both', fontWeight: 650 }}
-                    >
-                      {homeDialogMainTitle}
-                    </h2>
-                    <p
-                      className="cowork-home-subtitle mx-auto max-w-2xl text-base font-normal leading-7 text-secondary animate-fade-in-up"
-                      style={{ animationDelay: '120ms', animationFillMode: 'both' }}
-                    >
-                      {homeDialogSubTitle}
-                    </p>
-                  </>
-                )}
+                  </div>
+                </div>
               </div>
 
               {/* Prompt Input Area - Large version with folder selector */}
@@ -1837,25 +1809,25 @@ const CoworkView: React.FC<CoworkViewProps> = ({
                   className="cowork-home-actions relative z-0 flex w-full max-w-3xl flex-col items-start animate-fade-in-up"
                   style={{ animationDelay: '260ms', animationFillMode: 'both' }}
                 >
-                  {selectedAction ? (
-                    <PromptPanel
-                      action={selectedAction}
-                      onPromptSelect={handleQuickActionPromptSelect}
-                      onClose={handleQuickActionDeselect}
-                    />
-                  ) : (
-                    <QuickActionBar
-                      actions={quickActions}
-                      selectedActionId={selectedActionId}
-                      onActionSelect={handleActionSelect}
-                      onTopButtonClick={handleTopButtonClick}
-                    />
+                  <QuickActionBar
+                    actions={quickActions}
+                    selectedActionId={selectedActionId}
+                    onActionSelect={handleActionSelect}
+                    onTopButtonClick={handleTopButtonClick}
+                  />
+                  {selectedAction && (
+                    <div className="mt-3 w-full">
+                      <PromptPanel
+                        action={selectedAction}
+                        onPromptSelect={handleQuickActionPromptSelect}
+                      />
+                    </div>
                   )}
                   <CreditsResetCampaignFloat />
                 </div>
               ) : currentAgent?.quickCommands && currentAgent.quickCommands.length > 0 ? (
                 <div
-                  className="cowork-home-actions relative z-0 flex w-full max-w-3xl flex-wrap items-center justify-center gap-2.5 animate-fade-in-up"
+                  className="cowork-home-actions relative z-0 flex w-full max-w-3xl flex-wrap items-center justify-start gap-1.5 animate-fade-in-up"
                   style={{ animationDelay: '260ms', animationFillMode: 'both' }}
                 >
                   {currentAgent.quickCommands.map((command, index) => (
@@ -1866,9 +1838,14 @@ const CoworkView: React.FC<CoworkViewProps> = ({
                         promptInputRef.current?.setValue(command.prompt, 'template');
                         promptInputRef.current?.focus();
                       }}
-                      className="rounded-[20px] border border-[#E0E2E7] bg-white px-[22px] py-2 text-sm font-medium leading-4 text-[#6C7280] transition-all duration-200 ease-out hover:-translate-y-px hover:border-primary/30 hover:bg-surface-raised hover:text-foreground hover:shadow-subtle active:translate-y-0 active:scale-[0.97] dark:border-border dark:bg-surface"
+                      className="group flex h-9 w-auto max-w-full items-center gap-1.5 rounded-[10px] border border-[#EBEBEB] bg-white px-3.5 py-2 text-[13px] font-normal leading-[18px] text-black transition-colors duration-150 hover:bg-[#F3F4F6] active:scale-[0.98] dark:border-white/15 dark:bg-transparent dark:text-white dark:hover:bg-white/10"
                     >
-                      {command.title}
+                      <i
+                        aria-hidden="true"
+                        className="iconfont icon-Nw_icon_wenzi inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center"
+                        style={{ fontSize: 14, lineHeight: 1 }}
+                      />
+                      <span className="min-w-0 truncate whitespace-nowrap">{command.title}</span>
                     </button>
                   ))}
                 </div>

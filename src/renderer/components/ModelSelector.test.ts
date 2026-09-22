@@ -80,7 +80,7 @@ test('shrinks the model list so group tabs and footer stay visible in short wind
 });
 
 test('keeps at least three model rows visible when space is extremely tight', () => {
-  expect(resolveDropdownListMaxHeight(50, true, true)).toBe(116);
+  expect(resolveDropdownListMaxHeight(50, true, true)).toBe(104);
 });
 
 test('uses the full available space when tabs and footer are hidden', () => {

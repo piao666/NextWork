@@ -73,14 +73,12 @@ const AGENT_TASKS_TRANSITION_MS = 200;
 const AgentAvatar: React.FC<{ agent: AgentSidebarAgentNode }> = ({ agent }) => {
   if (isDefaultAgentId(agent.id)) {
     return (
-      <div className="relative h-4 w-4 flex-shrink-0 overflow-hidden rounded-full border border-black bg-black dark:border-black">
-        <img
-          src={`${import.meta.env.BASE_URL}new/main-Logo.png`}
-          alt={i18nService.t('defaultAgentDisplayName')}
-          className="h-full w-full block object-cover rounded-full"
-          draggable={false}
-        />
-      </div>
+      <img
+        src={`${import.meta.env.BASE_URL}new/left-zhuoxiaoxing.png`}
+        alt={i18nService.t('defaultAgentDisplayName')}
+        className="block h-4 w-4 shrink-0 object-contain"
+        draggable={false}
+      />
     );
   }
 
@@ -363,7 +361,7 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
           className={`relative flex h-full w-full cursor-pointer items-center gap-2 rounded-lg py-0 pl-3 pr-3 text-left text-sm text-secondary transition-colors hover:text-foreground dark:hover:bg-[rgba(255,255,255,0.08)] ${
             isSelected
               ? 'bg-[#E1E3E8] hover:bg-[#E1E3E8] dark:bg-[rgba(255,255,255,0.08)]'
-              : 'hover:bg-[rgba(225,227,232,0.5)]'
+              : 'hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-[rgba(255,255,255,0.08)]'
           }`}
         >
           <span className="flex h-4 w-4 shrink-0 items-center justify-center leading-none text-foreground">

@@ -3,10 +3,10 @@
  * 负责从后端获取可用模型列表并转换为应用所需格式
  */
 
-import { getModelChannelsUrl } from './endpoints';
-import { authService } from './auth';
-import { apiGet } from './apiClient';
 import { resolveServerModelSupportsImage } from '../../shared/providers';
+import { apiGet } from './apiClient';
+import { authService } from './auth';
+import { getModelChannelsUrl } from './endpoints';
 
 // Channel 类型到 API 格式的映射
 // 参考：https://github.com/songquanpeng/one-api/blob/main/common/constants.go
@@ -84,6 +84,7 @@ export interface ModelItem {
   isDefaultImage?: number; // 是否为默认生图模型 (1=是, 0=否)
   description?: string; // 模型描述
   iconUrl?: string; // 模型图标URL
+  iconUrlDark?: string; // 深色模式模型图标URL
   group?: string; // 模型分组 (1=极速, 2=主力, 3=顶级)
   priceIndex?: number; // 价格倍率
   sortOrder?: number; // 排序顺序
@@ -106,6 +107,7 @@ export interface ModelInfo {
   hideInUI?: boolean; // 是否在 UI 中隐藏（图像生成模型不显示在模型选择器中）
   description?: string; // 模型描述
   iconUrl?: string; // 模型图标URL
+  iconUrlDark?: string; // 深色模式模型图标URL
   group?: string; // 模型分组 (1=极速, 2=主力, 3=顶级)
   priceIndex?: number; // 价格倍率
   sortOrder?: number; // 排序顺序
@@ -187,6 +189,7 @@ export async function fetchModelChannels(accessToken?: string): Promise<ModelInf
       hideInUI: false,
       description: model.description,
       iconUrl: model.iconUrl,
+      iconUrlDark: model.iconUrlDark,
       group: model.group,
       priceIndex: model.priceIndex,
       sortOrder: model.sortOrder,
@@ -211,6 +214,7 @@ export async function fetchModelChannels(accessToken?: string): Promise<ModelInf
           hideInUI: false,
           description: model.description,
           iconUrl: model.iconUrl,
+          iconUrlDark: model.iconUrlDark,
           group: model.group,
           priceIndex: model.priceIndex,
           sortOrder: model.sortOrder,
