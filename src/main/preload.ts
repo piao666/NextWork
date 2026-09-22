@@ -556,6 +556,8 @@ contextBridge.exposeInMainWorld('electron', {
       thinkingLevel?: string;
       imageAttachments?: Array<{ name: string; mimeType: string; base64Data: string; sizeBytes?: number; localPath?: string; previewMimeType?: string; previewBase64Data?: string }>;
       mediaSelection?: { mode: string; modelId?: string; modelName?: string; imageModelId?: string; videoModelId?: string }; mediaReferences?: Array<{ token: string; mediaType: string; index: number; fileId: string; fileName: string; mimeType: string; localPath?: string; remoteUrl?: string; dataUrl?: string; role?: string }>;
+      /** 手选模型模式：主进程据此禁掉档位路由与 auto failover。 */
+      manualModelSelection?: boolean;
     }) => ipcRenderer.invoke('cowork:session:start', options),
     continueSession: (options: {
       sessionId: string;
@@ -582,6 +584,8 @@ contextBridge.exposeInMainWorld('electron', {
         remoteUrl?: string;
         dataUrl?: string; role?: string;
       }>;
+      /** 见 cowork.startSession 的 manualModelSelection。 */
+      manualModelSelection?: boolean;
     }) => ipcRenderer.invoke('cowork:session:continue', options),
     submitBtw: (options: CoworkBtwSubmitRequest): Promise<CoworkBtwSubmitResponse> =>
       ipcRenderer.invoke(CoworkIpcChannel.SubmitBtw, options),
@@ -870,6 +874,8 @@ contextBridge.exposeInMainWorld('electron', {
         agentId?: string;
         historyUserMessages?: string[];
         conversationHistory?: Array<{ role: 'user' | 'assistant'; content: string }>;
+        /** 手选模型模式：直连侧跳过档位分类，不许偷偷升档。 */
+        manualModelSelection?: boolean;
       }) => ipcRenderer.invoke(CoworkIpcChannel.DirectStart, options) as Promise<{
         ok: boolean;
         error?: string;

@@ -611,13 +611,18 @@ const AssistantTurnBlock: React.FC<{
       <div className="rounded-lg border border-border bg-background px-3 py-2">
         <div className="flex items-center gap-2">
           {isError
-            ? <ExclamationTriangleIcon className="h-4 w-4 text-secondary flex-shrink-0" />
+            ? <ExclamationTriangleIcon className="h-4 w-4 text-red-500 flex-shrink-0" />
             : <InformationCircleIcon className="h-4 w-4 text-secondary flex-shrink-0" />
           }
-          <div className="min-w-0 text-xs text-secondary">
+          {/* 报错文案走红字，与模型选择器下面的 agentModelInvalidHint 一致
+              （2026-09-22 用户要求两处错误提示表现统一）。非错误的 system 消息
+              保持原来的次要文字色。 */}
+          <div className={`min-w-0 text-xs ${isError ? 'text-red-500' : 'text-secondary'}`}>
             <MarkdownContent
               content={content}
-              className="!text-xs !leading-5 [&_a]:!text-primary [&_p]:!my-0 [&_p]:!text-secondary [&_p]:!leading-5"
+              className={`!text-xs !leading-5 [&_a]:!text-primary [&_p]:!my-0 [&_p]:!leading-5 ${
+                isError ? '[&_p]:!text-red-500' : '[&_p]:!text-secondary'
+              }`}
               resolveLocalFilePath={resolveLocalFilePath}
               showRevealInFolderAction
             />

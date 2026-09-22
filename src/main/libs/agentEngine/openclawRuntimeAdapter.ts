@@ -832,6 +832,18 @@ type RunTurnOptions = {
    * only — startSession/continueSession never set it). The effective
    * model resolution replaces a tried baseline with the next candidate. */
   autoFailoverTriedModels?: string[];
+  /**
+   * True when the renderer is in manual model mode (localStorage
+   * `cowork.manualModelMode`): the user picked this model on purpose.
+   *
+   * Needed because the UI writes the picked model into the agent default too,
+   * so `session.modelOverride !== agentDefault` — the only signal
+   * isSessionModelUserPicked has — is false for a real pick and the session
+   * looks auto-routed. Without this flag a disabled user-picked model gets
+   * silently switched by auto failover / tier routing instead of stopping and
+   * showing the error (2026-09-22 user report).
+   */
+  manualModelSelection?: boolean;
 };
 
 type ActiveTurn = {
@@ -848,6 +860,14 @@ type ActiveTurn = {
    * session.id and killed the user's in-flight weather run.
    */
   isPrewarmTurn?: boolean;
+  /**
+   * 渲染层处于手选模型模式（localStorage `cowork.manualModelMode`）。UI 手选会
+   * 把选中的模型同时写进 agent 默认模型，于是 isSessionModelUserPicked 那套
+   * 「override ≠ agent 默认」的判据对手选失效（两者相等），会话看起来像 auto
+   * 路由。没有这个标志，手选的模型一旦被上游下架就会被 auto failover / 档位
+   * 路由悄悄换掉，而不是停下来报错（2026-09-22 用户反馈）。
+   */
+  manualModelSelection?: boolean;
   /**
    * Auto-mode failover re-send payload (2026-09-17 leader decision ①: a
    * disabled/overloaded model must switch candidates and retry, not surface
@@ -4959,6 +4979,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       mediaReferences: options.mediaReferences,
       selectedTextSnippets: options.selectedTextSnippets,
       browserAnnotations: options.browserAnnotations,
+      manualModelSelection: options.manualModelSelection === true,
     });
   }
 
@@ -4980,6 +5001,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       mediaReferences: options.mediaReferences,
       selectedTextSnippets: options.selectedTextSnippets,
       browserAnnotations: options.browserAnnotations,
+      manualModelSelection: options.manualModelSelection === true,
     });
   }
 
@@ -5984,7 +6006,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     let tierClassifyTimeoutMs = DEFAULT_CLASSIFY_TIMEOUT_MS;
     let tierClassifyHistoryUserMessages: string[] = [];
     let tierClassifyRuleHit: ClassificationRuleHit | null = null;
-    if (isEngineRouteTierEnabled() && !this.isSessionModelUserPicked(session)) {
+    if (isEngineRouteTierEnabled() && !this.isSessionModelUserPicked(session) && !options.manualModelSelection) {
       // 2026-09-17 leader decision: skill / digital-employee involvement is
       // no longer hard-forced to the strong tier (0916's skill-forced rule
       // fabricated a complex verdict and skipped the classifier — a
@@ -6448,6 +6470,10 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       turnToken,
       planMode,
       isPrewarmTurn: options.isPrewarmTurn === true,
+      // Carried on the turn (not just read from options at call sites) because
+      // the failover decision runs in the chat.final handler, which only has
+      // the ActiveTurn. See RunTurnOptions.manualModelSelection.
+      manualModelSelection: options.manualModelSelection === true,
       // Re-send payload for the auto failover path (2026-09-17): real turns
       // only — the prewarm ping never fails a user turn over. The options
       // object is reused verbatim on re-send; skipInitialUserMessage is
@@ -11175,6 +11201,10 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         && isEngineRouteTierEnabled()
         && failoverSession
         && !this.isSessionModelUserPicked(failoverSession)
+        // 手选模型绝不被 failover 换掉：停下来让用户看到错误、自己决定换哪个
+        // （2026-09-22 用户要求）。isSessionModelUserPicked 在这里判不出来 ——
+        // UI 手选把选中的模型同时写进了 agent 默认模型，两者相等。
+        && !turn.manualModelSelection
         && turn.autoFailover
         && !turn.isPrewarmTurn
         && !this.stoppedSessions.has(sessionId)

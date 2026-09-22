@@ -53,3 +53,14 @@ test('translates rate-limit keys normally', () => {
     content: 'coworkErrorRateLimit',
   })).toBe(i18nService.t('coworkErrorRateLimit'));
 });
+
+// The provider name in this verdict is Chinese ("企业AI工作台/..."), so the
+// localized-copy short-circuit used to hand the raw English template straight to
+// the user. The classify rule must win before that check — and the wording must
+// match the model selector's inline hint, not the permission-denied copy.
+test('translates the engine model-not-allowed verdict with the selector wording', () => {
+  expect(resolveFriendlyCoworkErrorText({
+    error: 'model not allowed: 企业AI工作台/qwen3.6-flash',
+    localizeUnclassified: true,
+  })).toBe(i18nService.t('agentModelInvalidHint'));
+});

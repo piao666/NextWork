@@ -51,6 +51,10 @@ const NON_RETRYABLE_MARKERS = [
   '登录',
   '配额',
   '余额',
+  // 「这个账号拿不到这个模型」的引擎判定（上游下架模型时出现）。重试必然同样
+  // 失败，重驱只会让用户以为任务还在跑 —— 直接停下来报错，让用户换模型
+  // （2026-09-22 用户要求：非 auto 模式第一时间停止）。
+  'model not allowed',
 ];
 
 export type TurnRecoveryEligibilityInput = {

@@ -6789,6 +6789,11 @@ if (!gotTheLock) {
     sessionId?: string;
     modelOverride?: string;
     agentId?: string;
+    /**
+     * 渲染层手选模型模式。手选模型不可用时**不许**换模型重试 —— 直接把这轮的
+     * gate 错误交给用户看（2026-09-22 用户要求：非 auto 模式不要给我切换）。
+     */
+    manualModelSelection?: boolean;
   }): Promise<{ allowed: true } | { allowed: false; error: string }> => {
     const hasUserOverride = Boolean(options.modelOverride?.trim());
     let modelRef = resolveCoworkRunModelRef(options);
@@ -6796,6 +6801,7 @@ if (!gotTheLock) {
     if (
       gate.allowed === true
       || hasUserOverride
+      || options.manualModelSelection === true
       || !isAutoFailoverEnabled()
       || !isEngineRouteTierEnabled()
     ) {
@@ -10676,6 +10682,8 @@ const serverBaseUrl = getAppBackendBaseUrl();
         mediaReferences?: MediaAttachmentRefMain[];
         selectedTextSnippets?: CoworkSelectedTextSnippet[];
         browserAnnotations?: CoworkBrowserAnnotationMessageBatch[];
+        /** 渲染层处于手选模型模式：不许档位路由 / auto failover 换模型。 */
+        manualModelSelection?: boolean;
       },
     ) => {
       try {
@@ -10697,6 +10705,7 @@ const serverBaseUrl = getAppBackendBaseUrl();
         const modelRunGate = await ensureServerModelReadyForRunWithAutoFailover({
           modelOverride: options.modelOverride,
           agentId: options.agentId,
+          manualModelSelection: options.manualModelSelection === true,
         });
         console.log(
           '[CoworkFirstResponseTiming] server model gate.',
@@ -10963,6 +10972,7 @@ const engineWaitStartedAtMs = Date.now();
             mediaReferences: options.mediaReferences,
             selectedTextSnippets,
             browserAnnotations,
+            manualModelSelection: options.manualModelSelection === true,
           })
           .catch(error => {
             console.error('[Cowork] session error:', error);
@@ -11046,6 +11056,8 @@ const engineWaitStartedAtMs = Date.now();
         mediaReferences?: MediaAttachmentRefMain[];
         selectedTextSnippets?: CoworkSelectedTextSnippet[];
         browserAnnotations?: CoworkBrowserAnnotationMessageBatch[];
+        /** 见 cowork:session:start 的 manualModelSelection。 */
+        manualModelSelection?: boolean;
       },
     ) => {
       try {
@@ -11063,6 +11075,7 @@ const engineWaitStartedAtMs = Date.now();
         }
         const modelRunGate = await ensureServerModelReadyForRunWithAutoFailover({
           sessionId: options.sessionId,
+          manualModelSelection: options.manualModelSelection === true,
         });
         console.log(
           '[CoworkFirstResponseTiming] continue server model gate.',
@@ -11269,6 +11282,7 @@ if (sessionAgentId !== 'main') {
               systemPrompt: continuationSystemPrompt,
               skipInitialUserMessage: true,
               clarifyGate: true,
+              manualModelSelection: options.manualModelSelection === true,
             })
             .catch(error => {
               console.error('[Cowork] continue error:', error);
@@ -11439,6 +11453,7 @@ if (sessionAgentId !== 'main') {
             mediaReferences: options.mediaReferences,
             selectedTextSnippets,
             browserAnnotations,
+            manualModelSelection: options.manualModelSelection === true,
           })
           .catch(error => {
             console.error('[Cowork] continue error:', error);
@@ -11598,6 +11613,8 @@ if (sessionAgentId !== 'main') {
         agentId?: string;
         historyUserMessages?: string[];
         conversationHistory?: Array<{ role: 'user' | 'assistant'; content: string }>;
+        /** 手选模型模式（localStorage `cowork.manualModelMode`）：跳过档位分类。 */
+        manualModelSelection?: boolean;
       },
     ): Promise<{ ok: boolean; error?: string; sessionId?: string; classification?: DirectClassification | null; clarifyReply?: string; engineHandoff?: boolean; handoffPrompt?: string }> => {
       const sessionId = typeof request?.sessionId === 'string' && request.sessionId.trim()
@@ -11701,13 +11718,16 @@ if (sessionAgentId !== 'main') {
       // call silently yields null and the direct turn proceeds as before.
       const routeTierEnabled = process.env.COWORK_DIRECT_ROUTE_TIER === '1';
       const classifyEnabled = process.env.COWORK_DIRECT_CLASSIFY === '1' || routeTierEnabled;
+      // 手选模型模式下连分类都不跑：没有分类结果就没有升档依据，本轮走用户
+      // 选定的模型（2026-09-22 用户要求：没选 auto 不要给我切换路由）。
+      const manualModelSelection = request.manualModelSelection === true;
       let classification: DirectClassification | null = null;
       let classifyTookMs = 0;
       /** Winning race leg's model (dual-model classify, 0914 领导评审#2) —
        * the ledger's model field records the classifier actually used. */
       let classifyRaceModel = '';
       let classifyRuleHit: ClassificationRuleHit | null = null;
-      if (classifyEnabled) {
+      if (classifyEnabled && !manualModelSelection) {
         // Step 4 rule layer (0913 decision ⑤): deterministic classes skip
         // the model call. Anaphora inheritance restores the session's ledger
         // verdict — the non-null classification when one exists, otherwise

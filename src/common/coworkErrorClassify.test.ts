@@ -67,6 +67,17 @@ test('auth: auth scope maps to model access denied', () => {
   expect(classifyError('providerRuntimeFailureKind=auth_scope')).toBe('coworkErrorModelAccessDenied');
 });
 
+// The engine's "model not allowed: <provider>/<model>" verdict carries a Chinese
+// provider name, so before this rule existed looksLikeLocalizedErrorCopy treated
+// the whole line as already-localized copy and the raw English template reached
+// the user (2026-09-21 report: "model not allowed: 企业AI工作台/qwen3.6-flash").
+// It maps to ModelUnavailable (same copy as the model selector's inline hint),
+// not to the permission-denied copy — the user asked for one wording, 09-22.
+test('auth: engine model-not-allowed verdict maps to the unavailable-model copy', () => {
+  expect(classifyError('model not allowed: 企业AI工作台/qwen3.6-flash')).toBe('coworkErrorModelUnavailable');
+  expect(classifyError('Model not allowed: lobsterai-server/deepseek-v4-pro')).toBe('coworkErrorModelUnavailable');
+});
+
 // ==================== Billing errors ====================
 
 test('billing: DeepSeek insufficient_balance', () => {

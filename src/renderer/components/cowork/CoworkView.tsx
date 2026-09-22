@@ -501,6 +501,20 @@ const CoworkView: React.FC<CoworkViewProps> = ({
    * Returns false when the direct channel is busy (caller falls back to the
    * engine-queued path).
    */
+  /**
+   * 用户当前是不是「手选模型」模式（localStorage `cowork.manualModelMode`）。
+   * 直连通道每次都把它带给主进程：手选态的模型不许被档位分类升档换掉
+   * （2026-09-22 用户要求：没选 auto 就不要切换路由）。
+   */
+  const resolveManualModelSelection = (): boolean => {
+    try {
+      return window.localStorage.getItem('cowork.manualModelMode') === '1';
+    } catch {
+      // localStorage 不可用（隐私模式等）时按 auto 处理，与 UI 的降级一致。
+      return false;
+    }
+  };
+
   const runDirectStart = async (
     tempSession: CoworkSession,
     opts: { prompt: string; systemPrompt?: string; modelOverride?: string; agentId?: string },
@@ -684,6 +698,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       agentId: opts.agentId,
       historyUserMessages,
       conversationHistory,
+      manualModelSelection: resolveManualModelSelection(),
     });
     // Hard-gated turn (city-less weather ask): the fixed reply rides the IPC
     // result — no chunk stream, no race, no empty bubble.

@@ -12,6 +12,12 @@ export const CoworkErrorI18nKey = {
   LobsterAILoginExpired: 'coworkErrorLobsterAILoginExpired',
   OAuthInvalid: 'coworkErrorOAuthInvalid',
   ModelAccessDenied: 'coworkErrorModelAccessDenied',
+  /**
+   * 账号拿不到所选模型（上游下架 / 未开通）。对用户来说行动建议与模型选择器
+   * 下面那句红字完全相同 —— 「当前模型已不可用，请重新选择」，两者共用同一套
+   * 文案，避免同一个模型问题在界面上出现两种说法（2026-09-22 用户要求统一）。
+   */
+  ModelUnavailable: 'coworkErrorModelUnavailable',
   QuotaExhausted: 'coworkErrorQuotaExhausted',
   FreeQuotaExhausted: 'coworkErrorFreeQuotaExhausted',
   InsufficientBalance: 'coworkErrorInsufficientBalance',
@@ -56,6 +62,12 @@ const ERROR_RULES: Array<[RegExp, string]> = [
   [new RegExp(`oauth.*(invalid|expired|failed|error|scope|token|callback|authorization|not completed)|auth[_ ]refresh|refresh[_ ]timeout|callback[_ ](timeout|validation)|${OAUTH_TOKEN_PATTERN}.*(expired|invalid)|invalid.*${OAUTH_TOKEN_PATTERN}|\\btoken\\b(?:\\s+has)?\\s+expired|\\binvalid\\s+token\\b|authorization method`, 'i'), CoworkErrorI18nKey.OAuthInvalid],
   // Provider/model permission errors. Must precede generic auth handling.
   [/无权访问|没有权限|access denied|access.*forbidden|forbidden|permission denied|auth[_ ]scope/i, CoworkErrorI18nKey.ModelAccessDenied],
+  // `model not allowed: <provider>/<model>` 是引擎对「这个账号拿不到这个模型」的
+  // 判定（上游把模型下架就会这样，2026-09-21 qwen3.6-flash）。文案必须和模型选择
+  // 器下面的 agentModelInvalidHint 一致，所以单独用一个 key，而不是并入权限类。
+  // 注意这一行必须排在权限规则后面：文本里带中文服务商名（企业AI工作台/...），
+  // 少了这条规则时 looksLikeLocalizedErrorCopy 会把整行当成本地化文案原样透出。
+  [/model not allowed/i, CoworkErrorI18nKey.ModelUnavailable],
   // Missing engine-side provider credentials ("No API key found for provider
   // <id>. Auth store: ... Configure auth for this agent (openclaw agents add
   // ...)"): the key was never configured/synced, not invalidated. Distinct
