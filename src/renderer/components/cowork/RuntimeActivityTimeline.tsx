@@ -130,7 +130,9 @@ const RuntimeActivityTimeline: React.FC<{
           aria-hidden="true"
         />
       ) : isActive ? (
-        <span className="activity-indicator-dot ml-1 h-2 w-2 shrink-0 rounded-full bg-primary" aria-hidden="true" />
+        // 进行中的蓝点已隐藏，原实现留档备查。
+        // <span className="activity-indicator-dot ml-1 h-2 w-2 shrink-0 rounded-full bg-primary" aria-hidden="true" />
+        null
       ) : (
         <i
           className={`iconfont icon-NW_icon_duigou shrink-0 text-[16px] ${
