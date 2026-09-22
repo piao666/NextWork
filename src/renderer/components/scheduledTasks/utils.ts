@@ -1,6 +1,7 @@
 import cronstrue from 'cronstrue/i18n';
 
 import { classifyErrorKey, CoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
+import { localizeCronUnattendedPreamble } from '../../../common/cronUnattendedPreamble';
 import { isScheduledTaskModelUnavailableError } from '../../../scheduledTask/modelUnavailable';
 import type {
   Schedule,
@@ -387,11 +388,15 @@ export function formatElapsedDuration(ms: number): string {
  * "Current time: ... / Reference UTC: ..." context lines that OpenClaw appends to
  * cron prompts before they reach the agent. These are agent-facing metadata, not
  * user-typed content, so they are stripped from every display path. Display-only.
+ *
+ * Also rewrites the unattended-run preamble on runs recorded before that copy was
+ * localized: the English original sits in the stored transcript, so only a
+ * display-side rule can turn it back into Chinese.
  */
 export function stripCronMetadataPrefix(text: string): string {
-  return text
-    .replace(/^\s*\[cron:[^\]\n]*\]\s*/, '')
-    .replace(CRON_TIME_CONTEXT_LINES_RE, '')
+  return localizeCronUnattendedPreamble(
+    text.replace(/^\s*\[cron:[^\]\n]*\]\s*/, '').replace(CRON_TIME_CONTEXT_LINES_RE, ''),
+  )
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 }

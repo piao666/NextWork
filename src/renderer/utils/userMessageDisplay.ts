@@ -8,6 +8,7 @@
  * arrive here already partially stripped (e.g. Feishu messages may be just a bare path).
  */
 
+import { localizeCronUnattendedPreamble } from '../../common/cronUnattendedPreamble';
 import { stripGoalCommandPrefixForDisplay } from '../../common/sessionTitle';
 
 // --------------- Pattern A: NIM/DingTalk ---------------
@@ -144,8 +145,12 @@ export function parseUserMessageForDisplay(
   // --- Always: strip OpenClaw cron prompt metadata (prefix + time context) ---
   // Cron-sourced user messages carry a "[cron:...]" routing tag and an appended
   // "Current time: ... / Reference UTC: ..." block for the agent; neither is
-  // user-typed, so never surface them in the chat view.
-  result = result.replace(CRON_PROMPT_PREFIX_RE, '').replace(CRON_TIME_CONTEXT_LINES_RE, '');
+  // user-typed, so never surface them in the chat view. Runs recorded before the
+  // unattended-run preamble was localized still carry its English original in the
+  // stored transcript, so rewrite that here too.
+  result = localizeCronUnattendedPreamble(
+    result.replace(CRON_PROMPT_PREFIX_RE, '').replace(CRON_TIME_CONTEXT_LINES_RE, ''),
+  );
 
   // --- Always: detect bare inbound image paths ---
   // After server-side stripping (e.g. stripFeishuSystemHeader), the message may
