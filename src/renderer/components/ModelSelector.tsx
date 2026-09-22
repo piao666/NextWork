@@ -4,7 +4,6 @@ import {
   ChevronRightIcon,
   ClockIcon,
   LockClosedIcon,
-  SparklesIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
 import { ModelRuntimeProfile, ProviderName } from '@shared/providers';
@@ -58,10 +57,10 @@ interface ModelSelectorProps {
   triggerMaxWidth?: number | null;
 }
 
-const DROPDOWN_MAX_HEIGHT = 440; // list max-h-72 plus the tab area and current-model footer
+const DROPDOWN_MAX_HEIGHT = 380;
 const DROPDOWN_WIDTH = 300;
-const SERVER_DROPDOWN_WIDTH = 480;
-const MODEL_ITEM_HEIGHT = 36; // px-3 py-2 row with a 20px line
+const SERVER_DROPDOWN_WIDTH = 320;
+const MODEL_ITEM_HEIGHT = 32;
 const LIST_VERTICAL_PADDING = 8; // scroll container py-1
 const LIST_MAX_HEIGHT = 288; // default cap for the scrollable model list (18rem)
 const LIST_MIN_HEIGHT = MODEL_ITEM_HEIGHT * 3 + LIST_VERTICAL_PADDING; // never collapse below three rows
@@ -71,7 +70,7 @@ const DROPDOWN_TABS_BLOCK_HEIGHT = 49; // group tabs block: p-2 + p-0.5 + py-1.5
 const DROPDOWN_FOOTER_HEIGHT = 33; // current-model footer: py-2 + leading-4 + border-t
 const DROPDOWN_BORDER_HEIGHT = 2;
 const DROPDOWN_MIN_HEIGHT = 180;
-const HOVER_CARD_WIDTH = 220;
+const HOVER_CARD_WIDTH = 240;
 const HOVER_CARD_GAP = 8;
 const HOVER_CARD_VIEWPORT_MARGIN = 8;
 const MODEL_ICON_CLASS_NAME = 'h-[18px] w-[18px]';
@@ -376,10 +375,10 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     ? `${selectedModel.providerKey ?? ''}:${selectedModel.id}`
     : '';
   const selectedModelUnavailableFallbackLogKeyRef = React.useRef('');
-  const triggerMaxWidthClass = triggerMaxWidthClassName ?? (compact ? 'max-w-[220px]' : 'max-w-[280px]');
+  const triggerMaxWidthClass = triggerMaxWidthClassName ?? (compact ? 'max-w-[280px]' : 'max-w-[320px]');
   const triggerClassName = compact
-    ? `space-x-1.5 px-2 py-1 rounded-lg ${triggerMaxWidthClass}`
-    : `space-x-2 px-3 py-1.5 rounded-xl ${triggerMaxWidthClass}`;
+    ? `h-8 gap-1.5 rounded-2xl px-2 py-[5px] ${triggerMaxWidthClass}`
+    : `h-8 gap-2 rounded-2xl px-2 py-[5px] ${triggerMaxWidthClass}`;
   const triggerTextClassName = compact
     ? 'font-normal text-[13px] leading-5'
     : 'font-medium text-sm';
@@ -407,7 +406,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   const shouldRenderDropdownInPortal = portal || isServerGroupVisible;
 
   // 下拉打开期间禁用窗口标题栏拖拽区（-webkit-app-region: drag，见 index.css
-  // 的 body.model-dropdown-open 规则）：向上弹的下拉顶部（Auto Model 开关行）
+  // 的 body.model-dropdown-open 规则）：向上弹的下拉顶部（Auto 模式行）
   // 会伸进 CoworkView 顶部 h-12 拖拽带，点击在原生输入层被窗口拖动吞掉，
   // z-index/portal 都救不了——只能临时禁 drag。选完模型/收起下拉即恢复。
   React.useEffect(() => {
@@ -791,7 +790,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     if (!selectedModel) return false;
     return isSameModelIdentity(model, selectedModel);
   };
-  const triggerMaxWidthClassNameOrDefault = triggerMaxWidthClassName ?? (compact ? 'max-w-[220px]' : 'max-w-[280px]');
+  const triggerMaxWidthClassNameOrDefault = triggerMaxWidthClassName ?? (compact ? 'max-w-[280px]' : 'max-w-[320px]');
   const triggerBodyClassName = collapsed
     ? 'h-8 w-8 shrink-0 justify-center rounded-lg'
     : triggerClassName;
@@ -800,29 +799,19 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     if (hoverTimerRef.current) clearTimeout(hoverTimerRef.current);
     const itemRect = event.currentTarget.getBoundingClientRect();
     hoverTimerRef.current = setTimeout(() => {
-      if (
-        !model.description
-        && !model.costMultiplier
-        && !model.supportsImage
-        && !model.supportsThinking
-        && !isModelAgenticBlocked(model)
-      ) {
-        setHoveredModel(null);
-        return;
-      }
       const dropdownEl = dropdownRef.current;
       if (!dropdownEl) return;
       const dropdownRect = dropdownEl.getBoundingClientRect();
-      const spaceRight = window.innerWidth - dropdownRect.right;
+      const spaceLeft = dropdownRect.left;
       const style: React.CSSProperties = {
         position: 'fixed',
         top: itemRect.top,
         zIndex: 10001,
       };
-      if (spaceRight >= HOVER_CARD_WIDTH + HOVER_CARD_GAP) {
-        style.left = dropdownRect.right + HOVER_CARD_GAP;
-      } else {
+      if (spaceLeft >= HOVER_CARD_WIDTH + HOVER_CARD_GAP) {
         style.right = window.innerWidth - dropdownRect.left + HOVER_CARD_GAP;
+      } else {
+        style.left = dropdownRect.right + HOVER_CARD_GAP;
       }
       setHoverCardStyle(style);
       setHoveredModel(model);
@@ -852,25 +841,23 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
         onMouseEnter={(e) => handleModelHover(model, e)}
         onMouseLeave={handleModelHoverEnd}
         aria-disabled={blocked || selectionDisabled}
-        className={`w-full px-3 py-2 text-left dark:text-claude-darkText text-claude-text flex items-center gap-2.5 transition-colors ${
+        className={`flex h-8 w-full items-center gap-2 px-2 py-1.5 text-left text-black transition-colors dark:text-claude-darkText ${
           selectionDisabled
             ? 'cursor-not-allowed opacity-50'
             : blocked
-              ? 'cursor-pointer opacity-60 dark:hover:bg-claude-darkSurfaceHover hover:bg-claude-surfaceHover'
+              ? 'cursor-pointer opacity-60 hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-claude-darkSurfaceHover'
               : selected
-                ? 'bg-primary/10 dark:bg-primary/15'
-                : 'dark:hover:bg-claude-darkSurfaceHover hover:bg-claude-surfaceHover'
+                ? 'bg-[#E1E3E8] dark:bg-[#212C46]'
+                : 'hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-claude-darkSurfaceHover'
         }`}
       >
-        <span className="flex h-5 w-5 shrink-0 items-center justify-center text-secondary">
-          {renderProviderIcon(model)}
-        </span>
-        <span className={`min-w-0 truncate text-[13px] leading-5 ${selected ? 'font-medium' : 'font-normal'}`}>
+        {renderModelIcon(model)}
+        <span className={`min-w-0 truncate text-sm leading-5 ${selected ? 'font-medium' : 'font-normal'}`}>
           {model.name}
         </span>
         {model.costMultiplier != null && model.costMultiplier > 0 && (
-          <span className="shrink-0 text-[11px] text-secondary whitespace-nowrap">
-            x{model.costMultiplier}
+          <span className="shrink-0 whitespace-nowrap text-xs text-[#868686] dark:text-claude-darkTextSecondary">
+            {model.costMultiplier}x
           </span>
         )}
         <span className="flex-1" />
@@ -921,7 +908,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
           type="button"
           aria-expanded={moreModelsExpanded}
           onClick={handleToggle}
-          className="mx-2 flex w-[calc(100%-1rem)] items-center justify-between rounded-lg bg-surface-raised px-3 py-2 text-left text-[13px] font-semibold leading-5 text-foreground transition-colors hover:bg-surface-hover"
+          className="flex h-8 w-full items-center justify-between rounded-lg bg-surface-raised px-2 py-1.5 text-left text-[13px] font-semibold leading-5 text-foreground transition-colors hover:bg-surface-hover"
         >
           <span>{i18nService.t('modelSelectorMoreModels')}</span>
           <ChevronDownIcon
@@ -933,14 +920,22 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     );
   };
 
-  const renderServerModelIcon = (model: Model) => (
-    <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-      {model.iconUrl ? (
-        <img
-          src={model.iconUrl}
-          alt={model.name}
-          className={`h-5 w-5 rounded object-cover ${needsDarkInvert(model) ? 'dark:brightness-0 dark:invert' : ''}`}
-        />
+  const renderModelIcon = (model: Model) => (
+    <span className="flex h-5 w-5 shrink-0 items-center justify-center text-secondary">
+      {model.iconUrl || model.iconUrlDark ? (
+        <>
+          <img
+            src={model.iconUrl || model.iconUrlDark}
+            alt={model.name}
+            className="h-5 w-5 rounded object-cover dark:hidden"
+          />
+          <img
+            src={model.iconUrlDark || model.iconUrl}
+            alt=""
+            aria-hidden="true"
+            className={`hidden h-5 w-5 rounded object-cover dark:block ${!model.iconUrlDark && needsDarkInvert(model) ? 'brightness-0 invert' : ''}`}
+          />
+        </>
       ) : (
         renderProviderIcon(model)
       )}
@@ -952,7 +947,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     const restricted = model.accessible === false;
 
     return (
-      <div key={getModelIdentityKey(model)} className="px-1.5">
+      <div key={getModelIdentityKey(model)}>
         <button
           ref={(el) => {
             serverModelItemRefs.current[getModelIdentityKey(model)] = el;
@@ -962,47 +957,30 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
           }}
           type="button"
           onClick={() => { if (selectionDisabled) return; handleModelSelect(model); }}
+          onMouseEnter={(event) => handleModelHover(model, event)}
+          onMouseLeave={handleModelHoverEnd}
           aria-disabled={restricted || selectionDisabled}
-          className={`group flex h-16 w-full items-start gap-2.5 rounded-lg px-3 py-3 text-left transition-colors ${
+          className={`group flex h-8 w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors ${
             selectionDisabled
               ? 'cursor-not-allowed opacity-50'
               : restricted
-                ? 'cursor-pointer opacity-60 hover:bg-[#F5F6F7] dark:hover:bg-claude-darkSurfaceHover'
+                ? 'cursor-pointer opacity-60 hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-claude-darkSurfaceHover'
                 : selected
-                  ? 'bg-[#EBEDF0] dark:bg-[#212C46]'
-                  : 'hover:bg-[#F5F6F7] dark:hover:bg-claude-darkSurfaceHover'
+                  ? 'bg-[#E1E3E8] dark:bg-[#212C46]'
+                  : 'hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-claude-darkSurfaceHover'
           }`}
         >
-          <span className="mt-0.5">{renderServerModelIcon(model)}</span>
-          <span className="min-w-0 flex-1">
-            <span className="flex h-5 items-center gap-1.5">
-              <span className="truncate text-[15px] leading-5 text-[#2B2B2B] dark:text-claude-darkText" style={{ fontFamily: 'PingFang SC' }}>{model.name}</span>
-              {model.tags && model.tags.length > 0 && model.tags.map((tag, index) => (
-                <span
-                  key={index}
-                  className="shrink-0 rounded-[10px] bg-[#EAEAEA] px-[6px] py-[3px] text-[10px] font-medium leading-none text-[#6B6B6B] dark:bg-[rgba(141,141,141,0.1)] dark:text-claude-darkTextSecondary"
-                  style={{ display: 'flex', flexDirection: 'column' }}
-                >
-                  {tag}
-                </span>
-              ))}
-            </span>
-            {model.description && (
-              <span className="mt-1 block truncate text-xs leading-4 text-[#AAAAAA] dark:text-claude-darkTextSecondary">
-                {model.description}
-              </span>
-            )}
+          {renderModelIcon(model)}
+          <span className="min-w-0 flex-1 truncate text-sm leading-5 text-black dark:text-claude-darkText">
+            {model.name}
           </span>
-          {model.priceIndex !== undefined && (
-            <span className={`mt-2 flex shrink-0 items-center justify-center rounded text-xs px-1.5 py-[3px] ${
-              selected ? 'bg-white/80 dark:bg-white/[0.56] font-semibold text-[#294AFB]' : 'bg-[#EAEAEA] font-normal text-[#6B6B6B] dark:bg-claude-darkSurfaceHover dark:text-claude-darkTextSecondary'
-            }`}
-            >
-              {model.priceIndex}
+          {(model.priceIndex ?? model.costMultiplier) != null && (
+            <span className="shrink-0 whitespace-nowrap text-xs leading-4 text-[#868686] dark:text-claude-darkTextSecondary">
+              {model.priceIndex ?? model.costMultiplier}x
             </span>
           )}
           {restricted && (
-            <LockClosedIcon className="mt-2 h-3.5 w-3.5 shrink-0 text-secondary" />
+            <LockClosedIcon className="h-3.5 w-3.5 shrink-0 text-secondary" />
           )}
         </button>
       </div>
@@ -1010,15 +988,13 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   };
 
   const renderServerCategoryDivider = (category: ServerModelCategory) => (
-    <div className="flex h-10 items-center gap-2 px-3.5">
-      <span className="h-3.5 w-1 rounded-sm bg-[#294AFB]" />
-      <span className="text-base font-semibold leading-6 text-[#1A1A1A] dark:text-claude-darkText">{category}</span>
-      <span className="h-px flex-1 bg-[#EAEAEA] dark:bg-claude-darkBorder" />
+    <div className="flex h-6 items-center px-2 py-0.5 text-[13px] leading-5 text-[#868686] dark:text-claude-darkTextSecondary">
+      {category}
     </div>
   );
 
   const renderEmptyServerCategory = () => (
-    <div className="flex h-11 items-center justify-center text-sm leading-5 text-[#AAAAAA] dark:text-claude-darkTextSecondary">
+    <div className="flex h-8 items-center px-2 text-xs leading-4 text-[#868686] dark:text-claude-darkTextSecondary">
       企业暂未开通
     </div>
   );
@@ -1045,7 +1021,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   };
 
   const renderServerCategoryTabs = () => (
-    <div className="relative flex shrink-0 bg-white px-4 dark:bg-claude-darkSurface">
+    <div className={`flex h-8 shrink-0 items-center gap-0.5 rounded-lg bg-[#F5F6F7] p-0.5 dark:bg-claude-darkSurfaceHover ${autoSwitch ? 'mt-2' : ''}`}>
       {SERVER_MODEL_CATEGORIES.map(category => {
         const active = activeServerCategory === category;
         return (
@@ -1063,31 +1039,27 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
                 handleServerCategoryClick(category);
               }
             }}
-            className={`relative flex-1 cursor-pointer select-none px-4 py-4 text-sm transition-colors [-webkit-app-region:no-drag] ${
-              active ? 'font-semibold text-[#244BFF] dark:text-white' : 'font-normal text-[#6B6B6B] dark:text-claude-darkTextSecondary hover:text-[#2B2B2B] dark:hover:text-claude-darkText'
+            className={`flex h-7 w-[98.67px] min-w-0 cursor-pointer select-none items-center justify-center rounded-md px-2 text-[13px] leading-5 transition-colors [-webkit-app-region:no-drag] ${
+              active ? 'bg-white font-semibold text-black shadow-sm dark:bg-claude-darkSurface dark:text-white' : 'font-normal text-[#585858] hover:text-black dark:text-claude-darkTextSecondary dark:hover:text-claude-darkText'
             }`}
           >
-            <span className="pointer-events-none">{category}</span>
-            {active && (
-              <span className="pointer-events-none absolute bottom-0 left-2 right-2 h-0.5 bg-[#244BFF]" />
-            )}
+            <span className="pointer-events-none truncate">{category}</span>
           </button>
         );
       })}
-      {/* 底边线：左右各留出 16px（与容器 px-4 对齐） */}
-      <div className="pointer-events-none absolute bottom-0 left-4 right-4 h-px bg-[rgba(141,141,141,0.1)]" aria-hidden="true" />
     </div>
   );
 
   const renderServerModelList = () => (
     <div
       ref={scrollContainerRef}
-      className="model-selector-scroll min-h-0 flex-1 overflow-y-auto bg-white pt-2 dark:bg-claude-darkSurface"
+      className="model-selector-scroll mt-3 min-h-0 flex-1 overflow-y-auto bg-white dark:bg-claude-darkSurface"
     >
       {SERVER_MODEL_CATEGORIES.map(category => (
         <div
           key={category}
           ref={(el) => { categoryRefs.current[category] = el; }}
+          className="mb-3 last:mb-0"
         >
           {renderServerCategoryDivider(category)}
           {serverModelsByCategory[category].length > 0
@@ -1095,41 +1067,60 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
             : renderEmptyServerCategory()}
         </div>
       ))}
-      <div className="h-12" />
     </div>
   );
 
   const renderHoverCard = () => {
     if (!hoveredModel) return null;
+    const multiplier = hoveredModel.priceIndex ?? hoveredModel.costMultiplier;
     const card = (
-      <div ref={hoverCardRef} style={hoverCardStyle} className="w-[220px] rounded-xl border border-border bg-surface shadow-popover p-3 pointer-events-none">
-        <div className="text-[13px] font-semibold text-foreground leading-5">{hoveredModel.name}</div>
+      <div
+        ref={hoverCardRef}
+        style={hoverCardStyle}
+        className="pointer-events-none w-[240px] rounded-2xl border-[0.5px] border-[#EBEBEB] bg-white p-4 shadow-[0_4px_12px_rgba(0,0,0,0.08)] dark:border-claude-darkBorder dark:bg-claude-darkSurface"
+      >
+        <div className="text-sm font-medium leading-5 text-black dark:text-claude-darkText">{hoveredModel.name}</div>
         {hoveredModel.description && (
-          <div className="mt-1 text-[11px] text-secondary leading-4">{hoveredModel.description}</div>
+          <div className="mt-1 text-xs leading-[18px] text-[#585858] dark:text-claude-darkTextSecondary">{hoveredModel.description}</div>
         )}
         {isModelAgenticBlocked(hoveredModel) && (
           <div className="mt-2 rounded-lg bg-amber-500/10 px-2 py-1.5 text-[11px] leading-4 text-amber-700 dark:text-amber-300">
             {i18nService.t('serverModelAgenticNotReady')}
           </div>
         )}
-        {hoveredModel.costMultiplier != null && hoveredModel.costMultiplier > 0 && (
-          <div className="mt-2 text-[11px] text-secondary">
-            ({i18nService.t('modelCostMultiplierLabel')} x{hoveredModel.costMultiplier})
+        {multiplier != null && multiplier > 0 && (
+          <div className="mt-3 border-t border-[#EBEBEB] pt-3 dark:border-claude-darkBorder">
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-[13px] leading-5 text-black dark:text-claude-darkText">
+                {i18nService.t('modelConsumptionSpeedLabel')}
+              </span>
+              <span className="text-xs leading-4 text-[#868686] dark:text-claude-darkTextSecondary">
+                {i18nService.t('modelMultiplierValue').replace('{value}', String(multiplier))}
+              </span>
+            </div>
           </div>
         )}
         {(hoveredModel.supportsImage || hoveredModel.supportsThinking) && (
-          <div className="mt-1.5 flex items-center gap-3 text-[11px] text-emerald-600">
-            {hoveredModel.supportsImage && (
-              <span className="flex items-center gap-1">
-                <span>✓</span>
-                <span>{i18nService.t('modelSupportsImageInputBadge')}</span>
-              </span>
-            )}
+          <div className="mt-3 space-y-2">
             {hoveredModel.supportsThinking && (
-              <span className="flex items-center gap-1">
-                <span>✓</span>
-                <span>{i18nService.t('modelSupportsThinkingBadge')}</span>
-              </span>
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-[13px] leading-5 text-black dark:text-claude-darkText">
+                  {i18nService.t('modelThinkingIntensityLabel')}
+                </span>
+                <span className="text-xs leading-4 text-[#868686] dark:text-claude-darkTextSecondary">
+                  {i18nService.t('modelSupportsThinkingBadge')}
+                </span>
+              </div>
+            )}
+            {hoveredModel.supportsImage && (
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-[13px] leading-5 text-black dark:text-claude-darkText">
+                  {i18nService.t('modelFeatureLabel')}
+                </span>
+                <span className="text-xs leading-4 text-[#868686] dark:text-claude-darkTextSecondary">
+                  {i18nService.t('modelSupportsImageInputBadge')}
+                </span>
+              </div>
             )}
           </div>
         )}
@@ -1199,33 +1190,27 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     );
   };
 
-  // auto 开关行：置于下拉最顶部、列表/分组页签之上（server/user 两种布局共用）。
-  // 样式照抄数字员工/IM 机器人的 renderIMToggle（AgentsView.tsx）。
+  // Auto 模式行位于下拉顶部；仅在选中时显示确认标记。
   const renderAutoSwitchRow = () => autoSwitch && (
     <button
       type="button"
       role="switch"
       aria-checked={autoSwitch.on}
-      aria-label="Auto Model"
+      aria-label={i18nService.t('modelAutoModeLabel')}
       onClick={autoSwitch.onToggle}
-      className="flex w-full shrink-0 items-center justify-between gap-3 border-b border-border/60 pl-3 pr-5 py-2.5 text-left text-[13px] font-medium leading-5 text-secondary transition-colors hover:bg-surface-raised hover:text-foreground"
+      className="flex h-8 w-full shrink-0 items-center justify-between gap-3 rounded-lg px-2 py-1.5 text-left text-[13px] font-medium leading-5 text-[#181818] transition-colors hover:bg-[rgba(225,227,232,0.5)] dark:text-claude-darkText dark:hover:bg-claude-darkSurfaceHover"
     >
       <span className="flex min-w-0 items-center gap-2">
-        <SparklesIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
-        <span className="truncate">Auto Model</span>
-      </span>
-      <span
-        aria-hidden="true"
-        className={`relative w-9 h-5 shrink-0 rounded-full transition-colors ${
-          autoSwitch.on ? 'bg-[#294AFB]' : 'bg-gray-300 dark:bg-gray-600'
-        }`}
-      >
-        <span
-          className={`absolute top-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${
-            autoSwitch.on ? 'translate-x-4' : 'translate-x-0.5'
-          }`}
+        <i
+          aria-hidden="true"
+          className="iconfont icon-Nw_icon_zidongmoshi inline-flex h-4 w-4 shrink-0 items-center justify-center"
+          style={{ fontSize: 16, lineHeight: 1 }}
         />
+        <span className="min-w-0 truncate">{i18nService.t('modelAutoModeLabel')}</span>
       </span>
+      {autoSwitch.on && (
+        <CheckIcon className="h-4 w-4 shrink-0 text-[#7C3AED]" strokeWidth={2.5} aria-hidden="true" />
+      )}
     </button>
   );
 
@@ -1233,7 +1218,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     <div
       ref={dropdownRef}
       style={shouldRenderDropdownInPortal ? portalStyle : undefined}
-      className={`${shouldRenderDropdownInPortal ? '' : `absolute ${dropdownPositionClass} ${dropdownAlignmentClass}`} ${isServerGroupVisible ? 'w-[480px]' : 'w-[300px]'} flex flex-col bg-surface rounded-xl popover-enter shadow-popover z-50 border-border border overflow-hidden`}
+      className={`${shouldRenderDropdownInPortal ? '' : `absolute ${dropdownPositionClass} ${dropdownAlignmentClass}`} ${isServerGroupVisible ? 'h-[380px] w-[320px] p-2' : 'w-[300px]'} z-50 flex flex-col overflow-hidden rounded-2xl border-[0.5px] border-[#EBEBEB] bg-surface shadow-[0_4px_12px_rgba(0,0,0,0.08)] popover-enter dark:border-claude-darkBorder`}
     >
       {renderAutoSwitchRow()}
       {isServerGroupVisible ? (
@@ -1293,17 +1278,25 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
         type="button"
         disabled={disabled}
         onClick={toggleOpen}
-        className={`flex shrink-0 items-center hover:bg-surface-raised text-foreground transition-[max-width,color,background-color] duration-400 ease-out disabled:opacity-70 disabled:cursor-wait ${collapsed ? triggerBodyClassName : `${triggerClassName} ${triggerMaxWidthClassNameOrDefault}`} ${isOpen ? 'bg-surface-raised' : ''}`}
+        className={`flex shrink-0 items-center text-[#181818] transition-[max-width,color,background-color] duration-400 ease-out hover:bg-[rgba(225,227,232,0.5)] disabled:cursor-wait disabled:opacity-70 dark:text-claude-darkText dark:hover:bg-claude-darkSurfaceHover ${collapsed ? triggerBodyClassName : `${triggerClassName} ${triggerMaxWidthClassNameOrDefault}`} ${isOpen ? 'bg-[rgba(225,227,232,0.5)] dark:bg-claude-darkSurfaceHover' : ''}`}
         style={triggerMaxWidth != null ? { maxWidth: triggerMaxWidth } : undefined}
       >
-        {selectedModel?.iconUrl && (
-          <img
-            src={selectedModel.iconUrl}
-            alt={selectedModel.name}
-            className={`h-5 w-5 shrink-0 rounded-full object-cover ${needsDarkInvert(selectedModel) ? 'dark:brightness-0 dark:invert' : ''}`}
-          />
+        {(selectedModel?.iconUrl || selectedModel?.iconUrlDark) && (
+          <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+            <img
+              src={selectedModel.iconUrl || selectedModel.iconUrlDark}
+              alt={selectedModel.name}
+              className="h-5 w-5 rounded-full object-cover dark:hidden"
+            />
+            <img
+              src={selectedModel.iconUrlDark || selectedModel.iconUrl}
+              alt=""
+              aria-hidden="true"
+              className={`hidden h-5 w-5 rounded-full object-cover dark:block ${!selectedModel.iconUrlDark && needsDarkInvert(selectedModel) ? 'brightness-0 invert' : ''}`}
+            />
+          </span>
         )}
-        {collapsed && !selectedModel?.iconUrl && (
+        {collapsed && !selectedModel?.iconUrl && !selectedModel?.iconUrlDark && (
           <span className="flex h-5 w-5 items-center justify-center rounded-full bg-surface-raised text-[10px] font-medium uppercase">
             {(selectedModel?.name ?? defaultLabel ?? '?').charAt(0)}
           </span>

@@ -1,0 +1,225 @@
+import { ChevronDownIcon, ChevronUpIcon } from '@heroicons/react/24/outline';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+
+import { i18nService } from '../../services/i18n';
+import { MessageCopyButton } from './MessageActionButton';
+
+/**
+ * 输入框上方的错误条：公共组件。
+ *
+ * 模型报错、任务超时这类「这一轮挂了」的错误都由它呈现，状态完全由调用方喂
+ * 进来（title / detailLine / detailText / onRetry），组件自己不读会话数据 ——
+ * 这样以后接别的错误来源（goal 超时、引擎断连）只要多写一个派生函数即可。
+ *
+ * 与输入框的拼接：卡片底部直角，靠 -mb-4（-16px）向下盖住输入框顶部的 16px
+ * 圆角区，否则输入框圆角外侧会露出页面底色、看着像被切掉一块。盖住之后整个
+ * 连体块的上圆角由卡片自己的 rounded-t-2xl 提供。卡片底 padding 比原设计
+ * 多 16px，正好抵消下移的 16px，文字到底边的视觉距离不变。
+ *
+ * 版式：标题一行；「技术详情」入口跟在一行技术摘要（副标题）右边同一行 ——
+ * 没有副标题时它才落到标题那一行。
+ */
+interface CoworkModelErrorNoticeProps {
+  /** 友好主文案（复用 cowork 错误分类的 i18n 文案）。 */
+  title: string;
+  /** 一行技术摘要；为空时只显示标题。 */
+  detailLine?: string | null;
+  /** 技术详情全文（多行）；为空时不显示「技术详情」入口。 */
+  detailText?: string | null;
+  onRetry: () => void;
+  /** 会话正在跑、样式调试假会话、或找不到可重发的上一条消息时置灰。 */
+  retryDisabled?: boolean;
+}
+
+const CoworkModelErrorNotice: React.FC<CoworkModelErrorNoticeProps> = ({
+  title,
+  detailLine,
+  detailText,
+  onRetry,
+  retryDisabled = false,
+}) => {
+  const [detailExpanded, setDetailExpanded] = useState(false);
+  // 换了一条错误就把展开态收回去，免得新错误的详情顶着上一条的展开状态。
+  useEffect(() => {
+    setDetailExpanded(false);
+  }, [detailText]);
+
+  // 复制成功的浮层提示，1.2s 自己消失。用 absolute 挂在按钮容器上而不是 fixed：
+  // 祖先只要带 transform，fixed 就会改以该祖先为参照系、位置飘掉。
+  const [copyTipVisible, setCopyTipVisible] = useState(false);
+  const copyTipTimerRef = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (copyTipTimerRef.current !== null) window.clearTimeout(copyTipTimerRef.current);
+  }, []);
+
+  const handleCopyResult = useCallback((result: 'success' | 'failed') => {
+    if (result !== 'success') return;
+    setCopyTipVisible(true);
+    if (copyTipTimerRef.current !== null) window.clearTimeout(copyTipTimerRef.current);
+    copyTipTimerRef.current = window.setTimeout(() => setCopyTipVisible(false), 1200);
+  }, []);
+
+  const detailToggle = detailText ? (
+    <button
+      type="button"
+      onClick={() => setDetailExpanded(value => !value)}
+      aria-expanded={detailExpanded}
+      className="flex shrink-0 items-center gap-1.5"
+      style={{
+        // 与左侧文字的距离
+        marginLeft: 24,
+        fontFamily: '"PingFang SC"',
+        fontSize: 14,
+        fontWeight: 'normal',
+        lineHeight: '22px',
+        color: '#8F5858',
+      }}
+    >
+      <span>{i18nService.t('coworkErrorTechnicalDetails')}</span>
+      {detailExpanded
+        ? <ChevronUpIcon className="h-3 w-3 shrink-0" style={{ color: '#8F5858' }} />
+        : <ChevronDownIcon className="h-3 w-3 shrink-0" style={{ color: '#8F5858' }} />
+      }
+    </button>
+  ) : null;
+
+  return (
+    <div
+      className="-mb-4"
+      style={{
+        borderRadius: '16px 16px 0px 0px',
+        background: '#FFF6F6',
+        // 上 16px、左右 24px；底部 12px 设计值 + 16px 补下移量
+        padding: '16px 24px 28px',
+      }}
+    >
+      <div className="flex items-start gap-2">
+        <span className="flex h-6 shrink-0 items-center">
+          <i
+            className="iconfont icon-ico_warning leading-none"
+            style={{ fontSize: 16, color: '#F00E0E' }}
+            aria-hidden="true"
+          />
+        </span>
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center">
+            <div
+              className="min-w-0"
+              style={{
+                fontFamily: '"PingFang SC"',
+                fontSize: 15,
+                fontWeight: 500,
+                lineHeight: '24px',
+                color: '#181818',
+              }}
+            >
+              {title}
+            </div>
+            {!detailLine && detailToggle}
+          </div>
+          {detailLine && (
+            <div className="flex items-center" style={{ marginTop: 4 }}>
+              <div
+                className="min-w-0 truncate"
+                style={{
+                  fontFamily: '"PingFang SC"',
+                  fontSize: 15,
+                  fontWeight: 'normal',
+                  lineHeight: '24px',
+                  color: '#868686',
+                }}
+                title={detailLine}
+              >
+                {detailLine}
+              </div>
+              {detailToggle}
+            </div>
+          )}
+        </div>
+        <button
+          type="button"
+          onClick={onRetry}
+          disabled={retryDisabled}
+          // 底色在 hover / disabled 下都不变（设计稿要求恒定 #8F5858），禁用只留一个鼠标指针提示
+          className="ml-auto flex shrink-0 items-center justify-center text-white disabled:cursor-not-allowed"
+          style={{
+            width: 52,
+            height: 28,
+            borderRadius: 30,
+            background: '#8F5858',
+            fontFamily: '"PingFang SC"',
+            fontSize: 14,
+            fontWeight: 'normal',
+            lineHeight: '24px',
+          }}
+        >
+          {i18nService.t('retry')}
+        </button>
+      </div>
+      {detailText && (
+        // 展开/收起沿用侧栏任务组的做法：grid-rows 0fr↔1fr 带过渡，内容不必卸载。
+        // 里层是定位层：复制按钮必须待在滚动容器外面，否则详情一滚就跟着跑了。
+        <div
+          className={`grid transition-all duration-200 ease-out motion-reduce:transition-none ${
+            detailExpanded ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0'
+          }`}
+          style={{ marginTop: detailExpanded ? 12 : 0 }}
+        >
+          <div
+            className={`relative min-h-0 ${
+              detailExpanded ? 'overflow-visible' : 'overflow-hidden pointer-events-none'
+            }`}
+            aria-hidden={!detailExpanded}
+          >
+            <div
+              // 滚动条滑块单独定色，hover 也保持同色（否则会被全局 ::-webkit-scrollbar-thumb:hover 抢走）
+              className="[&::-webkit-scrollbar-thumb]:bg-black/10 [&::-webkit-scrollbar-thumb:hover]:bg-black/10"
+              style={{
+                height: 88,
+                padding: '8px 16px',
+                borderRadius: 8,
+                background: '#F9EAEA',
+                overflowY: 'auto',
+              }}
+            >
+              <div
+                style={{
+                  // 给右上角的复制按钮让出位置，免得压住第一行
+                  paddingRight: 24,
+                  fontFamily: '"PingFang SC"',
+                  fontSize: 14,
+                  fontWeight: 'normal',
+                  lineHeight: '22px',
+                  color: '#585858',
+                  whiteSpace: 'pre-wrap',
+                  wordBreak: 'break-word',
+                }}
+              >
+                {detailText}
+              </div>
+            </div>
+            {/* 复用对话流里的复制按钮：同一套 hover 态与复制成功打勾反馈。定位留在容器上，详情滚动时不跟着跑。 */}
+            <div className="absolute" style={{ top: 8, right: 8 }}>
+              <MessageCopyButton
+                content={detailText}
+                visible={detailExpanded}
+                iconColorClassName="text-[#8F5858]"
+                onCopy={handleCopyResult}
+              />
+              {copyTipVisible && detailExpanded && (
+                <span
+                  role="status"
+                  className="absolute bottom-full right-0 z-50 mb-2 whitespace-nowrap rounded-xl border border-[#E5E5E5] bg-white px-3 py-1.5 text-xs text-[#585858] shadow-xl dark:border-border dark:bg-surface"
+                >
+                  {i18nService.t('copySucceeded')}
+                </span>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+export default CoworkModelErrorNotice;

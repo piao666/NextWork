@@ -1,6 +1,7 @@
 import { ChevronRightIcon } from '@heroicons/react/24/outline';
 import React, { useEffect, useMemo, useState } from 'react';
 
+import { i18nService } from '../../services/i18n';
 import { bucketCount, reportConversationBlockAction } from './conversationAnalytics';
 import { computeDiffStats, type DiffStats, extractDiffFromToolInput } from './DiffView';
 import {
@@ -69,6 +70,8 @@ const ActivityGroupBlock: React.FC<{
 
   const showLiveAction = isStreamingTail;
   const headerLabel = getActivityGroupHeaderLabel(items);
+  // 组里只有思考项时 header 就是「深度思考」，给这行补一个语义图标。
+  const isThoughtGroup = headerLabel === i18nService.t('coworkActivityThoughtProcess');
 
   const handleToggle = () => {
     const nextExpanded = !isExpanded;
@@ -99,6 +102,13 @@ const ActivityGroupBlock: React.FC<{
         className="flex max-w-full items-center gap-1.5 text-left group"
         aria-expanded={isExpanded}
       >
+        {isThoughtGroup && (
+          <i
+            className="iconfont icon-NW_icon_duihua_shendusikao flex-shrink-0 text-secondary group-hover:text-foreground transition-colors"
+            style={{ fontSize: 14, lineHeight: 1 }}
+            aria-hidden="true"
+          />
+        )}
         <span className={`min-w-0 truncate text-sm text-secondary group-hover:text-foreground transition-colors ${
           showLiveAction ? 'shimmer-text' : ''
         }`}>
@@ -106,9 +116,13 @@ const ActivityGroupBlock: React.FC<{
         </span>
         {!showLiveAction && diffStats && (
           <span className="text-sm tabular-nums flex-shrink-0">
-            <span className="text-green-600 dark:text-green-400">+{diffStats.added}</span>
-            {' '}
-            <span className="text-red-500 dark:text-red-400">-{diffStats.removed}</span>
+            {diffStats.added > 0 && (
+              <span className="text-green-600 dark:text-green-400">+{diffStats.added}</span>
+            )}
+            {diffStats.added > 0 && diffStats.removed > 0 && ' '}
+            {diffStats.removed > 0 && (
+              <span className="text-red-500 dark:text-red-400">-{diffStats.removed}</span>
+            )}
           </span>
         )}
         <ChevronRightIcon

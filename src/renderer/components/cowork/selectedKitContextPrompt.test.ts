@@ -46,6 +46,7 @@ describe('buildSelectedKitContextPrompt', () => {
     expect(prompt).toContain('<connector id="github" name="GitHub" />');
     expect(prompt).not.toContain('Audit my design system');
     expect(prompt).not.toContain('SKILL.md');
+    expect(prompt).toContain('quote the <name> value verbatim');
   });
 
   test('falls back to installed skill ids when marketplace skill list is missing', () => {

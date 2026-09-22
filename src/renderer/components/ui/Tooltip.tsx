@@ -70,6 +70,12 @@ const Tooltip: React.FC<TooltipProps> = ({
     setIsVisible(false);
   }, []);
 
+  useEffect(() => {
+    if (disabled) {
+      hideTooltip();
+    }
+  }, [disabled, hideTooltip]);
+
   useEffect(() => () => {
     if (timeoutRef.current) {
       clearTimeout(timeoutRef.current);

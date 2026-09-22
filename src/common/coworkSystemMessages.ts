@@ -1,6 +1,10 @@
 export const CoworkSystemMessageKind = {
   ContextCompaction: 'context_compaction',
   ForkCompactionSummary: 'fork_compaction_summary',
+  // Left behind by resetRunningSessions() when the app died mid-turn. Distinct
+  // from an engine-side error: nothing failed, the process was restarted under
+  // the running turn and its tool result never came back (2026-09-21).
+  InterruptedTurn: 'interrupted_turn',
 } as const;
 export type CoworkSystemMessageKind =
   typeof CoworkSystemMessageKind[keyof typeof CoworkSystemMessageKind];

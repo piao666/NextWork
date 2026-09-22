@@ -26,6 +26,23 @@ export const ArtifactPreviewGlobeIcon: React.FC<{ className?: string }> = ({ cla
   </svg>
 );
 
+/**
+ * HTML / Markdown 的产物图标按设计稿走 public/iconImg 下的图片，其余类型仍用
+ * SVG 文件类型图标。键是不带点的扩展名（小写）。
+ */
+const IMAGE_ICON_FILE_BY_EXTENSION: Record<string, string> = {
+  html: 'htmlIcon.webp',
+  htm: 'htmlIcon.webp',
+  md: 'mdIcon.webp',
+};
+
+const getArtifactImageIconSrc = (fileName: string): string | null => {
+  const dotIndex = fileName.lastIndexOf('.');
+  if (dotIndex === -1) return null;
+  const file = IMAGE_ICON_FILE_BY_EXTENSION[fileName.slice(dotIndex + 1).toLowerCase()];
+  return file ? `${import.meta.env.BASE_URL}iconImg/${file}` : null;
+};
+
 export interface ArtifactPreviewIdentityProps {
   artifact: Artifact;
   descriptor?: PreviewCardDescriptor;
@@ -65,10 +82,18 @@ const ArtifactPreviewIdentity: React.FC<ArtifactPreviewIdentityProps> = ({
   const resolvedTitleClassName = titleClassName ?? 'truncate text-sm font-medium text-foreground';
   const resolvedSubtitleClassName = subtitleClassName ?? 'mt-0.5 truncate text-xs text-secondary';
 
+  const imageIconSrc = getArtifactImageIconSrc(descriptor.iconFileName);
   const icon = (
     <div className={resolvedIconContainerClassName}>
       {usesGlobeIcon ? (
         <ArtifactPreviewGlobeIcon className={`${resolvedIconClassName} text-primary`} />
+      ) : imageIconSrc ? (
+        <img
+          src={imageIconSrc}
+          alt=""
+          className={`${resolvedIconClassName} object-contain`}
+          draggable={false}
+        />
       ) : (
         <FileTypeIcon fileName={descriptor.iconFileName} className={resolvedIconClassName} />
       )}

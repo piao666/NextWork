@@ -154,6 +154,9 @@ describe('isLongTaskShaped · null 兜底门闸（0913 §九）', () => {
     '请分析这份用户增长数据并给出结论',
     '帮我生成一个ppt文件', // 0916 实测：11 字符，null 后曾卡在 12 字长度门外跑 flash
     '制作ppt', // 短显式命令：动词+名词同现
+    '给我产出一个pdf文件', // 0921 实测漏词：'产出' 不在词表 → 同一会话 ppt 那轮升档、pdf 这轮掉 flash
+    '输出一份报告', // 同族补词
+    '做个表格', // 同族补词
   ])('长任务形态「%s」→ true（null 时保守升 strong）', (prompt) => {
     expect(isLongTaskShaped(prompt)).toBe(true);
   });
@@ -164,6 +167,8 @@ describe('isLongTaskShaped · null 兜底门闸（0913 §九）', () => {
     '这个ppt不错', // 短消息只有名词无任务动词（裸提及不升档）
     '北京今天天气怎么样？', // 纯主题提问：天气不在词表且长度不足
     '这部电影演得真不错，你觉得主演的表现如何呢', // 长度够但无任务动词/交付物名词
+    '产出的数据不错', // 补词后仍受名词臂约束：有动词无交付物名词
+    '这个pdf文件做得挺好', // 有名词+"做"，但"做得"不是补词里的命令形态
   ])('非任务形态「%s」→ false（null 时保持 default）', (prompt) => {
     expect(isLongTaskShaped(prompt)).toBe(false);
   });

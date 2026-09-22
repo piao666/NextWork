@@ -195,6 +195,7 @@ import type { ShellOpenFailureReason as ShellOpenFailureReasonType } from '../sh
 import { type ShellGetBrowserAppsInput, ShellIpc, ShellOpenFailureReason } from '../shared/shell/constants';
 import { AgentManager } from './agentManager';
 import { APP_NAME, APP_USER_MODEL_ID, DB_FILENAME, DEEP_LINK_PROTOCOLS, PRODUCT_NAME } from './appConstants';
+import { applyMacAppMenu } from './appMenu';
 import { createLocalFileProtocolResponse } from './artifactLocalFileProtocol';
 import { authQuotaGateStateFromQuota, AuthSubscriptionStatus, createDefaultAuthQuotaGateState, normalizeAuthQuota } from './authQuota';
 import { type AutoLaunchStatus, getAutoLaunchStatus, isAutoLaunched, setAutoLaunchEnabled } from './autoLaunchManager';
@@ -275,13 +276,14 @@ import {
   isAutoFailoverEnabled,
   normalizeModelIdForFailover,
   resolveNextAutoFailoverModel,
+  resolveStrongTierModel,
+  resolveTierForModel,
 } from './libs/agentEngine/coworkAutoFailover';
 import type { DirectChannelStatus } from './libs/agentEngine/directCoworkChannel';
 import { DirectCoworkChannel } from './libs/agentEngine/directCoworkChannel';
 import {
   classifyDirectComplexityRace,
   DEFAULT_CLASSIFY_TIMEOUT_MS,
-  DIRECT_STRONG_TIER_MODEL,
   type DirectClassification,
   isEngineRouteTierEnabled,
   resolveClassifyExtraBody,
@@ -2898,6 +2900,26 @@ const resolveSessionWorkingDirectory = (options: { cwd?: string; agentId?: strin
   return resolveAgentDefaultWorkingDirectory(options.agentId);
 };
 
+/**
+ * 会话归属的 agent 必须是真实存在的数字员工。数字员工被删掉之后，renderer 记忆里的
+ * currentAgentId（以及已经落库的会话记录）仍可能指着它的 id，于是新会话落库成孤儿
+ * 会话，引擎随后打 model patch 时必然失败 —— 2026-09-21 线上那句
+ * `Session patch failed unexpectedly. Retry the request.` 就是这么来的（真实异常：
+ * published model catalog owner did not identify one configured agent）。
+ * 这里按 store 现状归一：查不到的 agent 一律回落 main，宁可落到默认 agent，
+ * 也不让孤儿会话产生。
+ */
+const resolveKnownCoworkAgentId = (agentId?: string | null): string => {
+  const trimmed = agentId?.trim();
+  if (!trimmed || trimmed === AgentId.Main) return AgentId.Main;
+  try {
+    return getCoworkStore().getAgent(trimmed) ? trimmed : AgentId.Main;
+  } catch {
+    // store 还没就绪时不要武断改写归属，落到默认 agent 是安全解。
+    return AgentId.Main;
+  }
+};
+
 const NEW_USER_WELCOME_SESSION_ID_STORE_KEY = 'new_user_welcome_session_id';
 const NEW_USER_WELCOME_CONTENT_MAX_LENGTH = 4000;
 
@@ -4096,19 +4118,73 @@ const bindCoworkRuntimeForwarder = (): void => {
     }
   });
 
+  /**
+   * 把运行期错误补落成一条 system 消息。
+   *
+   * 引擎侧有几处错误落库（openclawRuntimeAdapter 的 emit('error') 前一行），但并非
+   * 所有失败路径都走到——用户实测：上游把模型关掉后那几轮报错，库里一条 system
+   * 都没有。renderer 那边只把错误放进内存（coworkService 的 onStreamError →
+   * dispatch(addMessage)），一旦会话消息重载（切模型触发 reconcile、切走再回来、
+   * 刷新），内存那条就被库里的历史顶掉——用户看到的就是"报错记录被隐藏了"。
+   * 这里兜底写库，任何重载都能读回来。命中已有同文案错误时跳过，不与引擎自己那条重复。
+   */
+  const persistCoworkRunErrorMessage = (
+    store: ReturnType<typeof getCoworkStore>,
+    sessionId: string,
+    rawError: string,
+  ): CoworkMessage | null => {
+    const errorText = (rawError ?? '').trim();
+    if (!errorText) return null;
+    try {
+      const recent = store.getRecentConversationMessages(sessionId, 5);
+      const duplicated = recent.some((message) => {
+        if (message.type !== 'system') return false;
+        const metadataError = typeof message.metadata?.error === 'string'
+          ? message.metadata.error.trim()
+          : '';
+        return metadataError === errorText || message.content.trim() === errorText;
+      });
+      if (duplicated) return null;
+      return store.addMessage(sessionId, {
+        type: 'system',
+        content: errorText,
+        metadata: { error: errorText },
+      });
+    } catch (error) {
+      console.warn('[Cowork] failed to persist run error message:', error);
+      return null;
+    }
+  };
+
   runtime.on('error', (sessionId: string, error: string) => {
     mediaSelectionBySession.delete(sessionId);
     skinRuntimeController?.handleRuntimeError(sessionId);
     mediaReferencesBySession.delete(sessionId);
     // Mark session as error in store so the .catch() fallback can detect duplicates.
+    let persistedError: CoworkMessage | null = null;
     try {
-      getCoworkStore().updateSession(sessionId, { status: 'error' });
+      const store = getCoworkStore();
+      store.updateSession(sessionId, { status: 'error' });
+      persistedError = persistCoworkRunErrorMessage(store, sessionId, error);
     } catch {
       /* ignore */
     }
     const windows = BrowserWindow.getAllWindows();
     windows.forEach(win => {
       if (win.isDestroyed()) return;
+      // 先推这条已落库的错误消息（带库里真实 id），再推 error 事件：renderer 的
+      // onStreamError 有同文案去重（hasRecentMatchingErrorMessage），看到它就不会
+      // 再补一条只在内存里的重复消息。
+      if (persistedError) {
+        try {
+          win.webContents.send('cowork:stream:message', {
+            sessionId,
+            message: sanitizeCoworkMessageForIpc(persistedError),
+          });
+        } catch (sendError) {
+          console.error('Failed to forward persisted cowork error message:', sendError);
+        }
+      }
       win.webContents.send('cowork:stream:error', { sessionId, error });
     });
   });
@@ -5524,11 +5600,11 @@ const showSystemMenu = (position?: { x?: number; y?: number }) => {
 
   const isMaximized = mainWindow.isMaximized();
   const menu = Menu.buildFromTemplate([
-    { label: 'Restore', enabled: isMaximized, click: () => mainWindow.restore() },
-    { role: 'minimize' },
-    { label: 'Maximize', enabled: !isMaximized, click: () => mainWindow.maximize() },
+    { label: t('windowMenuRestore'), enabled: isMaximized, click: () => mainWindow.restore() },
+    { role: 'minimize', label: t('windowMenuMinimize') },
+    { label: t('windowMenuMaximize'), enabled: !isMaximized, click: () => mainWindow.maximize() },
     { type: 'separator' },
-    { role: 'close' },
+    { role: 'close', label: t('windowMenuClose') },
   ]);
 
   menu.popup({
@@ -6758,9 +6834,7 @@ if (!gotTheLock) {
     for (;;) {
       tried.push(modelRef);
       const next = resolveNextAutoFailoverModel({
-        tier: normalizeModelIdForFailover(modelRef) === DIRECT_STRONG_TIER_MODEL
-          ? 'strong'
-          : 'default',
+        tier: resolveTierForModel(modelRef),
         triedModels: tried,
         availableModelIds: getAutoFailoverAvailableModelIds(),
       });
@@ -8867,6 +8941,7 @@ const serverBaseUrl = getAppBackendBaseUrl();
           isDefaultText: readBooleanFlag(model.isDefaultText) ? 1 : 0,
           isDefaultImage: readBooleanFlag(model.isDefaultImage) ? 1 : 0,
           iconUrl: pickFirstString(model.iconUrl),
+          iconUrlDark: pickFirstString(model.iconUrlDark),
           group: pickFirstString(model.group),
           priceIndex: readFiniteNumber(model.priceIndex),
           sortOrder: readFiniteNumber(model.sortOrder),
@@ -9286,7 +9361,6 @@ const serverBaseUrl = getAppBackendBaseUrl();
 
   ipcMain.handle(HtmlShareIpc.UpdateFromArtifactFile, async (_event, input: unknown) => {
     let archivePath: string | undefined;
-    const timingReceivedAt = Date.now();
     try {
       const options = sanitizeUpdateFromArtifactFileInput(input);
       const clientSourceKey = buildArtifactShareClientSourceKey(options);
@@ -9298,36 +9372,6 @@ const serverBaseUrl = getAppBackendBaseUrl();
         remoteUrl: options.remoteUrl,
       });
       archivePath = packaged.archivePath;
-      console.log(
-        `[ShareTiming] ${options.shareId} update: packaged in ${Date.now() - timingReceivedAt}ms (${packaged.entryFile}, ${packaged.totalBytes} bytes)`,
-      );
-      let diskMtime = 0;
-      let diskSize = 0;
-      if (options.filePath) {
-        try {
-          const stat = await fs.promises.stat(options.filePath);
-          diskMtime = stat.mtimeMs;
-          diskSize = stat.size;
-        } catch {
-          // File may be missing; the upload will surface the error downstream.
-        }
-      }
-      console.log(
-        '[ShareUpdateDiag]',
-        JSON.stringify({
-          shareId: options.shareId,
-          sourceType: options.sourceType,
-          fileName: options.fileName,
-          filePath: options.filePath,
-          artifactId: options.artifactId,
-          contentLength: options.content ? options.content.length : undefined,
-          diskMtime,
-          diskSize,
-          archiveBytes: packaged.totalBytes,
-          sourceSha256: packaged.sourceSha256,
-          entryFile: packaged.entryFile,
-        }),
-      );
       const result = await updateHtmlShare(
         getShareApiBaseUrl(),
         getHtmlSharePublicBaseUrl(),
@@ -9346,9 +9390,6 @@ const serverBaseUrl = getAppBackendBaseUrl();
         },
       );
       rememberHtmlShareCode(clientSourceKey, options.shareId, result.shareCode);
-      console.log(
-        `[ShareTiming] ${options.shareId} update: upload+backend took ${Date.now() - timingReceivedAt}ms total, done`,
-      );
       return { ...result, warnings: packaged.warnings };
     } catch (error) {
       console.error('[HtmlShare] failed to update share from artifact file:', error);
@@ -9508,7 +9549,7 @@ const serverBaseUrl = getAppBackendBaseUrl();
     try {
       const id = sanitizeHtmlShareString(shareId, 'shareId', 64);
       return await deleteHtmlSharePermanently(
-        getServerApiBaseUrl(),
+        getShareApiBaseUrl(),
         fetchWithAuth,
         id,
       );
@@ -10665,6 +10706,9 @@ const serverBaseUrl = getAppBackendBaseUrl();
       },
     ) => {
       try {
+        // 数字员工可能刚被删掉，而 renderer 还记着它（见 resolveKnownCoworkAgentId）。
+        // 入口处先归一，后面的工作目录、model gate、落库、下发引擎用的是同一个值。
+        options.agentId = resolveKnownCoworkAgentId(options.agentId);
         const ipcStartedAtMs = Date.now();
         const requestAccountScope = getCurrentMediaAccountScope();
         console.log(
@@ -11084,6 +11128,24 @@ const engineWaitStartedAtMs = Date.now();
 // 主 agent：会话 cwd 由各会话自行维护（历史选择/会话内修改），不再被 agent 默认目录覆盖，
 // 否则改默认文件夹会连带改掉所有历史主对话、并让新建对话跟着历史会话走。
 const sessionAgentId = existingSession?.agentId?.trim() || 'main';
+        // 会话所属的数字员工已经被删掉：继续轮会拿这个不存在的 agent 去打 model patch，
+        // 引擎必然回 `Session patch failed unexpectedly`（2026-09-21 实测下来的报错）。
+        // 这种会话恢复不了（引擎侧 transcript 也绑在那个 agent 上），所以直接给出中文
+        // 原因，别让用户对着一个「重试」按钮反复点。
+        if (
+          existingSession
+          && sessionAgentId !== 'main'
+          && resolveKnownCoworkAgentId(sessionAgentId) !== sessionAgentId
+        ) {
+          console.warn(
+            `[Cowork] refusing to continue session ${options.sessionId}: `
+            + `agent ${sessionAgentId} no longer exists`,
+          );
+          return {
+            success: false,
+            error: t('coworkErrorAgentMissing'),
+          };
+        }
 if (sessionAgentId !== 'main') {
   const agentWorkingDir = getAgentManager().getAgent(sessionAgentId)?.workingDirectory?.trim();
   if (agentWorkingDir && existingSession && existingSession.cwd?.trim() !== agentWorkingDir) {
@@ -11741,10 +11803,15 @@ if (sessionAgentId !== 'main') {
       // agent default: the UI pre-fills new sessions/direct calls with the
       // agent's current model as modelOverride (CoworkView), which is a
       // remembered default, not a user decision.
-      // Strong-tier pick deepseek-v4-pro-0813 (domestic only, 0914 领导评审#1):
-      // measured gateway ttft 2.71s (vs flash 1.59s) — +1.1s first-token;
-      // qwen3.7-max 9.0s / glm-5 14.8s disqualified. g-5.5 was the faster pick
-      // (1.88s) but is GPT-5.5 (overseas) — excluded from auto mode.
+      // Strong-tier pick = the STRONG CHAIN HEAD (2026-09-21), no longer the
+      // frozen deepseek-v4-pro-0813 constant: the chain order decides which
+      // model complex turns run on, and a head retired server-side falls
+      // through to the next live candidate. Domestic only (0914 领导评审#1:
+      // auto mode never routes to overseas models). Chain-head history —
+      // deepseek-v4-pro-0813 measured gateway ttft 2.71s (vs flash 1.59s),
+      // qwen3.7-max 9.0s / glm-5 14.8s disqualified; g-5.5 was faster (1.88s)
+      // but is GPT-5.5 (overseas) and stays excluded.
+      const strongTierModel = resolveStrongTierModel(getAutoFailoverAvailableModelIds());
       let turnModelId = modelId;
       const requestModelOverride = request.modelOverride?.trim() || '';
       const agentDefaultModelRef = getAgentManager()
@@ -11763,14 +11830,18 @@ if (sessionAgentId !== 'main') {
         // never reach a retry turn: the conservative upgrade is the only
         // safety net for the null + long deliverable combination.
         const nullLongTaskFallback = !classification && !classifyRuleHit && isLongTaskShaped(prompt);
-        if ((wantsStrongTier || nullLongTaskFallback) && modelId !== DIRECT_STRONG_TIER_MODEL) {
-          turnModelId = DIRECT_STRONG_TIER_MODEL;
+        if (
+          (wantsStrongTier || nullLongTaskFallback)
+          && !!strongTierModel
+          && modelId !== strongTierModel
+        ) {
+          turnModelId = strongTierModel;
           directRouteUpgraded = true;
           if (nullLongTaskFallback) directRouteVia = 'null-fallback';
           console.log(
             `[CoworkDirect] route #${requestId} session=${sessionId} ` +
             `${wantsStrongTier ? classification?.complexity : 'null'}${nullLongTaskFallback ? ' nullFallback→strong' : ''}` +
-            ` → strong tier ${DIRECT_STRONG_TIER_MODEL}`,
+            ` → strong tier ${strongTierModel}`,
           );
         }
       }
@@ -11782,7 +11853,7 @@ if (sessionAgentId !== 'main') {
           ? Number(process.env.COWORK_DIRECT_CLASSIFY_TIMEOUT_MS)
           : DEFAULT_CLASSIFY_TIMEOUT_MS;
         const ledgerUpgrade: RoutingLedgerUpgrade[] | undefined = directRouteUpgraded
-          ? [{ ts: new Date().toISOString(), from: modelId, to: DIRECT_STRONG_TIER_MODEL, via: directRouteVia }]
+          ? [{ ts: new Date().toISOString(), from: modelId, to: strongTierModel, via: directRouteVia }]
           : undefined;
         appendRoutingLedgerEntry({
           ts: new Date().toISOString(),
@@ -11865,6 +11936,8 @@ if (sessionAgentId !== 'main') {
       },
     ): Promise<{ success: boolean; session?: CoworkSession; error?: string }> => {
       try {
+        // 同 'cowork:session:start'：agent 已经不存在的话，这条直连会话永远打不通模型。
+        options.agentId = resolveKnownCoworkAgentId(options.agentId);
         const prompt = stripNullChars(options?.prompt ?? '');
         if (!prompt.trim()) {
           return { success: false, error: 'direct_session_prompt_missing' };
@@ -16520,6 +16593,9 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       // Initialize main-process i18n from stored language before creating UI elements.
       const initLang = getStore().get<{ language?: string }>('app_config')?.language;
       setLanguage(initLang === 'en' ? 'en' : 'zh');
+      // macOS 的应用菜单是应用级的，窗口上的 setMenu(null) 管不到它：不显式设置就会
+      // 挂上 Electron 内置的英文默认菜单（Electron/File/Edit/View/Window）。
+      applyMacAppMenu({ productName: PRODUCT_NAME, isDev });
       // 窗口就绪后创建系统托盘
       createTray(() => mainWindow);
 
@@ -17020,6 +17096,13 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       getMetadata: key => store?.get(key),
       setMetadata: (key, value) => store?.set(key, value),
     });
+    // 清掉历史遗留的孤儿会话（挂在已删除数字员工上的那些）：它们没有归属、点进去也
+    // 打不通模型，引擎只会回 `Session patch failed unexpectedly`（2026-09-21 实测）。
+    try {
+      getCoworkStore().deleteOrphanAgentSessions();
+    } catch (error) {
+      console.warn('[Main] orphan session cleanup failed:', error);
+    }
     unsubscribeLibrarySessionChanges?.();
     unsubscribeLibrarySessionChanges = getCoworkStore().onSessionProjectionChanges(changes => {
       libraryIndexService?.notifySessionProjectionChanges(changes);
@@ -17569,12 +17652,13 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     );
     getStore().onDidChange<AppConfigSettings>('app_config', (newConfig, oldConfig) => {
       updateTitleBarOverlay();
-      // 仅在语言变更时刷新托盘菜单文本
+      // 仅在语言变更时刷新托盘菜单与应用菜单文本
       const currentLanguage = newConfig?.language;
       if (currentLanguage !== lastLanguage) {
         lastLanguage = currentLanguage;
         setLanguage(currentLanguage === 'en' ? 'en' : 'zh');
         updateTrayMenu(() => mainWindow);
+        applyMacAppMenu({ productName: PRODUCT_NAME, isDev });
       }
 
       const previousUseSystemProxy = oldConfig

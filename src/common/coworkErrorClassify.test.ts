@@ -47,7 +47,7 @@ test('auth: invalid authorization method', () => {
 });
 
 test('auth: provider names containing oauth are not enough to classify auth failure', () => {
-  expect(classifyError('Unknown model: qwen-oauth/qwen3.6-plus')).toBe('Unknown model: qwen-oauth/qwen3.6-plus');
+  expect(classifyError('Unknown model: qwen-oauth/qwen3.6-plus')).toBe('coworkErrorModelNotFound');
 });
 
 test('auth: invalid parameter mentioning max_completion_tokens is not OAuth', () => {
@@ -231,6 +231,10 @@ test('tool: write target directory missing', () => {
   expect(classifyError('Write failed: ENOENT: no such file or directory, open C:\\Users\\25512\\NextWork\\project\\index.html')).toBe('coworkErrorFileWriteFailed');
 });
 
+test('gateway: engine session transcript lock maps to the in-progress copy', () => {
+  expect(classifyError('⚠️ Agent failed before reply: session file locked (timeout 60000ms): pid=47378 alive=true')).toBe('coworkErrorSessionFileLocked');
+});
+
 // ==================== Content moderation ====================
 
 test('content: Qwen DataInspectionFailed', () => {
@@ -264,7 +268,7 @@ test('content: sensitive topic and blocked output', () => {
 
 test('content: schema errors are not treated as moderation failures', () => {
   expect(classifyError('LLM request failed: provider rejected the request schema or tool payload.')).toBe(
-    'LLM request failed: provider rejected the request schema or tool payload.',
+    'coworkErrorRequestParameterInvalid',
   );
 });
 
@@ -399,6 +403,37 @@ test('server: HTTP 502', () => {
 
 test('server: HTTP 503', () => {
   expect(classifyError('Request failed with status 503')).toBe('coworkErrorServerError');
+});
+
+// ==================== OpenClaw "LLM request failed" family ====================
+
+test('llm request failed: transport causes map to network copy', () => {
+  for (const message of [
+    'LLM request failed: connection refused by the provider endpoint.',
+    'LLM request failed: network connection was interrupted.',
+    'LLM request failed: network connection error.',
+    'LLM request failed: provider reported a network error.',
+    'LLM request failed: DNS lookup for the provider endpoint failed.',
+    'LLM request failed: the provider endpoint is unreachable from this host.',
+    'LLM request failed: proxy or tunnel configuration blocked the provider request.',
+    'LLM request failed: TLS certificate validation rejected the provider endpoint.',
+  ]) {
+    expect(classifyError(message)).toBe('coworkErrorNetworkError');
+  }
+});
+
+test('llm request failed: provider-side failures map to server copy', () => {
+  expect(classifyError('LLM request failed: provider returned an internal error.')).toBe('coworkErrorServerError');
+  expect(classifyError('LLM request failed: provider returned an invalid streaming response. Please try again.')).toBe('coworkErrorServerError');
+});
+
+test('llm request failed: bare generic templates are localized, never passed through', () => {
+  expect(classifyError('LLM request failed.')).toBe('coworkErrorModelRequestFailed');
+  expect(classifyError('LLM request failed with an unknown error.')).toBe('coworkErrorModelRequestFailed');
+});
+
+test('llm request failed: a named timeout still wins over the generic family', () => {
+  expect(classifyError('LLM request timed out.')).toBe('coworkErrorModelResponseTimeout');
 });
 
 // ==================== Unrecognized errors (passthrough) ====================

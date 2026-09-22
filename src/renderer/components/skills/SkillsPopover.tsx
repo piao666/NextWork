@@ -1,5 +1,6 @@
 import { CheckIcon } from '@heroicons/react/24/outline';
 import React, { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useSelector } from 'react-redux';
 
 import { i18nService } from '../../services/i18n';
@@ -10,7 +11,6 @@ import {
 } from '../../services/skill';
 import { RootState } from '../../store';
 import { Skill } from '../../types/skill';
-import Cog6ToothIcon from '../icons/Cog6ToothIcon';
 import SearchIcon from '../icons/SearchIcon';
 
 interface SkillsPopoverProps {
@@ -25,6 +25,21 @@ interface SkillsPopoverProps {
   onMouseLeave?: () => void;
 }
 
+interface SkillTooltip {
+  description: string;
+  nameEn: string;
+  nameZh: string;
+  top: number;
+  left: number;
+}
+
+const customSkillIconColors = [
+  { backgroundColor: 'rgba(41, 74, 251, 0.1)', color: '#294AFB' },
+  { backgroundColor: 'rgba(13, 149, 97, 0.1)', color: '#0D9561' },
+  { backgroundColor: 'rgba(243, 127, 19, 0.1)', color: '#F37F13' },
+  { backgroundColor: 'rgba(243, 127, 19, 0.1)', color: '#F37F13' },
+] as const;
+
 const SkillsPopover: React.FC<SkillsPopoverProps> = ({
   isOpen,
   onClose,
@@ -37,34 +52,31 @@ const SkillsPopover: React.FC<SkillsPopoverProps> = ({
   onMouseLeave,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
-  const [maxListHeight, setMaxListHeight] = useState(256); // default max-h-64 = 256px
   const [i18nReady, setI18nReady] = useState(() => skillService.hasLocalizedSkillDescriptions());
   const [, setSkillNameTranslationTick] = useState(0);
+  const [skillTooltip, setSkillTooltip] = useState<SkillTooltip | null>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
-  const listRef = useRef<HTMLDivElement>(null);
-  /** 打开时全量列表的实际高度：搜索过滤（含空态）时用作列表区最小高度，弹层高度不变化 */
-  const lastListHeightRef = useRef<number | null>(null);
   const skills = useSelector((state: RootState) => state.skill.skills);
   const activeSkillIds = useSelector((state: RootState) => state.skill.activeSkillIds);
   const shouldUseFallbackDescription = i18nReady || i18nService.getLanguage() !== 'zh';
 
-  // Filter enabled skills based on search query
   const filteredSkills = skills
-    .filter(s => s.enabled && !isHiddenCSkill(s.id, s.name))
-    .filter(s => {
+    .filter(skill => skill.enabled && !isHiddenCSkill(skill.id, skill.name))
+    .filter((skill) => {
       const query = searchQuery.toLowerCase();
-      const searchable = skillService.getInstalledSkillSearchableText(s);
+      const searchable = skillService.getInstalledSkillSearchableText(skill);
       const description = shouldUseFallbackDescription
-        ? resolveInstalledSkillDescriptionSync(skillService.getLocalizedSkillDescription(s.id, s.name, s.description, s.descriptionZh))
+        ? resolveInstalledSkillDescriptionSync(skillService.getLocalizedSkillDescription(
+          skill.id,
+          skill.name,
+          skill.description,
+          skill.descriptionZh,
+        ))
         : '';
       return searchable.includes(query) || description.toLowerCase().includes(query);
     });
 
-  // Load localized skill descriptions from marketplace/localSkill metadata.
-  // 必须无条件触发：fetchMarketplaceSkills 内部有缓存，幂等；
-  // 不能依赖 hasLocalizedSkillDescriptions()，否则本地 kit 描述命中会跳过市场拉取，
-  // marketplaceCache 保持为空 → 已安装市场技能查不到 displayName.zh 的中文名。
   useEffect(() => {
     if (!isOpen) return;
     skillService.fetchMarketplaceSkills()
@@ -72,64 +84,23 @@ const SkillsPopover: React.FC<SkillsPopoverProps> = ({
       .catch(() => setI18nReady(true));
   }, [isOpen]);
 
-  // 双语列表：市场描述缓存落地后强制重渲染，让中文副标题出现
   useEffect(() => {
     if (!isOpen) return;
-    const unsubscribe = skillService.onNameTranslationsUpdated(() => {
+    return skillService.onNameTranslationsUpdated(() => {
       setSkillNameTranslationTick(tick => tick + 1);
     });
-    return unsubscribe;
   }, [isOpen]);
 
-  // Calculate available height and focus search input when popover opens
   useEffect(() => {
-    const updateMaxListHeight = () => {
-      if (!anchorRef.current) return;
-      const anchorRect = anchorRef.current.getBoundingClientRect();
-      const maxHeight = asSubmenu ? 300 : 256;
-      const minHeight = asSubmenu ? 180 : 120;
-      const availableHeight = asSubmenu
-        ? anchorRect.bottom - 72
-        // Available height = distance from top of viewport to anchor, minus padding for search bar (~120px) and some margin (~60px)
-        : anchorRect.top - 120 - 60;
-      // 矮窗口（≤680px，与 .cowork-home-content 的 max-height 媒体查询同一阈值）：
-      // 非子菜单列表默认只露两个技能项，按实测项高×2 收敛，第三项不再把输入区顶出屏幕。
-      const smallWindow = !asSubmenu && window.innerHeight <= 680;
-      let cap = maxHeight;
-      if (smallWindow) {
-        const firstItem = listRef.current?.querySelector('button');
-        const itemHeight = firstItem?.getBoundingClientRect().height;
-        cap = itemHeight ? itemHeight * 2 + 8 : 172; // + 列表 py-1（上下各 4px）
-      }
-      setMaxListHeight(Math.max(minHeight, Math.min(cap, availableHeight)));
-    };
-
-    if (isOpen) {
-      updateMaxListHeight();
-      // 弹层打开期间拖动窗口高度，可用空间变了要跟着重算，否则矮窗口下列表仍在原地卡住
-      window.addEventListener('resize', updateMaxListHeight);
-      if (autoFocusSearch && searchInputRef.current) {
-        setTimeout(() => searchInputRef.current?.focus(), 0);
-      }
+    if (isOpen && autoFocusSearch && searchInputRef.current) {
+      setTimeout(() => searchInputRef.current?.focus(), 0);
     }
     if (!isOpen) {
       setSearchQuery('');
-      lastListHeightRef.current = null;
+      setSkillTooltip(null);
     }
-    return () => window.removeEventListener('resize', updateMaxListHeight);
-  }, [isOpen, anchorRef, asSubmenu, autoFocusSearch]);
+  }, [isOpen, autoFocusSearch]);
 
-  // 记录全量列表高度作为弹层的固定列表高：只在未搜索时测量，一旦开始输入搜索词
-  // 就不再更新，列表区始终用打开时的完整高度，过滤出少数结果/空态时弹层高度不变。
-  // maxListHeight 要进依赖：open 时 setMaxListHeight 是异步提交的，若不在高度
-  // 落地后重测一次，子菜单形态会记录到旧上限(256)而实际列表有 300 → 结果区仍矮一截。
-  useEffect(() => {
-    if (isOpen && searchQuery === '' && filteredSkills.length > 0 && listRef.current) {
-      lastListHeightRef.current = listRef.current.offsetHeight;
-    }
-  }, [isOpen, searchQuery, filteredSkills.length, maxListHeight]);
-
-  // Handle click outside
   useEffect(() => {
     if (!isOpen) return;
 
@@ -147,7 +118,6 @@ const SkillsPopover: React.FC<SkillsPopoverProps> = ({
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, [isOpen, onClose, anchorRef]);
 
-  // Handle escape key
   useEffect(() => {
     if (!isOpen) return;
 
@@ -163,7 +133,6 @@ const SkillsPopover: React.FC<SkillsPopoverProps> = ({
 
   const handleSelectSkill = (skill: Skill) => {
     onSelectSkill(skill);
-    // Don't close popover to allow multi-selection
   };
 
   const handleManageSkills = () => {
@@ -171,124 +140,159 @@ const SkillsPopover: React.FC<SkillsPopoverProps> = ({
     onClose();
   };
 
+  const showSkillTooltip = (
+    event: React.MouseEvent<HTMLDivElement>,
+    nameEn: string,
+    nameZh: string,
+    description: string,
+  ) => {
+    const rect = event.currentTarget.getBoundingClientRect();
+    const tooltipHeight = 158;
+    const viewportPadding = 8;
+    setSkillTooltip({
+      nameEn,
+      nameZh,
+      description,
+      left: rect.right + 8,
+      top: Math.min(rect.top, window.innerHeight - tooltipHeight - viewportPadding),
+    });
+  };
+
   if (!isOpen) return null;
 
-  const popoverClassName = asSubmenu
-    ? 'absolute bottom-0 left-[calc(100%-1px)] z-[60] w-72 overflow-hidden rounded-xl border border-border bg-surface shadow-xl'
-    : 'absolute bottom-full left-0 z-50 mb-2 w-72 rounded-xl border border-border bg-surface shadow-xl';
-  const searchWrapperClassName = 'p-3 border-b border-border';
-  const searchInputClassName = 'w-full pl-9 pr-3 py-2 text-sm rounded-lg bg-surface dark:bg-[#1B1D27] text-foreground placeholder-secondary border border-border focus:outline-none focus:ring-2 focus:ring-primary';
-  const listClassName = 'overflow-y-auto py-1';
-  const listStyle: React.CSSProperties = {
-    maxHeight: `${maxListHeight}px`,
-    // 搜索过滤时空态靠打开时记录的完整高度撑住，弹层总高不塌缩；
-    // 但窗口矮时不得超过当前可用高度，否则 min-height 会盖过 max-height
-    // 把列表撑到 256px，弹层压住下面的输入框（max 与 min 同时存在时按大者渲染）。
-    minHeight: `${Math.min(lastListHeightRef.current ?? maxListHeight, maxListHeight)}px`,
-  };
-  const emptyStateClassName = 'px-4 py-6 text-center text-sm text-secondary';
+  const popoverPositionClassName = asSubmenu
+    ? 'absolute -top-[30px] left-[calc(100%-1px)] z-[60]'
+    : 'absolute bottom-full left-0 z-50 mb-2';
 
   return (
-    <div
-      ref={popoverRef}
-      data-skill-popover
-      className={popoverClassName}
-      role="menu"
-      onMouseEnter={onMouseEnter}
-      onMouseLeave={onMouseLeave}
-    >
-      {/* Search input */}
-      <div className={searchWrapperClassName}>
-        <div className="relative">
-          <SearchIcon className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-secondary" />
+    <>
+      <div
+        ref={popoverRef}
+        data-skill-popover
+        className={`${popoverPositionClassName} flex h-[474px] w-[320px] flex-col rounded-xl border-[0.5px] border-[#EAEAEA] bg-white px-2 py-3 shadow-[0_4px_12px_0_rgba(0,0,0,0.08)] dark:border-border dark:bg-surface`}
+        role="menu"
+        onMouseEnter={onMouseEnter}
+        onMouseLeave={onMouseLeave}
+      >
+        <div className="relative h-8 w-[304px] shrink-0">
+          <SearchIcon className="absolute left-2 top-1/2 h-4 w-4 -translate-y-1/2 text-[#868686] dark:text-secondary" />
           <input
             ref={searchInputRef}
             type="text"
             placeholder={i18nService.t('searchSkills')}
             value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            className={searchInputClassName}
+            onChange={event => setSearchQuery(event.target.value)}
+            className="h-8 w-full rounded-lg border-0 bg-[rgba(225,227,232,0.5)] py-0 pl-8 pr-3 text-sm text-[#181818] placeholder:text-[#868686] focus:outline-none focus:ring-0 dark:bg-white/[0.08] dark:text-foreground dark:placeholder:text-secondary"
           />
         </div>
-      </div>
 
-      {/* Skills list */}
-      <div ref={listRef} className={listClassName} style={listStyle}>
-        {filteredSkills.length === 0 ? (
-          <div className={emptyStateClassName}>
-            {i18nService.t('noSkillsAvailable')}
-          </div>
-        ) : (
-          filteredSkills.map((skill) => {
-            const isActive = activeSkillIds.includes(skill.id);
-            const nameParts = skillService.resolveInstalledSkillNameParts(skill);
-            const description = shouldUseFallbackDescription
-              ? resolveInstalledSkillDescriptionSync(skillService.getLocalizedSkillDescription(skill.id, skill.name, skill.description, skill.descriptionZh))
-              : '';
-            return (
-              <button
-                key={skill.id}
-                onClick={() => handleSelectSkill(skill)}
-                className={`w-full flex flex-col px-3 py-2.5 text-left transition-colors ${
-                  isActive ? 'dark:bg-primary/10 bg-primary/10' : 'hover:bg-primary/10 dark:hover:bg-[#242830]'
-                }`}
-              >
-                <div className="flex w-full items-start gap-3">
-                  <div
-                    className="mt-0.5 w-9 h-9 rounded-lg flex items-center justify-center flex-shrink-0"
-                    style={{ background: 'rgba(0, 135, 255, 0.1)' }}
+        <div className="mt-1.5 min-h-0 flex-1 overflow-x-hidden overflow-y-auto">
+          {filteredSkills.length === 0 ? (
+            <div className="px-4 py-6 text-center text-sm text-[#868686] dark:text-secondary">
+              {i18nService.t('noSkillsAvailable')}
+            </div>
+          ) : (
+            filteredSkills.map((skill, index) => {
+              const isActive = activeSkillIds.includes(skill.id);
+              const nameParts = skillService.resolveInstalledSkillNameParts(skill);
+              const description = shouldUseFallbackDescription
+                ? resolveInstalledSkillDescriptionSync(skillService.getLocalizedSkillDescription(
+                  skill.id,
+                  skill.name,
+                  skill.description,
+                  skill.descriptionZh,
+                ))
+                : '';
+              const customSkillIndex = filteredSkills
+                .slice(0, index)
+                .filter(candidate => !candidate.isOfficial)
+                .length;
+              const iconColors = customSkillIconColors[customSkillIndex % customSkillIconColors.length];
+              const secondaryText = [nameParts.zh, description].filter(Boolean).join(' / ');
+
+              return (
+                <div
+                  key={skill.id}
+                  className="h-[50px] w-full"
+                  onMouseEnter={event => showSkillTooltip(
+                    event,
+                    nameParts.en,
+                    nameParts.zh ?? '',
+                    description,
+                  )}
+                  onMouseLeave={() => setSkillTooltip(null)}
+                >
+                  <button
+                    onClick={() => handleSelectSkill(skill)}
+                    className={`flex h-[50px] w-full items-start gap-3 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-white/[0.08] ${
+                      isActive ? 'bg-[rgba(41,74,251,0.1)] dark:bg-primary/15' : ''
+                    }`}
                   >
-                    <i className="iconfont icon-ico_jineng" style={{ fontSize: 20, color: '#0087FF' }} />
-                  </div>
-                  <div className="min-w-0 flex-1 flex flex-col gap-0.5">
-                    <div className="flex items-center gap-2">
-                      <span className="text-sm font-medium truncate text-[#2B2B2B] dark:text-white">
+                    <span
+                      className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded text-[10px] font-medium leading-4"
+                      style={skill.isOfficial
+                        ? { backgroundColor: '#000000', color: '#FFFFFF' }
+                        : iconColors}
+                    >
+                      {skill.isOfficial
+                        ? '官'
+                        : (nameParts.en.trim().charAt(0) || skill.name.trim().charAt(0)).toUpperCase()}
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-sm font-medium leading-5 text-[#181818] dark:text-foreground">
                         {nameParts.en}
                       </span>
-                      {skill.isOfficial && (
-                        <span className="px-1.5 py-0.5 text-[10px] font-medium rounded bg-primary/10 text-primary flex-shrink-0">
-                          {i18nService.t('official')}
-                        </span>
-                      )}
-                    </div>
-                    {nameParts.zh && (
-                      <span className="truncate text-[#A5A5A5] dark:text-[#878B9F] dark:opacity-[0.65]" style={{ fontSize: 12, fontWeight: 'normal', lineHeight: '16px', display: 'flex', alignItems: 'center', letterSpacing: 0, fontVariationSettings: '"opsz" auto' }}>
-                        {nameParts.zh}
+                      <span className="mt-0.5 block truncate text-xs leading-4 text-[#868686] dark:text-secondary">
+                        {secondaryText}
+                      </span>
+                    </span>
+                    {isActive && (
+                      <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded bg-[#294AFB]">
+                        <CheckIcon className="h-3 w-3 text-white" strokeWidth={3} />
                       </span>
                     )}
-                  </div>
-                  {isActive && (
-                    <div
-                      className="mt-1 flex h-4 w-4 flex-shrink-0 items-center justify-center rounded"
-                      style={{ backgroundColor: '#294AFB' }}
-                    >
-                      <CheckIcon className="h-3 w-3 text-white" strokeWidth={3} />
-                    </div>
-                  )}
+                  </button>
                 </div>
-                {description && (
-                  <p className="text-xs text-secondary truncate mt-1">
-                    {description}
-                  </p>
-                )}
-              </button>
-            );
-          })
-        )}
-      </div>
+              );
+            })
+          )}
+        </div>
 
-      {!asSubmenu && (
-        <div className="border-t border-border">
+        <div className="mt-4 shrink-0 border-t border-[#EAEAEA] pt-1 dark:border-border">
           <button
             onClick={handleManageSkills}
-            className="w-full flex items-center justify-between px-4 py-3 text-sm text-foreground hover:bg-surface-raised transition-colors rounded-b-xl"
+            className="flex h-8 w-[304px] items-center gap-2 rounded-lg px-2 py-1.5 text-sm leading-5 text-[#181818] transition-colors hover:bg-[rgba(225,227,232,0.5)] dark:text-foreground dark:hover:bg-white/[0.08]"
           >
+            <i
+              className="iconfont icon-Nw_icon_jinengguanli flex h-4 w-4 shrink-0 items-center justify-center text-[#181818] dark:text-foreground"
+              style={{ fontSize: 16, lineHeight: 1 }}
+              aria-hidden="true"
+            />
             <span>{i18nService.t('manageSkills')}</span>
-            <Cog6ToothIcon className="h-4 w-4" style={{ color: '#6C7280' }} />
           </button>
         </div>
+      </div>
+
+      {skillTooltip && createPortal(
+        <div
+          role="tooltip"
+          className="pointer-events-none fixed z-[10001] w-[300px] overflow-y-auto rounded-2xl border-[0.5px] border-[#EAEAEA] bg-white p-3 shadow-[0_4px_12px_0_rgba(0,0,0,0.08)] dark:border-border dark:bg-surface"
+          style={{
+            left: skillTooltip.left,
+            top: skillTooltip.top,
+            maxHeight: window.innerHeight - skillTooltip.top - 8,
+          }}
+        >
+          <div className="truncate text-sm font-medium leading-5 text-[#181818] dark:text-foreground">
+            {skillTooltip.nameEn}
+          </div>
+          <div className="mt-0.5 break-words text-xs leading-4 text-[#868686] dark:text-secondary">
+            {[skillTooltip.nameZh, skillTooltip.description].filter(Boolean).join(' / ')}
+          </div>
+        </div>,
+        document.body,
       )}
-    </div>
+    </>
   );
 };
 

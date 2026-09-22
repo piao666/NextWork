@@ -79,6 +79,26 @@ test('unsafe markdown protocols are still stripped', () => {
   expect(safeUrlTransform('data:text/html;base64,PHNjcmlwdD4=')).toBe('');
 });
 
+test('inline image payloads survive the url whitelist', () => {
+  // Shared documents and generated markdown embed local pictures as data URLs.
+  // Dropping the scheme left the <img> with no src at all.
+  const png = `data:image/png;base64,${'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='}`;
+  expect(safeUrlTransform(png)).toBe(png);
+  expect(safeUrlTransform('data:image/svg+xml;base64,PHN2Zy8+')).toBe('data:image/svg+xml;base64,PHN2Zy8+');
+  // Non-image data payloads stay blocked.
+  expect(safeUrlTransform('data:application/pdf;base64,AAAA')).toBe('');
+});
+
+test('renders a data URL image with a non-empty src', () => {
+  const png =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, {
+    content: `![图标](${png})`,
+  }));
+
+  expect(html).toContain(`src="${png}"`);
+});
+
 test('assistant details markup is rendered as static content instead of a fake action', () => {
   const html = renderToStaticMarkup(React.createElement(MarkdownContent, {
     content: '<details><summary>查找技能目录中...</summary>尚未执行工具。</details>',

@@ -1,5 +1,6 @@
 import type { PublishingSubscriptionRecoveryMode } from '@shared/publishing/constants';
-import type { RefObject } from 'react';
+import type { FC, RefObject } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 
 import { i18nService } from '@/services/i18n';
 import type { Artifact } from '@/types/artifact';
@@ -9,7 +10,6 @@ import {
   type ArtifactFileShareIntent as ArtifactFileShareIntentValue,
   ArtifactFileSharePrimaryAction,
   getArtifactFileSharePrimaryAction,
-  isArtifactFileSharePermissionOptionDisabled,
 } from './artifactFileShareDialogModel';
 import {
   ArtifactFileSharePermission,
@@ -118,6 +118,40 @@ const CloseIcon = () => (
   </svg>
 );
 
+const RefreshIcon = () => (
+  <svg
+    width="14"
+    height="14"
+    viewBox="0 0 16 16"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.5"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <path d="M13.5 8a5.5 5.5 0 1 1-1.87-4.13" />
+    <path d="M13.5 2.5V6H10" />
+  </svg>
+);
+
+const LinkIcon = () => (
+  <svg
+    width="16"
+    height="16"
+    viewBox="0 0 16 16"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.5"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <path d="M6.6 9.4a2.6 2.6 0 0 0 3.68 0l2.12-2.12a2.6 2.6 0 0 0-3.68-3.68l-.7.7" />
+    <path d="M9.4 6.6a2.6 2.6 0 0 0-3.68 0L3.6 8.72a2.6 2.6 0 0 0 3.68 3.68l.7-.7" />
+  </svg>
+);
+
 const LoadingIndicator = () => (
   <span
     className="inline-block h-3.5 w-3.5 rounded-full border-2 border-primary/30 border-t-primary motion-safe:animate-spin"
@@ -125,7 +159,33 @@ const LoadingIndicator = () => (
   />
 );
 
-const PERMISSION_OPTIONS: ReadonlyArray<{
+const AccessSwitch: FC<{
+  checked: boolean;
+  disabled: boolean;
+  label: string;
+  onToggle: () => void;
+}> = ({ checked, disabled, label, onToggle }) => (
+  <button
+    type="button"
+    role="switch"
+    aria-checked={checked}
+    aria-label={label}
+    title={label}
+    disabled={disabled}
+    onClick={onToggle}
+    className={`inline-flex h-[22px] w-10 flex-shrink-0 items-center rounded-full transition-colors ${
+      disabled ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'
+    } ${checked ? 'bg-primary' : 'bg-gray-300 dark:bg-gray-600'}`}
+  >
+    <span
+      className={`h-[18px] w-[18px] rounded-full bg-white shadow transition-transform ${
+        checked ? 'translate-x-[20px]' : 'translate-x-[2px]'
+      }`}
+    />
+  </button>
+);
+
+const ACCESS_MODE_OPTIONS: ReadonlyArray<{
   value: ArtifactFileSharePermissionValue;
   labelKey: string;
 }> = [
@@ -136,10 +196,6 @@ const PERMISSION_OPTIONS: ReadonlyArray<{
   {
     value: ArtifactFileSharePermission.Code,
     labelKey: 'artifactFileShareCodeAccess',
-  },
-  {
-    value: ArtifactFileSharePermission.Stopped,
-    labelKey: 'artifactFileShareStopAccess',
   },
 ];
 
@@ -192,6 +248,24 @@ const ArtifactFileShareDialog = ({
   const displayedPermission = trialStatus.isExpired
     ? ArtifactFileSharePermission.Stopped
     : selectedPermission;
+  // 访问权限开关是「开放访问 / 停止访问」两态，开放时的具体方式由「访问方式」决定。
+  // 关掉后能否创建由 canCreate 兜底（Controller 侧已排除 Stopped），这里不再二次锁死。
+  const isAccessEnabled = displayedPermission !== ArtifactFileSharePermission.Stopped;
+  const lastEnabledPermissionRef = useRef<ArtifactFileSharePermissionValue>(
+    displayedPermission === ArtifactFileSharePermission.Stopped
+      ? ArtifactFileSharePermission.Public
+      : displayedPermission,
+  );
+  useEffect(() => {
+    if (displayedPermission !== ArtifactFileSharePermission.Stopped) {
+      lastEnabledPermissionRef.current = displayedPermission;
+    }
+  }, [displayedPermission]);
+  const handleAccessToggle = useCallback(() => {
+    onPermissionChange(
+      isAccessEnabled ? ArtifactFileSharePermission.Stopped : lastEnabledPermissionRef.current,
+    );
+  }, [isAccessEnabled, onPermissionChange]);
   const primaryAction = getArtifactFileSharePrimaryAction(
     intent,
     isReady,
@@ -270,91 +344,135 @@ const ArtifactFileShareDialog = ({
           </button>
         </div>
 
-        <div className="mt-3 rounded-xl bg-surface px-3 py-3">
-          <ArtifactPreviewIdentity artifact={artifact} />
+        <div className="mt-4 flex items-center gap-3 rounded-xl bg-surface px-3 py-2.5">
+          <ArtifactPreviewIdentity
+            artifact={artifact}
+            className="flex min-w-0 flex-1 items-center gap-3"
+            iconContainerClassName="flex h-9 w-9 flex-shrink-0 items-center justify-center"
+            iconClassName="h-9 w-9 object-contain"
+          />
+          {footerActions.showStandardActions
+            && isReady && intent === ArtifactFileShareIntent.Manage && showUpdateFile && (
+              <button
+                type="button"
+                onClick={onUpdateFile}
+                disabled={!canUpdateFile || Boolean(operation) || trialStatus.isExpired}
+                title={
+                  committedPermission === ArtifactFileSharePermission.Stopped
+                    ? t('htmlShareDisabledCannotUpdate')
+                    : undefined
+                }
+                className="inline-flex h-8 flex-shrink-0 items-center gap-1.5 rounded-lg border border-border bg-background px-2.5 text-xs font-medium text-secondary transition-colors hover:bg-surface-raised hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <RefreshIcon />
+                {updateButtonLabel}
+              </button>
+            )}
         </div>
 
-        <div className="mt-5">
-          <div className="flex min-h-5 items-center gap-2">
-            <h3 className="text-sm font-semibold text-foreground">
-              {t('artifactFileShareAccessPermission')}
-            </h3>
-            {(trialStatus.isExpired || stoppedNotice) && (
-              <span className="text-xs font-medium text-red-500" role="status">
+        <div className="mt-5 flex items-center justify-between gap-3">
+          <h3 className="text-sm font-medium text-foreground">
+            {t('artifactFileShareAccessPermission')}
+          </h3>
+          <AccessSwitch
+            checked={isAccessEnabled}
+            disabled={permissionDisabled}
+            label={t('artifactFileShareAccessPermission')}
+            onToggle={handleAccessToggle}
+          />
+        </div>
+
+        <div
+          id="artifact-file-share-dialog-description"
+          className="mt-2 min-h-5 text-xs leading-5 text-muted"
+        >
+          {isPreparing && (
+            <span className="inline-flex items-center gap-2" role="status">
+              <LoadingIndicator />
+              {message || t('artifactFileSharePreparing')}
+            </span>
+          )}
+          {!isPreparing && isPermissionUpdating && !error && (
+            <span role="status">{t('htmlShareAccessModeUpdating')}</span>
+          )}
+          {!isPreparing && isCreating && !error && (
+            <span role="status">{t('artifactFileShareCreating')}</span>
+          )}
+          {!isPreparing && isUpdatingFile && !error && (
+            <span className="inline-flex items-center gap-2" role="status">
+              <LoadingIndicator />
+              {t('htmlShareUpdatingFileHint')}
+            </span>
+          )}
+          {!isPreparing && error && (
+            <span className="text-red-500" role="alert">
+              {error}
+            </span>
+          )}
+          {!isPreparing && !error && !isPermissionUpdating && !isCreating && !isUpdatingFile && message && (
+            <span role="status">{message}</span>
+          )}
+          {!isPreparing && !error && !message && shareCodeUnavailable && (
+            <span>{t('htmlShareCodeUnavailable')}</span>
+          )}
+          {!isPreparing && !error && !message && !shareCodeUnavailable
+            && (trialStatus.isExpired || stoppedNotice) && (
+              <span className="font-medium text-red-500" role="status">
                 {trialStatus.isExpired ? t('htmlShareStoppedNotice') : stoppedNotice}
               </span>
             )}
-          </div>
+          {!isPreparing && !error && !message && !shareCodeUnavailable
+            && !trialStatus.isExpired && !stoppedNotice && (
+              <span role="status">
+                {isAccessEnabled
+                  ? displayedPermission === ArtifactFileSharePermission.Code
+                    ? t('htmlShareAccessModeCodeHint')
+                    : t('htmlShareAccessModePublicHint')
+                  : intent === ArtifactFileShareIntent.Create
+                    ? t('artifactFileShareEnableToCreateHint')
+                    : t('htmlShareAvailabilityClosedHint')}
+              </span>
+            )}
+        </div>
 
-          <div
-            className="mt-3 flex flex-wrap items-center gap-x-5 gap-y-3"
-            role="radiogroup"
-            aria-label={t('artifactFileShareAccessPermission')}
-          >
-            {PERMISSION_OPTIONS.map(option => {
-              const isSelected = displayedPermission === option.value;
-              const isPending = isPermissionUpdating && displayedPermission === option.value;
-              const isOptionDisabled =
-                permissionDisabled ||
-                isArtifactFileSharePermissionOptionDisabled(intent, option.value);
-              return (
-                <label
-                  key={option.value}
-                  className={`inline-flex min-h-10 items-center gap-2 text-sm transition-colors ${
-                    isOptionDisabled
-                      ? 'cursor-not-allowed text-muted'
-                      : 'cursor-pointer text-foreground'
-                  }`}
-                >
-                  <input
-                    type="radio"
-                    name="artifact-file-share-permission"
-                    value={option.value}
-                    checked={isSelected}
-                    disabled={isOptionDisabled}
-                    onChange={() => onPermissionChange(option.value)}
-                    className="h-4 w-4 accent-primary"
-                  />
-                  <span>{t(option.labelKey)}</span>
-                  {isPending && <LoadingIndicator />}
-                </label>
-              );
-            })}
-          </div>
-
-          <div
-            id="artifact-file-share-dialog-description"
-            className="mt-3 min-h-5 text-xs leading-5 text-muted"
-          >
-            {isPreparing && (
-              <span className="inline-flex items-center gap-2" role="status">
-                <LoadingIndicator />
-                {message || t('artifactFileSharePreparing')}
-              </span>
-            )}
-            {!isPreparing && isPermissionUpdating && !error && (
-              <span role="status">{t('htmlShareAccessModeUpdating')}</span>
-            )}
-            {!isPreparing && isCreating && !error && (
-              <span role="status">{t('artifactFileShareCreating')}</span>
-            )}
-            {!isPreparing && isUpdatingFile && !error && (
-              <span className="inline-flex items-center gap-2" role="status">
-                <LoadingIndicator />
-                {t('htmlShareUpdatingFileHint')}
-              </span>
-            )}
-            {!isPreparing && error && (
-              <span className="text-red-500" role="alert">
-                {error}
-              </span>
-            )}
-            {!isPreparing && !error && !isPermissionUpdating && !isCreating && !isUpdatingFile && message && (
-              <span role="status">{message}</span>
-            )}
-            {!isPreparing && !error && !message && shareCodeUnavailable && (
-              <span>{t('htmlShareCodeUnavailable')}</span>
-            )}
+        <div className="mt-4 border-t border-border pt-4">
+          <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3">
+            <h3 className="text-sm font-medium text-foreground">
+              {t('htmlShareAccessMode')}
+            </h3>
+            <div
+              className="flex flex-wrap items-center gap-x-5 gap-y-2"
+              role="radiogroup"
+              aria-label={t('htmlShareAccessMode')}
+            >
+              {ACCESS_MODE_OPTIONS.map(option => {
+                const isSelected = displayedPermission === option.value;
+                const isPending = isPermissionUpdating && displayedPermission === option.value;
+                const isOptionDisabled = permissionDisabled || !isAccessEnabled;
+                return (
+                  <label
+                    key={option.value}
+                    className={`inline-flex items-center gap-2 text-sm transition-colors ${
+                      isOptionDisabled
+                        ? 'cursor-not-allowed text-muted'
+                        : 'cursor-pointer text-foreground'
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="artifact-file-share-permission"
+                      value={option.value}
+                      checked={isSelected}
+                      disabled={isOptionDisabled}
+                      onChange={() => onPermissionChange(option.value)}
+                      className="h-4 w-4 accent-primary"
+                    />
+                    <span>{t(option.labelKey)}</span>
+                    {isPending && <LoadingIndicator />}
+                  </label>
+                );
+              })}
+            </div>
           </div>
         </div>
 
@@ -370,32 +488,17 @@ const ArtifactFileShareDialog = ({
               </button>
             )}
           {footerActions.showStandardActions
-            && isReady && intent === ArtifactFileShareIntent.Manage && showUpdateFile && (
-              <button
-                type="button"
-                onClick={onUpdateFile}
-                disabled={!canUpdateFile || Boolean(operation) || trialStatus.isExpired}
-                title={
-                  committedPermission === ArtifactFileSharePermission.Stopped
-                    ? t('htmlShareDisabledCannotUpdate')
-                    : undefined
-                }
-                className="inline-flex h-10 min-w-[96px] items-center justify-center rounded-lg border border-border bg-background px-4 text-sm font-medium text-secondary transition-colors hover:bg-surface hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                {updateButtonLabel}
-              </button>
-            )}
-          {footerActions.showStandardActions
             && primaryAction === ArtifactFileSharePrimaryAction.Create && (
               <button
                 type="button"
                 onClick={onCreate}
                 disabled={!canCreate || Boolean(operation)}
-                className="inline-flex h-10 min-w-[104px] items-center justify-center rounded-lg bg-primary px-4 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-50"
+                className="inline-flex h-10 min-w-[104px] items-center justify-center gap-1.5 whitespace-nowrap rounded-lg bg-primary px-4 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-50"
               >
+                {!isCreating && <LinkIcon />}
                 {isCreating
                   ? t('artifactFileShareCreating')
-                  : t('artifactFileShareCreateAction')}
+                  : t('artifactFileShareCreateLink')}
               </button>
             )}
           {footerActions.showStandardActions

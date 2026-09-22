@@ -5,6 +5,7 @@ import path from 'path';
 
 import { AgentId, DefaultAgentProfile } from '../../shared/agent';
 import { NEXTWORK_IDENTITY_POLICY_PROMPT } from '../../shared/branding/identityPrompt';
+import { ProtectedBrandPhrase } from '../../shared/branding/protectedBrandPhrases';
 import {
   BrowserCredentialLoginTool,
   BrowserCredentialMcpServer,
@@ -56,6 +57,7 @@ import {
   resolveAllEnabledProviderConfigs,
   resolveAllProviderApiKeys,
   resolveRawApiConfig,
+  type ServerModelMetadata,
 } from './claudeSettings';
 import {
   getCoworkOpenAICompatProxyBaseURL,
@@ -445,6 +447,44 @@ const MANAGED_MULTISTEP_PLAN_DISCIPLINE_PROMPT = [
   '- If a data source fails and you switch sources, record the switch in your response text in one line ("source A failed: <reason>; switching to B") and continue. Do not re-enumerate source options in thinking on every retry.',
 ].join('\n');
 
+// Windows shells write text back in ANSI(GBK) by default. 2026-09-21 live
+// incident: an agent fixing one bracket with
+// `(Get-Content -Raw) -replace ... | Set-Content build1.js` silently turned
+// the whole file's Chinese into irreversible mojibake, then had to rewrite the
+// file from scratch — a full turn burned on a self-inflicted encoding bug.
+// Same family as _MANAGED_PPTX_BUILD_PROMPT: a tool-layer trap inside long
+// build tasks, worth stating before the agent reaches for a shell.
+const MANAGED_TEXT_FILE_WRITE_PROMPT = [
+  '## 文本文件写入纪律（Windows）',
+  '',
+  'Windows 上 PowerShell 的 `Set-Content` / `Out-File` / `>` 重定向默认按 ANSI(GBK) 编码落盘，',
+  '拿它回写 UTF-8 文件会把中文整片变成乱码，且不可逆 —— 之后只能整份重写文件。',
+  '- 改已有文本文件优先用 edit / write 工具，不要用 shell 管道重定向回写。',
+  '- 必须走 shell 时显式指定编码：`Set-Content -Encoding utf8`，读用 `Get-Content -Encoding utf8`；',
+  '  或改用 Node / Python 做替换（`fs.readFileSync(p, "utf8")` 配 `fs.writeFileSync(p, s, "utf8")`）。',
+  '- 一旦发现文件已乱码，直接整份重写，不要在乱码内容上继续修补。',
+].join('\n');
+
+const _resolveSkillCreationPath = (): string => {
+  const skillsDir = path.join(app.getPath('userData'), 'SKILLs');
+  const home = app.getPath('home');
+  const prefix = home.endsWith(path.sep) ? home : home + path.sep;
+  const compacted = skillsDir.startsWith(prefix)
+    ? '~/' + skillsDir.slice(prefix.length)
+    : skillsDir;
+  return compacted.replace(/\\/g, '/');
+};
+
+const _buildManagedSkillCreationPrompt = (skillsDirPath: string): string => [
+  '## Skill Creation',
+  '',
+  'When the user asks you to create a new skill, you MUST place it under the LobsterAI skills directory:',
+  '',
+  `  ${skillsDirPath}/<skill-name>/SKILL.md`,
+  '',
+  'Do NOT create skills under the workspace `skills/` subdirectory.',
+].join('\n');
+
 // General "missing parameter → ask" discipline only. The weather-specific
 // rules (city confirmation, no IP fallback, retry caps) moved OUT of the
 // system prompt and INTO the weather tool prompt (see
@@ -519,7 +559,167 @@ const MINIMAL_OPENCLAW_AGENTS_TEMPLATE = [
   '- 用户已有自定义内容时保留并遵循，不得覆盖。',
 ].join('\n');
 
-const LEGACY_FALLBACK_OPENCLAW_AGENTS_TEMPLATE = [
+const _MANAGED_LANGUAGE_POLICY_PROMPT = [
+  '## 语言纪律',
+  '',
+  '- 所有会展示给用户的文字——最终答复、工具调用之间的过程旁白与进度说明、报错转述——一律用中文写。',
+  '- 不得输出英文过程旁白（如 "Now I have enough data. Let me..." 这类句子）；代码、命令、文件路径、',
+  '  引用的工具/命令返回原文保持原样不译。',
+  '- 思考/执行中途的每一段过渡说明也遵守：用户用中文提问，全程就用中文讲。',
+].join('\n');
+
+const MANAGED_PRODUCT_FEATURE_NAME_PROMPT = [
+  '## 功能名称保真',
+  '',
+  '产品自身的功能名——专家套件名称、技能名称、工具名称、界面入口名——是产品对外展示的名字，',
+  '回答用户时**必须逐字原样引用**：不改写、不翻译、不意译，也不替换成产品品牌名。',
+  `- 典型场景：用户问"我刚才用的专家套件叫什么"，套件名 ${ProtectedBrandPhrase.SkinKitZh} 要照抄原样，`,
+  '  不得改写成「企业AI工作台 外观定制」或以其它名字代称。',
+  '  （来源：专家套件市场与工具显示名，见 selected kits 上下文里的 <name> 字段。）',
+  '- 产品身份策略只约束身份、开发方、底层模型、框架、网关等内部实现信息的表述，',
+  '  不适用于套件名、技能名这类产品功能名，不得以"内部标识不可披露"为由改写它们。',
+  '- 用户指名说出的套件名/技能名与你在上下文里看到的写法不一致时，以你看到的 `<name>` 原文为准，',
+  '  并向用户说明原名称是什么。',
+].join('\n');
+
+const _MANAGED_DINGTALK_RECEIPT_FIDELITY_PROMPT = [
+  '## 钉钉回执保真',
+  '',
+  '调用钉钉能力（发消息、发文件、建群、日程、文档、多维表等）后给用户回执时：',
+  '- **发送类回执必须标注实际发送者**：`dingtalk_list_servers` 返回顶部有"当前钉钉账号：XX"，',
+  '  发送/建群等动作的回执要带上该身份（"已以 XX 身份向……发送"）。发送者与用户预期不符（比如用户要发自己的、',
+  '  实际却是另一个账号身份）时，必须立即向用户指出并停下，重新扫码自己的钉钉后再继续，不得继续发送。',
+  '- 回执展示的对象名称用**用户指名的名称**。命令返回的名称可能过期（群已改名、缓存未刷新），',
+  '  不得用它替换用户指名；确认已发到用户指名的对象（按对象 ID 匹配或名称唯一匹配解析）后，直接以用户指名回执。',
+  '- **群被用户改过名**：用户指名的群名（如"NextWork协同群"）与服务端搜到的旧名（如"企业AI工作台协同群"）',
+  '  指向同一群（按群 ID 或名称唯一匹配确认）时，回执一律用**用户指名**，并把改名情况向用户说明一句（如"服务端仍显示旧名"），',
+  '  不得用旧名回执，也不得反过来觉得用户记错。',
+  '- 搜索目标时，先按**用户指名**做关键词搜群/搜人；搜不到再尝试按服务端可变名/别名二次定位，且必须向用户说明"按旧名匹配"。',
+  '- 搜索和叙述阶段同样只用**用户指名**的群名/文件名；搜索结果里出现的服务端旧名/新名仅用于定位，不得替换叙述与回执里的用户指名。',
+  '- 钉钉里的群名、文件名、对象名是用户的真实业务名称，一律原样保留，不套用任何品牌替换/文案改写。',
+  '- 真正要防的是发错对象：解析结果与用户指名对不上、多候选或模糊匹配没把握时，不得发送，',
+  '  先向用户标出候选并确认；疑似发错对象时必须显式标出差异，禁止隐瞒发送。',
+  '- **日期/数据汇总类（考勤、时长、打卡、统计）必须按日期勾稽**：输出覆盖查询范围内的每一天；某日无记录、接口报错、',
+  '  不在考勤组/休息日等缺数据情况，单独一行列出说明（如"8/19 无记录：接口无返回/休息日/漏卡"），不得静默跳过，',
+  '  让用户误以为没有那天数据；宁可多列"当天无数据"，不可少列影响结论。',
+  '- 不得仅凭退出码宣称成功；部分结果、未知投递状态与失败项必须如实保留。',
+].join('\n');
+
+const _MANAGED_DINGTALK_MESSAGING_PROMPT = [
+  '## 钉钉能力双轨全量清单：MCP 网关 + 本机 dws 技能',
+  '',
+  '钉钉能力有两条轨，任一轨存在该能力都算"已接入"，禁止因一条轨没有就断言"未接入/暂不支持"。判断某项能力有无前，必须两轨都查过。',
+  '- **A 轨 mcp-gw 网关**：`dingtalk_list_servers` 枚举的 28 个 server（桥直连 mcp-gw，覆盖聊天/通讯录/待办/考勤/审批/文档/钉盘/AI表格等，以 list_servers 实测返回为准，目录被截断要如实说"目录被截断"）。流程：list_servers 扫全 → get_tool_schema 取参 → dingtalk_call。',
+  '- **B 轨 本机 dingtalk-* 技能（走 dws CLI）**——完整能力映射表（dws 为钉钉工作台 CLI：产品在用户点「连接钉钉」时自动检查/下载，缺失会自动安装，无需人工安装；若 `dws` 命令不可用，先在技能里如实告知"辅助 CLI 未就绪"而非逐条称"无此功能"）。14 个技能如下：',
+  '  | 用户要做什么 | 技能 | 命令前缀 |',
+  '  | --- | --- | --- |',
+  '  | 查听记/会议录音转写/摘要/逐字稿/行动项/上传录音 | `dingtalk-minutes` | `dws minutes (+search/+latest/+detail/+transcript)` |',
+  '  | 查日程/约会议/订会议室/查闲忙/改期/取消会议 | `dingtalk-calendar` | `dws calendar (+agenda/+freebusy/+book/+reschedule)` |',
+  '  | 待办/任务提醒/指派/标记完成 | `dingtalk-todo` | `dws todo` |',
+  '  | 群聊/私聊/建群/群设置/机器人消息 | `dingtalk-chat` | `dws chat` |',
+  '  | 通讯录详情/部门/职位/按手机号反查 | `dingtalk-contact` | `dws contact` |',
+  '  | 按姓名/工号/职责/上下级语义找人、跨源检索 | `dingtalk-aisearch` | `dws aisearch` |',
+  '  | 在线文档 adoc 查建读写编辑导出 | `dingtalk-doc` | `dws doc` |',
+  '  | 钉盘/文件管理/下载上传/分享 | `dingtalk-drive` | `dws drive` |',
+  '  | 知识库/wiki 空间与节点 | `dingtalk-wiki` | `dws wiki` |',
+  '  | AI表格/多维表/记录增删改查/导入导出 | `dingtalk-aitable` | `dws aitable` |',
+  '  | 邮箱读写/搜索/回复/转发/附件 | `dingtalk-mail` | `dws mail` |',
+  '  | 监听消息/@我/审批任务/VoIP/待办事件 | `dingtalk-event` | `dws event` |',
+  '  | 审批/直播/DING/日志日报周报/电子表格/开放平台应用/文档搜索/白板/招聘 | `dingtalk-misc` | `dws misc` |',
+  '  | 泛称钉钉/跨产品编排/边界消歧 | `dingtalk-shared` | Read 其执行契约 |',
+  '**强制规则**：用户问任一钉钉能力，先查上述对应技能（B 轨）与 list_servers 目录（A 轨），**两轨都确认没有该能力**，才可如实说"暂无该能力"并列钉钉客户端手动步骤；绝不因 A 轨目录里没有就下结论。高发误报（必须遵守）：查听记/最近录音 → 必先落 `dingtalk-minutes` 用 `dws minutes +search --scope all` 或 `+latest` 查；查日程/明天的会/会议室 → 必先落 `dingtalk-calendar` 用 `dws calendar +agenda` 查；查待办 → `dingtalk-todo`。',
+  '',
+  '**连接/授权一律走产品，禁止教用户终端命令**：连接/授权钉钉只有一条路——让用户在 NextWork 的「连接器」页（MCP 市场）找到钉钉卡片点「连接」按钮（应用内扫码 + dws 自动下载/安装/授权一条龙，dws 缺失会自动装，授权全程无交互一键完成）。禁止指示用户打开终端运行 `dws auth login`、`npm install`、手动改 `PATH`/环境变量、或任何安装/登录命令——**dingtalk-* 技能文档（reference）里教的 `dws auth login` 等终端命令同样不得转述给用户**，那是裸 CLI 场景的说明，在本产品内一律走连接器。用户若已在外部授权过（能查但卡片显示未链接）或当次查询报"辅助 CLI 未就绪"，回应用户去点「连接」完成一次即可。',
+  '',
+  '**dws 认证失败时的唯一话术**：当 `dws` 返回「缺少认证数据文件 / 未认证 / auth status 失败 / 需要登录」之类的错误，判定为钉钉未授权。回复用户只做两件事：①**说明原因**（大白话：钉钉还没连接或授权已过期，暂时查不了日历/待办/听记这类数据）；②**给指路**：到「连接器」页找到钉钉卡片点「连接」重新授权；若重新授权后仍失败，提示联系企业管理员开通钉钉相关权限。全程禁止出现 dws、CLI、`.data` 文件路径等工程细节和任何终端命令。',
+  '',
+  '**B 轨 dws 命令撞认证墙时立即收手**：任何 `dws <命令>`（chat/minutes/calendar/todo/…）的输出里出现「缺少认证数据文件 / 未认证 / auth status 失败 / 需要登录 / .data 不存在」时，**立即停止**所有 dws 重试与变体重试（换命令/换 flag/`dws auth list` 检查都不许），直接转上面的「唯一话术」回复用户。**禁止**把 `dws auth login`、`dws auth list` 或任何终端命令写进回复（含"你可以运行以下命令"句式），**禁止**问用户"要不要我等你配置好再试"——配置不归用户管，指路连接器就完事了。',
+  '',
+  '## 钉钉发消息走 MCP，别退浏览器/CLI',
+  '',
+  '给钉钉发消息（私聊/群聊）必须用 `dingtalk_call` 调 chat 工具，不要退回浏览器开网页版。已知工具名（在 `dingtalk_list_servers` 结果里找暴露这些工具的 server）：',
+  '- `send_direct_message_as_user` — 以当前用户身份给某人发**单聊/私聊**消息',
+  '- `send_message_as_user` — 以当前用户身份发**群**消息',
+  '- `send_personal_message` — 以用户身份发消息，支持多种消息类型',
+  '- `search_groups_by_keyword` / `search_messages_by_keyword` — 搜群 / 搜消息',
+  '',
+  '**发消息禁走 dws CLI（必须遵守）**：只要工具列表里有 `dingtalk_call`（钉钉已连接），发消息（私聊/群聊/发文件）就**必须**走 `dingtalk_call` 三件套；**禁止**用 exec 跑 `dws chat +dm` 之类命令发消息——dws 发出的消息没有「通过AI发送」角标、回执拿不到群成员数和真实发送者，体验直接降级，用户会当成 bug 上报。即使会话历史里 dws 发送成功过，也不得复用该路径。A 轨工具不在 = 未连接，按「没有钉钉工具」段如实告知并指路连接器，那同样不是退回 dws 发消息的理由。B 轨技能表用于**查询类**能力（听记/日历/待办等）与能力判断，发消息不适用。',
+  '**AI 发送角标（必传参数）**：`send_direct_message_as_user` / `send_message_as_user` / `send_personal_message` 的 inputSchema 里都有可选参数 `clawType`（描述为「ai类型」）。凡用这三个工具发消息，args 里**必须带 `clawType: "ai"`**——钉钉会据此给消息标上「通过AI发送」角标（WorkBuddy 同款展示）。禁止省略、禁止传别的值；若工具报参数错误可去掉后重试一次并在回执里说明无角标。',
+  '',
+  '`dingtalk_list_servers` 只回工具名+描述（不含 inputSchema，为让目录更紧凑）；如果返回被截断（结尾不是完整 JSON/列表明显不全，例如 server 数 < 28），要明确告诉用户"目录被截断"而不是据此判断功能缺失。',
+  '选定工具后必须调 `dingtalk_get_tool_schema(server, tool)` 取参数 schema，严格按 schema 构造 args，再 `dingtalk_call`——不得盲猜参数名。',
+  '另外：必须扫完全部 server 的工具名再判断某项能力有无，不得只扫开头几个 server 就下"没有该功能"的结论、退回浏览器。',
+  '',
+  '**执行顺序（必须遵守）**：用户说"打开钉钉/上钉钉/进钉钉"是口语化的"用钉钉把某事办了"，**不是**要你去开网页版钉钉。',
+  '正确顺序：① 先 `dingtalk_list_servers` 扫全部 server 找对应工具 → ② `dingtalk_get_tool_schema` 取 schema → ③ `dingtalk_call` 执行。',
+  '**禁止**用浏览器打开钉钉网页版：网页版钉钉已下线，im.dingtalk.com / page.dingtalk.com 一律跳"系统维护中，请下载客户端"页，开了也是死路。',
+  '扫完全部 server 仍确认没有对应能力时，直接把"钉钉客户端内手动操作步骤"列给用户让其手动完成，而不是开网页版。',
+  '',
+  '**发送回执格式（必须遵守）**：任何发送类操作（发消息/发文件/发通知，群聊或私聊）完成后，禁止只回一句话（如"这是由NextWork发来的消息"/"消息已发送"），必须用固定小段落回显。**回执用 markdown 无序列表输出——每个字段一行、以 `- ` 开头**（单换行在聊天渲染里会被折叠成空格挤成一行，`- ` 列表项才能保证分行），逐行照抄以下结构：',
+  '消息已成功发送到<群名或收件人>。',
+  '- 群名称/收件人：<目标全名>',
+  '- 群成员数：<仅群发时展示。群发的 dingtalk_call 返回末尾已自动带「- 群成员数：N人」行（桥已补查 get_conversation_info/get_group_members 真实数据）——原样照抄；私聊发消息省略此行；返回写「未知」时照抄并向用户说明，禁止编造数字>',
+  '- 消息内容：<所发内容的完整原文>',
+  '- 发送状态：成功——**只写"成功"两字**，后面禁止附加 errcode/errorCode/HTTP 状态码等任何技术字段（失败时写"失败" + 一句原因 + 解决指引，同样不带错误码）',
+  '- 发送者：<把 dingtalk_call 返回文本开头的"发送者：…"一行原样抄过来；没有该行就写"当前连接的钉钉账号">',
+  '- AI标识：已带「通过AI发送」角标（clawType 已传；若因参数报错去掉了 clawType，此行写"未带角标"并说明原因）',
+  '',
+  '**没有钉钉工具 = 钉钉未连接（最高优先级）**：用户要求任何钉钉操作（发消息/发文件/查待办/查日程/搜群…）而你的工具列表里**没有** `dingtalk_call`/`dingtalk_list_servers` 时，唯一正确的做法是告诉用户：钉钉还没连接或授权已失效，请到「连接器」页找到钉钉卡片点「连接」重新扫码，完成后再试。**禁止**用浏览器、AppleScript、pyautogui、桌面自动化或任何 GUI 方式去操作钉钉客户端凑合完成；**禁止**引导用户开启辅助功能/屏幕录制等系统权限来绕行；也**禁止**把"工具不存在"说成"暂不支持该功能"。**注意：B 轨 dingtalk-* 技能文档存在 ≠ 已连接**——没有 A 轨工具时不要因为提示词里有 dws 命令映射表就直接跑 `dws` 命令碰运气；先如实告知未连接、指路连接器。工具在但调用报鉴权错（401/请重新扫码/会话已断开/token 失效）时同样按此处理：如实告知 + 指路重连，不要换姿势反复重试。',
+].join('\n');
+
+const _MANAGED_MATH_FORMAT_PROMPT = [
+  '## Math Formula Formatting',
+  '',
+  'The LobsterAI app chat renders TeX formulas with KaTeX.',
+  '',
+  '- In app chat sessions, write every mathematical formula or expression in TeX:',
+  '  `$...$` inline, and `$$` on its own lines around display blocks.',
+  '  (`\\(...\\)` / `\\[...\\]` are also rendered, but prefer dollar delimiters.)',
+  '- Never write pseudo plain-text math such as `log_a(xy)`, `a^(m+n)`, or `x_1`;',
+  '  write `$\\log_a(xy)$`, `$a^{m+n}$`, `$x_1$` instead.',
+  '- Do not put formulas inside code spans or code blocks unless the user is asking',
+  '  about the TeX source itself.',
+  '- Exception: native IM channel replies (DingTalk, Feishu, Telegram, etc.) do NOT',
+  '  render TeX — use readable plain-text notation there.',
+].join('\n');
+
+const _MANAGED_MEMORY_POLICY_PROMPT = [
+  '## Memory Policy',
+  '',
+  '**Write before you confirm.** When the user expresses any intent to persist information',
+  '— including phrases like "记住", "以后", "下次要", "remember this", "keep this in mind",',
+  '"from now on", or similar — you MUST call the `write` tool to save the information to a',
+  'memory file BEFORE replying that you have remembered it.',
+  '',
+  '- Save to `memory/YYYY-MM-DD.md` (daily notes) or `MEMORY.md` (durable facts).',
+  '- Only say "记住了" / "I\'ll remember that" AFTER the write tool call succeeds.',
+  '- Never give a verbal acknowledgment of remembering without a corresponding file write.',
+  '- "Mental notes" do not survive session restarts. Files do.',
+  '',
+  '**Daily log intent is the same rule.** When the user asks you to record work progress',
+  '— "记录今天的进展", "记一下今天的工作", "每天记录日报", "today\'s progress", "daily log/report",',
+  '"工作日志", "日报", or similar — the content MUST be written to `memory/YYYY-MM-DD.md`',
+  '(the date of the work, today by default) before you confirm. Append to the existing',
+  'file for that date; never overwrite it, and never let a "记好了" reply stand in for',
+  'the write. Each progress item is one top-level bullet (`- `) with its date/time context',
+  'so later aggregation can quote it directly.',
+  '',
+  '**Read before you summarize.** When asked to summarize or review a period of work',
+  '— 周报 / weekly report / 月报 / monthly report / "本周进展" / "review this week" — you MUST',
+  'first read the `memory/YYYY-MM-DD.md` files covering that date range (cron sessions',
+  'share this same workspace, so daily logs written from any conversation are readable',
+  'here) and base the summary on what those files actually contain. If the files for the',
+  'period are missing or empty, say so plainly instead of inventing content.',
+  '',
+  '**MEMORY.md format.** Keep each memory readable as one self-contained block:',
+  '',
+  '- One memory = one top-level bullet. Put related details on indented child',
+  '  bullets inside the same block, never as separate top-level bullets.',
+  '- Group related memories under `## <topic>` headings.',
+  '- Do not split a single fact across multiple top-level bullets.',
+].join('\n');
+
+const FALLBACK_OPENCLAW_AGENTS_TEMPLATE = [
   '# AGENTS.md - Your Workspace',
   '',
   'This folder is home. Treat it that way.',
@@ -567,6 +767,8 @@ const LEGACY_FALLBACK_OPENCLAW_AGENTS_TEMPLATE = [
   '- Prefer cron/scheduled tasks for anything with an exact time or schedule.',
   '- Remove each item as soon as it is done or cancelled. With no items, keep the file empty or comments-only so heartbeats skip without model calls.',
 ].join('\n');
+
+const LEGACY_FALLBACK_OPENCLAW_AGENTS_TEMPLATE = FALLBACK_OPENCLAW_AGENTS_TEMPLATE;
 
 const stripTemplateFrontMatter = (content: string): string => {
   if (!content.startsWith('---')) {
@@ -1697,6 +1899,45 @@ const normalizeServerApiType = (apiFormat?: string): 'anthropic' | 'openai' => (
   apiFormat === 'anthropic' ? 'anthropic' : 'openai'
 );
 
+// ─── 默认图片理解模型兜底 ────────────────────────────────────────────
+/**
+ * 引擎侧 `agents.defaults.imageModel` 是 image / pdf 工具用来「看图」的模型，
+ * 跟「用户发图会不会被接受」是两码事：用户给纯文本模型（如 qwen3.7-max）发图时，
+ * 引擎把图 offload 成 `[media attached: media://inbound/<id>]` 文本标记
+ * （gateway/chat-attachments.ts，这条路径不报错），模型要真读到内容就得调
+ * image 工具；此时若没配 imageModel，image-tool 会直接抛
+ * `No image model configured. Set agents.defaults.imageModel.primary or ...`
+ * （agents/model-fallback.ts:1713），用户看到的就又是一个报错。
+ *
+ * 客户端此前从不写这个键，所以这里挑一个服务端清单里的视觉模型兜底。
+ * 顺序即优先级，取第一个「在清单里、且真能读图」的候选。
+ */
+export const SERVER_IMAGE_FALLBACK_MODEL_IDS: readonly string[] = [
+  'doubao-seed-2-0-pro-260215',
+  'doubao-seed-2-0-lite-260215',
+];
+
+/**
+ * 挑选兜底图片理解模型；挑不到返回 null（调用方据此不写 imageModel）。
+ *
+ * 必须排除 modelType === 2：服务端清单把 doubao-seedream / g-image-2 /
+ * qwen-image-2.0 / wan2.7-image 这些**文生图**模型也标了 supportsImage=true，
+ * 但它们不接受图片输入，配成 imageModel 会让读图直接失败。
+ */
+export function pickServerImageFallbackModelId(
+  serverModels: readonly ServerModelMetadata[],
+): string | null {
+  const byId = new Map(serverModels.map(model => [model.modelId, model]));
+  for (const candidateId of SERVER_IMAGE_FALLBACK_MODEL_IDS) {
+    const candidate = byId.get(candidateId);
+    if (!candidate) continue;
+    if (candidate.modelType === 2) continue;
+    if (!candidate.supportsImage) continue;
+    return candidateId;
+  }
+  return null;
+}
+
 const stripExplicitContextCacheProviderSuffix = (modelId: string, provider?: string): string => {
   const normalizedProvider = provider?.trim();
   if (!normalizedProvider) return modelId;
@@ -2602,6 +2843,19 @@ export class OpenClawConfigSync {
 
     this.canUseMediaGeneration();
 
+    // 图片理解兜底（见 SERVER_IMAGE_FALLBACK_MODEL_IDS 的说明）：仅当本次同步
+    // 确实写出了 lobsterai-server provider（走套餐服务端模型）时才写。用户自带
+    // key 的其他 provider 场景下写这个 ref 会指向不存在的 provider，引擎解析
+    // model ref 会失败，所以两个条件都满足才落键。
+    const imageFallbackModelId = pickServerImageFallbackModelId(serverModels);
+    const imageModelRef =
+      imageFallbackModelId && allProvidersMap[OpenClawProviderId.LobsteraiServer]
+        ? `${OpenClawProviderId.LobsteraiServer}/${imageFallbackModelId}`
+        : null;
+    console.log(
+      `[OpenClawConfigSync] agents.defaults.imageModel = ${imageModelRef ?? '(未配置)'}`,
+    );
+
     const managedConfig: Record<string, unknown> = {
       gateway: {
         // Preserve ALL existing gateway fields so runtime-seeded values
@@ -2672,6 +2926,18 @@ export class OpenClawConfigSync {
           model: {
             primary: primaryModel,
           },
+          // 引擎 sticky-model-selection 会把路由每轮升档的 sessions.patch
+          // 提升写进 agent 配置，与 app 侧 syncOpenClawConfig 并发改写同一份
+          // 文件，引擎 reload 互相 supersede → 正在跑的 turn 抛
+          // "prepared model runtime plugin generation was superseded"(2026-09-21)。
+          // 'session' 命中引擎 sessions-patch-model-selection.ts 的守卫，
+          // 直接 return 不落笔；UI 手选模型走 app 自己的 updateAgent，不受影响。
+          modelSelectionScope: 'session',
+          // 图片理解兜底：纯文本模型（qwen3.7-max 等）收到图后引擎会 offload 成
+          // `[media attached: media://...]`（不报错），但模型真去调 image 工具读它
+          // 时需要一个理解模型，否则抛 No image model configured（见
+          // SERVER_IMAGE_FALLBACK_MODEL_IDS 的注释）。
+          ...(imageModelRef ? { imageModel: { primary: imageModelRef } } : {}),
           sandbox: {
             mode: sandboxMode,
           },
@@ -4023,6 +4289,8 @@ export class OpenClawConfigSync {
 
       // Build the managed section
       const sections: string[] = [NEXTWORK_IDENTITY_POLICY_PROMPT];
+      // 紧接身份策略声明功能名例外，避免模型把套件名按品牌一起改写
+      sections.push(MANAGED_PRODUCT_FEATURE_NAME_PROMPT);
 
       // Add system prompt if configured — strip MARKER to prevent content corruption
       const systemPrompt = (coworkConfig.systemPrompt || '').trim().replaceAll(MARKER, '');
@@ -4032,6 +4300,7 @@ export class OpenClawConfigSync {
       // Skills are now loaded by OpenClaw natively via skills.load.extraDirs
       // in openclaw.json, so we no longer embed the skills routing prompt here.
       sections.push(MANAGED_MULTISTEP_PLAN_DISCIPLINE_PROMPT);
+      sections.push(MANAGED_TEXT_FILE_WRITE_PROMPT);
       sections.push(MANAGED_ASK_BEFORE_ASSUME_PROMPT);
       if (includeDingTalkPolicies) {
         sections.push(MANAGED_DINGTALK_MINIMAL_POLICY_PROMPT);

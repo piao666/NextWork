@@ -9,6 +9,7 @@ import { PREVIEWABLE_ARTIFACT_TYPES } from '../../types/artifact';
 import type { CoworkMessage } from '../../types/cowork';
 import type { MarketplaceKit } from '../../types/kit';
 import type { Skill } from '../../types/skill';
+import type { AgentSelectorOption } from './AgentContextAvatar';
 import AssistantTurnBlock from './AssistantTurnBlock';
 import LazyRenderTurn from './LazyRenderTurn';
 import {
@@ -31,6 +32,8 @@ export interface ConversationTurnsViewProps {
   /** When true, hides re-edit buttons and other interactive elements */
   readOnly?: boolean;
   className?: string;
+  /** 每轮回复顶部的「头像+名字」头部行数据（微信式回复标识） */
+  headerAgent?: AgentSelectorOption | null;
   /** Optional render props for additional per-turn attributes (e.g., data-rail-index, data-export-role) */
   renderTurnWrapper?: (props: {
     turn: ReturnType<typeof buildConversationTurns>[number];
@@ -57,6 +60,7 @@ const ConversationTurnsView: React.FC<ConversationTurnsViewProps> = ({
   onReEdit,
   readOnly = false,
   className,
+  headerAgent = null,
   renderTurnWrapper,
 }) => {
   const displayItems = useMemo(() => buildDisplayItems(messages), [messages]);
@@ -76,6 +80,7 @@ const ConversationTurnsView: React.FC<ConversationTurnsViewProps> = ({
           showActivityIndicator
           showCopyButtons={false}
           isStreamingTurn
+          headerAgent={headerAgent}
         />
       </div>
     );
@@ -129,6 +134,7 @@ const ConversationTurnsView: React.FC<ConversationTurnsViewProps> = ({
                   showActivityIndicator={showActivityIndicator}
                   showCopyButtons={!isStreaming || !isLastTurn}
                   isStreamingTurn={isStreaming && isLastTurn}
+                  headerAgent={headerAgent}
                 />
               </div>
             )}

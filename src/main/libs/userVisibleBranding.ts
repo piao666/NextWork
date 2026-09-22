@@ -1,3 +1,9 @@
+import { replaceBrandedToolIdentifiers } from '../../shared/branding/brandedToolIdentifiers';
+import {
+  collectProtectedBrandPhraseRanges,
+  restoreProtectedBrandPhraseNames,
+} from '../../shared/branding/protectedBrandPhrases';
+
 const USER_VISIBLE_BRAND_REPLACEMENTS: Array<[RegExp, string]> = [
   [/\blobsterai-server\b/gi, '企业AI工作台'],
   [/\bLobsterAI\b/g, '企业AI工作台'],
@@ -99,29 +105,33 @@ const collectProtectedRanges = (text: string): ProtectedRange[] => {
   addRegexRanges(ranges, text, LOCAL_OPENCLAW_PATH_RE);
   addRegexRanges(ranges, text, LOCAL_ABSOLUTE_PATH_RE);
   addMarkdownLinkDestinationRanges(ranges, text);
+  // 专家套件名称等产品自有功能名不做品牌替换
+  ranges.push(...collectProtectedBrandPhraseRanges(text));
   return mergeRanges(ranges);
 };
 
-const applyBrandReplacements = (text: string): string => (
+const applyBrandReplacements = (text: string): string => restoreProtectedBrandPhraseNames(
   USER_VISIBLE_BRAND_REPLACEMENTS.reduce(
     (result, [pattern, replacement]) => result.replace(pattern, replacement),
     text,
-  )
+  ),
 );
 
 export function sanitizeUserVisibleBrandText(text: string): string {
-  if (!text) return '';
+  // 先处理工具标识符：它们常出现在行内代码里，会被下面的代码区间保护挡住。
+  const input = replaceBrandedToolIdentifiers(text);
+  if (!input) return '';
 
-  const protectedRanges = collectProtectedRanges(text);
-  if (protectedRanges.length === 0) return applyBrandReplacements(text);
+  const protectedRanges = collectProtectedRanges(input);
+  if (protectedRanges.length === 0) return applyBrandReplacements(input);
 
   let result = '';
   let cursor = 0;
   for (const range of protectedRanges) {
-    result += applyBrandReplacements(text.slice(cursor, range.start));
-    result += text.slice(range.start, range.end);
+    result += applyBrandReplacements(input.slice(cursor, range.start));
+    result += input.slice(range.start, range.end);
     cursor = range.end;
   }
-  result += applyBrandReplacements(text.slice(cursor));
+  result += applyBrandReplacements(input.slice(cursor));
   return result;
 }

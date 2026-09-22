@@ -44,6 +44,8 @@ describe('pricing catalog model mapping', () => {
         contextWindow: 1_000_000,
         costMultiplier: 1.6,
         moreModel: true,
+        iconUrl: 'https://example.com/model-light.png',
+        iconUrlDark: 'https://example.com/model-dark.png',
       },
     ]);
 
@@ -60,6 +62,8 @@ describe('pricing catalog model mapping', () => {
       contextWindow: 1_000_000,
       costMultiplier: 1.6,
       moreModel: true,
+      iconUrl: 'https://example.com/model-light.png',
+      iconUrlDark: 'https://example.com/model-dark.png',
     });
   });
 
@@ -107,6 +111,8 @@ describe('authenticated server model mapping', () => {
       maxTokens: 8_192,
       moreModel: true,
       accessible: true,
+      iconUrl: 'https://example.com/model-light.png',
+      iconUrlDark: 'https://example.com/model-dark.png',
     }]);
 
     expect(model).toMatchObject({
@@ -124,6 +130,8 @@ describe('authenticated server model mapping', () => {
       maxTokens: 8_192,
       moreModel: true,
       accessible: true,
+      iconUrl: 'https://example.com/model-light.png',
+      iconUrlDark: 'https://example.com/model-dark.png',
     });
   });
 });

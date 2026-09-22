@@ -1,3 +1,9 @@
+import { replaceBrandedToolIdentifiers } from '../../shared/branding/brandedToolIdentifiers';
+import {
+  collectProtectedBrandPhraseRanges,
+  restoreProtectedBrandPhraseNames,
+} from '../../shared/branding/protectedBrandPhrases';
+
 const BRAND_REPLACEMENTS: Array<[RegExp, string]> = [
   [/\bNextCLaw\b/g, '企业AI工作台'],
   [/\bNextClaw\b/g, '企业AI工作台'],
@@ -94,18 +100,21 @@ const collectProtectedRanges = (text: string): ProtectedRange[] => {
   addRegexRanges(ranges, text, LOCAL_PROTOCOL_URL_RE);
   addRegexRanges(ranges, text, LOCAL_ABSOLUTE_PATH_RE);
   addMarkdownLinkDestinationRanges(ranges, text);
+  // 专家套件名称等产品自有功能名不做品牌替换
+  ranges.push(...collectProtectedBrandPhraseRanges(text));
   return mergeRanges(ranges);
 };
 
-const applyBrandReplacements = (text: string): string => (
+const applyBrandReplacements = (text: string): string => restoreProtectedBrandPhraseNames(
   BRAND_REPLACEMENTS.reduce(
     (result, [pattern, replacement]) => result.replace(pattern, replacement),
     text,
-  )
+  ),
 );
 
 export const sanitizeBrandText = (value?: string | null): string => {
-  const normalized = value ?? '';
+  // 先处理工具标识符：它们常出现在行内代码里，会被下面的代码区间保护挡住。
+  const normalized = replaceBrandedToolIdentifiers(value ?? '');
   if (!normalized) return '';
 
   const protectedRanges = collectProtectedRanges(normalized);

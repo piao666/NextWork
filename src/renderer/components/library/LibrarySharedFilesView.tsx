@@ -1196,6 +1196,7 @@ setDeleteConfirmOpen(false);
       return;
     }
     if (result.success) {
+      showToast(i18nService.t('libraryShareDeleted'));
       onItemDeleted(item);
       return;
     }

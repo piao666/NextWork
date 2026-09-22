@@ -35,6 +35,7 @@ import {
   addSession,
   appendBtwEntry,
   appendSessions,
+  clearBtwComposerIfUnchanged,
   clearCurrentSession,
   clearPendingPermissions,
   deleteSession as deleteSessionAction,
@@ -115,7 +116,7 @@ const classifyError = (error: string): string => {
     ? normalized
     : classifyErrorKey(normalized);
   maybeHandleAuthError(key);
-  return resolveFriendlyCoworkErrorText({ error });
+  return resolveFriendlyCoworkErrorText({ error, localizeUnclassified: true });
 };
 
 const normalizeErrorText = (text: string): string => text.trim();
@@ -1382,6 +1383,14 @@ class CoworkService {
     options: CoworkBtwSubmitRequest & {
       displayQuestion?: string;
       selectedTextSnippets?: CoworkSelectedTextSnippet[];
+      /**
+       * 浮窗 composer 在提交瞬间的快照。问题一旦落进浮窗气泡就据此清空草稿
+       * 与胶囊；被拦在气泡之前（API 不可用、重复提交）则原样保留输入。
+       */
+      composerSnapshot?: {
+        draft: string;
+        selectedTextSnippetIds: string[];
+      };
     },
   ): Promise<boolean> {
     const cowork = window.electron?.cowork;
@@ -1431,6 +1440,17 @@ class CoworkService {
       status: CoworkBtwStatus.Pending,
       createdAt,
     }));
+    // 问题已经作为气泡进了浮窗，composer 就该清空 —— 清除不能挂在 IPC 返回
+    // 的 accepted 上：引擎侧拒绝（网关未就绪/会话不可用/run 冲突）同样会走到
+    // 这里，那时 accepted=false，草稿与胶囊会一直留在输入区，看起来像"发出去了
+    // 却没清"。守卫仍会保住用户在等待期间重新输入的内容。
+    if (options.composerSnapshot) {
+      store.dispatch(clearBtwComposerIfUnchanged({
+        sessionId: options.sessionId,
+        expectedDraft: options.composerSnapshot.draft,
+        expectedSelectedTextSnippetIds: options.composerSnapshot.selectedTextSnippetIds,
+      }));
+    }
     this.logDiagnostic(
       'debug',
       `[CoworkBtw] submitting run ${options.runId} for session ${options.sessionId}; chars=${question.length}`,

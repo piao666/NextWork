@@ -167,6 +167,19 @@ const SubagentDetailContent: React.FC<{
 
   const displayName = getSubagentDisplayName(subagent, agents);
 
+  // 回复区头部行（头像+名字）：优先取绑定的数字员工，取不到时用展示名兜底。
+  const headerAgent = useMemo(() => {
+    const matched = subagent.agentId
+      ? agents.find((agent) => agent.id === subagent.agentId)
+      : undefined;
+    if (matched) return matched;
+    return {
+      id: subagent.agentId?.trim() || subagent.id,
+      name: displayName,
+      icon: '',
+    };
+  }, [agents, subagent, displayName]);
+
   return (
     <div className="flex h-full min-h-0 flex-col overflow-hidden">
       <div className="flex h-12 shrink-0 items-center gap-3 border-b border-border px-3">
@@ -202,6 +215,7 @@ const SubagentDetailContent: React.FC<{
             messages={effectiveMessages}
             isStreaming={status === 'running'}
             readOnly
+            headerAgent={headerAgent}
             className="py-2"
           />
         )}

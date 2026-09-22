@@ -18,8 +18,10 @@ def validate_skill(skill_path):
     if not skill_md.exists():
         return False, "SKILL.md not found"
 
-    # Read and validate frontmatter
-    content = skill_md.read_text()
+    # Read and validate frontmatter. Windows reads text files as the locale
+    # codec (GBK) by default, which raises UnicodeDecodeError on any skill
+    # whose frontmatter or body contains non-ASCII — i.e. every Chinese skill.
+    content = skill_md.read_text(encoding='utf-8-sig')
     if not content.startswith('---'):
         return False, "No YAML frontmatter found"
 
@@ -38,8 +40,16 @@ def validate_skill(skill_path):
     except yaml.YAMLError as e:
         return False, f"Invalid YAML in frontmatter: {e}"
 
-    # Define allowed properties
-    ALLOWED_PROPERTIES = {'name', 'description', 'license', 'allowed-tools', 'metadata', 'compatibility'}
+    # Define allowed properties. On top of the upstream set, LobsterAI carries
+    # frontmatter that skillManager.ts reads (official/version/nameZh/
+    # descriptionZh) plus author metadata already present in shipped skills
+    # (homepage in weather, minCliVersion in youdaonote). Without these the
+    # upstream whitelist rejects every local skill.
+    ALLOWED_PROPERTIES = {
+        'name', 'description', 'license', 'allowed-tools', 'metadata', 'compatibility',
+        'official', 'version', 'nameZh', 'descriptionZh',
+        'homepage', 'minCliVersion',
+    }
 
     # Check for unexpected properties (excluding nested keys under metadata)
     unexpected_keys = set(frontmatter.keys()) - ALLOWED_PROPERTIES

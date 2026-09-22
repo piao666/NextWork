@@ -57,10 +57,13 @@ import {
   isPlanModeResponseComplete,
   isPlanModeSafeExecCommand,
   isSignificantAssistantStreamReset,
+  isStructuredToolFailure,
   normalizeOpenClawRuntimeErrorMessage,
   OPENCLAW_CHAT_SEND_PAYLOAD_SAFE_LIMIT_BYTES,
   OpenClawRuntimeAdapter,
   pickPersistedAssistantSegment,
+  resolveMaxConsecutiveToolErrors,
+  resolveMaxToolCallsPerTurn,
   resolveOpenClawRuntimeError,
   resolveOpenClawRuntimeErrorMessage,
   resolveOpenClawToolLoopErrorOverride,
@@ -268,7 +271,7 @@ test('plan mode treats OpenClaw failure finals as system errors instead of propo
   expect(session.status).toBe('error');
   expect(session.messages.some((message) => message.type === 'assistant')).toBe(false);
   const systemMessage = session.messages.find((message) => message.type === 'system');
-  expect(systemMessage?.content).toContain('session file locked');
+  expect(systemMessage?.content).toContain('任务在执行');
   expect(systemMessage?.content).not.toContain('<proposed_plan>');
   expect(adapter.activeTurns.has(session.id)).toBe(false);
 });
@@ -890,13 +893,13 @@ test('resolveOpenClawRuntimeErrorMessage prefers safe metadata over stale quota 
   expect(consumeRecentOpenClawTokenProxyQuotaError()).toBeNull();
 });
 
-test('resolveOpenClawRuntimeErrorMessage keeps generic error when safe metadata is unclassified', () => {
+test('resolveOpenClawRuntimeErrorMessage localizes the generic error when safe metadata is unclassified', () => {
   expect(resolveOpenClawRuntimeErrorMessage('LLM request failed.', {
     provider: 'minimax',
     model: 'MiniMax-M2.7',
     providerRuntimeFailureKind: 'unclassified',
     rawErrorPreview: 'provider returned a surprising response',
-  })).toBe('LLM request failed.');
+  })).toContain('模型请求失败');
 });
 
 test('buildOpenClawRuntimeErrorDetail preserves safe metadata behind the normalized copy', () => {
@@ -1930,6 +1933,56 @@ test('resolveToolEventIsError reads nested tool result errors', () => {
   expect(resolveToolEventIsError({ isError: true })).toBe(true);
   expect(resolveToolEventIsError({ isError: false, result: { isError: true } })).toBe(true);
   expect(resolveToolEventIsError({ isError: false, result: { isError: false } })).toBe(false);
+});
+
+test('runaway breaker tolerates long successful turns and catches failure streaks', () => {
+  // The old flat 60-call cap killed legitimate long tasks (2026-09-21
+  // mid-autumn PPT case); the honest runaway signal is a failure streak.
+  expect(resolveMaxToolCallsPerTurn()).toBe(500);
+  expect(resolveMaxConsecutiveToolErrors()).toBe(12);
+
+  const previousCallsCap = process.env.COWORK_MAX_TOOL_CALLS_PER_TURN;
+  const previousErrorCap = process.env.COWORK_MAX_CONSECUTIVE_TOOL_ERRORS;
+  try {
+    process.env.COWORK_MAX_TOOL_CALLS_PER_TURN = '1200';
+    process.env.COWORK_MAX_CONSECUTIVE_TOOL_ERRORS = '5';
+    expect(resolveMaxToolCallsPerTurn()).toBe(1200);
+    expect(resolveMaxConsecutiveToolErrors()).toBe(5);
+    // Garbage and non-positive overrides fall back to the defaults instead of
+    // disabling the guard.
+    process.env.COWORK_MAX_TOOL_CALLS_PER_TURN = 'nope';
+    process.env.COWORK_MAX_CONSECUTIVE_TOOL_ERRORS = '0';
+    expect(resolveMaxToolCallsPerTurn()).toBe(500);
+    expect(resolveMaxConsecutiveToolErrors()).toBe(12);
+  } finally {
+    if (previousCallsCap === undefined) delete process.env.COWORK_MAX_TOOL_CALLS_PER_TURN;
+    else process.env.COWORK_MAX_TOOL_CALLS_PER_TURN = previousCallsCap;
+    if (previousErrorCap === undefined) delete process.env.COWORK_MAX_CONSECUTIVE_TOOL_ERRORS;
+    else process.env.COWORK_MAX_CONSECUTIVE_TOOL_ERRORS = previousErrorCap;
+  }
+});
+
+test('isStructuredToolFailure mirrors the engine tool-result failure contract', () => {
+  // Mirrors openclaw/src/agents/tool-result-error.ts — the engine treats these
+  // as failures even when the event's isError flag stays false.
+  expect(isStructuredToolFailure({ details: { ok: false } })).toBe(true);
+  expect(isStructuredToolFailure({ details: { success: false } })).toBe(true);
+  expect(isStructuredToolFailure({ details: { status: 'timed_out' } })).toBe(true);
+  expect(isStructuredToolFailure({ details: { status: 'blocked' } })).toBe(true);
+  expect(isStructuredToolFailure({ details: { timedOut: true } })).toBe(true);
+  expect(isStructuredToolFailure({ details: { error: 'connect ETIMEDOUT' } })).toBe(true);
+  expect(isStructuredToolFailure({ details: { exitCode: 1 } })).toBe(true);
+
+  // A failing status that also declares success stays a success (engine rule).
+  expect(isStructuredToolFailure({ details: { status: 'completed' } })).toBe(false);
+  expect(isStructuredToolFailure({ details: { status: 'error', ok: true } })).toBe(false);
+  expect(isStructuredToolFailure({ details: {} })).toBe(false);
+  expect(isStructuredToolFailure({ details: { exitCode: 0 } })).toBe(false);
+  expect(isStructuredToolFailure({ details: { status: 'completed', exitCode: 0 } })).toBe(false);
+  // No details at all is not evidence of failure.
+  expect(isStructuredToolFailure({ output: 'build finished' })).toBe(false);
+  expect(isStructuredToolFailure('plain text result')).toBe(false);
+  expect(isStructuredToolFailure(undefined)).toBe(false);
 });
 
 // ==================== Session patch tests ====================
@@ -4506,6 +4559,11 @@ function createReconcileStore(
         return session.messages
           .filter((message) => message.type === 'user' || message.type === 'assistant');
       },
+      getMessageMetadata: (sessionId: string, messageId: string) => {
+        if (sessionId !== session.id) return null;
+        const message = session.messages.find((m) => m.id === messageId);
+        return (message?.metadata as Record<string, unknown>) ?? null;
+      },
       getAgent: () => ({
         id: session.agentId,
         name: 'Main',
@@ -4638,6 +4696,8 @@ function createActiveTurn(sessionId: string, sessionKey: string, runId: string) 
     toolUseMessageIdByToolCallId: new Map(),
     toolResultMessageIdByToolCallId: new Map(),
     toolResultTextByToolCallId: new Map(),
+    toolResultFinalizedToolCallIds: new Set(),
+    consecutiveToolErrorCount: 0,
     mediaStatusPollCountByToolCallId: new Map(),
     mediaStatusPollCountByTaskId: new Map(),
     mediaStatusPollBaseByToolCallId: new Map(),
@@ -5555,6 +5615,8 @@ test('lifecycle fallback repairs managed session assistant text from history', a
     toolUseMessageIdByToolCallId: new Map(),
     toolResultMessageIdByToolCallId: new Map(),
     toolResultTextByToolCallId: new Map(),
+    toolResultFinalizedToolCallIds: new Set(),
+    consecutiveToolErrorCount: 0,
     mediaStatusPollCountByToolCallId: new Map(),
     mediaStatusPollCountByTaskId: new Map(),
     mediaStatusPollBaseByToolCallId: new Map(),
@@ -5825,10 +5887,10 @@ test('chat error maps non-managed OpenClaw session key to existing local session
 
   expect(session.status).toBe('error');
   expect(adapter.activeTurns.has(session.id)).toBe(false);
-  expect(errorSpy).toHaveBeenCalledWith(session.id, 'Unknown model: qwen-oauth/qwen3.6-plus');
+  expect(errorSpy).toHaveBeenCalledWith(session.id, expect.stringContaining('请求的模型不存在或不可用'));
   expect(session.messages.some((message) => (
     message.type === 'system'
-    && message.content === 'Unknown model: qwen-oauth/qwen3.6-plus'
+    && message.content.includes('请求的模型不存在或不可用')
   ))).toBe(true);
 });
 
@@ -9213,6 +9275,82 @@ test('usage metadata sync ignores silent latest assistant history entries', asyn
 
   expect(session.messages[1].metadata).toEqual({});
   expect(session.messages[2].metadata).toEqual({});
+});
+
+// Label rule (2026-09-20): the meta row under an assistant bubble shows the
+// model that actually produced the answer. Complexity routing can swap the
+// session onto a stronger model before the turn runs, so a usage event that
+// reports a different model must win over the composer selection — and a usage
+// event that reports none must not wipe the label already persisted.
+test('usage metadata sync lets the engine-reported model replace the composer selection', async () => {
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: 'Hello', timestamp: 1, metadata: {} },
+    {
+      id: 'msg-2',
+      type: 'assistant',
+      content: 'Visible answer',
+      timestamp: 2,
+      metadata: { isStreaming: false, isFinal: true, model: 'lobsterai-server/qwen3.7-max' },
+    },
+  ]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.gatewayClient = {
+    start: () => {},
+    stop: () => {},
+    request: async () => ({
+      messages: [
+        { role: 'user', content: 'Hello' },
+        {
+          role: 'assistant',
+          content: 'Visible answer',
+          model: 'lobsterai-server/deepseek-v4-pro-0813',
+          usage: { input: 120, output: 30 },
+        },
+      ],
+    }),
+  };
+
+  await (adapter as unknown as {
+    syncUsageMetadata: (sessionId: string, sessionKey: string, assistantMessageId: string) => Promise<void>;
+  }).syncUsageMetadata(session.id, `agent:main:lobsterai:${session.id}`, 'msg-2');
+
+  expect(session.messages[1].metadata).toMatchObject({
+    model: 'lobsterai-server/deepseek-v4-pro-0813',
+    usage: { inputTokens: 120, outputTokens: 30 },
+  });
+});
+
+test('usage metadata sync keeps the persisted model label when the engine reports none', async () => {
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: 'Hello', timestamp: 1, metadata: {} },
+    {
+      id: 'msg-2',
+      type: 'assistant',
+      content: 'Visible answer',
+      timestamp: 2,
+      metadata: { isStreaming: false, isFinal: true, model: 'lobsterai-server/qwen3.7-max' },
+    },
+  ]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.gatewayClient = {
+    start: () => {},
+    stop: () => {},
+    request: async () => ({
+      messages: [
+        { role: 'user', content: 'Hello' },
+        { role: 'assistant', content: 'Visible answer', usage: { input: 120, output: 30 } },
+      ],
+    }),
+  };
+
+  await (adapter as unknown as {
+    syncUsageMetadata: (sessionId: string, sessionKey: string, assistantMessageId: string) => Promise<void>;
+  }).syncUsageMetadata(session.id, `agent:main:lobsterai:${session.id}`, 'msg-2');
+
+  expect(session.messages[1].metadata).toMatchObject({
+    model: 'lobsterai-server/qwen3.7-max',
+    usage: { inputTokens: 120, outputTokens: 30 },
+  });
 });
 
 test('memory maintenance wait is canceled when a follow-up run starts', async () => {

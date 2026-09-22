@@ -103,7 +103,7 @@ blockquote {
 }
 
 .artifact-preview-card-group {
-  background-color: #ffffff;
+  background-color: #f2f2f2;
 }
 
 .dark .artifact-preview-card-group {
@@ -115,7 +115,7 @@ blockquote {
 }
 
 .artifact-preview-card-row:hover {
-  background-color: #fbfbfb;
+  background-color: #e6e6e6;
 }
 
 .dark .artifact-preview-card-row:hover {
@@ -246,6 +246,41 @@ body {
   .cowork-home-actions .space-y-4 > :not([hidden]) ~ :not([hidden]) {
     margin-top: 0.625rem;
   }
+}
+
+.cowork-home-main-layout .cowork-home-heading .cowork-home-avatar {
+  width: 60.54px;
+  height: 48px;
+  margin: 0;
+}
+
+.cowork-home-main-layout .cowork-home-heading .cowork-home-avatar-custom {
+  width: 48px;
+  height: 48px;
+}
+
+.cowork-home-main-layout .cowork-home-heading .cowork-home-emoji-avatar {
+  font-size: 3.75rem;
+}
+
+.cowork-home-main-layout .cowork-home-title {
+  margin-top: 0;
+  font-size: 32px;
+  line-height: 48px;
+}
+
+.cowork-home-main-layout .cowork-home-prompt {
+  margin-top: 24px;
+}
+
+.cowork-home-main-layout .cowork-home-actions {
+  margin-top: 20px;
+}
+
+[data-skin-sidebar] [role="treeitem"] {
+  width: calc(100% - 12px);
+  margin-left: 6px;
+  margin-right: 6px;
 }
 
 /* Custom scrollbar styles - cold modern */
