@@ -2238,6 +2238,22 @@ class CoworkService {
     return false;
   }
 
+  /**
+   * 引擎正在应用配置（config apply / deferred 重启窗口）时，主进程会拒绝
+   * session patch（错误串见 CONFIG_APPLY_BUSY_ERROR 片段）。模型列表一变就会
+   * 开这个窗口，实测十几到二十秒（[ConfigSyncGate] hard-restart latch,
+   * reason=server-models-updated, heldMs≈21s）。
+   *
+   * 一拒了之的后果是用户可见的：切模型 / 切 auto 都被回滚，"当前模型已不可用"
+   * 一直挂着、发送按钮灰着，用户得在窗口过后再手动点一次（2026-09-22 报障：
+   * "后台改模型列表时输入框的内容没办法提交""切换 auto 也不可用"）。
+   * 主进程侧已有 15s 有界等待；它等完仍挂着说明窗口更长，这里继续短间隔重试，
+   * 让"点一次就一定生效"，而不是把窗口期的失败甩给用户。
+   */
+  static readonly CONFIG_APPLY_BUSY_ERROR = 'applying MCP configuration';
+  static readonly CONFIG_APPLY_RETRY_DELAY_MS = 3000;
+  static readonly CONFIG_APPLY_RETRY_MAX_ATTEMPTS = 4;
+
   async patchSession(sessionId: string, patch: OpenClawSessionPatch): Promise<CoworkSession | null> {
     const sessionApi = window.electron?.openclaw?.session;
     if (!sessionApi?.patch) {
@@ -2245,19 +2261,34 @@ class CoworkService {
       return null;
     }
 
-    const result = await sessionApi.patch({ sessionId, patch });
-    if (result.success && result.session) {
-      const currentSessionId = store.getState().cowork.currentSessionId;
-      if (currentSessionId === sessionId) {
-        store.dispatch(setCurrentSession(result.session));
-        this.setCurrentSessionStreaming(sessionId, result.session.status === 'running', 'patch_session_completed');
-        void this.refreshContextUsage(sessionId, { notifyCompaction: false });
+    for (let attempt = 1; ; attempt += 1) {
+      const result = await sessionApi.patch({ sessionId, patch });
+      if (result.success && result.session) {
+        const currentSessionId = store.getState().cowork.currentSessionId;
+        if (currentSessionId === sessionId) {
+          store.dispatch(setCurrentSession(result.session));
+          this.setCurrentSessionStreaming(sessionId, result.session.status === 'running', 'patch_session_completed');
+          void this.refreshContextUsage(sessionId, { notifyCompaction: false });
+        }
+        return result.session;
       }
-      return result.session;
-    }
 
-    console.error('Failed to patch session:', result.error);
-    return null;
+      const busyWindow = typeof result.error === 'string'
+        && result.error.includes(CoworkService.CONFIG_APPLY_BUSY_ERROR);
+      if (busyWindow && attempt < CoworkService.CONFIG_APPLY_RETRY_MAX_ATTEMPTS) {
+        this.logDiagnostic(
+          'info',
+          `session patch for ${sessionId} deferred by engine config apply; retrying (attempt ${attempt + 1}/${CoworkService.CONFIG_APPLY_RETRY_MAX_ATTEMPTS}).`,
+        );
+        await new Promise((resolve) => {
+          setTimeout(resolve, CoworkService.CONFIG_APPLY_RETRY_DELAY_MS);
+        });
+        continue;
+      }
+
+      console.error('Failed to patch session:', result.error);
+      return null;
+    }
   }
 
   async respondToPermission(requestId: string, result: CoworkPermissionResult): Promise<boolean> {
