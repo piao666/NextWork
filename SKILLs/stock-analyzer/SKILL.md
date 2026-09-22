@@ -1,10 +1,6 @@
 ---
 name: stock-analyzer
-description: >-
-  A comprehensive stock deep analysis tool that combines real-time quotes, fundamental metrics,
-  technical indicators, and growth analysis into a single professional report.
-  Supports A-share, US stocks, HK stocks. Generates detailed investment recommendations
-  with risk assessment and actionable trading strategies.
+description: 'Analyze one A-share, US, or HK stock: live quote, fundamentals, technical indicators, and growth. Not for market news or announcement monitoring.'
 version: 1.0.0
 official: true
 ---

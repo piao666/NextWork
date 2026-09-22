@@ -202,6 +202,30 @@ describe('buildAgentEntry', () => {
     });
   });
 
+  test('uses OpenClaw skill keys and keeps the discovery catalog in a restricted agent', () => {
+    const result = buildAgentEntry({
+      id: 'video-editor',
+      name: 'Video editor',
+      description: '',
+      systemPrompt: '',
+      identity: '',
+      model: '',
+      workingDirectory: '',
+      icon: '',
+      skillIds: ['remotion', 'skill-catalog'],
+      enabled: true,
+      isDefault: false,
+      source: 'custom',
+      presetId: '',
+      createdAt: 0,
+      updatedAt: 0,
+    }, 'anthropic/claude-sonnet-4', {
+      resolveSkillKey: id => id === 'remotion' ? 'remotion-best-practices' : id,
+    });
+
+    expect(result.skills).toEqual(['remotion-best-practices', 'skill-catalog']);
+  });
+
   test('emits subagent allowAgents for configured agent delegation', () => {
     const result = buildAgentEntry({
       id: 'main',
@@ -306,7 +330,7 @@ describe('buildManagedAgentEntries', () => {
     expect(result).toContainEqual(expect.objectContaining({
       id: 'writer',
       model: { primary: 'openai/gpt-4o' },
-      skills: ['docx'],
+      skills: ['docx', 'skill-catalog'],
     }));
   });
 

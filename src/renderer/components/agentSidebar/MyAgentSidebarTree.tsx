@@ -507,7 +507,7 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
     <div className="pb-3" role="tree" aria-label={i18nService.t('myAgentSidebarTitle')}>
       {hasPinnedAgents && (
         <div className="space-y-0.5">
-          <div className="sticky top-0 z-30 -ml-[6px] h-9 w-[calc(100%+12px)] bg-[#F3F4F6] px-1 dark:bg-surface-raised">
+          <div data-skin-sidebar-section="pinned" className="-ml-[6px] h-9 w-[calc(100%+12px)] bg-transparent px-1">
             <button
               type="button"
               onClick={() => setIsPinnedSectionExpanded((isExpanded) => !isExpanded)}

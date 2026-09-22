@@ -1,4 +1,5 @@
 import type { Agent } from '../types/agent';
+import { isDefaultQuickCommand, resolveDefaultQuickCommandPrompt } from '../utils/agentQuickCommands';
 import { agentService } from './agent';
 import { coworkService } from './cowork';
 import { type Employee, employeesService } from './employees';
@@ -10,7 +11,7 @@ export interface EmployeeProtocolOpenRequest {
 }
 
 export type EmployeeProtocolOpenResult =
-  | { status: 'opened'; agent: Agent; installed: boolean }
+  | { status: 'opened'; agent: Agent; installed: boolean; prefillPrompt?: string }
   | { status: 'notFoundInMarket' };
 
 const getMarketPresetId = (employeeId: number) => `market-${employeeId}`;
@@ -22,6 +23,7 @@ const simplifyQuickCommands = (employee: Employee) =>
     .map(command => ({
       title: command.title,
       prompt: command.prompt,
+      isDefault: isDefaultQuickCommand(command),
     }))
     .filter(command => command.title?.trim() && command.prompt?.trim());
 
@@ -121,12 +123,22 @@ class EmployeeProtocolService {
     const installedAgent = await findInstalledAgent(employeeId);
     if (installedAgent) {
       await openAgentChat(installedAgent);
-      return { status: 'opened', agent: installedAgent, installed: true };
+      return {
+        status: 'opened',
+        agent: installedAgent,
+        installed: true,
+        prefillPrompt: resolveDefaultQuickCommandPrompt(installedAgent.quickCommands),
+      };
     }
 
     const agent = await createAgentFromEmployee(employee);
     await openAgentChat(agent);
-    return { status: 'opened', agent, installed: false };
+    return {
+      status: 'opened',
+      agent,
+      installed: false,
+      prefillPrompt: resolveDefaultQuickCommandPrompt(agent.quickCommands),
+    };
   }
 }
 

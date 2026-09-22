@@ -1,6 +1,6 @@
 ---
 name: canvas-design
-description: Use for non-interactive static visual design such as posters and artwork. Not for websites, web UI, or interactive interfaces.
+description: 'Static non-interactive visual design: posters, covers, artwork. Do not use for websites, web UI, dashboards, or interactive interfaces.'
 license: Complete terms in LICENSE.txt
 official: true
 ---

@@ -1378,7 +1378,6 @@ class CoworkService {
       systemPrompt: options.systemPrompt,
       activeSkillIds: options.activeSkillIds,
       runtimeSkillIds: options.runtimeSkillIds,
-      allowAutomaticSkillRouting: options.allowAutomaticSkillRouting,
       kitIds: options.kitIds,
       kitReferences: options.kitReferences,
       resolvedKitCapabilities: options.resolvedKitCapabilities,

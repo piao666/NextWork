@@ -1,9 +1,6 @@
 ---
 name: stock-explorer
-description: >-
-  A Yahoo Finance (yfinance) powered financial analysis tool.
-  Get real-time quotes, generate technical indicator reports (RSI/MACD/Bollinger/VWAP/ATR),
-  summarize fundamentals, and run a one-shot report that outputs a text summary.
+description: 'Quick market read on a stock: live quote, technical indicator report, fundamentals summary. Do not use for deep analysis reports or announcement monitoring.'
 version: 1.0.0
 official: true
 ---

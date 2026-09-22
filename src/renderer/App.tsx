@@ -76,7 +76,7 @@ import {
 import { LogReporterAction, reportYdAnalyzer } from './services/logReporter';
 import { getOnboardingErrorCode, reportOnboardingAction } from './services/onboardingAnalytics';
 import { scheduledTaskService } from './services/scheduledTask';
-import { matchesShortcut } from './services/shortcuts';
+import { matchesShortcut, matchesShortcutWhileEditing } from './services/shortcuts';
 import { themeService } from './services/theme';
 import { applyTypographyPreferences } from './services/typography';
 import { RootState, store } from './store';
@@ -710,18 +710,11 @@ const initPassRunningRef = useRef(false);
       notice: options?.notice,
       noticeI18nKey: options?.noticeI18nKey,
       noticeExtra: options?.noticeExtra,
-      dshAutoOpenWorkbench: options?.dshAutoOpenWorkbench,
       requestId: current.requestId + 1,
     }));
     setShowSettings(true);
   }, []);
 
-  // Harness 徽标点击：
-  // 1) 开关没开 -> 先替用户拨上实验功能里的 dsh 开关（等同 setEnabled(true)，
-  //    持久化 + OpenClaw 配置同步），否则 OpenWorkbench 在主进程会因未启用直接抛错。
-  // 2) 尚未安装运行时（runtimeInstalled=false）-> 跳转到 设置→实验功能 的 dsh 卡片，
-  //    并带上 dshAutoOpenWorkbench 信号：卡片挂载后自动触发一次「打开工作台」按钮的
-  //    点击事件（含首次下载/进度/错误展示），用户不需要再手动点。
   const handleShowSkills = useCallback(() => {
     setMainView('skills');
   }, []);
@@ -743,7 +736,7 @@ const initPassRunningRef = useRef(false);
         window.dispatchEvent(new CustomEvent(CoworkUiEvent.FocusInput, {
           detail: { resetCollaborationMode: true, text: prefillPrompt },
         }));
-      }, 0);
+      }, 50);
     }
   }, [dispatch]);
 
@@ -939,20 +932,14 @@ const handleShowAgents = useCallback(() => {
         return;
       }
 
-      setMainView('cowork');
+      handleShowCowork(result.prefillPrompt ? { prefillPrompt: result.prefillPrompt } : undefined);
       showToast(result.installed ? `已打开 ${result.agent.name}` : `${result.agent.name} 下载成功，已打开`);
-
-      window.setTimeout(() => {
-        window.dispatchEvent(new CustomEvent(CoworkUiEvent.FocusInput, {
-          detail: { clear: true, resetCollaborationMode: true },
-        }));
-      }, 0);
     } catch (error) {
       console.error('[App] Failed to open employee from protocol:', error);
       const message = error instanceof Error ? error.message : '打开数字员工失败';
       showToast(message);
     }
-  }, [showToast]);
+  }, [handleShowCowork, showToast]);
 
   const handleEmployeeProtocolOpen = useCallback(async (request: EmployeeProtocolOpenRequest) => {
     if (isLoginRequired) {
@@ -1430,7 +1417,7 @@ useEffect(() => {
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.repeat || isShortcutInputActive() || isTextEditingActive()) return;
+      if (event.repeat || isShortcutInputActive()) return;
 
       const { shortcuts } = configService.getConfig();
       const activeShortcuts = {
@@ -1439,8 +1426,17 @@ useEffect(() => {
       };
 
       const matchesAction = (action: ShortcutAction) => matchesShortcut(event, activeShortcuts[action]);
+      const stopCurrentTask = () => {
+        event.preventDefault();
+        if (mainView === 'cowork') {
+          window.dispatchEvent(new CustomEvent(CoworkUiEvent.ShortcutStopSession));
+        } else if (currentSessionId) {
+          void coworkService.stopSession(currentSessionId);
+        }
+      };
 
       if (showSettings) {
+        if (isTextEditingActive()) return;
         if (matchesAction(ShortcutAction.ShowShortcuts)) {
           event.preventDefault();
           handleShowSettings({ initialTab: 'shortcuts' });
@@ -1449,6 +1445,13 @@ useEffect(() => {
       }
 
       if (showUpdateModal || isPermissionModalOpen || isUpdateInteractionBlocked) return;
+
+      if (isTextEditingActive()) {
+        if (matchesShortcutWhileEditing(event, activeShortcuts[ShortcutAction.StopCurrentTask])) {
+          stopCurrentTask();
+        }
+        return;
+      }
 
       if (matchesAction(ShortcutAction.NewChat)) {
         event.preventDefault();
@@ -1493,12 +1496,7 @@ useEffect(() => {
       }
 
       if (matchesAction(ShortcutAction.StopCurrentTask)) {
-        event.preventDefault();
-        if (mainView === 'cowork') {
-          window.dispatchEvent(new CustomEvent(CoworkUiEvent.ShortcutStopSession));
-        } else if (currentSessionId) {
-          void coworkService.stopSession(currentSessionId);
-        }
+        stopCurrentTask();
         return;
       }
 
@@ -1881,7 +1879,6 @@ useEffect(() => {
                 initialTab={settingsOptions.initialTab}
                 initialTabRequestId={settingsOptions.requestId}
                 notice={settingsOptions.notice}
-                dshAutoOpenWorkbench={settingsOptions.dshAutoOpenWorkbench}
                 onUpdateFound={handleUpdateFound}
                 enterpriseConfig={enterpriseConfig}
               />
@@ -2076,7 +2073,6 @@ if (ENABLE_OFFICIAL_FIRST_RUN_WELCOME && privacyAgreed === false) {
           initialTab={settingsOptions.initialTab}
           initialTabRequestId={settingsOptions.requestId}
           notice={settingsOptions.notice}
-          dshAutoOpenWorkbench={settingsOptions.dshAutoOpenWorkbench}
           onUpdateFound={handleUpdateFound}
           enterpriseConfig={enterpriseConfig}
         />

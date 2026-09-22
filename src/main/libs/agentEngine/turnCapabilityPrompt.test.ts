@@ -18,6 +18,15 @@ describe('resolveTurnCapabilities', () => {
     expect(resolveTurnCapabilities({ prompt: '你会运行 Python 吗？' })).toEqual([]);
   });
 
+  test('keeps explicit requests actionable when phrased as a polite question', () => {
+    expect(resolveTurnCapabilities({ prompt: '你能帮我生成一份 Word 报告吗？' })).toEqual([
+      TurnCapability.Office,
+      TurnCapability.FileDelivery,
+    ]);
+    expect(resolveTurnCapabilities({ prompt: 'Can you create a PDF report for me?' }))
+      .toContain(TurnCapability.FileDelivery);
+  });
+
   test('activates office and delivery for an Office artifact request', () => {
     expect(resolveTurnCapabilities({ prompt: '把这份内容制作成 Word' })).toEqual([
       TurnCapability.Office,
@@ -41,12 +50,38 @@ describe('resolveTurnCapabilities', () => {
     ]);
   });
 
+  test.each([
+    '帮我做 20 份月饼礼盒的产品 PDF',
+    '批量生成 20 份 PDF 放到桌面',
+    '把结果存到桌面',
+    '生成一份月报',
+    '写一份第三季度复盘报告，Word 格式',
+    '做一份 10 页的季度汇报 PPT',
+    '重新生成一下这三个附件',
+    '把上面的内容整理成文件',
+    '批量产出 20 个 HTML 单页',
+    '用通义万相生成一张国风封面图',
+  ])('loads detailed delivery rules for common file-output wording: %s', (prompt) => {
+    expect(resolveTurnCapabilities({ prompt })).toContain(TurnCapability.FileDelivery);
+  });
+
   test('separates search discovery from browser interaction', () => {
     expect(resolveTurnCapabilities({ prompt: '搜索今天的 AI 新闻' })).toEqual([
       TurnCapability.WebSearch,
     ]);
     expect(resolveTurnCapabilities({ prompt: '打开公司后台并登录后填写表单' })).toEqual([
       TurnCapability.Browser,
+    ]);
+    expect(resolveTurnCapabilities({ prompt: '介绍一下网页搜索是怎么工作的' })).toEqual([]);
+    expect(resolveTurnCapabilities({ prompt: 'How does web search work?' })).toEqual([]);
+  });
+
+  test('recognizes common recency wording without requiring a growing regex', () => {
+    expect(resolveTurnCapabilities({ prompt: '最近 AI 芯片行业有什么新闻？' })).toEqual([
+      TurnCapability.WebSearch,
+    ]);
+    expect(resolveTurnCapabilities({ prompt: '近期新能源汽车行业有什么消息？' })).toEqual([
+      TurnCapability.WebSearch,
     ]);
   });
 
@@ -72,11 +107,21 @@ describe('resolveTurnCapabilities', () => {
       prompt: '统计今年销量比较好的月饼品牌，以pdf的形式给我（至少20页）',
     })).toEqual([
       TurnCapability.WebSearch,
+      TurnCapability.FileDelivery,
     ]);
   });
 
   test('activates scheduled tasks and memory only for explicit intent', () => {
+    expect(resolveTurnCapabilities({ prompt: '定时任务是什么？' })).toEqual([]);
+    expect(resolveTurnCapabilities({ prompt: '介绍一下定时任务' })).toEqual([]);
+    expect(resolveTurnCapabilities({ prompt: '提醒和闹钟有什么区别？' })).toEqual([]);
     expect(resolveTurnCapabilities({ prompt: '每周一提醒我交周报' })).toEqual([
+      TurnCapability.ScheduledTask,
+    ]);
+    expect(resolveTurnCapabilities({ prompt: '帮我设置一个定时任务' })).toEqual([
+      TurnCapability.ScheduledTask,
+    ]);
+    expect(resolveTurnCapabilities({ prompt: '帮我设置一个提醒' })).toEqual([
       TurnCapability.ScheduledTask,
     ]);
     expect(resolveTurnCapabilities({ prompt: '我每天跑步' })).toEqual([]);
@@ -99,6 +144,8 @@ describe('resolveTurnCapabilities', () => {
     expect(resolveTurnCapabilities({ prompt: '把这个流程做成一个 Skill' })).toEqual([
       TurnCapability.SkillCreation,
     ]);
+    expect(resolveTurnCapabilities({ prompt: '如何创建 Skill？' })).toEqual([]);
+    expect(resolveTurnCapabilities({ prompt: 'How do I create an agent skill?' })).toEqual([]);
   });
 
   test('does not activate formula formatting for ordinary numbers', () => {
@@ -148,18 +195,39 @@ describe('buildTurnCapabilityPrompt', () => {
   });
 
   test('adds weather guidance without the generic web-search prompt', () => {
-    const prompt = buildTurnCapabilityPrompt({ prompt: '今天天气怎么样', skillIds: ['weather'] });
-    expect(prompt).toContain('直接读取技能提示中列出的 `SKILL.md` 路径一次');
-    expect(prompt).toContain('不要扫描目录或搜索 Skill 文件');
+    const prompt = buildTurnCapabilityPrompt({
+      prompt: '今天天气怎么样',
+      skillIds: ['weather', 'skill-catalog'],
+      skillCatalogSkillKeys: ['weather'],
+    });
+    expect(prompt).toContain('从 `INDEX.md` 定位并读取 `weather` Skill');
+    expect(prompt).toContain('不要扫描其他目录或搜索 Skill 文件');
     expect(prompt).toContain('不要调用 `web_search` 或 `web_fetch`');
     expect(prompt).not.toContain('## 网络搜索');
   });
 
+  test('exposes lightweight skill keys and requires discovery before generic tools', () => {
+    const prompt = buildTurnCapabilityPrompt({
+      prompt: '帮我写个 Excel 文件',
+      skillIds: ['skill-catalog'],
+      skillCatalogSkillKeys: ['docx', 'xlsx', 'weather'],
+      skillsDirPath: 'C:/Users/test/AppData/Roaming/NextWork/SKILLs',
+    });
+
+    expect(prompt).toContain('当前可用技能键名（仅轻量索引，不是完整说明）');
+    expect(prompt).toContain('`docx`、`xlsx`、`weather`');
+    expect(prompt).toContain('skill-catalog/INDEX.md');
+    expect(prompt).toContain('必须先读取');
+    expect(prompt).toContain('不要直接使用 Python、Shell');
+    expect(prompt).toContain('技能选择由当前模型根据索引自主完成');
+  });
+
   test('does not use capability regexes to select a Skill', () => {
-    expect(resolveTurnSkillIds({ prompt: '今天天气怎么样', skillIds: [] })).toEqual([]);
+    expect(resolveTurnSkillIds({ prompt: '今天天气怎么样', skillIds: [] })).toBeUndefined();
     expect(resolveTurnSkillIds({ prompt: '杭州明天气温多少' })).toBeUndefined();
     expect(resolveTurnSkillIds({ prompt: '今天天气怎么样', skillIds: ['docx'] })).toEqual(['docx']);
-    expect(resolveTurnSkillIds({ prompt: '解释一下光合作用', skillIds: [] })).toEqual([]);
+    expect(resolveTurnSkillIds({ prompt: '解释一下光合作用', skillIds: [] })).toBeUndefined();
+    expect(resolveTurnSkillIds({ prompt: '制作文档', skillIds: [' docx ', 'docx', ''] })).toEqual(['docx']);
   });
 
   test('uses the model-facing automations tool name', () => {
@@ -171,8 +239,10 @@ describe('buildTurnCapabilityPrompt', () => {
   test('includes Office validity and user cwd delivery constraints', () => {
     const prompt = buildTurnCapabilityPrompt({ prompt: '生成一个项目周报.docx' });
     expect(prompt).toContain('不得使用纯文本写入能力直接伪造 Office 文件');
-    expect(prompt).toContain('最终成果必须保存在会话工作目录中');
+    expect(prompt).toContain('最终成果保存在会话工作目录');
     expect(prompt).toContain('内部 Agent workspace 不是用户交付目录');
+    expect(prompt).toContain('桌面 App 遵循常驻交付规则提供链接');
+    expect(prompt).toContain('不要交付输入文件');
   });
 
   test('requires real tools instead of textual progress for local inspection', () => {

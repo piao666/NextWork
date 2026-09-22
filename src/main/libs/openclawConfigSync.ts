@@ -20,7 +20,6 @@ import {
   normalizeBrowserHostnamePolicyList,
   normalizeBrowserWebAccessConfig,
 } from '../../shared/browserWebAccess/constants';
-import { COWORK_TEMP_DIR_NAME } from '../../shared/cowork/constants';
 import { CoworkErrorModelSource } from '../../shared/cowork/errorDetail';
 import { normalizeMcpServerUrlInput } from '../../shared/mcp/url';
 import { OPENCLAW_PLUGIN_INDEX_MANAGED_KEYS } from '../../shared/openclawEngine/constants';
@@ -525,41 +524,42 @@ const MANAGED_WEATHER_TOOL_POLICY_PROMPT = [
   '- 用户已经说了城市就直接查，不要再确认一遍。',
 ].join('\n');
 
-const _MANAGED_PPTX_BUILD_PROMPT = [
-  '## PPTX Build Path',
+const MANAGED_DINGTALK_MINIMAL_POLICY_PROMPT = [
+  '## 钉钉操作纪律',
   '',
-  'The pptx skill teaches the HTML slide route, but the bundled html2pptx.js validator is strict:',
-  'a `<div>` requires a background image, and ALL visible text must be wrapped in p/h1-h6/ul/ol',
-  'semantic tags. Slides that violate this are only rejected at validation time — one rejected',
-  'HTML batch cost ~15 wasted tool calls before the agent abandoned it (2026-09-13 §八).',
-  'Pick the route up front, before writing any slide file:',
-  '- Table/data-heavy decks (weather, stats, comparisons, schedules): go straight to a PptxGenJS',
-  '  script (addTable/addText/addChart per slide). Do not draft HTML slides first.',
-  '- Design-heavy decks that genuinely need the HTML route: wrap every text node in semantic',
-  '  tags and give every layout div a background image from the start — the validator will',
-  '  reject anything else, so a loose first draft only buys a rewrite loop.',
+  '- 钉钉操作必须使用产品内钉钉通道；禁止改用浏览器、桌面自动化或其他 GUI 方式操作钉钉客户端。',
+  '- 发送前确认真实目标：解析结果与用户指名不一致、出现多候选或模糊匹配时不得发送，先向用户列出候选并确认。',
+  '- 鉴权失败（未连接、授权过期、token 失效、缺少认证数据）时立即停止重试，引导用户到「连接器」页找到钉钉卡片点「连接」重新授权；不得给出终端命令或工程细节。',
+  '- 发送完成后如实回显真实目标、真实发送者和真实状态；不得编造成员数、发送状态或成功结果。',
 ].join('\n');
 
-const _MANAGED_DELIVERABLE_LINKS_PROMPT = [
-  '## Deliverable File Links',
+const MINIMAL_OPENCLAW_AGENTS_TEMPLATE = [
+  '# AGENTS.md - Your Workspace',
   '',
-  'When a turn creates or updates user-facing deliverable files (documents, spreadsheets,',
-  'presentations, HTML pages, images, audio, video, and similar outputs), you MUST list each',
-  'deliverable at the end of the final reply as a Markdown link with an absolute path:',
+  '本文件描述当前工作区。用户写在托管标记上方的内容优先，遵循用户内容。',
   '',
-  '  `[report.docx](/absolute/path/to/report.docx)`',
+  '## Safety',
   '',
-  '- Both `[name](/absolute/path)` and `[name](file:///absolute/path)` are accepted.',
-  '- This also applies when files are produced indirectly, e.g. by a Python/Node script or a',
-  '  shell command you ran. Always link the final output files.',
-  `- Keep intermediate files (helper scripts, scratch data, drafts) inside the \`${COWORK_TEMP_DIR_NAME}/\``,
-  '  directory under the session working directory, and do not link them in the final reply.',
-  `- The user can clean up \`${COWORK_TEMP_DIR_NAME}/\` at any time;`,
-  '  anything the user should keep must be saved outside of it.',
-  '- Only link files that exist on disk after your work. Never link files you merely read.',
+  '- 不外传用户私有数据。',
+  '- 未经用户确认，不执行删除、破坏性覆盖、其他不可逆操作，也不向外部发送内容。',
+  '- 工作区内读取、整理文件与联网查询无需确认。',
+  '- 不确定时先询问。',
+  '',
+  '## Memory',
+  '',
+  '- `memory/YYYY-MM-DD.md`：当日原始记录。',
+  '- `MEMORY.md`：需要跨会话保留的事实、偏好和决定。',
+  '- 需要跨会话保留的内容必须写入文件；只放在对话里不会保留。',
+  '',
+  '## Workspace Files',
+  '',
+  '- `SOUL.md`：角色与风格。',
+  '- `USER.md`：稳定的用户偏好与背景。',
+  '- `IDENTITY.md`：身份。',
+  '- 用户已有自定义内容时保留并遵循，不得覆盖。',
 ].join('\n');
 
-const MANAGED_LANGUAGE_POLICY_PROMPT = [
+const _MANAGED_LANGUAGE_POLICY_PROMPT = [
   '## 语言纪律',
   '',
   '- 所有会展示给用户的文字——最终答复、工具调用之间的过程旁白与进度说明、报错转述——一律用中文写。',
@@ -582,7 +582,7 @@ const MANAGED_PRODUCT_FEATURE_NAME_PROMPT = [
   '  并向用户说明原名称是什么。',
 ].join('\n');
 
-const MANAGED_DINGTALK_RECEIPT_FIDELITY_PROMPT = [
+const _MANAGED_DINGTALK_RECEIPT_FIDELITY_PROMPT = [
   '## 钉钉回执保真',
   '',
   '调用钉钉能力（发消息、发文件、建群、日程、文档、多维表等）后给用户回执时：',
@@ -605,7 +605,7 @@ const MANAGED_DINGTALK_RECEIPT_FIDELITY_PROMPT = [
   '- 不得仅凭退出码宣称成功；部分结果、未知投递状态与失败项必须如实保留。',
 ].join('\n');
 
-const MANAGED_DINGTALK_MESSAGING_PROMPT = [
+const _MANAGED_DINGTALK_MESSAGING_PROMPT = [
   '## 钉钉能力双轨全量清单：MCP 网关 + 本机 dws 技能',
   '',
   '钉钉能力有两条轨，任一轨存在该能力都算"已接入"，禁止因一条轨没有就断言"未接入/暂不支持"。判断某项能力有无前，必须两轨都查过。',
@@ -768,6 +768,8 @@ const FALLBACK_OPENCLAW_AGENTS_TEMPLATE = [
   '- Remove each item as soon as it is done or cancelled. With no items, keep the file empty or comments-only so heartbeats skip without model calls.',
 ].join('\n');
 
+const LEGACY_FALLBACK_OPENCLAW_AGENTS_TEMPLATE = FALLBACK_OPENCLAW_AGENTS_TEMPLATE;
+
 const stripTemplateFrontMatter = (content: string): string => {
   if (!content.startsWith('---')) {
     return content.trim();
@@ -795,23 +797,41 @@ const resolveBundledOpenClawAgentsTemplatePaths = (): string[] => {
   );
 };
 
-const readBundledOpenClawAgentsTemplate = (): string => {
+const readBundledOpenClawAgentsTemplate = (): string | undefined => {
   for (const templatePath of resolveBundledOpenClawAgentsTemplatePaths()) {
     try {
       const content = fs.readFileSync(templatePath, 'utf8');
       const trimmed = stripTemplateFrontMatter(content);
       if (trimmed) {
-        // The bundled template tells the model to invent periodic checks and
-        // write them into HEARTBEAT.md; strip that section so new workspaces
-        // are not seeded with guidance that contradicts the heartbeat policy.
-        return stripProactiveHeartbeatSection(trimmed);
+        return trimmed;
       }
     } catch {
       // Ignore missing/unreadable bundled templates and fall back below.
     }
   }
 
-  return FALLBACK_OPENCLAW_AGENTS_TEMPLATE;
+  return undefined;
+};
+
+const normalizeWorkspaceTemplate = (content: string): string =>
+  content.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+
+const migrateKnownDefaultAgentsTemplate = (content: string): string => {
+  const normalized = normalizeWorkspaceTemplate(content);
+  if (!normalized || normalized === MINIMAL_OPENCLAW_AGENTS_TEMPLATE) {
+    return MINIMAL_OPENCLAW_AGENTS_TEMPLATE;
+  }
+
+  const bundledDefault = readBundledOpenClawAgentsTemplate();
+  const knownDefaults = [
+    LEGACY_FALLBACK_OPENCLAW_AGENTS_TEMPLATE,
+    bundledDefault,
+    stripProactiveHeartbeatSection(bundledDefault ?? ''),
+  ].filter((candidate): candidate is string => Boolean(candidate));
+
+  return knownDefaults.some(candidate => normalizeWorkspaceTemplate(candidate) === normalized)
+    ? MINIMAL_OPENCLAW_AGENTS_TEMPLATE
+    : content;
 };
 
 const sessionSnapshotContainsDisabledManagedSkill = (entry: Record<string, unknown>): boolean => {
@@ -2184,7 +2204,7 @@ type OpenClawConfigSyncDeps = {
   getLobsterBrowserMcpCommand?: () => string | null;
   getLobsterBrowserMcpStdioLaunch?: () => LobsterBrowserMcpStdioLaunch | null;
   getMcpBridgeSecret?: () => string;
-  getSkillsList?: () => Array<{ id: string; name: string; enabled: boolean }>;
+  getSkillsList?: () => Array<{ id: string; name: string; skillKey?: string; enabled: boolean }>;
   getAgents?: () => Agent[];
   getUserPlugins?: () => Array<{ pluginId: string; enabled: boolean; config?: Record<string, unknown> }>;
   canUseMediaGeneration?: () => boolean;
@@ -2216,7 +2236,7 @@ export class OpenClawConfigSync {
   private readonly getLobsterBrowserMcpCommand?: () => string | null;
   private readonly getLobsterBrowserMcpStdioLaunch?: () => LobsterBrowserMcpStdioLaunch | null;
   private readonly getMcpBridgeSecret?: () => string;
-  private readonly getSkillsList?: () => Array<{ id: string; name: string; enabled: boolean }>;
+  private readonly getSkillsList?: () => Array<{ id: string; name: string; skillKey?: string; enabled: boolean }>;
   private readonly getAgents?: () => Agent[];
   private readonly getUserPlugins: () => Array<{ pluginId: string; enabled: boolean; config?: Record<string, unknown> }>;
   private readonly canUseMediaGeneration: () => boolean;
@@ -2417,6 +2437,8 @@ export class OpenClawConfigSync {
   sync(reason: string): OpenClawConfigSyncResult {
     const configPath = this.engineManager.getConfigPath();
     const coworkConfig = this.getCoworkConfig();
+    const dingTalkInstances = this.getDingTalkInstances();
+    const hasDingTalkOpenClaw = dingTalkInstances.some(i => i.enabled && i.clientId);
     const mainWorkspacePath = getMainAgentWorkspacePath(this.engineManager.getStateDir());
     try {
       ensureDefaultIdentity(mainWorkspacePath);
@@ -2455,9 +2477,9 @@ export class OpenClawConfigSync {
         const result = this.writeMinimalConfig(configPath, reason);
         // Still sync AGENTS.md even when API is not configured — skills/systemPrompt
         // may already be set and should be available when the user configures a model.
-        const agentsMdWarning = this.syncAgentsMd(mainWorkspacePath, coworkConfig);
+        const agentsMdWarning = this.syncAgentsMd(mainWorkspacePath, coworkConfig, hasDingTalkOpenClaw);
         this.syncWeatherSkillManagedSection();
-        this.syncPerAgentWorkspaces(mainWorkspacePath, coworkConfig);
+        this.syncPerAgentWorkspaces(mainWorkspacePath, coworkConfig, hasDingTalkOpenClaw);
         if (agentsMdWarning) result.agentsMdWarning = agentsMdWarning;
         return result;
       }
@@ -2794,9 +2816,7 @@ export class OpenClawConfigSync {
     console.log(`${gwDiagTs()} existingPlugins keys:`, Object.keys(existingPlugins).sort().join(',') || '(empty)');
     console.log(`${gwDiagTs()} existingPluginEntries keys:`, Object.keys(existingPluginEntries).sort().join(',') || '(empty)');
 
-    const dingTalkInstances = this.getDingTalkInstances();
     // DingTalk runs through OpenClaw plugin but still needs the gateway HTTP endpoint (chatCompletions)
-    const hasDingTalkOpenClaw = dingTalkInstances.some(i => i.enabled && i.clientId);
 
     const feishuInstances = this.getFeishuInstances();
 
@@ -3809,11 +3829,11 @@ export class OpenClawConfigSync {
     // Sync AGENTS.md with skills routing prompt to the OpenClaw workspace directory.
     // This runs on every sync regardless of openclaw.json changes, because skills
     // may have been installed/enabled/disabled independently.
-    const agentsMdWarning = this.syncAgentsMd(mainWorkspacePath, coworkConfig);
+    const agentsMdWarning = this.syncAgentsMd(mainWorkspacePath, coworkConfig, hasDingTalkOpenClaw);
     this.syncWeatherSkillManagedSection();
 
     // Sync per-agent workspace files (SOUL.md, IDENTITY.md, AGENTS.md) for non-main agents
-    this.syncPerAgentWorkspaces(mainWorkspacePath, coworkConfig);
+    this.syncPerAgentWorkspaces(mainWorkspacePath, coworkConfig, hasDingTalkOpenClaw);
 
     return {
       ok: true,
@@ -4238,13 +4258,14 @@ export class OpenClawConfigSync {
     const skills = this.getSkillsList?.() ?? [];
     const entries: Record<string, { enabled: boolean }> = {};
     for (const skill of skills) {
-      const existing = entries[skill.name];
+      const skillKey = skill.skillKey?.trim() || skill.name;
+      const existing = entries[skillKey];
       if (existing && existing.enabled !== skill.enabled) {
         console.warn(
-          `[OpenClawConfigSync] Skills with duplicate name "${skill.name}" disagree on enabled state; last one wins`,
+          `[OpenClawConfigSync] Skills with duplicate key "${skillKey}" disagree on enabled state; last one wins`,
         );
       }
-      entries[skill.name] = { enabled: skill.enabled };
+      entries[skillKey] = { enabled: skill.enabled };
     }
     return entries;
   }
@@ -4255,7 +4276,11 @@ export class OpenClawConfigSync {
    * native channel connectors (DingTalk, Feishu, etc.) can discover and
    * invoke LobsterAI skills.
    */
-  private syncAgentsMd(workspaceDir: string, coworkConfig: CoworkConfig): string | undefined {
+  private syncAgentsMd(
+    workspaceDir: string,
+    coworkConfig: CoworkConfig,
+    includeDingTalkPolicies = false,
+  ): string | undefined {
     const MARKER = '<!-- LobsterAI managed: do not edit below this line -->';
 
     try {
@@ -4272,15 +4297,14 @@ export class OpenClawConfigSync {
       if (systemPrompt) {
         sections.push(`## System Prompt\n\n${systemPrompt}`);
       }
-      sections.push(MANAGED_LANGUAGE_POLICY_PROMPT);
-
       // Skills are now loaded by OpenClaw natively via skills.load.extraDirs
       // in openclaw.json, so we no longer embed the skills routing prompt here.
       sections.push(MANAGED_MULTISTEP_PLAN_DISCIPLINE_PROMPT);
       sections.push(MANAGED_TEXT_FILE_WRITE_PROMPT);
       sections.push(MANAGED_ASK_BEFORE_ASSUME_PROMPT);
-      sections.push(MANAGED_DINGTALK_RECEIPT_FIDELITY_PROMPT);
-      sections.push(MANAGED_DINGTALK_MESSAGING_PROMPT);
+      if (includeDingTalkPolicies) {
+        sections.push(MANAGED_DINGTALK_MINIMAL_POLICY_PROMPT);
+      }
 
       // Read existing file once to avoid TOCTOU issues
       let existingContent = '';
@@ -4297,8 +4321,7 @@ export class OpenClawConfigSync {
       // Older workspaces may already contain the proactive section seeded by
       // the bundled template. Remove only that exact H2 section while keeping
       // every other user-owned line above the managed marker intact.
-      const preservedUserContent = stripProactiveHeartbeatSection(userContent)
-        || readBundledOpenClawAgentsTemplate();
+      const preservedUserContent = migrateKnownDefaultAgentsTemplate(userContent);
 
       if (sections.length === 0) {
         // No managed content — remove the managed section if present,
@@ -4456,6 +4479,13 @@ export class OpenClawConfigSync {
     agentsOverride?: Agent[],
   ): { entries: Record<string, Record<string, unknown>> } {
     const agents = agentsOverride ?? this.getAgents?.() ?? [];
+    const skillKeyById = new Map(
+      (this.getSkillsList?.() ?? []).map(skill => [
+        skill.id,
+        skill.skillKey?.trim() || skill.name,
+      ]),
+    );
+    const resolveSkillKey = (skillId: string): string => skillKeyById.get(skillId) ?? skillId;
     const mainAgent = agents.find(agent => agent.id === AgentId.Main);
     // v2026.8.x schema rejects agents.*.cwd; older runtimes accept it.
     const omitCwd = this.usesOpenClaw831ConfigSchema();
@@ -4463,7 +4493,12 @@ export class OpenClawConfigSync {
 
     const list: Array<Record<string, unknown>> = [
       mainAgent
-        ? buildAgentEntry(mainAgent, defaultPrimaryModel, { availableProviders, omitCwd, workspace })
+        ? buildAgentEntry(mainAgent, defaultPrimaryModel, {
+            availableProviders,
+            omitCwd,
+            workspace,
+            resolveSkillKey,
+          })
         : {
             id: AgentId.Main,
             ...(workspace ? { workspace } : {}),
@@ -4480,6 +4515,7 @@ export class OpenClawConfigSync {
         stateDir,
         availableProviders,
         omitCwd,
+        resolveSkillKey,
       }),
     ];
 
@@ -4585,7 +4621,11 @@ export class OpenClawConfigSync {
    * The main agent's workspace is synced by `syncAgentsMd`. Non-main agents
    * get their own workspace directories under the openclaw state directory.
    */
-  private syncPerAgentWorkspaces(mainWorkspaceDir: string, coworkConfig: CoworkConfig): void {
+  private syncPerAgentWorkspaces(
+    mainWorkspaceDir: string,
+    coworkConfig: CoworkConfig,
+    includeDingTalkPolicies = false,
+  ): void {
     const agents = this.getAgents?.() ?? [];
     // Use the openclaw state directory as base, matching OpenClaw's own fallback
     // logic: {STATE_DIR}/workspace-{agentId}/
@@ -4627,7 +4667,7 @@ export class OpenClawConfigSync {
         this.syncAgentsMd(agentWorkspace, {
           ...coworkConfig,
           systemPrompt: coworkConfig.systemPrompt,
-        });
+        }, includeDingTalkPolicies);
 
         // Ensure memory directory exists
         const memoryDir = path.join(agentWorkspace, 'memory');

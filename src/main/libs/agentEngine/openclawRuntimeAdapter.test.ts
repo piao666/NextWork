@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import Database from 'better-sqlite3';
 import { expect, test, vi } from 'vitest';
 
 vi.mock('electron', () => ({
@@ -1000,6 +1001,10 @@ const TOOL_LOOP_SOFT_VETO_TEXT =
   + 'so this call was blocked as a stuck polling loop. Wait significantly longer before checking '
   + 'again, try a different approach, or report the current status to the user. '
   + 'Repeating the same blocked call will end this run.';
+const TOOL_LOOP_GENERIC_SOFT_VETO_TEXT =
+  'CRITICAL: Called exec with identical arguments and identical outcomes 10 times, '
+  + 'so this call was blocked as a repetition loop. Change the arguments or approach, '
+  + 'or report the current status to the user. Repeating the same blocked call will end this run.';
 const TOOL_LOOP_ESCALATED_VETO_TEXT =
   `${TOOL_LOOP_SOFT_VETO_TEXT} Session execution blocked to prevent resource waste.`;
 
@@ -1010,9 +1015,10 @@ test('isOpenClawToolLoopBlockedResultText matches critical loop vetoes only', ()
   expect(isOpenClawToolLoopBlockedResultText(`  ${TOOL_LOOP_POLL_BLOCK_TEXT}  `)).toBe(true);
   expect(isOpenClawToolLoopBlockedResultText(TOOL_LOOP_ESCALATED_VETO_TEXT)).toBe(true);
 
-  // Soft vetoes leave the run alive, so they must not arm the terminated-turn
-  // error override.
-  expect(isOpenClawToolLoopBlockedResultText(TOOL_LOOP_SOFT_VETO_TEXT)).toBe(false);
+  // Soft vetoes can still be followed by a generic incomplete turn when the
+  // model keeps repeating or reaches the tool-call cap. Preserve their cause.
+  expect(isOpenClawToolLoopBlockedResultText(TOOL_LOOP_SOFT_VETO_TEXT)).toBe(true);
+  expect(isOpenClawToolLoopBlockedResultText(TOOL_LOOP_GENERIC_SOFT_VETO_TEXT)).toBe(true);
 
   // Warnings and normal tool output must not be treated as a blocking veto.
   expect(isOpenClawToolLoopBlockedResultText(
@@ -1036,6 +1042,17 @@ test('resolveOpenClawToolLoopErrorOverride rewrites the generic incomplete-turn 
   // The technical detail keeps both the original copy and the veto reason.
   expect(override?.detailRawErrorMessage).toContain("Agent couldn't generate a response");
   expect(override?.detailRawErrorMessage).toContain(TOOL_LOOP_POLL_BLOCK_TEXT);
+});
+
+test('resolveOpenClawToolLoopErrorOverride handles the diagnostic soft-veto shape', () => {
+  const override = resolveOpenClawToolLoopErrorOverride(
+    TOOL_LOOP_GENERIC_SOFT_VETO_TEXT,
+    OPENCLAW_INCOMPLETE_TURN_ERROR_TEXT,
+  );
+
+  expect(override?.errorMessage).toBe(t('coworkErrorToolLoopBlocked'));
+  expect(override?.errorMessage).not.toBe('coworkErrorToolLoopBlocked');
+  expect(override?.detailRawErrorMessage).toContain(TOOL_LOOP_GENERIC_SOFT_VETO_TEXT);
 });
 
 test('resolveOpenClawToolLoopErrorOverride leaves unrelated errors untouched', () => {
@@ -3229,15 +3246,9 @@ function createRunTurnAdapter(options: {
   holdChatSend?: boolean;
   stateDir?: string;
   engineVersion?: string;
-  skillIndex?: Array<{ id: string; name: string; description: string }>;
-  routeTurnSkill?: (options: {
-    prompt: string;
-    candidates: Array<{ id: string; name: string; description: string }>;
-  }) => Promise<string | null>;
-  shortlistTurnSkills?: (options: {
-    prompt: string;
-    index: Array<{ id: string; name: string; description: string }>;
-  }) => Promise<Array<{ id: string; name: string; description: string }>>;
+  resolveSkillFilterKeys?: (ids: readonly string[]) => string[];
+  skillCatalogEntryCount?: number;
+  skillCatalogSkillKeys?: string[];
 } = {}) {
   const session = {
     id: 'session-1',
@@ -3317,15 +3328,15 @@ function createRunTurnAdapter(options: {
     }),
   };
   const adapter = new OpenClawRuntimeAdapter(store as never, engineManager as never, {
-    ...(options.skillIndex ? { getEnabledSkillIndex: () => options.skillIndex ?? [] } : {}),
-    ...(options.routeTurnSkill ? {
-      getSkillRouterPort: () => 1234,
-      routeTurnSkill: options.routeTurnSkill as never,
-    } : {}),
-    ...(options.shortlistTurnSkills ? {
-      getSkillRouterPort: () => 1234,
-      shortlistTurnSkills: options.shortlistTurnSkills as never,
-    } : {}),
+    ...(options.resolveSkillFilterKeys
+      ? { resolveSkillFilterKeys: options.resolveSkillFilterKeys }
+      : {}),
+    ...(options.skillCatalogEntryCount !== undefined
+      ? { getSkillCatalogEntryCount: () => options.skillCatalogEntryCount ?? 0 }
+      : {}),
+    ...(options.skillCatalogSkillKeys
+      ? { getSkillCatalogSkillKeys: () => options.skillCatalogSkillKeys ?? [] }
+      : {}),
   });
   adapter.gatewayClient = {
     start: () => {},
@@ -4195,7 +4206,9 @@ test('OpenClaw v2026.8.1 receives the session cwd as runtime context without an 
   expect(chatSend?.params.message).toContain(JSON.stringify(path.resolve('/tmp/lobsterai-selected-project')));
   expect(chatSend?.params.message).toContain('save final deliverables inside it');
   expect(chatSend?.params.message).toContain('clickable Markdown link');
-  expect(chatSend?.params.message).toContain('percent-encode spaces');
+  expect(chatSend?.params.message).toContain('Percent-encode spaces');
+  expect(chatSend?.params.message).toContain('a directory name, a file count, or');
+  expect(chatSend?.params.message).toContain('drafts are not deliverables');
 });
 
 test('continueSession leaves the complete runtime tool inventory discoverable on an ordinary turn', async () => {
@@ -4206,8 +4219,10 @@ test('continueSession leaves the complete runtime tool inventory discoverable on
   });
 
   const chatSend = requests.find(request => request.method === 'chat.send');
-  expect(chatSend?.params.message).not.toContain('[Turn capability policy]');
+  expect(chatSend?.params.message).toContain('[Turn capability policy]');
+  expect(chatSend?.params.message).toContain('## 技能发现');
   expect(chatSend?.params.message).not.toContain('## Office 文件');
+  expect(chatSend?.params.message).not.toContain('## 网络搜索');
   // 0918: toolsAllow is engine-rejected by the vendored v2026.8.1 closed
   // schema, so it must not be forwarded by default (see the env-gated test).
   expect(chatSend?.params).not.toHaveProperty('toolsAllow');
@@ -4255,12 +4270,94 @@ test('continueSession injects Office policy only for the current Office request'
   const chatSend = requests.find(request => request.method === 'chat.send');
   expect(chatSend?.params.message).toContain('[Turn capability policy]');
   expect(chatSend?.params.message).toContain('## Office 文件');
-  expect(chatSend?.params.message).toContain('最终成果必须保存在会话工作目录中');
+  expect(chatSend?.params.message).toContain('最终成果保存在会话工作目录');
   expect(chatSend?.params).toMatchObject({
     cwd: path.resolve('/tmp/lobsterai-selected-project'),
   });
-  expect(chatSend?.params.skillFilter).toEqual(['docx']);
+  expect(chatSend?.params.skillFilter).toEqual(['docx', 'skill-catalog']);
   expect(chatSend?.params).not.toHaveProperty('toolsAllow');
+});
+
+test('continueSession records the six OpenClaw prompt metrics for the completed turn', async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nextwork-prompt-metrics-'));
+  const sessionsDir = path.join(stateDir, 'agents', 'main', 'sessions');
+  fs.mkdirSync(sessionsDir, { recursive: true });
+  fs.writeFileSync(path.join(sessionsDir, 'sessions.json'), JSON.stringify({
+    'agent:main:lobsterai:session-1': {
+      systemPromptReport: {
+        systemPrompt: { chars: 30_000, projectContextChars: 8_000 },
+        skills: { promptChars: 4_218 },
+        tools: { schemaChars: 12_000 },
+        currentTurn: { promptChars: 42 },
+      },
+      contextBudgetStatus: { estimatedPromptTokens: 13_500 },
+    },
+  }), 'utf8');
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+  try {
+    const { adapter } = createRunTurnAdapter({ stateDir });
+    await adapter.continueSession('session-1', '你好', { skillIds: [] });
+
+    await vi.waitFor(() => {
+      expect(log).toHaveBeenCalledWith('[PromptMetrics]', expect.objectContaining({
+        sessionKey: 'agent:main:lobsterai:session-1',
+        systemPromptChars: 30_000,
+        projectContextChars: 8_000,
+        'skills.promptChars': 4_218,
+        'tools.schemaChars': 12_000,
+        promptChars: 42,
+        estimatedPromptTokens: 13_500,
+        promptCharsScope: 'current-turn',
+        estimatedPromptTokensSource: 'openclaw-pre-prompt-estimate',
+      }));
+    });
+  } finally {
+    log.mockRestore();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('continueSession records prompt metrics from the OpenClaw SQLite session store', async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nextwork-prompt-metrics-sqlite-'));
+  const agentDir = path.join(stateDir, 'agents', 'main', 'agent');
+  fs.mkdirSync(agentDir, { recursive: true });
+  const db = new Database(path.join(agentDir, 'openclaw-agent.sqlite'));
+  db.exec('CREATE TABLE session_nodes (session_key TEXT PRIMARY KEY, entry_json TEXT NOT NULL)');
+  db.prepare('INSERT INTO session_nodes (session_key, entry_json) VALUES (?, ?)').run(
+    'agent:main:lobsterai:session-1',
+    JSON.stringify({
+      systemPromptReport: {
+        systemPrompt: { chars: 30_100, projectContextChars: 8_100 },
+        skills: { promptChars: 225 },
+        tools: { schemaChars: 5_124 },
+        currentTurn: { promptChars: 43 },
+      },
+      contextBudgetStatus: { estimatedPromptTokens: 9_500 },
+    }),
+  );
+  db.close();
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+  try {
+    const { adapter } = createRunTurnAdapter({ stateDir });
+    await adapter.continueSession('session-1', '你好', { skillIds: [] });
+
+    await vi.waitFor(() => {
+      expect(log).toHaveBeenCalledWith('[PromptMetrics]', expect.objectContaining({
+        sessionKey: 'agent:main:lobsterai:session-1',
+        systemPromptChars: 30_100,
+        projectContextChars: 8_100,
+        'skills.promptChars': 225,
+        'tools.schemaChars': 5_124,
+        promptChars: 43,
+        estimatedPromptTokens: 9_500,
+      }));
+    });
+  } finally {
+    log.mockRestore();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
 });
 
 test('continueSession keeps web search available when PDF owns a current-market research turn', async () => {
@@ -4274,7 +4371,7 @@ test('continueSession keeps web search available when PDF owns a current-market 
 
   const chatSend = requests.find(request => request.method === 'chat.send');
   expect(chatSend?.params.message).toContain('## 网络搜索');
-  expect(chatSend?.params.skillFilter).toEqual(['pdf']);
+  expect(chatSend?.params.skillFilter).toEqual(['pdf', 'skill-catalog']);
   expect(chatSend?.params).not.toHaveProperty('toolsAllow');
 });
 
@@ -4303,25 +4400,25 @@ test('continueSession forwards an explicit skill filter to OpenClaw chat.send', 
   });
 
   const chatSend = requests.find(request => request.method === 'chat.send');
-  expect(chatSend?.params.skillFilter).toEqual(['xlsx']);
+  expect(chatSend?.params.skillFilter).toEqual(['xlsx', 'skill-catalog']);
 });
 
-test('continueSession forwards an empty skill filter', async () => {
+test('continueSession uses the skill catalog for an explicitly empty skill filter', async () => {
   const { adapter, requests } = createRunTurnAdapter();
 
   await adapter.continueSession('session-1', 'answer directly', { skillIds: [] });
 
   const chatSend = requests.find(request => request.method === 'chat.send');
-  expect(chatSend?.params.skillFilter).toEqual([]);
+  expect(chatSend?.params.skillFilter).toEqual(['skill-catalog']);
 });
 
-test('continueSession omits the skill filter when agent defaults should apply', async () => {
+test('continueSession uses the skill catalog when no agent skill defaults exist', async () => {
   const { adapter, requests } = createRunTurnAdapter();
 
   await adapter.continueSession('session-1', 'use the agent defaults');
 
   const chatSend = requests.find(request => request.method === 'chat.send');
-  expect(chatSend?.params).not.toHaveProperty('skillFilter');
+  expect(chatSend?.params.skillFilter).toEqual(['skill-catalog']);
 });
 
 test('continueSession leaves tools unrestricted for an unmapped third-party skill', async () => {
@@ -4598,6 +4695,7 @@ function createActiveTurn(sessionId: string, sessionKey: string, runId: string) 
     runId,
     model: '',
     turnToken: 1,
+    emptyResponseRetryAttempt: 0,
     startedAtMs: 1,
     knownRunIds: new Set([runId]),
     assistantMessageId: undefined,
@@ -7179,45 +7277,24 @@ test('native ask_user cancellation resolves through the gateway and clears the q
   });
 });
 
-test('continueSession automatically routes one matching skill from the lightweight index', async () => {
-  const skillIndex = [
-    { id: 'article-writer', name: '公众号文章写作', description: '撰写微信公众号文章' },
-    { id: 'stock-analyzer', name: '股票分析', description: '分析股票行情' },
-  ];
-  const shortlistTurnSkills = vi.fn(async () => [skillIndex[0]]);
-  const routeTurnSkill = vi.fn(async () => 'article-writer');
+test('continueSession exposes the catalog and lightweight skill keys for discovery', async () => {
   const { adapter, requests } = createRunTurnAdapter({
-    skillIndex,
-    shortlistTurnSkills,
-    routeTurnSkill,
+    skillCatalogSkillKeys: ['article-writer', 'xlsx'],
   });
 
-  await adapter.continueSession('session-1', '帮我写一篇公众号文章', {
-    skillIds: [],
-    allowAutomaticSkillRouting: true,
-  });
+  await adapter.continueSession('session-1', '你有哪些技能？', { skillIds: [] });
 
   const chatSend = requests.find(request => request.method === 'chat.send');
-  expect(shortlistTurnSkills).toHaveBeenCalledWith(expect.objectContaining({
-    index: skillIndex,
-  }));
-  expect(routeTurnSkill).toHaveBeenCalledWith(expect.objectContaining({
-    candidates: [expect.objectContaining({ id: 'article-writer' })],
-  }));
-  expect(chatSend?.params.skillFilter).toEqual(['article-writer']);
-  expect(chatSend?.params.message).not.toContain('stock-analyzer');
-  expect(chatSend?.params.message).not.toContain('撰写微信公众号文章');
+  expect(chatSend?.params.skillFilter).toEqual(['skill-catalog']);
+  expect(chatSend?.params.message).toContain('`article-writer`、`xlsx`');
+  expect(chatSend?.params.message).toContain('skill-catalog/INDEX.md');
 });
 
 test('continueSession records the runtime tool surface diagnostic', async () => {
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});
   try {
     const { adapter } = createRunTurnAdapter({
-      skillIndex: [{
-        id: 'article-writer',
-        name: '公众号文章写作',
-        description: '撰写微信公众号文章',
-      }],
+      skillCatalogEntryCount: 24,
     });
 
     await adapter.continueSession('session-1', '解释一下 React 的状态更新机制', {
@@ -7228,32 +7305,19 @@ test('continueSession records the runtime tool surface diagnostic', async () => 
       toolSearchMode: 'directory',
       toolsAllowMode: 'runtime-inventory',
       restrictionReason: 'none',
-      skillIndexCount: 1,
-      candidateSkillIds: [],
-      selectedSkillId: null,
+      skillCatalogEntryCount: 24,
+      skillFilterIds: ['skill-catalog'],
     }));
   } finally {
     log.mockRestore();
   }
 });
 
-test('continueSession still routes a business skill when the default media selection is auto', async () => {
-  const businessSkill = {
-    id: '88char-search',
-    name: 'Enterprise research',
-    description: 'Research company registration, shareholders, risks, and public information.',
-  };
-  const shortlistTurnSkills = vi.fn(async () => [businessSkill]);
-  const routeTurnSkill = vi.fn(async () => '88char-search');
-  const { adapter, requests } = createRunTurnAdapter({
-    skillIndex: [businessSkill],
-    shortlistTurnSkills,
-    routeTurnSkill,
-  });
+test('continueSession keeps catalog discovery when the default media selection is auto', async () => {
+  const { adapter, requests } = createRunTurnAdapter();
 
   await adapter.continueSession('session-1', 'Research Acme as a company', {
     skillIds: [],
-    allowAutomaticSkillRouting: true,
     mediaSelection: {
       mode: 'auto',
       imageModelId: 'default-image-model',
@@ -7262,79 +7326,97 @@ test('continueSession still routes a business skill when the default media selec
   });
 
   const chatSend = requests.find(request => request.method === 'chat.send');
-  expect(routeTurnSkill).toHaveBeenCalledWith(expect.objectContaining({
-    candidates: [expect.objectContaining({ id: '88char-search' })],
-  }));
-  expect(chatSend?.params.skillFilter).toEqual(['88char-search']);
+  expect(chatSend?.params.skillFilter).toEqual(['skill-catalog']);
 });
 
-test('continueSession always uses semantic shortlisting for a cross-language Skill match', async () => {
-  const articleWriter = {
-    id: 'article-writer',
-    name: 'article-writer',
-    description: 'Multi-style article creation skill for writing posts and drafts.',
-  };
-  const shortlistTurnSkills = vi.fn(async () => [articleWriter]);
-  const routeTurnSkill = vi.fn(async () => 'article-writer');
-  const { adapter, requests } = createRunTurnAdapter({
-    skillIndex: [articleWriter],
-    shortlistTurnSkills,
-    routeTurnSkill,
-  });
-
-  await adapter.continueSession('session-1', '帮我写一篇公众号文章', {
-    skillIds: [],
-    allowAutomaticSkillRouting: true,
-  });
-
-  const chatSend = requests.find(request => request.method === 'chat.send');
-  expect(shortlistTurnSkills).toHaveBeenCalledWith(expect.objectContaining({
-    prompt: '帮我写一篇公众号文章',
-  }));
-  expect(routeTurnSkill).toHaveBeenCalledWith(expect.objectContaining({
-    candidates: [articleWriter],
-  }));
-  expect(chatSend?.params.skillFilter).toEqual(['article-writer']);
-});
-
-test('continueSession keeps the explicit skill and skips automatic routing', async () => {
-  const routeTurnSkill = vi.fn(async () => 'article-writer');
-  const { adapter, requests } = createRunTurnAdapter({
-    skillIndex: [{ id: 'article-writer', name: '公众号文章写作', description: '撰写微信公众号文章' }],
-    routeTurnSkill,
-  });
+test('continueSession keeps an explicit skill alongside the discovery catalog', async () => {
+  const { adapter, requests } = createRunTurnAdapter();
 
   await adapter.continueSession('session-1', '制作 Word', {
     skillIds: ['docx'],
-    allowAutomaticSkillRouting: true,
   });
 
   const chatSend = requests.find(request => request.method === 'chat.send');
-  expect(routeTurnSkill).not.toHaveBeenCalled();
+  expect(chatSend?.params.skillFilter).toEqual(['docx', 'skill-catalog']);
+});
+
+test('continueSession normalizes an explicit directory id to the OpenClaw skill key', async () => {
+  const { adapter, requests } = createRunTurnAdapter({
+    resolveSkillFilterKeys: ids => ids.map(id => (
+      id === 'remotion' ? 'remotion-best-practices' : id
+    )),
+  });
+
+  await adapter.continueSession('session-1', 'Follow the selected Remotion workflow', {
+    skillIds: ['remotion'],
+  });
+
+  const chatSend = requests.find(request => request.method === 'chat.send');
+  expect(chatSend?.params.skillFilter).toEqual(['remotion-best-practices', 'skill-catalog']);
+});
+
+test('continueSession does not add the catalog to a dedicated media generation turn', async () => {
+  const { adapter, requests } = createRunTurnAdapter();
+
+  await adapter.continueSession('session-1', '生成一张海报', {
+    skillIds: ['docx'],
+    mediaSelection: {
+      mode: 'image',
+      imageModelId: 'image-model',
+    },
+  });
+
+  const chatSend = requests.find(request => request.method === 'chat.send');
   expect(chatSend?.params.skillFilter).toEqual(['docx']);
 });
 
-test('continueSession uses an empty skill filter when automatic routing declines', async () => {
-  const articleWriter = {
-    id: 'article-writer',
-    name: '公众号文章写作',
-    description: '撰写微信公众号文章',
-  };
-  const shortlistTurnSkills = vi.fn(async () => [articleWriter]);
-  const routeTurnSkill = vi.fn(async () => null);
+test('continueSession preserves an explicitly named media skill over the selected built-in model', async () => {
   const { adapter, requests } = createRunTurnAdapter({
-    skillIndex: [articleWriter],
-    shortlistTurnSkills,
-    routeTurnSkill,
+    skillCatalogSkillKeys: ['qwen-image', 'xlsx'],
   });
 
-  await adapter.continueSession('session-1', '公众号文章这个技能是什么？', {
+  await adapter.continueSession('session-1', '用 qwen-image 技能生成一张小猫图片', {
     skillIds: [],
-    allowAutomaticSkillRouting: true,
+    mediaSelection: {
+      mode: 'image',
+      imageModelId: 'g-image-2',
+    },
   });
 
   const chatSend = requests.find(request => request.method === 'chat.send');
-  expect(chatSend?.params.skillFilter).toEqual([]);
+  expect(chatSend?.params.skillFilter).toEqual(['qwen-image', 'skill-catalog']);
+  expect(chatSend?.params.message).toContain('skill-catalog/INDEX.md');
+  expect(chatSend?.params.message).not.toContain('[Media generation turn instruction]');
+  expect(chatSend?.params.message).not.toContain('You MUST use model "g-image-2"');
+});
+
+test('continueSession keeps the selected built-in model for an ordinary image request', async () => {
+  const { adapter, requests } = createRunTurnAdapter();
+
+  await adapter.continueSession('session-1', '生成一张小猫图片', {
+    skillIds: [],
+    mediaSelection: {
+      mode: 'image',
+      imageModelId: 'g-image-2',
+    },
+  });
+
+  const chatSend = requests.find(request => request.method === 'chat.send');
+  expect(chatSend?.params).not.toHaveProperty('skillFilter');
+  expect(chatSend?.params.message).toContain('[Media generation turn instruction]');
+  expect(chatSend?.params.message).toContain('You MUST use model "g-image-2"');
+});
+
+test('continueSession does not add the catalog to a prewarm turn', async () => {
+  const { adapter, requests } = createRunTurnAdapter();
+
+  await adapter.continueSession('session-1', 'ping', {
+    isPrewarmTurn: true,
+    skillIds: [],
+  });
+
+  const chatSend = requests.find(request => request.method === 'chat.send');
+  expect(chatSend?.params).not.toHaveProperty('skillFilter');
 });
 
 test('native ask_user keeps answers separate when question text is duplicated', async () => {
@@ -7638,6 +7720,157 @@ test('chat final completes after the retry grace window', async () => {
   } finally {
     vi.useRealTimers();
   }
+});
+
+test('pure empty chat final retries once after the completion grace window', async () => {
+  vi.useFakeTimers();
+  try {
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: 'summarize the dashboard method', timestamp: 1, metadata: {} },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    const turn = createActiveTurn(session.id, sessionKey, 'run-empty-first');
+    turn.autoFailover = {
+      prompt: 'summarize the dashboard method',
+      options: {},
+      triedModels: [],
+    };
+    const retryAdapter = adapter as unknown as {
+      runTurn(sessionId: string, prompt: string, options: Record<string, unknown>): Promise<void>;
+      syncFinalAssistantWithHistory(): Promise<void>;
+    };
+    const runTurnSpy = vi.spyOn(retryAdapter, 'runTurn').mockResolvedValue();
+    vi.spyOn(retryAdapter, 'syncFinalAssistantWithHistory').mockResolvedValue();
+    const completeSpy = vi.fn();
+    const errorSpy = vi.fn();
+
+    session.status = 'running';
+    adapter.on('complete', completeSpy);
+    adapter.on('error', errorSpy);
+    adapter.activeTurns.set(session.id, turn);
+    adapter.sessionIdByRunId.set(turn.runId, session.id);
+
+    adapter.handleChatEvent({
+      state: 'final',
+      runId: turn.runId,
+      sessionKey,
+      message: { role: 'assistant', content: '' },
+    }, 1);
+    await Promise.resolve();
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(800);
+
+    expect(runTurnSpy).toHaveBeenCalledOnce();
+    expect(runTurnSpy).toHaveBeenCalledWith(
+      session.id,
+      expect.stringContaining('summarize the dashboard method'),
+      expect.objectContaining({
+        skipInitialUserMessage: true,
+        emptyResponseRetryAttempt: 1,
+      }),
+    );
+    expect(session.status).toBe('running');
+    expect(completeSpy).not.toHaveBeenCalled();
+    expect(errorSpy).not.toHaveBeenCalled();
+    expect(session.messages.some(message => message.metadata?.reason === 'empty_model_response')).toBe(false);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('pure empty chat final fails visibly after its single automatic retry', async () => {
+  vi.useFakeTimers();
+  try {
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: 'summarize the dashboard method', timestamp: 1, metadata: {} },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    const turn = createActiveTurn(session.id, sessionKey, 'run-empty-retry');
+    turn.emptyResponseRetryAttempt = 1;
+    turn.autoFailover = {
+      prompt: 'summarize the dashboard method',
+      options: { emptyResponseRetryAttempt: 1 },
+      triedModels: [],
+    };
+    const retryAdapter = adapter as unknown as {
+      runTurn(sessionId: string, prompt: string, options: Record<string, unknown>): Promise<void>;
+      syncFinalAssistantWithHistory(): Promise<void>;
+    };
+    const runTurnSpy = vi.spyOn(retryAdapter, 'runTurn').mockResolvedValue();
+    vi.spyOn(retryAdapter, 'syncFinalAssistantWithHistory').mockResolvedValue();
+    const completeSpy = vi.fn();
+    const errorSpy = vi.fn();
+
+    session.status = 'running';
+    adapter.on('complete', completeSpy);
+    adapter.on('error', errorSpy);
+    adapter.activeTurns.set(session.id, turn);
+    adapter.sessionIdByRunId.set(turn.runId, session.id);
+
+    adapter.handleChatEvent({
+      state: 'final',
+      runId: turn.runId,
+      sessionKey,
+      message: { role: 'assistant', content: '' },
+    }, 1);
+    await Promise.resolve();
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(800);
+
+    expect(runTurnSpy).not.toHaveBeenCalled();
+    expect(completeSpy).not.toHaveBeenCalled();
+    expect(errorSpy).toHaveBeenCalledWith(session.id, t('taskEmptyModelResponse'));
+    expect(session.status).toBe('error');
+    expect(session.messages.at(-1)).toMatchObject({
+      type: 'system',
+      metadata: {
+        reason: 'empty_model_response',
+        retryAttempt: 1,
+      },
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('pure empty completion does not retry when final history reveals context maintenance', async () => {
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: 'continue the task', timestamp: 1, metadata: {} },
+  ]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  const turn = createActiveTurn(session.id, sessionKey, 'run-empty-maintenance');
+  turn.autoFailover = {
+    prompt: 'continue the task',
+    options: {},
+    triedModels: [],
+  };
+  const retryAdapter = adapter as unknown as {
+    runTurn(sessionId: string, prompt: string, options: Record<string, unknown>): Promise<void>;
+    syncFinalAssistantWithHistory(): Promise<void>;
+  };
+  const runTurnSpy = vi.spyOn(retryAdapter, 'runTurn').mockResolvedValue();
+  vi.spyOn(retryAdapter, 'syncFinalAssistantWithHistory').mockImplementation(async () => {
+    turn.hasContextMaintenanceTool = true;
+  });
+  const completeSpy = vi.fn();
+  const errorSpy = vi.fn();
+
+  session.status = 'running';
+  adapter.on('complete', completeSpy);
+  adapter.on('error', errorSpy);
+  adapter.activeTurns.set(session.id, turn);
+  adapter.latestTurnTokenBySession.set(session.id, turn.turnToken);
+
+  await adapter.completeDeferredChatFinalNow(session.id, turn, turn.runId);
+
+  expect(runTurnSpy).not.toHaveBeenCalled();
+  expect(errorSpy).not.toHaveBeenCalled();
+  expect(completeSpy).toHaveBeenCalledWith(session.id, turn.runId);
+  expect(session.status).toBe('completed');
+  expect(session.messages.some(message => message.metadata?.reason === 'empty_model_response')).toBe(false);
 });
 
 test('chat final completion is postponed when the same run continues streaming', async () => {

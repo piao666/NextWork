@@ -1,6 +1,6 @@
 ---
 name: frontend-design
-description: Use for web UI such as websites, pages, dashboards, components, and HTML/CSS or React interfaces. Not for static visual design.
+description: 'Web UI: websites, pages, dashboards, HTML/CSS and React interfaces. Do not use for static visual design or native apps.'
 license: Complete terms in LICENSE.txt
 official: true
 ---

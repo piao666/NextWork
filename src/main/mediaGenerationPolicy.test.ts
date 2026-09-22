@@ -7,6 +7,7 @@ import {
   MediaGenerationSkillId,
   MediaGenerationTool,
   MediaSelectionMode,
+  resolveExplicitMediaGenerationSkillIds,
   resolveMediaExclusiveSkillFilter,
   resolveMediaGenerationGate,
 } from './mediaGenerationPolicy';
@@ -60,16 +61,16 @@ test('media generation gate blocks wrong media type from selected turn model', (
   });
 });
 
-test('media selection removes competing media skills from an explicit skill filter', () => {
+test('media selection preserves a media skill explicitly selected for the turn', () => {
+  const skillFilter = [
+    'docx',
+    MediaGenerationSkillId.QwenImage,
+  ];
+
   expect(resolveMediaExclusiveSkillFilter({
-    skillFilter: [
-      'docx',
-      MediaGenerationSkillId.Seedream,
-      MediaGenerationSkillId.QwenImage,
-      MediaGenerationSkillId.Seedance,
-    ],
+    skillFilter,
     selection: { mode: MediaSelectionMode.Image, modelId: 'image-model' },
-  })).toEqual(['docx']);
+  })).toBe(skillFilter);
 });
 
 test('media selection resolves and filters non-main agent default skills', () => {
@@ -83,4 +84,16 @@ test('media skills remain available when no UI media model is selected', () => {
   const skillFilter = [MediaGenerationSkillId.Seedream];
 
   expect(resolveMediaExclusiveSkillFilter({ skillFilter })).toBe(skillFilter);
+});
+
+test('detects a media skill explicitly named in the user prompt', () => {
+  expect(resolveExplicitMediaGenerationSkillIds({
+    prompt: '用 qwen-image 这个技能生成一张小猫图片',
+  })).toEqual([MediaGenerationSkillId.QwenImage]);
+});
+
+test('does not activate a media skill that the user explicitly rejects', () => {
+  expect(resolveExplicitMediaGenerationSkillIds({
+    prompt: '不要用 qwen-image，直接生成一张小猫图片',
+  })).toEqual([]);
 });

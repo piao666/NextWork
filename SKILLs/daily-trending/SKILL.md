@@ -1,8 +1,6 @@
 ---
 name: daily-trending
-description: >-
-  Fetch today's trending topics from tophub.today across multiple platforms.
-  Triggered when users ask "what's trending today", "hot topics", "今日热搜", or "微博热搜".
+description: 'Multi-platform trending and hot-topic lists for today. Do not use for research on one specific subject or general news.'
 version: 1.0.0
 official: true
 ---

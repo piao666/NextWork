@@ -54,12 +54,17 @@ export const buildMediaGenerationTurnInstruction = (
   hasMediaSkillActive?: boolean,
   workflowKind?: SkinWorkflowKindValue,
   userPrompt?: string,
+  hasExplicitMediaSkillRequest = false,
 ): string => {
   if (workflowKind === SkinWorkflowKind.SkinPack) {
     return buildSkinPackInstruction(selection);
   }
 
   if (!hasMediaGenerationIntent(userPrompt)) {
+    return '';
+  }
+
+  if (hasExplicitMediaSkillRequest) {
     return '';
   }
 

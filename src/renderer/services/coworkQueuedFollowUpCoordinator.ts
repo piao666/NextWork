@@ -264,7 +264,6 @@ export class CoworkQueuedFollowUpCoordinator {
         systemPrompt: buildCoworkSystemPrompt(queuedSteer.skillPrompt),
         activeSkillIds: queuedSteer.activeSkillIds,
         runtimeSkillIds: queuedSteer.runtimeSkillIds,
-        allowAutomaticSkillRouting: queuedSteer.allowAutomaticSkillRouting,
         kitIds: queuedSteer.kitIds,
         kitReferences: queuedSteer.kitReferences,
         resolvedKitCapabilities: queuedSteer.resolvedKitCapabilities,

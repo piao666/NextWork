@@ -1,6 +1,6 @@
 ---
 name: seedream
-description: Use the Seedream image model for text-to-image generation, image editing, multi-image fusion, and web-search-assisted generation. Not for video generation.
+description: 'Image generation and editing: text-to-image, edits, multi-image fusion, and search-assisted generation. Not for video. Honor a named provider.'
 official: true
 version: 1.0.1
 ---

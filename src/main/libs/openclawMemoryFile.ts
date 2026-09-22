@@ -663,16 +663,53 @@ function isLegacyDefaultIdentity(content: string): boolean {
   return LEGACY_DEFAULT_IDENTITIES.has(content.trim());
 }
 
-function removeOpenClawSoulScaffold(workingDirectory: string | undefined): void {
+const MINIMAL_SOUL_TEMPLATE = '本文件描述角色与风格；留空表示使用产品默认风格。';
+const MINIMAL_USER_TEMPLATE = '本文件记录稳定的用户偏好与背景；由助手在对话中逐步补充。';
+
+function stripTemplateFrontMatter(content: string): string {
+  if (!content.startsWith('---')) {
+    return content.trim();
+  }
+
+  const endIndex = content.indexOf('\n---', 3);
+  return endIndex < 0 ? content.trim() : content.slice(endIndex + 4).trim();
+}
+
+function readBundledWorkspaceTemplate(filename: 'SOUL.md' | 'USER.md'): string | undefined {
+  const runtimeRoots = app.isPackaged === true
+    ? [path.join(process.resourcesPath, 'cfmind')]
+    : [
+        path.join(app.getAppPath(), 'vendor', 'openclaw-runtime', 'current'),
+        path.join(process.cwd(), 'vendor', 'openclaw-runtime', 'current'),
+        path.join(app.getAppPath(), 'openclaw'),
+        path.join(process.cwd(), 'openclaw'),
+      ];
+
+  for (const runtimeRoot of runtimeRoots) {
+    const templatePath = path.join(runtimeRoot, 'docs', 'reference', 'templates', filename);
+    try {
+      return stripTemplateFrontMatter(fs.readFileSync(templatePath, 'utf8'));
+    } catch {
+      // Try the next runtime/source location.
+    }
+  }
+  return undefined;
+}
+
+function migrateOpenClawWorkspaceScaffold(
+  workingDirectory: string | undefined,
+  filename: 'SOUL.md' | 'USER.md',
+  minimalContent: string,
+): void {
   const dir = (workingDirectory || '').trim() || DEFAULT_OPENCLAW_WORKSPACE;
-  const soulPath = path.join(dir, 'SOUL.md');
-  const content = readFileOrEmpty(soulPath);
-  if (
-    content.includes('# SOUL.md - Who You Are')
-    && content.includes("_You're not a chatbot. You're becoming someone._")
-  ) {
-    fs.writeFileSync(soulPath, '', 'utf8');
-    console.log(`${TAG} ensureDefaultIdentity: removed the default OpenClaw SOUL.md persona at ${soulPath}`);
+  const filePath = path.join(dir, filename);
+  const content = readFileOrEmpty(filePath);
+  const bundledTemplate = readBundledWorkspaceTemplate(filename);
+  const normalizedContent = content.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+  const normalizedTemplate = bundledTemplate?.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+  if (normalizedTemplate && normalizedContent === normalizedTemplate) {
+    fs.writeFileSync(filePath, `${minimalContent}\n`, 'utf8');
+    console.log(`${TAG} ensureDefaultIdentity: minimized default ${filename} at ${filePath}`);
   }
 }
 
@@ -691,7 +728,8 @@ export function ensureDefaultIdentity(workingDirectory: string | undefined): voi
     console.log(`${TAG} ensureDefaultIdentity: wrote default IDENTITY.md to ${filePath}`);
   }
 
-  removeOpenClawSoulScaffold(workingDirectory);
+  migrateOpenClawWorkspaceScaffold(workingDirectory, 'SOUL.md', MINIMAL_SOUL_TEMPLATE);
+  migrateOpenClawWorkspaceScaffold(workingDirectory, 'USER.md', MINIMAL_USER_TEMPLATE);
 
   // A lingering BOOTSTRAP.md reprograms the agent on every session start
   // ("If BOOTSTRAP.md exists, follow it first"). Once we own the identity,

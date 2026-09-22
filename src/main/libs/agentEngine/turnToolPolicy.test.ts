@@ -39,16 +39,14 @@ describe('resolveTurnToolsAllow', () => {
 
   test('describes runtime inventory and plan restrictions without listing a fake tool surface', () => {
     expect(buildTurnToolSurfaceDiagnostic({
-      skillIndexCount: 24,
-      candidateSkillIds: ['pdf', 'web-search'],
-      selectedSkillId: 'pdf',
+      skillCatalogEntryCount: 24,
+      skillFilterIds: ['pdf', 'skill-catalog'],
     })).toEqual({
       toolSearchMode: 'directory',
       toolsAllowMode: 'runtime-inventory',
       restrictionReason: 'none',
-      skillIndexCount: 24,
-      candidateSkillIds: ['pdf', 'web-search'],
-      selectedSkillId: 'pdf',
+      skillCatalogEntryCount: 24,
+      skillFilterIds: ['pdf', 'skill-catalog'],
     });
 
     expect(buildTurnToolSurfaceDiagnostic({ planMode: true })).toMatchObject({

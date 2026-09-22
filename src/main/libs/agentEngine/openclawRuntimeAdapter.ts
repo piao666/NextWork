@@ -1,3 +1,4 @@
+import Database from 'better-sqlite3';
 import { randomUUID } from 'crypto';
 import { app, BrowserWindow } from 'electron';
 import { EventEmitter } from 'events';
@@ -93,11 +94,13 @@ import type {
 import { OpenClawGatewayFailureKind } from '../../../shared/openclawEngine/constants';
 import { OpenClawTranscriptSafetyStatus } from '../../../shared/openclawTranscript/constants';
 import { ProviderName } from '../../../shared/providers';
+import { SkillCatalog } from '../../../shared/skills/constants';
 import type { Agent, CoworkExecutionMode, CoworkMessage, CoworkMessageMetadata, CoworkSession, CoworkSessionStatus, CoworkStore } from '../../coworkStore';
 import { t } from '../../i18n';
 import {
   isMediaGenerationSkillId,
   MediaGenerationTool,
+  resolveExplicitMediaGenerationSkillIds,
   resolveMediaExclusiveSkillFilter,
 } from '../../mediaGenerationPolicy';
 import type { SubagentMessageStore } from '../../subagentMessageStore';
@@ -260,13 +263,6 @@ import {
   summarizeThinkingMessageForDiagnostics,
 } from './thinking/diagnostics';
 import { buildTurnCapabilityPrompt, resolveTurnSkillIds } from './turnCapabilityPrompt';
-import {
-  routeTurnSkill,
-  type RouteTurnSkillOptions,
-  shortlistTurnSkills,
-  type ShortlistTurnSkillsOptions,
-  type TurnSkillIndexEntry,
-} from './turnSkillRouter';
 import {
   buildTurnToolSurfaceDiagnostic,
   isChatSendToolsAllowForwardingEnabled,
@@ -595,6 +591,22 @@ type ChannelSessionLifecycleRun = {
   observedAtMs: number;
 };
 
+function normalizeSkillFilterKeys(
+  skillIds: readonly string[] | undefined,
+  resolveSkillFilterKeys?: (ids: readonly string[]) => string[],
+): string[] | undefined {
+  if (!skillIds?.length) return undefined;
+
+  const requested = Array.from(new Set(skillIds.map(rawId => rawId.trim()).filter(Boolean)));
+  const resolved = resolveSkillFilterKeys ? resolveSkillFilterKeys(requested) : requested;
+  const normalized = Array.from(new Set(resolved.map(skillId => skillId.trim()).filter(Boolean)));
+  return normalized.length > 0 ? normalized : undefined;
+}
+
+function appendSkillCatalog(skillIds: readonly string[] | undefined): string[] {
+  return Array.from(new Set([...(skillIds ?? []), SkillCatalog.Id]));
+}
+
 type OpenClawRuntimeAdapterOptions = {
   normalizeModelRef?: (modelRef: string) => string;
   onChannelPromptSubmit?: (event: {
@@ -605,10 +617,9 @@ type OpenClawRuntimeAdapterOptions = {
   }) => void;
   onGatewayClientReady?: () => void;
   onBrowserToolEvent?: (event: AgentBrowserToolEvent) => void;
-  getEnabledSkillIndex?: () => readonly TurnSkillIndexEntry[];
-  getSkillRouterPort?: () => number | null;
-  routeTurnSkill?: (options: RouteTurnSkillOptions) => Promise<string | null>;
-  shortlistTurnSkills?: (options: ShortlistTurnSkillsOptions) => Promise<TurnSkillIndexEntry[]>;
+  resolveSkillFilterKeys?: (ids: readonly string[]) => string[];
+  getSkillCatalogEntryCount?: () => number;
+  getSkillCatalogSkillKeys?: () => string[];
   /** Live server-model catalog snapshot (short ids) for auto failover
    * candidate filtering; null when no snapshot is loaded (chain runs
    * as-is). Injected from main.ts (2026-09-17 leader decision ①). */
@@ -784,16 +795,20 @@ const OpenClawFailureFinalText = {
   GenericRunFailure: 'Something went wrong while processing your request',
 } as const;
 
-// A critical tool-loop veto replaces the blocked tool's result with a
-// "CRITICAL: ... Session execution blocked ..." text and terminates the run,
-// which then surfaces OpenClaw's generic incomplete-turn copy. Both strings
-// come from the pinned OpenClaw runtime (agents loop detection + embedded
-// runner); re-verify them when bumping the runtime version.
-const OPENCLAW_TOOL_LOOP_BLOCKED_RESULT_PATTERN = /^CRITICAL: [\s\S]*Session execution blocked/;
+// A critical tool-loop veto can either terminate immediately or first return a
+// soft-veto result that tells the model the next repeat will end the run. Some
+// runtime builds then hit the turn tool-call limit before adding the hard-stop
+// suffix. Capture both shapes so the eventual incomplete-turn error retains
+// the real cause. Re-verify these strings when bumping the runtime version.
+const OPENCLAW_TOOL_LOOP_BLOCKED_RESULT_PATTERNS = [
+  /^CRITICAL: [\s\S]*Session execution blocked/,
+  /^CRITICAL: [\s\S]*so this call was blocked as [\s\S]*Repeating the same blocked call will end this run\./,
+] as const;
 const OPENCLAW_INCOMPLETE_TURN_TEXT = "Agent couldn't generate a response";
 
 export function isOpenClawToolLoopBlockedResultText(text: string): boolean {
-  return OPENCLAW_TOOL_LOOP_BLOCKED_RESULT_PATTERN.test(text.trim());
+  const normalized = text.trim();
+  return OPENCLAW_TOOL_LOOP_BLOCKED_RESULT_PATTERNS.some(pattern => pattern.test(normalized));
 }
 
 export function resolveOpenClawToolLoopErrorOverride(
@@ -819,13 +834,14 @@ const OpenClawHistoryRole = {
  * (which adds the tried-model list and re-uses the original payload). */
 type RunTurnOptions = {
   skipInitialUserMessage?: boolean;
+  /** Internal loop guard for retrying a terminal response with no visible content or tool work. */
+  emptyResponseRetryAttempt?: number;
   /** Marks the turn as the hidden prewarm ping (guards the abort timer). */
   isPrewarmTurn?: boolean;
   /** Opt in to the adapter-level city-clarification gate (app cowork turns only). */
   clarifyGate?: boolean;
   systemPrompt?: string;
   skillIds?: string[];
-  allowAutomaticSkillRouting?: boolean;
   messageSkillIds?: string[];
   kitIds?: string[];
   kitReferences?: KitReference[];
@@ -870,6 +886,8 @@ type ActiveTurn = {
    * session.id and killed the user's in-flight weather run.
    */
   isPrewarmTurn?: boolean;
+  /** Number of app-level pure-empty response retries already attempted for this user turn. */
+  emptyResponseRetryAttempt?: number;
   /**
    * 渲染层处于手选模型模式（localStorage `cowork.manualModelMode`）。UI 手选会
    * 把选中的模型同时写进 agent 默认模型，于是 isSessionModelUserPicked 那套
@@ -936,9 +954,9 @@ type ActiveTurn = {
    */
   consecutiveToolErrorCount: number;
   /**
-   * Reason text of a critical tool-loop veto seen in this turn. The runtime
-   * ends such runs with its generic incomplete-turn copy, so this context is
-   * needed to surface an honest error message instead.
+   * Reason text of a critical tool-loop intervention seen in this turn. The
+   * runtime can later end such runs with its generic incomplete-turn copy, so
+   * this context is needed to surface an honest error message instead.
    */
   toolLoopBlockReason?: string;
   mediaStatusPollCountByToolCallId: Map<string, number>;
@@ -2794,6 +2812,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   private static readonly TERMINAL_BTW_RUN_ID_LIMIT = 1000;
   private static readonly LIFECYCLE_ERROR_FALLBACK_DELAY_MS = 20_000;
   private static readonly CHAT_FINAL_COMPLETION_GRACE_MS = 800;
+  private static readonly EMPTY_RESPONSE_RETRY_LIMIT = 1;
   private static readonly PLAN_MODE_RECOVERY_FOLLOWUP_GRACE_MS = 15_000;
   private static readonly TOOL_USE_FINAL_LIFECYCLE_END_GRACE_MS = 45_000;
   private static readonly SILENT_MAINTENANCE_FOLLOWUP_GRACE_MS = 60_000;
@@ -5007,7 +5026,6 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       skipInitialUserMessage: options.skipInitialUserMessage,
       clarifyGate: options.clarifyGate,
       skillIds: options.skillIds,
-      allowAutomaticSkillRouting: options.allowAutomaticSkillRouting,
       messageSkillIds: options.messageSkillIds,
       kitIds: options.kitIds,
       kitReferences: options.kitReferences,
@@ -5032,7 +5050,6 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       clarifyGate: options.clarifyGate,
       systemPrompt: options.systemPrompt,
       skillIds: options.skillIds,
-      allowAutomaticSkillRouting: options.allowAutomaticSkillRouting,
       messageSkillIds: options.messageSkillIds,
       kitIds: options.kitIds,
       kitReferences: options.kitReferences,
@@ -6482,9 +6499,17 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
 
     const systemPromptText = options.systemPrompt ?? session.systemPrompt ?? '';
     const requestedSkillIds = options.skillIds ?? agent?.skillIds;
-    const hasMediaSkillActive = requestedSkillIds?.some(isMediaGenerationSkillId) ?? false;
-    const effectiveSkillIds = resolveMediaExclusiveSkillFilter({
+    const explicitMediaSkillIds = resolveExplicitMediaGenerationSkillIds({
+      prompt: effectivePrompt,
       skillFilter: options.skillIds,
+    });
+    const hasExplicitMediaSkillRequest = explicitMediaSkillIds.length > 0;
+    const requestedTurnSkillIds = hasExplicitMediaSkillRequest
+      ? Array.from(new Set([...(options.skillIds ?? []), ...explicitMediaSkillIds]))
+      : requestedSkillIds;
+    const hasMediaSkillActive = requestedTurnSkillIds?.some(isMediaGenerationSkillId) ?? false;
+    const effectiveSkillIds = resolveMediaExclusiveSkillFilter({
+      skillFilter: hasExplicitMediaSkillRequest ? requestedTurnSkillIds : options.skillIds,
       agentSkillIds: agent?.skillIds,
       selection: options.mediaSelection,
     });
@@ -6493,63 +6518,39 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       hasMediaSkillActive,
       options.workflowKind,
       effectivePrompt,
+      hasExplicitMediaSkillRequest,
     );
     let turnSkillIds = resolveTurnSkillIds({
       prompt: effectivePrompt,
-      skillIds: effectiveSkillIds ?? requestedSkillIds,
+      skillIds: effectiveSkillIds ?? requestedTurnSkillIds,
     });
-    let enabledSkillIndex: readonly TurnSkillIndexEntry[] = [];
-    if (this.options.getEnabledSkillIndex) {
+    try {
+      turnSkillIds = normalizeSkillFilterKeys(turnSkillIds, this.options.resolveSkillFilterKeys);
+    } catch (error) {
+      console.warn('[SkillCatalog] Failed to resolve skill filter keys; using requested keys.', error);
+      turnSkillIds = normalizeSkillFilterKeys(turnSkillIds);
+    }
+    const usesDedicatedSkillSurface = options.isPrewarmTurn === true
+      || Boolean(options.workflowKind)
+      || Boolean(mediaGenerationTurnInstruction);
+    if (!usesDedicatedSkillSurface) {
+      turnSkillIds = appendSkillCatalog(turnSkillIds);
+    }
+    let skillCatalogEntryCount: number | null = null;
+    let skillCatalogSkillKeys: string[] = [];
+    if (this.options.getSkillCatalogEntryCount) {
       try {
-        enabledSkillIndex = this.options.getEnabledSkillIndex() ?? [];
+        skillCatalogEntryCount = this.options.getSkillCatalogEntryCount();
       } catch (error) {
-        console.warn('[SkillRouter] failed to read enabled Skill index; continuing without automatic routing.', error);
+        console.warn('[SkillCatalog] Failed to read catalog entry count.', error);
       }
     }
-    let routedCandidateSkillIds: string[] = [];
-    const automaticSkillRoutingAllowed = options.allowAutomaticSkillRouting === true
-      && !options.isPrewarmTurn
-      && !options.workflowKind
-      && !mediaGenerationTurnInstruction
-      && !containsPlanModePrompt(systemPromptText)
-      && (turnSkillIds?.length ?? 0) === 0;
-    if (automaticSkillRoutingAllowed) {
-      const routeStartedAtMs = Date.now();
-      let candidates: TurnSkillIndexEntry[] = [];
-      let selectedSkillId: string | null = null;
+    if (this.options.getSkillCatalogSkillKeys) {
       try {
-        const proxyPort = this.options.getSkillRouterPort
-          ? this.options.getSkillRouterPort()
-          : getOpenClawTokenProxyPort();
-        if (enabledSkillIndex.length > 0 && proxyPort) {
-          candidates = await (this.options.shortlistTurnSkills ?? shortlistTurnSkills)({
-            prompt: effectivePrompt,
-            index: enabledSkillIndex,
-            port: proxyPort,
-            model: resolveClassifyModel(),
-            extraBody: resolveClassifyExtraBody(),
-          });
-        }
-        if (candidates.length > 0 && proxyPort) {
-          selectedSkillId = await (this.options.routeTurnSkill ?? routeTurnSkill)({
-            prompt: effectivePrompt,
-            candidates,
-            port: proxyPort,
-            model: resolveClassifyModel(),
-            extraBody: resolveClassifyExtraBody(),
-          });
-        }
+        skillCatalogSkillKeys = this.options.getSkillCatalogSkillKeys();
       } catch (error) {
-        console.warn('[SkillRouter] routing failed; using no skill.', error);
+        console.warn('[SkillCatalog] Failed to read catalog skill keys.', error);
       }
-      routedCandidateSkillIds = candidates.map(candidate => candidate.id);
-      turnSkillIds = selectedSkillId ? [selectedSkillId] : [];
-      console.log(
-        '[SkillRouter] routing completed.',
-        `Candidates ${candidates.map(candidate => candidate.id).join(',') || 'none'}.`,
-        `Selected ${selectedSkillId ?? 'none'}.`,
-        `Elapsed ${Date.now() - routeStartedAtMs}ms.`,
-      );
     }
     const planModeExecutionApproved = containsPlanModePrompt(systemPromptText)
       && isPlanImplementationApproval(effectivePrompt)
@@ -6557,6 +6558,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     const turnCapabilityPrompt = buildTurnCapabilityPrompt({
       prompt: effectivePrompt,
       skillIds: turnSkillIds,
+      skillCatalogSkillKeys,
       skillsDirPath: path.join(app.getPath('userData'), 'SKILLs').replace(/\\/g, '/'),
     });
     const outboundSystemPrompt = [
@@ -6569,9 +6571,8 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     console.log('[ToolSurface]', buildTurnToolSurfaceDiagnostic({
       planMode,
       planModeExecutionApproved,
-      skillIndexCount: this.options.getEnabledSkillIndex ? enabledSkillIndex.length : null,
-      candidateSkillIds: routedCandidateSkillIds,
-      selectedSkillId: turnSkillIds?.[0] ?? null,
+      skillCatalogEntryCount,
+      skillFilterIds: turnSkillIds,
     }));
     if (planModeExecutionApproved) {
       console.log(
@@ -6659,6 +6660,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       // the failover decision runs in the chat.final handler, which only has
       // the ActiveTurn. See RunTurnOptions.manualModelSelection.
       manualModelSelection: options.manualModelSelection === true,
+      emptyResponseRetryAttempt: options.emptyResponseRetryAttempt ?? 0,
       // Re-send payload for the auto failover path (2026-09-17): real turns
       // only — the prewarm ping never fails a user turn over. The options
       // object is reused verbatim on re-send; skipInitialUserMessage is
@@ -6855,17 +6857,11 @@ this.logAssistantModelLabel(
         'Treat this path as the cwd for the current session. Resolve relative local paths against it,',
         'set command cwd to it when the tool supports cwd, and save final deliverables inside it.',
         'The agent workspace is internal runtime storage; do not place user deliverables there.',
-        // 0920 交付可见性修复：交付文件必须以 markdown 链接列进最终回复，聊天 UI 由
-        // MarkdownContent 渲染成可点击/可预览的文件卡片（MEDIA: 指令被引擎剥离且
-        // 事件流不携带 attachment，20 PDF 实测 UI 零卡片；markdown 链接直达 UI）。
-        'At the end of the turn you MUST list every user-facing deliverable file (PDF/Word/',
-        'Excel/images/etc. produced this turn) in the final reply as a clickable Markdown link',
-        'with its absolute path, one file per line:',
-        '  `[01_report.pdf](file:///C:/Users/.../01_report.pdf)`',
-        '- Use forward slashes in the link target and percent-encode spaces (e.g. `%20`).',
-        '- A directory name, a file count, or prose listing filenames is NOT delivery — files',
-        'without a Markdown link are invisible to the user.',
-        '- Helper scripts, scratch data, and intermediate drafts are not deliverables; do not link them.',
+        '- List every user-facing file you produced this turn as a clickable Markdown link in the',
+        '  final reply, one file per line, with its absolute path; a directory name, a file count, or',
+        '  prose listing filenames is not delivery.',
+        '- Percent-encode spaces in the link target (`%20`). Scripts, scratch data, and intermediate',
+        '  drafts are not deliverables.',
       ].join('\n'));
     }
     if (currentModel) {
@@ -7792,10 +7788,10 @@ this.logAssistantModelLabel(
   }
 
   /**
-   * The runtime ends a critically tool-loop-vetoed run with its generic
+   * The runtime can end a critically tool-loop-intervened run with its generic
    * incomplete-turn copy, which reads like a model failure. When this turn saw
-   * a loop veto, surface an honest localized message instead and keep the veto
-   * reason in the technical detail for diagnosis.
+   * a loop intervention, surface an honest localized message instead and keep
+   * the reason in the technical detail for diagnosis.
    */
   private resolveTurnErrorMessageWithToolLoopContext(
     turn: ActiveTurn | undefined,
@@ -11670,6 +11666,7 @@ this.logAssistantModelLabel(
           }, 2000);
         }
       }
+      void this.logPromptMetrics(turn.sessionKey, payload.runId ?? turn.runId);
     }
 
     const visibleFinalTextForDecision = turn.currentText.trim() ? turn.currentText : finalText;
@@ -11882,6 +11879,35 @@ this.logAssistantModelLabel(
         console.warn(`[OpenClawRuntime] thinking-only response detected after waiting for follow-up in session ${sessionId}.`);
       }
     }
+    if (
+      !turn.planMode
+      && !turn.currentText.trim()
+      && !turn.currentAssistantSegmentText.trim()
+      && !this.hasTurnToolWork(sessionId, turn)
+      && !turn.hasContextMaintenanceTool
+      && !turn.hasContextCompactionEvent
+      && !turn.pendingRecoverableFollowup
+      && !turn.pendingOpenClawRetry
+    ) {
+      // The gateway can commit chat.history shortly after chat.final. Recheck
+      // once at the end of the grace window before starting a fresh run.
+      await this.syncFinalAssistantWithHistory(sessionId, turn, { requireActiveTurn: true });
+      if (this.activeTurns.get(sessionId) !== turn || turn.stopRequested) return;
+
+      const recoveredText = turn.currentAssistantSegmentText.trim() || turn.currentText.trim();
+      if (
+        !recoveredText
+        && !this.hasTurnToolWork(sessionId, turn)
+        && !turn.hasContextMaintenanceTool
+        && !turn.hasContextCompactionEvent
+        && !turn.pendingRecoverableFollowup
+        && !turn.pendingOpenClawRetry
+      ) {
+        if (this.retryPureEmptyResponse(sessionId, turn)) return;
+        this.failPureEmptyResponse(sessionId, turn);
+        return;
+      }
+    }
     if (turn.finalCompletionAllowLateContinuation) {
       turn.allowRecentlyClosedRunRetryReopenOnCleanup = true;
     }
@@ -11893,6 +11919,74 @@ this.logAssistantModelLabel(
     this.emit('complete', sessionId, runId);
     this.cleanupSessionTurn(sessionId);
     this.resolveTurn(sessionId);
+  }
+
+  private retryPureEmptyResponse(sessionId: string, turn: ActiveTurn): boolean {
+    if (
+      turn.isPrewarmTurn
+      || (turn.emptyResponseRetryAttempt ?? 0) >= OpenClawRuntimeAdapter.EMPTY_RESPONSE_RETRY_LIMIT
+      || this.stoppedSessions.has(sessionId)
+      || this.manuallyStoppedSessions.has(sessionId)
+    ) {
+      return false;
+    }
+
+    const resendPayload = turn.autoFailover;
+    if (!resendPayload) return false;
+
+    const nextAttempt = (turn.emptyResponseRetryAttempt ?? 0) + 1;
+    const recoveryPrompt = buildTurnRecoveryPrompt(resendPayload.prompt);
+    console.warn(
+      '[OpenClawRuntime] retrying a terminal response with no visible content.',
+      `sessionId=${sessionId}`,
+      `runId=${turn.runId}`,
+      `attempt=${nextAttempt}/${OpenClawRuntimeAdapter.EMPTY_RESPONSE_RETRY_LIMIT}`,
+    );
+
+    this.cleanupSessionTurn(sessionId);
+    this.resolveTurn(sessionId);
+    this.store.updateSession(sessionId, { status: 'running' });
+    this.emitSessionStatus(sessionId, 'running');
+    void this.runTurn(sessionId, recoveryPrompt, {
+      ...resendPayload.options,
+      skipInitialUserMessage: true,
+      emptyResponseRetryAttempt: nextAttempt,
+    }).catch((retryError) => {
+      const retryMessage = retryError instanceof Error ? retryError.message : String(retryError);
+      console.error(
+        `[OpenClawRuntime] pure-empty response retry failed for session ${sessionId}:`,
+        retryError,
+      );
+      if (this.store.getSession(sessionId)?.status !== 'error') {
+        this.store.updateSession(sessionId, { status: 'error' });
+        this.emit('error', sessionId, retryMessage);
+      }
+    });
+    return true;
+  }
+
+  private failPureEmptyResponse(sessionId: string, turn: ActiveTurn): void {
+    const emptyResponseMessage = t('taskEmptyModelResponse');
+    console.warn(
+      '[OpenClawRuntime] terminal model response remained empty and cannot be retried.',
+      `sessionId=${sessionId}`,
+      `runId=${turn.runId}`,
+      `retryAttempt=${turn.emptyResponseRetryAttempt ?? 0}`,
+    );
+    this.store.updateSession(sessionId, { status: 'error' });
+    const errorMessage = this.store.addMessage(sessionId, {
+      type: 'system',
+      content: emptyResponseMessage,
+      metadata: {
+        error: emptyResponseMessage,
+        reason: 'empty_model_response',
+        retryAttempt: turn.emptyResponseRetryAttempt ?? 0,
+      },
+    });
+    this.emit('message', sessionId, errorMessage);
+    this.emit('error', sessionId, emptyResponseMessage);
+    this.cleanupSessionTurn(sessionId);
+    this.rejectTurn(sessionId, new Error(emptyResponseMessage));
   }
 
   private async recoverPlanModeAfterSafetyAbort(sessionId: string, turn: ActiveTurn): Promise<void> {
@@ -12155,6 +12249,105 @@ this.logAssistantModelLabel(
       }
     } catch (error) {
       console.debug('[OpenClawRuntime] syncUsageMetadata failed:', error);
+    }
+  }
+
+  private async logPromptMetrics(
+    sessionKey: string,
+    runId: string,
+  ): Promise<void> {
+    let stateDir = '';
+    try {
+      stateDir = this.engineManager.getStateDir();
+    } catch {
+      return;
+    }
+    const agentId = extractAgentIdFromKey(sessionKey) ?? 'main';
+    if (!stateDir || !/^[a-zA-Z0-9_-]+$/.test(agentId)) return;
+
+    const legacySessionStorePath = path.join(
+      stateDir,
+      'agents',
+      agentId,
+      'sessions',
+      'sessions.json',
+    );
+
+    try {
+      let entry: Record<string, unknown> | null = null;
+      try {
+        const store = JSON.parse(
+          await fs.promises.readFile(legacySessionStorePath, 'utf8'),
+        ) as unknown;
+        if (isRecord(store) && isRecord(store[sessionKey])) {
+          entry = store[sessionKey];
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error;
+      }
+
+      if (!entry) {
+        const agentDbPath = path.join(
+          stateDir,
+          'agents',
+          agentId,
+          'agent',
+          'openclaw-agent.sqlite',
+        );
+        let db: Database.Database | null = null;
+        try {
+          db = new Database(agentDbPath, { readonly: true, fileMustExist: true });
+          const row = db.prepare(
+            'SELECT entry_json FROM session_nodes WHERE session_key = ? LIMIT 1',
+          ).get(sessionKey) as { entry_json?: unknown } | undefined;
+          if (typeof row?.entry_json === 'string') {
+            const parsed = JSON.parse(row.entry_json) as unknown;
+            if (isRecord(parsed)) entry = parsed;
+          }
+        } finally {
+          db?.close();
+        }
+      }
+
+      if (!entry) return;
+      const report = isRecord(entry.systemPromptReport) ? entry.systemPromptReport : null;
+      const systemPrompt = report && isRecord(report.systemPrompt) ? report.systemPrompt : null;
+      const skills = report && isRecord(report.skills) ? report.skills : null;
+      const tools = report && isRecord(report.tools) ? report.tools : null;
+      const currentTurn = report && isRecord(report.currentTurn) ? report.currentTurn : null;
+      const contextBudget = isRecord(entry.contextBudgetStatus) ? entry.contextBudgetStatus : null;
+
+      const systemPromptChars = systemPrompt?.chars;
+      const projectContextChars = systemPrompt?.projectContextChars;
+      const skillsPromptChars = skills?.promptChars;
+      const toolsSchemaChars = tools?.schemaChars;
+      const promptChars = currentTurn?.promptChars;
+      const estimatedPromptTokens = contextBudget?.estimatedPromptTokens;
+      if (
+        ![systemPromptChars, projectContextChars, skillsPromptChars, toolsSchemaChars, promptChars]
+          .some(value => typeof value === 'number')
+        && typeof estimatedPromptTokens !== 'number'
+      ) {
+        return;
+      }
+
+      console.log('[PromptMetrics]', {
+        sessionKey,
+        runId,
+        systemPromptChars: typeof systemPromptChars === 'number' ? systemPromptChars : null,
+        projectContextChars: typeof projectContextChars === 'number' ? projectContextChars : null,
+        'skills.promptChars': typeof skillsPromptChars === 'number' ? skillsPromptChars : null,
+        'tools.schemaChars': typeof toolsSchemaChars === 'number' ? toolsSchemaChars : null,
+        promptChars: typeof promptChars === 'number' ? promptChars : null,
+        estimatedPromptTokens:
+          typeof estimatedPromptTokens === 'number' ? estimatedPromptTokens : null,
+        promptCharsScope: 'current-turn',
+        estimatedPromptTokensSource: 'openclaw-pre-prompt-estimate',
+      });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        console.debug('[PromptMetrics] unable to read OpenClaw session metrics:', error);
+      }
     }
   }
 

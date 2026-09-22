@@ -1,6 +1,6 @@
 ---
 name: create-plan
-description: Create a concise plan. Use when a user explicitly asks for a plan related to a coding task.
+description: 'Implementation plans for coding or engineering tasks, when the user explicitly asks for a plan. Do not use for content plans or ordinary task breakdowns.'
 official: true
 metadata:
   short-description: Create a plan

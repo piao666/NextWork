@@ -34,6 +34,10 @@ import { OpenClawConfigImpact } from '../../libs/openclawConfigImpact';
 import type { SkillManager } from '../../skills/skillManager';
 import { createSkinPackKitLifecycle } from '../../skins/skinPackKitLifecycle';
 import type { SqliteStore } from '../../sqliteStore';
+import {
+  createKitSkillTargetDirectory,
+  normalizeKitSkillFolderName,
+} from './kitSkillTarget';
 
 const KITS_INSTALLED_KEY: KitStoreKey = KitStoreKeyValue.Installed;
 const SKILLS_DIR_NAME = 'SKILLs';
@@ -136,10 +140,6 @@ function ensureSkillsRoot(): string {
     fs.mkdirSync(root, { recursive: true });
   }
   return root;
-}
-
-function normalizeFolderName(name: string): string {
-  return name.replace(/[^a-zA-Z0-9_\-\.]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '') || 'skill';
 }
 
 function normalizeWindowsAttrs(targetDir: string): void {
@@ -344,13 +344,8 @@ export function registerKitHandlers(deps: KitHandlerDeps): void {
       const sourceSkillMetadata = normalizeKitSkillMetadataList(params.skillList);
 
       for (const skillDir of skillDirs) {
-        const folderName = normalizeFolderName(path.basename(skillDir));
-        let targetDir = path.resolve(root, folderName);
-        let suffix = 1;
-        while (fs.existsSync(targetDir)) {
-          targetDir = path.resolve(root, `${folderName}-${suffix}`);
-          suffix += 1;
-        }
+        const folderName = normalizeKitSkillFolderName(path.basename(skillDir));
+        const targetDir = createKitSkillTargetDirectory(root, folderName);
         cpRecursiveSync(skillDir, targetDir);
         normalizeWindowsAttrs(targetDir);
         const installedSkillId = path.basename(targetDir);

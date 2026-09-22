@@ -20,6 +20,10 @@ const {
   extractDescription,
   sanitizeZipEntryPermissions,
   getSkillScriptRuntimeCandidates,
+  normalizeSkillIdentity,
+  reserveSkillIdentity,
+  shouldReplaceSkillIdentity,
+  buildOpenClawSkillCatalogEntries,
 } = __skillManagerTestUtils;
 
 afterEach(() => {
@@ -48,6 +52,72 @@ test('sanitizeZipEntryPermissions keeps executable script files executable', () 
   sanitizeZipEntryPermissions(entry);
 
   expect((entry.externalFileAttributes >> 16) & 0o777).toBe(0o755);
+});
+
+test('normalizeSkillIdentity uses the skill key instead of the install directory', () => {
+  expect(normalizeSkillIdentity('document-organizer', 'document-organizer-1'))
+    .toBe('document-organizer');
+  expect(normalizeSkillIdentity('Document-Organizer', 'fallback'))
+    .toBe('document-organizer');
+  expect(normalizeSkillIdentity('', 'document-organizer-1'))
+    .toBe('document-organizer-1');
+});
+
+test('reserveSkillIdentity rejects the same logical skill under a suffixed directory', () => {
+  const identities = new Set<string>();
+
+  expect(reserveSkillIdentity(identities, 'document-organizer', 'document-organizer')).toBe(true);
+  expect(reserveSkillIdentity(identities, 'document-organizer', 'document-organizer-1')).toBe(false);
+  expect(reserveSkillIdentity(identities, 'another-skill', 'another-skill')).toBe(true);
+});
+
+test('shouldReplaceSkillIdentity prefers the canonical directory before root precedence', () => {
+  expect(shouldReplaceSkillIdentity(
+    { rootIndex: 0, exactIdMatch: true },
+    { rootIndex: 1, exactIdMatch: false },
+  )).toBe(false);
+  expect(shouldReplaceSkillIdentity(
+    { rootIndex: 0, exactIdMatch: true },
+    { rootIndex: 1, exactIdMatch: true },
+  )).toBe(true);
+});
+
+test('buildOpenClawSkillCatalogEntries keeps visible bundled and extra skills', () => {
+  const entries = buildOpenClawSkillCatalogEntries([
+    {
+      name: 'Bundled skill',
+      description: 'Built into OpenClaw',
+      source: 'openclaw-bundled',
+      bundled: true,
+      filePath: 'C:\\OpenClaw\\skills\\bundled\\SKILL.md',
+      baseDir: 'C:\\OpenClaw\\skills\\bundled',
+      skillKey: 'bundled-skill',
+      modelVisible: true,
+    },
+    {
+      name: 'Extra skill',
+      description: 'Installed extension',
+      source: 'openclaw-extra',
+      bundled: false,
+      filePath: 'C:\\OpenClaw\\extra\\extra\\SKILL.md',
+      baseDir: 'C:\\OpenClaw\\extra\\extra',
+      skillKey: 'extra-skill',
+      modelVisible: true,
+    },
+    {
+      name: 'Hidden skill',
+      description: 'Not exposed to model',
+      source: 'openclaw-bundled',
+      bundled: true,
+      filePath: 'C:\\OpenClaw\\skills\\hidden\\SKILL.md',
+      baseDir: 'C:\\OpenClaw\\skills\\hidden',
+      skillKey: 'hidden-skill',
+      modelVisible: false,
+    },
+  ]);
+
+  expect(entries.map(entry => entry.skillKey)).toEqual(['bundled-skill', 'extra-skill']);
+  expect(entries.map(entry => entry.source)).toEqual(['openclaw-bundled', 'openclaw-extra']);
 });
 
 // ==================== parseFrontmatter ====================
@@ -380,6 +450,10 @@ test('refreshes bundled skills when the user copy has no version', () => {
 
 test('does not refresh bundled skills when versions match', () => {
   expect(__skillManagerTestUtils.shouldRefreshBundledSkill('1.0.0', '1.0.0')).toBe(false);
+});
+
+test('refreshes bundled skill metadata when the bundled patch version increases', () => {
+  expect(__skillManagerTestUtils.shouldRefreshBundledSkill('1.0.3', '1.0.2')).toBe(true);
 });
 
 test('does not refresh bundled skills without a bundled version', () => {

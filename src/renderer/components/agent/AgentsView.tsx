@@ -15,8 +15,10 @@ import { skillService } from '../../services/skill';
 import { websocketService } from '../../services/websocket';
 import { RootState } from '../../store';
 import { selectCoworkConfig } from '../../store/selectors/coworkSelectors';
+import type { Agent } from '../../types/agent';
 import type { IMGatewayConfig } from '../../types/im';
 import { FALLBACK_AGENT_AVATAR_FILENAME, handleAvatarImgError, PRESET_AVATAR_NAMES, toWebpPresetAvatar } from '../../utils/agentAvatar';
+import { isDefaultQuickCommand, resolveDefaultQuickCommandPrompt } from '../../utils/agentQuickCommands';
 import { matchesOpenClawModelRef, resolveOpenClawModelRef, toOpenClawModelRef } from '../../utils/openclawModelRef';
 import { getCompactFolderName } from '../../utils/path';
 import { getVisibleIMPlatforms } from '../../utils/regionFilter';
@@ -141,12 +143,8 @@ const simplifyQuickCommands = (commands?: Employee['quickCommands']) => (
   commands?.map(cmd => ({
     title: cmd.title,
     prompt: cmd.prompt,
-    isDefault: cmd.isDefault === true,
+    isDefault: isDefaultQuickCommand(cmd),
   })) || []
-);
-
-const getDefaultQuickCommandPrompt = (commands?: Array<{ prompt?: string; isDefault?: boolean }>) => (
-  commands?.find(command => command.isDefault === true && command.prompt?.trim())?.prompt?.trim()
 );
 
 /** 头像选择器里的单个预设头像项：直接渲染 webp，缺失时兜底到默认头像 */
@@ -784,9 +782,18 @@ const AgentsView: React.FC<AgentsViewProps> = ({
   const enabledAgents = agents.filter((a) => a.enabled && a.id !== 'main');
 
   const handleSwitchAgent = (agentId: string, options?: AgentSwitchOptions) => {
+    const agent = agents.find(item => item.id === agentId);
+    const marketEmployeeId = Number(agent?.presetId?.match(/^market-(\d+)$/)?.[1]);
+    const marketEmployee = Number.isFinite(marketEmployeeId)
+      ? allMarketEmployees.find(employee => employee.id === marketEmployeeId)
+      : undefined;
+    const prefillPrompt = options?.prefillPrompt
+      || resolveDefaultQuickCommandPrompt(marketEmployee?.quickCommands)
+      || resolveDefaultQuickCommandPrompt(agent?.quickCommands);
+
     agentService.switchAgent(agentId);
     coworkService.loadSessions(); // 不传agentId，加载所有sessions
-    onShowCowork?.(options);
+    onShowCowork?.(prefillPrompt ? { prefillPrompt } : undefined);
   };
 
   const handleUseEmployee = async (agentId: string) => {
@@ -1817,6 +1824,7 @@ const MyAgentsTab: React.FC<MyAgentsTabProps> = ({
       <div className="flex-1 overflow-hidden bg-[#F8F9FB] dark:bg-[#0F1117]">
         {selectedAgent ? (
           <AgentDetailPanel
+            key={selectedAgent.id}
             agent={selectedAgent}
             onOpenSettings={onOpenSettings}
             onSwitchAgent={onSwitchAgent}
@@ -1840,7 +1848,7 @@ interface AgentDetailPanelProps {
 }
 
 const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgent }) => {
-  const defaultPrefillPrompt = getDefaultQuickCommandPrompt(agent.quickCommands);
+  const defaultPrefillPrompt = resolveDefaultQuickCommandPrompt(agent.quickCommands);
   const [editedName, setEditedName] = useState('');
   const [editedDescription, setEditedDescription] = useState('');
   const [editedSystemPrompt, setEditedSystemPrompt] = useState(agent.systemPrompt || '');
@@ -2676,9 +2684,11 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
             </div>
           </div>
 
-          {/* project */}
+          {/* Working directory */}
           <div>
-            <label className="block text-[14px] font-medium text-foreground mb-2.5">project</label>
+            <label className="block text-[14px] font-medium text-foreground mb-2.5">
+              {i18nService.t('folderAttachmentType')}
+            </label>
             <div className="relative min-w-0 shrink">
               <button
                 ref={folderButtonRef}
@@ -2690,7 +2700,9 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
               >
                 <FolderIcon className="h-4 w-4 shrink-0" />
                 <span className="min-w-0 truncate pl-4 pr-6 text-foreground">
-                  {editedWorkingDirectory ? getCompactFolderName(editedWorkingDirectory) : 'project'}
+                  {editedWorkingDirectory
+                    ? getCompactFolderName(editedWorkingDirectory)
+                    : i18nService.t('folderAttachmentType')}
                 </span>
                 {editedWorkingDirectory ? (
                   <XMarkIcon
@@ -3071,7 +3083,7 @@ interface MarketTabProps {
   isLoading: boolean;
   loadError: string | null;
   onHireSuccess?: (employeeName: string, agentId: string, prefillPrompt: string | undefined, employeeId: number) => void;
-  onSwitchAgent: (agentId: string) => void;
+  onSwitchAgent: (agentId: string, options?: AgentSwitchOptions) => void;
   allAgents: any[];
   updatableEmployeeIds: Set<number>; // 可更新的员工ID集合
   onUpdateEmployee: (employeeId: number, employeeName: string) => Promise<void>; // 更新单个员工
@@ -3275,6 +3287,11 @@ const MarketTab: React.FC<MarketTabProps> = ({
   const coworkConfig = useSelector(selectCoworkConfig);
   const defaultProjectsDirectory = (coworkConfig.workingDirectory || '').trim();
 
+  const handleUseInstalledAgent = useCallback((agent: { id: string; quickCommands?: Agent['quickCommands'] }) => {
+    const prefillPrompt = resolveDefaultQuickCommandPrompt(agent.quickCommands);
+    onSwitchAgent(agent.id, prefillPrompt ? { prefillPrompt } : undefined);
+  }, [onSwitchAgent]);
+
   // 检查员工是否已添加（通过员工市场ID匹配�?
   const isEmployeeAdded = (employeeId: number): boolean => {
     return allAgents.some(agent => agent.presetId === `market-${employeeId}` && agent.enabled);
@@ -3409,7 +3426,7 @@ const MarketTab: React.FC<MarketTabProps> = ({
 
         // 调用成功回调，显示成功弹�?
         if (onHireSuccess) {
-          onHireSuccess(employee.name, newAgent.id, getDefaultQuickCommandPrompt(newAgent.quickCommands), employee.id);
+          onHireSuccess(employee.name, newAgent.id, resolveDefaultQuickCommandPrompt(newAgent.quickCommands), employee.id);
         }
       } else {
         console.error('[MarketTab] 数字员工添加失败');
@@ -3619,7 +3636,7 @@ const MarketTab: React.FC<MarketTabProps> = ({
                               e.stopPropagation();
                               const agent = allAgents.find(a => a.presetId === `market-${employee.id}` && a.enabled);
                               if (agent) {
-                                onSwitchAgent(agent.id);
+                                handleUseInstalledAgent(agent);
                               }
                             }}
                             className="flex items-center justify-center shrink-0 bg-[#294AFB]/[0.12] dark:bg-surface hover:bg-[#294AFB] dark:hover:bg-[#294AFB] text-[#294AFB] hover:text-white dark:border dark:border-[#294AFB] font-medium leading-[22px] transition-all rounded-[8px] px-[8px] h-[26px]"
@@ -3635,7 +3652,7 @@ const MarketTab: React.FC<MarketTabProps> = ({
                             e.stopPropagation();
                             const agent = allAgents.find(a => a.presetId === `market-${employee.id}` && a.enabled);
                             if (agent) {
-                              onSwitchAgent(agent.id);
+                              handleUseInstalledAgent(agent);
                             }
                           }}
                           className="flex items-center justify-center shrink-0 bg-[#294AFB]/[0.12] dark:bg-surface hover:bg-[#294AFB] dark:hover:bg-[#294AFB] text-[#294AFB] hover:text-white dark:border dark:border-[#294AFB] font-medium leading-[22px] transition-all rounded-[8px] px-[8px] h-[26px]"
@@ -3698,7 +3715,7 @@ const MarketTab: React.FC<MarketTabProps> = ({
                 // 根据员工市场ID找到对应的agent
                 const agent = allAgents.find(a => a.presetId === `market-${employeeId}` && a.enabled);
                 if (agent) {
-                  onSwitchAgent(agent.id);
+                  handleUseInstalledAgent(agent);
                   setSelectedEmployee(null);
                 }
               }}

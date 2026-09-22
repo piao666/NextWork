@@ -1,6 +1,6 @@
 ---
 name: seedance
-description: Use Seedance video model for text-to-video, image-to-video, and audio-synced video generation. Not for static image generation.
+description: 'Video generation from text, a still image, or audio-synced input. Do not use for static images or code-built videos.'
 official: true
 version: 1.0.1
 ---

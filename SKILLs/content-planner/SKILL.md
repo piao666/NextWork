@@ -1,6 +1,6 @@
 ---
 name: content-planner
-description: Use for WeChat Official Account topic planning, article-topic recommendations, and content calendars. Not for general planning or writing full articles.
+description: 'Content topic planning, article ideas, editorial calendars. Do not use for writing full articles or non-content planning.'
 version: 1.0.0
 official: true
 ---

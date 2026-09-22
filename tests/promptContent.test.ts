@@ -28,9 +28,17 @@ describe('first-turn prompt content contract', () => {
 
     expect(core.length).toBeLessThanOrEqual(1_500);
     expect(core).toContain('## Safety & User Control');
+    expect(core).toContain('## Response Style & Depth');
     expect(core).toContain('## Execution Honesty');
     expect(core).toContain('## Capability vs Action');
+    expect(core.match(/^## Response Style & Depth$/gm)).toHaveLength(1);
+    expect(core).toContain('简单事实、明确操作或单一问题直接回答核心内容');
+    expect(core).toContain('各方案的适用条件、代价与不适用场景');
+    expect(core).toContain('这不限制最终答复的解释深度');
     expect(core).not.toContain('## Identity');
+    expect(core).not.toMatch(/^## Response Style$/m);
+    expect(core).not.toContain('只提供简短、可验证的理由');
+    expect(core).not.toContain('## Progress Updates');
     expect(core).not.toMatch(/generate_image|nextclaw_image_generate|seedream|qwen-image/i);
     expect(core).not.toMatch(/\.docx|\.xlsx|\.pptx|web_fetch|web_search|browser|cron\.add/i);
     expect(core).not.toMatch(/entire thinking|完整.*思考过程|chain-of-thought\/reasoning 正文.*展示/i);

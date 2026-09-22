@@ -1,7 +1,12 @@
 import { expect, test, vi } from 'vitest';
 
 vi.mock('electron', () => ({
-  app: { getAppPath: () => process.cwd(), getPath: () => '/tmp', getLocale: () => 'zh-CN' },
+  app: {
+    isPackaged: false,
+    getAppPath: () => process.cwd(),
+    getPath: () => '/tmp',
+    getLocale: () => 'zh-CN',
+  },
 }));
 
 import fs from 'node:fs';
@@ -809,22 +814,60 @@ test('ensureDefaultIdentity: migrates the legacy generated identity without touc
   }
 });
 
-test('ensureDefaultIdentity: removes only the pristine OpenClaw SOUL persona', () => {
+function readBundledWorkspaceTemplate(filename: 'SOUL.md' | 'USER.md'): string {
+  const content = fs.readFileSync(
+    path.join(process.cwd(), 'vendor', 'openclaw-runtime', 'current', 'docs', 'reference', 'templates', filename),
+    'utf8',
+  );
+  const endIndex = content.indexOf('\n---', 3);
+  return (endIndex < 0 ? content : content.slice(endIndex + 4)).trim();
+}
+
+test('ensureDefaultIdentity: minimizes only pristine OpenClaw SOUL and USER templates', () => {
   const dir = makeTmpDir();
   try {
     const soulPath = path.join(dir, 'SOUL.md');
-    fs.writeFileSync(soulPath, [
-      '# SOUL.md - Who You Are',
-      '',
-      "_You're not a chatbot. You're becoming someone._",
-      '',
-      '## Core Truths',
-      'Default runtime persona.',
-    ].join('\n'), 'utf8');
+    const userPath = path.join(dir, 'USER.md');
+    fs.writeFileSync(soulPath, readBundledWorkspaceTemplate('SOUL.md'), 'utf8');
+    fs.writeFileSync(userPath, readBundledWorkspaceTemplate('USER.md'), 'utf8');
 
     ensureDefaultIdentity(dir);
 
-    expect(fs.readFileSync(soulPath, 'utf8')).toBe('');
+    expect(fs.readFileSync(soulPath, 'utf8')).toBe('本文件描述角色与风格；留空表示使用产品默认风格。\n');
+    expect(fs.readFileSync(userPath, 'utf8')).toBe('本文件记录稳定的用户偏好与背景；由助手在对话中逐步补充。\n');
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('ensureDefaultIdentity: recognizes pristine OpenClaw templates with CRLF line endings', () => {
+  const dir = makeTmpDir();
+  try {
+    const soulPath = path.join(dir, 'SOUL.md');
+    fs.writeFileSync(soulPath, readBundledWorkspaceTemplate('SOUL.md').replace(/\n/g, '\r\n'), 'utf8');
+
+    ensureDefaultIdentity(dir);
+
+    expect(fs.readFileSync(soulPath, 'utf8')).toBe('本文件描述角色与风格；留空表示使用产品默认风格。\n');
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('ensureDefaultIdentity: preserves customized SOUL and USER files byte-for-byte', () => {
+  const dir = makeTmpDir();
+  try {
+    const soulPath = path.join(dir, 'SOUL.md');
+    const userPath = path.join(dir, 'USER.md');
+    const soul = `${readBundledWorkspaceTemplate('SOUL.md')}\n\n用户追加：语气简洁。\n`;
+    const user = `${readBundledWorkspaceTemplate('USER.md')}\n\n用户追加：偏好中文。\n`;
+    fs.writeFileSync(soulPath, soul, 'utf8');
+    fs.writeFileSync(userPath, user, 'utf8');
+
+    ensureDefaultIdentity(dir);
+
+    expect(fs.readFileSync(soulPath, 'utf8')).toBe(soul);
+    expect(fs.readFileSync(userPath, 'utf8')).toBe(user);
   } finally {
     cleanupDir(dir);
   }

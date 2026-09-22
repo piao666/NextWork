@@ -1,6 +1,6 @@
 ---
 name: web-search
-description: Use for general real-time web search when no more specific skill applies, including current information, documentation, news, and other up-to-date web content.
+description: 'Web search for current information, documentation, news, and live content. Do not use for static knowledge, local files, or tasks covered by a specific Skill.'
 official: true
 version: 1.0.3
 ---

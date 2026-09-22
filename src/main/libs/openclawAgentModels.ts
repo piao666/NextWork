@@ -2,6 +2,7 @@ import path from 'node:path';
 
 import { isDesignedAgentAvatarIcon } from '../../shared/agent/avatar';
 import { OpenClawProviderId } from '../../shared/providers/constants';
+import { SkillCatalog } from '../../shared/skills/constants';
 import type { Agent } from '../coworkStore';
 
 type BuildManagedAgentEntriesInput = {
@@ -10,6 +11,7 @@ type BuildManagedAgentEntriesInput = {
   stateDir?: string;
   availableProviders?: ProviderModelCatalog;
   omitCwd?: boolean;
+  resolveSkillKey?: (skillId: string) => string;
 };
 
 export type ProviderModelCatalog = Record<string, { models: Array<{ id: string }> }>;
@@ -358,6 +360,7 @@ export function buildAgentEntry(
     availableProviders?: ProviderModelCatalog;
     /** v2026.8.x schema rejects agents.*.cwd; set true to omit it. */
     omitCwd?: boolean;
+    resolveSkillKey?: (skillId: string) => string;
   },
 ): Record<string, unknown> {
   const qualified = resolveQualifiedAgentModelRef({
@@ -367,6 +370,12 @@ export function buildAgentEntry(
   const primaryModel = qualified.status === 'qualified' ? qualified.primaryModel : fallbackPrimaryModel;
   const legacyIcon = isDesignedAgentAvatarIcon(agent.icon) ? '' : agent.icon;
   const subagentConfig = buildSubagentConfig(agent);
+  const skillAllowlist = agent.skillIds && agent.skillIds.length > 0
+    ? Array.from(new Set([
+      ...agent.skillIds.map(skillId => options?.resolveSkillKey?.(skillId) ?? skillId),
+      SkillCatalog.Id,
+    ]))
+    : undefined;
 
   return {
     id: agent.id,
@@ -377,7 +386,7 @@ export function buildAgentEntry(
         ...(legacyIcon ? { emoji: legacyIcon } : {}),
       },
     } : {}),
-    ...(agent.skillIds && agent.skillIds.length > 0 ? { skills: agent.skillIds } : {}),
+    ...(skillAllowlist ? { skills: skillAllowlist } : {}),
     ...(subagentConfig ? { subagents: subagentConfig } : {}),
     ...(options?.workspace ? { workspace: options.workspace } : {}),
     ...(!options?.omitCwd && agent.workingDirectory?.trim() ? { cwd: path.resolve(agent.workingDirectory.trim()) } : {}),
@@ -393,6 +402,7 @@ export function buildManagedAgentEntries({
   stateDir,
   availableProviders,
   omitCwd = false,
+  resolveSkillKey,
 }: BuildManagedAgentEntriesInput): Array<Record<string, unknown>> {
   return agents
     .filter((agent) => agent.id !== 'main' && agent.enabled)
@@ -400,6 +410,7 @@ export function buildManagedAgentEntries({
       ...(stateDir ? { workspace: path.join(stateDir, `workspace-${agent.id}`) } : {}),
       availableProviders,
       omitCwd,
+      resolveSkillKey,
     }));
 }
 

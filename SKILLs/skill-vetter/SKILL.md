@@ -1,7 +1,7 @@
 ---
 name: skill-vetter
 version: 1.0.0
-description: Security-first skill vetting for AI agents. Use before installing any skill from ClawdHub, GitHub, or other sources. Checks for red flags, permission scope, and suspicious patterns.
+description: 'Security review of an external Skill before installing it: risky permissions, red flags, suspicious patterns. Do not use for writing or optimizing a Skill.'
 ---
 
 # Skill Vetter 🔒

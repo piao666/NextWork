@@ -64,22 +64,13 @@
   ) !important;
 }
 
-html:not(.dark) [data-skin-presentation="immersive_shell"] [data-skin-cowork-frame="true"],
-html:not(.dark) [data-skin-presentation="immersive_shell"] [data-skin-cowork="true"],
-html:not(.dark) [data-skin-presentation="immersive_shell"] [data-skin-management-frame="true"],
-html:not(.dark) [data-skin-presentation="immersive_shell"] [data-skin-management-page="true"] {
-  background-color: #ffffff !important;
-}
-
-html:not(.dark) [data-skin-presentation="immersive_shell"] [data-skin-backdrop],
-html:not(.dark) [data-skin-presentation="immersive_shell"] .skin-ambient-effects {
-  display: none !important;
-}
-
-html:not(.dark) [data-skin-cowork-frame="true"],
-html:not(.dark) [data-skin-cowork="true"],
-html:not(.dark) [data-skin-management-frame="true"],
-html:not(.dark) [data-skin-management-page="true"] {
+html:not(.dark)
+  :where(
+    [data-skin-cowork-frame="true"],
+    [data-skin-cowork="true"],
+    [data-skin-management-frame="true"],
+    [data-skin-management-page="true"]
+  ) {
   background-color: #ffffff !important;
 }
 
@@ -102,6 +93,39 @@ html:not(.dark) [data-skin-management-page="true"] {
     color-mix(in srgb, var(--lobster-skin-panel) 86%, var(--lobster-skin-canvas))
   ) !important;
   box-shadow: none;
+}
+
+[data-skin-presentation="immersive_shell"] [data-skin-sidebar-header] {
+  color: var(--lobster-skin-foreground);
+  background: transparent !important;
+}
+
+[data-skin-presentation="immersive_shell"] [data-skin-app-titlebar-sidebar="true"] {
+  background: transparent !important;
+}
+
+[data-skin-presentation="immersive_shell"] [data-skin-sidebar-header] .text-\[\#181818\],
+[data-skin-presentation="immersive_shell"] [data-skin-sidebar-header] .text-\[\#797979\] {
+  color: var(--lobster-skin-foreground) !important;
+}
+
+[data-skin-presentation="immersive_shell"] [data-skin-sidebar] [data-skin-sidebar-section] {
+  background: transparent !important;
+  color: var(--lobster-skin-foreground);
+}
+
+[data-skin-presentation="immersive_shell"] [data-skin-sidebar] [data-skin-sidebar-section] button {
+  color: var(--lobster-skin-foreground) !important;
+}
+
+[data-skin-presentation="immersive_shell"] [data-skin-sidebar] [data-skin-sidebar-section] button:hover {
+  background-color: color-mix(in srgb, var(--lobster-skin-accent) 12%, transparent) !important;
+}
+
+[data-skin-presentation="immersive_shell"] [data-skin-sidebar] [data-skin-agent-selected="true"] {
+  background-color: color-mix(in srgb, var(--lobster-skin-accent) 20%, var(--lobster-skin-panel)) !important;
+  color: var(--lobster-skin-foreground) !important;
+  box-shadow: inset 2px 0 var(--lobster-skin-accent);
 }
 
 [data-skin-presentation="immersive_shell"]
@@ -142,11 +166,6 @@ html:not(.dark) [data-skin-management-page="true"] {
   text-shadow: 0 1px 10px color-mix(in srgb, var(--lobster-skin-canvas) 72%, transparent);
 }
 
-html:not(.dark) [data-skin-presentation="immersive_shell"] [data-skin-home-copy] h2 {
-  color: #181818 !important;
-  text-shadow: none;
-}
-
 [data-skin-presentation="immersive_shell"] [data-skin-home-copy] p {
   color: var(--lobster-skin-muted) !important;
 }
@@ -155,6 +174,30 @@ html:not(.dark) [data-skin-presentation="immersive_shell"] [data-skin-home-copy]
 [data-skin-presentation="immersive_shell"] [data-skin-prompt-panel] button {
   box-shadow: 0 8px 22px color-mix(in srgb, var(--lobster-skin-canvas) 28%, transparent);
   backdrop-filter: blur(8px) saturate(1.04);
+}
+
+[data-skin-presentation="immersive_shell"] [data-skin-quick-actions] button {
+  border-color: color-mix(in srgb, var(--lobster-skin-border) 78%, transparent) !important;
+  background-color: color-mix(in srgb, var(--lobster-skin-panel) 82%, transparent) !important;
+  color: var(--lobster-skin-foreground) !important;
+}
+
+[data-skin-presentation="immersive_shell"] [data-skin-quick-actions] button:hover,
+[data-skin-presentation="immersive_shell"] [data-skin-quick-actions] button[aria-pressed="true"] {
+  background-color: color-mix(in srgb, var(--lobster-skin-accent) 18%, var(--lobster-skin-panel)) !important;
+  border-color: color-mix(in srgb, var(--lobster-skin-accent) 60%, var(--lobster-skin-border)) !important;
+}
+
+[data-skin-presentation="immersive_shell"] [data-skin-prompt-panel] button {
+  border-color: color-mix(in srgb, var(--lobster-skin-border) 72%, transparent) !important;
+  background-color: color-mix(in srgb, var(--lobster-skin-panel) 88%, transparent) !important;
+  color: var(--lobster-skin-foreground) !important;
+}
+
+[data-skin-presentation="immersive_shell"] [data-skin-prompt-panel] button:hover,
+[data-skin-presentation="immersive_shell"] [data-skin-prompt-panel] button[aria-pressed="true"] {
+  background-color: color-mix(in srgb, var(--lobster-skin-accent) 16%, var(--lobster-skin-panel)) !important;
+  border-color: color-mix(in srgb, var(--lobster-skin-accent) 58%, var(--lobster-skin-border)) !important;
 }
 
 .skin-ambient-effects span {

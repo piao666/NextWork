@@ -16,6 +16,7 @@ import {
 import { ProviderName } from '../../shared/providers';
 import { DEFAULT_QQ_CONFIG } from '../im/types';
 import { OpenClawAgentOwnership } from './openclawAgentModels';
+import { stripProactiveHeartbeatSection } from './openclawHeartbeatRepair';
 import { OpenClawQQPlugin, QQ_APPROVALS_DISABLED } from './openclawQQConfig';
 
 vi.mock('electron', () => ({
@@ -143,6 +144,15 @@ vi.mock('./openclawLocalExtensions', () => ({
 vi.mock('./openclawTokenProxy', () => ({
   getOpenClawTokenProxyPort: () => mockRuntimeState.proxyPort,
 }));
+
+const readBundledWorkspaceTemplate = (filename: 'AGENTS.md' | 'SOUL.md' | 'USER.md'): string => {
+  const content = fs.readFileSync(
+    path.join(process.cwd(), 'vendor', 'openclaw-runtime', 'current', 'docs', 'reference', 'templates', filename),
+    'utf8',
+  );
+  const endIndex = content.indexOf('\n---', 3);
+  return (endIndex < 0 ? content : content.slice(endIndex + 4)).trim();
+};
 
 describe('OpenClawConfigSync runtime config output', () => {
   let tmpDir: string;
@@ -349,6 +359,7 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(config.cron.skipMissedJobs).toBe(true);
     expect(config.cron.store).toBeUndefined();
     expect(config.cron.maxConcurrentRuns).toBeUndefined();
+    expect(config.agents.defaults.modelSelectionScope).toBe('session');
     expect(config.agents.defaults.cwd).toBe(path.resolve(mainAgentWorkingDirectory));
     expect(mainEntry.cwd).toBe(path.resolve(mainAgentWorkingDirectory));
   });
@@ -867,7 +878,12 @@ describe('OpenClawConfigSync runtime config output', () => {
     );
     fs.writeFileSync(
       path.join(mainWorkspace, 'SOUL.md'),
-      '# SOUL.md - Who You Are\n\n_You\'re not a chatbot. You\'re becoming someone._\n',
+      readBundledWorkspaceTemplate('SOUL.md'),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(mainWorkspace, 'USER.md'),
+      readBundledWorkspaceTemplate('USER.md'),
       'utf8',
     );
 
@@ -877,7 +893,10 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(result.ok).toBe(true);
     expect(fs.readFileSync(path.join(mainWorkspace, 'IDENTITY.md'), 'utf8')).toContain('## Role');
     expect(fs.readFileSync(path.join(mainWorkspace, 'IDENTITY.md'), 'utf8')).not.toContain('NetEase Youdao');
-    expect(fs.readFileSync(path.join(mainWorkspace, 'SOUL.md'), 'utf8')).toBe('');
+    expect(fs.readFileSync(path.join(mainWorkspace, 'SOUL.md'), 'utf8'))
+      .toBe('本文件描述角色与风格；留空表示使用产品默认风格。\n');
+    expect(fs.readFileSync(path.join(mainWorkspace, 'USER.md'), 'utf8'))
+      .toBe('本文件记录稳定的用户偏好与背景；由助手在对话中逐步补充。\n');
   });
 
   test('preserves user-authored main-agent identity files during config sync', async () => {
@@ -2150,8 +2169,8 @@ describe('OpenClawConfigSync runtime config output', () => {
 
   // 2026-09-17 月饼 PDF 案例：LobsterAI completions 路目录不带 maxTokens 时
   // 请求体缺 max_tokens，网关默认 8192 顶 → reasoning 挤占后工具调用截断。
-  // 兜底值 16384（网关实测 16384/32768 均 200，保守起步）。
-  test('LobsterAI completions models default to a 16384 output cap when no maxTokens is supplied', async () => {
+  // 兜底值 32768（网关实测可用，为长工具脚本保留足够输出空间）。
+  test('LobsterAI completions models default to a 32768 output cap when no maxTokens is supplied', async () => {
     const { OpenClawProviderId, ProviderName } = await import('../../shared/providers');
     const { buildProviderSelection } = await import('./openclawConfigSync');
 
@@ -2165,7 +2184,7 @@ describe('OpenClawConfigSync runtime config output', () => {
     });
 
     expect(selection.providerId).toBe(OpenClawProviderId.LobsteraiServer);
-    expect(selection.providerConfig.models[0].maxTokens).toBe(16_384);
+    expect(selection.providerConfig.models[0].maxTokens).toBe(32_768);
   });
 
   test('server-supplied maxTokens still overrides the LobsterAI completions default', async () => {
@@ -3093,6 +3112,9 @@ describe('OpenClawConfigSync runtime config output', () => {
     const agentsMd = fs.readFileSync(agentsMdPath, 'utf8');
     expect(agentsMd.length).toBeLessThanOrEqual(20_000);
     expect(agentsMd).toContain('## Core Prompt');
+    expect(agentsMd).toContain('本文件描述当前工作区。用户写在托管标记上方的内容优先');
+    expect(agentsMd).toContain('## Safety');
+    expect(agentsMd).toContain('## Workspace Files');
     expect(agentsMd).not.toMatch(/generate_image|nextclaw_image_generate|seedream|qwen-image/i);
     expect(agentsMd).not.toContain('This app does not support sandbox browser execution in this version.');
     expect(agentsMd).not.toContain('For every `browser` tool call, set `target="host"` explicitly.');
@@ -3105,9 +3127,32 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(agentsMd).not.toContain('## Memory Policy');
     expect(agentsMd).not.toContain('## Skill Creation');
     expect(agentsMd).not.toContain('## Scheduled Tasks');
+    expect(agentsMd).not.toContain('dingtalk_list_servers');
   });
 
-  test('migrates the bundled proactive automations section out of an existing workspace', async () => {
+  test('injects DingTalk policies only when a DingTalk instance is configured', async () => {
+    const sync = await createSync({
+      getDingTalkInstances: () => [{
+        enabled: true,
+        clientId: 'ding-client-id',
+        clientSecret: 'ding-secret',
+        dmPolicy: 'open',
+        allowFrom: ['*'],
+        groupPolicy: 'open',
+        instanceId: 'ding-instance-001',
+        instanceName: 'DingTalk Bot',
+      }],
+    });
+
+    expect(sync.sync('dingtalk-policies').ok).toBe(true);
+    const agentsMd = fs.readFileSync(path.join(stateDir, 'workspace-main', 'AGENTS.md'), 'utf8');
+    expect(agentsMd).toContain('## 钉钉操作纪律');
+    expect(agentsMd).toContain('发送前确认真实目标');
+    expect(agentsMd).not.toContain('dingtalk_list_servers');
+    expect(agentsMd).not.toContain('dingtalk_call');
+  });
+
+  test('preserves customized AGENTS.md content above the managed marker byte-for-byte', async () => {
     const sync = await createSync();
     const workspaceDir = path.join(stateDir, 'workspace-main');
     fs.mkdirSync(workspaceDir, { recursive: true });
@@ -3137,11 +3182,28 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(agentsMd).toContain('Keep this user-owned line.');
     expect(agentsMd).toContain('## User Workflow');
     expect(agentsMd).toContain('Preserve this section too.');
-    expect(agentsMd).not.toContain('## Automations - Be Proactive');
-    expect(agentsMd).not.toContain('Commit and push your own changes.');
+    expect(agentsMd).toContain('## Automations - Be Proactive');
+    expect(agentsMd).toContain('Commit and push your own changes.');
     expect(agentsMd).toContain('## 产品身份');
     // Scheduled-task policy is turn-specific and must not survive in the managed workspace prompt.
     expect(agentsMd.match(/## Scheduled Tasks/g)).toBeNull();
+  });
+
+  test('migrates only the pristine bundled AGENTS.md template', async () => {
+    const sync = await createSync();
+    const workspaceDir = path.join(stateDir, 'workspace-main');
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    const pristineTemplate = stripProactiveHeartbeatSection(
+      readBundledWorkspaceTemplate('AGENTS.md'),
+    );
+    fs.writeFileSync(path.join(workspaceDir, 'AGENTS.md'), pristineTemplate, 'utf8');
+
+    expect(sync.sync('migrate-pristine-agents-template').ok).toBe(true);
+
+    const agentsMd = fs.readFileSync(path.join(workspaceDir, 'AGENTS.md'), 'utf8');
+    expect(agentsMd).toContain('本文件描述当前工作区。用户写在托管标记上方的内容优先');
+    expect(agentsMd).not.toContain('This folder is home. Treat it that way.');
+    expect(agentsMd).toContain('<!-- LobsterAI managed: do not edit below this line -->');
   });
 
   test('enables managed OpenClaw tool loop detection', async () => {

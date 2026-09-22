@@ -1,6 +1,6 @@
 ---
 name: music-search
-description: Search cloud drives for downloadable music resources (songs, albums, lossless audio). Use this skill when the user wants to download a specific song or album. Do NOT use for general music information, lyrics, or recommendations.
+description: 'Finding and downloading a specific song or album from cloud-drive resources. Do not use for music information, lyrics, or recommendations.'
 official: false
 version: 1.0.2
 ---

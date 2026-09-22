@@ -50,7 +50,6 @@ import { coworkService } from '../../services/cowork';
 import {
   buildCoworkCapabilitySelection,
   resolveCoworkRuntimeSkillFilter,
-  shouldAllowAutomaticSkillRouting,
 } from '../../services/coworkCapabilitySelection';
 import {
   CoworkPromptPayloadFailureCode,
@@ -2407,12 +2406,6 @@ const effectiveModelIsAvailable = useMemo(() => (
           ? queuedCapabilities.directSkillIds
           : undefined,
         runtimeSkillIds: queuedRuntimeSkillFilter,
-        allowAutomaticSkillRouting: shouldAllowAutomaticSkillRouting(
-          props.contextAgentId ?? currentAgentId,
-          queuedCapabilities.runtimeSkillIds,
-          activeKitIds,
-          isPlanMode,
-        ),
         kitIds: activeKitIds.length > 0 ? [...activeKitIds] : undefined,
         kitReferences: queuedCapabilities.kitReferences.length > 0
           ? queuedCapabilities.kitReferences
@@ -5294,7 +5287,9 @@ const effectiveModelIsAvailable = useMemo(() => (
                         className="iconfont icon-Nw_icon_wenjianjia1 inline-flex h-4 w-4 shrink-0 items-center justify-center"
                         style={{ fontSize: 16, lineHeight: 1 }}
                       />
-                      <span className="min-w-0 truncate">{i18nService.t('folderAttachmentType')}</span>
+                      <span className="min-w-0 truncate">
+                        {truncatePath(workingDirectory, ContextLabelMaxLength.Folder)}
+                      </span>
                       <ChevronDownIcon className="h-3.5 w-3.5 shrink-0" />
                     </button>
                     <FolderSelectorPopover

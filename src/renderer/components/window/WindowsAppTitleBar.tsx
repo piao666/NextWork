@@ -70,8 +70,9 @@ const WindowsAppTitleBar: React.FC<WindowsAppTitleBarProps> = ({
       data-skin-app-titlebar="true"
       className="draggable relative flex h-12 shrink-0 items-center justify-end bg-[#F3F4F6] px-3 py-3 dark:bg-surface-raised"
     >
-      <div
-        className={`absolute left-0 top-0 z-10 flex h-[78px] shrink-0 ${
+        <div
+          data-skin-app-titlebar-sidebar="true"
+          className={`absolute left-0 top-0 z-10 flex h-[78px] shrink-0 ${
           isSidebarCollapsed ? 'items-start gap-1 pl-3 pt-5' : 'flex-col bg-[#F3F4F6] px-3 pt-5 dark:bg-surface-raised'
         }`}
         style={isSidebarCollapsed ? undefined : { width: sidebarWidth }}

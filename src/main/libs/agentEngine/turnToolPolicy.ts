@@ -15,26 +15,23 @@ export type TurnToolSurfaceDiagnostic = {
   toolSearchMode: typeof OPENCLAW_TOOL_SEARCH_MODE;
   toolsAllowMode: 'runtime-inventory' | 'plan-mode-read-only';
   restrictionReason: 'none' | 'unapproved-plan-mode';
-  skillIndexCount: number | null;
-  candidateSkillIds: string[];
-  selectedSkillId: string | null;
+  skillCatalogEntryCount: number | null;
+  skillFilterIds: string[];
 };
 
 export function buildTurnToolSurfaceDiagnostic(input: {
   planMode?: boolean;
   planModeExecutionApproved?: boolean;
-  skillIndexCount?: number | null;
-  candidateSkillIds?: readonly string[];
-  selectedSkillId?: string | null;
+  skillCatalogEntryCount?: number | null;
+  skillFilterIds?: readonly string[];
 }): TurnToolSurfaceDiagnostic {
   const restricted = input.planMode === true && input.planModeExecutionApproved !== true;
   return {
     toolSearchMode: OPENCLAW_TOOL_SEARCH_MODE,
     toolsAllowMode: restricted ? 'plan-mode-read-only' : 'runtime-inventory',
     restrictionReason: restricted ? 'unapproved-plan-mode' : 'none',
-    skillIndexCount: input.skillIndexCount ?? null,
-    candidateSkillIds: [...(input.candidateSkillIds ?? [])],
-    selectedSkillId: input.selectedSkillId ?? null,
+    skillCatalogEntryCount: input.skillCatalogEntryCount ?? null,
+    skillFilterIds: [...(input.skillFilterIds ?? [])],
   };
 }
 

@@ -139,13 +139,20 @@ const ContextCompactionDivider: React.FC<{ label: string; active?: boolean }> = 
   </div>
 );
 
-// ── TypingDots ───────────────────────────────────────────────────────────────
-
-const TypingDots: React.FC = () => (
-  <div className="flex items-center space-x-1.5 py-1">
-    <div className="w-2 h-2 rounded-full bg-primary animate-bounce" style={{ animationDelay: '0ms' }} />
-    <div className="w-2 h-2 rounded-full bg-primary animate-bounce" style={{ animationDelay: '150ms' }} />
-    <div className="w-2 h-2 rounded-full bg-primary animate-bounce" style={{ animationDelay: '300ms' }} />
+const PendingActivityStatus: React.FC<{ label: string }> = ({ label }) => (
+  <div
+    className="flex min-h-7 items-center gap-2 py-1 pl-1"
+    data-pending-activity-status
+    role="status"
+    aria-live="polite"
+  >
+    <span
+      className="activity-indicator-dot ml-1 h-2 w-2 shrink-0 rounded-full bg-primary"
+      aria-hidden="true"
+    />
+    <span className="min-w-0 flex-1 truncate text-sm text-secondary">
+      {label}
+    </span>
   </div>
 );
 
@@ -473,7 +480,7 @@ const AssistantTurnBlock: React.FC<{
    */
   headerAgent?: AgentSelectorOption | null;
   /**
-   * 引擎还在启动窗口期（消息正排队等引擎就绪）。此时把跳动的圆点换成
+   * 引擎还在启动窗口期（消息正排队等引擎就绪）。此时把普通等待状态换成
    * "环境准备中"面板 —— 冷启动要 20～40 秒，只转圈会被当成卡死。
    */
   enginePreparing?: boolean;
@@ -982,7 +989,7 @@ const AssistantTurnBlock: React.FC<{
             ) : enginePreparing ? (
               <EnginePreparingPanel />
             ) : (showTypingIndicator || showActivityIndicator || isStreamingTurn) ? (
-              <TypingDots />
+              <PendingActivityStatus label={i18nService.t('coworkActivityPreparingRequest')} />
             ) : null}
             </div>
           </div>
@@ -1006,8 +1013,8 @@ export const ActivityIndicator: React.FC<{
 }> = ({ hasContent }) => {
   if (hasContent) return null;
   return (
-    <div className="flex items-center py-1" data-activity-indicator>
-      <TypingDots />
+    <div data-activity-indicator>
+      <PendingActivityStatus label={i18nService.t('coworkActivityWaitingForModel')} />
     </div>
   );
 };

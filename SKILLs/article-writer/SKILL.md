@@ -1,6 +1,6 @@
 ---
 name: article-writer
-description: Use for writing reader-facing articles or posts such as blogs, tutorials, reviews, or opinion pieces. Not for internal documents or content planning.
+description: 'Reader-facing articles and posts: blogs, tutorials, reviews, opinion pieces. Do not use for topic planning, internal documents, or Office files.'
 version: 1.0.0
 official: true
 ---

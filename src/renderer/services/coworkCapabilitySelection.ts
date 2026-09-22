@@ -1,4 +1,3 @@
-import { AgentId } from '../../shared/agent';
 import type {
   KitReference,
   ResolvedKitCapabilities,
@@ -18,30 +17,28 @@ export interface CoworkCapabilitySelection {
 }
 
 export const resolveCoworkRuntimeSkillFilter = (
-  agentId: string,
+  _agentId: string,
   runtimeSkillIds: string[],
   isPlanMode: boolean,
 ): string[] | undefined => {
   if (isPlanMode) {
-    return [];
+    return undefined;
   }
   if (runtimeSkillIds.length > 0) {
     return runtimeSkillIds;
   }
 
-  return agentId === AgentId.Main ? [] : undefined;
+  return undefined;
 };
 
-export const shouldAllowAutomaticSkillRouting = (
-  agentId: string,
+export const shouldUseSkillCatalogDiscovery = (
+  _agentId: string,
   runtimeSkillIds: string[],
   kitIds: string[],
   isPlanMode: boolean,
 ): boolean => (
-  agentId === AgentId.Main
-  && !isPlanMode
-  && runtimeSkillIds.length === 0
-  && kitIds.length === 0
+  isPlanMode
+  || (runtimeSkillIds.length === 0 && kitIds.length === 0)
 );
 
 export const buildCoworkCapabilitySelection = (
