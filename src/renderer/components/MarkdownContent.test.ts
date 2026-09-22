@@ -74,6 +74,25 @@ test('renders a dingtalk receipt link with a non-empty href', () => {
   expect(html).toContain('在钉钉中查看日志');
 });
 
+test('resolves an empty markdown target from the displayed file name', () => {
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, {
+    content: '下载：[报告.docx]()',
+    resolveLocalFilePath: (href: string, text: string) => href || `C:/workspace/${text}`,
+  }));
+
+  expect(html).toContain('href="file:///C:/workspace/报告.docx"');
+  expect(html).toContain('报告.docx');
+});
+
+test('does not treat generic empty-link text as a local file', () => {
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, {
+    content: '[点击这里]()',
+    resolveLocalFilePath: (_href: string, text: string) => `C:/workspace/${text}`,
+  }));
+
+  expect(html).not.toContain('file:///C:/workspace');
+});
+
 test('unsafe markdown protocols are still stripped', () => {
   expect(safeUrlTransform('javascript:alert(1)')).toBe('');
   expect(safeUrlTransform('data:text/html;base64,PHNjcmlwdD4=')).toBe('');

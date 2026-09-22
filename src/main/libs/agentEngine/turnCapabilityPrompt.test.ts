@@ -76,6 +76,15 @@ describe('resolveTurnCapabilities', () => {
     expect(resolveTurnCapabilities({ prompt: 'How does web search work?' })).toEqual([]);
   });
 
+  test('recognizes common recency wording without requiring a growing regex', () => {
+    expect(resolveTurnCapabilities({ prompt: '最近 AI 芯片行业有什么新闻？' })).toEqual([
+      TurnCapability.WebSearch,
+    ]);
+    expect(resolveTurnCapabilities({ prompt: '近期新能源汽车行业有什么消息？' })).toEqual([
+      TurnCapability.WebSearch,
+    ]);
+  });
+
   test('routes weather requests to the dedicated weather capability', () => {
     expect(resolveTurnCapabilities({ prompt: '今天天气怎么样' })).toEqual([TurnCapability.Weather]);
     expect(resolveTurnCapabilities({ prompt: '杭州明天气温多少' })).toEqual([TurnCapability.Weather]);
@@ -103,7 +112,16 @@ describe('resolveTurnCapabilities', () => {
   });
 
   test('activates scheduled tasks and memory only for explicit intent', () => {
+    expect(resolveTurnCapabilities({ prompt: '定时任务是什么？' })).toEqual([]);
+    expect(resolveTurnCapabilities({ prompt: '介绍一下定时任务' })).toEqual([]);
+    expect(resolveTurnCapabilities({ prompt: '提醒和闹钟有什么区别？' })).toEqual([]);
     expect(resolveTurnCapabilities({ prompt: '每周一提醒我交周报' })).toEqual([
+      TurnCapability.ScheduledTask,
+    ]);
+    expect(resolveTurnCapabilities({ prompt: '帮我设置一个定时任务' })).toEqual([
+      TurnCapability.ScheduledTask,
+    ]);
+    expect(resolveTurnCapabilities({ prompt: '帮我设置一个提醒' })).toEqual([
       TurnCapability.ScheduledTask,
     ]);
     expect(resolveTurnCapabilities({ prompt: '我每天跑步' })).toEqual([]);

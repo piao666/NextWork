@@ -435,9 +435,9 @@ const getLocalPathFromLink = (
   text: string,
   resolveLocalFilePath?: (href: string, text: string) => string | null
 ): string | null => {
-  if (!href) return null;
   const resolved = resolveLocalFilePath ? resolveLocalFilePath(href, text) : null;
   if (resolved) return resolved;
+  if (!href) return null;
   if (!isLikelyLocalFilePath(href)) return null;
   const rawPath = stripFileProtocol(stripHashAndQuery(href));
   const decoded = safeDecodeURIComponent(rawPath);
@@ -601,10 +601,11 @@ const createMarkdownComponents = (
     const isInternalLink = !!hrefValue && isInternalHref(hrefValue);
     const isExternalLink = !!hrefValue && isExternalHref(hrefValue);
     const linkText = Array.isArray(children) ? children.join('') : String(children ?? '');
-    const resolvedPath = hrefValue && !isInternalLink && !isExternalLink && resolveLocalFilePath
+    const canResolveLocalPath = !!hrefValue || isLikelyLocalFilePath(linkText);
+    const resolvedPath = canResolveLocalPath && !isInternalLink && !isExternalLink && resolveLocalFilePath
       ? resolveLocalFilePath(hrefValue, linkText)
       : null;
-    const isLocalFilePath = !!hrefValue && !isInternalLink && !isExternalLink && (resolvedPath || isLikelyLocalFilePath(hrefValue));
+    const isLocalFilePath = !isInternalLink && !isExternalLink && (resolvedPath || (!!hrefValue && isLikelyLocalFilePath(hrefValue)));
 
     if (isInternalLink) {
       return (
