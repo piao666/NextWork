@@ -655,7 +655,7 @@ const githubDiffLightHighlightStyle = HighlightStyle.define([
   { tag: [t.variableName, t.special(t.variableName), t.changed, t.annotation, t.modifier, t.self], color: '#953800' },
   { tag: [t.function(t.variableName), t.labelName], color: '#8250df' },
   { tag: [t.operator, t.operatorKeyword, t.escape, t.regexp], color: '#0550ae' },
-  { tag: [t.link, t.url], color: '#0969da', textDecoration: 'underline' },
+  { tag: [t.link, t.url], color: '#0969da' },
   { tag: [t.definition(t.name), t.separator], color: '#24292f' },
   { tag: [t.meta, t.comment, t.processingInstruction], color: '#6e7781' },
   { tag: t.heading, fontWeight: 'bold', color: '#0550ae' },
@@ -677,7 +677,7 @@ const githubDiffDarkHighlightStyle = HighlightStyle.define([
   { tag: [t.variableName, t.special(t.variableName), t.changed, t.annotation, t.modifier, t.self], color: '#ffa657' },
   { tag: [t.function(t.variableName), t.labelName], color: '#d2a8ff' },
   { tag: [t.operator, t.operatorKeyword, t.escape, t.regexp], color: '#79c0ff' },
-  { tag: [t.link, t.url], color: '#a5d6ff', textDecoration: 'underline' },
+  { tag: [t.link, t.url], color: '#a5d6ff' },
   { tag: [t.definition(t.name), t.separator], color: '#c9d1d9' },
   { tag: [t.meta, t.comment, t.processingInstruction], color: '#8b949e' },
   { tag: t.heading, fontWeight: 'bold', color: '#79c0ff' },
@@ -708,7 +708,11 @@ const baseTheme = EditorView.theme({
   // Diff colors
   '.cm-deletedChunk': { backgroundColor: 'rgba(255,80,80,0.15)' },
   '.cm-insertedChunk': { backgroundColor: 'rgba(60,180,100,0.15)' },
-  '.cm-changedText': { backgroundColor: 'rgba(255,200,0,0.25)' },
+  // 行内被删掉的文字：merge view 默认在字词底部画橙红渐变条（看着像下划线），
+  // 这里用 background 简写盖掉、只留淡红底。它的选择器特异性比 theme 高，所以要 !important。
+  '.cm-deletedText, .cm-deletedChunk .cm-deletedText': {
+    background: 'rgba(255,80,80,0.22) !important',
+  },
   // Custom search panel
   '.cm-search-custom': {
     display: 'flex',
@@ -1185,8 +1189,11 @@ const DiffView: React.FC<DiffViewProps> = ({ original, modified, langSupport, is
       EditorView.editable.of(false),
       unifiedMergeView({
         original,
-        highlightChanges: true,
-        gutter: true,
+        // 不做行内改动标记：merge view 默认会给"这一行里被改掉的那几个字"
+        // 加绿线/黄底之类的记号，设计上不要，增删只靠整行底色 + 行号 + 语法高亮字色区分。
+        highlightChanges: false,
+        // 关闭变更侧栏：设计上不要左侧那条竖线，增删只靠底色 + 行号承担
+        gutter: false,
         mergeControls: false,
         syntaxHighlightDeletions: true,
         allowInlineDiffs: true,

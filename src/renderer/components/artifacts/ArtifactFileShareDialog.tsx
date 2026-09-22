@@ -1,7 +1,8 @@
 import type { PublishingSubscriptionRecoveryMode } from '@shared/publishing/constants';
 import type { FC, RefObject } from 'react';
-import { useCallback, useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
+import { toAbsoluteArtifactPath } from '@/services/artifactParser';
 import { i18nService } from '@/services/i18n';
 import type { Artifact } from '@/types/artifact';
 
@@ -27,6 +28,14 @@ import {
 import { usePublishingRecoveryExposureLifecycle } from './usePublishingRecoveryExposureLifecycle';
 
 const t = (key: string) => i18nService.t(key);
+
+/** File size shown under the artifact title, e.g. `25.2 KB`. */
+const formatFileSize = (bytes: number): string => {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+};
 
 export const ArtifactFileSharePhase = {
   Preparing: 'preparing',
@@ -118,23 +127,6 @@ const CloseIcon = () => (
   </svg>
 );
 
-const RefreshIcon = () => (
-  <svg
-    width="14"
-    height="14"
-    viewBox="0 0 16 16"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth="1.5"
-    strokeLinecap="round"
-    strokeLinejoin="round"
-    aria-hidden="true"
-  >
-    <path d="M13.5 8a5.5 5.5 0 1 1-1.87-4.13" />
-    <path d="M13.5 2.5V6H10" />
-  </svg>
-);
-
 const LinkIcon = () => (
   <svg
     width="16"
@@ -159,6 +151,22 @@ const LoadingIndicator = () => (
   />
 );
 
+const CheckIcon = () => (
+  <svg
+    width="12"
+    height="12"
+    viewBox="0 0 12 12"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <path d="M2.6 6.3 4.9 8.6 9.4 3.9" />
+  </svg>
+);
+
 const AccessSwitch: FC<{
   checked: boolean;
   disabled: boolean;
@@ -175,7 +183,7 @@ const AccessSwitch: FC<{
     onClick={onToggle}
     className={`inline-flex h-[22px] w-10 flex-shrink-0 items-center rounded-full transition-colors ${
       disabled ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'
-    } ${checked ? 'bg-primary' : 'bg-gray-300 dark:bg-gray-600'}`}
+    } ${checked ? 'bg-[#294AFB] dark:bg-primary' : 'bg-gray-300 dark:bg-gray-600'}`}
   >
     <span
       className={`h-[18px] w-[18px] rounded-full bg-white shadow transition-transform ${
@@ -238,6 +246,35 @@ const ArtifactFileShareDialog = ({
   onRecoveryClick,
 }: ArtifactFileShareDialogProps) => {
   const trialStatus = usePublishingTrialStatus(accessExpiresAt);
+  const [fileSizeText, setFileSizeText] = useState<string | undefined>(undefined);
+  useEffect(() => {
+    const filePath = artifact.filePath;
+    if (!filePath) {
+      setFileSizeText(undefined);
+      return;
+    }
+    let cancelled = false;
+    const statRequest = window.electron?.dialog?.statFile?.(toAbsoluteArtifactPath(filePath));
+    if (!statRequest) {
+      setFileSizeText(undefined);
+      return;
+    }
+    statRequest
+      .then(result => {
+        if (cancelled) return;
+        setFileSizeText(
+          result?.success && typeof result.size === 'number'
+            ? formatFileSize(result.size) || undefined
+            : undefined,
+        );
+      })
+      .catch(() => {
+        if (!cancelled) setFileSizeText(undefined);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [artifact.filePath]);
   const isPreparing = phase === ArtifactFileSharePhase.Preparing;
   const isReady = phase === ArtifactFileSharePhase.Ready;
   const isCreating = operation === ArtifactFileShareOperation.Creating;
@@ -309,7 +346,7 @@ const ArtifactFileShareDialog = ({
     ? 'border border-border bg-background text-secondary hover:bg-surface hover:text-foreground'
     : copyStatus === ArtifactFileShareCopyStatus.Failed
       ? 'bg-red-500 text-white hover:bg-red-500/90'
-      : 'bg-primary text-primary-foreground hover:bg-primary-hover';
+      : 'bg-[#294AFB] text-primary-foreground hover:bg-primary-hover dark:bg-primary';
 
   return (
     <div className="fixed inset-0 z-[10000] flex items-center justify-center bg-black/35 px-4">
@@ -325,7 +362,7 @@ const ArtifactFileShareDialog = ({
           <div className="flex min-w-0 flex-wrap items-center gap-3">
             <h2
               id="artifact-file-share-dialog-title"
-              className="text-lg font-semibold leading-7 text-foreground"
+              className="text-[17px] font-medium leading-6 text-[#2B2B2B] dark:text-foreground"
             >
               {t('htmlShare')}
             </h2>
@@ -344,12 +381,15 @@ const ArtifactFileShareDialog = ({
           </button>
         </div>
 
-        <div className="mt-4 flex items-center gap-3 rounded-xl bg-surface px-3 py-2.5">
+        <div className="mt-4 flex items-center gap-3 rounded-xl bg-[#F2F2F2] px-4 py-3 dark:bg-surface">
           <ArtifactPreviewIdentity
             artifact={artifact}
             className="flex min-w-0 flex-1 items-center gap-3"
             iconContainerClassName="flex h-9 w-9 flex-shrink-0 items-center justify-center"
             iconClassName="h-9 w-9 object-contain"
+            titleClassName="truncate text-[16px] font-medium leading-[22px] text-black dark:text-foreground"
+            subtitle={fileSizeText}
+            subtitleClassName="mt-0.5 truncate text-[13px] leading-[18px] text-[#868686] dark:text-secondary"
           />
           {footerActions.showStandardActions
             && isReady && intent === ArtifactFileShareIntent.Manage && showUpdateFile && (
@@ -362,16 +402,20 @@ const ArtifactFileShareDialog = ({
                     ? t('htmlShareDisabledCannotUpdate')
                     : undefined
                 }
-                className="inline-flex h-8 flex-shrink-0 items-center gap-1.5 rounded-lg border border-border bg-background px-2.5 text-xs font-medium text-secondary transition-colors hover:bg-surface-raised hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
+                className="inline-flex h-[38px] flex-shrink-0 items-center gap-1 rounded-lg border-[0.5px] border-[#B5B5B5] bg-transparent px-3 py-2 text-sm font-normal leading-[22px] text-[#585858] transition-colors hover:bg-surface-raised hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50 dark:border-border dark:text-secondary"
               >
-                <RefreshIcon />
+                <i
+                  className="iconfont icon-update"
+                  style={{ fontSize: 14, lineHeight: 1 }}
+                  aria-hidden="true"
+                />
                 {updateButtonLabel}
               </button>
             )}
         </div>
 
-        <div className="mt-5 flex items-center justify-between gap-3">
-          <h3 className="text-sm font-medium text-foreground">
+        <div className="mt-4 flex items-center justify-between gap-3">
+          <h3 className="text-[15px] font-medium leading-[22px] text-[#585858] dark:text-foreground">
             {t('artifactFileShareAccessPermission')}
           </h3>
           <AccessSwitch
@@ -437,7 +481,7 @@ const ArtifactFileShareDialog = ({
 
         <div className="mt-4 border-t border-border pt-4">
           <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3">
-            <h3 className="text-sm font-medium text-foreground">
+            <h3 className="text-[15px] font-medium leading-[22px] text-[#585858] dark:text-foreground">
               {t('htmlShareAccessMode')}
             </h3>
             <div
@@ -465,8 +509,14 @@ const ArtifactFileShareDialog = ({
                       checked={isSelected}
                       disabled={isOptionDisabled}
                       onChange={() => onPermissionChange(option.value)}
-                      className="h-4 w-4 accent-primary"
+                      className="peer sr-only"
                     />
+                    <span
+                      aria-hidden="true"
+                      className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-[#B5B5B5] text-white transition-colors dark:border-border [&>svg]:opacity-0 peer-checked:border-[#294AFB] peer-checked:bg-[#294AFB] peer-checked:[&>svg]:opacity-100 peer-focus-visible:ring-2 peer-focus-visible:ring-[#294AFB]/40 peer-disabled:opacity-50"
+                    >
+                      <CheckIcon />
+                    </span>
                     <span>{t(option.labelKey)}</span>
                     {isPending && <LoadingIndicator />}
                   </label>
@@ -493,7 +543,7 @@ const ArtifactFileShareDialog = ({
                 type="button"
                 onClick={onCreate}
                 disabled={!canCreate || Boolean(operation)}
-                className="inline-flex h-10 min-w-[104px] items-center justify-center gap-1.5 whitespace-nowrap rounded-lg bg-primary px-4 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-50"
+                className="inline-flex h-10 min-w-[104px] items-center justify-center gap-1.5 whitespace-nowrap rounded-lg bg-[#294AFB] px-4 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-50 dark:bg-primary"
               >
                 {!isCreating && <LinkIcon />}
                 {isCreating

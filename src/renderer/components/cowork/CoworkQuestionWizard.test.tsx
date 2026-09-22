@@ -66,21 +66,21 @@ describe('CoworkQuestionWizard（对话内联的提问卡片）', () => {
     expect(html).toContain('高清一档，出图约 20 秒');
   });
 
-  test('多步提问显示 n / N 与跳过，最后一步才显示提交', () => {
+  test('多步提问显示 n / N，跳过与提交都在（末步的跳过等同按已有答案交卷）', () => {
     const html = renderToStaticMarkup(
       <CoworkQuestionWizard permission={buildPermission(MULTI_STEP_QUESTIONS)} onRespond={() => {}} />,
     );
     expect(html).toContain('1 / 2');
     expect(html).toContain('coworkQuestionWizardSkip');
-    expect(html).not.toContain('coworkQuestionWizardSubmit<');
+    expect(html).toContain('coworkQuestionWizardSubmit');
   });
 
-  test('单步提问不显示步进与跳过，直接给提交', () => {
+  test('单步提问不显示步进，跳过与提交同时在位', () => {
     const html = renderToStaticMarkup(
       <CoworkQuestionWizard permission={buildPermission(SINGLE_QUESTION)} onRespond={() => {}} />,
     );
     expect(html).not.toContain('1 / 1');
-    expect(html).not.toContain('coworkQuestionWizardSkip');
+    expect(html).toContain('coworkQuestionWizardSkip');
     expect(html).toContain('coworkQuestionWizardSubmit');
   });
 

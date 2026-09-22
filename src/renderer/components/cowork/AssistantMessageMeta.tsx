@@ -90,7 +90,7 @@ const AssistantMessageMeta: React.FC<{
     >
       {goalCompletionLabel && (
         <span className="inline-flex items-center gap-1 text-secondary">
-          <GoalIcon className="h-3.5 w-3.5" />
+          <GoalIcon className="h-4 w-4" />
           <span>{goalCompletionLabel}</span>
         </span>
       )}

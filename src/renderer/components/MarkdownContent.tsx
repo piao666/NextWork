@@ -500,7 +500,8 @@ const createMarkdownComponents = (
     </p>
   ),
   strong: ({ node: _node, className: _className, children, ...props }: any) => (
-    <strong className="font-semibold text-foreground" {...props}>
+    // 不加自己的颜色：正文色统一由 .markdown-content 容器决定（设计稿 #181818 / 深色 #868686）。
+    <strong className="font-semibold" {...props}>
       {children}
     </strong>
   ),
@@ -520,22 +521,22 @@ const createMarkdownComponents = (
     </h3>
   ),
   h4: ({ node: _node, className: _className, children, ...props }: any) => (
-    <h4 className={`${spacing === 'compact' ? 'mt-2 mb-1' : 'mt-4 mb-1.5'} text-[15px] font-semibold leading-snug first:mt-0 text-foreground`} {...props}>
+    <h4 className={`${spacing === 'compact' ? 'mt-2 mb-1' : 'my-4'} text-[15px] font-semibold leading-6 first:mt-0`} {...props}>
       {children}
     </h4>
   ),
   ul: ({ node: _node, className: _className, children, ...props }: any) => (
-    <ul className={`${spacing === 'compact' ? 'my-1 [li>&]:my-0.5' : 'my-3 [li>&]:my-1.5'} list-disc pl-5 first:mt-0 last:mb-0 marker:text-foreground/40 text-foreground/90`} {...props}>
+    <ul className={`${spacing === 'compact' ? 'my-1 [li>&]:my-0.5' : 'my-3 [li>&]:my-1.5'} list-disc pl-5 first:mt-0 last:mb-0 marker:text-foreground/40`} {...props}>
       {children}
     </ul>
   ),
   ol: ({ node: _node, className: _className, children, ...props }: any) => (
-    <ol className={`${spacing === 'compact' ? 'my-1 [li>&]:my-0.5' : 'my-3 [li>&]:my-1.5'} list-decimal pl-6 first:mt-0 last:mb-0 marker:text-foreground/55 text-foreground/90`} {...props}>
+    <ol className={`${spacing === 'compact' ? 'my-1 [li>&]:my-0.5' : 'my-3 [li>&]:my-1.5'} list-decimal pl-6 first:mt-0 last:mb-0 marker:text-foreground/55`} {...props}>
       {children}
     </ol>
   ),
   li: ({ node: _node, className: _className, children, ...props }: any) => (
-    <li className={`${spacing === 'compact' ? 'my-0.5' : 'my-1.5'} pl-1 text-foreground/90`} {...props}>
+    <li className={`${spacing === 'compact' ? 'my-0.5' : 'my-1.5'} pl-1`} {...props}>
       {children}
     </li>
   ),
@@ -800,7 +801,8 @@ const MarkdownContent: React.FC<MarkdownContentProps> = ({
     () => createMarkdownComponents(resolveLocalFilePath, showRevealInFolderAction, onImageClick, spacing),
     [resolveLocalFilePath, showRevealInFolderAction, onImageClick, spacing]
   );
-  const leadingClassName = spacing === 'compact' ? 'leading-[1.55]' : 'leading-[1.75]';
+  // 正文行高按设计稿定为 32px（15px 字号）；紧凑态维持原有的收紧比例。
+  const leadingClassName = spacing === 'compact' ? 'leading-[1.55]' : 'leading-[32px]';
   const normalizedContent = useMemo(() => {
     if (useLargePreview) {
       return '';

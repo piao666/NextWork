@@ -26,8 +26,6 @@ import { getAgentDisplayName, isDefaultAgentId } from '../../utils/agentDisplay'
 import { revealLocalPathWithToast } from '../../utils/localFileActions';
 import { ArtifactPreviewCard } from '../artifacts';
 import AbnormalIcon from '../icons/AbnormalIcon';
-import ExclamationTriangleIcon from '../icons/ExclamationTriangleIcon';
-import InformationCircleIcon from '../icons/InformationCircleIcon';
 import MarkdownContent from '../MarkdownContent';
 import ActivityGroupBlock from './ActivityGroupBlock';
 import AgentContextAvatar, { type AgentSelectorOption } from './AgentContextAvatar';
@@ -611,8 +609,16 @@ const AssistantTurnBlock: React.FC<{
       <div className="rounded-lg border border-border bg-background px-3 py-2">
         <div className="flex items-center gap-2">
           {isError
-            ? <ExclamationTriangleIcon className="h-4 w-4 text-red-500 flex-shrink-0" />
-            : <InformationCircleIcon className="h-4 w-4 text-secondary flex-shrink-0" />
+            ? <i
+              className="iconfont icon-ico_error flex-shrink-0 text-[16px] text-red-500"
+              style={{ lineHeight: 1 }}
+              aria-hidden="true"
+            />
+            : <i
+              className="iconfont icon-NC_icon_tishiL flex-shrink-0 text-[16px] text-secondary"
+              style={{ lineHeight: 1 }}
+              aria-hidden="true"
+            />
           }
           {/* 报错文案走红字，与模型选择器下面的 agentModelInvalidHint 一致
               （2026-09-22 用户要求两处错误提示表现统一）。非错误的 system 消息
@@ -648,6 +654,12 @@ const AssistantTurnBlock: React.FC<{
     return (
       <div className="py-1">
         <div className="flex items-start gap-2">
+          {/* 与工具行同构：语义图标 + 状态圆点，孤儿结果行也不留空位。 */}
+          <i
+            className="iconfont icon-NW_icon_duihua_moren -mr-0.5 mt-0.5 flex-shrink-0 text-[16px] text-[#868686]"
+            style={{ lineHeight: 1 }}
+            aria-hidden="true"
+          />
           <span className={`mt-1.5 w-2 h-2 rounded-full flex-shrink-0 ${
             isToolError ? 'bg-red-500' : 'bg-surface-raised'
           }`} />

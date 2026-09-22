@@ -654,8 +654,8 @@ export const STYLE_DEBUG_PERMISSION_ENTRIES: StyleDebugPermissionEntry[] = [
   },
   {
     kind: StyleDebugPermissionKind.ModelPicker,
-    label: '选模型',
-    hint: 'header 药丸 + 带说明的选项',
+    label: '选择模型',
+    hint: '带说明的选项 + 自定义输入（单选走序号，hover 出箭头）',
   },
   {
     kind: StyleDebugPermissionKind.MultiStep,
@@ -665,11 +665,11 @@ export const STYLE_DEBUG_PERMISSION_ENTRIES: StyleDebugPermissionEntry[] = [
   {
     kind: StyleDebugPermissionKind.MultiSelect,
     label: '多选',
-    hint: 'multiSelect → 选中翻主色打勾 + 可多选提示',
+    hint: 'multiSelect → 复选框形态，选中翻主色打勾',
   },
   {
     kind: StyleDebugPermissionKind.FreeText,
-    label: '纯文本回答',
+    label: '画面描述',
     hint: '无选项 → 直接输入',
   },
   {
@@ -687,20 +687,17 @@ type RawQuestion = Record<string, unknown>;
 /**
  * 每种形态的问题数组。文案照真实场景写（生图 / 生皮肤 / 视频生成），
  * 这样调样式时看到的换行、长标题、选项说明长度都接近真实。
+ *
+ * 不带 header：卡片现在由「标题 + 选项」两段构成，header 药丸不在这一版形态里。
  */
 const PERMISSION_QUESTION_SETS: Record<StyleDebugPermissionKind, RawQuestion[]> = {
   // 视频生成前的确认：title / subtitle 是 main.ts 内部提问才有的字段。
+  // 标题一行写全（题干留空），与那处「一句警告 + 当前模型」的形态一致。
   [StyleDebugPermissionKind.ModelConfirm]: [
     {
-      question: [
-        '请确认当前描述无误，提交后将无法取消。',
-        '视频生成任务耗时较长，请耐心等待。',
-        '',
-        '生成后请妥善保存视频',
-        '~~（链接有时效性，请尽快下载）~~',
-      ].join('\n'),
-      title: '确认生成视频？',
-      subtitle: '当前模型：banana-2',
+      question: '',
+      title: '确认生成视频？提交后将无法取消',
+      subtitle: '当前模型: banana-2',
       options: [
         { label: '确认生成', description: '开始视频生成任务' },
         { label: '取消', description: '暂不生成' },
@@ -708,15 +705,14 @@ const PERMISSION_QUESTION_SETS: Record<StyleDebugPermissionKind, RawQuestion[]> 
     },
   ],
 
-  // 引擎侧 LLM 主动问「用哪个模型」的形态。
+  // 引擎侧 LLM 主动问「用哪个模型」的形态：选项说明跟在标签同一行。
   [StyleDebugPermissionKind.ModelPicker]: [
     {
-      question: '用哪个模型生成这张主视觉？',
-      header: '图片模型',
+      question: '哪个模型生成这张主视觉？',
       options: [
-        { label: 'g-image-2', description: '默认 · 出图快' },
-        { label: 'banana-2', description: '画面更稳 · 推荐' },
-        { label: 'banana-pro', description: '高保真，出图更慢' },
+        { label: 'g-image-2', description: '≈30积分/次 · 默认' },
+        { label: 'banana-2', description: '≈49积分/次 · 6折' },
+        { label: 'banana-pro', description: '≈94积分/次 · 高保真，出图更慢' },
       ],
     },
   ],
@@ -725,15 +721,13 @@ const PERMISSION_QUESTION_SETS: Record<StyleDebugPermissionKind, RawQuestion[]> 
   [StyleDebugPermissionKind.MultiStep]: [
     {
       question: '主视觉要什么尺寸？',
-      header: '尺寸',
       options: [
-        { label: '1024x1536 竖版', description: '适合移动端详情页' },
-        { label: '1536x1024 横版', description: '适合 PC 端 Banner' },
+        { label: '1024 x 1536 竖版', description: '适合移动端详情页' },
+        { label: '1536 x 1024 横版', description: '适合 PC 端 Banner' },
       ],
     },
     {
       question: '沿用哪套风格？',
-      header: '风格',
       options: [
         { label: '新中式', description: '漆器质感 + 暖色调' },
         { label: '极简留白', description: '冷色调，突出礼盒摆放位' },
@@ -742,7 +736,6 @@ const PERMISSION_QUESTION_SETS: Record<StyleDebugPermissionKind, RawQuestion[]> 
     },
     {
       question: '交付成什么格式？',
-      header: '交付',
       options: [
         { label: 'PNG 单图', description: '每个尺寸一张' },
         { label: '皮肤包', description: '直接打包成可安装的皮肤' },
@@ -753,12 +746,11 @@ const PERMISSION_QUESTION_SETS: Record<StyleDebugPermissionKind, RawQuestion[]> 
   [StyleDebugPermissionKind.MultiSelect]: [
     {
       question: '这套主视觉要一并交付哪些尺寸？',
-      header: '交付尺寸',
       multiSelect: true,
       options: [
-        { label: '1024x1536 竖版', description: '详情页主图' },
-        { label: '1536x1024 横版', description: 'PC Banner' },
-        { label: '800x800 方版', description: '商品列表缩略图' },
+        { label: '1024 x 1536 竖版', description: '详情页主图' },
+        { label: '1536 x 1024 横版', description: 'PC Banner' },
+        { label: '800 x 800 方版', description: '商品列表缩略图' },
         { label: '不限尺寸', description: '原图直出，自行裁切' },
       ],
     },
@@ -767,7 +759,6 @@ const PERMISSION_QUESTION_SETS: Record<StyleDebugPermissionKind, RawQuestion[]> 
   [StyleDebugPermissionKind.FreeText]: [
     {
       question: '描述一下你想要的画面（越具体越好）',
-      header: '画面描述',
       options: [],
       // 显式关掉「其他」：无选项时本来就只有一个输入框，不需要「其他」那一栏。
       isOther: false,
@@ -777,7 +768,6 @@ const PERMISSION_QUESTION_SETS: Record<StyleDebugPermissionKind, RawQuestion[]> 
   [StyleDebugPermissionKind.Secret]: [
     {
       question: '发布皮肤到市场需要你的开放平台 API Key',
-      header: '密钥',
       options: [],
       isSecret: true,
       isOther: false,
@@ -790,14 +780,31 @@ const PERMISSION_QUESTION_SETS: Record<StyleDebugPermissionKind, RawQuestion[]> 
   ],
 };
 
+/**
+ * 打开某档时预先填好的答案（按 question.id ?? question 命中，和组件里的取值口径一致）。
+ *
+ * 只有多选给了初值：一打开就能同时看到「已勾选」和「提交可点」两种态，
+ * 其余档位保持空白，方便看禁用态的跳过 / 提交。
+ */
+const PERMISSION_INITIAL_ANSWERS: Partial<Record<StyleDebugPermissionKind, Record<string, string>>> = {
+  [StyleDebugPermissionKind.MultiSelect]: {
+    '这套主视觉要一并交付哪些尺寸？': '1536 x 1024 横版|||不限尺寸',
+  },
+};
+
 /** 产出一份假权限请求：App 层拿它顶替 redux 里的 pendingPermission。 */
 export function buildStyleDebugPermissionRequest(
   kind: StyleDebugPermissionKind,
 ): CoworkPermissionRequest {
+  const initialAnswers = PERMISSION_INITIAL_ANSWERS[kind];
   return {
     requestId: `${STYLE_DEBUG_PERMISSION_REQUEST_ID_PREFIX}${kind}`,
     sessionId: 'style-debug-permission',
     toolName: ASK_USER_QUESTION_TOOL_NAME,
-    toolInput: { questions: PERMISSION_QUESTION_SETS[kind] },
+    toolInput: {
+      questions: PERMISSION_QUESTION_SETS[kind],
+      // 组件的 useEffect 会把它当初始选中态读进去（key 同 getAnswerKey）。
+      ...(initialAnswers ? { answers: initialAnswers } : {}),
+    },
   };
 }

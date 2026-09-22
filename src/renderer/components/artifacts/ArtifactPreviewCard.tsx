@@ -35,13 +35,13 @@ const AppIcon: React.FC<{ className?: string }> = ({ className }) => (
 /**
  * Reserves the share button's footprint on cards that have no share entry, so
  * the open action stays aligned across every card in a session. The real button
- * is mirrored invisibly instead of using a fixed-width spacer because its
- * minimum width still grows with longer translations.
+ * is mirrored invisibly instead of using a fixed-width spacer because its width
+ * is driven by its own padding and label, and grows with longer translations.
  */
 const ShareButtonPlaceholder: React.FC = () => (
   <span
     aria-hidden="true"
-    className="invisible inline-flex h-9 min-w-[82px] flex-shrink-0 items-center justify-center gap-1.5 rounded-lg border-[0.5px] border-[#B5B5B5] bg-transparent px-3 text-sm font-medium"
+    className="invisible inline-flex h-9 flex-shrink-0 items-center justify-center gap-1.5 rounded-lg border border-[#B5B5B5] bg-transparent px-3 text-sm font-medium dark:border-border"
   >
     <i
       className="iconfont icon-NC_icon_dakaixinyeqian"
@@ -483,7 +483,7 @@ const ArtifactPreviewCard: React.FC<ArtifactPreviewCardProps> = ({
               return nextOpen;
             });
           }}
-          className="ml-auto inline-flex h-9 min-w-[96px] flex-shrink-0 items-center justify-center gap-1 rounded-lg border-[0.5px] border-[#B5B5B5] bg-transparent px-3 text-sm font-medium text-foreground transition-colors hover:bg-[#D8D8D8]"
+          className="ml-auto inline-flex h-9 flex-shrink-0 items-center justify-center gap-1 rounded-lg border border-[#B5B5B5] dark:border-border bg-transparent px-3 text-sm font-medium text-foreground transition-colors hover:bg-[#D8D8D8] dark:hover:bg-white/[0.08]"
           aria-label={t('artifactPreviewCardOpenWith')}
         >
           <i
@@ -497,7 +497,7 @@ const ArtifactPreviewCard: React.FC<ArtifactPreviewCardProps> = ({
           <button
             type="button"
             onClick={handleShareClick}
-            className="inline-flex h-9 min-w-[82px] flex-shrink-0 items-center justify-center gap-1.5 rounded-lg border-[0.5px] border-[#B5B5B5] bg-transparent px-3 text-sm font-medium text-foreground transition-colors hover:bg-[#D8D8D8]"
+            className="inline-flex h-9 flex-shrink-0 items-center justify-center gap-1.5 rounded-lg border border-[#B5B5B5] dark:border-border bg-transparent px-3 text-sm font-medium text-foreground transition-colors hover:bg-[#D8D8D8] dark:hover:bg-white/[0.08]"
             aria-label={t('htmlShare')}
           >
             <i
@@ -562,7 +562,7 @@ const ArtifactPreviewCard: React.FC<ArtifactPreviewCardProps> = ({
         <button
           type="button"
           onClick={handleShareClick}
-          className="inline-flex h-9 min-w-[82px] flex-shrink-0 items-center justify-center gap-1.5 rounded-lg border-[0.5px] border-[#B5B5B5] bg-transparent px-3 text-sm font-medium text-foreground transition-colors hover:bg-[#D8D8D8]"
+          className="inline-flex h-9 flex-shrink-0 items-center justify-center gap-1.5 rounded-lg border border-[#B5B5B5] dark:border-border bg-transparent px-3 text-sm font-medium text-foreground transition-colors hover:bg-[#D8D8D8] dark:hover:bg-white/[0.08]"
           aria-label={t('htmlShare')}
         >
           <i

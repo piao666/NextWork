@@ -7250,22 +7250,20 @@ if (!gotTheLock) {
 
       // Video generation confirmation: inform user about duration
       if (mediaType === 'video') {
-        const subtitle = selectedModel ? `当前模型：${mediaModelDisplayName(selectedModel, selectedModel)}` : '';
-        const questionText = [
-          '请确认当前描述无误，提交后将无法取消。',
-          '视频生成任务耗时较长，请耐心等待。',
-          '',
-          '生成后请妥善保存视频',
-          '~~（链接有时效性，请尽快下载）~~',
-        ].join('\n');
+        const subtitle = selectedModel
+          ? t('mediaVideoConfirmSubtitle', { model: mediaModelDisplayName(selectedModel, selectedModel) })
+          : '';
+        const questionText = t('mediaVideoConfirmQuestion');
+        // 取消判断用的是选项 label，必须和上面下发的同一份文案（语言切换下也一致）。
+        const cancelLabel = t('mediaVideoConfirmCancel');
         const confirmResponse = await getMcpRuntime().askUserInternal(
           [{
             question: questionText,
-            title: '确认生成视频？',
+            title: t('mediaVideoConfirmTitle'),
             subtitle,
             options: [
-              { label: '确认生成', description: '开始视频生成任务' },
-              { label: '取消', description: '暂不生成' },
+              { label: t('mediaVideoConfirmGenerate'), description: t('mediaVideoConfirmGenerateDescription') },
+              { label: cancelLabel, description: t('mediaVideoConfirmCancelDescription') },
             ],
           }],
           undefined,
@@ -7273,7 +7271,7 @@ if (!gotTheLock) {
         );
 
         const userCancelled = confirmResponse?.behavior === 'deny'
-          || confirmResponse?.answers?.[questionText] === '取消';
+          || confirmResponse?.answers?.[questionText] === cancelLabel;
 
         if (userCancelled) {
           console.log('[MediaGeneration] user cancelled video generation confirmation.');

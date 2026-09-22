@@ -23,6 +23,7 @@ import {
   getToolResultCollapsedDisplay,
   getToolResultDisplay,
   getToolResultLineCountSummary,
+  getToolRowStatusIcon,
   hasText,
   isBashLikeToolName,
   isCronToolName,
@@ -214,6 +215,11 @@ const ToolCallGroup: React.FC<{
   })();
 
   const isBashTool = isBashLikeToolName(rawToolName);
+  // 行首纯展示图标（不响应点击）：新生成的可预览产物走「查看」，其余按语义。
+  const rowStatusIcon = getToolRowStatusIcon(
+    rawToolName,
+    toolInput as Record<string, unknown> | undefined,
+  );
   const activityState = !toolResult
     ? 'running'
     : isToolError
@@ -268,6 +274,12 @@ const ToolCallGroup: React.FC<{
         }}
         className="w-full flex items-start gap-2 text-left group relative z-10"
       >
+        {/* 语义图标：纯展示，不响应点击；认不出语义的行落到默认图标，不留空位。 */}
+        <i
+          className={`iconfont ${rowStatusIcon} flex-shrink-0 text-[16px] text-[#868686] -mr-0.5 mt-0.5`}
+          style={{ lineHeight: 1 }}
+          aria-hidden="true"
+        />
         <span className={`mt-1.5 w-2 h-2 rounded-full flex-shrink-0 ${
           !toolResult && isSessionStreaming
             ? 'bg-blue-500 animate-pulse'

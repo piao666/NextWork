@@ -1,4 +1,4 @@
-import { ChevronRightIcon, LanguageIcon, LightBulbIcon } from '@heroicons/react/24/outline';
+import { ChevronRightIcon, LanguageIcon } from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect, useState } from 'react';
 
 import { i18nService } from '../../services/i18n';
@@ -91,7 +91,11 @@ const ThinkingBlock: React.FC<{
             compact ? 'rounded-md px-1 py-1' : 'px-3 py-2'
           }`}
         >
-          <LightBulbIcon className="h-3.5 w-3.5 text-secondary flex-shrink-0" />
+          <i
+            className="iconfont icon-NW_icon_duihua_shendusikao flex-shrink-0 text-secondary"
+            style={{ fontSize: 14, lineHeight: 1 }}
+            aria-hidden="true"
+          />
           <span className="text-xs font-medium text-secondary">
             {i18nService.t('reasoning')}
           </span>

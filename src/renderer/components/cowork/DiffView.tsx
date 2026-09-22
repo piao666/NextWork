@@ -6,6 +6,8 @@
 
 import React, { useMemo,useState } from 'react';
 
+import { highlightLines, HighlightSpan, useDiffParser } from './diffTokenHighlight';
+
 type DiffLineType = 'added' | 'removed' | 'context';
 
 interface DiffLine {
@@ -186,10 +188,51 @@ const DiffLinePrefix: Record<DiffLineType, string> = {
   context: ' ',
 };
 
+/**
+ * 渲染一行正文：有语法高亮就按 token 上色，拿不到就原样输出（保持原来的黑字）。
+ * 空行沿用不换行空格占位，避免行高塌陷。
+ */
+const renderLineContent = (line: DiffLine, spans: HighlightSpan[] | null): React.ReactNode => {
+  if (!line.text) return ' ';
+  if (!spans) return line.text;
+  return spans.map((span, index) =>
+    span.className ? (
+      <span key={index} className={span.className}>
+        {span.text}
+      </span>
+    ) : (
+      <React.Fragment key={index}>{span.text}</React.Fragment>
+    ),
+  );
+};
+
 const DiffView: React.FC<DiffViewProps> = ({ oldStr, newStr, filePath }) => {
   const [viewMode, setViewMode] = useState<ViewMode>('unified');
 
   const diffLines = useMemo(() => computeDiffLines(oldStr, newStr), [oldStr, newStr]);
+
+  // 语法高亮：按文件扩展名找 parser，再把 old/new 两份文本各切一遍 token。
+  // 任何一环拿不到（无 filePath / 语言未识别 / 行数超限）就整体回落纯文本。
+  const parser = useDiffParser(filePath);
+  const highlighted = useMemo(() => {
+    if (!parser) return null;
+    const oldLines = highlightLines(oldStr, parser);
+    const newLines = highlightLines(newStr, parser);
+    if (!oldLines || !newLines) return null;
+    return { old: oldLines, new: newLines };
+  }, [oldStr, newStr, parser]);
+
+  // 取某一行对应的 token 段。返回前把 token 拼回去和行文本核一遍，
+  // 对不上就放弃高亮 —— 宁可显示黑字，也不能错位显示别的内容。
+  const spansFor = (line: DiffLine): HighlightSpan[] | null => {
+    if (!highlighted) return null;
+    const side = line.type === 'added' ? highlighted.new : highlighted.old;
+    const lineNo = line.type === 'added' ? line.newLineNo : line.oldLineNo;
+    if (lineNo == null) return null;
+    const spans = side[lineNo - 1];
+    if (!spans || spans.length === 0) return null;
+    return spans.reduce((acc, span) => acc + span.text, '') === line.text ? spans : null;
+  };
 
   const stats = useMemo(() => {
     let added = 0;
@@ -307,7 +350,7 @@ const DiffView: React.FC<DiffViewProps> = ({ oldStr, newStr, filePath }) => {
                       {DiffLinePrefix[line.type]}
                     </td>
                     <td className={`px-2 py-0 whitespace-pre-wrap break-all ${colors.text}`}>
-                      {line.text || '\u00A0'}
+                      {renderLineContent(line, spansFor(line))}
                     </td>
                   </tr>
                 );
@@ -327,14 +370,14 @@ const DiffView: React.FC<DiffViewProps> = ({ oldStr, newStr, filePath }) => {
                       {pair.left?.oldLineNo ?? ''}
                     </td>
                     <td className={`px-2 py-0 w-1/2 whitespace-pre-wrap break-all border-r dark:border-claude-darkBorder/50 border-claude-border/50 ${pair.left ? `${leftColors.bg} ${leftColors.text}` : 'dark:bg-claude-darkSurfaceInset/50 bg-claude-surfaceInset/50'}`}>
-                      {pair.left ? (pair.left.text || '\u00A0') : '\u00A0'}
+                      {pair.left ? renderLineContent(pair.left, spansFor(pair.left)) : ' '}
                     </td>
                     {/* Right (new) */}
                     <td className={`select-none text-right px-2 py-0 w-8 ${rightColors.gutter} ${pair.right ? rightColors.bg : ''}`}>
                       {pair.right?.newLineNo ?? ''}
                     </td>
                     <td className={`px-2 py-0 w-1/2 whitespace-pre-wrap break-all ${pair.right ? `${rightColors.bg} ${rightColors.text}` : 'dark:bg-claude-darkSurfaceInset/50 bg-claude-surfaceInset/50'}`}>
-                      {pair.right ? (pair.right.text || '\u00A0') : '\u00A0'}
+                      {pair.right ? renderLineContent(pair.right, spansFor(pair.right)) : ' '}
                     </td>
                   </tr>
                 );

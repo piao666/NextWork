@@ -97,6 +97,26 @@ blockquote {
   margin: 1em 0;
 }
 
+/* AI 回复正文排版（设计稿）：PingFang SC、15px、行高 32px（见 MarkdownContent 的
+ * leading-[32px]）；文字色由容器统一下发，浅色 #181818、深色 #868686，子元素不再各带颜色。 */
+.markdown-content {
+  font-family: 'PingFang SC', 'Hiragino Sans GB', -apple-system, BlinkMacSystemFont,
+    'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
+  letter-spacing: normal;
+  color: #181818;
+}
+
+.dark .markdown-content {
+  color: #868686;
+}
+
+/* 任务列表项（checkbox 由原始 HTML 带进来）：复选框与文字垂直居中，行高按设计稿 32px */
+.markdown-content li:has(> input[type='checkbox']) {
+  display: flex;
+  align-items: center;
+  line-height: 32px;
+}
+
 .chat-message {
   content-visibility: auto;
   contain-intrinsic-size: 500px;

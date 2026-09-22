@@ -8,6 +8,7 @@ import {
   type ActivityChunkEntry,
   type ConsolidatedItem,
   getActivityGroupHeaderLabel,
+  getActivityGroupStatusIcon,
   getActivityGroupSummary,
   normalizeToolName,
 } from './messageDisplayUtils';
@@ -67,6 +68,8 @@ const ActivityGroupBlock: React.FC<{
   const items = useMemo(() => entries.map((entry) => entry.item), [entries]);
   const summary = useMemo(() => getActivityGroupSummary(items), [items]);
   const diffStats = useMemo(() => getActivityGroupDiffStats(items), [items]);
+  // 组头图标走组内主语义：和组头文案同一个语义候选（生成 pdf=查看、删除=删除…）。
+  const statusIcon = useMemo(() => getActivityGroupStatusIcon(items), [items]);
 
   const showLiveAction = isStreamingTail;
   const headerLabel = getActivityGroupHeaderLabel(items);
@@ -102,10 +105,16 @@ const ActivityGroupBlock: React.FC<{
         className="flex max-w-full items-center gap-1.5 text-left group"
         aria-expanded={isExpanded}
       >
-        {isThoughtGroup && (
+        {isThoughtGroup ? (
           <i
             className="iconfont icon-NW_icon_duihua_shendusikao flex-shrink-0 text-secondary group-hover:text-foreground transition-colors"
             style={{ fontSize: 14, lineHeight: 1 }}
+            aria-hidden="true"
+          />
+        ) : statusIcon && (
+          <i
+            className={`iconfont ${statusIcon} flex-shrink-0 text-[16px] text-[#868686]`}
+            style={{ lineHeight: 1 }}
             aria-hidden="true"
           />
         )}

@@ -9,6 +9,7 @@ import {
   CoworkSystemMessageKind,
   isInternalCompactionSystemText,
 } from '../../../common/coworkSystemMessages';
+import { LIBRARY_PREVIEWABLE_EXTENSIONS } from '../../../shared/library/constants';
 import {
   CoworkActivityStage,
   type CoworkActivityStage as CoworkActivityStageValue,
@@ -1817,6 +1818,125 @@ const getFileBasename = (value: string): string => {
   return lastSlash >= 0 ? normalized.slice(lastSlash + 1) : normalized;
 };
 
+/** 取小写扩展名（含点）；隐藏文件（.gitignore）不算扩展名，返回空串。 */
+const getFileExtension = (value: string): string => {
+  const basename = getFileBasename(value);
+  const dotIndex = basename.lastIndexOf('.');
+  return dotIndex > 0 ? basename.slice(dotIndex).toLowerCase() : '';
+};
+
+/**
+ * 工具行的语义类型，图标专用。判定顺序与 getCommandSemanticActivityText 严格一致，
+ * 改一处必须同时改另一处：文案和图标同语义，否则会出现「已删除 xxx」配搜索图标。
+ */
+type ToolSemanticKind =
+  | 'view' | 'create' | 'edit' | 'analyze' | 'fetch' | 'browse'
+  | 'search' | 'delete' | 'copy' | 'move' | 'run' | 'task';
+
+const getCommandSemanticKind = (command: string): ToolSemanticKind => {
+  // 测试/装依赖/构建/git 查看这类命令走命令级文案，语义上都是「执行」。
+  if (getCommandActivityKey(command) !== 'coworkActivityRunCommand') return 'run';
+
+  const target = getSafeCommandTarget(command);
+  if (/\b(?:read_excel|read_csv|load_workbook)\b/i.test(command)) return 'analyze';
+  if (/\b(?:python-docx|from\s+docx|Document\s*\(|reportlab|python-pptx|Presentation\s*\()\b/i.test(command)) {
+    return 'create';
+  }
+  if (/\b(?:new-item|mkdir|md|touch)\b|\b(?:set-content|out-file)\b/i.test(command)) return 'create';
+  if (/\b(?:curl|wget|invoke-webrequest|invoke-restmethod)\b/i.test(command)) return 'fetch';
+  if (/\b(?:get-content|cat|type|head|tail)\b/i.test(command)) return 'view';
+  if (/\b(?:add-content)\b/i.test(command)) return 'edit';
+  if (/\b(?:python(?:3)?|node|deno)\b/i.test(command) && target) {
+    return /\b(?:check|test|verify|validate|lint)\b/i.test(command)
+      || /\.(?:py|spec\.|test\.)/i.test(target)
+      ? 'run'
+      : 'task';
+  }
+  if (/\b(?:rg|grep|findstr|select-string|get-childitem|ls|dir)\b/i.test(command)) return 'search';
+  if (/\b(?:remove-item|rm|del|erase)\b/i.test(command)) return 'delete';
+  if (/\b(?:copy-item|copy|cp)\b/i.test(command)) return 'copy';
+  if (/\b(?:move-item|move|mv|rename-item|ren)\b/i.test(command)) return 'move';
+  return 'task';
+};
+
+const getToolSemanticKind = (
+  rawToolName: string | undefined,
+  toolInput: Record<string, unknown> | undefined,
+): ToolSemanticKind | null => {
+  const normalized = rawToolName ? normalizeToolName(rawToolName) : '';
+  if (normalized === 'read' || normalized === 'readfile' || normalized === 'notebookread') return 'view';
+  if (normalized === 'write' || normalized === 'writefile') return 'create';
+  if (normalized === 'edit' || normalized === 'editfile' || normalized === 'multiedit') return 'edit';
+  if (isBashLikeToolName(rawToolName)) {
+    const command = toolInput
+      ? getToolInputString(toolInput, ['command', 'cmd', 'script']) ?? ''
+      : '';
+    return getCommandSemanticKind(command);
+  }
+  if (
+    normalized === 'glob'
+    || normalized === 'grep'
+    || normalized.includes('websearch')
+    || normalized.includes('memorysearch')
+    || normalized === 'search'
+  ) {
+    return 'search';
+  }
+  // 打开浏览器（网站管理）与「抓取网页内容」是两回事，图标分开。
+  if (normalized === 'browser') return 'browse';
+  if (normalized.includes('webfetch')) return 'fetch';
+  return null;
+};
+
+const TOOL_SEMANTIC_ICONS: Record<ToolSemanticKind, string> = {
+  view: 'icon-NW_icon_duihua_chakan',
+  create: 'icon-NW_icon_duihua_chuangjian',
+  edit: 'icon-NW_icon_duihua_bianjixiugai',
+  analyze: 'icon-NW_icon_duihua_fenxi',
+  fetch: 'icon-NW_icon_duihua_huoqu',
+  browse: 'icon-NC_icon_wangzhan',
+  search: 'icon-NC_icon_sousuo',
+  delete: 'icon-NC_icon_shanchu',
+  copy: 'icon-NW_icon_fuzhi',
+  run: 'icon-NW_icon_duihua_zhihang',
+  // 字体包里暂时没有「移动」「执行任务」字形，先落到默认图标；字形导进来后换名字即可。
+  move: 'icon-NW_icon_duihua_moren',
+  task: 'icon-NW_icon_duihua_moren',
+};
+
+const DEFAULT_TOOL_ICON = 'icon-NW_icon_duihua_moren';
+
+/**
+ * 工具行最左的纯展示图标（只做状态提示，没有点击行为）。判定走「生成优先级」：
+ * 1. 本次新生成的可预览产物（图片、pdf、文档表格、网页…）→ 查看图标，产物到手先要「看」；
+ * 2. 其余按行自身的语义（读取=查看、修改=修改、删除=删除、开网页=网站…）；
+ * 3. 认不出语义的兜底给默认图标，不留空位。
+ * 能否预览与文件库共用同一份扩展名白名单，避免两套口径。
+ */
+export const getToolRowStatusIcon = (
+  rawToolName: string | undefined,
+  toolInput: Record<string, unknown> | undefined,
+): string => {
+  const normalized = rawToolName ? normalizeToolName(rawToolName) : '';
+  if (normalized === 'write' || normalized === 'writefile') {
+    const target = toolInput
+      ? getToolInputString(toolInput, [
+        'file_path',
+        'path',
+        'filePath',
+        'target_file',
+        'targetFile',
+      ]) ?? ''
+      : '';
+    if (target && LIBRARY_PREVIEWABLE_EXTENSIONS.has(getFileExtension(target))) {
+      return TOOL_SEMANTIC_ICONS.view;
+    }
+    return TOOL_SEMANTIC_ICONS.create;
+  }
+  const kind = getToolSemanticKind(rawToolName, toolInput);
+  return kind ? TOOL_SEMANTIC_ICONS[kind] : DEFAULT_TOOL_ICON;
+};
+
 type ActivityCategoryCounts = {
   commands: number;
   reads: number;
@@ -1856,6 +1976,30 @@ const countActivityCategories = (items: ConsolidatedItem[]): ActivityCategoryCou
 };
 
 /**
+ * 单条步骤的语义得分：分数越高越能代表整组在干什么。
+ * 组头文案（getActivityGroupHeaderLabel）和组头图标（getActivityGroupStatusIcon）
+ * 共用这套评分与「同分取后者」的规则，保证两者永远指向同一条步骤。
+ */
+const getToolActivitySemanticScore = (
+  rawToolName: string | undefined,
+  toolInput: Record<string, unknown> | undefined,
+): number => {
+  const normalized = rawToolName ? normalizeToolName(rawToolName) : '';
+  const kind = getToolActivityPhaseKind(rawToolName, toolInput);
+  return kind === 'validation'
+    ? 100
+    : kind === 'creation'
+      ? WRITE_TOOL_NAMES.has(normalized) ? 95 : 90
+      : kind === 'delivery'
+        ? 85
+        : kind === 'analysis'
+          ? isBashLikeToolName(rawToolName) ? 80 : 70
+          : kind === 'subtask'
+            ? 60
+            : 20;
+};
+
+/**
  * Natural-language summary for a collapsed activity group, e.g.
  * "运行了 3 个命令、读取了 2 个文件" / "Ran 3 commands, read 2 files".
  * A single-step group shows the concrete action ("Read App.tsx") instead.
@@ -1868,20 +2012,8 @@ export const getActivityGroupHeaderLabel = (items: ConsolidatedItem[]): string =
       ? item.group.toolUse.metadata.toolName
       : undefined;
     const input = item.group.toolUse.metadata?.toolInput;
-    const kind = getToolActivityPhaseKind(rawToolName, input);
-    const normalized = rawToolName ? normalizeToolName(rawToolName) : '';
     const label = getToolActivityText(rawToolName, input, 'completed');
-    const score = kind === 'validation'
-      ? 100
-      : kind === 'creation'
-        ? WRITE_TOOL_NAMES.has(normalized) ? 95 : 90
-        : kind === 'delivery'
-          ? 85
-          : kind === 'analysis'
-            ? isBashLikeToolName(rawToolName) ? 80 : 70
-            : kind === 'subtask'
-              ? 60
-              : 20;
+    const score = getToolActivitySemanticScore(rawToolName, input);
     if (!semanticCandidate || score >= semanticCandidate.score) {
       semanticCandidate = { label, score };
     }
@@ -1911,6 +2043,28 @@ export const getActivityGroupHeaderLabel = (items: ConsolidatedItem[]): string =
   }
   const joined = segments.join(i18nService.t('coworkActivitySegmentSeparator'));
   return joined.charAt(0).toUpperCase() + joined.slice(1);
+};
+
+/**
+ * 折叠头的展示图标：取组内语义得分最高那条步骤的图标（与组头文案同一个候选），
+ * 所以「已生成 xxx.pdf」配的就是「查看」、「已删除 xxx」配的就是「删除」。
+ * 组里没有工具步骤（纯思考组）时返回 null，由调用方决定用思考图标。
+ */
+export const getActivityGroupStatusIcon = (items: ConsolidatedItem[]): string | null => {
+  let candidate: { icon: string; score: number } | null = null;
+  for (const item of items) {
+    if (item.type !== 'tool_group') continue;
+    const rawToolName = typeof item.group.toolUse.metadata?.toolName === 'string'
+      ? item.group.toolUse.metadata.toolName
+      : undefined;
+    const input = item.group.toolUse.metadata?.toolInput;
+    const score = getToolActivitySemanticScore(rawToolName, input);
+    const icon = getToolRowStatusIcon(rawToolName, input);
+    if (!candidate || score >= candidate.score) {
+      candidate = { icon, score };
+    }
+  }
+  return candidate?.icon ?? null;
 };
 
 export type ActivityStepDisplay = { name: string; summary: string | null };

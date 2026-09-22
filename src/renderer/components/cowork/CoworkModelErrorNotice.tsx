@@ -104,12 +104,13 @@ const CoworkModelErrorNotice: React.FC<CoworkModelErrorNoticeProps> = ({
         <div className="min-w-0 flex-1">
           <div className="flex items-center">
             <div
-              className="min-w-0 text-red-500"
+              className="min-w-0"
               style={{
                 fontFamily: '"PingFang SC"',
                 fontSize: 15,
                 fontWeight: 500,
                 lineHeight: '24px',
+                color: '#181818',
               }}
             >
               {title}

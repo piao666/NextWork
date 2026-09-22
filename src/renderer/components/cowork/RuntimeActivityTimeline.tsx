@@ -1,7 +1,3 @@
-import {
-  CheckIcon,
-  ExclamationCircleIcon,
-} from '@heroicons/react/20/solid';
 import React, { useEffect, useState } from 'react';
 
 import {
@@ -128,12 +124,19 @@ const RuntimeActivityTimeline: React.FC<{
       aria-live={isActive ? 'polite' : undefined}
     >
       {isFailed ? (
-        <ExclamationCircleIcon className="h-4 w-4 shrink-0 text-red-500" aria-hidden="true" />
+        <i
+          className="iconfont icon-ico_error shrink-0 text-[16px] text-red-500"
+          style={{ lineHeight: 1 }}
+          aria-hidden="true"
+        />
       ) : isActive ? (
         <span className="activity-indicator-dot ml-1 h-2 w-2 shrink-0 rounded-full bg-primary" aria-hidden="true" />
       ) : (
-        <CheckIcon
-          className={`h-4 w-4 shrink-0 ${isCompleted ? 'text-green-600 dark:text-green-400' : 'text-muted'}`}
+        <i
+          className={`iconfont icon-NW_icon_duigou shrink-0 text-[16px] ${
+            isCompleted ? 'text-green-600 dark:text-green-400' : 'text-muted'
+          }`}
+          style={{ lineHeight: 1 }}
           aria-hidden="true"
         />
       )}
