@@ -8,6 +8,7 @@ import {
   resolveNextAutoFailoverModel,
   resolveStrongTierModel,
   resolveTierForModel,
+  resolveVisionCapableModel,
 } from './coworkAutoFailover';
 
 /**
@@ -177,6 +178,56 @@ describe('resolveTierForModel 档位归属', () => {
   test('链首即当前强档，失败后被判 strong 而不是被降级进 fast 链', () => {
     const head = resolveStrongTierModel(null);
     expect(resolveTierForModel(head)).toBe('strong');
+  });
+});
+
+describe('resolveVisionCapableModel 带图轮的可读图模型', () => {
+  // 真实 catalog 里的可读图文本模型（2026-09-22 实测清单），故意打乱顺序传入，
+  // 断言「链序优先」而不是「传入顺序优先」。
+  const VISION_IDS = [
+    'qwen3.6-flash',
+    'doubao-seed-2-0-mini-260215',
+    'kimi-k2.5',
+    'MiniMax-M2.5',
+    'doubao-seed-2-0-pro-260215',
+    'qwen3.6-plus',
+    'qwen3.5-flash',
+  ];
+
+  test('多个可读图候选 → 取 strong 链里最靠前的（kimi-k2.5 65.2）', () => {
+    expect(resolveVisionCapableModel(VISION_IDS)).toBe('kimi-k2.5');
+  });
+
+  test('strong 链里的可读图模型被下架 → 顺延到 strong 链下一个可读图者（doubao-pro 63.5）', () => {
+    expect(resolveVisionCapableModel(VISION_IDS.filter(id => id !== 'kimi-k2.5'))).toBe('doubao-seed-2-0-pro-260215');
+  });
+
+  test('strong 链的可读图模型全没了 → 落到 default 链最靠前者（MiniMax-M2.5 54.9）', () => {
+    const defaultOnly = VISION_IDS.filter(id => id !== 'kimi-k2.5' && id !== 'doubao-seed-2-0-pro-260215'
+      && id !== 'qwen3.5-flash' && id !== 'qwen3.6-plus');
+    expect(resolveVisionCapableModel(defaultOnly)).toBe('MiniMax-M2.5');
+  });
+
+  test('链上一个都不命中 → 回落 catalog 首个（保序，不造假）', () => {
+    expect(resolveVisionCapableModel(['brand-new-vl-model', 'another-vision'])).toBe('brand-new-vl-model');
+  });
+
+  test('ref 前缀归一化：lobsterai-server/ 前缀同样命中链序', () => {
+    expect(resolveVisionCapableModel(['lobsterai-server/qwen3.6-flash', 'lobsterai-server/kimi-k2.5']))
+      .toBe('kimi-k2.5');
+  });
+
+  test('空目录 / null / 空串 → null（不回落到纯文本模型，避免必 400）', () => {
+    expect(resolveVisionCapableModel(null)).toBeNull();
+    expect(resolveVisionCapableModel(undefined)).toBeNull();
+    expect(resolveVisionCapableModel([])).toBeNull();
+    expect(resolveVisionCapableModel(['', '  '])).toBeNull();
+  });
+
+  test('纯文本模型混在目录里不会被选中（调用方已过滤，这里锁住「只按传入 id 排序」契约）', () => {
+    // 调用方的能力闸（supportsImage && modelType !== 2）负责剔除它们；
+    // 本函数只保证不会凭空返回目录外的模型。
+    expect(resolveVisionCapableModel(['kimi-k2.5'])).toBe('kimi-k2.5');
   });
 });
 

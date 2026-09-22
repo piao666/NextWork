@@ -77,6 +77,7 @@ import {
 } from '../../store/slices/asrQuotaSlice';
 import {
   addDraftAttachment,
+  addMessage,
   addPendingSteer,
   clearDraftAttachments,
   clearDraftBrowserAnnotationBatches,
@@ -1258,7 +1259,26 @@ const effectiveModelIsAvailable = useMemo(() => (
   const modelSelectionRefreshPending = isLoggedIn
     && availableModels.length === 0
     && effectiveSelectedModel?.isServerModel === true;
-  const modelSupportsImage = !!effectiveSelectedModel?.supportsImage;
+  // auto 模式可读图（2026-09-22 用户报障：auto 下贴图被降级成路径并弹「模型
+  // 未启用图片输入」）。auto 轮的图片由主进程路由切到清单里的可读图模型
+  // （openclawRuntimeAdapter 的 vision route），所以渲染端不能再按 agent 当前
+  // 默认模型的能力把图降级——图片 base64 压根发不出去时，主进程切了模型也读不
+  // 到图。判定口径与主进程 getVisionCapableModelIds 对齐：服务端模型 &&
+  // supportsImage && 非生图（modelType !== 2，生图模型不读图）&& 可访问。
+  const autoVisionModelAvailable = useMemo(
+    () => autoModeActive && availableModels.some(model => (
+      model.isServerModel
+      && model.supportsImage === true
+      && model.modelType !== 2
+      && model.accessible !== false
+    )),
+    [autoModeActive, availableModels],
+  );
+  // 语义 =「本轮图片能以视觉内容发出去」：当前模型自己能读图，或 auto 态下清单
+  // 里有可读图模型（发送时会被路由过去）。手选态（manualModelMode）不参与，
+  // 手选是用户决策，降级与提示照旧。
+  const modelSupportsImage = !!effectiveSelectedModel?.supportsImage
+    || autoVisionModelAvailable;
   const hasAccessibleUserModel = useMemo(
     () => availableModels.some(model => !model.isServerModel && model.accessible !== false),
     [availableModels],
@@ -3757,6 +3777,41 @@ const effectiveModelIsAvailable = useMemo(() => (
     && !agentModelIsInvalid
     && (effectiveModelIsAvailable || resolveSubmitModelAccessPrompt() === ModelAccessPromptKind.Login)
     && (!!activeTextareaValue.trim() || (!steerInputActive && (hasAttachments || browserAnnotationBatches.length > 0)));
+
+  // 手选模式下模型不可用（这个 ref 不在服务端模型列表里解析不出来）→ 正在跑
+  // 的任务立刻停。提交时的拦截由上面的 canSubmit 管；这里补的是「任务已经跑起来
+  // 之后，模型才被判成不可用」那条路 —— 不能让它带着一个失效模型继续往下跑完。
+  // 只管手选（非 auto）：auto 态模型不可用是换下一个模型，不是停。
+  // 2026-09-22 用户反复要求：非 auto 下模型报错/不可用，任务当场停止。
+  const stopForInvalidModelRef = useRef(onStop);
+  stopForInvalidModelRef.current = onStop;
+  const invalidModelRef = sessionModelOverride || agentDefaultModelRef;
+  useEffect(() => {
+    if (!manualModelMode || !agentModelIsInvalid || !isStreaming || !sessionId) return;
+    logPromptModelSelection(
+      'warn',
+      `manual model ref for session ${sessionId} became unavailable while the task was running; stopping the turn.`,
+    );
+    // 停之前先落一条可见的模型错误：被停掉的任务必须留下原因 —— 输入框上方的
+    // warning 条（resolveActiveCoworkError 从会话尾部倒扫 isError 消息）和对话流
+    // 都靠这条消息呈现（2026-09-22 用户要求：停止时上面要出 warning 组件、结果
+    // 下面要展示模型报错）。
+    dispatch(addMessage({
+      sessionId,
+      message: {
+        id: `model-unavailable-${Date.now()}`,
+        type: 'system',
+        content: i18nService.t('agentModelInvalidHint'),
+        timestamp: Date.now(),
+        metadata: {
+          // 走的还是 model not allowed 那条分类，文案与模型选择器的提示一致。
+          error: `model not allowed: ${invalidModelRef}`,
+          isError: true,
+        },
+      },
+    }));
+    stopForInvalidModelRef.current?.();
+  }, [agentDefaultModelRef, agentModelIsInvalid, dispatch, invalidModelRef, isStreaming, manualModelMode, sessionId]);
   const showNewUserWelcomeLockOverlay = showNewUserWelcomeLoginOverlay && !isLoggedIn;
   const enhancedContainerClass = isDraggingFiles
     ? `${containerClass} ring-2 ring-primary/50 border-primary/60`
@@ -4017,6 +4072,13 @@ const effectiveModelIsAvailable = useMemo(() => (
             )) ?? nextModel
             : nextModel;
           const modelRef = toOpenClawModelRef(selectedModel);
+          // 用户在下拉里点了模型 = 手选，**当场**记下这个意图，不等落库结果。
+          // 落库会撞上引擎配置窗口而失败（2026-09-22 实测："OpenClaw is applying
+          // MCP configuration"，同一会话 11:46:11 点选、11:46:25 失败），失败就不
+          // 设标志的话系统仍按 auto 处理 —— 下一次自愈就把用户刚选的模型换掉，
+          // 表现就是"我没选 auto，为什么给我切模型"。手选是用户意图，不由落库成败
+          // 决定（跟开关显示态同一条原则）。
+          setManualModelMode(true);
           if (sessionId) {
             const requestId = modelPatchRequestIdRef.current + 1;
             modelPatchRequestIdRef.current = requestId;

@@ -31,8 +31,12 @@ export type RoutingLedgerUpgrade = {
   to: string;
   /** 'engine-route'/'direct-route' = judged upgrade (complex/reasoning);
    * 'null-fallback' = conservative upgrade on a null (timeout) verdict over
-   * a long-task-shaped prompt (0913 §九) — stats must keep these separate. */
-  via: 'engine-route' | 'direct-route' | 'null-fallback';
+   * a long-task-shaped prompt (0913 §九) — stats must keep these separate.
+   * 'vision' = the turn carried image attachments and was moved onto an
+   * image-capable model regardless of the text verdict (2026-09-22); the
+   * tier field still records the judged tier, so stats reading `via` alone
+   * must not fold these into the judged-upgrade bucket. */
+  via: 'engine-route' | 'direct-route' | 'null-fallback' | 'vision';
 };
 
 export type RoutingLedgerEntry = {

@@ -4201,6 +4201,32 @@ const getAutoFailoverAvailableModelIds = (): ReadonlySet<string> | null => {
   return models.length ? new Set(models.map(model => model.modelId)) : null;
 };
 
+// Live image-capable catalog for the auto vision route (2026-09-22: an auto
+// turn carrying images must run on a model that can actually see them, see
+// resolveVisionCapableModel). Derived from the SAME metadata call as the
+// snapshot above so the two views never disagree. Two filters, both reusing
+// existing capability code:
+// - resolveServerModelSupportsImage re-applies the text-only reverse
+//   whitelist (qwen3.7-max is tagged 可读图 server-side yet 400s on any image
+//   — the 2026-09-20 incident) plus the known-vision fallback. The cache
+//   written by the renderer getModels path does not apply either, so this is
+//   not redundant with the cached flag.
+// - modelType !== 2 (plus the isDefaultImage flag, the same pair both catalog
+//   mappers use) drops image GENERATION models, which they mark supportsImage
+//   for. Drawing an image and reading one are different abilities — the live
+//   catalog confirms it: seedream / g-image / qwen-image / wan all carry an
+//   engine-side image input.
+// Catalog order is preserved here; the resolver re-orders by candidate chain.
+const getVisionCapableModelIds = (): string[] | null => {
+  const ids = getAllServerModelMetadata()
+    .filter(model => model.modelType !== 2
+      && model.isDefaultImage !== 1
+      && resolveServerModelSupportsImage(model.modelId, model.supportsImage === true))
+    .map(model => model.modelId)
+    .filter(Boolean);
+  return ids.length ? ids : null;
+};
+
 const getCoworkEngineRouter = () => {
   if (!coworkEngineRouter) {
     if (!openClawRuntimeAdapter) {
@@ -4210,6 +4236,7 @@ const getCoworkEngineRouter = () => {
         {
           normalizeModelRef: normalizeOpenClawModelRef,
           getAutoFailoverAvailableModelIds: () => getAutoFailoverAvailableModelIds(),
+          getVisionCapableModelIds: () => getVisionCapableModelIds(),
           onGatewayClientReady: () => {
             getCronJobService().notifyGatewayReady();
             handleGatewaySelfRestartSettled();

@@ -163,6 +163,7 @@ import {
   resolveNextAutoFailoverModel,
   resolveStrongTierModel,
   resolveTierForModel,
+  resolveVisionCapableModel,
 } from './coworkAutoFailover';
 import {
   buildCoworkContinuityCapsule,
@@ -610,6 +611,13 @@ type OpenClawRuntimeAdapterOptions = {
    * candidate filtering; null when no snapshot is loaded (chain runs
    * as-is). Injected from main.ts (2026-09-17 leader decision ①). */
   getAutoFailoverAvailableModelIds?: () => ReadonlySet<string> | null;
+  /** Live catalog of server models that can READ images (short ids, generation
+   * models and the text-only reverse whitelist already excluded); null when no
+   * snapshot is loaded. An auto turn carrying images is routed onto one of
+   * these instead of a chain baseline that would render nothing or 400
+   * (2026-09-22 user request). Injected from main.ts, same source as the
+   * failover snapshot above. */
+  getVisionCapableModelIds?: () => ReadonlyArray<string> | null;
 };
 
 const SessionModelPatchSource = {
@@ -6133,6 +6141,43 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // flip tiers per message). classifyDirectComplexity never rejects, so
     // this await cannot throw.
     let effectiveModel = currentModel;
+
+    // Vision route (2026-09-22 user request: "auto 模式贴图要自动切到能读图
+    // 的模型，不该提示模型看不懂图"). The tier chains are ranked on TEXT
+    // capability: both tier baselines and the strong chain head are text-only,
+    // so an image turn left on them either renders nothing (the renderer
+    // degrades the attachment to a file path once it believes the model is
+    // blind) or dies upstream with `400 ... [Unexpected item type in
+    // content.]` (the 2026-09-20 qwen3.7-max shape). An image IS the task, so
+    // the turn aims at a vision-capable catalog model instead.
+    // Same gate as tier routing above — a user-picked model is a user
+    // decision and keeps today's behaviour (including the renderer hint).
+    const visionRoutingApplies = isEngineRouteTierEnabled()
+      && !this.isSessionModelUserPicked(session)
+      && !options.manualModelSelection;
+    const turnImageCount = options.imageAttachments?.length ?? 0;
+    // Pure vision-filtered snapshot (generation models and the text-only
+    // reverse whitelist are already excluded at the injection site); null
+    // when the turn is not an auto image turn or no snapshot is loaded.
+    const visionCapableIds = visionRoutingApplies && turnImageCount > 0
+      ? this.options.getVisionCapableModelIds?.() ?? null
+      : null;
+    // null when that catalog holds no vision model — the turn then keeps its
+    // own model rather than being handed an invented one (the honest-error
+    // contract the rest of routing follows).
+    const visionRouteModel = visionCapableIds?.length
+      ? resolveVisionCapableModel(visionCapableIds)
+      : null;
+    // Whether the model this turn would otherwise run on can read the images.
+    // A model absent from the catalog counts as unable (it may be retired).
+    const currentModelCanSeeImages = !!visionCapableIds && visionCapableIds.some(
+      id => normalizeModelIdForFailover(id) === normalizeModelIdForFailover(currentModel),
+    );
+    // Tier verdict, carried out of the classify block for the turn-register
+    // model-label trace (the tier consts are block-scoped and the log fires
+    // further down). Diagnostics only — nothing routes off this string.
+    let turnRouteSummary = 'tier=unclassified';
+
     if (tierClassifyPromise) {
       const race = await tierClassifyPromise;
       const classification = race.classification;
@@ -6154,12 +6199,19 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       const strongTierModel = resolveStrongTierModel(
         this.options.getAutoFailoverAvailableModelIds?.() ?? null,
       );
+      // An image turn must not upgrade onto a text-only strong head: the aim
+      // becomes the vision model instead (resolved off the same chain order,
+      // so it stays domestic-only and quality-ordered).
+      const upgradeTarget = visionRouteModel ?? strongTierModel;
       const upgradedToStrongTier = (wantsStrongTier || nullLongTaskFallback)
-        && !!strongTierModel
-        && currentModel !== strongTierModel;
+        && !!upgradeTarget
+        && currentModel !== upgradeTarget;
       if (upgradedToStrongTier) {
-        effectiveModel = strongTierModel;
+        effectiveModel = upgradeTarget;
       }
+      turnRouteSummary =
+        `tier=${(wantsStrongTier || nullLongTaskFallback) ? 'strong' : 'default'} `
+        + `upgraded=${upgradedToStrongTier} visionTarget=${visionRouteModel ?? 'none'}`;
       // Routing ledger W2/W3 (engine channel, 0913 decision A): the classify
       // outcome (success and null both) plus the upgrade record when this
       // turn promotes to the strong tier. Per-turn routing (0914 评审#4)
@@ -6190,8 +6242,10 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
           ? [{
               ts: new Date().toISOString(),
               from: currentModel,
-              to: strongTierModel,
-              via: wantsStrongTier ? 'engine-route' : 'null-fallback',
+              to: upgradeTarget,
+              via: visionRouteModel && upgradeTarget === visionRouteModel
+                ? 'vision'
+                : (wantsStrongTier ? 'engine-route' : 'null-fallback'),
             }]
           : undefined,
       });
@@ -6202,6 +6256,38 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         (nullLongTaskFallback ? ' nullFallback→strong' : '') +
         (tierClassifyRuleHit ? ` rule=${tierClassifyRuleHit.ruleId}` : ''),
       );
+    }
+
+    // Vision route, remaining cases. The tier verdict above is about the TEXT
+    // complexity, so a default-tier image turn is just as blind as a strong
+    // one — and the tier block only ran when a classification promise existed.
+    // 2026-09-22 user decision: an auto image turn runs on the TOP
+    // image-capable model, not merely on "whatever happens to see images".
+    // Reading an image IS the task, so a text-simple verdict ("what's in this
+    // picture?" classifies as qa:knowledge/simple) must not keep the turn on
+    // the fast baseline just because that baseline happens to read images.
+    if (visionRoutingApplies && turnImageCount > 0) {
+      if (!visionRouteModel) {
+        console.warn(
+          `[CoworkVisionRoute] session=${sessionId} turn carries ${turnImageCount} image(s) ` +
+          'but the catalog resolved no image-capable model; keeping the turn model unchanged.',
+        );
+      } else if (normalizeModelIdForFailover(effectiveModel) !== normalizeModelIdForFailover(visionRouteModel)) {
+        console.log(
+          `[CoworkVisionRoute] session=${sessionId} turn carries ${turnImageCount} image(s); ` +
+          `model "${effectiveModel || 'none'}"` +
+          `${currentModelCanSeeImages ? ' (image-capable but not the top vision model)' : ' cannot read them'}` +
+          ` → "${visionRouteModel}".`,
+        );
+        effectiveModel = visionRouteModel;
+      } else {
+        // Already on the vision target via the tier upgrade above — log it so
+        // the turn is traceable without depending on the ledger.
+        console.log(
+          `[CoworkVisionRoute] session=${sessionId} turn carries ${turnImageCount} image(s); ` +
+          `ran on vision model "${effectiveModel}".`,
+        );
+      }
     }
 
     // Auto failover re-send (2026-09-17 leader decision ①): the resolved
@@ -6219,7 +6305,13 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         const nextModel = resolveNextAutoFailoverModel({
           tier: resolveTierForModel(normalizedEffective),
           triedModels: options.autoFailoverTriedModels,
-          availableModelIds: this.options.getAutoFailoverAvailableModelIds?.() ?? null,
+          // Image turns fail over WITHIN the vision catalog: falling back to
+          // a text-only chain candidate would just re-break the same turn
+          // (the failing vision model is skipped by the tried-list, so the
+          // next vision candidate of the same tier still wins when it exists).
+          availableModelIds: visionCapableIds
+            ? new Set(visionCapableIds.map(id => normalizeModelIdForFailover(id)).filter(Boolean))
+            : this.options.getAutoFailoverAvailableModelIds?.() ?? null,
         });
         if (nextModel) {
           console.warn(
@@ -6466,7 +6558,15 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       sessionId,
       sessionKey,
       runId,
-      model: currentModel,
+      // effectiveModel, NOT currentModel: routing (tier upgrade, vision route,
+      // failover) resolves the model THIS turn runs on a few lines above, and
+      // this field is what the assistant message metadata label is seeded from
+      // (11098/11136) plus what a failed turn records as its failing model
+      // (11299). Recording the composer selection here made the label start as
+      // the session default and flip to the real model only once a usage event
+      // or the history reconcile arrived — user-visible flicker, reported
+      // 2026-09-22 as "先显示 deepseek，后来变成 kimi".
+      model: effectiveModel,
       turnToken,
       planMode,
       isPrewarmTurn: options.isPrewarmTurn === true,
@@ -6516,6 +6616,20 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       bufferedAgentPayloads: [],
     });
     this.sessionIdByRunId.set(runId, sessionId);
+
+    // The label the assistant message will START with. Whatever is logged
+    // here is what the renderer shows until chat.final / the usage event
+    // writes over it — the two values in this line are the whole "先 deepseek
+    // 后 kimi" question.
+this.logAssistantModelLabel(
+      'turn-register',
+      sessionId,
+      null,
+      null,
+      effectiveModel,
+      `currentModel=${currentModel || 'none'} ${turnRouteSummary} `
+      + `turnImages=${turnImageCount}`,
+    );
 
     // Start client-side timeout watchdog.
     // OpenClaw gateway has a known issue where embedded run timeouts may not
@@ -7619,6 +7733,31 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     };
   }
 
+  /**
+   * Assistant-message model-label trace (2026-09-22, user report "一开始是
+   * deepseek，后来又变成了 kimi" — log it instead of theorising).
+   *
+   * Every writer of `metadata.model` reports here with the value the message
+   * carried just BEFORE its write, so the log alone yields an ordered timeline
+   * of who wrote which label. All label writers in this adapter call it:
+   * turn registration, chat.final (update / new message), usage events,
+   * history reconcile, stopped-stream finalize and the segment-creation path.
+   * Launch the app, reproduce once, grep `[CoworkModelLabel]` in main-*.log.
+   */
+  private logAssistantModelLabel(
+    source: string,
+    sessionId: string,
+    messageId: string | null | undefined,
+    before: string | null | undefined,
+    after: string | null | undefined,
+    extra?: string,
+  ): void {
+    console.log(
+      `[CoworkModelLabel] ${source} session=${sessionId} message=${messageId ?? 'pending'} `
+      + `before=${before || 'none'} after=${after || 'none'}${extra ? ` ${extra}` : ''}`,
+    );
+  }
+
   private finalizeStoppedStreamingMessage(
     sessionId: string,
     messageId: string | null,
@@ -7647,6 +7786,14 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       ...(existingModel ? { model: existingModel } : model ? { model } : {}),
     };
 
+    this.logAssistantModelLabel(
+      'stopped-stream-finalize',
+      sessionId,
+      messageId,
+      existingModel,
+      typeof metadata.model === 'string' ? metadata.model : undefined,
+      `fallbackModel=${model || 'none'}`,
+    );
     this.store.updateMessage(sessionId, messageId, {
       content: finalContent,
       metadata,
@@ -10727,6 +10874,17 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         metadata: { isStreaming: true, isFinal: false },
       }, msgTimestamp);
       turn.assistantMessageId = assistantMessage.id;
+      // No model is written on segment creation (deliberate: the label comes
+      // from chat.final / the usage event). Logged so a label that is briefly
+      // ABSENT is never mistaken for a wrong value.
+      this.logAssistantModelLabel(
+        'segment-create',
+        sessionId,
+        assistantMessage.id,
+        undefined,
+        undefined,
+        `path=agent-stream noModelWritten=true turnModel=${turn.model || 'none'}`,
+      );
       this.emit('message', sessionId, assistantMessage);
     } else if (turn.assistantMessageId && turn.currentAssistantSegmentText) {
       this.throttledStoreUpdateMessage(sessionId, turn.assistantMessageId,
@@ -10838,6 +10996,14 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       }, msgTimestamp);
       turn.assistantMessageId = assistantMessage.id;
       turn.currentAssistantSegmentText = segmentText;
+      this.logAssistantModelLabel(
+        'segment-create',
+        sessionId,
+        assistantMessage.id,
+        undefined,
+        undefined,
+        `path=chat-delta noModelWritten=true turnModel=${turn.model || 'none'}`,
+      );
       this.emit('message', sessionId, assistantMessage);
       return;
     }
@@ -11007,11 +11173,12 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         // message meta row displays (2026-09-15: auto-mode messages showed
         // no model under the bubble).
         //
-        // Label rule (2026-09-20): a model already on the message wins over
-        // turn.model (the composer selection), because a usage event may have
-        // reported the model that actually ran the turn after complexity
-        // routing swapped it. turn.model is only the fallback for when the
-        // engine never reports one.
+        // Label rule (2026-09-20, tightened 2026-09-22): a model already on the
+        // message wins over turn.model, because a usage event may have reported
+        // the model that actually ran the turn. Since turn.model now carries the
+        // ROUTED model for this turn (see the activeTurns.set call: routing has
+        // already resolved tier / vision / failover by then), the two agree and
+        // the label no longer flips on the usage-event write.
         const existingFinalMetadata = this.store.getMessageMetadata?.(sessionId, turn.assistantMessageId) ?? {};
         const finalMetadata: CoworkMessageMetadata = {
           ...existingFinalMetadata,
@@ -11028,6 +11195,14 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
           `finalLen=${finalSegmentText.length}`,
           `persistedLen=${persistedSegmentText.length}`,
           `hadAgentStreamAuthority=${turn.hasSeenAgentAssistantStream}`,
+        );
+        this.logAssistantModelLabel(
+          'chat.final-persist',
+          sessionId,
+          turn.assistantMessageId,
+          typeof existingFinalMetadata.model === 'string' ? existingFinalMetadata.model : undefined,
+          finalMetadata.model,
+          `turnModel=${turn.model || 'none'} reason=${persistPickReason}`,
         );
         this.store.updateMessage(sessionId, turn.assistantMessageId, {
           content: persistedSegmentText,
@@ -11051,6 +11226,13 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
             model: turn.model,
           },
         }, msgTimestamp);
+        this.logAssistantModelLabel(
+          'chat.final-new-message',
+          sessionId,
+          assistantMessage.id,
+          null,
+          turn.model,
+        );
         turn.assistantMessageId = assistantMessage.id;
         this.emit('message', sessionId, assistantMessage);
       }
@@ -11864,6 +12046,14 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         ...(agentName && { agentName }),
       };
 
+      this.logAssistantModelLabel(
+        'usage-event',
+        sessionId,
+        targetMessageId,
+        typeof existingModel === 'string' ? existingModel : undefined,
+        resolvedModel,
+        `engineReported=${model ?? 'none'}`,
+      );
       this.store.updateMessage(sessionId, targetMessageId, {
         metadata: usageMetadata as CoworkMessageMetadata,
       });
@@ -11927,6 +12117,14 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     const targetMessageId = this.resolveAssistantMessageIdForUsage(sessionId, assistantMessageId);
     if (!targetMessageId) return;
 
+    this.logAssistantModelLabel(
+      'usage-from-final',
+      sessionId,
+      targetMessageId,
+      this.store.getMessageMetadata?.(sessionId, targetMessageId)?.model as string | undefined,
+      model,
+      `payloadModel=${model ?? 'none'}`,
+    );
     this.store.updateMessage(sessionId, targetMessageId, {
       metadata: usageMetadata as CoworkMessageMetadata,
     });
@@ -12408,6 +12606,15 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
             indexedLocal.text !== authoritative.text
             || JSON.stringify(indexedLocal.metadata ?? {}) !== JSON.stringify(nextMetadata)
           ) {
+            this.logAssistantModelLabel(
+              'cron-history-reconcile',
+              sessionId,
+              indexedLocal.id,
+              indexedLocal.metadata?.model as string | undefined,
+              (authoritative.metadata as Record<string, unknown> | undefined)?.model as string | undefined
+                ?? indexedLocal.metadata?.model as string | undefined,
+              'match=indexed',
+            );
             this.store.updateMessage(sessionId, indexedLocal.id, {
               content: authoritative.text,
               metadata: nextMetadata,
@@ -12431,6 +12638,15 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
             ...(authoritative.metadata ?? {}),
           };
           if (JSON.stringify(matchingLocal.metadata ?? {}) !== JSON.stringify(nextMetadata)) {
+            this.logAssistantModelLabel(
+              'cron-history-reconcile',
+              sessionId,
+              matchingLocal.id,
+              matchingLocal.metadata?.model as string | undefined,
+              (authoritative.metadata as Record<string, unknown> | undefined)?.model as string | undefined
+                ?? matchingLocal.metadata?.model as string | undefined,
+              'match=local',
+            );
             this.store.updateMessage(sessionId, matchingLocal.id, {
               metadata: nextMetadata,
             });
@@ -12557,6 +12773,14 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
           }
           if (entry.model) {
             metadata.model = entry.model;
+            this.logAssistantModelLabel(
+              'history-reconcile',
+              sessionId,
+              null,
+              undefined,
+              entry.model,
+              `entry=${authoritativeEntries.length + 1} gatewayHistory=${history.messages.length}`,
+            );
           }
         }
         authoritativeEntries.push({

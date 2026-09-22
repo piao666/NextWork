@@ -209,3 +209,56 @@ export function resolveTierForModel(model: string): AutoFailoverTier {
 export function isAutoFailoverEnabled(): boolean {
   return process.env.COWORK_AUTO_FAILOVER !== '0';
 }
+
+/**
+ * Model an auto turn carrying image attachments runs on (2026-09-22 user
+ * request: "auto 模式贴图要自动切到能读图的模型，不该提示模型看不懂图").
+ *
+ * Why this exists: the tier chains above are ranked on TEXT capability only —
+ * both the fast baselines (deepseek-v4-flash-0731, glm-5.1) and the strong
+ * heads (glm-5.3, deepseek-v4-pro-0813) are text-only. An image turn left on
+ * them either renders nothing (the renderer degrades the attachment to a file
+ * path when it believes the model is blind) or dies upstream with
+ * `400 ... [Unexpected item type in content.]` (the 2026-09-20 qwen3.7-max
+ * shape). Neither is acceptable: an image IS the task, so the turn must move
+ * to a model that can see it.
+ *
+ * Resolution order mirrors `resolveStrongTierModel`: walk the SAME strong then
+ * default chain and take the first candidate present in the live
+ * image-capable catalog, which inherits the 0914 red line (auto never routes
+ * overseas — the chains are domestic-only) and the handbook's quality order
+ * for free. A catalog whose image-capable members are all off-chain falls back
+ * to its own first entry, so a re-ranked or newly-added vision model still
+ * works without touching this file. Null means "no vision-capable model
+ * resolvable" — the caller then leaves the turn's model alone rather than
+ * inventing one.
+ *
+ * The caller owns capability detection (supportsImage + modelType !== 2, see
+ * resolveServerModelSupportsImage in shared/providers/constants.ts); this
+ * function only orders ids it is given, keeping it a pure chain resolver.
+ *
+ * 2026-09-22 user decision on the two directions (do not conflate them):
+ * - READING an image/video goes to the TOP model that can read it — this
+ *   resolver. The turn switches even when its current model happens to read
+ *   images (the measured case: qwen3.6-flash on a qwen3.6-flash baseline
+ *   classified the turn `qa:knowledge/simple` and never upgraded).
+ * - GENERATING an image/video keeps its own setting (the catalog's default
+ *   image model, `isDefaultImage`), untouched by this route.
+ */
+export function resolveVisionCapableModel(
+  visionCapableModelIds?: ReadonlyArray<string> | null,
+): string | null {
+  const ids = (visionCapableModelIds ?? [])
+    .map(model => normalizeModelIdForFailover(model))
+    .filter(Boolean);
+  if (ids.length === 0) {
+    return null;
+  }
+
+  const available = new Set(ids);
+  const chain = [
+    ...AUTO_FAILOVER_CANDIDATE_CHAINS.strong,
+    ...AUTO_FAILOVER_CANDIDATE_CHAINS.default,
+  ];
+  return chain.find(candidate => available.has(candidate)) ?? ids[0] ?? null;
+}
