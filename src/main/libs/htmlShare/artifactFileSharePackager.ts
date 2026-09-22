@@ -19,8 +19,12 @@ const MAX_CLIENT_ARCHIVE_BYTES = 22 * 1024 * 1024;
 const MAX_CLIENT_SINGLE_FILE_BYTES = 20 * 1024 * 1024;
 const MAX_CLIENT_DOCUMENT_ARCHIVE_BYTES = 105 * 1024 * 1024;
 const MAX_CLIENT_DOCUMENT_FILE_BYTES = 100 * 1024 * 1024;
-const MAX_CLIENT_TEXT_ARCHIVE_BYTES = 22 * 1024 * 1024;
-const MAX_CLIENT_TEXT_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_CLIENT_TEXT_ARCHIVE_BYTES = 105 * 1024 * 1024;
+// Markdown/txt used to cap at 2 MiB, which bites long before a document is
+// actually unreasonable: a markdown file whose pictures are inlined as data
+// URLs is legitimately larger than its source text, and real-world documents
+// exceed 2 MiB on their own. 10 MiB is the working ceiling.
+const MAX_CLIENT_TEXT_FILE_BYTES = 10 * 1024 * 1024;
 const MAX_CLIENT_TEXT_ASSET_FILE_BYTES = 10 * 1024 * 1024;
 const MAX_CLIENT_TEXT_TOTAL_ASSET_BYTES = 50 * 1024 * 1024;
 const MAX_CLIENT_TEXT_ASSET_COUNT = 100;
@@ -843,7 +847,10 @@ function matchesDocumentMagic(extension: string, bytes: Buffer): boolean {
   return false;
 }
 
-async function writeSingleFileZip(file: LoadedArtifactFile): Promise<{ archivePath: string; sourceSha256: string }> {
+async function writeSingleFileZip(
+  file: LoadedArtifactFile,
+  maxBytesOverride?: number,
+): Promise<{ archivePath: string; sourceSha256: string }> {
   const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'lobster-artifact-share-'));
   try {
     const archivePath = path.join(tempDir, 'share.zip');
@@ -862,9 +869,10 @@ async function writeSingleFileZip(file: LoadedArtifactFile): Promise<{ archivePa
 
     const stat = await fs.promises.stat(archivePath);
     const maxArchiveBytes =
-      DOCUMENT_CONTENT_TYPES[extensionFromName(file.fileName)]
+      maxBytesOverride ??
+      (DOCUMENT_CONTENT_TYPES[extensionFromName(file.fileName)]
         ? MAX_CLIENT_DOCUMENT_ARCHIVE_BYTES
-        : MAX_CLIENT_ARCHIVE_BYTES;
+        : MAX_CLIENT_ARCHIVE_BYTES);
     if (stat.size > maxArchiveBytes) {
       throw createHtmlShareSizeError(
         HtmlShareFailureKind.ArchiveSizeExceeded,
@@ -989,7 +997,7 @@ export async function packageArtifactFile(
         fileName: 'index.html',
         contentType: 'text/html;charset=UTF-8',
       };
-      const { archivePath } = await writeSingleFileZip(normalized);
+      const { archivePath } = await writeSingleFileZip(normalized, MAX_CLIENT_TEXT_ARCHIVE_BYTES);
       return {
         archivePath,
         sourceSha256: crypto.createHash('sha256').update(loaded.bytes).digest('hex'),

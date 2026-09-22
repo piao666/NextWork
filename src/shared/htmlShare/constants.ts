@@ -123,6 +123,12 @@ export const HtmlShareErrorCode = {
   AccessExpired: 41313,
   QuotaConfigInvalid: 41314,
   DeleteRequiresDisabled: 41315,
+  /**
+   * 永久删除专用：目标不存在 / 非本人 / 已删过。
+   * 与 EntryNotFound 数值复用（41302），但属不同接口语义域：删除接口不会返回入口文件语义，
+   * 重删幂等时按"已删除"处理，不得当作失败。
+   */
+  PermanentDeleteMissing: 41302,
   ActionConflict: 41316,
   VideoTaskNotFound: 41317,
   VideoSourceUnavailable: 41318,

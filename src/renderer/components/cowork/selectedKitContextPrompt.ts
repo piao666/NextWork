@@ -157,6 +157,7 @@ export const buildSelectedKitContextPrompt = (
     'The user selected these kits as high-level capability bundles.',
     'Use this metadata to answer questions about what the selected kit can do or what "this kit" refers to.',
     'Treat listed skills, MCP servers, and connectors as internal evidence. Do not enumerate internal capabilities unless the user explicitly asks which skills, MCP servers, or connectors are included.',
+    'When the user asks what a kit is called, quote the <name> value verbatim — never rewrite, translate, or rebrand a kit name into another product name.',
     '<selected_kits>',
     ...kitEntries,
     '</selected_kits>',

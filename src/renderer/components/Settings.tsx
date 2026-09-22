@@ -1147,8 +1147,8 @@ const ShortcutRecorder: React.FC<{
     const handleClickOutside = (e: MouseEvent) => {
       if (containerRef.current && !containerRef.current.contains(e.target as Node)) setRecording(false);
     };
-    document.addEventListener('mousedown', handleClickOutside);
-    return () => document.removeEventListener('mousedown', handleClickOutside);
+    document.addEventListener('mousedown', handleClickOutside, true);
+    return () => document.removeEventListener('mousedown', handleClickOutside, true);
   }, [recording]);
 
   useEffect(() => {
@@ -1210,8 +1210,8 @@ const SendShortcutSelect: React.FC<{ value: string; onChange: (v: string) => voi
     const handleClickOutside = (e: MouseEvent) => {
       if (containerRef.current && !containerRef.current.contains(e.target as Node)) setOpen(false);
     };
-    document.addEventListener('mousedown', handleClickOutside);
-    return () => document.removeEventListener('mousedown', handleClickOutside);
+    document.addEventListener('mousedown', handleClickOutside, true);
+    return () => document.removeEventListener('mousedown', handleClickOutside, true);
   }, [open]);
 
   const currentLabel = (() => {
@@ -5220,7 +5220,7 @@ const Settings: React.FC<SettingsProps> = ({
                     <Modal
                       isOpen
                       onClose={() => setCoworkMemoryRawMode(false)}
-                      overlayClassName="fixed inset-0 z-[60] flex items-center justify-center bg-black/10 dark:bg-black/50 p-6"
+                      overlayClassName="fixed inset-0 z-[3100] flex items-center justify-center bg-black/10 dark:bg-black/50 p-6"
                       className="flex h-[min(720px,calc(100vh-48px))] w-[min(960px,calc(100vw-48px))] flex-col overflow-hidden rounded-xl border border-surface bg-surface shadow-[0_12px_40px_rgba(0,0,0,0.16)]"
                     >
                       <div className="flex shrink-0 items-start justify-between gap-3 px-5 py-4">
@@ -5907,7 +5907,7 @@ const Settings: React.FC<SettingsProps> = ({
           )}
 
           {(isBackingUpOpenClawData || isRestoringOpenClawData) && (
-            <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/45 px-4">
+            <div className="fixed inset-0 z-[3100] flex items-center justify-center bg-black/45 px-4">
               <div className="w-full max-w-md rounded-2xl border border-border bg-surface px-5 py-5 text-center shadow-xl">
                 <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-full bg-primary-muted text-primary">
                   <ArrowPathIcon className="h-5 w-5 animate-spin" />

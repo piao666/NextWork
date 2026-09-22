@@ -172,10 +172,12 @@ const INLINE_IMAGE_MIME_BY_EXT: Record<string, string> = {
   '.ico': 'image/x-icon',
 };
 
-// Mirrors the server-side promise for a shared single asset; the total is kept
-// well under the archive limit so the snapshot itself still fits.
+// The inlined total is budgeted against the packager's 10 MiB markdown ceiling
+// (MAX_CLIENT_TEXT_FILE_BYTES) with room left for the rendered HTML itself, so
+// a document that inlines successfully still fits the archive that carries it.
+// Pictures are re-encoded as WebP first, so these are ceilings, not expect sizes.
 const MAX_INLINE_IMAGE_BYTES = 10 * 1024 * 1024;
-const MAX_INLINE_IMAGE_TOTAL_BYTES = 15 * 1024 * 1024;
+const MAX_INLINE_IMAGE_TOTAL_BYTES = 8 * 1024 * 1024;
 const MAX_INLINE_IMAGE_COUNT = 100;
 
 // `![alt](dest)`, `![alt](<dest>)` and `![alt](dest "title")` — the same shapes
@@ -267,6 +269,42 @@ async function readShareImageAsDataUrl(absolutePath: string): Promise<string | n
   }
 }
 
+const WEBP_QUALITY = 0.85;
+
+/**
+ * Repack a document picture as WebP before inlining it. Generated artwork
+ * arrives as multi-megabyte PNGs, and base64 inflates bytes by another third —
+ * one 1024px picture is enough to blow past the share size limit. Re-encoding
+ * the same pixels as WebP typically lands around a tenth of the size. SVG is
+ * left alone (vector data would be rasterized) and so is GIF (animation would
+ * be flattened); an encode that comes back no smaller than the original is
+ * discarded in favor of the original payload.
+ */
+async function repackImageAsWebp(dataUrl: string, extension: string): Promise<string> {
+  if (extension === '.svg' || extension === '.gif') return dataUrl;
+  if (typeof document === 'undefined' || typeof Image === 'undefined') return dataUrl;
+  try {
+    const image = new Image();
+    image.src = dataUrl;
+    await image.decode();
+    if (!image.naturalWidth || !image.naturalHeight) return dataUrl;
+
+    const canvas = document.createElement('canvas');
+    canvas.width = image.naturalWidth;
+    canvas.height = image.naturalHeight;
+    const context = canvas.getContext('2d');
+    if (!context) return dataUrl;
+    context.drawImage(image, 0, 0);
+
+    const webp = canvas.toDataURL('image/webp', WEBP_QUALITY);
+    // toDataURL silently falls back to PNG when WebP encoding is unavailable.
+    if (!webp.startsWith('data:image/webp')) return dataUrl;
+    return webp.length < dataUrl.length ? webp : dataUrl;
+  } catch {
+    return dataUrl;
+  }
+}
+
 function collectLocalImageDestinations(markdown: string): string[] {
   const found = new Set<string>();
   for (const match of markdown.matchAll(MARKDOWN_IMAGE_DEST_RE)) {
@@ -327,11 +365,12 @@ async function inlineMarkdownLocalImages(
       continue;
     }
 
-    const dataUrl = await readShareImageAsDataUrl(absolutePath);
-    if (!dataUrl) {
+    const readDataUrl = await readShareImageAsDataUrl(absolutePath);
+    if (!readDataUrl) {
       unreadable += 1;
       continue;
     }
+    const dataUrl = await repackImageAsWebp(readDataUrl, extension);
 
     const base64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
     const bytes = Math.floor((base64.length * 3) / 4);

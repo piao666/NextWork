@@ -1,12 +1,14 @@
+import { ProtectedBrandPhrase } from './branding/protectedBrandPhrases';
+
 const EXACT_TOOL_NAME_MAP: Record<string, string> = {
   'lobsterai_image_generate': '图片生成',
   'lobsterai_video_generate': '视频生成',
-  'lobsterai_skin_manage': 'NextWork 外观定制',
+  'lobsterai_skin_manage': ProtectedBrandPhrase.SkinKitZh,
   'nextclaw_image_generate': '图片生成',
   'nextclaw_video_generate': '视频生成',
   'nextwork_image_generate': '图片生成',
   'nextwork_video_generate': '视频生成',
-  'nextwork_skin_manage': 'NextWork 外观定制',
+  'nextwork_skin_manage': ProtectedBrandPhrase.SkinKitZh,
   'mcp__nextclaw-media-tools__generate_image': '图片生成',
   'mcp__nextwork-media-tools__generate_image': '图片生成',
   'mcp_nextclaw_media_tools_generate_image': '图片生成',

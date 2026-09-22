@@ -173,10 +173,14 @@ const CommentaryBlock: React.FC<{
 };
 
 const getSystemMessageDisplayContent = (message: CoworkMessage, content: string): string => {
+  const errorText = typeof message.metadata?.error === 'string' ? message.metadata.error : undefined;
   return resolveFriendlyCoworkErrorText({
     content,
-    error: typeof message.metadata?.error === 'string' ? message.metadata.error : undefined,
+    error: errorText,
     errorDetail: message.metadata?.errorDetail,
+    // Only error-bearing messages get the localized fallback. Ordinary system
+    // messages (links, notices, English content) keep their text untouched.
+    localizeUnclassified: message.metadata?.isError === true || Boolean(errorText?.trim()),
   });
 };
 

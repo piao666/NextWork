@@ -1722,7 +1722,7 @@ describe("runCronIsolatedAgentTurn delivery instruction", () => {
     expect(runEmbeddedAgentMock).toHaveBeenCalledTimes(1);
     const prompt = expectEmbeddedRunPrompt();
     const unattendedPreamble =
-      "This is an unattended scheduled run. Nobody is present to clarify or approve, so complete the task with what you have. Your final reply is the deliverable — not a plan, an acknowledgement, or a request for input. If nothing needs doing, reply exactly NO_REPLY. If something failed, state plainly what failed and what you tried — the scheduler owns retries and failure alerts. Where the job's own instructions conflict with this preamble, the job's instructions win (a question or plan the job explicitly requests is a valid deliverable). If this job is no longer needed, remove it if your available tools allow.";
+      "这是一次无人值守的定时任务运行。没有人在场澄清或确认，请用现有信息把任务完成。你的最终回复就是交付物——不是计划、不是确认收到、也不是请求指示。如果没有需要做的事，就只回复 NO_REPLY。如果有环节失败，请如实说明失败的是什么、你尝试过什么——重试与失败告警由调度器负责。 当任务自身的指令与本说明冲突时，以任务自身的指令为准（任务明确要求的提问或计划本身就是有效的交付物）。如果这个任务已经不再需要，请在你的工具允许的情况下删除它。";
     expect(prompt).toContain(unattendedPreamble);
     expect(prompt).not.toContain("Use the message tool");
     expect(prompt).toContain("Your response will be delivered automatically");
@@ -1755,12 +1755,12 @@ describe("runCronIsolatedAgentTurn delivery instruction", () => {
 
     const prompt = expectEmbeddedRunPrompt();
     expect(prompt).toContain("<safe-external>wrapped hook</safe-external>");
-    expect(prompt).toContain("This is an unattended scheduled run.");
+    expect(prompt).toContain("这是一次无人值守的定时任务运行。");
     expect(prompt.indexOf("<safe-external>")).toBeLessThan(
-      prompt.indexOf("This is an unattended scheduled run"),
+      prompt.indexOf("这是一次无人值守的定时任务运行"),
     );
-    expect(prompt).not.toContain("If this job is no longer needed");
-    expect(prompt).not.toContain("the job's instructions win");
+    expect(prompt).not.toContain("如果这个任务已经不再需要");
+    expect(prompt).not.toContain("以任务自身的指令为准");
     expect(buildSafeExternalPromptMock).toHaveBeenCalledWith(
       expect.objectContaining({ content: "send a message", jobName: "Message Tool Policy" }),
     );
@@ -1899,7 +1899,7 @@ describe("runCronIsolatedAgentTurn delivery instruction", () => {
       }
       const prompt = expectEmbeddedRunPrompt(messageToolAvailable);
       expect(prompt).toContain(
-        "If this job is no longer needed, remove it if your available tools allow.",
+        "如果这个任务已经不再需要，请在你的工具允许的情况下删除它。",
       );
       expect(prompt).not.toContain("automations tool");
       expect(prompt).toMatch(/write only the exact user-facing message to send/i);
@@ -1928,8 +1928,8 @@ describe("runCronIsolatedAgentTurn delivery instruction", () => {
 
     expect(runEmbeddedAgentMock).toHaveBeenCalledTimes(1);
     const prompt = expectEmbeddedRunPrompt();
-    expect(prompt).toContain("This is an unattended scheduled run.");
-    expect(prompt).toContain("reply exactly NO_REPLY");
+    expect(prompt).toContain("这是一次无人值守的定时任务运行。");
+    expect(prompt).toContain("就只回复 NO_REPLY");
     expect(prompt).not.toContain("Return your response as plain text");
     expect(prompt).not.toContain("Your response will be delivered automatically");
     expect(prompt).not.toContain("it will be delivered automatically");

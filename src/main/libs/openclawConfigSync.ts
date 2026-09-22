@@ -5,6 +5,7 @@ import path from 'path';
 
 import { AgentId, DefaultAgentProfile } from '../../shared/agent';
 import { NEXTWORK_IDENTITY_POLICY_PROMPT } from '../../shared/branding/identityPrompt';
+import { ProtectedBrandPhrase } from '../../shared/branding/protectedBrandPhrases';
 import {
   BrowserCredentialLoginTool,
   BrowserCredentialMcpServer,
@@ -447,6 +448,24 @@ const MANAGED_MULTISTEP_PLAN_DISCIPLINE_PROMPT = [
   '- If a data source fails and you switch sources, record the switch in your response text in one line ("source A failed: <reason>; switching to B") and continue. Do not re-enumerate source options in thinking on every retry.',
 ].join('\n');
 
+// Windows shells write text back in ANSI(GBK) by default. 2026-09-21 live
+// incident: an agent fixing one bracket with
+// `(Get-Content -Raw) -replace ... | Set-Content build1.js` silently turned
+// the whole file's Chinese into irreversible mojibake, then had to rewrite the
+// file from scratch — a full turn burned on a self-inflicted encoding bug.
+// Same family as _MANAGED_PPTX_BUILD_PROMPT: a tool-layer trap inside long
+// build tasks, worth stating before the agent reaches for a shell.
+const MANAGED_TEXT_FILE_WRITE_PROMPT = [
+  '## 文本文件写入纪律（Windows）',
+  '',
+  'Windows 上 PowerShell 的 `Set-Content` / `Out-File` / `>` 重定向默认按 ANSI(GBK) 编码落盘，',
+  '拿它回写 UTF-8 文件会把中文整片变成乱码，且不可逆 —— 之后只能整份重写文件。',
+  '- 改已有文本文件优先用 edit / write 工具，不要用 shell 管道重定向回写。',
+  '- 必须走 shell 时显式指定编码：`Set-Content -Encoding utf8`，读用 `Get-Content -Encoding utf8`；',
+  '  或改用 Node / Python 做替换（`fs.readFileSync(p, "utf8")` 配 `fs.writeFileSync(p, s, "utf8")`）。',
+  '- 一旦发现文件已乱码，直接整份重写，不要在乱码内容上继续修补。',
+].join('\n');
+
 const _resolveSkillCreationPath = (): string => {
   const skillsDir = path.join(app.getPath('userData'), 'SKILLs');
   const home = app.getPath('home');
@@ -547,6 +566,20 @@ const MANAGED_LANGUAGE_POLICY_PROMPT = [
   '- 不得输出英文过程旁白（如 "Now I have enough data. Let me..." 这类句子）；代码、命令、文件路径、',
   '  引用的工具/命令返回原文保持原样不译。',
   '- 思考/执行中途的每一段过渡说明也遵守：用户用中文提问，全程就用中文讲。',
+].join('\n');
+
+const MANAGED_PRODUCT_FEATURE_NAME_PROMPT = [
+  '## 功能名称保真',
+  '',
+  '产品自身的功能名——专家套件名称、技能名称、工具名称、界面入口名——是产品对外展示的名字，',
+  '回答用户时**必须逐字原样引用**：不改写、不翻译、不意译，也不替换成产品品牌名。',
+  `- 典型场景：用户问"我刚才用的专家套件叫什么"，套件名 ${ProtectedBrandPhrase.SkinKitZh} 要照抄原样，`,
+  '  不得改写成「企业AI工作台 外观定制」或以其它名字代称。',
+  '  （来源：专家套件市场与工具显示名，见 selected kits 上下文里的 <name> 字段。）',
+  '- 产品身份策略只约束身份、开发方、底层模型、框架、网关等内部实现信息的表述，',
+  '  不适用于套件名、技能名这类产品功能名，不得以"内部标识不可披露"为由改写它们。',
+  '- 用户指名说出的套件名/技能名与你在上下文里看到的写法不一致时，以你看到的 `<name>` 原文为准，',
+  '  并向用户说明原名称是什么。',
 ].join('\n');
 
 const MANAGED_DINGTALK_RECEIPT_FIDELITY_PROMPT = [
@@ -4231,6 +4264,8 @@ export class OpenClawConfigSync {
 
       // Build the managed section
       const sections: string[] = [NEXTWORK_IDENTITY_POLICY_PROMPT];
+      // 紧接身份策略声明功能名例外，避免模型把套件名按品牌一起改写
+      sections.push(MANAGED_PRODUCT_FEATURE_NAME_PROMPT);
 
       // Add system prompt if configured — strip MARKER to prevent content corruption
       const systemPrompt = (coworkConfig.systemPrompt || '').trim().replaceAll(MARKER, '');
@@ -4242,6 +4277,7 @@ export class OpenClawConfigSync {
       // Skills are now loaded by OpenClaw natively via skills.load.extraDirs
       // in openclaw.json, so we no longer embed the skills routing prompt here.
       sections.push(MANAGED_MULTISTEP_PLAN_DISCIPLINE_PROMPT);
+      sections.push(MANAGED_TEXT_FILE_WRITE_PROMPT);
       sections.push(MANAGED_ASK_BEFORE_ASSUME_PROMPT);
       sections.push(MANAGED_DINGTALK_RECEIPT_FIDELITY_PROMPT);
       sections.push(MANAGED_DINGTALK_MESSAGING_PROMPT);

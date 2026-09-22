@@ -138,7 +138,9 @@ import { SkillsPopover } from '../skills';
 import Tooltip, { TooltipPosition } from '../ui/Tooltip';
 import AgentContextAvatar, { type AgentSelectorOption } from './AgentContextAvatar';
 import {
+  isModelRefResolvable,
   resolveAgentModelSelection,
+  resolveAutoBaselineModel,
   resolveEffectiveModel,
   useAgentSelectedModel,
 } from './agentModelSelection';
@@ -3790,11 +3792,7 @@ const effectiveModelIsAvailable = useMemo(() => (
     setManualModelMode(false);
     // ② agent 默认模型恢复到服务端默认（仅当被手选改写过）。
     if (currentAgent && agentDefaultModelRef) {
-      const autoBaseline = availableModels.find(model => (
-        model.isServerModel === true
-        && model.isDefault === true
-        && model.accessible !== false
-      ));
+      const autoBaseline = resolveAutoBaselineModel(availableModels);
       if (autoBaseline && !isSameModelRef(agentDefaultModelRef, toOpenClawModelRef(autoBaseline))) {
         logPromptModelSelection(
           'debug',
@@ -3824,6 +3822,17 @@ const effectiveModelIsAvailable = useMemo(() => (
       : '';
     // 数据层本来就是 auto（仅 UI 瞬态回位），无需落库。
     if (!previousModelOverride) return;
+    // temp- 会话尚未落库（首条消息发出之前），patchSession 必然失败并把 override
+    // 回滚成原值——2026-09-21 实测「auto 态下重试永远失败」就是这么来的。
+    // 这类会话只需清内存态，落库要等它拿到真实 id 之后。
+    if (sessionId.startsWith('temp-')) {
+      logPromptModelSelection(
+        'debug',
+        `switching temp session ${sessionId} back to auto (in-memory only, no patch); was=${previousModelOverride}`,
+      );
+      dispatch(updateCurrentSessionModelOverride({ sessionId, modelOverride: '' }));
+      return;
+    }
     const requestId = modelPatchRequestIdRef.current + 1;
     modelPatchRequestIdRef.current = requestId;
     setIsPatchingModel(true);
@@ -3865,14 +3874,79 @@ const effectiveModelIsAvailable = useMemo(() => (
     }
   };
 
-  const handleToggleAutoModelMode = (): void => {
+  // auto 态下的模型自愈：上游把基线模型下架后，agent 默认模型与会话 override
+  // 会变成解析不到的旧引用（0921 实测：qwen3.6-flash 下架，服务端连 isDefault
+  // 标记一起带走）。此时开关是从数据层派生的，用户点不动、点开也会被导数回去，
+  // 提交还会被拦成"模型不可用"。所以一旦发现失效引用就自己跑一次 restore：
+  // agent 默认模型对齐到当前可用基线、清会话 override。
+  const autoHealSignatureRef = useRef<string>('');
+  const autoHealInFlightRef = useRef(false);
+  useEffect(() => {
+    if (availableModels.length === 0) return;
     if (isPatchingModel || isPersistingAgentModel) return;
-    if (autoModeActive) {
-      // ON → OFF：进手选模式并跨上下文保持（切对话/新对话不弹回，直到拨回 ON）
-      setManualModelMode(true);
+    if (autoHealInFlightRef.current) return;
+    const agentDefaultInvalid = !!agentDefaultModelRef
+      && !isModelRefResolvable(agentDefaultModelRef, availableModels);
+    const overrideInvalid = !!sessionModelOverride
+      && !isModelRefResolvable(sessionModelOverride, availableModels);
+    // agent 默认模型只在 auto 态下动（手选态改它等于替用户做选择）。会话
+    // override 失效也**只在 auto 态下清**：手选态下那是用户自己的选择，模型
+    // 不可用就如实报错、由用户自己改，绝不能替他拨回 auto —— 2026-09-21 用户
+    // 明确要求："不是 auto 模式时，模型报错就展示报错，不要切换成 auto"。
+    const shouldHeal = !manualModelMode && (agentDefaultInvalid || overrideInvalid);
+    if (!shouldHeal) {
+      autoHealSignatureRef.current = '';
       return;
     }
-    void restoreAutoModelMode();
+    // 列表刷新会重复触发：同一特征只自愈一次，免得和落库来回打架。
+    const signature = `${currentAgentId}|${agentDefaultModelRef}|${sessionModelOverride}|${availableModels.length}`;
+    if (autoHealSignatureRef.current === signature) return;
+    autoHealSignatureRef.current = signature;
+    logPromptModelSelection(
+      'debug',
+      `[AutoSwitchTrace] auto heal triggered (agentDefaultInvalid=${agentDefaultInvalid} overrideInvalid=${overrideInvalid} manual=${manualModelMode})`
+      + ` agent=${currentAgentId} session=${sessionId || '(none)'}`,
+    );
+    // 恢复要落两次库（agent 默认 + 会话 override），飞行期内的重入会重复写；
+    // 这里只收敛自愈这条路径，用户手点开关仍按原样并发（requestId 顶替）。
+    autoHealInFlightRef.current = true;
+    void restoreAutoModelMode().finally(() => {
+      autoHealInFlightRef.current = false;
+    });
+  });
+
+  // 开关落库防抖：连点只在"停手"后发一次 patchSession。patch 是一次引擎往返，
+  // 撞上 MCP 配置应用 / deferred 重启窗口会被主进程拒绝（"applying MCP
+  // configuration"，见 main.ts 的 waitOrRejectForSessionPatch），连点就是连发
+  // 无谓请求 + 反复吃失败。注意防抖的是副作用，不是反馈：开关本身仍然即时翻转。
+  const AUTO_RESTORE_DEBOUNCE_MS = 350;
+  const autoRestoreTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cancelPendingAutoRestore = (): void => {
+    if (!autoRestoreTimerRef.current) return;
+    clearTimeout(autoRestoreTimerRef.current);
+    autoRestoreTimerRef.current = null;
+  };
+  useEffect(() => () => {
+    if (autoRestoreTimerRef.current) clearTimeout(autoRestoreTimerRef.current);
+  }, []);
+
+  const handleToggleAutoModelMode = (): void => {
+    if (!manualModelMode) {
+      // 当前 ON（用户意图 = auto）→ 关掉：纯本地翻转，不落库，任何"落库中"
+      // 状态都不该拦住它。顺手取消还在防抖窗口里的"回 auto"，免得刚关掉又被
+      // 后台 patch 清回去。
+      setManualModelMode(true);
+      cancelPendingAutoRestore();
+      return;
+    }
+    // 当前 OFF → 打开：本地立刻翻回 auto（点击必须有反馈），落库走防抖——
+    // 连点期间反复取消重排，只有停手后才真正发一次 patchSession。
+    setManualModelMode(false);
+    cancelPendingAutoRestore();
+    autoRestoreTimerRef.current = setTimeout(() => {
+      autoRestoreTimerRef.current = null;
+      void restoreAutoModelMode();
+    }, AUTO_RESTORE_DEBOUNCE_MS);
   };
 
   const largeModelSelector = showModelSelector ? (
@@ -3884,20 +3958,29 @@ const effectiveModelIsAvailable = useMemo(() => (
         alignDropdownToTriggerEnd={useUnifiedLargeInputControls}
         portal={showReadOnlyContext}
         triggerMaxWidth={largeModelTriggerMaxWidth}
-        disabled={isPatchingModel || isPersistingAgentModel || modelSelectionRefreshPending}
+        // 落库期间不再锁 trigger：锁住会让下拉整个打不开，体感就是"点了没
+        // 反应"。并发落库由 onChange/restore 的 requestId 顶替收敛。
+        disabled={modelSelectionRefreshPending}
         defaultLabel="auto"
-        value={autoModeActive
-          ? null
-          : agentModelIsInvalid && currentSession?.modelOverride
+        // 外面按钮与开关同源（都看用户意图 manualModelMode），不再看数据层派生的
+        // autoModeActive：patch 没落地时那个值让开关和按钮互相打架。
+        value={manualModelMode
+          ? agentModelIsInvalid && currentSession?.modelOverride
             ? { id: '__invalid__', name: currentSession.modelOverride.split('/').pop() || currentSession.modelOverride } as Model
-            : effectiveSelectedModel}
+            : effectiveSelectedModel
+          : null}
         autoSwitch={{
-          on: autoModeActive,
+          // 开关显示「用户意图」，不是数据层派生的 autoModeActive：数据层要等
+          // patch 落地才回 auto，而 patch 撞上引擎配置窗口会失败/延迟，用派生值
+          // 会把开关锁死在 OFF —— 点了没反应就是"来回切换切不动"。
+          on: !manualModelMode,
           onToggle: handleToggleAutoModelMode,
         }}
         selectionDisabled={autoModeActive}
         onChange={async (nextModel, meta: ModelSelectorChangeMeta) => {
-          if (isPatchingModel || isPersistingAgentModel) return;
+          // 不再按 busy 丢弃手选：丢弃会让"下拉能打开、点了模型却没反应"，
+          // 与开关的静默 return 是同一类病。并发落库由下面的 requestId 顶替
+          // 收敛（最后意图赢），所以这里直接放行。
           // auto 由下拉顶部的开关行承载，列表本身不再有 auto 项；回 auto 走
           // 开关（restoreAutoModelMode）。
           if (!nextModel) return;

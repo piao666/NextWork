@@ -19,6 +19,9 @@ import {
   getLibraryAnchorRowIndices,
   getLibraryGridColumnCount,
   getLibraryItemRowIndices,
+  GRID_GAP_PX,
+  GRID_MIN_CARD_WIDTH_PX,
+  LIBRARY_GRID_TEMPLATE_COLUMNS,
   LibrarySessionDisclosureControls,
   type LibrarySessionGroup,
 } from './LibraryVirtualizedGroups';
@@ -77,12 +80,40 @@ const expectNeutralControls = (html: string): void => {
 
 describe('LibraryVirtualizedGroups', () => {
   test.each([
-    [200, 1],
-    [504, 2],
-    [756, 3],
-    [1_120, 4],
+    [0, 1],
+    [220, 1],
+    [451, 1],
+    [452, 2],
+    [683, 2],
+    [684, 3],
+    [915, 3],
+    [916, 4],
+    [1_056, 4],
+    [1_244, 5],
   ])('uses %i px for %i grid columns', (width, expected) => {
     expect(getLibraryGridColumnCount(width)).toBe(expected);
+  });
+
+  // The virtualizer chunks rows by `getLibraryGridColumnCount` while CSS lays
+  // the chunks out with the template below; if the two ever disagree, items
+  // spill onto an extra visual row and the whole list misaligns.
+  test('derives the column template and the column count from the same numbers', () => {
+    const match = /^repeat\(auto-fill, minmax\(min\(100%, (\d+)px\), (.+)\)\)$/
+      .exec(LIBRARY_GRID_TEMPLATE_COLUMNS);
+    expect(match).not.toBeNull();
+    const [, minTrack, maxTrack] = match!;
+    expect(Number(minTrack)).toBe(GRID_MIN_CARD_WIDTH_PX);
+    // A capped max track leaves the leftover width unclaimed, which is what
+    // parked a visible gap on the right edge of every row.
+    expect(maxTrack).toBe('1fr');
+    for (const [width, expected] of [[451, 1], [452, 2], [683, 2], [684, 3], [915, 3], [916, 4]] as const) {
+      expect(getLibraryGridColumnCount(width)).toBe(expected);
+      // Auto-fill repeats the track as often as the minimum track plus the gap
+      // fits into the container.
+      expect(expected).toBe(Math.floor(
+        (width + GRID_GAP_PX) / (Number(minTrack) + GRID_GAP_PX),
+      ));
+    }
   });
 
   test.each([0, 1, 3])('does not show controls for %i matching files', count => {

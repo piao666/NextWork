@@ -72,10 +72,21 @@ const resolveWindowsAutoLaunchEnabled = (
     return true;
   }
 
-  // Windows can momentarily report executableWillLaunchAtLogin=true after a
-  // disable call even though the login item has already been removed. Treat it
-  // as enabled only when openAtLogin still says the current registration is on.
-  return Boolean(settings.openAtLogin && settings.executableWillLaunchAtLogin);
+  if (matchingLaunchItems.length === 0) {
+    // No launch item could be attributed to this app, so the StartupApproved
+    // lookup behind executableWillLaunchAtLogin has nothing to read and reports
+    // false. Windows itself treats a missing StartupApproved\Run record as
+    // ENABLED (Task Manager only writes a record to disable an item), and OEM
+    // startup managers (Lenovo, 360) leave that key empty, which made every
+    // correctly registered app look disabled. openAtLogin already compared both
+    // path and args against the Run entry, so trust it instead.
+    return Boolean(settings.openAtLogin);
+  }
+
+  // Launch items exist but none is enabled: the OS (Task Manager /
+  // StartupApproved blob) explicitly disabled them, so re-enabling would not
+  // take effect. Report disabled rather than pretending it worked.
+  return false;
 };
 
 const getLoginItemSettings = () => {

@@ -4,7 +4,12 @@ import { EventEmitter } from 'events';
 import * as fs from 'fs';
 import * as path from 'path';
 
-import { classifyErrorKey, CoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
+import {
+  classifyErrorKey,
+  CoworkErrorI18nKey,
+  isGenericLlmRequestFailedText,
+  looksLikeLocalizedErrorCopy,
+} from '../../../common/coworkErrorClassify';
 import {
   ContextCompactionMode,
   ContextCompactionStatus,
@@ -1922,6 +1927,10 @@ function classifyOpenClawSafeRuntimeErrorMetadata(
     metadata.providerErrorType,
   ]) {
     if (!candidate) continue;
+    // The engine's catch-all template says nothing about the cause — it is what
+    // OpenClaw emits when it has none. Counting it as a classified signal would
+    // mask the real one (a quota signal, or the localized fallback copy).
+    if (isGenericLlmRequestFailedText(candidate)) continue;
     const classifiedKey = classifyErrorKey(candidate);
     if (classifiedKey) return classifiedKey;
   }
@@ -1995,34 +2004,10 @@ export function resolveOpenClawRuntimeError(
     consumeRecentOpenClawTokenProxyQuotaError();
     return buildResolvedRuntimeError(t(metadataClassifiedKey));
   }
-  const classifiedKey = classifyErrorKey(normalized);
-
-  if (classifiedKey) {
-    if (
-      isLobsterAILoginExpiredMetadata(metadata)
-      && (
-        classifiedKey === CoworkErrorI18nKey.AuthInvalid
-        || classifiedKey === CoworkErrorI18nKey.OAuthInvalid
-      )
-    ) {
-      return buildResolvedRuntimeError(t(CoworkErrorI18nKey.LobsterAILoginExpired));
-    }
-    if (classifiedKey === CoworkErrorI18nKey.QuotaExhausted) {
-      const recentQuotaError = consumeRecentOpenClawTokenProxyQuotaError();
-      const enterpriseQuotaError = resolveEnterpriseQuotaError(
-        metadata?.errorCode ?? metadata?.code ?? recentQuotaError?.code,
-        `${normalized} ${recentQuotaError?.message ?? ''}`,
-      );
-      if (enterpriseQuotaError) {
-        return buildResolvedRuntimeError(
-          getEnterpriseQuotaErrorMessage(enterpriseQuotaError),
-          enterpriseQuotaError,
-        );
-      }
-    }
-    return buildResolvedRuntimeError(t(classifiedKey));
-  }
-
+  // OpenClaw's generic "LLM request failed." template names no cause of its own,
+  // so whatever the preserved metadata says must win over the raw text. Handle it
+  // before the generic classifier below, whose catch-all LLM-request rule would
+  // otherwise answer first and mask the metadata signal.
   if (isOpenClawGenericLlmRequestFailed(normalized)) {
     if (isLobsterAILoginExpiredMetadata(metadata)) {
       consumeRecentOpenClawTokenProxyQuotaError();
@@ -2058,6 +2043,46 @@ export function resolveOpenClawRuntimeError(
       }
       return buildResolvedRuntimeError(t(CoworkErrorI18nKey.QuotaExhausted));
     }
+    // Nothing classified it (the offline case: the engine only knows the request
+    // died). Fall back to localized copy instead of leaking the English template;
+    // the raw text stays in the technical-details disclosure.
+    return buildResolvedRuntimeError(t(CoworkErrorI18nKey.ModelRequestFailed));
+  }
+
+  const classifiedKey = classifyErrorKey(normalized);
+
+  if (classifiedKey) {
+    if (
+      isLobsterAILoginExpiredMetadata(metadata)
+      && (
+        classifiedKey === CoworkErrorI18nKey.AuthInvalid
+        || classifiedKey === CoworkErrorI18nKey.OAuthInvalid
+      )
+    ) {
+      return buildResolvedRuntimeError(t(CoworkErrorI18nKey.LobsterAILoginExpired));
+    }
+    if (classifiedKey === CoworkErrorI18nKey.QuotaExhausted) {
+      const recentQuotaError = consumeRecentOpenClawTokenProxyQuotaError();
+      const enterpriseQuotaError = resolveEnterpriseQuotaError(
+        metadata?.errorCode ?? metadata?.code ?? recentQuotaError?.code,
+        `${normalized} ${recentQuotaError?.message ?? ''}`,
+      );
+      if (enterpriseQuotaError) {
+        return buildResolvedRuntimeError(
+          getEnterpriseQuotaErrorMessage(enterpriseQuotaError),
+          enterpriseQuotaError,
+        );
+      }
+    }
+    return buildResolvedRuntimeError(t(classifiedKey));
+  }
+
+  // Last line of defence: engine copy that already reads as Chinese (its own
+  // friendly messages) passes through untouched, but any remaining English
+  // template we have no rule for becomes localized copy rather than leaking
+  // upstream wording to the user. The original stays in the technical detail.
+  if (!looksLikeLocalizedErrorCopy(normalized)) {
+    return buildResolvedRuntimeError(t(CoworkErrorI18nKey.ModelRequestFailed));
   }
 
   return buildResolvedRuntimeError(normalized);
