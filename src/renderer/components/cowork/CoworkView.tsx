@@ -65,7 +65,6 @@ import {
   isModelRefResolvable,
   useAgentSelectedModel,
 } from './agentModelSelection';
-
 import { CoworkUiEvent } from './constants';
 import CoworkPromptInput, { type CoworkPromptInputRef } from './CoworkPromptInput';
 import CoworkSessionDetail from './CoworkSessionDetail';
