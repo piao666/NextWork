@@ -435,7 +435,9 @@ const getLocalPathFromLink = (
   text: string,
   resolveLocalFilePath?: (href: string, text: string) => string | null
 ): string | null => {
-  const resolved = resolveLocalFilePath ? resolveLocalFilePath(href, text) : null;
+  // href 允许为 null（如 [报告.docx]() ），但仍要把调用转给 resolver：它可能靠
+  // 显示文字（text）解析出真实路径，见 MarkdownContent.test.ts 的空链接用例。
+  const resolved = resolveLocalFilePath ? resolveLocalFilePath(href ?? '', text) : null;
   if (resolved) return resolved;
   if (!href) return null;
   if (!isLikelyLocalFilePath(href)) return null;
