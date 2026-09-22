@@ -491,7 +491,11 @@ const createMarkdownComponents = (
     <p className="my-2 font-medium text-foreground" {...props}>{children}</p>
   ),
   p: ({ node: _node, className: _className, children, ...props }: any) => (
-    <p className={`${spacing === 'compact' ? 'my-1' : 'my-3'} first:mt-0 last:mb-0 text-foreground/90`} {...props}>
+    // 段落不带自己的 class：上下间距与颜色一律由外层决定。写死在这里的
+    // `my-3 first:mt-0 last:mb-0 text-foreground/90` 会把外层传下来的样式
+    // （错误红字 `[&_p]:!text-red-500`、system 提示的次要色、紧凑间距）顶掉，
+    // 出现"提示该红不红、该紧不紧"（2026-09-22 用户要求删掉这串）。
+    <p {...props}>
       {children}
     </p>
   ),
