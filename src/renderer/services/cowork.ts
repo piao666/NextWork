@@ -222,6 +222,17 @@ class CoworkService {
    * （2026-09-22 用户要求：非 auto 模式必须第一时间停止并在对话里标注模型
    * 不可用）。
    */
+  /**
+   * 用户是不是手选模型模式（localStorage `cowork.manualModelMode`，也就是 auto
+   * 开关的关闭态）。主进程按它决定"要不要自己换模型"：auto 态报错自己换、手选态
+   * 一律不换且如实展示报错。
+   *
+   * ⚠️ 这个值要经 renderer → preload → main 各 handler → adapter
+   * startSession/continueSession → runTurn 的 `manualModelSelection` 一路透传，
+   * **哪一段漏传，那一层就恒为 false** —— 等于把用户的手选当成 auto 去自动换
+   * 模型（2026-09-22 实测踩过）。改这条链时逐段确认，别只改一半。
+   * 完整纪律见 src/main/libs/agentEngine/coworkAutoFailover.ts 文件头。
+   */
   private resolveManualModelSelection(): boolean {
     try {
       return window.localStorage.getItem('cowork.manualModelMode') === '1';

@@ -1216,8 +1216,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     const rb = resolveOpenClawModelRef(b, availableModels);
     return !!ra && !!rb && ra.id === rb.id && ra.isServerModel === rb.isServerModel;
   };
-  const autoModelActive = !agentModelIsInvalid
-    && (!sessionModelOverride || isSameModelRef(sessionModelOverride, agentDefaultModelRef));
   // auto 开关行在下拉顶部（ModelSelector autoSwitch）：开 = auto（列表项禁
   // 手选，复杂度路由生效，外面按钮显示"auto"）；关 = 手选模式（列表可点选，
   // 选完外面按钮显示模型名）。数据层手选 = override ≠ agent 默认（持久）。
@@ -1243,6 +1241,15 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       // localStorage 不可用（隐私模式等）时退化为内存态。
     }
   };
+  // 数据层 auto 态（与主进程 isSessionModelUserPicked 同源）。会话 override 指向
+  // 已下架模型时解析不出来，`agentModelIsInvalid` 因此为 true —— 但那种 override
+  // 是系统留下的脏数据（服务端先删了模型），不是用户手选。auto 态（manualModelMode
+  // 为 false，用户没关开关）下不能按"手选模型不可用"处理：按钮会灰、提交被拦成
+  // 模型不可用，而引擎那边本来就会自己换模型把这一轮跑完（2026-09-22 用户实测：
+  // 后台删模型 → 发送按钮灰十几秒提交不了）。手选态（manualModelMode=true）不受
+  // 这条影响：模型不可用如实报错、由用户自己改。
+  const autoModelActive = (!agentModelIsInvalid || !manualModelMode)
+    && (!sessionModelOverride || isSameModelRef(sessionModelOverride, agentDefaultModelRef));
   const autoModeActive = autoModelActive && !manualModelMode;
 
   const useCompactSendButton = isLarge && (useHomeContextLayout || showReadOnlyContext || isCompact);
@@ -3749,7 +3756,9 @@ const effectiveModelIsAvailable = useMemo(() => (
   const canSubmit = !disabled
     && !isVoiceRecognizing
     && !isPatchingModel
-    && !agentModelIsInvalid
+    // auto 态下 override 失效是脏数据（见 autoModelActive 注释），不挡提交：
+    // 引擎会换模型。手选态照旧挡住（模型不可用必须让用户先改）。
+    && (!agentModelIsInvalid || !manualModelMode)
     && (effectiveModelIsAvailable || resolveSubmitModelAccessPrompt() === ModelAccessPromptKind.Login)
     && (!!activeTextareaValue.trim() || (!steerInputActive && (hasAttachments || browserAnnotationBatches.length > 0)));
 
@@ -3954,6 +3963,11 @@ const effectiveModelIsAvailable = useMemo(() => (
     // override 失效也**只在 auto 态下清**：手选态下那是用户自己的选择，模型
     // 不可用就如实报错、由用户自己改，绝不能替他拨回 auto —— 2026-09-21 用户
     // 明确要求："不是 auto 模式时，模型报错就展示报错，不要切换成 auto"。
+    // 自愈是系统行为，**只在 auto 态跑**（manualModelMode=false）。手选态下 agent
+    // 默认模型和会话 override 都是用户自己的选择，模型不可用就如实报错、由用户
+    // 自己改，绝不替他拨回 auto（2026-09-22 用户原话："不要改，auto 模式才改"）。
+    // 与上面的 autoModelActive、下面 canSubmit 的
+    // `(!agentModelIsInvalid || !manualModelMode)` 是同一个口径，改一处要连带复核。
     const shouldHeal = !manualModelMode && (agentDefaultInvalid || overrideInvalid);
     if (!shouldHeal) {
       autoHealSignatureRef.current = '';
@@ -4130,7 +4144,7 @@ const effectiveModelIsAvailable = useMemo(() => (
           reportModelSelected(selectedModel, meta.group, 'agent', currentAgentId);
         }}
       />
-      {agentModelIsInvalid && (
+      {agentModelIsInvalid && manualModelMode && (
         <span className="max-w-60 text-[11px] leading-4 text-red-500">
           {i18nService.t('agentModelInvalidHint')}
         </span>

@@ -159,6 +159,8 @@ import { AgentLifecyclePhase, type AgentLifecyclePhase as AgentLifecyclePhaseVal
 import {
   isAutoFailoverEligibleError,
   isAutoFailoverEnabled,
+  isModelNotAllowedError,
+  isRetiredServerModelRef,
   normalizeModelIdForFailover,
   resolveNextAutoFailoverModel,
   resolveStrongTierModel,
@@ -4175,6 +4177,38 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     return this.normalizeModelRef(override) !== agentDefault;
   }
 
+  /**
+   * auto 会话在 turn 启动的模型同步阶段被网关拒掉（"model not allowed"）时，
+   * 返回下一个候选模型；不该换、换不了时返回 null（调用方回到原路径：报错）。
+   *
+   * 为什么不复用 isAutoFailoverEligibleError：那一层吃的是 chat.final 载荷里的
+   * error metadata，而这里是 sessions.patch 的 RPC 错误，只有文本可判。
+   *
+   * 手选模型绝不换 —— 用户 2026-09-22 明确要求"非 auto 模式下用户选择了啥模型
+   * 就展示啥模型，报错也展示"。
+   *
+   * ⚠️ 候选**只**来自路由链（resolveNextAutoFailoverModel：档位链按序取、去掉已
+   * 试过的、按实时清单滤掉下架的），不许把用户手选的模型或非 auto 路径上的模型
+   * 塞进来当候选。完整纪律见 coworkAutoFailover.ts 文件头的《改这条链路之前必读》。
+   */
+  private resolveStartupModelRejectionFailover(options: {
+    session: CoworkSession;
+    manualModelSelection?: boolean;
+    failedModel: string;
+    triedModels: string[];
+    errorMessage: string;
+  }): string | null {
+    if (!isAutoFailoverEnabled() || !isEngineRouteTierEnabled()) return null;
+    if (options.manualModelSelection === true) return null;
+    if (this.isSessionModelUserPicked(options.session)) return null;
+    if (!isModelNotAllowedError(options.errorMessage)) return null;
+    return resolveNextAutoFailoverModel({
+      tier: resolveTierForModel(options.failedModel),
+      triedModels: [...options.triedModels, options.failedModel],
+      availableModelIds: this.options.getAutoFailoverAvailableModelIds?.() ?? null,
+    });
+  }
+
   private notifySessionModelOverrideChanged(sessionId: string, modelOverride: string): void {
     for (const win of BrowserWindow.getAllWindows()) {
       if (!win.isDestroyed()) {
@@ -6120,6 +6154,31 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     const runId = randomUUID();
     const turnToken = this.nextTurnToken(sessionId);
 
+    // 陈旧 override 清理（与 main.ts 的 resolveCoworkRunModelRef 同判据，理由见
+    // isRetiredServerModelRef 注释）：会话里攥着已被服务端下架的模型时清掉，
+    // 回落 agent 默认模型。渠道/定时任务这类不经 main.ts pre-run gate 的路径
+    // 只有这里能拦。
+    //
+    // ⚠️ 只清 auto 态（`manualModelSelection !== true`）：手选态下这份引用可能是
+    // 用户真的选了它 —— 不清、不换，让引擎的报错如实展示。完整纪律见
+    // coworkAutoFailover.ts 文件头的《改这条链路之前必读》。
+    if (
+      options.manualModelSelection !== true
+      && isRetiredServerModelRef(
+        session.modelOverride,
+        this.options.getAutoFailoverAvailableModelIds?.() ?? null,
+      )
+    ) {
+      console.warn(
+        `[CoworkAutoFailover] session=${sessionId} still pinned the retired model `
+        + `"${session.modelOverride}"; clearing it and falling back to the agent default.`,
+      );
+      this.store.updateSession(sessionId, { modelOverride: '' }, { touchUpdatedAt: false });
+      this.notifySessionModelOverrideChanged(sessionId, '');
+      // 局部视图同步：下面 currentModel 的解析要看到清理后的值。
+      session.modelOverride = '';
+    }
+
     const rawCurrentModel = session.modelOverride || agent?.model || '';
     // Normalize only agent-level model refs (may need provider migration).
     // Session modelOverride is user-selected and must not be rewritten.
@@ -6328,37 +6387,63 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       }
     }
 
-    try {
-      this.emitActivity(sessionId, CoworkActivityStage.PreparingSession, runId);
-      firstResponseTiming.modelPatchStartedAtMs = Date.now();
-      await this.ensureSessionModelForTurn({
-        sessionId,
-        sessionKey,
-        model: effectiveModel,
-        // 0920 截断缓解：会话未选档时 deepseek-v4 系默认 low（见
-        // openclawModelThinkingLevels.resolveSessionDefaultThinkingLevel）。
-        thinkingLevel: session.thinkingLevel
-          || resolveSessionDefaultThinkingLevel(effectiveModel),
-        source: session.modelOverride
-          ? SessionModelPatchSource.SessionOverride
-          : SessionModelPatchSource.AgentModel,
-      });
-      if (this.cancelTurnStartupIfStopped(sessionId, 'session model sync finished')) {
-        return;
+    // 模型同步阶段被网关以 "model not allowed" 拒掉时，auto 会话换一个候选模型
+    // 再来一次，不把这句引擎报错抛给用户（2026-09-22 用户要求："auto 模式只要
+    // 报错就自己换模型，不要展示引擎报错"）。触发场景实测：服务端后台删掉
+    // qwen3.6-flash，配置热载已完成，会话里那份旧引用仍在下发（网关回执
+    // INVALID_REQUEST: model not allowed）。手选模型（用户的决定）不换，错误照旧
+    // 展示；候选链耗尽同样回到原路径。循环有界：每轮 tried 列表加一项，
+    // resolveNextAutoFailoverModel 返回 null 即退出。
+    const startupSyncTriedModels = [...(options.autoFailoverTriedModels ?? [])];
+    for (;;) {
+      try {
+        this.emitActivity(sessionId, CoworkActivityStage.PreparingSession, runId);
+        firstResponseTiming.modelPatchStartedAtMs = Date.now();
+        await this.ensureSessionModelForTurn({
+          sessionId,
+          sessionKey,
+          model: effectiveModel,
+          // 0920 截断缓解：会话未选档时 deepseek-v4 系默认 low（见
+          // openclawModelThinkingLevels.resolveSessionDefaultThinkingLevel）。
+          thinkingLevel: session.thinkingLevel
+            || resolveSessionDefaultThinkingLevel(effectiveModel),
+          source: session.modelOverride
+            ? SessionModelPatchSource.SessionOverride
+            : SessionModelPatchSource.AgentModel,
+        });
+        if (this.cancelTurnStartupIfStopped(sessionId, 'session model sync finished')) {
+          return;
+        }
+        firstResponseTiming.modelPatchEndedAtMs = Date.now();
+        console.log(
+          '[OpenClawRuntimeTiming] session model sync finished.',
+          `Session ${sessionId}.`,
+          `Model ${effectiveModel || 'none'}.`,
+          `Elapsed ${formatTimingDuration(firstResponseTiming.modelPatchStartedAtMs, firstResponseTiming.modelPatchEndedAtMs)}.`,
+          `Total ${formatTimingOffset(firstResponseTiming.turnStartedAtMs, firstResponseTiming.modelPatchEndedAtMs)}.`,
+        );
+        break;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const nextModel = this.resolveStartupModelRejectionFailover({
+          session,
+          manualModelSelection: options.manualModelSelection,
+          failedModel: effectiveModel,
+          triedModels: startupSyncTriedModels,
+          errorMessage: message,
+        });
+        if (!nextModel) {
+          this.store.updateSession(sessionId, { status: 'error' });
+          this.emit('error', sessionId, message);
+          throw error;
+        }
+        console.warn(
+          `[CoworkAutoFailover] session=${sessionId} gateway rejected model "${effectiveModel}" `
+          + `at model sync (${message.trim()}); retrying this turn on "${nextModel}".`,
+        );
+        startupSyncTriedModels.push(effectiveModel);
+        effectiveModel = nextModel;
       }
-      firstResponseTiming.modelPatchEndedAtMs = Date.now();
-      console.log(
-        '[OpenClawRuntimeTiming] session model sync finished.',
-        `Session ${sessionId}.`,
-        `Model ${effectiveModel || 'none'}.`,
-        `Elapsed ${formatTimingDuration(firstResponseTiming.modelPatchStartedAtMs, firstResponseTiming.modelPatchEndedAtMs)}.`,
-        `Total ${formatTimingOffset(firstResponseTiming.turnStartedAtMs, firstResponseTiming.modelPatchEndedAtMs)}.`,
-      );
-    } catch (error) {
-      this.store.updateSession(sessionId, { status: 'error' });
-      const message = error instanceof Error ? error.message : String(error);
-      this.emit('error', sessionId, message);
-      throw error;
     }
 
     // The model sync may wait up to SESSION_PATCH_SEND_TIMEOUT_MS on a slow

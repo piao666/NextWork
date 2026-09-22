@@ -274,6 +274,7 @@ import {
 } from './libs/agentEngine/clarifyGate';
 import {
   isAutoFailoverEnabled,
+  isRetiredServerModelRef,
   normalizeModelIdForFailover,
   resolveNextAutoFailoverModel,
   resolveStrongTierModel,
@@ -6632,10 +6633,51 @@ if (!gotTheLock) {
     sessionId?: string;
     modelOverride?: string;
     agentId?: string;
+    /**
+     * 渲染层手选模型模式。手选态**不清**会话里攥着的模型引用 —— 哪怕它已被服务端
+     * 下架：那是用户自己选的，报错就报错（2026-09-22 用户明确要求："不要改，
+     * auto 模式才改"）。这一刀只砍 auto 态：auto 轮的模型由引擎路由，会话里那份
+     * 陈旧引用是系统留下的脏数据，留着只会让每轮失败。
+     */
+    manualModelSelection?: boolean;
   }): string => {
+    const coworkStore = getCoworkStore();
     const session = options.sessionId
-      ? getCoworkStore().getSession(options.sessionId)
+      ? coworkStore.getSession(options.sessionId)
       : null;
+    // 会话里攥着已被服务端下架的模型时，先清掉（见 isRetiredServerModelRef 注释，
+    // 2026-09-22 实测场景）：不清的话它既会以 sessionOverride 形态让每轮
+    // sessions.patch 撞上网关的 "model not allowed"（整轮失败，用户看到
+    // "当前模型已不可用，请重新选择"），又会因为短 id 与 agent 默认模型不等而被
+    // isSessionModelUserPicked 误判成"用户手选"，把引擎路由、vision 路由和 auto
+    // failover 全部挡掉 —— 系统自己写进去的脏数据被当成用户决定。清掉后回落
+    // agent 默认模型（配置同步时已换成服务端新的可用基线）。
+    //
+    // ⚠️ 只清 auto 态（`manualModelSelection !== true`）：手选态下这份引用可能是
+    // 用户真的选了它 —— **一个字都不许动**，不清引用、不换模型，让引擎的
+    // "model not allowed" 如实展示给用户，由他自己改。完整纪律见
+    // coworkAutoFailover.ts 文件头的《改这条链路之前必读》。
+    if (
+      options.manualModelSelection !== true
+      && session?.modelOverride
+      && isRetiredServerModelRef(session.modelOverride, getAutoFailoverAvailableModelIds())
+    ) {
+      console.warn(
+        `[CoworkAutoFailover] session ${session.id} still pinned the retired model `
+        + `"${session.modelOverride}"; clearing it and falling back to the agent default.`,
+      );
+      coworkStore.updateSession(session.id, { modelOverride: '' }, { touchUpdatedAt: false });
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed()) {
+          win.webContents.send(CoworkIpcChannel.SessionModelOverrideChanged, {
+            sessionId: session.id,
+            modelOverride: '',
+          });
+        }
+      }
+      // 局部视图同步，避免下面这条链路继续读到刚清掉的值。
+      session.modelOverride = '';
+    }
     const agentId = options.agentId?.trim() || session?.agentId || 'main';
     const rawModelRef = options.modelOverride?.trim()
       || session?.modelOverride?.trim()
@@ -6822,6 +6864,11 @@ if (!gotTheLock) {
      */
     manualModelSelection?: boolean;
   }): Promise<{ allowed: true } | { allowed: false; error: string }> => {
+    // auto 态的候选重试：只在引擎 gate 拦下、且用户没手选时才换模型。候选一律由
+    // resolveNextAutoFailoverModel 从路由链里取（见下面的循环），**不许**把用户
+    // 手选的模型或非 auto 路径上的模型塞进来当候选。手选态（manualModelSelection
+    // 或本轮显式 override）直接把 gate 错误返回给用户。完整纪律见
+    // coworkAutoFailover.ts 文件头的《改这条链路之前必读》。
     const hasUserOverride = Boolean(options.modelOverride?.trim());
     let modelRef = resolveCoworkRunModelRef(options);
     let gate = await ensureServerModelReadyForRun(modelRef);
@@ -11627,6 +11674,8 @@ if (sessionAgentId !== 'main') {
       sessionId?: string;
       modelOverride?: string;
       agentId?: string;
+      /** 见 resolveCoworkRunModelRef：手选态不清会话里的模型引用。 */
+      manualModelSelection?: boolean;
     }): { modelRef: string; modelId: string } => {
       const modelRef = resolveCoworkRunModelRef(options);
       const serverModels = getAllServerModelMetadata();
@@ -11745,6 +11794,7 @@ if (sessionAgentId !== 'main') {
         sessionId,
         modelOverride: request.modelOverride,
         agentId: request.agentId,
+        manualModelSelection: request.manualModelSelection === true,
       });
       const requestId = ++startDirectRequestSeq;
       // Complexity classifier (Step 1 signal, off by default; enable with

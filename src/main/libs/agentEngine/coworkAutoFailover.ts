@@ -25,6 +25,36 @@
  * snapshot, so this stays unit-testable.
  */
 
+/**
+ * ══ 改这条链路之前必读（产品纪律，2026-09-22 用户点名要求写进代码）══
+ *
+ * 模型自动切换**只属于 auto 模式**。判据是渲染层 localStorage
+ * `cowork.manualModelMode`，经 preload → main 各 handler → adapter 的
+ * startSession/continueSession → runTurn 的 `manualModelSelection` 一路透传
+ * （这条链任何一段漏传都会退化成"恒为 false"，等于把用户的手选当 auto，
+ * 改动时务必逐段确认）。**不是**"会话里有没有 override" —— override 可能是
+ * 系统自己写进去的脏数据，也可能是用户真的选了它，光看数据层分不出来。
+ *
+ * 1) auto 态：引擎报错就自己换模型重试，用户不该看到引擎报错（"只要报错就
+ *    自己换模型"）。候选**只**从下面的 AUTO_FAILOVER_CANDIDATE_CHAINS 里取：
+ *    按 tier 顺序走、跳过已试过的、再按实时清单过滤掉已下架的；链走完还失败
+ *    才把原始错误交出去，绝不循环、绝不自造候选。
+ * 2) 手选态：用户选了啥就是啥。模型下架 / 被禁用 / 报 403 / "model not
+ *    allowed" —— 一律**不动**这个选择，也不换模型重试，把引擎的原始报错如实
+ *    展示，由用户自己改（2026-09-22 用户原话："非 auto 模式下用户选择了啥
+ *    模型就展示啥模型，报错也展示"、"不要改，auto 模式才改"）。看着像脏数据的
+ *    陈旧引用同理：手选态下宁可让它报错，也不能替用户清掉或换掉。
+ * 3) 换模型时**只走路由链**，绝不能把用户手选的模型、或非 auto 路径上的模型
+ *    当成候选 —— 那等于把用户的选择偷偷搬进 auto 的路由里。
+ *
+ * 落点清单（动其中任何一处，都回到这份纪律复核一遍）：
+ *   - main.ts   resolveCoworkRunModelRef —— auto 态的陈旧引用清理
+ *   - main.ts   ensureServerModelReadyForRunWithAutoFailover —— 候选重试
+ *   - adapter   runTurn 的陈旧引用清理、resolveStartupModelRejectionFailover
+ *   - adapter   引擎档位路由升级、vision 路由
+ * 所有落点都必须带 `options.manualModelSelection !== true` 这一刀。
+ */
+
 /** Structural subset of OpenClawSafeRuntimeErrorMetadata — kept local so
  * this module does not import the 12k-line adapter. */
 export type AutoFailoverErrorMetadata = {
@@ -127,6 +157,49 @@ export function normalizeModelIdForFailover(modelRef: string): string {
   const trimmed = modelRef?.trim() ?? '';
   const slashIndex = trimmed.indexOf('/');
   return slashIndex >= 0 ? trimmed.slice(slashIndex + 1) : trimmed;
+}
+
+/**
+ * 会话里攥着的、已被服务端下架的模型引用。
+ *
+ * 2026-09-22 用户实测（"当前模型已不可用，请重新选择"，auto 模式也报）：
+ * 老会话把当时的模型写进了 `modelOverride`，服务端随后删掉该模型 —— 会话里
+ * 的引用没人清，每轮 `sessions.patch` 都拿它下发，网关按新配置拒掉
+ * （`model not allowed: lobsterai-server/qwen3.6-flash`，日志 14:03:19），
+ * 整轮失败。更糟的是这个陈旧引用的短 id 与 agent 默认模型不相等，
+ * `isSessionModelUserPicked` 会把它误判成"用户手选"，于是引擎路由、
+ * vision 路由、auto failover 全部让路 —— 系统自己造成的脏数据被当成了用户决定。
+ *
+ * 判据只认 `lobsterai-server/<id>` 形式的显式 ref：裸 id 可能属于自定义
+ * provider，清单里查不到不代表下架，不动它。没有清单快照时一律不判（宁可不清理，
+ * 也不误清用户真正选中的模型）。
+ */
+export function isRetiredServerModelRef(
+  modelRef: string | undefined | null,
+  availableModelIds?: ReadonlySet<string> | null,
+): boolean {
+  const ref = modelRef?.trim() ?? '';
+  if (!ref || !availableModelIds || availableModelIds.size === 0) {
+    return false;
+  }
+  const slashIndex = ref.indexOf('/');
+  if (slashIndex < 0 || ref.slice(0, slashIndex) !== PROVIDER_LOBSTERAI_SERVER) {
+    return false;
+  }
+  return !availableModelIds.has(normalizeModelIdForFailover(ref));
+}
+
+/**
+ * 网关以"这个模型不在我能用的清单里"拒绝了一次 patch。
+ *
+ * `model not allowed: <provider>/<model>` 是引擎对 session model 的校验回执
+ * （sessions.patch → INVALID_REQUEST），2026-09-22 实测它出现在
+ * "model sync before chat.send" 这一步：配置热载已经完成，会话里那份旧模型
+ * 引用仍在往下发。对 auto 会话来说这是**换一个模型重试**的信号，不是要展示给
+ * 用户的错误（用户 2026-09-22 要求："auto 模式只要报错就自己换模型"）。
+ */
+export function isModelNotAllowedError(message: string | undefined | null): boolean {
+  return /model not allowed/i.test(message ?? '');
 }
 
 /**
