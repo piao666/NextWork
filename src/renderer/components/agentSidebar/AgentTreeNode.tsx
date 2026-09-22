@@ -345,11 +345,12 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
 
   return (
     <div className="space-y-1">
-      <div className={`group sticky top-9 ${isMenuOpen ? 'z-50' : 'z-20'} -ml-[6px] h-9 w-[calc(100%+12px)] rounded-lg bg-surface-raised`}>
+      <div className={`group sticky top-9 ${isMenuOpen ? 'z-50' : 'z-20'} -ml-[6px] h-9 w-[calc(100%+12px)] rounded-lg bg-transparent`}>
         <div
           role="treeitem"
           aria-level={1}
           aria-expanded={agent.isExpanded}
+          data-skin-agent-selected={isSelected ? 'true' : undefined}
           tabIndex={0}
           onClick={() => void handleAgentHeaderClick()}
           onKeyDown={(event) => {

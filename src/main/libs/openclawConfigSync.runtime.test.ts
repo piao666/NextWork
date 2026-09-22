@@ -359,6 +359,7 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(config.cron.skipMissedJobs).toBe(true);
     expect(config.cron.store).toBeUndefined();
     expect(config.cron.maxConcurrentRuns).toBeUndefined();
+    expect(config.agents.defaults.modelSelectionScope).toBe('session');
     expect(config.agents.defaults.cwd).toBe(path.resolve(mainAgentWorkingDirectory));
     expect(mainEntry.cwd).toBe(path.resolve(mainAgentWorkingDirectory));
   });
@@ -2168,8 +2169,8 @@ describe('OpenClawConfigSync runtime config output', () => {
 
   // 2026-09-17 月饼 PDF 案例：LobsterAI completions 路目录不带 maxTokens 时
   // 请求体缺 max_tokens，网关默认 8192 顶 → reasoning 挤占后工具调用截断。
-  // 兜底值 16384（网关实测 16384/32768 均 200，保守起步）。
-  test('LobsterAI completions models default to a 16384 output cap when no maxTokens is supplied', async () => {
+  // 兜底值 32768（网关实测可用，为长工具脚本保留足够输出空间）。
+  test('LobsterAI completions models default to a 32768 output cap when no maxTokens is supplied', async () => {
     const { OpenClawProviderId, ProviderName } = await import('../../shared/providers');
     const { buildProviderSelection } = await import('./openclawConfigSync');
 
@@ -2183,7 +2184,7 @@ describe('OpenClawConfigSync runtime config output', () => {
     });
 
     expect(selection.providerId).toBe(OpenClawProviderId.LobsteraiServer);
-    expect(selection.providerConfig.models[0].maxTokens).toBe(16_384);
+    expect(selection.providerConfig.models[0].maxTokens).toBe(32_768);
   });
 
   test('server-supplied maxTokens still overrides the LobsterAI completions default', async () => {

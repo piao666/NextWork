@@ -1,6 +1,10 @@
 import { describe, expect, test } from 'vitest';
 
-import { isTextEditingSafeShortcut, matchesShortcut } from './shortcuts';
+import {
+  isTextEditingSafeShortcut,
+  matchesShortcut,
+  matchesShortcutWhileEditing,
+} from './shortcuts';
 
 describe('isTextEditingSafeShortcut', () => {
   test('returns false for empty or missing bindings', () => {
@@ -35,5 +39,42 @@ describe('matchesShortcut', () => {
     } as unknown as KeyboardEvent;
 
     expect(matchesShortcut(event, 'Ctrl+Alt+E')).toBe(false);
+  });
+});
+
+describe('matchesShortcutWhileEditing', () => {
+  test('allows the default stop shortcut while a text field is focused', () => {
+    const event = {
+      key: '.',
+      code: 'Period',
+      ctrlKey: true,
+      altKey: false,
+      metaKey: false,
+      shiftKey: false,
+      getModifierState: () => false,
+    } as unknown as KeyboardEvent;
+
+    expect(matchesShortcutWhileEditing(event, 'CommandOrControl+.')).toBe(true);
+  });
+
+  test('rejects plain typing shortcuts and non-matching modified keys', () => {
+    const plainEvent = {
+      key: '.',
+      code: 'Period',
+      ctrlKey: false,
+      altKey: false,
+      metaKey: false,
+      shiftKey: false,
+      getModifierState: () => false,
+    } as unknown as KeyboardEvent;
+    const modifiedEvent = {
+      ...plainEvent,
+      key: ',',
+      code: 'Comma',
+      ctrlKey: true,
+    } as unknown as KeyboardEvent;
+
+    expect(matchesShortcutWhileEditing(plainEvent, '.')).toBe(false);
+    expect(matchesShortcutWhileEditing(modifiedEvent, 'CommandOrControl+.')).toBe(false);
   });
 });

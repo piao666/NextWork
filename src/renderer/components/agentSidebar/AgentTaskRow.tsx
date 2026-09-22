@@ -459,7 +459,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
             aria-label={pinLabel}
             title={pinLabel}
           >
-            <PushPinIcon slashed={!task.pinned} className="h-3.5 w-3.5" />
+            <PushPinIcon slashed={task.pinned} className="h-3.5 w-3.5" />
           </button>
         </div>
       )}

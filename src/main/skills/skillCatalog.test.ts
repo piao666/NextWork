@@ -24,6 +24,7 @@ describe('skill catalog', () => {
         description: 'Create videos | with React',
         filePath: 'C:\\skills\\remotion\\SKILL.md',
         modelVisible: true,
+        source: 'local',
       },
       {
         skillKey: 'missing-bin',
@@ -38,6 +39,7 @@ describe('skill catalog', () => {
         description: 'Generated',
         filePath: 'C:\\skills\\skill-catalog\\SKILL.md',
         modelVisible: true,
+        source: 'openclaw-extra',
       },
       {
         skillKey: 'missing-path',
@@ -86,5 +88,38 @@ describe('skill catalog', () => {
       .toContain(`name: ${SkillCatalog.Id}`);
     expect(fs.readFileSync(path.join(first.catalogDir, 'INDEX.md'), 'utf8'))
       .toContain('Word documents');
+  });
+
+  test('keeps the local source when duplicate skill keys differ only by case', () => {
+    const content = buildSkillCatalogIndex([
+      {
+        skillKey: 'weather',
+        name: 'NextWork weather',
+        description: 'Product weather skill',
+        filePath: 'C:\\NextWork\\SKILLs\\weather\\SKILL.md',
+        modelVisible: true,
+        source: 'local',
+      },
+      {
+        skillKey: 'Weather',
+        name: 'OpenClaw weather',
+        description: 'Bundled runtime weather skill',
+        filePath: 'C:\\OpenClaw\\skills\\weather\\SKILL.md',
+        modelVisible: true,
+        source: 'openclaw-bundled',
+      },
+      {
+        skillKey: 'openclaw-only',
+        name: 'OpenClaw-only skill',
+        description: 'A runtime skill with no NextWork duplicate',
+        filePath: 'C:\\OpenClaw\\skills\\openclaw-only\\SKILL.md',
+        modelVisible: true,
+        source: 'openclaw-bundled',
+      },
+    ]);
+
+    expect(content).toContain('NextWork weather');
+    expect(content).not.toContain('OpenClaw weather');
+    expect(content).toContain('OpenClaw-only skill');
   });
 });

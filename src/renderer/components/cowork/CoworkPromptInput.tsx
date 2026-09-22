@@ -5204,7 +5204,9 @@ const effectiveModelIsAvailable = useMemo(() => (
                         className="iconfont icon-Nw_icon_wenjianjia1 inline-flex h-4 w-4 shrink-0 items-center justify-center"
                         style={{ fontSize: 16, lineHeight: 1 }}
                       />
-                      <span className="min-w-0 truncate">{i18nService.t('folderAttachmentType')}</span>
+                      <span className="min-w-0 truncate">
+                        {truncatePath(workingDirectory, ContextLabelMaxLength.Folder)}
+                      </span>
                       <ChevronDownIcon className="h-3.5 w-3.5 shrink-0" />
                     </button>
                     <FolderSelectorPopover

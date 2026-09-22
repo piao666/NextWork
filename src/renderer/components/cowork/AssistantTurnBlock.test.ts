@@ -2,8 +2,9 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { expect, test } from 'vitest';
 
+import { i18nService } from '../../services/i18n';
 import type { CoworkMessage } from '../../types/cowork';
-import AssistantTurnBlock from './AssistantTurnBlock';
+import AssistantTurnBlock, { ActivityIndicator } from './AssistantTurnBlock';
 import type { ConversationTurn } from './messageDisplayUtils';
 
 test('system message file links resolve against the session working directory', () => {
@@ -53,4 +54,32 @@ test('system error message shows upstream 429 copy instead of balance copy', () 
 
   expect(html).toContain('访问流量太密集啦，短暂等待后重试，或者切换其他模型');
   expect(html).not.toContain('当前余额不足，请企业管理员充值后继续使用');
+});
+
+test('shows a descriptive request status instead of typing dots before activity arrives', () => {
+  const turn: ConversationTurn = {
+    id: 'turn-pending',
+    userMessage: null,
+    assistantItems: [],
+  };
+
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, {
+    turn,
+    showTypingIndicator: true,
+  }));
+
+  expect(html).toContain(i18nService.t('coworkActivityPreparingRequest'));
+  expect(html).toContain('data-pending-activity-status');
+  expect(html).not.toContain('animate-bounce');
+});
+
+test('shows the model response status instead of typing dots for a pending btw request', () => {
+  const html = renderToStaticMarkup(React.createElement(ActivityIndicator, {
+    fingerprint: 'btw-pending',
+    hasContent: false,
+  }));
+
+  expect(html).toContain(i18nService.t('coworkActivityWaitingForModel'));
+  expect(html).toContain('data-pending-activity-status');
+  expect(html).not.toContain('animate-bounce');
 });

@@ -785,16 +785,20 @@ const OpenClawFailureFinalText = {
   GenericRunFailure: 'Something went wrong while processing your request',
 } as const;
 
-// A critical tool-loop veto replaces the blocked tool's result with a
-// "CRITICAL: ... Session execution blocked ..." text and terminates the run,
-// which then surfaces OpenClaw's generic incomplete-turn copy. Both strings
-// come from the pinned OpenClaw runtime (agents loop detection + embedded
-// runner); re-verify them when bumping the runtime version.
-const OPENCLAW_TOOL_LOOP_BLOCKED_RESULT_PATTERN = /^CRITICAL: [\s\S]*Session execution blocked/;
+// A critical tool-loop veto can either terminate immediately or first return a
+// soft-veto result that tells the model the next repeat will end the run. Some
+// runtime builds then hit the turn tool-call limit before adding the hard-stop
+// suffix. Capture both shapes so the eventual incomplete-turn error retains
+// the real cause. Re-verify these strings when bumping the runtime version.
+const OPENCLAW_TOOL_LOOP_BLOCKED_RESULT_PATTERNS = [
+  /^CRITICAL: [\s\S]*Session execution blocked/,
+  /^CRITICAL: [\s\S]*so this call was blocked as [\s\S]*Repeating the same blocked call will end this run\./,
+] as const;
 const OPENCLAW_INCOMPLETE_TURN_TEXT = "Agent couldn't generate a response";
 
 export function isOpenClawToolLoopBlockedResultText(text: string): boolean {
-  return OPENCLAW_TOOL_LOOP_BLOCKED_RESULT_PATTERN.test(text.trim());
+  const normalized = text.trim();
+  return OPENCLAW_TOOL_LOOP_BLOCKED_RESULT_PATTERNS.some(pattern => pattern.test(normalized));
 }
 
 export function resolveOpenClawToolLoopErrorOverride(
@@ -920,9 +924,9 @@ type ActiveTurn = {
    */
   consecutiveToolErrorCount: number;
   /**
-   * Reason text of a critical tool-loop veto seen in this turn. The runtime
-   * ends such runs with its generic incomplete-turn copy, so this context is
-   * needed to surface an honest error message instead.
+   * Reason text of a critical tool-loop intervention seen in this turn. The
+   * runtime can later end such runs with its generic incomplete-turn copy, so
+   * this context is needed to surface an honest error message instead.
    */
   toolLoopBlockReason?: string;
   mediaStatusPollCountByToolCallId: Map<string, number>;
@@ -7559,10 +7563,10 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   }
 
   /**
-   * The runtime ends a critically tool-loop-vetoed run with its generic
+   * The runtime can end a critically tool-loop-intervened run with its generic
    * incomplete-turn copy, which reads like a model failure. When this turn saw
-   * a loop veto, surface an honest localized message instead and keep the veto
-   * reason in the technical detail for diagnosis.
+   * a loop intervention, surface an honest localized message instead and keep
+   * the reason in the technical detail for diagnosis.
    */
   private resolveTurnErrorMessageWithToolLoopContext(
     turn: ActiveTurn | undefined,

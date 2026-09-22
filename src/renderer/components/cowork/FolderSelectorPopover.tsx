@@ -49,6 +49,32 @@ interface FolderSelectorPopoverProps {
 
 const POPOVER_WIDTH = 224;
 const POPOVER_VIEWPORT_MARGIN = 8;
+const RECENT_FOLDERS_STORAGE_KEY = 'cowork.recentFolders';
+const RECENT_FOLDERS_LIMIT = 10;
+
+const readStoredRecentFolders = (): string[] => {
+  try {
+    const raw = window.localStorage.getItem(RECENT_FOLDERS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((folder): folder is string => typeof folder === 'string' && folder.trim().length > 0);
+  } catch {
+    return [];
+  }
+};
+
+const rememberRecentFolder = (folder: string): void => {
+  const trimmed = folder.trim();
+  if (!trimmed) return;
+  try {
+    const next = [trimmed, ...readStoredRecentFolders().filter(item => item !== trimmed)]
+      .slice(0, RECENT_FOLDERS_LIMIT);
+    window.localStorage.setItem(RECENT_FOLDERS_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // localStorage may be unavailable in private or restricted renderer contexts.
+  }
+};
 
 const FolderSelectorPopover: React.FC<FolderSelectorPopoverProps> = ({
   isOpen,
@@ -128,19 +154,34 @@ const FolderSelectorPopover: React.FC<FolderSelectorPopoverProps> = ({
             const serverFolders = await coworkService.getRecentCwds(10);
             const seen = new Set<string>();
             merged = [];
-            for (const folder of [...customRecentFolders, ...serverFolders]) {
+            for (const folder of [
+              ...customRecentFolders,
+              ...readStoredRecentFolders(),
+              ...serverFolders,
+            ]) {
               const trimmed = folder.trim();
               if (!trimmed || seen.has(trimmed)) continue;
               seen.add(trimmed);
               merged.push(trimmed);
             }
           } else {
-            merged = await coworkService.getRecentCwds(10);
+            const serverFolders = await coworkService.getRecentCwds(10);
+            const seen = new Set<string>();
+            merged = [];
+            for (const folder of [...readStoredRecentFolders(), ...serverFolders]) {
+              const trimmed = folder.trim();
+              if (!trimmed || seen.has(trimmed)) continue;
+              seen.add(trimmed);
+              merged.push(trimmed);
+            }
           }
           setRecentFolders(merged);
         } catch (error) {
           console.error('Failed to load recent folders:', error);
-          setRecentFolders(customRecentFolders ?? []);
+          setRecentFolders([
+            ...(customRecentFolders ?? []),
+            ...readStoredRecentFolders(),
+          ].filter((folder, index, folders) => folders.indexOf(folder) === index));
         } finally {
           setIsLoading(false);
         }
@@ -231,6 +272,7 @@ const FolderSelectorPopover: React.FC<FolderSelectorPopoverProps> = ({
           );
           return;
         }
+        rememberRecentFolder(result.path);
         onSelectFolder(result.path);
       }
     } catch (error) {
@@ -247,6 +289,7 @@ const FolderSelectorPopover: React.FC<FolderSelectorPopoverProps> = ({
       );
       return;
     }
+    rememberRecentFolder(path);
     onSelectFolder(path);
     onClose();
   };

@@ -474,6 +474,27 @@ export interface OpenClawSkillStatusEntry {
   modelVisible?: boolean;
 }
 
+const isBundledOpenClawSkill = (entry: OpenClawSkillStatusEntry): boolean => {
+  if (entry.bundled) return true;
+  const source = entry.source.trim().toLowerCase();
+  return source === 'bundled'
+    || source === 'openclaw-bundled'
+    || source === 'openclaw-custodian';
+};
+
+const buildOpenClawSkillCatalogEntries = (
+  entries: readonly OpenClawSkillStatusEntry[],
+): SkillCatalogEntry[] => entries
+  .filter(entry => entry.modelVisible === true)
+  .map(entry => ({
+    skillKey: entry.skillKey,
+    name: entry.name,
+    description: entry.description,
+    filePath: entry.filePath,
+    modelVisible: true,
+    source: isBundledOpenClawSkill(entry) ? 'openclaw-bundled' : 'openclaw-extra',
+  }));
+
 const SKILLS_DIR_NAME = 'SKILLs';
 const SKILL_FILE_NAME = 'SKILL.md';
 const SKILLS_CONFIG_FILE = 'skills.config.json';
@@ -527,6 +548,46 @@ const extractDescription = (content: string): string => {
 const normalizeFolderName = (name: string): string => {
   const normalized = name.replace(/[^a-zA-Z0-9-_]+/g, '-').replace(/^-+|-+$/g, '');
   return normalized || 'skill';
+};
+
+const normalizeSkillIdentity = (skillKey: string, fallbackId: string): string =>
+  (skillKey.trim() || fallbackId.trim()).toLowerCase();
+
+const reserveSkillIdentity = (
+  identities: Set<string>,
+  skillKey: string,
+  fallbackId: string,
+): boolean => {
+  const identity = normalizeSkillIdentity(skillKey, fallbackId);
+  if (identities.has(identity)) return false;
+  identities.add(identity);
+  return true;
+};
+
+type SkillIdentityCandidate = {
+  rootIndex: number;
+  exactIdMatch: boolean;
+};
+
+const shouldReplaceSkillIdentity = (
+  current: SkillIdentityCandidate | undefined,
+  candidate: SkillIdentityCandidate,
+): boolean => {
+  if (!current) return true;
+  if (candidate.exactIdMatch !== current.exactIdMatch) return candidate.exactIdMatch;
+  return candidate.rootIndex > current.rootIndex;
+};
+
+const readSkillDirIdentity = (skillDir: string): { id: string; skillKey: string } => {
+  const id = path.basename(skillDir);
+  try {
+    const raw = fs.readFileSync(path.join(skillDir, SKILL_FILE_NAME), 'utf8');
+    const { frontmatter } = parseFrontmatter(raw);
+    const skillKey = String(frontmatter.name || '').trim() || id;
+    return { id, skillKey };
+  } catch {
+    return { id, skillKey: id };
+  }
 };
 
 const isZipFile = (filePath: string): boolean => path.extname(filePath).toLowerCase() === '.zip';
@@ -1592,18 +1653,31 @@ export class SkillManager {
         description: skill.descriptionZh?.trim() || skill.description,
         filePath: skill.skillPath,
         modelVisible: true,
+        source: 'local' as const,
       }));
     this.writeSkillCatalogEntries(entries);
   }
 
   syncSkillCatalogFromOpenClaw(entries: readonly OpenClawSkillStatusEntry[]): void {
-    this.writeSkillCatalogEntries(entries.map(entry => ({
-      skillKey: entry.skillKey,
-      name: entry.name,
-      description: entry.description,
-      filePath: entry.filePath,
-      modelVisible: entry.modelVisible === true,
-    })));
+    const modelVisibilityByKey = new Map<string, boolean>();
+    for (const entry of entries) {
+      const key = normalizeSkillIdentity(entry.skillKey, path.basename(entry.baseDir));
+      if (!key || entry.modelVisible === undefined) continue;
+      const previous = modelVisibilityByKey.get(key);
+      modelVisibilityByKey.set(key, previous === true || entry.modelVisible === true);
+    }
+    const localEntries = this.listSkills()
+      .filter(skill => skill.id !== SkillCatalog.Id && skill.enabled && skill.skillPath.trim())
+      .map(skill => ({
+        skillKey: skill.skillKey,
+        name: skill.nameZh?.trim() || skill.name,
+        description: skill.descriptionZh?.trim() || skill.description,
+        filePath: skill.skillPath,
+        modelVisible: modelVisibilityByKey.get(normalizeSkillIdentity(skill.skillKey, skill.id)) ?? true,
+        source: 'local' as const,
+      }));
+    const openClawEntries = buildOpenClawSkillCatalogEntries(entries);
+    this.writeSkillCatalogEntries([...localEntries, ...openClawEntries]);
   }
 
   getSkillCatalogEntryCount(): number {
@@ -1919,9 +1993,9 @@ export class SkillManager {
     const orderedRoots = roots.filter(root => root !== primaryRoot).concat(primaryRoot);
     const defaults = this.loadSkillsDefaults(roots);
     const builtInSkillIds = this.listBuiltInSkillIds();
-    const skillMap = new Map<string, SkillRecord>();
+    const skillMap = new Map<string, { skill: SkillRecord; rootIndex: number; exactIdMatch: boolean }>();
 
-    orderedRoots.forEach(root => {
+    orderedRoots.forEach((root, rootIndex) => {
       if (!fs.existsSync(root)) return;
       const skillDirs = listSkillDirs(root);
       skillDirs.forEach(dir => {
@@ -1931,11 +2005,20 @@ export class SkillManager {
         }
         const skill = this.parseSkillDir(dir, state, defaults, builtInSkillIds.has(skillId) || this.pluginSkillIds.has(skillId));
         if (!skill) return;
-        skillMap.set(skill.id, skill);
+        const identity = normalizeSkillIdentity(skill.skillKey, skill.id);
+        const candidate = {
+          skill,
+          rootIndex,
+          exactIdMatch: skill.id.toLowerCase() === identity,
+        };
+        const current = skillMap.get(identity);
+        if (shouldReplaceSkillIdentity(current, candidate)) {
+          skillMap.set(identity, candidate);
+        }
       });
     });
 
-    const skills = Array.from(skillMap.values());
+    const skills = Array.from(skillMap.values(), entry => entry.skill);
 
     skills.sort((a, b) => {
       const orderA = defaults[a.id]?.order ?? 999;
@@ -1987,7 +2070,9 @@ export class SkillManager {
   }): { skills: Array<{ name: string; description: string; skillKey: string; baseDir: string; disabled?: boolean }>; error?: string } {
     try {
       const existing = this.listSkills();
-      const existingIds = new Set(existing.map(s => s.id));
+      const existingIdentities = new Set(
+        existing.map(skill => normalizeSkillIdentity(skill.skillKey, skill.id)),
+      );
       const skillsRoot = this.getSkillsRoot();
 
       const newSkills = report.skills.filter(entry => {
@@ -1997,7 +2082,7 @@ export class SkillManager {
         const normalizedRoot = path.resolve(skillsRoot);
         if (normalizedBaseDir.startsWith(normalizedRoot)) return false;
         const id = entry.skillKey || path.basename(entry.baseDir);
-        if (existingIds.has(id)) return false;
+        if (existingIdentities.has(normalizeSkillIdentity(entry.skillKey, id))) return false;
         return true;
       });
 
@@ -2360,7 +2445,15 @@ export class SkillManager {
 
       // Safe or scan failed — install directly
       console.log(`[SkillManager] Skill is safe (or scan failed), installing directly`);
+      const installedIdentities = new Set(
+        this.listSkills().map(skill => normalizeSkillIdentity(skill.skillKey, skill.id)),
+      );
       for (const skillDir of skillDirs) {
+        const { id: sourceId, skillKey } = readSkillDirIdentity(skillDir);
+        if (!reserveSkillIdentity(installedIdentities, skillKey, sourceId)) {
+          console.log('[skills] Skipping duplicate skill install for key "%s" from %s', skillKey, skillDir);
+          continue;
+        }
         const folderName = normalizeFolderName(path.basename(skillDir));
         let targetDir = resolveWithin(root, folderName);
         let suffix = 1;
@@ -2660,7 +2753,15 @@ export class SkillManager {
       }
     } else {
       // Fresh install path: find unique directory name
+      const installedIdentities = new Set(
+        this.listSkills().map(skill => normalizeSkillIdentity(skill.skillKey, skill.id)),
+      );
       for (const skillDir of pending.skillDirs) {
+        const { id: sourceId, skillKey } = readSkillDirIdentity(skillDir);
+        if (!reserveSkillIdentity(installedIdentities, skillKey, sourceId)) {
+          console.log('[skills] Skipping duplicate pending install for key "%s" from %s', skillKey, skillDir);
+          continue;
+        }
         const folderName = normalizeFolderName(path.basename(skillDir));
         let targetDir = resolveWithin(pending.root, folderName);
         let suffix = 1;
@@ -3582,4 +3683,8 @@ export const __skillManagerTestUtils = {
   sanitizeZipEntryPermissions,
   getSkillScriptRuntimeCandidates,
   shouldRefreshBundledSkill,
+  normalizeSkillIdentity,
+  reserveSkillIdentity,
+  shouldReplaceSkillIdentity,
+  buildOpenClawSkillCatalogEntries,
 };

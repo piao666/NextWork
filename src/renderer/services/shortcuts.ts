@@ -195,6 +195,11 @@ export const matchesShortcut = (event: KeyboardEvent, shortcut?: string): boolea
   return true;
 };
 
+export const matchesShortcutWhileEditing = (
+  event: KeyboardEvent,
+  shortcut?: string,
+): boolean => isTextEditingSafeShortcut(shortcut) && matchesShortcut(event, shortcut);
+
 const formatKeyForDisplay = (key: string): string => {
   const normalized = normalizeKey(key);
   const displayKeyMap: Record<string, string> = {

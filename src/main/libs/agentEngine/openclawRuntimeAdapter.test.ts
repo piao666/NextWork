@@ -1001,6 +1001,10 @@ const TOOL_LOOP_SOFT_VETO_TEXT =
   + 'so this call was blocked as a stuck polling loop. Wait significantly longer before checking '
   + 'again, try a different approach, or report the current status to the user. '
   + 'Repeating the same blocked call will end this run.';
+const TOOL_LOOP_GENERIC_SOFT_VETO_TEXT =
+  'CRITICAL: Called exec with identical arguments and identical outcomes 10 times, '
+  + 'so this call was blocked as a repetition loop. Change the arguments or approach, '
+  + 'or report the current status to the user. Repeating the same blocked call will end this run.';
 const TOOL_LOOP_ESCALATED_VETO_TEXT =
   `${TOOL_LOOP_SOFT_VETO_TEXT} Session execution blocked to prevent resource waste.`;
 
@@ -1011,9 +1015,10 @@ test('isOpenClawToolLoopBlockedResultText matches critical loop vetoes only', ()
   expect(isOpenClawToolLoopBlockedResultText(`  ${TOOL_LOOP_POLL_BLOCK_TEXT}  `)).toBe(true);
   expect(isOpenClawToolLoopBlockedResultText(TOOL_LOOP_ESCALATED_VETO_TEXT)).toBe(true);
 
-  // Soft vetoes leave the run alive, so they must not arm the terminated-turn
-  // error override.
-  expect(isOpenClawToolLoopBlockedResultText(TOOL_LOOP_SOFT_VETO_TEXT)).toBe(false);
+  // Soft vetoes can still be followed by a generic incomplete turn when the
+  // model keeps repeating or reaches the tool-call cap. Preserve their cause.
+  expect(isOpenClawToolLoopBlockedResultText(TOOL_LOOP_SOFT_VETO_TEXT)).toBe(true);
+  expect(isOpenClawToolLoopBlockedResultText(TOOL_LOOP_GENERIC_SOFT_VETO_TEXT)).toBe(true);
 
   // Warnings and normal tool output must not be treated as a blocking veto.
   expect(isOpenClawToolLoopBlockedResultText(
@@ -1037,6 +1042,17 @@ test('resolveOpenClawToolLoopErrorOverride rewrites the generic incomplete-turn 
   // The technical detail keeps both the original copy and the veto reason.
   expect(override?.detailRawErrorMessage).toContain("Agent couldn't generate a response");
   expect(override?.detailRawErrorMessage).toContain(TOOL_LOOP_POLL_BLOCK_TEXT);
+});
+
+test('resolveOpenClawToolLoopErrorOverride handles the diagnostic soft-veto shape', () => {
+  const override = resolveOpenClawToolLoopErrorOverride(
+    TOOL_LOOP_GENERIC_SOFT_VETO_TEXT,
+    OPENCLAW_INCOMPLETE_TURN_ERROR_TEXT,
+  );
+
+  expect(override?.errorMessage).toBe(t('coworkErrorToolLoopBlocked'));
+  expect(override?.errorMessage).not.toBe('coworkErrorToolLoopBlocked');
+  expect(override?.detailRawErrorMessage).toContain(TOOL_LOOP_GENERIC_SOFT_VETO_TEXT);
 });
 
 test('resolveOpenClawToolLoopErrorOverride leaves unrelated errors untouched', () => {

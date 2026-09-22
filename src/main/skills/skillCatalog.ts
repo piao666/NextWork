@@ -9,6 +9,13 @@ export type SkillCatalogEntry = {
   description: string;
   filePath: string;
   modelVisible: boolean;
+  source?: 'local' | 'openclaw-extra' | 'openclaw-bundled';
+};
+
+const SOURCE_PRIORITY: Record<NonNullable<SkillCatalogEntry['source']>, number> = {
+  local: 0,
+  'openclaw-extra': 1,
+  'openclaw-bundled': 2,
 };
 
 const SKILL_CATALOG_CONTENT = `---
@@ -50,11 +57,26 @@ function collectVisibleEntries(entries: readonly SkillCatalogEntry[]) {
       name: normalizeInlineText(entry.name || entry.skillKey, 120),
       description: normalizeInlineText(entry.description, 240),
       filePath: normalizeSkillPath(entry.filePath),
+      source: entry.source,
     }))
     .filter(entry => entry.skillKey && entry.filePath)
     .sort((left, right) => left.skillKey.localeCompare(right.skillKey, 'en'));
 
-  return Array.from(new Map(visible.map(entry => [entry.skillKey, entry])).values());
+  const unique = new Map<string, typeof visible[number]>();
+  for (const entry of visible) {
+    const key = entry.skillKey.toLowerCase();
+    const current = unique.get(key);
+    if (!current) {
+      unique.set(key, entry);
+      continue;
+    }
+    const currentSource = SOURCE_PRIORITY[current.source ?? 'local'];
+    const candidateSource = SOURCE_PRIORITY[entry.source ?? 'local'];
+    if (candidateSource < currentSource) {
+      unique.set(key, entry);
+    }
+  }
+  return [...unique.values()];
 }
 
 export function buildSkillCatalogIndex(entries: readonly SkillCatalogEntry[]): string {

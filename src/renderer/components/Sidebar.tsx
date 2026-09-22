@@ -769,7 +769,7 @@ const Sidebar: React.FC<SidebarProps> = ({
       >
       <div className={showHeaderRow ? 'pb-4' : 'pb-4 pt-[46px]'}>
         {showHeaderRow && (
-          <div className="draggable sidebar-header-drag h-[78px] px-3 pt-5">
+          <div data-skin-sidebar-header="true" className="draggable sidebar-header-drag h-[78px] px-3 pt-5">
             <div className={`flex h-4 items-center justify-end gap-2 ${isMac ? 'pl-[68px]' : ''}`}>
               <button
                 type="button"

@@ -1498,10 +1498,10 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
             });
             setSelectedMarketplaceSkill(null);
           }}
-          overlayClassName="fixed inset-0 z-50 flex items-center justify-center bg-black/60"
-          className="w-full max-w-md mx-4 rounded-2xl bg-surface border border-border shadow-2xl p-6"
+          overlayClassName="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+          className="flex max-h-[calc(100dvh-2rem)] w-full max-w-md flex-col overflow-hidden rounded-2xl border border-border bg-surface p-6 shadow-2xl"
         >
-            <div className="flex items-start justify-between mb-4">
+            <div className="mb-4 flex flex-shrink-0 items-start justify-between">
               <div className="flex items-center gap-3 min-w-0">
                 <div className="w-10 h-10 rounded-lg flex items-center justify-center flex-shrink-0" style={{ background: 'rgba(0, 135, 255, 0.1)' }}>
                   <i className="iconfont icon-ico_jineng" style={{ fontSize: 20, color: '#0087FF' }} />
@@ -1531,79 +1531,83 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
               </button>
             </div>
 
-            <p className="text-sm text-secondary mb-4">
-              {skillService.getMarketplaceSkillLocalizedDescription(selectedMarketplaceSkill)}
-            </p>
+            <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain pr-1">
+              <p className="mb-4 break-words text-sm text-secondary">
+                {skillService.getMarketplaceSkillLocalizedDescription(selectedMarketplaceSkill)}
+              </p>
 
-            <div className="space-y-2 mb-5">
-              {selectedMarketplaceSkill.version && (
-                <div className="flex items-center text-xs">
-                  <span className="w-16 flex-shrink-0 text-secondary">{i18nService.t('skillDetailVersion')}</span>
-                  <span className="px-1.5 py-0.5 rounded bg-surface-raised text-foreground font-medium">
-                    v{selectedMarketplaceSkill.version}
-                  </span>
-                </div>
-              )}
-              {selectedMarketplaceSkill.source?.from && (
-                <div className="flex items-center text-xs">
-                  <span className="w-16 flex-shrink-0 text-secondary">{i18nService.t('skillDetailSource')}</span>
-                  <span className="px-1.5 py-0.5 rounded bg-surface-raised text-foreground font-medium">
-                    {resolveSkillSourceFromSync(selectedMarketplaceSkill.source.from)}
-                  </span>
-                  {selectedMarketplaceSkill.source.author && !hasYoudaoSkillText(selectedMarketplaceSkill.source.author) && (
-                    <span className="ml-1.5 px-1.5 py-0.5 rounded bg-surface-raised text-foreground font-medium">
-                      {sanitizeUserFacingSkillText(selectedMarketplaceSkill.source.author)}
+              <div className="mb-5 space-y-2">
+                {selectedMarketplaceSkill.version && (
+                  <div className="flex items-center text-xs">
+                    <span className="w-16 flex-shrink-0 text-secondary">{i18nService.t('skillDetailVersion')}</span>
+                    <span className="px-1.5 py-0.5 rounded bg-surface-raised text-foreground font-medium">
+                      v{selectedMarketplaceSkill.version}
                     </span>
-                  )}
-                </div>
-              )}
-              {isUsableSourceUrl(selectedMarketplaceSkill.source?.url) && (
-                <div className="flex items-start text-xs">
-                  <span className="w-16 flex-shrink-0 text-secondary pt-0.5">URL</span>
-                  <button
-                    type="button"
-                    className="text-primary hover:underline break-all text-left"
-                    onClick={(e) => { e.stopPropagation(); window.electron.shell.openExternal(selectedMarketplaceSkill.source.url); }}
-                  >
-                    {sanitizeUserFacingSkillText(selectedMarketplaceSkill.source.url)}
-                  </button>
-                </div>
-              )}
+                  </div>
+                )}
+                {selectedMarketplaceSkill.source?.from && (
+                  <div className="flex items-center text-xs">
+                    <span className="w-16 flex-shrink-0 text-secondary">{i18nService.t('skillDetailSource')}</span>
+                    <span className="px-1.5 py-0.5 rounded bg-surface-raised text-foreground font-medium">
+                      {resolveSkillSourceFromSync(selectedMarketplaceSkill.source.from)}
+                    </span>
+                    {selectedMarketplaceSkill.source.author && !hasYoudaoSkillText(selectedMarketplaceSkill.source.author) && (
+                      <span className="ml-1.5 px-1.5 py-0.5 rounded bg-surface-raised text-foreground font-medium">
+                        {sanitizeUserFacingSkillText(selectedMarketplaceSkill.source.author)}
+                      </span>
+                    )}
+                  </div>
+                )}
+                {isUsableSourceUrl(selectedMarketplaceSkill.source?.url) && (
+                  <div className="flex items-start text-xs">
+                    <span className="w-16 flex-shrink-0 text-secondary pt-0.5">URL</span>
+                    <button
+                      type="button"
+                      className="min-w-0 break-all text-left text-primary hover:underline"
+                      onClick={(e) => { e.stopPropagation(); window.electron.shell.openExternal(selectedMarketplaceSkill.source.url); }}
+                    >
+                      {sanitizeUserFacingSkillText(selectedMarketplaceSkill.source.url)}
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
 
-            {(() => {
-              const status = getSkillInstallStatus(selectedMarketplaceSkill);
-              if (status === 'update_available' && hasSkillDownloadUrl(selectedMarketplaceSkill)) {
-                const installedVer = getInstalledVersion(selectedMarketplaceSkill.id);
-                return (
+            <div className="flex-shrink-0">
+              {(() => {
+                const status = getSkillInstallStatus(selectedMarketplaceSkill);
+                if (status === 'update_available' && hasSkillDownloadUrl(selectedMarketplaceSkill)) {
+                  const installedVer = getInstalledVersion(selectedMarketplaceSkill.id);
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => handleUpgradeSkill(selectedMarketplaceSkill)}
+                      disabled={upgradeState?.isActive === true}
+                      className="w-full py-2.5 rounded-xl bg-amber-500 text-white text-sm font-medium hover:bg-amber-600 transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-1.5"
+                    >
+                      {i18nService.t('skillUpgrade')} v{installedVer} → v{selectedMarketplaceSkill.version}
+                    </button>
+                  );
+                }
+                if (status === 'installed') {
+                  return (
+                    <div className="flex items-center justify-center gap-1.5 py-2.5 rounded-xl bg-green-500/10 text-green-600 dark:text-green-400 text-sm font-medium">
+                      {i18nService.t('skillAlreadyInstalled')}
+                    </div>
+                  );
+                }
+                return !readOnly ? (
                   <button
                     type="button"
-                    onClick={() => handleUpgradeSkill(selectedMarketplaceSkill)}
-                    disabled={upgradeState?.isActive === true}
-                    className="w-full py-2.5 rounded-xl bg-amber-500 text-white text-sm font-medium hover:bg-amber-600 transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-1.5"
+                    onClick={() => handleInstallMarketplaceSkill(selectedMarketplaceSkill)}
+                    disabled={installingSkillId !== null}
+                    className="w-full py-2.5 rounded-xl bg-[#294AFB] text-white text-sm font-medium hover:bg-[#1E3FD9] transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-1.5"
                   >
-                    {i18nService.t('skillUpgrade')} v{installedVer} → v{selectedMarketplaceSkill.version}
+                    {installingSkillId === selectedMarketplaceSkill.id ? i18nService.t('skillInstalling') : i18nService.t('skillInstall')}
                   </button>
-                );
-              }
-              if (status === 'installed') {
-                return (
-                  <div className="flex items-center justify-center gap-1.5 py-2.5 rounded-xl bg-green-500/10 text-green-600 dark:text-green-400 text-sm font-medium">
-                    {i18nService.t('skillAlreadyInstalled')}
-                  </div>
-                );
-              }
-              return !readOnly ? (
-                <button
-                  type="button"
-                  onClick={() => handleInstallMarketplaceSkill(selectedMarketplaceSkill)}
-                  disabled={installingSkillId !== null}
-                  className="w-full py-2.5 rounded-xl bg-[#294AFB] text-white text-sm font-medium hover:bg-[#1E3FD9] transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-1.5"
-                >
-                  {installingSkillId === selectedMarketplaceSkill.id ? i18nService.t('skillInstalling') : i18nService.t('skillInstall')}
-                </button>
-              ) : null;
-            })()}
+                ) : null;
+              })()}
+            </div>
         </Modal>
       , document.body)}
 
@@ -1620,10 +1624,10 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
             });
             setSelectedSkill(null);
           }}
-          overlayClassName="fixed inset-0 z-50 flex items-center justify-center bg-black/60"
-          className="w-full max-w-md mx-4 rounded-2xl bg-surface border border-border shadow-2xl p-6"
+          overlayClassName="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+          className="flex max-h-[calc(100dvh-2rem)] w-full max-w-md flex-col overflow-hidden rounded-2xl border border-border bg-surface p-6 shadow-2xl"
         >
-            <div className="flex items-start justify-between mb-4">
+            <div className="mb-4 flex flex-shrink-0 items-start justify-between">
               <div className="flex items-center gap-3 min-w-0">
                 <div className="w-10 h-10 rounded-lg flex items-center justify-center flex-shrink-0" style={{ background: 'rgba(0, 135, 255, 0.1)' }}>
                   <i className="iconfont icon-ico_jineng" style={{ fontSize: 20, color: '#0087FF' }} />
@@ -1653,59 +1657,61 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
               </button>
             </div>
 
-            <p className="text-sm text-secondary mb-4">
-              {resolveInstalledSkillDescriptionSync(skillService.getLocalizedSkillDescription(selectedSkill.id, selectedSkill.name, selectedSkill.description, selectedSkill.descriptionZh))}
-            </p>
+            <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain pr-1">
+              <p className="mb-4 break-words text-sm text-secondary">
+                {resolveInstalledSkillDescriptionSync(skillService.getLocalizedSkillDescription(selectedSkill.id, selectedSkill.name, selectedSkill.description, selectedSkill.descriptionZh))}
+              </p>
 
-            <div className="space-y-2 mb-5">
-              {(() => {
-                const mp = marketplaceSkills.find(m => m.id === selectedSkill.id);
-                return (
-                  <>
-                    {selectedSkill.isOfficial && (
-                      <div className="flex items-center text-xs">
-                        <span className="w-16 flex-shrink-0 text-secondary">{i18nService.t('skillDetailSource')}</span>
-                        <span className="px-1.5 py-0.5 rounded bg-primary-muted text-primary font-medium">
-                          {i18nService.t('official')}
-                        </span>
-                        {mp?.source?.author && !hasYoudaoSkillText(mp.source.author) && (
-                          <span className="ml-1.5 px-1.5 py-0.5 rounded bg-surface-raised text-foreground font-medium">
-                            {sanitizeUserFacingSkillText(mp.source.author)}
+              <div className="mb-5 space-y-2">
+                {(() => {
+                  const mp = marketplaceSkills.find(m => m.id === selectedSkill.id);
+                  return (
+                    <>
+                      {selectedSkill.isOfficial && (
+                        <div className="flex items-center text-xs">
+                          <span className="w-16 flex-shrink-0 text-secondary">{i18nService.t('skillDetailSource')}</span>
+                          <span className="px-1.5 py-0.5 rounded bg-primary-muted text-primary font-medium">
+                            {i18nService.t('official')}
                           </span>
-                        )}
-                      </div>
-                    )}
-                    {!selectedSkill.isOfficial && mp?.source?.from && (
-                      <div className="flex items-center text-xs">
-                        <span className="w-16 flex-shrink-0 text-secondary">{i18nService.t('skillDetailSource')}</span>
-                        <span className="px-1.5 py-0.5 rounded bg-surface-raised text-foreground font-medium">
-                          {resolveSkillSourceFromSync(mp.source.from)}
-                        </span>
-                        {mp.source.author && !hasYoudaoSkillText(mp.source.author) && (
-                          <span className="ml-1.5 px-1.5 py-0.5 rounded bg-surface-raised text-foreground font-medium">
-                            {sanitizeUserFacingSkillText(mp.source.author)}
+                          {mp?.source?.author && !hasYoudaoSkillText(mp.source.author) && (
+                            <span className="ml-1.5 px-1.5 py-0.5 rounded bg-surface-raised text-foreground font-medium">
+                              {sanitizeUserFacingSkillText(mp.source.author)}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                      {!selectedSkill.isOfficial && mp?.source?.from && (
+                        <div className="flex items-center text-xs">
+                          <span className="w-16 flex-shrink-0 text-secondary">{i18nService.t('skillDetailSource')}</span>
+                          <span className="px-1.5 py-0.5 rounded bg-surface-raised text-foreground font-medium">
+                            {resolveSkillSourceFromSync(mp.source.from)}
                           </span>
-                        )}
-                      </div>
-                    )}
-                    {isUsableSourceUrl(mp?.source?.url) && (
-                      <div className="flex items-start text-xs">
-                        <span className="w-16 flex-shrink-0 text-secondary pt-0.5">URL</span>
-                        <button
-                          type="button"
-                          className="text-primary hover:underline break-all text-left"
-                          onClick={(e) => { e.stopPropagation(); window.electron.shell.openExternal(mp.source.url); }}
-                        >
-                          {sanitizeUserFacingSkillText(mp.source.url)}
-                        </button>
-                      </div>
-                    )}
-                  </>
-                );
-              })()}
+                          {mp.source.author && !hasYoudaoSkillText(mp.source.author) && (
+                            <span className="ml-1.5 px-1.5 py-0.5 rounded bg-surface-raised text-foreground font-medium">
+                              {sanitizeUserFacingSkillText(mp.source.author)}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                      {isUsableSourceUrl(mp?.source?.url) && (
+                        <div className="flex items-start text-xs">
+                          <span className="w-16 flex-shrink-0 text-secondary pt-0.5">URL</span>
+                          <button
+                            type="button"
+                            className="min-w-0 break-all text-left text-primary hover:underline"
+                            onClick={(e) => { e.stopPropagation(); window.electron.shell.openExternal(mp.source.url); }}
+                          >
+                            {sanitizeUserFacingSkillText(mp.source.url)}
+                          </button>
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
+              </div>
             </div>
 
-            <div className="flex items-center justify-between">
+            <div className="flex flex-shrink-0 items-center justify-between">
               {!readOnly && !selectedSkill.isBuiltIn ? (
                 <button
                   type="button"
