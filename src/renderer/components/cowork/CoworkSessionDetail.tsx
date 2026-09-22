@@ -5959,7 +5959,7 @@ if (isAgentBrowserPreviewTabOpen) {
           onScroll={handleMessagesScroll}
           onWheel={handleMessagesWheel}
           onMouseUp={handleAssistantTextSelection}
-          className="relative h-full min-h-0 overflow-y-auto pt-3"
+          className="cowork-scrollbar relative h-full min-h-0 overflow-y-auto pt-3"
           style={{ scrollbarGutter: 'stable both-edges' }}
         >
           {selectedTextAction && (
@@ -6107,10 +6107,10 @@ if (isAgentBrowserPreviewTabOpen) {
 
         {railTooltip && railTooltipItem && createPortal(
           <div
-            className={`fixed z-[100] px-3.5 py-2 text-[13px] leading-snug pointer-events-none overflow-hidden
-              shadow-[0_2px_12px_rgba(0,0,0,0.12)]
-              border dark:shadow-[0_2px_12px_rgba(0,0,0,0.4)]
-              rounded-xl bg-neutral-50 border-neutral-200/80 dark:bg-neutral-800 dark:border-neutral-700`}
+            className={`fixed z-[100] flex flex-col gap-1 p-4 pointer-events-none overflow-hidden
+              rounded-2xl bg-white
+              shadow-[0_4px_12px_0_rgba(0,0,0,0.08)]
+              dark:bg-neutral-800 dark:shadow-[0_4px_12px_0_rgba(0,0,0,0.4)]`}
             style={{
               top: railTooltip.top,
               right: railTooltip.right,
@@ -6119,7 +6119,7 @@ if (isAgentBrowserPreviewTabOpen) {
             }}
           >
             <div
-              className="text-[13px] font-semibold text-neutral-900 dark:text-neutral-100"
+              className="text-sm font-medium leading-6 text-black dark:text-neutral-100"
               style={{
                 display: '-webkit-box',
                 WebkitLineClamp: 1,
@@ -6132,7 +6132,7 @@ if (isAgentBrowserPreviewTabOpen) {
             </div>
             {railTooltipSummary && (
               <div
-                className="mt-1 text-[13px] text-neutral-600 dark:text-neutral-300"
+                className="text-xs leading-5 text-[#585858] dark:text-neutral-300"
                 style={{
                   display: '-webkit-box',
                   WebkitLineClamp: 2,
