@@ -254,6 +254,11 @@ body {
   margin: 0;
 }
 
+.cowork-home-main-layout .cowork-home-heading .cowork-home-avatar-custom {
+  width: 48px;
+  height: 48px;
+}
+
 .cowork-home-main-layout .cowork-home-heading .cowork-home-emoji-avatar {
   font-size: 3.75rem;
 }

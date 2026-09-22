@@ -7,7 +7,7 @@ import {
   PauseCircleIcon,
   PlayCircleIcon,
 } from '@heroicons/react/24/outline';
-import { ArrowUpIcon, FolderIcon } from '@heroicons/react/24/solid';
+import { ArrowUpIcon } from '@heroicons/react/24/solid';
 import { AuthSubscriptionStatus } from '@shared/auth/constants';
 import {
   BrowserAnnotationAnchorKind,
@@ -66,7 +66,7 @@ import {
   reportYdAnalyzer,
 } from '../../services/logReporter';
 import { getOnboardingErrorCode, reportOnboardingAction } from '../../services/onboardingAnalytics';
-import { resolveLocalizedText, skillService } from '../../services/skill';
+import { resolveInstalledSkillNameSync, resolveLocalizedText, skillService } from '../../services/skill';
 import { RootState, store } from '../../store';
 import { selectDraftPrompts } from '../../store/selectors/coworkSelectors';
 import {
@@ -123,7 +123,6 @@ import EditIcon from '../icons/EditIcon';
 import GoalIcon from '../icons/GoalIcon';
 import PaperClipIcon from '../icons/PaperClipIcon';
 import PlanModeIcon from '../icons/PlanModeIcon';
-import SidebarKitsIcon from '../icons/SidebarKitsIcon';
 import TaskPauseIcon from '../icons/TaskPauseIcon';
 import TrashIcon from '../icons/TrashIcon';
 import XMarkIcon from '../icons/XMarkIcon';
@@ -135,7 +134,7 @@ import ModelSelector, {
   type ModelSelectorChangeMeta,
   ModelSelectorGroup,
 } from '../ModelSelector';
-import { ActiveSkillBadge, SkillsPopover } from '../skills';
+import { SkillsPopover } from '../skills';
 import Tooltip, { TooltipPosition } from '../ui/Tooltip';
 import AgentContextAvatar, { type AgentSelectorOption } from './AgentContextAvatar';
 import {
@@ -151,6 +150,7 @@ import { CoworkUiEvent } from './constants';
 import FolderSelectorPopover from './FolderSelectorPopover';
 import { getCaretPixelPosition } from './getCaretPosition';
 import { isImageAttachmentLike, shouldShowImageVisionHint } from './imageVisionHint';
+import InlineSkillEditor, { type InlineSkillEditorHandle } from './InlineSkillEditor';
 import MediaMentionPicker from './MediaMentionPicker';
 import {
   buildMediaMentionSegments,
@@ -448,6 +448,8 @@ const ContextLabelMaxLength = {
 
 const READ_ONLY_CONTEXT_COMPACT_WIDTH = 168;
 const LARGE_TOOLBAR_COMPACT_WIDTH = 520;
+const LARGE_PROMPT_SURFACE_CLASS = 'relative z-10 flex min-h-[140px] max-h-[320px] flex-col overflow-hidden rounded-2xl border border-[#EBEBEB] bg-surface shadow-[0px_4px_10px_0px_rgba(0,0,0,0.02)] dark:border-border';
+const LARGE_PROMPT_CONTEXT_FOOTER_CLASS = '-mt-2 min-h-10 rounded-b-2xl bg-black/[0.035] px-4 pb-2 pt-3.5 dark:bg-white/[0.05]';
 // Fixed textarea height while it holds quick-action template text (~7 lines
 // at 22px line-height plus padding). Shorter than maxHeight so the shortest
 // templates don't leave a large blank area; longer templates scroll inside.
@@ -765,14 +767,20 @@ function KitsMenuEntry({
           setIsOpen(true);
         }}
         onMouseLeave={scheduleClose}
-        className="flex w-full items-center gap-2.5 h-[40px] py-2.5 px-2 text-left text-sm text-foreground transition-colors rounded-lg hover:bg-[#F0F1F4] dark:hover:bg-[#242830]"
+        className={`flex h-8 w-full items-center gap-2 rounded-lg px-2 text-left text-sm text-[#181818] transition-colors hover:bg-[rgba(225,227,232,0.5)] dark:text-[#f5f5f5] dark:hover:bg-[#242830] ${
+          isOpen ? 'bg-[rgba(225,227,232,0.5)] dark:bg-[#242830]' : ''
+        }`}
         role="menuitem"
         aria-haspopup="menu"
         aria-expanded={isOpen}
       >
-        <SidebarKitsIcon className="h-5 w-5 shrink-0 text-secondary" />
+        <i
+          aria-hidden="true"
+          className="iconfont icon-NW_icon_zhuanjiataojian inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center text-[#181818] dark:text-[#f5f5f5]"
+          style={{ fontSize: 14, lineHeight: 1 }}
+        />
         <span className="min-w-0 flex-1 truncate">{i18nService.t('kits')}</span>
-        <ChevronRightIcon className="h-4 w-4 shrink-0 text-secondary" />
+        <ChevronRightIcon className="h-2.5 w-2.5 shrink-0 text-[#585858] dark:text-secondary" />
       </button>
       <KitsPopover
         isOpen={isOpen}
@@ -823,6 +831,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     const isCompact = size === 'compact';
     const isLarge = size === 'large' || isCompact;
     const useHomeContextLayout = isLarge && showAgentSelector;
+    const useUnifiedLargeInputControls = isLarge && !isCompact;
     const dispatch = useDispatch();
     const draftKey = sessionId || '__home__';
     const draftPrompt = useSelector((state: RootState) => selectDraftPrompts(state)[draftKey] || '');
@@ -878,6 +887,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     const [showAddMenu, setShowAddMenu] = useState(false);
     const [addMenuPosition, setAddMenuPosition] = useState({ left: 0, bottom: 0 });
     const [showSkillsPopover, setShowSkillsPopover] = useState(false);
+    const [mediaModelPickerOpen, setMediaModelPickerOpen] = useState(false);
     const [goalInputActive, setGoalInputActive] = useState(false);
     const [goalInputMode, setGoalInputMode] = useState<GoalInputMode>('start');
     const [goalEditModalOpen, setGoalEditModalOpen] = useState(false);
@@ -906,6 +916,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     const [isTemplateHeightLocked, setIsTemplateHeightLocked] = useState(false);
 
     const textareaRef = useRef<HTMLTextAreaElement>(null);
+    const inlineEditorRef = useRef<InlineSkillEditorHandle>(null);
     const handleSubmitRef = useRef<((submitMethod?: 'button' | 'keyboard' | 'voice') => Promise<void>) | null>(null);
     const draftKeyRef = useRef(draftKey);
     draftKeyRef.current = draftKey;
@@ -923,8 +934,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     const warningTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const modelPatchRequestIdRef = useRef(0);
     const skillSubmenuCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-    // "＋"菜单改为纯 hover 触发后，用该定时器在移出按钮/菜单时延迟关闭
-    const addMenuCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const showAddMenuRef = useRef(showAddMenu);
     showAddMenuRef.current = showAddMenu;
     const goalInputBaselineRef = useRef<string | null>(null);
@@ -1016,10 +1025,10 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       if (rowWidth > base) return Math.max(frozen, poolFitCount);
       return frozen;
     })();
-    const poolUploadVisible = !useHomeContextLayout && effPoolFitCount >= 1;
-    const poolSkillsVisible = !useHomeContextLayout && effPoolFitCount >= 2;
-    const poolKitsVisible = !useHomeContextLayout && effPoolFitCount >= 3;
-    const poolMediaVisible = useHomeContextLayout || effPoolFitCount >= 4;
+    const poolUploadVisible = !useUnifiedLargeInputControls && effPoolFitCount >= 1;
+    const poolSkillsVisible = !useUnifiedLargeInputControls && effPoolFitCount >= 2;
+    const poolKitsVisible = !useUnifiedLargeInputControls && effPoolFitCount >= 3;
+    const poolMediaVisible = useUnifiedLargeInputControls || effPoolFitCount >= 4;
 
     // ---- 折叠诊断日志（调试用）：显示 窗口/行/池子/右侧 宽度 + 四个按钮显隐 + 折叠数 ----
     const logFoldState = useCallback((reason: string, extra?: string) => {
@@ -1145,6 +1154,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       }));
     },
     focus: () => {
+      inlineEditorRef.current?.focus();
       textareaRef.current?.focus();
     },
     submit: () => {
@@ -1238,11 +1248,11 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   const minHeight = isCompact
     ? hasAttachments ? 30 : hasActiveContext ? 30 : 28
     : isLarge
-      ? useHomeContextLayout
+      ? useUnifiedLargeInputControls
         ? hasAttachments ? 34 : hasActiveContext ? 36 : 52
         : hasAttachments ? 38 : hasActiveContext ? 44 : 60
       : 24;
-  const maxHeight = isCompact ? 96 : useHomeContextLayout ? 275 : 200;
+  const maxHeight = isCompact ? 96 : useUnifiedLargeInputControls ? 275 : 200;
 
   const effectiveSelectedModel = resolveEffectiveModel({
     sessionId,
@@ -1594,7 +1604,6 @@ const effectiveModelIsAvailable = useMemo(() => (
       window.removeEventListener(CoworkUiEvent.FocusInput, handleFocusInput);
       if (warningTimerRef.current) clearTimeout(warningTimerRef.current);
       if (skillSubmenuCloseTimerRef.current) clearTimeout(skillSubmenuCloseTimerRef.current);
-      if (addMenuCloseTimerRef.current) clearTimeout(addMenuCloseTimerRef.current);
     };
   }, [dispatch, draftKey]);
 
@@ -1771,12 +1780,16 @@ const effectiveModelIsAvailable = useMemo(() => (
     const updatePosition = () => {
       const buttonRect = addMenuButtonRef.current?.getBoundingClientRect();
       if (!buttonRect) return;
-      const menuWidth = 192;
+      const menuWidth = 200;
+      const modeMenuWidth = 180;
       const viewportGap = 8;
       setAddMenuPosition({
         left: Math.min(
           Math.max(viewportGap, buttonRect.left),
-          Math.max(viewportGap, window.innerWidth - menuWidth - viewportGap),
+          Math.max(
+            viewportGap,
+            window.innerWidth - menuWidth - modeMenuWidth - viewportGap,
+          ),
         ),
         bottom: window.innerHeight - buttonRect.top + viewportGap,
       });
@@ -1796,10 +1809,6 @@ const effectiveModelIsAvailable = useMemo(() => (
       if (skillSubmenuCloseTimerRef.current) {
         clearTimeout(skillSubmenuCloseTimerRef.current);
         skillSubmenuCloseTimerRef.current = null;
-      }
-      if (addMenuCloseTimerRef.current) {
-        clearTimeout(addMenuCloseTimerRef.current);
-        addMenuCloseTimerRef.current = null;
       }
     }
   }, [showAddMenu]);
@@ -1923,17 +1932,24 @@ const effectiveModelIsAvailable = useMemo(() => (
 
   const handleMentionSelect = useCallback((item: MediaLabel) => {
     const textarea = textareaRef.current;
-    if (!textarea) return;
     const before = value.slice(0, mentionCursorPos);
-    const after = value.slice(textarea.selectionStart);
+    const selectionEnd = textarea?.selectionStart ?? mentionCursorPos;
+    const after = value.slice(selectionEnd);
     // Remove the partial @filter text that the user typed
     const atIdx = before.lastIndexOf('@');
     const token = `@${item.label} `;
     const newValue = before.slice(0, atIdx) + token + after;
     const nextCursorPos = before.slice(0, atIdx).length + token.length;
-    setValue(newValue);
     setMentionPickerOpen(false);
     setMentionFilter('');
+    if (!textarea && inlineEditorRef.current) {
+      inlineEditorRef.current.replaceTextRange(atIdx, selectionEnd, token);
+      inlineEditorRef.current.focus();
+      setMentionCursorPos(nextCursorPos);
+      return;
+    }
+    if (!textarea) return;
+    setValue(newValue);
     requestAnimationFrame(() => {
       textarea.focus();
       textarea.setSelectionRange(nextCursorPos, nextCursorPos);
@@ -2866,6 +2882,11 @@ const effectiveModelIsAvailable = useMemo(() => (
     if (event.key === 'Backspace' && !isComposing) {
       const textarea = event.currentTarget;
       const cursorPos = textarea.selectionStart;
+      if (cursorPos === 0 && textarea.selectionEnd === 0 && activeSkillIds.length > 0) {
+        event.preventDefault();
+        dispatch(toggleActiveSkill(activeSkillIds[activeSkillIds.length - 1]));
+        return;
+      }
       if (cursorPos === textarea.selectionEnd && cursorPos > 0) {
         const textBefore = value.slice(0, cursorPos);
         const mentionMatch = textBefore.match(/@(图片|视频|音频)\d+ ?$/);
@@ -2981,19 +3002,17 @@ const effectiveModelIsAvailable = useMemo(() => (
     voiceInputLocksEditing,
   ]);
 
-  const containerClass = isCompact
-    ? 'relative rounded-2xl border border-border bg-surface shadow-subtle'
-    : isLarge
+  const containerClass = isLarge
     ? useHomeContextLayout
       ? 'relative rounded-2xl'
-      : `relative rounded-2xl border border-border bg-surface ${showReadOnlyContext ? '' : 'shadow-card'}`
+      : LARGE_PROMPT_SURFACE_CLASS
     : 'relative flex items-end gap-2 p-3 rounded-xl border border-border bg-surface';
 
   const textareaClass = isCompact
     ? `w-full resize-none bg-transparent px-4 pb-1.5 text-sm leading-[var(--lobster-leading-sm)] text-foreground placeholder:dark:text-foregroundSecondary/60 placeholder:text-secondary/60 focus:outline-none min-h-[${minHeight}px] max-h-[${maxHeight}px] ${hasActiveContext ? 'pt-1.5' : 'pt-2'}`
     : isLarge
     ? `w-full resize-none bg-transparent px-4 pb-2 text-foreground placeholder:dark:text-foregroundSecondary/60 placeholder:text-secondary/60 focus:outline-none min-h-[${minHeight}px] max-h-[${maxHeight}px] ${
-      useHomeContextLayout
+      useUnifiedLargeInputControls
         ? `${hasActiveContext ? 'pt-2' : 'pt-3'} overflow-y-auto text-sm leading-[var(--lobster-leading-prompt)]`
         : `${hasActiveContext ? 'pt-2' : 'pt-2.5'} text-[length:var(--lobster-text-promptLarge)] leading-[var(--lobster-leading-promptLarge)]`
     }`
@@ -3375,10 +3394,6 @@ const effectiveModelIsAvailable = useMemo(() => (
   }, [addAttachment, effectiveSelectedModel, isAddingFile, disabled, modelSupportsImage, reportPromptControl, voiceInputLocksEditing]);
 
   const handleOpenAddMenu = useCallback(() => {
-    if (addMenuCloseTimerRef.current) {
-      clearTimeout(addMenuCloseTimerRef.current);
-      addMenuCloseTimerRef.current = null;
-    }
     reportPromptControl('add_menu_open', {
       activeSkillCount: activeSkillIds.length,
       activeKitCount: activeKitIds.length,
@@ -3450,13 +3465,8 @@ const effectiveModelIsAvailable = useMemo(() => (
     }, 120);
   }, []);
 
-  // "＋"按钮点击开关：恢复被纯 hover 触发替代掉的点击入口（点击已打开时收起）
   const handleToggleAddMenu = useCallback(() => {
     if (showAddMenuRef.current) {
-      if (addMenuCloseTimerRef.current) {
-        clearTimeout(addMenuCloseTimerRef.current);
-        addMenuCloseTimerRef.current = null;
-      }
       setShowSkillsPopover(false);
       setShowAddMenu(false);
       return;
@@ -3464,66 +3474,17 @@ const effectiveModelIsAvailable = useMemo(() => (
     handleOpenAddMenu();
   }, [handleOpenAddMenu]);
 
-  // "＋"菜单 hover 触发后的延迟关闭：移出按钮/菜单后 150ms 关闭（含其中的技能子菜单），
-  // 期间移回按钮或菜单（cancelCloseAddMenu）可取消。
-  const scheduleCloseAddMenu = useCallback(() => {
-    if (addMenuCloseTimerRef.current) {
-      clearTimeout(addMenuCloseTimerRef.current);
-    }
-    addMenuCloseTimerRef.current = setTimeout(() => {
-      addMenuCloseTimerRef.current = null;
-      // 定时器触发时指针若仍停在"＋"按钮或菜单上（点击/空隙/子菜单顶开命中区等
-      // 竞态产生的一次性 mouseleave），直接取消关闭——否则"关了又被 hover 重开"、
-      // 两个 hover 源互相打架，指针不动就一直闪。
-      const buttonEl = addMenuButtonRef.current;
-      const menuEl = addMenuRef.current;
-      const buttonHover = !!buttonEl?.matches(':hover');
-      const menuHover = !!menuEl?.matches(':hover');
-      if (buttonHover || menuHover) {
-        return;
-      }
-      // 焦点仍停在"＋"菜单内的输入框/按钮上（如技能搜索框正在输入）时不关：
-      // 输入过滤列表 → DOM 在指针下增删 → React 重构成 mouseleave 会白白调度关闭。
-      const activeElement = document.activeElement;
-      if (activeElement && addMenuRef.current?.contains(activeElement)) {
-        return;
-      }
-      if (showAddMenuRef.current) {
-        reportPromptControl('add_menu_close', {
-          activeSkillCount: activeSkillIds.length,
-          activeKitCount: activeKitIds.length,
-        });
-      }
-      setShowAddMenu(false);
-      setShowSkillsPopover(false);
-    }, 150);
-  }, [activeKitIds.length, activeSkillIds.length, reportPromptControl]);
-
-  const cancelCloseAddMenu = useCallback(() => {
-    if (addMenuCloseTimerRef.current) {
-      clearTimeout(addMenuCloseTimerRef.current);
-      addMenuCloseTimerRef.current = null;
-    }
-  }, []);
-
-  // 技能子菜单弹层 hover：弹层定位在主菜单右侧，DOM 仍是主菜单子节点，
-  // 指针一移进去主菜单的 mouseleave 就触发 scheduleCloseAddMenu（150ms）。
-  // 所以进入弹层必须同时取消"＋"菜单与技能两个关闭定时器，否则输入框还没点
-  // 到整个菜单就关了；移出弹层再同时重排。
   const handleSkillSubmenuEnter = useCallback(() => {
     cancelCloseSkillsPopover();
-    cancelCloseAddMenu();
-  }, [cancelCloseSkillsPopover, cancelCloseAddMenu]);
+  }, [cancelCloseSkillsPopover]);
 
   const handleSkillSubmenuLeave = useCallback(() => {
     scheduleCloseSkillsPopover();
-    scheduleCloseAddMenu();
-  }, [scheduleCloseSkillsPopover, scheduleCloseAddMenu]);
+  }, [scheduleCloseSkillsPopover]);
 
   const handleTogglePlanMode = useCallback(() => {
     const nextMode = isPlanMode ? CoworkCollaborationMode.Default : CoworkCollaborationMode.Plan;
     handleCloseSkillsPopover();
-    setShowAddMenu(false);
     logPromptModelSelection('debug', `plan mode ${nextMode === CoworkCollaborationMode.Plan ? 'enabled' : 'disabled'} for draft ${draftKey}`);
     reportPromptControl(nextMode === CoworkCollaborationMode.Plan ? 'plan_mode_enabled' : 'plan_mode_disabled', {
       entry: LogReporterEntry.PromptToolsMenu,
@@ -3553,7 +3514,6 @@ const effectiveModelIsAvailable = useMemo(() => (
   const handleEnableGoalInput = useCallback((mode: GoalInputMode = 'start', initialValue?: string) => {
     if (disabled || voiceInputLocksEditing || !onGoalCommand) return;
     handleCloseSkillsPopover();
-    setShowAddMenu(false);
     goalInputReturnDraftRef.current = value;
     goalInputBaselineRef.current = mode === 'set' && initialValue !== undefined
       ? initialValue.trim()
@@ -3585,7 +3545,10 @@ const effectiveModelIsAvailable = useMemo(() => (
       hasGoal: !!goal,
       mode,
     });
-    requestAnimationFrame(() => textareaRef.current?.focus());
+    requestAnimationFrame(() => {
+      inlineEditorRef.current?.focus();
+      textareaRef.current?.focus();
+    });
   }, [
     disabled,
     dispatch,
@@ -3600,6 +3563,18 @@ const effectiveModelIsAvailable = useMemo(() => (
     value,
     voiceInputLocksEditing,
   ]);
+
+  const handleToggleGoalMode = useCallback(() => {
+    if (goalInputActive) {
+      resetGoalInput(true);
+      reportPromptControl('goal_mode_close', {
+        entry: LogReporterEntry.PromptToolsMenu,
+        hasGoal: !!goal,
+      });
+      return;
+    }
+    handleEnableGoalInput('start');
+  }, [goal, goalInputActive, handleEnableGoalInput, reportPromptControl, resetGoalInput]);
 
   const handleOpenGoalEditModal = useCallback((initialValue: string) => {
     if (disabled || voiceInputLocksEditing || !onGoalCommand) return;
@@ -3790,7 +3765,7 @@ const effectiveModelIsAvailable = useMemo(() => (
   };
   const readOnlyContextAgentName = getAgentDisplayName(readOnlyContextAgentForDisplay);
   const readOnlyContextAgentLabel = truncateDisplayText(readOnlyContextAgentName, ContextLabelMaxLength.Agent);
-  const useLargeToolbarCompactLayout = isLargeToolbarCompact && !useHomeContextLayout;
+  const useLargeToolbarCompactLayout = isLargeToolbarCompact && !useUnifiedLargeInputControls;
   const largeToolbarGapClass = useLargeToolbarCompactLayout ? 'gap-1.5' : '';
   const largeToolbarControlGapClass = useLargeToolbarCompactLayout ? 'gap-1' : 'gap-2';
   const largeModelTriggerMaxWidth = (modelTriggerIsTight && showFolderSelector) ? tightModelMaxWidth : undefined;
@@ -3903,10 +3878,10 @@ const effectiveModelIsAvailable = useMemo(() => (
   const largeModelSelector = showModelSelector ? (
     <div ref={modelSelectorGroupRef} className="flex min-w-0 flex-col items-start gap-1">
       <ModelSelector
-        compact={useHomeContextLayout}
+        compact={useUnifiedLargeInputControls}
         collapsed={false}
         dropdownDirection="up"
-        alignDropdownToTriggerEnd={useHomeContextLayout}
+        alignDropdownToTriggerEnd={useUnifiedLargeInputControls}
         portal={showReadOnlyContext}
         triggerMaxWidth={largeModelTriggerMaxWidth}
         disabled={isPatchingModel || isPersistingAgentModel || modelSelectionRefreshPending}
@@ -4017,31 +3992,28 @@ const effectiveModelIsAvailable = useMemo(() => (
         ref={addMenuButtonRef}
         type="button"
         onClick={handleToggleAddMenu}
-        onMouseEnter={handleOpenAddMenu}
-        onMouseLeave={scheduleCloseAddMenu}
-        className="prompt-toolbar-btn"
+        className={`prompt-toolbar-btn rounded-full ${
+          showAddMenu ? 'bg-[rgba(225,227,232,0.5)] dark:bg-white/[0.08]' : ''
+        }`}
         title={i18nService.t('add')}
         aria-label={i18nService.t('add')}
         aria-haspopup="menu"
         aria-expanded={showAddMenu}
       >
-        <i className="iconfont icon-NC_icon_tianjia" style={{ fontSize: 16, color: '#000000', lineHeight: 1 }} />
+        <i
+          className="iconfont icon-NC_icon_tianjia text-[#181818] dark:text-foreground"
+          style={{ fontSize: 16, lineHeight: 1 }}
+        />
       </button>
 
       {showAddMenu && createPortal(
         <div
           ref={addMenuRef}
-          className="fixed z-[10000] w-48 rounded-xl border-x border-b border-border bg-surface p-2 px-4 shadow-popover"
+          className={`fixed z-[10000] w-[200px] rounded-xl border border-[#EBEBEB] bg-white p-2 shadow-popover dark:border-[#343842] dark:bg-[#181a1f] ${
+            poolMediaVisible ? 'h-[164px]' : 'min-h-[164px]'
+          }`}
           style={addMenuPosition}
           role="menu"
-          onMouseEnter={() => {
-            cancelCloseSkillsPopover();
-            cancelCloseAddMenu();
-          }}
-          onMouseLeave={() => {
-            scheduleCloseSkillsPopover();
-            scheduleCloseAddMenu();
-          }}
         >
           {!poolUploadVisible && (
             <button
@@ -4053,35 +4025,116 @@ const effectiveModelIsAvailable = useMemo(() => (
               onMouseEnter={handleCloseSkillsPopover}
               onFocus={handleCloseSkillsPopover}
               disabled={disabled || isAddingFile || voiceInputLocksEditing}
-              className="flex w-full items-center gap-2.5 h-[40px] py-2.5 px-2 text-left text-sm text-foreground transition-colors rounded-lg hover:bg-[#F0F1F4] dark:hover:bg-[#242830] disabled:cursor-not-allowed disabled:opacity-50"
+              className="flex h-8 w-full items-center gap-2 rounded-lg px-2 text-left text-sm text-[#181818] transition-colors hover:bg-[rgba(225,227,232,0.5)] disabled:cursor-not-allowed disabled:opacity-50 dark:text-[#f5f5f5] dark:hover:bg-[#242830]"
               role="menuitem"
             >
-              <PaperClipIcon className="h-5 w-5 shrink-0 text-secondary" />
-              <span className="min-w-0 truncate">{i18nService.t('coworkAddFile')}</span>
+              <i
+                aria-hidden="true"
+                className="iconfont icon-Nw_icon_fujian inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center text-[#181818] dark:text-[#f5f5f5]"
+                style={{ fontSize: 14, lineHeight: 1 }}
+              />
+              <span className="min-w-0 flex-1 truncate">{i18nService.t('coworkAddFile')}</span>
             </button>
           )}
           {!poolUploadVisible && (
-            <div className="border-t border-[#F0F1F4] dark:border-[#242830] my-1 mx-2" />
+            <div className="mx-0 my-2 h-px bg-[#EBEBEB] dark:bg-[#343842]" />
           )}
+          <div className="group/mode relative">
+            <button
+              type="button"
+              onMouseEnter={handleCloseSkillsPopover}
+              onFocus={handleCloseSkillsPopover}
+              className="flex h-8 w-full items-center gap-2 rounded-lg px-2 text-left text-sm text-[#181818] transition-colors hover:bg-[rgba(225,227,232,0.5)] focus:bg-[rgba(225,227,232,0.5)] dark:text-[#f5f5f5] dark:hover:bg-[#242830] dark:focus:bg-[#242830]"
+              role="menuitem"
+              aria-haspopup="menu"
+            >
+              <i
+                aria-hidden="true"
+                className="iconfont icon-Nw_icon_moshi inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center text-[#181818] dark:text-[#f5f5f5]"
+                style={{ fontSize: 14, lineHeight: 1 }}
+              />
+              <span className="min-w-0 flex-1 truncate">{i18nService.t('coworkMode')}</span>
+              <ChevronRightIcon className="h-2.5 w-2.5 shrink-0 text-[#585858] dark:text-secondary" />
+            </button>
+
+            <div className="invisible absolute left-full top-0 z-[10001] h-[148px] w-[188px] pl-2 opacity-0 transition-opacity group-hover/mode:visible group-hover/mode:opacity-100 group-focus-within/mode:visible group-focus-within/mode:opacity-100">
+              <div
+                className="h-[148px] w-[180px] rounded-xl border border-[#EBEBEB] bg-white p-4 shadow-popover dark:border-[#343842] dark:bg-[#181a1f]"
+                role="menu"
+              >
+                <p className="h-10 w-[148px] text-xs leading-5 text-[#868686] dark:text-secondary">
+                  {i18nService.t('coworkDefaultModeDescription')}
+                </p>
+                <div className="my-[11.5px] h-px w-[148px] bg-[#EBEBEB] dark:bg-[#343842]" />
+                <div className="flex h-[52px] w-[148px] flex-col gap-2">
+                  <button
+                    type="button"
+                    onClick={handleToggleGoalMode}
+                    disabled={disabled || voiceInputLocksEditing || !onGoalCommand}
+                    className="flex h-[22px] w-full items-center justify-between text-[13px] text-black disabled:cursor-not-allowed disabled:opacity-50 dark:text-white"
+                    role="menuitemcheckbox"
+                    aria-checked={goalInputActive}
+                  >
+                    <span>{i18nService.t('coworkGoalMode')}</span>
+                    <span
+                      aria-hidden="true"
+                      className={`relative inline-flex h-[18px] w-8 shrink-0 rounded-full transition-colors ${
+                        goalInputActive ? 'bg-[#315EF8]' : 'bg-[#E1E3E8]'
+                      }`}
+                    >
+                      <span
+                        className={`absolute left-0.5 top-0.5 h-3.5 w-3.5 rounded-full bg-white shadow-sm transition-transform ${
+                          goalInputActive ? 'translate-x-[14px]' : 'translate-x-0'
+                        }`}
+                      />
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleTogglePlanMode}
+                    disabled={disabled || isStreaming || voiceInputLocksEditing}
+                    className="flex h-[22px] w-full items-center justify-between text-[13px] text-black disabled:cursor-not-allowed disabled:opacity-50 dark:text-white"
+                    role="menuitemcheckbox"
+                    aria-checked={isPlanMode}
+                  >
+                    <span>{i18nService.t('coworkPlanMode')}</span>
+                    <span
+                      aria-hidden="true"
+                      className={`relative inline-flex h-[18px] w-8 shrink-0 rounded-full transition-colors ${
+                        isPlanMode ? 'bg-[#315EF8]' : 'bg-[#E1E3E8]'
+                      }`}
+                    >
+                      <span
+                        className={`absolute left-0.5 top-0.5 h-3.5 w-3.5 rounded-full bg-white shadow-sm transition-transform ${
+                          isPlanMode ? 'translate-x-[14px]' : 'translate-x-0'
+                        }`}
+                      />
+                    </span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
           {!poolSkillsVisible && (
             <button
               ref={skillMenuItemRef}
               type="button"
               onMouseEnter={handleOpenSkillsPopover}
               onMouseLeave={scheduleCloseSkillsPopover}
-              className={`flex w-full items-center gap-2.5 h-[40px] py-2.5 px-2 text-left text-sm text-foreground transition-colors rounded-lg ${
-                showSkillsPopover ? 'bg-[#F0F1F4] dark:bg-[#242830]' : 'hover:bg-[#F0F1F4] dark:hover:bg-[#242830]'
+              className={`flex h-8 w-full items-center gap-2 rounded-lg px-2 text-left text-sm text-[#181818] transition-colors dark:text-[#f5f5f5] ${
+                showSkillsPopover ? 'bg-[rgba(225,227,232,0.5)] dark:bg-[#242830]' : 'hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-[#242830]'
               }`}
               role="menuitem"
               aria-haspopup="menu"
               aria-expanded={showSkillsPopover}
             >
               <i
-                className="iconfont icon-ico_jineng shrink-0 text-secondary inline-flex h-5 w-5 items-center justify-center"
-                style={{ fontSize: 16, lineHeight: 1 }}
+                aria-hidden="true"
+                className="iconfont icon-NW_icon_jineng inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center text-[#181818] dark:text-[#f5f5f5]"
+                style={{ fontSize: 14, lineHeight: 1 }}
               />
               <span className="min-w-0 flex-1 truncate">{i18nService.t('useSkill')}</span>
-              <ChevronRightIcon className="h-4 w-4 shrink-0 text-secondary" />
+              <ChevronRightIcon className="h-2.5 w-2.5 shrink-0 text-[#585858] dark:text-secondary" />
             </button>
           )}
           {!poolKitsVisible && (
@@ -4101,45 +4154,6 @@ const effectiveModelIsAvailable = useMemo(() => (
           {!poolMediaVisible && (
             <div className="border-t border-[#F0F1F4] dark:border-[#242830] my-1 mx-2" />
           )}
-          <button
-            type="button"
-            onClick={() => {
-              if (goal?.objective) {
-                handleOpenGoalEditModal(goal.objective);
-              } else {
-                handleEnableGoalInput('start');
-              }
-            }}
-            disabled={disabled || voiceInputLocksEditing || !onGoalCommand}
-            className={`flex w-full items-center gap-2.5 h-[40px] py-2.5 px-2 text-left text-sm transition-colors rounded-lg disabled:cursor-not-allowed disabled:opacity-50 ${
-                goalInputActive ? 'bg-[#F0F1F4] dark:bg-[#242830] text-foreground' : 'text-foreground hover:bg-[#F0F1F4] dark:hover:bg-[#242830]'
-              }`}
-            onMouseEnter={handleCloseSkillsPopover}
-            onFocus={handleCloseSkillsPopover}
-            role="menuitem"
-          >
-            <GoalIcon className="h-5 w-5 shrink-0 text-secondary" />
-            <span className="shrink-0 text-foreground">{i18nService.t('coworkGoal')}</span>
-            {goal?.objective && (
-              <span className="min-w-0 flex-1 truncate text-secondary">
-                {goal.objective}
-              </span>
-            )}
-          </button>
-          <button
-            type="button"
-            onClick={handleTogglePlanMode}
-            disabled={disabled || isStreaming || voiceInputLocksEditing}
-            onMouseEnter={handleCloseSkillsPopover}
-            onFocus={handleCloseSkillsPopover}
-            className="flex w-full items-center gap-2.5 h-[40px] py-2.5 px-2 text-left text-sm text-foreground transition-colors rounded-lg hover:bg-[#F0F1F4] dark:hover:bg-[#242830] disabled:cursor-not-allowed disabled:opacity-50"
-            role="menuitemcheckbox"
-            aria-checked={isPlanMode}
-          >
-            <PlanModeIcon className="h-5 w-5 shrink-0 text-secondary" />
-            <span className="min-w-0 flex-1 truncate">{i18nService.t('coworkPlanMode')}</span>
-          </button>
-
           {showSkillsPopover && !poolSkillsVisible && (
             <SkillsPopover
               isOpen={showSkillsPopover}
@@ -4232,16 +4246,17 @@ const effectiveModelIsAvailable = useMemo(() => (
           {kitsButton}
         </div>
       </Tooltip>
-      <Tooltip content="图片/视频模型" position={TooltipPosition.Top} delay={250} contentClassName="bg-[#1d222e]/85 text-[#eef0f4] border-white/10 backdrop-blur-none">
+      <Tooltip content="图片/视频模型" position={TooltipPosition.Top} delay={250} disabled={mediaModelPickerOpen} contentClassName="bg-[#1d222e]/85 text-[#eef0f4] border-white/10 backdrop-blur-none">
         <div
           ref={poolMediaRef}
-          className={`flex h-[34px] shrink-0 items-center justify-center ${useHomeContextLayout ? 'w-auto' : 'w-[34px]'} ${poolMediaVisible ? '' : 'hidden'}`}
+          className={`flex h-[34px] shrink-0 items-center justify-center ${useUnifiedLargeInputControls ? 'w-auto' : 'w-[34px]'} ${poolMediaVisible ? '' : 'hidden'}`}
         >
           <MediaModelPicker
             draftKey={draftKey}
             disabled={disabled || voiceInputLocksEditing}
             autoModelMode={autoModeActive}
-            splitTriggers={useHomeContextLayout}
+            splitTriggers={useUnifiedLargeInputControls}
+            onOpenChange={setMediaModelPickerOpen}
           />
         </div>
       </Tooltip>
@@ -4642,14 +4657,17 @@ const effectiveModelIsAvailable = useMemo(() => (
     </div>
   ) : null;
 
-  const activeSkillContextRow = isLarge && hasActiveContext ? (
+  const hasActiveNonSkillContext = hasActiveKits || isPlanMode || goalInputActive || steerInputActive;
+  const activeContextRow = isLarge && hasActiveNonSkillContext ? (
     <div
       className={`flex cursor-text flex-wrap items-center gap-x-2 gap-y-1 px-4 ${isCompact ? 'pt-2' : 'pt-4'}`}
       onClick={() => {
-        if (!disabled && !voiceInputLocksEditing) textareaRef.current?.focus();
+        if (!disabled && !voiceInputLocksEditing) {
+          inlineEditorRef.current?.focus();
+          textareaRef.current?.focus();
+        }
       }}
     >
-      <ActiveSkillBadge />
       <ActiveKitBadge />
       {goalModeBadge}
       {planModeBadge}
@@ -4672,7 +4690,53 @@ const effectiveModelIsAvailable = useMemo(() => (
     placeholder: string;
         style?: React.CSSProperties;
         wrapperClassName?: string;
-      }) => (
+      }) => {
+        const inlineSkills = activeSkillIds
+          .map(id => skills.find(skill => skill.id === id))
+          .filter((skill): skill is Skill => skill !== undefined)
+          .map(skill => ({ id: skill.id, name: resolveInstalledSkillNameSync(skill) }));
+
+        if (isLarge && !steerInputActive) {
+          return (
+            <InlineSkillEditor
+              ref={inlineEditorRef}
+              value={value}
+              skills={inlineSkills}
+              placeholder={voiceRecordingUiState.shouldHideInputPlaceholder ? '' : textareaPlaceholderText}
+              disabled={disabled || voiceInputLocksEditing}
+              className={`${textareaClass} relative z-10`}
+              wrapperClassName={wrapperClassName}
+              style={{ ...style, minHeight: `${minHeight}px`, maxHeight: `${maxHeight}px` }}
+              onChange={(newValue, caretOffset) => {
+                setValue(newValue);
+                if (!newValue.trim()) inputSourceOverrideRef.current = null;
+                if (!draftStartedAnalyticsRef.current && newValue.trim().length > 0) {
+                  draftStartedAnalyticsRef.current = true;
+                  reportPromptControl('draft_started', {
+                    promptLength: newValue.trim().length,
+                    ...getPromptTextAnalyticsParams(newValue),
+                  });
+                }
+                const mentionTrigger = mediaLabels.length > 0
+                  ? resolveMediaMentionTrigger(newValue, caretOffset)
+                  : null;
+                if (mentionTrigger) {
+                  setMentionPickerOpen(true);
+                  setMentionFilter(mentionTrigger.filter);
+                  setMentionCursorPos(mentionTrigger.cursorPos);
+                } else {
+                  setMentionPickerOpen(false);
+                }
+              }}
+              onFocus={handleTextareaFocus}
+              onKeyDown={(event) => handleKeyDown(event as unknown as React.KeyboardEvent<HTMLTextAreaElement>)}
+              onPaste={(event) => handlePaste(event as unknown as React.ClipboardEvent<HTMLTextAreaElement>)}
+              onRemoveSkill={(skillId) => dispatch(toggleActiveSkill(skillId))}
+            />
+          );
+        }
+
+        return (
         <div className={wrapperClassName}>
       {activeTextareaValue && hasMediaMentionHighlight && (
         <div
@@ -4723,10 +4787,11 @@ const effectiveModelIsAvailable = useMemo(() => (
           }}
         />
       </div>
-    );
+      );
+  };
 
   const readOnlyContextRow = isLarge && showReadOnlyContext && !useHomeContextLayout ? (
-    <div className="mt-2 grid min-h-7 grid-cols-[minmax(0,1fr)_auto] items-center px-4">
+    <div className={`${LARGE_PROMPT_CONTEXT_FOOTER_CLASS} grid grid-cols-[minmax(0,1fr)_auto] items-center`}>
       <div ref={readOnlyContextGroupRef} className="flex min-w-0 items-center gap-1">
         <button
           type="button"
@@ -4739,13 +4804,17 @@ const effectiveModelIsAvailable = useMemo(() => (
           title={workingDirectory || i18nService.t('noFolderSelected')}
           aria-label={i18nService.t('coworkOpenFolder')}
         >
-          <FolderIcon className="h-4 w-4 shrink-0" />
+          <i
+            aria-hidden="true"
+            className="iconfont icon-Nw_icon_wenjianjia1 inline-flex h-4 w-4 shrink-0 items-center justify-center"
+            style={{ fontSize: 16, lineHeight: 1 }}
+          />
           {!isReadOnlyContextCompact && (
             <span className="min-w-0 truncate">
-              {truncatePath(workingDirectory, ContextLabelMaxLength.Folder)}
+              {i18nService.t('folderAttachmentType')}
             </span>
           )}
-          {!isReadOnlyContextCompact && !workingDirectory.trim() && <ChevronDownIcon className="h-3.5 w-3.5 shrink-0" />}
+          {!isReadOnlyContextCompact && <ChevronDownIcon className="h-3.5 w-3.5 shrink-0" />}
         </button>
         <FolderSelectorPopover
           isOpen={showFolderMenu}
@@ -4762,7 +4831,17 @@ const effectiveModelIsAvailable = useMemo(() => (
           }`}
           title={`${i18nService.t('coworkCurrentAgent')}: ${readOnlyContextAgentName}`}
         >
-          <AgentContextAvatar agent={readOnlyContextAgentForDisplay} />
+          {readOnlyContextAgentId === 'main' ? (
+            <img
+              src={`${import.meta.env.BASE_URL}new/input-zhuoxiaoxing.png`}
+              alt=""
+              aria-hidden="true"
+              className="h-4 w-4 shrink-0 object-contain"
+              draggable={false}
+            />
+          ) : (
+            <AgentContextAvatar agent={readOnlyContextAgentForDisplay} />
+          )}
           {!isReadOnlyContextCompact && (
             <span className="min-w-0 truncate">{readOnlyContextAgentLabel}</span>
           )}
@@ -4979,17 +5058,16 @@ const effectiveModelIsAvailable = useMemo(() => (
         )}
         {isLarge ? (
           useHomeContextLayout ? (
-            <>
+            <div data-onboarding-target="home-prompt" className="relative">
               <div
-                data-onboarding-target="home-prompt"
-                className="relative z-10 flex min-h-[140px] max-h-[320px] flex-col overflow-hidden rounded-2xl border border-[#EBEBEB] bg-surface shadow-[0px_4px_10px_0px_rgba(0,0,0,0.02)] transition-[border-color,box-shadow] duration-200 focus-within:border-primary/35 focus-within:shadow-elevated"
+                className={LARGE_PROMPT_SURFACE_CLASS}
               >
                 {largeAttachmentPreview}
                 {selectedTextSnippetPreview}
                 {browserAnnotationPreview}
                 {steerPreview}
                 {sessionGoalStatusBar}
-                {activeSkillContextRow}
+                {activeContextRow}
                 {renderMentionTextarea({
                   rows: 2,
                   placeholder: textareaPlaceholder,
@@ -5025,7 +5103,7 @@ const effectiveModelIsAvailable = useMemo(() => (
                   </div>
                 </div>
               </div>
-              <div className="-mt-2 flex min-h-10 items-center gap-1 rounded-b-2xl bg-black/[0.035] px-4 pb-2 pt-3.5 dark:bg-white/[0.05]">
+              <div className={`${LARGE_PROMPT_CONTEXT_FOOTER_CLASS} flex items-center gap-1`}>
                 {showFolderSelector && (
                   <div className={`relative min-w-0 shrink ${showFolderSelector ? 'ml-2' : ''}`}>
                     <button
@@ -5045,7 +5123,11 @@ const effectiveModelIsAvailable = useMemo(() => (
                           }`
                       }`}
                     >
-                      <FolderIcon className="h-4 w-4 shrink-0" />
+                      <i
+                        aria-hidden="true"
+                        className="iconfont icon-Nw_icon_wenjianjia1 inline-flex h-4 w-4 shrink-0 items-center justify-center"
+                        style={{ fontSize: 16, lineHeight: 1 }}
+                      />
                       <span className="min-w-0 truncate">{i18nService.t('folderAttachmentType')}</span>
                       <ChevronDownIcon className="h-3.5 w-3.5 shrink-0" />
                     </button>
@@ -5080,7 +5162,17 @@ const effectiveModelIsAvailable = useMemo(() => (
                     aria-label={i18nService.t('coworkSelectAgent')}
                     title={`${i18nService.t('coworkCurrentAgent')}: ${currentAgentName}`}
                   >
-                    <AgentContextAvatar agent={currentAgentForDisplay} />
+                    {currentAgentId === 'main' ? (
+                      <img
+                        src={`${import.meta.env.BASE_URL}new/input-zhuoxiaoxing.png`}
+                        alt=""
+                        aria-hidden="true"
+                        className="h-4 w-4 shrink-0 object-contain"
+                        draggable={false}
+                      />
+                    ) : (
+                      <AgentContextAvatar agent={currentAgentForDisplay} />
+                    )}
                     <span className="min-w-0 truncate">{homeContextAgentName}</span>
                     <ChevronDownIcon className="h-3.5 w-3.5 shrink-0" />
                   </button>
@@ -5113,7 +5205,7 @@ const effectiveModelIsAvailable = useMemo(() => (
                   {i18nService.t('aiGeneratedDisclaimer')}
                 </span>
               </div>
-            </>
+            </div>
           ) : (
             <>
               {largeAttachmentPreview}
@@ -5121,11 +5213,12 @@ const effectiveModelIsAvailable = useMemo(() => (
               {browserAnnotationPreview}
               {steerPreview}
               {sessionGoalStatusBar}
-              {activeSkillContextRow}
+              {activeContextRow}
               {renderMentionTextarea({
                 rows: isCompact ? 1 : 2,
                 placeholder: textareaPlaceholder,
                 style: { minHeight: `${minHeight}px` },
+                wrapperClassName: 'relative min-h-0 w-full flex-1 overflow-hidden',
               })}
               {mentionPickerOpen && (
                 <MediaMentionPicker
@@ -5136,7 +5229,7 @@ const effectiveModelIsAvailable = useMemo(() => (
                   onDismiss={() => setMentionPickerOpen(false)}
                 />
               )}
-              <div ref={largeToolbarRef} className={`relative flex items-center justify-between ${largeToolbarGapClass} px-4 ${isCompact ? 'pb-1.5 pt-0.5' : 'pb-2 pt-1.5'}`}>
+              <div ref={largeToolbarRef} className={`relative flex items-center justify-between ${largeToolbarGapClass} px-4 pb-2 pt-1`}>
                 {voiceRecordingUiState.showFooterRecordingStatus && (
                   <div className="pointer-events-none absolute inset-x-0 top-1/2 z-20 flex -translate-y-1/2 justify-center">
                     <VoiceInputRecordingStatus
@@ -5159,7 +5252,11 @@ const effectiveModelIsAvailable = useMemo(() => (
                               : 'text-secondary hover:bg-surface-raised hover:text-foreground'
                           }`}
                         >
-                          <FolderIcon className="h-4 w-4 flex-shrink-0" />
+                          <i
+                            aria-hidden="true"
+                            className="iconfont icon-Nw_icon_wenjianjia1 inline-flex h-4 w-4 flex-shrink-0 items-center justify-center"
+                            style={{ fontSize: 16, lineHeight: 1 }}
+                          />
                           <span className="max-w-[150px] truncate text-xs">
                             {truncatePath(workingDirectory)}
                           </span>

@@ -8840,6 +8840,7 @@ const serverBaseUrl = getAppBackendBaseUrl();
           isDefaultText: readBooleanFlag(model.isDefaultText) ? 1 : 0,
           isDefaultImage: readBooleanFlag(model.isDefaultImage) ? 1 : 0,
           iconUrl: pickFirstString(model.iconUrl),
+          iconUrlDark: pickFirstString(model.iconUrlDark),
           group: pickFirstString(model.group),
           priceIndex: readFiniteNumber(model.priceIndex),
           sortOrder: readFiniteNumber(model.sortOrder),

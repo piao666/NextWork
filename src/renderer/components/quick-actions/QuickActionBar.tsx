@@ -1,6 +1,7 @@
 import React from 'react';
 
 import type { LocalizedQuickAction } from '../../types/quickAction';
+import XMarkIcon from '../icons/XMarkIcon';
 
 interface QuickActionBarProps {
   actions: LocalizedQuickAction[];
@@ -37,20 +38,22 @@ const QuickActionBar: React.FC<QuickActionBarProps> = ({
               type="button"
               aria-pressed={isSelected}
               onClick={() => onActionSelect(action.id)}
-              className={`group flex h-9 w-[113px] items-center gap-1.5 rounded-[10px] border px-3.5 py-2 text-[13px] font-normal leading-[18px] text-black transition-colors duration-150 active:scale-[0.98] ${
+              className={`group flex h-9 w-auto max-w-full items-center gap-1.5 rounded-[10px] px-3.5 py-2 text-[13px] font-normal leading-[18px] text-black transition-colors duration-150 active:scale-[0.98] ${
                 isSelected
-                  ? 'border-[#D6D8DD] bg-[#F3F4F6] dark:border-white/20 dark:bg-white/10 dark:text-white'
-                  : 'border-[#EBEBEB] bg-white hover:bg-[#F3F4F6] dark:border-white/15 dark:bg-transparent dark:text-white dark:hover:bg-white/10'
+                  ? 'border-0 bg-[rgba(225,227,232,0.5)] dark:bg-white/10 dark:text-white'
+                  : 'border border-[#EBEBEB] bg-white hover:bg-[#F3F4F6] dark:border-white/15 dark:bg-transparent dark:text-white dark:hover:bg-white/10'
               }`}
             >
-              {iconClass && (
+              {isSelected ? (
+                <XMarkIcon className="h-3.5 w-3.5 shrink-0" />
+              ) : iconClass ? (
                 <i
                   aria-hidden="true"
                   className={`iconfont ${iconClass} inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center`}
                   style={{ fontSize: 14, lineHeight: 1 }}
                 />
-              )}
-              <span className="whitespace-nowrap">{action.label}</span>
+              ) : null}
+              <span className="min-w-0 truncate whitespace-nowrap">{action.label}</span>
             </button>
           );
         })}

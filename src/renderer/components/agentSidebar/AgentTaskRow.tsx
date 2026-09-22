@@ -278,7 +278,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
       className={`group relative -ml-[6px] flex w-[calc(100%+12px)] items-center gap-2 rounded-lg ${
         isActivityRow ? 'min-h-[48px] py-1.5' : 'h-[30px]'
       } ${
-        isBatchMode ? 'pl-4' : isActivityRow ? 'pl-3.5' : 'pl-[23px]'
+        isBatchMode ? 'pl-4' : isActivityRow ? 'pl-3.5' : 'pl-[30px]'
       } ${isActivityRow ? 'pr-2.5' : 'pr-2.5'} text-sm font-normal transition-colors ${
         isSelectionDisabled
           ? 'cursor-default text-foreground/30'
@@ -301,7 +301,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
         && !isRenaming
         && (showRunningStatus || showCompletedStatus || showErrorStatus) && (
         <span
-          className="absolute left-[10px] top-1/2 inline-flex h-5 w-5 -translate-y-1/2 items-center justify-center"
+          className="absolute left-[7px] top-1/2 inline-flex h-4 w-4 -translate-y-1/2 items-center justify-center"
           title={statusLabel}
           aria-label={statusLabel}
         >

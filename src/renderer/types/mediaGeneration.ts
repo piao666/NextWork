@@ -17,6 +17,7 @@ export interface MediaModel {
   unitLabel?: string;
   price?: number; // 价格（元）
   iconUrl?: string; // 模型头像URL
+  iconUrlDark?: string; // 深色模式模型头像URL
 }
 
 export interface MediaQuotaStatus {
