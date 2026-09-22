@@ -128,6 +128,15 @@ export type CoworkStartOptions = {
   mediaReferences?: CoworkMediaAttachmentRef[];
   selectedTextSnippets?: CoworkSelectedTextSnippet[];
   browserAnnotations?: CoworkBrowserAnnotationMessageBatch[];
+  /**
+   * 渲染层处于手选模型模式（localStorage `cowork.manualModelMode`）。UI 手选会
+   * 把选中的模型同时写进 agent 默认模型，于是 adapter 里
+   * isSessionModelUserPicked 那套「override ≠ agent 默认」的判据对手选失效，
+   * 手选会话看起来像 auto 路由。没有这个标志，手选模型被上游下架后会被 auto
+   * failover / 档位路由悄悄换掉，而不是停下来报错（2026-09-22 用户要求：
+   * 非 auto 模式必须第一时间停止并在对话里标注模型不可用）。
+   */
+  manualModelSelection?: boolean;
 };
 
 export type CoworkContinueOptions = {
@@ -149,6 +158,8 @@ export type CoworkContinueOptions = {
   mediaReferences?: CoworkMediaAttachmentRef[];
   selectedTextSnippets?: CoworkSelectedTextSnippet[];
   browserAnnotations?: CoworkBrowserAnnotationMessageBatch[];
+  /** 见 CoworkStartOptions.manualModelSelection。 */
+  manualModelSelection?: boolean;
 };
 
 export interface CoworkSessionPatchResult {

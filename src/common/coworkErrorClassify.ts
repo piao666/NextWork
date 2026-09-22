@@ -12,6 +12,12 @@ export const CoworkErrorI18nKey = {
   LobsterAILoginExpired: 'coworkErrorLobsterAILoginExpired',
   OAuthInvalid: 'coworkErrorOAuthInvalid',
   ModelAccessDenied: 'coworkErrorModelAccessDenied',
+  /**
+   * 账号拿不到所选模型（上游下架 / 未开通）。对用户来说行动建议与模型选择器
+   * 下面那句红字完全相同 —— 「当前模型已不可用，请重新选择」，两者共用同一套
+   * 文案，避免同一个模型问题在界面上出现两种说法（2026-09-22 用户要求统一）。
+   */
+  ModelUnavailable: 'coworkErrorModelUnavailable',
   QuotaExhausted: 'coworkErrorQuotaExhausted',
   FreeQuotaExhausted: 'coworkErrorFreeQuotaExhausted',
   InsufficientBalance: 'coworkErrorInsufficientBalance',
@@ -19,6 +25,7 @@ export const CoworkErrorI18nKey = {
   ModelOverloaded: 'coworkErrorModelOverloaded',
   ModelResponseTimeout: 'coworkErrorModelResponseTimeout',
   NetworkError: 'coworkErrorNetworkError',
+  ModelRequestFailed: 'coworkErrorModelRequestFailed',
   ServerError: 'coworkErrorServerError',
   TranscriptOversized: 'coworkErrorTranscriptOversized',
   GatewayHeapOutOfMemory: 'coworkErrorGatewayHeapOutOfMemory',
@@ -55,6 +62,12 @@ const ERROR_RULES: Array<[RegExp, string]> = [
   [new RegExp(`oauth.*(invalid|expired|failed|error|scope|token|callback|authorization|not completed)|auth[_ ]refresh|refresh[_ ]timeout|callback[_ ](timeout|validation)|${OAUTH_TOKEN_PATTERN}.*(expired|invalid)|invalid.*${OAUTH_TOKEN_PATTERN}|\\btoken\\b(?:\\s+has)?\\s+expired|\\binvalid\\s+token\\b|authorization method`, 'i'), CoworkErrorI18nKey.OAuthInvalid],
   // Provider/model permission errors. Must precede generic auth handling.
   [/无权访问|没有权限|access denied|access.*forbidden|forbidden|permission denied|auth[_ ]scope/i, CoworkErrorI18nKey.ModelAccessDenied],
+  // `model not allowed: <provider>/<model>` 是引擎对「这个账号拿不到这个模型」的
+  // 判定（上游把模型下架就会这样，2026-09-21 qwen3.6-flash）。文案必须和模型选择
+  // 器下面的 agentModelInvalidHint 一致，所以单独用一个 key，而不是并入权限类。
+  // 注意这一行必须排在权限规则后面：文本里带中文服务商名（企业AI工作台/...），
+  // 少了这条规则时 looksLikeLocalizedErrorCopy 会把整行当成本地化文案原样透出。
+  [/model not allowed/i, CoworkErrorI18nKey.ModelUnavailable],
   // Missing engine-side provider credentials ("No API key found for provider
   // <id>. Auth store: ... Configure auth for this agent (openclaw agents add
   // ...)"): the key was never configured/synced, not invalidated. Distinct
@@ -87,8 +100,8 @@ const ERROR_RULES: Array<[RegExp, string]> = [
   [/Failed to download multimodal content/i, CoworkErrorI18nKey.MultimodalContentUnavailable],
   // A missing provider resource is distinct from an unavailable model name.
   [/the requested resource could not be found/i, CoworkErrorI18nKey.ResourceUnavailable],
-  // Model not found: standard, Qwen, Ollama
-  [/model.*not.*(found|exist)/i, 'coworkErrorModelNotFound'],
+  // Model not found: standard, Qwen, Ollama, engine-side "Unknown model:"
+  [/unknown model|model.*not.*(found|exist)/i, 'coworkErrorModelNotFound'],
   // Provider request compatibility errors with a concrete field signal.
   [/Invalid value for ['"]content['"]:\s*expected a string, got null/i, CoworkErrorI18nKey.RequestParameterInvalid],
   [/Unknown parameter:\s*['"]image['"]/i, 'coworkErrorImageInputNotSupported'],
@@ -105,6 +118,9 @@ const ERROR_RULES: Array<[RegExp, string]> = [
   [/gateway.*draining|draining.*restart/i, 'coworkErrorGatewayDraining'],
   // Local file write/tool validation failures. Must precede generic network handling.
   [/Validation failed for tool ["']write["'][\s\S]*(path|must have required properties path)|write failed|failed to write/i, CoworkErrorI18nKey.FileWriteFailed],
+  // Engine-side session transcript lock: another task still owns the session
+  // ("session file locked (timeout after 10000ms)").
+  [/session file locked|session[_ ]file[_ ]lock/i, 'coworkErrorSessionFileLocked'],
   // Known provider safety-refusal template returned as an HTTP error.
   [/很抱歉，关于这个问题我无法提供相应的信息/i, CoworkErrorI18nKey.ContentFiltered],
   // Content moderation: Qwen, StepFun 451, generic
@@ -112,12 +128,32 @@ const ERROR_RULES: Array<[RegExp, string]> = [
     /DataInspectionFailed|content.*(review|filter)|content.*(blocked|rejected)|prompt.*(blocked|rejected)|output.*(blocked|rejected)|input.*(blocked|rejected)|safety.*(violation|filter|blocked|rejected)|policy.*violation|sensitive\s+(content|word|term)|敏感词|内容安全|安全审核|审核未通过|未通过.*审核|内容.*(违规|拦截)|inappropriate.*content|flagged.*input|\b451\b/i,
     CoworkErrorI18nKey.ContentFiltered,
   ],
+  // OpenClaw's failover user-copy templates wrap provider transport failures as
+  // "LLM request failed: <cause>". The cause clause carries the real signal, so
+  // read it before the generic LLM-request family at the bottom of this table.
+  [
+    /LLM request failed:\s*(?:connection refused|network connection was interrupted|network connection error|provider reported a network error|DNS lookup for the provider endpoint failed|the provider endpoint is unreachable|proxy or tunnel configuration blocked|TLS certificate)/i,
+    CoworkErrorI18nKey.NetworkError,
+  ],
+  [
+    /LLM request failed:\s*provider returned an (?:internal error|invalid streaming response)/i,
+    CoworkErrorI18nKey.ServerError,
+  ],
+  [
+    /LLM request failed:\s*provider rejected the request schema or tool payload/i,
+    CoworkErrorI18nKey.RequestParameterInvalid,
+  ],
   // Model/provider response timeouts. Must precede generic request/network timeouts.
   [/LLM (?:idle timeout|request timed out)|no response from model|model response (?:timeout|timed out)/i, CoworkErrorI18nKey.ModelResponseTimeout],
   // Network errors
   [new RegExp(`${UNAVAILABLE_NETWORK_CODE_PATTERN}|fetch failed|ConnectTimeoutError|network request failed|socket (?:hang up|closed|reset)|connection.*(?:refused|reset|aborted|closed|timeout|timed out)|could not connect|network.*error|request.*timed out`, 'i'), CoworkErrorI18nKey.NetworkError],
   // Server errors: HTTP 500/502/503
   [/internal.server.error|bad.gateway|service.unavailable|\b50[023]\b/i, CoworkErrorI18nKey.ServerError],
+  // OpenClaw's generic LLM failure family ("LLM request failed.",
+  // "LLM request failed with an unknown error."). No named cause survives in the
+  // text, so map it to localized copy instead of leaking the raw English
+  // template. Deliberately last: every specific rule above wins over it.
+  [/LLM request failed/i, CoworkErrorI18nKey.ModelRequestFailed],
   // Unknown / unclassified errors from upstream (OpenClaw wraps unrecognized errors)
   [/unknown error|an unknown error occurred/i, 'coworkErrorUnknown'],
 ];
@@ -135,4 +171,33 @@ export function classifyErrorKey(error: string): string | null {
 
 export function isLobsterAIQuotaExhaustedError(error: string): boolean {
   return LOBSTERAI_QUOTA_EXHAUSTED_PATTERN.test(error);
+}
+
+/**
+ * CJK text (Han characters plus CJK/full-width punctuation). Used to tell
+ * "copy written for the user" apart from "raw English template from upstream".
+ */
+const LOCALIZED_TEXT_PATTERN = /[\u3000-\u303F\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF]/;
+
+/**
+ * OpenClaw's catch-all LLM failure templates: what the engine says when it has
+ * no cause to report. They match a classify rule (so users never see the English
+ * text) but they are not a *cause*, so callers that scan several error fields for
+ * the real signal must skip them \u2014 otherwise the template masks the signal.
+ */
+const GENERIC_LLM_REQUEST_FAILED_PATTERN = /^LLM request failed(?: with an unknown error)?\.?$/i;
+
+export function isGenericLlmRequestFailedText(text: string): boolean {
+  return GENERIC_LLM_REQUEST_FAILED_PATTERN.test(text.trim());
+}
+
+/**
+ * True when the text already reads as localized (Chinese) copy: our own
+ * translated strings, or an engine-authored Chinese message. Such text is safe
+ * to show as-is. Everything else is treated as a raw upstream template and must
+ * be replaced by localized copy — the original stays available in the
+ * technical-details disclosure.
+ */
+export function looksLikeLocalizedErrorCopy(text: string): boolean {
+  return LOCALIZED_TEXT_PATTERN.test(text);
 }

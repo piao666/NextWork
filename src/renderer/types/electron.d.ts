@@ -1048,6 +1048,8 @@ interface IElectronAPI {
       imageAttachments?: Array<{ name: string; mimeType: string; base64Data: string; sizeBytes?: number; localPath?: string; previewMimeType?: string; previewBase64Data?: string }>;
       mediaSelection?: { mode: string; modelId?: string; modelName?: string; imageModelId?: string; videoModelId?: string };
       mediaReferences?: Array<{ token: string; mediaType: string; index: number; fileId: string; fileName: string; mimeType: string; localPath?: string; remoteUrl?: string; dataUrl?: string; role?: string }>;
+      /** 见 CoworkStartOptions.manualModelSelection：手选模式下主进程不做 auto failover / 档位路由换模型。 */
+      manualModelSelection?: boolean;
     }) => Promise<{
       success: boolean;
       session?: CoworkSession;
@@ -1070,6 +1072,8 @@ interface IElectronAPI {
       imageAttachments?: Array<{ name: string; mimeType: string; base64Data: string; sizeBytes?: number; localPath?: string; previewMimeType?: string; previewBase64Data?: string }>;
       mediaSelection?: { mode: string; modelId?: string; modelName?: string; imageModelId?: string; videoModelId?: string };
       mediaReferences?: Array<{ token: string; mediaType: string; index: number; fileId: string; fileName: string; mimeType: string; localPath?: string; remoteUrl?: string; dataUrl?: string; role?: string }>;
+      /** 见 CoworkContinueOptions.manualModelSelection：手选模式下主进程不做 auto failover / 档位路由换模型。 */
+      manualModelSelection?: boolean;
     }) => Promise<{
       success: boolean;
       session?: CoworkSession;
@@ -1312,6 +1316,8 @@ interface IElectronAPI {
         agentId?: string;
         historyUserMessages?: string[];
         conversationHistory?: Array<{ role: 'user' | 'assistant'; content: string }>;
+        /** 手选模型模式：直连侧也要跳过档位分类，不许偷偷升档。 */
+        manualModelSelection?: boolean;
       }) => Promise<{
         ok: boolean;
         error?: string;
@@ -2232,6 +2238,7 @@ interface IElectronAPI {
         modelType?: number;
         hideInUI?: boolean;
         iconUrl?: string;
+        iconUrlDark?: string;
         group?: string;
         priceIndex?: number;
         sortOrder?: number;
@@ -2251,6 +2258,8 @@ interface IElectronAPI {
         contextWindow?: number | null;
         costMultiplier?: number;
         moreModel?: boolean;
+        iconUrl?: string;
+        iconUrlDark?: string;
       }>;
       imageModels?: Array<{
         modelId: string;

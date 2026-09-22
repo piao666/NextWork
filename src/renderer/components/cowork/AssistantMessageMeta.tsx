@@ -1,0 +1,125 @@
+import React from 'react';
+
+import {
+  type CoworkGoal,
+  formatCoworkGoalCompletionDuration,
+} from '../../../shared/cowork/goal';
+import { i18nService } from '../../services/i18n';
+import type { CoworkMessage, CoworkMessageMetadata } from '../../types/cowork';
+import { formatMessageDateTime } from '../../utils/tokenFormat';
+import GoalIcon from '../icons/GoalIcon';
+import MessageForkIcon from '../icons/MessageForkIcon';
+import { reportConversationMessageAction } from './conversationAnalytics';
+import { MessageCopyButton } from './MessageActionButton';
+import {
+  getMessageModelLabel,
+  MEDIA_TOKEN_DISPLAY_RE,
+  messageMetaClassName,
+} from './messageDisplayUtils';
+import { parseProposedPlanBlock } from './proposedPlanParser';
+
+/** 助手消息的可复制文本：正文（剥掉 MEDIA token）加计划块文本。 */
+export const getAssistantMessageCopyContent = (
+  message: CoworkMessage,
+  mapDisplayText?: (value: string) => string,
+): string => {
+  const rawContent = mapDisplayText ? mapDisplayText(message.content) : message.content;
+  const proposedPlan = parseProposedPlanBlock(rawContent);
+  const displayContent = proposedPlan.visibleText.replace(MEDIA_TOKEN_DISPLAY_RE, '').trimEnd();
+  return [
+    displayContent,
+    proposedPlan.planText,
+  ].filter((part): part is string => Boolean(part)).join('\n\n');
+};
+
+const ForkButton: React.FC<{
+  message: CoworkMessage;
+  onFork: () => void;
+}> = ({ message, onFork }) => (
+  <button
+    type="button"
+    onClick={(event) => {
+      event.stopPropagation();
+      reportConversationMessageAction({
+        actionType: 'fork_from_assistant_message',
+        message,
+      });
+      onFork();
+    }}
+    className="rounded-md hover:bg-surface-raised transition-all duration-200 opacity-100"
+    tabIndex={0}
+    title={i18nService.t('coworkForkFromMessage')}
+    aria-label={i18nService.t('coworkForkFromMessage')}
+  >
+    <MessageForkIcon className="h-4 w-4 text-secondary" />
+  </button>
+);
+
+/**
+ * 助手回复底部的操作 / 状态行：复制、分叉、模型名、时间。
+ *
+ * 单独成组件是因为它不总紧贴正文 —— 设计上它排在整轮结果（正文、思考组、
+ * 产物卡片）的最后，那种场合由 AssistantTurnBlock 在内容末尾渲染。
+ */
+const AssistantMessageMeta: React.FC<{
+  message: CoworkMessage;
+  turnMetadata?: CoworkMessageMetadata | null;
+  completedGoal?: CoworkGoal | null;
+  mapDisplayText?: (value: string) => string;
+  onFork?: (messageId: string) => void;
+}> = ({
+  message,
+  turnMetadata,
+  completedGoal,
+  mapDisplayText,
+  onFork,
+}) => {
+  const modelLabel = getMessageModelLabel(turnMetadata);
+  const goalCompletionDuration = completedGoal
+    ? formatCoworkGoalCompletionDuration(completedGoal)
+    : null;
+  const goalCompletionLabel = goalCompletionDuration
+    ? i18nService.t('coworkGoalCompletedIn').replace('{duration}', goalCompletionDuration)
+    : null;
+  const copyContent = getAssistantMessageCopyContent(message, mapDisplayText);
+
+  return (
+    <div
+      className={`${messageMetaClassName(true, 'left', 'gap-2', 'mt-4')} cowork-assistant-message-meta`}
+      data-cowork-search-exclude="true"
+    >
+      {goalCompletionLabel && (
+        <span className="inline-flex items-center gap-1 text-secondary">
+          <GoalIcon className="h-4 w-4" />
+          <span>{goalCompletionLabel}</span>
+        </span>
+      )}
+      {/* 拷贝 / 分叉两枚图标提到最前，彼此间距 6px；模型名与时间跟在其后。 */}
+      <span className="inline-flex items-center gap-1.5">
+        <MessageCopyButton
+          flush
+          content={copyContent}
+          onCopy={(result) => reportConversationMessageAction({
+            actionType: 'copy_message',
+            message,
+            params: {
+              result,
+              copySource: 'assistant_message',
+              copiedLength: copyContent.length,
+            },
+          })}
+        />
+        {onFork && (
+          <ForkButton
+            message={message}
+            onFork={() => onFork(message.id)}
+          />
+        )}
+      </span>
+      {modelLabel && <span>{modelLabel}</span>}
+      <span>{formatMessageDateTime(message.timestamp)}</span>
+    </div>
+  );
+};
+
+export default AssistantMessageMeta;

@@ -1,4 +1,4 @@
-import { CheckIcon } from '@heroicons/react/24/outline';
+import { CheckIcon, ChevronRightIcon } from '@heroicons/react/24/outline';
 import Lottie from 'lottie-react';
 import React, { useMemo, useState } from 'react';
 import { useSelector } from 'react-redux';
@@ -23,6 +23,7 @@ import {
   getToolResultCollapsedDisplay,
   getToolResultDisplay,
   getToolResultLineCountSummary,
+  getToolRowStatusIcon,
   hasText,
   isBashLikeToolName,
   isCronToolName,
@@ -214,6 +215,11 @@ const ToolCallGroup: React.FC<{
   })();
 
   const isBashTool = isBashLikeToolName(rawToolName);
+  // 行首纯展示图标（不响应点击）：新生成的可预览产物走「查看」，其余按语义。
+  const rowStatusIcon = getToolRowStatusIcon(
+    rawToolName,
+    toolInput as Record<string, unknown> | undefined,
+  );
   const activityState = !toolResult
     ? 'running'
     : isToolError
@@ -268,6 +274,12 @@ const ToolCallGroup: React.FC<{
         }}
         className="w-full flex items-start gap-2 text-left group relative z-10"
       >
+        {/* 语义图标：纯展示，不响应点击；认不出语义的行落到默认图标，不留空位。 */}
+        <i
+          className={`iconfont ${rowStatusIcon} flex-shrink-0 text-[16px] text-[#868686] -mr-0.5 mt-0.5`}
+          style={{ lineHeight: 1 }}
+          aria-hidden="true"
+        />
         <span className={`mt-1.5 w-2 h-2 rounded-full flex-shrink-0 ${
           !toolResult && isSessionStreaming
             ? 'bg-blue-500 animate-pulse'
@@ -302,6 +314,12 @@ const ToolCallGroup: React.FC<{
             </div>
           )}
         </div>
+        {/* 折叠/展开指示：所有工具行常显，展开时右转 90° */}
+        <ChevronRightIcon
+          className={`mt-0.5 h-3 w-3 shrink-0 text-secondary transition-transform duration-200 ${
+            isExpanded ? 'rotate-90' : ''
+          }`}
+        />
       </button>
       {footer && (
         <div className="ml-4 mt-2">
@@ -320,7 +338,7 @@ const ToolCallGroup: React.FC<{
               autoplay
               style={{ width: 36, height: 36 }}
             />
-            <span className="text-sm font-medium text-secondary">
+            <span className="shimmer-text text-sm font-medium">
               {i18nService.t(mediaKind === 'image' ? 'mediaGeneratingImage' : 'mediaGeneratingVideo')}
             </span>
             {streamingInfo.taskId && (
@@ -348,7 +366,7 @@ const ToolCallGroup: React.FC<{
               autoplay
               style={{ width: 36, height: 36 }}
             />
-            <span className="text-sm font-medium text-secondary">
+            <span className="shimmer-text text-sm font-medium">
               {i18nService.t(isVideo ? 'mediaGeneratingVideo' : 'mediaGeneratingImage')}
             </span>
             {displayTaskId && (

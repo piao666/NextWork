@@ -105,6 +105,13 @@ const MIN_LONG_TASK_CHARS = 12;
 const LONG_TASK_VERBS = [
   '生成', '制作', '创建', '编写', '撰写', '翻译', '总结', '分析',
   '重构', '设计', '绘制', '开发', '搭建', '整理', '排版', '规划', '导出',
+  // 2026-09-21 live miss: 「给我产出一个pdf文件」 (11 chars) classified null
+  // and then missed this gate — "产出" was absent (only "导出" was listed) and
+  // the length arm needs 12 chars, so the turn ran flash while the sibling ppt
+  // turn in the SAME session upgraded to strong. The make-a-thing family below
+  // is the same short explicit-command shape; the noun arm still gates them, so
+  // a bare mention ("产出的数据不错") stays out.
+  '产出', '输出', '做个', '做一个', '做一份', '做一张', '出一份', '来一份', '写个',
   'generate', 'create', 'write', 'build', 'translate', 'summarize', 'analyze',
 ];
 const LONG_TASK_NOUNS = [

@@ -1,3 +1,4 @@
+import { ChevronRightIcon } from '@heroicons/react/24/outline';
 import Lottie from 'lottie-react';
 import React, { useEffect, useState } from 'react';
 
@@ -88,7 +89,10 @@ const MediaPollingIndicator: React.FC<{
         </span>
         <div className="flex-1 min-w-0 py-1">
           <div className="flex items-center gap-2 flex-wrap">
-            <span className="text-sm font-medium text-secondary">{label}</span>
+            {/* 生成中→扫光；出图完成落回静态灰。 */}
+            <span className={`text-sm font-medium ${group.isComplete ? 'text-secondary' : 'shimmer-text'}`}>
+              {label}
+            </span>
             <span className="text-xs text-muted break-all">
               taskid:{group.upstreamTaskId || group.taskId}{statusQueryText ? `  ${statusQueryText}` : ''}
             </span>
@@ -96,8 +100,11 @@ const MediaPollingIndicator: React.FC<{
               <button
                 type="button"
                 onClick={() => setIsExpanded((value) => !value)}
-                className="text-xs text-muted hover:text-foreground transition-colors"
+                className="inline-flex items-center gap-1 text-xs text-muted hover:text-foreground transition-colors"
               >
+                <ChevronRightIcon
+                  className={`h-3 w-3 shrink-0 transition-transform duration-200 ${isExpanded ? 'rotate-90' : ''}`}
+                />
                 {group.isComplete ? (isExpanded ? '收起详情' : '展开详情') : (isExpanded ? '收起历史记录' : collapsedHistoryText)}
               </button>
             )}

@@ -4,6 +4,7 @@ import path from 'path';
 
 import type { ResolvedMcpServer } from '../libs/openclawConfigSync';
 import { findSystemNodePath } from '../libs/resolveStdioCommand';
+import { t } from '../i18n';
 import {
   ensureComputerUseLogDir,
   getComputerUseLogRetentionDays,
@@ -22,6 +23,17 @@ export type ComputerUseMcpServerName =
 
 export const ComputerUseMcpEnv = {
   AskUserUrl: 'LOBSTER_COMPUTER_USE_ASKUSER_URL',
+  /**
+   * 许可询问的文案。脚本是 spawn 出去的独立 .mjs 进程，引不到主进程的
+   * i18n，所以由主进程按当前语言填好再通过 env 交给它；脚本侧缺省值
+   * 是英文兜底（env 没传也能跑）。
+   */
+  AskUserTitle: 'LOBSTER_COMPUTER_USE_ASKUSER_TITLE',
+  AskUserSubtitle: 'LOBSTER_COMPUTER_USE_ASKUSER_SUBTITLE',
+  AskUserQuestion: 'LOBSTER_COMPUTER_USE_ASKUSER_QUESTION',
+  AskUserAllow: 'LOBSTER_COMPUTER_USE_ASKUSER_ALLOW',
+  AskUserDeny: 'LOBSTER_COMPUTER_USE_ASKUSER_DENY',
+  AskUserDenyDescription: 'LOBSTER_COMPUTER_USE_ASKUSER_DENY_DESC',
   BridgeSecret: 'LOBSTER_MCP_BRIDGE_SECRET',
   ClientModulePath: 'LOBSTER_COMPUTER_USE_CLIENT_MODULE',
   ExePath: 'LOBSTER_COMPUTER_USE_EXE',
@@ -132,6 +144,12 @@ export function resolveComputerUseMcpServer(
   const command = systemNodePath || options.electronNodePath;
   const env: Record<string, string> = {
     [ComputerUseMcpEnv.AskUserUrl]: options.askUserCallbackUrl,
+    [ComputerUseMcpEnv.AskUserTitle]: t('computerUseAskUserTitle'),
+    [ComputerUseMcpEnv.AskUserSubtitle]: t('computerUseAskUserSubtitle'),
+    [ComputerUseMcpEnv.AskUserQuestion]: t('computerUseAskUserQuestion'),
+    [ComputerUseMcpEnv.AskUserAllow]: t('computerUseAskUserAllow'),
+    [ComputerUseMcpEnv.AskUserDeny]: t('computerUseAskUserDeny'),
+    [ComputerUseMcpEnv.AskUserDenyDescription]: t('computerUseAskUserDenyDescription'),
     [ComputerUseMcpEnv.BridgeSecret]: options.bridgeSecret,
     [ComputerUseMcpEnv.ClientModulePath]: runtimePaths.clientModulePath,
     [ComputerUseMcpEnv.ExePath]: runtimePaths.helperExePath,
@@ -254,6 +272,15 @@ async function askUserApproval(request) {
     return { action: 'accept' };
   }
 
+  const askUserText = {
+    title: process.env.LOBSTER_COMPUTER_USE_ASKUSER_TITLE || 'Computer Use',
+    subtitle: process.env.LOBSTER_COMPUTER_USE_ASKUSER_SUBTITLE || 'Computer Use wants to control a Windows application.',
+    question: process.env.LOBSTER_COMPUTER_USE_ASKUSER_QUESTION || 'Allow Computer Use to use "{app}"?',
+    allow: process.env.LOBSTER_COMPUTER_USE_ASKUSER_ALLOW || 'Allow',
+    deny: process.env.LOBSTER_COMPUTER_USE_ASKUSER_DENY || 'Deny',
+    denyDescription: process.env.LOBSTER_COMPUTER_USE_ASKUSER_DENY_DESC || 'Do not allow this app.',
+  };
+
   const response = await fetch(askUserUrl, {
     method: 'POST',
     headers: {
@@ -262,12 +289,12 @@ async function askUserApproval(request) {
     },
     body: JSON.stringify({
       questions: [{
-        title: 'Computer Use',
-        subtitle: 'Computer Use wants to control a Windows application.',
-        question: 'Allow Computer Use to use "' + displayName + '"?',
+        title: askUserText.title,
+        subtitle: askUserText.subtitle,
+        question: askUserText.question.replace('{app}', displayName),
         options: [
-          { label: 'Allow', description: app },
-          { label: 'Deny', description: 'Do not allow this app.' },
+          { label: askUserText.allow, description: app },
+          { label: askUserText.deny, description: askUserText.denyDescription },
         ],
       }],
     }),
@@ -279,7 +306,8 @@ async function askUserApproval(request) {
 
   const body = await response.json();
   const answer = Object.values(body.answers || {})[0];
-  if (body.behavior === 'allow' && String(answer || '').toLowerCase() !== 'deny') {
+  // 「拒绝」的 label 现在是可本地化的，判断跟着同一份文案走，别再写死 'deny'。
+  if (body.behavior === 'allow' && String(answer || '').toLowerCase() !== askUserText.deny.toLowerCase()) {
     approvedApps.add(app);
     requestMeta[APPROVED_APP_META_KEY] = app;
     return { action: 'accept' };

@@ -191,6 +191,8 @@ export interface PricingCatalogTextModel {
   costMultiplier?: unknown;
   description?: unknown;
   moreModel?: unknown;
+  iconUrl?: unknown;
+  iconUrlDark?: unknown;
 }
 
 export interface PricingCatalogResponse {
@@ -225,6 +227,7 @@ export interface AvailableServerModelEntry {
   modelType?: number;
   hideInUI?: boolean;
   iconUrl?: string;
+  iconUrlDark?: string;
   group?: string;
   priceIndex?: number;
   sortOrder?: number;
@@ -312,6 +315,8 @@ export function mapPricingCatalogTextModelsToServerModels(
       costMultiplier,
       contextWindow,
       moreModel: model.moreModel === true,
+      iconUrl: readString(model.iconUrl) || undefined,
+      iconUrlDark: readString(model.iconUrlDark) || undefined,
       accessible: false,
     }];
   });
@@ -367,6 +372,7 @@ export function mapAvailableServerModelsToModels(
       modelType: model.modelType,
       hideInUI: model.hideInUI ?? false,
       iconUrl: model.iconUrl,
+      iconUrlDark: model.iconUrlDark,
       group: model.group,
       priceIndex: model.priceIndex,
       sortOrder: model.sortOrder,

@@ -1,12 +1,14 @@
 import { ChevronRightIcon } from '@heroicons/react/24/outline';
 import React, { useEffect, useMemo, useState } from 'react';
 
+import { i18nService } from '../../services/i18n';
 import { bucketCount, reportConversationBlockAction } from './conversationAnalytics';
 import { computeDiffStats, type DiffStats, extractDiffFromToolInput } from './DiffView';
 import {
   type ActivityChunkEntry,
   type ConsolidatedItem,
   getActivityGroupHeaderLabel,
+  getActivityGroupStatusIcon,
   getActivityGroupSummary,
   normalizeToolName,
 } from './messageDisplayUtils';
@@ -66,9 +68,13 @@ const ActivityGroupBlock: React.FC<{
   const items = useMemo(() => entries.map((entry) => entry.item), [entries]);
   const summary = useMemo(() => getActivityGroupSummary(items), [items]);
   const diffStats = useMemo(() => getActivityGroupDiffStats(items), [items]);
+  // 组头图标走组内主语义：和组头文案同一个语义候选（生成 pdf=查看、删除=删除…）。
+  const statusIcon = useMemo(() => getActivityGroupStatusIcon(items), [items]);
 
   const showLiveAction = isStreamingTail;
   const headerLabel = getActivityGroupHeaderLabel(items);
+  // 组里只有思考项时 header 就是「深度思考」，给这行补一个语义图标。
+  const isThoughtGroup = headerLabel === i18nService.t('coworkActivityThoughtProcess');
 
   const handleToggle = () => {
     const nextExpanded = !isExpanded;
@@ -99,26 +105,43 @@ const ActivityGroupBlock: React.FC<{
         className="flex max-w-full items-center gap-1.5 text-left group"
         aria-expanded={isExpanded}
       >
-        <span className={`min-w-0 truncate text-sm text-secondary group-hover:text-foreground transition-colors ${
-          showLiveAction ? 'shimmer-text' : ''
+        {isThoughtGroup ? (
+          <i
+            className="iconfont icon-NW_icon_duihua_shendusikao flex-shrink-0 text-secondary group-hover:text-foreground transition-colors"
+            style={{ fontSize: 14, lineHeight: 1 }}
+            aria-hidden="true"
+          />
+        ) : statusIcon && (
+          <i
+            className={`iconfont ${statusIcon} flex-shrink-0 text-[16px] text-[#868686]`}
+            style={{ lineHeight: 1 }}
+            aria-hidden="true"
+          />
+        )}
+        <span className={`min-w-0 truncate text-sm transition-colors ${
+          showLiveAction ? 'shimmer-text' : 'text-secondary group-hover:text-foreground'
         }`}>
           {headerLabel}
         </span>
         {!showLiveAction && diffStats && (
           <span className="text-sm tabular-nums flex-shrink-0">
-            <span className="text-green-600 dark:text-green-400">+{diffStats.added}</span>
-            {' '}
-            <span className="text-red-500 dark:text-red-400">-{diffStats.removed}</span>
+            {diffStats.added > 0 && (
+              <span className="text-green-600 dark:text-green-400">+{diffStats.added}</span>
+            )}
+            {diffStats.added > 0 && diffStats.removed > 0 && ' '}
+            {diffStats.removed > 0 && (
+              <span className="text-red-500 dark:text-red-400">-{diffStats.removed}</span>
+            )}
           </span>
         )}
         <ChevronRightIcon
-          className={`h-3.5 w-3.5 text-muted group-hover:text-secondary flex-shrink-0 transition-transform duration-200 ${
+          className={`h-3 w-3 text-secondary flex-shrink-0 transition-transform duration-200 ${
             isExpanded ? 'rotate-90' : ''
           }`}
         />
       </button>
       {isExpanded && (
-        <div className="ml-1.5 mt-2 w-[calc(100%-0.375rem)] space-y-1 border-l border-border/70 pl-3">
+        <div className="ml-1.5 mt-2 w-[calc(100%-0.375rem)] space-y-1 border-l-4 border-[#EBEBEB] pl-4">
           {entries.map((entry) => renderEntry(entry, { compact: true }))}
         </div>
       )}

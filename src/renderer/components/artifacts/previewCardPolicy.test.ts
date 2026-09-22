@@ -43,6 +43,7 @@ describe('preview card presentation policy', () => {
       iconKind: PreviewCardIconKind.File,
       title: '欢迎页面',
       subtitle: '网页',
+      hoverSubtitle: '在浏览器中打开',
       iconFileName: 'welcome.html',
       defaultOpenAction: PreviewCardOpenAction.Browser,
     });
@@ -88,6 +89,7 @@ describe('preview card presentation policy', () => {
       displayKind: PreviewCardDisplayKind.Document,
       iconKind: PreviewCardIconKind.File,
       subtitle: '文档 · PDF',
+      hoverSubtitle: '打开预览',
       defaultOpenAction: PreviewCardOpenAction.Preview,
     });
   });

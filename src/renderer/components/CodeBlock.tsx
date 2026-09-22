@@ -641,6 +641,58 @@ const oneLightHighlightStyle = HighlightStyle.define([
   { tag: t.invalid, color: '#ca1243' },
 ]);
 
+/**
+ * Diff 视图专用色板 —— 对齐 GitHub 提交 diff 的显示效果：
+ * 标签/实体绿、字符串深蓝、属性名蓝、关键字红、注释灰，代码正文近黑。
+ * 只作用于 merge diff 块，普通代码块仍走 One Light / One Dark。
+ */
+const githubDiffLightHighlightStyle = HighlightStyle.define([
+  { tag: [t.name, t.tagName, t.typeName, t.className, t.namespace], color: '#06BC64' },
+  { tag: [t.propertyName, t.attributeName], color: '#2572CB' },
+  { tag: t.keyword, color: '#EA0000' },
+  { tag: [t.string, t.special(t.string), t.attributeValue], color: '#0a3069' },
+  { tag: [t.number, t.atom, t.bool, t.color, t.constant(t.name), t.standard(t.name)], color: '#2572CB' },
+  { tag: [t.variableName, t.special(t.variableName), t.changed, t.annotation, t.modifier, t.self], color: '#953800' },
+  { tag: [t.function(t.variableName), t.labelName], color: '#8250df' },
+  { tag: [t.operator, t.operatorKeyword, t.escape, t.regexp], color: '#2572CB' },
+  { tag: [t.link, t.url], color: '#2572CB' },
+  // <!DOCTYPE html> 单独拎出来：lezer 打的是 documentMeta（meta 族），
+  // 不写这条会被下面注释灰吃掉，设计上要红。
+  { tag: t.documentMeta, color: '#EA0000' },
+  { tag: [t.definition(t.name), t.separator], color: '#24292f' },
+  { tag: [t.meta, t.comment, t.processingInstruction], color: '#6e7781' },
+  { tag: t.heading, fontWeight: 'bold', color: '#2572CB' },
+  { tag: t.strong, fontWeight: 'bold' },
+  { tag: t.emphasis, fontStyle: 'italic' },
+  { tag: t.strikethrough, textDecoration: 'line-through' },
+  { tag: t.inserted, color: '#06BC64' },
+  { tag: t.deleted, color: '#82071e' },
+  { tag: t.invalid, color: '#EA0000' },
+]);
+
+/** GitHub Dark 版本的 diff 色板（深色模式）。 */
+const githubDiffDarkHighlightStyle = HighlightStyle.define([
+  { tag: [t.name, t.tagName, t.typeName, t.className, t.namespace], color: '#06BC64' },
+  { tag: [t.propertyName, t.attributeName], color: '#2572CB' },
+  { tag: t.keyword, color: '#EA0000' },
+  { tag: [t.string, t.special(t.string), t.attributeValue], color: '#a5d6ff' },
+  { tag: [t.number, t.atom, t.bool, t.color, t.constant(t.name), t.standard(t.name)], color: '#2572CB' },
+  { tag: [t.variableName, t.special(t.variableName), t.changed, t.annotation, t.modifier, t.self], color: '#ffa657' },
+  { tag: [t.function(t.variableName), t.labelName], color: '#d2a8ff' },
+  { tag: [t.operator, t.operatorKeyword, t.escape, t.regexp], color: '#2572CB' },
+  { tag: [t.link, t.url], color: '#2572CB' },
+  { tag: t.documentMeta, color: '#EA0000' },
+  { tag: [t.definition(t.name), t.separator], color: '#c9d1d9' },
+  { tag: [t.meta, t.comment, t.processingInstruction], color: '#8b949e' },
+  { tag: t.heading, fontWeight: 'bold', color: '#2572CB' },
+  { tag: t.strong, fontWeight: 'bold' },
+  { tag: t.emphasis, fontStyle: 'italic' },
+  { tag: t.strikethrough, textDecoration: 'line-through' },
+  { tag: t.inserted, color: '#06BC64' },
+  { tag: t.deleted, color: '#ffdcd7' },
+  { tag: t.invalid, color: '#EA0000' },
+]);
+
 const baseTheme = EditorView.theme({
   '&': {
     fontSize: 'var(--lobster-code-font-size)',
@@ -660,7 +712,11 @@ const baseTheme = EditorView.theme({
   // Diff colors
   '.cm-deletedChunk': { backgroundColor: 'rgba(255,80,80,0.15)' },
   '.cm-insertedChunk': { backgroundColor: 'rgba(60,180,100,0.15)' },
-  '.cm-changedText': { backgroundColor: 'rgba(255,200,0,0.25)' },
+  // 行内被删掉的文字：merge view 默认在字词底部画橙红渐变条（看着像下划线），
+  // 这里用 background 简写盖掉、只留淡红底。它的选择器特异性比 theme 高，所以要 !important。
+  '.cm-deletedText, .cm-deletedChunk .cm-deletedText': {
+    background: 'rgba(255,80,80,0.22) !important',
+  },
   // Custom search panel
   '.cm-search-custom': {
     display: 'flex',
@@ -788,11 +844,12 @@ const darkThemeExt = EditorView.theme({
   '&.cm-focused .cm-selectionBackground, .cm-selectionBackground': {
     backgroundColor: 'color-mix(in srgb, var(--lobster-primary) 30%, transparent) !important',
   },
+  // 增删底色（设计稿）：新增 #06BC64、删除 #FFEFF0，深色下同色相降透明度
   '.cm-deletedChunk .cm-line, .cm-changedChunk .cm-deletedLine': {
-    backgroundColor: 'rgba(255,80,80,0.18)',
+    backgroundColor: 'rgba(255,239,240,0.10)',
   },
   '.cm-insertedChunk .cm-line, .cm-changedChunk .cm-insertedLine': {
-    backgroundColor: 'rgba(60,200,100,0.15)',
+    backgroundColor: 'rgba(6,188,100,0.20)',
   },
   '.cm-indent-markers': {
     '--indent-marker-bg-color': 'rgba(255,255,255,0.08)',
@@ -804,6 +861,13 @@ const darkThemeExt = EditorView.theme({
 const syntaxHighlightExt = (isDark: boolean): Extension =>
   syntaxHighlighting(isDark ? oneDarkHighlightStyle : oneLightHighlightStyle);
 
+/**
+ * Diff 块专用高亮 —— 走 GitHub 提交 diff 的色板（标签绿 / 字符串深蓝 / 关键字红）。
+ * 普通代码块仍用 One Light / One Dark，两者互不影响。
+ */
+const diffSyntaxHighlightExt = (isDark: boolean): Extension =>
+  syntaxHighlighting(isDark ? githubDiffDarkHighlightStyle : githubDiffLightHighlightStyle);
+
 const lightThemeExt = EditorView.theme({
   '&': { backgroundColor: 'transparent', color: '#383a42' },
   '.cm-gutters': { backgroundColor: 'transparent', color: 'var(--lobster-text-muted)' },
@@ -811,10 +875,10 @@ const lightThemeExt = EditorView.theme({
     backgroundColor: 'color-mix(in srgb, var(--lobster-primary) 16%, transparent) !important',
   },
   '.cm-deletedChunk .cm-line, .cm-changedChunk .cm-deletedLine': {
-    backgroundColor: 'rgba(220,40,40,0.12)',
+    backgroundColor: '#FFEFF0',
   },
   '.cm-insertedChunk .cm-line, .cm-changedChunk .cm-insertedLine': {
-    backgroundColor: 'rgba(30,160,60,0.12)',
+    backgroundColor: 'rgba(6,188,100,0.12)',
   },
   '.cm-indent-markers': {
     '--indent-marker-bg-color': 'rgba(0,0,0,0.08)',
@@ -1125,12 +1189,15 @@ const DiffView: React.FC<DiffViewProps> = ({ original, modified, langSupport, is
     const exts: Extension[] = [
       baseTheme,
       isDark ? darkThemeExt : lightThemeExt,
-      syntaxHighlightExt(isDark),
+      diffSyntaxHighlightExt(isDark),
       EditorView.editable.of(false),
       unifiedMergeView({
         original,
-        highlightChanges: true,
-        gutter: true,
+        // 不做行内改动标记：merge view 默认会给"这一行里被改掉的那几个字"
+        // 加绿线/黄底之类的记号，设计上不要，增删只靠整行底色 + 行号 + 语法高亮字色区分。
+        highlightChanges: false,
+        // 关闭变更侧栏：设计上不要左侧那条竖线，增删只靠底色 + 行号承担
+        gutter: false,
         mergeControls: false,
         syntaxHighlightDeletions: true,
         allowInlineDiffs: true,

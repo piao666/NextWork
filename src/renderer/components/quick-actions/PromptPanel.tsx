@@ -1,20 +1,16 @@
-import { ArrowRightIcon } from '@heroicons/react/24/outline';
 import React from 'react';
 import { useDispatch,useSelector } from 'react-redux';
 
-import { i18nService } from '../../services/i18n';
 import { RootState } from '../../store';
 import { selectPrompt } from '../../store/slices/quickActionSlice';
 import type { LocalizedPrompt, LocalizedQuickAction } from '../../types/quickAction';
-import XMarkIcon from '../icons/XMarkIcon';
 
 interface PromptPanelProps {
   action: LocalizedQuickAction;
   onPromptSelect: (prompt: string, promptId: string) => void;
-  onClose?: () => void;
 }
 
-const PromptPanel: React.FC<PromptPanelProps> = ({ action, onPromptSelect, onClose }) => {
+const PromptPanel: React.FC<PromptPanelProps> = ({ action, onPromptSelect }) => {
   const dispatch = useDispatch();
   const selectedPromptId = useSelector(
     (state: RootState) => state.quickAction.selectedPromptId
@@ -30,27 +26,10 @@ const PromptPanel: React.FC<PromptPanelProps> = ({ action, onPromptSelect, onClo
   }
 
   return (
-    <div data-skin-prompt-panel="true" className="w-full animate-fade-in-up">
+    <div data-skin-prompt-panel="true" className="w-full max-w-[820px] animate-fade-in-up">
       {/* 标题 */}
-      <div className="mb-2.5 flex items-center justify-between px-0.5">
-        <span className="text-xs font-medium text-secondary">
-          {action.label}
-        </span>
-        {onClose && (
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label={i18nService.t('coworkQuickActionCollapse')}
-            title={i18nService.t('coworkQuickActionCollapse')}
-            className="flex h-5 w-5 items-center justify-center rounded-md text-secondary transition-colors duration-150 hover:bg-surface-raised hover:text-foreground"
-          >
-            <XMarkIcon className="h-3.5 w-3.5" />
-          </button>
-        )}
-      </div>
-
       {/* 提示词卡片网格 */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
         {action.prompts.map((prompt) => {
           const isPromptSelected = selectedPromptId === prompt.id;
 
@@ -60,38 +39,24 @@ const PromptPanel: React.FC<PromptPanelProps> = ({ action, onPromptSelect, onClo
               type="button"
               onClick={() => handlePromptClick(prompt)}
               className={`
-                group relative flex flex-col items-start gap-1.5 px-3.5 py-3 rounded-lg
-                border text-left transition-all duration-200
+                group relative flex h-10 flex-row items-center gap-2 rounded-lg border-0 px-4 py-2 text-left transition-all duration-200
                 ${
                   isPromptSelected
-                    ? 'dark:bg-primary-muted bg-primary-muted border-[color-mix(in_srgb,var(--lobster-primary)_50%,transparent)]'
-                    : 'bg-surface border-border hover:border-primary/30 hover:bg-surface-raised'
+                    ? 'bg-[rgba(225,227,232,0.5)] dark:bg-white/10'
+                    : 'bg-white hover:bg-[rgba(225,227,232,0.5)] dark:bg-transparent dark:hover:bg-white/[0.08]'
                 }
               `}
             >
-              {/* 标题 */}
-              <div className="flex items-center justify-between w-full">
-                <span className={`text-sm font-medium ${isPromptSelected ? 'text-primary' : 'text-foreground'}`}>
-                  {prompt.label}
-                </span>
-                <ArrowRightIcon
-                  className={`
-                    w-3.5 h-3.5 transition-all duration-200
-                    ${
-                      isPromptSelected
-                        ? 'text-primary translate-x-0 opacity-100'
-                        : 'text-secondary -translate-x-1 opacity-0 group-hover:translate-x-0 group-hover:opacity-100'
-                    }
-                  `}
-                />
+              <i className="iconfont icon-Nw_icon_wenzi inline-flex h-4 w-4 shrink-0 items-center justify-center text-[#000000] dark:text-foreground" style={{ fontSize: 16, lineHeight: 1 }} aria-hidden="true" />
+              <div className="flex min-w-0 items-center gap-2">
+                <span className="shrink-0 text-sm font-medium text-[#000000] dark:text-foreground">{prompt.label}</span>
+                {prompt.description && <span className="truncate text-[13px] text-[#868686] dark:text-secondary">/ {prompt.description}</span>}
               </div>
-
-              {/* 描述 */}
-              {prompt.description && (
-                <p className="text-xs text-secondary line-clamp-2">
-                  {prompt.description}
-                </p>
-              )}
+                <i
+                  aria-hidden="true"
+                  className="iconfont icon-Nw_icon_zuoshangjiantou ml-auto inline-flex h-3 w-3 -translate-x-1 shrink-0 items-center justify-center text-black opacity-0 transition-all duration-200 group-hover:translate-x-0 group-hover:opacity-100 dark:text-foreground"
+                  style={{ fontSize: 12, lineHeight: 1 }}
+                />
             </button>
           );
         })}

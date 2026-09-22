@@ -36,6 +36,7 @@ export interface Model {
   modelType?: number; // 1 = chat, 2 = image
   hideInUI?: boolean;
   iconUrl?: string;
+  iconUrlDark?: string;
   group?: string;
   priceIndex?: number;
   sortOrder?: number;

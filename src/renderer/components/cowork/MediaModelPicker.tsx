@@ -61,6 +61,7 @@ interface MediaModelListResponseItem {
   type?: unknown;
   description?: unknown;
   iconUrl?: unknown;
+  iconUrlDark?: unknown;
   group?: unknown;
   priceIndex?: unknown;
   sortOrder?: unknown;
@@ -617,6 +618,33 @@ const resolveMediaModelIcon = (model: MediaModel): React.ReactNode => {
   return getProviderIcon(hint?.iconKey ?? ProviderName.Custom);
 };
 
+const renderMediaModelIcon = (model: MediaModel, compact: boolean): React.ReactNode => {
+  const sizeClassName = compact ? 'h-3.5 w-3.5' : 'h-5 w-5';
+  if (model.iconUrl || model.iconUrlDark) {
+    return (
+      <span className={`${sizeClassName} flex shrink-0 items-center justify-center`}>
+        <img
+          src={model.iconUrl || model.iconUrlDark}
+          alt={model.displayName}
+          className={`${sizeClassName} rounded object-cover dark:hidden`}
+        />
+        <img
+          src={model.iconUrlDark || model.iconUrl}
+          alt=""
+          aria-hidden="true"
+          className={`${sizeClassName} hidden rounded object-cover dark:block`}
+        />
+      </span>
+    );
+  }
+
+  return (
+    <span className={`${sizeClassName} shrink-0 [&_svg]:h-full [&_svg]:w-full`}>
+      {resolveMediaModelIcon(model)}
+    </span>
+  );
+};
+
 const readString = (value: unknown): string | undefined => (
   typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined
 );
@@ -687,6 +715,7 @@ const mapPlatformModelToMediaModel = (
     unitLabel: readString(item.unitLabel),
     price: readNumber(item.price), // 映射价格字段
     iconUrl: readString(item.iconUrl), // 映射头像URL字段
+    iconUrlDark: readString(item.iconUrlDark), // 映射深色模式头像URL字段
   });
 };
 
@@ -721,15 +750,25 @@ const fetchPlatformMediaModels = async (
 interface MediaModelPickerProps {
   draftKey: string;
   disabled?: boolean;
+  onOpenChange?: (open: boolean) => void;
   /** 作为"＋"菜单内子菜单项渲染（菜单行 + 右侧弹出下拉） */
   menuEntry?: boolean;
   /** auto 模式（文本模型开关 ON）：媒体模型自主选择——用平台默认
    * 图/视频模型填充 selection，不写手选记忆（localStore），列表禁选；
    * OFF 时恢复现有手选行为。 */
   autoModelMode?: boolean;
+  /** 首页同时展示独立的图片生成、视频生成入口。 */
+  splitTriggers?: boolean;
 }
 
-const MediaModelPicker: React.FC<MediaModelPickerProps> = ({ draftKey, disabled, menuEntry = false, autoModelMode = false }) => {
+const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
+  draftKey,
+  disabled,
+  menuEntry = false,
+  autoModelMode = false,
+  splitTriggers = false,
+  onOpenChange,
+}) => {
   const dispatch = useDispatch();
   const [isOpen, setIsOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<'image' | 'video'>('image');
@@ -737,8 +776,10 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({ draftKey, disabled,
   const [loadError, setLoadError] = useState<string | null>(null);
   const dropdownRef = useRef<HTMLDivElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
+  const splitTriggerRef = useRef<HTMLDivElement>(null);
   const [hoveredModel, setHoveredModel] = useState<MediaModel | null>(null);
   const [hoverCardStyle, setHoverCardStyle] = useState<React.CSSProperties>({});
+  const [dropdownStyle, setDropdownStyle] = useState<React.CSSProperties>({});
   const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // "＋"菜单内子菜单为纯 hover 触发：移出菜单项/弹层时延迟关闭，期间移回可取消
   const menuEntryCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -753,6 +794,10 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({ draftKey, disabled,
 
   const selectionRef = useRef(selection);
   selectionRef.current = selection;
+
+  useEffect(() => {
+    onOpenChange?.(isOpen);
+  }, [isOpen, onOpenChange]);
 
   const fetchModels = useCallback(async () => {
     const hasCachedModels = mediaModels.image.length > 0 || mediaModels.video.length > 0;
@@ -857,7 +902,8 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({ draftKey, disabled,
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
       if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node) &&
-          buttonRef.current && !buttonRef.current.contains(e.target as Node)) {
+          buttonRef.current && !buttonRef.current.contains(e.target as Node) &&
+          (!splitTriggerRef.current || !splitTriggerRef.current.contains(e.target as Node))) {
         setIsOpen(false);
       }
     };
@@ -903,7 +949,6 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({ draftKey, disabled,
       }
       lastAutoSelectionRef.current = null;
     }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoModelMode, draftKey, dispatch, mediaModels.image, mediaModels.video]);
 
   useEffect(() => {
@@ -1000,25 +1045,41 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({ draftKey, disabled,
     await authService.login();
   };
 
+  const openSplitDropdown = (
+    mediaType: 'image' | 'video',
+    trigger: HTMLButtonElement,
+  ) => {
+    const rect = trigger.getBoundingClientRect();
+    const dropdownWidth = 320;
+    const viewportPadding = 8;
+    setDropdownStyle({
+      position: 'fixed',
+      zIndex: 10001,
+      left: Math.max(
+        viewportPadding,
+        Math.min(rect.left, window.innerWidth - dropdownWidth - viewportPadding),
+      ),
+      bottom: window.innerHeight - rect.top + 12,
+      maxHeight: Math.max(96, rect.top - 20),
+    });
+    setActiveTab(mediaType);
+    setIsOpen(true);
+  };
+
   const handleModelHover = (model: MediaModel, event: React.MouseEvent<HTMLButtonElement>) => {
     if (hoverTimerRef.current) clearTimeout(hoverTimerRef.current);
     const itemRect = event.currentTarget.getBoundingClientRect();
     hoverTimerRef.current = setTimeout(() => {
-      const desc = normalizeModelDescription(model.description || model.capabilities || model.pricingDescription);
-      if (!desc) {
-        setHoveredModel(null);
-        return;
-      }
       const dropdownEl = dropdownRef.current;
       if (!dropdownEl) return;
       const dropdownRect = dropdownEl.getBoundingClientRect();
       const spaceRight = window.innerWidth - dropdownRect.right;
-      const cardWidth = 280;
+      const cardWidth = splitTriggers ? 240 : 280;
       const style: React.CSSProperties = {
         position: 'fixed',
         zIndex: 10001,
       };
-      const cardHeight = 300;
+      const cardHeight = splitTriggers ? 144 : 300;
       if (itemRect.top + cardHeight > window.innerHeight) {
         style.bottom = 8;
       } else {
@@ -1090,6 +1151,42 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({ draftKey, disabled,
     const tokenPricingRows = getTokenPricingRows(hoveredModel);
     const imageIoPricingRows = getImageIoPricingRows(hoveredModel);
     const tokenBillingEstimateNotes = getTokenBillingEstimateNotes(hoveredModel);
+
+    if (splitTriggers) {
+      const multiplier = hoveredModel.unitCredits ?? hoveredModel.price;
+      return createPortal(
+        <div
+          style={hoverCardStyle}
+          className={`pointer-events-none w-[240px] rounded-2xl border-[0.5px] border-[#EAEAEA] bg-white p-4 shadow-[0_4px_12px_0_rgba(0,0,0,0.08)] dark:border-border dark:bg-surface ${
+            multiplier != null && multiplier > 0 ? 'h-[144px]' : ''
+          }`}
+        >
+          <div className="flex h-full flex-col">
+            <div className="truncate text-sm font-medium leading-5 text-[#181818] dark:text-foreground">
+              {hoveredModel.displayName}
+            </div>
+            {desc && (
+              <div className="mt-1 line-clamp-2 text-xs leading-[18px] text-[#585858] dark:text-secondary">
+                {desc}
+              </div>
+            )}
+            {multiplier != null && multiplier > 0 && (
+              <div className="mt-auto border-t border-[#EAEAEA] pt-3 dark:border-border">
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-[13px] leading-5 text-[#181818] dark:text-foreground">
+                    {i18nService.t('modelConsumptionSpeedLabel')}
+                  </span>
+                  <span className="text-xs leading-4 text-[#868686] dark:text-secondary">
+                    {i18nService.t('modelMultiplierValue').replace('{value}', formatCreditAmount(multiplier))}
+                  </span>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>,
+        document.body,
+      );
+    }
 
     const formatTierLabel = (tier: MediaPricingTierConfig) => {
       if (tier.label) return tier.label;
@@ -1312,7 +1409,7 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({ draftKey, disabled,
     return (
       <>
         {/* auto 模式提示行：媒体模型自主选择中（列表只读，勾的是平台默认） */}
-        {autoModelMode && (
+        {autoModelMode && !splitTriggers && (
           <div className="flex items-center gap-2 border-b border-border/60 bg-surface-raised/60 px-3 py-2 text-[12px] leading-4 text-secondary">
             <svg
               aria-hidden="true"
@@ -1332,8 +1429,9 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({ draftKey, disabled,
           </div>
         )}
         {/* Tabs */}
-        <div className="border-b border-border/60 p-2">
-          <div className="flex rounded-lg bg-surface-raised p-0.5" role="tablist">
+        {!splitTriggers && (
+          <div className="border-b border-border/60 p-2">
+            <div className="flex rounded-lg bg-surface-raised p-0.5" role="tablist">
             <button
               type="button"
               role="tab"
@@ -1360,11 +1458,15 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({ draftKey, disabled,
             >
               <span className="truncate">{i18nService.t('mediaVideo')}</span>
             </button>
+            </div>
           </div>
-        </div>
+        )}
 
         {/* Model List */}
-        <div className="overflow-y-auto px-2 py-1" style={{ height: MEDIA_MODEL_LIST_HEIGHT }}>
+        <div
+          className={splitTriggers ? 'overflow-x-hidden overflow-y-auto' : 'overflow-y-auto px-2 py-1'}
+          style={splitTriggers ? undefined : { height: MEDIA_MODEL_LIST_HEIGHT }}
+        >
           {isLoading ? (
             <div className="px-2 py-3 text-center text-xs text-secondary">
               {i18nService.t('mediaLoadingModels')}
@@ -1398,51 +1500,52 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({ draftKey, disabled,
                   onClick={() => handleSelect(activeTab, model)}
                   onMouseEnter={(e) => handleModelHover(model, e)}
                   onMouseLeave={handleModelHoverEnd}
-                  className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs transition-colors ${
+                  className={`${splitTriggers
+                    ? 'flex h-8 w-full items-center gap-2 rounded-lg px-2 py-1 text-left text-sm leading-6 transition-colors hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-white/[0.08]'
+                    : 'flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs transition-colors'} ${
                     autoModelMode ? 'cursor-not-allowed' : ''
                   } ${
-                    isSelected
+                    !splitTriggers && isSelected
                       ? 'bg-[#D9E5FF] dark:bg-[#212C46]'
-                      : 'hover:bg-claude-surfaceHover dark:hover:bg-claude-darkSurfaceHover'
+                      : splitTriggers ? '' : 'hover:bg-claude-surfaceHover dark:hover:bg-claude-darkSurfaceHover'
                   }`}
                 >
                   {/* 模型头像 */}
-                  {model.iconUrl ? (
-                    <img
-                      src={model.iconUrl}
-                      alt={model.displayName}
-                      className="h-5 w-5 shrink-0 rounded object-cover"
-                    />
-                  ) : (
-                    <span className="shrink-0 h-4 w-4 [&_svg]:h-4 [&_svg]:w-4">{resolveMediaModelIcon(model)}</span>
-                  )}
+                  {renderMediaModelIcon(model, splitTriggers)}
                   {/* 模型名称 */}
-                  <span className="min-w-0 truncate text-[13px] font-normal leading-5">{model.displayName}</span>
+                  <span className={splitTriggers
+                    ? 'min-w-0 truncate text-sm font-normal leading-6 text-[#181818] dark:text-foreground'
+                    : 'min-w-0 truncate text-[13px] font-normal leading-5'}
+                  >
+                    {model.displayName}
+                  </span>
                   <span className="flex-1" />
                   {/* 价格显示 */}
                   {model.price !== undefined && model.price > 0 && (
-                    <span 
-                      className={`shrink-0 flex items-center rounded whitespace-nowrap px-[6px] py-[3px] text-xs leading-3 ${
+                    <span
+                      className={splitTriggers
+                        ? 'flex shrink-0 items-center whitespace-nowrap text-xs leading-6 text-[#868686] dark:text-secondary'
+                        : `flex shrink-0 items-center whitespace-nowrap rounded px-[6px] py-[3px] text-xs leading-3 ${
                         isSelected 
                           ? 'bg-white/80 text-[#294AFB] border border-white dark:border-transparent dark:bg-white/[0.56]' 
                           : 'bg-surface-raised text-secondary'
                       }`}
-                      style={{ 
+                      style={splitTriggers ? undefined : {
                         fontFamily: 'PingFang SC',
                         letterSpacing: '0px',
-                        borderRadius: '4px'
+                        borderRadius: '4px',
                       }}
                     >
-                      {model.price.toFixed(2)}元/张
+                      {model.price.toFixed(2)}元/{model.unitLabel || (activeTab === 'image' ? '张' : '个')}
                     </span>
                   )}
-                  <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                  <span className={`flex shrink-0 items-center justify-center ${splitTriggers ? 'h-4 w-4' : 'h-5 w-5'}`}>
                     {isSelected && (
                       <svg
                         aria-hidden="true"
                         viewBox="0 0 20 20"
                         fill="none"
-                        className="h-4 w-4 text-[#2F5CFF] dark:text-white"
+                        className="h-4 w-4 text-[#294AFB] dark:text-white"
                       >
                         <path
                           d="M16.25 5.75 8.5 13.5 4.75 9.75"
@@ -1483,6 +1586,31 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({ draftKey, disabled,
           <span className="min-w-0 flex-1 truncate">图片/视频模型</span>
           <ChevronRightIcon className="h-4 w-4 shrink-0 text-secondary" />
         </button>
+      ) : splitTriggers ? (
+        <div ref={splitTriggerRef} className="flex items-center gap-1.5">
+          {(['image', 'video'] as const).map((mediaType) => (
+            <button
+              key={mediaType}
+              ref={mediaType === 'image' ? buttonRef : undefined}
+              type="button"
+              disabled={disabled}
+              onClick={event => openSplitDropdown(mediaType, event.currentTarget)}
+              aria-label={mediaType === 'image' ? '图像模型' : '视频模型'}
+              aria-expanded={isOpen && activeTab === mediaType}
+              className={`flex h-8 w-[116px] shrink-0 items-center gap-1.5 rounded-lg px-2 text-[13px] text-[#000000] transition-colors hover:bg-surface-raised disabled:cursor-not-allowed disabled:opacity-50 dark:text-foreground ${
+                isOpen && activeTab === mediaType ? 'bg-surface-raised' : ''
+              }`}
+            >
+              <i
+                aria-hidden="true"
+                className={`iconfont ${mediaType === 'image' ? 'icon-Nw_icon_tupianshengcheng' : 'icon-Nw_icon_shipinshengcheng'}`}
+                style={{ fontSize: 16, lineHeight: 1 }}
+              />
+              <span className="whitespace-nowrap">{mediaType === 'image' ? '图像模型' : '视频模型'}</span>
+              <i aria-hidden="true" className="iconfont icon-icon_xiala ml-auto inline-flex h-3 w-3 items-center justify-center" style={{ fontSize: 12, lineHeight: 1 }} />
+            </button>
+          ))}
+        </div>
       ) : (
         <button
           ref={buttonRef}
@@ -1498,18 +1626,27 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({ draftKey, disabled,
         </button>
       )}
 
-      {isOpen && (
+      {isOpen && (splitTriggers ? createPortal(
+        <div
+          ref={dropdownRef}
+          style={dropdownStyle}
+          className="w-[320px] overflow-x-hidden overflow-y-auto rounded-2xl border-[0.5px] border-[#EAEAEA] bg-white p-2 shadow-[0_4px_12px_0_rgba(0,0,0,0.08)] dark:border-border dark:bg-surface"
+        >
+          {renderDropdownContent()}
+        </div>,
+        document.body,
+      ) : (
         <div
           ref={dropdownRef}
           onMouseEnter={menuEntry ? cancelMenuEntryClose : undefined}
           onMouseLeave={menuEntry ? scheduleMenuEntryClose : undefined}
           className={menuEntry
             ? 'absolute bottom-0 left-[calc(100%-1px)] z-[60] w-[360px] overflow-hidden rounded-xl border border-border bg-surface shadow-popover'
-            : 'absolute bottom-full left-0 z-50 mb-1 w-[360px] rounded-xl border border-border bg-surface shadow-popover overflow-hidden'}
+            : 'absolute bottom-full left-0 z-50 mb-1 w-[360px] overflow-hidden rounded-xl border border-border bg-surface shadow-popover'}
         >
           {renderDropdownContent()}
         </div>
-      )}
+      ))}
       {renderHoverCard()}
     </div>
   );

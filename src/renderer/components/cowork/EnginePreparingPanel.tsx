@@ -49,7 +49,8 @@ const EnginePreparingPanel: React.FC = () => {
           <circle className="opacity-20" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
           <path className="opacity-90" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z" />
         </svg>
-        <span className="text-sm font-medium text-foreground">
+        {/* 等待中的标题走扫光，和对话流里的「思考中／执行中」同一套语言。 */}
+        <span className="shimmer-text text-sm font-medium">
           {i18nService.t('engineStartingTitle')}
         </span>
       </div>

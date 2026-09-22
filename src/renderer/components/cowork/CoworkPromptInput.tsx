@@ -7,7 +7,7 @@ import {
   PauseCircleIcon,
   PlayCircleIcon,
 } from '@heroicons/react/24/outline';
-import { ArrowUpIcon, FolderIcon } from '@heroicons/react/24/solid';
+import { ArrowUpIcon } from '@heroicons/react/24/solid';
 import { AuthSubscriptionStatus } from '@shared/auth/constants';
 import {
   BrowserAnnotationAnchorKind,
@@ -66,8 +66,8 @@ import {
   reportYdAnalyzer,
 } from '../../services/logReporter';
 import { getOnboardingErrorCode, reportOnboardingAction } from '../../services/onboardingAnalytics';
-import { resolveLocalizedText, skillService } from '../../services/skill';
-import { RootState } from '../../store';
+import { resolveInstalledSkillNameSync, resolveLocalizedText, skillService } from '../../services/skill';
+import { RootState, store } from '../../store';
 import { selectDraftPrompts } from '../../store/selectors/coworkSelectors';
 import {
   AsrQuotaStatus,
@@ -77,6 +77,7 @@ import {
 } from '../../store/slices/asrQuotaSlice';
 import {
   addDraftAttachment,
+  addMessage,
   addPendingSteer,
   clearDraftAttachments,
   clearDraftBrowserAnnotationBatches,
@@ -107,13 +108,10 @@ import { setActiveSkillIds, setSkills, toggleActiveSkill } from '../../store/sli
 import { CoworkCollaborationMode, CoworkImageAttachment } from '../../types/cowork';
 import type { MediaAttachmentRef } from '../../types/mediaGeneration';
 import { Skill } from '../../types/skill';
-import { isAgentImageAvatar } from '../../utils/agentAvatar';
-import { getAgentDisplayName, isDefaultAgentId } from '../../utils/agentDisplay';
+import { getAgentDisplayName } from '../../utils/agentDisplay';
 import { applyOptimisticGoalCommand } from '../../utils/goalCommand';
 import { resolveOpenClawModelRef, toOpenClawModelRef } from '../../utils/openclawModelRef';
 import { getCompactFolderName } from '../../utils/path';
-import AgentAvatarIcon from '../agent/AgentAvatarIcon';
-import RecoverableAgentImageAvatar from '../agent/RecoverableAgentImageAvatar';
 import type { BrowserAnnotationPayload } from '../artifacts';
 import {
   ACTIVE_CONTEXT_BADGE_BUTTON_CLASS,
@@ -126,7 +124,6 @@ import EditIcon from '../icons/EditIcon';
 import GoalIcon from '../icons/GoalIcon';
 import PaperClipIcon from '../icons/PaperClipIcon';
 import PlanModeIcon from '../icons/PlanModeIcon';
-import SidebarKitsIcon from '../icons/SidebarKitsIcon';
 import TaskPauseIcon from '../icons/TaskPauseIcon';
 import TrashIcon from '../icons/TrashIcon';
 import XMarkIcon from '../icons/XMarkIcon';
@@ -138,10 +135,13 @@ import ModelSelector, {
   type ModelSelectorChangeMeta,
   ModelSelectorGroup,
 } from '../ModelSelector';
-import { ActiveSkillBadge, SkillsPopover } from '../skills';
+import { SkillsPopover } from '../skills';
 import Tooltip, { TooltipPosition } from '../ui/Tooltip';
+import AgentContextAvatar, { type AgentSelectorOption } from './AgentContextAvatar';
 import {
+  isModelRefResolvable,
   resolveAgentModelSelection,
+  resolveAutoBaselineModel,
   resolveEffectiveModel,
   useAgentSelectedModel,
 } from './agentModelSelection';
@@ -153,6 +153,7 @@ import { CoworkUiEvent } from './constants';
 import FolderSelectorPopover from './FolderSelectorPopover';
 import { getCaretPixelPosition } from './getCaretPosition';
 import { isImageAttachmentLike, shouldShowImageVisionHint } from './imageVisionHint';
+import InlineSkillEditor, { type InlineSkillEditorHandle } from './InlineSkillEditor';
 import MediaMentionPicker from './MediaMentionPicker';
 import {
   buildMediaMentionSegments,
@@ -450,6 +451,8 @@ const ContextLabelMaxLength = {
 
 const READ_ONLY_CONTEXT_COMPACT_WIDTH = 168;
 const LARGE_TOOLBAR_COMPACT_WIDTH = 520;
+const LARGE_PROMPT_SURFACE_CLASS = 'relative z-10 flex min-h-[140px] max-h-[320px] flex-col overflow-hidden rounded-2xl border border-[#EBEBEB] bg-surface shadow-[0px_4px_10px_0px_rgba(0,0,0,0.02)] dark:border-border';
+const LARGE_PROMPT_CONTEXT_FOOTER_CLASS = '-mt-2 min-h-10 rounded-b-2xl bg-black/[0.035] px-4 pb-2 pt-3.5 dark:bg-white/[0.05]';
 // Fixed textarea height while it holds quick-action template text (~7 lines
 // at 22px line-height plus padding). Shorter than maxHeight so the shortest
 // templates don't leave a large blank area; longer templates scroll inside.
@@ -490,51 +493,6 @@ const getGoalStatusLabel = (goal: CoworkGoal): string => {
 const getGoalSummary = (goal: CoworkGoal): string => {
   const usage = formatCoworkGoalUsage(goal);
   return [getGoalStatusLabel(goal), usage].filter(Boolean).join(' · ');
-};
-
-interface AgentSelectorOption {
-  id: string;
-  name?: string;
-  icon?: string;
-  enabled?: boolean;
-}
-
-const AgentContextAvatar: React.FC<{ agent: AgentSelectorOption; className?: string }> = ({ agent, className = 'h-4 w-4' }) => {
-  if (isDefaultAgentId(agent.id)) {
-    return (
-      <div className={`rounded-full relative overflow-hidden bg-white flex-shrink-0 ${className}`}>
-        <img
-          src={import.meta.env.BASE_URL + 'main-avatar.png'}
-          alt={getAgentDisplayName(agent)}
-          className="h-full w-full block object-cover rounded-full"
-          draggable={false}
-        />
-      </div>
-    );
-  }
-
-  if (isAgentImageAvatar(agent.icon)) {
-    return (
-      <div className={`rounded-full relative overflow-hidden bg-white border border-white dark:border-white flex-shrink-0 ${className}`}>
-        <RecoverableAgentImageAvatar
-          agentId={agent.id}
-          icon={agent.icon}
-          alt={getAgentDisplayName(agent)}
-          className="h-full w-full block object-cover rounded-full"
-        />
-      </div>
-    );
-  }
-
-  return (
-    <AgentAvatarIcon
-      value={agent.icon}
-      className={className}
-      iconClassName={className}
-      legacyClassName="text-[13px]"
-      fallbackText={getAgentDisplayName(agent).trim().slice(0, 1).toUpperCase() || 'A'}
-    />
-  );
 };
 
 export interface CoworkPromptInputRef {
@@ -812,14 +770,20 @@ function KitsMenuEntry({
           setIsOpen(true);
         }}
         onMouseLeave={scheduleClose}
-        className="flex w-full items-center gap-2.5 h-[40px] py-2.5 px-2 text-left text-sm text-foreground transition-colors rounded-lg hover:bg-[#F0F1F4] dark:hover:bg-[#242830]"
+        className={`flex h-8 w-full items-center gap-2 rounded-lg px-2 text-left text-sm text-[#181818] transition-colors hover:bg-[rgba(225,227,232,0.5)] dark:text-[#f5f5f5] dark:hover:bg-[#242830] ${
+          isOpen ? 'bg-[rgba(225,227,232,0.5)] dark:bg-[#242830]' : ''
+        }`}
         role="menuitem"
         aria-haspopup="menu"
         aria-expanded={isOpen}
       >
-        <SidebarKitsIcon className="h-5 w-5 shrink-0 text-secondary" />
+        <i
+          aria-hidden="true"
+          className="iconfont icon-NW_icon_zhuanjiataojian inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center text-[#181818] dark:text-[#f5f5f5]"
+          style={{ fontSize: 14, lineHeight: 1 }}
+        />
         <span className="min-w-0 flex-1 truncate">{i18nService.t('kits')}</span>
-        <ChevronRightIcon className="h-4 w-4 shrink-0 text-secondary" />
+        <ChevronRightIcon className="h-2.5 w-2.5 shrink-0 text-[#585858] dark:text-secondary" />
       </button>
       <KitsPopover
         isOpen={isOpen}
@@ -867,6 +831,10 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       isPanelOpen = false,
       foldMaxCount,
     } = props;
+    const isCompact = size === 'compact';
+    const isLarge = size === 'large' || isCompact;
+    const useHomeContextLayout = isLarge && showAgentSelector;
+    const useUnifiedLargeInputControls = isLarge && !isCompact;
     const dispatch = useDispatch();
     const draftKey = sessionId || '__home__';
     const draftPrompt = useSelector((state: RootState) => selectDraftPrompts(state)[draftKey] || '');
@@ -920,7 +888,9 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     const [mentionPickerPosition, setMentionPickerPosition] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
     const [textareaScrollTop, setTextareaScrollTop] = useState(0);
     const [showAddMenu, setShowAddMenu] = useState(false);
+    const [addMenuPosition, setAddMenuPosition] = useState({ left: 0, bottom: 0 });
     const [showSkillsPopover, setShowSkillsPopover] = useState(false);
+    const [mediaModelPickerOpen, setMediaModelPickerOpen] = useState(false);
     const [goalInputActive, setGoalInputActive] = useState(false);
     const [goalInputMode, setGoalInputMode] = useState<GoalInputMode>('start');
     const [goalEditModalOpen, setGoalEditModalOpen] = useState(false);
@@ -949,6 +919,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     const [isTemplateHeightLocked, setIsTemplateHeightLocked] = useState(false);
 
     const textareaRef = useRef<HTMLTextAreaElement>(null);
+    const inlineEditorRef = useRef<InlineSkillEditorHandle>(null);
     const handleSubmitRef = useRef<((submitMethod?: 'button' | 'keyboard' | 'voice') => Promise<void>) | null>(null);
     const draftKeyRef = useRef(draftKey);
     draftKeyRef.current = draftKey;
@@ -966,8 +937,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     const warningTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const modelPatchRequestIdRef = useRef(0);
     const skillSubmenuCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-    // "＋"菜单改为纯 hover 触发后，用该定时器在移出按钮/菜单时延迟关闭
-    const addMenuCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const showAddMenuRef = useRef(showAddMenu);
     showAddMenuRef.current = showAddMenu;
     const goalInputBaselineRef = useRef<string | null>(null);
@@ -1059,10 +1028,10 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       if (rowWidth > base) return Math.max(frozen, poolFitCount);
       return frozen;
     })();
-    const poolUploadVisible = effPoolFitCount >= 1;
-    const poolSkillsVisible = effPoolFitCount >= 2;
-    const poolKitsVisible = effPoolFitCount >= 3;
-    const poolMediaVisible = effPoolFitCount >= 4;
+    const poolUploadVisible = !useUnifiedLargeInputControls && effPoolFitCount >= 1;
+    const poolSkillsVisible = !useUnifiedLargeInputControls && effPoolFitCount >= 2;
+    const poolKitsVisible = !useUnifiedLargeInputControls && effPoolFitCount >= 3;
+    const poolMediaVisible = useUnifiedLargeInputControls || effPoolFitCount >= 4;
 
     // ---- 折叠诊断日志（调试用）：显示 窗口/行/池子/右侧 宽度 + 四个按钮显隐 + 折叠数 ----
     const logFoldState = useCallback((reason: string, extra?: string) => {
@@ -1188,6 +1157,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       }));
     },
     focus: () => {
+      inlineEditorRef.current?.focus();
       textareaRef.current?.focus();
     },
     submit: () => {
@@ -1246,8 +1216,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     const rb = resolveOpenClawModelRef(b, availableModels);
     return !!ra && !!rb && ra.id === rb.id && ra.isServerModel === rb.isServerModel;
   };
-  const autoModelActive = !agentModelIsInvalid
-    && (!sessionModelOverride || isSameModelRef(sessionModelOverride, agentDefaultModelRef));
   // auto 开关行在下拉顶部（ModelSelector autoSwitch）：开 = auto（列表项禁
   // 手选，复杂度路由生效，外面按钮显示"auto"）；关 = 手选模式（列表可点选，
   // 选完外面按钮显示模型名）。数据层手选 = override ≠ agent 默认（持久）。
@@ -1273,22 +1241,28 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       // localStorage 不可用（隐私模式等）时退化为内存态。
     }
   };
+  // 数据层 auto 态（与主进程 isSessionModelUserPicked 同源）。会话 override 指向
+  // 已下架模型时解析不出来，`agentModelIsInvalid` 因此为 true —— 但那种 override
+  // 是系统留下的脏数据（服务端先删了模型），不是用户手选。auto 态（manualModelMode
+  // 为 false，用户没关开关）下不能按"手选模型不可用"处理：按钮会灰、提交被拦成
+  // 模型不可用，而引擎那边本来就会自己换模型把这一轮跑完（2026-09-22 用户实测：
+  // 后台删模型 → 发送按钮灰十几秒提交不了）。手选态（manualModelMode=true）不受
+  // 这条影响：模型不可用如实报错、由用户自己改。
+  const autoModelActive = (!agentModelIsInvalid || !manualModelMode)
+    && (!sessionModelOverride || isSameModelRef(sessionModelOverride, agentDefaultModelRef));
   const autoModeActive = autoModelActive && !manualModelMode;
 
-  const isCompact = size === 'compact';
-  const isLarge = size === 'large' || isCompact;
-  const useHomeContextLayout = isLarge && showAgentSelector;
   const useCompactSendButton = isLarge && (useHomeContextLayout || showReadOnlyContext || isCompact);
   const hasActiveContext = hasActiveSkills || hasActiveKits || isPlanMode || goalInputActive || steerInputActive;
   const hasAttachments = attachments.length > 0;
   const minHeight = isCompact
     ? hasAttachments ? 30 : hasActiveContext ? 30 : 28
     : isLarge
-      ? useHomeContextLayout
+      ? useUnifiedLargeInputControls
         ? hasAttachments ? 34 : hasActiveContext ? 36 : 52
         : hasAttachments ? 38 : hasActiveContext ? 44 : 60
       : 24;
-  const maxHeight = isCompact ? 96 : 200;
+  const maxHeight = isCompact ? 96 : useUnifiedLargeInputControls ? 275 : 200;
 
   const effectiveSelectedModel = resolveEffectiveModel({
     sessionId,
@@ -1302,7 +1276,26 @@ const effectiveModelIsAvailable = useMemo(() => (
   const modelSelectionRefreshPending = isLoggedIn
     && availableModels.length === 0
     && effectiveSelectedModel?.isServerModel === true;
-  const modelSupportsImage = !!effectiveSelectedModel?.supportsImage;
+  // auto 模式可读图（2026-09-22 用户报障：auto 下贴图被降级成路径并弹「模型
+  // 未启用图片输入」）。auto 轮的图片由主进程路由切到清单里的可读图模型
+  // （openclawRuntimeAdapter 的 vision route），所以渲染端不能再按 agent 当前
+  // 默认模型的能力把图降级——图片 base64 压根发不出去时，主进程切了模型也读不
+  // 到图。判定口径与主进程 getVisionCapableModelIds 对齐：服务端模型 &&
+  // supportsImage && 非生图（modelType !== 2，生图模型不读图）&& 可访问。
+  const autoVisionModelAvailable = useMemo(
+    () => autoModeActive && availableModels.some(model => (
+      model.isServerModel
+      && model.supportsImage === true
+      && model.modelType !== 2
+      && model.accessible !== false
+    )),
+    [autoModeActive, availableModels],
+  );
+  // 语义 =「本轮图片能以视觉内容发出去」：当前模型自己能读图，或 auto 态下清单
+  // 里有可读图模型（发送时会被路由过去）。手选态（manualModelMode）不参与，
+  // 手选是用户决策，降级与提示照旧。
+  const modelSupportsImage = !!effectiveSelectedModel?.supportsImage
+    || autoVisionModelAvailable;
   const hasAccessibleUserModel = useMemo(
     () => availableModels.some(model => !model.isServerModel && model.accessible !== false),
     [availableModels],
@@ -1640,7 +1633,6 @@ const effectiveModelIsAvailable = useMemo(() => (
       window.removeEventListener(CoworkUiEvent.FocusInput, handleFocusInput);
       if (warningTimerRef.current) clearTimeout(warningTimerRef.current);
       if (skillSubmenuCloseTimerRef.current) clearTimeout(skillSubmenuCloseTimerRef.current);
-      if (addMenuCloseTimerRef.current) clearTimeout(addMenuCloseTimerRef.current);
     };
   }, [dispatch, draftKey]);
 
@@ -1811,15 +1803,41 @@ const effectiveModelIsAvailable = useMemo(() => (
     };
   }, [showAddMenu]);
 
+  useLayoutEffect(() => {
+    if (!showAddMenu) return;
+
+    const updatePosition = () => {
+      const buttonRect = addMenuButtonRef.current?.getBoundingClientRect();
+      if (!buttonRect) return;
+      const menuWidth = 200;
+      const modeMenuWidth = 180;
+      const viewportGap = 8;
+      setAddMenuPosition({
+        left: Math.min(
+          Math.max(viewportGap, buttonRect.left),
+          Math.max(
+            viewportGap,
+            window.innerWidth - menuWidth - modeMenuWidth - viewportGap,
+          ),
+        ),
+        bottom: window.innerHeight - buttonRect.top + viewportGap,
+      });
+    };
+
+    updatePosition();
+    window.addEventListener('resize', updatePosition);
+    window.addEventListener('scroll', updatePosition, true);
+    return () => {
+      window.removeEventListener('resize', updatePosition);
+      window.removeEventListener('scroll', updatePosition, true);
+    };
+  }, [showAddMenu]);
+
   useEffect(() => {
     if (!showAddMenu) {
       if (skillSubmenuCloseTimerRef.current) {
         clearTimeout(skillSubmenuCloseTimerRef.current);
         skillSubmenuCloseTimerRef.current = null;
-      }
-      if (addMenuCloseTimerRef.current) {
-        clearTimeout(addMenuCloseTimerRef.current);
-        addMenuCloseTimerRef.current = null;
       }
     }
   }, [showAddMenu]);
@@ -1943,17 +1961,24 @@ const effectiveModelIsAvailable = useMemo(() => (
 
   const handleMentionSelect = useCallback((item: MediaLabel) => {
     const textarea = textareaRef.current;
-    if (!textarea) return;
     const before = value.slice(0, mentionCursorPos);
-    const after = value.slice(textarea.selectionStart);
+    const selectionEnd = textarea?.selectionStart ?? mentionCursorPos;
+    const after = value.slice(selectionEnd);
     // Remove the partial @filter text that the user typed
     const atIdx = before.lastIndexOf('@');
     const token = `@${item.label} `;
     const newValue = before.slice(0, atIdx) + token + after;
     const nextCursorPos = before.slice(0, atIdx).length + token.length;
-    setValue(newValue);
     setMentionPickerOpen(false);
     setMentionFilter('');
+    if (!textarea && inlineEditorRef.current) {
+      inlineEditorRef.current.replaceTextRange(atIdx, selectionEnd, token);
+      inlineEditorRef.current.focus();
+      setMentionCursorPos(nextCursorPos);
+      return;
+    }
+    if (!textarea) return;
+    setValue(newValue);
     requestAnimationFrame(() => {
       textarea.focus();
       textarea.setSelectionRange(nextCursorPos, nextCursorPos);
@@ -2190,14 +2215,23 @@ const effectiveModelIsAvailable = useMemo(() => (
         question: btwCommand.question,
         runId,
       });
+      // 问题一旦作为气泡进了侧边聊天，主输入框就该清空 —— 引擎侧拒绝时
+      // accepted 同样是 false，那时不清会把 '/btw …' 留在输入框里，看起来像
+      // 发出去了却没清。只有被拦在气泡之前（API 不可用、已有 pending）才保留。
+      const btwEntryCreated = Boolean(
+        store.getState().cowork.btwThreadsBySessionId[sessionId]
+          ?.entries.some(entry => entry.runId === runId),
+      );
+      if (btwEntryCreated) {
+        const currentTextareaValue = textareaRef.current?.value;
+        if (draftKeyRef.current === draftKey && currentTextareaValue === submittedDraft) {
+          setValue('');
+          dispatch(setDraftPrompt({ sessionId: draftKey, draft: '' }));
+          inputSourceOverrideRef.current = null;
+        }
+      }
       if (!accepted) {
         return;
-      }
-      const currentTextareaValue = textareaRef.current?.value;
-      if (draftKeyRef.current === draftKey && currentTextareaValue === submittedDraft) {
-        setValue('');
-        dispatch(setDraftPrompt({ sessionId: draftKey, draft: '' }));
-        inputSourceOverrideRef.current = null;
       }
       reportPromptSubmit({
         ...getPromptContextAnalyticsParams(),
@@ -2877,6 +2911,11 @@ const effectiveModelIsAvailable = useMemo(() => (
     if (event.key === 'Backspace' && !isComposing) {
       const textarea = event.currentTarget;
       const cursorPos = textarea.selectionStart;
+      if (cursorPos === 0 && textarea.selectionEnd === 0 && activeSkillIds.length > 0) {
+        event.preventDefault();
+        dispatch(toggleActiveSkill(activeSkillIds[activeSkillIds.length - 1]));
+        return;
+      }
       if (cursorPos === textarea.selectionEnd && cursorPos > 0) {
         const textBefore = value.slice(0, cursorPos);
         const mentionMatch = textBefore.match(/@(图片|视频|音频)\d+ ?$/);
@@ -2992,20 +3031,18 @@ const effectiveModelIsAvailable = useMemo(() => (
     voiceInputLocksEditing,
   ]);
 
-  const containerClass = isCompact
-    ? 'relative rounded-2xl border border-border bg-surface shadow-subtle'
-    : isLarge
+  const containerClass = isLarge
     ? useHomeContextLayout
       ? 'relative rounded-2xl'
-      : `relative rounded-2xl border border-border bg-surface ${showReadOnlyContext ? '' : 'shadow-card'}`
+      : LARGE_PROMPT_SURFACE_CLASS
     : 'relative flex items-end gap-2 p-3 rounded-xl border border-border bg-surface';
 
   const textareaClass = isCompact
     ? `w-full resize-none bg-transparent px-4 pb-1.5 text-sm leading-[var(--lobster-leading-sm)] text-foreground placeholder:dark:text-foregroundSecondary/60 placeholder:text-secondary/60 focus:outline-none min-h-[${minHeight}px] max-h-[${maxHeight}px] ${hasActiveContext ? 'pt-1.5' : 'pt-2'}`
     : isLarge
     ? `w-full resize-none bg-transparent px-4 pb-2 text-foreground placeholder:dark:text-foregroundSecondary/60 placeholder:text-secondary/60 focus:outline-none min-h-[${minHeight}px] max-h-[${maxHeight}px] ${
-      useHomeContextLayout
-        ? `${hasActiveContext ? 'pt-2' : 'pt-3'} text-sm leading-[var(--lobster-leading-prompt)]`
+      useUnifiedLargeInputControls
+        ? `${hasActiveContext ? 'pt-2' : 'pt-3'} overflow-y-auto text-sm leading-[var(--lobster-leading-prompt)]`
         : `${hasActiveContext ? 'pt-2' : 'pt-2.5'} text-[length:var(--lobster-text-promptLarge)] leading-[var(--lobster-leading-promptLarge)]`
     }`
     : 'flex-1 resize-none bg-transparent text-foreground placeholder:placeholder:text-secondary focus:outline-none text-sm leading-relaxed min-h-[24px] max-h-[200px]';
@@ -3386,10 +3423,6 @@ const effectiveModelIsAvailable = useMemo(() => (
   }, [addAttachment, effectiveSelectedModel, isAddingFile, disabled, modelSupportsImage, reportPromptControl, voiceInputLocksEditing]);
 
   const handleOpenAddMenu = useCallback(() => {
-    if (addMenuCloseTimerRef.current) {
-      clearTimeout(addMenuCloseTimerRef.current);
-      addMenuCloseTimerRef.current = null;
-    }
     reportPromptControl('add_menu_open', {
       activeSkillCount: activeSkillIds.length,
       activeKitCount: activeKitIds.length,
@@ -3461,13 +3494,8 @@ const effectiveModelIsAvailable = useMemo(() => (
     }, 120);
   }, []);
 
-  // "＋"按钮点击开关：恢复被纯 hover 触发替代掉的点击入口（点击已打开时收起）
   const handleToggleAddMenu = useCallback(() => {
     if (showAddMenuRef.current) {
-      if (addMenuCloseTimerRef.current) {
-        clearTimeout(addMenuCloseTimerRef.current);
-        addMenuCloseTimerRef.current = null;
-      }
       setShowSkillsPopover(false);
       setShowAddMenu(false);
       return;
@@ -3475,66 +3503,17 @@ const effectiveModelIsAvailable = useMemo(() => (
     handleOpenAddMenu();
   }, [handleOpenAddMenu]);
 
-  // "＋"菜单 hover 触发后的延迟关闭：移出按钮/菜单后 150ms 关闭（含其中的技能子菜单），
-  // 期间移回按钮或菜单（cancelCloseAddMenu）可取消。
-  const scheduleCloseAddMenu = useCallback(() => {
-    if (addMenuCloseTimerRef.current) {
-      clearTimeout(addMenuCloseTimerRef.current);
-    }
-    addMenuCloseTimerRef.current = setTimeout(() => {
-      addMenuCloseTimerRef.current = null;
-      // 定时器触发时指针若仍停在"＋"按钮或菜单上（点击/空隙/子菜单顶开命中区等
-      // 竞态产生的一次性 mouseleave），直接取消关闭——否则"关了又被 hover 重开"、
-      // 两个 hover 源互相打架，指针不动就一直闪。
-      const buttonEl = addMenuButtonRef.current;
-      const menuEl = addMenuRef.current;
-      const buttonHover = !!buttonEl?.matches(':hover');
-      const menuHover = !!menuEl?.matches(':hover');
-      if (buttonHover || menuHover) {
-        return;
-      }
-      // 焦点仍停在"＋"菜单内的输入框/按钮上（如技能搜索框正在输入）时不关：
-      // 输入过滤列表 → DOM 在指针下增删 → React 重构成 mouseleave 会白白调度关闭。
-      const activeElement = document.activeElement;
-      if (activeElement && addMenuRef.current?.contains(activeElement)) {
-        return;
-      }
-      if (showAddMenuRef.current) {
-        reportPromptControl('add_menu_close', {
-          activeSkillCount: activeSkillIds.length,
-          activeKitCount: activeKitIds.length,
-        });
-      }
-      setShowAddMenu(false);
-      setShowSkillsPopover(false);
-    }, 150);
-  }, [activeKitIds.length, activeSkillIds.length, reportPromptControl]);
-
-  const cancelCloseAddMenu = useCallback(() => {
-    if (addMenuCloseTimerRef.current) {
-      clearTimeout(addMenuCloseTimerRef.current);
-      addMenuCloseTimerRef.current = null;
-    }
-  }, []);
-
-  // 技能子菜单弹层 hover：弹层定位在主菜单右侧，DOM 仍是主菜单子节点，
-  // 指针一移进去主菜单的 mouseleave 就触发 scheduleCloseAddMenu（150ms）。
-  // 所以进入弹层必须同时取消"＋"菜单与技能两个关闭定时器，否则输入框还没点
-  // 到整个菜单就关了；移出弹层再同时重排。
   const handleSkillSubmenuEnter = useCallback(() => {
     cancelCloseSkillsPopover();
-    cancelCloseAddMenu();
-  }, [cancelCloseSkillsPopover, cancelCloseAddMenu]);
+  }, [cancelCloseSkillsPopover]);
 
   const handleSkillSubmenuLeave = useCallback(() => {
     scheduleCloseSkillsPopover();
-    scheduleCloseAddMenu();
-  }, [scheduleCloseSkillsPopover, scheduleCloseAddMenu]);
+  }, [scheduleCloseSkillsPopover]);
 
   const handleTogglePlanMode = useCallback(() => {
     const nextMode = isPlanMode ? CoworkCollaborationMode.Default : CoworkCollaborationMode.Plan;
     handleCloseSkillsPopover();
-    setShowAddMenu(false);
     logPromptModelSelection('debug', `plan mode ${nextMode === CoworkCollaborationMode.Plan ? 'enabled' : 'disabled'} for draft ${draftKey}`);
     reportPromptControl(nextMode === CoworkCollaborationMode.Plan ? 'plan_mode_enabled' : 'plan_mode_disabled', {
       entry: LogReporterEntry.PromptToolsMenu,
@@ -3564,7 +3543,6 @@ const effectiveModelIsAvailable = useMemo(() => (
   const handleEnableGoalInput = useCallback((mode: GoalInputMode = 'start', initialValue?: string) => {
     if (disabled || voiceInputLocksEditing || !onGoalCommand) return;
     handleCloseSkillsPopover();
-    setShowAddMenu(false);
     goalInputReturnDraftRef.current = value;
     goalInputBaselineRef.current = mode === 'set' && initialValue !== undefined
       ? initialValue.trim()
@@ -3596,7 +3574,10 @@ const effectiveModelIsAvailable = useMemo(() => (
       hasGoal: !!goal,
       mode,
     });
-    requestAnimationFrame(() => textareaRef.current?.focus());
+    requestAnimationFrame(() => {
+      inlineEditorRef.current?.focus();
+      textareaRef.current?.focus();
+    });
   }, [
     disabled,
     dispatch,
@@ -3611,6 +3592,18 @@ const effectiveModelIsAvailable = useMemo(() => (
     value,
     voiceInputLocksEditing,
   ]);
+
+  const handleToggleGoalMode = useCallback(() => {
+    if (goalInputActive) {
+      resetGoalInput(true);
+      reportPromptControl('goal_mode_close', {
+        entry: LogReporterEntry.PromptToolsMenu,
+        hasGoal: !!goal,
+      });
+      return;
+    }
+    handleEnableGoalInput('start');
+  }, [goal, goalInputActive, handleEnableGoalInput, reportPromptControl, resetGoalInput]);
 
   const handleOpenGoalEditModal = useCallback((initialValue: string) => {
     if (disabled || voiceInputLocksEditing || !onGoalCommand) return;
@@ -3763,9 +3756,46 @@ const effectiveModelIsAvailable = useMemo(() => (
   const canSubmit = !disabled
     && !isVoiceRecognizing
     && !isPatchingModel
-    && !agentModelIsInvalid
+    // auto 态下 override 失效是脏数据（见 autoModelActive 注释），不挡提交：
+    // 引擎会换模型。手选态照旧挡住（模型不可用必须让用户先改）。
+    && (!agentModelIsInvalid || !manualModelMode)
     && (effectiveModelIsAvailable || resolveSubmitModelAccessPrompt() === ModelAccessPromptKind.Login)
     && (!!activeTextareaValue.trim() || (!steerInputActive && (hasAttachments || browserAnnotationBatches.length > 0)));
+
+  // 手选模式下模型不可用（这个 ref 不在服务端模型列表里解析不出来）→ 正在跑
+  // 的任务立刻停。提交时的拦截由上面的 canSubmit 管；这里补的是「任务已经跑起来
+  // 之后，模型才被判成不可用」那条路 —— 不能让它带着一个失效模型继续往下跑完。
+  // 只管手选（非 auto）：auto 态模型不可用是换下一个模型，不是停。
+  // 2026-09-22 用户反复要求：非 auto 下模型报错/不可用，任务当场停止。
+  const stopForInvalidModelRef = useRef(onStop);
+  stopForInvalidModelRef.current = onStop;
+  const invalidModelRef = sessionModelOverride || agentDefaultModelRef;
+  useEffect(() => {
+    if (!manualModelMode || !agentModelIsInvalid || !isStreaming || !sessionId) return;
+    logPromptModelSelection(
+      'warn',
+      `manual model ref for session ${sessionId} became unavailable while the task was running; stopping the turn.`,
+    );
+    // 停之前先落一条可见的模型错误：被停掉的任务必须留下原因 —— 输入框上方的
+    // warning 条（resolveActiveCoworkError 从会话尾部倒扫 isError 消息）和对话流
+    // 都靠这条消息呈现（2026-09-22 用户要求：停止时上面要出 warning 组件、结果
+    // 下面要展示模型报错）。
+    dispatch(addMessage({
+      sessionId,
+      message: {
+        id: `model-unavailable-${Date.now()}`,
+        type: 'system',
+        content: i18nService.t('agentModelInvalidHint'),
+        timestamp: Date.now(),
+        metadata: {
+          // 走的还是 model not allowed 那条分类，文案与模型选择器的提示一致。
+          error: `model not allowed: ${invalidModelRef}`,
+          isError: true,
+        },
+      },
+    }));
+    stopForInvalidModelRef.current?.();
+  }, [agentDefaultModelRef, agentModelIsInvalid, dispatch, invalidModelRef, isStreaming, manualModelMode, sessionId]);
   const showNewUserWelcomeLockOverlay = showNewUserWelcomeLoginOverlay && !isLoggedIn;
   const enhancedContainerClass = isDraggingFiles
     ? `${containerClass} ring-2 ring-primary/50 border-primary/60`
@@ -3801,7 +3831,7 @@ const effectiveModelIsAvailable = useMemo(() => (
   };
   const readOnlyContextAgentName = getAgentDisplayName(readOnlyContextAgentForDisplay);
   const readOnlyContextAgentLabel = truncateDisplayText(readOnlyContextAgentName, ContextLabelMaxLength.Agent);
-  const useLargeToolbarCompactLayout = isLargeToolbarCompact && !useHomeContextLayout;
+  const useLargeToolbarCompactLayout = isLargeToolbarCompact && !useUnifiedLargeInputControls;
   const largeToolbarGapClass = useLargeToolbarCompactLayout ? 'gap-1.5' : '';
   const largeToolbarControlGapClass = useLargeToolbarCompactLayout ? 'gap-1' : 'gap-2';
   const largeModelTriggerMaxWidth = (modelTriggerIsTight && showFolderSelector) ? tightModelMaxWidth : undefined;
@@ -3822,15 +3852,17 @@ const effectiveModelIsAvailable = useMemo(() => (
   // resolveDirectModel 的 primary，auto 每轮"简单用默认/复杂升旗舰"的基线）。
   // 引擎 sessions.patch 的 model 字段 null = 官方清空语义（schema 与 label/
   // color 同模式），空字符串会被 NonEmptyString 拒收，勿传 ''。
-  const restoreAutoModelMode = async (): Promise<void> => {
+  // background = auto heal 的系统自愈路径：**不锁输入**。模型列表更新会先闩锁
+  // 引擎配置十余秒（[ConfigSyncGate] hard-restart latch，reason=server-models-updated，
+  // 2026-09-22 实测 heldMs≈21s），patch 被 held 期间 isPatchingModel 一直为 true，
+  // 表现就是"后台改完模型列表，发送按钮灰十几秒、内容提交不了"。自愈是系统行为，
+  // 不该挡住用户用其他模型继续对话：auto 轮的模型由引擎路由，不依赖这次落库。
+  const restoreAutoModelMode = async (options?: { background?: boolean }): Promise<void> => {
+    const isBackgroundHeal = options?.background === true;
     setManualModelMode(false);
     // ② agent 默认模型恢复到服务端默认（仅当被手选改写过）。
     if (currentAgent && agentDefaultModelRef) {
-      const autoBaseline = availableModels.find(model => (
-        model.isServerModel === true
-        && model.isDefault === true
-        && model.accessible !== false
-      ));
+      const autoBaseline = resolveAutoBaselineModel(availableModels);
       if (autoBaseline && !isSameModelRef(agentDefaultModelRef, toOpenClawModelRef(autoBaseline))) {
         logPromptModelSelection(
           'debug',
@@ -3860,9 +3892,20 @@ const effectiveModelIsAvailable = useMemo(() => (
       : '';
     // 数据层本来就是 auto（仅 UI 瞬态回位），无需落库。
     if (!previousModelOverride) return;
+    // temp- 会话尚未落库（首条消息发出之前），patchSession 必然失败并把 override
+    // 回滚成原值——2026-09-21 实测「auto 态下重试永远失败」就是这么来的。
+    // 这类会话只需清内存态，落库要等它拿到真实 id 之后。
+    if (sessionId.startsWith('temp-')) {
+      logPromptModelSelection(
+        'debug',
+        `switching temp session ${sessionId} back to auto (in-memory only, no patch); was=${previousModelOverride}`,
+      );
+      dispatch(updateCurrentSessionModelOverride({ sessionId, modelOverride: '' }));
+      return;
+    }
     const requestId = modelPatchRequestIdRef.current + 1;
     modelPatchRequestIdRef.current = requestId;
-    setIsPatchingModel(true);
+    if (!isBackgroundHeal) setIsPatchingModel(true);
     logPromptModelSelection(
       'debug',
       `switching session ${sessionId} back to auto (clearing model override); was=${previousModelOverride || 'auto'}`,
@@ -3895,45 +3938,125 @@ const effectiveModelIsAvailable = useMemo(() => (
         }));
       }
     } finally {
-      if (requestId === modelPatchRequestIdRef.current) {
+      if (!isBackgroundHeal && requestId === modelPatchRequestIdRef.current) {
         setIsPatchingModel(false);
       }
     }
   };
 
-  const handleToggleAutoModelMode = (): void => {
+  // auto 态下的模型自愈：上游把基线模型下架后，agent 默认模型与会话 override
+  // 会变成解析不到的旧引用（0921 实测：qwen3.6-flash 下架，服务端连 isDefault
+  // 标记一起带走）。此时开关是从数据层派生的，用户点不动、点开也会被导数回去，
+  // 提交还会被拦成"模型不可用"。所以一旦发现失效引用就自己跑一次 restore：
+  // agent 默认模型对齐到当前可用基线、清会话 override。
+  const autoHealSignatureRef = useRef<string>('');
+  const autoHealInFlightRef = useRef(false);
+  useEffect(() => {
+    if (availableModels.length === 0) return;
     if (isPatchingModel || isPersistingAgentModel) return;
-    if (autoModeActive) {
-      // ON → OFF：进手选模式并跨上下文保持（切对话/新对话不弹回，直到拨回 ON）
-      setManualModelMode(true);
+    if (autoHealInFlightRef.current) return;
+    const agentDefaultInvalid = !!agentDefaultModelRef
+      && !isModelRefResolvable(agentDefaultModelRef, availableModels);
+    const overrideInvalid = !!sessionModelOverride
+      && !isModelRefResolvable(sessionModelOverride, availableModels);
+    // agent 默认模型只在 auto 态下动（手选态改它等于替用户做选择）。会话
+    // override 失效也**只在 auto 态下清**：手选态下那是用户自己的选择，模型
+    // 不可用就如实报错、由用户自己改，绝不能替他拨回 auto —— 2026-09-21 用户
+    // 明确要求："不是 auto 模式时，模型报错就展示报错，不要切换成 auto"。
+    // 自愈是系统行为，**只在 auto 态跑**（manualModelMode=false）。手选态下 agent
+    // 默认模型和会话 override 都是用户自己的选择，模型不可用就如实报错、由用户
+    // 自己改，绝不替他拨回 auto（2026-09-22 用户原话："不要改，auto 模式才改"）。
+    // 与上面的 autoModelActive、下面 canSubmit 的
+    // `(!agentModelIsInvalid || !manualModelMode)` 是同一个口径，改一处要连带复核。
+    const shouldHeal = !manualModelMode && (agentDefaultInvalid || overrideInvalid);
+    if (!shouldHeal) {
+      autoHealSignatureRef.current = '';
       return;
     }
-    void restoreAutoModelMode();
+    // 列表刷新会重复触发：同一特征只自愈一次，免得和落库来回打架。
+    const signature = `${currentAgentId}|${agentDefaultModelRef}|${sessionModelOverride}|${availableModels.length}`;
+    if (autoHealSignatureRef.current === signature) return;
+    autoHealSignatureRef.current = signature;
+    logPromptModelSelection(
+      'debug',
+      `[AutoSwitchTrace] auto heal triggered (agentDefaultInvalid=${agentDefaultInvalid} overrideInvalid=${overrideInvalid} manual=${manualModelMode})`
+      + ` agent=${currentAgentId} session=${sessionId || '(none)'}`,
+    );
+    // 恢复要落两次库（agent 默认 + 会话 override），飞行期内的重入会重复写；
+    // 这里只收敛自愈这条路径，用户手点开关仍按原样并发（requestId 顶替）。
+    // background=true：自愈走背景模式，不把发送按钮/提交入口锁掉（见该函数注释）。
+    autoHealInFlightRef.current = true;
+    void restoreAutoModelMode({ background: true }).finally(() => {
+      autoHealInFlightRef.current = false;
+    });
+  });
+
+  // 开关落库防抖：连点只在"停手"后发一次 patchSession。patch 是一次引擎往返，
+  // 撞上 MCP 配置应用 / deferred 重启窗口会被主进程拒绝（"applying MCP
+  // configuration"，见 main.ts 的 waitOrRejectForSessionPatch），连点就是连发
+  // 无谓请求 + 反复吃失败。注意防抖的是副作用，不是反馈：开关本身仍然即时翻转。
+  const AUTO_RESTORE_DEBOUNCE_MS = 350;
+  const autoRestoreTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cancelPendingAutoRestore = (): void => {
+    if (!autoRestoreTimerRef.current) return;
+    clearTimeout(autoRestoreTimerRef.current);
+    autoRestoreTimerRef.current = null;
+  };
+  useEffect(() => () => {
+    if (autoRestoreTimerRef.current) clearTimeout(autoRestoreTimerRef.current);
+  }, []);
+
+  const handleToggleAutoModelMode = (): void => {
+    if (!manualModelMode) {
+      // 当前 ON（用户意图 = auto）→ 关掉：纯本地翻转，不落库，任何"落库中"
+      // 状态都不该拦住它。顺手取消还在防抖窗口里的"回 auto"，免得刚关掉又被
+      // 后台 patch 清回去。
+      setManualModelMode(true);
+      cancelPendingAutoRestore();
+      return;
+    }
+    // 当前 OFF → 打开：本地立刻翻回 auto（点击必须有反馈），落库走防抖——
+    // 连点期间反复取消重排，只有停手后才真正发一次 patchSession。
+    setManualModelMode(false);
+    cancelPendingAutoRestore();
+    autoRestoreTimerRef.current = setTimeout(() => {
+      autoRestoreTimerRef.current = null;
+      void restoreAutoModelMode();
+    }, AUTO_RESTORE_DEBOUNCE_MS);
   };
 
   const largeModelSelector = showModelSelector ? (
     <div ref={modelSelectorGroupRef} className="flex min-w-0 flex-col items-start gap-1">
       <ModelSelector
-        compact={useHomeContextLayout}
+        compact={useUnifiedLargeInputControls}
         collapsed={false}
         dropdownDirection="up"
-        alignDropdownToTriggerEnd={useHomeContextLayout}
+        alignDropdownToTriggerEnd={useUnifiedLargeInputControls}
         portal={showReadOnlyContext}
         triggerMaxWidth={largeModelTriggerMaxWidth}
-        disabled={isPatchingModel || isPersistingAgentModel || modelSelectionRefreshPending}
+        // 落库期间不再锁 trigger：锁住会让下拉整个打不开，体感就是"点了没
+        // 反应"。并发落库由 onChange/restore 的 requestId 顶替收敛。
+        disabled={modelSelectionRefreshPending}
         defaultLabel="auto"
-        value={autoModeActive
-          ? null
-          : agentModelIsInvalid && currentSession?.modelOverride
+        // 外面按钮与开关同源（都看用户意图 manualModelMode），不再看数据层派生的
+        // autoModeActive：patch 没落地时那个值让开关和按钮互相打架。
+        value={manualModelMode
+          ? agentModelIsInvalid && currentSession?.modelOverride
             ? { id: '__invalid__', name: currentSession.modelOverride.split('/').pop() || currentSession.modelOverride } as Model
-            : effectiveSelectedModel}
+            : effectiveSelectedModel
+          : null}
         autoSwitch={{
-          on: autoModeActive,
+          // 开关显示「用户意图」，不是数据层派生的 autoModeActive：数据层要等
+          // patch 落地才回 auto，而 patch 撞上引擎配置窗口会失败/延迟，用派生值
+          // 会把开关锁死在 OFF —— 点了没反应就是"来回切换切不动"。
+          on: !manualModelMode,
           onToggle: handleToggleAutoModelMode,
         }}
         selectionDisabled={autoModeActive}
         onChange={async (nextModel, meta: ModelSelectorChangeMeta) => {
-          if (isPatchingModel || isPersistingAgentModel) return;
+          // 不再按 busy 丢弃手选：丢弃会让"下拉能打开、点了模型却没反应"，
+          // 与开关的静默 return 是同一类病。并发落库由下面的 requestId 顶替
+          // 收敛（最后意图赢），所以这里直接放行。
           // auto 由下拉顶部的开关行承载，列表本身不再有 auto 项；回 auto 走
           // 开关（restoreAutoModelMode）。
           if (!nextModel) return;
@@ -3945,6 +4068,13 @@ const effectiveModelIsAvailable = useMemo(() => (
             )) ?? nextModel
             : nextModel;
           const modelRef = toOpenClawModelRef(selectedModel);
+          // 用户在下拉里点了模型 = 手选，**当场**记下这个意图，不等落库结果。
+          // 落库会撞上引擎配置窗口而失败（2026-09-22 实测："OpenClaw is applying
+          // MCP configuration"，同一会话 11:46:11 点选、11:46:25 失败），失败就不
+          // 设标志的话系统仍按 auto 处理 —— 下一次自愈就把用户刚选的模型换掉，
+          // 表现就是"我没选 auto，为什么给我切模型"。手选是用户意图，不由落库成败
+          // 决定（跟开关显示态同一条原则）。
+          setManualModelMode(true);
           if (sessionId) {
             const requestId = modelPatchRequestIdRef.current + 1;
             modelPatchRequestIdRef.current = requestId;
@@ -4014,7 +4144,7 @@ const effectiveModelIsAvailable = useMemo(() => (
           reportModelSelected(selectedModel, meta.group, 'agent', currentAgentId);
         }}
       />
-      {agentModelIsInvalid && (
+      {agentModelIsInvalid && manualModelMode && (
         <span className="max-w-60 text-[11px] leading-4 text-red-500">
           {i18nService.t('agentModelInvalidHint')}
         </span>
@@ -4028,30 +4158,28 @@ const effectiveModelIsAvailable = useMemo(() => (
         ref={addMenuButtonRef}
         type="button"
         onClick={handleToggleAddMenu}
-        onMouseEnter={handleOpenAddMenu}
-        onMouseLeave={scheduleCloseAddMenu}
-        className="prompt-toolbar-btn"
+        className={`prompt-toolbar-btn rounded-full ${
+          showAddMenu ? 'bg-[rgba(225,227,232,0.5)] dark:bg-white/[0.08]' : ''
+        }`}
         title={i18nService.t('add')}
         aria-label={i18nService.t('add')}
         aria-haspopup="menu"
         aria-expanded={showAddMenu}
       >
-        <i className="iconfont icon-NC_icon_tianjia" style={{ fontSize: 16, color: 'inherit', lineHeight: 1 }} />
+        <i
+          className="iconfont icon-NC_icon_tianjia text-[#181818] dark:text-foreground"
+          style={{ fontSize: 16, lineHeight: 1 }}
+        />
       </button>
 
-      {showAddMenu && (
+      {showAddMenu && createPortal(
         <div
           ref={addMenuRef}
-          className="absolute bottom-full left-0 z-50 mb-2 w-48 rounded-xl border-x border-b border-border bg-surface p-2 px-4 shadow-popover"
+          className={`fixed z-[10000] w-[200px] rounded-xl border border-[#EBEBEB] bg-white p-2 shadow-popover dark:border-[#343842] dark:bg-[#181a1f] ${
+            poolMediaVisible ? 'h-[164px]' : 'min-h-[164px]'
+          }`}
+          style={addMenuPosition}
           role="menu"
-          onMouseEnter={() => {
-            cancelCloseSkillsPopover();
-            cancelCloseAddMenu();
-          }}
-          onMouseLeave={() => {
-            scheduleCloseSkillsPopover();
-            scheduleCloseAddMenu();
-          }}
         >
           {!poolUploadVisible && (
             <button
@@ -4063,35 +4191,116 @@ const effectiveModelIsAvailable = useMemo(() => (
               onMouseEnter={handleCloseSkillsPopover}
               onFocus={handleCloseSkillsPopover}
               disabled={disabled || isAddingFile || voiceInputLocksEditing}
-              className="flex w-full items-center gap-2.5 h-[40px] py-2.5 px-2 text-left text-sm text-foreground transition-colors rounded-lg hover:bg-[#F0F1F4] dark:hover:bg-[#242830] disabled:cursor-not-allowed disabled:opacity-50"
+              className="flex h-8 w-full items-center gap-2 rounded-lg px-2 text-left text-sm text-[#181818] transition-colors hover:bg-[rgba(225,227,232,0.5)] disabled:cursor-not-allowed disabled:opacity-50 dark:text-[#f5f5f5] dark:hover:bg-[#242830]"
               role="menuitem"
             >
-              <PaperClipIcon className="h-5 w-5 shrink-0 text-secondary" />
-              <span className="min-w-0 truncate">{i18nService.t('coworkAddFile')}</span>
+              <i
+                aria-hidden="true"
+                className="iconfont icon-Nw_icon_fujian inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center text-[#181818] dark:text-[#f5f5f5]"
+                style={{ fontSize: 14, lineHeight: 1 }}
+              />
+              <span className="min-w-0 flex-1 truncate">{i18nService.t('coworkAddFile')}</span>
             </button>
           )}
           {!poolUploadVisible && (
-            <div className="border-t border-[#F0F1F4] dark:border-[#242830] my-1 mx-2" />
+            <div className="mx-0 my-2 h-px bg-[#EBEBEB] dark:bg-[#343842]" />
           )}
+          <div className="group/mode relative">
+            <button
+              type="button"
+              onMouseEnter={handleCloseSkillsPopover}
+              onFocus={handleCloseSkillsPopover}
+              className="flex h-8 w-full items-center gap-2 rounded-lg px-2 text-left text-sm text-[#181818] transition-colors hover:bg-[rgba(225,227,232,0.5)] focus:bg-[rgba(225,227,232,0.5)] dark:text-[#f5f5f5] dark:hover:bg-[#242830] dark:focus:bg-[#242830]"
+              role="menuitem"
+              aria-haspopup="menu"
+            >
+              <i
+                aria-hidden="true"
+                className="iconfont icon-Nw_icon_moshi inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center text-[#181818] dark:text-[#f5f5f5]"
+                style={{ fontSize: 14, lineHeight: 1 }}
+              />
+              <span className="min-w-0 flex-1 truncate">{i18nService.t('coworkMode')}</span>
+              <ChevronRightIcon className="h-2.5 w-2.5 shrink-0 text-[#585858] dark:text-secondary" />
+            </button>
+
+            <div className="invisible absolute left-full top-0 z-[10001] h-[148px] w-[188px] pl-2 opacity-0 transition-opacity group-hover/mode:visible group-hover/mode:opacity-100 group-focus-within/mode:visible group-focus-within/mode:opacity-100">
+              <div
+                className="h-[148px] w-[180px] rounded-xl border border-[#EBEBEB] bg-white p-4 shadow-popover dark:border-[#343842] dark:bg-[#181a1f]"
+                role="menu"
+              >
+                <p className="h-10 w-[148px] text-xs leading-5 text-[#868686] dark:text-secondary">
+                  {i18nService.t('coworkDefaultModeDescription')}
+                </p>
+                <div className="my-[11.5px] h-px w-[148px] bg-[#EBEBEB] dark:bg-[#343842]" />
+                <div className="flex h-[52px] w-[148px] flex-col gap-2">
+                  <button
+                    type="button"
+                    onClick={handleToggleGoalMode}
+                    disabled={disabled || voiceInputLocksEditing || !onGoalCommand}
+                    className="flex h-[22px] w-full items-center justify-between text-[13px] text-black disabled:cursor-not-allowed disabled:opacity-50 dark:text-white"
+                    role="menuitemcheckbox"
+                    aria-checked={goalInputActive}
+                  >
+                    <span>{i18nService.t('coworkGoalMode')}</span>
+                    <span
+                      aria-hidden="true"
+                      className={`relative inline-flex h-[18px] w-8 shrink-0 rounded-full transition-colors ${
+                        goalInputActive ? 'bg-[#315EF8]' : 'bg-[#E1E3E8]'
+                      }`}
+                    >
+                      <span
+                        className={`absolute left-0.5 top-0.5 h-3.5 w-3.5 rounded-full bg-white shadow-sm transition-transform ${
+                          goalInputActive ? 'translate-x-[14px]' : 'translate-x-0'
+                        }`}
+                      />
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleTogglePlanMode}
+                    disabled={disabled || isStreaming || voiceInputLocksEditing}
+                    className="flex h-[22px] w-full items-center justify-between text-[13px] text-black disabled:cursor-not-allowed disabled:opacity-50 dark:text-white"
+                    role="menuitemcheckbox"
+                    aria-checked={isPlanMode}
+                  >
+                    <span>{i18nService.t('coworkPlanMode')}</span>
+                    <span
+                      aria-hidden="true"
+                      className={`relative inline-flex h-[18px] w-8 shrink-0 rounded-full transition-colors ${
+                        isPlanMode ? 'bg-[#315EF8]' : 'bg-[#E1E3E8]'
+                      }`}
+                    >
+                      <span
+                        className={`absolute left-0.5 top-0.5 h-3.5 w-3.5 rounded-full bg-white shadow-sm transition-transform ${
+                          isPlanMode ? 'translate-x-[14px]' : 'translate-x-0'
+                        }`}
+                      />
+                    </span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
           {!poolSkillsVisible && (
             <button
               ref={skillMenuItemRef}
               type="button"
               onMouseEnter={handleOpenSkillsPopover}
               onMouseLeave={scheduleCloseSkillsPopover}
-              className={`flex w-full items-center gap-2.5 h-[40px] py-2.5 px-2 text-left text-sm text-foreground transition-colors rounded-lg ${
-                showSkillsPopover ? 'bg-[#F0F1F4] dark:bg-[#242830]' : 'hover:bg-[#F0F1F4] dark:hover:bg-[#242830]'
+              className={`flex h-8 w-full items-center gap-2 rounded-lg px-2 text-left text-sm text-[#181818] transition-colors dark:text-[#f5f5f5] ${
+                showSkillsPopover ? 'bg-[rgba(225,227,232,0.5)] dark:bg-[#242830]' : 'hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-[#242830]'
               }`}
               role="menuitem"
               aria-haspopup="menu"
               aria-expanded={showSkillsPopover}
             >
               <i
-                className="iconfont icon-ico_jineng shrink-0 text-secondary inline-flex h-5 w-5 items-center justify-center"
-                style={{ fontSize: 16, lineHeight: 1 }}
+                aria-hidden="true"
+                className="iconfont icon-NW_icon_jineng inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center text-[#181818] dark:text-[#f5f5f5]"
+                style={{ fontSize: 14, lineHeight: 1 }}
               />
               <span className="min-w-0 flex-1 truncate">{i18nService.t('useSkill')}</span>
-              <ChevronRightIcon className="h-4 w-4 shrink-0 text-secondary" />
+              <ChevronRightIcon className="h-2.5 w-2.5 shrink-0 text-[#585858] dark:text-secondary" />
             </button>
           )}
           {!poolKitsVisible && (
@@ -4111,45 +4320,6 @@ const effectiveModelIsAvailable = useMemo(() => (
           {!poolMediaVisible && (
             <div className="border-t border-[#F0F1F4] dark:border-[#242830] my-1 mx-2" />
           )}
-          <button
-            type="button"
-            onClick={() => {
-              if (goal?.objective) {
-                handleOpenGoalEditModal(goal.objective);
-              } else {
-                handleEnableGoalInput('start');
-              }
-            }}
-            disabled={disabled || voiceInputLocksEditing || !onGoalCommand}
-            className={`flex w-full items-center gap-2.5 h-[40px] py-2.5 px-2 text-left text-sm transition-colors rounded-lg disabled:cursor-not-allowed disabled:opacity-50 ${
-                goalInputActive ? 'bg-[#F0F1F4] dark:bg-[#242830] text-foreground' : 'text-foreground hover:bg-[#F0F1F4] dark:hover:bg-[#242830]'
-              }`}
-            onMouseEnter={handleCloseSkillsPopover}
-            onFocus={handleCloseSkillsPopover}
-            role="menuitem"
-          >
-            <GoalIcon className="h-5 w-5 shrink-0 text-secondary" />
-            <span className="shrink-0 text-foreground">{i18nService.t('coworkGoal')}</span>
-            {goal?.objective && (
-              <span className="min-w-0 flex-1 truncate text-secondary">
-                {goal.objective}
-              </span>
-            )}
-          </button>
-          <button
-            type="button"
-            onClick={handleTogglePlanMode}
-            disabled={disabled || isStreaming || voiceInputLocksEditing}
-            onMouseEnter={handleCloseSkillsPopover}
-            onFocus={handleCloseSkillsPopover}
-            className="flex w-full items-center gap-2.5 h-[40px] py-2.5 px-2 text-left text-sm text-foreground transition-colors rounded-lg hover:bg-[#F0F1F4] dark:hover:bg-[#242830] disabled:cursor-not-allowed disabled:opacity-50"
-            role="menuitemcheckbox"
-            aria-checked={isPlanMode}
-          >
-            <PlanModeIcon className="h-5 w-5 shrink-0 text-secondary" />
-            <span className="min-w-0 flex-1 truncate">{i18nService.t('coworkPlanMode')}</span>
-          </button>
-
           {showSkillsPopover && !poolSkillsVisible && (
             <SkillsPopover
               isOpen={showSkillsPopover}
@@ -4163,7 +4333,8 @@ const effectiveModelIsAvailable = useMemo(() => (
               autoFocusSearch={false}
             />
           )}
-        </div>
+        </div>,
+        document.body,
       )}
     </div>
   ) : null;
@@ -4241,12 +4412,18 @@ const effectiveModelIsAvailable = useMemo(() => (
           {kitsButton}
         </div>
       </Tooltip>
-      <Tooltip content="图片/视频模型" position={TooltipPosition.Top} delay={250} contentClassName="bg-[#1d222e]/85 text-[#eef0f4] border-white/10 backdrop-blur-none">
+      <Tooltip content="图片/视频模型" position={TooltipPosition.Top} delay={250} disabled={mediaModelPickerOpen} contentClassName="bg-[#1d222e]/85 text-[#eef0f4] border-white/10 backdrop-blur-none">
         <div
           ref={poolMediaRef}
-          className={`flex h-[34px] w-[34px] shrink-0 items-center justify-center ${poolMediaVisible ? '' : 'hidden'}`}
+          className={`flex h-[34px] shrink-0 items-center justify-center ${useUnifiedLargeInputControls ? 'w-auto' : 'w-[34px]'} ${poolMediaVisible ? '' : 'hidden'}`}
         >
-          <MediaModelPicker draftKey={draftKey} disabled={disabled || voiceInputLocksEditing} autoModelMode={autoModeActive} />
+          <MediaModelPicker
+            draftKey={draftKey}
+            disabled={disabled || voiceInputLocksEditing}
+            autoModelMode={autoModeActive}
+            splitTriggers={useUnifiedLargeInputControls}
+            onOpenChange={setMediaModelPickerOpen}
+          />
         </div>
       </Tooltip>
     </div>
@@ -4646,14 +4823,17 @@ const effectiveModelIsAvailable = useMemo(() => (
     </div>
   ) : null;
 
-  const activeSkillContextRow = isLarge && hasActiveContext ? (
+  const hasActiveNonSkillContext = hasActiveKits || isPlanMode || goalInputActive || steerInputActive;
+  const activeContextRow = isLarge && hasActiveNonSkillContext ? (
     <div
       className={`flex cursor-text flex-wrap items-center gap-x-2 gap-y-1 px-4 ${isCompact ? 'pt-2' : 'pt-4'}`}
       onClick={() => {
-        if (!disabled && !voiceInputLocksEditing) textareaRef.current?.focus();
+        if (!disabled && !voiceInputLocksEditing) {
+          inlineEditorRef.current?.focus();
+          textareaRef.current?.focus();
+        }
       }}
     >
-      <ActiveSkillBadge />
       <ActiveKitBadge />
       {goalModeBadge}
       {planModeBadge}
@@ -4676,7 +4856,53 @@ const effectiveModelIsAvailable = useMemo(() => (
     placeholder: string;
         style?: React.CSSProperties;
         wrapperClassName?: string;
-      }) => (
+      }) => {
+        const inlineSkills = activeSkillIds
+          .map(id => skills.find(skill => skill.id === id))
+          .filter((skill): skill is Skill => skill !== undefined)
+          .map(skill => ({ id: skill.id, name: resolveInstalledSkillNameSync(skill) }));
+
+        if (isLarge && !steerInputActive) {
+          return (
+            <InlineSkillEditor
+              ref={inlineEditorRef}
+              value={value}
+              skills={inlineSkills}
+              placeholder={voiceRecordingUiState.shouldHideInputPlaceholder ? '' : textareaPlaceholderText}
+              disabled={disabled || voiceInputLocksEditing}
+              className={`${textareaClass} relative z-10`}
+              wrapperClassName={wrapperClassName}
+              style={{ ...style, minHeight: `${minHeight}px`, maxHeight: `${maxHeight}px` }}
+              onChange={(newValue, caretOffset) => {
+                setValue(newValue);
+                if (!newValue.trim()) inputSourceOverrideRef.current = null;
+                if (!draftStartedAnalyticsRef.current && newValue.trim().length > 0) {
+                  draftStartedAnalyticsRef.current = true;
+                  reportPromptControl('draft_started', {
+                    promptLength: newValue.trim().length,
+                    ...getPromptTextAnalyticsParams(newValue),
+                  });
+                }
+                const mentionTrigger = mediaLabels.length > 0
+                  ? resolveMediaMentionTrigger(newValue, caretOffset)
+                  : null;
+                if (mentionTrigger) {
+                  setMentionPickerOpen(true);
+                  setMentionFilter(mentionTrigger.filter);
+                  setMentionCursorPos(mentionTrigger.cursorPos);
+                } else {
+                  setMentionPickerOpen(false);
+                }
+              }}
+              onFocus={handleTextareaFocus}
+              onKeyDown={(event) => handleKeyDown(event as unknown as React.KeyboardEvent<HTMLTextAreaElement>)}
+              onPaste={(event) => handlePaste(event as unknown as React.ClipboardEvent<HTMLTextAreaElement>)}
+              onRemoveSkill={(skillId) => dispatch(toggleActiveSkill(skillId))}
+            />
+          );
+        }
+
+        return (
         <div className={wrapperClassName}>
       {activeTextareaValue && hasMediaMentionHighlight && (
         <div
@@ -4727,10 +4953,11 @@ const effectiveModelIsAvailable = useMemo(() => (
           }}
         />
       </div>
-    );
+      );
+  };
 
   const readOnlyContextRow = isLarge && showReadOnlyContext && !useHomeContextLayout ? (
-    <div className="mt-2 grid min-h-7 grid-cols-[minmax(0,1fr)_auto] items-center px-4">
+    <div className={`${LARGE_PROMPT_CONTEXT_FOOTER_CLASS} grid grid-cols-[minmax(0,1fr)_auto] items-center`}>
       <div ref={readOnlyContextGroupRef} className="flex min-w-0 items-center gap-1">
         <button
           type="button"
@@ -4743,13 +4970,17 @@ const effectiveModelIsAvailable = useMemo(() => (
           title={workingDirectory || i18nService.t('noFolderSelected')}
           aria-label={i18nService.t('coworkOpenFolder')}
         >
-          <FolderIcon className="h-4 w-4 shrink-0" />
+          <i
+            aria-hidden="true"
+            className="iconfont icon-Nw_icon_wenjianjia1 inline-flex h-4 w-4 shrink-0 items-center justify-center"
+            style={{ fontSize: 16, lineHeight: 1 }}
+          />
           {!isReadOnlyContextCompact && (
             <span className="min-w-0 truncate">
-              {truncatePath(workingDirectory, ContextLabelMaxLength.Folder)}
+              {i18nService.t('folderAttachmentType')}
             </span>
           )}
-          {!isReadOnlyContextCompact && !workingDirectory.trim() && <ChevronDownIcon className="h-3.5 w-3.5 shrink-0" />}
+          {!isReadOnlyContextCompact && <ChevronDownIcon className="h-3.5 w-3.5 shrink-0" />}
         </button>
         <FolderSelectorPopover
           isOpen={showFolderMenu}
@@ -4766,7 +4997,17 @@ const effectiveModelIsAvailable = useMemo(() => (
           }`}
           title={`${i18nService.t('coworkCurrentAgent')}: ${readOnlyContextAgentName}`}
         >
-          <AgentContextAvatar agent={readOnlyContextAgentForDisplay} />
+          {readOnlyContextAgentId === 'main' ? (
+            <img
+              src={`${import.meta.env.BASE_URL}new/input-zhuoxiaoxing.png`}
+              alt=""
+              aria-hidden="true"
+              className="h-4 w-4 shrink-0 object-contain"
+              draggable={false}
+            />
+          ) : (
+            <AgentContextAvatar agent={readOnlyContextAgentForDisplay} />
+          )}
           {!isReadOnlyContextCompact && (
             <span className="min-w-0 truncate">{readOnlyContextAgentLabel}</span>
           )}
@@ -4983,21 +5224,21 @@ const effectiveModelIsAvailable = useMemo(() => (
         )}
         {isLarge ? (
           useHomeContextLayout ? (
-            <>
+            <div data-onboarding-target="home-prompt" className="relative">
               <div
-                data-onboarding-target="home-prompt"
-                className="relative z-10 rounded-2xl border border-border bg-surface shadow-card transition-[border-color,box-shadow] duration-200 focus-within:border-primary/35 focus-within:shadow-elevated"
+                className={LARGE_PROMPT_SURFACE_CLASS}
               >
                 {largeAttachmentPreview}
                 {selectedTextSnippetPreview}
                 {browserAnnotationPreview}
                 {steerPreview}
                 {sessionGoalStatusBar}
-                {activeSkillContextRow}
+                {activeContextRow}
                 {renderMentionTextarea({
                   rows: 2,
                   placeholder: textareaPlaceholder,
                   style: { minHeight: `${minHeight}px` },
+                  wrapperClassName: 'relative min-h-0 w-full flex-1 overflow-hidden',
                 })}
                 {mentionPickerOpen && (
                   <MediaMentionPicker
@@ -5028,7 +5269,7 @@ const effectiveModelIsAvailable = useMemo(() => (
                   </div>
                 </div>
               </div>
-              <div className="-mt-2 flex min-h-10 items-center gap-1 rounded-b-2xl bg-black/[0.035] px-4 pb-2 pt-3.5 dark:bg-white/[0.05]">
+              <div className={`${LARGE_PROMPT_CONTEXT_FOOTER_CLASS} flex items-center gap-1`}>
                 {showFolderSelector && (
                   <div className={`relative min-w-0 shrink ${showFolderSelector ? 'ml-2' : ''}`}>
                     <button
@@ -5048,10 +5289,12 @@ const effectiveModelIsAvailable = useMemo(() => (
                           }`
                       }`}
                     >
-                      <FolderIcon className="h-4 w-4 shrink-0" />
-                      <span className="min-w-0 truncate">
-                        {truncatePath(workingDirectory, ContextLabelMaxLength.Folder)}
-                      </span>
+                      <i
+                        aria-hidden="true"
+                        className="iconfont icon-Nw_icon_wenjianjia1 inline-flex h-4 w-4 shrink-0 items-center justify-center"
+                        style={{ fontSize: 16, lineHeight: 1 }}
+                      />
+                      <span className="min-w-0 truncate">{i18nService.t('folderAttachmentType')}</span>
                       <ChevronDownIcon className="h-3.5 w-3.5 shrink-0" />
                     </button>
                     <FolderSelectorPopover
@@ -5085,7 +5328,17 @@ const effectiveModelIsAvailable = useMemo(() => (
                     aria-label={i18nService.t('coworkSelectAgent')}
                     title={`${i18nService.t('coworkCurrentAgent')}: ${currentAgentName}`}
                   >
-                    <AgentContextAvatar agent={currentAgentForDisplay} />
+                    {currentAgentId === 'main' ? (
+                      <img
+                        src={`${import.meta.env.BASE_URL}new/input-zhuoxiaoxing.png`}
+                        alt=""
+                        aria-hidden="true"
+                        className="h-4 w-4 shrink-0 object-contain"
+                        draggable={false}
+                      />
+                    ) : (
+                      <AgentContextAvatar agent={currentAgentForDisplay} />
+                    )}
                     <span className="min-w-0 truncate">{homeContextAgentName}</span>
                     <ChevronDownIcon className="h-3.5 w-3.5 shrink-0" />
                   </button>
@@ -5114,8 +5367,11 @@ const effectiveModelIsAvailable = useMemo(() => (
                     </div>
                   )}
                 </div>
+                <span className="ml-auto shrink-0 text-[11px] leading-4 text-[#B5B5B5]">
+                  {i18nService.t('aiGeneratedDisclaimer')}
+                </span>
               </div>
-            </>
+            </div>
           ) : (
             <>
               {largeAttachmentPreview}
@@ -5123,11 +5379,12 @@ const effectiveModelIsAvailable = useMemo(() => (
               {browserAnnotationPreview}
               {steerPreview}
               {sessionGoalStatusBar}
-              {activeSkillContextRow}
+              {activeContextRow}
               {renderMentionTextarea({
                 rows: isCompact ? 1 : 2,
                 placeholder: textareaPlaceholder,
                 style: { minHeight: `${minHeight}px` },
+                wrapperClassName: 'relative min-h-0 w-full flex-1 overflow-hidden',
               })}
               {mentionPickerOpen && (
                 <MediaMentionPicker
@@ -5138,7 +5395,7 @@ const effectiveModelIsAvailable = useMemo(() => (
                   onDismiss={() => setMentionPickerOpen(false)}
                 />
               )}
-              <div ref={largeToolbarRef} className={`relative flex items-center justify-between ${largeToolbarGapClass} px-4 ${isCompact ? 'pb-1.5 pt-0.5' : 'pb-2 pt-1.5'}`}>
+              <div ref={largeToolbarRef} className={`relative flex items-center justify-between ${largeToolbarGapClass} px-4 pb-2 pt-1`}>
                 {voiceRecordingUiState.showFooterRecordingStatus && (
                   <div className="pointer-events-none absolute inset-x-0 top-1/2 z-20 flex -translate-y-1/2 justify-center">
                     <VoiceInputRecordingStatus
@@ -5161,7 +5418,11 @@ const effectiveModelIsAvailable = useMemo(() => (
                               : 'text-secondary hover:bg-surface-raised hover:text-foreground'
                           }`}
                         >
-                          <FolderIcon className="h-4 w-4 flex-shrink-0" />
+                          <i
+                            aria-hidden="true"
+                            className="iconfont icon-Nw_icon_wenjianjia1 inline-flex h-4 w-4 flex-shrink-0 items-center justify-center"
+                            style={{ fontSize: 16, lineHeight: 1 }}
+                          />
                           <span className="max-w-[150px] truncate text-xs">
                             {truncatePath(workingDirectory)}
                           </span>

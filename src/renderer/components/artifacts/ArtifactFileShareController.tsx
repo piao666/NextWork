@@ -160,10 +160,6 @@ interface ArtifactFileShareOpenContext {
   entryPoint: ArtifactPublishEntryPointValue;
   surface?: string;
   pageViewId?: string;
-  /** Session working directory; LocalService artifacts without a stored
-   *  project directory fall back to it when sharing (mirrors the card's
-   *  displayed-directory fallback). */
-  localServiceDirectory?: string;
 }
 
 interface ArtifactFileShareProviderProps {
@@ -330,9 +326,8 @@ async function updateShareFile(
   share: ArtifactFileShareRecord,
   accessMode = share.accessMode,
 ): Promise<HtmlShareResult> {
-  const startedAt = performance.now();
   if (request.source === ArtifactFileShareRequestSource.HtmlFile) {
-    const result = await api.updateFromHtmlFile({
+    return api.updateFromHtmlFile({
       shareId: share.shareId,
       sessionId: request.sessionId,
       artifactId: request.artifactId,
@@ -341,11 +336,6 @@ async function updateShareFile(
       currentStatus: share.status,
       accessMode,
     });
-    logShare(
-      'debug',
-      `updateFromHtmlFile round-trip took ${Math.round(performance.now() - startedAt)}ms`,
-    );
-    return result;
   }
   if (request.source === ArtifactFileShareRequestSource.GeneratedVideo) {
     if (!request.taskId || request.outputIndex === undefined) {
@@ -361,8 +351,7 @@ async function updateShareFile(
     });
   }
   const converted = await convertDocumentShareRequest(request);
-  const convertedAt = performance.now();
-  const result = await api.updateFromArtifactFile({
+  return api.updateFromArtifactFile({
     sourceType: converted.sourceType,
     shareId: share.shareId,
     sessionId: converted.sessionId,
@@ -375,13 +364,6 @@ async function updateShareFile(
     remoteUrl: converted.remoteUrl,
     currentStatus: share.status,
   });
-  logShare(
-    'debug',
-    `updateFromArtifactFile round-trip took ${Math.round(performance.now() - convertedAt)}ms (${
-      Math.round(performance.now() - startedAt)
-    }ms incl. conversion) for ${converted.sourceType}`,
-  );
-  return result;
 }
 
 function logShare(level: 'debug' | 'warn', message: string): void {
@@ -403,32 +385,22 @@ async function convertDocumentShareRequest(
     request.sourceType === HtmlShareSourceType.DocumentFile ||
     request.sourceType === HtmlShareSourceType.MarkdownFile;
   if (!convertable) return request;
-  const startedAt = performance.now();
   try {
     const snapshot = await snapshotDocumentShareContent({
       fileName: request.fileName || '',
       content: request.content || '',
       filePath: request.filePath,
     });
-    const elapsed = Math.round(performance.now() - startedAt);
     if (snapshot.content && snapshot.content !== request.content) {
       if (snapshot.warnings.length) {
         logShare('warn', `Share conversion warnings: ${snapshot.warnings.join('; ')}`);
       }
-      logShare(
-        'debug',
-        `Share conversion took ${elapsed}ms for ${request.sourceType} (${request.fileName || 'unknown'}); content swapped to HTML snapshot.`,
-      );
       return { ...request, content: snapshot.content };
     }
-    logShare(
-      'debug',
-      `Share conversion finished in ${elapsed}ms for ${request.sourceType} (${request.fileName || 'unknown'}); kept raw content.`,
-    );
   } catch (error) {
     logShare(
       'warn',
-      `Share conversion failed (${error instanceof Error ? error.message : String(error)}) after ${Math.round(performance.now() - startedAt)}ms; sharing the raw file.`,
+      `Share conversion failed (${error instanceof Error ? error.message : String(error)}); sharing the raw file.`,
     );
   }
   return request;
@@ -817,14 +789,11 @@ const failure = getFailureFromError(error);
         },
       });
 
-      const request = isArtifactFileShareable(artifact, {
-        localServiceDirectory: context.localServiceDirectory,
-      })
+      const request = isArtifactFileShareable(artifact)
         ? buildArtifactFileShareRequest(
           artifact,
           sessionId,
           t('htmlShare'),
-          { localServiceDirectory: context.localServiceDirectory },
         )
         : null;
       if (!request) {
@@ -858,8 +827,6 @@ const failure = getFailureFromError(error);
         snapshot.phase !== ArtifactFileSharePhase.Ready ||
         !snapshot.intent ||
         snapshot.operation ||
-        (snapshot.intent === ArtifactFileShareIntent.Create &&
-          targetPermission === ArtifactFileSharePermission.Stopped) ||
         mutationBarriersRef.current.has(snapshot.request.lookupKey)
       ) {
         return;
@@ -1230,7 +1197,6 @@ const failure = getFailureFromError(error);
     const mutationKey = snapshot.request.lookupKey;
     mutationBarriersRef.current.set(mutationKey, mutationBarrier);
     resetFeedback();
-    const updateStartedAt = performance.now();
     setDialog(previous =>
       previous
         ? {
@@ -1251,10 +1217,6 @@ const failure = getFailureFromError(error);
       if (generationRef.current !== runId) return;
       share = await refreshShare(api, snapshot.request, share);
       if (generationRef.current !== runId) return;
-      logShare(
-        'debug',
-        `Share update completed in ${Math.round(performance.now() - updateStartedAt)}ms (incl. refresh)`,
-      );
       setDialog(previous =>
         previous && previous.artifact.id === snapshot.artifact.id
           ? {
@@ -1297,10 +1259,6 @@ const failure = getFailureFromError(error);
         reportPublishingOperationResult(analyticsAttemptRef.current, resultOptions);
       }
       const failure = getFailureFromError(error);
-      logShare(
-        'warn',
-        `Share update failed after ${Math.round(performance.now() - updateStartedAt)}ms for ${snapshot.request.sourceType}: ${failure.error ?? 'unknown'}`,
-      );
       setDialog(previous =>
         previous && previous.artifact.id === snapshot.artifact.id
           ? { ...previous, operation: undefined, failure }

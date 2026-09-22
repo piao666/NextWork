@@ -97,25 +97,43 @@ blockquote {
   margin: 1em 0;
 }
 
+/* AI 回复正文排版（设计稿）：PingFang SC、15px、行高 32px（见 MarkdownContent 的
+ * leading-[32px]）；文字色由容器统一下发，浅色 #181818、深色 #868686，子元素不再各带颜色。 */
+.markdown-content {
+  font-family: 'PingFang SC', 'Hiragino Sans GB', -apple-system, BlinkMacSystemFont,
+    'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
+  letter-spacing: normal;
+  color: #181818;
+}
+
+.dark .markdown-content {
+  color: #868686;
+}
+
+/* 任务列表项（checkbox 由原始 HTML 带进来）：复选框与文字垂直居中，行高按设计稿 32px */
+.markdown-content li:has(> input[type='checkbox']) {
+  display: flex;
+  align-items: center;
+  line-height: 32px;
+}
+
 .chat-message {
   content-visibility: auto;
   contain-intrinsic-size: 500px;
 }
 
-.artifact-preview-card-group {
-  background-color: #ffffff;
+/* 产物卡片列表容器不再铺底色：底色改由单卡自己带（设计稿 #F2F2F2，深色沿用原列表底色） */
+
+.artifact-preview-card-row {
+  background-color: #F2F2F2;
 }
 
-.dark .artifact-preview-card-group {
+.dark .artifact-preview-card-row {
   background-color: color-mix(in srgb, var(--lobster-surface) 55%, var(--lobster-background));
 }
 
-.artifact-preview-card-row {
-  background-color: transparent;
-}
-
 .artifact-preview-card-row:hover {
-  background-color: #fbfbfb;
+  background-color: #e6e6e6;
 }
 
 .dark .artifact-preview-card-row:hover {
@@ -246,6 +264,41 @@ body {
   .cowork-home-actions .space-y-4 > :not([hidden]) ~ :not([hidden]) {
     margin-top: 0.625rem;
   }
+}
+
+.cowork-home-main-layout .cowork-home-heading .cowork-home-avatar {
+  width: 60.54px;
+  height: 48px;
+  margin: 0;
+}
+
+.cowork-home-main-layout .cowork-home-heading .cowork-home-avatar-custom {
+  width: 48px;
+  height: 48px;
+}
+
+.cowork-home-main-layout .cowork-home-heading .cowork-home-emoji-avatar {
+  font-size: 3.75rem;
+}
+
+.cowork-home-main-layout .cowork-home-title {
+  margin-top: 0;
+  font-size: 32px;
+  line-height: 48px;
+}
+
+.cowork-home-main-layout .cowork-home-prompt {
+  margin-top: 24px;
+}
+
+.cowork-home-main-layout .cowork-home-actions {
+  margin-top: 20px;
+}
+
+[data-skin-sidebar] [role="treeitem"] {
+  width: calc(100% - 12px);
+  margin-left: 6px;
+  margin-right: 6px;
 }
 
 /* Custom scrollbar styles - cold modern */
@@ -921,20 +974,29 @@ body.model-dropdown-open .draggable {
   }
 }
 
+/* 「进行中」文案的扫光：浅色按设计稿取值（#d3d3d3 ⇄ #4c4c4c），
+   深色沿用同一道光的走向但提亮，否则中段 #4c4c4c 比底色还暗、字会糊掉。
+   取值走自定义属性，`background-image` 只在基础规则里声明一次 —— 深色覆盖和
+   下面的 reduced-motion 复位都只改取值/声明，不会互相打架。 */
 .shimmer-text {
+  --shimmer-text-edge: #d3d3d3;
+  --shimmer-text-center: #4c4c4c;
   background-image: linear-gradient(
-    100deg,
-    var(--lobster-text-secondary) 0%,
-    var(--lobster-text-secondary) 42%,
-    var(--lobster-text-primary) 50%,
-    var(--lobster-text-secondary) 58%,
-    var(--lobster-text-secondary) 100%
+    270deg,
+    var(--shimmer-text-edge) 0%,
+    var(--shimmer-text-center) 50%,
+    var(--shimmer-text-edge) 100%
   );
   background-size: 200% 100%;
   background-clip: text;
   -webkit-background-clip: text;
   color: transparent;
   animation: shimmer-text-sweep 2.4s linear infinite;
+}
+
+.dark .shimmer-text {
+  --shimmer-text-edge: #868686;
+  --shimmer-text-center: #d3d3d3;
 }
 
 @keyframes shimmer-text-sweep {
@@ -1133,4 +1195,199 @@ body.model-dropdown-open .draggable {
   position: static;
   transform: none;
   flex-shrink: 0;
+}
+
+/* 用户消息时间戳（设计稿）：PingFang SC、14px、行高 22px、#6B6B6B。
+   特指这里的一行，父级的 text-[11px]/text-zinc-400 不再下发给它 */
+.cowork-user-message-time {
+  display: flex;
+  align-items: center;
+  font-family: 'PingFang SC', 'Hiragino Sans GB', -apple-system, BlinkMacSystemFont,
+    'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
+  font-size: 14px;
+  font-weight: normal;
+  line-height: 22px;
+  letter-spacing: normal;
+  color: #6B6B6B;
+}
+
+/* 用户消息气泡（设计稿）：内边距 16px、圆角 16/16/0/16、底色 #F2F2F2、无阴影。
+   深色仍走主题的 bg-surface（调用处 dark:bg-surface 覆盖） */
+.cowork-user-message-bubble {
+  display: flex;
+  flex-direction: column;
+  z-index: 0;
+  padding: 16px;
+  border-radius: 16px 16px 0 16px;
+  background: #F2F2F2;
+}
+
+/* 用户消息正文（设计稿）：PingFang SC、15px、行高 28px、浅色 #181818。
+   深色仍走原有的 text-foreground/90（由调用处下发的 dark: 变体） */
+.cowork-user-message-text {
+  display: flex;
+  align-items: center;
+  font-family: 'PingFang SC', 'Hiragino Sans GB', -apple-system, BlinkMacSystemFont,
+    'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
+  font-size: 15px;
+  font-weight: normal;
+  line-height: 28px;
+  letter-spacing: normal;
+  color: #181818;
+  max-height: 310px;
+  overflow-y: auto;
+  /* 滚动条贴气泡右边缘：抵消气泡的 16px 右内边距，文字位置不动 */
+  margin-right: -16px;
+  padding-right: 16px;
+  scrollbar-gutter: stable both-edges;
+}
+
+/* cowork 消息区统一滚动条：宽 6px、圆角 10px、rgba(0,0,0,0.1)（各滚动区共用，
+   见 .cowork-user-message-text 与 ThinkingBlock 的展开区） */
+.cowork-scrollbar::-webkit-scrollbar {
+  width: 6px;
+}
+
+.cowork-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.cowork-scrollbar::-webkit-scrollbar-thumb,
+.cowork-scrollbar::-webkit-scrollbar-thumb:hover {
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.1);
+}
+
+/* Markdown 段落（设计稿）：PingFang SC、15px、行高 24px、#181818。
+   wrap 是为了段落里混排 <code>/<a> 时不横向溢出；错误红字等特例走调用处的 !important */
+.markdown-paragraph {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  font-family: 'PingFang SC', 'Hiragino Sans GB', -apple-system, BlinkMacSystemFont,
+    'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
+  font-size: 15px;
+  font-weight: normal;
+  line-height: 24px;
+  letter-spacing: normal;
+  color: #181818;
+}
+
+/* Markdown 二级标题（设计稿）：PingFang SC、15px、字重 600、行高 24px、#181818；
+   深色仍走调用处的 dark:text-foreground */
+.markdown-heading-h2 {
+  display: flex;
+  align-items: center;
+  font-family: 'PingFang SC', 'Hiragino Sans GB', -apple-system, BlinkMacSystemFont,
+    'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 24px;
+  letter-spacing: normal;
+  color: #181818;
+}
+
+/* Markdown 表头单元格（设计稿）：PingFang SC、15px、字重 500、行高 22px、#181818，
+   框线浅色 #EBEBEB、其它主题走主题变量；深色文字仍走调用处的 dark:text-foreground */
+.markdown-table-head-cell {
+  font-family: 'PingFang SC', 'Hiragino Sans GB', -apple-system, BlinkMacSystemFont,
+    'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
+  font-size: 15px;
+  font-weight: 500;
+  line-height: 22px;
+  letter-spacing: normal;
+  color: #181818;
+  /* 只保留右、下两条线：上/左边框会和表格容器的外框叠成重影 */
+  border: 1px solid #EBEBEB;
+  border-top: none;
+  border-left: none;
+}
+
+.dark .markdown-table-head-cell {
+  border-color: var(--lobster-border);
+}
+
+/* Markdown 表格单元格（设计稿）：PingFang SC、15px、字重 500、#3D3D3D，行高 40px（行高不写死，
+   由 height 决定）；深色仍走调用处下发的 dark:text-foreground/90 */
+.markdown-table-cell {
+  font-family: 'PingFang SC', 'Hiragino Sans GB', -apple-system, BlinkMacSystemFont,
+    'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
+  font-size: 15px;
+  font-weight: 500;
+  letter-spacing: normal;
+  color: #3D3D3D;
+  /* 上下内边距已由调用处去掉，高度整格钉 40px */
+  height: 40px;
+}
+
+/* Markdown 表格表头（设计稿）：整行 40px 高、右上角 8px 圆角、底边框 1px #EBEBEB；
+   底色按设计说明走主题的 bg-surface-raised，不硬编码 #F7F7F7 */
+.markdown-table-head {
+  height: 40px;
+  border-radius: 0 8px 0 0;
+  border-bottom: 1px solid #EBEBEB;
+}
+
+/* 文件链接文字（设计稿）：PingFang SC、15px、字重 500、行高 16px、主色 #294AFB */
+.markdown-file-link {
+  display: flex;
+  align-items: center;
+  font-family: 'PingFang SC', 'Hiragino Sans GB', -apple-system, BlinkMacSystemFont,
+    'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
+  font-size: 15px;
+  font-weight: 500;
+  line-height: 16px;
+  letter-spacing: normal;
+  color: #294AFB;
+}
+
+/* 深度思考折叠态标题（设计稿）：PingFang SC、15px、行高 23px、#868686 */
+.cowork-thinking-collapsed-title {
+  display: flex;
+  align-items: center;
+  font-family: 'PingFang SC', 'Hiragino Sans GB', -apple-system, BlinkMacSystemFont,
+    'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
+  font-size: 15px;
+  font-weight: normal;
+  line-height: 23px;
+  letter-spacing: normal;
+  color: #868686;
+}
+
+/* 助手消息底部操作行（设计稿）：PingFang SC、14px、行高 24px、#585858。
+   覆盖基类 messageMetaClassName 里的 text-[11px]/text-zinc-400（同特异性、本文件在后） */
+.cowork-assistant-message-meta {
+  font-family: 'PingFang SC', 'Hiragino Sans GB', -apple-system, BlinkMacSystemFont,
+    'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
+  font-size: 14px;
+  font-weight: normal;
+  line-height: 24px;
+  letter-spacing: normal;
+  color: #585858;
+}
+
+/* 输入框占位文案（设计稿）：PingFang SC、14px、行高 24px、#B5B5B5。
+   覆盖调用处的 text-secondary/60；text-align: justify 同设计稿，单行时浏览器本就不生效，
+   这行是多行占位，保留声明即可。不套 display: flex —— 占位要和真实输入的正文顶端对齐，
+   居中会错位。深色下同样是这个色，要跟主题再补 .dark 覆盖 */
+.cowork-prompt-placeholder {
+  font-family: 'PingFang SC', 'Hiragino Sans GB', -apple-system, BlinkMacSystemFont,
+    'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
+  font-size: 14px;
+  font-weight: normal;
+  line-height: 24px;
+  text-align: justify;
+  letter-spacing: normal;
+  color: #B5B5B5;
+}
+
+/* 引擎准备页文案（设计稿）共用 PingFang SC 字体栈：标题 24px/字重 500/行高 32px/#181818、
+   副标题 16px/常规/行高 18px/#6B6B6B、百分比 16px/字重 500/行高 18px/#181818 ——
+   字号行高由调用处的 tailwind 下发，这里只钉字体栈与字距。
+   深色下标题和百分比走 dark:text-foreground、副标题走 dark:text-secondary，
+   否则 #181818 落在暗底上直接看不见。 */
+.engine-preparing-splash-copy {
+  font-family: 'PingFang SC', 'Hiragino Sans GB', -apple-system, BlinkMacSystemFont,
+    'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
+  letter-spacing: normal;
 }

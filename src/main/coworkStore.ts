@@ -36,6 +36,7 @@ import {
   type Platform,
   PlatformRegistry,
 } from '../shared/platform';
+import { t } from './i18n';
 import {
   ContinuityCapsuleSource,
   type CoworkContinuityCapsule,
@@ -46,6 +47,7 @@ import {
   SessionProjectionNotifications,
 } from './libs/sessionProjectionNotifications';
 import { sanitizeUserVisibleBrandText } from './libs/userVisibleBranding';
+import { resolveIsolatedSessionWorkspaceRoot } from '../shared/cowork/sessionWorkspace';
 
 
 const DEFAULT_PROJECT_DIR_CANDIDATES = [
@@ -1632,6 +1634,46 @@ this.writeSessionProjections([id], () => {
     return affectedArtifactIds;
   }
 
+  /**
+   * 清理孤儿会话：会话挂在一个已经不存在的数字员工上（删员工时漏掉，或者会话是在
+   * 删除动作之后才建出来的）。这类会话在 UI 里没有归属、点进去也打不通模型 —— 引擎
+   * 会回 `Session patch failed unexpectedly`（2026-09-21 实测）。删数字员工本来就该
+   * 连带删掉它的会话（见 deleteAgent），这里把历史上漏掉的补齐。
+   * 默认 agent（main）缺席时直接跳过：那是库还没播种完的中间态，不能拿它判定
+   * 「agent 不存在」。
+   */
+  deleteOrphanAgentSessions(): string[] {
+    const knownAgentIds = new Set(this.listAgents().map((agent) => agent.id));
+    if (!knownAgentIds.has(AgentId.Main)) {
+      // 连不可删除的默认 agent 都不在，说明 agents 表还没播种完 —— 这时候的
+      // 「查不到」不能当成「agent 被删了」，否则会把用户数据误删。
+      return [];
+    }
+
+    const rows = this.db
+      .prepare(
+        `
+        SELECT id, agent_id
+        FROM cowork_sessions
+        WHERE agent_id IS NOT NULL AND TRIM(agent_id) <> ''
+      `,
+      )
+      .all() as Array<{ id: string; agent_id: string }>;
+    const orphanIds = rows
+      .filter((row) => {
+        const agentId = row.agent_id.trim();
+        return agentId !== AgentId.Main && !knownAgentIds.has(agentId);
+      })
+      .map((row) => row.id);
+    if (orphanIds.length === 0) return [];
+
+    console.log(
+      `[CoworkStore] removing ${orphanIds.length} orphan session(s) left behind by deleted agents`,
+    );
+    this.deleteSessions(orphanIds);
+    return orphanIds;
+  }
+
   setSessionPinned(id: string, pinned: boolean): number | null {
     if (!pinned) {
       this.db.prepare('UPDATE cowork_sessions SET pinned = 0, pin_order = NULL WHERE id = ?').run(id);
@@ -1784,13 +1826,32 @@ this.writeSessionProjections([id], () => {
     return rows.map(row => this.mapSessionSummaryRow(row));
   }
 
+  /**
+   * Defensive recovery: an app force-closed during execution leaves sessions
+   * flagged `running` forever, so normalize them to `idle` on startup.
+   *
+   * Turns cut off mid-tool-call also get a visible marker. Without it the
+   * restart is invisible to everyone: on 2026-09-21 an app restart swallowed a
+   * `node convert.js` result, and the next turn opened with「先检查之前的转换
+   * 是否真的生成了文件」— the agent looked confused because nothing had told
+   * it (or the user) that the process had died under the running turn.
+   */
   resetRunningSessions(): number {
     const now = Date.now();
-    return this.runSessionTransaction(() => {
+    const { resetCount, interruptedSessionIds } = this.runSessionTransaction(() => {
       const sessionIds = this.getAll<{ id: string }>(
         "SELECT id FROM cowork_sessions WHERE status = 'running'",
       ).map(row => row.id);
       this.sessionProjectionNotifications.capture(sessionIds);
+      // A turn ends on an assistant message, never on a tool_use. A trailing
+      // tool_use with no result is the signature of a process that died while
+      // its tool was still running.
+      const interruptedSessionIds = sessionIds.filter(
+        id => this.getOne<{ type: string }>(
+          'SELECT type FROM cowork_messages WHERE session_id = ? ORDER BY sequence DESC LIMIT 1',
+          [id],
+        )?.type === 'tool_use',
+      );
       const result = this.db
         .prepare(
           `
@@ -1800,8 +1861,18 @@ this.writeSessionProjections([id], () => {
       `,
         )
         .run(now);
-      return result.changes;
+      return { resetCount: result.changes, interruptedSessionIds };
     });
+    // addMessage opens its own projection write, so it stays outside the
+    // reset transaction.
+    for (const sessionId of interruptedSessionIds) {
+      this.addMessage(sessionId, {
+        type: 'system',
+        content: t('taskInterruptedByAppRestart'),
+        metadata: { kind: CoworkSystemMessageKind.InterruptedTurn },
+      });
+    }
+    return resetCount;
   }
 
   listRecentCwds(limit: number = 8): string[] {
@@ -1824,7 +1895,9 @@ this.writeSessionProjections([id], () => {
     const deduped: string[] = [];
     const seen = new Set<string>();
     for (const row of rows) {
-      const normalized = normalizeRecentWorkspacePath(row.cwd);
+      // 会话目录（<工作区根>/<时间戳>）要还原成工作区根，否则"最近使用"会被
+      // 每个新对话各占一条的时间戳目录灌满。
+      const normalized = normalizeRecentWorkspacePath(resolveIsolatedSessionWorkspaceRoot(row.cwd));
       if (!normalized || seen.has(normalized)) {
         continue;
       }

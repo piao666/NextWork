@@ -25,6 +25,8 @@ const ThemedSelect: React.FC<ThemedSelectProps> = ({
   const selectedOption = options.find(option => option.value === value);
 
   // Handle click outside to close dropdown
+  // 必须用捕获阶段：Modal 的内容容器（common/Modal.tsx）在冒泡阶段
+  // stopPropagation，冒泡监听挂在 document 上永远收不到设置页里的点击。
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
       if (dropdownRef.current && !dropdownRef.current.contains(event.target as Node)) {
@@ -32,9 +34,9 @@ const ThemedSelect: React.FC<ThemedSelectProps> = ({
       }
     };
 
-    document.addEventListener('mousedown', handleClickOutside);
+    document.addEventListener('mousedown', handleClickOutside, true);
     return () => {
-      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('mousedown', handleClickOutside, true);
     };
   }, []);
 

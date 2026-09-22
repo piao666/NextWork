@@ -1,16 +1,26 @@
-import { ChevronLeftIcon, ChevronRightIcon, MinusIcon, XMarkIcon } from '@heroicons/react/24/outline';
+import {
+  ChevronLeftIcon,
+  ChevronRightIcon,
+  XMarkIcon,
+} from '@heroicons/react/24/outline';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 
 import { ASK_USER_QUESTION_TOOL_NAME } from '../../../shared/cowork/constants';
 import { i18nService } from '../../services/i18n';
 import type { CoworkPermissionRequest, CoworkPermissionResult } from '../../types/cowork';
+import { COWORK_DETAIL_CONTENT_CLASS, COWORK_DETAIL_GUTTER_CLASS } from './messageDisplayUtils';
 
+/**
+ * 「需要用户确认」的提问卡片。
+ *
+ * 刻意不做浮层弹窗：提问是对话的一部分（引擎正等这个回答才继续），
+ * 内联在对话流末尾既不会盖住上下文，也不会被误当成系统级报错。
+ * 系统级报错（引擎断连那类）才走弹窗。渲染点见 CoworkSessionDetail
+ * 的 renderConversationTurns 之后。
+ */
 interface CoworkQuestionWizardProps {
   permission: CoworkPermissionRequest;
   onRespond: (result: CoworkPermissionResult) => Promise<boolean> | boolean | void;
-  onMinimize?: () => void;
-  /** Keep the wizard mounted (so in-progress answers survive) but visually hidden while minimized. */
-  hidden?: boolean;
 }
 
 type QuestionOption = {
@@ -22,6 +32,12 @@ type QuestionItem = {
   id?: string;
   question: string;
   header?: string;
+  /**
+   * 主进程内部提问（如 main.ts 的视频生成确认）会带 title / subtitle：
+   * title 是卡片级标题，subtitle 是副信息（「当前模型：xxx」）。
+   */
+  title?: string;
+  subtitle?: string;
   options: QuestionOption[];
   multiSelect?: boolean;
   isOther?: boolean;
@@ -35,11 +51,33 @@ type QuestionItem = {
 
 const AUTO_ADVANCE_DELAY_MS = 220;
 
+/**
+ * 问题正文里的 `~~删除线~~`：主进程的视频生成确认用它写小字提示，
+ * 原样输出会把两对波浪线一起露在界面上。换行交给 whitespace-pre-line。
+ */
+const renderQuestionText = (text: string): React.ReactNode[] => {
+  const pattern = /~~([^~]+)~~/g;
+  const parts: React.ReactNode[] = [];
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      parts.push(text.slice(lastIndex, match.index));
+    }
+    parts.push(
+      <span key={match.index} className="text-secondary line-through">{match[1]}</span>,
+    );
+    lastIndex = match.index + match[0].length;
+  }
+  if (lastIndex < text.length) {
+    parts.push(text.slice(lastIndex));
+  }
+  return parts;
+};
+
 const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
   permission,
   onRespond,
-  onMinimize,
-  hidden = false,
 }) => {
   const toolInput = useMemo(() => permission.toolInput ?? {}, [permission.toolInput]);
 
@@ -77,6 +115,8 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
           id: typeof record.id === 'string' ? record.id : undefined,
           question: record.question,
           header: typeof record.header === 'string' ? record.header : undefined,
+          title: typeof record.title === 'string' ? record.title : undefined,
+          subtitle: typeof record.subtitle === 'string' ? record.subtitle : undefined,
           options,
           multiSelect: Boolean(record.multiSelect),
           isOther: typeof record.isOther === 'boolean' ? record.isOther : undefined,
@@ -138,6 +178,13 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
   const totalSteps = questions.length;
   const stepIndex = Math.min(currentStep, totalSteps - 1);
   const currentQuestion = questions[stepIndex];
+  // 卡片标题位优先用问题正文：没有卡片级 title 的提问（如敏感信息档）不再顶一句
+  // 固定的「需要您的确认」，正文也不必在下面重复一遍。
+  const cardTitle = currentQuestion.title
+    ?? currentQuestion.question
+    ?? i18nService.t('coworkQuestionWizardTitle');
+  const showQuestionHeading = Boolean(currentQuestion.question)
+    && currentQuestion.question !== cardTitle;
   const isFirstStep = stepIndex === 0;
   const isLastStep = stepIndex === totalSteps - 1;
 
@@ -326,243 +373,287 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
     }
   };
 
+  /** 跳过当前问题：还有下一题就去下一题，最后一题直接交已有答案。 */
+  const handleSkip = () => {
+    setSubmitError(null);
+    if (isLastStep) {
+      void handleSubmit();
+      return;
+    }
+    goToStep(stepIndex + 1);
+  };
+
   const selectedValues = getSelectedValues(currentQuestion);
   const otherValue = otherInputs[stepIndex] ?? '';
   const isOtherActive = Boolean(otherValue.trim());
   const showTextInput = currentQuestion.options.length === 0 || currentQuestion.isOther !== false;
 
-  const renderIndicator = (multiSelect: boolean, selected: boolean) => (
-    multiSelect ? (
-      <span
-        className={`mt-0.5 flex h-[18px] w-[18px] flex-shrink-0 items-center justify-center rounded-[5px] border-2 transition-colors ${
-          selected ? 'border-primary bg-primary' : 'border-border'
-        }`}
-      >
-        {selected && (
-          <svg className="h-3 w-3 text-primary-foreground" viewBox="0 0 16 16" fill="none">
-            <path d="M13 4L6 11L3 8" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
-          </svg>
-        )}
-      </span>
-    ) : (
-      <span
-        className={`mt-0.5 flex h-[18px] w-[18px] flex-shrink-0 items-center justify-center rounded-full border-2 transition-colors ${
-          selected ? 'border-primary' : 'border-border'
-        }`}
-      >
-        {selected && <span className="h-2 w-2 rounded-full bg-primary" />}
-      </span>
-    )
+  /**
+   * 多选选中态的勾：heroicons 的 CheckIcon 笔画偏细、端点方，缩到 12px 后发糊。
+   * 这里用设计稿给的 12×12 路径（圆头圆角端点），描边宽度 2。
+   */
+  const CheckMarkIcon = () => (
+    <svg
+      width="12"
+      height="12"
+      viewBox="0 0 12 12"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M2.6 6.3 4.9 8.6 9.4 3.9" />
+    </svg>
+  );
+
+  /**
+   * 选项左侧的徽章；选中时翻成主色。
+   *
+   * 未选中一律是同一个方框（白底 + 边框），框里装什么按提问形态分：
+   * 单选装序号（1 / 2 / 3），复选留空 —— 多选没有「第几个」的语义，
+   * 空框比数字更能说明「这几项可以一起勾」，勾在选中时出现。
+   */
+  const renderStepBadge = (
+    index: number,
+    selected: boolean,
+    options?: { icon?: React.ReactNode; checkbox?: boolean },
+  ) => (
+    <span
+      className={`flex h-6 w-6 shrink-0 items-center justify-center tabular-nums transition-colors ${
+        selected
+          ? 'rounded-[6px] bg-[#294AFB] text-[11px] font-medium text-primary-foreground dark:bg-primary'
+          : options?.checkbox
+            ? 'rounded-lg border border-border bg-surface text-[11px] font-medium text-secondary'
+            : 'rounded-lg border border-border bg-surface text-[14px] font-normal leading-6 text-[#181818] dark:text-foreground'
+      }`}
+    >
+      {options?.icon ?? (options?.checkbox ? null : index + 1)}
+    </span>
   );
 
   return (
-    <div className={`fixed inset-0 z-50 items-center justify-center modal-backdrop ${hidden ? 'hidden' : 'flex'}`}>
-      <div className="modal-content w-full max-w-xl mx-4 bg-surface rounded-2xl shadow-modal overflow-hidden">
-        {/* Header */}
-        <div className="flex items-center gap-1 px-6 pt-4">
-          <h2 className="flex-1 text-sm font-medium text-secondary">
-            {i18nService.t('coworkQuestionWizardTitle')}
-          </h2>
-          {totalSteps > 1 && (
-            <span className="mr-2 text-xs font-medium text-secondary tabular-nums">
-              {stepIndex + 1} / {totalSteps}
-            </span>
-          )}
-          {onMinimize && (
-            <button
-              type="button"
-              onClick={onMinimize}
-              className="p-1.5 rounded-lg hover:bg-surface-raised text-secondary transition-colors"
-              aria-label={i18nService.t('coworkPermissionMinimize')}
-              title={i18nService.t('coworkPermissionMinimize')}
-            >
-              <MinusIcon className="h-4 w-4" />
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={handleDeny}
-            disabled={isSubmitting}
-            className="p-1.5 rounded-lg hover:bg-surface-raised text-secondary transition-colors"
-            aria-label={i18nService.t('coworkPermissionCancel')}
-            title={i18nService.t('coworkPermissionCancel')}
-          >
-            <XMarkIcon className="h-4 w-4" />
-          </button>
-        </div>
-
-        {/* Segmented progress (one segment per question, clickable) */}
-        {totalSteps > 1 && (
-          <div className="flex items-center gap-1.5 px-6 pt-3">
-            {questions.map((question, index) => {
-              const isActive = index === stepIndex;
-              const answered = hasAnswer(index);
-              const segmentColor = isActive
-                ? 'bg-primary'
-                : answered
-                ? 'bg-primary/40 group-hover:bg-primary/60'
-                : 'bg-border/70 group-hover:bg-border';
-
-              return (
-                <button
-                  key={index}
-                  type="button"
-                  onClick={() => goToStep(index)}
-                  className="group flex-1 py-1.5 focus:outline-none"
-                  title={question.question}
-                  aria-label={question.question}
-                >
-                  <span className={`block h-1 rounded-full transition-colors duration-300 ${segmentColor}`} />
-                </button>
-              );
-            })}
-          </div>
-        )}
-
-        {/* Content */}
-        <div key={stepIndex} className="px-6 pt-5 pb-6 min-h-[300px] animate-fade-in-up">
-          {(currentQuestion.header || currentQuestion.multiSelect) && (
-            <div className="flex items-center gap-2 mb-2.5">
-              {currentQuestion.header && (
-                <span className="inline-block text-[11px] font-medium px-2 py-0.5 rounded-full bg-primary/10 text-primary">
-                  {currentQuestion.header}
-                </span>
-              )}
-              {currentQuestion.multiSelect && (
-                <span className="text-xs text-secondary">
-                  {i18nService.t('coworkQuestionWizardMultiSelectHint')}
-                </span>
-              )}
-            </div>
-          )}
-
-          <h3 className="text-lg font-semibold text-foreground leading-snug mb-4">
-            {currentQuestion.question}
-          </h3>
-
-          {currentQuestion.secretStore && (
-            <div className="mb-4 space-y-1 text-xs text-secondary">
-              <div>
-                {i18nService.t('coworkQuestionWizardSecretStore')}: {currentQuestion.secretStore.name}
-              </div>
-              {currentQuestion.secretStore.reason && <div>{currentQuestion.secretStore.reason}</div>}
-              {currentQuestion.secretStore.allowedHosts?.length ? (
-                <div>
-                  {i18nService.t('coworkQuestionWizardAllowedHosts')}: {currentQuestion.secretStore.allowedHosts.join(', ')}
-                </div>
-              ) : null}
-            </div>
-          )}
-
-          <div className="space-y-2">
-            {currentQuestion.options.map((option) => {
-              const isSelected = selectedValues.includes(option.label);
-              return (
-                <button
-                  key={option.label}
-                  type="button"
-                  onClick={() => handleSelectOption(currentQuestion, option.label)}
-                  className={`w-full text-left rounded-xl border px-4 py-3 transition-all duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 ${
-                    isSelected
-                      ? 'border-primary bg-primary/10'
-                      : 'border-border hover:border-primary/40 hover:bg-surface-raised'
-                  }`}
-                >
-                  <div className="flex items-start gap-3">
-                    {renderIndicator(Boolean(currentQuestion.multiSelect), isSelected)}
-                    <div className="flex-1 min-w-0">
-                      <div className="text-sm font-medium text-foreground">{option.label}</div>
-                      {option.description && (
-                        <div className="text-xs mt-1 text-secondary">{option.description}</div>
-                      )}
-                    </div>
-                  </div>
-                </button>
-              );
-            })}
-
-            {showTextInput && <label
-              className={`block cursor-text rounded-xl border px-4 py-3 transition-all duration-150 ${
-                isOtherActive
-                  ? 'border-primary bg-primary/10'
-                  : 'border-border hover:border-primary/40 hover:bg-surface-raised'
-              }`}
-            >
-              <div className="flex items-start gap-3">
-                {renderIndicator(Boolean(currentQuestion.multiSelect), isOtherActive)}
-                <div className="flex-1 min-w-0">
-                  <div className="text-sm font-medium text-foreground">
-                    {currentQuestion.isSecret
-                      ? i18nService.t('coworkQuestionWizardSecret')
-                      : currentQuestion.options.length === 0
-                        ? i18nService.t('coworkQuestionWizardAnswer')
-                        : i18nService.t('coworkQuestionWizardOther')}
-                  </div>
-                  <input
-                    type={currentQuestion.isSecret ? 'password' : 'text'}
-                    value={otherValue}
-                    onChange={(e) => handleOtherInputChange(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key !== 'Enter' || e.nativeEvent.isComposing) return;
-                      if (!isLastStep) {
-                        handleNext();
-                      } else if (allResolved) {
-                        handleSubmit();
-                      }
-                    }}
-                    placeholder={i18nService.t(currentQuestion.isSecret
-                      ? 'coworkQuestionWizardSecretPlaceholder'
-                      : 'coworkQuestionWizardOtherPlaceholder')}
-                    className="mt-1 w-full bg-transparent text-sm text-foreground placeholder:text-secondary/70 focus:outline-none"
-                  />
+    <div
+      className={`py-2 ${COWORK_DETAIL_GUTTER_CLASS} animate-message-in`}
+      data-cowork-search-exclude="true"
+    >
+      <div className={COWORK_DETAIL_CONTENT_CLASS}>
+        <div className="rounded-2xl border border-border bg-surface px-3.5 py-6">
+          {/* 顶部：标题 + 步进 / 关闭 */}
+          <div className="flex items-start gap-3">
+            <div className="min-w-0 flex-1">
+              <div className="flex items-start gap-1.5">
+                <i
+                  className="iconfont icon-NW_icon_duihua_tiwen mt-1 flex-shrink-0 text-[16px] text-[#868686]"
+                  style={{ lineHeight: 1 }}
+                  aria-hidden="true"
+                />
+                <div className="text-[15px] font-semibold leading-6 text-black whitespace-pre-line dark:text-foreground">
+                  {renderQuestionText(cardTitle)}
                 </div>
               </div>
-            </label>}
-          </div>
-          {submitError && (
-            <p className="mt-3 text-sm text-danger" role="alert">{submitError}</p>
-          )}
-        </div>
-
-        {/* Footer */}
-        <div className="flex items-center justify-between gap-3 px-6 py-4 border-t border-border-subtle">
-          <div />
-
-          <div className="flex items-center gap-2">
-            {!isFirstStep && (
+              {/* 主进程内部提问会带副信息（目前只有「当前模型：xxx」）。 */}
+              {currentQuestion.subtitle && (
+                <div className="mt-1 text-xs text-secondary">{currentQuestion.subtitle}</div>
+              )}
+            </div>
+            <div className="flex shrink-0 items-center gap-3">
+              {totalSteps > 1 && (
+                <>
+                  <button
+                    type="button"
+                    onClick={handlePrevious}
+                    disabled={isFirstStep}
+                    className="rounded-md p-0.5 text-[#3A3A3A] transition-colors hover:bg-surface-raised hover:text-foreground disabled:cursor-default disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-secondary dark:text-secondary"
+                    aria-label={i18nService.t('coworkQuestionWizardPrevious')}
+                    title={i18nService.t('coworkQuestionWizardPrevious')}
+                  >
+                    <ChevronLeftIcon className="h-4 w-4" />
+                  </button>
+                  <span className="px-0.5 text-[14px] font-semibold leading-5 tabular-nums text-[#181818] dark:text-foreground">
+                    {stepIndex + 1}
+                    {/* 斜杠字形自带左右留白，在 n / N 里显得松散：单独包一层收掉。 */}
+                    <span className="-mx-0.5">/</span>
+                    {totalSteps}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleNext}
+                    disabled={isLastStep}
+                    className="rounded-md p-0.5 text-[#3A3A3A] transition-colors hover:bg-surface-raised hover:text-foreground disabled:cursor-default disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-secondary dark:text-secondary"
+                    aria-label={i18nService.t('coworkQuestionWizardNext')}
+                    title={i18nService.t('coworkQuestionWizardNext')}
+                  >
+                    <ChevronRightIcon className="h-4 w-4" />
+                  </button>
+                </>
+              )}
               <button
                 type="button"
-                onClick={handlePrevious}
+                onClick={handleDeny}
                 disabled={isSubmitting}
-                className="inline-flex items-center gap-1 pl-3 pr-4 py-2 text-sm font-medium rounded-lg border border-border text-foreground hover:bg-surface-raised transition-colors"
+                className="ml-3 rounded-md p-0.5 text-[#3A3A3A] transition-colors hover:bg-surface-raised hover:text-foreground dark:text-secondary"
+                aria-label={i18nService.t('coworkPermissionCancel')}
+                title={i18nService.t('coworkPermissionCancel')}
               >
-                <ChevronLeftIcon className="h-4 w-4" />
-                {i18nService.t('coworkQuestionWizardPrevious')}
+                <XMarkIcon className="h-[18px] w-[18px]" />
               </button>
+            </div>
+          </div>
+
+          {/* 题干 */}
+          <div key={stepIndex} className="animate-fade-in-up">
+            {currentQuestion.header && (
+              <div className="mt-2.5 flex items-center gap-2">
+                <span className="inline-block rounded-full bg-primary/10 px-2 py-0.5 text-[11px] font-medium text-primary">
+                  {currentQuestion.header}
+                </span>
+              </div>
             )}
-            {isLastStep ? (
+
+            {showQuestionHeading ? (
+              <h3 className="mt-2 text-[15px] font-semibold leading-snug text-foreground whitespace-pre-line">
+                {renderQuestionText(currentQuestion.question)}
+              </h3>
+            ) : null}
+
+            {currentQuestion.secretStore && (
+              <div className="mt-1 space-y-0.5 text-[13px] font-normal leading-6 text-[#585858] dark:text-secondary">
+                <div>
+                  {i18nService.t('coworkQuestionWizardSecretStore')}: {currentQuestion.secretStore.name}
+                </div>
+                {currentQuestion.secretStore.reason && <div>{currentQuestion.secretStore.reason}</div>}
+                {currentQuestion.secretStore.allowedHosts?.length ? (
+                  <div>
+                    {i18nService.t('coworkQuestionWizardAllowedHosts')}: {currentQuestion.secretStore.allowedHosts.join(', ')}
+                  </div>
+                ) : null}
+              </div>
+            )}
+
+            {/* 选项：徽章 + 文案（说明跟在标签同一行）+ 右侧箭头
+                分栏线做成独立的盒子（每个行盒子上下各一条，mx-1.5 左右各收 6px）：
+                border 属性做不到缩短，而行本体的 hover 底色也铺不到线上。 */}
+            <div className="mt-3">
+              {currentQuestion.options.map((option, optionIndex) => {
+                const isSelected = selectedValues.includes(option.label);
+                return (
+                  <React.Fragment key={option.label}>
+                    <div className="mx-1.5 border-t border-[#EBEBEB] dark:border-border" />
+                    <button
+                      type="button"
+                      onClick={() => handleSelectOption(currentQuestion, option.label)}
+                      className={`group flex h-11 w-full items-center gap-3 p-2.5 text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 ${
+                        isSelected
+                          ? 'rounded-lg bg-primary/10'
+                          : 'hover:rounded-lg hover:bg-[#F3F4F6] dark:hover:bg-surface-raised'
+                      }`}
+                    >
+                      {renderStepBadge(optionIndex, isSelected, {
+                        checkbox: Boolean(currentQuestion.multiSelect),
+                        icon: isSelected && currentQuestion.multiSelect
+                          ? <CheckMarkIcon />
+                          : undefined,
+                      })}
+                      <span className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2.5">
+                        <span className="text-[14px] font-normal leading-6 text-[#181818] dark:text-foreground">{option.label}</span>
+                        {option.description && (
+                          <span className="text-[14px] font-normal leading-6 text-[#868686] dark:text-secondary">{option.description}</span>
+                        )}
+                      </span>
+                      {/* 箭头是「选了就往下走」的提示，多选没有这一层语义（勾选即答案）。
+                          hover 才浮出来，静息时不和文案抢注意力。 */}
+                      {!currentQuestion.multiSelect && (
+                        <i
+                          className="iconfont icon-NW_icon_xuanze shrink-0 text-[#181818] opacity-0 transition-opacity group-hover:opacity-100 dark:text-foreground"
+                          style={{ fontSize: 24, lineHeight: 1 }}
+                          aria-hidden="true"
+                        />
+                      )}
+                    </button>
+                  </React.Fragment>
+                );
+              })}
+
+              {showTextInput && (
+                <>
+                  <div className="mx-1.5 border-t border-[#EBEBEB] dark:border-border" />
+                  <label
+                  className={`group flex h-11 cursor-text items-center gap-3 p-2.5 transition-colors ${
+                    isOtherActive
+                      ? 'rounded-lg bg-primary/10'
+                      : 'hover:rounded-lg hover:bg-[#F3F4F6] dark:hover:bg-surface-raised'
+                  }`}
+                >
+                  {renderStepBadge(0, isOtherActive, {
+                    checkbox: Boolean(currentQuestion.multiSelect),
+                    icon: (
+                      <i
+                        className="iconfont icon-Nw_icon_xiezuo"
+                        style={{ fontSize: 16, lineHeight: 1 }}
+                        aria-hidden="true"
+                      />
+                    ),
+                  })}
+                  <span className="flex min-w-0 flex-1 items-center gap-3">
+                    <span className="shrink-0 text-sm font-normal leading-6 text-[#181818] dark:text-foreground">
+                      {currentQuestion.isSecret
+                        ? i18nService.t('coworkQuestionWizardSecret')
+                        : currentQuestion.options.length === 0
+                          ? i18nService.t('coworkQuestionWizardAnswer')
+                          : i18nService.t('coworkQuestionWizardOther')}
+                    </span>
+                    <input
+                      type={currentQuestion.isSecret ? 'password' : 'text'}
+                      value={otherValue}
+                      onChange={(e) => handleOtherInputChange(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key !== 'Enter' || e.nativeEvent.isComposing) return;
+                        if (!isLastStep) {
+                          handleNext();
+                        } else if (allResolved) {
+                          handleSubmit();
+                        }
+                      }}
+                      placeholder={i18nService.t(currentQuestion.isSecret
+                        ? 'coworkQuestionWizardSecretPlaceholder'
+                        : 'coworkQuestionWizardOtherPlaceholder')}
+                      className="min-w-0 flex-1 bg-transparent text-sm text-foreground placeholder:text-secondary/70 focus:outline-none"
+                    />
+                  </span>
+                  </label>
+                </>
+              )}
+              <div className="mx-1.5 border-t border-[#EBEBEB] dark:border-border" />
+            </div>
+
+            {/* 收尾：跳过 / 提交 —— 跳过始终在位（最后一题等同「按已有答案交卷」），
+                免得用户走到最后一题才发现退无可退。 */}
+            <div className="flex items-center justify-end gap-4 pt-3">
+              {submitError && (
+                <span className="mr-auto text-xs text-danger" role="alert">{submitError}</span>
+              )}
+              <button
+                type="button"
+                onClick={handleSkip}
+                disabled={isSubmitting}
+                className="inline-flex h-8 items-center justify-center rounded-full bg-[#F2F2F2] px-[19px] py-1.5 text-sm font-medium leading-5 text-[#181818] transition-colors hover:text-foreground disabled:opacity-40 dark:bg-surface-raised dark:text-secondary"
+              >
+                {i18nService.t('coworkQuestionWizardSkip')}
+              </button>
               <button
                 type="button"
                 onClick={handleSubmit}
                 disabled={!allResolved || isSubmitting}
-                className="px-5 py-2 text-sm font-medium rounded-lg bg-primary text-primary-foreground transition-colors hover:bg-primary-hover disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-primary"
+                className="inline-flex h-8 items-center justify-center rounded-full bg-[#294AFB] px-5 py-1.5 text-sm font-medium leading-5 text-white transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-[#294AFB] dark:bg-primary dark:text-primary-foreground dark:disabled:hover:bg-primary"
                 title={!allResolved ? i18nService.t('coworkQuestionWizardAnswerRequired') : undefined}
               >
                 {isSubmitting
                   ? i18nService.t('coworkQuestionWizardSubmitting')
                   : i18nService.t('coworkQuestionWizardSubmit')}
               </button>
-            ) : (
-              <button
-                type="button"
-                onClick={handleNext}
-                disabled={isSubmitting}
-                className="inline-flex items-center gap-1 pl-4 pr-3 py-2 text-sm font-medium rounded-lg border border-border text-foreground hover:bg-surface-raised transition-colors"
-              >
-                {i18nService.t('coworkQuestionWizardNext')}
-                <ChevronRightIcon className="h-4 w-4" />
-              </button>
-            )}
+            </div>
           </div>
         </div>
       </div>

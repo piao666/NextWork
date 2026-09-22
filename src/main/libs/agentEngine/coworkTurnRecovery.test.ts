@@ -81,6 +81,20 @@ describe('isTurnRecoveryEligibleError 可恢复错误判定', () => {
     expect(isTurnRecoveryEligibleError({})).toBe(false);
     expect(isTurnRecoveryEligibleError({ errorMessage: 'some random failure' })).toBe(false);
   });
+
+  // 引擎对「这个账号拿不到这个模型」的判定（模型被上游下架时出现）。重试必然
+  // 同样失败，重驱只会让用户以为任务还在跑；用户要求模型报错就当场停下
+  // （2026-09-22）。
+  test('模型不可用（model not allowed）→ 不可恢复，任务立即停', () => {
+    expect(isTurnRecoveryEligibleError({
+      errorMessage: 'model not allowed: 企业AI工作台/qwen3.6-flash',
+      stopReason: 'error',
+    })).toBe(false);
+    expect(isTurnRecoveryEligibleError({
+      errorMessage: 'Model not allowed: lobsterai-server/deepseek-v4-pro',
+      stopReason: 'error',
+    })).toBe(false);
+  });
 });
 
 describe('buildTurnRecoveryPrompt 恢复提示', () => {

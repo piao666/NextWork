@@ -1,7 +1,12 @@
 import { describe, expect, test } from 'vitest';
 
 import type { Model } from '../../store/slices/modelSlice';
-import { resolveAgentModelSelection, resolveEffectiveModel } from './agentModelSelection';
+import {
+  isModelRefResolvable,
+  resolveAgentModelSelection,
+  resolveAutoBaselineModel,
+  resolveEffectiveModel,
+} from './agentModelSelection';
 
 const models: Model[] = [
   { id: 'gpt-4o', name: 'GPT-4o', providerKey: 'openai' },
@@ -172,5 +177,68 @@ describe('resolveEffectiveModel', () => {
 
     expect(result?.id).toBe('glm-5.1');
     expect(result?.supportsImage).toBe(false);
+  });
+});
+
+describe('resolveAutoBaselineModel', () => {
+  const serverModel = (id: string, extra: Partial<Model> = {}): Model => ({
+    id,
+    name: id,
+    providerKey: 'lobsterai-server',
+    isServerModel: true,
+    ...extra,
+  });
+
+  test('prefers the server-side default model when the flag is present', () => {
+    const result = resolveAutoBaselineModel([
+      serverModel('deepseek-v4-flash-0731'),
+      serverModel('qwen3.5-flash', { isDefault: true }),
+    ]);
+
+    expect(result?.id).toBe('qwen3.5-flash');
+  });
+
+  test('falls back to the first usable server model when nothing is flagged default', () => {
+    // 0921 现场：上游下架默认档（qwen3.6-flash）时把 isDefaultText 标记一起带走，
+    // 27 个模型的 isDefault 全是 false。此前这里返回 null，auto 既换不掉失效的
+    // 旧模型也没得回落，用户看到"模型不可用 + auto 关着点不开"。
+    const result = resolveAutoBaselineModel([
+      serverModel('deepseek-v4-flash-0731'),
+      serverModel('qwen3.5-flash'),
+    ]);
+
+    expect(result?.id).toBe('deepseek-v4-flash-0731');
+  });
+
+  test('skips inaccessible models and image models', () => {
+    const result = resolveAutoBaselineModel([
+      serverModel('blocked-model', { accessible: false }),
+      serverModel('wan2.7-image', { modelType: 2 }),
+      serverModel('deepseek-v4-flash-0731'),
+    ]);
+
+    expect(result?.id).toBe('deepseek-v4-flash-0731');
+  });
+
+  test('falls back to a local model when no server model is usable', () => {
+    const result = resolveAutoBaselineModel([
+      serverModel('blocked-model', { accessible: false }),
+      { id: 'glm-5.1', name: 'GLM 5.1', providerKey: 'zhipu' },
+    ]);
+
+    expect(result?.id).toBe('glm-5.1');
+  });
+
+  test('returns null when nothing is usable', () => {
+    expect(resolveAutoBaselineModel([])).toBeNull();
+    expect(resolveAutoBaselineModel([serverModel('blocked', { accessible: false })])).toBeNull();
+  });
+});
+
+describe('isModelRefResolvable', () => {
+  test('is false for a delisted model and true for a listed one', () => {
+    expect(isModelRefResolvable('lobsterai-server/qwen3.6-flash', models)).toBe(false);
+    expect(isModelRefResolvable('anthropic/claude-sonnet-4', models)).toBe(true);
+    expect(isModelRefResolvable('', models)).toBe(false);
   });
 });

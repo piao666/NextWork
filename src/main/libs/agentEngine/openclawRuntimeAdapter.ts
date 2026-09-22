@@ -4,7 +4,12 @@ import { EventEmitter } from 'events';
 import * as fs from 'fs';
 import * as path from 'path';
 
-import { classifyErrorKey, CoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
+import {
+  classifyErrorKey,
+  CoworkErrorI18nKey,
+  isGenericLlmRequestFailedText,
+  looksLikeLocalizedErrorCopy,
+} from '../../../common/coworkErrorClassify';
 import {
   ContextCompactionMode,
   ContextCompactionStatus,
@@ -154,8 +159,13 @@ import { AgentLifecyclePhase, type AgentLifecyclePhase as AgentLifecyclePhaseVal
 import {
   isAutoFailoverEligibleError,
   isAutoFailoverEnabled,
+  isModelNotAllowedError,
+  isRetiredServerModelRef,
   normalizeModelIdForFailover,
   resolveNextAutoFailoverModel,
+  resolveStrongTierModel,
+  resolveTierForModel,
+  resolveVisionCapableModel,
 } from './coworkAutoFailover';
 import {
   buildCoworkContinuityCapsule,
@@ -182,7 +192,6 @@ import {
   classifyDirectComplexityRace,
   type ClassifyDirectRaceResult,
   DEFAULT_CLASSIFY_TIMEOUT_MS,
-  DIRECT_STRONG_TIER_MODEL,
   isEngineRouteTierEnabled,
   resolveClassifyExtraBody,
   resolveClassifyModel,
@@ -604,6 +613,13 @@ type OpenClawRuntimeAdapterOptions = {
    * candidate filtering; null when no snapshot is loaded (chain runs
    * as-is). Injected from main.ts (2026-09-17 leader decision ①). */
   getAutoFailoverAvailableModelIds?: () => ReadonlySet<string> | null;
+  /** Live catalog of server models that can READ images (short ids, generation
+   * models and the text-only reverse whitelist already excluded); null when no
+   * snapshot is loaded. An auto turn carrying images is routed onto one of
+   * these instead of a chain baseline that would render nothing or 400
+   * (2026-09-22 user request). Injected from main.ts, same source as the
+   * failover snapshot above. */
+  getVisionCapableModelIds?: () => ReadonlyArray<string> | null;
 };
 
 const SessionModelPatchSource = {
@@ -826,6 +842,18 @@ type RunTurnOptions = {
    * only — startSession/continueSession never set it). The effective
    * model resolution replaces a tried baseline with the next candidate. */
   autoFailoverTriedModels?: string[];
+  /**
+   * True when the renderer is in manual model mode (localStorage
+   * `cowork.manualModelMode`): the user picked this model on purpose.
+   *
+   * Needed because the UI writes the picked model into the agent default too,
+   * so `session.modelOverride !== agentDefault` — the only signal
+   * isSessionModelUserPicked has — is false for a real pick and the session
+   * looks auto-routed. Without this flag a disabled user-picked model gets
+   * silently switched by auto failover / tier routing instead of stopping and
+   * showing the error (2026-09-22 user report).
+   */
+  manualModelSelection?: boolean;
 };
 
 type ActiveTurn = {
@@ -842,6 +870,14 @@ type ActiveTurn = {
    * session.id and killed the user's in-flight weather run.
    */
   isPrewarmTurn?: boolean;
+  /**
+   * 渲染层处于手选模型模式（localStorage `cowork.manualModelMode`）。UI 手选会
+   * 把选中的模型同时写进 agent 默认模型，于是 isSessionModelUserPicked 那套
+   * 「override ≠ agent 默认」的判据对手选失效（两者相等），会话看起来像 auto
+   * 路由。没有这个标志，手选的模型一旦被上游下架就会被 auto failover / 档位
+   * 路由悄悄换掉，而不是停下来报错（2026-09-22 用户反馈）。
+   */
+  manualModelSelection?: boolean;
   /**
    * Auto-mode failover re-send payload (2026-09-17 leader decision ①: a
    * disabled/overloaded model must switch candidates and retry, not surface
@@ -892,6 +928,13 @@ type ActiveTurn = {
   toolUseMessageIdByToolCallId: Map<string, string>;
   toolResultMessageIdByToolCallId: Map<string, string>;
   toolResultTextByToolCallId: Map<string, string>;
+  /** Tool call ids that already produced a final (phase=result) outcome. */
+  toolResultFinalizedToolCallIds: Set<string>;
+  /**
+   * Consecutive failed tool results in this turn; any success resets it to 0.
+   * Unlike a flat call count, this separates "long task" from "dead service".
+   */
+  consecutiveToolErrorCount: number;
   /**
    * Reason text of a critical tool-loop veto seen in this turn. The runtime
    * ends such runs with its generic incomplete-turn copy, so this context is
@@ -1457,6 +1500,75 @@ export const resolveToolEventIsError = (data: unknown): boolean => {
   return isRecord(data.result) && data.result.isError === true;
 };
 
+/**
+ * Consecutive failed tool results that mark a turn as a runaway retry loop.
+ * This is the real signal for "an external service is dead and the engine keeps
+ * retrying" (2026-09-14 weather case: every fetch timed out and the engine
+ * cycled wttr.in/moji/tianqi.com on its own). A single successful call resets
+ * the streak, so a long task that keeps making progress never trips it.
+ */
+export const resolveMaxConsecutiveToolErrors = (): number => {
+  const raw = Number(process.env.COWORK_MAX_CONSECUTIVE_TOOL_ERRORS);
+  return Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : 12;
+};
+
+/**
+ * Backstop for a turn that keeps calling tools *successfully* yet never
+ * finishes. Legitimate long-running tasks (build a deck, render thumbnails,
+ * poll a media task) need hundreds of calls, so this sits far above the old
+ * flat 60-call cap and only exists to bound a genuinely infinite loop.
+ */
+export const resolveMaxToolCallsPerTurn = (): number => {
+  const raw = Number(process.env.COWORK_MAX_TOOL_CALLS_PER_TURN);
+  return Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : 500;
+};
+
+/** Failure statuses the engine itself reports through tool result details. */
+const TOOL_RESULT_FAILURE_STATUSES = new Set([
+  'error',
+  'failed',
+  'failure',
+  'timeout',
+  'timed_out',
+  'blocked',
+  'denied',
+  'forbidden',
+  'unavailable',
+  'approval-unavailable',
+  'disabled',
+  'aborted',
+  'cancelled',
+  'canceled',
+  'killed',
+  'invalid',
+]);
+
+/**
+ * Structured failure signal, mirroring the engine's own `isToolResultError`
+ * (openclaw/src/agents/tool-result-error.ts). The event's `isError` is the
+ * primary signal, but the engine also treats a result whose details carry
+ * ok/success=false, a failure status, timedOut, an error, or a non-zero exit
+ * code as failed. The breaker has to see the same failures the engine does —
+ * otherwise a dead service that answers with structured errors would never
+ * trip it. Text sniffing is deliberately excluded: a successful call whose
+ * output merely mentions an error must stay a success.
+ */
+export const isStructuredToolFailure = (result: unknown): boolean => {
+  if (!isRecord(result)) return false;
+  const details = isRecord(result.details) ? result.details : null;
+  if (!details) return false;
+  const ok = details.ok;
+  const success = details.success;
+  const explicitlySuccessful = ok === true || success === true;
+  if (ok === false || success === false) return true;
+  const status = typeof details.status === 'string' ? details.status.trim().toLowerCase() : '';
+  if (TOOL_RESULT_FAILURE_STATUSES.has(status) && !explicitlySuccessful) return true;
+  if (details.timedOut === true || Boolean(details.error)) return true;
+  if (status === 'completed') return false;
+  const exitCode = details.exitCode;
+  return typeof exitCode === 'number' && Number.isFinite(exitCode) && exitCode !== 0;
+};
+
 const extractAgentNameFromSessionKey = (sessionKey: string | undefined | null): string | undefined => {
   const parsed = parseManagedSessionKey(sessionKey);
   if (parsed?.agentId) return parsed.agentId;
@@ -1845,6 +1957,10 @@ function classifyOpenClawSafeRuntimeErrorMetadata(
     metadata.providerErrorType,
   ]) {
     if (!candidate) continue;
+    // The engine's catch-all template says nothing about the cause — it is what
+    // OpenClaw emits when it has none. Counting it as a classified signal would
+    // mask the real one (a quota signal, or the localized fallback copy).
+    if (isGenericLlmRequestFailedText(candidate)) continue;
     const classifiedKey = classifyErrorKey(candidate);
     if (classifiedKey) return classifiedKey;
   }
@@ -1918,34 +2034,10 @@ export function resolveOpenClawRuntimeError(
     consumeRecentOpenClawTokenProxyQuotaError();
     return buildResolvedRuntimeError(t(metadataClassifiedKey));
   }
-  const classifiedKey = classifyErrorKey(normalized);
-
-  if (classifiedKey) {
-    if (
-      isLobsterAILoginExpiredMetadata(metadata)
-      && (
-        classifiedKey === CoworkErrorI18nKey.AuthInvalid
-        || classifiedKey === CoworkErrorI18nKey.OAuthInvalid
-      )
-    ) {
-      return buildResolvedRuntimeError(t(CoworkErrorI18nKey.LobsterAILoginExpired));
-    }
-    if (classifiedKey === CoworkErrorI18nKey.QuotaExhausted) {
-      const recentQuotaError = consumeRecentOpenClawTokenProxyQuotaError();
-      const enterpriseQuotaError = resolveEnterpriseQuotaError(
-        metadata?.errorCode ?? metadata?.code ?? recentQuotaError?.code,
-        `${normalized} ${recentQuotaError?.message ?? ''}`,
-      );
-      if (enterpriseQuotaError) {
-        return buildResolvedRuntimeError(
-          getEnterpriseQuotaErrorMessage(enterpriseQuotaError),
-          enterpriseQuotaError,
-        );
-      }
-    }
-    return buildResolvedRuntimeError(t(classifiedKey));
-  }
-
+  // OpenClaw's generic "LLM request failed." template names no cause of its own,
+  // so whatever the preserved metadata says must win over the raw text. Handle it
+  // before the generic classifier below, whose catch-all LLM-request rule would
+  // otherwise answer first and mask the metadata signal.
   if (isOpenClawGenericLlmRequestFailed(normalized)) {
     if (isLobsterAILoginExpiredMetadata(metadata)) {
       consumeRecentOpenClawTokenProxyQuotaError();
@@ -1981,6 +2073,46 @@ export function resolveOpenClawRuntimeError(
       }
       return buildResolvedRuntimeError(t(CoworkErrorI18nKey.QuotaExhausted));
     }
+    // Nothing classified it (the offline case: the engine only knows the request
+    // died). Fall back to localized copy instead of leaking the English template;
+    // the raw text stays in the technical-details disclosure.
+    return buildResolvedRuntimeError(t(CoworkErrorI18nKey.ModelRequestFailed));
+  }
+
+  const classifiedKey = classifyErrorKey(normalized);
+
+  if (classifiedKey) {
+    if (
+      isLobsterAILoginExpiredMetadata(metadata)
+      && (
+        classifiedKey === CoworkErrorI18nKey.AuthInvalid
+        || classifiedKey === CoworkErrorI18nKey.OAuthInvalid
+      )
+    ) {
+      return buildResolvedRuntimeError(t(CoworkErrorI18nKey.LobsterAILoginExpired));
+    }
+    if (classifiedKey === CoworkErrorI18nKey.QuotaExhausted) {
+      const recentQuotaError = consumeRecentOpenClawTokenProxyQuotaError();
+      const enterpriseQuotaError = resolveEnterpriseQuotaError(
+        metadata?.errorCode ?? metadata?.code ?? recentQuotaError?.code,
+        `${normalized} ${recentQuotaError?.message ?? ''}`,
+      );
+      if (enterpriseQuotaError) {
+        return buildResolvedRuntimeError(
+          getEnterpriseQuotaErrorMessage(enterpriseQuotaError),
+          enterpriseQuotaError,
+        );
+      }
+    }
+    return buildResolvedRuntimeError(t(classifiedKey));
+  }
+
+  // Last line of defence: engine copy that already reads as Chinese (its own
+  // friendly messages) passes through untouched, but any remaining English
+  // template we have no rule for becomes localized copy rather than leaking
+  // upstream wording to the user. The original stays in the technical detail.
+  if (!looksLikeLocalizedErrorCopy(normalized)) {
+    return buildResolvedRuntimeError(t(CoworkErrorI18nKey.ModelRequestFailed));
   }
 
   return buildResolvedRuntimeError(normalized);
@@ -4045,6 +4177,38 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     return this.normalizeModelRef(override) !== agentDefault;
   }
 
+  /**
+   * auto 会话在 turn 启动的模型同步阶段被网关拒掉（"model not allowed"）时，
+   * 返回下一个候选模型；不该换、换不了时返回 null（调用方回到原路径：报错）。
+   *
+   * 为什么不复用 isAutoFailoverEligibleError：那一层吃的是 chat.final 载荷里的
+   * error metadata，而这里是 sessions.patch 的 RPC 错误，只有文本可判。
+   *
+   * 手选模型绝不换 —— 用户 2026-09-22 明确要求"非 auto 模式下用户选择了啥模型
+   * 就展示啥模型，报错也展示"。
+   *
+   * ⚠️ 候选**只**来自路由链（resolveNextAutoFailoverModel：档位链按序取、去掉已
+   * 试过的、按实时清单滤掉下架的），不许把用户手选的模型或非 auto 路径上的模型
+   * 塞进来当候选。完整纪律见 coworkAutoFailover.ts 文件头的《改这条链路之前必读》。
+   */
+  private resolveStartupModelRejectionFailover(options: {
+    session: CoworkSession;
+    manualModelSelection?: boolean;
+    failedModel: string;
+    triedModels: string[];
+    errorMessage: string;
+  }): string | null {
+    if (!isAutoFailoverEnabled() || !isEngineRouteTierEnabled()) return null;
+    if (options.manualModelSelection === true) return null;
+    if (this.isSessionModelUserPicked(options.session)) return null;
+    if (!isModelNotAllowedError(options.errorMessage)) return null;
+    return resolveNextAutoFailoverModel({
+      tier: resolveTierForModel(options.failedModel),
+      triedModels: [...options.triedModels, options.failedModel],
+      availableModelIds: this.options.getAutoFailoverAvailableModelIds?.() ?? null,
+    });
+  }
+
   private notifySessionModelOverrideChanged(sessionId: string, modelOverride: string): void {
     for (const win of BrowserWindow.getAllWindows()) {
       if (!win.isDestroyed()) {
@@ -4857,6 +5021,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       mediaReferences: options.mediaReferences,
       selectedTextSnippets: options.selectedTextSnippets,
       browserAnnotations: options.browserAnnotations,
+      manualModelSelection: options.manualModelSelection === true,
     });
   }
 
@@ -4878,6 +5043,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       mediaReferences: options.mediaReferences,
       selectedTextSnippets: options.selectedTextSnippets,
       browserAnnotations: options.browserAnnotations,
+      manualModelSelection: options.manualModelSelection === true,
     });
   }
 
@@ -5882,7 +6048,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     let tierClassifyTimeoutMs = DEFAULT_CLASSIFY_TIMEOUT_MS;
     let tierClassifyHistoryUserMessages: string[] = [];
     let tierClassifyRuleHit: ClassificationRuleHit | null = null;
-    if (isEngineRouteTierEnabled() && !this.isSessionModelUserPicked(session)) {
+    if (isEngineRouteTierEnabled() && !this.isSessionModelUserPicked(session) && !options.manualModelSelection) {
       // 2026-09-17 leader decision: skill / digital-employee involvement is
       // no longer hard-forced to the strong tier (0916's skill-forced rule
       // fabricated a complex verdict and skipped the classifier — a
@@ -5988,6 +6154,31 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     const runId = randomUUID();
     const turnToken = this.nextTurnToken(sessionId);
 
+    // 陈旧 override 清理（与 main.ts 的 resolveCoworkRunModelRef 同判据，理由见
+    // isRetiredServerModelRef 注释）：会话里攥着已被服务端下架的模型时清掉，
+    // 回落 agent 默认模型。渠道/定时任务这类不经 main.ts pre-run gate 的路径
+    // 只有这里能拦。
+    //
+    // ⚠️ 只清 auto 态（`manualModelSelection !== true`）：手选态下这份引用可能是
+    // 用户真的选了它 —— 不清、不换，让引擎的报错如实展示。完整纪律见
+    // coworkAutoFailover.ts 文件头的《改这条链路之前必读》。
+    if (
+      options.manualModelSelection !== true
+      && isRetiredServerModelRef(
+        session.modelOverride,
+        this.options.getAutoFailoverAvailableModelIds?.() ?? null,
+      )
+    ) {
+      console.warn(
+        `[CoworkAutoFailover] session=${sessionId} still pinned the retired model `
+        + `"${session.modelOverride}"; clearing it and falling back to the agent default.`,
+      );
+      this.store.updateSession(sessionId, { modelOverride: '' }, { touchUpdatedAt: false });
+      this.notifySessionModelOverrideChanged(sessionId, '');
+      // 局部视图同步：下面 currentModel 的解析要看到清理后的值。
+      session.modelOverride = '';
+    }
+
     const rawCurrentModel = session.modelOverride || agent?.model || '';
     // Normalize only agent-level model refs (may need provider migration).
     // Session modelOverride is user-selected and must not be rewritten.
@@ -6009,6 +6200,43 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // flip tiers per message). classifyDirectComplexity never rejects, so
     // this await cannot throw.
     let effectiveModel = currentModel;
+
+    // Vision route (2026-09-22 user request: "auto 模式贴图要自动切到能读图
+    // 的模型，不该提示模型看不懂图"). The tier chains are ranked on TEXT
+    // capability: both tier baselines and the strong chain head are text-only,
+    // so an image turn left on them either renders nothing (the renderer
+    // degrades the attachment to a file path once it believes the model is
+    // blind) or dies upstream with `400 ... [Unexpected item type in
+    // content.]` (the 2026-09-20 qwen3.7-max shape). An image IS the task, so
+    // the turn aims at a vision-capable catalog model instead.
+    // Same gate as tier routing above — a user-picked model is a user
+    // decision and keeps today's behaviour (including the renderer hint).
+    const visionRoutingApplies = isEngineRouteTierEnabled()
+      && !this.isSessionModelUserPicked(session)
+      && !options.manualModelSelection;
+    const turnImageCount = options.imageAttachments?.length ?? 0;
+    // Pure vision-filtered snapshot (generation models and the text-only
+    // reverse whitelist are already excluded at the injection site); null
+    // when the turn is not an auto image turn or no snapshot is loaded.
+    const visionCapableIds = visionRoutingApplies && turnImageCount > 0
+      ? this.options.getVisionCapableModelIds?.() ?? null
+      : null;
+    // null when that catalog holds no vision model — the turn then keeps its
+    // own model rather than being handed an invented one (the honest-error
+    // contract the rest of routing follows).
+    const visionRouteModel = visionCapableIds?.length
+      ? resolveVisionCapableModel(visionCapableIds)
+      : null;
+    // Whether the model this turn would otherwise run on can read the images.
+    // A model absent from the catalog counts as unable (it may be retired).
+    const currentModelCanSeeImages = !!visionCapableIds && visionCapableIds.some(
+      id => normalizeModelIdForFailover(id) === normalizeModelIdForFailover(currentModel),
+    );
+    // Tier verdict, carried out of the classify block for the turn-register
+    // model-label trace (the tier consts are block-scoped and the log fires
+    // further down). Diagnostics only — nothing routes off this string.
+    let turnRouteSummary = 'tier=unclassified';
+
     if (tierClassifyPromise) {
       const race = await tierClassifyPromise;
       const classification = race.classification;
@@ -6022,9 +6250,27 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       const wantsStrongTier = classification
         && (classification.complexity === 'complex' || classification.complexity === 'reasoning');
       const nullLongTaskFallback = !classification && !tierClassifyRuleHit && isLongTaskShaped(prompt);
-      if ((wantsStrongTier || nullLongTaskFallback) && currentModel !== DIRECT_STRONG_TIER_MODEL) {
-        effectiveModel = DIRECT_STRONG_TIER_MODEL;
+      // Upgrade target comes from the STRONG CHAIN HEAD (2026-09-21), no
+      // longer the frozen DIRECT_STRONG_TIER_MODEL constant — a product
+      // reorder of the chain now decides which model complex turns actually
+      // run on. Catalog-filtered: a head retired server-side upgrades to the
+      // next live candidate instead of failing every complex turn.
+      const strongTierModel = resolveStrongTierModel(
+        this.options.getAutoFailoverAvailableModelIds?.() ?? null,
+      );
+      // An image turn must not upgrade onto a text-only strong head: the aim
+      // becomes the vision model instead (resolved off the same chain order,
+      // so it stays domestic-only and quality-ordered).
+      const upgradeTarget = visionRouteModel ?? strongTierModel;
+      const upgradedToStrongTier = (wantsStrongTier || nullLongTaskFallback)
+        && !!upgradeTarget
+        && currentModel !== upgradeTarget;
+      if (upgradedToStrongTier) {
+        effectiveModel = upgradeTarget;
       }
+      turnRouteSummary =
+        `tier=${(wantsStrongTier || nullLongTaskFallback) ? 'strong' : 'default'} `
+        + `upgraded=${upgradedToStrongTier} visionTarget=${visionRouteModel ?? 'none'}`;
       // Routing ledger W2/W3 (engine channel, 0913 decision A): the classify
       // outcome (success and null both) plus the upgrade record when this
       // turn promotes to the strong tier. Per-turn routing (0914 评审#4)
@@ -6051,12 +6297,14 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         tier: (wantsStrongTier || nullLongTaskFallback) ? 'strong' : 'default',
         pinned: false,
         ruleId: tierClassifyRuleHit?.ruleId,
-        upgradeTrail: (wantsStrongTier || nullLongTaskFallback) && currentModel !== DIRECT_STRONG_TIER_MODEL
+        upgradeTrail: upgradedToStrongTier
           ? [{
               ts: new Date().toISOString(),
               from: currentModel,
-              to: DIRECT_STRONG_TIER_MODEL,
-              via: wantsStrongTier ? 'engine-route' : 'null-fallback',
+              to: upgradeTarget,
+              via: visionRouteModel && upgradeTarget === visionRouteModel
+                ? 'vision'
+                : (wantsStrongTier ? 'engine-route' : 'null-fallback'),
             }]
           : undefined,
       });
@@ -6067,6 +6315,38 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         (nullLongTaskFallback ? ' nullFallback→strong' : '') +
         (tierClassifyRuleHit ? ` rule=${tierClassifyRuleHit.ruleId}` : ''),
       );
+    }
+
+    // Vision route, remaining cases. The tier verdict above is about the TEXT
+    // complexity, so a default-tier image turn is just as blind as a strong
+    // one — and the tier block only ran when a classification promise existed.
+    // 2026-09-22 user decision: an auto image turn runs on the TOP
+    // image-capable model, not merely on "whatever happens to see images".
+    // Reading an image IS the task, so a text-simple verdict ("what's in this
+    // picture?" classifies as qa:knowledge/simple) must not keep the turn on
+    // the fast baseline just because that baseline happens to read images.
+    if (visionRoutingApplies && turnImageCount > 0) {
+      if (!visionRouteModel) {
+        console.warn(
+          `[CoworkVisionRoute] session=${sessionId} turn carries ${turnImageCount} image(s) ` +
+          'but the catalog resolved no image-capable model; keeping the turn model unchanged.',
+        );
+      } else if (normalizeModelIdForFailover(effectiveModel) !== normalizeModelIdForFailover(visionRouteModel)) {
+        console.log(
+          `[CoworkVisionRoute] session=${sessionId} turn carries ${turnImageCount} image(s); ` +
+          `model "${effectiveModel || 'none'}"` +
+          `${currentModelCanSeeImages ? ' (image-capable but not the top vision model)' : ' cannot read them'}` +
+          ` → "${visionRouteModel}".`,
+        );
+        effectiveModel = visionRouteModel;
+      } else {
+        // Already on the vision target via the tier upgrade above — log it so
+        // the turn is traceable without depending on the ledger.
+        console.log(
+          `[CoworkVisionRoute] session=${sessionId} turn carries ${turnImageCount} image(s); ` +
+          `ran on vision model "${effectiveModel}".`,
+        );
+      }
     }
 
     // Auto failover re-send (2026-09-17 leader decision ①): the resolved
@@ -6082,9 +6362,15 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       const normalizedEffective = normalizeModelIdForFailover(effectiveModel);
       if (triedIds.includes(normalizedEffective)) {
         const nextModel = resolveNextAutoFailoverModel({
-          tier: normalizedEffective === DIRECT_STRONG_TIER_MODEL ? 'strong' : 'default',
+          tier: resolveTierForModel(normalizedEffective),
           triedModels: options.autoFailoverTriedModels,
-          availableModelIds: this.options.getAutoFailoverAvailableModelIds?.() ?? null,
+          // Image turns fail over WITHIN the vision catalog: falling back to
+          // a text-only chain candidate would just re-break the same turn
+          // (the failing vision model is skipped by the tried-list, so the
+          // next vision candidate of the same tier still wins when it exists).
+          availableModelIds: visionCapableIds
+            ? new Set(visionCapableIds.map(id => normalizeModelIdForFailover(id)).filter(Boolean))
+            : this.options.getAutoFailoverAvailableModelIds?.() ?? null,
         });
         if (nextModel) {
           console.warn(
@@ -6101,37 +6387,63 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       }
     }
 
-    try {
-      this.emitActivity(sessionId, CoworkActivityStage.PreparingSession, runId);
-      firstResponseTiming.modelPatchStartedAtMs = Date.now();
-      await this.ensureSessionModelForTurn({
-        sessionId,
-        sessionKey,
-        model: effectiveModel,
-        // 0920 截断缓解：会话未选档时 deepseek-v4 系默认 low（见
-        // openclawModelThinkingLevels.resolveSessionDefaultThinkingLevel）。
-        thinkingLevel: session.thinkingLevel
-          || resolveSessionDefaultThinkingLevel(effectiveModel),
-        source: session.modelOverride
-          ? SessionModelPatchSource.SessionOverride
-          : SessionModelPatchSource.AgentModel,
-      });
-      if (this.cancelTurnStartupIfStopped(sessionId, 'session model sync finished')) {
-        return;
+    // 模型同步阶段被网关以 "model not allowed" 拒掉时，auto 会话换一个候选模型
+    // 再来一次，不把这句引擎报错抛给用户（2026-09-22 用户要求："auto 模式只要
+    // 报错就自己换模型，不要展示引擎报错"）。触发场景实测：服务端后台删掉
+    // qwen3.6-flash，配置热载已完成，会话里那份旧引用仍在下发（网关回执
+    // INVALID_REQUEST: model not allowed）。手选模型（用户的决定）不换，错误照旧
+    // 展示；候选链耗尽同样回到原路径。循环有界：每轮 tried 列表加一项，
+    // resolveNextAutoFailoverModel 返回 null 即退出。
+    const startupSyncTriedModels = [...(options.autoFailoverTriedModels ?? [])];
+    for (;;) {
+      try {
+        this.emitActivity(sessionId, CoworkActivityStage.PreparingSession, runId);
+        firstResponseTiming.modelPatchStartedAtMs = Date.now();
+        await this.ensureSessionModelForTurn({
+          sessionId,
+          sessionKey,
+          model: effectiveModel,
+          // 0920 截断缓解：会话未选档时 deepseek-v4 系默认 low（见
+          // openclawModelThinkingLevels.resolveSessionDefaultThinkingLevel）。
+          thinkingLevel: session.thinkingLevel
+            || resolveSessionDefaultThinkingLevel(effectiveModel),
+          source: session.modelOverride
+            ? SessionModelPatchSource.SessionOverride
+            : SessionModelPatchSource.AgentModel,
+        });
+        if (this.cancelTurnStartupIfStopped(sessionId, 'session model sync finished')) {
+          return;
+        }
+        firstResponseTiming.modelPatchEndedAtMs = Date.now();
+        console.log(
+          '[OpenClawRuntimeTiming] session model sync finished.',
+          `Session ${sessionId}.`,
+          `Model ${effectiveModel || 'none'}.`,
+          `Elapsed ${formatTimingDuration(firstResponseTiming.modelPatchStartedAtMs, firstResponseTiming.modelPatchEndedAtMs)}.`,
+          `Total ${formatTimingOffset(firstResponseTiming.turnStartedAtMs, firstResponseTiming.modelPatchEndedAtMs)}.`,
+        );
+        break;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const nextModel = this.resolveStartupModelRejectionFailover({
+          session,
+          manualModelSelection: options.manualModelSelection,
+          failedModel: effectiveModel,
+          triedModels: startupSyncTriedModels,
+          errorMessage: message,
+        });
+        if (!nextModel) {
+          this.store.updateSession(sessionId, { status: 'error' });
+          this.emit('error', sessionId, message);
+          throw error;
+        }
+        console.warn(
+          `[CoworkAutoFailover] session=${sessionId} gateway rejected model "${effectiveModel}" `
+          + `at model sync (${message.trim()}); retrying this turn on "${nextModel}".`,
+        );
+        startupSyncTriedModels.push(effectiveModel);
+        effectiveModel = nextModel;
       }
-      firstResponseTiming.modelPatchEndedAtMs = Date.now();
-      console.log(
-        '[OpenClawRuntimeTiming] session model sync finished.',
-        `Session ${sessionId}.`,
-        `Model ${effectiveModel || 'none'}.`,
-        `Elapsed ${formatTimingDuration(firstResponseTiming.modelPatchStartedAtMs, firstResponseTiming.modelPatchEndedAtMs)}.`,
-        `Total ${formatTimingOffset(firstResponseTiming.turnStartedAtMs, firstResponseTiming.modelPatchEndedAtMs)}.`,
-      );
-    } catch (error) {
-      this.store.updateSession(sessionId, { status: 'error' });
-      const message = error instanceof Error ? error.message : String(error);
-      this.emit('error', sessionId, message);
-      throw error;
     }
 
     // The model sync may wait up to SESSION_PATCH_SEND_TIMEOUT_MS on a slow
@@ -6331,10 +6643,22 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       sessionId,
       sessionKey,
       runId,
-      model: currentModel,
+      // effectiveModel, NOT currentModel: routing (tier upgrade, vision route,
+      // failover) resolves the model THIS turn runs on a few lines above, and
+      // this field is what the assistant message metadata label is seeded from
+      // (11098/11136) plus what a failed turn records as its failing model
+      // (11299). Recording the composer selection here made the label start as
+      // the session default and flip to the real model only once a usage event
+      // or the history reconcile arrived — user-visible flicker, reported
+      // 2026-09-22 as "先显示 deepseek，后来变成 kimi".
+      model: effectiveModel,
       turnToken,
       planMode,
       isPrewarmTurn: options.isPrewarmTurn === true,
+      // Carried on the turn (not just read from options at call sites) because
+      // the failover decision runs in the chat.final handler, which only has
+      // the ActiveTurn. See RunTurnOptions.manualModelSelection.
+      manualModelSelection: options.manualModelSelection === true,
       // Re-send payload for the auto failover path (2026-09-17): real turns
       // only — the prewarm ping never fails a user turn over. The options
       // object is reused verbatim on re-send; skipInitialUserMessage is
@@ -6361,6 +6685,8 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       toolUseMessageIdByToolCallId: new Map(),
       toolResultMessageIdByToolCallId: new Map(),
       toolResultTextByToolCallId: new Map(),
+      toolResultFinalizedToolCallIds: new Set(),
+      consecutiveToolErrorCount: 0,
       mediaStatusPollCountByToolCallId: new Map(),
       mediaStatusPollCountByTaskId: new Map(),
       mediaStatusPollBaseByToolCallId: new Map(),
@@ -6375,6 +6701,20 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       bufferedAgentPayloads: [],
     });
     this.sessionIdByRunId.set(runId, sessionId);
+
+    // The label the assistant message will START with. Whatever is logged
+    // here is what the renderer shows until chat.final / the usage event
+    // writes over it — the two values in this line are the whole "先 deepseek
+    // 后 kimi" question.
+this.logAssistantModelLabel(
+      'turn-register',
+      sessionId,
+      null,
+      null,
+      effectiveModel,
+      `currentModel=${currentModel || 'none'} ${turnRouteSummary} `
+      + `turnImages=${turnImageCount}`,
+    );
 
     // Start client-side timeout watchdog.
     // OpenClaw gateway has a known issue where embedded run timeouts may not
@@ -7478,6 +7818,31 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     };
   }
 
+  /**
+   * Assistant-message model-label trace (2026-09-22, user report "一开始是
+   * deepseek，后来又变成了 kimi" — log it instead of theorising).
+   *
+   * Every writer of `metadata.model` reports here with the value the message
+   * carried just BEFORE its write, so the log alone yields an ordered timeline
+   * of who wrote which label. All label writers in this adapter call it:
+   * turn registration, chat.final (update / new message), usage events,
+   * history reconcile, stopped-stream finalize and the segment-creation path.
+   * Launch the app, reproduce once, grep `[CoworkModelLabel]` in main-*.log.
+   */
+  private logAssistantModelLabel(
+    source: string,
+    sessionId: string,
+    messageId: string | null | undefined,
+    before: string | null | undefined,
+    after: string | null | undefined,
+    extra?: string,
+  ): void {
+    console.log(
+      `[CoworkModelLabel] ${source} session=${sessionId} message=${messageId ?? 'pending'} `
+      + `before=${before || 'none'} after=${after || 'none'}${extra ? ` ${extra}` : ''}`,
+    );
+  }
+
   private finalizeStoppedStreamingMessage(
     sessionId: string,
     messageId: string | null,
@@ -7506,6 +7871,14 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       ...(existingModel ? { model: existingModel } : model ? { model } : {}),
     };
 
+    this.logAssistantModelLabel(
+      'stopped-stream-finalize',
+      sessionId,
+      messageId,
+      existingModel,
+      typeof metadata.model === 'string' ? metadata.model : undefined,
+      `fallbackModel=${model || 'none'}`,
+    );
     this.store.updateMessage(sessionId, messageId, {
       content: finalContent,
       metadata,
@@ -9989,20 +10362,21 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     }
 
     if (!turn.toolUseMessageIdByToolCallId.has(toolCallId)) {
-      // Runaway tool-loop cap: the engine keeps retrying on its own when an
-      // external service is dead (2026-09-14: a city-less weather ask burned
-      // 25-50 tool calls cycling wttr.in/moji/tianqi.com after every fetch
-      // timed out). Stop the turn once distinct tool calls exceed the cap —
-      // legitimate heavy tasks stay far below it, and the user gets an
-      // explanation instead of a spinner that never ends.
-      const maxToolCalls = Number(process.env.COWORK_MAX_TOOL_CALLS_PER_TURN) || 60;
+      // Absolute backstop only. Legitimate long tasks (build a deck, render
+      // thumbnails, poll a media task) fire hundreds of tool calls, so a flat
+      // cap this low used to kill successful work mid-flight (2026-09-21
+      // mid-autumn PPT case). The real runaway signal — a dead external
+      // service making the engine retry forever — is handled by the
+      // consecutive-failure breaker in the result branch below; this counter
+      // just bounds a genuinely infinite loop.
+      const maxToolCalls = resolveMaxToolCallsPerTurn();
       if (turn.toolUseMessageIdByToolCallId.size >= maxToolCalls) {
         console.warn(
           `[OpenClawRuntime] runaway tool loop: session ${sessionId} hit ${turn.toolUseMessageIdByToolCallId.size} distinct tool calls (cap ${maxToolCalls}); stopping the turn.`,
         );
         const runawayMessage = this.store.addMessage(sessionId, {
           type: 'assistant',
-          content: `已自动停止：本次对话的工具调用次数超过上限（${maxToolCalls} 次系统上限），疑似外部服务不可用导致的循环重试。请稍后再试，或换一种问法。`,
+          content: `已自动停止：本次对话的工具调用次数超过上限（${maxToolCalls} 次系统上限）。建议把任务拆成几个更小的步骤再试。`,
         });
         this.emit('message', sessionId, runawayMessage);
         this.stopSession(sessionId);
@@ -10130,6 +10504,19 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       turn.toolResultTextByToolCallId.set(toolCallId, finalContent);
       this.emitActivity(sessionId, CoworkActivityStage.ProcessingToolResult, turn.runId);
 
+      // Count each tool call's final outcome once (updates and backfills can
+      // re-enter this branch). A success clears the streak so a task that is
+      // still making progress keeps running; an unbroken failure streak is the
+      // signature of a dead external service.
+      if (!turn.toolResultFinalizedToolCallIds.has(toolCallId)) {
+        turn.toolResultFinalizedToolCallIds.add(toolCallId);
+        if (isError || isStructuredToolFailure(data.result)) {
+          turn.consecutiveToolErrorCount += 1;
+        } else {
+          turn.consecutiveToolErrorCount = 0;
+        }
+      }
+
       // Track subagent session keys from sessions_spawn results
       if (toolNameRaw.toLowerCase() === 'sessions_spawn' && finalContent) {
         this.subagentTracker.onSpawnResult(toolCallId, finalContent, toToolInputRecord(data.args));
@@ -10145,7 +10532,32 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       if (!finalContent.trim()) {
         this.turnHistorySync.scheduleToolResultBackfill(sessionId, toolCallId);
       }
+      if (turn.consecutiveToolErrorCount >= resolveMaxConsecutiveToolErrors()) {
+        this.stopTurnOnConsecutiveToolErrors(sessionId, turn);
+        return;
+      }
     }
+  }
+
+  /**
+   * Stop a turn whose tools keep failing back to back. This replaces the old
+   * flat "60 tool calls per turn" cap as the primary runaway guard: the failure
+   * mode we actually hit (a dead external service making the engine retry on
+   * its own — 2026-09-14 weather case) shows up as an unbroken streak of failed
+   * results, not as a large call count. Because any success clears the streak,
+   * a long task that keeps making progress is never cut off here.
+   */
+  private stopTurnOnConsecutiveToolErrors(sessionId: string, turn: ActiveTurn): void {
+    const cap = resolveMaxConsecutiveToolErrors();
+    console.warn(
+      `[OpenClawRuntime] runaway tool loop: session ${sessionId} hit ${turn.consecutiveToolErrorCount} consecutive failed tool calls (cap ${cap}); stopping the turn.`,
+    );
+    const runawayMessage = this.store.addMessage(sessionId, {
+      type: 'assistant',
+      content: `已自动停止：连续 ${turn.consecutiveToolErrorCount} 次工具调用失败，疑似外部服务不可用导致的循环重试。请稍后再试，或换一种问法。`,
+    });
+    this.emit('message', sessionId, runawayMessage);
+    this.stopSession(sessionId);
   }
 
   private handleChatEvent(payload: unknown, seq?: number): void {
@@ -10547,6 +10959,17 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         metadata: { isStreaming: true, isFinal: false },
       }, msgTimestamp);
       turn.assistantMessageId = assistantMessage.id;
+      // No model is written on segment creation (deliberate: the label comes
+      // from chat.final / the usage event). Logged so a label that is briefly
+      // ABSENT is never mistaken for a wrong value.
+      this.logAssistantModelLabel(
+        'segment-create',
+        sessionId,
+        assistantMessage.id,
+        undefined,
+        undefined,
+        `path=agent-stream noModelWritten=true turnModel=${turn.model || 'none'}`,
+      );
       this.emit('message', sessionId, assistantMessage);
     } else if (turn.assistantMessageId && turn.currentAssistantSegmentText) {
       this.throttledStoreUpdateMessage(sessionId, turn.assistantMessageId,
@@ -10658,6 +11081,14 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       }, msgTimestamp);
       turn.assistantMessageId = assistantMessage.id;
       turn.currentAssistantSegmentText = segmentText;
+      this.logAssistantModelLabel(
+        'segment-create',
+        sessionId,
+        assistantMessage.id,
+        undefined,
+        undefined,
+        `path=chat-delta noModelWritten=true turnModel=${turn.model || 'none'}`,
+      );
       this.emit('message', sessionId, assistantMessage);
       return;
     }
@@ -10826,6 +11257,13 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         // bare {isStreaming,isFinal} here would clobber the model label the
         // message meta row displays (2026-09-15: auto-mode messages showed
         // no model under the bubble).
+        //
+        // Label rule (2026-09-20, tightened 2026-09-22): a model already on the
+        // message wins over turn.model, because a usage event may have reported
+        // the model that actually ran the turn. Since turn.model now carries the
+        // ROUTED model for this turn (see the activeTurns.set call: routing has
+        // already resolved tier / vision / failover by then), the two agree and
+        // the label no longer flips on the usage-event write.
         const existingFinalMetadata = this.store.getMessageMetadata?.(sessionId, turn.assistantMessageId) ?? {};
         const finalMetadata: CoworkMessageMetadata = {
           ...existingFinalMetadata,
@@ -10842,6 +11280,14 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
           `finalLen=${finalSegmentText.length}`,
           `persistedLen=${persistedSegmentText.length}`,
           `hadAgentStreamAuthority=${turn.hasSeenAgentAssistantStream}`,
+        );
+        this.logAssistantModelLabel(
+          'chat.final-persist',
+          sessionId,
+          turn.assistantMessageId,
+          typeof existingFinalMetadata.model === 'string' ? existingFinalMetadata.model : undefined,
+          finalMetadata.model,
+          `turnModel=${turn.model || 'none'} reason=${persistPickReason}`,
         );
         this.store.updateMessage(sessionId, turn.assistantMessageId, {
           content: persistedSegmentText,
@@ -10865,6 +11311,13 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
             model: turn.model,
           },
         }, msgTimestamp);
+        this.logAssistantModelLabel(
+          'chat.final-new-message',
+          sessionId,
+          assistantMessage.id,
+          null,
+          turn.model,
+        );
         turn.assistantMessageId = assistantMessage.id;
         this.emit('message', sessionId, assistantMessage);
       }
@@ -11015,6 +11468,10 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         && isEngineRouteTierEnabled()
         && failoverSession
         && !this.isSessionModelUserPicked(failoverSession)
+        // 手选模型绝不被 failover 换掉：停下来让用户看到错误、自己决定换哪个
+        // （2026-09-22 用户要求）。isSessionModelUserPicked 在这里判不出来 ——
+        // UI 手选把选中的模型同时写进了 agent 默认模型，两者相等。
+        && !turn.manualModelSelection
         && turn.autoFailover
         && !turn.isPrewarmTurn
         && !this.stoppedSessions.has(sessionId)
@@ -11024,9 +11481,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         const failedModel = turn.model || '';
         const triedModels = [...turn.autoFailover.triedModels, failedModel].filter(Boolean);
         const nextModel = resolveNextAutoFailoverModel({
-          tier: normalizeModelIdForFailover(failedModel) === DIRECT_STRONG_TIER_MODEL
-            ? 'strong'
-            : 'default',
+          tier: resolveTierForModel(failedModel),
           triedModels,
           availableModelIds: this.options.getAutoFailoverAvailableModelIds?.() ?? null,
         });
@@ -11644,6 +12099,23 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
 
       if (inputTokens == null && outputTokens == null && !model) return;
 
+      const targetMessageId = this.resolveAssistantMessageIdForUsage(sessionId, assistantMessageId);
+      if (!targetMessageId) return;
+
+      // updateMessage replaces metadata wholesale, so this event has to carry
+      // the model label itself or it wipes the one chat.final persisted
+      // (2026-09-15). When the engine reports no model, fall back to the label
+      // already on the message rather than dropping it.
+      //
+      // The reported model wins on purpose (2026-09-20): complexity routing can
+      // swap the session onto a stronger model before the turn runs, so the meta
+      // row must show the model that actually produced the answer, not the one
+      // the user picked in the composer. Both writers therefore converge on
+      // "actual model first, selected model as fallback" regardless of which
+      // event lands first.
+      const existingModel = this.store.getMessageMetadata?.(sessionId, targetMessageId)?.model;
+      const resolvedModel = model ?? (typeof existingModel === 'string' ? existingModel : undefined);
+
       const usageMetadata: Record<string, unknown> = {
         isStreaming: false,
         isFinal: true,
@@ -11655,18 +12127,23 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
           },
         } : {}),
         ...(contextPercent != null && { contextPercent }),
-        ...(model && { model }),
+        ...(resolvedModel && { model: resolvedModel }),
         ...(agentName && { agentName }),
       };
 
-      const targetMessageId = this.resolveAssistantMessageIdForUsage(sessionId, assistantMessageId);
-      if (!targetMessageId) return;
-
+      this.logAssistantModelLabel(
+        'usage-event',
+        sessionId,
+        targetMessageId,
+        typeof existingModel === 'string' ? existingModel : undefined,
+        resolvedModel,
+        `engineReported=${model ?? 'none'}`,
+      );
       this.store.updateMessage(sessionId, targetMessageId, {
         metadata: usageMetadata as CoworkMessageMetadata,
       });
 
-      console.debug('[OpenClawRuntime] syncUsageMetadata success:', sessionId, model ?? 'unknown-model', `in=${inputTokens ?? '-'} out=${outputTokens ?? '-'} ctx=${contextPercent ?? '-'}% cacheRead=${cacheReadTokens ?? '-'} agent=${agentName ?? '-'}`);
+      console.debug('[OpenClawRuntime] syncUsageMetadata success:', sessionId, resolvedModel ?? 'unknown-model', `in=${inputTokens ?? '-'} out=${outputTokens ?? '-'} ctx=${contextPercent ?? '-'}% cacheRead=${cacheReadTokens ?? '-'} agent=${agentName ?? '-'}`);
 
       // Notify renderer to re-render the message with usage data
       const session = this.store.getSession(sessionId);
@@ -11725,6 +12202,14 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     const targetMessageId = this.resolveAssistantMessageIdForUsage(sessionId, assistantMessageId);
     if (!targetMessageId) return;
 
+    this.logAssistantModelLabel(
+      'usage-from-final',
+      sessionId,
+      targetMessageId,
+      this.store.getMessageMetadata?.(sessionId, targetMessageId)?.model as string | undefined,
+      model,
+      `payloadModel=${model ?? 'none'}`,
+    );
     this.store.updateMessage(sessionId, targetMessageId, {
       metadata: usageMetadata as CoworkMessageMetadata,
     });
@@ -12206,6 +12691,15 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
             indexedLocal.text !== authoritative.text
             || JSON.stringify(indexedLocal.metadata ?? {}) !== JSON.stringify(nextMetadata)
           ) {
+            this.logAssistantModelLabel(
+              'cron-history-reconcile',
+              sessionId,
+              indexedLocal.id,
+              indexedLocal.metadata?.model as string | undefined,
+              (authoritative.metadata as Record<string, unknown> | undefined)?.model as string | undefined
+                ?? indexedLocal.metadata?.model as string | undefined,
+              'match=indexed',
+            );
             this.store.updateMessage(sessionId, indexedLocal.id, {
               content: authoritative.text,
               metadata: nextMetadata,
@@ -12229,6 +12723,15 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
             ...(authoritative.metadata ?? {}),
           };
           if (JSON.stringify(matchingLocal.metadata ?? {}) !== JSON.stringify(nextMetadata)) {
+            this.logAssistantModelLabel(
+              'cron-history-reconcile',
+              sessionId,
+              matchingLocal.id,
+              matchingLocal.metadata?.model as string | undefined,
+              (authoritative.metadata as Record<string, unknown> | undefined)?.model as string | undefined
+                ?? matchingLocal.metadata?.model as string | undefined,
+              'match=local',
+            );
             this.store.updateMessage(sessionId, matchingLocal.id, {
               metadata: nextMetadata,
             });
@@ -12355,6 +12858,14 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
           }
           if (entry.model) {
             metadata.model = entry.model;
+            this.logAssistantModelLabel(
+              'history-reconcile',
+              sessionId,
+              null,
+              undefined,
+              entry.model,
+              `entry=${authoritativeEntries.length + 1} gatewayHistory=${history.messages.length}`,
+            );
           }
         }
         authoritativeEntries.push({
@@ -13410,6 +13921,8 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       toolUseMessageIdByToolCallId: new Map(),
       toolResultMessageIdByToolCallId: new Map(),
       toolResultTextByToolCallId: new Map(),
+      toolResultFinalizedToolCallIds: new Set(),
+      consecutiveToolErrorCount: 0,
       mediaStatusPollCountByToolCallId: new Map(),
       mediaStatusPollCountByTaskId: new Map(),
       mediaStatusPollBaseByToolCallId: new Map(),

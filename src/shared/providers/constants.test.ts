@@ -3,10 +3,12 @@ import { describe,expect, test } from 'vitest';
 import {
   ApiFormat,
   hasImageSupportTag,
+  isKnownTextOnlyServerModel,
   OpenClawProviderId,
   ProviderName,
   ProviderRegistry,
   resolveServerModelSupportsImage,
+  SERVER_TEXT_ONLY_MODEL_IDS,
 } from './constants';
 
 describe('ProviderName constants', () => {
@@ -132,6 +134,47 @@ describe('ProviderRegistry', () => {
     expect(resolveServerModelSupportsImage('qwen3.6-plus', false)).toBe(true);
     expect(resolveServerModelSupportsImage('qwen3.6-flash', false)).toBe(true);
     expect(resolveServerModelSupportsImage('unknown-model', false)).toBe(false);
+  });
+
+  test('qwen3.7-max stays text-only on lobsterai-server despite manifest image support', () => {
+    // The upstream model group rejects any non-text content item with
+    // `400 [Unexpected item type in content.]`, so neither the manifest flag
+    // nor the readable-image tag may re-enable attachments for it.
+    expect(resolveServerModelSupportsImage('qwen3.7-max', true)).toBe(false);
+    expect(resolveServerModelSupportsImage('qwen3.7-max', true, ['可读图'])).toBe(false);
+    expect(resolveServerModelSupportsImage('qwen3.7-max', false, [' 可读图 '])).toBe(false);
+    expect(resolveServerModelSupportsImage('qwen3.7-max', false)).toBe(false);
+    // Deployment suffixes and id spellings resolve to the same model group.
+    expect(resolveServerModelSupportsImage('qwen3.7-max-YoudaoInner', true)).toBe(false);
+    expect(resolveServerModelSupportsImage('Qwen3.7-Max', true)).toBe(false);
+    // Neighbours are untouched.
+    expect(resolveServerModelSupportsImage('qwen3.7-plus', true)).toBe(true);
+  });
+
+  test('isKnownTextOnlyServerModel matches deployment suffixes but not vision variants', () => {
+    expect(isKnownTextOnlyServerModel('qwen3.7-max')).toBe(true);
+    expect(isKnownTextOnlyServerModel('qwen3.7-max-YoudaoInner')).toBe(true);
+    expect(isKnownTextOnlyServerModel('qwen3.7-max-vl')).toBe(false);
+    expect(isKnownTextOnlyServerModel('qwen3.7-max-vlm')).toBe(false);
+    expect(isKnownTextOnlyServerModel('qwen3.7-max-vision')).toBe(false);
+    expect(isKnownTextOnlyServerModel('qwen3.7-plus')).toBe(false);
+    expect(isKnownTextOnlyServerModel('')).toBe(false);
+    expect(isKnownTextOnlyServerModel(undefined)).toBe(false);
+    expect(SERVER_TEXT_ONLY_MODEL_IDS).toContain('qwen3.7-max');
+  });
+
+  test('text-only override applies to the server provider only', () => {
+    // A self-hosted custom endpoint may genuinely serve a vision-capable
+    // qwen3.7-max, so the override must not leak into other providers.
+    expect(
+      ProviderRegistry.resolveModelSupportsImage('custom_0', 'qwen3.7-max', true),
+    ).toBe(true);
+    expect(
+      ProviderRegistry.resolveModelSupportsImage(ProviderName.LobsteraiServer, 'qwen3.7-max', true),
+    ).toBe(false);
+    expect(
+      ProviderRegistry.resolveModelSupportsImage(ProviderName.LobsteraiServer, 'qwen3.7-max-vl', true),
+    ).toBe(true);
   });
 
   test('qwen maps to the API-key provider instead of the OAuth alias', () => {

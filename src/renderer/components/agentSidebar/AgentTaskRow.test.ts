@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { expect, test, vi } from 'vitest';
 
 import { i18nService } from '../../services/i18n';
+import { CoworkSessionStatusValue } from '../../types/cowork';
 import AgentTaskRow from './AgentTaskRow';
 import { AgentSidebarIndicator } from './constants';
 import type { AgentSidebarTaskNode } from './types';
@@ -70,6 +71,42 @@ test('task rows and hidden action controls remain keyboard reachable', () => {
   expect(html).toContain('role="treeitem"');
   expect(html).toContain('tabindex="0"');
   expect(html).toContain('focus-visible:opacity-[0.46]');
+});
+
+test('task rows render running, completed, and error status markers in the fixed leading slot', () => {
+  const runningHtml = renderTask(false, {
+    status: CoworkSessionStatusValue.Running,
+    indicator: AgentSidebarIndicator.Running,
+  });
+  expect(runningHtml).toContain('src="/icon_loading.png"');
+  expect(runningHtml).toContain('animate-spin');
+  expect(runningHtml).toContain('[animation-direction:reverse]');
+
+  const completedHtml = renderTask(false, {
+    status: CoworkSessionStatusValue.Completed,
+    indicator: AgentSidebarIndicator.CompletedUnread,
+  });
+  expect(completedHtml).toContain('h-[7px] w-[7px] rounded-full bg-[#179958]');
+  expect(completedHtml).not.toContain('bg-blue-500');
+
+  const viewedCompletedHtml = renderTask(false, {
+    status: CoworkSessionStatusValue.Completed,
+    indicator: AgentSidebarIndicator.None,
+  });
+  expect(viewedCompletedHtml).not.toContain('bg-[#179958]');
+
+  const errorHtml = renderTask(false, { status: CoworkSessionStatusValue.Error });
+  expect(errorHtml).toContain('icon-a-icon_renwu_error');
+  expect(errorHtml).toContain('border-[#F00E0E]');
+});
+
+test('task row actions keep the overflow menu immediately before the pin action', () => {
+  const html = renderTask(false);
+  const overflowIndex = html.indexOf(i18nService.t('coworkSessionActions'));
+  const pinIndex = html.indexOf(i18nService.t('coworkPinSession'));
+
+  expect(overflowIndex).toBeGreaterThan(-1);
+  expect(pinIndex).toBeGreaterThan(overflowIndex);
 });
 
 test('IM task rows show platform icons and hide matching title prefixes', () => {

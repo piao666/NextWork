@@ -108,6 +108,53 @@ export const ProviderAuthType = {
 } as const;
 export type ProviderAuthType = typeof ProviderAuthType[keyof typeof ProviderAuthType];
 
+// ─── Server Text-Only Model Overrides ───────────────────────────────────
+/**
+ * lobsterai-server model ids that must be treated as text-only even when the
+ * backend plan manifest advertises image support for them.
+ *
+ * The manifest is authoritative for almost every model, but a few ids are
+ * served by an upstream model group that rejects any non-text content item:
+ * declaring `input: ['text', 'image']` makes the engine inline the attachment
+ * as `{ type: 'image_url', ... }`, and the provider answers
+ * `400 InvalidParameter ... [Unexpected item type in content.]`, failing the
+ * whole turn instead of just dropping the image.
+ *
+ * Entries are matched after normalizing the model id (lowercase, non
+ * alphanumerics stripped), so deployment suffixes such as
+ * `qwen3.7-max-YoudaoInner` are covered while explicit vision variants
+ * (`-vl` / `-vlm` / `-vision`) are not.
+ */
+export const SERVER_TEXT_ONLY_MODEL_IDS: readonly string[] = ['qwen3.7-max'];
+
+/** Suffix, relative to a text-only id, that marks a genuine vision variant. */
+const VISION_VARIANT_SUFFIX_PATTERN = /^(vl|vlm|vision)/;
+
+function normalizeModelIdForCapability(modelId: string | undefined): string {
+  return String(modelId ?? '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+/**
+ * Whether `modelId` is a known text-only model on lobsterai-server, i.e. one
+ * whose image capability must be forced off regardless of what the backend
+ * manifest claims. Mirrors `normalizeModelIdForComparison` in
+ * modelRuntimeProfiles.ts — kept local to avoid a circular import.
+ */
+export function isKnownTextOnlyServerModel(modelId: string | undefined): boolean {
+  const normalized = normalizeModelIdForCapability(modelId);
+  if (!normalized) {
+    return false;
+  }
+
+  return SERVER_TEXT_ONLY_MODEL_IDS.some(knownModelId => {
+    const known = normalizeModelIdForCapability(knownModelId);
+    if (!known || !normalized.startsWith(known)) {
+      return false;
+    }
+    return !VISION_VARIANT_SUFFIX_PATTERN.test(normalized.slice(known.length));
+  });
+}
+
 // ═══════════════════════════════════════════════════════
 // 2. Provider Definition Shape
 // ═══════════════════════════════════════════════════════
@@ -791,6 +838,15 @@ class ProviderRegistryImpl {
     modelId: string,
     configuredSupportsImage?: boolean,
   ): boolean {
+    // A model the backend manifest advertises as vision-capable may still be
+    // served by a text-only upstream model group — sending it an image fails
+    // the request outright, so this override beats every other source.
+    if (
+      providerName === ProviderName.LobsteraiServer &&
+      isKnownTextOnlyServerModel(modelId)
+    ) {
+      return false;
+    }
     // Dynamic model capability returned by the backend should take precedence
     // over the static provider defaults bundled with the client.
     if (configuredSupportsImage === true) {
@@ -916,6 +972,12 @@ export function resolveServerModelSupportsImage(
   configuredSupportsImage?: boolean,
   tags?: string[],
 ): boolean {
+  // Guard before the manifest/tag shortcuts: these ids are known to 400 on any
+  // non-text content item, so neither the flag nor the tag may re-enable them.
+  if (isKnownTextOnlyServerModel(modelId)) {
+    return false;
+  }
+
   if (configuredSupportsImage === true || hasImageSupportTag(tags)) {
     return true;
   }

@@ -1,0 +1,116 @@
+import { renderToStaticMarkup } from 'react-dom/server';
+import { describe, expect, test, vi } from 'vitest';
+
+import { ASK_USER_QUESTION_TOOL_NAME } from '../../../shared/cowork/constants';
+import type { CoworkPermissionRequest } from '../../types/cowork';
+import CoworkQuestionWizard from './CoworkQuestionWizard';
+
+// i18n 返回 key 本身，断言就能直接盯住用了哪几个文案槽位。
+vi.mock('../../services/i18n', () => ({ i18nService: { t: (key: string) => key } }));
+
+const buildPermission = (questions: unknown[]): CoworkPermissionRequest => ({
+  sessionId: 'session-1',
+  toolName: ASK_USER_QUESTION_TOOL_NAME,
+  requestId: 'req-1',
+  toolInput: { questions },
+});
+
+const MULTI_STEP_QUESTIONS = [
+  {
+    question: '选哪种认证方式？',
+    title: '确认登录方式',
+    options: [
+      { label: '手机号验证码', description: '最快，适合个人用户' },
+      { label: '邮箱密码' },
+    ],
+  },
+  {
+    question: '要不要记住登录状态？',
+    options: [{ label: '记住 7 天' }, { label: '每次重新登录' }],
+  },
+];
+
+const SINGLE_QUESTION = [
+  {
+    question: '确认用 banana-2 生成这张图？',
+    subtitle: '当前模型：banana-2',
+    options: [{ label: '确认生成', description: '高清一档，出图约 20 秒' }],
+  },
+];
+
+describe('CoworkQuestionWizard（对话内联的提问卡片）', () => {
+  test('内联渲染，不带浮层遮罩 —— 提问属于对话流的一部分', () => {
+    const html = renderToStaticMarkup(
+      <CoworkQuestionWizard permission={buildPermission(SINGLE_QUESTION)} onRespond={() => {}} />,
+    );
+    // 关键约束：一旦谁把它改回弹窗，这两条会立刻失败。
+    expect(html).not.toContain('modal-backdrop');
+    expect(html).not.toContain('fixed inset-0');
+  });
+
+  test('挂在会话搜索的排除名单里，且带对话列宽', () => {
+    const html = renderToStaticMarkup(
+      <CoworkQuestionWizard permission={buildPermission(SINGLE_QUESTION)} onRespond={() => {}} />,
+    );
+    expect(html).toContain('data-cowork-search-exclude="true"');
+    expect(html).toContain('max-w-[760px]');
+  });
+
+  test('选项带序号与右侧箭头，题干与说明都在', () => {
+    const html = renderToStaticMarkup(
+      <CoworkQuestionWizard permission={buildPermission(SINGLE_QUESTION)} onRespond={() => {}} />,
+    );
+    expect(html).toContain('确认用 banana-2 生成这张图？');
+    expect(html).toContain('当前模型：banana-2');
+    expect(html).toContain('确认生成');
+    expect(html).toContain('高清一档，出图约 20 秒');
+  });
+
+  test('多步提问显示 n / N，跳过与提交都在（末步的跳过等同按已有答案交卷）', () => {
+    const html = renderToStaticMarkup(
+      <CoworkQuestionWizard permission={buildPermission(MULTI_STEP_QUESTIONS)} onRespond={() => {}} />,
+    );
+    expect(html).toContain('1 / 2');
+    expect(html).toContain('coworkQuestionWizardSkip');
+    expect(html).toContain('coworkQuestionWizardSubmit');
+  });
+
+  test('单步提问不显示步进，跳过与提交同时在位', () => {
+    const html = renderToStaticMarkup(
+      <CoworkQuestionWizard permission={buildPermission(SINGLE_QUESTION)} onRespond={() => {}} />,
+    );
+    expect(html).not.toContain('1 / 1');
+    expect(html).toContain('coworkQuestionWizardSkip');
+    expect(html).toContain('coworkQuestionWizardSubmit');
+  });
+
+  test('无标题的问题回落到通用标题', () => {
+    const html = renderToStaticMarkup(
+      <CoworkQuestionWizard permission={buildPermission(SINGLE_QUESTION)} onRespond={() => {}} />,
+    );
+    expect(html).toContain('coworkQuestionWizardTitle');
+  });
+
+  test('title 存在时用 title 顶替通用标题', () => {
+    const html = renderToStaticMarkup(
+      <CoworkQuestionWizard permission={buildPermission(MULTI_STEP_QUESTIONS)} onRespond={() => {}} />,
+    );
+    expect(html).toContain('确认登录方式');
+    expect(html).not.toContain('coworkQuestionWizardTitle');
+  });
+
+  test('不是 ask_user_question 的请求不渲染任何东西', () => {
+    const html = renderToStaticMarkup(
+      <CoworkQuestionWizard
+        permission={{
+          sessionId: 'session-1',
+          toolName: 'Bash',
+          requestId: 'req-2',
+          toolInput: { command: 'rm -rf /' },
+        }}
+        onRespond={() => {}}
+      />,
+    );
+    expect(html).toBe('');
+  });
+});

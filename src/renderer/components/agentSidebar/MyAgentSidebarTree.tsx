@@ -14,6 +14,7 @@ import {
   useSortable,
   verticalListSortingStrategy,
 } from '@dnd-kit/sortable';
+import { ChevronDownIcon } from '@heroicons/react/24/outline';
 import { AgentId } from '@shared/agent';
 import React, { useCallback, useEffect, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
@@ -124,6 +125,8 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
   const dispatch = useDispatch();
   const currentSessionId = useSelector(selectCurrentSessionId);
   const [isCreateOpen, setIsCreateOpen] = useState(false);
+  const [isPinnedSectionExpanded, setIsPinnedSectionExpanded] = useState(true);
+  const [isMyTasksSectionExpanded, setIsMyTasksSectionExpanded] = useState(true);
   const [createAgentSource, setCreateAgentSource] = useState<'home_agent_sidebar' | 'home_agent_sidebar_empty'>(
     'home_agent_sidebar',
   );
@@ -405,6 +408,7 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
     >
       <AgentTreeNode
         agent={agent}
+        isSelected={agent.id === currentAgentId}
         isBatchMode={isBatchMode}
         batchAgentId={batchAgentId}
         selectedKeys={selectedKeys}
@@ -503,24 +507,35 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
     <div className="pb-3" role="tree" aria-label={i18nService.t('myAgentSidebarTitle')}>
       {hasPinnedAgents && (
         <div className="space-y-0.5">
-          <div className="sticky top-0 z-30 -ml-[6px] flex h-10 w-[calc(100%+12px)] items-center bg-[#F3F4F6] pl-3 pr-1 dark:bg-surface-raised">
-            <h2 className="min-w-0 truncate text-sm font-normal text-secondary">
-              {i18nService.t('myAgentSidebarPinned')}
-            </h2>
+          <div className="sticky top-0 z-30 -ml-[6px] h-9 w-[calc(100%+12px)] bg-[#F3F4F6] px-1 dark:bg-surface-raised">
+            <button
+              type="button"
+              onClick={() => setIsPinnedSectionExpanded((isExpanded) => !isExpanded)}
+              className="flex h-full w-full items-center gap-1 rounded-lg pl-2 text-left text-[12px] font-normal text-[#181818] transition-colors hover:bg-[rgba(225,227,232,0.5)] dark:text-white dark:hover:bg-[rgba(255,255,255,0.08)]"
+              aria-expanded={isPinnedSectionExpanded}
+            >
+              <span className="truncate">{i18nService.t('myAgentSidebarPinned')}</span>
+              <ChevronDownIcon
+                className={`h-3.5 w-3.5 shrink-0 text-[#797979] transition-transform ${isPinnedSectionExpanded ? '' : '-rotate-90'}`}
+                aria-hidden="true"
+              />
+            </button>
           </div>
-          {renderSortableAgentGroup(pinnedAgentNodes)}
+          {isPinnedSectionExpanded && renderSortableAgentGroup(pinnedAgentNodes)}
         </div>
       )}
 
       <MyAgentSidebarHeader
+        isExpanded={isMyTasksSectionExpanded}
         showCreateAgentButton={ENABLE_AGENT_CREATION_FROM_SIDEBAR}
+        onToggleExpanded={() => setIsMyTasksSectionExpanded((isExpanded) => !isExpanded)}
         onCreateAgent={() => {
           setCreateAgentSource('home_agent_sidebar');
           setIsCreateOpen(true);
         }}
       />
 
-      {agentNodes.length === 0 ? (
+      {isMyTasksSectionExpanded && (agentNodes.length === 0 ? (
         <div className="px-3 py-6 text-center">
           <p className="text-xs text-secondary">
             {i18nService.t('myAgentSidebarNoAgents')}
@@ -542,7 +557,7 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
         <div className="space-y-0.5 px-0">
           {renderSortableAgentGroup(projectAgentNodes)}
         </div>
-      ) : null}
+      ) : null)}
 
       <AgentCreateModal
         isOpen={isCreateOpen}

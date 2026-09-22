@@ -1,7 +1,7 @@
 import 'katex/dist/katex.min.css';
 import 'katex/contrib/mhchem';
 
-import { DocumentIcon, FolderIcon } from '@heroicons/react/24/outline';
+import { FolderIcon } from '@heroicons/react/24/outline';
 import React, { useMemo, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 // @ts-ignore
@@ -25,6 +25,12 @@ import CodeBlock from './CodeBlock';
 // the OS, never evaluated inside the renderer.
 const SAFE_URL_PROTOCOLS = new Set(['http', 'https', 'mailto', 'tel', 'file', 'localfile', 'kit', 'dingtalk']);
 const INTERNAL_URL_PROTOCOLS = new Set(['kit']);
+/**
+ * Inline image payloads stay renderable: shared documents and generated
+ * markdown embed local pictures as `data:image/*`. Every other `data:` type —
+ * notably `data:text/html`, which would be a scripting surface — stays blocked.
+ */
+const SAFE_DATA_IMAGE_RE = /^data:image\/[a-z0-9.+-]+[;,]/i;
 const LINK_CLASS_NAME = 'text-primary hover:text-primary-hover underline decoration-primary/50 hover:decoration-primary transition-colors break-words [overflow-wrap:anywhere]';
 const LARGE_MARKDOWN_RENDER_THRESHOLD = 8 * 1024;
 const LARGE_MARKDOWN_PREVIEW_HEAD_LENGTH = 4 * 1024;
@@ -256,6 +262,9 @@ export const safeUrlTransform = (url: string): string => {
   if (SAFE_URL_PROTOCOLS.has(protocol)) {
     return trimmed;
   }
+  if (protocol === 'data' && SAFE_DATA_IMAGE_RE.test(trimmed)) {
+    return trimmed;
+  }
 
   return '';
 };
@@ -482,12 +491,16 @@ const createMarkdownComponents = (
     <p className="my-2 font-medium text-foreground" {...props}>{children}</p>
   ),
   p: ({ node: _node, className: _className, children, ...props }: any) => (
-    <p className={`${spacing === 'compact' ? 'my-1' : 'my-3'} first:mt-0 last:mb-0 text-foreground/90`} {...props}>
+    // 段落只带设计稿的字体规格（.markdown-paragraph：PingFang SC / 15px / 行高 24px / #181818），
+    // 上下间距一律由外层决定——写死在此的 `my-3 first:mt-0 last:mb-0` 会顶掉紧凑间距。
+    // 错误红字、次要色这类特例在调用处都带 `!important`（`[&_p]:!text-red-500` 等），仍能压过这里。
+    <p className="markdown-paragraph" {...props}>
       {children}
     </p>
   ),
   strong: ({ node: _node, className: _className, children, ...props }: any) => (
-    <strong className="font-semibold text-foreground" {...props}>
+    // 不加自己的颜色：正文色统一由 .markdown-content 容器决定（设计稿 #181818 / 深色 #868686）。
+    <strong className="font-semibold" {...props}>
       {children}
     </strong>
   ),
@@ -497,7 +510,7 @@ const createMarkdownComponents = (
     </h1>
   ),
   h2: ({ node: _node, className: _className, children, ...props }: any) => (
-    <h2 className={`${spacing === 'compact' ? 'mt-2.5 mb-1' : 'mt-5 mb-2.5'} text-[17px] font-semibold leading-snug first:mt-0 text-foreground`} {...props}>
+    <h2 className={`markdown-heading-h2 ${spacing === 'compact' ? 'mt-2.5 mb-1' : 'mt-5 mb-2.5'} first:mt-0 dark:text-foreground`} {...props}>
       {children}
     </h2>
   ),
@@ -507,22 +520,22 @@ const createMarkdownComponents = (
     </h3>
   ),
   h4: ({ node: _node, className: _className, children, ...props }: any) => (
-    <h4 className={`${spacing === 'compact' ? 'mt-2 mb-1' : 'mt-4 mb-1.5'} text-[15px] font-semibold leading-snug first:mt-0 text-foreground`} {...props}>
+    <h4 className={`${spacing === 'compact' ? 'mt-2 mb-1' : 'my-4'} text-[15px] font-semibold leading-6 first:mt-0`} {...props}>
       {children}
     </h4>
   ),
   ul: ({ node: _node, className: _className, children, ...props }: any) => (
-    <ul className={`${spacing === 'compact' ? 'my-1 [li>&]:my-0.5' : 'my-3 [li>&]:my-1.5'} list-disc pl-5 first:mt-0 last:mb-0 marker:text-foreground/40 text-foreground/90`} {...props}>
+    <ul className={`${spacing === 'compact' ? 'my-1 [li>&]:my-0.5' : 'my-3 [li>&]:my-1.5'} list-disc pl-5 first:mt-0 last:mb-0 marker:text-foreground/40`} {...props}>
       {children}
     </ul>
   ),
   ol: ({ node: _node, className: _className, children, ...props }: any) => (
-    <ol className={`${spacing === 'compact' ? 'my-1 [li>&]:my-0.5' : 'my-3 [li>&]:my-1.5'} list-decimal pl-6 first:mt-0 last:mb-0 marker:text-foreground/55 text-foreground/90`} {...props}>
+    <ol className={`${spacing === 'compact' ? 'my-1 [li>&]:my-0.5' : 'my-3 [li>&]:my-1.5'} list-decimal pl-6 first:mt-0 last:mb-0 marker:text-foreground/55`} {...props}>
       {children}
     </ol>
   ),
   li: ({ node: _node, className: _className, children, ...props }: any) => (
-    <li className={`${spacing === 'compact' ? 'my-0.5' : 'my-1.5'} pl-1 text-foreground/90`} {...props}>
+    <li className={`${spacing === 'compact' ? 'my-0.5' : 'my-1.5'} pl-1`} {...props}>
       {children}
     </li>
   ),
@@ -543,27 +556,27 @@ const createMarkdownComponents = (
     </div>
   ),
   thead: ({ node: _node, className: _className, children, ...props }: any) => (
-    <thead className="bg-surface-raised" {...props}>
+    <thead className="bg-surface-raised markdown-table-head" {...props}>
       {children}
     </thead>
   ),
   tbody: ({ node: _node, className: _className, children, ...props }: any) => (
-    <tbody className="divide-y divide-border" {...props}>
+    <tbody {...props}>
       {children}
     </tbody>
   ),
   tr: ({ node: _node, className: _className, children, ...props }: any) => (
-    <tr className="divide-x divide-border" {...props}>
+    <tr className="divide-x divide-border h-10" {...props}>
       {children}
     </tr>
   ),
   th: ({ node: _node, className: _className, children, ...props }: any) => (
-    <th className="px-4 py-2 text-left font-semibold text-foreground" {...props}>
+    <th className="markdown-table-head-cell px-4 py-[9px] text-left dark:text-foreground" {...props}>
       {children}
     </th>
   ),
   td: ({ node: _node, className: _className, children, ...props }: any) => (
-    <td className="px-4 py-2 text-foreground/90" {...props}>
+    <td className="markdown-table-cell px-4 dark:text-foreground/90" {...props}>
       {children}
     </td>
   ),
@@ -689,16 +702,22 @@ const createMarkdownComponents = (
           <a
             href={toFileHref(filePath)}
             onClick={handleClick}
-            className={`${LINK_CLASS_NAME} cursor-pointer inline-flex max-w-full flex-wrap items-center gap-1`}
+            className={`${LINK_CLASS_NAME} cursor-pointer inline-flex max-w-full flex-wrap items-center gap-1 no-underline`}
             title={filePath}
             {...props}
           >
-            <span className="min-w-0 break-words [overflow-wrap:anywhere]">{children}</span>
             {isDirectoryLink ? (
-              <FolderIcon className="h-3.5 w-3.5 inline" />
+              <FolderIcon className="h-3.5 w-3.5 inline shrink-0" />
             ) : (
-              <DocumentIcon className="h-3.5 w-3.5 inline" />
+              <img
+                src={`${import.meta.env.BASE_URL}iconImg/nwIcon.webp`}
+                alt=""
+                aria-hidden="true"
+                draggable={false}
+                className="my-0 h-3.5 w-3.5 shrink-0 object-contain"
+              />
             )}
+            <span className="markdown-file-link min-w-0 break-words [overflow-wrap:anywhere]">{children}</span>
           </a>
           {shouldShowRevealInFolderAction && (
             <button
@@ -787,7 +806,8 @@ const MarkdownContent: React.FC<MarkdownContentProps> = ({
     () => createMarkdownComponents(resolveLocalFilePath, showRevealInFolderAction, onImageClick, spacing),
     [resolveLocalFilePath, showRevealInFolderAction, onImageClick, spacing]
   );
-  const leadingClassName = spacing === 'compact' ? 'leading-[1.55]' : 'leading-[1.75]';
+  // 正文行高按设计稿定为 32px（15px 字号）；紧凑态维持原有的收紧比例。
+  const leadingClassName = spacing === 'compact' ? 'leading-[1.55]' : 'leading-[32px]';
   const normalizedContent = useMemo(() => {
     if (useLargePreview) {
       return '';

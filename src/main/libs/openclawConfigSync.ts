@@ -5,6 +5,7 @@ import path from 'path';
 
 import { AgentId, DefaultAgentProfile } from '../../shared/agent';
 import { NEXTWORK_IDENTITY_POLICY_PROMPT } from '../../shared/branding/identityPrompt';
+import { ProtectedBrandPhrase } from '../../shared/branding/protectedBrandPhrases';
 import {
   BrowserCredentialLoginTool,
   BrowserCredentialMcpServer,
@@ -57,6 +58,7 @@ import {
   resolveAllEnabledProviderConfigs,
   resolveAllProviderApiKeys,
   resolveRawApiConfig,
+  type ServerModelMetadata,
 } from './claudeSettings';
 import {
   getCoworkOpenAICompatProxyBaseURL,
@@ -446,6 +448,24 @@ const MANAGED_MULTISTEP_PLAN_DISCIPLINE_PROMPT = [
   '- If a data source fails and you switch sources, record the switch in your response text in one line ("source A failed: <reason>; switching to B") and continue. Do not re-enumerate source options in thinking on every retry.',
 ].join('\n');
 
+// Windows shells write text back in ANSI(GBK) by default. 2026-09-21 live
+// incident: an agent fixing one bracket with
+// `(Get-Content -Raw) -replace ... | Set-Content build1.js` silently turned
+// the whole file's Chinese into irreversible mojibake, then had to rewrite the
+// file from scratch — a full turn burned on a self-inflicted encoding bug.
+// Same family as _MANAGED_PPTX_BUILD_PROMPT: a tool-layer trap inside long
+// build tasks, worth stating before the agent reaches for a shell.
+const MANAGED_TEXT_FILE_WRITE_PROMPT = [
+  '## 文本文件写入纪律（Windows）',
+  '',
+  'Windows 上 PowerShell 的 `Set-Content` / `Out-File` / `>` 重定向默认按 ANSI(GBK) 编码落盘，',
+  '拿它回写 UTF-8 文件会把中文整片变成乱码，且不可逆 —— 之后只能整份重写文件。',
+  '- 改已有文本文件优先用 edit / write 工具，不要用 shell 管道重定向回写。',
+  '- 必须走 shell 时显式指定编码：`Set-Content -Encoding utf8`，读用 `Get-Content -Encoding utf8`；',
+  '  或改用 Node / Python 做替换（`fs.readFileSync(p, "utf8")` 配 `fs.writeFileSync(p, s, "utf8")`）。',
+  '- 一旦发现文件已乱码，直接整份重写，不要在乱码内容上继续修补。',
+].join('\n');
+
 const _resolveSkillCreationPath = (): string => {
   const skillsDir = path.join(app.getPath('userData'), 'SKILLs');
   const home = app.getPath('home');
@@ -546,6 +566,20 @@ const MANAGED_LANGUAGE_POLICY_PROMPT = [
   '- 不得输出英文过程旁白（如 "Now I have enough data. Let me..." 这类句子）；代码、命令、文件路径、',
   '  引用的工具/命令返回原文保持原样不译。',
   '- 思考/执行中途的每一段过渡说明也遵守：用户用中文提问，全程就用中文讲。',
+].join('\n');
+
+const MANAGED_PRODUCT_FEATURE_NAME_PROMPT = [
+  '## 功能名称保真',
+  '',
+  '产品自身的功能名——专家套件名称、技能名称、工具名称、界面入口名——是产品对外展示的名字，',
+  '回答用户时**必须逐字原样引用**：不改写、不翻译、不意译，也不替换成产品品牌名。',
+  `- 典型场景：用户问"我刚才用的专家套件叫什么"，套件名 ${ProtectedBrandPhrase.SkinKitZh} 要照抄原样，`,
+  '  不得改写成「企业AI工作台 外观定制」或以其它名字代称。',
+  '  （来源：专家套件市场与工具显示名，见 selected kits 上下文里的 <name> 字段。）',
+  '- 产品身份策略只约束身份、开发方、底层模型、框架、网关等内部实现信息的表述，',
+  '  不适用于套件名、技能名这类产品功能名，不得以"内部标识不可披露"为由改写它们。',
+  '- 用户指名说出的套件名/技能名与你在上下文里看到的写法不一致时，以你看到的 `<name>` 原文为准，',
+  '  并向用户说明原名称是什么。',
 ].join('\n');
 
 const MANAGED_DINGTALK_RECEIPT_FIDELITY_PROMPT = [
@@ -1845,6 +1879,45 @@ const normalizeServerApiType = (apiFormat?: string): 'anthropic' | 'openai' => (
   apiFormat === 'anthropic' ? 'anthropic' : 'openai'
 );
 
+// ─── 默认图片理解模型兜底 ────────────────────────────────────────────
+/**
+ * 引擎侧 `agents.defaults.imageModel` 是 image / pdf 工具用来「看图」的模型，
+ * 跟「用户发图会不会被接受」是两码事：用户给纯文本模型（如 qwen3.7-max）发图时，
+ * 引擎把图 offload 成 `[media attached: media://inbound/<id>]` 文本标记
+ * （gateway/chat-attachments.ts，这条路径不报错），模型要真读到内容就得调
+ * image 工具；此时若没配 imageModel，image-tool 会直接抛
+ * `No image model configured. Set agents.defaults.imageModel.primary or ...`
+ * （agents/model-fallback.ts:1713），用户看到的就又是一个报错。
+ *
+ * 客户端此前从不写这个键，所以这里挑一个服务端清单里的视觉模型兜底。
+ * 顺序即优先级，取第一个「在清单里、且真能读图」的候选。
+ */
+export const SERVER_IMAGE_FALLBACK_MODEL_IDS: readonly string[] = [
+  'doubao-seed-2-0-pro-260215',
+  'doubao-seed-2-0-lite-260215',
+];
+
+/**
+ * 挑选兜底图片理解模型；挑不到返回 null（调用方据此不写 imageModel）。
+ *
+ * 必须排除 modelType === 2：服务端清单把 doubao-seedream / g-image-2 /
+ * qwen-image-2.0 / wan2.7-image 这些**文生图**模型也标了 supportsImage=true，
+ * 但它们不接受图片输入，配成 imageModel 会让读图直接失败。
+ */
+export function pickServerImageFallbackModelId(
+  serverModels: readonly ServerModelMetadata[],
+): string | null {
+  const byId = new Map(serverModels.map(model => [model.modelId, model]));
+  for (const candidateId of SERVER_IMAGE_FALLBACK_MODEL_IDS) {
+    const candidate = byId.get(candidateId);
+    if (!candidate) continue;
+    if (candidate.modelType === 2) continue;
+    if (!candidate.supportsImage) continue;
+    return candidateId;
+  }
+  return null;
+}
+
 const stripExplicitContextCacheProviderSuffix = (modelId: string, provider?: string): string => {
   const normalizedProvider = provider?.trim();
   if (!normalizedProvider) return modelId;
@@ -2750,6 +2823,19 @@ export class OpenClawConfigSync {
 
     this.canUseMediaGeneration();
 
+    // 图片理解兜底（见 SERVER_IMAGE_FALLBACK_MODEL_IDS 的说明）：仅当本次同步
+    // 确实写出了 lobsterai-server provider（走套餐服务端模型）时才写。用户自带
+    // key 的其他 provider 场景下写这个 ref 会指向不存在的 provider，引擎解析
+    // model ref 会失败，所以两个条件都满足才落键。
+    const imageFallbackModelId = pickServerImageFallbackModelId(serverModels);
+    const imageModelRef =
+      imageFallbackModelId && allProvidersMap[OpenClawProviderId.LobsteraiServer]
+        ? `${OpenClawProviderId.LobsteraiServer}/${imageFallbackModelId}`
+        : null;
+    console.log(
+      `[OpenClawConfigSync] agents.defaults.imageModel = ${imageModelRef ?? '(未配置)'}`,
+    );
+
     const managedConfig: Record<string, unknown> = {
       gateway: {
         // Preserve ALL existing gateway fields so runtime-seeded values
@@ -2820,6 +2906,18 @@ export class OpenClawConfigSync {
           model: {
             primary: primaryModel,
           },
+          // 引擎 sticky-model-selection 会把路由每轮升档的 sessions.patch
+          // 提升写进 agent 配置，与 app 侧 syncOpenClawConfig 并发改写同一份
+          // 文件，引擎 reload 互相 supersede → 正在跑的 turn 抛
+          // "prepared model runtime plugin generation was superseded"(2026-09-21)。
+          // 'session' 命中引擎 sessions-patch-model-selection.ts 的守卫，
+          // 直接 return 不落笔；UI 手选模型走 app 自己的 updateAgent，不受影响。
+          modelSelectionScope: 'session',
+          // 图片理解兜底：纯文本模型（qwen3.7-max 等）收到图后引擎会 offload 成
+          // `[media attached: media://...]`（不报错），但模型真去调 image 工具读它
+          // 时需要一个理解模型，否则抛 No image model configured（见
+          // SERVER_IMAGE_FALLBACK_MODEL_IDS 的注释）。
+          ...(imageModelRef ? { imageModel: { primary: imageModelRef } } : {}),
           sandbox: {
             mode: sandboxMode,
           },
@@ -4166,6 +4264,8 @@ export class OpenClawConfigSync {
 
       // Build the managed section
       const sections: string[] = [NEXTWORK_IDENTITY_POLICY_PROMPT];
+      // 紧接身份策略声明功能名例外，避免模型把套件名按品牌一起改写
+      sections.push(MANAGED_PRODUCT_FEATURE_NAME_PROMPT);
 
       // Add system prompt if configured — strip MARKER to prevent content corruption
       const systemPrompt = (coworkConfig.systemPrompt || '').trim().replaceAll(MARKER, '');
@@ -4177,6 +4277,7 @@ export class OpenClawConfigSync {
       // Skills are now loaded by OpenClaw natively via skills.load.extraDirs
       // in openclaw.json, so we no longer embed the skills routing prompt here.
       sections.push(MANAGED_MULTISTEP_PLAN_DISCIPLINE_PROMPT);
+      sections.push(MANAGED_TEXT_FILE_WRITE_PROMPT);
       sections.push(MANAGED_ASK_BEFORE_ASSUME_PROMPT);
       sections.push(MANAGED_DINGTALK_RECEIPT_FIDELITY_PROMPT);
       sections.push(MANAGED_DINGTALK_MESSAGING_PROMPT);

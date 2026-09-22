@@ -1,6 +1,6 @@
 import { ArrowPathIcon, ExclamationTriangleIcon } from '@heroicons/react/24/outline';
 import type { CoworkBrowserAnnotationMessageBatch } from '@shared/cowork/browserAnnotations';
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 
 import { buildGoalSettingMessageMetadata } from '../../../common/goalCommandDisplay';
@@ -18,7 +18,6 @@ import {
   resolveCoworkRuntimeSkillFilter,
   shouldAllowAutomaticSkillRouting,
 } from '../../services/coworkCapabilitySelection';
-import { resolveFriendlyCoworkErrorText } from '../../services/coworkErrorDisplay';
 import { i18nService } from '../../services/i18n';
 import { quickActionService } from '../../services/quickAction';
 import { skillService } from '../../services/skill';
@@ -31,6 +30,7 @@ import {
 } from '../../store/selectors/coworkSelectors';
 import { addMessage, deleteSession as deleteSessionAction, setCurrentSession, setDraftCollaborationMode, setDraftKitIds, setDraftSkillIds, setStreaming, updateMessageContent, updateSessionGoal, updateSessionStatus } from '../../store/slices/coworkSlice';
 import { clearActiveKits } from '../../store/slices/kitSlice';
+import type { Model } from '../../store/slices/modelSlice';
 import { clearSelection,selectAction, setActions } from '../../store/slices/quickActionSlice';
 import { clearActiveSkills, setActiveSkillIds, setSkills } from '../../store/slices/skillSlice';
 import {
@@ -61,13 +61,33 @@ import {
   openStartupCreditCampaign,
   useStartupCreditCampaignEntry,
 } from '../startupCreditCampaignBridge';
-import { useAgentSelectedModel } from './agentModelSelection';
+import {
+  isModelRefResolvable,
+  useAgentSelectedModel,
+} from './agentModelSelection';
 import { CoworkUiEvent } from './constants';
 import CoworkPromptInput, { type CoworkPromptInputRef } from './CoworkPromptInput';
 import CoworkSessionDetail from './CoworkSessionDetail';
 import { createDirectTypewriter } from './directTypewriter';
+import EnginePreparingSplash from './EnginePreparingSplash';
 import { reportPromptTemplateAction } from './promptAnalytics';
 import { buildCoworkSystemPrompt } from './skillSystemPrompt';
+import { useStyleDebugState } from './StyleDebugToggle';
+
+/**
+ * 过滤掉指向已下架模型的陈旧引用：可用则原样返回，失效则返回空串。
+ * 上游下架模型后，会话/agent 里残留的旧引用会让主进程前置校验把整轮拒成
+ * "套餐模型信息暂不可用"，用户重试多少次都无效（0921 实测），所以发送前统一
+ * 在这里过滤，交给主进程回落到 agent 默认模型。
+ */
+function resolveUsableModelRef(
+  modelRef: string,
+  availableModels: Model[],
+): string {
+  const trimmed = modelRef?.trim() ?? '';
+  if (!trimmed) return '';
+  return isModelRefResolvable(trimmed, availableModels) ? trimmed : '';
+}
 
 const BRAND_SKILLS_CONFIG = [
   { id: 'frontend-design', legacyIds: [] as string[] },
@@ -80,12 +100,35 @@ const BRAND_SKILLS_CONFIG = [
  */
 const DIRECT_HANDOFF_TIMEOUT_MS = 60_000;
 
+/**
+ * 进程内引擎是否已经就绪过一次 —— 「AI引擎准备中」整屏页只在它之前出现。
+ * 也就是说只有冷启动那一次会整屏接管首页：此后后台换配置、手动重启网关都会再进
+ * starting，但引擎已经跑过、用户也早已进过主界面，不该再被挡一次。
+ * 放模块级（不是组件 state）是为了 CoworkView 卸载重挂也记得这件事。
+ */
+let engineHasEverStarted = false;
+
 const logCoworkViewModel = (message: string): void => {
   console.debug(`[CoworkView] ${message}`);
   window.electron?.log?.fromRenderer?.('debug', 'CoworkView', message);
 };
 
-const getSessionAgentId = (agentId?: string | null): string => agentId?.trim() || 'main';
+/**
+ * 会话归属的 agent 必须是真实存在的数字员工。数字员工被删掉之后，renderer 的记忆里
+ * 可能还留着它的 id，用它建出来的会话引擎打不通模型 —— 2026-09-21 线上那句
+ * `Session patch failed unexpectedly. Retry the request.` 就是这么来的
+ * （真实异常：published model catalog owner did not identify one configured agent）。
+ * 查不到就回落 main；knownAgentIds 为空时不判定 —— 那是列表还没加载出来的中间态。
+ */
+const getSessionAgentId = (
+  agentId: string | null | undefined,
+  knownAgentIds?: ReadonlySet<string>,
+): string => {
+  const trimmed = agentId?.trim();
+  if (!trimmed || trimmed === 'main') return 'main';
+  if (!knownAgentIds || knownAgentIds.size === 0) return trimmed;
+  return knownAgentIds.has(trimmed) ? trimmed : 'main';
+};
 
 export interface CoworkViewProps {
   onRequestAppSettings?: (options?: SettingsOpenOptions) => void;
@@ -98,7 +141,6 @@ export interface CoworkViewProps {
   onNewChat?: () => void;
   updateBadge?: React.ReactNode;
   /** 顶部栏右侧的 Harness 胶囊徽标（主页同排展示） */
-  harnessBadge?: React.ReactNode;
   minimizedPermission?: CoworkPermissionRequest | null;
   onRestorePermission?: () => void;
   onRespondToPermission?: (result: CoworkPermissionResult) => void;
@@ -114,7 +156,6 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   onToggleSidebar,
   onNewChat,
   updateBadge,
-  harnessBadge,
   minimizedPermission,
   onRestorePermission,
   onRespondToPermission,
@@ -168,12 +209,24 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   const currentSession = useSelector(selectCurrentSession);
   const sessionNavigationTargetId = useSelector(selectSessionNavigationTargetId);
   const isStreaming = useSelector(selectIsStreaming);
+  // 样式调试假会话（仅 dev 生效，生产恒为 null）。
+  const styleDebug = useStyleDebugState();
+  // 取稳定字段：hook 每次 render 返回新对象，整个当依赖会让下面的比较失效。
+  const styleDebugEnabled = styleDebug.enabled;
+  const toggleStyleDebug = styleDebug.toggle;
   const isLoggedIn = useSelector((state: RootState) => state.auth.isLoggedIn);
-  const currentSessionIdRef = useRef<string | null>(null);
+  const currentSessionIdRef = useRef<string | null>(currentSession?.id ?? null);
 
   useEffect(() => {
-    currentSessionIdRef.current = currentSession?.id ?? null;
-  }, [currentSession?.id]);
+    const previousId = currentSessionIdRef.current;
+    const nextId = currentSession?.id ?? null;
+    currentSessionIdRef.current = nextId;
+    // 调试态下假会话会接管会话数据源，点会话列表切换看起来「切不动」——
+    // 用户真的换了会话就自动退出调试态（重挂载时 previous 有初值，不会误关）。
+    if (styleDebugEnabled && nextId !== previousId) {
+      toggleStyleDebug();
+    }
+  }, [currentSession?.id, styleDebugEnabled, toggleStyleDebug]);
   const config = useSelector(selectCoworkConfig);
 
   const activeSkillIds = useSelector((state: RootState) => state.skill.activeSkillIds);
@@ -191,6 +244,9 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   }, [currentAgentId]);
   const startupCreditEntry = useStartupCreditCampaignEntry();
   const agents = useSelector((state: RootState) => state.agent.agents);
+  const availableModels = useSelector((state: RootState) => state.model.availableModels);
+  // 交给 getSessionAgentId 做归属校验：列表里的 agent 才算存在。
+  const knownAgentIds = useMemo(() => new Set(agents.map((agent) => agent.id)), [agents]);
   const currentAgent = agents.find((agent) => agent.id === currentAgentId);
   const shouldPresentConversation = Boolean(currentSession || sessionNavigationTargetId);
   // 首页工作目录：优先带出当前 agent 配的默认文件夹(workingDirectory)，
@@ -220,10 +276,6 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       marketplaceKits,
     );
   }, [installedKits, marketplaceKits, skills]);
-
-  const getFriendlyCoworkError = (error: string): string => {
-    return resolveFriendlyCoworkErrorText({ error });
-  };
 
   const resolveEngineStatusText = (status: OpenClawEngineStatus): string => {
     switch (status.phase) {
@@ -457,6 +509,20 @@ const CoworkView: React.FC<CoworkViewProps> = ({
    * Returns false when the direct channel is busy (caller falls back to the
    * engine-queued path).
    */
+  /**
+   * 用户当前是不是「手选模型」模式（localStorage `cowork.manualModelMode`）。
+   * 直连通道每次都把它带给主进程：手选态的模型不许被档位分类升档换掉
+   * （2026-09-22 用户要求：没选 auto 就不要切换路由）。
+   */
+  const resolveManualModelSelection = (): boolean => {
+    try {
+      return window.localStorage.getItem('cowork.manualModelMode') === '1';
+    } catch {
+      // localStorage 不可用（隐私模式等）时按 auto 处理，与 UI 的降级一致。
+      return false;
+    }
+  };
+
   const runDirectStart = async (
     tempSession: CoworkSession,
     opts: { prompt: string; systemPrompt?: string; modelOverride?: string; agentId?: string },
@@ -590,7 +656,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         tempSessionId: sessionId,
         title: tempSession.title,
         cwd: tempSession.cwd || effectiveHomeWorkingDirectory,
-        agentId: opts.agentId || getSessionAgentId(currentAgentId),
+        agentId: opts.agentId || getSessionAgentId(currentAgentId, knownAgentIds),
         systemPrompt: opts.systemPrompt || '',
         text: [{ role: 'user', content: opts.prompt }],
       };
@@ -640,6 +706,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       agentId: opts.agentId,
       historyUserMessages,
       conversationHistory,
+      manualModelSelection: resolveManualModelSelection(),
     });
     // Hard-gated turn (city-less weather ask): the fixed reply rides the IPC
     // result — no chunk stream, no race, no empty bubble.
@@ -743,7 +810,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     // Prevent duplicate submissions
     if (isStartingRef.current) return false;
     isStartingRef.current = true;
-    const startAgentId = getSessionAgentId(currentAgentId);
+    const startAgentId = getSessionAgentId(currentAgentId, knownAgentIds);
     if (startAgentId !== 'main') {
       await agentService.markAgentAsUsed(startAgentId);
     }
@@ -817,7 +884,12 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       // Persistent product and Agent instructions are loaded from the OpenClaw
       // workspace. Only this turn's selected capability context crosses IPC.
       const combinedSystemPrompt = buildCoworkSystemPrompt(skillPrompt);
-      const sessionModelOverride = currentAgentSelectedModel ? toOpenClawModelRef(currentAgentSelectedModel) : '';
+      // 选中模型已失效（上游下架，如 qwen3.6-flash）时不能拿它当 override 发下去：
+      // 主进程会按会话 override 做前置校验并整轮拒绝（"套餐模型信息暂不可用"），
+      // 用户重试多少次都无效。失效就留空，让主进程回落到 agent 默认模型（此时
+      // 已是自愈过的可用基线）。
+      const selectedModelRef = currentAgentSelectedModel ? toOpenClawModelRef(currentAgentSelectedModel) : '';
+      const sessionModelOverride = isModelRefResolvable(selectedModelRef, availableModels) ? selectedModelRef : '';
 
       // 直连资格判定必须赶在建会话之前：引擎启动窗口期的这一轮走 token proxy，
       // 但会话本身要先落库 —— 旧实现只在 renderer 内存里建 `temp-` 会话，左侧
@@ -860,9 +932,9 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         pinned: false,
         createdAt: now,
         updatedAt: now,
-        cwd: effectiveHomeWorkingDirectory,
+        cwd: directPersistedSession?.cwd || effectiveHomeWorkingDirectory,
         systemPrompt: '',
-        modelOverride: currentAgentSelectedModel ? toOpenClawModelRef(currentAgentSelectedModel) : '',
+        modelOverride: sessionModelOverride,
         executionMode: config.executionMode || 'local',
         activeSkillIds: effectiveRuntimeSkillIds,
         activeKitIds: displayKitIds.length > 0 ? displayKitIds : undefined,
@@ -966,21 +1038,10 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       });
 
       if (!startedSession && startError) {
-        // Show the error inline like a normal assistant reply.
-        const friendlyError = getFriendlyCoworkError(startError);
-        dispatch(addMessage({
-          sessionId: tempSessionId,
-          message: {
-            id: `error-${Date.now()}`,
-            type: 'assistant',
-            content: friendlyError,
-            timestamp: Date.now(),
-            metadata: {
-              error: startError,
-              isError: true,
-            },
-          },
-        }));
+        // 启动失败只走全局 toast（coworkService.startSession 已发 app:showToast），
+        // 不再往对话里补一条 isError 的 assistant 消息——同一条错误出现两次，
+        // 用户看到的"报错重复"就是这个。会话状态置 error 保住输入区的重试入口。
+        logCoworkViewModel(`session start failed: ${startError}`);
         dispatch(updateSessionStatus({ sessionId: tempSessionId, status: 'error' }));
         return false;
       }
@@ -1165,11 +1226,31 @@ const CoworkView: React.FC<CoworkViewProps> = ({
           return runDirectStart(currentSession, {
             prompt,
             systemPrompt: buildCoworkSystemPrompt(skillPrompt),
-            modelOverride: (currentSession.modelOverride || toOpenClawModelRef(currentAgentSelectedModel) || '').trim() || undefined,
+            modelOverride: resolveUsableModelRef(currentSession.modelOverride || toOpenClawModelRef(currentAgentSelectedModel), availableModels) || undefined,
             agentId: currentSession.agentId || currentAgentId,
           });
         }
       }
+      // temp- 前缀 = 这条会话从未成功落库（首轮 startSession 就失败了，比如当时的
+      // 模型不可用），引擎侧根本没有它。对它发 continue 只会拿到
+      // `Session <id> not found`，被包成"模型请求失败，请检查网络后重试"——用户
+      // 反复点"重试"永远无效就是这么来的（2026-09-21 主进程日志实测）。这里改走
+      // 新建：等价于把这一轮重发一次，成功后会拿到真会话 id 并替换掉这条 temp。
+      if (currentSession.id.startsWith('temp-')) {
+        logCoworkViewModel(
+          `continue on unpersisted session ${currentSession.id}; restarting as a new session instead`,
+        );
+        return Boolean(await handleStartSession(
+          prompt,
+          skillPrompt,
+          imageAttachments,
+          mediaReferences,
+          selectedTextSnippets,
+          browserAnnotations,
+          collaborationMode,
+        ));
+      }
+
       console.log('[CoworkView] handleContinueSession called', {
         hasImageAttachments: !!imageAttachments,
         imageAttachmentsCount: imageAttachments?.length ?? 0,
@@ -1248,7 +1329,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       if (isAgentImageAvatar(icon)) {
         return (
           <div
-            className="cowork-home-avatar mx-auto rounded-full relative overflow-hidden bg-white border-2 border-white dark:border-white flex-shrink-0"
+            className="cowork-home-avatar cowork-home-avatar-custom relative mx-auto flex-shrink-0 overflow-hidden rounded-full border-2 border-white bg-white dark:border-white"
             style={{ boxShadow: '0px 4px 10px 0px rgba(0, 0, 0, 0.1)' }}
           >
             <RecoverableAgentImageAvatar
@@ -1264,7 +1345,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       return (
         <AgentAvatarIcon
           value={icon}
-          className="cowork-home-avatar mx-auto rounded-full"
+          className="cowork-home-avatar cowork-home-avatar-custom mx-auto rounded-full"
           iconClassName="h-12 w-12"
           legacyClassName="cowork-home-emoji-avatar"
           fallbackText={currentAgent ? (getAgentDisplayName(currentAgent).trim().slice(0, 1).toUpperCase() || 'A') : 'A'}
@@ -1274,13 +1355,13 @@ const CoworkView: React.FC<CoworkViewProps> = ({
 
     return (
       <div
-        className="cowork-home-avatar mx-auto rounded-full relative overflow-hidden bg-white flex-shrink-0"
-        style={{ boxShadow: '0px 4px 10px 0px rgba(0, 0, 0, 0.1)' }}
+        className="cowork-home-avatar relative mx-auto flex-shrink-0 overflow-visible"
       >
         <img
-          src={import.meta.env.BASE_URL + 'main-avatar.png'}
+          src={`${import.meta.env.BASE_URL}new/logo-input.gif`}
           alt="main agent"
-          className="h-full w-full block object-cover rounded-full"
+          draggable={false}
+          className="block h-full w-full object-contain"
         />
       </div>
     );
@@ -1497,6 +1578,13 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     };
   }, [currentSession]);
 
+  // 引擎就绪过就把「冷启动窗口」关掉，之后的重启不再整屏接管首页。
+  // 必须挂在下面那个 `if (!isInitialized)` 提前 return 之前：挪到 isEngineReady 那边，
+  // 首次渲染（还没初始化完）会跳过它，初始化完成后 hook 数量就多一个 —— Rules of Hooks 直接炸。
+  useEffect(() => {
+    if (isOpenClawReadyForSession(openClawStatus)) engineHasEverStarted = true;
+  }, [openClawStatus]);
+
   if (!isInitialized) {
     return (
       <div className="flex-1 h-full flex flex-col bg-background">
@@ -1522,6 +1610,15 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   const isEngineError = openClawStatus?.phase === 'error';
   const isEngineReady = isOpenClawReadyForSession(openClawStatus);
 
+  // 引擎冷启动窗口期的整屏等待页，只在首页（未选中会话、也没有正在打开的目标）出现：
+  // 冷启动 20～40 秒里右侧原本是块"能打字但发不出去"的空首页。会话里的等待仍走对话流
+  // 里的 EnginePreparingPanel —— 那里有用户自己的消息和上下文，不能被整屏页盖掉。
+  // 再叠一道「冷启动那一次」：engineHasEverStarted 置位后，重启网关不再整屏接管。
+  const showEnginePreparingSplash = !engineHasEverStarted
+    && !shouldPresentConversation
+    && !styleDebug.payload
+    && openClawStatus?.phase === 'starting';
+
   const homeHeader = (
     <div className="draggable relative z-10 flex h-12 items-center justify-between px-4 shrink-0">
       <div className="non-draggable h-8 flex items-center">
@@ -1546,7 +1643,6 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         )}
       </div>
       <div className="non-draggable flex items-center">
-        {harnessBadge && <div className="mr-2">{harnessBadge}</div>}
         {startupCreditEntry.available && (
           <button
             type="button"
@@ -1614,7 +1710,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   ) : null;
 
   return (
-    <div data-skin-cowork="true" className="relative flex-1 flex flex-col bg-background h-full">
+    <div data-skin-cowork="true" className="relative flex-1 flex flex-col bg-white dark:bg-background h-full">
       {/*
         Skin backdrop/ambient are deferred until the engine is running. During
         the startup splash they sit hidden under the opaque z-100 overlay, yet
@@ -1635,10 +1731,20 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       )}
       {isEngineReady && <SkinAmbientEffects visible={!shouldPresentConversation} />}
 
-      {currentSession ? (
+      {/* 样式调试悬浮条由 App 统一渲染：除假会话外它还要管确认弹窗的形态，
+          那些弹窗可能在任意页弹出，挂在这一层就会看不到条。 */}
+
+      {showEnginePreparingSplash ? (
+        <>
+          {/* Header：保留顶部拖拽区与折叠/更新入口，内容区整体换成等待页 */}
+          {homeHeader}
+          <EnginePreparingSplash status={openClawStatus} />
+        </>
+      ) : (currentSession || styleDebug.payload) ? (
         <div className="relative z-10 flex-1 flex flex-col h-full">
           {engineStatusBanner}
           <CoworkSessionDetail
+            debugPayload={styleDebug.payload}
             onManageSkills={() => onShowSkills?.()}
             onManageKits={() => onShowKits?.()}
             onContinue={handleContinueSession}
@@ -1665,36 +1771,35 @@ const CoworkView: React.FC<CoworkViewProps> = ({
 
           {/* Main content */}
           <div className="relative z-10 flex-1 overflow-y-auto min-h-0">
-            <div className="cowork-home-content relative flex min-h-full w-full min-w-[320px] flex-col items-center justify-center px-4">
+            <div className="cowork-home-content cowork-home-main-layout relative flex min-h-full w-full min-w-[320px] flex-col items-center justify-center px-4">
               {/* Welcome Section - staggered entrance animation */}
-              <div data-skin-home-copy="true" className="w-full max-w-3xl text-center">
-                {shouldUseHomeEmblem ? (
-                  <img
-                    src={homeEmblemUrl ?? ''}
-                    alt="NextWork"
-                    draggable={false}
-                    onError={() => {
-                      if (homeEmblemUrl) setFailedHomeEmblemUrl(homeEmblemUrl);
-                    }}
-                    className="mx-auto h-12 w-12 rounded-xl object-cover animate-fade-in-up"
-                  />
-                ) : (
-                  <div className="animate-fade-in-up">
-                    {renderHomeAgentAvatar()}
+              <div data-skin-home-copy="true" className="w-full max-w-3xl text-left">
+                <div className="cowork-home-heading flex min-h-[60px] items-center gap-[18px] animate-fade-in-up">
+                  {shouldUseHomeEmblem ? (
+                    <img
+                      src={homeEmblemUrl ?? ''}
+                      alt="NextWork"
+                      draggable={false}
+                      onError={() => {
+                        if (homeEmblemUrl) setFailedHomeEmblemUrl(homeEmblemUrl);
+                      }}
+                      className="h-12 w-[60.54px] shrink-0 rounded-xl object-contain"
+                    />
+                  ) : renderHomeAgentAvatar()}
+                  <div className="min-w-0">
+                    <h2
+                      className="cowork-home-title min-w-0 text-[32px] leading-[48px] text-[#181818] dark:text-foreground"
+                      style={{ fontWeight: 650 }}
+                    >
+                      {currentAgentId === 'main' ? i18nService.t('coworkHomeQuestion') : homeDialogMainTitle}
+                    </h2>
+                    {currentAgentId !== 'main' && homeDialogSubTitle && (
+                      <p className="truncate text-sm font-normal leading-5 text-secondary">
+                        {homeDialogSubTitle}
+                      </p>
+                    )}
                   </div>
-                )}
-                <h2
-                  className="cowork-home-title text-3xl font-semibold leading-tight tracking-tight text-foreground animate-fade-in-up"
-                  style={{ animationDelay: '70ms', animationFillMode: 'both' }}
-                >
-                  {homeDialogMainTitle}
-                </h2>
-                <p
-                  className="cowork-home-subtitle mx-auto max-w-2xl text-base font-normal leading-7 text-secondary animate-fade-in-up"
-                  style={{ animationDelay: '120ms', animationFillMode: 'both' }}
-                >
-                  {homeDialogSubTitle}
-                </p>
+                </div>
               </div>
 
               {/* Prompt Input Area - Large version with folder selector */}
@@ -1732,28 +1837,28 @@ const CoworkView: React.FC<CoworkViewProps> = ({
               {/* Quick Actions */}
               {currentAgentId === 'main' ? (
                 <div
-                  className="cowork-home-actions relative z-0 flex w-full max-w-3xl flex-col items-center animate-fade-in-up"
+                  className="cowork-home-actions relative z-0 flex w-full max-w-3xl flex-col items-start animate-fade-in-up"
                   style={{ animationDelay: '260ms', animationFillMode: 'both' }}
                 >
-                  {selectedAction ? (
-                    <PromptPanel
-                      action={selectedAction}
-                      onPromptSelect={handleQuickActionPromptSelect}
-                      onClose={handleQuickActionDeselect}
-                    />
-                  ) : (
-                    <QuickActionBar
-                      actions={quickActions}
-                      selectedActionId={selectedActionId}
-                      onActionSelect={handleActionSelect}
-                      onTopButtonClick={handleTopButtonClick}
-                    />
+                  <QuickActionBar
+                    actions={quickActions}
+                    selectedActionId={selectedActionId}
+                    onActionSelect={handleActionSelect}
+                    onTopButtonClick={handleTopButtonClick}
+                  />
+                  {selectedAction && (
+                    <div className="mt-3 w-full">
+                      <PromptPanel
+                        action={selectedAction}
+                        onPromptSelect={handleQuickActionPromptSelect}
+                      />
+                    </div>
                   )}
                   <CreditsResetCampaignFloat />
                 </div>
               ) : currentAgent?.quickCommands && currentAgent.quickCommands.length > 0 ? (
                 <div
-                  className="cowork-home-actions relative z-0 flex w-full max-w-3xl flex-wrap items-center justify-center gap-2.5 animate-fade-in-up"
+                  className="cowork-home-actions relative z-0 flex w-full max-w-3xl flex-wrap items-center justify-start gap-1.5 animate-fade-in-up"
                   style={{ animationDelay: '260ms', animationFillMode: 'both' }}
                 >
                   {currentAgent.quickCommands.map((command, index) => (
@@ -1764,9 +1869,14 @@ const CoworkView: React.FC<CoworkViewProps> = ({
                         promptInputRef.current?.setValue(command.prompt, 'template');
                         promptInputRef.current?.focus();
                       }}
-                      className="rounded-[20px] border border-[#E0E2E7] bg-white px-[22px] py-2 text-sm font-medium leading-4 text-[#6C7280] transition-all duration-200 ease-out hover:-translate-y-px hover:border-primary/30 hover:bg-surface-raised hover:text-foreground hover:shadow-subtle active:translate-y-0 active:scale-[0.97] dark:border-border dark:bg-surface"
+                      className="group flex h-9 w-auto max-w-full items-center gap-1.5 rounded-[10px] border border-[#EBEBEB] bg-white px-3.5 py-2 text-[13px] font-normal leading-[18px] text-black transition-colors duration-150 hover:bg-[#F3F4F6] active:scale-[0.98] dark:border-white/15 dark:bg-transparent dark:text-white dark:hover:bg-white/10"
                     >
-                      {command.title}
+                      <i
+                        aria-hidden="true"
+                        className="iconfont icon-Nw_icon_wenzi inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center"
+                        style={{ fontSize: 14, lineHeight: 1 }}
+                      />
+                      <span className="min-w-0 truncate whitespace-nowrap">{command.title}</span>
                     </button>
                   ))}
                 </div>

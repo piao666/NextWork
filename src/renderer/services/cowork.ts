@@ -35,6 +35,7 @@ import {
   addSession,
   appendBtwEntry,
   appendSessions,
+  clearBtwComposerIfUnchanged,
   clearCurrentSession,
   clearPendingPermissions,
   deleteSession as deleteSessionAction,
@@ -115,7 +116,7 @@ const classifyError = (error: string): string => {
     ? normalized
     : classifyErrorKey(normalized);
   maybeHandleAuthError(key);
-  return resolveFriendlyCoworkErrorText({ error });
+  return resolveFriendlyCoworkErrorText({ error, localizeUnclassified: true });
 };
 
 const normalizeErrorText = (text: string): string => text.trim();
@@ -162,6 +163,13 @@ const NEW_USER_WELCOME_STREAM_CHUNK_SIZE = 2;
 // 初始化每个阶段（loadConfig / loadSessions / 引擎状态）各自的截止时间。
 // 一个卡住的 IPC 不能让 Cowork 视图永远停在加载页。
 const COWORK_INIT_STAGE_TIMEOUT_MS = 12_000;
+// 引擎回「会话还在跑」时，那个 turn 有可能其实已经卡死：既不发任何流事件，也不
+// 结束。静默超过这个时长就按卡死处理（停止它并把失败显示出来），而不是把界面
+// 硬撑在运行中。2026-09-21 incident：continue 派发到引擎后 5 分钟零事件，之后每次
+// 发送都只拿回 `still running`，界面永远停在「正在准备请求…」且不报任何错。
+const STALLED_TURN_SILENCE_MS = 90_000;
+// 停掉僵尸 turn 之后，等它经 IPC 广播回来的 idle / Completed 落地再写失败态。
+const STALLED_TURN_SETTLE_MS = 500;
 
 const restoreCurrentAgentDefaultSkills = (): void => {
   const state = store.getState();
@@ -186,6 +194,12 @@ class CoworkService {
   private contextUsageAutoSuppressedUntilBySessionId = new Map<string, number>();
   private contextUsageBackoffUntil = new Map<string, number>();
   private contextCompactionWatchdogs = new Map<string, ReturnType<typeof setTimeout>>();
+  /**
+   * 每条会话最后一次收到真实流事件（activity / message / delta / complete）的
+   * 时刻。用来区分「真的还在跑」和「引擎以为还在跑、其实早就没动静」的僵尸
+   * turn —— 判据见 STALLED_TURN_SILENCE_MS。
+   */
+  private lastTurnEventAt = new Map<string, number>();
   private newUserWelcomeAnimationTimer: ReturnType<typeof setInterval> | null = null;
   private readonly btwAbortRunIds = new Set<string>();
   private readonly queuedFollowUpCoordinator = new CoworkQueuedFollowUpCoordinator({
@@ -197,6 +211,36 @@ class CoworkService {
       this.logDiagnostic(level, `[CoworkSteer] ${message}`, error);
     },
   });
+
+  /**
+   * 用户当前是不是「手选模型」模式（localStorage `cowork.manualModelMode`）。
+   *
+   * 每次提交都随载荷带给主进程：主进程判定 auto failover / 档位路由时靠
+   * `session.modelOverride !== agent 默认模型` 认手选，而 UI 手选会把选中的
+   * 模型同时写进 agent 默认模型 —— 两者相等，那个判据认不出来。结果就是手选
+   * 的模型被上游下架后，任务被悄悄换到别的模型上跑，而不是停下来报错
+   * （2026-09-22 用户要求：非 auto 模式必须第一时间停止并在对话里标注模型
+   * 不可用）。
+   */
+  /**
+   * 用户是不是手选模型模式（localStorage `cowork.manualModelMode`，也就是 auto
+   * 开关的关闭态）。主进程按它决定"要不要自己换模型"：auto 态报错自己换、手选态
+   * 一律不换且如实展示报错。
+   *
+   * ⚠️ 这个值要经 renderer → preload → main 各 handler → adapter
+   * startSession/continueSession → runTurn 的 `manualModelSelection` 一路透传，
+   * **哪一段漏传，那一层就恒为 false** —— 等于把用户的手选当成 auto 去自动换
+   * 模型（2026-09-22 实测踩过）。改这条链时逐段确认，别只改一半。
+   * 完整纪律见 src/main/libs/agentEngine/coworkAutoFailover.ts 文件头。
+   */
+  private resolveManualModelSelection(): boolean {
+    try {
+      return window.localStorage.getItem('cowork.manualModelMode') === '1';
+    } catch {
+      // localStorage 不可用（隐私模式等）时按 auto 处理，与 UI 的降级一致。
+      return false;
+    }
+  }
 
   private logDiagnostic(
     level: 'info' | 'warn' | 'error' | 'debug',
@@ -227,7 +271,18 @@ class CoworkService {
     }
   }
 
+  /**
+   * 记下「这条会话刚有过真实动静」，供 STALLED_TURN_SILENCE_MS 判断那个
+   * turn 到底还活不活着。只在收到引擎事件时调用 —— 用户点发送本身不算。
+   */
+  private markTurnEvent(sessionId: string): void {
+    this.lastTurnEventAt.set(sessionId, Date.now());
+  }
+
   private setCurrentSessionStreaming(sessionId: string, isStreaming: boolean, reason: string): void {
+    if (!isStreaming) {
+      this.lastTurnEventAt.delete(sessionId);
+    }
     const state = store.getState().cowork;
     const currentSessionId = state.currentSession?.id ?? state.currentSessionId;
     if (currentSessionId !== sessionId) {
@@ -285,6 +340,7 @@ class CoworkService {
     this.cleanupListeners();
 
     const activityCleanup = cowork.onStreamActivity?.((activity) => {
+      this.markTurnEvent(activity.sessionId);
       const stateBeforeActivity = store.getState().cowork;
       const currentSessionId = stateBeforeActivity.currentSessionId;
       if (
@@ -315,6 +371,7 @@ class CoworkService {
 
     // Message listener - also check if session exists (for IM-created sessions)
     const messageCleanup = cowork.onStreamMessage(async ({ sessionId, message, beforeMessageId }) => {
+      this.markTurnEvent(sessionId);
       // Debug: log user messages to check if imageAttachments are preserved
       if (message.type === 'user') {
         const meta = message.metadata as Record<string, unknown> | undefined;
@@ -367,6 +424,7 @@ class CoworkService {
     // Message update listener (for streaming content updates)
     const firstContentBySession = new Set<string>();
     const messageUpdateCleanup = cowork.onStreamMessageUpdate(({ sessionId, messageId, content, metadata }) => {
+      this.markTurnEvent(sessionId);
       // Timing diagnostic: the FIRST non-final assistant content delta on a real
       // (non temp-) session bounds the time-to-first-byte the user perceives.
       // The synthetic temp session is replaced on start; keying on sessionId with
@@ -534,46 +592,10 @@ class CoworkService {
     // Error listener
     const errorCleanup = cowork.onStreamError(({ sessionId, error }) => {
       if (this.isStillRunningError(error)) {
-        store.dispatch(updateSessionStatus({ sessionId, status: 'running' }));
-        this.setCurrentSessionStreaming(sessionId, true, 'stream_error_still_running');
-        this.queuedFollowUpCoordinator.handleSessionRunning(sessionId);
-        window.dispatchEvent(new CustomEvent('app:showToast', {
-          detail: i18nService.t('coworkSessionStillRunning'),
-        }));
+        this.handleStillRunningRejection(sessionId, error);
         return;
       }
-      const currentActivity = store.getState().cowork.activityBySessionId[sessionId];
-      store.dispatch(setActivity({
-        sessionId,
-        runId: currentActivity?.runId,
-        stage: CoworkActivityStage.Failed,
-        timestamp: Date.now(),
-      }));
-      store.dispatch(updateSessionStatus({ sessionId, status: 'error' }));
-      this.setCurrentSessionStreaming(sessionId, false, 'stream_error');
-      this.queuedFollowUpCoordinator.handleSessionError(sessionId);
-      // Surface the error as a visible message so the user knows what happened.
-      if (error) {
-        const displayError = classifyError(error);
-        const currentSession = store.getState().cowork.currentSession;
-        const session = currentSession?.id === sessionId ? currentSession : null;
-        if (hasRecentMatchingErrorMessage(session, error, displayError)) {
-          return;
-        }
-        store.dispatch(addMessage({
-          sessionId,
-          message: {
-            id: `error-${Date.now()}`,
-            type: 'assistant',
-            content: displayError,
-            timestamp: Date.now(),
-            metadata: {
-              error,
-              isError: true,
-            },
-          },
-        }));
-      }
+      this.showStreamFailure(sessionId, error);
     });
     this.streamListenerCleanups.push(errorCleanup);
 
@@ -626,6 +648,110 @@ class CoworkService {
 
   private isStillRunningError(error: string): boolean {
     return /session .* is still running/i.test(error);
+  }
+
+  /**
+   * 把一次运行失败落到界面上：终止 activity、置 error 状态、清流式标记，并在
+   * 对话里补一条可见的错误消息。用户明确要求过：报错必须留在对话里看得见，
+   * 不能只弹一个 toast（切模型、刷新都不能把它抹掉）。
+   */
+  private showStreamFailure(sessionId: string, rawError: string, displayOverride?: string): void {
+    const currentActivity = store.getState().cowork.activityBySessionId[sessionId];
+    store.dispatch(setActivity({
+      sessionId,
+      runId: currentActivity?.runId,
+      stage: CoworkActivityStage.Failed,
+      timestamp: Date.now(),
+    }));
+    store.dispatch(updateSessionStatus({ sessionId, status: 'error' }));
+    this.setCurrentSessionStreaming(sessionId, false, 'stream_error');
+    this.queuedFollowUpCoordinator.handleSessionError(sessionId);
+    if (!rawError && !displayOverride) {
+      return;
+    }
+    const displayError = displayOverride ?? classifyError(rawError);
+    const currentSession = store.getState().cowork.currentSession;
+    const session = currentSession?.id === sessionId ? currentSession : null;
+    if (hasRecentMatchingErrorMessage(session, rawError, displayError)) {
+      return;
+    }
+    store.dispatch(addMessage({
+      sessionId,
+      message: {
+        id: `error-${Date.now()}`,
+        type: 'assistant',
+        content: displayError,
+        timestamp: Date.now(),
+        metadata: {
+          error: rawError,
+          isError: true,
+        },
+      },
+    }));
+  }
+
+  /**
+   * 引擎拒绝本次发送（「会话还在跑」）时的处理。原逻辑无条件把界面置回运行中
+   * 再弹一个 toast 就结束 —— 当那个 turn 其实是僵尸（既不结束也不发事件）时，
+   * 用户看到的就是「既不报错也不结束」，永远停在「正在准备请求…」
+   * （2026-09-21 实测卡 1m17s）。现在分两种：
+   *  - 该会话静默超过 STALLED_TURN_SILENCE_MS → 认定卡死：先停掉引擎侧这个
+   *    僵尸 turn（不停的话之后每次发送都会被同样拒绝），再走失败路径把错误
+   *    显示出来，用户可以重试。
+   *  - 否则（刚刚还有事件在流动，属于引擎拒绝并发发送的正常路径）→ 保留原
+   *    运行中语义与排队协调，但把「本次消息未发送」写进对话，不再只靠 toast。
+   */
+  private handleStillRunningRejection(sessionId: string, error: string): void {
+    const lastEventAt = this.lastTurnEventAt.get(sessionId) ?? 0;
+    const silentMs = lastEventAt > 0 ? Date.now() - lastEventAt : Number.POSITIVE_INFINITY;
+    if (silentMs > STALLED_TURN_SILENCE_MS) {
+      this.logDiagnostic(
+        'warn',
+        `session ${sessionId} is still running but silent for ${Number.isFinite(silentMs) ? `${silentMs}ms` : 'an unknown time'}; `
+        + 'stopping the stalled turn and surfacing the failure.',
+      );
+      this.lastTurnEventAt.delete(sessionId);
+      // stop 先落地（清掉 activeTurns 并 abort 网关 run），再展示失败 —— 顺序
+      // 反过来 stop 里的 status='idle' / activity=Completed 会覆盖掉失败态，
+      // 重试入口和红字就都没了。这两个状态是 stop 经 IPC 广播回来的，会晚于
+      // stopSessionRuntime() 的 promise 结算，所以再让一拍等它们落地。
+      void this.stopSessionRuntime(sessionId)
+        .catch((stopError: unknown) => {
+          this.logDiagnostic('warn', `failed to stop the stalled session ${sessionId}.`, stopError);
+        })
+        .finally(() => {
+          setTimeout(() => {
+            this.showStreamFailure(sessionId, error, i18nService.t('coworkTurnStalled'));
+          }, STALLED_TURN_SETTLE_MS);
+        });
+      return;
+    }
+
+    store.dispatch(updateSessionStatus({ sessionId, status: 'running' }));
+    this.setCurrentSessionStreaming(sessionId, true, 'stream_error_still_running');
+    this.queuedFollowUpCoordinator.handleSessionRunning(sessionId);
+    window.dispatchEvent(new CustomEvent('app:showToast', {
+      detail: i18nService.t('coworkSessionStillRunning'),
+    }));
+    const rejectedNotice = i18nService.t('coworkSendRejectedStillRunning');
+    const currentSession = store.getState().cowork.currentSession;
+    const session = currentSession?.id === sessionId ? currentSession : null;
+    if (hasRecentMatchingErrorMessage(session, error, rejectedNotice)) {
+      return;
+    }
+    store.dispatch(addMessage({
+      sessionId,
+      message: {
+        id: `error-${Date.now()}`,
+        type: 'assistant',
+        content: rejectedNotice,
+        timestamp: Date.now(),
+        metadata: {
+          error,
+          isError: true,
+        },
+      },
+    }));
   }
 
   private scheduleContextUsageRefresh(
@@ -1145,7 +1271,10 @@ class CoworkService {
       }));
     }
 
-    const result = await cowork.startSession(options);
+    const result = await cowork.startSession({
+      ...options,
+      manualModelSelection: this.resolveManualModelSelection(),
+    });
     if (result.success && result.session) {
       store.dispatch(addSession(result.session));
       if (result.session.status !== 'running') {
@@ -1258,6 +1387,7 @@ class CoworkService {
       mediaReferences: options.mediaReferences,
       selectedTextSnippets: options.selectedTextSnippets,
       browserAnnotations: options.browserAnnotations,
+      manualModelSelection: this.resolveManualModelSelection(),
     });
     if (!result.success) {
       const currentActivity = store.getState().cowork.activityBySessionId[options.sessionId];
@@ -1383,6 +1513,14 @@ class CoworkService {
     options: CoworkBtwSubmitRequest & {
       displayQuestion?: string;
       selectedTextSnippets?: CoworkSelectedTextSnippet[];
+      /**
+       * 浮窗 composer 在提交瞬间的快照。问题一旦落进浮窗气泡就据此清空草稿
+       * 与胶囊；被拦在气泡之前（API 不可用、重复提交）则原样保留输入。
+       */
+      composerSnapshot?: {
+        draft: string;
+        selectedTextSnippetIds: string[];
+      };
     },
   ): Promise<boolean> {
     const cowork = window.electron?.cowork;
@@ -1432,6 +1570,17 @@ class CoworkService {
       status: CoworkBtwStatus.Pending,
       createdAt,
     }));
+    // 问题已经作为气泡进了浮窗，composer 就该清空 —— 清除不能挂在 IPC 返回
+    // 的 accepted 上：引擎侧拒绝（网关未就绪/会话不可用/run 冲突）同样会走到
+    // 这里，那时 accepted=false，草稿与胶囊会一直留在输入区，看起来像"发出去了
+    // 却没清"。守卫仍会保住用户在等待期间重新输入的内容。
+    if (options.composerSnapshot) {
+      store.dispatch(clearBtwComposerIfUnchanged({
+        sessionId: options.sessionId,
+        expectedDraft: options.composerSnapshot.draft,
+        expectedSelectedTextSnippetIds: options.composerSnapshot.selectedTextSnippetIds,
+      }));
+    }
     this.logDiagnostic(
       'debug',
       `[CoworkBtw] submitting run ${options.runId} for session ${options.sessionId}; chars=${question.length}`,
@@ -2100,6 +2249,22 @@ class CoworkService {
     return false;
   }
 
+  /**
+   * 引擎正在应用配置（config apply / deferred 重启窗口）时，主进程会拒绝
+   * session patch（错误串见 CONFIG_APPLY_BUSY_ERROR 片段）。模型列表一变就会
+   * 开这个窗口，实测十几到二十秒（[ConfigSyncGate] hard-restart latch,
+   * reason=server-models-updated, heldMs≈21s）。
+   *
+   * 一拒了之的后果是用户可见的：切模型 / 切 auto 都被回滚，"当前模型已不可用"
+   * 一直挂着、发送按钮灰着，用户得在窗口过后再手动点一次（2026-09-22 报障：
+   * "后台改模型列表时输入框的内容没办法提交""切换 auto 也不可用"）。
+   * 主进程侧已有 15s 有界等待；它等完仍挂着说明窗口更长，这里继续短间隔重试，
+   * 让"点一次就一定生效"，而不是把窗口期的失败甩给用户。
+   */
+  static readonly CONFIG_APPLY_BUSY_ERROR = 'applying MCP configuration';
+  static readonly CONFIG_APPLY_RETRY_DELAY_MS = 3000;
+  static readonly CONFIG_APPLY_RETRY_MAX_ATTEMPTS = 4;
+
   async patchSession(sessionId: string, patch: OpenClawSessionPatch): Promise<CoworkSession | null> {
     const sessionApi = window.electron?.openclaw?.session;
     if (!sessionApi?.patch) {
@@ -2107,19 +2272,34 @@ class CoworkService {
       return null;
     }
 
-    const result = await sessionApi.patch({ sessionId, patch });
-    if (result.success && result.session) {
-      const currentSessionId = store.getState().cowork.currentSessionId;
-      if (currentSessionId === sessionId) {
-        store.dispatch(setCurrentSession(result.session));
-        this.setCurrentSessionStreaming(sessionId, result.session.status === 'running', 'patch_session_completed');
-        void this.refreshContextUsage(sessionId, { notifyCompaction: false });
+    for (let attempt = 1; ; attempt += 1) {
+      const result = await sessionApi.patch({ sessionId, patch });
+      if (result.success && result.session) {
+        const currentSessionId = store.getState().cowork.currentSessionId;
+        if (currentSessionId === sessionId) {
+          store.dispatch(setCurrentSession(result.session));
+          this.setCurrentSessionStreaming(sessionId, result.session.status === 'running', 'patch_session_completed');
+          void this.refreshContextUsage(sessionId, { notifyCompaction: false });
+        }
+        return result.session;
       }
-      return result.session;
-    }
 
-    console.error('Failed to patch session:', result.error);
-    return null;
+      const busyWindow = typeof result.error === 'string'
+        && result.error.includes(CoworkService.CONFIG_APPLY_BUSY_ERROR);
+      if (busyWindow && attempt < CoworkService.CONFIG_APPLY_RETRY_MAX_ATTEMPTS) {
+        this.logDiagnostic(
+          'info',
+          `session patch for ${sessionId} deferred by engine config apply; retrying (attempt ${attempt + 1}/${CoworkService.CONFIG_APPLY_RETRY_MAX_ATTEMPTS}).`,
+        );
+        await new Promise((resolve) => {
+          setTimeout(resolve, CoworkService.CONFIG_APPLY_RETRY_DELAY_MS);
+        });
+        continue;
+      }
+
+      console.error('Failed to patch session:', result.error);
+      return null;
+    }
   }
 
   async respondToPermission(requestId: string, result: CoworkPermissionResult): Promise<boolean> {

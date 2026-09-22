@@ -1,6 +1,7 @@
 import cronstrue from 'cronstrue/i18n';
 
 import { classifyErrorKey, CoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
+import { localizeCronUnattendedPreamble } from '../../../common/cronUnattendedPreamble';
 import { isScheduledTaskModelUnavailableError } from '../../../scheduledTask/modelUnavailable';
 import type {
   Schedule,
@@ -30,6 +31,21 @@ const LOCAL_PROVIDER_PRECHECK_SKIPPED_RE = /local provider endpoint is not reach
 // 归类成一句可行动的中文提示。
 const CRON_DELIVERY_CHANNEL_REQUIRED_RE = /Channel is required|no configured channels detected/i;
 
+// 引擎的 fail-closed 检查：工作区里出现旧版本遗留的迁移状态文件时，每个 agent
+// turn 都会被拒（openclaw/src/agents/workspace-legacy-state.ts）。原文是一整句
+// 带 CLI 指引的英文（... requires migration for <path>; run openclaw doctor
+// --fix.），用户既看不懂，也不该被要求去跑命令行。用「重启应用」收口——清理
+// 发生在启动时。
+const LEGACY_WORKSPACE_STATE_RE = /Legacy workspace setup state requires migration/i;
+
+// 操作者取消类：暂停/删除任务时，引擎会取消正在跑的那一次运行，并把英文
+// 原因写进 run.error（openclaw/src/cron/service/ops-mutations.ts、
+// active-jobs.ts、"Cancelled by operator." 兜底）。这不是故障而是用户自己的
+// 操作，原文透出只会让人以为任务坏了。历史记录里已落库的英文原文也靠这几条
+// 规则翻回来，所以规则写在展示侧而不是改引擎文案。
+const CRON_JOB_DISABLED_BY_OPERATOR_RE = /cron job disabled by operator/i;
+const CRON_JOB_REMOVED_BY_OPERATOR_RE = /cron job removed by operator|Cancelled by operator/i;
+
 // OpenClaw appends a "Current time: ... (tz)\nReference UTC: ..." block to cron
 // prompts as agent-facing context. Match either line anywhere so display paths
 // can strip it. Display-only.
@@ -38,6 +54,15 @@ const CRON_TIME_CONTEXT_LINES_RE = /^(Current time:|Reference UTC:).*$/gm;
 export function formatScheduledTaskLastError(lastError: string): string {
   if (CRON_DELIVERY_CHANNEL_REQUIRED_RE.test(lastError)) {
     return i18nService.t('scheduledTasksDeliveryChannelRequired');
+  }
+  if (LEGACY_WORKSPACE_STATE_RE.test(lastError)) {
+    return i18nService.t('scheduledTasksLegacyWorkspaceData');
+  }
+  if (CRON_JOB_DISABLED_BY_OPERATOR_RE.test(lastError)) {
+    return i18nService.t('scheduledTasksRunCancelledJobPaused');
+  }
+  if (CRON_JOB_REMOVED_BY_OPERATOR_RE.test(lastError)) {
+    return i18nService.t('scheduledTasksRunCancelled');
   }
   if (LOCAL_PROVIDER_PRECHECK_SKIPPED_RE.test(lastError)) {
     return i18nService.t('scheduledTasksLocalProviderRetrying');
@@ -363,11 +388,15 @@ export function formatElapsedDuration(ms: number): string {
  * "Current time: ... / Reference UTC: ..." context lines that OpenClaw appends to
  * cron prompts before they reach the agent. These are agent-facing metadata, not
  * user-typed content, so they are stripped from every display path. Display-only.
+ *
+ * Also rewrites the unattended-run preamble on runs recorded before that copy was
+ * localized: the English original sits in the stored transcript, so only a
+ * display-side rule can turn it back into Chinese.
  */
 export function stripCronMetadataPrefix(text: string): string {
-  return text
-    .replace(/^\s*\[cron:[^\]\n]*\]\s*/, '')
-    .replace(CRON_TIME_CONTEXT_LINES_RE, '')
+  return localizeCronUnattendedPreamble(
+    text.replace(/^\s*\[cron:[^\]\n]*\]\s*/, '').replace(CRON_TIME_CONTEXT_LINES_RE, ''),
+  )
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 }

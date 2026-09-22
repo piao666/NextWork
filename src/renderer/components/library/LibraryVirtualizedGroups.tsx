@@ -78,8 +78,15 @@ type LibraryVirtualRow =
       group: LibrarySessionGroup;
     };
 
-const GRID_MIN_CARD_WIDTH_PX = 240;
-const GRID_GAP_PX = 12;
+export const GRID_MIN_CARD_WIDTH_PX = 220;
+export const GRID_GAP_PX = 12;
+
+// Single source of truth for the rendered grid: `getLibraryGridColumnCount`
+// re-implements the auto-fill track sizing of this template, so both must be
+// derived from the same two constants. Drift between them makes the
+// virtualized row chunks disagree with the columns CSS actually lays out.
+export const LIBRARY_GRID_TEMPLATE_COLUMNS =
+  `repeat(auto-fill, minmax(min(100%, ${GRID_MIN_CARD_WIDTH_PX}px), 1fr))`;
 
 export const getLibraryGridColumnCount = (width: number): number => Math.max(
   1,
@@ -158,8 +165,9 @@ const getEstimatedRowHeight = (
   return row.last && !row.hasDisclosure ? 288 : 260;
 };
 
-const GRID_STYLE: React.CSSProperties = {
-  gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 240px), 264px))',
+export const LIBRARY_GRID_STYLE: React.CSSProperties = {
+  gridTemplateColumns: LIBRARY_GRID_TEMPLATE_COLUMNS,
+  gap: GRID_GAP_PX,
 };
 
 const DISCLOSURE_BUTTON_CLASS = 'library-disclosure-button inline-flex min-h-8 items-center justify-center gap-[7px] rounded-[9px] border px-[11px] py-[5px] text-xs disabled:cursor-not-allowed disabled:opacity-60';
@@ -426,8 +434,8 @@ const LibraryVirtualizedGroups: React.FC<{
                 <div
                   className={viewMode === LibraryViewMode.List
                     ? `border-b border-border ${row.first ? 'border-t' : ''}`
-                    : 'grid justify-start gap-3'}
-                  style={viewMode === LibraryViewMode.Grid ? GRID_STYLE : undefined}
+                    : 'grid justify-start'}
+                  style={viewMode === LibraryViewMode.Grid ? LIBRARY_GRID_STYLE : undefined}
                 >
                   {row.items.map(renderItem)}
                 </div>

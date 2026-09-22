@@ -28,9 +28,9 @@ import Modal from './common/Modal';
 import { CoworkUiEvent } from './cowork/constants';
 import CoworkSearchModal from './cowork/CoworkSearchModal';
 import { WebpLogo } from './EnterpriseLogo';
-import Cog6ToothIcon from './icons/Cog6ToothIcon';
-import SidebarAgentsIcon from './icons/SidebarAgentsIcon';
+import SidebarMenuIcon, { SidebarMenuIconName } from './icons/SidebarMenuIcon';
 import SidebarToggleIcon from './icons/SidebarToggleIcon';
+import SkillSelectionIcon from './icons/SkillSelectionIcon';
 // [网站功能已注释] 联系人侧边栏入口隐藏站点管理
 // import SidebarSitesIcon from './icons/SidebarSitesIcon';
 import TrashIcon from './icons/TrashIcon';
@@ -44,6 +44,8 @@ interface SidebarProps {
   appVersion?: string;
   activeView: 'cowork' | 'skills' | 'scheduledTasks' | 'kits' | 'mcp' | 'agents' | 'sites' | 'library';
   onShowSkills: () => void;
+  onShowMcp: () => void;
+  onShowKits: () => void;
   onShowCowork: () => void;
   onShowScheduledTasks: () => void;
 onShowLibrary: () => void;
@@ -140,19 +142,10 @@ const SidebarPromoStar: React.FC<{ className?: string; idPrefix: string }> = ({
 
 const normalizeAgentId = (agentId?: string | null) => agentId?.trim() || AgentId.Main;
 const sidebarNavItemClassName =
-  'w-full inline-flex h-7 items-center gap-2 rounded-md px-1.5 text-left text-sm font-normal text-foreground transition-colors hover:bg-[rgba(5,19,62,0.08)] dark:hover:bg-[rgba(255,255,255,0.08)]';
+  'w-[calc(100%-12px)] ml-[6px] mr-[6px] inline-flex h-7 items-center gap-2 rounded-md px-1.5 text-left text-[14px] font-normal text-foreground transition-colors hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-[rgba(255,255,255,0.08)]';
 const activeSidebarNavItemClassName =
-  `${sidebarNavItemClassName} bg-[rgba(5,19,62,0.08)] font-medium hover:bg-[rgba(5,19,62,0.08)] dark:bg-[rgba(255,255,255,0.08)] dark:hover:bg-[rgba(255,255,255,0.08)]`;
-const sidebarMenuIconStyle: React.CSSProperties = {
-  alignItems: 'center',
-  color: '#3A3A3A',
-  display: 'inline-flex',
-  fontSize: 14,
-  height: 14,
-  justifyContent: 'center',
-  lineHeight: '14px',
-  width: 14,
-};
+  `${sidebarNavItemClassName} bg-[#E1E3E8] font-medium hover:bg-[#E1E3E8] dark:bg-[rgba(255,255,255,0.08)] dark:hover:bg-[rgba(255,255,255,0.08)]`;
+const sidebarMenuIconClassName = 'h-3.5 w-3.5 shrink-0 text-[#3A3A3A] dark:text-foreground';
 const sidebarBottomIconButtonClassName =
   'inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-foreground/80 transition-colors hover:bg-black/[0.03] dark:hover:bg-white/[0.04]';
 
@@ -228,6 +221,8 @@ const Sidebar: React.FC<SidebarProps> = ({
   onShowSettings,
   activeView,
   onShowSkills,
+  onShowMcp,
+  onShowKits,
   onShowCowork,
   onShowScheduledTasks,
   onShowAgents,
@@ -277,6 +272,7 @@ const Sidebar: React.FC<SidebarProps> = ({
   const [isRecharging, setIsRecharging] = useState(false);
   const [isRechargeHovered, setIsRechargeHovered] = useState(false);
   const [showLoginPromoTip, setShowLoginPromoTip] = useState(true);
+  const [skillsMenuPosition, setSkillsMenuPosition] = useState<{ left: number; top: number } | null>(null);
   const [isLoginPromoTipFading, setIsLoginPromoTipFading] = useState(false);
   const isResizingRef = useRef(false);
   const resizeStartXRef = useRef(0);
@@ -284,9 +280,18 @@ const Sidebar: React.FC<SidebarProps> = ({
   const agentScrollContainerRef = useRef<HTMLDivElement>(null);
   const userMenuTriggerRef = useRef<HTMLDivElement>(null);
   const userMenuCardRef = useRef<HTMLDivElement>(null);
+  const skillsMenuTriggerRef = useRef<HTMLButtonElement>(null);
   const showLoginPromo = !hideLogin && !isAuthLoading && !isLoggedIn;
   const shouldShowLoginPromoTip = showLoginPromo && showLoginPromoTip;
   const shouldReserveLoginPromoTipSpace = shouldShowLoginPromoTip;
+  const showSkillsMenu = useCallback(() => {
+    const rect = skillsMenuTriggerRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    setSkillsMenuPosition({
+      left: Math.min(window.innerWidth - 168, Math.max(8, rect.right - 29)),
+      top: Math.min(window.innerHeight - 138, Math.max(8, rect.top)),
+    });
+  }, []);
   const batchSelectableKeySet = useMemo(
     () => new Set(batchSelectableItems.map((item) => item.key)),
     [batchSelectableItems],
@@ -762,7 +767,7 @@ const Sidebar: React.FC<SidebarProps> = ({
           transitionDuration: `${SIDEBAR_COLLAPSE_TRANSITION_MS}ms`,
         }}
       >
-      <div className={showHeaderRow ? 'pb-4' : 'pb-4 pt-4'}>
+      <div className={showHeaderRow ? 'pb-4' : 'pb-4 pt-[46px]'}>
         {showHeaderRow && (
           <div className="draggable sidebar-header-drag h-[78px] px-3 pt-5">
             <div className={`flex h-4 items-center justify-end gap-2 ${isMac ? 'pl-[68px]' : ''}`}>
@@ -803,7 +808,7 @@ const Sidebar: React.FC<SidebarProps> = ({
             </div>
           </div>
         )}
-        <div className={`space-y-0.5 px-3 ${showHeaderRow ? 'mt-4' : ''}`}>
+        <div className={`space-y-0.5 px-[10px] ${showHeaderRow ? 'mt-4' : ''}`}>
           <button
             type="button"
             data-onboarding-target="new-task"
@@ -813,7 +818,7 @@ const Sidebar: React.FC<SidebarProps> = ({
             }}
             className={sidebarNavItemClassName}
           >
-            <i className="iconfont icon-NW_icon_xinjian shrink-0" style={sidebarMenuIconStyle} aria-hidden="true" />
+            <SidebarMenuIcon name={SidebarMenuIconName.NewTask} className={sidebarMenuIconClassName} />
             {i18nService.t('newChat')}
           </button>
           <button
@@ -826,22 +831,67 @@ const Sidebar: React.FC<SidebarProps> = ({
             className={activeView === 'scheduledTasks' ? activeSidebarNavItemClassName : sidebarNavItemClassName}
             aria-current={activeView === 'scheduledTasks' ? 'page' : undefined}
           >
-            <i className="iconfont icon-NW_icon_dingshi shrink-0" style={sidebarMenuIconStyle} aria-hidden="true" />
+            <SidebarMenuIcon name={SidebarMenuIconName.ScheduledTask} className={sidebarMenuIconClassName} />
             {i18nService.t('scheduledTasks')}
           </button>
-          <button
-            type="button"
-            onClick={() => {
-              reportSidebarAction('open_skills', { activeView, isCollapsed });
-              setIsSearchOpen(false);
-              onShowSkills();
+          <div
+            className="relative mt-1"
+            onMouseEnter={showSkillsMenu}
+            onMouseLeave={() => setSkillsMenuPosition(null)}
+            onFocus={showSkillsMenu}
+            onBlur={(event) => {
+              if (!event.currentTarget.contains(event.relatedTarget)) {
+                setSkillsMenuPosition(null);
+              }
             }}
-            className={`${activeView === 'skills' || activeView === 'mcp' || activeView === 'kits' ? activeSidebarNavItemClassName : sidebarNavItemClassName} h-[30px] mt-1`}
-            aria-current={activeView === 'skills' || activeView === 'mcp' || activeView === 'kits' ? 'page' : undefined}
           >
-            <i className="iconfont icon-NW_icon_jineng shrink-0" style={sidebarMenuIconStyle} aria-hidden="true" />
-            <span className="min-w-0 truncate">{i18nService.t('skillsAndConnectors')}</span>
-          </button>
+            <button
+              ref={skillsMenuTriggerRef}
+              type="button"
+              onClick={() => {
+                reportSidebarAction('open_skills', { activeView, isCollapsed });
+                setIsSearchOpen(false);
+                onShowSkills();
+              }}
+              className={`${activeView === 'skills' || activeView === 'mcp' || activeView === 'kits' ? activeSidebarNavItemClassName : sidebarNavItemClassName} h-[30px]`}
+              aria-current={activeView === 'skills' || activeView === 'mcp' || activeView === 'kits' ? 'page' : undefined}
+              aria-haspopup="menu"
+              aria-expanded={skillsMenuPosition !== null}
+            >
+              <SkillSelectionIcon className={sidebarMenuIconClassName} />
+              <span className="min-w-0 truncate">{i18nService.t('skillsAndConnectors')}</span>
+            </button>
+            {skillsMenuPosition && (
+              <div
+                role="menu"
+                className="fixed z-[60] h-[130px] w-40 rounded-lg border border-[#E1E3E8] bg-white p-2 shadow-lg dark:border-border dark:bg-surface"
+                style={{ left: skillsMenuPosition.left, top: skillsMenuPosition.top }}
+              >
+                {[
+                  { key: 'skills', label: i18nService.t('skills'), icon: 'icon-NW_icon_jineng', action: onShowSkills },
+                  { key: 'mcp', label: i18nService.t('connectors'), icon: 'icon-NW_icon_lianjieqi', action: onShowMcp },
+                  { key: 'kits', label: i18nService.t('kits'), icon: 'icon-NW_icon_zhuanjiataojian', action: onShowKits },
+                ].map((item) => (
+                  <button
+                    key={item.key}
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setIsSearchOpen(false);
+                      setSkillsMenuPosition(null);
+                      item.action();
+                    }}
+                    className={`flex h-[38px] w-36 items-center gap-2 rounded-lg px-2 text-left text-[13px] text-[#181818] transition-colors hover:bg-[#F3F4F6] dark:text-foreground dark:hover:bg-white/[0.08] ${
+                      activeView === item.key ? 'bg-[#F3F4F6] dark:bg-white/[0.08]' : ''
+                    }`}
+                  >
+                    <i className={`iconfont ${item.icon} inline-flex h-3.5 w-3.5 items-center justify-center`} aria-hidden="true" />
+                    <span>{item.label}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
           <button
             type="button"
             onClick={() => {
@@ -853,7 +903,7 @@ const Sidebar: React.FC<SidebarProps> = ({
             style={{ paddingRight: 0 }}
             aria-current={activeView === 'agents' ? 'page' : undefined}
           >
-            <SidebarAgentsIcon className="h-4 w-4 shrink-0" />
+            <SidebarMenuIcon name={SidebarMenuIconName.DigitalEmployee} className={sidebarMenuIconClassName} />
             {i18nService.t('myAgents')}
             <span
               className="ml-auto shrink-0 text-[11px] font-normal text-[#7E7E7E]"
@@ -887,7 +937,7 @@ const Sidebar: React.FC<SidebarProps> = ({
             className={activeView === 'library' ? activeSidebarNavItemClassName : sidebarNavItemClassName}
             aria-current={activeView === 'library' ? 'page' : undefined}
           >
-            <i className="iconfont icon-NW_icon_wenjian1 shrink-0" style={sidebarMenuIconStyle} aria-hidden="true" />
+            <SidebarMenuIcon name={SidebarMenuIconName.File} className={sidebarMenuIconClassName} />
             <span className="min-w-0 truncate">{i18nService.t('librarySidebarTitle')}</span>
           </button>
         </div>
@@ -1005,18 +1055,18 @@ const Sidebar: React.FC<SidebarProps> = ({
         </div>
       ) : (
         <div
-          className={`pb-2.5 transition-[padding-top] duration-200 ease-out ${
+          className={`pb-6 transition-[padding-top] duration-200 ease-out ${
             shouldReserveLoginPromoTipSpace ? 'pt-3.5' : 'pt-2'
           }`}
         >
-          <div className="flex items-end pl-3 pr-2 pt-1">
+          <div className="flex items-center pl-5 pr-2 pt-1">
             {!hideLogin && (
               <div className="relative min-w-0 flex-1">
                 {isLoggedIn && userInfo ? (
                   <>
                     <div
                       ref={userMenuTriggerRef}
-                      className="flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 transition-colors hover:bg-black/[0.03] dark:hover:bg-white/[0.04]"
+                      className="flex cursor-pointer items-center gap-2 rounded-lg py-2 pr-2"
                       onClick={() => {
                         void handleUserMenuClick();
                       }}
@@ -1024,14 +1074,16 @@ const Sidebar: React.FC<SidebarProps> = ({
                       <WebpLogo
                         iconUrl={logoUrl}
                         className="rounded-lg"
-                        style={{ width: 36, height: 36, objectFit: 'contain' }}
+                        style={{ width: 32, height: 32, objectFit: 'contain' }}
                       />
                       <div className="min-w-0 flex-1">
-                        <div className="truncate text-sm font-medium text-foreground">
+                        <div className="truncate text-[13px] font-medium leading-[18px] text-[#181818] dark:text-foreground">
                           {userInfo.userName || userInfo.nickname || i18nService.t('user')}
                         </div>
                         {userInfo.role && (
-                          <div className="mt-0.5 truncate text-xs text-secondary">{userInfo.role}</div>
+                          <div className="mt-0.5 truncate text-[11px] leading-3 text-[#797979] dark:text-secondary">
+                            {userInfo.role}
+                          </div>
                         )}
                       </div>
                     </div>
@@ -1241,7 +1293,11 @@ const Sidebar: React.FC<SidebarProps> = ({
                 className={sidebarBottomIconButtonClassName}
                 aria-label={i18nService.t('settings')}
               >
-                <Cog6ToothIcon className="h-4 w-4 shrink-0" />
+                <i
+                  className="iconfont icon-Nw_icon_jinengguanli h-5 w-5 shrink-0"
+                  style={{ color: '#6B6B6B', fontSize: 20, lineHeight: 1 }}
+                  aria-hidden="true"
+                />
               </button>
             </div>
           </div>

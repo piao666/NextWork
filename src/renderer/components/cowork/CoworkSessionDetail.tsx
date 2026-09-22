@@ -26,6 +26,7 @@ import {
   resolveCoworkBtwSelectedTextSnippets,
 } from '../../../shared/cowork/btw';
 import {
+  ASK_USER_QUESTION_TOOL_NAME,
   CoworkActivityStage,
   CoworkOnboardingMessageKind,
 } from '../../../shared/cowork/constants';
@@ -60,6 +61,7 @@ import { copyTextToClipboard } from '../../services/clipboard';
 import { configService, ConfigServiceEvent } from '../../services/config';
 import { coworkService } from '../../services/cowork';
 import { i18nService } from '../../services/i18n';
+import { resolveOpenClawModelRef } from '../../utils/openclawModelRef';
 import { getInstalledKitSkillIds } from '../../services/kitCapability';
 import { readLocalServiceProjectDirectoryCandidate } from '../../services/localServiceProjectDirectoryCache';
 import { RootState } from '../../store';
@@ -69,6 +71,7 @@ import {
   selectCurrentActivityTimeline,
   selectCurrentMessagesLength,
   selectCurrentSession,
+  selectFirstCurrentSessionPendingPermission,
   selectIsStreaming,
   selectLastMessageContent,
   selectRemoteManaged,
@@ -96,7 +99,6 @@ import {
 } from '../../store/slices/artifactSlice';
 import {
   addDraftSelectedTextSnippet,
-  clearBtwComposerIfUnchanged,
   clearBtwEntries,
   closeBtwThread,
   openBtwThread,
@@ -104,7 +106,9 @@ import {
   setBtwDraft,
   setBtwSelectedTextSnippets,
   setDraftCollaborationMode,
+  setActivity,
   setPlanConfirmationAwaiting,
+  setStreaming,
   setPlanConfirmationHandled,
 } from '../../store/slices/coworkSlice';
 import { setActiveKitIds } from '../../store/slices/kitSlice';
@@ -149,6 +153,7 @@ import FileTypeIcon from '../icons/fileTypes/FileTypeIcon';
 import SidebarToggleIcon from '../icons/SidebarToggleIcon';
 import SubagentIcon from '../icons/SubagentIcon';
 import MarkdownContent from '../MarkdownContent';
+import type { AgentSelectorOption } from './AgentContextAvatar';
 import AssistantTurnBlock, { ContextCompactionDivider } from './AssistantTurnBlock';
 import { type CoworkOpenShareOptionsEventDetail, CoworkUiEvent } from './constants';
 import ContextUsageIndicator from './ContextUsageIndicator';
@@ -163,8 +168,11 @@ import {
   isWheelScrollingAwayFromBottom,
   shouldAutoScrollForPosition,
 } from './conversationScrollPolicy';
+import { resolveActiveCoworkError, type ActiveCoworkError } from './coworkActiveError';
 import CoworkBtwFloatingPanel from './CoworkBtwFloatingPanel';
+import CoworkModelErrorNotice from './CoworkModelErrorNotice';
 import CoworkPromptInput, { type CoworkPromptInputRef } from './CoworkPromptInput';
+import CoworkQuestionWizard from './CoworkQuestionWizard';
 import LazyRenderTurn, { clearHeightCache } from './LazyRenderTurn';
 import {
   buildConversationTurns,
@@ -188,6 +196,8 @@ import {
   type CoworkTextExportFormat as CoworkTextExportFormatValue,
   mergeCoworkTextExportMessages,
 } from './sessionExport';
+import type { StyleDebugPayload } from './styleDebugSession';
+import { useStyleDebugState } from './StyleDebugToggle';
 import SubagentTurnLinks from './SubagentTurnLinks';
 import UserMessageContent from './UserMessageContent';
 import UserMessageItem from './UserMessageItem';
@@ -216,6 +226,11 @@ interface CoworkSessionDetailProps {
    * "环境准备中"面板（冷启动 20～40 秒，只转圈会被当成卡死）。
    */
   enginePreparing?: boolean;
+  /**
+   * 样式调试假会话（仅开发环境由 CoworkView 注入）。非空时下面所有会话数据
+   * 都改读它，且真实副作用链路（发送/拉取/写盘）整体旁路。
+   */
+  debugPayload?: StyleDebugPayload | null;
 }
 
 const VISIBLE_ACTIVITY_STAGES = new Set<CoworkActivityStage>([
@@ -1255,6 +1270,39 @@ const ARTIFACT_FILE_LOAD_RETRY_DELAY_MS = 1_000;
 const ARTIFACT_FILE_LOAD_RETRY_LIMIT = 5;
 const POST_PARENT_SUBAGENT_REFRESH_DELAYS_MS = [500, 2_000, 5_000] as const;
 
+// 内置浏览器支持多标签页：每个标签页各自保留地址、URL、本地服务上下文与 HTML 预览会话，
+// 面板侧那份单例状态始终是"当前激活标签页"的镜像。
+type CoworkBrowserTabSnapshot = {
+  address: string;
+  url: string;
+  title: string;
+  localServiceContext: BrowserLocalServiceContext | null;
+  htmlPreviewArtifactId: string | null;
+  htmlPreviewSessionId: string | null;
+  htmlPreviewUrl: string | null;
+};
+
+type CoworkBrowserTab = {
+  id: string;
+  snapshot: CoworkBrowserTabSnapshot;
+};
+
+const createEmptyBrowserTabSnapshot = (): CoworkBrowserTabSnapshot => ({
+  address: '',
+  url: '',
+  title: '',
+  localServiceContext: null,
+  htmlPreviewArtifactId: null,
+  htmlPreviewSessionId: null,
+  htmlPreviewUrl: null,
+});
+
+let browserTabSequence = 0;
+const createBrowserTabId = (): string => {
+  browserTabSequence += 1;
+  return `browser-tab-${browserTabSequence}`;
+};
+
 const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   onManageSkills,
   onManageKits,
@@ -1268,14 +1316,31 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   onRestorePermission,
   onRespondToPermission,
   enginePreparing = false,
+  debugPayload = null,
 }) => {
   const dispatch = useDispatch();
   const isMac = window.electron?.platform === 'darwin';
   const isWindows = window.electron?.platform === 'win32';
-  const currentSession = useSelector(selectCurrentSession);
-  const isStreaming = useSelector(selectIsStreaming);
-  const currentActivity = useSelector(selectCurrentActivity);
-  const currentActivityTimeline = useSelector(selectCurrentActivityTimeline);
+  // 样式调试：selector 照常无条件调用（hook 顺序不变），只把结果换成假会话数据。
+  const reduxCurrentSession = useSelector(selectCurrentSession);
+  const reduxIsStreaming = useSelector(selectIsStreaming);
+  const reduxCurrentActivity = useSelector(selectCurrentActivity);
+  const reduxActivityTimeline = useSelector(selectCurrentActivityTimeline);
+  const debugActive = debugPayload !== null;
+  const currentSession = debugPayload?.session ?? reduxCurrentSession;
+  const isStreaming = debugPayload ? debugPayload.isStreaming : reduxIsStreaming;
+  const currentActivity = debugPayload ? null : reduxCurrentActivity;
+  const currentActivityTimeline = debugPayload ? debugPayload.activityTimeline : reduxActivityTimeline;
+  // 「需要用户确认」的提问不再走 App 的浮层弹窗，改内联在对话流末尾（见 renderConversationTurns 之后）。
+  // 只有 ask_user_question 这一类进来；执行权限（Bash 审批那类）仍归 App 的 CoworkPermissionModal。
+  const pendingQuestionPermission = useSelector(selectFirstCurrentSessionPendingPermission);
+  const styleDebug = useStyleDebugState();
+  const debugQuestionPermission = styleDebug.permissionRequest;
+  const setDebugPermissionKind = styleDebug.setPermissionKind;
+  const questionPermission = debugQuestionPermission
+    ?? (pendingQuestionPermission?.toolName === ASK_USER_QUESTION_TOOL_NAME
+      ? pendingQuestionPermission
+      : null);
   const [subagents, setSubagents] = useState<SubagentSessionSummary[]>([]);
   const [subagentsLoading, setSubagentsLoading] = useState(false);
   const [selectedSubagent, setSelectedSubagent] = useState<SubagentSessionSummary | null>(null);
@@ -1285,6 +1350,10 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const messagesLength = useSelector(selectCurrentMessagesLength);
   const agents = useSelector((state: RootState) => state.agent.agents);
   const sessionAgent = currentSession?.agentId ? agents.find(a => a.id === currentSession.agentId) : undefined;
+  // 回复区头部行：数字员工会话显示员工名+头像，其余显示「企业AI工作台」+主头像。
+  // agents 未加载完成时短暂落到默认名，加载完成后随 redux 更新自动纠正。
+  const assistantHeaderAgent: AgentSelectorOption = sessionAgent
+    ?? { id: AgentId.Main, name: '', icon: '', enabled: true };
   const coworkConfig = useSelector(selectCoworkConfig);
   // 回显规则与首页一致：
   //  - 本会话历史选中的目录(cwd)最高优先，回切对话能闭环回显之前选的文件；
@@ -1312,7 +1381,8 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       if (agentId === AgentId.Main) {
         // 主 agent：会话内改文件夹只落在当前会话本身（回切/继续都读会话 cwd），
         // 不回写 agent 的默认工作目录，避免设置面板的默认被会话改动覆盖。
-        if (sessionId) {
+        // 样式调试态：假会话不写库。
+        if (sessionId && !debugActive) {
           void coworkService.updateSessionCwd(sessionId, dir);
         }
       } else if (agentId) {
@@ -1320,7 +1390,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
         void agentService.updateAgent(agentId, { workingDirectory: dir });
       }
     },
-    [currentSession?.agentId, currentSession?.id],
+    [currentSession?.agentId, currentSession?.id, debugActive],
   );
   const skills = useSelector((state: RootState) => state.skill.skills);
   const activeSkillIds = useSelector((state: RootState) => state.skill.activeSkillIds);
@@ -1365,7 +1435,11 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     currentSession?.id ? state.cowork.contextMaintenanceSessionIds.includes(currentSession.id) : false
   );
   const isContextBusy = isContextCompacting || isContextMaintenance;
-  const hasRunningSubagents = subagents.some(subagent => subagent.status === 'running');
+  // 样式调试态：假会话的「运行中」子代理只用于展示样式，不该把会话顶成 busy
+  // （否则「已完成」档也会一直显示打字点）。redux 里残留的 running 子代理同理。
+  const hasRunningSubagents = debugActive
+    ? false
+    : subagents.some(subagent => subagent.status === 'running');
   // OpenClaw can complete the parent session after sessions_yield while a
   // delegated subagent is still working. Keep the UI active until that child
   // reaches a terminal state, without changing the persisted parent status.
@@ -1407,6 +1481,25 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     scrollToBottomSettleTimersRef.current.forEach(timer => clearTimeout(timer));
     scrollToBottomSettleTimersRef.current = [];
   }, []);
+
+  // 提问卡片的回执：假请求（样式调试）没有对应的引擎挂起项，提交只当作收起卡片。
+  const handleQuestionPermissionResponse = useCallback(async (result: CoworkPermissionResult) => {
+    if (debugQuestionPermission) {
+      setDebugPermissionKind(null);
+      return true;
+    }
+    if (!questionPermission) return false;
+    return coworkService.respondToPermission(questionPermission.requestId, result);
+  }, [debugQuestionPermission, questionPermission, setDebugPermissionKind]);
+
+  // 卡片是对话流的最后一块：新提问到达时滚到底，否则用户停在上面就看不见它。
+  const questionPermissionRequestId = questionPermission?.requestId;
+  useEffect(() => {
+    if (!questionPermissionRequestId) return;
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    container.scrollTo({ top: container.scrollHeight, behavior: 'smooth' });
+  }, [questionPermissionRequestId]);
 
   const updateShouldAutoScroll = useCallback((enabled: boolean) => {
     shouldAutoScrollRef.current = enabled;
@@ -1471,6 +1564,8 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const sessionId = currentSession?.id;
   const handleGoalCommand = useCallback((command: string) => {
     if (!currentSession?.id) return Promise.resolve(false);
+    // 样式调试态：假会话不发真实 goal 命令。
+    if (debugActive) return Promise.resolve(false);
     const goalAction = command.split(/\s+/, 2)[1] ?? 'unknown';
     console.debug(`[CoworkGoal] dispatching goal command action=${goalAction} for session ${currentSession.id}.`);
     return coworkService.runGoalCommand({
@@ -1484,7 +1579,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
         void coworkService.refreshContextUsage(currentSession.id, { notifyCompaction: false });
       }
     });
-  }, [currentSession?.id]);
+  }, [currentSession?.id, debugActive]);
   const latestProposedPlan = useMemo(
     () => currentSession ? findLatestProposedPlan(currentSession.messages) : null,
     [currentSession],
@@ -1708,14 +1803,18 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       params: getConversationControlAnalyticsParams(),
     });
     setShowCompactConfirm(false);
+    // 样式调试态：假会话不触发真实压缩。
+    if (debugActive) return;
     void coworkService.compactContext(currentSession.id);
-  }, [currentSession?.id, getConversationControlAnalyticsParams]);
+  }, [currentSession?.id, getConversationControlAnalyticsParams, debugActive]);
 
   const handleForkMessage = useCallback((messageId: string) => {
     if (!currentSession?.id) {
       console.warn('[CoworkFork] message fork was ignored because no session is selected');
       return;
     }
+    // 样式调试态：假会话不做真实分叉。
+    if (debugActive) return;
     if (isStreaming || currentSession.status === CoworkSessionStatusValue.Running) {
       window.dispatchEvent(new CustomEvent('app:showToast', {
         detail: i18nService.t('coworkForkRunningBlocked'),
@@ -1729,7 +1828,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       sessionId: currentSession.id,
       forkedFromMessageId: messageId,
     });
-  }, [currentSession?.id, currentSession?.status, isStreaming]);
+  }, [currentSession?.id, currentSession?.status, isStreaming, debugActive]);
 
   const handleConfirmPlan = useCallback(async (messageId: string) => {
     if (!currentSession?.id || !latestProposedPlan || latestProposedPlan.messageId !== messageId) return;
@@ -1930,6 +2029,8 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
 
   const handleSubmitBtwDraft = useCallback(() => {
     if (!btwThread || !currentSession?.id) return;
+    // 样式调试态：假会话不发真实旁路提问。
+    if (debugActive) return;
     const selectedTextSnippets = btwThread.selectedTextSnippets ?? [];
     const displayQuestion = normalizeCoworkBtwQuestion(btwThread.draft);
     const composerQuestion = buildCoworkBtwComposerQuestion(
@@ -1961,15 +2062,14 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       displayQuestion,
       selectedTextSnippets,
       runId,
-    }).then((accepted) => {
-      if (!accepted) return;
-      dispatch(clearBtwComposerIfUnchanged({
-        sessionId,
-        expectedDraft: btwThread.draft,
-        expectedSelectedTextSnippetIds: selectedTextSnippets.map(snippet => snippet.id),
-      }));
+      // 清除交给 service，在问题落进浮窗气泡之后执行：引擎侧拒绝（网关未就绪、
+      // 会话不可用、run 冲突）时同样要清，挂在 accepted 上会让草稿与胶囊滞留。
+      composerSnapshot: {
+        draft: btwThread.draft,
+        selectedTextSnippetIds: selectedTextSnippets.map(snippet => snippet.id),
+      },
     });
-  }, [btwThread, currentSession?.id, dispatch]);
+  }, [btwThread, currentSession?.id, debugActive]);
 
   const handleLocateSelectedText = useCallback((sourceMessageId: string) => {
     const container = scrollContainerRef.current;
@@ -2011,6 +2111,8 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const [isArtifactPanelTransitioning, setIsArtifactPanelTransitioning] = useState(false);
   const [isFileListPreviewTabOpen, setIsFileListPreviewTabOpen] = useState(isPanelOpen);
   const [isBrowserPreviewTabOpen, setIsBrowserPreviewTabOpen] = useState(false);
+  const [browserPreviewTabs, setBrowserPreviewTabs] = useState<CoworkBrowserTab[]>([]);
+  const [activeBrowserPreviewTabId, setActiveBrowserPreviewTabId] = useState<string | null>(null);
   const [isAgentBrowserPreviewTabOpen, setIsAgentBrowserPreviewTabOpen] = useState(false);
   const [browserDisplayMode, setBrowserDisplayMode] = useState(
     () => normalizeBrowserWebAccessConfig(
@@ -2024,7 +2126,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const [activeSpecialPreviewTab, setActiveSpecialPreviewTab] = useState<ArtifactSpecialTab>(ArtifactSpecialTab.FileList);
   const [browserPreviewAddress, setBrowserPreviewAddress] = useState('');
   const [browserPreviewUrl, setBrowserPreviewUrl] = useState('');
-  const [browserPreviewTitle, setBrowserPreviewTitle] = useState('');
+  const [, setBrowserPreviewTitle] = useState('');
   const [browserLocalServiceContext, setBrowserLocalServiceContext] =
     useState<BrowserLocalServiceContext | null>(null);
   const [localServiceDeploymentRequest, setLocalServiceDeploymentRequest] =
@@ -2046,7 +2148,9 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const [steerPreviewPortalTarget, setSteerPreviewPortalTarget] = useState<HTMLDivElement | null>(null);
   const previousArtifactPanelOpenRef = useRef(isPanelOpen);
   const fileListPreviewTabOpenBySessionRef = useRef<Record<string, boolean>>({});
-  const browserPreviewTabOpenBySessionRef = useRef<Record<string, boolean>>({});
+  const browserPreviewTabsBySessionRef = useRef<Record<string, CoworkBrowserTab[]>>({});
+  const activeBrowserPreviewTabIdBySessionRef = useRef<Record<string, string | null>>({});
+  const activeBrowserPreviewTabIdRef = useRef<string | null>(null);
   const agentBrowserPreviewTabOpenBySessionRef = useRef<Record<string, boolean>>({});
   const unreadAgentBrowserActivityBySessionRef = useRef<Record<string, boolean>>({});
   const subagentPreviewTabOpenBySessionRef = useRef<Record<string, boolean>>({});
@@ -2057,9 +2161,9 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const browserPreviewUrlBySessionRef = useRef<Record<string, string>>({});
   const browserPreviewTitleBySessionRef = useRef<Record<string, string>>({});
   const browserLocalServiceContextBySessionRef = useRef<Record<string, BrowserLocalServiceContext>>({});
-  const browserHtmlPreviewArtifactIdBySessionRef = useRef<Record<string, string>>({});
-  const browserHtmlPreviewSessionIdBySessionRef = useRef<Record<string, string>>({});
-  const browserHtmlPreviewUrlBySessionRef = useRef<Record<string, string>>({});
+  const browserHtmlPreviewArtifactIdByTabRef = useRef<Record<string, string>>({});
+  const browserHtmlPreviewSessionIdByTabRef = useRef<Record<string, string>>({});
+  const browserHtmlPreviewUrlByTabRef = useRef<Record<string, string>>({});
   const browserHtmlPreviewRequestIdRef = useRef(0);
   const localServiceDeploymentRequestIdRef = useRef(0);
   const artifactAddButtonRef = useRef<HTMLButtonElement>(null);
@@ -2068,9 +2172,11 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const contentRowRef = useRef<HTMLDivElement>(null);
   const promptInputAreaRef = useRef<HTMLDivElement>(null);
   const promptContentAnchorRef = useRef<HTMLDivElement>(null);
-  const rawSessionArtifacts = useSelector((state: RootState) =>
+  // 样式调试：selector 照常无条件调用，数据源换成假产物（假会话 id 不在 redux 里）。
+  const reduxSessionArtifacts = useSelector((state: RootState) =>
     sessionId ? state.artifact.artifactsBySession[sessionId] ?? EMPTY_ARTIFACTS : EMPTY_ARTIFACTS
   );
+  const rawSessionArtifacts = debugPayload?.artifacts ?? reduxSessionArtifacts;
   const sessionArtifacts = useMemo(
     () => dedupeArtifactsForDisplay(
       rawSessionArtifacts,
@@ -2091,9 +2197,10 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       .filter((item): item is { tab: typeof artifactPreviewTabs[number]; artifact: Artifact } => Boolean(item.artifact));
   }, [artifactPreviewTabs, sessionArtifacts]);
   const shouldPinArtifactAddTab = artifactTabsIsOverflowing || artifactTabsCanScrollLeft || artifactTabsCanScrollRight;
-  const browserPreviewTabTitle = browserPreviewTitle.trim() || i18nService.t('artifactBrowserTab');
   const fetchSubagents = useCallback(async (targetSessionId: string, options: { showLoading?: boolean } = {}) => {
     if (!targetSessionId) return;
+    // 样式调试态：假会话没有子代理可查，也不该打真实 IPC。
+    if (debugActive) return;
     if (options.showLoading) {
       setSubagentsLoading(true);
     }
@@ -2125,7 +2232,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
         setSubagentsLoading(false);
       }
     }
-  }, [currentSession?.id]);
+  }, [currentSession?.id, debugActive]);
 
   useEffect(() => {
     const previousStatus = previousParentSessionStatusRef.current;
@@ -2155,6 +2262,8 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
 
   useEffect(() => {
     if (!sessionId) return undefined;
+    // 样式调试态：不轮询真实子代理列表。
+    if (debugActive) return undefined;
     const hasRunningSubagents = subagents.some(subagent => subagent.status === 'running');
     const shouldPoll = isSubagentPreviewTabOpen ||
       hasRunningSubagents ||
@@ -2166,20 +2275,23 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     return () => window.clearInterval(timer);
   }, [
     currentSession?.status,
+    debugActive,
     fetchSubagents,
     isSubagentPreviewTabOpen,
     sessionId,
     subagents,
   ]);
 
+  // 样式调试态下直接用假 subagents（真实拉取链路已被旁路）。
+  const effectiveSubagents = debugPayload?.subagents ?? subagents;
   const subagentsByRunId = useMemo(() => new Map(
-    subagents.map(subagent => [subagent.id, subagent]),
-  ), [subagents]);
+    effectiveSubagents.map(subagent => [subagent.id, subagent]),
+  ), [effectiveSubagents]);
   const selectedSubagentForPanel = useMemo(() => (
     selectedSubagent
-      ? subagents.find(subagent => subagent.id === selectedSubagent.id) ?? selectedSubagent
+      ? effectiveSubagents.find(subagent => subagent.id === selectedSubagent.id) ?? selectedSubagent
       : null
-  ), [selectedSubagent, subagents]);
+  ), [selectedSubagent, effectiveSubagents]);
 
   const getToolGroupSubagents = useCallback((group: ToolGroupItem): SubagentSessionSummary[] => {
     const seen = new Set<string>();
@@ -2444,7 +2556,14 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
 
   useEffect(() => {
     setIsFileListPreviewTabOpen(sessionId ? fileListPreviewTabOpenBySessionRef.current[sessionId] ?? false : false);
-    setIsBrowserPreviewTabOpen(sessionId ? browserPreviewTabOpenBySessionRef.current[sessionId] ?? false : false);
+    const restoredBrowserTabs = sessionId ? browserPreviewTabsBySessionRef.current[sessionId] ?? [] : [];
+    const restoredActiveBrowserTab = restoredBrowserTabs.find(
+      tab => tab.id === (sessionId ? activeBrowserPreviewTabIdBySessionRef.current[sessionId] : null),
+    ) ?? restoredBrowserTabs[0] ?? null;
+    activeBrowserPreviewTabIdRef.current = restoredActiveBrowserTab?.id ?? null;
+    setBrowserPreviewTabs(restoredBrowserTabs);
+    setActiveBrowserPreviewTabId(restoredActiveBrowserTab?.id ?? null);
+    setIsBrowserPreviewTabOpen(restoredBrowserTabs.length > 0);
     setIsAgentBrowserPreviewTabOpen(sessionId
       ? agentBrowserPreviewTabOpenBySessionRef.current[sessionId] ?? false
       : false);
@@ -2457,11 +2576,11 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     setActiveSpecialPreviewTab(sessionId
       ? activeSpecialPreviewTabBySessionRef.current[sessionId] ?? ArtifactSpecialTab.FileList
       : ArtifactSpecialTab.FileList);
-    setBrowserPreviewAddress(sessionId ? browserPreviewAddressBySessionRef.current[sessionId] ?? '' : '');
-    setBrowserPreviewUrl(sessionId ? browserPreviewUrlBySessionRef.current[sessionId] ?? '' : '');
-    setBrowserPreviewTitle(sessionId ? browserPreviewTitleBySessionRef.current[sessionId] ?? '' : '');
-    setBrowserLocalServiceContext(sessionId ? browserLocalServiceContextBySessionRef.current[sessionId] ?? null : null);
-    setBrowserHtmlPreviewArtifactId(sessionId ? browserHtmlPreviewArtifactIdBySessionRef.current[sessionId] ?? null : null);
+    setBrowserPreviewAddress(restoredActiveBrowserTab?.snapshot.address ?? '');
+    setBrowserPreviewUrl(restoredActiveBrowserTab?.snapshot.url ?? '');
+    setBrowserPreviewTitle(restoredActiveBrowserTab?.snapshot.title ?? '');
+    setBrowserLocalServiceContext(restoredActiveBrowserTab?.snapshot.localServiceContext ?? null);
+    setBrowserHtmlPreviewArtifactId(restoredActiveBrowserTab?.snapshot.htmlPreviewArtifactId ?? null);
     setIsArtifactPanelExpanded(false);
     setIsExpandedPromptInputHidden(false);
     setIsExpandedConversationPreviewOpen(false);
@@ -2483,12 +2602,12 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
 
   useEffect(() => (
     () => {
-      for (const previewSessionId of Object.values(browserHtmlPreviewSessionIdBySessionRef.current)) {
+      for (const previewSessionId of Object.values(browserHtmlPreviewSessionIdByTabRef.current)) {
         void window.electron?.artifact?.destroyPreviewSession(previewSessionId);
       }
-      browserHtmlPreviewSessionIdBySessionRef.current = {};
-      browserHtmlPreviewUrlBySessionRef.current = {};
-      browserHtmlPreviewArtifactIdBySessionRef.current = {};
+      browserHtmlPreviewSessionIdByTabRef.current = {};
+      browserHtmlPreviewUrlByTabRef.current = {};
+      browserHtmlPreviewArtifactIdByTabRef.current = {};
       for (const timer of localServiceProjectRetryTimersRef.current.values()) {
         window.clearTimeout(timer);
       }
@@ -2503,11 +2622,62 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     }
   }, [sessionId]);
 
-  const setSessionBrowserPreviewTabOpen = useCallback((open: boolean) => {
-    setIsBrowserPreviewTabOpen(open);
+  // 浏览器标签页集合的统一提交入口：同步 state 与 per-session ref，并维护 isBrowserPreviewTabOpen。
+  const commitBrowserTabs = useCallback((
+    updater: (tabs: CoworkBrowserTab[]) => CoworkBrowserTab[],
+  ): CoworkBrowserTab[] => {
+    const current = sessionId ? browserPreviewTabsBySessionRef.current[sessionId] ?? [] : [];
+    const next = updater(current);
     if (sessionId) {
-      browserPreviewTabOpenBySessionRef.current[sessionId] = open;
+      browserPreviewTabsBySessionRef.current[sessionId] = next;
     }
+    setBrowserPreviewTabs(next);
+    setIsBrowserPreviewTabOpen(next.length > 0);
+    return next;
+  }, [sessionId]);
+
+  // 面板每次改动浏览器视图状态都写回"当前激活标签页"的快照，切换标签页时才能还原。
+  const patchActiveBrowserTabSnapshot = useCallback((patch: Partial<CoworkBrowserTabSnapshot>) => {
+    const tabId = activeBrowserPreviewTabIdRef.current;
+    if (!tabId) return;
+    commitBrowserTabs(tabs => tabs.map(tab => (
+      tab.id === tabId ? { ...tab, snapshot: { ...tab.snapshot, ...patch } } : tab
+    )));
+  }, [commitBrowserTabs]);
+
+  // 新建一个空白浏览器标签页并激活（不触碰已存在的标签页）。
+  const createBrowserPreviewTab = useCallback((): string => {
+    const tab: CoworkBrowserTab = { id: createBrowserTabId(), snapshot: createEmptyBrowserTabSnapshot() };
+    activeBrowserPreviewTabIdRef.current = tab.id;
+    setActiveBrowserPreviewTabId(tab.id);
+    if (sessionId) {
+      activeBrowserPreviewTabIdBySessionRef.current[sessionId] = tab.id;
+    }
+    commitBrowserTabs(tabs => [...tabs, tab]);
+    setBrowserPreviewAddress('');
+    setBrowserPreviewUrl('');
+    setBrowserPreviewTitle('');
+    setBrowserLocalServiceContext(null);
+    setBrowserHtmlPreviewArtifactId(null);
+    return tab.id;
+  }, [commitBrowserTabs, sessionId]);
+
+  // 切换激活的浏览器标签页：面板那份单例状态换成目标标签页的快照。
+  const activateBrowserPreviewTabById = useCallback((tabId: string) => {
+    if (tabId === activeBrowserPreviewTabIdRef.current) return;
+    const tabs = sessionId ? browserPreviewTabsBySessionRef.current[sessionId] ?? [] : [];
+    const target = tabs.find(tab => tab.id === tabId);
+    if (!target) return;
+    activeBrowserPreviewTabIdRef.current = tabId;
+    setActiveBrowserPreviewTabId(tabId);
+    if (sessionId) {
+      activeBrowserPreviewTabIdBySessionRef.current[sessionId] = tabId;
+    }
+    setBrowserPreviewAddress(target.snapshot.address);
+    setBrowserPreviewUrl(target.snapshot.url);
+    setBrowserPreviewTitle(target.snapshot.title);
+    setBrowserLocalServiceContext(target.snapshot.localServiceContext);
+    setBrowserHtmlPreviewArtifactId(target.snapshot.htmlPreviewArtifactId);
   }, [sessionId]);
 
   const setSessionAgentBrowserPreviewTabOpen = useCallback((open: boolean) => {
@@ -2594,20 +2764,22 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
 
   const handleBrowserPreviewAddressChange = useCallback((value: string) => {
     setBrowserPreviewAddress(value);
+    patchActiveBrowserTabSnapshot({ address: value });
     if (sessionId) {
       browserPreviewAddressBySessionRef.current[sessionId] = value;
     }
-  }, [sessionId]);
+  }, [patchActiveBrowserTabSnapshot, sessionId]);
 
   const setSessionBrowserLocalServiceContext = useCallback((context: BrowserLocalServiceContext | null) => {
     setBrowserLocalServiceContext(context);
+    patchActiveBrowserTabSnapshot({ localServiceContext: context });
     if (!sessionId) return;
     if (context) {
       browserLocalServiceContextBySessionRef.current[sessionId] = context;
     } else {
       delete browserLocalServiceContextBySessionRef.current[sessionId];
     }
-  }, [sessionId]);
+  }, [patchActiveBrowserTabSnapshot, sessionId]);
 
   useEffect(() => {
     const artifactId = browserLocalServiceContext?.artifactId;
@@ -2634,27 +2806,34 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     setSessionBrowserLocalServiceContext,
   ]);
 
-  const clearBrowserHtmlPreviewState = useCallback((targetSessionId = sessionId) => {
-    if (!targetSessionId) return;
-    const previewSessionId = browserHtmlPreviewSessionIdBySessionRef.current[targetSessionId];
+  const clearBrowserHtmlPreviewState = useCallback((targetTabId = activeBrowserPreviewTabIdRef.current) => {
+    if (!targetTabId) return;
+    const previewSessionId = browserHtmlPreviewSessionIdByTabRef.current[targetTabId];
     if (previewSessionId) {
       void window.electron?.artifact?.destroyPreviewSession(previewSessionId);
     }
-    delete browserHtmlPreviewSessionIdBySessionRef.current[targetSessionId];
-    delete browserHtmlPreviewUrlBySessionRef.current[targetSessionId];
-    delete browserHtmlPreviewArtifactIdBySessionRef.current[targetSessionId];
-    if (targetSessionId === sessionId) {
+    delete browserHtmlPreviewSessionIdByTabRef.current[targetTabId];
+    delete browserHtmlPreviewUrlByTabRef.current[targetTabId];
+    delete browserHtmlPreviewArtifactIdByTabRef.current[targetTabId];
+    if (targetTabId === activeBrowserPreviewTabIdRef.current) {
+      patchActiveBrowserTabSnapshot({
+        htmlPreviewArtifactId: null,
+        htmlPreviewSessionId: null,
+        htmlPreviewUrl: null,
+      });
       setBrowserHtmlPreviewArtifactId(null);
     }
-  }, [sessionId]);
+  }, [patchActiveBrowserTabSnapshot]);
 
   const handleBrowserPreviewUrlChange = useCallback((value: string) => {
     setBrowserPreviewUrl(value);
+    patchActiveBrowserTabSnapshot({ url: value });
     if (sessionId) {
       browserPreviewUrlBySessionRef.current[sessionId] = value;
-      const htmlPreviewUrl = browserHtmlPreviewUrlBySessionRef.current[sessionId];
+      const tabId = activeBrowserPreviewTabIdRef.current;
+      const htmlPreviewUrl = tabId ? browserHtmlPreviewUrlByTabRef.current[tabId] : undefined;
       if (htmlPreviewUrl && !isSameBrowserPreviewUrl(value, htmlPreviewUrl)) {
-        clearBrowserHtmlPreviewState(sessionId);
+        clearBrowserHtmlPreviewState(tabId);
       }
     }
     setBrowserLocalServiceContext(current => {
@@ -2670,6 +2849,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const handleBrowserPreviewTitleChange = useCallback((value: string) => {
     const nextTitle = value.trim();
     setBrowserPreviewTitle(nextTitle);
+    patchActiveBrowserTabSnapshot({ title: nextTitle });
     if (sessionId) {
       if (nextTitle) {
         browserPreviewTitleBySessionRef.current[sessionId] = nextTitle;
@@ -2678,20 +2858,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       }
     }
   }, [sessionId]);
-
-  const clearBrowserPreviewState = useCallback(() => {
-    setBrowserPreviewAddress('');
-    setBrowserPreviewUrl('');
-    setBrowserPreviewTitle('');
-    setBrowserLocalServiceContext(null);
-    if (sessionId) {
-      delete browserPreviewAddressBySessionRef.current[sessionId];
-      delete browserPreviewUrlBySessionRef.current[sessionId];
-      delete browserPreviewTitleBySessionRef.current[sessionId];
-      delete browserLocalServiceContextBySessionRef.current[sessionId];
-      clearBrowserHtmlPreviewState(sessionId);
-    }
-  }, [clearBrowserHtmlPreviewState, sessionId]);
 
   const handleOpenArtifactFileListTab = useCallback(() => {
     reportArtifactPreviewAction({
@@ -2733,12 +2899,15 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
         tabCount: artifactTabsWithArtifacts.length,
       },
     });
+    // 「+」是新建标签页语义：在已有标签页之外新开一张空白标签页，绝不覆盖原来的。
+    createBrowserPreviewTab();
     setShowArtifactAddMenu(false);
-    setSessionBrowserPreviewTabOpen(true);
     setSessionActiveSpecialPreviewTab(ArtifactSpecialTab.Browser);
-    if (!sessionId) return;
+    if (!sessionId) {
+      return;
+    }
     dispatch(activateArtifactBrowserTab({ sessionId }));
-  }, [artifactTabsWithArtifacts.length, dispatch, sessionId, setSessionActiveSpecialPreviewTab, setSessionBrowserPreviewTabOpen]);
+  }, [artifactTabsWithArtifacts.length, createBrowserPreviewTab, dispatch, sessionId, setSessionActiveSpecialPreviewTab]);
 
   const handleOpenArtifactSubagentTab = useCallback(() => {
     reportArtifactPreviewAction({
@@ -2851,14 +3020,15 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     });
 
     setShowArtifactAddMenu(false);
-    setSessionBrowserPreviewTabOpen(true);
+    // 每个 HTML 产物单独开一个浏览器标签页：互不覆盖，也互不销毁对方的预览会话
+    const targetTabId = createBrowserPreviewTab();
     setSessionActiveSpecialPreviewTab(ArtifactSpecialTab.Browser);
     setSessionBrowserLocalServiceContext(null);
     dispatch(activateArtifactBrowserTab({ sessionId }));
 
     const requestId = browserHtmlPreviewRequestIdRef.current + 1;
     browserHtmlPreviewRequestIdRef.current = requestId;
-    const previousPreviewSessionId = browserHtmlPreviewSessionIdBySessionRef.current[sessionId];
+    const previousPreviewSessionId = browserHtmlPreviewSessionIdByTabRef.current[targetTabId];
     try {
       const result = await window.electron?.artifact?.createPreviewSession(artifact.filePath);
       if (
@@ -2881,7 +3051,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
           && currentSession?.id === sessionId
         ) {
           if (!previousPreviewSessionId) {
-            clearBrowserHtmlPreviewState(sessionId);
+            clearBrowserHtmlPreviewState();
           }
           void window.electron?.shell?.openHtmlInBrowser(artifact.content);
           reportArtifactPreviewAction({
@@ -2899,9 +3069,26 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       if (previousPreviewSessionId && previousPreviewSessionId !== result.sessionId) {
         void window.electron?.artifact?.destroyPreviewSession(previousPreviewSessionId);
       }
-      browserHtmlPreviewArtifactIdBySessionRef.current[sessionId] = artifact.id;
-      browserHtmlPreviewSessionIdBySessionRef.current[sessionId] = result.sessionId;
-      browserHtmlPreviewUrlBySessionRef.current[sessionId] = result.url;
+      const resolvedPreviewSessionId = result.sessionId;
+      const resolvedPreviewUrl = result.url;
+      if (targetTabId) {
+        browserHtmlPreviewArtifactIdByTabRef.current[targetTabId] = artifact.id;
+        browserHtmlPreviewSessionIdByTabRef.current[targetTabId] = resolvedPreviewSessionId;
+        browserHtmlPreviewUrlByTabRef.current[targetTabId] = resolvedPreviewUrl;
+        commitBrowserTabs(tabs => tabs.map(tab => (
+          tab.id === targetTabId
+            ? {
+                ...tab,
+                snapshot: {
+                  ...tab.snapshot,
+                  htmlPreviewArtifactId: artifact.id,
+                  htmlPreviewSessionId: resolvedPreviewSessionId,
+                  htmlPreviewUrl: resolvedPreviewUrl,
+                },
+              }
+            : tab
+        )));
+      }
       setBrowserHtmlPreviewArtifactId(artifact.id);
       handleBrowserPreviewAddressChange(artifact.filePath);
       handleBrowserPreviewUrlChange(result.url);
@@ -2916,7 +3103,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       });
     } catch (error) {
       if (!previousPreviewSessionId) {
-        clearBrowserHtmlPreviewState(sessionId);
+        clearBrowserHtmlPreviewState();
       }
       window.dispatchEvent(new CustomEvent('app:showToast', {
         detail: localizeArtifactErrorText(error instanceof Error ? error.message : null) || i18nService.t('artifactSourceLoadFailed'),
@@ -2932,6 +3119,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     }
   }, [
     clearBrowserHtmlPreviewState,
+    createBrowserPreviewTab,
     currentSession?.id,
     dispatch,
     handleBrowserPreviewAddressChange,
@@ -2939,7 +3127,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     handleBrowserPreviewUrlChange,
     sessionId,
     setSessionActiveSpecialPreviewTab,
-    setSessionBrowserPreviewTabOpen,
     setSessionBrowserLocalServiceContext,
   ]);
 
@@ -3066,7 +3253,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     setSessionFileListPreviewTabOpen,
   ]);
 
-  const handleActivateArtifactBrowserTab = useCallback(() => {
+  const handleActivateArtifactBrowserTab = useCallback((targetTabId: string) => {
     if (!sessionId) return;
     reportArtifactPreviewAction({
       actionType: 'panel_tab_switch',
@@ -3076,10 +3263,10 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
         tabCount: artifactTabsWithArtifacts.length,
       },
     });
-    setSessionBrowserPreviewTabOpen(true);
+    activateBrowserPreviewTabById(targetTabId);
     setSessionActiveSpecialPreviewTab(ArtifactSpecialTab.Browser);
     dispatch(activateArtifactBrowserTab({ sessionId }));
-  }, [artifactTabsWithArtifacts.length, dispatch, sessionId, setSessionActiveSpecialPreviewTab, setSessionBrowserPreviewTabOpen]);
+  }, [activateBrowserPreviewTabById, artifactTabsWithArtifacts.length, dispatch, sessionId, setSessionActiveSpecialPreviewTab]);
 
   const handleActivateArtifactAgentBrowserTab = useCallback(() => {
     if (!sessionId) return;
@@ -3128,8 +3315,10 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     subagents.length,
   ]);
 
-  const handleCloseArtifactBrowserTab = useCallback(() => {
-    const wasActive = !activeArtifactPreviewTab && activeSpecialPreviewTab === ArtifactSpecialTab.Browser;
+  const handleCloseArtifactBrowserTab = useCallback((targetTabId: string) => {
+    const wasActive = !activeArtifactPreviewTab
+      && activeSpecialPreviewTab === ArtifactSpecialTab.Browser
+      && targetTabId === activeBrowserPreviewTabIdRef.current;
     reportArtifactPreviewAction({
       actionType: 'panel_tab_close',
       source: 'artifact_panel',
@@ -3139,14 +3328,39 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
         tabCount: artifactTabsWithArtifacts.length,
       },
     });
-    setSessionBrowserPreviewTabOpen(false);
-    clearBrowserPreviewState();
+    // 只关掉这一个标签页，其余浏览器标签页原样保留。
+    const closingTab = (sessionId ? browserPreviewTabsBySessionRef.current[sessionId] ?? [] : [])
+      .find(tab => tab.id === targetTabId);
+    if (closingTab?.snapshot.htmlPreviewSessionId) {
+      void window.electron?.artifact?.destroyPreviewSession(closingTab.snapshot.htmlPreviewSessionId);
+    }
+    delete browserHtmlPreviewSessionIdByTabRef.current[targetTabId];
+    delete browserHtmlPreviewUrlByTabRef.current[targetTabId];
+    delete browserHtmlPreviewArtifactIdByTabRef.current[targetTabId];
+    const remainingBrowserTabs = commitBrowserTabs(tabs => tabs.filter(tab => tab.id !== targetTabId));
+
     if (!sessionId) {
       dispatch(closePanel(undefined));
       return;
     }
 
     if (!wasActive) return;
+
+    // 关掉的是当前标签页：优先落到相邻的浏览器标签页
+    const nextBrowserTab = remainingBrowserTabs[remainingBrowserTabs.length - 1];
+    if (nextBrowserTab) {
+      activeBrowserPreviewTabIdRef.current = nextBrowserTab.id;
+      setActiveBrowserPreviewTabId(nextBrowserTab.id);
+      activeBrowserPreviewTabIdBySessionRef.current[sessionId] = nextBrowserTab.id;
+      setBrowserPreviewAddress(nextBrowserTab.snapshot.address);
+      setBrowserPreviewUrl(nextBrowserTab.snapshot.url);
+      setBrowserPreviewTitle(nextBrowserTab.snapshot.title);
+      setBrowserLocalServiceContext(nextBrowserTab.snapshot.localServiceContext);
+      setBrowserHtmlPreviewArtifactId(nextBrowserTab.snapshot.htmlPreviewArtifactId);
+      setSessionActiveSpecialPreviewTab(ArtifactSpecialTab.Browser);
+      dispatch(activateArtifactBrowserTab({ sessionId }));
+      return;
+    }
 
     const nextTabId = artifactTabsWithArtifacts[0]?.tab.id;
     if (nextTabId) {
@@ -3177,14 +3391,13 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     activeArtifactPreviewTab,
     activeSpecialPreviewTab,
     artifactTabsWithArtifacts,
+    commitBrowserTabs,
     dispatch,
-    clearBrowserPreviewState,
     isAgentBrowserPreviewTabOpen,
     isFileListPreviewTabOpen,
     isSubagentPreviewTabOpen,
     sessionId,
     setSessionActiveSpecialPreviewTab,
-    setSessionBrowserPreviewTabOpen,
   ]);
 
   const handleCloseArtifactAgentBrowserTab = useCallback(() => {
@@ -3596,6 +3809,8 @@ if (isAgentBrowserPreviewTabOpen) {
   }, [currentSession?.messages]);
 
   useEffect(() => {
+    // 样式调试态：假消息不参与产物检测（会写 redux 甚至移文件）。
+    if (debugActive) return;
     if (!sessionId || !currentSession?.messages?.length) return;
 
     try {
@@ -3659,6 +3874,8 @@ if (isAgentBrowserPreviewTabOpen) {
 
   useEffect(() => {
     const detectProjectCandidates = window.electron?.shareDeployment?.detectProjectCandidates;
+    // 样式调试态：假会话没有真实工程目录可扫，跳过 IPC 探测。
+    if (debugActive) return;
     if (!sessionId || !detectProjectCandidates) return;
     const workingDirectory = currentSession?.cwd || '';
     type DetectProjectCandidatesInput = Parameters<typeof detectProjectCandidates>[0];
@@ -3768,13 +3985,15 @@ if (isAgentBrowserPreviewTabOpen) {
         }
       }
     });
-  }, [currentSession?.cwd, dispatch, rawSessionArtifacts, sessionId]);
+  }, [currentSession?.cwd, debugActive, dispatch, rawSessionArtifacts, sessionId]);
 
   // Mid-turn artifact detection: detect MEDIA/file artifacts from backfilled tool results
   // while still streaming. The main effect above runs on message content changes with no
   // streaming gate, but only detects from tool_use/link/markdown signals; backfilled
   // tool_result MEDIA tokens are additionally handled here during the turn.
   useEffect(() => {
+    // 样式调试态：跳过流式产物检测（会读盘）。
+    if (debugActive) return;
     if (!sessionId || !isStreaming || !currentSession?.messages?.length) return;
 
     try {
@@ -3872,9 +4091,10 @@ if (isAgentBrowserPreviewTabOpen) {
   }, [currentSession?.id, getConversationControlAnalyticsParams]);
 
   useEffect(() => {
+    if (debugActive) return;
     if (!currentSession?.id || messageRailIndex.length > 0) return;
     void coworkService.loadSessionMessageRailIndex(currentSession.id);
-  }, [currentSession?.id, messageRailIndex.length]);
+  }, [currentSession?.id, debugActive, messageRailIndex.length]);
 
   const loadTextExportMessages = useCallback(async (): Promise<CoworkMessage[]> => {
     if (!currentSession) return [];
@@ -3977,6 +4197,8 @@ if (isAgentBrowserPreviewTabOpen) {
 
   const handleExportDiagnostics = useCallback(async () => {
     if (!currentSession?.id) return;
+    // 样式调试态：假会话不打真实诊断收集。
+    if (debugActive) return;
     reportConversationNavigationAction({
       actionType: 'export_diagnostics_submit',
       params: getConversationControlAnalyticsParams(),
@@ -3998,7 +4220,7 @@ if (isAgentBrowserPreviewTabOpen) {
         ? i18nService.t('coworkExportDiagnosticsSuccess')
         : result.error || i18nService.t('coworkExportDiagnosticsFailed'),
     }));
-  }, [currentSession?.id, getConversationControlAnalyticsParams]);
+  }, [currentSession?.id, getConversationControlAnalyticsParams, debugActive]);
 
   const handleShareClick = (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -4587,6 +4809,7 @@ if (isAgentBrowserPreviewTabOpen) {
       return;
     }
 
+    if (debugActive) return;
     if (!currentSession?.id || isLoadingRailTargetRef.current) return;
 
     isLoadingRailTargetRef.current = true;
@@ -4599,7 +4822,7 @@ if (isAgentBrowserPreviewTabOpen) {
 
     currentRailIndexRef.current = railIndex;
     setCurrentRailIndex(railIndex);
-  }, [currentSession?.id, currentSession?.messages.length, currentSession?.totalMessages, isStreaming, updateShouldAutoScroll]);
+  }, [currentSession?.id, currentSession?.messages.length, currentSession?.totalMessages, isStreaming, updateShouldAutoScroll, debugActive]);
 
   // lastMessageContent and messagesLength are now sourced from memoized
   // selectors (selectLastMessageContent / selectCurrentMessagesLength)
@@ -4715,6 +4938,89 @@ if (isAgentBrowserPreviewTabOpen) {
   ), [messages]);
   const displayItems = useMemo(() => messages ? buildDisplayItems(messages) : [], [messages]);
   const turns = useMemo(() => buildConversationTurns(displayItems), [displayItems]);
+  // 输入框上方错误条的当前状态：会话尾部最新一条有内容的对话消息是错误时才非空。
+  // 「重试」点下去要先把当前这条收起来：重试是乐观的，新一轮跑起来之前会话尾部
+  // 还挂着那条旧错误，不排除掉的话错误条会一直杵在那儿（2026-09-22 用户反馈：
+  // 点重试半天不关闭）。重试若再失败会落一条**新**的错误消息（新的 messageId），
+  // 错误条照常弹出来；换会话时这条排除记录作废。
+  const [dismissedErrorMessageId, setDismissedErrorMessageId] = useState<string | null>(null);
+  useEffect(() => {
+    setDismissedErrorMessageId(null);
+  }, [currentSession?.id]);
+  // 模型选择器下面那行红字的判据（与 CoworkPromptInput 的 hasInvalidExplicitModel
+  // 同规则）：会话显式选的模型在可用模型列表里解析不出来。这里独立算一次，好让
+  // 输入框上面的 warning 能在「还没等到对话报错」的时候先弹出来。
+  const availableModels = useSelector((state: RootState) => state.model.availableModels);
+  const modelUnavailableError = useMemo<ActiveCoworkError | null>(() => {
+    const override = currentSession?.modelOverride?.trim() ?? '';
+    if (!override || resolveOpenClawModelRef(override, availableModels)) return null;
+    // 重试要发的内容：优先用输入框里的草稿（handleRetryActiveError 负责），
+    // 草稿为空时回落到这里——出错前最近一条有内容的用户消息。
+    const lastUserMessage = [...(messages ?? [])].reverse().find(
+      message => message.type === 'user' && Boolean(message.content?.trim()),
+    );
+    return {
+      messageId: 'model-unavailable',
+      title: i18nService.t('agentModelInvalidHint'),
+      detailLine: null,
+      detailText: null,
+      retryPrompt: lastUserMessage?.content?.trim() || null,
+      retryPayload: {
+        imageAttachments: lastUserMessage?.metadata?.imageAttachments,
+        selectedTextSnippets: lastUserMessage?.metadata?.selectedTextSnippets,
+        browserAnnotations: lastUserMessage?.metadata?.browserAnnotations,
+      },
+    };
+  }, [availableModels, currentSession?.modelOverride, messages]);
+  const activeError = useMemo(() => {
+    // 模型选择器下面那行红字（当前模型已不可用）一出现，输入框上面的 warning 就
+    // 要跟着展示 —— 不等对话里先落一条错误消息（2026-09-22 用户要求：模型列表
+    // 这块报错，warning 就得弹，而不是等对话报错）。这条是常驻的：模型不可用期间
+    // 一直在，重试也收不掉，因为问题还没解决。
+    if (modelUnavailableError) return modelUnavailableError;
+    const resolved = resolveActiveCoworkError(messages, currentSession?.status);
+    if (resolved && resolved.messageId === dismissedErrorMessageId) return null;
+    return resolved;
+  }, [currentSession?.status, dismissedErrorMessageId, messages, modelUnavailableError]);
+
+  // 错误条的「重试」：把出错之前最近一条用户消息原样再发一次（含当时带的图片/
+  // 选文）。**不看输入框里的草稿** —— 2026-09-22 用户明确改回这条规则：模型不可用
+  // 时的重试就是重试之前那一轮对话。
+  const handleRetryActiveError = useCallback(() => {
+    const pendingError = activeError;
+    if (!pendingError?.retryPrompt || isSessionBusy || debugActive) return;
+    setDismissedErrorMessageId(pendingError.messageId);
+    // 点下去立刻点亮「正在准备请求…」。重试要走过一段异步链路（技能/kit 解析、
+    // 引擎就绪检查、IPC）才轮到 coworkService 去设状态，中间几秒对话下面是空的：
+    // warning 收了、loading 还没来，用户不知道点上没点上（2026-09-22 用户反馈：
+    // 三秒真空期）。这里就地先设成准备中，发送没成功再撤回来。
+    const retrySessionId = currentSession?.id;
+    if (retrySessionId) {
+      dispatch(setActivity({
+        sessionId: retrySessionId,
+        stage: CoworkActivityStage.PreparingRequest,
+        timestamp: Date.now(),
+      }));
+      dispatch(setStreaming(true));
+    }
+    void (async () => {
+      try {
+        const started = await onContinue(
+          pendingError.retryPrompt as string,
+          undefined,
+          pendingError.retryPayload.imageAttachments,
+          // mediaReferences 不在消息 metadata 里，无法还原
+          undefined,
+          pendingError.retryPayload.selectedTextSnippets,
+          pendingError.retryPayload.browserAnnotations,
+        );
+        // 没发出去就把 loading 撤回来，别让它一直转。
+        if (started === false) dispatch(setStreaming(false));
+      } catch {
+        dispatch(setStreaming(false));
+      }
+    })();
+  }, [activeError, currentSession?.id, debugActive, dispatch, isSessionBusy, onContinue]);
   const latestAssistantTurn = useMemo(() => findLatestAssistantTurn(turns), [turns]);
   const loadedRailTurnMap = useMemo(() => buildLoadedRailTurnMap(turns), [turns]);
   const messageOffsetById = useMemo(() => {
@@ -5061,6 +5367,7 @@ if (isAgentBrowserPreviewTabOpen) {
             enginePreparing={enginePreparing}
             activityTimeline={currentActivityTimeline}
             showCopyButtons={!isSessionBusy}
+            headerAgent={assistantHeaderAgent}
             completedGoal={
               currentSession.goal?.status === CoworkGoalStatus.Complete
                 ? currentSession.goal
@@ -5080,9 +5387,18 @@ if (isAgentBrowserPreviewTabOpen) {
         !hasRenderableAssistantContent(turn)
         || (currentActivity ? VISIBLE_ACTIVITY_STAGES.has(currentActivity.stage) : false)
       );
-      const showAssistantBlock = turn.assistantItems.length > 0 || showTypingIndicator;
+      // 被输入框上方错误条接管的那条错误不计入，避免留下一个空白的回复块。
+      const visibleAssistantItems = activeError
+        ? turn.assistantItems.filter(item => (
+          !('message' in item) || item.message.id !== activeError.messageId
+        ))
+        : turn.assistantItems;
+      const showAssistantBlock = visibleAssistantItems.length > 0 || showTypingIndicator;
       // Always render last 3 turns (needed for streaming, auto-scroll, and smooth UX)
-      const alwaysRender = index >= turns.length - 3 || index === forcedRailTurnIndex;
+      // 样式调试假会话要一屏铺满所有分支，懒渲染只会留最后 3 轮。
+      const alwaysRender = index >= turns.length - 3
+        || index === forcedRailTurnIndex
+        || Boolean(debugPayload);
 
       // Compute one rail index per conversation turn (must match grouped rail item logic).
       const hasAssistantContent = turn.assistantItems.some(
@@ -5129,6 +5445,7 @@ if (isAgentBrowserPreviewTabOpen) {
                 localServiceDirectory={currentSession?.cwd}
                 onOpenLocalService={handleOpenLocalServiceArtifact}
                 onDeployLocalService={handleDeployLocalServiceArtifact}
+                suppressedMessageId={activeError?.messageId ?? null}
                 onOpenHtmlFile={handleOpenHtmlFileInBrowser}
                 onForkMessage={remoteManaged ? undefined : handleForkMessage}
                 renderToolGroupFooter={(group) => {
@@ -5143,15 +5460,22 @@ if (isAgentBrowserPreviewTabOpen) {
                   );
                 }}
                 showTypingIndicator={showTypingIndicator}
-                enginePreparing={enginePreparing && isLastTurn}
+                enginePreparing={
+                  debugPayload
+                    ? isLastTurn && debugPayload.enginePreparing
+                    : enginePreparing && isLastTurn
+                }
                 activityTimeline={isLastTurn ? currentActivityTimeline : []}
-                subagents={isLastTurn ? subagents : []}
+                subagents={isLastTurn ? effectiveSubagents : []}
                 isStreamingTurn={isSessionBusy && isLastTurn}
                 showCopyButtons={!isSessionBusy || !isLastTurn}
+                headerAgent={assistantHeaderAgent}
                 completedGoal={
-                  isLastTurn && currentSession.goal?.status === CoworkGoalStatus.Complete
-                    ? currentSession.goal
-                    : null
+                  debugPayload
+                    ? (isLastTurn ? debugPayload.completedGoal : null)
+                    : isLastTurn && currentSession.goal?.status === CoworkGoalStatus.Complete
+                      ? currentSession.goal
+                      : null
                 }
                 planConfirmationMessageId={planConfirmationMessageId}
                 onConfirmPlan={handleConfirmPlan}
@@ -5261,33 +5585,38 @@ if (isAgentBrowserPreviewTabOpen) {
                       </button>
                     </div>
                   )}
-                  {isBrowserPreviewTabOpen && (
+                  {browserPreviewTabs.map(tab => (
                     <div
+                      key={tab.id}
                       data-artifact-preview-active={
-                        !activeArtifactPreviewTab && activeSpecialPreviewTab === ArtifactSpecialTab.Browser
+                        !activeArtifactPreviewTab
+                          && activeSpecialPreviewTab === ArtifactSpecialTab.Browser
+                          && tab.id === activeBrowserPreviewTabId
                           ? 'true'
                           : undefined
                       }
                       className={`non-draggable group flex h-7 max-w-[190px] items-center rounded-lg text-xs transition-colors ${
-                        activeArtifactPreviewTab || activeSpecialPreviewTab !== ArtifactSpecialTab.Browser
+                        activeArtifactPreviewTab
+                          || activeSpecialPreviewTab !== ArtifactSpecialTab.Browser
+                          || tab.id !== activeBrowserPreviewTabId
                           ? 'text-secondary hover:bg-surface hover:text-foreground'
                           : 'bg-surface-raised text-foreground shadow-sm'
                       }`}
                     >
                       <button
                         type="button"
-                        onClick={handleActivateArtifactBrowserTab}
+                        onClick={() => handleActivateArtifactBrowserTab(tab.id)}
                         className="flex min-w-0 items-center gap-1.5 px-2 text-left"
-                        title={browserPreviewTabTitle}
+                        title={tab.snapshot.title.trim() || i18nService.t('artifactBrowserTab')}
                       >
                         <ArtifactBrowserTabIcon className="h-3.5 w-3.5 shrink-0" />
-                        <span className="truncate">{browserPreviewTabTitle}</span>
+                        <span className="truncate">{tab.snapshot.title.trim() || i18nService.t('artifactBrowserTab')}</span>
                       </button>
                       <button
                         type="button"
                         onClick={(event) => {
                           event.stopPropagation();
-                          handleCloseArtifactBrowserTab();
+                          handleCloseArtifactBrowserTab(tab.id);
                         }}
                         className={artifactTabCloseButtonClassName}
                         title={i18nService.t('artifactCloseTab')}
@@ -5295,7 +5624,7 @@ if (isAgentBrowserPreviewTabOpen) {
                         <ArtifactTabCloseIcon className="h-2.5 w-2.5" />
                       </button>
                     </div>
-                  )}
+                  ))}
                   {isAgentBrowserPreviewTabOpen && (
                     <div
                       data-artifact-preview-active={
@@ -5516,7 +5845,9 @@ if (isAgentBrowserPreviewTabOpen) {
         >
           <button
             type="button"
-            onClick={handleOpenArtifactFileListFromMenu}
+            onClick={() => {
+              handleOpenArtifactFileListFromMenu();
+            }}
             className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm text-foreground transition-colors hover:bg-surface"
           >
             <DocumentArrowUpIcon className="h-4 w-4 shrink-0" />
@@ -5524,7 +5855,9 @@ if (isAgentBrowserPreviewTabOpen) {
           </button>
           <button
             type="button"
-            onClick={handleOpenArtifactBrowserTab}
+            onClick={() => {
+              handleOpenArtifactBrowserTab();
+            }}
             className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm text-foreground transition-colors hover:bg-surface"
           >
             <ArtifactBrowserTabIcon className="h-4 w-4 shrink-0" />
@@ -5532,7 +5865,9 @@ if (isAgentBrowserPreviewTabOpen) {
           </button>
           <button
             type="button"
-            onClick={handleOpenArtifactSubagentTab}
+            onClick={() => {
+              handleOpenArtifactSubagentTab();
+            }}
             className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm text-foreground transition-colors hover:bg-surface"
           >
             <SubagentIcon className="h-4 w-4 shrink-0" />
@@ -5624,7 +5959,7 @@ if (isAgentBrowserPreviewTabOpen) {
           onScroll={handleMessagesScroll}
           onWheel={handleMessagesWheel}
           onMouseUp={handleAssistantTextSelection}
-          className="relative h-full min-h-0 overflow-y-auto pt-3"
+          className="cowork-scrollbar relative h-full min-h-0 overflow-y-auto pt-3"
           style={{ scrollbarGutter: 'stable both-edges' }}
         >
           {selectedTextAction && (
@@ -5642,6 +5977,15 @@ if (isAgentBrowserPreviewTabOpen) {
             </div>
           )}
           {renderConversationTurns()}
+          {/* 「需要用户确认」的提问内联在对话流末尾，不用浮层：它是对话的一部分，
+              引擎正等这个回答才继续，弹窗会盖住用户要参考的上下文。 */}
+          {questionPermission && (
+            <CoworkQuestionWizard
+              key={questionPermission.requestId}
+              permission={questionPermission}
+              onRespond={handleQuestionPermissionResponse}
+            />
+          )}
           {isContextCompacting && (
             <div className={`${COWORK_DETAIL_GUTTER_CLASS} animate-message-in`}>
               <div className={COWORK_DETAIL_CONTENT_CLASS}>
@@ -5763,10 +6107,10 @@ if (isAgentBrowserPreviewTabOpen) {
 
         {railTooltip && railTooltipItem && createPortal(
           <div
-            className={`fixed z-[100] px-3.5 py-2 text-[13px] leading-snug pointer-events-none overflow-hidden
-              shadow-[0_2px_12px_rgba(0,0,0,0.12)]
-              border dark:shadow-[0_2px_12px_rgba(0,0,0,0.4)]
-              rounded-xl bg-neutral-50 border-neutral-200/80 dark:bg-neutral-800 dark:border-neutral-700`}
+            className={`fixed z-[100] flex flex-col gap-1 p-4 pointer-events-none overflow-hidden
+              rounded-2xl bg-white
+              shadow-[0_4px_12px_0_rgba(0,0,0,0.08)]
+              dark:bg-neutral-800 dark:shadow-[0_4px_12px_0_rgba(0,0,0,0.4)]`}
             style={{
               top: railTooltip.top,
               right: railTooltip.right,
@@ -5775,7 +6119,7 @@ if (isAgentBrowserPreviewTabOpen) {
             }}
           >
             <div
-              className="text-[13px] font-semibold text-neutral-900 dark:text-neutral-100"
+              className="text-sm font-medium leading-6 text-black dark:text-neutral-100"
               style={{
                 display: '-webkit-box',
                 WebkitLineClamp: 1,
@@ -5788,7 +6132,7 @@ if (isAgentBrowserPreviewTabOpen) {
             </div>
             {railTooltipSummary && (
               <div
-                className="mt-1 text-[13px] text-neutral-600 dark:text-neutral-300"
+                className="text-xs leading-5 text-[#585858] dark:text-neutral-300"
                 style={{
                   display: '-webkit-box',
                   WebkitLineClamp: 2,
@@ -6032,10 +6376,26 @@ if (isAgentBrowserPreviewTabOpen) {
               <div ref={setSteerPreviewPortalTarget} />
             </div>
           )}
+          {/* 输入框上方的错误条：尾部有未处理的错误时才出现，点重试重发上一条用户消息。
+              这里刻意不加 z-10：卡片下移了 16px 去填输入框的顶部圆角区，
+              层级必须让给输入框本体（CoworkPromptInput 内部的 rounded-2xl z-10），
+              否则卡片的直角底边会把输入框的上圆角盖掉。 */}
+          {activeError && (
+            <CoworkModelErrorNotice
+              title={activeError.title}
+              detailLine={activeError.detailLine}
+              detailText={activeError.detailText}
+              onRetry={handleRetryActiveError}
+              // 样式调试态不参与置灰：调样式时看到的必须是真的样子（点下去由
+              // handleRetryActiveError 内部挡掉，不会真发消息）。
+              retryDisabled={isSessionBusy || !activeError.retryPrompt}
+            />
+          )}
           <CoworkPromptInput
             ref={promptInputRef}
-            onSubmit={onContinue}
-            onStop={onStop}
+            // 样式调试态：输入框只用于看样式，提交/停止一律不落到真实会话。
+            onSubmit={debugActive ? () => {} : onContinue}
+            onStop={debugActive ? () => {} : onStop}
             isStreaming={isSessionBusy}
             canSteer={isStreaming && !isContextBusy}
             placeholder={i18nService.t(remoteManaged ? 'coworkRemoteManagedPlaceholder' : 'coworkContinuePlaceholder')}
@@ -6170,7 +6530,7 @@ if (isAgentBrowserPreviewTabOpen) {
                 : undefined}
               subagentPanel={(
                 <SubagentPanelContent
-                  subagents={subagents}
+                  subagents={effectiveSubagents}
                   loading={subagentsLoading}
                   selectedSubagent={selectedSubagentForPanel}
                   onBackToList={() => setSelectedSubagent(null)}
