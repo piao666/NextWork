@@ -37,6 +37,14 @@ const CRON_DELIVERY_CHANNEL_REQUIRED_RE = /Channel is required|no configured cha
 // 发生在启动时。
 const LEGACY_WORKSPACE_STATE_RE = /Legacy workspace setup state requires migration/i;
 
+// 操作者取消类：暂停/删除任务时，引擎会取消正在跑的那一次运行，并把英文
+// 原因写进 run.error（openclaw/src/cron/service/ops-mutations.ts、
+// active-jobs.ts、"Cancelled by operator." 兜底）。这不是故障而是用户自己的
+// 操作，原文透出只会让人以为任务坏了。历史记录里已落库的英文原文也靠这几条
+// 规则翻回来，所以规则写在展示侧而不是改引擎文案。
+const CRON_JOB_DISABLED_BY_OPERATOR_RE = /cron job disabled by operator/i;
+const CRON_JOB_REMOVED_BY_OPERATOR_RE = /cron job removed by operator|Cancelled by operator/i;
+
 // OpenClaw appends a "Current time: ... (tz)\nReference UTC: ..." block to cron
 // prompts as agent-facing context. Match either line anywhere so display paths
 // can strip it. Display-only.
@@ -48,6 +56,12 @@ export function formatScheduledTaskLastError(lastError: string): string {
   }
   if (LEGACY_WORKSPACE_STATE_RE.test(lastError)) {
     return i18nService.t('scheduledTasksLegacyWorkspaceData');
+  }
+  if (CRON_JOB_DISABLED_BY_OPERATOR_RE.test(lastError)) {
+    return i18nService.t('scheduledTasksRunCancelledJobPaused');
+  }
+  if (CRON_JOB_REMOVED_BY_OPERATOR_RE.test(lastError)) {
+    return i18nService.t('scheduledTasksRunCancelled');
   }
   if (LOCAL_PROVIDER_PRECHECK_SKIPPED_RE.test(lastError)) {
     return i18nService.t('scheduledTasksLocalProviderRetrying');

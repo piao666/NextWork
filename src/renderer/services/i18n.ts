@@ -3560,6 +3560,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     scheduledTasksLocalProviderRetrying: '本地服务暂未就绪，本次任务已跳过，将在下次计划时间自动重试。',
     scheduledTasksDeliveryChannelRequired: '任务结果无法投递：未检测到可用的消息渠道，任务的投递平台（如钉钉、企业微信）可能已断开连接，请重新连接后再试。',
     scheduledTasksLegacyWorkspaceData: '任务未执行：检测到旧版本遗留的工作区数据，请重启应用完成更新后重试。',
+    scheduledTasksRunCancelledJobPaused: '任务已暂停，正在执行的本次运行已取消。',
+    scheduledTasksRunCancelled: '本次运行已取消。',
     scheduledTasksModelTemporarilyUnavailable: '当前任务模型暂不可用，请稍后重试或更换模型。',
     scheduledTasksModelUnavailableBanner: '当前任务使用的模型已不在可用模型列表中，建议更换模型。',
     scheduledTasksModelUnavailableChip: '模型不可用',
@@ -7714,6 +7716,9 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
       'The task result could not be delivered: no message channels are configured. The delivery platform (e.g. DingTalk, WeCom) may be disconnected. Reconnect it and retry.',
     scheduledTasksLegacyWorkspaceData:
       'The task did not run: workspace data left over from an older version was detected. Restart the app to finish updating, then try again.',
+    scheduledTasksRunCancelledJobPaused:
+      'The task was paused, so this run was cancelled.',
+    scheduledTasksRunCancelled: 'This run was cancelled.',
     scheduledTasksModelTemporarilyUnavailable:
       'The task model is temporarily unavailable. Please try again later or select another model.',
     scheduledTasksModelUnavailableBanner:
