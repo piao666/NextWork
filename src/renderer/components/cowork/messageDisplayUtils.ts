@@ -214,7 +214,8 @@ const getCommandSemanticActivityText = (
   if (/\b(?:python-docx|from\s+docx|Document\s*\(|reportlab|python-pptx|Presentation\s*\()\b/i.test(command)) {
     return getSemanticStepText('create', safeDocumentTarget, state);
   }
-  if (/\b(?:new-item|mkdir|md|touch)\b|\b(?:set-content|out-file)\b/i.test(command)) {
+  // 同 getCommandSemanticKind：`md` 要防住 .md 扩展名（改一处必须同时改另一处）。
+  if (/(?<!\.)\b(?:new-item|mkdir|md|touch)\b|\b(?:set-content|out-file)\b/i.test(command)) {
     return getSemanticStepText('create', target, state);
   }
   if (/\b(?:curl|wget|invoke-webrequest|invoke-restmethod)\b/i.test(command)) {
@@ -1184,8 +1185,15 @@ export const getMessageModelLabel = (metadata?: CoworkMessageMetadata | null): s
   return model.includes('/') ? (model.split('/').pop() || model) : model;
 };
 
-export const messageMetaClassName = (visible: boolean, align: 'left' | 'right' = 'left'): string => [
-  'flex items-center gap-2 mt-1 text-[11px] text-zinc-400 dark:text-zinc-500 select-none transition-opacity duration-200',
+export const messageMetaClassName = (
+  visible: boolean,
+  align: 'left' | 'right' = 'left',
+  gapClass = 'gap-2',
+  mtClass = 'mt-1',
+): string => [
+  'flex items-center text-[11px] text-zinc-400 dark:text-zinc-500 select-none transition-opacity duration-200',
+  mtClass,
+  gapClass,
   align === 'right' ? 'justify-end' : '',
   visible ? 'opacity-100' : 'opacity-0 pointer-events-none',
 ].filter(Boolean).join(' ');
@@ -1842,7 +1850,11 @@ const getCommandSemanticKind = (command: string): ToolSemanticKind => {
   if (/\b(?:python-docx|from\s+docx|Document\s*\(|reportlab|python-pptx|Presentation\s*\()\b/i.test(command)) {
     return 'create';
   }
-  if (/\b(?:new-item|mkdir|md|touch)\b|\b(?:set-content|out-file)\b/i.test(command)) return 'create';
+  // `md` 只在作为命令出现时才算创建：裸的 \bmd\b 会把「读取 提案.md」这类扩展名
+  // 一起吃进来（.md 前是非单词字符，词边界照样成立），读文件就会挂上创建图标。
+  if (/(?<!\.)\b(?:new-item|mkdir|md|touch)\b|\b(?:set-content|out-file)\b/i.test(command)) {
+    return 'create';
+  }
   if (/\b(?:curl|wget|invoke-webrequest|invoke-restmethod)\b/i.test(command)) return 'fetch';
   if (/\b(?:get-content|cat|type|head|tail)\b/i.test(command)) return 'view';
   if (/\b(?:add-content)\b/i.test(command)) return 'edit';

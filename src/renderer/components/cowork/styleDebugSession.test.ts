@@ -81,12 +81,15 @@ describe('样式调试假会话走真实解析链路', () => {
     )).toBe(true);
   });
 
-  it('工具调用全部配对成功，没有孤儿 tool_result', () => {
+  it('工具调用全部配对成功；只留一条刻意安排的孤儿 tool_result', () => {
     const items = buildDisplayItems(sessionOf(StyleDebugBottomState.Executing).messages);
     const orphanResults = items.filter(
       item => item.type === 'message' && item.message.type === 'tool_result',
     );
-    expect(orphanResults).toHaveLength(0);
+    // 语义图标那一轮刻意留了一条没有配对的 tool_result（验孤儿结果行的默认图标 +
+    // 状态圆点），除此之外不允许再有 —— 假数据里的工具配对仍是全绿。
+    expect(orphanResults).toHaveLength(1);
+    expect(orphanResults[0].type === 'message' && orphanResults[0].message.id).toBe('sd-r-orphan');
 
     const groups = items.filter(item => item.type === 'tool_group');
     expect(groups.length).toBeGreaterThan(0);

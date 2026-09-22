@@ -647,46 +647,50 @@ const oneLightHighlightStyle = HighlightStyle.define([
  * 只作用于 merge diff 块，普通代码块仍走 One Light / One Dark。
  */
 const githubDiffLightHighlightStyle = HighlightStyle.define([
-  { tag: [t.name, t.tagName, t.typeName, t.className, t.namespace], color: '#116329' },
-  { tag: [t.propertyName, t.attributeName], color: '#0550ae' },
-  { tag: t.keyword, color: '#cf222e' },
+  { tag: [t.name, t.tagName, t.typeName, t.className, t.namespace], color: '#06BC64' },
+  { tag: [t.propertyName, t.attributeName], color: '#2572CB' },
+  { tag: t.keyword, color: '#EA0000' },
   { tag: [t.string, t.special(t.string), t.attributeValue], color: '#0a3069' },
-  { tag: [t.number, t.atom, t.bool, t.color, t.constant(t.name), t.standard(t.name)], color: '#0550ae' },
+  { tag: [t.number, t.atom, t.bool, t.color, t.constant(t.name), t.standard(t.name)], color: '#2572CB' },
   { tag: [t.variableName, t.special(t.variableName), t.changed, t.annotation, t.modifier, t.self], color: '#953800' },
   { tag: [t.function(t.variableName), t.labelName], color: '#8250df' },
-  { tag: [t.operator, t.operatorKeyword, t.escape, t.regexp], color: '#0550ae' },
-  { tag: [t.link, t.url], color: '#0969da' },
+  { tag: [t.operator, t.operatorKeyword, t.escape, t.regexp], color: '#2572CB' },
+  { tag: [t.link, t.url], color: '#2572CB' },
+  // <!DOCTYPE html> 单独拎出来：lezer 打的是 documentMeta（meta 族），
+  // 不写这条会被下面注释灰吃掉，设计上要红。
+  { tag: t.documentMeta, color: '#EA0000' },
   { tag: [t.definition(t.name), t.separator], color: '#24292f' },
   { tag: [t.meta, t.comment, t.processingInstruction], color: '#6e7781' },
-  { tag: t.heading, fontWeight: 'bold', color: '#0550ae' },
+  { tag: t.heading, fontWeight: 'bold', color: '#2572CB' },
   { tag: t.strong, fontWeight: 'bold' },
   { tag: t.emphasis, fontStyle: 'italic' },
   { tag: t.strikethrough, textDecoration: 'line-through' },
-  { tag: t.inserted, color: '#116329' },
+  { tag: t.inserted, color: '#06BC64' },
   { tag: t.deleted, color: '#82071e' },
-  { tag: t.invalid, color: '#cf222e' },
+  { tag: t.invalid, color: '#EA0000' },
 ]);
 
 /** GitHub Dark 版本的 diff 色板（深色模式）。 */
 const githubDiffDarkHighlightStyle = HighlightStyle.define([
-  { tag: [t.name, t.tagName, t.typeName, t.className, t.namespace], color: '#7ee787' },
-  { tag: [t.propertyName, t.attributeName], color: '#79c0ff' },
-  { tag: t.keyword, color: '#ff7b72' },
+  { tag: [t.name, t.tagName, t.typeName, t.className, t.namespace], color: '#06BC64' },
+  { tag: [t.propertyName, t.attributeName], color: '#2572CB' },
+  { tag: t.keyword, color: '#EA0000' },
   { tag: [t.string, t.special(t.string), t.attributeValue], color: '#a5d6ff' },
-  { tag: [t.number, t.atom, t.bool, t.color, t.constant(t.name), t.standard(t.name)], color: '#79c0ff' },
+  { tag: [t.number, t.atom, t.bool, t.color, t.constant(t.name), t.standard(t.name)], color: '#2572CB' },
   { tag: [t.variableName, t.special(t.variableName), t.changed, t.annotation, t.modifier, t.self], color: '#ffa657' },
   { tag: [t.function(t.variableName), t.labelName], color: '#d2a8ff' },
-  { tag: [t.operator, t.operatorKeyword, t.escape, t.regexp], color: '#79c0ff' },
-  { tag: [t.link, t.url], color: '#a5d6ff' },
+  { tag: [t.operator, t.operatorKeyword, t.escape, t.regexp], color: '#2572CB' },
+  { tag: [t.link, t.url], color: '#2572CB' },
+  { tag: t.documentMeta, color: '#EA0000' },
   { tag: [t.definition(t.name), t.separator], color: '#c9d1d9' },
   { tag: [t.meta, t.comment, t.processingInstruction], color: '#8b949e' },
-  { tag: t.heading, fontWeight: 'bold', color: '#79c0ff' },
+  { tag: t.heading, fontWeight: 'bold', color: '#2572CB' },
   { tag: t.strong, fontWeight: 'bold' },
   { tag: t.emphasis, fontStyle: 'italic' },
   { tag: t.strikethrough, textDecoration: 'line-through' },
-  { tag: t.inserted, color: '#7ee787' },
+  { tag: t.inserted, color: '#06BC64' },
   { tag: t.deleted, color: '#ffdcd7' },
-  { tag: t.invalid, color: '#ff7b72' },
+  { tag: t.invalid, color: '#EA0000' },
 ]);
 
 const baseTheme = EditorView.theme({

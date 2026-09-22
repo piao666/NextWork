@@ -69,6 +69,7 @@ import { CoworkUiEvent } from './constants';
 import CoworkPromptInput, { type CoworkPromptInputRef } from './CoworkPromptInput';
 import CoworkSessionDetail from './CoworkSessionDetail';
 import { createDirectTypewriter } from './directTypewriter';
+import EnginePreparingSplash from './EnginePreparingSplash';
 import { reportPromptTemplateAction } from './promptAnalytics';
 import { buildCoworkSystemPrompt } from './skillSystemPrompt';
 import { useStyleDebugState } from './StyleDebugToggle';
@@ -98,6 +99,14 @@ const BRAND_SKILLS_CONFIG = [
  * 把等待指示器关掉并提示引擎未就绪，避免用户对着一个永远转的圆点干等。
  */
 const DIRECT_HANDOFF_TIMEOUT_MS = 60_000;
+
+/**
+ * 进程内引擎是否已经就绪过一次 —— 「AI引擎准备中」整屏页只在它之前出现。
+ * 也就是说只有冷启动那一次会整屏接管首页：此后后台换配置、手动重启网关都会再进
+ * starting，但引擎已经跑过、用户也早已进过主界面，不该再被挡一次。
+ * 放模块级（不是组件 state）是为了 CoworkView 卸载重挂也记得这件事。
+ */
+let engineHasEverStarted = false;
 
 const logCoworkViewModel = (message: string): void => {
   console.debug(`[CoworkView] ${message}`);
@@ -1569,6 +1578,13 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     };
   }, [currentSession]);
 
+  // 引擎就绪过就把「冷启动窗口」关掉，之后的重启不再整屏接管首页。
+  // 必须挂在下面那个 `if (!isInitialized)` 提前 return 之前：挪到 isEngineReady 那边，
+  // 首次渲染（还没初始化完）会跳过它，初始化完成后 hook 数量就多一个 —— Rules of Hooks 直接炸。
+  useEffect(() => {
+    if (isOpenClawReadyForSession(openClawStatus)) engineHasEverStarted = true;
+  }, [openClawStatus]);
+
   if (!isInitialized) {
     return (
       <div className="flex-1 h-full flex flex-col bg-background">
@@ -1593,6 +1609,15 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   );
   const isEngineError = openClawStatus?.phase === 'error';
   const isEngineReady = isOpenClawReadyForSession(openClawStatus);
+
+  // 引擎冷启动窗口期的整屏等待页，只在首页（未选中会话、也没有正在打开的目标）出现：
+  // 冷启动 20～40 秒里右侧原本是块"能打字但发不出去"的空首页。会话里的等待仍走对话流
+  // 里的 EnginePreparingPanel —— 那里有用户自己的消息和上下文，不能被整屏页盖掉。
+  // 再叠一道「冷启动那一次」：engineHasEverStarted 置位后，重启网关不再整屏接管。
+  const showEnginePreparingSplash = !engineHasEverStarted
+    && !shouldPresentConversation
+    && !styleDebug.payload
+    && openClawStatus?.phase === 'starting';
 
   const homeHeader = (
     <div className="draggable relative z-10 flex h-12 items-center justify-between px-4 shrink-0">
@@ -1709,7 +1734,13 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       {/* 样式调试悬浮条由 App 统一渲染：除假会话外它还要管确认弹窗的形态，
           那些弹窗可能在任意页弹出，挂在这一层就会看不到条。 */}
 
-      {(currentSession || styleDebug.payload) ? (
+      {showEnginePreparingSplash ? (
+        <>
+          {/* Header：保留顶部拖拽区与折叠/更新入口，内容区整体换成等待页 */}
+          {homeHeader}
+          <EnginePreparingSplash status={openClawStatus} />
+        </>
+      ) : (currentSession || styleDebug.payload) ? (
         <div className="relative z-10 flex-1 flex flex-col h-full">
           {engineStatusBanner}
           <CoworkSessionDetail

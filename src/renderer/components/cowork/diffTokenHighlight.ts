@@ -27,19 +27,19 @@ type TokenSpec = { tags: readonly Tag[]; className: string };
  */
 const TOKEN_SPECS: readonly TokenSpec[] = [
   { tags: [t.function(t.variableName), t.labelName], className: 'text-[#8250df] dark:text-[#d2a8ff]' },
-  { tags: [t.propertyName, t.attributeName], className: 'text-[#0550ae] dark:text-[#79c0ff]' },
+  { tags: [t.propertyName, t.attributeName], className: 'text-[#2572CB]' },
   {
     tags: [t.typeName, t.className, t.namespace, t.tagName],
-    className: 'text-[#116329] dark:text-[#7ee787]',
+    className: 'text-[#06BC64]',
   },
-  { tags: [t.keyword], className: 'text-[#cf222e] dark:text-[#ff7b72]' },
+  { tags: [t.keyword], className: 'text-[#EA0000]' },
   {
     tags: [t.string, t.special(t.string), t.attributeValue, t.regexp, t.escape],
     className: 'text-[#0a3069] dark:text-[#a5d6ff]',
   },
   {
     tags: [t.number, t.atom, t.bool, t.color, t.constant(t.name), t.standard(t.name)],
-    className: 'text-[#0550ae] dark:text-[#79c0ff]',
+    className: 'text-[#2572CB]',
   },
   {
     tags: [
@@ -53,17 +53,20 @@ const TOKEN_SPECS: readonly TokenSpec[] = [
     ],
     className: 'text-[#953800] dark:text-[#ffa657]',
   },
-  { tags: [t.operator, t.operatorKeyword], className: 'text-[#0550ae] dark:text-[#79c0ff]' },
-  { tags: [t.link, t.url], className: 'text-[#0969da] dark:text-[#a5d6ff]' },
+  { tags: [t.operator, t.operatorKeyword], className: 'text-[#2572CB]' },
+  { tags: [t.link, t.url], className: 'text-[#2572CB]' },
+  // <!DOCTYPE html>：lezer 打的是 documentMeta（meta 族），不单独拎出来会被下面的
+  // 注释灰吃掉，设计上要和关键字一样是红的。
+  { tags: [t.documentMeta], className: 'text-[#EA0000]' },
   { tags: [t.meta, t.comment, t.processingInstruction], className: 'text-[#6e7781] dark:text-[#8b949e]' },
   { tags: [t.name, t.definition(t.name), t.separator], className: 'text-[#24292f] dark:text-[#c9d1d9]' },
   { tags: [t.heading], className: 'font-bold text-[#0550ae] dark:text-[#79c0ff]' },
   { tags: [t.strong], className: 'font-bold' },
   { tags: [t.emphasis], className: 'italic' },
   { tags: [t.strikethrough], className: 'line-through' },
-  { tags: [t.inserted], className: 'text-[#116329] dark:text-[#7ee787]' },
+  { tags: [t.inserted], className: 'text-[#06BC64]' },
   { tags: [t.deleted], className: 'text-[#82071e] dark:text-[#ffdcd7]' },
-  { tags: [t.invalid], className: 'text-[#cf222e] dark:text-[#ff7b72]' },
+  { tags: [t.invalid], className: 'text-[#EA0000]' },
 ];
 
 /** 首匹配策略：只返回一个 class，避免多个 class 的 color 互相打架。 */

@@ -16,7 +16,7 @@ const flushText = (
   nodes.push(
     <div
       key={`${keyPrefix}-${nodes.length}`}
-      className="whitespace-pre-wrap break-words text-foreground/90"
+      className="cowork-user-message-text cowork-scrollbar whitespace-pre-wrap break-words dark:text-foreground/90"
     >
       {text}
     </div>

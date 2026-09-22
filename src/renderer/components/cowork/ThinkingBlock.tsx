@@ -17,6 +17,48 @@ const isMostlyChinese = (value: string): boolean => {
   return !!chineseChars && chineseChars.length / value.length > 0.3;
 };
 
+const URL_PATTERN = /https?:\/\/[^\s<>"'`]+/g;
+/** URL 尾部常见的句读符号不算链接本身，剥出来当普通文本。 */
+const TRAILING_PUNCTUATION = /[.,;:!?。，；：！？、]+$/;
+
+/** 思考内容里的 URL 渲染成可点链接（设计稿：链接色 #294AFB）。 */
+const renderContentWithLinks = (text: string): React.ReactNode => {
+  const nodes: React.ReactNode[] = [];
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+  URL_PATTERN.lastIndex = 0;
+
+  while ((match = URL_PATTERN.exec(text)) !== null) {
+    const raw = match[0];
+    const url = raw.replace(TRAILING_PUNCTUATION, '');
+    const trailing = raw.slice(url.length);
+    if (match.index > cursor) nodes.push(text.slice(cursor, match.index));
+    if (url) {
+      nodes.push(
+        <a
+          key={`${match.index}-${url}`}
+          href={url}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="text-[#294AFB] break-words [overflow-wrap:anywhere]"
+          onClick={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            void (window as any)?.electron?.shell?.openExternal?.(url);
+          }}
+        >
+          {url}
+        </a>,
+      );
+    }
+    if (trailing) nodes.push(trailing);
+    cursor = match.index + raw.length;
+  }
+
+  if (cursor < text.length) nodes.push(text.slice(cursor));
+  return nodes;
+};
+
 const ThinkingBlock: React.FC<{
   message: CoworkMessage;
   mapDisplayText?: (value: string) => string;
@@ -88,7 +130,7 @@ const ThinkingBlock: React.FC<{
         <button
           onClick={handleToggleExpanded}
           className={`flex flex-1 items-center gap-2 text-left hover:bg-surface-raised/50 transition-colors ${
-            compact ? 'rounded-md px-1 py-1' : 'px-3 py-2'
+            compact ? 'rounded-md pr-1 py-1' : 'px-3 py-2'
           }`}
         >
           <i
@@ -96,12 +138,9 @@ const ThinkingBlock: React.FC<{
             style={{ fontSize: 14, lineHeight: 1 }}
             aria-hidden="true"
           />
-          <span className="text-xs font-medium text-secondary">
+          <span className="cowork-thinking-collapsed-title dark:text-secondary">
             {i18nService.t('reasoning')}
           </span>
-          {isCurrentlyStreaming && (
-            <span className="w-1.5 h-1.5 rounded-full bg-primary animate-pulse" />
-          )}
         </button>
         <div className="flex items-center gap-1 pr-1.5">
           {needsTranslation && (
@@ -135,7 +174,7 @@ const ThinkingBlock: React.FC<{
             className="p-1 rounded transition-colors hover:bg-surface-raised/60"
           >
             <ChevronRightIcon
-              className={`h-3 w-3 text-secondary/60 transition-transform duration-200 ${
+              className={`h-3 w-3 text-secondary transition-transform duration-200 ${
                 isExpanded ? 'rotate-90' : ''
               }`}
             />
@@ -144,10 +183,10 @@ const ThinkingBlock: React.FC<{
       </div>
       {isExpanded && (
         <div className={compact
-          ? 'ml-2 mt-1 max-h-[300px] overflow-y-auto border-l border-border/60 px-3 pb-2'
-          : 'px-3 pb-3 max-h-[300px] overflow-y-auto border-t border-border/50'}>
+          ? 'cowork-scrollbar ml-2 mt-1 max-h-[207px] overflow-y-auto border-l-4 border-[#EBEBEB] pl-4 pr-3 pb-2'
+          : 'cowork-scrollbar px-3 pb-3 max-h-[207px] overflow-y-auto border-t border-border/50'}>
           <div className="text-xs leading-relaxed text-muted whitespace-pre-wrap pt-2">
-            {renderedContent}
+            {renderContentWithLinks(renderedContent)}
           </div>
         </div>
       )}

@@ -19,9 +19,7 @@ import type { MarketplaceKit } from '../../types/kit';
 import type { Skill } from '../../types/skill';
 import { formatMessageDateTime } from '../../utils/tokenFormat';
 import { parseUserMessageForDisplay } from '../../utils/userMessageDisplay';
-import EditIcon from '../icons/EditIcon';
 import GoalIcon from '../icons/GoalIcon';
-import MessageCopyIcon from '../icons/MessageCopyIcon';
 import SidebarKitsIcon from '../icons/SidebarKitsIcon';
 import SkillIcon from '../icons/SkillIcon';
 import { reportConversationMessageAction } from './conversationAnalytics';
@@ -89,7 +87,10 @@ const CopyButton: React.FC<{
           <polyline points="20 6 9 17 4 12"></polyline>
         </svg>
       ) : (
-        <MessageCopyIcon className="w-4 h-4 text-[var(--icon-secondary)]" />
+        <i
+          className="iconfont icon-NW_icon_fuzhi inline-flex h-4 w-4 shrink-0 items-center justify-center text-[16px] leading-none text-[#6B6B6B]"
+          aria-hidden="true"
+        />
       )}
     </button>
   );
@@ -113,7 +114,10 @@ const ReEditButton: React.FC<{
       tabIndex={visible ? 0 : -1}
       title={i18nService.t('coworkReEdit')}
     >
-      <EditIcon className="w-4 h-4 text-[var(--icon-secondary)]" />
+      <i
+        className="iconfont icon-NW_icon_bianji1 inline-flex h-4 w-4 shrink-0 items-center justify-center text-[16px] leading-none text-[#6B6B6B]"
+        aria-hidden="true"
+      />
     </button>
   );
 };
@@ -192,7 +196,6 @@ const UserMessageItem: React.FC<{
   onReEdit?: (message: CoworkMessage) => void;
   onLocateSelectedText?: (sourceMessageId: string) => void;
 }> = React.memo(({ message, skills, marketplaceKits = [], onReEdit, onLocateSelectedText }) => {
-  const [isHovered, setIsHovered] = useState(false);
   const [expandedImage, setExpandedImage] = useState<ImagePreviewSource | null>(null);
   const [, setDescriptionTranslationTick] = useState(0);
   // 市场描述缓存落地后强制重渲染，让技能徽标 tooltip 里出现中文字幕
@@ -204,17 +207,6 @@ const UserMessageItem: React.FC<{
     return unsubscribe;
   }, []);
   const modelLabel = getMessageModelLabel(message.metadata);
-  const handleBlur = useCallback((event: React.FocusEvent<HTMLDivElement>) => {
-    const nextTarget = event.relatedTarget;
-    if (nextTarget instanceof Node && event.currentTarget.contains(nextTarget)) return;
-    setIsHovered(false);
-  }, []);
-  const handleMouseLeave = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
-    if (document.activeElement instanceof HTMLElement && event.currentTarget.contains(document.activeElement)) {
-      document.activeElement.blur();
-    }
-    setIsHovered(false);
-  }, []);
 
   const metadata = message.metadata as CoworkMessageMetadata | undefined;
   const isGoalSettingMessage = hasGoalSettingMessageMetadata(metadata);
@@ -270,16 +262,12 @@ const UserMessageItem: React.FC<{
     <div
       className={`py-2 ${COWORK_DETAIL_GUTTER_CLASS} focus:outline-none`}
       tabIndex={0}
-      onMouseEnter={() => setIsHovered(true)}
-      onMouseLeave={handleMouseLeave}
-      onFocus={() => setIsHovered(true)}
-      onBlur={handleBlur}
     >
       <div className={COWORK_DETAIL_CONTENT_CLASS}>
         <div>
           <div className="flex items-start gap-3 flex-row-reverse">
             <div className="w-full min-w-0 flex flex-col items-end">
-              <div className="w-fit max-w-full rounded-2xl px-4 py-2.5 bg-surface text-foreground shadow-subtle">
+              <div className="cowork-user-message-bubble w-fit max-w-full text-foreground dark:bg-surface">
                 {browserAnnotationCount > 0 && (
                   <div className={(selectedTextSnippets.length > 0 || displayContent?.trim() || displayImageAttachments.length > 0 || hasCapabilityBadges) ? 'mb-2' : ''}>
                     <div
@@ -340,9 +328,15 @@ const UserMessageItem: React.FC<{
                 )}
               </div>
               <div className="flex w-full items-center justify-end gap-2">
-                <div className={messageMetaClassName(isHovered, 'right')} aria-hidden={!isHovered}>
-                  <span>{formatMessageDateTime(message.timestamp)}</span>
+                <div className={messageMetaClassName(true, 'right', 'gap-3', 'mt-0.5')}>
+                  <span className="cowork-user-message-time">{formatMessageDateTime(message.timestamp)}</span>
                   {modelLabel && <span>{modelLabel}</span>}
+                  {onReEdit && (
+                    <ReEditButton
+                      visible={true}
+                      onClick={handleReEditClick}
+                    />
+                  )}
                   <CopyButton
                     content={message.content}
                     onCopy={(result) => reportConversationMessageAction({
@@ -354,14 +348,8 @@ const UserMessageItem: React.FC<{
                         copiedLength: message.content.length,
                       },
                     })}
-                    visible={isHovered}
+                    visible={true}
                   />
-                  {onReEdit && (
-                    <ReEditButton
-                      visible={isHovered}
-                      onClick={handleReEditClick}
-                    />
-                  )}
                 </div>
                 {isGoalSettingMessage && (
                   <div className="mt-1 inline-flex h-5 shrink-0 items-center gap-1 text-[11px] leading-none text-zinc-400 dark:text-zinc-500 select-none">

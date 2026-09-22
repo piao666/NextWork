@@ -342,7 +342,7 @@ const InlineSkillEditor = forwardRef<InlineSkillEditorHandle, InlineSkillEditorP
   return (
     <div className={wrapperClassName}>
       {!value && skills.length === 0 && (
-        <div className="pointer-events-none absolute inset-0 px-4 py-2 text-secondary/60">
+        <div className="cowork-prompt-placeholder pointer-events-none absolute inset-0 px-4 py-2 text-secondary/60">
           {placeholder}
         </div>
       )}

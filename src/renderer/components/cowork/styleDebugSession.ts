@@ -2,8 +2,9 @@
  * 样式调试专用假会话（dev-only）。
  *
  * 目的：调对话 UI 样式时不必去真实会话里凑状态 —— 一份假数据把
- * 报错、文件增删、折叠组、媒体生成、计划确认、压缩分隔线等分支
- * 一次铺满，且走的是真实渲染链路（CoworkSessionDetail → AssistantTurnBlock）。
+ * 报错、中断、文件增删、折叠组、媒体生成、计划确认、压缩分隔线、
+ * 各类步骤的语义图标等分支一次铺满，且走的是真实渲染链路
+ * （CoworkSessionDetail → AssistantTurnBlock）。
  *
  * 生产构建下 STYLE_DEBUG_SUPPORTED 恒为 false，本模块不会被激活。
  */
@@ -39,6 +40,7 @@ export const StyleDebugBottomState = {
   Executing: 'executing',
   EnginePreparing: 'enginePreparing',
   Completed: 'completed',
+  Interrupted: 'interrupted',
   Error: 'error',
 } as const;
 export type StyleDebugBottomState =
@@ -224,6 +226,100 @@ const PLAN_TEXT = `1. 定稿品牌定位与口味矩阵（已确认：低糖手�
 5. 交付物：提案.pdf、kv-*.png、详情页文案.md`;
 
 // ── 假会话消息 ───────────────────────────────────────────────────────────────
+
+/**
+ * 「语义图标全覆盖」轮：每一类步骤各来一条，右侧注释写的就是该行前面应该出现的
+ * 图标（取值见 messageDisplayUtils 的 TOOL_SEMANTIC_ICONS），测试照着逐行比对即可。
+ *
+ * 这些步骤是连续的，会被折进同一个折叠组 —— 组头只显示组内语义最高的那一个图标，
+ * 逐行图标要展开才看得到。这是刻意保留的：组头与逐行是两条渲染路径，都要能验。
+ * 最后那条 tool_result 没有配对的 tool_use（引擎丢事件时会留下这种行），
+ * 走孤儿结果行分支：默认图标 + 状态圆点。
+ */
+function buildStyleDebugSemanticIconRound(): CoworkMessage[] {
+  /** 一分钟里排 30 多条消息：时间戳只影响先后顺序，不挤占后面几轮的分钟数。 */
+  const stepAt = (index: number): number => 23.5 + index * 0.03;
+  const stepPair = (
+    index: number,
+    toolId: string,
+    toolName: string,
+    toolInput: Record<string, unknown>,
+    result: string,
+  ): CoworkMessage[] => [
+    toolUseMessage(toolId, toolName, toolInput, stepAt(index)),
+    toolResultMessage(`sd-${toolId}-result`, toolId, result, stepAt(index)),
+  ];
+
+  return [
+    userMessage('sd-u-icons', '把各类操作都跑一遍，我要照着看每一步前面的图标对不对。', stepAt(0)),
+    // 读取 → 查看
+    ...stepPair(1, 'sd-t9', 'Read', { file_path: '/Users/dev/projects/mooncake/竞品分析.md' },
+      COMPETITOR_ANALYSIS),
+    // 写可预览的产物（md/pdf/图片…）→ 查看：产物到手先要「看」
+    ...stepPair(2, 'sd-t10', 'Write', {
+      file_path: '/Users/dev/projects/mooncake/详情页文案.md',
+      content: '# 详情页文案\n\n- 主标题：低糖手作，一口团圆\n- 卖点：流心奶黄 / 陈皮豆沙\n',
+    }, 'File created successfully at 详情页文案.md (2196 bytes)'),
+    // 写代码等不可预览的文件 → 创建
+    ...stepPair(3, 'sd-t11', 'Write', {
+      file_path: '/Users/dev/projects/mooncake/tools/upload_assets.py',
+      content: 'import argparse\n\n\ndef main() -> None:\n    parser = argparse.ArgumentParser()\n',
+    }, 'File created successfully at tools/upload_assets.py (412 bytes)'),
+    // 二次修改已有文件 → 修改
+    ...stepPair(4, 'sd-t12', 'Edit', {
+      file_path: '/Users/dev/projects/mooncake/gen_mooncake_pdf.py',
+      old_string: '    body_style.fontSize = 12',
+      new_string: '    body_style.fontSize = 13',
+    }, 'Applied 1 edit to gen_mooncake_pdf.py'),
+    // 搜文件 → 搜索
+    ...stepPair(5, 'sd-t13', 'Glob', { pattern: 'assets/**/*.{png,jpg}' },
+      'assets/kv-mooncake.png\nassets/backup/kv-mooncake.png'),
+    // 抓网页内容 → 获取
+    ...stepPair(6, 'sd-t14', 'WebFetch', { url: 'https://example.com/mooncake-trends' },
+      '已抓取页面正文（约 12 KB）：中秋礼盒设计趋势 2026 …'),
+    // 打开浏览器 / 网站管理 → 网站
+    ...stepPair(7, 'sd-t15', 'Browser', { url: 'https://open.nextwork.com/sites' },
+      '浏览器已打开站点管理页'),
+    // 读表格做分析 → 分析
+    ...stepPair(8, 'sd-t16', 'Bash', {
+      command: `python3 -c "import pandas as pd; df = pd.read_excel('assets/口味矩阵.xlsx'); print(df.describe())"`,
+    }, '        甜度        成本\ncount   4.0        4.0\nmean    0.62       18.4'),
+    // 下载远端文件 → 获取
+    ...stepPair(9, 'sd-t17', 'Bash', {
+      command: 'curl -o assets/ref.png https://example.com/ref.png',
+    }, '  % Total    % Received\n100  25384  100  25384    0     0  1.2M      0'),
+    // 删除文件 → 删除
+    ...stepPair(10, 'sd-t18', 'Bash', { command: 'rm -f assets/草稿-v1.png' },
+      '已删除 assets/草稿-v1.png'),
+    // 复制文件 → 复制
+    ...stepPair(11, 'sd-t19', 'Bash', {
+      command: 'cp assets/kv-mooncake.png assets/backup/kv-mooncake.png',
+    }, '已复制到 assets/backup/kv-mooncake.png'),
+    // 移动文件 → 移动（字体包暂无「移动」字形，暂时落默认图标）
+    ...stepPair(12, 'sd-t20', 'Bash', { command: 'mv assets/草稿.png assets/archive/' },
+      '已移动到 assets/archive/草稿.png'),
+    // 跑脚本工具（非 .py/.test）→ 执行任务（同样暂无字形，落默认图标）
+    ...stepPair(13, 'sd-t21', 'Bash', { command: 'node scripts/export.js --out bundle' },
+      '导出完成：bundle.zip（1.8 MB）'),
+    // 跑生成脚本 → 执行
+    ...stepPair(14, 'sd-t22', 'Bash', {
+      command: 'cd /Users/dev/projects/mooncake && python3 gen_mooncake_pdf.py --out 提案.pdf',
+    }, 'PDF 已生成：提案.pdf（868 KB，12 页）'),
+    // 孤儿 tool_result：没有配对的 tool_use → 默认图标
+    toolResultMessage(
+      'sd-r-orphan',
+      'sd-t-orphan-missing',
+      '已删除 assets/草稿-v2.png',
+      stepAt(15),
+    ),
+    assistantMessage(
+      'sd-a-icons',
+      '上面每一类都跑到了：读取、写产物、写代码、修改、搜索、抓取、开浏览器、表格分析、删除、复制、移动、执行。移动和执行任务这两个图标字体包里还没有字形，先落的默认图标。',
+      stepAt(16),
+      { isFinal: true },
+    ),
+  ];
+}
 
 function buildStyleDebugMessages(): CoworkMessage[] {
   return [
@@ -421,7 +517,10 @@ function buildStyleDebugMessages(): CoworkMessage[] {
       { isFinal: true },
     ),
 
-    // ── 第 6 轮：计划确认 + 压缩分隔线 + 流式收尾 ────────────────────────────
+    // ── 第 6 轮：语义图标全覆盖（每类步骤各一条，逐行对照图标）────────────────
+    ...buildStyleDebugSemanticIconRound(),
+
+    // ── 第 7 轮：计划确认 + 压缩分隔线 + 流式收尾 ────────────────────────────
     {
       id: 'sd-sys-compact',
       type: 'system',
@@ -490,6 +589,27 @@ function buildStyleDebugErrorTail(): CoworkMessage[] {
   ];
 }
 
+/**
+ * 「中断」档追加的尾巴：一条用户诉求 + 一条 interrupted_turn 系统消息。
+ *
+ * 中断卡在真实链路里的形态：**system 类型、content 非空、kind=interrupted_turn**
+ * （`coworkStore.resetRunningSessions` 在生产里就是这么写的），渲染出来是普通提示
+ * 卡片 —— 即那枚信息图标（非错误态）的取景处。文案照抄 main 侧 i18n
+ * 的 `taskInterruptedByAppRestart`，免得假数据比线上好看。
+ */
+function buildStyleDebugInterruptedTail(): CoworkMessage[] {
+  return [
+    userMessage('sd-u-interrupted', '先把草稿清一遍，再出最终版提案。', 30),
+    {
+      id: 'sd-sys-interrupted',
+      type: 'system',
+      content: '[任务被中断] 上一轮任务执行到一半时应用退出了，这一轮没有跑完（工具结果没有返回）。可以回复「继续」让我接着做。',
+      timestamp: at(30.5),
+      metadata: { kind: CoworkSystemMessageKind.InterruptedTurn },
+    },
+  ];
+}
+
 function buildStyleDebugArtifacts(): Artifact[] {
   return [
     {
@@ -539,7 +659,9 @@ function buildStyleDebugSubagents(): SubagentSessionSummary[] {
   ];
 }
 
-function buildStyleDebugActivityTimeline(): CoworkActivityTimelineEntry[] {
+function buildStyleDebugActivityTimeline(
+  finalStage: CoworkActivityTimelineEntry['stage'] = CoworkActivityStage.Thinking,
+): CoworkActivityTimelineEntry[] {
   // 阶段跨度锚在「此刻」而不是固定基准：底部时间线的耗时栏取 now - 当前阶段
   // 的时间戳，锚死基准会让耗时时长随真实时钟一路漂到 1h+（实机穿帮过）。
   const steps: Array<[CoworkActivityTimelineEntry['stage'], number]> = [
@@ -549,7 +671,8 @@ function buildStyleDebugActivityTimeline(): CoworkActivityTimelineEntry[] {
     [CoworkActivityStage.BuildingContext, 38_000],
     [CoworkActivityStage.SendingRequest, 30_000],
     [CoworkActivityStage.WaitingForModel, 22_000],
-    [CoworkActivityStage.Thinking, 3_000],
+    // 末段可换成 Failed：失败态的红色错误图标只能靠这条终态 entry 取到（见下）。
+    [finalStage, 3_000],
   ];
   return steps.map(([stage, msAgo]) => ({
     sessionId: STYLE_DEBUG_SESSION_ID,
@@ -572,9 +695,12 @@ function buildStyleDebugGoal(): CoworkGoal {
 
 export function buildStyleDebugPayload(bottomState: StyleDebugBottomState): StyleDebugPayload {
   const isError = bottomState === StyleDebugBottomState.Error;
+  const isInterrupted = bottomState === StyleDebugBottomState.Interrupted;
   const messages = isError
     ? [...buildStyleDebugMessages(), ...buildStyleDebugErrorTail()]
-    : buildStyleDebugMessages();
+    : isInterrupted
+      ? [...buildStyleDebugMessages(), ...buildStyleDebugInterruptedTail()]
+      : buildStyleDebugMessages();
   const isExecuting = bottomState === StyleDebugBottomState.Executing;
   return {
     session: {
@@ -582,12 +708,15 @@ export function buildStyleDebugPayload(bottomState: StyleDebugBottomState): Styl
       title: '样式调试会话',
       claudeSessionId: null,
       scheduledTaskId: null,
-      // 会话状态跟着档位走：报错档停在 error，已完成档 completed，其余运行中。
+      // 会话状态跟着档位走：报错档停在 error，中断档是 idle（生产里被重启打断的
+      // 会话就是被 resetRunningSessions 置成 idle 的），已完成档 completed，其余运行中。
       status: isError
         ? CoworkSessionStatusValue.Error
-        : bottomState === StyleDebugBottomState.Completed
-          ? CoworkSessionStatusValue.Completed
-          : CoworkSessionStatusValue.Running,
+        : isInterrupted
+          ? CoworkSessionStatusValue.Idle
+          : bottomState === StyleDebugBottomState.Completed
+            ? CoworkSessionStatusValue.Completed
+            : CoworkSessionStatusValue.Running,
       pinned: false,
       cwd: '/Users/dev/projects/mooncake',
       systemPrompt: '',
@@ -602,12 +731,20 @@ export function buildStyleDebugPayload(bottomState: StyleDebugBottomState): Styl
       messagesOffset: 0,
       totalMessages: messages.length,
       createdAt: at(0),
-      updatedAt: at(isError ? 31 : 29),
+      updatedAt: at(isError ? 31 : isInterrupted ? 30.5 : 29),
     },
     artifacts: buildStyleDebugArtifacts(),
-    isStreaming: !isError && bottomState !== StyleDebugBottomState.Completed,
+    isStreaming: !isError
+      && !isInterrupted
+      && bottomState !== StyleDebugBottomState.Completed,
     enginePreparing: bottomState === StyleDebugBottomState.EnginePreparing,
-    activityTimeline: isExecuting ? buildStyleDebugActivityTimeline() : [],
+    // 中断档复用同一份阶段列表，只把末段换成 Failed —— 底部时间线的失败态
+    // （红色错误图标 + 「已失败」）只有这条终态 entry 能取到。
+    activityTimeline: isExecuting
+      ? buildStyleDebugActivityTimeline()
+      : isInterrupted
+        ? buildStyleDebugActivityTimeline(CoworkActivityStage.Failed)
+        : [],
     subagents: buildStyleDebugSubagents(),
     completedGoal: bottomState === StyleDebugBottomState.Completed ? buildStyleDebugGoal() : null,
   };

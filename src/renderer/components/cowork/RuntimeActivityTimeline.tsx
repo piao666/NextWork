@@ -140,7 +140,9 @@ const RuntimeActivityTimeline: React.FC<{
           aria-hidden="true"
         />
       )}
-      <span className={`min-w-0 flex-1 truncate text-sm ${isActive ? 'text-secondary' : 'text-muted'}`}>
+      {/* 进行中的状态文案走扫光（思考中／执行中／生成中／整理上下文…），
+          跑完或失败就落回静态灰：扫光只表示「还在动」。 */}
+      <span className={`min-w-0 flex-1 truncate text-sm ${isActive ? 'shimmer-text' : 'text-muted'}`}>
         {statusText}
       </span>
       {(displayDurationMs >= 1_000 || isFinished) && (

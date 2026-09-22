@@ -1,4 +1,4 @@
-import { CheckIcon } from '@heroicons/react/24/outline';
+import { CheckIcon, ChevronRightIcon } from '@heroicons/react/24/outline';
 import Lottie from 'lottie-react';
 import React, { useMemo, useState } from 'react';
 import { useSelector } from 'react-redux';
@@ -299,21 +299,6 @@ const ToolCallGroup: React.FC<{
                 {activityDetail}
               </span>
             )}
-            {isEditWithDiff && (
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                fill="none"
-                viewBox="0 0 24 24"
-                strokeWidth="1.5"
-                stroke="currentColor"
-                aria-hidden="true"
-                className={`h-3.5 w-3.5 text-muted group-hover:text-secondary flex-shrink-0 transition-transform duration-200 ${
-                  isExpanded ? 'rotate-90' : ''
-                }`}
-              >
-                <path strokeLinecap="round" strokeLinejoin="round" d="m8.25 4.5 7.5 7.5-7.5 7.5" />
-              </svg>
-            )}
           </div>
           {toolResult && !isTodoWriteTool && (hasToolResultText || showNoDetailError) && (
             <div className={`text-xs mt-0.5 ${
@@ -329,6 +314,12 @@ const ToolCallGroup: React.FC<{
             </div>
           )}
         </div>
+        {/* 折叠/展开指示：所有工具行常显，展开时右转 90° */}
+        <ChevronRightIcon
+          className={`mt-0.5 h-3 w-3 shrink-0 text-secondary transition-transform duration-200 ${
+            isExpanded ? 'rotate-90' : ''
+          }`}
+        />
       </button>
       {footer && (
         <div className="ml-4 mt-2">
@@ -347,7 +338,7 @@ const ToolCallGroup: React.FC<{
               autoplay
               style={{ width: 36, height: 36 }}
             />
-            <span className="text-sm font-medium text-secondary">
+            <span className="shimmer-text text-sm font-medium">
               {i18nService.t(mediaKind === 'image' ? 'mediaGeneratingImage' : 'mediaGeneratingVideo')}
             </span>
             {streamingInfo.taskId && (
@@ -375,7 +366,7 @@ const ToolCallGroup: React.FC<{
               autoplay
               style={{ width: 36, height: 36 }}
             />
-            <span className="text-sm font-medium text-secondary">
+            <span className="shimmer-text text-sm font-medium">
               {i18nService.t(isVideo ? 'mediaGeneratingVideo' : 'mediaGeneratingImage')}
             </span>
             {displayTaskId && (

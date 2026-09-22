@@ -421,7 +421,7 @@ const ArtifactPreviewCard: React.FC<ArtifactPreviewCardProps> = ({
   const supportsOpenMenu = descriptor.supportsOpenMenu;
   const shareEntryAvailable = ENABLE_OFFICIAL_SHARE_ENTRY && Boolean(artifactFileShare);
   const canShare = shareEntryAvailable && isArtifactFileShareable(artifact);
-  const cardClassName = 'artifact-preview-card-row group flex min-h-[66px] items-center gap-3 px-4 py-3 transition-colors w-full text-left';
+  const cardClassName = 'artifact-preview-card-row group flex min-h-[66px] items-center gap-3 px-4 py-3 transition-colors w-full text-left rounded-xl';
   const iconClassName = 'h-full w-full';
   const localServiceUrl = artifact.type === ArtifactTypeValue.LocalService
     ? artifact.url || artifact.content

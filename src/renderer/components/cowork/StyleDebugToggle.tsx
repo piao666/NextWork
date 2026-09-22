@@ -34,6 +34,7 @@ const BOTTOM_STATE_LABELS: Array<{ value: StyleDebugBottomStateValue; label: str
   { value: StyleDebugBottomState.Executing, label: '执行中' },
   { value: StyleDebugBottomState.EnginePreparing, label: '引擎准备中' },
   { value: StyleDebugBottomState.Completed, label: '已完成' },
+  { value: StyleDebugBottomState.Interrupted, label: '中断' },
   { value: StyleDebugBottomState.Error, label: '对话报错' },
 ];
 

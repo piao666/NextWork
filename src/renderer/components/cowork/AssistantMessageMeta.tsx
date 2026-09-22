@@ -85,7 +85,7 @@ const AssistantMessageMeta: React.FC<{
 
   return (
     <div
-      className={messageMetaClassName(true)}
+      className={`${messageMetaClassName(true, 'left', 'gap-2', 'mt-4')} cowork-assistant-message-meta`}
       data-cowork-search-exclude="true"
     >
       {goalCompletionLabel && (

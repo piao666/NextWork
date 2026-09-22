@@ -118,8 +118,8 @@ const ActivityGroupBlock: React.FC<{
             aria-hidden="true"
           />
         )}
-        <span className={`min-w-0 truncate text-sm text-secondary group-hover:text-foreground transition-colors ${
-          showLiveAction ? 'shimmer-text' : ''
+        <span className={`min-w-0 truncate text-sm transition-colors ${
+          showLiveAction ? 'shimmer-text' : 'text-secondary group-hover:text-foreground'
         }`}>
           {headerLabel}
         </span>
@@ -135,13 +135,13 @@ const ActivityGroupBlock: React.FC<{
           </span>
         )}
         <ChevronRightIcon
-          className={`h-3.5 w-3.5 text-muted group-hover:text-secondary flex-shrink-0 transition-transform duration-200 ${
+          className={`h-3 w-3 text-secondary flex-shrink-0 transition-transform duration-200 ${
             isExpanded ? 'rotate-90' : ''
           }`}
         />
       </button>
       {isExpanded && (
-        <div className="ml-1.5 mt-2 w-[calc(100%-0.375rem)] space-y-1 border-l border-border/70 pl-3">
+        <div className="ml-1.5 mt-2 w-[calc(100%-0.375rem)] space-y-1 border-l-4 border-[#EBEBEB] pl-4">
           {entries.map((entry) => renderEntry(entry, { compact: true }))}
         </div>
       )}

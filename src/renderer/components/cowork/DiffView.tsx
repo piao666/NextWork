@@ -332,7 +332,7 @@ const DiffView: React.FC<DiffViewProps> = ({ oldStr, newStr, filePath }) => {
       </div>
 
       {/* Diff content */}
-      <div className="max-h-80 overflow-auto">
+      <div className="cowork-scrollbar max-h-[280px] overflow-auto">
         {viewMode === 'unified' ? (
           <table className="w-full text-code font-mono border-collapse">
             <tbody>

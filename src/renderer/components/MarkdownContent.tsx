@@ -1,7 +1,7 @@
 import 'katex/dist/katex.min.css';
 import 'katex/contrib/mhchem';
 
-import { DocumentIcon, FolderIcon } from '@heroicons/react/24/outline';
+import { FolderIcon } from '@heroicons/react/24/outline';
 import React, { useMemo, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 // @ts-ignore
@@ -491,11 +491,10 @@ const createMarkdownComponents = (
     <p className="my-2 font-medium text-foreground" {...props}>{children}</p>
   ),
   p: ({ node: _node, className: _className, children, ...props }: any) => (
-    // 段落不带自己的 class：上下间距与颜色一律由外层决定。写死在这里的
-    // `my-3 first:mt-0 last:mb-0 text-foreground/90` 会把外层传下来的样式
-    // （错误红字 `[&_p]:!text-red-500`、system 提示的次要色、紧凑间距）顶掉，
-    // 出现"提示该红不红、该紧不紧"（2026-09-22 用户要求删掉这串）。
-    <p {...props}>
+    // 段落只带设计稿的字体规格（.markdown-paragraph：PingFang SC / 15px / 行高 24px / #181818），
+    // 上下间距一律由外层决定——写死在此的 `my-3 first:mt-0 last:mb-0` 会顶掉紧凑间距。
+    // 错误红字、次要色这类特例在调用处都带 `!important`（`[&_p]:!text-red-500` 等），仍能压过这里。
+    <p className="markdown-paragraph" {...props}>
       {children}
     </p>
   ),
@@ -511,7 +510,7 @@ const createMarkdownComponents = (
     </h1>
   ),
   h2: ({ node: _node, className: _className, children, ...props }: any) => (
-    <h2 className={`${spacing === 'compact' ? 'mt-2.5 mb-1' : 'mt-5 mb-2.5'} text-[17px] font-semibold leading-snug first:mt-0 text-foreground`} {...props}>
+    <h2 className={`markdown-heading-h2 ${spacing === 'compact' ? 'mt-2.5 mb-1' : 'mt-5 mb-2.5'} first:mt-0 dark:text-foreground`} {...props}>
       {children}
     </h2>
   ),
@@ -557,27 +556,27 @@ const createMarkdownComponents = (
     </div>
   ),
   thead: ({ node: _node, className: _className, children, ...props }: any) => (
-    <thead className="bg-surface-raised" {...props}>
+    <thead className="bg-surface-raised markdown-table-head" {...props}>
       {children}
     </thead>
   ),
   tbody: ({ node: _node, className: _className, children, ...props }: any) => (
-    <tbody className="divide-y divide-border" {...props}>
+    <tbody {...props}>
       {children}
     </tbody>
   ),
   tr: ({ node: _node, className: _className, children, ...props }: any) => (
-    <tr className="divide-x divide-border" {...props}>
+    <tr className="divide-x divide-border h-10" {...props}>
       {children}
     </tr>
   ),
   th: ({ node: _node, className: _className, children, ...props }: any) => (
-    <th className="px-4 py-2 text-left font-semibold text-foreground" {...props}>
+    <th className="markdown-table-head-cell px-4 py-[9px] text-left dark:text-foreground" {...props}>
       {children}
     </th>
   ),
   td: ({ node: _node, className: _className, children, ...props }: any) => (
-    <td className="px-4 py-2 text-foreground/90" {...props}>
+    <td className="markdown-table-cell px-4 dark:text-foreground/90" {...props}>
       {children}
     </td>
   ),
@@ -703,16 +702,22 @@ const createMarkdownComponents = (
           <a
             href={toFileHref(filePath)}
             onClick={handleClick}
-            className={`${LINK_CLASS_NAME} cursor-pointer inline-flex max-w-full flex-wrap items-center gap-1`}
+            className={`${LINK_CLASS_NAME} cursor-pointer inline-flex max-w-full flex-wrap items-center gap-1 no-underline`}
             title={filePath}
             {...props}
           >
-            <span className="min-w-0 break-words [overflow-wrap:anywhere]">{children}</span>
             {isDirectoryLink ? (
-              <FolderIcon className="h-3.5 w-3.5 inline" />
+              <FolderIcon className="h-3.5 w-3.5 inline shrink-0" />
             ) : (
-              <DocumentIcon className="h-3.5 w-3.5 inline" />
+              <img
+                src={`${import.meta.env.BASE_URL}iconImg/nwIcon.webp`}
+                alt=""
+                aria-hidden="true"
+                draggable={false}
+                className="my-0 h-3.5 w-3.5 shrink-0 object-contain"
+              />
             )}
+            <span className="markdown-file-link min-w-0 break-words [overflow-wrap:anywhere]">{children}</span>
           </a>
           {shouldShowRevealInFolderAction && (
             <button
