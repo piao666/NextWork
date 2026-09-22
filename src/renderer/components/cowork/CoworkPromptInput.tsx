@@ -3843,7 +3843,13 @@ const effectiveModelIsAvailable = useMemo(() => (
   // resolveDirectModel 的 primary，auto 每轮"简单用默认/复杂升旗舰"的基线）。
   // 引擎 sessions.patch 的 model 字段 null = 官方清空语义（schema 与 label/
   // color 同模式），空字符串会被 NonEmptyString 拒收，勿传 ''。
-  const restoreAutoModelMode = async (): Promise<void> => {
+  // background = auto heal 的系统自愈路径：**不锁输入**。模型列表更新会先闩锁
+  // 引擎配置十余秒（[ConfigSyncGate] hard-restart latch，reason=server-models-updated，
+  // 2026-09-22 实测 heldMs≈21s），patch 被 held 期间 isPatchingModel 一直为 true，
+  // 表现就是"后台改完模型列表，发送按钮灰十几秒、内容提交不了"。自愈是系统行为，
+  // 不该挡住用户用其他模型继续对话：auto 轮的模型由引擎路由，不依赖这次落库。
+  const restoreAutoModelMode = async (options?: { background?: boolean }): Promise<void> => {
+    const isBackgroundHeal = options?.background === true;
     setManualModelMode(false);
     // ② agent 默认模型恢复到服务端默认（仅当被手选改写过）。
     if (currentAgent && agentDefaultModelRef) {
@@ -3890,7 +3896,7 @@ const effectiveModelIsAvailable = useMemo(() => (
     }
     const requestId = modelPatchRequestIdRef.current + 1;
     modelPatchRequestIdRef.current = requestId;
-    setIsPatchingModel(true);
+    if (!isBackgroundHeal) setIsPatchingModel(true);
     logPromptModelSelection(
       'debug',
       `switching session ${sessionId} back to auto (clearing model override); was=${previousModelOverride || 'auto'}`,
@@ -3923,7 +3929,7 @@ const effectiveModelIsAvailable = useMemo(() => (
         }));
       }
     } finally {
-      if (requestId === modelPatchRequestIdRef.current) {
+      if (!isBackgroundHeal && requestId === modelPatchRequestIdRef.current) {
         setIsPatchingModel(false);
       }
     }
@@ -3964,8 +3970,9 @@ const effectiveModelIsAvailable = useMemo(() => (
     );
     // 恢复要落两次库（agent 默认 + 会话 override），飞行期内的重入会重复写；
     // 这里只收敛自愈这条路径，用户手点开关仍按原样并发（requestId 顶替）。
+    // background=true：自愈走背景模式，不把发送按钮/提交入口锁掉（见该函数注释）。
     autoHealInFlightRef.current = true;
-    void restoreAutoModelMode().finally(() => {
+    void restoreAutoModelMode({ background: true }).finally(() => {
       autoHealInFlightRef.current = false;
     });
   });

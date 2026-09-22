@@ -1190,7 +1190,11 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     );
   };
 
-  // Auto 模式行位于下拉顶部；仅在选中时显示确认标记。
+  // Auto 模式行位于下拉顶部；右侧开关常显，on/off 两态都看得见。
+  // 曾经写成「只在 on 时渲染 CheckIcon」：OFF 态右侧整块空着，用户以为开关
+  // 没了 —— 偏偏手选模型失效（"当前模型已不可用，请重新选择"）时用户会打开
+  // 下拉找回 auto 的入口，看到的就是一个没有开关的行。开关样式与数字员工/IM
+  // 机器人的 renderIMToggle（AgentsView.tsx）一致。
   const renderAutoSwitchRow = () => autoSwitch && (
     <button
       type="button"
@@ -1208,9 +1212,18 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
         />
         <span className="min-w-0 truncate">{i18nService.t('modelAutoModeLabel')}</span>
       </span>
-      {autoSwitch.on && (
-        <CheckIcon className="h-4 w-4 shrink-0 text-[#7C3AED]" strokeWidth={2.5} aria-hidden="true" />
-      )}
+      <span
+        aria-hidden="true"
+        className={`relative h-5 w-9 shrink-0 rounded-full transition-colors ${
+          autoSwitch.on ? 'bg-[#294AFB]' : 'bg-gray-300 dark:bg-gray-600'
+        }`}
+      >
+        <span
+          className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition-transform ${
+            autoSwitch.on ? 'translate-x-4' : 'translate-x-0.5'
+          }`}
+        />
+      </span>
     </button>
   );
 
