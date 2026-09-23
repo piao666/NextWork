@@ -48,6 +48,13 @@ const MIN_PAGE_FILL_RATIO = 0.94;
 const MAX_PAGE_FILL_RATIO = 1;
 const LAYOUT_WAIT_TIMEOUT_MS = 2000;
 const OVERFLOW_TOLERANCE_PX = 1;
+const DEFAULT_DOCX_PAGE_WIDTH_PX = 794;
+const DEFAULT_DOCX_PAGE_HEIGHT_PX = 1123;
+
+export interface DocxPageFallbackStyle {
+  minHeight?: string;
+  width?: string;
+}
 
 // docx-preview only splits on explicit Word break markers; this pass measures rendered blocks and adds client pages.
 export function getDocxExpectedPageCount(wordDocument: unknown): number | null {
@@ -78,6 +85,8 @@ export function repaginateDocx(container: HTMLElement, options: DocxPaginationOp
     return { expectedPageCount, pageCount: 0, lowFidelity: false };
   }
 
+  sourcePages.forEach(ensureDocxPageDimensions);
+
   const fillRatio = resolvePageFillRatio(sourcePages.length, expectedPageCount);
   let lowFidelity = false;
 
@@ -94,6 +103,34 @@ export function repaginateDocx(container: HTMLElement, options: DocxPaginationOp
     pageCount: getDirectDocxPages(wrapper).length,
     lowFidelity,
   };
+}
+
+export function getDocxPageFallbackStyle(width: string, minHeight: string): DocxPageFallbackStyle {
+  return {
+    ...(!hasUsablePageLength(width) ? { width: `${DEFAULT_DOCX_PAGE_WIDTH_PX}px` } : {}),
+    ...(!hasUsablePageLength(minHeight) ? { minHeight: `${DEFAULT_DOCX_PAGE_HEIGHT_PX}px` } : {}),
+  };
+}
+
+function ensureDocxPageDimensions(page: HTMLElement): void {
+  const computedStyle = window.getComputedStyle(page);
+  const pageRect = page.getBoundingClientRect();
+  const fallbackStyle = getDocxPageFallbackStyle(
+    pageRect.width > 1 ? computedStyle.width : '',
+    pageRect.height > 1 ? computedStyle.minHeight : '',
+  );
+
+  if (fallbackStyle.width) {
+    page.style.width = fallbackStyle.width;
+  }
+  if (fallbackStyle.minHeight) {
+    page.style.minHeight = fallbackStyle.minHeight;
+  }
+}
+
+function hasUsablePageLength(value: string): boolean {
+  const parsed = Number.parseFloat(value);
+  return Number.isFinite(parsed) && parsed > 0;
 }
 
 function findDocxWrapper(container: HTMLElement): HTMLElement {
