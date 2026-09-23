@@ -6025,6 +6025,115 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     this.emitSessionStatus(sessionId, 'running');
     setCoworkProxySessionId(sessionId);
 
+    // ── 技能路由前置段（Phase 1 · 2026-09-23 意图分类器改造）────────────────
+    // 这一段原先在 model sync / goal bootstrap 之后，现整体前移到 gateway
+    // warm-up 之前。两个目的：
+    //   1. `automaticSkillRoutingAllowed` 只在这里算一次 —— 原先前置门与终门
+    //      各算一遍，两处判据一旦漂移就会出现「门开了却没路由」的暗坑；
+    //   2. 技能 shortlist/route 与下面的分类器 race **并发**（而不是串行叠加
+    //      5s），分类器超时回 null 时技能候选已经就绪，最坏路径不叠加。
+    // 依赖项都是纯计算：`resolveTurnSkillIds` 除 prompt 外不读会话状态，
+    // `agent` / `session.messages` 在上面都已经就绪。
+    //
+    // 与旧位置唯一的语义差异：goal bootstrap 轮（用户发 `/goal …`）此处拿到的
+    // `effectivePrompt` 还是原始 prompt，而非 bootstrap 之后的
+    // formatGoalContinuationPrompt 文本 —— 那段续跑格式化文本本就不含技能诉求，
+    // 按原始 prompt 判技能更准。bootstrap 自身的 await 仍留在原位不动：它要吃掉
+    // 「分类器与 gateway warm-up 并行」的吸收窗口。
+    //
+    // 【非 auto 模式 · 本版本不改】技能/插件属于「对话上下文」的一部分，与模型
+    // 是否 auto 无关，仍按 automaticSkillRoutingAllowed 正常执行；分类器在非 auto
+    // 下不下发技能清单、不输出 skillId（见下面分类器块的门），技能照走 two-stage。
+    // 插件侧暂无 per-turn 启停机制，契约见 DirectClassification.pluginIds 的注释。
+    const systemPromptText = options.systemPrompt ?? session.systemPrompt ?? '';
+    const requestedSkillIds = options.skillIds ?? agent?.skillIds;
+    const hasMediaSkillActive = requestedSkillIds?.some(isMediaGenerationSkillId) ?? false;
+    const effectiveSkillIds = resolveMediaExclusiveSkillFilter({
+      skillFilter: options.skillIds,
+      agentSkillIds: agent?.skillIds,
+      selection: options.mediaSelection,
+    });
+    const mediaGenerationTurnInstruction = buildMediaGenerationTurnInstruction(
+      options.mediaSelection,
+      hasMediaSkillActive,
+      options.workflowKind,
+      effectivePrompt,
+    );
+    let turnSkillIds = resolveTurnSkillIds({
+      prompt: effectivePrompt,
+      skillIds: effectiveSkillIds ?? requestedSkillIds,
+    });
+    // Read unconditionally, even when automatic routing is off: the [ToolSurface]
+    // diagnostic below always reports skillIndexCount.
+    let enabledSkillIndex: readonly TurnSkillIndexEntry[] = [];
+    if (this.options.getEnabledSkillIndex) {
+      try {
+        enabledSkillIndex = this.options.getEnabledSkillIndex() ?? [];
+      } catch (error) {
+        console.warn('[SkillRouter] failed to read enabled Skill index; continuing without automatic routing.', error);
+      }
+    }
+    let routedCandidateSkillIds: string[] = [];
+    // SINGLE source of truth for the turn's skill gate (see the note above).
+    // `mediaGenerationTurnInstruction` — NOT `options.mediaSelection` — is the
+    // media criterion: a default media-auto session carries a selection with no
+    // generate intent, and gating on the raw option killed automatic business
+    // skill routing for those sessions.
+    const automaticSkillRoutingAllowed = options.allowAutomaticSkillRouting === true
+      && !options.isPrewarmTurn
+      && !options.workflowKind
+      && !mediaGenerationTurnInstruction
+      && !containsPlanModePrompt(systemPromptText)
+      && (turnSkillIds?.length ?? 0) === 0;
+    // The two-stage promise is CREATED here but AWAITED at its original site
+    // (after model sync / goal bootstrap), so it overlaps the classifier race,
+    // the model sync and the gateway warm-up instead of adding to them.
+    const skillRoutePromise: Promise<{
+      candidateSkillIds: string[];
+      selectedSkillId: string | null;
+    }> | null = automaticSkillRoutingAllowed
+      ? (async () => {
+        const routeStartedAtMs = Date.now();
+        let candidates: TurnSkillIndexEntry[] = [];
+        let selectedSkillId: string | null = null;
+        try {
+          const proxyPort = this.options.getSkillRouterPort
+            ? this.options.getSkillRouterPort()
+            : getOpenClawTokenProxyPort();
+          if (enabledSkillIndex.length > 0 && proxyPort) {
+            candidates = await (this.options.shortlistTurnSkills ?? shortlistTurnSkills)({
+              prompt: effectivePrompt,
+              index: enabledSkillIndex,
+              port: proxyPort,
+              model: resolveClassifyModel(),
+              extraBody: resolveClassifyExtraBody(),
+            });
+          }
+          if (candidates.length > 0 && proxyPort) {
+            selectedSkillId = await (this.options.routeTurnSkill ?? routeTurnSkill)({
+              prompt: effectivePrompt,
+              candidates,
+              port: proxyPort,
+              model: resolveClassifyModel(),
+              extraBody: resolveClassifyExtraBody(),
+            });
+          }
+        } catch (error) {
+          console.warn('[SkillRouter] routing failed; using no skill.', error);
+        }
+        console.log(
+          '[SkillRouter] routing completed.',
+          `Candidates ${candidates.map(candidate => candidate.id).join(',') || 'none'}.`,
+          `Selected ${selectedSkillId ?? 'none'}.`,
+          `Elapsed ${Date.now() - routeStartedAtMs}ms.`,
+        );
+        return {
+          candidateSkillIds: candidates.map(candidate => candidate.id),
+          selectedSkillId,
+        };
+      })()
+      : null;
+
     // Engine-side tier routing (execution plan Step 3, sessions.patch channel).
     // PER-TURN classification (0914 领导评审#4: sessions mix trivial and heavy
     // requests — greeting → capability question → "design a PPT" → term
@@ -6048,6 +6157,12 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     let tierClassifyTimeoutMs = DEFAULT_CLASSIFY_TIMEOUT_MS;
     let tierClassifyHistoryUserMessages: string[] = [];
     let tierClassifyRuleHit: ClassificationRuleHit | null = null;
+    // 【非 auto 模式 · 本版本不改】用户手选模型（manualModelSelection，或会话
+    // modelOverride 偏离 agent 默认）时整块路由跳过：选了什么模型就跑什么模型，
+    // 意图分类器不得改判、不得升档。技能/插件不在这道门的管辖内 —— 它们是
+    // 「对话上下文」的一部分，仍按 automaticSkillRoutingAllowed 正常执行（见上面
+    // 的技能前置段）。分类器在非 auto 下不下发技能清单、不产出 skillId，技能走
+    // 原 two-stage 路径，与改造前完全一致。
     if (isEngineRouteTierEnabled() && !this.isSessionModelUserPicked(session) && !options.manualModelSelection) {
       // 2026-09-17 leader decision: skill / digital-employee involvement is
       // no longer hard-forced to the strong tier (0916's skill-forced rule
@@ -6249,7 +6364,22 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         : (tierClassifyStartedAtMs ? Date.now() - tierClassifyStartedAtMs : 0);
       const wantsStrongTier = classification
         && (classification.complexity === 'complex' || classification.complexity === 'reasoning');
-      const nullLongTaskFallback = !classification && !tierClassifyRuleHit && isLongTaskShaped(prompt);
+      // null 兜底是并集（2026-09-23 用户报障，台账 0923）：分类器超时（null）
+      // 时，「长任务形态」与会话上一轮实际跑的档位是两个独立信号，任一命中
+      // 即升强档。上一轮档位的继承过去被 isShortAnaphoraShaped 的指代句式
+      // 白名单挡在读台账之前——「按刚才的方式再来一张」三条正则全不命中，
+      // 上一行台账白纸黑字写着 tier=strong 却从没被读过，同一 session 的生图
+      // 第一轮 strong、第二轮 flash，相邻两轮档位跳变。
+      //
+      // 去掉句式白名单，改为「只在分类器失败时读一次台账」：分类器正常时它
+      // 自己就按 prompt 里的「短指代按历史提问的真实任务定档」判定，本地规则
+      // 不该越权枚举用户会怎么说；分类器挂了才轮到保守继承，方向与 0913 §九
+      // 一致（null + flash 是最差组合）。话题真切换时分类器成功即覆盖。
+      const nullInheritedTier = !classification && !tierClassifyRuleHit
+        ? readLastRoutingVerdictBySession(sessionId).tier
+        : null;
+      const nullTierFallback = !classification && !tierClassifyRuleHit
+        && (isLongTaskShaped(prompt) || nullInheritedTier === 'strong');
       // Upgrade target comes from the STRONG CHAIN HEAD (2026-09-21), no
       // longer the frozen DIRECT_STRONG_TIER_MODEL constant — a product
       // reorder of the chain now decides which model complex turns actually
@@ -6262,14 +6392,14 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       // becomes the vision model instead (resolved off the same chain order,
       // so it stays domestic-only and quality-ordered).
       const upgradeTarget = visionRouteModel ?? strongTierModel;
-      const upgradedToStrongTier = (wantsStrongTier || nullLongTaskFallback)
+      const upgradedToStrongTier = (wantsStrongTier || nullTierFallback)
         && !!upgradeTarget
         && currentModel !== upgradeTarget;
       if (upgradedToStrongTier) {
         effectiveModel = upgradeTarget;
       }
       turnRouteSummary =
-        `tier=${(wantsStrongTier || nullLongTaskFallback) ? 'strong' : 'default'} `
+        `tier=${(wantsStrongTier || nullTierFallback) ? 'strong' : 'default'} `
         + `upgraded=${upgradedToStrongTier} visionTarget=${visionRouteModel ?? 'none'}`;
       // Routing ledger W2/W3 (engine channel, 0913 decision A): the classify
       // outcome (success and null both) plus the upgrade record when this
@@ -6294,7 +6424,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         nullReason: classifyNullReason(classification, classifyTookMs, tierClassifyTimeoutMs),
         model: tierClassifyModel,
         tookMs: classifyTookMs,
-        tier: (wantsStrongTier || nullLongTaskFallback) ? 'strong' : 'default',
+        tier: (wantsStrongTier || nullTierFallback) ? 'strong' : 'default',
         pinned: false,
         ruleId: tierClassifyRuleHit?.ruleId,
         upgradeTrail: upgradedToStrongTier
@@ -6311,8 +6441,8 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       console.log(
         `[CoworkEngineRoute] classify session=${sessionId} ` +
         `result=${classification ? `${classification.category}/${classification.complexity}` : 'null'} ` +
-        `took=${classifyTookMs}ms tier=${(wantsStrongTier || nullLongTaskFallback) ? 'strong' : 'default'}` +
-        (nullLongTaskFallback ? ' nullFallback→strong' : '') +
+        `took=${classifyTookMs}ms tier=${(wantsStrongTier || nullTierFallback) ? 'strong' : 'default'}` +
+        (nullTierFallback ? ' nullFallback→strong' : '') +
         (tierClassifyRuleHit ? ` rule=${tierClassifyRuleHit.ruleId}` : ''),
       );
     }
@@ -6480,76 +6610,15 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       }
     }
 
-    const systemPromptText = options.systemPrompt ?? session.systemPrompt ?? '';
-    const requestedSkillIds = options.skillIds ?? agent?.skillIds;
-    const hasMediaSkillActive = requestedSkillIds?.some(isMediaGenerationSkillId) ?? false;
-    const effectiveSkillIds = resolveMediaExclusiveSkillFilter({
-      skillFilter: options.skillIds,
-      agentSkillIds: agent?.skillIds,
-      selection: options.mediaSelection,
-    });
-    const mediaGenerationTurnInstruction = buildMediaGenerationTurnInstruction(
-      options.mediaSelection,
-      hasMediaSkillActive,
-      options.workflowKind,
-      effectivePrompt,
-    );
-    let turnSkillIds = resolveTurnSkillIds({
-      prompt: effectivePrompt,
-      skillIds: effectiveSkillIds ?? requestedSkillIds,
-    });
-    let enabledSkillIndex: readonly TurnSkillIndexEntry[] = [];
-    if (this.options.getEnabledSkillIndex) {
-      try {
-        enabledSkillIndex = this.options.getEnabledSkillIndex() ?? [];
-      } catch (error) {
-        console.warn('[SkillRouter] failed to read enabled Skill index; continuing without automatic routing.', error);
-      }
-    }
-    let routedCandidateSkillIds: string[] = [];
-    const automaticSkillRoutingAllowed = options.allowAutomaticSkillRouting === true
-      && !options.isPrewarmTurn
-      && !options.workflowKind
-      && !mediaGenerationTurnInstruction
-      && !containsPlanModePrompt(systemPromptText)
-      && (turnSkillIds?.length ?? 0) === 0;
-    if (automaticSkillRoutingAllowed) {
-      const routeStartedAtMs = Date.now();
-      let candidates: TurnSkillIndexEntry[] = [];
-      let selectedSkillId: string | null = null;
-      try {
-        const proxyPort = this.options.getSkillRouterPort
-          ? this.options.getSkillRouterPort()
-          : getOpenClawTokenProxyPort();
-        if (enabledSkillIndex.length > 0 && proxyPort) {
-          candidates = await (this.options.shortlistTurnSkills ?? shortlistTurnSkills)({
-            prompt: effectivePrompt,
-            index: enabledSkillIndex,
-            port: proxyPort,
-            model: resolveClassifyModel(),
-            extraBody: resolveClassifyExtraBody(),
-          });
-        }
-        if (candidates.length > 0 && proxyPort) {
-          selectedSkillId = await (this.options.routeTurnSkill ?? routeTurnSkill)({
-            prompt: effectivePrompt,
-            candidates,
-            port: proxyPort,
-            model: resolveClassifyModel(),
-            extraBody: resolveClassifyExtraBody(),
-          });
-        }
-      } catch (error) {
-        console.warn('[SkillRouter] routing failed; using no skill.', error);
-      }
-      routedCandidateSkillIds = candidates.map(candidate => candidate.id);
-      turnSkillIds = selectedSkillId ? [selectedSkillId] : [];
-      console.log(
-        '[SkillRouter] routing completed.',
-        `Candidates ${candidates.map(candidate => candidate.id).join(',') || 'none'}.`,
-        `Selected ${selectedSkillId ?? 'none'}.`,
-        `Elapsed ${Date.now() - routeStartedAtMs}ms.`,
-      );
+    // Skill routing resolves HERE — the promise itself was created back in the
+    // turn-start prelude and has been running alongside the classifier race,
+    // the model sync and the gateway warm-up. Awaiting at the original site
+    // keeps the ordering the rest of the turn depends on: `turnSkillIds` is
+    // final before buildTurnCapabilityPrompt below.
+    if (skillRoutePromise) {
+      const skillRouteOutcome = await skillRoutePromise;
+      routedCandidateSkillIds = skillRouteOutcome.candidateSkillIds;
+      turnSkillIds = skillRouteOutcome.selectedSkillId ? [skillRouteOutcome.selectedSkillId] : [];
     }
     const planModeExecutionApproved = containsPlanModePrompt(systemPromptText)
       && isPlanImplementationApproval(effectivePrompt)

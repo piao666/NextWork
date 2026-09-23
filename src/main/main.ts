@@ -3404,16 +3404,24 @@ const _syncOpenClawConfigImpl = async (
   );
 
   // Resolve MCP servers before sync (async → cache for synchronous callback)
+  // Timed apart from the config sync below: this is the only async hop in the
+  // startup path and the prime suspect for the ~2.3s `syncOpenClawConfig`
+  // profile entry. Without the split the two halves are indistinguishable in
+  // the log, and the fix (warm this cache earlier) cannot be proven.
+  const mcpResolveStartedAt = Date.now();
   try {
     await getMcpRuntime().refreshResolvedServersCache();
   } catch (err) {
     console.warn(`[OpenClaw] getResolvedMcpServers failed (non-fatal):`, err);
     getMcpRuntime().clearResolvedServersCache();
   }
+  const mcpResolveMs = Date.now() - mcpResolveStartedAt;
 
+  const configSyncStartedAt = Date.now();
   const syncResult = getOpenClawConfigSync().sync(options.reason);
+  const configSyncMs = Date.now() - configSyncStartedAt;
   console.log(
-    `${D()} sync() ok=${syncResult.ok} changed=${syncResult.changed} bindingsChanged=${!!syncResult.bindingsChanged} restartImpact=${syncResult.restartImpact ?? OpenClawConfigImpact.None}`,
+    `${D()} sync() ok=${syncResult.ok} changed=${syncResult.changed} bindingsChanged=${!!syncResult.bindingsChanged} restartImpact=${syncResult.restartImpact ?? OpenClawConfigImpact.None} (mcpResolve=${mcpResolveMs}ms configSync=${configSyncMs}ms)`,
   );
   if (!syncResult.ok) {
     console.log(`${D()} sync FAILED: ${syncResult.error}`);
@@ -11918,18 +11926,27 @@ if (sessionAgentId !== 'main') {
         // Direct is per-turn routing (no pin map), and one-shot long tasks
         // never reach a retry turn: the conservative upgrade is the only
         // safety net for the null + long deliverable combination.
-        const nullLongTaskFallback = !classification && !classifyRuleHit && isLongTaskShaped(prompt);
+        // 2026-09-23 并集扩展（与 engine 侧同构）：上一轮实际跑的档位同样是
+        // 独立信号 —— 上一轮 strong 的会话在分类器失败时保守继承，不再要求
+        // 本轮 prompt 命中 isShortAnaphoraShaped 的指代句式白名单（那条白名单
+        // 漏掉了「按刚才的方式再来一张」这类自然延续说法，导致同一话题相邻
+        // 两轮档位跳变）。
+        const nullInheritedTier = !classification && !classifyRuleHit
+          ? readLastRoutingVerdictBySession(sessionId).tier
+          : null;
+        const nullTierFallback = !classification && !classifyRuleHit
+          && (isLongTaskShaped(prompt) || nullInheritedTier === 'strong');
         if (
-          (wantsStrongTier || nullLongTaskFallback)
+          (wantsStrongTier || nullTierFallback)
           && !!strongTierModel
           && modelId !== strongTierModel
         ) {
           turnModelId = strongTierModel;
           directRouteUpgraded = true;
-          if (nullLongTaskFallback) directRouteVia = 'null-fallback';
+          if (nullTierFallback) directRouteVia = 'null-fallback';
           console.log(
             `[CoworkDirect] route #${requestId} session=${sessionId} ` +
-            `${wantsStrongTier ? classification?.complexity : 'null'}${nullLongTaskFallback ? ' nullFallback→strong' : ''}` +
+            `${wantsStrongTier ? classification?.complexity : 'null'}${nullTierFallback ? ' nullFallback→strong' : ''}` +
             ` → strong tier ${strongTierModel}`,
           );
         }
@@ -17021,7 +17038,17 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
   // logs the step that was still in flight: a hung await here used to leave an
   // invisible zombie (tray destroyed, no window) that only Task Manager could
   // kill — and that zombie is what the installer later has to hunt down.
-  const APP_CLEANUP_WATCHDOG_MS = 10_000;
+  //
+  // This is a budget, not a target: the happy path finishes in ~2s. It must
+  // cover at least one gateway stop, which is the longest single step by
+  // construction — stopOpenClawGatewayProcess waits 6s for SIGTERM before
+  // SIGKILL and up to 2s more for the process to reap, so 8s. At the old 10s
+  // ceiling, a quit that spent just 2s on the browser / skill-services /
+  // IM-gateway steps ahead of it ran out of budget mid-stop, and
+  // exitAppProcess(1) left the gateway alive — the exact orphan this watchdog
+  // exists to prevent. 20s keeps the escape hatch while letting an ordinary
+  // quit finish.
+  const APP_CLEANUP_WATCHDOG_MS = 20_000;
 
   // While the quit confirmation is open on macOS, the parentless alert runs a
   // nested native loop: app.exit() only stops that modal session and the main
@@ -17484,6 +17511,17 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       console.error('Failed to start OpenAI compatibility proxy:', error);
     });
     profiler.measure('coworkOpenAICompatProxy');
+
+    // Kick the MCP server-description resolve off before the config sync below
+    // awaits the very same call. The first resolve pays for locating the MCP
+    // SDK and building every enabled server's descriptor; the cached re-read
+    // afterwards is ~46ms. Starting it here lets it overlap the quota/model
+    // warmup and the agent migrations instead of blocking the startup path.
+    // refreshResolvedServersCache() de-dupes in-flight callers, so the sync
+    // still triggers exactly one resolve.
+    void getMcpRuntime().refreshResolvedServersCache().catch(() => {
+      // Non-fatal: the config sync retries this and reports its own error.
+    });
 
     // ── Pre-warm quota & model caches so provider resolution and config sync
     // see real server data instead of empty defaults ──
