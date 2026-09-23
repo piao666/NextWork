@@ -61,6 +61,19 @@ index 9b75baa..e018ea7 100644
          defines.APP_PACKAGE_URL = appPackageUrl;
      }
      get installerFilenamePattern() {
+diff --git a/node_modules/app-builder-lib/out/util/yarn.js b/node_modules/app-builder-lib/out/util/yarn.js
+index 37a8791..4082b1e 100644
+--- a/node_modules/app-builder-lib/out/util/yarn.js
++++ b/node_modules/app-builder-lib/out/util/yarn.js
+@@ -55,7 +55,7 @@ function getGypEnv(frameworkInfo, platform, arch, buildFromSource) {
+     // https://github.com/nodejs/node-gyp/issues/21
+     return {
+         ...common,
+-        npm_config_disturl: "https://electronjs.org/headers",
++        npm_config_disturl: process.env.ELECTRON_GYP_MIRROR || process.env.ELECTRON_MIRROR || "https://artifacts.electronjs.org/headers/dist",
+         npm_config_target: frameworkInfo.version,
+         npm_config_runtime: "electron",
+         npm_config_devdir: getElectronGypCacheDir(),
 diff --git a/node_modules/app-builder-lib/templates/nsis/assistedInstaller.nsh b/node_modules/app-builder-lib/templates/nsis/assistedInstaller.nsh
 index b7f4752..e11b58f 100644
 --- a/node_modules/app-builder-lib/templates/nsis/assistedInstaller.nsh

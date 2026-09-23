@@ -110,4 +110,11 @@ describe("ChatSendParamsSchema", () => {
     expect(Value.Check(ChatSendParamsSchema, { ...send, skillFilter: [""] })).toBe(false);
     expect(Value.Check(ChatSendParamsSchema, { ...send, skillFilter: "xlsx" })).toBe(false);
   });
+
+  it("accepts explicit runtime tool allowlists while preserving the empty-list semantic", () => {
+    expect(Value.Check(ChatSendParamsSchema, { ...send, toolsAllow: ["web_search"] })).toBe(true);
+    expect(Value.Check(ChatSendParamsSchema, { ...send, toolsAllow: [] })).toBe(true);
+    expect(Value.Check(ChatSendParamsSchema, { ...send, toolsAllow: [""] })).toBe(false);
+    expect(Value.Check(ChatSendParamsSchema, { ...send, toolsAllow: "web_search" })).toBe(false);
+  });
 });

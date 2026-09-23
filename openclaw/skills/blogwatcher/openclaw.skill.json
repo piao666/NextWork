@@ -1,0 +1,19 @@
+{
+  "emoji": "📰",
+  "requires": {
+    "bins": [
+      "blogwatcher"
+    ]
+  },
+  "install": [
+    {
+      "id": "go",
+      "kind": "go",
+      "module": "github.com/Hyaxia/blogwatcher/cmd/blogwatcher@latest",
+      "bins": [
+        "blogwatcher"
+      ],
+      "label": "Install blogwatcher (go)"
+    }
+  ]
+}

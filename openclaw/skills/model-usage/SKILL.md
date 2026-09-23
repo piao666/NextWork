@@ -1,25 +1,6 @@
 ---
 name: model-usage
-description: "Summarize CodexBar local cost logs by model for Codex or Claude, including current or full breakdowns."
-metadata:
-  {
-    "openclaw":
-      {
-        "emoji": "📊",
-        "os": ["darwin", "linux"],
-        "requires": { "bins": ["codexbar"] },
-        "install":
-          [
-            {
-              "id": "brew-cask",
-              "kind": "brew",
-              "formula": "steipete/tap/codexbar",
-              "bins": ["codexbar"],
-              "label": "Install CodexBar CLI (Homebrew)",
-            },
-          ],
-      },
-  }
+description: Summarize CodexBar local cost logs by model for Codex or Claude, including current or full breakdowns.
 ---
 
 # Model usage

@@ -39,6 +39,7 @@ type ChatSendRequestParams = {
   message: string;
   cwd?: string;
   skillFilter?: string[];
+  toolsAllow?: string[];
   intent?: ChatSendIntent;
   thinking?: string;
   fastMode?: FastMode;

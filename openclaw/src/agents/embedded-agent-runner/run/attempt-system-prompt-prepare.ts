@@ -147,7 +147,11 @@ export async function prepareEmbeddedAttemptSystemPrompt(params: {
   const promptSurface = resolveAgentPromptSurfaceForSessionKey(attempt.sessionKey);
   const toolPolicyRestricted = toolPolicyRestrictsTools({ allow: attempt.toolsAllow });
   const effectivePromptMode = toolPolicyRestricted ? ("minimal" as const) : promptMode;
-  const effectiveSkillsPrompt = toolPolicyRestricted ? undefined : params.skillsPrompt;
+  const preserveSelectedSkillsPrompt = attempt.toolsAllow?.includes(
+    "lobsterai_preserve_selected_skills_prompt",
+  ) === true;
+  const effectiveSkillsPrompt =
+    toolPolicyRestricted && !preserveSelectedSkillsPrompt ? undefined : params.skillsPrompt;
   const openClawReferences = await resolveOpenClawReferencePaths({
     workspaceDir: params.effectiveWorkspace,
     argv1: process.argv[1],

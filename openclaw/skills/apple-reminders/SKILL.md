@@ -1,26 +1,7 @@
 ---
 name: apple-reminders
-description: "List, add, edit, complete, or delete Apple Reminders and reminder lists via remindctl."
+description: List, add, edit, complete, or delete Apple Reminders and reminder lists via remindctl.
 homepage: https://github.com/steipete/remindctl
-metadata:
-  {
-    "openclaw":
-      {
-        "emoji": "⏰",
-        "os": ["darwin"],
-        "requires": { "bins": ["remindctl"] },
-        "install":
-          [
-            {
-              "id": "brew",
-              "kind": "brew",
-              "formula": "steipete/tap/remindctl",
-              "bins": ["remindctl"],
-              "label": "Install remindctl via Homebrew",
-            },
-          ],
-      },
-  }
 ---
 
 # Apple Reminders CLI (remindctl)

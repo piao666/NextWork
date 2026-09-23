@@ -1,0 +1,8 @@
+{
+  "emoji": "🎮",
+  "requires": {
+    "config": [
+      "channels.discord"
+    ]
+  }
+}

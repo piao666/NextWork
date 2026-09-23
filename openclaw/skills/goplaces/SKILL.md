@@ -1,26 +1,7 @@
 ---
 name: goplaces
-description: "Query Google Places for text search, place details, resolve, reviews, or scriptable JSON via goplaces."
+description: Query Google Places for text search, place details, resolve, reviews, or scriptable JSON via goplaces.
 homepage: https://github.com/steipete/goplaces
-metadata:
-  {
-    "openclaw":
-      {
-        "emoji": "📍",
-        "requires": { "bins": ["goplaces"], "env": ["GOOGLE_PLACES_API_KEY"] },
-        "primaryEnv": "GOOGLE_PLACES_API_KEY",
-        "install":
-          [
-            {
-              "id": "brew",
-              "kind": "brew",
-              "formula": "steipete/tap/goplaces",
-              "bins": ["goplaces"],
-              "label": "Install goplaces (brew)",
-            },
-          ],
-      },
-  }
 ---
 
 # goplaces

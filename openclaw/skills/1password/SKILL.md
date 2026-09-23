@@ -1,25 +1,7 @@
 ---
 name: 1password
-description: "Set up and use 1Password CLI for sign-in, desktop integration, and reading or injecting secrets."
+description: Set up and use 1Password CLI for sign-in, desktop integration, and reading or injecting secrets.
 homepage: https://developer.1password.com/docs/cli/get-started/
-metadata:
-  {
-    "openclaw":
-      {
-        "emoji": "🔐",
-        "requires": { "bins": ["op"] },
-        "install":
-          [
-            {
-              "id": "brew",
-              "kind": "brew",
-              "formula": "1password-cli",
-              "bins": ["op"],
-              "label": "Install 1Password CLI (brew)",
-            },
-          ],
-      },
-  }
 ---
 
 # 1Password CLI

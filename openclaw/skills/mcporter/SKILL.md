@@ -1,25 +1,7 @@
 ---
 name: mcporter
-description: "List, configure, authenticate, call, and inspect MCP servers/tools with mcporter over HTTP or stdio."
+description: List, configure, authenticate, call, and inspect MCP servers/tools with mcporter over HTTP or stdio.
 homepage: http://mcporter.dev
-metadata:
-  {
-    "openclaw":
-      {
-        "emoji": "📦",
-        "requires": { "bins": ["mcporter"] },
-        "install":
-          [
-            {
-              "id": "node",
-              "kind": "node",
-              "package": "mcporter",
-              "bins": ["mcporter"],
-              "label": "Install mcporter (node)",
-            },
-          ],
-      },
-  }
 ---
 
 # mcporter

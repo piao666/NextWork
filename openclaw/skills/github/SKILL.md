@@ -1,24 +1,6 @@
 ---
 name: github
-description: "GitHub CLI for issues, PRs, CI/check logs, comments, reviews, releases, repos, and gh api queries."
-metadata:
-  {
-    "openclaw":
-      {
-        "emoji": "🐙",
-        "requires": { "bins": ["gh"] },
-        "install":
-          [
-            {
-              "id": "brew",
-              "kind": "brew",
-              "formula": "gh",
-              "bins": ["gh"],
-              "label": "Install GitHub CLI (brew)",
-            },
-          ],
-      },
-  }
+description: GitHub CLI for issues, PRs, CI/check logs, comments, reviews, releases, repos, and gh api queries.
 ---
 
 # GitHub

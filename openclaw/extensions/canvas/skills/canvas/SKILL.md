@@ -1,7 +1,6 @@
 ---
 name: canvas
-description: "Present hosted widget documents on a connected macOS panel and control panel visibility or navigation."
-metadata: { "openclaw": { "emoji": "🖼️" } }
+description: Present hosted widget documents on a connected macOS panel and control panel visibility or navigation.
 ---
 
 # Widget panel

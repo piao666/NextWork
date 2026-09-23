@@ -1,32 +1,7 @@
 ---
 name: wacli
-description: "Send third-party WhatsApp messages or sync/search WhatsApp history via wacli, not normal active chats."
+description: Send third-party WhatsApp messages or sync/search WhatsApp history via wacli, not normal active chats.
 homepage: https://wacli.sh
-metadata:
-  {
-    "openclaw":
-      {
-        "emoji": "📱",
-        "requires": { "bins": ["wacli"] },
-        "install":
-          [
-            {
-              "id": "brew",
-              "kind": "brew",
-              "formula": "steipete/tap/wacli",
-              "bins": ["wacli"],
-              "label": "Install wacli (brew)",
-            },
-            {
-              "id": "go",
-              "kind": "go",
-              "module": "github.com/openclaw/wacli/cmd/wacli@latest",
-              "bins": ["wacli"],
-              "label": "Install wacli (go)",
-            },
-          ],
-      },
-  }
 ---
 
 # wacli

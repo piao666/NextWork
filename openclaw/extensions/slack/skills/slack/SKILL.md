@@ -1,8 +1,8 @@
 ---
 name: slack
-description: "Slack messaging workflows through OpenClaw's message tool."
-metadata: { "openclaw": { "emoji": "💬", "requires": { "config": ["channels.slack"] } } }
-allowed-tools: ["message"]
+description: Slack messaging workflows through OpenClaw's message tool.
+allowed-tools:
+- message
 ---
 
 # Slack

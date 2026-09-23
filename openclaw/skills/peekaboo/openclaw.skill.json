@@ -1,0 +1,22 @@
+{
+  "emoji": "👀",
+  "os": [
+    "darwin"
+  ],
+  "requires": {
+    "bins": [
+      "peekaboo"
+    ]
+  },
+  "install": [
+    {
+      "id": "brew",
+      "kind": "brew",
+      "formula": "steipete/tap/peekaboo",
+      "bins": [
+        "peekaboo"
+      ],
+      "label": "Install Peekaboo (brew)"
+    }
+  ]
+}

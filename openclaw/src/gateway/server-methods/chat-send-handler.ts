@@ -390,7 +390,7 @@ async function handleChatSendWithOptions(
       attachments: preparedAttachments.value,
       client,
       context,
-      toolsAllow: options?.toolsAllow,
+      toolsAllow: normalizedRequest.value.p.toolsAllow ?? options?.toolsAllow,
       skillWorkshopProposalRevision: options?.skillWorkshopProposalRevision,
       cronCreatorAuthority,
       externalAuthorityAdmission,

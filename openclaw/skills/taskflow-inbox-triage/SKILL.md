@@ -1,7 +1,6 @@
 ---
 name: taskflow-inbox-triage
-description: "Example TaskFlow pattern for inbox triage, intent routing, waiting on replies, and later summaries."
-metadata: { "openclaw": { "emoji": "📥" } }
+description: Example TaskFlow pattern for inbox triage, intent routing, waiting on replies, and later summaries.
 ---
 
 # TaskFlow inbox triage

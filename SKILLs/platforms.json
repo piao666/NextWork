@@ -1,0 +1,9 @@
+{
+  "apple-notes": ["darwin"],
+  "apple-reminders": ["darwin"],
+  "bear-notes": ["darwin"],
+  "model-usage": ["darwin", "linux"],
+  "peekaboo": ["darwin"],
+  "things-mac": ["darwin"],
+  "tmux": ["darwin", "linux"]
+}

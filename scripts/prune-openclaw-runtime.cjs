@@ -87,6 +87,7 @@ function shouldKeepBundledExtension(extensionId) {
   return BUNDLED_EXTENSIONS_TO_KEEP.has(extensionId);
 }
 
+
 // ─── Strategy 3: Stub replacements ───
 // Packages not needed in headless gateway mode, replaced with lightweight stubs.
 // The stub allows require/import to succeed but throws when actually called.
@@ -229,6 +230,65 @@ function getDirSize(dirPath) {
   return total;
 }
 
+function removeRepositorySkillDuplicates(runtimeRoot, repositorySkillsRoot, stats) {
+  const runtimeSkillsRoot = path.join(runtimeRoot, 'skills');
+  if (!fs.existsSync(runtimeSkillsRoot) || !fs.existsSync(repositorySkillsRoot)) return [];
+
+  const repositorySkillIds = new Set(
+    fs.readdirSync(repositorySkillsRoot, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && fs.existsSync(path.join(repositorySkillsRoot, entry.name, 'SKILL.md')))
+      .map((entry) => entry.name.toLowerCase()),
+  );
+  const removed = [];
+  for (const entry of fs.readdirSync(runtimeSkillsRoot, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !repositorySkillIds.has(entry.name.toLowerCase())) continue;
+    const duplicateDir = path.join(runtimeSkillsRoot, entry.name);
+    stats.bytesFreed += getDirSize(duplicateDir);
+    fs.rmSync(duplicateDir, { recursive: true, force: true });
+    stats.dirsRemoved++;
+    removed.push(entry.name);
+  }
+  return removed;
+}
+
+function resolveRuntimeTargetPlatform(runtimeRoot) {
+  try {
+    const buildInfo = JSON.parse(fs.readFileSync(path.join(runtimeRoot, 'runtime-build-info.json'), 'utf8'));
+    const target = String(buildInfo.target || '').toLowerCase();
+    if (target.startsWith('mac-')) return 'darwin';
+    if (target.startsWith('win-')) return 'win32';
+    if (target.startsWith('linux-')) return 'linux';
+  } catch { /* missing or malformed build metadata */ }
+  return process.platform;
+}
+
+function readSkillPlatforms(skillDir) {
+  try {
+    const metadata = JSON.parse(fs.readFileSync(path.join(skillDir, 'openclaw.skill.json'), 'utf8'));
+    const osValue = metadata && typeof metadata === 'object' ? metadata.os : undefined;
+    if (Array.isArray(osValue)) return osValue.map(value => String(value).trim().toLowerCase()).filter(Boolean);
+    if (typeof osValue === 'string') return osValue.split(',').map(value => value.trim().toLowerCase()).filter(Boolean);
+  } catch { /* missing or malformed sidecar means no packaging restriction */ }
+  return [];
+}
+
+function removeIncompatibleRuntimeSkills(runtimeRoot, targetPlatform, stats) {
+  const runtimeSkillsRoot = path.join(runtimeRoot, 'skills');
+  if (!fs.existsSync(runtimeSkillsRoot)) return [];
+
+  const removed = [];
+  for (const entry of fs.readdirSync(runtimeSkillsRoot, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const skillDir = path.join(runtimeSkillsRoot, entry.name);
+    const supportedPlatforms = readSkillPlatforms(skillDir);
+    if (supportedPlatforms.length === 0 || supportedPlatforms.includes(targetPlatform)) continue;
+    stats.bytesFreed += getDirSize(skillDir);
+    fs.rmSync(skillDir, { recursive: true, force: true });
+    stats.dirsRemoved++;
+    removed.push(entry.name);
+  }
+  return removed;
+}
 // ─── Main ───
 
 function main() {
@@ -249,6 +309,24 @@ function main() {
   console.log(`[prune-openclaw-runtime] Cleaning ${runtimeRoot} ...`);
 
   const stats = { filesRemoved: 0, dirsRemoved: 0, bytesFreed: 0, stubbed: [], extensionsPruned: [] };
+
+  const targetPlatform = resolveRuntimeTargetPlatform(runtimeRoot);
+  const incompatibleSkillsRemoved = removeIncompatibleRuntimeSkills(runtimeRoot, targetPlatform, stats);
+  if (incompatibleSkillsRemoved.length > 0) {
+    console.log(
+      `[prune-openclaw-runtime] Removed skills incompatible with ${targetPlatform}: ${incompatibleSkillsRemoved.join(', ')}`
+    );
+  }
+  const repositorySkillsRoot = path.join(__dirname, '..', 'SKILLs');
+
+  // Repository skills are packaged separately under resources/SKILLs and then
+  // materialized into the canonical user-data root. Keeping the same ID here
+  // makes OpenClaw discover a second built-in copy when an older launcher or
+  // externally supplied config does not honor the bundled-directory override.
+  const duplicateSkillsRemoved = removeRepositorySkillDuplicates(runtimeRoot, repositorySkillsRoot, stats);
+  if (duplicateSkillsRemoved.length > 0) {
+    console.log(`[prune-openclaw-runtime] Removed duplicate bundled skills: ${duplicateSkillsRemoved.join(', ')}`);
+  }
 
   // Step 1: Remove unused bundled extensions from dist/extensions/
   const distExtDir = path.join(runtimeRoot, 'dist', 'extensions');
@@ -293,6 +371,7 @@ function main() {
       `[prune-openclaw-runtime] Removed stale external openclaw-qqbot (${(size / 1024 / 1024).toFixed(1)} MB)`
     );
   }
+
 
   // Step 2: Replace large unnecessary packages with stubs
   for (const pkgName of PACKAGES_TO_STUB) {
@@ -396,6 +475,9 @@ function main() {
 
 module.exports = {
   BUNDLED_EXTENSIONS_TO_KEEP,
+  removeIncompatibleRuntimeSkills,
+  removeRepositorySkillDuplicates,
+  resolveRuntimeTargetPlatform,
   shouldKeepBundledExtension,
 };
 

@@ -1,0 +1,19 @@
+{
+  "emoji": "🌊",
+  "requires": {
+    "bins": [
+      "songsee"
+    ]
+  },
+  "install": [
+    {
+      "id": "brew",
+      "kind": "brew",
+      "formula": "steipete/tap/songsee",
+      "bins": [
+        "songsee"
+      ],
+      "label": "Install songsee (brew)"
+    }
+  ]
+}
