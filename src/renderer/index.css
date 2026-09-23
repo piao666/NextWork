@@ -1258,8 +1258,10 @@ body.model-dropdown-open .draggable {
   background: rgba(0, 0, 0, 0.1);
 }
 
-/* Markdown 段落（设计稿）：PingFang SC、15px、行高 24px、#181818。
-   wrap 是为了段落里混排 <code>/<a> 时不横向溢出；错误红字等特例走调用处的 !important */
+/* Markdown 段落（设计稿）：PingFang SC、15px、行高 24px。
+   wrap 是为了段落里混排 <code>/<a> 时不横向溢出；错误红字等特例走调用处的 !important。
+   这里刻意不钉 color：段落色由容器统一下发（浅色 #181818 / 深色 #868686，见 .markdown-content），
+   钉死 #181818 会让深色主题下的正文近黑落深灰底而不可见，引用块内的段落也一并看不见。 */
 .markdown-paragraph {
   display: flex;
   flex-wrap: wrap;
@@ -1270,7 +1272,6 @@ body.model-dropdown-open .draggable {
   font-weight: normal;
   line-height: 24px;
   letter-spacing: normal;
-  color: #181818;
 }
 
 /* Markdown 二级标题（设计稿）：PingFang SC、15px、字重 600、行高 24px、#181818；
