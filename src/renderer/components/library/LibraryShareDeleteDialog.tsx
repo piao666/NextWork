@@ -30,7 +30,8 @@ const LibraryShareDeleteDialog: React.FC<LibraryShareDeleteDialogProps> = ({
   const descriptionId = useId();
   const inputId = useId();
   const [confirmation, setConfirmation] = useState('');
-  const confirmed = confirmation.trim() === fileName;
+  const confirmPhrase = i18nService.t('libraryShareDeleteConfirmPhrase');
+  const confirmed = confirmation.trim() === confirmPhrase;
   const cancel = (): void => {
     if (!busy) onCancel();
   };
@@ -66,7 +67,7 @@ const LibraryShareDeleteDialog: React.FC<LibraryShareDeleteDialogProps> = ({
           className={`${MANAGEMENT_META_TEXT} mt-4 block font-medium leading-[var(--lobster-leading-xs)] text-secondary`}
           htmlFor={inputId}
         >
-          {i18nService.t('libraryShareDeleteConfirmInputLabel').replace('{name}', fileName)}
+          {i18nService.t('libraryShareDeleteConfirmInputLabel')}
         </label>
         <input
           id={inputId}
@@ -74,6 +75,7 @@ const LibraryShareDeleteDialog: React.FC<LibraryShareDeleteDialogProps> = ({
           disabled={busy}
           autoComplete="off"
           autoFocus
+          placeholder={confirmPhrase}
           onChange={event => setConfirmation(event.target.value)}
           onKeyDown={event => {
             if (event.key === 'Enter' && confirmed && !busy) onConfirm();
