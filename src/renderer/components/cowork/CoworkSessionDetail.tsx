@@ -4948,6 +4948,18 @@ if (isAgentBrowserPreviewTabOpen) {
   useEffect(() => {
     setDismissedErrorMessageId(null);
   }, [currentSession?.id]);
+  // 会话内模型切换落库失败的提示（CoworkPromptInput 上报）。**本地 UI 态，不进
+  // 转录**：切换失败是「这次操作没成」，不是「这一轮任务挂了」，落一条 isError
+  // 消息会污染对话流，还会被解析成「当前错误」等于凭空多一轮失败的对话。
+  // 2026-09-23 用户要求：模型切换报错不弹 toast，改在输入框上方展示 warning。
+  // 清掉它的时机：换会话、下次切换成功、用户继续发消息（见 handleSubmitPrompt）。
+  const [modelSwitchFailed, setModelSwitchFailed] = useState(false);
+  useEffect(() => {
+    setModelSwitchFailed(false);
+  }, [currentSession?.id]);
+  const handleModelSwitchResult = useCallback((result: 'succeeded' | 'failed') => {
+    setModelSwitchFailed(result === 'failed');
+  }, []);
   // 模型选择器下面那行红字的判据（与 CoworkPromptInput 的 hasInvalidExplicitModel
   // 同规则）：会话显式选的模型在可用模型列表里解析不出来。这里独立算一次，好让
   // 输入框上面的 warning 能在「还没等到对话报错」的时候先弹出来。
@@ -4965,6 +4977,7 @@ if (isAgentBrowserPreviewTabOpen) {
       title: i18nService.t('agentModelInvalidHint'),
       detailLine: null,
       detailText: null,
+      suppressedMessageIds: [],
       retryPrompt: lastUserMessage?.content?.trim() || null,
       retryPayload: {
         imageAttachments: lastUserMessage?.metadata?.imageAttachments,
@@ -4983,6 +4996,11 @@ if (isAgentBrowserPreviewTabOpen) {
     if (resolved && resolved.messageId === dismissedErrorMessageId) return null;
     return resolved;
   }, [currentSession?.status, dismissedErrorMessageId, messages, modelUnavailableError]);
+  // 对话流里要被错误条收掉的那些错误消息（尾部连着挂的一组，不止一条），查表用。
+  const suppressedErrorIds = useMemo(
+    () => new Set(activeError?.suppressedMessageIds ?? []),
+    [activeError],
+  );
 
   // 错误条的「重试」：把出错之前最近一条用户消息原样再发一次（含当时带的图片/
   // 选文）。**不看输入框里的草稿** —— 2026-09-22 用户明确改回这条规则：模型不可用
@@ -5022,6 +5040,15 @@ if (isAgentBrowserPreviewTabOpen) {
       }
     })();
   }, [activeError, currentSession?.id, debugActive, dispatch, isSessionBusy, onContinue]);
+  // 用户继续发消息 = 这一页已经翻过去了，模型切换失败的提示跟着收掉（它不像转录
+  // 里的错误条那样会被新消息自然顶掉，本地态得自己清）。
+  const handleSubmitPrompt = useCallback(
+    (...args: Parameters<typeof onContinue>): ReturnType<typeof onContinue> => {
+      setModelSwitchFailed(false);
+      return onContinue(...args);
+    },
+    [onContinue],
+  );
   const latestAssistantTurn = useMemo(() => findLatestAssistantTurn(turns), [turns]);
   const loadedRailTurnMap = useMemo(() => buildLoadedRailTurnMap(turns), [turns]);
   const messageOffsetById = useMemo(() => {
@@ -5388,10 +5415,10 @@ if (isAgentBrowserPreviewTabOpen) {
         !hasRenderableAssistantContent(turn)
         || (currentActivity ? VISIBLE_ACTIVITY_STAGES.has(currentActivity.stage) : false)
       );
-      // 被输入框上方错误条接管的那条错误不计入，避免留下一个空白的回复块。
-      const visibleAssistantItems = activeError
+      // 被输入框上方错误条接管的那组错误不计入，避免留下一个空白的回复块。
+      const visibleAssistantItems = suppressedErrorIds.size > 0
         ? turn.assistantItems.filter(item => (
-          !('message' in item) || item.message.id !== activeError.messageId
+          !('message' in item) || !suppressedErrorIds.has(item.message.id)
         ))
         : turn.assistantItems;
       const showAssistantBlock = visibleAssistantItems.length > 0 || showTypingIndicator;
@@ -5446,7 +5473,8 @@ if (isAgentBrowserPreviewTabOpen) {
                 localServiceDirectory={currentSession?.cwd}
                 onOpenLocalService={handleOpenLocalServiceArtifact}
                 onDeployLocalService={handleDeployLocalServiceArtifact}
-                suppressedMessageId={activeError?.messageId ?? null}
+                suppressedMessageIds={suppressedErrorIds}
+                suppressFailureActivity={Boolean(activeError)}
                 onOpenHtmlFile={handleOpenHtmlFileInBrowser}
                 onForkMessage={remoteManaged ? undefined : handleForkMessage}
                 renderToolGroupFooter={(group) => {
@@ -6380,8 +6408,15 @@ if (isAgentBrowserPreviewTabOpen) {
           {/* 输入框上方的错误条：尾部有未处理的错误时才出现，点重试重发上一条用户消息。
               这里刻意不加 z-10：卡片下移了 16px 去填输入框的顶部圆角区，
               层级必须让给输入框本体（CoworkPromptInput 内部的 rounded-2xl z-10），
-              否则卡片的直角底边会把输入框的上圆角盖掉。 */}
-          {activeError && (
+              否则卡片的直角底边会把输入框的上圆角盖掉。
+              槽位只有一个，切换失败提示优先于转录里的旧错误 —— 它是刚发生的
+              那次操作的结果，旧错误还在的话切换成功后就露回来了。这条不带重试：
+              没有可重发的上一条消息，重试按钮只会误导。 */}
+          {modelSwitchFailed ? (
+            <CoworkModelErrorNotice
+              title={i18nService.t('coworkModelSwitchFailed')}
+            />
+          ) : activeError ? (
             <CoworkModelErrorNotice
               title={activeError.title}
               detailLine={activeError.detailLine}
@@ -6391,11 +6426,11 @@ if (isAgentBrowserPreviewTabOpen) {
               // handleRetryActiveError 内部挡掉，不会真发消息）。
               retryDisabled={isSessionBusy || !activeError.retryPrompt}
             />
-          )}
+          ) : null}
           <CoworkPromptInput
             ref={promptInputRef}
             // 样式调试态：输入框只用于看样式，提交/停止一律不落到真实会话。
-            onSubmit={debugActive ? () => {} : onContinue}
+            onSubmit={debugActive ? () => {} : handleSubmitPrompt}
             onStop={debugActive ? () => {} : onStop}
             isStreaming={isSessionBusy}
             canSteer={isStreaming && !isContextBusy}
@@ -6419,6 +6454,7 @@ if (isAgentBrowserPreviewTabOpen) {
             goalStatusBarPortalTarget={showExternalGoalStatusBar ? goalStatusBarPortalTarget : null}
             goalStatusBarAttached={!showExternalSteerPreview}
             steerPreviewPortalTarget={showExternalSteerPreview ? steerPreviewPortalTarget : null}
+            onModelSwitchResult={handleModelSwitchResult}
             contextUsageControl={(
               <div className={`flex min-w-0 items-center ${isArtifactPanelExpanded ? 'gap-1' : 'gap-2'}`}>
                 <div ref={compactConfirmRef} className="relative inline-flex flex-shrink-0">

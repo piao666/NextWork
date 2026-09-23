@@ -18,6 +18,9 @@ import { MessageCopyButton } from './MessageActionButton';
  *
  * 版式：标题一行；「技术详情」入口跟在一行技术摘要（副标题）右边同一行 ——
  * 没有副标题时它才落到标题那一行。
+ *
+ * 两种形态：带重试（这一轮任务挂了，重发上一条用户消息）与不带重试（纯告知，
+ * 如模型切换失败 —— 没有可重发的内容，见 onRetry 的注释）。
  */
 interface CoworkModelErrorNoticeProps {
   /** 友好主文案（复用 cowork 错误分类的 i18n 文案）。 */
@@ -26,7 +29,12 @@ interface CoworkModelErrorNoticeProps {
   detailLine?: string | null;
   /** 技术详情全文（多行）；为空时不显示「技术详情」入口。 */
   detailText?: string | null;
-  onRetry: () => void;
+  /**
+   * 重试入口。**不传就整条不渲染重试按钮** —— 模型的"重试"动作是重发上一条
+   * 用户消息，只有「这一轮任务挂了」这类错误才有可重发的内容；模型切换失败
+   * 这类纯告知的提示没有，硬塞一个重发按钮就是误导。
+   */
+  onRetry?: () => void;
   /** 会话正在跑、样式调试假会话、或找不到可重发的上一条消息时置灰。 */
   retryDisabled?: boolean;
 }
@@ -136,25 +144,27 @@ const CoworkModelErrorNotice: React.FC<CoworkModelErrorNoticeProps> = ({
             </div>
           )}
         </div>
-        <button
-          type="button"
-          onClick={onRetry}
-          disabled={retryDisabled}
-          // 底色在 hover / disabled 下都不变（设计稿要求恒定 #8F5858），禁用只留一个鼠标指针提示
-          className="ml-auto flex shrink-0 items-center justify-center text-white disabled:cursor-not-allowed"
-          style={{
-            width: 52,
-            height: 28,
-            borderRadius: 30,
-            background: '#8F5858',
-            fontFamily: '"PingFang SC"',
-            fontSize: 14,
-            fontWeight: 'normal',
-            lineHeight: '24px',
-          }}
-        >
-          {i18nService.t('retry')}
-        </button>
+        {onRetry && (
+          <button
+            type="button"
+            onClick={onRetry}
+            disabled={retryDisabled}
+            // 底色在 hover / disabled 下都不变（设计稿要求恒定 #8F5858），禁用只留一个鼠标指针提示
+            className="ml-auto flex shrink-0 items-center justify-center text-white disabled:cursor-not-allowed"
+            style={{
+              width: 52,
+              height: 28,
+              borderRadius: 30,
+              background: '#8F5858',
+              fontFamily: '"PingFang SC"',
+              fontSize: 14,
+              fontWeight: 'normal',
+              lineHeight: '24px',
+            }}
+          >
+            {i18nService.t('retry')}
+          </button>
+        )}
       </div>
       {detailText && (
         // 展开/收起沿用侧栏任务组的做法：grid-rows 0fr↔1fr 带过渡，内容不必卸载。
