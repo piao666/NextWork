@@ -3446,9 +3446,12 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     if (options.pendingVisibleFinalContinuation) {
       turn.pendingVisibleFinalContinuation = true;
     }
-    this.store.updateSession(sessionId, { status: 'running' });
-    this.emitSessionStatus(sessionId, 'running');
-    this.emitContextMaintenance(sessionId, true);
+    // 预热 ping 轮对 store / renderer 零可见（契约与出口清单见 prewarmGatewayTurn）。
+    if (!this.isPrewarmTurnActive(turn)) {
+      this.store.updateSession(sessionId, { status: 'running' });
+      this.emitSessionStatus(sessionId, 'running');
+      this.emitContextMaintenance(sessionId, true);
+    }
     this.deferChatFinalCompletion(sessionId, turn, runId, {
       graceMs: options.graceMs,
       flushOnLifecycleEnd: false,
@@ -6071,9 +6074,13 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
           // isClarifyReplyMessage) — wording-independent.
           metadata: { clarifyGateReply: true },
         });
-        this.store.updateSession(sessionId, { status: 'completed' });
-        this.emit('message', sessionId, clarifyMessage);
-        this.emit('sessionStatus', sessionId, 'completed');
+        // 同上：预热 ping 轮零可见（契约与出口清单见 prewarmGatewayTurn）。
+        // 这里 turn 还没注册，只能看 options。
+        if (options.isPrewarmTurn !== true) {
+          this.store.updateSession(sessionId, { status: 'completed' });
+          this.emit('message', sessionId, clarifyMessage);
+          this.emit('sessionStatus', sessionId, 'completed');
+        }
         return;
       }
     }
@@ -6138,9 +6145,14 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     try {
       await this.assertTranscriptSafeForRun({ sessionId, sessionKey, agentId });
     } catch (error) {
-      this.store.updateSession(sessionId, { status: 'error' });
       const message = error instanceof Error ? error.message : String(error);
-      this.emit('error', sessionId, message);
+      // 同上：预热 ping 轮零可见（契约与出口清单见 prewarmGatewayTurn）。ping
+      // 的准备阶段失败也不能把用户的会话标红 —— 用户根本没发过东西。
+      // turn 这时候还没注册，只能看 options。
+      if (options.isPrewarmTurn !== true) {
+        this.store.updateSession(sessionId, { status: 'error' });
+        this.emit('error', sessionId, message);
+      }
       throw error;
     }
 
@@ -7821,6 +7833,22 @@ this.logAssistantModelLabel(
       if (!oldestRunId) return;
       this.recentlyClosedRunIds.delete(oldestRunId);
     }
+  }
+
+  /**
+   * 预热 ping 轮的状态写入闸（契约见 prewarmGatewayTurn）。
+   *
+   * ping 轮对 store / renderer 必须零可见：用户根本没碰过这个会话，任何
+   * status:'running' / 'completed' 写入或状态事件都会让左侧列表冒出绿点、
+   * 把 updated_at 刷成「刚刚」，看起来就像"另一个对话自己执行了"
+   * （2026-09-24 反馈）。
+   *
+   * 退休（retirePrewarmPingTurn）是主闸，但 ping 的 turn 注册发生在
+   * continueSession 的准备阶段之后，注册前 / 退休后都可能还有事件在飞，
+   * 所以每个会写会话状态的出口都再过一道这个闸。新增此类出口时同样要过。
+   */
+  private isPrewarmTurnActive(turn: ActiveTurn | undefined | null): boolean {
+    return turn?.isPrewarmTurn === true;
   }
 
   /**
@@ -10236,9 +10264,12 @@ this.logAssistantModelLabel(
       return;
     }
     if (phase === AgentLifecyclePhase.Start) {
-      this.store.updateSession(sessionId, { status: 'running' });
-      this.emitSessionStatus(sessionId, 'running');
       const startingTurn = this.activeTurns.get(sessionId);
+      // 同上：预热 ping 轮零可见（契约与出口清单见 prewarmGatewayTurn）。
+      if (!this.isPrewarmTurnActive(startingTurn)) {
+        this.store.updateSession(sessionId, { status: 'running' });
+        this.emitSessionStatus(sessionId, 'running');
+      }
       if (startingTurn) {
         this.emitActivity(sessionId, CoworkActivityStage.Thinking, startingTurn.runId);
         const timing = this.ensureFirstResponseTiming(startingTurn);
@@ -10472,9 +10503,12 @@ this.logAssistantModelLabel(
         turn.hasContextCompactionEvent = true;
         this.markContextCompactionRunning(sessionId, turn, Date.now());
       }
-      this.store.updateSession(sessionId, { status: 'running' });
-      this.emitSessionStatus(sessionId, 'running');
-      this.emitContextMaintenance(sessionId, true);
+      // 同上：预热 ping 轮零可见（契约与出口清单见 prewarmGatewayTurn）。
+      if (!this.isPrewarmTurnActive(turn)) {
+        this.store.updateSession(sessionId, { status: 'running' });
+        this.emitSessionStatus(sessionId, 'running');
+        this.emitContextMaintenance(sessionId, true);
+      }
       this.refreshContinuityCapsule(sessionId, ContinuityCapsuleSource.PreCompaction);
       console.log(`[OpenClawRuntime] context compaction started for session ${sessionId}.`);
       return;
@@ -10487,8 +10521,11 @@ this.logAssistantModelLabel(
     if (turn) {
       turn.hasContextCompactionEvent = false;
     }
-    this.store.updateSession(sessionId, { status: 'running' });
-    this.emitSessionStatus(sessionId, 'running');
+    // 同上：预热 ping 轮零可见（契约与出口清单见 prewarmGatewayTurn）。
+    if (!this.isPrewarmTurnActive(turn)) {
+      this.store.updateSession(sessionId, { status: 'running' });
+      this.emitSessionStatus(sessionId, 'running');
+    }
     const completed = data.completed === true;
     const willRetry = data.willRetry === true;
     let compactionStatus: ContextCompactionStatus = ContextCompactionStatus.Failed;
@@ -10565,8 +10602,11 @@ this.logAssistantModelLabel(
     if (!turn.lifecycleEndFallbackTimer) return;
     clearTimeout(turn.lifecycleEndFallbackTimer);
     turn.lifecycleEndFallbackTimer = undefined;
-    this.store.updateSession(sessionId, { status: 'running' });
-    this.emitSessionStatus(sessionId, 'running');
+    // 同上：预热 ping 轮零可见（契约与出口清单见 prewarmGatewayTurn）。
+    if (!this.isPrewarmTurnActive(turn)) {
+      this.store.updateSession(sessionId, { status: 'running' });
+      this.emitSessionStatus(sessionId, 'running');
+    }
     console.debug(`[OpenClawRuntime] canceled lifecycle end fallback because ${reason}.`);
   }
 
@@ -10649,9 +10689,12 @@ this.logAssistantModelLabel(
       if (toolCallId) {
         turn.contextMaintenanceToolCallIds.add(toolCallId);
       }
-      this.store.updateSession(sessionId, { status: 'running' });
-      this.emitSessionStatus(sessionId, 'running');
-      this.emitContextMaintenance(sessionId, true);
+      // 同上：预热 ping 轮零可见（契约与出口清单见 prewarmGatewayTurn）。
+      if (!this.isPrewarmTurnActive(turn)) {
+        this.store.updateSession(sessionId, { status: 'running' });
+        this.emitSessionStatus(sessionId, 'running');
+        this.emitContextMaintenance(sessionId, true);
+      }
       return;
     }
     if (toolCallId && turn.contextMaintenanceToolCallIds.has(toolCallId)) {
@@ -11568,8 +11611,11 @@ this.logAssistantModelLabel(
         turn.assistantMessageId = null;
       }
       this.thinkingController.finalize(sessionId, turn);
-      this.store.updateSession(sessionId, { status: 'completed' });
-      this.emit('complete', sessionId, payload.runId ?? turn.runId);
+      // 同上：预热 ping 轮零可见（契约与出口清单见 prewarmGatewayTurn）。
+      if (!this.isPrewarmTurnActive(turn)) {
+        this.store.updateSession(sessionId, { status: 'completed' });
+        this.emit('complete', sessionId, payload.runId ?? turn.runId);
+      }
       this.cleanupSessionTurn(sessionId);
       this.resolveTurn(sessionId);
       return;
@@ -11585,7 +11631,8 @@ this.logAssistantModelLabel(
       if (!turn.hasContextMaintenanceTool) {
         await this.syncFinalAssistantWithHistory(sessionId, turn);
       }
-      if (turn.hasContextMaintenanceTool) {
+      // 同上：预热 ping 轮零可见（契约与出口清单见 prewarmGatewayTurn）。
+      if (turn.hasContextMaintenanceTool && !this.isPrewarmTurnActive(turn)) {
         this.store.updateSession(sessionId, { status: 'running' });
         this.emitSessionStatus(sessionId, 'running');
         this.emitContextMaintenance(sessionId, true);
@@ -11594,6 +11641,14 @@ this.logAssistantModelLabel(
           flushOnLifecycleEnd: false,
           allowLateContinuation: true,
         });
+        return;
+      }
+      // 预热 ping 轮在这里必须整段跳过：连 history 都不能回灌 ——
+      // syncSessionHistoryFromGateway 会把 gateway 侧的 ping/pong 拉回 store，
+      // 等于换个入口把回复落库（契约与出口清单见 prewarmGatewayTurn）。
+      if (this.isPrewarmTurnActive(turn)) {
+        this.cleanupSessionTurn(sessionId);
+        this.resolveTurn(sessionId);
         return;
       }
       await this.syncSessionHistoryFromGateway(sessionId, turn.sessionKey);
@@ -11864,8 +11919,11 @@ this.logAssistantModelLabel(
     if (stoppedByToolUse) {
       turn.lastToolUseChatFinalAtMs = Date.now();
       this.cancelChatFinalCompletion(sessionId, turn, 'chat final requested tool work');
-      this.store.updateSession(sessionId, { status: 'running' });
-      this.emitSessionStatus(sessionId, 'running');
+      // 同上：预热 ping 轮零可见（契约与出口清单见 prewarmGatewayTurn）。
+      if (!this.isPrewarmTurnActive(turn)) {
+        this.store.updateSession(sessionId, { status: 'running' });
+        this.emitSessionStatus(sessionId, 'running');
+      }
       console.debug(
         '[OpenClawRuntime] kept session running after tool-use chat.final.',
         `sessionId=${sessionId}`,
@@ -11922,8 +11980,12 @@ this.logAssistantModelLabel(
           );
           this.cleanupSessionTurn(sessionId);
           this.resolveTurn(sessionId);
-          this.store.updateSession(sessionId, { status: 'running' });
-          this.emitSessionStatus(sessionId, 'running');
+          // 同上：预热 ping 轮零可见（契约与出口清单见 prewarmGatewayTurn）。
+          // 这里本来就被上面的 !turn.isPrewarmTurn 条件挡住，守卫是防御性的。
+          if (!this.isPrewarmTurnActive(turn)) {
+            this.store.updateSession(sessionId, { status: 'running' });
+            this.emitSessionStatus(sessionId, 'running');
+          }
           void this.runTurn(sessionId, turn.autoFailover.prompt, {
             ...turn.autoFailover.options,
             // The user message is already persisted from the first attempt.
@@ -12181,8 +12243,11 @@ this.logAssistantModelLabel(
     turn.pendingRecoverableFollowup = true;
     turn.pendingOpenClawRetry = true;
     this.bindRunIdToTurn(sessionId, recoveryRunId);
-    this.store.updateSession(sessionId, { status: 'running' });
-    this.emitSessionStatus(sessionId, 'running');
+    // 同上：预热 ping 轮零可见（契约与出口清单见 prewarmGatewayTurn）。
+    if (!this.isPrewarmTurnActive(turn)) {
+      this.store.updateSession(sessionId, { status: 'running' });
+      this.emitSessionStatus(sessionId, 'running');
+    }
     console.warn(
       `[OpenClawRuntime] requested one plan mode recovery for incomplete output in session ${sessionId}.`,
     );
@@ -12232,8 +12297,11 @@ this.logAssistantModelLabel(
     turn.finalCompletionRunId = undefined;
     turn.finalCompletionFlushOnLifecycleEnd = undefined;
     turn.finalCompletionAllowLateContinuation = undefined;
-    this.store.updateSession(sessionId, { status: 'running' });
-    this.emitSessionStatus(sessionId, 'running');
+    // 同上：预热 ping 轮零可见（契约与出口清单见 prewarmGatewayTurn）。
+    if (!this.isPrewarmTurnActive(turn)) {
+      this.store.updateSession(sessionId, { status: 'running' });
+      this.emitSessionStatus(sessionId, 'running');
+    }
     if (isSilentMaintenanceWait) {
       this.clearContextMaintenanceState(sessionId, turn, reason);
       console.debug(`[OpenClawRuntime] canceled silent maintenance completion because ${reason}.`);
@@ -12251,8 +12319,11 @@ this.logAssistantModelLabel(
     turn.finalCompletionRunId = undefined;
     turn.finalCompletionFlushOnLifecycleEnd = undefined;
     turn.finalCompletionAllowLateContinuation = undefined;
-    this.store.updateSession(sessionId, { status: 'running' });
-    this.emitSessionStatus(sessionId, 'running');
+    // 同上：预热 ping 轮零可见（契约与出口清单见 prewarmGatewayTurn）。
+    if (!this.isPrewarmTurnActive(turn)) {
+      this.store.updateSession(sessionId, { status: 'running' });
+      this.emitSessionStatus(sessionId, 'running');
+    }
     this.clearContextMaintenanceState(sessionId, turn, reason);
     console.debug(`[OpenClawRuntime] canceled deferred chat.final completion because ${reason}.`);
   }
@@ -12377,8 +12448,12 @@ this.logAssistantModelLabel(
 
     this.cleanupSessionTurn(sessionId);
     this.resolveTurn(sessionId);
-    this.store.updateSession(sessionId, { status: 'running' });
-    this.emitSessionStatus(sessionId, 'running');
+    // 同上：预热 ping 轮零可见（契约与出口清单见 prewarmGatewayTurn）。
+    // 本函数开头已有 turn.isPrewarmTurn 早退，守卫是防御性的。
+    if (!this.isPrewarmTurnActive(turn)) {
+      this.store.updateSession(sessionId, { status: 'running' });
+      this.emitSessionStatus(sessionId, 'running');
+    }
     void this.runTurn(sessionId, recoveryPrompt, {
       ...resendPayload.options,
       skipInitialUserMessage: true,
@@ -12464,8 +12539,11 @@ this.logAssistantModelLabel(
     turn.pendingRecoverableFollowup = true;
     turn.pendingOpenClawRetry = true;
     this.bindRunIdToTurn(sessionId, recoveryRunId);
-    this.store.updateSession(sessionId, { status: 'running' });
-    this.emitSessionStatus(sessionId, 'running');
+    // 同上：预热 ping 轮零可见（契约与出口清单见 prewarmGatewayTurn）。
+    if (!this.isPrewarmTurnActive(turn)) {
+      this.store.updateSession(sessionId, { status: 'running' });
+      this.emitSessionStatus(sessionId, 'running');
+    }
 
     try {
       assertOpenClawChatSendPayloadWithinLimit(sessionId, chatSendParams);
@@ -12486,8 +12564,11 @@ this.logAssistantModelLabel(
         `[OpenClawRuntime] failed to resume plan generation after a safety abort in session ${sessionId}:`,
         error,
       );
-      this.store.updateSession(sessionId, { status: 'idle' });
-      this.emit('complete', sessionId, recoveryRunId);
+      // 同上：预热 ping 轮零可见（契约与出口清单见 prewarmGatewayTurn）。
+      if (!this.isPrewarmTurnActive(turn)) {
+        this.store.updateSession(sessionId, { status: 'idle' });
+        this.emit('complete', sessionId, recoveryRunId);
+      }
       this.cleanupSessionTurn(sessionId);
       this.resolveTurn(sessionId);
     }
@@ -12529,8 +12610,13 @@ this.logAssistantModelLabel(
       return;
     }
     const elapsedSec = ((Date.now() - turn.startedAtMs) / 1000).toFixed(1);
-    this.store.updateSession(sessionId, { status: 'idle' });
-    if (!turn.stopRequested && !this.manuallyStoppedSessions.has(sessionId)) {
+    // 预热 ping 轮零可见（契约与出口清单见 prewarmGatewayTurn）：ping 被 abort
+    // 时既不能把会话标 idle，更不能冒出一条「任务超时」提示 —— 用户根本没发过
+    // 东西，却在另一条对话里看到一句超时说明，比冒个绿点更吓人。
+    if (!this.isPrewarmTurnActive(turn)) {
+      this.store.updateSession(sessionId, { status: 'idle' });
+    }
+    if (!this.isPrewarmTurnActive(turn) && !turn.stopRequested && !this.manuallyStoppedSessions.has(sessionId)) {
       // The run was aborted without user request — most likely a timeout.
       // Add a visible hint so the user knows the task was interrupted.
       console.warn(
@@ -12551,7 +12637,10 @@ this.logAssistantModelLabel(
     const abortedSessionKey = turn.sessionKey;
     this.cleanupSessionTurn(sessionId);
     this.resolveTurn(sessionId);
-    void this.syncSessionHistoryFromGateway(sessionId, abortedSessionKey);
+    // ping 轮同样不回灌 history（见上面那条注释）。
+    if (!this.isPrewarmTurnActive(turn)) {
+      void this.syncSessionHistoryFromGateway(sessionId, abortedSessionKey);
+    }
   }
 
   /**
@@ -12972,8 +13061,12 @@ this.logAssistantModelLabel(
     );
     this.cleanupSessionTurn(sessionId);
     this.resolveTurn(sessionId);
-    this.store.updateSession(sessionId, { status: 'running' });
-    this.emitSessionStatus(sessionId, 'running');
+    // 同上：预热 ping 轮零可见（契约与出口清单见 prewarmGatewayTurn）。
+    // 本函数开头已有 turn.isPrewarmTurn 早退，守卫是防御性的。
+    if (!this.isPrewarmTurnActive(turn)) {
+      this.store.updateSession(sessionId, { status: 'running' });
+      this.emitSessionStatus(sessionId, 'running');
+    }
     void this.runTurn(sessionId, recoveryPrompt, {
       ...resendPayload.options,
       // The user message is already persisted from the first attempt.
@@ -14873,6 +14966,10 @@ this.logAssistantModelLabel(
   private gatewayPrewarmInFlight = false;
   private gatewayPrewarmCompleted = false;
   private static readonly GATEWAY_PREWARM_ABORT_DELAY_MS = 4_000;
+  /** abort guard 的轮询间隔：第一次检查在 4s（见 GATEWAY_PREWARM_ABORT_DELAY_MS），之后每 500ms 一次。 */
+  private static readonly GATEWAY_PREWARM_ABORT_POLL_MS = 500;
+  /** guard 最多轮询多久。ping 的 turn 若因异常始终没注册，到点收掉定时器，避免长挂。 */
+  private static readonly GATEWAY_PREWARM_ABORT_DEADLINE_MS = 30_000;
 
   /**
    * Issue one trivial turn against the most recently used default (main-agent)
@@ -14895,6 +14992,21 @@ this.logAssistantModelLabel(
    * is invisible to the UI. The abort guard fires shortly after the prepare
    * stages complete so we never pay for a full model reply either. Safe to
    * call multiple times; only the first wins.
+   *
+   * ──「零可见」出口清单（新增任何写会话状态/推消息的出口时照此过闸）────────
+   * ping 轮唯一允许的效果是"让引擎把冷缓存热起来"，除此之外一律不许碰 store
+   * 和 renderer。目前这些出口都装了闸，缺一不可：
+   *   1. runTurn 开头置 running ············ options.isPrewarmTurn
+   *   2. resolveAssistantSegmentText ······· turn.isPrewarmTurn（三条回复路径）
+   *   3. thinking controller sync/finalize · turn.isPrewarmTurn
+   *   4. handleChatFinal（正常收尾 / heartbeat 分支）
+   *   5. finalizeDeferredCompletion ········ turn.isPrewarmTurn
+   *   6. waitForRecoverableOpenClawRetry（含 emitContextMaintenance）
+   *   7. postponeChatFinalCompletion / cancelChatFinalCompletion
+   *   8. context compaction phase === 'start'
+   *   9. abort guard（轮询式退休，见下）
+   * 遗漏任何一处的症状都一样：左侧列表某个对话冒绿点、updated_at 被刷成
+   * 「刚刚」、看起来像"另一个对话自己执行了"（2026-09-24 反复反馈）。
    */
   async prewarmGatewayTurn(): Promise<boolean> {
     if (this.gatewayPrewarmInFlight || this.gatewayPrewarmCompleted) {
@@ -14928,16 +15040,31 @@ this.logAssistantModelLabel(
       // a full model reply, while still letting the cold prepare stages
       // (skill snapshot => MCP bundle => plugin setup) warm the caches. The
       // stop also clears the activeTurn, so it cannot collide with a real turn.
-      const abortTimer = setTimeout(() => {
+      // 轮询式 abort guard，而不是 4s 一次性检查 —— 这是「改了还是那样」的真
+      // 根因（2026-09-24 定位）。ping 的 turn 是 continueSession 内部走完准备
+      // 阶段（分类 / 路由 / skill snapshot / MCP bundle / 插件元数据，冷启动
+      // 合计 2s+，再加网络往返）之后才注册到 activeTurns 的；一次性检查经常在
+      // turn 注册之前就跑完了，此时 activeTurns.get() 是 undefined，整个 if
+      // 不成立、静默什么都不做 —— ping 轮于是活到模型答完。日志铁证：那次
+      // await 了 58807ms，却连一条 "abort guard firing" 都没有，用户就在另一个
+      // 对话里看见 ping 的回复，还被刷成 running /「刚刚」。轮询之后无论 turn
+      // 何时注册，都会在下一 tick 被退休。
+      const abortDeadline = startedAt + OpenClawRuntimeAdapter.GATEWAY_PREWARM_ABORT_DEADLINE_MS;
+      const abortTimer = setInterval(() => {
         const activeTurn = this.activeTurns.get(session.id);
         // Only abort our own ping turn. A real user turn that raced into the
         // prewarm window replaced the ping in activeTurns (or was set after
         // it) and must survive — 2026-09-14 misfire: checking session.id
         // alone killed the user's in-flight weather run 4s in.
         if (activeTurn?.isPrewarmTurn) {
+          // 到 GATEWAY_PREWARM_ABORT_DELAY_MS 之前先不动手：那几段冷准备正是
+          // 预热要的收益，提前退休就白跑一趟。
+          if (Date.now() - startedAt < OpenClawRuntimeAdapter.GATEWAY_PREWARM_ABORT_DELAY_MS) {
+            return;
+          }
           console.log(
             `[OpenClawRuntime] prewarm abort guard firing for session ${session.id} `
-            + `after ${OpenClawRuntimeAdapter.GATEWAY_PREWARM_ABORT_DELAY_MS}ms.`,
+            + `after ${Date.now() - startedAt}ms.`,
           );
           // retirePrewarmPingTurn, NOT stopSession (2026-09-23 反馈：另一条对话
           // 自己冒出回复 / 自己"停了")。ping 落在用户的真实会话上时，stopSession
@@ -14956,13 +15083,30 @@ this.logAssistantModelLabel(
           // 隔离，不 abort gateway run —— 不做 session 级 abort 是因为它的 fallback
           // 会误杀同会话里用户的 run（2026-09-14 misfire 同类事故）。
           this.retirePrewarmPingTurn(session.id, activeTurn, 'abort-guard');
+          clearInterval(abortTimer);
+          return;
         }
-      }, OpenClawRuntimeAdapter.GATEWAY_PREWARM_ABORT_DELAY_MS);
+        // 真实 turn 顶替了 ping（或被用户停掉）：交回正常路径，别碰它。
+        if (activeTurn) {
+          clearInterval(abortTimer);
+          return;
+        }
+        // ping 的 turn 还没注册：继续等，直到 deadline。过点就收掉定时器，
+        // 避免长挂的 interval；这种情况下 ping 连 turn 都没建起来，也就没有
+        // 任何可见副作用。
+        if (Date.now() >= abortDeadline) {
+          console.log(
+            `[OpenClawRuntime] prewarm abort guard gave up waiting for the ping turn `
+            + `to register on session ${session.id}.`,
+          );
+          clearInterval(abortTimer);
+        }
+      }, OpenClawRuntimeAdapter.GATEWAY_PREWARM_ABORT_POLL_MS);
 
       try {
         await this.continueSession(session.id, 'ping', { skipInitialUserMessage: true, isPrewarmTurn: true });
       } finally {
-        clearTimeout(abortTimer);
+        clearInterval(abortTimer);
         // If the model answered before the guard fired, the turn already ended
         // on its own; nothing else to clean up (skipInitialUserMessage left no
         // store record).
