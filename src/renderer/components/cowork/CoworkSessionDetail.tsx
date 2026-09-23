@@ -130,6 +130,7 @@ import {
   CoworkSessionStatusValue,
 } from '../../types/cowork';
 import type { MediaAttachmentRef } from '../../types/mediaGeneration';
+import { localizeEngineFallbackAssistantText } from '../../services/coworkErrorDisplay';
 import { sanitizeUserVisibleBrandText } from '../../utils/brandSanitizer';
 import { replaceOpenClawBrandText } from '../../../shared/branding/openClawBrandText';
 import { parseUserMessageForDisplay } from '../../utils/userMessageDisplay';
@@ -717,7 +718,7 @@ function getExpandedConversationPreview(messages: CoworkMessage[]): ExpandedConv
 
     const content = message.type === 'user'
       ? parseUserMessageForDisplay(message.content || '')
-      : sanitizeUserVisibleBrandText(message.content);
+      : localizeEngineFallbackAssistantText(sanitizeUserVisibleBrandText(message.content));
     const text = normalizeExpandedConversationPreviewText(content);
     if (!text) continue;
 
