@@ -16,7 +16,7 @@ import { coworkService } from '../../services/cowork';
 import {
   buildCoworkCapabilitySelection,
   resolveCoworkRuntimeSkillFilter,
-  shouldUseSkillCatalogDiscovery,
+  shouldAllowAutomaticSkillRouting,
 } from '../../services/coworkCapabilitySelection';
 import { i18nService } from '../../services/i18n';
 import { quickActionService } from '../../services/quickAction';
@@ -69,7 +69,7 @@ import { CoworkUiEvent } from './constants';
 import CoworkPromptInput, { type CoworkPromptInputRef } from './CoworkPromptInput';
 import CoworkSessionDetail from './CoworkSessionDetail';
 import { createDirectTypewriter } from './directTypewriter';
-import EnginePreparingSplash from './EnginePreparingSplash';
+import EnginePreparingPanel from './EnginePreparingPanel';
 import { reportPromptTemplateAction } from './promptAnalytics';
 import { buildCoworkSystemPrompt } from './skillSystemPrompt';
 import { useStyleDebugState } from './StyleDebugToggle';
@@ -101,12 +101,10 @@ const BRAND_SKILLS_CONFIG = [
 const DIRECT_HANDOFF_TIMEOUT_MS = 60_000;
 
 /**
- * 进程内引擎是否已经就绪过一次 —— 「AI引擎准备中」整屏页只在它之前出现。
- * 也就是说只有冷启动那一次会整屏接管首页：此后后台换配置、手动重启网关都会再进
- * starting，但引擎已经跑过、用户也早已进过主界面，不该再被挡一次。
- * 放模块级（不是组件 state）是为了 CoworkView 卸载重挂也记得这件事。
+ * 引擎就绪后等待面板的补满留驻时长：够进度条从当前值走到 100% 让人看见"走完了"，
+ * 又不至于拖住进入对话的观感。
  */
-let engineHasEverStarted = false;
+const ENGINE_PREPARING_HOLD_MS = 600;
 
 const logCoworkViewModel = (message: string): void => {
   console.debug(`[CoworkView] ${message}`);
@@ -870,7 +868,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         effectiveRuntimeSkillIds,
         isPlanMode,
       );
-      const usesSkillCatalogDiscovery = shouldUseSkillCatalogDiscovery(
+      const allowAutomaticSkillRouting = shouldAllowAutomaticSkillRouting(
         startAgentId,
         runtimeSkillIds,
         sessionKitIds,
@@ -895,7 +893,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       // 但会话本身要先落库 —— 旧实现只在 renderer 内存里建 `temp-` 会话，左侧
       // 列表要等 promote 才看得到，重启则直接丢失（2026-09-15 用户实测）。
       // 落库失败就退回内存 temp 会话，不让它挡住对话本身。
-      const directEligible = !usesSkillCatalogDiscovery && directEligibleForSend({
+      const directEligible = !allowAutomaticSkillRouting && directEligibleForSend({
         imageAttachments,
         mediaReferences,
         selectedTextSnippets,
@@ -1024,6 +1022,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         systemPrompt: combinedSystemPrompt,
         activeSkillIds: displayDirectSkillIds.length > 0 ? displayDirectSkillIds : undefined,
         runtimeSkillIds: runtimeSkillFilter,
+        allowAutomaticSkillRouting,
         kitIds: displayKitIds.length > 0 ? displayKitIds : undefined,
         kitReferences: displayKitIds.length > 0 ? kitReferences : undefined,
         resolvedKitCapabilities: displayKitIds.length > 0 ? resolvedKitCapabilities : undefined,
@@ -1267,6 +1266,12 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         systemPrompt: combinedSystemPrompt,
         activeSkillIds: displayDirectSkillIds.length > 0 ? displayDirectSkillIds : undefined,
         runtimeSkillIds: runtimeSkillFilter,
+        allowAutomaticSkillRouting: shouldAllowAutomaticSkillRouting(
+          continueAgentId,
+          runtimeSkillIds,
+          sessionKitIds,
+          isPlanMode,
+        ),
         kitIds: displayKitIds.length > 0 ? displayKitIds : undefined,
         kitReferences: displayKitIds.length > 0 ? kitReferences : undefined,
         resolvedKitCapabilities: displayKitIds.length > 0 ? resolvedKitCapabilities : undefined,
@@ -1571,12 +1576,32 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     };
   }, [currentSession]);
 
-  // 引擎就绪过就把「冷启动窗口」关掉，之后的重启不再整屏接管首页。
-  // 必须挂在下面那个 `if (!isInitialized)` 提前 return 之前：挪到 isEngineReady 那边，
-  // 首次渲染（还没初始化完）会跳过它，初始化完成后 hook 数量就多一个 —— Rules of Hooks 直接炸。
+  // 引擎启动窗口期：这一轮排在 ensureOpenClawRunningForCowork 上等引擎（冷启动实测 ~15 秒）。
+  const isEngineStarting = Boolean(isStreaming && openClawStatus?.phase === 'starting');
+  const isEngineReadyForPreparing = openClawStatus?.phase === 'running' || openClawStatus?.phase === 'ready';
+
+  /**
+   * 就绪后把等待面板多留一拍，让进度条走到 100% 再退场。
+   * 不留这一下的话 phase 一变成 running 面板就卸载，进度条永远停在八十几就没了，
+   * 读起来像"没走完"（2026-09-23 反馈）。启动失败或发送中断不走补满，直接退场，
+   * 免得等待面板和失败浮层打架。
+   *
+   * 必须挂在下面 `if (!isInitialized)` 提前 return 之前 —— 挪进渲染分支会在首次渲染时
+   * 被跳过，初始化完成后 hook 数量就多一个，Rules of Hooks 直接炸。
+   */
+  const [enginePreparingHold, setEnginePreparingHold] = useState(false);
   useEffect(() => {
-    if (isOpenClawReadyForSession(openClawStatus)) engineHasEverStarted = true;
-  }, [openClawStatus]);
+    if (isEngineStarting) {
+      setEnginePreparingHold(true);
+      return;
+    }
+    if (!enginePreparingHold) return;
+    const timer = window.setTimeout(
+      () => setEnginePreparingHold(false),
+      isEngineReadyForPreparing ? ENGINE_PREPARING_HOLD_MS : 0,
+    );
+    return () => window.clearTimeout(timer);
+  }, [isEngineStarting, enginePreparingHold, isEngineReadyForPreparing]);
 
   if (!isInitialized) {
     return (
@@ -1603,14 +1628,16 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   const isEngineError = openClawStatus?.phase === 'error';
   const isEngineReady = isOpenClawReadyForSession(openClawStatus);
 
-  // 引擎冷启动窗口期的整屏等待页，只在首页（未选中会话、也没有正在打开的目标）出现：
-  // 冷启动 20～40 秒里右侧原本是块"能打字但发不出去"的空首页。会话里的等待仍走对话流
-  // 里的 EnginePreparingPanel —— 那里有用户自己的消息和上下文，不能被整屏页盖掉。
-  // 再叠一道「冷启动那一次」：engineHasEverStarted 置位后，重启网关不再整屏接管。
-  const showEnginePreparingSplash = !engineHasEverStarted
-    && !shouldPresentConversation
-    && !styleDebug.payload
-    && openClawStatus?.phase === 'starting';
+  // 用户没动之前引擎的 starting 阶段对用户完全静默：首启那 20～40 秒里右侧就是一个
+  // 普通空首页（与上面 shouldShowEngineStatus 排除 starting 同一套口径），不再整屏接管。
+  //
+  // 但用户一旦把消息发出去，这一轮就排在 ensureOpenClawRunningForCowork 上等引擎了，
+  // 等待必须有可视反馈。两个分支共用这一个条件：
+  // 会话里是对话流中的等待面板（上方还留着用户自己的消息）；首页是会话尚未落库时的形态
+  // —— startSession 要先等引擎起来才返回，这段时间 currentSession 还是 null，右侧仍停在
+  // 首页，所以首页也必须挂同一块面板，否则冷启动那 20～40 秒看起来就是"点了没反应"。
+  // 就绪后的补满期由 enginePreparingHold 一并算进来（见上面那个 effect）。
+  const isEnginePreparing = isEngineStarting || enginePreparingHold;
 
   const homeHeader = (
     <div className="draggable relative z-10 flex h-12 items-center justify-between px-4 shrink-0">
@@ -1727,11 +1754,22 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       {/* 样式调试悬浮条由 App 统一渲染：除假会话外它还要管确认弹窗的形态，
           那些弹窗可能在任意页弹出，挂在这一层就会看不到条。 */}
 
-      {showEnginePreparingSplash ? (
+      {/* 引擎启动窗口期：整块接管右侧对话区，而不是在对话流里嵌一块卡片。
+          冷启动那十几二十秒里这就是主视觉，用户刚发的消息被暂时盖住 —— 面板自己订阅引擎
+          状态，就绪补满 100% 后由 enginePreparingHold 留驻一拍再退场。
+          顶栏（homeHeader）留着：它是窗口拖动区（macOS 上唯一的一条）。
+          必须排在会话/首页两个分支之前：那两个分支都只在引擎就绪后才有意义。 */}
+      {isEnginePreparing ? (
         <>
-          {/* Header：保留顶部拖拽区与折叠/更新入口，内容区整体换成等待页 */}
+          {/* Engine status banner for non-blocking states */}
+          {engineStatusBanner}
+
+          {/* Header */}
           {homeHeader}
-          <EnginePreparingSplash status={openClawStatus} />
+
+          <div className="relative z-10 flex flex-1 items-center justify-center px-4">
+            <EnginePreparingPanel />
+          </div>
         </>
       ) : (currentSession || styleDebug.payload) ? (
         <div className="relative z-10 flex-1 flex flex-col h-full">
@@ -1749,9 +1787,6 @@ const CoworkView: React.FC<CoworkViewProps> = ({
             minimizedPermission={minimizedPermission}
             onRestorePermission={onRestorePermission}
             onRespondToPermission={onRespondToPermission}
-            // 引擎启动窗口期：这一轮正排在 ensureOpenClawRunningForCowork 上等引擎
-            // 就绪（冷启动 20～40 秒）。此时把等待指示器换成"环境准备中"面板。
-            enginePreparing={isStreaming && openClawStatus?.phase === 'starting'}
           />
         </div>
       ) : (

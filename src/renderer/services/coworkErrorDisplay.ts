@@ -4,7 +4,7 @@ import {
   isCoworkErrorI18nKey,
   looksLikeLocalizedErrorCopy,
 } from '../../common/coworkErrorClassify';
-import { parseCoworkErrorDetail } from '../../shared/cowork/errorDetail';
+import { parseCoworkErrorDetail, sanitizeCoworkErrorBrandText } from '../../shared/cowork/errorDetail';
 import { i18nService } from './i18n';
 
 type FriendlyCoworkErrorInput = {
@@ -73,7 +73,7 @@ const translateCoworkErrorKey = (key: string): string => {
   return i18nService.t(key);
 };
 
-export const resolveFriendlyCoworkErrorText = ({
+const buildFriendlyCoworkErrorText = ({
   content,
   error,
   errorDetail,
@@ -108,3 +108,11 @@ export const resolveFriendlyCoworkErrorText = ({
   if (!normalizedError && !normalizedContent) return content ?? error ?? '';
   return translateCoworkErrorKey(CoworkErrorI18nKey.ModelRequestFailed);
 };
+
+/**
+ * 出口统一清洗内部品牌名：错误正文常常就是引擎原文（`OpenClaw run failed`、
+ * `Model not allowed: lobsterai-server/deepseek-v4-pro`），报错文案里不允许出现
+ * 这两个名字 —— 大小写都不行。
+ */
+export const resolveFriendlyCoworkErrorText = (input: FriendlyCoworkErrorInput): string =>
+  sanitizeCoworkErrorBrandText(buildFriendlyCoworkErrorText(input));

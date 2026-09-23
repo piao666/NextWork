@@ -1,0 +1,65 @@
+diff --git a/src/gateway/control-ui-asset-retention.ts b/src/gateway/control-ui-asset-retention.ts
+index f7b50ad45..80ca1b9e1 100644
+--- a/src/gateway/control-ui-asset-retention.ts
++++ b/src/gateway/control-ui-asset-retention.ts
+@@ -60,6 +60,7 @@ function throwIfCancelled(operation?: RetentionOperation): void {
+ async function readCachedGeneration(
+   directory: string,
+   operation?: RetentionOperation,
++  options?: { verifyContents?: boolean },
+ ): Promise<RetainedGeneration | null> {
+   try {
+     throwIfCancelled(operation);
+@@ -84,9 +85,10 @@ async function readCachedGeneration(
+         assetStats.isSymbolicLink() ||
+         !assetStats.isFile() ||
+         assetStats.size !== asset.size ||
+-        createHash("sha256")
+-          .update(await fs.readFile(assetPath, { signal: operation?.signal }))
+-          .digest("hex") !== asset.sha256
++        (options?.verifyContents !== false &&
++          createHash("sha256")
++            .update(await fs.readFile(assetPath, { signal: operation?.signal }))
++            .digest("hex") !== asset.sha256)
+       ) {
+         return null;
+       }
+@@ -129,6 +131,7 @@ async function readCacheInventory(
+   cacheDir: string,
+   operation?: RetentionOperation,
+   verified: RetainedGeneration[] = [],
++  options?: { verifyContents?: boolean },
+ ) {
+   const generations: RetainedGeneration[] = [];
+   const directories = new Map<string, Stats>();
+@@ -163,7 +166,7 @@ async function readCacheInventory(
+     const generation =
+       previous && sameDirectory(previous.stats, stats)
+         ? { ...previous, stats }
+-        : await readCachedGeneration(directory, operation);
++        : await readCachedGeneration(directory, operation, options);
+     if (generation) {
+       generations.push(generation);
+     }
+@@ -392,7 +395,20 @@ export function createControlUiAssetRetention(root: string): ControlUiAssetReten
+         throwIfCancelled(operation);
+         await fs.mkdir(cacheDir, { recursive: true, mode: 0o700 });
+         await fs.chmod(cacheDir, 0o700);
+-        const inventory = await readCacheInventory(cacheDir, operation);
++        // Membership and directory identity only — no byte hashing. Hashing every
++        // retained generation here cost 84MB of sha256 per gateway start (3
++        // generations x 28MB, the limit being 3 generations / 96MB) and showed up
++        // as a 17-35s `sidecars.control-ui-assets` span on Windows. The bytes are
++        // still verified where it matters: a newly published generation is hashed
++        // asset-by-asset in `readVerifiedAsset` before it is copied, and
++        // `publishGeneration` reuses an existing directory only after
++        // `sameDirectory` confirms dev/ino — the same "published directories are
++        // immutable" contract this call now follows. A cache damaged in place
++        // surfaces when the asset is served, and the cache is always rebuildable
++        // from `root`.
++        const inventory = await readCacheInventory(cacheDir, operation, [], {
++          verifyContents: false,
++        });
+         throwIfCancelled(operation);
+         generations = inventory.generations;
+         const verified = [...generations];

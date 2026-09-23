@@ -50,6 +50,7 @@ import { coworkService } from '../../services/cowork';
 import {
   buildCoworkCapabilitySelection,
   resolveCoworkRuntimeSkillFilter,
+  shouldAllowAutomaticSkillRouting,
 } from '../../services/coworkCapabilitySelection';
 import {
   CoworkPromptPayloadFailureCode,
@@ -550,6 +551,13 @@ interface CoworkPromptInputProps {
   /** 预览/工件面板打开时的折叠上限：外部最多显示该数量个按钮（其余收进"＋"菜单）。
    *   undefined 表示不设上限，完全按宽度响应式折叠。 */
   foldMaxCount?: number;
+  /**
+   * 会话内模型切换（手选模型、拨回 auto）的落库结果。失败时**不再弹 toast**，
+   * 改由父级在输入框上方渲染 warning —— 切换失败是「这次操作没成」，不是
+   * 「这一轮任务挂了」，没有可重发的上一条消息，所以那条 warning 不带重试
+   * （2026-09-23 用户要求：模型切换报错不弹窗、走输入框上面的 warning）。
+   */
+  onModelSwitchResult?: (result: 'succeeded' | 'failed') => void;
 }
 
 const EMPTY_ATTACHMENTS: CoworkAttachment[] = [];
@@ -829,6 +837,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       showNewUserWelcomeLoginOverlay = false,
       isPanelOpen = false,
       foldMaxCount,
+      onModelSwitchResult,
     } = props;
     const isCompact = size === 'compact';
     const isLarge = size === 'large' || isCompact;
@@ -2406,6 +2415,12 @@ const effectiveModelIsAvailable = useMemo(() => (
           ? queuedCapabilities.directSkillIds
           : undefined,
         runtimeSkillIds: queuedRuntimeSkillFilter,
+        allowAutomaticSkillRouting: shouldAllowAutomaticSkillRouting(
+          props.contextAgentId ?? currentAgentId,
+          queuedCapabilities.runtimeSkillIds,
+          activeKitIds,
+          isPlanMode,
+        ),
         kitIds: activeKitIds.length > 0 ? [...activeKitIds] : undefined,
         kitReferences: queuedCapabilities.kitReferences.length > 0
           ? queuedCapabilities.kitReferences
@@ -3913,11 +3928,13 @@ const effectiveModelIsAvailable = useMemo(() => (
           modelOverride: previousModelOverride,
         }));
         logPromptModelSelection('warn', `auto switch for session ${sessionId} returned no session`);
-        window.dispatchEvent(new CustomEvent('app:showToast', {
-          detail: i18nService.t('coworkModelSwitchFailed'),
-        }));
+        // 后台自愈失败不提示：用户没点过任何东西，弹「模型切换失败」无从理解；
+        // 那种情况自有「模型不可用」那条常驻提示兜底。成功一律上报，好把之前
+        // 用户手动切换失败留下的提示收掉。
+        if (!isBackgroundHeal) onModelSwitchResult?.('failed');
         return;
       }
+      onModelSwitchResult?.('succeeded');
       void coworkService.refreshContextUsage(sessionId, { notifyCompaction: false });
     } catch (error) {
       if (requestId === modelPatchRequestIdRef.current) {
@@ -3926,9 +3943,7 @@ const effectiveModelIsAvailable = useMemo(() => (
           modelOverride: previousModelOverride,
         }));
         logPromptModelSelection('warn', `auto switch for session ${sessionId} failed: ${error instanceof Error ? error.message : String(error)}`);
-        window.dispatchEvent(new CustomEvent('app:showToast', {
-          detail: i18nService.t('coworkModelSwitchFailed'),
-        }));
+        if (!isBackgroundHeal) onModelSwitchResult?.('failed');
       }
     } finally {
       if (!isBackgroundHeal && requestId === modelPatchRequestIdRef.current) {
@@ -4092,13 +4107,12 @@ const effectiveModelIsAvailable = useMemo(() => (
                   modelOverride: previousModelOverride,
                 }));
                 logPromptModelSelection('warn', `model switch for session ${sessionId} returned no session`);
-                window.dispatchEvent(new CustomEvent('app:showToast', {
-                  detail: i18nService.t('coworkModelSwitchFailed'),
-                }));
+                onModelSwitchResult?.('failed');
                 return;
               }
 
               logPromptModelSelection('debug', `switched session ${sessionId} to ${patchedSession.modelOverride || modelRef}`);
+              onModelSwitchResult?.('succeeded');
               // 手选已落库：钉死手选模式（跨上下文保持），外面按钮按模型名显示。
               setManualModelMode(true);
               reportModelSelected(selectedModel, meta.group, 'session', currentAgentId, sessionId);
@@ -4114,9 +4128,7 @@ const effectiveModelIsAvailable = useMemo(() => (
                 }));
                 console.warn(`[CoworkPromptInput] model switch for session ${sessionId} failed:`, error);
                 window.electron?.log?.fromRenderer?.('warn', 'CoworkPromptInput', `model switch for session ${sessionId} failed`);
-                window.dispatchEvent(new CustomEvent('app:showToast', {
-                  detail: i18nService.t('coworkModelSwitchFailed'),
-                }));
+                onModelSwitchResult?.('failed');
               }
             } finally {
               if (requestId === modelPatchRequestIdRef.current) {

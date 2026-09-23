@@ -49,6 +49,7 @@ export interface CoworkPendingSteer {
   selectedSkillIds?: string[];
   activeSkillIds?: string[];
   runtimeSkillIds?: string[];
+  allowAutomaticSkillRouting?: boolean;
   kitIds?: string[];
   kitReferences?: KitReference[];
   resolvedKitCapabilities?: ResolvedKitCapabilities;

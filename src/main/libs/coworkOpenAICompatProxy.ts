@@ -246,6 +246,15 @@ function toOptionalObject(value: unknown): Record<string, unknown> | null {
   return null;
 }
 
+/**
+ * 坑：这条判断与 openclawTokenProxy.ts 的同名函数 shouldRefreshLobsterAIToken **语义相反** ——
+ * 那边对任何 provider 的 401/403 都刷新；这边对 LobsterAI Server 的 403 明确「不刷新」，
+ * 只对非 LobsterAI provider 认 403。
+ *
+ * 两条 proxy 打的是同一批上游（LobsterAI Server），对同一个 403 却给出相反动作，排查凭证
+ * 问题时务必先确认现象出自哪条 proxy：引擎侧对话走的是 openclawTokenProxy（47880），
+ * 业务 API 走的是这条。改任意一边前先对齐另一边的意图，否则会出现「一条在刷新、一条在干等」。
+ */
 function shouldRefreshProxyToken(status: number, provider?: string): boolean {
   if (status === 401) return true;
   return status === 403 && provider !== ProviderName.LobsteraiServer;
@@ -2609,6 +2618,9 @@ async function handleRequest(
                 body,
               });
               console.log(`[CoworkProxy] OpenAI passthrough: retry status=${upstreamResponse.status}`);
+            // 本地自造的 503：上游只回过 401/403，这个 503 是代理层把「刷新也没成功」
+            // 包装成「稍后重试」交回调用方。别顺着它去查后端。定性逻辑与阈值见
+            // authSessionManager.ts 的 REFRESH_REJECTION_TERMINAL_THRESHOLD。
             } else if (isTemporaryLobsterAIAuthRefreshFailure(
               upstreamConfig.provider,
               refreshResult,
@@ -2814,6 +2826,7 @@ async function handleRequest(
             upstreamResponse = await sendUpstreamRequest(upstreamRequest, currentTargetURL);
             const retryDuration = Date.now() - fetchStartTime;
             console.log(`[CoworkProxy] Token refresh retry: status=${upstreamResponse.status}, ok=${upstreamResponse.ok}, fetchTime=${retryDuration}ms`);
+          // 本地自造的 503：上游只回过 401/403，别顺着它去查后端（同上文那处）。
           } else if (isTemporaryLobsterAIAuthRefreshFailure(
             upstreamConfig.provider,
             refreshResult,

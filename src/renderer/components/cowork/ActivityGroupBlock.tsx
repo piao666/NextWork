@@ -105,7 +105,7 @@ const ActivityGroupBlock: React.FC<{
         className="flex max-w-full items-center gap-1.5 text-left group"
         aria-expanded={isExpanded}
       >
-        {isThoughtGroup ? (
+          {isThoughtGroup ? (
           <i
             className="iconfont icon-NW_icon_duihua_shendusikao flex-shrink-0 text-secondary group-hover:text-foreground transition-colors"
             style={{ fontSize: 14, lineHeight: 1 }}
@@ -141,7 +141,9 @@ const ActivityGroupBlock: React.FC<{
         />
       </button>
       {isExpanded && (
-        <div className="ml-1.5 mt-2 w-[calc(100%-0.375rem)] space-y-1 border-l-4 border-[#EBEBEB] pl-4">
+        // 这里不再统一套左灰线：竖线只属于「思考过程」自己（展开正文时由
+        // ThinkingBlock 自带），工具行不该被这条步骤条包着（2026-09-23）。
+        <div className="mt-2 space-y-1">
           {entries.map((entry) => renderEntry(entry, { compact: true }))}
         </div>
       )}

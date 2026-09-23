@@ -40,11 +40,19 @@ const RuntimeActivityTimeline: React.FC<{
   messages: CoworkMessage[];
   placement?: RuntimeActivityPlacement;
   subagents?: SubagentSessionSummary[];
+  /**
+   * 这轮的失败已经由输入框上方的错误条接管（错误文案 + 技术详情 + 重试都在
+   * 那里）。此时「任务执行失败」这行不再重复占位 —— 与「跑成功后不再留着
+   * 状态行」同一个道理。没有错误条承接（比如用户已经点过重试、错误被收掉）
+   * 时照常显示，免得失败彻底没痕迹。
+   */
+  suppressFailure?: boolean;
 }> = ({
   entries,
   messages,
   placement = RuntimeActivityPlacement.Execution,
   subagents = [],
+  suppressFailure = false,
 }) => {
   const [now, setNow] = useState(() => Date.now());
   const [showLongWaitHint, setShowLongWaitHint] = useState(false);
@@ -77,6 +85,15 @@ const RuntimeActivityTimeline: React.FC<{
   // The tracker is transient. Once the run succeeds, the final assistant
   // answer is the only result shown to the user.
   if (latestEntry.stage === CoworkActivityStage.Completed && runningSubagents.length === 0) {
+    return null;
+  }
+  // 失败行同理：错误条已经在输入框上方把这件事说清楚了，这里不再重复一行
+  // 「任务执行失败」。后台还有子 agent 在跑时不收，那条状态另有信息量。
+  if (
+    suppressFailure
+    && latestEntry.stage === CoworkActivityStage.Failed
+    && runningSubagents.length === 0
+  ) {
     return null;
   }
   if (
@@ -130,7 +147,9 @@ const RuntimeActivityTimeline: React.FC<{
           aria-hidden="true"
         />
       ) : isActive ? (
-        <span className="activity-indicator-dot ml-1 h-2 w-2 shrink-0 rounded-full bg-primary" aria-hidden="true" />
+        // 进行中的蓝点已隐藏，原实现留档备查。
+        // <span className="activity-indicator-dot ml-1 h-2 w-2 shrink-0 rounded-full bg-primary" aria-hidden="true" />
+        null
       ) : (
         <i
           className={`iconfont icon-NW_icon_duigou shrink-0 text-[16px] ${

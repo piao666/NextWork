@@ -23,6 +23,21 @@ const resolveGatewayRepairErrorText = (result: OpenClawGatewayRepairResult): str
   return result.error?.trim() || i18nService.t('openClawRepairFailed');
 };
 
+const CJK_CHARACTER_RE = /[㐀-鿿]/;
+const INTERNAL_ENGINE_NAME_RE = /openclaw/i;
+
+// The detail block shows raw engine diagnostics: doctor reports, stderr tails
+// and exception messages, all of which are English-only and some of which name
+// the underlying engine. This overlay is user-facing, so keep the Chinese
+// lines only and drop anything that leaks an internal name. An empty result
+// means nothing user-readable survived and the block is hidden entirely.
+const sanitizeEngineErrorDetail = (detail: string): string =>
+  detail
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && CJK_CHARACTER_RE.test(line) && !INTERNAL_ENGINE_NAME_RE.test(line))
+    .join('\n');
+
 const EngineFailureOverlay: React.FC<EngineFailureOverlayProps> = ({
   onRequestAppSettings,
   suspended = false,
@@ -111,6 +126,7 @@ const EngineFailureOverlay: React.FC<EngineFailureOverlayProps> = ({
   // config cannot help. Quick repair still retries recovery from leftover
   // installer resources, but the honest fix is allowlist + reinstall.
   const isRuntimeMissing = status.errorCode === OpenClawEngineErrorCode.RuntimeEntryMissing;
+  const errorDetail = sanitizeEngineErrorDetail(gatewayRepairError || status.message || '');
 
   if (isDeferred) {
     return (
@@ -161,11 +177,11 @@ const EngineFailureOverlay: React.FC<EngineFailureOverlayProps> = ({
           <p className="mt-2 text-[13px] leading-5 text-secondary">
             {i18nService.t(isRuntimeMissing ? 'coworkOpenClawRuntimeMissingRepairHint' : 'coworkOpenClawErrorRepairHint')}
           </p>
-          {(gatewayRepairError || status.message) && (
+          {errorDetail ? (
             <p className="mt-2 max-h-36 max-w-full overflow-y-auto whitespace-pre-wrap break-words text-left text-xs leading-5 text-red-600 dark:text-red-400 [overflow-wrap:anywhere]">
-              {gatewayRepairError || status.message}
+              {errorDetail}
             </p>
-          )}
+          ) : null}
         </div>
         <div className="mt-5 flex flex-col gap-2 sm:flex-row">
           <button

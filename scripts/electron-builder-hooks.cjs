@@ -213,6 +213,78 @@ function verifyNoHostPeerLeftovers(extensionsDir, plugins) {
   }
 }
 
+// Plugin-dist SDK subpaths this runtime no longer exports, mapped to the module
+// that now provides the same symbols. Kept in step with
+// PLUGIN_DIST_SDK_SUBPATH_ALIASES in src/main/libs/openclawLocalExtensions.ts,
+// which re-applies the same rewrite at engine start as a safety net for
+// runtimes rebuilt after packaging (idempotent: no match, no write).
+//
+// Applying it here — on the vendor runtime tree, before the mac extraResources
+// copy and the Windows tar pack — means both artifacts ship already rewritten,
+// so the channel never depends on a runtime write into the bundle. The
+// rewrite is plain text inside an already-signed-later payload, so codesign
+// covers the fixed content either way.
+//
+// NOT here: the `node_modules/openclaw` peer link. macOS codesign rejects
+// symlinks inside app bundles — that is exactly why removeAllBinDirsInCfmind()
+// has to delete .bin/ before signing — so a link planted in the vendor tree
+// would either break signing (preserved by the copy) or balloon the installer
+// (dereferenced into a full engine copy per plugin). It stays a runtime heal;
+// see ensureThirdPartyPluginPeerLinks() in openclawLocalExtensions.ts.
+const PLUGIN_DIST_SDK_SUBPATH_ALIASES = {
+  'openclaw/plugin-sdk/channel-runtime': 'openclaw/plugin-sdk/channel-message',
+};
+
+function healBundledPluginSdkSubpaths(runtimeRoot) {
+  const thirdPartyDir = path.join(runtimeRoot, 'third-party-extensions');
+  let entries;
+  try {
+    entries = readdirSync(thirdPartyDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const patchedFiles = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const pluginDir = path.join(thirdPartyDir, entry.name);
+    // Only touch directories that declare the openclaw plugin contract.
+    if (!existsSync(path.join(pluginDir, 'openclaw.plugin.json'))) continue;
+
+    const distDir = path.join(pluginDir, 'dist');
+    let distEntries;
+    try {
+      distEntries = readdirSync(distDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const distEntry of distEntries) {
+      if (!distEntry.isFile() || !/\.(?:js|mjs|cjs)$/.test(distEntry.name)) continue;
+      const filePath = path.join(distDir, distEntry.name);
+      let source;
+      try {
+        source = readFileSync(filePath, 'utf8');
+      } catch {
+        continue;
+      }
+      let next = source;
+      for (const [legacy, replacement] of Object.entries(PLUGIN_DIST_SDK_SUBPATH_ALIASES)) {
+        // Match the subpath only inside quotes, so a plain comment mention
+        // can never be rewritten.
+        next = next.replaceAll(`"${legacy}"`, `"${replacement}"`).replaceAll(`'${legacy}'`, `'${replacement}'`);
+      }
+      if (next === source) continue;
+      writeFileSync(filePath, next, 'utf8');
+      patchedFiles.push(`${entry.name}/dist/${distEntry.name}`);
+    }
+  }
+
+  if (patchedFiles.length > 0) {
+    console.log(`[electron-builder-hooks] Healed plugin SDK subpaths in: ${patchedFiles.join(', ')}`);
+  }
+  return patchedFiles;
+}
+
 function hasCompiledLocalExtension(runtimeRoot, extensionId) {
   const pluginDir = path.join(runtimeRoot, 'third-party-extensions', extensionId);
   if (!existsSync(path.join(pluginDir, 'openclaw.plugin.json'))
@@ -298,6 +370,11 @@ function ensureBundledOpenClawRuntime(context) {
 
   // Verify preinstalled plugins are present in the runtime extensions directory
   verifyPreinstalledPlugins(runtimeRoot, buildHint);
+
+  // Rewrite plugin dist imports of retired plugin-sdk subpaths on the vendor
+  // tree, so the packaged runtime ships already fixed instead of healing
+  // itself in place on every launch (see the alias table below).
+  healBundledPluginSdkSubpaths(runtimeRoot);
 
   // Verify gateway-bundle.mjs exists and is reasonably sized.
   // Without it, Windows first-launch falls back to loading ~1100 ESM modules
