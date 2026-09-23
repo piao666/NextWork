@@ -189,6 +189,9 @@ import { buildCoworkWorkspaceRehydrationBridge } from './coworkWorkspaceRehydrat
 import {
   extractCronDeliveredTarget,
   extractCronFinishedSessionKey,
+  extractCronRunSessionKey,
+  isCronRunAnnouncedToIm,
+  isSystemOwnedCronJob,
 } from './cronDeliveryTarget';
 import {
   buildSkillContextHint,
@@ -2902,6 +2905,19 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    * cannot immediately overwrite their loading state with `completed`.
    */
   private readonly channelLifecycleRunBySessionKey = new Map<string, ChannelSessionLifecycleRun>();
+  /**
+   * Cron runs in flight, by local session id. Cron events drive the sidebar's
+   * 执行中 state for scheduled-task sessions; the polling fallback must not talk
+   * it back down mid-run, and a run whose finish event never arrives is dropped
+   * after the agent-timeout grace window.
+   */
+  private readonly cronRunsInFlight = new Map<string, number>();
+  /**
+   * Job ids the gateway owns itself (heartbeat monitor, skill collection
+   * review), learned from their cron events. Their sessions are internal
+   * machinery: no local "[定时]" row may be created for them from any path.
+   */
+  private readonly systemOwnedCronJobIds = new Set<string>();
   private readonly reportedChannelPromptRunIds = new Set<string>();
   private channelPollingTimer: ReturnType<typeof setInterval> | null = null;
   private channelEventReconcileTimer: ReturnType<typeof setTimeout> | null = null;
@@ -4310,10 +4326,33 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     coworkSessionId: string;
     openClawSessionKey: string;
     row: Record<string, unknown>;
+    /** Set for scheduled-task sessions, whose runs are tracked by cron events. */
+    isCronRun?: boolean;
   }): boolean {
-    const { coworkSessionId, openClawSessionKey, row } = options;
+    const { coworkSessionId, openClawSessionKey, row, isCronRun } = options;
     const session = this.store.getSession(coworkSessionId);
     if (!session) return false;
+
+    // Scheduled-task sessions are driven end to end by the gateway's own cron
+    // events (see markCronSessionRunning / markCronSessionFinished), because
+    // their rows carry no run flag this code can trust. Polling therefore never
+    // sets their state — it only settles one left behind: if no run is in flight
+    // and the session still reads 执行中, the tracking was lost (a dropped finish
+    // event, or a stale flag from an earlier version) and the run is over.
+    if (isCronRun) {
+      if (this.isCronRunInFlight(coworkSessionId)) return false;
+      if (session.status !== 'running') return false;
+
+      this.store.updateSession(coworkSessionId, { status: 'completed' });
+      console.log(
+        '[ChannelSync] settled stale cron session run status.',
+        `Session ${coworkSessionId}.`,
+        `OpenClaw key ${openClawSessionKey}.`,
+        'Status running -> completed.',
+      );
+      this.emitSessionStatus(coworkSessionId, 'completed');
+      return true;
+    }
 
     const rawStatus = typeof row.status === 'string' ? row.status.trim().toLowerCase() : '';
     const terminalStatus = resolveChannelSessionTerminalStatus(rawStatus);
@@ -4326,8 +4365,15 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     if (this.getFreshChannelLifecycleRun(openClawSessionKey) && !terminalStatus) {
       return false;
     }
+    // Same for cron runs: a scheduled run is announced by the gateway's own
+    // `cron` events, and its row may not report an active run while the job is
+    // mid-flight — honoring the row here would end the loading state early.
+    if (this.isCronRunInFlight(coworkSessionId) && !terminalStatus) {
+      return false;
+    }
     if (terminalStatus) {
       this.channelLifecycleRunBySessionKey.delete(openClawSessionKey);
+      this.cronRunsInFlight.delete(coworkSessionId);
     }
 
     const hasActiveRun =
@@ -4384,6 +4430,32 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     for (const sessionKey of this.channelLifecycleRunBySessionKey.keys()) {
       this.getFreshChannelLifecycleRun(sessionKey);
     }
+    for (const sessionId of this.cronRunsInFlight.keys()) {
+      this.isCronRunInFlight(sessionId);
+    }
+  }
+
+  /**
+   * Whether a cron run this local session belongs to is still in flight.
+   *
+   * Cron events are the authoritative signal for scheduled-task sessions, so
+   * while a run is fresh the polling fallback leaves the status alone. A run
+   * that never reported back is forgotten after the same grace window the IM
+   * lifecycle tracking uses, so a dropped finish event cannot pin a session to
+   * 执行中 forever.
+   */
+  private isCronRunInFlight(coworkSessionId: string): boolean {
+    const startedAtMs = this.cronRunsInFlight.get(coworkSessionId);
+    if (startedAtMs === undefined) return false;
+
+    const configuredTimeoutMs = Number.isFinite(this.agentTimeoutSeconds)
+      ? Math.max(1, this.agentTimeoutSeconds) * 1_000
+      : OPENCLAW_AGENT_TIMEOUT_SECONDS * 1_000;
+    const maxAgeMs = configuredTimeoutMs + OpenClawRuntimeAdapter.CHANNEL_LIFECYCLE_RUN_GRACE_MS;
+    if (Date.now() - startedAtMs <= maxAgeMs) return true;
+
+    this.cronRunsInFlight.delete(coworkSessionId);
+    return false;
   }
 
   setChannelSessionSync(sync: OpenClawChannelSessionSync): void {
@@ -4397,6 +4469,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
 
     this.channelSessionSync.clearCache();
     this.channelLifecycleRunBySessionKey.clear();
+    this.cronRunsInFlight.clear();
     for (const [sessionKey] of this.sessionIdBySessionKey.entries()) {
       if (this.channelSessionSync.isChannelSessionKey(sessionKey)) {
         this.sessionIdBySessionKey.delete(sessionKey);
@@ -4927,8 +5000,14 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         // was missed. Resolve every supported key kind here; cron run keys must
         // use their stable job cache so unique run ids never enter the channel
         // rejected-key set or accumulate in sessionIdBySessionKey.
+        // A cron session that already exists is reused even when the job
+        // announces into an IM conversation: delivery routing decides whether
+        // the session is created, not whether it keeps reporting run status.
         let sessionId = isCronSessionKey(key)
-          ? this.channelSessionSync.resolveOrCreateCronSession(key)
+          ? this.channelSessionSync.findExistingCronSessionId(key)
+            ?? (this.isSystemOwnedCronSessionKey(key)
+              ? null
+              : this.channelSessionSync.resolveOrCreateCronSession(key))
           : this.channelSessionSync.resolveOrCreateSession(key);
         if (
           !sessionId
@@ -4942,6 +5021,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
             coworkSessionId: sessionId,
             openClawSessionKey: key,
             row: row as Record<string, unknown>,
+            isCronRun: isCronSessionKey(key),
           });
           this.syncChannelSessionModelOverride({
             coworkSessionId: sessionId,
@@ -7498,6 +7578,7 @@ this.logAssistantModelLabel(
     this.knownChannelSessionIds.clear();
     this.heartbeatSessionKeys.clear();
     this.channelLifecycleRunBySessionKey.clear();
+    this.cronRunsInFlight.clear();
     this.stoppedSessions.clear();
     this.recentlyClosedRunIds.clear();
     this.terminalBtwRunIds.clear();
@@ -9221,6 +9302,9 @@ this.logAssistantModelLabel(
 
     if (event.event === 'cron') {
       console.debug('[OpenClawRuntime] received cron event:', JSON.stringify(event));
+      this.rememberSystemOwnedCronJob(event.payload);
+      this.markCronSessionRunning(event.payload);
+      this.markCronSessionFinished(event.payload);
       this.scheduleImConversationSyncAfterCronDelivery(event.payload);
       this.scheduleCronSessionSyncAfterFinish(event.payload);
     }
@@ -9385,6 +9469,113 @@ this.logAssistantModelLabel(
           console.warn('[ChannelSync] failed to sync IM conversation after cron delivery:', error);
         });
     }, OpenClawRuntimeAdapter.CRON_DELIVERY_SYNC_DELAY_MS);
+  }
+
+  /**
+   * Surfaces a cron run as 执行中 the moment the gateway reports it started.
+   *
+   * Cron runs are invisible to the real-time `sessions.changed` path — their
+   * session keys are cron keys, not IM channel keys — so the sidebar used to
+   * learn about a run only from the 10s polling fallback, and on a job's first
+   * run it also had to wait for session creation plus a warm delivery cache.
+   * The gateway broadcasts a `cron` event with `action: "started"` at run
+   * admission, which is the earliest reliable signal; this turns it into the
+   * local running state right away and leaves polling as the recovery path.
+   */
+  /**
+   * Remember a gateway-owned job so no other path (agent events, polling) can
+   * create a local "[定时]" session for it either — those paths only see the
+   * session key, not the job payload the judgement needs.
+   */
+  private rememberSystemOwnedCronJob(payload: unknown): void {
+    if (!isRecord(payload) || !isSystemOwnedCronJob(payload)) return;
+    const job = isRecord(payload.job) ? payload.job : null;
+    const jobId = typeof payload.jobId === 'string' && payload.jobId.trim()
+      ? payload.jobId.trim()
+      : typeof job?.id === 'string'
+        ? job.id.trim()
+        : '';
+    if (jobId) this.systemOwnedCronJobIds.add(jobId);
+  }
+
+  /** Whether a cron session key belongs to one of the gateway's own jobs. */
+  private isSystemOwnedCronSessionKey(sessionKey: string): boolean {
+    const cronKey = parseOpenClawCronSessionKey(sessionKey);
+    return Boolean(cronKey && this.systemOwnedCronJobIds.has(cronKey.scheduledTaskId));
+  }
+
+  private markCronSessionRunning(payload: unknown): void {
+    if (!this.channelSessionSync) return;
+
+    // The gateway's own jobs (heartbeat monitor, skill collection review) are
+    // not scheduled tasks the user ever created: showing them as "[定时]" rows
+    // that spin on every internal wake would be pure noise.
+    if (isSystemOwnedCronJob(payload)) return;
+
+    const sessionKey = extractCronRunSessionKey(payload);
+    if (!sessionKey || !isCronSessionKey(sessionKey)) return;
+
+    // A local session that already exists in the sidebar keeps reporting its run
+    // status no matter where the job delivers its result — delivery routing only
+    // decides whether such a session is created at all.
+    let sessionId = this.channelSessionSync.findExistingCronSessionId(sessionKey);
+
+    if (!sessionId) {
+      // Jobs announcing their result into an IM conversation get no local
+      // "[定时]" session by design — the run shows up in that conversation, which
+      // already has its own real-time status path.
+      if (isCronRunAnnouncedToIm(payload)) return;
+      sessionId = this.channelSessionSync.resolveOrCreateCronSession(sessionKey);
+    }
+    if (!sessionId) return;
+
+    this.rememberSessionKey(sessionId, sessionKey);
+    this.cronRunsInFlight.set(sessionId, Date.now());
+
+    const session = this.store.getSession(sessionId);
+    if (!session || session.status === 'running') return;
+
+    this.store.updateSession(sessionId, { status: 'running' });
+    console.log(
+      '[CronRunStatus] cron run started, surfacing running state.',
+      `Session ${sessionId}.`,
+      `SessionKey ${sessionKey}.`,
+      `Status ${session.status} -> running.`,
+    );
+    this.emitSessionStatus(sessionId, 'running');
+    this.notifySessionsChanged(sessionId);
+  }
+
+  /**
+   * Settles a scheduled-task session when its run reports back, so the sidebar
+   * leaves 执行中 instead of waiting for the polling fallback to notice — and so
+   * a run that announces into an IM conversation still releases the local
+   * session it owns. Tracked through the run's own key, not the delivery-aware
+   * history key.
+   */
+  private markCronSessionFinished(payload: unknown): void {
+    if (!this.channelSessionSync) return;
+
+    const sessionKey = extractCronRunSessionKey(payload);
+    if (!sessionKey || !isCronSessionKey(sessionKey)) return;
+
+    const sessionId = this.channelSessionSync.findExistingCronSessionId(sessionKey);
+    if (!sessionId) return;
+
+    this.cronRunsInFlight.delete(sessionId);
+
+    const session = this.store.getSession(sessionId);
+    if (!session || session.status !== 'running') return;
+
+    this.store.updateSession(sessionId, { status: 'completed' });
+    console.log(
+      '[CronRunStatus] cron run finished, settling session state.',
+      `Session ${sessionId}.`,
+      `SessionKey ${sessionKey}.`,
+      'Status running -> completed.',
+    );
+    this.emitSessionStatus(sessionId, 'completed');
+    this.notifySessionsChanged(sessionId);
   }
 
   private scheduleCronSessionSyncAfterFinish(payload: unknown): void {
@@ -9780,6 +9971,7 @@ this.logAssistantModelLabel(
     if (!this.channelSessionSync) return null;
     this.emptyPolledMainSessionSignatures.delete(sessionKey);
     if (isCronSessionKey(sessionKey)) {
+      if (this.isSystemOwnedCronSessionKey(sessionKey)) return null;
       return this.channelSessionSync.resolveOrCreateCronSession(sessionKey) ?? null;
     }
     return this.channelSessionSync.resolveOrCreateSession(sessionKey)

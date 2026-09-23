@@ -873,6 +873,36 @@ export class OpenClawChannelSessionSync {
     this.syncedSessionKeys.set(cronKey.cacheKey, session.id);
     return session.id;
   }
+
+  /**
+   * Look up the local session already bound to a cron job, without creating one
+   * and without consulting delivery routing.
+   *
+   * Delivery routing only decides whether a job gets a local "[定时]" session in
+   * the first place. A session that already exists in the sidebar — e.g. one
+   * created before the delivery cache was warm — must keep reporting its run
+   * status wherever the job happens to announce its result, so status paths use
+   * this lookup instead of resolveOrCreateCronSession.
+   */
+  findExistingCronSessionId(sessionKey: string): string | null {
+    const cronKey = parseOpenClawCronSessionKey(sessionKey);
+    if (!cronKey) return null;
+
+    const cached = this.syncedSessionKeys.get(cronKey.cacheKey)
+      ?? this.syncedSessionKeys.get(sessionKey);
+    if (cached) return cached;
+
+    const agentId = cronKey.agentId || DEFAULT_MANAGED_AGENT_ID;
+    const persistedSessionId = typeof this.coworkStore.getSessionIdByScheduledTaskId === 'function'
+      ? this.coworkStore.getSessionIdByScheduledTaskId(cronKey.scheduledTaskId, agentId)
+      : null;
+    if (!persistedSessionId) return null;
+    if (!this.coworkStore.getSession(persistedSessionId, 0)) return null;
+
+    this.syncedSessionKeys.set(cronKey.cacheKey, persistedSessionId);
+    return persistedSessionId;
+  }
+
   clearCache(): void {
     this.syncedSessionKeys.clear();
     this.rejectedKeys.clear();
