@@ -295,7 +295,7 @@ const LibraryPreviewModalContent: React.FC<LibraryPreviewModalProps> = ({
               id="library-preview-title"
               className={`truncate ${MANAGEMENT_TITLE_TEXT} font-semibold leading-5 text-foreground`}
             >
-              {item.title}
+              {getLibraryDisplayFileName(item)}
             </h2>
             <p className={`truncate ${MANAGEMENT_META_TEXT} leading-[var(--lobster-leading-xs)] text-secondary`}>
               {i18nService.t('libraryLastModifiedAt')}: {formatLibraryTime(item.sortTime)}

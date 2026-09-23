@@ -304,7 +304,7 @@ const LibraryItemCard: React.FC<{
       >
         <LibraryListItemIcon item={item} />
         <h3 className={`min-w-0 flex-1 truncate ${MANAGEMENT_BODY_TEXT} font-medium leading-5 text-foreground`}>
-          {item.title}
+          {getLibraryDisplayFileName(item)}
         </h3>
         <div className="ml-auto flex shrink-0 items-center">
           <CardOverflowMenu
@@ -334,7 +334,7 @@ const LibraryItemCard: React.FC<{
       </div>
       <div className="min-w-0 pt-2 pr-10">
         <h3 className={`line-clamp-2 ${MANAGEMENT_BODY_TEXT} font-medium leading-5 text-foreground`}>
-          {item.title}
+          {getLibraryDisplayFileName(item)}
         </h3>
         <div className={`mt-1 flex min-w-0 items-center gap-1.5 ${MANAGEMENT_META_TEXT} leading-[var(--lobster-leading-xs)] text-secondary`}>
           <span className="truncate">{getLibrarySourceLabel(item)}</span>

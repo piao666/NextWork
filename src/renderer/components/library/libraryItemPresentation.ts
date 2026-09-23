@@ -57,9 +57,17 @@ const getLegacySanitizedFileName = (fileName: string): string => {
   return baseName.replace(/[^A-Za-z0-9._-]/g, '_');
 };
 
+// Cloud entries created by older flows stored the whole source path as the title.
+// Only the file name is meaningful in the library UI, so strip any directory prefix.
+export const getLibraryFileNameWithoutPath = (value: string): string => {
+  const trimmed = value.trim();
+  if (!trimmed) return value;
+  return trimmed.split(/[\\/]/).pop()?.trim() || trimmed;
+};
+
 export const getLibraryDisplayFileName = (item: LibraryItem): string => {
   if (item.itemKind !== LibraryItemKind.SharedFile || !item.entryFile) {
-    return item.title;
+    return getLibraryFileNameWithoutPath(item.title);
   }
 
   // Older clients replaced every non-ASCII character in the archive entry with `_`.
@@ -68,8 +76,8 @@ export const getLibraryDisplayFileName = (item: LibraryItem): string => {
     item.title !== item.entryFile
     && getLegacySanitizedFileName(item.title) === item.entryFile
   ) {
-    return item.title;
+    return getLibraryFileNameWithoutPath(item.title);
   }
 
-  return item.entryFile;
+  return getLibraryFileNameWithoutPath(item.entryFile);
 };
