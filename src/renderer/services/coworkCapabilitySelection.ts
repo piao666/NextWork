@@ -1,3 +1,4 @@
+import { AgentId } from '../../shared/agent';
 import type {
   KitReference,
   ResolvedKitCapabilities,
@@ -30,6 +31,18 @@ export const resolveCoworkRuntimeSkillFilter = (
 
   return undefined;
 };
+
+export const shouldAllowAutomaticSkillRouting = (
+  agentId: string,
+  runtimeSkillIds: string[],
+  kitIds: string[],
+  isPlanMode: boolean,
+): boolean => (
+  agentId === AgentId.Main
+  && !isPlanMode
+  && runtimeSkillIds.length === 0
+  && kitIds.length === 0
+);
 
 export const shouldUseSkillCatalogDiscovery = (
   _agentId: string,

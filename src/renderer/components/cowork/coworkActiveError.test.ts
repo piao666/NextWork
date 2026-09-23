@@ -86,18 +86,18 @@ test('errorDetail 拼成一行技术摘要', () => {
     }),
   ]);
 
-  expect(result?.detailLine).toBe('deepseek-v4-pro-0813 | model not allowed: deepseek-v4-pro');
-  expect(result?.detailText).toContain('providerErrorMessagePreview: model not allowed: deepseek-v4-pro');
+  expect(result?.detailLine).toBe('deepseek-v4-pro-0813 | 模型不可用: deepseek-v4-pro');
+  expect(result?.detailText).toContain('服务端返回: 模型不可用: deepseek-v4-pro');
 });
 
-test('没有 errorDetail 时技术摘要与详情都为空', () => {
+test('没有 errorDetail 时技术摘要为空且详情回落到原始错误', () => {
   const result = resolveActiveCoworkError([
     message({ id: 'u1', type: 'user', content: '再跑一次' }),
     idleTimeoutError('e1'),
   ]);
 
   expect(result?.detailLine).toBeNull();
-  expect(result?.detailText).toBeNull();
+  expect(result?.detailText).toContain('LLM idle');
 });
 
 test('错误前找不到用户消息时重试载荷为空', () => {

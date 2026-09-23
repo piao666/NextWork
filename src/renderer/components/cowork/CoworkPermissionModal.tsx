@@ -2,6 +2,7 @@ import { ExclamationTriangleIcon, MinusIcon, XMarkIcon } from '@heroicons/react/
 import React, { useMemo } from 'react';
 
 import { i18nService } from '../../services/i18n';
+import { replaceOpenClawBrandText } from '../../../shared/branding/openClawBrandText';
 import type { CoworkPermissionRequest, CoworkPermissionResult } from '../../types/cowork';
 
 type DangerLevel = 'safe' | 'caution' | 'destructive';
@@ -150,7 +151,7 @@ const CoworkPermissionModal: React.FC<CoworkPermissionModalProps> = ({
               {i18nService.t('coworkToolName')}
             </label>
             <div className="rounded-lg bg-background px-3 py-2">
-              <code className="text-sm text-foreground">{permission.toolName}</code>
+              <code className="text-sm text-foreground">{replaceOpenClawBrandText(permission.toolName)}</code>
             </div>
           </div>
 

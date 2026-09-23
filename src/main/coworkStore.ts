@@ -36,6 +36,7 @@ import {
   type Platform,
   PlatformRegistry,
 } from '../shared/platform';
+import { LOCAL_ACCOUNT_OWNER_KEY } from './accountOwner';
 import { t } from './i18n';
 import {
   ContinuityCapsuleSource,
@@ -799,9 +800,15 @@ export class CoworkStore {
   private db: Database.Database;
   private readonly sessionProjectionNotifications: SessionProjectionNotifications;
   private readonly knownIMPlatforms = new Set<string>(PlatformRegistry.platforms);
+  /**
+   * 当前登录账号的归属键。会话与长期记忆按它分桶，避免换账号后互相可见。
+   * 默认落 'local'（未登录），这样不传回调的调用方（测试、离线脚本）保持原行为。
+   */
+  private readonly getOwnerAccountKey: () => string;
 
-  constructor(db: Database.Database) {
+  constructor(db: Database.Database, options?: { getOwnerAccountKey?: () => string }) {
     this.db = db;
+    this.getOwnerAccountKey = options?.getOwnerAccountKey ?? (() => LOCAL_ACCOUNT_OWNER_KEY);
     this.sessionProjectionNotifications = new SessionProjectionNotifications({
       runTransaction: operation => this.db.transaction(operation)(),
       isInTransaction: () => this.db.inTransaction,
@@ -976,8 +983,8 @@ this.writeSessionProjections([id], () => {
       this.db
         .prepare(
           `
-        INSERT INTO cowork_sessions (id, title, claude_session_id, scheduled_task_id, status, cwd, system_prompt, model_override, execution_mode, active_skill_ids, agent_id, pinned, created_at, updated_at)
-        VALUES (?, ?, NULL, ?, 'idle', ?, ?, ?, ?, ?, ?, 0, ?, ?)
+        INSERT INTO cowork_sessions (id, title, claude_session_id, scheduled_task_id, status, cwd, system_prompt, model_override, execution_mode, active_skill_ids, agent_id, pinned, owner_account_key, created_at, updated_at)
+        VALUES (?, ?, NULL, ?, 'idle', ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
       `,
         )
         .run(
@@ -990,6 +997,7 @@ this.writeSessionProjections([id], () => {
           executionMode,
           JSON.stringify(activeSkillIds),
           agentId,
+          this.getOwnerAccountKey(),
           now,
           now,
         );
@@ -1286,9 +1294,9 @@ this.writeSessionProjections([id], () => {
         execution_mode, active_skill_ids, agent_id, pinned, pin_order,
         parent_session_id, forked_from_message_id, forked_at, fork_mode,
         fork_workspace_path, fork_git_branch, fork_git_base_ref,
-        created_at, updated_at
+        owner_account_key, created_at, updated_at
       )
-      VALUES (?, ?, NULL, 'idle', ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, NULL, 'idle', ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `,
     );
     const insertMessage = this.db.prepare(
@@ -1315,6 +1323,7 @@ this.writeSessionProjections([id], () => {
         options.workspacePath ?? null,
         options.gitBranch ?? null,
         options.gitBaseRef ?? null,
+        this.getOwnerAccountKey(),
         now,
         now,
       );
@@ -1705,13 +1714,16 @@ this.writeSessionProjections([id], () => {
   }
 
   countSessions(agentId?: string): number {
+    const ownerKey = this.getOwnerAccountKey();
     if (agentId) {
       const row = this.db
-        .prepare("SELECT COUNT(*) as count FROM cowork_sessions WHERE COALESCE(NULLIF(TRIM(agent_id), ''), 'main') = ?")
-        .get(agentId) as { count: number } | undefined;
+        .prepare("SELECT COUNT(*) as count FROM cowork_sessions WHERE COALESCE(NULLIF(TRIM(agent_id), ''), 'main') = ? AND owner_account_key = ?")
+        .get(agentId, ownerKey) as { count: number } | undefined;
       return row?.count || 0;
     }
-    const row = this.db.prepare('SELECT COUNT(*) as count FROM cowork_sessions').get() as
+    const row = this.db
+      .prepare('SELECT COUNT(*) as count FROM cowork_sessions WHERE owner_account_key = ?')
+      .get(ownerKey) as
       | { count: number }
       | undefined;
     return row?.count || 0;
@@ -1720,32 +1732,35 @@ this.writeSessionProjections([id], () => {
   listSessions(limit = COWORK_SESSION_PAGE_SIZE, offset = 0, agentId?: string): CoworkSessionSummary[] {
     let rows: CoworkSessionSummaryRow[];
     const summaryColumns = this.getSessionSummaryColumns();
+    const ownerKey = this.getOwnerAccountKey();
     if (agentId) {
       rows = this.getAll<CoworkSessionSummaryRow>(
         `
         SELECT ${summaryColumns}
         FROM cowork_sessions s
         WHERE COALESCE(NULLIF(TRIM(s.agent_id), ''), 'main') = ?
+          AND s.owner_account_key = ?
         ORDER BY s.pinned DESC,
           CASE WHEN s.pinned = 1 THEN COALESCE(s.pin_order, s.updated_at, s.created_at) END ASC,
           CASE WHEN s.pinned = 0 THEN s.updated_at END DESC,
           s.updated_at DESC
         LIMIT ? OFFSET ?
       `,
-        [agentId, limit, offset],
+        [agentId, ownerKey, limit, offset],
       );
     } else {
       rows = this.getAll<CoworkSessionSummaryRow>(
         `
         SELECT ${summaryColumns}
         FROM cowork_sessions s
+        WHERE s.owner_account_key = ?
         ORDER BY s.pinned DESC,
           CASE WHEN s.pinned = 1 THEN COALESCE(s.pin_order, s.updated_at, s.created_at) END ASC,
           CASE WHEN s.pinned = 0 THEN s.updated_at END DESC,
           s.updated_at DESC
         LIMIT ? OFFSET ?
       `,
-        [limit, offset],
+        [ownerKey, limit, offset],
       );
     }
 
@@ -1756,6 +1771,7 @@ this.writeSessionProjections([id], () => {
     const query = options.query.trim();
     if (!query) return this.countSessions(options.agentId);
 
+    const ownerKey = this.getOwnerAccountKey();
     const pattern = `%${this.escapeLikePattern(query)}%`;
     if (options.agentId) {
       const row = this.db
@@ -1765,9 +1781,10 @@ this.writeSessionProjections([id], () => {
           FROM cowork_sessions
           WHERE title LIKE ? ESCAPE '\\'
             AND COALESCE(NULLIF(TRIM(agent_id), ''), 'main') = ?
+            AND owner_account_key = ?
         `,
         )
-        .get(pattern, options.agentId) as { count: number } | undefined;
+        .get(pattern, options.agentId, ownerKey) as { count: number } | undefined;
       return row?.count || 0;
     }
 
@@ -1777,9 +1794,10 @@ this.writeSessionProjections([id], () => {
         SELECT COUNT(*) as count
         FROM cowork_sessions
         WHERE title LIKE ? ESCAPE '\\'
+          AND owner_account_key = ?
       `,
       )
-      .get(pattern) as { count: number } | undefined;
+      .get(pattern, ownerKey) as { count: number } | undefined;
     return row?.count || 0;
   }
 
@@ -1792,6 +1810,7 @@ this.writeSessionProjections([id], () => {
     const pattern = `%${this.escapeLikePattern(query)}%`;
     let rows: CoworkSessionSummaryRow[];
     const summaryColumns = this.getSessionSummaryColumns();
+    const ownerKey = this.getOwnerAccountKey();
     if (options.agentId) {
       rows = this.getAll<CoworkSessionSummaryRow>(
         `
@@ -1799,13 +1818,14 @@ this.writeSessionProjections([id], () => {
         FROM cowork_sessions s
         WHERE s.title LIKE ? ESCAPE '\\'
           AND COALESCE(NULLIF(TRIM(s.agent_id), ''), 'main') = ?
+          AND s.owner_account_key = ?
         ORDER BY s.pinned DESC,
           CASE WHEN s.pinned = 1 THEN COALESCE(s.pin_order, s.updated_at, s.created_at) END ASC,
           CASE WHEN s.pinned = 0 THEN s.updated_at END DESC,
           s.updated_at DESC
         LIMIT ? OFFSET ?
       `,
-        [pattern, options.agentId, limit, offset],
+        [pattern, options.agentId, ownerKey, limit, offset],
       );
     } else {
       rows = this.getAll<CoworkSessionSummaryRow>(
@@ -1813,13 +1833,14 @@ this.writeSessionProjections([id], () => {
         SELECT ${summaryColumns}
         FROM cowork_sessions s
         WHERE s.title LIKE ? ESCAPE '\\'
+          AND s.owner_account_key = ?
         ORDER BY s.pinned DESC,
           CASE WHEN s.pinned = 1 THEN COALESCE(s.pin_order, s.updated_at, s.created_at) END ASC,
           CASE WHEN s.pinned = 0 THEN s.updated_at END DESC,
           s.updated_at DESC
         LIMIT ? OFFSET ?
       `,
-        [pattern, limit, offset],
+        [pattern, ownerKey, limit, offset],
       );
     }
 
@@ -2553,10 +2574,11 @@ this.writeSessionProjections([id], () => {
       `
       SELECT cwd FROM cowork_sessions
       WHERE cwd IS NOT NULL AND cwd != ''
+        AND owner_account_key = ?
       GROUP BY cwd
       HAVING MAX(updated_at) >= ?
     `,
-      [sinceMs],
+      [this.getOwnerAccountKey(), sinceMs],
     );
     return rows.map(row => row.cwd);
   }
@@ -2648,10 +2670,11 @@ this.writeSessionProjections([id], () => {
       SELECT id, text, fingerprint, confidence, is_explicit, status, created_at, updated_at, last_used_at
       FROM user_memories
       WHERE fingerprint = ? AND status != 'deleted'
+        AND owner_account_key = ?
       ORDER BY updated_at DESC
       LIMIT 1
     `,
-      [fingerprint],
+      [fingerprint, this.getOwnerAccountKey()],
     );
 
     if (!existing) {
@@ -2661,9 +2684,10 @@ this.writeSessionProjections([id], () => {
           SELECT id, text, fingerprint, confidence, is_explicit, status, created_at, updated_at, last_used_at
           FROM user_memories
           WHERE status != 'deleted'
+            AND owner_account_key = ?
           ORDER BY updated_at DESC
           LIMIT 200
-        `);
+        `, [this.getOwnerAccountKey()]);
         let bestCandidate: CoworkUserMemoryRow | null = null;
         let bestScore = 0;
         for (const candidate of candidates) {
@@ -2720,11 +2744,20 @@ this.writeSessionProjections([id], () => {
       .prepare(
         `
       INSERT INTO user_memories (
-        id, text, fingerprint, confidence, is_explicit, status, created_at, updated_at, last_used_at
-      ) VALUES (?, ?, ?, ?, ?, 'created', ?, ?, NULL)
+        id, text, fingerprint, confidence, is_explicit, status, owner_account_key, created_at, updated_at, last_used_at
+      ) VALUES (?, ?, ?, ?, ?, 'created', ?, ?, ?, NULL)
     `,
       )
-      .run(id, normalizedText, fingerprint, confidence, explicitFlag, now, now);
+      .run(
+        id,
+        normalizedText,
+        fingerprint,
+        confidence,
+        explicitFlag,
+        this.getOwnerAccountKey(),
+        now,
+        now,
+      );
     this.addMemorySource(id, input.source);
 
     const memory = this.getOne<CoworkUserMemoryRow>(
@@ -2759,6 +2792,11 @@ this.writeSessionProjections([id], () => {
 
     const clauses: string[] = [];
     const params: Array<string | number> = [];
+
+    // 账号隔离：只列当前账号的记忆。存量行在首次登录时被认领（见
+    // SqliteStore.claimUnownedAccountDataForAccount），未登录的归属键是 'local'。
+    clauses.push('owner_account_key = ?');
+    params.push(this.getOwnerAccountKey());
 
     if (!includeDeleted && status === 'all') {
       clauses.push(`status != 'deleted'`);
@@ -2894,8 +2932,9 @@ this.writeSessionProjections([id], () => {
     }>(`
       SELECT status, is_explicit, COUNT(*) AS count
       FROM user_memories
+      WHERE owner_account_key = ?
       GROUP BY status, is_explicit
-    `);
+    `, [this.getOwnerAccountKey()]);
 
     const stats: CoworkUserMemoryStats = {
       total: 0,
@@ -2921,7 +2960,8 @@ this.writeSessionProjections([id], () => {
 
   autoDeleteNonPersonalMemories(): number {
     const rows = this.getAll<Pick<CoworkUserMemoryRow, 'id' | 'text'>>(
-      `SELECT id, text FROM user_memories WHERE status = 'created'`,
+      `SELECT id, text FROM user_memories WHERE status = 'created' AND owner_account_key = ?`,
+      [this.getOwnerAccountKey()],
     );
     if (rows.length === 0) return 0;
 
@@ -3573,9 +3613,9 @@ this.writeSessionProjections([id], () => {
             INSERT INTO cowork_sessions (
               id, title, claude_session_id, status, cwd, system_prompt, model_override,
               execution_mode, active_skill_ids, agent_id, pinned, pin_order,
-              parent_session_id, created_at, updated_at
+              parent_session_id, owner_account_key, created_at, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?)
           `,
           )
           .run(
@@ -3590,6 +3630,7 @@ this.writeSessionProjections([id], () => {
             JSON.stringify(activeSkillIds),
             options.agentId,
             options.parentSessionId,
+            this.getOwnerAccountKey(),
             createdAt,
             now,
           );

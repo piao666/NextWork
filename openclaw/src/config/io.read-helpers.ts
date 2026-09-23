@@ -168,7 +168,20 @@ export function normalizeConfigIoDeps(overrides: ConfigIoDeps = {}): NormalizedC
         } finally {
           const durationMs = performance.now() - startedAt;
           const { formatConsoleDiagnosticLine } = await import("../logging/json-console-line.js");
-          const message = `[gateway] startup trace: config.snapshot.read.${name} ${durationMs.toFixed(1)}ms total=${durationMs.toFixed(1)}ms`;
+          // Not a `startup trace` line, and must not look like one. This wrapper
+          // fires on every config read — measured at 21 snapshots in 10s on a
+          // running instance — while a real startup trace line
+          // (gateway/server-startup-trace.ts) is emitted once per boot and its
+          // `total=` is a wall-clock cumulative. Emitting `total=` here (it is
+          // just this span's duration) made the two shapes indistinguishable to
+          // consumers: our app parses both with one regex and differences the
+          // `total=` values, so a 0.6ms span following a 27917ms cumulative
+          // produced `+-27916ms` in the log and made boot timing look like it
+          // never converged. `name` already carries its full path
+          // ("config.snapshot.read.file"), so no prefix is added either — that
+          // was what produced doubled names like
+          // "config.snapshot.read.config.snapshot.read.file".
+          const message = `[gateway] config.read: ${name} ${durationMs.toFixed(1)}ms`;
           process.stderr.write(`${formatConsoleDiagnosticLine({ level: "info", message })}\n`);
         }
       }),

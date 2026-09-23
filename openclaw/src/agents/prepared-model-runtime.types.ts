@@ -72,6 +72,8 @@ export type PreparedModelRuntimeSnapshot = Readonly<{
 export type PreparedReplyDispatchRuntime = Readonly<{
   agentId: string;
   agentDir: string;
+  /** Lifecycle input captured with the owner; absent when the owner inherited no legacy auth dir. */
+  inheritedAuthDir?: string;
   workspaceDir: string;
   config: OpenClawConfig;
   modelCatalog: ModelCatalogSnapshot;

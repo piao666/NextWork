@@ -1,3 +1,5 @@
+import { replaceOpenClawBrandText } from '@shared/branding/openClawBrandText';
+
 import { configService } from './config';
 
 // 支持的语言类型
@@ -1203,7 +1205,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     engineStartingTitle: 'AI 引擎启动中',
 engineStartingSlowHint: '正在准备运行环境或恢复网关，首次启动和升级后可能需要较长时间，请稍候',
     enginePreparingSplashTitle: 'AI引擎准备中',
-    enginePreparingSplashSubtitle: '正在准备运行环境，完成后自动进入主界面',
+    enginePreparingSplashSubtitle: '正在准备运行环境，完成后自动开始对话',
     engineRestartingHint: '引擎正在重启中，请稍候...',
     engineStartingTipLabel: '小提示',
     engineStartingTip1: '让 AI 生成 HTML、SVG 或 Mermaid 图表，右侧面板会实时预览效果',
@@ -1215,7 +1217,7 @@ engineStartingSlowHint: '正在准备运行环境或恢复网关，首次启动�
 coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkOpenClawQuickRepair: '一键修复',
     coworkOpenClawErrorRepairHint:
-      '推荐使用一键修复：自动备份并重建 OpenClaw 配置后重新启动网关，可解决大多数启动失败问题；不会删除聊天记录、模型配置、技能或工作区文件。',
+      '推荐使用一键修复：自动备份并重建引擎配置后重新启动网关，可解决大多数启动失败问题；不会删除聊天记录、模型配置、技能或工作区文件。',
     coworkOpenClawRuntimeMissingError: 'AI 引擎运行时文件缺失，安装未完成。',
     coworkOpenClawRuntimeMissingRepairHint:
       '常见原因是安装过程被安全软件拦截或中途退出。可先尝试一键修复（会从安装包残留资源自动恢复运行时）；若修复无效，请将安装目录加入安全软件信任区后，重新下载安装包覆盖安装。聊天记录、模型配置与工作区文件不会丢失。',
@@ -2557,7 +2559,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     libraryShareDeleteConfirmDescription:
       '云端文件、原分享链接和访问分析将无法恢复。本地原文件及相关任务不会被删除。',
     libraryShareDeleteQuotaNotice: '本次删除不会释放免费分享额度，历史分享数量仍会保留。',
-    libraryShareDeleteConfirmInputLabel: '请输入文件名“{name}”确认删除',
+    libraryShareDeleteConfirmInputLabel: '请输入“确认删除”以继续',
+    libraryShareDeleteConfirmPhrase: '确认删除',
     libraryShareDeletePermanently: '永久删除',
     libraryShareDeleting: '正在删除…',
     libraryShareDeleted: '分享文件已永久删除。',
@@ -5217,7 +5220,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
       'Preparing the runtime or recovering the gateway. First launch and upgrades may take longer.',
     enginePreparingSplashTitle: 'Preparing AI engine',
     enginePreparingSplashSubtitle:
-      'Setting up the runtime — you will enter the main interface automatically once it is ready.',
+      'Setting up the runtime — the conversation will start automatically once it is ready.',
     engineStartingTipLabel: 'Tip',
     engineStartingTip1: 'Ask the AI to generate HTML, SVG or Mermaid diagrams — the side panel previews them live',
     engineStartingTip2: 'Turn on the Word, Excel or PPT skill and the AI can produce office documents directly',
@@ -5228,7 +5231,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     engineRestartingHint: 'Engine is restarting, please wait...',
     coworkOpenClawQuickRepair: 'Quick Repair',
     coworkOpenClawErrorRepairHint:
-      'Quick Repair backs up and rebuilds the OpenClaw config, then restarts the gateway. It resolves most startup failures and keeps chats, model settings, skills, and workspace files.',
+      'Quick Repair backs up and rebuilds the engine config, then restarts the gateway. It resolves most startup failures and keeps chats, model settings, skills, and workspace files.',
     coworkOpenClawRuntimeMissingError:
       'AI engine runtime files are missing — the installation did not complete.',
     coworkOpenClawRuntimeMissingRepairHint:
@@ -6638,7 +6641,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
       'The cloud file, original share link, and analytics cannot be recovered. The local file and related tasks will not be deleted.',
     libraryShareDeleteQuotaNotice:
       'Deleting this file does not free up the free sharing quota. Its historical share count is retained.',
-    libraryShareDeleteConfirmInputLabel: 'Enter the file name “{name}” to confirm',
+    libraryShareDeleteConfirmInputLabel: 'Type “Delete” to continue',
+    libraryShareDeleteConfirmPhrase: 'Delete',
     libraryShareDeletePermanently: 'Delete permanently',
     libraryShareDeleting: 'Deleting…',
     libraryShareDeleted: 'The shared file was permanently deleted.',
@@ -8285,9 +8289,10 @@ class I18nService {
       console.warn(`Translation missing for key: ${key} in language: ${this.currentLanguage}`);
       // 尝试从另一种语言获取
       const fallbackTranslation = translations[this.currentLanguage === 'zh' ? 'en' : 'zh'][key];
-      return fallbackTranslation || key;
+      // 兜底再走一道引擎名替换：现值里已经没有 openclaw 了，挡的是将来新加的文案。
+      return replaceOpenClawBrandText(fallbackTranslation || key);
     }
-    return translation;
+    return replaceOpenClawBrandText(translation);
   }
 
   subscribe(listener: () => void): () => void {

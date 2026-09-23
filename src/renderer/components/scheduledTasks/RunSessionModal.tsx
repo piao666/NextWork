@@ -42,8 +42,11 @@ function cleanRunMessages(messages: CoworkMessage[]): CoworkMessage[] {
       previousUserText = null;
       continue;
     }
-    const content = stripCronMetadataPrefix(message.content ?? '');
+    const raw = message.content ?? '';
+    const content = stripCronMetadataPrefix(raw);
     const normalized = content.trim();
+    // 剥完什么都不剩 = 这条整条都是引擎拼的元数据/前言,用户没写过内容,不留空气泡
+    if (raw.trim() && !normalized) continue;
     if (previousUserText !== null && normalized === previousUserText) {
       continue;
     }

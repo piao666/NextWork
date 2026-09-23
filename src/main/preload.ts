@@ -545,6 +545,7 @@ contextBridge.exposeInMainWorld('electron', {
       title?: string;
       activeSkillIds?: string[];
       runtimeSkillIds?: string[];
+      allowAutomaticSkillRouting?: boolean;
       kitIds?: string[];
       kitReferences?: KitReference[];
       resolvedKitCapabilities?: ResolvedKitCapabilities;
@@ -564,6 +565,7 @@ contextBridge.exposeInMainWorld('electron', {
       systemPrompt?: string;
       activeSkillIds?: string[];
       runtimeSkillIds?: string[];
+      allowAutomaticSkillRouting?: boolean;
       kitIds?: string[];
       kitReferences?: KitReference[];
       resolvedKitCapabilities?: ResolvedKitCapabilities;
@@ -946,6 +948,10 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(DialogIpc.StatFile, filePath),
     readTextFile: (filePath: string) =>
       ipcRenderer.invoke(DialogIpc.ReadTextFile, filePath),
+    // 文本产物预览用：整文件当 utf8 读回，避免在 renderer 主线程上做 base64
+    // 逐字节解码（20MB 文件 ≈ 两千万次 JS 调用，会把界面卡死）。
+    readTextFileFull: (filePath: string) =>
+      ipcRenderer.invoke(DialogIpc.ReadTextFileFull, filePath),
     saveFileCopy: (filePath: string) =>
       ipcRenderer.invoke(DialogIpc.SaveFileCopy, filePath),
     generateThumbnail: (request: import('../shared/library/thumbnail').LibraryThumbnailGenerateRequest) =>

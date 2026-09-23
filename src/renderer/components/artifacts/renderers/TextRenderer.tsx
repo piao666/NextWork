@@ -63,6 +63,13 @@ const TextRenderer: React.FC<TextRendererProps> = ({ artifact, selectedTextConte
     [isCsv, showTable, artifact.content]
   );
 
+  // 切分结果缓存住：以前每次 re-render（切会话、主题切换、选中文本……）都要
+  // 把整个文本重切一遍，大文件上是纯浪费的主线程时间。
+  const lines = useMemo(
+    () => (artifact.content ? artifact.content.split('\n') : []),
+    [artifact.content]
+  );
+
   if (!artifact.content) {
     return (
       <div className="flex items-center justify-center h-full text-muted text-sm">
@@ -71,7 +78,6 @@ const TextRenderer: React.FC<TextRendererProps> = ({ artifact, selectedTextConte
     );
   }
 
-  const lines = artifact.content.split('\n');
   const lineNumWidth = String(lines.length).length;
 
   return (

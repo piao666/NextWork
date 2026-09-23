@@ -30,7 +30,7 @@ import { cleanupStaleGatewayLocks, GatewayLockCleanupAction } from './openclawGa
 import { spawnOpenClawGatewayProcess, stopOpenClawGatewayProcess } from './openclawGatewayProcess';
 import { migrateOpenClaw6xAgentDatabasesTo81Home } from './openclawHomeAgentDbMigration';
 import { adoptLegacyOpenClawHome } from './openclawLegacyHomeAdoption';
-import { cleanupStaleThirdPartyPluginsFromBundledDir, listLocalOpenClawExtensionIds,syncLocalOpenClawExtensionsIntoRuntime } from './openclawLocalExtensions';
+import { cleanupStaleThirdPartyPluginsFromBundledDir, ensureThirdPartyPluginPeerLinks, healThirdPartyPluginSdkSubpaths, listLocalOpenClawExtensionIds,syncLocalOpenClawExtensionsIntoRuntime } from './openclawLocalExtensions';
 import { migrateAllFtsOnlyMemoryIndexes } from './openclawMemoryIndexMigration';
 import { migrateLegacySessionStorageWithDoctor } from './openclawSessionLegacyMigration';
 import { ensureOpenClawWorkerShims } from './openclawWorkerShims';
@@ -52,6 +52,11 @@ const DEFAULT_OPENCLAW_VERSION = '2026.2.23';
 const DEFAULT_GATEWAY_PORT = 18789;
 const GATEWAY_PORT_SCAN_LIMIT = 80;
 const GATEWAY_BOOT_TIMEOUT_MS = 300 * 1000;
+/**
+ * 网关就绪等待期的进度上报时间常数。取本机实测的冷启动量级（waitForGatewayReady
+ * 约 15 秒），让上报值跟上真实节奏；只影响 UI 进度展示，不参与任何超时判定。
+ */
+const GATEWAY_READY_TYPICAL_TAU_MS = 9000;
 const GATEWAY_MAX_RESTART_ATTEMPTS = 5;
 const GATEWAY_RESTART_DELAYS = [3_000, 5_000, 10_000, 20_000, 30_000];
 // How long a gateway-initiated restart (SIGUSR1 in-process restart after a
@@ -764,6 +769,15 @@ export class OpenClawEngineManager extends EventEmitter {
       console.log(`[OpenClaw] synced local extensions: ${localExtensionSync.copied.join(', ')}`);
     }
 
+    // Runtime-tree rebuilds drop the market-installed plugins' openclaw peer
+    // junctions (engine only creates them during install); heal on every start.
+    // 2026-09-23: 打包期 prune 脚本也会主动删掉这些 junction，所以打包产物里
+    // 本来就没有——"每次启动都跑"是必需，不是重建后的补救。
+    ensureThirdPartyPluginPeerLinks(runtime.root);
+    // Market plugin dists may import SDK subpaths this runtime never shipped
+    // (e.g. the legacy channel-runtime barrel) — rewrite to live subpaths.
+    healThirdPartyPluginSdkSubpaths(runtime.root);
+
     // Clean up third-party plugins that may linger in dist/extensions/ after an
     // overlay upgrade from a version that placed them there.
     try {
@@ -1197,7 +1211,7 @@ export class OpenClawEngineManager extends EventEmitter {
       this.setStatus({
         phase: 'error',
         version: runtime.version,
-        message: 'OpenClaw legacy sessions require migration, but the bundled CLI is missing.',
+        message: '引擎需要迁移旧版会话数据，但运行时文件缺失。',
         errorCode: OpenClawEngineErrorCode.RuntimeEntryMissing,
         canRetry: true,
       });
@@ -2101,7 +2115,14 @@ export class OpenClawEngineManager extends EventEmitter {
         }
 
         // Update progress from 10% → 90% during the wait, so the UI shows meaningful feedback.
-        const progress = Math.min(90, 10 + Math.round((elapsedMs / timeoutMs) * 80));
+        // 分母用「典型启动耗时」而不是 timeoutMs：timeout 是 5 分钟的兜底上限，拿它归一
+        // 会让实测 ~15 秒的冷启动全程只报 11%～14%，UI 那条进度条等于不动
+        // （2026-09-23 反馈）。曲线在 ~30 秒内逼近 90%，真实就绪仍由上面的 ready 分支
+        // 直接置 100%，所以这里偏快一点只会让等待读起来更接近实际，不会掩盖卡死。
+        const progress = Math.min(
+          90,
+          10 + Math.round(80 * (1 - Math.exp(-elapsedMs / GATEWAY_READY_TYPICAL_TAU_MS))),
+        );
         this.setStatus({
           phase: 'starting',
           version: this.status.version,
@@ -2161,6 +2182,55 @@ export class OpenClawEngineManager extends EventEmitter {
     );
   }
 
+  /**
+   * Benign stderr lines the engine emits at `warn` level but that we cannot
+   * tell apart from real errors structurally.
+   *
+   * Why pattern matching rather than reading a level off the line: the gateway
+   * logs through `createSubsystemLogger` (openclaw/src/logging/subsystem.ts),
+   * and for the `compact` style its console line is `<iso-ts> [subsystem]
+   * <message>` — no level token. Colour would be the only other signal, but
+   * `getColorForConsole()` returns chalk level 0 unless stdout/stderr is a TTY,
+   * which is never true for a spawned child. `warn` and `error` also both go to
+   * stderr (`writeConsoleLine`), so the stream itself carries no signal either.
+   * Verified against a real diagnostics bundle: `[skills] Skipping invalid
+   * skill: file=... error=description is required` is a `warn` today, but reads
+   * like an error because the meta field happens to be named `error`.
+   *
+   * Keep this list deliberately short: only patterns seen in a real bundle and
+   * confirmed to be `skillsLogger.warn` call sites in the engine. Anything not
+   * listed stays `error`, so a genuine failure is never downgraded by accident.
+   */
+  private static readonly BENIGN_GATEWAY_STDERR_PATTERNS: readonly RegExp[] = [
+    // workspace-skill-loader.ts -> warnInvalidSkill(): a user-directory skill
+    // (cleaned-up zip leftovers, or a hand-edited SKILL.md) that fails to parse.
+    /\[skills\]\s+Skipping invalid skill\b/,
+    // workspace-skill-loader.ts -> precedence collision: a bundled engine skill
+    // beating an extra-dir one is by design, not a fault.
+    /\[skills\]\s+Skill precedence collision\b/,
+  ];
+
+  private static isBenignGatewayStderr(line: string): boolean {
+    return OpenClawEngineManager.BENIGN_GATEWAY_STDERR_PATTERNS.some((pattern) =>
+      pattern.test(line),
+    );
+  }
+
+  /**
+   * Emit gateway stderr one line at a time. The engine writes several log lines
+   * per chunk, and a benign `warn` sharing a chunk with a real error would
+   * otherwise drag the whole chunk down to `warn` — or, with the old
+   * unconditional `console.error`, push every `warn` up to `error` and pollute
+   * the error count.
+   */
+  private static logGatewayStderr(text: string): void {
+    for (const line of OpenClawEngineManager.rewriteUtcTimestamps(text).split('\n')) {
+      if (line.trim().length === 0) continue;
+      const emit = OpenClawEngineManager.isBenignGatewayStderr(line) ? console.warn : console.error;
+      emit(`[OpenClaw stderr] ${line}`);
+    }
+  }
+
   private attachGatewayProcessLogs(child: GatewayProcess): void {
     ensureDir(this.logsDir);
     this.pruneGatewayLogsIfNeeded();
@@ -2212,7 +2282,12 @@ export class OpenClawEngineManager extends EventEmitter {
         for (const holder of this.gatewayStartupTracePrev) {
           if (holder.child === child) prev = holder.prevTotal;
         }
-        const delta = prev === undefined ? cumMs : cumMs - prev;
+        // A cumulative that moves backwards means the engine began a new trace
+        // series under the same child process; differencing across the two
+        // series yields a negative "duration" (seen live as `+-27916ms`).
+        // Treat it as a fresh series and say so instead of printing nonsense.
+        const traceRestarted = prev !== undefined && cumMs < prev;
+        const delta = prev === undefined || traceRestarted ? cumMs : cumMs - prev;
         if (prev === undefined) {
           this.gatewayStartupTracePrev.push({ child, prevTotal: cumMs });
         } else {
@@ -2221,7 +2296,9 @@ export class OpenClawEngineManager extends EventEmitter {
           }
         }
         console.log(
-          `[OpenClaw] startup trace: ${seg} +${delta.toFixed(0)}ms (cum ${cumMs.toFixed(0)}ms, ${elapsed}ms since spawn)`,
+          traceRestarted
+            ? `[OpenClaw] startup trace: ${seg} cum ${cumMs.toFixed(0)}ms (trace restarted, ${elapsed}ms since spawn)`
+            : `[OpenClaw] startup trace: ${seg} +${delta.toFixed(0)}ms (cum ${cumMs.toFixed(0)}ms, ${elapsed}ms since spawn)`,
         );
       }
     };
@@ -2238,7 +2315,7 @@ export class OpenClawEngineManager extends EventEmitter {
       const recentOutput = (this.gatewayRecentOutput.get(child) ?? []).join('\n');
       this.recordGatewayFatalFailure(child, recentOutput);
       logStartupMilestone(text);
-      console.error(`[OpenClaw stderr] ${OpenClawEngineManager.rewriteUtcTimestamps(text)}`);
+      OpenClawEngineManager.logGatewayStderr(text);
     });
   }
 

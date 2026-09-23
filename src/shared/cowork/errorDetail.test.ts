@@ -107,10 +107,10 @@ describe('formatCoworkErrorDetailText', () => {
     });
 
     expect(text).toBe([
-      'provider: anthropic',
-      'httpCode: 429',
-      'providerErrorType: rate_limit_error',
-      'rawErrorMessage: LLM request failed.',
+      '服务商: anthropic',
+      'HTTP 状态码: 429',
+      '错误类型: 频率限制错误',
+      '原始错误: LLM 请求失败.',
     ].join('\n'));
   });
 
@@ -123,10 +123,10 @@ describe('formatCoworkErrorDetailText', () => {
     });
 
     expect(text).toBe([
-      'provider: custom',
-      'providerDisplayName: my-relay',
-      'model: kimi-k2.5',
-      'modelSource: custom-provider',
+      '服务商: custom',
+      '服务商名称: my-relay',
+      '模型: kimi-k2.5',
+      '模型来源: 自建服务商',
     ].join('\n'));
   });
 
@@ -134,13 +134,13 @@ describe('formatCoworkErrorDetailText', () => {
     const text = formatCoworkErrorDetailText({
       provider: 'lobsterai-server',
       modelSource: CoworkErrorModelSource.LobsterAIPlan,
-      rawErrorMessage: 'LobsterAI request failed through lobsterai-server.',
+      rawErrorMessage: 'LobsterAI request failed.',
     });
 
     expect(text).toBe([
-      'provider: nextwork-server',
-      'modelSource: nextwork-plan',
-      'rawErrorMessage: nextwork request failed through nextwork-server.',
+      '服务商: nextwork-server',
+      '模型来源: 平台套餐',
+      '原始错误: nextwork 请求失败.',
     ].join('\n'));
   });
 

@@ -1,4 +1,4 @@
-import { ChevronDownIcon, ChevronUpIcon, FolderIcon } from '@heroicons/react/24/outline';
+import { ChevronDownIcon, ChevronUpIcon, FolderIcon, LanguageIcon } from '@heroicons/react/24/outline';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 
 import { classifyErrorKey, CoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
@@ -10,19 +10,21 @@ import {
   CoworkErrorModelSource,
   formatCoworkErrorDetailText,
   parseCoworkErrorDetail,
+  sanitizeCoworkErrorBrandText,
 } from '../../../shared/cowork/errorDetail';
 import type { CoworkGoal } from '../../../shared/cowork/goal';
 import { dedupeArtifactsForDisplay } from '../../services/artifactParser';
 import { resolveFriendlyCoworkErrorText } from '../../services/coworkErrorDisplay';
 import { getPortalPricingUrl } from '../../services/endpoints';
 import { i18nService } from '../../services/i18n';
+import { translateService } from '../../services/translate';
 import type { Artifact } from '../../types/artifact';
 import type {
   CoworkMessage,
   CoworkMessageMetadata,
   SubagentSessionSummary,
 } from '../../types/cowork';
-import { getAgentDisplayName, isDefaultAgentId } from '../../utils/agentDisplay';
+import { getAgentDisplayName } from '../../utils/agentDisplay';
 import { revealLocalPathWithToast } from '../../utils/localFileActions';
 import { ArtifactPreviewCard } from '../artifacts';
 import AbnormalIcon from '../icons/AbnormalIcon';
@@ -57,7 +59,7 @@ import {
   type ToolGroupItem,
 } from './messageDisplayUtils';
 import RuntimeActivityTimeline, { RuntimeActivityPlacement } from './RuntimeActivityTimeline';
-import ThinkingBlock from './ThinkingBlock';
+import ThinkingBlock, { isMostlyChinese } from './ThinkingBlock';
 import ToolCallGroup from './ToolCallGroup';
 
 const encodeLocalPathForUrl = (filePath: string): string => {
@@ -300,7 +302,9 @@ const buildErrorModelLine = (detail: CoworkErrorDetail): string | null => {
 
   const parts: string[] = [];
   if (detail.model) {
-    parts.push(`${i18nService.t('coworkErrorModelLabel')}: ${detail.model}`);
+    parts.push(
+      `${i18nService.t('coworkErrorModelLabel')}: ${sanitizeCoworkErrorBrandText(detail.model)}`,
+    );
   }
   if (sourceLabel) {
     parts.push(sourceLabel);
@@ -398,9 +402,6 @@ const MediaImageInline: React.FC<{ artifacts: Artifact[] }> = ({ artifacts }) =>
 
 // ── AssistantTurnBlock ───────────────────────────────────────────────────────
 
-/** 默认（非数字员工）回复方的展示名，与 brandText 的品牌替换口径一致。 */
-const ASSISTANT_DEFAULT_HEADER_NAME = '企业AI工作台';
-
 /**
  * 本轮最后一条产出消息的时间戳 —— 「已处理 Xs」的终点。
  * 工具组的时间藏在 toolUse / toolResult 两条消息里，要一起算进来，
@@ -426,16 +427,15 @@ const getTurnEndTimestamp = (turn: ConversationTurn): number | null => {
 /**
  * 回复区头部：第一行是头像 24×24 + 名字（行高 22）；第二行是本轮处理耗时
  * （「已处理 45s」，15px / 行高 24 / #868686）。
- * 数字员工会话显示数字员工名与头像，其余显示「企业AI工作台」+ 主头像。
+ * 名字统一走 getAgentDisplayName：数字员工显示员工名，主 agent 显示侧边栏
+ * 同一个名字（用户在设置里改过就用改后的，未改走 i18n 的「主 Agent」）。
  */
 const AssistantTurnHeader: React.FC<{
   agent: AgentSelectorOption;
   /** 本轮净耗时（毫秒）。null = 还在跑或算不出来，第二行整体不出现。 */
   processedMs?: number | null;
 }> = ({ agent, processedMs }) => {
-  const name = isDefaultAgentId(agent.id)
-    ? ASSISTANT_DEFAULT_HEADER_NAME
-    : getAgentDisplayName(agent);
+  const name = getAgentDisplayName(agent);
   return (
     <div>
       <div className="flex items-center gap-2">
@@ -476,7 +476,7 @@ const AssistantTurnBlock: React.FC<{
   showTypingIndicator?: boolean;
   /**
    * 回复方（数字员工或默认主 agent）。传入即在该轮回复顶部渲染
-   * 「头像 24×24 + 名字」头部行（未绑数字员工时显示「企业AI工作台」）。
+   * 「头像 24×24 + 名字」头部行（名字与侧边栏同源，主 agent 未改名时为「主 Agent」）。
    */
   headerAgent?: AgentSelectorOption | null;
   /**
@@ -491,10 +491,13 @@ const AssistantTurnBlock: React.FC<{
   isStreamingTurn?: boolean;
   completedGoal?: CoworkGoal | null;
   /**
-   * 已被输入框上方错误条接管的错误消息 id。这条错误不在对话流里再重复一遍
-   * （历史里的老错误不受影响，仍照常显示）。
+   * 已被输入框上方错误条接管的错误消息 id 集合。这些错误不在对话流里再重复
+   * 一遍 —— 尾部连着挂多条（模型不允许 + 模型请求失败）时整组都收掉，错误
+   * 文案与技术详情统一由错误条呈现；历史里的老错误不受影响，仍照常显示。
    */
-  suppressedMessageId?: string | null;
+  suppressedMessageIds?: ReadonlySet<string> | null;
+  /** 这轮的失败已由错误条接管时，底部的「任务执行失败」行不再重复占位。 */
+  suppressFailureActivity?: boolean;
 }> = ({
   turn,
   artifacts,
@@ -519,7 +522,8 @@ const AssistantTurnBlock: React.FC<{
   showActivityIndicator = false,
   isStreamingTurn = false,
   completedGoal,
-  suppressedMessageId = null,
+  suppressedMessageIds = null,
+  suppressFailureActivity = false,
 }) => {
   const [artifactCardsExpanded, setArtifactCardsExpanded] = useState(false);
   // 本轮净耗时：从用户发出这条消息算到最后一条产出消息（工具往返都算在内）。
@@ -536,6 +540,80 @@ const AssistantTurnBlock: React.FC<{
     () => consolidateMediaPolling(visibleAssistantItems),
     [visibleAssistantItems],
   );
+  // 一个话题只给一颗「译成中文」：本轮的思考内容一次性全翻，活动组头和思考块
+  // 内都不再各出一个（2026-09-23）。
+  const thinkingMessages = useMemo(
+    () => consolidatedItems.flatMap((item) => (
+      item.type === 'assistant' && item.message.metadata?.isThinking ? [item.message] : []
+    )),
+    [consolidatedItems],
+  );
+  const [isTranslatingThinking, setIsTranslatingThinking] = useState(false);
+  const [thinkingTranslations, setThinkingTranslations] = useState<Record<string, string>>({});
+  const [showThinkingTranslation, setShowThinkingTranslation] = useState(false);
+  const thinkingSourceTexts = useMemo(
+    () => thinkingMessages.map((msg) => (mapDisplayText ? mapDisplayText(msg.content) : msg.content)),
+    [thinkingMessages, mapDisplayText],
+  );
+  const canTranslateThinking = thinkingSourceTexts.some(
+    (text) => text.trim().length > 0 && !isMostlyChinese(text),
+  );
+
+  const handleTranslateThinking = async () => {
+    if (isTranslatingThinking || !canTranslateThinking) return;
+    // 翻过之后再点就是整块切回原文。
+    if (showThinkingTranslation) {
+      setShowThinkingTranslation(false);
+      return;
+    }
+    setIsTranslatingThinking(true);
+    try {
+      const results = await Promise.all(thinkingSourceTexts.map(async (source, index) => {
+        if (!source.trim() || isMostlyChinese(source)) return null;
+        const messageId = thinkingMessages[index].id;
+        const cached = thinkingTranslations[messageId];
+        if (cached) return [messageId, cached] as const;
+        const translated = await translateService.translate(source);
+        const succeeded = Boolean(translated) && translated !== source && isMostlyChinese(translated);
+        return succeeded ? ([messageId, translated] as const) : null;
+      }));
+      const next: Record<string, string> = {};
+      for (const result of results) {
+        if (result) next[result[0]] = result[1];
+      }
+      if (Object.keys(next).length === 0) {
+        window.dispatchEvent(new CustomEvent('app:showToast', {
+          detail: i18nService.t('thinkingTranslateFailed'),
+        }));
+        return;
+      }
+      setThinkingTranslations(next);
+      setShowThinkingTranslation(true);
+    } finally {
+      setIsTranslatingThinking(false);
+    }
+  };
+
+  const thinkingTranslateAction = canTranslateThinking ? (
+    <div className="flex items-center justify-end">
+      <button
+        type="button"
+        onClick={handleTranslateThinking}
+        className="inline-flex items-center gap-1 text-xs font-medium text-secondary/80 hover:text-foreground transition-colors px-1.5 py-1 rounded hover:bg-surface-raised/60"
+      >
+        {isTranslatingThinking ? (
+          <span className="px-1.5 py-1 animate-pulse">{i18nService.t('thinkingTranslating')}</span>
+        ) : showThinkingTranslation ? (
+          i18nService.t('thinkingShowOriginal')
+        ) : (
+          <>
+            <LanguageIcon className="h-3 w-3" />
+            {i18nService.t('thinkingTranslate')}
+          </>
+        )}
+      </button>
+    </div>
+  ) : null;
   const displayChunks = useMemo(
     () => chunkConsolidatedItemsForDisplay(consolidatedItems),
     [consolidatedItems],
@@ -760,7 +838,7 @@ const AssistantTurnBlock: React.FC<{
   ) => {
     // 已被输入框上方的错误条接管的错误消息，不在对话流里重复渲染。
     const itemMessageId = 'message' in item && item.message ? item.message.id : null;
-    if (itemMessageId && itemMessageId === suppressedMessageId) return null;
+    if (itemMessageId && suppressedMessageIds?.has(itemMessageId)) return null;
 
     if (item.type === 'media_polling_group') {
       const nextItem = items[index + 1];
@@ -789,6 +867,9 @@ const AssistantTurnBlock: React.FC<{
             message={item.message}
             mapDisplayText={mapDisplayText}
             compact={options.compact}
+            // 译文由本节那颗「译成中文」统一下发（见 thinkingTranslateAction）
+            externalTranslation={thinkingTranslations[item.message.id] ?? null}
+            externalShowTranslation={showThinkingTranslation}
           />
         );
       }
@@ -856,6 +937,7 @@ const AssistantTurnBlock: React.FC<{
           retainedMediaPollCounts={retainedMediaPollCounts}
           footer={renderToolGroupFooter?.(item.group)}
           initiallyExpanded={options.initiallyExpanded}
+          compact={options.compact}
         />
       );
     }
@@ -910,6 +992,7 @@ const AssistantTurnBlock: React.FC<{
           <div className="flex-1 min-w-0 py-3">
             {headerAgent && <AssistantTurnHeader agent={headerAgent} processedMs={processedMs} />}
             <div className={headerAgent ? 'mt-4 space-y-3' : 'space-y-3'}>
+            {thinkingTranslateAction}
             {activityTimeline.length > 0 ? (
               <RuntimeActivityTimeline
                 entries={activityTimeline}
@@ -985,6 +1068,7 @@ const AssistantTurnBlock: React.FC<{
                 messages={activityMessages}
                 placement={RuntimeActivityPlacement.Execution}
                 subagents={subagents}
+                suppressFailure={suppressFailureActivity}
               />
             ) : enginePreparing ? (
               <EnginePreparingPanel />

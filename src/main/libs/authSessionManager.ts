@@ -62,6 +62,11 @@ const TERMINAL_REFRESH_ERROR_CODES = new Set([
   40101,
   EnterpriseApiErrorCode.NotMember,
 ]);
+// 403 的语义是「凭证被拒」，但后端（尤其是网关层）也可能偶发返回它：单次就判终态
+// 会把用户误踢下线。连续多次都拿不到新凭证，才说明这对 token 确实已经作废——此时
+// 继续按瞬态重试只会让引擎反复吃 503，界面永远停在「暂时不可用」，用户没有任何自救
+// 入口（实测一次故障里连续 403 达 69 次，全程 0 次 refresh 成功）。
+const REFRESH_REJECTION_TERMINAL_THRESHOLD = 3;
 
 function readNumber(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
@@ -125,6 +130,8 @@ export class AuthSessionManager {
   private readonly options: Required<Pick<AuthSessionManagerOptions, 'timeoutMs' | 'now'>> &
     Omit<AuthSessionManagerOptions, 'timeoutMs' | 'now'>;
   private pendingRefresh: PendingRefresh | null = null;
+  /** 连续被服务端拒绝的刷新次数；成功一次即清零（见 REFRESH_REJECTION_TERMINAL_THRESHOLD）。 */
+  private consecutiveRefreshRejections = 0;
 
   constructor(options: AuthSessionManagerOptions) {
     this.options = {
@@ -303,6 +310,7 @@ export class AuthSessionManager {
           refreshToken: readRefreshToken(data) ?? tokens.refreshToken,
         };
         this.options.saveTokens(nextTokens);
+        this.consecutiveRefreshRejections = 0;
         const result: AuthRefreshResultWithoutTiming = {
           outcome: AuthRefreshOutcome.Success,
           reason,
@@ -315,8 +323,15 @@ export class AuthSessionManager {
         return result;
       }
 
-      const isTerminalFailure = response.status === 401
+      // 401 与已知业务码立即判定终态；403 语义上同为「凭证被拒」，但可能来自网关层
+      // 的偶发抖动，故累计到阈值才升级（阈值理由见常量声明处）。
+      const rejectedByServer = response.status === 401
+        || response.status === 403
         || (errorCode !== undefined && TERMINAL_REFRESH_ERROR_CODES.has(errorCode));
+      if (rejectedByServer) this.consecutiveRefreshRejections += 1;
+      const isTerminalFailure = response.status === 401
+        || (errorCode !== undefined && TERMINAL_REFRESH_ERROR_CODES.has(errorCode))
+        || (rejectedByServer && this.consecutiveRefreshRejections >= REFRESH_REJECTION_TERMINAL_THRESHOLD);
       const result: AuthRefreshResultWithoutTiming = {
         outcome: isTerminalFailure
           ? AuthRefreshOutcome.TerminalFailure

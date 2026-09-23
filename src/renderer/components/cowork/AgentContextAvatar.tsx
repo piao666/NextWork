@@ -13,7 +13,7 @@ export interface AgentSelectorOption {
 }
 
 /**
- * 统一的会话区上下文头像：默认 agent 用 main-avatar.png，图片头像走
+ * 统一的会话区上下文头像：默认 agent 用 new/left-zhuoxiaoxing.png（与左侧 agent 树一致），图片头像走
  * RecoverableAgentImageAvatar（含市场头像失败重试），其余走 SVG/emoji 图标。
  */
 const AgentContextAvatar: React.FC<{
@@ -24,9 +24,9 @@ const AgentContextAvatar: React.FC<{
 }> = ({ agent, className = 'h-4 w-4', iconClassName }) => {
   if (isDefaultAgentId(agent.id)) {
     return (
-      <div className={`rounded-full relative overflow-hidden bg-white flex-shrink-0 ${className}`}>
+      <div className={`rounded-full relative overflow-hidden flex-shrink-0 ${className}`}>
         <img
-          src={import.meta.env.BASE_URL + 'main-avatar.png'}
+          src={`${import.meta.env.BASE_URL}new/left-zhuoxiaoxing.png`}
           alt={getAgentDisplayName(agent)}
           className="h-full w-full block object-cover rounded-full"
           draggable={false}

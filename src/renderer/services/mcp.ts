@@ -264,6 +264,13 @@ class McpService {
     expiresAt?: string;
     refreshExpiresAt?: string;
     expired?: boolean;
+    /** 引擎侧是否真的注入了 dingtalk-mcp-gateway。false = 引擎里没有钉钉工具
+     *  （tool_search 搜不到 dingtalk_*），卡片一律按未连接处理——本地凭证有效
+     *  只说明扫过码，不说明引擎拿到了工具。undefined = 本进程还没同步过（未知）。 */
+    engineInjected?: boolean;
+    /** 未注入的原因：no-local-token=没扫码/refresh 过期 / no-callback-url=桥服务
+     *  未就绪 / resolve-failed=服务器描述解析失败（MCP SDK 缺失）/ injected=已注入。 */
+    engineInjectReason?: 'injected' | 'no-callback-url' | 'no-local-token' | 'resolve-failed';
     error?: string;
   }> {
     try {

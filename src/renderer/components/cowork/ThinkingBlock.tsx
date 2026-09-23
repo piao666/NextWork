@@ -1,8 +1,7 @@
-import { ChevronRightIcon, LanguageIcon } from '@heroicons/react/24/outline';
-import React, { useCallback, useEffect, useState } from 'react';
+import { ChevronRightIcon } from '@heroicons/react/24/outline';
+import React, { useEffect, useState } from 'react';
 
 import { i18nService } from '../../services/i18n';
-import { translateService } from '../../services/translate';
 import type { CoworkMessage } from '../../types/cowork';
 import {
   bucketLength,
@@ -11,7 +10,7 @@ import {
 } from './conversationAnalytics';
 
 /** 文本是否以中文为主（中文字符占比 >30%），用于判断是否需要翻译按钮 */
-const isMostlyChinese = (value: string): boolean => {
+export const isMostlyChinese = (value: string): boolean => {
   if (!value) return false;
   const chineseChars = value.match(/[一-龥]/g);
   return !!chineseChars && chineseChars.length / value.length > 0.3;
@@ -63,20 +62,20 @@ const ThinkingBlock: React.FC<{
   message: CoworkMessage;
   mapDisplayText?: (value: string) => string;
   compact?: boolean;
-}> = ({ message, mapDisplayText, compact = false }) => {
+  /** 回复块级统一下发的译文（那颗「译成中文」在 AssistantTurnBlock）；null = 还没有译文 */
+  externalTranslation?: string | null;
+  /** 回复块级的「显示原文 / 译成中文」开关 */
+  externalShowTranslation?: boolean;
+}> = ({
+  message,
+  mapDisplayText,
+  compact = false,
+  externalTranslation = null,
+  externalShowTranslation = false,
+}) => {
   const isCurrentlyStreaming = Boolean(message.metadata?.isStreaming);
   const [isExpanded, setIsExpanded] = useState(isCurrentlyStreaming);
   const displayContent = mapDisplayText ? mapDisplayText(message.content) : message.content;
-  const [isTranslating, setIsTranslating] = useState(false);
-  const [translation, setTranslation] = useState<string | null>(null);
-  const [showTranslation, setShowTranslation] = useState(false);
-
-  // 消息内容变化（新一轮思考）时重置翻译状态
-  useEffect(() => {
-    setIsTranslating(false);
-    setTranslation(null);
-    setShowTranslation(false);
-  }, [message.content]);
 
   const handleToggleExpanded = () => {
     const nextExpanded = !isExpanded;
@@ -101,28 +100,11 @@ const ThinkingBlock: React.FC<{
     }
   }, [isCurrentlyStreaming]);
 
-  const needsTranslation = displayContent.trim().length > 0 && !isMostlyChinese(displayContent);
-  const isTranslated = showTranslation && translation;
-  const renderedContent = isTranslated ? translation : displayContent;
-
-  const handleTranslate = useCallback(async () => {
-    if (isTranslating || !needsTranslation) return;
-    setIsTranslating(true);
-    try {
-      const result = await translateService.translate(displayContent);
-      const succeeded = result !== displayContent && isMostlyChinese(result);
-      if (succeeded) {
-        setTranslation(result);
-        setShowTranslation(true);
-      } else {
-        window.dispatchEvent(new CustomEvent('app:showToast', {
-          detail: i18nService.t('thinkingTranslateFailed'),
-        }));
-      }
-    } finally {
-      setIsTranslating(false);
-    }
-  }, [displayContent, isTranslating, needsTranslation]);
+  // 翻不翻整块由回复块那颗按钮说了算，这里只负责照它给的显示。
+  const isTranslated = externalTranslation !== null && externalShowTranslation;
+  const renderedContent = isTranslated && externalTranslation
+    ? externalTranslation
+    : displayContent;
 
   return (
     <div className={compact ? 'overflow-hidden py-1' : 'rounded-lg border border-border bg-surface-sunken/50 overflow-hidden'}>
@@ -143,30 +125,7 @@ const ThinkingBlock: React.FC<{
           </span>
         </button>
         <div className="flex items-center gap-1 pr-1.5">
-          {needsTranslation && (
-            isTranslated ? (
-              <button
-                type="button"
-                onClick={() => setShowTranslation(false)}
-                className="text-xs font-medium text-secondary/80 hover:text-foreground transition-colors px-1.5 py-1 rounded hover:bg-surface-raised/60"
-              >
-                {i18nService.t('thinkingShowOriginal')}
-              </button>
-            ) : isTranslating ? (
-              <span className="text-xs font-medium text-secondary/70 px-1.5 py-1 animate-pulse">
-                {i18nService.t('thinkingTranslating')}
-              </span>
-            ) : (
-              <button
-                type="button"
-                onClick={handleTranslate}
-                className="inline-flex items-center gap-1 text-xs font-medium text-secondary/80 hover:text-foreground transition-colors px-1.5 py-1 rounded hover:bg-surface-raised/60"
-              >
-                <LanguageIcon className="h-3 w-3" />
-                {i18nService.t('thinkingTranslate')}
-              </button>
-            )
-          )}
+          {/* 「译成中文」不在这层：整块（一个话题）只有一颗，在 AssistantTurnBlock 里 */}
           <button
             type="button"
             onClick={handleToggleExpanded}

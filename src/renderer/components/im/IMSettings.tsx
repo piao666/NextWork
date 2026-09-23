@@ -14,6 +14,7 @@ import React, { useEffect, useMemo, useRef,useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 
 import { i18nService } from '../../services/i18n';
+import { replaceOpenClawBrandText } from '@shared/branding/openClawBrandText';
 import { imService } from '../../services/im';
 import { LogReporterAction, reportYdAnalyzer } from '../../services/logReporter';
 import { RootState } from '../../store';
@@ -762,7 +763,9 @@ const IMSettings: React.FC = () => {
 
       if (!startResult.success || !startResult.qrDataUrl) {
         setWeixinQrStatus('error');
-        setWeixinQrError(startResult.message || i18nService.t('imWeixinQrFailed'));
+        // 主进程的失败原因会点名内部引擎（"OpenClaw Gateway is not running..."），
+        // 这里过一道再落到界面上。
+        setWeixinQrError(replaceOpenClawBrandText(startResult.message) || i18nService.t('imWeixinQrFailed'));
         return;
       }
 
@@ -801,7 +804,7 @@ const IMSettings: React.FC = () => {
         reportIMSettingsSaved('weixin', config, null, 'credential_state,enabled');
       } else {
         setWeixinQrStatus('error');
-        setWeixinQrError(waitResult.message || i18nService.t('imWeixinQrFailed'));
+        setWeixinQrError(replaceOpenClawBrandText(waitResult.message) || i18nService.t('imWeixinQrFailed'));
       }
     } catch (err) {
       if (weixinTimerRef.current) { clearTimeout(weixinTimerRef.current); weixinTimerRef.current = null; }

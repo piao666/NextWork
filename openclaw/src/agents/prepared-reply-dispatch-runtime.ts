@@ -30,6 +30,11 @@ function createReplyDispatchRuntime(
   return Object.freeze({
     agentId: owner.agentId,
     agentDir: owner.agentDir,
+    // Published read-only readers must be able to rebuild the exact owner input; the legacy
+    // inherited auth dir is frozen with the owner and cannot be re-derived from a later config.
+    ...(runtimeOwner.input.inheritedAuthDir
+      ? { inheritedAuthDir: runtimeOwner.input.inheritedAuthDir }
+      : {}),
     workspaceDir: owner.workspaceDir,
     config: owner.config,
     modelCatalog: owner.modelCatalog,

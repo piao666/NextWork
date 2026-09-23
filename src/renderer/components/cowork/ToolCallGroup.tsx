@@ -161,6 +161,12 @@ const ToolCallGroup: React.FC<{
   retainedMediaPollCounts?: Map<string, number>;
   footer?: React.ReactNode;
   initiallyExpanded?: boolean;
+  /**
+   * 活动组（步骤条）内的紧凑行：只出「已完成 xxx / N 行输出」这一行摘要，
+   * 不给折叠交互 —— 组内只有「思考过程」可收起（2026-09-23 用户定的）。
+   * 对话流里的常规工具行照旧可点开看详情。
+   */
+  compact?: boolean;
 }> = ({
   group,
   isLastInSequence = true,
@@ -168,6 +174,7 @@ const ToolCallGroup: React.FC<{
   retainedMediaPollCounts,
   footer,
   initiallyExpanded = false,
+  compact = false,
 }) => {
   const { toolUse, toolResult } = group;
   const shouldExpandByDefault = isMediaStatusPoll(group);
@@ -182,7 +189,9 @@ const ToolCallGroup: React.FC<{
   const friendlyMediaSummary = getFriendlyMediaSummary(rawToolName, toolInput);
   const toolInputDisplayRaw = friendlyMediaSummary ?? formatToolInput(rawToolName, toolInput);
   const toolInputDisplay = toolInputDisplayRaw ? mapText(toolInputDisplayRaw) : null;
-  const [isExpanded, setIsExpanded] = useState(shouldExpandByDefault || initiallyExpanded);
+  const [isExpandedState, setIsExpandedState] = useState(shouldExpandByDefault || initiallyExpanded);
+  // 组内紧凑行恒为收起态，且没有触发展开的入口（chevron 也不渲染）。
+  const isExpanded = !compact && isExpandedState;
   const collapsedToolResult = useMemo(
     () => toolResult ? getToolResultCollapsedDisplay(toolResult) : null,
     [toolResult],
@@ -261,66 +270,87 @@ const ToolCallGroup: React.FC<{
     });
   };
 
-  return (
-    <div className="relative py-1">
-      {!isLastInSequence && (
-        <div className="absolute left-[3.5px] top-[14px] bottom-[-8px] w-px bg-border" />
+  // 行内容（图标 + 文案 + 摘要）两种形态共用：常规行包在 button 里可点开详情，
+  // 组内紧凑行包在 div 里、只读。
+  const rowContent = (
+    <>
+      {/* 语义图标：纯展示，不响应点击；认不出语义的行落到默认图标，不留空位。 */}
+      <i
+        className={`iconfont ${rowStatusIcon} flex-shrink-0 text-[16px] text-[#868686] -mr-0.5 mt-0.5`}
+        style={{ lineHeight: 1 }}
+        aria-hidden="true"
+      />
+      {/* 进行中的蓝点已隐藏（原实现留档备查），成功态也不再打点，只保留失败态红点。
+      <span className={`mt-1.5 w-2 h-2 rounded-full flex-shrink-0 ${
+        !toolResult && isSessionStreaming
+          ? 'bg-blue-500 animate-pulse'
+          : !toolResult
+            ? 'bg-blue-500'
+            : isToolError
+              ? 'bg-red-500'
+              : 'bg-green-500'
+      }`} />
+      */}
+      {toolResult && isToolError && (
+        <span className="mt-1.5 w-2 h-2 rounded-full flex-shrink-0 bg-red-500" />
       )}
-      <button
-        onClick={() => {
-          const nextExpanded = !isExpanded;
-          reportToolToggle(nextExpanded);
-          setIsExpanded(nextExpanded);
-        }}
-        className="w-full flex items-start gap-2 text-left group relative z-10"
-      >
-        {/* 语义图标：纯展示，不响应点击；认不出语义的行落到默认图标，不留空位。 */}
-        <i
-          className={`iconfont ${rowStatusIcon} flex-shrink-0 text-[16px] text-[#868686] -mr-0.5 mt-0.5`}
-          style={{ lineHeight: 1 }}
-          aria-hidden="true"
-        />
-        <span className={`mt-1.5 w-2 h-2 rounded-full flex-shrink-0 ${
-          !toolResult && isSessionStreaming
-            ? 'bg-blue-500 animate-pulse'
-            : !toolResult
-              ? 'bg-blue-500'
-              : isToolError
-                ? 'bg-red-500'
-                : 'bg-green-500'
-        }`} />
-        <div className="flex-1 min-w-0">
-          <div className="flex items-center gap-2 flex-wrap">
-            <span className="text-sm font-medium text-secondary">
-              {activityText}
+      <div className="flex-1 min-w-0">
+        <div className="flex items-center gap-2 flex-wrap">
+          <span className="text-sm font-medium text-secondary">
+            {activityText}
+          </span>
+          {activityDetail && (
+            <span className="max-w-full truncate text-xs text-muted" title={activityDetail}>
+              {activityDetail}
             </span>
-            {activityDetail && (
-              <span className="max-w-full truncate text-xs text-muted" title={activityDetail}>
-                {activityDetail}
-              </span>
-            )}
-          </div>
-          {toolResult && !isTodoWriteTool && (hasToolResultText || showNoDetailError) && (
-            <div className={`text-xs mt-0.5 ${
-              hasToolResultText
-                ? 'text-muted'
-                : showNoDetailError
-                  ? 'text-red-500/80'
-                  : 'text-muted'
-            }`}>
-              {hasToolResultText
-                ? toolResultSummary
-                : toolResultFallback}
-            </div>
           )}
         </div>
-        {/* 折叠/展开指示：所有工具行常显，展开时右转 90° */}
+        {toolResult && !isTodoWriteTool && (hasToolResultText || showNoDetailError) && (
+          <div className={`text-xs mt-0.5 ${
+            hasToolResultText
+              ? 'text-muted'
+              : showNoDetailError
+                ? 'text-red-500/80'
+                : 'text-muted'
+          }`}>
+            {hasToolResultText
+              ? toolResultSummary
+              : toolResultFallback}
+          </div>
+        )}
+      </div>
+      {/* 折叠/展开指示：常规工具行常显、展开时右转 90°；组内紧凑行不收起，不给指示 */}
+      {!compact && (
         <ChevronRightIcon
           className={`mt-0.5 h-3 w-3 shrink-0 text-secondary transition-transform duration-200 ${
             isExpanded ? 'rotate-90' : ''
           }`}
         />
-      </button>
+      )}
+    </>
+  );
+
+  return (
+    <div className="relative py-1">
+      {!isLastInSequence && (
+        <div className="absolute left-[3.5px] top-[14px] bottom-[-8px] w-px bg-border" />
+      )}
+      {compact ? (
+        <div className="w-full flex items-start gap-2 text-left relative z-10">
+          {rowContent}
+        </div>
+      ) : (
+        <button
+          onClick={() => {
+            const nextExpanded = !isExpanded;
+            reportToolToggle(nextExpanded);
+            setIsExpandedState(nextExpanded);
+          }}
+          className="w-full flex items-start gap-2 text-left group relative z-10"
+        >
+          {rowContent}
+        </button>
+      )}
       {footer && (
         <div className="ml-4 mt-2">
           {footer}

@@ -44,7 +44,16 @@ const FileBasedHtmlRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) =
     const setupSession = async () => {
       try {
         const result = await window.electron.artifact.createPreviewSession(artifact.filePath!);
-        if (cancelled) return;
+        if (cancelled) {
+          // 卸载发生在这个 await 期间：主进程已经把预览会话建好了（进了预览
+          // 服务器的 sessions Map）。不在这里收掉，每次切走都会留下一个常驻
+          // 会话 —— 切会话正是「建完就被卸载」的典型场景。DocumentRenderer
+          // 那条链一直是这么处理的，这里补齐。
+          if (result?.success && result.sessionId) {
+            void window.electron.artifact.destroyPreviewSession(result.sessionId);
+          }
+          return;
+        }
         if (result.success && result.url && result.sessionId) {
           sessionIdRef.current = result.sessionId;
           setPreviewUrl(result.url);

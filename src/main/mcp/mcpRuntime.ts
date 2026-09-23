@@ -34,6 +34,33 @@ import { McpStore } from './mcpStore';
 
 export type { AskUserResponse, MediaGenerationRequest, MediaGenerationResponse };
 
+/** 引擎侧 dingtalk-mcp-gateway 注入判定的结果原因（`injected` 为注入成功）。 */
+export type DingtalkInjectReason =
+  | 'injected'
+  /** 桥服务未就绪（拿不到 token 回调 URL）——引擎侧连桥都起不来。 */
+  | 'no-callback-url'
+  /** 本地 A 轨令牌不存在或 refresh 已过期（没扫过码 / 授权已过期）。 */
+  | 'no-local-token'
+  /** 令牌有效但服务器描述解析失败（MCP SDK / zod 定位不到）。 */
+  | 'resolve-failed';
+
+/**
+ * 上一次配置同步对 dingtalk-mcp-gateway 的注入判定结果。
+ *
+ * 卡片（DingtalkAuthStatus IPC）必须能读到它：本地凭证有效只说明「扫过码」，
+ * 不说明引擎真的拿到了钉钉工具，而配置同步只在少数时刻发生（启动 / 扫码 /
+ * 安装），凭证完全可能在同步之后才到位。客户机实证：卡片显示「已链接」，引擎
+ * 侧同期 resolved 的 builtIn 计数不含该 server，对话里 tool_search 搜不到
+ * dingtalk_* 工具 —— 就是这条时间差（相关：[[dingtalk-mcp-layer-split]]）。
+ */
+export interface DingtalkInjectState {
+  /** 判定时刻（Date.now()）。 */
+  at: number;
+  /** 引擎侧本次是否真的注入了 dingtalk-mcp-gateway。 */
+  injected: boolean;
+  reason: DingtalkInjectReason;
+}
+
 export interface McpRuntimeDeps {
   getStore: () => SqliteStore;
   syncOpenClawConfig: (options: {
@@ -62,6 +89,14 @@ export class McpRuntime {
   private bridgeServer: McpBridgeServer | null = null;
   private readonly bridgeSecret: string;
   private resolvedServersCache: ResolvedMcpServer[] = [];
+  /** 上一次配置同步的钉钉引擎侧注入判定；null = 本进程还没同步过。 */
+  private dingtalkInjectState: DingtalkInjectState | null = null;
+  /**
+   * 正在进行的解析。启动时的预热调用与紧随其后的配置同步会先后触达这里，
+   * 复用它俩才只付一次解析成本 —— 没有这道闸，预热反而让首次解析跑两遍。
+   * settle 即清空，所以"每次调用都刷新"的语义不变，只有并发被合并。
+   */
+  private resolvedServersRefresh: Promise<ResolvedMcpServer[]> | null = null;
   private mediaGenerationHandler:
     | ((request: MediaGenerationRequest) => Promise<MediaGenerationResponse>)
     | null = null;
@@ -154,9 +189,29 @@ export class McpRuntime {
     return this.resolvedServersCache;
   }
 
+  /**
+   * 上一次配置同步的钉钉引擎侧注入判定。
+   *
+   * null = 本进程还没同步过（未知状态）：调用方应保守按「可用」处理，别在刚
+   * 启动、同步尚未跑过时就把卡片翻成未连接。有值且 injected=false 时，引擎侧
+   * 确实没有钉钉工具，卡片必须如实反映（相关：[[dingtalk-mcp-layer-split]]）。
+   */
+  getDingtalkInjectState(): DingtalkInjectState | null {
+    return this.dingtalkInjectState;
+  }
+
   async refreshResolvedServersCache(): Promise<ResolvedMcpServer[]> {
-    this.resolvedServersCache = await this.getResolvedServers();
-    return this.resolvedServersCache;
+    if (!this.resolvedServersRefresh) {
+      this.resolvedServersRefresh = this.getResolvedServers()
+        .then((servers) => {
+          this.resolvedServersCache = servers;
+          return servers;
+        })
+        .finally(() => {
+          this.resolvedServersRefresh = null;
+        });
+    }
+    return this.resolvedServersRefresh;
   }
 
   clearResolvedServersCache(): void {
@@ -464,21 +519,37 @@ export class McpRuntime {
       const dingtalkTokenCallbackUrl = this.getDingtalkTokenCallbackUrl();
       const dingtalkAuthStatus = getDingtalkAuthStatus();
       const dingtalkLinked = dingtalkAuthStatus.authenticated;
-      const dingtalkServer = dingtalkTokenCallbackUrl && dingtalkLinked
-        ? resolveDingtalkMcpGatewayServer({
+      // 判定「为什么没注入」，而不是只记「没注入」：no-local-token（没扫码 /
+      // refresh 过期）与 no-callback-url / resolve-failed（桥服务 / SDK 缺失）
+      // 是三种完全不同的客户现场，卡片状态和事后诊断都要能区分。
+      let dingtalkInjectReason: DingtalkInjectReason;
+      let dingtalkServer: ResolvedMcpServer | null = null;
+      if (!dingtalkTokenCallbackUrl) {
+        dingtalkInjectReason = 'no-callback-url';
+      } else if (!dingtalkLinked) {
+        dingtalkInjectReason = 'no-local-token';
+      } else {
+        dingtalkServer = resolveDingtalkMcpGatewayServer({
           electronNodePath: electronPath,
           dingtalkTokenCallbackUrl,
           bridgeSecret: this.bridgeSecret,
-        })
-        : null;
-      // 引擎侧注入判定落盘：客户端报「卡片显示已连接、对话里却说未连接」时，
-      // 卡片口径与本处不同（卡片看 A||B 两轨，此处只看 A 轨 + 回调 URL），
-      // 日志里必须能对上这次同步到底注没注入 dingtalk-mcp-gateway ——
-      // 没这行就只能靠「工具列表里没钉钉工具」反推。
+        });
+        dingtalkInjectReason = dingtalkServer ? 'injected' : 'resolve-failed';
+      }
+      // 这次判定既落盘也留在内存里给卡片读：客户端报「卡片显示已连接、对话里却
+      // 说未连接」时，卡片口径与本处不同（卡片看 A||B 两轨，此处只看 A 轨 +
+      // 回调 URL），而且配置同步只在少数时刻发生（启动/扫码/安装），凭证完全可能
+      // 在同步之后才到位——卡片读不到这次判定，就只能靠「工具列表里没钉钉工具」
+      // 反推，于是停在假的「已链接」上（见 [[dingtalk-mcp-layer-split]]）。
+      this.dingtalkInjectState = {
+        at: Date.now(),
+        injected: dingtalkServer !== null,
+        reason: dingtalkInjectReason,
+      };
       coworkLog(
         'INFO',
         'dingtalk-inject',
-        `引擎注入判定：callbackUrl=${dingtalkTokenCallbackUrl ? '有' : '无'} 本地令牌valid=${dingtalkAuthStatus.authenticated} → 注入dingtalk-mcp-gateway=${dingtalkServer ? '是' : '否'}`,
+        `引擎注入判定：callbackUrl=${dingtalkTokenCallbackUrl ? '有' : '无'} 本地令牌valid=${dingtalkAuthStatus.authenticated} → 注入dingtalk-mcp-gateway=${dingtalkServer ? '是' : '否'}（${dingtalkInjectReason}）`,
       );
       if (dingtalkServer) {
         resolved.push(dingtalkServer);

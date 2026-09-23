@@ -379,6 +379,7 @@ export interface CoworkStartOptions {
   title?: string;
   activeSkillIds?: string[];
   runtimeSkillIds?: string[];
+  allowAutomaticSkillRouting?: boolean;
   kitIds?: string[];
   kitReferences?: KitReference[];
   resolvedKitCapabilities?: ResolvedKitCapabilities;
@@ -404,6 +405,7 @@ export interface CoworkContinueOptions {
   systemPrompt?: string;
   activeSkillIds?: string[];
   runtimeSkillIds?: string[];
+  allowAutomaticSkillRouting?: boolean;
   kitIds?: string[];
   kitReferences?: KitReference[];
   resolvedKitCapabilities?: ResolvedKitCapabilities;

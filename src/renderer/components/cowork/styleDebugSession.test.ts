@@ -139,7 +139,7 @@ describe('样式调试假会话走真实解析链路', () => {
     expect(activeError?.retryPrompt).toBe('那就按计划往下走吧，先把详情页文案补上。');
     // 技术摘要行 = `model | providerErrorMessagePreview`（见 buildErrorDetailLine）。
     expect(activeError?.detailLine).toContain('deepseek-v4.1');
-    expect(activeError?.detailLine).toContain('Rate limit exceeded');
+    expect(activeError?.detailLine).toContain('触发频率限制');
     expect(activeError?.title.trim().length).toBeGreaterThan(0);
   });
 

@@ -796,6 +796,14 @@ interface IElectronAPI {
       refreshExpiresAt?: string;
       source?: 'app' | 'cli' | 'none';
       expired?: boolean;
+      /** 引擎侧是否真的注入了 dingtalk-mcp-gateway。false = 引擎里没有钉钉工具
+       *  （tool_search 搜不到 dingtalk_*），卡片一律按未连接处理——本地凭证有效
+       *  只说明扫过码，不说明引擎拿到了工具。undefined = 本进程还没同步过（未知，
+       *  按可用处理）。 */
+      engineInjected?: boolean;
+      /** 未注入的原因：no-local-token=没扫码/refresh 过期 / no-callback-url=桥服务
+       *  未就绪 / resolve-failed=服务器描述解析失败（MCP SDK 缺失）/ injected=已注入。 */
+      engineInjectReason?: 'injected' | 'no-callback-url' | 'no-local-token' | 'resolve-failed';
       error?: string;
     }>;
     dingtalkDiagnostics: () => Promise<DingtalkDiagnosticsResult>;
@@ -1038,6 +1046,7 @@ interface IElectronAPI {
       title?: string;
       activeSkillIds?: string[];
       runtimeSkillIds?: string[];
+      allowAutomaticSkillRouting?: boolean;
       kitIds?: string[];
       kitReferences?: KitReference[];
       resolvedKitCapabilities?: ResolvedKitCapabilities;
@@ -1062,6 +1071,7 @@ interface IElectronAPI {
       systemPrompt?: string;
       activeSkillIds?: string[];
       runtimeSkillIds?: string[];
+      allowAutomaticSkillRouting?: boolean;
       kitIds?: string[];
       kitReferences?: KitReference[];
       resolvedKitCapabilities?: ResolvedKitCapabilities;
@@ -1465,6 +1475,18 @@ interface IElectronAPI {
       filePath: string,
     ) => Promise<{ success: boolean; isFile?: boolean; isDirectory?: boolean; size?: number; mtimeMs?: number; error?: string }>;
     readTextFile: (
+      filePath: string,
+    ) => Promise<{
+      success: boolean;
+      content?: string;
+      size?: number;
+      readBytes?: number;
+      truncated?: boolean;
+      error?: string;
+    }>;
+    /** 文本产物预览专用：整文件 utf8 读回（上限 64MB），不经过 data URL 解码。
+     *  可选 —— 旧版主进程没有这个通道时调用方回退到 readFileAsDataUrl。 */
+    readTextFileFull?: (
       filePath: string,
     ) => Promise<{
       success: boolean;

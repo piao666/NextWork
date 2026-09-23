@@ -1,7 +1,7 @@
 import cronstrue from 'cronstrue/i18n';
 
 import { classifyErrorKey, CoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
-import { localizeCronUnattendedPreamble } from '../../../common/cronUnattendedPreamble';
+import { stripCronUnattendedPreamble } from '../../../common/cronUnattendedPreamble';
 import { isScheduledTaskModelUnavailableError } from '../../../scheduledTask/modelUnavailable';
 import type {
   Schedule,
@@ -21,6 +21,7 @@ import {
 import { i18nService } from '../../services/i18n';
 import type { Model } from '../../store/slices/modelSlice';
 import { sanitizeUserVisibleBrandText } from '../../utils/brandSanitizer';
+import { replaceOpenClawBrandText } from '../../../shared/branding/openClawBrandText';
 import { resolveOpenClawModelRef } from '../../utils/openclawModelRef';
 
 const LOCAL_PROVIDER_PRECHECK_SKIPPED_RE = /local provider endpoint is not reachable/i;
@@ -389,12 +390,13 @@ export function formatElapsedDuration(ms: number): string {
  * cron prompts before they reach the agent. These are agent-facing metadata, not
  * user-typed content, so they are stripped from every display path. Display-only.
  *
- * Also rewrites the unattended-run preamble on runs recorded before that copy was
- * localized: the English original sits in the stored transcript, so only a
- * display-side rule can turn it back into Chinese.
+ * Also drops the unattended-run preamble the engine appends to every cron prompt.
+ * It is agent-facing boilerplate, not user input: leaving it in the transcript the
+ * user reads makes the run look broken and buries the job's own instructions.
+ * Runs recorded before that copy was localized still carry its English original.
  */
 export function stripCronMetadataPrefix(text: string): string {
-  return localizeCronUnattendedPreamble(
+  return stripCronUnattendedPreamble(
     text.replace(/^\s*\[cron:[^\]\n]*\]\s*/, '').replace(CRON_TIME_CONTEXT_LINES_RE, ''),
   )
     .replace(/\n{3,}/g, '\n\n')
@@ -448,7 +450,8 @@ function resolveChannelDisplayName(channel: string): string {
   if (platform) {
     return i18nService.t(platform) || PlatformRegistry.get(platform).label;
   }
-  return channel;
+  // 未登记的渠道串原样显示（openclaw-weixin 这类），过一道引擎名替换再兜底。
+  return replaceOpenClawBrandText(channel);
 }
 
 /** Localized label for a conversation peer kind ('direct' → 私聊/DM). */
