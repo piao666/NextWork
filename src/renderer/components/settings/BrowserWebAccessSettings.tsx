@@ -224,7 +224,7 @@ const BrowserWebAccessSettings: React.FC<BrowserWebAccessSettingsProps> = ({
               }`}
             >
               <span
-                className={`pointer-events-none inline-block h-5 w-5 translate-y-0.5 rounded-full bg-white shadow-sm transition-transform ${
+                className={`pointer-events-none inline-block h-5 w-5 translate-y-0.5 rounded-full bg-surface shadow-sm transition-transform ${
                   value.webSearch.enabled ? 'translate-x-[22px]' : 'translate-x-0.5'
                 }`}
               />

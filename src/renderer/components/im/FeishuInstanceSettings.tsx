@@ -44,7 +44,7 @@ const PlatformGuide: React.FC<{
             console.error('[IM] Failed to open guide URL:', err);
           });
         }}
-        className="mt-2 text-xs font-medium text-primary dark:text-primary hover:text-primary dark:hover:text-blue-200 underline underline-offset-2 transition-colors"
+        className="mt-2 text-xs font-medium text-primary hover:text-primary dark:hover:text-blue-200 underline underline-offset-2 transition-colors"
       >
         {i18nService.t('imViewGuide')}
       </button>
@@ -268,7 +268,7 @@ const FeishuInstanceSettings: React.FC<FeishuInstanceSettingsProps> = ({
         <div className={`px-2 py-0.5 rounded-full text-xs font-medium flex-shrink-0 ${
           instanceStatus?.connected
             ? 'bg-green-500/15 text-green-600 dark:text-green-400'
-            : 'bg-gray-500/15 text-gray-500 dark:text-gray-400'
+            : 'bg-surface-raised text-secondary'
         }`}>
           {instanceStatus?.connected
             ? i18nService.t('connected')
@@ -307,7 +307,7 @@ const FeishuInstanceSettings: React.FC<FeishuInstanceSettingsProps> = ({
         )}
         {qrStatus === 'showing' && qrUrl && (
           <div className="flex flex-col items-center gap-2">
-            <div className="p-2 bg-white rounded-lg inline-block">
+            <div className="p-2 bg-surface rounded-lg inline-block">
               <QRCodeSVG value={qrUrl} size={160} />
             </div>
             <p className="text-xs text-secondary max-w-[240px]">
@@ -638,7 +638,7 @@ const FeishuInstanceSettings: React.FC<FeishuInstanceSettingsProps> = ({
                   instance.streaming ? 'bg-primary' : 'bg-gray-400 dark:bg-gray-600'
                 }`}
               >
-                <span className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
+                <span className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-surface shadow ring-0 transition duration-200 ease-in-out ${
                   instance.streaming ? 'translate-x-4' : 'translate-x-0'
                 }`} />
               </button>
@@ -664,7 +664,7 @@ const FeishuInstanceSettings: React.FC<FeishuInstanceSettingsProps> = ({
                     instance.footer?.status ? 'bg-primary' : 'bg-gray-400 dark:bg-gray-600'
                   }`}
                 >
-                  <span className={`pointer-events-none inline-block h-3 w-3 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
+                  <span className={`pointer-events-none inline-block h-3 w-3 transform rounded-full bg-surface shadow ring-0 transition duration-200 ease-in-out ${
                     instance.footer?.status ? 'translate-x-3' : 'translate-x-0'
                   }`} />
                 </button>
@@ -685,7 +685,7 @@ const FeishuInstanceSettings: React.FC<FeishuInstanceSettingsProps> = ({
                     instance.footer?.elapsed ? 'bg-primary' : 'bg-gray-400 dark:bg-gray-600'
                   }`}
                 >
-                  <span className={`pointer-events-none inline-block h-3 w-3 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
+                  <span className={`pointer-events-none inline-block h-3 w-3 transform rounded-full bg-surface shadow ring-0 transition duration-200 ease-in-out ${
                     instance.footer?.elapsed ? 'translate-x-3' : 'translate-x-0'
                   }`} />
                 </button>
@@ -736,7 +736,7 @@ const FeishuInstanceSettings: React.FC<FeishuInstanceSettingsProps> = ({
                     instance.blockStreaming ? 'bg-primary' : 'bg-gray-400 dark:bg-gray-600'
                   }`}
                 >
-                  <span className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
+                  <span className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-surface shadow ring-0 transition duration-200 ease-in-out ${
                     instance.blockStreaming ? 'translate-x-4' : 'translate-x-0'
                   }`} />
                 </button>

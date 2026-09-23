@@ -86,7 +86,7 @@ const AgentSkillSelector: React.FC<AgentSkillSelectorProps> = ({ selectedSkillId
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="mb-4 flex items-center gap-2 text-xs leading-5 text-secondary">
-        <i className="iconfont icon-ico_warning" style={{ fontSize: 14, color: '#244BFF' }} />
+        <i className="iconfont icon-ico_warning" style={{ fontSize: 14, color: 'var(--lobster-primary-hover)' }} />
         <span>{i18nService.t('agentSkillsHint')}</span>
       </div>
 
@@ -140,7 +140,7 @@ const AgentSkillSelector: React.FC<AgentSkillSelectorProps> = ({ selectedSkillId
                       </div>
                       {nameParts.zh && (
                         <>
-                          <div className="h-[10px] w-px flex-shrink-0" style={{ backgroundColor: '#A5A5A5' }} />
+                          <div className="h-[10px] w-px flex-shrink-0" style={{ backgroundColor: 'var(--lobster-border)' }} />
                           <span className="truncate text-muted" style={{ fontSize: 12 }}>{nameParts.zh}</span>
                         </>
                       )}
@@ -156,11 +156,11 @@ const AgentSkillSelector: React.FC<AgentSkillSelectorProps> = ({ selectedSkillId
                     aria-pressed={isSelected}
                     onClick={() => toggle(skill.id)}
                     className={`absolute right-3.5 top-3.5 flex h-4 w-7 cursor-pointer items-center rounded-full transition-colors focus:outline-none ${
-                      isSelected ? 'bg-[#294AFB]' : 'bg-[#E5E7EB] dark:bg-[#4B5563]'
+                      isSelected ? 'bg-primary' : 'bg-surface-raised'
                     }`}
                   >
                     <div
-                      className={`h-3 w-3 rounded-full bg-white shadow transition-all ${
+                      className={`h-3 w-3 rounded-full bg-surface shadow transition-all ${
                         isSelected ? 'translate-x-3.5' : 'translate-x-0.5'
                       }`}
                     />

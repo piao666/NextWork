@@ -845,10 +845,10 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
           selectionDisabled
             ? 'cursor-not-allowed opacity-50'
             : blocked
-              ? 'cursor-pointer opacity-60 hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-claude-darkSurfaceHover'
+              ? 'cursor-pointer opacity-60 hover:bg-surface-raised'
               : selected
-                ? 'bg-[#E1E3E8] dark:bg-[#212C46]'
-                : 'hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-claude-darkSurfaceHover'
+                ? 'bg-surface-raised dark:bg-primary-muted'
+                : 'hover:bg-surface-raised'
         }`}
       >
         {renderModelIcon(model)}
@@ -856,7 +856,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
           {model.name}
         </span>
         {model.costMultiplier != null && model.costMultiplier > 0 && (
-          <span className="shrink-0 whitespace-nowrap text-xs text-[#868686] dark:text-claude-darkTextSecondary">
+          <span className="shrink-0 whitespace-nowrap text-xs text-secondary dark:text-claude-darkTextSecondary">
             {model.costMultiplier}x
           </span>
         )}
@@ -964,10 +964,10 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
             selectionDisabled
               ? 'cursor-not-allowed opacity-50'
               : restricted
-                ? 'cursor-pointer opacity-60 hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-claude-darkSurfaceHover'
+                ? 'cursor-pointer opacity-60 hover:bg-surface-raised'
                 : selected
-                  ? 'bg-[#E1E3E8] dark:bg-[#212C46]'
-                  : 'hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-claude-darkSurfaceHover'
+                  ? 'bg-surface-raised dark:bg-primary-muted'
+                  : 'hover:bg-surface-raised'
           }`}
         >
           {renderModelIcon(model)}
@@ -975,7 +975,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
             {model.name}
           </span>
           {(model.priceIndex ?? model.costMultiplier) != null && (
-            <span className="shrink-0 whitespace-nowrap text-xs leading-4 text-[#868686] dark:text-claude-darkTextSecondary">
+            <span className="shrink-0 whitespace-nowrap text-xs leading-4 text-secondary dark:text-claude-darkTextSecondary">
               {model.priceIndex ?? model.costMultiplier}x
             </span>
           )}
@@ -988,13 +988,13 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   };
 
   const renderServerCategoryDivider = (category: ServerModelCategory) => (
-    <div className="flex h-6 items-center px-2 py-0.5 text-[13px] leading-5 text-[#868686] dark:text-claude-darkTextSecondary">
+    <div className="flex h-6 items-center px-2 py-0.5 text-[13px] leading-5 text-secondary dark:text-claude-darkTextSecondary">
       {category}
     </div>
   );
 
   const renderEmptyServerCategory = () => (
-    <div className="flex h-8 items-center px-2 text-xs leading-4 text-[#868686] dark:text-claude-darkTextSecondary">
+    <div className="flex h-8 items-center px-2 text-xs leading-4 text-secondary dark:text-claude-darkTextSecondary">
       企业暂未开通
     </div>
   );
@@ -1021,7 +1021,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   };
 
   const renderServerCategoryTabs = () => (
-    <div className={`flex h-8 shrink-0 items-center gap-0.5 rounded-lg bg-[#F5F6F7] p-0.5 dark:bg-claude-darkSurfaceHover ${autoSwitch ? 'mt-2' : ''}`}>
+    <div className={`flex h-8 shrink-0 items-center gap-0.5 rounded-lg bg-surface-raised p-0.5 dark:bg-claude-darkSurfaceHover ${autoSwitch ? 'mt-2' : ''}`}>
       {SERVER_MODEL_CATEGORIES.map(category => {
         const active = activeServerCategory === category;
         return (
@@ -1040,7 +1040,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
               }
             }}
             className={`flex h-7 w-[98.67px] min-w-0 cursor-pointer select-none items-center justify-center rounded-md px-2 text-[13px] leading-5 transition-colors [-webkit-app-region:no-drag] ${
-              active ? 'bg-white font-semibold text-black shadow-sm dark:bg-claude-darkSurface dark:text-white' : 'font-normal text-[#585858] hover:text-black dark:text-claude-darkTextSecondary dark:hover:text-claude-darkText'
+              active ? 'bg-surface font-semibold text-black shadow-sm dark:bg-claude-darkSurface dark:text-white' : 'font-normal text-secondary hover:text-black dark:text-claude-darkTextSecondary dark:hover:text-claude-darkText'
             }`}
           >
             <span className="pointer-events-none truncate">{category}</span>
@@ -1053,7 +1053,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   const renderServerModelList = () => (
     <div
       ref={scrollContainerRef}
-      className="model-selector-scroll mt-3 min-h-0 flex-1 overflow-y-auto bg-white dark:bg-claude-darkSurface"
+      className="model-selector-scroll mt-3 min-h-0 flex-1 overflow-y-auto bg-surface dark:bg-claude-darkSurface"
     >
       {SERVER_MODEL_CATEGORIES.map(category => (
         <div
@@ -1077,11 +1077,11 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
       <div
         ref={hoverCardRef}
         style={hoverCardStyle}
-        className="pointer-events-none w-[240px] rounded-2xl border-[0.5px] border-[#EBEBEB] bg-white p-4 shadow-[0_4px_12px_rgba(0,0,0,0.08)] dark:border-claude-darkBorder dark:bg-claude-darkSurface"
+        className="pointer-events-none w-[240px] rounded-2xl border-[0.5px] border-border bg-surface p-4 shadow-[0_4px_12px_rgba(0,0,0,0.08)] dark:border-claude-darkBorder dark:bg-claude-darkSurface"
       >
         <div className="text-sm font-medium leading-5 text-black dark:text-claude-darkText">{hoveredModel.name}</div>
         {hoveredModel.description && (
-          <div className="mt-1 text-xs leading-[18px] text-[#585858] dark:text-claude-darkTextSecondary">{hoveredModel.description}</div>
+          <div className="mt-1 text-xs leading-[18px] text-secondary dark:text-claude-darkTextSecondary">{hoveredModel.description}</div>
         )}
         {isModelAgenticBlocked(hoveredModel) && (
           <div className="mt-2 rounded-lg bg-amber-500/10 px-2 py-1.5 text-[11px] leading-4 text-amber-700 dark:text-amber-300">
@@ -1089,12 +1089,12 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
           </div>
         )}
         {multiplier != null && multiplier > 0 && (
-          <div className="mt-3 border-t border-[#EBEBEB] pt-3 dark:border-claude-darkBorder">
+          <div className="mt-3 border-t border-border pt-3 dark:border-claude-darkBorder">
             <div className="flex items-center justify-between gap-3">
               <span className="text-[13px] leading-5 text-black dark:text-claude-darkText">
                 {i18nService.t('modelConsumptionSpeedLabel')}
               </span>
-              <span className="text-xs leading-4 text-[#868686] dark:text-claude-darkTextSecondary">
+              <span className="text-xs leading-4 text-secondary dark:text-claude-darkTextSecondary">
                 {i18nService.t('modelMultiplierValue').replace('{value}', String(multiplier))}
               </span>
             </div>
@@ -1107,7 +1107,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
                 <span className="text-[13px] leading-5 text-black dark:text-claude-darkText">
                   {i18nService.t('modelThinkingIntensityLabel')}
                 </span>
-                <span className="text-xs leading-4 text-[#868686] dark:text-claude-darkTextSecondary">
+                <span className="text-xs leading-4 text-secondary dark:text-claude-darkTextSecondary">
                   {i18nService.t('modelSupportsThinkingBadge')}
                 </span>
               </div>
@@ -1117,7 +1117,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
                 <span className="text-[13px] leading-5 text-black dark:text-claude-darkText">
                   {i18nService.t('modelFeatureLabel')}
                 </span>
-                <span className="text-xs leading-4 text-[#868686] dark:text-claude-darkTextSecondary">
+                <span className="text-xs leading-4 text-secondary dark:text-claude-darkTextSecondary">
                   {i18nService.t('modelSupportsImageInputBadge')}
                 </span>
               </div>
@@ -1202,7 +1202,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
       aria-checked={autoSwitch.on}
       aria-label={i18nService.t('modelAutoModeLabel')}
       onClick={autoSwitch.onToggle}
-      className="flex h-8 w-full shrink-0 items-center justify-between gap-3 rounded-lg px-2 py-1.5 text-left text-[13px] font-medium leading-5 text-[#181818] transition-colors hover:bg-[rgba(225,227,232,0.5)] dark:text-claude-darkText dark:hover:bg-claude-darkSurfaceHover"
+      className="flex h-8 w-full shrink-0 items-center justify-between gap-3 rounded-lg px-2 py-1.5 text-left text-[13px] font-medium leading-5 text-foreground transition-colors hover:bg-surface-raised dark:text-claude-darkText dark:hover:bg-claude-darkSurfaceHover"
     >
       <span className="flex min-w-0 items-center gap-2">
         <i
@@ -1215,11 +1215,11 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
       <span
         aria-hidden="true"
         className={`relative h-5 w-9 shrink-0 rounded-full transition-colors ${
-          autoSwitch.on ? 'bg-[#294AFB]' : 'bg-gray-300 dark:bg-gray-600'
+          autoSwitch.on ? 'bg-primary' : 'bg-gray-300 dark:bg-gray-600'
         }`}
       >
         <span
-          className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition-transform ${
+          className={`absolute top-0.5 h-4 w-4 rounded-full bg-surface shadow transition-transform ${
             autoSwitch.on ? 'translate-x-4' : 'translate-x-0.5'
           }`}
         />
@@ -1231,7 +1231,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     <div
       ref={dropdownRef}
       style={shouldRenderDropdownInPortal ? portalStyle : undefined}
-      className={`${shouldRenderDropdownInPortal ? '' : `absolute ${dropdownPositionClass} ${dropdownAlignmentClass}`} ${isServerGroupVisible ? 'h-[380px] w-[320px] p-2' : 'w-[300px]'} z-50 flex flex-col overflow-hidden rounded-2xl border-[0.5px] border-[#EBEBEB] bg-surface shadow-[0_4px_12px_rgba(0,0,0,0.08)] popover-enter dark:border-claude-darkBorder`}
+      className={`${shouldRenderDropdownInPortal ? '' : `absolute ${dropdownPositionClass} ${dropdownAlignmentClass}`} ${isServerGroupVisible ? 'h-[380px] w-[320px] p-2' : 'w-[300px]'} z-50 flex flex-col overflow-hidden rounded-2xl border-[0.5px] border-border bg-surface shadow-[0_4px_12px_rgba(0,0,0,0.08)] popover-enter dark:border-claude-darkBorder`}
     >
       {renderAutoSwitchRow()}
       {isServerGroupVisible ? (
@@ -1291,7 +1291,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
         type="button"
         disabled={disabled}
         onClick={toggleOpen}
-        className={`flex shrink-0 items-center text-[#181818] transition-[max-width,color,background-color] duration-400 ease-out hover:bg-[rgba(225,227,232,0.5)] disabled:cursor-wait disabled:opacity-70 dark:text-claude-darkText dark:hover:bg-claude-darkSurfaceHover ${collapsed ? triggerBodyClassName : `${triggerClassName} ${triggerMaxWidthClassNameOrDefault}`} ${isOpen ? 'bg-[rgba(225,227,232,0.5)] dark:bg-claude-darkSurfaceHover' : ''}`}
+        className={`flex shrink-0 items-center text-foreground transition-[max-width,color,background-color] duration-400 ease-out hover:bg-surface-raised disabled:cursor-wait disabled:opacity-70 dark:text-claude-darkText dark:hover:bg-claude-darkSurfaceHover ${collapsed ? triggerBodyClassName : `${triggerClassName} ${triggerMaxWidthClassNameOrDefault}`} ${isOpen ? 'bg-surface-raised' : ''}`}
         style={triggerMaxWidth != null ? { maxWidth: triggerMaxWidth } : undefined}
       >
         {(selectedModel?.iconUrl || selectedModel?.iconUrlDark) && (

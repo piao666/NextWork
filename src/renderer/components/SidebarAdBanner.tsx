@@ -60,7 +60,7 @@ const SidebarAdBanner: React.FC<SidebarAdBannerProps> = ({
         aria-label={i18nService.t('close')}
         onClick={dismiss}
         onKeyDown={(event) => event.stopPropagation()}
-        className="absolute right-2 top-2 z-20 flex h-4 w-4 items-center justify-center rounded-full bg-[#D9D9DB]/80 text-white transition-colors hover:bg-[#CFCFD2] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-black/20"
+        className="absolute right-2 top-2 z-20 flex h-4 w-4 items-center justify-center rounded-full bg-surface-raised/80 text-white transition-colors hover:bg-[#CFCFD2] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-black/20"
       >
         <XMarkIcon className="h-3 w-3" />
       </button>

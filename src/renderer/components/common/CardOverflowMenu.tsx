@@ -15,11 +15,11 @@ const SUBMENU_MAX_VISIBLE_ITEMS = 4;
 export const CARD_OVERFLOW_MENU_SURFACE_CLASSNAME =
   'rounded-xl border border-border bg-surface py-1 shadow-popover';
 export const CARD_OVERFLOW_MENU_ITEM_CLASSNAME =
-  `flex w-full items-center gap-2 whitespace-nowrap px-3 py-2 text-left ${MANAGEMENT_BODY_TEXT} transition-colors hover:bg-black/[0.04] disabled:cursor-not-allowed disabled:opacity-45 dark:hover:bg-white/[0.05]`;
+  `flex w-full items-center gap-2 whitespace-nowrap px-3 py-2 text-left ${MANAGEMENT_BODY_TEXT} transition-colors hover:bg-surface-raised disabled:cursor-not-allowed disabled:opacity-45 `;
 export const CARD_OVERFLOW_MENU_SUBMENU_CLASSNAME =
   'mx-2 mb-1 overflow-y-auto pl-2';
 export const CARD_OVERFLOW_MENU_SUBITEM_CLASSNAME =
-  `flex h-9 w-full items-center gap-2 whitespace-nowrap rounded-md px-2 text-left ${MANAGEMENT_BODY_TEXT} transition-colors hover:bg-black/[0.04] disabled:cursor-not-allowed disabled:opacity-45 dark:hover:bg-white/[0.05]`;
+  `flex h-9 w-full items-center gap-2 whitespace-nowrap rounded-md px-2 text-left ${MANAGEMENT_BODY_TEXT} transition-colors hover:bg-surface-raised disabled:cursor-not-allowed disabled:opacity-45 `;
 export const CARD_OVERFLOW_MENU_SUBMENU_MAX_HEIGHT_PX =
   SUBMENU_MAX_VISIBLE_ITEMS * MENU_ITEM_HEIGHT_PX;
 

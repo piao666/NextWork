@@ -311,7 +311,7 @@ const DiffView: React.FC<DiffViewProps> = ({ oldStr, newStr, filePath }) => {
             onClick={() => setViewMode('unified')}
             className={`px-2 py-0.5 text-[10px] font-medium rounded transition-colors ${
               viewMode === 'unified'
-                ? 'bg-white dark:bg-claude-darkSurfaceHover shadow-sm dark:text-claude-darkText text-claude-text'
+                ? 'bg-surface dark:bg-claude-darkSurfaceHover shadow-sm dark:text-claude-darkText text-claude-text'
                 : 'dark:text-claude-darkTextSecondary text-claude-textSecondary hover:dark:text-claude-darkText hover:text-claude-text'
             }`}
           >
@@ -322,7 +322,7 @@ const DiffView: React.FC<DiffViewProps> = ({ oldStr, newStr, filePath }) => {
             onClick={() => setViewMode('split')}
             className={`px-2 py-0.5 text-[10px] font-medium rounded transition-colors ${
               viewMode === 'split'
-                ? 'bg-white dark:bg-claude-darkSurfaceHover shadow-sm dark:text-claude-darkText text-claude-text'
+                ? 'bg-surface dark:bg-claude-darkSurfaceHover shadow-sm dark:text-claude-darkText text-claude-text'
                 : 'dark:text-claude-darkTextSecondary text-claude-textSecondary hover:dark:text-claude-darkText hover:text-claude-text'
             }`}
           >

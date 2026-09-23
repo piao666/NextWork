@@ -269,7 +269,7 @@ const TaskRunHistory: React.FC<TaskRunHistoryProps> = ({ task, runs }) => {
         <button
           type="button"
           onClick={handleLoadMore}
-          className="w-full py-2 mt-2 text-sm text-[#294AFB] hover:text-[#1E3FD9] transition-colors"
+          className="w-full py-2 mt-2 text-sm text-primary hover:text-primary-hover transition-colors"
         >
           {i18nService.t('scheduledTasksLoadMore')}
         </button>

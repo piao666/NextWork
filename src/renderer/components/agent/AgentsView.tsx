@@ -155,7 +155,7 @@ const PresetAvatarOption: React.FC<{ src: string; onSelect: () => void }> = ({ s
     <button
       type="button"
       onClick={onSelect}
-      className="w-16 h-16 rounded-full relative overflow-hidden bg-white p-[2px] transition-all flex-shrink-0"
+      className="w-16 h-16 rounded-full relative overflow-hidden bg-surface p-[2px] transition-all flex-shrink-0"
       style={{ boxShadow: '0px 4px 10px 0px rgba(0, 0, 0, 0.1)' }}
     >
       <img
@@ -1002,12 +1002,12 @@ const AgentsView: React.FC<AgentsViewProps> = ({
   return (
     <div
       data-skin-management-page="true"
-      className="relative z-10 flex-1 flex flex-col bg-[#F8F9FB] h-full"
+      className="relative z-10 flex-1 flex flex-col bg-background h-full"
     >
       {/* 白色内容区域 - 添加圆角，支持暗色模�?*/}
-      <div className="flex-1 flex flex-col bg-[#F8F9FB] dark:bg-[#0F1117] min-h-0 overflow-hidden">
+      <div className="flex-1 flex flex-col bg-background min-h-0 overflow-hidden">
         {/* Header - 添加背景色确保与内容区一�?*/}
-        <div className="draggable flex h-16 items-center justify-between px-4 shrink-0 bg-[#F8F9FB] dark:bg-[#0F1117]">
+        <div className="draggable flex h-16 items-center justify-between px-4 shrink-0 bg-background">
           <div className="flex items-center space-x-3 h-8">
             {isSidebarCollapsed && !isWindows && (
               <div className="non-draggable pl-[68px] flex items-center gap-1 translate-y-[-8px]">
@@ -1047,7 +1047,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
               <button
                 type="button"
                 onClick={() => setIsCreateOpen(true)}
-                className="px-[10px] py-[7px] text-[14px] font-normal leading-[22px] text-white bg-[#294AFB] hover:bg-[#1E3FD9] rounded-lg transition-colors flex items-center gap-2 whitespace-nowrap"
+                className="px-[10px] py-[7px] text-[14px] font-normal leading-[22px] text-white bg-primary hover:bg-primary-hover rounded-lg transition-colors flex items-center gap-2 whitespace-nowrap"
               >
                 <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
                   <path strokeLinecap="round" strokeLinejoin="round" d="M12 4v16m8-8H4" />
@@ -1058,7 +1058,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
               <button
                 type="button"
                 onClick={() => setIsCreateOpen(true)}
-                className="px-[10px] py-[7px] text-[14px] font-normal leading-[22px] text-white bg-[#294AFB] hover:bg-[#1E3FD9] rounded-lg transition-colors flex items-center gap-2 whitespace-nowrap"
+                className="px-[10px] py-[7px] text-[14px] font-normal leading-[22px] text-white bg-primary hover:bg-primary-hover rounded-lg transition-colors flex items-center gap-2 whitespace-nowrap"
               >
                 <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
                   <path strokeLinecap="round" strokeLinejoin="round" d="M12 4v16m8-8H4" />
@@ -1087,7 +1087,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
               <button
                 type="button"
                 onClick={() => scrollPrimaryTabs('left')}
-                className="shrink-0 flex flex-row items-center justify-center bg-white dark:bg-surface hover:bg-[#F7F8FA] transition-colors"
+                className="shrink-0 flex flex-row items-center justify-center bg-surface hover:bg-surface-raised transition-colors"
                 style={{
                   width: '20px',
                   height: '24px',
@@ -1104,7 +1104,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
                     height: '10px',
                     transform: 'rotate(90deg)',
                     opacity: 1,
-                    color: '#AAAAAA',
+                    color: 'var(--lobster-text-muted)',
                   }}
                   fill="none"
                   viewBox="0 0 24 24"
@@ -1149,8 +1149,8 @@ const AgentsView: React.FC<AgentsViewProps> = ({
                       }}
                       className={`flex items-center justify-center text-[14px] leading-[22px] rounded-md transition-colors shrink-0 whitespace-nowrap overflow-hidden text-ellipsis ${
                         activeTab === tabKey
-                          ? 'bg-white dark:bg-[#313640] text-[#191A1A] dark:text-white font-semibold'
-                          : 'bg-transparent text-secondary font-normal hover:text-[#244BFF]'
+                          ? 'bg-surface dark:bg-surface-raised text-foreground dark:text-white font-semibold'
+                          : 'bg-transparent text-secondary font-normal hover:text-primary-hover'
                       }`}
                       style={{ height: '32px', padding: '5px 10px' }}
                     >
@@ -1168,8 +1168,8 @@ const AgentsView: React.FC<AgentsViewProps> = ({
                   }}
                   className={`flex items-center justify-center text-[14px] leading-[22px] rounded-md transition-colors shrink-0 whitespace-nowrap overflow-hidden text-ellipsis ${
                     activeTab === 'myAgents'
-                      ? 'bg-white dark:bg-[#313640] text-[#191A1A] dark:text-white font-semibold'
-                      : 'bg-transparent text-secondary font-normal hover:text-[#244BFF]'
+                      ? 'bg-surface dark:bg-surface-raised text-foreground dark:text-white font-semibold'
+                      : 'bg-transparent text-secondary font-normal hover:text-primary-hover'
                   }`}
                   style={{ height: '32px', padding: '5px 10px' }}
                 >
@@ -1181,7 +1181,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
               <button
                 type="button"
                 onClick={() => scrollPrimaryTabs('right')}
-                className="shrink-0 flex flex-row items-center justify-center bg-white dark:bg-surface hover:bg-[#F7F8FA] transition-colors"
+                className="shrink-0 flex flex-row items-center justify-center bg-surface hover:bg-surface-raised transition-colors"
                 style={{
                   width: '20px',
                   height: '24px',
@@ -1198,7 +1198,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
                     height: '10px',
                     transform: 'rotate(-90deg)',
                     opacity: 1,
-                    color: '#AAAAAA',
+                    color: 'var(--lobster-text-muted)',
                   }}
                   fill="none"
                   viewBox="0 0 24 24"
@@ -1220,7 +1220,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
                 // 显示批量更新确认对话�?
                 setBatchUpdateConfirm({ show: true, count: updatableCount });
               }}
-              className="relative flex items-center justify-center gap-1 hover:bg-[rgba(41,74,251,0.1)] transition-colors"
+              className="relative flex items-center justify-center gap-1 hover:bg-primary/10 transition-colors"
               style={{
                 minWidth: '112px',
                 height: '36px',
@@ -1233,7 +1233,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
                   fontFamily: 'PingFang SC, PingFang SC',
                   fontWeight: 400,
                   fontSize: '14px',
-                  color: '#244BFF',
+                  color: 'var(--lobster-primary-hover)',
                   lineHeight: '20px',
                   whiteSpace: 'nowrap'
                 }}
@@ -1281,8 +1281,8 @@ const AgentsView: React.FC<AgentsViewProps> = ({
                     loadEmployeesBySearchRef.current(searchKeyword);
                   }
                 }}
-                className={`w-full h-9 pl-10 pr-10 text-sm bg-[rgba(5,19,62,0.06)] dark:bg-[#242830] text-foreground placeholder:text-muted rounded-[18px] border focus:outline-none focus:ring-0 transition-colors ${
-                  searchKeyword ? 'border-transparent' : 'border-transparent focus:border-[#294AFB]'
+                className={`w-full h-9 pl-10 pr-10 text-sm bg-[rgba(5,19,62,0.06)] dark:bg-surface-raised text-foreground placeholder:text-muted rounded-[18px] border focus:outline-none focus:ring-0 transition-colors ${
+                  searchKeyword ? 'border-transparent' : 'border-transparent focus:border-primary'
                 }`}
               />
               {/* 清空按钮 */}
@@ -1387,7 +1387,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
       {/* Batch Update Confirm Modal */}
       {batchUpdateConfirm.show && (
         <div className="absolute inset-0 flex items-center justify-center z-[999]" style={{ backgroundColor: 'rgba(0, 0, 0, 0.5)' }}>
-          <div className="bg-white dark:bg-[#1B1D27] rounded-2xl p-6 mx-4 shadow-xl" style={{ width: 'auto', minWidth: '400px', maxWidth: '90vw' }}>
+          <div className="bg-surface rounded-2xl p-6 mx-4 shadow-xl" style={{ width: 'auto', minWidth: '400px', maxWidth: '90vw' }}>
             <div className="flex gap-3">
               {/* 警告图标 */}
               <div
@@ -1444,13 +1444,13 @@ const AgentsView: React.FC<AgentsViewProps> = ({
                 className="flex items-center justify-center px-5 text-[14px] font-normal text-white rounded-lg transition-colors"
                 style={{
                   height: '36px',
-                  backgroundColor: '#294AFB'
+                  backgroundColor: 'var(--lobster-primary)'
                 }}
                 onMouseEnter={(e) => {
-                  e.currentTarget.style.backgroundColor = '#1E3FD9';
+                  e.currentTarget.style.backgroundColor = 'var(--lobster-primary-hover)';
                 }}
                 onMouseLeave={(e) => {
-                  e.currentTarget.style.backgroundColor = '#294AFB';
+                  e.currentTarget.style.backgroundColor = 'var(--lobster-primary)';
                 }}
               >
                 确定
@@ -1463,7 +1463,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
       {/* Single Update Confirm Modal */}
       {showUpdateConfirm && (
         <div className="absolute inset-0 flex items-center justify-center z-[999]" style={{ backgroundColor: 'rgba(0, 0, 0, 0.5)' }}>
-          <div className="bg-white dark:bg-[#1B1D27] rounded-2xl p-6 mx-4 shadow-xl" style={{ width: 'auto', minWidth: '400px', maxWidth: '90vw' }}>
+          <div className="bg-surface rounded-2xl p-6 mx-4 shadow-xl" style={{ width: 'auto', minWidth: '400px', maxWidth: '90vw' }}>
             <div className="flex gap-3">
               {/* 警告图标 */}
               <div
@@ -1520,13 +1520,13 @@ const AgentsView: React.FC<AgentsViewProps> = ({
                 className="flex items-center justify-center px-5 text-[14px] font-normal text-white rounded-lg transition-colors"
                 style={{
                   height: '36px',
-                  backgroundColor: '#294AFB'
+                  backgroundColor: 'var(--lobster-primary)'
                 }}
                 onMouseEnter={(e) => {
-                  e.currentTarget.style.backgroundColor = '#1E3FD9';
+                  e.currentTarget.style.backgroundColor = 'var(--lobster-primary-hover)';
                 }}
                 onMouseLeave={(e) => {
-                  e.currentTarget.style.backgroundColor = '#294AFB';
+                  e.currentTarget.style.backgroundColor = 'var(--lobster-primary)';
                 }}
               >
                 确定
@@ -1539,7 +1539,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
       {/* Success Modal */}
       {successModal.show && (
         <div className="absolute inset-0 flex items-center justify-center z-50" style={{ backgroundColor: 'rgba(0, 0, 0, 0.5)' }}>
-          <div className="bg-white dark:bg-[#1B1D27] rounded-2xl p-8 w-[400px] mx-4 shadow-xl relative">
+          <div className="bg-surface rounded-2xl p-8 w-[400px] mx-4 shadow-xl relative">
             {/* Close Button */}
             <button
               type="button"
@@ -1574,7 +1574,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
               <button
                 type="button"
                 onClick={() => handleUseEmployee(successModal.agentId)}
-                className="text-[14px] font-medium text-white bg-[#294AFB] hover:bg-[#1E3FD9] rounded-lg transition-colors mb-2"
+                className="text-[14px] font-medium text-white bg-primary hover:bg-primary-hover rounded-lg transition-colors mb-2"
                 style={{
                   width: '122px',
                   height: '36px',
@@ -1593,7 +1593,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
       {/* Error Modal */}
       {errorModal.show && (
         <div className="absolute inset-0 flex items-center justify-center z-50" style={{ backgroundColor: 'rgba(0, 0, 0, 0.5)' }}>
-          <div className="bg-white dark:bg-[#1B1D27] rounded-2xl p-8 w-[400px] mx-4 shadow-xl relative">
+          <div className="bg-surface rounded-2xl p-8 w-[400px] mx-4 shadow-xl relative">
             {/* Close Button */}
             <button
               type="button"
@@ -1628,7 +1628,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
               <button
                 type="button"
                 onClick={() => setErrorModal({ show: false, message: '' })}
-                className="text-[14px] font-medium text-white bg-[#294AFB] hover:bg-[#1E3FD9] rounded-lg transition-colors mb-2"
+                className="text-[14px] font-medium text-white bg-primary hover:bg-primary-hover rounded-lg transition-colors mb-2"
                 style={{
                   width: '122px',
                   height: '36px',
@@ -1729,16 +1729,16 @@ const MyAgentsTab: React.FC<MyAgentsTabProps> = ({
   const isDark = document.documentElement.classList.contains('dark');
 
   return (
-    <div className="flex h-full bg-[#F8F9FB] dark:bg-[#0F1117]">
+    <div className="flex h-full bg-background">
       {/* 左侧员工列表 - 1/4 宽度 */}
-      <div className="w-1/4 border-r border-border overflow-y-auto bg-[#F8F9FB] dark:bg-[#0F1117]">
+      <div className="w-1/4 border-r border-border overflow-y-auto bg-background">
         {agents.length === 0 ? (
           <div className="flex flex-col items-center justify-center py-16 px-4 text-center">
             <p className="text-secondary mb-4">还没有数字员工</p>
             <button
               type="button"
               onClick={onCreateNew}
-              className="px-[15px] py-[7px] text-[14px] font-normal leading-[22px] text-white bg-[#294AFB] hover:bg-[#1E3FD9] rounded-lg transition-colors flex items-center gap-2 whitespace-nowrap"
+              className="px-[15px] py-[7px] text-[14px] font-normal leading-[22px] text-white bg-primary hover:bg-primary-hover rounded-lg transition-colors flex items-center gap-2 whitespace-nowrap"
             >
               创建第一个员工
             </button>
@@ -1746,7 +1746,7 @@ const MyAgentsTab: React.FC<MyAgentsTabProps> = ({
         ) : (
           <div className="p-4">
             <div className="text-sm text-secondary mb-3 px-3">
-              数字员工 <span style={{ color: '#244BFF', fontWeight: 600 }}>{agents.length}</span> 个
+              数字员工 <span style={{ color: 'var(--lobster-primary-hover)', fontWeight: 600 }}>{agents.length}</span> 个
             </div>
             <div className="space-y-2">
               {sortedAgents.map((agent) => (
@@ -1779,7 +1779,7 @@ const MyAgentsTab: React.FC<MyAgentsTabProps> = ({
                   <div className="flex items-center gap-2 flex-1 min-w-0">
                     {isImageUrl(agent.icon) ? (
                       <div
-                        className="w-6 h-6 rounded-full relative overflow-hidden bg-white border border-white flex-shrink-0 transition-shadow"
+                        className="w-6 h-6 rounded-full relative overflow-hidden bg-surface border border-white flex-shrink-0 transition-shadow"
                         style={{ boxShadow: '0px 4px 10px 0px rgba(0, 0, 0, 0.1)' }}
                       >
                         <img
@@ -1794,7 +1794,7 @@ const MyAgentsTab: React.FC<MyAgentsTabProps> = ({
                       </div>
                     ) : (
                       <div
-                        className="w-6 h-6 rounded-full relative overflow-hidden bg-white border border-white flex-shrink-0 transition-shadow"
+                        className="w-6 h-6 rounded-full relative overflow-hidden bg-surface border border-white flex-shrink-0 transition-shadow"
                         style={{ boxShadow: '0px 4px 10px 0px rgba(0, 0, 0, 0.1)' }}
                       >
                         <img
@@ -1821,7 +1821,7 @@ const MyAgentsTab: React.FC<MyAgentsTabProps> = ({
       </div>
 
       {/* 右侧员工详情 - 3/4 宽度 */}
-      <div className="flex-1 overflow-hidden bg-[#F8F9FB] dark:bg-[#0F1117]">
+      <div className="flex-1 overflow-hidden bg-background">
         {selectedAgent ? (
           <AgentDetailPanel
             key={selectedAgent.id}
@@ -2149,11 +2149,11 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
   const renderIMToggle = (isOn: boolean) => (
     <div
       className={`relative w-9 h-5 rounded-full transition-colors ${
-        isOn ? 'bg-[#294AFB]' : 'bg-gray-300 dark:bg-gray-600'
+        isOn ? 'bg-primary' : 'bg-gray-300 dark:bg-gray-600'
       }`}
     >
       <div
-        className={`absolute top-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${
+        className={`absolute top-0.5 w-4 h-4 rounded-full bg-surface shadow transition-transform ${
           isOn ? 'translate-x-4' : 'translate-x-0.5'
         }`}
       />
@@ -2240,7 +2240,7 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
       <div className="px-6 pt-3 shrink-0">
         {/* 最上方：员工信息卡片（只读�?*/}
         <div
-          className="flex items-center justify-between p-3 rounded-2xl mb-3 bg-white dark:bg-[#1B1D27] border border-[#EAEAEA] dark:border-0"
+          className="flex items-center justify-between p-3 rounded-2xl mb-3 bg-surface border border-border dark:border-0"
           style={{
             gap: '48px'
           }}
@@ -2408,7 +2408,7 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
             onClick={() => setShowDeleteConfirm(true)}
             className="flex items-center justify-center w-[36px] h-[36px] rounded-lg cursor-pointer transition-colors bg-transparent"
             onMouseEnter={(e) => {
-              e.currentTarget.style.backgroundColor = '#294AFB';
+              e.currentTarget.style.backgroundColor = 'var(--lobster-primary)';
               const svg = e.currentTarget.querySelector('svg');
               if (svg) {
                 const path = svg.querySelector('path');
@@ -2432,7 +2432,7 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
           <button
             type="button"
             onClick={() => onSwitchAgent(agent.id, defaultPrefillPrompt ? { prefillPrompt: defaultPrefillPrompt } : undefined)}
-            className="flex items-center px-3 text-[14px] rounded-lg transition-colors bg-[#294AFB] text-white hover:bg-[#1E3FD9]"
+            className="flex items-center px-3 text-[14px] rounded-lg transition-colors bg-primary text-white hover:bg-primary-hover"
             style={{
               height: '36px',
               fontWeight: 500,
@@ -2448,7 +2448,7 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
       {/* 删除确认弹框 */}
       {showDeleteConfirm && createPortal(
         <div className="fixed inset-0 flex items-center justify-center z-[999]" style={{ backgroundColor: 'rgba(0, 0, 0, 0.5)' }}>
-          <div className="bg-white dark:bg-[#1B1D27] rounded-2xl p-6 mx-4 shadow-xl" style={{ width: 'auto', minWidth: '400px', maxWidth: '90vw' }}>
+          <div className="bg-surface rounded-2xl p-6 mx-4 shadow-xl" style={{ width: 'auto', minWidth: '400px', maxWidth: '90vw' }}>
             <div className="flex gap-3">
               {/* 警告图标 */}
               <div
@@ -2505,13 +2505,13 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
                 className="flex items-center justify-center px-5 text-[14px] font-normal text-white rounded-lg transition-colors"
                 style={{
                   height: '36px',
-                  backgroundColor: '#294AFB'
+                  backgroundColor: 'var(--lobster-primary)'
                 }}
                 onMouseEnter={(e) => {
-                  e.currentTarget.style.backgroundColor = '#1E3FD9';
+                  e.currentTarget.style.backgroundColor = 'var(--lobster-primary-hover)';
                 }}
                 onMouseLeave={(e) => {
-                  e.currentTarget.style.backgroundColor = '#294AFB';
+                  e.currentTarget.style.backgroundColor = 'var(--lobster-primary)';
                 }}
               >
                 确定
@@ -2531,7 +2531,7 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
             type="button"
             onClick={() => setActiveTab('basic')}
             className={`pb-3 flex-1 whitespace-nowrap text-[14px] leading-[24px] transition-colors relative ${
-              activeTab === 'basic' ? 'font-semibold text-[#191A1A] dark:text-white' : 'font-normal text-secondary hover:text-foreground'
+              activeTab === 'basic' ? 'font-semibold text-foreground dark:text-white' : 'font-normal text-secondary hover:text-foreground'
             }`}
           >
             基础信息
@@ -2550,7 +2550,7 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
               setActiveTab('skills');
             }}
             className={`pb-3 flex-1 whitespace-nowrap text-[14px] leading-[24px] transition-colors relative ${
-              activeTab === 'skills' ? 'font-semibold text-[#191A1A] dark:text-white' : 'font-normal text-secondary hover:text-foreground'
+              activeTab === 'skills' ? 'font-semibold text-foreground dark:text-white' : 'font-normal text-secondary hover:text-foreground'
             }`}
           >
             技能
@@ -2562,7 +2562,7 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
             type="button"
             onClick={() => setActiveTab('settings')}
             className={`pb-3 flex-1 whitespace-nowrap text-[14px] leading-[24px] transition-colors relative ${
-              activeTab === 'settings' ? 'font-semibold text-[#191A1A] dark:text-white' : 'font-normal text-secondary hover:text-foreground'
+              activeTab === 'settings' ? 'font-semibold text-foreground dark:text-white' : 'font-normal text-secondary hover:text-foreground'
             }`}
           >
             设定
@@ -2574,7 +2574,7 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
             type="button"
             onClick={() => setActiveTab('im')}
             className={`pb-3 flex-1 whitespace-nowrap text-[14px] leading-[24px] transition-colors relative ${
-              activeTab === 'im' ? 'font-semibold text-[#191A1A] dark:text-white' : 'font-normal text-secondary hover:text-foreground'
+              activeTab === 'im' ? 'font-semibold text-foreground dark:text-white' : 'font-normal text-secondary hover:text-foreground'
             }`}
           >
             IM机器人
@@ -2599,11 +2599,11 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
                 type="text"
                 value={editedName}
                 onChange={(e) => setEditedName(e.target.value)}
-                className="w-full px-4 py-2 pr-16 h-10 text-[14px] rounded-lg focus:outline-none focus:ring-2 focus:ring-primary placeholder-muted bg-white dark:bg-[#1B1D27] border-none text-foreground"
+                className="w-full px-4 py-2 pr-16 h-10 text-[14px] rounded-lg focus:outline-none focus:ring-2 focus:ring-primary placeholder-muted bg-surface border-none text-foreground"
                 placeholder="请输入数字员工名称"
                 maxLength={20}
               />
-              <div className="absolute text-xs pointer-events-none" style={{ right: '16px', bottom: '10px', color: '#9EADB9' }}>
+              <div className="absolute text-xs pointer-events-none" style={{ right: '16px', bottom: '10px', color: 'var(--lobster-text-muted)' }}>
                 {editedName.length}/20
               </div>
             </div>
@@ -2619,11 +2619,11 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
                 value={editedDescription}
                 onChange={(e) => setEditedDescription(e.target.value)}
                 rows={2}
-                className="w-full px-4 py-2 pb-8 pr-16 text-[14px] rounded-lg focus:outline-none focus:ring-2 focus:ring-primary resize-none placeholder-muted bg-white dark:bg-[#1B1D27] border-none text-foreground"
+                className="w-full px-4 py-2 pb-8 pr-16 text-[14px] rounded-lg focus:outline-none focus:ring-2 focus:ring-primary resize-none placeholder-muted bg-surface border-none text-foreground"
                 placeholder="请输入数字员工描述"
                 maxLength={100}
               />
-              <div className="absolute text-xs bg-surface-raised px-2 py-1 rounded" style={{ right: '8px', bottom: '12px', color: '#9EADB9', zIndex: 10 }}>
+              <div className="absolute text-xs bg-surface-raised px-2 py-1 rounded" style={{ right: '8px', bottom: '12px', color: 'var(--lobster-text-muted)', zIndex: 10 }}>
                 {editedDescription.length}/100
               </div>
             </div>
@@ -2640,7 +2640,7 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
               <button
                 type="button"
                 onClick={() => setIsModelDropdownOpen(!isModelDropdownOpen)}
-                className="w-full px-4 py-2 h-10 text-[14px] rounded-lg focus:outline-none focus:ring-2 focus:ring-primary cursor-pointer flex items-center justify-between bg-white dark:bg-[#1B1D27] border-none"
+                className="w-full px-4 py-2 h-10 text-[14px] rounded-lg focus:outline-none focus:ring-2 focus:ring-primary cursor-pointer flex items-center justify-between bg-surface border-none"
               >
                 <span className="text-foreground">
                   {selectedModelLabel}
@@ -2651,7 +2651,7 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
               </button>
 
               {isModelDropdownOpen && (
-                <div className="absolute bottom-full mb-1 w-full bg-white dark:bg-surface rounded-xl shadow-lg z-50 border border-border overflow-hidden">
+                <div className="absolute bottom-full mb-1 w-full bg-surface rounded-xl shadow-lg z-50 border border-border overflow-hidden">
                   <div className="max-h-64 overflow-y-auto">
                     {textModels.map((m) => {
                       const modelRef = toOpenClawModelRef(m);
@@ -2696,7 +2696,7 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
                 onClick={() => {
                   setShowFolderMenu(!showFolderMenu);
                 }}
-                className="px-4 py-2 text-[14px] rounded-lg focus:outline-none cursor-pointer flex items-center bg-white dark:bg-[#1B1D27] border-none"
+                className="px-4 py-2 text-[14px] rounded-lg focus:outline-none cursor-pointer flex items-center bg-surface border-none"
               >
                 <FolderIcon className="h-4 w-4 shrink-0" />
                 <span className="min-w-0 truncate pl-4 pr-6 text-foreground">
@@ -2777,7 +2777,7 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
               onClick={() => setSettingsSubTab('systemPrompt')}
               className={`flex items-center justify-center px-5 text-[14px] leading-[22px] rounded-md transition-colors ${
                 settingsSubTab === 'systemPrompt'
-                  ? 'bg-white dark:bg-[#313640] text-[#191A1A] dark:text-white font-semibold'
+                  ? 'bg-surface dark:bg-surface-raised text-foreground dark:text-white font-semibold'
                   : 'bg-transparent text-secondary font-normal'
               }`}
               style={{ height: '32px' }}
@@ -2789,7 +2789,7 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
               onClick={() => setSettingsSubTab('identity')}
               className={`flex items-center justify-center px-5 text-[14px] leading-[22px] rounded-md transition-colors ${
                 settingsSubTab === 'identity'
-                  ? 'bg-white dark:bg-[#313640] text-[#191A1A] dark:text-white font-semibold'
+                  ? 'bg-surface dark:bg-surface-raised text-foreground dark:text-white font-semibold'
                   : 'bg-transparent text-secondary font-normal'
               }`}
               style={{ height: '32px' }}
@@ -2813,12 +2813,12 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
                 <textarea
                   value={editedSystemPrompt}
                   onChange={(e) => setEditedSystemPrompt(e.target.value)}
-                  className="w-full px-4 py-3 pb-10 text-[14px] rounded-lg focus:outline-none focus:ring-2 focus:ring-primary resize-none bg-white dark:bg-[#1B1D27] border-none text-foreground"
+                  className="w-full px-4 py-3 pb-10 text-[14px] rounded-lg focus:outline-none focus:ring-2 focus:ring-primary resize-none bg-surface border-none text-foreground"
                   placeholder="请输入系统提示词"
                   maxLength={10000}
                   style={{ height: '305px' }}
                 />
-                <div className="absolute text-xs bg-surface-raised px-2 py-1 rounded" style={{ right: '8px', bottom: '12px', color: '#9EADB9', zIndex: 10 }}>
+                <div className="absolute text-xs bg-surface-raised px-2 py-1 rounded" style={{ right: '8px', bottom: '12px', color: 'var(--lobster-text-muted)', zIndex: 10 }}>
                   {editedSystemPrompt.length}/10000
                 </div>
               </>
@@ -2827,12 +2827,12 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
                 <textarea
                   value={editedIdentity}
                   onChange={(e) => setEditedIdentity(e.target.value)}
-                  className="w-full px-4 py-3 pb-10 text-[14px] rounded-lg focus:outline-none focus:ring-2 focus:ring-primary resize-none bg-white dark:bg-[#1B1D27] border-none text-foreground"
+                  className="w-full px-4 py-3 pb-10 text-[14px] rounded-lg focus:outline-none focus:ring-2 focus:ring-primary resize-none bg-surface border-none text-foreground"
                   placeholder="请输入员工身份描述"
                   style={{ height: '305px' }}
                   maxLength={10000}
                 />
-                <div className="absolute text-xs bg-surface-raised px-2 py-1 rounded" style={{ right: '8px', bottom: '12px', color: '#9EADB9', zIndex: 10 }}>
+                <div className="absolute text-xs bg-surface-raised px-2 py-1 rounded" style={{ right: '8px', bottom: '12px', color: 'var(--lobster-text-muted)', zIndex: 10 }}>
                   {editedIdentity.length}/10000
                 </div>
               </>
@@ -2930,7 +2930,7 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
                     onClick={() => configured && handleToggleIMBinding(platform)}
                     onMouseEnter={(e) => {
                       if (configured) {
-                        e.currentTarget.style.borderColor = '#244BFF';
+                        e.currentTarget.style.borderColor = 'var(--lobster-primary-hover)';
                         e.currentTarget.style.boxShadow = '0px 0px 10px 0px rgba(36, 75, 255, 0.2)';
                       }
                     }}
@@ -2975,7 +2975,7 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
 
       {/* 底部操作按钮 - 固定层，不随内容滚动 */}
       {(activeTab === 'basic' || activeTab === 'settings') && (
-        <div className="flex justify-end border-t border-border bg-[#F8F9FB] dark:bg-[#0F1117]" style={{ gap: '10px', padding: '12px 24px' }}>
+        <div className="flex justify-end border-t border-border bg-background" style={{ gap: '10px', padding: '12px 24px' }}>
           <button
             type="button"
             onClick={handleCancel}
@@ -3002,16 +3002,16 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
             className="flex items-center justify-center px-5 text-[14px] font-normal text-white rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
             style={{
               height: '36px',
-              backgroundColor: '#294AFB'
+              backgroundColor: 'var(--lobster-primary)'
             }}
             onMouseEnter={(e) => {
               if (!e.currentTarget.disabled) {
-                e.currentTarget.style.backgroundColor = '#1E3FD9';
+                e.currentTarget.style.backgroundColor = 'var(--lobster-primary-hover)';
               }
             }}
             onMouseLeave={(e) => {
               if (!e.currentTarget.disabled) {
-                e.currentTarget.style.backgroundColor = '#294AFB';
+                e.currentTarget.style.backgroundColor = 'var(--lobster-primary)';
               }
             }}
           >
@@ -3212,8 +3212,8 @@ const CategoryTabs = React.memo<{
                 onClick={(event) => handleCategoryClick(event, category.id)}
                 className={`relative px-3 pb-2 pt-1 text-[14px] leading-6 whitespace-nowrap transition-colors shrink-0 ${
                   selectedCategoryId === category.id
-                    ? 'text-[#191A1A] dark:text-white'
-                    : 'text-secondary hover:text-[#244BFF]'
+                    ? 'text-foreground dark:text-white'
+                    : 'text-secondary hover:text-primary-hover'
                 }`}
                 style={{
                   fontWeight: selectedCategoryId === category.id ? 600 : 400
@@ -3605,7 +3605,7 @@ const MarketTab: React.FC<MarketTabProps> = ({
                               e.stopPropagation();
                               onShowUpdateConfirm({ show: true, employeeId: employee.id, employeeName: employee.name });
                             }}
-                            className="flex items-center justify-center text-[#294AFB] font-medium transition-all"
+                            className="flex items-center justify-center text-primary font-medium transition-all"
                             style={{
                               width: '56px',
                               height: '32px',
@@ -3623,7 +3623,7 @@ const MarketTab: React.FC<MarketTabProps> = ({
                           >
                             <span
                                 className="relative flex-1 min-w-0 truncate after:content-[''] after:absolute after:top-[2px] after:left-full after:ml-[2px] after:h-2 after:w-2 after:rounded-full after:bg-[#F00E0E] after:border after:border-white"
-                                style={{ fontSize: '14px', lineHeight: '22px', color: '#294AFB' }}
+                                style={{ fontSize: '14px', lineHeight: '22px', color: 'var(--lobster-primary)' }}
                               >
                               更新
                               {/* 红点 - 向下移动贴着"�?字的"�?的撇那一�?*/}
@@ -3639,7 +3639,7 @@ const MarketTab: React.FC<MarketTabProps> = ({
                                 handleUseInstalledAgent(agent);
                               }
                             }}
-                            className="flex items-center justify-center shrink-0 bg-[#294AFB]/[0.12] dark:bg-surface hover:bg-[#294AFB] dark:hover:bg-[#294AFB] text-[#294AFB] hover:text-white dark:border dark:border-[#294AFB] font-medium leading-[22px] transition-all rounded-[8px] px-[8px] h-[26px]"
+                            className="flex items-center justify-center shrink-0 bg-primary/[0.12] dark:bg-surface hover:bg-primary dark:hover:bg-primary text-primary hover:text-white dark:border dark:border-primary font-medium leading-[22px] transition-all rounded-[8px] px-[8px] h-[26px]"
                             style={{ gap: '2px' }}
                           >
                             <span style={{ fontSize: '12px', lineHeight: '22px' }}>使用</span>
@@ -3655,7 +3655,7 @@ const MarketTab: React.FC<MarketTabProps> = ({
                               handleUseInstalledAgent(agent);
                             }
                           }}
-                          className="flex items-center justify-center shrink-0 bg-[#294AFB]/[0.12] dark:bg-surface hover:bg-[#294AFB] dark:hover:bg-[#294AFB] text-[#294AFB] hover:text-white dark:border dark:border-[#294AFB] font-medium leading-[22px] transition-all rounded-[8px] px-[8px] h-[26px]"
+                          className="flex items-center justify-center shrink-0 bg-primary/[0.12] dark:bg-surface hover:bg-primary dark:hover:bg-primary text-primary hover:text-white dark:border dark:border-primary font-medium leading-[22px] transition-all rounded-[8px] px-[8px] h-[26px]"
                           style={{ gap: '2px' }}
                         >
                           <span style={{ fontSize: '12px', lineHeight: '22px' }}>使用</span>
@@ -3675,7 +3675,7 @@ const MarketTab: React.FC<MarketTabProps> = ({
                             e.stopPropagation();
                             handleHireEmployee(employee, employee.defaultModel);
                           }}
-                          className="flex items-center justify-center shrink-0 bg-[#294AFB]/[0.12] dark:bg-surface hover:bg-[#294AFB] dark:hover:bg-[#294AFB] text-[#294AFB] hover:text-white dark:border dark:border-[#294AFB] font-medium leading-[22px] transition-all rounded-[8px] px-[8px] h-[26px]"
+                          className="flex items-center justify-center shrink-0 bg-primary/[0.12] dark:bg-surface hover:bg-primary dark:hover:bg-primary text-primary hover:text-white dark:border dark:border-primary font-medium leading-[22px] transition-all rounded-[8px] px-[8px] h-[26px]"
                           style={{
                             gap: '2px'
                           }}
@@ -3729,7 +3729,7 @@ const MarketTab: React.FC<MarketTabProps> = ({
 
       {errorModal.show && (
         <div className="absolute inset-0 flex items-center justify-center z-50" style={{ backgroundColor: 'rgba(0, 0, 0, 0.5)' }}>
-          <div className="bg-white dark:bg-[#1B1D27] rounded-2xl p-8 w-[400px] mx-4 shadow-xl relative">
+          <div className="bg-surface rounded-2xl p-8 w-[400px] mx-4 shadow-xl relative">
             <button
               type="button"
               onClick={() => setErrorModal({ show: false, message: '' })}
@@ -3761,7 +3761,7 @@ const MarketTab: React.FC<MarketTabProps> = ({
               <button
                 type="button"
                 onClick={() => setErrorModal({ show: false, message: '' })}
-                className="text-[14px] font-medium text-white bg-[#294AFB] hover:bg-[#1E3FD9] rounded-lg transition-colors mb-2"
+                className="text-[14px] font-medium text-white bg-primary hover:bg-primary-hover rounded-lg transition-colors mb-2"
                 style={{
                   width: '122px',
                   height: '36px',
@@ -3802,7 +3802,7 @@ const EmployeeDetailPanel: React.FC<EmployeeDetailPanelProps> = ({ employee, onH
   return (
     <div className="w-[520px] max-h-[80vh] bg-surface rounded-2xl overflow-hidden flex flex-col">
       {/* Close Button - 单独一行，右上�?*/}
-      <div className="flex justify-end px-5 pt-4 bg-white dark:bg-[#1B1D27]">
+      <div className="flex justify-end px-5 pt-4 bg-surface">
         <button
           type="button"
           onClick={onClose}
@@ -3835,7 +3835,7 @@ const EmployeeDetailPanel: React.FC<EmployeeDetailPanelProps> = ({ employee, onH
               <button
                 type="button"
                 onClick={() => onHire(employee, selectedModel)}
-                className="flex items-center justify-center gap-1 text-[14px] font-medium text-white bg-[#294AFB] hover:bg-[#1E3FD9] rounded-lg transition-colors w-[66px] h-[36px] shrink-0"
+                className="flex items-center justify-center gap-1 text-[14px] font-medium text-white bg-primary hover:bg-primary-hover rounded-lg transition-colors w-[66px] h-[36px] shrink-0"
               >
                 <span>添加</span>
               </button>
@@ -3852,7 +3852,7 @@ const EmployeeDetailPanel: React.FC<EmployeeDetailPanelProps> = ({ employee, onH
                 <button
                   type="button"
                   onClick={() => onUse(employee.id)}
-                  className="flex items-center justify-center gap-1 text-[14px] font-medium text-white bg-[#294AFB] hover:bg-[#1E3FD9] rounded-lg transition-colors w-[66px] h-[36px] shrink-0"
+                  className="flex items-center justify-center gap-1 text-[14px] font-medium text-white bg-primary hover:bg-primary-hover rounded-lg transition-colors w-[66px] h-[36px] shrink-0"
                 >
                   <span>去使用</span>
                 </button>
@@ -3876,7 +3876,7 @@ const EmployeeDetailPanel: React.FC<EmployeeDetailPanelProps> = ({ employee, onH
       </div>
 
       {/* Content */}
-      <div className="px-7 pb-7 space-y-5 overflow-y-auto flex-1 dark:bg-[#1B1D27]">
+      <div className="px-7 pb-7 space-y-5 overflow-y-auto flex-1 dark:bg-surface">
         {/* 描述 */}
         <div className="bg-surface-raised rounded-xl p-4">
           <h3 className="text-[15px] font-semibold text-foreground mb-1">描述</h3>

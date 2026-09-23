@@ -26,7 +26,7 @@ const AgentAvatar: React.FC<AgentAvatarProps> = ({
 }) => {
   return (
     <div
-      className={`rounded-full relative overflow-hidden bg-white border-2 border-white flex-shrink-0 transition-shadow ${className}`}
+      className={`rounded-full relative overflow-hidden bg-surface border-2 border-white flex-shrink-0 transition-shadow ${className}`}
       style={{
         width: size,
         height: size,

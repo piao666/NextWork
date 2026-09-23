@@ -102,7 +102,7 @@ const AvatarPicker: React.FC<AvatarPickerProps> = ({
       {isImageUrl(currentAvatar) ? (
         <div
           ref={avatarRef}
-          className={`${sizeClasses[size]} rounded-full relative overflow-hidden bg-white p-[2px] transition-shadow`}
+          className={`${sizeClasses[size]} rounded-full relative overflow-hidden bg-surface p-[2px] transition-shadow`}
           style={{
             boxShadow: '0px 4px 10px 0px rgba(0, 0, 0, 0.1)'
           }}
@@ -194,7 +194,7 @@ const AvatarPicker: React.FC<AvatarPickerProps> = ({
                   setShowPicker(false);
                   setIsHovering(false);
                 }}
-                className="w-16 h-16 rounded-full relative overflow-hidden bg-white p-[2px] transition-shadow flex-shrink-0"
+                className="w-16 h-16 rounded-full relative overflow-hidden bg-surface p-[2px] transition-shadow flex-shrink-0"
                 style={{ boxShadow: '0px 4px 10px 0px rgba(0, 0, 0, 0.1)' }}
               >
                 <img

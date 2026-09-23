@@ -34,7 +34,7 @@ interface SkillTooltip {
 }
 
 const customSkillIconColors = [
-  { backgroundColor: 'rgba(41, 74, 251, 0.1)', color: '#294AFB' },
+  { backgroundColor: 'rgba(41, 74, 251, 0.1)', color: 'var(--lobster-primary)' },
   { backgroundColor: 'rgba(13, 149, 97, 0.1)', color: '#0D9561' },
   { backgroundColor: 'rgba(243, 127, 19, 0.1)', color: '#F37F13' },
   { backgroundColor: 'rgba(243, 127, 19, 0.1)', color: '#F37F13' },
@@ -169,26 +169,26 @@ const SkillsPopover: React.FC<SkillsPopoverProps> = ({
       <div
         ref={popoverRef}
         data-skill-popover
-        className={`${popoverPositionClassName} flex h-[474px] w-[320px] flex-col rounded-xl border-[0.5px] border-[#EAEAEA] bg-white px-2 py-3 shadow-[0_4px_12px_0_rgba(0,0,0,0.08)] dark:border-border dark:bg-surface`}
+        className={`${popoverPositionClassName} flex h-[474px] w-[320px] flex-col rounded-xl border-[0.5px] border-border bg-surface px-2 py-3 shadow-[0_4px_12px_0_rgba(0,0,0,0.08)] dark:border-border dark:bg-surface`}
         role="menu"
         onMouseEnter={onMouseEnter}
         onMouseLeave={onMouseLeave}
       >
         <div className="relative h-8 w-[304px] shrink-0">
-          <SearchIcon className="absolute left-2 top-1/2 h-4 w-4 -translate-y-1/2 text-[#868686] dark:text-secondary" />
+          <SearchIcon className="absolute left-2 top-1/2 h-4 w-4 -translate-y-1/2 text-secondary" />
           <input
             ref={searchInputRef}
             type="text"
             placeholder={i18nService.t('searchSkills')}
             value={searchQuery}
             onChange={event => setSearchQuery(event.target.value)}
-            className="h-8 w-full rounded-lg border-0 bg-[rgba(225,227,232,0.5)] py-0 pl-8 pr-3 text-sm text-[#181818] placeholder:text-[#868686] focus:outline-none focus:ring-0 dark:bg-white/[0.08] dark:text-foreground dark:placeholder:text-secondary"
+            className="h-8 w-full rounded-lg border-0 bg-surface-raised py-0 pl-8 pr-3 text-sm text-foreground placeholder:text-secondary focus:outline-none focus:ring-0  dark:text-foreground dark:placeholder:text-secondary"
           />
         </div>
 
         <div className="mt-1.5 min-h-0 flex-1 overflow-x-hidden overflow-y-auto">
           {filteredSkills.length === 0 ? (
-            <div className="px-4 py-6 text-center text-sm text-[#868686] dark:text-secondary">
+            <div className="px-4 py-6 text-center text-sm text-secondary">
               {i18nService.t('noSkillsAvailable')}
             </div>
           ) : (
@@ -224,7 +224,7 @@ const SkillsPopover: React.FC<SkillsPopoverProps> = ({
                 >
                   <button
                     onClick={() => handleSelectSkill(skill)}
-                    className={`flex h-[50px] w-full items-start gap-3 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-white/[0.08] ${
+                    className={`flex h-[50px] w-full items-start gap-3 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-surface-raised  ${
                       isActive ? 'bg-[rgba(41,74,251,0.1)] dark:bg-primary/15' : ''
                     }`}
                   >
@@ -239,15 +239,15 @@ const SkillsPopover: React.FC<SkillsPopoverProps> = ({
                         : (nameParts.en.trim().charAt(0) || skill.name.trim().charAt(0)).toUpperCase()}
                     </span>
                     <span className="min-w-0 flex-1">
-                      <span className="block truncate text-sm font-medium leading-5 text-[#181818] dark:text-foreground">
+                      <span className="block truncate text-sm font-medium leading-5 text-foreground">
                         {nameParts.en}
                       </span>
-                      <span className="mt-0.5 block truncate text-xs leading-4 text-[#868686] dark:text-secondary">
+                      <span className="mt-0.5 block truncate text-xs leading-4 text-secondary">
                         {secondaryText}
                       </span>
                     </span>
                     {isActive && (
-                      <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded bg-[#294AFB]">
+                      <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded bg-primary">
                         <CheckIcon className="h-3 w-3 text-white" strokeWidth={3} />
                       </span>
                     )}
@@ -258,13 +258,13 @@ const SkillsPopover: React.FC<SkillsPopoverProps> = ({
           )}
         </div>
 
-        <div className="mt-4 shrink-0 border-t border-[#EAEAEA] pt-1 dark:border-border">
+        <div className="mt-4 shrink-0 border-t border-border pt-1 dark:border-border">
           <button
             onClick={handleManageSkills}
-            className="flex h-8 w-[304px] items-center gap-2 rounded-lg px-2 py-1.5 text-sm leading-5 text-[#181818] transition-colors hover:bg-[rgba(225,227,232,0.5)] dark:text-foreground dark:hover:bg-white/[0.08]"
+            className="flex h-8 w-[304px] items-center gap-2 rounded-lg px-2 py-1.5 text-sm leading-5 text-foreground transition-colors hover:bg-surface-raised dark:text-foreground "
           >
             <i
-              className="iconfont icon-Nw_icon_jinengguanli flex h-4 w-4 shrink-0 items-center justify-center text-[#181818] dark:text-foreground"
+              className="iconfont icon-Nw_icon_jinengguanli flex h-4 w-4 shrink-0 items-center justify-center text-foreground"
               style={{ fontSize: 16, lineHeight: 1 }}
               aria-hidden="true"
             />
@@ -276,17 +276,17 @@ const SkillsPopover: React.FC<SkillsPopoverProps> = ({
       {skillTooltip && createPortal(
         <div
           role="tooltip"
-          className="pointer-events-none fixed z-[10001] w-[300px] overflow-y-auto rounded-2xl border-[0.5px] border-[#EAEAEA] bg-white p-3 shadow-[0_4px_12px_0_rgba(0,0,0,0.08)] dark:border-border dark:bg-surface"
+          className="pointer-events-none fixed z-[10001] w-[300px] overflow-y-auto rounded-2xl border-[0.5px] border-border bg-surface p-3 shadow-[0_4px_12px_0_rgba(0,0,0,0.08)] dark:border-border dark:bg-surface"
           style={{
             left: skillTooltip.left,
             top: skillTooltip.top,
             maxHeight: window.innerHeight - skillTooltip.top - 8,
           }}
         >
-          <div className="truncate text-sm font-medium leading-5 text-[#181818] dark:text-foreground">
+          <div className="truncate text-sm font-medium leading-5 text-foreground">
             {skillTooltip.nameEn}
           </div>
-          <div className="mt-0.5 break-words text-xs leading-4 text-[#868686] dark:text-secondary">
+          <div className="mt-0.5 break-words text-xs leading-4 text-secondary">
             {[skillTooltip.nameZh, skillTooltip.description].filter(Boolean).join(' / ')}
           </div>
         </div>,

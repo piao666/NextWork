@@ -97,14 +97,14 @@ const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
 
         {isDownloading && (
           <div className="mt-4">
-            <div className="h-2 rounded-full bg-[#294AFB]/20 overflow-hidden">
+            <div className="h-2 rounded-full bg-primary/20 overflow-hidden">
               {percent != null ? (
                 <div
-                  className="h-full bg-[#294AFB] rounded-full transition-all duration-300"
+                  className="h-full bg-primary rounded-full transition-all duration-300"
                   style={{ width: `${percent}%` }}
                 />
               ) : (
-                <div className="h-full bg-[#294AFB]/60 rounded-full animate-pulse" style={{ width: '100%' }} />
+                <div className="h-full bg-primary/60 rounded-full animate-pulse" style={{ width: '100%' }} />
               )}
             </div>
 
@@ -142,7 +142,7 @@ const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
           <button
             type="button"
             onClick={onConfirm}
-            className="px-3 py-1.5 text-sm rounded-lg bg-[#294AFB] text-white hover:bg-[#1E3FD9] transition-colors"
+            className="px-3 py-1.5 text-sm rounded-lg bg-primary text-white hover:bg-primary-hover transition-colors"
           >
             {confirmLabel}
           </button>
@@ -173,7 +173,7 @@ const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
           <button
             type="button"
             onClick={onConfirm}
-            className="px-3 py-1.5 text-sm rounded-lg bg-[#294AFB] text-white hover:bg-[#1E3FD9] transition-colors"
+            className="px-3 py-1.5 text-sm rounded-lg bg-primary text-white hover:bg-primary-hover transition-colors"
           >
             {confirmLabel}
           </button>
@@ -183,7 +183,7 @@ const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
       {isInstalling && (
         <div className="px-5 pb-5 flex flex-col items-center gap-3">
           <svg
-            className="animate-spin h-8 w-8 text-[#294AFB]"
+            className="animate-spin h-8 w-8 text-primary"
             xmlns="http://www.w3.org/2000/svg"
             fill="none"
             viewBox="0 0 24 24"
@@ -209,7 +209,7 @@ const AppUpdateModal: React.FC<AppUpdateModalProps> = ({
           <button
             type="button"
             onClick={onRetry}
-            className="px-3 py-1.5 text-sm rounded-lg bg-[#294AFB] text-white hover:bg-[#1E3FD9] transition-colors"
+            className="px-3 py-1.5 text-sm rounded-lg bg-primary text-white hover:bg-primary-hover transition-colors"
           >
             {confirmLabel}
           </button>

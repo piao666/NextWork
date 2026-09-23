@@ -193,12 +193,12 @@ const AppUpdateCard: React.FC<AppUpdateCardProps> = ({
           <span className="min-w-0 truncate text-sm font-semibold leading-5 text-foreground">
             {title}
           </span>
-          <span className="shrink-0 text-xs leading-4 text-secondary dark:text-[#8B8FA4]">v{latestVersion}</span>
+          <span className="shrink-0 text-xs leading-4 text-secondary">v{latestVersion}</span>
         </div>
         <button
           type="button"
           onClick={handleCollapse}
-          className="-mr-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-secondary transition-colors hover:bg-black/[0.04] hover:text-foreground dark:hover:bg-white/[0.06]"
+          className="-mr-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-secondary transition-colors hover:bg-surface-raised hover:text-foreground "
           aria-label={i18nService.t('collapse')}
           title={i18nService.t('collapse')}
         >

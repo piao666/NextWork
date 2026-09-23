@@ -22,12 +22,12 @@ const MyAgentSidebarHeader: React.FC<MyAgentSidebarHeaderProps> = ({
       <button
         type="button"
         onClick={onToggleExpanded}
-        className="flex h-full min-w-0 flex-1 items-center gap-1 rounded-lg pl-2 text-left text-[12px] text-[#181818] transition-colors hover:bg-[rgba(225,227,232,0.5)] dark:text-white dark:hover:bg-[rgba(255,255,255,0.08)]"
+        className="flex h-full min-w-0 flex-1 items-center gap-1 rounded-lg pl-2 text-left text-[12px] text-foreground transition-colors hover:bg-surface-raised dark:text-white hover:bg-surface-raised"
         aria-expanded={isExpanded}
       >
         <span className="truncate">{i18nService.t('myAgentSidebarTitle')}</span>
         <ChevronDownIcon
-          className={`h-3.5 w-3.5 shrink-0 text-[#797979] transition-transform ${isExpanded ? '' : '-rotate-90'}`}
+          className={`h-3.5 w-3.5 shrink-0 text-secondary transition-transform ${isExpanded ? '' : '-rotate-90'}`}
           aria-hidden="true"
         />
       </button>
@@ -43,7 +43,7 @@ const MyAgentSidebarHeader: React.FC<MyAgentSidebarHeaderProps> = ({
             <button
               type="button"
               onClick={onCreateAgent}
-              className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-secondary transition-colors hover:bg-black/[0.04] hover:text-foreground dark:hover:bg-white/[0.06]"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-secondary transition-colors hover:bg-surface-raised hover:text-foreground "
               aria-label={i18nService.t('createNewAgent')}
             >
               <PlusIcon className="h-4 w-4" />

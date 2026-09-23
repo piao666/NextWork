@@ -28,7 +28,7 @@ const SidebarTaskFilterButton: React.FC<SidebarTaskFilterButtonProps> = ({
       className={`relative inline-flex h-8 w-8 items-center justify-center rounded-lg transition-colors ${
         isActive
           ? 'bg-blue-500/10 text-blue-500'
-          : 'text-secondary hover:bg-black/[0.03] dark:hover:bg-white/[0.04]'
+          : 'text-secondary hover:bg-surface-raised'
       } ${className}`}
       aria-label={label}
       aria-pressed={isActive}

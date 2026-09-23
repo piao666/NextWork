@@ -650,11 +650,11 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
   const renderToggle = (isOn: boolean) => (
     <div
       className={`relative w-9 h-5 rounded-full transition-colors ${
-        isOn ? 'bg-[#294AFB]' : 'bg-gray-300 dark:bg-gray-600'
+        isOn ? 'bg-primary' : 'bg-gray-300 dark:bg-gray-600'
       }`}
     >
       <div
-        className={`absolute top-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${
+        className={`absolute top-0.5 w-4 h-4 rounded-full bg-surface shadow transition-transform ${
           isOn ? 'translate-x-4' : 'translate-x-0.5'
         }`}
       />

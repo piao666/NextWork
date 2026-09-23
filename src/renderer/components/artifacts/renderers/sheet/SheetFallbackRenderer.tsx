@@ -181,15 +181,15 @@ export const SheetFallbackRenderer: React.FC<SheetFallbackRendererProps> = ({ da
   const totalWidth = rowHeaderWidth + currentSheet.colWidths.reduce((sum, width) => sum + width * zoomFactor, 0);
 
   return (
-    <div className="flex h-full flex-col overflow-hidden bg-white text-[#383a42]">
-      <div className="flex shrink-0 items-center gap-2 border-b border-[#e0e0e0] px-2 py-1">
+    <div className="flex h-full flex-col overflow-hidden bg-surface text-[#383a42]">
+      <div className="flex shrink-0 items-center gap-2 border-b border-border px-2 py-1">
         <div className="flex min-w-0 items-center gap-1 overflow-x-auto">
           {sheets.map((sheet, i) => (
             <button
               key={sheet.name}
               onClick={() => setActiveSheet(i)}
               className={`whitespace-nowrap rounded px-2 py-0.5 text-xs transition-colors ${
-                i === activeSheet ? 'bg-[#217346]/10 font-medium text-[#217346]' : 'text-[#666] hover:bg-[#f0f2f5] hover:text-[#383a42]'
+                i === activeSheet ? 'bg-[#217346]/10 font-medium text-[#217346]' : 'text-muted hover:bg-surface-raised hover:text-[#383a42]'
               }`}
             >
               {sheet.name}
@@ -221,7 +221,7 @@ export const SheetFallbackRenderer: React.FC<SheetFallbackRendererProps> = ({ da
         </div>
       </div>
 
-      <div className="shrink-0 border-t border-[#e0e0e0] px-3 py-1 text-xs text-[#777]">
+      <div className="shrink-0 border-t border-border px-3 py-1 text-xs text-muted">
         {currentSheet.rows.length.toLocaleString()} {t('artifactRowCount')}
       </div>
     </div>
@@ -246,12 +246,12 @@ function ColumnHeaders({
   autoFitColWidths: number[];
 }) {
   return (
-    <div className="sticky top-0 z-10 flex border-b border-[#d8d8d8] bg-[#f3f4f6]" style={{ height: colHeaderHeight }}>
-      <div className="shrink-0 border-r border-[#d8d8d8]" style={{ width: rowHeaderWidth }} />
+    <div className="sticky top-0 z-10 flex border-b border-border bg-surface-raised" style={{ height: colHeaderHeight }}>
+      <div className="shrink-0 border-r border-border" style={{ width: rowHeaderWidth }} />
       {colWidths.map((colWidth, i) => (
         <div
           key={i}
-          className="relative flex shrink-0 items-center justify-center border-r border-[#d8d8d8] text-[11px] font-medium text-[#666]"
+          className="relative flex shrink-0 items-center justify-center border-r border-border text-[11px] font-medium text-muted"
           style={{ width: colWidth * zoomFactor, fontSize: 11 * zoomFactor, lineHeight: `${colHeaderHeight}px` }}
         >
           {columnName(i)}
@@ -307,7 +307,7 @@ const VirtualRows: React.FC<{
         return (
           <div
             key={virtualRow.index}
-            className="absolute left-0 top-0 flex border-b border-[#e0e0e0]/70 text-xs"
+            className="absolute left-0 top-0 flex border-b border-border/70 text-xs"
             style={{
               transform: `translateY(${virtualRow.start}px)`,
               height: rowHeight,
@@ -315,7 +315,7 @@ const VirtualRows: React.FC<{
             }}
           >
             <div
-              className="sticky left-0 z-[1] flex shrink-0 items-center justify-center border-r border-[#d8d8d8] bg-[#f7f7f7] text-[11px] text-[#777]"
+              className="sticky left-0 z-[1] flex shrink-0 items-center justify-center border-r border-border bg-surface-raised text-[11px] text-muted"
               style={{ width: rowHeaderWidth, fontSize: 11 * zoomFactor, lineHeight: `${rowHeight}px` }}
             >
               {virtualRow.index + 1}
@@ -327,7 +327,7 @@ const VirtualRows: React.FC<{
               return (
                 <div
                   key={ci}
-                  className="flex shrink-0 items-start overflow-hidden whitespace-normal break-words border-r border-[#e0e0e0]/50 px-2 py-1"
+                  className="flex shrink-0 items-start overflow-hidden whitespace-normal break-words border-r border-border/50 px-2 py-1"
                   style={{
                     width: getSpanWidth(colWidths, ci, colSpan, zoomFactor),
                     height: getSpanHeight(rowHeights, virtualRow.index, rowSpan, defaultRowHeight),

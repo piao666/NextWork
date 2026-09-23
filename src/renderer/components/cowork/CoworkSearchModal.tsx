@@ -287,7 +287,7 @@ const CoworkSearchModal: React.FC<CoworkSearchModalProps> = ({
         role="dialog"
         aria-modal="true"
         aria-label={i18nService.t('search')}
-        className="modal-content overflow-hidden rounded-[18px] border border-border bg-white shadow-modal dark:bg-surface"
+        className="modal-content overflow-hidden rounded-[18px] border border-border bg-surface shadow-modal dark:bg-surface"
       >
         <div className="flex items-center gap-3 border-b border-border px-4">
           <MagnifyingGlassIcon className="h-5 w-5 shrink-0 text-secondary/70" />
@@ -310,7 +310,7 @@ const CoworkSearchModal: React.FC<CoworkSearchModalProps> = ({
             onClick={handleClose}
             aria-label={i18nService.t('close')}
             title={i18nService.t('close')}
-            className="flex h-6 shrink-0 items-center rounded-md border border-border bg-background px-1.5 text-[11px] font-medium text-secondary transition-colors hover:bg-black/[0.04] hover:text-foreground dark:hover:bg-white/[0.06]"
+            className="flex h-6 shrink-0 items-center rounded-md border border-border bg-background px-1.5 text-[11px] font-medium text-secondary transition-colors hover:bg-surface-raised hover:text-foreground "
           >
             Esc
           </button>
@@ -349,7 +349,7 @@ const CoworkSearchModal: React.FC<CoworkSearchModalProps> = ({
                     data-skin-search-result-active={isActive ? 'true' : undefined}
                     className={`flex h-9 w-full items-center gap-3 rounded-lg px-2.5 text-left text-[13px] transition-colors ${
                       isActive
-                        ? 'bg-black/[0.05] text-foreground dark:bg-white/[0.08]'
+                        ? 'bg-surface-raised text-foreground '
                         : 'text-secondary'
                       }`}
                   >

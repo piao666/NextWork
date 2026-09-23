@@ -525,7 +525,7 @@ const KitsManager: React.FC<KitsManagerProps> = ({ onTryAsking, onUseKit }) => {
                   )}
                   {selectedKit.author && (
                     <>
-                      <span className="rounded-md bg-[#294AFB]/10 px-1.5 py-0.5 font-medium text-[#294AFB]">
+                      <span className="rounded-md bg-primary/10 px-1.5 py-0.5 font-medium text-primary">
                         {i18nService.t('kitOfficial')}
                       </span>
                       <span className="text-secondary/50">·</span>
@@ -569,7 +569,7 @@ const KitsManager: React.FC<KitsManagerProps> = ({ onTryAsking, onUseKit }) => {
                     type="button"
                     disabled={operating}
                     onClick={() => handleUseKit(selectedKit)}
-                    className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#294AFB] px-3.5 text-xs font-medium text-white transition-colors hover:bg-[#1E3FD9] disabled:opacity-50"
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-primary px-3.5 text-xs font-medium text-white transition-colors hover:bg-primary-hover disabled:opacity-50"
                   >
                     <PaperAirplaneIcon className="h-3.5 w-3.5" />
                     {i18nService.t('kitUseNow')}
@@ -581,7 +581,7 @@ const KitsManager: React.FC<KitsManagerProps> = ({ onTryAsking, onUseKit }) => {
                 type="button"
                 disabled={operating}
                 onClick={() => handleInstall(selectedKit)}
-                className="inline-flex h-8 flex-shrink-0 items-center gap-1.5 rounded-lg bg-[#294AFB] px-3.5 text-xs font-medium text-white transition-colors hover:bg-[#1E3FD9] disabled:opacity-50"
+                className="inline-flex h-8 flex-shrink-0 items-center gap-1.5 rounded-lg bg-primary px-3.5 text-xs font-medium text-white transition-colors hover:bg-primary-hover disabled:opacity-50"
               >
                 <ArrowDownTrayIcon className="h-3.5 w-3.5" />
                 {operating && operationType === KitOperationType.Install
@@ -604,10 +604,10 @@ const KitsManager: React.FC<KitsManagerProps> = ({ onTryAsking, onUseKit }) => {
                   key={idx}
                   type="button"
                   onClick={() => handleTryAskingClick(resolveLocalizedText(prompt), selectedKit.id)}
-                  className="group flex w-full items-center justify-between gap-3 rounded-lg border border-border bg-surface px-3 py-2.5 text-left transition-colors hover:border-[#294AFB]/50 hover:bg-surface-raised/50"
+                  className="group flex w-full items-center justify-between gap-3 rounded-lg border border-border bg-surface px-3 py-2.5 text-left transition-colors hover:border-primary/50 hover:bg-surface-raised/50"
                 >
                   <span className="text-sm text-foreground">{resolveLocalizedText(prompt)}</span>
-                  <ChevronRightIcon className="h-3.5 w-3.5 flex-shrink-0 text-secondary transition-all group-hover:translate-x-0.5 group-hover:text-[#294AFB]" />
+                  <ChevronRightIcon className="h-3.5 w-3.5 flex-shrink-0 text-secondary transition-all group-hover:translate-x-0.5 group-hover:text-primary" />
                 </button>
               ))}
             </div>
@@ -669,7 +669,7 @@ const KitsManager: React.FC<KitsManagerProps> = ({ onTryAsking, onUseKit }) => {
               <button
                 type="button"
                 onClick={handleInstallAndTry}
-                className="px-4 py-2 text-sm font-medium rounded-lg bg-[#294AFB] text-white hover:bg-[#1E3FD9] transition-colors"
+                className="px-4 py-2 text-sm font-medium rounded-lg bg-primary text-white hover:bg-primary-hover transition-colors"
               >
                 {i18nService.t('kitInstall')}
               </button>
@@ -707,7 +707,7 @@ const KitsManager: React.FC<KitsManagerProps> = ({ onTryAsking, onUseKit }) => {
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder={i18nService.t('kitSearchPlaceholder')}
-              className="w-full rounded-xl border border-border bg-surface py-2 pl-9 pr-8 text-sm text-foreground placeholder-secondary focus:outline-none focus:ring-2 focus:ring-[#294AFB]"
+              className="w-full rounded-xl border border-border bg-surface py-2 pl-9 pr-8 text-sm text-foreground placeholder-secondary focus:outline-none focus:ring-2 focus:ring-primary"
             />
             {searchQuery && (
               <button
@@ -720,7 +720,7 @@ const KitsManager: React.FC<KitsManagerProps> = ({ onTryAsking, onUseKit }) => {
                   });
                   setSearchQuery('');
                 }}
-                className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-secondary transition-colors hover:text-[#294AFB]"
+                className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-secondary transition-colors hover:text-primary"
               >
                 <XMarkIcon className="h-4 w-4" />
               </button>
@@ -798,7 +798,7 @@ const KitsManager: React.FC<KitsManagerProps> = ({ onTryAsking, onUseKit }) => {
                 });
                 setSearchQuery('');
               }}
-              className="mt-3 text-sm font-medium text-[#294AFB] hover:underline"
+              className="mt-3 text-sm font-medium text-primary hover:underline"
             >
               {i18nService.t('kitClearSearch')}
             </button>
@@ -806,7 +806,7 @@ const KitsManager: React.FC<KitsManagerProps> = ({ onTryAsking, onUseKit }) => {
             <button
               type="button"
               onClick={() => handleTabChange(KitTab.Marketplace)}
-              className="mt-3 text-sm font-medium text-[#294AFB] hover:underline"
+              className="mt-3 text-sm font-medium text-primary hover:underline"
             >
               {i18nService.t('kitGoInstall')}
             </button>
@@ -825,7 +825,7 @@ const KitsManager: React.FC<KitsManagerProps> = ({ onTryAsking, onUseKit }) => {
                 key={kit.id}
                 role="button"
                 tabIndex={0}
-                className="group relative min-h-[116px] cursor-pointer rounded-xl border border-border bg-surface p-4 shadow-subtle transition-all hover:border-[#294AFB]/50 hover:shadow-card focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#294AFB]"
+                className="group relative min-h-[116px] cursor-pointer rounded-xl border border-border bg-surface p-4 shadow-subtle transition-all hover:border-primary/50 hover:shadow-card focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
                 onClick={() => openKitDetail(kit)}
                 onKeyDown={(e) => {
                   if (e.target !== e.currentTarget) return;
@@ -864,7 +864,7 @@ const KitsManager: React.FC<KitsManagerProps> = ({ onTryAsking, onUseKit }) => {
                               type="button"
                               disabled={operating}
                               onClick={(e) => { e.stopPropagation(); handleUseKit(kit); }}
-                              className="inline-flex h-7 items-center justify-center rounded-lg bg-[#294AFB]/[0.12] dark:bg-surface px-[8px] text-xs font-medium leading-none text-[#294AFB] transition-colors hover:bg-[#294AFB] dark:hover:bg-[#294AFB] hover:text-white disabled:opacity-50 dark:border dark:border-[#294AFB]"
+                              className="inline-flex h-7 items-center justify-center rounded-lg bg-primary/[0.12] dark:bg-surface px-[8px] text-xs font-medium leading-none text-primary transition-colors hover:bg-primary dark:hover:bg-primary hover:text-white disabled:opacity-50 dark:border dark:border-primary"
                             >
                               {i18nService.t('kitUse')}
                             </button>
@@ -875,7 +875,7 @@ const KitsManager: React.FC<KitsManagerProps> = ({ onTryAsking, onUseKit }) => {
                           type="button"
                           disabled={operating}
                           onClick={(e) => { e.stopPropagation(); handleInstall(kit); }}
-                          className="inline-flex h-7 shrink-0 items-center justify-center rounded-lg bg-[#294AFB]/[0.12] dark:bg-surface px-[8px] text-xs font-medium leading-none text-[#294AFB] transition-colors hover:bg-[#294AFB] dark:hover:bg-[#294AFB] hover:text-white disabled:opacity-50 dark:border dark:border-[#294AFB]"
+                          className="inline-flex h-7 shrink-0 items-center justify-center rounded-lg bg-primary/[0.12] dark:bg-surface px-[8px] text-xs font-medium leading-none text-primary transition-colors hover:bg-primary dark:hover:bg-primary hover:text-white disabled:opacity-50 dark:border dark:border-primary"
                         >
                           {operating && operationType === KitOperationType.Install
                             ? i18nService.t('kitInstalling')
@@ -899,7 +899,7 @@ const KitsManager: React.FC<KitsManagerProps> = ({ onTryAsking, onUseKit }) => {
                       )}
                       {kit.author && (
                         <>
-                          <span className="rounded-md bg-[#294AFB]/10 px-1.5 py-0.5 font-medium text-[#294AFB]">
+                          <span className="rounded-md bg-primary/10 px-1.5 py-0.5 font-medium text-primary">
                             {i18nService.t('kitOfficial')}
                           </span>
                           <span className="text-secondary/50">·</span>

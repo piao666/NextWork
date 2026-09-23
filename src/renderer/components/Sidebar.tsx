@@ -142,12 +142,12 @@ const SidebarPromoStar: React.FC<{ className?: string; idPrefix: string }> = ({
 
 const normalizeAgentId = (agentId?: string | null) => agentId?.trim() || AgentId.Main;
 const sidebarNavItemClassName =
-  'w-[calc(100%-12px)] ml-[6px] mr-[6px] inline-flex h-7 items-center gap-2 rounded-md px-1.5 text-left text-[14px] font-normal text-foreground transition-colors hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-[rgba(255,255,255,0.08)]';
+  'w-[calc(100%-12px)] ml-[6px] mr-[6px] inline-flex h-7 items-center gap-2 rounded-md px-1.5 text-left text-[14px] font-normal text-foreground transition-colors hover:bg-surface-raised hover:bg-surface-raised';
 const activeSidebarNavItemClassName =
-  `${sidebarNavItemClassName} bg-[#E1E3E8] font-medium hover:bg-[#E1E3E8] dark:bg-[rgba(255,255,255,0.08)] dark:hover:bg-[rgba(255,255,255,0.08)]`;
-const sidebarMenuIconClassName = 'h-3.5 w-3.5 shrink-0 text-[#3A3A3A] dark:text-foreground';
+  `${sidebarNavItemClassName} bg-surface-raised font-medium hover:bg-surface-raised `;
+const sidebarMenuIconClassName = 'h-3.5 w-3.5 shrink-0 text-foreground';
 const sidebarBottomIconButtonClassName =
-  'inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-foreground/80 transition-colors hover:bg-black/[0.03] dark:hover:bg-white/[0.04]';
+  'inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-foreground/80 transition-colors hover:bg-surface-raised';
 
 type SidebarAnalyticsSource = 'home_sidebar' | 'home_agent_sidebar';
 
@@ -753,7 +753,7 @@ const Sidebar: React.FC<SidebarProps> = ({
   return (
     <aside
       data-skin-sidebar="true"
-      className={`relative shrink-0 overflow-hidden bg-[#F3F4F6] dark:bg-surface-raised ${
+      className={`relative shrink-0 overflow-hidden bg-surface-raised ${
         isResizing ? '' : 'sidebar-transition'
       }`}
       style={{ width: isCollapsed ? 0 : sidebarWidth }}
@@ -795,13 +795,13 @@ const Sidebar: React.FC<SidebarProps> = ({
             </div>
             <div className="mt-1 flex h-[38px] min-w-0 flex-col gap-1 pl-2">
               <div
-                className="truncate text-[18px] font-bold leading-[22px] text-[#181818] dark:text-foreground"
+                className="truncate text-[18px] font-bold leading-[22px] text-foreground"
                 title={systemName ?? undefined}
               >
                 {systemName || i18nService.t('cowork')}
               </div>
               {appVersion && (
-                <div className="truncate text-xs font-normal leading-3 text-[#797979] dark:text-secondary">
+                <div className="truncate text-xs font-normal leading-3 text-secondary">
                   {appVersion}
                 </div>
               )}
@@ -864,7 +864,7 @@ const Sidebar: React.FC<SidebarProps> = ({
             {skillsMenuPosition && (
               <div
                 role="menu"
-                className="fixed z-[60] h-[130px] w-40 rounded-lg border border-[#E1E3E8] bg-white p-2 shadow-lg dark:border-border dark:bg-surface"
+                className="fixed z-[60] h-[130px] w-40 rounded-lg border border-border bg-surface p-2 shadow-lg dark:border-border dark:bg-surface"
                 style={{ left: skillsMenuPosition.left, top: skillsMenuPosition.top }}
               >
                 {[
@@ -881,8 +881,8 @@ const Sidebar: React.FC<SidebarProps> = ({
                       setSkillsMenuPosition(null);
                       item.action();
                     }}
-                    className={`flex h-[38px] w-36 items-center gap-2 rounded-lg px-2 text-left text-[13px] text-[#181818] transition-colors hover:bg-[#F3F4F6] dark:text-foreground dark:hover:bg-white/[0.08] ${
-                      activeView === item.key ? 'bg-[#F3F4F6] dark:bg-white/[0.08]' : ''
+                    className={`flex h-[38px] w-36 items-center gap-2 rounded-lg px-2 text-left text-[13px] text-foreground transition-colors hover:bg-surface-raised dark:text-foreground  ${
+                      activeView === item.key ? 'bg-surface-raised' : ''
                     }`}
                   >
                     <i className={`iconfont ${item.icon} inline-flex h-3.5 w-3.5 items-center justify-center`} aria-hidden="true" />
@@ -906,7 +906,7 @@ const Sidebar: React.FC<SidebarProps> = ({
             <SidebarMenuIcon name={SidebarMenuIconName.DigitalEmployee} className={sidebarMenuIconClassName} />
             {i18nService.t('myAgents')}
             <span
-              className="ml-auto shrink-0 text-[11px] font-normal text-[#7E7E7E]"
+              className="ml-auto shrink-0 text-[11px] font-normal text-secondary"
               style={{ lineHeight: '14px', padding: '6px 10px 6px 0' }}
             >
               {i18nService.t('soloCompany')}
@@ -984,12 +984,12 @@ const Sidebar: React.FC<SidebarProps> = ({
           />
         )}
         <div
-          className={`pointer-events-none absolute inset-x-0 top-0 z-10 h-24 bg-gradient-to-b from-[#F3F4F6] to-transparent transition-opacity duration-150 dark:from-surface-raised ${
+          className={`pointer-events-none absolute inset-x-0 top-0 z-10 h-24 bg-gradient-to-b from-surface-raised to-transparent transition-opacity duration-150 dark:from-surface-raised ${
             agentScrollEdges.top ? 'opacity-100' : 'opacity-0'
           }`}
         />
         <div
-          className={`pointer-events-none absolute inset-x-0 top-[68px] z-10 h-3 bg-gradient-to-b from-[#F3F4F6] to-transparent transition-opacity duration-150 dark:from-surface-raised ${
+          className={`pointer-events-none absolute inset-x-0 top-[68px] z-10 h-3 bg-gradient-to-b from-surface-raised to-transparent transition-opacity duration-150 dark:from-surface-raised ${
             agentScrollEdges.top ? 'opacity-40' : 'opacity-0'
           }`}
         />
@@ -1022,19 +1022,19 @@ const Sidebar: React.FC<SidebarProps> = ({
             <button
               type="button"
               onClick={handleExitBatchMode}
-              className="shrink-0 rounded-md px-1.5 py-1 text-xs font-medium text-secondary transition-colors hover:bg-black/[0.03] dark:hover:bg-white/[0.04]"
+              className="shrink-0 rounded-md px-1.5 py-1 text-xs font-medium text-secondary transition-colors hover:bg-surface-raised"
             >
               {i18nService.t('batchCancel')}
             </button>
           </div>
           <div className="flex items-center gap-2">
-            <label className="inline-flex h-7 min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md px-1.5 text-[length:var(--lobster-text-sidebarCompact)] font-normal text-foreground transition-colors hover:bg-black/[0.03] dark:hover:bg-white/[0.04]">
+            <label className="inline-flex h-7 min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md px-1.5 text-[length:var(--lobster-text-sidebarCompact)] font-normal text-foreground transition-colors hover:bg-surface-raised">
               <input
                 type="checkbox"
                 checked={isBatchSelectAllChecked}
                 onChange={handleSelectAll}
                 disabled={batchSelectableItems.length === 0}
-                className="h-3.5 w-3.5 shrink-0 rounded border-gray-300 accent-primary disabled:cursor-not-allowed disabled:opacity-50 dark:border-gray-600"
+                className="h-3.5 w-3.5 shrink-0 rounded border-border accent-primary disabled:cursor-not-allowed disabled:opacity-50"
               />
               <span className="truncate">{i18nService.t('batchSelectAll')}</span>
             </label>
@@ -1045,7 +1045,7 @@ const Sidebar: React.FC<SidebarProps> = ({
               className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-[13px] font-medium transition-colors ${
                 selectedKeys.size > 0
                   ? 'bg-red-500 text-white hover:bg-red-600'
-                  : 'cursor-not-allowed bg-gray-200 text-gray-400 dark:bg-gray-700 dark:text-gray-500'
+                  : 'cursor-not-allowed bg-surface-raised text-muted'
               }`}
             >
               <TrashIcon className="h-3.5 w-3.5" />
@@ -1077,11 +1077,11 @@ const Sidebar: React.FC<SidebarProps> = ({
                         style={{ width: 32, height: 32, objectFit: 'contain' }}
                       />
                       <div className="min-w-0 flex-1">
-                        <div className="truncate text-[13px] font-medium leading-[18px] text-[#181818] dark:text-foreground">
+                        <div className="truncate text-[13px] font-medium leading-[18px] text-foreground">
                           {userInfo.userName || userInfo.nickname || i18nService.t('user')}
                         </div>
                         {userInfo.role && (
-                          <div className="mt-0.5 truncate text-[11px] leading-3 text-[#797979] dark:text-secondary">
+                          <div className="mt-0.5 truncate text-[11px] leading-3 text-secondary">
                             {userInfo.role}
                           </div>
                         )}
@@ -1090,7 +1090,7 @@ const Sidebar: React.FC<SidebarProps> = ({
                     {showUserMenu && userMenuPosition && (
                       <div
                         ref={userMenuCardRef}
-                        className="fixed z-50 rounded-xl border border-[#E5E5E5] bg-white shadow-xl dark:border-border dark:bg-surface"
+                        className="fixed z-50 rounded-xl border border-border bg-surface shadow-xl dark:border-border dark:bg-surface"
                         style={{
                           minWidth: '340px',
                           maxWidth: '500px',
@@ -1129,7 +1129,7 @@ const Sidebar: React.FC<SidebarProps> = ({
                               </div>
                               {userInfo.role && (
                                 <span
-                                  className="bg-[#F5F6F7] text-secondary dark:bg-[rgba(141,141,141,0.1)] dark:text-[#8B8FA4]"
+                                  className="bg-surface-raised text-secondary dark:bg-[rgba(141,141,141,0.1)] dark:text-secondary"
                                   style={{
                                     borderRadius: '4px',
                                     padding: '4.5px 8px',
@@ -1143,7 +1143,7 @@ const Sidebar: React.FC<SidebarProps> = ({
                               )}
                             </div>
                             {(userInfo.enterpriseName || userInfo.deptId) && (
-                              <div className="flex items-stretch my-4 text-xs text-secondary before:content-[''] before:block before:w-[2px] before:bg-[#294AFB] before:mr-2 before:my-px before:shrink-0">
+                              <div className="flex items-stretch my-4 text-xs text-secondary before:content-[''] before:block before:w-[2px] before:bg-primary before:mr-2 before:my-px before:shrink-0">
                                 <div className="flex min-w-0 flex-col">
                                   {userInfo.enterpriseName && (
                                     <div className="flex items-center gap-1">
@@ -1152,14 +1152,14 @@ const Sidebar: React.FC<SidebarProps> = ({
                                         alt="enterprise"
                                         style={{ width: '14px', height: '14px', flexShrink: 0 }}
                                       /> */}
-                                      <span className="sidebar-identity-name truncate text-foreground dark:text-[#fff]">
+                                      <span className="sidebar-identity-name truncate text-foreground">
                                         {userInfo.enterpriseName}
                                       </span>
                                     </div>
                                   )}
                                   {userInfo.deptId && (
                                     <div className="flex items-center mt-2.5">
-                                      <span className="sidebar-identity-id truncate dark:text-[#878B9F]">
+                                      <span className="sidebar-identity-id truncate dark:text-secondary">
                                         ID {userInfo.deptId}
                                       </span>
                                       <CopyButton
@@ -1230,7 +1230,7 @@ const Sidebar: React.FC<SidebarProps> = ({
                               onMouseEnter={() => setIsRechargeHovered(true)}
                               onMouseLeave={() => setIsRechargeHovered(false)}
                               disabled={isRecharging}
-                              className={`sidebar-action-btn rounded-lg border-none text-[#fff] transition-colors ${isRechargeHovered && !isRecharging ? 'bg-[#1E3FD9]' : 'bg-[#294AFB]'}`}
+                              className={`sidebar-action-btn rounded-lg border-none text-[#fff] transition-colors ${isRechargeHovered && !isRecharging ? 'bg-primary-hover' : 'bg-primary'}`}
                             >
                               <i className="iconfont icon-ico_chongzhi sidebar-action-btn-icon" />
                               <span>{isRecharging ? '处理中...' : '算力充值'}</span>
@@ -1242,7 +1242,7 @@ const Sidebar: React.FC<SidebarProps> = ({
                               void handleLogout();
                             }}
                             disabled={isLoggingOut}
-                            className="sidebar-action-btn rounded-lg border border-[#E5E5E5] text-[#2B2B2B] transition-colors hover:bg-[#F5F6F7] dark:border-[#3A3D4F] dark:text-[#fff] dark:hover:bg-surface"
+                            className="sidebar-action-btn rounded-lg border border-border text-foreground transition-colors hover:bg-surface-raised dark:border-border dark:text-foreground dark:hover:bg-surface"
                           >
                             <i className="iconfont icon-ico_tuichu sidebar-action-btn-icon" />
                             <span>{isLoggingOut ? '退出中...' : '退出登录'}</span>
@@ -1295,7 +1295,7 @@ const Sidebar: React.FC<SidebarProps> = ({
               >
                 <i
                   className="iconfont icon-Nw_icon_jinengguanli h-5 w-5 shrink-0"
-                  style={{ color: '#6B6B6B', fontSize: 20, lineHeight: 1 }}
+                  style={{ color: 'var(--lobster-text-secondary)', fontSize: 20, lineHeight: 1 }}
                   aria-hidden="true"
                 />
               </button>

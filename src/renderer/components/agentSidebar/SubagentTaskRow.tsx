@@ -68,8 +68,8 @@ const SubagentTaskRow: React.FC<SubagentTaskRowProps> = ({
           isBatchMode ? 'pl-9' : 'pl-[52px]'
         } pr-2.5 text-[length:var(--lobster-text-sidebarCompact)] font-normal transition-colors ${
           isSelected
-            ? 'bg-black/[0.06] text-foreground dark:bg-white/[0.07]'
-            : 'text-foreground/90 hover:bg-black/[0.03] hover:text-foreground dark:hover:bg-white/[0.04]'
+            ? 'bg-surface-raised text-foreground '
+            : 'text-foreground/90 hover:bg-surface-raised hover:text-foreground '
         }`}
         onClick={handleRowClick}
         role="treeitem"

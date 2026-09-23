@@ -331,10 +331,10 @@ const McpServerFormModal: React.FC<McpServerFormModalProps> = ({
 
   if (!isOpen) return null;
 
-  const inputClass = 'w-full px-3 py-2 text-sm rounded-lg bg-background text-foreground placeholder-secondary border border-border focus:outline-none focus:ring-2 focus:ring-[#294AFB]';
+  const inputClass = 'w-full px-3 py-2 text-sm rounded-lg bg-background text-foreground placeholder-secondary border border-border focus:outline-none focus:ring-2 focus:ring-primary';
   const readOnlyInputClass = inputClass + ' opacity-60 cursor-not-allowed';
   const labelClass = 'text-xs font-semibold tracking-wide text-secondary';
-  const kvInputClass = 'flex-1 px-2 py-1.5 text-sm rounded-lg bg-background text-foreground border border-border focus:outline-none focus:ring-1 focus:ring-[#294AFB]';
+  const kvInputClass = 'flex-1 px-2 py-1.5 text-sm rounded-lg bg-background text-foreground border border-border focus:outline-none focus:ring-1 focus:ring-primary';
 
   // Title
   const modalTitle = isEdit
@@ -486,7 +486,7 @@ const McpServerFormModal: React.FC<McpServerFormModalProps> = ({
                   <button
                     type="button"
                     onClick={handleAddEnvRow}
-                    className="text-xs text-[#294AFB] hover:text-[#294AFB]/80 transition-colors"
+                    className="text-xs text-primary hover:text-primary/80 transition-colors"
                   >
                     + {i18nService.t('addKeyValue')}
                   </button>
@@ -560,7 +560,7 @@ const McpServerFormModal: React.FC<McpServerFormModalProps> = ({
                   <button
                     type="button"
                     onClick={handleAddHeaderRow}
-                    className="text-xs text-[#294AFB] hover:text-[#294AFB]/80 transition-colors"
+                    className="text-xs text-primary hover:text-primary/80 transition-colors"
                   >
                     + {i18nService.t('addKeyValue')}
                   </button>
@@ -615,7 +615,7 @@ const McpServerFormModal: React.FC<McpServerFormModalProps> = ({
                 type="button"
                 onClick={handleImportJson}
                 disabled={isImporting || !jsonText.trim()}
-                className="px-4 py-2 text-sm font-medium rounded-lg bg-[#294AFB] text-white hover:bg-[#1E3FD9] transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                className="px-4 py-2 text-sm font-medium rounded-lg bg-primary text-white hover:bg-primary-hover transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 {i18nService.t('mcpJsonImport')}
               </button>
@@ -623,7 +623,7 @@ const McpServerFormModal: React.FC<McpServerFormModalProps> = ({
               <button
                 type="button"
                 onClick={handleSave}
-                className="px-4 py-2 text-sm font-medium rounded-lg bg-[#294AFB] text-white hover:bg-[#1E3FD9] transition-colors"
+                className="px-4 py-2 text-sm font-medium rounded-lg bg-primary text-white hover:bg-primary-hover transition-colors"
               >
                 {saveText}
               </button>

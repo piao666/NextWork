@@ -528,7 +528,7 @@ const EmailSkillConfig: React.FC = () => {
       aria-label={account.enabled ? i18nService.t('disable') : i18nService.t('enable')}
       title={account.enabled ? i18nService.t('disable') : i18nService.t('enable')}
     >
-      <span className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
+      <span className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-surface shadow ring-0 transition duration-200 ease-in-out ${
         account.enabled ? 'translate-x-4' : 'translate-x-0'
       }`} />
     </button>
@@ -675,7 +675,7 @@ const EmailSkillConfig: React.FC = () => {
           <div className={`flex-shrink-0 rounded-full px-2 py-0.5 text-xs font-medium ${
             account.enabled
               ? 'bg-green-500/15 text-green-600 dark:text-green-400'
-              : 'bg-gray-500/15 text-gray-500 dark:text-gray-400'
+              : 'bg-surface-raised text-secondary'
           }`}>
             {account.enabled ? i18nService.t('enabled') : i18nService.t('disabled')}
           </div>

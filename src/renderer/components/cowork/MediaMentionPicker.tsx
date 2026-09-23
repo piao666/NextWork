@@ -80,7 +80,7 @@ const MediaMentionPicker: React.FC<MediaMentionPickerProps> = ({
       ref={containerRef}
       role="listbox"
       aria-activedescendant={`media-mention-${selectedIndex}`}
-      className="overflow-hidden rounded-lg border border-[#E8EBF4] bg-white p-1 shadow-lg dark:border-white/10 dark:bg-neutral-900 dark:shadow-black/40"
+      className="overflow-hidden rounded-lg border border-border-subtle bg-surface p-1 shadow-lg dark:border-white/10 dark:bg-neutral-900 dark:shadow-black/40"
       style={{ position: 'fixed', left, bottom, width: pickerWidth, zIndex: 10000 }}
     >
       <div className="max-h-[200px] overflow-y-auto">
@@ -99,7 +99,7 @@ const MediaMentionPicker: React.FC<MediaMentionPickerProps> = ({
             className={`flex h-9 w-full items-center gap-2 rounded-md px-2 text-left text-sm transition-colors ${
               idx === selectedIndex
                 ? 'bg-primary/10 text-primary dark:bg-primary/20'
-                : 'text-foreground hover:bg-[#F7F8FC] dark:hover:bg-white/5'
+                : 'text-foreground hover:bg-surface-raised dark:hover:bg-white/5'
             }`}
           >
             <MiniPreview item={item} />
@@ -170,7 +170,7 @@ const MiniPreview: React.FC<{ item: MediaLabel }> = ({ item }) => {
       : PhotoIcon;
 
   return (
-    <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded bg-[#F1F2FA] text-[#777A92] dark:bg-white/10 dark:text-neutral-300">
+    <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded bg-surface-raised text-secondary dark:bg-white/10 dark:text-neutral-300">
       <Icon className="h-3.5 w-3.5" />
     </span>
   );

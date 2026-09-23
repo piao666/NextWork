@@ -40,8 +40,8 @@ const QuickActionBar: React.FC<QuickActionBarProps> = ({
               onClick={() => onActionSelect(action.id)}
               className={`group flex h-9 w-auto max-w-full items-center gap-1.5 rounded-[10px] px-3.5 py-2 text-[13px] font-normal leading-[18px] text-black transition-colors duration-150 active:scale-[0.98] ${
                 isSelected
-                  ? 'border-0 bg-[rgba(225,227,232,0.5)] dark:bg-white/10 dark:text-white'
-                  : 'border border-[#EBEBEB] bg-white hover:bg-[#F3F4F6] dark:border-white/15 dark:bg-transparent dark:text-white dark:hover:bg-white/10'
+                  ? 'border-0 bg-surface-raised dark:bg-white/10 dark:text-white'
+                  : 'border border-border bg-surface hover:bg-surface-raised dark:border-white/15 dark:bg-transparent dark:text-white dark:hover:bg-white/10'
               }`}
             >
               {isSelected ? (

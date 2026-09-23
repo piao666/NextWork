@@ -451,8 +451,8 @@ const ContextLabelMaxLength = {
 
 const READ_ONLY_CONTEXT_COMPACT_WIDTH = 168;
 const LARGE_TOOLBAR_COMPACT_WIDTH = 520;
-const LARGE_PROMPT_SURFACE_CLASS = 'relative z-10 flex min-h-[140px] max-h-[320px] flex-col overflow-hidden rounded-2xl border border-[#EBEBEB] bg-surface shadow-[0px_4px_10px_0px_rgba(0,0,0,0.02)] dark:border-border';
-const LARGE_PROMPT_CONTEXT_FOOTER_CLASS = '-mt-2 min-h-10 rounded-b-2xl bg-black/[0.035] px-4 pb-2 pt-3.5 dark:bg-white/[0.05]';
+const LARGE_PROMPT_SURFACE_CLASS = 'relative z-10 flex min-h-[140px] max-h-[320px] flex-col overflow-hidden rounded-2xl border border-border bg-surface shadow-[0px_4px_10px_0px_rgba(0,0,0,0.02)] dark:border-border';
+const LARGE_PROMPT_CONTEXT_FOOTER_CLASS = '-mt-2 min-h-10 rounded-b-2xl bg-surface-raised px-4 pb-2 pt-3.5';
 // Fixed textarea height while it holds quick-action template text (~7 lines
 // at 22px line-height plus padding). Shorter than maxHeight so the shortest
 // templates don't leave a large blank area; longer templates scroll inside.
@@ -777,8 +777,8 @@ function KitsMenuEntry({
           setIsOpen(true);
         }}
         onMouseLeave={scheduleClose}
-        className={`flex h-8 w-full items-center gap-2 rounded-lg px-2 text-left text-sm text-[#181818] transition-colors hover:bg-[rgba(225,227,232,0.5)] dark:text-[#f5f5f5] dark:hover:bg-[#242830] ${
-          isOpen ? 'bg-[rgba(225,227,232,0.5)] dark:bg-[#242830]' : ''
+        className={`flex h-8 w-full items-center gap-2 rounded-lg px-2 text-left text-sm text-foreground transition-colors hover:bg-surface-raised dark:text-foreground dark:hover:bg-surface-raised ${
+          isOpen ? 'bg-surface-raised' : ''
         }`}
         role="menuitem"
         aria-haspopup="menu"
@@ -786,11 +786,11 @@ function KitsMenuEntry({
       >
         <i
           aria-hidden="true"
-          className="iconfont icon-NW_icon_zhuanjiataojian inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center text-[#181818] dark:text-[#f5f5f5]"
+          className="iconfont icon-NW_icon_zhuanjiataojian inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center text-foreground"
           style={{ fontSize: 14, lineHeight: 1 }}
         />
         <span className="min-w-0 flex-1 truncate">{i18nService.t('kits')}</span>
-        <ChevronRightIcon className="h-2.5 w-2.5 shrink-0 text-[#585858] dark:text-secondary" />
+        <ChevronRightIcon className="h-2.5 w-2.5 shrink-0 text-secondary" />
       </button>
       <KitsPopover
         isOpen={isOpen}
@@ -4164,7 +4164,7 @@ const effectiveModelIsAvailable = useMemo(() => (
         type="button"
         onClick={handleToggleAddMenu}
         className={`prompt-toolbar-btn rounded-full ${
-          showAddMenu ? 'bg-[rgba(225,227,232,0.5)] dark:bg-white/[0.08]' : ''
+          showAddMenu ? 'bg-surface-raised' : ''
         }`}
         title={i18nService.t('add')}
         aria-label={i18nService.t('add')}
@@ -4172,7 +4172,7 @@ const effectiveModelIsAvailable = useMemo(() => (
         aria-expanded={showAddMenu}
       >
         <i
-          className="iconfont icon-NC_icon_tianjia text-[#181818] dark:text-foreground"
+          className="iconfont icon-NC_icon_tianjia text-foreground"
           style={{ fontSize: 16, lineHeight: 1 }}
         />
       </button>
@@ -4180,7 +4180,7 @@ const effectiveModelIsAvailable = useMemo(() => (
       {showAddMenu && createPortal(
         <div
           ref={addMenuRef}
-          className={`fixed z-[10000] w-[200px] rounded-xl border border-[#EBEBEB] bg-white p-2 shadow-popover dark:border-[#343842] dark:bg-[#181a1f] ${
+          className={`fixed z-[10000] w-[200px] rounded-xl border border-border bg-surface p-2 shadow-popover dark:border-border dark:bg-surface ${
             poolMediaVisible ? 'h-[164px]' : 'min-h-[164px]'
           }`}
           style={addMenuPosition}
@@ -4196,47 +4196,47 @@ const effectiveModelIsAvailable = useMemo(() => (
               onMouseEnter={handleCloseSkillsPopover}
               onFocus={handleCloseSkillsPopover}
               disabled={disabled || isAddingFile || voiceInputLocksEditing}
-              className="flex h-8 w-full items-center gap-2 rounded-lg px-2 text-left text-sm text-[#181818] transition-colors hover:bg-[rgba(225,227,232,0.5)] disabled:cursor-not-allowed disabled:opacity-50 dark:text-[#f5f5f5] dark:hover:bg-[#242830]"
+              className="flex h-8 w-full items-center gap-2 rounded-lg px-2 text-left text-sm text-foreground transition-colors hover:bg-surface-raised disabled:cursor-not-allowed disabled:opacity-50 dark:text-foreground dark:hover:bg-surface-raised"
               role="menuitem"
             >
               <i
                 aria-hidden="true"
-                className="iconfont icon-Nw_icon_fujian inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center text-[#181818] dark:text-[#f5f5f5]"
+                className="iconfont icon-Nw_icon_fujian inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center text-foreground"
                 style={{ fontSize: 14, lineHeight: 1 }}
               />
               <span className="min-w-0 flex-1 truncate">{i18nService.t('coworkAddFile')}</span>
             </button>
           )}
           {!poolUploadVisible && (
-            <div className="mx-0 my-2 h-px bg-[#EBEBEB] dark:bg-[#343842]" />
+            <div className="mx-0 my-2 h-px bg-surface-raised" />
           )}
           <div className="group/mode relative">
             <button
               type="button"
               onMouseEnter={handleCloseSkillsPopover}
               onFocus={handleCloseSkillsPopover}
-              className="flex h-8 w-full items-center gap-2 rounded-lg px-2 text-left text-sm text-[#181818] transition-colors hover:bg-[rgba(225,227,232,0.5)] focus:bg-[rgba(225,227,232,0.5)] dark:text-[#f5f5f5] dark:hover:bg-[#242830] dark:focus:bg-[#242830]"
+              className="flex h-8 w-full items-center gap-2 rounded-lg px-2 text-left text-sm text-foreground transition-colors hover:bg-surface-raised focus:bg-surface-raised dark:text-foreground dark:hover:bg-surface-raised dark:focus:bg-surface-raised"
               role="menuitem"
               aria-haspopup="menu"
             >
               <i
                 aria-hidden="true"
-                className="iconfont icon-Nw_icon_moshi inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center text-[#181818] dark:text-[#f5f5f5]"
+                className="iconfont icon-Nw_icon_moshi inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center text-foreground"
                 style={{ fontSize: 14, lineHeight: 1 }}
               />
               <span className="min-w-0 flex-1 truncate">{i18nService.t('coworkMode')}</span>
-              <ChevronRightIcon className="h-2.5 w-2.5 shrink-0 text-[#585858] dark:text-secondary" />
+              <ChevronRightIcon className="h-2.5 w-2.5 shrink-0 text-secondary" />
             </button>
 
             <div className="invisible absolute left-full top-0 z-[10001] h-[148px] w-[188px] pl-2 opacity-0 transition-opacity group-hover/mode:visible group-hover/mode:opacity-100 group-focus-within/mode:visible group-focus-within/mode:opacity-100">
               <div
-                className="h-[148px] w-[180px] rounded-xl border border-[#EBEBEB] bg-white p-4 shadow-popover dark:border-[#343842] dark:bg-[#181a1f]"
+                className="h-[148px] w-[180px] rounded-xl border border-border bg-surface p-4 shadow-popover dark:border-border dark:bg-surface"
                 role="menu"
               >
-                <p className="h-10 w-[148px] text-xs leading-5 text-[#868686] dark:text-secondary">
+                <p className="h-10 w-[148px] text-xs leading-5 text-secondary">
                   {i18nService.t('coworkDefaultModeDescription')}
                 </p>
-                <div className="my-[11.5px] h-px w-[148px] bg-[#EBEBEB] dark:bg-[#343842]" />
+                <div className="my-[11.5px] h-px w-[148px] bg-surface-raised" />
                 <div className="flex h-[52px] w-[148px] flex-col gap-2">
                   <button
                     type="button"
@@ -4250,11 +4250,11 @@ const effectiveModelIsAvailable = useMemo(() => (
                     <span
                       aria-hidden="true"
                       className={`relative inline-flex h-[18px] w-8 shrink-0 rounded-full transition-colors ${
-                        goalInputActive ? 'bg-[#315EF8]' : 'bg-[#E1E3E8]'
+                        goalInputActive ? 'bg-primary' : 'bg-surface-raised'
                       }`}
                     >
                       <span
-                        className={`absolute left-0.5 top-0.5 h-3.5 w-3.5 rounded-full bg-white shadow-sm transition-transform ${
+                        className={`absolute left-0.5 top-0.5 h-3.5 w-3.5 rounded-full bg-surface shadow-sm transition-transform ${
                           goalInputActive ? 'translate-x-[14px]' : 'translate-x-0'
                         }`}
                       />
@@ -4272,11 +4272,11 @@ const effectiveModelIsAvailable = useMemo(() => (
                     <span
                       aria-hidden="true"
                       className={`relative inline-flex h-[18px] w-8 shrink-0 rounded-full transition-colors ${
-                        isPlanMode ? 'bg-[#315EF8]' : 'bg-[#E1E3E8]'
+                        isPlanMode ? 'bg-primary' : 'bg-surface-raised'
                       }`}
                     >
                       <span
-                        className={`absolute left-0.5 top-0.5 h-3.5 w-3.5 rounded-full bg-white shadow-sm transition-transform ${
+                        className={`absolute left-0.5 top-0.5 h-3.5 w-3.5 rounded-full bg-surface shadow-sm transition-transform ${
                           isPlanMode ? 'translate-x-[14px]' : 'translate-x-0'
                         }`}
                       />
@@ -4292,8 +4292,8 @@ const effectiveModelIsAvailable = useMemo(() => (
               type="button"
               onMouseEnter={handleOpenSkillsPopover}
               onMouseLeave={scheduleCloseSkillsPopover}
-              className={`flex h-8 w-full items-center gap-2 rounded-lg px-2 text-left text-sm text-[#181818] transition-colors dark:text-[#f5f5f5] ${
-                showSkillsPopover ? 'bg-[rgba(225,227,232,0.5)] dark:bg-[#242830]' : 'hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-[#242830]'
+              className={`flex h-8 w-full items-center gap-2 rounded-lg px-2 text-left text-sm text-foreground transition-colors dark:text-foreground ${
+                showSkillsPopover ? 'bg-surface-raised' : 'hover:bg-surface-raised'
               }`}
               role="menuitem"
               aria-haspopup="menu"
@@ -4301,11 +4301,11 @@ const effectiveModelIsAvailable = useMemo(() => (
             >
               <i
                 aria-hidden="true"
-                className="iconfont icon-NW_icon_jineng inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center text-[#181818] dark:text-[#f5f5f5]"
+                className="iconfont icon-NW_icon_jineng inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center text-foreground"
                 style={{ fontSize: 14, lineHeight: 1 }}
               />
               <span className="min-w-0 flex-1 truncate">{i18nService.t('useSkill')}</span>
-              <ChevronRightIcon className="h-2.5 w-2.5 shrink-0 text-[#585858] dark:text-secondary" />
+              <ChevronRightIcon className="h-2.5 w-2.5 shrink-0 text-secondary" />
             </button>
           )}
           {!poolKitsVisible && (
@@ -4323,7 +4323,7 @@ const effectiveModelIsAvailable = useMemo(() => (
             </div>
           )}
           {!poolMediaVisible && (
-            <div className="border-t border-[#F0F1F4] dark:border-[#242830] my-1 mx-2" />
+            <div className="border-t border-border-subtle dark:border-border my-1 mx-2" />
           )}
           {showSkillsPopover && !poolSkillsVisible && (
             <SkillsPopover
@@ -4823,7 +4823,7 @@ const effectiveModelIsAvailable = useMemo(() => (
   ) : null;
 
   const compactAttachmentPreview = hasAttachments ? (
-    <div className="mb-2 max-h-[164px] overflow-y-auto rounded-xl bg-black/[0.035] p-2 dark:bg-white/[0.055]">
+    <div className="mb-2 max-h-[164px] overflow-y-auto rounded-xl bg-surface-raised p-2">
       {attachmentPreviewContent}
     </div>
   ) : null;
@@ -5374,7 +5374,7 @@ const effectiveModelIsAvailable = useMemo(() => (
                     </div>
                   )}
                 </div>
-                <span className="ml-auto shrink-0 text-[11px] leading-4 text-[#B5B5B5]">
+                <span className="ml-auto shrink-0 text-[11px] leading-4 text-muted">
                   {i18nService.t('aiGeneratedDisclaimer')}
                 </span>
               </div>

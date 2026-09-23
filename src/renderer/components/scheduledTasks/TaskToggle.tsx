@@ -17,12 +17,12 @@ const TaskToggle: React.FC<TaskToggleProps> = ({ enabled, onToggle, title }) => 
       event.stopPropagation();
       onToggle();
     }}
-    className={`relative shrink-0 w-8 h-[18px] rounded-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#294AFB]/40 ${
-      enabled ? 'bg-[#294AFB]' : 'bg-gray-300 dark:bg-gray-600'
+    className={`relative shrink-0 w-8 h-[18px] rounded-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 ${
+      enabled ? 'bg-primary' : 'bg-gray-300 dark:bg-gray-600'
     }`}
   >
     <span
-      className={`absolute top-0.5 left-0.5 h-[14px] w-[14px] rounded-full bg-white shadow-sm transition-transform ${
+      className={`absolute top-0.5 left-0.5 h-[14px] w-[14px] rounded-full bg-surface shadow-sm transition-transform ${
         enabled ? 'translate-x-[14px]' : 'translate-x-0'
       }`}
     />

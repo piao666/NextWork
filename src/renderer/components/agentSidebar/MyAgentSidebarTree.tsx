@@ -511,12 +511,12 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
             <button
               type="button"
               onClick={() => setIsPinnedSectionExpanded((isExpanded) => !isExpanded)}
-              className="flex h-full w-full items-center gap-1 rounded-lg pl-2 text-left text-[12px] font-normal text-[#181818] transition-colors hover:bg-[rgba(225,227,232,0.5)] dark:text-white dark:hover:bg-[rgba(255,255,255,0.08)]"
+              className="flex h-full w-full items-center gap-1 rounded-lg pl-2 text-left text-[12px] font-normal text-foreground transition-colors hover:bg-surface-raised dark:text-white hover:bg-surface-raised"
               aria-expanded={isPinnedSectionExpanded}
             >
               <span className="truncate">{i18nService.t('myAgentSidebarPinned')}</span>
               <ChevronDownIcon
-                className={`h-3.5 w-3.5 shrink-0 text-[#797979] transition-transform ${isPinnedSectionExpanded ? '' : '-rotate-90'}`}
+                className={`h-3.5 w-3.5 shrink-0 text-secondary transition-transform ${isPinnedSectionExpanded ? '' : '-rotate-90'}`}
                 aria-hidden="true"
               />
             </button>

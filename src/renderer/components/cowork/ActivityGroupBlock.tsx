@@ -113,7 +113,7 @@ const ActivityGroupBlock: React.FC<{
           />
         ) : statusIcon && (
           <i
-            className={`iconfont ${statusIcon} flex-shrink-0 text-[16px] text-[#868686]`}
+            className={`iconfont ${statusIcon} flex-shrink-0 text-[16px] text-secondary`}
             style={{ lineHeight: 1 }}
             aria-hidden="true"
           />

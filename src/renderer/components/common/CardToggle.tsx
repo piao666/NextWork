@@ -30,7 +30,7 @@ const CardToggle: React.FC<CardToggleProps> = ({ isOn, label, onToggle, disabled
     } ${isOn ? 'bg-primary' : 'bg-gray-400 dark:bg-gray-600'}`}
   >
     <span
-      className={`h-3.5 w-3.5 rounded-full bg-white shadow-md transition-transform ${
+      className={`h-3.5 w-3.5 rounded-full bg-surface shadow-md transition-transform ${
         isOn ? 'translate-x-[18px]' : 'translate-x-[3px]'
       }`}
     />

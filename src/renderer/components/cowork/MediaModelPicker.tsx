@@ -1157,26 +1157,26 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
       return createPortal(
         <div
           style={hoverCardStyle}
-          className={`pointer-events-none w-[240px] rounded-2xl border-[0.5px] border-[#EAEAEA] bg-white p-4 shadow-[0_4px_12px_0_rgba(0,0,0,0.08)] dark:border-border dark:bg-surface ${
+          className={`pointer-events-none w-[240px] rounded-2xl border-[0.5px] border-border bg-surface p-4 shadow-[0_4px_12px_0_rgba(0,0,0,0.08)] dark:border-border dark:bg-surface ${
             multiplier != null && multiplier > 0 ? 'h-[144px]' : ''
           }`}
         >
           <div className="flex h-full flex-col">
-            <div className="truncate text-sm font-medium leading-5 text-[#181818] dark:text-foreground">
+            <div className="truncate text-sm font-medium leading-5 text-foreground">
               {hoveredModel.displayName}
             </div>
             {desc && (
-              <div className="mt-1 line-clamp-2 text-xs leading-[18px] text-[#585858] dark:text-secondary">
+              <div className="mt-1 line-clamp-2 text-xs leading-[18px] text-secondary">
                 {desc}
               </div>
             )}
             {multiplier != null && multiplier > 0 && (
-              <div className="mt-auto border-t border-[#EAEAEA] pt-3 dark:border-border">
+              <div className="mt-auto border-t border-border pt-3 dark:border-border">
                 <div className="flex items-center justify-between gap-3">
-                  <span className="text-[13px] leading-5 text-[#181818] dark:text-foreground">
+                  <span className="text-[13px] leading-5 text-foreground">
                     {i18nService.t('modelConsumptionSpeedLabel')}
                   </span>
-                  <span className="text-xs leading-4 text-[#868686] dark:text-secondary">
+                  <span className="text-xs leading-4 text-secondary">
                     {i18nService.t('modelMultiplierValue').replace('{value}', formatCreditAmount(multiplier))}
                   </span>
                 </div>
@@ -1439,8 +1439,8 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
               onClick={() => handleTabSwitch('image')}
               className={`min-w-0 flex-1 rounded-md px-2 py-1.5 text-center text-[12px] font-medium leading-4 transition-colors ${
                 activeTab === 'image'
-                  ? 'bg-surface text-foreground shadow-sm dark:bg-[#313640] dark:text-white'
-                  : 'text-secondary hover:text-foreground dark:text-[#8B8FA4]'
+                  ? 'bg-surface text-foreground shadow-sm dark:bg-surface-raised dark:text-white'
+                  : 'text-secondary hover:text-foreground dark:text-secondary'
               }`}
             >
               <span className="truncate">{i18nService.t('mediaImage')}</span>
@@ -1452,8 +1452,8 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
               onClick={() => handleTabSwitch('video')}
               className={`min-w-0 flex-1 rounded-md px-2 py-1.5 text-center text-[12px] font-medium leading-4 transition-colors ${
                 activeTab === 'video'
-                  ? 'bg-surface text-foreground shadow-sm dark:bg-[#313640] dark:text-white'
-                  : 'text-secondary hover:text-foreground dark:text-[#8B8FA4]'
+                  ? 'bg-surface text-foreground shadow-sm dark:bg-surface-raised dark:text-white'
+                  : 'text-secondary hover:text-foreground dark:text-secondary'
               }`}
             >
               <span className="truncate">{i18nService.t('mediaVideo')}</span>
@@ -1501,12 +1501,12 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
                   onMouseEnter={(e) => handleModelHover(model, e)}
                   onMouseLeave={handleModelHoverEnd}
                   className={`${splitTriggers
-                    ? 'flex h-8 w-full items-center gap-2 rounded-lg px-2 py-1 text-left text-sm leading-6 transition-colors hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-white/[0.08]'
+                    ? 'flex h-8 w-full items-center gap-2 rounded-lg px-2 py-1 text-left text-sm leading-6 transition-colors hover:bg-surface-raised '
                     : 'flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs transition-colors'} ${
                     autoModelMode ? 'cursor-not-allowed' : ''
                   } ${
                     !splitTriggers && isSelected
-                      ? 'bg-[#D9E5FF] dark:bg-[#212C46]'
+                      ? 'bg-[#D9E5FF] dark:bg-primary-muted'
                       : splitTriggers ? '' : 'hover:bg-claude-surfaceHover dark:hover:bg-claude-darkSurfaceHover'
                   }`}
                 >
@@ -1514,7 +1514,7 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
                   {renderMediaModelIcon(model, splitTriggers)}
                   {/* 模型名称 */}
                   <span className={splitTriggers
-                    ? 'min-w-0 truncate text-sm font-normal leading-6 text-[#181818] dark:text-foreground'
+                    ? 'min-w-0 truncate text-sm font-normal leading-6 text-foreground'
                     : 'min-w-0 truncate text-[13px] font-normal leading-5'}
                   >
                     {model.displayName}
@@ -1524,10 +1524,10 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
                   {model.price !== undefined && model.price > 0 && (
                     <span
                       className={splitTriggers
-                        ? 'flex shrink-0 items-center whitespace-nowrap text-xs leading-6 text-[#868686] dark:text-secondary'
+                        ? 'flex shrink-0 items-center whitespace-nowrap text-xs leading-6 text-secondary'
                         : `flex shrink-0 items-center whitespace-nowrap rounded px-[6px] py-[3px] text-xs leading-3 ${
                         isSelected 
-                          ? 'bg-white/80 text-[#294AFB] border border-white dark:border-transparent dark:bg-white/[0.56]' 
+                          ? 'bg-white/80 text-primary border border-white dark:border-transparent dark:bg-white/[0.56]' 
                           : 'bg-surface-raised text-secondary'
                       }`}
                       style={splitTriggers ? undefined : {
@@ -1545,7 +1545,7 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
                         aria-hidden="true"
                         viewBox="0 0 20 20"
                         fill="none"
-                        className="h-4 w-4 text-[#294AFB] dark:text-white"
+                        className="h-4 w-4 text-primary dark:text-white"
                       >
                         <path
                           d="M16.25 5.75 8.5 13.5 4.75 9.75"
@@ -1580,7 +1580,7 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
           onMouseLeave={scheduleMenuEntryClose}
           aria-haspopup="menu"
           aria-expanded={isOpen}
-          className="flex w-full items-center gap-2.5 h-[40px] py-2.5 px-2 text-left text-sm text-foreground transition-colors rounded-lg hover:bg-[#F0F1F4] dark:hover:bg-[#242830] disabled:cursor-not-allowed disabled:opacity-50"
+          className="flex w-full items-center gap-2.5 h-[40px] py-2.5 px-2 text-left text-sm text-foreground transition-colors rounded-lg hover:bg-surface-raised disabled:cursor-not-allowed disabled:opacity-50"
         >
           <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center text-secondary">{triggerIcon}</span>
           <span className="min-w-0 flex-1 truncate">图片/视频模型</span>
@@ -1597,7 +1597,7 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
               onClick={event => openSplitDropdown(mediaType, event.currentTarget)}
               aria-label={mediaType === 'image' ? '图像模型' : '视频模型'}
               aria-expanded={isOpen && activeTab === mediaType}
-              className={`flex h-8 w-[116px] shrink-0 items-center gap-1.5 rounded-lg px-2 text-[13px] text-[#000000] transition-colors hover:bg-surface-raised disabled:cursor-not-allowed disabled:opacity-50 dark:text-foreground ${
+              className={`flex h-8 w-[116px] shrink-0 items-center gap-1.5 rounded-lg px-2 text-[13px] text-foreground transition-colors hover:bg-surface-raised disabled:cursor-not-allowed disabled:opacity-50 dark:text-foreground ${
                 isOpen && activeTab === mediaType ? 'bg-surface-raised' : ''
               }`}
             >
@@ -1630,7 +1630,7 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
         <div
           ref={dropdownRef}
           style={dropdownStyle}
-          className="w-[320px] overflow-x-hidden overflow-y-auto rounded-2xl border-[0.5px] border-[#EAEAEA] bg-white p-2 shadow-[0_4px_12px_0_rgba(0,0,0,0.08)] dark:border-border dark:bg-surface"
+          className="w-[320px] overflow-x-hidden overflow-y-auto rounded-2xl border-[0.5px] border-border bg-surface p-2 shadow-[0_4px_12px_0_rgba(0,0,0,0.08)] dark:border-border dark:bg-surface"
         >
           {renderDropdownContent()}
         </div>,

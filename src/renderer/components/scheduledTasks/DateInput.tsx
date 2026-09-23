@@ -178,10 +178,10 @@ const DateInput: React.FC<DateInputProps> = ({ value, onChange, min, max, placeh
         onClick={() => setOpen(o => !o)}
         className={`flex items-center gap-1.5 text-xs rounded-md border border-border-subtle px-2 py-1 transition-colors ${
           open
-            ? 'border-[#294AFB] bg-surface text-foreground'
+            ? 'border-primary bg-surface text-foreground'
             : value
-              ? 'bg-surface text-foreground hover:border-[#294AFB]/50'
-              : 'bg-surface text-secondary hover:border-[#294AFB]/50'
+              ? 'bg-surface text-foreground hover:border-primary/50'
+              : 'bg-surface text-secondary hover:border-primary/50'
         }`}
       >
         <CalendarIcon className="h-3 w-3 shrink-0 opacity-60" />
@@ -257,11 +257,11 @@ const DateInput: React.FC<DateInputProps> = ({ value, onChange, min, max, placeh
                     onClick={() => handleSelect(day)}
                     className={`w-7 h-7 rounded text-xs transition-colors ${
                       isSelected
-                        ? 'bg-[#294AFB] text-white font-medium'
+                        ? 'bg-primary text-white font-medium'
                         : disabled
                           ? 'text-secondary/30 cursor-not-allowed'
                           : isToday
-                            ? 'text-[#294AFB] font-medium hover:bg-surface-raised'
+                            ? 'text-primary font-medium hover:bg-surface-raised'
                             : 'text-foreground hover:bg-surface-raised'
                     }`}
                   >

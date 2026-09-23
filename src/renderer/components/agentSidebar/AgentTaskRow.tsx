@@ -257,7 +257,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
       ? i18nService.t('myAgentSidebarRunning')
       : i18nService.t('myAgentSidebarUnreadResult');
   const menuItemClassName =
-    'flex w-full items-center gap-2 whitespace-nowrap px-2.5 py-1.5 text-left text-[13px] text-foreground transition-colors hover:bg-black/[0.03] dark:hover:bg-white/[0.04]';
+    'flex w-full items-center gap-2 whitespace-nowrap px-2.5 py-1.5 text-left text-[13px] text-foreground transition-colors hover:bg-surface-raised';
   const menuIconClassName = 'h-3.5 w-3.5';
   const relativeTime = formatAgentTaskRelativeTime(task.updatedAt || task.createdAt);
   const showRelativeTime = !contextLabel && task.indicator !== AgentSidebarIndicator.PendingPermission;
@@ -283,8 +283,8 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
         isSelectionDisabled
           ? 'cursor-default text-foreground/30'
           : task.isSelected && !hasActiveSubagent
-          ? 'cursor-pointer bg-[#E1E3E8] text-foreground hover:bg-[#E1E3E8] dark:bg-[rgba(255,255,255,0.08)]'
-          : 'cursor-pointer text-[#6B6B6B] hover:bg-[rgba(225,227,232,0.5)] dark:text-foreground dark:hover:bg-[rgba(255,255,255,0.08)]'
+          ? 'cursor-pointer bg-surface-raised text-foreground hover:bg-surface-raised'
+          : 'cursor-pointer text-secondary hover:bg-surface-raised dark:text-foreground hover:bg-surface-raised'
       }`}
       onClick={handleRowClick}
       onKeyDown={handleRowKeyDown}

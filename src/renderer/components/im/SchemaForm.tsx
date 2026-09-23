@@ -192,7 +192,7 @@ export const SchemaForm: React.FC<SchemaFormProps> = ({
             onClick={() => handleChange(!boolValue)}
           >
             <div
-              className={`w-4 h-4 rounded-full bg-white shadow-md transform transition-transform ${
+              className={`w-4 h-4 rounded-full bg-surface shadow-md transform transition-transform ${
                 boolValue ? 'translate-x-5' : 'translate-x-0.5'
               }`}
             />

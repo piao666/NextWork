@@ -136,7 +136,7 @@ const SubagentSessionDetail: React.FC<SubagentSessionDetailProps> = ({ subagent,
           <button
             type="button"
             onClick={onBack}
-            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-foreground/60 transition-colors hover:bg-black/[0.05] hover:text-foreground dark:hover:bg-white/[0.05]"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-foreground/60 transition-colors hover:bg-surface-raised hover:text-foreground "
             aria-label={i18nService.t('back') || 'Back'}
           >
             <ArrowLeftIcon className="h-4 w-4" />

@@ -88,7 +88,7 @@ const CopyButton: React.FC<{
         </svg>
       ) : (
         <i
-          className="iconfont icon-NW_icon_fuzhi inline-flex h-4 w-4 shrink-0 items-center justify-center text-[16px] leading-none text-[#6B6B6B]"
+          className="iconfont icon-NW_icon_fuzhi inline-flex h-4 w-4 shrink-0 items-center justify-center text-[16px] leading-none text-secondary"
           aria-hidden="true"
         />
       )}
@@ -115,7 +115,7 @@ const ReEditButton: React.FC<{
       title={i18nService.t('coworkReEdit')}
     >
       <i
-        className="iconfont icon-NW_icon_bianji1 inline-flex h-4 w-4 shrink-0 items-center justify-center text-[16px] leading-none text-[#6B6B6B]"
+        className="iconfont icon-NW_icon_bianji1 inline-flex h-4 w-4 shrink-0 items-center justify-center text-[16px] leading-none text-secondary"
         aria-hidden="true"
       />
     </button>
@@ -352,7 +352,7 @@ const UserMessageItem: React.FC<{
                   />
                 </div>
                 {isGoalSettingMessage && (
-                  <div className="mt-1 inline-flex h-5 shrink-0 items-center gap-1 text-[11px] leading-none text-zinc-400 dark:text-zinc-500 select-none">
+                  <div className="mt-1 inline-flex h-5 shrink-0 items-center gap-1 text-[11px] leading-none text-muted select-none">
                     <GoalIcon className="h-4 w-4 text-[var(--icon-secondary)]" />
                     <span>{i18nService.t('coworkGoalSetAsGoal')}</span>
                   </div>

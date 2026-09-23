@@ -98,16 +98,18 @@ blockquote {
 }
 
 /* AI 回复正文排版（设计稿）：PingFang SC、15px、行高 32px（见 MarkdownContent 的
- * leading-[32px]）；文字色由容器统一下发，浅色 #181818、深色 #868686，子元素不再各带颜色。 */
+ * leading-[32px]）；文字色由容器统一下发 —— 浅色取主题前景色（classic-light 的 #0D0D0D
+ * 即原设计稿 #181818），深色取主题次要色（classic-dark 的 #8B8FA3 ≈ 原 #868686），
+ * 子元素不再各带颜色。 */
 .markdown-content {
   font-family: 'PingFang SC', 'Hiragino Sans GB', -apple-system, BlinkMacSystemFont,
     'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
   letter-spacing: normal;
-  color: #181818;
+  color: var(--lobster-foreground);
 }
 
 .dark .markdown-content {
-  color: #868686;
+  color: var(--lobster-text-secondary);
 }
 
 /* 任务列表项（checkbox 由原始 HTML 带进来）：复选框与文字垂直居中，行高按设计稿 32px */
@@ -122,10 +124,11 @@ blockquote {
   contain-intrinsic-size: 500px;
 }
 
-/* 产物卡片列表容器不再铺底色：底色改由单卡自己带（设计稿 #F2F2F2，深色沿用原列表底色） */
+/* 产物卡片列表容器不再铺底色：底色改由单卡自己带（设计稿 #F2F2F2 即主题的 elevated 底色，
+   深色沿用原列表底色） */
 
 .artifact-preview-card-row {
-  background-color: #F2F2F2;
+  background-color: var(--lobster-surface-raised);
 }
 
 .dark .artifact-preview-card-row {
@@ -133,11 +136,11 @@ blockquote {
 }
 
 .artifact-preview-card-row:hover {
-  background-color: #e6e6e6;
+  background-color: var(--lobster-border);
 }
 
 .dark .artifact-preview-card-row:hover {
-  background-color: rgba(255, 255, 255, 0.035);
+  background-color: var(--lobster-surface-raised);
 }
 
 :root {
@@ -739,13 +742,13 @@ body.model-dropdown-open .draggable {
   font-size: 13px;
   font-weight: 500;
   line-height: 12px;
-  color: #2B2B2B;
+  color: var(--lobster-foreground);
 }
 
 .sidebar-identity-id {
   font-size: 12px;
   line-height: 10px;
-  color: #6B6B6B;
+  color: var(--lobster-text-secondary);
 }
 
 /* Sidebar user menu: action buttons */
@@ -779,13 +782,11 @@ body.model-dropdown-open .draggable {
   width: 14px;
   height: 14px;
   font-size: 14px;
-  color: #464646;
+  /* 浅色原 #464646、深色原 #878B9F，均为次要文字灰：统一走主题次要色
+     （classic-light #6B7280 / classic-dark #8B8FA3），深浅各取其一，不再需要 .dark 覆盖 */
+  color: var(--lobster-text-secondary);
   flex-shrink: 0;
   margin-top: -2px;
-}
-
-.dark .iconfont.copy-button-icon {
-  color: #878B9F;
 }
 
 /* Sidebar 用户菜单弹窗内：复制图标 14px → 12px（其余属性继承基础类） */
@@ -798,9 +799,9 @@ body.model-dropdown-open .draggable {
 .copy-tooltip {
   font-size: 11px;
   line-height: 14px;
-  background-color: #FFFFFF;
-  color: #6B6B6B;
-  border: 1px solid #E5E5E5;
+  background-color: var(--lobster-surface);
+  color: var(--lobster-text-secondary);
+  border: 1px solid var(--lobster-border);
   padding: 2px 6px;
   border-radius: 4px;
 }
@@ -974,13 +975,13 @@ body.model-dropdown-open .draggable {
   }
 }
 
-/* 「进行中」文案的扫光：浅色按设计稿取值（#d3d3d3 ⇄ #4c4c4c），
-   深色沿用同一道光的走向但提亮，否则中段 #4c4c4c 比底色还暗、字会糊掉。
+/* 「进行中」文案的扫光：取值走主题变量 —— 浅色取 muted ⇄ secondary（设计稿 #d3d3d3 ⇄ #4c4c4c
+   同属灰阶），深色下 secondary 比底色亮，中段不会糊掉。
    取值走自定义属性，`background-image` 只在基础规则里声明一次 —— 深色覆盖和
    下面的 reduced-motion 复位都只改取值/声明，不会互相打架。 */
 .shimmer-text {
-  --shimmer-text-edge: #d3d3d3;
-  --shimmer-text-center: #4c4c4c;
+  --shimmer-text-edge: var(--lobster-text-muted);
+  --shimmer-text-center: var(--lobster-text-secondary);
   background-image: linear-gradient(
     270deg,
     var(--shimmer-text-edge) 0%,
@@ -995,8 +996,8 @@ body.model-dropdown-open .draggable {
 }
 
 .dark .shimmer-text {
-  --shimmer-text-edge: #868686;
-  --shimmer-text-center: #d3d3d3;
+  --shimmer-text-edge: var(--lobster-text-secondary);
+  --shimmer-text-center: var(--lobster-text-primary);
 }
 
 @keyframes shimmer-text-sweep {
@@ -1197,7 +1198,7 @@ body.model-dropdown-open .draggable {
   flex-shrink: 0;
 }
 
-/* 用户消息时间戳（设计稿）：PingFang SC、14px、行高 22px、#6B6B6B。
+/* 用户消息时间戳（设计稿）：PingFang SC、14px、行高 22px、#6B6B6B → 主题次要色。
    特指这里的一行，父级的 text-[11px]/text-zinc-400 不再下发给它 */
 .cowork-user-message-time {
   display: flex;
@@ -1208,10 +1209,10 @@ body.model-dropdown-open .draggable {
   font-weight: normal;
   line-height: 22px;
   letter-spacing: normal;
-  color: #6B6B6B;
+  color: var(--lobster-text-secondary);
 }
 
-/* 用户消息气泡（设计稿）：内边距 16px、圆角 16/16/0/16、底色 #F2F2F2、无阴影。
+/* 用户消息气泡（设计稿）：内边距 16px、圆角 16/16/0/16、底色 #F2F2F2 → 主题 elevated 底色、无阴影。
    深色仍走主题的 bg-surface（调用处 dark:bg-surface 覆盖） */
 .cowork-user-message-bubble {
   display: flex;
@@ -1219,10 +1220,10 @@ body.model-dropdown-open .draggable {
   z-index: 0;
   padding: 16px;
   border-radius: 16px 16px 0 16px;
-  background: #F2F2F2;
+  background: var(--lobster-surface-raised);
 }
 
-/* 用户消息正文（设计稿）：PingFang SC、15px、行高 28px、浅色 #181818。
+/* 用户消息正文（设计稿）：PingFang SC、15px、行高 28px、浅色 #181818 → 主题前景色。
    深色仍走原有的 text-foreground/90（由调用处下发的 dark: 变体）。
    这里是块级而非 flex：align-items: center 属 unsafe 对齐，内容超过
    max-height 时会向上下两端同时溢出，顶部那半截落在滚动区之外、滚不回来，
@@ -1235,7 +1236,7 @@ body.model-dropdown-open .draggable {
   font-weight: normal;
   line-height: 28px;
   letter-spacing: normal;
-  color: #181818;
+  color: var(--lobster-foreground);
   max-height: 310px;
   overflow-y: auto;
   /* 滚动条贴气泡右边缘：负外边距抵消气泡的 16px 右内边距，滚动条落在右侧
@@ -1245,8 +1246,8 @@ body.model-dropdown-open .draggable {
   padding-right: 16px;
 }
 
-/* cowork 消息区统一滚动条：宽 6px、圆角 10px、rgba(0,0,0,0.1)（各滚动区共用，
-   见 .cowork-user-message-text 与 ThinkingBlock 的展开区） */
+/* cowork 消息区统一滚动条：宽 6px、圆角 10px、滑块色走主题滚动条变量（原写死
+   rgba(0,0,0,0.1)，深色主题下等于在深底上画一条黑条，几乎看不见） */
 .cowork-scrollbar::-webkit-scrollbar {
   width: 6px;
 }
@@ -1258,7 +1259,7 @@ body.model-dropdown-open .draggable {
 .cowork-scrollbar::-webkit-scrollbar-thumb,
 .cowork-scrollbar::-webkit-scrollbar-thumb:hover {
   border-radius: 10px;
-  background: rgba(0, 0, 0, 0.1);
+  background: var(--lobster-scroll-thumb);
 }
 
 /* Markdown 段落（设计稿）：PingFang SC、15px、行高 24px。
@@ -1277,7 +1278,7 @@ body.model-dropdown-open .draggable {
   letter-spacing: normal;
 }
 
-/* Markdown 二级标题（设计稿）：PingFang SC、15px、字重 600、行高 24px、#181818；
+/* Markdown 二级标题（设计稿）：PingFang SC、15px、字重 600、行高 24px、#181818 → 主题前景色；
    深色仍走调用处的 dark:text-foreground */
 .markdown-heading-h2 {
   display: flex;
@@ -1288,11 +1289,11 @@ body.model-dropdown-open .draggable {
   font-weight: 600;
   line-height: 24px;
   letter-spacing: normal;
-  color: #181818;
+  color: var(--lobster-foreground);
 }
 
-/* Markdown 表头单元格（设计稿）：PingFang SC、15px、字重 500、行高 22px、#181818，
-   框线浅色 #EBEBEB、其它主题走主题变量；深色文字仍走调用处的 dark:text-foreground */
+/* Markdown 表头单元格（设计稿）：PingFang SC、15px、字重 500、行高 22px、#181818 → 主题前景色，
+   框线走主题 border；深色文字仍走调用处的 dark:text-foreground */
 .markdown-table-head-cell {
   font-family: 'PingFang SC', 'Hiragino Sans GB', -apple-system, BlinkMacSystemFont,
     'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
@@ -1300,18 +1301,14 @@ body.model-dropdown-open .draggable {
   font-weight: 500;
   line-height: 22px;
   letter-spacing: normal;
-  color: #181818;
+  color: var(--lobster-foreground);
   /* 只保留右、下两条线：上/左边框会和表格容器的外框叠成重影 */
-  border: 1px solid #EBEBEB;
+  border: 1px solid var(--lobster-border);
   border-top: none;
   border-left: none;
 }
 
-.dark .markdown-table-head-cell {
-  border-color: var(--lobster-border);
-}
-
-/* Markdown 表格单元格（设计稿）：PingFang SC、15px、字重 500、#3D3D3D，行高 40px（行高不写死，
+/* Markdown 表格单元格（设计稿）：PingFang SC、15px、字重 500、#3D3D3D → 主题前景色，行高 40px（行高不写死，
    由 height 决定）；深色仍走调用处下发的 dark:text-foreground/90 */
 .markdown-table-cell {
   font-family: 'PingFang SC', 'Hiragino Sans GB', -apple-system, BlinkMacSystemFont,
@@ -1319,20 +1316,20 @@ body.model-dropdown-open .draggable {
   font-size: 15px;
   font-weight: 500;
   letter-spacing: normal;
-  color: #3D3D3D;
+  color: var(--lobster-foreground);
   /* 上下内边距已由调用处去掉，高度整格钉 40px */
   height: 40px;
 }
 
-/* Markdown 表格表头（设计稿）：整行 40px 高、右上角 8px 圆角、底边框 1px #EBEBEB；
+/* Markdown 表格表头（设计稿）：整行 40px 高、右上角 8px 圆角、底边框 1px 主题 border；
    底色按设计说明走主题的 bg-surface-raised，不硬编码 #F7F7F7 */
 .markdown-table-head {
   height: 40px;
   border-radius: 0 8px 0 0;
-  border-bottom: 1px solid #EBEBEB;
+  border-bottom: 1px solid var(--lobster-border);
 }
 
-/* 文件链接文字（设计稿）：PingFang SC、15px、字重 500、行高 16px、主色 #294AFB */
+/* 文件链接文字（设计稿）：PingFang SC、15px、字重 500、行高 16px、主色 #294AFB → 主题主色 */
 .markdown-file-link {
   display: flex;
   align-items: center;
@@ -1342,10 +1339,11 @@ body.model-dropdown-open .draggable {
   font-weight: 500;
   line-height: 16px;
   letter-spacing: normal;
-  color: #294AFB;
+  color: var(--lobster-primary);
 }
 
-/* 深度思考折叠态标题（设计稿）：PingFang SC、15px、行高 23px、#868686 */
+/* 深度思考折叠态标题（设计稿）：PingFang SC、15px、行高 23px、#868686 → 主题次要色
+   （调用处的 dark:text-secondary 与之同值，保留亦无害） */
 .cowork-thinking-collapsed-title {
   display: flex;
   align-items: center;
@@ -1355,10 +1353,10 @@ body.model-dropdown-open .draggable {
   font-weight: normal;
   line-height: 23px;
   letter-spacing: normal;
-  color: #868686;
+  color: var(--lobster-text-secondary);
 }
 
-/* 助手消息底部操作行（设计稿）：PingFang SC、14px、行高 24px、#585858。
+/* 助手消息底部操作行（设计稿）：PingFang SC、14px、行高 24px、#585858 → 主题次要色。
    覆盖基类 messageMetaClassName 里的 text-[11px]/text-zinc-400（同特异性、本文件在后） */
 .cowork-assistant-message-meta {
   font-family: 'PingFang SC', 'Hiragino Sans GB', -apple-system, BlinkMacSystemFont,
@@ -1367,13 +1365,13 @@ body.model-dropdown-open .draggable {
   font-weight: normal;
   line-height: 24px;
   letter-spacing: normal;
-  color: #585858;
+  color: var(--lobster-text-secondary);
 }
 
-/* 输入框占位文案（设计稿）：PingFang SC、14px、行高 24px、#B5B5B5。
+/* 输入框占位文案（设计稿）：PingFang SC、14px、行高 24px、#B5B5B5 → 主题 muted 文字色。
    覆盖调用处的 text-secondary/60；text-align: justify 同设计稿，单行时浏览器本就不生效，
    这行是多行占位，保留声明即可。不套 display: flex —— 占位要和真实输入的正文顶端对齐，
-   居中会错位。深色下同样是这个色，要跟主题再补 .dark 覆盖 */
+   居中会错位。走主题变量后深浅两态自动跟随，无需再补 .dark 覆盖 */
 .cowork-prompt-placeholder {
   font-family: 'PingFang SC', 'Hiragino Sans GB', -apple-system, BlinkMacSystemFont,
     'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
@@ -1382,7 +1380,7 @@ body.model-dropdown-open .draggable {
   line-height: 24px;
   text-align: justify;
   letter-spacing: normal;
-  color: #B5B5B5;
+  color: var(--lobster-text-muted);
 }
 
 /* 引擎准备面板文案（设计稿）共用 PingFang SC 字体栈：标题 24px/字重 500/行高 32px/#181818、

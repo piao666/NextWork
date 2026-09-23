@@ -990,7 +990,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
             placeholder={i18nService.t('searchSkills')}
             value={skillSearchQuery}
             onChange={(e) => setSkillSearchQuery(e.target.value)}
-            className="w-full pl-9 pr-8 py-2 text-sm rounded-xl bg-surface dark:bg-[#1B1D27] text-foreground placeholder-secondary border border-border focus:outline-none focus:ring-2 focus:ring-primary"
+            className="w-full pl-9 pr-8 py-2 text-sm rounded-xl bg-surface text-foreground placeholder-secondary border border-border focus:outline-none focus:ring-2 focus:ring-primary"
           />
           {skillSearchQuery && (
             <button
@@ -1106,7 +1106,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
             }}
             className={`relative px-2.5 pb-2.5 pt-0.5 text-[13px] font-semibold transition-colors ${
               activeTab === 'installed'
-                ? 'text-[#191A1A] dark:text-white'
+                ? 'text-foreground dark:text-white'
                 : 'text-secondary hover:text-foreground'
             }`}
           >
@@ -1132,7 +1132,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
             }}
             className={`relative px-2.5 pb-2.5 pt-0.5 text-[13px] font-semibold transition-colors ${
               activeTab === 'marketplace'
-                ? 'text-[#191A1A] dark:text-white'
+                ? 'text-foreground dark:text-white'
                 : 'text-secondary hover:text-foreground'
             }`}
           >
@@ -1172,8 +1172,8 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
               }}
               className={`rounded-lg px-3 py-1 text-xs font-medium transition-colors border dark:rounded-[6px] dark:text-[13px] ${
                 activeMarketTag === 'all'
-                  ? 'bg-[#294AFB] text-white border-[#294AFB]'
-                  : 'dark:bg-[#1B1D27] border-[#E5E7EB] dark:border-[#242731] text-[#6B6B6B] dark:text-[#8B8FA4] hover:text-foreground'
+                  ? 'bg-primary text-white border-primary'
+                  : 'dark:bg-surface border-border text-secondary hover:text-foreground'
               }`}
             >
               {i18nService.t('skillCategoryAll')}
@@ -1194,8 +1194,8 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
                 }}
                 className={`rounded-lg px-3 py-1 text-xs font-medium transition-colors border dark:rounded-[6px] dark:text-[13px] ${
                   activeMarketTag === tag.id
-                    ? 'bg-[#294AFB] text-white border-[#294AFB]'
-                    : 'dark:bg-[#1B1D27] border-[#E5E7EB] dark:border-[#242731] text-[#6B6B6B] dark:text-[#8B8FA4] hover:text-foreground'
+                    ? 'bg-primary text-white border-primary'
+                    : 'dark:bg-surface border-border text-secondary hover:text-foreground'
                 }`}
               >
                 {tag.label}
@@ -1245,7 +1245,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
               <div className="flex items-start justify-between mb-3">
                 <div className="flex items-start gap-2 min-w-0">
                   <div className="w-10 h-10 rounded-lg flex items-center justify-center flex-shrink-0" style={{ background: 'rgba(0, 135, 255, 0.1)' }}>
-                    <i className="iconfont icon-ico_jineng" style={{ fontSize: 20, color: '#0087FF' }} />
+                    <i className="iconfont icon-ico_jineng" style={{ fontSize: 20, color: 'var(--lobster-primary)' }} />
                   </div>
                   {(() => {
                     const parts = skillService.resolveInstalledSkillNameParts(skill);
@@ -1258,11 +1258,11 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
                         </span>
                         <div className="flex items-center gap-1.5 min-w-0">
                           {subtitleZh && (
-                            <span className="text-xs text-secondary dark:text-[#878B9F] truncate">
+                            <span className="text-xs text-secondary truncate">
                               {subtitleZh}
                             </span>
                           )}
-                          <span className="px-1.5 h-[18px] inline-flex items-center justify-center leading-[18px] rounded border border-[#E5E7EB] dark:border-[#242731] font-medium text-[11px] text-[#6B6B6B] dark:text-[#8B8FA4] flex-shrink-0">
+                          <span className="px-1.5 h-[18px] inline-flex items-center justify-center leading-[18px] rounded border border-border font-medium text-[11px] text-secondary flex-shrink-0">
                             v{skill.version || '1.0.0'}
                           </span>
                         </div>
@@ -1285,12 +1285,12 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
                     className={`w-9 h-5 rounded-full flex items-center transition-colors flex-shrink-0 ${
                       readOnly ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
                     } ${
-                      skill.enabled ? 'bg-[#294AFB]' : 'bg-gray-400 dark:bg-gray-600'
+                      skill.enabled ? 'bg-primary' : 'bg-gray-400 dark:bg-gray-600'
                     }`}
                     onClick={(e) => { e.stopPropagation(); if (!readOnly) handleToggleSkill(skill.id); }}
                   >
                     <div
-                      className={`w-3.5 h-3.5 rounded-full bg-white shadow-md transform transition-transform ${
+                      className={`w-3.5 h-3.5 rounded-full bg-surface shadow-md transform transition-transform ${
                         skill.enabled ? 'translate-x-[18px]' : 'translate-x-[3px]'
                       }`}
                     />
@@ -1408,7 +1408,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
                 <div className="flex items-start justify-between mb-3">
                   <div className="flex items-start gap-2 min-w-0">
                     <div className="w-10 h-10 rounded-lg flex items-center justify-center flex-shrink-0" style={{ background: 'rgba(0, 135, 255, 0.1)' }}>
-                      <i className="iconfont icon-ico_jineng" style={{ fontSize: 20, color: '#0087FF' }} />
+                      <i className="iconfont icon-ico_jineng" style={{ fontSize: 20, color: 'var(--lobster-primary)' }} />
                     </div>
                     {(() => {
                       const parts = skillService.resolveMarketplaceSkillNameParts(skill);
@@ -1421,11 +1421,11 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
                           </span>
                           <div className="flex items-center gap-1.5 min-w-0">
                             {subtitleZh && (
-                              <span className="text-xs text-secondary dark:text-[#878B9F] truncate">
+                              <span className="text-xs text-secondary truncate">
                                 {subtitleZh}
                               </span>
                             )}
-                            <span className="px-1.5 h-[18px] inline-flex items-center justify-center leading-[18px] rounded border border-[#E5E7EB] dark:border-[#242731] font-medium text-[11px] text-[#6B6B6B] dark:text-[#8B8FA4] flex-shrink-0">
+                            <span className="px-1.5 h-[18px] inline-flex items-center justify-center leading-[18px] rounded border border-border font-medium text-[11px] text-secondary flex-shrink-0">
                               v{skill.version || '1.0.0'}
                             </span>
                           </div>
@@ -1470,7 +1470,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
                 <div className="mt-auto flex items-center gap-2 text-[11px] text-secondary">
                   {skill.source?.from && (
                     <>
-                      <span className="px-2 py-1 rounded bg-surface-raised font-medium text-xs text-[#6B6B6B] dark:text-[#8B8FA4]">
+                      <span className="px-2 py-1 rounded bg-surface-raised font-medium text-xs text-secondary">
                         {resolveSkillSourceFromSync(skill.source.from)}
                       </span>
                     </>
@@ -1505,7 +1505,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
             <div className="mb-4 flex flex-shrink-0 items-start justify-between">
               <div className="flex items-center gap-3 min-w-0">
                 <div className="w-10 h-10 rounded-lg flex items-center justify-center flex-shrink-0" style={{ background: 'rgba(0, 135, 255, 0.1)' }}>
-                  <i className="iconfont icon-ico_jineng" style={{ fontSize: 20, color: '#0087FF' }} />
+                  <i className="iconfont icon-ico_jineng" style={{ fontSize: 20, color: 'var(--lobster-primary)' }} />
                 </div>
                 <div className="min-w-0">
                   <div className="text-base font-semibold text-foreground truncate">
@@ -1602,7 +1602,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
                     type="button"
                     onClick={() => handleInstallMarketplaceSkill(selectedMarketplaceSkill)}
                     disabled={installingSkillId !== null}
-                    className="w-full py-2.5 rounded-xl bg-[#294AFB] text-white text-sm font-medium hover:bg-[#1E3FD9] transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-1.5"
+                    className="w-full py-2.5 rounded-xl bg-primary text-white text-sm font-medium hover:bg-primary-hover transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-1.5"
                   >
                     {installingSkillId === selectedMarketplaceSkill.id ? i18nService.t('skillInstalling') : i18nService.t('skillInstall')}
                   </button>
@@ -1631,7 +1631,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
             <div className="mb-4 flex flex-shrink-0 items-start justify-between">
               <div className="flex items-center gap-3 min-w-0">
                 <div className="w-10 h-10 rounded-lg flex items-center justify-center flex-shrink-0" style={{ background: 'rgba(0, 135, 255, 0.1)' }}>
-                  <i className="iconfont icon-ico_jineng" style={{ fontSize: 20, color: '#0087FF' }} />
+                  <i className="iconfont icon-ico_jineng" style={{ fontSize: 20, color: 'var(--lobster-primary)' }} />
                 </div>
                 <div className="min-w-0">
                   <div className="text-base font-semibold text-foreground truncate">
@@ -1729,7 +1729,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
                 className={`w-9 h-5 rounded-full flex items-center transition-colors flex-shrink-0 ${
                   readOnly ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
                 } ${
-                  selectedSkill.enabled ? 'bg-[#294AFB]' : 'bg-gray-400 dark:bg-gray-600'
+                  selectedSkill.enabled ? 'bg-primary' : 'bg-gray-400 dark:bg-gray-600'
                 }`}
                 onClick={() => {
                   if (readOnly) return;
@@ -1738,7 +1738,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
                 }}
               >
                 <div
-                  className={`w-3.5 h-3.5 rounded-full bg-white shadow-md transform transition-transform ${
+                  className={`w-3.5 h-3.5 rounded-full bg-surface shadow-md transform transition-transform ${
                     selectedSkill.enabled ? 'translate-x-[18px]' : 'translate-x-[3px]'
                   }`}
                 />
@@ -1833,7 +1833,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
                   }}
                   className={`px-3 py-1.5 text-sm font-medium transition-colors relative ${
                     importTab === type
-                      ? 'text-[#191A1A] dark:text-white'
+                      ? 'text-foreground dark:text-white'
                       : 'text-secondary hover:text-foreground'
                   }`}
                 >

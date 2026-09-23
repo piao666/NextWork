@@ -84,7 +84,7 @@ const AgentAvatar: React.FC<{ agent: AgentSidebarAgentNode }> = ({ agent }) => {
 
   if (isAgentImageAvatar(agent.icon)) {
     return (
-      <div className="relative h-4 w-4 flex-shrink-0 overflow-hidden rounded-full border border-white bg-white dark:border-white">
+      <div className="relative h-4 w-4 flex-shrink-0 overflow-hidden rounded-full border border-white bg-surface dark:border-white">
         <RecoverableAgentImageAvatar
           agentId={agent.id}
           icon={agent.icon}
@@ -160,7 +160,7 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
     return b.timestamp - a.timestamp;
   });
   const menuItemClassName =
-    'flex w-full items-center gap-2 whitespace-nowrap px-2.5 py-1.5 text-left text-[13px] text-foreground transition-colors hover:bg-black/[0.03] dark:hover:bg-white/[0.04]';
+    'flex w-full items-center gap-2 whitespace-nowrap px-2.5 py-1.5 text-left text-[13px] text-foreground transition-colors hover:bg-surface-raised';
   const dangerMenuItemClassName =
     'flex w-full items-center gap-2 whitespace-nowrap px-2.5 py-1.5 text-left text-[13px] text-red-500 transition-colors hover:bg-red-500/10';
   const disabledMenuItemClassName =
@@ -359,10 +359,10 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
               void handleAgentHeaderClick();
             }
           }}
-          className={`relative flex h-full w-full cursor-pointer items-center gap-2 rounded-lg py-0 pl-3 pr-3 text-left text-sm text-secondary transition-colors hover:text-foreground dark:hover:bg-[rgba(255,255,255,0.08)] ${
+          className={`relative flex h-full w-full cursor-pointer items-center gap-2 rounded-lg py-0 pl-3 pr-3 text-left text-sm text-secondary transition-colors hover:text-foreground hover:bg-surface-raised ${
             isSelected
-              ? 'bg-[#E1E3E8] hover:bg-[#E1E3E8] dark:bg-[rgba(255,255,255,0.08)]'
-              : 'hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-[rgba(255,255,255,0.08)]'
+              ? 'bg-surface-raised hover:bg-surface-raised'
+              : 'hover:bg-surface-raised hover:bg-surface-raised'
           }`}
         >
           <span className="flex h-4 w-4 shrink-0 items-center justify-center leading-none text-foreground">
@@ -370,7 +370,7 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
           </span>
           <span className="flex min-w-0 flex-1 items-center gap-1.5 text-left">
             <span className="flex items-start min-w-0 flex-1">
-              <span className="truncate font-normal text-[#191A1A] dark:text-foreground">{agentName}</span>
+              <span className="truncate font-normal text-foreground">{agentName}</span>
               {isUnusedCustomAgent && (
                 <span className="mt-[2px] ml-0.5 h-2 w-2 shrink-0 rounded-full bg-[#F00E0E] border border-white" />
               )}
@@ -412,7 +412,7 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
               >
                 <SidebarMenuIcon
                   name={SidebarMenuIconName.NewTask}
-                  className="h-3 w-3 text-[#3A3A3A]"
+                  className="h-3 w-3 text-foreground"
                 />
               </button>
             </div>

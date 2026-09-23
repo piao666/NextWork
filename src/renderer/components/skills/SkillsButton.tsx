@@ -36,7 +36,7 @@ const SkillsButton: React.FC<SkillsButtonProps> = ({
         title={i18nService.t('skills')}
         aria-label={i18nService.t('skills')}
       >
-        <i className="iconfont icon-ico_jineng" style={{ fontSize: 14, color: '#0087FF' }} />
+        <i className="iconfont icon-ico_jineng" style={{ fontSize: 14, color: 'var(--lobster-primary)' }} />
       </button>
       <SkillsPopover
         isOpen={isPopoverOpen}

@@ -41,7 +41,7 @@ const AppIcon: React.FC<{ className?: string }> = ({ className }) => (
 const ShareButtonPlaceholder: React.FC = () => (
   <span
     aria-hidden="true"
-    className="invisible inline-flex h-9 flex-shrink-0 items-center justify-center gap-1.5 rounded-lg border border-[#B5B5B5] bg-transparent px-3 text-sm font-medium dark:border-border"
+    className="invisible inline-flex h-9 flex-shrink-0 items-center justify-center gap-1.5 rounded-lg border border-border bg-transparent px-3 text-sm font-medium dark:border-border"
   >
     <i
       className="iconfont icon-NC_icon_dakaixinyeqian"
@@ -292,7 +292,7 @@ const OpenDropdown: React.FC<OpenDropdownProps> = ({
         <button
           type="button"
           onClick={handleBrowserOpen}
-          className="flex w-full items-center gap-2.5 px-3 py-2 text-sm text-foreground hover:bg-black/[0.06] dark:hover:bg-white/[0.08] transition-colors text-left"
+          className="flex w-full items-center gap-2.5 px-3 py-2 text-sm text-foreground hover:bg-surface-raised transition-colors text-left"
         >
           <ArtifactPreviewGlobeIcon className="w-4 h-4 text-primary flex-shrink-0" />
           <span className="truncate">{browserOpenAction.label}</span>
@@ -309,7 +309,7 @@ const OpenDropdown: React.FC<OpenDropdownProps> = ({
               key={idx}
               type="button"
               onClick={() => handleOpenWithSpecificApp(app)}
-              className="flex w-full items-center gap-2.5 px-3 py-2 text-sm text-foreground hover:bg-black/[0.06] dark:hover:bg-white/[0.08] transition-colors text-left"
+              className="flex w-full items-center gap-2.5 px-3 py-2 text-sm text-foreground hover:bg-surface-raised transition-colors text-left"
             >
               {app.icon ? (
                 <img src={app.icon} alt="" className="w-4 h-4 flex-shrink-0" draggable={false} />
@@ -324,7 +324,7 @@ const OpenDropdown: React.FC<OpenDropdownProps> = ({
         <button
           type="button"
           onClick={handleOpenWithDefault}
-          className="flex w-full items-center gap-2.5 px-3 py-2 text-sm text-foreground hover:bg-black/[0.06] dark:hover:bg-white/[0.08] transition-colors text-left"
+          className="flex w-full items-center gap-2.5 px-3 py-2 text-sm text-foreground hover:bg-surface-raised transition-colors text-left"
         >
           <AppIcon className="w-4 h-4 text-secondary flex-shrink-0" />
           <span>{t('artifactOpenWithApp')}</span>
@@ -336,7 +336,7 @@ const OpenDropdown: React.FC<OpenDropdownProps> = ({
           <button
             type="button"
             onClick={handleRevealInFolder}
-            className="flex w-full items-center gap-2.5 px-3 py-2 text-sm text-foreground hover:bg-black/[0.06] dark:hover:bg-white/[0.08] transition-colors text-left"
+            className="flex w-full items-center gap-2.5 px-3 py-2 text-sm text-foreground hover:bg-surface-raised transition-colors text-left"
           >
             <FolderIcon className="w-4 h-4 text-secondary flex-shrink-0" />
             <span>{t('artifactOpenInFolder')}</span>
@@ -483,7 +483,7 @@ const ArtifactPreviewCard: React.FC<ArtifactPreviewCardProps> = ({
               return nextOpen;
             });
           }}
-          className="ml-auto inline-flex h-9 flex-shrink-0 items-center justify-center gap-1 rounded-lg border border-[#B5B5B5] dark:border-border bg-transparent px-3 text-sm font-medium text-foreground transition-colors hover:bg-[#D8D8D8] dark:hover:bg-white/[0.08]"
+          className="ml-auto inline-flex h-9 flex-shrink-0 items-center justify-center gap-1 rounded-lg border border-border bg-transparent px-3 text-sm font-medium text-foreground transition-colors hover:bg-surface-raised"
           aria-label={t('artifactPreviewCardOpenWith')}
         >
           <i
@@ -497,7 +497,7 @@ const ArtifactPreviewCard: React.FC<ArtifactPreviewCardProps> = ({
           <button
             type="button"
             onClick={handleShareClick}
-            className="inline-flex h-9 flex-shrink-0 items-center justify-center gap-1.5 rounded-lg border border-[#B5B5B5] dark:border-border bg-transparent px-3 text-sm font-medium text-foreground transition-colors hover:bg-[#D8D8D8] dark:hover:bg-white/[0.08]"
+            className="inline-flex h-9 flex-shrink-0 items-center justify-center gap-1.5 rounded-lg border border-border bg-transparent px-3 text-sm font-medium text-foreground transition-colors hover:bg-surface-raised"
             aria-label={t('htmlShare')}
           >
             <i
@@ -562,7 +562,7 @@ const ArtifactPreviewCard: React.FC<ArtifactPreviewCardProps> = ({
         <button
           type="button"
           onClick={handleShareClick}
-          className="inline-flex h-9 flex-shrink-0 items-center justify-center gap-1.5 rounded-lg border border-[#B5B5B5] dark:border-border bg-transparent px-3 text-sm font-medium text-foreground transition-colors hover:bg-[#D8D8D8] dark:hover:bg-white/[0.08]"
+          className="inline-flex h-9 flex-shrink-0 items-center justify-center gap-1.5 rounded-lg border border-border bg-transparent px-3 text-sm font-medium text-foreground transition-colors hover:bg-surface-raised"
           aria-label={t('htmlShare')}
         >
           <i

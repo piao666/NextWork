@@ -106,7 +106,7 @@ const ModelThinkingMenu: React.FC<ModelThinkingMenuProps> = ({
             }`}
           >
             <span
-              className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow-sm transition-transform ${
+              className={`absolute top-0.5 h-4 w-4 rounded-full bg-surface shadow-sm transition-transform ${
                 thinkingEnabled ? 'translate-x-[18px]' : 'translate-x-0.5'
               }`}
             />

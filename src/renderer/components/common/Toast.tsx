@@ -34,7 +34,7 @@ const Toast: React.FC<ToastProps> = ({ message, type = 'success', duration = 200
       style={positionStyles}
     >
       <div 
-        className="flex items-center justify-center gap-2 rounded-lg bg-white dark:bg-[#2A2A2A]"
+        className="flex items-center justify-center gap-2 rounded-lg bg-surface dark:bg-surface-raised"
         style={{
           padding: '12px 20px',
           boxShadow: '0px 0px 10px 0px rgba(0, 0, 0, 0.08)'

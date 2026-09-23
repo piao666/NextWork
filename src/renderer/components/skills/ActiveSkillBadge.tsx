@@ -33,7 +33,7 @@ const ActiveSkillBadge = React.forwardRef<HTMLDivElement>((_, ref) => {
             type="button"
             key={skill.id}
             onClick={(e) => handleRemoveSkill(e, skill.id)}
-            className="group inline-flex h-5 max-w-[240px] items-center gap-1 rounded bg-[rgba(225,227,232,0.5)] py-0.5 pl-1.5 pr-2 text-xs font-normal leading-4 text-black transition-colors hover:bg-[#E1E3E8] dark:bg-white/[0.08] dark:text-foreground dark:hover:bg-white/[0.12]"
+            className="group inline-flex h-5 max-w-[240px] items-center gap-1 rounded bg-surface-raised py-0.5 pl-1.5 pr-2 text-xs font-normal leading-4 text-black transition-colors hover:bg-surface-raised dark:text-foreground dark:hover:bg-border"
             title={i18nService.t('clearSkill')}
           >
             <span className="relative flex h-3 w-3 shrink-0 items-center justify-center">

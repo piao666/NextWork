@@ -68,12 +68,12 @@ const WindowsAppTitleBar: React.FC<WindowsAppTitleBarProps> = ({
   return (
     <div
       data-skin-app-titlebar="true"
-      className="draggable relative flex h-12 shrink-0 items-center justify-end bg-[#F3F4F6] px-3 py-3 dark:bg-surface-raised"
+      className="draggable relative flex h-12 shrink-0 items-center justify-end bg-surface-raised px-3 py-3 dark:bg-surface-raised"
     >
         <div
           data-skin-app-titlebar-sidebar="true"
           className={`absolute left-0 top-0 z-10 flex h-[78px] shrink-0 ${
-          isSidebarCollapsed ? 'items-start gap-1 pl-3 pt-5' : 'flex-col bg-[#F3F4F6] px-3 pt-5 dark:bg-surface-raised'
+          isSidebarCollapsed ? 'items-start gap-1 pl-3 pt-5' : 'flex-col bg-surface-raised px-3 pt-5 dark:bg-surface-raised'
         }`}
         style={isSidebarCollapsed ? undefined : { width: sidebarWidth }}
       >
@@ -122,13 +122,13 @@ const WindowsAppTitleBar: React.FC<WindowsAppTitleBarProps> = ({
         {!isSidebarCollapsed && (
           <div className="mt-1 flex h-[38px] min-w-0 flex-col gap-1 self-stretch pl-2">
             <span
-              className="truncate text-[18px] font-bold leading-[22px] text-[#181818] dark:text-foreground"
+              className="truncate text-[18px] font-bold leading-[22px] text-foreground"
               title={systemName ?? undefined}
             >
               {systemName || i18nService.t('cowork')}
             </span>
             {appVersion && (
-              <span className="truncate text-xs font-normal leading-3 text-[#797979] dark:text-secondary">
+              <span className="truncate text-xs font-normal leading-3 text-secondary">
                 {appVersion}
               </span>
             )}

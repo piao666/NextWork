@@ -123,7 +123,7 @@ const FileCard: React.FC<AttachmentCardProps> = ({ attachment, onRemove, label }
       title={attachment.path}
     >
       {/* File type icon */}
-      <div className="flex h-12 w-12 flex-shrink-0 items-center justify-center rounded-xl bg-black/[0.04] dark:bg-white/[0.08]">
+      <div className="flex h-12 w-12 flex-shrink-0 items-center justify-center rounded-xl bg-surface-raised">
         {attachment.isDirectory ? (
           <FolderIcon className="h-7 w-7 flex-shrink-0 text-amber-500" />
         ) : (

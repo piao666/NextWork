@@ -46,7 +46,7 @@ const EnterpriseSelectionModal: React.FC<EnterpriseSelectionModalProps> = ({
       {/* 弹窗内容 */}
       <div className="relative h-full flex items-center justify-center p-4">
         <div 
-          className="bg-white rounded-[24px] shadow-2xl overflow-hidden"
+          className="bg-surface rounded-[24px] shadow-2xl overflow-hidden"
           style={{ 
             width: '520px',
             maxHeight: '80vh',
@@ -62,7 +62,7 @@ const EnterpriseSelectionModal: React.FC<EnterpriseSelectionModalProps> = ({
                 fontSize: '24px',
                 fontWeight: 500,
                 lineHeight: '32px',
-                color: '#2B2B2B',
+                color: 'var(--lobster-foreground)',
                 marginBottom: '8px'
               }}
             >
@@ -74,7 +74,7 @@ const EnterpriseSelectionModal: React.FC<EnterpriseSelectionModalProps> = ({
                 fontSize: '14px',
                 fontWeight: 'normal',
                 lineHeight: '22px',
-                color: '#999999',
+                color: 'var(--lobster-text-muted)',
                 display: 'flex',
                 alignItems: 'center',
                 gap: '6px'
@@ -119,7 +119,7 @@ const EnterpriseSelectionModal: React.FC<EnterpriseSelectionModalProps> = ({
                   }}
                   onMouseEnter={(e) => {
                     if (!isLoading && !isSelected) {
-                      e.currentTarget.style.borderColor = '#244BFF';
+                      e.currentTarget.style.borderColor = 'var(--lobster-primary-hover)';
                       e.currentTarget.style.borderWidth = '2px';
                       e.currentTarget.style.padding = '19px'; // 补偿 border 变化
                     }
@@ -138,7 +138,7 @@ const EnterpriseSelectionModal: React.FC<EnterpriseSelectionModalProps> = ({
                       <div className="flex items-center gap-2 mb-2">
                         <BuildingOfficeIcon 
                           className="h-5 w-5 flex-shrink-0" 
-                          style={{ color: '#244BFF' }}
+                          style={{ color: 'var(--lobster-primary-hover)' }}
                         />
                         <span
                           style={{
@@ -146,7 +146,7 @@ const EnterpriseSelectionModal: React.FC<EnterpriseSelectionModalProps> = ({
                             fontSize: '16px',
                             fontWeight: 500,
                             lineHeight: '24px',
-                            color: '#2B2B2B'
+                            color: 'var(--lobster-foreground)'
                           }}
                         >
                           {enterprise.enterpriseName}
@@ -162,7 +162,7 @@ const EnterpriseSelectionModal: React.FC<EnterpriseSelectionModalProps> = ({
                             fontWeight: 'normal',
                             lineHeight: '20px',
                             color: '#FFFFFF',
-                            backgroundColor: isAdmin ? '#244BFF' : '#999999',
+                            backgroundColor: isAdmin ? 'var(--lobster-primary-hover)' : 'var(--lobster-text-muted)',
                             padding: '2px 8px',
                             borderRadius: '4px'
                           }}
@@ -175,7 +175,7 @@ const EnterpriseSelectionModal: React.FC<EnterpriseSelectionModalProps> = ({
                             fontSize: '14px',
                             fontWeight: 'normal',
                             lineHeight: '22px',
-                            color: '#666666'
+                            color: 'var(--lobster-text-secondary)'
                           }}
                         >
                           {enterprise.nickname}
@@ -187,7 +187,7 @@ const EnterpriseSelectionModal: React.FC<EnterpriseSelectionModalProps> = ({
                     {isSelected && (
                       <CheckCircleIcon 
                         className="h-6 w-6 flex-shrink-0"
-                        style={{ color: '#244BFF' }}
+                        style={{ color: 'var(--lobster-primary-hover)' }}
                       />
                     )}
                   </div>
@@ -208,8 +208,8 @@ const EnterpriseSelectionModal: React.FC<EnterpriseSelectionModalProps> = ({
               onClick={handleConfirm}
               disabled={!selectedKey || isLoading}
               style={{ 
-                backgroundColor: (!selectedKey || isLoading) ? '#F5F5F5' : '#244BFF',
-                color: (!selectedKey || isLoading) ? '#999999' : '#FFFFFF'
+                backgroundColor: (!selectedKey || isLoading) ? '#F5F5F5' : 'var(--lobster-primary-hover)',
+                color: (!selectedKey || isLoading) ? 'var(--lobster-text-muted)' : '#FFFFFF'
               }}
               className="w-full py-3 px-4 rounded-xl text-base font-medium transition-all disabled:cursor-not-allowed flex items-center justify-center gap-2"
             >

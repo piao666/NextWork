@@ -164,7 +164,7 @@ const TelegramInstanceSettings: React.FC<TelegramInstanceSettingsProps> = ({
         <div className={`px-2 py-0.5 rounded-full text-xs font-medium flex-shrink-0 ${
           instanceStatus?.connected
             ? 'bg-green-500/15 text-green-600 dark:text-green-400'
-            : 'bg-gray-500/15 text-gray-500 dark:text-gray-400'
+            : 'bg-surface-raised text-secondary'
         }`}>
           {instanceStatus?.connected
             ? i18nService.t('connected')
@@ -187,7 +187,7 @@ const TelegramInstanceSettings: React.FC<TelegramInstanceSettingsProps> = ({
                 console.error('[IM] Failed to open guide URL:', err);
               });
             }}
-            className="mt-2 text-xs font-medium text-primary dark:text-primary hover:text-primary dark:hover:text-blue-200 underline underline-offset-2 transition-colors"
+            className="mt-2 text-xs font-medium text-primary hover:text-primary dark:hover:text-blue-200 underline underline-offset-2 transition-colors"
           >
             {i18nService.t('imViewGuide')}
           </button>
@@ -524,7 +524,7 @@ const TelegramInstanceSettings: React.FC<TelegramInstanceSettingsProps> = ({
                 instance.linkPreview ? 'bg-primary' : 'bg-gray-300 dark:bg-gray-600'
               }`}
             >
-              <span className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
+              <span className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-surface shadow ring-0 transition duration-200 ease-in-out ${
                 instance.linkPreview ? 'translate-x-4' : 'translate-x-0'
               }`} />
             </button>
@@ -600,7 +600,7 @@ const TelegramInstanceSettings: React.FC<TelegramInstanceSettingsProps> = ({
                 instance.debug ? 'bg-primary' : 'bg-gray-300 dark:bg-gray-600'
               }`}
             >
-              <span className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
+              <span className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-surface shadow ring-0 transition duration-200 ease-in-out ${
                 instance.debug ? 'translate-x-4' : 'translate-x-0'
               }`} />
             </button>
