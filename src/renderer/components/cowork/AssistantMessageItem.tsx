@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 
 import { type CoworkGoal } from '../../../shared/cowork/goal';
+import { localizeEngineFallbackAssistantText } from '../../services/coworkErrorDisplay';
 import type { CoworkMessage, CoworkMessageMetadata } from '../../types/cowork';
 import MarkdownContent from '../MarkdownContent';
 import AssistantMessageMeta from './AssistantMessageMeta';
@@ -52,7 +53,10 @@ const AssistantMessageItem: React.FC<{
   deferMeta = false,
 }) => {
   const [expandedImage, setExpandedImage] = useState<ImagePreviewSource | null>(null);
-  const rawContent = mapDisplayText ? mapDisplayText(message.content) : message.content;
+  const mappedContent = mapDisplayText ? mapDisplayText(message.content) : message.content;
+  // 引擎把「跑失败」的兜底文案写成一条普通 assistant 消息，错误文案链覆盖不到，
+  // 这里补一次中文化（只认引擎那两条模板，普通英文回复不受影响）。
+  const rawContent = localizeEngineFallbackAssistantText(mappedContent);
   const proposedPlan = parseProposedPlanBlock(rawContent);
   const displayContent = proposedPlan.visibleText.replace(MEDIA_TOKEN_DISPLAY_RE, '').trimEnd();
   const showMeta = showCopyButton && !deferMeta;
