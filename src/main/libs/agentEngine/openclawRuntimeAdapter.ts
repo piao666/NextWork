@@ -6045,6 +6045,30 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // 是否 auto 无关，仍按 automaticSkillRoutingAllowed 正常执行；分类器在非 auto
     // 下不下发技能清单、不输出 skillId（见下面分类器块的门），技能照走 two-stage。
     // 插件侧暂无 per-turn 启停机制，契约见 DirectClassification.pluginIds 的注释。
+    //
+    // ── 本次改造【还差什么没整完】（2026-09-23 用户决定先停在 Phase 1）──────
+    // 已落地：Phase 0（intentModelRouting.ts 数据层，未接入）+ Phase 1（这一段）。
+    // 分类器目前**只出 {category, complexity}，不产出 skillId**，所以技能路由仍是
+    // 下面启动的 two-stage（shortlist → route），模型档位也与改造前完全一致。
+    // 没做的（按依赖顺序，想接着做从这里开始）：
+    //   Phase 2 · 分类器扩容：一次调用同时回答「哪个模型档」与「哪个技能」——
+    //       ClassifyDirectOptions 加 skillIndex，CLASSIFY_PROMPT 并入
+    //       turnSkillRouter 的判定纪律，输出加 skillId（必须精确命中候选 id 集合，
+    //       越界即 null）；索引要自带 compaction（截断 160 字符 + 总上限 12000），
+    //       带索引时用独立窗口 3500ms。**必须先只读不写**：拿到 skillId 只写日志和
+    //       台账、仍走 two-stage，用生产数据证明直选精度够了再切。
+    //   Phase 3 · 切换写入：turnSkillIds = skillId ? [skillId] : []。这条写入必须
+    //       留在 automaticSkillRoutingAllowed 内，否则会打破下面的双向契约
+    //       （无技能信息 → **省略** skillFilter；显式 [] → skillFilter: []）。
+    //       同一阶段还要：维度接进 resolveStrongTierModel + 升档方向闸（见
+    //       intentModelRouting.ts 顶部接入说明）、台账加 dimension/skillId 字段
+    //       （两处写入点：本文件的 appendRoutingLedgerEntry 与 main.ts 的 direct 通道）、
+    //       COWORK_SKILL_ROUTER_MODE 开关（classify 默认 / two-stage 回退，
+    //       **同一个变量同时决定「是否下发索引」与「是否走直选」**，不许两处各自判断）。
+    //   插件（pluginIds）：本版本完全没动，per-turn 启停机制在引擎侧根本不存在，
+    //       落地前得先给引擎加工具面过滤。
+    //   direct 通道（main.ts，默认关）：本次一行未动。将来若开启，其 dimension 只能
+    //       由本地 resolveDimensionForCategory 补算，与引擎侧口径必须一致。
     const systemPromptText = options.systemPrompt ?? session.systemPrompt ?? '';
     const requestedSkillIds = options.skillIds ?? agent?.skillIds;
     const hasMediaSkillActive = requestedSkillIds?.some(isMediaGenerationSkillId) ?? false;
