@@ -1381,12 +1381,12 @@ body.model-dropdown-open .draggable {
   color: #B5B5B5;
 }
 
-/* 引擎准备页文案（设计稿）共用 PingFang SC 字体栈：标题 24px/字重 500/行高 32px/#181818、
+/* 引擎准备面板文案（设计稿）共用 PingFang SC 字体栈：标题 24px/字重 500/行高 32px/#181818、
    副标题 16px/常规/行高 18px/#6B6B6B、百分比 16px/字重 500/行高 18px/#181818 ——
    字号行高由调用处的 tailwind 下发，这里只钉字体栈与字距。
    深色下标题和百分比走 dark:text-foreground、副标题走 dark:text-secondary，
    否则 #181818 落在暗底上直接看不见。 */
-.engine-preparing-splash-copy {
+.engine-preparing-copy {
   font-family: 'PingFang SC', 'Hiragino Sans GB', -apple-system, BlinkMacSystemFont,
     'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
   letter-spacing: normal;
