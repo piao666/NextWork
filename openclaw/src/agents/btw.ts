@@ -66,9 +66,11 @@ import {
 import { isOpenAIProvider } from "./openai-routing.js";
 import {
   loadPreparedModelRuntimeSnapshot,
+  loadPublishedGatewayReplyDispatchRuntime,
   preparedModelRuntimeConfigsMatch,
   type PreparedModelRuntimeSnapshot,
   type PreparedModelRuntimeStores,
+  type PreparedReplyDispatchRuntime,
 } from "./prepared-model-runtime.js";
 import { applyPreparedRuntimeAuthToModel } from "./provider-request-config.js";
 import {
@@ -727,11 +729,32 @@ export async function runBtwSideQuestion(
     config: params.cfg,
   });
   const requestedWorkspaceDir = resolveAgentWorkspaceDir(params.cfg, requestedAgentId);
+  // A published configured owner carries the identity and workspace captured when the Gateway
+  // published it, and fallback resolution compares agentDir, inheritedAuthDir, and workspaceDir
+  // strictly. Re-deriving those from the current config can therefore miss the owner, and standalone
+  // activation is refused while the Gateway lifecycle is active, so a side question would fail
+  // permanently while ordinary runs stay healthy through their lease rebind. Borrow the published
+  // generation's identity, and fall back to config only when there is no published generation (for
+  // example a direct embedded caller outside a Gateway lifecycle). The published dispatch runtime
+  // reads the same owner input the key was built from, so these values match exactly.
+  let publishedDispatchRuntime: PreparedReplyDispatchRuntime | undefined;
+  try {
+    publishedDispatchRuntime = await loadPublishedGatewayReplyDispatchRuntime({
+      agentId: requestedAgentId,
+    });
+  } catch {
+    // No published generation to borrow from; the config-derived inputs below are what a caller
+    // outside a Gateway lifecycle resolves against.
+    publishedDispatchRuntime = undefined;
+  }
   const preparedModelRuntime = await loadPreparedModelRuntimeSnapshot({
     config: params.cfg,
     agentId: requestedAgentId,
-    agentDir: params.agentDir,
-    workspaceDir: requestedWorkspaceDir,
+    agentDir: publishedDispatchRuntime?.agentDir ?? params.agentDir,
+    workspaceDir: publishedDispatchRuntime?.workspaceDir ?? requestedWorkspaceDir,
+    ...(publishedDispatchRuntime?.inheritedAuthDir
+      ? { inheritedAuthDir: publishedDispatchRuntime.inheritedAuthDir }
+      : {}),
     // Gateway-published owners are keyed with this flag, so a gateway-hosted
     // request that omits it can never match one.
     ...(params.allowGatewaySubagentBinding ? { allowGatewaySubagentBinding: true as const } : {}),
