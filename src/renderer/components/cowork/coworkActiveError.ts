@@ -1,6 +1,12 @@
 import { classifyErrorKey } from '../../../common/coworkErrorClassify';
 import type { CoworkBrowserAnnotationMessageBatch } from '../../../shared/cowork/browserAnnotations';
-import { formatCoworkErrorDetailText, parseCoworkErrorDetail } from '../../../shared/cowork/errorDetail';
+import {
+  formatCoworkErrorDetailText,
+  formatCoworkRawErrorDetailText,
+  localizeCoworkErrorDetailValue,
+  parseCoworkErrorDetail,
+  sanitizeCoworkErrorBrandText,
+} from '../../../shared/cowork/errorDetail';
 import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
 import { resolveFriendlyCoworkErrorText } from '../../services/coworkErrorDisplay';
 import { i18nService } from '../../services/i18n';
@@ -67,12 +73,16 @@ const isStreamNoise = (message: CoworkMessage): boolean => {
   return !hasText(message.content);
 };
 
-const findRetrySource = (messages: CoworkMessage[], beforeIndex: number): CoworkMessage | null => {
+/**
+ * 出错之前最近一条有内容的用户消息下标（重试就是把它原样再发一次）；没有则 -1。
+ * 它同时是「这一轮」的起点：这之后落的错误都属于当前这轮没跑成的那次。
+ */
+const findRetrySourceIndex = (messages: CoworkMessage[], beforeIndex: number): number => {
   for (let index = beforeIndex - 1; index >= 0; index -= 1) {
     const message = messages[index];
-    if (message.type === 'user' && hasText(message.content)) return message;
+    if (message.type === 'user' && hasText(message.content)) return index;
   }
-  return null;
+  return -1;
 };
 
 const resolveErrorTitle = (message: CoworkMessage): string => {
@@ -85,7 +95,7 @@ const resolveErrorTitle = (message: CoworkMessage): string => {
   });
   if (friendly.trim()) return friendly.trim();
   const key = classifyErrorKey(errorText || message.content);
-  return i18nService.t(key ?? 'coworkErrorUnknown');
+  return sanitizeCoworkErrorBrandText(i18nService.t(key ?? 'coworkErrorUnknown'));
 };
 
 const buildErrorDetailLine = (message: CoworkMessage): string | null => {
@@ -95,7 +105,10 @@ const buildErrorDetailLine = (message: CoworkMessage): string | null => {
     ?? detail.rawErrorPreview
     ?? detail.rawErrorMessage
     ?? '';
-  const parts = [detail.model, rawLine].filter((part): part is string => hasText(part));
+  // 副标题与「技术详情」展开区是同一份内容，一样走中文化 + 品牌名清洗
+  //（模型名、HTTP 码这类标识保留原样）。
+  const parts = [sanitizeCoworkErrorBrandText(detail.model ?? ''), localizeCoworkErrorDetailValue(rawLine)]
+    .filter((part): part is string => hasText(part));
   if (parts.length === 0) return null;
   const line = parts.join(' | ');
   return line.length > DETAIL_LINE_MAX_CHARS ? `${line.slice(0, DETAIL_LINE_MAX_CHARS)}…` : line;
@@ -103,26 +116,36 @@ const buildErrorDetailLine = (message: CoworkMessage): string | null => {
 
 const buildErrorDetailText = (message: CoworkMessage): string | null => {
   const detail = parseCoworkErrorDetail(message.metadata?.errorDetail);
-  if (!detail) return null;
-  const text = formatCoworkErrorDetailText(detail);
-  return text.trim() ? text : null;
+  if (detail) {
+    const text = formatCoworkErrorDetailText(detail);
+    if (text.trim()) return text;
+  }
+  // 没有结构化详情就回落到原始错误文本 —— 「模型不允许」这类本地落下的错误消息
+  // 只有一句 error，不兜底的话错误条上的「技术详情」点开是空的。
+  const rawError = typeof message.metadata?.error === 'string' && hasText(message.metadata.error)
+    ? message.metadata.error
+    : message.content;
+  const fallback = formatCoworkRawErrorDetailText(rawError);
+  return fallback.trim() ? fallback : null;
 };
 
 /**
- * 尾部连着挂的那一组错误：从倒扫命中的那条错误起继续向上走，跨过工具调用/结果
- * 这类噪声，把仍属于同一段失败的错误消息一并收进来。中途撞到有内容的正常消息
- * 就停 —— 那个位置之前的错误已经被正常回复覆盖，不该并进这一组。
+ * 「这一轮挂了」留下的全部错误消息：从倒扫命中的那条起，往前一直收到这一轮的
+ * 起点（最近一条用户消息）为止，中间夹着的工具调用/结果、正常提示都不影响。
+ *
+ * 不能只认「连着挂」的那几条：一次失败常落多条错误，带 errorDetail（模型、HTTP
+ * 状态码、服务端原文）的往往不是最后那条 —— 只取尾部那条的话，错误条就成了
+ * 光有标题、点开技术详情什么都没有的空壳。
  */
-const collectTrailingErrorGroup = (
+const collectTurnErrorGroup = (
   messages: CoworkMessage[],
   startIndex: number,
+  turnStartIndex: number,
 ): CoworkMessage[] => {
   const group: CoworkMessage[] = [];
-  for (let index = startIndex; index >= 0; index -= 1) {
+  for (let index = startIndex; index > turnStartIndex; index -= 1) {
     const message = messages[index];
-    if (isStreamNoise(message)) continue;
-    if (!isCoworkErrorBearingMessage(message)) break;
-    group.unshift(message);
+    if (isCoworkErrorBearingMessage(message)) group.unshift(message);
   }
   return group;
 };
@@ -173,7 +196,7 @@ export const resolveActiveCoworkError = (
       if (sessionStatus === CoworkSessionStatusValue.Error && message.type === 'user') {
         return {
           messageId: `session-interrupted-${message.id}`,
-          title: i18nService.t('coworkErrorUnknown'),
+          title: sanitizeCoworkErrorBrandText(i18nService.t('coworkErrorUnknown')),
           detailLine: null,
           detailText: null,
           suppressedMessageIds: [],
@@ -188,8 +211,9 @@ export const resolveActiveCoworkError = (
       return null;
     }
 
-    const retrySource = findRetrySource(messages, index);
-    const errorGroup = collectTrailingErrorGroup(messages, index);
+    const retrySourceIndex = findRetrySourceIndex(messages, index);
+    const retrySource = retrySourceIndex >= 0 ? messages[retrySourceIndex] : null;
+    const errorGroup = collectTurnErrorGroup(messages, index, retrySourceIndex);
     return {
       messageId: message.id,
       title: resolveErrorTitle(message),

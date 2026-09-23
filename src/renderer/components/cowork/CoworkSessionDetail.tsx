@@ -30,6 +30,7 @@ import {
   CoworkActivityStage,
   CoworkOnboardingMessageKind,
 } from '../../../shared/cowork/constants';
+import { formatCoworkRawErrorDetailText } from '../../../shared/cowork/errorDetail';
 import { CoworkGoalStatus } from '../../../shared/cowork/goal';
 import type { CoworkImageAttachmentPreview } from '../../../shared/cowork/imageAttachments';
 import {
@@ -1365,7 +1366,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const messagesLength = useSelector(selectCurrentMessagesLength);
   const agents = useSelector((state: RootState) => state.agent.agents);
   const sessionAgent = currentSession?.agentId ? agents.find(a => a.id === currentSession.agentId) : undefined;
-  // 回复区头部行：数字员工会话显示员工名+头像，其余显示「企业AI工作台」+主头像。
+  // 回复区头部行：数字员工会话显示员工名+头像，主 agent 显示侧边栏同名（未改名时「主 Agent」）+主头像。
   // agents 未加载完成时短暂落到默认名，加载完成后随 redux 更新自动纠正。
   const assistantHeaderAgent: AgentSelectorOption = sessionAgent
     ?? { id: AgentId.Main, name: '', icon: '', enabled: true };
@@ -4989,12 +4990,22 @@ if (isAgentBrowserPreviewTabOpen) {
     const lastUserMessage = [...(messages ?? [])].reverse().find(
       message => message.type === 'user' && Boolean(message.content?.trim()),
     );
+    // 转录里同一次失败留下的错误消息（CoworkPromptInput 落的 isError 消息）照样
+    // 归这条错误条管：技术详情、副标题从那里取，对话流里那些重复的错误卡片也由
+    // 它收掉。**不能写死空值** —— 那会让这条本地态提示变成「对话流里错误卡片照
+    // 样重复、点开技术详情却什么都没有」的空壳（2026-09-23 用户实测）。
+    const fromTranscript = resolveActiveCoworkError(messages, currentSession?.status);
     return {
       messageId: 'model-unavailable',
       title: i18nService.t('agentModelInvalidHint'),
-      detailLine: null,
-      detailText: null,
-      suppressedMessageIds: [],
+      detailLine: fromTranscript?.detailLine ?? null,
+      // 转录里没有错误消息（warning 是模型列表判据先弹的）时，也要有一份自己的
+      // 详情兜底 —— 「技术详情」这个折叠项是错误条的标准件，不能因为这次失败的
+      // 痕迹还没落进转录就整个消失（2026-09-23 用户反复反馈的就是这条）。
+      detailText: fromTranscript?.detailText
+        || formatCoworkRawErrorDetailText(`model not allowed: ${override}`)
+        || null,
+      suppressedMessageIds: fromTranscript?.suppressedMessageIds ?? [],
       retryPrompt: lastUserMessage?.content?.trim() || null,
       retryPayload: {
         imageAttachments: lastUserMessage?.metadata?.imageAttachments,
@@ -5002,7 +5013,7 @@ if (isAgentBrowserPreviewTabOpen) {
         browserAnnotations: lastUserMessage?.metadata?.browserAnnotations,
       },
     };
-  }, [availableModels, currentSession?.modelOverride, messages]);
+  }, [availableModels, currentSession?.modelOverride, currentSession?.status, messages]);
   const activeError = useMemo(() => {
     // 模型选择器下面那行红字（当前模型已不可用）一出现，输入框上面的 warning 就
     // 要跟着展示 —— 不等对话里先落一条错误消息（2026-09-22 用户要求：模型列表

@@ -1,6 +1,7 @@
 import { ChevronDownIcon, ChevronUpIcon } from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 
+import { sanitizeCoworkErrorBrandText } from '../../../shared/cowork/errorDetail';
 import { i18nService } from '../../services/i18n';
 import { MessageCopyButton } from './MessageActionButton';
 
@@ -40,12 +41,18 @@ interface CoworkModelErrorNoticeProps {
 }
 
 const CoworkModelErrorNotice: React.FC<CoworkModelErrorNoticeProps> = ({
-  title,
-  detailLine,
-  detailText,
+  title: rawTitle,
+  detailLine: rawDetailLine,
+  detailText: rawDetailText,
   onRetry,
   retryDisabled = false,
 }) => {
+  // 最后一道闸：报错文案里不允许出现内部引擎名/旧品牌名（OpenClaw、LobsterAI，
+  // 大小写都不算）。派生链路各自清洗过一轮，这里兜的是以后新接的错误来源 ——
+  // 组件是错误条唯一的渲染出口，在这里拦最省事。
+  const title = sanitizeCoworkErrorBrandText(rawTitle);
+  const detailLine = rawDetailLine ? sanitizeCoworkErrorBrandText(rawDetailLine) : rawDetailLine;
+  const detailText = rawDetailText ? sanitizeCoworkErrorBrandText(rawDetailText) : rawDetailText;
   const [detailExpanded, setDetailExpanded] = useState(false);
   // 换了一条错误就把展开态收回去，免得新错误的详情顶着上一条的展开状态。
   useEffect(() => {

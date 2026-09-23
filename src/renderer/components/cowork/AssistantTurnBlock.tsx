@@ -10,6 +10,7 @@ import {
   CoworkErrorModelSource,
   formatCoworkErrorDetailText,
   parseCoworkErrorDetail,
+  sanitizeCoworkErrorBrandText,
 } from '../../../shared/cowork/errorDetail';
 import type { CoworkGoal } from '../../../shared/cowork/goal';
 import { dedupeArtifactsForDisplay } from '../../services/artifactParser';
@@ -23,7 +24,7 @@ import type {
   CoworkMessageMetadata,
   SubagentSessionSummary,
 } from '../../types/cowork';
-import { getAgentDisplayName, isDefaultAgentId } from '../../utils/agentDisplay';
+import { getAgentDisplayName } from '../../utils/agentDisplay';
 import { revealLocalPathWithToast } from '../../utils/localFileActions';
 import { ArtifactPreviewCard } from '../artifacts';
 import AbnormalIcon from '../icons/AbnormalIcon';
@@ -294,7 +295,9 @@ const buildErrorModelLine = (detail: CoworkErrorDetail): string | null => {
 
   const parts: string[] = [];
   if (detail.model) {
-    parts.push(`${i18nService.t('coworkErrorModelLabel')}: ${detail.model}`);
+    parts.push(
+      `${i18nService.t('coworkErrorModelLabel')}: ${sanitizeCoworkErrorBrandText(detail.model)}`,
+    );
   }
   if (sourceLabel) {
     parts.push(sourceLabel);
@@ -392,9 +395,6 @@ const MediaImageInline: React.FC<{ artifacts: Artifact[] }> = ({ artifacts }) =>
 
 // ── AssistantTurnBlock ───────────────────────────────────────────────────────
 
-/** 默认（非数字员工）回复方的展示名，与 brandText 的品牌替换口径一致。 */
-const ASSISTANT_DEFAULT_HEADER_NAME = '企业AI工作台';
-
 /**
  * 本轮最后一条产出消息的时间戳 —— 「已处理 Xs」的终点。
  * 工具组的时间藏在 toolUse / toolResult 两条消息里，要一起算进来，
@@ -420,16 +420,15 @@ const getTurnEndTimestamp = (turn: ConversationTurn): number | null => {
 /**
  * 回复区头部：第一行是头像 24×24 + 名字（行高 22）；第二行是本轮处理耗时
  * （「已处理 45s」，15px / 行高 24 / #868686）。
- * 数字员工会话显示数字员工名与头像，其余显示「企业AI工作台」+ 主头像。
+ * 名字统一走 getAgentDisplayName：数字员工显示员工名，主 agent 显示侧边栏
+ * 同一个名字（用户在设置里改过就用改后的，未改走 i18n 的「主 Agent」）。
  */
 const AssistantTurnHeader: React.FC<{
   agent: AgentSelectorOption;
   /** 本轮净耗时（毫秒）。null = 还在跑或算不出来，第二行整体不出现。 */
   processedMs?: number | null;
 }> = ({ agent, processedMs }) => {
-  const name = isDefaultAgentId(agent.id)
-    ? ASSISTANT_DEFAULT_HEADER_NAME
-    : getAgentDisplayName(agent);
+  const name = getAgentDisplayName(agent);
   return (
     <div>
       <div className="flex items-center gap-2">
@@ -470,7 +469,7 @@ const AssistantTurnBlock: React.FC<{
   showTypingIndicator?: boolean;
   /**
    * 回复方（数字员工或默认主 agent）。传入即在该轮回复顶部渲染
-   * 「头像 24×24 + 名字」头部行（未绑数字员工时显示「企业AI工作台」）。
+   * 「头像 24×24 + 名字」头部行（名字与侧边栏同源，主 agent 未改名时为「主 Agent」）。
    */
   headerAgent?: AgentSelectorOption | null;
   /**
