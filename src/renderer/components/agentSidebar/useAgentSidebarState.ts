@@ -810,9 +810,15 @@ export const useAgentSidebarState = ({
           ? AgentSidebarPageSize.Preview + AgentSidebarPageSize.ExpandBatch
           : AgentSidebarPageSize.Preview);
       const hasMoreLoadedTasks = sortedTaskPreviews.length > visibleTaskLimit;
-      const canExpandTasks =
-        (hasMoreTasksByAgentId[agent.id] ?? false) || hasMoreLoadedTasks;
-      const canCollapseTasks = isTaskListExpanded;
+      const hasMoreServerTasks = hasMoreTasksByAgentId[agent.id] ?? false;
+      const canExpandTasks = hasMoreServerTasks || hasMoreLoadedTasks;
+      // The expand flag survives deletions, so an empty (or below-preview) list
+      // would keep showing a "collapse" row with nothing left to collapse.
+      // Require the list to actually exceed the default preview page — or the
+      // server to hold more — before offering the collapse action.
+      const canCollapseTasks =
+        isTaskListExpanded
+        && (hasMoreServerTasks || sortedTaskPreviews.length > AgentSidebarPageSize.Preview);
       if (
         !hasUnreadCompletedTasks
         && sortedTaskPreviews.some((session) => completedUnreadSessionIdSet.has(session.id))

@@ -600,6 +600,74 @@ const DOCX_SNAPSHOT_CSS = `
   .docx-container .docx-preview th { background-color: transparent; opacity: 1; }
 `;
 
+// A blob URL only resolves inside the renderer process that minted it, so any
+// one that survives into the uploaded snapshot is a dead reference on the share
+// page (the browser refuses the cross-origin `blob:` outright). `useBase64URL`
+// covers pictures and fonts, but this sweep is the guarantee: it runs on the
+// finished markup and rewrites whatever the option missed.
+const CSS_BLOB_URL_RE = /url\((['"]?)(blob:[^'")]+)\1\)/g;
+
+async function inlineBlobResources(root: HTMLElement): Promise<number> {
+  const cache = new Map<string, string | null>();
+
+  const toDataUrl = async (blobUrl: string): Promise<string | null> => {
+    const cached = cache.get(blobUrl);
+    if (cached !== undefined) return cached;
+    let dataUrl: string | null = null;
+    try {
+      const blob = await (await fetch(blobUrl)).blob();
+      dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onloadend = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(blob);
+      });
+      if (!dataUrl) dataUrl = null;
+    } catch {
+      dataUrl = null;
+    }
+    cache.set(blobUrl, dataUrl);
+    return dataUrl;
+  };
+
+  let inlined = 0;
+
+  for (const image of Array.from(root.querySelectorAll('img'))) {
+    const src = image.getAttribute('src') || '';
+    if (!src.startsWith('blob:')) continue;
+    const dataUrl = await toDataUrl(src);
+    if (!dataUrl) continue;
+    image.setAttribute('src', dataUrl);
+    inlined += 1;
+  }
+
+  // Embedded fonts land in `@font-face { src: url(blob:…) }`, in <style> blocks
+  // or in inline style attributes.
+  const rewriteCss = async (css: string): Promise<string> => {
+    let result = css;
+    for (const match of Array.from(css.matchAll(CSS_BLOB_URL_RE))) {
+      const dataUrl = await toDataUrl(match[2]);
+      if (!dataUrl) continue;
+      result = result.split(match[0]).join(`url("${dataUrl}")`);
+      inlined += 1;
+    }
+    return result;
+  };
+
+  for (const styleElement of Array.from(root.querySelectorAll('style'))) {
+    const css = styleElement.textContent;
+    if (!css || !css.includes('blob:')) continue;
+    styleElement.textContent = await rewriteCss(css);
+  }
+  for (const element of Array.from(root.querySelectorAll('[style*="blob:"]'))) {
+    const css = element.getAttribute('style');
+    if (!css) continue;
+    element.setAttribute('style', await rewriteCss(css));
+  }
+
+  return inlined;
+}
+
 async function snapshotDocx(fileName: string, data: ArrayBuffer): Promise<DocumentSnapshotResult> {
   const warnings: string[] = [];
   const container = document.createElement('div');
@@ -623,7 +691,15 @@ async function snapshotDocx(fileName: string, data: ArrayBuffer): Promise<Docume
       renderFooters: true,
       renderFootnotes: true,
       renderEndnotes: true,
+      // 分享快照必须自包含：docx-preview 默认把 word/media 图片和嵌入字体
+      // 导出为 blob: URL，而 blob 只在创建它的渲染进程内有效。快照上传到分享页后
+      // 没有 blob 注册表，图片会全部变成破图。开启后改为 data:...;base64 内嵌。
+      useBase64URL: true,
     });
+    const inlinedBlobs = await inlineBlobResources(container);
+    if (inlinedBlobs > 0) {
+      warnings.push(`Inlined ${inlinedBlobs} blob-backed resource(s) for sharing.`);
+    }
     const inner = container.innerHTML;
     if (!inner.trim()) {
       warnings.push('Document preview is empty; sharing the raw file instead.');
