@@ -116,9 +116,9 @@ describe('openclawSessionLegacyMigration', () => {
       stateDir, configPath, runtimeRoot, electronNodeRuntimePath: process.execPath, env: {}, runner,
     });
 
-    expect(result).toMatchObject({ code: 1, error: expect.stringContaining(cause) });
+    expect(result).toMatchObject({ code: 1, error: expect.stringContaining('运行组件不完整，缺少依赖包。') });
     if (!('error' in result)) throw new Error('Expected migration failure');
-    expect(result.error.slice(0, 500)).toContain(cause);
+    expect(result.error).not.toContain(cause);
     expect(result.error).not.toContain('duplicate plugin id');
     expect(logError).toHaveBeenCalledWith(expect.stringContaining('duplicate plugin id'));
     expect(logError).toHaveBeenCalledWith(expect.stringContaining('Earlier memory migration completed.'));
@@ -137,7 +137,7 @@ describe('openclawSessionLegacyMigration', () => {
 
     expect(result).toMatchObject({
       code: 1,
-      error: 'OpenClaw legacy session migration failed with exit code 1.',
+      error: '旧版会话数据迁移失败（退出码 1）。',
     });
   });
 
@@ -162,7 +162,7 @@ describe('openclawSessionLegacyMigration', () => {
     });
     expect(result).toMatchObject({
       status: 'failed', code: 1,
-      error: expect.stringContaining("channels.qqbot.allowFrom: invalid config for plugin qqbot: must have required property 'allowFrom'"),
+      error: expect.stringContaining('引擎配置项无效：channels.qqbot.allowFrom。'),
     });
     if (!('error' in result)) throw new Error('Expected migration failure');
     expect(result.error).not.toContain('snapshot');
@@ -180,7 +180,7 @@ describe('openclawSessionLegacyMigration', () => {
       stateDir, configPath, runtimeRoot, electronNodeRuntimePath: process.execPath, env: {}, runner,
     });
     expect(result).toMatchObject({
-      status: 'failed', error: expect.stringContaining('main: Transcript validation failed'),
+      status: 'failed', error: expect.stringContaining('main: 会话转录文件校验失败。'),
     });
   });
 
@@ -206,7 +206,7 @@ describe('openclawSessionLegacyMigration', () => {
     expect(result).toEqual({
       status: 'failed',
       code: 0,
-      error: 'OpenClaw doctor completed but 1 legacy session store(s) remain.',
+      error: '旧版会话数据迁移未完成，仍有 1 个旧版会话文件未被迁移。',
     });
     expect(fs.existsSync(legacyPath)).toBe(true);
     expect(logError).toHaveBeenCalledWith(expect.stringContaining(JSON.stringify(legacyPath)));
@@ -226,7 +226,7 @@ describe('openclawSessionLegacyMigration', () => {
     const result = await migrateLegacySessionStorageWithDoctor({
       stateDir, configPath, runtimeRoot, electronNodeRuntimePath: process.execPath, env: {}, runner,
     });
-    expect(result).toMatchObject({ status: 'failed', error: expect.stringContaining('file lock timeout') });
+    expect(result).toMatchObject({ status: 'failed', error: expect.stringContaining('配置文件被其他进程占用，等待锁定超时。') });
     expect(logWarn).toHaveBeenCalledWith(expect.stringContaining(`"ownerPid":${process.pid}`));
     expect(logWarn).toHaveBeenCalledWith(expect.stringContaining('"ownerAlive":true'));
     expect(fs.readFileSync(`${configPath}.lock`, 'utf8')).toBe(lockPayload);

@@ -61,6 +61,45 @@ function tailLog(text: string): string {
   return text.length <= LOG_TAIL_LIMIT ? text : text.slice(-LOG_TAIL_LIMIT);
 }
 
+// The bundled doctor CLI reports migration problems in English only, and the
+// string returned here goes straight into the user-facing engine failure
+// overlay. Translate the shapes we recognise, keeping machine-readable parts
+// (agent ids, file names, config keys) verbatim, and return undefined for
+// anything else: the overlay drops non-Chinese lines, so an unrecognised
+// message leaves the Chinese summary standing alone instead of leaking English.
+// The untranslated diagnostic still reaches the log via the callers above.
+function localizeDoctorCause(rawLine: string): string | undefined {
+  const line = rawLine.trim();
+
+  const transcriptMissing = /^Transcript file is missing:\s*(.+)$/i.exec(line);
+  if (transcriptMissing) {
+    return `会话转录文件缺失：${path.basename(transcriptMissing[1].trim())}`;
+  }
+  if (/^Transcript validation failed\b/i.test(line)) {
+    return '会话转录文件校验失败。';
+  }
+  if (/^SQLite transcript has\b|^SQLite entry is missing for\b|^SQLite sessionId\b/i.test(line)) {
+    return '会话数据库内容与转录文件不一致，数据可能不完整。';
+  }
+  if (/^file lock timeout\b/i.test(line)) {
+    return '配置文件被其他进程占用，等待锁定超时。';
+  }
+  if (/^Cannot find package\b/i.test(line)) {
+    return '运行组件不完整，缺少依赖包。';
+  }
+  if (/^Config validation failed\b|^Doctor could not apply config fixes\b/i.test(line)) {
+    return '引擎配置校验未通过，配置修改未写入。';
+  }
+  // Boxed doctor output looks like
+  // `channels.qqbot.allowFrom: invalid config for plugin qqbot: must have ...`.
+  // Keep the offending config key, drop the English explanation after it.
+  const invalidConfig = /^-?\s*([\w.[\]-]+):\s*invalid config\b/i.exec(line);
+  if (invalidConfig) {
+    return `引擎配置项无效：${invalidConfig[1]}。`;
+  }
+  return undefined;
+}
+
 function summarizeDoctorFailure(stderr: string, stdout: string): string | undefined {
   const cleanLines = (text: string) => stripVTControlCharacters(text).split(/\r?\n/)
     .map(line => line.trim().replace(/^[│┃|]\s*/, '').replace(/\s*[│┃|]$/, '').trim());
@@ -69,12 +108,15 @@ function summarizeDoctorFailure(stderr: string, stdout: string): string | undefi
   // Doctor writes boxed, wrapped validation errors to stdout. Prefer those
   // and actual exceptions over stderr warnings such as snapshot rotation.
   const exception = lines.find(line => /^(?:\w*Error\b|Cannot\b|Failed\b|Fatal\b|ERR_|file lock timeout|Config validation failed)/i.test(line));
-  if (exception) return exception;
+  if (exception) return localizeDoctorCause(exception);
   try {
     const report = JSON.parse(stdout) as { targets?: Array<{ agentId?: string; issues?: Array<{ message?: string }> }> };
     const target = report.targets?.find(target => target.issues?.some(issue => typeof issue.message === 'string'));
     const issue = target?.issues?.find(issue => typeof issue.message === 'string');
-    if (issue?.message) return `${target?.agentId ?? 'session'}: ${issue.message}`.slice(0, 1_000);
+    if (issue?.message) {
+      const localized = localizeDoctorCause(issue.message);
+      if (localized) return `${target?.agentId ?? '会话'}: ${localized}`.slice(0, 1_000);
+    }
   } catch {
     // Generic doctor failures can still use boxed text instead of JSON.
   }
@@ -85,10 +127,11 @@ function summarizeDoctorFailure(stderr: string, stdout: string): string | undefi
       if (!line || /^[-├╰╭╮╯└◇]|^No config changes|^Doctor\b/.test(line)) break;
       issue.push(line);
     }
-    return issue.join(' ').slice(0, 1_000);
+    return localizeDoctorCause(issue.join(' '));
   }
-  return lines.find(line => /^Doctor could not apply config fixes|^Doctor finished, but config fixes were not applied/i.test(line))
+  const generic = lines.find(line => /^Doctor could not apply config fixes|^Doctor finished, but config fixes were not applied/i.test(line))
     ?? stderrLines.find(line => line && !/^(?:\[config\] warnings:|Config clobber snapshot cap reached|at\s)/.test(line));
+  return generic ? localizeDoctorCause(generic) : undefined;
 }
 
 export function runLegacySessionMigrationProcess(
@@ -122,7 +165,7 @@ export function runLegacySessionMigrationProcess(
       console.error(`[OpenClaw] Legacy session doctor timed out: pid=${child.pid ?? 'unknown'} timeoutMs=${options.timeoutMs}`
         + `\nstderr tail:\n${tailLog(stderr)}\nstdout tail:\n${tailLog(stdout)}`);
       child.kill();
-      reject(new Error(`OpenClaw legacy session migration timed out after ${options.timeoutMs}ms`));
+      reject(new Error(`旧版会话数据迁移超时（${options.timeoutMs} 毫秒）。`));
     }, options.timeoutMs);
 
     child.on('close', (code) => {
@@ -199,9 +242,11 @@ export async function migrateLegacySessionStorageWithDoctor(params: {
     console.log(`[OpenClaw] Legacy session doctor exited: code=${result.code} elapsedMs=${Date.now() - startedAt}`);
 
     if (result.code !== 0) {
-      const failure = `OpenClaw legacy session migration failed with exit code ${result.code}.`;
+      const failure = `旧版会话数据迁移失败（退出码 ${result.code}）。`;
+      // The log keeps the English phrasing so it can be matched against the
+      // doctor's own output; only the user-facing summary is translated.
       const details = [
-        failure,
+        `OpenClaw legacy session migration failed with exit code ${result.code}.`,
         result.stderr ? `stderr tail:\n${tailLog(result.stderr)}` : '',
         result.stdout ? `stdout tail:\n${tailLog(result.stdout)}` : '',
       ].filter(Boolean).join('\n');
@@ -213,7 +258,7 @@ export async function migrateLegacySessionStorageWithDoctor(params: {
 
     const remainingPaths = legacyPaths.filter(fileExists);
     if (remainingPaths.length > 0) {
-      const error = `OpenClaw doctor completed but ${remainingPaths.length} legacy session store(s) remain.`;
+      const error = `旧版会话数据迁移未完成，仍有 ${remainingPaths.length} 个旧版会话文件未被迁移。`;
       console.warn(`[OpenClaw] ${error}`);
       logFailureDiagnostics();
       console.error(`[OpenClaw] Legacy session doctor output with remaining stores:`

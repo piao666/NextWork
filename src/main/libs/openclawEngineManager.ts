@@ -528,7 +528,7 @@ export class OpenClawEngineManager extends EventEmitter {
       : {
           phase: 'not_installed',
           version: null,
-          message: `Bundled OpenClaw runtime is missing. Expected: ${runtime.expectedPathHint}`,
+          message: '引擎运行组件缺失，安装未完成。',
           canRetry: true,
         };
   }
@@ -865,7 +865,7 @@ export class OpenClawEngineManager extends EventEmitter {
       this.setStatus({
         phase: 'not_installed',
         version: null,
-        message: `Bundled OpenClaw runtime is missing. Expected: ${runtime.expectedPathHint}`,
+        message: '引擎运行组件缺失，安装未完成。',
         canRetry: true,
       });
       return this.getStatus();
@@ -1082,7 +1082,7 @@ export class OpenClawEngineManager extends EventEmitter {
       this.setStatus({
         phase: 'not_installed',
         version: null,
-        message: `Bundled OpenClaw runtime is missing. Expected: ${runtime.expectedPathHint}`,
+        message: '引擎运行组件缺失，安装未完成。',
         canRetry: true,
       });
       return this.getStatus();
@@ -1096,7 +1096,7 @@ export class OpenClawEngineManager extends EventEmitter {
       this.setStatus({
         phase: 'error',
         version: runtime.version,
-        message: `OpenClaw entry file is missing in runtime: ${runtime.root}.`,
+        message: '引擎入口文件缺失，安装不完整。',
         errorCode: OpenClawEngineErrorCode.RuntimeEntryMissing,
         canRetry: true,
       });
@@ -1378,7 +1378,7 @@ export class OpenClawEngineManager extends EventEmitter {
         this.setStatus({
           phase: OpenClawEnginePhase.Error,
           version: runtime.version,
-          message: 'OpenClaw gateway failed to become healthy in time.',
+          message: '引擎网关未能在规定时间内就绪，启动超时。',
           canRetry: true,
         });
       }
@@ -1445,8 +1445,8 @@ export class OpenClawEngineManager extends EventEmitter {
       phase: runtime.root ? 'ready' : 'not_installed',
       version: runtime.version,
       message: runtime.root
-        ? 'OpenClaw runtime is ready. Gateway is stopped.'
-        : `Bundled OpenClaw runtime is missing. Expected: ${runtime.expectedPathHint}`,
+        ? '引擎运行时已就绪，网关已停止。'
+        : '引擎运行组件缺失，安装未完成。',
       canRetry: !runtime.root,
     });
   }
@@ -2263,7 +2263,7 @@ export class OpenClawEngineManager extends EventEmitter {
         this.setStatus({
           phase: OpenClawEnginePhase.Error,
           version: this.status.version,
-          message: error instanceof Error ? error.message : 'OpenClaw gateway could not be stopped.',
+          message: error instanceof Error ? error.message : '引擎网关无法停止。',
           canRetry: true,
         });
       }
@@ -2500,7 +2500,7 @@ export class OpenClawEngineManager extends EventEmitter {
         this.setStatus({
           phase: 'error',
           version: this.status.version,
-          message: 'OpenClaw gateway startup stopped because openclaw.json is invalid. Repair the config or use Quick Repair before restarting.',
+          message: '引擎配置无效，网关启动已停止。请修复配置或使用一键修复后重试。',
           canRetry: true,
         });
         return;
@@ -2519,7 +2519,7 @@ export class OpenClawEngineManager extends EventEmitter {
         this.setStatus({
           phase: 'error',
           version: this.status.version,
-          message: 'OpenClaw gateway startup stopped because plugin verification failed. A leftover or corrupt plugin install is blocking startup. Reinstall the app runtime or retry to redeploy plugins.',
+          message: '插件校验未通过，网关启动已停止。可能是插件残留或损坏，请重试以重新部署插件，或重装应用运行时。',
           canRetry: true,
         });
         return;
@@ -2565,7 +2565,7 @@ export class OpenClawEngineManager extends EventEmitter {
       this.setStatus({
         phase: 'error',
         version: this.status.version,
-        message: `OpenClaw gateway failed to start after ${GATEWAY_MAX_RESTART_ATTEMPTS} attempts. Check model configuration or restart manually.`,
+        message: `引擎网关连续 ${GATEWAY_MAX_RESTART_ATTEMPTS} 次启动失败，已停止自动重试。请检查模型配置，或手动重新启动网关。`,
         canRetry: true,
       });
       return;
@@ -2592,7 +2592,7 @@ export class OpenClawEngineManager extends EventEmitter {
       if (this.startGatewayPromise) return;
       void this.startGateway('auto-restart-after-crash').catch((error) => {
         console.error('[OpenClaw] automatic gateway restart failed:', error);
-        this.setExternalError(error instanceof Error ? error.message : 'OpenClaw gateway restart failed.');
+        this.setExternalError(error instanceof Error ? error.message : '引擎网关自动重启失败。');
       });
     }, delay);
   }
