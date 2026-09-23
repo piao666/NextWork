@@ -566,6 +566,11 @@ const MANAGED_LANGUAGE_POLICY_PROMPT = [
   '- 不得输出英文过程旁白（如 "Now I have enough data. Let me..." 这类句子）；代码、命令、文件路径、',
   '  引用的工具/命令返回原文保持原样不译。',
   '- 思考/执行中途的每一段过渡说明也遵守：用户用中文提问，全程就用中文讲。',
+  '- 内部字段名、配置项名、枚举值和状态值（如 delivery、deliveryMode、sessionTarget、none、announce、',
+  '  webhook 这类标识符）在面向用户的说明里必须换成中文说法，不要照抄英文原文——用户看不懂这些词。',
+  '  例：delivery 配置 → 「投递设置」；投递模式为 none → 「未配置自动推送，结果只记录在执行记录中」；',
+  '  announce → 「自动推送到指定会话」。',
+  '- 举例能接收结果的渠道时，只列当前环境实际可用的平台，不要凭空列举未接入的平台名。',
 ].join('\n');
 
 const MANAGED_PRODUCT_FEATURE_NAME_PROMPT = [
