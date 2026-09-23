@@ -5,16 +5,20 @@ import { i18nService } from '../../services/i18n';
 import type { OpenClawEngineStatus } from '../../types/cowork';
 
 /**
- * 引擎启动窗口期的等待面板 —— 挂在对话流里，用户刚发出的那条消息仍然显示在上方。
+ * 引擎启动窗口期的等待界面 —— 由 CoworkView 整块接管右侧对话区（含会话流与首页），
+ * 这里是该区域内居中的唯一主视觉，不再是一块浮在对话流上的卡片。
  *
- * 2026-09-23 调整：整屏等待页（EnginePreparingSplash）退场，首启首页在引擎 starting 的
- * 20～40 秒里完全静默，等待只在用户真正发出消息、这一轮排在 ensureOpenClawRunningForCowork
- * 上时才出现。视觉直接沿用原来那版设计稿的首页等待页（插图 + 标题 + 副标题 + 进度条），
- * 所以这里保留 .engine-preparing-copy 的字体栈；小贴士轮播是对话流这一侧独有的补充。
+ * 2026-09-23 收敛：先前的两版形态都被否掉了 —— 整屏等待页（EnginePreparingSplash）在
+ * 首启 20～40 秒里静默得让人以为没反应；改挂进对话流后又太轻（活动时间线里那条
+ * 「正在准备请求…」还常常把它顶掉），看着像个弹窗而不是"引擎在起"。现在统一成
+ * 引擎 starting 期间整块接管。视觉沿用设计稿的等待页（插图 + 标题 + 副标题 + 进度条），
+ * 所以保留 .engine-preparing-copy 的字体栈；小贴士轮播是这一侧的补充。
  *
- * 进度取值：主进程只在解压/下载运行时有真实 progressPercent，其余启动阶段给的是固定
- * 的 10/100。所以真实值优先、缺失时用时间曲线兜底，两者取大 —— 保证数字单调不回退，
- * 又不会在真实进度追上之前抢先冲到 100 让人以为"明明说好了却没进去"。
+ * 进度取值：主进程在解压/下载阶段给的是真实字节进度，网关就绪等待阶段按实测的冷启动
+ * 量级（~15 秒）归一上报（见 openclawEngineManager 的 GATEWAY_READY_TYPICAL_TAU_MS，
+ * 原先拿 5 分钟超时做分母，实测 15 秒的启动只报 11%～14%，进度条等于不动）。
+ * 面板这边真实值优先、缺失时用时间曲线兜底，两者取大 —— 保证数字单调不回退，
+ * 又不会在真实进度追上之前抢先冲到 100；引擎就绪时直接补满 100%。
  */
 
 /** 模拟曲线的时间常数：约 11 秒走完 63%、20 秒到 ~84%，之后一直往天花板上蹭。 */
@@ -72,20 +76,24 @@ const EnginePreparingPanel: React.FC = () => {
   }, []);
 
   const reportedPercent = status?.progressPercent;
+  // 引擎已就绪：进度条补满。父级会在这之后多留驻一小段（ENGINE_PREPARING_HOLD_MS）
+  // 再卸载面板，否则 phase 一变成 running 面板就没了，进度条永远停在八十几。
+  const isEngineReady = status?.phase === 'running' || status?.phase === 'ready';
 
   const progress = useMemo(() => {
+    if (isEngineReady) return 100;
     const simulated = SIMULATED_CEILING * (1 - Math.exp(-elapsedMs / SIMULATED_TAU_MS));
     const reported =
       typeof reportedPercent === 'number' && Number.isFinite(reportedPercent)
         ? Math.min(100, Math.max(0, reportedPercent))
         : 0;
     return Math.round(Math.min(100, Math.max(simulated, reported)));
-  }, [elapsedMs, reportedPercent]);
+  }, [elapsedMs, reportedPercent, isEngineReady]);
 
   return (
     <div
       data-cowork-engine-preparing="true"
-      className="engine-preparing-copy flex w-full max-w-md flex-col items-center gap-4 rounded-lg border border-border bg-surface-raised/50 px-4 py-4 animate-fade-in motion-reduce:animate-none"
+      className="engine-preparing-copy flex w-full max-w-md flex-col items-center gap-4 px-4 py-6 animate-fade-in motion-reduce:animate-none"
     >
       <img
         src="welcome/people.webp"

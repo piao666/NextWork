@@ -18,6 +18,7 @@ import {
 } from '../shared/library/constants';
 import type { LibrarySessionRef } from '../shared/library/types';
 import { OpenClawEnginePhase } from '../shared/openclawEngine/constants';
+import { replaceOpenClawBrandText } from '../shared/branding/openClawBrandText';
 import { ProviderAuthType, ProviderName, ProviderRegistry } from '../shared/providers';
 import AgentsView from './components/agent/AgentsView';
 import ForceExitDialog from './components/commandDispatcher/ForceExitDialog';
@@ -1617,7 +1618,9 @@ useEffect(() => {
   useEffect(() => {
     const handler = (e: Event) => {
       const message = (e as CustomEvent<string>).detail;
-      if (message) showToast(message);
+      // toast 的 detail 大量来自主进程的 Error message（steer / BTW / 发送失败 / 修复失败等），
+      // 里面会带内部引擎名。统一在这里过一道，各处 dispatch 点就不必各自处理。
+      if (message) showToast(replaceOpenClawBrandText(message));
     };
     window.addEventListener('app:showToast', handler);
     return () => window.removeEventListener('app:showToast', handler);

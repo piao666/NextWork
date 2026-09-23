@@ -7,6 +7,7 @@ import { useDispatch, useSelector } from 'react-redux';
 import type { SkillSecurityReport as SkillSecurityReportData } from '../../../main/libs/skillSecurity/skillSecurityTypes';
 import { ENABLE_OPENCLAW_SKILL_SYNC } from '../../../shared/featureFlags';
 import { i18nService } from '../../services/i18n';
+import { replaceOpenClawBrandText } from '@shared/branding/openClawBrandText';
 import {
   compareVersions,
   containsChinese,
@@ -970,7 +971,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
 
       {skillActionError && !isRemoteImportOpen && (
         <ErrorMessage
-          message={skillActionError}
+          message={replaceOpenClawBrandText(skillActionError)}
           onClose={() => setSkillActionError('')}
         />
       )}
@@ -1750,7 +1751,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
             </p>
             {skillActionError && (
               <div className="mt-3 text-xs text-red-500">
-                {skillActionError}
+                {replaceOpenClawBrandText(skillActionError)}
               </div>
             )}
             <div className="mt-4 flex items-center justify-end gap-2">
@@ -1858,7 +1859,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
               </p>
               {skillActionError && (
                 <div className="text-xs text-red-500">
-                  {skillActionError}
+                  {replaceOpenClawBrandText(skillActionError)}
                 </div>
               )}
               <button

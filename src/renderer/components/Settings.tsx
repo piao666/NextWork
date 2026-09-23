@@ -17,6 +17,7 @@ import {
   TaskCompletionNotificationMode,
 } from '../../shared/notifications/constants';
 import { OpenClawGatewayRepairErrorCode } from '../../shared/openclawEngine/constants';
+import { replaceOpenClawBrandText } from '@shared/branding/openClawBrandText';
 import {
   applyModelRuntimeProfileMetadata,
   findKimiK3ReservedCustomParamKeys,
@@ -2767,7 +2768,7 @@ const Settings: React.FC<SettingsProps> = ({
     if (result.errorCode === OpenClawGatewayRepairErrorCode.ConfigApplyPending) {
       return i18nService.t('openClawRepairConfigApplyPendingError');
     }
-    return result.error?.trim() || i18nService.t('openClawRepairFailed');
+    return replaceOpenClawBrandText(result.error?.trim()) || i18nService.t('openClawRepairFailed');
   };
 
   const handleConfirmOpenClawRepair = useCallback(async () => {

@@ -16,6 +16,7 @@
  *   MarketTag: { id, en, zh }
  */
 import { LocalizedText, MarketplaceSkill, MarketTag, Skill } from '../types/skill';
+import { replaceOpenClawBrandText } from '@shared/branding/openClawBrandText';
 import { getGeneralTranslateUrl, getSkillDictTranslateUrl } from './endpoints';
 import { i18nService } from './i18n';
 import { authService } from './auth';
@@ -52,7 +53,9 @@ export function prettifySkillName(name: string): string {
 
 export function sanitizeUserFacingSkillText(text: string): string {
   if (!text) return '';
-  const result = text
+  // 技能名/描述/来源里带 openclaw 的不少（同步自引擎的技能、目录名兜底），先统一成产品名，
+  // 再走下面的 lobster 剔除与空白归一 —— 否则这些字样会原样出现在技能列表和同步弹窗里。
+  const result = replaceOpenClawBrandText(text)
     .replace(FORBIDDEN_USER_FACING_BRAND_RE, '')
     .replace(/[\s_-]{2,}/g, ' ')
     .replace(/^[\s_-]+|[\s_-]+$/g, '')

@@ -69,6 +69,7 @@ import { CoworkUiEvent } from './constants';
 import CoworkPromptInput, { type CoworkPromptInputRef } from './CoworkPromptInput';
 import CoworkSessionDetail from './CoworkSessionDetail';
 import { createDirectTypewriter } from './directTypewriter';
+import EnginePreparingPanel from './EnginePreparingPanel';
 import { reportPromptTemplateAction } from './promptAnalytics';
 import { buildCoworkSystemPrompt } from './skillSystemPrompt';
 import { useStyleDebugState } from './StyleDebugToggle';
@@ -98,6 +99,12 @@ const BRAND_SKILLS_CONFIG = [
  * 把等待指示器关掉并提示引擎未就绪，避免用户对着一个永远转的圆点干等。
  */
 const DIRECT_HANDOFF_TIMEOUT_MS = 60_000;
+
+/**
+ * 引擎就绪后等待面板的补满留驻时长：够进度条从当前值走到 100% 让人看见"走完了"，
+ * 又不至于拖住进入对话的观感。
+ */
+const ENGINE_PREPARING_HOLD_MS = 600;
 
 const logCoworkViewModel = (message: string): void => {
   console.debug(`[CoworkView] ${message}`);
@@ -1569,6 +1576,33 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     };
   }, [currentSession]);
 
+  // 引擎启动窗口期：这一轮排在 ensureOpenClawRunningForCowork 上等引擎（冷启动实测 ~15 秒）。
+  const isEngineStarting = Boolean(isStreaming && openClawStatus?.phase === 'starting');
+  const isEngineReadyForPreparing = openClawStatus?.phase === 'running' || openClawStatus?.phase === 'ready';
+
+  /**
+   * 就绪后把等待面板多留一拍，让进度条走到 100% 再退场。
+   * 不留这一下的话 phase 一变成 running 面板就卸载，进度条永远停在八十几就没了，
+   * 读起来像"没走完"（2026-09-23 反馈）。启动失败或发送中断不走补满，直接退场，
+   * 免得等待面板和失败浮层打架。
+   *
+   * 必须挂在下面 `if (!isInitialized)` 提前 return 之前 —— 挪进渲染分支会在首次渲染时
+   * 被跳过，初始化完成后 hook 数量就多一个，Rules of Hooks 直接炸。
+   */
+  const [enginePreparingHold, setEnginePreparingHold] = useState(false);
+  useEffect(() => {
+    if (isEngineStarting) {
+      setEnginePreparingHold(true);
+      return;
+    }
+    if (!enginePreparingHold) return;
+    const timer = window.setTimeout(
+      () => setEnginePreparingHold(false),
+      isEngineReadyForPreparing ? ENGINE_PREPARING_HOLD_MS : 0,
+    );
+    return () => window.clearTimeout(timer);
+  }, [isEngineStarting, enginePreparingHold, isEngineReadyForPreparing]);
+
   if (!isInitialized) {
     return (
       <div className="flex-1 h-full flex flex-col bg-background">
@@ -1594,10 +1628,16 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   const isEngineError = openClawStatus?.phase === 'error';
   const isEngineReady = isOpenClawReadyForSession(openClawStatus);
 
-  // 引擎冷启动窗口期不再整屏接管首页：首启那 20～40 秒里右侧就是一个普通空首页，
-  // 引擎的 starting 阶段对用户完全静默（与下面 shouldShowEngineStatus 排除 starting 同一套口径）。
-  // 等待只在用户真正发出消息、这一轮排在 ensureOpenClawRunningForCowork 上时出现 ——
-  // 即对话流里的 EnginePreparingPanel，那里有用户自己的消息和上下文。
+  // 用户没动之前引擎的 starting 阶段对用户完全静默：首启那 20～40 秒里右侧就是一个
+  // 普通空首页（与上面 shouldShowEngineStatus 排除 starting 同一套口径），不再整屏接管。
+  //
+  // 但用户一旦把消息发出去，这一轮就排在 ensureOpenClawRunningForCowork 上等引擎了，
+  // 等待必须有可视反馈。两个分支共用这一个条件：
+  // 会话里是对话流中的等待面板（上方还留着用户自己的消息）；首页是会话尚未落库时的形态
+  // —— startSession 要先等引擎起来才返回，这段时间 currentSession 还是 null，右侧仍停在
+  // 首页，所以首页也必须挂同一块面板，否则冷启动那 20～40 秒看起来就是"点了没反应"。
+  // 就绪后的补满期由 enginePreparingHold 一并算进来（见上面那个 effect）。
+  const isEnginePreparing = isEngineStarting || enginePreparingHold;
 
   const homeHeader = (
     <div className="draggable relative z-10 flex h-12 items-center justify-between px-4 shrink-0">
@@ -1714,7 +1754,24 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       {/* 样式调试悬浮条由 App 统一渲染：除假会话外它还要管确认弹窗的形态，
           那些弹窗可能在任意页弹出，挂在这一层就会看不到条。 */}
 
-      {(currentSession || styleDebug.payload) ? (
+      {/* 引擎启动窗口期：整块接管右侧对话区，而不是在对话流里嵌一块卡片。
+          冷启动那十几二十秒里这就是主视觉，用户刚发的消息被暂时盖住 —— 面板自己订阅引擎
+          状态，就绪补满 100% 后由 enginePreparingHold 留驻一拍再退场。
+          顶栏（homeHeader）留着：它是窗口拖动区（macOS 上唯一的一条）。
+          必须排在会话/首页两个分支之前：那两个分支都只在引擎就绪后才有意义。 */}
+      {isEnginePreparing ? (
+        <>
+          {/* Engine status banner for non-blocking states */}
+          {engineStatusBanner}
+
+          {/* Header */}
+          {homeHeader}
+
+          <div className="relative z-10 flex flex-1 items-center justify-center px-4">
+            <EnginePreparingPanel />
+          </div>
+        </>
+      ) : (currentSession || styleDebug.payload) ? (
         <div className="relative z-10 flex-1 flex flex-col h-full">
           {engineStatusBanner}
           <CoworkSessionDetail
@@ -1730,9 +1787,6 @@ const CoworkView: React.FC<CoworkViewProps> = ({
             minimizedPermission={minimizedPermission}
             onRestorePermission={onRestorePermission}
             onRespondToPermission={onRespondToPermission}
-            // 引擎启动窗口期：这一轮正排在 ensureOpenClawRunningForCowork 上等引擎
-            // 就绪（冷启动 20～40 秒）。此时把等待指示器换成"环境准备中"面板。
-            enginePreparing={isStreaming && openClawStatus?.phase === 'starting'}
           />
         </div>
       ) : (

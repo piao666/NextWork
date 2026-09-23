@@ -21,6 +21,7 @@ import {
 import { i18nService } from '../../services/i18n';
 import type { Model } from '../../store/slices/modelSlice';
 import { sanitizeUserVisibleBrandText } from '../../utils/brandSanitizer';
+import { replaceOpenClawBrandText } from '../../../shared/branding/openClawBrandText';
 import { resolveOpenClawModelRef } from '../../utils/openclawModelRef';
 
 const LOCAL_PROVIDER_PRECHECK_SKIPPED_RE = /local provider endpoint is not reachable/i;
@@ -448,7 +449,8 @@ function resolveChannelDisplayName(channel: string): string {
   if (platform) {
     return i18nService.t(platform) || PlatformRegistry.get(platform).label;
   }
-  return channel;
+  // 未登记的渠道串原样显示（openclaw-weixin 这类），过一道引擎名替换再兜底。
+  return replaceOpenClawBrandText(channel);
 }
 
 /** Localized label for a conversation peer kind ('direct' → 私聊/DM). */

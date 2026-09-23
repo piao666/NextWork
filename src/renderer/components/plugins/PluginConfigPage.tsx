@@ -1,6 +1,8 @@
 import { ArrowLeftIcon } from '@heroicons/react/24/outline';
 import { useCallback,useEffect, useState } from 'react';
 
+import { replaceOpenClawBrandText } from '@shared/branding/openClawBrandText';
+
 import { i18nService } from '../../services/i18n';
 import { SchemaForm } from '../im/SchemaForm';
 
@@ -28,7 +30,10 @@ const PLUGIN_DISPLAY_NAMES: Record<string, string> = {
   'lobster-media-generation': 'nextclaw-media-generation',
 };
 
-const getPluginDisplayName = (pluginId: string): string => PLUGIN_DISPLAY_NAMES[pluginId] ?? pluginId;
+// 与 PluginsSettings 同款兜底：映射表没覆盖的插件 ID 会带 openclaw 原样露给用户。
+const getPluginDisplayName = (pluginId: string): string => (
+  replaceOpenClawBrandText(PLUGIN_DISPLAY_NAMES[pluginId] ?? pluginId)
+);
 
 /** Deep-set a value in nested object by dot path, returning a new object */
 function deepSet(obj: Record<string, unknown>, path: string, value: unknown): Record<string, unknown> {

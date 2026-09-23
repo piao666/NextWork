@@ -130,6 +130,7 @@ import {
 } from '../../types/cowork';
 import type { MediaAttachmentRef } from '../../types/mediaGeneration';
 import { sanitizeUserVisibleBrandText } from '../../utils/brandSanitizer';
+import { replaceOpenClawBrandText } from '../../../shared/branding/openClawBrandText';
 import { parseUserMessageForDisplay } from '../../utils/userMessageDisplay';
 import {
   AgentBrowserInAppPanel,
@@ -6215,7 +6216,7 @@ if (isAgentBrowserPreviewTabOpen) {
                 </span>
                 {!isMinimizedQuestionPermission && (
                   <span className="shrink-0 text-amber-700/80 dark:text-amber-200/75">
-                    {minimizedPermission.toolName}
+                    {replaceOpenClawBrandText(minimizedPermission.toolName)}
                   </span>
                 )}
                 <span

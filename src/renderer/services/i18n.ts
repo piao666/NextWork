@@ -1,3 +1,5 @@
+import { replaceOpenClawBrandText } from '@shared/branding/openClawBrandText';
+
 import { configService } from './config';
 
 // 支持的语言类型
@@ -1215,7 +1217,7 @@ engineStartingSlowHint: '正在准备运行环境或恢复网关，首次启动�
 coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkOpenClawQuickRepair: '一键修复',
     coworkOpenClawErrorRepairHint:
-      '推荐使用一键修复：自动备份并重建 OpenClaw 配置后重新启动网关，可解决大多数启动失败问题；不会删除聊天记录、模型配置、技能或工作区文件。',
+      '推荐使用一键修复：自动备份并重建引擎配置后重新启动网关，可解决大多数启动失败问题；不会删除聊天记录、模型配置、技能或工作区文件。',
     coworkOpenClawRuntimeMissingError: 'AI 引擎运行时文件缺失，安装未完成。',
     coworkOpenClawRuntimeMissingRepairHint:
       '常见原因是安装过程被安全软件拦截或中途退出。可先尝试一键修复（会从安装包残留资源自动恢复运行时）；若修复无效，请将安装目录加入安全软件信任区后，重新下载安装包覆盖安装。聊天记录、模型配置与工作区文件不会丢失。',
@@ -5227,7 +5229,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     engineRestartingHint: 'Engine is restarting, please wait...',
     coworkOpenClawQuickRepair: 'Quick Repair',
     coworkOpenClawErrorRepairHint:
-      'Quick Repair backs up and rebuilds the OpenClaw config, then restarts the gateway. It resolves most startup failures and keeps chats, model settings, skills, and workspace files.',
+      'Quick Repair backs up and rebuilds the engine config, then restarts the gateway. It resolves most startup failures and keeps chats, model settings, skills, and workspace files.',
     coworkOpenClawRuntimeMissingError:
       'AI engine runtime files are missing — the installation did not complete.',
     coworkOpenClawRuntimeMissingRepairHint:
@@ -8279,9 +8281,10 @@ class I18nService {
       console.warn(`Translation missing for key: ${key} in language: ${this.currentLanguage}`);
       // 尝试从另一种语言获取
       const fallbackTranslation = translations[this.currentLanguage === 'zh' ? 'en' : 'zh'][key];
-      return fallbackTranslation || key;
+      // 兜底再走一道引擎名替换：现值里已经没有 openclaw 了，挡的是将来新加的文案。
+      return replaceOpenClawBrandText(fallbackTranslation || key);
     }
-    return translation;
+    return replaceOpenClawBrandText(translation);
   }
 
   subscribe(listener: () => void): () => void {

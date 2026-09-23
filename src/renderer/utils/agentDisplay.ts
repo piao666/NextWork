@@ -1,4 +1,5 @@
 import { AgentId, DefaultAgentProfile, LegacyAgentName, LegacyDefaultAgentProfile } from '@shared/agent';
+import { replaceOpenClawBrandText } from '@shared/branding/openClawBrandText';
 
 import { i18nService } from '../services/i18n';
 
@@ -27,7 +28,8 @@ export const getAgentDisplayName = (agent: Pick<AgentDisplaySource, 'id' | 'name
   }
 
   const normalizedName = agent.name?.trim();
-  return normalizedName || agent.id;
+  // 无名 agent 回退到原始 id，而 id 里可能带内部引擎名；这里过一道，别让它在侧边栏/搜索结果里露出来。
+  return replaceOpenClawBrandText(normalizedName || agent.id);
 };
 
 export const getAgentDisplayNameById = (
