@@ -119,6 +119,26 @@ const BLACKLIST_TABLES = new Set([
   'delivery_queue_entries',
 ]);
 
+// Legacy tables that no longer exist in the new schema, but that the ENGINE
+// itself knows how to consume. The generic merge path is "same name across both
+// databases", so a table the new schema retired is invisible to it and its rows
+// are dropped without a trace — even though the engine ships a migration that
+// would happily import them.
+//
+// `cron_run_logs` is the whole list today, and it is not hypothetical: the
+// engine runs `migrateLegacyCronRunLogsToTaskRuns` unconditionally inside its
+// state schema transaction, which moves every row into the unified `task_runs`
+// ledger and then drops the table. It only fires when the table is present
+// (`hasLegacyCronRunLogs`), and the engine deliberately disables its schema
+// fast-path when it finds one. Skipping it during adoption therefore loses the
+// user's entire cron run history: the run history lives in this table in the
+// legacy home, while the new home has no such table at all.
+//
+// Everything else in the legacy-only set stays out on purpose. Those are
+// retired tables the new schema dropped deliberately; recreating them risks
+// tripping the canonical-schema assertions the engine runs at startup.
+const ENGINE_CONSUMED_RETIRED_TABLES = new Set(['cron_run_logs']);
+
 // The subset of the blacklist that records THIS database's schema history
 // rather than runtime state. A seeded (not merged) database is a direct
 // continuation of the legacy one — same lineage, same schema — so its history
@@ -304,6 +324,31 @@ function buildLegacyHomePrefixes(userDataPath: string, legacyHomeDir: string): s
 }
 
 /**
+ * Points every cron store partition at the new home's `cron/jobs.json`.
+ *
+ * Cron rows are normalized unconditionally rather than by prefix: the engine
+ * computes the store key itself (`path.resolve(<stateDir>/cron/jobs.json)`) and
+ * `cron.runs` filters run history by it, so any other value is invisible no
+ * matter how close it looks. Matching on the value instead of rewriting
+ * conditionally is what makes the call idempotent — it runs both before and
+ * after the engine doctor.
+ */
+function normalizeCronStoreKeys(db: Database.Database, newStateDir: string): number {
+  const cronStoreKey = path.resolve(path.join(newStateDir, 'cron', 'jobs.json'));
+  const tables = listTables(db);
+  let rewrites = 0;
+  for (const table of CRON_STORE_KEY_TABLES) {
+    if (!tables.includes(table)) continue;
+    if (!listTableColumns(db, table).some((column) => column.name === 'store_key')) continue;
+    const info = db
+      .prepare(`UPDATE ${quoteIdent(table)} SET store_key = ? WHERE store_key IS NOT ?`)
+      .run(cronStoreKey, cronStoreKey);
+    rewrites += info.changes;
+  }
+  return rewrites;
+}
+
+/**
  * Re-points every absolute home path stored inside the staging database at the
  * new home. Returns the number of updated values.
  */
@@ -323,18 +368,7 @@ function rewriteStoredHomePaths(params: {
     .map((prefix) => path.resolve(prefix))
     .filter((prefix) => prefix !== newPrefix);
 
-  // Cron rows are normalized unconditionally: the engine computes the store key
-  // itself (`path.resolve(<stateDir>/cron/jobs.json)`) and filters by it, so any
-  // other value is invisible no matter how close it looks.
-  const cronStoreKey = path.resolve(path.join(newStateDir, 'cron', 'jobs.json'));
-  for (const table of CRON_STORE_KEY_TABLES) {
-    if (!tables.includes(table)) continue;
-    if (!listTableColumns(db, table).some((column) => column.name === 'store_key')) continue;
-    const info = db
-      .prepare(`UPDATE ${quoteIdent(table)} SET store_key = ? WHERE store_key IS NOT ?`)
-      .run(cronStoreKey, cronStoreKey);
-    rewrites += info.changes;
-  }
+  rewrites += normalizeCronStoreKeys(db, newStateDir);
 
   for (const table of tables) {
     if (BLACKLIST_TABLES.has(table) || CRON_STORE_KEY_TABLES.includes(table)) continue;
@@ -383,6 +417,34 @@ function clearTransientStateTables(db: Database.Database): number {
   return cleared;
 }
 
+/**
+ * Recreates a source-only table in the target database from its original DDL.
+ *
+ * `CREATE TABLE ... AS SELECT` is deliberately not used: it recreates the
+ * columns but drops the constraints, and the composite primary key
+ * (store_key, job_id, seq) is precisely what makes the caller's
+ * `INSERT OR IGNORE` idempotent — without it a second launch would duplicate
+ * every carried-over row. Indexes are not copied either: the engine drops them
+ * with `IF EXISTS` immediately before dropping the table.
+ */
+function recreateTargetTableFromSource(db: Database.Database, table: string): boolean {
+  const row = db
+    .prepare("SELECT sql FROM main.sqlite_master WHERE type = 'table' AND name = ?")
+    .get(table) as { sql: string | null } | undefined;
+  const ddl = row?.sql?.trim();
+  if (!ddl) return false;
+
+  // Only the declared name is rewritten, by anchored position. A global string
+  // substitution would also hit same-named references inside the DDL body
+  // (constraints, generated columns) that must keep pointing at themselves.
+  const qualified = ddl.replace(
+    /^CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"[^"]+"|\[[^\]]+\]|`[^`]+`|[\w$]+)/i,
+    `CREATE TABLE target.${quoteIdent(table)}`,
+  );
+  db.exec(qualified);
+  return true;
+}
+
 function mergeStagingIntoExistingTarget(db: Database.Database, targetDbPath: string): { tables: number; rows: number } {
   db.prepare('ATTACH DATABASE ? AS target').run(targetDbPath);
   let tables = 0;
@@ -394,7 +456,14 @@ function mergeStagingIntoExistingTarget(db: Database.Database, targetDbPath: str
     );
 
     for (const table of listTables(db)) {
-      if (BLACKLIST_TABLES.has(table) || !targetTables.has(table)) continue;
+      if (BLACKLIST_TABLES.has(table)) continue;
+      if (!targetTables.has(table)) {
+        // The new schema retired this table. Only the ones the engine consumes
+        // itself get carried over — see ENGINE_CONSUMED_RETIRED_TABLES.
+        if (!ENGINE_CONSUMED_RETIRED_TABLES.has(table)) continue;
+        if (!recreateTargetTableFromSource(db, table)) continue;
+        targetTables.add(table);
+      }
       const targetColumns = new Set(listTableColumns(db, table, 'target').map((column) => column.name));
       const sharedColumns = listTableColumns(db, table)
         .filter((column) => targetColumns.has(column.name))
@@ -462,6 +531,27 @@ async function mergeLegacyStateDatabase(params: {
 
   let upgradedWithDoctor = false;
   if (sourceSchemaVersion < TARGET_SCHEMA_VERSION) {
+    // The engine doctor folds `cron_run_logs` into `task_runs` and then DROPs the
+    // legacy table, copying each row's `store_key` into the new row's
+    // `detail_json`. `cron.runs` filters run history by that key, so a legacy
+    // path left in place becomes history the UI can never show — and once the
+    // doctor has run the `store_key` column is gone, leaving the normalization
+    // at merge time with nothing to rewrite. Normalize before the doctor, not
+    // after. (Verified 2026-09-23: 8 carried-over runs kept the old home's
+    // `.../openclaw/state/cron/jobs.json` key and were invisible in the UI while
+    // every native row carried `.../openclaw-8.1/state/cron/jobs.json`.)
+    const preDoctorDb = new Database(stagingDbPath);
+    try {
+      const preDoctorRewrites = normalizeCronStoreKeys(preDoctorDb, newStateDir);
+      if (preDoctorRewrites > 0) {
+        console.log(
+          '[OpenClaw] legacy home adoption:'
+          + ` normalized ${preDoctorRewrites} cron store key(s) before the engine doctor`,
+        );
+      }
+    } finally {
+      preDoctorDb.close();
+    }
     const cliPath = path.join(params.runtimeRoot, 'openclaw.mjs');
     if (!fs.existsSync(cliPath)) {
       throw new Error(`legacy home needs a schema upgrade but the OpenClaw CLI is missing: ${cliPath}`);
@@ -592,6 +682,79 @@ function removeCopiedRetiredWorkspaceStateFiles(params: {
   return removed;
 }
 
+/**
+ * Re-points cron run history that an earlier build adopted with the old home's
+ * store key still embedded in it.
+ *
+ * The engine doctor folds `cron_run_logs` into `task_runs`, copying each row's
+ * `store_key` into the new row's `detail_json` — and because the doctor runs on
+ * the staging copy *before* the merge normalizes paths, homes adopted by an
+ * earlier build of this module kept `.../openclaw/state/cron/jobs.json` inside
+ * `detail_json` while the engine filters history by `cronStoreKey(<new state
+ * dir>)`. The rows are present but unreachable, and that is exactly what "my
+ * scheduled task run history is gone" looks like from the UI.
+ *
+ * Re-running the adoption cannot repair them either: the merge inserts with
+ * `INSERT OR IGNORE`, so a row that already exists under the same `task_id` is
+ * skipped rather than updated. Hence this in-place pass.
+ *
+ * It runs ahead of the marker check for the same reason as
+ * `removeCopiedRetiredWorkspaceStateFiles`: the homes it repairs are precisely
+ * the ones that already carry a marker.
+ *
+ * Verified 2026-09-23 against a real adopted home — 8 carried-over rows held
+ * `.../openclaw/state/cron/jobs.json` while all 119 native rows held
+ * `.../openclaw-8.1/state/cron/jobs.json`.
+ */
+function repairLegacyCronStoreKeys(params: {
+  userDataPath: string;
+  legacyHomeDir: string;
+  newHomeDir: string;
+}): number {
+  const newDbPath = path.join(params.newHomeDir, LEGACY_DB_RELATIVE_PATH);
+  if (!fs.existsSync(newDbPath)) return 0;
+  const newStateDir = path.join(params.newHomeDir, 'state');
+  const newKey = path.resolve(path.join(newStateDir, 'cron', 'jobs.json'));
+  // The key lives inside a JSON string, so every Windows separator in it is
+  // escaped. Replacing the escaped form byte-for-byte leaves the rest of
+  // `detail_json` untouched — parsing and re-serializing could reorder keys or
+  // reshape a payload this module does not own.
+  const to = JSON.stringify(newKey).slice(1, -1);
+  const legacyKeys = new Set(
+    buildLegacyHomePrefixes(params.userDataPath, params.legacyHomeDir)
+      .map((prefix) => path.resolve(path.join(prefix, 'state', 'cron', 'jobs.json')))
+      .map((legacyKey) => JSON.stringify(legacyKey).slice(1, -1)),
+  );
+  legacyKeys.delete(to);
+  let repaired = 0;
+  const db = new Database(newDbPath);
+  try {
+    const update = db.prepare(
+      `UPDATE task_runs SET detail_json = replace(detail_json, ?, ?)
+       WHERE detail_json IS NOT NULL
+         AND instr(detail_json, ?) > 0
+         AND instr(detail_json, ?) = 0`,
+    );
+    for (const legacyKey of legacyKeys) {
+      repaired += update.run(legacyKey, to, legacyKey, to).changes;
+    }
+  } catch (error) {
+    // Same contract as the rest of this module: log and carry on, so a repair
+    // failure cannot keep the gateway from starting.
+    console.warn('[OpenClaw] legacy home adoption: cron run-history store-key repair failed:', error);
+    return repaired;
+  } finally {
+    db.close();
+  }
+  if (repaired > 0) {
+    console.log(
+      `[OpenClaw] legacy home adoption: re-pointed ${repaired} carried-over cron run(s)`
+      + ' at the new home',
+    );
+  }
+  return repaired;
+}
+
 function writeMarker(markerPath: string, report: unknown): void {
   try {
     // On a fresh install the new home may not exist yet, and the "no legacy
@@ -637,6 +800,11 @@ export async function adoptLegacyOpenClawHome(params: {
   // of this module is exactly the case this repairs, and the marker would
   // otherwise short-circuit before the cleanup could run.
   removeCopiedRetiredWorkspaceStateFiles({ legacyHomeDir, newHomeDir });
+  repairLegacyCronStoreKeys({
+    userDataPath: params.userDataPath,
+    legacyHomeDir,
+    newHomeDir,
+  });
 
   if (fs.existsSync(markerPath)) {
     return { status: LegacyHomeAdoptionStatus.NotNeeded, reason: 'marker-present' };
