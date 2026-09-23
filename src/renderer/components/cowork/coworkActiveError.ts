@@ -19,6 +19,10 @@ import { hasText } from './messageDisplayUtils';
  * `metadata.errorDetail` / `metadata.isError`）。输入框上方的错误条只在
  * **会话尾部最新一条有内容的对话消息就是错误**时显示：用户一发新消息或点重试，
  * 尾部就换成了正常消息，错误条自动消失，不残留历史错误。
+ *
+ * 一次失败往往连落好几条错误（「模型不允许」后面又跟一条「模型请求失败」）。
+ * 从尾部那条往上连着挂的都算这一组：文案取尾部那条，技术详情把整组汇总起来，
+ * 组内消息 id 一并交给对话流去重（`suppressedMessageIds`）—— 错误只在一处讲。
  */
 export interface ActiveCoworkError {
   messageId: string;
@@ -28,6 +32,11 @@ export interface ActiveCoworkError {
   detailLine: string | null;
   /** 技术详情全文（多行 `key: value`），展开后展示；没有 errorDetail 时为 null。 */
   detailText: string | null;
+  /**
+   * 已被这条错误条接管的转录消息 id —— 尾部连着挂的那一组错误（可能不止一条，
+   * 比如「模型不允许」后面又跟一条「模型请求失败」），对话流里不再重复渲染。
+   */
+  suppressedMessageIds: readonly string[];
   /** 错误之前最近一条 user 消息的原文，重试就是把它原样再发一次。 */
   retryPrompt: string | null;
   /** 重发要一并带回的附件（图片 / 选文 / 浏览器标注）。 */
@@ -100,6 +109,48 @@ const buildErrorDetailText = (message: CoworkMessage): string | null => {
 };
 
 /**
+ * 尾部连着挂的那一组错误：从倒扫命中的那条错误起继续向上走，跨过工具调用/结果
+ * 这类噪声，把仍属于同一段失败的错误消息一并收进来。中途撞到有内容的正常消息
+ * 就停 —— 那个位置之前的错误已经被正常回复覆盖，不该并进这一组。
+ */
+const collectTrailingErrorGroup = (
+  messages: CoworkMessage[],
+  startIndex: number,
+): CoworkMessage[] => {
+  const group: CoworkMessage[] = [];
+  for (let index = startIndex; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (isStreamNoise(message)) continue;
+    if (!isCoworkErrorBearingMessage(message)) break;
+    group.unshift(message);
+  }
+  return group;
+};
+
+/** 一组错误合成一行技术摘要：取最早那条能给出摘要的（早→晚遍历）。 */
+const mergeGroupErrorDetailLine = (group: CoworkMessage[]): string | null => {
+  for (const message of group) {
+    const line = buildErrorDetailLine(message);
+    if (line) return line;
+  }
+  return null;
+};
+
+/**
+ * 一组错误的技术详情全文：逐条格式化后去重拼接。只有尾部那条没有 errorDetail
+ * 而更早那条有时（「模型不允许」+「模型请求失败」两连挂就是这个形状），
+ * 展开技术详情才不会两手空空。
+ */
+const mergeGroupErrorDetailText = (group: CoworkMessage[]): string | null => {
+  const blocks: string[] = [];
+  for (const message of group) {
+    const text = buildErrorDetailText(message);
+    if (text && !blocks.includes(text)) blocks.push(text);
+  }
+  return blocks.length > 0 ? blocks.join('\n\n') : null;
+};
+
+/**
  * 返回当前应当展示的错误；没有未处理的错误时返回 null。
  *
  * 从尾部倒扫，跳过错过的噪声消息后：
@@ -125,6 +176,7 @@ export const resolveActiveCoworkError = (
           title: i18nService.t('coworkErrorUnknown'),
           detailLine: null,
           detailText: null,
+          suppressedMessageIds: [],
           retryPrompt: hasText(message.content) ? message.content : null,
           retryPayload: {
             imageAttachments: message.metadata?.imageAttachments,
@@ -137,11 +189,13 @@ export const resolveActiveCoworkError = (
     }
 
     const retrySource = findRetrySource(messages, index);
+    const errorGroup = collectTrailingErrorGroup(messages, index);
     return {
       messageId: message.id,
       title: resolveErrorTitle(message),
-      detailLine: buildErrorDetailLine(message),
-      detailText: buildErrorDetailText(message),
+      detailLine: mergeGroupErrorDetailLine(errorGroup),
+      detailText: mergeGroupErrorDetailText(errorGroup),
+      suppressedMessageIds: errorGroup.map(grouped => grouped.id),
       retryPrompt: retrySource && hasText(retrySource.content) ? retrySource.content : null,
       retryPayload: {
         imageAttachments: retrySource?.metadata?.imageAttachments,

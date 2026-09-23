@@ -1223,10 +1223,12 @@ body.model-dropdown-open .draggable {
 }
 
 /* 用户消息正文（设计稿）：PingFang SC、15px、行高 28px、浅色 #181818。
-   深色仍走原有的 text-foreground/90（由调用处下发的 dark: 变体） */
+   深色仍走原有的 text-foreground/90（由调用处下发的 dark: 变体）。
+   这里是块级而非 flex：align-items: center 属 unsafe 对齐，内容超过
+   max-height 时会向上下两端同时溢出，顶部那半截落在滚动区之外、滚不回来，
+   表现成首行被削掉上半（2026-09-23 修） */
 .cowork-user-message-text {
-  display: flex;
-  align-items: center;
+  display: block;
   font-family: 'PingFang SC', 'Hiragino Sans GB', -apple-system, BlinkMacSystemFont,
     'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
   font-size: 15px;
@@ -1236,10 +1238,11 @@ body.model-dropdown-open .draggable {
   color: #181818;
   max-height: 310px;
   overflow-y: auto;
-  /* 滚动条贴气泡右边缘：抵消气泡的 16px 右内边距，文字位置不动 */
+  /* 滚动条贴气泡右边缘：负外边距抵消气泡的 16px 右内边距，滚动条落在右侧
+     padding 让位区里、文字位置不动。不用 scrollbar-gutter：both-edges 会在
+     左侧也留出一条 gutter，看着像凭空多出的左内边距（2026-09-23 去掉） */
   margin-right: -16px;
   padding-right: 16px;
-  scrollbar-gutter: stable both-edges;
 }
 
 /* cowork 消息区统一滚动条：宽 6px、圆角 10px、rgba(0,0,0,0.1)（各滚动区共用，

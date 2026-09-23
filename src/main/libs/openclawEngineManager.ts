@@ -2282,7 +2282,12 @@ export class OpenClawEngineManager extends EventEmitter {
         for (const holder of this.gatewayStartupTracePrev) {
           if (holder.child === child) prev = holder.prevTotal;
         }
-        const delta = prev === undefined ? cumMs : cumMs - prev;
+        // A cumulative that moves backwards means the engine began a new trace
+        // series under the same child process; differencing across the two
+        // series yields a negative "duration" (seen live as `+-27916ms`).
+        // Treat it as a fresh series and say so instead of printing nonsense.
+        const traceRestarted = prev !== undefined && cumMs < prev;
+        const delta = prev === undefined || traceRestarted ? cumMs : cumMs - prev;
         if (prev === undefined) {
           this.gatewayStartupTracePrev.push({ child, prevTotal: cumMs });
         } else {
@@ -2291,7 +2296,9 @@ export class OpenClawEngineManager extends EventEmitter {
           }
         }
         console.log(
-          `[OpenClaw] startup trace: ${seg} +${delta.toFixed(0)}ms (cum ${cumMs.toFixed(0)}ms, ${elapsed}ms since spawn)`,
+          traceRestarted
+            ? `[OpenClaw] startup trace: ${seg} cum ${cumMs.toFixed(0)}ms (trace restarted, ${elapsed}ms since spawn)`
+            : `[OpenClaw] startup trace: ${seg} +${delta.toFixed(0)}ms (cum ${cumMs.toFixed(0)}ms, ${elapsed}ms since spawn)`,
         );
       }
     };
