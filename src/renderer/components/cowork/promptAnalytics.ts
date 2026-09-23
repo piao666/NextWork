@@ -147,11 +147,11 @@ export const getSkillAnalyticsParams = (
   skills: Skill[],
 ): Record<string, PromptAnalyticsValue> => {
   const activeSkills = activeSkillIds
-    .map(id => skills.find(skill => skill.id === id))
+    .map(id => skills.find(skill => skill.skillKey === id))
     .filter((skill): skill is Skill => Boolean(skill));
   return {
     activeSkillCount: activeSkills.length,
-    activeSkillIds: joinValues(activeSkills.map(skill => skill.id)),
+    activeSkillIds: joinValues(activeSkills.map(skill => skill.skillKey)),
     activeSkillNames: joinValues(activeSkills.map(skill => skill.name)),
   };
 };

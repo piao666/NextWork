@@ -61,7 +61,6 @@ import { copyTextToClipboard } from '../../services/clipboard';
 import { configService, ConfigServiceEvent } from '../../services/config';
 import { coworkService } from '../../services/cowork';
 import { i18nService } from '../../services/i18n';
-import { resolveOpenClawModelRef } from '../../utils/openclawModelRef';
 import { getInstalledKitSkillIds } from '../../services/kitCapability';
 import { readLocalServiceProjectDirectoryCandidate } from '../../services/localServiceProjectDirectoryCache';
 import { RootState } from '../../store';
@@ -103,13 +102,13 @@ import {
   closeBtwThread,
   openBtwThread,
   PlanConfirmationState,
+  setActivity,
   setBtwDraft,
   setBtwSelectedTextSnippets,
   setDraftCollaborationMode,
-  setActivity,
   setPlanConfirmationAwaiting,
-  setStreaming,
   setPlanConfirmationHandled,
+  setStreaming,
 } from '../../store/slices/coworkSlice';
 import { setActiveKitIds } from '../../store/slices/kitSlice';
 import { setActiveSkillIds } from '../../store/slices/skillSlice';
@@ -130,6 +129,7 @@ import {
 } from '../../types/cowork';
 import type { MediaAttachmentRef } from '../../types/mediaGeneration';
 import { sanitizeUserVisibleBrandText } from '../../utils/brandSanitizer';
+import { resolveOpenClawModelRef } from '../../utils/openclawModelRef';
 import { parseUserMessageForDisplay } from '../../utils/userMessageDisplay';
 import {
   AgentBrowserInAppPanel,
@@ -168,7 +168,7 @@ import {
   isWheelScrollingAwayFromBottom,
   shouldAutoScrollForPosition,
 } from './conversationScrollPolicy';
-import { resolveActiveCoworkError, type ActiveCoworkError } from './coworkActiveError';
+import { type ActiveCoworkError,resolveActiveCoworkError } from './coworkActiveError';
 import CoworkBtwFloatingPanel from './CoworkBtwFloatingPanel';
 import CoworkModelErrorNotice from './CoworkModelErrorNotice';
 import CoworkPromptInput, { type CoworkPromptInputRef } from './CoworkPromptInput';
@@ -1588,7 +1588,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     const kitSkillIds = activeKitIds.flatMap(kitId => getInstalledKitSkillIds(installedKits[kitId]));
     const allSkillIds = [...new Set([...activeSkillIds, ...kitSkillIds])];
     const activeSkills = allSkillIds
-      .map(id => skills.find(skill => skill.id === id))
+      .map(id => skills.find(skill => skill.skillKey === id))
       .filter((skill): skill is NonNullable<typeof skill> => skill !== undefined);
     return [
       buildSelectedKitContextPrompt(activeKitIds, marketplaceKits, installedKits),
@@ -2844,7 +2844,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       }
       return null;
     });
-  }, [clearBrowserHtmlPreviewState, sessionId]);
+  }, [clearBrowserHtmlPreviewState, patchActiveBrowserTabSnapshot, sessionId]);
 
   const handleBrowserPreviewTitleChange = useCallback((value: string) => {
     const nextTitle = value.trim();
@@ -2857,7 +2857,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
         delete browserPreviewTitleBySessionRef.current[sessionId];
       }
     }
-  }, [sessionId]);
+  }, [patchActiveBrowserTabSnapshot, sessionId]);
 
   const handleOpenArtifactFileListTab = useCallback(() => {
     reportArtifactPreviewAction({
@@ -3119,6 +3119,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     }
   }, [
     clearBrowserHtmlPreviewState,
+    commitBrowserTabs,
     createBrowserPreviewTab,
     currentSession?.id,
     dispatch,

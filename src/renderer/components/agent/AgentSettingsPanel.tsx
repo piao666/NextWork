@@ -162,7 +162,7 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
 
   const getSelectedSkills = useCallback((): Skill[] => (
     skillIds
-      .map(skillId => skills.find(skill => skill.id === skillId))
+      .map(skillId => skills.find(skill => skill.skillKey === skillId))
       .filter((skill): skill is Skill => Boolean(skill))
   ), [skillIds, skills]);
 
@@ -213,7 +213,7 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
       providerKey: options.includeConfigDetails ? model?.providerKey : undefined,
       provider: options.includeConfigDetails ? model?.provider : undefined,
       selectorGroup: options.includeConfigDetails ? getModelSelectorGroup(model) : undefined,
-      skillIds: options.includeConfigDetails ? serializeAnalyticsList(selectedSkills.map(skill => skill.id)) : undefined,
+      skillIds: options.includeConfigDetails ? serializeAnalyticsList(selectedSkills.map(skill => skill.skillKey)) : undefined,
       skillNames: options.includeConfigDetails ? serializeAnalyticsList(selectedSkills.map(skill => skill.name)) : undefined,
       builtInSkillCount: options.includeConfigDetails
         ? selectedSkills.filter(skill => skill.isBuiltIn).length

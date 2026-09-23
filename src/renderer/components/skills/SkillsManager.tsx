@@ -1,11 +1,10 @@
-import { ArrowPathIcon, XCircleIcon as XCircleIconSolid } from '@heroicons/react/20/solid';
+import { XCircleIcon as XCircleIconSolid } from '@heroicons/react/20/solid';
 import { XMarkIcon } from '@heroicons/react/24/outline';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useDispatch, useSelector } from 'react-redux';
 
 import type { SkillSecurityReport as SkillSecurityReportData } from '../../../main/libs/skillSecurity/skillSecurityTypes';
-import { ENABLE_OPENCLAW_SKILL_SYNC } from '../../../shared/featureFlags';
 import { i18nService } from '../../services/i18n';
 import {
   compareVersions,
@@ -23,7 +22,7 @@ import {
   skillService,
 } from '../../services/skill';
 import { RootState } from '../../store';
-import { setSkills } from '../../store/slices/skillSlice';
+import { normalizePersistedSkillKey, setSkills } from '../../store/slices/skillSlice';
 import { MarketplaceSkill, MarketTag, Skill } from '../../types/skill';
 import Modal from '../common/Modal';
 import ErrorMessage from '../ErrorMessage';
@@ -40,6 +39,7 @@ import {
   reportSkillAction,
 } from './analytics';
 import { SkillActionButton } from './SkillActionButton';
+import { matchesInstalledMarketplaceSkill } from './skillIdentity';
 import SkillSecurityReport from './SkillSecurityReport';
 
 type SkillTab = 'installed' | 'marketplace';
@@ -75,6 +75,10 @@ const normalizeMarketplaceTagValue = (value: string | number): string => (
   String(value ?? '').trim().replace(/\s+/g, ' ').toLowerCase()
 );
 
+const normalizeMarketplaceSkillId = (id: string): string => (
+  normalizePersistedSkillKey(id.trim().toLowerCase())
+);
+
 const hasSkillDownloadUrl = (skill: MarketplaceSkill): boolean => (
   typeof skill.url === 'string' && skill.url.trim().length > 0
 );
@@ -104,11 +108,12 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
   const [isLoadingMarketplace, setIsLoadingMarketplace] = useState(false);
   const [installingSkillId, setInstallingSkillId] = useState<string | null>(null);
   const [selectedMarketplaceSkill, setSelectedMarketplaceSkill] = useState<MarketplaceSkill | null>(null);
-  const [selectedSkill, setSelectedSkill] = useState<Skill | null>(null);
+  const [selectedSkillKey, setSelectedSkillKey] = useState<string | null>(null);
   const [skillPendingDelete, setSkillPendingDelete] = useState<Skill | null>(null);
   const [isDeletingSkill, setIsDeletingSkill] = useState(false);
   const [securityReport, setSecurityReport] = useState<SkillSecurityReportData | null>(null);
   const [pendingInstallId, setPendingInstallId] = useState<string | null>(null);
+  const [pendingOperation, setPendingOperation] = useState<'install' | 'upgrade' | null>(null);
   const [pendingImportSource, setPendingImportSource] = useState<DirectImportSource | null>(null);
   const [isConfirmingInstall, setIsConfirmingInstall] = useState(false);
   const [upgradeState, setUpgradeState] = useState<{
@@ -120,11 +125,19 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
   } | null>(null);
   const upgradeCancelledRef = useRef(false);
   const [, setSkillNameTranslationTick] = useState(0);
+  const selectedSkill = useMemo(
+    () => skills.find(skill => skill.skillKey === selectedSkillKey) ?? null,
+    [selectedSkillKey, skills],
+  );
 
-  const [detectedOpenClawSkills, setDetectedOpenClawSkills] = useState<Array<{ name: string; description: string; skillKey: string }> | null>(null);
-  const [isSyncingFromOpenClaw, setIsSyncingFromOpenClaw] = useState(false);
 
   const addSkillMenuRef = useRef<HTMLDivElement>(null);
+  const findInstalledMarketplaceSkill = useCallback((marketplaceSkill: MarketplaceSkill): Skill | undefined => (
+    skills.find(skill => matchesInstalledMarketplaceSkill(marketplaceSkill, skill))
+  ), [skills]);
+  const findMarketplaceForInstalledSkill = useCallback((installedSkill: Skill): MarketplaceSkill | undefined => (
+    marketplaceSkills.find(skill => matchesInstalledMarketplaceSkill(skill, installedSkill))
+  ), [marketplaceSkills]);
   const addSkillButtonRef = useRef<HTMLButtonElement>(null);
   const importInputRef = useRef<HTMLInputElement>(null);
 
@@ -132,29 +145,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
     window.dispatchEvent(new CustomEvent('app:showToast', { detail: message }));
   };
 
-  useEffect(() => {
-    let isActive = true;
-    const loadSkills = async () => {
-      // Refresh plugin skill IDs from OpenClaw before loading skills,
-      // so that plugin-provided skills are correctly marked as built-in.
-      await window.electron?.skills.refreshPluginSkillIds().catch(() => {});
-      const loadedSkills = await skillService.loadSkills();
-      if (!isActive) return;
-      dispatch(setSkills(loadedSkills));
-    };
-    loadSkills();
-
-    const unsubscribe = skillService.onSkillsChanged(async () => {
-      const loadedSkills = await skillService.loadSkills();
-      if (!isActive) return;
-      dispatch(setSkills(loadedSkills));
-    });
-
-    return () => {
-      isActive = false;
-      unsubscribe();
-    };
-  }, [dispatch]);
 
   // 市场描述缓存落地后强制重渲染，让中文副标题出现
   useEffect(() => {
@@ -189,24 +179,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
     return () => { isActive = false; };
   }, [activeTab, dispatch]);
 
-  useEffect(() => {
-    if (!ENABLE_OPENCLAW_SKILL_SYNC) return;
-    // 打开技能界面即自动吸收引擎侧新技能（如对话框 skill-creator 创建的），
-    // 无需确认框：detect/sync 内部都幂等，只处理尚未出现在已安装里的技能，
-    // 同步后 notifySkillsChanged 会广播 skills:changed 刷新已安装列表。
-    // 失败（引擎没跑等）才退回手动检测框，让用户一键同步。
-    const detect = async () => {
-      const result = await window.electron?.skills.detectFromOpenClaw();
-      if (!result?.skills?.length) return;
-      try {
-        await window.electron?.skills.syncFromOpenClaw();
-        showToast(i18nService.t('skillsSyncSuccess'));
-      } catch {
-        setDetectedOpenClawSkills(result.skills);
-      }
-    };
-    detect();
-  }, []);
 
   useEffect(() => {
     if (!isAddSkillMenuOpen) return;
@@ -256,7 +228,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
 
     const handleEscape = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
-        if (selectedSkill) setSelectedSkill(null);
+        if (selectedSkill) setSelectedSkillKey(null);
         if (selectedMarketplaceSkill) setSelectedMarketplaceSkill(null);
       }
     };
@@ -275,7 +247,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
       const displayName = resolveInstalledSkillNameSync(skill);
       const searchable = skillService.getInstalledSkillSearchableText(skill);
       const description = resolveInstalledSkillDescriptionSync(
-        skillService.getLocalizedSkillDescription(skill.id, skill.name, skill.description, skill.descriptionZh)
+        skillService.getLocalizedSkillDescription(skill.skillKey, skill.name, skill.description, skill.descriptionZh)
       );
       const matchesSearch = displayName.toLowerCase().includes(query)
         || searchable.includes(query)
@@ -391,10 +363,10 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
     return new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric' }).format(date);
   };
 
-  const handleToggleSkill = async (skillId: string) => {
-    const targetSkill = skills.find(skill => skill.id === skillId);
+  const handleToggleSkill = async (skillKey: string) => {
+    const targetSkill = skills.find(skill => skill.skillKey === skillKey);
     if (!targetSkill) return;
-    const marketplaceSkill = marketplaceSkills.find(skill => skill.id === skillId);
+    const marketplaceSkill = findMarketplaceForInstalledSkill(targetSkill);
     const targetEnabled = !targetSkill.enabled;
     reportSkillAction('toggle_enabled', {
       source: 'skills_manager',
@@ -403,10 +375,10 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
       ...getInstalledSkillAnalyticsParams(targetSkill, marketplaceSkill),
     });
     try {
-      const updatedSkills = await skillService.setSkillEnabled(skillId, targetEnabled);
+      const updatedSkills = await skillService.setSkillEnabled(skillKey, targetEnabled);
       dispatch(setSkills(updatedSkills));
       if (targetEnabled) {
-        onUseSkill?.(skillId);
+        onUseSkill?.(skillKey);
       }
       setSkillActionError('');
       reportSkillAction('toggle_enabled_success', {
@@ -438,7 +410,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
     reportSkillAction('delete_confirm_open', {
       source: 'skills_manager',
       activeTab,
-      ...getInstalledSkillAnalyticsParams(skill, marketplaceSkills.find(item => item.id === skill.id)),
+      ...getInstalledSkillAnalyticsParams(skill, findMarketplaceForInstalledSkill(skill)),
     });
     setSkillPendingDelete(skill);
   };
@@ -451,7 +423,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
         activeTab,
         ...getInstalledSkillAnalyticsParams(
           skillPendingDelete,
-          marketplaceSkills.find(item => item.id === skillPendingDelete.id),
+          findMarketplaceForInstalledSkill(skillPendingDelete),
         ),
       });
     }
@@ -462,7 +434,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
     if (!skillPendingDelete || isDeletingSkill) return;
     setIsDeletingSkill(true);
     setSkillActionError('');
-    const result = await skillService.deleteSkill(skillPendingDelete.id);
+    const result = await skillService.deleteSkill(skillPendingDelete.skillKey);
     if (!result.success) {
       setSkillActionError(result.error || i18nService.t('skillDeleteFailed'));
       setIsDeletingSkill(false);
@@ -473,7 +445,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
         errorCode: 'delete_failed',
         ...getInstalledSkillAnalyticsParams(
           skillPendingDelete,
-          marketplaceSkills.find(item => item.id === skillPendingDelete.id),
+          findMarketplaceForInstalledSkill(skillPendingDelete),
         ),
       });
       return;
@@ -487,7 +459,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
       result: 'success',
       ...getInstalledSkillAnalyticsParams(
         skillPendingDelete,
-        marketplaceSkills.find(item => item.id === skillPendingDelete.id),
+        findMarketplaceForInstalledSkill(skillPendingDelete),
       ),
     });
     setIsDeletingSkill(false);
@@ -532,6 +504,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
       setSecurityReport(result.auditReport);
       setPendingInstallId(result.pendingInstallId);
       setPendingImportSource(sourceType);
+      setPendingOperation('install');
       return;
     }
     if (result.skills) {
@@ -592,7 +565,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
 
   const handleCreateByChat = () => {
     setIsAddSkillMenuOpen(false);
-    const skillCreator = skills.find(s => s.id === 'skill-creator');
+    const skillCreator = skills.find(skill => skill.skillKey === 'skill-creator');
     reportSkillAction('create_by_chat', {
       source: 'skills_manager',
       activeTab,
@@ -618,7 +591,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
       reportSkillAction('create_by_chat_disabled_skill', {
         source: 'skills_manager',
         activeTab: 'installed',
-        ...getInstalledSkillAnalyticsParams(skillCreator, marketplaceSkills.find(item => item.id === skillCreator.id)),
+        ...getInstalledSkillAnalyticsParams(skillCreator, findMarketplaceForInstalledSkill(skillCreator)),
       });
       window.dispatchEvent(new CustomEvent('app:showToast', { detail: i18nService.t('skillCreatorNotEnabled') }));
       return;
@@ -627,45 +600,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
     onCreateByChat?.();
   };
 
-  const handleSyncFromOpenClaw = async () => {
-    setIsSyncingFromOpenClaw(true);
-    reportSkillAction('sync_from_openclaw_submit', {
-      source: 'skills_manager',
-      detectedCount: detectedOpenClawSkills?.length ?? 0,
-    });
-    try {
-      await window.electron?.skills.syncFromOpenClaw();
-      setDetectedOpenClawSkills(null);
-      showToast(i18nService.t('skillsSyncSuccess'));
-      reportSkillAction('sync_from_openclaw_success', {
-        source: 'skills_manager',
-        result: 'success',
-      });
-    } catch {
-      showToast(i18nService.t('skillsSyncFailed'));
-      reportSkillAction('sync_from_openclaw_failed', {
-        source: 'skills_manager',
-        result: 'failed',
-        errorCode: 'sync_failed',
-      });
-    } finally {
-      setIsSyncingFromOpenClaw(false);
-    }
-  };
-
-  const handleManualOpenClawSync = async () => {
-    setIsAddSkillMenuOpen(false);
-    reportSkillAction('manual_openclaw_sync', {
-      source: 'skills_manager',
-      activeTab,
-    });
-    const result = await window.electron?.skills.detectFromOpenClaw();
-    if (result?.skills?.length > 0) {
-      setDetectedOpenClawSkills(result.skills);
-    } else {
-      showToast(i18nService.t('skillsSyncNoneFound'));
-    }
-  };
 
   const handleImportFromDialog = async () => {
     if (isDownloadingSkill) return;
@@ -701,7 +635,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
   };
 
   const getSkillInstallStatus = (marketplaceSkill: MarketplaceSkill): 'not_installed' | 'installed' | 'update_available' => {
-    const installed = skills.find(s => s.id === marketplaceSkill.id);
+    const installed = findInstalledMarketplaceSkill(marketplaceSkill);
     if (!installed) return 'not_installed';
     if (installed.isBuiltIn) return 'installed';
     if (!marketplaceSkill.version) return 'installed';
@@ -712,15 +646,15 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
 
   const updatableSkills = useMemo(() => {
     return marketplaceSkills.filter(ms => {
-      const installed = skills.find(s => s.id === ms.id);
+      const installed = findInstalledMarketplaceSkill(ms);
       if (!installed || installed.isBuiltIn || !ms.version || !hasSkillDownloadUrl(ms)) return false;
       const localVersion = installed.version || '0.0.0';
       return compareVersions(ms.version, localVersion) > 0;
     });
-  }, [skills, marketplaceSkills]);
+  }, [findInstalledMarketplaceSkill, marketplaceSkills]);
 
-  const getInstalledVersion = (skillId: string): string | undefined => {
-    return skills.find(s => s.id === skillId)?.version;
+  const getInstalledVersion = (marketplaceSkill: MarketplaceSkill): string | undefined => {
+    return findInstalledMarketplaceSkill(marketplaceSkill)?.version;
   };
 
   const handleUpgradeSkill = async (skill: MarketplaceSkill) => {
@@ -730,7 +664,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
       showToast(i18nService.t('skillUpgradeDownloadUrlMissing'));
       return;
     }
-    const installedSkill = skills.find(item => item.id === skill.id);
+    const installedSkill = findInstalledMarketplaceSkill(skill);
     setSkillActionError('');
     reportSkillAction('upgrade_submit', {
       source: 'skills_manager',
@@ -745,7 +679,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
       currentSkillVersion: skill.version,
     });
     try {
-      const result = await skillService.upgradeSkill(skill.id, skill.url);
+      const result = await skillService.upgradeSkill(normalizeMarketplaceSkillId(skill.id), skill.url);
       if (!result.success) {
         setSkillActionError(result.error || i18nService.t('skillUpgradeFailed'));
         setUpgradeState(null);
@@ -762,6 +696,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
         setUpgradeState(null);
         setSecurityReport(result.auditReport);
         setPendingInstallId(result.pendingInstallId);
+        setPendingOperation('upgrade');
         setPendingImportSource(null);
         return;
       }
@@ -822,7 +757,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
       });
 
       try {
-        const result = await skillService.upgradeSkill(skill.id, skill.url);
+        const result = await skillService.upgradeSkill(normalizeMarketplaceSkillId(skill.id), skill.url);
         if (!result.success) {
           console.warn('[SkillsManager] upgrade failed for', skill.id, result.error);
           failedUpdates.push({
@@ -835,6 +770,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
           setUpgradeState(null);
           setSecurityReport(result.auditReport);
           setPendingInstallId(result.pendingInstallId);
+          setPendingOperation('upgrade');
           return;
         }
         if (result.skills) {
@@ -873,7 +809,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
 
   const handleInstallMarketplaceSkill = async (skill: MarketplaceSkill) => {
     if (installingSkillId || !skill.url) return;
-    const installedSkill = skills.find(item => item.id === skill.id);
+    const installedSkill = findInstalledMarketplaceSkill(skill);
     setInstallingSkillId(skill.id);
     setSkillActionError('');
     reportSkillAction('marketplace_install_submit', {
@@ -899,6 +835,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
         setSecurityReport(result.auditReport);
         setPendingInstallId(result.pendingInstallId);
         setPendingImportSource(null);
+        setPendingOperation('install');
         return;
       }
       if (result.skills) {
@@ -940,7 +877,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
       if (result.success && result.skills) {
         dispatch(setSkills(result.skills));
         if (action !== 'cancel') {
-          showToast(pendingImportSource ? i18nService.t('skillImportSuccess') : i18nService.t('skillUpgradeComplete'));
+          showToast(pendingOperation === 'upgrade' ? i18nService.t('skillUpgradeComplete') : i18nService.t('skillImportSuccess'));
         }
       }
       if (!result.success && result.error) {
@@ -952,6 +889,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
       setSecurityReport(null);
       setPendingInstallId(null);
       setPendingImportSource(null);
+      setPendingOperation(null);
       setIsConfirmingInstall(false);
       setInstallingSkillId(null);
       setSkillDownloadSource('');
@@ -1076,16 +1014,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
                 <EditIcon className="h-4 w-4 text-secondary" />
                 <span>{i18nService.t('createSkillByChat')}</span>
               </button>
-              {ENABLE_OPENCLAW_SKILL_SYNC && (
-              <button
-                type="button"
-                onClick={handleManualOpenClawSync}
-                className="w-full flex items-center gap-3 px-3 py-2.5 text-sm text-foreground hover:bg-surface-raised transition-colors border-t border-border"
-              >
-                <ArrowPathIcon className="h-4 w-4 text-secondary" />
-                <span>{i18nService.t('syncSkillsFromOpenClaw')}</span>
-              </button>
-              )}
             </div>
           )}
         </div>
@@ -1110,9 +1038,9 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
             }`}
           >
             {i18nService.t('skillInstalled')}
-            {skills.length > 0 && (
+            {skillService.getAvailableSkillCount() > 0 && (
               <span className="ml-1.5 rounded-full bg-surface-raised px-1.5 py-0.5 text-[10px] font-medium text-secondary">
-                {skills.length}
+                {skillService.getAvailableSkillCount()}
               </span>
             )}
             <div className={`absolute bottom-[-1px] left-0 right-0 h-0.5 rounded-full transition-colors ${
@@ -1221,14 +1149,14 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
                 resultCount: filteredSkills.length,
                 ...getInstalledSkillAnalyticsParams(
                   skill,
-                  marketplaceSkills.find(item => item.id === skill.id),
+                  findMarketplaceForInstalledSkill(skill),
                 ),
               });
-              setSelectedSkill(skill);
+              setSelectedSkillKey(skill.skillKey);
             };
             return (
             <div
-              key={skill.id}
+              key={skill.skillKey}
               role="button"
               tabIndex={0}
               className="flex flex-col cursor-pointer rounded-xl border border-border bg-surface p-4 shadow-subtle transition-all hover:border-primary/50 hover:shadow-card focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
@@ -1286,7 +1214,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
                     } ${
                       skill.enabled ? 'bg-[#294AFB]' : 'bg-gray-400 dark:bg-gray-600'
                     }`}
-                    onClick={(e) => { e.stopPropagation(); if (!readOnly) handleToggleSkill(skill.id); }}
+                    onClick={(e) => { e.stopPropagation(); if (!readOnly) handleToggleSkill(skill.skillKey); }}
                   >
                     <div
                       className={`w-3.5 h-3.5 rounded-full bg-white shadow-md transform transition-transform ${
@@ -1298,23 +1226,20 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
               </div>
 
               <p className="text-[12px] leading-[22px] text-secondary line-clamp-2 mb-3">
-                {resolveInstalledSkillDescriptionSync(skillService.getLocalizedSkillDescription(skill.id, skill.name, skill.description, skill.descriptionZh))}
+                {resolveInstalledSkillDescriptionSync(skillService.getLocalizedSkillDescription(skill.skillKey, skill.name, skill.description, skill.descriptionZh))}
               </p>
 
               <div className="flex items-center justify-between text-[11px] text-secondary">
                 <div className="flex items-center gap-2">
                 {skill.isOfficial && (
-                  <>
-                    <span className="px-1.5 py-0.5 rounded bg-primary-muted text-primary font-medium">
-                      {i18nService.t('official')}
-                    </span>
-                    <span>{formatSkillDate(skill.updatedAt)}</span>
-                  </>
+                  <span className="px-1.5 py-0.5 rounded bg-primary-muted text-primary font-medium">
+                    {i18nService.t('official')}
+                  </span>
                 )}
                 <span>{formatSkillDate(skill.updatedAt)}</span>
                 </div>
                 {(() => {
-                  const mp = marketplaceSkills.find(m => m.id === skill.id);
+                  const mp = findMarketplaceForInstalledSkill(skill);
                   if (
                     mp
                     && mp.version
@@ -1378,7 +1303,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
                       resultCount: filteredMarketplaceSkills.length,
                       ...getMarketplaceSkillAnalyticsParams(
                         skill,
-                        skills.find(item => item.id === skill.id),
+                        findInstalledMarketplaceSkill(skill),
                       ),
                     });
                     setSelectedMarketplaceSkill(skill);
@@ -1493,7 +1418,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
               activeTab,
               ...getMarketplaceSkillAnalyticsParams(
                 selectedMarketplaceSkill,
-                skills.find(item => item.id === selectedMarketplaceSkill.id),
+                findInstalledMarketplaceSkill(selectedMarketplaceSkill),
               ),
             });
             setSelectedMarketplaceSkill(null);
@@ -1520,7 +1445,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
                     activeTab,
                     ...getMarketplaceSkillAnalyticsParams(
                       selectedMarketplaceSkill,
-                      skills.find(item => item.id === selectedMarketplaceSkill.id),
+                      findInstalledMarketplaceSkill(selectedMarketplaceSkill),
                     ),
                   });
                   setSelectedMarketplaceSkill(null);
@@ -1577,7 +1502,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
               {(() => {
                 const status = getSkillInstallStatus(selectedMarketplaceSkill);
                 if (status === 'update_available' && hasSkillDownloadUrl(selectedMarketplaceSkill)) {
-                  const installedVer = getInstalledVersion(selectedMarketplaceSkill.id);
+                  const installedVer = getInstalledVersion(selectedMarketplaceSkill);
                   return (
                     <button
                       type="button"
@@ -1619,10 +1544,10 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
               activeTab,
               ...getInstalledSkillAnalyticsParams(
                 selectedSkill,
-                marketplaceSkills.find(item => item.id === selectedSkill.id),
+                findMarketplaceForInstalledSkill(selectedSkill),
               ),
             });
-            setSelectedSkill(null);
+            setSelectedSkillKey(null);
           }}
           overlayClassName="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
           className="flex max-h-[calc(100dvh-2rem)] w-full max-w-md flex-col overflow-hidden rounded-2xl border border-border bg-surface p-6 shadow-2xl"
@@ -1646,10 +1571,10 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
                     activeTab,
                     ...getInstalledSkillAnalyticsParams(
                       selectedSkill,
-                      marketplaceSkills.find(item => item.id === selectedSkill.id),
+                      findMarketplaceForInstalledSkill(selectedSkill),
                     ),
                   });
-                  setSelectedSkill(null);
+                  setSelectedSkillKey(null);
                 }}
                 className="p-1.5 rounded-lg text-secondary hover:text-foreground hover:bg-surface-raised transition-colors flex-shrink-0"
               >
@@ -1659,12 +1584,12 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
 
             <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain pr-1">
               <p className="mb-4 break-words text-sm text-secondary">
-                {resolveInstalledSkillDescriptionSync(skillService.getLocalizedSkillDescription(selectedSkill.id, selectedSkill.name, selectedSkill.description, selectedSkill.descriptionZh))}
+                {resolveInstalledSkillDescriptionSync(skillService.getLocalizedSkillDescription(selectedSkill.skillKey, selectedSkill.name, selectedSkill.description, selectedSkill.descriptionZh))}
               </p>
 
               <div className="mb-5 space-y-2">
                 {(() => {
-                  const mp = marketplaceSkills.find(m => m.id === selectedSkill.id);
+                  const mp = findMarketplaceForInstalledSkill(selectedSkill);
                   return (
                     <>
                       {selectedSkill.isOfficial && (
@@ -1715,7 +1640,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
               {!readOnly && !selectedSkill.isBuiltIn ? (
                 <button
                   type="button"
-                  onClick={() => { setSelectedSkill(null); handleRequestDeleteSkill(selectedSkill); }}
+                  onClick={() => { setSelectedSkillKey(null); handleRequestDeleteSkill(selectedSkill); }}
                   className="inline-flex items-center gap-1.5 px-3 py-2 text-sm rounded-xl text-red-500 dark:text-red-400 hover:bg-red-500/10 transition-colors"
                 >
                   <TrashIcon className="h-4 w-4" />
@@ -1732,8 +1657,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
                 }`}
                 onClick={() => {
                   if (readOnly) return;
-                  handleToggleSkill(selectedSkill.id);
-                  setSelectedSkill({ ...selectedSkill, enabled: !selectedSkill.enabled });
+                  handleToggleSkill(selectedSkill.skillKey);
                 }}
               >
                 <div
@@ -1925,60 +1849,6 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
         document.body,
       )}
 
-      {/* OpenClaw Skill Sync - Loading Overlay */}
-      {isSyncingFromOpenClaw && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
-          <div className="bg-background border border-border rounded-xl shadow-lg p-6 flex items-center gap-3">
-            <ArrowPathIcon className="h-5 w-5 animate-spin text-primary" />
-            <span className="text-sm text-foreground">{i18nService.t('skillsSyncing')}</span>
-          </div>
-        </div>
-      )}
-
-      {/* OpenClaw Skill Sync - Detection Dialog */}
-      {detectedOpenClawSkills !== null && detectedOpenClawSkills.length > 0 && !isSyncingFromOpenClaw && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
-          <div className="bg-background border border-border rounded-xl shadow-lg w-full max-w-md p-6">
-            <h3 className="text-base font-semibold text-foreground mb-2">
-              {i18nService.t('skillsSyncTitle')}
-            </h3>
-            <p className="text-sm text-muted-foreground mb-3">
-              {i18nService.t('skillsSyncFound').replace('{count}', String(detectedOpenClawSkills.length))}
-            </p>
-            <div className="mb-4 max-h-40 overflow-y-auto rounded-md border border-border bg-surface-raised p-2 space-y-1.5">
-              {detectedOpenClawSkills.map(skill => (
-                <div key={skill.skillKey} className="flex items-baseline gap-2 px-1">
-                  <span className="shrink-0 text-xs font-medium text-foreground bg-background border border-border rounded px-1.5 py-0.5">{resolveInstalledSkillNameSync({ id: skill.skillKey, name: skill.name })}</span>
-                  {skill.description && (
-                    <span className="text-[11px] text-muted-foreground truncate">
-                      {resolveInstalledSkillDescriptionSync(skillService.getLocalizedSkillDescription(skill.skillKey, skill.name, skill.description))}
-                    </span>
-                  )}
-                </div>
-              ))}
-            </div>
-            <p className="text-xs text-muted-foreground mb-5">
-              {i18nService.t('skillsSyncLater')}
-            </p>
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setDetectedOpenClawSkills(null)}
-                className="px-4 py-1.5 text-xs rounded-lg border border-border text-secondary hover:bg-surface-raised transition-colors"
-              >
-                {i18nService.t('skillsSyncSkip')}
-              </button>
-              <button
-                type="button"
-                onClick={handleSyncFromOpenClaw}
-                className="px-4 py-1.5 text-xs rounded-lg bg-primary text-white hover:bg-primary/90 transition-colors"
-              >
-                {i18nService.t('skillsSyncNow')}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 };

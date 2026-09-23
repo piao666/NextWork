@@ -1,6 +1,7 @@
 import { createHash } from 'crypto';
 import { app } from 'electron';
 import fs from 'fs';
+import yaml from 'js-yaml';
 import path from 'path';
 
 import { AgentId, DefaultAgentProfile } from '../../shared/agent';
@@ -46,6 +47,7 @@ import {
 } from '../../shared/providers/lobsterAIRequestOptions';
 import type { ModelThinkingConfig } from '../../shared/providers/modelThinking';
 import type { Agent, CoworkConfig, CoworkExecutionMode } from '../coworkStore';
+import { cpRecursiveSync } from '../fsCompat';
 import type { DiscordInstanceConfig, IMSettings, TelegramInstanceConfig } from '../im/types';
 import type { DingTalkInstanceConfig, EmailMultiInstanceConfig, FeishuInstanceConfig, NeteaseBeeChanConfig, NimInstanceConfig, PopoInstanceConfig, QQInstanceConfig, WecomInstanceConfig, WeixinOpenClawConfig } from '../im/types';
 import { OpenClawSessionKeepAlive } from '../openclawSessionPolicy/constants';
@@ -320,6 +322,142 @@ const ensureDir = (dirPath: string): void => {
   }
 };
 
+const pathExistsWithoutFollowingLinks = (targetPath: string): boolean => {
+  try {
+    fs.lstatSync(targetPath);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+};
+
+const normalizeComparablePath = (targetPath: string): string => {
+  const resolved = path.resolve(targetPath).replace(/[\\/]+$/, '');
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+};
+
+const resolveDirectoryLinkTarget = (linkPath: string): string => {
+  let target = fs.readlinkSync(linkPath);
+  if (process.platform === 'win32') {
+    target = target.replace(/^(?:\\\\\?\\|\\\?\?\\)/, '');
+  }
+  return path.resolve(path.dirname(linkPath), target);
+};
+
+const normalizeSkillDirectoryName = (name: string): string => {
+  const normalized = name.replace(/[^a-zA-Z0-9-_]+/g, '-').replace(/^-+|-+$/g, '');
+  return (normalized || 'skill').toLowerCase();
+};
+
+const readWorkspaceSkillKey = (skillDir: string): string | null => {
+  const stat = fs.lstatSync(skillDir);
+  const skillFile = path.join(skillDir, 'SKILL.md');
+  if (!stat.isDirectory() || stat.isSymbolicLink() || !fs.existsSync(skillFile)) return null;
+  try {
+    const raw = fs.readFileSync(skillFile, 'utf8').replace(/^\uFEFF/, '');
+    const frontmatterMatch = raw.match(/^---\s*\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+    let declaredName = '';
+    if (frontmatterMatch) {
+      const parsed = yaml.load(frontmatterMatch[1]);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        declaredName = String((parsed as Record<string, unknown>).name ?? '').trim();
+      }
+    }
+    return normalizeSkillDirectoryName(declaredName || path.basename(skillDir));
+  } catch {
+    return null;
+  }
+};
+
+const reserveWorkspaceSkillBackupPath = (backupRoot: string, workspaceDir: string, entryName: string): string => {
+  ensureDir(backupRoot);
+  const workspaceName = normalizeSkillDirectoryName(path.basename(workspaceDir));
+  const entryStem = normalizeSkillDirectoryName(entryName);
+  let candidate = path.join(backupRoot, `${workspaceName}--${entryStem}`);
+  let suffix = 1;
+  while (pathExistsWithoutFollowingLinks(candidate)) {
+    candidate = path.join(backupRoot, `${workspaceName}--${entryStem}-${suffix++}`);
+  }
+  return candidate;
+};
+
+const movePathWithoutOverwrite = (sourcePath: string, destinationPath: string): void => {
+  try {
+    fs.renameSync(sourcePath, destinationPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EXDEV') throw error;
+    cpRecursiveSync(sourcePath, destinationPath);
+    fs.rmSync(sourcePath, { recursive: true, force: true });
+  }
+};
+
+/**
+ * Make OpenClaw's fixed `<workspace>/skills` discovery and workshop paths land
+ * on the one application-owned skill root. Legacy workspace content is first
+ * staged outside the discovery path, then either ingested by SKILL.md name or
+ * retained in an external backup when it would overwrite existing content.
+ */
+export const ensureOpenClawWorkspaceSkillLinks = (
+  workspaceDirs: readonly string[],
+  userDataSkillsDir: string,
+): void => {
+  const canonicalRoot = path.resolve(userDataSkillsDir);
+  if (pathExistsWithoutFollowingLinks(canonicalRoot)) {
+    const rootStat = fs.lstatSync(canonicalRoot);
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+      throw new Error(`Canonical skills root must be a physical directory: ${canonicalRoot}`);
+    }
+  }
+  ensureDir(canonicalRoot);
+  const backupRoot = path.join(path.dirname(canonicalRoot), 'skill-workspace-backups');
+
+  for (const workspaceDir of new Set(workspaceDirs.map(value => path.resolve(value)))) {
+    ensureDir(workspaceDir);
+    const workspaceSkills = path.join(workspaceDir, 'skills');
+    const stagingDir = `${workspaceSkills}.lobsterai-migration`;
+
+    if (pathExistsWithoutFollowingLinks(workspaceSkills)) {
+      const stat = fs.lstatSync(workspaceSkills);
+      if (stat.isSymbolicLink()) {
+        const isCanonicalLink = normalizeComparablePath(resolveDirectoryLinkTarget(workspaceSkills))
+          === normalizeComparablePath(canonicalRoot);
+        if (isCanonicalLink && !pathExistsWithoutFollowingLinks(stagingDir)) continue;
+        // Removing a link never traverses or mutates its external target.
+        fs.unlinkSync(workspaceSkills);
+      } else if (stat.isDirectory()) {
+        if (pathExistsWithoutFollowingLinks(stagingDir)) {
+          throw new Error(`Cannot migrate workspace skills because staging path already exists: ${stagingDir}`);
+        }
+        fs.renameSync(workspaceSkills, stagingDir);
+      } else {
+        const backupPath = reserveWorkspaceSkillBackupPath(backupRoot, workspaceDir, 'skills');
+        movePathWithoutOverwrite(workspaceSkills, backupPath);
+      }
+    }
+
+    if (pathExistsWithoutFollowingLinks(stagingDir)) {
+      for (const entryName of fs.readdirSync(stagingDir)) {
+        const sourcePath = path.join(stagingDir, entryName);
+        const skillKey = readWorkspaceSkillKey(sourcePath);
+        const targetPath = skillKey ? path.join(canonicalRoot, skillKey) : null;
+        if (targetPath && !pathExistsWithoutFollowingLinks(targetPath)) {
+          movePathWithoutOverwrite(sourcePath, targetPath);
+        } else {
+          const backupPath = reserveWorkspaceSkillBackupPath(backupRoot, workspaceDir, entryName);
+          movePathWithoutOverwrite(sourcePath, backupPath);
+          console.warn(
+            `[OpenClawConfigSync] Preserved legacy workspace skill content outside discovery: ${backupPath}`,
+          );
+        }
+      }
+      fs.rmdirSync(stagingDir);
+    }
+
+    fs.symlinkSync(canonicalRoot, workspaceSkills, process.platform === 'win32' ? 'junction' : 'dir');
+  }
+};
+
 const normalizeModelName = (modelId: string): string => {
   const trimmed = modelId.trim();
   if (!trimmed) return 'default-model';
@@ -465,25 +603,6 @@ const MANAGED_TEXT_FILE_WRITE_PROMPT = [
   '- 一旦发现文件已乱码，直接整份重写，不要在乱码内容上继续修补。',
 ].join('\n');
 
-const _resolveSkillCreationPath = (): string => {
-  const skillsDir = path.join(app.getPath('userData'), 'SKILLs');
-  const home = app.getPath('home');
-  const prefix = home.endsWith(path.sep) ? home : home + path.sep;
-  const compacted = skillsDir.startsWith(prefix)
-    ? '~/' + skillsDir.slice(prefix.length)
-    : skillsDir;
-  return compacted.replace(/\\/g, '/');
-};
-
-const _buildManagedSkillCreationPrompt = (skillsDirPath: string): string => [
-  '## Skill Creation',
-  '',
-  'When the user asks you to create a new skill, you MUST place it under the LobsterAI skills directory:',
-  '',
-  `  ${skillsDirPath}/<skill-name>/SKILL.md`,
-  '',
-  'Do NOT create skills under the workspace `skills/` subdirectory.',
-].join('\n');
 
 // General "missing parameter → ask" discipline only. The weather-specific
 // rules (city confirmation, no IP fallback, retry caps) moved OUT of the
@@ -504,10 +623,9 @@ const MANAGED_ASK_BEFORE_ASSUME_PROMPT = [
   '- Once the user answers, proceed directly with their value; do not re-ask or re-confirm it.',
 ].join('\n');
 
-// Injected into the DEPLOYED weather skill file (userData/SKILLs/weather/
-// SKILL.md) under a managed marker — NOT into the repo's SKILLs/ store
-// downstream copy (edits there get pushed back) and NOT into AGENTS.md
-// (system prompt). This is the tool prompt layer.
+// Injected into the deployed weather skill at userData/SKILLs/weather/SKILL.md
+// under a managed marker. This is the tool prompt layer rather than AGENTS.md
+// system-prompt policy.
 const MANAGED_WEATHER_TOOL_POLICY_PROMPT = [
   '## 天气查询纪律（应用托管，必须遵守）',
   '',
@@ -2204,7 +2322,7 @@ type OpenClawConfigSyncDeps = {
   getLobsterBrowserMcpCommand?: () => string | null;
   getLobsterBrowserMcpStdioLaunch?: () => LobsterBrowserMcpStdioLaunch | null;
   getMcpBridgeSecret?: () => string;
-  getSkillsList?: () => Array<{ id: string; name: string; skillKey?: string; enabled: boolean }>;
+  getSkillsList?: () => Array<{ id: string; name: string; skillKey: string; enabled: boolean }>;
   getAgents?: () => Agent[];
   getUserPlugins?: () => Array<{ pluginId: string; enabled: boolean; config?: Record<string, unknown> }>;
   canUseMediaGeneration?: () => boolean;
@@ -2236,7 +2354,7 @@ export class OpenClawConfigSync {
   private readonly getLobsterBrowserMcpCommand?: () => string | null;
   private readonly getLobsterBrowserMcpStdioLaunch?: () => LobsterBrowserMcpStdioLaunch | null;
   private readonly getMcpBridgeSecret?: () => string;
-  private readonly getSkillsList?: () => Array<{ id: string; name: string; skillKey?: string; enabled: boolean }>;
+  private readonly getSkillsList?: () => Array<{ id: string; name: string; skillKey: string; enabled: boolean }>;
   private readonly getAgents?: () => Agent[];
   private readonly getUserPlugins: () => Array<{ pluginId: string; enabled: boolean; config?: Record<string, unknown> }>;
   private readonly canUseMediaGeneration: () => boolean;
@@ -2447,6 +2565,24 @@ export class OpenClawConfigSync {
     }
     const browserWebAccess = normalizeBrowserWebAccessConfig(this.getBrowserWebAccessConfig());
     const serverModels = getAllServerModelMetadata();
+    const agents = this.getAgents?.() ?? [];
+    const userDataSkillsDir = path.join(app.getPath('userData'), 'SKILLs');
+    const workspaceDirs = [
+      mainWorkspacePath,
+      ...agents
+        .filter(agent => agent.id !== AgentId.Main && agent.enabled)
+        .map(agent => path.join(this.engineManager.getStateDir(), `workspace-${agent.id}`)),
+    ];
+    try {
+      ensureOpenClawWorkspaceSkillLinks(workspaceDirs, userDataSkillsDir);
+    } catch (error) {
+      return {
+        ok: false,
+        changed: false,
+        configPath,
+        error: `OpenClaw workspace skills setup failed: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
     const invalidKimiK3Transports = findInvalidKimiK3ServerTransports(serverModels);
     if (invalidKimiK3Transports.length > 0) {
       const invalidRefs = invalidKimiK3Transports
@@ -2768,8 +2904,6 @@ export class OpenClawConfigSync {
     console.log(
       `[OpenClawConfigSync] sandbox mode: ${sandboxMode} (executionMode: ${coworkConfig.executionMode || 'local'}, enterprise: ${this.isEnterprise()})`,
     );
-
-    const agents = this.getAgents?.() ?? [];
     const mainAgentWorkingDirectory = agents
       .find(agent => agent.id === AgentId.Main)
       ?.workingDirectory
@@ -2978,8 +3112,11 @@ export class OpenClawConfigSync {
           ...MANAGED_SKILL_ENTRY_OVERRIDES,
         },
         load: {
-          extraDirs: this.resolveSkillsExtraDirs(),
           watch: true,
+          allowSymlinkTargets: [userDataSkillsDir],
+        },
+        workshop: {
+          allowSymlinkTargetWrites: true,
         },
       },
       cron: {
@@ -4216,35 +4353,6 @@ export class OpenClawConfigSync {
   }
 
   /**
-   * Resolve the LobsterAI SKILLs installation directory for OpenClaw's
-   * `skills.load.extraDirs` configuration.
-   *
-   * Cross-platform paths (via Electron app.getPath('userData')):
-   *   macOS:   ~/Library/Application Support/LobsterAI/SKILLs
-   *   Windows: %APPDATA%/LobsterAI/SKILLs
-   *   Linux:   ~/.config/LobsterAI/SKILLs
-   */
-  private resolveSkillsExtraDirs(): string[] {
-    const userDataSkillsDir = path.join(app.getPath('userData'), 'SKILLs');
-    try {
-      if (fs.statSync(userDataSkillsDir).isDirectory()) {
-        return [userDataSkillsDir];
-      }
-    } catch (err: unknown) {
-      // ENOENT is expected on fresh installs before any skills sync.
-      if (
-        err &&
-        typeof err === 'object' &&
-        'code' in err &&
-        (err as NodeJS.ErrnoException).code !== 'ENOENT'
-      ) {
-        console.warn('[OpenClawConfigSync] Failed to stat SKILLs directory:', err);
-      }
-    }
-    return [];
-  }
-
-  /**
    * Build per-skill `enabled` overrides from the LobsterAI SkillManager state,
    * so that skills disabled in the LobsterAI UI are also hidden from OpenClaw.
    *
@@ -4258,7 +4366,7 @@ export class OpenClawConfigSync {
     const skills = this.getSkillsList?.() ?? [];
     const entries: Record<string, { enabled: boolean }> = {};
     for (const skill of skills) {
-      const skillKey = skill.skillKey?.trim() || skill.name;
+      const skillKey = skill.skillKey;
       const existing = entries[skillKey];
       if (existing && existing.enabled !== skill.enabled) {
         console.warn(
@@ -4297,8 +4405,8 @@ export class OpenClawConfigSync {
       if (systemPrompt) {
         sections.push(`## System Prompt\n\n${systemPrompt}`);
       }
-      // Skills are now loaded by OpenClaw natively via skills.load.extraDirs
-      // in openclaw.json, so we no longer embed the skills routing prompt here.
+      // Skills are loaded through each managed workspace's `skills` link, so
+      // discovery and workshop writes share the canonical userData/SKILLs root.
       sections.push(MANAGED_MULTISTEP_PLAN_DISCIPLINE_PROMPT);
       sections.push(MANAGED_TEXT_FILE_WRITE_PROMPT);
       sections.push(MANAGED_ASK_BEFORE_ASSUME_PROMPT);
@@ -4363,14 +4471,14 @@ export class OpenClawConfigSync {
    * Keep the deployed weather skill files aligned with LobsterAI's bundled
    * weather skill. TWO copies are involved (2026-09-14 night, live evidence):
    *
-   * 1. userData/SKILLs/weather/SKILL.md — the `skills.load.extraDirs` copy.
+   * 1. userData/SKILLs/weather/SKILL.md — the canonical workspace-linked copy.
    * 2. vendor/openclaw-runtime/current/skills/weather/SKILL.md — the runtime's
    *    BUILT-IN skills directory. A live engine turn's thinking explicitly
    *    read the vendor copy ("有一个 weather skill 可用，位于
    *    vendor\openclaw-runtime\win-x64\skills\weather\SKILL.md"), so annotating
-   *    only the extraDirs copy leaves the model reading an un-annotated file.
+   *    only the canonical copy leaves the model reading an un-annotated file.
    *
-   * OpenClaw gives its built-in copy precedence over `skills.load.extraDirs`.
+   * OpenClaw gives its built-in copy precedence over workspace-discovered skills.
    * The runtime copy must therefore receive the bundled LobsterAI content,
    * otherwise the UI shows the updated skill while turns execute the stale
    * OpenClaw copy. A runtime rebuild may overwrite it; the next config sync
@@ -4482,7 +4590,7 @@ export class OpenClawConfigSync {
     const skillKeyById = new Map(
       (this.getSkillsList?.() ?? []).map(skill => [
         skill.id,
-        skill.skillKey?.trim() || skill.name,
+        skill.skillKey,
       ]),
     );
     const resolveSkillKey = (skillId: string): string => skillKeyById.get(skillId) ?? skillId;
@@ -4746,6 +4854,15 @@ export class OpenClawConfigSync {
     const baseMinimalConfig: Record<string, unknown> = {
       gateway: {
         mode: 'local',
+      },
+      skills: {
+        load: {
+          watch: true,
+          allowSymlinkTargets: [path.join(app.getPath('userData'), 'SKILLs')],
+        },
+        workshop: {
+          allowSymlinkTargetWrites: true,
+        },
       },
       // Don't enable plugins in minimal config — plugin loading via jiti happens
       // synchronously BEFORE the HTTP server binds, and can block gateway startup

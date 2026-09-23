@@ -22,7 +22,7 @@ export const buildSelectedSkillRoutingPrompt = (skills: Skill[]): string | undef
     const location = skill.skillPath.trim();
     return [
       '  <skill>',
-      `    <id>${escapeXmlText(skill.id)}</id>`,
+      `    <id>${escapeXmlText(skill.skillKey)}</id>`,
       `    <name>${escapeXmlText(skill.name)}</name>`,
       `    <description>${escapeXmlText(skill.description)}</description>`,
       `    <location>${escapeXmlText(location)}</location>`,

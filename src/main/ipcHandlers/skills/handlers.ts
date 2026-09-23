@@ -1,6 +1,4 @@
 import { ipcMain } from 'electron';
-import fs from 'fs';
-import path from 'path';
 
 import { SkillCatalog } from '../../../shared/skills/constants';
 import { updatePluginSkillIdsFromReport } from '../../skills';
@@ -26,8 +24,13 @@ export function registerSkillHandlers(deps: SkillHandlerDeps): void {
 
   ipcMain.handle('skills:list', () => {
     try {
-      const skills = getSkillManager().listSkills().filter(skill => skill.id !== SkillCatalog.Id);
-      return { success: true, skills };
+      const manager = getSkillManager();
+      const skills = manager.listSkills().filter(skill => skill.id !== SkillCatalog.Id);
+      return {
+        success: true,
+        skills,
+        availableCount: manager.getSkillCatalogEntryCount(),
+      };
     } catch (error) {
       return { success: false, error: error instanceof Error ? error.message : 'Failed to load skills' };
     }
@@ -35,15 +38,23 @@ export function registerSkillHandlers(deps: SkillHandlerDeps): void {
 
   ipcMain.handle('skills:setEnabled', async (_event, options: { id: string; enabled: boolean }) => {
     try {
-      const skills = getSkillManager().setSkillEnabled(options.id, options.enabled);
-      // Best-effort sync to OpenClaw
+      const manager = getSkillManager();
+      const skill = manager.listSkills().find(candidate => candidate.skillKey === options.id);
+      if (!skill) {
+        return { success: false, error: `Skill not found: ${options.id}` };
+      }
+      const skills = manager.setSkillEnabled(skill.skillKey, options.enabled);
       try {
         const adapter = getOpenClawRuntimeAdapter();
         if (adapter) {
           await adapter.connectGatewayIfNeeded();
           const client = adapter.getGatewayClient();
           if (client) {
-            await client.request('skills.update', { skillKey: options.id, enabled: options.enabled }, { timeoutMs: 10_000 });
+            await client.request(
+              'skills.update',
+              { skillKey: skill.skillKey, enabled: options.enabled },
+              { timeoutMs: 10_000 },
+            );
           }
         }
       } catch (ocError) {
@@ -57,31 +68,12 @@ export function registerSkillHandlers(deps: SkillHandlerDeps): void {
 
   ipcMain.handle('skills:delete', async (_event, id: string) => {
     try {
-      // Read _meta.json before deletion to get OpenClaw source path
-      let openclawSourceDir: string | null = null;
-      try {
-        const skillRoot = getSkillManager().getSkillsRoot();
-        const metaPath = path.join(skillRoot, id, '_meta.json');
-        if (fs.existsSync(metaPath)) {
-          const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
-          if (meta.openclawSourceDir) {
-            openclawSourceDir = meta.openclawSourceDir;
-          }
-        }
-      } catch { /* best-effort */ }
-
-      const skills = await getSkillManager().deleteSkill(id);
-
-      // Also remove from OpenClaw workspace so the skill won't reappear on next sync
-      if (openclawSourceDir && fs.existsSync(openclawSourceDir)) {
-        try {
-          await fs.promises.rm(openclawSourceDir, { recursive: true, force: true });
-          console.log('[skills] Also removed OpenClaw workspace skill:', openclawSourceDir);
-        } catch (ocError) {
-          console.warn('[skills] Failed to remove skill from OpenClaw workspace:', ocError);
-        }
+      const manager = getSkillManager();
+      const skill = manager.listSkills().find(candidate => candidate.skillKey === id);
+      if (!skill) {
+        return { success: false, error: `Skill not found: ${id}` };
       }
-
+      const skills = await manager.deleteSkill(skill.skillKey);
       return { success: true, skills };
     } catch (error) {
       console.error('[skills] Failed to delete skill:', id, error);
@@ -93,8 +85,13 @@ export function registerSkillHandlers(deps: SkillHandlerDeps): void {
     return getSkillManager().downloadSkill(source);
   });
 
-  ipcMain.handle('skills:upgrade', async (_event, skillId: string, downloadUrl: string) => {
-    return getSkillManager().upgradeSkill(skillId, downloadUrl);
+  ipcMain.handle('skills:upgrade', async (_event, skillKey: string, downloadUrl: string) => {
+    const manager = getSkillManager();
+    const skill = manager.listSkills().find(candidate => candidate.skillKey === skillKey);
+    if (!skill) {
+      return { success: false, error: `Skill not found: ${skillKey}` };
+    }
+    return manager.upgradeSkill(skill.skillKey, downloadUrl);
   });
 
   ipcMain.handle('skills:confirmInstall', async (_event, pendingId: string, action: string) => {
@@ -211,47 +208,7 @@ export function registerSkillHandlers(deps: SkillHandlerDeps): void {
     }
   });
 
-  ipcMain.handle('skills:detectFromOpenClaw', async () => {
-    try {
-      const adapter = getOpenClawRuntimeAdapter();
-      if (!adapter) {
-        return { skills: [], error: 'OpenClaw runtime not available' };
-      }
-      await adapter.connectGatewayIfNeeded();
-      const client = adapter.getGatewayClient();
-      if (!client) {
-        return { skills: [], error: 'Gateway client not connected' };
-      }
-      const report = await client.request<{ skills: OpenClawSkillStatusEntry[] }>('skills.status', {}, { timeoutMs: 10_000 });
-      const sm = getSkillManager();
-      updatePluginSkillIdsFromReport(sm, report as any);
-      sm.syncSkillCatalogFromOpenClaw(report.skills);
-      return sm.detectSkillsFromOpenClaw(report as any);
-    } catch (error) {
-      return { skills: [], error: error instanceof Error ? error.message : 'Detection failed' };
-    }
-  });
 
-  ipcMain.handle('skills:syncFromOpenClaw', async () => {
-    try {
-      const adapter = getOpenClawRuntimeAdapter();
-      if (!adapter) {
-        return { synced: [], error: 'OpenClaw runtime not available' };
-      }
-      await adapter.connectGatewayIfNeeded();
-      const client = adapter.getGatewayClient();
-      if (!client) {
-        return { synced: [], error: 'Gateway client not connected' };
-      }
-      const report = await client.request<{ skills: OpenClawSkillStatusEntry[] }>('skills.status', {}, { timeoutMs: 10_000 });
-      const sm = getSkillManager();
-      updatePluginSkillIdsFromReport(sm, report as any);
-      sm.syncSkillCatalogFromOpenClaw(report.skills);
-      return sm.syncSkillsFromOpenClaw(report as any);
-    } catch (error) {
-      return { synced: [], error: error instanceof Error ? error.message : 'Sync failed' };
-    }
-  });
 
   ipcMain.handle('skills:refreshPluginSkillIds', async () => {
     try {

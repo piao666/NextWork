@@ -10039,62 +10039,6 @@ const serverBaseUrl = getAppBackendBaseUrl();
     getOpenClawRuntimeAdapter: () => openClawRuntimeAdapter,
   });
 
-  // 引擎侧技能自动补汇：skill-workshop / skill-creator 创建的技能落在
-  // {STATE_DIR}/workspace-main/skills（app 已安装列表只扫 userData/SKILLs），
-  // 监听该目录变化后自动同步进已安装，让「对话框里创建的技能」完成后立即可见，
-  // 无需用户打开技能界面手动同步。与 userData 技能目录的 startWatching 对称；
-  // sync 内部按 detect 过滤已存在技能、幂等，目录首次出现时误触也只会同步新技能。
-  {
-    const workspaceSkillsDir = path.join(
-      getMainAgentWorkspacePath(getOpenClawEngineManager().getStateDir()),
-      'skills',
-    );
-    let engineSkillsWatcher: fs.FSWatcher | null = null;
-    let engineSkillsDebounce: NodeJS.Timeout | null = null;
-    let engineSkillsWatchTries = 0;
-    const autoSyncEngineSkills = async () => {
-      try {
-        const adapter = openClawRuntimeAdapter;
-        if (!adapter) return;
-        await adapter.connectGatewayIfNeeded();
-        const client = adapter.getGatewayClient();
-        if (!client) return;
-        const report = await client.request<{ skills: OpenClawSkillStatusEntry[] }>(
-          'skills.status',
-          {},
-          { timeoutMs: 10_000 },
-        );
-        // syncSkillsFromOpenClaw 内部幂等；有新增时才会 notifySkillsChanged 广播
-        // skills:changed → 渲染端（CoworkPromptInput/SkillsManager）自动刷新列表。
-        getSkillManager().syncSkillsFromOpenClaw(report as any);
-        getSkillManager().syncSkillCatalogFromOpenClaw(report.skills);
-      } catch (error) {
-        console.warn('[skills] Auto-sync engine workspace skills failed:', error);
-      }
-    };
-    const startEngineSkillsWatch = () => {
-      if (engineSkillsWatcher) return;
-      try {
-        engineSkillsWatcher = fs.watch(workspaceSkillsDir, () => {
-          if (engineSkillsDebounce) clearTimeout(engineSkillsDebounce);
-          // 技能 apply 落盘是一个过程，稳定 1.5s 后再同步
-          engineSkillsDebounce = setTimeout(() => { void autoSyncEngineSkills(); }, 1500);
-        });
-        engineSkillsWatcher.on('error', () => {
-          engineSkillsWatcher?.close();
-          engineSkillsWatcher = null;
-        });
-        console.log('[skills] Watching engine workspace skills dir:', workspaceSkillsDir);
-      } catch {
-        // 目录尚未创建（引擎未启动）：非阻塞周期性重试，10 分钟内放弃
-        if (engineSkillsWatchTries++ < 120) {
-          setTimeout(startEngineSkillsWatch, 5000);
-        }
-      }
-    };
-    startEngineSkillsWatch();
-  }
-
   // Fetch custom skills marketplace (避免 CORS)
   ipcMain.handle('skills:fetchCustomMarketplace', async () => {
     try {
@@ -17568,6 +17512,35 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       console.warn('[OpenClaw] main agent workspace migration failed (non-fatal):', err);
     }
 
+    profiler.mark('skillManager');
+    const manager = getSkillManager();
+    try {
+      manager.migrateToCanonicalDirectoryLayout();
+      await manager.syncBundledSkillsToUserData();
+      await manager.syncOpenClawBundledSkillsToUserData(getOpenClawEngineManager().getRuntimeRoot());
+      manager.syncSkillCatalogFromLocalSkills();
+      console.log('[Main] initApp: canonical skill materialization done');
+    } catch (error) {
+      console.error('[Main] initApp: canonical skill materialization failed:', error);
+    }
+    // ── Step 1: Show window ASAP ──────────────────────────────────────
+    // CSP + createWindow moved before skill initialisation so the user
+    // sees the loading UI within ~1-2 s instead of waiting for the full
+    // skill bootstrap (~6-8 s previously).
+    setContentSecurityPolicy();
+    registerVoiceInputPermissionHandler({
+      session: session.defaultSession,
+      getMainWindow: () => mainWindow,
+      isDev,
+      startUrl: process.env.ELECTRON_START_URL,
+    });
+
+    profiler.mark('createWindow');
+    console.log('[Main] initApp: creating window');
+    createWindow();
+    profiler.measure('createWindow');
+    console.log('[Main] initApp: window created');
+
     profiler.mark('syncOpenClawConfig');
     const startupSync = await syncOpenClawConfig({
       reason: 'startup',
@@ -17600,29 +17573,9 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
         console.error('[OpenClaw] Failed to auto-start gateway on app startup:', error);
       });
 
-    // ── Step 1: Show window ASAP ──────────────────────────────────────
-    // CSP + createWindow moved before skill initialisation so the user
-    // sees the loading UI within ~1-2 s instead of waiting for the full
-    // skill bootstrap (~6-8 s previously).
-    setContentSecurityPolicy();
-    registerVoiceInputPermissionHandler({
-      session: session.defaultSession,
-      getMainWindow: () => mainWindow,
-      isDev,
-      startUrl: process.env.ELECTRON_START_URL,
-    });
 
-    profiler.mark('createWindow');
-    console.log('[Main] initApp: creating window');
-    createWindow();
-    profiler.measure('createWindow');
-    console.log('[Main] initApp: window created');
-
-    // ── Step 2-4: Skill bootstrap (non-blocking) ────────────────────
-    console.log('[Main] initApp: starting skill bootstrap');
-    profiler.mark('skillManager');
-    const manager = getSkillManager();
-    console.log('[Main] initApp: getSkillManager done');
+    // ── Step 2-4: Remaining skill bootstrap (non-blocking) ───────────
+    console.log('[Main] initApp: finishing skill bootstrap');
 
     // When skills change (install/enable/disable/delete), re-sync AGENTS.md
     // so OpenClaw's IM channel agents pick up the latest skill list.
@@ -17636,17 +17589,8 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
 
     // Parallelise independent skill sub-tasks (Step 4).
     await Promise.all([
-      // Group A: file-system skill operations (sync, must run in order)
+      // Group A: recovery and watcher setup after canonical materialization.
       (async () => {
-        profiler.mark('syncBundledSkills');
-        try {
-          await manager.syncBundledSkillsToUserData();
-          manager.syncSkillCatalogFromLocalSkills();
-          console.log('[Main] initApp: syncBundledSkillsToUserData done');
-        } catch (error) {
-          console.error('[Main] initApp: syncBundledSkillsToUserData failed:', error);
-        }
-        profiler.measure('syncBundledSkills');
 
         try {
           manager.recoverInterruptedUpgrades();

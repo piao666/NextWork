@@ -1,5 +1,7 @@
 import { createSlice, PayloadAction } from '@reduxjs/toolkit';
 
+import { normalizePersistedSkillKeys } from './skillSlice';
+
 interface AgentSummary {
   id: string;
   name: string;
@@ -48,7 +50,10 @@ const agentSlice = createSlice({
   initialState,
   reducers: {
     setAgents(state, action: PayloadAction<AgentSummary[]>) {
-      state.agents = action.payload;
+      state.agents = action.payload.map(agent => ({
+        ...agent,
+        skillIds: normalizePersistedSkillKeys(agent.skillIds),
+      }));
       // 当前选中的数字员工可能已经被删掉了（删除动作来自别处，或者列表是外部刷新的）：
       // 留在它上面会让新会话落成一条孤儿会话，引擎随后必然报 patch 失败 —— 2026-09-21
       // 线上那句 `Session patch failed unexpectedly. Retry the request.` 就是这么来的。

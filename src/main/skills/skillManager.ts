@@ -14,7 +14,7 @@ import { t } from '../i18n';
 import { getElectronNodeRuntimePath } from '../libs/coworkUtil';
 import { resolveNodeRuntimeForSpawn } from '../libs/nodeRuntime';
 import { appendPythonRuntimeToEnv } from '../libs/pythonRuntime';
-import { mergeReports,scanMultipleSkillDirs } from '../libs/skillSecurity/skillSecurityScanner';
+import { mergeReports, scanMultipleSkillDirs, SkillSourceLinkError } from '../libs/skillSecurity/skillSecurityScanner';
 import type { SecurityReportAction,SkillSecurityReport } from '../libs/skillSecurity/skillSecurityTypes';
 import { SqliteStore } from '../sqliteStore';
 import { type SkillCatalogEntry, writeSkillCatalog } from './skillCatalog';
@@ -497,6 +497,7 @@ const buildOpenClawSkillCatalogEntries = (
 
 const SKILLS_DIR_NAME = 'SKILLs';
 const SKILL_FILE_NAME = 'SKILL.md';
+const SKILL_RUNTIME_METADATA_FILE = 'openclaw.skill.json';
 const SKILLS_CONFIG_FILE = 'skills.config.json';
 const SKILL_STATE_KEY = 'skills_state';
 const WATCH_DEBOUNCE_MS = 250;
@@ -550,32 +551,143 @@ const normalizeFolderName = (name: string): string => {
   return normalized || 'skill';
 };
 
-const normalizeSkillIdentity = (skillKey: string, fallbackId: string): string =>
-  (skillKey.trim() || fallbackId.trim()).toLowerCase();
+const canonicalSkillKey = (name: string, fallbackId: string): string => {
+  const normalizedName = name.trim().replace(/[^a-zA-Z0-9-_]+/g, '-').replace(/^-+|-+$/g, '');
+  return (normalizedName || normalizeFolderName(fallbackId)).toLowerCase();
+};
+
+const normalizeSkillIdentity = canonicalSkillKey;
+type BundledSkillState = Record<string, { fingerprint: string }>;
+const REPOSITORY_MANAGED_IGNORED_FILES = new Set(['.env', 'accounts.json']);
+
+
+const comparableRealPath = (candidate: string): string => {
+  let resolved: string;
+  try {
+    resolved = fs.realpathSync.native(candidate);
+  } catch {
+    resolved = path.resolve(candidate);
+  }
+  const normalized = path.normalize(resolved);
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+};
+
+const isPathInsideRealRoot = (candidate: string, root: string): boolean => {
+  const relative = path.relative(comparableRealPath(root), comparableRealPath(candidate));
+  return relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative));
+};
+
+type OpenClawSkillVisibilityIndex = {
+  byPath: Map<string, boolean>;
+  byKey: Map<string, boolean>;
+  ambiguousKeys: Set<string>;
+};
+
+const buildOpenClawSkillVisibilityIndex = (
+  entries: readonly OpenClawSkillStatusEntry[],
+): OpenClawSkillVisibilityIndex => {
+  const byPath = new Map<string, boolean>();
+  const byKey = new Map<string, boolean>();
+  const keyRoots = new Map<string, Set<string>>();
+
+  for (const entry of entries) {
+    if (entry.modelVisible === undefined) continue;
+    const visible = entry.modelVisible === true;
+    const paths = [entry.baseDir, entry.filePath]
+      .filter(Boolean)
+      .map(comparableRealPath);
+    for (const entryPath of paths) {
+      byPath.set(entryPath, (byPath.get(entryPath) ?? false) || visible);
+    }
+
+    const key = normalizeSkillIdentity(entry.skillKey, path.basename(entry.baseDir));
+    if (!key) continue;
+    byKey.set(key, (byKey.get(key) ?? false) || visible);
+    const distinctRoots = keyRoots.get(key) ?? new Set<string>();
+    const entryRoot = entry.baseDir || (entry.filePath ? path.dirname(entry.filePath) : '');
+    if (entryRoot) distinctRoots.add(comparableRealPath(entryRoot));
+    keyRoots.set(key, distinctRoots);
+  }
+
+  return {
+    byPath,
+    byKey,
+    ambiguousKeys: new Set(
+      [...keyRoots.entries()]
+        .filter(([, roots]) => roots.size > 1)
+        .map(([key]) => key),
+    ),
+  };
+};
+
+const resolveOpenClawModelVisibility = (
+  skill: SkillRecord,
+  index: OpenClawSkillVisibilityIndex,
+): boolean => {
+  const skillFilePath = comparableRealPath(skill.skillPath);
+  const skillBaseDir = comparableRealPath(path.dirname(skill.skillPath));
+  const pathVisibility = index.byPath.get(skillFilePath) ?? index.byPath.get(skillBaseDir);
+  if (pathVisibility !== undefined) return pathVisibility;
+
+  const key = normalizeSkillIdentity(skill.skillKey, skill.id);
+  if (index.ambiguousKeys.has(key)) return true;
+  return index.byKey.get(key) ?? true;
+};
+
+const fingerprintSkillDirectory = (root: string, ignoredNames: ReadonlySet<string> = new Set()): string => {
+  const hash = crypto.createHash('sha256');
+  const visit = (directory: string): void => {
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })
+      .sort((left, right) => left.name.localeCompare(right.name, 'en'))) {
+      if (ignoredNames.has(entry.name)) continue;
+      const entryPath = path.join(directory, entry.name);
+      const relativePath = path.relative(root, entryPath).replace(/\\/g, '/');
+      if (entry.isDirectory()) {
+        hash.update(`d:${relativePath}\0`);
+        visit(entryPath);
+      } else if (entry.isFile()) {
+        hash.update(`f:${relativePath}\0`);
+        hash.update(fs.readFileSync(entryPath));
+      } else if (entry.isSymbolicLink()) {
+        hash.update(`l:${relativePath}\0${fs.readlinkSync(entryPath)}\0`);
+      }
+    }
+  };
+  visit(root);
+  return hash.digest('hex');
+};
+const retainManagedSkillAfterRefreshFailure = (
+  previousState: BundledSkillState,
+  nextState: BundledSkillState,
+  managedIds: Set<string>,
+  skillKey: string,
+  targetDir: string,
+): void => {
+  const previous = previousState[skillKey];
+  if (!previous || !fs.existsSync(targetDir)
+    || fingerprintSkillDirectory(targetDir) !== previous.fingerprint) return;
+  nextState[skillKey] = previous;
+  managedIds.add(skillKey);
+};
 
 const reserveSkillIdentity = (
   identities: Set<string>,
   skillKey: string,
   fallbackId: string,
 ): boolean => {
-  const identity = normalizeSkillIdentity(skillKey, fallbackId);
+  const identity = canonicalSkillKey(skillKey, fallbackId);
   if (identities.has(identity)) return false;
   identities.add(identity);
   return true;
 };
 
-type SkillIdentityCandidate = {
-  rootIndex: number;
-  exactIdMatch: boolean;
-};
-
-const shouldReplaceSkillIdentity = (
-  current: SkillIdentityCandidate | undefined,
-  candidate: SkillIdentityCandidate,
-): boolean => {
-  if (!current) return true;
-  if (candidate.exactIdMatch !== current.exactIdMatch) return candidate.exactIdMatch;
-  return candidate.rootIndex > current.rootIndex;
+const selectUpgradeCandidate = (skillDirs: readonly string[], targetSkillKey: string): string | null => {
+  const target = canonicalSkillKey(targetSkillKey, targetSkillKey);
+  const matches = skillDirs.filter(skillDir => {
+    const identity = readSkillDirIdentity(skillDir);
+    return canonicalSkillKey(identity.skillKey, identity.id) === target;
+  });
+  return matches.length === 1 ? matches[0] : null;
 };
 
 const readSkillDirIdentity = (skillDir: string): { id: string; skillKey: string } => {
@@ -589,6 +701,98 @@ const readSkillDirIdentity = (skillDir: string): { id: string; skillKey: string 
     return { id, skillKey: id };
   }
 };
+
+type SkillRuntimeRequirements = {
+  bins: string[];
+  anyBins: string[];
+  env: string[];
+  config: string[];
+};
+
+type SkillRuntimeMetadata = {
+  always: boolean;
+  os: string[];
+  requires: SkillRuntimeRequirements;
+};
+
+const normalizeMetadataStrings = (value: unknown): string[] => {
+  const values = Array.isArray(value) ? value : typeof value === 'string' ? value.split(',') : [];
+  return values.map(item => String(item).trim()).filter(Boolean);
+};
+
+const readSkillRuntimeMetadata = (skillDir: string): SkillRuntimeMetadata => {
+  try {
+    const metadata = JSON.parse(
+      fs.readFileSync(path.join(skillDir, SKILL_RUNTIME_METADATA_FILE), 'utf8'),
+    ) as Record<string, unknown>;
+    const requires = metadata.requires && typeof metadata.requires === 'object'
+      ? metadata.requires as Record<string, unknown>
+      : {};
+    return {
+      always: metadata.always === true,
+      os: normalizeMetadataStrings(metadata.os).map(value => value.toLowerCase()),
+      requires: {
+        bins: normalizeMetadataStrings(requires.bins),
+        anyBins: normalizeMetadataStrings(requires.anyBins),
+        env: normalizeMetadataStrings(requires.env),
+        config: normalizeMetadataStrings(requires.config),
+      },
+    };
+  } catch {
+    return {
+      always: false,
+      os: [],
+      requires: { bins: [], anyBins: [], env: [], config: [] },
+    };
+  }
+};
+
+const isLegacyOpenClawBundledCopy = (targetDir: string, sourceDir: string): boolean => {
+  if (!fs.existsSync(path.join(sourceDir, SKILL_RUNTIME_METADATA_FILE))
+    || fs.existsSync(path.join(targetDir, SKILL_RUNTIME_METADATA_FILE))
+    || fs.existsSync(path.join(targetDir, '_meta.json'))) return false;
+  try {
+    const raw = fs.readFileSync(path.join(targetDir, SKILL_FILE_NAME), 'utf8');
+    const { frontmatter } = parseFrontmatter(raw);
+    const metadata = frontmatter.metadata;
+    return Boolean(metadata && typeof metadata === 'object' && 'openclaw' in metadata);
+  } catch {
+    return false;
+  }
+};
+
+const isSkillPlatformCompatible = (skillDir: string, platform: NodeJS.Platform = process.platform): boolean => {
+  const supportedPlatforms = readSkillRuntimeMetadata(skillDir).os;
+  return supportedPlatforms.length === 0 || supportedPlatforms.includes(platform);
+};
+
+const isSkillEligibleForDefaultMaterialization = (
+  skillDir: string,
+  env: NodeJS.ProcessEnv,
+  hasBin: (command: string) => boolean = command => hasCommand(command, env),
+): boolean => {
+  const metadata = readSkillRuntimeMetadata(skillDir);
+  if (metadata.os.length > 0 && !metadata.os.includes(process.platform)) return false;
+  if (metadata.always) return true;
+  if (!metadata.requires.bins.every(hasBin)) return false;
+  if (metadata.requires.anyBins.length > 0 && !metadata.requires.anyBins.some(hasBin)) return false;
+  if (!metadata.requires.env.every(name => Boolean(env[name]?.trim()))) return false;
+  // Config requirements are evaluated by OpenClaw after LobsterAI generates its
+  // runtime config; materialization runs earlier and cannot classify them safely.
+  return true;
+};
+
+const createCommandAvailabilityChecker = (env: NodeJS.ProcessEnv): ((command: string) => boolean) => {
+  const cache = new Map<string, boolean>();
+  return command => {
+    const cached = cache.get(command);
+    if (cached !== undefined) return cached;
+    const available = hasCommand(command, env);
+    cache.set(command, available);
+    return available;
+  };
+};
+
 
 const isZipFile = (filePath: string): boolean => path.extname(filePath).toLowerCase() === '.zip';
 
@@ -1600,6 +1804,19 @@ export class SkillManager {
   private upgradingSkillIds = new Set<string>();
   private deletingSkillIds = new Set<string>();
   private pluginSkillIds = new Set<string>();
+  private openClawBundledSkillIds = new Set<string>();
+  private readonly openClawBundledStatePath = path.resolve(
+    app.getPath('userData'),
+    'openclaw',
+    'generated',
+    'bundled-skill-state.json',
+  );
+  private readonly repositoryBundledStatePath = path.resolve(
+    app.getPath('userData'),
+    'openclaw',
+    'generated',
+    'repository-bundled-skill-state.json',
+  );
   private skillCatalogEntryCount = 0;
   private skillCatalogSkillKeys: string[] = [];
 
@@ -1635,15 +1852,80 @@ export class SkillManager {
     return root;
   }
 
+  migrateToCanonicalDirectoryLayout(): void {
+    const root = this.ensureSkillsRoot();
+    const state = this.loadSkillStateMap();
+    const groups = new Map<string, Array<{ dir: string; basename: string; version: string; mtimeMs: number }>>();
+
+    for (const dir of listSkillDirs(root)) {
+      const basename = path.basename(dir);
+      const identity = readSkillDirIdentity(dir);
+      const skillKey = canonicalSkillKey(identity.skillKey, basename);
+      const candidate = {
+        dir,
+        basename,
+        version: this.getSkillVersion(dir),
+        mtimeMs: fs.statSync(dir).mtimeMs,
+      };
+      const existing = groups.get(skillKey);
+      if (existing) existing.push(candidate);
+      else groups.set(skillKey, [candidate]);
+    }
+
+    let stateChanged = false;
+
+    for (const [skillKey, candidates] of groups) {
+      candidates.sort((left, right) => {
+        const versionOrder = compareVersions(right.version, left.version);
+        if (versionOrder !== 0) return versionOrder;
+        if (right.mtimeMs !== left.mtimeMs) return right.mtimeMs - left.mtimeMs;
+        return left.basename.localeCompare(right.basename, 'en');
+      });
+      const winner = candidates[0];
+      const targetDir = resolveWithin(root, skillKey);
+
+      for (const loser of candidates.slice(1)) {
+        fs.rmSync(loser.dir, { recursive: true, force: true });
+        console.log(`[skills] Removed duplicate skill directory "${loser.basename}" for key "${skillKey}"`);
+      }
+      if (winner.dir !== targetDir) {
+        if (fs.existsSync(targetDir)) {
+          fs.rmSync(targetDir, { recursive: true, force: true });
+        }
+        fs.renameSync(winner.dir, targetDir);
+      }
+
+      const canonicalState = state[skillKey];
+      if (!canonicalState) {
+        for (const candidate of candidates) {
+
+          if (state[candidate.basename]) {
+            state[skillKey] = state[candidate.basename];
+            stateChanged = true;
+            break;
+          }
+        }
+      }
+      for (const candidate of candidates) {
+        if (candidate.basename !== skillKey && state[candidate.basename]) {
+          delete state[candidate.basename];
+          stateChanged = true;
+        }
+      }
+    }
+
+    if (stateChanged) this.saveSkillStateMap(state);
+  }
+
   private writeSkillCatalogEntries(entries: readonly SkillCatalogEntry[]): void {
-    const result = writeSkillCatalog(this.ensureSkillsRoot(), entries);
+    const generatedRoot = path.resolve(app.getPath('userData'), 'openclaw', 'generated');
+    const result = writeSkillCatalog(generatedRoot, entries);
     this.skillCatalogEntryCount = result.count;
     this.skillCatalogSkillKeys = result.skillKeys;
     if (result.changed) {
       console.log(`[SkillCatalog] Updated catalog with ${result.count} visible skills.`);
     }
   }
-
   syncSkillCatalogFromLocalSkills(): void {
     const entries = this.listSkills()
       .filter(skill => skill.id !== SkillCatalog.Id && skill.enabled && skill.skillPath.trim())
@@ -1658,14 +1940,9 @@ export class SkillManager {
     this.writeSkillCatalogEntries(entries);
   }
 
+
   syncSkillCatalogFromOpenClaw(entries: readonly OpenClawSkillStatusEntry[]): void {
-    const modelVisibilityByKey = new Map<string, boolean>();
-    for (const entry of entries) {
-      const key = normalizeSkillIdentity(entry.skillKey, path.basename(entry.baseDir));
-      if (!key || entry.modelVisible === undefined) continue;
-      const previous = modelVisibilityByKey.get(key);
-      modelVisibilityByKey.set(key, previous === true || entry.modelVisible === true);
-    }
+    const visibilityIndex = buildOpenClawSkillVisibilityIndex(entries);
     const localEntries = this.listSkills()
       .filter(skill => skill.id !== SkillCatalog.Id && skill.enabled && skill.skillPath.trim())
       .map(skill => ({
@@ -1673,10 +1950,13 @@ export class SkillManager {
         name: skill.nameZh?.trim() || skill.name,
         description: skill.descriptionZh?.trim() || skill.description,
         filePath: skill.skillPath,
-        modelVisible: modelVisibilityByKey.get(normalizeSkillIdentity(skill.skillKey, skill.id)) ?? true,
+        modelVisible: resolveOpenClawModelVisibility(skill, visibilityIndex),
         source: 'local' as const,
       }));
-    const openClawEntries = buildOpenClawSkillCatalogEntries(entries);
+    const skillsRoot = this.getSkillsRoot();
+    const openClawEntries = buildOpenClawSkillCatalogEntries(
+      entries.filter(entry => !entry.baseDir || !isPathInsideRealRoot(entry.baseDir, skillsRoot)),
+    );
     this.writeSkillCatalogEntries([...localEntries, ...openClawEntries]);
   }
 
@@ -1745,6 +2025,16 @@ export class SkillManager {
       console.log('[skills] syncBundledSkillsToUserData: bundledRoot skipped (missing or same as userRoot)');
       return;
     }
+    let previousState: BundledSkillState = {};
+    try {
+      previousState = JSON.parse(fs.readFileSync(this.repositoryBundledStatePath, 'utf8')) as BundledSkillState;
+    } catch {
+      // First run or unreadable state: existing skills remain user/marketplace owned.
+    }
+    const state = this.loadSkillStateMap();
+    const nextState: BundledSkillState = {};
+    const skillEnv = buildSkillEnv();
+    const hasAvailableCommand = createCommandAvailabilityChecker(skillEnv);
 
     try {
       // Build allowlist of bundled skill IDs from skills.config.json so
@@ -1752,29 +2042,47 @@ export class SkillManager {
       // (e.g. restored by the installer's AppData backup) are not synced
       // to user data. Falls back to the legacy "sync everything" behavior
       // if the config is missing or malformed.
-      let bundledIds: Set<string> | null = null;
+      let bundledDefaults: Record<string, SkillDefaultConfig> | null = null;
       try {
         const configPath = path.join(bundledRoot, SKILLS_CONFIG_FILE);
         if (fs.existsSync(configPath)) {
-          const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-          if (parsed?.defaults && typeof parsed.defaults === 'object') {
-            bundledIds = new Set(Object.keys(parsed.defaults));
+          const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8')) as SkillsConfig;
+          if (parsed.defaults && typeof parsed.defaults === 'object') {
+            bundledDefaults = Object.fromEntries(
+              Object.entries(parsed.defaults).map(([id, settings]) => [canonicalSkillKey(id, id), settings]),
+            );
           }
         }
       } catch (error) {
         console.warn('[skills] Failed to parse skills.config.json for sync filter:', error);
       }
+      const bundledIds = bundledDefaults ? new Set(Object.keys(bundledDefaults)) : null;
 
       const bundledSkillDirs = listSkillDirs(bundledRoot);
       console.log('[skills] syncBundledSkillsToUserData: found', bundledSkillDirs.length, 'bundled skills');
       for (const dir of bundledSkillDirs) {
-        const id = path.basename(dir);
-        if (bundledIds && !bundledIds.has(id)) {
-          console.log(`[skills] syncBundledSkillsToUserData: skipping non-bundled "${id}"`);
+        const sourceId = path.basename(dir);
+        if (bundledIds && !bundledIds.has(sourceId)) {
+          console.log(`[skills] syncBundledSkillsToUserData: skipping non-bundled "${sourceId}"`);
+          continue;
+        }
+        const identity = readSkillDirIdentity(dir);
+        const id = canonicalSkillKey(identity.skillKey, sourceId);
+        const enabled = state[id]?.enabled ?? bundledDefaults?.[id]?.enabled ?? true;
+        if (!enabled || !isSkillEligibleForDefaultMaterialization(dir, skillEnv, hasAvailableCommand)) {
+          console.log(`[skills] Skipping ineligible repository skill "${id}"`);
           continue;
         }
         const targetDir = path.join(userRoot, id);
         const targetExists = fs.existsSync(targetDir);
+        const targetFingerprint = targetExists
+          ? fingerprintSkillDirectory(targetDir, REPOSITORY_MANAGED_IGNORED_FILES)
+          : null;
+        const targetIsManagedAndUnchanged = targetFingerprint !== null
+          && previousState[id]?.fingerprint === targetFingerprint;
+
+        if (targetExists && !targetIsManagedAndUnchanged) continue;
+
 
         // Check if skill needs repair
         let shouldRepair = false;
@@ -1796,7 +2104,10 @@ export class SkillManager {
           }
         }
 
-        if (targetExists && !shouldRepair) continue;
+        if (targetExists && !shouldRepair) {
+          nextState[id] = { fingerprint: targetFingerprint! };
+          continue;
+        }
         try {
           console.log(`[skills] syncBundledSkillsToUserData: copying "${id}" from ${dir} to ${targetDir}`);
 
@@ -1834,15 +2145,36 @@ export class SkillManager {
           if (accountsBackup !== null) {
             fs.writeFileSync(accountsPath, accountsBackup);
           }
+          nextState[id] = { fingerprint: fingerprintSkillDirectory(targetDir, REPOSITORY_MANAGED_IGNORED_FILES) };
 
           console.log(`[skills] syncBundledSkillsToUserData: copied "${id}" successfully`);
           if (shouldRepair) {
             console.log(`[skills] Repaired bundled skill "${id}" in user data`);
           }
         } catch (error) {
+          if (targetIsManagedAndUnchanged && fs.existsSync(targetDir)) {
+            nextState[id] = { fingerprint: fingerprintSkillDirectory(targetDir, REPOSITORY_MANAGED_IGNORED_FILES) };
+          }
           console.warn(`[skills] Failed to sync bundled skill "${id}":`, error);
         }
       }
+
+      for (const [id, managed] of Object.entries(previousState)) {
+        if (nextState[id]) continue;
+        const targetDir = path.join(userRoot, id);
+        if (
+          fs.existsSync(targetDir)
+          && fingerprintSkillDirectory(targetDir, REPOSITORY_MANAGED_IGNORED_FILES) === managed.fingerprint
+        ) {
+          await fs.promises.rm(targetDir, { recursive: true, force: true });
+          console.log(`[skills] Removed obsolete repository-managed skill "${id}"`);
+        }
+      }
+      fs.mkdirSync(path.dirname(this.repositoryBundledStatePath), { recursive: true });
+      const temporaryStatePath = `${this.repositoryBundledStatePath}.tmp`;
+      fs.writeFileSync(temporaryStatePath, `${JSON.stringify(nextState, null, 2)}\n`, 'utf8');
+      fs.renameSync(temporaryStatePath, this.repositoryBundledStatePath);
+
 
       const bundledConfig = path.join(bundledRoot, SKILLS_CONFIG_FILE);
       const targetConfig = path.join(userRoot, SKILLS_CONFIG_FILE);
@@ -1858,6 +2190,107 @@ export class SkillManager {
     } catch (error) {
       console.warn('[skills] Failed to sync bundled skills:', error);
     }
+  }
+
+  async syncOpenClawBundledSkillsToUserData(runtimeRoot: string | null): Promise<void> {
+    if (!runtimeRoot) return;
+
+    const sourceRoot = path.join(runtimeRoot, SKILLS_DIR_NAME.toLowerCase());
+    if (!fs.existsSync(sourceRoot)) return;
+    this.openClawBundledSkillIds.clear();
+
+    let previousState: BundledSkillState = {};
+    try {
+      previousState = JSON.parse(fs.readFileSync(this.openClawBundledStatePath, 'utf8')) as BundledSkillState;
+    } catch {
+      // First run or unreadable state: existing skills remain user/repository owned.
+    }
+
+    const targetRoot = this.ensureSkillsRoot();
+    const repositorySkillIds = this.listBuiltInSkillIds();
+    const state = this.loadSkillStateMap();
+    const defaults = this.loadSkillsDefaults([targetRoot]);
+    const nextState: BundledSkillState = {};
+    const skillEnv = buildSkillEnv();
+    const hasAvailableCommand = createCommandAvailabilityChecker(skillEnv);
+    for (const sourceDir of listSkillDirs(sourceRoot)) {
+      const sourceId = path.basename(sourceDir);
+      const identity = readSkillDirIdentity(sourceDir);
+      const skillKey = canonicalSkillKey(identity.skillKey, sourceId);
+      const targetDir = path.join(targetRoot, skillKey);
+      const enabled = state[skillKey]?.enabled ?? defaults[skillKey]?.enabled ?? true;
+      if (!enabled || !isSkillEligibleForDefaultMaterialization(sourceDir, skillEnv, hasAvailableCommand)) {
+        if (isLegacyOpenClawBundledCopy(targetDir, sourceDir)) {
+          await fs.promises.rm(targetDir, { recursive: true, force: true });
+          console.log(`[skills] Removed legacy ineligible OpenClaw bundled skill "${skillKey}"`);
+        } else {
+          console.log(`[skills] Skipping ineligible OpenClaw bundled skill "${skillKey}"`);
+        }
+        continue;
+      }
+      if (repositorySkillIds.has(skillKey)) {
+        console.log(`[skills] Skipping OpenClaw bundled duplicate "${skillKey}"; repository skill owns this key`);
+        continue;
+      }
+      const sourceFingerprint = fingerprintSkillDirectory(sourceDir);
+      const targetFingerprint = fs.existsSync(targetDir) ? fingerprintSkillDirectory(targetDir) : null;
+      const targetIsManagedAndUnchanged = previousState[skillKey]?.fingerprint === targetFingerprint;
+
+      if (targetIsManagedAndUnchanged && targetFingerprint !== null && sourceFingerprint === targetFingerprint) {
+        nextState[skillKey] = { fingerprint: sourceFingerprint };
+        this.openClawBundledSkillIds.add(skillKey);
+        continue;
+      }
+      if (targetFingerprint !== null && !targetIsManagedAndUnchanged) continue;
+      const stagingDir = `${targetDir}.openclaw-staging`;
+      const backupDir = `${targetDir}.openclaw-backup`;
+      try {
+        await fs.promises.rm(stagingDir, { recursive: true, force: true });
+        await fs.promises.rm(backupDir, { recursive: true, force: true });
+        await cpRecursiveAsync(sourceDir, stagingDir, {
+          dereference: true,
+          force: false,
+        });
+        if (targetFingerprint !== null) {
+          await fs.promises.rename(targetDir, backupDir);
+        }
+        try {
+          await fs.promises.rename(stagingDir, targetDir);
+        } catch (error) {
+          if (fs.existsSync(backupDir) && !fs.existsSync(targetDir)) {
+            await fs.promises.rename(backupDir, targetDir);
+          }
+          throw error;
+        }
+        await fs.promises.rm(backupDir, { recursive: true, force: true });
+        nextState[skillKey] = { fingerprint: sourceFingerprint };
+        this.openClawBundledSkillIds.add(skillKey);
+        console.log(`[skills] Materialized OpenClaw bundled skill "${skillKey}" into the canonical root`);
+      } catch (error) {
+        await fs.promises.rm(stagingDir, { recursive: true, force: true }).catch((): undefined => undefined);
+        console.warn(`[skills] Failed to materialize OpenClaw bundled skill "${skillKey}":`, error);
+        retainManagedSkillAfterRefreshFailure(
+          previousState,
+          nextState,
+          this.openClawBundledSkillIds,
+          skillKey,
+          targetDir,
+        );
+      }
+    }
+
+    for (const [skillKey, managed] of Object.entries(previousState)) {
+      if (this.openClawBundledSkillIds.has(skillKey)) continue;
+      const targetDir = path.join(targetRoot, skillKey);
+      if (fs.existsSync(targetDir) && fingerprintSkillDirectory(targetDir) === managed.fingerprint) {
+        await fs.promises.rm(targetDir, { recursive: true, force: true });
+      }
+    }
+
+    fs.mkdirSync(path.dirname(this.openClawBundledStatePath), { recursive: true });
+    const temporaryStatePath = `${this.openClawBundledStatePath}.tmp`;
+    fs.writeFileSync(temporaryStatePath, `${JSON.stringify(nextState, null, 2)}\n`, 'utf8');
+    fs.renameSync(temporaryStatePath, this.openClawBundledStatePath);
   }
 
   /**
@@ -1985,49 +2418,50 @@ export class SkillManager {
       console.warn('[skills] Failed to merge skills config:', e);
     }
   }
-
   listSkills(): SkillRecord[] {
-    const primaryRoot = this.ensureSkillsRoot();
+    const root = this.ensureSkillsRoot();
     const state = this.loadSkillStateMap();
-    const roots = this.getSkillRoots(primaryRoot);
-    const orderedRoots = roots.filter(root => root !== primaryRoot).concat(primaryRoot);
-    const defaults = this.loadSkillsDefaults(roots);
+    const defaults = this.loadSkillsDefaults([root]);
     const builtInSkillIds = this.listBuiltInSkillIds();
-    const skillMap = new Map<string, { skill: SkillRecord; rootIndex: number; exactIdMatch: boolean }>();
+    const skillsByKey = new Map<string, SkillRecord>();
 
-    orderedRoots.forEach((root, rootIndex) => {
-      if (!fs.existsSync(root)) return;
-      const skillDirs = listSkillDirs(root);
-      skillDirs.forEach(dir => {
-        const skillId = path.basename(dir);
-        if (skillId === ComputerUseSkillId.BuiltIn && !isComputerUseKitInstalled(this.getStore())) {
-          return;
-        }
-        const skill = this.parseSkillDir(dir, state, defaults, builtInSkillIds.has(skillId) || this.pluginSkillIds.has(skillId));
-        if (!skill) return;
-        const identity = normalizeSkillIdentity(skill.skillKey, skill.id);
-        const candidate = {
-          skill,
-          rootIndex,
-          exactIdMatch: skill.id.toLowerCase() === identity,
-        };
-        const current = skillMap.get(identity);
-        if (shouldReplaceSkillIdentity(current, candidate)) {
-          skillMap.set(identity, candidate);
-        }
-      });
-    });
+    for (const dir of listSkillDirs(root)) {
+      if (!isSkillPlatformCompatible(dir)) continue;
+      const skillId = path.basename(dir);
+      if (skillId === ComputerUseSkillId.BuiltIn && !isComputerUseKitInstalled(this.getStore())) {
+        continue;
+      }
+      const skill = this.parseSkillDir(
+        dir,
+        state,
+        defaults,
+        builtInSkillIds.has(skillId) || this.pluginSkillIds.has(skillId),
+      );
+      if (!skill) continue;
 
-    const skills = Array.from(skillMap.values(), entry => entry.skill);
+      const current = skillsByKey.get(skill.skillKey);
+      if (!current) {
+        skillsByKey.set(skill.skillKey, skill);
+        continue;
+      }
+
+      const versionOrder = compareVersions(skill.version ?? '', current.version ?? '');
+      if (versionOrder > 0 || (versionOrder === 0 && skill.updatedAt > current.updatedAt)) {
+        skillsByKey.set(skill.skillKey, skill);
+      }
+    }
+
+    const skills = [...skillsByKey.values()];
 
     skills.sort((a, b) => {
-      const orderA = defaults[a.id]?.order ?? 999;
-      const orderB = defaults[b.id]?.order ?? 999;
+      const orderA = defaults[a.skillKey]?.order ?? 999;
+      const orderB = defaults[b.skillKey]?.order ?? 999;
       if (orderA !== orderB) return orderA - orderB;
       return a.name.localeCompare(b.name);
     });
     return skills;
   }
+
 
   buildAutoRoutingPrompt(): string | null {
     const skills = this.listSkills();
@@ -2056,111 +2490,11 @@ export class SkillManager {
     ].join('\n');
   }
 
-  detectSkillsFromOpenClaw(report: {
-    skills: Array<{
-      name: string;
-      description: string;
-      source: string;
-      bundled: boolean;
-      filePath: string;
-      baseDir: string;
-      skillKey: string;
-      disabled?: boolean;
-    }>;
-  }): { skills: Array<{ name: string; description: string; skillKey: string; baseDir: string; disabled?: boolean }>; error?: string } {
-    try {
-      const existing = this.listSkills();
-      const existingIdentities = new Set(
-        existing.map(skill => normalizeSkillIdentity(skill.skillKey, skill.id)),
-      );
-      const skillsRoot = this.getSkillsRoot();
 
-      const newSkills = report.skills.filter(entry => {
-        // Skip bundled skills and plugin-provided skills (e.g. moltbot/POPO plugins)
-        if (entry.bundled || entry.source === 'openclaw-extra') return false;
-        const normalizedBaseDir = path.resolve(entry.baseDir);
-        const normalizedRoot = path.resolve(skillsRoot);
-        if (normalizedBaseDir.startsWith(normalizedRoot)) return false;
-        const id = entry.skillKey || path.basename(entry.baseDir);
-        if (existingIdentities.has(normalizeSkillIdentity(entry.skillKey, id))) return false;
-        return true;
-      });
-
-      return {
-        skills: newSkills.map(s => ({
-          name: s.name,
-          description: s.description,
-          skillKey: s.skillKey || path.basename(s.baseDir),
-          baseDir: s.baseDir,
-          disabled: s.disabled,
-        })),
-      };
-    } catch (error) {
-      return { skills: [], error: error instanceof Error ? error.message : 'Detection failed' };
-    }
-  }
-
-  syncSkillsFromOpenClaw(report: {
-    skills: Array<{
-      name: string;
-      description: string;
-      source: string;
-      bundled: boolean;
-      filePath: string;
-      baseDir: string;
-      skillKey: string;
-      disabled?: boolean;
-    }>;
-  }): { synced: string[]; error?: string } {
-    try {
-      const { skills } = this.detectSkillsFromOpenClaw(report);
-      if (skills.length === 0) return { synced: [] };
-
-      const root = this.ensureSkillsRoot();
-      const synced: string[] = [];
-
-      for (const entry of skills) {
-        const srcDir = path.resolve(entry.baseDir);
-        if (!fs.existsSync(srcDir)) continue;
-        const targetDir = path.join(root, entry.skillKey);
-        if (fs.existsSync(targetDir)) continue;
-        cpRecursiveSync(srcDir, targetDir);
-        // Record OpenClaw source path so we can remove it on delete
-        try {
-          const metaPath = path.join(targetDir, '_meta.json');
-          const meta = fs.existsSync(metaPath)
-            ? JSON.parse(fs.readFileSync(metaPath, 'utf8'))
-            : {};
-          meta.openclawSourceDir = srcDir;
-          fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2) + '\n', 'utf8');
-        } catch { /* best-effort */ }
-        // 应用层硬闸：生成技能缺 nameZh/descriptionZh 时用本地词典就地补齐，文件永远带中文
-        try {
-          this.ensureSkillChineseFields(targetDir);
-        } catch (error) {
-          console.warn(`[skills] ensureChineseFields failed for "${entry.skillKey}":`, error);
-        }
-        // Respect disabled state from OpenClaw
-        if (entry.disabled) {
-          const state = this.loadSkillStateMap();
-          state[entry.skillKey] = { enabled: false };
-          this.saveSkillStateMap(state);
-        }
-        synced.push(entry.skillKey);
-      }
-
-      if (synced.length > 0) {
-        this.notifySkillsChanged();
-      }
-      return { synced };
-    } catch (error) {
-      return { synced: [], error: error instanceof Error ? error.message : 'Sync failed' };
-    }
-  }
-
-  setSkillEnabled(id: string, enabled: boolean): SkillRecord[] {
+  setSkillEnabled(skillKey: string, enabled: boolean): SkillRecord[] {
+    const canonicalKey = canonicalSkillKey(skillKey, skillKey);
     const state = this.loadSkillStateMap();
-    state[id] = { enabled };
+    state[canonicalKey] = { enabled };
     this.saveSkillStateMap(state);
     this.notifySkillsChanged();
     return this.listSkills();
@@ -2171,32 +2505,29 @@ export class SkillManager {
     if (id !== path.basename(id)) {
       throw new Error('Invalid skill id');
     }
-    if (id === SkillCatalog.Id || this.isBuiltInSkillId(id)) {
+    const discovered = this.listSkills().find(skill => skill.id === id);
+    if (id === SkillCatalog.Id || discovered?.isBuiltIn || this.isBuiltInSkillId(id)) {
       throw new Error('Built-in skills cannot be deleted');
     }
     if (this.deletingSkillIds.has(id)) {
       throw new Error(`Skill "${id}" is already being deleted`);
     }
 
+    const targetDir = discovered
+      ? resolveWithin(root, path.relative(root, path.dirname(discovered.skillPath)))
+      : resolveWithin(root, id);
+
     this.deletingSkillIds.add(id);
     try {
-      return await this._performDelete(id, root);
+      return await this._performDelete(id, targetDir);
     } finally {
       this.deletingSkillIds.delete(id);
     }
   }
 
-  private async _performDelete(id: string, root: string): Promise<SkillRecord[]> {
-
-    let targetDir: string | null = resolveWithin(root, id);
+  private async _performDelete(id: string, targetDir: string): Promise<SkillRecord[]> {
     if (!fs.existsSync(targetDir)) {
-      const bundledRoot = this.getBundledSkillsRoot();
-      if (bundledRoot && bundledRoot !== root) {
-        const bundledTarget = resolveWithin(bundledRoot, id);
-        targetDir = fs.existsSync(bundledTarget) ? bundledTarget : null;
-      } else {
-        targetDir = null;
-      }
+      console.log('[skills] deleteSkill: discovered skill not found: %s', id);
     }
 
     console.log('[skills] deleteSkill: id=%s, targetDir=%s, platform=%s', id, targetDir, process.platform);
@@ -2211,49 +2542,45 @@ export class SkillManager {
       await new Promise<void>(resolve => setTimeout(resolve, 100));
     }
     try {
-      if (targetDir !== null) {
-        let removedByFallback = false;
-        const startMs = Date.now();
-        try {
-          await fs.promises.rm(targetDir, {
-            recursive: true,
-            force: true,
-            maxRetries: process.platform === 'win32' ? 5 : 0,
-            retryDelay: process.platform === 'win32' ? 200 : 0,
-          });
-        } catch (error) {
-          if (!isWindowsDeletePermissionError(error)) {
+      let removedByFallback = false;
+      const startMs = Date.now();
+      try {
+        await fs.promises.rm(targetDir, {
+          recursive: true,
+          force: true,
+          maxRetries: process.platform === 'win32' ? 5 : 0,
+          retryDelay: process.platform === 'win32' ? 200 : 0,
+        });
+      } catch (error) {
+        if (!isWindowsDeletePermissionError(error)) {
+          throw error;
+        }
+        const fallback = await tryWindowsDeleteFallbackAsync(targetDir);
+        if (!fallback.success) {
+          console.warn('[skills] deleteSkill: Windows fallback failed for "%s": %s', id, fallback.detail || 'unknown');
+          // Last resort: remove SKILL.md so listSkillDirs won't discover this
+          // directory, then rename it to a tombstone cleaned up on next startup.
+          try {
+            const skillMdPath = path.join(targetDir, SKILL_FILE_NAME);
+            if (fs.existsSync(skillMdPath)) {
+              fs.unlinkSync(skillMdPath);
+            }
+            const tombstone = targetDir + '.deleted.' + Date.now();
+            fs.renameSync(targetDir, tombstone);
+            console.warn('[skills] deleteSkill: directory renamed to tombstone "%s" as last resort', path.basename(tombstone));
+            removedByFallback = true;
+          } catch (renameError) {
+            console.error('[skills] deleteSkill: last-resort rename also failed:', renameError);
             throw error;
           }
-          const fallback = await tryWindowsDeleteFallbackAsync(targetDir);
-          if (!fallback.success) {
-            console.warn('[skills] deleteSkill: Windows fallback failed for "%s": %s', id, fallback.detail || 'unknown');
-            // Last resort: remove SKILL.md so listSkillDirs won't discover this
-            // directory, then rename it to a tombstone cleaned up on next startup.
-            try {
-              const skillMdPath = path.join(targetDir, SKILL_FILE_NAME);
-              if (fs.existsSync(skillMdPath)) {
-                fs.unlinkSync(skillMdPath);
-              }
-              const tombstone = targetDir + '.deleted.' + Date.now();
-              fs.renameSync(targetDir, tombstone);
-              console.warn('[skills] deleteSkill: directory renamed to tombstone "%s" as last resort', path.basename(tombstone));
-              removedByFallback = true;
-            } catch (renameError) {
-              console.error('[skills] deleteSkill: last-resort rename also failed:', renameError);
-              throw error;
-            }
-          } else {
-            removedByFallback = true;
-          }
-        }
-        if (removedByFallback) {
-          console.warn('[skills] deleteSkill: directory removed via Windows fallback in %dms', Date.now() - startMs);
         } else {
-          console.log('[skills] deleteSkill: directory removed in %dms', Date.now() - startMs);
+          removedByFallback = true;
         }
+      }
+      if (removedByFallback) {
+        console.warn('[skills] deleteSkill: directory removed via Windows fallback in %dms', Date.now() - startMs);
       } else {
-        console.warn('[skills] deleteSkill: directory not found on disk, cleaning state only');
+        console.log('[skills] deleteSkill: directory removed in %dms', Date.now() - startMs);
       }
       const state = this.loadSkillStateMap();
       delete state[id];
@@ -2399,6 +2726,20 @@ export class SkillManager {
         return { success: false, error: t('skillErrNoSkillMd') };
       }
 
+      const installedIdentitySnapshot = new Set(
+        this.listSkills().map(skill => canonicalSkillKey(skill.skillKey, skill.id)),
+      );
+      const downloadIdentitySnapshot = new Set(installedIdentitySnapshot);
+      const installableSkillDirs = skillDirs.filter(skillDir => {
+        const identity = readSkillDirIdentity(skillDir);
+        return reserveSkillIdentity(downloadIdentitySnapshot, identity.skillKey, identity.id);
+      });
+      if (installableSkillDirs.length === 0) {
+        cleanupPathSafely(cleanupPath);
+        cleanupPath = null;
+        return { success: false, error: 'All downloaded skills are already installed' };
+      }
+
       // Security scan before installation
       let auditReport: SkillSecurityReport | null = null;
       try {
@@ -2412,6 +2753,11 @@ export class SkillManager {
           }
         }
       } catch (err) {
+        if (err instanceof SkillSourceLinkError) {
+          cleanupPathSafely(cleanupPath);
+          cleanupPath = null;
+          return { success: false, error: err.message };
+        }
         console.warn('[SkillManager] Security scan failed (non-blocking):', err);
       }
 
@@ -2448,32 +2794,31 @@ export class SkillManager {
       const installedIdentities = new Set(
         this.listSkills().map(skill => normalizeSkillIdentity(skill.skillKey, skill.id)),
       );
+      let installedCount = 0;
       for (const skillDir of skillDirs) {
         const { id: sourceId, skillKey } = readSkillDirIdentity(skillDir);
-        if (!reserveSkillIdentity(installedIdentities, skillKey, sourceId)) {
-          console.log('[skills] Skipping duplicate skill install for key "%s" from %s', skillKey, skillDir);
+        const canonicalKey = canonicalSkillKey(skillKey, sourceId);
+        if (!reserveSkillIdentity(installedIdentities, canonicalKey, sourceId)) {
+          console.log('[skills] Skipping duplicate skill install for key "%s" from %s', canonicalKey, skillDir);
           continue;
         }
-        const folderName = normalizeFolderName(path.basename(skillDir));
-        let targetDir = resolveWithin(root, folderName);
-        let suffix = 1;
-        while (fs.existsSync(targetDir)) {
-          targetDir = resolveWithin(root, `${folderName}-${suffix}`);
-          suffix += 1;
-        }
+        const targetDir = resolveWithin(root, canonicalKey);
         cpRecursiveSync(skillDir, targetDir);
-        // 应用层硬闸：上传安装的技能缺 nameZh/descriptionZh 时同引擎同步一样就地补齐
+        installedCount += 1;
         try {
           this.ensureSkillChineseFields(targetDir);
         } catch (error) {
           console.warn('[skills] ensureChineseFields failed during upload install:', error);
         }
         const normalizeResult = normalizeWindowsSkillDirectoryAttrs(targetDir);
-        if (normalizeResult.success) {
-          console.log('[skills] install normalization applied for "%s" at %s', folderName, targetDir);
-        } else {
-          console.warn('[skills] install normalization failed for "%s" at %s: %s', folderName, targetDir, normalizeResult.detail || 'unknown');
+        if (!normalizeResult.success) {
+          console.warn('[skills] install normalization failed for "%s" at %s: %s', canonicalKey, targetDir, normalizeResult.detail || 'unknown');
         }
+      }
+      if (installedCount === 0) {
+        cleanupPathSafely(cleanupPath);
+        cleanupPath = null;
+        return { success: false, error: 'All downloaded skills are already installed' };
       }
 
       cleanupPathSafely(cleanupPath);
@@ -2499,6 +2844,7 @@ export class SkillManager {
     if (!trimmedDownloadUrl) {
       return { success: false, error: 'No update package is available for this skill' };
     }
+
 
     // Prevent concurrent upgrades of the same skill
     if (this.upgradingSkillIds.has(skillId)) {
@@ -2599,8 +2945,12 @@ export class SkillManager {
         return { success: false, error: t('skillErrNoSkillMd') };
       }
 
-      // Find the matching skill dir for this ID
-      const matchingSkillDir = skillDirs.find(d => normalizeFolderName(path.basename(d)) === skillId) || skillDirs[0];
+      const matchingSkillDir = selectUpgradeCandidate(skillDirs, skillId);
+      if (!matchingSkillDir) {
+        cleanupPathSafely(cleanupPath);
+        cleanupPath = null;
+        return { success: false, error: `Update package does not contain exactly one matching skill: ${skillId}` };
+      }
 
       // Security scan
       let auditReport: SkillSecurityReport | null = null;
@@ -2608,6 +2958,11 @@ export class SkillManager {
         const reports = await scanMultipleSkillDirs([matchingSkillDir]);
         auditReport = mergeReports(reports);
       } catch (err) {
+        if (err instanceof SkillSourceLinkError) {
+          cleanupPathSafely(cleanupPath);
+          cleanupPath = null;
+          return { success: false, error: err.message };
+        }
         console.warn('[SkillManager] Security scan failed (non-blocking):', err);
       }
 
@@ -2758,26 +3113,24 @@ export class SkillManager {
       );
       for (const skillDir of pending.skillDirs) {
         const { id: sourceId, skillKey } = readSkillDirIdentity(skillDir);
-        if (!reserveSkillIdentity(installedIdentities, skillKey, sourceId)) {
-          console.log('[skills] Skipping duplicate pending install for key "%s" from %s', skillKey, skillDir);
+        const canonicalKey = canonicalSkillKey(skillKey, sourceId);
+        if (!reserveSkillIdentity(installedIdentities, canonicalKey, sourceId)) {
+          console.log('[skills] Skipping duplicate pending install for key "%s" from %s', canonicalKey, skillDir);
           continue;
         }
-        const folderName = normalizeFolderName(path.basename(skillDir));
-        let targetDir = resolveWithin(pending.root, folderName);
-        let suffix = 1;
-        while (fs.existsSync(targetDir)) {
-          targetDir = resolveWithin(pending.root, `${folderName}-${suffix}`);
-          suffix += 1;
-        }
+        const targetDir = resolveWithin(pending.root, canonicalKey);
         cpRecursiveSync(skillDir, targetDir);
         const normalizeResult = normalizeWindowsSkillDirectoryAttrs(targetDir);
-        if (normalizeResult.success) {
-          console.log('[skills] install normalization applied for "%s" at %s', folderName, targetDir);
-        } else {
-          console.warn('[skills] install normalization failed for "%s" at %s: %s', folderName, targetDir, normalizeResult.detail || 'unknown');
+        if (!normalizeResult.success) {
+          console.warn('[skills] install normalization failed for "%s" at %s: %s', canonicalKey, targetDir, normalizeResult.detail || 'unknown');
         }
-        installedIds.push(path.basename(targetDir));
+        installedIds.push(canonicalKey);
       }
+    }
+
+    if (!pending.isUpgrade && installedIds.length === 0) {
+      cleanupPathSafely(pending.cleanupPath);
+      return { success: false, error: 'All downloaded skills are already installed' };
     }
 
     cleanupPathSafely(pending.cleanupPath);
@@ -2800,24 +3153,20 @@ export class SkillManager {
 
   startWatching(): void {
     this.stopWatching();
-    const primaryRoot = this.ensureSkillsRoot();
-    const roots = this.getSkillRoots(primaryRoot);
+    const root = this.ensureSkillsRoot();
 
     // Clean up tombstone directories left by failed deletions on Windows
     if (process.platform === 'win32') {
-      for (const root of roots) {
-        if (!fs.existsSync(root)) continue;
-        try {
-          for (const entry of fs.readdirSync(root)) {
-            if (/\.deleted\.\d+$/.test(entry)) {
-              try {
-                fs.rmSync(path.join(root, entry), { recursive: true, force: true });
-                console.log('[skills] startWatching: cleaned up tombstone "%s"', entry);
-              } catch { /* will retry next time */ }
-            }
+      try {
+        for (const entry of fs.readdirSync(root)) {
+          if (/\.deleted\.\d+$/.test(entry)) {
+            try {
+              fs.rmSync(path.join(root, entry), { recursive: true, force: true });
+              console.log('[skills] startWatching: cleaned up tombstone "%s"', entry);
+            } catch { /* will retry next time */ }
           }
-        } catch { /* ignore scan errors */ }
-      }
+        }
+      } catch { /* ignore scan errors */ }
     }
 
     // Root-level watch: only react to directory additions/removals (new/deleted skills).
@@ -2841,23 +3190,19 @@ export class SkillManager {
       // Ignore cache files, data files, and any other non-definition files.
     };
 
-    roots.forEach(root => {
-      if (!fs.existsSync(root)) return;
-      try {
-        this.watchers.push(fs.watch(root, rootWatchHandler));
-      } catch (error) {
-        console.warn('[skills] Failed to watch skills root:', root, error);
-      }
+    try {
+      this.watchers.push(fs.watch(root, rootWatchHandler));
+    } catch (error) {
+      console.warn('[skills] Failed to watch skills root:', root, error);
+    }
 
-      const skillDirs = listSkillDirs(root);
-      skillDirs.forEach(dir => {
-        try {
-          this.watchers.push(fs.watch(dir, skillDirWatchHandler));
-        } catch (error) {
-          console.warn('[skills] Failed to watch skill directory:', dir, error);
-        }
-      });
-    });
+    for (const dir of listSkillDirs(root)) {
+      try {
+        this.watchers.push(fs.watch(dir, skillDirWatchHandler));
+      } catch (error) {
+        console.warn('[skills] Failed to watch skill directory:', dir, error);
+      }
+    }
   }
 
   stopWatching(): void {
@@ -2880,6 +3225,11 @@ export class SkillManager {
     }
     this.notifyTimer = setTimeout(() => {
       this.notifyTimer = null;
+      try {
+        this.migrateToCanonicalDirectoryLayout();
+      } catch (error) {
+        console.warn('[skills] Failed to remove duplicate skill directories after a filesystem change:', error);
+      }
       this.startWatching();
       this.notifySkillsChanged();
     }, WATCH_DEBOUNCE_MS);
@@ -2926,20 +3276,20 @@ export class SkillManager {
       const v = frontmatter.version ?? meta?.version;
       const version = typeof v === 'string' ? v : typeof v === 'number' ? String(v) : undefined;
       const updatedAt = fs.statSync(skillFile).mtimeMs;
-      const id = path.basename(dir);
+      const directoryKey = path.basename(dir);
+      const skillKey = canonicalSkillKey(name, directoryKey);
+      const id = skillKey;
       const prompt = content.trim();
-      const defaultEnabled = defaults[id]?.enabled ?? true;
-      const enabled = state[id]?.enabled ?? defaultEnabled;
-      // 可选中文副标题/描述（skill-creator 生成时按 prompt 写出 nameZh/descriptionZh）
+      const defaultEnabled = defaults[skillKey]?.enabled ?? true;
+      const enabled = state[skillKey]?.enabled ?? defaultEnabled;
       const nameZh = String(frontmatter.nameZh ?? frontmatter.name_zh ?? meta?.nameZh ?? '').trim() || undefined;
       const descriptionZh = String(
         frontmatter.descriptionZh ?? frontmatter.description_zh ?? meta?.descriptionZh ?? '',
       ).trim() || undefined;
-      // [DEBUG] 主进程解析技能时 nameZh/descriptionZh 实际值（落盘到 main-*.log）
       console.log(`[skills:nameZh] id=${id} name="${name}" nameZh="${nameZh ?? ''}" descZh="${descriptionZh ?? ''}"`);
       return {
         id,
-        skillKey: name,
+        skillKey,
         name,
         description,
         enabled,
@@ -2976,9 +3326,10 @@ export class SkillManager {
     }
     return new Set(listSkillDirs(builtInRoot).map(dir => path.basename(dir)));
   }
-
   private isBuiltInSkillId(id: string): boolean {
-    return this.listBuiltInSkillIds().has(id) || this.pluginSkillIds.has(id);
+    return this.listBuiltInSkillIds().has(id)
+      || this.openClawBundledSkillIds.has(id)
+      || this.pluginSkillIds.has(id);
   }
 
   private loadSkillStateMap(): SkillStateMap {
@@ -2994,47 +3345,27 @@ export class SkillManager {
     }
     return raw ?? {};
   }
-
-  private saveSkillStateMap(map: SkillStateMap): void {
-    this.getStore().set(SKILL_STATE_KEY, map);
+  private saveSkillStateMap(state: SkillStateMap): void {
+    this.getStore().set(SKILL_STATE_KEY, state);
   }
-
   private loadSkillsDefaults(roots: string[]): Record<string, SkillDefaultConfig> {
     const merged: Record<string, SkillDefaultConfig> = {};
-
-    // Load from roots in reverse order so higher priority roots override lower ones
-    // roots[0] is user directory (highest priority), roots[1] is app-bundled (lower priority)
-    const reversedRoots = [...roots].reverse();
-
-    for (const root of reversedRoots) {
+    for (const root of roots) {
       const configPath = path.join(root, SKILLS_CONFIG_FILE);
       if (!fs.existsSync(configPath)) continue;
-
       try {
         const raw = fs.readFileSync(configPath, 'utf8');
         const config = JSON.parse(raw) as SkillsConfig;
         if (config.defaults && typeof config.defaults === 'object') {
           for (const [id, settings] of Object.entries(config.defaults)) {
-            merged[id] = { ...merged[id], ...settings };
+            merged[canonicalSkillKey(id, id)] = settings;
           }
         }
       } catch (error) {
         console.warn('[skills] Failed to load skills config:', configPath, error);
       }
     }
-
     return merged;
-  }
-
-  private getSkillRoots(primaryRoot?: string): string[] {
-    const resolvedPrimary = primaryRoot ?? this.getSkillsRoot();
-    const roots: string[] = [resolvedPrimary];
-
-    const appRoot = this.getBundledSkillsRoot();
-    if (appRoot !== resolvedPrimary && fs.existsSync(appRoot)) {
-      roots.push(appRoot);
-    }
-    return roots;
   }
 
   private getBundledSkillsRoot(): string {
@@ -3682,9 +4013,17 @@ export const __skillManagerTestUtils = {
   isWindowsDeletePermissionError,
   sanitizeZipEntryPermissions,
   getSkillScriptRuntimeCandidates,
+  isLegacyOpenClawBundledCopy,
   shouldRefreshBundledSkill,
+  canonicalSkillKey,
   normalizeSkillIdentity,
   reserveSkillIdentity,
-  shouldReplaceSkillIdentity,
+  fingerprintSkillDirectory,
+  selectUpgradeCandidate,
   buildOpenClawSkillCatalogEntries,
+  isPathInsideRealRoot,
+  isSkillPlatformCompatible,
+  isSkillEligibleForDefaultMaterialization,
+  buildOpenClawSkillVisibilityIndex,
+  resolveOpenClawModelVisibility,
 };

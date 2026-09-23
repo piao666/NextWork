@@ -32,7 +32,7 @@ import { addMessage, deleteSession as deleteSessionAction, setCurrentSession, se
 import { clearActiveKits } from '../../store/slices/kitSlice';
 import type { Model } from '../../store/slices/modelSlice';
 import { clearSelection,selectAction, setActions } from '../../store/slices/quickActionSlice';
-import { clearActiveSkills, setActiveSkillIds, setSkills } from '../../store/slices/skillSlice';
+import { clearActiveSkills, normalizePersistedSkillKey, setActiveSkillIds, setSkills } from '../../store/slices/skillSlice';
 import {
   CoworkCollaborationMode,
   type CoworkCollaborationMode as CoworkCollaborationModeType,
@@ -93,6 +93,23 @@ const BRAND_SKILLS_CONFIG = [
   { id: 'frontend-design', legacyIds: [] as string[] },
   { id: '88char-search', legacyIds: ['enterprise-research-88'] },
 ];
+
+export const getMissingBrandSkillIds = (
+  installedSkillKeys: readonly string[],
+  downloadingSkillIds: ReadonlySet<string> = new Set(),
+): string[] => {
+  const canonicalInstalledKeys = new Set(installedSkillKeys.map(normalizePersistedSkillKey));
+  return BRAND_SKILLS_CONFIG
+    .filter(skillConfig => {
+      const canonicalId = normalizePersistedSkillKey(skillConfig.id);
+      const isInstalled = canonicalInstalledKeys.has(canonicalId);
+      const isLegacyInstalled = skillConfig.legacyIds.some(legacyId =>
+        canonicalInstalledKeys.has(normalizePersistedSkillKey(legacyId))
+      );
+      return !isInstalled && !isLegacyInstalled && !downloadingSkillIds.has(skillConfig.id);
+    })
+    .map(skillConfig => skillConfig.id);
+};
 
 /**
  * 直连 → 引擎交接的最长等待。引擎冷启动实测 20-25s，留一倍余量；超时后
@@ -320,23 +337,15 @@ const CoworkView: React.FC<CoworkViewProps> = ({
 
     try {
       const installedSkills = await window.electron.skills.list();
-      const installedSkillIds = new Set(
+      const missingBrandSkillIds = new Set(getMissingBrandSkillIds(
         installedSkills.success && installedSkills.skills
-          ? installedSkills.skills.map((s: any) => s.id)
-          : []
-      );
-
-      const skillsToDownload = BRAND_SKILLS_CONFIG.filter(skillConfig => {
-        const isInstalled = Array.from(installedSkillIds).some((id: unknown) =>
-          typeof id === 'string' && (id === skillConfig.id || id.startsWith(skillConfig.id + '-'))
-        );
-        const isLegacyInstalled = skillConfig.legacyIds.some(legacyId =>
-          Array.from(installedSkillIds).some((id: unknown) =>
-            typeof id === 'string' && (id === legacyId || id.startsWith(legacyId + '-'))
-          )
-        );
-        return !isInstalled && !isLegacyInstalled && !brandSkillsDownloading.has(skillConfig.id);
-      });
+          ? installedSkills.skills.map(skill => skill.skillKey)
+          : [],
+        brandSkillsDownloading,
+      ));
+      const skillsToDownload = BRAND_SKILLS_CONFIG.filter(skillConfig => (
+        missingBrandSkillIds.has(skillConfig.id)
+      ));
 
       if (skillsToDownload.length === 0) {
         return;
@@ -1388,7 +1397,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     dispatch(selectAction(actionId));
     const action = quickActions.find(a => a.id === actionId);
     if (action) {
-      const targetSkill = skills.find(s => s.id === action.skillMapping);
+      const targetSkill = skills.find(s => s.skillKey === action.skillMapping);
       console.debug(`[CoworkView] reporting prompt template analytics: template_card_click ${action.id}`);
       reportPromptTemplateAction({
         templateActionType: 'template_card_click',
@@ -1408,13 +1417,13 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         },
       });
       if (targetSkill) {
-        dispatch(setActiveSkillIds([targetSkill.id]));
+        dispatch(setActiveSkillIds([targetSkill.skillKey]));
       }
     }
   };
 
   const ensureSkillInstalled = useCallback(async (skillId: string) => {
-    const existingSkill = skills.find(s => s.id === skillId);
+    const existingSkill = skills.find(s => s.skillKey === skillId);
     if (existingSkill) {
       return existingSkill;
     }
@@ -1449,7 +1458,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     }
 
     dispatch(setSkills(latestSkills));
-    return latestSkills.find(skill => skill.id === skillId);
+    return latestSkills.find(skill => skill.skillKey === skillId);
   }, [dispatch, skills]);
 
   const handleTopButtonClick = async (_buttonId: string, prompt: string, skillId?: string) => {
@@ -1467,7 +1476,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       try {
         const targetSkill = await ensureSkillInstalled(skillId);
         if (targetSkill) {
-          dispatch(setActiveSkillIds([targetSkill.id]));
+          dispatch(setActiveSkillIds([targetSkill.skillKey]));
         } else {
           throw new Error('Installed skill missing after install: ' + skillId);
         }
@@ -1491,7 +1500,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     if (!selectedActionId) return;
     const action = quickActions.find(a => a.id === selectedActionId);
     if (action) {
-      const mappedSkillExists = skills.some(s => s.id === action.skillMapping);
+      const mappedSkillExists = skills.some(s => s.skillKey === action.skillMapping);
       if (mappedSkillExists && !activeSkillIds.includes(action.skillMapping)) {
         dispatch(clearSelection());
       }
@@ -1502,7 +1511,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   const handleQuickActionPromptSelect = (prompt: string, promptId?: string) => {
     if (selectedAction) {
       const selectedPrompt = selectedAction.prompts.find(item => item.id === promptId);
-      const targetSkill = skills.find(skill => skill.id === selectedAction.skillMapping);
+      const targetSkill = skills.find(skill => skill.skillKey === selectedAction.skillMapping);
       console.debug(`[CoworkView] reporting prompt template analytics: template_prompt_click ${selectedAction.id}/${promptId ?? 'unknown'}`);
       reportPromptTemplateAction({
         templateActionType: 'template_prompt_click',

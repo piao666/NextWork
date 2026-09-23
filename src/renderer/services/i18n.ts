@@ -2374,18 +2374,6 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     clearAll: '全部清除',
     clearAllSkills: '清除所有已选技能',
 
-    // 技能同步 (OpenClaw)
-    syncSkillsFromOpenClaw: '从 NextWork 同步',
-    skillsSyncTitle: '发现新技能',
-    skillsSyncFound: '检测到 {count} 个可从 NextWork 同步的技能：',
-    skillsSyncNow: '立即同步',
-    skillsSyncSkip: '暂不同步',
-    skillsSyncLater: '如果现在不同步，后续可以在「添加」菜单中的「从 NextWork 同步」手动操作。',
-    skillsSyncNoneFound: '未发现新技能',
-    skillsSyncing: '正在同步技能...',
-    skillsSyncSuccess: '已成功同步技能',
-    skillsSyncFailed: '同步技能失败',
-
     // 专家套件 (Kits)
     kits: '专家套件',
     newFeatureBadge: 'NEW',
@@ -6449,18 +6437,6 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     clearSkill: 'Clear Skill',
     clearAll: 'Clear All',
     clearAllSkills: 'Clear all selected skills',
-
-    // Skill Sync (OpenClaw)
-    syncSkillsFromOpenClaw: 'Sync from NextWork',
-    skillsSyncTitle: 'New Skills Detected',
-    skillsSyncFound: 'Detected {count} skill(s) available to sync from NextWork:',
-    skillsSyncNow: 'Sync Now',
-    skillsSyncSkip: 'Not Now',
-    skillsSyncLater: 'You can always sync later from the "Add" menu under "Sync from NextWork".',
-    skillsSyncNoneFound: 'No new skills found',
-    skillsSyncing: 'Syncing skills...',
-    skillsSyncSuccess: 'Skills synced successfully',
-    skillsSyncFailed: 'Failed to sync skills',
 
     // Kits
     kits: 'Kits',

@@ -1,4 +1,3 @@
-import { SkillCatalog } from '../../../shared/skills/constants';
 
 export const TurnCapability = {
   Office: 'office',
@@ -19,6 +18,7 @@ type TurnCapabilityPromptInput = {
   prompt: string;
   skillIds?: string[];
   skillCatalogSkillKeys?: readonly string[];
+  skillCatalogIndexPath?: string;
   skillsDirPath?: string;
 };
 
@@ -173,9 +173,7 @@ function buildSkillDiscoveryPrompt(input: TurnCapabilityPromptInput): string {
   const skillKeys = Array.from(new Set(
     (input.skillCatalogSkillKeys ?? []).map(skillKey => skillKey.trim()).filter(Boolean),
   ));
-  const indexPath = input.skillsDirPath
-    ? `${input.skillsDirPath}/${SkillCatalog.Id}/${SkillCatalog.IndexFileName}`
-    : `${SkillCatalog.Id}/${SkillCatalog.IndexFileName}`;
+  const indexPath = input.skillCatalogIndexPath?.trim();
 
   return [
     '## 技能发现',
@@ -255,11 +253,8 @@ const COMMAND_EXECUTION_PROMPT = [
 
 export function buildTurnCapabilityPrompt(input: TurnCapabilityPromptInput): string {
   const capabilities = resolveTurnCapabilities(input);
-  const usesSkillCatalog = input.skillIds?.some(
-    skillId => skillId.trim().toLowerCase() === SkillCatalog.Id,
-  ) ?? false;
   const sections = [
-    ...(usesSkillCatalog ? [buildSkillDiscoveryPrompt(input)] : []),
+    ...(input.skillCatalogIndexPath?.trim() ? [buildSkillDiscoveryPrompt(input)] : []),
     ...capabilities.map(capability => {
       switch (capability) {
         case TurnCapability.Office: return OFFICE_PROMPT;

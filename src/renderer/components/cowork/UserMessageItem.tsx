@@ -134,7 +134,7 @@ const UserMessageSkillBadges: React.FC<{ skills: Skill[] }> = ({ skills }) => {
         const description = resolveInstalledSkillDescriptionSync(skillService.getLocalizedSkillDescription(skill.id, skill.name, skill.description, skill.descriptionZh));
         return (
           <div
-            key={skill.id}
+            key={skill.skillKey}
             className="inline-flex h-7 max-w-[240px] items-center gap-1.5 rounded-md bg-primary-muted px-2.5 text-[13px] font-normal leading-none text-foreground"
             title={description}
           >
@@ -220,7 +220,7 @@ const UserMessageItem: React.FC<{
 
   const messageSkillIds = Array.isArray(metadata?.skillIds) ? metadata.skillIds : [];
   const messageSkills = messageSkillIds
-    .map(id => skills.find(s => s.id === id))
+    .map(id => skills.find(s => s.skillKey === id))
     .filter((s): s is NonNullable<typeof s> => s !== undefined);
   const metadataKitReferences = Array.isArray(metadata?.kitReferences) ? metadata.kitReferences : [];
   const messageKitIds = Array.isArray(metadata?.kitIds) ? metadata.kitIds : [];

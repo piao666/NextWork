@@ -14,7 +14,7 @@ const ActiveSkillBadge = React.forwardRef<HTMLDivElement>((_, ref) => {
   const skills = useSelector((state: RootState) => state.skill.skills);
 
   const activeSkills = activeSkillIds
-    .map(id => skills.find(s => s.id === id))
+    .map(id => skills.find(s => s.skillKey === id))
     .filter((s): s is NonNullable<typeof s> => s !== undefined);
 
   if (activeSkills.length === 0) return null;
@@ -31,8 +31,8 @@ const ActiveSkillBadge = React.forwardRef<HTMLDivElement>((_, ref) => {
         return (
           <button
             type="button"
-            key={skill.id}
-            onClick={(e) => handleRemoveSkill(e, skill.id)}
+            key={skill.skillKey}
+            onClick={(e) => handleRemoveSkill(e, skill.skillKey)}
             className="group inline-flex h-5 max-w-[240px] items-center gap-1 rounded bg-[rgba(225,227,232,0.5)] py-0.5 pl-1.5 pr-2 text-xs font-normal leading-4 text-black transition-colors hover:bg-[#E1E3E8] dark:bg-white/[0.08] dark:text-foreground dark:hover:bg-white/[0.12]"
             title={i18nService.t('clearSkill')}
           >

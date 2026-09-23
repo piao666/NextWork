@@ -9,6 +9,7 @@ import {
 
 const makeSkill = (id: string, enabled = true): Skill => ({
   id,
+  skillKey: id,
   name: id,
   description: id,
   enabled,

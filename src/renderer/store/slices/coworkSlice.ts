@@ -44,6 +44,7 @@ import {
 } from '../../types/cowork';
 import type { MediaGenerationSelection, MediaModel } from '../../types/mediaGeneration';
 import { removeSessionFromState, removeSessionsFromState } from './coworkDeleteState';
+import { normalizePersistedSkillKeys } from './skillSlice';
 
 export interface DraftAttachment {
   path: string;
@@ -569,6 +570,7 @@ const coworkSlice = createSlice({
         // Ensure pagination fields are always present (guard against stale IPC data).
         state.currentSession = {
           ...session,
+          activeSkillIds: normalizePersistedSkillKeys(session.activeSkillIds),
           messagesOffset: session.messagesOffset ?? 0,
           totalMessages: session.totalMessages ?? session.messages.length,
         };
@@ -1495,7 +1497,8 @@ const coworkSlice = createSlice({
     },
 
     setDraftSkillIds(state, action: PayloadAction<{ draftKey: string; skillIds: string[] }>) {
-      const { draftKey, skillIds } = action.payload;
+      const { draftKey } = action.payload;
+      const skillIds = normalizePersistedSkillKeys(action.payload.skillIds);
       if (skillIds.length === 0) {
         delete state.draftSkillIds[draftKey];
       } else {

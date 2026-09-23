@@ -1008,6 +1008,8 @@ export class OpenClawEngineManager extends EventEmitter {
     const electronNodeRuntimePath = getElectronNodeRuntimePath();
     const cliShimDir = this.ensureBundledCliShims();
     const skillsRoot = getSkillsRoot().replace(/\\/g, '/');
+    const disabledBundledSkillsRoot = path.join(this.stateDir, 'disabled-bundled-skills');
+    fs.mkdirSync(disabledBundledSkillsRoot, { recursive: true });
     // 刀3 运行时印记：每次 spawn 都打印这趟是首启还是中途重启，预热 flag 跟着
     // 哪个分支走了，出问题可直接从进程日志对出该趟冷/热身份（spawn reason 见
     // startGateway 入口日志）。
@@ -1027,6 +1029,10 @@ export class OpenClawEngineManager extends EventEmitter {
       ...stripUnconsentedProviderEnvKeys(process.env),
       SKILLS_ROOT: skillsRoot,
       LOBSTERAI_SKILLS_ROOT: skillsRoot,
+      // OpenClaw's packaged skills are materialized into SKILLS_ROOT by SkillManager.
+      // Keep its automatic bundled source empty so the same skills are indexed only
+      // once through each agent workspace's `skills` link.
+      OPENCLAW_BUNDLED_SKILLS_DIR: disabledBundledSkillsRoot,
       OPENCLAW_HOME: this.baseDir,
       OPENCLAW_STATE_DIR: this.stateDir,
       OPENCLAW_CONFIG_PATH: this.configPath,

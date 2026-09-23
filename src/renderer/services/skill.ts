@@ -16,9 +16,9 @@
  *   MarketTag: { id, en, zh }
  */
 import { LocalizedText, MarketplaceSkill, MarketTag, Skill } from '../types/skill';
+import { authService } from './auth';
 import { getGeneralTranslateUrl, getSkillDictTranslateUrl } from './endpoints';
 import { i18nService } from './i18n';
-import { authService } from './auth';
 import { LogReporterAction, reportYdAnalyzer } from './logReporter';
 const FORBIDDEN_USER_FACING_BRAND_RE = /lobster(?:[\s-]*ai)?/ig;
 
@@ -384,6 +384,13 @@ export type EmailSkillAccountsConfig = {
 class SkillService {
   private skills: Skill[] = [];
   private initialized = false;
+  private skillsLoadPromise: Promise<Skill[]> | null = null;
+  private skillsGeneration = 0;
+  private availableSkillCount = 0;
+
+  getAvailableSkillCount(): number {
+    return this.availableSkillCount;
+  }
 
   constructor() {
     // 把已落地的通用大模型翻译缓存（localStorage）读回来，跨启动不重复调 LLM 计费
@@ -413,13 +420,32 @@ class SkillService {
   }
 
   async loadSkills(): Promise<Skill[]> {
+    if (this.skillsLoadPromise) {
+      return this.skillsLoadPromise;
+    }
+
+    const generation = ++this.skillsGeneration;
+    const request = this.fetchSkills(generation);
+    this.skillsLoadPromise = request;
+    try {
+      return await request;
+    } finally {
+      if (this.skillsLoadPromise === request) {
+        this.skillsLoadPromise = null;
+      }
+    }
+  }
+
+  private async fetchSkills(generation: number): Promise<Skill[]> {
     try {
       const result = await window.electron.skills.list();
-      if (result.success && result.skills) {
-        this.skills = result.skills;
-      } else {
-        this.skills = [];
+      if (generation !== this.skillsGeneration) {
+        return this.skills;
       }
+      this.skills = result.success && result.skills ? result.skills : [];
+      this.availableSkillCount = result.success
+        ? (result.availableCount ?? this.skills.filter(skill => skill.enabled).length)
+        : 0;
       await this.loadInstalledKitSkillDescriptions();
       // fire-and-forget：服务端离线词典批量翻译已装技能名（失败静默 → 展示 prettify 英文）；
       // 词典 miss 的旧已装技能名/详情后面再走通用大模型翻译兜底（慢，单独链路）。
@@ -429,22 +455,24 @@ class SkillService {
       return this.skills;
     } catch (error) {
       console.error('Failed to load skills:', error);
-      this.skills = [];
+      if (generation === this.skillsGeneration) {
+        this.skills = [];
+      }
       return this.skills;
     }
   }
 
-  async setSkillEnabled(id: string, enabled: boolean): Promise<Skill[]> {
+  async setSkillEnabled(skillKey: string, enabled: boolean): Promise<Skill[]> {
     try {
-      const previousSkill = this.skills.find(skill => skill.id === id);
-      const result = await window.electron.skills.setEnabled({ id, enabled });
+      const previousSkill = this.skills.find(skill => skill.skillKey === skillKey);
+      const result = await window.electron.skills.setEnabled({ id: skillKey, enabled });
       if (result.success && result.skills) {
         this.skills = result.skills;
-        const updatedSkill = this.skills.find(skill => skill.id === id) ?? previousSkill;
+        const updatedSkill = this.skills.find(skill => skill.skillKey === skillKey) ?? previousSkill;
         if (enabled && previousSkill?.enabled !== true && updatedSkill) {
           void reportYdAnalyzer({
             action: LogReporterAction.SkillEnabled,
-            skillId: updatedSkill.id,
+            skillId: updatedSkill.skillKey,
             skillName: updatedSkill.name,
             skillSource: getSkillAnalyticsSource(updatedSkill),
             isBuiltIn: updatedSkill.isBuiltIn,
@@ -461,9 +489,9 @@ class SkillService {
     }
   }
 
-  async deleteSkill(id: string): Promise<{ success: boolean; skills?: Skill[]; error?: string }> {
+  async deleteSkill(skillKey: string): Promise<{ success: boolean; skills?: Skill[]; error?: string }> {
     try {
-      const result = await window.electron.skills.delete(id);
+      const result = await window.electron.skills.delete(skillKey);
       if (result.success && result.skills) {
         this.skills = result.skills;
       }
@@ -570,8 +598,8 @@ class SkillService {
     return this.skills.filter(s => s.enabled);
   }
 
-  getSkillById(id: string): Skill | undefined {
-    return this.skills.find(s => s.id === id);
+  getSkillById(skillKey: string): Skill | undefined {
+    return this.skills.find(skill => skill.skillKey === skillKey);
   }
 
   async getSkillConfig(skillId: string): Promise<Record<string, string>> {
@@ -814,8 +842,7 @@ class SkillService {
     if (descriptionZh && containsChinese(descriptionZh)) {
       return sanitizeUserFacingSkillText(descriptionZh);
     }
-    // 市场描述优先按 id 查（目录/配置名）；查不到时按 SKILL.md frontmatter name 再查一次，
-    // 覆盖「导入时目录名和技能身份名不一致」的情况（如 technology-news-search 实为 technology-search）。
+    // 市场描述优先按 canonical skillKey 查；保留 name fallback 仅覆盖外部导入记录。
     const marketDesc = this.marketplaceSkillDescriptions.get(skillId)
       ?? (_skillName && _skillName !== skillId ? this.marketplaceSkillDescriptions.get(_skillName) : undefined);
     if (marketDesc != null) {

@@ -11,7 +11,7 @@ import { i18nService } from '../../services/i18n';
 import { SKILL_SELECTION_ICON_PATH } from '../icons/SkillSelectionIcon';
 
 export interface InlineSkillEditorSkill {
-  id: string;
+  skillKey: string;
   name: string;
 }
 
@@ -137,7 +137,7 @@ const createSkillNode = (skill: InlineSkillEditorSkill): HTMLButtonElement => {
   const button = document.createElement('button');
   button.type = 'button';
   button.contentEditable = 'false';
-  button.setAttribute(SKILL_ATTRIBUTE, skill.id);
+  button.setAttribute(SKILL_ATTRIBUTE, skill.skillKey);
   button.setAttribute('aria-label', `${i18nService.t('clearSkill')}: ${skill.name}`);
   button.className = 'group mx-0.5 inline-flex h-5 max-w-[240px] align-middle items-center gap-1 rounded bg-[rgba(225,227,232,0.5)] py-0.5 pl-1.5 pr-2 text-xs font-normal leading-4 text-black transition-colors hover:bg-[#E1E3E8] dark:bg-white/[0.08] dark:text-foreground dark:hover:bg-white/[0.12]';
 
@@ -233,7 +233,7 @@ const InlineSkillEditor = forwardRef<InlineSkillEditorHandle, InlineSkillEditorP
       return;
     }
 
-    const selectedIds = new Set(skills.map(skill => skill.id));
+    const selectedIds = new Set(skills.map(skill => skill.skillKey));
     editor.querySelectorAll<HTMLElement>(`[${SKILL_ATTRIBUTE}]`).forEach((node) => {
       if (!selectedIds.has(node.getAttribute(SKILL_ATTRIBUTE) ?? '')) node.remove();
     });
@@ -241,7 +241,7 @@ const InlineSkillEditor = forwardRef<InlineSkillEditorHandle, InlineSkillEditorP
       Array.from(editor.querySelectorAll<HTMLElement>(`[${SKILL_ATTRIBUTE}]`))
         .map(node => node.getAttribute(SKILL_ATTRIBUTE) ?? ''),
     );
-    const additions = skills.filter(skill => !existingIds.has(skill.id));
+    const additions = skills.filter(skill => !existingIds.has(skill.skillKey));
     if (additions.length > 0) {
       const activeRange = savedRangeRef.current;
       const canRestoreRange = activeRange && editor.contains(activeRange.commonAncestorContainer);

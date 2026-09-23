@@ -1,6 +1,7 @@
 // Skill type definition
 export interface Skill {
   id: string;
+  skillKey: string;
   name: string;
   description: string;
   enabled: boolean;       // Whether visible in popover

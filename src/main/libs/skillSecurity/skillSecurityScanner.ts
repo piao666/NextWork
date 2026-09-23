@@ -1,14 +1,15 @@
 import * as fs from 'fs';
 import * as path from 'path';
+
+import { scanPromptInjection } from './skillSecurityPromptAudit';
+import { getRulesForFile } from './skillSecurityRules';
 import {
-  SecurityFinding,
   FindingSeverity,
+  SecurityDimension,
+  SecurityFinding,
   SecurityRiskLevel,
   SkillSecurityReport,
-  SecurityDimension,
 } from './skillSecurityTypes';
-import { getRulesForFile } from './skillSecurityRules';
-import { scanPromptInjection } from './skillSecurityPromptAudit';
 
 const MAX_FILES = 500;
 const MAX_FILE_SIZE_BYTES = 512 * 1024;
@@ -22,6 +23,56 @@ interface ScannableFile {
   absolutePath: string;
   relativePath: string;
   extension: string;
+}
+
+export class SkillSourceLinkError extends Error {
+  constructor(relativePath: string, linkType: 'symbolic link or junction' | 'hard link') {
+    const displayedPath = relativePath || '.';
+    super(`Unsafe skill source: ${linkType} detected at "${displayedPath}". Remove linked filesystem entries and try again.`);
+    this.name = 'SkillSourceLinkError';
+  }
+}
+
+/**
+ * Reject filesystem links before the source tree can be accepted for publication.
+ * This deliberately walks every entry, including directories excluded from content scanning.
+ */
+export function validateSkillSourceTree(rootDir: string): void {
+  const queue = [rootDir];
+
+  while (queue.length > 0) {
+    const current = queue.pop()!;
+    const relativePath = path.relative(rootDir, current);
+    let stat: fs.Stats;
+
+    try {
+      stat = fs.lstatSync(current);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new Error(`Unable to validate skill source entry "${relativePath || '.'}": ${reason}`);
+    }
+
+    // On Windows, lstat reports directory junctions and supported reparse links as symbolic links.
+    if (stat.isSymbolicLink()) {
+      throw new SkillSourceLinkError(relativePath, 'symbolic link or junction');
+    }
+    if (stat.isFile()) {
+      if (stat.nlink > 1) {
+        throw new SkillSourceLinkError(relativePath, 'hard link');
+      }
+      continue;
+    }
+    if (!stat.isDirectory()) continue;
+
+    let entries: string[];
+    try {
+      entries = fs.readdirSync(current);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new Error(`Unable to validate skill source directory "${relativePath || '.'}": ${reason}`);
+    }
+    for (const entry of entries) queue.push(path.join(current, entry));
+  }
 }
 
 // ── js-x-ray Warning → SecurityFinding mapping ───────────────────────────────
@@ -313,6 +364,7 @@ function parseSkillName(skillDir: string): string {
 export async function scanSkillSecurity(skillDir: string): Promise<SkillSecurityReport> {
   const startTime = Date.now();
   const allFindings: SecurityFinding[] = [];
+  validateSkillSourceTree(skillDir);
   const skillName = parseSkillName(skillDir);
 
   try {
