@@ -204,6 +204,18 @@ describe('parseFilePathsFromText', () => {
     expect(artifacts[1].filePath).toBe('~/Library/Application Support/NextWork/openclaw/state/workspace-main/competitor/report_2026-08-12.html');
   });
 
+  // 同上：目录名带版本后缀时也必须能跨空格抓出完整路径。
+  test('detects OpenClaw workspace paths under a versioned engine home (openclaw-8.1)', () => {
+    const content = [
+      'USER.md: /Users/du/Library/Application Support/NextWork/openclaw-8.1/state/workspace-main/USER.md',
+      'HTML: ~/Library/Application Support/NextWork/openclaw-8.1/state/workspace-main/competitor/report_2026-08-12.html',
+    ].join('\n');
+    const artifacts = parseFilePathsFromText(content, 'msg1', 'sess1');
+    expect(artifacts).toHaveLength(2);
+    expect(artifacts[0].filePath).toBe('/Users/du/Library/Application Support/NextWork/openclaw-8.1/state/workspace-main/USER.md');
+    expect(artifacts[1].filePath).toBe('~/Library/Application Support/NextWork/openclaw-8.1/state/workspace-main/competitor/report_2026-08-12.html');
+  });
+
   test('keeps ordinary paths with the same filename in different directories', () => {
     const content = [
       '/Users/du/project-a/output/report.html',

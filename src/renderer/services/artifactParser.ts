@@ -1,3 +1,4 @@
+import { getArtifactTypeByExtension } from '../../shared/artifacts/extensionTypes';
 import {
   ShareDeploymentCandidateSource,
   type ShareDeploymentProjectCandidate,
@@ -337,48 +338,6 @@ export function hasToolResultMediaAssets(toolResultMsg: CoworkMessage | undefine
   });
 }
 
-const EXTENSION_TO_ARTIFACT_TYPE: Record<string, ArtifactType> = {
-  '.html': 'html',
-  '.htm': 'html',
-  '.svg': 'svg',
-  '.png': 'image',
-  '.jpg': 'image',
-  '.jpeg': 'image',
-  '.gif': 'image',
-  '.webp': 'image',
-  '.bmp': 'image',
-  '.avif': 'image',
-  '.mp4': 'video',
-  '.webm': 'video',
-  '.mov': 'video',
-  '.mermaid': 'mermaid',
-  '.mmd': 'mermaid',
-  '.jsx': 'code',
-  '.tsx': 'code',
-  '.css': 'code',
-  '.md': 'markdown',
-  '.txt': 'text',
-  '.log': 'text',
-  '.yaml': 'text',
-  '.yml': 'text',
-  '.json': 'text',
-  '.csv': 'document',
-  '.tsv': 'document',
-  '.xls': 'document',
-  '.xlsm': 'document',
-  '.xlsb': 'document',
-  '.doc': 'document',
-  '.docx': 'document',
-  '.docm': 'document',
-  '.dot': 'document',
-  '.xlsx': 'document',
-  '.ppt': 'document',
-  '.pptx': 'document',
-  '.pptm': 'document',
-  '.ppsx': 'document',
-  '.pdf': 'document',
-};
-
 const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.avif']);
 const VIDEO_EXTENSIONS = new Set(['.mp4', '.webm', '.mov']);
 const BINARY_DOCUMENT_EXTENSIONS = new Set(['.docx', '.xlsx', '.pptx', '.pdf', '.csv', '.tsv', '.xls']);
@@ -392,7 +351,7 @@ const FILE_LIKE_PATH_EXTENSION_RE = /\.[A-Za-z0-9]{1,12}$/;
 
 
 export function getArtifactTypeFromExtension(ext: string): ArtifactType | null {
-  return EXTENSION_TO_ARTIFACT_TYPE[ext.toLowerCase()] ?? null;
+  return getArtifactTypeByExtension(ext);
 }
 
 export function isImageExtension(ext: string): boolean {
@@ -969,7 +928,10 @@ export function stripFileLinksFromText(text: string): string {
 }
 
 const BARE_FILE_PATH_RE = /(?:^|[\s"'`(])((?:\/|[A-Za-z]:[\\/])?(?:[^\s"'`()\[\]\\/]+[\\/]+)+[^\s"'`()\[\]\\/]+\.(?:png|jpe?g|gif|webp|bmp|avif|mp4|webm|mov|docx|xlsx|pptx|pdf|md|txt|log|csv|yaml|yml|html?|svg))(?:[\s"'`)]|$)/gm;
-const OPENCLAW_WORKSPACE_FILE_PATH_RE = /((?:~|\/Users\/[^/\n]+|[A-Za-z]:[\\/][^\n"'`]+?)[\\/]?(?:Library[\\/]Application Support|AppData[\\/]Roaming|\.config)[\\/][^\n"'`]+?[\\/]openclaw[\\/]state[\\/]workspace-[^\n"'`]+?\.(?:png|jpe?g|gif|webp|bmp|avif|mp4|webm|mov|docx|xlsx|pptx|pdf|md|txt|log|csv|yaml|yml|html?|svg))(?=$|[\s"'`)])/g;
+// 引擎 home 目录名带版本后缀（v2026.8.1 起为 `openclaw-8.1`），前缀匹配必须容忍
+// 这个后缀，否则整条路径抓不出来——macOS 上 "Application Support" 含空格，
+// 只有本正则能跨空格抓到完整路径，BARE_FILE_PATH_RE 会断在空格处。
+const OPENCLAW_WORKSPACE_FILE_PATH_RE = /((?:~|\/Users\/[^/\n]+|[A-Za-z]:[\\/][^\n"'`]+?)[\\/]?(?:Library[\\/]Application Support|AppData[\\/]Roaming|\.config)[\\/][^\n"'`]+?[\\/]openclaw(?:-[^\\/\n"'`]+)?[\\/]state[\\/]workspace-[^\n"'`]+?\.(?:png|jpe?g|gif|webp|bmp|avif|mp4|webm|mov|docx|xlsx|pptx|pdf|md|txt|log|csv|yaml|yml|html?|svg))(?=$|[\s"'`)])/g;
 // Explicit "file delivered here" statements are high-trust intent signals,
 // like markdown file links: they surface deliverables regardless of the
 // session cwd. A bare path in prose only becomes an artifact when it lives
@@ -979,7 +941,7 @@ const SAVED_FILE_INTENT_LABEL_RE =
 const SAVED_FILE_INTENT_EXT_RE = /\.(?:png|jpe?g|gif|webp|bmp|avif|mp4|webm|mov|docx|xlsx|pptx|pdf|md|txt|log|csv|yaml|yml|html?|svg)\b/i;
 
 function isNormalizedOpenClawWorkspacePath(pathValue: string): boolean {
-  return /(?:^|\/)openclaw\/state\/workspace-[^/]+\/.+/.test(pathValue);
+  return /(?:^|\/)openclaw(?:-[^/]+)?\/state\/workspace-[^/]+\/.+/.test(pathValue);
 }
 
 function getMarkdownLinkHrefTarget(href: string): string {
