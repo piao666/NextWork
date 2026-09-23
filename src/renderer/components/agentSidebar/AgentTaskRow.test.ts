@@ -96,8 +96,8 @@ test('task rows render running, completed, and error status markers in the fixed
   expect(viewedCompletedHtml).not.toContain('bg-[#179958]');
 
   const errorHtml = renderTask(false, { status: CoworkSessionStatusValue.Error });
-  expect(errorHtml).toContain('icon-a-icon_renwu_error');
-  expect(errorHtml).toContain('border-[#F00E0E]');
+  expect(errorHtml).toContain('viewBox="0 0 1088 1024"');
+  expect(errorHtml).toContain('text-[#F00E0E]');
 });
 
 test('task row actions keep the overflow menu immediately before the pin action', () => {

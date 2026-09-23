@@ -84,9 +84,9 @@ describe('WindowsAppTitleBar', () => {
       expect(button).toContain('hover:bg-');
     }
     expect(html.match(/h-3 w-3/g)).toHaveLength(3);
-    expect(html).toContain('h-12 shrink-0 items-center justify-end bg-[#F3F4F6] px-3 py-3 dark:bg-surface-raised');
+    expect(html).toContain('h-12 shrink-0 items-center justify-end bg-surface-raised px-3 py-3');
     expect(html).toContain('absolute left-0 top-0 z-10 flex h-[78px]');
-    expect(html).toContain('bg-[#F3F4F6] px-3 pt-5 dark:bg-surface-raised');
+    expect(html).toContain('bg-surface-raised px-3 pt-5');
     expect(html).toContain('h-4 w-full shrink-0');
     expect(html).toContain('mt-1 flex h-[38px] min-w-0 flex-col gap-1 self-stretch pl-2');
     expect(html).toContain('text-[18px] font-bold leading-[22px] text-[#181818]');

@@ -4703,6 +4703,7 @@ function createActiveTurn(sessionId: string, sessionKey: string, runId: string) 
     lastCommittedAssistantMessageId: null,
     currentAssistantSegmentText: '',
     currentText: '',
+    agentAssistantRawText: '',
     agentAssistantTextLength: 0,
     hasSeenAgentAssistantStream: false,
     currentContentText: '',
@@ -4725,6 +4726,96 @@ function createActiveTurn(sessionId: string, sessionKey: string, runId: string) 
     bufferedAgentPayloads: [],
   };
 }
+
+test('delta-only assistant events stream cumulative text before chat final', () => {
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: 'Say hello', timestamp: 1, metadata: {} },
+  ]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  const turn = createActiveTurn(session.id, sessionKey, 'run-delta-only');
+  const messageUpdateSpy = vi.fn();
+  adapter.activeTurns.set(session.id, turn);
+  adapter.sessionIdByRunId.set('run-delta-only', session.id);
+  adapter.on('messageUpdate', messageUpdateSpy);
+
+  adapter.processAgentAssistantText({
+    runId: 'run-delta-only',
+    sessionKey,
+    stream: 'assistant',
+    data: { delta: 'Hello ' },
+  });
+  adapter.processAgentAssistantText({
+    runId: 'run-delta-only',
+    sessionKey,
+    stream: 'assistant',
+    data: { delta: 'world' },
+  });
+
+  const assistantMessage = session.messages.find((message) => message.type === 'assistant');
+  expect(assistantMessage?.content).toBe('Hello world');
+  expect(messageUpdateSpy).toHaveBeenCalledWith(
+    session.id,
+    assistantMessage?.id,
+    'Hello world',
+  );
+  expect(turn.agentAssistantRawText).toBe('Hello world');
+});
+
+test('assistant deltas are processed after session mapping is resolved', () => {
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: 'Say hello', timestamp: 1, metadata: {} },
+  ]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  const turn = createActiveTurn(session.id, sessionKey, 'run-unmapped-first');
+  adapter.activeTurns.set(session.id, turn);
+  adapter.rememberSessionKey(session.id, sessionKey);
+
+  adapter.handleAgentEvent({
+    runId: 'run-unmapped-first',
+    sessionKey,
+    stream: 'assistant',
+    data: { delta: 'first delta' },
+  }, 1);
+
+  expect(session.messages.find((message) => message.type === 'assistant')?.content).toBe('first delta');
+});
+
+test('chat-only deltas update the visible assistant message before final', () => {
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: 'Say hello', timestamp: 1, metadata: {} },
+  ]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  const turn = createActiveTurn(session.id, sessionKey, 'run-chat-only');
+  const messageUpdateSpy = vi.fn();
+  adapter.activeTurns.set(session.id, turn);
+  adapter.sessionIdByRunId.set('run-chat-only', session.id);
+  adapter.on('messageUpdate', messageUpdateSpy);
+
+  adapter.handleChatEvent({
+    state: 'delta',
+    runId: 'run-chat-only',
+    sessionKey,
+    message: { role: 'assistant', content: 'Hello' },
+  }, 1);
+  const assistantMessage = session.messages.find((message) => message.type === 'assistant');
+
+  adapter.handleChatEvent({
+    state: 'delta',
+    runId: 'run-chat-only',
+    sessionKey,
+    message: { role: 'assistant', content: 'Hello world' },
+  }, 2);
+
+  expect(assistantMessage?.content).toBe('Hello world');
+  expect(messageUpdateSpy).toHaveBeenCalledWith(
+    session.id,
+    assistantMessage?.id,
+    'Hello world',
+  );
+});
 
 test('submitSteer uses the native chat.send steer queue in OpenClaw v2026.8.1', async () => {
   const { session, store } = createReconcileStore([]);

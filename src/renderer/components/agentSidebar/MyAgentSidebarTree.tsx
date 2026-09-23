@@ -100,7 +100,7 @@ const SortableAgentNode: React.FC<{
         transform: verticalTransform,
         transition,
       }}
-      className={`${disabled ? '' : 'cursor-grab active:cursor-grabbing'} ${isDragging ? 'relative z-50 opacity-80' : ''}`}
+      className={`w-full min-w-0 ${disabled ? '' : 'cursor-grab active:cursor-grabbing'} ${isDragging ? 'relative z-50 opacity-80' : ''}`}
       {...attributes}
       {...listeners}
     >
@@ -463,23 +463,25 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
   );
 
   const renderSortableAgentGroup = (agents: AgentSidebarAgentNode[]) => (
-    <DndContext
-      sensors={sensors}
-      collisionDetection={closestCenter}
-      onDragEnd={(event: DragEndEvent) => {
-        const activeId = String(event.active.id);
-        const overId = event.over?.id ? String(event.over.id) : '';
-        if (!overId) return;
-        void handleReorderAgents(activeId, overId, agents);
-      }}
-    >
-      <SortableContext
-        items={agents.map((agent) => agent.id)}
-        strategy={verticalListSortingStrategy}
+    <div className="w-full min-w-0">
+      <DndContext
+        sensors={sensors}
+        collisionDetection={closestCenter}
+        onDragEnd={(event: DragEndEvent) => {
+          const activeId = String(event.active.id);
+          const overId = event.over?.id ? String(event.over.id) : '';
+          if (!overId) return;
+          void handleReorderAgents(activeId, overId, agents);
+        }}
       >
-        {agents.map(renderAgentNode)}
-      </SortableContext>
-    </DndContext>
+        <SortableContext
+          items={agents.map((agent) => agent.id)}
+          strategy={verticalListSortingStrategy}
+        >
+          {agents.map(renderAgentNode)}
+        </SortableContext>
+      </DndContext>
+    </div>
   );
 
   useEffect(() => {
@@ -504,14 +506,14 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
   }, [agentNodes, batchAgentId, onBatchSelectableItemsChange]);
 
   return (
-    <div className="pb-3" role="tree" aria-label={i18nService.t('myAgentSidebarTitle')}>
+    <div className="w-full min-w-0 pb-3" role="tree" aria-label={i18nService.t('myAgentSidebarTitle')}>
       {hasPinnedAgents && (
-        <div className="space-y-0.5">
-          <div data-skin-sidebar-section="pinned" className="-ml-[6px] h-9 w-[calc(100%+12px)] bg-transparent px-1">
+        <div className="w-full min-w-0 space-y-0.5">
+          <div data-skin-sidebar-section="pinned" className="agent-sidebar-row-box sticky top-0 z-30 h-[30px] bg-surface-raised">
             <button
               type="button"
               onClick={() => setIsPinnedSectionExpanded((isExpanded) => !isExpanded)}
-              className="flex h-full w-full items-center gap-1 rounded-lg pl-2 text-left text-[12px] font-normal text-[#181818] transition-colors hover:bg-[rgba(225,227,232,0.5)] dark:text-white dark:hover:bg-[rgba(255,255,255,0.08)]"
+              className="flex h-full w-full items-center gap-1 rounded-md pl-1 text-left text-[12px] font-normal text-[#181818] transition-colors hover:bg-[rgba(225,227,232,0.5)] dark:text-white dark:hover:bg-[rgba(255,255,255,0.08)]"
               aria-expanded={isPinnedSectionExpanded}
             >
               <span className="truncate">{i18nService.t('myAgentSidebarPinned')}</span>
@@ -554,7 +556,7 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
           )}
         </div>
       ) : projectAgentNodes.length > 0 ? (
-        <div className="space-y-0.5 px-0">
+        <div className="w-full min-w-0 px-0">
           {renderSortableAgentGroup(projectAgentNodes)}
         </div>
       ) : null)}

@@ -1,3 +1,4 @@
+import { ProtectedBrandPhrase } from '../../shared/branding/protectedBrandPhrases';
 import { SkinPackKitId } from '../../shared/skin/kit';
 import type { InstalledKit, MarketplaceKit } from '../types/kit';
 import { kitService } from './kit';
@@ -25,24 +26,24 @@ export async function prepareSkinKitOnboarding(
   ]);
   const skinKit = marketplaceKits.find(kit => kit.id === SkinPackKitId.BuiltIn);
   if (!skinKit) {
-    throw new Error('AI Skin Designer kit is unavailable');
+    throw new Error(`${ProtectedBrandPhrase.SkinKitEn} kit is unavailable`);
   }
 
   const prompt = resolveLocalizedText(skinKit.tryAsking?.[0] ?? '').trim();
   if (!prompt) {
-    throw new Error('AI Skin Designer kit has no starter prompt');
+    throw new Error(`${ProtectedBrandPhrase.SkinKitEn} kit has no starter prompt`);
   }
 
   let installedKits = currentInstalledKits;
   if (!installedKits[skinKit.id]) {
     const installResult = await service.installKit(skinKit);
     if (!installResult.success) {
-      throw new Error(installResult.error || 'AI Skin Designer kit installation failed');
+      throw new Error(installResult.error || `${ProtectedBrandPhrase.SkinKitEn} kit installation failed`);
     }
 
     installedKits = await service.getInstalledKits();
     if (!installedKits[skinKit.id]) {
-      throw new Error('AI Skin Designer kit was not found after installation');
+      throw new Error(`${ProtectedBrandPhrase.SkinKitEn} kit was not found after installation`);
     }
   }
 

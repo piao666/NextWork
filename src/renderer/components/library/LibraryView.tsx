@@ -333,7 +333,7 @@ const LibraryItemCard: React.FC<{
         <LibraryThumbnail item={item} />
       </div>
       <div className="min-w-0 pt-2 pr-10">
-        <h3 className={`line-clamp-2 ${MANAGEMENT_BODY_TEXT} font-medium leading-5 text-foreground`}>
+        <h3 className={`line-clamp-2 break-words ${MANAGEMENT_BODY_TEXT} font-medium leading-5 text-foreground`}>
           {item.title}
         </h3>
         <div className={`mt-1 flex min-w-0 items-center gap-1.5 ${MANAGEMENT_META_TEXT} leading-[var(--lobster-leading-xs)] text-secondary`}>

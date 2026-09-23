@@ -20,6 +20,7 @@ import {
   type ThemeSelection,
   themeService,
 } from '../services/theme';
+import { SkinRefreshGuard } from './skinRefreshGuard';
 
 interface SkinContextValue {
   activeSkin: ActiveSkin | null;
@@ -45,33 +46,47 @@ export const SkinProvider: React.FC<React.PropsWithChildren> = ({ children }) =>
   const [refreshVersion, setRefreshVersion] = useState(0);
   const activeSkinRef = useRef<ActiveSkin | null>(null);
   const savedSkinsRef = useRef<ActiveSkin[]>([]);
-  const loadSequenceRef = useRef(0);
+  const refreshGuardRef = useRef(new SkinRefreshGuard());
   const mutationQueueRef = useRef<Promise<void>>(Promise.resolve());
   const pendingMutationCountRef = useRef(0);
 
   const refresh = useCallback(async () => {
-    const loadSequence = loadSequenceRef.current + 1;
-    loadSequenceRef.current = loadSequence;
+    const loadSequence = refreshGuardRef.current.begin();
     setIsLoading(true);
 
     try {
-      const [nextSkin, nextSavedSkins] = await Promise.all([
+      const [activeSkinResult, savedSkinsResult] = await Promise.allSettled([
         skinService.getActive(),
         skinService.list(),
       ]);
-      if (loadSequence !== loadSequenceRef.current) return;
+      if (!refreshGuardRef.current.isCurrent(loadSequence)) return;
 
-      activeSkinRef.current = nextSkin;
-      savedSkinsRef.current = nextSavedSkins;
-      setActiveSkin(nextSkin);
-      setSavedSkins(nextSavedSkins);
-      setRefreshVersion(version => version + 1);
-    } catch (error) {
-      if (loadSequence !== loadSequenceRef.current) return;
-      console.error('[Skin] Failed to load the active skin', error);
+      if (activeSkinResult.status === 'fulfilled') {
+        activeSkinRef.current = activeSkinResult.value;
+        setActiveSkin(activeSkinResult.value);
+        setRefreshVersion(version => version + 1);
+      } else {
+        console.error('[Skin] Failed to load the active skin', activeSkinResult.reason);
+      }
+
+      if (savedSkinsResult.status === 'fulfilled') {
+        savedSkinsRef.current = savedSkinsResult.value;
+        setSavedSkins(savedSkinsResult.value);
+      } else {
+        console.error('[Skin] Failed to load saved skins', savedSkinsResult.reason);
+      }
     } finally {
-      if (loadSequence === loadSequenceRef.current) setIsLoading(false);
+      if (refreshGuardRef.current.isCurrent(loadSequence)) setIsLoading(false);
     }
+  }, []);
+
+  const clearActiveSkin = useCallback(() => {
+    // Ignore any in-flight refresh that may still resolve with the skin that
+    // was active before a default-theme selection started.
+    refreshGuardRef.current.invalidate();
+    activeSkinRef.current = null;
+    setActiveSkin(null);
+    setRefreshVersion(version => version + 1);
   }, []);
 
   const enqueueAppearanceMutation = useCallback(<T,>(
@@ -165,6 +180,7 @@ export const SkinProvider: React.FC<React.PropsWithChildren> = ({ children }) =>
   const deactivate = useCallback((): Promise<void> => (
     enqueueAppearanceMutation(async () => {
       const previousSkin = activeSkinRef.current;
+      clearActiveSkin();
       try {
         await skinService.deactivate();
         await themeService.restoreDefaultTheme();
@@ -175,17 +191,18 @@ export const SkinProvider: React.FC<React.PropsWithChildren> = ({ children }) =>
         throw error;
       }
     })
-  ), [enqueueAppearanceMutation, refresh, restorePreviousAppearance]);
+  ), [clearActiveSkin, enqueueAppearanceMutation, refresh, restorePreviousAppearance]);
 
   const selectDefaultTheme = useCallback((
     selection: () => Promise<ThemeSelection>,
   ): Promise<ThemeSelection> => (
     enqueueAppearanceMutation(async () => {
       const previousSkin = activeSkinRef.current;
+      clearActiveSkin();
       try {
-        if (previousSkin) {
-          await skinService.deactivate();
-        }
+        // The persisted skin is authoritative. Always deactivate it even when
+        // the renderer is still loading and has not populated activeSkinRef.
+        await skinService.deactivate();
         const nextSelection = await selection();
         await refresh();
         return nextSelection;
@@ -195,7 +212,7 @@ export const SkinProvider: React.FC<React.PropsWithChildren> = ({ children }) =>
         throw error;
       }
     })
-  ), [enqueueAppearanceMutation, refresh, restorePreviousAppearance]);
+  ), [clearActiveSkin, enqueueAppearanceMutation, refresh, restorePreviousAppearance]);
 
   const selectThemeMode = useCallback((mode: ThemeMode): Promise<ThemeSelection> => (
     selectDefaultTheme(() => themeService.selectDefaultThemeMode(mode))
@@ -210,13 +227,14 @@ export const SkinProvider: React.FC<React.PropsWithChildren> = ({ children }) =>
       const wasActive = activeSkinRef.current?.id === skinId;
       await skinService.delete(skinId);
       if (wasActive) {
+        clearActiveSkin();
         await themeService.restoreDefaultTheme().catch((error) => {
           console.error('[Skin] Failed to restore the default theme after deletion', error);
         });
       }
       await refresh();
     })
-  ), [enqueueAppearanceMutation, refresh]);
+  ), [clearActiveSkin, enqueueAppearanceMutation, refresh]);
 
   useEffect(() => {
     void refresh();

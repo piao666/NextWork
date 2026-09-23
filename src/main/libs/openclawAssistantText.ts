@@ -106,6 +106,11 @@ export function extractOpenClawAssistantStreamText(payload: unknown): string {
   return chunks.join('\n').trim();
 }
 
+export function extractOpenClawAssistantStreamDelta(payload: unknown): string {
+  if (!isRecord(payload)) return '';
+  return typeof payload.delta === 'string' ? payload.delta : '';
+}
+
 export function extractOpenClawAssistantStreamParts(payload: unknown): { text: string; thinking: string } {
   const textChunks = collectTextChunks(payload);
   const thinkingChunks = collectThinkingChunks(payload);

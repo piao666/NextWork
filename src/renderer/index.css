@@ -295,12 +295,6 @@ body {
   margin-top: 20px;
 }
 
-[data-skin-sidebar] [role="treeitem"] {
-  width: calc(100% - 12px);
-  margin-left: 6px;
-  margin-right: 6px;
-}
-
 /* Custom scrollbar styles - cold modern */
 ::-webkit-scrollbar {
   width: 6px;
@@ -353,6 +347,24 @@ body {
 
 .scrollbar-hidden::-webkit-scrollbar {
   display: none;
+}
+
+.agent-sidebar-row-box {
+  box-sizing: border-box;
+  margin-left: 6px;
+  margin-right: 6px;
+  width: calc(100% - 12px);
+}
+
+.agent-sidebar-sticky-mask::after {
+  position: absolute;
+  right: 0;
+  bottom: -4px;
+  left: 0;
+  height: 4px;
+  pointer-events: none;
+  content: '';
+  background-color: var(--lobster-surface-raised);
 }
 
 .dreaming-scene-star {

@@ -108,7 +108,7 @@ test('错误前找不到用户消息时重试载荷为空', () => {
   expect(result?.retryPayload.selectedTextSnippets).toBeUndefined();
 });
 
-test('重试会带回上一条用户消息的图片与选文', () => {
+test('重试会带回上一条用户消息的能力选择、图片与选文', () => {
   const attachment = { name: 'shot.png', mimeType: 'image/png', base64Data: 'AAAA' };
   const snippet = { id: 's1', text: '选中的那段话', createdAt: 1 };
   const result = resolveActiveCoworkError([
@@ -116,12 +116,19 @@ test('重试会带回上一条用户消息的图片与选文', () => {
       id: 'u1',
       type: 'user',
       content: '看看这张图',
-      metadata: { imageAttachments: [attachment], selectedTextSnippets: [snippet] },
+      metadata: {
+        skillIds: ['skin-creator'],
+        kitIds: ['ai-skin-designer'],
+        imageAttachments: [attachment],
+        selectedTextSnippets: [snippet],
+      },
     }),
     idleTimeoutError('e1'),
   ]);
 
   expect(result?.retryPrompt).toBe('看看这张图');
+  expect(result?.retryPayload.skillIds).toEqual(['skin-creator']);
+  expect(result?.retryPayload.kitIds).toEqual(['ai-skin-designer']);
   expect(result?.retryPayload.imageAttachments).toEqual([attachment]);
   expect(result?.retryPayload.selectedTextSnippets).toEqual([snippet]);
 });

@@ -1171,7 +1171,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
               }}
               className={`rounded-lg px-3 py-1 text-xs font-medium transition-colors border dark:rounded-[6px] dark:text-[13px] ${
                 activeMarketTag === 'all'
-                  ? 'bg-[#294AFB] text-white border-[#294AFB]'
+                  ? 'border-primary bg-primary text-primary-foreground'
                   : 'dark:bg-[#1B1D27] border-[#E5E7EB] dark:border-[#242731] text-[#6B6B6B] dark:text-[#8B8FA4] hover:text-foreground'
               }`}
             >
@@ -1193,7 +1193,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
                 }}
                 className={`rounded-lg px-3 py-1 text-xs font-medium transition-colors border dark:rounded-[6px] dark:text-[13px] ${
                   activeMarketTag === tag.id
-                    ? 'bg-[#294AFB] text-white border-[#294AFB]'
+                    ? 'border-primary bg-primary text-primary-foreground'
                     : 'dark:bg-[#1B1D27] border-[#E5E7EB] dark:border-[#242731] text-[#6B6B6B] dark:text-[#8B8FA4] hover:text-foreground'
                 }`}
               >
@@ -1284,7 +1284,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
                     className={`w-9 h-5 rounded-full flex items-center transition-colors flex-shrink-0 ${
                       readOnly ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
                     } ${
-                      skill.enabled ? 'bg-[#294AFB]' : 'bg-gray-400 dark:bg-gray-600'
+                      skill.enabled ? 'bg-primary' : 'bg-gray-400 dark:bg-gray-600'
                     }`}
                     onClick={(e) => { e.stopPropagation(); if (!readOnly) handleToggleSkill(skill.id); }}
                   >
@@ -1601,7 +1601,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
                     type="button"
                     onClick={() => handleInstallMarketplaceSkill(selectedMarketplaceSkill)}
                     disabled={installingSkillId !== null}
-                    className="w-full py-2.5 rounded-xl bg-[#294AFB] text-white text-sm font-medium hover:bg-[#1E3FD9] transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-1.5"
+                    className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-primary py-2.5 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     {installingSkillId === selectedMarketplaceSkill.id ? i18nService.t('skillInstalling') : i18nService.t('skillInstall')}
                   </button>
@@ -1728,7 +1728,7 @@ const [activeTab, setActiveTab] = useState<SkillTab>('marketplace');
                 className={`w-9 h-5 rounded-full flex items-center transition-colors flex-shrink-0 ${
                   readOnly ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
                 } ${
-                  selectedSkill.enabled ? 'bg-[#294AFB]' : 'bg-gray-400 dark:bg-gray-600'
+                  selectedSkill.enabled ? 'bg-primary' : 'bg-gray-400 dark:bg-gray-600'
                 }`}
                 onClick={() => {
                   if (readOnly) return;

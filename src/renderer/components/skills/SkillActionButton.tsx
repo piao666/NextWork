@@ -17,7 +17,7 @@ const variantClass: Record<SkillActionVariant, string> = {
   upgrade:
     'border border-emerald-500/30 bg-emerald-500/10 text-emerald-600 hover:bg-emerald-500/20 dark:text-emerald-400 transition-colors disabled:opacity-50 disabled:cursor-not-allowed gap-1 px-[8px] py-[5px]',
   install:
-    'bg-[#294AFB]/[0.12] dark:bg-surface hover:bg-[#294AFB] dark:hover:bg-[#294AFB] text-[#294AFB] hover:text-white dark:border dark:border-[#294AFB] transition-colors disabled:opacity-50 disabled:cursor-not-allowed gap-[2px] px-[8px] py-[5px]',
+    'border border-primary bg-primary/10 text-primary transition-colors hover:bg-primary hover:text-primary-foreground disabled:cursor-not-allowed disabled:opacity-50 gap-[2px] px-[8px] py-[5px]',
   installed: 'text-green-600 dark:text-green-400 bg-green-500/10 gap-1 px-[8px] py-[5px]',
 };
 

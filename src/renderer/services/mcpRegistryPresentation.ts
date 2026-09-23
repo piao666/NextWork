@@ -73,6 +73,26 @@ export function mergeMarketplaceRegistry(
   return merged;
 }
 
+export interface InitialMarketplacePresentation {
+  registry: McpRegistryEntry[];
+  isResolved: boolean;
+}
+
+/**
+ * Use the last successful marketplace response for the first render. When no
+ * cache exists, local app-managed entries remain available but the market
+ * count stays unresolved until the remote request finishes.
+ */
+export function buildInitialMarketplacePresentation(
+  cachedRegistry: McpRegistryEntry[] | null,
+  localRegistry: McpRegistryEntry[],
+): InitialMarketplacePresentation {
+  return {
+    registry: mergeMarketplaceRegistry(cachedRegistry ?? [], localRegistry),
+    isResolved: cachedRegistry !== null,
+  };
+}
+
 export function buildInstalledMcpItems(
   servers: McpServerConfig[],
   registry: McpRegistryEntry[],

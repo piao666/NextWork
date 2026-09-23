@@ -7,6 +7,7 @@ import { mcpCategories,mcpRegistry } from '../../data/mcpRegistry';
 import { i18nService } from '../../services/i18n';
 import { mcpService } from '../../services/mcp';
 import {
+  buildInitialMarketplacePresentation,
   buildInstalledMcpItems,
   McpInstalledItem,
   mergeMarketplaceRegistry,
@@ -150,10 +151,28 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
     }
   }, []);
   const [activeCategory, setActiveCategory] = useState('all');
-  const [dynamicRegistry, setDynamicRegistry] = useState<McpRegistryEntry[]>(() =>
-    mergeMarketplaceRegistry(mcpRegistry, mcpRegistry),
+  const [cachedMarketplace] = useState(() => mcpService.getCachedMarketplace());
+  const [initialMarketplace] = useState(() => buildInitialMarketplacePresentation(
+    cachedMarketplace?.registry ?? null,
+    mcpRegistry,
+  ));
+  const [dynamicRegistry, setDynamicRegistry] = useState<McpRegistryEntry[]>(initialMarketplace.registry);
+  const [isMarketplaceResolved, setIsMarketplaceResolved] = useState(initialMarketplace.isResolved);
+  const [dynamicCategories, setDynamicCategories] = useState<ReadonlyArray<{ id: string; key: string; name_zh?: string; name_en?: string }>>(() =>
+    cachedMarketplace
+      ? [
+        { id: 'all', key: 'mcpCategoryAll' },
+        ...cachedMarketplace.categories
+          .filter(category => category.id !== 'all')
+          .map(category => ({
+            id: category.id,
+            key: '',
+            name_zh: category.name_zh,
+            name_en: category.name_en,
+          })),
+      ]
+      : mcpCategories,
   );
-  const [dynamicCategories, setDynamicCategories] = useState<ReadonlyArray<{ id: string; key: string; name_zh?: string; name_en?: string }>>(mcpCategories);
   const currentLanguage = i18nService.getLanguage();
 
   useEffect(() => {
@@ -194,6 +213,7 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
       const result = await mcpService.fetchMarketplace();
       if (!isActive || !result) return;
       setDynamicRegistry(mergeMarketplaceRegistry(result.registry, mcpRegistry));
+      setIsMarketplaceResolved(true);
       const cats: Array<{ id: string; key: string; name_zh?: string; name_en?: string }> = [
         { id: 'all', key: 'mcpCategoryAll' },
         ...result.categories
@@ -859,8 +879,8 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
    * Main process broadcasts syncStart/syncDone after server config changes.
    */
   const marketplaceCount = useMemo(
-    () => dynamicRegistry.length,
-    [dynamicRegistry]
+    () => isMarketplaceResolved ? dynamicRegistry.length : null,
+    [dynamicRegistry, isMarketplaceResolved]
   );
 
   const customCount = useMemo(
@@ -970,7 +990,7 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
             className={tabClass('marketplace')}
           >
             {i18nService.t('mcpMarketplace')}
-            {marketplaceCount > 0 && (
+            {marketplaceCount !== null && marketplaceCount > 0 && (
               <span className="ml-1.5 rounded-full bg-surface-raised px-1.5 py-0.5 text-[10px] font-medium text-secondary">
                 {marketplaceCount}
               </span>

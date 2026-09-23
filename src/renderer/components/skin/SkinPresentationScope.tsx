@@ -1,9 +1,16 @@
 import './skinPresentation.css';
 
-import React, { type CSSProperties } from 'react';
+import React, { type CSSProperties,useEffect, useRef, useState } from 'react';
 
 import type { SkinPresentation } from '../../../shared/skin/presentation';
 import { useSkin } from '../../providers/SkinProvider';
+import { ThemeServiceEvent } from '../../services/theme';
+import {
+  isSkinPresentationSuppressed,
+  type SkinPresentationSuppression,
+  suppressActiveSkinPresentation,
+  synchronizeSkinPresentationSuppression,
+} from './skinPresentationSuppression';
 
 type SkinPresentationStyle = CSSProperties & Record<`--lobster-skin-${string}`, string>;
 
@@ -34,7 +41,37 @@ const SkinPresentationScope: React.FC<SkinPresentationScopeProps> = ({
   ...props
 }) => {
   const { activeSkin } = useSkin();
-  const presentation = enabled ? activeSkin?.presentation : undefined;
+  const activeSkinId = activeSkin?.id ?? null;
+  const [suppression, setSuppression] = useState<SkinPresentationSuppression>({
+    activeSkinId,
+    suppressedSkinId: null,
+  });
+  const activeSkinIdRef = useRef(activeSkinId);
+  activeSkinIdRef.current = activeSkinId;
+
+  // A default-theme selection can finish before the skin IPC refresh reaches
+  // this provider. Suppress the old presentation immediately so stale skin
+  // colors cannot remain on the shell during that handoff.
+  useEffect(() => {
+    const handleDefaultThemeChanged = () => {
+      if (!activeSkinIdRef.current) return;
+      setSuppression(state => suppressActiveSkinPresentation({
+        ...state,
+        activeSkinId: activeSkinIdRef.current,
+      }));
+    };
+
+    window.addEventListener(ThemeServiceEvent.DefaultChanged, handleDefaultThemeChanged);
+    return () => window.removeEventListener(ThemeServiceEvent.DefaultChanged, handleDefaultThemeChanged);
+  }, []);
+
+  useEffect(() => {
+    setSuppression(state => synchronizeSkinPresentationSuppression(state, activeSkinId));
+  }, [activeSkinId]);
+
+  const presentation = enabled && !isSkinPresentationSuppressed(suppression)
+    ? activeSkin?.presentation
+    : undefined;
 
   return (
     <div

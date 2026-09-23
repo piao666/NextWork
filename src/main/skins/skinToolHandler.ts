@@ -1,3 +1,4 @@
+import { ProtectedBrandPhrase } from '../../shared/branding/protectedBrandPhrases';
 import {
   SKIN_ASSET_SLOTS,
   type SkinAssetSlot,
@@ -62,7 +63,7 @@ export function createSkinToolHandler(
     );
     if (!workflowAllowed) {
       return errorResult(
-        'Skin management is available only inside the AI Skin Designer workflow.',
+        `Skin management is available only inside the ${ProtectedBrandPhrase.SkinKitEn} workflow.`,
         'workflow_not_allowed',
       );
     }

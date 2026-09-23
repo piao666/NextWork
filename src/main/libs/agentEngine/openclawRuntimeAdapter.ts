@@ -106,7 +106,11 @@ import {
 import type { SubagentMessageStore } from '../../subagentMessageStore';
 import type { SubagentRunStore } from '../../subagentRunStore';
 import { setCoworkProxySessionId } from '../coworkOpenAICompatProxy';
-import { extractOpenClawAssistantStreamParts,extractOpenClawAssistantStreamText } from '../openclawAssistantText';
+import {
+  extractOpenClawAssistantStreamDelta,
+  extractOpenClawAssistantStreamParts,
+  extractOpenClawAssistantStreamText,
+} from '../openclawAssistantText';
 import {
   buildManagedSessionKey,
   extractAgentIdFromKey,
@@ -930,6 +934,8 @@ type ActiveTurn = {
   lastCommittedAssistantMessageId?: string | null;
   currentAssistantSegmentText: string;
   currentText: string;
+  /** Untrimmed assistant buffer used to accumulate OpenClaw delta-only events. */
+  agentAssistantRawText: string;
   /** Highest text length from agent assistant events (immune to chat delta noise). */
   agentAssistantTextLength: number;
   /**
@@ -2966,7 +2972,9 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   /** Throttle state for messageUpdate IPC emissions during streaming */
   private lastMessageUpdateEmitTime: Map<string, number> = new Map();
   private pendingMessageUpdateTimer: Map<string, ReturnType<typeof setTimeout>> = new Map();
-  private static readonly MESSAGE_UPDATE_THROTTLE_MS = 200;
+  // Keep renderer updates frequent enough to preserve a visibly smooth answer
+  // stream. SQLite writes remain separately throttled at 250ms below.
+  private static readonly MESSAGE_UPDATE_THROTTLE_MS = 50;
 
   /** Throttle state for SQLite store writes during streaming */
   private lastStoreUpdateTime: Map<string, number> = new Map();
@@ -6678,6 +6686,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       lastCommittedAssistantMessageId: null,
       currentAssistantSegmentText: '',
       currentText: '',
+      agentAssistantRawText: '',
       agentAssistantTextLength: 0,
       hasSeenAgentAssistantStream: false,
       currentContentText: '',
@@ -9026,9 +9035,6 @@ this.logAssistantModelLabel(
       if (diagnostic) {
         logThinkingDiagnostic(diagnostic);
       }
-      // Process assistant text updates here (before handleAgentEvent) because
-      // handleAgentEvent may enqueue events when sessionId mapping isn't ready.
-      this.processAgentAssistantText(event.payload);
       this.handleAgentEvent(event.payload, event.seq);
       return;
     }
@@ -9420,6 +9426,14 @@ this.logAssistantModelLabel(
         return;
       }
       this.lastAgentSeqByRunId.set(runId, seq);
+    }
+
+    // Resolve the turn before processing assistant text. Processing this in
+    // handleGatewayEvent (before the run/session mapping above) can drop the
+    // first delta when the gateway's run id arrives before the session mapping.
+    // The assistant branch below is the single processing point for each event.
+    if (stream === 'assistant') {
+      this.processAgentAssistantText(agentPayload);
     }
 
     if (stream !== 'lifecycle' || lifecyclePhase !== AgentLifecyclePhase.End) {
@@ -10844,7 +10858,8 @@ this.logAssistantModelLabel(
       parts.text = parts.text || fallback.text;
       parts.thinking = parts.thinking || fallback.thinking;
     }
-    const text = parts.text || extractOpenClawAssistantStreamText(p);
+    const rawDelta = extractOpenClawAssistantStreamDelta(dataField)
+      || extractOpenClawAssistantStreamDelta(p);
 
     const runId = typeof p.runId === 'string' ? p.runId.trim() : '';
     const sessionKey = typeof p.sessionKey === 'string' ? p.sessionKey.trim() : '';
@@ -10869,6 +10884,20 @@ this.logAssistantModelLabel(
       }
     }
     const turn = sessionId ? this.activeTurns.get(sessionId) : undefined;
+
+    let text = parts.text || extractOpenClawAssistantStreamText(p);
+    if (turn) {
+      if (text) {
+        turn.agentAssistantRawText = typeof dataField.text === 'string'
+          ? dataField.text
+          : text;
+      } else if (rawDelta) {
+        turn.agentAssistantRawText += rawDelta;
+        const accumulated = extractOpenClawAssistantStreamParts({ text: turn.agentAssistantRawText });
+        text = accumulated.text;
+        parts.thinking = parts.thinking || accumulated.thinking;
+      }
+    }
 
     // Sync thinking message if thinking content is available
     if (parts.thinking && turn && sessionId) {
@@ -10898,6 +10927,7 @@ this.logAssistantModelLabel(
     if (isHeartbeatAckText(text) || isSilentReplyText(text)) {
       turn.currentText = text;
       turn.currentAssistantSegmentText = '';
+      turn.agentAssistantRawText = '';
       if (turn.assistantMessageId) {
         this.deleteAssistantMessage(sessionId, turn.assistantMessageId);
         turn.assistantMessageId = null;
@@ -10907,6 +10937,7 @@ this.logAssistantModelLabel(
     if (isSilentReplyPrefixText(text)) {
       turn.currentText = text;
       turn.currentAssistantSegmentText = '';
+      turn.agentAssistantRawText = '';
       if (turn.assistantMessageId) {
         this.deleteAssistantMessage(sessionId, turn.assistantMessageId);
         turn.assistantMessageId = null;
@@ -11009,6 +11040,7 @@ this.logAssistantModelLabel(
 
     turn.assistantMessageId = null;
     turn.currentAssistantSegmentText = '';
+    turn.agentAssistantRawText = '';
     turn.hasSeenAgentAssistantStream = false;
     turn.chatDeltaOverwriteSkipLogged = false;
 
@@ -11097,6 +11129,13 @@ this.logAssistantModelLabel(
       // (e.g. split before tool) until a new assistant segment begins.
       if (!turn.hasSeenAgentAssistantStream) {
         turn.currentAssistantSegmentText = segmentText;
+        this.throttledStoreUpdateMessage(
+          sessionId,
+          turn.assistantMessageId,
+          segmentText,
+          { isStreaming: true, isFinal: false },
+        );
+        this.throttledEmitMessageUpdate(sessionId, turn.assistantMessageId, segmentText);
       } else if (!turn.chatDeltaOverwriteSkipLogged) {
         turn.chatDeltaOverwriteSkipLogged = true;
         console.debug('[OpenClawRuntime] skipping further chat.delta segment overwrite; agent stream owns this assistant segment until split');
@@ -14105,6 +14144,7 @@ this.logAssistantModelLabel(
       committedAssistantText: '',
       currentAssistantSegmentText: '',
       currentText: '',
+      agentAssistantRawText: '',
       agentAssistantTextLength: 0,
       hasSeenAgentAssistantStream: false,
       currentContentText: '',

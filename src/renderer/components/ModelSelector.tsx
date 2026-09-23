@@ -73,7 +73,7 @@ const DROPDOWN_MIN_HEIGHT = 180;
 const HOVER_CARD_WIDTH = 240;
 const HOVER_CARD_GAP = 8;
 const HOVER_CARD_VIEWPORT_MARGIN = 8;
-const MODEL_ICON_CLASS_NAME = 'h-[18px] w-[18px]';
+const MODEL_ICON_CLASS_NAME = 'h-4 w-4';
 
 export const ModelSelectorGroup = {
   Server: 'server',
@@ -764,7 +764,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
             aria-disabled="true"
             className={`flex min-w-0 items-center overflow-hidden text-foreground transition-colors disabled:cursor-wait disabled:opacity-70 ${triggerClassName}`}
           >
-            <span className="flex h-[18px] w-[18px] shrink-0 items-center justify-center text-secondary">
+            <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center text-secondary [&_svg]:h-3.5 [&_svg]:w-3.5">
               {renderProviderIcon(selectedModel)}
             </span>
             <span className={`${triggerTextClassName} min-w-0 truncate`}>{selectedModel.name}</span>
@@ -1190,11 +1190,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     );
   };
 
-  // Auto 模式行位于下拉顶部；右侧开关常显，on/off 两态都看得见。
-  // 曾经写成「只在 on 时渲染 CheckIcon」：OFF 态右侧整块空着，用户以为开关
-  // 没了 —— 偏偏手选模型失效（"当前模型已不可用，请重新选择"）时用户会打开
-  // 下拉找回 auto 的入口，看到的就是一个没有开关的行。开关样式与数字员工/IM
-  // 机器人的 renderIMToggle（AgentsView.tsx）一致。
+  // Auto 模式行位于下拉顶部；与普通模型选项一致，仅在选中时显示确认标记。
   const renderAutoSwitchRow = () => autoSwitch && (
     <button
       type="button"
@@ -1212,18 +1208,9 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
         />
         <span className="min-w-0 truncate">{i18nService.t('modelAutoModeLabel')}</span>
       </span>
-      <span
-        aria-hidden="true"
-        className={`relative h-5 w-9 shrink-0 rounded-full transition-colors ${
-          autoSwitch.on ? 'bg-[#294AFB]' : 'bg-gray-300 dark:bg-gray-600'
-        }`}
-      >
-        <span
-          className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition-transform ${
-            autoSwitch.on ? 'translate-x-4' : 'translate-x-0.5'
-          }`}
-        />
-      </span>
+      {autoSwitch.on && (
+        <CheckIcon className="h-4 w-4 shrink-0 text-[#7C3AED]" strokeWidth={2.5} aria-hidden="true" />
+      )}
     </button>
   );
 
@@ -1295,17 +1282,17 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
         style={triggerMaxWidth != null ? { maxWidth: triggerMaxWidth } : undefined}
       >
         {(selectedModel?.iconUrl || selectedModel?.iconUrlDark) && (
-          <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+          <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center">
             <img
               src={selectedModel.iconUrl || selectedModel.iconUrlDark}
               alt={selectedModel.name}
-              className="h-5 w-5 rounded-full object-cover dark:hidden"
+              className="h-3.5 w-3.5 rounded-full object-cover dark:hidden"
             />
             <img
               src={selectedModel.iconUrlDark || selectedModel.iconUrl}
               alt=""
               aria-hidden="true"
-              className={`hidden h-5 w-5 rounded-full object-cover dark:block ${!selectedModel.iconUrlDark && needsDarkInvert(selectedModel) ? 'brightness-0 invert' : ''}`}
+              className={`hidden h-3.5 w-3.5 rounded-full object-cover dark:block ${!selectedModel.iconUrlDark && needsDarkInvert(selectedModel) ? 'brightness-0 invert' : ''}`}
             />
           </span>
         )}

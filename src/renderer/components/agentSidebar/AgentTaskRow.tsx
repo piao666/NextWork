@@ -11,6 +11,7 @@ import {
   getIMSessionPlatformLabel,
   getIMSessionPlatformLogo,
 } from '../cowork/imSessionDisplay';
+import AliTaskErrorIcon from '../icons/AliTaskErrorIcon';
 import ClockIcon from '../icons/ClockIcon';
 import EditIcon from '../icons/EditIcon';
 import EllipsisHorizontalIcon from '../icons/EllipsisHorizontalIcon';
@@ -275,10 +276,10 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
 
   return (
     <div
-      className={`group relative -ml-[6px] flex w-[calc(100%+12px)] items-center gap-2 rounded-lg ${
+      className={`agent-sidebar-row-box group relative flex items-center gap-1.5 rounded-md ${
         isActivityRow ? 'min-h-[48px] py-1.5' : 'h-[30px]'
       } ${
-        isBatchMode ? 'pl-4' : isActivityRow ? 'pl-3.5' : 'pl-[30px]'
+        isBatchMode ? 'pl-1' : 'pl-6'
       } ${isActivityRow ? 'pr-2.5' : 'pr-2.5'} text-sm font-normal transition-colors ${
         isSelectionDisabled
           ? 'cursor-default text-foreground/30'
@@ -301,7 +302,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
         && !isRenaming
         && (showRunningStatus || showCompletedStatus || showErrorStatus) && (
         <span
-          className="absolute left-[7px] top-1/2 inline-flex h-4 w-4 -translate-y-1/2 items-center justify-center"
+          className="absolute left-1 top-1/2 inline-flex h-3.5 w-3.5 -translate-y-1/2 items-center justify-center"
           title={statusLabel}
           aria-label={statusLabel}
         >
@@ -318,9 +319,8 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
             <span className="h-[7px] w-[7px] rounded-full bg-[#179958]" aria-hidden="true" />
           )}
           {showErrorStatus && (
-            <i
-              className="iconfont icon-a-icon_renwu_error inline-flex h-3.5 w-3.5 items-center justify-center rounded-full border border-[#F00E0E] text-[#F00E0E]"
-              style={{ fontSize: 10, lineHeight: 1 }}
+            <AliTaskErrorIcon
+              className="h-3.5 w-3.5 text-[#F00E0E]"
               aria-hidden="true"
             />
           )}
@@ -361,7 +361,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
         <>
           {task.isScheduledTask && (
             <span
-              className={`inline-flex h-4 w-4 shrink-0 items-center justify-center ${
+              className={`absolute left-1 top-1/2 inline-flex h-3.5 w-3.5 -translate-y-1/2 items-center justify-center ${
                 isSelectionDisabled ? 'text-foreground/30' : 'text-secondary'
               }`}
               role="img"
@@ -373,7 +373,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
           )}
           {imPlatformLogo && imPlatformLabel && (
             <span
-              className="inline-flex h-4 w-4 shrink-0 items-center justify-center"
+              className="absolute left-1 top-1/2 inline-flex h-3.5 w-3.5 -translate-y-1/2 items-center justify-center"
               role="img"
               title={imPlatformLabel}
               aria-label={imPlatformLabel}
@@ -388,7 +388,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
           )}
           {isActivityRow && task.indicator === AgentSidebarIndicator.Running && (
             <span
-              className="inline-flex h-3 w-3 shrink-0 items-center justify-center"
+              className="absolute left-1 top-1/2 inline-flex h-3.5 w-3.5 -translate-y-1/2 items-center justify-center"
               title={indicatorLabel}
               aria-label={indicatorLabel}
             >

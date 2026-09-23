@@ -1394,6 +1394,7 @@ const Settings: React.FC<SettingsProps> = ({
   const {
     activeSkin,
     isAppearanceChanging,
+    isLoading: isSkinLoading,
     selectThemeById,
     selectThemeMode,
   } = useSkin();
@@ -4405,7 +4406,7 @@ const Settings: React.FC<SettingsProps> = ({
                 key={mode}
                 type="button"
                 onClick={() => void handleThemeModeSelection(mode)}
-                disabled={isAppearanceChanging}
+                disabled={isSkinLoading || isAppearanceChanging}
                 className="flex flex-col items-center rounded-xl border-2 p-3 transition-colors cursor-pointer disabled:cursor-wait disabled:opacity-60"
                 style={{
                   borderColor: isSelected ? 'var(--lobster-primary)' : 'var(--lobster-border)',
@@ -4514,7 +4515,7 @@ const Settings: React.FC<SettingsProps> = ({
                 key={t.meta.id}
                 type="button"
                 onClick={() => void handleThemeIdSelection(t.meta.id)}
-                disabled={isAppearanceChanging}
+                disabled={isSkinLoading || isAppearanceChanging}
                 className="flex flex-col items-center rounded-xl border-2 p-2 transition-colors cursor-pointer disabled:cursor-wait disabled:opacity-60"
                 style={{
                   borderColor: isSelected ? 'var(--lobster-primary)' : 'var(--lobster-border)',

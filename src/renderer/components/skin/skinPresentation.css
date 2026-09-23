@@ -71,7 +71,7 @@ html:not(.dark)
     [data-skin-management-frame="true"],
     [data-skin-management-page="true"]
   ) {
-  background-color: #ffffff !important;
+  background-color: var(--lobster-background) !important;
 }
 
 [data-skin-presentation="immersive_shell"] [data-skin-management-toolbar="true"] {
@@ -110,8 +110,12 @@ html:not(.dark)
 }
 
 [data-skin-presentation="immersive_shell"] [data-skin-sidebar] [data-skin-sidebar-section] {
-  background: transparent !important;
+  background: var(--lobster-skin-panel) !important;
   color: var(--lobster-skin-foreground);
+}
+
+[data-skin-presentation="immersive_shell"] [data-skin-sidebar] .agent-sidebar-sticky-mask::after {
+  background-color: var(--lobster-skin-panel) !important;
 }
 
 [data-skin-presentation="immersive_shell"] [data-skin-sidebar] [data-skin-sidebar-section] button {
@@ -120,12 +124,6 @@ html:not(.dark)
 
 [data-skin-presentation="immersive_shell"] [data-skin-sidebar] [data-skin-sidebar-section] button:hover {
   background-color: color-mix(in srgb, var(--lobster-skin-accent) 12%, transparent) !important;
-}
-
-[data-skin-presentation="immersive_shell"] [data-skin-sidebar] [data-skin-agent-selected="true"] {
-  background-color: color-mix(in srgb, var(--lobster-skin-accent) 20%, var(--lobster-skin-panel)) !important;
-  color: var(--lobster-skin-foreground) !important;
-  box-shadow: inset 2px 0 var(--lobster-skin-accent);
 }
 
 [data-skin-presentation="immersive_shell"]

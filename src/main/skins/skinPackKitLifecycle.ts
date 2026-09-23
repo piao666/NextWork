@@ -1,3 +1,4 @@
+import { ProtectedBrandPhrase } from '../../shared/branding/protectedBrandPhrases';
 import type { InstalledKitRecord } from '../../shared/kit/constants';
 import { KitStoreKey } from '../../shared/kit/constants';
 import {
@@ -143,7 +144,7 @@ export function createSkinPackKitLifecycle(
       return undefined;
     }
     if (request.bundleUrl !== SkinPackKitBundle.BuiltIn) {
-      throw new Error('AI Skin Designer kit bundle URL does not match the built-in catalog entry');
+      throw new Error(`${ProtectedBrandPhrase.SkinKitEn} kit bundle URL does not match the built-in catalog entry`);
     }
 
     return withPausedSkillWatcher(async (skillManager) => {
@@ -164,7 +165,7 @@ export function createSkinPackKitLifecycle(
         expectedImpact: OpenClawConfigImpact.Sync,
       });
       if (!syncResult.success) {
-        throw new Error(syncResult.error || 'OpenClaw config sync failed after AI Skin Designer install');
+        throw new Error(syncResult.error || `OpenClaw config sync failed after ${ProtectedBrandPhrase.SkinKitEn} install`);
       }
 
       console.log(`[SkinPackKit] Kit installed with bundled skill: ${SkinPackSkillId.BuiltIn}`);
@@ -198,7 +199,7 @@ export function createSkinPackKitLifecycle(
         expectedImpact: OpenClawConfigImpact.Sync,
       });
       if (!syncResult.success) {
-        throw new Error(syncResult.error || 'OpenClaw config sync failed after AI Skin Designer uninstall');
+        throw new Error(syncResult.error || `OpenClaw config sync failed after ${ProtectedBrandPhrase.SkinKitEn} uninstall`);
       }
 
       console.log('[SkinPackKit] Kit uninstalled successfully');

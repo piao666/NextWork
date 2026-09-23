@@ -793,6 +793,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     selectedTextSnippets?: CoworkSelectedTextSnippet[],
     browserAnnotations?: CoworkBrowserAnnotationMessageBatch[],
     collaborationMode: CoworkCollaborationModeType = CoworkCollaborationMode.Default,
+    capabilitySelectionOverride?: { skillIds: string[]; kitIds: string[] },
   ): Promise<boolean | void> => {
     console.log('[CoworkView] handleStartSession: imageAttachments diagnosis', {
       hasImageAttachments: !!imageAttachments,
@@ -851,8 +852,8 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       const now = Date.now();
 
       // Capture active skill IDs and kit IDs before clearing them
-      const sessionSkillIds = [...activeSkillIds];
-      const sessionKitIds = [...activeKitIds];
+      const sessionSkillIds = [...(capabilitySelectionOverride?.skillIds ?? activeSkillIds)];
+      const sessionKitIds = [...(capabilitySelectionOverride?.kitIds ?? activeKitIds)];
 
       const {
         directSkillIds,
@@ -1100,6 +1101,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     selectedTextSnippets?: CoworkSelectedTextSnippet[],
     browserAnnotations?: CoworkBrowserAnnotationMessageBatch[],
     collaborationMode: CoworkCollaborationModeType = CoworkCollaborationMode.Default,
+    capabilitySelectionOverride?: { skillIds: string[]; kitIds: string[] },
   ) => {
     if (!currentSession) return false;
     // Prevent duplicate submissions
@@ -1116,8 +1118,8 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     }
     try {
       // Capture active skill IDs and kit IDs before clearing
-      const sessionSkillIds = [...activeSkillIds];
-      const sessionKitIds = [...activeKitIds];
+      const sessionSkillIds = [...(capabilitySelectionOverride?.skillIds ?? activeSkillIds)];
+      const sessionKitIds = [...(capabilitySelectionOverride?.kitIds ?? activeKitIds)];
 
       const {
         directSkillIds,
@@ -1196,6 +1198,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
               selectedTextSnippets,
               browserAnnotations,
               collaborationMode,
+              capabilitySelectionOverride,
             );
             console.log(`[CoworkDirect] promotion finished at +${Date.now() - promoteStartedAtMs}ms ok=${Boolean(promoted)}`);
             if (promoted) {
@@ -1247,6 +1250,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
           selectedTextSnippets,
           browserAnnotations,
           collaborationMode,
+          capabilitySelectionOverride,
         ));
       }
 

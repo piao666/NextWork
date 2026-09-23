@@ -769,6 +769,7 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
   splitTriggers = false,
   onOpenChange,
 }) => {
+  const useSeparateModelList = splitTriggers || menuEntry;
   const dispatch = useDispatch();
   const [isOpen, setIsOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<'image' | 'video'>('image');
@@ -776,6 +777,7 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
   const [loadError, setLoadError] = useState<string | null>(null);
   const dropdownRef = useRef<HTMLDivElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
+  const menuEntryRef = useRef<HTMLDivElement>(null);
   const splitTriggerRef = useRef<HTMLDivElement>(null);
   const [hoveredModel, setHoveredModel] = useState<MediaModel | null>(null);
   const [hoverCardStyle, setHoverCardStyle] = useState<React.CSSProperties>({});
@@ -903,6 +905,7 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
     const handleClickOutside = (e: MouseEvent) => {
       if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node) &&
           buttonRef.current && !buttonRef.current.contains(e.target as Node) &&
+          (!menuEntryRef.current || !menuEntryRef.current.contains(e.target as Node)) &&
           (!splitTriggerRef.current || !splitTriggerRef.current.contains(e.target as Node))) {
         setIsOpen(false);
       }
@@ -1074,12 +1077,12 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
       if (!dropdownEl) return;
       const dropdownRect = dropdownEl.getBoundingClientRect();
       const spaceRight = window.innerWidth - dropdownRect.right;
-      const cardWidth = splitTriggers ? 240 : 280;
+      const cardWidth = useSeparateModelList ? 240 : 280;
       const style: React.CSSProperties = {
         position: 'fixed',
         zIndex: 10001,
       };
-      const cardHeight = splitTriggers ? 144 : 300;
+      const cardHeight = useSeparateModelList ? 144 : 300;
       if (itemRect.top + cardHeight > window.innerHeight) {
         style.bottom = 8;
       } else {
@@ -1118,7 +1121,7 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
       menuEntryCloseTimerRef.current = null;
       // 弹层高度已固定（图片/视频同高），点 tab 不会收缩、也不会有假 mouseleave，
       // 这里只需纯 hover 语义：仍停在弹层/菜单行上就不关，离开就关。
-      const rowEl = buttonRef.current;
+      const rowEl = menuEntryRef.current ?? buttonRef.current;
       const dropdownEl = dropdownRef.current;
       const rowHover = !!rowEl?.matches(':hover');
       const dropdownHover = !!dropdownEl?.matches(':hover');
@@ -1152,7 +1155,7 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
     const imageIoPricingRows = getImageIoPricingRows(hoveredModel);
     const tokenBillingEstimateNotes = getTokenBillingEstimateNotes(hoveredModel);
 
-    if (splitTriggers) {
+    if (useSeparateModelList) {
       const multiplier = hoveredModel.unitCredits ?? hoveredModel.price;
       return createPortal(
         <div
@@ -1409,7 +1412,7 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
     return (
       <>
         {/* auto 模式提示行：媒体模型自主选择中（列表只读，勾的是平台默认） */}
-        {autoModelMode && !splitTriggers && (
+        {autoModelMode && !useSeparateModelList && (
           <div className="flex items-center gap-2 border-b border-border/60 bg-surface-raised/60 px-3 py-2 text-[12px] leading-4 text-secondary">
             <svg
               aria-hidden="true"
@@ -1429,7 +1432,7 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
           </div>
         )}
         {/* Tabs */}
-        {!splitTriggers && (
+        {!useSeparateModelList && (
           <div className="border-b border-border/60 p-2">
             <div className="flex rounded-lg bg-surface-raised p-0.5" role="tablist">
             <button
@@ -1464,8 +1467,8 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
 
         {/* Model List */}
         <div
-          className={splitTriggers ? 'overflow-x-hidden overflow-y-auto' : 'overflow-y-auto px-2 py-1'}
-          style={splitTriggers ? undefined : { height: MEDIA_MODEL_LIST_HEIGHT }}
+          className={useSeparateModelList ? 'overflow-x-hidden overflow-y-auto' : 'overflow-y-auto px-2 py-1'}
+          style={useSeparateModelList ? undefined : { height: MEDIA_MODEL_LIST_HEIGHT }}
         >
           {isLoading ? (
             <div className="px-2 py-3 text-center text-xs text-secondary">
@@ -1500,20 +1503,20 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
                   onClick={() => handleSelect(activeTab, model)}
                   onMouseEnter={(e) => handleModelHover(model, e)}
                   onMouseLeave={handleModelHoverEnd}
-                  className={`${splitTriggers
+                  className={`${useSeparateModelList
                     ? 'flex h-8 w-full items-center gap-2 rounded-lg px-2 py-1 text-left text-sm leading-6 transition-colors hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-white/[0.08]'
                     : 'flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs transition-colors'} ${
                     autoModelMode ? 'cursor-not-allowed' : ''
                   } ${
-                    !splitTriggers && isSelected
+                    !useSeparateModelList && isSelected
                       ? 'bg-[#D9E5FF] dark:bg-[#212C46]'
-                      : splitTriggers ? '' : 'hover:bg-claude-surfaceHover dark:hover:bg-claude-darkSurfaceHover'
+                      : useSeparateModelList ? '' : 'hover:bg-claude-surfaceHover dark:hover:bg-claude-darkSurfaceHover'
                   }`}
                 >
                   {/* 模型头像 */}
-                  {renderMediaModelIcon(model, splitTriggers)}
+                  {renderMediaModelIcon(model, useSeparateModelList)}
                   {/* 模型名称 */}
-                  <span className={splitTriggers
+                  <span className={useSeparateModelList
                     ? 'min-w-0 truncate text-sm font-normal leading-6 text-[#181818] dark:text-foreground'
                     : 'min-w-0 truncate text-[13px] font-normal leading-5'}
                   >
@@ -1523,14 +1526,14 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
                   {/* 价格显示 */}
                   {model.price !== undefined && model.price > 0 && (
                     <span
-                      className={splitTriggers
+                      className={useSeparateModelList
                         ? 'flex shrink-0 items-center whitespace-nowrap text-xs leading-6 text-[#868686] dark:text-secondary'
                         : `flex shrink-0 items-center whitespace-nowrap rounded px-[6px] py-[3px] text-xs leading-3 ${
                         isSelected 
                           ? 'bg-white/80 text-[#294AFB] border border-white dark:border-transparent dark:bg-white/[0.56]' 
                           : 'bg-surface-raised text-secondary'
                       }`}
-                      style={splitTriggers ? undefined : {
+                      style={useSeparateModelList ? undefined : {
                         fontFamily: 'PingFang SC',
                         letterSpacing: '0px',
                         borderRadius: '4px',
@@ -1539,7 +1542,7 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
                       {model.price.toFixed(2)}元/{model.unitLabel || (activeTab === 'image' ? '张' : '个')}
                     </span>
                   )}
-                  <span className={`flex shrink-0 items-center justify-center ${splitTriggers ? 'h-4 w-4' : 'h-5 w-5'}`}>
+                  <span className={`flex shrink-0 items-center justify-center ${useSeparateModelList ? 'h-4 w-4' : 'h-5 w-5'}`}>
                     {isSelected && (
                       <svg
                         aria-hidden="true"
@@ -1569,23 +1572,43 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
   return (
     <div className={menuEntry ? 'relative w-full' : 'relative'}>
       {menuEntry ? (
-        <button
-          ref={buttonRef}
-          type="button"
-          disabled={disabled}
-          onMouseEnter={() => {
-            cancelMenuEntryClose();
-            setIsOpen(true);
-          }}
+        <div
+          ref={menuEntryRef}
           onMouseLeave={scheduleMenuEntryClose}
-          aria-haspopup="menu"
-          aria-expanded={isOpen}
-          className="flex w-full items-center gap-2.5 h-[40px] py-2.5 px-2 text-left text-sm text-foreground transition-colors rounded-lg hover:bg-[#F0F1F4] dark:hover:bg-[#242830] disabled:cursor-not-allowed disabled:opacity-50"
+          className="w-full"
         >
-          <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center text-secondary">{triggerIcon}</span>
-          <span className="min-w-0 flex-1 truncate">图片/视频模型</span>
-          <ChevronRightIcon className="h-4 w-4 shrink-0 text-secondary" />
-        </button>
+          {(['image', 'video'] as const).map((mediaType) => (
+            <button
+              key={mediaType}
+              ref={mediaType === 'image' ? buttonRef : undefined}
+              type="button"
+              disabled={disabled}
+              onMouseEnter={() => {
+                cancelMenuEntryClose();
+                setActiveTab(mediaType);
+                setIsOpen(true);
+              }}
+              onFocus={() => {
+                cancelMenuEntryClose();
+                setActiveTab(mediaType);
+                setIsOpen(true);
+              }}
+              aria-haspopup="menu"
+              aria-expanded={isOpen && activeTab === mediaType}
+              className="flex h-10 w-full items-center gap-2.5 rounded-lg px-2 py-2.5 text-left text-sm text-foreground transition-colors hover:bg-[#F0F1F4] focus:bg-[#F0F1F4] disabled:cursor-not-allowed disabled:opacity-50 dark:hover:bg-[#242830] dark:focus:bg-[#242830]"
+            >
+              <i
+                aria-hidden="true"
+                className={`iconfont ${mediaType === 'image' ? 'icon-Nw_icon_tupianshengcheng' : 'icon-Nw_icon_shipinshengcheng'} inline-flex h-5 w-5 shrink-0 items-center justify-center text-secondary`}
+                style={{ fontSize: 16, lineHeight: 1 }}
+              />
+              <span className="min-w-0 flex-1 truncate">
+                {i18nService.t(mediaType === 'image' ? 'mediaImageModels' : 'mediaVideoModels')}
+              </span>
+              <ChevronRightIcon className="h-4 w-4 shrink-0 text-secondary" />
+            </button>
+          ))}
+        </div>
       ) : splitTriggers ? (
         <div ref={splitTriggerRef} className="flex items-center gap-1.5">
           {(['image', 'video'] as const).map((mediaType) => (
@@ -1641,7 +1664,7 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
           onMouseEnter={menuEntry ? cancelMenuEntryClose : undefined}
           onMouseLeave={menuEntry ? scheduleMenuEntryClose : undefined}
           className={menuEntry
-            ? 'absolute bottom-0 left-[calc(100%-1px)] z-[60] w-[360px] overflow-hidden rounded-xl border border-border bg-surface shadow-popover'
+            ? 'absolute bottom-0 left-[calc(100%-1px)] z-[60] w-[320px] overflow-x-hidden overflow-y-auto rounded-2xl border-[0.5px] border-[#EAEAEA] bg-white p-2 shadow-[0_4px_12px_0_rgba(0,0,0,0.08)] dark:border-border dark:bg-surface'
             : 'absolute bottom-full left-0 z-50 mb-1 w-[360px] overflow-hidden rounded-xl border border-border bg-surface shadow-popover'}
         >
           {renderDropdownContent()}

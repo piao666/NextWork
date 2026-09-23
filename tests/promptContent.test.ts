@@ -58,6 +58,7 @@ describe('first-turn prompt content contract', () => {
       'seedream',
       'qwen-image',
       'seedance',
+      'skin-creator',
     ];
 
     for (const skillId of skillIds) {
@@ -65,5 +66,12 @@ describe('first-turn prompt content contract', () => {
       expect(description.length, `${skillId} description length`).toBeLessThanOrEqual(160);
       expect(description, `${skillId} execution identity`).not.toMatch(/\b(?:Claude|Codex|OpenClaw)\b/i);
     }
+  });
+
+  test('uses the public skin kit name in model-visible skill metadata', () => {
+    const description = readSkillDescription('skin-creator');
+
+    expect(description).toContain('Customize NextWork');
+    expect(description).not.toContain('AI Skin Designer');
   });
 });

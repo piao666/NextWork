@@ -61,7 +61,6 @@ import { copyTextToClipboard } from '../../services/clipboard';
 import { configService, ConfigServiceEvent } from '../../services/config';
 import { coworkService } from '../../services/cowork';
 import { i18nService } from '../../services/i18n';
-import { resolveOpenClawModelRef } from '../../utils/openclawModelRef';
 import { getInstalledKitSkillIds } from '../../services/kitCapability';
 import { readLocalServiceProjectDirectoryCandidate } from '../../services/localServiceProjectDirectoryCache';
 import { RootState } from '../../store';
@@ -103,13 +102,13 @@ import {
   closeBtwThread,
   openBtwThread,
   PlanConfirmationState,
+  setActivity,
   setBtwDraft,
   setBtwSelectedTextSnippets,
   setDraftCollaborationMode,
-  setActivity,
   setPlanConfirmationAwaiting,
-  setStreaming,
   setPlanConfirmationHandled,
+  setStreaming,
 } from '../../store/slices/coworkSlice';
 import { setActiveKitIds } from '../../store/slices/kitSlice';
 import { setActiveSkillIds } from '../../store/slices/skillSlice';
@@ -130,6 +129,7 @@ import {
 } from '../../types/cowork';
 import type { MediaAttachmentRef } from '../../types/mediaGeneration';
 import { sanitizeUserVisibleBrandText } from '../../utils/brandSanitizer';
+import { resolveOpenClawModelRef } from '../../utils/openclawModelRef';
 import { parseUserMessageForDisplay } from '../../utils/userMessageDisplay';
 import {
   AgentBrowserInAppPanel,
@@ -168,7 +168,7 @@ import {
   isWheelScrollingAwayFromBottom,
   shouldAutoScrollForPosition,
 } from './conversationScrollPolicy';
-import { resolveActiveCoworkError, type ActiveCoworkError } from './coworkActiveError';
+import { resolveActiveCoworkError } from './coworkActiveError';
 import CoworkBtwFloatingPanel from './CoworkBtwFloatingPanel';
 import CoworkModelErrorNotice from './CoworkModelErrorNotice';
 import CoworkPromptInput, { type CoworkPromptInputRef } from './CoworkPromptInput';
@@ -201,6 +201,11 @@ import { useStyleDebugState } from './StyleDebugToggle';
 import SubagentTurnLinks from './SubagentTurnLinks';
 import UserMessageContent from './UserMessageContent';
 import UserMessageItem from './UserMessageItem';
+interface CoworkCapabilitySelectionOverride {
+  skillIds: string[];
+  kitIds: string[];
+}
+
 interface CoworkSessionDetailProps {
   onManageSkills?: () => void;
   onManageKits?: () => void;
@@ -212,6 +217,7 @@ interface CoworkSessionDetailProps {
     selectedTextSnippets?: CoworkSelectedTextSnippet[],
     browserAnnotations?: import('@shared/cowork/browserAnnotations').CoworkBrowserAnnotationMessageBatch[],
     collaborationMode?: CoworkCollaborationModeType,
+    capabilitySelectionOverride?: CoworkCapabilitySelectionOverride,
   ) => boolean | void | Promise<boolean | void>;
   onStop: () => void;
   isSidebarCollapsed?: boolean;
@@ -2844,7 +2850,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       }
       return null;
     });
-  }, [clearBrowserHtmlPreviewState, sessionId]);
+  }, [clearBrowserHtmlPreviewState, patchActiveBrowserTabSnapshot, sessionId]);
 
   const handleBrowserPreviewTitleChange = useCallback((value: string) => {
     const nextTitle = value.trim();
@@ -2857,7 +2863,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
         delete browserPreviewTitleBySessionRef.current[sessionId];
       }
     }
-  }, [sessionId]);
+  }, [patchActiveBrowserTabSnapshot, sessionId]);
 
   const handleOpenArtifactFileListTab = useCallback(() => {
     reportArtifactPreviewAction({
@@ -3119,6 +3125,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     }
   }, [
     clearBrowserHtmlPreviewState,
+    commitBrowserTabs,
     createBrowserPreviewTab,
     currentSession?.id,
     dispatch,
@@ -4951,7 +4958,7 @@ if (isAgentBrowserPreviewTabOpen) {
   // 同规则）：会话显式选的模型在可用模型列表里解析不出来。这里独立算一次，好让
   // 输入框上面的 warning 能在「还没等到对话报错」的时候先弹出来。
   const availableModels = useSelector((state: RootState) => state.model.availableModels);
-  const modelUnavailableError = useMemo<ActiveCoworkError | null>(() => {
+  const modelUnavailableError = useMemo(() => {
     const override = currentSession?.modelOverride?.trim() ?? '';
     if (!override || resolveOpenClawModelRef(override, availableModels)) return null;
     // 重试要发的内容：优先用输入框里的草稿（handleRetryActiveError 负责），
@@ -4966,6 +4973,8 @@ if (isAgentBrowserPreviewTabOpen) {
       detailText: null,
       retryPrompt: lastUserMessage?.content?.trim() || null,
       retryPayload: {
+        skillIds: lastUserMessage?.metadata?.skillIds,
+        kitIds: lastUserMessage?.metadata?.kitIds,
         imageAttachments: lastUserMessage?.metadata?.imageAttachments,
         selectedTextSnippets: lastUserMessage?.metadata?.selectedTextSnippets,
         browserAnnotations: lastUserMessage?.metadata?.browserAnnotations,
@@ -5005,14 +5014,28 @@ if (isAgentBrowserPreviewTabOpen) {
     }
     void (async () => {
       try {
+        const retrySkillIds = pendingError.retryPayload.skillIds ?? [];
+        const retryKitIds = pendingError.retryPayload.kitIds ?? [];
+        const retryKitSkillIds = retryKitIds.flatMap(
+          kitId => getInstalledKitSkillIds(installedKits[kitId]),
+        );
+        const retrySkills = [...new Set([...retrySkillIds, ...retryKitSkillIds])]
+          .map(id => skills.find(skill => skill.id === id))
+          .filter((skill): skill is NonNullable<typeof skill> => skill !== undefined);
+        const retrySkillPrompt = [
+          buildSelectedKitContextPrompt(retryKitIds, marketplaceKits, installedKits),
+          buildSelectedSkillRoutingPrompt(retrySkills),
+        ].filter(Boolean).join('\n\n') || undefined;
         const started = await onContinue(
           pendingError.retryPrompt as string,
-          undefined,
+          retrySkillPrompt,
           pendingError.retryPayload.imageAttachments,
           // mediaReferences 不在消息 metadata 里，无法还原
           undefined,
           pendingError.retryPayload.selectedTextSnippets,
           pendingError.retryPayload.browserAnnotations,
+          undefined,
+          { skillIds: retrySkillIds, kitIds: retryKitIds },
         );
         // 没发出去就把 loading 撤回来，别让它一直转。
         if (started === false) dispatch(setStreaming(false));
@@ -5020,7 +5043,17 @@ if (isAgentBrowserPreviewTabOpen) {
         dispatch(setStreaming(false));
       }
     })();
-  }, [activeError, currentSession?.id, debugActive, dispatch, isSessionBusy, onContinue]);
+  }, [
+    activeError,
+    currentSession?.id,
+    debugActive,
+    dispatch,
+    installedKits,
+    isSessionBusy,
+    marketplaceKits,
+    onContinue,
+    skills,
+  ]);
   const latestAssistantTurn = useMemo(() => findLatestAssistantTurn(turns), [turns]);
   const loadedRailTurnMap = useMemo(() => buildLoadedRailTurnMap(turns), [turns]);
   const messageOffsetById = useMemo(() => {

@@ -30,8 +30,10 @@ export interface ActiveCoworkError {
   detailText: string | null;
   /** 错误之前最近一条 user 消息的原文，重试就是把它原样再发一次。 */
   retryPrompt: string | null;
-  /** 重发要一并带回的附件（图片 / 选文 / 浏览器标注）。 */
+  /** 重发要一并带回的能力选择与附件。 */
   retryPayload: {
+    skillIds?: string[];
+    kitIds?: string[];
     imageAttachments?: CoworkImageAttachment[];
     selectedTextSnippets?: CoworkSelectedTextSnippet[];
     browserAnnotations?: CoworkBrowserAnnotationMessageBatch[];
@@ -127,6 +129,8 @@ export const resolveActiveCoworkError = (
           detailText: null,
           retryPrompt: hasText(message.content) ? message.content : null,
           retryPayload: {
+            skillIds: message.metadata?.skillIds,
+            kitIds: message.metadata?.kitIds,
             imageAttachments: message.metadata?.imageAttachments,
             selectedTextSnippets: message.metadata?.selectedTextSnippets,
             browserAnnotations: message.metadata?.browserAnnotations,
@@ -144,6 +148,8 @@ export const resolveActiveCoworkError = (
       detailText: buildErrorDetailText(message),
       retryPrompt: retrySource && hasText(retrySource.content) ? retrySource.content : null,
       retryPayload: {
+        skillIds: retrySource?.metadata?.skillIds,
+        kitIds: retrySource?.metadata?.kitIds,
         imageAttachments: retrySource?.metadata?.imageAttachments,
         selectedTextSnippets: retrySource?.metadata?.selectedTextSnippets,
         browserAnnotations: retrySource?.metadata?.browserAnnotations,

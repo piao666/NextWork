@@ -339,8 +339,38 @@ const InlineSkillEditor = forwardRef<InlineSkillEditorHandle, InlineSkillEditorP
     }
   };
 
+  const handleEditorClick = (event: React.MouseEvent<HTMLDivElement>) => {
+    const editor = event.currentTarget;
+    const skillNode = (event.target as HTMLElement).closest<HTMLElement>(`[${SKILL_ATTRIBUTE}]`);
+    if (skillNode) {
+      onRemoveSkill(skillNode.getAttribute(SKILL_ATTRIBUTE) ?? '');
+      return;
+    }
+
+    // Chromium may not create a caret when the empty area below the last line
+    // of a contentEditable element is clicked. Keep the editor focused and
+    // restore a valid selection so the next keystroke is inserted normally.
+    const selection = window.getSelection();
+    const hasEditorSelection = Boolean(
+      selection?.rangeCount
+      && selection.anchorNode
+      && (selection.anchorNode === editor || editor.contains(selection.anchorNode)),
+    );
+    if (!hasEditorSelection) {
+      setCaretAtEditorEnd();
+    } else if (document.activeElement !== editor) {
+      editor.focus();
+    }
+  };
+
+  const handleWrapperMouseDown = (event: React.MouseEvent<HTMLDivElement>) => {
+    if (disabled || event.target !== event.currentTarget) return;
+    event.preventDefault();
+    setCaretAtEditorEnd();
+  };
+
   return (
-    <div className={wrapperClassName}>
+    <div className={wrapperClassName} onMouseDown={handleWrapperMouseDown}>
       {!value && skills.length === 0 && (
         <div className="cowork-prompt-placeholder pointer-events-none absolute inset-0 px-4 py-2 text-secondary/60">
           {placeholder}
@@ -369,10 +399,7 @@ const InlineSkillEditor = forwardRef<InlineSkillEditorHandle, InlineSkillEditorP
           event.preventDefault();
           document.execCommand('insertText', false, event.clipboardData.getData('text/plain'));
         }}
-        onClick={(event) => {
-          const skillNode = (event.target as HTMLElement).closest<HTMLElement>(`[${SKILL_ATTRIBUTE}]`);
-          if (skillNode) onRemoveSkill(skillNode.getAttribute(SKILL_ATTRIBUTE) ?? '');
-        }}
+        onClick={handleEditorClick}
       />
     </div>
   );

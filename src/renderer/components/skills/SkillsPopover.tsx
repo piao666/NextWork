@@ -33,6 +33,12 @@ interface SkillTooltip {
   left: number;
 }
 
+interface PopoverPosition {
+  top: number;
+  left: number;
+  maxHeight: number;
+}
+
 const customSkillIconColors = [
   { backgroundColor: 'rgba(41, 74, 251, 0.1)', color: '#294AFB' },
   { backgroundColor: 'rgba(13, 149, 97, 0.1)', color: '#0D9561' },
@@ -55,6 +61,7 @@ const SkillsPopover: React.FC<SkillsPopoverProps> = ({
   const [i18nReady, setI18nReady] = useState(() => skillService.hasLocalizedSkillDescriptions());
   const [, setSkillNameTranslationTick] = useState(0);
   const [skillTooltip, setSkillTooltip] = useState<SkillTooltip | null>(null);
+  const [popoverPosition, setPopoverPosition] = useState<PopoverPosition | null>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const skills = useSelector((state: RootState) => state.skill.skills);
@@ -121,6 +128,42 @@ const SkillsPopover: React.FC<SkillsPopoverProps> = ({
   useEffect(() => {
     if (!isOpen) return;
 
+    const updatePopoverPosition = () => {
+      const anchor = anchorRef.current;
+      if (!anchor) return;
+
+      const rect = anchor.getBoundingClientRect();
+      const viewportPadding = 8;
+      const popoverWidth = 320;
+      const preferredHeight = 474;
+      const maxHeight = Math.max(1, window.innerHeight - viewportPadding * 2);
+      const height = Math.min(preferredHeight, maxHeight);
+      const preferredTop = asSubmenu ? rect.top - 30 : rect.top - height - 8;
+      const top = Math.min(
+        Math.max(viewportPadding, preferredTop),
+        Math.max(viewportPadding, window.innerHeight - height - viewportPadding),
+      );
+      const preferredLeft = asSubmenu ? rect.right + 8 : rect.left;
+      const left = Math.min(
+        Math.max(viewportPadding, preferredLeft),
+        Math.max(viewportPadding, window.innerWidth - popoverWidth - viewportPadding),
+      );
+
+      setPopoverPosition({ top, left, maxHeight });
+    };
+
+    updatePopoverPosition();
+    window.addEventListener('resize', updatePopoverPosition);
+    window.addEventListener('scroll', updatePopoverPosition, true);
+    return () => {
+      window.removeEventListener('resize', updatePopoverPosition);
+      window.removeEventListener('scroll', updatePopoverPosition, true);
+    };
+  }, [anchorRef, asSubmenu, isOpen]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+
     const handleEscape = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         onClose();
@@ -148,21 +191,28 @@ const SkillsPopover: React.FC<SkillsPopoverProps> = ({
   ) => {
     const rect = event.currentTarget.getBoundingClientRect();
     const tooltipHeight = 158;
+    const tooltipWidth = 300;
     const viewportPadding = 8;
+    const fitsRight = rect.right + 8 + tooltipWidth <= window.innerWidth - viewportPadding;
+    const preferredLeft = fitsRight ? rect.right + 8 : rect.left - tooltipWidth - 8;
     setSkillTooltip({
       nameEn,
       nameZh,
       description,
-      left: rect.right + 8,
-      top: Math.min(rect.top, window.innerHeight - tooltipHeight - viewportPadding),
+      left: Math.min(
+        Math.max(viewportPadding, preferredLeft),
+        Math.max(viewportPadding, window.innerWidth - tooltipWidth - viewportPadding),
+      ),
+      top: Math.min(
+        Math.max(viewportPadding, rect.top),
+        Math.max(viewportPadding, window.innerHeight - tooltipHeight - viewportPadding),
+      ),
     });
   };
 
   if (!isOpen) return null;
 
-  const popoverPositionClassName = asSubmenu
-    ? 'absolute -top-[30px] left-[calc(100%-1px)] z-[60]'
-    : 'absolute bottom-full left-0 z-50 mb-2';
+  const popoverPositionClassName = asSubmenu ? 'fixed z-[10001]' : 'fixed z-50';
 
   return (
     <>
@@ -170,6 +220,12 @@ const SkillsPopover: React.FC<SkillsPopoverProps> = ({
         ref={popoverRef}
         data-skill-popover
         className={`${popoverPositionClassName} flex h-[474px] w-[320px] flex-col rounded-xl border-[0.5px] border-[#EAEAEA] bg-white px-2 py-3 shadow-[0_4px_12px_0_rgba(0,0,0,0.08)] dark:border-border dark:bg-surface`}
+        style={popoverPosition ? {
+          top: popoverPosition.top,
+          left: popoverPosition.left,
+          maxHeight: popoverPosition.maxHeight,
+          height: Math.min(474, popoverPosition.maxHeight),
+        } : { visibility: 'hidden' }}
         role="menu"
         onMouseEnter={onMouseEnter}
         onMouseLeave={onMouseLeave}

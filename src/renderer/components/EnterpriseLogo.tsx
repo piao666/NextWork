@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
 
+import { APP_NAME } from '../constants/app';
 import { authService } from '../services/auth';
 import { useWebpImage } from '../services/imageConversion';
 import { websocketService } from '../services/websocket';
@@ -132,7 +133,7 @@ export function useEnterpriseLogo(): { logoUrl: string | null; systemName: strin
 
   return {
     logoUrl,
-    systemName: systemName?.trim() || userInfo?.enterpriseName?.trim() || null,
+    systemName: systemName?.trim() || APP_NAME,
   };
 }
 

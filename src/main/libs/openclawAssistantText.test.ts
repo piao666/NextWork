@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'vitest';
 
 import {
+  extractOpenClawAssistantStreamDelta,
   extractOpenClawAssistantStreamParts,
   extractOpenClawAssistantStreamText,
 } from './openclawAssistantText';
@@ -8,6 +9,10 @@ import {
 describe('extractOpenClawAssistantStreamText', () => {
   test('extracts direct text field', () => {
     expect(extractOpenClawAssistantStreamText({ text: 'hello' })).toBe('hello');
+  });
+
+  test('extracts a raw delta without trimming token-boundary whitespace', () => {
+    expect(extractOpenClawAssistantStreamDelta({ delta: ' world ' })).toBe(' world ');
   });
 
   test('extracts nested content parts', () => {

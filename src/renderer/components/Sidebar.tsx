@@ -1,4 +1,4 @@
-import { ExclamationTriangleIcon, MagnifyingGlassIcon } from '@heroicons/react/24/outline';
+import { ExclamationTriangleIcon } from '@heroicons/react/24/outline';
 import { AgentId } from '@shared/agent';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
@@ -28,6 +28,7 @@ import Modal from './common/Modal';
 import { CoworkUiEvent } from './cowork/constants';
 import CoworkSearchModal from './cowork/CoworkSearchModal';
 import { WebpLogo } from './EnterpriseLogo';
+import AliSearchIcon from './icons/AliSearchIcon';
 import SidebarMenuIcon, { SidebarMenuIconName } from './icons/SidebarMenuIcon';
 import SidebarToggleIcon from './icons/SidebarToggleIcon';
 import SkillSelectionIcon from './icons/SkillSelectionIcon';
@@ -142,9 +143,9 @@ const SidebarPromoStar: React.FC<{ className?: string; idPrefix: string }> = ({
 
 const normalizeAgentId = (agentId?: string | null) => agentId?.trim() || AgentId.Main;
 const sidebarNavItemClassName =
-  'w-[calc(100%-12px)] ml-[6px] mr-[6px] inline-flex h-7 items-center gap-2 rounded-md px-1.5 text-left text-[14px] font-normal text-foreground transition-colors hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-[rgba(255,255,255,0.08)]';
+  'agent-sidebar-row-box flex h-[30px] items-center gap-1.5 rounded-md px-1 text-left text-[14px] font-normal text-foreground transition-colors hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-[rgba(255,255,255,0.08)]';
 const activeSidebarNavItemClassName =
-  `${sidebarNavItemClassName} bg-[#E1E3E8] font-medium hover:bg-[#E1E3E8] dark:bg-[rgba(255,255,255,0.08)] dark:hover:bg-[rgba(255,255,255,0.08)]`;
+  `${sidebarNavItemClassName} bg-primary-muted font-medium hover:bg-primary-muted`;
 const sidebarMenuIconClassName = 'h-3.5 w-3.5 shrink-0 text-[#3A3A3A] dark:text-foreground';
 const sidebarBottomIconButtonClassName =
   'inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-foreground/80 transition-colors hover:bg-black/[0.03] dark:hover:bg-white/[0.04]';
@@ -753,7 +754,7 @@ const Sidebar: React.FC<SidebarProps> = ({
   return (
     <aside
       data-skin-sidebar="true"
-      className={`relative shrink-0 overflow-hidden bg-[#F3F4F6] dark:bg-surface-raised ${
+      className={`relative shrink-0 overflow-hidden bg-surface-raised ${
         isResizing ? '' : 'sidebar-transition'
       }`}
       style={{ width: isCollapsed ? 0 : sidebarWidth }}
@@ -790,7 +791,7 @@ const Sidebar: React.FC<SidebarProps> = ({
                 aria-label={i18nService.t('search')}
                 title={i18nService.t('search')}
               >
-                <MagnifyingGlassIcon className="h-4 w-4" />
+                <AliSearchIcon className="h-4 w-4" />
               </button>
             </div>
             <div className="mt-1 flex h-[38px] min-w-0 flex-col gap-1 pl-2">
@@ -881,11 +882,15 @@ const Sidebar: React.FC<SidebarProps> = ({
                       setSkillsMenuPosition(null);
                       item.action();
                     }}
-                    className={`flex h-[38px] w-36 items-center gap-2 rounded-lg px-2 text-left text-[13px] text-[#181818] transition-colors hover:bg-[#F3F4F6] dark:text-foreground dark:hover:bg-white/[0.08] ${
+                    className={`flex h-[38px] w-36 items-center gap-1 rounded-lg px-2 text-left text-[14px] text-[#181818] transition-colors hover:bg-[#F3F4F6] dark:text-foreground dark:hover:bg-white/[0.08] ${
                       activeView === item.key ? 'bg-[#F3F4F6] dark:bg-white/[0.08]' : ''
                     }`}
                   >
-                    <i className={`iconfont ${item.icon} inline-flex h-3.5 w-3.5 items-center justify-center`} aria-hidden="true" />
+                    {item.key === 'skills' ? (
+                      <SkillSelectionIcon className={sidebarMenuIconClassName} />
+                    ) : (
+                      <i className={`iconfont ${item.icon} inline-flex h-3.5 w-3.5 items-center justify-center`} aria-hidden="true" />
+                    )}
                     <span>{item.label}</span>
                   </button>
                 ))}
@@ -904,13 +909,15 @@ const Sidebar: React.FC<SidebarProps> = ({
             aria-current={activeView === 'agents' ? 'page' : undefined}
           >
             <SidebarMenuIcon name={SidebarMenuIconName.DigitalEmployee} className={sidebarMenuIconClassName} />
-            {i18nService.t('myAgents')}
-            <span
-              className="ml-auto shrink-0 text-[11px] font-normal text-[#7E7E7E]"
-              style={{ lineHeight: '14px', padding: '6px 10px 6px 0' }}
-            >
-              {i18nService.t('soloCompany')}
-            </span>
+            <span className="min-w-0 truncate">{i18nService.t('myAgents')}</span>
+            {i18nService.getLanguage() === 'zh' && (
+              <span
+                className="ml-auto shrink-0 text-[11px] font-normal text-[#7E7E7E]"
+                style={{ lineHeight: '14px', padding: '6px 10px 6px 0' }}
+              >
+                {i18nService.t('soloCompany')}
+              </span>
+            )}
           </button>
           {/* [网站功能已注释] 隐藏侧边栏「网站」入口
           <button
@@ -984,12 +991,12 @@ const Sidebar: React.FC<SidebarProps> = ({
           />
         )}
         <div
-          className={`pointer-events-none absolute inset-x-0 top-0 z-10 h-24 bg-gradient-to-b from-[#F3F4F6] to-transparent transition-opacity duration-150 dark:from-surface-raised ${
+          className={`pointer-events-none absolute inset-x-0 top-0 z-10 h-24 bg-gradient-to-b from-surface-raised to-transparent transition-opacity duration-150 ${
             agentScrollEdges.top ? 'opacity-100' : 'opacity-0'
           }`}
         />
         <div
-          className={`pointer-events-none absolute inset-x-0 top-[68px] z-10 h-3 bg-gradient-to-b from-[#F3F4F6] to-transparent transition-opacity duration-150 dark:from-surface-raised ${
+          className={`pointer-events-none absolute inset-x-0 top-[68px] z-10 h-3 bg-gradient-to-b from-surface-raised to-transparent transition-opacity duration-150 ${
             agentScrollEdges.top ? 'opacity-40' : 'opacity-0'
           }`}
         />

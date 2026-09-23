@@ -3,6 +3,7 @@ import { describe, expect, test } from 'vitest';
 import type { McpRegistryEntry, McpServerConfig } from '../types/mcp';
 import { McpRegistryEntryKind } from '../types/mcp';
 import {
+  buildInitialMarketplacePresentation,
   buildInstalledMcpItems,
   getRegistryEntryDisplayName,
   getRegistryEntryLocalizedDescription,
@@ -73,6 +74,26 @@ describe('mergeMarketplaceRegistry', () => {
     const result = mergeMarketplaceRegistry(remote, [qichacha]);
 
     expect(result.filter(entry => entry.id === 'qichacha')).toEqual([qichacha]);
+  });
+});
+
+describe('buildInitialMarketplacePresentation', () => {
+  const local = [registryEntry('local', { oauthProvider: 'qichacha' })];
+
+  test('uses cached marketplace entries on the first render', () => {
+    const cached = [registryEntry('remote')];
+
+    expect(buildInitialMarketplacePresentation(cached, local)).toEqual({
+      registry: [cached[0], local[0]],
+      isResolved: true,
+    });
+  });
+
+  test('keeps the count unresolved when only local entries are available', () => {
+    expect(buildInitialMarketplacePresentation(null, local)).toEqual({
+      registry: local,
+      isResolved: false,
+    });
   });
 });
 

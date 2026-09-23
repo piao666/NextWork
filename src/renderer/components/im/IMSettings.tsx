@@ -3240,7 +3240,7 @@ const IMSettings: React.FC = () => {
             onEscape={() => {
               if (!isDeletingInstance) setDeleteConfirmTarget(null);
             }}
-            overlayClassName="fixed inset-0 z-50 flex items-center justify-center bg-black/60"
+            overlayClassName="fixed inset-0 z-[3100] flex items-center justify-center bg-black/60"
             className="w-full max-w-sm mx-4 rounded-2xl bg-surface border border-border shadow-2xl p-5"
           >
             <div className="text-lg font-semibold text-foreground">

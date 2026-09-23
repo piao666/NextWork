@@ -1030,7 +1030,11 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     const poolUploadVisible = !useUnifiedLargeInputControls && effPoolFitCount >= 1;
     const poolSkillsVisible = !useUnifiedLargeInputControls && effPoolFitCount >= 2;
     const poolKitsVisible = !useUnifiedLargeInputControls && effPoolFitCount >= 3;
-    const poolMediaVisible = useUnifiedLargeInputControls || effPoolFitCount >= 4;
+    // The preview panel leaves substantially less room for the prompt toolbar.
+    // Keep the chat model selector outside, but always move both media model
+    // triggers into the add menu while the panel is open.
+    const poolMediaVisible = !isPanelOpen
+      && (useUnifiedLargeInputControls || effPoolFitCount >= 4);
 
     // ---- 折叠诊断日志（调试用）：显示 窗口/行/池子/右侧 宽度 + 四个按钮显隐 + 折叠数 ----
     const logFoldState = useCallback((reason: string, extra?: string) => {
@@ -4302,6 +4306,9 @@ const effectiveModelIsAvailable = useMemo(() => (
             </div>
           )}
           {!poolMediaVisible && (
+            <div className="border-t border-[#F0F1F4] dark:border-[#242830] my-1 mx-2" />
+          )}
+          {!poolMediaVisible && (
             <div
               className="w-full"
               onMouseEnter={handleCloseSkillsPopover}
@@ -4309,9 +4316,6 @@ const effectiveModelIsAvailable = useMemo(() => (
             >
               <MediaModelPicker draftKey={draftKey} disabled={disabled || voiceInputLocksEditing} menuEntry autoModelMode={autoModeActive} />
             </div>
-          )}
-          {!poolMediaVisible && (
-            <div className="border-t border-[#F0F1F4] dark:border-[#242830] my-1 mx-2" />
           )}
           {showSkillsPopover && !poolSkillsVisible && (
             <SkillsPopover
@@ -4958,7 +4962,7 @@ const effectiveModelIsAvailable = useMemo(() => (
           className={`flex h-7 items-center rounded-lg text-[13px] text-secondary transition-colors hover:bg-background/80 hover:text-foreground ${
             isReadOnlyContextCompact
               ? 'w-7 flex-none justify-center'
-              : 'min-w-0 shrink gap-1.5 px-2'
+              : 'min-w-0 shrink gap-1.5 pl-[6px] pr-2'
           }`}
           title={workingDirectory || i18nService.t('noFolderSelected')}
           aria-label={i18nService.t('coworkOpenFolder')}
@@ -5264,7 +5268,7 @@ const effectiveModelIsAvailable = useMemo(() => (
               </div>
               <div className={`${LARGE_PROMPT_CONTEXT_FOOTER_CLASS} flex items-center gap-1`}>
                 {showFolderSelector && (
-                  <div className={`relative min-w-0 shrink ${showFolderSelector ? 'ml-2' : ''}`}>
+                  <div className="relative min-w-0 shrink">
                     <button
                       ref={folderButtonRef as React.RefObject<HTMLButtonElement>}
                       type="button"
@@ -5274,7 +5278,7 @@ const effectiveModelIsAvailable = useMemo(() => (
                         });
                         setShowFolderMenu(!showFolderMenu);
                       }}
-                      className={`flex h-7 max-w-[260px] items-center gap-1.5 rounded-lg px-2 text-[13px] transition-colors ${
+                      className={`flex h-7 max-w-[260px] items-center gap-1.5 rounded-lg pl-[6px] pr-2 text-[13px] transition-colors ${
                         showFolderRequiredWarning
                           ? 'ring-1 ring-warning text-warning animate-shake'
                           : `text-secondary hover:bg-background/80 hover:text-foreground ${
@@ -5407,7 +5411,7 @@ const effectiveModelIsAvailable = useMemo(() => (
                           ref={folderButtonRef as React.RefObject<HTMLButtonElement>}
                           type="button"
                           onClick={() => setShowFolderMenu(!showFolderMenu)}
-                          className={`flex items-center gap-1.5 pl-2.5 pr-1.5 py-1.5 rounded-lg text-sm transition-colors ${
+                          className={`flex items-center gap-1.5 pl-[6px] pr-1.5 py-1.5 rounded-lg text-sm transition-colors ${
                             showFolderRequiredWarning
                               ? 'ring-1 ring-warning text-warning animate-shake'
                               : 'text-secondary hover:bg-surface-raised hover:text-foreground'

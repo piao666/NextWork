@@ -1,3 +1,4 @@
+import { ChevronRightIcon } from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
 
@@ -76,7 +77,7 @@ const AgentAvatar: React.FC<{ agent: AgentSidebarAgentNode }> = ({ agent }) => {
       <img
         src={`${import.meta.env.BASE_URL}new/left-zhuoxiaoxing.png`}
         alt={i18nService.t('defaultAgentDisplayName')}
-        className="block h-4 w-4 shrink-0 object-contain"
+        className="block h-3.5 w-3.5 shrink-0 object-contain"
         draggable={false}
       />
     );
@@ -84,7 +85,7 @@ const AgentAvatar: React.FC<{ agent: AgentSidebarAgentNode }> = ({ agent }) => {
 
   if (isAgentImageAvatar(agent.icon)) {
     return (
-      <div className="relative h-4 w-4 flex-shrink-0 overflow-hidden rounded-full border border-white bg-white dark:border-white">
+      <div className="relative h-3.5 w-3.5 flex-shrink-0 overflow-hidden rounded-full border border-white bg-white dark:border-white">
         <RecoverableAgentImageAvatar
           agentId={agent.id}
           icon={agent.icon}
@@ -98,8 +99,8 @@ const AgentAvatar: React.FC<{ agent: AgentSidebarAgentNode }> = ({ agent }) => {
   return (
     <AgentAvatarIcon
       value={agent.icon}
-      className="h-4 w-4"
-      iconClassName="h-4 w-4"
+      className="h-3.5 w-3.5"
+      iconClassName="h-3.5 w-3.5"
       legacyClassName="text-[11px]"
       fallbackText={getAgentDisplayName(agent).trim().slice(0, 1).toUpperCase() || 'A'}
     />
@@ -344,13 +345,18 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
   };
 
   return (
-    <div className="space-y-1">
-      <div className={`group sticky top-9 ${isMenuOpen ? 'z-50' : 'z-20'} -ml-[6px] h-9 w-[calc(100%+12px)] rounded-lg bg-transparent`}>
+    <div className="w-full min-w-0 space-y-1">
+      <div
+        data-skin-sidebar-section="agent"
+        className={`agent-sidebar-row-box group sticky top-[30px] ${isMenuOpen ? 'z-50' : 'z-20'} h-[30px] rounded-md bg-surface-raised ${
+          shouldRenderTasks ? 'agent-sidebar-sticky-mask' : ''
+        }`}
+      >
         <div
           role="treeitem"
           aria-level={1}
           aria-expanded={agent.isExpanded}
-          data-skin-agent-selected={isSelected ? 'true' : undefined}
+          aria-current={isSelected ? 'true' : undefined}
           tabIndex={0}
           onClick={() => void handleAgentHeaderClick()}
           onKeyDown={(event) => {
@@ -359,20 +365,22 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
               void handleAgentHeaderClick();
             }
           }}
-          className={`relative flex h-full w-full cursor-pointer items-center gap-2 rounded-lg py-0 pl-3 pr-3 text-left text-sm text-secondary transition-colors hover:text-foreground dark:hover:bg-[rgba(255,255,255,0.08)] ${
-            isSelected
-              ? 'bg-[#E1E3E8] hover:bg-[#E1E3E8] dark:bg-[rgba(255,255,255,0.08)]'
-              : 'hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-[rgba(255,255,255,0.08)]'
-          }`}
+          className="relative flex h-full w-full cursor-pointer items-center gap-1.5 rounded-md py-0 pl-1 pr-3 text-left text-sm text-secondary transition-colors hover:bg-[rgba(225,227,232,0.5)] hover:text-foreground dark:hover:bg-[rgba(255,255,255,0.08)]"
         >
-          <span className="flex h-4 w-4 shrink-0 items-center justify-center leading-none text-foreground">
+          <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center leading-none text-foreground">
             <AgentAvatar agent={agent} />
           </span>
           <span className="flex min-w-0 flex-1 items-center gap-1.5 text-left">
-            <span className="flex items-start min-w-0 flex-1">
+            <span className="flex items-center min-w-0 flex-1 gap-1">
               <span className="truncate font-normal text-[#191A1A] dark:text-foreground">{agentName}</span>
               {isUnusedCustomAgent && (
-                <span className="mt-[2px] ml-0.5 h-2 w-2 shrink-0 rounded-full bg-[#F00E0E] border border-white" />
+                <span className="h-2 w-2 shrink-0 rounded-full border border-white bg-[#F00E0E]" />
+              )}
+              {hasVisibleTasks && (
+                <ChevronRightIcon
+                  className={`h-2.5 w-2.5 shrink-0 text-[#797979] transition-transform ${agent.isExpanded ? 'rotate-90' : ''}`}
+                  aria-hidden="true"
+                />
               )}
             </span>
             <div
@@ -512,7 +520,7 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
             role="group"
             aria-hidden={!agent.isExpanded}
           >
-            <div className="-ml-[6px] min-w-0 max-w-full space-y-0.5 w-[calc(100%+12px)]">
+            <div className="min-w-0 max-w-full w-full">
               {agent.hasLoadError && !hasVisibleTasks && (
                 <button
                   type="button"
