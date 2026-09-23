@@ -1484,6 +1484,18 @@ interface IElectronAPI {
       truncated?: boolean;
       error?: string;
     }>;
+    /** 文本产物预览专用：整文件 utf8 读回（上限 64MB），不经过 data URL 解码。
+     *  可选 —— 旧版主进程没有这个通道时调用方回退到 readFileAsDataUrl。 */
+    readTextFileFull?: (
+      filePath: string,
+    ) => Promise<{
+      success: boolean;
+      content?: string;
+      size?: number;
+      readBytes?: number;
+      truncated?: boolean;
+      error?: string;
+    }>;
     generateThumbnail: (
       request: import('../../shared/library/thumbnail').LibraryThumbnailGenerateRequest,
     ) => Promise<import('../../shared/library/thumbnail').LibraryThumbnailGenerateResponse>;

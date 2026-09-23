@@ -314,6 +314,20 @@ const COWORK_DETAIL_MIN_WIDTH = 480;
 const ARTIFACT_PANEL_MIN_WIDTH_RATIO = 1 / 6;
 const SUBAGENT_PANEL_POLL_INTERVAL_MS = 5_000;
 const INVALID_FILE_NAME_PATTERN = /[<>:"/\\|?*\u0000-\u001F]/g;
+
+/**
+ * 让出一次事件循环。
+ *
+ * 产物批量加载这条链每一步都是「读大文件 → 解码 → dispatch → 整树重渲染」，
+ * 顺序跑完中间没有任何间隙，主线程会一直被占着：界面不响应点击（切会话、滚动
+ * 都排不上队）。每处理一个产物让出一帧，UI 至少能喘气，也避免和流式 delta 一起
+ * 把主线程彻底堵死。
+ */
+function yieldToEventLoop(): Promise<void> {
+  return new Promise(resolve => {
+    window.setTimeout(resolve, 0);
+  });
+}
 const SELECTED_TEXT_ACTION_HALF_WIDTH = 150;
 const SELECTED_TEXT_ACTION_SUPPRESS_MS = 250;
 const SECONDARY_POINTER_BUTTON = 2;
@@ -3864,6 +3878,9 @@ if (isAgentBrowserPreviewTabOpen) {
           } catch {
             scheduleArtifactFileLoadRetry(artifact.id);
           }
+          // 每个产物之间让出一帧：一次切会话可能要把整个会话的产物全部读完，
+          // 连着跑会把主线程锁死（见 yieldToEventLoop 的注释）。
+          await yieldToEventLoop();
         }
       };
       loadFiles();

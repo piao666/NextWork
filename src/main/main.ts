@@ -15407,6 +15407,50 @@ if (sessionAgentId !== 'main') {
     }
   );
 
+  // 文本产物的重型读取通道：直接把整文件当 utf8 字符串读出来，不经过 data URL
+  // 的 base64 编码，也不让 renderer 去逐字节解码（那条链会把主线程占死）。
+  // 上限比 ReadTextFile 大 —— 2MB 对生成出来的 markdown / json / 日志远远不够，
+  // 但也不能无限：一次 IPC 传太大的字符串同样会拖慢两端，所以留一个明确的天花板
+  // 并回报 truncated，让上层知道内容不全。
+  const MAX_READ_TEXT_FILE_FULL_BYTES = 64 * 1024 * 1024;
+  ipcMain.handle(
+    DialogIpc.ReadTextFileFull,
+    async (_event, filePath?: string): Promise<{ success: boolean; content?: string; size?: number; readBytes?: number; truncated?: boolean; error?: string }> => {
+      try {
+        if (typeof filePath !== 'string' || !filePath.trim()) {
+          return { success: false, error: 'Missing file path' };
+        }
+        const resolvedPath = path.resolve(filePath.trim());
+        const stat = await fs.promises.stat(resolvedPath);
+        if (!stat.isFile()) {
+          return { success: false, error: 'Not a file' };
+        }
+
+        const truncated = stat.size > MAX_READ_TEXT_FILE_FULL_BYTES;
+        const bytesToRead = Math.min(stat.size, MAX_READ_TEXT_FILE_FULL_BYTES);
+        const handle = await fs.promises.open(resolvedPath, 'r');
+        try {
+          const buffer = Buffer.alloc(bytesToRead);
+          const { bytesRead } = await handle.read(buffer, 0, bytesToRead, 0);
+          return {
+            success: true,
+            content: buffer.subarray(0, bytesRead).toString('utf8'),
+            size: stat.size,
+            readBytes: bytesRead,
+            truncated,
+          };
+        } finally {
+          await handle.close();
+        }
+      } catch (error) {
+        return {
+          success: false,
+          error: error instanceof Error ? error.message : 'Failed to read file',
+        };
+      }
+    }
+  );
+
   const libraryThumbnailRenderer = new LibraryThumbnailRenderer({
     developmentServerUrl: isDev ? DEV_SERVER_URL : undefined,
     // The packaged main bundle lives at dist-electron/main/main.js (tsc emits
