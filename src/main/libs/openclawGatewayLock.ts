@@ -26,6 +26,13 @@ export type GatewayLockPayload = {
   pid: number;
   createdAt?: string;
   configPath?: string;
+  /**
+   * Which OpenClaw subsystem took the lock. `gateway` is the long-running
+   * process; the others are short-lived helpers that may legitimately hold the
+   * same lock while a run is in flight, so callers must not treat every live
+   * owner as an orphan. Absent on locks written by older builds.
+   */
+  role?: string;
 };
 
 export const GatewayLockCleanupAction = {
@@ -41,6 +48,8 @@ export type GatewayLockCleanupResult = {
   lockPath: string;
   action: GatewayLockCleanupAction;
   ownerPid?: number;
+  /** Role the live owner recorded in its payload, when it wrote one. */
+  ownerRole?: string;
 };
 
 const GATEWAY_LOCK_FILE_RE = /^(?:gateway\.[0-9a-f]{8}\.lock|gateway\.state\.lock)$/;
@@ -89,9 +98,11 @@ export function parseGatewayLockPayload(raw: string): GatewayLockPayload | null 
       return null;
     }
     const configPath = (parsed as { configPath?: unknown }).configPath;
+    const role = (parsed as { role?: unknown }).role;
     return {
       pid,
       ...(typeof configPath === 'string' ? { configPath } : {}),
+      ...(typeof role === 'string' ? { role } : {}),
     };
   } catch {
     return null;
@@ -198,7 +209,12 @@ export function cleanupStaleGatewayLocks(options: CleanupOptions): GatewayLockCl
     }
 
     if (pidAlive(payload.pid)) {
-      results.push({ lockPath, action: GatewayLockCleanupAction.KeptAliveOwner, ownerPid: payload.pid });
+      results.push({
+        lockPath,
+        action: GatewayLockCleanupAction.KeptAliveOwner,
+        ownerPid: payload.pid,
+        ...(payload.role != null ? { ownerRole: payload.role } : {}),
+      });
       continue;
     }
     results.push(removeLockFile(lockPath, GatewayLockCleanupAction.RemovedDeadOwner, payload.pid));

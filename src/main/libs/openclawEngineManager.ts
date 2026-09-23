@@ -26,8 +26,20 @@ import { recoverInstallerResourcesFromTar } from './installerResourceRecovery';
 import { mergeNoProxyValue } from './noProxyEnv';
 import { getCodexHomeDir } from './openaiCodexAuth';
 import { migrateLegacyCronStorageWithDoctor } from './openclawCronLegacyMigration';
-import { cleanupStaleGatewayLocks, GatewayLockCleanupAction } from './openclawGatewayLock';
-import { spawnOpenClawGatewayProcess, stopOpenClawGatewayProcess } from './openclawGatewayProcess';
+import {
+  cleanupStaleGatewayLocks,
+  GatewayLockCleanupAction,
+  type GatewayLockCleanupResult,
+} from './openclawGatewayLock';
+import {
+  isOwnGatewayCommandLine,
+  isProcessAlive,
+  killProcessTree,
+  readProcessCommandLine,
+  readProcessParentPid,
+  spawnOpenClawGatewayProcess,
+  stopOpenClawGatewayProcess,
+} from './openclawGatewayProcess';
 import { migrateOpenClaw6xAgentDatabasesTo81Home } from './openclawHomeAgentDbMigration';
 import { adoptLegacyOpenClawHome } from './openclawLegacyHomeAdoption';
 import { cleanupStaleThirdPartyPluginsFromBundledDir, ensureThirdPartyPluginPeerLinks, healThirdPartyPluginSdkSubpaths, listLocalOpenClawExtensionIds,syncLocalOpenClawExtensionsIntoRuntime } from './openclawLocalExtensions';
@@ -674,8 +686,16 @@ export class OpenClawEngineManager extends EventEmitter {
    * Reclaim stale gateway lock files. Safe only when we have no live gateway
    * child (locks with a live owner are never touched, so the worst case of a
    * misjudged call is a no-op).
+   *
+   * A live owner is normally left alone, with one exception: when it turns out
+   * to be an orphan from a previous run of this app, it is terminated and its
+   * lock reclaimed. `allowOrphanReclaim` is set false by that reclaim path so
+   * it cannot recurse through this method.
    */
-  private cleanupStaleGatewayLocksSafely(context: string): void {
+  private cleanupStaleGatewayLocksSafely(
+    context: string,
+    options: { allowOrphanReclaim?: boolean } = {},
+  ): void {
     if (isGatewayProcessAlive(this.gatewayProcess)) {
       return;
     }
@@ -687,6 +707,12 @@ export class OpenClawEngineManager extends EventEmitter {
       for (const result of results) {
         const owner = result.ownerPid != null ? ` ownerPid=${result.ownerPid}` : '';
         if (result.action === GatewayLockCleanupAction.KeptAliveOwner) {
+          if (
+            options.allowOrphanReclaim !== false &&
+            this.terminateOrphanGatewayIfOwn(result, context)
+          ) {
+            continue;
+          }
           console.warn(`${gwDiagTs()} gateway lock kept (owner alive)${owner} path=${result.lockPath} context=${context}`);
         } else if (result.action === GatewayLockCleanupAction.RemoveFailed) {
           console.warn(`${gwDiagTs()} gateway lock remove failed${owner} path=${result.lockPath} context=${context}`);
@@ -697,6 +723,87 @@ export class OpenClawEngineManager extends EventEmitter {
     } catch (err) {
       console.warn(`${gwDiagTs()} gateway lock cleanup failed (non-fatal) context=${context}:`, err);
     }
+  }
+
+  /**
+   * Terminate a gateway left behind by a previous run of this app.
+   *
+   * A clean quit stops the gateway and the gateway releases its lock, so a
+   * lock that still names our config while we know we have no live gateway
+   * child means the previous process was force-killed or crashed: its children
+   * outlived it, and on Windows nothing ever reaps them — SIGTERM is
+   * TerminateProcess there, so the gateway never gets to clean up either.
+   * Those are the processes seen still running as `openclaw-gateway` for 21
+   * minutes after the app was gone.
+   *
+   * Three conditions must all hold, because a false positive kills a *live*
+   * gateway that a sibling instance of this app is still using:
+   *  - the payload says the lock belongs to a gateway (`role`), so a helper
+   *    that legitimately holds the same lock mid-run is left alone;
+   *  - the pid's command line is a gateway launched from our runtime tree, so
+   *    a recycled pid that now belongs to something else is left alone;
+   *  - the pid's parent is gone, so a gateway that is still supervised — by
+   *    another instance, or by us earlier in this call — is left alone.
+   * Anything unreadable counts as "not ours", and the lock is kept.
+   *
+   * Returns true only when the process was terminated, which the caller reads
+   * as "this lock needs no further reporting".
+   */
+  private terminateOrphanGatewayIfOwn(
+    result: GatewayLockCleanupResult,
+    context: string,
+  ): boolean {
+    const pid = result.ownerPid;
+    if (pid == null) {
+      return false;
+    }
+    // An absent role means the payload predates the field; the command line
+    // check below still has to pass, so accepting it as a gateway is harmless.
+    if (result.ownerRole != null && result.ownerRole !== 'gateway') {
+      return false;
+    }
+    const runtime = this.resolveRuntimeMetadata();
+    if (!runtime.root) {
+      return false;
+    }
+    const runtimePaths = [runtime.root];
+    try {
+      runtimePaths.push(fs.realpathSync.native(runtime.root));
+    } catch {
+      // An unresolvable root still matches in its configured form.
+    }
+    const cmdline = readProcessCommandLine(pid);
+    if (!cmdline || !isOwnGatewayCommandLine(cmdline, runtimePaths)) {
+      return false;
+    }
+    const parentPid = readProcessParentPid(pid);
+    if (parentPid == null || parentPid === process.pid) {
+      return false;
+    }
+    // Unix reparents orphans to init; Windows leaves a dead parent's id
+    // behind. Either way, a parent that is still alive means a sibling
+    // instance is supervising this gateway.
+    if (parentPid !== 1 && isProcessAlive(parentPid)) {
+      return false;
+    }
+    let killed: number;
+    try {
+      killed = killProcessTree(pid, 'SIGKILL');
+    } catch (error) {
+      console.warn(`${gwDiagTs()} orphan gateway kill failed pid=${pid}:`, error);
+      return false;
+    }
+    console.warn(
+      `${gwDiagTs()} orphan gateway from a previous run: pid=${pid} (parent ${parentPid} is gone) path=${result.lockPath} context=${context} — terminated ${killed} process(es)`,
+    );
+    // The lock is ours to reclaim now that its owner is gone. Re-entering with
+    // reclaim disabled keeps a still-live owner — Unix signals land
+    // asynchronously, so the process can outlive this return — from looping
+    // back through here.
+    this.cleanupStaleGatewayLocksSafely(`${context}:post-orphan`, {
+      allowOrphanReclaim: false,
+    });
+    return true;
   }
 
   private pruneGatewayLogsIfNeeded(now = new Date()): void {
