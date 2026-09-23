@@ -10891,6 +10891,15 @@ this.logAssistantModelLabel(
   }
 
   private resolveAssistantSegmentText(turn: ActiveTurn, fullText: string): string {
+    // 预热轮对 store / renderer 必须零可见，见 prewarmGatewayTurn 的契约注释。
+    // skipInitialUserMessage 只挡住了用户侧；模型若在 4s abort guard 之前答完
+    // （实测常见，会回一句 "pong ..."），回复照样沿 agent 流 / chat.delta /
+    // chat.final 三条路径落库并推给 UI，用户就会在对话末尾看到一句莫名其妙的话
+    // （2026-09-23 反馈）。三条路径都以「segmentText 为空」作为跳过条件，这里统一
+    // 返回空串即可全部短路，turn 状态机仍照常收尾。
+    if (turn.isPrewarmTurn) {
+      return '';
+    }
     const normalizedFullText = fullText.trim();
     const committed = turn.committedAssistantText;
     if (!normalizedFullText) {
