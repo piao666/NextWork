@@ -6,6 +6,7 @@ import fs from 'fs';
 import path from 'path';
 
 import { AgentId, DefaultAgentAvatarIcon, DefaultAgentProfile, LegacyAgentName, normalizeAgentAvatarIcon } from '../shared/agent';
+import { LOCAL_ACCOUNT_OWNER_KEY } from './accountOwner';
 import { DB_FILENAME } from './appConstants';
 import { initializeLibraryTables } from './library/libraryMigrations';
 import {
@@ -21,6 +22,8 @@ type ChangePayload<T = unknown> = {
 
 const USER_MEMORIES_MIGRATION_KEY = 'userMemories.migration.v1.completed';
 const AGENT_WORKING_DIRECTORY_BACKFILL_KEY = 'agents.workingDirectoryBackfill.v1.completed';
+/** 存量数据"已被某个账号认领"的一次性栅栏，见 claimUnownedAccountDataForAccount。 */
+const ACCOUNT_DATA_CLAIM_KEY = 'accountData.ownerClaim.v1.completed';
 
 export class SqliteStore {
   private db: Database.Database;
@@ -485,6 +488,41 @@ export class SqliteStore {
       // Column already exists or migration not needed.
     }
 
+    // Migration: 账号级数据隔离（2026-09-23）。
+    //
+    // 背景：退出登录后换账号登录，新账号会完整看到上一个账号的会话列表与长期记忆——
+    // 因为这两张表过去没有任何账号维度，读写都是设备级全量。
+    //
+    // 处理方式刻意选了"加列 + 读侧过滤"而不是"按账号分库"：
+    // 分库要挪动/复制现有库文件，而本机是唯一数据源，一旦时机或条件写错就是不可逆的
+    // 数据事故；加列则零数据移动，最坏情况只是过滤没生效（回到今天的行为），可随时回退。
+    //
+    // 存量行一律回填 'local'（未登录归属）。已登录的老用户不会因此丢历史：登录时由
+    // claimUnownedAccountDataForAccount 把 local 行整体认领给首个登录账号（一次性，
+    // 由 kv 标记把关）。若不做认领，升级后所有老用户的会话会"凭空消失"。
+    try {
+      const addOwnerColumn = (table: string) => {
+        const cols = this.db.pragma(`table_info(${table})`) as Array<{ name: string }>;
+        if (cols.some(c => c.name === 'owner_account_key')) return;
+        this.db.exec(
+          `ALTER TABLE ${table} ADD COLUMN owner_account_key TEXT NOT NULL DEFAULT '${LOCAL_ACCOUNT_OWNER_KEY}';`,
+        );
+        this.didRunMigration = true;
+      };
+      addOwnerColumn('cowork_sessions');
+      addOwnerColumn('user_memories');
+      this.db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_cowork_sessions_owner_account
+        ON cowork_sessions(owner_account_key, updated_at DESC);
+      `);
+      this.db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_user_memories_owner_account
+        ON user_memories(owner_account_key, updated_at DESC);
+      `);
+    } catch {
+      // Column already exists or migration not needed.
+    }
+
     // Migration: Add working_directory / employee-market columns to agents
     try {
       const agentCols = this.db.pragma('table_info(agents)') as Array<{ name: string }>;
@@ -772,6 +810,56 @@ export class SqliteStore {
     const oldValue = this.get(key);
     this.db.prepare('DELETE FROM kv WHERE key = ?').run(key);
     this.emitter.emit('change', { key, newValue: undefined, oldValue } as ChangePayload);
+  }
+
+  /**
+   * 把还没有账号归属的存量数据（owner_account_key = 'local'）整体认领给首个登录账号。
+   *
+   * 只在第一次认领时执行，之后由 kv 标记把关 —— 否则第二个账号登录时会再把上一个
+   * 账号已经认领过的数据抢走。未登录状态（'local'）直接返回，不做任何事。
+   *
+   * 之所以需要这一步：升级上来的老库里所有行都是 'local'，而读侧按当前账号过滤，
+   * 不认领的话老用户登录后历史会话与长期记忆会全部不可见（等于数据丢失的观感）。
+   */
+  claimUnownedAccountDataForAccount(
+    ownerAccountKey: string,
+  ): { sessions: number; memories: number } | null {
+    if (!ownerAccountKey || ownerAccountKey === LOCAL_ACCOUNT_OWNER_KEY) return null;
+    try {
+      if (this.get(ACCOUNT_DATA_CLAIM_KEY)) return null;
+    } catch {
+      return null;
+    }
+
+    let claimed: { sessions: number; memories: number };
+    try {
+      const claim = this.db.transaction(() => ({
+        sessions: this.db
+          .prepare('UPDATE cowork_sessions SET owner_account_key = ? WHERE owner_account_key = ?')
+          .run(ownerAccountKey, LOCAL_ACCOUNT_OWNER_KEY).changes,
+        memories: this.db
+          .prepare('UPDATE user_memories SET owner_account_key = ? WHERE owner_account_key = ?')
+          .run(ownerAccountKey, LOCAL_ACCOUNT_OWNER_KEY).changes,
+      }));
+      claimed = claim();
+    } catch (error) {
+      console.warn('[AccountIsolation] failed to claim unowned account data:', error);
+      return null;
+    }
+
+    // 标记写在事务外：它只是"已经认领过"的栅栏，写失败也不会重复认领出问题——
+    // 那时 local 行已经没有了，再认领只会命中 0 行。
+    this.set(ACCOUNT_DATA_CLAIM_KEY, {
+      ownerAccountKey,
+      claimedAt: Date.now(),
+      sessions: claimed.sessions,
+      memories: claimed.memories,
+    });
+    console.log(
+      `[AccountIsolation] claimed unowned data for ${ownerAccountKey}: `
+      + `${claimed.sessions} session(s), ${claimed.memories} memory row(s)`,
+    );
+    return claimed;
   }
 
   // Expose database for cowork operations

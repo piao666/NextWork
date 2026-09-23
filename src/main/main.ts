@@ -195,6 +195,7 @@ import {
 import type { ShellOpenFailureReason as ShellOpenFailureReasonType } from '../shared/shell/constants';
 import { type ShellGetBrowserAppsInput, ShellIpc, ShellOpenFailureReason } from '../shared/shell/constants';
 import { AgentManager } from './agentManager';
+import { buildAccountOwnerKey, LOCAL_ACCOUNT_OWNER_KEY } from './accountOwner';
 import { APP_NAME, APP_USER_MODEL_ID, DB_FILENAME, DEEP_LINK_PROTOCOLS, PRODUCT_NAME } from './appConstants';
 import { applyMacAppMenu } from './appMenu';
 import { createLocalFileProtocolResponse } from './artifactLocalFileProtocol';
@@ -2859,10 +2860,53 @@ const ensureOpenClawTokenProxyConfigApplied = (): Promise<boolean> => {
   return promise;
 };
 
+/**
+ * 当前登录账号的归属键。会话与长期记忆按它分桶 —— 退出登录后换账号，
+ * 新账号不会看到上一个账号的会话列表与记忆（见 src/main/accountOwner.ts）。
+ *
+ * 直接读 kv 而不复用 getAuthUser()，是为了能在文件靠前的位置定义：
+ * getCoworkStore() 需要它，而后者定义在 auth 区块之前。
+ * 未登录 / 读不到用户时返回 'local'，存量数据保持可见可写。
+ */
+const getCurrentOwnerAccountKey = (): string => {
+  try {
+    const store = getStore();
+    const authUser = store.get<Record<string, unknown>>(AUTH_USER_STORE_KEY) ?? null;
+    if (authUser) return buildAccountOwnerKey(authUser);
+    // 旧登录通道（短信登录）只往 kv 的 user_config.userInfo 写登录态、不写 auth_user，
+    // 那条通道进来的账号同样要分桶，否则它们的会话会全部挤在 'local' 里。
+    const userConfig = store.get<{ userInfo?: Record<string, unknown> }>('user_config');
+    return buildAccountOwnerKey(userConfig?.userInfo ?? null);
+  } catch (error) {
+    console.warn('[AccountIsolation] failed to resolve owner account key:', error);
+    return LOCAL_ACCOUNT_OWNER_KEY;
+  }
+};
+
+/**
+ * 把还没有账号归属的存量数据认领给当前登录账号。只在第一次认领时生效，
+ * 见 SqliteStore.claimUnownedAccountDataForAccount。
+ */
+const ensureAccountDataOwnerClaimed = (reason: string): void => {
+  try {
+    const claimed = getStore().claimUnownedAccountDataForAccount(getCurrentOwnerAccountKey());
+    if (claimed) {
+      console.log(
+        `[AccountIsolation] claimed legacy data (${reason}): `
+        + `${claimed.sessions} session(s), ${claimed.memories} memory row(s)`,
+      );
+    }
+  } catch (error) {
+    console.warn('[AccountIsolation] failed to claim legacy account data:', error);
+  }
+};
+
 const getCoworkStore = () => {
   if (!coworkStore) {
     const sqliteStore = getStore();
-    coworkStore = new CoworkStore(sqliteStore.getDatabase());
+    coworkStore = new CoworkStore(sqliteStore.getDatabase(), {
+      getOwnerAccountKey: getCurrentOwnerAccountKey,
+    });
     const cleaned = coworkStore.autoDeleteNonPersonalMemories();
     if (cleaned > 0) {
       console.info(`[cowork-memory] Auto-deleted ${cleaned} non-personal/procedural memories`);
@@ -8587,6 +8631,10 @@ if (!gotTheLock) {
       saveAuthTokens(body.data.accessToken, body.data.refreshToken);
       saveAuthUser(body.data.user);
       authAccountGeneration += 1;
+      // 换账号后的归属收敛：把还没有账号归属的存量会话与记忆认领给当前账号
+      // （仅首次生效，由 kv 栅栏把关）。不做这一步，升级上来的老用户登录后
+      // 会因为读侧已按账号过滤而看到空的历史列表。
+      ensureAccountDataOwnerClaimed('login');
       console.log('[Auth] exchange user data:', JSON.stringify(body.data.user));
       const previousQuotaGateState = getAuthQuotaGateState();
       const quota = normalizeQuota(body.data.quota);
@@ -17289,6 +17337,9 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     store = await initStore();
     profiler.measure('initStore');
     console.log('[Main] initApp: store initialized');
+    // 上次退出前若仍处于登录态，kv 里的 auth_user 还在 —— 把升级上来的存量会话与
+    // 记忆认领给这个账号，否则加了账号过滤之后老用户会看不到自己的历史。
+    ensureAccountDataOwnerClaimed('startup');
     const libraryLocalStore = new LibraryLocalStore(store.getDatabase());
     const emitLibraryChanged = (payload: LibraryChangedPayload): void => {
       for (const window of BrowserWindow.getAllWindows()) {

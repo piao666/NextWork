@@ -27,6 +27,7 @@ import {
   clearServerModels,
   setServerModels,
 } from '../store/slices/modelSlice';
+import { setCurrentSessionId, setSessions } from '../store/slices/coworkSlice';
 import {
   getEnterpriseRoleDisplayLabel,
   pickPrimaryEnterpriseRole,
@@ -634,6 +635,8 @@ class AuthService {
         store.dispatch(setLoggedIn({ user: result.user, quota: result.quota }));
         void this.fetchProfileSummary();
         this.refreshQuota();
+        // 登录是账号切换的入口：把 Redux 里可能残留的上一个账号的会话清掉再重拉。
+        await this.resetCoworkViewForAccountChange();
         return true;
       }
       writeAuthRendererLog('warn', 'login callback exchange was rejected');
@@ -1150,6 +1153,27 @@ class AuthService {
     store.dispatch(expired ? setAuthExpired() : setLoggedOut());
     store.dispatch(clearServerModels());
     await this.loadPublicPricingCatalogModels();
+    await this.resetCoworkViewForAccountChange();
+  }
+
+  /**
+   * 账号变化后重置本地的会话视图。
+   *
+   * 主进程从这一版起按账号过滤会话与长期记忆，但 Redux 里还留着上一个账号的条目：
+   * 不主动清空再重拉的话，侧边栏与主对话区会继续显示别人的会话（退出登录后换账号
+   * 数据"没隔离"的现场观感就是这么来的）。
+   *
+   * coworkService 走动态 import，避免 authService ↔ coworkService 的循环依赖。
+   */
+  private async resetCoworkViewForAccountChange(): Promise<void> {
+    store.dispatch(setSessions([]));
+    store.dispatch(setCurrentSessionId(null));
+    try {
+      const { coworkService } = await import('./cowork');
+      await coworkService.loadSessions();
+    } catch (error) {
+      console.warn('[AuthService] failed to reload cowork sessions after account change:', error);
+    }
   }
 
   /**
