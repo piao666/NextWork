@@ -108,7 +108,19 @@ export function normalizeWorkspaceSkillRoots(roots: WorkspaceSkillRoots): Worksp
     : { agentWorkspaceDir };
 }
 
+// A permanently-broken SKILL.md is re-scanned on every turn, and this path had no
+// dedupe at all: the same diagnostic re-printed on each pass and flooded the
+// gateway log (2026-09-23: three invalid skills, every scan). Keyed by path +
+// message so editing the file (or a different failure) reports again.
+const reportedInvalidSkills = new Map<string, true>();
+
 function warnInvalidSkill(source: string, diagnostic: LocalSkillLoadDiagnostic): void {
+  const dedupeKey = `${diagnostic.path}\u0000${diagnostic.message}`;
+  if (reportedInvalidSkills.has(dedupeKey)) {
+    return;
+  }
+  reportedInvalidSkills.set(dedupeKey, true);
+  pruneMapToMaxSize(reportedInvalidSkills, MAX_SKILL_ENTRY_CACHE_SIZE * 4);
   skillsLogger.warn("Skipping invalid skill.", {
     source,
     filePath: diagnostic.path,
@@ -122,9 +134,14 @@ function warnInvalidSkill(source: string, diagnostic: LocalSkillLoadDiagnostic):
 // Shared by both merge paths so a dropped skill is never silent: the by-name merge in
 // loadSkillEntries and the execution-directory filter in loadMergedWorkspaceSkills.
 function warnSkillPrecedenceCollision(winner: Skill, loser: Skill, workspaceDir: string): void {
+  // getSkillsSnapshotVersion(workspaceDir) must NOT be part of this key: the
+  // snapshot version advances on every skill re-scan, so an unchanged collision
+  // minted a brand-new key each turn and this dedupe never fired — the log
+  // showed the identical winner/loser pair on every scan. The participants
+  // (name + source + path on both sides) are what actually identify a
+  // collision; workspaceDir still scopes it per workspace.
   const collisionKey = JSON.stringify([
     workspaceDir,
-    getSkillsSnapshotVersion(workspaceDir),
     winner.name,
     winner.source,
     winner.filePath,
