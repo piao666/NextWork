@@ -7825,7 +7825,11 @@ this.logAssistantModelLabel(
    * session-level stop — stopSession would set the manually-stopped flag and
    * suppress the displacing real turn's own events.
    */
-  private retirePrewarmPingTurn(sessionId: string, pingTurn: ActiveTurn): void {
+  private retirePrewarmPingTurn(
+    sessionId: string,
+    pingTurn: ActiveTurn,
+    reason: 'displaced' | 'abort-guard' = 'displaced',
+  ): void {
     for (const knownRunId of pingTurn.knownRunIds) {
       this.rememberRecentlyClosedRunId(knownRunId, {
         sessionId,
@@ -7841,7 +7845,9 @@ this.logAssistantModelLabel(
     this.pendingTurns.delete(sessionId);
     pending?.resolve();
     console.log(
-      `[OpenClawRuntime] real turn displaced the prewarm ping on session ${sessionId} `
+      `[OpenClawRuntime] ${reason === 'abort-guard'
+        ? 'prewarm abort guard retired the ping'
+        : 'real turn displaced the prewarm ping'} on session ${sessionId} `
       + `(ping run ${pingTurn.runId}).`,
     );
   }
@@ -14917,7 +14923,23 @@ this.logAssistantModelLabel(
             `[OpenClawRuntime] prewarm abort guard firing for session ${session.id} `
             + `after ${OpenClawRuntimeAdapter.GATEWAY_PREWARM_ABORT_DELAY_MS}ms.`,
           );
-          this.stopSession(session.id);
+          // retirePrewarmPingTurn, NOT stopSession (2026-09-23 反馈：另一条对话
+          // 自己冒出回复 / 自己"停了")。ping 落在用户的真实会话上时，stopSession
+          // 会一次留下三处污染：
+          //   1. manuallyStoppedSessions —— 桌面会话此后永久吞事件（ensureActiveTurn
+          //      在 14499 直接 return），用户那个对话再也不响；
+          //   2. status:'idle' + emitSessionStatus + emit('sessionStopped') —— UI 上
+          //      表现为"另一个对话自己停了"；
+          //   3. 清 turn 时没记 recentlyClosedRunId —— 迟到的 chat.final 落到
+          //      ensureActiveTurn 会重建一个 isPrewarmTurn=false 的新 turn，绕过
+          //      resolveAssistantSegmentText 的短路，把 ping 的回复连同思考一起
+          //      落库并推给 UI（即用户看到的"另一个对话自己回了句在的，有什么可以
+          //      帮你的？"）。这正是 127e91ee47 修了却没生效的原因：它堵的是 turn
+          //      上的标记，真凶是标记随 turn 一起被 stopSession 销毁后重建。
+          // retire 走的是同一条既有的 best-effort 语义（7820-7826）：只做客户端
+          // 隔离，不 abort gateway run —— 不做 session 级 abort 是因为它的 fallback
+          // 会误杀同会话里用户的 run（2026-09-14 misfire 同类事故）。
+          this.retirePrewarmPingTurn(session.id, activeTurn, 'abort-guard');
         }
       }, OpenClawRuntimeAdapter.GATEWAY_PREWARM_ABORT_DELAY_MS);
 
