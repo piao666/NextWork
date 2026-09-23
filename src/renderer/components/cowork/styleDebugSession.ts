@@ -723,7 +723,7 @@ export function buildStyleDebugPayload(bottomState: StyleDebugBottomState): Styl
       modelOverride: '',
       executionMode: 'auto',
       activeSkillIds: [],
-      // 空 agentId → headerAgent 落到「企业AI工作台」+ 主头像（见 CoworkSessionDetail 的 assistantHeaderAgent）。
+      // 空 agentId → headerAgent 落到主 agent 的默认展示名 + 主头像（见 CoworkSessionDetail 的 assistantHeaderAgent）。
       agentId: '',
       messages,
       // offset 0 + totalMessages 对齐 = 已被判定为「已加载完整历史」，
