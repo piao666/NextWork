@@ -280,7 +280,7 @@ const ToolCallGroup: React.FC<{
         style={{ lineHeight: 1 }}
         aria-hidden="true"
       />
-      {/* 进行中的蓝点已隐藏（原实现留档备查），只保留完成态的红/绿点。
+      {/* 进行中的蓝点已隐藏（原实现留档备查），成功态也不再打点，只保留失败态红点。
       <span className={`mt-1.5 w-2 h-2 rounded-full flex-shrink-0 ${
         !toolResult && isSessionStreaming
           ? 'bg-blue-500 animate-pulse'
@@ -291,10 +291,8 @@ const ToolCallGroup: React.FC<{
               : 'bg-green-500'
       }`} />
       */}
-      {toolResult && (
-        <span className={`mt-1.5 w-2 h-2 rounded-full flex-shrink-0 ${
-          isToolError ? 'bg-red-500' : 'bg-green-500'
-        }`} />
+      {toolResult && isToolError && (
+        <span className="mt-1.5 w-2 h-2 rounded-full flex-shrink-0 bg-red-500" />
       )}
       <div className="flex-1 min-w-0">
         <div className="flex items-center gap-2 flex-wrap">
