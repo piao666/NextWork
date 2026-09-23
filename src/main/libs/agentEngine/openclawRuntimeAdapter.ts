@@ -6144,8 +6144,15 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       throw error;
     }
 
-    this.store.updateSession(sessionId, { status: 'running' });
-    this.emitSessionStatus(sessionId, 'running');
+    // 预热 ping 轮对 store / renderer 零可见（契约见 prewarmGatewayTurn）：这一轮
+    // 是 app 在引擎 ready 后自己发的隐藏 ping，用户根本没碰过这个会话，却会把它
+    // 标成 running —— 左侧列表冒出绿点、updated_at 被刷成「刚刚」，看起来就像
+    // "另一个对话自己执行了"（2026-09-24 反馈）。此处 turn 尚未注册（注册在下面
+    // 的 turn-slot guard 之后），所以只能看 options。
+    if (options.isPrewarmTurn !== true) {
+      this.store.updateSession(sessionId, { status: 'running' });
+      this.emitSessionStatus(sessionId, 'running');
+    }
     setCoworkProxySessionId(sessionId);
 
     // ── 技能路由前置段（Phase 1 · 2026-09-23 意图分类器改造）────────────────
@@ -10616,10 +10623,16 @@ this.logAssistantModelLabel(
       turn.allowRecentlyClosedRunRetryReopenOnCleanup = true;
     }
 
-    this.store.updateSession(sessionId, { status: 'completed' });
+    // 同上：预热 ping 轮不碰会话状态、不推完成事件，否则 updated_at 被刷新，
+    // 左侧列表无端把它顶到「刚刚」。
+    if (!turn.isPrewarmTurn) {
+      this.store.updateSession(sessionId, { status: 'completed' });
+    }
     coworkTrace(sessionId, 'engine.complete', `runId=${turn.runId}`);
     finishCoworkTurn(sessionId);
-    this.emit('complete', sessionId, turn.runId);
+    if (!turn.isPrewarmTurn) {
+      this.emit('complete', sessionId, turn.runId);
+    }
     this.cleanupSessionTurn(sessionId);
     this.resolveTurn(sessionId);
   }
@@ -12331,8 +12344,11 @@ this.logAssistantModelLabel(
     turn.finalCompletionFlushOnLifecycleEnd = undefined;
     turn.finalCompletionAllowLateContinuation = undefined;
     this.clearContextMaintenanceState(sessionId, turn, 'deferred completion finished');
-    this.store.updateSession(sessionId, { status: 'completed' });
-    this.emit('complete', sessionId, runId);
+    // 同上：预热 ping 轮不改会话状态、不推完成事件。
+    if (!turn.isPrewarmTurn) {
+      this.store.updateSession(sessionId, { status: 'completed' });
+      this.emit('complete', sessionId, runId);
+    }
     this.cleanupSessionTurn(sessionId);
     this.resolveTurn(sessionId);
   }
