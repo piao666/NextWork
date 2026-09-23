@@ -6464,6 +6464,13 @@ if (!gotTheLock) {
     fetch: (url, options) => net.fetch(url, options),
     getRefreshUrl: () => `${getServerApiBaseUrl()}/api/auth/refresh`,
     buildRefreshRequestBody: refreshToken => JSON.stringify(withKeyfromBody({ refreshToken })),
+    // 凭证确认作废时唯一的自救出口：清认证态 + 通知渲染层回登录页（弹
+    // coworkErrorNextWorkLoginExpired 提示）。只动认证相关的 kv 与模型元数据，
+    // 不碰对话数据，所以清完重新登录即可恢复。
+    //
+    // 坑：这个回调只在刷新被判为 TerminalFailure 时才触发。若把更多状态码留作
+    // 「瞬态」，用户就会卡在「提示稍后重试」的死循环里、永远等不到去重新登录——
+    // 触发条件见 authSessionManager.ts 的 REFRESH_REJECTION_TERMINAL_THRESHOLD。
     onTerminalFailure: () => {
       clearLocalAuthSession({
         reason: AuthSessionChangeReason.RefreshRejected,

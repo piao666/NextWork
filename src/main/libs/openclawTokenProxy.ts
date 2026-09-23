@@ -190,6 +190,15 @@ function collectRequestBody(req: http.IncomingMessage): Promise<Buffer> {
   });
 }
 
+/**
+ * LobsterAI Server 的上游 403 既可能是「access token 过期」，也可能是网关层直接拒绝，
+ * 两种都值得先换一次 token 再试，所以这里把 403 与 401 一并视为刷新信号。
+ *
+ * 坑：与 coworkOpenAICompatProxy.ts 里的同名判断 shouldRefreshProxyToken **语义相反** ——
+ * 那边对 LobsterAI Server 的 403 明确「不刷新」（只认 401），只有非 LobsterAI provider
+ * 才认 403。两条 proxy 打的是同一批上游却对 403 判然相反，改这里之前先确认另一条的行为，
+ * 否则会出现「一条在刷新、一条在干等」的错位。
+ */
 function shouldRefreshLobsterAIToken(status: number): boolean {
   return status === 401 || status === 403;
 }
@@ -198,6 +207,21 @@ function isTemporaryAuthRefreshFailure(result: AuthTokenRefreshResult): boolean 
   return result.outcome === AuthRefreshOutcome.TransientFailure;
 }
 
+/**
+ * 本地自造的 503 —— **不是上游返回的**。
+ *
+ * 上游那一步的结果是 403（见调用点的 `received ${status}` 日志），这里把「刷新也没成功」
+ * 包装成 503 + Retry-After 交回引擎，语义是「稍后重试」。
+ *
+ * 排查时的坑：日志里会同时出现「上游 received 403」和「HTTP 503 Login verification is
+ * temporarily unavailable」，很容易顺着 503 去查后端；后端从头到尾只回过 403，这个 503
+ * 是代理层生成的。
+ *
+ * 它是否出现，取决于 authSessionManager 对刷新失败的定性：只有 TransientFailure 才走到
+ * 这里。若上游 403 的同时刷新也 403（这对凭证确已作废），该分支就会永远成立 —— 引擎无限
+ * 重试、界面永远停在「暂时不可用」，用户拿不到任何自救入口。定性逻辑与阈值见
+ * authSessionManager.ts 的 REFRESH_REJECTION_TERMINAL_THRESHOLD。
+ */
 function writeTemporaryAuthRefreshFailure(res: http.ServerResponse): void {
   res.writeHead(503, {
     'Content-Type': 'application/json',
@@ -349,6 +373,14 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     }
 
     // 只在 LobsterAI Server 模式下尝试刷新 token (NewAPI 使用固定 API Key)
+    //
+    // 401/403 走两段式补救，顺序别调换：
+    //   ① 先用 tokenGetter 的最新 accessToken 原样重试一次 —— 廉价路径。同机多实例共用
+    //      同一账号时，另一个实例可能刚换过凭证，本地这份还没更新（不透明 token，无法
+    //      自查有效期），直接重试往往就好了。
+    //   ② 仍然被拒才真正打 /api/auth/refresh，拿到新 token 再试。
+    // ②之后仍无 accessToken 时，回给引擎的响应由 refreshResult 的定性决定：瞬态 → 503
+    // （见 writeTemporaryAuthRefreshFailure），终态 → 落到下面 pipeResponse 把上游 403 原样透出。
     if (!isNewAPI && shouldRefreshLobsterAIToken(result.status) && tokenRefresher) {
       const latestAccessToken = tokenGetter?.()?.accessToken;
       if (latestAccessToken && latestAccessToken !== tokens.accessToken) {
