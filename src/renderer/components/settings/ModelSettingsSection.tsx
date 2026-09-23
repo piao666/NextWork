@@ -813,7 +813,7 @@ const ModelSettingsSection: React.FC<ModelSettingsSectionProps> = ({
                         }}
                       >
                         <div
-                          className={`w-3 h-3 rounded-full bg-white shadow-md transform transition-transform ${
+                          className={`w-3 h-3 rounded-full bg-surface shadow-md transform transition-transform ${
                             effectiveEnabled ? 'translate-x-3.5' : 'translate-x-0.5'
                           }`}
                         />
@@ -1775,7 +1775,7 @@ const ModelSettingsSection: React.FC<ModelSettingsSectionProps> = ({
                 {/* GLM Coding Plan 提示 */}
                 {activeProvider === 'zhipu' && providers.zhipu.codingPlanEnabled && (
                   <div className="mt-1.5 p-2 rounded-lg bg-primary-muted border border-primary-muted">
-                    <p className="text-[11px] text-primary dark:text-primary">
+                    <p className="text-[11px] text-primary">
                       <span className="font-medium">GLM Coding Plan:</span> {i18nService.t('zhipuCodingPlanEndpointHint')}
                     </p>
                   </div>
@@ -1783,7 +1783,7 @@ const ModelSettingsSection: React.FC<ModelSettingsSectionProps> = ({
                 {/* Qwen Coding Plan 提示 */}
                 {activeProvider === 'qwen' && providers.qwen.codingPlanEnabled && (
                   <div className="mt-1.5 p-2 rounded-lg bg-primary-muted border border-primary-muted">
-                    <p className="text-[11px] text-primary dark:text-primary">
+                    <p className="text-[11px] text-primary">
                       <span className="font-medium">Coding Plan:</span> {i18nService.t('qwenCodingPlanEndpointHint')}
                     </p>
                   </div>
@@ -1791,7 +1791,7 @@ const ModelSettingsSection: React.FC<ModelSettingsSectionProps> = ({
                 {/* Volcengine Coding Plan 提示 */}
                 {activeProvider === 'volcengine' && providers.volcengine.codingPlanEnabled && (
                   <div className="mt-1.5 p-2 rounded-lg bg-primary-muted border border-primary-muted">
-                    <p className="text-[11px] text-primary dark:text-primary">
+                    <p className="text-[11px] text-primary">
                       <span className="font-medium">Coding Plan:</span> {i18nService.t('volcengineCodingPlanEndpointHint')}
                     </p>
                   </div>
@@ -1799,7 +1799,7 @@ const ModelSettingsSection: React.FC<ModelSettingsSectionProps> = ({
                 {/* Moonshot Coding Plan 提示 */}
                 {activeProvider === 'moonshot' && providers.moonshot.codingPlanEnabled && (
                   <div className="mt-1.5 p-2 rounded-lg bg-primary-muted border border-primary-muted">
-                    <p className="text-[11px] text-primary dark:text-primary">
+                    <p className="text-[11px] text-primary">
                       <span className="font-medium">Coding Plan:</span> {i18nService.t('moonshotCodingPlanEndpointHint')}
                     </p>
                   </div>
@@ -1807,7 +1807,7 @@ const ModelSettingsSection: React.FC<ModelSettingsSectionProps> = ({
                 {/* Qianfan Coding Plan 提示 */}
                 {activeProvider === 'qianfan' && providers.qianfan.codingPlanEnabled && (
                   <div className="mt-1.5 p-2 rounded-lg bg-primary-muted border border-primary-muted">
-                    <p className="text-[11px] text-primary dark:text-primary">
+                    <p className="text-[11px] text-primary">
                       <span className="font-medium">Coding Plan:</span> {i18nService.t('qianfanCodingPlanEndpointHint')}
                     </p>
                   </div>
@@ -1815,7 +1815,7 @@ const ModelSettingsSection: React.FC<ModelSettingsSectionProps> = ({
                 {/* Xiaomi Coding Plan 提示 */}
                 {activeProvider === 'xiaomi' && providers.xiaomi.codingPlanEnabled && (
                   <div className="mt-1.5 p-2 rounded-lg bg-primary-muted border border-primary-muted">
-                    <p className="text-[11px] text-primary dark:text-primary">
+                    <p className="text-[11px] text-primary">
                       <span className="font-medium">Coding Plan:</span> {i18nService.t('xiaomiCodingPlanEndpointHint')}
                     </p>
                   </div>

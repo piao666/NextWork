@@ -1,5 +1,6 @@
 import { ArrowPathIcon, XCircleIcon as XCircleIconSolid } from '@heroicons/react/20/solid';
 import { XMarkIcon } from '@heroicons/react/24/outline';
+import { replaceOpenClawBrandText } from '@shared/branding/openClawBrandText';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useDispatch, useSelector } from 'react-redux';
@@ -7,7 +8,6 @@ import { useDispatch, useSelector } from 'react-redux';
 import type { SkillSecurityReport as SkillSecurityReportData } from '../../../main/libs/skillSecurity/skillSecurityTypes';
 import { ENABLE_OPENCLAW_SKILL_SYNC } from '../../../shared/featureFlags';
 import { i18nService } from '../../services/i18n';
-import { replaceOpenClawBrandText } from '@shared/branding/openClawBrandText';
 import {
   compareVersions,
   containsChinese,

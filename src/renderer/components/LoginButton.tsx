@@ -266,7 +266,7 @@ const DiamondSparkleIcon: React.FC = () => (
     strokeWidth="1.4"
     strokeLinecap="round"
     strokeLinejoin="round"
-    className="h-4 w-4 shrink-0 text-[#111111] dark:text-white"
+    className="h-4 w-4 shrink-0 text-foreground dark:text-white"
     aria-hidden="true"
   >
     <path d="M12 4.75 14.15 9.85 19.25 12 14.15 14.15 12 19.25 9.85 14.15 4.75 12 9.85 9.85 12 4.75Z" />
@@ -352,7 +352,7 @@ const PointsStackIcon: React.FC = () => (
     fill="none"
     stroke="currentColor"
     strokeWidth="1.4"
-    className="h-4 w-4 shrink-0 text-[#111111] dark:text-white"
+    className="h-4 w-4 shrink-0 text-foreground dark:text-white"
     aria-hidden="true"
   >
     <ellipse cx="12" cy="7.75" rx="5.75" ry="2.5" />
@@ -1045,7 +1045,7 @@ const LoginButton: React.FC<LoginButtonProps> = ({
         className={
           useSidebarPromoLogin
             ? 'sidebar-login-rainbow inline-flex h-7 w-[5.75rem] shrink-0 cursor-pointer items-center justify-center whitespace-nowrap rounded-md px-2.5 text-[13px] font-medium leading-none transition-[filter,transform]'
-            : 'inline-flex h-7 items-center justify-start gap-2 rounded-md px-1.5 text-sm font-normal text-foreground/80 transition-colors hover:bg-black/[0.03] dark:hover:bg-white/[0.04] cursor-pointer'
+            : 'inline-flex h-7 items-center justify-start gap-2 rounded-md px-1.5 text-sm font-normal text-foreground/80 transition-colors hover:bg-surface-raised cursor-pointer'
         }
       >
         {isLoggedIn ? (

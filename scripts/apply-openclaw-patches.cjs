@@ -413,6 +413,15 @@ const legacyStrongPatchValidators = {
 };
 
 const v20260801StrongPatchValidators = {
+  'openclaw-read-binary-guard.patch': [
+    {
+      file: 'src/agents/sessions/tools/read.ts',
+      snippets: [
+        'const isBinaryPayload = buffer.includes(0);',
+        'is not inlined as text. Extract its contents with a command instead of read.',
+      ],
+    },
+  ],
   'openclaw-aborted-tool-loop-breaker.patch': [
     {
       file: 'src/agents/embedded-agent-runner/replay-history.ts',

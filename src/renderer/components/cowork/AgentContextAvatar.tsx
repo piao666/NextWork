@@ -37,7 +37,7 @@ const AgentContextAvatar: React.FC<{
 
   if (isAgentImageAvatar(agent.icon)) {
     return (
-      <div className={`rounded-full relative overflow-hidden bg-white border border-white dark:border-white flex-shrink-0 ${className}`}>
+      <div className={`rounded-full relative overflow-hidden bg-surface border border-white flex-shrink-0 ${className}`}>
         <RecoverableAgentImageAvatar
           agentId={agent.id}
           icon={agent.icon}

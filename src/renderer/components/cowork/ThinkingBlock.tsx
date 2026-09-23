@@ -39,7 +39,7 @@ const renderContentWithLinks = (text: string): React.ReactNode => {
           href={url}
           target="_blank"
           rel="noopener noreferrer"
-          className="text-[#294AFB] break-words [overflow-wrap:anywhere]"
+          className="text-primary break-words [overflow-wrap:anywhere]"
           onClick={(event) => {
             event.preventDefault();
             event.stopPropagation();
@@ -142,7 +142,7 @@ const ThinkingBlock: React.FC<{
       </div>
       {isExpanded && (
         <div className={compact
-          ? 'cowork-scrollbar ml-2 mt-1 max-h-[207px] overflow-y-auto border-l-4 border-[#EBEBEB] pl-4 pr-3 pb-2'
+          ? 'cowork-scrollbar ml-2 mt-1 max-h-[207px] overflow-y-auto border-l-4 border-border pl-4 pr-3 pb-2'
           : 'cowork-scrollbar px-3 pb-3 max-h-[207px] overflow-y-auto border-t border-border/50'}>
           <div className="text-xs leading-relaxed text-muted whitespace-pre-wrap pt-2">
             {renderContentWithLinks(renderedContent)}

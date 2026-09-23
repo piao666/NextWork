@@ -206,9 +206,9 @@ const DocxSubRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) => {
   }
 
   return (
-    <div className="relative h-full flex flex-col overflow-hidden bg-[#f5f5f5]">
+    <div className="relative h-full flex flex-col overflow-hidden bg-surface-raised">
       {rendered && pageCount > 0 && (
-        <div className="shrink-0 border-b border-[#e0e0e0] px-3 py-1.5 text-xs text-[#999]">
+        <div className="shrink-0 border-b border-border px-3 py-1.5 text-xs text-muted">
           <span>{pageCount} {t('artifactPdfPageCount')}</span>
         </div>
       )}
@@ -404,8 +404,8 @@ const PdfCanvasSubRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) =>
   const zoomedRenderWidth = Math.max(120, Math.floor(renderWidth * zoomFactor));
 
   return (
-    <div className="relative h-full flex flex-col overflow-hidden bg-[#f5f5f5]">
-      <div className="shrink-0 border-b border-[#e0e0e0] px-3 py-1.5 text-xs text-[#999]">
+    <div className="relative h-full flex flex-col overflow-hidden bg-surface-raised">
+      <div className="shrink-0 border-b border-border px-3 py-1.5 text-xs text-muted">
         <span>{pageCount} {t('artifactPdfPageCount')}</span>
       </div>
       <div ref={containerRef} className="flex-1 overflow-auto p-6" onWheel={handleWheelZoom}>
@@ -484,7 +484,7 @@ const PdfPageCanvas: React.FC<{
   return (
     <canvas
       ref={canvasRef}
-      className="mx-auto block bg-white shadow-md rounded-sm"
+      className="mx-auto block bg-surface shadow-md rounded-sm"
       style={{ minHeight: height || 200 }}
     />
   );
@@ -542,7 +542,7 @@ const NativePdfSubRenderer: React.FC<{ artifact: Artifact; onFallback: () => voi
   }, [artifact.contentVersion, artifact.filePath, onFallback]);
 
   return (
-    <div className="relative h-full flex flex-col overflow-hidden bg-[#f5f5f5]">
+    <div className="relative h-full flex flex-col overflow-hidden bg-surface-raised">
       {loading && (
         <div className="absolute inset-0 flex items-center justify-center text-muted text-sm">
           {t('artifactDocumentLoading')}
@@ -840,7 +840,7 @@ const PptxHtmlFallback: React.FC<{ artifact: Artifact; data: ArrayBuffer }> = ({
       <div className="px-3 py-1.5 text-xs text-muted border-b border-border shrink-0">
         {t('artifactSlideCount').replace('{count}', String(slideHtmls.length))}
       </div>
-      <div className="flex-1 overflow-auto p-4 space-y-4 bg-[#f3f4f6]">
+      <div className="flex-1 overflow-auto p-4 space-y-4 bg-surface-raised">
         {slideHtmls.map((html, i) => (
           <div key={i} className="shadow-lg rounded overflow-hidden">
             <iframe

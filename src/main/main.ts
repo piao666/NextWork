@@ -2708,7 +2708,7 @@ const bootstrapOpenClawEngine = async (
     } catch (error) {
       console.error(`[OpenClaw] bootstrap failed (${reason}, ${elapsed()}):`, error);
       if (manager.getStatus().phase === OpenClawEnginePhase.Starting) {
-        return manager.setExternalError(error instanceof Error ? error.message : 'OpenClaw startup failed.');
+        return manager.setExternalError(error instanceof Error ? error.message : '引擎网关启动失败。');
       }
       return manager.getStatus();
     }
@@ -2746,7 +2746,7 @@ const ensureOpenClawRunningForCowork = async () => {
   trace('after ensureOpenClawTokenProxyConfigApplied');
   if (!proxyConfigApplied) {
     return getOpenClawEngineManager().setExternalError(
-      'Local AI service connection recovery failed. Please try again shortly.',
+      '本地 AI 服务连接恢复失败，请稍后重试。',
     );
   }
 
@@ -3469,8 +3469,10 @@ const _syncOpenClawConfigImpl = async (
   );
   if (!syncResult.ok) {
     console.log(`${D()} sync FAILED: ${syncResult.error}`);
+    // The raw sync error is already logged above; the overlay only renders
+    // Chinese, so hand it a Chinese summary instead of the English detail.
     const status = getOpenClawEngineManager().setExternalError(
-      `OpenClaw config sync failed: ${syncResult.error || 'unknown error'}`,
+      '引擎配置同步失败，请重试或使用一键修复。',
     );
     return {
       success: false,
@@ -3970,11 +3972,11 @@ const repairOpenClawGatewayState = (): Promise<OpenClawGatewayRepairResult> => {
         status,
         originalPath: backupResult.originalPath,
         backupPath: backupResult.backupPath,
-        error: success ? undefined : status.message || 'Failed to restart OpenClaw gateway after repair.',
+        error: success ? undefined : status.message || '修复后引擎网关重新启动失败。',
       };
     } catch (error) {
       console.error('[OpenClawRepair] gateway state repair failed:', error);
-      const message = error instanceof Error ? error.message : 'Failed to repair OpenClaw gateway state.';
+      const message = error instanceof Error ? error.message : '修复引擎网关状态失败。';
       return {
         success: false,
         status: manager.setExternalError(message),

@@ -212,7 +212,7 @@ const KitsPopover: React.FC<KitsPopoverProps> = ({
             <button
               type="button"
               onClick={handleOpenMarketplace}
-              className="mt-3 w-full rounded-lg bg-[#294AFB] px-3 py-1.5 text-[12px] font-medium text-white transition-colors hover:bg-[#294AFB]/90"
+              className="mt-3 w-full rounded-lg bg-primary px-3 py-1.5 text-[12px] font-medium text-white transition-colors hover:bg-primary/90"
             >
               {i18nService.t('kitGoInstall')}
             </button>
@@ -238,7 +238,7 @@ const KitsPopover: React.FC<KitsPopoverProps> = ({
                   icon={kit.icon}
                   className="mt-[3px] h-8 w-8"
                   imgClassName="rounded-lg"
-                  fallbackClassName="rounded-lg bg-[#294AFB]/10 text-[#294AFB]"
+                  fallbackClassName="rounded-lg bg-primary/10 text-primary"
                   fallbackIconClassName="h-4 w-4"
                 />
                 <div className="flex-1 min-w-0">
@@ -257,7 +257,7 @@ const KitsPopover: React.FC<KitsPopoverProps> = ({
                   </p>
                 </div>
                 {isActive && (
-                  <CheckIcon className="mt-1 h-3.5 w-3.5 flex-shrink-0 text-[#294AFB]" />
+                  <CheckIcon className="mt-1 h-3.5 w-3.5 flex-shrink-0 text-primary" />
                 )}
               </button>
             );

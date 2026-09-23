@@ -254,7 +254,7 @@ const NewUserOnboardingHeroAnimation: React.FC = () => (
       `}
     </style>
     <div className="absolute inset-0 bg-[radial-gradient(circle_at_50%_35%,rgba(255,255,255,0.78),rgba(238,243,255,0)_58%)] dark:bg-[radial-gradient(circle_at_50%_35%,rgba(255,255,255,0.1),rgba(255,255,255,0)_58%)]" />
-    <div className="lobster-onboarding-create-frame absolute left-1/2 top-[35px] flex h-8 w-[198px] items-center justify-center rounded-lg bg-white text-xs font-medium text-foreground shadow-[0_8px_22px_rgba(35,56,109,0.12)] dark:bg-surface-raised dark:shadow-[0_8px_22px_rgba(0,0,0,0.28)]">
+    <div className="lobster-onboarding-create-frame absolute left-1/2 top-[35px] flex h-8 w-[198px] items-center justify-center rounded-lg bg-surface text-xs font-medium text-foreground shadow-[0_8px_22px_rgba(35,56,109,0.12)] dark:bg-surface-raised dark:shadow-[0_8px_22px_rgba(0,0,0,0.28)]">
       {i18nService.t('newChat')}
     </div>
     <div className="lobster-onboarding-result-frame absolute inset-0">
@@ -265,7 +265,7 @@ const NewUserOnboardingHeroAnimation: React.FC = () => (
         <div className="absolute left-5 top-8 h-1.5 w-6 rounded-full bg-[#9dbdf8]" />
         <div className="absolute left-5 top-[44px] h-1.5 w-4 rounded-full bg-[#c1d3fb]" />
       </div>
-      <div className="lobster-onboarding-card-image absolute h-[66px] w-[64px] rounded-lg border-[3px] border-white bg-[#dfeaff] shadow-[0_11px_26px_rgba(53,83,139,0.17)] dark:border-border dark:bg-[#223047] dark:shadow-[0_11px_26px_rgba(0,0,0,0.28)]">
+      <div className="lobster-onboarding-card-image absolute h-[66px] w-[64px] rounded-lg border-[3px] border-white bg-[#dfeaff] shadow-[0_11px_26px_rgba(53,83,139,0.17)] dark:border-border dark:bg-surface dark:shadow-[0_11px_26px_rgba(0,0,0,0.28)]">
         <div className="absolute left-4 top-4 h-3.5 w-3.5 rounded-full bg-[#ffdf69]" />
         <div className="absolute bottom-2.5 left-2.5 h-8 w-10 rounded-[9px] bg-[#b7d5f4]" />
         <div className="absolute bottom-2.5 right-1.5 h-10 w-9 rounded-[10px] bg-[#c7ddf8]" />

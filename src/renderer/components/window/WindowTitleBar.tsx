@@ -26,7 +26,7 @@ const WindowControlAction = {
 } as const;
 type WindowControlAction = typeof WindowControlAction[keyof typeof WindowControlAction];
 
-const WINDOW_CAPTION_BUTTON_CLASS_NAME = 'non-draggable relative h-8 w-8 inline-flex items-center justify-center rounded-lg text-foreground/90 transition-colors hover:bg-black/[0.08] dark:hover:bg-[#33373F]';
+const WINDOW_CAPTION_BUTTON_CLASS_NAME = 'non-draggable relative h-8 w-8 inline-flex items-center justify-center rounded-lg text-foreground/90 transition-colors hover:bg-surface-raised';
 const WINDOW_CLOSE_CAPTION_BUTTON_CLASS_NAME = 'non-draggable inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-foreground/90 outline-none transition-colors duration-100 hover:bg-[#EE4646] hover:text-white focus-visible:bg-[#EE4646] focus-visible:text-white active:bg-[#d63e3e] active:text-white';
 
 const reportWindowControlAction = (action: WindowControlAction): void => {

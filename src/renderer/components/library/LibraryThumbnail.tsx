@@ -201,7 +201,7 @@ const LibraryThumbnail: React.FC<{ item: LibraryItem }> = ({ item }) => {
       {dataUrl ? (
         <img
           src={dataUrl}
-          alt={item.title}
+          alt={getLibraryDisplayFileName(item)}
           className="h-full w-full bg-surface-raised object-contain"
         />
       ) : (

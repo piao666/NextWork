@@ -13,6 +13,7 @@
 - `openclaw/src/agents/embedded-agent-runner/run/attempt-system-prompt-prepare.ts`
 - `openclaw/src/gateway/server-methods/chat-send-handler.ts` + `chat-send-request.ts`
 - `openclaw/src/shared/text/assistant-visible-text.ts`
+- `openclaw/src/agents/sessions/tools/read.ts`（0923 的 `openclaw-read-binary-guard.patch` 引入）
 
 注意：标记是本地索引态，不随仓库分发；pull/merge/cherry-pick 若同时改动这些文件，
 git 会以 "would lose skipped worktree changes" 拒绝——先
@@ -100,3 +101,46 @@ generation 时（未激活 gateway 的直接内嵌调用方，例如 TUI）原�
 配套注意：`/btw` 从不传 `runtimePluginSelections`，所以它 100% 走的是回退分支而不是精确键；
 这条路径上的严格字段任何一项发散都会直接表现为用户可见的失败，后续再动
 `btw.ts` 的请求参数时要保持与已发布 owner 同源。
+
+## read 工具二进制文件守卫（0923）
+
+`openclaw-read-binary-guard.patch` 修的是 `read` 工具把二进制文件当 UTF-8 文本内联，
+导致整轮对话被上游拒掉：
+
+```
+请求内容异常，请重新发送或新建对话后重试。
+rawErrorMessage: LLM request failed: provider rejected the request schema or tool payload.
+```
+
+复现输入是 10 个附件（3 docx + 7 pdf）的一轮。上游 provider 返回 400/422 且响应体无法
+归类时，`src/agents/failover/classification-rules.ts` 归类为 `format`，
+`src/agents/failover/user-copy.ts` 的 `PROVIDER_SCHEMA_REJECTION_USER_TEXT` 就产出上面那句
+兜底文案——字段级原因在这一层被丢弃，所以 UI「技术详情」看不出真因。诊断包取证：
+7 条 tool_result 各 8014 字符，docx 以 `PK\u0003\u0004` 开头（ZIP）、pdf 以 `%PDF-1.4`
+开头，NUL 字节计数 46-124，全部是原始二进制；模型当轮还自述"我看到这些文件是二进制
+格式（docx）"，证明它看到的是乱码。
+
+`src/agents/sessions/tools/read.ts` 的文本分支此前唯一的守卫是 `image/*`：docx 与 pdf
+既不是图片、又不是合法的 UTF-8 文本，却直接走 `buffer.toString("utf8")`。同一引擎别处
+都有防护，只有 read 漏了——`src/gateway/server-methods/workspace-fs.ts` 的
+`decodeUtf8Strict()` 早就写着 "NUL bytes are valid UTF-8 but mark binary payloads we
+refuse to inline"，`src/agents/shell-utils.ts` 的 `sanitizeBinaryOutput` 也在 exec 输出侧
+剥过 `\p{Format}`/`\p{Surrogate}`；`read.ts` 自己那条 `File contains no readable text`
+挂在 `totalFileLines === 0` 上，而二进制 split 出的"行"很多，永远走不到。
+
+判据**只认 NUL 字节**（`buffer.includes(0)`），刻意不叠加 fatal UTF-8 解码：Windows 上
+GBK 编码的文本文件经 `ops.decodeText`（`decodeWindowsTextFileBuffer`）解码本就合法，用
+严格 UTF-8 判定会把它们误杀成二进制。命中后解码短路为空串，并由新增的
+`if (isBinaryPayload)` 分支输出
+`Binary file (N bytes) is not inlined as text. Extract its contents with a command instead
+of read.`——文案不写死平台命令（引擎跨 macOS/Windows/Linux），只把模型从"重试 read"引向
+"用命令提取"，这正是复现会话里模型后来自己走通的那条路。
+
+既有测试不受影响：`read.test.ts` 里 `File is empty (0 bytes).` 与
+`File contains no readable text (3 bytes).` 两条断言分别用空 buffer 与 BOM-only
+`Buffer.from([0xef,0xbb,0xbf])`，都不含 NUL。
+
+该补丁已在 `scripts/apply-openclaw-patches.cjs` 的 `v20260801StrongPatchValidators`
+登记强校验（断言 `read.ts` 含 `const isBinaryPayload = buffer.includes(0);` 与上述文案
+片段）。登记的必要性在于：补丁应用失败时该脚本有一条"双向 dry-run 都失败即静默当已
+应用"的容忍分支，而这里漏修的表现是整轮对话失败，必须让它硬失败而不是被静默吞掉。

@@ -210,7 +210,7 @@ export const DshExperimentalSettings: React.FC<DshExperimentalSettingsProps> = (
             }`}
           >
             <span
-              className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform ${
+              className={`inline-block h-4 w-4 transform rounded-full bg-surface shadow transition-transform ${
                 enabled ? 'translate-x-6' : 'translate-x-1'
               }`}
             />

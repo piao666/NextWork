@@ -14,7 +14,7 @@ const HarnessBadge: React.FC<HarnessBadgeProps> = ({ className, onClick }) => {
       onClick={onClick}
       role={onClick ? 'button' : undefined}
       aria-label="Harness"
-      className={`select-none bg-[#F8F9FB] border border-[#EAEAEA] dark:bg-[rgba(255,255,255,0.06)] dark:border-[#242731] flex shrink-0 items-center justify-between ${onClick ? 'cursor-pointer' : ''} ${className ?? ''}`}
+      className={`select-none bg-background border border-border  dark:border-border flex shrink-0 items-center justify-between ${onClick ? 'cursor-pointer' : ''} ${className ?? ''}`}
       style={{
         height: '34px',
         display: 'flex',
@@ -45,7 +45,7 @@ const HarnessBadge: React.FC<HarnessBadgeProps> = ({ className, onClick }) => {
         注：容器 alignItems:center 只能让各子的盒居中；PingFang 拉丁字形重心比 CJK 偏上，
         与右侧 tag 的 9px 文字同轴对比时视觉偏低，这里用 translateY 微量上移做光学补偿。 */}
       <span
-        className="text-[#191A1A] dark:text-white"
+        className="text-foreground dark:text-white"
         style={{
           fontFamily: 'PingFang SC',
           fontSize: '14px',

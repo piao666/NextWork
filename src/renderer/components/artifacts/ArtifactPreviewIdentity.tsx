@@ -76,7 +76,7 @@ const ArtifactPreviewIdentity: React.FC<ArtifactPreviewIdentityProps> = ({
   const usesGlobeIcon = descriptor.iconKind === PreviewCardIconKind.Globe;
   const resolvedIconContainerClassName =
     iconContainerClassName ??
-    'flex h-12 w-12 flex-shrink-0 items-center justify-center rounded-xl bg-surface dark:bg-white/[0.04]';
+    'flex h-12 w-12 flex-shrink-0 items-center justify-center rounded-xl bg-surface';
   const resolvedIconClassName = iconClassName ?? 'h-6 w-6';
   const resolvedContentClassName = contentClassName ?? 'min-w-0 flex-1';
   const resolvedTitleClassName = titleClassName ?? 'truncate text-sm font-medium text-foreground';

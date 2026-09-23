@@ -1,3 +1,7 @@
+import { DeliveryMode } from '../../../scheduledTask/constants';
+import { parseOpenClawCronSessionKey } from '../../../shared/cowork/openclawCronSessionKey';
+import { PlatformRegistry } from '../../../shared/platform';
+
 /** Resolved IM delivery target extracted from a gateway cron "finished" event. */
 export interface CronDeliveredTarget {
   channel: string;
@@ -52,11 +56,13 @@ export function extractCronDeliveredTarget(payload: unknown): CronDeliveredTarge
   };
 }
 
-/** Returns the execution transcript key that should be reconciled after a cron run. */
-export function extractCronFinishedSessionKey(payload: unknown): string | null {
-  if (!isRecord(payload) || payload.action !== 'finished') return null;
-  if (extractCronDeliveredTarget(payload)) return null;
-
+/**
+ * Resolves the OpenClaw session key a cron run executes under, from the job
+ * snapshot carried on a cron event. Same precedence for every action: an
+ * explicit persistent session target wins, then the bound main/current session,
+ * then the key the gateway scoped the event to.
+ */
+function extractCronEventSessionKey(payload: Record<string, unknown>): string | null {
   const job = isRecord(payload.job) ? payload.job : null;
   const sessionTarget = typeof job?.sessionTarget === 'string' ? job.sessionTarget.trim() : '';
   if (sessionTarget.startsWith('session:')) {
@@ -73,4 +79,95 @@ export function extractCronFinishedSessionKey(payload: unknown): string | null {
   if (eventSessionKey) return eventSessionKey;
 
   return jobSessionKey || null;
+}
+
+/** Returns the execution transcript key that should be reconciled after a cron run. */
+export function extractCronFinishedSessionKey(payload: unknown): string | null {
+  if (!isRecord(payload) || payload.action !== 'finished') return null;
+  if (extractCronDeliveredTarget(payload)) return null;
+
+  return extractCronEventSessionKey(payload);
+}
+
+/**
+ * Returns the session key a cron run executes under, taken from the gateway's
+ * run events (`started` / `finished`). LobsterAI uses it to keep the sidebar's
+ * 执行中 state in step with the run: up the moment it is admitted, and released
+ * the moment it reports back — without waiting for the polling fallback.
+ *
+ * Unlike extractCronFinishedSessionKey this ignores delivery routing: a run
+ * must be trackable even when its result is announced into an IM conversation,
+ * because the job may still own a local "[定时]" session.
+ *
+ * A "started" event carries no execution session key — and an isolated job has
+ * no bound session target to fall back to — so the key is rebuilt in the
+ * engine's own shape (`agent:<id>:cron:<jobId>`, or the bare `cron:<jobId>`
+ * form it also accepts when the job names no agent).
+ */
+export function extractCronRunSessionKey(payload: unknown): string | null {
+  if (!isRecord(payload)) return null;
+  if (payload.action !== 'started' && payload.action !== 'finished') return null;
+
+  const job = isRecord(payload.job) ? payload.job : null;
+  const sessionTarget = typeof job?.sessionTarget === 'string' ? job.sessionTarget.trim() : '';
+
+  // Detached targets run in a per-job session the engine derives from the job id
+  // (openclaw/src/cron/isolated-agent/run-prepare.ts). Events carry no execution
+  // key, so rebuild it — unless the job's bound key is a cron key already, which
+  // the engine then keeps as-is. Any other target keeps its own conversation and
+  // is not this path's business: for "main" jobs synthesizing a cron key would
+  // invent a local "[定时]" session that should not exist.
+  if (sessionTarget === 'isolated' || sessionTarget === 'current') {
+    const jobSessionKey = typeof job?.sessionKey === 'string' ? job.sessionKey.trim() : '';
+    if (jobSessionKey && parseOpenClawCronSessionKey(jobSessionKey)) return jobSessionKey;
+
+    const jobId = typeof payload.jobId === 'string' && payload.jobId.trim()
+      ? payload.jobId.trim()
+      : typeof job?.id === 'string'
+        ? job.id.trim()
+        : '';
+    if (!jobId) return null;
+
+    const agentId = typeof job?.agentId === 'string' ? job.agentId.trim() : '';
+    return agentId ? `agent:${agentId}:cron:${jobId}` : `cron:${jobId}`;
+  }
+
+  return extractCronEventSessionKey(payload);
+}
+
+/**
+ * Payload kinds the gateway owns outright: the heartbeat monitor and the skill
+ * collection review (openclaw/src/cron/types.ts isSystemOwnedCronPayloadKind).
+ * They converge from the gateway itself, are never created by a client, and are
+ * not scheduled tasks the user can see — so they must not surface a local
+ * "[定时]" session or an 执行中 state.
+ */
+const SYSTEM_OWNED_CRON_PAYLOAD_KINDS = new Set(['heartbeat', 'skillCollectionReview']);
+
+/** Whether a cron event belongs to one of the gateway's own system jobs. */
+export function isSystemOwnedCronJob(payload: unknown): boolean {
+  if (!isRecord(payload)) return false;
+  const job = isRecord(payload.job) ? payload.job : null;
+  const jobPayload = job && isRecord(job.payload) ? job.payload : null;
+  const kind = typeof jobPayload?.kind === 'string' ? jobPayload.kind.trim() : '';
+  return SYSTEM_OWNED_CRON_PAYLOAD_KINDS.has(kind);
+}
+
+/**
+ * Whether a cron run's result is announced into an IM conversation instead of
+ * being kept in a local "[定时]" session. Such jobs deliberately get no local
+ * session (see OpenClawChannelSessionSync.resolveOrCreateCronSession) — their
+ * run belongs to that IM conversation, which already has its own real-time
+ * status path.
+ *
+ * Read from the job snapshot on the event rather than the polling delivery
+ * cache, which may still be cold when a run starts.
+ */
+export function isCronRunAnnouncedToIm(payload: unknown): boolean {
+  if (!isRecord(payload)) return false;
+  const job = isRecord(payload.job) ? payload.job : null;
+  const delivery = job && isRecord(job.delivery) ? job.delivery : null;
+  const mode = typeof delivery?.mode === 'string' ? delivery.mode.trim() : '';
+  const channel = typeof delivery?.channel === 'string' ? delivery.channel.trim() : '';
+  return mode === DeliveryMode.Announce && Boolean(channel) && PlatformRegistry.isIMChannel(channel);
 }

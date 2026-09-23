@@ -26,8 +26,20 @@ import { recoverInstallerResourcesFromTar } from './installerResourceRecovery';
 import { mergeNoProxyValue } from './noProxyEnv';
 import { getCodexHomeDir } from './openaiCodexAuth';
 import { migrateLegacyCronStorageWithDoctor } from './openclawCronLegacyMigration';
-import { cleanupStaleGatewayLocks, GatewayLockCleanupAction } from './openclawGatewayLock';
-import { spawnOpenClawGatewayProcess, stopOpenClawGatewayProcess } from './openclawGatewayProcess';
+import {
+  cleanupStaleGatewayLocks,
+  GatewayLockCleanupAction,
+  type GatewayLockCleanupResult,
+} from './openclawGatewayLock';
+import {
+  isOwnGatewayCommandLine,
+  isProcessAlive,
+  killProcessTree,
+  readProcessCommandLine,
+  readProcessParentPid,
+  spawnOpenClawGatewayProcess,
+  stopOpenClawGatewayProcess,
+} from './openclawGatewayProcess';
 import { migrateOpenClaw6xAgentDatabasesTo81Home } from './openclawHomeAgentDbMigration';
 import { adoptLegacyOpenClawHome } from './openclawLegacyHomeAdoption';
 import { cleanupStaleThirdPartyPluginsFromBundledDir, ensureThirdPartyPluginPeerLinks, healThirdPartyPluginSdkSubpaths, listLocalOpenClawExtensionIds,syncLocalOpenClawExtensionsIntoRuntime } from './openclawLocalExtensions';
@@ -516,7 +528,7 @@ export class OpenClawEngineManager extends EventEmitter {
       : {
           phase: 'not_installed',
           version: null,
-          message: `Bundled OpenClaw runtime is missing. Expected: ${runtime.expectedPathHint}`,
+          message: '引擎运行组件缺失，安装未完成。',
           canRetry: true,
         };
   }
@@ -674,8 +686,16 @@ export class OpenClawEngineManager extends EventEmitter {
    * Reclaim stale gateway lock files. Safe only when we have no live gateway
    * child (locks with a live owner are never touched, so the worst case of a
    * misjudged call is a no-op).
+   *
+   * A live owner is normally left alone, with one exception: when it turns out
+   * to be an orphan from a previous run of this app, it is terminated and its
+   * lock reclaimed. `allowOrphanReclaim` is set false by that reclaim path so
+   * it cannot recurse through this method.
    */
-  private cleanupStaleGatewayLocksSafely(context: string): void {
+  private cleanupStaleGatewayLocksSafely(
+    context: string,
+    options: { allowOrphanReclaim?: boolean } = {},
+  ): void {
     if (isGatewayProcessAlive(this.gatewayProcess)) {
       return;
     }
@@ -687,6 +707,12 @@ export class OpenClawEngineManager extends EventEmitter {
       for (const result of results) {
         const owner = result.ownerPid != null ? ` ownerPid=${result.ownerPid}` : '';
         if (result.action === GatewayLockCleanupAction.KeptAliveOwner) {
+          if (
+            options.allowOrphanReclaim !== false &&
+            this.terminateOrphanGatewayIfOwn(result, context)
+          ) {
+            continue;
+          }
           console.warn(`${gwDiagTs()} gateway lock kept (owner alive)${owner} path=${result.lockPath} context=${context}`);
         } else if (result.action === GatewayLockCleanupAction.RemoveFailed) {
           console.warn(`${gwDiagTs()} gateway lock remove failed${owner} path=${result.lockPath} context=${context}`);
@@ -697,6 +723,87 @@ export class OpenClawEngineManager extends EventEmitter {
     } catch (err) {
       console.warn(`${gwDiagTs()} gateway lock cleanup failed (non-fatal) context=${context}:`, err);
     }
+  }
+
+  /**
+   * Terminate a gateway left behind by a previous run of this app.
+   *
+   * A clean quit stops the gateway and the gateway releases its lock, so a
+   * lock that still names our config while we know we have no live gateway
+   * child means the previous process was force-killed or crashed: its children
+   * outlived it, and on Windows nothing ever reaps them — SIGTERM is
+   * TerminateProcess there, so the gateway never gets to clean up either.
+   * Those are the processes seen still running as `openclaw-gateway` for 21
+   * minutes after the app was gone.
+   *
+   * Three conditions must all hold, because a false positive kills a *live*
+   * gateway that a sibling instance of this app is still using:
+   *  - the payload says the lock belongs to a gateway (`role`), so a helper
+   *    that legitimately holds the same lock mid-run is left alone;
+   *  - the pid's command line is a gateway launched from our runtime tree, so
+   *    a recycled pid that now belongs to something else is left alone;
+   *  - the pid's parent is gone, so a gateway that is still supervised — by
+   *    another instance, or by us earlier in this call — is left alone.
+   * Anything unreadable counts as "not ours", and the lock is kept.
+   *
+   * Returns true only when the process was terminated, which the caller reads
+   * as "this lock needs no further reporting".
+   */
+  private terminateOrphanGatewayIfOwn(
+    result: GatewayLockCleanupResult,
+    context: string,
+  ): boolean {
+    const pid = result.ownerPid;
+    if (pid == null) {
+      return false;
+    }
+    // An absent role means the payload predates the field; the command line
+    // check below still has to pass, so accepting it as a gateway is harmless.
+    if (result.ownerRole != null && result.ownerRole !== 'gateway') {
+      return false;
+    }
+    const runtime = this.resolveRuntimeMetadata();
+    if (!runtime.root) {
+      return false;
+    }
+    const runtimePaths = [runtime.root];
+    try {
+      runtimePaths.push(fs.realpathSync.native(runtime.root));
+    } catch {
+      // An unresolvable root still matches in its configured form.
+    }
+    const cmdline = readProcessCommandLine(pid);
+    if (!cmdline || !isOwnGatewayCommandLine(cmdline, runtimePaths)) {
+      return false;
+    }
+    const parentPid = readProcessParentPid(pid);
+    if (parentPid == null || parentPid === process.pid) {
+      return false;
+    }
+    // Unix reparents orphans to init; Windows leaves a dead parent's id
+    // behind. Either way, a parent that is still alive means a sibling
+    // instance is supervising this gateway.
+    if (parentPid !== 1 && isProcessAlive(parentPid)) {
+      return false;
+    }
+    let killed: number;
+    try {
+      killed = killProcessTree(pid, 'SIGKILL');
+    } catch (error) {
+      console.warn(`${gwDiagTs()} orphan gateway kill failed pid=${pid}:`, error);
+      return false;
+    }
+    console.warn(
+      `${gwDiagTs()} orphan gateway from a previous run: pid=${pid} (parent ${parentPid} is gone) path=${result.lockPath} context=${context} — terminated ${killed} process(es)`,
+    );
+    // The lock is ours to reclaim now that its owner is gone. Re-entering with
+    // reclaim disabled keeps a still-live owner — Unix signals land
+    // asynchronously, so the process can outlive this return — from looping
+    // back through here.
+    this.cleanupStaleGatewayLocksSafely(`${context}:post-orphan`, {
+      allowOrphanReclaim: false,
+    });
+    return true;
   }
 
   private pruneGatewayLogsIfNeeded(now = new Date()): void {
@@ -758,7 +865,7 @@ export class OpenClawEngineManager extends EventEmitter {
       this.setStatus({
         phase: 'not_installed',
         version: null,
-        message: `Bundled OpenClaw runtime is missing. Expected: ${runtime.expectedPathHint}`,
+        message: '引擎运行组件缺失，安装未完成。',
         canRetry: true,
       });
       return this.getStatus();
@@ -975,7 +1082,7 @@ export class OpenClawEngineManager extends EventEmitter {
       this.setStatus({
         phase: 'not_installed',
         version: null,
-        message: `Bundled OpenClaw runtime is missing. Expected: ${runtime.expectedPathHint}`,
+        message: '引擎运行组件缺失，安装未完成。',
         canRetry: true,
       });
       return this.getStatus();
@@ -989,7 +1096,7 @@ export class OpenClawEngineManager extends EventEmitter {
       this.setStatus({
         phase: 'error',
         version: runtime.version,
-        message: `OpenClaw entry file is missing in runtime: ${runtime.root}.`,
+        message: '引擎入口文件缺失，安装不完整。',
         errorCode: OpenClawEngineErrorCode.RuntimeEntryMissing,
         canRetry: true,
       });
@@ -1271,7 +1378,7 @@ export class OpenClawEngineManager extends EventEmitter {
         this.setStatus({
           phase: OpenClawEnginePhase.Error,
           version: runtime.version,
-          message: 'OpenClaw gateway failed to become healthy in time.',
+          message: '引擎网关未能在规定时间内就绪，启动超时。',
           canRetry: true,
         });
       }
@@ -1338,8 +1445,8 @@ export class OpenClawEngineManager extends EventEmitter {
       phase: runtime.root ? 'ready' : 'not_installed',
       version: runtime.version,
       message: runtime.root
-        ? 'OpenClaw runtime is ready. Gateway is stopped.'
-        : `Bundled OpenClaw runtime is missing. Expected: ${runtime.expectedPathHint}`,
+        ? '引擎运行时已就绪，网关已停止。'
+        : '引擎运行组件缺失，安装未完成。',
       canRetry: !runtime.root,
     });
   }
@@ -2156,7 +2263,7 @@ export class OpenClawEngineManager extends EventEmitter {
         this.setStatus({
           phase: OpenClawEnginePhase.Error,
           version: this.status.version,
-          message: error instanceof Error ? error.message : 'OpenClaw gateway could not be stopped.',
+          message: error instanceof Error ? error.message : '引擎网关无法停止。',
           canRetry: true,
         });
       }
@@ -2393,7 +2500,7 @@ export class OpenClawEngineManager extends EventEmitter {
         this.setStatus({
           phase: 'error',
           version: this.status.version,
-          message: 'OpenClaw gateway startup stopped because openclaw.json is invalid. Repair the config or use Quick Repair before restarting.',
+          message: '引擎配置无效，网关启动已停止。请修复配置或使用一键修复后重试。',
           canRetry: true,
         });
         return;
@@ -2412,7 +2519,7 @@ export class OpenClawEngineManager extends EventEmitter {
         this.setStatus({
           phase: 'error',
           version: this.status.version,
-          message: 'OpenClaw gateway startup stopped because plugin verification failed. A leftover or corrupt plugin install is blocking startup. Reinstall the app runtime or retry to redeploy plugins.',
+          message: '插件校验未通过，网关启动已停止。可能是插件残留或损坏，请重试以重新部署插件，或重装应用运行时。',
           canRetry: true,
         });
         return;
@@ -2458,7 +2565,7 @@ export class OpenClawEngineManager extends EventEmitter {
       this.setStatus({
         phase: 'error',
         version: this.status.version,
-        message: `OpenClaw gateway failed to start after ${GATEWAY_MAX_RESTART_ATTEMPTS} attempts. Check model configuration or restart manually.`,
+        message: `引擎网关连续 ${GATEWAY_MAX_RESTART_ATTEMPTS} 次启动失败，已停止自动重试。请检查模型配置，或手动重新启动网关。`,
         canRetry: true,
       });
       return;
@@ -2485,7 +2592,7 @@ export class OpenClawEngineManager extends EventEmitter {
       if (this.startGatewayPromise) return;
       void this.startGateway('auto-restart-after-crash').catch((error) => {
         console.error('[OpenClaw] automatic gateway restart failed:', error);
-        this.setExternalError(error instanceof Error ? error.message : 'OpenClaw gateway restart failed.');
+        this.setExternalError(error instanceof Error ? error.message : '引擎网关自动重启失败。');
       });
     }, delay);
   }

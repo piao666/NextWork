@@ -1191,7 +1191,7 @@ export const messageMetaClassName = (
   gapClass = 'gap-2',
   mtClass = 'mt-1',
 ): string => [
-  'flex items-center text-[11px] text-zinc-400 dark:text-zinc-500 select-none transition-opacity duration-200',
+  'flex items-center text-[11px] text-muted select-none transition-opacity duration-200',
   mtClass,
   gapClass,
   align === 'right' ? 'justify-end' : '',

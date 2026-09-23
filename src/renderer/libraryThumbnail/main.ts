@@ -38,6 +38,15 @@ document.body.appendChild(presentationStamp);
 let activeCleanup: (() => void) | undefined;
 const THUMBNAIL_SURFACE_COLOR = '#f5f6f8';
 const PNG_DATA_URL_PREFIX = 'data:image/png;base64,';
+
+/**
+ * 已在产物入库范围内、但缩略图渲染器读不了的旧版二进制 Office 格式。
+ * 显式报「不支持」而不是让渲染抛通用错误：调度器据此停止重试并回落到
+ * 文件类型占位图（见 libraryThumbnailScheduler 对 UnsupportedFormat 的处理）。
+ */
+const UNSUPPORTED_THUMBNAIL_OFFICE_EXTENSIONS = new Set([
+  '.doc', '.docm', '.dot', '.ppt', '.pptm', '.ppsx', '.xlsb',
+]);
 const TEXT_PREVIEW_MAX_BYTES = 256 * 1024;
 
 const IMAGE_MIME_TYPES: Record<string, string> = {
@@ -582,8 +591,14 @@ const renderRequest = async (
   if (request.extension === '.pptx') {
     return renderPptx(request, bytes);
   }
-  if (['.xls', '.xlsx', '.csv', '.tsv'].includes(request.extension)) {
+  if (['.xls', '.xlsx', '.xlsm', '.csv', '.tsv'].includes(request.extension)) {
     return { pngBase64: await renderSpreadsheet(request, bytes) };
+  }
+  if (UNSUPPORTED_THUMBNAIL_OFFICE_EXTENSIONS.has(request.extension)) {
+    throw new LibraryThumbnailError(
+      LibraryThumbnailFailureCode.UnsupportedFormat,
+      'Unsupported document thumbnail format',
+    );
   }
   throw new Error('Unsupported document thumbnail format');
 };

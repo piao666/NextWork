@@ -627,12 +627,12 @@ export default function PluginsSettings({ handleRef }: PluginsSettingsProps) {
                   className={`
                     relative inline-flex h-6 w-10 shrink-0 cursor-pointer items-center rounded-full
                     transition-colors duration-200 ease-in-out focus:outline-none
-                    ${plugin.enabled ? 'bg-primary' : 'bg-border dark:bg-border'}
+                    ${plugin.enabled ? 'bg-primary' : 'bg-border'}
                   `}
                 >
                   <span
                     className={`
-                      inline-block h-4 w-4 rounded-full bg-white shadow-sm
+                      inline-block h-4 w-4 rounded-full bg-surface shadow-sm
                       transition-transform duration-200 ease-in-out
                       ${plugin.enabled ? 'translate-x-5' : 'translate-x-1'}
                     `}

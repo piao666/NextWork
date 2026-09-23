@@ -1331,7 +1331,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       if (isAgentImageAvatar(icon)) {
         return (
           <div
-            className="cowork-home-avatar cowork-home-avatar-custom relative mx-auto flex-shrink-0 overflow-hidden rounded-full border-2 border-white bg-white dark:border-white"
+            className="cowork-home-avatar cowork-home-avatar-custom relative mx-auto flex-shrink-0 overflow-hidden rounded-full border-2 border-white bg-surface dark:border-white"
             style={{ boxShadow: '0px 4px 10px 0px rgba(0, 0, 0, 0.1)' }}
           >
             <RecoverableAgentImageAvatar
@@ -1734,7 +1734,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   ) : null;
 
   return (
-    <div data-skin-cowork="true" className="relative flex-1 flex flex-col bg-white dark:bg-background h-full">
+    <div data-skin-cowork="true" className="relative flex-1 flex flex-col bg-surface dark:bg-background h-full">
       {/*
         Skin backdrop/ambient are deferred until the engine is running. During
         the startup splash they sit hidden under the opaque z-100 overlay, yet
@@ -1820,7 +1820,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
                   ) : renderHomeAgentAvatar()}
                   <div className="min-w-0">
                     <h2
-                      className="cowork-home-title min-w-0 text-[32px] leading-[48px] text-[#181818] dark:text-foreground"
+                      className="cowork-home-title min-w-0 text-[32px] leading-[48px] text-foreground"
                       style={{ fontWeight: 650 }}
                     >
                       {currentAgentId === 'main' ? i18nService.t('coworkHomeQuestion') : homeDialogMainTitle}
@@ -1901,7 +1901,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
                         promptInputRef.current?.setValue(command.prompt, 'template');
                         promptInputRef.current?.focus();
                       }}
-                      className="group flex h-9 w-auto max-w-full items-center gap-1.5 rounded-[10px] border border-[#EBEBEB] bg-white px-3.5 py-2 text-[13px] font-normal leading-[18px] text-black transition-colors duration-150 hover:bg-[#F3F4F6] active:scale-[0.98] dark:border-white/15 dark:bg-transparent dark:text-white dark:hover:bg-white/10"
+                      className="group flex h-9 w-auto max-w-full items-center gap-1.5 rounded-[10px] border border-border bg-surface px-3.5 py-2 text-[13px] font-normal leading-[18px] text-black transition-colors duration-150 hover:bg-surface-raised active:scale-[0.98] dark:border-white/15 dark:bg-transparent dark:text-white dark:hover:bg-white/10"
                     >
                       <i
                         aria-hidden="true"

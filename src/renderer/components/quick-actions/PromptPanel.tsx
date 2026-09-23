@@ -42,15 +42,15 @@ const PromptPanel: React.FC<PromptPanelProps> = ({ action, onPromptSelect }) => 
                 group relative flex h-10 flex-row items-center gap-2 rounded-lg border-0 px-4 py-2 text-left transition-all duration-200
                 ${
                   isPromptSelected
-                    ? 'bg-[rgba(225,227,232,0.5)] dark:bg-white/10'
-                    : 'bg-white hover:bg-[rgba(225,227,232,0.5)] dark:bg-transparent dark:hover:bg-white/[0.08]'
+                    ? 'bg-surface-raised dark:bg-white/10'
+                    : 'bg-surface hover:bg-surface-raised dark:bg-transparent'
                 }
               `}
             >
-              <i className="iconfont icon-Nw_icon_wenzi inline-flex h-4 w-4 shrink-0 items-center justify-center text-[#000000] dark:text-foreground" style={{ fontSize: 16, lineHeight: 1 }} aria-hidden="true" />
+              <i className="iconfont icon-Nw_icon_wenzi inline-flex h-4 w-4 shrink-0 items-center justify-center text-foreground" style={{ fontSize: 16, lineHeight: 1 }} aria-hidden="true" />
               <div className="flex min-w-0 items-center gap-2">
-                <span className="shrink-0 text-sm font-medium text-[#000000] dark:text-foreground">{prompt.label}</span>
-                {prompt.description && <span className="truncate text-[13px] text-[#868686] dark:text-secondary">/ {prompt.description}</span>}
+                <span className="shrink-0 text-sm font-medium text-foreground">{prompt.label}</span>
+                {prompt.description && <span className="truncate text-[13px] text-secondary">/ {prompt.description}</span>}
               </div>
                 <i
                   aria-hidden="true"

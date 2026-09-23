@@ -226,7 +226,7 @@ const CoworkModelErrorNotice: React.FC<CoworkModelErrorNoticeProps> = ({
               {copyTipVisible && detailExpanded && (
                 <span
                   role="status"
-                  className="absolute bottom-full right-0 z-50 mb-2 whitespace-nowrap rounded-xl border border-[#E5E5E5] bg-white px-3 py-1.5 text-xs text-[#585858] shadow-xl dark:border-border dark:bg-surface"
+                  className="absolute bottom-full right-0 z-50 mb-2 whitespace-nowrap rounded-xl border border-border bg-surface px-3 py-1.5 text-xs text-secondary shadow-xl dark:border-border dark:bg-surface"
                 >
                   {i18nService.t('copySucceeded')}
                 </span>

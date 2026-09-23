@@ -183,10 +183,10 @@ const AccessSwitch: FC<{
     onClick={onToggle}
     className={`inline-flex h-[22px] w-10 flex-shrink-0 items-center rounded-full transition-colors ${
       disabled ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'
-    } ${checked ? 'bg-[#294AFB] dark:bg-primary' : 'bg-gray-300 dark:bg-gray-600'}`}
+    } ${checked ? 'bg-primary' : 'bg-gray-300 dark:bg-gray-600'}`}
   >
     <span
-      className={`h-[18px] w-[18px] rounded-full bg-white shadow transition-transform ${
+      className={`h-[18px] w-[18px] rounded-full bg-surface shadow transition-transform ${
         checked ? 'translate-x-[20px]' : 'translate-x-[2px]'
       }`}
     />
@@ -346,7 +346,7 @@ const ArtifactFileShareDialog = ({
     ? 'border border-border bg-background text-secondary hover:bg-surface hover:text-foreground'
     : copyStatus === ArtifactFileShareCopyStatus.Failed
       ? 'bg-red-500 text-white hover:bg-red-500/90'
-      : 'bg-[#294AFB] text-primary-foreground hover:bg-primary-hover dark:bg-primary';
+      : 'bg-primary text-primary-foreground hover:bg-primary-hover dark:bg-primary';
 
   return (
     <div className="fixed inset-0 z-[10000] flex items-center justify-center bg-black/35 px-4">
@@ -362,7 +362,7 @@ const ArtifactFileShareDialog = ({
           <div className="flex min-w-0 flex-wrap items-center gap-3">
             <h2
               id="artifact-file-share-dialog-title"
-              className="text-[17px] font-medium leading-6 text-[#2B2B2B] dark:text-foreground"
+              className="text-[17px] font-medium leading-6 text-foreground"
             >
               {t('htmlShare')}
             </h2>
@@ -381,7 +381,7 @@ const ArtifactFileShareDialog = ({
           </button>
         </div>
 
-        <div className="mt-4 flex items-center gap-3 rounded-xl bg-[#F2F2F2] px-4 py-3 dark:bg-surface">
+        <div className="mt-4 flex items-center gap-3 rounded-xl bg-surface-raised px-4 py-3 dark:bg-surface">
           <ArtifactPreviewIdentity
             artifact={artifact}
             className="flex min-w-0 flex-1 items-center gap-3"
@@ -389,7 +389,7 @@ const ArtifactFileShareDialog = ({
             iconClassName="h-9 w-9 object-contain"
             titleClassName="truncate text-[16px] font-medium leading-[22px] text-black dark:text-foreground"
             subtitle={fileSizeText}
-            subtitleClassName="mt-0.5 truncate text-[13px] leading-[18px] text-[#868686] dark:text-secondary"
+            subtitleClassName="mt-0.5 truncate text-[13px] leading-[18px] text-secondary"
           />
           {footerActions.showStandardActions
             && isReady && intent === ArtifactFileShareIntent.Manage && showUpdateFile && (
@@ -402,7 +402,7 @@ const ArtifactFileShareDialog = ({
                     ? t('htmlShareDisabledCannotUpdate')
                     : undefined
                 }
-                className="inline-flex h-[38px] flex-shrink-0 items-center gap-1 rounded-lg border-[0.5px] border-[#B5B5B5] bg-transparent px-3 py-2 text-sm font-normal leading-[22px] text-[#585858] transition-colors hover:bg-surface-raised hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50 dark:border-border dark:text-secondary"
+                className="inline-flex h-[38px] flex-shrink-0 items-center gap-1 rounded-lg border-[0.5px] border-border bg-transparent px-3 py-2 text-sm font-normal leading-[22px] text-secondary transition-colors hover:bg-surface-raised hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50 dark:border-border dark:text-secondary"
               >
                 <i
                   className="iconfont icon-update"
@@ -415,7 +415,7 @@ const ArtifactFileShareDialog = ({
         </div>
 
         <div className="mt-4 flex items-center justify-between gap-3">
-          <h3 className="text-[15px] font-medium leading-[22px] text-[#585858] dark:text-foreground">
+          <h3 className="text-[15px] font-medium leading-[22px] text-secondary dark:text-foreground">
             {t('artifactFileShareAccessPermission')}
           </h3>
           <AccessSwitch
@@ -481,7 +481,7 @@ const ArtifactFileShareDialog = ({
 
         <div className="mt-4 border-t border-border pt-4">
           <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3">
-            <h3 className="text-[15px] font-medium leading-[22px] text-[#585858] dark:text-foreground">
+            <h3 className="text-[15px] font-medium leading-[22px] text-secondary dark:text-foreground">
               {t('htmlShareAccessMode')}
             </h3>
             <div
@@ -513,7 +513,7 @@ const ArtifactFileShareDialog = ({
                     />
                     <span
                       aria-hidden="true"
-                      className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-[#B5B5B5] text-white transition-colors dark:border-border [&>svg]:opacity-0 peer-checked:border-[#294AFB] peer-checked:bg-[#294AFB] peer-checked:[&>svg]:opacity-100 peer-focus-visible:ring-2 peer-focus-visible:ring-[#294AFB]/40 peer-disabled:opacity-50"
+                      className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-border text-white transition-colors dark:border-border [&>svg]:opacity-0 peer-checked:border-primary peer-checked:bg-primary peer-checked:[&>svg]:opacity-100 peer-focus-visible:ring-2 peer-focus-visible:ring-primary/40 peer-disabled:opacity-50"
                     >
                       <CheckIcon />
                     </span>
@@ -543,7 +543,7 @@ const ArtifactFileShareDialog = ({
                 type="button"
                 onClick={onCreate}
                 disabled={!canCreate || Boolean(operation)}
-                className="inline-flex h-10 min-w-[104px] items-center justify-center gap-1.5 whitespace-nowrap rounded-lg bg-[#294AFB] px-4 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-50 dark:bg-primary"
+                className="inline-flex h-10 min-w-[104px] items-center justify-center gap-1.5 whitespace-nowrap rounded-lg bg-primary px-4 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-50 dark:bg-primary"
               >
                 {!isCreating && <LinkIcon />}
                 {isCreating

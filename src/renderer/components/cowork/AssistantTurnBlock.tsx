@@ -14,7 +14,10 @@ import {
 } from '../../../shared/cowork/errorDetail';
 import type { CoworkGoal } from '../../../shared/cowork/goal';
 import { dedupeArtifactsForDisplay } from '../../services/artifactParser';
-import { resolveFriendlyCoworkErrorText } from '../../services/coworkErrorDisplay';
+import {
+  localizeEngineFallbackAssistantText,
+  resolveFriendlyCoworkErrorText,
+} from '../../services/coworkErrorDisplay';
 import { getPortalPricingUrl } from '../../services/endpoints';
 import { i18nService } from '../../services/i18n';
 import { translateService } from '../../services/translate';
@@ -163,7 +166,9 @@ const CommentaryBlock: React.FC<{
   mapDisplayText?: (value: string) => string;
   resolveLocalFilePath?: (href: string, text: string) => string | null;
 }> = ({ message, mapDisplayText, resolveLocalFilePath }) => {
-  const content = mapDisplayText ? mapDisplayText(message.content) : message.content;
+  const mappedContent = mapDisplayText ? mapDisplayText(message.content) : message.content;
+  // 引擎的失败兜底文案是普通 assistant 消息，走哪条分支都可能，这里同样补一次。
+  const content = localizeEngineFallbackAssistantText(mappedContent);
   if (!content.trim()) return null;
   return (
     <div
@@ -449,7 +454,7 @@ const AssistantTurnHeader: React.FC<{
         </span>
       </div>
       {typeof processedMs === 'number' && (
-        <div className="mt-4 flex items-center text-[15px] leading-[24px] text-[#868686]">
+        <div className="mt-4 flex items-center text-[15px] leading-[24px] text-secondary">
           {i18nService.t('coworkTurnProcessedFor')
             .replace('{duration}', formatElapsedDuration(processedMs))}
         </div>
@@ -786,7 +791,7 @@ const AssistantTurnBlock: React.FC<{
         <div className="flex items-start gap-2">
           {/* 与工具行同构：语义图标 + 状态圆点，孤儿结果行也不留空位。 */}
           <i
-            className="iconfont icon-NW_icon_duihua_moren -mr-0.5 mt-0.5 flex-shrink-0 text-[16px] text-[#868686]"
+            className="iconfont icon-NW_icon_duihua_moren -mr-0.5 mt-0.5 flex-shrink-0 text-[16px] text-secondary"
             style={{ lineHeight: 1 }}
             aria-hidden="true"
           />
@@ -1032,7 +1037,7 @@ const AssistantTurnBlock: React.FC<{
                         <button
                           type="button"
                           onClick={() => setArtifactCardsExpanded(true)}
-                          className="inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-sm font-medium text-secondary hover:bg-black/[0.04] hover:text-foreground dark:hover:bg-white/[0.035] transition-colors"
+                          className="inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-sm font-medium text-secondary hover:bg-surface-raised hover:text-foreground  transition-colors"
                         >
                           <span>{i18nService.t('artifactPreviewCardShowMore').replace('{count}', String(hiddenArtifactCardCount))}</span>
                           <ChevronDownIcon className="h-3 w-3" />
@@ -1041,7 +1046,7 @@ const AssistantTurnBlock: React.FC<{
                         <button
                           type="button"
                           onClick={() => setArtifactCardsExpanded(false)}
-                          className="inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-sm font-medium text-secondary hover:bg-black/[0.04] hover:text-foreground dark:hover:bg-white/[0.035] transition-colors"
+                          className="inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-sm font-medium text-secondary hover:bg-surface-raised hover:text-foreground  transition-colors"
                         >
                           <span>{i18nService.t('artifactPreviewCardShowLess')}</span>
                           <ChevronUpIcon className="h-3 w-3" />

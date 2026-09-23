@@ -116,3 +116,34 @@ const buildFriendlyCoworkErrorText = ({
  */
 export const resolveFriendlyCoworkErrorText = (input: FriendlyCoworkErrorInput): string =>
   sanitizeCoworkErrorBrandText(buildFriendlyCoworkErrorText(input));
+
+/**
+ * 引擎跑失败时会把兜底文案合成一条**普通 assistant 消息**写进转录（不是
+ * `metadata.error`），所以上面那条错误文案链 —— 它只覆盖 system 消息与错误
+ * 横幅 —— 碰不到它，英文原文会原样出现在会话正文里（2026-09-23 实证：
+ * cowork_messages.type='assistant'，content 就是引擎的兜底模板）。
+ *
+ * 这里只精确匹配引擎自己合成的那两条模板，命中才换成中文。普通英文回复内容
+ * 一律不动，不存在误翻风险。
+ */
+const ENGINE_ASSISTANT_FALLBACK_TEMPLATES: Array<[RegExp, string]> = [
+  [
+    /^The agent run failed before producing a reply\.$/i,
+    CoworkErrorI18nKey.ModelRequestFailed,
+  ],
+  [
+    /^Context overflow: this conversation is too large for the model\./i,
+    'coworkErrorInputTooLong',
+  ],
+];
+
+export const localizeEngineFallbackAssistantText = (text?: string | null): string => {
+  const input = text ?? '';
+  const trimmed = input.trim();
+  if (!trimmed) return input;
+
+  for (const [pattern, key] of ENGINE_ASSISTANT_FALLBACK_TEMPLATES) {
+    if (pattern.test(trimmed)) return translateCoworkErrorKey(key);
+  }
+  return input;
+};

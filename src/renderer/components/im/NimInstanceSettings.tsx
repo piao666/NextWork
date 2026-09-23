@@ -278,7 +278,7 @@ const NimInstanceSettings: React.FC<NimInstanceSettingsProps> = ({
           <div className={`px-2 py-0.5 rounded-full text-xs font-medium flex-shrink-0 ${
             instanceStatus?.connected
               ? 'bg-green-500/15 text-green-600 dark:text-green-400'
-              : 'bg-gray-500/15 text-gray-500 dark:text-gray-400'
+              : 'bg-surface-raised text-secondary'
           }`}>
             {instanceStatus?.connected ? i18nService.t('connected') : i18nService.t('disconnected')}
           </div>
@@ -334,7 +334,7 @@ const NimInstanceSettings: React.FC<NimInstanceSettingsProps> = ({
           )}
           {qrStatus === 'showing' && qrValue && (
             <div className="flex flex-col items-center gap-2">
-              <div className="p-2 bg-white rounded-lg inline-block">
+              <div className="p-2 bg-surface rounded-lg inline-block">
                 <QRCodeSVG value={qrValue} size={160} />
               </div>
               <p className="text-xs text-secondary max-w-[240px]">
@@ -593,7 +593,7 @@ const NimInstanceSettings: React.FC<NimInstanceSettingsProps> = ({
             </div>
 
             <div className="rounded-xl border border-border-subtle bg-surface-raised/60 p-4 flex flex-col items-center gap-3">
-              <div className="flex h-64 w-64 items-center justify-center rounded-xl bg-white p-3 shadow-sm">
+              <div className="flex h-64 w-64 items-center justify-center rounded-xl bg-surface p-3 shadow-sm">
                 <img
                   src={NimDownloadQrImage[downloadPlatform]}
                   alt={i18nService.t('imNimDownloadQrAlt').replace('{platform}', selectedPlatformLabel)}

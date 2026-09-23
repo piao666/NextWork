@@ -63,7 +63,7 @@ const PlatformGuide: React.FC<{
             console.error('[IM] Failed to open guide URL:', err);
           });
         }}
-        className="mt-2 text-xs font-medium text-primary dark:text-primary hover:text-primary dark:hover:text-blue-200 underline underline-offset-2 transition-colors"
+        className="mt-2 text-xs font-medium text-primary hover:text-primary dark:hover:text-blue-200 underline underline-offset-2 transition-colors"
       >
         {guideLabel || i18nService.t('imViewGuide')}
       </button>
@@ -1181,7 +1181,7 @@ const IMSettings: React.FC = () => {
     if (displayState === IMRuntimeDisplayState.Failed) {
       return 'bg-red-500/15 text-red-600 dark:text-red-400';
     }
-    return 'bg-gray-500/15 text-gray-500 dark:text-gray-400';
+    return 'bg-surface-raised text-secondary';
   };
 
   const getPlatformSwitchColorClass = (platform: Platform): string => {
@@ -1852,7 +1852,7 @@ const IMSettings: React.FC = () => {
         } ${canEnable ? 'cursor-pointer' : 'cursor-not-allowed opacity-50'}`}
         aria-label={instance.enabled ? i18nService.t('stop') : i18nService.t('start')}
       >
-        <span className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
+        <span className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-surface shadow ring-0 transition duration-200 ease-in-out ${
           instance.enabled ? 'translate-x-4' : 'translate-x-0'
         }`} />
       </button>
@@ -2128,7 +2128,7 @@ const IMSettings: React.FC = () => {
                   }}
                 >
                   <span
-                    className={`h-3 w-3 rounded-full bg-white shadow-sm transition-transform ${
+                    className={`h-3 w-3 rounded-full bg-surface shadow-sm transition-transform ${
                       isEnabled ? 'translate-x-3.5' : 'translate-x-0.5'
                     }`}
                   />
@@ -2333,7 +2333,7 @@ const IMSettings: React.FC = () => {
                 <div className={`px-2 py-0.5 rounded-full text-xs font-medium flex-shrink-0 ${
                   instStatus?.connected
                     ? 'bg-green-500/15 text-green-600 dark:text-green-400'
-                    : 'bg-gray-500/15 text-gray-500 dark:text-gray-400'
+                    : 'bg-surface-raised text-secondary'
                 }`}>
                   {instStatus?.connected ? i18nService.t('connected') : i18nService.t('disconnected')}
                 </div>
@@ -2405,8 +2405,8 @@ const IMSettings: React.FC = () => {
                     emailToggleLoading === inst.instanceId
                       ? 'translate-x-0 bg-gray-300 dark:bg-gray-500 animate-pulse'
                       : inst.enabled
-                        ? 'translate-x-4 bg-white'
-                        : 'translate-x-0 bg-white'
+                        ? 'translate-x-4 bg-surface'
+                        : 'translate-x-0 bg-surface'
                   }`} />
                 </button>
 
@@ -2587,7 +2587,7 @@ const IMSettings: React.FC = () => {
                           (inst.a2aEnabled ?? true) ? 'bg-green-500' : 'bg-gray-400 dark:bg-gray-600'
                         }`}
                       >
-                        <span className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
+                        <span className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-surface shadow ring-0 transition duration-200 ease-in-out ${
                           (inst.a2aEnabled ?? true) ? 'translate-x-4' : 'translate-x-0'
                         }`} />
                       </button>
@@ -2921,7 +2921,7 @@ const IMSettings: React.FC = () => {
                       {i18nService.t('imWeixinQrScanPrompt')}
                     </p>
                     <div className="flex justify-center">
-                      <div className="p-3 bg-white rounded-lg border border-border-subtle">
+                      <div className="p-3 bg-surface rounded-lg border border-border-subtle">
                         <QRCodeSVG value={weixinQrUrl} size={192} />
                       </div>
                     </div>

@@ -1,3 +1,5 @@
+import { getArtifactTypeByExtension, SHARED_ARTIFACT_EXTENSIONS } from '../artifacts/extensionTypes';
+
 export const LibraryItemKind = {
   LocalArtifact: 'local_artifact',
   SharedFile: 'shared_file',
@@ -203,7 +205,14 @@ export const LibraryLimits = {
   MissingRetentionMs: 7 * 24 * 60 * 60_000,
 } as const;
 
-export const LIBRARY_INDEX_POLICY_VERSION = 2;
+/**
+ * 索引策略版本：产物识别规则一变就必须 +1。渲染层发现版本不一致会清掉回填游标
+ * 并从头发起全量重扫（libraryBackfill），这是把历史漏索引补回来的唯一通道。
+ * v3：引擎 home 改名 openclaw → openclaw-8.1 后 workspace 路径豁免失效，重扫一次
+ *     让被漏掉的引擎工作区文件重新进索引；同时把入库判据改为与对话产物检测器
+ *     共用扩展名表，历史上被漏掉的 .json/.yml/.yaml 等交付文件一并补回。
+ */
+export const LIBRARY_INDEX_POLICY_VERSION = 3;
 
 export const LibraryFavoriteScope = {
   LocalDevice: 'device',
@@ -211,23 +220,24 @@ export const LibraryFavoriteScope = {
 } as const;
 
 const WEB_EXTENSIONS = new Set(['.html', '.htm']);
-const SLIDE_EXTENSIONS = new Set(['.pptx']);
-const DOCUMENT_EXTENSIONS = new Set(['.docx', '.pdf', '.md', '.txt', '.log']);
-const SPREADSHEET_EXTENSIONS = new Set(['.xls', '.xlsx', '.csv', '.tsv']);
+const SLIDE_EXTENSIONS = new Set(['.pptx', '.ppt', '.pptm', '.ppsx']);
+const DOCUMENT_EXTENSIONS = new Set([
+  '.docx', '.doc', '.docm', '.dot', '.pdf', '.md', '.txt', '.log',
+]);
+const SPREADSHEET_EXTENSIONS = new Set([
+  '.xls', '.xlsx', '.xlsm', '.xlsb', '.csv', '.tsv',
+]);
 const IMAGE_EXTENSIONS = new Set([
   '.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.avif', '.svg',
 ]);
 const MEDIA_EXTENSIONS = new Set(['.mp4', '.webm', '.mov']);
 
-export const LIBRARY_PREVIEWABLE_EXTENSIONS = new Set([
-  ...WEB_EXTENSIONS,
-  ...SLIDE_EXTENSIONS,
-  ...DOCUMENT_EXTENSIONS,
-  ...SPREADSHEET_EXTENSIONS,
-  ...IMAGE_EXTENSIONS,
-  ...MEDIA_EXTENSIONS,
-  '.mermaid', '.mmd', '.jsx', '.tsx', '.css',
-]);
+/**
+ * 可预览 / 可入库的扩展名与对话产物检测器共用同一张表（见
+ * shared/artifacts/extensionTypes）。这里不再单独维护清单：入库判据必须
+ * 覆盖渲染层能识别成产物的全部扩展名，否则本地产物会静默漏文件。
+ */
+export const LIBRARY_PREVIEWABLE_EXTENSIONS: ReadonlySet<string> = SHARED_ARTIFACT_EXTENSIONS;
 
 export const getLibraryCategoryForExtension = (extension: string): LibraryCategory => {
   const normalized = extension.trim().toLowerCase();
@@ -242,26 +252,7 @@ export const getLibraryCategoryForExtension = (extension: string): LibraryCatego
 
 export const getLibraryArtifactTypeForExtension = (
   extension: string,
-): LibraryArtifactType | null => {
-  const normalized = extension.trim().toLowerCase();
-  if (!LIBRARY_PREVIEWABLE_EXTENSIONS.has(normalized)) return null;
-  if (WEB_EXTENSIONS.has(normalized)) return LibraryArtifactType.Html;
-  if (normalized === '.svg') return LibraryArtifactType.Svg;
-  if (IMAGE_EXTENSIONS.has(normalized)) return LibraryArtifactType.Image;
-  if (MEDIA_EXTENSIONS.has(normalized)) return LibraryArtifactType.Video;
-  if (normalized === '.mermaid' || normalized === '.mmd') return LibraryArtifactType.Mermaid;
-  if (normalized === '.md') return LibraryArtifactType.Markdown;
-  if (normalized === '.txt' || normalized === '.log') return LibraryArtifactType.Text;
-  if (
-    SLIDE_EXTENSIONS.has(normalized)
-    || normalized === '.docx'
-    || normalized === '.pdf'
-    || SPREADSHEET_EXTENSIONS.has(normalized)
-  ) {
-    return LibraryArtifactType.Document;
-  }
-  return LibraryArtifactType.Code;
-};
+): LibraryArtifactType | null => getArtifactTypeByExtension(extension);
 
 export const isLibraryItemKind = (value: unknown): value is LibraryItemKind => (
   typeof value === 'string' && Object.values(LibraryItemKind).includes(value as LibraryItemKind)

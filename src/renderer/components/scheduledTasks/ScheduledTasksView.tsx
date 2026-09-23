@@ -262,7 +262,7 @@ const ScheduledTasksView: React.FC<ScheduledTasksViewProps> = ({
                   type="button"
                   onClick={handleCreateNew}
                   disabled={taskListStatus !== ScheduledTaskDataStatus.Ready}
-                  className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[#294AFB] px-3.5 py-1.5 text-[13px] font-medium leading-5 text-white transition-colors hover:bg-[#1E3FD9] disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-[#294AFB]"
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-primary px-3.5 py-1.5 text-[13px] font-medium leading-5 text-white transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-primary"
                 >
                   <PlusIcon className="h-4 w-4" />
                   {i18nService.t('scheduledTasksNewTask')}

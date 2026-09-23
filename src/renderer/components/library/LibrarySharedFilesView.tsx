@@ -128,6 +128,7 @@ import LibraryCategoryDropdown from './LibraryCategoryDropdown';
 import {
   formatLibraryTime,
   getLibraryAccessModeLabel,
+  getLibraryDisplayFileName,
   isLibraryWebsiteItem,
 } from './libraryItemPresentation';
 import {
@@ -1304,11 +1305,11 @@ setDeleteConfirmOpen(false);
 
         <div className="mt-3 flex items-center gap-3 border-b border-border pb-5 pt-2">
           <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[10px] bg-primary/10 text-primary">
-            <FileTypeIcon fileName={item.title} className="h-5 w-5" />
+            <FileTypeIcon fileName={getLibraryDisplayFileName(item)} className="h-5 w-5" />
           </div>
           <div className="min-w-0 flex-1">
             <h1 className={`truncate ${MANAGEMENT_PAGE_TITLE_TEXT} font-semibold text-foreground`}>
-              {item.title}
+              {getLibraryDisplayFileName(item)}
             </h1>
             <div className={`mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 ${MANAGEMENT_META_TEXT} leading-[var(--lobster-leading-xs)] text-secondary`}>
               <span>{i18nService.t('librarySharedFile')}</span>
@@ -1540,7 +1541,7 @@ setDeleteConfirmOpen(false);
                   {i18nService.t('libraryResourceName')}
                 </div>
                 <div className={`${MANAGEMENT_BODY_TEXT} mt-2 h-9 truncate rounded-lg border border-border bg-surface-raised px-3 py-2 text-secondary`}>
-                  {item.title}
+                  {getLibraryDisplayFileName(item)}
                 </div>
               </div>
               <dl className="mt-4 grid gap-x-8 gap-y-4 sm:grid-cols-3">
@@ -1606,7 +1607,7 @@ setDeleteConfirmOpen(false);
         )}
 {deleteConfirmOpen && (
           <LibraryShareDeleteDialog
-            fileName={item.title}
+            fileName={getLibraryDisplayFileName(item)}
             busy={deleting}
             showFreeQuotaNotice={showFreeShareDeleteQuotaNotice}
             error={deleteError}
@@ -2028,12 +2029,12 @@ const LibraryCloudView: React.FC<LibraryCloudViewProps> = ({
                   {isLibraryWebsiteItem(item) ? (
                     <GlobeAltIcon className="h-[18px] w-[18px] text-primary" />
                   ) : (
-                    <FileTypeIcon fileName={item.title} className="h-[18px] w-[18px]" />
+                    <FileTypeIcon fileName={getLibraryDisplayFileName(item)} className="h-[18px] w-[18px]" />
                   )}
                 </div>
                 <div className="min-w-0">
                   <div className={`truncate ${MANAGEMENT_BODY_TEXT} font-medium text-foreground`}>
-                    {item.title}
+                    {getLibraryDisplayFileName(item)}
                   </div>
                   <div className={`${MANAGEMENT_META_TEXT} mt-0.5 truncate leading-[var(--lobster-leading-xs)] text-tertiary`}>
                     <time

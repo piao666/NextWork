@@ -423,10 +423,10 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
     <span
       className={`flex h-6 w-6 shrink-0 items-center justify-center tabular-nums transition-colors ${
         selected
-          ? 'rounded-[6px] bg-[#294AFB] text-[11px] font-medium text-primary-foreground dark:bg-primary'
+          ? 'rounded-[6px] bg-primary text-[11px] font-medium text-primary-foreground dark:bg-primary'
           : options?.checkbox
             ? 'rounded-lg border border-border bg-surface text-[11px] font-medium text-secondary'
-            : 'rounded-lg border border-border bg-surface text-[14px] font-normal leading-6 text-[#181818] dark:text-foreground'
+            : 'rounded-lg border border-border bg-surface text-[14px] font-normal leading-6 text-foreground'
       }`}
     >
       {options?.icon ?? (options?.checkbox ? null : index + 1)}
@@ -445,7 +445,7 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
             <div className="min-w-0 flex-1">
               <div className="flex items-start gap-1.5">
                 <i
-                  className="iconfont icon-NW_icon_duihua_tiwen mt-1 flex-shrink-0 text-[16px] text-[#868686]"
+                  className="iconfont icon-NW_icon_duihua_tiwen mt-1 flex-shrink-0 text-[16px] text-secondary"
                   style={{ lineHeight: 1 }}
                   aria-hidden="true"
                 />
@@ -465,13 +465,13 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
                     type="button"
                     onClick={handlePrevious}
                     disabled={isFirstStep}
-                    className="rounded-md p-0.5 text-[#3A3A3A] transition-colors hover:bg-surface-raised hover:text-foreground disabled:cursor-default disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-secondary dark:text-secondary"
+                    className="rounded-md p-0.5 text-foreground transition-colors hover:bg-surface-raised hover:text-foreground disabled:cursor-default disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-secondary"
                     aria-label={i18nService.t('coworkQuestionWizardPrevious')}
                     title={i18nService.t('coworkQuestionWizardPrevious')}
                   >
                     <ChevronLeftIcon className="h-4 w-4" />
                   </button>
-                  <span className="px-0.5 text-[14px] font-semibold leading-5 tabular-nums text-[#181818] dark:text-foreground">
+                  <span className="px-0.5 text-[14px] font-semibold leading-5 tabular-nums text-foreground">
                     {stepIndex + 1}
                     {/* 斜杠字形自带左右留白，在 n / N 里显得松散：单独包一层收掉。 */}
                     <span className="-mx-0.5">/</span>
@@ -481,7 +481,7 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
                     type="button"
                     onClick={handleNext}
                     disabled={isLastStep}
-                    className="rounded-md p-0.5 text-[#3A3A3A] transition-colors hover:bg-surface-raised hover:text-foreground disabled:cursor-default disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-secondary dark:text-secondary"
+                    className="rounded-md p-0.5 text-foreground transition-colors hover:bg-surface-raised hover:text-foreground disabled:cursor-default disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-secondary"
                     aria-label={i18nService.t('coworkQuestionWizardNext')}
                     title={i18nService.t('coworkQuestionWizardNext')}
                   >
@@ -493,7 +493,7 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
                 type="button"
                 onClick={handleDeny}
                 disabled={isSubmitting}
-                className="ml-3 rounded-md p-0.5 text-[#3A3A3A] transition-colors hover:bg-surface-raised hover:text-foreground dark:text-secondary"
+                className="ml-3 rounded-md p-0.5 text-foreground transition-colors hover:bg-surface-raised hover:text-foreground dark:text-secondary"
                 aria-label={i18nService.t('coworkPermissionCancel')}
                 title={i18nService.t('coworkPermissionCancel')}
               >
@@ -519,7 +519,7 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
             ) : null}
 
             {currentQuestion.secretStore && (
-              <div className="mt-1 space-y-0.5 text-[13px] font-normal leading-6 text-[#585858] dark:text-secondary">
+              <div className="mt-1 space-y-0.5 text-[13px] font-normal leading-6 text-secondary">
                 <div>
                   {i18nService.t('coworkQuestionWizardSecretStore')}: {currentQuestion.secretStore.name}
                 </div>
@@ -540,14 +540,14 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
                 const isSelected = selectedValues.includes(option.label);
                 return (
                   <React.Fragment key={option.label}>
-                    <div className="mx-1.5 border-t border-[#EBEBEB] dark:border-border" />
+                    <div className="mx-1.5 border-t border-border" />
                     <button
                       type="button"
                       onClick={() => handleSelectOption(currentQuestion, option.label)}
                       className={`group flex h-11 w-full items-center gap-3 p-2.5 text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 ${
                         isSelected
                           ? 'rounded-lg bg-primary/10'
-                          : 'hover:rounded-lg hover:bg-[#F3F4F6] dark:hover:bg-surface-raised'
+                          : 'hover:rounded-lg hover:bg-surface-raised'
                       }`}
                     >
                       {renderStepBadge(optionIndex, isSelected, {
@@ -557,16 +557,16 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
                           : undefined,
                       })}
                       <span className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2.5">
-                        <span className="text-[14px] font-normal leading-6 text-[#181818] dark:text-foreground">{option.label}</span>
+                        <span className="text-[14px] font-normal leading-6 text-foreground">{option.label}</span>
                         {option.description && (
-                          <span className="text-[14px] font-normal leading-6 text-[#868686] dark:text-secondary">{option.description}</span>
+                          <span className="text-[14px] font-normal leading-6 text-secondary">{option.description}</span>
                         )}
                       </span>
                       {/* 箭头是「选了就往下走」的提示，多选没有这一层语义（勾选即答案）。
                           hover 才浮出来，静息时不和文案抢注意力。 */}
                       {!currentQuestion.multiSelect && (
                         <i
-                          className="iconfont icon-NW_icon_xuanze shrink-0 text-[#181818] opacity-0 transition-opacity group-hover:opacity-100 dark:text-foreground"
+                          className="iconfont icon-NW_icon_xuanze shrink-0 text-foreground opacity-0 transition-opacity group-hover:opacity-100 dark:text-foreground"
                           style={{ fontSize: 24, lineHeight: 1 }}
                           aria-hidden="true"
                         />
@@ -578,12 +578,12 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
 
               {showTextInput && (
                 <>
-                  <div className="mx-1.5 border-t border-[#EBEBEB] dark:border-border" />
+                  <div className="mx-1.5 border-t border-border" />
                   <label
                   className={`group flex h-11 cursor-text items-center gap-3 p-2.5 transition-colors ${
                     isOtherActive
                       ? 'rounded-lg bg-primary/10'
-                      : 'hover:rounded-lg hover:bg-[#F3F4F6] dark:hover:bg-surface-raised'
+                      : 'hover:rounded-lg hover:bg-surface-raised'
                   }`}
                 >
                   {renderStepBadge(0, isOtherActive, {
@@ -597,7 +597,7 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
                     ),
                   })}
                   <span className="flex min-w-0 flex-1 items-center gap-3">
-                    <span className="shrink-0 text-sm font-normal leading-6 text-[#181818] dark:text-foreground">
+                    <span className="shrink-0 text-sm font-normal leading-6 text-foreground">
                       {currentQuestion.isSecret
                         ? i18nService.t('coworkQuestionWizardSecret')
                         : currentQuestion.options.length === 0
@@ -625,7 +625,7 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
                   </label>
                 </>
               )}
-              <div className="mx-1.5 border-t border-[#EBEBEB] dark:border-border" />
+              <div className="mx-1.5 border-t border-border" />
             </div>
 
             {/* 收尾：跳过 / 提交 —— 跳过始终在位（最后一题等同「按已有答案交卷」），
@@ -638,7 +638,7 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
                 type="button"
                 onClick={handleSkip}
                 disabled={isSubmitting}
-                className="inline-flex h-8 items-center justify-center rounded-full bg-[#F2F2F2] px-[19px] py-1.5 text-sm font-medium leading-5 text-[#181818] transition-colors hover:text-foreground disabled:opacity-40 dark:bg-surface-raised dark:text-secondary"
+                className="inline-flex h-8 items-center justify-center rounded-full bg-surface-raised px-[19px] py-1.5 text-sm font-medium leading-5 text-foreground transition-colors hover:text-foreground disabled:opacity-40 dark:bg-surface-raised dark:text-secondary"
               >
                 {i18nService.t('coworkQuestionWizardSkip')}
               </button>
@@ -646,7 +646,7 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
                 type="button"
                 onClick={handleSubmit}
                 disabled={!allResolved || isSubmitting}
-                className="inline-flex h-8 items-center justify-center rounded-full bg-[#294AFB] px-5 py-1.5 text-sm font-medium leading-5 text-white transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-[#294AFB] dark:bg-primary dark:text-primary-foreground dark:disabled:hover:bg-primary"
+                className="inline-flex h-8 items-center justify-center rounded-full bg-primary px-5 py-1.5 text-sm font-medium leading-5 text-white transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-primary dark:text-primary-foreground dark:disabled:hover:bg-primary"
                 title={!allResolved ? i18nService.t('coworkQuestionWizardAnswerRequired') : undefined}
               >
                 {isSubmitting

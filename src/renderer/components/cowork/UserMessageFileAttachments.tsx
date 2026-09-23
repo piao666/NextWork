@@ -79,7 +79,7 @@ const UserMessageFileAttachments: React.FC<UserMessageFileAttachmentsProps> = ({
             title={`${attachment.path}\n${i18nService.t('coworkFileAttachmentRevealHint')}`}
             aria-label={`${attachment.name} — ${i18nService.t('coworkFileAttachmentRevealHint')}`}
           >
-            <div className="flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-lg bg-black/[0.04] dark:bg-white/[0.08]">
+            <div className="flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-lg bg-surface-raised">
               {attachment.isDirectory ? (
                 <FolderIcon className="h-5 w-5 flex-shrink-0 text-amber-500" />
               ) : (

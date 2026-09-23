@@ -331,8 +331,8 @@ const CoworkSessionItem: React.FC<CoworkSessionItemProps> = ({
       }}
       className={`group relative cursor-pointer rounded-lg p-3 transition-all duration-150 ${
         isActive
-          ? 'bg-black/[0.06] dark:bg-white/[0.08]'
-          : 'hover:bg-black/[0.04] dark:hover:bg-white/[0.05]'
+          ? 'bg-surface-raised'
+          : 'hover:bg-surface-raised'
       }`}
     >
       <div className="flex items-start">

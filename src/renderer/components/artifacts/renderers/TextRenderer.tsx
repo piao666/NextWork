@@ -111,7 +111,7 @@ const TextRenderer: React.FC<TextRendererProps> = ({ artifact, selectedTextConte
                   <th
                     key={i}
                     className={`px-3 py-1.5 text-left font-medium border-b border-border sticky top-0 ${
-                      isDark ? 'bg-[#282c34] text-[#abb2bf]' : 'bg-[#f0f2f5] text-[#383a42]'
+                      isDark ? 'bg-[#282c34] text-[#abb2bf]' : 'bg-surface-raised text-[#383a42]'
                     }`}
                   >
                     {cell}
@@ -133,7 +133,7 @@ const TextRenderer: React.FC<TextRendererProps> = ({ artifact, selectedTextConte
           </table>
         ) : (
           <pre className={`text-code font-mono p-4 m-0 whitespace-pre-wrap break-words min-h-full ${
-            isDark ? 'bg-[#282c34] text-[#abb2bf]' : 'bg-[#f0f2f5] text-[#383a42]'
+            isDark ? 'bg-[#282c34] text-[#abb2bf]' : 'bg-surface-raised text-[#383a42]'
           }`}>
             {lines.map((line, i) => (
               <span key={i} className="flex">

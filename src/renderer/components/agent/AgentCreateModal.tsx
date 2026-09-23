@@ -239,7 +239,7 @@ const isDarkMode = (): boolean => document.documentElement.classList.contains('d
       onClick={onClose}
     >
       <div
-        className="w-full max-w-2xl mx-4 rounded-xl shadow-xl bg-surface dark:bg-[#1B1D27] border border-border flex flex-col"
+        className="w-full max-w-2xl mx-4 rounded-xl shadow-xl bg-surface border border-border flex flex-col"
         style={{ height: 'min(660px, calc(100vh - 100px))' }}
         onClick={(e) => e.stopPropagation()}
       >
@@ -253,7 +253,7 @@ const isDarkMode = (): boolean => document.documentElement.classList.contains('d
         </div>
 
         <div className="px-6">
-          <div className="flex gap-8 border-b border-[#F5F6F7] dark:border-[#1F222B]">
+          <div className="flex gap-8 border-b border-border-subtle dark:border-border">
             {tabs.map((tab) => (
               <button
                 key={tab.key}
@@ -261,13 +261,13 @@ const isDarkMode = (): boolean => document.documentElement.classList.contains('d
                 onClick={() => setActiveTab(tab.key)}
                 className={`px-4 py-2.5 text-sm transition-colors relative ${
                   activeTab === tab.key
-                    ? 'text-[#191A1A] dark:text-white font-medium'
+                    ? 'text-foreground dark:text-white font-medium'
                     : 'text-secondary hover:text-foreground font-normal'
                 }`}
               >
                 {tab.label}
                 <div
-                  className={`absolute left-0 right-0 h-0.5 bg-[#244BFF] transition-opacity ${
+                  className={`absolute left-0 right-0 h-0.5 bg-primary-hover transition-opacity ${
                     activeTab === tab.key ? 'opacity-100' : 'opacity-0'
                   }`}
                   style={{ bottom: '-1px' }}
@@ -305,7 +305,7 @@ const isDarkMode = (): boolean => document.documentElement.classList.contains('d
                     className="w-full px-4 py-3 pr-16 rounded-lg text-foreground text-sm border-0 focus:outline-none bg-surface-raised placeholder-muted"
                     autoFocus
                   />
-                  <span className="absolute text-xs pointer-events-none" style={{ right: '16px', bottom: '10px', color: '#9EADB9' }}>
+                  <span className="absolute text-xs pointer-events-none" style={{ right: '16px', bottom: '10px', color: 'var(--lobster-text-muted)' }}>
                     {name.length}/20
                   </span>
                 </div>
@@ -334,7 +334,7 @@ const isDarkMode = (): boolean => document.documentElement.classList.contains('d
                     maxLength={100}
                     className="w-full px-4 py-3 pb-8 pr-16 rounded-lg text-foreground text-sm resize-none border-0 focus:outline-none bg-surface-raised placeholder-muted"
                   />
-                  <div className="absolute text-xs bg-surface-raised px-2 py-1 rounded" style={{ right: '8px', bottom: '12px', color: '#9EADB9', zIndex: 10 }}>
+                  <div className="absolute text-xs bg-surface-raised px-2 py-1 rounded" style={{ right: '8px', bottom: '12px', color: 'var(--lobster-text-muted)', zIndex: 10 }}>
                     {description.length}/100
                   </div>
                 </div>
@@ -365,7 +365,7 @@ const isDarkMode = (): boolean => document.documentElement.classList.contains('d
                   </button>
 
                   {isModelDropdownOpen && (
-                    <div className="absolute bottom-full mb-1 w-full bg-white dark:bg-surface rounded-xl shadow-lg z-50 border border-border overflow-hidden">
+                    <div className="absolute bottom-full mb-1 w-full bg-surface rounded-xl shadow-lg z-50 border border-border overflow-hidden">
                       <div className="max-h-64 overflow-y-auto">
                         {modelOptions.map((m) => (
                           <button
@@ -417,7 +417,7 @@ const isDarkMode = (): boolean => document.documentElement.classList.contains('d
                   onClick={() => setSettingsSubTab('systemPrompt')}
                   className={`flex items-center justify-center px-4 py-[5px] text-[14px] leading-[22px] rounded-md transition-colors ${
                     settingsSubTab === 'systemPrompt'
-                      ? 'bg-white dark:bg-[#313640] text-[#191A1A] dark:text-white font-semibold'
+                      ? 'bg-surface dark:bg-surface-raised text-foreground dark:text-white font-semibold'
                       : 'bg-transparent text-secondary font-normal'
                   }`}
                   style={{ height: '32px' }}
@@ -429,7 +429,7 @@ const isDarkMode = (): boolean => document.documentElement.classList.contains('d
                   onClick={() => setSettingsSubTab('identity')}
                   className={`flex items-center justify-center px-4 py-[5px] text-[14px] leading-[22px] rounded-md transition-colors ${
                     settingsSubTab === 'identity'
-                      ? 'bg-white dark:bg-[#313640] text-[#191A1A] dark:text-white font-semibold'
+                      ? 'bg-surface dark:bg-surface-raised text-foreground dark:text-white font-semibold'
                       : 'bg-transparent text-secondary font-normal'
                   }`}
                   style={{ height: '32px' }}
@@ -456,7 +456,7 @@ const isDarkMode = (): boolean => document.documentElement.classList.contains('d
                       style={{ height: '418px' }}
                       placeholder="请输入系统提示词"
                     />
-                    <div className="absolute text-xs bg-surface-raised px-2 py-1 rounded" style={{ right: '8px', bottom: '12px', color: '#9EADB9', zIndex: 10 }}>
+                    <div className="absolute text-xs bg-surface-raised px-2 py-1 rounded" style={{ right: '8px', bottom: '12px', color: 'var(--lobster-text-muted)', zIndex: 10 }}>
                       {systemPrompt.length}/10000
                     </div>
                   </>
@@ -470,7 +470,7 @@ const isDarkMode = (): boolean => document.documentElement.classList.contains('d
                       style={{ height: '418px' }}
                       placeholder="请输入员工身份描述"
                     />
-                    <div className="absolute text-xs bg-surface-raised px-2 py-1 rounded" style={{ right: '8px', bottom: '12px', color: '#9EADB9', zIndex: 10 }}>
+                    <div className="absolute text-xs bg-surface-raised px-2 py-1 rounded" style={{ right: '8px', bottom: '12px', color: 'var(--lobster-text-muted)', zIndex: 10 }}>
                       {identity.length}/10000
                     </div>
                   </>
@@ -541,11 +541,11 @@ const isDarkMode = (): boolean => document.documentElement.classList.contains('d
                                   </div>
                                   <div
                                     className={`relative w-9 h-5 rounded-full transition-colors ${
-                                      bound ? 'bg-[#294AFB]' : 'bg-gray-300 dark:bg-gray-600'
+                                      bound ? 'bg-primary' : 'bg-gray-300 dark:bg-gray-600'
                                     }`}
                                   >
                                     <div
-                                      className={`absolute top-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${
+                                      className={`absolute top-0.5 w-4 h-4 rounded-full bg-surface shadow transition-transform ${
                                         bound ? 'translate-x-4' : 'translate-x-0.5'
                                       }`}
                                     />
@@ -575,7 +575,7 @@ const isDarkMode = (): boolean => document.documentElement.classList.contains('d
                         onClick={() => configured && handleToggleIMBinding(platform)}
                         onMouseEnter={(e) => {
                           if (configured) {
-                            e.currentTarget.style.borderColor = '#244BFF';
+                            e.currentTarget.style.borderColor = 'var(--lobster-primary-hover)';
                             e.currentTarget.style.boxShadow = '0px 0px 10px 0px rgba(36, 75, 255, 0.2)';
                           }
                         }}
@@ -605,11 +605,11 @@ const isDarkMode = (): boolean => document.documentElement.classList.contains('d
                           {configured ? (
                             <div
                               className={`relative w-9 h-5 rounded-full transition-colors ${
-                                bound ? 'bg-[#294AFB]' : 'bg-gray-300 dark:bg-gray-600'
+                                bound ? 'bg-primary' : 'bg-gray-300 dark:bg-gray-600'
                               }`}
                             >
                               <div
-                                className={`absolute top-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform ${
+                                className={`absolute top-0.5 w-4 h-4 rounded-full bg-surface shadow transition-transform ${
                                   bound ? 'translate-x-4' : 'translate-x-0.5'
                                 }`}
                               />
@@ -652,7 +652,7 @@ const isDarkMode = (): boolean => document.documentElement.classList.contains('d
             onClick={handleSaveClick}
             aria-disabled={creating || isSaveInvalid}
             disabled={creating}
-            className="flex items-center justify-center w-[73px] py-2 text-sm font-medium rounded-lg text-white disabled:opacity-50 disabled:cursor-not-allowed transition-colors bg-[#294AFB] hover:bg-[#1E3FD9]"
+            className="flex items-center justify-center w-[73px] py-2 text-sm font-medium rounded-lg text-white disabled:opacity-50 disabled:cursor-not-allowed transition-colors bg-primary hover:bg-primary-hover"
             style={isSaveInvalid ? { opacity: 0.5, cursor: 'not-allowed' } : undefined}
           >
             {creating ? (i18nService.t('creating') || 'Creating...') : '保存'}

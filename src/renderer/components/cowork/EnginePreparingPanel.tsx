@@ -103,10 +103,10 @@ const EnginePreparingPanel: React.FC = () => {
         className="h-[166.25px] w-[140px] shrink-0 select-none object-contain"
       />
       <div className="flex flex-col items-center gap-4">
-        <h2 className="text-[24px] font-medium leading-8 text-[#181818] dark:text-foreground">
+        <h2 className="text-[24px] font-medium leading-8 text-foreground">
           {i18nService.t('enginePreparingSplashTitle')}
         </h2>
-        <p className="text-center text-[16px] font-normal leading-[18px] text-[#6B6B6B] dark:text-secondary">
+        <p className="text-center text-[16px] font-normal leading-[18px] text-secondary">
           {i18nService.t('enginePreparingSplashSubtitle')}
         </p>
       </div>
@@ -118,13 +118,13 @@ const EnginePreparingPanel: React.FC = () => {
         aria-valuenow={progress}
         aria-label={i18nService.t('enginePreparingSplashTitle')}
       >
-        <div className="h-[5px] w-full overflow-hidden rounded-[20px] bg-[#D8D8D8] dark:bg-white/15">
+        <div className="h-[5px] w-full overflow-hidden rounded-[20px] bg-surface-raised dark:bg-white/15">
           <div
-            className="h-full rounded-[20px] bg-gradient-to-l from-[#5e29fb] to-[#294afb] transition-[width] duration-300 ease-out"
+            className="h-full rounded-[20px] bg-gradient-to-l from-[#5e29fb] to-primary transition-[width] duration-300 ease-out"
             style={{ width: `${progress}%` }}
           />
         </div>
-        <div className="text-center text-[16px] font-medium leading-[18px] text-[#181818] dark:text-foreground">
+        <div className="text-center text-[16px] font-medium leading-[18px] text-foreground">
           {progress}%
         </div>
       </div>

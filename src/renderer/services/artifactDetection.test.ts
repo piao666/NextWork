@@ -135,6 +135,21 @@ describe('collectSessionArtifacts', () => {
     expect(detected[0].filePath).toBe(workspaceReport);
   });
 
+  // v2026.8.1 起引擎 home 由 openclaw 改名为 openclaw-8.1，这类产物曾整批从列表消失。
+  test('keeps workspace deliverables under a versioned engine home (openclaw-8.1)', () => {
+    const workspaceUser = '/Users/admin/Library/Application Support/NextWork/openclaw-8.1/state/workspace-main/USER.md';
+    const messages = [
+      assistantMessage('a1', [
+        `Read: ${workspaceUser}`,
+        'Reference only: /Users/admin/other/private.md',
+      ].join('\n')),
+    ];
+
+    const detected = collectSessionArtifacts(messages, 'sess1', CWD);
+    expect(detected).toHaveLength(1);
+    expect(detected[0].filePath).toBe(workspaceUser);
+  });
+
   test('collects localhost service urls alongside file artifacts', () => {
     const messages = [
       assistantMessage('a1', `服务已启动 http://localhost:5173 页面 [首页](${CWD}/index.html)`),

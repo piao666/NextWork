@@ -47,9 +47,9 @@ const menuHeightEstimatePx = 156;
 const menuEdgeGapPx = 8;
 const menuTriggerGapPx = 4;
 const menuItemClassName =
-  'flex w-full items-center gap-2 whitespace-nowrap px-3 py-2 text-left text-[13px] text-foreground transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.05]';
+  'flex w-full items-center gap-2 whitespace-nowrap px-3 py-2 text-left text-[13px] text-foreground transition-colors hover:bg-surface-raised';
 const destructiveMenuItemClassName =
-  'flex w-full items-center gap-2 whitespace-nowrap px-3 py-2 text-left text-[13px] text-red-500 transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.05]';
+  'flex w-full items-center gap-2 whitespace-nowrap px-3 py-2 text-left text-[13px] text-red-500 transition-colors hover:bg-surface-raised';
 const menuIconClassName = 'h-3.5 w-3.5';
 
 interface MenuPosition {
@@ -217,7 +217,7 @@ const TaskCard: React.FC<TaskCardProps> = ({ task, onRequestDelete }) => {
     <div
       role="button"
       tabIndex={0}
-      className="group flex cursor-pointer flex-col rounded-xl border border-border bg-surface p-4 shadow-subtle transition hover:border-[#294AFB]/50 hover:shadow-card focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#294AFB]/40"
+      className="group flex cursor-pointer flex-col rounded-xl border border-border bg-surface p-4 shadow-subtle transition hover:border-primary/50 hover:shadow-card focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
       onClick={handleSelectTask}
       onKeyDown={handleCardKeyDown}
     >
@@ -382,9 +382,9 @@ const TemplateGallery: React.FC<TemplateGalleryProps> = ({
             key={template.id}
             type="button"
             onClick={() => onCreateFromTemplate(template)}
-            className="group flex items-start gap-3 rounded-xl border border-border bg-surface p-3 text-left shadow-subtle transition hover:border-[#294AFB]/50 hover:shadow-card"
+            className="group flex items-start gap-3 rounded-xl border border-border bg-surface p-3 text-left shadow-subtle transition hover:border-primary/50 hover:shadow-card"
           >
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-surface-raised text-secondary transition-colors group-hover:bg-[#294AFB]/10 group-hover:text-[#294AFB]">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-surface-raised text-secondary transition-colors group-hover:bg-primary/10 group-hover:text-primary">
               <Icon className="h-[18px] w-[18px]" />
             </div>
             <div className="min-w-0 flex-1">
@@ -406,9 +406,9 @@ const TemplateGallery: React.FC<TemplateGalleryProps> = ({
         <button
           type="button"
           onClick={onCreateBlank}
-          className="group flex items-start gap-3 rounded-xl border border-dashed border-border p-3 text-left transition hover:border-[#294AFB]/50 hover:bg-surface"
+          className="group flex items-start gap-3 rounded-xl border border-dashed border-border p-3 text-left transition hover:border-primary/50 hover:bg-surface"
         >
-          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-surface-raised text-secondary transition-colors group-hover:bg-[#294AFB]/10 group-hover:text-[#294AFB]">
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-surface-raised text-secondary transition-colors group-hover:bg-primary/10 group-hover:text-primary">
             <PlusIcon className="h-[18px] w-[18px]" />
           </div>
           <div className="min-w-0 flex-1">
@@ -530,8 +530,8 @@ const TaskList: React.FC<TaskListProps> = ({
         <div className={`${listContentClass} space-y-5`}>
           {/* First-run funnel: a compact intro, then templates as the primary creation path. */}
           <div className="flex flex-col items-center pt-4 text-center">
-            <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-full bg-[#294AFB]/10">
-              <ClockIcon className="h-6 w-6 text-[#294AFB]" />
+            <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-full bg-primary/10">
+              <ClockIcon className="h-6 w-6 text-primary" />
             </div>
             <p className="text-base font-semibold text-foreground">
               {i18nService.t('scheduledTasksEmptyState')}
@@ -562,7 +562,7 @@ const TaskList: React.FC<TaskListProps> = ({
                 value={searchText}
                 onChange={event => setSearchText(event.target.value)}
                 placeholder={i18nService.t('scheduledTasksSearchPlaceholder')}
-                className="h-9 w-full rounded-lg border border-border bg-surface pl-9 pr-8 text-sm text-foreground placeholder:text-secondary/60 focus:border-[#294AFB]/50 focus:outline-none focus:ring-2 focus:ring-[#294AFB]/20"
+                className="h-9 w-full rounded-lg border border-border bg-surface pl-9 pr-8 text-sm text-foreground placeholder:text-secondary/60 focus:border-primary/50 focus:outline-none focus:ring-2 focus:ring-primary/20"
               />
               {searchText && (
                 <button
@@ -570,7 +570,7 @@ const TaskList: React.FC<TaskListProps> = ({
                   onClick={() => setSearchText('')}
                   aria-label={i18nService.t('scheduledTasksClearSearch')}
                   title={i18nService.t('scheduledTasksClearSearch')}
-                  className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-secondary transition-colors hover:text-[#294AFB]"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-secondary transition-colors hover:text-primary"
                 >
                   <XCircleIconSolid className="h-4 w-4" />
                 </button>
@@ -586,7 +586,7 @@ const TaskList: React.FC<TaskListProps> = ({
               <button
                 type="button"
                 onClick={() => setSearchText('')}
-                className="mt-3 text-sm text-[#294AFB] transition-colors hover:text-[#1E3FD9]"
+                className="mt-3 text-sm text-primary transition-colors hover:text-primary-hover"
               >
                 {i18nService.t('scheduledTasksClearSearch')}
               </button>

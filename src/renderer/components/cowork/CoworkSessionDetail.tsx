@@ -130,6 +130,7 @@ import {
   CoworkSessionStatusValue,
 } from '../../types/cowork';
 import type { MediaAttachmentRef } from '../../types/mediaGeneration';
+import { localizeEngineFallbackAssistantText } from '../../services/coworkErrorDisplay';
 import { sanitizeUserVisibleBrandText } from '../../utils/brandSanitizer';
 import { resolveOpenClawModelRef } from '../../utils/openclawModelRef';
 import { parseUserMessageForDisplay } from '../../utils/userMessageDisplay';
@@ -723,7 +724,7 @@ function getExpandedConversationPreview(messages: CoworkMessage[]): ExpandedConv
 
     const content = message.type === 'user'
       ? parseUserMessageForDisplay(message.content || '')
-      : sanitizeUserVisibleBrandText(message.content);
+      : localizeEngineFallbackAssistantText(sanitizeUserVisibleBrandText(message.content));
     const text = normalizeExpandedConversationPreviewText(content);
     if (!text) continue;
 
@@ -6111,12 +6112,12 @@ if (isAgentBrowserPreviewTabOpen) {
                 navigateToRailItem(resolvedRail - 1, 'rail_prev_click');
               }}
               onMouseEnter={() => { setHoveredRailIndex(null); }}
-              className={`shrink-0 flex items-center justify-center w-5 h-5 mb-2 -mr-[5px] rounded-full transition-all text-neutral-600 dark:text-neutral-400
+              className={`shrink-0 flex items-center justify-center w-5 h-5 mb-2 -mr-[5px] rounded-full transition-all text-secondary
                 ${!isRailHovered
                   ? 'opacity-0 pointer-events-none'
                   : (currentRailIndex < 0 ? railItemCountRef.current - 1 : currentRailIndex) <= 0
                     ? 'opacity-30 cursor-default'
-                    : 'cursor-pointer hover:text-neutral-800 dark:hover:text-neutral-200 hover:bg-neutral-200/60 dark:hover:bg-neutral-700/60'}`}
+                    : 'cursor-pointer hover:text-foreground hover:bg-surface-raised'}`}
             >
               <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={2.5} stroke="currentColor" className="w-3.5 h-3.5">
                 <path strokeLinecap="round" strokeLinejoin="round" d="M4.5 15.75l7.5-7.5 7.5 7.5" />
@@ -6157,8 +6158,8 @@ if (isAgentBrowserPreviewTabOpen) {
                     <span
                       className={`block shrink-0 border-solid transition-[width,border-color] ${
                         isHighlighted
-                          ? 'border-neutral-800 dark:border-neutral-200'
-                          : 'border-neutral-300 dark:border-neutral-600'
+                          ? 'border-foreground'
+                          : 'border-border'
                       }`}
                       style={{
                         width: lineWidth,
@@ -6181,12 +6182,12 @@ if (isAgentBrowserPreviewTabOpen) {
                 navigateToRailItem(resolvedRail + 1, 'rail_next_click');
               }}
               onMouseEnter={() => { setHoveredRailIndex(null); }}
-              className={`shrink-0 flex items-center justify-center w-5 h-5 mt-2 -mr-[5px] rounded-full transition-all text-neutral-600 dark:text-neutral-400
+              className={`shrink-0 flex items-center justify-center w-5 h-5 mt-2 -mr-[5px] rounded-full transition-all text-secondary
                 ${!isRailHovered
                   ? 'opacity-0 pointer-events-none'
                   : (currentRailIndex < 0 ? railItemCountRef.current - 1 : currentRailIndex) >= railItemCountRef.current - 1
                     ? 'opacity-30 cursor-default'
-                    : 'cursor-pointer hover:text-neutral-800 dark:hover:text-neutral-200 hover:bg-neutral-200/60 dark:hover:bg-neutral-700/60'}`}
+                    : 'cursor-pointer hover:text-foreground hover:bg-surface-raised'}`}
             >
               <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={2.5} stroke="currentColor" className="w-3.5 h-3.5">
                 <path strokeLinecap="round" strokeLinejoin="round" d="M19.5 8.25l-7.5 7.5-7.5-7.5" />
@@ -6198,9 +6199,9 @@ if (isAgentBrowserPreviewTabOpen) {
         {railTooltip && railTooltipItem && createPortal(
           <div
             className={`fixed z-[100] flex flex-col gap-1 p-4 pointer-events-none overflow-hidden
-              rounded-2xl bg-white
+              rounded-2xl bg-surface
               shadow-[0_4px_12px_0_rgba(0,0,0,0.08)]
-              dark:bg-neutral-800 dark:shadow-[0_4px_12px_0_rgba(0,0,0,0.4)]`}
+              dark:shadow-[0_4px_12px_0_rgba(0,0,0,0.4)]`}
             style={{
               top: railTooltip.top,
               right: railTooltip.right,
@@ -6209,7 +6210,7 @@ if (isAgentBrowserPreviewTabOpen) {
             }}
           >
             <div
-              className="text-sm font-medium leading-6 text-black dark:text-neutral-100"
+              className="text-sm font-medium leading-6 text-foreground"
               style={{
                 display: '-webkit-box',
                 WebkitLineClamp: 1,
@@ -6222,7 +6223,7 @@ if (isAgentBrowserPreviewTabOpen) {
             </div>
             {railTooltipSummary && (
               <div
-                className="text-xs leading-5 text-[#585858] dark:text-neutral-300"
+                className="text-xs leading-5 text-secondary"
                 style={{
                   display: '-webkit-box',
                   WebkitLineClamp: 2,

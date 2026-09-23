@@ -285,7 +285,7 @@ const LoginView: React.FC<LoginViewProps> = ({
 
       <div className="relative h-full flex items-center justify-center">
         <div 
-          className="bg-white rounded-[24px] shadow-2xl overflow-hidden flex"
+          className="bg-surface rounded-[24px] shadow-2xl overflow-hidden flex"
           style={{ 
             width: '900px', 
             height: '540px'
@@ -320,7 +320,7 @@ const LoginView: React.FC<LoginViewProps> = ({
                     fontSize: '26px',
                     fontWeight: 500,
                     lineHeight: '1.2',
-                    color: '#2B2B2B'
+                    color: 'var(--lobster-foreground)'
                   }}
                 >
                   企业级AI工作台
@@ -332,7 +332,7 @@ const LoginView: React.FC<LoginViewProps> = ({
                     fontSize: '26px',
                     fontWeight: 500,
                     lineHeight: '1.2',
-                    color: '#2B2B2B'
+                    color: 'var(--lobster-foreground)'
                   }}
                 >
                   本地安全、数据不外泄
@@ -364,7 +364,7 @@ const LoginView: React.FC<LoginViewProps> = ({
           </div>
 
           <div 
-            className="flex flex-col bg-gradient-to-br from-gray-50/30 to-white border-l border-gray-100"
+            className="flex flex-col bg-gradient-to-br from-surface-raised/30 to-surface border-l border-border-subtle"
             style={{ 
               width: viewMode === 'selectEnterprise' ? '540px' : '420px', 
               height: '540px', 
@@ -386,7 +386,7 @@ const LoginView: React.FC<LoginViewProps> = ({
                     alignItems: 'center',
                     letterSpacing: '0px',
                     fontVariationSettings: '"opsz" auto',
-                    color: '#2B2B2B',
+                    color: 'var(--lobster-foreground)',
                     zIndex: 0
                   }}
                 >
@@ -403,7 +403,7 @@ const LoginView: React.FC<LoginViewProps> = ({
                     letterSpacing: '0.04em',
                     fontVariationSettings: '"opsz" auto',
                     fontFeatureSettings: '"kern" on',
-                    color: '#999999',
+                    color: 'var(--lobster-text-muted)',
                     zIndex: 1,
                     marginTop: '8px'
                   }}
@@ -417,7 +417,7 @@ const LoginView: React.FC<LoginViewProps> = ({
                       window.electron.shell.openExternal(getEnterpriseRegisterUrl());
                     }}
                     style={{
-                      color: '#244BFF',
+                      color: 'var(--lobster-primary-hover)',
                       textDecoration: 'none',
                       marginLeft: '4px',
                       cursor: 'pointer'
@@ -429,7 +429,7 @@ const LoginView: React.FC<LoginViewProps> = ({
               </div>
 
               <div className="space-y-2">
-                <label className="block text-sm font-medium text-gray-700">
+                <label className="block text-sm font-medium text-secondary">
                   手机号
                 </label>
                 <div className="relative">
@@ -441,7 +441,7 @@ const LoginView: React.FC<LoginViewProps> = ({
                     onKeyDown={(e) => handleKeyDown(e, 'send')}
                     placeholder="请输入手机号"
                     disabled={isLoading}
-                    className="w-full px-4 py-3 rounded-xl bg-white border border-gray-200 text-gray-900 text-sm placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-blue-500/50 focus:border-blue-500 disabled:opacity-50 transition-colors"
+                    className="w-full px-4 py-3 rounded-xl bg-surface border border-border text-foreground text-sm placeholder-muted focus:outline-none focus:ring-2 focus:ring-primary/50 focus:border-primary disabled:opacity-50 transition-colors"
                   />
                   {sendSuccess && (
                     <div className="absolute right-3 top-1/2 -translate-y-1/2">
@@ -452,7 +452,7 @@ const LoginView: React.FC<LoginViewProps> = ({
               </div>
 
               <div className="space-y-2">
-                <label className="block text-sm font-medium text-gray-700">
+                <label className="block text-sm font-medium text-secondary">
                   验证码
                 </label>
                 <div className="flex gap-3">
@@ -464,15 +464,15 @@ const LoginView: React.FC<LoginViewProps> = ({
                     onKeyDown={(e) => handleKeyDown(e, 'login')}
                     placeholder="请输入验证码"
                     disabled={isLoading || !codeSent}
-                    className="flex-1 px-4 py-3 rounded-xl bg-white border border-gray-200 text-gray-900 text-sm placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-blue-500/50 focus:border-blue-500 disabled:opacity-50 disabled:bg-gray-50 transition-colors"
+                    className="flex-1 px-4 py-3 rounded-xl bg-surface border border-border text-foreground text-sm placeholder-muted focus:outline-none focus:ring-2 focus:ring-primary/50 focus:border-primary disabled:opacity-50 disabled:bg-gray-50 transition-colors"
                     maxLength={4}
                   />
                   <button
                     onClick={handleSendCode}
                     disabled={isLoading || countdown > 0 || !isPhoneValid}
                     style={{
-                      backgroundColor: (isLoading || countdown > 0 || !isPhoneValid) ? '#F5F5F5' : '#244BFF',
-                      color: (isLoading || countdown > 0 || !isPhoneValid) ? '#999999' : '#FFFFFF'
+                      backgroundColor: (isLoading || countdown > 0 || !isPhoneValid) ? '#F5F5F5' : 'var(--lobster-primary-hover)',
+                      color: (isLoading || countdown > 0 || !isPhoneValid) ? 'var(--lobster-text-muted)' : '#FFFFFF'
                     }}
                     className="px-4 py-3 rounded-xl text-sm font-medium hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed transition-all whitespace-nowrap"
                   >
@@ -515,10 +515,10 @@ const LoginView: React.FC<LoginViewProps> = ({
                   }}
                 />
                 <span className="block pt-[1px]">
-                  <span style={{ color: '#2B2B2B' }}>您已阅读并同意 </span>
+                  <span style={{ color: 'var(--lobster-foreground)' }}>您已阅读并同意 </span>
                   <a 
                     href="#" 
-                    style={{ color: '#244BFF', textDecoration: 'none', cursor: 'pointer' }}
+                    style={{ color: 'var(--lobster-primary-hover)', textDecoration: 'none', cursor: 'pointer' }}
                     onClick={(e) => {
                       e.preventDefault();
                       setDocumentType('user-agreement');
@@ -527,10 +527,10 @@ const LoginView: React.FC<LoginViewProps> = ({
                   >
                     《用户协议》
                   </a>
-                  <span style={{ color: '#2B2B2B' }}> 和 </span>
+                  <span style={{ color: 'var(--lobster-foreground)' }}> 和 </span>
                   <a 
                     href="#" 
-                    style={{ color: '#244BFF', textDecoration: 'none', cursor: 'pointer' }}
+                    style={{ color: 'var(--lobster-primary-hover)', textDecoration: 'none', cursor: 'pointer' }}
                     onClick={(e) => {
                       e.preventDefault();
                       setDocumentType('privacy-policy');
@@ -546,7 +546,7 @@ const LoginView: React.FC<LoginViewProps> = ({
                 <button
                   onClick={handleLogin}
                   disabled={isLoading || !codeSent || !isCodeValid}
-                  style={{ backgroundColor: '#244BFF' }}
+                  style={{ backgroundColor: 'var(--lobster-primary-hover)' }}
                   className="w-full py-3 px-4 rounded-xl hover:opacity-90 text-white text-base font-medium transition-all disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
                 >
                   {isLoading ? (
@@ -613,7 +613,7 @@ const LoginView: React.FC<LoginViewProps> = ({
                       fontSize: '24px',
                       fontWeight: 500,
                       lineHeight: '32px',
-                      color: '#2B2B2B'
+                      color: 'var(--lobster-foreground)'
                     }}
                   >
                     选择要登录的企业
@@ -628,7 +628,7 @@ const LoginView: React.FC<LoginViewProps> = ({
                       fontFamily: 'PingFang SC, -apple-system, BlinkMacSystemFont, sans-serif',
                       fontSize: '14px',
                       fontWeight: 400,
-                      color: '#244BFF',
+                      color: 'var(--lobster-primary-hover)',
                       padding: 0
                     }}
                   >
@@ -719,7 +719,7 @@ const LoginView: React.FC<LoginViewProps> = ({
                               fontSize: '16px',
                               fontWeight: 500,
                               lineHeight: '24px',
-                              color: '#2B2B2B'
+                              color: 'var(--lobster-foreground)'
                             }}
                             className="truncate"
                           >
@@ -732,7 +732,7 @@ const LoginView: React.FC<LoginViewProps> = ({
                               fontSize: '12px',
                               fontWeight: 400,
                               lineHeight: '16px',
-                              color: '#999999',
+                              color: 'var(--lobster-text-muted)',
                               marginBottom: '4px'
                             }}
                           >
@@ -748,7 +748,7 @@ const LoginView: React.FC<LoginViewProps> = ({
                               fontSize: '14px',
                               fontWeight: 500,
                               lineHeight: '18px',
-                              color: isHovered ? '#244BFF' : '#3D3D3D'
+                              color: isHovered ? 'var(--lobster-primary-hover)' : '#3D3D3D'
                             }}
                           >
                             {getEnterpriseRoleDisplayLabel(enterprise.roleId, enterprise.role)}
@@ -780,8 +780,8 @@ const LoginView: React.FC<LoginViewProps> = ({
                               height: '40px',
                               borderRadius: '6px',
                               opacity: 1,
-                              backgroundColor: isHovered ? '#244BFF' : '#FFFFFF',
-                              color: isHovered ? '#FFFFFF' : '#244BFF',
+                              backgroundColor: isHovered ? 'var(--lobster-primary-hover)' : '#FFFFFF',
+                              color: isHovered ? '#FFFFFF' : 'var(--lobster-primary-hover)',
                               fontSize: '14px',
                               fontWeight: 500,
                               border: isHovered ? 'none' : '1px solid #244BFF',
@@ -826,7 +826,7 @@ const LoginView: React.FC<LoginViewProps> = ({
                           >
                             <path 
                               d="M6 12L10 8L6 4" 
-                              stroke={isHovered ? '#244BFF' : '#808183'} 
+                              stroke={isHovered ? 'var(--lobster-primary-hover)' : '#808183'} 
                               strokeWidth="1.5" 
                               strokeLinecap="round" 
                               strokeLinejoin="round"

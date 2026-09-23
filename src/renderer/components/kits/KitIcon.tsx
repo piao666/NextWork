@@ -15,7 +15,7 @@ const KitIcon: React.FC<KitIconProps> = ({
   icon,
   className = 'h-16 w-16',
   imgClassName = 'rounded-xl',
-  fallbackClassName = 'rounded-xl bg-[#294AFB]/10 text-[#294AFB]',
+  fallbackClassName = 'rounded-xl bg-primary/10 text-primary',
   fallbackIconClassName = 'h-1/2 w-1/2',
 }) => {
   const [imageFailed, setImageFailed] = useState(false);

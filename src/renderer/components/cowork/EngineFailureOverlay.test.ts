@@ -19,7 +19,7 @@ describe('EngineFailureOverlay', () => {
     snapshot.status = {
       phase: OpenClawEnginePhase.Error,
       version: '2026.8.1',
-      message: 'Cannot find package openclaw imported from discord/dist/owner-access.js',
+      message: '引擎运行组件缺失，安装未完成。',
       canRetry: true,
     };
 
@@ -28,6 +28,22 @@ describe('EngineFailureOverlay', () => {
     expect(html).toContain('role="dialog"');
     expect(html).toContain(snapshot.status.message);
     expect(html).toContain('coworkOpenClawQuickRepair');
+  });
+
+  test('keeps raw English engine diagnostics out of the detail block', () => {
+    snapshot.status = {
+      phase: OpenClawEnginePhase.Error,
+      version: '2026.8.1',
+      message: 'main: Transcript file is missing: /Users/wutata/Library/Application Support/'
+        + 'NextWorkTest/openclaw/state/agents/main/sessions/380b7f2d-bf12-4ba1-91dc-1690060cb5f9.jsonl',
+      canRetry: true,
+    };
+
+    const html = renderToStaticMarkup(React.createElement(EngineFailureOverlay));
+
+    expect(html).toContain('role="dialog"');
+    expect(html).not.toContain('Transcript file is missing');
+    expect(html).not.toContain('380b7f2d');
   });
 
   test('does not offer repair while the supervisor is recovering', () => {

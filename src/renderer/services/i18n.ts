@@ -2552,12 +2552,12 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     libraryShareBasicInfo: '基本信息',
     libraryShareBasicInfoHint: '文件信息仅用于识别当前云端资源。',
     libraryShareDeleteDescription:
-      '永久删除云端分享文件和访问数据，删除后无法恢复。本地原文件与相关任务不受影响。',
+      '永久删除云端分享文件，删除后无法恢复。本地原文件与相关任务不受影响。',
     libraryShareDeleteRequiresStopped: '请先停止访问并保存设置，然后再删除。',
     libraryShareDeleteAction: '删除分享文件',
     libraryShareDeleteConfirmTitle: '永久删除“{name}”？',
     libraryShareDeleteConfirmDescription:
-      '云端文件、原分享链接和访问分析将无法恢复。本地原文件及相关任务不会被删除。',
+      '云端文件、原分享链接将无法恢复。本地原文件及相关任务不会被删除。',
     libraryShareDeleteQuotaNotice: '本次删除不会释放免费分享额度，历史分享数量仍会保留。',
     libraryShareDeleteConfirmInputLabel: '请输入“确认删除”以继续',
     libraryShareDeleteConfirmPhrase: '确认删除',
@@ -6632,13 +6632,13 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     libraryShareBasicInfo: 'Basic information',
     libraryShareBasicInfoHint: 'File information is shown only to identify this cloud resource.',
     libraryShareDeleteDescription:
-      'Permanently delete the cloud file and its analytics. This cannot be undone. The local file and related tasks are unaffected.',
+      'Permanently delete the cloud file. This cannot be undone. The local file and related tasks are unaffected.',
     libraryShareDeleteRequiresStopped:
       'Stop access and save the setting before deleting the shared file.',
     libraryShareDeleteAction: 'Delete shared file',
     libraryShareDeleteConfirmTitle: 'Permanently delete “{name}”?',
     libraryShareDeleteConfirmDescription:
-      'The cloud file, original share link, and analytics cannot be recovered. The local file and related tasks will not be deleted.',
+      'The cloud file and original share link cannot be recovered. The local file and related tasks will not be deleted.',
     libraryShareDeleteQuotaNotice:
       'Deleting this file does not free up the free sharing quota. Its historical share count is retained.',
     libraryShareDeleteConfirmInputLabel: 'Type “Delete” to continue',

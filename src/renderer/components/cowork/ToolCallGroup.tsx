@@ -276,7 +276,7 @@ const ToolCallGroup: React.FC<{
     <>
       {/* 语义图标：纯展示，不响应点击；认不出语义的行落到默认图标，不留空位。 */}
       <i
-        className={`iconfont ${rowStatusIcon} flex-shrink-0 text-[16px] text-[#868686] -mr-0.5 mt-0.5`}
+        className={`iconfont ${rowStatusIcon} flex-shrink-0 text-[16px] text-secondary -mr-0.5 mt-0.5`}
         style={{ lineHeight: 1 }}
         aria-hidden="true"
       />

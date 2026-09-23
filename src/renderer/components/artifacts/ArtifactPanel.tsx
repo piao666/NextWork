@@ -5323,7 +5323,7 @@ await handleHtmlShareResult(result);
                 )}
 
                 {htmlShareDialog.url && (
-                  <div className="mt-5 rounded-sm border border-[#edf0f4] bg-[#f5f6f8] px-4 py-4 dark:border-white/10 dark:bg-white/5">
+                  <div className="mt-5 rounded-sm border border-border-subtle bg-surface-raised px-4 py-4 dark:border-white/10 dark:bg-white/5">
                     <div className="min-w-0 break-words text-base leading-6 text-foreground">
                       {htmlShareDialog.url}
                     </div>
@@ -7753,7 +7753,7 @@ const BrowserTabContent: React.FC<BrowserTabContentProps> = ({
               onClick={handleOpenExternal}
               disabled={!currentUrl}
               tabIndex={showAddressOpenExternal ? 0 : -1}
-              className="inline-flex h-full w-full items-center justify-center rounded-l-none rounded-r-[5px] border-l border-border bg-black/[0.035] text-secondary transition-colors hover:bg-black/[0.06] hover:text-foreground disabled:cursor-not-allowed disabled:opacity-35 dark:bg-white/[0.045] dark:hover:bg-white/[0.075]"
+              className="inline-flex h-full w-full items-center justify-center rounded-l-none rounded-r-[5px] border-l border-border bg-surface-raised text-secondary transition-colors hover:bg-border hover:text-foreground disabled:cursor-not-allowed disabled:opacity-35"
               aria-label={t('artifactBrowserOpenExternal')}
               title={t('artifactBrowserOpenExternal')}
             >
@@ -8004,7 +8004,7 @@ const BrowserTabContent: React.FC<BrowserTabContentProps> = ({
             </div>
           )}
           <div
-            className={`min-h-0 flex-1 overflow-auto ${isDeviceToolbarVisible ? 'bg-surface px-5 py-4' : 'bg-white'}`}
+            className={`min-h-0 flex-1 overflow-auto ${isDeviceToolbarVisible ? 'bg-surface px-5 py-4' : 'bg-surface'}`}
           >
             <div
               className={
@@ -8020,7 +8020,7 @@ const BrowserTabContent: React.FC<BrowserTabContentProps> = ({
               }
             >
               <div
-                className="h-full w-full origin-top-left bg-white"
+                className="h-full w-full origin-top-left bg-surface"
                 style={
                   isDeviceToolbarVisible
                     ? {
@@ -8035,7 +8035,7 @@ const BrowserTabContent: React.FC<BrowserTabContentProps> = ({
                   ref: handleWebviewRef,
                   src: BrowserPageUrl.Blank,
                   partition: ArtifactBrowserPartition.Default,
-                  className: 'h-full w-full bg-white',
+                  className: 'h-full w-full bg-surface',
                   allowpopups: 'false',
                 })}
               </div>

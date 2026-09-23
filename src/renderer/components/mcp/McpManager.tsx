@@ -36,11 +36,11 @@ const TRANSPORT_BADGE_COLORS: Record<string, string> = {
 };
 
 const LAUNCH_STATUS_COLORS: Record<string, string> = {
-  pending: 'bg-gray-500/10 text-gray-600 dark:text-gray-300',
+  pending: 'bg-surface-raised text-secondary',
   installing: 'bg-amber-500/10 text-amber-600 dark:text-amber-400',
   ready: 'bg-green-500/10 text-green-600 dark:text-green-400',
   failed: 'bg-red-500/10 text-red-600 dark:text-red-400',
-  unsupported: 'bg-gray-500/10 text-gray-600 dark:text-gray-300',
+  unsupported: 'bg-surface-raised text-secondary',
 };
 
 type McpTab = 'installed' | 'marketplace' | 'custom';
@@ -928,7 +928,7 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
               placeholder={i18nService.t('searchMcpServers')}
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              className="w-full pl-9 pr-8 py-2 text-sm rounded-xl bg-surface text-foreground placeholder-secondary border border-border focus:outline-none focus:ring-2 focus:ring-[#294AFB]"
+              className="w-full pl-9 pr-8 py-2 text-sm rounded-xl bg-surface text-foreground placeholder-secondary border border-border focus:outline-none focus:ring-2 focus:ring-primary"
             />
             {searchQuery && (
               <button
@@ -947,7 +947,7 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
                   });
                   setSearchQuery('');
                 }}
-                className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 rounded text-secondary hover:text-[#294AFB] transition-colors"
+                className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 rounded text-secondary hover:text-primary transition-colors"
               >
                 <XCircleIconSolid className="h-4 w-4" />
               </button>
@@ -1038,7 +1038,7 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
                 }}
                 className={`rounded-full px-3 py-1 text-xs font-medium transition-colors ${
                   activeCategory === cat.id
-                    ? 'bg-[#294AFB] text-white'
+                    ? 'bg-primary text-white'
                     : 'bg-surface-raised text-secondary hover:text-foreground'
                 }`}
               >
@@ -1068,12 +1068,12 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
                 return (
                   <div
                     key={item.id}
-                    className="flex flex-col rounded-xl border border-border bg-surface p-4 shadow-subtle transition-all hover:border-[#294AFB]/50 hover:shadow-card"
+                    className="flex flex-col rounded-xl border border-border bg-surface p-4 shadow-subtle transition-all hover:border-primary/50 hover:shadow-card"
                   >
                     <div className="flex items-start justify-between mb-3">
                       <div className="flex items-center gap-2 min-w-0">
-                        <div className="w-7 h-7 rounded-lg bg-[#294AFB]/10 flex items-center justify-center flex-shrink-0">
-                          <ConnectorIcon className="h-4 w-4 text-[#294AFB]" />
+                        <div className="w-7 h-7 rounded-lg bg-primary/10 flex items-center justify-center flex-shrink-0">
+                          <ConnectorIcon className="h-4 w-4 text-primary" />
                         </div>
                         <span className="text-sm font-medium text-foreground truncate">
                           {groupName}
@@ -1095,7 +1095,7 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
                         </button>
                         <div
                           className={`w-9 h-5 rounded-full flex items-center transition-colors cursor-pointer flex-shrink-0 ${
-                            groupEnabled ? 'bg-[#294AFB]' : 'bg-gray-400 dark:bg-gray-600'
+                            groupEnabled ? 'bg-primary' : 'bg-gray-400 dark:bg-gray-600'
                           }`}
                           onClick={() => handleToggleRegistryEnabled(
                             item.registryId,
@@ -1104,7 +1104,7 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
                           )}
                         >
                           <div
-                            className={`w-3.5 h-3.5 rounded-full bg-white shadow-md transform transition-transform ${
+                            className={`w-3.5 h-3.5 rounded-full bg-surface shadow-md transform transition-transform ${
                               groupEnabled ? 'translate-x-[18px]' : 'translate-x-[3px]'
                             }`}
                           />
@@ -1140,12 +1140,12 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
               return (
                 <div
                   key={server.id}
-                  className="flex flex-col rounded-xl border border-border bg-surface p-4 shadow-subtle transition-all hover:border-[#294AFB]/50 hover:shadow-card"
+                  className="flex flex-col rounded-xl border border-border bg-surface p-4 shadow-subtle transition-all hover:border-primary/50 hover:shadow-card"
                 >
                   <div className="flex items-start justify-between mb-3">
                     <div className="flex items-center gap-2 min-w-0">
-                      <div className="w-7 h-7 rounded-lg bg-[#294AFB]/10 flex items-center justify-center flex-shrink-0">
-                        <ConnectorIcon className="h-4 w-4 text-[#294AFB]" />
+                      <div className="w-7 h-7 rounded-lg bg-primary/10 flex items-center justify-center flex-shrink-0">
+                        <ConnectorIcon className="h-4 w-4 text-primary" />
                       </div>
                       <span className="text-sm font-medium text-foreground truncate">
                         {server.name}
@@ -1155,7 +1155,7 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
                       <button
                         type="button"
                         onClick={() => handleOpenEditForm(server)}
-                        className="p-1 rounded-lg text-secondary hover:text-[#294AFB] dark:hover:text-[#294AFB] transition-colors"
+                        className="p-1 rounded-lg text-secondary hover:text-primary dark:hover:text-primary transition-colors"
                         title={i18nService.t('editMcpServer')}
                       >
                         <EditIcon className="h-3.5 w-3.5" />
@@ -1170,12 +1170,12 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
                       </button>
                       <div
                         className={`w-9 h-5 rounded-full flex items-center transition-colors cursor-pointer flex-shrink-0 ${
-                          server.enabled ? 'bg-[#294AFB]' : 'bg-gray-400 dark:bg-gray-600'
+                          server.enabled ? 'bg-primary' : 'bg-gray-400 dark:bg-gray-600'
                         }`}
                         onClick={() => handleToggleEnabled(server.id)}
                       >
                         <div
-                          className={`w-3.5 h-3.5 rounded-full bg-white shadow-md transform transition-transform ${
+                          className={`w-3.5 h-3.5 rounded-full bg-surface shadow-md transform transition-transform ${
                             server.enabled ? 'translate-x-[18px]' : 'translate-x-[3px]'
                           }`}
                         />
@@ -1201,7 +1201,7 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
                       <button
                         type="button"
                         onClick={() => handleRetryLaunchResolution(server.id)}
-                        className="shrink-0 px-1.5 py-0.5 rounded bg-surface-raised text-[#294AFB] hover:bg-[#294AFB]/10 transition-colors"
+                        className="shrink-0 px-1.5 py-0.5 rounded bg-surface-raised text-primary hover:bg-primary/10 transition-colors"
                       >
                         {i18nService.t('mcpLaunchRetry')}
                       </button>
@@ -1246,12 +1246,12 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
               filteredMarketplace.map((entry) => (
                 <div
                   key={entry.id}
-                  className="flex flex-col rounded-xl border border-border bg-surface p-4 shadow-subtle transition-all hover:border-[#294AFB]/50 hover:shadow-card"
+                  className="flex flex-col rounded-xl border border-border bg-surface p-4 shadow-subtle transition-all hover:border-primary/50 hover:shadow-card"
                 >
                   <div className="flex items-start justify-between mb-3">
                     <div className="flex items-center gap-2 min-w-0">
-                      <div className="w-7 h-7 rounded-lg bg-[#294AFB]/10 flex items-center justify-center flex-shrink-0">
-                        <ConnectorIcon className="h-4 w-4 text-[#294AFB]" />
+                      <div className="w-7 h-7 rounded-lg bg-primary/10 flex items-center justify-center flex-shrink-0">
+                        <ConnectorIcon className="h-4 w-4 text-primary" />
                       </div>
                       <span className="text-sm font-medium text-foreground truncate">
                         {entry.name}
@@ -1264,7 +1264,7 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
                           <button
                             type="button"
                             onClick={() => onOpenAgentConversation?.()}
-                            className="group relative inline-flex items-center gap-1 px-[8px] py-1 text-xs font-medium rounded-lg text-green-600 dark:text-green-400 bg-green-500/10 hover:bg-[#294AFB] hover:text-white transition-colors"
+                            className="group relative inline-flex items-center gap-1 px-[8px] py-1 text-xs font-medium rounded-lg text-green-600 dark:text-green-400 bg-green-500/10 hover:bg-primary hover:text-white transition-colors"
                           >
                             <span className="inline-flex items-center gap-1 group-hover:opacity-0 transition-opacity">
                               <CheckCircleIcon className="h-3.5 w-3.5" />
@@ -1311,11 +1311,11 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
                           type="button"
                           onClick={() => handleInstallFromRegistry(entry)}
                           disabled={connectingRegistryId === entry.id}
-                          className="px-[8px] py-1 text-xs rounded-lg bg-[#294AFB]/[0.12] dark:bg-surface text-[#294AFB] hover:bg-[#294AFB] dark:hover:bg-[#294AFB] hover:text-white dark:border dark:border-[#294AFB] transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
+                          className="px-[8px] py-1 text-xs rounded-lg bg-primary/[0.12] dark:bg-surface text-primary hover:bg-primary dark:hover:bg-primary hover:text-white dark:border dark:border-primary transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
                         >
                           {connectingRegistryId === entry.id ? (
                             <span className="inline-flex items-center gap-1.5">
-                              <span className="h-3 w-3 inline-block animate-spin rounded-full border-2 border-[#294AFB]/30 border-t-[#294AFB] dark:border-white/20 dark:border-t-white" />
+                              <span className="h-3 w-3 inline-block animate-spin rounded-full border-2 border-primary/30 border-t-[#294AFB] dark:border-white/20 dark:border-t-white" />
                               {i18nService.t(isDingtalkRegistryEntry(entry) ? 'mcpDingtalkConnecting' : 'mcpQichachaConnecting')}
                             </span>
                           ) : (
@@ -1327,7 +1327,7 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
                         <button
                           type="button"
                           onClick={() => handleInstallFromRegistry(entry)}
-                          className="px-[8px] py-1 text-xs rounded-lg bg-[#294AFB]/[0.12] dark:bg-surface text-[#294AFB] hover:bg-[#294AFB] dark:hover:bg-[#294AFB] hover:text-white dark:border dark:border-[#294AFB] transition-colors"
+                          className="px-[8px] py-1 text-xs rounded-lg bg-primary/[0.12] dark:bg-surface text-primary hover:bg-primary dark:hover:bg-primary hover:text-white dark:border dark:border-primary transition-colors"
                         >
                           {i18nService.t('mcpInstall')}
                         </button>
@@ -1369,12 +1369,12 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
               return (
                 <div
                   key={server.id}
-                  className="flex flex-col rounded-xl border border-border bg-surface p-4 shadow-subtle transition-all hover:border-[#294AFB]/50 hover:shadow-card"
+                  className="flex flex-col rounded-xl border border-border bg-surface p-4 shadow-subtle transition-all hover:border-primary/50 hover:shadow-card"
                 >
                   <div className="flex items-start justify-between mb-3">
                     <div className="flex items-center gap-2 min-w-0">
-                      <div className="w-7 h-7 rounded-lg bg-[#294AFB]/10 flex items-center justify-center flex-shrink-0">
-                        <ConnectorIcon className="h-4 w-4 text-[#294AFB]" />
+                      <div className="w-7 h-7 rounded-lg bg-primary/10 flex items-center justify-center flex-shrink-0">
+                        <ConnectorIcon className="h-4 w-4 text-primary" />
                       </div>
                       <span className="text-sm font-medium text-foreground truncate">
                         {server.name}
@@ -1384,7 +1384,7 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
                       <button
                         type="button"
                         onClick={() => handleOpenEditForm(server)}
-                        className="p-1 rounded-lg text-secondary hover:text-[#294AFB] dark:hover:text-[#294AFB] transition-colors"
+                        className="p-1 rounded-lg text-secondary hover:text-primary dark:hover:text-primary transition-colors"
                         title={i18nService.t('editMcpServer')}
                       >
                         <EditIcon className="h-3.5 w-3.5" />
@@ -1399,12 +1399,12 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
                       </button>
                       <div
                         className={`w-9 h-5 rounded-full flex items-center transition-colors cursor-pointer flex-shrink-0 ${
-                          server.enabled ? 'bg-[#294AFB]' : 'bg-gray-400 dark:bg-gray-600'
+                          server.enabled ? 'bg-primary' : 'bg-gray-400 dark:bg-gray-600'
                         }`}
                         onClick={() => handleToggleEnabled(server.id)}
                       >
                         <div
-                          className={`w-3.5 h-3.5 rounded-full bg-white shadow-md transform transition-transform ${
+                          className={`w-3.5 h-3.5 rounded-full bg-surface shadow-md transform transition-transform ${
                             server.enabled ? 'translate-x-[18px]' : 'translate-x-[3px]'
                           }`}
                         />
@@ -1430,7 +1430,7 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
                       <button
                         type="button"
                         onClick={() => handleRetryLaunchResolution(server.id)}
-                        className="shrink-0 px-1.5 py-0.5 rounded bg-surface-raised text-[#294AFB] hover:bg-[#294AFB]/10 transition-colors"
+                        className="shrink-0 px-1.5 py-0.5 rounded bg-surface-raised text-primary hover:bg-primary/10 transition-colors"
                       >
                         {i18nService.t('mcpLaunchRetry')}
                       </button>
@@ -1455,7 +1455,7 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
             <button
               type="button"
               onClick={handleOpenCreateForm}
-              className="flex min-h-[120px] items-center justify-center gap-1 rounded-xl border border-dashed border-border text-sm text-secondary transition-colors hover:border-[#294AFB]/50 hover:bg-[#294AFB]/10 hover:text-[#294AFB]"
+              className="flex min-h-[120px] items-center justify-center gap-1 rounded-xl border border-dashed border-border text-sm text-secondary transition-colors hover:border-primary/50 hover:bg-primary/10 hover:text-primary"
             >
               + {i18nService.t('addMcpServer')}
             </button>
@@ -1480,7 +1480,7 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
             <button
               type="button"
               onClick={() => setDingtalkConnectFailed('')}
-              className="px-3 py-1.5 text-xs rounded-lg bg-[#294AFB] text-white hover:bg-[#294AFB]/90 transition-colors"
+              className="px-3 py-1.5 text-xs rounded-lg bg-primary text-white hover:bg-primary/90 transition-colors"
             >
               知道了
             </button>

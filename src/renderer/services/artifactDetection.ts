@@ -17,9 +17,13 @@ import {
 } from './artifactParser';
 import { parseLocalServiceArtifactsFromMessages } from './localServiceContextParser';
 
+// 引擎 home 从 `openclaw` 改名为 `openclaw-8.1`（v2026.8.1 起），路径里的目录名
+// 因此多了一个版本后缀。这里必须跟着放宽：引擎工作区文件（USER.md、IDENTITY.md
+// 这类常驻 md）多半以裸路径出现在会话文本里，走的是低信任信号，全靠这条豁免
+// 绕过 cwd 包含检查；只认 `openclaw/` 会让它们升级后整批从产物列表里消失。
 export function isOpenClawWorkspaceArtifactPath(filePath: string): boolean {
   const normalized = normalizeFilePathForDedup(filePath);
-  return /(?:^|\/)openclaw\/state\/workspace-[^/]+\/.+/.test(normalized);
+  return /(?:^|\/)openclaw(?:-[^/]+)?\/state\/workspace-[^/]+\/.+/.test(normalized);
 }
 
 /**

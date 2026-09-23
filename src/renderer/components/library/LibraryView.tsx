@@ -334,7 +334,7 @@ const LibraryItemCard: React.FC<{
       </div>
       <div className="min-w-0 pt-2 pr-10">
         <h3 className={`line-clamp-2 break-words ${MANAGEMENT_BODY_TEXT} font-medium leading-5 text-foreground`}>
-          {item.title}
+          {getLibraryDisplayFileName(item)}
         </h3>
         <div className={`mt-1 flex min-w-0 items-center gap-1.5 ${MANAGEMENT_META_TEXT} leading-[var(--lobster-leading-xs)] text-secondary`}>
           <span className="truncate">{getLibrarySourceLabel(item)}</span>
@@ -1354,7 +1354,7 @@ const LibraryViewContent: React.FC<LibraryViewProps> = ({
     setActiveItem(current => current?.itemId === item.itemId
       && current.itemKind === item.itemKind ? { ...current, isFavorite: next } : current);
     // 作用域必须与拉取云端列表时一致（'client-default' 兜底），
-    // 否则 ownerAccountKey 为空时 main 侧 SetFavorite 直接 throw，收藏静默失败。
+    // 否则 ownerAccountKey 为空�?main �?SetFavorite 直接 throw，收藏静默失败�?
     const result = await window.electron.library.setFavorite({
       ownerScope: favoriteOwnerScope ?? 'client-default',
       itemKind: item.itemKind,
@@ -1380,7 +1380,7 @@ const LibraryViewContent: React.FC<LibraryViewProps> = ({
     });
     if (!result.success) {
       // 收藏是本地偏好操作：写入失败不回滚乐观状态，避免详情/列表星标高亮被还原；
-      // 只把错误展示到当前来源对应的视图（云端视图用 cloudError）。
+      // 只把错误展示到当前来源对应的视图（云端视图用 cloudError）�?
       if (item.itemKind === LibraryItemKind.LocalArtifact) {
         setError(result.error);
       } else {
