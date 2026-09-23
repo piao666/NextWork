@@ -23,6 +23,23 @@ export function isOpenClawWorkspaceArtifactPath(filePath: string): boolean {
 }
 
 /**
+ * data URL → 文本的解码兜底。
+ *
+ * 只在主进程没有 `readTextFileFull`（旧主进程）或那条通道读失败时才走到这里。
+ * 用普通 for 循环而不是 `Uint8Array.from(base64, c => c.charCodeAt(0))`：后者的
+ * mapFn 是每个字节一次 JS 闭包调用，20MB 文件就是两千万次，会直接占死主线程。
+ */
+function decodeDataUrlText(dataUrl: string): string {
+  const base64 = dataUrl.split(',')[1] || '';
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index);
+  }
+  return new TextDecoder('utf-8').decode(bytes);
+}
+
+/**
  * Detect artifacts from a session transcript.
  *
  * Detection signals, by trust level:
@@ -251,17 +268,32 @@ export async function loadDetectedFileArtifact(
     return null;
   }
 
+  const isTextType = artifact.type !== ArtifactTypeValue.Image && artifact.type !== ArtifactTypeValue.Document;
+
+  // 文本产物走主进程直读：整文件 base64 过 IPC + renderer 逐字节解码那条老路，
+  // 在大文件上单次就能占住主线程数秒；而切会话会把整个会话的产物批量重读一遍
+  // （loadedFileIdsRef 在切会话时清空），于是「连续切换会话 → 整窗无响应」。
+  // 文本的 utf8 解码交给 Node 的 Buffer，renderer 拿到的直接是字符串。
+  if (isTextType && window.electron.dialog.readTextFileFull) {
+    try {
+      const textResult = await window.electron.dialog.readTextFileFull(absPath);
+      if (textResult?.success && typeof textResult.content === 'string') {
+        return { ...artifact, content: textResult.content, filePath: absPath };
+      }
+    } catch {
+      // 落到下面的 data URL 兜底（读取间隙文件被删/被占用等）。
+    }
+  }
+
   try {
     const result = await window.electron.dialog.readFileAsDataUrl(absPath);
     if (result?.success && result.dataUrl) {
-      const isTextType = artifact.type !== ArtifactTypeValue.Image && artifact.type !== ArtifactTypeValue.Document;
       let content = result.dataUrl;
       if (isTextType) {
         try {
-          const base64 = result.dataUrl.split(',')[1] || '';
-          const bytes = Uint8Array.from(atob(base64), c => c.charCodeAt(0));
-          content = new TextDecoder('utf-8').decode(bytes);
+          content = decodeDataUrlText(result.dataUrl);
         } catch {
+          // 解码失败就保留 data URL 原文（与既有行为一致）。
           content = result.dataUrl;
         }
       }

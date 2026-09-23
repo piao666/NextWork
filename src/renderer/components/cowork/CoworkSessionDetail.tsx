@@ -30,6 +30,7 @@ import {
   CoworkActivityStage,
   CoworkOnboardingMessageKind,
 } from '../../../shared/cowork/constants';
+import { formatCoworkRawErrorDetailText } from '../../../shared/cowork/errorDetail';
 import { CoworkGoalStatus } from '../../../shared/cowork/goal';
 import type { CoworkImageAttachmentPreview } from '../../../shared/cowork/imageAttachments';
 import {
@@ -130,6 +131,7 @@ import {
 } from '../../types/cowork';
 import type { MediaAttachmentRef } from '../../types/mediaGeneration';
 import { sanitizeUserVisibleBrandText } from '../../utils/brandSanitizer';
+import { replaceOpenClawBrandText } from '../../../shared/branding/openClawBrandText';
 import { parseUserMessageForDisplay } from '../../utils/userMessageDisplay';
 import {
   AgentBrowserInAppPanel,
@@ -313,6 +315,20 @@ const COWORK_DETAIL_MIN_WIDTH = 480;
 const ARTIFACT_PANEL_MIN_WIDTH_RATIO = 1 / 6;
 const SUBAGENT_PANEL_POLL_INTERVAL_MS = 5_000;
 const INVALID_FILE_NAME_PATTERN = /[<>:"/\\|?*\u0000-\u001F]/g;
+
+/**
+ * 让出一次事件循环。
+ *
+ * 产物批量加载这条链每一步都是「读大文件 → 解码 → dispatch → 整树重渲染」，
+ * 顺序跑完中间没有任何间隙，主线程会一直被占着：界面不响应点击（切会话、滚动
+ * 都排不上队）。每处理一个产物让出一帧，UI 至少能喘气，也避免和流式 delta 一起
+ * 把主线程彻底堵死。
+ */
+function yieldToEventLoop(): Promise<void> {
+  return new Promise(resolve => {
+    window.setTimeout(resolve, 0);
+  });
+}
 const SELECTED_TEXT_ACTION_HALF_WIDTH = 150;
 const SELECTED_TEXT_ACTION_SUPPRESS_MS = 250;
 const SECONDARY_POINTER_BUTTON = 2;
@@ -1350,7 +1366,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const messagesLength = useSelector(selectCurrentMessagesLength);
   const agents = useSelector((state: RootState) => state.agent.agents);
   const sessionAgent = currentSession?.agentId ? agents.find(a => a.id === currentSession.agentId) : undefined;
-  // 回复区头部行：数字员工会话显示员工名+头像，其余显示「企业AI工作台」+主头像。
+  // 回复区头部行：数字员工会话显示员工名+头像，主 agent 显示侧边栏同名（未改名时「主 Agent」）+主头像。
   // agents 未加载完成时短暂落到默认名，加载完成后随 redux 更新自动纠正。
   const assistantHeaderAgent: AgentSelectorOption = sessionAgent
     ?? { id: AgentId.Main, name: '', icon: '', enabled: true };
@@ -3863,6 +3879,9 @@ if (isAgentBrowserPreviewTabOpen) {
           } catch {
             scheduleArtifactFileLoadRetry(artifact.id);
           }
+          // 每个产物之间让出一帧：一次切会话可能要把整个会话的产物全部读完，
+          // 连着跑会把主线程锁死（见 yieldToEventLoop 的注释）。
+          await yieldToEventLoop();
         }
       };
       loadFiles();
@@ -4947,6 +4966,18 @@ if (isAgentBrowserPreviewTabOpen) {
   useEffect(() => {
     setDismissedErrorMessageId(null);
   }, [currentSession?.id]);
+  // 会话内模型切换落库失败的提示（CoworkPromptInput 上报）。**本地 UI 态，不进
+  // 转录**：切换失败是「这次操作没成」，不是「这一轮任务挂了」，落一条 isError
+  // 消息会污染对话流，还会被解析成「当前错误」等于凭空多一轮失败的对话。
+  // 2026-09-23 用户要求：模型切换报错不弹 toast，改在输入框上方展示 warning。
+  // 清掉它的时机：换会话、下次切换成功、用户继续发消息（见 handleSubmitPrompt）。
+  const [modelSwitchFailed, setModelSwitchFailed] = useState(false);
+  useEffect(() => {
+    setModelSwitchFailed(false);
+  }, [currentSession?.id]);
+  const handleModelSwitchResult = useCallback((result: 'succeeded' | 'failed') => {
+    setModelSwitchFailed(result === 'failed');
+  }, []);
   // 模型选择器下面那行红字的判据（与 CoworkPromptInput 的 hasInvalidExplicitModel
   // 同规则）：会话显式选的模型在可用模型列表里解析不出来。这里独立算一次，好让
   // 输入框上面的 warning 能在「还没等到对话报错」的时候先弹出来。
@@ -4959,11 +4990,22 @@ if (isAgentBrowserPreviewTabOpen) {
     const lastUserMessage = [...(messages ?? [])].reverse().find(
       message => message.type === 'user' && Boolean(message.content?.trim()),
     );
+    // 转录里同一次失败留下的错误消息（CoworkPromptInput 落的 isError 消息）照样
+    // 归这条错误条管：技术详情、副标题从那里取，对话流里那些重复的错误卡片也由
+    // 它收掉。**不能写死空值** —— 那会让这条本地态提示变成「对话流里错误卡片照
+    // 样重复、点开技术详情却什么都没有」的空壳（2026-09-23 用户实测）。
+    const fromTranscript = resolveActiveCoworkError(messages, currentSession?.status);
     return {
       messageId: 'model-unavailable',
       title: i18nService.t('agentModelInvalidHint'),
-      detailLine: null,
-      detailText: null,
+      detailLine: fromTranscript?.detailLine ?? null,
+      // 转录里没有错误消息（warning 是模型列表判据先弹的）时，也要有一份自己的
+      // 详情兜底 —— 「技术详情」这个折叠项是错误条的标准件，不能因为这次失败的
+      // 痕迹还没落进转录就整个消失（2026-09-23 用户反复反馈的就是这条）。
+      detailText: fromTranscript?.detailText
+        || formatCoworkRawErrorDetailText(`model not allowed: ${override}`)
+        || null,
+      suppressedMessageIds: fromTranscript?.suppressedMessageIds ?? [],
       retryPrompt: lastUserMessage?.content?.trim() || null,
       retryPayload: {
         imageAttachments: lastUserMessage?.metadata?.imageAttachments,
@@ -4971,7 +5013,7 @@ if (isAgentBrowserPreviewTabOpen) {
         browserAnnotations: lastUserMessage?.metadata?.browserAnnotations,
       },
     };
-  }, [availableModels, currentSession?.modelOverride, messages]);
+  }, [availableModels, currentSession?.modelOverride, currentSession?.status, messages]);
   const activeError = useMemo(() => {
     // 模型选择器下面那行红字（当前模型已不可用）一出现，输入框上面的 warning 就
     // 要跟着展示 —— 不等对话里先落一条错误消息（2026-09-22 用户要求：模型列表
@@ -4982,6 +5024,11 @@ if (isAgentBrowserPreviewTabOpen) {
     if (resolved && resolved.messageId === dismissedErrorMessageId) return null;
     return resolved;
   }, [currentSession?.status, dismissedErrorMessageId, messages, modelUnavailableError]);
+  // 对话流里要被错误条收掉的那些错误消息（尾部连着挂的一组，不止一条），查表用。
+  const suppressedErrorIds = useMemo(
+    () => new Set(activeError?.suppressedMessageIds ?? []),
+    [activeError],
+  );
 
   // 错误条的「重试」：把出错之前最近一条用户消息原样再发一次（含当时带的图片/
   // 选文）。**不看输入框里的草稿** —— 2026-09-22 用户明确改回这条规则：模型不可用
@@ -5021,6 +5068,15 @@ if (isAgentBrowserPreviewTabOpen) {
       }
     })();
   }, [activeError, currentSession?.id, debugActive, dispatch, isSessionBusy, onContinue]);
+  // 用户继续发消息 = 这一页已经翻过去了，模型切换失败的提示跟着收掉（它不像转录
+  // 里的错误条那样会被新消息自然顶掉，本地态得自己清）。
+  const handleSubmitPrompt = useCallback(
+    (...args: Parameters<typeof onContinue>): ReturnType<typeof onContinue> => {
+      setModelSwitchFailed(false);
+      return onContinue(...args);
+    },
+    [onContinue],
+  );
   const latestAssistantTurn = useMemo(() => findLatestAssistantTurn(turns), [turns]);
   const loadedRailTurnMap = useMemo(() => buildLoadedRailTurnMap(turns), [turns]);
   const messageOffsetById = useMemo(() => {
@@ -5387,10 +5443,10 @@ if (isAgentBrowserPreviewTabOpen) {
         !hasRenderableAssistantContent(turn)
         || (currentActivity ? VISIBLE_ACTIVITY_STAGES.has(currentActivity.stage) : false)
       );
-      // 被输入框上方错误条接管的那条错误不计入，避免留下一个空白的回复块。
-      const visibleAssistantItems = activeError
+      // 被输入框上方错误条接管的那组错误不计入，避免留下一个空白的回复块。
+      const visibleAssistantItems = suppressedErrorIds.size > 0
         ? turn.assistantItems.filter(item => (
-          !('message' in item) || item.message.id !== activeError.messageId
+          !('message' in item) || !suppressedErrorIds.has(item.message.id)
         ))
         : turn.assistantItems;
       const showAssistantBlock = visibleAssistantItems.length > 0 || showTypingIndicator;
@@ -5445,7 +5501,8 @@ if (isAgentBrowserPreviewTabOpen) {
                 localServiceDirectory={currentSession?.cwd}
                 onOpenLocalService={handleOpenLocalServiceArtifact}
                 onDeployLocalService={handleDeployLocalServiceArtifact}
-                suppressedMessageId={activeError?.messageId ?? null}
+                suppressedMessageIds={suppressedErrorIds}
+                suppressFailureActivity={Boolean(activeError)}
                 onOpenHtmlFile={handleOpenHtmlFileInBrowser}
                 onForkMessage={remoteManaged ? undefined : handleForkMessage}
                 renderToolGroupFooter={(group) => {
@@ -6215,7 +6272,7 @@ if (isAgentBrowserPreviewTabOpen) {
                 </span>
                 {!isMinimizedQuestionPermission && (
                   <span className="shrink-0 text-amber-700/80 dark:text-amber-200/75">
-                    {minimizedPermission.toolName}
+                    {replaceOpenClawBrandText(minimizedPermission.toolName)}
                   </span>
                 )}
                 <span
@@ -6379,8 +6436,15 @@ if (isAgentBrowserPreviewTabOpen) {
           {/* 输入框上方的错误条：尾部有未处理的错误时才出现，点重试重发上一条用户消息。
               这里刻意不加 z-10：卡片下移了 16px 去填输入框的顶部圆角区，
               层级必须让给输入框本体（CoworkPromptInput 内部的 rounded-2xl z-10），
-              否则卡片的直角底边会把输入框的上圆角盖掉。 */}
-          {activeError && (
+              否则卡片的直角底边会把输入框的上圆角盖掉。
+              槽位只有一个，切换失败提示优先于转录里的旧错误 —— 它是刚发生的
+              那次操作的结果，旧错误还在的话切换成功后就露回来了。这条不带重试：
+              没有可重发的上一条消息，重试按钮只会误导。 */}
+          {modelSwitchFailed ? (
+            <CoworkModelErrorNotice
+              title={i18nService.t('coworkModelSwitchFailed')}
+            />
+          ) : activeError ? (
             <CoworkModelErrorNotice
               title={activeError.title}
               detailLine={activeError.detailLine}
@@ -6390,11 +6454,11 @@ if (isAgentBrowserPreviewTabOpen) {
               // handleRetryActiveError 内部挡掉，不会真发消息）。
               retryDisabled={isSessionBusy || !activeError.retryPrompt}
             />
-          )}
+          ) : null}
           <CoworkPromptInput
             ref={promptInputRef}
             // 样式调试态：输入框只用于看样式，提交/停止一律不落到真实会话。
-            onSubmit={debugActive ? () => {} : onContinue}
+            onSubmit={debugActive ? () => {} : handleSubmitPrompt}
             onStop={debugActive ? () => {} : onStop}
             isStreaming={isSessionBusy}
             canSteer={isStreaming && !isContextBusy}
@@ -6418,6 +6482,7 @@ if (isAgentBrowserPreviewTabOpen) {
             goalStatusBarPortalTarget={showExternalGoalStatusBar ? goalStatusBarPortalTarget : null}
             goalStatusBarAttached={!showExternalSteerPreview}
             steerPreviewPortalTarget={showExternalSteerPreview ? steerPreviewPortalTarget : null}
+            onModelSwitchResult={handleModelSwitchResult}
             contextUsageControl={(
               <div className={`flex min-w-0 items-center ${isArtifactPanelExpanded ? 'gap-1' : 'gap-2'}`}>
                 <div ref={compactConfirmRef} className="relative inline-flex flex-shrink-0">

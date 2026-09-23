@@ -3404,16 +3404,24 @@ const _syncOpenClawConfigImpl = async (
   );
 
   // Resolve MCP servers before sync (async → cache for synchronous callback)
+  // Timed apart from the config sync below: this is the only async hop in the
+  // startup path and the prime suspect for the ~2.3s `syncOpenClawConfig`
+  // profile entry. Without the split the two halves are indistinguishable in
+  // the log, and the fix (warm this cache earlier) cannot be proven.
+  const mcpResolveStartedAt = Date.now();
   try {
     await getMcpRuntime().refreshResolvedServersCache();
   } catch (err) {
     console.warn(`[OpenClaw] getResolvedMcpServers failed (non-fatal):`, err);
     getMcpRuntime().clearResolvedServersCache();
   }
+  const mcpResolveMs = Date.now() - mcpResolveStartedAt;
 
+  const configSyncStartedAt = Date.now();
   const syncResult = getOpenClawConfigSync().sync(options.reason);
+  const configSyncMs = Date.now() - configSyncStartedAt;
   console.log(
-    `${D()} sync() ok=${syncResult.ok} changed=${syncResult.changed} bindingsChanged=${!!syncResult.bindingsChanged} restartImpact=${syncResult.restartImpact ?? OpenClawConfigImpact.None}`,
+    `${D()} sync() ok=${syncResult.ok} changed=${syncResult.changed} bindingsChanged=${!!syncResult.bindingsChanged} restartImpact=${syncResult.restartImpact ?? OpenClawConfigImpact.None} (mcpResolve=${mcpResolveMs}ms configSync=${configSyncMs}ms)`,
   );
   if (!syncResult.ok) {
     console.log(`${D()} sync FAILED: ${syncResult.error}`);
@@ -6482,6 +6490,13 @@ if (!gotTheLock) {
     fetch: (url, options) => net.fetch(url, options),
     getRefreshUrl: () => `${getServerApiBaseUrl()}/api/auth/refresh`,
     buildRefreshRequestBody: refreshToken => JSON.stringify(withKeyfromBody({ refreshToken })),
+    // 凭证确认作废时唯一的自救出口：清认证态 + 通知渲染层回登录页（弹
+    // coworkErrorNextWorkLoginExpired 提示）。只动认证相关的 kv 与模型元数据，
+    // 不碰对话数据，所以清完重新登录即可恢复。
+    //
+    // 坑：这个回调只在刷新被判为 TerminalFailure 时才触发。若把更多状态码留作
+    // 「瞬态」，用户就会卡在「提示稍后重试」的死循环里、永远等不到去重新登录——
+    // 触发条件见 authSessionManager.ts 的 REFRESH_REJECTION_TERMINAL_THRESHOLD。
     onTerminalFailure: () => {
       clearLocalAuthSession({
         reason: AuthSessionChangeReason.RefreshRejected,
@@ -11941,18 +11956,27 @@ if (sessionAgentId !== 'main') {
         // Direct is per-turn routing (no pin map), and one-shot long tasks
         // never reach a retry turn: the conservative upgrade is the only
         // safety net for the null + long deliverable combination.
-        const nullLongTaskFallback = !classification && !classifyRuleHit && isLongTaskShaped(prompt);
+        // 2026-09-23 并集扩展（与 engine 侧同构）：上一轮实际跑的档位同样是
+        // 独立信号 —— 上一轮 strong 的会话在分类器失败时保守继承，不再要求
+        // 本轮 prompt 命中 isShortAnaphoraShaped 的指代句式白名单（那条白名单
+        // 漏掉了「按刚才的方式再来一张」这类自然延续说法，导致同一话题相邻
+        // 两轮档位跳变）。
+        const nullInheritedTier = !classification && !classifyRuleHit
+          ? readLastRoutingVerdictBySession(sessionId).tier
+          : null;
+        const nullTierFallback = !classification && !classifyRuleHit
+          && (isLongTaskShaped(prompt) || nullInheritedTier === 'strong');
         if (
-          (wantsStrongTier || nullLongTaskFallback)
+          (wantsStrongTier || nullTierFallback)
           && !!strongTierModel
           && modelId !== strongTierModel
         ) {
           turnModelId = strongTierModel;
           directRouteUpgraded = true;
-          if (nullLongTaskFallback) directRouteVia = 'null-fallback';
+          if (nullTierFallback) directRouteVia = 'null-fallback';
           console.log(
             `[CoworkDirect] route #${requestId} session=${sessionId} ` +
-            `${wantsStrongTier ? classification?.complexity : 'null'}${nullLongTaskFallback ? ' nullFallback→strong' : ''}` +
+            `${wantsStrongTier ? classification?.complexity : 'null'}${nullTierFallback ? ' nullFallback→strong' : ''}` +
             ` → strong tier ${strongTierModel}`,
           );
         }
@@ -15406,6 +15430,50 @@ if (sessionAgentId !== 'main') {
     }
   );
 
+  // 文本产物的重型读取通道：直接把整文件当 utf8 字符串读出来，不经过 data URL
+  // 的 base64 编码，也不让 renderer 去逐字节解码（那条链会把主线程占死）。
+  // 上限比 ReadTextFile 大 —— 2MB 对生成出来的 markdown / json / 日志远远不够，
+  // 但也不能无限：一次 IPC 传太大的字符串同样会拖慢两端，所以留一个明确的天花板
+  // 并回报 truncated，让上层知道内容不全。
+  const MAX_READ_TEXT_FILE_FULL_BYTES = 64 * 1024 * 1024;
+  ipcMain.handle(
+    DialogIpc.ReadTextFileFull,
+    async (_event, filePath?: string): Promise<{ success: boolean; content?: string; size?: number; readBytes?: number; truncated?: boolean; error?: string }> => {
+      try {
+        if (typeof filePath !== 'string' || !filePath.trim()) {
+          return { success: false, error: 'Missing file path' };
+        }
+        const resolvedPath = path.resolve(filePath.trim());
+        const stat = await fs.promises.stat(resolvedPath);
+        if (!stat.isFile()) {
+          return { success: false, error: 'Not a file' };
+        }
+
+        const truncated = stat.size > MAX_READ_TEXT_FILE_FULL_BYTES;
+        const bytesToRead = Math.min(stat.size, MAX_READ_TEXT_FILE_FULL_BYTES);
+        const handle = await fs.promises.open(resolvedPath, 'r');
+        try {
+          const buffer = Buffer.alloc(bytesToRead);
+          const { bytesRead } = await handle.read(buffer, 0, bytesToRead, 0);
+          return {
+            success: true,
+            content: buffer.subarray(0, bytesRead).toString('utf8'),
+            size: stat.size,
+            readBytes: bytesRead,
+            truncated,
+          };
+        } finally {
+          await handle.close();
+        }
+      } catch (error) {
+        return {
+          success: false,
+          error: error instanceof Error ? error.message : 'Failed to read file',
+        };
+      }
+    }
+  );
+
   const libraryThumbnailRenderer = new LibraryThumbnailRenderer({
     developmentServerUrl: isDev ? DEV_SERVER_URL : undefined,
     // The packaged main bundle lives at dist-electron/main/main.js (tsc emits
@@ -17044,7 +17112,17 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
   // logs the step that was still in flight: a hung await here used to leave an
   // invisible zombie (tray destroyed, no window) that only Task Manager could
   // kill — and that zombie is what the installer later has to hunt down.
-  const APP_CLEANUP_WATCHDOG_MS = 10_000;
+  //
+  // This is a budget, not a target: the happy path finishes in ~2s. It must
+  // cover at least one gateway stop, which is the longest single step by
+  // construction — stopOpenClawGatewayProcess waits 6s for SIGTERM before
+  // SIGKILL and up to 2s more for the process to reap, so 8s. At the old 10s
+  // ceiling, a quit that spent just 2s on the browser / skill-services /
+  // IM-gateway steps ahead of it ran out of budget mid-stop, and
+  // exitAppProcess(1) left the gateway alive — the exact orphan this watchdog
+  // exists to prevent. 20s keeps the escape hatch while letting an ordinary
+  // quit finish.
+  const APP_CLEANUP_WATCHDOG_MS = 20_000;
 
   // While the quit confirmation is open on macOS, the parentless alert runs a
   // nested native loop: app.exit() only stops that modal session and the main
@@ -17507,6 +17585,17 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       console.error('Failed to start OpenAI compatibility proxy:', error);
     });
     profiler.measure('coworkOpenAICompatProxy');
+
+    // Kick the MCP server-description resolve off before the config sync below
+    // awaits the very same call. The first resolve pays for locating the MCP
+    // SDK and building every enabled server's descriptor; the cached re-read
+    // afterwards is ~46ms. Starting it here lets it overlap the quota/model
+    // warmup and the agent migrations instead of blocking the startup path.
+    // refreshResolvedServersCache() de-dupes in-flight callers, so the sync
+    // still triggers exactly one resolve.
+    void getMcpRuntime().refreshResolvedServersCache().catch(() => {
+      // Non-fatal: the config sync retries this and reports its own error.
+    });
 
     // ── Pre-warm quota & model caches so provider resolution and config sync
     // see real server data instead of empty defaults ──

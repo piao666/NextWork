@@ -1,3 +1,5 @@
+import { replaceOpenClawBrandText } from '../branding/openClawBrandText';
+
 /**
  * Where the failing model comes from in LobsterAI terms, so users can tell at
  * a glance whether an error concerns the LobsterAI plan, a vendor coding plan
@@ -120,15 +122,130 @@ const COWORK_ERROR_DETAIL_DISPLAY_ORDER: Array<keyof CoworkErrorDetail> = [
 const USER_VISIBLE_ERROR_DETAIL_REPLACEMENTS: Array<[RegExp, string]> = [
   [/\blobsterai-server\b/gi, 'nextwork-server'],
   [/\blobsterai-plan\b/gi, 'nextwork-plan'],
-  [/\blobsterai\b/gi, 'nextwork'],
+  // 连写与带空格的两种写法都算（\s* 兼容 `LobsterAI` / `Lobster AI`）。
+  [/\blobster\s*ai\b/gi, 'nextwork'],
+  // 引擎名同上，兼收 `open claw` 这种带空格写法；连写交给 branding 那套。
+  [/\bopen\s*claw\b/gi, 'NextWork'],
 ];
 
-const formatUserVisibleErrorDetailValue = (value: string): string => (
-  USER_VISIBLE_ERROR_DETAIL_REPLACEMENTS.reduce(
-    (result, [pattern, replacement]) => result.replace(pattern, replacement),
-    value,
+/**
+ * 用户可见的错误文案里不允许出现内部品牌名 —— OpenClaw（引擎名）与 LobsterAI
+ * （旧产品名），大小写都不行，它们会出现在 errorDetail 的原文、引擎直接落下的
+ * 错误消息、技术详情里。
+ *
+ * OpenClaw 那半复用 branding 的统一改写（大小写不敏感、按子串匹配，见
+ * `shared/branding/openClawBrandText`），免得两套规则打架。
+ */
+export const sanitizeCoworkErrorBrandText = (value: string): string => (
+  replaceOpenClawBrandText(
+    USER_VISIBLE_ERROR_DETAIL_REPLACEMENTS.reduce(
+      (result, [pattern, replacement]) => result.replace(pattern, replacement),
+      value,
+    ),
   )
 );
+
+/**
+ * 枚举型字段值的中文说法（模型来源、失败原因、错误类型这几行）。
+ * 键统一按小写比对；命中即整值替换。
+ */
+const COWORK_ERROR_DETAIL_VALUE_ZH: Record<string, string> = {
+  // modelSource
+  'lobsterai-plan': '平台套餐',
+  'nextwork-plan': '平台套餐',
+  'coding-plan': 'Coding Plan 套餐',
+  'custom-provider': '自建服务商',
+  'builtin-oauth': '内置登录',
+  'builtin-provider': '内置服务商',
+  // providerErrorType
+  rate_limit_error: '频率限制错误',
+  invalid_request_error: '请求不合法',
+  authentication_error: '鉴权失败',
+  permission_error: '无访问权限',
+  not_found_error: '对象不存在',
+  api_error: '服务端错误',
+  overloaded_error: '服务过载',
+  context_length_exceeded: '上下文超长',
+  insufficient_quota: '额度不足',
+  // failoverReason / providerRuntimeFailureKind
+  timeout: '超时',
+  'rate-limit': '触发频率限制',
+  'rate_limit': '触发频率限制',
+  'server-error': '服务端错误',
+  'auth-error': '鉴权失败',
+  'network-error': '网络错误',
+  'invalid-request': '请求不合法',
+  'model-unavailable': '模型不可用',
+};
+
+/**
+ * 英文错误描述里的常见短语 —— 详情是中文界面的一部分，报错原文也要能读懂。
+ * 长短语在前，避免被更短的规则先吃掉。只换描述性短语，模型名/HTTP 码/
+ * 服务商标识这类技术标识原样保留。
+ */
+const COWORK_ERROR_DETAIL_TEXT_ZH: Array<[RegExp, string]> = [
+  [/\bmodel not allowed\b/gi, '模型不可用'],
+  [/\bmodel not found\b/gi, '模型不存在'],
+  [/\bno such model\b/gi, '模型不存在'],
+  [/\brate limit exceeded\b/gi, '触发频率限制'],
+  [/\brate_?limit\b/gi, '频率限制'],
+  [/\btoo many requests\b/gi, '请求过于频繁'],
+  [/\bcontext length exceeded\b/gi, '上下文超长'],
+  [/\bmaximum context length\b/gi, '上下文长度上限'],
+  [/\binsufficient quota\b/gi, '额度不足'],
+  [/\bquota exceeded\b/gi, '额度已用尽'],
+  [/\binvalid api key\b/gi, 'API 密钥无效'],
+  [/\bunauthorized\b/gi, '未授权'],
+  [/\bforbidden\b/gi, '无访问权限'],
+  [/\bauthentication failed\b/gi, '鉴权失败'],
+  [/\binternal server error\b/gi, '服务端内部错误'],
+  [/\bbad gateway\b/gi, '网关错误'],
+  [/\bservice unavailable\b/gi, '服务不可用'],
+  [/\bgateway timeout\b/gi, '网关超时'],
+  [/\bupstream error\b/gi, '上游服务错误'],
+  [/\bupstream\b/gi, '上游'],
+  [/\brequest failed\b/gi, '请求失败'],
+  [/\brequest timeout\b/gi, '请求超时'],
+  [/\btimed out\b/gi, '超时'],
+  [/\btimeout\b/gi, '超时'],
+  [/\bconnection refused\b/gi, '连接被拒绝'],
+  [/\bconnection reset\b/gi, '连接被重置'],
+  [/\bnetwork error\b/gi, '网络错误'],
+  [/\bfetch failed\b/gi, '网络请求失败'],
+];
+
+const localizeErrorDetailValue = (value: string): string => {
+  const enumLabel = COWORK_ERROR_DETAIL_VALUE_ZH[value.trim().toLowerCase()];
+  if (enumLabel) return enumLabel;
+  return COWORK_ERROR_DETAIL_TEXT_ZH.reduce(
+    (result, [pattern, replacement]) => result.replace(pattern, replacement),
+    value,
+  );
+};
+
+/** 同上，供错误条那一行技术摘要（`模型 | 错误描述`）复用。 */
+export function localizeCoworkErrorDetailValue(value: string): string {
+  return localizeErrorDetailValue(sanitizeCoworkErrorBrandText(value));
+}
+
+/**
+ * 技术详情的字段标签：详情是摊给用户看的（「技术详情」展开区、错误条副标题），
+ * 字段名与描述性文案都走中文；模型名、HTTP 状态码、服务商标识这类技术标识保留
+ * 原样 —— 那是排查时要复制走的东西。
+ */
+const COWORK_ERROR_DETAIL_LABELS: Record<keyof CoworkErrorDetail, string> = {
+  provider: '服务商',
+  providerDisplayName: '服务商名称',
+  model: '模型',
+  modelSource: '模型来源',
+  httpCode: 'HTTP 状态码',
+  providerErrorType: '错误类型',
+  failoverReason: '失败原因',
+  providerRuntimeFailureKind: '运行时失败类型',
+  providerErrorMessagePreview: '服务端返回',
+  rawErrorMessage: '原始错误',
+  rawErrorPreview: '原始错误预览',
+};
 
 /**
  * Multi-line `key: value` text for the technical-details disclosure and its
@@ -139,9 +256,25 @@ export function formatCoworkErrorDetailText(detail: CoworkErrorDetail): string {
   const lines: string[] = [];
   for (const key of COWORK_ERROR_DETAIL_DISPLAY_ORDER) {
     const value = normalizeField(detail[key]);
-    if (value) lines.push(`${key}: ${formatUserVisibleErrorDetailValue(value)}`);
+    if (value) {
+      lines.push(
+        `${COWORK_ERROR_DETAIL_LABELS[key]}: ${localizeErrorDetailValue(sanitizeCoworkErrorBrandText(value))}`,
+      );
+    }
   }
   return lines.join('\n');
+}
+
+/**
+ * 兜底详情文本：消息只带原始错误文本、没有结构化 errorDetail 时用它。
+ * 「技术详情」这个入口点开必须有东西可看 —— 否则就是个点开没反应的摆设。
+ */
+export function formatCoworkRawErrorDetailText(rawError: string | undefined): string {
+  const value = normalizeField(rawError);
+  if (!value) return '';
+  return `${COWORK_ERROR_DETAIL_LABELS.rawErrorMessage}: ${
+    localizeErrorDetailValue(sanitizeCoworkErrorBrandText(value))
+  }`;
 }
 
 export function parseCoworkErrorDetail(value: unknown): CoworkErrorDetail | null {

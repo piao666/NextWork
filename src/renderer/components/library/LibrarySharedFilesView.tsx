@@ -128,7 +128,6 @@ import LibraryCategoryDropdown from './LibraryCategoryDropdown';
 import {
   formatLibraryTime,
   getLibraryAccessModeLabel,
-  getLibraryDisplayFileName,
   isLibraryWebsiteItem,
 } from './libraryItemPresentation';
 import {
@@ -1607,7 +1606,7 @@ setDeleteConfirmOpen(false);
         )}
 {deleteConfirmOpen && (
           <LibraryShareDeleteDialog
-            fileName={getLibraryDisplayFileName(item)}
+            fileName={item.title}
             busy={deleting}
             showFreeQuotaNotice={showFreeShareDeleteQuotaNotice}
             error={deleteError}

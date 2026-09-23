@@ -6,6 +6,7 @@
 import { EyeIcon, EyeSlashIcon, XCircleIcon as XCircleIconSolid } from '@heroicons/react/20/solid';
 import { ArrowPathIcon, CheckCircleIcon, SignalIcon, XCircleIcon, XMarkIcon } from '@heroicons/react/24/outline';
 import { PlatformRegistry } from '@shared/platform';
+import { replaceOpenClawBrandText } from '@shared/branding/openClawBrandText';
 import { QRCodeSVG } from 'qrcode.react';
 import React, { useEffect,useRef, useState } from 'react';
 
@@ -162,11 +163,11 @@ const PopoInstanceSettings: React.FC<PopoInstanceSettingsProps> = ({
           await onSave({ appKey: pollResult.appKey, appSecret: pollResult.appSecret, aesKey: pollResult.aesKey, enabled: true });
         } else {
           setQrStatus('error');
-          setQrError(pollResult.message || 'QR login failed');
+          setQrError(replaceOpenClawBrandText(pollResult.message) || 'QR login failed');
         }
       } else {
         setQrStatus('error');
-        setQrError(result.message || 'Failed to start QR login');
+        setQrError(replaceOpenClawBrandText(result.message) || 'Failed to start QR login');
       }
     } catch {
       if (!isMountedRef.current) return;

@@ -86,8 +86,8 @@ test('errorDetail 拼成一行技术摘要', () => {
     }),
   ]);
 
-  expect(result?.detailLine).toBe('deepseek-v4-pro-0813 | model not allowed: deepseek-v4-pro');
-  expect(result?.detailText).toContain('providerErrorMessagePreview: model not allowed: deepseek-v4-pro');
+  expect(result?.detailLine).toBe('deepseek-v4-pro-0813 | 模型不可用: deepseek-v4-pro');
+  expect(result?.detailText).toContain('服务端返回: 模型不可用: deepseek-v4-pro');
 });
 
 test('没有 errorDetail 时技术摘要与详情都为空', () => {

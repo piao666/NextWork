@@ -559,18 +559,34 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
         };
       }
 
+      // 引擎侧可用性：本地凭证有效 ≠ 引擎真的拿到了钉钉工具。
+      // 配置同步只在少数时刻发生（启动 / 扫码 / 安装），而令牌完全可能在同步之后
+      // 才到位（重新扫码、老 home 接管完成）——客户机实证：卡片按凭证显示「已链接」，
+      // 引擎侧同期 resolved 的 builtIn 计数不含 dingtalk-mcp-gateway，对话里
+      // tool_search 搜不到 dingtalk_* 工具。所以 A 轨「可用」= 凭证有效 且 引擎侧
+      // 确实注入了；未注入时卡片翻回「连接」，用户点一下即触发重同步（A 轨令牌
+      // 有效时秒回，不弹扫码窗）。同步还没跑过（null）= 未知，保守按可用处理，
+      // 别在刚启动、同步尚未跑过时就把卡片闪成「未连接」（[[dingtalk-mcp-layer-split]]）。
+      const injectState = getMcpRuntime().getDingtalkInjectState();
+      const engineInjected = injectState === null || injectState.injected;
+      const appTrackUsable = status.authenticated && engineInjected;
+
       // 需要重新授权 → 连接器状态重置。
       // 两轨（A 应用内扫码 / B 本机 dws CLI）任一断开都算「未连接」：不同用户依赖
       // 的轨不同（有的权限在 A、有的日志/日报全在 B），断哪条都有人的功能失效，
       // 必须让用户能重新授权。此时卡片翻回「连接」——否则模型提示重连、卡片却说
       // 已链接，用户找不到连接按钮，功能卡死。两轨都有效才显示「已链接」。
-      const eitherTrackAuthed = status.authenticated || dwsStatus.authenticated;
-      const needsReauth = !(status.authenticated && dwsStatus.authenticated);
+      const eitherTrackAuthed = appTrackUsable || dwsStatus.authenticated;
+      const needsReauth = !(appTrackUsable && dwsStatus.authenticated);
 
       return {
         success: true,
         ...status,
         authenticated: needsReauth ? false : eitherTrackAuthed,
+        // 引擎侧注入判定透出：卡片只有二态，但排查时必须能一眼看出「凭证有效却
+        // 未注入」是哪一种（no-local-token / resolve-failed / no-callback-url）。
+        engineInjected,
+        engineInjectReason: injectState?.reason,
         expired: appExpired,
         dwsAuthenticated: dwsStatus.authenticated,
         serverProbe,

@@ -8,7 +8,7 @@
  * arrive here already partially stripped (e.g. Feishu messages may be just a bare path).
  */
 
-import { localizeCronUnattendedPreamble } from '../../common/cronUnattendedPreamble';
+import { stripCronUnattendedPreamble } from '../../common/cronUnattendedPreamble';
 import { stripGoalCommandPrefixForDisplay } from '../../common/sessionTitle';
 
 // --------------- Pattern A: NIM/DingTalk ---------------
@@ -145,10 +145,11 @@ export function parseUserMessageForDisplay(
   // --- Always: strip OpenClaw cron prompt metadata (prefix + time context) ---
   // Cron-sourced user messages carry a "[cron:...]" routing tag and an appended
   // "Current time: ... / Reference UTC: ..." block for the agent; neither is
-  // user-typed, so never surface them in the chat view. Runs recorded before the
-  // unattended-run preamble was localized still carry its English original in the
-  // stored transcript, so rewrite that here too.
-  result = localizeCronUnattendedPreamble(
+  // user-typed, so never surface them in the chat view. The engine also appends
+  // its unattended-run preamble to the cron prompt; that copy is agent-facing
+  // boilerplate too (and runs recorded before it was localized still carry the
+  // English original), so drop it entirely and leave only the job's own text.
+  result = stripCronUnattendedPreamble(
     result.replace(CRON_PROMPT_PREFIX_RE, '').replace(CRON_TIME_CONTEXT_LINES_RE, ''),
   );
 

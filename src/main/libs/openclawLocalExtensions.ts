@@ -655,6 +655,191 @@ export const syncLocalOpenClawExtensionsIntoThirdPartyDir = (): { sourceDir: str
   return { sourceDir, targetDir, copied };
 };
 
+/**
+ * Heal missing `node_modules/openclaw` peer links in third-party-extensions.
+ *
+ * The engine's own plugin-peer-link (linkOpenClawPeerDependencies) only runs
+ * during the plugin INSTALL flow. Runtime-tree rebuilds (patch re-apply /
+ * payload re-bundle / tar restore) rewrite third-party-extensions wholesale,
+ * which silently drops those junctions — market-installed plugins (e.g.
+ * dingtalk-connector) then die on load with ERR_MODULE_NOT_FOUND for their
+ * top-level `import "openclaw/plugin-sdk/..."` and the gateway gives up after
+ * its restart budget (2026-09-15: 234 consecutive failures, connector channel
+ * dead all day). Runs on every engine start; existsSync makes it ~free when
+ * nothing changed. The junction points back at `runtimeRoot` itself, whose
+ * package.json name is "openclaw" — same host root resolveOpenClawPackageRootSync
+ * would pick from the plugin's perspective.
+ *
+ * 2026-09-23 复现补记：丢链接的不只是运行期重建——打包期的
+ * scripts/openclaw-plugin-host-peer-leftovers.cjs（经 prune-openclaw-runtime /
+ * ensure-openclaw-plugins / electron-builder-hooks 调用）会主动 rmSync 掉它，
+ * 打包产物里本来就没有。所以"每次启动都跑"是必需而非优化；稳态靠 lstatSync 短路。
+ *
+ * 2026-09-23 为什么这一条不能挪到打包期（别再试图"优化"它）：macOS codesign
+ * 拒绝 app bundle 内的 symlink，正因如此 electron-builder-hooks.cjs 才必须在
+ * 签名前用 removeAllBinDirsInCfmind 删掉 .bin/。在 vendor 树里预置 peer link
+ * 只有两种下场——链接被保留 → 签名失败；链接被解引用 → 每个插件各复制一份
+ * 完整引擎，安装包爆炸。所以 peer link 只能在签名完成之后、由本函数在运行期
+ * 建。同目录的 dist SDK 别名改写则没有这个问题（纯文本），那半已在打包期的
+ * healBundledPluginSdkSubpaths 里预置，本文件的 healThirdPartyPluginSdkSubpaths
+ * 只作为重建运行树的兜底。
+ */
+export const ensureThirdPartyPluginPeerLinks = (runtimeRoot: string): string[] => {
+  const thirdPartyDir = path.join(runtimeRoot, THIRD_PARTY_EXTENSIONS_DIR);
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(thirdPartyDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const linked: string[] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) {
+      continue;
+    }
+    const pluginDir = path.join(thirdPartyDir, entry.name);
+    // Only touch directories that declare the openclaw plugin contract, so we
+    // never disturb unrelated packages dropped next to the plugins.
+    if (!fs.existsSync(path.join(pluginDir, 'openclaw.plugin.json'))) {
+      continue;
+    }
+    const nodeModulesDir = path.join(pluginDir, 'node_modules');
+    const linkPath = path.join(nodeModulesDir, 'openclaw');
+    try {
+      let linkStat: fs.Stats;
+      try {
+        linkStat = fs.lstatSync(linkPath);
+      } catch {
+        // No entry at all — the common case after a runtime-tree rebuild.
+        linkStat = undefined as unknown as fs.Stats;
+      }
+      if (linkStat && !linkStat.isSymbolicLink()) {
+        // Real directory or file (a packed copy, not a link) — leave it alone.
+        continue;
+      }
+      if (linkStat) {
+        try {
+          if (fs.statSync(linkPath).isDirectory()) {
+            // Live link (junction follows statSync) — already healthy.
+            continue;
+          }
+        } catch {
+          // statSync threw: dangling link — fall through to recreate.
+        }
+        fs.rmSync(linkPath, { force: true });
+      }
+      fs.mkdirSync(nodeModulesDir, { recursive: true });
+      fs.symlinkSync(runtimeRoot, linkPath, 'junction');
+      linked.push(entry.name);
+    } catch (err) {
+      // Startup must never die here — a broken plugin stays broken, warn only.
+      // The usual cause on macOS is an unwritable install location: an .app
+      // opened straight from the .dmg runs translocated off a read-only mount,
+      // and /Applications can be read-only under MDM. Both leave the connector
+      // dying on ERR_MODULE_NOT_FOUND, so log the path that failed instead of
+      // only the errno.
+      console.warn(
+        `[OpenClaw] peer link heal failed for ${entry.name} (${linkPath}):`,
+        err,
+      );
+    }
+  }
+
+  if (linked.length > 0) {
+    console.log(`[OpenClaw] healed openclaw peer links for: ${linked.join(', ')}`);
+  }
+  return linked;
+};
+
+/**
+ * Plugin-dist SDK subpaths that this runtime no longer exports, mapped to the
+ * module that now provides the same symbols. Market-installed plugins are
+ * compiled against whatever engine the marketplace built with — e.g.
+ * dingtalk-connector's message-handler does a top-level
+ * `await import("openclaw/plugin-sdk/channel-runtime")`, a barrel the
+ * v2026.8.1 runtime never shipped (createReplyPrefixOptions /
+ * createTypingCallbacks / logTypingFailure live in channel-message). The
+ * channel monitor loads that file the moment the plugin starts, so the
+ * subpath gap kills the channel even once the peer link exists.
+ * Applied to the vendored runtime tree only (gitignored, rebuilt often) —
+ * a re-install from the marketplace restores the original dist, and this
+ * pass simply re-applies. Idempotent: no match, no write.
+ *
+ * 2026-09-23：打包期的 healBundledPluginSdkSubpaths（electron-builder-hooks.cjs
+ * 的 beforePack → ensureBundledOpenClawRuntime）已在 vendor 树上做过同一处改写，
+ * 所以正常产物到这里就是 "no match, no write"。本函数真正写盘的场合只剩运行树
+ * 在打包之后又被重建（补丁重打 / 载荷重铺 / tar 还原）或插件被重新安装。
+ *
+ * 2026-09-23 全量核对：逐插件扫 dist 下的 js/mjs/cjs，只取其中真正会被解析的
+ * import/require 说明符，对照引擎 package.json 的 323 条显式 exports，
+ * 未导出项只有 channel-runtime 这一条（仅存在于 dingtalk-connector 的
+ * message-handler）。所以这张表保持单条即可，别按 src/ 或 *.d.ts 里的
+ * 残留字符串去扩表——那些不是运行时会解析的说明符。
+ */
+const PLUGIN_DIST_SDK_SUBPATH_ALIASES: Record<string, string> = {
+  'openclaw/plugin-sdk/channel-runtime': 'openclaw/plugin-sdk/channel-message',
+};
+
+export const healThirdPartyPluginSdkSubpaths = (runtimeRoot: string): string[] => {
+  const thirdPartyDir = path.join(runtimeRoot, THIRD_PARTY_EXTENSIONS_DIR);
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(thirdPartyDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const patchedFiles: string[] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) {
+      continue;
+    }
+    const pluginDir = path.join(thirdPartyDir, entry.name);
+    if (!fs.existsSync(path.join(pluginDir, 'openclaw.plugin.json'))) {
+      continue;
+    }
+    const distDir = path.join(pluginDir, 'dist');
+    let distEntries: fs.Dirent[];
+    try {
+      distEntries = fs.readdirSync(distDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const distEntry of distEntries) {
+      if (!distEntry.isFile() || !/\.(?:js|mjs|cjs)$/.test(distEntry.name)) {
+        continue;
+      }
+      const filePath = path.join(distDir, distEntry.name);
+      let source: string;
+      try {
+        source = fs.readFileSync(filePath, 'utf8');
+      } catch {
+        continue;
+      }
+      let next = source;
+      for (const [legacy, replacement] of Object.entries(PLUGIN_DIST_SDK_SUBPATH_ALIASES)) {
+        // Match the subpath only inside quotes, so a plain comment mention
+        // can never be rewritten.
+        next = next.replaceAll(`"${legacy}"`, `"${replacement}"`).replaceAll(`'${legacy}'`, `'${replacement}'`);
+      }
+      if (next !== source) {
+        try {
+          fs.writeFileSync(filePath, next, 'utf8');
+          patchedFiles.push(`${entry.name}/dist/${distEntry.name}`);
+        } catch (err) {
+          console.warn(`[OpenClaw] SDK subpath heal failed for ${entry.name}/dist/${distEntry.name}:`, err);
+        }
+      }
+    }
+  }
+
+  if (patchedFiles.length > 0) {
+    console.log(`[OpenClaw] healed plugin SDK subpaths in: ${patchedFiles.join(', ')}`);
+  }
+  return patchedFiles;
+};
+
 export const syncBundledThirdPartyOpenClawExtensionsIntoThirdPartyDir = async (): Promise<{ sourceDir: string | null; targetDir: string | null; copied: string[] }> => {
   const sourceDir = findBundledThirdPartyExtensionsDir();
   const targetDir = findThirdPartyExtensionsDir();
