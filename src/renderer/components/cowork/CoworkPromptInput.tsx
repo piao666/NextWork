@@ -2816,6 +2816,7 @@ const effectiveModelIsAvailable = useMemo(() => (
     // 可直接重发。附件/选中文本/批注不乐观清空：失败时留在原处、成功后才
     // 摘——拒绝场景用户上下文完整，重发体验反而更好。
     const optimisticPromptText = promptPayload.finalPrompt;
+    const messagesLengthBeforeSubmit = store.getState().cowork.currentSession?.messages?.length ?? 0;
     setValue('');
     dispatch(setDraftPrompt({ sessionId: draftKey, draft: '' }));
 
@@ -2837,6 +2838,20 @@ const effectiveModelIsAvailable = useMemo(() => (
         ...getPromptTextAnalyticsParams(trimmedValue),
         ...getPromptCapabilityAnalyticsParams(),
       });
+      // 提交被拒时把文本放回输入框的老行为，只在"这条消息确实没进对话"时才做。
+      // 引擎侧拒绝（模型门 allowed=false / turn 被中途停掉）时，消息已经乐观写进
+      // 对话、用户看到"发出去了"，再回填就是同一句话在对话和输入框里各留一份 ——
+      // 表现就是"发送成功了输入框却还有内容"（2026-09-24 用户报）。已进对话的
+      // 一律保持清空；只有连对话都没进的（提交在到达引擎前就被拒）才还给用户，
+      // 保住"白打的字不丢"。
+      const messagesLengthNow = store.getState().cowork.currentSession?.messages?.length ?? 0;
+      if (messagesLengthNow > messagesLengthBeforeSubmit) {
+        console.debug(
+          `[CoworkPromptInput] submit rejected after the message landed in the conversation `
+          + `(${messagesLengthBeforeSubmit} → ${messagesLengthNow} messages); keeping the input cleared.`,
+        );
+        return;
+      }
       setValue(optimisticPromptText);
       dispatch(setDraftPrompt({ sessionId: draftKey, draft: optimisticPromptText }));
       placeCaretAtEndAfterRestore();
