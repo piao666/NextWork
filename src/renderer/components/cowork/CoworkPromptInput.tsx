@@ -21,6 +21,11 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { createPortal } from 'react-dom';
 import { useDispatch, useSelector } from 'react-redux';
 
+// 临时诊断（2026-09-24，定位「提交失败回填后光标跑到文字前面」）：确认 renderer 到
+// 底有没有加载带 caret 归位的这一版。HMR 对本组件偶发不生效，日志里有这行才说明
+// 改动真的在跑，否则"没好"只是旧代码在测。定位完删掉。
+console.debug('[CoworkPromptInput] module loaded (caret-restore build 2026-09-24).');
+
 import {
   CoworkBtwCommandValidationError,
   createCoworkBtwRunId,
@@ -934,6 +939,50 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
 
     const textareaRef = useRef<HTMLTextAreaElement>(null);
     const inlineEditorRef = useRef<InlineSkillEditorHandle>(null);
+
+    // 程序化「回填文本」后的 caret 归位（2026-09-24 修：提交失败回填后光标跑到
+    // 文字最前面，用户接着打字会插到第一个字前）。日志实证的触发链：连服务端
+    // 模型门 allowed=false → onSubmit 返 false → 把文本放回输入框。两条渲染路径
+    // 都会丢 caret：
+    //   ① large 布局走 InlineSkillEditor（contentEditable）：value 变化触发 rebuild
+    //      (replaceChildren) 重建 DOM，selection 随之失效，caret 落在内容起点；
+    //   ② 其余布局走原生 textarea：受控 value 从 '' 写回非空文本时 selection 停在 0。
+    // 这里只置标记，真正的归位在下面的 useLayoutEffect 里做 —— 必须等 React 提交完
+    // DOM（子组件 rebuild 也在 layout 阶段）才设得了 selection，用 rAF 会和提交时机
+    // 错位（早一帧则 DOM 还没重建，caret 照样丢）。
+    // 已接的出口：提交被拒回填、取消 goal 编辑退回草稿、编辑排队消息、goal 带初值
+    // 打开、快捷入口预填。模板填充（imperative setValue 的 inputSource==='template'）
+    // 是刻意把 caret 置顶，见那里注释，不走这条。
+    const restoreCaretToEndRef = useRef(false);
+    const placeCaretAtEndAfterRestore = useCallback(() => {
+      restoreCaretToEndRef.current = true;
+      console.debug('[CoworkPromptInput] caret restore requested after programmatic text restore.');
+    }, []);
+
+    useLayoutEffect(() => {
+      if (!restoreCaretToEndRef.current) return;
+      restoreCaretToEndRef.current = false;
+      const inlineEditor = inlineEditorRef.current;
+      if (inlineEditor) {
+        inlineEditor.focusAtEnd();
+        console.debug('[CoworkPromptInput] caret restore applied via inline editor (contentEditable).');
+        return;
+      }
+      const textarea = textareaRef.current;
+      if (!textarea) {
+        console.debug('[CoworkPromptInput] caret restore skipped: no textarea ref.');
+        return;
+      }
+      const end = textarea.value.length;
+      // 先聚焦再设 selection：未聚焦的元素上设的光标位置会被浏览器丢弃，用户点回
+      // 输入框时按点击处重建 caret —— 表现就是"光标跑到文字前面"。
+      textarea.focus();
+      textarea.setSelectionRange(end, end);
+      console.debug(
+        `[CoworkPromptInput] caret restore applied via textarea; len=${end}, `
+        + `selStart=${textarea.selectionStart}, focused=${document.activeElement === textarea}.`,
+      );
+    });
     const handleSubmitRef = useRef<((submitMethod?: 'button' | 'keyboard' | 'voice') => Promise<void>) | null>(null);
     const draftKeyRef = useRef(draftKey);
     draftKeyRef.current = draftKey;
@@ -1661,6 +1710,7 @@ const effectiveModelIsAvailable = useMemo(() => (
         dispatch(clearDraftAttachments(draftKey));
         dispatch(clearDraftSelectedTextSnippets(draftKey));
         setImageVisionHint(false);
+        placeCaretAtEndAfterRestore();
       } else if (shouldClear) {
         setValue('');
         dispatch(clearDraftAttachments(draftKey));
@@ -1679,7 +1729,7 @@ const effectiveModelIsAvailable = useMemo(() => (
       if (warningTimerRef.current) clearTimeout(warningTimerRef.current);
       if (skillSubmenuCloseTimerRef.current) clearTimeout(skillSubmenuCloseTimerRef.current);
     };
-  }, [dispatch, draftKey]);
+  }, [dispatch, draftKey, placeCaretAtEndAfterRestore]);
 
   useEffect(() => {
     if (workingDirectory?.trim()) {
@@ -2087,8 +2137,9 @@ const effectiveModelIsAvailable = useMemo(() => (
       const nextDraft = restoredDraft ?? '';
       setValue(nextDraft);
       dispatch(setDraftPrompt({ sessionId: draftKey, draft: nextDraft }));
+      placeCaretAtEndAfterRestore();
     }
-  }, [dispatch, draftKey]);
+  }, [dispatch, draftKey, placeCaretAtEndAfterRestore]);
 
   const preparePromptPayload = useCallback(async (options: {
     basePrompt: string;
@@ -2788,6 +2839,7 @@ const effectiveModelIsAvailable = useMemo(() => (
       });
       setValue(optimisticPromptText);
       dispatch(setDraftPrompt({ sessionId: draftKey, draft: optimisticPromptText }));
+      placeCaretAtEndAfterRestore();
       return;
     }
     if (goalInputActive && sessionId) {
@@ -3019,6 +3071,14 @@ const effectiveModelIsAvailable = useMemo(() => (
     } else if (isSendCombo && !disabled && !isPatchingModel) {
       event.preventDefault();
       handleSubmit('keyboard');
+    } else if (isSendCombo) {
+      // 发送组合键但提交被门挡住（模型不可用/正在切模型 patch 中/输入被锁）：只吞掉
+      // 这次回车，**绝不能落到下面的插换行分支**（2026-09-24 用户报：模型报错时在
+      // 输入框按回车重试，光标跑到文字最前面）。原因：往光标处 execCommand 插一个
+      // '\n' 会改掉编辑器的真实文本，触发一次值回写 → 大输入框（contentEditable）
+      // 走 rebuild(replaceChildren) 重建 DOM → selection 失效、caret 落回内容起点；
+      // 而末尾换行肉眼几乎看不见，所以症状只剩「光标乱跑」。被挡的时候本来就该什么都不做。
+      event.preventDefault();
     } else {
       // Any non-send Enter combo inserts a newline.
       // Shift+Enter inserts newline natively; for other combos use execCommand.
@@ -3613,6 +3673,7 @@ const effectiveModelIsAvailable = useMemo(() => (
     if (initialValue !== undefined) {
       setValue(initialValue);
       dispatch(setDraftPrompt({ sessionId: draftKey, draft: initialValue }));
+      placeCaretAtEndAfterRestore();
     }
     reportPromptControl('goal_mode_open', {
       entry: LogReporterEntry.PromptToolsMenu,
@@ -3633,6 +3694,7 @@ const effectiveModelIsAvailable = useMemo(() => (
     onGoalCommand,
     planConfirmation?.messageId,
     planConfirmation?.state,
+    placeCaretAtEndAfterRestore,
     reportPromptControl,
     value,
     voiceInputLocksEditing,
@@ -4601,6 +4663,7 @@ const effectiveModelIsAvailable = useMemo(() => (
     dispatch(setDraftAttachments({ draftKey, attachments: steer.attachments ?? [] }));
     dispatch(setDraftSelectedTextSnippets({ draftKey, snippets: steer.selectedTextSnippets ?? [] }));
     dispatch(setDraftBrowserAnnotationBatches({ draftKey, batches: steer.browserAnnotations ?? [] }));
+    placeCaretAtEndAfterRestore();
     requestAnimationFrame(() => textareaRef.current?.focus());
   };
 

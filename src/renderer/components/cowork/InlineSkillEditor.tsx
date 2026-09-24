@@ -20,6 +20,12 @@ export interface InlineSkillEditorHandle {
   getText: () => string;
   replaceTextRange: (start: number, end: number, text: string) => void;
   setCaretPosition: (offset: number) => void;
+  /**
+   * 把 caret 放到内容末尾（并聚焦）。文本被外部程序化重建后，DOM 里没有可用
+   * selection，浏览器会把 caret 落在内容起点；清空 + 回填的调用方要在回填后
+   * 调它，否则用户接着打字会插到第一个字前面。
+   */
+  focusAtEnd: () => void;
 }
 
 interface InlineSkillEditorProps {
@@ -262,6 +268,10 @@ const InlineSkillEditor = forwardRef<InlineSkillEditorHandle, InlineSkillEditorP
 
     if (getPlainText(editor) !== value) {
       rebuild(value);
+      console.debug(
+        `[InlineSkillEditor] rebuilt content; valueLen=${value.length}, skills=${skills.length}, `
+        + `caretHolder=${restoreCaretToEndRef.current}.`,
+      );
     }
     if (restoreCaretToEndRef.current) {
       restoreCaretToEndRef.current = false;
@@ -288,6 +298,7 @@ const InlineSkillEditor = forwardRef<InlineSkillEditorHandle, InlineSkillEditorP
     focus: () => editorRef.current?.focus(),
     getText: () => editorRef.current ? getPlainText(editorRef.current) : value,
     setCaretPosition,
+    focusAtEnd: () => setCaretAtEditorEnd(),
     replaceTextRange: (start, end, text) => {
       const editor = editorRef.current;
       if (!editor) return;
@@ -307,7 +318,7 @@ const InlineSkillEditor = forwardRef<InlineSkillEditorHandle, InlineSkillEditorP
       savedRangeRef.current = range.cloneRange();
       emitChange();
     },
-  }), [emitChange, setCaretPosition, value]);
+  }), [emitChange, setCaretAtEditorEnd, setCaretPosition, value]);
 
   const handleKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
     if ((event.key === 'Backspace' || event.key === 'Delete') && !event.nativeEvent.isComposing) {
