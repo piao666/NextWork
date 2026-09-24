@@ -171,3 +171,22 @@ export function isCronRunAnnouncedToIm(payload: unknown): boolean {
   const channel = typeof delivery?.channel === 'string' ? delivery.channel.trim() : '';
   return mode === DeliveryMode.Announce && Boolean(channel) && PlatformRegistry.isIMChannel(channel);
 }
+
+/**
+ * The job's human-readable name, read from the job snapshot a cron event
+ * carries — null when the snapshot has none.
+ *
+ * Same reasoning as isCronRunAnnouncedToIm: the polling name cache
+ * (CronJobService.getJobNameSync) is empty until the first `cron.list` lands
+ * and is cleared whenever polling stops, so a run that finishes inside that
+ * window has nothing cached to name its session with. Reading the snapshot
+ * keeps the "[定时]" title readable instead of degrading to a job-id prefix
+ * (2026-09-24: a restart at 15:38:52 had the job's run finish at 15:39:26 —
+ * a title of "[定时] 1ec93355" instead of "[定时] 测试定时任务").
+ */
+export function extractCronJobName(payload: unknown): string | null {
+  if (!isRecord(payload)) return null;
+  const job = isRecord(payload.job) ? payload.job : null;
+  const name = typeof job?.name === 'string' ? job.name.trim() : '';
+  return name || null;
+}

@@ -16,6 +16,7 @@ import type { CoworkSession, CoworkStore } from '../coworkStore';
 import { t } from '../i18n';
 import type { IMStore } from '../im/imStore';
 import type { Platform } from '../im/types';
+import { extractCronJobName, isCronRunAnnouncedToIm } from './agentEngine/cronDeliveryTarget';
 
 const LOBSTERAI_SESSION_PREFIX = 'lobsterai:';
 const FEISHU_GROUP_CHAT_ID_RE = /^oc_/i;
@@ -270,6 +271,17 @@ const PEER_KIND_LABELS: Record<string, string> = {
 };
 
 /**
+ * Display name for a platform whose direct (1:1) conversations expose no
+ * human-readable peer at all. DingTalk gives us only an opaque numeric
+ * conversation/user id, so a "direct:" peer used to reach the sidebar as a bare
+ * number ("300249264926180255"). Platforms whose direct peer id IS readable — a
+ * username, an email local part — stay out of this map on purpose.
+ */
+const DIRECT_PEER_FALLBACK_LABELS: Partial<Record<Platform, string>> = {
+  dingtalk: '私聊',
+};
+
+/**
  * Build a human-readable display name from a structured conversationId.
  *
  * conversationId formats (from parseChannelSessionKey):
@@ -280,12 +292,17 @@ const PEER_KIND_LABELS: Record<string, string> = {
  * Steps:
  *   1. Strip email domain (@...) from the raw conversationId.
  *   2. Extract peerKind (direct/group/channel) and the trailing peerId.
- *   3. For "direct", show just the peerId; for "group"/"channel", add a short prefix.
+ *   3. For "direct", show just the peerId — unless the platform is listed in
+ *      DIRECT_PEER_FALLBACK_LABELS, whose direct peers are opaque ids rather
+ *      than names; for "group"/"channel", add a short prefix.
  *   4. Truncate the final result to 20 characters if needed.
+ *
+ * `platform` is optional: callers pass it when they know it, and without it the
+ * function keeps its original "show the peer id" behaviour.
  *
  * @see https://docs.openclaw.ai/reference/session-management-compaction#session-keys-sessionkey
  */
-export function buildChannelDisplayName(conversationId: string): string {
+export function buildChannelDisplayName(conversationId: string, platform?: Platform): string {
   // 1. Strip email domain
   const stripped = conversationId.replace(/@[^:]+/g, '');
 
@@ -294,6 +311,12 @@ export function buildChannelDisplayName(conversationId: string): string {
   for (let i = 0; i < segments.length; i++) {
     const kind = segments[i];
     if (kind in PEER_KIND_LABELS) {
+      // A direct peer whose id is the only thing the platform exposes has
+      // nothing readable to show; the platform label beats an unrecognizable id.
+      if (kind === 'direct') {
+        const fallback = platform ? DIRECT_PEER_FALLBACK_LABELS[platform] : undefined;
+        if (fallback) return fallback;
+      }
       const peerId = segments.slice(i + 1).join(':') || stripped;
       const prefix = PEER_KIND_LABELS[kind];
       const display = `${prefix}${peerId}`;
@@ -385,7 +408,7 @@ export class OpenClawChannelSessionSync {
     agentId: string,
   ): CoworkSession {
     const titlePrefix = getChannelTitlePrefix(parsed.platform);
-    const title = `${titlePrefix} ${buildChannelDisplayName(parsed.conversationId)}`;
+    const title = `${titlePrefix} ${buildChannelDisplayName(parsed.conversationId, parsed.platform)}`;
     const cwd = this.getDefaultCwd(agentId);
     console.log(
       '[ChannelSessionSync] creating new cowork session: title=',
@@ -498,7 +521,7 @@ export class OpenClawChannelSessionSync {
             '— creating new session',
           );
           const titlePrefix = getChannelTitlePrefix(parsed.platform);
-          const title = `${titlePrefix} ${buildChannelDisplayName(parsed.conversationId)}`;
+          const title = `${titlePrefix} ${buildChannelDisplayName(parsed.conversationId, parsed.platform)}`;
           const cwd = this.getDefaultCwd(currentAgentId);
           const newSession = this.coworkStore.createSession(
             title,
@@ -796,8 +819,13 @@ export class OpenClawChannelSessionSync {
    *   - "agent:{agentId}:cron:{jobId}:run:{runId}"
    * Each cron job gets one persistent local session that is reused across runs,
    * keeping the full run history in a single conversation.
+   *
+   * `jobSnapshot` is the `job` object carried on the cron event; callers that
+   * have one must pass it, because the polling caches it supplements are cold
+   * until the first `cron.list` lands. Callers that only hold a session key
+   * (polling recovery) omit it and rely on those caches.
    */
-  resolveOrCreateCronSession(sessionKey: string): string | null {
+  resolveOrCreateCronSession(sessionKey: string, jobSnapshot?: unknown): string | null {
     const cronKey = parseOpenClawCronSessionKey(sessionKey);
     if (!cronKey) return null;
 
@@ -805,6 +833,12 @@ export class OpenClawChannelSessionSync {
     // local "[定时]" session: the delivered message lands in the IM
     // conversation record, and a per-job session here would duplicate it.
     // Run transcripts stay accessible from the scheduled-task run history.
+    //
+    // Routing is read off the event's job snapshot first (when the caller has
+    // it): both polling caches are empty until the first `cron.list` lands and
+    // are cleared by stopPolling, so a run that finishes inside that window
+    // used to slip past this guard and create a session the job never wanted.
+    if (isCronRunAnnouncedToIm(jobSnapshot)) return null;
     const delivery = this.resolveJobDelivery?.(cronKey.scheduledTaskId) ?? null;
     if (
       delivery?.mode === ScheduledTaskDeliveryMode.Announce &&
@@ -843,8 +877,11 @@ export class OpenClawChannelSessionSync {
       );
     }
 
-    // Prefer the human-readable job name for the session title; fall back to a short UUID prefix.
-    const jobName = this.resolveJobName?.(jobId) ?? null;
+    // Prefer the human-readable job name for the session title; fall back to a
+    // short UUID prefix. The snapshot wins over the polling cache for the same
+    // cold-cache reason as the delivery routing above, and a title is written
+    // exactly once — there is no later pass that would correct a degraded one.
+    const jobName = extractCronJobName(jobSnapshot) ?? this.resolveJobName?.(jobId) ?? null;
     const cronLabel = t('cronSessionPrefix');
     const title = jobName
       ? `[${cronLabel}] ${jobName}`
