@@ -13,15 +13,19 @@ const RETAINED_PATCHES = [
   'openclaw-auth-migration-config-commit.patch',
   'openclaw-antml-tool-call-sanitizer.patch',
   'openclaw-browser-blocked-hostnames.patch',
+  'openclaw-btw-published-runtime-parity.patch',
   'openclaw-build-nonascii-dist-artifact-args.patch',
   'openclaw-chat-send-cwd-decoupling.patch',
   'openclaw-chat-send-skill-filter.patch',
   'openclaw-chat-send-tools-allow.patch',
   'openclaw-chat-metadata-startup-sidecar-guard.patch',
   'openclaw-cli-startup-metadata-windows-timeout.patch',
+  'openclaw-control-ui-asset-retention-skip-rehash.patch',
   'openclaw-cron-preparation-failure-state.patch',
   'openclaw-cron-skip-missed-jobs.patch',
+  'openclaw-cron-unattended-preamble-zh.patch',
   'openclaw-doctor-setup-native-sdk-resolver.patch',
+  'openclaw-gateway-config-read-trace.patch',
   'openclaw-im-bound-agent-run-cwd.patch',
   'openclaw-inferred-plugin-install-allowlist.patch',
   'openclaw-lancedb-optional-transformers.patch',
@@ -35,11 +39,13 @@ const RETAINED_PATCHES = [
   'openclaw-project-memory-negative-probe.patch',
   'openclaw-provider-auth-warm-cooperative-exit.patch',
   'openclaw-provider-fetch-transient-retry.patch',
+  'openclaw-read-binary-guard.patch',
   'openclaw-run-failure-detail.patch',
   'openclaw-safe-error-metadata.patch',
   'openclaw-session-goal-rpc.patch',
   'openclaw-session-migration-duplicate-headers.patch',
   'openclaw-shell-snapshot-electron-node-env.patch',
+  'openclaw-skill-loader-log-dedupe.patch',
   'openclaw-skip-disabled-web-search-discovery.patch',
   'openclaw-skip-derive-prompt-segments-deadloop.patch',
   'openclaw-subagent-cleanup-finalize-best-effort.patch',
@@ -47,6 +53,7 @@ const RETAINED_PATCHES = [
   'openclaw-weather-ip-curl.patch',
   'openclaw-windows-file-path-redaction.patch',
   'openclaw-windows-process-start-identity-timeout.patch',
+  'zz-openclaw-skill-sidecar-metadata.patch',
   'zz-openclaw-task-cwd-system-prompt.patch',
 ] as const;
 
@@ -67,7 +74,7 @@ const RETIRED_PATCHES = [
 ] as const;
 
 describe('OpenClaw v2026.8.1 upgrade decisions', () => {
-  test('ships exactly the reviewed 39-patch set', () => {
+  test('ships exactly the reviewed patch set', () => {
     const patchFiles = fs.readdirSync(getCurrentOpenClawPatchDir())
       .filter((file) => file.endsWith('.patch'))
       .sort();

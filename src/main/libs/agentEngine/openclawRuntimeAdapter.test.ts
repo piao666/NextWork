@@ -7030,6 +7030,8 @@ test('delivered cron event syncs the resolved delivery mirror conversation', asy
     const syncSessionHistory = vi.fn().mockResolvedValue(undefined);
 
     adapter.channelSessionSync = {
+      findExistingCronSessionId: vi.fn(() => null),
+      resolveOrCreateCronSession: vi.fn(() => null),
       resolveOrCreateConversationForDeliveryMirror: resolveMirrorConversation,
     } as never;
     adapter.syncSessionHistoryFromGateway = syncSessionHistory;
@@ -10626,8 +10628,10 @@ test('cron run system history tracks equal-length runs by raw session key', asyn
     'Second run reminder',
   ]);
   expect(adapter.gatewayHistoryCountBySession.has(session.id)).toBe(false);
-  expect(adapter.gatewayHistoryCountByCronSessionKey.has(firstRunKey)).toBe(false);
-  expect(adapter.gatewayHistoryCountByCronSessionKey.get(secondRunKey)).toBe(1);
+  expect(adapter.cronHistoryCursorBySession.get(session.id)).toEqual({
+    runHistoryKey: secondRunKey,
+    count: 1,
+  });
 });
 
 test('syncFullChannelHistory: cron run history does not replace follow-up messages', async () => {

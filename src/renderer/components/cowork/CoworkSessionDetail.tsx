@@ -62,6 +62,7 @@ import {
 import { copyTextToClipboard } from '../../services/clipboard';
 import { configService, ConfigServiceEvent } from '../../services/config';
 import { coworkService } from '../../services/cowork';
+import { localizeEngineFallbackAssistantText } from '../../services/coworkErrorDisplay';
 import { i18nService } from '../../services/i18n';
 import { getInstalledKitSkillIds } from '../../services/kitCapability';
 import { readLocalServiceProjectDirectoryCandidate } from '../../services/localServiceProjectDirectoryCache';
@@ -130,7 +131,6 @@ import {
   CoworkSessionStatusValue,
 } from '../../types/cowork';
 import type { MediaAttachmentRef } from '../../types/mediaGeneration';
-import { localizeEngineFallbackAssistantText } from '../../services/coworkErrorDisplay';
 import { sanitizeUserVisibleBrandText } from '../../utils/brandSanitizer';
 import { resolveOpenClawModelRef } from '../../utils/openclawModelRef';
 import { parseUserMessageForDisplay } from '../../utils/userMessageDisplay';
@@ -171,7 +171,7 @@ import {
   isWheelScrollingAwayFromBottom,
   shouldAutoScrollForPosition,
 } from './conversationScrollPolicy';
-import { type ActiveCoworkError,resolveActiveCoworkError } from './coworkActiveError';
+import { resolveActiveCoworkError } from './coworkActiveError';
 import CoworkBtwFloatingPanel from './CoworkBtwFloatingPanel';
 import CoworkModelErrorNotice from './CoworkModelErrorNotice';
 import CoworkPromptInput, { type CoworkPromptInputRef } from './CoworkPromptInput';

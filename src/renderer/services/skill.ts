@@ -15,6 +15,8 @@
  *   MarketplaceSkill: { id, name, nameZh?, description, tags?, url, version, source: { from, url, author? } }
  *   MarketTag: { id, en, zh }
  */
+import { replaceOpenClawBrandText } from '@shared/branding/openClawBrandText';
+
 import { LocalizedText, MarketplaceSkill, MarketTag, Skill } from '../types/skill';
 import { authService } from './auth';
 import { getGeneralTranslateUrl, getSkillDictTranslateUrl } from './endpoints';

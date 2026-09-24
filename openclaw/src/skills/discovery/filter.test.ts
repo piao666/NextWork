@@ -32,6 +32,13 @@ const sessionSkillCases: Array<{
     expected: true,
   },
   {
+    name: "accepts the canonical skill key in the resolved filter",
+    skill: "localized skill name",
+    skillKey: "stable-skill-key",
+    base: ["stable-skill-key"],
+    expected: true,
+  },
+  {
     name: "applies canonical skill-key overrides without changing name-based agent filters",
     skill: "friendly-skill-name",
     skillKey: "canonical-skill-key",

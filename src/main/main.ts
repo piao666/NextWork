@@ -194,8 +194,8 @@ import {
 } from '../shared/shareDeployment/constants';
 import type { ShellOpenFailureReason as ShellOpenFailureReasonType } from '../shared/shell/constants';
 import { type ShellGetBrowserAppsInput, ShellIpc, ShellOpenFailureReason } from '../shared/shell/constants';
-import { AgentManager } from './agentManager';
 import { buildAccountOwnerKey, LOCAL_ACCOUNT_OWNER_KEY } from './accountOwner';
+import { AgentManager } from './agentManager';
 import { APP_NAME, APP_USER_MODEL_ID, DB_FILENAME, DEEP_LINK_PROTOCOLS, PRODUCT_NAME } from './appConstants';
 import { applyMacAppMenu } from './appMenu';
 import { createLocalFileProtocolResponse } from './artifactLocalFileProtocol';
@@ -17670,17 +17670,6 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       console.warn('[OpenClaw] main agent workspace migration failed (non-fatal):', err);
     }
 
-    profiler.mark('skillManager');
-    const manager = getSkillManager();
-    try {
-      manager.migrateToCanonicalDirectoryLayout();
-      await manager.syncBundledSkillsToUserData();
-      await manager.syncOpenClawBundledSkillsToUserData(getOpenClawEngineManager().getRuntimeRoot());
-      manager.syncSkillCatalogFromLocalSkills();
-      console.log('[Main] initApp: canonical skill materialization done');
-    } catch (error) {
-      console.error('[Main] initApp: canonical skill materialization failed:', error);
-    }
     // ── Step 1: Show window ASAP ──────────────────────────────────────
     // CSP + createWindow moved before skill initialisation so the user
     // sees the loading UI within ~1-2 s instead of waiting for the full
@@ -17698,6 +17687,18 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     createWindow();
     profiler.measure('createWindow');
     console.log('[Main] initApp: window created');
+
+    profiler.mark('skillManager');
+    const manager = getSkillManager();
+    try {
+      manager.migrateToCanonicalDirectoryLayout();
+      await manager.syncBundledSkillsToUserData();
+      await manager.syncOpenClawBundledSkillsToUserData(getOpenClawEngineManager().getRuntimeRoot());
+      manager.syncSkillCatalogFromLocalSkills();
+      console.log('[Main] initApp: canonical skill materialization done');
+    } catch (error) {
+      console.error('[Main] initApp: canonical skill materialization failed:', error);
+    }
 
     profiler.mark('syncOpenClawConfig');
     const startupSync = await syncOpenClawConfig({

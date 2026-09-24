@@ -546,14 +546,47 @@ const extractDescription = (content: string): string => {
   return '';
 };
 
-const normalizeFolderName = (name: string): string => {
-  const normalized = name.replace(/[^a-zA-Z0-9-_]+/g, '-').replace(/^-+|-+$/g, '');
-  return normalized || 'skill';
-};
+const normalizeAsciiSkillKey = (value: string): string => value
+  .trim()
+  .replace(/[^a-zA-Z0-9-_]+/g, '-')
+  .replace(/^-+|-+$/g, '');
+
+const normalizeFolderName = (name: string): string => normalizeAsciiSkillKey(name) || 'skill';
+
+const normalizeUnicodeSkillKey = (value: string): string => value
+  .trim()
+  .normalize('NFKC')
+  .replace(/[^\p{L}\p{N}_-]+/gu, '-')
+  .replace(/^-+|-+$/g, '');
 
 const canonicalSkillKey = (name: string, fallbackId: string): string => {
-  const normalizedName = name.trim().replace(/[^a-zA-Z0-9-_]+/g, '-').replace(/^-+|-+$/g, '');
-  return (normalizedName || normalizeFolderName(fallbackId)).toLowerCase();
+  const normalizedRawName = name.trim().normalize('NFKC');
+  const normalizedRawFallback = fallbackId.trim().normalize('NFKC');
+  const normalizedName = normalizeAsciiSkillKey(name);
+  const normalizedFallback = normalizeAsciiSkillKey(fallbackId);
+  const unicodeName = normalizeUnicodeSkillKey(name);
+  const unicodeFallback = normalizeUnicodeSkillKey(fallbackId);
+  const nameHasNonAsciiIdentity = /[^\x00-\x7F]/u.test(normalizedRawName);
+  const unicodeNameHasNonAsciiIdentity = /[^\x00-\x7F]/u.test(unicodeName);
+  const fallbackIsAsciiIdentity = normalizedFallback === unicodeFallback
+    && normalizedFallback.toLowerCase() !== 'skill';
+
+  if (nameHasNonAsciiIdentity) {
+    if (normalizedFallback && fallbackIsAsciiIdentity) return normalizedFallback.toLowerCase();
+    if (unicodeNameHasNonAsciiIdentity) return unicodeName.toLowerCase();
+    const opaqueIdentity = normalizedRawName || normalizedRawFallback;
+    return `skill-${crypto.createHash('sha256').update(opaqueIdentity).digest('hex').slice(0, 24)}`;
+  }
+
+  const asciiKey = normalizedName || normalizedFallback;
+  if (asciiKey) return asciiKey.toLowerCase();
+
+  const unicodeKey = unicodeName || unicodeFallback;
+  if (unicodeKey) return unicodeKey.toLowerCase();
+
+  const opaqueIdentity = normalizedRawName || normalizedRawFallback;
+  if (!opaqueIdentity) return 'skill';
+  return `skill-${crypto.createHash('sha256').update(opaqueIdentity).digest('hex').slice(0, 24)}`;
 };
 
 const normalizeSkillIdentity = canonicalSkillKey;
@@ -1873,6 +1906,12 @@ export class SkillManager {
     }
 
     let stateChanged = false;
+    const plans: Array<{
+      skillKey: string;
+      candidates: Array<{ dir: string; basename: string; version: string; mtimeMs: number }>;
+      winner: { dir: string; basename: string; version: string; mtimeMs: number };
+      targetDir: string;
+    }> = [];
 
     for (const [skillKey, candidates] of groups) {
       candidates.sort((left, right) => {
@@ -1883,22 +1922,40 @@ export class SkillManager {
       });
       const winner = candidates[0];
       const targetDir = resolveWithin(root, skillKey);
+      plans.push({ skillKey, candidates, winner, targetDir });
+    }
 
+    const discoveredPaths = new Set(
+      plans.flatMap(plan => plan.candidates.map(candidate => comparableRealPath(candidate.dir))),
+    );
+    for (const plan of plans) {
+      if (
+        plan.winner.dir !== plan.targetDir
+        && fs.existsSync(plan.targetDir)
+        && !discoveredPaths.has(comparableRealPath(plan.targetDir))
+      ) {
+        throw new Error(
+          `Cannot migrate skill "${plan.winner.basename}": target directory is not another discovered Skill: ${plan.targetDir}`,
+        );
+      }
+    }
+
+    const pendingRenames: Array<{ sourceDir: string; targetDir: string }> = [];
+    for (const { skillKey, candidates, winner, targetDir } of plans) {
       for (const loser of candidates.slice(1)) {
         fs.rmSync(loser.dir, { recursive: true, force: true });
         console.log(`[skills] Removed duplicate skill directory "${loser.basename}" for key "${skillKey}"`);
       }
       if (winner.dir !== targetDir) {
-        if (fs.existsSync(targetDir)) {
-          fs.rmSync(targetDir, { recursive: true, force: true });
-        }
-        fs.renameSync(winner.dir, targetDir);
+        // Stage every moving winner first so cross-occupied targets and rename cycles cannot delete data.
+        const sourceDir = resolveWithin(root, `.canonicalizing-${crypto.randomUUID()}`);
+        fs.renameSync(winner.dir, sourceDir);
+        pendingRenames.push({ sourceDir, targetDir });
       }
 
       const canonicalState = state[skillKey];
       if (!canonicalState) {
         for (const candidate of candidates) {
-
           if (state[candidate.basename]) {
             state[skillKey] = state[candidate.basename];
             stateChanged = true;
@@ -1912,6 +1969,13 @@ export class SkillManager {
           stateChanged = true;
         }
       }
+    }
+
+    for (const { sourceDir, targetDir } of pendingRenames) {
+      if (fs.existsSync(targetDir)) {
+        throw new Error(`Cannot finalize Skill migration because the target is still occupied: ${targetDir}`);
+      }
+      fs.renameSync(sourceDir, targetDir);
     }
 
     if (stateChanged) this.saveSkillStateMap(state);

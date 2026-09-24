@@ -6383,7 +6383,6 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         console.warn('[SkillRouter] failed to read enabled Skill index; continuing without automatic routing.', error);
       }
     }
-    let routedCandidateSkillIds: string[] = [];
     // SINGLE source of truth for the turn's skill gate (see the note above).
     // `mediaGenerationTurnInstruction` — NOT `options.mediaSelection` — is the
     // media criterion: a default media-auto session carries a selection with no
@@ -6927,7 +6926,6 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // final before buildTurnCapabilityPrompt below.
     if (skillRoutePromise) {
       const skillRouteOutcome = await skillRoutePromise;
-      routedCandidateSkillIds = skillRouteOutcome.candidateSkillIds;
       turnSkillIds = skillRouteOutcome.selectedSkillId ? [skillRouteOutcome.selectedSkillId] : [];
     }
     let skillCatalogEntryCount: number | null = null;

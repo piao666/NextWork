@@ -371,6 +371,25 @@ test('canonicalSkillKey normalizes the frontmatter name and falls back to direct
   expect(canonicalSkillKey('公文写作', 'official-doc-formatter')).toBe('official-doc-formatter');
 });
 
+test('canonicalSkillKey preserves distinct Unicode identities when no ASCII id exists', () => {
+  expect(canonicalSkillKey('公文写作', '公文写作')).toBe('公文写作');
+  expect(canonicalSkillKey('数据分析', '数据分析')).toBe('数据分析');
+  expect(canonicalSkillKey('ＡＩ  助手', 'ＡＩ  助手')).toBe('ai-助手');
+  expect(canonicalSkillKey('公文 AI', '公文 AI')).toBe('公文-ai');
+  expect(canonicalSkillKey('公文 AI', 'official-ai')).toBe('official-ai');
+  expect(canonicalSkillKey('公文写作', 'skill')).toBe('公文写作');
+  expect(canonicalSkillKey('✨', '✨')).toMatch(/^skill-[a-f0-9]{24}$/);
+  expect(canonicalSkillKey('✨', 'skill')).toBe(canonicalSkillKey('✨', '✨'));
+  expect(canonicalSkillKey('✨', 'skill')).not.toBe(canonicalSkillKey('🔥', 'skill'));
+  expect(canonicalSkillKey('AI ✨', 'skill')).not.toBe(canonicalSkillKey('AI 🔥', 'skill'));
+  expect(canonicalSkillKey('公文写作', '公文写作')).not.toBe(
+    canonicalSkillKey('数据分析', '数据分析'),
+  );
+  expect(canonicalSkillKey('公文 AI', '公文 AI')).not.toBe(
+    canonicalSkillKey('数据 AI', '数据 AI'),
+  );
+});
+
 test('normalizeSkillIdentity uses the skill key instead of the install directory', () => {
   expect(normalizeSkillIdentity('Web Search', 'repo-main')).toBe('web-search');
 });
@@ -409,6 +428,129 @@ test('canonical migration deletes redundant directories and keeps the newest ski
     expect(fs.existsSync(olderDir)).toBe(false);
     expect(fs.existsSync(newerDir)).toBe(false);
     expect(fs.existsSync(path.join(electronMocks.userData, 'skill-migration-backups'))).toBe(false);
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('canonical migration keeps distinct Chinese skills and deduplicates matching names', () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nextclaw-canonical-unicode-'));
+  electronMocks.userData = path.join(tempRoot, 'user');
+  const skillsRoot = path.join(electronMocks.userData, 'SKILLs');
+  const olderDocumentDir = path.join(skillsRoot, '公文写作-旧');
+  const newerDocumentDir = path.join(skillsRoot, '公文写作-新');
+  const analysisDir = path.join(skillsRoot, '数据分析');
+
+  try {
+    fs.mkdirSync(olderDocumentDir, { recursive: true });
+    fs.mkdirSync(newerDocumentDir, { recursive: true });
+    fs.mkdirSync(analysisDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(olderDocumentDir, 'SKILL.md'),
+      '---\nname: 公文写作\nversion: 1.0.0\n---\nold document\n',
+    );
+    fs.writeFileSync(
+      path.join(newerDocumentDir, 'SKILL.md'),
+      '---\nname: 公文写作\nversion: 2.0.0\n---\nnew document\n',
+    );
+    fs.writeFileSync(
+      path.join(analysisDir, 'SKILL.md'),
+      '---\nname: 数据分析\nversion: 1.0.0\n---\nanalysis\n',
+    );
+    const manager = new SkillManager(() => createStore() as never);
+
+    manager.migrateToCanonicalDirectoryLayout();
+
+    expect(fs.readFileSync(path.join(skillsRoot, '公文写作', 'SKILL.md'), 'utf8')).toContain(
+      'new document',
+    );
+    expect(fs.readFileSync(path.join(skillsRoot, '数据分析', 'SKILL.md'), 'utf8')).toContain(
+      'analysis',
+    );
+    expect(fs.existsSync(olderDocumentDir)).toBe(false);
+    expect(fs.existsSync(newerDocumentDir)).toBe(false);
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('canonical migration recovers a Chinese skill from the legacy generic directory', () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nextclaw-canonical-legacy-unicode-'));
+  electronMocks.userData = path.join(tempRoot, 'user');
+  const skillsRoot = path.join(electronMocks.userData, 'SKILLs');
+  const legacyDir = path.join(skillsRoot, 'skill');
+
+  try {
+    fs.mkdirSync(legacyDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(legacyDir, 'SKILL.md'),
+      '---\nname: 公文写作\nversion: 1.0.0\n---\nlegacy document\n',
+    );
+    const manager = new SkillManager(() => createStore() as never);
+
+    manager.migrateToCanonicalDirectoryLayout();
+
+    expect(fs.existsSync(legacyDir)).toBe(false);
+    expect(fs.readFileSync(path.join(skillsRoot, '公文写作', 'SKILL.md'), 'utf8')).toContain(
+      'legacy document',
+    );
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('canonical migration swaps occupied skill directories without deleting either skill', () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nextclaw-canonical-swap-'));
+  electronMocks.userData = path.join(tempRoot, 'user');
+  const skillsRoot = path.join(electronMocks.userData, 'SKILLs');
+  const documentDir = path.join(skillsRoot, '公文写作');
+  const analysisDir = path.join(skillsRoot, '数据分析');
+
+  try {
+    fs.mkdirSync(documentDir, { recursive: true });
+    fs.mkdirSync(analysisDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(documentDir, 'SKILL.md'),
+      '---\nname: 数据分析\n---\nanalysis content\n',
+    );
+    fs.writeFileSync(
+      path.join(analysisDir, 'SKILL.md'),
+      '---\nname: 公文写作\n---\ndocument content\n',
+    );
+    const manager = new SkillManager(() => createStore() as never);
+
+    manager.migrateToCanonicalDirectoryLayout();
+
+    expect(fs.readFileSync(path.join(documentDir, 'SKILL.md'), 'utf8')).toContain(
+      'document content',
+    );
+    expect(fs.readFileSync(path.join(analysisDir, 'SKILL.md'), 'utf8')).toContain(
+      'analysis content',
+    );
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('canonical migration refuses to overwrite a non-skill target directory', () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nextclaw-canonical-target-'));
+  electronMocks.userData = path.join(tempRoot, 'user');
+  const skillsRoot = path.join(electronMocks.userData, 'SKILLs');
+  const sourceDir = path.join(skillsRoot, '旧目录');
+  const occupiedTarget = path.join(skillsRoot, '公文写作');
+
+  try {
+    fs.mkdirSync(sourceDir, { recursive: true });
+    fs.mkdirSync(occupiedTarget, { recursive: true });
+    fs.writeFileSync(path.join(sourceDir, 'SKILL.md'), '---\nname: 公文写作\n---\ndocument\n');
+    fs.writeFileSync(path.join(occupiedTarget, 'user-data.txt'), 'keep me');
+    const manager = new SkillManager(() => createStore() as never);
+
+    expect(() => manager.migrateToCanonicalDirectoryLayout()).toThrow(
+      'Cannot migrate skill "旧目录"',
+    );
+    expect(fs.readFileSync(path.join(occupiedTarget, 'user-data.txt'), 'utf8')).toBe('keep me');
+    expect(fs.existsSync(path.join(sourceDir, 'SKILL.md'))).toBe(true);
   } finally {
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }

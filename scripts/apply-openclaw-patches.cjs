@@ -890,7 +890,15 @@ const v20260801StrongPatchValidators = {
     },
     {
       file: 'src/skills/loading/workspace-skill-loader.ts',
-      snippets: ['SKILL_RUNTIME_METADATA_FILE', 'openclaw.skill.json'],
+      snippets: [
+        'SKILL_RUNTIME_METADATA_FILE',
+        'openclaw.skill.json',
+        'normalizeOptionalString(path.basename(params.skillDir))',
+      ],
+    },
+    {
+      file: 'src/skills/discovery/agent-filter.ts',
+      snippets: ['baseFilter.includes(skillName) || baseFilter.includes(skillKey)'],
     },
     {
       file: 'skills/1password/openclaw.skill.json',

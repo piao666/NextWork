@@ -276,14 +276,11 @@ function resolveSkillEntryMetadata(params: {
   } catch {
     // Missing or malformed sidecar: retain legacy frontmatter metadata when present.
   }
-  if (metadata?.skillKey) {
-    return metadata;
-  }
-  const sourceInstallSkillKey = readSourceInstallSkillKey(params.skillDir);
-  if (!sourceInstallSkillKey) {
-    return metadata;
-  }
-  return { ...metadata, skillKey: sourceInstallSkillKey };
+  const stableSkillKey =
+    metadata?.skillKey ??
+    readSourceInstallSkillKey(params.skillDir) ??
+    normalizeOptionalString(path.basename(params.skillDir));
+  return stableSkillKey ? { ...metadata, skillKey: stableSkillKey } : metadata;
 }
 
 function canonicalizeLoadedSkillRecord(

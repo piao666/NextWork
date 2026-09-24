@@ -2,10 +2,7 @@ diff --git a/src/skills/loading/workspace-skill-loader.ts b/src/skills/loading/w
 index da5998c175..f6c08a123c 100644
 --- a/src/skills/loading/workspace-skill-loader.ts
 +++ b/src/skills/loading/workspace-skill-loader.ts
-@@ -108,7 +108,19 @@ export function normalizeWorkspaceSkillRoots(roots: WorkspaceSkillRoots): Worksp
-     : { agentWorkspaceDir };
- }
- 
+@@ -111,4 +111,16 @@ export function normalizeWorkspaceSkillRoots(roots: WorkspaceSkillRoots): Worksp
 +// A permanently-broken SKILL.md is re-scanned on every turn, and this path had no
 +// dedupe at all: the same diagnostic re-printed on each pass and flooded the
 +// gateway log (2026-09-23: three invalid skills, every scan). Keyed by path +
@@ -38,3 +35,13 @@ index da5998c175..f6c08a123c 100644
      winner.name,
      winner.source,
      winner.filePath,
+diff --git a/src/skills/loading/workspace-precedence.test.ts b/src/skills/loading/workspace-precedence.test.ts
+index f04f251c00..85237d33c3 100644
+--- a/src/skills/loading/workspace-precedence.test.ts
++++ b/src/skills/loading/workspace-precedence.test.ts
+@@ -221,4 +221,4 @@ describe("buildWorkspaceSkillsPrompt", () => {
+     bumpSkillsSnapshotVersion({ workspaceDir: agentWorkspaceDir, reason: "watch" });
+     loadMergedWorkspaceSkills(loadOptions);
+-    expect(warn).toHaveBeenCalledTimes(2);
++    expect(warn).toHaveBeenCalledOnce();
+   });

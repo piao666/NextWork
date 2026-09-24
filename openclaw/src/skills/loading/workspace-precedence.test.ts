@@ -140,8 +140,25 @@ describe("buildWorkspaceSkillsPrompt", () => {
     const entries = loadMergedWorkspaceSkills({ agentWorkspaceDir: workspaceDir });
     const sidecarEntry = entries.find((entry) => entry.skill.name === "sidecar-skill");
 
+    expect(sidecarEntry?.metadata?.skillKey).toBe("sidecar-skill");
     expect(sidecarEntry?.metadata?.os).toEqual(["darwin"]);
     expect(sidecarEntry?.metadata?.requires?.bins).toEqual(["sidecar-bin"]);
+  });
+
+  it("loads a localized skill through its stable directory key", async () => {
+    const workspaceDir = await fixtureSuite.createCaseDir("localized-name");
+    const skillDir = path.join(workspaceDir, "skills", "official-doc");
+    await writeSkill({
+      dir: skillDir,
+      name: "公文写作",
+      description: "Localized display name",
+    });
+
+    const prompt = withEnv({ HOME: workspaceDir, PATH: "" }, () =>
+      buildWorkspaceSkillsPrompt(workspaceDir, { skillFilter: ["official-doc"] }),
+    );
+
+    expect(prompt).toContain("公文写作");
   });
 
   it("keeps extraDirs below bundled precedence and reports the collision", async () => {
@@ -220,7 +237,7 @@ describe("buildWorkspaceSkillsPrompt", () => {
 
     bumpSkillsSnapshotVersion({ workspaceDir: agentWorkspaceDir, reason: "watch" });
     loadMergedWorkspaceSkills(loadOptions);
-    expect(warn).toHaveBeenCalledTimes(2);
+    expect(warn).toHaveBeenCalledOnce();
   });
 
   it("does not report execution-directory collisions for the same canonical skill file", async () => {

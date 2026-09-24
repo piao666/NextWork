@@ -2,15 +2,13 @@ diff --git a/extensions/canvas/skills/canvas/SKILL.md b/extensions/canvas/skills
 index b11881a5..14dd10f7 100644
 --- a/extensions/canvas/skills/canvas/SKILL.md
 +++ b/extensions/canvas/skills/canvas/SKILL.md
-@@ -1,7 +1,6 @@
+@@ -1,5 +1,4 @@
  ---
  name: canvas
 -description: "Present hosted widget documents on a connected macOS panel and control panel visibility or navigation."
 -metadata: { "openclaw": { "emoji": "🖼️" } }
 +description: Present hosted widget documents on a connected macOS panel and control panel visibility or navigation.
  ---
- 
- # Widget panel
 diff --git a/extensions/canvas/skills/canvas/openclaw.skill.json b/extensions/canvas/skills/canvas/openclaw.skill.json
 new file mode 100644
 index 00000000..97912350
@@ -24,7 +22,7 @@ diff --git a/extensions/discord/skills/discord/SKILL.md b/extensions/discord/ski
 index 2d0dcbe2..b3ff6b89 100644
 --- a/extensions/discord/skills/discord/SKILL.md
 +++ b/extensions/discord/skills/discord/SKILL.md
-@@ -1,8 +1,8 @@
+@@ -1,6 +1,6 @@
  ---
  name: discord
 -description: "Discord messaging workflows through OpenClaw's message tool."
@@ -34,8 +32,6 @@ index 2d0dcbe2..b3ff6b89 100644
 +allowed-tools:
 +- message
  ---
- 
- # Discord
 diff --git a/extensions/discord/skills/discord/openclaw.skill.json b/extensions/discord/skills/discord/openclaw.skill.json
 new file mode 100644
 index 00000000..38c11c2d
@@ -54,7 +50,7 @@ diff --git a/extensions/imessage/skills/imsg/SKILL.md b/extensions/imessage/skil
 index 516f4337..86db565b 100644
 --- a/extensions/imessage/skills/imsg/SKILL.md
 +++ b/extensions/imessage/skills/imsg/SKILL.md
-@@ -1,26 +1,7 @@
+@@ -1,24 +1,5 @@
  ---
  name: imsg
 -description: "Use the imsg CLI from OpenClaw agents for iMessage/SMS DMs, groups, replies, reactions, polls, watching, and private-API actions."
@@ -80,8 +76,6 @@ index 516f4337..86db565b 100644
 -      },
 -  }
  ---
- 
- # imsg
 diff --git a/extensions/imessage/skills/imsg/openclaw.skill.json b/extensions/imessage/skills/imsg/openclaw.skill.json
 new file mode 100644
 index 00000000..edc0c350
@@ -114,7 +108,7 @@ diff --git a/extensions/slack/skills/slack/SKILL.md b/extensions/slack/skills/sl
 index ac04a233..6853e5d3 100644
 --- a/extensions/slack/skills/slack/SKILL.md
 +++ b/extensions/slack/skills/slack/SKILL.md
-@@ -1,8 +1,8 @@
+@@ -1,6 +1,6 @@
  ---
  name: slack
 -description: "Slack messaging workflows through OpenClaw's message tool."
@@ -124,8 +118,6 @@ index ac04a233..6853e5d3 100644
 +allowed-tools:
 +- message
  ---
- 
- # Slack
 diff --git a/extensions/slack/skills/slack/openclaw.skill.json b/extensions/slack/skills/slack/openclaw.skill.json
 new file mode 100644
 index 00000000..f76c9aca
@@ -144,15 +136,13 @@ diff --git a/extensions/tavily/skills/tavily/SKILL.md b/extensions/tavily/skills
 index 40265373..db0cc3d9 100644
 --- a/extensions/tavily/skills/tavily/SKILL.md
 +++ b/extensions/tavily/skills/tavily/SKILL.md
-@@ -1,8 +1,6 @@
+@@ -1,6 +1,4 @@
  ---
  name: tavily
  description: Tavily web search, content extraction, and research tools.
 -metadata:
 -  { "openclaw": { "emoji": "🔍", "requires": { "config": ["plugins.entries.tavily.enabled"] } } }
  ---
- 
- # Tavily Tools
 diff --git a/extensions/tavily/skills/tavily/openclaw.skill.json b/extensions/tavily/skills/tavily/openclaw.skill.json
 new file mode 100644
 index 00000000..46ffdb99
@@ -171,7 +161,7 @@ diff --git a/extensions/voice-call/skills/voice-call/SKILL.md b/extensions/voice
 index 0d8f9f26..2137fd57 100644
 --- a/extensions/voice-call/skills/voice-call/SKILL.md
 +++ b/extensions/voice-call/skills/voice-call/SKILL.md
-@@ -1,15 +1,6 @@
+@@ -1,13 +1,4 @@
  ---
  name: voice-call
 -description: "Start voice calls via the OpenClaw voice-call plugin."
@@ -186,8 +176,6 @@ index 0d8f9f26..2137fd57 100644
 -  }
 +description: Start voice calls via the OpenClaw voice-call plugin.
  ---
- 
- # Voice Call
 diff --git a/extensions/voice-call/skills/voice-call/openclaw.skill.json b/extensions/voice-call/skills/voice-call/openclaw.skill.json
 new file mode 100644
 index 00000000..98e21d73
@@ -207,7 +195,7 @@ diff --git a/extensions/whatsapp/skills/wacli/SKILL.md b/extensions/whatsapp/ski
 index b749dcc1..9eb6be55 100644
 --- a/extensions/whatsapp/skills/wacli/SKILL.md
 +++ b/extensions/whatsapp/skills/wacli/SKILL.md
-@@ -1,32 +1,7 @@
+@@ -1,30 +1,5 @@
  ---
  name: wacli
 -description: "Send third-party WhatsApp messages or sync/search WhatsApp history via wacli, not normal active chats."
@@ -239,8 +227,6 @@ index b749dcc1..9eb6be55 100644
 -      },
 -  }
  ---
- 
- # wacli
 diff --git a/extensions/whatsapp/skills/wacli/openclaw.skill.json b/extensions/whatsapp/skills/wacli/openclaw.skill.json
 new file mode 100644
 index 00000000..a5214409
@@ -279,7 +265,7 @@ diff --git a/skills/1password/SKILL.md b/skills/1password/SKILL.md
 index 04ae246d..62377708 100644
 --- a/skills/1password/SKILL.md
 +++ b/skills/1password/SKILL.md
-@@ -1,25 +1,7 @@
+@@ -1,23 +1,5 @@
  ---
  name: 1password
 -description: "Set up and use 1Password CLI for sign-in, desktop integration, and reading or injecting secrets."
@@ -304,8 +290,6 @@ index 04ae246d..62377708 100644
 -      },
 -  }
  ---
- 
- # 1Password CLI
 diff --git a/skills/1password/openclaw.skill.json b/skills/1password/openclaw.skill.json
 new file mode 100644
 index 00000000..0b434209
@@ -335,7 +319,7 @@ diff --git a/skills/apple-notes/SKILL.md b/skills/apple-notes/SKILL.md
 index 57740cad..509f96b8 100644
 --- a/skills/apple-notes/SKILL.md
 +++ b/skills/apple-notes/SKILL.md
-@@ -1,26 +1,7 @@
+@@ -1,24 +1,5 @@
  ---
  name: apple-notes
 -description: "Create, view, edit, delete, search, move, or export Apple Notes via the memo CLI on macOS."
@@ -361,8 +345,6 @@ index 57740cad..509f96b8 100644
 -      },
 -  }
  ---
- 
- # Apple Notes CLI
 diff --git a/skills/apple-notes/openclaw.skill.json b/skills/apple-notes/openclaw.skill.json
 new file mode 100644
 index 00000000..dabe0302
@@ -395,7 +377,7 @@ diff --git a/skills/apple-reminders/SKILL.md b/skills/apple-reminders/SKILL.md
 index ecb0220c..4b34ea24 100644
 --- a/skills/apple-reminders/SKILL.md
 +++ b/skills/apple-reminders/SKILL.md
-@@ -1,26 +1,7 @@
+@@ -1,24 +1,5 @@
  ---
  name: apple-reminders
 -description: "List, add, edit, complete, or delete Apple Reminders and reminder lists via remindctl."
@@ -421,8 +403,6 @@ index ecb0220c..4b34ea24 100644
 -      },
 -  }
  ---
- 
- # Apple Reminders CLI (remindctl)
 diff --git a/skills/apple-reminders/openclaw.skill.json b/skills/apple-reminders/openclaw.skill.json
 new file mode 100644
 index 00000000..91c07c83
@@ -455,7 +435,7 @@ diff --git a/skills/bear-notes/SKILL.md b/skills/bear-notes/SKILL.md
 index c1777041..01efeb82 100644
 --- a/skills/bear-notes/SKILL.md
 +++ b/skills/bear-notes/SKILL.md
-@@ -1,26 +1,7 @@
+@@ -1,24 +1,5 @@
  ---
  name: bear-notes
 -description: "Create, search, and manage Bear notes via grizzly CLI."
@@ -481,8 +461,6 @@ index c1777041..01efeb82 100644
 -      },
 -  }
  ---
- 
- # Bear Notes
 diff --git a/skills/bear-notes/openclaw.skill.json b/skills/bear-notes/openclaw.skill.json
 new file mode 100644
 index 00000000..58472a98
@@ -515,7 +493,7 @@ diff --git a/skills/blogwatcher/SKILL.md b/skills/blogwatcher/SKILL.md
 index 6b7031b6..8122231a 100644
 --- a/skills/blogwatcher/SKILL.md
 +++ b/skills/blogwatcher/SKILL.md
-@@ -1,25 +1,7 @@
+@@ -1,23 +1,5 @@
  ---
  name: blogwatcher
 -description: "Monitor blogs and RSS/Atom feeds for updates using the blogwatcher CLI."
@@ -540,8 +518,6 @@ index 6b7031b6..8122231a 100644
 -      },
 -  }
  ---
- 
- # blogwatcher
 diff --git a/skills/blogwatcher/openclaw.skill.json b/skills/blogwatcher/openclaw.skill.json
 new file mode 100644
 index 00000000..4e34d568
@@ -571,7 +547,7 @@ diff --git a/skills/blucli/SKILL.md b/skills/blucli/SKILL.md
 index 2cdaadb8..b933b000 100644
 --- a/skills/blucli/SKILL.md
 +++ b/skills/blucli/SKILL.md
-@@ -1,25 +1,7 @@
+@@ -1,23 +1,5 @@
  ---
  name: blucli
 -description: "BluOS CLI (blu) for discovery, playback, grouping, and volume."
@@ -596,8 +572,6 @@ index 2cdaadb8..b933b000 100644
 -      },
 -  }
  ---
- 
- # blucli (blu)
 diff --git a/skills/blucli/openclaw.skill.json b/skills/blucli/openclaw.skill.json
 new file mode 100644
 index 00000000..7431b186
@@ -627,7 +601,7 @@ diff --git a/skills/camsnap/SKILL.md b/skills/camsnap/SKILL.md
 index 1284829f..bdddef6c 100644
 --- a/skills/camsnap/SKILL.md
 +++ b/skills/camsnap/SKILL.md
-@@ -1,25 +1,7 @@
+@@ -1,23 +1,5 @@
  ---
  name: camsnap
 -description: "Capture frames or clips from RTSP/ONVIF cameras and local webcams, including USB pan/tilt/zoom control."
@@ -652,8 +626,6 @@ index 1284829f..bdddef6c 100644
 -      },
 -  }
  ---
- 
- # camsnap
 diff --git a/skills/camsnap/openclaw.skill.json b/skills/camsnap/openclaw.skill.json
 new file mode 100644
 index 00000000..26e0d327
@@ -683,7 +655,7 @@ diff --git a/skills/coding-agent/SKILL.md b/skills/coding-agent/SKILL.md
 index 8df112ed..30f949bb 100644
 --- a/skills/coding-agent/SKILL.md
 +++ b/skills/coding-agent/SKILL.md
-@@ -1,35 +1,6 @@
+@@ -1,33 +1,4 @@
  ---
  name: coding-agent
 -description: "Delegate coding work to Codex, Claude Code, or OpenCode as background workers; not simple edits or read-only code lookup."
@@ -718,8 +690,6 @@ index 8df112ed..30f949bb 100644
 -  }
 +description: Delegate coding work to Codex, Claude Code, or OpenCode as background workers; not simple edits or read-only code lookup.
  ---
- 
- # Coding Agent
 diff --git a/skills/coding-agent/openclaw.skill.json b/skills/coding-agent/openclaw.skill.json
 new file mode 100644
 index 00000000..2b15df42
@@ -763,14 +733,12 @@ diff --git a/skills/diagram-maker/SKILL.md b/skills/diagram-maker/SKILL.md
 index 006329de..91a4a756 100644
 --- a/skills/diagram-maker/SKILL.md
 +++ b/skills/diagram-maker/SKILL.md
-@@ -1,7 +1,6 @@
+@@ -1,5 +1,4 @@
  ---
  name: diagram-maker
  description: Create SVG/HTML or Excalidraw diagrams for concepts, architecture, flows, and whiteboards.
 -metadata: { "openclaw": { "emoji": "🧭" } }
  ---
- 
- # Diagram Maker
 diff --git a/skills/diagram-maker/openclaw.skill.json b/skills/diagram-maker/openclaw.skill.json
 new file mode 100644
 index 00000000..4211021b
@@ -784,7 +752,7 @@ diff --git a/skills/eightctl/SKILL.md b/skills/eightctl/SKILL.md
 index 1bec8bd4..07f0fa0c 100644
 --- a/skills/eightctl/SKILL.md
 +++ b/skills/eightctl/SKILL.md
-@@ -1,25 +1,7 @@
+@@ -1,23 +1,5 @@
  ---
  name: eightctl
 -description: "Control Eight Sleep pods (status, temperature, alarms, schedules)."
@@ -809,8 +777,6 @@ index 1bec8bd4..07f0fa0c 100644
 -      },
 -  }
  ---
- 
- # eightctl
 diff --git a/skills/eightctl/openclaw.skill.json b/skills/eightctl/openclaw.skill.json
 new file mode 100644
 index 00000000..f0d9ee51
@@ -840,7 +806,7 @@ diff --git a/skills/gemini/SKILL.md b/skills/gemini/SKILL.md
 index ca3356d0..7d841521 100644
 --- a/skills/gemini/SKILL.md
 +++ b/skills/gemini/SKILL.md
-@@ -1,25 +1,7 @@
+@@ -1,23 +1,5 @@
  ---
  name: gemini
 -description: "Gemini CLI one-shot prompts, summaries, generation, skills, hooks, MCP, or Gemma routing."
@@ -865,8 +831,6 @@ index ca3356d0..7d841521 100644
 -      },
 -  }
  ---
- 
- # Gemini CLI
 diff --git a/skills/gemini/openclaw.skill.json b/skills/gemini/openclaw.skill.json
 new file mode 100644
 index 00000000..3d91150c
@@ -896,7 +860,7 @@ diff --git a/skills/gh-issues/SKILL.md b/skills/gh-issues/SKILL.md
 index e5055ca9..bf62ce4d 100644
 --- a/skills/gh-issues/SKILL.md
 +++ b/skills/gh-issues/SKILL.md
-@@ -1,25 +1,7 @@
+@@ -1,23 +1,5 @@
  ---
  name: gh-issues
 -description: "Fetch GitHub issues, select candidates, spawn background fix agents, open PRs, and optionally process PR review comments."
@@ -921,8 +885,6 @@ index e5055ca9..bf62ce4d 100644
 -      },
 -  }
  ---
- 
- # gh-issues
 diff --git a/skills/gh-issues/openclaw.skill.json b/skills/gh-issues/openclaw.skill.json
 new file mode 100644
 index 00000000..fa1d5030
@@ -953,7 +915,7 @@ diff --git a/skills/gifgrep/SKILL.md b/skills/gifgrep/SKILL.md
 index f0335b25..940bcd3c 100644
 --- a/skills/gifgrep/SKILL.md
 +++ b/skills/gifgrep/SKILL.md
-@@ -1,32 +1,7 @@
+@@ -1,30 +1,5 @@
  ---
  name: gifgrep
 -description: "Search GIF providers with CLI/TUI, download results, and extract stills/sheets."
@@ -985,8 +947,6 @@ index f0335b25..940bcd3c 100644
 -      },
 -  }
  ---
- 
- # gifgrep
 diff --git a/skills/gifgrep/openclaw.skill.json b/skills/gifgrep/openclaw.skill.json
 new file mode 100644
 index 00000000..f86c206f
@@ -1025,7 +985,7 @@ diff --git a/skills/github/SKILL.md b/skills/github/SKILL.md
 index ad4d6b2d..45d9c79d 100644
 --- a/skills/github/SKILL.md
 +++ b/skills/github/SKILL.md
-@@ -1,24 +1,6 @@
+@@ -1,22 +1,4 @@
  ---
  name: github
 -description: "GitHub CLI for issues, PRs, CI/check logs, comments, reviews, releases, repos, and gh api queries."
@@ -1049,8 +1009,6 @@ index ad4d6b2d..45d9c79d 100644
 -  }
 +description: GitHub CLI for issues, PRs, CI/check logs, comments, reviews, releases, repos, and gh api queries.
  ---
- 
- # GitHub
 diff --git a/skills/github/openclaw.skill.json b/skills/github/openclaw.skill.json
 new file mode 100644
 index 00000000..5dc05122
@@ -1080,7 +1038,7 @@ diff --git a/skills/gog/SKILL.md b/skills/gog/SKILL.md
 index 87ad816b..5d66d899 100644
 --- a/skills/gog/SKILL.md
 +++ b/skills/gog/SKILL.md
-@@ -1,25 +1,7 @@
+@@ -1,23 +1,5 @@
  ---
  name: gog
 -description: "Google Workspace CLI for Gmail, Calendar, Drive, Contacts, Sheets, and Docs."
@@ -1105,8 +1063,6 @@ index 87ad816b..5d66d899 100644
 -      },
 -  }
  ---
- 
- # gog
 diff --git a/skills/gog/openclaw.skill.json b/skills/gog/openclaw.skill.json
 new file mode 100644
 index 00000000..9baf9d34
@@ -1136,7 +1092,7 @@ diff --git a/skills/goplaces/SKILL.md b/skills/goplaces/SKILL.md
 index 366caab6..15b8b460 100644
 --- a/skills/goplaces/SKILL.md
 +++ b/skills/goplaces/SKILL.md
-@@ -1,26 +1,7 @@
+@@ -1,24 +1,5 @@
  ---
  name: goplaces
 -description: "Query Google Places for text search, place details, resolve, reviews, or scriptable JSON via goplaces."
@@ -1162,8 +1118,6 @@ index 366caab6..15b8b460 100644
 -      },
 -  }
  ---
- 
- # goplaces
 diff --git a/skills/goplaces/openclaw.skill.json b/skills/goplaces/openclaw.skill.json
 new file mode 100644
 index 00000000..e02480f6
@@ -1197,7 +1151,7 @@ diff --git a/skills/himalaya/SKILL.md b/skills/himalaya/SKILL.md
 index 2a1af7a2..8aa44a02 100644
 --- a/skills/himalaya/SKILL.md
 +++ b/skills/himalaya/SKILL.md
-@@ -1,25 +1,7 @@
+@@ -1,23 +1,5 @@
  ---
  name: himalaya
 -description: "Himalaya CLI for IMAP/SMTP mail: list, read, search, compose, reply, forward, copy, move, delete."
@@ -1222,8 +1176,6 @@ index 2a1af7a2..8aa44a02 100644
 -      },
 -  }
  ---
- 
- # Himalaya
 diff --git a/skills/himalaya/openclaw.skill.json b/skills/himalaya/openclaw.skill.json
 new file mode 100644
 index 00000000..96b64823
@@ -1253,7 +1205,7 @@ diff --git a/skills/mcporter/SKILL.md b/skills/mcporter/SKILL.md
 index 137aa854..2deab0a1 100644
 --- a/skills/mcporter/SKILL.md
 +++ b/skills/mcporter/SKILL.md
-@@ -1,25 +1,7 @@
+@@ -1,23 +1,5 @@
  ---
  name: mcporter
 -description: "List, configure, authenticate, call, and inspect MCP servers/tools with mcporter over HTTP or stdio."
@@ -1278,8 +1230,6 @@ index 137aa854..2deab0a1 100644
 -      },
 -  }
  ---
- 
- # mcporter
 diff --git a/skills/mcporter/openclaw.skill.json b/skills/mcporter/openclaw.skill.json
 new file mode 100644
 index 00000000..bfea1816
@@ -1309,14 +1259,12 @@ diff --git a/skills/meme-maker/SKILL.md b/skills/meme-maker/SKILL.md
 index 26bd5bf6..57659132 100644
 --- a/skills/meme-maker/SKILL.md
 +++ b/skills/meme-maker/SKILL.md
-@@ -1,7 +1,6 @@
+@@ -1,5 +1,4 @@
  ---
  name: meme-maker
  description: Search meme templates, suggest formats, and generate local or hosted image memes.
 -metadata: { "openclaw": { "emoji": "🖼️", "requires": { "bins": ["node"] } } }
  ---
- 
- # Meme Maker
 diff --git a/skills/meme-maker/openclaw.skill.json b/skills/meme-maker/openclaw.skill.json
 new file mode 100644
 index 00000000..1a4f312b
@@ -1335,7 +1283,7 @@ diff --git a/skills/model-usage/SKILL.md b/skills/model-usage/SKILL.md
 index eca1c6dd..43392530 100644
 --- a/skills/model-usage/SKILL.md
 +++ b/skills/model-usage/SKILL.md
-@@ -1,25 +1,6 @@
+@@ -1,23 +1,4 @@
  ---
  name: model-usage
 -description: "Summarize CodexBar local cost logs by model for Codex or Claude, including current or full breakdowns."
@@ -1360,8 +1308,6 @@ index eca1c6dd..43392530 100644
 -  }
 +description: Summarize CodexBar local cost logs by model for Codex or Claude, including current or full breakdowns.
  ---
- 
- # Model usage
 diff --git a/skills/model-usage/openclaw.skill.json b/skills/model-usage/openclaw.skill.json
 new file mode 100644
 index 00000000..f76eb0de
@@ -1395,7 +1341,7 @@ diff --git a/skills/nano-pdf/SKILL.md b/skills/nano-pdf/SKILL.md
 index ed8a4d0e..bd628468 100644
 --- a/skills/nano-pdf/SKILL.md
 +++ b/skills/nano-pdf/SKILL.md
-@@ -1,25 +1,7 @@
+@@ -1,23 +1,5 @@
  ---
  name: nano-pdf
 -description: "Edit PDFs with natural-language instructions using the nano-pdf CLI."
@@ -1420,8 +1366,6 @@ index ed8a4d0e..bd628468 100644
 -      },
 -  }
  ---
- 
- # nano-pdf
 diff --git a/skills/nano-pdf/openclaw.skill.json b/skills/nano-pdf/openclaw.skill.json
 new file mode 100644
 index 00000000..344f26e4
@@ -1451,14 +1395,12 @@ diff --git a/skills/node-inspect-debugger/SKILL.md b/skills/node-inspect-debugge
 index 39238796..11776912 100644
 --- a/skills/node-inspect-debugger/SKILL.md
 +++ b/skills/node-inspect-debugger/SKILL.md
-@@ -1,7 +1,6 @@
+@@ -1,5 +1,4 @@
  ---
  name: node-inspect-debugger
  description: Debug Node.js with node inspect, --inspect, breakpoints, CDP, heap, and CPU profiles.
 -metadata: { "openclaw": { "emoji": "🪲", "requires": { "bins": ["node"] } } }
  ---
- 
- # Node Inspect Debugger
 diff --git a/skills/node-inspect-debugger/openclaw.skill.json b/skills/node-inspect-debugger/openclaw.skill.json
 new file mode 100644
 index 00000000..00c4e08b
@@ -1477,7 +1419,7 @@ diff --git a/skills/notion/SKILL.md b/skills/notion/SKILL.md
 index e4bf37af..bdf1cb9d 100644
 --- a/skills/notion/SKILL.md
 +++ b/skills/notion/SKILL.md
-@@ -1,26 +1,7 @@
+@@ -1,24 +1,5 @@
  ---
  name: notion
 -description: "Notion CLI/API for pages, Markdown content, data sources, files, comments, search, Workers, and raw API calls."
@@ -1503,8 +1445,6 @@ index e4bf37af..bdf1cb9d 100644
 -      },
 -  }
  ---
- 
- # Notion
 diff --git a/skills/notion/openclaw.skill.json b/skills/notion/openclaw.skill.json
 new file mode 100644
 index 00000000..0d225f2a
@@ -1536,7 +1476,7 @@ diff --git a/skills/obsidian/SKILL.md b/skills/obsidian/SKILL.md
 index 8cd20acd..536c921b 100644
 --- a/skills/obsidian/SKILL.md
 +++ b/skills/obsidian/SKILL.md
-@@ -1,8 +1,7 @@
+@@ -1,6 +1,5 @@
  ---
  name: obsidian
 -description: "Work with Obsidian vaults using the official obsidian CLI: read/search/create/edit notes, tasks, links, properties, plugins."
@@ -1544,8 +1484,6 @@ index 8cd20acd..536c921b 100644
  homepage: https://obsidian.md/cli
 -metadata: { "openclaw": { "emoji": "💎", "requires": { "bins": ["obsidian"] } } }
  ---
- 
- # Obsidian
 diff --git a/skills/obsidian/openclaw.skill.json b/skills/obsidian/openclaw.skill.json
 new file mode 100644
 index 00000000..121c0f21
@@ -1564,7 +1502,7 @@ diff --git a/skills/openai-whisper-api/SKILL.md b/skills/openai-whisper-api/SKIL
 index bed6c3b6..caff7e00 100644
 --- a/skills/openai-whisper-api/SKILL.md
 +++ b/skills/openai-whisper-api/SKILL.md
-@@ -1,26 +1,7 @@
+@@ -1,24 +1,5 @@
  ---
  name: openai-whisper-api
 -description: "OpenAI Audio Transcriptions API via curl; gpt-4o-transcribe, mini, diarize, or whisper-1."
@@ -1590,8 +1528,6 @@ index bed6c3b6..caff7e00 100644
 -      },
 -  }
  ---
- 
- # OpenAI transcriptions API
 diff --git a/skills/openai-whisper-api/openclaw.skill.json b/skills/openai-whisper-api/openclaw.skill.json
 new file mode 100644
 index 00000000..e14ea43e
@@ -1626,7 +1562,7 @@ diff --git a/skills/openai-whisper/SKILL.md b/skills/openai-whisper/SKILL.md
 index 46a3a422..7cfe19ef 100644
 --- a/skills/openai-whisper/SKILL.md
 +++ b/skills/openai-whisper/SKILL.md
-@@ -1,25 +1,7 @@
+@@ -1,23 +1,5 @@
  ---
  name: openai-whisper
 -description: "Local speech-to-text with the Whisper CLI (no API key)."
@@ -1651,8 +1587,6 @@ index 46a3a422..7cfe19ef 100644
 -      },
 -  }
  ---
- 
- # Whisper (CLI)
 diff --git a/skills/openai-whisper/openclaw.skill.json b/skills/openai-whisper/openclaw.skill.json
 new file mode 100644
 index 00000000..ff07872b
@@ -1682,7 +1616,7 @@ diff --git a/skills/openhue/SKILL.md b/skills/openhue/SKILL.md
 index e50cd765..3ce338c6 100644
 --- a/skills/openhue/SKILL.md
 +++ b/skills/openhue/SKILL.md
-@@ -1,25 +1,7 @@
+@@ -1,23 +1,5 @@
  ---
  name: openhue
 -description: "Control Philips Hue lights and scenes via the OpenHue CLI."
@@ -1707,8 +1641,6 @@ index e50cd765..3ce338c6 100644
 -      },
 -  }
  ---
- 
- # OpenHue CLI
 diff --git a/skills/openhue/openclaw.skill.json b/skills/openhue/openclaw.skill.json
 new file mode 100644
 index 00000000..33b118d7
@@ -1738,7 +1670,7 @@ diff --git a/skills/oracle/SKILL.md b/skills/oracle/SKILL.md
 index 0d362bad..2fb37b42 100644
 --- a/skills/oracle/SKILL.md
 +++ b/skills/oracle/SKILL.md
-@@ -1,25 +1,7 @@
+@@ -1,23 +1,5 @@
  ---
  name: oracle
 -description: "Oracle CLI second-model review/debug/refactor/design with selected files, dry-run token checks, API or browser engine."
@@ -1763,8 +1695,6 @@ index 0d362bad..2fb37b42 100644
 -      },
 -  }
  ---
- 
- # oracle
 diff --git a/skills/oracle/openclaw.skill.json b/skills/oracle/openclaw.skill.json
 new file mode 100644
 index 00000000..6848b5e9
@@ -1794,7 +1724,7 @@ diff --git a/skills/ordercli/SKILL.md b/skills/ordercli/SKILL.md
 index 2c4211f8..30267b58 100644
 --- a/skills/ordercli/SKILL.md
 +++ b/skills/ordercli/SKILL.md
-@@ -1,32 +1,7 @@
+@@ -1,30 +1,5 @@
  ---
  name: ordercli
 -description: "Foodora-only CLI for checking past orders and active order status (Deliveroo WIP)."
@@ -1826,8 +1756,6 @@ index 2c4211f8..30267b58 100644
 -      },
 -  }
  ---
- 
- # ordercli
 diff --git a/skills/ordercli/openclaw.skill.json b/skills/ordercli/openclaw.skill.json
 new file mode 100644
 index 00000000..f9973957
@@ -1866,7 +1794,7 @@ diff --git a/skills/peekaboo/SKILL.md b/skills/peekaboo/SKILL.md
 index 57ca78e6..521ef038 100644
 --- a/skills/peekaboo/SKILL.md
 +++ b/skills/peekaboo/SKILL.md
-@@ -1,26 +1,7 @@
+@@ -1,24 +1,5 @@
  ---
  name: peekaboo
 -description: "Capture and automate macOS UI with the Peekaboo CLI."
@@ -1892,8 +1820,6 @@ index 57ca78e6..521ef038 100644
 -      },
 -  }
  ---
- 
- # Peekaboo
 diff --git a/skills/peekaboo/openclaw.skill.json b/skills/peekaboo/openclaw.skill.json
 new file mode 100644
 index 00000000..16ef6384
@@ -1926,14 +1852,12 @@ diff --git a/skills/python-debugpy/SKILL.md b/skills/python-debugpy/SKILL.md
 index ccd6251b..b3dbb212 100644
 --- a/skills/python-debugpy/SKILL.md
 +++ b/skills/python-debugpy/SKILL.md
-@@ -1,7 +1,6 @@
+@@ -1,5 +1,4 @@
  ---
  name: python-debugpy
  description: Debug Python with pdb, breakpoint(), post-mortem inspection, and debugpy remote attach.
 -metadata: { "openclaw": { "requires": { "bins": ["python3"] } } }
  ---
- 
- # Python Debugpy
 diff --git a/skills/python-debugpy/openclaw.skill.json b/skills/python-debugpy/openclaw.skill.json
 new file mode 100644
 index 00000000..0e3971fa
@@ -1951,7 +1875,7 @@ diff --git a/skills/sag/SKILL.md b/skills/sag/SKILL.md
 index b80f5fc0..5e50e537 100644
 --- a/skills/sag/SKILL.md
 +++ b/skills/sag/SKILL.md
-@@ -1,26 +1,7 @@
+@@ -1,24 +1,5 @@
  ---
  name: sag
 -description: "ElevenLabs text-to-speech with mac-style say UX."
@@ -1977,8 +1901,6 @@ index b80f5fc0..5e50e537 100644
 -      },
 -  }
  ---
- 
- # sag
 diff --git a/skills/sag/openclaw.skill.json b/skills/sag/openclaw.skill.json
 new file mode 100644
 index 00000000..1d16e0ca
@@ -2012,7 +1934,7 @@ diff --git a/skills/session-logs/SKILL.md b/skills/session-logs/SKILL.md
 index c2154765..85c5b2b0 100644
 --- a/skills/session-logs/SKILL.md
 +++ b/skills/session-logs/SKILL.md
-@@ -1,31 +1,6 @@
+@@ -1,29 +1,4 @@
  ---
  name: session-logs
 -description: "Search and analyze your own session logs (older/parent conversations) using jq."
@@ -2043,8 +1965,6 @@ index c2154765..85c5b2b0 100644
 -  }
 +description: Search and analyze your own session logs (older/parent conversations) using jq.
  ---
- 
- # session-logs
 diff --git a/skills/session-logs/openclaw.skill.json b/skills/session-logs/openclaw.skill.json
 new file mode 100644
 index 00000000..004a7528
@@ -2084,7 +2004,7 @@ diff --git a/skills/sherpa-onnx-tts/SKILL.md b/skills/sherpa-onnx-tts/SKILL.md
 index 1edf042d..64ed647f 100644
 --- a/skills/sherpa-onnx-tts/SKILL.md
 +++ b/skills/sherpa-onnx-tts/SKILL.md
-@@ -1,63 +1,6 @@
+@@ -1,61 +1,4 @@
  ---
  name: sherpa-onnx-tts
 -description: "Local text-to-speech via sherpa-onnx (offline, no cloud)"
@@ -2147,8 +2067,6 @@ index 1edf042d..64ed647f 100644
 -  }
 +description: Local text-to-speech via sherpa-onnx (offline, no cloud)
  ---
- 
- # sherpa-onnx-tts
 diff --git a/skills/sherpa-onnx-tts/openclaw.skill.json b/skills/sherpa-onnx-tts/openclaw.skill.json
 new file mode 100644
 index 00000000..bcf24e0a
@@ -2226,7 +2144,7 @@ diff --git a/skills/songsee/SKILL.md b/skills/songsee/SKILL.md
 index e30a7a24..44a7c23e 100644
 --- a/skills/songsee/SKILL.md
 +++ b/skills/songsee/SKILL.md
-@@ -1,25 +1,7 @@
+@@ -1,23 +1,5 @@
  ---
  name: songsee
 -description: "Generate spectrograms and feature-panel visualizations from audio with the songsee CLI."
@@ -2251,8 +2169,6 @@ index e30a7a24..44a7c23e 100644
 -      },
 -  }
  ---
- 
- # songsee
 diff --git a/skills/songsee/openclaw.skill.json b/skills/songsee/openclaw.skill.json
 new file mode 100644
 index 00000000..c3512143
@@ -2282,7 +2198,7 @@ diff --git a/skills/sonoscli/SKILL.md b/skills/sonoscli/SKILL.md
 index 4bb76405..7a61d8a5 100644
 --- a/skills/sonoscli/SKILL.md
 +++ b/skills/sonoscli/SKILL.md
-@@ -1,25 +1,7 @@
+@@ -1,23 +1,5 @@
  ---
  name: sonoscli
 -description: "Control Sonos speakers (discover/status/play/volume/group)."
@@ -2307,8 +2223,6 @@ index 4bb76405..7a61d8a5 100644
 -      },
 -  }
  ---
- 
- # Sonos CLI
 diff --git a/skills/sonoscli/openclaw.skill.json b/skills/sonoscli/openclaw.skill.json
 new file mode 100644
 index 00000000..1ce2a10c
@@ -2338,14 +2252,12 @@ diff --git a/skills/spike/SKILL.md b/skills/spike/SKILL.md
 index afff75f0..8d3b47fe 100644
 --- a/skills/spike/SKILL.md
 +++ b/skills/spike/SKILL.md
-@@ -1,7 +1,6 @@
+@@ -1,5 +1,4 @@
  ---
  name: spike
  description: Run throwaway prototypes to validate feasibility, compare approaches, and report a verdict.
 -metadata: { "openclaw": { "emoji": "🧪" } }
  ---
- 
- # Spike
 diff --git a/skills/spike/openclaw.skill.json b/skills/spike/openclaw.skill.json
 new file mode 100644
 index 00000000..8b09beca
@@ -2359,7 +2271,7 @@ diff --git a/skills/spotify-player/SKILL.md b/skills/spotify-player/SKILL.md
 index 0c17b51e..bd90ab58 100644
 --- a/skills/spotify-player/SKILL.md
 +++ b/skills/spotify-player/SKILL.md
-@@ -1,33 +1,7 @@
+@@ -1,31 +1,5 @@
  ---
  name: spotify-player
 -description: "Terminal Spotify playback/search via spogo (preferred) or spotify_player."
@@ -2392,8 +2304,6 @@ index 0c17b51e..bd90ab58 100644
 -      },
 -  }
  ---
- 
- # spogo / spotify_player
 diff --git a/skills/spotify-player/openclaw.skill.json b/skills/spotify-player/openclaw.skill.json
 new file mode 100644
 index 00000000..54a4f9f4
@@ -2434,7 +2344,7 @@ diff --git a/skills/summarize/SKILL.md b/skills/summarize/SKILL.md
 index b6c08a9d..ac5429d2 100644
 --- a/skills/summarize/SKILL.md
 +++ b/skills/summarize/SKILL.md
-@@ -1,25 +1,7 @@
+@@ -1,23 +1,5 @@
  ---
  name: summarize
 -description: "Summarize or transcribe URLs, YouTube/videos, podcasts, articles, transcripts, PDFs, and local files."
@@ -2459,8 +2369,6 @@ index b6c08a9d..ac5429d2 100644
 -      },
 -  }
  ---
- 
- # Summarize
 diff --git a/skills/summarize/openclaw.skill.json b/skills/summarize/openclaw.skill.json
 new file mode 100644
 index 00000000..34bebb19
@@ -2490,15 +2398,13 @@ diff --git a/skills/taskflow-inbox-triage/SKILL.md b/skills/taskflow-inbox-triag
 index be19ae99..0bcf9514 100644
 --- a/skills/taskflow-inbox-triage/SKILL.md
 +++ b/skills/taskflow-inbox-triage/SKILL.md
-@@ -1,7 +1,6 @@
+@@ -1,5 +1,4 @@
  ---
  name: taskflow-inbox-triage
 -description: "Example TaskFlow pattern for inbox triage, intent routing, waiting on replies, and later summaries."
 -metadata: { "openclaw": { "emoji": "📥" } }
 +description: Example TaskFlow pattern for inbox triage, intent routing, waiting on replies, and later summaries.
  ---
- 
- # TaskFlow inbox triage
 diff --git a/skills/taskflow-inbox-triage/openclaw.skill.json b/skills/taskflow-inbox-triage/openclaw.skill.json
 new file mode 100644
 index 00000000..51abd768
@@ -2512,15 +2418,13 @@ diff --git a/skills/taskflow/SKILL.md b/skills/taskflow/SKILL.md
 index 3cc2e9a1..3c466667 100644
 --- a/skills/taskflow/SKILL.md
 +++ b/skills/taskflow/SKILL.md
-@@ -1,7 +1,6 @@
+@@ -1,5 +1,4 @@
  ---
  name: taskflow
 -description: "Coordinate multi-step detached tasks as one durable TaskFlow job with owner context, state, waits, and child tasks."
 -metadata: { "openclaw": { "emoji": "🪝" } }
 +description: Coordinate multi-step detached tasks as one durable TaskFlow job with owner context, state, waits, and child tasks.
  ---
- 
- # TaskFlow
 diff --git a/skills/taskflow/openclaw.skill.json b/skills/taskflow/openclaw.skill.json
 new file mode 100644
 index 00000000..63211841
@@ -2534,7 +2438,7 @@ diff --git a/skills/things-mac/SKILL.md b/skills/things-mac/SKILL.md
 index 586b6570..f73646b1 100644
 --- a/skills/things-mac/SKILL.md
 +++ b/skills/things-mac/SKILL.md
-@@ -1,26 +1,7 @@
+@@ -1,24 +1,5 @@
  ---
  name: things-mac
 -description: "Add, update, list, search, or inspect Things 3 todos, inbox, today, projects, areas, and tags on macOS."
@@ -2560,8 +2464,6 @@ index 586b6570..f73646b1 100644
 -      },
 -  }
  ---
- 
- # Things 3 CLI
 diff --git a/skills/things-mac/openclaw.skill.json b/skills/things-mac/openclaw.skill.json
 new file mode 100644
 index 00000000..4db495db
@@ -2594,7 +2496,7 @@ diff --git a/skills/tmux/SKILL.md b/skills/tmux/SKILL.md
 index 6daf7358..d74051e8 100644
 --- a/skills/tmux/SKILL.md
 +++ b/skills/tmux/SKILL.md
-@@ -1,25 +1,6 @@
+@@ -1,23 +1,4 @@
  ---
  name: tmux
 -description: "Control tmux sessions/panes for interactive CLIs: list, capture output, send keys, paste text, monitor prompts."
@@ -2619,8 +2521,6 @@ index 6daf7358..d74051e8 100644
 -  }
 +description: 'Control tmux sessions/panes for interactive CLIs: list, capture output, send keys, paste text, monitor prompts.'
  ---
- 
- # tmux
 diff --git a/skills/tmux/openclaw.skill.json b/skills/tmux/openclaw.skill.json
 new file mode 100644
 index 00000000..64b3d4d7
@@ -2654,7 +2554,7 @@ diff --git a/skills/trello/SKILL.md b/skills/trello/SKILL.md
 index e87e918c..e9afc80d 100644
 --- a/skills/trello/SKILL.md
 +++ b/skills/trello/SKILL.md
-@@ -1,25 +1,7 @@
+@@ -1,23 +1,5 @@
  ---
  name: trello
 -description: "Manage Trello boards, lists, and cards via the Trello REST API."
@@ -2679,8 +2579,6 @@ index e87e918c..e9afc80d 100644
 -      },
 -  }
  ---
- 
- # Trello Skill
 diff --git a/skills/trello/openclaw.skill.json b/skills/trello/openclaw.skill.json
 new file mode 100644
 index 00000000..1a44febb
@@ -2715,7 +2613,7 @@ diff --git a/skills/video-frames/SKILL.md b/skills/video-frames/SKILL.md
 index 0ff6e2ef..f4e717dc 100644
 --- a/skills/video-frames/SKILL.md
 +++ b/skills/video-frames/SKILL.md
-@@ -1,25 +1,7 @@
+@@ -1,23 +1,5 @@
  ---
  name: video-frames
 -description: "Extract frames or short clips from videos using ffmpeg."
@@ -2740,8 +2638,6 @@ index 0ff6e2ef..f4e717dc 100644
 -      },
 -  }
  ---
- 
- # Video Frames (ffmpeg)
 diff --git a/skills/video-frames/openclaw.skill.json b/skills/video-frames/openclaw.skill.json
 new file mode 100644
 index 00000000..810d96d3
@@ -2771,7 +2667,7 @@ diff --git a/skills/weather/SKILL.md b/skills/weather/SKILL.md
 index e84bbea6..09788ff8 100644
 --- a/skills/weather/SKILL.md
 +++ b/skills/weather/SKILL.md
-@@ -1,87 +1,66 @@
+@@ -1,22 +1,7 @@
  ---
  name: weather
 -description: "Current weather and forecasts with web_fetch, falling back to wttr.in curl for locations, rain, temperature, travel planning."
@@ -2797,7 +2693,7 @@ index e84bbea6..09788ff8 100644
 +official: true
 +version: 2.0.0
  ---
- 
+@@ -24,64 +9,58 @@
 -# Weather
 -
 -Use for current weather, rain/temperature checks, forecasts, and travel planning. Need a city, region, airport code, or coordinates.
@@ -2944,7 +2840,7 @@ diff --git a/skills/xurl/SKILL.md b/skills/xurl/SKILL.md
 index 1d316f1d..fbbde688 100644
 --- a/skills/xurl/SKILL.md
 +++ b/skills/xurl/SKILL.md
-@@ -1,31 +1,6 @@
+@@ -1,29 +1,4 @@
  ---
  name: xurl
 -description: "xurl CLI for authenticated X posts, replies, reads/search, DMs, media upload, followers, auth status, or raw v2 API calls."
@@ -2975,8 +2871,6 @@ index 1d316f1d..fbbde688 100644
 -  }
 +description: xurl CLI for authenticated X posts, replies, reads/search, DMs, media upload, followers, auth status, or raw v2 API calls.
  ---
- 
- # xurl
 diff --git a/skills/xurl/openclaw.skill.json b/skills/xurl/openclaw.skill.json
 new file mode 100644
 index 00000000..aecab57a
@@ -3011,14 +2905,42 @@ index 00000000..aecab57a
 +    }
 +  ]
 +}
+diff --git a/src/skills/discovery/agent-filter.ts b/src/skills/discovery/agent-filter.ts
+index 4ff3a97d..a5a5a579 100644
+--- a/src/skills/discovery/agent-filter.ts
++++ b/src/skills/discovery/agent-filter.ts
+@@ -49,6 +49,7 @@ export function isSessionSkillEnabled(
+ ): boolean {
+   const override =
+     overrides && Object.hasOwn(overrides, skillKey) ? overrides[skillKey] : undefined;
+-  const baseAllows = baseFilter === undefined || baseFilter.includes(skillName);
++  const baseAllows =
++    baseFilter === undefined || baseFilter.includes(skillName) || baseFilter.includes(skillKey);
+   return override === true || (baseAllows && override !== false);
+ }
+diff --git a/src/skills/discovery/filter.test.ts b/src/skills/discovery/filter.test.ts
+index 396156f3..d6373709 100644
+--- a/src/skills/discovery/filter.test.ts
++++ b/src/skills/discovery/filter.test.ts
+@@ -31,6 +31,13 @@ const sessionSkillCases: Array<{
+     base: ["github"],
+     expected: true,
+   },
++  {
++    name: "accepts the canonical skill key in the resolved filter",
++    skill: "localized skill name",
++    skillKey: "stable-skill-key",
++    base: ["stable-skill-key"],
++    expected: true,
++  },
+   {
+     name: "applies canonical skill-key overrides without changing name-based agent filters",
+     skill: "friendly-skill-name",
 diff --git a/src/skills/loading/frontmatter.ts b/src/skills/loading/frontmatter.ts
 index b3d741a5..47c83fac 100644
 --- a/src/skills/loading/frontmatter.ts
 +++ b/src/skills/loading/frontmatter.ts
-@@ -200,10 +200,9 @@ function parseInstallSpec(input: unknown): SkillInstallSpec | undefined {
-   return spec;
- }
- 
+@@ -203,7 +203,6 @@ function parseInstallSpec(input: unknown): SkillInstallSpec | undefined {
 -export function resolveSkillManifestMetadata(
 -  frontmatter: ParsedSkillFrontmatter,
 +export function resolveSkillManifestMetadataObject(
@@ -3028,10 +2950,7 @@ index b3d741a5..47c83fac 100644
    if (!metadataObj) {
      return undefined;
    }
-@@ -222,6 +221,12 @@ export function resolveSkillManifestMetadata(
-   };
- }
- 
+@@ -225,3 +224,9 @@ export function resolveSkillManifestMetadata(
 +export function resolveSkillManifestMetadata(
 +  frontmatter: ParsedSkillFrontmatter,
 +): OpenClawSkillMetadata | undefined {
@@ -3045,10 +2964,7 @@ diff --git a/src/skills/loading/workspace-precedence.test.ts b/src/skills/loadin
 index f04f251c..e5a7880a 100644
 --- a/src/skills/loading/workspace-precedence.test.ts
 +++ b/src/skills/loading/workspace-precedence.test.ts
-@@ -124,6 +124,26 @@ describe("buildWorkspaceSkillsPrompt", () => {
-     expect(prompt).not.toContain("Bundled version");
-   });
- 
+@@ -127,3 +127,40 @@ describe("buildWorkspaceSkillsPrompt", () => {
 +  it("loads runtime metadata from the skill sidecar", async () => {
 +    const workspaceDir = await fixtureSuite.createCaseDir("sidecar-metadata");
 +    const skillDir = path.join(workspaceDir, "skills", "sidecar-skill");
@@ -3065,8 +2981,25 @@ index f04f251c..e5a7880a 100644
 +    const entries = loadMergedWorkspaceSkills({ agentWorkspaceDir: workspaceDir });
 +    const sidecarEntry = entries.find((entry) => entry.skill.name === "sidecar-skill");
 +
++    expect(sidecarEntry?.metadata?.skillKey).toBe("sidecar-skill");
 +    expect(sidecarEntry?.metadata?.os).toEqual(["darwin"]);
 +    expect(sidecarEntry?.metadata?.requires?.bins).toEqual(["sidecar-bin"]);
++  });
++
++  it("loads a localized skill through its stable directory key", async () => {
++    const workspaceDir = await fixtureSuite.createCaseDir("localized-name");
++    const skillDir = path.join(workspaceDir, "skills", "official-doc");
++    await writeSkill({
++      dir: skillDir,
++      name: "公文写作",
++      description: "Localized display name",
++    });
++
++    const prompt = withEnv({ HOME: workspaceDir, PATH: "" }, () =>
++      buildWorkspaceSkillsPrompt(workspaceDir, { skillFilter: ["official-doc"] }),
++    );
++
++    expect(prompt).toContain("公文写作");
 +  });
 +
    it("keeps extraDirs below bundled precedence and reports the collision", async () => {
@@ -3093,7 +3026,7 @@ index da5998c1..1604f78c 100644
  const MAX_SKILL_ENTRY_CACHE_SIZE = 64;
  const skillEntryCache = new Map<string, SkillEntry[]>();
  const reportedSkillCollisions = new Map<string, true>();
-@@ -243,7 +246,19 @@ function resolveSkillEntryMetadata(params: {
+@@ -243,13 +246,22 @@ function resolveSkillEntryMetadata(params: {
    frontmatter: ParsedSkillFrontmatter;
    skillDir: string;
  }): OpenClawSkillMetadata | undefined {
@@ -3111,6 +3044,17 @@ index da5998c1..1604f78c 100644
 +  } catch {
 +    // Missing or malformed sidecar: retain legacy frontmatter metadata when present.
 +  }
-   if (metadata?.skillKey) {
-     return metadata;
-   }
+-  if (metadata?.skillKey) {
+-    return metadata;
+-  }
+-  const sourceInstallSkillKey = readSourceInstallSkillKey(params.skillDir);
+-  if (!sourceInstallSkillKey) {
++  const stableSkillKey =
++    metadata?.skillKey ??
++    readSourceInstallSkillKey(params.skillDir) ??
++    normalizeOptionalString(path.basename(params.skillDir));
+-    return metadata;
+-  }
+-  return { ...metadata, skillKey: sourceInstallSkillKey };
++  return stableSkillKey ? { ...metadata, skillKey: stableSkillKey } : metadata;
+ }
