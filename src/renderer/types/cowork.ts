@@ -391,7 +391,8 @@ export interface CoworkStartOptions {
   selectedTextSnippets?: CoworkSelectedTextSnippet[];
   browserAnnotations?: CoworkBrowserAnnotationMessageBatch[];
   /**
-   * 提交时用户处于手选模型模式（localStorage `cowork.manualModelMode`）。主进程
+   * 提交时用户处于手选模型模式（渲染层按**会话**判定后下发，见 renderer
+   * services/modelModePreference.ts）。主进程
    * 靠它把手选会话排除在 auto failover / 档位路由之外 —— 手选模型报错时必须
    * 停下来报错，不能悄悄换模型（2026-09-22 用户要求）。
    */

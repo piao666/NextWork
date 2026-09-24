@@ -881,8 +881,9 @@ type RunTurnOptions = {
    * model resolution replaces a tried baseline with the next candidate. */
   autoFailoverTriedModels?: string[];
   /**
-   * True when the renderer is in manual model mode (localStorage
-   * `cowork.manualModelMode`): the user picked this model on purpose.
+   * True when the renderer resolved manual model mode for this session
+   * (renderer services/modelModePreference.ts, per-session since 2026-09-24):
+   * the user picked this model on purpose.
    *
    * Needed because the UI writes the picked model into the agent default too,
    * so `session.modelOverride !== agentDefault` — the only signal
@@ -910,7 +911,8 @@ type ActiveTurn = {
   /** Number of app-level pure-empty response retries already attempted for this user turn. */
   emptyResponseRetryAttempt?: number;
   /**
-   * 渲染层处于手选模型模式（localStorage `cowork.manualModelMode`）。UI 手选会
+   * 渲染层处于手选模型模式（按**会话**判定后下发，见 renderer
+   * services/modelModePreference.ts）。UI 手选会
    * 把选中的模型同时写进 agent 默认模型，于是 isSessionModelUserPicked 那套
    * 「override ≠ agent 默认」的判据对手选失效（两者相等），会话看起来像 auto
    * 路由。没有这个标志，手选的模型一旦被上游下架就会被 auto failover / 档位

@@ -59,6 +59,12 @@ import {
 } from '../../services/coworkPromptPayload';
 import { getPortalPricingUrl } from '../../services/endpoints';
 import { i18nService } from '../../services/i18n';
+import {
+  applyModelModePreference,
+  migrateSessionModelMode,
+  pinSessionModelModeIfAbsent,
+  resolveManualModelMode,
+} from '../../services/modelModePreference';
 import { getInstalledKitSkillIds } from '../../services/kitCapability';
 import {
   LogReporterAction,
@@ -1219,6 +1225,9 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     ? currentSession.modelOverride?.trim() ?? ''
     : '';
   const agentDefaultModelRef = currentAgent?.model?.trim() ?? '';
+  // 会话数据是否已经挂到本地（currentSession 就是这个会话）：为 false 时
+  // sessionModelOverride 恒为空，不能拿它当"这个对话没有手选"用。
+  const sessionLoaded = !!currentSession && currentSession.id === sessionId;
   const isSameModelRef = (a: string, b: string): boolean => {
     if (!a || !b) return false;
     if (a === b) return true;
@@ -1228,31 +1237,55 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     const rb = resolveOpenClawModelRef(b, availableModels);
     return !!ra && !!rb && ra.id === rb.id && ra.isServerModel === rb.isServerModel;
   };
+  // 模式解析要在 effect 里读最新比较函数，却不该因此重跑 effect（effect 会
+  // setState），所以走 ref 取最新值，不进依赖数组。
+  const isSameModelRefRef = useRef(isSameModelRef);
+  isSameModelRefRef.current = isSameModelRef;
+  // 上一个钉过模式的会话 id：temp- 会话拿到真实 id 时用它把记录搬过去。
+  const pinnedSessionIdRef = useRef<string | null>(null);
   // auto 开关行在下拉顶部（ModelSelector autoSwitch）：开 = auto（列表项禁
   // 手选，复杂度路由生效，外面按钮显示"auto"）；关 = 手选模式（列表可点选，
   // 选完外面按钮显示模型名）。数据层手选 = override ≠ agent 默认（持久）。
-  // 手选 UI 态跨上下文保持且持久化到 localStorage（刷新不丢）：关掉开关后
-  // 切对话/新建对话不再弹回 auto，直到用户把开关拨回 ON。注意引擎侧
-  // isSessionModelUserPicked 仍看数据层 override，UI 保持的只是开关显示态。
-  const [manualModelMode, setManualModelModeState] = useState(() => {
-    try {
-      return window.localStorage.getItem('cowork.manualModelMode') === '1';
-    } catch {
-      return false;
-    }
-  });
+  //
+  // 模式偏好按**会话**归属（services/modelModePreference.ts）：拨一次开关只写
+  // 当前会话 + 新建任务预设，别的对话一概不动。原先是 app 级单键，2026-09-24
+  // 用户实测「新建任务里选 Auto，以前的对话也变成了 Auto」就是它，见该文件头。
+  // 注意引擎侧 isSessionModelUserPicked 仍看数据层 override，这里管的是开关/
+  // 按钮的显示态与提交时带给主进程的 manualModelSelection。
+  const resolveModeForCurrentContext = (): boolean => (sessionLoaded
+    ? resolveManualModelMode({
+      sessionId,
+      sessionModelOverride,
+      agentDefaultModel: agentDefaultModelRef,
+      isSameModelRef: isSameModelRefRef.current,
+    })
+    // 会话数据还没到位：先按「新建任务」上下文的预设显示，别把"没加载"当成
+    // "这个对话没有手选"（老会话会闪一下 auto）。
+    : resolveManualModelMode({}));
+  const [manualModelMode, setManualModelModeState] = useState(resolveModeForCurrentContext);
   const setManualModelMode = (manual: boolean): void => {
     setManualModelModeState(manual);
-    try {
-      if (manual) {
-        window.localStorage.setItem('cowork.manualModelMode', '1');
-      } else {
-        window.localStorage.removeItem('cowork.manualModelMode');
-      }
-    } catch {
-      // localStorage 不可用（隐私模式等）时退化为内存态。
-    }
+    applyModelModePreference(sessionId, manual);
   };
+  // 切换会话（含 temp → 真实 id）或会话内 override / agent 默认变化时重算：老会话
+  // 没有自己的记录，就这一次判定生效并就地钉住，之后别处拨开关不再回头影响它。
+  // 固化只在数据齐了之后做（会话已挂载 + agent 默认模型已就绪）—— 否则会把
+  // 「还没加载出来」当成「没有 override / override 不等于默认」钉错模式。
+  useEffect(() => {
+    const resolved = resolveModeForCurrentContext();
+    setManualModelModeState(resolved);
+    if (sessionId && sessionLoaded && agentDefaultModelRef) {
+      pinSessionModelModeIfAbsent(sessionId, resolved ? 'manual' : 'auto');
+    }
+    // isSameModelRef 每次渲染都是新函数，走上面的 ref 取最新，不进依赖数组。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionId, sessionModelOverride, agentDefaultModelRef, sessionLoaded]);
+  // temp- 会话拿到真实 id 后把模式记录搬过去，免得首条消息发完模式"重置"。
+  useEffect(() => {
+    const previous = pinnedSessionIdRef.current;
+    if (previous && previous !== sessionId) migrateSessionModelMode(previous, sessionId);
+    pinnedSessionIdRef.current = sessionId ?? null;
+  }, [sessionId]);
   // 数据层 auto 态（与主进程 isSessionModelUserPicked 同源）。会话 override 指向
   // 已下架模型时解析不出来，`agentModelIsInvalid` 因此为 true —— 但那种 override
   // 是系统留下的脏数据（服务端先删了模型），不是用户手选。auto 态（manualModelMode

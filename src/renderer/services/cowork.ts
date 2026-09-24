@@ -29,6 +29,7 @@ import {
   CoworkSteerStatus,
 } from '../../shared/cowork/steer';
 import { store } from '../store';
+import { isManualModelSelectionForSession, forgetSessionModelMode } from './modelModePreference';
 import {
   addMessage,
   addPendingSteer,
@@ -213,33 +214,27 @@ class CoworkService {
   });
 
   /**
-   * 用户当前是不是「手选模型」模式（localStorage `cowork.manualModelMode`）。
+   * 用户是不是手选模型模式（auto 开关的关闭态）。主进程按它决定"要不要自己换
+   * 模型"：auto 态报错自己换、手选态一律不换且如实展示报错。
    *
-   * 每次提交都随载荷带给主进程：主进程判定 auto failover / 档位路由时靠
-   * `session.modelOverride !== agent 默认模型` 认手选，而 UI 手选会把选中的
-   * 模型同时写进 agent 默认模型 —— 两者相等，那个判据认不出来。结果就是手选
-   * 的模型被上游下架后，任务被悄悄换到别的模型上跑，而不是停下来报错
-   * （2026-09-22 用户要求：非 auto 模式必须第一时间停止并在对话里标注模型
-   * 不可用）。
-   */
-  /**
-   * 用户是不是手选模型模式（localStorage `cowork.manualModelMode`，也就是 auto
-   * 开关的关闭态）。主进程按它决定"要不要自己换模型"：auto 态报错自己换、手选态
-   * 一律不换且如实展示报错。
+   * 为什么不能光看数据层：主进程判定 auto failover / 档位路由时靠
+   * `session.modelOverride !== agent 默认模型` 认手选，而 UI 手选会把选中的模型
+   * 同时写进 agent 默认模型 —— 两者相等，那个判据认不出来，于是手选模型被上游
+   * 下架后任务会被悄悄换到别的模型上跑，而不是停下来报错（2026-09-22 用户要求：
+   * 非 auto 模式必须第一时间停止并在对话里标注模型不可用）。
    *
    * ⚠️ 这个值要经 renderer → preload → main 各 handler → adapter
    * startSession/continueSession → runTurn 的 `manualModelSelection` 一路透传，
    * **哪一段漏传，那一层就恒为 false** —— 等于把用户的手选当成 auto 去自动换
    * 模型（2026-09-22 实测踩过）。改这条链时逐段确认，别只改一半。
    * 完整纪律见 src/main/libs/agentEngine/coworkAutoFailover.ts 文件头。
+   *
+   * 模式偏好按会话归属（services/modelModePreference.ts）：调用点必须把它要提交
+   * 的那个会话 id 传进来，别再用 app 级单键 —— 否则在新任务里拨一次 auto 会把
+   * 所有老对话一起按 auto 处理（2026-09-24 用户实测的"影响其他对话"）。
    */
-  private resolveManualModelSelection(): boolean {
-    try {
-      return window.localStorage.getItem('cowork.manualModelMode') === '1';
-    } catch {
-      // localStorage 不可用（隐私模式等）时按 auto 处理，与 UI 的降级一致。
-      return false;
-    }
+  private resolveManualModelSelection(sessionId?: string | null): boolean {
+    return isManualModelSelectionForSession(sessionId);
   }
 
   private logDiagnostic(
@@ -1273,7 +1268,9 @@ class CoworkService {
 
     const result = await cowork.startSession({
       ...options,
-      manualModelSelection: this.resolveManualModelSelection(),
+      // 新会话：还没自己的模式记录时按「新建任务」上下文的预设走（见
+      // services/modelModePreference.ts），已存在的会话按它自己的记录。
+      manualModelSelection: this.resolveManualModelSelection(pendingSessionId),
     });
     if (result.success && result.session) {
       store.dispatch(addSession(result.session));
@@ -1387,7 +1384,8 @@ class CoworkService {
       mediaReferences: options.mediaReferences,
       selectedTextSnippets: options.selectedTextSnippets,
       browserAnnotations: options.browserAnnotations,
-      manualModelSelection: this.resolveManualModelSelection(),
+      // 按**这个会话**自己的模式传：别处的开关不再影响它（2026-09-24）。
+      manualModelSelection: this.resolveManualModelSelection(options.sessionId),
     });
     if (!result.success) {
       const currentActivity = store.getState().cowork.activityBySessionId[options.sessionId];
@@ -1821,6 +1819,7 @@ class CoworkService {
     const result = await cowork.deleteSession(sessionId);
     if (result.success) {
       this.queuedFollowUpCoordinator.clearSession(sessionId);
+      forgetSessionModelMode(sessionId);
       store.dispatch(deleteSessionAction(sessionId));
       return true;
     }
@@ -1836,6 +1835,7 @@ class CoworkService {
     const result = await cowork.deleteSessions(sessionIds);
     if (result.success) {
       sessionIds.forEach(sessionId => this.queuedFollowUpCoordinator.clearSession(sessionId));
+      sessionIds.forEach(sessionId => forgetSessionModelMode(sessionId));
       store.dispatch(deleteSessionsAction(sessionIds));
       return true;
     }

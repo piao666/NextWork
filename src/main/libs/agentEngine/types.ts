@@ -129,7 +129,8 @@ export type CoworkStartOptions = {
   selectedTextSnippets?: CoworkSelectedTextSnippet[];
   browserAnnotations?: CoworkBrowserAnnotationMessageBatch[];
   /**
-   * 渲染层处于手选模型模式（localStorage `cowork.manualModelMode`）。UI 手选会
+   * 渲染层处于手选模型模式（由渲染层按**会话**判定后随载荷下发，见
+   * renderer services/modelModePreference.ts）。UI 手选会
    * 把选中的模型同时写进 agent 默认模型，于是 adapter 里
    * isSessionModelUserPicked 那套「override ≠ agent 默认」的判据对手选失效，
    * 手选会话看起来像 auto 路由。没有这个标志，手选模型被上游下架后会被 auto

@@ -28,8 +28,9 @@
 /**
  * ══ 改这条链路之前必读（产品纪律，2026-09-22 用户点名要求写进代码）══
  *
- * 模型自动切换**只属于 auto 模式**。判据是渲染层 localStorage
- * `cowork.manualModelMode`，经 preload → main 各 handler → adapter 的
+ * 模型自动切换**只属于 auto 模式**。判据是渲染层按**会话**判出的模式
+ * （renderer services/modelModePreference.ts，2026-09-24 起按会话归属，不再是
+ * 一枚 app 级 localStorage 键），经 preload → main 各 handler → adapter 的
  * startSession/continueSession → runTurn 的 `manualModelSelection` 一路透传
  * （这条链任何一段漏传都会退化成"恒为 false"，等于把用户的手选当 auto，
  * 改动时务必逐段确认）。**不是**"会话里有没有 override" —— override 可能是

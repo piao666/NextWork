@@ -11736,7 +11736,7 @@ if (sessionAgentId !== 'main') {
         agentId?: string;
         historyUserMessages?: string[];
         conversationHistory?: Array<{ role: 'user' | 'assistant'; content: string }>;
-        /** 手选模型模式（localStorage `cowork.manualModelMode`）：跳过档位分类。 */
+        /** 手选模型模式（渲染层按会话判定后下发）：跳过档位分类。 */
         manualModelSelection?: boolean;
       },
     ): Promise<{ ok: boolean; error?: string; sessionId?: string; classification?: DirectClassification | null; clarifyReply?: string; engineHandoff?: boolean; handoffPrompt?: string }> => {

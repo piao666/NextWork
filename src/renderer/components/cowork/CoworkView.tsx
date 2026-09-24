@@ -19,6 +19,7 @@ import {
   shouldAllowAutomaticSkillRouting,
 } from '../../services/coworkCapabilitySelection';
 import { i18nService } from '../../services/i18n';
+import { isManualModelSelectionForSession } from '../../services/modelModePreference';
 import { quickActionService } from '../../services/quickAction';
 import { skillService } from '../../services/skill';
 import { RootState } from '../../store';
@@ -500,18 +501,15 @@ const CoworkView: React.FC<CoworkViewProps> = ({
    * engine-queued path).
    */
   /**
-   * 用户当前是不是「手选模型」模式（localStorage `cowork.manualModelMode`）。
-   * 直连通道每次都把它带给主进程：手选态的模型不许被档位分类升档换掉
-   * （2026-09-22 用户要求：没选 auto 就不要切换路由）。
+   * 用户当前是不是「手选模型」模式。直连通道每次都把它带给主进程：手选态的模型
+   * 不许被档位分类升档换掉（2026-09-22 用户要求：没选 auto 就不要切换路由）。
+   *
+   * 按**会话**判定（services/modelModePreference.ts）：老实现读 app 级单键，
+   * 2026-09-24 用户实测「新建任务里选 Auto，以前的对话也变成了 Auto」——同一枚
+   * 键既管显示又管透传，拨一次就影响所有对话。
    */
-  const resolveManualModelSelection = (): boolean => {
-    try {
-      return window.localStorage.getItem('cowork.manualModelMode') === '1';
-    } catch {
-      // localStorage 不可用（隐私模式等）时按 auto 处理，与 UI 的降级一致。
-      return false;
-    }
-  };
+  const resolveManualModelSelection = (sessionId: string): boolean =>
+    isManualModelSelectionForSession(sessionId);
 
   const runDirectStart = async (
     tempSession: CoworkSession,
@@ -696,7 +694,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       agentId: opts.agentId,
       historyUserMessages,
       conversationHistory,
-      manualModelSelection: resolveManualModelSelection(),
+      manualModelSelection: resolveManualModelSelection(sessionId),
     });
     // Hard-gated turn (city-less weather ask): the fixed reply rides the IPC
     // result — no chunk stream, no race, no empty bubble.
