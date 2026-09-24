@@ -944,7 +944,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         pinned: false,
         createdAt: now,
         updatedAt: now,
-        cwd: directPersistedSession?.cwd || effectiveHomeWorkingDirectory,
+        cwd: effectiveHomeWorkingDirectory,
         systemPrompt: '',
         modelOverride: sessionModelOverride,
         executionMode: config.executionMode || 'local',

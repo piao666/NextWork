@@ -48,7 +48,6 @@ import {
   SessionProjectionNotifications,
 } from './libs/sessionProjectionNotifications';
 import { sanitizeUserVisibleBrandText } from './libs/userVisibleBranding';
-import { resolveIsolatedSessionWorkspaceRoot } from '../shared/cowork/sessionWorkspace';
 
 
 const DEFAULT_PROJECT_DIR_CANDIDATES = [
@@ -1916,9 +1915,7 @@ this.writeSessionProjections([id], () => {
     const deduped: string[] = [];
     const seen = new Set<string>();
     for (const row of rows) {
-      // 会话目录（<工作区根>/<时间戳>）要还原成工作区根，否则"最近使用"会被
-      // 每个新对话各占一条的时间戳目录灌满。
-      const normalized = normalizeRecentWorkspacePath(resolveIsolatedSessionWorkspaceRoot(row.cwd));
+      const normalized = normalizeRecentWorkspacePath(row.cwd);
       if (!normalized || seen.has(normalized)) {
         continue;
       }
