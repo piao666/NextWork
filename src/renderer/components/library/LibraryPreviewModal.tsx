@@ -1,5 +1,6 @@
 import {
   ArrowTopRightOnSquareIcon,
+  BugAntIcon,
   ChatBubbleLeftRightIcon,
   ChevronRightIcon,
   ClipboardDocumentIcon,
@@ -35,6 +36,11 @@ import {
 } from '../artifacts/ArtifactFileShareController';
 import { isArtifactFileShareable } from '../artifacts/artifactFileSharePolicy';
 import ArtifactRenderer from '../artifacts/ArtifactRenderer';
+import PreviewDiagnosticsPanel from '../artifacts/PreviewDiagnosticsPanel';
+import {
+  PreviewDiagnosticsProvider,
+  usePreviewDiagnostics,
+} from '../artifacts/PreviewDiagnosticsProvider';
 import {
   CARD_OVERFLOW_MENU_ITEM_CLASSNAME,
   CARD_OVERFLOW_MENU_SUBITEM_CLASSNAME,
@@ -183,31 +189,103 @@ const LibraryPreviewModalContent: React.FC<LibraryPreviewModalProps> = ({
   onShowSites,
 }) => {
   const artifactFileShare = useOptionalArtifactFileShare();
+  const diag = usePreviewDiagnostics();
   const [artifact, setArtifact] = useState<Artifact | null>(null);
   const [loading, setLoading] = useState(false);
   const [activePopover, setActivePopover] = useState<HeaderPopover>();
   const [isSessionsExpanded, setIsSessionsExpanded] = useState(false);
+  const [showDiagnostics, setShowDiagnostics] = useState(false);
   const localItem = item.itemKind === LibraryItemKind.LocalArtifact ? item : undefined;
 
   const candidate = useMemo<Artifact | null>(() => (
     localItem ? createLibraryArtifactCandidate(localItem) : null
   ), [localItem]);
 
+  // 条目元数据是预览的第一道门槛：artifactType 决定进哪个大类渲染器，
+  // extension 才是真实扩展名，而候选 Artifact 的 fileName 取自 title ——
+  // 三者一并记下来，「标题丢了扩展名导致 word/ppt 静默降级」这类问题才看得见。
+  useEffect(() => {
+    diag.report('library.item', 'info', {
+      itemKind: item.itemKind,
+      title: item.title,
+      artifactType: localItem?.artifactType,
+      extension: localItem?.extension,
+      availability: localItem?.availability,
+      origin: localItem?.origin,
+      sizeBytes: localItem?.sizeBytes,
+      filePath: localItem?.filePath,
+    });
+  }, [
+    diag,
+    item.itemKind,
+    item.title,
+    localItem?.artifactType,
+    localItem?.extension,
+    localItem?.availability,
+    localItem?.origin,
+    localItem?.sizeBytes,
+    localItem?.filePath,
+  ]);
+
+  useEffect(() => {
+    if (!candidate) return;
+    diag.report('library.candidate', 'info', {
+      id: candidate.id,
+      type: candidate.type,
+      fileName: candidate.fileName,
+      filePath: candidate.filePath,
+      source: candidate.source,
+      contentLength: candidate.content?.length ?? 0,
+    });
+  }, [diag, candidate]);
+
   useEffect(() => {
     let active = true;
     setArtifact(null);
     if (!candidate || localItem?.availability !== LibraryAvailability.Available) {
+      diag.report('library.detect.skipped', 'warn', {
+        reason: candidate ? 'availability-not-available' : 'no-candidate',
+        availability: localItem?.availability,
+      });
       setLoading(false);
       return () => { active = false; };
     }
     setLoading(true);
+    const startedAt = Date.now();
+    diag.report('library.detect.start', 'info', {
+      type: candidate.type,
+      fileName: candidate.fileName,
+      filePath: candidate.filePath,
+    });
     void loadDetectedFileArtifact(candidate).then(loaded => {
       if (!active) return;
+      diag.report(
+        'library.detect.done',
+        loaded ? 'info' : 'error',
+        loaded
+          ? {
+            ms: Date.now() - startedAt,
+            type: loaded.type,
+            fileName: loaded.fileName,
+            resolvedPath: loaded.filePath,
+            contentLength: loaded.content?.length ?? 0,
+          }
+          : {
+            ms: Date.now() - startedAt,
+            result: 'null：文件读不到、路径不存在，或载荷不足以预览',
+            attemptedPath: candidate.filePath,
+          },
+      );
       setArtifact(loaded);
+      setLoading(false);
+    }).catch(error => {
+      if (!active) return;
+      diag.report('library.detect.error', 'error', { error, ms: Date.now() - startedAt });
+      setArtifact(null);
       setLoading(false);
     });
     return () => { active = false; };
-  }, [candidate, localItem?.availability]);
+  }, [candidate, localItem?.availability, diag]);
 
   useEffect(() => {
     if (!activePopover) return undefined;
@@ -269,11 +347,13 @@ const LibraryPreviewModalContent: React.FC<LibraryPreviewModalProps> = ({
   };
   const handleEscape = artifactFileShare?.isOverlayOpen
     ? undefined
-    : isSessionsExpanded
-      ? () => setIsSessionsExpanded(false)
-      : activePopover
-        ? () => setActivePopover(undefined)
-        : onClose;
+    : showDiagnostics
+      ? () => setShowDiagnostics(false)
+      : isSessionsExpanded
+        ? () => setIsSessionsExpanded(false)
+        : activePopover
+          ? () => setActivePopover(undefined)
+          : onClose;
 
   return (
     <Modal
@@ -286,7 +366,7 @@ const LibraryPreviewModalContent: React.FC<LibraryPreviewModalProps> = ({
         role="dialog"
         aria-modal="true"
         aria-labelledby="library-preview-title"
-        className="flex min-h-0 min-w-0 w-full flex-1 flex-col"
+        className="relative flex min-h-0 min-w-0 w-full flex-1 flex-col"
       >
         <header className="relative z-20 flex h-12 shrink-0 items-center gap-2 border-b border-border px-3">
           <HeaderIcon item={item} />
@@ -303,6 +383,18 @@ const LibraryPreviewModalContent: React.FC<LibraryPreviewModalProps> = ({
           </div>
 
           <div className="flex shrink-0 items-center gap-1" data-library-preview-popover>
+            {localItem && (
+              <PreviewHeaderAction
+                label={i18nService.t('libraryPreviewDebug')}
+                onClick={() => setShowDiagnostics(current => !current)}
+                aria-pressed={showDiagnostics}
+                className={showDiagnostics
+                  ? 'bg-primary/10 !text-primary hover:!text-primary'
+                  : ''}
+              >
+                <BugAntIcon className="h-4 w-4" />
+              </PreviewHeaderAction>
+            )}
             {localItem && (
               <PreviewHeaderAction
                 label={i18nService.t('htmlShare')}
@@ -491,7 +583,7 @@ const LibraryPreviewModalContent: React.FC<LibraryPreviewModalProps> = ({
               </div>
               <div>
                 <h3 className={`${MANAGEMENT_TITLE_TEXT} font-semibold text-foreground`}>
-                  {item.title}
+                  {getLibraryDisplayFileName(item)}
                 </h3>
                 <p className={`${MANAGEMENT_BODY_TEXT} mt-1 max-w-md leading-[var(--lobster-leading-sm)] text-secondary`}>
                   {i18nService.t('libraryCloudPreviewDescription')}
@@ -508,18 +600,32 @@ const LibraryPreviewModalContent: React.FC<LibraryPreviewModalProps> = ({
             </div>
           )}
         </div>
+
+        {showDiagnostics && (
+          <PreviewDiagnosticsPanel onClose={() => setShowDiagnostics(false)} />
+        )}
       </section>
     </Modal>
   );
 };
 
 const LibraryPreviewModal: React.FC<LibraryPreviewModalProps> = props => {
+  // 诊断层包在最外面：预览按钮在 header、渲染链路在 body，两边都要能拿到同一个诊断桶。
+  const content = (
+    <PreviewDiagnosticsProvider
+      diagKey={`library-${props.item.itemId}`}
+      label={getLibraryDisplayFileName(props.item)}
+    >
+      <LibraryPreviewModalContent {...props} />
+    </PreviewDiagnosticsProvider>
+  );
+
   if (props.item.itemKind !== LibraryItemKind.LocalArtifact) {
-    return <LibraryPreviewModalContent {...props} />;
+    return content;
   }
   return (
     <ArtifactFileShareProvider sessionId={props.item.latestSession.sessionId}>
-      <LibraryPreviewModalContent {...props} />
+      {content}
     </ArtifactFileShareProvider>
   );
 };

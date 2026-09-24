@@ -222,6 +222,44 @@ export interface LibrarySharedStatusCounts {
   disabled: number;
 }
 
+/**
+ * 云端条目的「去向台账」：服务端返回了这一条，客户端最后拿它怎么样了。
+ * 用户反馈过「昨天分享的文件今天在云端列表里没了」，而服务端说没删 ——
+ * 到底是没返回、还是返回了被客户端丢掉，只能靠这份逐条的账来对。
+ */
+export interface LibraryCloudDiagEntry {
+  itemId: string;
+  title?: string;
+  itemKind?: string;
+  status?: string;
+  effectiveAvailable?: boolean;
+  /** 被客户端丢弃的原因；undefined 表示这条保留下来了 */
+  dropReason?: string;
+}
+
+/**
+ * 云端列表的对账信息。诊断专用，只在 listLibraryCloudItems 里生成。
+ */
+export interface LibraryCloudListDiagnostics {
+  /** 服务端在本次请求中返回的原始条目数（含翻页累计） */
+  rawCount: number;
+  /** 通过全部客户端过滤、最终返回给界面的条目数 */
+  keptCount: number;
+  /** 字段校验不通过被整条丢弃（normalizeCloudItem 返回 null） */
+  droppedInvalid: number;
+  /** 收藏筛选丢弃 */
+  droppedByFavorite: number;
+  /** 可用性筛选丢弃 */
+  droppedByAvailability: number;
+  /** 实际发出的请求页数 */
+  pages: number;
+  requestedKind: string;
+  requestedCategory: string;
+  hasClientFilters: boolean;
+  /** 逐条去向，上限 LibraryLimits.MaxDiagEntries */
+  entries: LibraryCloudDiagEntry[];
+}
+
 export interface LibraryCloudListData {
   list: LibraryCloudItem[];
   nextCursor?: string;
@@ -230,6 +268,8 @@ export interface LibraryCloudListData {
   sharedStatusCounts: LibrarySharedStatusCounts;
   serverNow?: number;
   recoveryPending?: boolean;
+  /** 本次请求的对账台账（诊断用，缺失表示这条链没记录） */
+  diagnostics?: LibraryCloudListDiagnostics;
 }
 
 export interface LibraryArtifactCandidate {

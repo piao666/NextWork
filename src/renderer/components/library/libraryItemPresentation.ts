@@ -52,11 +52,6 @@ export const getLibraryAccessModeLabel = (item: LibraryItem): string | undefined
     : i18nService.t('htmlShareAccessModeCode');
 };
 
-const getLegacySanitizedFileName = (fileName: string): string => {
-  const baseName = fileName.split(/[\\/]/).pop()?.trim() ?? '';
-  return baseName.replace(/[^A-Za-z0-9._-]/g, '_');
-};
-
 // Cloud entries created by older flows stored the whole source path as the title.
 // Only the file name is meaningful in the library UI, so strip any directory prefix.
 export const getLibraryFileNameWithoutPath = (value: string): string => {
@@ -65,19 +60,22 @@ export const getLibraryFileNameWithoutPath = (value: string): string => {
   return trimmed.split(/[\\/]/).pop()?.trim() || trimmed;
 };
 
+/**
+ * 「我的文件」里展示的文件名。
+ *
+ * 云端条目的 `entryFile` 是分享归档内部的入口名，不是给用户看的名字：
+ * 文档类产物（docx/pptx/xlsx）与渲染过快照的 Markdown 分享时，会被转成
+ * 自包含 HTML 再打包，归档入口固定叫 `index.html`（见 artifactFileSharePackager
+ * 里两处「文档快照」分支）；只有纯文本类产物（json/yaml/log 等）的 entryFile
+ * 才恰好等于自己的文件名。
+ *
+ * 因此 `entryFile` 一旦参与展示，用户分享的每一个 docx/ppt/excel 在云端列表、
+ * 卡片、预览标题里都会变成 `index.html`（连带文件类型图标也错成网页），而真正
+ * 的原文件名一直好好地存在 `title` 里。展示名一律以 title 的末段文件名为准，
+ * `entryFile` 只在 title 取不出文件名时兜底。
+ */
 export const getLibraryDisplayFileName = (item: LibraryItem): string => {
-  if (item.itemKind !== LibraryItemKind.SharedFile || !item.entryFile) {
-    return getLibraryFileNameWithoutPath(item.title);
-  }
-
-  // Older clients replaced every non-ASCII character in the archive entry with `_`.
-  // Prefer the original title only when it exactly explains that legacy entry name.
-  if (
-    item.title !== item.entryFile
-    && getLegacySanitizedFileName(item.title) === item.entryFile
-  ) {
-    return getLibraryFileNameWithoutPath(item.title);
-  }
-
-  return getLibraryFileNameWithoutPath(item.entryFile);
+  const title = getLibraryFileNameWithoutPath(item.title);
+  if (item.itemKind !== LibraryItemKind.SharedFile || !item.entryFile) return title;
+  return title || getLibraryFileNameWithoutPath(item.entryFile);
 };

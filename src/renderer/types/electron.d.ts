@@ -1843,14 +1843,6 @@ interface IElectronAPI {
     }>;
     fromRenderer: (level: string, tag: string, message: string) => void;
   };
-  debug: {
-    collectPack: (report: unknown) => Promise<{
-      success: boolean;
-      path?: string;
-      missingEntries?: string[];
-      error?: string;
-    }>;
-  };
   plugins: {
     list: () => Promise<{
       success: boolean;

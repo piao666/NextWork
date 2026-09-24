@@ -1,6 +1,7 @@
 import {
   ArrowPathIcon,
   ArrowTopRightOnSquareIcon,
+  BugAntIcon,
   ChatBubbleLeftRightIcon,
   ClipboardDocumentIcon,
   DocumentIcon,
@@ -98,6 +99,7 @@ import {
   formatLibraryDateGroupTitle,
   getLibraryDateGroupKey,
 } from './libraryDateGrouping';
+import LibraryDiagnosticsPanel from './LibraryDiagnosticsPanel';
 import {
   getLibraryCardActionIds,
   LibraryItemAction,
@@ -304,7 +306,7 @@ const LibraryItemCard: React.FC<{
       >
         <LibraryListItemIcon item={item} />
         <h3 className={`min-w-0 flex-1 truncate ${MANAGEMENT_BODY_TEXT} font-medium leading-5 text-foreground`}>
-          {item.title}
+          {getLibraryDisplayFileName(item)}
         </h3>
         <div className="ml-auto flex shrink-0 items-center">
           <CardOverflowMenu
@@ -387,6 +389,9 @@ const LibraryViewContent: React.FC<LibraryViewProps> = ({
     LibraryCloudAvailabilityFilter.All,
   );
   const [viewMode, setViewMode] = useState<LibraryViewMode>(LibraryViewMode.Grid);
+  // 「我的文件」诊断入口：云端条目「凭空少了」这类问题只在用户机器上复现，
+  // 光靠转述没法判断是接口没返回、客户端过滤掉了，还是当前筛选挡住了。
+  const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [localData, setLocalData] = useState<LibraryLocalListData>(EMPTY_LOCAL);
   const [cloudData, setCloudData] = useState<LibraryCloudListData>(EMPTY_CLOUD);
   const [loadActivity, setLoadActivity] = useState<{
@@ -1354,7 +1359,7 @@ const LibraryViewContent: React.FC<LibraryViewProps> = ({
     setActiveItem(current => current?.itemId === item.itemId
       && current.itemKind === item.itemKind ? { ...current, isFavorite: next } : current);
     // 作用域必须与拉取云端列表时一致（'client-default' 兜底），
-    // 否则 ownerAccountKey 为空�?main �?SetFavorite 直接 throw，收藏静默失败�?
+    // 否则 ownerAccountKey 为空�?main �?SetFavorite 直接 throw，收藏静默失败�?
     const result = await window.electron.library.setFavorite({
       ownerScope: favoriteOwnerScope ?? 'client-default',
       itemKind: item.itemKind,
@@ -1380,7 +1385,7 @@ const LibraryViewContent: React.FC<LibraryViewProps> = ({
     });
     if (!result.success) {
       // 收藏是本地偏好操作：写入失败不回滚乐观状态，避免详情/列表星标高亮被还原；
-      // 只把错误展示到当前来源对应的视图（云端视图用 cloudError）�?
+      // 只把错误展示到当前来源对应的视图（云端视图用 cloudError）�?
       if (item.itemKind === LibraryItemKind.LocalArtifact) {
         setError(result.error);
       } else {
@@ -1717,6 +1722,24 @@ const LibraryViewContent: React.FC<LibraryViewProps> = ({
             />
           ))}
         </div>
+        {/* 诊断入口放在 tab 行而不是各 tab 的工具栏里：本地/云端都要能点，
+            而「条目少了」这件事往往就是本地与云端对不上。 */}
+        <Tooltip
+          content={i18nService.t('libraryDiagTitle')}
+          position={TooltipPosition.Bottom}
+          align={TooltipAlign.End}
+          delay={250}
+        >
+          <button
+            type="button"
+            onClick={() => setShowDiagnostics(value => !value)}
+            aria-pressed={showDiagnostics}
+            aria-label={i18nService.t('libraryDiagTitle')}
+            className={`non-draggable ml-auto inline-flex h-8 w-8 items-center justify-center rounded-lg border ${showDiagnostics ? 'border-primary/40 bg-primary/10 text-primary' : 'border-border text-secondary hover:bg-surface-raised'}`}
+          >
+            <BugAntIcon className="h-4 w-4" />
+          </button>
+        </Tooltip>
       </div>
 
       <main
@@ -1985,6 +2008,23 @@ const LibraryViewContent: React.FC<LibraryViewProps> = ({
             onOpenSession(session);
           }}
           onShowSites={() => undefined}
+        />
+      )}
+
+      {showDiagnostics && (
+        <LibraryDiagnosticsPanel
+          context={{
+            source,
+            category,
+            keyword,
+            favoritesOnly,
+            cloudAvailability,
+            favoriteOwnerScope: favoriteOwnerScope ?? '',
+            isAuthenticated,
+            sitesHidden,
+            viewMode,
+          }}
+          onClose={() => setShowDiagnostics(false)}
         />
       )}
     </div>

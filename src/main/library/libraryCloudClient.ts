@@ -19,6 +19,7 @@ import type {
   DeployedSiteItem,
   LibraryCloudItem,
   LibraryCloudListData,
+  LibraryCloudListDiagnostics,
   LibraryCloudListOptions,
   LibraryResult,
   SharedFileItem,
@@ -284,6 +285,28 @@ const normalizeCloudItem = (
   return null;
 };
 
+type CloudDropReason = 'invalid-fields' | 'favorites-only' | 'availability';
+
+/**
+ * 一条云端条目被丢弃的原因。顺序与原来的过滤条件一致：先字段校验，
+ * 再收藏，最后可用性 —— 顺序变了的话，台账里的原因就跟实际拦截点对不上。
+ */
+const resolveCloudDropReason = (
+  item: LibraryCloudItem | null,
+  options: LibraryCloudListOptions,
+  serverNow: number,
+): CloudDropReason | undefined => {
+  if (!item) return 'invalid-fields';
+  if (options.favoritesOnly && !item.isFavorite) return 'favorites-only';
+  if (
+    options.availability
+    && !matchesLibraryCloudAvailability(item, options.availability, serverNow)
+  ) {
+    return 'availability';
+  }
+  return undefined;
+};
+
 export const listLibraryCloudItems = async (
   serverBaseUrl: string,
   fetchWithAuth: FetchWithAuth,
@@ -328,6 +351,20 @@ export const listLibraryCloudItems = async (
     let serverNow = Date.now();
     let recoveryPending = false;
     const items = new Map<string, LibraryCloudItem>();
+    // 逐条记账：服务端给了什么，客户端留下了什么，差的那些卡在哪一步。
+    // 「云端列表里的条目凭空少了」这类反馈，没有这份账就只能猜。
+    const diagnostics: LibraryCloudListDiagnostics = {
+      rawCount: 0,
+      keptCount: 0,
+      droppedInvalid: 0,
+      droppedByFavorite: 0,
+      droppedByAvailability: 0,
+      pages: 0,
+      requestedKind,
+      requestedCategory,
+      hasClientFilters,
+      entries: [],
+    };
     do {
       const query = new URLSearchParams({
         kind: requestedKind,
@@ -355,16 +392,30 @@ export const listLibraryCloudItems = async (
       serverNow = readOptionalTimestamp(body.data.serverNow) ?? serverNow;
       recoveryPending = recoveryPending || readBoolean(body.data.recoveryPending) === true;
       for (const input of body.data.list ?? []) {
+        diagnostics.rawCount += 1;
         const item = normalizeCloudItem(input, favorites, localStore);
-        if (
-          !item
-          || (options.favoritesOnly && !item.isFavorite)
-          || (options.availability
-            && !matchesLibraryCloudAvailability(item, options.availability, serverNow))
-        ) {
-          continue;
+        const dropReason = resolveCloudDropReason(item, options, serverNow);
+
+        if (diagnostics.entries.length < LibraryLimits.MaxDiagEntries) {
+          diagnostics.entries.push({
+            itemId: readString(input.itemId) ?? '(missing-itemId)',
+            title: readString(input.title),
+            itemKind: readString(input.itemKind),
+            status: readString(input.status) ?? readString(input.siteStatus),
+            effectiveAvailable: readBoolean(input.effectiveAvailable),
+            ...(dropReason ? { dropReason } : {}),
+          });
         }
-        items.set(`${item.itemKind}:${item.itemId}`, item);
+
+        if (!item) {
+          diagnostics.droppedInvalid += 1;
+        } else if (dropReason === 'favorites-only') {
+          diagnostics.droppedByFavorite += 1;
+        } else if (dropReason) {
+          diagnostics.droppedByAvailability += 1;
+        } else {
+          items.set(`${item.itemKind}:${item.itemId}`, item);
+        }
       }
       nextCursor = body.data.nextCursor;
       hasMore = Boolean(body.data.hasMore && nextCursor);
@@ -386,6 +437,8 @@ export const listLibraryCloudItems = async (
       && nextRequestCursor
       && pageCount < LibraryLimits.MaxFilteredCloudPages
     );
+    diagnostics.keptCount = items.size;
+    diagnostics.pages = pageCount;
     return {
       success: true,
       data: {
@@ -396,6 +449,7 @@ export const listLibraryCloudItems = async (
         sharedStatusCounts,
         serverNow,
         recoveryPending,
+        diagnostics,
       },
     };
   } catch (error) {

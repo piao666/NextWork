@@ -31,7 +31,7 @@ describe('library item presentation', () => {
     expect(isLibraryWebsiteItem({ itemKind: LibraryItemKind.SharedFile })).toBe(false);
   });
 
-  test('restores the original Unicode title for legacy sanitized cloud entries', () => {
+  test('prefers the original Unicode title over a legacy sanitized archive entry', () => {
     const item = makeSharedFile({
       title: '员工信息表.xlsx',
       entryFile: '_____.xlsx',
@@ -40,13 +40,24 @@ describe('library item presentation', () => {
     expect(getLibraryDisplayFileName(item)).toBe('员工信息表.xlsx');
   });
 
-  test('keeps the archive entry when it is intentionally different from the title', () => {
+  test('keeps the original file name when the document was shared as an HTML snapshot', () => {
+    // docx/pptx/xlsx 分享会被打包成入口为 index.html 的 HTML 快照，
+    // 展示名必须仍然是原文件名，否则云端列表里所有文档都叫 index.html。
     const item = makeSharedFile({
-      title: '季度报告',
+      title: 'AI_Adoption_Enterprise_Report.docx',
       entryFile: 'index.html',
     });
 
-    expect(getLibraryDisplayFileName(item)).toBe('index.html');
+    expect(getLibraryDisplayFileName(item)).toBe('AI_Adoption_Enterprise_Report.docx');
+  });
+
+  test('strips the directory prefix left behind by older share flows', () => {
+    const item = makeSharedFile({
+      title: 'C:\\Users\\demo\\NextWork\\project\\report.docx',
+      entryFile: 'index.html',
+    });
+
+    expect(getLibraryDisplayFileName(item)).toBe('report.docx');
   });
 
   test('displays a Unicode archive entry from new clients unchanged', () => {
@@ -56,5 +67,11 @@ describe('library item presentation', () => {
     });
 
     expect(getLibraryDisplayFileName(item)).toBe('员工信息表.xlsx');
+  });
+
+  test('falls back to the archive entry when the title carries no file name', () => {
+    const item = makeSharedFile({ title: '   ', entryFile: 'users.json' });
+
+    expect(getLibraryDisplayFileName(item)).toBe('users.json');
   });
 });
