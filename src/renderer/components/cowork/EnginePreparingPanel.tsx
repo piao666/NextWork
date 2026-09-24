@@ -93,7 +93,7 @@ const EnginePreparingPanel: React.FC = () => {
   return (
     <div
       data-cowork-engine-preparing="true"
-      className="engine-preparing-copy flex w-full max-w-md flex-col items-center gap-4 px-4 py-6 animate-fade-in motion-reduce:animate-none"
+      className="engine-preparing-copy flex w-full flex-col items-center gap-4 px-4 py-6 animate-fade-in motion-reduce:animate-none"
     >
       <img
         src="welcome/people.webp"
