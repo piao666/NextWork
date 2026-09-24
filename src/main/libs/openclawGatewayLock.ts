@@ -2,6 +2,8 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 
+import { isProcessAlive } from './processLiveness';
+
 /**
  * Stale OpenClaw gateway lock cleanup.
  *
@@ -109,15 +111,10 @@ export function parseGatewayLockPayload(raw: string): GatewayLockPayload | null 
   }
 }
 
-function isPidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    // EPERM means the process exists but we lack permission to signal it.
-    return (err as NodeJS.ErrnoException).code === 'EPERM';
-  }
-}
+// Liveness comes from `processLiveness`. The previous local copy returned true
+// for EPERM, which on Windows also covers a pid that no longer exists — that is
+// how a dead owner (pid 34704, 2026-09-24) kept its lock marked KeptAliveOwner
+// through five failed gateway restarts.
 
 type CleanupOptions = {
   configPath: string;
@@ -164,7 +161,7 @@ export function cleanupStaleGatewayLocks(options: CleanupOptions): GatewayLockCl
     ? path.resolve(options.stateDir.trim())
     : path.dirname(path.resolve(options.configPath.trim()));
   const lockDir = options.lockDir ?? resolveGatewayLockDir(stateDir);
-  const pidAlive = options.isPidAliveFn ?? isPidAlive;
+  const pidAlive = options.isPidAliveFn ?? isProcessAlive;
   const results: GatewayLockCleanupResult[] = [];
   const ownLockPaths = new Set([
     resolveGatewayLockPathForConfig(options.configPath, lockDir),

@@ -1,6 +1,8 @@
 import fs from 'fs';
 import path from 'path';
 
+import { isProcessAlive } from './processLiveness';
+
 export const DiagnosticPathKind = {
   File: 'file',
   Directory: 'directory',
@@ -42,7 +44,10 @@ function isOwnerAlive(pid: number): boolean | null {
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === 'ESRCH') return false;
-    if (code === 'EPERM') return true;
+    // EPERM is not proof of life on Windows — a pid that is already gone can
+    // still raise it (see `processLiveness`), so defer to the checked answer
+    // rather than reporting a dead owner as alive.
+    if (code === 'EPERM') return isProcessAlive(pid);
     return null;
   }
 }

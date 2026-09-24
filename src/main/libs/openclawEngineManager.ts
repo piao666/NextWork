@@ -742,10 +742,18 @@ export class OpenClawEngineManager extends EventEmitter {
    *  - the payload says the lock belongs to a gateway (`role`), so a helper
    *    that legitimately holds the same lock mid-run is left alone;
    *  - the pid's command line is a gateway launched from our runtime tree, so
-   *    a recycled pid that now belongs to something else is left alone;
-   *  - the pid's parent is gone, so a gateway that is still supervised — by
-   *    another instance, or by us earlier in this call — is left alone.
-   * Anything unreadable counts as "not ours", and the lock is kept.
+   *    a recycled pid that now belongs to something else is left alone. A
+   *    command line that cannot be read at all is not a rejection: the lock is
+   *    already known to belong to our own state tree, and this method runs
+   *    only when we know we have no gateway child of our own;
+   *  - the pid's parent is not this app's main process, so a gateway a live
+   *    sibling instance still supervises is left alone. Liveness of the bare
+   *    parent pid does *not* count — see the comment at the check itself.
+   *
+   * Every rejection path logs why it rejected, so a lock that keeps being kept
+   * can be traced from the log alone; before 2026-09-24 all of them were
+   * silent, and the only visible symptom was "gateway already running" five
+   * times in a row.
    *
    * Returns true only when the process was terminated, which the caller reads
    * as "this lock needs no further reporting".
@@ -761,10 +769,16 @@ export class OpenClawEngineManager extends EventEmitter {
     // An absent role means the payload predates the field; the command line
     // check below still has to pass, so accepting it as a gateway is harmless.
     if (result.ownerRole != null && result.ownerRole !== 'gateway') {
+      console.warn(
+        `${gwDiagTs()} orphan reclaim skipped: lock owner role is not a gateway (role=${result.ownerRole}) pid=${pid} path=${result.lockPath} context=${context}`,
+      );
       return false;
     }
     const runtime = this.resolveRuntimeMetadata();
     if (!runtime.root) {
+      console.warn(
+        `${gwDiagTs()} orphan reclaim skipped: runtime root unresolved pid=${pid} path=${result.lockPath} context=${context}`,
+      );
       return false;
     }
     const runtimePaths = [runtime.root];
@@ -774,18 +788,63 @@ export class OpenClawEngineManager extends EventEmitter {
       // An unresolvable root still matches in its configured form.
     }
     const cmdline = readProcessCommandLine(pid);
-    if (!cmdline || !isOwnGatewayCommandLine(cmdline, runtimePaths)) {
+    if (cmdline && !isOwnGatewayCommandLine(cmdline, runtimePaths)) {
+      console.warn(
+        `${gwDiagTs()} orphan reclaim skipped: live lock owner is not a gateway from our runtime tree pid=${pid} path=${result.lockPath} context=${context} cmdline=${sanitizeTextForLog(cmdline)}`,
+      );
       return false;
+    }
+    if (!cmdline) {
+      // 读不到命令行就放弃，是 2026-09-24「网关连续 5 次启动失败」的两个
+      // 沉默出口之一：owner 明明是上一轮残留的网关（本轮我们还没有任何网关
+      // 子进程，见本方法调用方的前置判断），只因为这一次命令行查询没返回，
+      // 就被当成"别人的进程"永远留着，锁于是永远不放。
+      // 锁已经证明它属于我们的状态树——cleanupStaleGatewayLocks 只把匹配
+      // 本 configPath 的锁交到这里来——所以命令行读不到只降低把握，不足以
+      // 判定"不是我们的人"。下面照常按孤儿回收，并在日志里标明依据。
+      console.warn(
+        `${gwDiagTs()} orphan reclaim: gateway cmdline unreadable for lock owner pid=${pid} path=${result.lockPath} context=${context} — falling back to lock ownership (state-tree match)`,
+      );
     }
     const parentPid = readProcessParentPid(pid);
-    if (parentPid == null || parentPid === process.pid) {
+    // Unix reparents orphans to init; Windows does not — it leaves the dead
+    // parent's id in place, and that number is handed to an unrelated process
+    // soon after. So "the parent pid is alive" is **not** evidence that
+    // somebody still supervises this gateway; 2026-09-24 is exactly that
+    // failure: the pid read as alive, the lock was kept six times over, and
+    // five consecutive restarts died on the gateway's 5s lock timeout with
+    // the engine stuck for good. Only a parent that *is* this app's main
+    // process keeps the owner alive; anything else counts as a recycled pid.
+    if (parentPid === process.pid) {
+      // 只可能是 pid 复用（本轮我们的子进程由调用方的前置判断挡在外面），
+      // 但这里仍选择保守保留：误杀刚起来的网关代价太大，而这个撞号概率
+      // 极低。打印出来是为了万一发生时能一眼看到。
+      console.warn(
+        `${gwDiagTs()} orphan reclaim skipped: lock owner's parent pid equals ours (recycled pid?) pid=${pid} path=${result.lockPath} context=${context}`,
+      );
       return false;
     }
-    // Unix reparents orphans to init; Windows leaves a dead parent's id
-    // behind. Either way, a parent that is still alive means a sibling
-    // instance is supervising this gateway.
-    if (parentPid !== 1 && isProcessAlive(parentPid)) {
-      return false;
+    if (parentPid == null) {
+      // 第二个沉默出口，同样是 2026-09-24 那五次熔断的现场：命令行、父进程
+      // 两次查询都读不到（进程其实已经不存在，`kill(pid, 0)` 却因 Windows
+      // 的 EPERM 语义报活），于是无声 return false，锁留了六轮。
+      // 与上面命令行读不到同理——锁已经证明属于我们的状态树，调用方又保证
+      // 本轮我们没有任何网关子进程，所以"读不到"只降低把握，不足以判定
+      // "不是我们的人"；保留锁的确定代价是几秒后再撞 already running 并熔断。
+      console.warn(
+        `${gwDiagTs()} orphan reclaim: parent pid unreadable for lock owner pid=${pid} path=${result.lockPath} context=${context} — falling back to lock ownership (state-tree match)`,
+      );
+    }
+    if (parentPid != null && parentPid !== 1 && isProcessAlive(parentPid)) {
+      if (this.isOwnAppMainProcess(parentPid)) {
+        console.warn(
+          `${gwDiagTs()} orphan reclaim skipped: lock owner is supervised by a live app instance parentPid=${parentPid} pid=${pid} path=${result.lockPath} context=${context}`,
+        );
+        return false;
+      }
+      console.warn(
+        `${gwDiagTs()} orphan reclaim: parent pid=${parentPid} is alive but is not this app's main process (recycled pid), reclaiming pid=${pid} path=${result.lockPath} context=${context}`,
+      );
     }
     let killed: number;
     try {
@@ -795,7 +854,7 @@ export class OpenClawEngineManager extends EventEmitter {
       return false;
     }
     console.warn(
-      `${gwDiagTs()} orphan gateway from a previous run: pid=${pid} (parent ${parentPid} is gone) path=${result.lockPath} context=${context} — terminated ${killed} process(es)`,
+      `${gwDiagTs()} orphan gateway from a previous run: pid=${pid} (parent ${parentPid ?? 'unreadable'}) path=${result.lockPath} context=${context} — terminated ${killed} process(es)`,
     );
     // The lock is ours to reclaim now that its owner is gone. Re-entering with
     // reclaim disabled keeps a still-live owner — Unix signals land
@@ -805,6 +864,45 @@ export class OpenClawEngineManager extends EventEmitter {
       allowOrphanReclaim: false,
     });
     return true;
+  }
+
+  /**
+   * Whether `pid` is the main process of an app instance (ours, or a sibling's
+   * that shares our state tree).
+   *
+   * Replaces a bare liveness check on the lock owner's parent. Windows does not
+   * reparent orphans the way Unix does: a dead parent's id stays in the child's
+   * ParentProcessId, and the OS recycles that number onto an unrelated live
+   * process soon after — so "the parent pid is alive" says nothing about who
+   * supervises the gateway. Reading the parent's command line does: only the
+   * app's own main entry keeps an owner alive.
+   *
+   * An unreadable command line counts as "not this app". That is safe here
+   * precisely because the caller already knows the lock belongs to our own
+   * state tree and that we have no gateway child of our own, and because the
+   * app holds Electron's single-instance lock — no second instance can be
+   * sharing this state directory at the same time.
+   */
+  private isOwnAppMainProcess(pid: number): boolean {
+    const cmdline = readProcessCommandLine(pid);
+    if (!cmdline) {
+      return false;
+    }
+    const normalized = cmdline.replace(/\\/g, '/');
+    // Electron's renderer/gpu/utility children all carry `--type=…` and most of
+    // them also run out of the app's own executable, so they would otherwise
+    // pass the check below. A recycled pid that lands on one of them must not
+    // read as "somebody still supervises the gateway".
+    if (normalized.includes('--type=')) {
+      return false;
+    }
+    const exePath = app.getPath('exe').replace(/\\/g, '/');
+    const appPath = app.getAppPath().replace(/\\/g, '/');
+    if (normalized.includes(`${appPath}/dist-electron/main/main.js`)) {
+      return true;
+    }
+    // Packaged builds: the main process is the app's own executable.
+    return normalized.startsWith(`"${exePath}"`) || normalized.startsWith(`${exePath} `);
   }
 
   private pruneGatewayLogsIfNeeded(now = new Date()): void {
@@ -2577,7 +2675,7 @@ export class OpenClawEngineManager extends EventEmitter {
       this.setStatus({
         phase: 'error',
         version: this.status.version,
-        message: `引擎网关连续 ${GATEWAY_MAX_RESTART_ATTEMPTS} 次启动失败，已停止自动重试。请检查模型配置，或手动重新启动网关。`,
+        message: `引擎网关连续 ${GATEWAY_MAX_RESTART_ATTEMPTS} 次启动失败，已停止自动重试。常见原因是上一轮残留的引擎进程仍占用网关：请重启应用后重试；若仍失败，再检查模型配置。`,
         canRetry: true,
       });
       return;

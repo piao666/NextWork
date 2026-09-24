@@ -219,20 +219,11 @@ export function isOwnGatewayCommandLine(
 /**
  * Whether `pid` names a process that currently exists.
  *
- * Same EPERM caveat as everywhere else: a process we may not signal still
- * exists.
+ * Re-exported from `processLiveness`, which carries the Windows EPERM caveat
+ * that used to strand stale gateway locks here: a pid that is already gone can
+ * still raise EPERM, so "EPERM means alive" kept dead owners alive forever.
  */
-export function isProcessAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) {
-    return false;
-  }
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === 'EPERM';
-  }
-}
+export { isProcessAlive } from './processLiveness';
 
 /**
  * The parent pid of `pid`, or null when it cannot be read.

@@ -18,6 +18,8 @@ import * as fs from 'fs';
 import * as http from 'http';
 import * as path from 'path';
 
+import { isProcessAlive } from './processLiveness';
+
 export const DSH_WRITER_LOCK_FILE = '.lobsterai-dsh-writer.json';
 export const DSH_STANDALONE_DEFAULT_PORT = 3080;
 const PROBE_TIMEOUT_MS = 1_500;
@@ -64,15 +66,9 @@ export function isBlockingWriterLock(
   return isAlive(lock.pid);
 }
 
-export function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    // EPERM means the process exists but belongs to another user.
-    return (error as NodeJS.ErrnoException).code === 'EPERM';
-  }
-}
+// Liveness lives in `processLiveness`: the local copy here read EPERM as "alive",
+// which on Windows also covers a pid that is already gone.
+export { isProcessAlive };
 
 export function readWriterLock(sharedHome: string): DshWriterLock | null {
   try {
