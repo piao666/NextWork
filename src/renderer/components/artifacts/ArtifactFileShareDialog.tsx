@@ -151,6 +151,75 @@ const LoadingIndicator = () => (
   />
 );
 
+/**
+ * 会话侧边栏「运行中」同款图标（品牌色 PNG + 反向旋转），
+ * 用在主色按钮上时用 filter 压成纯白，避免深底上看不清。
+ */
+const CreatingSpinner = () => (
+  <img
+    src={`${import.meta.env.BASE_URL}icon_loading.png`}
+    alt=""
+    aria-hidden="true"
+    draggable={false}
+    className="h-3.5 w-3.5 animate-spin [animation-direction:reverse] [filter:brightness(0)_invert(1)]"
+  />
+);
+
+/** 复制成功浮层里的绿色对勾（20×20）。 */
+const CopySuccessBadgeIcon = () => (
+  <svg
+    width="20"
+    height="20"
+    viewBox="0 0 20 20"
+    fill="none"
+    className="h-5 w-5 flex-shrink-0 text-green-500"
+    aria-hidden="true"
+  >
+    <circle cx="10" cy="10" r="10" fill="currentColor" />
+    <path
+      d="M6 10.2 8.6 12.8 14.1 7.3"
+      stroke="#fff"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
+
+/** 复制成功浮层：设计稿 152×56，绿勾 + 「复制成功！」，居中盖在弹窗上。 */
+const CopySuccessToast = () => (
+  <div className="pointer-events-none absolute inset-0 z-[5] flex items-center justify-center">
+    <div
+      role="status"
+      className="flex items-center justify-center gap-3"
+      style={{
+        width: 152,
+        height: 56,
+        padding: '16px 20px',
+        borderRadius: 8,
+        background: '#FFFFFF',
+        boxShadow: '0px 0px 10px 0px rgba(0, 0, 0, 0.08)',
+      }}
+    >
+      <CopySuccessBadgeIcon />
+      <span
+        className="whitespace-nowrap"
+        style={{
+          fontFamily: '"PingFang SC"',
+          fontSize: 16,
+          fontWeight: 'normal',
+          lineHeight: '24px',
+          letterSpacing: 'normal',
+          textAlign: 'center',
+          color: '#1F1F1F',
+        }}
+      >
+        {t('artifactFileShareCopySucceeded')}
+      </span>
+    </div>
+  </div>
+);
+
 const CheckIcon = () => (
   <svg
     width="12"
@@ -308,12 +377,9 @@ const ArtifactFileShareDialog = ({
     isReady,
     isPermissionDirty,
   );
+  // 复制成功不再改按钮文案（已改由弹窗内的浮层提示，见 CopySuccessToast），失败态仍红底提示。
   const copyButtonLabel =
-    copyStatus === ArtifactFileShareCopyStatus.Copied
-      ? t('copied')
-      : copyStatus === ArtifactFileShareCopyStatus.Failed
-        ? t('copyFailed')
-        : t('htmlShareCopyLink');
+    copyStatus === ArtifactFileShareCopyStatus.Failed ? t('copyFailed') : t('htmlShareCopyLink');
   const updateButtonLabel = isUpdatingFile
     ? t('htmlShareUpdatingFile')
     : updateStatus === ArtifactFileShareUpdateStatus.Updated
@@ -545,7 +611,7 @@ const ArtifactFileShareDialog = ({
                 disabled={!canCreate || Boolean(operation)}
                 className="inline-flex h-10 min-w-[104px] items-center justify-center gap-1.5 whitespace-nowrap rounded-lg bg-primary px-4 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-50 dark:bg-primary"
               >
-                {!isCreating && <LinkIcon />}
+                {isCreating ? <CreatingSpinner /> : <LinkIcon />}
                 {isCreating
                   ? t('artifactFileShareCreating')
                   : t('artifactFileShareCreateLink')}
@@ -569,8 +635,13 @@ const ArtifactFileShareDialog = ({
               type="button"
               onClick={onCopy}
               disabled={footerActions.isCopyDisabled}
-              className={`inline-flex h-10 min-w-[104px] items-center justify-center rounded-lg px-4 text-sm font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${copyActionClassName}`}
+              className={`inline-flex h-10 min-w-[104px] items-center justify-center gap-1.5 rounded-lg px-4 text-sm font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${copyActionClassName}`}
             >
+              <i
+                className="iconfont icon-CheckCircleOutlined text-white"
+                style={{ fontSize: 16, lineHeight: 1 }}
+                aria-hidden="true"
+              />
               {copyButtonLabel}
             </button>
           )}
@@ -583,6 +654,8 @@ const ArtifactFileShareDialog = ({
             />
           )}
         </div>
+
+        {copyStatus === ArtifactFileShareCopyStatus.Copied && <CopySuccessToast />}
       </div>
     </div>
   );
