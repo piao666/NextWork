@@ -18,6 +18,7 @@ import { mergeReports,scanMultipleSkillDirs } from '../libs/skillSecurity/skillS
 import type { SecurityReportAction,SkillSecurityReport } from '../libs/skillSecurity/skillSecurityTypes';
 import { SqliteStore } from '../sqliteStore';
 import { type SkillCatalogEntry, writeSkillCatalog } from './skillCatalog';
+import { isArkApiKeyAvailableForEngine, isSkillHiddenFromModel } from './mediaSkillVisibility';
 
 /**
  * Resolve the user's login shell PATH on macOS/Linux.
@@ -1645,8 +1646,14 @@ export class SkillManager {
   }
 
   syncSkillCatalogFromLocalSkills(): void {
+    // 本机跑不通的媒体技能不进目录：INDEX.md 是模型"自主发现技能"的入口，条目里
+    // 的 description 就是招揽语（存量安装副本的 seedream 描述仍是
+    // "Use this skill when the user wants to create, generate, or edit images"）。
+    // 判据与理由见 mediaSkillVisibility.ts。
+    const arkApiKeyAvailable = isArkApiKeyAvailableForEngine();
     const entries = this.listSkills()
       .filter(skill => skill.id !== SkillCatalog.Id && skill.enabled && skill.skillPath.trim())
+      .filter(skill => !isSkillHiddenFromModel(skill.skillKey, arkApiKeyAvailable))
       .map(skill => ({
         skillKey: skill.skillKey,
         name: skill.nameZh?.trim() || skill.name,
@@ -1666,8 +1673,13 @@ export class SkillManager {
       const previous = modelVisibilityByKey.get(key);
       modelVisibilityByKey.set(key, previous === true || entry.modelVisible === true);
     }
+    // 与 syncSkillCatalogFromLocalSkills 同一判据：引擎 report 里若根本不列被禁用的
+    // 技能，`modelVisibilityByKey` 的 `?? true` 兜底会让它又回到目录里，所以这里
+    // 必须再按本机能力过一道（判据见 mediaSkillVisibility.ts）。
+    const arkApiKeyAvailable = isArkApiKeyAvailableForEngine();
     const localEntries = this.listSkills()
       .filter(skill => skill.id !== SkillCatalog.Id && skill.enabled && skill.skillPath.trim())
+      .filter(skill => !isSkillHiddenFromModel(skill.skillKey, arkApiKeyAvailable))
       .map(skill => ({
         skillKey: skill.skillKey,
         name: skill.nameZh?.trim() || skill.name,

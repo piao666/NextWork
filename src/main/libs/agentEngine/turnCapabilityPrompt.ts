@@ -1,4 +1,5 @@
 import { SkillCatalog } from '../../../shared/skills/constants';
+import { isMediaGenerationSkillId } from '../../mediaGenerationPolicy';
 
 export const TurnCapability = {
   Office: 'office',
@@ -20,6 +21,12 @@ type TurnCapabilityPromptInput = {
   skillIds?: string[];
   skillCatalogSkillKeys?: readonly string[];
   skillsDirPath?: string;
+  /**
+   * 本轮走平台自带媒体工具时置 true（判定见 mediaGenerationPolicy 的
+   * prefersPlatformMediaTools）：技能发现段里媒体技能键名会消失，并补一条硬纪律。
+   * 缺省 false = 完全保持旧行为。
+   */
+  platformMediaToolsPreferred?: boolean;
 };
 
 const OFFICE_SKILL_IDS = new Set(['docx', 'xlsx', 'pptx']);
@@ -169,10 +176,42 @@ const WEATHER_PROMPT = [
   '天气查询不要调用 `web_search` 或 `web_fetch`，也不要在查询前固定追问城市。',
 ].join('\n');
 
+/**
+ * 技能发现段（只在 `usesSkillCatalog` 时注入，见 buildTurnCapabilityPrompt）。
+ *
+ * ── 媒体技能可见面的全部出口（2026-09-24 穷尽并全部收口；改动前请通读）──────
+ * seedream / seedance / qwen-image 这三个技能一旦对模型可见，生图请求就会被它们
+ * 接管（实测：漏词轮次 `Selected seedream`，脚本读不到 ARK_API_KEY 后教用户去
+ * 火山方舟申请）。模型能"看见"它们的出口一共五处，分两套判据：
+ *
+ * 逐轮判据 `platformMediaToolsPreferred`（= 会话选了媒体模型 且 用户没显式点名技能，
+ * 见 mediaGenerationPolicy.prefersPlatformMediaTools）——
+ *   1. 本段末尾的技能键名列表 + 媒体工具纪律句 —— 本文件负责；
+ *   2. 技能自动路由候选池（adapter 里 shortlist 的入参）—— adapter 负责，媒体技能
+ *      永不进候选，路由结果里若出现也一律否决；
+ *   3. 本轮 skillFilter（`turnSkillIds`）—— 由 `resolveMediaExclusiveSkillFilter`
+ *      承担：有 selection 且非显式点名时剔除媒体技能。
+ *
+ * 全局判据 `isSkillHiddenFromModel`（= 引擎进程拿不到 ARK_API_KEY，见
+ * skills/mediaSkillVisibility.ts）——
+ *   4. `INDEX.md` 文件本体的条目 —— skillManager 写目录时过滤（两个 sync 函数）；
+ *   5. 引擎自带的技能清单（技能的 name 与 description 会进 prompt 并缓存进会话快照
+ *      `skillsSnapshot`，App 的提示词够不到）—— openclawConfigSync 下发
+ *      `skills.entries[].enabled = false`，并删掉含隐藏技能的会话快照。
+ *
+ * 两套判据分工的理由：1-3 是"这一轮该走哪条路"（用户点名技能时仍要放行），4-5 是
+ * "这台机器上它根本跑不通"（跟这一轮的措辞无关，且引擎那层只能全局下发）。
+ */
 function buildSkillDiscoveryPrompt(input: TurnCapabilityPromptInput): string {
-  const skillKeys = Array.from(new Set(
+  const visibleSkillKeys = Array.from(new Set(
     (input.skillCatalogSkillKeys ?? []).map(skillKey => skillKey.trim()).filter(Boolean),
   ));
+  const platformMediaToolsPreferred = input.platformMediaToolsPreferred === true;
+  // 走平台媒体工具时，媒体技能不再出现在可见键名里：模型看不到名字，就不会顺着
+  // 本段的"任务与技能用途匹配则先读 SKILL.md"规则去读它们的说明书。
+  const skillKeys = platformMediaToolsPreferred
+    ? visibleSkillKeys.filter(skillKey => !isMediaGenerationSkillId(skillKey))
+    : visibleSkillKeys;
   const indexPath = input.skillsDirPath
     ? `${input.skillsDirPath}/${SkillCatalog.Id}/${SkillCatalog.IndexFileName}`
     : `${SkillCatalog.Id}/${SkillCatalog.IndexFileName}`;
@@ -186,6 +225,11 @@ function buildSkillDiscoveryPrompt(input: TurnCapabilityPromptInput): string {
     `当用户点名技能，或任务与上述任一技能的用途可能匹配时，必须先读取 \`${indexPath}\`，再读取其中最匹配技能的 \`SKILL.md\` 后执行。`,
     '在完成技能发现前，不要直接使用 Python、Shell 或其他通用工具另行实现，也不要声称用户点名的技能不存在。',
     '技能选择由当前模型根据索引自主完成；普通知识问答以及确认没有匹配技能后，可以直接使用通用能力。',
+    // 纪律句必须与键名过滤同时存在：模型仍可能自己翻到 INDEX.md（出口 2 未收口），
+    // 这句是那处的兜底。措辞刻意不提具体技能名，避免反而把它们提示给模型。
+    ...(platformMediaToolsPreferred
+      ? ['图像、视频的生成与编辑一律使用平台媒体工具 `nextclaw_image_generate`（图像）与 `nextclaw_video_generate`（视频）；不要用 Python、Shell 或任何媒体生成技能自行实现，也不要引导用户去第三方平台申请 API Key。']
+      : []),
   ].join('\n');
 }
 

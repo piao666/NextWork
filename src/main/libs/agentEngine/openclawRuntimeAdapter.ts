@@ -103,6 +103,7 @@ import { t } from '../../i18n';
 import {
   isMediaGenerationSkillId,
   MediaGenerationTool,
+  prefersPlatformMediaTools,
   resolveExplicitMediaGenerationSkillIds,
   resolveMediaExclusiveSkillFilter,
 } from '../../mediaGenerationPolicy';
@@ -6239,6 +6240,13 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       effectivePrompt,
       hasExplicitMediaSkillRequest,
     );
+    // 媒体技能对模型可见面的收窄标志（不看用户措辞、只看 selection + 是否显式点名，
+    // 判定理由见 mediaGenerationPolicy.prefersPlatformMediaTools 的注释）。
+    // 用途：① 技能发现段的键名与纪律句 ② 自动路由候选池 ③ 路由结果的兜底否决。
+    const platformMediaToolsPreferred = prefersPlatformMediaTools({
+      selection: options.mediaSelection,
+      hasExplicitMediaSkillRequest,
+    });
     let turnSkillIds = resolveTurnSkillIds({
       prompt: effectivePrompt,
       skillIds: effectiveSkillIds ?? requestedTurnSkillIds,
@@ -6260,6 +6268,21 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       }
     }
     let routedCandidateSkillIds: string[] = [];
+    // 媒体技能永不参与自动技能路由：命中它们的正当路径只有"用户显式点名"，那条走
+    // skillFilter（见 requestedTurnSkillIds），不经过这里。漏词轮次（生图意图没被
+    // 正则认出来、mediaGenerationTurnInstruction 为空）如果不设这道闸，shortlist 会
+    // 稳定选出 seedream 并把整轮交给技能链 —— 实测三轮 `Selected seedream`，对照句
+    // 那一轮 SkillRouter 记录完全缺席。诊断用的 skillIndexCount 仍报**未过滤**的总数，
+    // 这样从日志就能看出池子里有几个被排除了。
+    const routableSkillIndex = enabledSkillIndex.filter(
+      entry => !isMediaGenerationSkillId(entry.id),
+    );
+    if (routableSkillIndex.length !== enabledSkillIndex.length) {
+      console.log(
+        '[SkillRouter] excluded media generation skills from candidates.',
+        `Excluded ${enabledSkillIndex.length - routableSkillIndex.length} of ${enabledSkillIndex.length}.`,
+      );
+    }
     // SINGLE source of truth for the turn's skill gate (see the note above).
     // `mediaGenerationTurnInstruction` — NOT `options.mediaSelection` — is the
     // media criterion: a default media-auto session carries a selection with no
@@ -6289,7 +6312,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
           if (enabledSkillIndex.length > 0 && proxyPort) {
             candidates = await (this.options.shortlistTurnSkills ?? shortlistTurnSkills)({
               prompt: effectivePrompt,
-              index: enabledSkillIndex,
+              index: routableSkillIndex,
               port: proxyPort,
               model: resolveClassifyModel(),
               extraBody: resolveClassifyExtraBody(),
@@ -6306,6 +6329,15 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
           }
         } catch (error) {
           console.warn('[SkillRouter] routing failed; using no skill.', error);
+        }
+        // 兜底否决：候选池已在上面排除了媒体技能，正常不会走到这里；留着是防将来
+        // 有人把过滤挪走或换成别的池子时，媒体技能又悄悄从路由进来。
+        if (selectedSkillId && isMediaGenerationSkillId(selectedSkillId)) {
+          console.warn(
+            '[SkillRouter] rejected a media generation skill selection; platform media tools own that path.',
+            selectedSkillId,
+          );
+          selectedSkillId = null;
         }
         console.log(
           '[SkillRouter] routing completed.',
@@ -6864,6 +6896,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       skillIds: turnSkillIds,
       skillCatalogSkillKeys,
       skillsDirPath: path.join(app.getPath('userData'), 'SKILLs').replace(/\\/g, '/'),
+      platformMediaToolsPreferred,
     });
     const outboundSystemPrompt = [
       systemPromptText,

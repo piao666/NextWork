@@ -50,6 +50,7 @@ import type { DiscordInstanceConfig, IMSettings, TelegramInstanceConfig } from '
 import type { DingTalkInstanceConfig, EmailMultiInstanceConfig, FeishuInstanceConfig, NeteaseBeeChanConfig, NimInstanceConfig, PopoInstanceConfig, QQInstanceConfig, WecomInstanceConfig, WeixinOpenClawConfig } from '../im/types';
 import { OpenClawSessionKeepAlive } from '../openclawSessionPolicy/constants';
 import { buildOpenClawSessionConfig } from '../openclawSessionPolicy/store';
+import { isArkApiKeyAvailableForEngine, isSkillHiddenFromModel } from '../skills/mediaSkillVisibility';
 import { isCityClarifyGateEnabled } from './agentEngine/clarifyGate';
 import {
   getAllServerModelMetadata,
@@ -855,7 +856,19 @@ const migrateKnownDefaultAgentsTemplate = (content: string): string => {
     : content;
 };
 
-const sessionSnapshotContainsDisabledManagedSkill = (entry: Record<string, unknown>): boolean => {
+/**
+ * 会话快照里是否残留了「现在应当对引擎隐藏」的技能。
+ *
+ * `skillsSnapshot` 是引擎记录「这一会话给过模型什么技能面」的地方（含
+ * `resolvedSkills` 与拼进 prompt 的 `<name>x</name>` 片段），所以隐藏名单变化后
+ * 必须删掉快照，否则旧会话继续用旧清单 —— 这正是"改了还是那样"的经典来源。
+ * 名单由调用方给（含静态托管禁用 + 本机跑不通的媒体技能），见
+ * `resolveHiddenEngineSkillNames`。
+ */
+const sessionSnapshotContainsDisabledManagedSkill = (
+  entry: Record<string, unknown>,
+  hiddenSkillNames: readonly string[],
+): boolean => {
   const skillsSnapshot = entry.skillsSnapshot;
   if (!skillsSnapshot || typeof skillsSnapshot !== 'object') {
     return false;
@@ -872,13 +885,13 @@ const sessionSnapshotContainsDisabledManagedSkill = (entry: Record<string, unkno
       typeof (skill as Record<string, unknown>).name === 'string'
         ? ((skill as Record<string, unknown>).name as string).trim()
         : '';
-    if (name && DISABLED_MANAGED_SKILL_NAMES.includes(name)) {
+    if (name && hiddenSkillNames.includes(name)) {
       return true;
     }
   }
 
   const prompt = typeof snapshot.prompt === 'string' ? snapshot.prompt : '';
-  return DISABLED_MANAGED_SKILL_NAMES.some(name => prompt.includes(`<name>${name}</name>`));
+  return hiddenSkillNames.some(name => prompt.includes(`<name>${name}</name>`));
 };
 
 type OpenClawTransportApi =
@@ -4154,6 +4167,8 @@ export class OpenClawConfigSync {
         continue;
       }
 
+      // 隐藏名单按 agent 算一次即可（含本机媒体技能判据，见 resolveHiddenEngineSkillNames）。
+      const hiddenSkillNames = this.resolveHiddenEngineSkillNames();
       let changed = false;
       for (const [sessionKey, rawEntry] of Object.entries(sessionStore)) {
         if (!rawEntry || typeof rawEntry !== 'object') {
@@ -4168,7 +4183,7 @@ export class OpenClawConfigSync {
             entry.execSecurity = 'full';
             changed = true;
           }
-          if (sessionSnapshotContainsDisabledManagedSkill(entry)) {
+          if (sessionSnapshotContainsDisabledManagedSkill(entry, hiddenSkillNames)) {
             delete entry.skillsSnapshot;
             changed = true;
           }
@@ -4277,6 +4292,12 @@ export class OpenClawConfigSync {
    */
   private buildSkillEntries(): Record<string, { enabled: boolean }> {
     const skills = this.getSkillsList?.() ?? [];
+    // 本机跑不通的技能在引擎侧直接关掉（名单与理由见 resolveHiddenEngineSkillNames）。
+    // 净效果与原来「托管覆盖写在调用点、顺序在后」一致，只是这里能带上动态判据。
+    // 注意：UI 的技能开关读的是本地 SkillManager（skills.config.json），不是这份引擎
+    // 配置 —— 所以引擎侧被隐藏的技能在 UI 上仍显示为启用，与 qqbot-cron / mcporter
+    // 那三条静态隐藏的既有表现一致。
+    const hiddenSkillNames = new Set(this.resolveHiddenEngineSkillNames());
     const entries: Record<string, { enabled: boolean }> = {};
     for (const skill of skills) {
       const skillKey = skill.skillKey?.trim() || skill.name;
@@ -4286,9 +4307,38 @@ export class OpenClawConfigSync {
           `[OpenClawConfigSync] Skills with duplicate key "${skillKey}" disagree on enabled state; last one wins`,
         );
       }
-      entries[skillKey] = { enabled: skill.enabled };
+      entries[skillKey] = { enabled: skill.enabled && !hiddenSkillNames.has(skillKey) };
     }
     return entries;
+  }
+
+  /**
+   * 本机应当对引擎隐藏的技能名。
+   *
+   * ── 为什么 App 侧的提示词过滤不够 ──────────────────────────────────────
+   * 媒体技能对模型可见的出口除了 App 自己拼的提示词（技能发现段的键名列表、路由
+   * 候选池、本轮 skillFilter / INDEX.md，见 turnCapabilityPrompt.ts 里的同一份清单），
+   * 还有一层在引擎内部：引擎会把技能的 `name` 与 `description` 拼进给模型的技能
+   * 清单（运行时文档 docs/tools/skills-config.md："descriptions are hard-capped at
+   * 160 bytes ... because they appear in prompts"），并且把这份清单缓存进会话快照
+   * 的 `skillsSnapshot`。那一层 App 的提示词够不到，只能在下发配置时把技能关掉。
+   *
+   * ── 判据 ───────────────────────────────────────────────────────────
+   * seedream / seedance 的脚本首行读 `process.env.ARK_API_KEY`，拿不到就打印"去火山
+   * 方舟控制台申请 API Key"的指引，模型照抄给终端用户（客户机包 5472aa2d 的现场）。
+   * 判定与理由集中在 skills/mediaSkillVisibility.ts（唯一判据源，另两处可见面
+   * ——技能目录 INDEX.md 与逐轮提示词——共用同一判据的各自形态）。
+   */
+  private resolveHiddenEngineSkillNames(): string[] {
+    const names = [...DISABLED_MANAGED_SKILL_NAMES];
+    const arkApiKeyAvailable = isArkApiKeyAvailableForEngine();
+    for (const skill of this.getSkillsList?.() ?? []) {
+      const skillKey = skill.skillKey?.trim() || skill.name;
+      if (skillKey && isSkillHiddenFromModel(skillKey, arkApiKeyAvailable)) {
+        names.push(skillKey);
+      }
+    }
+    return names;
   }
 
   /**
