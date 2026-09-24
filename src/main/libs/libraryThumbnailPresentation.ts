@@ -5,6 +5,7 @@ import {
   getLibraryThumbnailPresentationStampColor,
   LibraryThumbnailError,
   LibraryThumbnailFailureCode,
+  LibraryThumbnailLimits,
   LibraryThumbnailPresentationStamp,
 } from '../../shared/library/thumbnail';
 
@@ -216,3 +217,101 @@ export const waitForCommittedThumbnailPresentation = (
     ));
   }
 });
+
+interface ThumbnailCaptureWebContents {
+  capturePage: (
+    rect: Rectangle,
+    options: { stayHidden: boolean; stayAwake: boolean },
+  ) => Promise<NativeImage>;
+  invalidate: () => void;
+  isDestroyed: () => boolean;
+}
+
+const delay = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
+
+const withCaptureTimeout = (
+  promise: Promise<NativeImage>,
+  timeoutMs: number,
+): Promise<NativeImage> => new Promise((resolve, reject) => {
+  let settled = false;
+  const timer = setTimeout(() => {
+    if (settled) return;
+    settled = true;
+    reject(new LibraryThumbnailError(
+      LibraryThumbnailFailureCode.CaptureTimeout,
+      'Thumbnail capture timed out',
+    ));
+  }, timeoutMs);
+  promise.then(
+    image => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(image);
+    },
+    error => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(error);
+    },
+  );
+});
+
+/**
+ * Captures the window until the presentation stamp of the current render
+ * generation shows up in the pixels.
+ *
+ * The frame-subscription variant above depends on the compositor pushing frames
+ * for a window parked off-screen. That holds on some Windows hosts and not
+ * others (measured: identical Electron build, same OS version, one host
+ * delivers the stamped frame and another delivers none within the 3s budget,
+ * which surfaced as `presentation_timeout` on every non-PNG thumbnail). Asking
+ * for pixels directly is what the macOS branch has always done and it does not
+ * depend on the compositor scheduling frames, so all platforms poll captures
+ * here instead.
+ *
+ * A capture that never matches the stamp is still returned when the caller does
+ * not demand divergent content — a stale-but-usable thumbnail beats none, and
+ * it matches the macOS branch's long-standing behaviour. HTML stays strict
+ * because its sandboxed iframe can leave a blank first paint behind.
+ */
+export const captureCommittedThumbnailPresentation = async (
+  webContents: ThumbnailCaptureWebContents,
+  rect: Rectangle,
+  presentationTimeoutMs: number,
+  captureTimeoutMs: number,
+  expectation: LibraryThumbnailPresentationExpectation,
+): Promise<NativeImage> => {
+  const deadline = Date.now() + presentationTimeoutMs;
+  let lastCandidate: NativeImage | undefined;
+  for (;;) {
+    if (webContents.isDestroyed()) break;
+    let image: NativeImage | undefined;
+    try {
+      webContents.invalidate();
+      image = await withCaptureTimeout(
+        webContents.capturePage(rect, { stayHidden: true, stayAwake: true }),
+        captureTimeoutMs,
+      );
+    } catch {
+      image = undefined;
+    }
+    if (image && !image.isEmpty()) {
+      const bitmap = image.toBitmap();
+      const geometry = resolveThumbnailBitmapGeometry(bitmap, expectation);
+      const stampMatches = geometry !== null && hasStampInBitmap(bitmap, geometry, expectation);
+      const contentReady = !expectation.requireDivergentContent
+        || (geometry !== null && hasDivergentThumbnailContent(bitmap, expectation));
+      if (stampMatches && contentReady) return image;
+      lastCandidate = image;
+    }
+    if (Date.now() >= deadline) break;
+    await delay(LibraryThumbnailLimits.PresentationRetryDelayMs);
+  }
+  if (lastCandidate && !expectation.requireDivergentContent) return lastCandidate;
+  throw new LibraryThumbnailError(
+    LibraryThumbnailFailureCode.PresentationTimeout,
+    'Thumbnail presentation timed out',
+  );
+};

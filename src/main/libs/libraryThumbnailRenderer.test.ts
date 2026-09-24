@@ -43,15 +43,12 @@ const electronMocks = vi.hoisted(() => {
 
   const BrowserWindow = vi.fn(function FakeBrowserWindow() {
     let destroyed = false;
-    let frameCallback: ((image: typeof presentationFrames[number]) => void) | undefined;
     const webContents = {
-      beginFrameSubscription: vi.fn((
-        _onlyDirty: boolean,
-        callback: (image: typeof presentationFrames[number]) => void,
-      ) => {
-        frameCallback = callback;
-      }),
-      capturePage: vi.fn(),
+      beginFrameSubscription: vi.fn(),
+      // The renderer polls captures until the frame carries the presentation
+      // stamp of the current render generation, so each call hands out the next
+      // queued frame the way a repaint would.
+      capturePage: vi.fn(() => Promise.resolve(presentationFrames.shift())),
       endFrameSubscription: vi.fn(),
       executeJavaScript: vi.fn((script: string) => {
         if (script.includes('typeof window.renderLibraryThumbnail')) return Promise.resolve(true);
@@ -61,10 +58,7 @@ const electronMocks = vi.hoisted(() => {
         if (!response) throw new Error('Missing mocked thumbnail response');
         return Promise.resolve(response(request));
       }),
-      invalidate: vi.fn(() => {
-        const image = presentationFrames.shift();
-        if (image) queueMicrotask(() => frameCallback?.(image));
-      }),
+      invalidate: vi.fn(),
       isDestroyed: () => destroyed,
       on: vi.fn(),
       setWindowOpenHandler: vi.fn(),
@@ -221,7 +215,7 @@ describe('LibraryThumbnailRenderer', () => {
     );
   });
 
-  test('uses the second presentation frame directly on Windows without capturePage', async () => {
+  test('captures repeatedly until a frame carries the current generation stamp', async () => {
     const previousFramePng = Buffer.from('previous-frame');
     electronMocks.presentationFrames.push(
       createFrame(previousFramePng, undefined, 0),
@@ -243,7 +237,7 @@ describe('LibraryThumbnailRenderer', () => {
     ).resolves.toEqual(PNG_BYTES);
 
     expect(electronMocks.windows[0]?.webContents.invalidate).toHaveBeenCalledTimes(2);
-    expect(electronMocks.windows[0]?.webContents.capturePage).not.toHaveBeenCalled();
+    expect(electronMocks.windows[0]?.webContents.capturePage).toHaveBeenCalledTimes(2);
   });
 
   test('rejects a blank Windows PPTX frame when the source first slide has content', async () => {
@@ -420,6 +414,6 @@ describe('LibraryThumbnailRenderer', () => {
       finalImagePng,
     ]);
     expect(electronMocks.windows).toHaveLength(1);
-    expect(electronMocks.windows[0]?.webContents.capturePage).not.toHaveBeenCalled();
+    expect(electronMocks.windows[0]?.webContents.capturePage).toHaveBeenCalledTimes(2);
   });
 });

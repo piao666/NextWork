@@ -16,7 +16,7 @@ import {
   type LibraryThumbnailRenderResult,
   withLibraryThumbnailErrorMetrics,
 } from '../../shared/library/thumbnail';
-import { waitForCommittedThumbnailPresentation } from './libraryThumbnailPresentation';
+import { captureCommittedThumbnailPresentation } from './libraryThumbnailPresentation';
 import { isLikelyBlankThumbnailBitmap } from './libraryThumbnailValidation';
 
 interface ThumbnailSize {
@@ -31,6 +31,8 @@ interface LibraryThumbnailRendererOptions {
   renderTimeoutMs?: number;
   captureTimeoutMs?: number;
   presentationTimeoutMs?: number;
+  // Accepted-and-ignored: thumbnails are captured the same way on every
+  // platform now. Kept so existing callers and tests can still pass it.
   platform?: NodeJS.Platform;
 }
 
@@ -51,7 +53,6 @@ export class LibraryThumbnailRenderer {
   private readonly renderTimeoutMs: number;
   private readonly captureTimeoutMs: number;
   private readonly presentationTimeoutMs: number;
-  private readonly platform: NodeJS.Platform;
   private window?: BrowserWindow;
   private renderGeneration = 0;
 
@@ -63,7 +64,6 @@ export class LibraryThumbnailRenderer {
     this.captureTimeoutMs = options.captureTimeoutMs ?? LibraryThumbnailLimits.CaptureTimeoutMs;
     this.presentationTimeoutMs = options.presentationTimeoutMs
       ?? LibraryThumbnailLimits.PresentationTimeoutMs;
-    this.platform = options.platform ?? process.platform;
   }
 
   render(filePath: string, size: ThumbnailSize): Promise<Buffer> {
@@ -257,59 +257,42 @@ export class LibraryThumbnailRenderer {
     metrics?: LibraryThumbnailRenderMetrics,
   ): Promise<Buffer> {
     let image: NativeImage;
-    if (this.platform === 'win32') {
-      try {
-        const presentedImage = await waitForCommittedThumbnailPresentation(
-          rendererWindow.webContents,
-          this.presentationTimeoutMs,
-          {
-            width: size.width,
-            height: size.height,
-            renderGeneration,
-            // Sandboxed srcdoc iframes composite out-of-process: the frame that
-            // first passes the stamp check can still predate the iframe pixels
-            // (observed as a ~1KB blank fill). Hold HTML captures until the
-            // content region shows luminance variance.
-            ...(extension === '.html' ? { requireDivergentContent: true } : {}),
-          },
-        );
-        image = presentedImage.crop({
+    // Every platform waits on direct captures: the compositor-pushed frame
+    // path used to run on win32 only and delivered no stamped frame at all on
+    // some Windows hosts (see captureCommittedThumbnailPresentation). HTML
+    // still demands divergent content because its sandboxed srcdoc iframe can
+    // composite after the stamp appears (observed as a ~1KB blank fill).
+    const presentationExpectation = {
+      width: size.width,
+      height: size.height,
+      renderGeneration,
+      ...(extension === '.html' ? { requireDivergentContent: true } : {}),
+    };
+    try {
+      image = await captureCommittedThumbnailPresentation(
+        rendererWindow.webContents,
+        {
           x: 0,
           y: 0,
           width: size.width,
-          height: size.height,
-        });
-      } catch (error) {
-        throw withLibraryThumbnailErrorMetrics(
-          error,
-          LibraryThumbnailFailureCode.PresentationFailed,
-          metrics ?? {},
-        );
-      }
-    } else {
-      rendererWindow.webContents.invalidate();
-      try {
-        image = await this.withTimeout(
-          rendererWindow.webContents.capturePage({
-            x: 0,
-            y: 0,
-            width: size.width,
-            height: size.height,
-          }, {
-            stayHidden: true,
-            stayAwake: true,
-          }),
-          this.captureTimeoutMs,
-          LibraryThumbnailFailureCode.CaptureTimeout,
-          'Thumbnail capture timed out',
-        );
-      } catch (error) {
-        throw withLibraryThumbnailErrorMetrics(
-          error,
-          LibraryThumbnailFailureCode.PresentationFailed,
-          metrics ?? {},
-        );
-      }
+          height: size.height + LibraryThumbnailPresentationStamp.Height,
+        },
+        this.presentationTimeoutMs,
+        this.captureTimeoutMs,
+        presentationExpectation,
+      );
+      image = image.crop({
+        x: 0,
+        y: 0,
+        width: size.width,
+        height: size.height,
+      });
+    } catch (error) {
+      throw withLibraryThumbnailErrorMetrics(
+        error,
+        LibraryThumbnailFailureCode.PresentationFailed,
+        metrics ?? {},
+      );
     }
     const capturedSize = image.getSize();
     if (image.isEmpty() || capturedSize.width <= 0 || capturedSize.height <= 0) {
