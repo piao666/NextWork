@@ -989,6 +989,15 @@ export class CronJobService {
     void this.pollOnce().finally(() => this.scheduleNextPoll());
   }
 
+  /**
+   * 任务 payload 被系统自己改写之后（模型兜底换模型），让渲染层重新拉一次任务
+   * 列表 —— 状态轮询只带 state/run，改不动任务本身，不通知的话任务详情和列表
+   * 还显示那个已经不可用的旧模型，用户看不出兜底发生过。
+   */
+  refreshRenderers(): void {
+    this.emitFullRefresh();
+  }
+
   async listRuns(
     jobId: string,
     limit = 20,

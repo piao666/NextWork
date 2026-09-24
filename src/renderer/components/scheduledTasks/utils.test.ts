@@ -153,6 +153,45 @@ describe('isScheduledTaskModelUnavailable', () => {
     )).toBe(true);
   });
 
+  test('flags the new-shape engine rejection (automation model override)', () => {
+    // 2026-09-22 实测：引擎换过文案，前缀从 "cron payload.model" 变成
+    // "automation model override"，并且不再有 "allowlist" 字样。只认旧文案的正则
+    // 整条失配 —— 生产上这条报错英文原文直接透出，main 侧自动重试也一起哑掉。
+    // payloadModel 特意取目录里存在的模型，确保命中只可能来自引擎裁决这一条判据。
+    expect(isScheduledTaskModelUnavailable(
+      makeTask({
+        payloadModel: 'lobsterai-server/glm-5.1',
+        lastStatus: 'error',
+        lastError:
+          "automation model override 'kimi-k2.5' rejected by agents.defaults.models: kimi-k2.5 is not in [deepseek-v4-flash-0731, qwen3.6-flash, (天翼云版) DeepSeek-V4-Flash]",
+      }),
+      syncedModels,
+    )).toBe(true);
+  });
+
+  test('flags the new-shape rejection when the policy allow list is the rejecting path', () => {
+    expect(isScheduledTaskModelUnavailable(
+      makeTask({
+        payloadModel: 'lobsterai-server/glm-5.1',
+        lastStatus: 'error',
+        lastError:
+          "automation model override 'openai/gpt-5.5' rejected by agents.defaults.modelPolicy.allow: openai/gpt-5.5 is not in [qwen3.6-flash]",
+      }),
+      syncedModels,
+    )).toBe(true);
+  });
+
+  test('a malformed model ref is not "unavailable" (switching models would not help)', () => {
+    expect(isScheduledTaskModelUnavailable(
+      makeTask({
+        payloadModel: 'lobsterai-server/glm-5.1',
+        lastStatus: 'error',
+        lastError: "automation model override 'openai/' rejected: invalid model: openai/",
+      }),
+      syncedModels,
+    )).toBe(false);
+  });
+
   test('flags the task when the engine says model not found even if the catalog lists it', () => {
     expect(isScheduledTaskModelUnavailable(
       makeTask({
@@ -227,6 +266,17 @@ describe('formatScheduledTaskLastError', () => {
 
   test('replaces a cron model allowlist rejection with friendly copy', () => {
     const rawError = "cron payload.model 'deepseek-v4-pro-0813' rejected by agents.defaults.models allowlist: deepseek-v4-pro-0813 is not in [qwen3.6-flash]";
+
+    expect(formatScheduledTaskLastError(rawError)).toBe(
+      i18nService.t('scheduledTasksFormValidationModelUnavailable'),
+    );
+  });
+
+  test('replaces the new-shape engine rejection with friendly copy', () => {
+    // 用户实际看到的那条（2026-09-22 截图）：模型被停用后，任务详情与运行历史
+    // 直接透出这段英文。文案换成中文，判定见 modelUnavailable.ts。
+    const rawError =
+      "automation model override 'kimi-k2.5' rejected by agents.defaults.models: kimi-k2.5 is not in [deepseek-v4-flash-0731, qwen3.6-flash, (天翼云版) DeepSeek-V4-Flash]";
 
     expect(formatScheduledTaskLastError(rawError)).toBe(
       i18nService.t('scheduledTasksFormValidationModelUnavailable'),

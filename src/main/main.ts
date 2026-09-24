@@ -376,6 +376,7 @@ import {
   getElectronNodeRuntimePath,
   probeCoworkModelReadiness,
 } from './libs/coworkUtil';
+import { planCronModelFallback } from './libs/cronModelFallback';
 import {
   assertDataMigrationSqliteSnapshotMatchesLiveSync,
   buildDataMigrationBackupFileName,
@@ -6611,25 +6612,122 @@ if (!gotTheLock) {
     return pendingServerModelPreflightRefresh;
   };
 
-  // 自动重试：定时任务因“模型不可用”失败时，系统替用户执行手动重试的动作
-  // （刷新服务端模型目录 + 强制配置同步更新引擎 allowlist，然后重跑任务）。
-  // 模型真被下架时不重跑，交给定时任务 UI 的“请重新选择模型”提示。
+  /**
+   * 定时任务兜底换模型时，按任务内容判档 —— 复用对话 auto 的同一条分类器
+   * （双模型 race + 规则层）与长任务形态兜底，口径与直连/引擎侧一致：
+   * 分类器优先，判不出来（超时/null）才看长任务形态，仍判不出来交给调用方按
+   * default 档处理。
+   */
+  const resolveCronPromptTier = async (prompt: string): Promise<'strong' | 'default' | null> => {
+    const trimmed = prompt.trim();
+    if (!trimmed) return null;
+    try {
+      const race = await classifyDirectComplexityRace({
+        prompt: trimmed,
+        port: getOpenClawTokenProxyPort(),
+        model: resolveClassifyModel(),
+        extraBody: resolveClassifyExtraBody(),
+        timeoutMs: process.env.COWORK_DIRECT_CLASSIFY_TIMEOUT_MS
+          ? Number(process.env.COWORK_DIRECT_CLASSIFY_TIMEOUT_MS)
+          : undefined,
+        availableModelIds: getAutoFailoverAvailableModelIds(),
+      });
+      const complexity = race.classification?.complexity;
+      if (complexity) {
+        return complexity === 'complex' || complexity === 'reasoning' ? 'strong' : 'default';
+      }
+      return isLongTaskShaped(trimmed) ? 'strong' : null;
+    } catch {
+      return null;
+    }
+  };
+
+  // 兜底换模型：定时任务因“模型不可用”失败时，把任务换到当前可用的模型上 ——
+  // 2026-09-24 用户要求：“哪怕模型报错也要给我走其他的模型进行兜底，参考对话的
+  // auto 模式按任务来切换模型”。旧实现在模型确实下架时直接放弃（模型还在就重跑
+  // 同一个），任务会每轮躺在同一个死模型上失败。
+  //
+  // 换完必须把新模型**写回任务**：定时任务由引擎按 schedule 自己触发，不写回的
+  // 话下一轮照样死在旧模型上，任务详情也会一直显示旧模型、用户以为没修好。
+  // 选模型的规矩见 libs/cronModelFallback.ts（同档优先 → 按任务内容判档 → 跨档）。
+  //
+  // `cronModelFallbackTried` 跨轮记忆已试过的模型（含任务原本那个）：没有它，
+  // 每轮兜底都会从链头重新挑同一个候选，遇到“目录说有、引擎照样拒”的模型会
+  // 无限打转。
+  const cronModelFallbackTried = new Map<string, string[]>();
+
+  const applyCronModelFallback = async (options: {
+    jobId: string;
+    /** 任务已取不到时（被删/改名）用的 ref，由调用方带上。 */
+    fallbackModelRef: string;
+    /** 失败钩子要先把服务端目录刷到最新再判；手动运行前渲染层已经刷过。 */
+    refreshCatalogFirst?: boolean;
+  }): Promise<
+    | { action: 'keep' }
+    | { action: 'switched'; modelRef: string }
+    | { action: 'give-up'; reason: string }
+  > => {
+    if (options.refreshCatalogFirst) {
+      await refreshServerModelsForRunPreflight();
+    }
+    const service = getCronJobService();
+    const task = await service.getJob(options.jobId);
+    const taskModelRef =
+      (task?.payload?.kind === 'agentTurn' ? task.payload.model?.trim() : '') ||
+      options.fallbackModelRef;
+    const plan = await planCronModelFallback({
+      currentModelRef: taskModelRef,
+      availableModelIds: getAutoFailoverAvailableModelIds(),
+      triedModelIds: cronModelFallbackTried.get(options.jobId) ?? [],
+      resolvePromptTier: () =>
+        resolveCronPromptTier(task?.payload?.kind === 'agentTurn' ? task.payload.message ?? '' : ''),
+    });
+
+    if (plan.action === 'retry-current') return { action: 'keep' };
+    if (plan.action === 'give-up') return { action: 'give-up', reason: plan.reason };
+    if (!task?.payload || task.payload.kind !== 'agentTurn') {
+      return { action: 'give-up', reason: 'no-agent-turn-payload' };
+    }
+
+    const tried = cronModelFallbackTried.get(options.jobId) ?? [];
+    cronModelFallbackTried.set(options.jobId, [
+      ...tried,
+      normalizeModelIdForFailover(taskModelRef),
+    ]);
+    await service.updateJob(options.jobId, {
+      payload: { ...task.payload, model: plan.modelRef },
+    });
+    // 模型换了，任务详情/列表要跟着变 —— 否则用户看到的还是那个死掉的模型。
+    service.refreshRenderers();
+    console.log(
+      `[CronJobService] job ${options.jobId} model "${taskModelRef}" unavailable → ` +
+        `switched to "${plan.modelRef}" (tier=${plan.tier}, by=${plan.decidedBy})`,
+    );
+    return { action: 'switched', modelRef: plan.modelRef };
+  };
+
   const handleCronModelUnavailableFailure = async (options: {
     jobId: string;
     modelRef: string;
   }): Promise<boolean> => {
     try {
-      const models = await refreshServerModelsForRunPreflight();
-      const slashIndex = options.modelRef.indexOf('/');
-      const modelId = slashIndex >= 0 ? options.modelRef.slice(slashIndex + 1) : options.modelRef;
-      if (!models.some(model => model.modelId === modelId)) {
+      const result = await applyCronModelFallback({
+        jobId: options.jobId,
+        fallbackModelRef: options.modelRef,
+        refreshCatalogFirst: true,
+      });
+      if (result.action === 'give-up') {
         console.warn(
-          `[CronJobService] model "${options.modelRef}" is gone after refresh; leaving job ${options.jobId} for manual model re-selection`,
+          `[CronJobService] model "${options.modelRef}" is unavailable and no fallback resolved ` +
+            `(${result.reason}); leaving job ${options.jobId} for manual model re-selection`,
         );
         return false;
       }
       await getCronJobService().runJob(options.jobId);
-      console.log(`[CronJobService] auto-retried job ${options.jobId} after model catalog refresh`);
+      console.log(
+        `[CronJobService] auto-retried job ${options.jobId} after model catalog refresh` +
+          (result.action === 'switched' ? ` (now on ${result.modelRef})` : ''),
+      );
       return true;
     } catch (error) {
       console.warn(
@@ -13790,6 +13888,15 @@ if (sessionAgentId !== 'main') {
     getOpenClawRuntimeAdapter: () => openClawRuntimeAdapter,
     getCoworkSessionTitle: (sessionId: string) =>
       getCoworkStore().getSession(sessionId, 0)?.title ?? null,
+    /**
+     * 手动运行前的模型兜底：与“失败后自动兜底”共用同一套决议
+     * （applyCronModelFallback）。目录不在这里刷 —— 渲染层的 runManually 已经先
+     * 调过 refreshServerModels，那一步落到 main 的就是同一份目录缓存。
+     */
+    ensureCronTaskModelRunnable: async (jobId: string) => {
+      const result = await applyCronModelFallback({ jobId, fallbackModelRef: '' });
+      return { switchedTo: result.action === 'switched' ? result.modelRef : null };
+    },
   };
   registerScheduledTaskHandlers(scheduledTaskHandlerDeps);
 

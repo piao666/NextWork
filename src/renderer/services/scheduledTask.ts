@@ -27,7 +27,6 @@ import {
   updateTask,
   updateTaskState,
 } from '../store/slices/scheduledTaskSlice';
-import { resolveOpenClawModelRef } from '../utils/openclawModelRef';
 import { authService } from './auth';
 import { i18nService } from './i18n';
 
@@ -245,26 +244,13 @@ export class ScheduledTaskService {
     if (!api) return;
 
     const task = store.getState().scheduledTask.tasks.find(t => t.id === id);
-    // 刷新服务端模型目录再预检：管理端禁用模型后，store 里的目录可能还是
-    // focus/WS 触发前的旧快照，不刷新的话预检会拿旧目录放行"已死"的模型。
+    // 刷新服务端模型目录：管理端禁用模型后，store 里的目录可能还是 focus/WS
+    // 触发前的旧快照；main 侧的兜底决议吃的是同一份目录缓存。
     await authService.refreshServerModels();
-    // Fail fast when the task's model was disabled upstream: the engine's
-    // config-synced allowlist can lag behind the server-side disable (it
-    // catches up on a later sync/restart), so sending the run would either
-    // "succeed" on a dead model or fail with an engine error. Surface the
-    // model-unavailable message directly instead.
-    const availableModels = store.getState().model.availableModels;
-    const modelRef = task?.payload.kind === 'agentTurn' ? task.payload.model?.trim() : '';
-    if (
-      task && modelRef &&
-      availableModels.some(model => model.isServerModel) &&
-      resolveOpenClawModelRef(modelRef, availableModels) === null
-    ) {
-      const message = i18nService.t('scheduledTasksFormValidationModelUnavailable');
-      showToast(`${i18nService.t('scheduledTasksRunFailed')}: ${message}`);
-      store.dispatch(setError(message));
-      throw new Error(message);
-    }
+    // 模型不可用不再拦在这里（2026-09-24 用户要求：“哪怕模型报错也要给我走其他
+    // 的模型进行兜底”）：main 侧 runManually 会先把不可用的任务模型换成能用的
+    // 再跑（见 main.ts 的 applyCronModelFallback），换成功了回传 switchedTo，
+    // 下面提示用户模型被换过。
     // Optimistic: flip the task to "running" right away so the button/status
     // react instantly instead of waiting for the next gateway status poll.
     store.dispatch(markTaskRunning(id));
@@ -274,11 +260,19 @@ export class ScheduledTaskService {
         throw new Error(result?.error || 'Failed to run task');
       }
       const name = task?.name?.trim();
-      showToast(
-        name
-          ? i18nService.t('scheduledTasksRunStartedToast').replace('{name}', name)
-          : i18nService.t('scheduledTasksRunStartedToastGeneric'),
-      );
+      if (result.switchedTo) {
+        // 模型被系统换过：说清楚换成了什么。这比"已开始运行"更该被看见 ——
+        // 任务详情里的模型已经跟着变了，不说一句用户会以为模型被谁改了。
+        showToast(
+          i18nService.t('scheduledTasksRunAutoSwitchedModel').replace('{model}', result.switchedTo),
+        );
+      } else {
+        showToast(
+          name
+            ? i18nService.t('scheduledTasksRunStartedToast').replace('{name}', name)
+            : i18nService.t('scheduledTasksRunStartedToastGeneric'),
+        );
+      }
       this.refreshAfterRun(id);
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);

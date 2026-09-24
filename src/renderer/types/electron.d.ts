@@ -2122,7 +2122,12 @@ interface IElectronAPI {
       warning?: string;
       error?: string;
     }>;
-    runManually: (id: string) => Promise<{ success: boolean; error?: string }>;
+    runManually: (id: string) => Promise<{
+      success: boolean;
+      error?: string;
+      /** 任务模型不可用被 main 侧兜底换掉时，换成的模型 ref；没换为 null。 */
+      switchedTo?: string | null;
+    }>;
     stop: (id: string) => Promise<{ success: boolean; error?: string }>;
     listRuns: (
       taskId: string,
