@@ -47,13 +47,15 @@ const getActivityGroupDiffStats = (items: ConsolidatedItem[]): DiffStats | null 
 };
 
 /**
- * Collapses a run of consecutive agent work items (tool calls, thinking,
+ * Collapses a run of consecutive agent work items (tool calls, commentary,
  * media polling) behind a single summary line, following the Codex /
  * Claude Code app pattern: while streaming the header mirrors the latest
  * step; once done it becomes a natural-language summary ("Ran 3 commands,
  * read 2 files"). Expanding reveals a card with one row per step, and each
- * row can be expanded again for full detail. Tool errors stay on their own
- * step row (Codex app behavior); they do not color or expand this header.
+ * row can be expanded again for full detail — 组内行同样是可点开的（2026-09-24
+ * 用户报「说有输出但点不开」，此前它们被写死为只读）。Tool errors stay on their
+ * own step row (Codex app behavior); they do not color or expand this header.
+ * 思考内容不再走这里：整轮所有思考并进顶部那一个「思考过程」块。
  */
 const ActivityGroupBlock: React.FC<{
   entries: ActivityChunkEntry[];
@@ -141,8 +143,8 @@ const ActivityGroupBlock: React.FC<{
         />
       </button>
       {isExpanded && (
-        // 这里不再统一套左灰线：竖线只属于「思考过程」自己（展开正文时由
-        // ThinkingBlock 自带），工具行不该被这条步骤条包着（2026-09-23）。
+        // 这里不再统一套左灰线：竖线只属于「思考过程」块自己（它已经不在这里
+        // 渲染，整轮思考并进了顶部那一个块），工具行不该被步骤条包着（2026-09-23）。
         <div className="mt-2 space-y-1">
           {entries.map((entry) => renderEntry(entry, { compact: true }))}
         </div>

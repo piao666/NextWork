@@ -1,4 +1,4 @@
-import { ChevronDownIcon, ChevronUpIcon, FolderIcon, LanguageIcon } from '@heroicons/react/24/outline';
+import { ChevronDownIcon, ChevronRightIcon, ChevronUpIcon, FolderIcon, LanguageIcon } from '@heroicons/react/24/outline';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 
 import { classifyErrorKey, CoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
@@ -47,7 +47,6 @@ import {
   COWORK_DETAIL_CONTENT_CLASS,
   COWORK_DETAIL_GUTTER_CLASS,
   formatElapsedDuration,
-  getActivityGroupHeaderLabel,
   getContextCompactionMessageLabel,
   getMediaCompletionDisplayText,
   getRetainedMediaPollCount,
@@ -431,16 +430,46 @@ const getTurnEndTimestamp = (turn: ConversationTurn): number | null => {
 
 /**
  * 回复区头部：第一行是头像 24×24 + 名字（行高 22）；第二行是本轮处理耗时
- * （「已处理 45s」，15px / 行高 24 / #868686）。
+ * （15px / 行高 24 / #868686）—— 这一行同时是本轮「过程区」的折叠开关：
+ * 还在跑时写「已处理 45s」并逐秒递增、过程始终展开；跑完写「已完成 · 45s」
+ * 并自动收起过程（思考过程 + 工具调用），正文与产物照常可见（2026-09-24）。
+ * 本轮那颗「译成中文」也挂在这一行右端，与耗时同一行。
  * 名字统一走 getAgentDisplayName：数字员工显示员工名，主 agent 显示侧边栏
  * 同一个名字（用户在设置里改过就用改后的，未改走 i18n 的「主 Agent」）。
  */
 const AssistantTurnHeader: React.FC<{
   agent: AgentSelectorOption;
-  /** 本轮净耗时（毫秒）。null = 还在跑或算不出来，第二行整体不出现。 */
+  /** 本轮净耗时（毫秒）。null = 算不出来，第二行整体不出现。 */
   processedMs?: number | null;
-}> = ({ agent, processedMs }) => {
+  /** 本轮还在跑：文案走「已处理 Xs」，过程不折叠。 */
+  isStreaming?: boolean;
+  /** 过程区当前是否收起（只在该轮跑完时有意义）。 */
+  isProcessCollapsed?: boolean;
+  /** 本轮有没有可折叠的过程；没有就不给箭头、不可点。 */
+  canToggleProcess?: boolean;
+  onToggleProcess?: () => void;
+  /** 本轮那颗「译成中文」，与耗时同一行、右对齐。 */
+  action?: React.ReactNode;
+}> = ({
+  agent,
+  processedMs,
+  isStreaming = false,
+  isProcessCollapsed = false,
+  canToggleProcess = false,
+  onToggleProcess,
+  action,
+}) => {
   const name = getAgentDisplayName(agent);
+  // 这行现在身兼三职（耗时 / 过程折叠开关 / 那颗「译成中文」），所以只要还有
+  // 折叠入口或按钮在，它就得露面 —— 耗时算不出来（刚发出、引擎还没回第一句）
+  // 时按 0s 起算，跑完却算不出来就只写「已完成」，别渲染成「已处理 」。
+  const hasDuration = typeof processedMs === 'number';
+  const summaryText = isStreaming
+    ? i18nService.t('coworkTurnProcessedFor')
+      .replace('{duration}', formatElapsedDuration(hasDuration ? processedMs : 0))
+    : hasDuration
+      ? i18nService.t('coworkTurnCompletedFor').replace('{duration}', formatElapsedDuration(processedMs))
+      : i18nService.t('coworkStatusCompleted');
   return (
     <div>
       <div className="flex items-center gap-2">
@@ -453,10 +482,28 @@ const AssistantTurnHeader: React.FC<{
           {name}
         </span>
       </div>
-      {typeof processedMs === 'number' && (
-        <div className="mt-4 flex items-center text-[15px] leading-[24px] text-secondary">
-          {i18nService.t('coworkTurnProcessedFor')
-            .replace('{duration}', formatElapsedDuration(processedMs))}
+      {(isStreaming || hasDuration || canToggleProcess || Boolean(action)) && (
+        <div className="mt-4 flex items-center gap-2 text-[15px] leading-[24px] text-secondary">
+          <button
+            type="button"
+            onClick={canToggleProcess ? onToggleProcess : undefined}
+            disabled={!canToggleProcess}
+            aria-expanded={canToggleProcess ? !isProcessCollapsed : undefined}
+            aria-label={canToggleProcess ? i18nService.t('coworkTurnToggleProcess') : undefined}
+            className={`flex min-w-0 items-center gap-1 text-[15px] leading-[24px] text-secondary ${
+              canToggleProcess ? 'transition-colors hover:text-foreground' : 'cursor-default'
+            }`}
+          >
+            <span className="truncate">{summaryText}</span>
+            {canToggleProcess && (
+              <ChevronRightIcon
+                className={`h-3.5 w-3.5 flex-shrink-0 transition-transform duration-200 ${
+                  isProcessCollapsed ? '' : 'rotate-90'
+                }`}
+              />
+            )}
+          </button>
+          {action && <div className="ml-auto flex flex-shrink-0 items-center">{action}</div>}
         </div>
       )}
     </div>
@@ -531,15 +578,28 @@ const AssistantTurnBlock: React.FC<{
   suppressFailureActivity = false,
 }) => {
   const [artifactCardsExpanded, setArtifactCardsExpanded] = useState(false);
+  // 过程区（思考过程 + 工具调用）收起状态：流式中恒展开，跑完自动收起一次。
+  const [isProcessExpanded, setIsProcessExpanded] = useState(isStreamingTurn);
+  useEffect(() => {
+    setIsProcessExpanded(isStreamingTurn);
+  }, [isStreamingTurn, turn.id]);
+  // 流式中的「已处理 Xs」要逐秒走字，跑完定格 —— 所以跑的过程中按现在计时。
+  const [liveNowMs, setLiveNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (!isStreamingTurn) return;
+    setLiveNowMs(Date.now());
+    const timer = window.setInterval(() => setLiveNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [isStreamingTurn]);
   // 本轮净耗时：从用户发出这条消息算到最后一条产出消息（工具往返都算在内）。
-  // 跑到一半没有「已处理」可言 —— 流式中恒为 null，只在该轮跑完后定格。
+  // 跑到一半没有终点消息，就用当前时刻 —— 所以流式期间这行一直有数、且实时递增。
+  const turnStartMs = turn.userMessage?.timestamp;
   const processedMs = useMemo(() => {
-    if (isStreamingTurn) return null;
-    const startMs = turn.userMessage?.timestamp;
-    const endMs = getTurnEndTimestamp(turn);
-    if (typeof startMs !== 'number' || !Number.isFinite(startMs) || endMs === null) return null;
-    return Math.max(0, endMs - startMs);
-  }, [turn, isStreamingTurn]);
+    if (typeof turnStartMs !== 'number' || !Number.isFinite(turnStartMs)) return null;
+    const endMs = isStreamingTurn ? liveNowMs : getTurnEndTimestamp(turn);
+    if (endMs === null || !Number.isFinite(endMs)) return null;
+    return Math.max(0, endMs - turnStartMs);
+  }, [turn, turnStartMs, isStreamingTurn, liveNowMs]);
   const visibleAssistantItems = getVisibleAssistantItems(turn.assistantItems);
   const consolidatedItems = useMemo(
     () => consolidateMediaPolling(visibleAssistantItems),
@@ -563,6 +623,29 @@ const AssistantTurnBlock: React.FC<{
   const canTranslateThinking = thinkingSourceTexts.some(
     (text) => text.trim().length > 0 && !isMostlyChinese(text),
   );
+
+  // 一段话题里所有思考内容并成一条，交给顶部那一个「思考过程」块渲染：用户要的是
+  // 「所有思考过程内容放在一个思考过程下面」，而不是每段思考各占一行（2026-09-24）。
+  const mergedThinkingMessage = useMemo<CoworkMessage | null>(() => {
+    if (thinkingMessages.length === 0) return null;
+    const content = thinkingMessages.map((msg) => msg.content).join('\n\n').trim();
+    if (!content) return null;
+    const first = thinkingMessages[0];
+    return {
+      ...first,
+      content,
+      metadata: { ...first.metadata, isStreaming: isStreamingTurn },
+    };
+  }, [thinkingMessages, isStreamingTurn]);
+  // 合并后的译文按段落拼起来：有译文的段落用译文，没有译文（本来就是中文）的
+  // 段落用原文顶上 —— ThinkingBlock 是整块替换显示，缺段就会丢内容。
+  // 翻不翻由外部那颗「译成中文」的开关说了算（externalShowTranslation）。
+  const mergedThinkingTranslation = useMemo(() => {
+    if (thinkingMessages.length === 0) return null;
+    return thinkingMessages
+      .map((msg, index) => thinkingTranslations[msg.id] ?? thinkingSourceTexts[index] ?? msg.content)
+      .join('\n\n');
+  }, [thinkingMessages, thinkingTranslations, thinkingSourceTexts]);
 
   const handleTranslateThinking = async () => {
     if (isTranslatingThinking || !canTranslateThinking) return;
@@ -599,44 +682,40 @@ const AssistantTurnBlock: React.FC<{
     }
   };
 
+  // 这颗按钮由顶部耗时行（AssistantTurnHeader 的 action）承接，与「已处理 / 已完成」
+  // 同一行展示；headerAgent 缺省时兜底渲染在内容区顶部，免得按钮凭空消失。
   const thinkingTranslateAction = canTranslateThinking ? (
-    <div className="flex items-center justify-end">
-      <button
-        type="button"
-        onClick={handleTranslateThinking}
-        className="inline-flex items-center gap-1 text-xs font-medium text-secondary/80 hover:text-foreground transition-colors px-1.5 py-1 rounded hover:bg-surface-raised/60"
-      >
-        {isTranslatingThinking ? (
-          <span className="px-1.5 py-1 animate-pulse">{i18nService.t('thinkingTranslating')}</span>
-        ) : showThinkingTranslation ? (
-          i18nService.t('thinkingShowOriginal')
-        ) : (
-          <>
-            <LanguageIcon className="h-3 w-3" />
-            {i18nService.t('thinkingTranslate')}
-          </>
-        )}
-      </button>
-    </div>
+    <button
+      type="button"
+      onClick={handleTranslateThinking}
+      className="inline-flex items-center gap-1 text-xs font-medium text-secondary/80 hover:text-foreground transition-colors px-1.5 py-1 rounded hover:bg-surface-raised/60"
+    >
+      {isTranslatingThinking ? (
+        <span className="px-1.5 py-1 animate-pulse">{i18nService.t('thinkingTranslating')}</span>
+      ) : showThinkingTranslation ? (
+        i18nService.t('thinkingShowOriginal')
+      ) : (
+        <>
+          <LanguageIcon className="h-3 w-3" />
+          {i18nService.t('thinkingTranslate')}
+        </>
+      )}
+    </button>
   ) : null;
-  const displayChunks = useMemo(
-    () => chunkConsolidatedItemsForDisplay(consolidatedItems),
+  // 思考项不再各占一行 —— 全部并进顶部那一个「思考过程」块（2026-09-24 用户
+  // 要求），所以先从渲染列表里剔除，剩下的（工具调用 / 评论 / 正文 / 系统消息）
+  // 照旧按活动阶段分组、照旧按原顺序渲染。
+  const renderItems = useMemo(
+    () => consolidatedItems.filter((item) => !(
+      item.type === 'assistant' && item.message.metadata?.isThinking === true
+    )),
     [consolidatedItems],
   );
-  // 「深度思考」折叠组（只含思考项）不在原位置渲染 —— 它要落在本轮正文与底部
-  // meta 行（复制 / 分叉 / 模型名 / 时间）之间，由承接消息的 belowContentSlot 输出。
-  const indexedChunks = displayChunks.map((chunk, index) => ({ chunk, index }));
-  const isThoughtGroupChunk = (chunk: typeof displayChunks[number]): boolean => (
-    chunk.kind === 'activity_group'
-    && getActivityGroupHeaderLabel(chunk.entries.map((entry) => entry.item))
-      === i18nService.t('coworkActivityThoughtProcess')
+  const displayChunks = useMemo(
+    () => chunkConsolidatedItemsForDisplay(renderItems),
+    [renderItems],
   );
-  const inlineChunks = indexedChunks.filter(({ chunk }) => !isThoughtGroupChunk(chunk));
-  const thoughtGroupChunks = indexedChunks.flatMap(({ chunk, index }) => (
-    isThoughtGroupChunk(chunk) && chunk.kind === 'activity_group' ? [{ chunk, index }] : []
-  ));
-  // 渲染期标记：思考组只被一条消息承接；没有消息承接时兜底渲染在内容末尾。
-  let thoughtGroupSettled = false;
+  const inlineChunks = displayChunks.map((chunk, index) => ({ chunk, index }));
   const activityMessages = useMemo(() => consolidatedItems.flatMap((item) => (
     item.type === 'tool_group'
       ? [item.group.toolUse, ...(item.group.toolResult ? [item.group.toolResult] : [])]
@@ -865,18 +944,10 @@ const AssistantTurnBlock: React.FC<{
     }
 
     if (item.type === 'assistant') {
+      // 思考项已从 renderItems 里剔除、统一由顶部那个「思考过程」合并块输出，
+      // 这里只兜底：真漏进来一条也不再单独渲染，免得同一段思考出现两次。
       if (item.message.metadata?.isThinking) {
-        return (
-          <ThinkingBlock
-            key={item.message.id}
-            message={item.message}
-            mapDisplayText={mapDisplayText}
-            compact={options.compact}
-            // 译文由本节那颗「译成中文」统一下发（见 thinkingTranslateAction）
-            externalTranslation={thinkingTranslations[item.message.id] ?? null}
-            externalShowTranslation={showThinkingTranslation}
-          />
-        );
+        return null;
       }
 
       if (isDuplicateGeneratedVideoAssistantMessage(item.message, videoPathArtifacts)) {
@@ -923,7 +994,6 @@ const AssistantTurnBlock: React.FC<{
             planConfirmationMessageId={planConfirmationMessageId}
             onConfirmPlan={onConfirmPlan}
             onAdjustPlan={onAdjustPlan}
-            belowContentSlot={isLastAssistant ? takeThoughtGroupSlot() : undefined}
             deferMeta={defersMeta}
           />
         )
@@ -977,27 +1047,51 @@ const AssistantTurnBlock: React.FC<{
       renderEntry={(entry, options) => renderConversationItem(
         entry.item,
         entry.index,
-        consolidatedItems,
+        renderItems,
         options,
       )}
     />
   );
 
-  /** 交出「深度思考」组（只交一次）；没有消息承接时返回 null，由末尾兜底渲染。 */
-  const takeThoughtGroupSlot = (): React.ReactNode => {
-    if (thoughtGroupSettled || thoughtGroupChunks.length === 0) return null;
-    thoughtGroupSettled = true;
-    return thoughtGroupChunks.map(({ chunk, index }) => renderActivityGroupChunk(chunk, index));
-  };
+  // 过程区 = 合并后的思考过程块 + 所有活动组（工具调用 / 评论）。跑完自动收起，
+  // 点顶部「已完成 · Xs」这行展开；流式中恒展开。正文、系统消息与产物不受影响。
+  // 折叠入口挂在头像名字下面那行上 —— 没有那行（headerAgent 缺省）时不许折叠，
+  // 否则内容会被收起来却找不到展开的地方。
+  const hasProcessContent = Boolean(mergedThinkingMessage)
+    || displayChunks.some((chunk) => chunk.kind === 'activity_group');
+  const canToggleProcess = Boolean(headerAgent) && !isStreamingTurn && hasProcessContent;
+  const isProcessCollapsed = canToggleProcess && !isProcessExpanded;
+  const showProcessContent = hasProcessContent && !isProcessCollapsed;
+  const mergedThinkingBlock = mergedThinkingMessage ? (
+    <ThinkingBlock
+      message={mergedThinkingMessage}
+      mapDisplayText={mapDisplayText}
+      externalTranslation={mergedThinkingTranslation}
+      externalShowTranslation={showThinkingTranslation}
+    />
+  ) : null;
 
   return (
     <div className={`py-2 ${COWORK_DETAIL_GUTTER_CLASS}`}>
       <div className={COWORK_DETAIL_CONTENT_CLASS}>
         <div className="flex items-start gap-3">
           <div className="flex-1 min-w-0 py-3">
-            {headerAgent && <AssistantTurnHeader agent={headerAgent} processedMs={processedMs} />}
+            {headerAgent ? (
+              <AssistantTurnHeader
+                agent={headerAgent}
+                processedMs={processedMs}
+                isStreaming={isStreamingTurn}
+                isProcessCollapsed={isProcessCollapsed}
+                canToggleProcess={canToggleProcess}
+                onToggleProcess={() => setIsProcessExpanded((value) => !value)}
+                action={thinkingTranslateAction}
+              />
+            ) : null}
             <div className={headerAgent ? 'mt-4 space-y-3' : 'space-y-3'}>
-            {thinkingTranslateAction}
+            {/* 没有头像名字行时耗时行不存在，那颗「译成中文」得自己找地方落。 */}
+            {!headerAgent && thinkingTranslateAction && (
+              <div className="flex items-center justify-end">{thinkingTranslateAction}</div>
+            )}
             {activityTimeline.length > 0 ? (
               <RuntimeActivityTimeline
                 entries={activityTimeline}
@@ -1005,15 +1099,12 @@ const AssistantTurnBlock: React.FC<{
                 placement={RuntimeActivityPlacement.Preparation}
               />
             ) : null}
+            {showProcessContent && mergedThinkingBlock}
             {inlineChunks.map(({ chunk, index: chunkIndex }) => (
-              chunk.kind === 'activity_group' ? (
-                renderActivityGroupChunk(chunk, chunkIndex)
-              ) : renderConversationItem(chunk.item, chunk.index, consolidatedItems)
+              chunk.kind === 'activity_group'
+                ? (showProcessContent ? renderActivityGroupChunk(chunk, chunkIndex) : null)
+                : renderConversationItem(chunk.item, chunk.index, renderItems)
             ))}
-            {/* 没有任何消息承接（例如不显示 meta 行）时，「深度思考」组仍要渲染出来。 */}
-            {!thoughtGroupSettled && thoughtGroupChunks.map(
-              ({ chunk, index }) => renderActivityGroupChunk(chunk, index),
-            )}
             {artifacts && artifacts.length > 0 && (
               <div className="space-y-2 pt-1">
                 <VideoArtifactPathList artifacts={videoPathArtifacts} />

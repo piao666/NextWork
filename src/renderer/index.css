@@ -1354,19 +1354,9 @@ body.model-dropdown-open .draggable {
   color: var(--lobster-primary);
 }
 
-/* 深度思考折叠态标题（设计稿）：PingFang SC、15px、行高 23px、#868686 → 主题次要色
-   （调用处的 dark:text-secondary 与之同值，保留亦无害） */
-.cowork-thinking-collapsed-title {
-  display: flex;
-  align-items: center;
-  font-family: 'PingFang SC', 'Hiragino Sans GB', -apple-system, BlinkMacSystemFont,
-    'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
-  font-size: 15px;
-  font-weight: normal;
-  line-height: 23px;
-  letter-spacing: normal;
-  color: var(--lobster-text-secondary);
-}
+/* 「深度思考」折叠态标题那条 15px/#868686 的独立样式已停用（2026-09-24）：
+   思考过程行改成与步骤条组头同构（16px 图标 + text-sm + 尾部箭头），
+   这里保留注释以免后来者再照着旧设计稿加回去。 */
 
 /* 助手消息底部操作行（设计稿）：PingFang SC、14px、行高 24px、#585858 → 主题次要色。
    覆盖基类 messageMetaClassName 里的 text-[11px]/text-zinc-400（同特异性、本文件在后） */

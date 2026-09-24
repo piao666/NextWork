@@ -163,8 +163,9 @@ const ToolCallGroup: React.FC<{
   initiallyExpanded?: boolean;
   /**
    * 活动组（步骤条）内的紧凑行：只出「已完成 xxx / N 行输出」这一行摘要，
-   * 不给折叠交互 —— 组内只有「思考过程」可收起（2026-09-23 用户定的）。
-   * 对话流里的常规工具行照旧可点开看详情。
+   * 视觉更紧凑。点开同样能看到输入/输出详情 —— 2026-09-24 用户报「说有输出
+   * 但点开看不到数据」，此前这里被写死为只读（isExpanded 恒 false、连箭头都
+   * 不渲染），点了没反应。
    */
   compact?: boolean;
 }> = ({
@@ -190,8 +191,7 @@ const ToolCallGroup: React.FC<{
   const toolInputDisplayRaw = friendlyMediaSummary ?? formatToolInput(rawToolName, toolInput);
   const toolInputDisplay = toolInputDisplayRaw ? mapText(toolInputDisplayRaw) : null;
   const [isExpandedState, setIsExpandedState] = useState(shouldExpandByDefault || initiallyExpanded);
-  // 组内紧凑行恒为收起态，且没有触发展开的入口（chevron 也不渲染）。
-  const isExpanded = !compact && isExpandedState;
+  const isExpanded = isExpandedState;
   const collapsedToolResult = useMemo(
     () => toolResult ? getToolResultCollapsedDisplay(toolResult) : null,
     [toolResult],
@@ -319,14 +319,12 @@ const ToolCallGroup: React.FC<{
           </div>
         )}
       </div>
-      {/* 折叠/展开指示：常规工具行常显、展开时右转 90°；组内紧凑行不收起，不给指示 */}
-      {!compact && (
-        <ChevronRightIcon
-          className={`mt-0.5 h-3 w-3 shrink-0 text-secondary transition-transform duration-200 ${
-            isExpanded ? 'rotate-90' : ''
-          }`}
-        />
-      )}
+      {/* 折叠/展开指示：常显，展开时右转 90° */}
+      <ChevronRightIcon
+        className={`mt-0.5 h-3 w-3 shrink-0 text-secondary transition-transform duration-200 ${
+          isExpanded ? 'rotate-90' : ''
+        }`}
+      />
     </>
   );
 
@@ -335,22 +333,18 @@ const ToolCallGroup: React.FC<{
       {!isLastInSequence && (
         <div className="absolute left-[3.5px] top-[14px] bottom-[-8px] w-px bg-border" />
       )}
-      {compact ? (
-        <div className="w-full flex items-start gap-2 text-left relative z-10">
-          {rowContent}
-        </div>
-      ) : (
-        <button
-          onClick={() => {
-            const nextExpanded = !isExpanded;
-            reportToolToggle(nextExpanded);
-            setIsExpandedState(nextExpanded);
-          }}
-          className="w-full flex items-start gap-2 text-left group relative z-10"
-        >
-          {rowContent}
-        </button>
-      )}
+      {/* 常规行与组内紧凑行只差 group hover 语义，点击行为一致：都能展开详情。 */}
+      <button
+        onClick={() => {
+          const nextExpanded = !isExpanded;
+          reportToolToggle(nextExpanded);
+          setIsExpandedState(nextExpanded);
+        }}
+        className={`w-full flex items-start gap-2 text-left relative z-10 ${compact ? '' : 'group'}`}
+        aria-expanded={isExpanded}
+      >
+        {rowContent}
+      </button>
       {footer && (
         <div className="ml-4 mt-2">
           {footer}

@@ -28,11 +28,6 @@ const AssistantMessageItem: React.FC<{
   onAdjustPlan?: (messageId: string) => void;
   forceSearchExpanded?: boolean;
   /**
-   * 插在正文与底部 meta 行（复制 / 分叉 / 模型名 / 时间）之间 ——
-   * 「深度思考」折叠组要落在正文下面、操作行上面。
-   */
-  belowContentSlot?: React.ReactNode;
-  /**
    * 把 meta 行交给父级渲染（排在整轮结果最后，即产物卡片之后）。
    * 父级用 AssistantMessageMeta 自行渲染，这里就一个都不输出。
    */
@@ -49,7 +44,6 @@ const AssistantMessageItem: React.FC<{
   onConfirmPlan,
   onAdjustPlan,
   forceSearchExpanded = false,
-  belowContentSlot,
   deferMeta = false,
 }) => {
   const [expandedImage, setExpandedImage] = useState<ImagePreviewSource | null>(null);
@@ -105,7 +99,6 @@ const AssistantMessageItem: React.FC<{
               forceExpanded={forceSearchExpanded}
               onImageClick={handleImageClick}
             />
-            {belowContentSlot}
             {showMeta && (
               <AssistantMessageMeta
                 message={message}

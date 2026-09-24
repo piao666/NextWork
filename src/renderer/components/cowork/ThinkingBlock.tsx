@@ -58,10 +58,15 @@ const renderContentWithLinks = (text: string): React.ReactNode => {
   return nodes;
 };
 
+/**
+ * 整轮思考的合并块（2026-09-24 起一个话题只有这一个思考块，各段思考内容
+ * 在 AssistantTurnBlock 里拼成一条再交进来）。外观与步骤条里那些行同构：
+ * 一行「图标 + 思考过程 + 箭头」，没有卡片外框，左边缘跟工具行对齐；
+ * 点这行展开正文，跑完自动收起。
+ */
 const ThinkingBlock: React.FC<{
   message: CoworkMessage;
   mapDisplayText?: (value: string) => string;
-  compact?: boolean;
   /** 回复块级统一下发的译文（那颗「译成中文」在 AssistantTurnBlock）；null = 还没有译文 */
   externalTranslation?: string | null;
   /** 回复块级的「显示原文 / 译成中文」开关 */
@@ -69,7 +74,6 @@ const ThinkingBlock: React.FC<{
 }> = ({
   message,
   mapDisplayText,
-  compact = false,
   externalTranslation = null,
   externalShowTranslation = false,
 }) => {
@@ -107,43 +111,30 @@ const ThinkingBlock: React.FC<{
     : displayContent;
 
   return (
-    <div className={compact ? 'overflow-hidden py-1' : 'rounded-lg border border-border bg-surface-sunken/50 overflow-hidden'}>
-      <div className="flex items-center">
-        <button
-          onClick={handleToggleExpanded}
-          className={`flex flex-1 items-center gap-2 text-left hover:bg-surface-raised/50 transition-colors ${
-            compact ? 'rounded-md pr-1 py-1' : 'px-3 py-2'
+    <div className="overflow-hidden py-1">
+      {/* 行样式与 ActivityGroupBlock 的组头逐项对齐（图标 16px、gap 1.5、text-sm），
+          两行叠在一起时左边缘和文字基线都在同一条线上。 */}
+      <button
+        onClick={handleToggleExpanded}
+        aria-expanded={isExpanded}
+        className="flex max-w-full items-center gap-1.5 text-left group"
+      >
+        <i
+          className="iconfont icon-NW_icon_duihua_shendusikao flex-shrink-0 text-secondary group-hover:text-foreground transition-colors"
+          style={{ fontSize: 16, lineHeight: 1 }}
+          aria-hidden="true"
+        />
+        <span className="min-w-0 truncate text-sm transition-colors text-secondary group-hover:text-foreground">
+          {i18nService.t('reasoning')}
+        </span>
+        <ChevronRightIcon
+          className={`h-3 w-3 text-secondary flex-shrink-0 transition-transform duration-200 ${
+            isExpanded ? 'rotate-90' : ''
           }`}
-        >
-          <i
-            className="iconfont icon-NW_icon_duihua_shendusikao flex-shrink-0 text-secondary"
-            style={{ fontSize: 14, lineHeight: 1 }}
-            aria-hidden="true"
-          />
-          <span className="cowork-thinking-collapsed-title dark:text-secondary">
-            {i18nService.t('reasoning')}
-          </span>
-        </button>
-        <div className="flex items-center gap-1 pr-1.5">
-          {/* 「译成中文」不在这层：整块（一个话题）只有一颗，在 AssistantTurnBlock 里 */}
-          <button
-            type="button"
-            onClick={handleToggleExpanded}
-            aria-label={i18nService.t('reasoning')}
-            className="p-1 rounded transition-colors hover:bg-surface-raised/60"
-          >
-            <ChevronRightIcon
-              className={`h-3 w-3 text-secondary transition-transform duration-200 ${
-                isExpanded ? 'rotate-90' : ''
-              }`}
-            />
-          </button>
-        </div>
-      </div>
+        />
+      </button>
       {isExpanded && (
-        <div className={compact
-          ? 'cowork-scrollbar ml-2 mt-1 max-h-[207px] overflow-y-auto border-l-4 border-border pl-4 pr-3 pb-2'
-          : 'cowork-scrollbar px-3 pb-3 max-h-[207px] overflow-y-auto border-t border-border/50'}>
+        <div className="cowork-scrollbar ml-2 mt-1 max-h-[207px] overflow-y-auto border-l-4 border-border pl-4 pr-3 pb-2">
           <div className="text-xs leading-relaxed text-muted whitespace-pre-wrap pt-2">
             {renderContentWithLinks(renderedContent)}
           </div>
