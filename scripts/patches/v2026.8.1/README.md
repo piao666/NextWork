@@ -144,3 +144,90 @@ of read.`——文案不写死平台命令（引擎跨 macOS/Windows/Linux），
 登记强校验（断言 `read.ts` 含 `const isBinaryPayload = buffer.includes(0);` 与上述文案
 片段）。登记的必要性在于：补丁应用失败时该脚本有一条"双向 dry-run 都失败即静默当已
 应用"的容忍分支，而这里漏修的表现是整轮对话失败，必须让它硬失败而不是被静默吞掉。
+
+## edit 工具 no-op 不再终止整轮（0924）
+
+`openclaw-edit-noop-no-terminate.patch` 修的是「对话任务自动中断」——模型用 `edit` 修
+一处**归一化后看不出差别**的文本时，整轮对话被静默掐断，用户看到任务做一半停了。
+
+复现（2026-09-24 客户机诊断包，任务=生图 + 写 docx）：模型写 `make_docx.js` 时中文正文
+用了 ASCII 双引号，`p("……AI 正从"可选"能力演变为……")` 把 JS 字符串截断，脚本报
+`SyntaxError: missing ) after argument list`。模型判断正确、随即调 `edit` 把这两个 ASCII
+引号改成全角 `“可选”`——**这是修复该 SyntaxError 的正解**。工具却回
+`No changes made to .../make_docx.js. The replacement text is identical to the original.`
+（`details: {changed:false}`），一条 111 字符的收尾语之后本轮结束，docx 从未生成。
+
+机制：`src/agents/sessions/tools/edit-diff.ts:690` 的 `splitNoOpEdits` 用
+`normalizeForFuzzyMatch` 比较 oldText/newText，而该函数经 `foldFuzzyCharacters`
+（`:32-38`）把 smart quotes 折成 ASCII `"`：
+
+```
+"\u201C" → '"'，"\u201D" → '"'
+```
+
+于是 `"可选"` 与 `“可选”` **字面不同、归一后完全相同** → 判为 noOp →
+`realEdits.length === 0`。该分支原本返回
+
+```ts
+return {
+  ...textResult(`No changes made to ${path}. ...`),
+  terminate: true,          // ← 上游 v2026.8.1 原生，非我们引入
+};
+```
+
+而 `terminate: true` 在 runner 侧的语义是「这个工具批次有意结束了本轮」：
+`embedded-agent-runner/run/incomplete-turn-recovery.ts` 的 `resolveSettledToolBatchEvidence`
+据此置 `intentionalTermination`（要求 `stopReason === "toolUse"` 且全部工具
+`terminate === true`），`resolveSettledToolTerminalContinuationInstruction` 随即
+`return null`（`:347`）→ **不生成续跑指令，本轮直接收尾**。
+
+也就是说「这次编辑没产生变化」被升级成了「整个任务结束」。而 noOp 判定本身对中文写作
+是结构性误伤：ASCII 引号与全角引号混用极常见，引号互相转换又恰好是 JS/JSON 字符串里
+最常见的一类修复，命中即中止，不是偶发。
+
+补丁删掉 **两处** `terminate: true`，它们的语义是同一类：
+
+1. `realEdits.length === 0` 的 fuzzy no-op 返回（`edit.ts:450-458`）；
+2. `EditNoChangeError` 的 catch 分支（`edit.ts:529-538`）——`getNoChangeError`
+   （`edit-diff.ts:465`）只在「替换后内容与原文完全相等」时抛，其自带文案就写着
+   `This might indicate an issue with special characters or the text not existing as
+   expected`，即工具自己也不确定改动是否落地。
+
+两处都改成只回报 no-op、让**模型**另选路径（复现会话里模型本来就会改用 write 或引号
+转义），而不是让 **runner** 结束任务。
+
+**刻意不改的**：`splitNoOpEdits` 的 fuzzy noOp 判定本身。它服务于 `edit` 的模糊定位与
+`applyEditsPreservingNormalizedContent`，收紧（例如「引号折叠不算 noOp」）会波及整条
+fuzzy 匹配链，风险远大于收益。**已知限制**：本补丁只是把后果从「整轮终止」降级为
+「本次编辑无效」，模型需自己发现 noOp 并换招；上游 `foldFuzzyCharacters` 对
+U+201C/U+201D/U+201E/U+201F 的折叠仍在。
+
+该补丁已在 `scripts/apply-openclaw-patches.cjs` 的 `v20260801StrongPatchValidators`
+登记强校验：断言两处哨兵注释存在，且以 `forbiddenSnippets: ['terminate: true,']`
+禁止该模式回潮——只断言注释的话，「回退一个分支、留一个分支」这种半吊子改动仍会漏过，
+而它的表现依旧是整轮中断。
+
+**刻意保留的同类出口**：`src/agents/sessions/tools/write.ts:556` 也有一处
+`terminate: true`（`precheck.state === "same"`，文案
+`No changes made to ${path}. The file already has identical content.`），**本补丁不动它**。
+理由是判定方式不同类：`readOriginalWriteState` 做的是**精确逐字节比较**，工具确定无疑
+"文件已经是你要的样子"，此时模型继续对同一文件写同样内容通常意味着它在原地打转，
+终止反而是保护；而 edit 的两处（fuzzy 归一比较、`getNoChangeError`）都是**工具自己
+看不清**改动是否落地，模型有正当的下一步（换改法），终止才是误伤。
+
+### 运行时产物热修（dev 立即生效）
+
+dev 跑的引擎在 `vendor/openclaw-runtime/win-x64/`（`openclaw/dist/` 是同一份 build 的
+复制），四处产物都需要手动热修才能让**当前**会话生效，重启引擎后生效：
+
+| 产物 | 形态 |
+| --- | --- |
+| `openclaw/dist/sessions-CIG6ieyG.js` | 未 minify，`{ changed: false }),\n…terminate: true` |
+| `vendor/openclaw-runtime/win-x64/dist/sessions-CIG6ieyG.js` | 同上 |
+| `vendor/openclaw-runtime/win-x64/dist/worker/worker.mjs` | minified，`{changed:!1}),terminate:!0};` |
+| `vendor/openclaw-runtime/win-x64/gateway-bundle.mjs` | minified，同上 |
+
+两个 minified 产物里 `{changed:!1}),terminate:!0};` 共出现 **3 次**（edit 两处 + write
+一处），热修必须按 edit 独有的文案（`identical to the original.` /
+`produced identical content.`）锚定，否则会误删 write 那处。`gateway.asar` 属发版布局，
+不在此列。
