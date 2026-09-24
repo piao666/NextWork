@@ -141,6 +141,49 @@ interface GatewayRunLogEntry {
   deliveryError?: string;
 }
 
+/**
+ * `cron.runs` 的 limit 在 gateway 侧有硬上限：schema 里写死
+ * `limit: Type.Integer({ minimum: 1, maximum: 200 })`
+ * （openclaw/packages/gateway-protocol/src/schema/cron.ts），超限的请求会被
+ * assertValidParams 判为非法参数直接拒绝 —— 表现就是运行历史整段加载失败。
+ * 所以上层要"一次拿很多条"时必须在 app 侧自己分页，不能把大 limit 透传给 gateway。
+ * 移植自上游 bc9343243。
+ */
+const CRON_RUNS_MIN_PAGE_SIZE = 50;
+const CRON_RUNS_MAX_PAGE_SIZE = 200;
+
+/** 请求条数归一化：非有限值当 0，负数归零，小数向下取整。 */
+function normalizeRunPageNumber(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.floor(value));
+}
+
+/** 单次向 gateway 请求的页大小：不小于下限、不超过 gateway 上限。 */
+function getGatewayRunPageSize(visibleLimit: number): number {
+  if (visibleLimit <= 0) return 0;
+  return Math.min(Math.max(visibleLimit, CRON_RUNS_MIN_PAGE_SIZE), CRON_RUNS_MAX_PAGE_SIZE);
+}
+
+/**
+ * 本次实际请求条数：剩余可见条数决定要多少，但仍受 gateway 上限约束、
+ * 且不低于下限（少于下限时多取一些，避免被本地过滤掉后拿不满）。
+ */
+function getGatewayRunRequestLimit(pageSize: number, remainingVisible: number): number {
+  return Math.min(pageSize, Math.max(remainingVisible, CRON_RUNS_MIN_PAGE_SIZE));
+}
+
+function logGatewayRunPageClamp(
+  scope: 'job' | 'all',
+  requestedLimit: number,
+  visibleOffset: number,
+  pageSize: number,
+): void {
+  if (requestedLimit <= CRON_RUNS_MAX_PAGE_SIZE) return;
+  console.debug(
+    `[CronJobService] paginating ${scope} run history within gateway limit: requestedLimit=${requestedLimit}, offset=${visibleOffset}, gatewayPageSize=${pageSize}.`,
+  );
+}
+
 interface CronJobServiceDeps {
   getGatewayClient: () => GatewayClientLike | null;
   ensureGatewayReady: () => Promise<void>;
@@ -265,8 +308,14 @@ function matchesRunFilter(run: ScheduledTaskRun, filter?: RunFilter): boolean {
       if (Number.isFinite(startMs) && startedAtMs < startMs) return false;
     }
     if (filter?.endDate) {
-      const endMs = new Date(filter.endDate + 'T23:59:59').getTime();
-      if (Number.isFinite(endMs) && startedAtMs > endMs) return false;
+      // 结束日要包含整天：用「次日零点」而不是「当日 23:59:59」。
+      // 后者会漏掉 23:59:59.001–23:59:59.999 之间开始的 run，遇上夏令时切换的
+      // 日子（某天不是 24 小时）还会算歪；setDate 走本地日历进位，两个问题一起解决。
+      // 移植自上游 9aaba1dec。
+      const end = new Date(filter.endDate + 'T00:00:00');
+      end.setDate(end.getDate() + 1);
+      const endMs = end.getTime();
+      if (Number.isFinite(endMs) && startedAtMs >= endMs) return false;
     }
   }
   return true;
@@ -816,6 +865,10 @@ export class CronJobService {
 
   private async listGatewayJobs(params: Record<string, unknown> = {}): Promise<GatewayJob[]> {
     const client = await this.client();
+    // 200 是 cron.list 的 schema 上限（`limit: Integer({ minimum: 1, maximum: 200 })`），
+    // 正好卡满、不能再往上加 —— 超限会被判非法参数整条请求被拒。代价是任务总数超过
+    // 200 时这里只会拿到前 200 条（轮询路径 pollOnce 里的同名调用同理），
+    // 真要支持更多需要像 run history 那样自己分页。
     const result = await client.request<{ jobs?: GatewayJob[] }>('cron.list', {
       includeDisabled: true,
       limit: 200,
@@ -1008,8 +1061,8 @@ export class CronJobService {
     if (job && isInternalScheduledTaskJob(job)) return [];
 
     const client = await this.client();
-    const visibleLimit = Math.max(0, limit);
-    const visibleOffset = Math.max(0, offset);
+    const visibleLimit = normalizeRunPageNumber(limit);
+    const visibleOffset = normalizeRunPageNumber(offset);
     if (visibleLimit === 0) return [];
 
     const targetCount = visibleOffset + visibleLimit;
@@ -1020,13 +1073,15 @@ export class CronJobService {
     }
 
     let rawOffset = 0;
-    const pageSize = Math.max(targetCount, 50);
+    const pageSize = getGatewayRunPageSize(targetCount);
+    logGatewayRunPageClamp('job', targetCount, visibleOffset, pageSize);
 
     while (visibleRuns.length < targetCount) {
+      const requestLimit = getGatewayRunRequestLimit(pageSize, targetCount - visibleRuns.length);
       const result = await client.request<{ entries?: GatewayRunLogEntry[] }>('cron.runs', {
         scope: 'job',
         id: jobId,
-        limit: pageSize,
+        limit: requestLimit,
         offset: rawOffset,
         sortDir: 'desc',
       });
@@ -1041,7 +1096,7 @@ export class CronJobService {
       }
 
       rawOffset += entries.length;
-      if (entries.length < pageSize) break;
+      if (entries.length < requestLimit) break;
     }
 
     return sortRunsByStartedAtDesc(visibleRuns).slice(visibleOffset, visibleOffset + visibleLimit);
@@ -1052,10 +1107,14 @@ export class CronJobService {
     if (job && isInternalScheduledTaskJob(job)) return 0;
 
     const client = await this.client();
+    // limit 不能传 0：cron.runs 的 schema 是
+    // `limit: Type.Integer({ minimum: 1, maximum: 200 })`，0 越界会被
+    // assertValidParams 判非法参数直接拒绝（我们要的只是返回里的 total，
+    // 引擎侧对 limit 也是 clamp 到 [1,200]，传 1 与传 0 拿到的 total 相同）。
     const result = await client.request<{ total?: number }>('cron.runs', {
       scope: 'job',
       id: jobId,
-      limit: 0,
+      limit: 1,
     });
     return typeof result.total === 'number' ? result.total : 0;
   }
@@ -1066,8 +1125,8 @@ export class CronJobService {
     filter?: RunFilter,
   ): Promise<ScheduledTaskRunWithName[]> {
     const client = await this.client();
-    const visibleLimit = Math.max(0, limit);
-    const visibleOffset = Math.max(0, offset);
+    const visibleLimit = normalizeRunPageNumber(limit);
+    const visibleOffset = normalizeRunPageNumber(offset);
     if (visibleLimit === 0) return [];
 
     let jobs: GatewayJob[] = [];
@@ -1097,12 +1156,14 @@ export class CronJobService {
     }
 
     let rawOffset = 0;
-    const pageSize = Math.max(targetCount, 50);
+    const pageSize = getGatewayRunPageSize(targetCount);
+    logGatewayRunPageClamp('all', targetCount, visibleOffset, pageSize);
 
     while (visibleRuns.length < targetCount) {
+      const requestLimit = getGatewayRunRequestLimit(pageSize, targetCount - visibleRuns.length);
       const result = await client.request<{ entries?: GatewayRunLogEntry[] }>('cron.runs', {
         scope: 'all',
-        limit: pageSize,
+        limit: requestLimit,
         offset: rawOffset,
         sortDir: 'desc',
       });
@@ -1125,7 +1186,7 @@ export class CronJobService {
       }
 
       rawOffset += entries.length;
-      if (entries.length < pageSize) break;
+      if (entries.length < requestLimit) break;
     }
 
     return sortRunsByStartedAtDesc(visibleRuns).slice(visibleOffset, visibleOffset + visibleLimit);

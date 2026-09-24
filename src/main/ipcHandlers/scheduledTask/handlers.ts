@@ -344,6 +344,23 @@ async function applyAnnounceDeliveryNormalization(
   await primeAnnounceReplyRoute(context, deps);
 }
 
+/**
+ * 运行历史请求诊断用：把过滤条件压成可直接打印的形状。
+ * 移植自上游 bc9343243 —— 历史加载是"参数越界就整段失败"的路径（见
+ * cronJobService 里 CRON_RUNS_MAX_PAGE_SIZE 的说明），出问题时日志里要能一眼
+ * 看到当时请求的是什么范围。
+ */
+function describeRunFilter(
+  filter?: import('../../../scheduledTask/types').RunFilter,
+): Record<string, string | undefined> | null {
+  if (!filter) return null;
+  return {
+    startDate: filter.startDate,
+    endDate: filter.endDate,
+    status: filter.status,
+  };
+}
+
 /** Whether a job delivers its result into an IM conversation. */
 function isImAnnounceDelivery(delivery: unknown): boolean {
   if (!delivery || typeof delivery !== 'object') return false;
@@ -711,10 +728,28 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
       filter?: import('../../../scheduledTask/types').RunFilter,
     ) => {
       try {
+        console.debug('[ScheduledTask] list job run history request:', JSON.stringify({
+          taskId,
+          limit,
+          offset,
+          filter: describeRunFilter(filter),
+        }));
         const runs = await getCronJobService().listRuns(taskId, limit, offset, filter);
+        console.debug('[ScheduledTask] list job run history result:', JSON.stringify({
+          taskId,
+          limit,
+          offset,
+          returnedCount: runs.length,
+        }));
         return { success: true, runs };
       } catch (error) {
-        console.warn('[ScheduledTask] list job run history failed:', taskId, error);
+        console.warn('[ScheduledTask] list job run history failed:', JSON.stringify({
+          taskId,
+          limit,
+          offset,
+          filter: describeRunFilter(filter),
+          error: error instanceof Error ? error.message : String(error),
+        }));
         return {
           success: false,
           error: error instanceof Error ? error.message : 'Failed to list runs',
@@ -744,13 +779,29 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
       filter?: import('../../../scheduledTask/types').RunFilter,
     ) => {
       try {
+        console.debug('[ScheduledTask] list all run history request:', JSON.stringify({
+          limit,
+          offset,
+          filter: describeRunFilter(filter),
+        }));
         if (!(await ensureScheduledTaskGatewayClient(getOpenClawRuntimeAdapter))) {
+          console.debug('[ScheduledTask] list all run history deferred; gateway is not ready.');
           return { success: true, ready: false, runs: [] };
         }
         const runs = await getCronJobService().listAllRuns(limit, offset, filter);
+        console.debug('[ScheduledTask] list all run history result:', JSON.stringify({
+          limit,
+          offset,
+          returnedCount: runs.length,
+        }));
         return { success: true, ready: true, runs };
       } catch (error) {
-        console.warn('[ScheduledTask] list all run history failed:', error);
+        console.warn('[ScheduledTask] list all run history failed:', JSON.stringify({
+          limit,
+          offset,
+          filter: describeRunFilter(filter),
+          error: error instanceof Error ? error.message : String(error),
+        }));
         return {
           success: false,
           error: error instanceof Error ? error.message : 'Failed to list all runs',
