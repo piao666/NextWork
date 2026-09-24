@@ -9,6 +9,7 @@ import {
   type AgentItemEventData,
 } from "../infra/agent-activity-events.js";
 import { emitAgentEvent } from "../infra/agent-events.js";
+import { markDiagnosticRunProgress } from "../logging/diagnostic-run-activity.js";
 import { extractLiveExecOutput } from "./embedded-agent-subscribe.handlers.tools.results.js";
 import {
   buildCommandItemId,
@@ -71,6 +72,11 @@ export function handleToolExecutionUpdate(
 ) {
   const toolName = normalizeToolPolicyName(evt.toolName);
   const toolCallId = evt.toolCallId;
+  markDiagnosticRunProgress({
+    runId: ctx.params.runId,
+    sessionKey: ctx.params.sessionKey,
+    reason: "tool_call:stream_progress",
+  });
   const hideFromChannelProgress = evt.hideFromChannelProgress === true;
   const partial = evt.partialResult;
   const sanitized = sanitizeToolResult(partial);

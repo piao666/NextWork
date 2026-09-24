@@ -8,6 +8,10 @@ import {
   onAgentEvent as registerAgentEventListener,
   resetAgentEventsForTest,
 } from "../infra/agent-events.js";
+import {
+  getDiagnosticSessionActivitySnapshot,
+  resetDiagnosticRunActivityForTest,
+} from "../logging/diagnostic-run-activity.js";
 import { setActivePluginRegistry } from "../plugins/runtime.js";
 import { createChannelTestPluginBase, createTestRegistry } from "../test-utils/channel-plugins.js";
 import { createTestAdmittedRunContext } from "./admitted-run-context.test-support.js";
@@ -3205,6 +3209,25 @@ describe("handleToolExecutionEnd exec approval prompts", () => {
 });
 
 describe("handleToolExecutionEnd derived tool events", () => {
+  it("records streamed tool updates as diagnostic run progress", () => {
+    resetDiagnosticRunActivityForTest();
+    const { ctx } = createTestContext();
+
+    updateTool(ctx, {
+      toolName: "custom_fetcher",
+      toolCallId: "tool-diagnostic-progress",
+      partialResult: { status: "polling" },
+    });
+
+    expect(
+      getDiagnosticSessionActivitySnapshot({
+        sessionId: ctx.params.sessionId,
+        sessionKey: ctx.params.sessionKey,
+      }),
+    ).toMatchObject({ lastProgressReason: "tool_call:stream_progress" });
+    resetDiagnosticRunActivityForTest();
+  });
+
   it("surfaces typed public tool progress for any non-exec tool", () => {
     resetAgentEventsForTest();
     const events: Array<{ stream?: string; data?: Record<string, unknown> }> = [];

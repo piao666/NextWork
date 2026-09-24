@@ -24,7 +24,9 @@ export async function resolveCronSkillsSnapshot(params: {
   }
 
   const runtime = await loadSkillsSnapshotRuntime();
-  const skillFilter = runtime.resolveEffectiveAgentSkillFilter(params.config, params.agentId);
+  const configuredSkillFilter = runtime.resolveEffectiveAgentSkillFilter(params.config, params.agentId);
+  const skillFilter = configuredSkillFilter ??
+    (process.env.LOBSTERAI_SKILLS_ON_DEMAND === "1" ? [] : undefined);
   const nodeSkills = runtime.resolveNodeExecEligibility({
     cfg: params.config,
     agentId: params.agentId,

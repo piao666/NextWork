@@ -38,6 +38,31 @@ describe("resolveCronSkillsSnapshot", () => {
     });
   });
 
+  it("uses an empty filter for on-demand cron runs without an agent skill allowlist", async () => {
+    const previous = process.env.LOBSTERAI_SKILLS_ON_DEMAND;
+    process.env.LOBSTERAI_SKILLS_ON_DEMAND = "1";
+    try {
+      await resolveCronSkillsSnapshot({
+        workspaceDir: "/tmp/workspace",
+        config: {} as never,
+        agentId: "main",
+        isFastTestEnv: false,
+      });
+
+      expect(resolveReusableWorkspaceSkillSnapshotMock).toHaveBeenCalledOnce();
+      expect(resolveReusableWorkspaceSkillSnapshotMock.mock.calls[0]?.[0]).toHaveProperty(
+        "skillFilter",
+        [],
+      );
+    } finally {
+      if (previous === undefined) {
+        delete process.env.LOBSTERAI_SKILLS_ON_DEMAND;
+      } else {
+        process.env.LOBSTERAI_SKILLS_ON_DEMAND = previous;
+      }
+    }
+  });
+
   it("refreshes when the cached skill filter changes", async () => {
     resolveEffectiveAgentSkillFilterMock.mockReturnValue(["docs-search", "github"]);
 

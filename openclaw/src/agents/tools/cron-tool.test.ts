@@ -122,6 +122,16 @@ describe("cron tool", () => {
     return call.params;
   }
 
+  it("keeps the minimum one-shot call contract in the compact tool description", () => {
+    const description = createTestCronTool().description.replace(/s+/g, " ").trim().slice(0, 180);
+
+    expect(description).toContain("Required top-level action");
+    expect(description).toContain('action:"add"');
+    expect(description).toContain('schedule:{kind:"at",at:"ISO-8601"}');
+    expect(description).toContain('payload:{kind:"agentTurn",message:"..."}');
+    expect(description).toContain("never use schedule.timestamp");
+  });
+
   it("tells models to keep cron expressions in local wall-clock time for tz", () => {
     const tool = createTestCronTool();
 
