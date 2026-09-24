@@ -1,12 +1,13 @@
 diff --git a/src/agents/tools/cron-tool.test.ts b/src/agents/tools/cron-tool.test.ts
+
 --- a/src/agents/tools/cron-tool.test.ts
 +++ b/src/agents/tools/cron-tool.test.ts
 @@ -122,6 +122,16 @@ describe("cron tool", () => {
      return call.params;
    }
-
+ 
 +  it("keeps the minimum one-shot call contract in the compact tool description", () => {
-+    const description = createTestCronTool().description.replace(/\s+/g, " ").trim().slice(0, 180);
++    const description = createTestCronTool().description.replace(/s+/g, " ").trim().slice(0, 180);
 +
 +    expect(description).toContain("Required top-level action");
 +    expect(description).toContain('action:"add"');
@@ -17,8 +18,9 @@ diff --git a/src/agents/tools/cron-tool.test.ts b/src/agents/tools/cron-tool.tes
 +
    it("tells models to keep cron expressions in local wall-clock time for tz", () => {
      const tool = createTestCronTool();
-
+ 
 diff --git a/src/agents/tools/cron-tool.ts b/src/agents/tools/cron-tool.ts
+
 --- a/src/agents/tools/cron-tool.ts
 +++ b/src/agents/tools/cron-tool.ts
 @@ -181,7 +181,9 @@ function buildCronToolDescription(params: { triggersEnabled: boolean }): string
@@ -29,5 +31,6 @@ diff --git a/src/agents/tools/cron-tool.ts b/src/agents/tools/cron-tool.ts
 +  return `Automations. Required top-level action. One-shot: {action:"add",job:{schedule:{kind:"at",at:"ISO-8601"},payload:{kind:"agentTurn",message:"..."}}}; never use schedule.timestamp.
 +
 +Gateway scheduler: reminders, delayed self-wakeups, loops, recurring work${params.triggersEnabled ? ", event watchers" : ""}. Never exec sleep/poll as timer.
-
+ 
  ACTIONS: status | list [includeDisabled,limit?,offset?] (use nextOffset for the next page) | get jobId | add job | update jobId job (partial: only supplied fields change; null clears) | remove jobId | run jobId (runMode "force"=now) | runs jobId = history | next_check in:"30m" (own paced run only) | wake text mode?:"now"|"next-heartbeat"(default) nudges a caller-owned lane (sessionKey/agentId to pick another).
+ 

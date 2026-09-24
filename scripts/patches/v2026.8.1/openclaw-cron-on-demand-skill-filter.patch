@@ -1,9 +1,10 @@
 diff --git a/src/skills/runtime/cron-snapshot.ts b/src/skills/runtime/cron-snapshot.ts
+
 --- a/src/skills/runtime/cron-snapshot.ts
 +++ b/src/skills/runtime/cron-snapshot.ts
-@@ -22,7 +22,9 @@ export async function resolveCronSkillsSnapshot(params: {
+@@ -24,7 +24,9 @@ export async function resolveCronSkillsSnapshot(params: {
    }
-
+ 
    const runtime = await loadSkillsSnapshotRuntime();
 -  const skillFilter = runtime.resolveEffectiveAgentSkillFilter(params.config, params.agentId);
 +  const configuredSkillFilter = runtime.resolveEffectiveAgentSkillFilter(params.config, params.agentId);
@@ -13,12 +14,13 @@ diff --git a/src/skills/runtime/cron-snapshot.ts b/src/skills/runtime/cron-snaps
      cfg: params.config,
      agentId: params.agentId,
 diff --git a/src/skills/runtime/cron-snapshot.test.ts b/src/skills/runtime/cron-snapshot.test.ts
+
 --- a/src/skills/runtime/cron-snapshot.test.ts
 +++ b/src/skills/runtime/cron-snapshot.test.ts
-@@ -34,6 +34,31 @@ describe("resolveCronSkillsSnapshot", () => {
+@@ -38,6 +38,31 @@ describe("resolveCronSkillsSnapshot", () => {
      });
    });
-
+ 
 +  it("uses an empty filter for on-demand cron runs without an agent skill allowlist", async () => {
 +    const previous = process.env.LOBSTERAI_SKILLS_ON_DEMAND;
 +    process.env.LOBSTERAI_SKILLS_ON_DEMAND = "1";
@@ -46,3 +48,4 @@ diff --git a/src/skills/runtime/cron-snapshot.test.ts b/src/skills/runtime/cron-
 +
    it("refreshes when the cached skill filter changes", async () => {
      resolveEffectiveAgentSkillFilterMock.mockReturnValue(["docs-search", "github"]);
+ 
