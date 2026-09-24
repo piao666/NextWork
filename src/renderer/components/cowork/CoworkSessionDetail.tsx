@@ -31,7 +31,6 @@ import {
   CoworkActivityStage,
   CoworkOnboardingMessageKind,
 } from '../../../shared/cowork/constants';
-import { formatCoworkRawErrorDetailText } from '../../../shared/cowork/errorDetail';
 import { CoworkGoalStatus } from '../../../shared/cowork/goal';
 import type { CoworkImageAttachmentPreview } from '../../../shared/cowork/imageAttachments';
 import {
@@ -132,7 +131,6 @@ import {
 import type { MediaAttachmentRef } from '../../types/mediaGeneration';
 import { localizeEngineFallbackAssistantText } from '../../services/coworkErrorDisplay';
 import { sanitizeUserVisibleBrandText } from '../../utils/brandSanitizer';
-import { resolveOpenClawModelRef } from '../../utils/openclawModelRef';
 import { parseUserMessageForDisplay } from '../../utils/userMessageDisplay';
 import {
   AgentBrowserInAppPanel,
@@ -4986,54 +4984,18 @@ if (isAgentBrowserPreviewTabOpen) {
   const handleModelSwitchResult = useCallback((result: 'succeeded' | 'failed') => {
     setModelSwitchFailed(result === 'failed');
   }, []);
-  // 模型选择器下面那行红字的判据（与 CoworkPromptInput 的 hasInvalidExplicitModel
-  // 同规则）：会话显式选的模型在可用模型列表里解析不出来。这里独立算一次，好让
-  // 输入框上面的 warning 能在「还没等到对话报错」的时候先弹出来。
-  const availableModels = useSelector((state: RootState) => state.model.availableModels);
-  const modelUnavailableError = useMemo(() => {
-    const override = currentSession?.modelOverride?.trim() ?? '';
-    if (!override || resolveOpenClawModelRef(override, availableModels)) return null;
-    // 重试要发的内容：优先用输入框里的草稿（handleRetryActiveError 负责），
-    // 草稿为空时回落到这里——出错前最近一条有内容的用户消息。
-    const lastUserMessage = [...(messages ?? [])].reverse().find(
-      message => message.type === 'user' && Boolean(message.content?.trim()),
-    );
-    // 转录里同一次失败留下的错误消息（CoworkPromptInput 落的 isError 消息）照样
-    // 归这条错误条管：技术详情、副标题从那里取，对话流里那些重复的错误卡片也由
-    // 它收掉。**不能写死空值** —— 那会让这条本地态提示变成「对话流里错误卡片照
-    // 样重复、点开技术详情却什么都没有」的空壳（2026-09-23 用户实测）。
-    const fromTranscript = resolveActiveCoworkError(messages, currentSession?.status);
-    return {
-      messageId: 'model-unavailable',
-      title: i18nService.t('agentModelInvalidHint'),
-      detailLine: fromTranscript?.detailLine ?? null,
-      // 转录里没有错误消息（warning 是模型列表判据先弹的）时，也要有一份自己的
-      // 详情兜底 —— 「技术详情」这个折叠项是错误条的标准件，不能因为这次失败的
-      // 痕迹还没落进转录就整个消失（2026-09-23 用户反复反馈的就是这条）。
-      detailText: fromTranscript?.detailText
-        || formatCoworkRawErrorDetailText(`model not allowed: ${override}`)
-        || null,
-      suppressedMessageIds: fromTranscript?.suppressedMessageIds ?? [],
-      retryPrompt: lastUserMessage?.content?.trim() || null,
-      retryPayload: {
-        skillIds: lastUserMessage?.metadata?.skillIds,
-        kitIds: lastUserMessage?.metadata?.kitIds,
-        imageAttachments: lastUserMessage?.metadata?.imageAttachments,
-        selectedTextSnippets: lastUserMessage?.metadata?.selectedTextSnippets,
-        browserAnnotations: lastUserMessage?.metadata?.browserAnnotations,
-      },
-    };
-  }, [availableModels, currentSession?.modelOverride, currentSession?.status, messages]);
   const activeError = useMemo(() => {
-    // 模型选择器下面那行红字（当前模型已不可用）一出现，输入框上面的 warning 就
-    // 要跟着展示 —— 不等对话里先落一条错误消息（2026-09-22 用户要求：模型列表
-    // 这块报错，warning 就得弹，而不是等对话报错）。这条是常驻的：模型不可用期间
-    // 一直在，重试也收不掉，因为问题还没解决。
-    if (modelUnavailableError) return modelUnavailableError;
+    // 2026-09-24 用户要求：输入框上方这条 warning 只在「对话过程中真的报错」时展示。
+    // 这里原先还有一份独立的本地判据 —— 会话 override 在 availableModels 里解析不
+    // 出来就先弹「当前模型已不可用，请重新选择」（2026-09-22 用户要求，重试也收不掉
+    // 的常驻条）。但它在模型列表还没返回时必然命中：列表未就绪时
+    // resolveOpenClawModelRef 一定返回 null（见 utils/openclawModelRef 的
+    // launch-noise 说明），于是模型好端端的就弹卡片。判据已删 —— warning 一律由
+    // 转录里本轮落下的报错消息驱动（resolveActiveCoworkError）。
     const resolved = resolveActiveCoworkError(messages, currentSession?.status);
     if (resolved && resolved.messageId === dismissedErrorMessageId) return null;
     return resolved;
-  }, [currentSession?.status, dismissedErrorMessageId, messages, modelUnavailableError]);
+  }, [currentSession?.status, dismissedErrorMessageId, messages]);
   // 对话流里要被错误条收掉的那些错误消息（尾部连着挂的一组，不止一条），查表用。
   const suppressedErrorIds = useMemo(
     () => new Set(activeError?.suppressedMessageIds ?? []),
