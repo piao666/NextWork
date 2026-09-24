@@ -2501,6 +2501,11 @@ const getStore = (): SqliteStore => {
 const getOpenClawEngineManager = (): OpenClawEngineManager => {
   if (!openClawEngineManager) {
     openClawEngineManager = new OpenClawEngineManager();
+    // 让 fork 自己保证注入给网关的密钥集合是最新的（惰性求值，创建时只登记）。
+    // 见 OpenClawEngineManager.setSecretEnvVarsProvider 的注释：任何抢在首次
+    // 配置同步之前拉起引擎的调用，都不该 fork 出一个缺密钥的网关——那会让紧随
+    // 其后的同步判定 envChanged，把刚 ready 的进程整杀重启。
+    openClawEngineManager.setSecretEnvVarsProvider(() => getOpenClawConfigSync().collectSecretEnvVars());
   }
   return openClawEngineManager;
 };

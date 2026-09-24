@@ -9,6 +9,7 @@ export interface SkillHandlerDeps {
   getSkillStoreUrl: () => string;
   getOpenClawRuntimeAdapter: () => {
     connectGatewayIfNeeded: () => Promise<void>;
+    getEngineStatusSnapshot: () => { phase: string };
     getGatewayClient: () => {
       request: <T = Record<string, unknown>>(
         method: string,
@@ -215,6 +216,19 @@ export function registerSkillHandlers(deps: SkillHandlerDeps): void {
       const adapter = getOpenClawRuntimeAdapter();
       if (!adapter) {
         return { success: false, error: 'OpenClaw runtime not available' };
+      }
+      // 引擎就绪闸（2026-09-24）：本 IPC 过去无条件 connectGatewayIfNeeded，而渲染层
+      // App 一挂载就会调它——于是网关被 fork 在主进程 startup 配置同步之前，那一炮缺
+      // openclaw.json 引用的密钥，同步一到就判 envChanged 把刚 ready 的网关整杀重启
+      // （冷启动实测多出一次完整引擎启动）。未就绪时报 not-ready，渲染层改为订阅引擎
+      // 状态、running 后再来刷新（见 renderer/App.tsx 同名注释）。
+      //
+      // 只认 running：引擎构造完就处于 ready（"运行时组件在位"，网关尚未 fork），
+      // 放行它等于闸门形同虚设——这是本 IPC 最早的那一炮，正是要挡的场景。
+      // 与 ipcHandlers/scheduledTask/handlers.ts 的同名判据保持一致。
+      const phase = adapter.getEngineStatusSnapshot().phase;
+      if (phase !== 'running') {
+        return { success: false, error: 'engine-not-ready' };
       }
       await adapter.connectGatewayIfNeeded();
       const client = adapter.getGatewayClient();

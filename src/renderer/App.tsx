@@ -256,13 +256,33 @@ const initPassRunningRef = useRef(false);
       if (isActive) dispatch(setSkills(skills));
     };
 
-    void window.electron.skills.refreshPluginSkillIds()
-      .catch(() => undefined)
-      .then(refreshSkills);
+    // 插件技能 id 不再在启动期就发（2026-09-24）：这个 IPC 要经网关查 skills.status，
+    // 而它过去跟着 App 挂载走 —— 网关因此抢在主进程 startup 配置同步之前被 fork，
+    // 那一炮缺 openclaw.json 引用的密钥，紧随其后的同步必判 envChanged，把刚 ready 的
+    // 网关整杀重启（冷启动实测白丢一整次引擎启动）。现在本地技能列表先出，等引擎
+    // running 后再补刷一次（引擎重启后会再补一次）；上游 2026.9.23 main 也已把同一个
+    // 调用从启动路径挪走（放进技能管理面板，用户打开时才查）。主进程侧另有同名闸。
+    void refreshSkills();
+    let wasEngineReady = false;
+    const unsubscribeEngineStatus = coworkService.onOpenClawEngineStatus((status) => {
+      // 只认 running：引擎构造完就是 ready（运行时组件在位，网关还没 fork），那时
+      // 主进程的闸会拒掉这次刷新。
+      const engineReady = status?.phase === 'running';
+      if (!engineReady) {
+        wasEngineReady = false;
+        return;
+      }
+      if (wasEngineReady) return;
+      wasEngineReady = true;
+      void window.electron.skills.refreshPluginSkillIds()
+        .catch(() => undefined)
+        .then(refreshSkills);
+    });
     const unsubscribe = skillService.onSkillsChanged(() => { void refreshSkills(); });
     return () => {
       isActive = false;
       unsubscribe();
+      unsubscribeEngineStatus();
     };
   }, [dispatch]);
 

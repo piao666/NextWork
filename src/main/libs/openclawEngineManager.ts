@@ -469,6 +469,7 @@ export class OpenClawEngineManager extends EventEmitter {
   private stopGatewayPromise: Promise<void> | null = null;
   private restartGatewayPromise: Promise<OpenClawEngineStatus> | null = null;
   private secretEnvVars: Record<string, string> = {};
+  private secretEnvVarsProvider?: () => Record<string, string>;
   private gatewaySpawnedAt: number | null = null;
   private gatewayLogPrunedDateKey: string | null = null;
   /** 最近一次网关真正 ready 的时间戳（ready 之后的自愿退出不按启动崩溃计数）。 */
@@ -545,6 +546,44 @@ export class OpenClawEngineManager extends EventEmitter {
   /** Return the current secret env vars snapshot (for change detection). */
   getSecretEnvVars(): Record<string, string> {
     return this.secretEnvVars;
+  }
+
+  /**
+   * Register a lazy source for the secret env vars injected into the gateway.
+   *
+   * Why: `secretEnvVars` is only ever written by the config sync in main.ts. Any
+   * caller that forks the gateway *before* the first sync of the session (the
+   * renderer's own startup IPC used to do exactly that) therefore spawned a
+   * gateway without the `${VAR}` values openclaw.json references — the sync that
+   * followed a few seconds later saw every referenced name as "added" and killed
+   * the just-ready process for a full hard restart (2026-09-24 cold-start log:
+   * spawn#1 → HARD RESTART → spawn#2, 13s+ of a wasted engine boot, on every
+   * cold start). Having the fork itself refresh the set makes the first spawn
+   * carry the current values no matter who asks for it, so the sync diff is
+   * empty and no restart is needed.
+   */
+  setSecretEnvVarsProvider(provider: () => Record<string, string>): void {
+    this.secretEnvVarsProvider = provider;
+  }
+
+  /**
+   * Refresh the injected secret env vars right before forking. Best-effort: a
+   * provider failure keeps the previous snapshot, which is the pre-2026-09-24
+   * behaviour.
+   */
+  private refreshSecretEnvVarsFromProvider(): void {
+    if (!this.secretEnvVarsProvider) return;
+    try {
+      const next = this.secretEnvVarsProvider();
+      if (JSON.stringify(next) === JSON.stringify(this.secretEnvVars)) return;
+      const added = Object.keys(next).filter((key) => !(key in this.secretEnvVars));
+      console.log(
+        `[OpenClaw] pre-fork secret env refresh: ${added.length ? `added ${added.join(', ')}` : 'values updated'} (${Object.keys(next).length} vars)`,
+      );
+      this.secretEnvVars = next;
+    } catch (error) {
+      console.warn('[OpenClaw] pre-fork secret env refresh failed (keeping previous snapshot):', error);
+    }
   }
 
   override on<U extends keyof OpenClawEngineManagerEvents>(
@@ -1119,7 +1158,7 @@ export class OpenClawEngineManager extends EventEmitter {
       const port = this.gatewayPort ?? this.readGatewayPort();
       if (port) {
         this.gatewayPort = port;
-        const startupReady = await this.isGatewayStartupReady(port);
+        const startupReady = await this.isGatewayStartupReady(port, true);
         if (this.shutdownRequested || this.gatewayProcess !== existingChild) return this.getStatus();
         console.log(`[OpenClaw] startGateway: existing process startup check (${elapsed()}), ready=${startupReady}`);
         if (startupReady) {
@@ -1140,13 +1179,23 @@ export class OpenClawEngineManager extends EventEmitter {
         if (this.shutdownRequested || this.gatewayProcess !== existingChild) return this.getStatus();
         console.log(`[OpenClaw] startGateway: existing process liveness check (${elapsed()}), live=${live}`);
         if (live) {
-          this.setStatus({
-            phase: 'starting',
-            version: this.desiredVersion,
-            progressPercent: 10,
-            message: 'Starting OpenClaw gateway...',
-            canRetry: false,
-          });
+          // 探针在一次配置热投递/插件加载期间慢一拍，不等于这个进程进入了新的
+          // 启动生命周期。原先无条件把 phase 打回 starting，UI 的等待面板（渲染层
+          // 挂在 phase==='starting' 上）就会为一个已经在跑的 gateway 重新弹出——
+          // 2026-09-24 冷启动实测第三次 loading 就是这么来的：网关主线程正被
+          // dingtalk channel(2.6s)+model-runtime sidecar(5.9s) 占着，1.5s 的超时探针
+          // 必然失败，而同一进程 1.6 秒前刚被判定 ready。上游 2026.9.23 main 同款处理
+          // （"do not reopen the startup overlay for a generation that was already
+          // running"）：只有当前不是 running 才置 starting，其余情形静默续等。
+          if (this.status.phase !== 'running') {
+            this.setStatus({
+              phase: 'starting',
+              version: this.desiredVersion,
+              progressPercent: 10,
+              message: 'Starting OpenClaw gateway...',
+              canRetry: false,
+            });
+          }
           const ready = await this.waitForGatewayReady(port, GATEWAY_BOOT_TIMEOUT_MS);
           if (this.shutdownRequested || this.gatewayProcess !== existingChild) return this.getStatus();
           console.log(`[OpenClaw] startGateway: existing process startup wait (${elapsed()}), ready=${ready}`);
@@ -1170,6 +1219,15 @@ export class OpenClawEngineManager extends EventEmitter {
         console.warn(`${gwDiagTs()} startGateway: existing process alive but port unknown, stopping it (${elapsed()})`);
       }
 
+      // 走到这里说明真要杀进程重来：先把状态显式置回 starting，别让 UI 停在
+      // running 上看着一个正在被停掉的网关（上游 2026.9.23 main 同款）。
+      this.setStatus({
+        phase: 'starting',
+        version: this.desiredVersion,
+        progressPercent: 10,
+        message: 'Starting OpenClaw gateway...',
+        canRetry: false,
+      });
       await this.stopGatewayProcess(existingChild);
       if (this.shutdownRequested) return this.getStatus();
       if (this.gatewayProcess === existingChild) this.gatewayProcess = null;
@@ -1214,6 +1272,11 @@ export class OpenClawEngineManager extends EventEmitter {
     // that blocks every new gateway for OpenClaw's 30s staleness window.
     this.cleanupStaleGatewayLocksSafely('pre-spawn');
     console.log(`[OpenClaw] startGateway: pre-fork setup done (${elapsed()})`);
+
+    // 密钥集合在这个进程 fork 之前对齐到最新（见 setSecretEnvVarsProvider 注释）：
+    // 谁先拉起引擎都不会 fork 出一个拿不到 `${VAR}` 值的网关，随后的配置同步
+    // 也就不会因 envChanged 把这个刚起来的进程整杀重启。
+    this.refreshSecretEnvVarsFromProvider();
 
     this.setStatus({
       phase: 'starting',
