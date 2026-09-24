@@ -86,8 +86,12 @@ test('errorDetail 拼成一行技术摘要', () => {
     }),
   ]);
 
-  expect(result?.detailLine).toBe('deepseek-v4-pro-0813 | 模型不可用: deepseek-v4-pro');
-  expect(result?.detailText).toContain('服务端返回: 模型不可用: deepseek-v4-pro');
+  expect(result?.detailLine).toBe(
+    'deepseek-v4-pro-0813 | 当前模型已不可用，请重新选择: deepseek-v4-pro',
+  );
+  expect(result?.detailText).toContain(
+    '服务端返回: 当前模型已不可用，请重新选择: deepseek-v4-pro',
+  );
 });
 
 test('没有 errorDetail 时技术摘要为空且详情回落到原始错误', () => {

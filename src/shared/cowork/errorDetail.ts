@@ -175,7 +175,10 @@ const COWORK_ERROR_DETAIL_VALUE_ZH: Record<string, string> = {
   'auth-error': '鉴权失败',
   'network-error': '网络错误',
   'invalid-request': '请求不合法',
-  'model-unavailable': '模型不可用',
+  // 「模型不可用」在详情里不是个合格的说法 —— 用户要的是动作。统一到模型选择器
+  // 下面那句 agentModelInvalidHint（同一个模型问题，界面上只有一种说法，
+  // 2026-09-24 用户要求）。
+  'model-unavailable': '当前模型已不可用，请重新选择',
 };
 
 /**
@@ -184,7 +187,10 @@ const COWORK_ERROR_DETAIL_VALUE_ZH: Record<string, string> = {
  * 服务商标识这类技术标识原样保留。
  */
 const COWORK_ERROR_DETAIL_TEXT_ZH: Array<[RegExp, string]> = [
-  [/\bmodel not allowed\b/gi, '模型不可用'],
+  // 同 COWORK_ERROR_DETAIL_VALUE_ZH 里的 'model-unavailable'：详情里出现「模型
+  // 不可用」这几个字的地方一律给完整说法，冒号后仍保留服务商/模型标识
+  //（`原始错误: 当前模型已不可用，请重新选择: nextwork-server/qwen3.6-flash`）。
+  [/\bmodel not allowed\b/gi, '当前模型已不可用，请重新选择'],
   [/\bmodel not found\b/gi, '模型不存在'],
   [/\bno such model\b/gi, '模型不存在'],
   [/\brate limit exceeded\b/gi, '触发频率限制'],

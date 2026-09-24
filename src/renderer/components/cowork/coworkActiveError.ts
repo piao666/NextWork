@@ -1,4 +1,8 @@
-import { classifyErrorKey } from '../../../common/coworkErrorClassify';
+import {
+  classifyErrorKey,
+  CoworkErrorI18nKey,
+  looksLikeLocalizedErrorCopy,
+} from '../../../common/coworkErrorClassify';
 import type { CoworkBrowserAnnotationMessageBatch } from '../../../shared/cowork/browserAnnotations';
 import {
   formatCoworkErrorDetailText,
@@ -87,16 +91,39 @@ const findRetrySourceIndex = (messages: CoworkMessage[], beforeIndex: number): n
   return -1;
 };
 
-const resolveErrorTitle = (message: CoworkMessage): string => {
+/** 一条消息留给用户的错误文本：优先 `metadata.error`，回落正文。 */
+const messageErrorText = (message: CoworkMessage): string => {
   const errorText = typeof message.metadata?.error === 'string' ? message.metadata.error : '';
+  return errorText || message.content;
+};
+
+/**
+ * 一组错误的友好主文案。
+ *
+ * 「模型不可用」压过组内其他任何一条：同一轮里引擎判定 `model not allowed` 之后，
+ * 往往还跟着一条主进程前置校验落下的「套餐模型信息暂不可用」，只按尾部那条取文案的话
+ * 用户看到的就是后者 —— 而真正该做的动作是换模型，跟「刷新后重试」毫无关系
+ *（2026-09-24 用户实证截图）。这里统一到模型选择器下面那句
+ * `agentModelInvalidHint`，同一个模型问题在界面上只有一种说法。
+ */
+const resolveErrorTitle = (group: CoworkMessage[]): string => {
+  if (
+    group.some(
+      entry => classifyErrorKey(messageErrorText(entry)) === CoworkErrorI18nKey.ModelUnavailable,
+    )
+  ) {
+    return sanitizeCoworkErrorBrandText(i18nService.t(CoworkErrorI18nKey.ModelUnavailable));
+  }
+
+  const message = group[group.length - 1];
   const friendly = resolveFriendlyCoworkErrorText({
     content: message.content,
-    error: errorText || undefined,
+    error: typeof message.metadata?.error === 'string' ? message.metadata.error : undefined,
     errorDetail: message.metadata?.errorDetail,
     localizeUnclassified: true,
   });
   if (friendly.trim()) return friendly.trim();
-  const key = classifyErrorKey(errorText || message.content);
+  const key = classifyErrorKey(messageErrorText(message));
   return sanitizeCoworkErrorBrandText(i18nService.t(key ?? 'coworkErrorUnknown'));
 };
 
@@ -116,11 +143,24 @@ const buildErrorDetailLine = (message: CoworkMessage): string | null => {
   return line.length > DETAIL_LINE_MAX_CHARS ? `${line.slice(0, DETAIL_LINE_MAX_CHARS)}…` : line;
 };
 
-const buildErrorDetailText = (message: CoworkMessage): string | null => {
+/**
+ * 一条错误消息的技术详情块。
+ */
+interface ErrorDetailBlock {
+  text: string;
+  /**
+   * 该块只是把我们自己的中文文案当成「原始错误」又摊了一遍 —— 消息上没有结构化
+   * detail，原文本身就是写给用户看的那句话（「套餐模型信息暂不可用，请刷新后重试。」）。
+   * 它已经在错误条标题上出现过，对排查零增量，同一组里另有块可看时不该再复读。
+   */
+  plainCopy: boolean;
+}
+
+const buildErrorDetailText = (message: CoworkMessage): ErrorDetailBlock | null => {
   const detail = parseCoworkErrorDetail(message.metadata?.errorDetail);
   if (detail) {
     const text = formatCoworkErrorDetailText(detail);
-    if (text.trim()) return text;
+    if (text.trim()) return { text, plainCopy: false };
   }
   // 没有结构化详情就回落到原始错误文本 —— 「模型不允许」这类本地落下的错误消息
   // 只有一句 error，不兜底的话错误条上的「技术详情」点开是空的。
@@ -128,7 +168,8 @@ const buildErrorDetailText = (message: CoworkMessage): string | null => {
     ? message.metadata.error
     : message.content;
   const fallback = formatCoworkRawErrorDetailText(rawError);
-  return fallback.trim() ? fallback : null;
+  if (!fallback.trim()) return null;
+  return { text: fallback, plainCopy: looksLikeLocalizedErrorCopy(rawError ?? '') };
 };
 
 /**
@@ -165,14 +206,33 @@ const mergeGroupErrorDetailLine = (group: CoworkMessage[]): string | null => {
  * 一组错误的技术详情全文：逐条格式化后去重拼接。只有尾部那条没有 errorDetail
  * 而更早那条有时（「模型不允许」+「模型请求失败」两连挂就是这个形状），
  * 展开技术详情才不会两手空空。
+ *
+ * 纯文案块（`plainCopy`）只在没有别的块可看时才留最后一条：否则技术详情就成了
+ * 同一句话的复读 —— 2026-09-24 用户实证的「原始错误: 模型不可用: nextwork-server/
+ * qwen3.6-flash」后面又跟一条「原始错误: 套餐模型信息暂不可用，请刷新后重试。」，
+ * 后者是错误条标题，摊在这里没有任何技术信息。
  */
 const mergeGroupErrorDetailText = (group: CoworkMessage[]): string | null => {
-  const blocks: string[] = [];
-  for (const message of group) {
-    const text = buildErrorDetailText(message);
-    if (text && !blocks.includes(text)) blocks.push(text);
+  // 「模型不可用」整组走一句话出口：这一块的原文（`model not allowed:
+  // nextwork-server/qwen3.6-flash`）对用户没有任何用处，摊出来只会在「原始错误:
+  // 模型不可用: xxx」和标题之间来回复读。详情就直接给动作建议，和标题、模型
+  // 选择器下面那句红字三处同款（2026-09-24 用户反复要求）。
+  if (
+    group.some(
+      entry => classifyErrorKey(messageErrorText(entry)) === CoworkErrorI18nKey.ModelUnavailable,
+    )
+  ) {
+    return sanitizeCoworkErrorBrandText(i18nService.t(CoworkErrorI18nKey.ModelUnavailable));
   }
-  return blocks.length > 0 ? blocks.join('\n\n') : null;
+
+  const blocks: ErrorDetailBlock[] = [];
+  for (const message of group) {
+    const block = buildErrorDetailText(message);
+    if (block && !blocks.some(existing => existing.text === block.text)) blocks.push(block);
+  }
+  const informative = blocks.filter(block => !block.plainCopy);
+  const kept = informative.length > 0 ? informative : blocks.slice(-1);
+  return kept.length > 0 ? kept.map(block => block.text).join('\n\n') : null;
 };
 
 /**
@@ -220,7 +280,7 @@ export const resolveActiveCoworkError = (
     const errorGroup = collectTurnErrorGroup(messages, index, retrySourceIndex);
     return {
       messageId: message.id,
-      title: resolveErrorTitle(message),
+      title: resolveErrorTitle(errorGroup),
       detailLine: mergeGroupErrorDetailLine(errorGroup),
       detailText: mergeGroupErrorDetailText(errorGroup),
       suppressedMessageIds: errorGroup.map(grouped => grouped.id),
