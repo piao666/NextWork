@@ -413,6 +413,24 @@ const legacyStrongPatchValidators = {
 };
 
 const v20260801StrongPatchValidators = {
+  'openclaw-edit-noop-no-terminate.patch': [
+    {
+      file: 'src/agents/sessions/tools/edit.ts',
+      snippets: [
+        'LobsterAI: deliberately NOT `terminate: true`.',
+        'That is a reason for the MODEL to try another',
+      ],
+      // `terminate: true` on an edit no-op makes the runner read the tool batch as
+      // an intentional end-of-turn and skip its continuation attempt entirely
+      // (see the comments in edit.ts). The patch removes it from TWO branches —
+      // the fuzzy no-op return and the EditNoChangeError catch. A partial revert
+      // (one branch back, the other left alone) would silently keep aborting runs,
+      // so forbid the pattern outright instead of only asserting the sentinels.
+      // Note: `terminate: true,` with a trailing comma is safe as a probe because
+      // the added comments only ever spell it as `` `terminate: true` ``.
+      forbiddenSnippets: ['terminate: true,'],
+    },
+  ],
   'openclaw-read-binary-guard.patch': [
     {
       file: 'src/agents/sessions/tools/read.ts',

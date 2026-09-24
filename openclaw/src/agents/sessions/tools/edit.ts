@@ -448,12 +448,25 @@ export function createEditToolDefinition(
           realEdits = editSets.realEdits;
           validateNoOpEditTargets(normalizedContent, noOpEdits, realEdits, path);
           if (realEdits.length === 0) {
+            // LobsterAI: deliberately NOT `terminate: true`.
+            //
+            // The runner reads `terminate` as "this tool batch intentionally ended
+            // the turn" — resolveSettledToolBatchEvidence sets intentionalTermination
+            // from it (embedded-agent-runner/run/incomplete-turn-recovery.ts) and the
+            // runner then skips its continuation attempt entirely. But an edit that
+            // the fuzzy no-op check considers unchanged says nothing about whether the
+            // TASK is finished; it only means this particular diff was invisible to
+            // normalizeForFuzzyMatch (which folds smart quotes to ASCII). Real case
+            // (2026-09-24): the model asked to turn ASCII quotes into full-width ones
+            // inside a JS string — a genuine SyntaxError fix — the check called it
+            // identical, and the turn was terminated mid-task with the document never
+            // built. The user sees an "auto-interrupted" run. Report the no-op and let
+            // the model pick another route instead.
             return {
               ...textResult(
                 `No changes made to ${path}. The replacement text is identical to the original.`,
                 { changed: false } satisfies EditToolDetails,
               ),
-              terminate: true,
             };
           }
           const { baseContent, newContent, finalContent } = applyEditsPreservingLineEndings(
@@ -513,14 +526,20 @@ export function createEditToolDefinition(
           if (normalizedError.message.includes(EDIT_MISMATCH_MESSAGE)) {
             throw appendMismatchHint(normalizedError, currentContent);
           }
-          // Terminal no-op: the edit matched but produced identical content.
+          // No-op: the edit matched but produced identical content.
+          //
+          // LobsterAI: deliberately NOT `terminate: true` — same reasoning as the
+          // no-op branch above. `getNoChangeError` fires when the post-replacement
+          // content equals the base (its own message: "This might indicate an issue
+          // with special characters"), i.e. the tool could not tell whether the
+          // requested change landed. That is a reason for the MODEL to try another
+          // route, never a reason for the runner to end the turn.
           if (normalizedError instanceof EditNoChangeError) {
             return {
               ...textResult(
                 `No changes made to ${path}. The replacement produced identical content.`,
                 { changed: false } satisfies EditToolDetails,
               ),
-              terminate: true,
             };
           }
           throw normalizedError;

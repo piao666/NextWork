@@ -554,7 +554,7 @@ describe("edit tool", () => {
     );
   });
 
-  it("returns terminal no-op when oldText equals newText", async () => {
+  it("returns a non-terminal no-op when oldText equals newText", async () => {
     const filePath = await createTempFile("unchanged content\n");
     const tool = createEditTool(tmpDir);
 
@@ -569,7 +569,11 @@ describe("edit tool", () => {
 
     const tc0 = expectDefined(result.content[0], "result.content[0] test invariant");
     expect("text" in tc0 ? tc0.text : "").toContain("No changes made");
-    expect((result as { terminate?: boolean }).terminate).toBe(true);
+    // LobsterAI: deliberately NOT terminal. `terminate: true` makes the runner
+    // treat the batch as an intentional end-of-turn and skip its continuation
+    // attempt, aborting the user's task mid-flight (see the comments in edit.ts).
+    // A no-op edit says nothing about whether the TASK is finished.
+    expect((result as { terminate?: boolean }).terminate).toBeFalsy();
     await expect(fs.readFile(filePath, "utf-8")).resolves.toBe("unchanged content\n");
   });
 
@@ -700,7 +704,10 @@ describe("edit tool", () => {
       undefined,
     );
 
-    expect((result as { terminate?: boolean }).terminate).toBe(true);
+    // LobsterAI: not terminal — a fuzzy no-op must not end the turn (see the
+    // comments in edit.ts; the fuzzy check folds smart quotes, so a genuine
+    // quoting fix can land here).
+    expect((result as { terminate?: boolean }).terminate).toBeFalsy();
     await expect(fs.readFile(filePath, "utf-8")).resolves.toBe("foo\n");
   });
 

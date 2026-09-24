@@ -1,0 +1,92 @@
+diff --git a/src/agents/sessions/tools/edit.test.ts b/src/agents/sessions/tools/edit.test.ts
+index a2e0aed4f..c64986a04 100644
+--- a/src/agents/sessions/tools/edit.test.ts
++++ b/src/agents/sessions/tools/edit.test.ts
+@@ -554,7 +554,7 @@ describe("edit tool", () => {
+     );
+   });
+ 
+-  it("returns terminal no-op when oldText equals newText", async () => {
++  it("returns a non-terminal no-op when oldText equals newText", async () => {
+     const filePath = await createTempFile("unchanged content\n");
+     const tool = createEditTool(tmpDir);
+ 
+@@ -569,7 +569,11 @@ describe("edit tool", () => {
+ 
+     const tc0 = expectDefined(result.content[0], "result.content[0] test invariant");
+     expect("text" in tc0 ? tc0.text : "").toContain("No changes made");
+-    expect((result as { terminate?: boolean }).terminate).toBe(true);
++    // LobsterAI: deliberately NOT terminal. `terminate: true` makes the runner
++    // treat the batch as an intentional end-of-turn and skip its continuation
++    // attempt, aborting the user's task mid-flight (see the comments in edit.ts).
++    // A no-op edit says nothing about whether the TASK is finished.
++    expect((result as { terminate?: boolean }).terminate).toBeFalsy();
+     await expect(fs.readFile(filePath, "utf-8")).resolves.toBe("unchanged content\n");
+   });
+ 
+@@ -700,7 +704,10 @@ describe("edit tool", () => {
+       undefined,
+     );
+ 
+-    expect((result as { terminate?: boolean }).terminate).toBe(true);
++    // LobsterAI: not terminal — a fuzzy no-op must not end the turn (see the
++    // comments in edit.ts; the fuzzy check folds smart quotes, so a genuine
++    // quoting fix can land here).
++    expect((result as { terminate?: boolean }).terminate).toBeFalsy();
+     await expect(fs.readFile(filePath, "utf-8")).resolves.toBe("foo\n");
+   });
+ 
+diff --git a/src/agents/sessions/tools/edit.ts b/src/agents/sessions/tools/edit.ts
+index 659ff7616..8f5e666c7 100644
+--- a/src/agents/sessions/tools/edit.ts
++++ b/src/agents/sessions/tools/edit.ts
+@@ -448,12 +448,25 @@ export function createEditToolDefinition(
+           realEdits = editSets.realEdits;
+           validateNoOpEditTargets(normalizedContent, noOpEdits, realEdits, path);
+           if (realEdits.length === 0) {
++            // LobsterAI: deliberately NOT `terminate: true`.
++            //
++            // The runner reads `terminate` as "this tool batch intentionally ended
++            // the turn" — resolveSettledToolBatchEvidence sets intentionalTermination
++            // from it (embedded-agent-runner/run/incomplete-turn-recovery.ts) and the
++            // runner then skips its continuation attempt entirely. But an edit that
++            // the fuzzy no-op check considers unchanged says nothing about whether the
++            // TASK is finished; it only means this particular diff was invisible to
++            // normalizeForFuzzyMatch (which folds smart quotes to ASCII). Real case
++            // (2026-09-24): the model asked to turn ASCII quotes into full-width ones
++            // inside a JS string — a genuine SyntaxError fix — the check called it
++            // identical, and the turn was terminated mid-task with the document never
++            // built. The user sees an "auto-interrupted" run. Report the no-op and let
++            // the model pick another route instead.
+             return {
+               ...textResult(
+                 `No changes made to ${path}. The replacement text is identical to the original.`,
+                 { changed: false } satisfies EditToolDetails,
+               ),
+-              terminate: true,
+             };
+           }
+           const { baseContent, newContent, finalContent } = applyEditsPreservingLineEndings(
+@@ -513,14 +526,20 @@ export function createEditToolDefinition(
+           if (normalizedError.message.includes(EDIT_MISMATCH_MESSAGE)) {
+             throw appendMismatchHint(normalizedError, currentContent);
+           }
+-          // Terminal no-op: the edit matched but produced identical content.
++          // No-op: the edit matched but produced identical content.
++          //
++          // LobsterAI: deliberately NOT `terminate: true` — same reasoning as the
++          // no-op branch above. `getNoChangeError` fires when the post-replacement
++          // content equals the base (its own message: "This might indicate an issue
++          // with special characters"), i.e. the tool could not tell whether the
++          // requested change landed. That is a reason for the MODEL to try another
++          // route, never a reason for the runner to end the turn.
+           if (normalizedError instanceof EditNoChangeError) {
+             return {
+               ...textResult(
+                 `No changes made to ${path}. The replacement produced identical content.`,
+                 { changed: false } satisfies EditToolDetails,
+               ),
+-              terminate: true,
+             };
+           }
+           throw normalizedError;
