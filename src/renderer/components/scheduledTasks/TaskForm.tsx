@@ -646,7 +646,13 @@ const TaskForm: React.FC<TaskFormProps> = ({
         description: '',
         enabled: true,
         schedule,
-        sessionTarget: SessionTarget.Isolated,
+        // 新建任务跑在它自己的稳定 cron 会话上（main + 不带 sessionKey），历次运行共享上下文；
+        // isolated 会让每轮都在全新的空会话里执行，模型看不到任何历史（0924 报障）。
+        // 编辑时沿用任务原有的目标：这个表单没有这一项，硬写会篡改任务的绑定语义
+        //（isolated + sessionKey 是显式绑定到某个具名会话的任务，不能被抹掉）。
+        ...(mode === 'edit' && task
+          ? { sessionTarget: task.sessionTarget, sessionKey: task.sessionKey }
+          : { sessionTarget: SessionTarget.Main }),
         wakeMode: WakeMode.Now,
         payload,
         delivery:

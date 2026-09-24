@@ -242,6 +242,7 @@ import {
   initCronJobServiceManager,
   initScheduledTaskHelpers,
   migrateScheduledTaskAnnounceJobs,
+  migrateScheduledTaskSessionTargets,
   registerScheduledTaskHandlers,
 } from './ipcHandlers/scheduledTask';
 import { registerSessionDiagnosticsHandlers } from './ipcHandlers/sessionDiagnostics';
@@ -17658,6 +17659,11 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
         }
         void migrateScheduledTaskAnnounceJobs(scheduledTaskHandlerDeps).catch(err => {
           console.warn('[Main] Scheduled task IM announce job migration failed:', err);
+        });
+        // Tasks created before isolated targets were normalized onto their own
+        // cron session would otherwise keep restarting from an empty transcript.
+        void migrateScheduledTaskSessionTargets(scheduledTaskHandlerDeps).catch(err => {
+          console.warn('[Main] Scheduled task session target migration failed:', err);
         });
         // IM bots (dingtalk/feishu/...) connect only AFTER the engine gateway
         // is confirmed running — never contend with engine startup.

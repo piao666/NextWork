@@ -1,6 +1,7 @@
 import { ipcMain } from 'electron';
 
 import {
+  DeliveryChannel as STDeliveryChannel,
   DeliveryMode as STDeliveryMode,
   IpcChannel as ScheduledTaskIpc,
   PayloadKind as STPayloadKind,
@@ -336,6 +337,59 @@ async function applyAnnounceDeliveryNormalization(
   await primeAnnounceReplyRoute(context, deps);
 }
 
+/** Whether a job delivers its result into an IM conversation. */
+function isImAnnounceDelivery(delivery: unknown): boolean {
+  if (!delivery || typeof delivery !== 'object') return false;
+  const record = delivery as { mode?: unknown; channel?: unknown };
+  if (record.mode !== STDeliveryMode.Announce) return false;
+  if (typeof record.channel !== 'string' || !record.channel.trim()) return false;
+  return record.channel !== STDeliveryChannel.Last;
+}
+
+/**
+ * Moves a scheduled task off the isolated per-run session onto its own stable
+ * cron session.
+ *
+ * `isolated` mints a brand-new empty conversation for every run
+ * (`cron:<jobId>:run:<runId>`, see openclaw run-prepare / resolveCronSession with
+ * `forceNew`), so the model starts each run with no history at all and reports
+ * exactly that — "由于没有历史记录，我将分享…" (reported 2026-09-24, where a task
+ * created from the task form re-introduced itself every single run and had no way
+ * to avoid repeating what it had already shared).
+ *
+ * `main` without a `sessionKey` keeps the engine on the stable `cron:<jobId>`
+ * session, which is not reaped, so run N+1 sees what runs 1..N did. The chat
+ * session key is dropped on purpose: binding a task to a user conversation would
+ * write unattended output into it. Jobs that already run on a bound session
+ * (`main` + sessionKey, e.g. tasks created from inside a chat) are left alone —
+ * those already carry history.
+ *
+ * Jobs announcing into an IM conversation keep `isolated`: their result belongs
+ * to the channel, and a local session would only duplicate it.
+ */
+function applyLocalSessionTargetNormalization(normalizedInput: Record<string, any>): void {
+  if (normalizedInput.sessionTarget !== STSessionTarget.Isolated) return;
+  if (isImAnnounceDelivery(normalizedInput.delivery)) return;
+  if (hasExplicitSessionKey(normalizedInput.sessionKey)) return;
+
+  normalizedInput.sessionTarget = STSessionTarget.Main;
+  delete normalizedInput.sessionKey;
+}
+
+/**
+ * Whether a task names a session key of its own.
+ *
+ * `isolated` with a key is a deliberate explicit binding — the shape
+ * ManualTaskPolicy.toWireBinding produces for BindingKind.SessionKey (a task
+ * pinned to one named conversation, IM keys included) — so it already carries
+ * history and must not be rewritten. Only the keyless form is the per-run empty
+ * session this normalization exists to fix; conflating the two would silently
+ * unbind those tasks.
+ */
+function hasExplicitSessionKey(sessionKey: unknown): boolean {
+  return typeof sessionKey === 'string' && sessionKey.trim().length > 0;
+}
+
 function cloneDelivery(delivery?: ScheduledTaskDelivery): ScheduledTaskDelivery | undefined {
   return delivery ? { ...delivery } : undefined;
 }
@@ -447,6 +501,50 @@ export async function migrateScheduledTaskAnnounceJobs(
   return result;
 }
 
+/** Patch that moves an already-created isolated task onto its own cron session. See applyLocalSessionTargetNormalization. */
+function buildSessionTargetPatch(task: ScheduledTask): Partial<ScheduledTaskInput> | null {
+  if (task.sessionTarget !== STSessionTarget.Isolated) return null;
+  if (isImAnnounceDelivery(task.delivery)) return null;
+  if (hasExplicitSessionKey(task.sessionKey)) return null;
+  return { sessionTarget: STSessionTarget.Main, sessionKey: null };
+}
+
+/**
+ * Repairs tasks created before isolated targets were normalized away, so they
+ * stop starting every run from an empty transcript. Runs once per engine
+ * startup alongside the announce migration; idempotent by construction (the
+ * patch only applies while a task is still isolated).
+ */
+export async function migrateScheduledTaskSessionTargets(
+  deps: Pick<ScheduledTaskHandlerDeps, 'getCronJobService'>,
+): Promise<{ checked: number; updated: number }> {
+  const tasks = await deps.getCronJobService().listJobs();
+  let updated = 0;
+  for (const task of tasks) {
+    const patch = buildSessionTargetPatch(task);
+    if (!patch) continue;
+    try {
+      await deps.getCronJobService().updateJob(task.id, patch);
+      updated += 1;
+      console.log(
+        '[ScheduledTask] migrated isolated task onto its cron session:',
+        JSON.stringify({ id: task.id, name: task.name }),
+      );
+    } catch (error) {
+      console.warn(
+        '[ScheduledTask] failed to migrate isolated task:',
+        task.id,
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+  }
+  const result = { checked: tasks.length, updated };
+  if (updated > 0) {
+    console.log('[ScheduledTask] migrated existing isolated tasks:', JSON.stringify(result));
+  }
+  return result;
+}
+
 async function ensureScheduledTaskGatewayClient(
   getOpenClawRuntimeAdapter: ScheduledTaskHandlerDeps['getOpenClawRuntimeAdapter'],
 ): Promise<boolean> {
@@ -502,6 +600,7 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
         getIMGatewayManager,
         getOpenClawRuntimeAdapter,
       });
+      applyLocalSessionTargetNormalization(normalizedInput);
 
       const task = await getCronJobService().addJob(normalizedInput);
       return { success: true, task };
@@ -520,6 +619,7 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
         getIMGatewayManager,
         getOpenClawRuntimeAdapter,
       });
+      applyLocalSessionTargetNormalization(normalizedInput);
 
       const task = await getCronJobService().updateJob(id, normalizedInput);
       return { success: true, task };
