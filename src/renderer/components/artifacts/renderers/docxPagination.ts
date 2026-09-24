@@ -105,6 +105,54 @@ export function repaginateDocx(container: HTMLElement, options: DocxPaginationOp
   };
 }
 
+/**
+ * Word's PAGE / NUMPAGES fields come out of docx-preview unevaluated, so a footer
+ * authored as "Page X of Y" renders as the literal "Page  of" — the field runs are
+ * simply empty. Once pagination has settled, walk the rendered sections in order
+ * and write the real numbers in. Shared by the in-app preview and the share
+ * snapshot so both ends show the same footer.
+ */
+export function supplementDocxPageNumbers(container: HTMLElement): number {
+  const pages = Array.from(container.querySelectorAll<HTMLElement>('section.docx-preview'));
+  const totalPages = pages.length;
+
+  pages.forEach((page, index) => {
+    const pageNumber = index + 1;
+    const scopes = Array.from(page.querySelectorAll<HTMLElement>('header, footer'));
+
+    scopes.forEach(scope => {
+      const textBlocks = Array.from(scope.querySelectorAll<HTMLElement>('p'));
+      const targets = textBlocks.length > 0 ? textBlocks : [scope];
+
+      targets.forEach(target => {
+        const originalText = target.textContent || '';
+        const supplementedText = supplementDocxPageNumberText(originalText, pageNumber, totalPages);
+        if (supplementedText !== originalText) {
+          target.textContent = supplementedText;
+        }
+      });
+    });
+  });
+
+  return totalPages;
+}
+
+function supplementDocxPageNumberText(text: string, pageNumber: number, totalPages: number): string {
+  let result = text;
+  result = result.replace(/第\s*页/g, `第 ${pageNumber} 页`);
+  result = result.replace(/共\s*页/g, `共 ${totalPages} 页`);
+
+  if (/^\s*Page\s*of\s*$/i.test(result)) {
+    return result.replace(/Page\s*of/i, `Page ${pageNumber} of ${totalPages}`);
+  }
+
+  if (/^\s*Page\s*$/i.test(result)) {
+    return result.replace(/Page/i, `Page ${pageNumber}`);
+  }
+
+  return result;
+}
+
 export function getDocxPageFallbackStyle(width: string, minHeight: string): DocxPageFallbackStyle {
   return {
     ...(!hasUsablePageLength(width) ? { width: `${DEFAULT_DOCX_PAGE_WIDTH_PX}px` } : {}),

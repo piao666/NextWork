@@ -30,6 +30,12 @@ import remarkMath from 'remark-math';
 
 // @ts-ignore
 import katexCss from '../../../../../node_modules/katex/dist/katex.min.css?raw';
+import {
+  getDocxExpectedPageCount,
+  repaginateDocx,
+  supplementDocxPageNumbers,
+  waitForDocxLayout,
+} from '../renderers/docxPagination';
 import { extractSnapshotStyles, preprocessMarkdown } from './markdownPreprocess';
 import { fixPptxData } from './pptxFix';
 
@@ -668,6 +674,126 @@ async function inlineBlobResources(root: HTMLElement): Promise<number> {
   return inlined;
 }
 
+// --- DOCX POST-PROCESSING FOR SERIALIZATION ---------------------------------
+//
+// Everything below exists because the share snapshot is a *string*: the preview
+// keeps its rendered DOM alive, the share page has to re-parse one. Two things
+// that are legal in a live DOM stop being legal once serialized, and one thing
+// docx-preview only gets away with because preview uses blob URLs.
+
+const BLOCK_LEVEL_TAGS = new Set([
+  'ADDRESS', 'ARTICLE', 'ASIDE', 'BLOCKQUOTE', 'DIV', 'DL', 'FIELDSET', 'FIGCAPTION',
+  'FIGURE', 'FOOTER', 'FORM', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'HEADER', 'HR',
+  'MAIN', 'NAV', 'OL', 'P', 'PRE', 'SECTION', 'TABLE', 'UL',
+]);
+
+/**
+ * Hoist block-level descendants out of their `<p>` ancestors.
+ *
+ * docx-preview builds its output through DOM APIs, which happily nest a
+ * centered `<p><span><div class="…"><img></div></span></p>` for every inline
+ * picture. The HTML parser refuses that shape: meeting `<div>` inside `<p>` it
+ * closes the paragraph first, so on the share page the picture falls out of the
+ * flow that positioned it. Moving the block up front — and re-centering it via
+ * auto margins, since the paragraph's `text-align` no longer reaches it — makes
+ * the DOM we measure and the DOM the share page ends up with the same one.
+ */
+function liftBlockElementsOutOfParagraphs(root: HTMLElement): number {
+  let lifted = 0;
+
+  for (const paragraph of Array.from(root.querySelectorAll('p'))) {
+    const parent = paragraph.parentElement;
+    if (!parent) continue;
+
+    const blocks = Array.from(paragraph.querySelectorAll<HTMLElement>('*')).filter(
+      element => BLOCK_LEVEL_TAGS.has(element.tagName),
+    );
+    if (blocks.length === 0) continue;
+
+    // Only the outermost block of each nested run moves; the rest ride along.
+    const outermost = blocks.filter(
+      element => !blocks.some(other => other !== element && other.contains(element)),
+    );
+
+    const paragraphAlign = window.getComputedStyle(paragraph).textAlign;
+    let anchor: Element = paragraph;
+
+    for (const block of outermost) {
+      const display = window.getComputedStyle(block).display;
+      if (paragraphAlign === 'center' && (display === 'inline-block' || display === 'inline-flex')) {
+        // The picture was centered by the paragraph it is leaving.
+        block.style.display = 'block';
+        block.style.marginLeft = 'auto';
+        block.style.marginRight = 'auto';
+      }
+
+      parent.insertBefore(block, anchor.nextSibling);
+      anchor = block;
+      lifted += 1;
+    }
+  }
+
+  return lifted;
+}
+
+/**
+ * Restore the real MIME type on images docx-preview exported as base64.
+ *
+ * With `useBase64URL` its media blobs are built without a type, and
+ * FileReader.readAsDataURL can only fall back to `application/octet-stream`.
+ * The preview never notices — it hands out `blob:` URLs, and a blob URL that
+ * declares nothing gets sniffed by the browser. A data URL declares, and the
+ * declared octet-stream is enough for `<img>` to refuse the picture outright.
+ * The share page has no choice but to carry data URLs, so sniff the magic bytes
+ * back out and rewrite the label.
+ */
+const DATA_URL_HEAD_RE = /^data:([^;,]*)(;base64)?,/i;
+
+function sniffImageMime(base64Payload: string): string | null {
+  let bytes: Uint8Array;
+  try {
+    const binary = atob(base64Payload.slice(0, 32).replace(/[^A-Za-z0-9+/]/g, ''));
+    bytes = Uint8Array.from(binary, character => character.charCodeAt(0));
+  } catch {
+    return null;
+  }
+
+  const at = (index: number): number => bytes[index] ?? -1;
+
+  if (at(0) === 0x89 && at(1) === 0x50 && at(2) === 0x4e && at(3) === 0x47) return 'image/png';
+  if (at(0) === 0xff && at(1) === 0xd8 && at(2) === 0xff) return 'image/jpeg';
+  if (at(0) === 0x47 && at(1) === 0x49 && at(2) === 0x46 && at(3) === 0x38) return 'image/gif';
+  if (at(0) === 0x42 && at(1) === 0x4d) return 'image/bmp';
+  if (
+    at(0) === 0x52 && at(1) === 0x49 && at(2) === 0x46 && at(3) === 0x46 &&
+    at(8) === 0x57 && at(9) === 0x45 && at(10) === 0x42 && at(11) === 0x50
+  ) {
+    return 'image/webp';
+  }
+
+  return null;
+}
+
+function fixDataUrlImageMimes(root: HTMLElement): number {
+  let fixed = 0;
+
+  for (const image of Array.from(root.querySelectorAll('img'))) {
+    const src = image.getAttribute('src') || '';
+    const match = src.match(DATA_URL_HEAD_RE);
+    if (!match || !match[2]) continue;
+    if (match[1].toLowerCase().startsWith('image/')) continue;
+
+    const payload = src.slice(match[0].length);
+    const mime = sniffImageMime(payload);
+    if (!mime) continue;
+
+    image.setAttribute('src', `data:${mime};base64,${payload}`);
+    fixed += 1;
+  }
+
+  return fixed;
+}
+
 async function snapshotDocx(fileName: string, data: ArrayBuffer): Promise<DocumentSnapshotResult> {
   const warnings: string[] = [];
   const container = document.createElement('div');
@@ -675,12 +801,18 @@ async function snapshotDocx(fileName: string, data: ArrayBuffer): Promise<Docume
   container.style.cssText = 'position:fixed;left:-10000px;top:0;width:794px;visibility:hidden;';
   const wrapper = document.createElement('div');
   wrapper.style.cssText = 'width:794px;';
-  wrapper.appendChild(container);
+  // The off-screen tree has to be laid out under the same container CSS the
+  // preview uses. Pagination is *measured*, so a container rule that changes
+  // text metrics or centering would hand us a different page count than the one
+  // the user sees in the app.
+  const offscreenStyle = document.createElement('style');
+  offscreenStyle.textContent = DOCX_SNAPSHOT_CSS;
+  wrapper.append(offscreenStyle, container);
   document.body.appendChild(wrapper);
 
   try {
     const { renderAsync } = await import('docx-preview');
-    await renderAsync(data, container, undefined, {
+    const wordDocument = await renderAsync(data, container, undefined, {
       className: 'docx-preview',
       inWrapper: true,
       breakPages: true,
@@ -694,19 +826,47 @@ async function snapshotDocx(fileName: string, data: ArrayBuffer): Promise<Docume
       // 分享快照必须自包含：docx-preview 默认把 word/media 图片和嵌入字体
       // 导出为 blob: URL，而 blob 只在创建它的渲染进程内有效。快照上传到分享页后
       // 没有 blob 注册表，图片会全部变成破图。开启后改为 data:...;base64 内嵌。
+      // 代价是 mime 会丢（见 fixDataUrlImageMimes），序列化前补回来。
       useBase64URL: true,
     });
+
+    // The preview's post-render chain, in the same order: docx-preview only cuts
+    // at Word's own break markers, so without repagination the whole body lands
+    // in one section and gets clipped by the page's `overflow: hidden`. The
+    // paragraph lift runs *before* pagination on purpose — measure the DOM the
+    // share page will actually end up with.
+    await waitForDocxLayout(container);
+    const lifted = liftBlockElementsOutOfParagraphs(container);
+    if (lifted > 0) {
+      warnings.push(`Lifted ${lifted} block element(s) out of paragraphs for serialization.`);
+    }
+    repaginateDocx(container, { expectedPageCount: getDocxExpectedPageCount(wordDocument) });
+    supplementDocxPageNumbers(container);
+
     const inlinedBlobs = await inlineBlobResources(container);
     if (inlinedBlobs > 0) {
       warnings.push(`Inlined ${inlinedBlobs} blob-backed resource(s) for sharing.`);
     }
+    const fixedMimes = fixDataUrlImageMimes(container);
+    if (fixedMimes > 0) {
+      warnings.push(`Corrected the MIME type on ${fixedMimes} embedded image(s) for sharing.`);
+    }
+
     const inner = container.innerHTML;
     if (!inner.trim()) {
       warnings.push('Document preview is empty; sharing the raw file instead.');
       return { html: '', warnings };
     }
     return {
-      html: wrapSnapPage(buildTitle(fileName), DOCX_SNAPSHOT_CSS, inner, ''),
+      // DOCX_SNAPSHOT_CSS is written against `.docx-container`, and that class
+      // lives on the container itself — which innerHTML drops. Re-wrap so the
+      // stylesheet still has something to match on the share page.
+      html: wrapSnapPage(
+        buildTitle(fileName),
+        DOCX_SNAPSHOT_CSS,
+        `<div class="docx-container">${inner}</div>`,
+        '',
+      ),
       warnings,
     };
   } finally {
