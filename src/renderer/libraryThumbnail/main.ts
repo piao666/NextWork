@@ -156,16 +156,52 @@ const loadElement = (element: HTMLImageElement | HTMLVideoElement): Promise<void
   },
 );
 
-const fitElement = (
+// Docx and pptx thumbnails are fitted by *measuring* the rendered element, and
+// that measurement is what broke: getBoundingClientRect() still reports a 0x0
+// (or mid-layout) box in the frames right after the document library mounts its
+// pages, and a hidden thumbnail window never emits rAF — layout only advances on
+// the timer fallback in nextFrame(). Fitting against that box produced
+// thumbnails showing an unscaled corner of the page, so wait for a real,
+// settled box instead of guessing once.
+const ThumbnailLayoutSettle = {
+  TimeoutMs: 1_500,
+  TolerancePx: 0.5,
+} as const;
+
+const waitForMeasuredElement = async (
+  element: HTMLElement,
+): Promise<{ width: number; height: number }> => {
+  const deadline = Date.now() + ThumbnailLayoutSettle.TimeoutMs;
+  let previous: { width: number; height: number } | undefined;
+  for (;;) {
+    const bounds = element.getBoundingClientRect();
+    const current = { width: bounds.width, height: bounds.height };
+    const measurable = current.width > 0 && current.height > 0;
+    if (
+      measurable
+      && previous
+      && Math.abs(previous.width - current.width) <= ThumbnailLayoutSettle.TolerancePx
+      && Math.abs(previous.height - current.height) <= ThumbnailLayoutSettle.TolerancePx
+    ) {
+      return current;
+    }
+    previous = measurable ? current : undefined;
+    if (Date.now() >= deadline) {
+      throw new Error('Thumbnail element layout did not settle');
+    }
+    await nextFrame();
+  }
+};
+
+const fitElement = async (
   element: HTMLElement,
   width: number,
   height: number,
   padding = 12,
-): void => {
+): Promise<void> => {
   element.style.transform = 'none';
   element.style.transformOrigin = 'top left';
-  const bounds = element.getBoundingClientRect();
-  if (bounds.width <= 0 || bounds.height <= 0) return;
+  const bounds = await waitForMeasuredElement(element);
   const availableWidth = Math.max(1, width - (padding * 2));
   const availableHeight = Math.max(1, height - (padding * 2));
   const scale = Math.min(availableWidth / bounds.width, availableHeight / bounds.height, 1);
@@ -326,11 +362,25 @@ const renderDocx = async (
     renderFooters: true,
   });
   await waitForStableLayout();
+  const page = resolveDocumentPageElement();
+  if (!page) throw new Error('DOCX page is unavailable');
+  await fitElement(page, request.width, request.height, 8);
+};
+
+// docx-preview mounts its stylesheet as a preceding child of the wrapper, so
+// falling back to a blind firstElementChild could hand fitElement a <style>
+// node: it never reports a box, and the old fitter responded by leaving the
+// page unscaled — the thumbnail then showed the top-left corner at 100%.
+const NON_CONTENT_TAGS = ['STYLE', 'LINK', 'SCRIPT', 'TEMPLATE', 'META', 'BASE'];
+
+const resolveDocumentPageElement = (): HTMLElement | null => {
   const pages = Array.from(root.querySelectorAll<HTMLElement>('section.thumbnail-docx'));
   pages.slice(1).forEach(page => { page.style.display = 'none'; });
-  const page = pages[0] || root.firstElementChild as HTMLElement | null;
-  if (!page) throw new Error('DOCX page is unavailable');
-  fitElement(page, request.width, request.height, 8);
+  const firstPage = pages[0];
+  if (firstPage) return firstPage;
+  return Array.from(root.children).find(child => (
+    child instanceof HTMLElement && !NON_CONTENT_TAGS.includes(child.tagName)
+  )) ?? null;
 };
 
 const renderSpreadsheet = async (
@@ -425,7 +475,7 @@ const {
         metrics,
       );
     }
-    fitElement(slide, request.width, request.height, 4);
+    await fitElement(slide, request.width, request.height, 4);
     await waitForPptxSlideLayout(slide);
     return metrics;
   } catch (error) {
