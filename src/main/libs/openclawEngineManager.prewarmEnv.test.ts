@@ -1,4 +1,8 @@
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import { OpenClawEnginePhase } from '../../shared/openclawEngine/constants';
@@ -70,7 +74,7 @@ interface SupervisorInternals {
   resolveRuntimeMetadata: () => { root: string; version: string };
 }
 
-function makeSpawnSupervisor() {
+function makeSpawnSupervisor(stateDir = '/fake/state') {
   const manager = Object.assign(Object.create(OpenClawEngineManager.prototype), {
     status: { phase: OpenClawEnginePhase.NotInstalled, version: null, canRetry: false },
     desiredVersion: '2026.8.1',
@@ -92,7 +96,7 @@ function makeSpawnSupervisor() {
     restartGatewayPromise: null,
     gatewaySelfRestartNotedAt: null,
     secretEnvVars: {},
-    stateDir: '/fake/state',
+    stateDir,
     baseDir: '/fake/openclaw',
     logsDir: '/fake/openclaw/logs',
     resolveRuntimeMetadata: () => ({ root: '/runtime', version: '2026.8.1' }),
@@ -154,5 +158,29 @@ describe('刀3: startup model prewarm skip is first-spawn only', () => {
     expect(spawnCalls).toHaveLength(1);
     expect(spawnCalls[0].env.OPENCLAW_SKIP_STARTUP_MODEL_PREWARM).toBeUndefined();
     expect(internals.gatewayGeneration).toBe(2);
+  });
+});
+
+describe('gateway skill environment', () => {
+
+  test('routes skills through the central root and disables bundled auto-discovery', async () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openclaw-engine-env-'));
+    const { manager } = makeSpawnSupervisor(stateDir);
+
+    try {
+      await manager.startGateway('bootstrap:first-boot');
+
+      expect(spawnCalls).toHaveLength(1);
+      expect(spawnCalls[0].env.SKILLS_ROOT).toBe('/fake/skills');
+      expect(spawnCalls[0].env.OPENCLAW_BUNDLED_SKILLS_DIR).toBe(
+        path.join(stateDir, 'disabled-bundled-skills'),
+      );
+      expect(fs.readdirSync(path.join(stateDir, 'disabled-bundled-skills'))).toEqual([]);
+      expect(spawnCalls[0].env.OPENCLAW_BUNDLED_SKILLS_DIR).not.toBe(
+        path.join('/runtime', 'skills'),
+      );
+    } finally {
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
   });
 });

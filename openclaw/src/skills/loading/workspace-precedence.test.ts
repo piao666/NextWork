@@ -124,6 +124,26 @@ describe("buildWorkspaceSkillsPrompt", () => {
     expect(prompt).not.toContain("Bundled version");
   });
 
+  it("loads runtime metadata from the skill sidecar", async () => {
+    const workspaceDir = await fixtureSuite.createCaseDir("sidecar-metadata");
+    const skillDir = path.join(workspaceDir, "skills", "sidecar-skill");
+    await writeSkill({
+      dir: skillDir,
+      name: "sidecar-skill",
+      description: "Sidecar metadata",
+    });
+    await fs.writeFile(
+      path.join(skillDir, "openclaw.skill.json"),
+      JSON.stringify({ os: ["darwin"], requires: { bins: ["sidecar-bin"] } }),
+    );
+
+    const entries = loadMergedWorkspaceSkills({ agentWorkspaceDir: workspaceDir });
+    const sidecarEntry = entries.find((entry) => entry.skill.name === "sidecar-skill");
+
+    expect(sidecarEntry?.metadata?.os).toEqual(["darwin"]);
+    expect(sidecarEntry?.metadata?.requires?.bins).toEqual(["sidecar-bin"]);
+  });
+
   it("keeps extraDirs below bundled precedence and reports the collision", async () => {
     const workspaceDir = await fixtureSuite.createCaseDir("extra-bundled-collision");
     const extraDir = path.join(workspaceDir, ".extra");

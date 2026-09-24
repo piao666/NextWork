@@ -1,0 +1,22 @@
+{
+  "emoji": "⏰",
+  "os": [
+    "darwin"
+  ],
+  "requires": {
+    "bins": [
+      "remindctl"
+    ]
+  },
+  "install": [
+    {
+      "id": "brew",
+      "kind": "brew",
+      "formula": "steipete/tap/remindctl",
+      "bins": [
+        "remindctl"
+      ],
+      "label": "Install remindctl via Homebrew"
+    }
+  ]
+}

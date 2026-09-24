@@ -1,0 +1,22 @@
+{
+  "emoji": "✅",
+  "os": [
+    "darwin"
+  ],
+  "requires": {
+    "bins": [
+      "things"
+    ]
+  },
+  "install": [
+    {
+      "id": "go",
+      "kind": "go",
+      "module": "github.com/ossianhempel/things3-cli/cmd/things@latest",
+      "bins": [
+        "things"
+      ],
+      "label": "Install things3-cli (go)"
+    }
+  ]
+}

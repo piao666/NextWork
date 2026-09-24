@@ -78,6 +78,7 @@ import { LogReporterAction, reportYdAnalyzer } from './services/logReporter';
 import { getOnboardingErrorCode, reportOnboardingAction } from './services/onboardingAnalytics';
 import { scheduledTaskService } from './services/scheduledTask';
 import { matchesShortcut, matchesShortcutWhileEditing } from './services/shortcuts';
+import { skillService } from './services/skill';
 import { themeService } from './services/theme';
 import { applyTypographyPreferences } from './services/typography';
 import { RootState, store } from './store';
@@ -98,6 +99,7 @@ import {
 import { setActiveKitIds } from './store/slices/kitSlice';
 import { setAvailableModels, setDefaultSelectedModel } from './store/slices/modelSlice';
 import { clearSelection } from './store/slices/quickActionSlice';
+import { setSkills } from './store/slices/skillSlice';
 import { CoworkCollaborationMode, type CoworkPermissionResult } from './types/cowork';
 
 const AGENT_TASK_SLOT_SHORTCUT_ACTIONS = [
@@ -252,6 +254,23 @@ const initPassRunningRef = useRef(false);
   const { logoUrl, systemName } = useEnterpriseLogo();
   const [appVersion, setAppVersion] = useState('');
   const isWindows = platform === 'win32';
+
+  useEffect(() => {
+    let isActive = true;
+    const refreshSkills = async () => {
+      const skills = await skillService.loadSkills();
+      if (isActive) dispatch(setSkills(skills));
+    };
+
+    void window.electron.skills.refreshPluginSkillIds()
+      .catch(() => undefined)
+      .then(refreshSkills);
+    const unsubscribe = skillService.onSkillsChanged(() => { void refreshSkills(); });
+    return () => {
+      isActive = false;
+      unsubscribe();
+    };
+  }, [dispatch]);
 
   useEffect(() => {
     let cancelled = false;

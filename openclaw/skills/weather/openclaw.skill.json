@@ -1,0 +1,14 @@
+{
+  "emoji": "☔",
+  "install": [
+    {
+      "id": "brew",
+      "kind": "brew",
+      "formula": "curl",
+      "bins": [
+        "curl"
+      ],
+      "label": "Install curl (brew)"
+    }
+  ]
+}

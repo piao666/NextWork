@@ -1,0 +1,19 @@
+{
+  "emoji": "🎮",
+  "requires": {
+    "bins": [
+      "gog"
+    ]
+  },
+  "install": [
+    {
+      "id": "brew",
+      "kind": "brew",
+      "formula": "gogcli",
+      "bins": [
+        "gog"
+      ],
+      "label": "Install gog (brew)"
+    }
+  ]
+}

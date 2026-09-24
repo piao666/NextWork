@@ -42,8 +42,8 @@ const TOOL_CALL_TAG_NAMES = new Set([
   "function_response",
   "function",
   "tool_calls",
-  "antml:invoke",
-  "antml:parameter",
+  "invoke",
+  "parameter",
 ]);
 const TOOL_CALL_JSON_PAYLOAD_START_RE =
   /^(?:\s+[A-Za-z_:][-A-Za-z0-9_:.]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))*\s*(?:\r?\n\s*)?[[{]/;
@@ -121,7 +121,10 @@ function parseXmlTagAt(text: string, start: number): ParsedToolCallTag | null {
     cursor += 1;
   }
 
-  const tagName = normalizeLowercaseStringOrEmpty(text.slice(nameStart, cursor));
+  const rawTagName = normalizeLowercaseStringOrEmpty(text.slice(nameStart, cursor));
+  const tagName = rawTagName.startsWith("antml:")
+    ? rawTagName.slice("antml:".length)
+    : rawTagName;
   if (!isToolCallBoundary(text[cursor])) {
     return null;
   }
@@ -548,7 +551,7 @@ export function stripToolCallXmlTags(
       const shouldDetectXmlPayload =
         tag.tagName === "tool_call" ||
         tag.tagName === "function" ||
-        tag.tagName === "antml:invoke" ||
+        tag.tagName === "invoke" ||
         ((options.stripFunctionCallsXmlPayloads === true ||
           shouldStripPluralWrapperBeforeResponse) &&
           isPluralToolCallWrapper);

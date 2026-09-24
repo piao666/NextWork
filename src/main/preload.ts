@@ -163,6 +163,7 @@ contextBridge.exposeInMainWorld('electron', {
     confirmInstall: (pendingId: string, action: string) =>
       ipcRenderer.invoke('skills:confirmInstall', pendingId, action),
     getRoot: () => ipcRenderer.invoke('skills:getRoot'),
+    getBundledSource: (skillId: string) => ipcRenderer.invoke('skills:getBundledSource', skillId),
     autoRoutingPrompt: () => ipcRenderer.invoke('skills:autoRoutingPrompt'),
     getConfig: (skillId: string) => ipcRenderer.invoke('skills:getConfig', skillId),
     setConfig: (skillId: string, config: Record<string, string>) =>
@@ -176,8 +177,6 @@ contextBridge.exposeInMainWorld('electron', {
     testEmailConnectivity: (skillId: string, config: Record<string, string>) =>
       ipcRenderer.invoke('skills:testEmailConnectivity', skillId, config),
     fetchMarketplace: () => ipcRenderer.invoke('skills:fetchMarketplace'),
-    detectFromOpenClaw: () => ipcRenderer.invoke('skills:detectFromOpenClaw'),
-    syncFromOpenClaw: () => ipcRenderer.invoke('skills:syncFromOpenClaw'),
     refreshPluginSkillIds: () => ipcRenderer.invoke('skills:refreshPluginSkillIds'),
     onChanged: (callback: () => void) => {
       const handler = () => callback();

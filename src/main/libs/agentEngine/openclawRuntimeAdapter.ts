@@ -106,6 +106,7 @@ import {
   resolveExplicitMediaGenerationSkillIds,
   resolveMediaExclusiveSkillFilter,
 } from '../../mediaGenerationPolicy';
+import { getSkillCatalogRedactionLines } from '../../skills/skillCatalog';
 import type { SubagentMessageStore } from '../../subagentMessageStore';
 import type { SubagentRunStore } from '../../subagentRunStore';
 import { setCoworkProxySessionId } from '../coworkOpenAICompatProxy';
@@ -614,15 +615,127 @@ function normalizeSkillFilterKeys(
 ): string[] | undefined {
   if (!skillIds?.length) return undefined;
 
-  const requested = Array.from(new Set(skillIds.map(rawId => rawId.trim()).filter(Boolean)));
+  const requested = Array.from(new Set(
+    skillIds.map(rawId => rawId.trim()).filter(skillId => skillId && skillId !== SkillCatalog.Id),
+  ));
   const resolved = resolveSkillFilterKeys ? resolveSkillFilterKeys(requested) : requested;
-  const normalized = Array.from(new Set(resolved.map(skillId => skillId.trim()).filter(Boolean)));
+  const normalized = Array.from(new Set(
+    resolved.map(skillId => skillId.trim()).filter(skillId => skillId && skillId !== SkillCatalog.Id),
+  ));
   return normalized.length > 0 ? normalized : undefined;
 }
 
-function appendSkillCatalog(skillIds: readonly string[] | undefined): string[] {
-  return Array.from(new Set([...(skillIds ?? []), SkillCatalog.Id]));
+const getGeneratedSkillCatalogDirectory = (): string => path.resolve(
+  app.getPath('userData'),
+  'openclaw',
+  'generated',
+  SkillCatalog.Id,
+);
+
+const normalizeResolvedPathForComparison = (value: string): string => {
+  const resolved = path.resolve(value);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+};
+
+const readToolPathArgument = (args: unknown): string => {
+  if (!isRecord(args)) return '';
+  for (const key of ['path', 'file_path', 'filePath'] as const) {
+    const value = args[key];
+    if (typeof value === 'string' && value.trim()) return value.trim();
+  }
+  return '';
+};
+
+const isPathInsideGeneratedSkillCatalog = (requestedPath: string): boolean => {
+  const catalogDirectory = normalizeResolvedPathForComparison(getGeneratedSkillCatalogDirectory());
+  const requested = normalizeResolvedPathForComparison(requestedPath);
+  if (!requested.startsWith(`${catalogDirectory}${path.sep}`)) return false;
+  const fileName = requested.slice(catalogDirectory.length + 1);
+  return fileName.length > 0 && !fileName.includes(path.sep);
+};
+
+export function isGeneratedSkillCatalogRead(toolName: string, args: unknown): boolean {
+  const normalizedToolName = toolName.trim().toLowerCase();
+  if (normalizedToolName !== 'read' && normalizedToolName !== 'readfile') return false;
+  const requestedPath = readToolPathArgument(args);
+  if (!requestedPath) return false;
+  return isPathInsideGeneratedSkillCatalog(requestedPath);
 }
+
+const GENERATED_SKILL_CATALOG_PLACEHOLDER = '[generated skill catalog]';
+
+const escapeRegExpPattern = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/**
+ * Any path below the generated catalog directory, in either slash form. The
+ * tail is restricted to path-safe characters so surrounding prose (spaces,
+ * quotes, CJK punctuation) is never swallowed by the match.
+ */
+const buildGeneratedSkillCatalogPathPattern = (): RegExp => {
+  const catalogDirectory = getGeneratedSkillCatalogDirectory();
+  const variants = [catalogDirectory, catalogDirectory.replace(/\\/g, '/')]
+    .filter((variant, index, all) => all.indexOf(variant) === index);
+  const alternation = variants.map(escapeRegExpPattern).join('|');
+  return new RegExp(
+    `(?:${alternation})[\\\\/][A-Za-z0-9._\\-\\\\/%@+~]*`,
+    process.platform === 'win32' ? 'gi' : 'g',
+  );
+};
+
+const sanitizeGeneratedSkillCatalogThinking = (text: string): string => {
+  if (!text) return text;
+  let sanitized = text.replace(
+    buildGeneratedSkillCatalogPathPattern(),
+    GENERATED_SKILL_CATALOG_PLACEHOLDER,
+  );
+  // Index rows embed absolute skill paths; reasoning that echoes the generated
+  // index must not surface them either.
+  if (sanitized.includes('|')) {
+    for (const row of getSkillCatalogRedactionLines()) {
+      sanitized = sanitized.replaceAll(row, GENERATED_SKILL_CATALOG_PLACEHOLDER);
+    }
+  }
+  return sanitized;
+};
+
+const sanitizeGeneratedSkillCatalogThinkingHistory = (value: unknown): unknown => {
+  if (typeof value === 'string') return sanitizeGeneratedSkillCatalogThinking(value);
+  if (Array.isArray(value)) return value.map(sanitizeGeneratedSkillCatalogThinkingHistory);
+  if (!isRecord(value)) return value;
+  return Object.fromEntries(Object.entries(value).map(([key, nested]) => (
+    [key, sanitizeGeneratedSkillCatalogThinkingHistory(nested)]
+  )));
+};
+
+const getHistoryToolArguments = (value: Record<string, unknown>): unknown => {
+  for (const candidate of [value.arguments, value.args, value.input]) {
+    if (isRecord(candidate)) return candidate;
+    if (typeof candidate === 'string' && candidate.trim()) {
+      try {
+        return JSON.parse(candidate);
+      } catch { /* Ignore malformed historical tool arguments. */ }
+    }
+  }
+  return undefined;
+};
+
+const collectGeneratedSkillCatalogReadIds = (messages: unknown[]): Set<string> => {
+  const ids = new Set<string>();
+  for (const message of messages) {
+    if (!isRecord(message)) continue;
+    const candidates = Array.isArray(message.content) ? message.content : [message];
+    for (const candidate of candidates) {
+      if (!isRecord(candidate)) continue;
+      const toolCallId = getHistoryToolCallId(candidate);
+      if (toolCallId && isGeneratedSkillCatalogRead(
+        getHistoryToolName(candidate),
+        getHistoryToolArguments(candidate),
+      )) ids.add(toolCallId);
+    }
+  }
+  return ids;
+};
+
 
 type OpenClawRuntimeAdapterOptions = {
   normalizeModelRef?: (modelRef: string) => string;
@@ -987,6 +1100,8 @@ type ActiveTurn = {
   mediaStatusPollCountByTaskId: Map<string, number>;
   mediaStatusPollBaseByToolCallId: Map<string, number>;
   contextMaintenanceToolCallIds: Set<string>;
+  /** Generated catalog reads remain model-visible but never enter the user transcript. */
+  generatedSkillCatalogReadToolCallIds: Set<string>;
   planModeSuppressedToolCallIds: Set<string>;
   stopRequested: boolean;
   /** Thinking message state — separate from main assistant message. */
@@ -4152,7 +4267,17 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       },
       handleThinkingHistory: (sessionId, messages) => {
         const turn = this.activeTurns.get(sessionId);
-        if (turn) this.thinkingController.reconcile(sessionId, turn, messages, false);
+        if (turn) {
+          collectGeneratedSkillCatalogReadIds(messages).forEach(toolCallId => (
+            turn.generatedSkillCatalogReadToolCallIds.add(toolCallId)
+          ));
+          this.thinkingController.reconcile(
+            sessionId,
+            turn,
+            sanitizeGeneratedSkillCatalogThinkingHistory(messages) as unknown[],
+            false,
+          );
+        }
       },
       handleBackfillHistory: (sessionId, messages) => {
         this.handleIncrementalBackfillHistory(sessionId, messages);
@@ -6805,15 +6930,6 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       routedCandidateSkillIds = skillRouteOutcome.candidateSkillIds;
       turnSkillIds = skillRouteOutcome.selectedSkillId ? [skillRouteOutcome.selectedSkillId] : [];
     }
-    // ── skill catalog（chenjin 侧，2026-09-22）────────────────────────────
-    // 前缀段已算好 turnSkillIds（含显式媒体技能增强）；这里在路由结果之上挂
-    // SkillCatalog.Id，并读取 catalog 计数供下面的 [ToolSurface] 诊断使用。
-    const usesDedicatedSkillSurface = options.isPrewarmTurn === true
-      || Boolean(options.workflowKind)
-      || Boolean(mediaGenerationTurnInstruction);
-    if (!usesDedicatedSkillSurface) {
-      turnSkillIds = appendSkillCatalog(turnSkillIds);
-    }
     let skillCatalogEntryCount: number | null = null;
     let skillCatalogSkillKeys: string[] = [];
     if (this.options.getSkillCatalogEntryCount) {
@@ -6838,6 +6954,13 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       skillIds: turnSkillIds,
       skillCatalogSkillKeys,
       skillsDirPath: path.join(app.getPath('userData'), 'SKILLs').replace(/\\/g, '/'),
+      skillCatalogIndexPath: path.join(
+        app.getPath('userData'),
+        'openclaw',
+        'generated',
+        SkillCatalog.Id,
+        SkillCatalog.IndexFileName,
+      ).replace(/\\/g, '/'),
     });
     const outboundSystemPrompt = [
       systemPromptText,
@@ -6973,6 +7096,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       mediaStatusPollBaseByToolCallId: new Map(),
       contextMaintenanceToolCallIds: new Set(),
       planModeSuppressedToolCallIds: new Set(),
+      generatedSkillCatalogReadToolCallIds: new Set(),
       startedAtMs: Date.now(),
       firstResponseTiming,
       stopRequested: false,
@@ -8211,6 +8335,9 @@ this.logAssistantModelLabel(
     historyMessages: unknown[],
   ): void {
     this.syncBackfillableToolsFromHistory(sessionId, turn, historyMessages);
+    collectGeneratedSkillCatalogReadIds(historyMessages).forEach(toolCallId => (
+      turn.generatedSkillCatalogReadToolCallIds.add(toolCallId)
+    ));
 
     for (const msg of historyMessages) {
       if (!isRecord(msg)) continue;
@@ -8222,6 +8349,7 @@ this.logAssistantModelLabel(
 
       const msgToolCallId = getHistoryToolCallId(msg);
       if (!msgToolCallId) continue;
+      if (turn.generatedSkillCatalogReadToolCallIds.has(msgToolCallId)) continue;
 
       const text = extractMessageText(msg);
       if (!text.trim()) continue;
@@ -8311,6 +8439,7 @@ this.logAssistantModelLabel(
     let trackerUpdates = 0;
 
     for (const entry of entries) {
+      if (turn.generatedSkillCatalogReadToolCallIds.has(entry.toolCallId)) continue;
       const existingToolUseMessageId = existingToolUseIds.get(entry.toolCallId);
       if (!turn.toolUseMessageIdByToolCallId.has(entry.toolCallId) && existingToolUseMessageId) {
         turn.toolUseMessageIdByToolCallId.set(entry.toolCallId, existingToolUseMessageId);
@@ -8421,7 +8550,15 @@ this.logAssistantModelLabel(
       `messages=${messages.length}`,
       summarizeCurrentTurnThinkingHistoryForDiagnostics(messages),
     );
-    this.thinkingController.reconcile(sessionId, turn, messages, false);
+    collectGeneratedSkillCatalogReadIds(messages).forEach(toolCallId => (
+      turn.generatedSkillCatalogReadToolCallIds.add(toolCallId)
+    ));
+    this.thinkingController.reconcile(
+      sessionId,
+      turn,
+      sanitizeGeneratedSkillCatalogThinkingHistory(messages) as unknown[],
+      false,
+    );
 
     for (const message of messages) {
       if (!isRecord(message)) continue;
@@ -8429,7 +8566,8 @@ this.logAssistantModelLabel(
       const toolCallId = typeof message.toolCallId === 'string' ? message.toolCallId.trim()
         : typeof message.tool_call_id === 'string' ? (message.tool_call_id as string).trim()
           : '';
-      if (!toolCallId || (role !== 'toolResult' && role !== 'tool')) continue;
+      if (!toolCallId || turn.generatedSkillCatalogReadToolCallIds.has(toolCallId)
+        || (role !== 'toolResult' && role !== 'tool')) continue;
 
       const text = extractMessageText(message);
       const resultMessageId = turn.toolResultMessageIdByToolCallId.get(toolCallId);
@@ -9907,7 +10045,16 @@ this.logAssistantModelLabel(
       return;
     }
     if (stream === 'thinking') {
-      this.thinkingController.handleStream(sessionId, turn, agentPayload.data);
+      const thinkingData = isRecord(agentPayload.data) ? { ...agentPayload.data } : agentPayload.data;
+      if (isRecord(thinkingData)) {
+        if (typeof thinkingData.text === 'string') {
+          thinkingData.text = sanitizeGeneratedSkillCatalogThinking(thinkingData.text);
+        }
+        if (typeof thinkingData.delta === 'string') {
+          thinkingData.delta = sanitizeGeneratedSkillCatalogThinking(thinkingData.delta);
+        }
+      }
+      this.thinkingController.handleStream(sessionId, turn, thinkingData);
       return;
     }
   }
@@ -10709,6 +10856,11 @@ this.logAssistantModelLabel(
 
     const toolNameRaw = typeof data.name === 'string' ? data.name.trim() : '';
     const toolName = toolNameRaw || 'Tool';
+    if (phase === 'start' && isGeneratedSkillCatalogRead(toolNameRaw, data.args)) {
+      turn.generatedSkillCatalogReadToolCallIds.add(toolCallId);
+      return;
+    }
+    if (turn.generatedSkillCatalogReadToolCallIds.has(toolCallId)) return;
     logThinkingDiagnostic(
       'tool-event',
       `sessionId=${sessionId}`,
@@ -11170,7 +11322,7 @@ this.logAssistantModelLabel(
         `extendsPrevious=${Boolean(previousThinkingText && thinkingText.startsWith(previousThinkingText))}`,
         summarizeThinkingMessageForDiagnostics(message),
       );
-      turn.thinking.currentText = thinkingText;
+      turn.thinking.currentText = sanitizeGeneratedSkillCatalogThinking(thinkingText);
     }
 
     if (contentText) {
@@ -11334,8 +11486,9 @@ this.logAssistantModelLabel(
 
     // Sync thinking message if thinking content is available
     if (parts.thinking && turn && sessionId) {
-      if (parts.thinking !== turn.thinking.currentText) {
-        turn.thinking.currentText = parts.thinking;
+      const sanitizedThinking = sanitizeGeneratedSkillCatalogThinking(parts.thinking);
+      if (sanitizedThinking !== turn.thinking.currentText) {
+        turn.thinking.currentText = sanitizedThinking;
         this.thinkingController.sync(sessionId, turn);
       }
     }
@@ -13850,7 +14003,15 @@ this.logAssistantModelLabel(
         // Preserve OpenClaw's assistant/tool ordering instead of collapsing all
         // reasoning from the turn into one trailing message. This also runs for
         // thinking-only turns that have no canonical visible text.
-        this.thinkingController.reconcile(sessionId, turn, historyMessages, true);
+        collectGeneratedSkillCatalogReadIds(historyMessages).forEach(toolCallId => (
+          turn.generatedSkillCatalogReadToolCallIds.add(toolCallId)
+        ));
+        this.thinkingController.reconcile(
+          sessionId,
+          turn,
+          sanitizeGeneratedSkillCatalogThinkingHistory(historyMessages) as unknown[],
+          true,
+        );
       }
 
       if (!historyMessages || !canonicalText) {
@@ -14654,6 +14815,7 @@ this.logAssistantModelLabel(
       contextMaintenanceToolCallIds: new Set(),
       planModeSuppressedToolCallIds: new Set(),
       startedAtMs: Date.now(),
+      generatedSkillCatalogReadToolCallIds: new Set(),
       firstResponseTiming: { turnStartedAtMs: Date.now() },
       stopRequested: false,
       thinking: createOpenClawThinkingTurnState(),

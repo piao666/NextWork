@@ -69,7 +69,7 @@ const SkillsPopover: React.FC<SkillsPopoverProps> = ({
   const shouldUseFallbackDescription = i18nReady || i18nService.getLanguage() !== 'zh';
 
   const filteredSkills = skills
-    .filter(skill => skill.enabled && !isHiddenCSkill(skill.id, skill.name))
+    .filter(skill => skill.enabled && !isHiddenCSkill(skill.skillKey, skill.name))
     .filter((skill) => {
       const query = searchQuery.toLowerCase();
       const searchable = skillService.getInstalledSkillSearchableText(skill);
@@ -249,7 +249,7 @@ const SkillsPopover: React.FC<SkillsPopoverProps> = ({
             </div>
           ) : (
             filteredSkills.map((skill, index) => {
-              const isActive = activeSkillIds.includes(skill.id);
+              const isActive = activeSkillIds.includes(skill.skillKey);
               const nameParts = skillService.resolveInstalledSkillNameParts(skill);
               const description = shouldUseFallbackDescription
                 ? resolveInstalledSkillDescriptionSync(skillService.getLocalizedSkillDescription(
@@ -268,7 +268,7 @@ const SkillsPopover: React.FC<SkillsPopoverProps> = ({
 
               return (
                 <div
-                  key={skill.id}
+                  key={skill.skillKey}
                   className="h-[50px] w-full"
                   onMouseEnter={event => showSkillTooltip(
                     event,

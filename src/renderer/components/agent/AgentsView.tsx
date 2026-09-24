@@ -8,6 +8,7 @@ import { useSelector } from 'react-redux';
 
 import { agentService } from '../../services/agent';
 import { coworkService } from '../../services/cowork';
+import { findMissingInstalledSkillIds } from '../../services/employeeProtocol';
 import { type Employee, type EmployeeCascadePrimaryNode, type EmployeeCategory, type EmployeePrimaryCategory, employeesService } from '../../services/employees';
 import { i18nService } from '../../services/i18n';
 import { imService } from '../../services/im';
@@ -3315,19 +3316,17 @@ const MarketTab: React.FC<MarketTabProps> = ({
     try {
       // 1. 获取当前已安装的技能列�?
       const installedSkills = await window.electron.skills.list();
-      const installedSkillIds = new Set(
-        installedSkills.success && installedSkills.skills
-          ? installedSkills.skills.map((s: any) => s.id)
-          : []
-      );
-      console.log('[MarketTab] 已安装技�?', Array.from(installedSkillIds));
+      const installedSkillIds = installedSkills.success && installedSkills.skills
+        ? installedSkills.skills.map(skill => skill.skillKey || skill.id)
+        : [];
+      console.log('[MarketTab] 已安装技�?', installedSkillIds);
 
       // 2. 获取技能市场列�?
       const { skills: marketSkills } = await skillService.fetchMarketplaceSkills();
       console.log('[MarketTab] 技能市场共有', marketSkills.length, '个技能');
 
       // 3. 找出需要安装的技能
-      const skillsToInstall = employee.skillIds?.filter(skillId => !installedSkillIds.has(skillId)) || [];
+      const skillsToInstall = findMissingInstalledSkillIds(employee.skillIds ?? [], installedSkillIds);
       console.log('[MarketTab] 需要安装的技能', skillsToInstall);
 
       // 4. 安装缺失的技能

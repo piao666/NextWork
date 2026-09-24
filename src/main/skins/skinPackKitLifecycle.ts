@@ -148,12 +148,14 @@ export function createSkinPackKitLifecycle(
     }
 
     return withPausedSkillWatcher(async (skillManager) => {
+      // This skill is disabled by default, so explicit kit installation must
+      // enable it before bundled materialization applies its eligibility gate.
+      skillManager.setSkillEnabled(SkinPackSkillId.BuiltIn, true);
       await skillManager.syncBundledSkillsToUserData();
       const skinSkill = skillManager.listSkills().find(skill => skill.id === SkinPackSkillId.BuiltIn);
       if (!skinSkill) {
         throw new Error('Bundled AI Skin Creator skill is unavailable');
       }
-      skillManager.setSkillEnabled(SkinPackSkillId.BuiltIn, true);
 
       const store = deps.getStore();
       const installedMap = store.get<InstalledKitsMap>(KitStoreKey.Installed) ?? {};

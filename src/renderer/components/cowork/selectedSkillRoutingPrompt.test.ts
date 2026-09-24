@@ -8,6 +8,7 @@ import {
 
 const makeSkill = (overrides: Partial<Skill> = {}): Skill => ({
   id: overrides.id ?? 'imagegen',
+  skillKey: overrides.skillKey ?? overrides.id ?? 'imagegen',
   name: overrides.name ?? 'Image Gen',
   description: overrides.description ?? 'Generate images when the user asks for visuals.',
   enabled: overrides.enabled ?? true,

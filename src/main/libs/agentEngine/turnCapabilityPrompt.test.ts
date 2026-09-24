@@ -197,8 +197,9 @@ describe('buildTurnCapabilityPrompt', () => {
   test('adds weather guidance without the generic web-search prompt', () => {
     const prompt = buildTurnCapabilityPrompt({
       prompt: '今天天气怎么样',
-      skillIds: ['weather', 'skill-catalog'],
+      skillIds: ['weather'],
       skillCatalogSkillKeys: ['weather'],
+      skillCatalogIndexPath: 'C:/Users/test/AppData/Roaming/NextWork/openclaw/generated/skill-catalog/INDEX.md',
     });
     expect(prompt).toContain('从 `INDEX.md` 定位并读取 `weather` Skill');
     expect(prompt).toContain('不要扫描其他目录或搜索 Skill 文件');
@@ -209,14 +210,14 @@ describe('buildTurnCapabilityPrompt', () => {
   test('exposes lightweight skill keys and requires discovery before generic tools', () => {
     const prompt = buildTurnCapabilityPrompt({
       prompt: '帮我写个 Excel 文件',
-      skillIds: ['skill-catalog'],
       skillCatalogSkillKeys: ['docx', 'xlsx', 'weather'],
+      skillCatalogIndexPath: 'C:/Users/test/AppData/Roaming/NextWork/openclaw/generated/skill-catalog/INDEX.md',
       skillsDirPath: 'C:/Users/test/AppData/Roaming/NextWork/SKILLs',
     });
 
     expect(prompt).toContain('当前可用技能键名（仅轻量索引，不是完整说明）');
     expect(prompt).toContain('`docx`、`xlsx`、`weather`');
-    expect(prompt).toContain('skill-catalog/INDEX.md');
+    expect(prompt).toContain('openclaw/generated/skill-catalog/INDEX.md');
     expect(prompt).toContain('必须先读取');
     expect(prompt).toContain('不要直接使用 Python、Shell');
     expect(prompt).toContain('技能选择由当前模型根据索引自主完成');

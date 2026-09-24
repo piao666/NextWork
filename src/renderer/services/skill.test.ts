@@ -24,6 +24,7 @@ vi.mock('./auth', () => ({
 function makeSkill(overrides: Partial<Skill> & { nameZh?: string } = {}): Skill {
   return {
     id: 'custom-foo',
+    skillKey: overrides.skillKey ?? overrides.id ?? 'custom-foo',
     name: 'Custom Foo Bar',
     description: '',
     enabled: true,

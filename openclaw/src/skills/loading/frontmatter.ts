@@ -200,10 +200,9 @@ function parseInstallSpec(input: unknown): SkillInstallSpec | undefined {
   return spec;
 }
 
-export function resolveSkillManifestMetadata(
-  frontmatter: ParsedSkillFrontmatter,
+export function resolveSkillManifestMetadataObject(
+  metadataObj: Record<string, unknown> | undefined,
 ): OpenClawSkillMetadata | undefined {
-  const metadataObj = resolveOpenClawManifestBlock({ frontmatter });
   if (!metadataObj) {
     return undefined;
   }
@@ -220,6 +219,12 @@ export function resolveSkillManifestMetadata(
     requires,
     install: install.length > 0 ? install : undefined,
   };
+}
+
+export function resolveSkillManifestMetadata(
+  frontmatter: ParsedSkillFrontmatter,
+): OpenClawSkillMetadata | undefined {
+  return resolveSkillManifestMetadataObject(resolveOpenClawManifestBlock({ frontmatter }));
 }
 
 export function resolveSkillInvocationPolicy(

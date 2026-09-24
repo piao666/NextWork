@@ -171,7 +171,7 @@ import {
   isWheelScrollingAwayFromBottom,
   shouldAutoScrollForPosition,
 } from './conversationScrollPolicy';
-import { resolveActiveCoworkError } from './coworkActiveError';
+import { type ActiveCoworkError,resolveActiveCoworkError } from './coworkActiveError';
 import CoworkBtwFloatingPanel from './CoworkBtwFloatingPanel';
 import CoworkModelErrorNotice from './CoworkModelErrorNotice';
 import CoworkPromptInput, { type CoworkPromptInputRef } from './CoworkPromptInput';
@@ -1611,7 +1611,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     const kitSkillIds = activeKitIds.flatMap(kitId => getInstalledKitSkillIds(installedKits[kitId]));
     const allSkillIds = [...new Set([...activeSkillIds, ...kitSkillIds])];
     const activeSkills = allSkillIds
-      .map(id => skills.find(skill => skill.id === id))
+      .map(id => skills.find(skill => skill.skillKey === id))
       .filter((skill): skill is NonNullable<typeof skill> => skill !== undefined);
     return [
       buildSelectedKitContextPrompt(activeKitIds, marketplaceKits, installedKits),

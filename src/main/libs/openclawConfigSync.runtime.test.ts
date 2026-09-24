@@ -293,9 +293,9 @@ describe('OpenClawConfigSync runtime config output', () => {
       // the directory-derived id (see issue #2441): OpenClaw resolves
       // skills.entries overrides by frontmatter name only.
       getSkillsList: () => [
-        { id: 'technology-news-search', name: 'technology-search', enabled: false },
-        { id: 'remotion', name: 'remotion-best-practices', enabled: false },
-        { id: 'weather', name: 'weather', enabled: true },
+        { id: 'technology-search', skillKey: 'technology-search', name: 'technology-search', enabled: false },
+        { id: 'remotion-best-practices', skillKey: 'remotion-best-practices', name: 'remotion-best-practices', enabled: false },
+        { id: 'weather', skillKey: 'weather', name: 'weather', enabled: true },
       ],
     });
 

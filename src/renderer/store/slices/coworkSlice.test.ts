@@ -28,6 +28,7 @@ import coworkReducer, {
   setConfig,
   setCurrentSession,
   setCurrentSessionId,
+  setDraftSkillIds,
   setSessions,
   settleBtwEntry,
   updateCurrentSessionModelOverride,
@@ -986,4 +987,23 @@ test('retained media poll counts survive switching away and back', () => {
     taskId: 'task-1',
     pollCount: 12,
   });
+});
+
+test('normalizes confirmed historic skill IDs at draft and session load boundaries', () => {
+  let state = coworkReducer(undefined, setDraftSkillIds({
+    draftKey: '__home__',
+    skillIds: ['remotion', 'technology-news-search', 'technology-search'],
+  }));
+  state = coworkReducer(state, setCurrentSession(makeSession({
+    activeSkillIds: ['remotion', 'technology-news-search'],
+  })));
+
+  expect(state.draftSkillIds.__home__).toEqual([
+    'remotion-best-practices',
+    'technology-search',
+  ]);
+  expect(state.currentSession?.activeSkillIds).toEqual([
+    'remotion-best-practices',
+    'technology-search',
+  ]);
 });

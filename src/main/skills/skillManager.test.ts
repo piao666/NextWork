@@ -1,18 +1,31 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
 import { afterEach, expect, test, vi } from 'vitest';
 
 const nodeRuntimeMocks = vi.hoisted(() => ({
   resolveNodeRuntimeForSpawn: vi.fn(),
 }));
+const electronMocks = vi.hoisted(() => ({
+  appPath: process.cwd(),
+  userData: '/tmp',
+}));
+
 
 vi.mock('electron', () => ({
-  app: { getAppPath: () => process.cwd(), getPath: () => '/tmp' },
+  app: {
+    isPackaged: false,
+    getAppPath: () => electronMocks.appPath,
+    getPath: () => electronMocks.userData,
+  },
   BrowserWindow: { getAllWindows: () => [] },
   session: { defaultSession: { webRequest: { onBeforeSendHeaders: vi.fn() } } },
 }));
 
 vi.mock('../libs/nodeRuntime', () => nodeRuntimeMocks);
 
-import { __skillManagerTestUtils } from './skillManager';
+import { __skillManagerTestUtils, SkillManager } from './skillManager';
 
 const {
   parseFrontmatter,
@@ -20,15 +33,251 @@ const {
   extractDescription,
   sanitizeZipEntryPermissions,
   getSkillScriptRuntimeCandidates,
+  canonicalSkillKey,
   normalizeSkillIdentity,
   reserveSkillIdentity,
-  shouldReplaceSkillIdentity,
+  selectUpgradeCandidate,
   buildOpenClawSkillCatalogEntries,
+  fingerprintSkillDirectory,
+  isPathInsideRealRoot,
+  isSkillPlatformCompatible,
+  buildOpenClawSkillVisibilityIndex,
+  resolveOpenClawModelVisibility,
+  isSkillEligibleForDefaultMaterialization,
+  isLegacyOpenClawBundledCopy,
 } = __skillManagerTestUtils;
 
 afterEach(() => {
   nodeRuntimeMocks.resolveNodeRuntimeForSpawn.mockReset();
+  vi.restoreAllMocks();
+  electronMocks.appPath = process.cwd();
+  electronMocks.userData = '/tmp';
 });
+
+const createStore = () => {
+  const values = new Map<string, unknown>();
+  return {
+    get: (key: string) => values.get(key),
+    set: (key: string, value: unknown) => values.set(key, value),
+  };
+};
+
+test('repository bundled sync preserves a pre-existing user-owned collision', async () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nextclaw-repository-collision-'));
+  electronMocks.appPath = path.join(tempRoot, 'app');
+  electronMocks.userData = path.join(tempRoot, 'user');
+  const bundledSkill = path.join(electronMocks.appPath, 'SKILLs', 'weather');
+  const userSkill = path.join(electronMocks.userData, 'SKILLs', 'weather');
+
+  try {
+    fs.mkdirSync(bundledSkill, { recursive: true });
+    fs.mkdirSync(userSkill, { recursive: true });
+    fs.writeFileSync(path.join(bundledSkill, 'SKILL.md'), '---\nname: weather\nversion: 2.0.0\n---\nbundled\n');
+    fs.writeFileSync(path.join(userSkill, 'SKILL.md'), '---\nname: weather\nversion: 1.0.0\n---\nuser content\n');
+    fs.writeFileSync(path.join(electronMocks.appPath, 'SKILLs', 'skills.config.json'), JSON.stringify({ defaults: { weather: {} } }));
+    const manager = new SkillManager(() => createStore() as never);
+
+    await manager.syncBundledSkillsToUserData();
+
+    expect(fs.readFileSync(path.join(userSkill, 'SKILL.md'), 'utf8')).toContain('user content');
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('deleteSkill removes the discovered directory after its frontmatter name changes', async () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nextclaw-delete-discovered-'));
+  electronMocks.appPath = path.join(tempRoot, 'app');
+  electronMocks.userData = path.join(tempRoot, 'user');
+  const actualSkillDir = path.join(electronMocks.userData, 'SKILLs', 'legacy-folder');
+  const store = createStore();
+
+  try {
+    fs.mkdirSync(actualSkillDir, { recursive: true });
+    fs.writeFileSync(path.join(actualSkillDir, 'SKILL.md'), '---\nname: renamed-skill\n---\ncontent\n');
+    const manager = new SkillManager(() => store as never);
+
+    await manager.deleteSkill('renamed-skill');
+
+    expect(fs.existsSync(actualSkillDir)).toBe(false);
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('failed OpenClaw refresh restores the old target and retains its ownership state', async () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nextclaw-openclaw-refresh-'));
+  electronMocks.appPath = path.join(tempRoot, 'app');
+  fs.mkdirSync(path.join(electronMocks.appPath, 'SKILLs'), { recursive: true });
+  fs.writeFileSync(
+    path.join(electronMocks.appPath, 'SKILLs', 'skills.config.json'),
+    JSON.stringify({ defaults: {} }),
+  );
+  electronMocks.userData = path.join(tempRoot, 'user');
+  const runtimeRoot = path.join(tempRoot, 'runtime');
+  const sourceSkill = path.join(runtimeRoot, 'skills', 'weather');
+  const targetSkill = path.join(electronMocks.userData, 'SKILLs', 'weather');
+
+  try {
+    fs.mkdirSync(sourceSkill, { recursive: true });
+    fs.writeFileSync(path.join(sourceSkill, 'SKILL.md'), '---\nname: weather\n---\nworking version\n');
+    const manager = new SkillManager(() => createStore() as never);
+    await manager.syncOpenClawBundledSkillsToUserData(runtimeRoot);
+    fs.writeFileSync(path.join(sourceSkill, 'SKILL.md'), '---\nname: weather\n---\nnew version\n');
+
+    const originalRename = fs.promises.rename.bind(fs.promises);
+    vi.spyOn(fs.promises, 'rename').mockImplementation((from, to) => {
+      if (String(from).endsWith('.openclaw-staging')) {
+        return Promise.reject(new Error('simulated refresh failure'));
+      }
+      return originalRename(from, to);
+    });
+    await manager.syncOpenClawBundledSkillsToUserData(runtimeRoot);
+
+    expect(fs.readFileSync(path.join(targetSkill, 'SKILL.md'), 'utf8')).toContain('working version');
+    const statePath = path.join(electronMocks.userData, 'openclaw', 'generated', 'bundled-skill-state.json');
+    expect(Object.keys(JSON.parse(fs.readFileSync(statePath, 'utf8')))).toEqual(['weather']);
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('OpenClaw bundled sync skips skills already owned by the repository', async () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nextclaw-openclaw-repository-overlap-'));
+  electronMocks.appPath = path.join(tempRoot, 'app');
+  electronMocks.userData = path.join(tempRoot, 'user');
+  const repositorySkill = path.join(electronMocks.appPath, 'SKILLs', 'weather');
+  const runtimeSkill = path.join(tempRoot, 'runtime', 'skills', 'weather');
+  const targetSkill = path.join(electronMocks.userData, 'SKILLs', 'weather');
+
+  try {
+    fs.mkdirSync(repositorySkill, { recursive: true });
+    fs.mkdirSync(runtimeSkill, { recursive: true });
+    fs.writeFileSync(path.join(repositorySkill, 'SKILL.md'), '---\nname: weather\n---\nrepository\n');
+    fs.writeFileSync(path.join(runtimeSkill, 'SKILL.md'), '---\nname: weather\n---\nruntime\n');
+    fs.writeFileSync(
+      path.join(electronMocks.appPath, 'SKILLs', 'skills.config.json'),
+      JSON.stringify({ defaults: { weather: {} } }),
+    );
+    const manager = new SkillManager(() => createStore() as never);
+
+    await manager.syncBundledSkillsToUserData();
+    await manager.syncOpenClawBundledSkillsToUserData(path.join(tempRoot, 'runtime'));
+
+    expect(fs.readFileSync(path.join(targetSkill, 'SKILL.md'), 'utf8')).toContain('repository');
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('repository bundled sync does not install a skill disabled by default', async () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nextclaw-disabled-bundled-'));
+  electronMocks.appPath = path.join(tempRoot, 'app');
+  electronMocks.userData = path.join(tempRoot, 'user');
+  const bundledRoot = path.join(electronMocks.appPath, 'SKILLs');
+  const sourceSkill = path.join(bundledRoot, 'disabled-skill');
+  const targetSkill = path.join(electronMocks.userData, 'SKILLs', 'disabled-skill');
+
+  try {
+    fs.mkdirSync(sourceSkill, { recursive: true });
+    fs.writeFileSync(path.join(sourceSkill, 'SKILL.md'), '---\nname: disabled-skill\n---\n');
+    fs.writeFileSync(
+      path.join(bundledRoot, 'skills.config.json'),
+      JSON.stringify({ defaults: { 'disabled-skill': { enabled: false } } }),
+    );
+
+    const manager = new SkillManager(() => createStore() as never);
+    await manager.syncBundledSkillsToUserData();
+
+    expect(fs.existsSync(targetSkill)).toBe(false);
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('OpenClaw bundled sync does not install a skill with a missing binary', async () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nextclaw-missing-bin-bundled-'));
+  electronMocks.appPath = path.join(tempRoot, 'app');
+  electronMocks.userData = path.join(tempRoot, 'user');
+  const bundledRoot = path.join(electronMocks.appPath, 'SKILLs');
+  const runtimeRoot = path.join(tempRoot, 'runtime');
+  const sourceSkill = path.join(runtimeRoot, 'skills', 'missing-bin-skill');
+  const targetSkill = path.join(electronMocks.userData, 'SKILLs', 'missing-bin-skill');
+
+  try {
+    fs.mkdirSync(bundledRoot, { recursive: true });
+    fs.writeFileSync(path.join(bundledRoot, 'skills.config.json'), JSON.stringify({ defaults: {} }));
+    fs.mkdirSync(sourceSkill, { recursive: true });
+    fs.writeFileSync(path.join(sourceSkill, 'SKILL.md'), '---\nname: missing-bin-skill\n---\n');
+    fs.writeFileSync(
+      path.join(sourceSkill, 'openclaw.skill.json'),
+      JSON.stringify({ requires: { bins: ['definitely-not-installed-nextwork-test-bin'] } }),
+    );
+
+    const manager = new SkillManager(() => createStore() as never);
+    await manager.syncOpenClawBundledSkillsToUserData(runtimeRoot);
+
+    expect(fs.existsSync(targetSkill)).toBe(false);
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('OpenClaw bundled sync removes an unchanged managed skill that becomes platform-incompatible', async () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nextclaw-openclaw-platform-cleanup-'));
+  electronMocks.appPath = path.join(tempRoot, 'app');
+  electronMocks.userData = path.join(tempRoot, 'user');
+  const bundledRoot = path.join(electronMocks.appPath, 'SKILLs');
+  const runtimeRoot = path.join(tempRoot, 'runtime');
+  const sourceSkill = path.join(runtimeRoot, 'skills', 'platform-only');
+  const targetSkill = path.join(electronMocks.userData, 'SKILLs', 'platform-only');
+
+  try {
+    fs.mkdirSync(bundledRoot, { recursive: true });
+    fs.writeFileSync(path.join(bundledRoot, 'skills.config.json'), JSON.stringify({ defaults: {} }));
+    fs.mkdirSync(sourceSkill, { recursive: true });
+    fs.writeFileSync(path.join(sourceSkill, 'SKILL.md'), '---\nname: platform-only\n---\ncontent\n');
+    const manager = new SkillManager(() => createStore() as never);
+    await manager.syncOpenClawBundledSkillsToUserData(runtimeRoot);
+    expect(fs.existsSync(targetSkill)).toBe(true);
+
+    const incompatiblePlatform: NodeJS.Platform = process.platform === 'darwin' ? 'win32' : 'darwin';
+    fs.writeFileSync(
+      path.join(sourceSkill, 'openclaw.skill.json'),
+      JSON.stringify({ os: [incompatiblePlatform] }),
+    );
+    await manager.syncOpenClawBundledSkillsToUserData(runtimeRoot);
+
+    expect(fs.existsSync(targetSkill)).toBe(false);
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+
+test('legacy OpenClaw copies are removable only without marketplace provenance', () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nextclaw-legacy-bundled-'));
+  const sourceDir = path.join(tempRoot, 'source');
+  const targetDir = path.join(tempRoot, 'target');
+  fs.mkdirSync(sourceDir, { recursive: true });
+  fs.mkdirSync(targetDir, { recursive: true });
+
+  try {
+    fs.writeFileSync(path.join(sourceDir, 'SKILL.md'), '---\nname: legacy\n---\n');
+    fs.writeFileSync(path.join(sourceDir, 'openclaw.skill.json'), '{}');
+    fs.writeFileSync(
+      path.join(targetDir, 'SKILL.md'),
+      '---\nname: legacy\nmetadata: { openclaw: { requires: { bins: [missing] } } }\n---\n',
+    );
+    expect(isLegacyOpenClawBundledCopy(targetDir, sourceDir)).toBe(true);
+
+    fs.writeFileSync(path.join(targetDir, '_meta.json'), '{}');
+    expect(isLegacyOpenClawBundledCopy(targetDir, sourceDir)).toBe(false);
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
 
 test('sanitizeZipEntryPermissions makes zip directories writable before extraction', () => {
   const entry = {
@@ -40,6 +289,68 @@ test('sanitizeZipEntryPermissions makes zip directories writable before extracti
   sanitizeZipEntryPermissions(entry);
 
   expect((entry.externalFileAttributes >> 16) & 0o777).toBe(0o755);
+});
+
+test('default materialization excludes disabled and unmet runtime requirements', () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nextclaw-materialization-eligibility-'));
+  const skillDir = path.join(tempRoot, 'skill');
+  fs.mkdirSync(skillDir, { recursive: true });
+
+  try {
+    fs.writeFileSync(
+      path.join(skillDir, 'openclaw.skill.json'),
+      JSON.stringify({ requires: { bins: ['required-bin'], anyBins: ['one', 'two'], env: ['TOKEN'] } }),
+    );
+    const available = new Set(['required-bin', 'two']);
+    expect(isSkillEligibleForDefaultMaterialization(
+      skillDir,
+      { TOKEN: 'configured' },
+      command => available.has(command),
+    )).toBe(true);
+    expect(isSkillEligibleForDefaultMaterialization(
+      skillDir,
+      {},
+      command => available.has(command),
+    )).toBe(false);
+    expect(isSkillEligibleForDefaultMaterialization(
+      skillDir,
+      { TOKEN: 'configured' },
+      command => command === 'required-bin',
+    )).toBe(false);
+
+    fs.writeFileSync(
+      path.join(skillDir, 'openclaw.skill.json'),
+      JSON.stringify({ always: true, requires: { bins: ['missing'] } }),
+    );
+    expect(isSkillEligibleForDefaultMaterialization(skillDir, {}, () => false)).toBe(true);
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('platform-incompatible skills are not listed on the current platform', () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nextclaw-platform-skill-'));
+  electronMocks.appPath = path.join(tempRoot, 'app');
+  electronMocks.userData = path.join(tempRoot, 'user');
+  const incompatiblePlatform: NodeJS.Platform = process.platform === 'darwin' ? 'win32' : 'darwin';
+  const bundledRoot = path.join(electronMocks.appPath, 'SKILLs');
+  const skillDir = path.join(electronMocks.userData, 'SKILLs', 'platform-only');
+
+  try {
+    fs.mkdirSync(skillDir, { recursive: true });
+    fs.mkdirSync(bundledRoot, { recursive: true });
+    fs.writeFileSync(path.join(skillDir, 'SKILL.md'), '---\nname: platform-only\n---\n');
+    fs.writeFileSync(
+      path.join(skillDir, 'openclaw.skill.json'),
+      JSON.stringify({ os: [incompatiblePlatform] }),
+    );
+    const manager = new SkillManager(() => createStore() as never);
+
+    expect(isSkillPlatformCompatible(skillDir)).toBe(false);
+    expect(manager.listSkills()).toEqual([]);
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
 });
 
 test('sanitizeZipEntryPermissions keeps executable script files executable', () => {
@@ -54,32 +365,125 @@ test('sanitizeZipEntryPermissions keeps executable script files executable', () 
   expect((entry.externalFileAttributes >> 16) & 0o777).toBe(0o755);
 });
 
+test('canonicalSkillKey normalizes the frontmatter name and falls back to directory basename', () => {
+  expect(canonicalSkillKey('  My Skill / V2  ', 'ignored')).toBe('my-skill-v2');
+  expect(canonicalSkillKey(' ', 'Archive Folder')).toBe('archive-folder');
+  expect(canonicalSkillKey('公文写作', 'official-doc-formatter')).toBe('official-doc-formatter');
+});
+
 test('normalizeSkillIdentity uses the skill key instead of the install directory', () => {
-  expect(normalizeSkillIdentity('document-organizer', 'document-organizer-1'))
-    .toBe('document-organizer');
-  expect(normalizeSkillIdentity('Document-Organizer', 'fallback'))
-    .toBe('document-organizer');
-  expect(normalizeSkillIdentity('', 'document-organizer-1'))
-    .toBe('document-organizer-1');
+  expect(normalizeSkillIdentity('Web Search', 'repo-main')).toBe('web-search');
 });
 
 test('reserveSkillIdentity rejects the same logical skill under a suffixed directory', () => {
   const identities = new Set<string>();
-
-  expect(reserveSkillIdentity(identities, 'document-organizer', 'document-organizer')).toBe(true);
-  expect(reserveSkillIdentity(identities, 'document-organizer', 'document-organizer-1')).toBe(false);
-  expect(reserveSkillIdentity(identities, 'another-skill', 'another-skill')).toBe(true);
+  expect(reserveSkillIdentity(identities, 'Web Search', 'web-search')).toBe(true);
+  expect(reserveSkillIdentity(identities, 'web-search', 'web-search-1')).toBe(false);
 });
 
-test('shouldReplaceSkillIdentity prefers the canonical directory before root precedence', () => {
-  expect(shouldReplaceSkillIdentity(
-    { rootIndex: 0, exactIdMatch: true },
-    { rootIndex: 1, exactIdMatch: false },
-  )).toBe(false);
-  expect(shouldReplaceSkillIdentity(
-    { rootIndex: 0, exactIdMatch: true },
-    { rootIndex: 1, exactIdMatch: true },
-  )).toBe(true);
+test('repository skill identity wins a collision with an OpenClaw bundled skill', () => {
+  const identities = new Set<string>();
+
+  expect(reserveSkillIdentity(identities, 'Weather', 'weather')).toBe(true);
+  expect(reserveSkillIdentity(identities, 'weather', 'openclaw-weather')).toBe(false);
+});
+
+test('canonical migration deletes redundant directories and keeps the newest skill', () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nextclaw-canonical-duplicate-'));
+  electronMocks.userData = path.join(tempRoot, 'user');
+  const skillsRoot = path.join(electronMocks.userData, 'SKILLs');
+  const olderDir = path.join(skillsRoot, 'weather-old');
+  const newerDir = path.join(skillsRoot, 'weather-copy');
+
+  try {
+    fs.mkdirSync(olderDir, { recursive: true });
+    fs.mkdirSync(newerDir, { recursive: true });
+    fs.writeFileSync(path.join(olderDir, 'SKILL.md'), '---\nname: weather\nversion: 1.0.0\n---\nold\n');
+    fs.writeFileSync(path.join(newerDir, 'SKILL.md'), '---\nname: Weather\nversion: 2.0.0\n---\nnew\n');
+    const manager = new SkillManager(() => createStore() as never);
+
+    manager.migrateToCanonicalDirectoryLayout();
+
+    const canonicalDir = path.join(skillsRoot, 'weather');
+    expect(fs.readFileSync(path.join(canonicalDir, 'SKILL.md'), 'utf8')).toContain('new');
+    expect(fs.existsSync(olderDir)).toBe(false);
+    expect(fs.existsSync(newerDir)).toBe(false);
+    expect(fs.existsSync(path.join(electronMocks.userData, 'skill-migration-backups'))).toBe(false);
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('listSkills returns one logical skill before duplicate cleanup runs', () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nextclaw-list-duplicate-'));
+  electronMocks.userData = path.join(tempRoot, 'user');
+  const skillsRoot = path.join(electronMocks.userData, 'SKILLs');
+  const firstDir = path.join(skillsRoot, 'weather');
+  const secondDir = path.join(skillsRoot, 'weather-copy');
+
+  try {
+    fs.mkdirSync(firstDir, { recursive: true });
+    fs.mkdirSync(secondDir, { recursive: true });
+    fs.writeFileSync(path.join(firstDir, 'SKILL.md'), '---\nname: weather\nversion: 1.0.0\n---\nold\n');
+    fs.writeFileSync(path.join(secondDir, 'SKILL.md'), '---\nname: Weather\nversion: 2.0.0\n---\nnew\n');
+    const manager = new SkillManager(() => createStore() as never);
+
+    const skills = manager.listSkills();
+
+    expect(skills).toHaveLength(1);
+    expect(skills[0].skillKey).toBe('weather');
+    expect(skills[0].version).toBe('2.0.0');
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('fingerprintSkillDirectory is stable for identical runtime skill trees', () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nextclaw-skill-fingerprint-'));
+  const first = path.join(tempRoot, 'first');
+  const second = path.join(tempRoot, 'second');
+
+  try {
+    fs.mkdirSync(path.join(first, 'scripts'), { recursive: true });
+    fs.writeFileSync(path.join(first, 'SKILL.md'), '---\nname: weather\n---\n');
+    fs.writeFileSync(path.join(first, 'scripts', 'forecast.js'), 'export const version = 1;\n');
+
+    fs.mkdirSync(path.join(second, 'scripts'), { recursive: true });
+    fs.writeFileSync(path.join(second, 'scripts', 'forecast.js'), 'export const version = 1;\n');
+    fs.writeFileSync(path.join(second, 'SKILL.md'), '---\nname: weather\n---\n');
+
+    expect(fingerprintSkillDirectory(second)).toBe(fingerprintSkillDirectory(first));
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('fingerprintSkillDirectory detects a runtime-source update', () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nextclaw-skill-update-'));
+  const skillRoot = path.join(tempRoot, 'weather');
+
+  try {
+    fs.mkdirSync(skillRoot);
+    fs.writeFileSync(path.join(skillRoot, 'SKILL.md'), '---\nname: weather\nversion: 1.0.0\n---\n');
+    const installedFingerprint = fingerprintSkillDirectory(skillRoot);
+
+    fs.writeFileSync(path.join(skillRoot, 'SKILL.md'), '---\nname: weather\nversion: 1.1.0\n---\n');
+
+    expect(fingerprintSkillDirectory(skillRoot)).not.toBe(installedFingerprint);
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('selectUpgradeCandidate requires exactly one canonical key match', () => {
+  const dirs = ['C:/tmp/unrelated', 'C:/tmp/target-package'];
+  const readFile = vi.spyOn(fs, 'readFileSync').mockImplementation((filePath: fs.PathOrFileDescriptor) => {
+    const value = String(filePath);
+    return value.includes('target-package') ? '---\nname: Target Skill\n---\n' : '---\nname: Other\n---\n';
+  });
+  expect(selectUpgradeCandidate(dirs, 'target-skill')).toBe(dirs[1]);
+  expect(selectUpgradeCandidate(['C:/tmp/unrelated'], 'target-skill')).toBeNull();
+  readFile.mockRestore();
 });
 
 test('buildOpenClawSkillCatalogEntries keeps visible bundled and extra skills', () => {
@@ -94,6 +498,7 @@ test('buildOpenClawSkillCatalogEntries keeps visible bundled and extra skills', 
       skillKey: 'bundled-skill',
       modelVisible: true,
     },
+
     {
       name: 'Extra skill',
       description: 'Installed extension',
@@ -118,6 +523,59 @@ test('buildOpenClawSkillCatalogEntries keeps visible bundled and extra skills', 
 
   expect(entries.map(entry => entry.skillKey)).toEqual(['bundled-skill', 'extra-skill']);
   expect(entries.map(entry => entry.source)).toEqual(['openclaw-bundled', 'openclaw-extra']);
+});
+
+test('OpenClaw visibility matches a local skill by path before a differing sidecar key', () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nextclaw-skill-visibility-'));
+  const skillDir = path.join(tempRoot, 'local-folder');
+  const skillPath = path.join(skillDir, 'SKILL.md');
+
+  try {
+    fs.mkdirSync(skillDir, { recursive: true });
+    fs.writeFileSync(skillPath, '---\nname: local-name\n---\n');
+    const visibility = buildOpenClawSkillVisibilityIndex([{
+      name: 'Runtime name',
+      description: 'Unavailable runtime skill',
+      source: 'openclaw-extra',
+      bundled: false,
+      filePath: skillPath,
+      baseDir: skillDir,
+      skillKey: 'sidecar-key',
+      modelVisible: false,
+    }]);
+
+    expect(resolveOpenClawModelVisibility({
+      id: 'local-name',
+      skillKey: 'local-name',
+      name: 'local-name',
+      description: 'Local skill',
+      enabled: true,
+      isOfficial: false,
+      isBuiltIn: false,
+      updatedAt: 0,
+      prompt: '',
+      skillPath,
+    }, visibility)).toBe(false);
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('isPathInsideRealRoot recognizes a workspace skill link as the canonical root', () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nextclaw-skill-realpath-'));
+  const canonicalRoot = path.join(tempRoot, 'SKILLs');
+  const workspaceRoot = path.join(tempRoot, 'workspace');
+  const linkedRoot = path.join(workspaceRoot, 'skills');
+
+  try {
+    fs.mkdirSync(path.join(canonicalRoot, '88'), { recursive: true });
+    fs.mkdirSync(workspaceRoot, { recursive: true });
+    fs.symlinkSync(canonicalRoot, linkedRoot, process.platform === 'win32' ? 'junction' : 'dir');
+
+    expect(isPathInsideRealRoot(path.join(linkedRoot, '88'), canonicalRoot)).toBe(true);
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
 });
 
 // ==================== parseFrontmatter ====================

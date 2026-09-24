@@ -1,0 +1,19 @@
+{
+  "emoji": "🐙",
+  "requires": {
+    "bins": [
+      "gh"
+    ]
+  },
+  "install": [
+    {
+      "id": "brew",
+      "kind": "brew",
+      "formula": "gh",
+      "bins": [
+        "gh"
+      ],
+      "label": "Install GitHub CLI (brew)"
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "emoji": "📝",
+  "os": [
+    "darwin"
+  ],
+  "requires": {
+    "bins": [
+      "memo"
+    ]
+  },
+  "install": [
+    {
+      "id": "brew",
+      "kind": "brew",
+      "formula": "antoniorodr/memo/memo",
+      "bins": [
+        "memo"
+      ],
+      "label": "Install memo via Homebrew"
+    }
+  ]
+}

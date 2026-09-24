@@ -1,0 +1,22 @@
+{
+  "emoji": "📨",
+  "os": [
+    "darwin"
+  ],
+  "requires": {
+    "bins": [
+      "imsg"
+    ]
+  },
+  "install": [
+    {
+      "id": "brew",
+      "kind": "brew",
+      "formula": "steipete/tap/imsg",
+      "bins": [
+        "imsg"
+      ],
+      "label": "Install imsg (brew)"
+    }
+  ]
+}

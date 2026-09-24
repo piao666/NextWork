@@ -883,6 +883,20 @@ const v20260801StrongPatchValidators = {
       snippets: ['expect(promptCall?.runtimeCwd).toBe(taskRepo)'],
     },
   ],
+  'zz-openclaw-skill-sidecar-metadata.patch': [
+    {
+      file: 'src/skills/loading/frontmatter.ts',
+      snippets: ['resolveSkillManifestMetadataObject'],
+    },
+    {
+      file: 'src/skills/loading/workspace-skill-loader.ts',
+      snippets: ['SKILL_RUNTIME_METADATA_FILE', 'openclaw.skill.json'],
+    },
+    {
+      file: 'skills/1password/openclaw.skill.json',
+      snippets: ['"requires"', '"op"'],
+    },
+  ],
 };
 
 const strongPatchValidators = openclawVersion === 'v2026.8.1'

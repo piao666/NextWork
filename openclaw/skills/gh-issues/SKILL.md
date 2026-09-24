@@ -1,25 +1,7 @@
 ---
 name: gh-issues
-description: "Fetch GitHub issues, select candidates, spawn background fix agents, open PRs, and optionally process PR review comments."
+description: Fetch GitHub issues, select candidates, spawn background fix agents, open PRs, and optionally process PR review comments.
 user-invocable: true
-metadata:
-  {
-    "openclaw":
-      {
-        "requires": { "bins": ["git", "gh"] },
-        "primaryEnv": "GH_TOKEN",
-        "install":
-          [
-            {
-              "id": "brew",
-              "kind": "brew",
-              "formula": "gh",
-              "bins": ["gh"],
-              "label": "Install GitHub CLI (brew)",
-            },
-          ],
-      },
-  }
 ---
 
 # gh-issues

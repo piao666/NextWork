@@ -370,11 +370,11 @@ export function buildAgentEntry(
   const primaryModel = qualified.status === 'qualified' ? qualified.primaryModel : fallbackPrimaryModel;
   const legacyIcon = isDesignedAgentAvatarIcon(agent.icon) ? '' : agent.icon;
   const subagentConfig = buildSubagentConfig(agent);
-  const skillAllowlist = agent.skillIds && agent.skillIds.length > 0
-    ? Array.from(new Set([
-      ...agent.skillIds.map(skillId => options?.resolveSkillKey?.(skillId) ?? skillId),
-      SkillCatalog.Id,
-    ]))
+  const normalizedSkillIds = agent.skillIds
+    ?.map(skillId => options?.resolveSkillKey?.(skillId) ?? skillId)
+    .filter(skillKey => skillKey !== SkillCatalog.Id);
+  const skillAllowlist = normalizedSkillIds?.length
+    ? Array.from(new Set(normalizedSkillIds))
     : undefined;
 
   return {
