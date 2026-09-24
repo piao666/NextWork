@@ -7,7 +7,7 @@
 import Database from 'better-sqlite3';
 import { EventEmitter } from 'events';
 
-import { classifyErrorKey } from '../../common/coworkErrorClassify';
+import { classifyErrorKey, looksLikeLocalizedErrorCopy } from '../../common/coworkErrorClassify';
 import type { CoworkStore } from '../coworkStore';
 import { t } from '../i18n';
 import type { CoworkRuntime } from '../libs/agentEngine/types';
@@ -287,7 +287,15 @@ export class IMGatewayManager extends EventEmitter {
         // Send error message to user
         try {
           const errorKey = classifyErrorKey(error.message);
-          const friendlyMessage = errorKey ? t(errorKey) : error.message;
+          // 未命中任何规则时不再把 error.message 原样发出：IM 用户收到的回执
+          // 一律中文（2026-09-24 用户要求「所有报错都要中文」）。读起来已经是
+          // 中文的文案（引擎自己的友好提示、我们自己写的）保持原样，其余英文
+          // 模板换成通用提示 —— 引擎原文仍在 main 日志里可查。
+          const friendlyMessage = errorKey
+            ? t(errorKey)
+            : looksLikeLocalizedErrorCopy(error.message)
+              ? error.message
+              : t('coworkErrorUnknown');
           await replyFn(`${t('imErrorPrefix')}: ${friendlyMessage}`);
         } catch (replyError) {
           console.error(`[IMGatewayManager] Failed to send error reply: ${replyError}`);

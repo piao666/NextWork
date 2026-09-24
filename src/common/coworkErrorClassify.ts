@@ -154,6 +154,21 @@ const ERROR_RULES: Array<[RegExp, string]> = [
   // text, so map it to localized copy instead of leaking the raw English
   // template. Deliberately last: every specific rule above wins over it.
   [/LLM request failed/i, CoworkErrorI18nKey.ModelRequestFailed],
+  // 引擎「这一跑没产出回复」的兜底模板：引擎在没有具体原因可报时自己合成的
+  // 最终文案。源头是 openclawRuntimeAdapter 的 OpenClawFailureFinalText
+  // （AgentFailedBeforeReply / GenericRunFailure）与 failover 的 incomplete-turn
+  // （Agent couldn't generate a response）。
+  // **必须留在表尾**：`Agent failed before reply:` 后面会跟真实原因
+  // （"…: session file locked (timeout 60000ms)…" 必须命中上面的具体规则），
+  // 只有【单独出现】的模板才该落到这里。它们原先返回 null，于是对话正文、
+  // IM 回执、定时任务详情页各自把英文原样透出（2026-09-24 测试反馈的
+  // "新的英文报错"）。对话侧 localizeEngineFallbackAssistantText 已单独覆盖
+  // assistant 正文出口，这里补上是为了让另外两个出口也翻得到。
+  [/context overflow/i, 'coworkErrorInputTooLong'],
+  [
+    /agent failed before reply|something went wrong while processing your request|agent couldn'?t generate a response|the agent run failed before producing a reply/i,
+    CoworkErrorI18nKey.ModelRequestFailed,
+  ],
   // Unknown / unclassified errors from upstream (OpenClaw wraps unrecognized errors)
   [/unknown error|an unknown error occurred/i, 'coworkErrorUnknown'],
 ];
@@ -163,8 +178,14 @@ const ERROR_RULES: Array<[RegExp, string]> = [
  * Returns null if no rule matches (caller should fall back to the original error).
  */
 export function classifyErrorKey(error: string): string | null {
+  // `web_fetch failed:` 是工具级前缀，它后面才是真原因。整串直接匹配会被
+  // "fetch failed" 子串抢先吃进网络规则 —— 引擎那段防注入安全告示
+  // （"web_fetch failed: SECURITY NOTICE: …EXTERNAL, UNTRUSTED source…"）里
+  // 没有任何网络信息，却会被判成"网络异常"。剥掉前缀让真原因（403 / 超时 /
+  // …）决定结论；剥完仍无规则命中的，交给调用方按「未分类」处理。
+  const candidate = error.replace(/web_fetch failed[:：]\s*/i, '');
   for (const [pattern, key] of ERROR_RULES) {
-    if (pattern.test(error)) return key;
+    if (pattern.test(candidate)) return key;
   }
   return null;
 }

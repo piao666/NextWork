@@ -316,10 +316,20 @@ describe('formatScheduledTaskLastError', () => {
     );
   });
 
-  test('keeps unrelated task errors unchanged', () => {
+  test('falls back to localized copy for unrelated English task errors', () => {
+    // 2026-09-24 用户要求「所有报错都要中文」：分类没认出来的英文模板不再原样
+    // 透出，统一换成通用失败提示（引擎原文仍在 run.error 与 main 日志里）。
     expect(formatScheduledTaskLastError('Custom scheduler error: job-state-corrupted')).toBe(
-      'Custom scheduler error: job-state-corrupted',
+      i18nService.t('coworkErrorUnknown'),
     );
+  });
+
+  test('keeps empty and already-localized text unchanged', () => {
+    // 成功 run 的 error 是 null/空串，调用方靠原样返回值判空；引擎自己的中文
+    // 友好提示与我们自己写的文案也不再改写。
+    expect(formatScheduledTaskLastError('')).toBe('');
+    expect(formatScheduledTaskLastError('   ')).toBe('   ');
+    expect(formatScheduledTaskLastError('任务执行时工作区被占用')).toBe('任务执行时工作区被占用');
   });
 });
 

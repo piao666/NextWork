@@ -1,6 +1,6 @@
 import cronstrue from 'cronstrue/i18n';
 
-import { classifyErrorKey, CoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
+import { classifyErrorKey, CoworkErrorI18nKey, looksLikeLocalizedErrorCopy } from '../../../common/coworkErrorClassify';
 import { stripCronUnattendedPreamble } from '../../../common/cronUnattendedPreamble';
 import { isScheduledTaskModelUnavailableError } from '../../../scheduledTask/modelUnavailable';
 import type {
@@ -78,7 +78,14 @@ export function formatScheduledTaskLastError(lastError: string): string {
   if (errorKey) {
     return i18nService.t(errorKey);
   }
-  return lastError;
+  // 兜底：任务详情页、运行历史、运行弹窗都不留英文原文（2026-09-24 用户要求
+  // 「所有报错都要中文」）。空值原样返回（成功 run 的 error 是 null，调用方靠
+  // 它判空）；读起来已经是中文的文案（引擎自己的友好提示、我们自己写的）也原样
+  // 返回；剩下的英文模板统一换成通用失败提示 —— 引擎原文仍在 run.error /
+  // lastError 与 main 日志里，要诊断具体原因时查那里。
+  if (!lastError.trim()) return lastError;
+  if (looksLikeLocalizedErrorCopy(lastError)) return lastError;
+  return i18nService.t('coworkErrorUnknown');
 }
 
 /**
