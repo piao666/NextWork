@@ -378,9 +378,11 @@ const resolveDocumentPageElement = (): HTMLElement | null => {
   pages.slice(1).forEach(page => { page.style.display = 'none'; });
   const firstPage = pages[0];
   if (firstPage) return firstPage;
-  return Array.from(root.children).find(child => (
-    child instanceof HTMLElement && !NON_CONTENT_TAGS.includes(child.tagName)
-  )) ?? null;
+  return Array.from(root.children).find(
+    (child): child is HTMLElement => (
+      child instanceof HTMLElement && !NON_CONTENT_TAGS.includes(child.tagName)
+    ),
+  ) ?? null;
 };
 
 const renderSpreadsheet = async (

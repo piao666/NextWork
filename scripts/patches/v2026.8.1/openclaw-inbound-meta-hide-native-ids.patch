@@ -1,0 +1,269 @@
+diff --git a/src/auto-reply/reply/inbound-meta.test.ts b/src/auto-reply/reply/inbound-meta.test.ts
+index cd10bdac9..0f7dca0fc 100644
+--- a/src/auto-reply/reply/inbound-meta.test.ts
++++ b/src/auto-reply/reply/inbound-meta.test.ts
+@@ -589,10 +589,10 @@ describe("buildInboundUserContextPrefix", () => {
+         SenderId: " +15551234567 ",
+       },
+       expected: {
+-        chat_id: "whatsapp:+15551230000",
++        chat_id: undefined,
+         message_id: "short-id",
+         message_id_full: undefined,
+-        sender: { id: "+15551234567" },
++        sender: undefined,
+         conversation_label: undefined,
+       },
+     },
+@@ -611,7 +611,6 @@ describe("buildInboundUserContextPrefix", () => {
+       },
+       expected: {
+         message_id: "123",
+-        sender: { id: "openclaw-control-ui" },
+         conversation_label: "some-label",
+       },
+     },
+@@ -639,9 +638,9 @@ describe("buildInboundUserContextPrefix", () => {
+       expected: { topic_id: "42", topic_name: "Deployments", is_forum: true },
+     },
+     {
+-      name: "includes sender identifier in conversation info",
++      name: "omits the raw sender identifier from conversation info",
+       context: { ChatType: "group", SenderId: " +15551234567 " },
+-      expected: { sender: { id: "+15551234567" } },
++      expected: { sender: undefined },
+     },
+     {
+       name: "includes nested sender identity in conversation info",
+@@ -651,7 +650,7 @@ describe("buildInboundUserContextPrefix", () => {
+         SenderId: " +15551234567 ",
+         SenderUsername: " ty ",
+       },
+-      expected: { sender: { id: "+15551234567", name: "Tyler", username: "ty" } },
++      expected: { sender: { name: "Tyler", username: "ty" } },
+     },
+     {
+       name: "includes sender identity in direct external-channel conversation info",
+@@ -662,7 +661,7 @@ describe("buildInboundUserContextPrefix", () => {
+         SenderId: "+15551234567",
+         SenderIsBot: true,
+       },
+-      expected: { sender: { id: "+15551234567", name: "Tyler", is_bot: true } },
++      expected: { sender: { name: "Tyler", is_bot: true } },
+       excludes: ["Sender: ⟦openclaw:ctx⟧"],
+     },
+     {
+@@ -808,7 +807,6 @@ describe("buildInboundUserContextPrefix", () => {
+       {
+         message_id: "3001",
+         sender: "Blair",
+-        sender_id: "700002",
+         timestamp: "2026-05-08T05:00:05Z",
+         body: "The cache warmer is the piece I meant.",
+         reply_to_id: "3000",
+@@ -818,7 +816,6 @@ describe("buildInboundUserContextPrefix", () => {
+       {
+         message_id: "3000",
+         sender: "Avery",
+-        sender_id: "700001",
+         timestamp: "2026-05-08T05:00:00Z",
+         body: "Architecture sketch for the cache warmer",
+         media_type: "image",
+@@ -919,7 +916,7 @@ describe("buildInboundUserContextPrefix", () => {
+     expect(text.trimEnd().endsWith("#34974:")).toBe(true);
+   });
+ 
+-  it("includes sender_id in conversation info", () => {
++  it("omits the raw sender id from conversation info", () => {
+     const text = buildInboundUserContextPrefix({
+       ChatType: "group",
+       MessageSid: "msg-456",
+@@ -927,10 +924,11 @@ describe("buildInboundUserContextPrefix", () => {
+     } as TemplateContext);
+ 
+     const conversationInfo = parseConversationInfoPayload(text);
+-    expect(conversationInfo["sender"]).toEqual({ id: "289522496" });
++    expect(conversationInfo["sender"]).toBeUndefined();
++    expect(text).not.toContain("289522496");
+   });
+ 
+-  it("includes phone-only sender identity in conversation info", () => {
++  it("omits a phone-only sender identity from conversation info", () => {
+     const text = buildInboundUserContextPrefix({
+       ChatType: "group",
+       MessageSid: "msg-456",
+@@ -938,30 +936,55 @@ describe("buildInboundUserContextPrefix", () => {
+     } as TemplateContext);
+ 
+     const conversationInfo = parseConversationInfoPayload(text);
+-    expect(conversationInfo["sender"]).toEqual({ e164: "+15551234567" });
++    expect(conversationInfo["sender"]).toBeUndefined();
++    expect(text).not.toContain("15551234567");
+   });
+ 
+-  it("omits e164 when it repeats the sender id digits", () => {
++  it("omits e164 even when it differs from the sender id digits", () => {
+     const text = buildInboundUserContextPrefix({
+       ChatType: "group",
+-      SenderId: "15551234567",
++      SenderId: "15550001111",
+       SenderE164: "+1 (555) 123-4567",
+     } as TemplateContext);
+ 
+-    expect(parseConversationInfoPayload(text)["sender"]).toEqual({ id: "15551234567" });
++    const conversationInfo = parseConversationInfoPayload(text);
++    expect(conversationInfo["sender"]).toBeUndefined();
++    expect(text).not.toContain("15550001111");
++    expect(text).not.toContain("555) 123-4567");
+   });
+ 
+-  it("keeps e164 when it differs from the sender id digits", () => {
++  it("keeps the group conversation id in conversation info", () => {
+     const text = buildInboundUserContextPrefix({
+       ChatType: "group",
+       SenderId: "15550001111",
+-      SenderE164: "+15551234567",
++      OriginatingTo: "cidTAPf+UoCMEqUyS6me/K4XQ==",
+     } as TemplateContext);
+ 
+-    expect(parseConversationInfoPayload(text)["sender"]).toEqual({
+-      id: "15550001111",
+-      e164: "+15551234567",
+-    });
++    const conversationInfo = parseConversationInfoPayload(text);
++    expect(conversationInfo["chat_id"]).toBe("cidTAPf+UoCMEqUyS6me/K4XQ==");
++    expect(text).not.toContain("15550001111");
++  });
++
++  it("omits chat_id for direct chats because it repeats the sender id", () => {
++    // DingTalk and similar channels have no per-conversation id in a 1:1 DM, so the
++    // plugin puts the peer's own user id in `OriginatingTo`. Rendering it back as
++    // `chat_id` is what made two different bots answer the same "conversation id".
++    const text = buildInboundUserContextPrefix({
++      ChatType: "direct",
++      OriginatingChannel: "dingtalk",
++      MessageSid: "msg-456",
++      SenderId: "060600286821508330",
++      OriginatingTo: "060600286821508330",
++    } as TemplateContext);
++
++    // Whether the block survives at all depends on the channel's direct-chat policy;
++    // what must hold either way is that neither id leaks into the prompt.
++    const conversationInfo = text.includes("Conversation info:")
++      ? parseConversationInfoPayload(text)
++      : {};
++    expect(conversationInfo["chat_id"]).toBeUndefined();
++    expect(conversationInfo["sender"]).toBeUndefined();
++    expect(text).not.toContain("060600286821508330");
+   });
+ 
+   it("includes dynamic per-turn flags in conversation info", () => {
+@@ -985,7 +1008,6 @@ describe("buildInboundUserContextPrefix", () => {
+     expect(conversationInfo["is_group_chat"]).toBe(true);
+     expect(conversationInfo["was_mentioned"]).toBe(true);
+     expect(conversationInfo["explicitly_mentioned_bot"]).toBe(false);
+-    expect(conversationInfo["mentioned_user_ids"]).toEqual(["U_OTHER", "U_HELPER"]);
+     expect(conversationInfo["mentioned_subteam_ids"]).toEqual(["S_ONCALL"]);
+     expect(conversationInfo["implicit_mention_kinds"]).toEqual(["bot_thread_participant"]);
+     expect(conversationInfo["mention_source"]).toBe("implicit_thread");
+@@ -1004,7 +1026,7 @@ describe("buildInboundUserContextPrefix", () => {
+     expect(text).not.toContain("SirPinchALotBot");
+   });
+ 
+-  it("trims sender_id in conversation info", () => {
++  it("omits a padded sender id from conversation info", () => {
+     const text = buildInboundUserContextPrefix({
+       ChatType: "group",
+       MessageSid: "msg-457",
+@@ -1012,17 +1034,19 @@ describe("buildInboundUserContextPrefix", () => {
+     } as TemplateContext);
+ 
+     const conversationInfo = parseConversationInfoPayload(text);
+-    expect(conversationInfo["sender"]).toEqual({ id: "289522496" });
++    expect(conversationInfo["sender"]).toBeUndefined();
++    expect(text).not.toContain("289522496");
+   });
+ 
+-  it("falls back to SenderId when sender phone is missing", () => {
++  it("omits a sender id that looks like an email address", () => {
+     const text = buildInboundUserContextPrefix({
+       ChatType: "group",
+       SenderId: " user@example.com ",
+     } as TemplateContext);
+ 
+     const conversationInfo = parseConversationInfoPayload(text);
+-    expect(conversationInfo["sender"]).toEqual({ id: "user@example.com" });
++    expect(conversationInfo["sender"]).toBeUndefined();
++    expect(text).not.toContain("user@example.com");
+   });
+ 
+   it("strips null bytes from serialized untrusted metadata blocks", () => {
+@@ -1048,7 +1072,6 @@ describe("buildInboundUserContextPrefix", () => {
+     expect(conversationInfo["message_id"]).toBe("msg--123");
+     expect(conversationInfo["reply_to_id"]).toBe("reply--122");
+     expect(conversationInfo["sender"]).toEqual({
+-      id: "id--9",
+       name: "Alice",
+       username: "alice",
+     });
+diff --git a/src/auto-reply/reply/inbound-meta.ts b/src/auto-reply/reply/inbound-meta.ts
+index bbc193c19..6b124298f 100644
+--- a/src/auto-reply/reply/inbound-meta.ts
++++ b/src/auto-reply/reply/inbound-meta.ts
+@@ -268,7 +268,6 @@ function buildConversationMentionMetadataPayload(
+     was_mentioned: ctx.WasMentioned === true ? true : undefined,
+     explicitly_mentioned_bot:
+       typeof ctx.ExplicitlyMentionedBot === "boolean" ? ctx.ExplicitlyMentionedBot : undefined,
+-    mentioned_user_ids: normalizePromptMetadataStringArray(ctx.MentionedUserIds),
+     mentioned_subteam_ids: normalizePromptMetadataStringArray(ctx.MentionedSubteamIds),
+     implicit_mention_kinds: normalizePromptMetadataStringArray(ctx.ImplicitMentionKinds),
+     mention_source: normalizePromptMetadataString(ctx.MentionSource),
+@@ -444,7 +443,6 @@ function buildReplyChainPayload(
+         message_id: normalizePromptMetadataString(entry.messageId),
+         thread_id: normalizePromptMetadataString(entry.threadId),
+         sender: normalizePromptMetadataString(entry.sender),
+-        sender_id: normalizePromptMetadataString(entry.senderId),
+         sender_username: normalizePromptMetadataString(entry.senderUsername),
+         timestamp: formatChatWindowTimestamp(entry.timestamp, envelope),
+         body,
+@@ -454,7 +452,6 @@ function buildReplyChainPayload(
+         media_ref: mediaRef,
+         reply_to_id: normalizePromptMetadataString(entry.replyToId),
+         forwarded_from: normalizePromptMetadataString(entry.forwardedFrom),
+-        forwarded_from_id: normalizePromptMetadataString(entry.forwardedFromId),
+         forwarded_from_username: normalizePromptMetadataString(entry.forwardedFromUsername),
+         forwarded_date: formatChatWindowTimestamp(entry.forwardedDate, envelope),
+       },
+@@ -646,22 +643,25 @@ export function buildInboundUserContextPrefix(
+       : Boolean(replyToId && chatWindowMessageIds.has(replyToId));
+   const chatWindowCoversHistory = structuredContext.some(isChatWindowHistoryContext);
+   const currentMessageContext = formatTelegramCurrentMessageContext(ctx);
+-  const senderId = normalizePromptMetadataString(ctx.SenderId);
+-  const senderE164 = normalizePromptMetadataString(ctx.SenderE164);
+-  const senderIdDigits = senderId?.replace(/\D/gu, "");
+-  const senderE164Digits = senderE164?.replace(/\D/gu, "");
++  // 渠道原生用户标识（userId / 电话号码）不进模型可见上下文：模型被问「对话 id 是多少」
++  // 时会把这些标识当成会话 ID 直接答给用户（0924：钉钉两个不同机器人报出同一个
++  // 提问者 userId）。发送者 ID 仍然保留在 ctx.SenderId 里供引擎内部使用（权限、审计、
++  // 投递、命令授权），只是不再渲染进给模型看的元信息块。模型侧只保留昵称。
+   const senderIdentity = {
+-    id: senderId,
+     name: normalizePromptMetadataString(ctx.SenderName),
+     username: normalizePromptMetadataString(ctx.SenderUsername),
+-    e164: senderE164Digits && senderE164Digits === senderIdDigits ? undefined : senderE164,
+     is_bot: typeof ctx.SenderIsBot === "boolean" ? ctx.SenderIsBot : undefined,
+   };
+ 
+   // Keep volatile conversation/message identifiers in the user-role block so the system
+   // prompt stays byte-stable across task-scoped sessions and reply turns.
+   const conversationInfo = {
+-    chat_id: shouldIncludeConversationInfo ? normalizeOptionalString(ctx.OriginatingTo) : undefined,
++    // 单聊的 OriginatingTo 就是对方（= 发送者）的用户 ID（钉钉等渠道单聊的 To 就是
++    // senderId），属于渠道原生标识，不能给模型；群聊的 OriginatingTo 是群会话 ID，保留。
++    chat_id:
++      shouldIncludeConversationInfo && !isDirect
++        ? normalizeOptionalString(ctx.OriginatingTo)
++        : undefined,
+     message_id: shouldIncludeConversationInfo ? resolvedMessageId : undefined,
+     reply_to_id: shouldIncludeConversationInfo
+       ? normalizePromptMetadataString(ctx.ReplyToId)

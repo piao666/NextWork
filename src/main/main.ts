@@ -3820,43 +3820,31 @@ const handleGatewaySelfRestartSettled = () => {
   );
 };
 
-const GATEWAY_PREWARM_DELAY_MS = 4_000;
-let gatewayPrewarmScheduled = false;
 /**
- * 刀3：中途重启（非首次 spawn）ready 后重置一次性开关，让下面这趟真·预热
- * 再跑一轮——重启后引擎进程是全新的，老进程暖的缓存全没了，不重置就等于
- * 中途重启后的首 turn 裸奔。配合 engineManager 侧"首启才设
- * OPENCLAW_SKIP_STARTUP_MODEL_PREWARM"，冷启动路径字节不变。
- */
-const resetGatewayPrewarmForRestartedProcess = () => {
-  const generation = getOpenClawEngineManager().getGatewayConnectionInfo().generation;
-  if (generation > 1) {
-    gatewayPrewarmScheduled = false;
-    console.log(
-      `[OpenClawRuntime] 刀3: restarted gateway process detected (generation=${generation}) — re-armed one-shot turn prewarm so the fresh process gets its warm-up turn`,
-    );
-  }
-};
-
-/**
- * Fire one background gateway turn after the ready handshake, so the cold
- * per-process prepare stages (skill snapshot / MCP bundle / plugin metadata,
- * ~2s combined) warm before the user's first real turn. Deliberately deferred
- * so startup UI and readiness probes get a clean event-loop window first.
+ * App 侧的 gateway turn 预热已于 2026-09-24 停用（原「刀3」那套）。
  *
- * Best-effort: gateway turned it down (no session yet, client gone, model
- * slow) logs and retries after the next self-restart, never blocks startup.
+ * 原设计：gateway ready 后延迟 4s，向「最近使用的 main-agent 会话」发一个隐藏
+ * 的 'ping'，指望引擎把三段冷准备（skill snapshot / MCP bundle / 插件元数据，
+ * 合计约 2s）热起来；中途重启（generation > 1）时重置一次性闩锁让新进程再热
+ * 一轮，首启则由 engineManager 给引擎设 OPENCLAW_SKIP_STARTUP_MODEL_PREWARM
+ * 让出这条路（那个开关是引擎启动侧的，不受本改动影响，照旧）。
+ *
+ * 停用原因（docs/NextWork引擎升级补充测试问题清单-开发反馈版-2026-09-23.md
+ * 的 ISSUE-03 已定案，其处理方向与本次改动一致）：
+ *   1. 它借用户的**真实会话**当探针 —— 引擎把 'ping' 当成"继续上一个任务"
+ *      接着往下执行，表现为"几天前发过消息的那条（置顶/第一条）对话，每次
+ *      启动都自动跑一遍"。客户端退休挡不住引擎侧那条 run，详见
+ *      OpenClawRuntimeAdapter.isPrewarmTurnActive 上的说明。
+ *   2. 收益很窄：只在"重启后 4s 内马上发消息"的窗口里省约 1.4s；而且它固定
+ *      打 main agent，用户若在数字员工会话里说话就完全白热。
+ *   3. 引擎侧本来就有正规预热（server-startup-handler-prewarm /
+ *      server-startup-context-cache-prewarm / system-ca-warmup），要补也该走
+ *      那边，而不是 app 侧发假消息。连带影响：首启第一轮回到"该冷就冷"，
+ *      这是停用的既定代价。
+ *
+ * 要恢复预热，必须先做出一个**不出现在会话列表里**的专用探针会话，再在这里
+ * 重新挂调度 —— 绝不能退回"取用户第一条会话"。
  */
-const scheduleGatewayTurnPrewarm = () => {
-  if (gatewayPrewarmScheduled || !openClawRuntimeAdapter) {
-    return;
-  }
-  gatewayPrewarmScheduled = true;
-  setTimeout(() => {
-    console.log(`[OpenClawRuntime] gateway turn prewarm scheduled ${GATEWAY_PREWARM_DELAY_MS}ms after ready.`);
-    void openClawRuntimeAdapter?.prewarmGatewayTurn();
-  }, GATEWAY_PREWARM_DELAY_MS).unref();
-};
 
 type OpenClawGatewayRepairResult = {
   success: boolean;
@@ -4305,8 +4293,6 @@ const getCoworkEngineRouter = () => {
           onGatewayClientReady: () => {
             getCronJobService().notifyGatewayReady();
             handleGatewaySelfRestartSettled();
-            resetGatewayPrewarmForRestartedProcess();
-            scheduleGatewayTurnPrewarm();
             setTimeout(() => {
               void refreshSkillCatalogFromGateway('gateway-ready');
             }, 0);

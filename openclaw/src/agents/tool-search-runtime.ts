@@ -386,12 +386,92 @@ function formatCatalogInputError(
   return `Invalid arguments for tool "${entry.id}": ${details}.${hint}`;
 }
 
+function expectsStructuredValue(schema: unknown): boolean {
+  if (!isRecord(schema)) {
+    return false;
+  }
+  const type = schema.type;
+  if (type === "array" || type === "object") {
+    return true;
+  }
+  return ["anyOf", "oneOf", "allOf"].some(
+    (key) =>
+      Array.isArray(schema[key]) &&
+      (schema[key] as unknown[]).some((candidate) => expectsStructuredValue(candidate)),
+  );
+}
+
+function parseStringifiedJsonValue(text: string): unknown {
+  const trimmed = text.trim();
+  // Weaker models routinely wrap JSON in a markdown fence before passing it.
+  const unfenced = trimmed.startsWith("```")
+    ? trimmed
+        .replace(/^```[a-zA-Z0-9_-]*\s*/, "")
+        .replace(/```$/, "")
+        .trim()
+    : trimmed;
+  if (!unfenced.startsWith("[") && !unfenced.startsWith("{")) {
+    return undefined;
+  }
+  try {
+    const parsed = JSON.parse(unfenced);
+    return typeof parsed === "object" && parsed !== null ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Restore nested arguments that a model serialized into JSON strings.
+ *
+ * Models that reach a deferred tool through `tool_call` frequently send arrays
+ * and objects as strings (e.g. `ask_user` arriving with
+ * `questions: "[{\"id\": ...}]"`). Schema validation then rejects the call with
+ * `questions: must be array` before the tool ever executes, so the model retries
+ * a few times and falls back to plain text — the user sees a text question
+ * instead of the interactive card. Rewrite only the properties whose schema
+ * expects an array/object and whose string value parses to one, in place, so the
+ * planned execution continues with the parsed value. Genuine type errors and
+ * non-JSON strings are left untouched and still fail validation.
+ */
+function relaxStringifiedJsonArguments(entry: ToolSearchCatalogEntry, value: unknown): boolean {
+  if (!isRecord(value)) {
+    return false;
+  }
+  const schema = isRecord(entry.parameters) ? entry.parameters : undefined;
+  const properties = isRecord(schema?.properties) ? schema.properties : undefined;
+  if (!properties) {
+    return false;
+  }
+  let changed = false;
+  for (const [name, propertySchema] of Object.entries(properties)) {
+    const current = value[name];
+    if (typeof current !== "string" || !expectsStructuredValue(propertySchema)) {
+      continue;
+    }
+    const parsed = parseStringifiedJsonValue(current);
+    if (parsed === undefined) {
+      continue;
+    }
+    value[name] = parsed;
+    changed = true;
+  }
+  return changed;
+}
+
 async function assertCatalogInputMatchesSchema(
   entry: ToolSearchCatalogEntry,
   value: unknown,
 ): Promise<void> {
   const validation = await validateCatalogSchemaValue(entry, "inputSchema", value);
   if (validation && !validation.ok) {
+    // One tolerant retry before rejecting: see relaxStringifiedJsonArguments.
+    if (relaxStringifiedJsonArguments(entry, value)) {
+      const relaxed = await validateCatalogSchemaValue(entry, "inputSchema", value);
+      if (relaxed?.ok) {
+        return;
+      }
+    }
     throw new ToolInputError(formatCatalogInputError(entry, validation.errors, value));
   }
 }

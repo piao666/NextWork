@@ -268,7 +268,6 @@ function buildConversationMentionMetadataPayload(
     was_mentioned: ctx.WasMentioned === true ? true : undefined,
     explicitly_mentioned_bot:
       typeof ctx.ExplicitlyMentionedBot === "boolean" ? ctx.ExplicitlyMentionedBot : undefined,
-    mentioned_user_ids: normalizePromptMetadataStringArray(ctx.MentionedUserIds),
     mentioned_subteam_ids: normalizePromptMetadataStringArray(ctx.MentionedSubteamIds),
     implicit_mention_kinds: normalizePromptMetadataStringArray(ctx.ImplicitMentionKinds),
     mention_source: normalizePromptMetadataString(ctx.MentionSource),
@@ -444,7 +443,6 @@ function buildReplyChainPayload(
         message_id: normalizePromptMetadataString(entry.messageId),
         thread_id: normalizePromptMetadataString(entry.threadId),
         sender: normalizePromptMetadataString(entry.sender),
-        sender_id: normalizePromptMetadataString(entry.senderId),
         sender_username: normalizePromptMetadataString(entry.senderUsername),
         timestamp: formatChatWindowTimestamp(entry.timestamp, envelope),
         body,
@@ -454,7 +452,6 @@ function buildReplyChainPayload(
         media_ref: mediaRef,
         reply_to_id: normalizePromptMetadataString(entry.replyToId),
         forwarded_from: normalizePromptMetadataString(entry.forwardedFrom),
-        forwarded_from_id: normalizePromptMetadataString(entry.forwardedFromId),
         forwarded_from_username: normalizePromptMetadataString(entry.forwardedFromUsername),
         forwarded_date: formatChatWindowTimestamp(entry.forwardedDate, envelope),
       },
@@ -646,22 +643,25 @@ export function buildInboundUserContextPrefix(
       : Boolean(replyToId && chatWindowMessageIds.has(replyToId));
   const chatWindowCoversHistory = structuredContext.some(isChatWindowHistoryContext);
   const currentMessageContext = formatTelegramCurrentMessageContext(ctx);
-  const senderId = normalizePromptMetadataString(ctx.SenderId);
-  const senderE164 = normalizePromptMetadataString(ctx.SenderE164);
-  const senderIdDigits = senderId?.replace(/\D/gu, "");
-  const senderE164Digits = senderE164?.replace(/\D/gu, "");
+  // 渠道原生用户标识（userId / 电话号码）不进模型可见上下文：模型被问「对话 id 是多少」
+  // 时会把这些标识当成会话 ID 直接答给用户（0924：钉钉两个不同机器人报出同一个
+  // 提问者 userId）。发送者 ID 仍然保留在 ctx.SenderId 里供引擎内部使用（权限、审计、
+  // 投递、命令授权），只是不再渲染进给模型看的元信息块。模型侧只保留昵称。
   const senderIdentity = {
-    id: senderId,
     name: normalizePromptMetadataString(ctx.SenderName),
     username: normalizePromptMetadataString(ctx.SenderUsername),
-    e164: senderE164Digits && senderE164Digits === senderIdDigits ? undefined : senderE164,
     is_bot: typeof ctx.SenderIsBot === "boolean" ? ctx.SenderIsBot : undefined,
   };
 
   // Keep volatile conversation/message identifiers in the user-role block so the system
   // prompt stays byte-stable across task-scoped sessions and reply turns.
   const conversationInfo = {
-    chat_id: shouldIncludeConversationInfo ? normalizeOptionalString(ctx.OriginatingTo) : undefined,
+    // 单聊的 OriginatingTo 就是对方（= 发送者）的用户 ID（钉钉等渠道单聊的 To 就是
+    // senderId），属于渠道原生标识，不能给模型；群聊的 OriginatingTo 是群会话 ID，保留。
+    chat_id:
+      shouldIncludeConversationInfo && !isDirect
+        ? normalizeOptionalString(ctx.OriginatingTo)
+        : undefined,
     message_id: shouldIncludeConversationInfo ? resolvedMessageId : undefined,
     reply_to_id: shouldIncludeConversationInfo
       ? normalizePromptMetadataString(ctx.ReplyToId)

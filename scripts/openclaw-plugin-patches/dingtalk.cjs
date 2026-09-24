@@ -40,6 +40,49 @@ function patchMessageHandler(dingtalkMsgHandlerPath, log) {
   }
 }
 
+/**
+ * 模型的对话 ID 误答修复（0924）。
+ *
+ * 症状：用户在钉钉单聊里问「你的对话id是多少」，机器人报出一串 18 位数字；
+ * 两个不同机器人（不同钉钉账号）报出的数字一模一样。
+ *
+ * 根因：钉钉单聊没有独立的会话标识，插件把发送者 ID 同时当成 envelope 的 from
+ * （直接进模型可见的消息头）和 inbound context 的 To/OriginatingTo（被引擎渲染成
+ * 元信息块里的 chat_id / sender.id）。同一用户在两个机器人那里 senderId 相同，
+ * 于是两个机器人都把「提问者自己的钉钉 userId」当成对话 ID 报了出来。
+ *
+ * 本补丁只改模型可见的 envelope 发送者标签：单聊取昵称，群聊取「群会话ID:昵称」。
+ * To/OriginatingTo/SenderId 一律不动——它们仍承载引擎内部的投递、权限与审计语义，
+ * 换成昵称会破坏外发与准入判断；模型可见的元信息块由引擎侧另行收敛。
+ */
+function patchDingtalkSenderLabel(messageHandlerPath, label, log) {
+  if (!fs.existsSync(messageHandlerPath)) {
+    log(`${label} not found, skipping sender label patch`);
+    return;
+  }
+
+  let src = fs.readFileSync(messageHandlerPath, 'utf8');
+  const patchMarker = 'dingtalk_sender_label_patch';
+  if (src.includes(patchMarker)) {
+    log(`${label} sender label patch already applied, skipping`);
+    return;
+  }
+
+  const pattern = /const envelopeFrom = isDirect \? senderId : `\$\{data\.conversationId\}:\$\{senderId\}`;/;
+  if (!pattern.test(src)) {
+    log(`${label}: envelope sender pattern not found, skipping sender label patch`);
+    return;
+  }
+
+  src = src.replace(
+    pattern,
+    'const envelopeFrom = isDirect ? /* ' + patchMarker + ' */ senderName : ' +
+      '`${data.conversationId}:${senderName}`;'
+  );
+  fs.writeFileSync(messageHandlerPath, src);
+  log(`Patched ${label}: inbound envelope labels the sender by nickname instead of the DingTalk userId`);
+}
+
 function findDingtalkDistMessageHandlers(pluginDir) {
   const distDir = path.join(pluginDir, 'dist');
   if (!fs.existsSync(distDir)) {
@@ -217,6 +260,13 @@ function patchDingtalk({ runtimeExtensionsDir, log }) {
   ];
   for (const messageHandlerPath of messageHandlerPaths) {
     patchMessageHandler(messageHandlerPath, log);
+    patchDingtalkSenderLabel(
+      messageHandlerPath,
+      messageHandlerPath.startsWith(pluginDir + path.sep + 'dist')
+        ? `dingtalk-connector/dist/${path.basename(messageHandlerPath)}`
+        : 'dingtalk-connector/src/core/message-handler.ts',
+      log
+    );
   }
 
   patchDingtalkAgentWorkspaceResolver(

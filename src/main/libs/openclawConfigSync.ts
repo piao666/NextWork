@@ -491,13 +491,29 @@ const _buildManagedSkillCreationPrompt = (skillsDirPath: string): string => [
 // MANAGED_WEATHER_TOOL_POLICY_PROMPT) per product decision 2026-09-14:
 // tool-shaped constraints belong next to the tool, not diluted into every
 // turn's system prompt.
+//
+// The question-tool clause (2026-09-24) restores what 1.0's
+// MANAGED_EXEC_SAFETY_PROMPT `### User Choices & Decisions` did, and it has to
+// name the tools: the composer's selectable card renders the tool call's
+// `questions` payload, so a plain-text clarification can never become a card.
+// Appending it here alone is not enough — the same rule is repeated in
+// turnCapabilityPrompt.ts COMMAND_EXECUTION_PROMPT and resources/SYSTEM_PROMPT.md,
+// because each of those reaches the model on paths this workspace prompt does not.
 const MANAGED_ASK_BEFORE_ASSUME_PROMPT = [
   '## Ask Before Assuming',
   '',
   'A request missing a required parameter is NOT ready to execute — ask first:',
   '- If the answer would differ depending on the missing value (date range, target',
-  '  person/group/file, unit, count, output format), that value is required. End the turn with ONE',
-  '  short clarifying question covering what you need, and do not call tools yet.',
+  '  person/group/file, unit, count, output format), that value is required.',
+  '- When the missing value is a choice between enumerable options (2-4 items, e.g. output',
+  '  format, file/folder, plan, scope, target channel), ask with the question tool — never in',
+  '  plain text. The desktop app renders that tool call as a selectable card in the composer,',
+  '  so the user picks instead of typing. Call `ask_user`, or `AskUserQuestion` when that is',
+  '  the one available; put every choice in its `options` field, the recommended choice first,',
+  '  and set `multiSelect: true` only when the user may pick several at once.',
+  '- Only when the missing value cannot be enumerated (a topic, a name, a date range —',
+  '  free-form input), end the turn with ONE short plain-text clarifying question and do not',
+  '  call other tools yet.',
   '- Never fill a missing parameter with a guessed default and present the result as the answer.',
   '  A default guess is almost always wrong AND it ends the conversation prematurely.',
   '- Ask only what is actually blocking — no interrogation, no optional preferences.',

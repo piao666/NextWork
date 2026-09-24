@@ -231,3 +231,124 @@ dev 跑的引擎在 `vendor/openclaw-runtime/win-x64/`（`openclaw/dist/` 是同
 一处），热修必须按 edit 独有的文案（`identical to the original.` /
 `produced identical content.`）锚定，否则会误删 write 那处。`gateway.asar` 属发版布局，
 不在此列。
+
+## 入站元信息不再外泄渠道原生用户标识（0924）
+
+`openclaw-inbound-meta-hide-native-ids.patch` 收敛 `src/auto-reply/reply/inbound-meta.ts`
+里**模型可见**的渠道原生用户标识。
+
+**症状**：在钉钉单聊里问机器人「你的对话 id 是多少」，机器人报出一串 18 位数字；
+两个不同的机器人（不同钉钉账号）报出一模一样的数字。
+
+**根因**：钉钉单聊没有独立的会话标识，插件把发送者 ID 同时当作 envelope 的 `from` 与
+inbound context 的 `To`/`OriginatingTo`/`SenderId`（插件里那行注释就是「✅ 修复：单聊用
+senderId」）。`buildInboundUserContextPrefix` 再把这些渲染成模型可见的
+`Conversation info` JSON 块，于是同一个提问者在两个机器人那里得到同一个「对话 ID」——
+模型答的其实是**提问者本人的 userId**，不是会话。
+
+**修法**（`inbound-meta.ts` 五处出口）：
+
+| 出口 | 改法 |
+| --- | --- |
+| `senderIdentity.id` | 删除（原 `ctx.SenderId`） |
+| `senderIdentity.e164` | 删除（连同 `senderIdDigits`/`senderE164Digits` 两个局部量） |
+| `conversationInfo.chat_id` | 仅**群聊**保留 `OriginatingTo`；单聊的 `OriginatingTo` 就是发送者 ID，不再注入 |
+| reply chain `sender_id` | 删除（原 `entry.senderId`） |
+| reply chain `forwarded_from_id` | 删除（原 `entry.forwardedFromId`） |
+| `mentioned_user_ids` | 删除（原 `ctx.MentionedUserIds`） |
+
+`senderIdentity` 只余 `{ name, username, is_bot }`，即模型侧只知道「谁说的」，不知道
+「他的渠道 uid 是什么」。同批同步改掉自带测试 `inbound-meta.test.ts` 的对应断言。
+
+**刻意保留的**：`ctx.SenderId`/`SenderE164`/`MentionedUserIds` 这些字段本身一个没删——
+权限判定、审计、外发投递、命令授权都还在用它们，本补丁只改**渲染进模型上下文的那个
+投影**。
+
+**插件侧配套**：钉钉插件 envelope 的发送者标签另由
+`scripts/openclaw-plugin-patches/dingtalk.cjs` 的 `patchDingtalkSenderLabel` 改成昵称
+（单聊取 `senderNick`，群聊取 `${conversationId}:${senderNick}`）。插件那侧只动
+envelope 的 `from`，`To`/`OriginatingTo`/`SenderId` 一律不碰，理由同上。两处一起才
+堵住「模型被问对话 id 时答出 userId」这条链。
+
+该补丁已在 `scripts/apply-openclaw-patches.cjs` 的 `v20260801StrongPatchValidators`
+登记强校验：两个哨兵注释 + `forbiddenSnippets` 逐条禁止上面六个出口的旧形态回潮——
+只断言哨兵的话，「改回其中一处」这种半吊子改动会照样把 userId 泄回模型。
+
+### 运行时产物热修（dev 立即生效）
+
+形态与「edit no-op」那节同类，`dist/inbound-meta-<hash>.js` 未 minify，另两处
+minified。可锚定的稳定字面量是**属性名**（不会被 mangle）：`is_bot`、`chat_id`、
+`originating` 段。chunk 文件名的内容哈希每次重建都变，热修脚本要 glob 不能硬编码。
+`gateway.asar` 属发版布局，不在此列。
+
+**落盘方式**：与 `openclaw-edit-noop-no-terminate.patch` 同一惯例——补丁本体 +
+`openclaw/src/auto-reply/reply/inbound-meta.ts` + `inbound-meta.test.ts` 一起提交
+（不做 skip-worktree）。
+
+## tool_call 参数里字符串化 JSON 的宽容解析（0924）
+
+`openclaw-tool-call-stringified-json-args.patch` 修的是「交互选择卡片退化成纯文本反问」：
+模型该弹卡片却只回一句文字问句，客户端永远等不到 `ask_user` 的工具调用。
+
+**症状**：输入「帮我做一份调查问卷」，模型回「这份调查问卷的主题是什么？（比如：产品满意度、
+员工调研、市场调研、培训评估等）」——正文里一个纯文本问句，没有任何卡片。
+
+**根因不在提示词，在参数校验**。这一版引擎开着 Tool Search 的 directory 模式，`ask_user`
+被收进 deferred 目录，模型要先 `tool_describe` 再用 `tool_call` 间接调用。弱模型（复现是
+qwen3.6-flash）走这条路时把 `questions` 数组序列化成了 JSON **字符串**，引擎在工具真正执行
+之前就按 JSON Schema 拒掉：
+
+```
+Invalid arguments for tool "openclaw:core:ask_user": questions: must be array.
+raw_params={"id":"ask_user","questions":"[{\"id\": \"survey_topic\", ...
+```
+
+模型重试若干次（含改试 `AskUserQuestion`，报错同源——两者是同一个工具的两个名字）后放弃，
+退回纯文本反问。
+
+**修法**（`src/agents/tool-search-runtime.ts`）：`assertCatalogInputMatchesSchema` 抛错前加
+一次宽容尝试——`relaxStringifiedJsonArguments` 只对「schema 期望 array/object、当前值是
+字符串、且该字符串能 parse 成对象」的属性**原地**写回解析结果，然后重新校验一次，通过就继续
+执行。真类型错误与解析不了的字符串原样放过，仍按老路失败。JSON 外面包了 markdown 围栏
+（```` ```json ````）的也一并剥掉——这是弱模型另一种常见包法。
+
+能「原地」改写就生效，是因为 `agent-tools.execution-validation.ts` 的
+`runWithToolExecutionValidation` 把校验器存进 ALS，`validateToolExecutionParams` 在**执行
+边界内**拿同一份 params 再调一次；改写后的值会落到真正执行上。
+
+**覆盖面**：凡属性 schema 是 array/object 的，所有经 `tool_call` 进来的同类参数都受益，不限
+于 `ask_user`；`dist/` 下的 `dynamic-tools-*`、`local-model-lean-*` 有同一份代码的副本，但
+dev 与发版的主路径都走 bundle 内联的那份。
+
+**配套（app 侧，不在本补丁内）**：`src/main/libs/agentEngine/turnCapabilityPrompt.ts` 的
+`ASK_USER_INTERACTION_PROMPT` 从「按 capability 注入」改成每轮无条件注入。两处缺一不可：
+提示词只管让模型**去调**（改前那轮 `hadToolCall: false`，压根没调工具），本补丁管让调用
+**别被参数校验打回**。
+
+**已知限制**：宽容只覆盖「schema 要 array/object、模型给了字符串」这一种偏差。模型把数组
+塞进错误字段名、或数组结构对但内容不合 schema（例如 options 少于 2 项）时照旧失败，这是有
+意的——那类错误继续硬失败比猜用户意图安全。
+
+该补丁已在 `scripts/apply-openclaw-patches.cjs` 的 `v20260801StrongPatchValidators` 登记强
+校验：断言 helper 存在**且**调用点存在。半吊子改动（原地写回了却没重新校验）在源码里看不出
+来，表现依旧是同一条报错，所以不能只断言 helper。
+
+### 运行时产物热修（dev 立即生效）
+
+dev 引擎跑的是 `vendor/openclaw-runtime/win-x64/gateway-bundle.mjs`（32MB minify 单文件，
+`current` 软链指向它）。可锚定的原文是一整行函数：
+
+```js
+async function EpA(e,t){let n=await aGc(e,"inputSchema",t);if(n&&!n.ok)throw new _o(IpA(e,n.errors,t))}
+```
+
+`EpA` 即 `assertCatalogInputMatchesSchema`，`ae` / `_o` / `IpA` 分别是 bundle 内的 isRecord、
+ToolInputError 与报错格式化函数。热修脚本 `scripts/patch-gateway-bundle-tool-json-args.cjs`
+（Patch D）按 `patch-gateway-bundle-fileurl.cjs`（Patch C）的同一惯例写成**锚定式 in-place
+patch**：锚点不唯一即 exit 1、已含 helper 名则 no-op、`--dry-run` 只验不写、写前留
+`.bak-tool-json-args-<stamp>` 备份。**win-x64 没有 `gateway-bundle.mjs.orig`**
+（`patch-gateway-bundle.cjs` 那条「从 pristine .orig 重新派生」的路径在这里走不通），所以只能
+就地打；bundle 重建后需重跑本脚本。`gateway.asar` 属发版布局，不在此列。
+
+**落盘方式**：与 `openclaw-edit-noop-no-terminate.patch` 同一惯例——补丁本体 +
+`openclaw/src/agents/tool-search-runtime.ts` 一起提交（不做 skip-worktree）。

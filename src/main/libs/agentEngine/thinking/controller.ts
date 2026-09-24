@@ -17,7 +17,7 @@ export interface OpenClawThinkingTurnContext {
   assistantMessageId?: string | null;
   toolUseMessageIdByToolCallId: Map<string, string>;
   thinking: OpenClawThinkingTurnState;
-  /** 预热轮（隐藏的 ping turn）——思考内容同样不能落库，见 prewarmGatewayTurn。 */
+  /** 预热轮（隐藏的 ping turn）——思考内容同样不能落库，见 isPrewarmTurnActive。 */
   isPrewarmTurn?: boolean;
 }
 
@@ -78,7 +78,7 @@ export class OpenClawThinkingController {
   }
 
   sync(sessionId: string, turn: OpenClawThinkingTurnContext): void {
-    // 预热轮的思考内容同样不能落库（契约见 prewarmGatewayTurn）。
+    // 预热轮的思考内容同样不能落库（契约见 isPrewarmTurnActive）。
     if (turn.isPrewarmTurn) return;
     const thinkingText = turn.thinking.currentText;
     if (!thinkingText) return;

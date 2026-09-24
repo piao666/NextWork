@@ -413,6 +413,29 @@ const legacyStrongPatchValidators = {
 };
 
 const v20260801StrongPatchValidators = {
+  'openclaw-inbound-meta-hide-native-ids.patch': [
+    {
+      file: 'src/auto-reply/reply/inbound-meta.ts',
+      snippets: [
+        '渠道原生用户标识（userId / 电话号码）不进模型可见上下文',
+        'shouldIncludeConversationInfo && !isDirect',
+      ],
+      // The patch strips the raw sender id / phone number out of FIVE separate
+      // model-visible spots (`senderIdentity.id`, `senderIdentity.e164`,
+      // `conversationInfo.chat_id` for direct chats, reply-chain `sender_id`,
+      // reply-chain `forwarded_from_id`, and `mentioned_user_ids`). A partial
+      // revert would leak the DingTalk userId again through whichever spot was
+      // left behind, so forbid all five shapes rather than only asserting the
+      // two positive sentinels.
+      forbiddenSnippets: [
+        'mentioned_user_ids: normalizePromptMetadataStringArray(ctx.MentionedUserIds),',
+        'sender_id: normalizePromptMetadataString(entry.senderId),',
+        'forwarded_from_id: normalizePromptMetadataString(entry.forwardedFromId),',
+        'e164: senderE164Digits && senderE164Digits === senderIdDigits ? undefined : senderE164,',
+        'chat_id: shouldIncludeConversationInfo ? normalizeOptionalString(ctx.OriginatingTo) : undefined,',
+      ],
+    },
+  ],
   'openclaw-edit-noop-no-terminate.patch': [
     {
       file: 'src/agents/sessions/tools/edit.ts',
@@ -438,6 +461,22 @@ const v20260801StrongPatchValidators = {
         'const isBinaryPayload = buffer.includes(0);',
         'is not inlined as text. Extract its contents with a command instead of read.',
       ],
+    },
+  ],
+  'openclaw-tool-call-stringified-json-args.patch': [
+    {
+      file: 'src/agents/tool-search-runtime.ts',
+      snippets: [
+        'function relaxStringifiedJsonArguments(',
+        'One tolerant retry before rejecting: see relaxStringifiedJsonArguments.',
+      ],
+      // A weak model reaching a deferred tool through `tool_call` sends arrays
+      // and objects as JSON strings; schema validation then rejects the call
+      // before it executes, the model retries a few times and gives up, and the
+      // user gets a plain-text question instead of the interactive card. The
+      // patch is invisible when half-applied — the relaxed value is written in
+      // place but the re-validation is dropped, so the same error keeps firing —
+      // hence the second snippet asserts the call site, not just the helper.
     },
   ],
   'openclaw-aborted-tool-loop-breaker.patch': [

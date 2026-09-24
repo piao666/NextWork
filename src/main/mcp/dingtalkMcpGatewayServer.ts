@@ -607,33 +607,14 @@ server.registerTool('dingtalk_get_tool_schema', {
   }
 });
 
-server.registerTool('dingtalk_get_tool_schema', {
-  description: 'Get the inputSchema (exact param names, types, required fields) for ONE DingTalk MCP tool, fetched on demand so the catalog stays compact. After dingtalk_list_servers, call this with the chosen server id + tool name BEFORE constructing args — never guess parameter names. Returns {name, description, inputSchema}.',
-  inputSchema: {
-    server: z.string().min(1).describe('mcp-gw server id (hex or named) — from dingtalk_list_servers'),
-    tool: z.string().min(1).describe('MCP tool name (snake_case), e.g. send_direct_message_as_user / create_personal_todo'),
-  },
-}, async ({ server: srv, tool }) => {
-  if (!srv || !tool) {
-    return textResult('server and tool are required', true);
-  }
-  try {
-    const r = await mcpRpc(srv, 'tools/list', {});
-    const msg = r.msg;
-    if (msg && msg.error) {
-      return textResult(annotateOrgNotAuthorized('mcp-gw error: ' + JSON.stringify(msg.error)), true);
-    }
-    const tools = msg && msg.result && Array.isArray(msg.result.tools) ? msg.result.tools : [];
-    const found = tools.find(function (t) { return t.name === tool; });
-    if (!found) {
-      return textResult('tool "' + tool + '" not found on server ' + srv + '. Available: ' + tools.map(function (t) { return t.name; }).join(', '), true);
-    }
-    return textResult(JSON.stringify({ name: found.name, description: found.description || '', inputSchema: found.inputSchema || null }, null, 2));
-  } catch (e) {
-    return textResult(annotateOrgNotAuthorized('dingtalk_get_tool_schema failed: ' + (e instanceof Error ? e.message : String(e))), true);
-  }
-});
-
+// NOTE: registerTool() throws synchronously on a duplicate tool name (MCP SDK
+// registerTool: "Tool <name> is already registered"). A second registration of
+// any tool here aborts module evaluation BEFORE server.connect() at the end of
+// this script, so the stdio child dies at startup and the engine reports
+// "MCP error -32000: Connection closed" with zero DingTalk bridge tools
+// registered — while the connector page still shows the account as connected
+// (that status chain only covers auth + config injection, never the MCP
+// handshake). Keep exactly one registration per tool name.
 server.registerTool('dingtalk_call', {
   description: 'Call a DingTalk mcp-gw MCP tool by server id + tool name. Use dingtalk_list_servers first to find the server id, then dingtalk_get_tool_schema to get the inputSchema, construct args strictly per schema, then call this. Examples: list todos -> dingtalk_call("todo-server-id","get_user_todos_in_current_org",{}). For ANY write/create/send/update/delete tool, first show the user the exact server+tool+args you will call and get confirmation, then call it.',
   inputSchema: {

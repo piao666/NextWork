@@ -70,58 +70,6 @@ import {
   resolveToolEventIsError,
 } from './openclawRuntimeAdapter';
 
-test('gateway turn prewarm continues the most recent main-agent session exactly once', async () => {
-  const adapter = new OpenClawRuntimeAdapter({} as never, {} as never);
-  const continueSession = vi.fn(async () => undefined);
-  adapter.continueSession = continueSession;
-  adapter.gatewayClient = {
-    start: () => {},
-    stop: () => {},
-    request: vi.fn(async () => ({ runId: 'prewarm-run' })),
-  };
-  (adapter as unknown as { store: { listSessions: () => unknown[] } }).store = {
-    listSessions: () => [{ id: 'main-session-1' }],
-  };
-
-  const first = await adapter.prewarmGatewayTurn();
-  expect(first).toBe(true);
-  expect(continueSession).toHaveBeenCalledTimes(1);
-  expect(continueSession).toHaveBeenCalledWith(
-    'main-session-1',
-    'ping',
-    expect.objectContaining({ skipInitialUserMessage: true }),
-  );
-
-  // Second call is a no-op — only the first prewarm wins.
-  const second = await adapter.prewarmGatewayTurn();
-  expect(second).toBe(false);
-  expect(continueSession).toHaveBeenCalledTimes(1);
-});
-
-test('gateway turn prewarm skips silently without a gateway client or a session', async () => {
-  const adapter = new OpenClawRuntimeAdapter({} as never, {} as never);
-  const continueSession = vi.fn(async () => undefined);
-  adapter.continueSession = continueSession;
-
-  // No gateway client yet.
-  const first = await adapter.prewarmGatewayTurn();
-  expect(first).toBe(false);
-
-  // Client present but no main-agent session.
-  adapter.gatewayClient = {
-    start: () => {},
-    stop: () => {},
-    request: vi.fn(async () => ({})),
-  };
-  (adapter as unknown as { store: { listSessions: () => unknown[] } }).store = {
-    listSessions: () => [],
-  };
-  const second = await adapter.prewarmGatewayTurn();
-  expect(second).toBe(false);
-
-  expect(continueSession).not.toHaveBeenCalled();
-});
-
 test('browser control requests use the embedded gateway RPC', async () => {
   const adapter = new OpenClawRuntimeAdapter({} as never, {} as never);
   const request = vi.fn(async () => ({ tabs: [] }));

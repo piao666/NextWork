@@ -245,11 +245,31 @@ const FILE_DELIVERY_PROMPT = [
   '桌面 App 遵循常驻交付规则提供链接；IM 渠道遵循当前渠道规则。不要交付输入文件。',
 ].join('\n');
 
+/**
+ * 提问纪律必须**每轮无条件注入**，不能挂在任何一个 capability 上。
+ *
+ * 历史教训（2026-09-24 定位）：这段规则原先只写在 `COMMAND_EXECUTION_PROMPT` 里，
+ * 而该段只在命令执行类正则命中时才注入。于是「帮我做一份调查问卷」这类请求
+ * 一个 capability 都不命中 —— 规则整轮没进上下文，模型只会用纯文本反问，
+ * 客户端永远等不到 `ask_user` 的工具调用，卡片自然出不来（1.0 无 capability 分段，
+ * 规则常驻 workspace 提示词，所以没有这个问题）。
+ *
+ * 同类出口只有本常量一处；`resources/SYSTEM_PROMPT.md` 与 workspace `AGENTS.md`
+ * 里的同义句子是常驻兜底，不要再把规则挪回按需注入的分段里。
+ */
+const ASK_USER_INTERACTION_PROMPT = [
+  '## 提问与用户选择',
+  '',
+  '动手之前先判断本轮要不要用户拍板：缺失的信息会实质改变交付结果、且只能由用户决定时，才停下来问。用户要的是结论（建议、比较、判断、评估、预测）时直接给结论，把信息缺口作为结论的置信条件说明，不要反过来问一堆条件；能按惯例安全默认时直接推进，也不要问。',
+  '需要用户决定、且候选项能在 2-4 个之间枚举时（输出格式、交付文件类型、方案、范围、目标渠道这一类），必须调用提问工具把候选项放进 `options`，让用户在客户端的选项卡上点选，不要把选项写成正文里的文字列表。选项里只放可选项本身，推荐项放第一位，只在用户可多选时带 `multiSelect`，不要自造「其他」选项。',
+  '缺失项无法枚举、只能自由输入时（主题、名称、日期区间、一段内容），用一句纯文本反问，得到回答前不要开始执行。',
+  '提问工具名是 `ask_user`（桌面端扩展提供的 `AskUserQuestion` 等价）。当前工具列表里没有直接列出它时，先 `tool_describe` 加载它的参数结构，再用 `tool_call` 调用；不要因为没直接看到工具名就退回纯文本反问。',
+].join('\n');
+
 const COMMAND_EXECUTION_PROMPT = [
   '## 命令执行与用户交互',
   '',
   '用户已经明确要求的低风险本地命令或代码执行可以直接进行，但必须遵守当前权限、安全和 Tool 限制。删除、破坏性覆盖或其他不可逆操作需要用户确认。',
-  '只有缺少会阻碍任务继续的用户选择时才询问；用户要求建议、比较或代为判断时直接给出判断。',
   '涉及本机文件、目录、安装位置或命令结果时，必须实际调用可用 Tool 并依据真实结果回答。不得用文字、HTML/XML 标签、折叠块或伪 Tool Call 假装正在执行。',
 ].join('\n');
 
@@ -259,6 +279,8 @@ export function buildTurnCapabilityPrompt(input: TurnCapabilityPromptInput): str
     skillId => skillId.trim().toLowerCase() === SkillCatalog.Id,
   ) ?? false;
   const sections = [
+    // 无条件段：不参与 capability 判定，任何一轮都要注入（见 ASK_USER_INTERACTION_PROMPT 注释）。
+    ASK_USER_INTERACTION_PROMPT,
     ...(usesSkillCatalog ? [buildSkillDiscoveryPrompt(input)] : []),
     ...capabilities.map(capability => {
       switch (capability) {
