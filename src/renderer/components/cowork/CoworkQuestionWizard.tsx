@@ -8,19 +8,23 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ASK_USER_QUESTION_TOOL_NAME } from '../../../shared/cowork/constants';
 import { i18nService } from '../../services/i18n';
 import type { CoworkPermissionRequest, CoworkPermissionResult } from '../../types/cowork';
-import { COWORK_DETAIL_CONTENT_CLASS, COWORK_DETAIL_GUTTER_CLASS } from './messageDisplayUtils';
 
 /**
  * 「需要用户确认」的提问卡片。
  *
- * 刻意不做浮层弹窗：提问是对话的一部分（引擎正等这个回答才继续），
- * 内联在对话流末尾既不会盖住上下文，也不会被误当成系统级报错。
- * 系统级报错（引擎断连那类）才走弹窗。渲染点见 CoworkSessionDetail
- * 的 renderConversationTurns 之后。
+ * 渲染在输入框槽位（CoworkSessionDetail 的 Input Area 里）—— 引擎正等这个
+ * 回答才继续，卡片出现在视线焦点所在处，既不盖上下文，也不会被误当成系统级
+ * 报错；待答期间输入框本体让位（保持挂载、视觉隐藏）。系统级报错（引擎断连
+ * 那类）仍走浮层。
+ *
+ * 卡片自带高度上限与内部滚动：槽位是 shrink-0 不可滚。问题解析为空时返回
+ * null，槽位用同一个 parseQuestionItems 判据决定是否让位。
  */
 interface CoworkQuestionWizardProps {
   permission: CoworkPermissionRequest;
   onRespond: (result: CoworkPermissionResult) => Promise<boolean> | boolean | void;
+  /** 产物面板展开时槽位会变矮（Input Area 让位给面板），卡片跟着收一档限高。 */
+  compact?: boolean;
 }
 
 type QuestionOption = {
@@ -75,69 +79,85 @@ const renderQuestionText = (text: string): React.ReactNode[] => {
   return parts;
 };
 
+/**
+ * 从 permission 载荷里解析出问题列表。
+ *
+ * 导出给 CoworkSessionDetail 用：卡片在没有可渲染问题时返回 null，
+ * 输入框槽位必须按同一判据决定「让不让位」—— 只按 permission 非空判断的话，
+ * 解析失败的请求会留下一块空槽位，用户既看不到卡片也没了输入框。
+ */
+export const parseQuestionItems = (
+  toolName: string,
+  toolInput: unknown,
+): QuestionItem[] => {
+  if (toolName !== ASK_USER_QUESTION_TOOL_NAME) return [];
+  if (!toolInput || typeof toolInput !== 'object') return [];
+  const rawQuestions = (toolInput as Record<string, unknown>).questions;
+  if (!Array.isArray(rawQuestions)) return [];
+
+  return rawQuestions
+    .map((question) => {
+      if (!question || typeof question !== 'object') return null;
+      const record = question as Record<string, unknown>;
+      const options = Array.isArray(record.options)
+        ? record.options
+            .map((option) => {
+              if (!option || typeof option !== 'object') return null;
+              const optionRecord = option as Record<string, unknown>;
+              if (typeof optionRecord.label !== 'string') return null;
+              return {
+                label: optionRecord.label,
+                description: typeof optionRecord.description === 'string'
+                  ? optionRecord.description
+                  : undefined,
+              } as QuestionOption;
+            })
+            .filter(Boolean) as QuestionOption[]
+        : [];
+
+      if (typeof record.question !== 'string') {
+        return null;
+      }
+
+      return {
+        id: typeof record.id === 'string' ? record.id : undefined,
+        question: record.question,
+        header: typeof record.header === 'string' ? record.header : undefined,
+        title: typeof record.title === 'string' ? record.title : undefined,
+        subtitle: typeof record.subtitle === 'string' ? record.subtitle : undefined,
+        options,
+        multiSelect: Boolean(record.multiSelect),
+        isOther: typeof record.isOther === 'boolean' ? record.isOther : undefined,
+        isSecret: record.isSecret === true,
+        secretStore: record.secretStore && typeof record.secretStore === 'object'
+          && typeof (record.secretStore as Record<string, unknown>).name === 'string'
+          ? {
+              name: (record.secretStore as Record<string, unknown>).name as string,
+              allowedHosts: Array.isArray((record.secretStore as Record<string, unknown>).allowedHosts)
+                ? ((record.secretStore as Record<string, unknown>).allowedHosts as unknown[])
+                    .filter((host): host is string => typeof host === 'string')
+                : undefined,
+              reason: typeof (record.secretStore as Record<string, unknown>).reason === 'string'
+                ? (record.secretStore as Record<string, unknown>).reason as string
+                : undefined,
+            }
+          : undefined,
+      } as QuestionItem;
+    })
+    .filter(Boolean) as QuestionItem[];
+};
+
 const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
   permission,
   onRespond,
+  compact = false,
 }) => {
   const toolInput = useMemo(() => permission.toolInput ?? {}, [permission.toolInput]);
 
-  const questions = useMemo<QuestionItem[]>(() => {
-    if (permission.toolName !== ASK_USER_QUESTION_TOOL_NAME) return [];
-    if (!toolInput || typeof toolInput !== 'object') return [];
-    const rawQuestions = (toolInput as Record<string, unknown>).questions;
-    if (!Array.isArray(rawQuestions)) return [];
-
-    return rawQuestions
-      .map((question) => {
-        if (!question || typeof question !== 'object') return null;
-        const record = question as Record<string, unknown>;
-        const options = Array.isArray(record.options)
-          ? record.options
-              .map((option) => {
-                if (!option || typeof option !== 'object') return null;
-                const optionRecord = option as Record<string, unknown>;
-                if (typeof optionRecord.label !== 'string') return null;
-                return {
-                  label: optionRecord.label,
-                  description: typeof optionRecord.description === 'string'
-                    ? optionRecord.description
-                    : undefined,
-                } as QuestionOption;
-              })
-              .filter(Boolean) as QuestionOption[]
-          : [];
-
-        if (typeof record.question !== 'string') {
-          return null;
-        }
-
-        return {
-          id: typeof record.id === 'string' ? record.id : undefined,
-          question: record.question,
-          header: typeof record.header === 'string' ? record.header : undefined,
-          title: typeof record.title === 'string' ? record.title : undefined,
-          subtitle: typeof record.subtitle === 'string' ? record.subtitle : undefined,
-          options,
-          multiSelect: Boolean(record.multiSelect),
-          isOther: typeof record.isOther === 'boolean' ? record.isOther : undefined,
-          isSecret: record.isSecret === true,
-          secretStore: record.secretStore && typeof record.secretStore === 'object'
-            && typeof (record.secretStore as Record<string, unknown>).name === 'string'
-            ? {
-                name: (record.secretStore as Record<string, unknown>).name as string,
-                allowedHosts: Array.isArray((record.secretStore as Record<string, unknown>).allowedHosts)
-                  ? ((record.secretStore as Record<string, unknown>).allowedHosts as unknown[])
-                      .filter((host): host is string => typeof host === 'string')
-                  : undefined,
-                reason: typeof (record.secretStore as Record<string, unknown>).reason === 'string'
-                  ? (record.secretStore as Record<string, unknown>).reason as string
-                  : undefined,
-              }
-            : undefined,
-        } as QuestionItem;
-      })
-      .filter(Boolean) as QuestionItem[];
-  }, [permission.toolName, toolInput]);
+  const questions = useMemo<QuestionItem[]>(
+    () => parseQuestionItems(permission.toolName, toolInput),
+    [permission.toolName, toolInput],
+  );
 
   const [currentStep, setCurrentStep] = useState(0);
   const [answers, setAnswers] = useState<Record<string, string>>({});
@@ -435,11 +455,15 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
 
   return (
     <div
-      className={`py-2 ${COWORK_DETAIL_GUTTER_CLASS} animate-message-in`}
+      className="animate-message-in py-2"
       data-cowork-search-exclude="true"
     >
-      <div className={COWORK_DETAIL_CONTENT_CLASS}>
-        <div className="rounded-2xl border border-border bg-surface px-3.5 py-6">
+      {/* 卡片现在渲染在输入框槽位里（CoworkSessionDetail 的 Input Area），
+          横向列宽由槽位提供（Input Area 带 gutter、promptContentAnchorRef 带
+          760 居中列宽），这里只保留垂直留白与卡片本体。
+          高度上限必须自带：Input Area 是 shrink-0 不可滚，分步问答 + 多选项
+          不加限制会直接顶穿视口。 */}
+      <div className={`flex ${compact ? 'max-h-[min(40vh,260px)]' : 'max-h-[min(60vh,420px)]'} flex-col overflow-hidden rounded-2xl border border-border bg-surface px-3.5 py-6`}>
           {/* 顶部：标题 + 步进 / 关闭 */}
           <div className="flex items-start gap-3">
             <div className="min-w-0 flex-1">
@@ -503,7 +527,8 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
           </div>
 
           {/* 题干 */}
-          <div key={stepIndex} className="animate-fade-in-up">
+          {/* 题干区：唯一可滚动的部分（卡片有高度上限，标题与底栏固定）。 */}
+          <div key={stepIndex} className="animate-fade-in-up min-h-0 flex-1 overflow-y-auto">
             {currentQuestion.header && (
               <div className="mt-2.5 flex items-center gap-2">
                 <span className="inline-block rounded-full bg-primary/10 px-2 py-0.5 text-[11px] font-medium text-primary">
@@ -627,36 +652,37 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
               )}
               <div className="mx-1.5 border-t border-border" />
             </div>
+          </div>
 
-            {/* 收尾：跳过 / 提交 —— 跳过始终在位（最后一题等同「按已有答案交卷」），
-                免得用户走到最后一题才发现退无可退。 */}
-            <div className="flex items-center justify-end gap-4 pt-3">
-              {submitError && (
-                <span className="mr-auto text-xs text-danger" role="alert">{submitError}</span>
-              )}
-              <button
-                type="button"
-                onClick={handleSkip}
-                disabled={isSubmitting}
-                className="inline-flex h-8 items-center justify-center rounded-full bg-surface-raised px-[19px] py-1.5 text-sm font-medium leading-5 text-foreground transition-colors hover:text-foreground disabled:opacity-40 dark:bg-surface-raised dark:text-secondary"
-              >
-                {i18nService.t('coworkQuestionWizardSkip')}
-              </button>
-              <button
-                type="button"
-                onClick={handleSubmit}
-                disabled={!allResolved || isSubmitting}
-                className="inline-flex h-8 items-center justify-center rounded-full bg-primary px-5 py-1.5 text-sm font-medium leading-5 text-white transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-primary dark:text-primary-foreground dark:disabled:hover:bg-primary"
-                title={!allResolved ? i18nService.t('coworkQuestionWizardAnswerRequired') : undefined}
-              >
-                {isSubmitting
-                  ? i18nService.t('coworkQuestionWizardSubmitting')
-                  : i18nService.t('coworkQuestionWizardSubmit')}
-              </button>
-            </div>
+          {/* 收尾：跳过 / 提交 —— 固定在卡片底栏，不跟着选项区滚，
+              免得答案多的时候用户要滚到底才看得见提交。
+              跳过始终在位（最后一题等同「按已有答案交卷」），
+              免得用户走到最后一题才发现退无可退。 */}
+          <div className="mt-3 flex shrink-0 items-center justify-end gap-4">
+            {submitError && (
+              <span className="mr-auto text-xs text-danger" role="alert">{submitError}</span>
+            )}
+            <button
+              type="button"
+              onClick={handleSkip}
+              disabled={isSubmitting}
+              className="inline-flex h-8 items-center justify-center rounded-full bg-surface-raised px-[19px] py-1.5 text-sm font-medium leading-5 text-foreground transition-colors hover:text-foreground disabled:opacity-40 dark:bg-surface-raised dark:text-secondary"
+            >
+              {i18nService.t('coworkQuestionWizardSkip')}
+            </button>
+            <button
+              type="button"
+              onClick={handleSubmit}
+              disabled={!allResolved || isSubmitting}
+              className="inline-flex h-8 items-center justify-center rounded-full bg-primary px-5 py-1.5 text-sm font-medium leading-5 text-white transition-colors hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-primary dark:text-primary-foreground dark:disabled:hover:bg-primary"
+              title={!allResolved ? i18nService.t('coworkQuestionWizardAnswerRequired') : undefined}
+            >
+              {isSubmitting
+                ? i18nService.t('coworkQuestionWizardSubmitting')
+                : i18nService.t('coworkQuestionWizardSubmit')}
+            </button>
           </div>
         </div>
-      </div>
     </div>
   );
 };

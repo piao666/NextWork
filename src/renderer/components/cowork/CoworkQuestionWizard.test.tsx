@@ -38,8 +38,8 @@ const SINGLE_QUESTION = [
   },
 ];
 
-describe('CoworkQuestionWizard（对话内联的提问卡片）', () => {
-  test('内联渲染，不带浮层遮罩 —— 提问属于对话流的一部分', () => {
+describe('CoworkQuestionWizard（输入框槽位的提问卡片）', () => {
+  test('内联渲染，不带浮层遮罩 —— 它占的是输入框的位置', () => {
     const html = renderToStaticMarkup(
       <CoworkQuestionWizard permission={buildPermission(SINGLE_QUESTION)} onRespond={() => {}} />,
     );
@@ -48,12 +48,15 @@ describe('CoworkQuestionWizard（对话内联的提问卡片）', () => {
     expect(html).not.toContain('fixed inset-0');
   });
 
-  test('挂在会话搜索的排除名单里，且带对话列宽', () => {
+  test('挂在会话搜索的排除名单里，且自带高度上限（横向列宽由槽位提供）', () => {
     const html = renderToStaticMarkup(
       <CoworkQuestionWizard permission={buildPermission(SINGLE_QUESTION)} onRespond={() => {}} />,
     );
     expect(html).toContain('data-cowork-search-exclude="true"');
-    expect(html).toContain('max-w-[760px]');
+    // 列宽（max-w-[760px]）改由输入框槽位的容器提供，组件不再自带；
+    // 但高度上限必须自带 —— 输入框槽位是 shrink-0，不可滚，内容会顶穿视口。
+    expect(html).not.toContain('max-w-[760px]');
+    expect(html).toContain('max-h-[min(60vh,420px)]');
   });
 
   test('选项带序号与右侧箭头，题干与说明都在', () => {

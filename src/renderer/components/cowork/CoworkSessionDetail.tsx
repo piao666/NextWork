@@ -4,9 +4,7 @@ import {
   ComputerDesktopIcon,
   DocumentArrowDownIcon,
   DocumentArrowUpIcon,
-  ExclamationTriangleIcon,
   PhotoIcon,
-  QuestionMarkCircleIcon,
 } from '@heroicons/react/24/outline';
 import { AgentId } from '@shared/agent';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
@@ -14,7 +12,6 @@ import { createPortal } from 'react-dom';
 import { shallowEqual, useDispatch, useSelector } from 'react-redux';
 
 import { stripGoalCommandPrefixForDisplay } from '../../../common/sessionTitle';
-import { replaceOpenClawBrandText } from '../../../shared/branding/openClawBrandText';
 import {
   BrowserDisplayMode,
   normalizeBrowserWebAccessConfig,
@@ -61,6 +58,7 @@ import {
 import { copyTextToClipboard } from '../../services/clipboard';
 import { configService, ConfigServiceEvent } from '../../services/config';
 import { coworkService } from '../../services/cowork';
+import { localizeEngineFallbackAssistantText } from '../../services/coworkErrorDisplay';
 import { i18nService } from '../../services/i18n';
 import { getInstalledKitSkillIds } from '../../services/kitCapability';
 import { readLocalServiceProjectDirectoryCandidate } from '../../services/localServiceProjectDirectoryCache';
@@ -119,7 +117,6 @@ import type {
   CoworkImageAttachment,
   CoworkMessage,
   CoworkMessageMetadata,
-  CoworkPermissionRequest,
   CoworkPermissionResult,
   SubagentSessionSummary,
 } from '../../types/cowork';
@@ -129,7 +126,6 @@ import {
   CoworkSessionStatusValue,
 } from '../../types/cowork';
 import type { MediaAttachmentRef } from '../../types/mediaGeneration';
-import { localizeEngineFallbackAssistantText } from '../../services/coworkErrorDisplay';
 import { sanitizeUserVisibleBrandText } from '../../utils/brandSanitizer';
 import { parseUserMessageForDisplay } from '../../utils/userMessageDisplay';
 import {
@@ -153,6 +149,7 @@ import ComposeIcon from '../icons/ComposeIcon';
 import FileTypeIcon from '../icons/fileTypes/FileTypeIcon';
 import SidebarToggleIcon from '../icons/SidebarToggleIcon';
 import SubagentIcon from '../icons/SubagentIcon';
+import TaskPauseIcon from '../icons/TaskPauseIcon';
 import MarkdownContent from '../MarkdownContent';
 import type { AgentSelectorOption } from './AgentContextAvatar';
 import AssistantTurnBlock, { ContextCompactionDivider } from './AssistantTurnBlock';
@@ -172,8 +169,9 @@ import {
 import { resolveActiveCoworkError } from './coworkActiveError';
 import CoworkBtwFloatingPanel from './CoworkBtwFloatingPanel';
 import CoworkModelErrorNotice from './CoworkModelErrorNotice';
+import CoworkPermissionCard from './CoworkPermissionCard';
 import CoworkPromptInput, { type CoworkPromptInputRef } from './CoworkPromptInput';
-import CoworkQuestionWizard from './CoworkQuestionWizard';
+import CoworkQuestionWizard, { parseQuestionItems } from './CoworkQuestionWizard';
 import LazyRenderTurn, { clearHeightCache } from './LazyRenderTurn';
 import {
   buildConversationTurns,
@@ -186,6 +184,7 @@ import {
   MEDIA_TOKEN_DISPLAY_RE,
   type ToolGroupItem,
 } from './messageDisplayUtils';
+import PlanConfirmationCard from './PlanConfirmationCard';
 import { parseProposedPlanBlock } from './proposedPlanParser';
 import { buildSelectedKitContextPrompt } from './selectedKitContextPrompt';
 import { buildSelectedSkillRoutingPrompt } from './selectedSkillRoutingPrompt';
@@ -225,9 +224,6 @@ interface CoworkSessionDetailProps {
   onToggleSidebar?: () => void;
   onNewChat?: () => void;
   updateBadge?: React.ReactNode;
-  minimizedPermission?: CoworkPermissionRequest | null;
-  onRestorePermission?: () => void;
-  onRespondToPermission?: (result: CoworkPermissionResult) => void;
   /**
    * 引擎还在启动窗口期、消息正排队等它就绪。为真时把等待指示器换成
    * "环境准备中"面板（冷启动 20～40 秒，只转圈会被当成卡死）。
@@ -348,32 +344,6 @@ const RAIL_LINE_HEIGHT = 3;
 const RAIL_TARGET_RENDER_RELEASE_DELAY = 2400;
 const RAIL_TARGET_SCROLL_RETRY_LIMIT = 6;
 
-const getPermissionPreviewText = (permission: CoworkPermissionRequest): string => {
-  const toolInput = permission.toolInput ?? {};
-  if (permission.toolName === 'AskUserQuestion') {
-    const rawQuestions = (toolInput as Record<string, unknown>).questions;
-    if (Array.isArray(rawQuestions)) {
-      const firstQuestion = rawQuestions.find((question): question is Record<string, unknown> => (
-        !!question && typeof question === 'object' && !Array.isArray(question)
-      ));
-      if (typeof firstQuestion?.question === 'string') {
-        return firstQuestion.question;
-      }
-    }
-  }
-
-  const command = (toolInput as Record<string, unknown>).command;
-  if (typeof command === 'string' && command.trim()) {
-    return command.trim();
-  }
-
-  try {
-    return JSON.stringify(toolInput);
-  } catch {
-    return permission.toolName;
-  }
-};
-
 const getRailLineWidth = (
   index: number,
   activeIndex: number,
@@ -393,6 +363,8 @@ const getRailLineWidth = (
 interface LatestProposedPlan {
   messageId: string;
   planTextHash: string;
+  /** 计划正文，给输入框槽位的计划确认卡片做埋点参数用。 */
+  planText: string;
 }
 
 const hashProposedPlanText = (value: string): string => {
@@ -412,6 +384,7 @@ const findLatestProposedPlan = (messages: CoworkMessage[]): LatestProposedPlan |
     return {
       messageId: message.id,
       planTextHash: hashProposedPlanText(proposedPlan.planText),
+      planText: proposedPlan.planText,
     };
   }
   return null;
@@ -1333,9 +1306,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   onToggleSidebar,
   onNewChat,
   updateBadge,
-  minimizedPermission,
-  onRestorePermission,
-  onRespondToPermission,
   enginePreparing = false,
   debugPayload = null,
 }) => {
@@ -1352,16 +1322,18 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const isStreaming = debugPayload ? debugPayload.isStreaming : reduxIsStreaming;
   const currentActivity = debugPayload ? null : reduxCurrentActivity;
   const currentActivityTimeline = debugPayload ? debugPayload.activityTimeline : reduxActivityTimeline;
-  // 「需要用户确认」的提问不再走 App 的浮层弹窗，改内联在对话流末尾（见 renderConversationTurns 之后）。
-  // 只有 ask_user_question 这一类进来；执行权限（Bash 审批那类）仍归 App 的 CoworkPermissionModal。
-  const pendingQuestionPermission = useSelector(selectFirstCurrentSessionPendingPermission);
+  // 「需要用户确认」的三类系统交互（提问 / 执行权限 / 计划确认）统一内联在
+  // 输入框槽位（见下面的 Input Area）：待答期间输入框本体让位，答完卡片消失。
+  // 挂起权限按 toolName 分流 —— 提问类走 CoworkQuestionWizard，其余（Bash 审批
+  // 那类）走 CoworkPermissionCard；样式调试的假请求共用同一个字段，同样分流。
+  const pendingPermission = useSelector(selectFirstCurrentSessionPendingPermission);
   const styleDebug = useStyleDebugState();
-  const debugQuestionPermission = styleDebug.permissionRequest;
+  const debugPermission = styleDebug.permissionRequest;
   const setDebugPermissionKind = styleDebug.setPermissionKind;
-  const questionPermission = debugQuestionPermission
-    ?? (pendingQuestionPermission?.toolName === ASK_USER_QUESTION_TOOL_NAME
-      ? pendingQuestionPermission
-      : null);
+  const activePermission = debugPermission ?? pendingPermission ?? null;
+  const questionPermission =
+    activePermission?.toolName === ASK_USER_QUESTION_TOOL_NAME ? activePermission : null;
+  const inlinePermission = questionPermission ? null : activePermission;
   const [subagents, setSubagents] = useState<SubagentSessionSummary[]>([]);
   const [subagentsLoading, setSubagentsLoading] = useState(false);
   const [selectedSubagent, setSelectedSubagent] = useState<SubagentSessionSummary | null>(null);
@@ -1485,42 +1457,40 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const scrollToBottomIntentRef = useRef(false);
   const scrollToBottomSettleTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
   const suppressSelectedTextActionUntilRef = useRef(0);
-  const minimizedPermissionPreview = minimizedPermission
-    ? getPermissionPreviewText(minimizedPermission)
-    : '';
-  // AskUserQuestion is the agent asking for input, not a risky action awaiting
-  // approval — style it neutrally instead of as an amber warning.
-  const isMinimizedQuestionPermission = minimizedPermission?.toolName === 'AskUserQuestion';
-  const handleDenyMinimizedPermission = useCallback(() => {
-    onRespondToPermission?.({
-      behavior: 'deny',
-      message: 'Permission denied',
-    });
-  }, [onRespondToPermission]);
-
   const clearScrollToBottomSettleTimers = useCallback(() => {
     scrollToBottomSettleTimersRef.current.forEach(timer => clearTimeout(timer));
     scrollToBottomSettleTimersRef.current = [];
   }, []);
 
-  // 提问卡片的回执：假请求（样式调试）没有对应的引擎挂起项，提交只当作收起卡片。
-  const handleQuestionPermissionResponse = useCallback(async (result: CoworkPermissionResult) => {
-    if (debugQuestionPermission) {
+  // 系统交互卡片的回执：假请求（样式调试）没有对应的引擎挂起项，提交只当作收起卡片。
+  const respondToPendingInteraction = useCallback(async (
+    requestId: string,
+    result: CoworkPermissionResult,
+  ) => {
+    if (debugPermission) {
       setDebugPermissionKind(null);
       return true;
     }
-    if (!questionPermission) return false;
-    return coworkService.respondToPermission(questionPermission.requestId, result);
-  }, [debugQuestionPermission, questionPermission, setDebugPermissionKind]);
+    return coworkService.respondToPermission(requestId, result);
+  }, [debugPermission, setDebugPermissionKind]);
 
-  // 卡片是对话流的最后一块：新提问到达时滚到底，否则用户停在上面就看不见它。
-  const questionPermissionRequestId = questionPermission?.requestId;
-  useEffect(() => {
-    if (!questionPermissionRequestId) return;
-    const container = scrollContainerRef.current;
-    if (!container) return;
-    container.scrollTo({ top: container.scrollHeight, behavior: 'smooth' });
-  }, [questionPermissionRequestId]);
+  const handleQuestionPermissionResponse = useCallback(
+    async (result: CoworkPermissionResult) => (
+      questionPermission
+        ? respondToPendingInteraction(questionPermission.requestId, result)
+        : false
+    ),
+    [questionPermission, respondToPendingInteraction],
+  );
+
+  const handleInlinePermissionResponse = useCallback(
+    async (result: CoworkPermissionResult) => (
+      inlinePermission
+        ? respondToPendingInteraction(inlinePermission.requestId, result)
+        : false
+    ),
+    [inlinePermission, respondToPendingInteraction],
+  );
 
   const updateShouldAutoScroll = useCallback((enabled: boolean) => {
     shouldAutoScrollRef.current = enabled;
@@ -1852,6 +1822,8 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   }, [currentSession?.id, currentSession?.status, isStreaming, debugActive]);
 
   const handleConfirmPlan = useCallback(async (messageId: string) => {
+    // 样式调试态：假会话不发消息（确认卡片照样能点，只是不落真实链路）。
+    if (debugActive) return;
     if (!currentSession?.id || !latestProposedPlan || latestProposedPlan.messageId !== messageId) return;
     if (isSessionBusy || currentSession.status === CoworkSessionStatusValue.Running) {
       window.dispatchEvent(new CustomEvent('app:showToast', {
@@ -1888,9 +1860,14 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       sessionId: currentSession.id,
       messageId,
     }));
-  }, [confirmExecutionSkillPrompt, currentSession?.id, currentSession?.status, dispatch, isSessionBusy, latestProposedPlan, onContinue]);
+  }, [confirmExecutionSkillPrompt, currentSession?.id, currentSession?.status, debugActive, dispatch, isSessionBusy, latestProposedPlan, onContinue]);
 
   const handleAdjustPlan = useCallback((messageId: string) => {
+    // 样式调试态：只把焦点还给输入框（假会话不写库）。
+    if (debugActive) {
+      promptInputRef.current?.focus();
+      return;
+    }
     if (!currentSession?.id || !latestProposedPlan || latestProposedPlan.messageId !== messageId) return;
     dispatch(setPlanConfirmationHandled({
       sessionId: currentSession.id,
@@ -1906,7 +1883,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       'CoworkSessionDetail',
       `User chose to adjust proposed plan ${messageId} for session ${currentSession.id}.`,
     );
-  }, [currentSession?.id, dispatch, latestProposedPlan]);
+  }, [currentSession?.id, debugActive, dispatch, latestProposedPlan]);
 
   const handleAssistantTextSelection = useCallback(() => {
     if (remoteManaged) return;
@@ -5390,16 +5367,36 @@ if (isAgentBrowserPreviewTabOpen) {
   const resolvedRailIndex = currentRailIndex < 0 || currentRailIndex >= railItems.length
     ? railItems.length - 1
     : currentRailIndex;
-  const planConfirmationMessageId = (
-    latestProposedPlan
+  // 计划确认卡片的判据：最新那份计划 + 处于计划模式 + 没在跑 + 这轮还没确认过。
+  // 样式调试开关直接短路成「认最新那份计划」—— 计划确认不由 permission 通道派生
+  // （要协作模式 + 确认状态 + 文案哈希三样都对上，假会话喂不出这套状态）。
+  const planConfirmationReady = styleDebug.planConfirmation || (
+    Boolean(latestProposedPlan)
     && draftCollaborationMode === CoworkCollaborationMode.Plan
     && !isSessionBusy
     && planConfirmation?.state === PlanConfirmationState.Awaiting
-    && planConfirmation.messageId === latestProposedPlan.messageId
-    && planConfirmation.planTextHash === latestProposedPlan.planTextHash
-  )
-    ? latestProposedPlan.messageId
+    && planConfirmation.messageId === latestProposedPlan?.messageId
+    && planConfirmation.planTextHash === latestProposedPlan?.planTextHash
+  );
+  const planConfirmationMessageId = planConfirmationReady
+    ? (latestProposedPlan?.messageId ?? null)
     : null;
+
+  // 系统交互槽位：三类待答交互就地占用输入框的位置（见下面的 Input Area）。
+  // 让位判据必须与「卡片真能渲染」一致 —— 提问卡片在问题解析为空时返回 null，
+  // 只按 permission 非空判断的话，解析失败的请求会留下一块空槽位：用户既看不到
+  // 卡片，也没了输入框。
+  //
+  // 刻意不套 useMemo：这里在 `if (!currentSession) return` 之后，React 的 hook
+  // 顺序规则不允许再调 hook（ESLint react-hooks/rules-of-hooks 会拦）。解析只是
+  // 一次浅层数组映射，逐次渲染重算的成本可以忽略。
+  const renderableQuestionPermission = questionPermission
+    && parseQuestionItems(questionPermission.toolName, questionPermission.toolInput).length > 0
+    ? questionPermission
+    : null;
+  const hasPendingInteraction = Boolean(
+    renderableQuestionPermission || inlinePermission || planConfirmationMessageId,
+  );
 
   const renderConversationTurns = () => {
     let railCounter = 0;
@@ -5425,9 +5422,6 @@ if (isAgentBrowserPreviewTabOpen) {
                 ? currentSession.goal
                 : null
             }
-            planConfirmationMessageId={planConfirmationMessageId}
-            onConfirmPlan={handleConfirmPlan}
-            onAdjustPlan={handleAdjustPlan}
           />
         </div>
       );
@@ -5530,9 +5524,6 @@ if (isAgentBrowserPreviewTabOpen) {
                       ? currentSession.goal
                       : null
                 }
-                planConfirmationMessageId={planConfirmationMessageId}
-                onConfirmPlan={handleConfirmPlan}
-                onAdjustPlan={handleAdjustPlan}
               />
             </div>
           )}
@@ -6030,15 +6021,6 @@ if (isAgentBrowserPreviewTabOpen) {
             </div>
           )}
           {renderConversationTurns()}
-          {/* 「需要用户确认」的提问内联在对话流末尾，不用浮层：它是对话的一部分，
-              引擎正等这个回答才继续，弹窗会盖住用户要参考的上下文。 */}
-          {questionPermission && (
-            <CoworkQuestionWizard
-              key={questionPermission.requestId}
-              permission={questionPermission}
-              onRespond={handleQuestionPermissionResponse}
-            />
-          )}
           {isContextCompacting && (
             <div className={`${COWORK_DETAIL_GUTTER_CLASS} animate-message-in`}>
               <div className={COWORK_DETAIL_CONTENT_CLASS}>
@@ -6232,84 +6214,6 @@ if (isAgentBrowserPreviewTabOpen) {
             <PromptInputCollapseIcon className="h-3.5 w-3.5" />
           </button>
         )}
-        {minimizedPermission && (
-          <div className={`${COWORK_DETAIL_CONTENT_CLASS} mb-2`}>
-            <div
-              className={`flex min-w-0 items-center gap-1 rounded-xl border p-1 text-sm shadow-subtle ${
-                isMinimizedQuestionPermission
-                  ? 'border-border bg-surface'
-                  : 'border-amber-200 bg-amber-50/95 dark:border-amber-900/70 dark:bg-amber-950/35'
-              }`}
-            >
-              <button
-                type="button"
-                onClick={onRestorePermission}
-                disabled={!onRestorePermission}
-                className={`flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors ${
-                  isMinimizedQuestionPermission
-                    ? 'enabled:hover:bg-surface-raised'
-                    : 'enabled:hover:bg-amber-100/70 dark:enabled:hover:bg-amber-900/40'
-                }`}
-                title={minimizedPermissionPreview}
-              >
-                {isMinimizedQuestionPermission ? (
-                  <QuestionMarkCircleIcon className="h-4 w-4 shrink-0 text-primary" aria-hidden="true" />
-                ) : (
-                  <ExclamationTriangleIcon className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-300" aria-hidden="true" />
-                )}
-                <span
-                  className={`shrink-0 font-medium ${
-                    isMinimizedQuestionPermission ? 'text-foreground' : 'text-amber-900 dark:text-amber-100'
-                  }`}
-                >
-                  {i18nService.t(
-                    isMinimizedQuestionPermission ? 'coworkQuestionAwaitingAnswer' : 'coworkPermissionAwaiting'
-                  )}
-                </span>
-                {!isMinimizedQuestionPermission && (
-                  <span className="shrink-0 text-amber-700/80 dark:text-amber-200/75">
-                    {replaceOpenClawBrandText(minimizedPermission.toolName)}
-                  </span>
-                )}
-                <span
-                  className={`min-w-0 flex-1 truncate ${
-                    isMinimizedQuestionPermission
-                      ? 'text-secondary'
-                      : 'text-amber-800/85 dark:text-amber-100/80'
-                  }`}
-                >
-                  {minimizedPermissionPreview}
-                </span>
-                {onRestorePermission && (
-                  <span
-                    className={`shrink-0 rounded-lg px-2.5 py-1 text-xs font-medium ${
-                      isMinimizedQuestionPermission
-                        ? 'bg-primary/10 text-primary'
-                        : 'bg-amber-100 text-amber-900 dark:bg-amber-900/60 dark:text-amber-50'
-                    }`}
-                  >
-                    {i18nService.t(
-                      isMinimizedQuestionPermission ? 'coworkQuestionResume' : 'coworkPermissionRestore'
-                    )}
-                  </span>
-                )}
-              </button>
-              {onRespondToPermission && (
-                <button
-                  type="button"
-                  onClick={handleDenyMinimizedPermission}
-                  className={`shrink-0 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors ${
-                    isMinimizedQuestionPermission
-                      ? 'text-secondary hover:bg-surface-raised hover:text-foreground'
-                      : 'text-amber-800 hover:bg-amber-100 dark:text-amber-100 dark:hover:bg-amber-900/60'
-                  }`}
-                >
-                  {i18nService.t('coworkDeny')}
-                </button>
-              )}
-            </div>
-          </div>
-        )}
         {isArtifactPanelExpanded && (expandedConversationPreview || isSessionBusy) && (
           <div className={`${COWORK_DETAIL_CONTENT_CLASS} mb-1`}>
             <div className="overflow-hidden rounded-2xl border border-border bg-surface-raised shadow-subtle">
@@ -6451,6 +6355,58 @@ if (isAgentBrowserPreviewTabOpen) {
               retryDisabled={isSessionBusy || !activeError.retryPrompt}
             />
           ) : null}
+          {/* 系统交互槽位：引擎停下来等回答的三类交互（提问 / 执行权限 / 计划确认）
+              就地占用输入框的位置 —— 待答期间输入框本体让位（保持挂载、视觉隐藏，
+              免得组件内没发出去的附件、选中片段与录音态被卸载丢掉）。答完卡片消失、
+              输入框回来，卡片不在对话流里留痕。 */}
+          {hasPendingInteraction && (
+            <div className="flex flex-col">
+              {renderableQuestionPermission && (
+                <CoworkQuestionWizard
+                  key={renderableQuestionPermission.requestId}
+                  permission={renderableQuestionPermission}
+                  onRespond={handleQuestionPermissionResponse}
+                  compact={isArtifactPanelExpanded}
+                />
+              )}
+              {inlinePermission && (
+                <CoworkPermissionCard
+                  key={inlinePermission.requestId}
+                  permission={inlinePermission}
+                  onRespond={handleInlinePermissionResponse}
+                  compact={isArtifactPanelExpanded}
+                />
+              )}
+              {planConfirmationMessageId && latestProposedPlan && (
+                <PlanConfirmationCard
+                  key={planConfirmationMessageId}
+                  planText={latestProposedPlan.planText}
+                  onConfirm={() => { void handleConfirmPlan(planConfirmationMessageId); }}
+                  onAdjust={() => handleAdjustPlan(planConfirmationMessageId)}
+                />
+              )}
+              {/* 逃生口：浮层时代权限卡可以「最小化」退回输入框，内联后没有那条路。
+                  会话还在跑（流式 / 上下文压缩 / subagent）时留一个停止入口，否则
+                  用户只能干等引擎跑到停。样式调试态不显示（假会话没有可停的东西）。 */}
+              {isSessionBusy && !debugActive && (
+                <div className="mt-2 flex items-center justify-end">
+                  <button
+                    type="button"
+                    onClick={() => { void Promise.resolve(onStop()).catch(() => {}); }}
+                    className="inline-flex items-center gap-1.5 rounded-full px-2 py-1 text-[13px] font-medium leading-5 text-secondary transition-colors hover:text-foreground"
+                    aria-label={i18nService.t('stop')}
+                    title={i18nService.t('stop')}
+                  >
+                    <TaskPauseIcon className="h-4 w-4" aria-hidden="true" />
+                    {i18nService.t('stop')}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+          {/* 让位只隐藏不卸载：CoworkPromptInput 内持有附件、录音等本地状态，
+              而且 promptInputRef 的重新编辑/聚焦都依赖它保持挂载。 */}
+          <div className={hasPendingInteraction ? 'hidden' : undefined}>
           <CoworkPromptInput
             ref={promptInputRef}
             // 样式调试态：输入框只用于看样式，提交/停止一律不落到真实会话。
@@ -6513,6 +6469,7 @@ if (isAgentBrowserPreviewTabOpen) {
               </div>
             )}
           />
+          </div>
         </div>
       </div>
       {isArtifactPanelExpanded && isExpandedPromptInputHidden && (

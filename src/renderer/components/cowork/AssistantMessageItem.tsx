@@ -23,9 +23,6 @@ const AssistantMessageItem: React.FC<{
   onFork?: (messageId: string) => void;
   turnMetadata?: CoworkMessageMetadata | null;
   completedGoal?: CoworkGoal | null;
-  planConfirmationMessageId?: string | null;
-  onConfirmPlan?: (messageId: string) => void;
-  onAdjustPlan?: (messageId: string) => void;
   forceSearchExpanded?: boolean;
   /**
    * 把 meta 行交给父级渲染（排在整轮结果最后，即产物卡片之后）。
@@ -40,9 +37,6 @@ const AssistantMessageItem: React.FC<{
   onFork,
   turnMetadata,
   completedGoal,
-  planConfirmationMessageId,
-  onConfirmPlan,
-  onAdjustPlan,
   forceSearchExpanded = false,
   deferMeta = false,
 }) => {
@@ -54,7 +48,6 @@ const AssistantMessageItem: React.FC<{
   const proposedPlan = parseProposedPlanBlock(rawContent);
   const displayContent = proposedPlan.visibleText.replace(MEDIA_TOKEN_DISPLAY_RE, '').trimEnd();
   const showMeta = showCopyButton && !deferMeta;
-  const showPlanConfirmationActions = planConfirmationMessageId === message.id;
   const handleImageClick = useCallback((image: ImagePreviewSource) => {
     reportConversationMessageAction({
       actionType: 'open_message_image',
@@ -116,9 +109,6 @@ const AssistantMessageItem: React.FC<{
               content={proposedPlan.planText}
               resolveLocalFilePath={resolveLocalFilePath}
               onImageClick={handleImageClick}
-              showConfirmationActions={showPlanConfirmationActions}
-              onConfirmExecution={showPlanConfirmationActions ? () => onConfirmPlan?.(message.id) : undefined}
-              onAdjustPlan={showPlanConfirmationActions ? () => onAdjustPlan?.(message.id) : undefined}
               forceExpanded={forceSearchExpanded}
             />
           </div>

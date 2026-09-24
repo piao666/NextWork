@@ -1,5 +1,5 @@
 import { ChatBubbleLeftRightIcon } from '@heroicons/react/24/outline';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 
 import { AgentId } from '../shared/agent/constants';
@@ -11,20 +11,18 @@ import {
   AppUpdateStatus,
   isManualDownloadUrl,
 } from '../shared/appUpdate/constants';
-import { ASK_USER_QUESTION_TOOL_NAME } from '../shared/cowork/constants';
+import { replaceOpenClawBrandText } from '../shared/branding/openClawBrandText';
 import {
   LibraryNavigationEvent,
   LibrarySourceFilter,
 } from '../shared/library/constants';
 import type { LibrarySessionRef } from '../shared/library/types';
 import { OpenClawEnginePhase } from '../shared/openclawEngine/constants';
-import { replaceOpenClawBrandText } from '../shared/branding/openClawBrandText';
 import { ProviderAuthType, ProviderName, ProviderRegistry } from '../shared/providers';
 import AgentsView from './components/agent/AgentsView';
 import ForceExitDialog from './components/commandDispatcher/ForceExitDialog';
 import { CoworkView } from './components/cowork';
 import { CoworkShortcutDirection, CoworkUiEvent } from './components/cowork/constants';
-import CoworkPermissionModal from './components/cowork/CoworkPermissionModal';
 import EngineFailureOverlay from './components/cowork/EngineFailureOverlay';
 import StyleDebugToggle, { useStyleDebugState } from './components/cowork/StyleDebugToggle';
 import { useEnterpriseLogo } from './components/EnterpriseLogo';
@@ -83,9 +81,7 @@ import { applyTypographyPreferences } from './services/typography';
 import { RootState, store } from './store';
 import {
   selectCurrentSessionId,
-  selectFirstCurrentSessionPendingPermission,
   selectHasRunningCoworkSessions,
-  selectPendingPermissions,
 } from './store/selectors/coworkSelectors';
 import { openArtifactPreviewTab } from './store/slices/artifactSlice';
 import {
@@ -98,7 +94,7 @@ import {
 import { setActiveKitIds } from './store/slices/kitSlice';
 import { setAvailableModels, setDefaultSelectedModel } from './store/slices/modelSlice';
 import { clearSelection } from './store/slices/quickActionSlice';
-import { CoworkCollaborationMode, type CoworkPermissionResult } from './types/cowork';
+import { CoworkCollaborationMode } from './types/cowork';
 
 const AGENT_TASK_SLOT_SHORTCUT_ACTIONS = [
   ShortcutAction.OpenAgentTask1,
@@ -242,8 +238,6 @@ const initPassRunningRef = useRef(false);
   const dispatch = useDispatch();
   const defaultSelectedModel = useSelector((state: RootState) => state.model.defaultSelectedModel);
   const currentSessionId = useSelector(selectCurrentSessionId);
-  const pendingPermission = useSelector(selectFirstCurrentSessionPendingPermission);
-  const pendingPermissions = useSelector(selectPendingPermissions);
   const isPortalLoggedIn = useSelector((state: RootState) => state.auth.isLoggedIn);
   const authUser = useSelector((state: RootState) => state.auth.user);
   const isCustomLoggedIn = useSelector((state: RootState) => state.login.isLoggedIn);
@@ -268,20 +262,12 @@ const initPassRunningRef = useRef(false);
   }, []);
 
   const isLoginRequired = enterpriseConfig?.ui?.login !== 'hide' && !isLoggedIn;
-  const [minimizedPermissionIds, setMinimizedPermissionIds] = useState<string[]>([]);
-  // ── 确认弹窗的样式调试（dev-only）──────────────────────────────────────────
+  // ── 确认卡片的样式调试（dev-only）──────────────────────────────────────────
   // 与假会话共用同一个「样式调试」开关（状态在 styleDebugToggle 的模块级 store 里，
-  // 这里和 CoworkView 读的是同一份）。提问类的确认（ask_user_question）已经内联到
-  // 对话流里渲染，假请求由 CoworkSessionDetail 直接读 store；这一层只留执行权限那个
-  // 浮层（CoworkPermissionModal）。生产构建下恒为 null。
+  // 这里和 CoworkSessionDetail 读的是同一份）。三类系统交互（提问 / 执行权限 /
+  // 计划确认）都内联在会话的输入框槽位，假请求由 CoworkSessionDetail 直接读 store；
+  // 这一层只剩悬浮条本身。生产构建下恒为关闭。
   const styleDebug = useStyleDebugState();
-  const isQuestionPermissionInline = pendingPermission?.toolName === ASK_USER_QUESTION_TOOL_NAME;
-  const isPendingPermissionMinimized = pendingPermission
-    ? minimizedPermissionIds.includes(pendingPermission.requestId)
-    : false;
-  const isPermissionModalOpen = pendingPermission !== null
-    && !isPendingPermissionMinimized
-    && !isQuestionPermissionInline;
   const isUpdateInteractionBlocked = shouldBlockAppInteractionForUpdate(
     isUserInitiatedUpdateFlowActive,
     appUpdateState.status,
@@ -1338,35 +1324,6 @@ useEffect(() => {
     openNewUserWelcomeTask('start_experience');
   }, [finishNewUserOnboarding, newUserOnboardingStep, openNewUserWelcomeTask]);
 
-  const handlePermissionResponse = useCallback(async (result: CoworkPermissionResult) => {
-    if (!pendingPermission) return false;
-    return coworkService.respondToPermission(pendingPermission.requestId, result);
-  }, [pendingPermission]);
-
-  const handleMinimizePermission = useCallback(() => {
-    if (!pendingPermission) return;
-    setMinimizedPermissionIds((previous) => (
-      previous.includes(pendingPermission.requestId)
-        ? previous
-        : [...previous, pendingPermission.requestId]
-    ));
-  }, [pendingPermission]);
-
-  const handleRestorePermission = useCallback(() => {
-    if (!pendingPermission) return;
-    setMinimizedPermissionIds((previous) => (
-      previous.filter((requestId) => requestId !== pendingPermission.requestId)
-    ));
-  }, [pendingPermission]);
-
-  useEffect(() => {
-    const activeRequestIds = new Set(pendingPermissions.map((permission) => permission.requestId));
-    setMinimizedPermissionIds((previous) => {
-      const next = previous.filter((requestId) => activeRequestIds.has(requestId));
-      return next.length === previous.length ? previous : next;
-    });
-  }, [pendingPermissions]);
-
   const handleCloseSettings = () => {
     setShowSettings(false);
     const config = configService.getConfig();
@@ -1445,7 +1402,7 @@ useEffect(() => {
         return;
       }
 
-      if (showUpdateModal || isPermissionModalOpen || isUpdateInteractionBlocked) return;
+      if (showUpdateModal || isUpdateInteractionBlocked) return;
 
       if (isTextEditingActive()) {
         if (matchesShortcutWhileEditing(event, activeShortcuts[ShortcutAction.StopCurrentTask])) {
@@ -1599,7 +1556,6 @@ useEffect(() => {
     handleToggleSidebar,
     isUpdateInteractionBlocked,
     mainView,
-    isPermissionModalOpen,
     showSettings,
     showUpdateModal,
   ]);
@@ -1777,37 +1733,9 @@ useEffect(() => {
     };
   }, [isInitialized, runUpdateCheck, enterpriseConfig]);
 
-  // 根据场景选择使用哪个权限组件。最小化时保持组件挂载（仅视觉隐藏），
-  // 避免重新展开后丢失用户已选择/已输入的内容；key 按 requestId 隔离不同请求的状态。
-  const permissionModal = useMemo(() => {
-    if (!pendingPermission) return null;
-
-    // 提问类确认（AskUserQuestion）不是执行权限，而是对话里的一问一答：
-    // 它内联渲染在对话流末尾（CoworkSessionDetail），这里不出浮层。
-    if (pendingPermission.toolName === ASK_USER_QUESTION_TOOL_NAME) {
-      return null;
-    }
-
-    return (
-      <CoworkPermissionModal
-        key={pendingPermission.requestId}
-        permission={pendingPermission}
-        onRespond={handlePermissionResponse}
-        onMinimize={handleMinimizePermission}
-        hidden={isPendingPermissionMinimized}
-      />
-    );
-  }, [
-    pendingPermission,
-    handlePermissionResponse,
-    handleMinimizePermission,
-    isPendingPermissionMinimized,
-  ]);
-
   const isOverlayActive = showSettings
     || showUpdateModal
     || showUpdateInstallConfirm
-    || isPermissionModalOpen
     || isUpdateInteractionBlocked
     || shouldShowNewUserOnboarding;
   // Downloads stay silent: the badge and sidebar card only appear once the
@@ -2035,9 +1963,6 @@ if (ENABLE_OFFICIAL_FIRST_RUN_WELCOME && privacyAgreed === false) {
                     onToggleSidebar={handleToggleSidebar}
                     onNewChat={handleNewChat}
                     updateBadge={collapsedHeaderUpdateBadge}
-                    minimizedPermission={isPendingPermissionMinimized ? pendingPermission : null}
-                    onRestorePermission={handleRestorePermission}
-                    onRespondToPermission={handlePermissionResponse}
                   />
                 )}
               </div>
@@ -2065,7 +1990,7 @@ if (ENABLE_OFFICIAL_FIRST_RUN_WELCOME && privacyAgreed === false) {
             ? undefined
             : handleShowSettings
         }
-        suspended={showSettings || showUpdateModal || showLoginView || isPermissionModalOpen}
+        suspended={showSettings || showUpdateModal || showLoginView}
       />
 
       {/* 设置窗口显示在所有主内容之上，但不影响主界面的交互 */}
@@ -2107,15 +2032,16 @@ if (ENABLE_OFFICIAL_FIRST_RUN_WELCOME && privacyAgreed === false) {
         />
       )}
       <ForceExitDialog />
-      {permissionModal}
-      {/* 样式调试悬浮条（dev-only，内部自带 DEV 门禁）：假会话 + 确认弹窗形态。 */}
+      {/* 样式调试悬浮条（dev-only，内部自带 DEV 门禁）：假会话 + 确认卡片形态。 */}
       <StyleDebugToggle
         enabled={styleDebug.enabled}
         bottomState={styleDebug.bottomState}
         permissionKind={styleDebug.permissionKind}
+        planConfirmation={styleDebug.planConfirmation}
         toggle={styleDebug.toggle}
         setBottomState={styleDebug.setBottomState}
         setPermissionKind={styleDebug.setPermissionKind}
+        setPlanConfirmation={styleDebug.setPlanConfirmation}
       />
       </SkinPresentationScope>
     </SkinProvider>

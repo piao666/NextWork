@@ -21,9 +21,6 @@ interface ProposedPlanBlockProps {
   content: string;
   resolveLocalFilePath?: (href: string, text: string) => string | null;
   onImageClick: (image: ImagePreviewSource) => void;
-  showConfirmationActions?: boolean;
-  onConfirmExecution?: () => void;
-  onAdjustPlan?: () => void;
   forceExpanded?: boolean;
 }
 
@@ -39,9 +36,6 @@ const ProposedPlanBlock: React.FC<ProposedPlanBlockProps> = ({
   content,
   resolveLocalFilePath,
   onImageClick,
-  showConfirmationActions = false,
-  onConfirmExecution,
-  onAdjustPlan,
   forceExpanded = false,
 }) => {
   const [isExpanded, setIsExpanded] = useState(true);
@@ -121,24 +115,6 @@ const ProposedPlanBlock: React.FC<ProposedPlanBlockProps> = ({
     });
   }, [content]);
 
-  const handleConfirmExecution = useCallback(() => {
-    reportConversationBlockAction({
-      actionType: 'plan_confirm_execute',
-      blockType: 'proposed_plan',
-      params: getPlanAnalyticsParams(content),
-    });
-    onConfirmExecution?.();
-  }, [content, onConfirmExecution]);
-
-  const handleAdjustPlan = useCallback(() => {
-    reportConversationBlockAction({
-      actionType: 'plan_adjust',
-      blockType: 'proposed_plan',
-      params: getPlanAnalyticsParams(content),
-    });
-    onAdjustPlan?.();
-  }, [content, onAdjustPlan]);
-
   const contentExpanded = isExpanded || forceExpanded;
   const toggleLabel = i18nService.t(
     contentExpanded ? 'coworkProposedPlanCollapse' : 'coworkProposedPlanExpand',
@@ -203,32 +179,6 @@ const ProposedPlanBlock: React.FC<ProposedPlanBlockProps> = ({
             forceExpanded={forceExpanded}
             onImageClick={onImageClick}
           />
-        </div>
-      )}
-      {showConfirmationActions && (
-        <div
-          className="flex flex-wrap items-center justify-between gap-3 border-t border-primary/10 px-4 py-3 sm:px-5"
-          data-cowork-search-exclude="true"
-        >
-          <div className="text-sm font-medium text-secondary">
-            {i18nService.t('coworkPlanConfirmationReady')}
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={handleConfirmExecution}
-              className="inline-flex h-8 items-center justify-center rounded-md bg-primary px-3 text-sm font-medium text-white transition-colors hover:bg-primary/90 focus:outline-none focus:ring-2 focus:ring-primary/30"
-            >
-              {i18nService.t('coworkPlanConfirmExecute')}
-            </button>
-            <button
-              type="button"
-              onClick={handleAdjustPlan}
-              className="inline-flex h-8 items-center justify-center rounded-md border border-border bg-background px-3 text-sm font-medium text-secondary transition-colors hover:bg-surface-raised hover:text-foreground focus:outline-none focus:ring-2 focus:ring-primary/20"
-            >
-              {i18nService.t('coworkPlanAdjust')}
-            </button>
-          </div>
         </div>
       )}
     </section>

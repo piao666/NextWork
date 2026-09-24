@@ -521,9 +521,6 @@ const AssistantTurnBlock: React.FC<{
   onOpenHtmlFile?: (artifact: Artifact) => void;
   onOpenArtifactPreview?: (artifact: Artifact) => void;
   onForkMessage?: (messageId: string) => void;
-  planConfirmationMessageId?: string | null;
-  onConfirmPlan?: (messageId: string) => void;
-  onAdjustPlan?: (messageId: string) => void;
   renderToolGroupFooter?: (group: ToolGroupItem) => React.ReactNode;
   showTypingIndicator?: boolean;
   /**
@@ -561,9 +558,6 @@ const AssistantTurnBlock: React.FC<{
   onOpenHtmlFile,
   onOpenArtifactPreview,
   onForkMessage,
-  planConfirmationMessageId,
-  onConfirmPlan,
-  onAdjustPlan,
   renderToolGroupFooter,
   showTypingIndicator = false,
   headerAgent = null,
@@ -991,9 +985,6 @@ const AssistantTurnBlock: React.FC<{
             onFork={isLastAssistant ? onForkMessage : undefined}
             turnMetadata={isLastAssistant ? (item.message.metadata as CoworkMessageMetadata) : undefined}
             completedGoal={isLastAssistant && !hasAssistantAfter ? completedGoal : null}
-            planConfirmationMessageId={planConfirmationMessageId}
-            onConfirmPlan={onConfirmPlan}
-            onAdjustPlan={onAdjustPlan}
             deferMeta={defersMeta}
           />
         )

@@ -37,8 +37,6 @@ import {
   CoworkCollaborationMode,
   type CoworkCollaborationMode as CoworkCollaborationModeType,
   type CoworkImageAttachment,
-  type CoworkPermissionRequest,
-  type CoworkPermissionResult,
   type CoworkSession,
   type OpenClawEngineStatus,
 } from '../../types/cowork';
@@ -139,9 +137,6 @@ export interface CoworkViewProps {
   onNewChat?: () => void;
   updateBadge?: React.ReactNode;
   /** 顶部栏右侧的 Harness 胶囊徽标（主页同排展示） */
-  minimizedPermission?: CoworkPermissionRequest | null;
-  onRestorePermission?: () => void;
-  onRespondToPermission?: (result: CoworkPermissionResult) => void;
 }
 
 const CoworkView: React.FC<CoworkViewProps> = ({
@@ -154,9 +149,6 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   onToggleSidebar,
   onNewChat,
   updateBadge,
-  minimizedPermission,
-  onRestorePermission,
-  onRespondToPermission,
 }) => {
   const dispatch = useDispatch();
     const isWindows = window.electron?.platform === 'win32';
@@ -1788,9 +1780,6 @@ const CoworkView: React.FC<CoworkViewProps> = ({
             onToggleSidebar={onToggleSidebar}
             onNewChat={onNewChat}
             updateBadge={updateBadge}
-            minimizedPermission={minimizedPermission}
-            onRestorePermission={onRestorePermission}
-            onRespondToPermission={onRespondToPermission}
           />
         </div>
       ) : (

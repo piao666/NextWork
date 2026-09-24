@@ -772,9 +772,26 @@ export const StyleDebugPermissionKind = {
   MultiSelect: 'multiSelect',
   FreeText: 'freeText',
   Secret: 'secret',
+  BashDestructive: 'bashDestructive',
+  BashCaution: 'bashCaution',
 } as const;
 export type StyleDebugPermissionKind =
   (typeof StyleDebugPermissionKind)[keyof typeof StyleDebugPermissionKind];
+
+/**
+ * 执行权限档（toolName 为 Bash 那条路）：不走提问卡片，走 CoworkPermissionCard，
+ * 命中的是危险等级提示那两块（destructive / caution）而不是选项列表。
+ */
+const STYLE_DEBUG_BASH_PERMISSION_KINDS = new Set<StyleDebugPermissionKind>([
+  StyleDebugPermissionKind.BashDestructive,
+  StyleDebugPermissionKind.BashCaution,
+]);
+
+/** 两档 Bash 假请求的命令：一条踩 destructive 正则，一条只踩 caution。 */
+const STYLE_DEBUG_BASH_COMMANDS: Partial<Record<StyleDebugPermissionKind, string>> = {
+  [StyleDebugPermissionKind.BashDestructive]: 'rm -rf ./build ./dist',
+  [StyleDebugPermissionKind.BashCaution]: 'git push origin main',
+};
 
 export interface StyleDebugPermissionEntry {
   kind: StyleDebugPermissionKind;
@@ -814,6 +831,16 @@ export const STYLE_DEBUG_PERMISSION_ENTRIES: StyleDebugPermissionEntry[] = [
     label: '敏感信息',
     hint: '密码输入 + 安全存储域',
   },
+  {
+    kind: StyleDebugPermissionKind.BashDestructive,
+    label: '危险命令',
+    hint: '执行权限档：红色「危险操作」告警（rm -rf 那类）',
+  },
+  {
+    kind: StyleDebugPermissionKind.BashCaution,
+    label: '谨慎命令',
+    hint: '执行权限档：黄色「注意」提示（推送 / 删除那类）',
+  },
 ];
 
 export const isStyleDebugPermissionRequestId = (requestId: string | undefined | null): boolean =>
@@ -827,7 +854,7 @@ type RawQuestion = Record<string, unknown>;
  *
  * 不带 header：卡片现在由「标题 + 选项」两段构成，header 药丸不在这一版形态里。
  */
-const PERMISSION_QUESTION_SETS: Record<StyleDebugPermissionKind, RawQuestion[]> = {
+const PERMISSION_QUESTION_SETS: Partial<Record<StyleDebugPermissionKind, RawQuestion[]>> = {
   // 视频生成前的确认：title / subtitle 是 main.ts 内部提问才有的字段。
   // 标题一行写全（题干留空），与那处「一句警告 + 当前模型」的形态一致。
   [StyleDebugPermissionKind.ModelConfirm]: [
@@ -929,17 +956,32 @@ const PERMISSION_INITIAL_ANSWERS: Partial<Record<StyleDebugPermissionKind, Recor
   },
 };
 
-/** 产出一份假权限请求：App 层拿它顶替 redux 里的 pendingPermission。 */
+/** 产出一份假权限请求：CoworkSessionDetail 拿它顶替 redux 里的 pendingPermission。 */
 export function buildStyleDebugPermissionRequest(
   kind: StyleDebugPermissionKind,
 ): CoworkPermissionRequest {
+  // 执行权限档：同一份假请求走 CoworkPermissionCard，toolName 必须是 Bash
+  // （危险等级那段只在 Bash 分支里跑）。
+  if (STYLE_DEBUG_BASH_PERMISSION_KINDS.has(kind)) {
+    return {
+      requestId: `${STYLE_DEBUG_PERMISSION_REQUEST_ID_PREFIX}${kind}`,
+      sessionId: 'style-debug-permission',
+      toolName: 'Bash',
+      toolInput: {
+        command: STYLE_DEBUG_BASH_COMMANDS[kind] ?? 'echo hello',
+        // 故意不给 dangerLevel / dangerReason：让卡片走前端自己的正则判定，
+        // 与真实引擎不带这两项时是同一条路。
+      },
+    };
+  }
+
   const initialAnswers = PERMISSION_INITIAL_ANSWERS[kind];
   return {
     requestId: `${STYLE_DEBUG_PERMISSION_REQUEST_ID_PREFIX}${kind}`,
     sessionId: 'style-debug-permission',
     toolName: ASK_USER_QUESTION_TOOL_NAME,
     toolInput: {
-      questions: PERMISSION_QUESTION_SETS[kind],
+      questions: PERMISSION_QUESTION_SETS[kind] ?? [],
       // 组件的 useEffect 会把它当初始选中态读进去（key 同 getAnswerKey）。
       ...(initialAnswers ? { answers: initialAnswers } : {}),
     },
