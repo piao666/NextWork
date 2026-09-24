@@ -1,7 +1,14 @@
 import { describe, expect, test } from 'vitest';
 
 import { LogReporterEndpoint } from '../../shared/analytics/constants';
-import { isAnalyticsEndpointUrl, sanitizeUrlForLog, SENSITIVE_LOG_KEY_PATTERN, serializeForLog } from './sanitizeForLog';
+import {
+  isAnalyticsEndpointUrl,
+  sanitizeLogArguments,
+  sanitizeTextForLog,
+  sanitizeUrlForLog,
+  SENSITIVE_LOG_KEY_PATTERN,
+  serializeForLog,
+} from './sanitizeForLog';
 
 // ---------------------------------------------------------------------------
 // SENSITIVE_LOG_KEY_PATTERN — make sure every expected key variant matches
@@ -153,6 +160,47 @@ describe('sanitizeUrlForLog', () => {
 
   test('returns a safe marker for invalid URLs', () => {
     expect(sanitizeUrlForLog('not a URL')).toBe('[invalid-url]');
+  });
+});
+
+describe('sanitizeTextForLog', () => {
+  test('redacts bearer credentials embedded in plain text', () => {
+    const result = sanitizeTextForLog('Authorization: Bearer secret-token-value\nstatus=200');
+
+    expect(result).toBe('Authorization: [redacted]\nstatus=200');
+    expect(result).not.toContain('secret-token-value');
+  });
+
+  test('removes query parameters and fragments from URLs embedded in text', () => {
+    const result = sanitizeTextForLog(
+      'media=https://cdn.example.com/output/video.mp4?X-Amz-Signature=secret&expires=60#preview',
+    );
+
+    expect(result).toContain('https://cdn.example.com/output/video.mp4?[redacted]#[redacted]');
+    expect(result).not.toContain('X-Amz-Signature');
+    expect(result).not.toContain('secret');
+  });
+
+  test('redacts inline secret assignments while preserving diagnostic fields', () => {
+    const result = sanitizeTextForLog('taskId=task-123 apiKey=key-123 status=running');
+
+    expect(result).toBe('taskId=task-123 apiKey=[redacted] status=running');
+  });
+});
+
+describe('sanitizeLogArguments', () => {
+  test('redacts nested secrets and Error messages without discarding stack context', () => {
+    const error = new Error('request failed with Bearer secret-token-value');
+    const [payload, safeError] = sanitizeLogArguments([
+      { headers: { Authorization: 'Bearer another-secret' }, status: 401 },
+      error,
+    ]) as [Record<string, unknown>, Record<string, unknown>];
+
+    expect(payload).toEqual({ headers: { Authorization: '[redacted]' }, status: 401 });
+    expect(safeError.message).toBe('request failed with Bearer [redacted]');
+    expect(safeError.stack).toContain('Error: request failed with Bearer [redacted]');
+    expect(JSON.stringify([payload, safeError])).not.toContain('secret-token-value');
+    expect(JSON.stringify([payload, safeError])).not.toContain('another-secret');
   });
 });
 

@@ -107,6 +107,8 @@ describe('AI Skin Designer kit lifecycle', () => {
     expect(skillManager.stopWatching).toHaveBeenCalledOnce();
     expect(skillManager.syncBundledSkillsToUserData).toHaveBeenCalledOnce();
     expect(skillManager.setSkillEnabled).toHaveBeenCalledWith(SkinPackSkillId.BuiltIn, true);
+    expect(skillManager.setSkillEnabled.mock.invocationCallOrder[0])
+      .toBeLessThan(skillManager.syncBundledSkillsToUserData.mock.invocationCallOrder[0]);
     expect(skillManager.startWatching).toHaveBeenCalledOnce();
     expect(notifySkillsChanged).toHaveBeenCalledOnce();
     expect(syncOpenClawConfig).toHaveBeenCalledWith({

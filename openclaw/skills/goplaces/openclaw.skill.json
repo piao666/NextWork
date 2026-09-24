@@ -1,0 +1,23 @@
+{
+  "emoji": "📍",
+  "requires": {
+    "bins": [
+      "goplaces"
+    ],
+    "env": [
+      "GOOGLE_PLACES_API_KEY"
+    ]
+  },
+  "primaryEnv": "GOOGLE_PLACES_API_KEY",
+  "install": [
+    {
+      "id": "brew",
+      "kind": "brew",
+      "formula": "steipete/tap/goplaces",
+      "bins": [
+        "goplaces"
+      ],
+      "label": "Install goplaces (brew)"
+    }
+  ]
+}

@@ -32,6 +32,7 @@ import { resolveBundledSkillsDir } from "./bundled-dir.js";
 import { resolveBundledAllowlist, shouldIncludeSkill } from "./config.js";
 import {
   resolveSkillManifestMetadata,
+  resolveSkillManifestMetadataObject,
   resolveSkillInvocationPolicy,
   resolveSkillKey,
 } from "./frontmatter.js";
@@ -62,6 +63,8 @@ const skillsLogger = createSubsystemLogger("skills");
 const CUSTODIAN_SKILLS_DIR_NAME = "custodian-skills";
 const SKILL_SOURCE_ORIGIN_RELATIVE_PATH = path.join(".openclaw", "source-origin.json");
 const MAX_SKILL_SOURCE_ORIGIN_BYTES = 16 * 1024;
+const SKILL_RUNTIME_METADATA_FILE = "openclaw.skill.json";
+const MAX_SKILL_RUNTIME_METADATA_BYTES = 64 * 1024;
 const MAX_SKILL_ENTRY_CACHE_SIZE = 64;
 const skillEntryCache = new Map<string, SkillEntry[]>();
 const reportedSkillCollisions = new Map<string, true>();
@@ -260,15 +263,24 @@ function resolveSkillEntryMetadata(params: {
   frontmatter: ParsedSkillFrontmatter;
   skillDir: string;
 }): OpenClawSkillMetadata | undefined {
-  const metadata = resolveSkillManifestMetadata(params.frontmatter);
-  if (metadata?.skillKey) {
-    return metadata;
+  let metadata = resolveSkillManifestMetadata(params.frontmatter);
+  try {
+    const manifestPath = path.join(params.skillDir, SKILL_RUNTIME_METADATA_FILE);
+    const stat = fs.lstatSync(manifestPath);
+    if (stat.isFile() && !stat.isSymbolicLink() && stat.size <= MAX_SKILL_RUNTIME_METADATA_BYTES) {
+      const parsed = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        metadata = resolveSkillManifestMetadataObject(parsed);
+      }
+    }
+  } catch {
+    // Missing or malformed sidecar: retain legacy frontmatter metadata when present.
   }
-  const sourceInstallSkillKey = readSourceInstallSkillKey(params.skillDir);
-  if (!sourceInstallSkillKey) {
-    return metadata;
-  }
-  return { ...metadata, skillKey: sourceInstallSkillKey };
+  const stableSkillKey =
+    metadata?.skillKey ??
+    readSourceInstallSkillKey(params.skillDir) ??
+    normalizeOptionalString(path.basename(params.skillDir));
+  return stableSkillKey ? { ...metadata, skillKey: stableSkillKey } : metadata;
 }
 
 function canonicalizeLoadedSkillRecord(

@@ -1,0 +1,22 @@
+{
+  "emoji": "🐻",
+  "os": [
+    "darwin"
+  ],
+  "requires": {
+    "bins": [
+      "grizzly"
+    ]
+  },
+  "install": [
+    {
+      "id": "go",
+      "kind": "go",
+      "module": "github.com/tylerwince/grizzly/cmd/grizzly@latest",
+      "bins": [
+        "grizzly"
+      ],
+      "label": "Install grizzly (go)"
+    }
+  ]
+}

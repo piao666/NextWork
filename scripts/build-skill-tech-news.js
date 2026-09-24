@@ -1,5 +1,5 @@
 /**
- * Build script for technology-news-search skill.
+ * Build script for technology-search skill.
  *
  * Bundles `rss-parser` (and its transitive deps) into a single CommonJS file
  * so the skill can run without external node_modules or NODE_PATH.
@@ -21,7 +21,7 @@ esbuild.buildSync({
   outfile: path.resolve(
     __dirname,
     '..',
-    'SKILLs/technology-news-search/scripts/vendor/rss-parser.bundle.js'
+    'SKILLs/technology-search/scripts/vendor/rss-parser.bundle.js'
   ),
   minify: true,
 });

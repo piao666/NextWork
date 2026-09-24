@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+import type { TurnSkillIndexEntry } from '../../shared/skillRouting';
 import { SkillCatalog } from '../../shared/skills/constants';
 
 export type SkillCatalogEntry = {
@@ -79,6 +80,20 @@ function collectVisibleEntries(entries: readonly SkillCatalogEntry[]) {
   return [...unique.values()];
 }
 
+/**
+ * Index rows of the last written catalog. Rows embed absolute local skill
+ * paths, so reasoning that echoes the generated index must not surface them
+ * (see the generated-catalog sanitizer in openclawRuntimeAdapter).
+ */
+let skillCatalogRedactionLines: readonly string[] = [];
+
+export const getSkillCatalogRedactionLines = (): readonly string[] => skillCatalogRedactionLines;
+
+const collectSkillCatalogRedactionLines = (indexContent: string): string[] => indexContent
+  .split('\n')
+  .map(line => line.trim())
+  .filter(line => line.startsWith('| `'));
+
 export function buildSkillCatalogIndex(entries: readonly SkillCatalogEntry[]): string {
   const unique = collectVisibleEntries(entries);
   const rows = unique.map(entry => (
@@ -113,10 +128,16 @@ function writeFileIfChanged(filePath: string, content: string): boolean {
 }
 
 export function writeSkillCatalog(
-  skillsRoot: string,
+  generatedRoot: string,
   entries: readonly SkillCatalogEntry[],
-): { changed: boolean; count: number; skillKeys: string[]; catalogDir: string } {
-  const catalogDir = path.join(skillsRoot, SkillCatalog.Id);
+): {
+  changed: boolean;
+  count: number;
+  skillKeys: string[];
+  indexEntries: TurnSkillIndexEntry[];
+  catalogDir: string;
+} {
+  const catalogDir = path.join(generatedRoot, SkillCatalog.Id);
   fs.mkdirSync(catalogDir, { recursive: true });
   const visibleEntries = collectVisibleEntries(entries);
   const indexContent = buildSkillCatalogIndex(entries);
@@ -128,7 +149,19 @@ export function writeSkillCatalog(
     path.join(catalogDir, SkillCatalog.IndexFileName),
     indexContent,
   );
+  skillCatalogRedactionLines = collectSkillCatalogRedactionLines(indexContent);
   const count = visibleEntries.length;
   const skillKeys = visibleEntries.map(entry => entry.skillKey);
-  return { changed: skillChanged || indexChanged, count, skillKeys, catalogDir };
+  const indexEntries = visibleEntries.map(entry => ({
+    id: entry.skillKey,
+    name: entry.name,
+    description: entry.description,
+  }));
+  return {
+    changed: skillChanged || indexChanged,
+    count,
+    skillKeys,
+    indexEntries,
+    catalogDir,
+  };
 }

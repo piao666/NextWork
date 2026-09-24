@@ -1,0 +1,19 @@
+{
+  "emoji": "🧿",
+  "requires": {
+    "bins": [
+      "oracle"
+    ]
+  },
+  "install": [
+    {
+      "id": "node",
+      "kind": "node",
+      "package": "@steipete/oracle",
+      "bins": [
+        "oracle"
+      ],
+      "label": "Install oracle (node)"
+    }
+  ]
+}

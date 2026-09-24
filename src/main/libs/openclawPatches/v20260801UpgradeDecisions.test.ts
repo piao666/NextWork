@@ -10,17 +10,19 @@ import {
 
 const RETAINED_PATCHES = [
   'openclaw-aborted-tool-loop-breaker.patch',
-  'openclaw-auth-migration-config-commit.patch',
   'openclaw-antml-tool-call-sanitizer.patch',
+  'openclaw-auth-migration-config-commit.patch',
+  'openclaw-automations-compact-description.patch',
   'openclaw-browser-blocked-hostnames.patch',
-  'openclaw-build-nonascii-dist-artifact-args.patch',
   'openclaw-btw-published-runtime-parity.patch',
+  'openclaw-build-nonascii-dist-artifact-args.patch',
+  'openclaw-chat-metadata-startup-sidecar-guard.patch',
   'openclaw-chat-send-cwd-decoupling.patch',
   'openclaw-chat-send-skill-filter.patch',
   'openclaw-chat-send-tools-allow.patch',
-  'openclaw-chat-metadata-startup-sidecar-guard.patch',
   'openclaw-cli-startup-metadata-windows-timeout.patch',
   'openclaw-control-ui-asset-retention-skip-rehash.patch',
+  'openclaw-cron-on-demand-skill-filter.patch',
   'openclaw-cron-preparation-failure-state.patch',
   'openclaw-cron-skip-missed-jobs.patch',
   'openclaw-cron-unattended-preamble-zh.patch',
@@ -48,14 +50,15 @@ const RETAINED_PATCHES = [
   'openclaw-session-migration-duplicate-headers.patch',
   'openclaw-shell-snapshot-electron-node-env.patch',
   'openclaw-skill-loader-log-dedupe.patch',
-  'openclaw-skip-disabled-web-search-discovery.patch',
   'openclaw-skip-derive-prompt-segments-deadloop.patch',
+  'openclaw-skip-disabled-web-search-discovery.patch',
   'openclaw-subagent-cleanup-finalize-best-effort.patch',
   'openclaw-tool-call-stringified-json-args.patch',
+  'openclaw-tool-update-diagnostic-progress.patch',
   'openclaw-view-image-task-cwd.patch',
-  'openclaw-weather-ip-curl.patch',
   'openclaw-windows-file-path-redaction.patch',
   'openclaw-windows-process-start-identity-timeout.patch',
+  'zz-openclaw-skill-sidecar-metadata.patch',
   'zz-openclaw-task-cwd-system-prompt.patch',
 ] as const;
 
@@ -76,7 +79,7 @@ const RETIRED_PATCHES = [
 ] as const;
 
 describe('OpenClaw v2026.8.1 upgrade decisions', () => {
-  test('ships exactly the reviewed 48-patch set', () => {
+test('ships exactly the reviewed patch set', () => {
     const patchFiles = fs.readdirSync(getCurrentOpenClawPatchDir())
       .filter((file) => file.endsWith('.patch'))
       .sort();

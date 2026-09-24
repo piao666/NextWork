@@ -402,6 +402,7 @@ interface WindowState {
 
 interface Skill {
   id: string;
+  skillKey: string;
   name: string;
   description: string;
   enabled: boolean;
@@ -675,7 +676,7 @@ interface IElectronAPI {
     remove: (key: string) => Promise<void>;
   };
   skills: {
-    list: () => Promise<{ success: boolean; skills?: Skill[]; error?: string }>;
+    list: () => Promise<{ success: boolean; skills?: Skill[]; availableCount?: number; error?: string }>;
     setEnabled: (options: {
       id: string;
       enabled: boolean;
@@ -729,11 +730,6 @@ interface IElectronAPI {
     ) => Promise<{ success: boolean; result?: EmailConnectivityTestResult; error?: string }>;
     fetchMarketplace: () => Promise<{ success: boolean; data?: string; error?: string }>;
     fetchCustomMarketplace: () => Promise<{ success: boolean; data?: any; error?: string }>;
-    detectFromOpenClaw: () => Promise<{
-      skills: Array<{ name: string; description: string; skillKey: string; baseDir: string }>;
-      error?: string;
-    }>;
-    syncFromOpenClaw: () => Promise<{ synced: string[]; error?: string }>;
     refreshPluginSkillIds: () => Promise<{ success: boolean; pluginSkillIds?: string[]; error?: string }>;
     onChanged: (callback: () => void) => () => void;
   };
@@ -1045,6 +1041,7 @@ interface IElectronAPI {
       systemPrompt?: string;
       title?: string;
       activeSkillIds?: string[];
+      skillPlacements?: import('../../shared/cowork/skillPlacement').CoworkSkillPlacement[];
       runtimeSkillIds?: string[];
       allowAutomaticSkillRouting?: boolean;
       kitIds?: string[];
@@ -1070,6 +1067,7 @@ interface IElectronAPI {
       prompt: string;
       systemPrompt?: string;
       activeSkillIds?: string[];
+      skillPlacements?: import('../../shared/cowork/skillPlacement').CoworkSkillPlacement[];
       runtimeSkillIds?: string[];
       allowAutomaticSkillRouting?: boolean;
       kitIds?: string[];

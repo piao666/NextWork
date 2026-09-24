@@ -368,6 +368,16 @@ describe("sanitizeUserFacingText", () => {
     expect(sanitizeUserFacingText(input)).toBe("Before\n\nAfter");
   });
 
+  it("strips Anthropic-namespaced XML function-call wrappers", () => {
+    const input = [
+      "Before",
+      '<antml:function_calls><antml:invoke name="exec"><antml:parameter name="command">Get-ChildItem</antml:parameter></antml:invoke></antml:function_calls>',
+      "After",
+    ].join("\n");
+
+    expect(sanitizeUserFacingText(input)).toBe("Before\n\nAfter");
+  });
+
   it("strips workflow function response wrappers before user-facing delivery", () => {
     const input = [
       "Before",

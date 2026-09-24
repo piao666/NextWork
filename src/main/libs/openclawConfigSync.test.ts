@@ -1,17 +1,58 @@
-import { describe,expect, test } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import { afterEach, describe, expect, test } from 'vitest';
 
 import {
   OpenClawApi,
   OpenClawProviderId,
   ProviderName,
 } from '../../shared/providers';
-import { buildProviderSelection,pickServerImageFallbackModelId,SERVER_IMAGE_FALLBACK_MODEL_IDS } from './openclawConfigSync';
+import {
+  buildProviderSelection,
+  ensureOpenClawWorkspaceSkillLinks,
+  pickServerImageFallbackModelId,
+  SERVER_IMAGE_FALLBACK_MODEL_IDS,
+} from './openclawConfigSync';
 
 const providerApiKeyEnvVar = (providerName: string): string => {
   const envName = providerName.toUpperCase().replace(/[^A-Z0-9]/g, '_');
   return `LOBSTER_APIKEY_${envName}`;
 };
 
+const temporaryDirectories: string[] = [];
+
+afterEach(() => {
+  for (const directory of temporaryDirectories.splice(0)) {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+describe('ensureOpenClawWorkspaceSkillLinks', () => {
+  test('migrates legacy skills and makes workspace writes land in the canonical root', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lobsterai-skill-links-'));
+    temporaryDirectories.push(root);
+    const canonicalRoot = path.join(root, 'user-data', 'SKILLs');
+    const workspace = path.join(root, 'openclaw', 'workspace-main');
+    const legacySkill = path.join(workspace, 'skills', 'upload-folder-name');
+    fs.mkdirSync(legacySkill, { recursive: true });
+    fs.writeFileSync(path.join(legacySkill, 'SKILL.md'), '---\nname: Canonical Skill\n---\nLegacy body\n');
+
+    ensureOpenClawWorkspaceSkillLinks([workspace], canonicalRoot);
+    const workspaceSkills = path.join(workspace, 'skills');
+    expect(fs.lstatSync(workspaceSkills).isSymbolicLink()).toBe(true);
+    expect(fs.readFileSync(path.join(canonicalRoot, 'canonical-skill', 'SKILL.md'), 'utf8'))
+      .toContain('Legacy body');
+
+    fs.mkdirSync(path.join(workspaceSkills, 'workshop-created'));
+    fs.writeFileSync(path.join(workspaceSkills, 'workshop-created', 'SKILL.md'), 'Workshop body');
+    expect(fs.readFileSync(path.join(canonicalRoot, 'workshop-created', 'SKILL.md'), 'utf8'))
+      .toBe('Workshop body');
+
+    expect(() => ensureOpenClawWorkspaceSkillLinks([workspace], canonicalRoot)).not.toThrow();
+  });
+});
 describe('providerApiKeyEnvVar', () => {
   test('converts simple provider names', () => {
     expect(providerApiKeyEnvVar(ProviderName.Moonshot)).toBe('LOBSTER_APIKEY_MOONSHOT');

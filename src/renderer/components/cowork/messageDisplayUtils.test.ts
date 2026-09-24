@@ -3,6 +3,7 @@ import { expect, test } from 'vitest';
 import { CoworkActivityStage } from '../../../shared/cowork/constants';
 import type { CoworkMessage } from '../../types/cowork';
 import {
+  buildDisplayItems,
   chunkConsolidatedItemsForDisplay,
   formatStructuredText,
   getActivityCurrentActionText,
@@ -18,6 +19,61 @@ import {
   STRUCTURED_TEXT_FORMAT_MAX_CHARS,
   TOOL_RESULT_COLLAPSED_FULL_DISPLAY_MAX_CHARS,
 } from './messageDisplayUtils';
+
+const createToolMessagePair = (
+  id: string,
+  toolName: string,
+  toolUseId: string,
+  isError = false,
+): CoworkMessage[] => [{
+  id: `${id}-use`,
+  type: 'tool_use',
+  content: '',
+  timestamp: 1,
+  metadata: { toolName, toolUseId },
+}, {
+  id: `${id}-result`,
+  type: 'tool_result',
+  content: isError ? 'failed' : 'ok',
+  timestamp: 2,
+  metadata: { toolUseId, isError },
+}];
+
+test('display items fold a successful tool_call wrapper into its nested business tool', () => {
+  const items = buildDisplayItems([
+    ...createToolMessagePair('wrapper', 'tool_call', 'parent-call'),
+    ...createToolMessagePair(
+      'search',
+      'web_search',
+      'tool_search_code:parent-call:web_search:1',
+    ),
+  ]);
+
+  expect(items.filter(item => item.type === 'tool_group').map(
+    item => item.type === 'tool_group' ? item.toolUse.metadata?.toolName : undefined,
+  )).toEqual(['web_search']);
+});
+
+test('display items retain a tool_call wrapper that fails before a nested tool starts', () => {
+  const items = buildDisplayItems(createToolMessagePair('wrapper', 'tool_call', 'parent-call', true));
+
+  expect(items).toHaveLength(1);
+  expect(items[0]?.type === 'tool_group' && items[0].toolUse.metadata?.toolName)
+    .toBe('tool_call');
+});
+
+test('display items retain an independent wrapper failure after a nested tool succeeds', () => {
+  const items = buildDisplayItems([
+    ...createToolMessagePair('wrapper', 'tool_call', 'parent-call', true),
+    ...createToolMessagePair(
+      'search',
+      'web_search',
+      'tool_search_code:parent-call:web_search:1',
+    ),
+  ]);
+
+  expect(items.filter(item => item.type === 'tool_group')).toHaveLength(2);
+});
 
 test('commentary messages participate in the execution trace', () => {
   expect(isActivityConsolidatedItem({

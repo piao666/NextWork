@@ -32,6 +32,16 @@ test('buildCoworkContinuityCapsule extracts task state from recent messages', ()
       }),
       message('assistant', '决定采用 session 级 capsule 表。Next step: wire capsule bridge into buildOutboundPrompt. touched src/main/coworkStore.ts'),
       message('assistant', '已完成 continuity capsule bridge 注入，当前支持压缩后恢复任务状态。'),
+      message('tool_use', 'Using tool: write', {
+        toolName: 'write',
+        toolUseId: 'write-store',
+        toolInput: { path: 'src/main/coworkStore.ts' },
+      }),
+      message('tool_result', 'Wrote src/main/coworkStore.ts', {
+        toolUseId: 'write-store',
+        isError: false,
+        isFinal: true,
+      }),
       message('tool_result', 'npm test -- openclawRuntimeAdapter failed: expected summary length mismatch in src/main/libs/agentEngine/openclawRuntimeAdapter.test.ts'),
     ],
   });
@@ -45,11 +55,87 @@ test('buildCoworkContinuityCapsule extracts task state from recent messages', ()
   expect(capsule.completedFacts.join('\n')).toContain('已完成 continuity capsule bridge 注入');
   expect(capsule.nextSteps.join('\n')).toContain('wire capsule bridge');
   expect(capsule.touchedFiles.map((entry) => entry.path)).toContain('src/main/coworkStore.ts');
-  expect(capsule.touchedFiles.map((entry) => entry.path)).toContain('src/main/libs/agentEngine/openclawRuntimeAdapter.test.ts');
+  expect(capsule.touchedFiles.map((entry) => entry.path)).not.toContain('src/main/libs/agentEngine/openclawRuntimeAdapter.test.ts');
   expect(capsule.recentFailures[0]?.summary).toContain('failed');
   expect(capsule.activeCapabilities).toEqual([
     { kind: 'skill', id: 'docx' },
     { kind: 'kit', id: 'coding' },
+  ]);
+});
+
+test('buildCoworkContinuityCapsule counts only successful structured file mutations', () => {
+  const noisyPaths = Array.from({ length: 25 }, (_, index) => `/search/results/source-${index}.md`).join(' ');
+  const capsule = buildCoworkContinuityCapsule({
+    sessionId: 'session-files',
+    source: ContinuityCapsuleSource.PostRun,
+    now: 1000,
+    previous: {
+      version: 1,
+      sessionId: 'session-files',
+      revision: 1,
+      updatedAt: 500,
+      lastSource: ContinuityCapsuleSource.PostRun,
+      userConstraints: [],
+      decisions: [],
+      completedFacts: [],
+      recentActions: [],
+      touchedFiles: [{ path: '/legacy/false-positive.md' }],
+      keySymbols: [],
+      verification: [],
+      nextSteps: [],
+      recentFailures: [],
+      activeCapabilities: [],
+      openQuestions: [],
+    },
+    messages: [
+      message('user', `Compare these references: ${noisyPaths}`),
+      message('tool_use', 'Using tool: read', {
+        toolName: 'read',
+        toolUseId: 'read-source',
+        toolInput: { path: '/work/source.md' },
+      }),
+      message('tool_result', '/work/source.md', {
+        toolUseId: 'read-source',
+        isError: false,
+        isFinal: true,
+      }),
+      message('tool_use', 'Using tool: write', {
+        toolName: 'write',
+        toolUseId: 'write-script',
+        toolInput: { path: '/work/build-report.js' },
+      }),
+      message('tool_result', 'Wrote /work/build-report.js', {
+        toolUseId: 'write-script',
+        isError: false,
+        isFinal: true,
+      }),
+      message('tool_use', 'Using tool: write', {
+        toolName: 'write',
+        toolUseId: 'failed-write',
+        toolInput: { path: '/work/failed.md' },
+      }),
+      message('tool_result', 'Permission denied', {
+        toolUseId: 'failed-write',
+        isError: true,
+        isFinal: true,
+      }),
+      message('tool_use', 'Using tool: exec', {
+        toolName: 'exec',
+        toolUseId: 'build-report',
+        toolInput: { command: 'node build-report.js' },
+      }),
+      message('tool_result', 'Done', {
+        toolUseId: 'build-report',
+        isError: false,
+        isFinal: true,
+        toolResultDetails: { outputFiles: ['/work/report.pdf'] },
+      }),
+    ],
+  });
+
+  expect(capsule.touchedFiles).toEqual([
+    { path: '/work/build-report.js', reason: 'tool:write' },
+    { path: '/work/report.pdf', reason: 'tool:exec' },
   ]);
 });
 

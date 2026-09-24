@@ -2,6 +2,20 @@ import { createSlice, PayloadAction } from '@reduxjs/toolkit';
 
 import { isHiddenCSkill } from '../../services/skill';
 import { Skill } from '../../types/skill';
+const PERSISTED_SKILL_KEY_RENAMES: Readonly<Record<string, string>> = {
+  '88char-search': '88',
+  remotion: 'remotion-best-practices',
+  'technology-news-search': 'technology-search',
+};
+
+export const normalizePersistedSkillKey = (skillKey: string): string => (
+  PERSISTED_SKILL_KEY_RENAMES[skillKey] ?? skillKey
+);
+
+export const normalizePersistedSkillKeys = (skillKeys: string[]): string[] => (
+  [...new Set(skillKeys.map(normalizePersistedSkillKey))]
+);
+
 
 interface SkillState {
   skills: Skill[];
@@ -19,48 +33,48 @@ const skillSlice = createSlice({
   reducers: {
     setSkills: (state, action: PayloadAction<Skill[]>) => {
       const uniqueSkills = new Map<string, Skill>();
-      const duplicateIds = new Set<string>();
+      const duplicateSkillKeys = new Set<string>();
 
       for (const skill of action.payload) {
-        if (isHiddenCSkill(skill.id, skill.name)) {
+        if (isHiddenCSkill(skill.skillKey, skill.name)) {
           continue;
         }
-        if (uniqueSkills.has(skill.id)) {
-          duplicateIds.add(skill.id);
+        if (uniqueSkills.has(skill.skillKey)) {
+          duplicateSkillKeys.add(skill.skillKey);
           continue;
         }
-        uniqueSkills.set(skill.id, skill);
+        uniqueSkills.set(skill.skillKey, skill);
       }
 
-      if (duplicateIds.size > 0) {
-        console.warn('[SkillSlice] Removed duplicated skills:', Array.from(duplicateIds).join(', '));
+      if (duplicateSkillKeys.size > 0) {
+        console.warn('[SkillSlice] Removed duplicated skills:', Array.from(duplicateSkillKeys).join(', '));
       }
 
       const deduplicatedSkills = Array.from(uniqueSkills.values());
       state.skills = deduplicatedSkills;
       // Remove any active skill IDs that no longer exist
-      state.activeSkillIds = state.activeSkillIds.filter(id =>
-        deduplicatedSkills.some(skill => skill.id === id)
+      state.activeSkillIds = state.activeSkillIds.filter(skillKey =>
+        deduplicatedSkills.some(skill => skill.skillKey === skillKey)
       );
     },
     addSkill: (state, action: PayloadAction<Skill>) => {
-      if (isHiddenCSkill(action.payload.id, action.payload.name)) {
+      if (isHiddenCSkill(action.payload.skillKey, action.payload.name)) {
         return;
       }
       state.skills.push(action.payload);
     },
-    updateSkill: (state, action: PayloadAction<{ id: string; updates: Partial<Skill> }>) => {
-      const index = state.skills.findIndex(s => s.id === action.payload.id);
+    updateSkill: (state, action: PayloadAction<{ skillKey: string; updates: Partial<Skill> }>) => {
+      const index = state.skills.findIndex(skill => skill.skillKey === action.payload.skillKey);
       if (index !== -1) {
         state.skills[index] = { ...state.skills[index], ...action.payload.updates };
       }
     },
     deleteSkill: (state, action: PayloadAction<string>) => {
-      state.skills = state.skills.filter(s => s.id !== action.payload);
-      state.activeSkillIds = state.activeSkillIds.filter(id => id !== action.payload);
+      state.skills = state.skills.filter(skill => skill.skillKey !== action.payload);
+      state.activeSkillIds = state.activeSkillIds.filter(skillKey => skillKey !== action.payload);
     },
     toggleSkill: (state, action: PayloadAction<string>) => {
-      const skill = state.skills.find(s => s.id === action.payload);
+      const skill = state.skills.find(candidate => candidate.skillKey === action.payload);
       if (skill) {
         skill.enabled = !skill.enabled;
       }
@@ -74,7 +88,7 @@ const skillSlice = createSlice({
       }
     },
     setActiveSkillIds: (state, action: PayloadAction<string[]>) => {
-      state.activeSkillIds = action.payload;
+      state.activeSkillIds = normalizePersistedSkillKeys(action.payload);
     },
     clearActiveSkills: (state) => {
       state.activeSkillIds = [];

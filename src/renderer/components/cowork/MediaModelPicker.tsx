@@ -16,6 +16,7 @@ import { RootState } from '../../store';
 import { setMediaModels, setMediaSelection } from '../../store/slices/coworkSlice';
 import type { MediaGenerationMode, MediaGenerationSelection, MediaModel } from '../../types/mediaGeneration';
 import mediaGenAnimation from '../icons/MediaGenIcon.json';
+import { resolveSplitMediaPickerState } from './mediaModelPickerInteraction';
 
 interface SavedMediaSelection {
   image?: { modelId: string; modelName: string };
@@ -777,6 +778,7 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
   const [loadError, setLoadError] = useState<string | null>(null);
   const dropdownRef = useRef<HTMLDivElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
+  const activeSplitTriggerRef = useRef<HTMLButtonElement | null>(null);
   const menuEntryRef = useRef<HTMLDivElement>(null);
   const splitTriggerRef = useRef<HTMLDivElement>(null);
   const [hoveredModel, setHoveredModel] = useState<MediaModel | null>(null);
@@ -916,6 +918,19 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
     }
   }, [isOpen]);
 
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      setIsOpen(false);
+      const trigger = activeSplitTriggerRef.current ?? buttonRef.current;
+      queueMicrotask(() => trigger?.focus());
+    };
+    document.addEventListener('keydown', handleEscape);
+    return () => document.removeEventListener('keydown', handleEscape);
+  }, [isOpen]);
+
   // auto 模式媒体模型自主选择（2026-09-16）：ON = 用平台默认图/视频模型
   // 覆盖 selection（绝不写 localStore——手选记忆原样保留，拨回 OFF 即恢复）；
   // OFF = 若当前 selection 仍是 auto 覆盖值（ON 期间禁选不可能被改动）重置为
@@ -1052,6 +1067,14 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
     mediaType: 'image' | 'video',
     trigger: HTMLButtonElement,
   ) => {
+    const nextState = resolveSplitMediaPickerState({ activeTab, isOpen }, mediaType);
+    activeSplitTriggerRef.current = trigger;
+    setActiveTab(nextState.activeTab);
+    if (!nextState.isOpen) {
+      setIsOpen(false);
+      return;
+    }
+
     const rect = trigger.getBoundingClientRect();
     const dropdownWidth = 320;
     const viewportPadding = 8;
@@ -1065,7 +1088,6 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
       bottom: window.innerHeight - rect.top + 12,
       maxHeight: Math.max(96, rect.top - 20),
     });
-    setActiveTab(mediaType);
     setIsOpen(true);
   };
 
@@ -1618,7 +1640,8 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
               type="button"
               disabled={disabled}
               onClick={event => openSplitDropdown(mediaType, event.currentTarget)}
-              aria-label={mediaType === 'image' ? '图像模型' : '视频模型'}
+              aria-label={i18nService.t(mediaType === 'image' ? 'mediaImageModels' : 'mediaVideoModels')}
+              aria-haspopup="menu"
               aria-expanded={isOpen && activeTab === mediaType}
               className={`flex h-8 w-[116px] shrink-0 items-center gap-1.5 rounded-lg px-2 text-[13px] text-[#000000] transition-colors hover:bg-surface-raised disabled:cursor-not-allowed disabled:opacity-50 dark:text-foreground ${
                 isOpen && activeTab === mediaType ? 'bg-surface-raised' : ''
@@ -1629,7 +1652,9 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
                 className={`iconfont ${mediaType === 'image' ? 'icon-Nw_icon_tupianshengcheng' : 'icon-Nw_icon_shipinshengcheng'}`}
                 style={{ fontSize: 16, lineHeight: 1 }}
               />
-              <span className="whitespace-nowrap">{mediaType === 'image' ? '图像模型' : '视频模型'}</span>
+              <span className="whitespace-nowrap">
+                {i18nService.t(mediaType === 'image' ? 'mediaImageModels' : 'mediaVideoModels')}
+              </span>
               <i aria-hidden="true" className="iconfont icon-icon_xiala ml-auto inline-flex h-3 w-3 items-center justify-center" style={{ fontSize: 12, lineHeight: 1 }} />
             </button>
           ))}
@@ -1640,7 +1665,7 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
           type="button"
           disabled={disabled}
           onClick={() => setIsOpen(!isOpen)}
-          aria-label="图片/视频模型"
+          aria-label={i18nService.t('mediaModelPicker')}
           className={`prompt-toolbar-btn ${
             disabled ? 'opacity-50 cursor-not-allowed' : ''
           }`}

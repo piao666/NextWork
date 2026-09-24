@@ -6,8 +6,18 @@ import {
   COWORK_IMAGE_ATTACHMENT_PREVIEW_FALLBACK_MAX_BYTES,
   estimateBase64DecodedBytes,
   formatCoworkImageAttachmentLimit,
+  getCoworkImageAttachmentDiagnostics,
   validateCoworkImageAttachmentSize,
 } from './imageAttachments';
+
+test.each([
+  { attachments: undefined, expected: { hasImageAttachments: false, imageAttachmentsCount: 0 } },
+  { attachments: [], expected: { hasImageAttachments: false, imageAttachmentsCount: 0 } },
+  { attachments: [{}], expected: { hasImageAttachments: true, imageAttachmentsCount: 1 } },
+  { attachments: [{}, {}], expected: { hasImageAttachments: true, imageAttachmentsCount: 2 } },
+])('getCoworkImageAttachmentDiagnostics keeps the boolean and count consistent', ({ attachments, expected }) => {
+  expect(getCoworkImageAttachmentDiagnostics(attachments)).toEqual(expected);
+});
 
 test('estimateBase64DecodedBytes handles padding and data URL prefixes', () => {
   expect(estimateBase64DecodedBytes('TWFu')).toBe(3);

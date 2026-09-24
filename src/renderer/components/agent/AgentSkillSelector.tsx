@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { useDispatch, useSelector } from 'react-redux';
+import { useSelector } from 'react-redux';
 
 import { i18nService } from '../../services/i18n';
 import {
@@ -8,7 +8,6 @@ import {
   skillService,
 } from '../../services/skill';
 import { RootState } from '../../store';
-import { setSkills } from '../../store/slices/skillSlice';
 
 interface AgentSkillSelectorProps {
   selectedSkillIds: string[];
@@ -16,28 +15,12 @@ interface AgentSkillSelectorProps {
 }
 
 const AgentSkillSelector: React.FC<AgentSkillSelectorProps> = ({ selectedSkillIds, onChange }) => {
-  const dispatch = useDispatch();
   const skills = useSelector((state: RootState) => state.skill.skills);
   const [search, setSearch] = useState('');
   const [, setSkillNameTranslationTick] = useState(0);
   const [i18nReady, setI18nReady] = useState(() => skillService.hasLocalizedSkillDescriptions());
   const shouldUseFallbackDescription = i18nReady || i18nService.getLanguage() !== 'zh';
 
-  // 数字员工创建/设置弹窗可能先于首页打开：state.skill.skills 尚未填充时主动拉一次，
-  // 保证技能列表（含中文名）不依赖先开过首页技能弹窗。
-  useEffect(() => {
-    let isActive = true;
-    const ensureSkills = async () => {
-      if (skills.length > 0) return; // 已有数据，跳过
-      try {
-        const loaded = await skillService.loadSkills();
-        if (isActive) dispatch(setSkills(loaded));
-      } catch { /* 忽略，等待下次打开 */ }
-    };
-    void ensureSkills();
-    return () => { isActive = false; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
 
   // Load localized skill descriptions from marketplace API
   // 必须无条件触发：fetchMarketplaceSkills 内部有缓存，幂等；
@@ -58,7 +41,7 @@ const AgentSkillSelector: React.FC<AgentSkillSelectorProps> = ({ selectedSkillId
   }, []);
 
   const enabledSkills = useMemo(
-    () => skills.filter((s) => s.enabled && !isHiddenCSkill(s.id, s.name)),
+    () => skills.filter((s) => s.enabled && !isHiddenCSkill(s.skillKey, s.name)),
     [skills],
   );
 
@@ -115,7 +98,7 @@ const AgentSkillSelector: React.FC<AgentSkillSelectorProps> = ({ selectedSkillId
         ) : (
           <div className="grid grid-cols-1 gap-3">
             {filteredSkills.map((skill) => {
-              const isSelected = selectedSkillIds.includes(skill.id);
+              const isSelected = selectedSkillIds.includes(skill.skillKey);
               const nameParts = skillService.resolveInstalledSkillNameParts(skill);
               const description = shouldUseFallbackDescription
                 ? resolveInstalledSkillDescriptionSync(skillService.getLocalizedSkillDescription(skill.id, skill.name, skill.description, skill.descriptionZh))
@@ -123,7 +106,7 @@ const AgentSkillSelector: React.FC<AgentSkillSelectorProps> = ({ selectedSkillId
 
               return (
                 <div
-                  key={skill.id}
+                  key={skill.skillKey}
                   className="group relative flex min-h-[96px] items-start gap-3 rounded-lg border border-border bg-surface px-3.5 py-3 text-left transition-colors hover:border-primary"
                 >
                   {/* 技能图标盒子（当前暂时注释掉，不展示图标） */}
@@ -154,7 +137,7 @@ const AgentSkillSelector: React.FC<AgentSkillSelectorProps> = ({ selectedSkillId
                   <button
                     type="button"
                     aria-pressed={isSelected}
-                    onClick={() => toggle(skill.id)}
+                    onClick={() => toggle(skill.skillKey)}
                     className={`absolute right-3.5 top-3.5 flex h-4 w-7 cursor-pointer items-center rounded-full transition-colors focus:outline-none ${
                       isSelected ? 'bg-primary' : 'bg-surface-raised'
                     }`}

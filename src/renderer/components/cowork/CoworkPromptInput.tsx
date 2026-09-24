@@ -44,6 +44,7 @@ import {
 } from '../../../shared/cowork/imageAttachments';
 import { isPlanImplementationApproval } from '../../../shared/cowork/planMode';
 import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
+import type { CoworkSkillPlacement } from '../../../shared/cowork/skillPlacement';
 import {
   type CoworkPendingSteer,
   CoworkSteerStatus,
@@ -77,7 +78,7 @@ import {
   reportYdAnalyzer,
 } from '../../services/logReporter';
 import { getOnboardingErrorCode, reportOnboardingAction } from '../../services/onboardingAnalytics';
-import { resolveInstalledSkillNameSync, resolveLocalizedText, skillService } from '../../services/skill';
+import { resolveInstalledSkillNameSync, resolveLocalizedText } from '../../services/skill';
 import { RootState, store } from '../../store';
 import { selectDraftPrompts } from '../../store/selectors/coworkSelectors';
 import {
@@ -115,7 +116,7 @@ import {
 import { setActiveKitIds, toggleActiveKit } from '../../store/slices/kitSlice';
 import type { Model } from '../../store/slices/modelSlice';
 import { isSameModelIdentity, setDefaultSelectedModel, setSelectedModel } from '../../store/slices/modelSlice';
-import { setActiveSkillIds, setSkills, toggleActiveSkill } from '../../store/slices/skillSlice';
+import { setActiveSkillIds, toggleActiveSkill } from '../../store/slices/skillSlice';
 import { CoworkCollaborationMode, CoworkImageAttachment } from '../../types/cowork';
 import type { MediaAttachmentRef } from '../../types/mediaGeneration';
 import { Skill } from '../../types/skill';
@@ -530,6 +531,8 @@ interface CoworkPromptInputProps {
     selectedTextSnippets?: CoworkSelectedTextSnippet[],
     browserAnnotations?: CoworkBrowserAnnotationMessageBatch[],
     collaborationMode?: CoworkCollaborationMode,
+    capabilitySelectionOverride?: { skillIds: string[]; kitIds: string[] },
+    skillPlacements?: CoworkSkillPlacement[],
   ) => boolean | void | Promise<boolean | void>;
   onStop?: () => void | Promise<void>;
   isStreaming?: boolean;
@@ -1234,7 +1237,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
 
   const activeSkillIds = useSelector((state: RootState) => state.skill.activeSkillIds);
   const skills = useSelector((state: RootState) => state.skill.skills);
-  const hasActiveSkills = activeSkillIds.some(id => skills.some(skill => skill.id === id));
+  const hasActiveSkills = activeSkillIds.some(skillKey => skills.some(skill => skill.skillKey === skillKey));
   const activeKitIds = useSelector((state: RootState) => state.kit.activeKitIds);
   const installedKits = useSelector((state: RootState) => state.kit.installedKits);
   const marketplaceKits = useSelector((state: RootState) => state.kit.marketplaceKits);
@@ -1644,24 +1647,6 @@ const effectiveModelIsAvailable = useMemo(() => (
     reportPromptControl,
   ]);
 
-  // Load skills on mount
-  useEffect(() => {
-    const loadSkills = async () => {
-      const loadedSkills = await skillService.loadSkills();
-      dispatch(setSkills(loadedSkills));
-    };
-    loadSkills();
-  }, [dispatch]);
-
-  useEffect(() => {
-    const unsubscribe = skillService.onSkillsChanged(async () => {
-      const loadedSkills = await skillService.loadSkills();
-      dispatch(setSkills(loadedSkills));
-    });
-    return () => {
-      unsubscribe();
-    };
-  }, [dispatch]);
 
   // Release the template height lock once the input no longer holds template
   // text (submitted, cleared, or manually deleted).
@@ -2411,6 +2396,11 @@ const effectiveModelIsAvailable = useMemo(() => (
       && !remoteManaged;
     if (shouldQueueFollowUp) {
       const followUpText = value.trim();
+      const leadingWhitespaceLength = value.length - value.trimStart().length;
+      const skillPlacements = inlineEditorRef.current?.getSkillPlacements().map(placement => ({
+        ...placement,
+        offset: Math.min(followUpText.length, Math.max(0, placement.offset - leadingWhitespaceLength)),
+      }));
       if ((!followUpText && attachments.length === 0 && browserAnnotationBatches.length === 0) || disabled || isPatchingModel) {
         reportPromptControl('submit_blocked', {
           blockedReason: !followUpText && attachments.length === 0 && browserAnnotationBatches.length === 0
@@ -2466,7 +2456,7 @@ const effectiveModelIsAvailable = useMemo(() => (
       const queuedKitSkillIds = activeKitIds.flatMap(kitId => getInstalledKitSkillIds(installedKits[kitId]));
       const queuedSkillIds = [...new Set([...activeSkillIds, ...queuedKitSkillIds])];
       const queuedSkills = queuedSkillIds
-        .map(id => skills.find(skill => skill.id === id))
+        .map(skillKey => skills.find(skill => skill.skillKey === skillKey))
         .filter((skill): skill is Skill => skill !== undefined);
       const queuedKitPrompt = buildSelectedKitContextPrompt(activeKitIds, marketplaceKits, installedKits);
       const queuedSkillPrompt = [
@@ -2499,6 +2489,7 @@ const effectiveModelIsAvailable = useMemo(() => (
         modelSupportsImage,
         skillPrompt: queuedSkillPrompt,
         selectedSkillIds: activeSkillIds.length > 0 ? [...activeSkillIds] : undefined,
+        skillPlacements: skillPlacements?.length ? skillPlacements : undefined,
         activeSkillIds: queuedCapabilities.directSkillIds.length > 0
           ? queuedCapabilities.directSkillIds
           : undefined,
@@ -2724,7 +2715,7 @@ const effectiveModelIsAvailable = useMemo(() => (
     const kitSkillIds = activeKitIds.flatMap(kitId => getInstalledKitSkillIds(installedKits[kitId]));
     const allSkillIds = [...new Set([...activeSkillIds, ...kitSkillIds])];
     const activeSkills = allSkillIds
-      .map(id => skills.find(s => s.id === id))
+      .map(skillKey => skills.find(skill => skill.skillKey === skillKey))
       .filter((s): s is Skill => s !== undefined);
     const kitPrompt = buildSelectedKitContextPrompt(activeKitIds, marketplaceKits, installedKits);
     const skillPrompt = effectivePlanMode
@@ -2746,6 +2737,13 @@ const effectiveModelIsAvailable = useMemo(() => (
     }
 
     const goalCommandPrompt = goalInputActive ? `/goal ${goalInputMode} ${trimmedValue}` : trimmedValue;
+    const leadingWhitespaceLength = value.length - value.trimStart().length;
+    const skillPlacements = goalInputActive
+      ? undefined
+      : inlineEditorRef.current?.getSkillPlacements().map(placement => ({
+        ...placement,
+        offset: Math.min(trimmedValue.length, Math.max(0, placement.offset - leadingWhitespaceLength)),
+      }));
     const promptPayload = await preparePromptPayload({
       basePrompt: goalCommandPrompt,
       attachments,
@@ -2829,6 +2827,8 @@ const effectiveModelIsAvailable = useMemo(() => (
       promptPayload.selectedTextSnippets,
       preparedBrowserAnnotations,
       effectiveCollaborationMode,
+      undefined,
+      skillPlacements?.length ? skillPlacements : undefined,
     );
     if (result === false) {
       reportPromptControl('submit_blocked', {
@@ -2894,29 +2894,29 @@ const effectiveModelIsAvailable = useMemo(() => (
 
   const handleSelectSkill = useCallback((skill: Skill) => {
     console.log('[SkillSync] handleSelectSkill 触发', {
-      skillId: skill.id,
+      skillId: skill.skillKey,
       skillName: skill.name,
       agentId: currentAgentId,
       agentName: agents.find((a) => a.id === currentAgentId)?.name,
       currentActiveSkillIds: activeSkillIds,
-      willSelect: !activeSkillIds.includes(skill.id),
+      willSelect: !activeSkillIds.includes(skill.skillKey),
     });
-    const willSelect = !activeSkillIds.includes(skill.id);
+    const willSelect = !activeSkillIds.includes(skill.skillKey);
     reportPromptControl('skill_toggle', {
-      skillId: skill.id,
+      skillId: skill.skillKey,
       skillName: skill.name,
       skillSource: skill.isBuiltIn ? 'built_in' : skill.isOfficial ? 'official' : 'custom',
       targetEnabled: willSelect,
       activeSkillCount: activeSkillIds.length + (willSelect ? 1 : -1),
     });
-    dispatch(toggleActiveSkill(skill.id));
+    dispatch(toggleActiveSkill(skill.skillKey));
     // 标准源 = Agent 绑定的技能：修改弹窗勾选时即时写回当前 agent，
     // 让「我的员工」技能列表与拨号弹窗保持同步，仅对非 main 的数字员工持久化。
     const bindAgent = agents.find((a) => a.id === currentAgentId);
     if (bindAgent && bindAgent.id !== 'main') {
       const nextIds = willSelect
-        ? [...activeSkillIds, skill.id]
-        : activeSkillIds.filter((id) => id !== skill.id);
+        ? [...activeSkillIds, skill.skillKey]
+        : activeSkillIds.filter((skillKey) => skillKey !== skill.skillKey);
       console.log('[SkillSync] 写回 agent', {
         agentId: bindAgent.id,
         nextSkillIds: nextIds,
@@ -4144,7 +4144,7 @@ const effectiveModelIsAvailable = useMemo(() => (
         // 落库期间不再锁 trigger：锁住会让下拉整个打不开，体感就是"点了没
         // 反应"。并发落库由 onChange/restore 的 requestId 顶替收敛。
         disabled={modelSelectionRefreshPending}
-        defaultLabel="auto"
+        defaultLabel="Auto"
         // 外面按钮与开关同源（都看用户意图 manualModelMode），不再看数据层派生的
         // autoModeActive：patch 没落地时那个值让开关和按钮互相打架。
         value={manualModelMode
@@ -4516,7 +4516,7 @@ const effectiveModelIsAvailable = useMemo(() => (
           {kitsButton}
         </div>
       </Tooltip>
-      <Tooltip content="图片/视频模型" position={TooltipPosition.Top} delay={250} disabled={mediaModelPickerOpen} contentClassName="bg-[#1d222e]/85 text-[#eef0f4] border-white/10 backdrop-blur-none">
+      <Tooltip content={i18nService.t('mediaModelPicker')} position={TooltipPosition.Top} delay={250} disabled={mediaModelPickerOpen} contentClassName="bg-[#1d222e]/85 text-[#eef0f4] border-white/10 backdrop-blur-none">
         <div
           ref={poolMediaRef}
           className={`flex h-[34px] shrink-0 items-center justify-center ${useUnifiedLargeInputControls ? 'w-auto' : 'w-[34px]'} ${poolMediaVisible ? '' : 'hidden'}`}
@@ -4963,9 +4963,9 @@ const effectiveModelIsAvailable = useMemo(() => (
         wrapperClassName?: string;
       }) => {
         const inlineSkills = activeSkillIds
-          .map(id => skills.find(skill => skill.id === id))
+          .map(skillKey => skills.find(skill => skill.skillKey === skillKey))
           .filter((skill): skill is Skill => skill !== undefined)
-          .map(skill => ({ id: skill.id, name: resolveInstalledSkillNameSync(skill) }));
+          .map(skill => ({ skillKey: skill.skillKey, name: resolveInstalledSkillNameSync(skill) }));
 
         if (isLarge && !steerInputActive) {
           return (
@@ -5082,7 +5082,7 @@ const effectiveModelIsAvailable = useMemo(() => (
           />
           {!isReadOnlyContextCompact && (
             <span className="min-w-0 truncate">
-              {i18nService.t('folderAttachmentType')}
+              {truncatePath(workingDirectory, ContextLabelMaxLength.Folder)}
             </span>
           )}
           {!isReadOnlyContextCompact && <ChevronDownIcon className="h-3.5 w-3.5 shrink-0" />}
@@ -5104,7 +5104,7 @@ const effectiveModelIsAvailable = useMemo(() => (
         >
           {readOnlyContextAgentId === 'main' ? (
             <img
-              src={`${import.meta.env.BASE_URL}new/input-zhuoxiaoxing.png`}
+              src={`${import.meta.env.BASE_URL}new/left-zhuoxiaoxing.png`}
               alt=""
               aria-hidden="true"
               className="h-4 w-4 shrink-0 object-contain"
@@ -5437,7 +5437,7 @@ const effectiveModelIsAvailable = useMemo(() => (
                   >
                     {currentAgentId === 'main' ? (
                       <img
-                        src={`${import.meta.env.BASE_URL}new/input-zhuoxiaoxing.png`}
+                        src={`${import.meta.env.BASE_URL}new/left-zhuoxiaoxing.png`}
                         alt=""
                         aria-hidden="true"
                         className="h-4 w-4 shrink-0 object-contain"

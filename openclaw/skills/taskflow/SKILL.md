@@ -1,7 +1,6 @@
 ---
 name: taskflow
-description: "Coordinate multi-step detached tasks as one durable TaskFlow job with owner context, state, waits, and child tasks."
-metadata: { "openclaw": { "emoji": "🪝" } }
+description: Coordinate multi-step detached tasks as one durable TaskFlow job with owner context, state, waits, and child tasks.
 ---
 
 # TaskFlow

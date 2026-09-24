@@ -49,6 +49,7 @@ export function isSessionSkillEnabled(
 ): boolean {
   const override =
     overrides && Object.hasOwn(overrides, skillKey) ? overrides[skillKey] : undefined;
-  const baseAllows = baseFilter === undefined || baseFilter.includes(skillName);
+  const baseAllows =
+    baseFilter === undefined || baseFilter.includes(skillName) || baseFilter.includes(skillKey);
   return override === true || (baseAllows && override !== false);
 }

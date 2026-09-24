@@ -2,6 +2,7 @@ import type { KitReference, ResolvedKitCapabilities } from '../kit/constants';
 import type { CoworkBrowserAnnotationMessageBatch } from './browserAnnotations';
 import type { CoworkImageAttachmentPayload } from './imageAttachments';
 import type { CoworkSelectedTextSnippet } from './selectedText';
+import type { CoworkSkillPlacement } from './skillPlacement';
 
 export const CoworkSteerStatus = {
   Pending: 'pending',
@@ -47,6 +48,7 @@ export interface CoworkPendingSteer {
   modelSupportsImage?: boolean;
   skillPrompt?: string;
   selectedSkillIds?: string[];
+  skillPlacements?: CoworkSkillPlacement[];
   activeSkillIds?: string[];
   runtimeSkillIds?: string[];
   allowAutomaticSkillRouting?: boolean;

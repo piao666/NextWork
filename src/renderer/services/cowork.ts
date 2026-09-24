@@ -22,6 +22,7 @@ import {
   DIRECT_REPLAY_PROMPT_MARKER,
 } from '../../shared/cowork/constants';
 import { normalizeCoworkGoal } from '../../shared/cowork/goal';
+import { getCoworkImageAttachmentDiagnostics } from '../../shared/cowork/imageAttachments';
 import type { CoworkMessageRailIndexItem } from '../../shared/cowork/rail';
 import type { CoworkSelectedTextSnippet } from '../../shared/cowork/selectedText';
 import {
@@ -375,8 +376,9 @@ class CoworkService {
           messageId: message.id,
           hasMetadata: !!meta,
           metadataKeys: meta ? Object.keys(meta) : [],
-          hasImageAttachments: !!(meta?.imageAttachments),
-          imageAttachmentsCount: Array.isArray(meta?.imageAttachments) ? (meta.imageAttachments as unknown[]).length : 0,
+          ...getCoworkImageAttachmentDiagnostics(
+            Array.isArray(meta?.imageAttachments) ? meta.imageAttachments : undefined,
+          ),
         });
       }
       // Check if session exists in current list
@@ -1374,6 +1376,7 @@ class CoworkService {
       prompt: options.prompt,
       systemPrompt: options.systemPrompt,
       activeSkillIds: options.activeSkillIds,
+      skillPlacements: options.skillPlacements,
       runtimeSkillIds: options.runtimeSkillIds,
       allowAutomaticSkillRouting: options.allowAutomaticSkillRouting,
       kitIds: options.kitIds,

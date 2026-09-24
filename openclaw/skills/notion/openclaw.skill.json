@@ -1,0 +1,21 @@
+{
+  "emoji": "📝",
+  "requires": {
+    "anyBins": [
+      "ntn",
+      "curl"
+    ]
+  },
+  "primaryEnv": "NOTION_API_TOKEN",
+  "install": [
+    {
+      "id": "node",
+      "kind": "node",
+      "package": "ntn",
+      "bins": [
+        "ntn"
+      ],
+      "label": "Install official Notion CLI (npm)"
+    }
+  ]
+}

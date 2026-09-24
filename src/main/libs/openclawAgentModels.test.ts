@@ -202,7 +202,7 @@ describe('buildAgentEntry', () => {
     });
   });
 
-  test('uses OpenClaw skill keys and keeps the discovery catalog in a restricted agent', () => {
+  test('uses OpenClaw skill keys without exposing the generated catalog as a runtime skill', () => {
     const result = buildAgentEntry({
       id: 'video-editor',
       name: 'Video editor',
@@ -223,7 +223,7 @@ describe('buildAgentEntry', () => {
       resolveSkillKey: id => id === 'remotion' ? 'remotion-best-practices' : id,
     });
 
-    expect(result.skills).toEqual(['remotion-best-practices', 'skill-catalog']);
+    expect(result.skills).toEqual(['remotion-best-practices']);
   });
 
   test('emits subagent allowAgents for configured agent delegation', () => {
@@ -330,7 +330,7 @@ describe('buildManagedAgentEntries', () => {
     expect(result).toContainEqual(expect.objectContaining({
       id: 'writer',
       model: { primary: 'openai/gpt-4o' },
-      skills: ['docx', 'skill-catalog'],
+      skills: ['docx'],
     }));
   });
 

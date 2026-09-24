@@ -18,6 +18,7 @@ import fs from 'fs';
 import path from 'path';
 
 import { PRODUCT_NAME } from './appConstants';
+import { sanitizeLogArguments } from './libs/sanitizeForLog';
 
 const LOG_RETENTION_DAYS = 7;
 const LOG_MAX_SIZE = 80 * 1024 * 1024; // 80 MB
@@ -64,24 +65,29 @@ export function initLogger(): void {
   const originalDebug = console.debug;
 
   console.log = (...args: any[]) => {
-    originalLog.apply(console, args);
-    log.info(...args);
+    const safeArgs = sanitizeLogArguments(args);
+    originalLog.apply(console, safeArgs);
+    log.info(...safeArgs);
   };
   console.error = (...args: any[]) => {
-    originalError.apply(console, args);
-    log.error(...args);
+    const safeArgs = sanitizeLogArguments(args);
+    originalError.apply(console, safeArgs);
+    log.error(...safeArgs);
   };
   console.warn = (...args: any[]) => {
-    originalWarn.apply(console, args);
-    log.warn(...args);
+    const safeArgs = sanitizeLogArguments(args);
+    originalWarn.apply(console, safeArgs);
+    log.warn(...safeArgs);
   };
   console.info = (...args: any[]) => {
-    originalInfo.apply(console, args);
-    log.info(...args);
+    const safeArgs = sanitizeLogArguments(args);
+    originalInfo.apply(console, safeArgs);
+    log.info(...safeArgs);
   };
   console.debug = (...args: any[]) => {
-    originalDebug.apply(console, args);
-    log.debug(...args);
+    const safeArgs = sanitizeLogArguments(args);
+    originalDebug.apply(console, safeArgs);
+    log.debug(...safeArgs);
   };
 
   // Disable electron-log's own console transport to avoid double printing

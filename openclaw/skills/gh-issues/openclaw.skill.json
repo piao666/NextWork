@@ -1,0 +1,20 @@
+{
+  "requires": {
+    "bins": [
+      "git",
+      "gh"
+    ]
+  },
+  "primaryEnv": "GH_TOKEN",
+  "install": [
+    {
+      "id": "brew",
+      "kind": "brew",
+      "formula": "gh",
+      "bins": [
+        "gh"
+      ],
+      "label": "Install GitHub CLI (brew)"
+    }
+  ]
+}

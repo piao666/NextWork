@@ -40,6 +40,7 @@ import {
   type CoworkSelectedTextValidationError,
   normalizeCoworkSelectedTextSnippets,
 } from '../../../shared/cowork/selectedText';
+import type { CoworkSkillPlacement } from '../../../shared/cowork/skillPlacement';
 import { ShareDeploymentCandidateSource } from '../../../shared/shareDeployment/constants';
 import { resolveArtifactAutoPreviewEnabled } from '../../config';
 import { agentService } from '../../services/agent';
@@ -218,6 +219,7 @@ interface CoworkSessionDetailProps {
     browserAnnotations?: import('@shared/cowork/browserAnnotations').CoworkBrowserAnnotationMessageBatch[],
     collaborationMode?: CoworkCollaborationModeType,
     capabilitySelectionOverride?: CoworkCapabilitySelectionOverride,
+    skillPlacements?: CoworkSkillPlacement[],
   ) => boolean | void | Promise<boolean | void>;
   onStop: () => void;
   isSidebarCollapsed?: boolean;
@@ -1579,7 +1581,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     const kitSkillIds = activeKitIds.flatMap(kitId => getInstalledKitSkillIds(installedKits[kitId]));
     const allSkillIds = [...new Set([...activeSkillIds, ...kitSkillIds])];
     const activeSkills = allSkillIds
-      .map(id => skills.find(skill => skill.id === id))
+      .map(id => skills.find(skill => skill.skillKey === id))
       .filter((skill): skill is NonNullable<typeof skill> => skill !== undefined);
     return [
       buildSelectedKitContextPrompt(activeKitIds, marketplaceKits, installedKits),

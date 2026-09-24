@@ -1,3 +1,4 @@
+import { normalizePersistedSkillKey } from '../store/slices/skillSlice';
 import type { Agent } from '../types/agent';
 import { isDefaultQuickCommand, resolveDefaultQuickCommandPrompt } from '../utils/agentQuickCommands';
 import { agentService } from './agent';
@@ -42,17 +43,26 @@ const findMarketEmployee = async (employeeId: number): Promise<Employee | null> 
   return findEmployeeInList(employeesService.flattenCascadeEmployees(cascadeNodes), employeeId);
 };
 
+export const findMissingInstalledSkillIds = (
+  requestedSkillIds: readonly string[],
+  installedSkillKeys: readonly string[],
+): string[] => {
+  const installed = new Set(installedSkillKeys.map(normalizePersistedSkillKey));
+  return [...new Set(requestedSkillIds.filter(Boolean))]
+    .filter(skillId => !installed.has(normalizePersistedSkillKey(skillId)));
+};
+
 const installMissingSkills = async (skillIds: string[]): Promise<void> => {
   const uniqueSkillIds = [...new Set(skillIds.filter(Boolean))];
   if (uniqueSkillIds.length === 0) return;
 
   const installedResult = await window.electron?.skills?.list();
-  const installedIds = new Set(
+  const missingSkillIds = findMissingInstalledSkillIds(
+    uniqueSkillIds,
     installedResult?.success && Array.isArray(installedResult.skills)
-      ? installedResult.skills.map((skill: { id: string }) => skill.id)
+      ? installedResult.skills.map(skill => skill.skillKey || skill.id)
       : [],
   );
-  const missingSkillIds = uniqueSkillIds.filter(skillId => !installedIds.has(skillId));
   if (missingSkillIds.length === 0) return;
 
   const { skills: marketplaceSkills } = await skillService.fetchMarketplaceSkills();

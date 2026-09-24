@@ -21,13 +21,13 @@ import {
   type UserProfile,
   type UserQuota,
 } from '../store/slices/authSlice';
+import { setCurrentSessionId, setSessions } from '../store/slices/coworkSlice';
 import type { UserInfo } from '../store/slices/loginSlice';
 import type { Model } from '../store/slices/modelSlice';
 import {
   clearServerModels,
   setServerModels,
 } from '../store/slices/modelSlice';
-import { setCurrentSessionId, setSessions } from '../store/slices/coworkSlice';
 import {
   getEnterpriseRoleDisplayLabel,
   pickPrimaryEnterpriseRole,
@@ -1861,8 +1861,7 @@ class AuthService {
    */
   async getEnterpriseLogo(token: string): Promise<{
     success: boolean;
-    lightIconUrl?: string | null;
-    darkIconUrl?: string | null;
+    iconUrl?: string | null;
     systemName?: string | null;
   }> {
     console.log('[AuthService] getEnterpriseLogo called');
@@ -1889,14 +1888,12 @@ class AuthService {
 
       const body = response.data as {
         code?: number;
-        data?: { lightIconUrl?: string; darkIconUrl?: string; iconUrl?: string; systemName?: string } | null;
+        data?: { iconUrl?: string; systemName?: string } | null;
       };
-      // light 兼容旧字段：后端未升级前只有 iconUrl
-      const lightIconUrl = body?.data?.lightIconUrl ?? body?.data?.iconUrl ?? null;
-      const darkIconUrl = body?.data?.darkIconUrl ?? null;
+      const iconUrl = body?.data?.iconUrl ?? null;
       const systemName = body?.data?.systemName;
-      console.log('[AuthService] getEnterpriseLogo lightIconUrl:', lightIconUrl, 'darkIconUrl:', darkIconUrl, 'systemName:', systemName);
-      return { success: true, lightIconUrl, darkIconUrl, systemName };
+      console.log('[AuthService] getEnterpriseLogo iconUrl:', iconUrl, 'systemName:', systemName);
+      return { success: true, iconUrl, systemName };
     } catch (error) {
       console.error('[AuthService] getEnterpriseLogo error:', error);
       return { success: false };

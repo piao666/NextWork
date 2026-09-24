@@ -95,6 +95,7 @@ export interface CoworkMessageMetadata {
   isThinking?: boolean;
   isCommentary?: boolean;
   skillIds?: string[];
+  skillPlacements?: import('../../shared/cowork/skillPlacement').CoworkSkillPlacement[];
   kitIds?: string[];
   kitReferences?: KitReference[];
   resolvedKitCapabilities?: ResolvedKitCapabilities;
@@ -378,6 +379,7 @@ export interface CoworkStartOptions {
   systemPrompt?: string;
   title?: string;
   activeSkillIds?: string[];
+  skillPlacements?: import('../../shared/cowork/skillPlacement').CoworkSkillPlacement[];
   runtimeSkillIds?: string[];
   allowAutomaticSkillRouting?: boolean;
   kitIds?: string[];
@@ -405,6 +407,7 @@ export interface CoworkContinueOptions {
   prompt: string;
   systemPrompt?: string;
   activeSkillIds?: string[];
+  skillPlacements?: import('../../shared/cowork/skillPlacement').CoworkSkillPlacement[];
   runtimeSkillIds?: string[];
   allowAutomaticSkillRouting?: boolean;
   kitIds?: string[];

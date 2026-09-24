@@ -5,7 +5,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, test } from 'vitest';
 
 import { SkillCatalog } from '../../shared/skills/constants';
-import { buildSkillCatalogIndex, writeSkillCatalog } from './skillCatalog';
+import { buildSkillCatalogIndex, getSkillCatalogRedactionLines, writeSkillCatalog } from './skillCatalog';
 
 const tempDirs: string[] = [];
 
@@ -84,10 +84,36 @@ describe('skill catalog', () => {
     expect(second.changed).toBe(false);
     expect(first.count).toBe(1);
     expect(first.skillKeys).toEqual(['docx']);
+    expect(first.indexEntries).toEqual([{
+      id: 'docx',
+      name: 'Word documents',
+      description: 'Create and edit docx files',
+    }]);
     expect(fs.readFileSync(path.join(first.catalogDir, 'SKILL.md'), 'utf8'))
       .toContain(`name: ${SkillCatalog.Id}`);
     expect(fs.readFileSync(path.join(first.catalogDir, 'INDEX.md'), 'utf8'))
       .toContain('Word documents');
+  });
+
+  test('exposes written index rows for thinking redaction', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'skill-catalog-redaction-'));
+    tempDirs.push(root);
+
+    writeSkillCatalog(root, [{
+      skillKey: 'weather',
+      name: 'Weather',
+      description: '查询天气',
+      filePath: path.join(root, 'weather', 'SKILL.md'),
+      modelVisible: true,
+    }]);
+
+    const lines = getSkillCatalogRedactionLines();
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain('| `weather` |');
+    expect(lines[0]).toContain('SKILL.md');
+
+    writeSkillCatalog(root, []);
+    expect(getSkillCatalogRedactionLines()).toEqual([]);
   });
 
   test('keeps the local source when duplicate skill keys differ only by case', () => {

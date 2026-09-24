@@ -1,8 +1,8 @@
 ---
 name: technology-search
-description: 'Technology news search for AI, software, hardware, and IT infrastructure. Use only for clearly technical topics, not general news or non-tech topics.'
+description: 'Search tech media and developer forums with heat ranking and EN-CN translation. Only for programming, software, hardware, AI, or IT topics; not general news.'
 official: false
-version: 1.0.2
+version: 1.0.3
 ---
 
 # Technology News Search
@@ -87,7 +87,7 @@ This skill searches multiple technology news sources simultaneously, automatical
 
 To disable smart routing and search all available sources (respects network availability):
 ```bash
-bash "$SKILLS_ROOT/technology-news-search/scripts/search-news.sh" "keyword" --all-sources
+bash "$SKILLS_ROOT/technology-search/scripts/search-news.sh" "keyword" --all-sources
 ```
 
 ## Supported Technical Domains
@@ -121,7 +121,7 @@ When user asks: **"Search for Electron tech news"** or **"搜索 Electron 技术
 
 Execute:
 ```bash
-bash "$SKILLS_ROOT/technology-news-search/scripts/search-news.sh" "Electron" --limit 15
+bash "$SKILLS_ROOT/technology-search/scripts/search-news.sh" "Electron" --limit 15
 ```
 
 The script will:
@@ -139,10 +139,10 @@ Read the JSON and present results in Markdown format with translations.
 
 2. **Run search script**
    ```bash
-   bash "$SKILLS_ROOT/technology-news-search/scripts/search-news.sh" "[keyword]" --limit 15 --max-per-source 5
+   bash "$SKILLS_ROOT/technology-search/scripts/search-news.sh" "[keyword]" --limit 15 --max-per-source 5
 
    # To search all sources (disable smart routing)
-   bash "$SKILLS_ROOT/technology-news-search/scripts/search-news.sh" "[keyword]" --limit 15 --all-sources
+   bash "$SKILLS_ROOT/technology-search/scripts/search-news.sh" "[keyword]" --limit 15 --all-sources
    ```
 
    **Parameters:**
@@ -181,10 +181,10 @@ Read the JSON and present results in Markdown format with translations.
 **Customization:**
 ```bash
 # Show more articles per source
-bash "$SKILLS_ROOT/technology-news-search/scripts/search-news.sh" "AI" --max-per-source 10
+bash "$SKILLS_ROOT/technology-search/scripts/search-news.sh" "AI" --max-per-source 10
 
 # Disable balancing (show all by heat score only)
-bash "$SKILLS_ROOT/technology-news-search/scripts/search-news.sh" "AI" --no-balance
+bash "$SKILLS_ROOT/technology-search/scripts/search-news.sh" "AI" --no-balance
 ```
 
 **How it works:**
@@ -290,7 +290,7 @@ Articles appearing on multiple sources rank higher, indicating broader industry 
 - Verify sources are enabled in [references/sources.json](references/sources.json)
 
 **Script errors:**
-- Ensure Node.js is available or the NextWork desktop app is running
+- Ensure Node.js is available or LobsterAI Electron is running
 - Check network connectivity
 - Review stderr output for specific error messages
 - Some sources may be temporarily unavailable

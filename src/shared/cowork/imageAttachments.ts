@@ -34,6 +34,21 @@ export type CoworkImageAttachmentSizeValidation = {
   maxBytes: number;
 };
 
+export type CoworkImageAttachmentDiagnostics = {
+  hasImageAttachments: boolean;
+  imageAttachmentsCount: number;
+};
+
+export function getCoworkImageAttachmentDiagnostics(
+  attachments: readonly unknown[] | null | undefined,
+): CoworkImageAttachmentDiagnostics {
+  const imageAttachmentsCount = attachments?.length ?? 0;
+  return {
+    hasImageAttachments: imageAttachmentsCount > 0,
+    imageAttachmentsCount,
+  };
+}
+
 export function stripDataUrlPrefix(value: string): string {
   const match = /^data:[^;]+;base64,(.*)$/s.exec(value.trim());
   return match ? match[1] : value.trim();

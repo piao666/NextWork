@@ -13,7 +13,7 @@ import {
   updateSteerStatus,
 } from '../store/slices/coworkSlice';
 import { clearActiveKits } from '../store/slices/kitSlice';
-import { clearActiveSkills } from '../store/slices/skillSlice';
+import { setActiveSkillIds } from '../store/slices/skillSlice';
 import type { CoworkContinueOptions, CoworkSessionStatus } from '../types/cowork';
 import { CoworkSessionStatusValue } from '../types/cowork';
 import {
@@ -263,6 +263,7 @@ export class CoworkQueuedFollowUpCoordinator {
         prompt: prepared.payload.finalPrompt,
         systemPrompt: buildCoworkSystemPrompt(queuedSteer.skillPrompt),
         activeSkillIds: queuedSteer.activeSkillIds,
+        skillPlacements: queuedSteer.skillPlacements,
         runtimeSkillIds: queuedSteer.runtimeSkillIds,
         allowAutomaticSkillRouting: queuedSteer.allowAutomaticSkillRouting,
         kitIds: queuedSteer.kitIds,
@@ -292,10 +293,15 @@ export class CoworkQueuedFollowUpCoordinator {
 
       this.dependencies.dispatch(removePendingSteer({ sessionId, steerId: queuedSteer.id }));
       if ((queuedSteer.selectedSkillIds?.length ?? 0) > 0 || (queuedSteer.kitIds?.length ?? 0) > 0) {
-        this.dependencies.dispatch(setDraftSkillIds({ draftKey: sessionId, skillIds: [] }));
+        const state = this.dependencies.getState();
+        const sessionAgentId = state.cowork.currentSession?.id === sessionId
+          ? state.cowork.currentSession.agentId
+          : state.cowork.sessions.find(session => session.id === sessionId)?.agentId;
+        const defaultSkillIds = state.agent?.agents.find(agent => agent.id === sessionAgentId)?.skillIds ?? [];
+        this.dependencies.dispatch(setDraftSkillIds({ draftKey: sessionId, skillIds: defaultSkillIds }));
         this.dependencies.dispatch(setDraftKitIds({ draftKey: sessionId, kitIds: [] }));
-        if (this.dependencies.getState().cowork.currentSession?.id === sessionId) {
-          this.dependencies.dispatch(clearActiveSkills());
+        if (state.cowork.currentSession?.id === sessionId) {
+          this.dependencies.dispatch(setActiveSkillIds(defaultSkillIds));
           this.dependencies.dispatch(clearActiveKits());
         }
       }

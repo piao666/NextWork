@@ -67,9 +67,9 @@ export const buildCoworkCapabilitySelection = (
     for (const skillId of candidateIds) {
       if (seen.has(skillId)) continue;
       seen.add(skillId);
-      const skill = skills.find(item => item.id === skillId);
+      const skill = skills.find(item => item.skillKey === skillId);
       if (!skill?.enabled || !skill.skillPath.trim()) continue;
-      result.push(skillId);
+      result.push(skill.skillKey);
     }
     return result;
   };

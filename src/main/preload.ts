@@ -68,6 +68,7 @@ import {
   type CoworkSessionsChangedPayload,
 } from '../shared/cowork/constants';
 import type { CoworkSearchMessageCursor } from '../shared/cowork/search';
+import type { CoworkSkillPlacement } from '../shared/cowork/skillPlacement';
 import { DataMigrationIpc } from '../shared/dataMigration/constants';
 import { DingtalkDiagnosticsIpcChannel } from '../shared/diagnostics/constants';
 import { DialogIpc } from '../shared/dialog/constants';
@@ -163,6 +164,7 @@ contextBridge.exposeInMainWorld('electron', {
     confirmInstall: (pendingId: string, action: string) =>
       ipcRenderer.invoke('skills:confirmInstall', pendingId, action),
     getRoot: () => ipcRenderer.invoke('skills:getRoot'),
+    getBundledSource: (skillId: string) => ipcRenderer.invoke('skills:getBundledSource', skillId),
     autoRoutingPrompt: () => ipcRenderer.invoke('skills:autoRoutingPrompt'),
     getConfig: (skillId: string) => ipcRenderer.invoke('skills:getConfig', skillId),
     setConfig: (skillId: string, config: Record<string, string>) =>
@@ -176,8 +178,6 @@ contextBridge.exposeInMainWorld('electron', {
     testEmailConnectivity: (skillId: string, config: Record<string, string>) =>
       ipcRenderer.invoke('skills:testEmailConnectivity', skillId, config),
     fetchMarketplace: () => ipcRenderer.invoke('skills:fetchMarketplace'),
-    detectFromOpenClaw: () => ipcRenderer.invoke('skills:detectFromOpenClaw'),
-    syncFromOpenClaw: () => ipcRenderer.invoke('skills:syncFromOpenClaw'),
     refreshPluginSkillIds: () => ipcRenderer.invoke('skills:refreshPluginSkillIds'),
     onChanged: (callback: () => void) => {
       const handler = () => callback();
@@ -544,6 +544,7 @@ contextBridge.exposeInMainWorld('electron', {
       systemPrompt?: string;
       title?: string;
       activeSkillIds?: string[];
+      skillPlacements?: CoworkSkillPlacement[];
       runtimeSkillIds?: string[];
       allowAutomaticSkillRouting?: boolean;
       kitIds?: string[];
@@ -564,6 +565,7 @@ contextBridge.exposeInMainWorld('electron', {
       prompt: string;
       systemPrompt?: string;
       activeSkillIds?: string[];
+      skillPlacements?: CoworkSkillPlacement[];
       runtimeSkillIds?: string[];
       allowAutomaticSkillRouting?: boolean;
       kitIds?: string[];

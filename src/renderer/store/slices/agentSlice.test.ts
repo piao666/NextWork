@@ -58,3 +58,17 @@ describe('setAgents 归一 currentAgentId', () => {
     expect(state.currentAgentId).toBe('main');
   });
 });
+
+test('normalizes confirmed historic skill IDs when agents are loaded', () => {
+  const legacyAgent = {
+    ...buildAgent('agent-1'),
+    skillIds: ['remotion', 'technology-news-search', 'remotion-best-practices'],
+  };
+
+  const state = agentReducer(undefined, setAgents([legacyAgent]));
+
+  expect(state.agents[0].skillIds).toEqual([
+    'remotion-best-practices',
+    'technology-search',
+  ]);
+});

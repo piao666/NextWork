@@ -124,6 +124,43 @@ describe("buildWorkspaceSkillsPrompt", () => {
     expect(prompt).not.toContain("Bundled version");
   });
 
+  it("loads runtime metadata from the skill sidecar", async () => {
+    const workspaceDir = await fixtureSuite.createCaseDir("sidecar-metadata");
+    const skillDir = path.join(workspaceDir, "skills", "sidecar-skill");
+    await writeSkill({
+      dir: skillDir,
+      name: "sidecar-skill",
+      description: "Sidecar metadata",
+    });
+    await fs.writeFile(
+      path.join(skillDir, "openclaw.skill.json"),
+      JSON.stringify({ os: ["darwin"], requires: { bins: ["sidecar-bin"] } }),
+    );
+
+    const entries = loadMergedWorkspaceSkills({ agentWorkspaceDir: workspaceDir });
+    const sidecarEntry = entries.find((entry) => entry.skill.name === "sidecar-skill");
+
+    expect(sidecarEntry?.metadata?.skillKey).toBe("sidecar-skill");
+    expect(sidecarEntry?.metadata?.os).toEqual(["darwin"]);
+    expect(sidecarEntry?.metadata?.requires?.bins).toEqual(["sidecar-bin"]);
+  });
+
+  it("loads a localized skill through its stable directory key", async () => {
+    const workspaceDir = await fixtureSuite.createCaseDir("localized-name");
+    const skillDir = path.join(workspaceDir, "skills", "official-doc");
+    await writeSkill({
+      dir: skillDir,
+      name: "公文写作",
+      description: "Localized display name",
+    });
+
+    const prompt = withEnv({ HOME: workspaceDir, PATH: "" }, () =>
+      buildWorkspaceSkillsPrompt(workspaceDir, { skillFilter: ["official-doc"] }),
+    );
+
+    expect(prompt).toContain("公文写作");
+  });
+
   it("keeps extraDirs below bundled precedence and reports the collision", async () => {
     const workspaceDir = await fixtureSuite.createCaseDir("extra-bundled-collision");
     const extraDir = path.join(workspaceDir, ".extra");
@@ -200,7 +237,7 @@ describe("buildWorkspaceSkillsPrompt", () => {
 
     bumpSkillsSnapshotVersion({ workspaceDir: agentWorkspaceDir, reason: "watch" });
     loadMergedWorkspaceSkills(loadOptions);
-    expect(warn).toHaveBeenCalledTimes(2);
+    expect(warn).toHaveBeenCalledOnce();
   });
 
   it("does not report execution-directory collisions for the same canonical skill file", async () => {

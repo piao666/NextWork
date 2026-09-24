@@ -858,6 +858,8 @@ const Sidebar: React.FC<SidebarProps> = ({
               aria-current={activeView === 'skills' || activeView === 'mcp' || activeView === 'kits' ? 'page' : undefined}
               aria-haspopup="menu"
               aria-expanded={skillsMenuPosition !== null}
+              aria-label={i18nService.t('skillsAndConnectors')}
+              title={i18nService.t('skillsAndConnectors')}
             >
               <SkillSelectionIcon className={sidebarMenuIconClassName} />
               <span className="min-w-0 truncate">{i18nService.t('skillsAndConnectors')}</span>
@@ -907,6 +909,7 @@ const Sidebar: React.FC<SidebarProps> = ({
             className={`${activeView === 'agents' ? activeSidebarNavItemClassName : sidebarNavItemClassName} h-[30px] mt-1`}
             style={{ paddingRight: 0 }}
             aria-current={activeView === 'agents' ? 'page' : undefined}
+            title={i18nService.t('myAgents')}
           >
             <SidebarMenuIcon name={SidebarMenuIconName.DigitalEmployee} className={sidebarMenuIconClassName} />
             <span className="min-w-0 truncate">{i18nService.t('myAgents')}</span>

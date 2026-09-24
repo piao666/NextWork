@@ -112,7 +112,6 @@ import {
   type CoworkSelectedTextSnippet,
   normalizeCoworkSelectedTextSnippets,
 } from '../shared/cowork/selectedText';
-import { buildIsolatedSessionWorkspaceName } from '../shared/cowork/sessionWorkspace';
 import {
   CoworkSteerRejectReason,
   CoworkSteerStatus,
@@ -194,8 +193,8 @@ import {
 } from '../shared/shareDeployment/constants';
 import type { ShellOpenFailureReason as ShellOpenFailureReasonType } from '../shared/shell/constants';
 import { type ShellGetBrowserAppsInput, ShellIpc, ShellOpenFailureReason } from '../shared/shell/constants';
-import { AgentManager } from './agentManager';
 import { buildAccountOwnerKey, LOCAL_ACCOUNT_OWNER_KEY } from './accountOwner';
+import { AgentManager } from './agentManager';
 import { APP_NAME, APP_USER_MODEL_ID, DB_FILENAME, DEEP_LINK_PROTOCOLS, PRODUCT_NAME } from './appConstants';
 import { applyMacAppMenu } from './appMenu';
 import { createLocalFileProtocolResponse } from './artifactLocalFileProtocol';
@@ -2941,19 +2940,10 @@ const resolveAgentDefaultWorkingDirectory = (agentId?: string): string => {
   return getCoworkStore().getConfig().workingDirectory.trim();
 };
 
-// 新会话独占的工作子目录名（buildIsolatedSessionWorkspaceName）定义在
-// shared/cowork/sessionWorkspace.ts，这样 listRecentCwds 的"最近使用"归一逻辑
-// 能共用同一套命名约定。
-
 const resolveSessionWorkingDirectory = (options: { cwd?: string; agentId?: string }): string => {
   const explicitWorkingDirectory = options.cwd?.trim();
-  // 用户在输入区显式选的目录、agent 配置的默认目录、全局默认目录，在这里都只是
-  // "工作区根"。每个新会话再往下独占一层子目录，避免同名产物跨会话互相覆盖。
-  const workspaceRoot = explicitWorkingDirectory
-    || resolveAgentDefaultWorkingDirectory(options.agentId).trim();
-  // 根目录本身就缺失时原样返回空串，让上层继续报"请先选择任务目录"。
-  if (!workspaceRoot) return workspaceRoot;
-  return path.join(workspaceRoot, buildIsolatedSessionWorkspaceName());
+  if (explicitWorkingDirectory) return explicitWorkingDirectory;
+  return resolveAgentDefaultWorkingDirectory(options.agentId);
 };
 
 /**
@@ -4308,16 +4298,10 @@ const getCoworkEngineRouter = () => {
           },
           // Automatic (online two-stage) skill routing: the adapter shortlists
           // candidates from the enabled skill index, then routes to one skill.
-          getEnabledSkillIndex: () => getSkillManager()
-            .listSkills()
-            .filter(skill => skill.enabled && skill.skillPath.trim())
-            .map(skill => ({
-              id: skill.id,
-              name: skill.nameZh?.trim() || skill.name,
-              description: (skill.descriptionZh?.trim() || skill.description)
-                .replace(/\s+/g, ' ')
-                .trim(),
-            })),
+          // Use the same deduplicated catalog that is written to INDEX.md.
+          // This keeps automatic routing aware of OpenClaw-only skills as
+          // well as local, user-installed, and marketplace skills.
+          getEnabledSkillIndex: () => getSkillManager().getSkillCatalogIndexEntries(),
           resolveSkillFilterKeys: skillIds => getSkillManager().resolveSkillKeys(skillIds),
           getSkillCatalogEntryCount: () => getSkillManager().getSkillCatalogEntryCount(),
           getSkillCatalogSkillKeys: () => getSkillManager().getSkillCatalogSkillKeys(),
@@ -4772,6 +4756,7 @@ function validateCoworkImageAttachmentsForRuntime(
 function buildCoworkUserSelectionMetadata(options: {
   prompt?: string;
   skillIds?: string[];
+  skillPlacements?: import('../shared/cowork/skillPlacement').CoworkSkillPlacement[];
   kitIds?: string[];
   kitReferences?: KitReference[];
   resolvedKitCapabilities?: ResolvedKitCapabilities;
@@ -4786,6 +4771,9 @@ function buildCoworkUserSelectionMetadata(options: {
 
   if (options.skillIds?.length) {
     metadata.skillIds = options.skillIds;
+  }
+  if (options.skillPlacements?.length) {
+    metadata.skillPlacements = options.skillPlacements;
   }
   if (options.kitIds?.length) {
     metadata.kitIds = options.kitIds;
@@ -7047,8 +7035,8 @@ if (!gotTheLock) {
           console.log([
             '===== VIDEO STATUS DEBUG (DIRECT) =====',
             `taskId: ${taskId}`,
-            `url: ${requestUrl}`,
-            `Authorization: Bearer ${apiKey}`,
+            `url: ${sanitizeUrlForLog(requestUrl)}`,
+            'Authorization: Bearer [redacted]',
             '======================================',
           ].join('\n'));
           const resp = await fetch(requestUrl, {
@@ -7936,8 +7924,8 @@ if (!gotTheLock) {
             '===== VIDEO STATUS DEBUG (BACKGROUND) =====',
             `taskId: ${taskId}`,
             `pollCount: ${tracker.pollCount}`,
-            `url: ${requestUrl}`,
-            `Authorization: Bearer ${apiKey}`,
+            `url: ${sanitizeUrlForLog(requestUrl)}`,
+            'Authorization: Bearer [redacted]',
             '==========================================',
           ].join('\n'));
           const resp = await fetch(requestUrl, {
@@ -10030,62 +10018,6 @@ const serverBaseUrl = getAppBackendBaseUrl();
     getOpenClawRuntimeAdapter: () => openClawRuntimeAdapter,
   });
 
-  // 引擎侧技能自动补汇：skill-workshop / skill-creator 创建的技能落在
-  // {STATE_DIR}/workspace-main/skills（app 已安装列表只扫 userData/SKILLs），
-  // 监听该目录变化后自动同步进已安装，让「对话框里创建的技能」完成后立即可见，
-  // 无需用户打开技能界面手动同步。与 userData 技能目录的 startWatching 对称；
-  // sync 内部按 detect 过滤已存在技能、幂等，目录首次出现时误触也只会同步新技能。
-  {
-    const workspaceSkillsDir = path.join(
-      getMainAgentWorkspacePath(getOpenClawEngineManager().getStateDir()),
-      'skills',
-    );
-    let engineSkillsWatcher: fs.FSWatcher | null = null;
-    let engineSkillsDebounce: NodeJS.Timeout | null = null;
-    let engineSkillsWatchTries = 0;
-    const autoSyncEngineSkills = async () => {
-      try {
-        const adapter = openClawRuntimeAdapter;
-        if (!adapter) return;
-        await adapter.connectGatewayIfNeeded();
-        const client = adapter.getGatewayClient();
-        if (!client) return;
-        const report = await client.request<{ skills: OpenClawSkillStatusEntry[] }>(
-          'skills.status',
-          {},
-          { timeoutMs: 10_000 },
-        );
-        // syncSkillsFromOpenClaw 内部幂等；有新增时才会 notifySkillsChanged 广播
-        // skills:changed → 渲染端（CoworkPromptInput/SkillsManager）自动刷新列表。
-        getSkillManager().syncSkillsFromOpenClaw(report as any);
-        getSkillManager().syncSkillCatalogFromOpenClaw(report.skills);
-      } catch (error) {
-        console.warn('[skills] Auto-sync engine workspace skills failed:', error);
-      }
-    };
-    const startEngineSkillsWatch = () => {
-      if (engineSkillsWatcher) return;
-      try {
-        engineSkillsWatcher = fs.watch(workspaceSkillsDir, () => {
-          if (engineSkillsDebounce) clearTimeout(engineSkillsDebounce);
-          // 技能 apply 落盘是一个过程，稳定 1.5s 后再同步
-          engineSkillsDebounce = setTimeout(() => { void autoSyncEngineSkills(); }, 1500);
-        });
-        engineSkillsWatcher.on('error', () => {
-          engineSkillsWatcher?.close();
-          engineSkillsWatcher = null;
-        });
-        console.log('[skills] Watching engine workspace skills dir:', workspaceSkillsDir);
-      } catch {
-        // 目录尚未创建（引擎未启动）：非阻塞周期性重试，10 分钟内放弃
-        if (engineSkillsWatchTries++ < 120) {
-          setTimeout(startEngineSkillsWatch, 5000);
-        }
-      }
-    };
-    startEngineSkillsWatch();
-  }
-
   // Fetch custom skills marketplace (避免 CORS)
   ipcMain.handle('skills:fetchCustomMarketplace', async () => {
     try {
@@ -10772,6 +10704,7 @@ const serverBaseUrl = getAppBackendBaseUrl();
         systemPrompt?: string;
         title?: string;
         activeSkillIds?: string[];
+        skillPlacements?: import('../shared/cowork/skillPlacement').CoworkSkillPlacement[];
         runtimeSkillIds?: string[];
         allowAutomaticSkillRouting?: boolean;
         kitIds?: string[];
@@ -10945,6 +10878,7 @@ const engineWaitStartedAtMs = Date.now();
         const messageMetadata = buildCoworkUserSelectionMetadata({
           prompt,
           skillIds: options.activeSkillIds,
+          skillPlacements: options.skillPlacements,
           kitIds: options.kitIds,
           kitReferences: options.kitReferences,
           resolvedKitCapabilities: options.resolvedKitCapabilities,
@@ -11068,6 +11002,7 @@ const engineWaitStartedAtMs = Date.now();
             skillIds: runtimeSkillIds,
             allowAutomaticSkillRouting: options.allowAutomaticSkillRouting,
             messageSkillIds: options.activeSkillIds,
+            skillPlacements: options.skillPlacements,
             kitIds: options.kitIds,
             kitReferences: options.kitReferences,
             resolvedKitCapabilities: options.resolvedKitCapabilities,
@@ -11148,6 +11083,7 @@ const engineWaitStartedAtMs = Date.now();
         prompt: string;
         systemPrompt?: string;
         activeSkillIds?: string[];
+        skillPlacements?: import('../shared/cowork/skillPlacement').CoworkSkillPlacement[];
         runtimeSkillIds?: string[];
         allowAutomaticSkillRouting?: boolean;
         kitIds?: string[];
@@ -11552,6 +11488,7 @@ if (sessionAgentId !== 'main') {
             skillIds: options.runtimeSkillIds ?? options.activeSkillIds,
             allowAutomaticSkillRouting: options.allowAutomaticSkillRouting,
             messageSkillIds: options.activeSkillIds,
+            skillPlacements: options.skillPlacements,
             kitIds: options.kitIds,
             kitReferences: options.kitReferences,
             resolvedKitCapabilities: options.resolvedKitCapabilities,
@@ -17640,6 +17577,36 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       console.warn('[OpenClaw] main agent workspace migration failed (non-fatal):', err);
     }
 
+    // ── Step 1: Show window ASAP ──────────────────────────────────────
+    // CSP + createWindow moved before skill initialisation so the user
+    // sees the loading UI within ~1-2 s instead of waiting for the full
+    // skill bootstrap (~6-8 s previously).
+    setContentSecurityPolicy();
+    registerVoiceInputPermissionHandler({
+      session: session.defaultSession,
+      getMainWindow: () => mainWindow,
+      isDev,
+      startUrl: process.env.ELECTRON_START_URL,
+    });
+
+    profiler.mark('createWindow');
+    console.log('[Main] initApp: creating window');
+    createWindow();
+    profiler.measure('createWindow');
+    console.log('[Main] initApp: window created');
+
+    profiler.mark('skillManager');
+    const manager = getSkillManager();
+    try {
+      manager.migrateToCanonicalDirectoryLayout();
+      await manager.syncBundledSkillsToUserData();
+      await manager.syncOpenClawBundledSkillsToUserData(getOpenClawEngineManager().getRuntimeRoot());
+      manager.syncSkillCatalogFromLocalSkills();
+      console.log('[Main] initApp: canonical skill materialization done');
+    } catch (error) {
+      console.error('[Main] initApp: canonical skill materialization failed:', error);
+    }
+
     profiler.mark('syncOpenClawConfig');
     const startupSync = await syncOpenClawConfig({
       reason: 'startup',
@@ -17677,29 +17644,9 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
         console.error('[OpenClaw] Failed to auto-start gateway on app startup:', error);
       });
 
-    // ── Step 1: Show window ASAP ──────────────────────────────────────
-    // CSP + createWindow moved before skill initialisation so the user
-    // sees the loading UI within ~1-2 s instead of waiting for the full
-    // skill bootstrap (~6-8 s previously).
-    setContentSecurityPolicy();
-    registerVoiceInputPermissionHandler({
-      session: session.defaultSession,
-      getMainWindow: () => mainWindow,
-      isDev,
-      startUrl: process.env.ELECTRON_START_URL,
-    });
 
-    profiler.mark('createWindow');
-    console.log('[Main] initApp: creating window');
-    createWindow();
-    profiler.measure('createWindow');
-    console.log('[Main] initApp: window created');
-
-    // ── Step 2-4: Skill bootstrap (non-blocking) ────────────────────
-    console.log('[Main] initApp: starting skill bootstrap');
-    profiler.mark('skillManager');
-    const manager = getSkillManager();
-    console.log('[Main] initApp: getSkillManager done');
+    // ── Step 2-4: Remaining skill bootstrap (non-blocking) ───────────
+    console.log('[Main] initApp: finishing skill bootstrap');
 
     // When skills change (install/enable/disable/delete), re-sync AGENTS.md
     // so OpenClaw's IM channel agents pick up the latest skill list.
@@ -17713,17 +17660,8 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
 
     // Parallelise independent skill sub-tasks (Step 4).
     await Promise.all([
-      // Group A: file-system skill operations (sync, must run in order)
+      // Group A: recovery and watcher setup after canonical materialization.
       (async () => {
-        profiler.mark('syncBundledSkills');
-        try {
-          await manager.syncBundledSkillsToUserData();
-          manager.syncSkillCatalogFromLocalSkills();
-          console.log('[Main] initApp: syncBundledSkillsToUserData done');
-        } catch (error) {
-          console.error('[Main] initApp: syncBundledSkillsToUserData failed:', error);
-        }
-        profiler.measure('syncBundledSkills');
 
         try {
           manager.recoverInterruptedUpgrades();

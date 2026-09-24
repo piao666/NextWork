@@ -1,0 +1,19 @@
+{
+  "emoji": "🎤",
+  "requires": {
+    "bins": [
+      "whisper"
+    ]
+  },
+  "install": [
+    {
+      "id": "brew",
+      "kind": "brew",
+      "formula": "openai-whisper",
+      "bins": [
+        "whisper"
+      ],
+      "label": "Install OpenAI Whisper (brew)"
+    }
+  ]
+}

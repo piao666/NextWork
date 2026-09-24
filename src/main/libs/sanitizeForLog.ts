@@ -8,7 +8,32 @@ const CIRCULAR_VALUE = '[circular]';
 const TRUNCATED_ITEMS_KEY = '__truncatedItems';
 const TRUNCATED_KEYS_KEY = '__truncatedKeys';
 
+const URL_IN_TEXT_PATTERN = /https?:\/\/[^\s"'<>]+/gi;
+const BEARER_TOKEN_PATTERN = /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi;
+const AUTHORIZATION_LINE_PATTERN = /\b(Proxy-Authorization|Authorization)\s*:\s*[^\r\n]+/gi;
+const INLINE_SECRET_PATTERN = /\b(api[-_]?key|access[-_]?token|refresh[-_]?token|secret|password|cookie)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;}\]]+)/gi;
+
 export const SENSITIVE_LOG_KEY_PATTERN = /(api[-_]?key|token|secret|password|authorization|cookie|session|refresh[-_]?token|access[-_]?token)/i;
+
+function sanitizeUrlMatch(value: string): string {
+  const trailingMatch = value.match(/[),.;:]+$/);
+  const trailing = trailingMatch?.[0] ?? '';
+  const candidate = trailing ? value.slice(0, -trailing.length) : value;
+  return `${sanitizeUrlForLog(candidate)}${trailing}`;
+}
+
+/**
+ * Redact credentials embedded in free-form output from child processes and
+ * libraries. Structured redaction alone cannot protect strings such as
+ * `Authorization: Bearer ...` or signed media URLs.
+ */
+export function sanitizeTextForLog(value: string): string {
+  return value
+    .replace(URL_IN_TEXT_PATTERN, sanitizeUrlMatch)
+    .replace(AUTHORIZATION_LINE_PATTERN, '$1: [redacted]')
+    .replace(BEARER_TOKEN_PATTERN, 'Bearer [redacted]')
+    .replace(INLINE_SECRET_PATTERN, '$1=[redacted]');
+}
 
 const TRANSPORT_ERROR_TEXT_PATTERNS = [
   /fetch failed/i,
@@ -29,7 +54,7 @@ function sanitizeForLogInternal(value: unknown, seen: WeakSet<object>, keyName?:
   if (typeof value === 'string') {
     return SENSITIVE_LOG_KEY_PATTERN.test(keyName || '')
       ? REDACTED_VALUE
-      : truncateForLog(value);
+      : truncateForLog(sanitizeTextForLog(value));
   }
 
   if (
@@ -61,6 +86,26 @@ function sanitizeForLogInternal(value: unknown, seen: WeakSet<object>, keyName?:
     }
     seen.add(value);
 
+    if (value instanceof Error) {
+      const error: Record<string, unknown> = {
+        name: value.name,
+        message: sanitizeTextForLog(value.message),
+      };
+      if (value.stack) error.stack = sanitizeTextForLog(value.stack);
+      for (const [entryKey, entryValue] of Object.entries(value)) {
+        error[entryKey] = sanitizeForLogInternal(entryValue, seen, entryKey);
+      }
+      return error;
+    }
+
+    if (value instanceof URL) {
+      return sanitizeUrlForLog(value.toString());
+    }
+
+    if (value instanceof Date) {
+      return value.toISOString();
+    }
+
     const entries = Object.entries(value as Record<string, unknown>);
     const next: Record<string, unknown> = {};
     for (const [entryKey, entryValue] of entries.slice(0, MAX_LOG_OBJECT_KEYS)) {
@@ -73,6 +118,11 @@ function sanitizeForLogInternal(value: unknown, seen: WeakSet<object>, keyName?:
   }
 
   return String(value);
+}
+
+/** Sanitize values before they reach either terminal output or log files. */
+export function sanitizeLogArguments(values: unknown[]): unknown[] {
+  return values.map((value) => sanitizeForLogInternal(value, new WeakSet<object>()));
 }
 
 export function truncateForLog(value: string, maxChars = LOG_PREVIEW_MAX_CHARS): string {

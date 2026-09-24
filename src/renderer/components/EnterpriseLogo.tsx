@@ -78,24 +78,23 @@ export function useEnterpriseLogo(): { logoUrl: string | null; systemName: strin
         const res = await authService.getEnterpriseLogo(userInfo.token!);
         console.log('[EnterpriseLogo] getEnterpriseLogo response', {
           success: res.success,
-          hasLight: !!res.lightIconUrl,
-          lightIconUrl: mask(res.lightIconUrl, 120),
-          hasDark: !!res.darkIconUrl,
-          darkIconUrl: mask(res.darkIconUrl, 120),
+          hasIcon: !!res.iconUrl,
+          iconUrl: mask(res.iconUrl, 120),
           hasSystemName: !!res.systemName,
           systemName: res.systemName,
           tokenTail,
         });
         if (!cancelled && res.success) {
-          // 双图各自独立设置；取到哪个设哪个，未上传深色时 dark 为 null（UI 侧回退浅色/本地兜底）
-          if (res.lightIconUrl || res.darkIconUrl) {
-            const light = resolveServerLogo(res.lightIconUrl);
-            const dark = resolveServerLogo(res.darkIconUrl);
-            console.log('[EnterpriseLogo] 双图更新 → light:', mask(res.lightIconUrl, 120), '→', mask(light, 120), '| dark:', mask(res.darkIconUrl, 120), '→', mask(dark, 120));
-            setLightLogoUrl(light);
-            setDarkLogoUrl(dark);
+          // 两种主题统一使用接口返回的 iconUrl。
+          if (res.iconUrl) {
+            const icon = resolveServerLogo(res.iconUrl);
+            console.log('[EnterpriseLogo] iconUrl 更新 →', mask(res.iconUrl, 120), '→', mask(icon, 120));
+            setLightLogoUrl(icon);
+            setDarkLogoUrl(icon);
           } else {
-            console.log('[EnterpriseLogo] response 双图均为空 → 未清空旧 logoUrl（疑似 bug：残留上一个账号的图）');
+            console.log('[EnterpriseLogo] response iconUrl 为空 → 使用本地默认图标');
+            setLightLogoUrl(null);
+            setDarkLogoUrl(null);
           }
           if (res.systemName) setSystemName(res.systemName);
         } else {

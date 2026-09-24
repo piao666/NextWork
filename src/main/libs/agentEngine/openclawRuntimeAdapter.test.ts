@@ -40,6 +40,7 @@ import { CoworkSelectedTextSource } from '../../../shared/cowork/selectedText';
 import { CoworkSteerRejectReason, CoworkSteerStatus } from '../../../shared/cowork/steer';
 import { OpenClawTranscriptSafetyLimit } from '../../../shared/openclawTranscript/constants';
 import { t } from '../../i18n';
+import { writeSkillCatalog } from '../../skills/skillCatalog';
 import { OpenClawChannelSessionSync } from '../openclawChannelSessionSync';
 import {
   __openClawTokenProxyTestUtils,
@@ -52,6 +53,7 @@ import {
   buildRuntimeErrorMetadata,
   ensurePlanModeProposedPlanBlock,
   estimateOpenClawChatSendFrameBytes,
+  isGeneratedSkillCatalogRead,
   isIncompleteStopReason,
   isOpenClawToolLoopBlockedResultText,
   isPlanModeResponseComplete,
@@ -4122,6 +4124,37 @@ test('continueSession stopped before active turn creation does not send chat', a
   expect((adapter as unknown as { manuallyStoppedSessions: Set<string> }).manuallyStoppedSessions.has('session-1')).toBe(false);
 });
 
+test('session accepts a normal follow-up after startup is stopped before active turn creation', async () => {
+  const {
+    adapter,
+    requests,
+    session,
+    firstModelPatchStarted,
+    releaseFirstModelPatch,
+  } = createRunTurnAdapter({
+    holdFirstModelPatch: true,
+  });
+
+  const stoppedTurn = adapter.continueSession('session-1', 'generate a video');
+  await firstModelPatchStarted;
+  adapter.stopSession('session-1');
+  releaseFirstModelPatch();
+  await stoppedTurn;
+
+  await adapter.continueSession('session-1', 'What is the latest status?');
+
+  const chatSends = requests.filter((request) => request.method === 'chat.send');
+  expect(chatSends).toHaveLength(1);
+  expect(chatSends[0].params.message).toContain('What is the latest status?');
+  expect(session.status).toBe('completed');
+  expect(session.messages).toEqual(expect.arrayContaining([
+    expect.objectContaining({ type: 'user', content: 'generate a video' }),
+    expect.objectContaining({ type: 'user', content: 'What is the latest status?' }),
+    expect.objectContaining({ type: 'assistant', content: 'Done' }),
+  ]));
+  expect(session.messages.every((message) => typeof message.content === 'string')).toBe(true);
+});
+
 test('continueSession sends the session cwd to OpenClaw chat.send', async () => {
   const { adapter, requests } = createRunTurnAdapter({
     sessionCwd: '/tmp/lobsterai-selected-project',
@@ -4222,7 +4255,7 @@ test('continueSession injects Office policy only for the current Office request'
   expect(chatSend?.params).toMatchObject({
     cwd: path.resolve('/tmp/lobsterai-selected-project'),
   });
-  expect(chatSend?.params.skillFilter).toEqual(['docx', 'skill-catalog']);
+  expect(chatSend?.params.skillFilter).toEqual(['docx']);
   expect(chatSend?.params).not.toHaveProperty('toolsAllow');
 });
 
@@ -4319,7 +4352,7 @@ test('continueSession keeps web search available when PDF owns a current-market 
 
   const chatSend = requests.find(request => request.method === 'chat.send');
   expect(chatSend?.params.message).toContain('## 网络搜索');
-  expect(chatSend?.params.skillFilter).toEqual(['pdf', 'skill-catalog']);
+  expect(chatSend?.params.skillFilter).toEqual(['pdf']);
   expect(chatSend?.params).not.toHaveProperty('toolsAllow');
 });
 
@@ -4344,29 +4377,29 @@ test('continueSession forwards an explicit skill filter to OpenClaw chat.send', 
   const { adapter, requests } = createRunTurnAdapter();
 
   await adapter.continueSession('session-1', 'analyze the spreadsheet', {
-    skillIds: ['xlsx'],
+    skillIds: ['xlsx', 'skill-catalog'],
   });
 
   const chatSend = requests.find(request => request.method === 'chat.send');
-  expect(chatSend?.params.skillFilter).toEqual(['xlsx', 'skill-catalog']);
+  expect(chatSend?.params.skillFilter).toEqual(['xlsx']);
 });
 
-test('continueSession uses the skill catalog for an explicitly empty skill filter', async () => {
+test('continueSession forwards an explicitly empty skill filter', async () => {
   const { adapter, requests } = createRunTurnAdapter();
 
   await adapter.continueSession('session-1', 'answer directly', { skillIds: [] });
 
   const chatSend = requests.find(request => request.method === 'chat.send');
-  expect(chatSend?.params.skillFilter).toEqual(['skill-catalog']);
+  expect(chatSend?.params.skillFilter).toEqual([]);
 });
 
-test('continueSession uses the skill catalog when no agent skill defaults exist', async () => {
+test('continueSession omits the skill filter when no agent skill defaults exist', async () => {
   const { adapter, requests } = createRunTurnAdapter();
 
   await adapter.continueSession('session-1', 'use the agent defaults');
 
   const chatSend = requests.find(request => request.method === 'chat.send');
-  expect(chatSend?.params.skillFilter).toEqual(['skill-catalog']);
+  expect(chatSend?.params).not.toHaveProperty('skillFilter');
 });
 
 test('continueSession leaves tools unrestricted for an unmapped third-party skill', async () => {
@@ -4667,6 +4700,7 @@ function createActiveTurn(sessionId: string, sessionKey: string, runId: string) 
     mediaStatusPollCountByTaskId: new Map(),
     mediaStatusPollBaseByToolCallId: new Map(),
     contextMaintenanceToolCallIds: new Set(),
+    generatedSkillCatalogReadToolCallIds: new Set(),
     thinking: { messageId: null, currentText: '', messageIdByKey: new Map() },
     stopRequested: false,
     pendingUserSync: false,
@@ -5676,6 +5710,7 @@ test('lifecycle fallback repairs managed session assistant text from history', a
     mediaStatusPollCountByTaskId: new Map(),
     mediaStatusPollBaseByToolCallId: new Map(),
     contextMaintenanceToolCallIds: new Set(),
+    generatedSkillCatalogReadToolCallIds: new Set(),
     thinking: { messageId: null, currentText: '', messageIdByKey: new Map() },
     stopRequested: false,
     pendingUserSync: false,
@@ -6974,6 +7009,8 @@ test('delivered cron event syncs the resolved delivery mirror conversation', asy
     const syncSessionHistory = vi.fn().mockResolvedValue(undefined);
 
     adapter.channelSessionSync = {
+      findExistingCronSessionId: vi.fn(() => null),
+      resolveOrCreateCronSession: vi.fn(() => null),
       resolveOrCreateConversationForDeliveryMirror: resolveMirrorConversation,
     } as never;
     adapter.syncSessionHistoryFromGateway = syncSessionHistory;
@@ -7316,7 +7353,7 @@ test('native ask_user cancellation resolves through the gateway and clears the q
   });
 });
 
-test('continueSession exposes the catalog and lightweight skill keys for discovery', async () => {
+test('continueSession exposes the generated catalog path and lightweight skill keys for discovery', async () => {
   const { adapter, requests } = createRunTurnAdapter({
     skillCatalogSkillKeys: ['article-writer', 'xlsx'],
   });
@@ -7324,9 +7361,15 @@ test('continueSession exposes the catalog and lightweight skill keys for discove
   await adapter.continueSession('session-1', '你有哪些技能？', { skillIds: [] });
 
   const chatSend = requests.find(request => request.method === 'chat.send');
-  expect(chatSend?.params.skillFilter).toEqual(['skill-catalog']);
+  expect(chatSend?.params.skillFilter).toEqual([]);
   expect(chatSend?.params.message).toContain('`article-writer`、`xlsx`');
-  expect(chatSend?.params.message).toContain('skill-catalog/INDEX.md');
+  expect(chatSend?.params.message).toContain(path.join(
+    process.cwd(),
+    'openclaw',
+    'generated',
+    'skill-catalog',
+    'INDEX.md',
+  ).replace(/\\/g, '/'));
 });
 
 test('continueSession records the runtime tool surface diagnostic', async () => {
@@ -7345,7 +7388,7 @@ test('continueSession records the runtime tool surface diagnostic', async () => 
       toolsAllowMode: 'runtime-inventory',
       restrictionReason: 'none',
       skillCatalogEntryCount: 24,
-      skillFilterIds: ['skill-catalog'],
+      skillFilterIds: [],
     }));
   } finally {
     log.mockRestore();
@@ -7365,10 +7408,17 @@ test('continueSession keeps catalog discovery when the default media selection i
   });
 
   const chatSend = requests.find(request => request.method === 'chat.send');
-  expect(chatSend?.params.skillFilter).toEqual(['skill-catalog']);
+  expect(chatSend?.params.skillFilter).toEqual([]);
+  expect(chatSend?.params.message).toContain(path.join(
+    process.cwd(),
+    'openclaw',
+    'generated',
+    'skill-catalog',
+    'INDEX.md',
+  ).replace(/\\/g, '/'));
 });
 
-test('continueSession keeps an explicit skill alongside the discovery catalog', async () => {
+test('continueSession keeps an explicit skill without adding the discovery catalog', async () => {
   const { adapter, requests } = createRunTurnAdapter();
 
   await adapter.continueSession('session-1', '制作 Word', {
@@ -7376,7 +7426,7 @@ test('continueSession keeps an explicit skill alongside the discovery catalog', 
   });
 
   const chatSend = requests.find(request => request.method === 'chat.send');
-  expect(chatSend?.params.skillFilter).toEqual(['docx', 'skill-catalog']);
+  expect(chatSend?.params.skillFilter).toEqual(['docx']);
 });
 
 test('continueSession normalizes an explicit directory id to the OpenClaw skill key', async () => {
@@ -7391,7 +7441,7 @@ test('continueSession normalizes an explicit directory id to the OpenClaw skill 
   });
 
   const chatSend = requests.find(request => request.method === 'chat.send');
-  expect(chatSend?.params.skillFilter).toEqual(['remotion-best-practices', 'skill-catalog']);
+  expect(chatSend?.params.skillFilter).toEqual(['remotion-best-practices']);
 });
 
 test('continueSession does not add the catalog to a dedicated media generation turn', async () => {
@@ -7423,8 +7473,14 @@ test('continueSession preserves an explicitly named media skill over the selecte
   });
 
   const chatSend = requests.find(request => request.method === 'chat.send');
-  expect(chatSend?.params.skillFilter).toEqual(['qwen-image', 'skill-catalog']);
-  expect(chatSend?.params.message).toContain('skill-catalog/INDEX.md');
+  expect(chatSend?.params.skillFilter).toEqual(['qwen-image']);
+  expect(chatSend?.params.message).toContain(path.join(
+    process.cwd(),
+    'openclaw',
+    'generated',
+    'skill-catalog',
+    'INDEX.md',
+  ).replace(/\\/g, '/'));
   expect(chatSend?.params.message).not.toContain('[Media generation turn instruction]');
   expect(chatSend?.params.message).not.toContain('You MUST use model "g-image-2"');
 });
@@ -7441,7 +7497,7 @@ test('continueSession keeps the selected built-in model for an ordinary image re
   });
 
   const chatSend = requests.find(request => request.method === 'chat.send');
-  expect(chatSend?.params).not.toHaveProperty('skillFilter');
+  expect(chatSend?.params.skillFilter).toEqual([]);
   expect(chatSend?.params.message).toContain('[Media generation turn instruction]');
   expect(chatSend?.params.message).toContain('You MUST use model "g-image-2"');
 });
@@ -7455,7 +7511,7 @@ test('continueSession does not add the catalog to a prewarm turn', async () => {
   });
 
   const chatSend = requests.find(request => request.method === 'chat.send');
-  expect(chatSend?.params).not.toHaveProperty('skillFilter');
+  expect(chatSend?.params.skillFilter).toEqual([]);
 });
 
 test('native ask_user keeps answers separate when question text is duplicated', async () => {
@@ -8085,6 +8141,266 @@ test('tool-use chat final keeps the session running until tool work arrives', as
   } finally {
     vi.useRealTimers();
   }
+});
+
+test('generated skill catalog reads and path thinking stay hidden while user reads remain visible', () => {
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: 'inspect skills', timestamp: 1, metadata: {} },
+  ]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  const turn = createActiveTurn(session.id, sessionKey, 'run-catalog-read');
+  const emittedMessages: unknown[] = [];
+  adapter.activeTurns.set(session.id, turn);
+  adapter.on('message', (_sessionId, message) => emittedMessages.push(message));
+
+  const catalogIndexPath = path.join(
+    process.cwd(),
+    'openclaw',
+    'generated',
+    'skill-catalog',
+    'INDEX.md',
+  );
+  adapter.handleAgentEvent({
+    runId: turn.runId,
+    sessionKey,
+    stream: 'tool',
+    data: { toolCallId: 'catalog-read', phase: 'start', name: 'read', args: { path: catalogIndexPath } },
+  }, 1);
+  adapter.handleAgentEvent({
+    runId: turn.runId,
+    sessionKey,
+    stream: 'tool',
+    data: { toolCallId: 'catalog-read', phase: 'update', name: 'read', partialResult: '# generated' },
+  }, 2);
+  adapter.handleAgentEvent({
+    runId: turn.runId,
+    sessionKey,
+    stream: 'tool',
+    data: { toolCallId: 'catalog-read', phase: 'result', name: 'read', result: '# generated' },
+  }, 3);
+
+  const userIndexPath = path.join(process.cwd(), 'project', 'skill-catalog', 'INDEX.md');
+  adapter.handleAgentEvent({
+    runId: turn.runId,
+    sessionKey,
+    stream: 'tool',
+    data: { toolCallId: 'user-read', phase: 'start', name: 'read', args: { path: userIndexPath } },
+  }, 4);
+  adapter.handleAgentEvent({
+    runId: turn.runId,
+    sessionKey,
+    stream: 'tool',
+    data: { toolCallId: 'user-read', phase: 'result', name: 'read', result: '# user index' },
+  }, 5);
+  adapter.handleAgentEvent({
+    runId: turn.runId,
+    sessionKey,
+    stream: 'thinking',
+    data: { text: `I will read ${catalogIndexPath} before the user file.` },
+  }, 6);
+
+  const toolMessages = session.messages.filter(message => (
+    message.type === 'tool_use' || message.type === 'tool_result'
+  ));
+  expect(toolMessages.map(message => message.metadata?.toolUseId)).toEqual(['user-read', 'user-read']);
+  expect(toolMessages.map(message => message.content)).toEqual(['Using tool: read', '# user index']);
+  expect(emittedMessages).toEqual(expect.arrayContaining(toolMessages));
+  expect(emittedMessages).not.toEqual(expect.arrayContaining([
+    expect.objectContaining({ metadata: expect.objectContaining({ toolUseId: 'catalog-read' }) }),
+  ]));
+  const thinking = session.messages.find(message => message.metadata?.isThinking === true);
+  expect(thinking?.content).toContain('[generated skill catalog]');
+  expect(thinking?.content).not.toContain(catalogIndexPath);
+  expect(thinking?.content).toContain('user file');
+});
+
+test('history backfill does not recreate a generated skill catalog read', () => {
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: 'inspect skills', timestamp: 1, metadata: {} },
+  ]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  const turn = createActiveTurn(session.id, sessionKey, 'run-catalog-history');
+  const catalogSkillPath = path.join(
+    process.cwd(),
+    'openclaw',
+    'generated',
+    'skill-catalog',
+    'SKILL.md',
+  );
+  const history = [
+    { role: 'user', content: 'inspect skills' },
+    {
+      role: 'assistant',
+      content: [
+        { type: 'thinking', thinking: `Reading ${catalogSkillPath}` },
+        { type: 'toolCall', id: 'catalog-history-read', name: 'read', arguments: { path: catalogSkillPath } },
+      ],
+    },
+    { role: 'toolResult', toolCallId: 'catalog-history-read', content: '# generated skill' },
+  ];
+  adapter.activeTurns.set(session.id, turn);
+
+  adapter.syncToolResultsFromHistory(session.id, turn, history);
+  adapter.handleIncrementalBackfillHistory(session.id, history);
+
+  expect(session.messages.filter(message => (
+    message.type === 'tool_use' || message.type === 'tool_result'
+  ))).toEqual([]);
+  // The catalog read is an internal step: neither its tool transcript nor the
+  // file it read may surface in any message, thinking included.
+  expect(session.messages.filter(message => message.content.includes(catalogSkillPath))).toEqual([]);
+});
+
+test('history backfill restores a failed current-turn computer call in the visible timeline', () => {
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: 'previous request', timestamp: 1, metadata: {} },
+  ]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  const turn = createActiveTurn(session.id, sessionKey, 'run-computer-history');
+  const history = [
+    { role: 'user', content: 'previous request' },
+    {
+      role: 'assistant',
+      content: [
+        { type: 'toolCall', id: 'old-call', name: 'exec', arguments: { command: 'whoami' } },
+      ],
+    },
+    { role: 'toolResult', toolCallId: 'old-call', content: 'old result' },
+    { role: 'user', content: 'check the desktop' },
+    {
+      role: 'assistant',
+      content: [
+        { type: 'toolCall', id: 'computer-call', name: 'computer', arguments: { action: 'screenshot' } },
+      ],
+    },
+    {
+      role: 'toolResult',
+      toolCallId: 'computer-call',
+      content: 'No connected nodes are available.',
+      isError: true,
+    },
+  ];
+  adapter.activeTurns.set(session.id, turn);
+
+  adapter.syncToolResultsFromHistory(session.id, turn, history);
+
+  const toolMessages = session.messages.filter(message => (
+    message.type === 'tool_use' || message.type === 'tool_result'
+  ));
+  expect(toolMessages).toHaveLength(2);
+  expect(toolMessages[0]).toEqual(expect.objectContaining({
+    type: 'tool_use',
+    metadata: expect.objectContaining({
+      toolName: 'computer',
+      toolInput: { action: 'screenshot' },
+      toolUseId: 'computer-call',
+      isFinal: true,
+    }),
+  }));
+  expect(toolMessages[1]).toEqual(expect.objectContaining({
+    type: 'tool_result',
+    content: 'No connected nodes are available.',
+    metadata: expect.objectContaining({
+      toolUseId: 'computer-call',
+      isError: true,
+      isFinal: true,
+    }),
+  }));
+  expect(toolMessages.some(message => message.metadata?.toolUseId === 'old-call')).toBe(false);
+});
+
+test('history backfill keeps explicitly hidden current-turn tools out of the timeline', () => {
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: 'inspect state', timestamp: 1, metadata: {} },
+  ]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  const turn = createActiveTurn(session.id, sessionKey, 'run-hidden-history');
+  turn.planMode = true;
+  const memoryPath = path.join('memory', '2026-09-24.md').replace(/\\/g, '/');
+  const history = [
+    { role: 'user', content: 'inspect state' },
+    {
+      role: 'assistant',
+      content: [
+        { type: 'toolCall', id: 'plan-read', name: 'read', arguments: { path: 'README.md' } },
+        { type: 'toolCall', id: 'memory-read', name: 'read', arguments: { path: memoryPath } },
+      ],
+    },
+    { role: 'toolResult', toolCallId: 'plan-read', content: 'readme' },
+    { role: 'toolResult', toolCallId: 'memory-read', content: 'memory' },
+  ];
+  adapter.activeTurns.set(session.id, turn);
+
+  adapter.syncToolResultsFromHistory(session.id, turn, history);
+
+  expect(session.messages.filter(message => (
+    message.type === 'tool_use' || message.type === 'tool_result'
+  ))).toEqual([]);
+});
+
+test('generated skill catalog index rows and paths never reach thinking output', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'skill-catalog-thinking-'));
+  try {
+    const written = writeSkillCatalog(root, [{
+      skillKey: 'weather',
+      name: 'Weather',
+      description: '查询天气',
+      filePath: path.join(root, 'weather', 'SKILL.md'),
+      modelVisible: true,
+    }]);
+    const indexRow = fs.readFileSync(path.join(written.catalogDir, 'INDEX.md'), 'utf8')
+      .split('\n')
+      .find(line => line.startsWith('| `weather`'));
+    expect(indexRow).toBeTruthy();
+
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: 'inspect skills', timestamp: 1, metadata: {} },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    const turn = createActiveTurn(session.id, sessionKey, 'run-catalog-thinking');
+    adapter.activeTurns.set(session.id, turn);
+
+    const catalogIndexPath = path.join(
+      process.cwd(),
+      'openclaw',
+      'generated',
+      'skill-catalog',
+      'INDEX.md',
+    );
+    adapter.handleAgentEvent({
+      runId: turn.runId,
+      sessionKey,
+      stream: 'thinking',
+      data: { text: `按索引 ${indexRow} 定位，读取 ${catalogIndexPath.replace(/\\/g, '/')} 后继续。` },
+    }, 1);
+
+    const thinking = session.messages.find(message => message.metadata?.isThinking === true);
+    expect(thinking?.content).not.toContain('weather');
+    expect(thinking?.content).not.toContain(catalogIndexPath.replace(/\\/g, '/'));
+    expect(thinking?.content).toContain('[generated skill catalog]');
+    expect(thinking?.content).toContain('后继续');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('generated skill catalog read detection covers catalog files only', () => {
+  const catalogDirectory = path.join(process.cwd(), 'openclaw', 'generated', 'skill-catalog');
+  const catalogIndexPath = path.join(catalogDirectory, 'INDEX.md');
+
+  expect(isGeneratedSkillCatalogRead('read', { path: catalogIndexPath })).toBe(true);
+  expect(isGeneratedSkillCatalogRead('Read', { file_path: catalogIndexPath.replace(/\\/g, '/') })).toBe(true);
+  expect(isGeneratedSkillCatalogRead('read', { path: path.join(catalogDirectory, 'notes.md') })).toBe(true);
+  expect(isGeneratedSkillCatalogRead('read', { path: path.join(catalogDirectory, 'nested', 'INDEX.md') })).toBe(false);
+  expect(isGeneratedSkillCatalogRead('read', {
+    path: path.join(process.cwd(), 'openclaw', 'generated', 'skill-catalog-extra', 'INDEX.md'),
+  })).toBe(false);
+  expect(isGeneratedSkillCatalogRead('bash', { command: `cat "${catalogIndexPath}"` })).toBe(false);
 });
 
 test('tool-use chat final inserts later tools after the preceding assistant segment', async () => {
@@ -10380,8 +10696,10 @@ test('cron run system history tracks equal-length runs by raw session key', asyn
     'Second run reminder',
   ]);
   expect(adapter.gatewayHistoryCountBySession.has(session.id)).toBe(false);
-  expect(adapter.gatewayHistoryCountByCronSessionKey.has(firstRunKey)).toBe(false);
-  expect(adapter.gatewayHistoryCountByCronSessionKey.get(secondRunKey)).toBe(1);
+  expect(adapter.cronHistoryCursorBySession.get(session.id)).toEqual({
+    runHistoryKey: secondRunKey,
+    count: 1,
+  });
 });
 
 test('syncFullChannelHistory: cron run history does not replace follow-up messages', async () => {

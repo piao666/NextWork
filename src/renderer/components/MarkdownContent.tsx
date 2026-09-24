@@ -59,17 +59,20 @@ const formatContentSize = (bytes: number): string => {
   return `${Math.ceil(bytes / 1024)} KB`;
 };
 
-const encodeFileUrl = (url: string): string => {
-  const encoded = encodeURI(url);
-  return encoded.replace(/\(/g, '%28').replace(/\)/g, '%29');
+const encodeLocalFileDestination = (value: string): string => {
+  const normalized = /^[A-Za-z]:[\\/]/.test(value)
+    ? value.replace(/\\/g, '/')
+    : value;
+  const encoded = encodeURI(normalized);
+  return encoded
+    .replace(/#/g, '%23')
+    .replace(/\?/g, '%3F')
+    .replace(/\(/g, '%28')
+    .replace(/\)/g, '%29');
 };
 
 const encodeFileUrlDestination = (dest: string): string => {
   const trimmed = dest.trim();
-  if (!/^<?file:\/\//i.test(trimmed)) {
-    return dest;
-  }
-
   let core = trimmed;
   let prefix = '';
   let suffix = '';
@@ -79,7 +82,11 @@ const encodeFileUrlDestination = (dest: string): string => {
     core = core.slice(1, -1);
   }
 
-  const encoded = encodeFileUrl(core);
+  if (!/^(?:file:\/\/|[A-Za-z]:[\\/]|\/)/i.test(core)) {
+    return dest;
+  }
+
+  const encoded = encodeLocalFileDestination(core);
   return dest.replace(trimmed, `${prefix}${encoded}${suffix}`);
 };
 
@@ -109,10 +116,6 @@ const findMarkdownLinkEnd = (input: string, start: number): number => {
 };
 
 const encodeFileUrlsInMarkdown = (content: string): string => {
-  if (!content.includes('file://')) {
-    return content;
-  }
-
   let result = '';
   let cursor = 0;
   while (cursor < content.length) {
@@ -277,6 +280,7 @@ const getHrefProtocol = (href: string): string | null => {
 };
 
 const isExternalHref = (href: string): boolean => {
+  if (/^[A-Za-z]:[\\/]/.test(href.trim())) return false;
   const protocol = getHrefProtocol(href);
   if (!protocol) return false;
   if (INTERNAL_URL_PROTOCOLS.has(protocol)) return false;
@@ -360,13 +364,14 @@ const isLikelyLocalFilePath = (href: string): boolean => {
 
 const toFileHref = (filePath: string): string => {
   const normalized = filePath.replace(/\\/g, '/');
+  const encoded = encodeLocalPathForUrl(normalized);
   if (/^[A-Za-z]:/.test(filePath)) {
-    return `file:///${normalized}`;
+    return `file:///${encoded}`;
   }
   if (normalized.startsWith('/')) {
-    return `file://${normalized}`;
+    return `file://${encoded}`;
   }
-  return `file://${normalized}`;
+  return `file://${encoded}`;
 };
 
 const encodeLocalPathForUrl = (filePath: string): string => {
@@ -376,7 +381,7 @@ const encodeLocalPathForUrl = (filePath: string): string => {
     .map((segment, index) => {
       if (index === 0 && segment === '') return '';
       if (/^[A-Za-z]:$/.test(segment)) return segment;
-      return encodeURIComponent(segment);
+      return encodeURIComponent(segment).replace(/\(/g, '%28').replace(/\)/g, '%29');
     })
     .join('/');
 };
