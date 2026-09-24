@@ -68,6 +68,7 @@ import {
   type CoworkSessionsChangedPayload,
 } from '../shared/cowork/constants';
 import type { CoworkSearchMessageCursor } from '../shared/cowork/search';
+import type { CoworkSkillPlacement } from '../shared/cowork/skillPlacement';
 import { DataMigrationIpc } from '../shared/dataMigration/constants';
 import { DingtalkDiagnosticsIpcChannel } from '../shared/diagnostics/constants';
 import { DialogIpc } from '../shared/dialog/constants';
@@ -543,6 +544,7 @@ contextBridge.exposeInMainWorld('electron', {
       systemPrompt?: string;
       title?: string;
       activeSkillIds?: string[];
+      skillPlacements?: CoworkSkillPlacement[];
       runtimeSkillIds?: string[];
       allowAutomaticSkillRouting?: boolean;
       kitIds?: string[];
@@ -563,6 +565,7 @@ contextBridge.exposeInMainWorld('electron', {
       prompt: string;
       systemPrompt?: string;
       activeSkillIds?: string[];
+      skillPlacements?: CoworkSkillPlacement[];
       runtimeSkillIds?: string[];
       allowAutomaticSkillRouting?: boolean;
       kitIds?: string[];

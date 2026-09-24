@@ -4321,16 +4321,10 @@ const getCoworkEngineRouter = () => {
           },
           // Automatic (online two-stage) skill routing: the adapter shortlists
           // candidates from the enabled skill index, then routes to one skill.
-          getEnabledSkillIndex: () => getSkillManager()
-            .listSkills()
-            .filter(skill => skill.enabled && skill.skillPath.trim())
-            .map(skill => ({
-              id: skill.id,
-              name: skill.nameZh?.trim() || skill.name,
-              description: (skill.descriptionZh?.trim() || skill.description)
-                .replace(/\s+/g, ' ')
-                .trim(),
-            })),
+          // Use the same deduplicated catalog that is written to INDEX.md.
+          // This keeps automatic routing aware of OpenClaw-only skills as
+          // well as local, user-installed, and marketplace skills.
+          getEnabledSkillIndex: () => getSkillManager().getSkillCatalogIndexEntries(),
           resolveSkillFilterKeys: skillIds => getSkillManager().resolveSkillKeys(skillIds),
           getSkillCatalogEntryCount: () => getSkillManager().getSkillCatalogEntryCount(),
           getSkillCatalogSkillKeys: () => getSkillManager().getSkillCatalogSkillKeys(),
@@ -4785,6 +4779,7 @@ function validateCoworkImageAttachmentsForRuntime(
 function buildCoworkUserSelectionMetadata(options: {
   prompt?: string;
   skillIds?: string[];
+  skillPlacements?: import('../shared/cowork/skillPlacement').CoworkSkillPlacement[];
   kitIds?: string[];
   kitReferences?: KitReference[];
   resolvedKitCapabilities?: ResolvedKitCapabilities;
@@ -4799,6 +4794,9 @@ function buildCoworkUserSelectionMetadata(options: {
 
   if (options.skillIds?.length) {
     metadata.skillIds = options.skillIds;
+  }
+  if (options.skillPlacements?.length) {
+    metadata.skillPlacements = options.skillPlacements;
   }
   if (options.kitIds?.length) {
     metadata.kitIds = options.kitIds;
@@ -7133,8 +7131,8 @@ if (!gotTheLock) {
           console.log([
             '===== VIDEO STATUS DEBUG (DIRECT) =====',
             `taskId: ${taskId}`,
-            `url: ${requestUrl}`,
-            `Authorization: Bearer ${apiKey}`,
+            `url: ${sanitizeUrlForLog(requestUrl)}`,
+            'Authorization: Bearer [redacted]',
             '======================================',
           ].join('\n'));
           const resp = await fetch(requestUrl, {
@@ -8022,8 +8020,8 @@ if (!gotTheLock) {
             '===== VIDEO STATUS DEBUG (BACKGROUND) =====',
             `taskId: ${taskId}`,
             `pollCount: ${tracker.pollCount}`,
-            `url: ${requestUrl}`,
-            `Authorization: Bearer ${apiKey}`,
+            `url: ${sanitizeUrlForLog(requestUrl)}`,
+            'Authorization: Bearer [redacted]',
             '==========================================',
           ].join('\n'));
           const resp = await fetch(requestUrl, {
@@ -10802,6 +10800,7 @@ const serverBaseUrl = getAppBackendBaseUrl();
         systemPrompt?: string;
         title?: string;
         activeSkillIds?: string[];
+        skillPlacements?: import('../shared/cowork/skillPlacement').CoworkSkillPlacement[];
         runtimeSkillIds?: string[];
         allowAutomaticSkillRouting?: boolean;
         kitIds?: string[];
@@ -10975,6 +10974,7 @@ const engineWaitStartedAtMs = Date.now();
         const messageMetadata = buildCoworkUserSelectionMetadata({
           prompt,
           skillIds: options.activeSkillIds,
+          skillPlacements: options.skillPlacements,
           kitIds: options.kitIds,
           kitReferences: options.kitReferences,
           resolvedKitCapabilities: options.resolvedKitCapabilities,
@@ -11098,6 +11098,7 @@ const engineWaitStartedAtMs = Date.now();
             skillIds: runtimeSkillIds,
             allowAutomaticSkillRouting: options.allowAutomaticSkillRouting,
             messageSkillIds: options.activeSkillIds,
+            skillPlacements: options.skillPlacements,
             kitIds: options.kitIds,
             kitReferences: options.kitReferences,
             resolvedKitCapabilities: options.resolvedKitCapabilities,
@@ -11178,6 +11179,7 @@ const engineWaitStartedAtMs = Date.now();
         prompt: string;
         systemPrompt?: string;
         activeSkillIds?: string[];
+        skillPlacements?: import('../shared/cowork/skillPlacement').CoworkSkillPlacement[];
         runtimeSkillIds?: string[];
         allowAutomaticSkillRouting?: boolean;
         kitIds?: string[];
@@ -11582,6 +11584,7 @@ if (sessionAgentId !== 'main') {
             skillIds: options.runtimeSkillIds ?? options.activeSkillIds,
             allowAutomaticSkillRouting: options.allowAutomaticSkillRouting,
             messageSkillIds: options.activeSkillIds,
+            skillPlacements: options.skillPlacements,
             kitIds: options.kitIds,
             kitReferences: options.kitReferences,
             resolvedKitCapabilities: options.resolvedKitCapabilities,

@@ -9,11 +9,11 @@ import {
   CoworkSystemMessageKind,
   isInternalCompactionSystemText,
 } from '../../../common/coworkSystemMessages';
-import { LIBRARY_PREVIEWABLE_EXTENSIONS } from '../../../shared/library/constants';
 import {
   CoworkActivityStage,
   type CoworkActivityStage as CoworkActivityStageValue,
 } from '../../../shared/cowork/constants';
+import { LIBRARY_PREVIEWABLE_EXTENSIONS } from '../../../shared/library/constants';
 import { getBrandedToolDisplayName } from '../../../shared/toolDisplayName';
 import { hasToolResultMediaAssets, normalizeFilePathForDedup } from '../../services/artifactParser';
 import { i18nService } from '../../services/i18n';
@@ -1105,7 +1105,31 @@ export const buildDisplayItems = (messages: CoworkMessage[]): DisplayItem[] => {
     items.push({ type: 'message', message });
   }
 
-  return items;
+  const nestedToolGroups = items.flatMap((item, index) => {
+    if (item.type !== 'tool_group') return [];
+    const toolUseId = item.toolUse.metadata?.toolUseId;
+    if (typeof toolUseId !== 'string' || !toolUseId.startsWith('tool_search_code:')) return [];
+    return [{ group: item, index, toolUseId }];
+  });
+
+  return items.filter((item, index) => {
+    if (item.type !== 'tool_group'
+      || normalizeToolName(item.toolUse.metadata?.toolName ?? '') !== 'toolcall') {
+      return true;
+    }
+    const toolUseId = item.toolUse.metadata?.toolUseId;
+    if (typeof toolUseId !== 'string' || !toolUseId.trim()) return true;
+    const parentId = toolUseId.trim().replace(/[^A-Za-z0-9_.:-]+/g, '_').slice(0, 120) || 'call';
+    const nestedPrefix = `tool_search_code:${parentId}:`;
+    const nestedGroups = nestedToolGroups
+      .filter(candidate => candidate.index > index && candidate.toolUseId.startsWith(nestedPrefix))
+      .map(candidate => candidate.group);
+    if (nestedGroups.length === 0) return true;
+
+    const wrapperFailed = item.toolResult?.metadata?.isError === true;
+    const nestedFailureVisible = nestedGroups.some(group => group.toolResult?.metadata?.isError === true);
+    return wrapperFailed && !nestedFailureVisible;
+  });
 };
 
 export const buildConversationTurns = (items: DisplayItem[]): ConversationTurn[] => {

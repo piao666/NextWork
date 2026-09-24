@@ -47,6 +47,7 @@ import { migrateAllFtsOnlyMemoryIndexes } from './openclawMemoryIndexMigration';
 import { migrateLegacySessionStorageWithDoctor } from './openclawSessionLegacyMigration';
 import { ensureOpenClawWorkerShims } from './openclawWorkerShims';
 import { appendPythonRuntimeToEnv } from './pythonRuntime';
+import { sanitizeTextForLog } from './sanitizeForLog';
 
 const gwDiagTs = (): string => {
   const d = new Date();
@@ -1150,6 +1151,9 @@ export class OpenClawEngineManager extends EventEmitter {
       ...stripUnconsentedProviderEnvKeys(process.env),
       SKILLS_ROOT: skillsRoot,
       LOBSTERAI_SKILLS_ROOT: skillsRoot,
+      // NextWork discovers skills from its lightweight catalog. Dedicated cron
+      // runs without an agent allowlist must not fall back to the full prompt.
+      LOBSTERAI_SKILLS_ON_DEMAND: '1',
       // OpenClaw's packaged skills are materialized into SKILLS_ROOT by SkillManager.
       // Keep its automatic bundled source empty so the same skills are indexed only
       // once through each agent workspace's `skills` link.
@@ -2348,7 +2352,8 @@ export class OpenClawEngineManager extends EventEmitter {
     ensureDir(this.logsDir);
     this.pruneGatewayLogsIfNeeded();
     const appendRecentOutput = (chunk: Buffer | string, stream: 'stdout' | 'stderr') => {
-      const text = typeof chunk === 'string' ? chunk : chunk.toString();
+      const rawText = typeof chunk === 'string' ? chunk : chunk.toString();
+      const text = sanitizeTextForLog(rawText);
       const lines = text
         .split(/\r?\n/)
         .map((line) => line.trimEnd())
@@ -2363,9 +2368,10 @@ export class OpenClawEngineManager extends EventEmitter {
       this.gatewayRecentOutput.set(child, recent);
     };
     const appendLog = (chunk: Buffer | string, stream: 'stdout' | 'stderr') => {
-      appendRecentOutput(chunk, stream);
+      const rawText = typeof chunk === 'string' ? chunk : chunk.toString();
+      const text = sanitizeTextForLog(rawText);
+      appendRecentOutput(text, stream);
       this.pruneGatewayLogsIfNeeded();
-      const text = typeof chunk === 'string' ? chunk : chunk.toString();
       const line = `[${new Date().toISOString()}] [${stream}] ${text}`;
       fs.appendFile(this.getGatewayLogPath(), line, () => {
         // best-effort log append
@@ -2418,13 +2424,13 @@ export class OpenClawEngineManager extends EventEmitter {
 
     child.stdout?.on('data', (chunk) => {
       appendLog(chunk, 'stdout');
-      const text = typeof chunk === 'string' ? chunk : chunk.toString();
+      const text = sanitizeTextForLog(typeof chunk === 'string' ? chunk : chunk.toString());
       logStartupMilestone(text);
       console.log(`[OpenClaw stdout] ${OpenClawEngineManager.rewriteUtcTimestamps(text)}`);
     });
     child.stderr?.on('data', (chunk) => {
       appendLog(chunk, 'stderr');
-      const text = typeof chunk === 'string' ? chunk : chunk.toString();
+      const text = sanitizeTextForLog(typeof chunk === 'string' ? chunk : chunk.toString());
       const recentOutput = (this.gatewayRecentOutput.get(child) ?? []).join('\n');
       this.recordGatewayFatalFailure(child, recentOutput);
       logStartupMilestone(text);

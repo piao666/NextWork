@@ -172,6 +172,7 @@ describe('gateway skill environment', () => {
 
       expect(spawnCalls).toHaveLength(1);
       expect(spawnCalls[0].env.SKILLS_ROOT).toBe('/fake/skills');
+      expect(spawnCalls[0].env.LOBSTERAI_SKILLS_ON_DEMAND).toBe('1');
       expect(spawnCalls[0].env.OPENCLAW_BUNDLED_SKILLS_DIR).toBe(
         path.join(stateDir, 'disabled-bundled-skills'),
       );

@@ -80,8 +80,31 @@ test('resolves an empty markdown target from the displayed file name', () => {
     resolveLocalFilePath: (href: string, text: string) => href || `C:/workspace/${text}`,
   }));
 
-  expect(html).toContain('href="file:///C:/workspace/报告.docx"');
+  expect(html).toContain('href="file:///C:/workspace/%E6%8A%A5%E5%91%8A.docx"');
   expect(html).toContain('报告.docx');
+});
+
+test('preserves special characters in encoded local file link paths', () => {
+  const filePath = 'D:/交付 文件/销量#1%版(最终)?.pdf';
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, {
+    content: `[报告](file:///${filePath})`,
+  }));
+
+  expect(html).toContain(`title="${filePath}"`);
+  expect(html).toContain(
+    'href="file:///D:/%E4%BA%A4%E4%BB%98%20%E6%96%87%E4%BB%B6/%E9%94%80%E9%87%8F%231%25%E7%89%88%28%E6%9C%80%E7%BB%88%29%3F.pdf"',
+  );
+});
+
+test('normalizes a bare Windows path with backslashes before markdown parsing', () => {
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, {
+    content: String.raw`[报告](D:\交付 文件\月饼报告.pdf)`,
+  }));
+
+  expect(html).toContain('title="D:/交付 文件/月饼报告.pdf"');
+  expect(html).toContain(
+    'href="file:///D:/%E4%BA%A4%E4%BB%98%20%E6%96%87%E4%BB%B6/%E6%9C%88%E9%A5%BC%E6%8A%A5%E5%91%8A.pdf"',
+  );
 });
 
 test('does not treat generic empty-link text as a local file', () => {

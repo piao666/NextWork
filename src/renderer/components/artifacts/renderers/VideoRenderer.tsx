@@ -1,84 +1,16 @@
-import { ArtifactPreviewProtocol } from '@shared/artifactPreview/constants';
 import React, { useEffect, useMemo, useState } from 'react';
 
 import { i18nService } from '@/services/i18n';
 import type { Artifact } from '@/types/artifact';
 import { openLocalPathWithToast, revealLocalPathWithToast } from '@/utils/localFileActions';
 
+import { buildVideoSources } from './videoSources';
+
 interface VideoRendererProps {
   artifact: Artifact;
 }
 
 const t = (key: string) => i18nService.t(key);
-
-function normalizeLocalPath(filePath: string): string {
-  let normalized = filePath.trim();
-  const mediaMatch = normalized.match(/(?:^|\/)MEDIA:\s*(.+)$/i);
-  if (mediaMatch) {
-    normalized = mediaMatch[1].trim();
-  } else {
-    normalized = normalized.replace(/^MEDIA:\s*/i, '').trim();
-  }
-  if (normalized.startsWith('file:///')) {
-    normalized = normalized.slice(7);
-  } else if (normalized.startsWith('file://')) {
-    normalized = normalized.slice(7);
-  } else if (normalized.startsWith('file:/')) {
-    normalized = normalized.slice(5);
-  }
-  try {
-    normalized = decodeURIComponent(normalized);
-  } catch {
-    // Keep the original path when it contains a literal percent sign.
-  }
-  if (/^\/[A-Za-z]:/.test(normalized)) {
-    normalized = normalized.slice(1);
-  }
-  return normalized.replace(/\\/g, '/');
-}
-
-function buildLocalFileSrc(filePath: string, cacheKey: number): string {
-  const normalized = normalizeLocalPath(filePath);
-  const pathForUrl = /^[A-Za-z]:/.test(normalized) || normalized.startsWith('/')
-    ? normalized
-    : `/${normalized}`;
-  const encoded = pathForUrl.split('/').map(encodeURIComponent).join('/');
-  const prefix = /^[A-Za-z]:/.test(pathForUrl)
-    ? `${ArtifactPreviewProtocol.LocalFile}:///`
-    : `${ArtifactPreviewProtocol.LocalFile}://`;
-  return `${prefix}${encoded}?v=${cacheKey}`;
-}
-
-function buildFileUrlSrc(filePath: string): string {
-  const normalized = normalizeLocalPath(filePath);
-  const pathForUrl = /^[A-Za-z]:/.test(normalized) || normalized.startsWith('/')
-    ? normalized
-    : `/${normalized}`;
-  const encoded = pathForUrl.split('/').map(encodeURIComponent).join('/');
-  return /^[A-Za-z]:/.test(pathForUrl)
-    ? `file:///${encoded}`
-    : `file://${encoded}`;
-}
-
-function buildVideoSources(
-  filePath: string | undefined,
-  remoteUrl: string | undefined,
-  content: string,
-  createdAt: number,
-): string[] {
-  const sources: string[] = [];
-  if (filePath) {
-    sources.push(buildLocalFileSrc(filePath, createdAt));
-    sources.push(buildFileUrlSrc(filePath));
-  }
-  for (const candidate of [remoteUrl, content]) {
-    const value = candidate?.trim();
-    if (value && /^https:\/\//i.test(value) && !sources.includes(value)) {
-      sources.push(value);
-    }
-  }
-  return sources;
-}
 
 const VideoRenderer: React.FC<VideoRendererProps> = ({ artifact }) => {
   const sources = useMemo(

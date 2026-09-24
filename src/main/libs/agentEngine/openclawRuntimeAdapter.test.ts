@@ -4176,6 +4176,37 @@ test('continueSession stopped before active turn creation does not send chat', a
   expect((adapter as unknown as { manuallyStoppedSessions: Set<string> }).manuallyStoppedSessions.has('session-1')).toBe(false);
 });
 
+test('session accepts a normal follow-up after startup is stopped before active turn creation', async () => {
+  const {
+    adapter,
+    requests,
+    session,
+    firstModelPatchStarted,
+    releaseFirstModelPatch,
+  } = createRunTurnAdapter({
+    holdFirstModelPatch: true,
+  });
+
+  const stoppedTurn = adapter.continueSession('session-1', 'generate a video');
+  await firstModelPatchStarted;
+  adapter.stopSession('session-1');
+  releaseFirstModelPatch();
+  await stoppedTurn;
+
+  await adapter.continueSession('session-1', 'What is the latest status?');
+
+  const chatSends = requests.filter((request) => request.method === 'chat.send');
+  expect(chatSends).toHaveLength(1);
+  expect(chatSends[0].params.message).toContain('What is the latest status?');
+  expect(session.status).toBe('completed');
+  expect(session.messages).toEqual(expect.arrayContaining([
+    expect.objectContaining({ type: 'user', content: 'generate a video' }),
+    expect.objectContaining({ type: 'user', content: 'What is the latest status?' }),
+    expect.objectContaining({ type: 'assistant', content: 'Done' }),
+  ]));
+  expect(session.messages.every((message) => typeof message.content === 'string')).toBe(true);
+});
+
 test('continueSession sends the session cwd to OpenClaw chat.send', async () => {
   const { adapter, requests } = createRunTurnAdapter({
     sessionCwd: '/tmp/lobsterai-selected-project',
@@ -4405,13 +4436,13 @@ test('continueSession forwards an explicit skill filter to OpenClaw chat.send', 
   expect(chatSend?.params.skillFilter).toEqual(['xlsx']);
 });
 
-test('continueSession omits an explicitly empty skill filter', async () => {
+test('continueSession forwards an explicitly empty skill filter', async () => {
   const { adapter, requests } = createRunTurnAdapter();
 
   await adapter.continueSession('session-1', 'answer directly', { skillIds: [] });
 
   const chatSend = requests.find(request => request.method === 'chat.send');
-  expect(chatSend?.params).not.toHaveProperty('skillFilter');
+  expect(chatSend?.params.skillFilter).toEqual([]);
 });
 
 test('continueSession omits the skill filter when no agent skill defaults exist', async () => {
@@ -7382,7 +7413,7 @@ test('continueSession exposes the generated catalog path and lightweight skill k
   await adapter.continueSession('session-1', '你有哪些技能？', { skillIds: [] });
 
   const chatSend = requests.find(request => request.method === 'chat.send');
-  expect(chatSend?.params).not.toHaveProperty('skillFilter');
+  expect(chatSend?.params.skillFilter).toEqual([]);
   expect(chatSend?.params.message).toContain('`article-writer`、`xlsx`');
   expect(chatSend?.params.message).toContain(path.join(
     process.cwd(),
@@ -7429,7 +7460,7 @@ test('continueSession keeps catalog discovery when the default media selection i
   });
 
   const chatSend = requests.find(request => request.method === 'chat.send');
-  expect(chatSend?.params).not.toHaveProperty('skillFilter');
+  expect(chatSend?.params.skillFilter).toEqual([]);
   expect(chatSend?.params.message).toContain(path.join(
     process.cwd(),
     'openclaw',
@@ -7518,7 +7549,7 @@ test('continueSession keeps the selected built-in model for an ordinary image re
   });
 
   const chatSend = requests.find(request => request.method === 'chat.send');
-  expect(chatSend?.params).not.toHaveProperty('skillFilter');
+  expect(chatSend?.params.skillFilter).toEqual([]);
   expect(chatSend?.params.message).toContain('[Media generation turn instruction]');
   expect(chatSend?.params.message).toContain('You MUST use model "g-image-2"');
 });
@@ -7532,7 +7563,7 @@ test('continueSession does not add the catalog to a prewarm turn', async () => {
   });
 
   const chatSend = requests.find(request => request.method === 'chat.send');
-  expect(chatSend?.params).not.toHaveProperty('skillFilter');
+  expect(chatSend?.params.skillFilter).toEqual([]);
 });
 
 test('native ask_user keeps answers separate when question text is duplicated', async () => {
@@ -8272,6 +8303,95 @@ test('history backfill does not recreate a generated skill catalog read', () => 
   // The catalog read is an internal step: neither its tool transcript nor the
   // file it read may surface in any message, thinking included.
   expect(session.messages.filter(message => message.content.includes(catalogSkillPath))).toEqual([]);
+});
+
+test('history backfill restores a failed current-turn computer call in the visible timeline', () => {
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: 'previous request', timestamp: 1, metadata: {} },
+  ]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  const turn = createActiveTurn(session.id, sessionKey, 'run-computer-history');
+  const history = [
+    { role: 'user', content: 'previous request' },
+    {
+      role: 'assistant',
+      content: [
+        { type: 'toolCall', id: 'old-call', name: 'exec', arguments: { command: 'whoami' } },
+      ],
+    },
+    { role: 'toolResult', toolCallId: 'old-call', content: 'old result' },
+    { role: 'user', content: 'check the desktop' },
+    {
+      role: 'assistant',
+      content: [
+        { type: 'toolCall', id: 'computer-call', name: 'computer', arguments: { action: 'screenshot' } },
+      ],
+    },
+    {
+      role: 'toolResult',
+      toolCallId: 'computer-call',
+      content: 'No connected nodes are available.',
+      isError: true,
+    },
+  ];
+  adapter.activeTurns.set(session.id, turn);
+
+  adapter.syncToolResultsFromHistory(session.id, turn, history);
+
+  const toolMessages = session.messages.filter(message => (
+    message.type === 'tool_use' || message.type === 'tool_result'
+  ));
+  expect(toolMessages).toHaveLength(2);
+  expect(toolMessages[0]).toEqual(expect.objectContaining({
+    type: 'tool_use',
+    metadata: expect.objectContaining({
+      toolName: 'computer',
+      toolInput: { action: 'screenshot' },
+      toolUseId: 'computer-call',
+      isFinal: true,
+    }),
+  }));
+  expect(toolMessages[1]).toEqual(expect.objectContaining({
+    type: 'tool_result',
+    content: 'No connected nodes are available.',
+    metadata: expect.objectContaining({
+      toolUseId: 'computer-call',
+      isError: true,
+      isFinal: true,
+    }),
+  }));
+  expect(toolMessages.some(message => message.metadata?.toolUseId === 'old-call')).toBe(false);
+});
+
+test('history backfill keeps explicitly hidden current-turn tools out of the timeline', () => {
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: 'inspect state', timestamp: 1, metadata: {} },
+  ]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  const turn = createActiveTurn(session.id, sessionKey, 'run-hidden-history');
+  turn.planMode = true;
+  const memoryPath = path.join('memory', '2026-09-24.md').replace(/\\/g, '/');
+  const history = [
+    { role: 'user', content: 'inspect state' },
+    {
+      role: 'assistant',
+      content: [
+        { type: 'toolCall', id: 'plan-read', name: 'read', arguments: { path: 'README.md' } },
+        { type: 'toolCall', id: 'memory-read', name: 'read', arguments: { path: memoryPath } },
+      ],
+    },
+    { role: 'toolResult', toolCallId: 'plan-read', content: 'readme' },
+    { role: 'toolResult', toolCallId: 'memory-read', content: 'memory' },
+  ];
+  adapter.activeTurns.set(session.id, turn);
+
+  adapter.syncToolResultsFromHistory(session.id, turn, history);
+
+  expect(session.messages.filter(message => (
+    message.type === 'tool_use' || message.type === 'tool_result'
+  ))).toEqual([]);
 });
 
 test('generated skill catalog index rows and paths never reach thinking output', () => {

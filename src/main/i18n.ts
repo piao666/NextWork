@@ -203,7 +203,7 @@ browserCredentialApprovalHeader: '保存的登录信息',
     coworkErrorModelStreamOnlyEmptySseData:
       '模型流式响应一直为空：模型服务连续返回空的 SSE data 帧。请稍后重试，或检查当前模型代理配置。',
     coworkErrorUnknown: '任务执行出错，请重试。如果问题持续出现，请检查模型配置。',
-    coworkErrorModelRequestFailed: '模型请求失败，请检查网络后重试。',
+    coworkErrorModelRequestFailed: '模型请求失败，请重试。如果问题持续出现，请查看技术详情或检查模型配置。',
     coworkErrorToolLoopBlocked: '模型重复调用了同一工具，任务已停止以避免无效循环。请重试或换一种说法。',
     coworkBtwDisconnected: 'AI 引擎连接中断，顺便问问未能完成。',
     coworkBtwTimeout: '顺便问问等待回答超时，请重试。',
@@ -646,7 +646,8 @@ browserCredentialApprovalHeader: 'Saved login',
       'Model stream stayed empty: the model service kept returning empty SSE data frames. Please retry later or check the current model proxy configuration.',
     coworkErrorUnknown:
       'Task failed due to an unexpected error. Please retry. If the issue persists, check your model configuration.',
-    coworkErrorModelRequestFailed: 'Model request failed. Please check your network and try again.',
+    coworkErrorModelRequestFailed:
+      'Model request failed. Please retry. If the issue persists, review the technical details or check your model configuration.',
     coworkErrorToolLoopBlocked: 'The model repeatedly called the same tool, so the task was stopped to prevent a loop. Retry or rephrase the request.',
     coworkBtwDisconnected: 'The AI engine disconnected before the BTW side question completed.',
     coworkBtwTimeout: 'The BTW side question timed out. Please try again.',

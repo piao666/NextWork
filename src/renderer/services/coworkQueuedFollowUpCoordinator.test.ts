@@ -5,7 +5,9 @@ import {
   CoworkSteerStatus,
 } from '../../shared/cowork/steer';
 import type { AppDispatch, RootState } from '../store';
+import agentReducer, { setAgents } from '../store/slices/agentSlice';
 import coworkReducer, { addPendingSteer, setCurrentSession } from '../store/slices/coworkSlice';
+import skillReducer, { setActiveSkillIds } from '../store/slices/skillSlice';
 import {
   type CoworkContinueOptions,
   type CoworkSession,
@@ -27,6 +29,7 @@ const makeSteer = (id: string, sessionId = 'session-a'): CoworkPendingSteer => (
 const makeSession = (
   id: string,
   status: CoworkSessionStatus = CoworkSessionStatusValue.Completed,
+  agentId = 'main',
 ): CoworkSession => ({
   id,
   title: id,
@@ -39,7 +42,7 @@ const makeSession = (
   modelOverride: '',
   executionMode: 'local',
   activeSkillIds: [],
-  agentId: 'main',
+  agentId,
   messages: [],
   messagesOffset: 0,
   totalMessages: 0,
@@ -52,13 +55,17 @@ const createHarness = (
   preparePromptPayload?: typeof prepareCoworkPromptPayload,
 ) => {
   let coworkState = coworkReducer(undefined, { type: 'test/init' });
+  let agentState = agentReducer(undefined, { type: 'test/init' });
+  let skillState = skillReducer(undefined, { type: 'test/init' });
   const continueSession = vi.fn(async (_options: CoworkContinueOptions) => continueResult);
   const stopSession = vi.fn(async () => true);
   const dispatch = vi.fn((action: Parameters<AppDispatch>[0]) => {
     coworkState = coworkReducer(coworkState, action);
+    agentState = agentReducer(agentState, action);
+    skillState = skillReducer(skillState, action);
     return action;
   }) as unknown as AppDispatch;
-  const getState = () => ({ cowork: coworkState }) as RootState;
+  const getState = () => ({ cowork: coworkState, agent: agentState, skill: skillState }) as RootState;
   const coordinator = new CoworkQueuedFollowUpCoordinator({
     getState,
     dispatch,
@@ -73,11 +80,15 @@ const createHarness = (
     continueSession,
     stopSession,
     getCoworkState: () => coworkState,
+    getSkillState: () => skillState,
+    setAgents: (agents: Parameters<typeof setAgents>[0]) => dispatch(setAgents(agents)),
+    selectSkills: (skillIds: string[]) => dispatch(setActiveSkillIds(skillIds)),
     enqueue: (steer: CoworkPendingSteer) => dispatch(addPendingSteer(steer)),
     openSession: (
       sessionId: string,
       status?: CoworkSessionStatus,
-    ) => dispatch(setCurrentSession(makeSession(sessionId, status))),
+      agentId?: string,
+    ) => dispatch(setCurrentSession(makeSession(sessionId, status, agentId))),
   };
 };
 
@@ -236,6 +247,7 @@ describe('CoworkQueuedFollowUpCoordinator', () => {
       ...makeSteer('steer-1'),
       skillPrompt: 'selected skill routing',
       activeSkillIds: ['skill-a'],
+      skillPlacements: [{ skillId: 'skill-a', offset: 4 }],
       runtimeSkillIds: ['skill-a', 'skill-from-kit'],
       kitIds: ['kit-a'],
       mediaSelection: { mode: 'image', modelId: 'image-model' },
@@ -248,10 +260,46 @@ describe('CoworkQueuedFollowUpCoordinator', () => {
       sessionId: 'session-a',
       systemPrompt: expect.stringContaining('selected skill routing'),
       activeSkillIds: ['skill-a'],
+      skillPlacements: [{ skillId: 'skill-a', offset: 4 }],
       runtimeSkillIds: ['skill-a', 'skill-from-kit'],
       kitIds: ['kit-a'],
       mediaSelection: { mode: 'image', modelId: 'image-model' },
     }));
+  });
+
+  test('restores the current employee configured skills after a queued turn', async () => {
+    const harness = createHarness();
+    harness.setAgents([{
+      id: 'agent-a',
+      name: 'Agent A',
+      description: '',
+      systemPrompt: '',
+      identity: '',
+      model: '',
+      workingDirectory: '',
+      icon: '',
+      skillIds: ['default-skill'],
+      subagentAllowAgentIds: [],
+      enabled: true,
+      pinned: false,
+      isDefault: false,
+      sortOrder: null,
+      source: 'custom',
+      presetId: '',
+    }]);
+    harness.openSession('session-a', undefined, 'agent-a');
+    harness.selectSkills(['temporary-skill']);
+    harness.enqueue({
+      ...makeSteer('steer-1'),
+      selectedSkillIds: ['temporary-skill'],
+    });
+    harness.coordinator.handleSessionCompleted('session-a');
+
+    await vi.waitFor(() => expect(harness.continueSession).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => {
+      expect(harness.getSkillState().activeSkillIds).toEqual(['default-skill']);
+      expect(harness.getCoworkState().draftSkillIds['session-a']).toEqual(['default-skill']);
+    });
   });
 
   test('does not submit queued work on an error event', () => {

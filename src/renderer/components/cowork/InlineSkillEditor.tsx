@@ -7,6 +7,7 @@ import React, {
   useRef,
 } from 'react';
 
+import type { CoworkSkillPlacement } from '../../../shared/cowork/skillPlacement';
 import { i18nService } from '../../services/i18n';
 import { SKILL_SELECTION_ICON_PATH } from '../icons/SkillSelectionIcon';
 
@@ -18,6 +19,7 @@ export interface InlineSkillEditorSkill {
 export interface InlineSkillEditorHandle {
   focus: () => void;
   getText: () => string;
+  getSkillPlacements: () => CoworkSkillPlacement[];
   replaceTextRange: (start: number, end: number, text: string) => void;
   setCaretPosition: (offset: number) => void;
 }
@@ -72,6 +74,31 @@ const getPlainText = (root: HTMLElement): string => {
   };
   root.childNodes.forEach(visit);
   return text.replace(/\u200b/g, '');
+};
+
+const getSkillPlacements = (root: HTMLElement): CoworkSkillPlacement[] => {
+  const placements: CoworkSkillPlacement[] = [];
+  let offset = 0;
+  const visit = (node: Node): void => {
+    if (isSkillNode(node)) {
+      placements.push({
+        skillId: node.getAttribute(SKILL_ATTRIBUTE) ?? '',
+        offset,
+      });
+      return;
+    }
+    if (node.nodeType === Node.TEXT_NODE) {
+      offset += (node.textContent ?? '').replace(/\u200b/g, '').length;
+      return;
+    }
+    if (node instanceof HTMLBRElement) {
+      offset += 1;
+      return;
+    }
+    node.childNodes.forEach(visit);
+  };
+  root.childNodes.forEach(visit);
+  return placements.filter(placement => placement.skillId.length > 0);
 };
 
 const getNodeTextLength = (node: Node): number => {
@@ -287,6 +314,7 @@ const InlineSkillEditor = forwardRef<InlineSkillEditorHandle, InlineSkillEditorP
   useImperativeHandle(ref, () => ({
     focus: () => editorRef.current?.focus(),
     getText: () => editorRef.current ? getPlainText(editorRef.current) : value,
+    getSkillPlacements: () => editorRef.current ? getSkillPlacements(editorRef.current) : [],
     setCaretPosition,
     replaceTextRange: (start, end, text) => {
       const editor = editorRef.current;

@@ -80,7 +80,6 @@ const MAX_MINI_RECENT_USER_REQUESTS = 3;
 const MAX_MINI_NEXT_STEPS = 3;
 const MAX_MINI_OPEN_QUESTIONS = 3;
 
-const FILE_PATH_RE = /(?:^|\s|["'`(])((?:[A-Za-z]:[\\/]|\/|\.{1,2}\/)?(?:[\w@.+-]+[\\/])+[\w@.+-]+\.[A-Za-z0-9]+)(?=$|\s|["'`),:;])/g;
 const COMMAND_RE = /\b(?:npm|pnpm|yarn|node|npx|git|cargo|go|python3?|pytest|vitest|tsc|eslint|npm run|pnpm run|yarn run)\b[^\n\r`]{0,180}/gi;
 const NEXT_STEP_RE = /(?:next|下一步|继续|todo|待办|pending|后续|接下来)[^\n\r。.!?]{0,180}/gi;
 const FAILURE_RE = /(?:failed|failure|error|exception|timeout|失败|报错|错误|超时)[^\n\r]{0,220}/gi;
@@ -90,8 +89,62 @@ const COMPLETED_FACT_RE = /(?:已|已经|现在|当前|支持|集成|完成|就�
 const COMPLETED_FACT_STATUS_RE = /(?:已|已经|现在|当前|支持|集成|完成|就绪|正常|删除|保存在|文件在|created|added|implemented|completed|fixed|supports|ready|verified)/i;
 const URL_RE = /https?:\/\/\S+/gi;
 
+const FILE_MUTATION_KIND_BY_TOOL_NAME = {
+  apply_patch: 'patch',
+  copy: 'copy',
+  create_file: 'write',
+  delete_file: 'delete',
+  edit: 'edit',
+  move: 'move',
+  move_file: 'move',
+  patch: 'patch',
+  remove: 'delete',
+  rename: 'move',
+  replace: 'edit',
+  write: 'write',
+  write_file: 'write',
+} as const;
+type FileMutationKind = typeof FILE_MUTATION_KIND_BY_TOOL_NAME[keyof typeof FILE_MUTATION_KIND_BY_TOOL_NAME];
+
+const FILE_TOOL_PRIMARY_PATH_KEYS = [
+  'path',
+  'filePath',
+  'file_path',
+  'targetPath',
+  'target_path',
+] as const;
+const FILE_TOOL_SOURCE_PATH_KEYS = [
+  'source',
+  'src',
+  'from',
+  'sourcePath',
+  'source_path',
+] as const;
+const FILE_TOOL_DESTINATION_PATH_KEYS = [
+  'destination',
+  'dest',
+  'to',
+  'destinationPath',
+  'destination_path',
+] as const;
+const STRUCTURED_OUTPUT_LIST_KEYS = new Set([
+  'createdFiles',
+  'generatedFiles',
+  'modifiedFiles',
+  'outputFiles',
+]);
+const STRUCTURED_OUTPUT_PATH_KEYS = new Set([
+  'generatedFilePath',
+  'outputFile',
+  'outputPath',
+]);
+
 const normalizeText = (value: string): string => value.replace(/\s+/g, ' ').trim();
 const CONTINUATION_PROMPT_RE = /^(?:继续|接着|继续吧|继续做|go on|continue|proceed|resume|next)$/i;
+
+const isRecord = (value: unknown): value is Record<string, unknown> => (
+  Boolean(value && typeof value === 'object' && !Array.isArray(value))
+);
 
 const truncateText = (value: string, maxChars = MAX_TEXT_CHARS): string => {
   const normalized = normalizeText(value);
@@ -150,10 +203,114 @@ const extractMatches = (text: string, pattern: RegExp, limit: number): string[] 
   return matches;
 };
 
-const extractFilePaths = (text: string): Array<{ path: string; reason?: string }> => {
-  return extractMatches(text, FILE_PATH_RE, MAX_TOUCHED_FILES).map((filePath) => ({
-    path: filePath,
-  }));
+const normalizeStructuredFilePath = (value: unknown): string => {
+  if (typeof value !== 'string') return '';
+  const filePath = value.trim().replace(/^["']|["']$/g, '');
+  if (!filePath || /^(?:https?|data):/i.test(filePath)) return '';
+  return filePath;
+};
+
+const readFirstStructuredPath = (
+  args: Record<string, unknown>,
+  keys: readonly string[],
+): string => {
+  for (const key of keys) {
+    const filePath = normalizeStructuredFilePath(args[key]);
+    if (filePath) return filePath;
+  }
+  return '';
+};
+
+const extractPatchMutationPaths = (args: Record<string, unknown>): string[] => {
+  const patchText = [args.patch, args.diff, args.input]
+    .find(value => typeof value === 'string');
+  if (typeof patchText !== 'string') return [];
+
+  const paths: string[] = [];
+  for (const line of patchText.split(/\r?\n/g)) {
+    const applyPatchMatch = /^\*\*\* (?:Add|Update|Delete) File:\s*(.+?)\s*$/.exec(line);
+    const gitPatchMatch = /^\+\+\+\s+b\/(.+?)\s*$/.exec(line);
+    const filePath = normalizeStructuredFilePath(applyPatchMatch?.[1] ?? gitPatchMatch?.[1]);
+    if (filePath) paths.push(filePath);
+  }
+  return paths;
+};
+
+const extractStructuredOutputPaths = (value: unknown): string[] => {
+  if (!isRecord(value)) return [];
+  const paths: string[] = [];
+  for (const [key, entry] of Object.entries(value)) {
+    if (STRUCTURED_OUTPUT_PATH_KEYS.has(key)) {
+      const filePath = normalizeStructuredFilePath(entry);
+      if (filePath) paths.push(filePath);
+      continue;
+    }
+    if (!STRUCTURED_OUTPUT_LIST_KEYS.has(key) || !Array.isArray(entry)) continue;
+    for (const item of entry) {
+      if (typeof item === 'string') {
+        const filePath = normalizeStructuredFilePath(item);
+        if (filePath) paths.push(filePath);
+        continue;
+      }
+      if (!isRecord(item)) continue;
+      const filePath = readFirstStructuredPath(item, ['path', 'filePath', 'file_path', 'localPath']);
+      if (filePath) paths.push(filePath);
+    }
+  }
+  return paths;
+};
+
+const extractSuccessfulTouchedFiles = (
+  messages: CoworkMessage[],
+): CoworkContinuityCapsule['touchedFiles'] => {
+  const successfulResults = new Map<string, CoworkMessage>();
+  for (const message of messages) {
+    const toolUseId = message.metadata?.toolUseId?.trim();
+    if (
+      message.type !== 'tool_result'
+      || !toolUseId
+      || message.metadata?.isFinal !== true
+      || message.metadata?.isError === true
+      || Boolean(message.metadata?.error)
+    ) continue;
+    successfulResults.set(toolUseId, message);
+  }
+
+  const touchedFiles: CoworkContinuityCapsule['touchedFiles'] = [];
+  const addPath = (filePath: string, reason: string): void => {
+    if (filePath) touchedFiles.push({ path: filePath, reason });
+  };
+
+  for (const message of messages) {
+    if (message.type !== 'tool_use') continue;
+    const toolUseId = message.metadata?.toolUseId?.trim();
+    const result = toolUseId ? successfulResults.get(toolUseId) : undefined;
+    if (!result) continue;
+
+    const toolName = message.metadata?.toolName?.trim().toLowerCase() ?? '';
+    const mutationKind = FILE_MUTATION_KIND_BY_TOOL_NAME[
+      toolName as keyof typeof FILE_MUTATION_KIND_BY_TOOL_NAME
+    ] as FileMutationKind | undefined;
+    const args = isRecord(message.metadata?.toolInput) ? message.metadata.toolInput : {};
+
+    if (mutationKind === 'patch') {
+      for (const filePath of extractPatchMutationPaths(args)) {
+        addPath(filePath, `tool:${toolName}`);
+      }
+    } else if (mutationKind === 'move') {
+      addPath(readFirstStructuredPath(args, FILE_TOOL_SOURCE_PATH_KEYS), `tool:${toolName}`);
+      addPath(readFirstStructuredPath(args, FILE_TOOL_DESTINATION_PATH_KEYS), `tool:${toolName}`);
+    } else if (mutationKind === 'copy') {
+      addPath(readFirstStructuredPath(args, FILE_TOOL_DESTINATION_PATH_KEYS), `tool:${toolName}`);
+    } else if (mutationKind) {
+      addPath(readFirstStructuredPath(args, FILE_TOOL_PRIMARY_PATH_KEYS), `tool:${toolName}`);
+    }
+
+    for (const filePath of extractStructuredOutputPaths(result.metadata?.toolResultDetails)) {
+      addPath(filePath, `tool:${toolName || 'structured-output'}`);
+    }
+  }
+  return touchedFiles;
 };
 
 const mergeFiles = (
@@ -351,7 +508,10 @@ export const buildCoworkContinuityCapsule = (options: ContinuityCapsuleRefreshOp
     decisions: mergeStrings(previous?.decisions, extractMatches(assistantText, DECISION_RE, MAX_DECISIONS), MAX_DECISIONS),
     completedFacts: mergeStrings(previous?.completedFacts, extractCompletedFacts(assistantText), MAX_COMPLETED_FACTS),
     recentActions: mergeStrings(previous?.recentActions, extractMatches(assistantText, DECISION_RE, MAX_RECENT_ACTIONS), MAX_RECENT_ACTIONS),
-    touchedFiles: mergeFiles(previous?.touchedFiles, extractFilePaths(recentText)),
+    touchedFiles: mergeFiles(
+      previous?.touchedFiles.filter(entry => entry.reason?.startsWith('tool:')),
+      extractSuccessfulTouchedFiles(recentMessages),
+    ),
     keySymbols: previous?.keySymbols?.slice(0, MAX_KEY_SYMBOLS) ?? [],
     verification: mergeStrings(previous?.verification, toolSummary.verification, MAX_VERIFICATION),
     nextSteps: mergeStrings(previous?.nextSteps, extractMatches(recentText, NEXT_STEP_RE, MAX_NEXT_STEPS), MAX_NEXT_STEPS),

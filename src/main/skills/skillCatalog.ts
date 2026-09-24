@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+import type { TurnSkillIndexEntry } from '../../shared/skillRouting';
 import { SkillCatalog } from '../../shared/skills/constants';
 
 export type SkillCatalogEntry = {
@@ -129,7 +130,13 @@ function writeFileIfChanged(filePath: string, content: string): boolean {
 export function writeSkillCatalog(
   generatedRoot: string,
   entries: readonly SkillCatalogEntry[],
-): { changed: boolean; count: number; skillKeys: string[]; catalogDir: string } {
+): {
+  changed: boolean;
+  count: number;
+  skillKeys: string[];
+  indexEntries: TurnSkillIndexEntry[];
+  catalogDir: string;
+} {
   const catalogDir = path.join(generatedRoot, SkillCatalog.Id);
   fs.mkdirSync(catalogDir, { recursive: true });
   const visibleEntries = collectVisibleEntries(entries);
@@ -145,5 +152,16 @@ export function writeSkillCatalog(
   skillCatalogRedactionLines = collectSkillCatalogRedactionLines(indexContent);
   const count = visibleEntries.length;
   const skillKeys = visibleEntries.map(entry => entry.skillKey);
-  return { changed: skillChanged || indexChanged, count, skillKeys, catalogDir };
+  const indexEntries = visibleEntries.map(entry => ({
+    id: entry.skillKey,
+    name: entry.name,
+    description: entry.description,
+  }));
+  return {
+    changed: skillChanged || indexChanged,
+    count,
+    skillKeys,
+    indexEntries,
+    catalogDir,
+  };
 }

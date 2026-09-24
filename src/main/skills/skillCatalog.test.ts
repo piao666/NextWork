@@ -84,6 +84,11 @@ describe('skill catalog', () => {
     expect(second.changed).toBe(false);
     expect(first.count).toBe(1);
     expect(first.skillKeys).toEqual(['docx']);
+    expect(first.indexEntries).toEqual([{
+      id: 'docx',
+      name: 'Word documents',
+      description: 'Create and edit docx files',
+    }]);
     expect(fs.readFileSync(path.join(first.catalogDir, 'SKILL.md'), 'utf8'))
       .toContain(`name: ${SkillCatalog.Id}`);
     expect(fs.readFileSync(path.join(first.catalogDir, 'INDEX.md'), 'utf8'))

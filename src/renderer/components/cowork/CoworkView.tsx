@@ -6,8 +6,12 @@ import { useDispatch, useSelector } from 'react-redux';
 import { buildGoalSettingMessageMetadata } from '../../../common/goalCommandDisplay';
 import { buildSessionTitleFromInput } from '../../../common/sessionTitle';
 import { DIRECT_REPLAY_PROMPT_MARKER } from '../../../shared/cowork/constants';
-import { buildCoworkImageAttachmentPreviews } from '../../../shared/cowork/imageAttachments';
+import {
+  buildCoworkImageAttachmentPreviews,
+  getCoworkImageAttachmentDiagnostics,
+} from '../../../shared/cowork/imageAttachments';
 import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
+import type { CoworkSkillPlacement } from '../../../shared/cowork/skillPlacement';
 import { SkinAssetSlot } from '../../../shared/skin/constants';
 import startupCreditEntryGiftUrl from '../../assets/startup-credit-entry-gift.svg';
 import { useSkinAsset } from '../../providers/SkinProvider';
@@ -32,7 +36,7 @@ import { addMessage, deleteSession as deleteSessionAction, setCurrentSession, se
 import { clearActiveKits } from '../../store/slices/kitSlice';
 import type { Model } from '../../store/slices/modelSlice';
 import { clearSelection,selectAction, setActions } from '../../store/slices/quickActionSlice';
-import { clearActiveSkills, normalizePersistedSkillKey, setActiveSkillIds, setSkills } from '../../store/slices/skillSlice';
+import { normalizePersistedSkillKey, setActiveSkillIds, setSkills } from '../../store/slices/skillSlice';
 import {
   CoworkCollaborationMode,
   type CoworkCollaborationMode as CoworkCollaborationModeType,
@@ -801,10 +805,10 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     browserAnnotations?: CoworkBrowserAnnotationMessageBatch[],
     collaborationMode: CoworkCollaborationModeType = CoworkCollaborationMode.Default,
     capabilitySelectionOverride?: { skillIds: string[]; kitIds: string[] },
+    skillPlacements?: CoworkSkillPlacement[],
   ): Promise<boolean | void> => {
     console.log('[CoworkView] handleStartSession: imageAttachments diagnosis', {
-      hasImageAttachments: !!imageAttachments,
-      count: imageAttachments?.length ?? 0,
+      ...getCoworkImageAttachmentDiagnostics(imageAttachments),
       details: imageAttachments?.map(a => ({ name: a.name, mimeType: a.mimeType, base64Length: a.base64Data?.length ?? 0 })) ?? [],
     });
     if (isLoginRequired) {
@@ -958,6 +962,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
               ? {
                 ...goalSettingMetadata,
                 ...(displayDirectSkillIds.length > 0 ? { skillIds: displayDirectSkillIds } : {}),
+                ...(skillPlacements?.length ? { skillPlacements } : {}),
                 ...(displayKitIds.length > 0 ? {
                   kitIds: displayKitIds,
                   kitReferences,
@@ -995,12 +1000,13 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       (window as { __coworkLastSendAtMs?: number }).__coworkLastSendAtMs = Date.now();
       console.log(`[CoworkFirstResponseTiming] send initiated at +${Date.now()}ms (tempSession=${tempSessionId}, enginePhase=${sendPhase})`);
 
-      // Clear active skills, kits and quick action selection after starting session
-      // so they don't persist to next session
-      dispatch(clearActiveSkills());
+      // Temporary capability choices are one-turn values, but an employee's
+      // configured skills must remain selected for every subsequent turn.
+      const defaultSkillIds = currentAgent?.skillIds ?? [];
+      dispatch(setActiveSkillIds(defaultSkillIds));
       dispatch(clearActiveKits());
       dispatch(setDraftKitIds({ draftKey: '__home__', kitIds: [] }));
-      dispatch(setDraftSkillIds({ draftKey: '__home__', skillIds: [] }));
+      dispatch(setDraftSkillIds({ draftKey: '__home__', skillIds: defaultSkillIds }));
       dispatch(clearSelection());
 
 // Tier 1: engine still booting + plain-text payload → stream through the
@@ -1031,6 +1037,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         cwd: effectiveHomeWorkingDirectory || undefined,
         systemPrompt: combinedSystemPrompt,
         activeSkillIds: displayDirectSkillIds.length > 0 ? displayDirectSkillIds : undefined,
+        skillPlacements,
         runtimeSkillIds: runtimeSkillFilter,
         allowAutomaticSkillRouting,
         kitIds: displayKitIds.length > 0 ? displayKitIds : undefined,
@@ -1110,6 +1117,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     browserAnnotations?: CoworkBrowserAnnotationMessageBatch[],
     collaborationMode: CoworkCollaborationModeType = CoworkCollaborationMode.Default,
     capabilitySelectionOverride?: { skillIds: string[]; kitIds: string[] },
+    skillPlacements?: CoworkSkillPlacement[],
   ) => {
     if (!currentSession) return false;
     // Prevent duplicate submissions
@@ -1207,6 +1215,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
               browserAnnotations,
               collaborationMode,
               capabilitySelectionOverride,
+              skillPlacements,
             );
             console.log(`[CoworkDirect] promotion finished at +${Date.now() - promoteStartedAtMs}ms ok=${Boolean(promoted)}`);
             if (promoted) {
@@ -1259,12 +1268,12 @@ const CoworkView: React.FC<CoworkViewProps> = ({
           browserAnnotations,
           collaborationMode,
           capabilitySelectionOverride,
+          skillPlacements,
         ));
       }
 
       console.log('[CoworkView] handleContinueSession called', {
-        hasImageAttachments: !!imageAttachments,
-        imageAttachmentsCount: imageAttachments?.length ?? 0,
+        ...getCoworkImageAttachmentDiagnostics(imageAttachments),
         imageAttachmentsNames: imageAttachments?.map(a => a.name),
         imageAttachmentsBase64Lengths: imageAttachments?.map(a => a.base64Data.length),
       });
@@ -1278,6 +1287,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         prompt,
         systemPrompt: combinedSystemPrompt,
         activeSkillIds: displayDirectSkillIds.length > 0 ? displayDirectSkillIds : undefined,
+        skillPlacements,
         runtimeSkillIds: runtimeSkillFilter,
         allowAutomaticSkillRouting: shouldAllowAutomaticSkillRouting(
           continueAgentId,
@@ -1295,10 +1305,11 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         browserAnnotations,
       });
       if (sent && (sessionSkillIds.length > 0 || sessionKitIds.length > 0)) {
-        dispatch(clearActiveSkills());
+        const defaultSkillIds = agents.find(agent => agent.id === continueAgentId)?.skillIds ?? [];
+        dispatch(setActiveSkillIds(defaultSkillIds));
         dispatch(clearActiveKits());
         dispatch(setDraftKitIds({ draftKey: currentSession.id, kitIds: [] }));
-        dispatch(setDraftSkillIds({ draftKey: currentSession.id, skillIds: [] }));
+        dispatch(setDraftSkillIds({ draftKey: currentSession.id, skillIds: defaultSkillIds }));
       }
       return sent;
     } finally {

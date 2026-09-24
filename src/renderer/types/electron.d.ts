@@ -1041,6 +1041,7 @@ interface IElectronAPI {
       systemPrompt?: string;
       title?: string;
       activeSkillIds?: string[];
+      skillPlacements?: import('../../shared/cowork/skillPlacement').CoworkSkillPlacement[];
       runtimeSkillIds?: string[];
       allowAutomaticSkillRouting?: boolean;
       kitIds?: string[];
@@ -1066,6 +1067,7 @@ interface IElectronAPI {
       prompt: string;
       systemPrompt?: string;
       activeSkillIds?: string[];
+      skillPlacements?: import('../../shared/cowork/skillPlacement').CoworkSkillPlacement[];
       runtimeSkillIds?: string[];
       allowAutomaticSkillRouting?: boolean;
       kitIds?: string[];

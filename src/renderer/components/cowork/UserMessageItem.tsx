@@ -5,6 +5,10 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { hasGoalSettingMessageMetadata } from '../../../common/goalCommandDisplay';
 import type { CoworkImageAttachmentPreview } from '../../../shared/cowork/imageAttachments';
 import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
+import {
+  buildCoworkSkillPlacementSegments,
+  type CoworkSkillPlacement,
+} from '../../../shared/cowork/skillPlacement';
 import type { KitReference } from '../../../shared/kit/constants';
 import { copyTextToClipboard } from '../../services/clipboard';
 import { i18nService } from '../../services/i18n';
@@ -124,27 +128,30 @@ const ReEditButton: React.FC<{
 
 // ── UserMessageSkillBadges ───────────────────────────────────────────────────
 
+const UserMessageSkillBadge: React.FC<{ skill: Skill }> = ({ skill }) => {
+  const displayName = resolveInstalledSkillNameSync(skill);
+  const description = resolveInstalledSkillDescriptionSync(skillService.getLocalizedSkillDescription(
+    skill.id,
+    skill.name,
+    skill.description,
+    skill.descriptionZh,
+  ));
+  return (
+    <div
+      className="inline-flex h-7 max-w-[240px] shrink-0 items-center gap-1.5 rounded-md bg-primary-muted px-2.5 text-[13px] font-normal leading-none text-foreground"
+      title={description}
+    >
+      <SkillIcon className="h-3.5 w-3.5 shrink-0 text-primary" />
+      <span className="min-w-0 truncate">{displayName}</span>
+    </div>
+  );
+};
+
 const UserMessageSkillBadges: React.FC<{ skills: Skill[] }> = ({ skills }) => {
   if (skills.length === 0) return null;
-
   return (
     <div className="flex flex-wrap items-center gap-1.5">
-      {skills.map(skill => {
-        const displayName = resolveInstalledSkillNameSync(skill);
-        const description = resolveInstalledSkillDescriptionSync(skillService.getLocalizedSkillDescription(skill.id, skill.name, skill.description, skill.descriptionZh));
-        return (
-          <div
-            key={skill.skillKey}
-            className="inline-flex h-7 max-w-[240px] items-center gap-1.5 rounded-md bg-primary-muted px-2.5 text-[13px] font-normal leading-none text-foreground"
-            title={description}
-          >
-            <SkillIcon className="h-3.5 w-3.5 shrink-0 text-primary" />
-            <span className="min-w-0 truncate">
-              {displayName}
-            </span>
-          </div>
-        );
-      })}
+      {skills.map(skill => <UserMessageSkillBadge key={skill.skillKey} skill={skill} />)}
     </div>
   );
 };
@@ -222,6 +229,19 @@ const UserMessageItem: React.FC<{
   const messageSkills = messageSkillIds
     .map(id => skills.find(s => s.skillKey === id))
     .filter((s): s is NonNullable<typeof s> => s !== undefined);
+  const skillPlacements = Array.isArray(metadata?.skillPlacements)
+    ? metadata.skillPlacements.filter((placement): placement is CoworkSkillPlacement => (
+      Boolean(placement)
+      && typeof placement === 'object'
+      && typeof placement.skillId === 'string'
+      && typeof placement.offset === 'number'
+      && Number.isFinite(placement.offset)
+    ))
+    : [];
+  const skillById = new Map(messageSkills.map(skill => [skill.skillKey, skill]));
+  const orderedCapabilitySegments = buildCoworkSkillPlacementSegments(displayContent, skillPlacements)
+    .filter(segment => segment.kind === 'text' || skillById.has(segment.skillId));
+  const hasOrderedSkills = orderedCapabilitySegments.some(segment => segment.kind === 'skill');
   const metadataKitReferences = Array.isArray(metadata?.kitReferences) ? metadata.kitReferences : [];
   const messageKitIds = Array.isArray(metadata?.kitIds) ? metadata.kitIds : [];
   const messageKitReferences = metadataKitReferences.length > 0
@@ -288,7 +308,7 @@ const UserMessageItem: React.FC<{
                     />
                   </div>
                 )}
-                {hasCapabilityBadges && (
+                {hasCapabilityBadges && !hasOrderedSkills && (
                   <div className={(displayContent?.trim() || displayImageAttachments.length > 0) ? 'mb-2' : ''}>
                     <UserMessageCapabilityBadges
                       kitReferences={messageKitReferences}
@@ -296,7 +316,27 @@ const UserMessageItem: React.FC<{
                     />
                   </div>
                 )}
-                {displayContent?.trim() && (
+                {hasOrderedSkills && messageKitReferences.length > 0 && (
+                  <div className="mb-2 flex flex-wrap items-center gap-1.5">
+                    <UserMessageKitBadges kitReferences={messageKitReferences} />
+                  </div>
+                )}
+                {hasOrderedSkills && (
+                  <div className="flex flex-wrap items-center gap-1.5 whitespace-pre-wrap break-words">
+                    {orderedCapabilitySegments.map((segment, index) => {
+                      if (segment.kind === 'text') {
+                        return segment.text
+                          ? <span key={`text-${index}`}>{segment.text}</span>
+                          : null;
+                      }
+                      const skill = skillById.get(segment.skillId);
+                      return skill
+                        ? <UserMessageSkillBadge key={`skill-${segment.skillId}-${index}`} skill={skill} />
+                        : null;
+                    })}
+                  </div>
+                )}
+                {!hasOrderedSkills && displayContent?.trim() && (
                   <UserMessageContent
                     content={displayContent}
                     className="max-w-none"

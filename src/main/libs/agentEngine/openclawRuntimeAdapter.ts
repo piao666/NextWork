@@ -63,6 +63,7 @@ import {
 import {
   buildCoworkImageAttachmentPreviews,
   formatCoworkImageAttachmentLimit,
+  getCoworkImageAttachmentDiagnostics,
   validateCoworkImageAttachmentSize,
 } from '../../../shared/cowork/imageAttachments';
 import {
@@ -613,7 +614,7 @@ function normalizeSkillFilterKeys(
   skillIds: readonly string[] | undefined,
   resolveSkillFilterKeys?: (ids: readonly string[]) => string[],
 ): string[] | undefined {
-  if (!skillIds?.length) return undefined;
+  if (skillIds === undefined) return undefined;
 
   const requested = Array.from(new Set(
     skillIds.map(rawId => rawId.trim()).filter(skillId => skillId && skillId !== SkillCatalog.Id),
@@ -622,7 +623,7 @@ function normalizeSkillFilterKeys(
   const normalized = Array.from(new Set(
     resolved.map(skillId => skillId.trim()).filter(skillId => skillId && skillId !== SkillCatalog.Id),
   ));
-  return normalized.length > 0 ? normalized : undefined;
+  return normalized;
 }
 
 const getGeneratedSkillCatalogDirectory = (): string => path.resolve(
@@ -717,6 +718,51 @@ const getHistoryToolArguments = (value: Record<string, unknown>): unknown => {
     }
   }
   return undefined;
+};
+
+type CurrentTurnHistoryToolCall = {
+  toolCallId: string;
+  toolName: string;
+  args: unknown;
+};
+
+const collectCurrentTurnHistoryToolCalls = (
+  historyMessages: unknown[],
+): CurrentTurnHistoryToolCall[] => {
+  let lastUserIndex = -1;
+  for (let index = historyMessages.length - 1; index >= 0; index--) {
+    const message = historyMessages[index];
+    if (isRecord(message) && message.role === 'user') {
+      lastUserIndex = index;
+      break;
+    }
+  }
+
+  const calls: CurrentTurnHistoryToolCall[] = [];
+  const seenToolCallIds = new Set<string>();
+  for (let index = lastUserIndex + 1; index < historyMessages.length; index++) {
+    const message = historyMessages[index];
+    if (!isRecord(message) || message.role !== 'assistant' || !Array.isArray(message.content)) {
+      continue;
+    }
+    for (const block of message.content) {
+      if (!isRecord(block)) continue;
+      const blockType = typeof block.type === 'string' ? block.type.trim() : '';
+      if (blockType !== 'toolCall' && blockType !== 'tool_call' && blockType !== 'tool_use') {
+        continue;
+      }
+      const toolCallId = getHistoryToolCallId(block);
+      const toolName = getHistoryToolName(block);
+      if (!toolCallId || !toolName || seenToolCallIds.has(toolCallId)) continue;
+      seenToolCallIds.add(toolCallId);
+      calls.push({
+        toolCallId,
+        toolName,
+        args: getHistoryToolArguments(block),
+      });
+    }
+  }
+  return calls;
 };
 
 const collectGeneratedSkillCatalogReadIds = (messages: unknown[]): Set<string> => {
@@ -978,6 +1024,7 @@ type RunTurnOptions = {
   skillIds?: string[];
   allowAutomaticSkillRouting?: boolean;
   messageSkillIds?: string[];
+  skillPlacements?: import('../../../shared/cowork/skillPlacement').CoworkSkillPlacement[];
   kitIds?: string[];
   kitReferences?: KitReference[];
   resolvedKitCapabilities?: ResolvedKitCapabilities;
@@ -5260,6 +5307,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       skillIds: options.skillIds,
       allowAutomaticSkillRouting: options.allowAutomaticSkillRouting,
       messageSkillIds: options.messageSkillIds,
+      skillPlacements: options.skillPlacements,
       kitIds: options.kitIds,
       kitReferences: options.kitReferences,
       resolvedKitCapabilities: options.resolvedKitCapabilities,
@@ -5285,6 +5333,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       skillIds: options.skillIds,
       allowAutomaticSkillRouting: options.allowAutomaticSkillRouting,
       messageSkillIds: options.messageSkillIds,
+      skillPlacements: options.skillPlacements,
       kitIds: options.kitIds,
       kitReferences: options.kitReferences,
       resolvedKitCapabilities: options.resolvedKitCapabilities,
@@ -6216,6 +6265,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       const goalSettingMetadata = buildGoalSettingMessageMetadata(prompt);
       const metadata = (
         messageSkillIds?.length
+        || options.skillPlacements?.length
         || options.kitIds?.length
         || imageAttachmentPreviews?.length
         || options.selectedTextSnippets?.length
@@ -6225,6 +6275,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         ? {
           ...goalSettingMetadata,
           ...(messageSkillIds?.length ? { skillIds: messageSkillIds } : {}),
+          ...(options.skillPlacements?.length ? { skillPlacements: options.skillPlacements } : {}),
           ...(options.kitIds?.length ? {
             kitIds: options.kitIds,
             ...(options.kitReferences?.length ? { kitReferences: options.kitReferences } : {}),
@@ -7133,8 +7184,7 @@ this.logAssistantModelLabel(
     try {
       console.log('[OpenClawRuntime] chat.send params:', { sessionKey, messageLength: outboundMessage.length, runId });
       console.log('[OpenClawRuntime] chat.send imageAttachments diagnosis:', {
-        hasImageAttachments: !!options.imageAttachments,
-        imageAttachmentsCount: options.imageAttachments?.length ?? 0,
+        ...getCoworkImageAttachmentDiagnostics(options.imageAttachments),
         imageAttachmentsDetail: options.imageAttachments?.map(img => ({
           name: img.name,
           mimeType: img.mimeType,
@@ -8332,10 +8382,11 @@ this.logAssistantModelLabel(
     turn: ActiveTurn,
     historyMessages: unknown[],
   ): void {
-    this.syncBackfillableToolsFromHistory(sessionId, turn, historyMessages);
     collectGeneratedSkillCatalogReadIds(historyMessages).forEach(toolCallId => (
       turn.generatedSkillCatalogReadToolCallIds.add(toolCallId)
     ));
+    this.syncVisibleToolUsesFromHistory(sessionId, turn, historyMessages);
+    this.syncBackfillableToolsFromHistory(sessionId, turn, historyMessages);
 
     for (const msg of historyMessages) {
       if (!isRecord(msg)) continue;
@@ -8402,6 +8453,65 @@ this.logAssistantModelLabel(
         `toolCallId=${msgToolCallId}`,
         `len=${text.length}`,
         `prevLen=${existingText.length}`,
+      );
+    }
+  }
+
+  private syncVisibleToolUsesFromHistory(
+    sessionId: string,
+    turn: ActiveTurn,
+    historyMessages: unknown[],
+  ): void {
+    const calls = collectCurrentTurnHistoryToolCalls(historyMessages);
+    if (calls.length === 0) return;
+
+    const session = this.store.getSession(sessionId);
+    const existingToolUseIds = new Map<string, string>();
+    for (const message of session?.messages ?? []) {
+      if (message.type !== 'tool_use' || !isRecord(message.metadata)) continue;
+      const toolUseId = typeof message.metadata.toolUseId === 'string'
+        ? message.metadata.toolUseId.trim()
+        : '';
+      if (toolUseId) existingToolUseIds.set(toolUseId, message.id);
+    }
+
+    for (const call of calls) {
+      if (turn.generatedSkillCatalogReadToolCallIds.has(call.toolCallId)) continue;
+      if (isContextMaintenanceToolEvent({ name: call.toolName, args: call.args })) {
+        turn.contextMaintenanceToolCallIds.add(call.toolCallId);
+        continue;
+      }
+      if (turn.planMode && shouldSuppressPlanModeToolEvent(call.toolName, call.args)) {
+        (turn.planModeSuppressedToolCallIds ??= new Set()).add(call.toolCallId);
+        continue;
+      }
+
+      const knownMessageId = turn.toolUseMessageIdByToolCallId.get(call.toolCallId)
+        ?? existingToolUseIds.get(call.toolCallId);
+      if (knownMessageId) {
+        turn.toolUseMessageIdByToolCallId.set(call.toolCallId, knownMessageId);
+        continue;
+      }
+
+      const toolUseMessage = this.store.addMessage(sessionId, {
+        type: 'tool_use',
+        content: `Using tool: ${call.toolName}`,
+        metadata: {
+          toolName: call.toolName,
+          toolInput: toToolInputRecord(call.args),
+          toolUseId: call.toolCallId,
+          isStreaming: false,
+          isFinal: true,
+        },
+      });
+      turn.toolUseMessageIdByToolCallId.set(call.toolCallId, toolUseMessage.id);
+      existingToolUseIds.set(call.toolCallId, toolUseMessage.id);
+      this.emit('message', sessionId, toolUseMessage);
+      console.debug(
+        '[OpenClawRuntime] backfilled a missing visible tool call from chat history.',
+        `sessionId=${sessionId}`,
+        `toolCallId=${call.toolCallId}`,
+        `toolName=${call.toolName}`,
       );
     }
   }
@@ -15264,7 +15374,11 @@ this.logAssistantModelLabel(
       }, OpenClawRuntimeAdapter.GATEWAY_PREWARM_ABORT_POLL_MS);
 
       try {
-        await this.continueSession(session.id, 'ping', { skipInitialUserMessage: true, isPrewarmTurn: true });
+        await this.continueSession(session.id, 'ping', {
+          skipInitialUserMessage: true,
+          isPrewarmTurn: true,
+          skillIds: [],
+        });
       } finally {
         clearInterval(abortTimer);
         // If the model answered before the guard fired, the turn already ended

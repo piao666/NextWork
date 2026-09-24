@@ -2184,8 +2184,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkErrorEngineNotReady: 'AI 引擎正在启动中，请稍等几秒后重试。',
     coworkErrorUnknown: '任务执行出错，请重试。如果问题持续出现，请检查模型配置。',
     // 引擎的通用 LLM 失败兜底（"LLM request failed." 及其变体）本身不带原因，
-    // 客户端无法判定具体是断网、超时还是别的，统一给这句可执行的中文文案。
-    coworkErrorModelRequestFailed: '模型请求失败，请检查网络后重试。',
+    // 客户端无法判定具体是断网、超时还是其他错误，因此不把它归因为网络问题。
+    coworkErrorModelRequestFailed: '模型请求失败，请重试。如果问题持续出现，请查看技术详情或检查模型配置。',
     coworkErrorToolLoopBlocked: '模型重复调用了同一工具，任务已停止以避免无效循环。请重试或换一种说法。',
     coworkErrorSessionFileLocked: '检测到该对话仍有任务在执行，暂时无法发送新消息。任务完成后将自动恢复。',
     coworkErrorTechnicalDetails: '技术详情',
@@ -6247,7 +6247,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkErrorEngineNotReady: 'AI engine is starting up. Please wait a few seconds and try again.',
     coworkErrorUnknown:
       'Task failed due to an unexpected error. Please retry. If the issue persists, check your model configuration.',
-    coworkErrorModelRequestFailed: 'Model request failed. Please check your network and try again.',
+    coworkErrorModelRequestFailed:
+      'Model request failed. Please retry. If the issue persists, review the technical details or check your model configuration.',
     coworkErrorToolLoopBlocked: 'The model repeatedly called the same tool, so the task was stopped to prevent a loop. Retry or rephrase the request.',
     coworkErrorSessionFileLocked: 'A task is still running in this conversation. New messages are temporarily unavailable and will be restored automatically when the task finishes.',
     coworkErrorTechnicalDetails: 'Technical details',
@@ -6486,7 +6487,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     mcpServers: 'MCP',
     // Skills & Connectors (merged page)
     connectors: 'Connectors',
-    skillsAndConnectors: 'Skills · Connectors · Expert Kits',
+    skillsAndConnectors: 'Skills · Connectors · Kits',
     // Sites
     // Library
     librarySidebarTitle: 'Library',

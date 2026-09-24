@@ -1,0 +1,63 @@
+diff --git a/src/agents/embedded-agent-subscribe.handlers.tools.progress.ts b/src/agents/embedded-agent-subscribe.handlers.tools.progress.ts
+--- a/src/agents/embedded-agent-subscribe.handlers.tools.progress.ts
++++ b/src/agents/embedded-agent-subscribe.handlers.tools.progress.ts
+@@ -9,6 +9,7 @@ import {
+   type AgentItemEventData,
+ } from "../infra/agent-activity-events.js";
+ import { emitAgentEvent } from "../infra/agent-events.js";
++import { markDiagnosticRunProgress } from "../logging/diagnostic-run-activity.js";
+ import { extractLiveExecOutput } from "./embedded-agent-subscribe.handlers.tools.results.js";
+ import {
+   buildCommandItemId,
+@@ -71,6 +72,11 @@ export function handleToolExecutionUpdate(
+ ) {
+   const toolName = normalizeToolPolicyName(evt.toolName);
+   const toolCallId = evt.toolCallId;
++  markDiagnosticRunProgress({
++    runId: ctx.params.runId,
++    sessionKey: ctx.params.sessionKey,
++    reason: "tool_call:stream_progress",
++  });
+   const hideFromChannelProgress = evt.hideFromChannelProgress === true;
+   const partial = evt.partialResult;
+   const sanitized = sanitizeToolResult(partial);
+diff --git a/src/agents/embedded-agent-subscribe.handlers.tools.test.ts b/src/agents/embedded-agent-subscribe.handlers.tools.test.ts
+--- a/src/agents/embedded-agent-subscribe.handlers.tools.test.ts
++++ b/src/agents/embedded-agent-subscribe.handlers.tools.test.ts
+@@ -8,6 +8,10 @@ import {
+   onAgentEvent as registerAgentEventListener,
+   resetAgentEventsForTest,
+ } from "../infra/agent-events.js";
++import {
++  getDiagnosticSessionActivitySnapshot,
++  resetDiagnosticRunActivityForTest,
++} from "../logging/diagnostic-run-activity.js";
+ import { setActivePluginRegistry } from "../plugins/runtime.js";
+ import { createChannelTestPluginBase, createTestRegistry } from "../test-utils/channel-plugins.js";
+ import { createTestAdmittedRunContext } from "./admitted-run-context.test-support.js";
+@@ -3205,6 +3209,25 @@ describe("handleToolExecutionEnd exec approval prompts", () => {
+ });
+
+ describe("handleToolExecutionEnd derived tool events", () => {
++  it("records streamed tool updates as diagnostic run progress", () => {
++    resetDiagnosticRunActivityForTest();
++    const { ctx } = createTestContext();
++
++    updateTool(ctx, {
++      toolName: "custom_fetcher",
++      toolCallId: "tool-diagnostic-progress",
++      partialResult: { status: "polling" },
++    });
++
++    expect(
++      getDiagnosticSessionActivitySnapshot({
++        sessionId: ctx.params.sessionId,
++        sessionKey: ctx.params.sessionKey,
++      }),
++    ).toMatchObject({ lastProgressReason: "tool_call:stream_progress" });
++    resetDiagnosticRunActivityForTest();
++  });
++
+   it("surfaces typed public tool progress for any non-exec tool", () => {
+     resetAgentEventsForTest();
+     const events: Array<{ stream?: string; data?: Record<string, unknown> }> = [];

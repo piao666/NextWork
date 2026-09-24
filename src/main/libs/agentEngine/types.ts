@@ -9,6 +9,7 @@ import type { CoworkActivityEvent } from '../../../shared/cowork/constants';
 import type { CoworkGoal } from '../../../shared/cowork/goal';
 import type { CoworkImageAttachmentPayload } from '../../../shared/cowork/imageAttachments';
 import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
+import type { CoworkSkillPlacement } from '../../../shared/cowork/skillPlacement';
 import type { CoworkSteerResponse } from '../../../shared/cowork/steer';
 import type {
   KitReference,
@@ -114,6 +115,7 @@ export type CoworkStartOptions = {
   skillIds?: string[];
   allowAutomaticSkillRouting?: boolean;
   messageSkillIds?: string[];
+  skillPlacements?: CoworkSkillPlacement[];
   kitIds?: string[];
   kitReferences?: KitReference[];
   resolvedKitCapabilities?: ResolvedKitCapabilities;
@@ -149,6 +151,7 @@ export type CoworkContinueOptions = {
   skillIds?: string[];
   allowAutomaticSkillRouting?: boolean;
   messageSkillIds?: string[];
+  skillPlacements?: CoworkSkillPlacement[];
   kitIds?: string[];
   kitReferences?: KitReference[];
   resolvedKitCapabilities?: ResolvedKitCapabilities;

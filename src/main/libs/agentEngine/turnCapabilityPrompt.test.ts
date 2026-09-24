@@ -190,6 +190,10 @@ describe('buildTurnCapabilityPrompt', () => {
     expect(prompt).toContain('直接使用 `browser` 搜索');
     expect(prompt).toContain('不要改用 `web_fetch` 请求搜索引擎');
     expect(prompt).toContain('只有已经获得明确目标 URL 且只需读取静态内容时，才优先使用 `web_fetch`');
+    expect(prompt).toContain('复杂研究不得停在搜索摘要');
+    expect(prompt).toContain('必须继续用 `web_fetch` 或 `browser` 读取足以支撑核心结论的正文');
+    expect(prompt).toContain('关键数字、排名、日期和结论必须与具体正文证据及 URL 对应');
+    expect(prompt).toContain('产物都要保留可点击来源 URL');
     expect(prompt).toContain('`web-search` Skill 仅作为最后兜底');
     expect(prompt).not.toContain('内置 `web_search` 当前已禁用');
   });
@@ -204,6 +208,7 @@ describe('buildTurnCapabilityPrompt', () => {
     expect(prompt).toContain('从 `INDEX.md` 定位并读取 `weather` Skill');
     expect(prompt).toContain('不要扫描其他目录或搜索 Skill 文件');
     expect(prompt).toContain('不要调用 `web_search` 或 `web_fetch`');
+    expect(prompt).toContain('最终回答注明实际使用的天气数据服务');
     expect(prompt).not.toContain('## 网络搜索');
   });
 
@@ -224,10 +229,10 @@ describe('buildTurnCapabilityPrompt', () => {
   });
 
   test('does not use capability regexes to select a Skill', () => {
-    expect(resolveTurnSkillIds({ prompt: '今天天气怎么样', skillIds: [] })).toBeUndefined();
+    expect(resolveTurnSkillIds({ prompt: '今天天气怎么样', skillIds: [] })).toEqual([]);
     expect(resolveTurnSkillIds({ prompt: '杭州明天气温多少' })).toBeUndefined();
     expect(resolveTurnSkillIds({ prompt: '今天天气怎么样', skillIds: ['docx'] })).toEqual(['docx']);
-    expect(resolveTurnSkillIds({ prompt: '解释一下光合作用', skillIds: [] })).toBeUndefined();
+    expect(resolveTurnSkillIds({ prompt: '解释一下光合作用', skillIds: [] })).toEqual([]);
     expect(resolveTurnSkillIds({ prompt: '制作文档', skillIds: [' docx ', 'docx', ''] })).toEqual(['docx']);
   });
 

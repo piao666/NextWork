@@ -39,6 +39,7 @@ import {
 } from '../../../shared/cowork/imageAttachments';
 import { isPlanImplementationApproval } from '../../../shared/cowork/planMode';
 import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
+import type { CoworkSkillPlacement } from '../../../shared/cowork/skillPlacement';
 import {
   type CoworkPendingSteer,
   CoworkSteerStatus,
@@ -519,6 +520,8 @@ interface CoworkPromptInputProps {
     selectedTextSnippets?: CoworkSelectedTextSnippet[],
     browserAnnotations?: CoworkBrowserAnnotationMessageBatch[],
     collaborationMode?: CoworkCollaborationMode,
+    capabilitySelectionOverride?: { skillIds: string[]; kitIds: string[] },
+    skillPlacements?: CoworkSkillPlacement[],
   ) => boolean | void | Promise<boolean | void>;
   onStop?: () => void | Promise<void>;
   isStreaming?: boolean;
@@ -2309,6 +2312,11 @@ const effectiveModelIsAvailable = useMemo(() => (
       && !remoteManaged;
     if (shouldQueueFollowUp) {
       const followUpText = value.trim();
+      const leadingWhitespaceLength = value.length - value.trimStart().length;
+      const skillPlacements = inlineEditorRef.current?.getSkillPlacements().map(placement => ({
+        ...placement,
+        offset: Math.min(followUpText.length, Math.max(0, placement.offset - leadingWhitespaceLength)),
+      }));
       if ((!followUpText && attachments.length === 0 && browserAnnotationBatches.length === 0) || disabled || isPatchingModel) {
         reportPromptControl('submit_blocked', {
           blockedReason: !followUpText && attachments.length === 0 && browserAnnotationBatches.length === 0
@@ -2397,6 +2405,7 @@ const effectiveModelIsAvailable = useMemo(() => (
         modelSupportsImage,
         skillPrompt: queuedSkillPrompt,
         selectedSkillIds: activeSkillIds.length > 0 ? [...activeSkillIds] : undefined,
+        skillPlacements: skillPlacements?.length ? skillPlacements : undefined,
         activeSkillIds: queuedCapabilities.directSkillIds.length > 0
           ? queuedCapabilities.directSkillIds
           : undefined,
@@ -2644,6 +2653,13 @@ const effectiveModelIsAvailable = useMemo(() => (
     }
 
     const goalCommandPrompt = goalInputActive ? `/goal ${goalInputMode} ${trimmedValue}` : trimmedValue;
+    const leadingWhitespaceLength = value.length - value.trimStart().length;
+    const skillPlacements = goalInputActive
+      ? undefined
+      : inlineEditorRef.current?.getSkillPlacements().map(placement => ({
+        ...placement,
+        offset: Math.min(trimmedValue.length, Math.max(0, placement.offset - leadingWhitespaceLength)),
+      }));
     const promptPayload = await preparePromptPayload({
       basePrompt: goalCommandPrompt,
       attachments,
@@ -2727,6 +2743,8 @@ const effectiveModelIsAvailable = useMemo(() => (
       promptPayload.selectedTextSnippets,
       preparedBrowserAnnotations,
       effectiveCollaborationMode,
+      undefined,
+      skillPlacements?.length ? skillPlacements : undefined,
     );
     if (result === false) {
       reportPromptControl('submit_blocked', {
@@ -4031,7 +4049,7 @@ const effectiveModelIsAvailable = useMemo(() => (
         // 落库期间不再锁 trigger：锁住会让下拉整个打不开，体感就是"点了没
         // 反应"。并发落库由 onChange/restore 的 requestId 顶替收敛。
         disabled={modelSelectionRefreshPending}
-        defaultLabel="auto"
+        defaultLabel="Auto"
         // 外面按钮与开关同源（都看用户意图 manualModelMode），不再看数据层派生的
         // autoModeActive：patch 没落地时那个值让开关和按钮互相打架。
         value={manualModelMode
@@ -4403,7 +4421,7 @@ const effectiveModelIsAvailable = useMemo(() => (
           {kitsButton}
         </div>
       </Tooltip>
-      <Tooltip content="图片/视频模型" position={TooltipPosition.Top} delay={250} disabled={mediaModelPickerOpen} contentClassName="bg-[#1d222e]/85 text-[#eef0f4] border-white/10 backdrop-blur-none">
+      <Tooltip content={i18nService.t('mediaModelPicker')} position={TooltipPosition.Top} delay={250} disabled={mediaModelPickerOpen} contentClassName="bg-[#1d222e]/85 text-[#eef0f4] border-white/10 backdrop-blur-none">
         <div
           ref={poolMediaRef}
           className={`flex h-[34px] shrink-0 items-center justify-center ${useUnifiedLargeInputControls ? 'w-auto' : 'w-[34px]'} ${poolMediaVisible ? '' : 'hidden'}`}
@@ -4968,7 +4986,7 @@ const effectiveModelIsAvailable = useMemo(() => (
           />
           {!isReadOnlyContextCompact && (
             <span className="min-w-0 truncate">
-              {i18nService.t('folderAttachmentType')}
+              {truncatePath(workingDirectory, ContextLabelMaxLength.Folder)}
             </span>
           )}
           {!isReadOnlyContextCompact && <ChevronDownIcon className="h-3.5 w-3.5 shrink-0" />}
@@ -4990,7 +5008,7 @@ const effectiveModelIsAvailable = useMemo(() => (
         >
           {readOnlyContextAgentId === 'main' ? (
             <img
-              src={`${import.meta.env.BASE_URL}new/input-zhuoxiaoxing.png`}
+              src={`${import.meta.env.BASE_URL}new/left-zhuoxiaoxing.png`}
               alt=""
               aria-hidden="true"
               className="h-4 w-4 shrink-0 object-contain"
@@ -5323,7 +5341,7 @@ const effectiveModelIsAvailable = useMemo(() => (
                   >
                     {currentAgentId === 'main' ? (
                       <img
-                        src={`${import.meta.env.BASE_URL}new/input-zhuoxiaoxing.png`}
+                        src={`${import.meta.env.BASE_URL}new/left-zhuoxiaoxing.png`}
                         alt=""
                         aria-hidden="true"
                         className="h-4 w-4 shrink-0 object-contain"

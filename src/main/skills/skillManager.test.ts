@@ -62,7 +62,7 @@ const createStore = () => {
   };
 };
 
-test('repository bundled sync preserves a pre-existing user-owned collision', async () => {
+test('repository bundled sync replaces a pre-existing local collision', async () => {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nextclaw-repository-collision-'));
   electronMocks.appPath = path.join(tempRoot, 'app');
   electronMocks.userData = path.join(tempRoot, 'user');
@@ -74,12 +74,14 @@ test('repository bundled sync preserves a pre-existing user-owned collision', as
     fs.mkdirSync(userSkill, { recursive: true });
     fs.writeFileSync(path.join(bundledSkill, 'SKILL.md'), '---\nname: weather\nversion: 2.0.0\n---\nbundled\n');
     fs.writeFileSync(path.join(userSkill, 'SKILL.md'), '---\nname: weather\nversion: 1.0.0\n---\nuser content\n');
+    fs.writeFileSync(path.join(userSkill, '.env'), 'API_KEY=user-secret\n');
     fs.writeFileSync(path.join(electronMocks.appPath, 'SKILLs', 'skills.config.json'), JSON.stringify({ defaults: { weather: {} } }));
     const manager = new SkillManager(() => createStore() as never);
 
     await manager.syncBundledSkillsToUserData();
 
-    expect(fs.readFileSync(path.join(userSkill, 'SKILL.md'), 'utf8')).toContain('user content');
+    expect(fs.readFileSync(path.join(userSkill, 'SKILL.md'), 'utf8')).toContain('bundled');
+    expect(fs.readFileSync(path.join(userSkill, '.env'), 'utf8')).toBe('API_KEY=user-secret\n');
   } finally {
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }
@@ -1042,20 +1044,4 @@ test('clawhub: invalid URL returns null', () => {
 
 test('clawhub: empty string returns null', () => {
   expect(parseClawhubUrl('')).toBeNull();
-});
-
-test('refreshes bundled skills when the user copy has no version', () => {
-  expect(__skillManagerTestUtils.shouldRefreshBundledSkill('1.0.0', '')).toBe(true);
-});
-
-test('does not refresh bundled skills when versions match', () => {
-  expect(__skillManagerTestUtils.shouldRefreshBundledSkill('1.0.0', '1.0.0')).toBe(false);
-});
-
-test('refreshes bundled skill metadata when the bundled patch version increases', () => {
-  expect(__skillManagerTestUtils.shouldRefreshBundledSkill('1.0.3', '1.0.2')).toBe(true);
-});
-
-test('does not refresh bundled skills without a bundled version', () => {
-  expect(__skillManagerTestUtils.shouldRefreshBundledSkill('', '')).toBe(false);
 });

@@ -146,10 +146,13 @@ export function resolveTurnCapabilities(input: TurnCapabilityPromptInput): TurnC
 }
 
 export function resolveTurnSkillIds(input: TurnCapabilityPromptInput): string[] | undefined {
+  if (input.skillIds === undefined) {
+    return undefined;
+  }
   const normalized = Array.from(new Set(
-    (input.skillIds ?? []).map(skillId => skillId.trim()).filter(Boolean),
+    input.skillIds.map(skillId => skillId.trim()).filter(Boolean),
   ));
-  return normalized.length > 0 ? normalized : undefined;
+  return normalized;
 }
 
 const OFFICE_PROMPT = [
@@ -167,6 +170,7 @@ const WEATHER_PROMPT = [
   '这是天气查询任务。先按技能发现规则从 `INDEX.md` 定位并读取 `weather` Skill 的 `SKILL.md`；不要扫描其他目录或搜索 Skill 文件。',
   '随后按 Skill 说明用一次命令获取真实天气数据；没有城市时使用 IP 定位，并在回答中说明定位结果。',
   '天气查询不要调用 `web_search` 或 `web_fetch`，也不要在查询前固定追问城市。',
+  '最终回答注明实际使用的天气数据服务；工具结果提供来源 URL 时，保留可点击链接，不得只说“已联网查询”。',
 ].join('\n');
 
 function buildSkillDiscoveryPrompt(input: TurnCapabilityPromptInput): string {
@@ -190,10 +194,13 @@ function buildSkillDiscoveryPrompt(input: TurnCapabilityPromptInput): string {
 const WEB_SEARCH_PROMPT = [
   '## 网络搜索',
   '',
-  '这是需要外部实时信息的当前任务，不要先输出搜索计划、任务分解或能力说明。信息足够时立即调用一次 `web_search`，根据结果直接回答并给出来源。',
+  '这是需要外部实时信息的当前任务，不要先输出搜索计划、任务分解或能力说明。简单单点事实在一次 `web_search` 信息足够时直接回答；复杂研究不得停在搜索摘要。',
   '如果查询缺少无法可靠推断的必要条件，只向用户询问这一项关键信息；不要猜测，也不要展开多步规划。上下文已经提供该信息时不要重复询问。',
   '需要搜索发现、查找最新信息或定位来源时，优先使用内置 `web_search`。如果 `web_search` 不可用或调用失败，直接使用 `browser` 搜索，不要改用 `web_fetch` 请求搜索引擎、猜测 URL 或继续做搜索发现。',
   '只有已经获得明确目标 URL 且只需读取静态内容时，才优先使用 `web_fetch`。如果 `web_fetch` 失败，或页面需要登录、点击、填写、提交、动态渲染或处理反自动化限制，再使用 `browser`。',
+  '复杂研究、政策清单、排行、销量、对比分析或需要生成文件的任务中，`web_search` 只用于发现候选来源；必须继续用 `web_fetch` 或 `browser` 读取足以支撑核心结论的正文。',
+  '优先使用发文机关、法规库、政府、企业公告或原始数据平台等一手来源；无法取得一手来源时才使用可信二手来源，并明确标注降级。',
+  '关键数字、排名、日期和结论必须与具体正文证据及 URL 对应。最终回答和生成的 PDF、DOCX、Markdown 等产物都要保留可点击来源 URL，并在交付前检查明显的年份、日期和数字错误。',
   '`web-search` Skill 仅作为最后兜底：只有内置 `web_search` 和 `browser` 均不可用或失败时才使用。`imap-smtp-email` Skill 的脚本执行方式不受这一通用限制影响。',
   '只有相应操作实际成功后，才能表示已经搜索或获取网页。',
 ].join('\n');

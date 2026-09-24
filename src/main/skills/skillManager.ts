@@ -7,6 +7,7 @@ import yaml from 'js-yaml';
 import path from 'path';
 
 import { ComputerUseSkillId } from '../../shared/computerUse/constants';
+import type { TurnSkillIndexEntry } from '../../shared/skillRouting';
 import { SkillCatalog } from '../../shared/skills/constants';
 import { isComputerUseKitInstalled } from '../computerUse/computerUseKit';
 import { cpRecursiveAsync, cpRecursiveSync } from '../fsCompat';
@@ -845,14 +846,6 @@ const compareVersions = (a: string, b: string): number => {
   }
   return 0;
 };
-
-const shouldRefreshBundledSkill = (
-  bundledVersion: string,
-  targetVersion: string,
-): boolean => (
-  Boolean(bundledVersion)
-  && compareVersions(bundledVersion, targetVersion || '0.0.0') > 0
-);
 
 const resolveWithin = (root: string, target: string): string => {
   const resolvedRoot = path.resolve(root);
@@ -1768,59 +1761,6 @@ const parseGithubTreeOrBlobUrl = (source: string): NormalizedGitSource | null =>
   }
 };
 
-const isWebSearchSkillBroken = (skillRoot: string): boolean => {
-  const startServerScript = path.join(skillRoot, 'scripts', 'start-server.sh');
-  const searchScript = path.join(skillRoot, 'scripts', 'search.sh');
-  const serverEntry = path.join(skillRoot, 'dist', 'server', 'index.js');
-  const requiredPaths = [
-    startServerScript,
-    searchScript,
-    serverEntry,
-    path.join(skillRoot, 'node_modules', 'iconv-lite', 'encodings', 'index.js'),
-  ];
-
-  if (requiredPaths.some(requiredPath => !fs.existsSync(requiredPath))) {
-    return true;
-  }
-
-  try {
-    const startScript = fs.readFileSync(startServerScript, 'utf-8');
-    const searchScriptContent = fs.readFileSync(searchScript, 'utf-8');
-    const serverEntryContent = fs.readFileSync(serverEntry, 'utf-8');
-    if (!startScript.includes('WEB_SEARCH_FORCE_REPAIR')) {
-      return true;
-    }
-    if (!startScript.includes('detect_healthy_bridge_server')) {
-      return true;
-    }
-    if (!searchScriptContent.includes('ACTIVE_SERVER_URL')) {
-      return true;
-    }
-    if (!searchScriptContent.includes('try_switch_to_local_server')) {
-      return true;
-    }
-    if (!searchScriptContent.includes('build_search_payload')) {
-      return true;
-    }
-    if (!searchScriptContent.includes('@query_file')) {
-      return true;
-    }
-    if (!serverEntryContent.includes('decodeJsonRequestBody')) {
-      return true;
-    }
-    if (!serverEntryContent.includes("TextDecoder('gb18030'")) {
-      return true;
-    }
-    if (serverEntryContent.includes('scoreDecodedJsonText') && serverEntryContent.includes('Request body decoded using gb18030 (score')) {
-      return true;
-    }
-  } catch {
-    return true;
-  }
-
-  return false;
-};
-
 export class SkillManager {
   private watchers: fs.FSWatcher[] = [];
   private notifyTimer: NodeJS.Timeout | null = null;
@@ -1852,6 +1792,7 @@ export class SkillManager {
   );
   private skillCatalogEntryCount = 0;
   private skillCatalogSkillKeys: string[] = [];
+  private skillCatalogIndexEntries: TurnSkillIndexEntry[] = [];
 
   constructor(private getStore: () => SqliteStore) {
     try {
@@ -1986,6 +1927,7 @@ export class SkillManager {
     const result = writeSkillCatalog(generatedRoot, entries);
     this.skillCatalogEntryCount = result.count;
     this.skillCatalogSkillKeys = result.skillKeys;
+    this.skillCatalogIndexEntries = result.indexEntries;
     if (result.changed) {
       console.log(`[SkillCatalog] Updated catalog with ${result.count} visible skills.`);
     }
@@ -2030,6 +1972,15 @@ export class SkillManager {
 
   getSkillCatalogSkillKeys(): string[] {
     return [...this.skillCatalogSkillKeys];
+  }
+
+  /**
+   * Return the same deduplicated, model-visible index that is written to
+   * skill-catalog/INDEX.md. This includes local, user/marketplace, and
+   * OpenClaw-only entries after the gateway status refresh.
+   */
+  getSkillCatalogIndexEntries(): TurnSkillIndexEntry[] {
+    return this.skillCatalogIndexEntries.map(entry => ({ ...entry }));
   }
 
   resolveSkillKeys(ids: readonly string[]): string[] {
@@ -2133,91 +2084,85 @@ export class SkillManager {
         const identity = readSkillDirIdentity(dir);
         const id = canonicalSkillKey(identity.skillKey, sourceId);
         const enabled = state[id]?.enabled ?? bundledDefaults?.[id]?.enabled ?? true;
-        if (!enabled || !isSkillEligibleForDefaultMaterialization(dir, skillEnv, hasAvailableCommand)) {
+        const targetDir = path.join(userRoot, id);
+        const targetExists = fs.existsSync(targetDir);
+        if ((!enabled && !targetExists) || !isSkillEligibleForDefaultMaterialization(dir, skillEnv, hasAvailableCommand)) {
           console.log(`[skills] Skipping ineligible repository skill "${id}"`);
           continue;
         }
-        const targetDir = path.join(userRoot, id);
-        const targetExists = fs.existsSync(targetDir);
+        const sourceFingerprint = fingerprintSkillDirectory(dir, REPOSITORY_MANAGED_IGNORED_FILES);
         const targetFingerprint = targetExists
           ? fingerprintSkillDirectory(targetDir, REPOSITORY_MANAGED_IGNORED_FILES)
           : null;
-        const targetIsManagedAndUnchanged = targetFingerprint !== null
-          && previousState[id]?.fingerprint === targetFingerprint;
-
-        if (targetExists && !targetIsManagedAndUnchanged) continue;
-
-
-        // Check if skill needs repair
-        let shouldRepair = false;
-        let needsCleanCopy = false;
-        if (targetExists) {
-          // Version-based update: if bundled has a version and it's newer, force update
-          const bundledVer = this.getSkillVersion(dir);
-          if (shouldRefreshBundledSkill(bundledVer, this.getSkillVersion(targetDir))) {
-            shouldRepair = true;
-            needsCleanCopy = true;
-          }
-          // web-search has specific broken checks
-          else if (id === 'web-search' && isWebSearchSkillBroken(targetDir)) {
-            shouldRepair = true;
-          }
-          // Generic check: if bundled has node_modules but target doesn't, repair it
-          else if (!this.isSkillRuntimeHealthy(targetDir, dir)) {
-            shouldRepair = true;
-          }
-        }
-
-        if (targetExists && !shouldRepair) {
-          nextState[id] = { fingerprint: targetFingerprint! };
+        if (targetFingerprint === sourceFingerprint) {
+          nextState[id] = { fingerprint: sourceFingerprint };
           continue;
         }
+
+        // Repository-bundled skills are product code. Keep their deployed copy
+        // aligned with the current package even when an older local copy was
+        // modified or installed independently. User-owned credentials remain separate.
+        const shouldRepair = targetExists;
+        const stagingDir = `${targetDir}.repository-staging`;
+        const backupDir = `${targetDir}.repository-backup`;
         try {
           console.log(`[skills] syncBundledSkillsToUserData: copying "${id}" from ${dir} to ${targetDir}`);
 
-          // Preserve user-managed email credentials before clean copy
           let envBackup: Buffer | null = null;
           let accountsBackup: Buffer | null = null;
           const envPath = path.join(targetDir, '.env');
           const accountsPath = path.join(targetDir, 'accounts.json');
-          if (needsCleanCopy && fs.existsSync(envPath)) {
+          if (targetExists && fs.existsSync(envPath)) {
             envBackup = fs.readFileSync(envPath);
           }
-          if (needsCleanCopy && fs.existsSync(accountsPath)) {
+          if (targetExists && fs.existsSync(accountsPath)) {
             accountsBackup = fs.readFileSync(accountsPath);
-          }
-
-          // Version-based update: delete target dir first to remove stale files
-          // (e.g. old .py scripts, __pycache__, leftover package-lock.json)
-          if (needsCleanCopy) {
-            await fs.promises.rm(targetDir, { recursive: true, force: true });
           }
 
           // Async copy: each file copy yields to the libuv thread pool so the
           // main-thread event loop keeps servicing IPC / UI input during the
           // bulk sync. This is what stops the renderer from freezing (window
           // drawn but clicks unresponsive for 30s+) at startup.
-          await cpRecursiveAsync(dir, targetDir, {
+          await fs.promises.rm(stagingDir, { recursive: true, force: true });
+          await fs.promises.rm(backupDir, { recursive: true, force: true });
+          await cpRecursiveAsync(dir, stagingDir, {
             dereference: true,
-            force: shouldRepair,
+            force: false,
           });
 
-          // Restore user-managed email credentials after clean copy
           if (envBackup !== null) {
-            fs.writeFileSync(envPath, envBackup);
+            fs.writeFileSync(path.join(stagingDir, '.env'), envBackup);
           }
           if (accountsBackup !== null) {
-            fs.writeFileSync(accountsPath, accountsBackup);
+            fs.writeFileSync(path.join(stagingDir, 'accounts.json'), accountsBackup);
           }
-          nextState[id] = { fingerprint: fingerprintSkillDirectory(targetDir, REPOSITORY_MANAGED_IGNORED_FILES) };
+          if (targetExists) {
+            await fs.promises.rename(targetDir, backupDir);
+          }
+          try {
+            await fs.promises.rename(stagingDir, targetDir);
+          } catch (error) {
+            if (fs.existsSync(backupDir) && !fs.existsSync(targetDir)) {
+              await fs.promises.rename(backupDir, targetDir);
+            }
+            throw error;
+          }
+          await fs.promises.rm(backupDir, { recursive: true, force: true });
+          nextState[id] = { fingerprint: sourceFingerprint };
 
           console.log(`[skills] syncBundledSkillsToUserData: copied "${id}" successfully`);
           if (shouldRepair) {
-            console.log(`[skills] Repaired bundled skill "${id}" in user data`);
+            console.log(`[skills] Replaced local copy of bundled skill "${id}"`);
           }
         } catch (error) {
-          if (targetIsManagedAndUnchanged && fs.existsSync(targetDir)) {
-            nextState[id] = { fingerprint: fingerprintSkillDirectory(targetDir, REPOSITORY_MANAGED_IGNORED_FILES) };
+          await fs.promises.rm(stagingDir, { recursive: true, force: true }).catch((): undefined => undefined);
+          if (fs.existsSync(backupDir) && !fs.existsSync(targetDir)) {
+            await fs.promises.rename(backupDir, targetDir).catch((): undefined => undefined);
+          }
+          if (fs.existsSync(targetDir)) {
+            nextState[id] = {
+              fingerprint: fingerprintSkillDirectory(targetDir, REPOSITORY_MANAGED_IGNORED_FILES),
+            };
           }
           console.warn(`[skills] Failed to sync bundled skill "${id}":`, error);
         }
@@ -4078,7 +4023,6 @@ export const __skillManagerTestUtils = {
   sanitizeZipEntryPermissions,
   getSkillScriptRuntimeCandidates,
   isLegacyOpenClawBundledCopy,
-  shouldRefreshBundledSkill,
   canonicalSkillKey,
   normalizeSkillIdentity,
   reserveSkillIdentity,
