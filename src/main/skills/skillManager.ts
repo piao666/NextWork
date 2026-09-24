@@ -66,6 +66,57 @@ function hasCommand(command: string, env: NodeJS.ProcessEnv): boolean {
 }
 
 /**
+ * Async twin of hasCommand: same `where`/`which` probe, but through the async
+ * spawn API so the main-process event loop keeps servicing renderer IPC while
+ * the probe runs. The sync version's spawnSync is the second blocker on the
+ * startup skill path — on Windows each probe shells out via cmd.exe, and the
+ * eligibility check runs it per skill, so a handful of distinct commands is
+ * easily a second of frozen main thread (2026-09-24 startup white-window
+ * investigation; the fingerprint walk was the other blocker).
+ */
+function hasCommandAsync(command: string, env: NodeJS.ProcessEnv): Promise<boolean> {
+  const isWin = process.platform === 'win32';
+  const checker = isWin ? 'where' : 'which';
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const finish = (available: boolean): void => {
+      if (settled) return;
+      settled = true;
+      if (!available) {
+        console.log(`[skills] hasCommand('${command}'): not found (async)`);
+      }
+      resolve(available);
+    };
+    try {
+      const child = spawn(checker, [command], {
+        stdio: 'pipe',
+        env,
+        shell: isWin,
+        windowsHide: true,
+      });
+      const timer = setTimeout(() => {
+        try {
+          child.kill();
+        } catch {
+          // Probe already exited; nothing to clean up.
+        }
+        finish(false);
+      }, 5000);
+      child.on('error', () => {
+        clearTimeout(timer);
+        finish(false);
+      });
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        finish(code === 0);
+      });
+    } catch {
+      finish(false);
+    }
+  });
+}
+
+/**
  * Normalize the PATH key in an env object on Windows.
  * Windows env vars are case-insensitive, but JS objects are case-sensitive.
  * After spreading process.env, the key might be "Path" or "PATH".
@@ -691,16 +742,60 @@ const fingerprintSkillDirectory = (root: string, ignoredNames: ReadonlySet<strin
   visit(root);
   return hash.digest('hex');
 };
-const retainManagedSkillAfterRefreshFailure = (
+
+/**
+ * Async twin of fingerprintSkillDirectory.
+ *
+ * The sync version walks the entire skill tree with readdirSync + readFileSync,
+ * hashing every file's bytes. For a skill carrying node_modules that is tens of
+ * thousands of main-thread syscalls: measured 4.2s of silence in the startup log
+ * between "found 31 bundled skills" and the first "copying ..." line — and every
+ * renderer IPC (privacy state, config, engine status) queued behind it, which is
+ * what the user sees as a several-second white startup window. The copy step was
+ * already async (cpRecursiveAsync); the fingerprint was the last sync blocker on
+ * the startup path until this.
+ *
+ * Hash sequence is identical to the sync version (sequential awaits, same readdir
+ * sort, same update order), so fingerprints do not change and this switch does
+ * not trigger a spurious re-copy of every skill.
+ */
+const fingerprintSkillDirectoryAsync = async (
+  root: string,
+  ignoredNames: ReadonlySet<string> = new Set(),
+): Promise<string> => {
+  const hash = crypto.createHash('sha256');
+  const visit = async (directory: string): Promise<void> => {
+    const entries = (await fs.promises.readdir(directory, { withFileTypes: true }))
+      .sort((left, right) => left.name.localeCompare(right.name, 'en'));
+    for (const entry of entries) {
+      if (ignoredNames.has(entry.name)) continue;
+      const entryPath = path.join(directory, entry.name);
+      const relativePath = path.relative(root, entryPath).replace(/\\/g, '/');
+      if (entry.isDirectory()) {
+        hash.update(`d:${relativePath}\0`);
+        await visit(entryPath);
+      } else if (entry.isFile()) {
+        hash.update(`f:${relativePath}\0`);
+        hash.update(await fs.promises.readFile(entryPath));
+      } else if (entry.isSymbolicLink()) {
+        hash.update(`l:${relativePath}\0${await fs.promises.readlink(entryPath)}\0`);
+      }
+    }
+  };
+  await visit(root);
+  return hash.digest('hex');
+};
+
+const retainManagedSkillAfterRefreshFailure = async (
   previousState: BundledSkillState,
   nextState: BundledSkillState,
   managedIds: Set<string>,
   skillKey: string,
   targetDir: string,
-): void => {
+): Promise<void> => {
   const previous = previousState[skillKey];
   if (!previous || !fs.existsSync(targetDir)
-    || fingerprintSkillDirectory(targetDir) !== previous.fingerprint) return;
+    || (await fingerprintSkillDirectoryAsync(targetDir)) !== previous.fingerprint) return;
   nextState[skillKey] = previous;
   managedIds.add(skillKey);
 };
@@ -823,6 +918,55 @@ const createCommandAvailabilityChecker = (env: NodeJS.ProcessEnv): ((command: st
     const cached = cache.get(command);
     if (cached !== undefined) return cached;
     const available = hasCommand(command, env);
+    cache.set(command, available);
+    return available;
+  };
+};
+
+/**
+ * Async twin of isSkillEligibleForDefaultMaterialization + its checker.
+ *
+ * Same short-circuit order as the sync version (bins in declaration order, then
+ * anyBins) so a skill classified eligible/ineligible here stays classified the
+ * same way; only the probing stopped blocking the event loop. The cache holds
+ * the in-flight promise, so concurrent skills asking about the same command
+ * share one probe instead of racing duplicates.
+ */
+const isSkillEligibleForDefaultMaterializationAsync = async (
+  skillDir: string,
+  env: NodeJS.ProcessEnv,
+  hasBin: (command: string) => Promise<boolean> = command => hasCommandAsync(command, env),
+): Promise<boolean> => {
+  const metadata = readSkillRuntimeMetadata(skillDir);
+  if (metadata.os.length > 0 && !metadata.os.includes(process.platform)) return false;
+  if (metadata.always) return true;
+  for (const bin of metadata.requires.bins) {
+    if (!(await hasBin(bin))) return false;
+  }
+  if (metadata.requires.anyBins.length > 0) {
+    let anyAvailable = false;
+    for (const bin of metadata.requires.anyBins) {
+      if (await hasBin(bin)) {
+        anyAvailable = true;
+        break;
+      }
+    }
+    if (!anyAvailable) return false;
+  }
+  if (!metadata.requires.env.every(name => Boolean(env[name]?.trim()))) return false;
+  // Config requirements are evaluated by OpenClaw after LobsterAI generates its
+  // runtime config; materialization runs earlier and cannot classify them safely.
+  return true;
+};
+
+const createCommandAvailabilityCheckerAsync = (
+  env: NodeJS.ProcessEnv,
+): ((command: string) => Promise<boolean>) => {
+  const cache = new Map<string, Promise<boolean>>();
+  return command => {
+    const cached = cache.get(command);
+    if (cached) return cached;
+    const available = hasCommandAsync(command, env);
     cache.set(command, available);
     return available;
   };
@@ -2061,7 +2205,7 @@ export class SkillManager {
     const state = this.loadSkillStateMap();
     const nextState: BundledSkillState = {};
     const skillEnv = buildSkillEnv();
-    const hasAvailableCommand = createCommandAvailabilityChecker(skillEnv);
+    const hasAvailableCommand = createCommandAvailabilityCheckerAsync(skillEnv);
 
     try {
       // Build allowlist of bundled skill IDs from skills.config.json so
@@ -2098,13 +2242,13 @@ export class SkillManager {
         const enabled = state[id]?.enabled ?? bundledDefaults?.[id]?.enabled ?? true;
         const targetDir = path.join(userRoot, id);
         const targetExists = fs.existsSync(targetDir);
-        if ((!enabled && !targetExists) || !isSkillEligibleForDefaultMaterialization(dir, skillEnv, hasAvailableCommand)) {
+        if ((!enabled && !targetExists) || !(await isSkillEligibleForDefaultMaterializationAsync(dir, skillEnv, hasAvailableCommand))) {
           console.log(`[skills] Skipping ineligible repository skill "${id}"`);
           continue;
         }
-        const sourceFingerprint = fingerprintSkillDirectory(dir, REPOSITORY_MANAGED_IGNORED_FILES);
+        const sourceFingerprint = await fingerprintSkillDirectoryAsync(dir, REPOSITORY_MANAGED_IGNORED_FILES);
         const targetFingerprint = targetExists
-          ? fingerprintSkillDirectory(targetDir, REPOSITORY_MANAGED_IGNORED_FILES)
+          ? await fingerprintSkillDirectoryAsync(targetDir, REPOSITORY_MANAGED_IGNORED_FILES)
           : null;
         if (targetFingerprint === sourceFingerprint) {
           nextState[id] = { fingerprint: sourceFingerprint };
@@ -2173,7 +2317,7 @@ export class SkillManager {
           }
           if (fs.existsSync(targetDir)) {
             nextState[id] = {
-              fingerprint: fingerprintSkillDirectory(targetDir, REPOSITORY_MANAGED_IGNORED_FILES),
+              fingerprint: await fingerprintSkillDirectoryAsync(targetDir, REPOSITORY_MANAGED_IGNORED_FILES),
             };
           }
           console.warn(`[skills] Failed to sync bundled skill "${id}":`, error);
@@ -2185,7 +2329,7 @@ export class SkillManager {
         const targetDir = path.join(userRoot, id);
         if (
           fs.existsSync(targetDir)
-          && fingerprintSkillDirectory(targetDir, REPOSITORY_MANAGED_IGNORED_FILES) === managed.fingerprint
+          && (await fingerprintSkillDirectoryAsync(targetDir, REPOSITORY_MANAGED_IGNORED_FILES)) === managed.fingerprint
         ) {
           await fs.promises.rm(targetDir, { recursive: true, force: true });
           console.log(`[skills] Removed obsolete repository-managed skill "${id}"`);
@@ -2233,14 +2377,14 @@ export class SkillManager {
     const defaults = this.loadSkillsDefaults([targetRoot]);
     const nextState: BundledSkillState = {};
     const skillEnv = buildSkillEnv();
-    const hasAvailableCommand = createCommandAvailabilityChecker(skillEnv);
+    const hasAvailableCommand = createCommandAvailabilityCheckerAsync(skillEnv);
     for (const sourceDir of listSkillDirs(sourceRoot)) {
       const sourceId = path.basename(sourceDir);
       const identity = readSkillDirIdentity(sourceDir);
       const skillKey = canonicalSkillKey(identity.skillKey, sourceId);
       const targetDir = path.join(targetRoot, skillKey);
       const enabled = state[skillKey]?.enabled ?? defaults[skillKey]?.enabled ?? true;
-      if (!enabled || !isSkillEligibleForDefaultMaterialization(sourceDir, skillEnv, hasAvailableCommand)) {
+      if (!enabled || !(await isSkillEligibleForDefaultMaterializationAsync(sourceDir, skillEnv, hasAvailableCommand))) {
         if (isLegacyOpenClawBundledCopy(targetDir, sourceDir)) {
           await fs.promises.rm(targetDir, { recursive: true, force: true });
           console.log(`[skills] Removed legacy ineligible OpenClaw bundled skill "${skillKey}"`);
@@ -2253,8 +2397,10 @@ export class SkillManager {
         console.log(`[skills] Skipping OpenClaw bundled duplicate "${skillKey}"; repository skill owns this key`);
         continue;
       }
-      const sourceFingerprint = fingerprintSkillDirectory(sourceDir);
-      const targetFingerprint = fs.existsSync(targetDir) ? fingerprintSkillDirectory(targetDir) : null;
+      const sourceFingerprint = await fingerprintSkillDirectoryAsync(sourceDir);
+      const targetFingerprint = fs.existsSync(targetDir)
+        ? await fingerprintSkillDirectoryAsync(targetDir)
+        : null;
       const targetIsManagedAndUnchanged = previousState[skillKey]?.fingerprint === targetFingerprint;
 
       if (targetIsManagedAndUnchanged && targetFingerprint !== null && sourceFingerprint === targetFingerprint) {
@@ -2290,7 +2436,7 @@ export class SkillManager {
       } catch (error) {
         await fs.promises.rm(stagingDir, { recursive: true, force: true }).catch((): undefined => undefined);
         console.warn(`[skills] Failed to materialize OpenClaw bundled skill "${skillKey}":`, error);
-        retainManagedSkillAfterRefreshFailure(
+        await retainManagedSkillAfterRefreshFailure(
           previousState,
           nextState,
           this.openClawBundledSkillIds,
@@ -2303,7 +2449,7 @@ export class SkillManager {
     for (const [skillKey, managed] of Object.entries(previousState)) {
       if (this.openClawBundledSkillIds.has(skillKey)) continue;
       const targetDir = path.join(targetRoot, skillKey);
-      if (fs.existsSync(targetDir) && fingerprintSkillDirectory(targetDir) === managed.fingerprint) {
+      if (fs.existsSync(targetDir) && (await fingerprintSkillDirectoryAsync(targetDir)) === managed.fingerprint) {
         await fs.promises.rm(targetDir, { recursive: true, force: true });
       }
     }
