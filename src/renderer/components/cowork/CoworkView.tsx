@@ -174,7 +174,6 @@ const CoworkView: React.FC<CoworkViewProps> = ({
 }) => {
   const dispatch = useDispatch();
     const isWindows = window.electron?.platform === 'win32';
-  const [isInitialized, setIsInitialized] = useState(false);
   const [openClawStatus, setOpenClawStatus] = useState<OpenClawEngineStatus | null>(null);
   const [isRestartingGateway, setIsRestartingGateway] = useState(false);
   // Shown when a session start is blocked because no usable model config exists;
@@ -391,7 +390,20 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   useEffect(() => {
     const init = async () => {
       await coworkService.init();
-      const initialEngineStatus = await coworkService.getOpenClawEngineStatus();
+      // 这一次引擎状态读取原先直接 await、没有上限：主进程若一直不回，后面的品牌技能
+      // 自动下载就永远排不上（旧版本还会连带把整个视图钉在"加载中"）。上面的
+      // onOpenClawEngineStatus 订阅已经挂着，晚到的状态照样刷新，所以这里给一个上限，
+      // 超时就当没读到，静默跳过。
+      let engineStatusTimer: number | undefined;
+      const initialEngineStatus = await Promise.race([
+        coworkService.getOpenClawEngineStatus(),
+        new Promise<null>((resolve) => {
+          engineStatusTimer = window.setTimeout(() => resolve(null), 3_000);
+        }),
+      ]);
+      if (engineStatusTimer !== undefined) {
+        window.clearTimeout(engineStatusTimer);
+      }
       if (initialEngineStatus) {
         setOpenClawStatus(initialEngineStatus);
       }
@@ -413,8 +425,8 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         }
       } finally {
         // Individual service stages are best-effort and can recover via
-        // their event listeners; never leave the whole view spinning.
-        setIsInitialized(true);
+        // their event listeners; nothing here gates rendering (the view is
+        // interactive from the first frame — see the note above `return`).
         // Startup telemetry: conversation view is fully interactive. This
         // marks the point where the user can type & send while the engine
         // (phase=starting) continues warming up in the background.
@@ -422,14 +434,13 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         window.electron?.log?.fromRenderer?.(
           'info',
           'CoworkView',
-          `cowork view ready; engine phase=${phase} (engine startup runs in parallel, must not gate this view)`,
+          `cowork view data ready; engine phase=${phase} (engine startup runs in parallel, must not gate this view)`,
         );
       }
       // Intentionally no API-config check here: mounting this view (e.g. when
       // switching sidebar tabs) must never pop up the custom-model settings
       // page. Missing config is surfaced at send time instead.
       void autoDownloadBrandSkills();
-      setIsInitialized(true);
     };
     init();
 
@@ -1599,9 +1610,6 @@ const CoworkView: React.FC<CoworkViewProps> = ({
    * 不留这一下的话 phase 一变成 running 面板就卸载，进度条永远停在八十几就没了，
    * 读起来像"没走完"（2026-09-23 反馈）。启动失败或发送中断不走补满，直接退场，
    * 免得等待面板和失败浮层打架。
-   *
-   * 必须挂在下面 `if (!isInitialized)` 提前 return 之前 —— 挪进渲染分支会在首次渲染时
-   * 被跳过，初始化完成后 hook 数量就多一个，Rules of Hooks 直接炸。
    */
   const [enginePreparingHold, setEnginePreparingHold] = useState(false);
   useEffect(() => {
@@ -1617,17 +1625,12 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     return () => window.clearTimeout(timer);
   }, [isEngineStarting, enginePreparingHold, isEngineReadyForPreparing]);
 
-  if (!isInitialized) {
-    return (
-      <div className="flex-1 h-full flex flex-col bg-background">
-        <div className="flex-1 flex items-center justify-center">
-          <div className="text-secondary">
-            {i18nService.t('loading')}
-          </div>
-        </div>
-      </div>
-    );
-  }
+  // 这里原先有一道 `if (!isInitialized) return <加载中>` 的启动门，2026-09-24 删除：
+  // 它把 await coworkService.init() + 一次引擎状态 IPC 的结果当成了渲染前置条件，
+  // 于是冷启动时窗口 show 出来先是一屏白底"加载中…"（用户反馈"启动为什么有加载中"），
+  // 与 index.html 里早已定下的口径冲突 —— React 挂载后直接渲染对话主界面，引擎/数据
+  // 初始化一律后台进行。init 仍在下面的 useEffect 里照跑（内部各阶段自带 12s 超时，
+  // 失败也不抛），只是不再 gate 渲染：数据回来时 Redux 自然填充首页。
 
   // Non-engine-blocking statuses (not_installed/installing/error) float below
   // the title bar as a lightweight notice. The engine's own `starting` phase is
