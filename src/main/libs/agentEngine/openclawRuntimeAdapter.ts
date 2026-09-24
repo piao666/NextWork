@@ -857,7 +857,7 @@ type RunTurnOptions = {
   skipInitialUserMessage?: boolean;
   /** Internal loop guard for retrying a terminal response with no visible content or tool work. */
   emptyResponseRetryAttempt?: number;
-  /** Marks the turn as the hidden prewarm ping (guards the abort timer). */
+  /** 标记这是隐藏的预热 ping 轮（app 侧预热已停用，守卫契约见 isPrewarmTurnActive）。 */
   isPrewarmTurn?: boolean;
   /** Opt in to the adapter-level city-clarification gate (app cowork turns only). */
   clarifyGate?: boolean;
@@ -902,10 +902,9 @@ type ActiveTurn = {
   turnToken: number;
   planMode: boolean;
   /**
-   * True only for the hidden prewarm ping turn (prewarmGatewayTurn). The
-   * prewarm abort guard must never fire on a real user turn that raced into
-   * the prewarm window — 2026-09-14 misfire: the guard only checked
-   * session.id and killed the user's in-flight weather run.
+   * 仅对隐藏的预热 ping 轮为 true（app 侧预热已停用，见 isPrewarmTurnActive）。
+   * 历史上的教训：守卫绝不能打到闯进预热窗口的真实用户轮 —— 2026-09-14 那次
+   * 误伤就是只判了 session.id，把用户正在跑的天气轮杀了。
    */
   isPrewarmTurn?: boolean;
   /** Number of app-level pure-empty response retries already attempted for this user turn. */
@@ -921,7 +920,7 @@ type ActiveTurn = {
   /**
    * Auto-mode failover re-send payload (2026-09-17 leader decision ①: a
    * disabled/overloaded model must switch candidates and retry, not surface
-   * the error). Present on non-prewarm turns; consumed by the
+   * the error). Present on real user turns only; consumed by the
    * stopped-by-error path when the failure is switchable and the session is
    * auto-routed.
    */
@@ -3446,7 +3445,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     if (options.pendingVisibleFinalContinuation) {
       turn.pendingVisibleFinalContinuation = true;
     }
-    // 预热 ping 轮对 store / renderer 零可见（契约与出口清单见 prewarmGatewayTurn）。
+    // 预热 ping 轮对 store / renderer 零可见（契约与出口清单见 isPrewarmTurnActive）。
     if (!this.isPrewarmTurnActive(turn)) {
       this.store.updateSession(sessionId, { status: 'running' });
       this.emitSessionStatus(sessionId, 'running');
@@ -6074,7 +6073,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
           // isClarifyReplyMessage) — wording-independent.
           metadata: { clarifyGateReply: true },
         });
-        // 同上：预热 ping 轮零可见（契约与出口清单见 prewarmGatewayTurn）。
+        // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
         // 这里 turn 还没注册，只能看 options。
         if (options.isPrewarmTurn !== true) {
           this.store.updateSession(sessionId, { status: 'completed' });
@@ -6146,7 +6145,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       await this.assertTranscriptSafeForRun({ sessionId, sessionKey, agentId });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      // 同上：预热 ping 轮零可见（契约与出口清单见 prewarmGatewayTurn）。ping
+      // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。ping
       // 的准备阶段失败也不能把用户的会话标红 —— 用户根本没发过东西。
       // turn 这时候还没注册，只能看 options。
       if (options.isPrewarmTurn !== true) {
@@ -6156,7 +6155,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       throw error;
     }
 
-    // 预热 ping 轮对 store / renderer 零可见（契约见 prewarmGatewayTurn）：这一轮
+    // 预热 ping 轮对 store / renderer 零可见（契约见 isPrewarmTurnActive）：这一轮
     // 是 app 在引擎 ready 后自己发的隐藏 ping，用户根本没碰过这个会话，却会把它
     // 标成 running —— 左侧列表冒出绿点、updated_at 被刷成「刚刚」，看起来就像
     // "另一个对话自己执行了"（2026-09-24 反馈）。此处 turn 尚未注册（注册在下面
@@ -6676,6 +6675,33 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         .filter(Boolean);
       const normalizedEffective = normalizeModelIdForFailover(effectiveModel);
       if (triedIds.includes(normalizedEffective)) {
+        // 图轮的可读图候选池 —— 与 vision 路由开不开**无关**。
+        //
+        // 这条链路一直承诺图轮只在可读图目录内 failover（即下方 availableModelIds
+        // 上那段英文注释），但保护原先挂在 `visionCapableIds` 上，而它只在
+        // `visionRoutingApplies` 为真时才非 null（见上面 visionCapableIds 的取
+        // 值）。用户手选模型、档位开关关闭时该变量恒为 null，旧实现于是回退到
+        // **全量**清单，把带图轮 failover 到读不了图的候选上，承诺落空。
+        //
+        // 2026-09-24 limengke 诊断包（session 8bbb4480）就是这个形态：一轮
+        // 15 张图的任务里同时挂着 kimi-k2.5 的 `LLM request failed.` 与
+        // deepseek-v4-pro-0813 的 `provider rejected the request schema or
+        // tool payload.`，而后者在引擎配置里的 input 只有 ["text"]。
+        //
+        // 补取一次清单（getVisionCapableModelIds 是纯查询，不受路由开关
+        // 影响）：拿不到就传空集 —— resolveNextAutoFailoverModel 一个候选都
+        // 选不出、返回 null，本轮保持原模型走诚实报错，而不是换到一个注定
+        // 读不了图的模型上再失败一遍。
+        const visionIdsForFailover = turnImageCount > 0
+          ? (visionCapableIds ?? this.options.getVisionCapableModelIds?.() ?? null)
+          : null;
+        const availableModelIds = turnImageCount > 0
+          ? new Set(
+              (visionIdsForFailover ?? [])
+                .map(id => normalizeModelIdForFailover(id))
+                .filter(Boolean),
+            )
+          : this.options.getAutoFailoverAvailableModelIds?.() ?? null;
         const nextModel = resolveNextAutoFailoverModel({
           tier: resolveTierForModel(normalizedEffective),
           triedModels: options.autoFailoverTriedModels,
@@ -6683,9 +6709,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
           // a text-only chain candidate would just re-break the same turn
           // (the failing vision model is skipped by the tried-list, so the
           // next vision candidate of the same tier still wins when it exists).
-          availableModelIds: visionCapableIds
-            ? new Set(visionCapableIds.map(id => normalizeModelIdForFailover(id)).filter(Boolean))
-            : this.options.getAutoFailoverAvailableModelIds?.() ?? null,
+          availableModelIds,
         });
         if (nextModel) {
           console.warn(
@@ -7836,16 +7860,35 @@ this.logAssistantModelLabel(
   }
 
   /**
-   * 预热 ping 轮的状态写入闸（契约见 prewarmGatewayTurn）。
+   * 预热 ping 轮的守卫。app 侧预热已于 2026-09-24 停用，本闸保留作防御
+   * （停用经过见 main.ts 同一段的说明与 docs/NextWork引擎升级补充测试问题
+   * 清单-开发反馈版-2026-09-23.md 的 ISSUE-03）。
    *
-   * ping 轮对 store / renderer 必须零可见：用户根本没碰过这个会话，任何
-   * status:'running' / 'completed' 写入或状态事件都会让左侧列表冒出绿点、
-   * 把 updated_at 刷成「刚刚」，看起来就像"另一个对话自己执行了"
-   * （2026-09-24 反馈）。
+   * ── 契约：「零可见」出口清单 ─────────────────────────────────────────
+   * ping 轮唯一允许的效果是"让引擎把冷缓存热起来"，除此之外一律不许碰 store
+   * 和 renderer。这些出口都装了闸，缺一不可：
+   *   1. runTurn 开头置 running ············ options.isPrewarmTurn
+   *   2. resolveAssistantSegmentText ······· turn.isPrewarmTurn（三条回复路径）
+   *   3. thinking controller sync/finalize · turn.isPrewarmTurn
+   *   4. handleChatFinal（正常收尾 / heartbeat 分支）
+   *   5. finalizeDeferredCompletion ········ turn.isPrewarmTurn
+   *   6. waitForRecoverableOpenClawRetry（含 emitContextMaintenance）
+   *   7. postponeChatFinalCompletion / cancelChatFinalCompletion
+   *   8. context compaction phase === 'start'
+   *   9. abort guard（轮询式退休）
+   * 遗漏任何一处的症状都一样：左侧列表某个对话冒绿点、updated_at 被刷成
+   * 「刚刚」、看起来像"另一个对话自己执行了"（2026-09-24 反复反馈）。
+   * 新增任何写会话状态 / 推消息的出口时，照此过闸。
    *
-   * 退休（retirePrewarmPingTurn）是主闸，但 ping 的 turn 注册发生在
+   * ── 为什么源头摘了闸还留着 ───────────────────────────────────────────
+   * 停用掉 prewarmGatewayTurn 之后，没有任何路径再产出 isPrewarmTurn=true 的
+   * turn，这些闸恒为放行、对真实对话零影响。保留它们是因为：(a) 出口清单本身
+   * 就是"哪些出口会写会话状态"的索引；(b) 以后若按文档做出**不在会话列表里**
+   * 的隔离探针会话再恢复预热，闸不必重装。
+   *
+   * 退休（retirePrewarmPingTurn）曾是主闸，但 ping 的 turn 注册发生在
    * continueSession 的准备阶段之后，注册前 / 退休后都可能还有事件在飞，
-   * 所以每个会写会话状态的出口都再过一道这个闸。新增此类出口时同样要过。
+   * 所以每个会写会话状态的出口都再过一道这个闸。
    */
   private isPrewarmTurnActive(turn: ActiveTurn | undefined | null): boolean {
     return turn?.isPrewarmTurn === true;
@@ -9576,7 +9619,7 @@ this.logAssistantModelLabel(
       // "[定时]" session by design — the run shows up in that conversation, which
       // already has its own real-time status path.
       if (isCronRunAnnouncedToIm(payload)) return;
-      sessionId = this.channelSessionSync.resolveOrCreateCronSession(sessionKey);
+      sessionId = this.channelSessionSync.resolveOrCreateCronSession(sessionKey, payload);
     }
     if (!sessionId) return;
 
@@ -9639,7 +9682,12 @@ this.logAssistantModelLabel(
       sessionId = null;
     }
     if (!sessionId && isCronSessionKey(sessionKey) && this.channelSessionSync) {
-      sessionId = this.channelSessionSync.resolveOrCreateCronSession(sessionKey);
+      // Hand over the event's job snapshot: this is the path that runs when a
+      // finished run needs its "[定时]" session, and it is the one that used to
+      // create a session for an IM-announcing job — and title it with the job
+      // id's first 8 characters — whenever the polling caches were still cold
+      // after a restart (2026-09-24, restart 15:38:52 / run finished 15:39:26).
+      sessionId = this.channelSessionSync.resolveOrCreateCronSession(sessionKey, payload);
     }
     if (!sessionId) {
       console.debug('[CronHistorySync] no local session resolved for finished cron run:', sessionKey);
@@ -10170,7 +10218,43 @@ this.logAssistantModelLabel(
     );
   }
 
-  private reuseFinalAssistantMessage(sessionId: string, content: string): string | null {
+  /**
+   * Build the metadata for an assistant message that is being finalized.
+   *
+   * `updateMessage` replaces metadata wholesale, so writing a bare
+   * `{isStreaming,isFinal}` clobbers everything the streaming path or a usage
+   * event already persisted — most visibly `metadata.model`, which is the ONLY
+   * source of the model name shown under the bubble (AssistantTurnBlock →
+   * AssistantMessageMeta → getMessageModelLabel). Reported 2026-09-15 (auto mode)
+   * and again 2026-09-24 (a turn the engine ended from a terminated tool batch:
+   * that message carried no model at all). Every finalize path routes through
+   * here; the model-label writers are indexed at logAssistantModelLabel.
+   *
+   * Label rule matches chat.final (see the comment there): a model already on the
+   * message wins over the caller's fallback, because a usage event may have
+   * reported the model that actually ran this turn.
+   */
+  private buildFinalAssistantMetadata(
+    sessionId: string,
+    messageId: string | null | undefined,
+    fallbackModel?: string | null,
+  ): CoworkMessageMetadata {
+    const existing = (messageId ? this.store.getMessageMetadata?.(sessionId, messageId) : null) ?? {};
+    const existingModel = typeof existing.model === 'string' && existing.model.trim() ? existing.model : '';
+    const model = existingModel || fallbackModel || '';
+    return {
+      ...existing,
+      isStreaming: false,
+      isFinal: true,
+      ...(model ? { model } : {}),
+    };
+  }
+
+  private reuseFinalAssistantMessage(
+    sessionId: string,
+    content: string,
+    fallbackModel?: string | null,
+  ): string | null {
     const session = this.store.getSession(sessionId);
     const messages = session?.messages ?? [];
     const messageId = findReusableFinalAssistantMessageId(messages, content);
@@ -10178,12 +10262,10 @@ this.logAssistantModelLabel(
       return null;
     }
 
+    const finalMetadata = this.buildFinalAssistantMetadata(sessionId, messageId, fallbackModel);
     this.store.updateMessage(sessionId, messageId, {
       content,
-      metadata: {
-        isStreaming: false,
-        isFinal: true,
-      },
+      metadata: finalMetadata,
     });
     return messageId;
   }
@@ -10203,10 +10285,7 @@ this.logAssistantModelLabel(
       return null;
     }
 
-    const finalMetadata = {
-      isStreaming: false,
-      isFinal: true,
-    };
+    const finalMetadata = this.buildFinalAssistantMetadata(sessionId, messageId, turn.model);
     this.store.updateMessage(sessionId, messageId, {
       content,
       metadata: finalMetadata,
@@ -10265,7 +10344,7 @@ this.logAssistantModelLabel(
     }
     if (phase === AgentLifecyclePhase.Start) {
       const startingTurn = this.activeTurns.get(sessionId);
-      // 同上：预热 ping 轮零可见（契约与出口清单见 prewarmGatewayTurn）。
+      // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
       if (!this.isPrewarmTurnActive(startingTurn)) {
         this.store.updateSession(sessionId, { status: 'running' });
         this.emitSessionStatus(sessionId, 'running');
@@ -10503,7 +10582,7 @@ this.logAssistantModelLabel(
         turn.hasContextCompactionEvent = true;
         this.markContextCompactionRunning(sessionId, turn, Date.now());
       }
-      // 同上：预热 ping 轮零可见（契约与出口清单见 prewarmGatewayTurn）。
+      // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
       if (!this.isPrewarmTurnActive(turn)) {
         this.store.updateSession(sessionId, { status: 'running' });
         this.emitSessionStatus(sessionId, 'running');
@@ -10521,7 +10600,7 @@ this.logAssistantModelLabel(
     if (turn) {
       turn.hasContextCompactionEvent = false;
     }
-    // 同上：预热 ping 轮零可见（契约与出口清单见 prewarmGatewayTurn）。
+    // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
     if (!this.isPrewarmTurnActive(turn)) {
       this.store.updateSession(sessionId, { status: 'running' });
       this.emitSessionStatus(sessionId, 'running');
@@ -10602,7 +10681,7 @@ this.logAssistantModelLabel(
     if (!turn.lifecycleEndFallbackTimer) return;
     clearTimeout(turn.lifecycleEndFallbackTimer);
     turn.lifecycleEndFallbackTimer = undefined;
-    // 同上：预热 ping 轮零可见（契约与出口清单见 prewarmGatewayTurn）。
+    // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
     if (!this.isPrewarmTurnActive(turn)) {
       this.store.updateSession(sessionId, { status: 'running' });
       this.emitSessionStatus(sessionId, 'running');
@@ -10689,7 +10768,7 @@ this.logAssistantModelLabel(
       if (toolCallId) {
         turn.contextMaintenanceToolCallIds.add(toolCallId);
       }
-      // 同上：预热 ping 轮零可见（契约与出口清单见 prewarmGatewayTurn）。
+      // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
       if (!this.isPrewarmTurnActive(turn)) {
         this.store.updateSession(sessionId, { status: 'running' });
         this.emitSessionStatus(sessionId, 'running');
@@ -11232,7 +11311,7 @@ this.logAssistantModelLabel(
   }
 
   private resolveAssistantSegmentText(turn: ActiveTurn, fullText: string): string {
-    // 预热轮对 store / renderer 必须零可见，见 prewarmGatewayTurn 的契约注释。
+    // 预热轮对 store / renderer 必须零可见，见 isPrewarmTurnActive 的契约注释。
     // skipInitialUserMessage 只挡住了用户侧；模型若在 4s abort guard 之前答完
     // （实测常见，会回一句 "pong ..."），回复照样沿 agent 流 / chat.delta /
     // chat.final 三条路径落库并推给 UI，用户就会在对话末尾看到一句莫名其妙的话
@@ -11463,7 +11542,14 @@ this.logAssistantModelLabel(
       turn.lastCommittedAssistantMessageId = messageId;
     }
 
-    const finalMetadata = { isStreaming: false, isFinal: true, isCommentary: true };
+    // Commentary segments close the pre-tool text of this turn. Route through the
+    // shared builder so the model label (and anything else the streaming path or a
+    // usage event already persisted) survives — 2026-09-24: this segment is what
+    // the user sees under a turn that ends right after a tool call.
+    const finalMetadata: CoworkMessageMetadata = {
+      ...this.buildFinalAssistantMetadata(sessionId, messageId, turn.model),
+      isCommentary: true,
+    };
     this.store.updateMessage(sessionId, messageId, {
       metadata: finalMetadata,
     });
@@ -11611,7 +11697,7 @@ this.logAssistantModelLabel(
         turn.assistantMessageId = null;
       }
       this.thinkingController.finalize(sessionId, turn);
-      // 同上：预热 ping 轮零可见（契约与出口清单见 prewarmGatewayTurn）。
+      // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
       if (!this.isPrewarmTurnActive(turn)) {
         this.store.updateSession(sessionId, { status: 'completed' });
         this.emit('complete', sessionId, payload.runId ?? turn.runId);
@@ -11631,7 +11717,7 @@ this.logAssistantModelLabel(
       if (!turn.hasContextMaintenanceTool) {
         await this.syncFinalAssistantWithHistory(sessionId, turn);
       }
-      // 同上：预热 ping 轮零可见（契约与出口清单见 prewarmGatewayTurn）。
+      // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
       if (turn.hasContextMaintenanceTool && !this.isPrewarmTurnActive(turn)) {
         this.store.updateSession(sessionId, { status: 'running' });
         this.emitSessionStatus(sessionId, 'running');
@@ -11645,7 +11731,7 @@ this.logAssistantModelLabel(
       }
       // 预热 ping 轮在这里必须整段跳过：连 history 都不能回灌 ——
       // syncSessionHistoryFromGateway 会把 gateway 侧的 ping/pong 拉回 store，
-      // 等于换个入口把回复落库（契约与出口清单见 prewarmGatewayTurn）。
+      // 等于换个入口把回复落库（契约与出口清单见 isPrewarmTurnActive）。
       if (this.isPrewarmTurnActive(turn)) {
         this.cleanupSessionTurn(sessionId);
         this.resolveTurn(sessionId);
@@ -11776,7 +11862,7 @@ this.logAssistantModelLabel(
         this.emit('messageUpdate', sessionId, turn.assistantMessageId, persistedSegmentText, finalMetadata);
       }
     } else if (finalSegmentText) {
-      const reusedMessageId = this.reuseFinalAssistantMessage(sessionId, finalSegmentText);
+      const reusedMessageId = this.reuseFinalAssistantMessage(sessionId, finalSegmentText, turn.model);
       if (reusedMessageId) {
         turn.assistantMessageId = reusedMessageId;
       } else {
@@ -11785,11 +11871,11 @@ this.logAssistantModelLabel(
         const assistantMessage = this.store.addMessage(sessionId, {
           type: 'assistant',
           content: finalSegmentText,
-          metadata: {
-            isStreaming: false,
-            isFinal: true,
-            model: turn.model,
-          },
+          metadata: this.buildFinalAssistantMetadata(
+            sessionId,
+            null,
+            turn.model || this.resolveCurrentModelForSession(sessionId),
+          ),
         }, msgTimestamp);
         this.logAssistantModelLabel(
           'chat.final-new-message',
@@ -11919,7 +12005,7 @@ this.logAssistantModelLabel(
     if (stoppedByToolUse) {
       turn.lastToolUseChatFinalAtMs = Date.now();
       this.cancelChatFinalCompletion(sessionId, turn, 'chat final requested tool work');
-      // 同上：预热 ping 轮零可见（契约与出口清单见 prewarmGatewayTurn）。
+      // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
       if (!this.isPrewarmTurnActive(turn)) {
         this.store.updateSession(sessionId, { status: 'running' });
         this.emitSessionStatus(sessionId, 'running');
@@ -11963,10 +12049,27 @@ this.logAssistantModelLabel(
       ) {
         const failedModel = turn.model || '';
         const triedModels = [...turn.autoFailover.triedModels, failedModel].filter(Boolean);
+        // 图轮的候选池与入口（runTurn 的 vision/failover 段）同判据：带图的
+        // 轮次不许把候选落到读不了图的模型上。这里判的是「还有没有下一轮可
+        // 发」，若仍用全量清单，一个读不了图的候选会让本分支误判「链没耗尽」
+        // 而多发一轮 —— 入口拿到它重算时又会按可读图清单否掉它，于是白跑一
+        // 轮同模型重试，还把「链耗尽」这个诚实结论盖掉。拿不到清单就传空集，
+        // resolveNextAutoFailoverModel 选不出候选 → 直接走下面的诚实报错。
+        const failoverTurnImageCount = turn.autoFailover.options?.imageAttachments?.length ?? 0;
+        const failoverVisionIds = failoverTurnImageCount > 0
+          ? this.options.getVisionCapableModelIds?.() ?? null
+          : null;
+        const failoverAvailableModelIds = failoverTurnImageCount > 0
+          ? new Set(
+              (failoverVisionIds ?? [])
+                .map(id => normalizeModelIdForFailover(id))
+                .filter(Boolean),
+            )
+          : this.options.getAutoFailoverAvailableModelIds?.() ?? null;
         const nextModel = resolveNextAutoFailoverModel({
           tier: resolveTierForModel(failedModel),
           triedModels,
-          availableModelIds: this.options.getAutoFailoverAvailableModelIds?.() ?? null,
+          availableModelIds: failoverAvailableModelIds,
         });
         if (nextModel) {
           const switchReason = errorMetadata.failoverReason
@@ -11980,7 +12083,7 @@ this.logAssistantModelLabel(
           );
           this.cleanupSessionTurn(sessionId);
           this.resolveTurn(sessionId);
-          // 同上：预热 ping 轮零可见（契约与出口清单见 prewarmGatewayTurn）。
+          // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
           // 这里本来就被上面的 !turn.isPrewarmTurn 条件挡住，守卫是防御性的。
           if (!this.isPrewarmTurnActive(turn)) {
             this.store.updateSession(sessionId, { status: 'running' });
@@ -12243,7 +12346,7 @@ this.logAssistantModelLabel(
     turn.pendingRecoverableFollowup = true;
     turn.pendingOpenClawRetry = true;
     this.bindRunIdToTurn(sessionId, recoveryRunId);
-    // 同上：预热 ping 轮零可见（契约与出口清单见 prewarmGatewayTurn）。
+    // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
     if (!this.isPrewarmTurnActive(turn)) {
       this.store.updateSession(sessionId, { status: 'running' });
       this.emitSessionStatus(sessionId, 'running');
@@ -12297,7 +12400,7 @@ this.logAssistantModelLabel(
     turn.finalCompletionRunId = undefined;
     turn.finalCompletionFlushOnLifecycleEnd = undefined;
     turn.finalCompletionAllowLateContinuation = undefined;
-    // 同上：预热 ping 轮零可见（契约与出口清单见 prewarmGatewayTurn）。
+    // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
     if (!this.isPrewarmTurnActive(turn)) {
       this.store.updateSession(sessionId, { status: 'running' });
       this.emitSessionStatus(sessionId, 'running');
@@ -12319,7 +12422,7 @@ this.logAssistantModelLabel(
     turn.finalCompletionRunId = undefined;
     turn.finalCompletionFlushOnLifecycleEnd = undefined;
     turn.finalCompletionAllowLateContinuation = undefined;
-    // 同上：预热 ping 轮零可见（契约与出口清单见 prewarmGatewayTurn）。
+    // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
     if (!this.isPrewarmTurnActive(turn)) {
       this.store.updateSession(sessionId, { status: 'running' });
       this.emitSessionStatus(sessionId, 'running');
@@ -12448,7 +12551,7 @@ this.logAssistantModelLabel(
 
     this.cleanupSessionTurn(sessionId);
     this.resolveTurn(sessionId);
-    // 同上：预热 ping 轮零可见（契约与出口清单见 prewarmGatewayTurn）。
+    // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
     // 本函数开头已有 turn.isPrewarmTurn 早退，守卫是防御性的。
     if (!this.isPrewarmTurnActive(turn)) {
       this.store.updateSession(sessionId, { status: 'running' });
@@ -12539,7 +12642,7 @@ this.logAssistantModelLabel(
     turn.pendingRecoverableFollowup = true;
     turn.pendingOpenClawRetry = true;
     this.bindRunIdToTurn(sessionId, recoveryRunId);
-    // 同上：预热 ping 轮零可见（契约与出口清单见 prewarmGatewayTurn）。
+    // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
     if (!this.isPrewarmTurnActive(turn)) {
       this.store.updateSession(sessionId, { status: 'running' });
       this.emitSessionStatus(sessionId, 'running');
@@ -12564,7 +12667,7 @@ this.logAssistantModelLabel(
         `[OpenClawRuntime] failed to resume plan generation after a safety abort in session ${sessionId}:`,
         error,
       );
-      // 同上：预热 ping 轮零可见（契约与出口清单见 prewarmGatewayTurn）。
+      // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
       if (!this.isPrewarmTurnActive(turn)) {
         this.store.updateSession(sessionId, { status: 'idle' });
         this.emit('complete', sessionId, recoveryRunId);
@@ -12610,7 +12713,7 @@ this.logAssistantModelLabel(
       return;
     }
     const elapsedSec = ((Date.now() - turn.startedAtMs) / 1000).toFixed(1);
-    // 预热 ping 轮零可见（契约与出口清单见 prewarmGatewayTurn）：ping 被 abort
+    // 预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）：ping 被 abort
     // 时既不能把会话标 idle，更不能冒出一条「任务超时」提示 —— 用户根本没发过
     // 东西，却在另一条对话里看到一句超时说明，比冒个绿点更吓人。
     if (!this.isPrewarmTurnActive(turn)) {
@@ -12898,6 +13001,14 @@ this.logAssistantModelLabel(
 
     const agentName = extractAgentNameFromSessionKey(sessionKey);
 
+    const targetMessageId = this.resolveAssistantMessageIdForUsage(sessionId, assistantMessageId);
+    if (!targetMessageId) return;
+
+    // The reported model wins, but a payload that omits it must not erase the
+    // label already on the message: this write replaces metadata wholesale.
+    const existingModel = this.store.getMessageMetadata?.(sessionId, targetMessageId)?.model;
+    const resolvedModel = model ?? (typeof existingModel === 'string' ? existingModel : undefined);
+
     const usageMetadata: Record<string, unknown> = {
       isStreaming: false,
       isFinal: true,
@@ -12909,19 +13020,16 @@ this.logAssistantModelLabel(
         },
       } : {}),
       ...(contextPercent != null && { contextPercent }),
-      ...(model && { model }),
+      ...(resolvedModel && { model: resolvedModel }),
       ...(agentName && { agentName }),
     };
-
-    const targetMessageId = this.resolveAssistantMessageIdForUsage(sessionId, assistantMessageId);
-    if (!targetMessageId) return;
 
     this.logAssistantModelLabel(
       'usage-from-final',
       sessionId,
       targetMessageId,
-      this.store.getMessageMetadata?.(sessionId, targetMessageId)?.model as string | undefined,
-      model,
+      typeof existingModel === 'string' ? existingModel : undefined,
+      resolvedModel,
       `payloadModel=${model ?? 'none'}`,
     );
     this.store.updateMessage(sessionId, targetMessageId, {
@@ -13061,7 +13169,7 @@ this.logAssistantModelLabel(
     );
     this.cleanupSessionTurn(sessionId);
     this.resolveTurn(sessionId);
-    // 同上：预热 ping 轮零可见（契约与出口清单见 prewarmGatewayTurn）。
+    // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
     // 本函数开头已有 turn.isPrewarmTurn 早退，守卫是防御性的。
     if (!this.isPrewarmTurnActive(turn)) {
       this.store.updateSession(sessionId, { status: 'running' });
@@ -13907,7 +14015,7 @@ this.logAssistantModelLabel(
           return;
         }
 
-        const reusedMessageId = this.reuseFinalAssistantMessage(sessionId, canonicalSegmentText);
+        const reusedMessageId = this.reuseFinalAssistantMessage(sessionId, canonicalSegmentText, turn.model);
         if (reusedMessageId) {
           turn.assistantMessageId = reusedMessageId;
           return;
@@ -13916,10 +14024,11 @@ this.logAssistantModelLabel(
         const assistantMessage = this.store.addMessage(sessionId, {
           type: 'assistant',
           content: canonicalSegmentText,
-          metadata: {
-            isStreaming: false,
-            isFinal: true,
-          },
+          metadata: this.buildFinalAssistantMetadata(
+            sessionId,
+            null,
+            turn.model || this.resolveCurrentModelForSession(sessionId),
+          ),
         });
         turn.assistantMessageId = assistantMessage.id;
         this.emit('message', sessionId, assistantMessage);
@@ -13929,10 +14038,11 @@ this.logAssistantModelLabel(
       const session = this.store.getSession(sessionId);
       const currentMessage = session?.messages.find((message) => message.id === turn.assistantMessageId);
       const currentText = currentMessage?.content.trim() ?? '';
-      const finalMetadata = {
-        isStreaming: false,
-        isFinal: true,
-      };
+      const finalMetadata = this.buildFinalAssistantMetadata(
+        sessionId,
+        turn.assistantMessageId,
+        turn.model || this.resolveCurrentModelForSession(sessionId),
+      );
       if (canonicalSegmentText === currentText) {
         // Content matches but renderer may not have received the last throttled update.
         // Force-emit so the UI shows the final text.
@@ -14959,170 +15069,5 @@ this.logAssistantModelLabel(
    */
   async ensureReady(): Promise<void> {
     await this.ensureGatewayClientReady();
-  }
-
-  // ─── Gateway Turn Prewarm ────────────────────────────────────────────────
-
-  private gatewayPrewarmInFlight = false;
-  private gatewayPrewarmCompleted = false;
-  private static readonly GATEWAY_PREWARM_ABORT_DELAY_MS = 4_000;
-  /** abort guard 的轮询间隔：第一次检查在 4s（见 GATEWAY_PREWARM_ABORT_DELAY_MS），之后每 500ms 一次。 */
-  private static readonly GATEWAY_PREWARM_ABORT_POLL_MS = 500;
-  /** guard 最多轮询多久。ping 的 turn 若因异常始终没注册，到点收掉定时器，避免长挂。 */
-  private static readonly GATEWAY_PREWARM_ABORT_DEADLINE_MS = 30_000;
-
-  /**
-   * Issue one trivial turn against the most recently used default (main-agent)
-   * session immediately after the gateway becomes ready, so the gateway
-   * process computes and caches its cold per-process state before the user's
-   * first real turn. Measured cold-costs (2026-09-07, see perf doc §9.2):
-   *
-   *   - skill snapshot  1058ms   — process-wide `skillSnapshotCache` (cold
-   *     only on first resolution; reusable across runs afterwards)
-   *   - MCP bundle       637ms   — per-session `getOrCreateSessionMcpRuntime`
-   *   - plugin metadata   291ms   — cold module import / metadata load
-   *
-   * The engine's own prewarmers (`server-startup-context-cache-prewarm`,
-   * `server-startup-handler-prewarm`) only cover prompt-cache, the session
-   * roster and plugin listing — NOT the three stages above — so the app has
-   * to trigger them with one real (then promptly aborted) turn.
-   *
-   * `skipInitialUserMessage` keeps this turn out of the session store: no user
-   * message is persisted and nothing is emitted to renderers, so the prewarm
-   * is invisible to the UI. The abort guard fires shortly after the prepare
-   * stages complete so we never pay for a full model reply either. Safe to
-   * call multiple times; only the first wins.
-   *
-   * ──「零可见」出口清单（新增任何写会话状态/推消息的出口时照此过闸）────────
-   * ping 轮唯一允许的效果是"让引擎把冷缓存热起来"，除此之外一律不许碰 store
-   * 和 renderer。目前这些出口都装了闸，缺一不可：
-   *   1. runTurn 开头置 running ············ options.isPrewarmTurn
-   *   2. resolveAssistantSegmentText ······· turn.isPrewarmTurn（三条回复路径）
-   *   3. thinking controller sync/finalize · turn.isPrewarmTurn
-   *   4. handleChatFinal（正常收尾 / heartbeat 分支）
-   *   5. finalizeDeferredCompletion ········ turn.isPrewarmTurn
-   *   6. waitForRecoverableOpenClawRetry（含 emitContextMaintenance）
-   *   7. postponeChatFinalCompletion / cancelChatFinalCompletion
-   *   8. context compaction phase === 'start'
-   *   9. abort guard（轮询式退休，见下）
-   * 遗漏任何一处的症状都一样：左侧列表某个对话冒绿点、updated_at 被刷成
-   * 「刚刚」、看起来像"另一个对话自己执行了"（2026-09-24 反复反馈）。
-   */
-  async prewarmGatewayTurn(): Promise<boolean> {
-    if (this.gatewayPrewarmInFlight || this.gatewayPrewarmCompleted) {
-      return false;
-    }
-    this.gatewayPrewarmInFlight = true;
-    try {
-      if (!this.gatewayClient) {
-        console.log('[OpenClawRuntime] prewarm skipped: gateway client not connected.');
-        return false;
-      }
-      const sessions = this.store.listSessions(1, 0, 'main');
-      const session = sessions[0];
-      if (!session) {
-        console.log('[OpenClawRuntime] prewarm skipped: no default main-agent session yet.');
-        return false;
-      }
-      // Never send the ping when a real turn is already active on the prewarm
-      // session: the queued ping would race the user's run on the gateway and
-      // the abort guard would have to distinguish them anyway. (The remaining
-      // check-to-registration race is closed at runTurn's registration: a real
-      // turn that slips past this check displaces the ping, and a ping that
-      // slips past it self-aborts — see the turn-slot race guard there.)
-      if (this.activeTurns.has(session.id)) {
-        console.log('[OpenClawRuntime] prewarm skipped: user turn already active on the prewarm session.');
-        return false;
-      }
-      const startedAt = Date.now();
-
-      // Abort the prewarm run shortly after dispatch so await never blocks on
-      // a full model reply, while still letting the cold prepare stages
-      // (skill snapshot => MCP bundle => plugin setup) warm the caches. The
-      // stop also clears the activeTurn, so it cannot collide with a real turn.
-      // 轮询式 abort guard，而不是 4s 一次性检查 —— 这是「改了还是那样」的真
-      // 根因（2026-09-24 定位）。ping 的 turn 是 continueSession 内部走完准备
-      // 阶段（分类 / 路由 / skill snapshot / MCP bundle / 插件元数据，冷启动
-      // 合计 2s+，再加网络往返）之后才注册到 activeTurns 的；一次性检查经常在
-      // turn 注册之前就跑完了，此时 activeTurns.get() 是 undefined，整个 if
-      // 不成立、静默什么都不做 —— ping 轮于是活到模型答完。日志铁证：那次
-      // await 了 58807ms，却连一条 "abort guard firing" 都没有，用户就在另一个
-      // 对话里看见 ping 的回复，还被刷成 running /「刚刚」。轮询之后无论 turn
-      // 何时注册，都会在下一 tick 被退休。
-      const abortDeadline = startedAt + OpenClawRuntimeAdapter.GATEWAY_PREWARM_ABORT_DEADLINE_MS;
-      const abortTimer = setInterval(() => {
-        const activeTurn = this.activeTurns.get(session.id);
-        // Only abort our own ping turn. A real user turn that raced into the
-        // prewarm window replaced the ping in activeTurns (or was set after
-        // it) and must survive — 2026-09-14 misfire: checking session.id
-        // alone killed the user's in-flight weather run 4s in.
-        if (activeTurn?.isPrewarmTurn) {
-          // 到 GATEWAY_PREWARM_ABORT_DELAY_MS 之前先不动手：那几段冷准备正是
-          // 预热要的收益，提前退休就白跑一趟。
-          if (Date.now() - startedAt < OpenClawRuntimeAdapter.GATEWAY_PREWARM_ABORT_DELAY_MS) {
-            return;
-          }
-          console.log(
-            `[OpenClawRuntime] prewarm abort guard firing for session ${session.id} `
-            + `after ${Date.now() - startedAt}ms.`,
-          );
-          // retirePrewarmPingTurn, NOT stopSession (2026-09-23 反馈：另一条对话
-          // 自己冒出回复 / 自己"停了")。ping 落在用户的真实会话上时，stopSession
-          // 会一次留下三处污染：
-          //   1. manuallyStoppedSessions —— 桌面会话此后永久吞事件（ensureActiveTurn
-          //      在 14499 直接 return），用户那个对话再也不响；
-          //   2. status:'idle' + emitSessionStatus + emit('sessionStopped') —— UI 上
-          //      表现为"另一个对话自己停了"；
-          //   3. 清 turn 时没记 recentlyClosedRunId —— 迟到的 chat.final 落到
-          //      ensureActiveTurn 会重建一个 isPrewarmTurn=false 的新 turn，绕过
-          //      resolveAssistantSegmentText 的短路，把 ping 的回复连同思考一起
-          //      落库并推给 UI（即用户看到的"另一个对话自己回了句在的，有什么可以
-          //      帮你的？"）。这正是 127e91ee47 修了却没生效的原因：它堵的是 turn
-          //      上的标记，真凶是标记随 turn 一起被 stopSession 销毁后重建。
-          // retire 走的是同一条既有的 best-effort 语义（7820-7826）：只做客户端
-          // 隔离，不 abort gateway run —— 不做 session 级 abort 是因为它的 fallback
-          // 会误杀同会话里用户的 run（2026-09-14 misfire 同类事故）。
-          this.retirePrewarmPingTurn(session.id, activeTurn, 'abort-guard');
-          clearInterval(abortTimer);
-          return;
-        }
-        // 真实 turn 顶替了 ping（或被用户停掉）：交回正常路径，别碰它。
-        if (activeTurn) {
-          clearInterval(abortTimer);
-          return;
-        }
-        // ping 的 turn 还没注册：继续等，直到 deadline。过点就收掉定时器，
-        // 避免长挂的 interval；这种情况下 ping 连 turn 都没建起来，也就没有
-        // 任何可见副作用。
-        if (Date.now() >= abortDeadline) {
-          console.log(
-            `[OpenClawRuntime] prewarm abort guard gave up waiting for the ping turn `
-            + `to register on session ${session.id}.`,
-          );
-          clearInterval(abortTimer);
-        }
-      }, OpenClawRuntimeAdapter.GATEWAY_PREWARM_ABORT_POLL_MS);
-
-      try {
-        await this.continueSession(session.id, 'ping', { skipInitialUserMessage: true, isPrewarmTurn: true });
-      } finally {
-        clearInterval(abortTimer);
-        // If the model answered before the guard fired, the turn already ended
-        // on its own; nothing else to clean up (skipInitialUserMessage left no
-        // store record).
-      }
-
-      this.gatewayPrewarmCompleted = true;
-      console.log(
-        `[OpenClawRuntime] gateway turn prewarm completed in ${Date.now() - startedAt}ms `
-        + `(session ${session.id}).`,
-      );
-      return true;
-    } catch (error) {
-      console.warn('[OpenClawRuntime] gateway turn prewarm failed:', error);
-      return false;
-    } finally {
-      this.gatewayPrewarmInFlight = false;
-    }
   }
 }
