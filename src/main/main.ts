@@ -16094,6 +16094,18 @@ if (sessionAgentId !== 'main') {
     }
   };
 
+  // noAuth 请求共用的非持久隔离 session。
+  // 这里必须复用同一个 partition：按请求随机取名字会让 Electron 为每次调用新建一个
+  // network context（socket pool / DNS 缓存 / 代理解析各一份），而这些非持久 session
+  // 直到 app 退出都不会回收——登录、发码、登出各来几次就会一路累积。
+  let noAuthIsolatedSession: ReturnType<typeof session.fromPartition> | null = null;
+  const getNoAuthIsolatedSession = () => {
+    if (!noAuthIsolatedSession) {
+      noAuthIsolatedSession = session.fromPartition('noauth-isolated');
+    }
+    return noAuthIsolatedSession;
+  };
+
   // API 代理处理程序 - 解决 CORS 问题
   ipcMain.handle(
     'api:fetch',
@@ -16157,13 +16169,24 @@ if (sessionAgentId !== 'main') {
           ? AbortSignal.timeout(options.timeoutMs)
           : undefined;
 
-        // noAuth 请求用全新非持久隔离 session 发出（不读 defaultSession 任何 cookie/
-        // 缓存），从根上保证请求零登录态——即使 defaultSession 里有删不干净的残留，
-        // 网关也绝不会把验证码/登录请求判到旧账号头上。非持久 partition 用完即弃，
-        // 不会污染 long-lived 会话。
+        // noAuth 请求走非持久隔离 session（不读 defaultSession 任何 cookie/缓存），
+        // 从根上保证请求零登录态——即使 defaultSession 里有删不干净的残留，网关也
+        // 绝不会把验证码/登录请求判到旧账号头上。该 session 不落盘，但按 partition
+        // 名复用（见 getNoAuthIsolatedSession），避免每次请求新建一个永不回收的
+        // network context。
         const fetchSession = options.noAuth
-          ? session.fromPartition(`noauth-${Math.random().toString(36).slice(2)}`)
+          ? getNoAuthIsolatedSession()
           : session.defaultSession;
+
+        const startedAt = Date.now();
+        // 分三段埋点：发出 / 收到响应头 / 读完 body。只打一条「-> 200」的话，请求一旦
+        // 挂在读 body 上（body 流既不结束也不报错），日志里就只剩「发出」没有「回来」，
+        // 与「请求根本没发出去」无法区分。
+        if (logTraffic) {
+          console.log(
+            `[api:fetch] ${options.method} ${sanitizedUrl} -> sent (noAuth=${options.noAuth === true}, timeoutMs=${options.timeoutMs ?? 'none'})`,
+          );
+        }
 
         const response = await fetchSession.fetch(options.url, {
           method: options.method,
@@ -16175,12 +16198,24 @@ if (sessionAgentId !== 'main') {
         const contentType = response.headers.get('content-type') || '';
         let data: string | object;
 
+        if (logTraffic) {
+          console.log(
+            `[api:fetch] ${options.method} ${sanitizedUrl} <- headers ${response.status} (${Date.now() - startedAt}ms, contentType=${contentType || 'none'})`,
+          );
+        }
+
+        const bodyStartedAt = Date.now();
         if (contentType.includes('text/event-stream')) {
           data = await response.text();
         } else if (contentType.includes('application/json')) {
           data = await response.json();
         } else {
           data = await response.text();
+        }
+        if (logTraffic) {
+          console.log(
+            `[api:fetch] ${options.method} ${sanitizedUrl} <- body done (${Date.now() - bodyStartedAt}ms)`,
+          );
         }
 
         return {

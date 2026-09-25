@@ -40,6 +40,18 @@ import { websocketService } from './websocket';
 const USER_CONFIG_KEY = 'user_config';
 const NEWAPI_CONFIG_KEY = 'newapi_config';
 
+/**
+ * api:fetch 失败时的用户提示。超时（AbortSignal.timeout 触发，main 侧 statusText/error
+ * 为 abort/timeout 文案）和「连不上」要分开讲：否则请求明明已经发出、只是没等到响应，
+ * 用户看到「网络连接失败」会一直重试同一条挂住的路径。
+ */
+const describeFetchFailure = (response: { statusText?: string; error?: string }): string => {
+  const detail = `${response.statusText || ''} ${response.error || ''}`;
+  return /abort|timeout|timed out/i.test(detail)
+    ? '登录请求超时，请重试'
+    : '网络连接失败，请检查网络后重试';
+};
+
 interface AuthStateRefreshResult {
   isLoggedIn: boolean;
   user: UserProfile | null;
@@ -1380,6 +1392,9 @@ class AuthService {
         url,
         method: 'POST',
         noAuth: true,
+        // 登录链路必须限时：main 侧 fetch 在读 body 阶段可能僵死（body 流既不结束也
+        // 不报错），不限时会让按钮永远停在「登录中...」。与 sendCode 保持同一个值。
+        timeoutMs: 15_000,
         headers: {
           'Content-Type': 'application/json',
           'tenant-id': '1',
@@ -1402,14 +1417,14 @@ class AuthService {
         console.log('[AuthService] Network error or empty response');
         return {
           success: false,
-          message: '网络连接失败，请检查网络后重试',
+          message: describeFetchFailure(response),
         };
       }
 
-      const data = response.data as { 
-        code: number; 
-        msg: string; 
-        data: MultiEnterpriseSmsLoginData | null 
+      const data = response.data as {
+        code: number;
+        msg: string;
+        data: MultiEnterpriseSmsLoginData | null
       };
 
       console.log('[AuthService] Parsed Response Code:', data.code);
@@ -1579,6 +1594,8 @@ class AuthService {
         url,
         method: 'POST',
         noAuth: true,
+        // 同 smsLogin：企业确认这一步也在登录链上，必须限时，不能让 UI 无限转圈。
+        timeoutMs: 15_000,
         headers: {
           'Content-Type': 'application/json',
           'tenant-id': '1',
@@ -1594,14 +1611,14 @@ class AuthService {
         console.log('[AuthService] Network error or empty response');
         return {
           success: false,
-          message: '网络连接失败，请检查网络后重试',
+          message: describeFetchFailure(response),
         };
       }
 
-      const data = response.data as { 
-        code: number; 
-        msg: string; 
-        data: LoginConfirmData | null 
+      const data = response.data as {
+        code: number;
+        msg: string;
+        data: LoginConfirmData | null
       };
 
       if (data.code === 0 && data.data) {
@@ -1703,6 +1720,8 @@ class AuthService {
         url,
         method: 'POST',
         noAuth: true,
+        // 同 smsLoginMultiEnterprise：单企业短信登录也必须限时。
+        timeoutMs: 15_000,
         headers: {
           'Content-Type': 'application/json',
           'tenant-id': '1',
@@ -1808,7 +1827,7 @@ class AuthService {
         console.log('[AuthService] Response not ok, status:', response.status);
         return {
           success: false,
-          message: `请求失败: ${response.status}`,
+          message: describeFetchFailure(response),
         };
       }
     } catch (error) {
