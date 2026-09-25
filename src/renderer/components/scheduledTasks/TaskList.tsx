@@ -18,6 +18,7 @@ import { scheduledTaskService } from '../../services/scheduledTask';
 import { RootState } from '../../store';
 import { selectTask, setViewMode } from '../../store/slices/scheduledTaskSlice';
 import EditIcon from '../icons/EditIcon';
+import LoadingIcon from '../icons/LoadingIcon';
 import TrashIcon from '../icons/TrashIcon';
 import { getTaskAnalyticsParams, reportScheduledTaskAction } from './analytics';
 import ScheduledTaskDataState from './ScheduledTaskDataState';
@@ -35,6 +36,7 @@ import {
   getTaskDisplayStatus,
   getTaskPromptText,
   isScheduledTaskModelUnavailable,
+  TaskDisplayStatus,
 } from './utils';
 
 const listPageClass = 'px-6 py-5';
@@ -133,7 +135,12 @@ const TaskCard: React.FC<TaskCardProps> = ({ task, onRequestDelete }) => {
   }, [showMenu]);
 
   const displayStatus = getTaskDisplayStatus(task);
-  const isRunning = displayStatus === 'running';
+  // 手动运行派发后到引擎真正跑起来之间，引擎状态里还没有 runningAtMs；
+  // 只看引擎状态的话这段空窗里「立即运行」又是可点的（见 pendingRunAtMs）。
+  const pendingRunAtMs = useSelector(
+    (state: RootState) => state.scheduledTask.pendingRunAtMs[task.id],
+  );
+  const isRunning = displayStatus === 'running' || pendingRunAtMs !== undefined;
   const promptText = getTaskPromptText(task);
   const nextRunLabel = task.enabled ? formatNextRunRelative(task.state.nextRunAtMs) : null;
   // Saved model no longer resolves: flag it on the card so the problem is
@@ -276,8 +283,15 @@ const TaskCard: React.FC<TaskCardProps> = ({ task, onRequestDelete }) => {
                     disabled={isRunning}
                     className={`${menuItemClassName} disabled:opacity-50`}
                   >
-                    <PlayIcon className={menuIconClassName} />
-                    {i18nService.t('scheduledTasksRun')}
+                    {/* 运行中换成转圈 + 「运行中」：只是变淡的话，用户会以为没点上。 */}
+                    {isRunning ? (
+                      <LoadingIcon className={`${menuIconClassName} animate-spin`} aria-hidden="true" />
+                    ) : (
+                      <PlayIcon className={menuIconClassName} />
+                    )}
+                    {i18nService.t(
+                      isRunning ? 'scheduledTasksStatusRunning' : 'scheduledTasksRun',
+                    )}
                   </button>
                   <button
                     type="button"
@@ -339,7 +353,7 @@ const TaskCard: React.FC<TaskCardProps> = ({ task, onRequestDelete }) => {
             </span>
           )}
           <TaskStatusChip
-            status={displayStatus}
+            status={isRunning ? TaskDisplayStatus.Running : displayStatus}
             title={
               task.state.lastRunAtMs
                 ? `${i18nService.t('scheduledTasksLastRun')} · ${formatDateTimeMinute(new Date(task.state.lastRunAtMs))}`

@@ -25,12 +25,14 @@ import {
   TaskStatus,
 } from './constants';
 import { isScheduledTaskModelUnavailableError } from './modelUnavailable';
+import { resolveCronSessionTargetFix } from './sessionTargetPolicy';
 import type {
   RunFilter,
   Schedule,
   ScheduledTask,
   ScheduledTaskDelivery,
   ScheduledTaskInput,
+  ScheduledTaskModelAutoSwitchEvent,
   ScheduledTaskPayload,
   ScheduledTaskRun,
   ScheduledTaskRunWithName,
@@ -139,6 +141,11 @@ interface GatewayRunLogEntry {
   summary?: string;
   deliveryStatus?: string;
   deliveryError?: string;
+  /**
+   * 引擎侧 CronRunLogEntrySchema 有 model / provider / usage，这里只取
+   * model（运行历史上要显示「本轮实际跑的模型」）。其余字段暂时不消费。
+   */
+  model?: string;
 }
 
 /**
@@ -494,13 +501,28 @@ export function buildGatewayJobRepairPatch(
   const isImAnnounce = job.delivery?.mode === DeliveryMode.Announce
     && Boolean(job.delivery.channel)
     && job.delivery.channel !== DeliveryChannel.Last;
+  let persistentTarget: SessionTargetType | undefined;
   if (
     job.sessionTarget === SessionTarget.Main
     && sessionKey
     && !isImAnnounce
     && isManagedSessionKey(sessionKey)
   ) {
-    patch.sessionTarget = buildPersistentSessionTarget(sessionKey);
+    persistentTarget = buildPersistentSessionTarget(sessionKey);
+    patch.sessionTarget = persistentTarget;
+  }
+
+  // 再问一遍「这个组合合法吗」：agentTurn 停在 main 上（0924 那条写反的归一化留下
+  // 的）、或者停在 0925 实验留下的 `session:cron:` 坏形态上，都要拉回 isolated，
+  // 否则任务要么被引擎拒收、要么每次运行都在 admission 阶段失败。上面那条刻意绑定
+  // 的 `session:<job.sessionKey>` 是合法目标，不会被这里覆盖。判据与新建、改任务、
+  // 启动迁移共用同一份：sessionTargetPolicy。
+  const sessionTargetFix = resolveCronSessionTargetFix({
+    sessionTarget: persistentTarget ?? job.sessionTarget,
+    payload: job.payload,
+  });
+  if (sessionTargetFix) {
+    patch.sessionTarget = sessionTargetFix;
   }
 
   return Object.keys(patch).length > 0 ? patch : null;
@@ -734,6 +756,7 @@ export function mapGatewayRun(
     error: status === TaskStatus.Success ? null : (entry.error ?? null),
     summary: entry.summary ?? null,
     deliveryError: entry.deliveryError ?? null,
+    model: entry.model ?? null,
   };
 }
 
@@ -753,6 +776,8 @@ function mapRunningJobToRun(job: GatewayJob): ScheduledTaskRun | null {
     error: null,
     summary: null,
     deliveryError: null,
+    // 运行中的那一轮还没跑到落模型的那一步；显示 null 比猜一个更诚实。
+    model: null,
   };
 }
 
@@ -946,17 +971,53 @@ export class CronJobService {
     }
   }
 
+  /**
+   * 写引擎之前，把这次更新合并后的 sessionTarget 拉回合法组合（见
+   * sessionTargetPolicy）。
+   *
+   * 每次都查一次存量任务是必要的代价：cron.update 校验的是**合并后的完整任务**，
+   * 所以「任务停在 main、这次只改 payload」这种更新同样会撞
+   * `main cron jobs require payload.kind="systemEvent" or "script"` —— 用户在编辑页
+   * 改模型就是这么失败的。只在 patch 里带了 sessionTarget 时才查，正好漏掉这一类。
+   *
+   * 传进 patch 的 sessionTarget 以调用方给的为准；调用方没给时用存量任务的，
+   * payload 同理 —— 但要按「合并后」的样子判断，而不是只看 patch 里有什么。
+   */
+  private async normalizeJobSessionTarget(
+    id: string,
+    input: Partial<ScheduledTaskInput>,
+    patch: Record<string, unknown>,
+  ): Promise<void> {
+    const current = await this.getJobRaw(id);
+    const mergedTarget = (input.sessionTarget ?? current?.sessionTarget ?? undefined) as
+      | SessionTargetType
+      | undefined;
+    const mergedPayload = input.payload ?? current?.payload;
+    const fix = resolveCronSessionTargetFix({
+      sessionTarget: mergedTarget,
+      payload: mergedPayload,
+    });
+    if (!fix || fix === mergedTarget) return;
+    patch.sessionTarget = fix;
+  }
+
   async addJob(input: ScheduledTaskInput): Promise<ScheduledTask> {
     const client = await this.client();
     // forCreate: cron.add's schema rejects null routing fields (unlike the
     // patch semantics of cron.update, which uses null to clear residue).
     const gatewayDelivery = toGatewayDelivery(input.delivery, { forCreate: true });
+    // 建任务时就落成合法组合（见 sessionTargetPolicy）：agentTurn 落 isolated、
+    // systemEvent 落 main。表单给的目标本来就该是这个，这里兜一道，免得非法组合被
+    // 存进引擎 —— 存进去之后每一轮 cron.update 都会连带被拒，用户改什么都保存失败。
+    const sessionTarget =
+      resolveCronSessionTargetFix({ sessionTarget: input.sessionTarget, payload: input.payload })
+      ?? input.sessionTarget;
     const job = await client.request<GatewayJob>('cron.add', {
       name: input.name,
       description: input.description || undefined,
       enabled: input.enabled,
       schedule: toGatewaySchedule(input.schedule),
-      sessionTarget: input.sessionTarget,
+      sessionTarget,
       wakeMode: input.wakeMode,
       payload: toGatewayPayload(input.payload, this.appDataName),
       ...(gatewayDelivery ? { delivery: gatewayDelivery } : {}),
@@ -987,6 +1048,7 @@ export class CronJobService {
     if (input.agentId !== undefined) patch.agentId = input.agentId?.trim() || null;
     if (input.sessionKey !== undefined) patch.sessionKey = input.sessionKey?.trim() || null;
 
+    await this.normalizeJobSessionTarget(id, input, patch);
     const job = await client.request<GatewayJob>('cron.update', { id, patch });
     const mapped = mapGatewayJob(job);
     this.jobNameCache.set(mapped.id, mapped.name);
@@ -1049,6 +1111,22 @@ export class CronJobService {
    */
   refreshRenderers(): void {
     this.emitFullRefresh();
+  }
+
+  /**
+   * 兜底换模型之后补一句「换过了」。
+   *
+   * 刷新任务列表只解决「显示的是新模型」，解决不了「我知道它被换过」——
+   * 自动触发的那一轮没有手动运行那样的返回值，渲染层凭空看到模型变了。用户
+   * 2026-09-25 的要求正是这一句：模型报错要提示「当前模型报错，已自动切换成
+   * 其他模型」。只发提示，不重复刷新（换模型那一步已经 refreshRenderers 过）。
+   */
+  notifyModelAutoSwitched(event: ScheduledTaskModelAutoSwitchEvent): void {
+    BrowserWindow.getAllWindows().forEach(window => {
+      if (!window.isDestroyed()) {
+        window.webContents.send(IpcChannel.ModelAutoSwitched, event);
+      }
+    });
   }
 
   async listRuns(

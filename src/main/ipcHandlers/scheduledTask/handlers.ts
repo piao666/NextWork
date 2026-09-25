@@ -1,12 +1,12 @@
 import { ipcMain } from 'electron';
 
 import {
-  DeliveryChannel as STDeliveryChannel,
   DeliveryMode as STDeliveryMode,
   IpcChannel as ScheduledTaskIpc,
   PayloadKind as STPayloadKind,
   SessionTarget as STSessionTarget,
 } from '../../../scheduledTask/constants';
+import { resolveCronSessionTargetFix } from '../../../scheduledTask/sessionTargetPolicy';
 import type { CronJobService } from '../../../scheduledTask/cronJobService';
 import type {
   ScheduledTask,
@@ -361,58 +361,24 @@ function describeRunFilter(
   };
 }
 
-/** Whether a job delivers its result into an IM conversation. */
-function isImAnnounceDelivery(delivery: unknown): boolean {
-  if (!delivery || typeof delivery !== 'object') return false;
-  const record = delivery as { mode?: unknown; channel?: unknown };
-  if (record.mode !== STDeliveryMode.Announce) return false;
-  if (typeof record.channel !== 'string' || !record.channel.trim()) return false;
-  return record.channel !== STDeliveryChannel.Last;
-}
-
 /**
- * Moves a scheduled task off the isolated per-run session onto its own stable
- * cron session.
+ * 这里曾有一条归一化：把 `isolated`（无 sessionKey、非 IM 投递）改写为 `main`，
+ * 想借 main 的稳定 `cron:<jobId>` 会话让历次运行共享上下文（0924 报障「每轮重新
+ * 自我介绍」）。
  *
- * `isolated` mints a brand-new empty conversation for every run
- * (`cron:<jobId>:run:<runId>`, see openclaw run-prepare / resolveCronSession with
- * `forceNew`), so the model starts each run with no history at all and reports
- * exactly that — "由于没有历史记录，我将分享…" (reported 2026-09-24, where a task
- * created from the task form re-introduced itself every single run and had no way
- * to avoid repeating what it had already shared).
+ * 它从未生效过，而且会误伤：引擎的 cron 校验写死了 `main` 只接受
+ * `payload.kind = systemEvent / script`（或它自有的 heartbeat /
+ * skillCollectionReview），agentTurn 只能是 isolated / current / `session:<key>`。
+ * 于是每一轮 `cron.update` 都被引擎回
+ * `main cron jobs require payload.kind="systemEvent" or "script"` —— 迁移路径把
+ * 它吞进主进程日志（见 migrateScheduledTaskSessionTargets），而用户编辑任务时
+ * 直接看到「保存失败：…」，改模型这种必然携带 payload 的编辑 100% 触发。
  *
- * `main` without a `sessionKey` keeps the engine on the stable `cron:<jobId>`
- * session, which is not reaped, so run N+1 sees what runs 1..N did. The chat
- * session key is dropped on purpose: binding a task to a user conversation would
- * write unattended output into it. Jobs that already run on a bound session
- * (`main` + sessionKey, e.g. tasks created from inside a chat) are left alone —
- * those already carry history.
- *
- * Jobs announcing into an IM conversation keep `isolated`: their result belongs
- * to the channel, and a local session would only duplicate it.
+ * 0925 又试过把 agentTurn 挪到 `session:cron:<jobId>` 求跨轮上下文，形态存得下、
+ * 每次运行却在引擎 admission 阶段失败（详见 scheduledTask/sessionTargetPolicy.ts
+ * 文件头），也已撤回。判据现在收在 sessionTargetPolicy 一处，建任务、改任务、
+ * list 自愈、启动迁移四个出口共用，这里不再插手。
  */
-function applyLocalSessionTargetNormalization(normalizedInput: Record<string, any>): void {
-  if (normalizedInput.sessionTarget !== STSessionTarget.Isolated) return;
-  if (isImAnnounceDelivery(normalizedInput.delivery)) return;
-  if (hasExplicitSessionKey(normalizedInput.sessionKey)) return;
-
-  normalizedInput.sessionTarget = STSessionTarget.Main;
-  delete normalizedInput.sessionKey;
-}
-
-/**
- * Whether a task names a session key of its own.
- *
- * `isolated` with a key is a deliberate explicit binding — the shape
- * ManualTaskPolicy.toWireBinding produces for BindingKind.SessionKey (a task
- * pinned to one named conversation, IM keys included) — so it already carries
- * history and must not be rewritten. Only the keyless form is the per-run empty
- * session this normalization exists to fix; conflating the two would silently
- * unbind those tasks.
- */
-function hasExplicitSessionKey(sessionKey: unknown): boolean {
-  return typeof sessionKey === 'string' && sessionKey.trim().length > 0;
-}
 
 function cloneDelivery(delivery?: ScheduledTaskDelivery): ScheduledTaskDelivery | undefined {
   return delivery ? { ...delivery } : undefined;
@@ -525,19 +491,25 @@ export async function migrateScheduledTaskAnnounceJobs(
   return result;
 }
 
-/** Patch that moves an already-created isolated task onto its own cron session. See applyLocalSessionTargetNormalization. */
+/**
+ * 存量任务里 sessionTarget 与 payload.kind 不匹配时给出的修正补丁。判据见
+ * sessionTargetPolicy —— agentTurn 拉回 isolated，systemEvent 推回 main。
+ */
 function buildSessionTargetPatch(task: ScheduledTask): Partial<ScheduledTaskInput> | null {
-  if (task.sessionTarget !== STSessionTarget.Isolated) return null;
-  if (isImAnnounceDelivery(task.delivery)) return null;
-  if (hasExplicitSessionKey(task.sessionKey)) return null;
-  return { sessionTarget: STSessionTarget.Main, sessionKey: null };
+  const sessionTarget = resolveCronSessionTargetFix({
+    sessionTarget: task.sessionTarget,
+    payload: task.payload,
+  });
+  // 只动 sessionTarget：sessionKey 是任务刻意绑定的投递/唤醒通道，改目标跟它无关，
+  // 顺手清掉等于静默解绑。
+  return sessionTarget ? { sessionTarget } : null;
 }
 
 /**
- * Repairs tasks created before isolated targets were normalized away, so they
- * stop starting every run from an empty transcript. Runs once per engine
- * startup alongside the announce migration; idempotent by construction (the
- * patch only applies while a task is still isolated).
+ * 修掉两类非法组合：0924 那条写反的归一化留下的 `agentTurn + main`（引擎会拒收
+ * 整个任务，用户改什么都保存失败），以及 0925 实验留下的 `session:cron:<jobId>`
+ * （形态合法、每次运行都在引擎 admission 阶段失败）。每次都跑一遍、幂等：形态已
+ * 合法的任务被 buildSessionTargetPatch 直接跳过。
  */
 export async function migrateScheduledTaskSessionTargets(
   deps: Pick<ScheduledTaskHandlerDeps, 'getCronJobService'>,
@@ -551,12 +523,12 @@ export async function migrateScheduledTaskSessionTargets(
       await deps.getCronJobService().updateJob(task.id, patch);
       updated += 1;
       console.log(
-        '[ScheduledTask] migrated isolated task onto its cron session:',
-        JSON.stringify({ id: task.id, name: task.name }),
+        '[ScheduledTask] migrated task onto a legal session target:',
+        JSON.stringify({ id: task.id, name: task.name, sessionTarget: patch.sessionTarget }),
       );
     } catch (error) {
       console.warn(
-        '[ScheduledTask] failed to migrate isolated task:',
+        '[ScheduledTask] failed to migrate task session target:',
         task.id,
         error instanceof Error ? error.message : String(error),
       );
@@ -564,7 +536,7 @@ export async function migrateScheduledTaskSessionTargets(
   }
   const result = { checked: tasks.length, updated };
   if (updated > 0) {
-    console.log('[ScheduledTask] migrated existing isolated tasks:', JSON.stringify(result));
+    console.log('[ScheduledTask] migrated tasks with illegal session targets:', JSON.stringify(result));
   }
   return result;
 }
@@ -624,7 +596,6 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
         getIMGatewayManager,
         getOpenClawRuntimeAdapter,
       });
-      applyLocalSessionTargetNormalization(normalizedInput);
 
       const task = await getCronJobService().addJob(normalizedInput);
       return { success: true, task };
@@ -643,7 +614,6 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
         getIMGatewayManager,
         getOpenClawRuntimeAdapter,
       });
-      applyLocalSessionTargetNormalization(normalizedInput);
 
       const task = await getCronJobService().updateJob(id, normalizedInput);
       return { success: true, task };
@@ -734,6 +704,13 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
           offset,
           filter: describeRunFilter(filter),
         }));
+        // 与 ListAllRuns 对齐：网关没就绪时明确回 ready:false，让渲染层显示
+        // 「引擎启动中」并在 onRefresh 后自动重放，而不是把一次没发出去的查询
+        // 当成「这个任务没有运行记录」。
+        if (!(await ensureScheduledTaskGatewayClient(getOpenClawRuntimeAdapter))) {
+          console.debug('[ScheduledTask] list job run history deferred; gateway is not ready.');
+          return { success: true, ready: false, runs: [] };
+        }
         const runs = await getCronJobService().listRuns(taskId, limit, offset, filter);
         console.debug('[ScheduledTask] list job run history result:', JSON.stringify({
           taskId,
@@ -741,7 +718,7 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
           offset,
           returnedCount: runs.length,
         }));
-        return { success: true, runs };
+        return { success: true, ready: true, runs };
       } catch (error) {
         console.warn('[ScheduledTask] list job run history failed:', JSON.stringify({
           taskId,

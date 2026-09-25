@@ -83,6 +83,12 @@ export interface ScheduledTaskRun {
   error: string | null;
   summary?: string | null;
   deliveryError?: string | null;
+  /**
+   * 本轮实际使用的模型名（引擎 cron.runs 的 `model` 字段）。
+   * 运行中的那一轮还没有确定模型时为 null；老记录也没有这个字段。
+   * 带自动兜底换模型的场景，这一项就是「实际跑的」而不是任务上配的。
+   */
+  model?: string | null;
 }
 
 export interface ScheduledTaskRunWithName extends ScheduledTaskRun {
@@ -109,6 +115,19 @@ export interface ScheduledTaskStatusEvent {
 
 export interface ScheduledTaskRunEvent {
   run: ScheduledTaskRunWithName;
+}
+
+/**
+ * 兜底换模型：任务原本用的模型跑不通，系统自己换了一个。
+ *
+ * 手动运行会把结果直接回给调用方（渲染层照 returned.switchedTo 自己弹提示），
+ * 自动运行没有那条回路 —— 这个事件就是补上它：`fromModel` 是报错的模型，
+ * `toModel` 是换成的那个，两个都带上，用户才看得出「换过了、从谁换到谁」。
+ */
+export interface ScheduledTaskModelAutoSwitchEvent {
+  jobId: string;
+  fromModel: string;
+  toModel: string;
 }
 
 export interface ScheduledTaskChannelOption {

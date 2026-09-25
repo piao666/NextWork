@@ -21,7 +21,7 @@ import {
   type UserProfile,
   type UserQuota,
 } from '../store/slices/authSlice';
-import { setCurrentSessionId, setSessions } from '../store/slices/coworkSlice';
+import { clearPendingPermissions, setSessions } from '../store/slices/coworkSlice';
 import type { UserInfo } from '../store/slices/loginSlice';
 import type { Model } from '../store/slices/modelSlice';
 import {
@@ -1181,13 +1181,30 @@ class AuthService {
    * 不主动清空再重拉的话，侧边栏与主对话区会继续显示别人的会话（退出登录后换账号
    * 数据"没隔离"的现场观感就是这么来的）。
    *
+   * 只清 sessions 与 currentSessionId 是不够的，2026-09-25 现场：A 账号对话欠费报错、
+   * 换登录 B 之后界面上仍摆着 A 那条报错。两个漏点：
+   *   1. `setCurrentSessionId(null)` 只清 id、不动 `currentSession`，而消息全挂在
+   *      `currentSession.messages` 上 —— 主对话区照旧渲染上一个账号的对话内容。
+   *   2. 没有让在途的 `loadSession` 失效，切换前发出的那一次返回后会把 A 的会话
+   *      重新塞回 `currentSession`（异步竞态，观感是"清过了又回来"）。
+   * 两件事 `coworkService.clearSession()` 都做了（clearCurrentSession + bump
+   * latestLoadSessionRequestId），所以清会话一律走它，不要在这里自己 dispatch。
+   *
+   * `pendingPermissions` 是全局数组（不按 sessionId 索引），不清会把 A 的审批卡片
+   * 浮在 B 的界面上，B 一点"允许"就替 A 批了 —— 一并清掉。
+   * 以后新增会话态字段时，先判断它会不会把上一个账号的东西渲染出来，会就加进这里。
+   *
+   * 这里清的是**内存视图，不删任何落库数据**：A 的会话照旧按 owner_account_key
+   * 存在库里，A 回来登录一样能看到自己的历史。
+   *
    * coworkService 走动态 import，避免 authService ↔ coworkService 的循环依赖。
    */
   private async resetCoworkViewForAccountChange(): Promise<void> {
     store.dispatch(setSessions([]));
-    store.dispatch(setCurrentSessionId(null));
+    store.dispatch(clearPendingPermissions());
     try {
       const { coworkService } = await import('./cowork');
+      coworkService.clearSession();
       await coworkService.loadSessions();
     } catch (error) {
       console.warn('[AuthService] failed to reload cowork sessions after account change:', error);

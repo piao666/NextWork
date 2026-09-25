@@ -822,14 +822,40 @@ describe('buildGatewayJobRepairPatch', () => {
     });
   });
 
-  test('does not retarget an IM announce job', () => {
+  test('pulls an agentTurn job off the main target, IM announce included', () => {
+    // agentTurn + main 是引擎拒收的组合（jobs-validation 的 assertSupportedJobSpec），
+    // 与投递方式无关，所以 IM announce 任务同样要拉回来 —— 投递走的是 delivery 字段，
+    // 换 sessionTarget 不影响它投到哪个渠道。
     const patch = buildGatewayJobRepairPatch(makeGatewayJob({
       sessionTarget: SessionTarget.Main,
       sessionKey: 'agent:main:lobsterai:session-42',
       delivery: { mode: DeliveryMode.Announce, channel: 'feishu', to: 'oc_group' },
     }) as never);
 
-    expect(patch).toBeNull();
+    expect(patch).toEqual({ sessionTarget: SessionTarget.Isolated });
+  });
+
+  test('leaves a legal session target alone', () => {
+    expect(
+      buildGatewayJobRepairPatch(makeGatewayJob({
+        sessionTarget: SessionTarget.Isolated,
+      }) as never),
+    ).toBeNull();
+    // 刻意绑定的会话（非 cron: 前缀）是合法目标，不能被归一化掉。
+    expect(
+      buildGatewayJobRepairPatch(makeGatewayJob({
+        sessionTarget: 'session:agent:main:lobsterai:session-42',
+      }) as never),
+    ).toBeNull();
+  });
+
+  test('retires the legacy session:cron:<jobId> target', () => {
+    // 0925 实验留下的形态：引擎接受保存，但每次运行都在 admission 阶段失败。
+    const patch = buildGatewayJobRepairPatch(makeGatewayJob({
+      sessionTarget: 'session:cron:job-1',
+    }) as never);
+
+    expect(patch).toEqual({ sessionTarget: SessionTarget.Isolated });
   });
 });
 

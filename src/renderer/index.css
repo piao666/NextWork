@@ -1187,6 +1187,22 @@ body.model-dropdown-open .draggable {
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
   }
+
+  /*
+   * 加载指示器例外：转圈是「功能反馈」，不是「装饰动效」。
+   *
+   * 通配符规则把 animate-spin 压成 0.01ms 只播一次 → 图标完全静止，用户看到的
+   * 是「界面卡死」而不是「正在加载」，这恰恰是 reduced-motion 想避免的体验。
+   * 2026-09-25 实机坐实：用户机器 SystemParametersInfo(SPI_GETCLIENTAREAANIMATION)
+   * = False（系统关闭动画效果），定时任务加载页的 spinner 静止不转。
+   *
+   * 本规则必须排在通配符规则之后：两者都带 !important，.animate-spin 的
+   * 特异性(0,1,0)也高于 *(0,0,0)，双重保证后定义者胜出。
+   */
+  .animate-spin {
+    animation-duration: 1s !important;
+    animation-iteration-count: infinite !important;
+  }
 }
 
 /* 数字员工未读红点：sidebar/agentsView 两入口共享已读，任一入口点击后两处红点同时消失（AgentsView 我的员工 + 侧边栏 AgentTreeNode 共用） */

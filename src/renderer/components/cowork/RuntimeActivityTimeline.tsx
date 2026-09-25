@@ -10,6 +10,7 @@ import {
   formatElapsedDuration,
   getActivityStageStatusText,
   getStreamingActivityStatusText,
+  hasText,
 } from './messageDisplayUtils';
 
 const MODEL_RESPONSE_WAITING_HINT_DELAY_MS = 30_000;
@@ -82,15 +83,31 @@ const RuntimeActivityTimeline: React.FC<{
 
   const isPreparation = PREPARATION_STAGES.has(latestEntry.stage);
   const runningSubagents = subagents.filter(subagent => subagent.status === 'running');
+  // 本轮已经吐出了正文：失败行不再占位。
+  //
+  // 用户看到的是「东西出来了」+ 底下紧跟一句「任务执行失败」—— 既不像成功也不像
+  // 失败，只会让人以为这一趟白跑了（2026-09-25 实机反馈：定时任务撞限流，正文照常
+  // 产出，底部却挂着失败）。正文留下，模型名由这一轮的 meta 行承担，用户的原话是
+  // 「只要显示对应的模型就行」。
+  //
+  // 只认真正的正文：思考/评论类消息不算产出（它们本来就随折叠组走），空内容也不算
+  // —— 否则「只有思考没有正文」的失败轮会被误判成跑成功，失败彻底没痕迹。
+  const hasAssistantOutput = messages.some(message => (
+    message.type === 'assistant'
+    && !message.metadata?.isThinking
+    && !message.metadata?.isCommentary
+    && hasText(message.content)
+  ));
   // The tracker is transient. Once the run succeeds, the final assistant
   // answer is the only result shown to the user.
   if (latestEntry.stage === CoworkActivityStage.Completed && runningSubagents.length === 0) {
     return null;
   }
   // 失败行同理：错误条已经在输入框上方把这件事说清楚了，这里不再重复一行
-  // 「任务执行失败」。后台还有子 agent 在跑时不收，那条状态另有信息量。
+  // 「任务执行失败」；本轮有正文产出时同样收掉（理由见 hasAssistantOutput）。
+  // 后台还有子 agent 在跑时不收，那条状态另有信息量。
   if (
-    suppressFailure
+    (suppressFailure || hasAssistantOutput)
     && latestEntry.stage === CoworkActivityStage.Failed
     && runningSubagents.length === 0
   ) {

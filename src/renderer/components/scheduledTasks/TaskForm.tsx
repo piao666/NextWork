@@ -646,13 +646,15 @@ const TaskForm: React.FC<TaskFormProps> = ({
         description: '',
         enabled: true,
         schedule,
-        // 新建任务跑在它自己的稳定 cron 会话上（main + 不带 sessionKey），历次运行共享上下文；
-        // isolated 会让每轮都在全新的空会话里执行，模型看不到任何历史（0924 报障）。
+        // systemEvent（引擎自有文案型任务）只能用 main；agentTurn 反过来不能用 main
+        // —— 引擎的 cron 校验只允许 main 配 systemEvent / script。agentTurn 给
+        // isolated，主进程侧还会按 sessionTargetPolicy 再归一一次（那个文件头部记着：
+        // 0925 试过的 session:cron:<jobId> 会让每次运行都卡在引擎准入，不要再走回去）。
         // 编辑时沿用任务原有的目标：这个表单没有这一项，硬写会篡改任务的绑定语义
         //（isolated + sessionKey 是显式绑定到某个具名会话的任务，不能被抹掉）。
         ...(mode === 'edit' && task
           ? { sessionTarget: task.sessionTarget, sessionKey: task.sessionKey }
-          : { sessionTarget: SessionTarget.Main }),
+          : { sessionTarget: isSystemEventTask ? SessionTarget.Main : SessionTarget.Isolated }),
         wakeMode: WakeMode.Now,
         payload,
         delivery:

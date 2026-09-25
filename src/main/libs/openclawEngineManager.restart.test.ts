@@ -24,6 +24,9 @@ interface SupervisorInternals {
   gatewayRestartTimer: ReturnType<typeof setTimeout> | null;
   startGatewayPromise: Promise<OpenClawEngineStatus> | null;
   attachGatewayExitHandlers: (child: ChildProcess) => void;
+  gatewayGenerationByProcess: WeakMap<ChildProcess, number>;
+  gatewayLifecycleGeneration: number;
+  abandonedRestartStops: WeakSet<object>;
   waitForGatewayReady: (port: number, timeoutMs: number) => Promise<boolean>;
   isGatewayStartupReady: (port: number) => Promise<boolean>;
   setStatus: (status: OpenClawEngineStatus) => void;
@@ -38,6 +41,18 @@ const makeChild = (): ChildProcess => Object.assign(new EventEmitter(), {
   kill: vi.fn(() => true),
 }) as unknown as ChildProcess;
 
+/**
+ * Finish a fake process the way Node finishes a real one.
+ *
+ * Recovery listens for `close` — the point at which the stdio pipes are known
+ * to be drained — so a test that emits only `exit` exercises nothing.
+ */
+function closeChild(child: ChildProcess, code: number | null): void {
+  child.exitCode = code;
+  child.emit('exit', code);
+  child.emit('close', code);
+}
+
 function makeSupervisor() {
   // Avoid the constructor's user-data/runtime setup. These tests exercise the
   // real supervisor methods with fake processes and no gateway or disk writes.
@@ -49,6 +64,7 @@ function makeSupervisor() {
     gatewayGenerationByProcess: new WeakMap(),
     gatewayFailureByProcess: new WeakMap(),
     expectedGatewayExits: new WeakSet(),
+    abandonedRestartStops: new WeakSet(),
     gatewayRestartTimer: null,
     gatewayRestartWait: null,
     gatewayRestartAttempt: 0,
@@ -74,6 +90,10 @@ function makeSupervisor() {
 
 beforeEach(() => {
   vi.useFakeTimers();
+  // Windows shutdown probes liveness with `kill(pid, 0)`. Without this stub the
+  // probe reaches a real process that happens to own PID 123, and a missing one
+  // reports ESRCH — which shutdown reads as "already exited" and settles early.
+  vi.spyOn(process, 'kill').mockReturnValue(true);
   vi.spyOn(console, 'log').mockImplementation(() => {});
   vi.spyOn(console, 'warn').mockImplementation(() => {});
   vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -98,8 +118,7 @@ describe('OpenClaw gateway restart supervision', () => {
     await vi.advanceTimersByTimeAsync(5_300);
     expect(start).not.toHaveBeenCalled();
     expect(phases).toEqual([OpenClawEnginePhase.Starting]);
-    child.exitCode = 0;
-    child.emit('exit', 0);
+    closeChild(child, 0);
     await Promise.all([first, concurrent]);
 
     expect(start).toHaveBeenCalledOnce();
@@ -112,7 +131,7 @@ describe('OpenClaw gateway restart supervision', () => {
     const start = vi.spyOn(manager, 'startGateway');
     const pending = manager.restartGateway('mcp-change');
     const rejected = expect(pending).rejects.toThrow('did not exit after SIGKILL');
-    await vi.advanceTimersByTimeAsync(8_000);
+    await vi.advanceTimersByTimeAsync(process.platform === 'win32' ? 36_000 : 8_000);
     await rejected;
 
     expect(internals.gatewayProcess).toBe(child);
@@ -121,14 +140,81 @@ describe('OpenClaw gateway restart supervision', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  test('restarts when the process that outlived a failed stop finally exits', async () => {
+    const { manager, internals, child, phases } = makeSupervisor();
+    internals.gatewayGenerationByProcess.set(child, internals.gatewayLifecycleGeneration);
+    const start = vi.spyOn(manager, 'startGateway').mockImplementation(async () => {
+      internals.setStatus({ phase: OpenClawEnginePhase.Running, version: '2026.8.1', canRetry: false });
+      return manager.getStatus();
+    });
+    const pending = manager.restartGateway('mcp-change');
+    const rejected = expect(pending).rejects.toThrow('did not exit after SIGKILL');
+    await vi.advanceTimersByTimeAsync(process.platform === 'win32' ? 36_000 : 8_000);
+    await rejected;
+    expect(start).not.toHaveBeenCalled();
+
+    // The stop gave up, but the process still went away on its own — the very
+    // confirmation the stop could not get, and the restart's precondition.
+    closeChild(child, 1);
+    expect(internals.gatewayRestartAttempt).toBe(1);
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(start).toHaveBeenCalledOnce();
+  });
+
+  test('leaves an abandoned restart alone once the lifecycle has moved on', async () => {
+    const { manager, internals, child, phases } = makeSupervisor();
+    internals.gatewayGenerationByProcess.set(child, internals.gatewayLifecycleGeneration);
+    const start = vi.spyOn(manager, 'startGateway');
+    const pending = manager.restartGateway('mcp-change');
+    const rejected = expect(pending).rejects.toThrow('did not exit after SIGKILL');
+    await vi.advanceTimersByTimeAsync(process.platform === 'win32' ? 36_000 : 8_000);
+    await rejected;
+
+    // The app quit in the meantime: a plain stopGateway() advances the
+    // generation, and that decision outranks finishing the restart.
+    internals.gatewayLifecycleGeneration += 1;
+    closeChild(child, 1);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(internals.gatewayRestartAttempt).toBe(0);
+    expect(start).not.toHaveBeenCalled();
+  });
+
+  test('does not restart after an ordinary expected exit', async () => {
+    const { manager, internals, child, phases } = makeSupervisor();
+    internals.expectedGatewayExits.add(child);
+    const start = vi.spyOn(manager, 'startGateway');
+
+    closeChild(child, 0);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(start).not.toHaveBeenCalled();
+    expect(phases).toEqual([]);
+  });
+
+  test('does not classify a crash until the child has closed its streams', async () => {
+    const { manager, internals, child, phases } = makeSupervisor();
+
+    // `exit` alone means the process is gone, but its last stderr chunk can
+    // still be in flight — and those are the lines that decide whether this is
+    // a config failure, a plugin failure, or an ordinary crash.
+    child.exitCode = 1;
+    child.emit('exit', 1);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(phases).toEqual([]);
+    expect(internals.gatewayProcess).toBe(child);
+
+    // `close` is the point where nothing more can arrive.
+    internals.gatewayRecentOutput.set(child, ['gateway stopped', 'refusing to report the gateway ready']);
+    child.emit('close', 1);
+    expect(phases.length).toBeGreaterThan(0);
+  });
+
   test('keeps recoverable crashes in starting while waiting for automatic recovery', async () => {
     const { manager, internals, child, phases } = makeSupervisor();
     const start = vi.spyOn(manager, 'startGateway').mockImplementation(async () => {
       internals.setStatus({ phase: OpenClawEnginePhase.Running, version: '2026.8.1', canRetry: false });
       return manager.getStatus();
     });
-    child.exitCode = 1;
-    child.emit('exit', 1);
+    closeChild(child, 1);
 
     expect(phases).toEqual([OpenClawEnginePhase.Starting]);
     await vi.advanceTimersByTimeAsync(3_000);
@@ -139,8 +225,7 @@ describe('OpenClaw gateway restart supervision', () => {
   test('shows error only after the automatic restart budget is exhausted', () => {
     const { manager, internals, child, phases } = makeSupervisor();
     internals.gatewayRestartAttempt = 5;
-    child.exitCode = 1;
-    child.emit('exit', 1);
+    closeChild(child, 1);
 
     expect(phases).toEqual([OpenClawEnginePhase.Error]);
     expect(manager.getStatus().canRetry).toBe(true);
@@ -151,8 +236,7 @@ describe('OpenClaw gateway restart supervision', () => {
     const { internals, child, phases } = makeSupervisor();
     child.emit('error', new Error('gateway error'));
     internals.gatewayRecentOutput.set(child, ['Invalid config at openclaw.json.']);
-    child.exitCode = 1;
-    child.emit('exit', 1);
+    closeChild(child, 1);
 
     expect(phases).toEqual([OpenClawEnginePhase.Starting, OpenClawEnginePhase.Error]);
     expect(vi.getTimerCount()).toBe(0);
@@ -175,8 +259,7 @@ describe('OpenClaw gateway restart supervision', () => {
       resolveProbe = resolve;
     }));
     const ready = internals.waitForGatewayReady(18789, 300_000);
-    child.exitCode = 1;
-    child.emit('exit', 1);
+    closeChild(child, 1);
     resolveProbe(true);
 
     await expect(ready).resolves.toBe(false);
@@ -189,8 +272,7 @@ describe('OpenClaw gateway restart supervision', () => {
     internals.startGatewayPromise = new Promise((resolve) => { resolveStartup = resolve; });
     const stopped = vi.fn();
     const pending = manager.stopGateway({ restarting: true }).then(stopped);
-    child.exitCode = 0;
-    child.emit('exit', 0);
+    closeChild(child, 0);
     await vi.advanceTimersByTimeAsync(1);
     expect(stopped).not.toHaveBeenCalled();
     resolveStartup(manager.getStatus());
@@ -202,8 +284,7 @@ describe('OpenClaw gateway restart supervision', () => {
     const { manager, internals, child } = makeSupervisor();
     const attempt = vi.spyOn(internals, 'doStartGateway')
       .mockImplementationOnce(async () => {
-        child.exitCode = 1;
-        child.emit('exit', 1);
+        closeChild(child, 1);
         return manager.getStatus();
       })
       .mockImplementationOnce(async () => {
@@ -225,8 +306,7 @@ describe('OpenClaw gateway restart supervision', () => {
     let finishAttempt!: (status: OpenClawEngineStatus) => void;
     const attempt = vi.spyOn(internals, 'doStartGateway')
       .mockImplementationOnce(() => {
-        child.exitCode = 1;
-        child.emit('exit', 1);
+        closeChild(child, 1);
         return new Promise((resolve) => { finishAttempt = resolve; });
       })
       .mockImplementationOnce(async () => {
@@ -245,8 +325,7 @@ describe('OpenClaw gateway restart supervision', () => {
   test('cancels a retry wait when explicitly stopped without hanging either caller', async () => {
     const { manager, internals, child } = makeSupervisor();
     const attempt = vi.spyOn(internals, 'doStartGateway').mockImplementationOnce(async () => {
-      child.exitCode = 1;
-      child.emit('exit', 1);
+      closeChild(child, 1);
       return manager.getStatus();
     });
     const starting = manager.startGateway('initial-start');
@@ -265,8 +344,7 @@ describe('OpenClaw gateway restart supervision', () => {
     const start = vi.spyOn(manager, 'startGateway');
     const restarting = manager.restartGateway('mcp-change');
     const stopping = manager.stopGateway();
-    child.exitCode = 0;
-    child.emit('exit', 0);
+    closeChild(child, 0);
     await Promise.all([restarting, stopping]);
 
     expect(start).not.toHaveBeenCalled();
@@ -282,8 +360,7 @@ describe('OpenClaw gateway restart supervision', () => {
     const starting = manager.startGateway('initial-start');
     await vi.advanceTimersByTimeAsync(1_000);
     internals.gatewayRecentOutput.set(child, ['Invalid config at openclaw.json.']);
-    child.exitCode = 1;
-    child.emit('exit', 1);
+    closeChild(child, 1);
 
     await expect(starting).resolves.toMatchObject({ phase: OpenClawEnginePhase.Error });
     expect(attempt).toHaveBeenCalledOnce();
@@ -302,8 +379,7 @@ describe('OpenClaw gateway restart supervision', () => {
     const attempt = vi.spyOn(internals, 'doStartGateway');
     const stopping = manager.stopGateway();
     const backgroundStart = manager.startGateway('channel-sync-ensure-ready');
-    child.exitCode = 0;
-    child.emit('exit', 0);
+    closeChild(child, 0);
     await stopping;
 
     await expect(backgroundStart).resolves.toMatchObject({ phase: OpenClawEnginePhase.Ready });
@@ -317,8 +393,7 @@ describe('OpenClaw gateway restart supervision', () => {
       internals.gatewayProcess = nextChild;
       internals.gatewayRecentOutput.set(nextChild, ['startup worker failed']);
       internals.attachGatewayExitHandlers(nextChild);
-      nextChild.exitCode = 1;
-      nextChild.emit('exit', 1);
+      closeChild(nextChild, 1);
       return manager.getStatus();
     });
     const starting = manager.startGateway('initial-start');

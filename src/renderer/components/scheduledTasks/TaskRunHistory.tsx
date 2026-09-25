@@ -8,7 +8,7 @@ import {
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useSelector } from 'react-redux';
 
-import { TaskStatus } from '../../../scheduledTask/constants';
+import { ScheduledTaskDataStatus, TaskStatus } from '../../../scheduledTask/constants';
 import type { RunFilter, ScheduledTask, ScheduledTaskRun } from '../../../scheduledTask/types';
 import { i18nService } from '../../services/i18n';
 import { scheduledTaskService } from '../../services/scheduledTask';
@@ -16,6 +16,7 @@ import { RootState } from '../../store';
 import { getFilterAnalyticsParams, getRunAnalyticsParams, getTaskAnalyticsParams, reportScheduledTaskAction } from './analytics';
 import DateInput from './DateInput';
 import RunSessionModal from './RunSessionModal';
+import ScheduledTaskDataState from './ScheduledTaskDataState';
 import { formatDateTime, formatDuration, formatScheduledTaskRunError } from './utils';
 
 interface TaskRunHistoryProps {
@@ -78,6 +79,14 @@ const TaskRunHistory: React.FC<TaskRunHistoryProps> = ({ task, runs }) => {
   const availableModels = useSelector((state: RootState) => state.model.availableModels);
   const hasMore = useSelector(
     (state: RootState) => state.scheduledTask.runsHasMore[taskId] ?? false,
+  );
+  // 缺席（undefined）= 还没发起过请求，按旧行为渲染空态，避免首帧闪一下加载中。
+  const runsStatus = useSelector(
+    (state: RootState) =>
+      state.scheduledTask.runsStatus[taskId] ?? ScheduledTaskDataStatus.Ready,
+  );
+  const runsError = useSelector(
+    (state: RootState) => state.scheduledTask.runsError[taskId] ?? null,
   );
   const [viewingRun, setViewingRun] = useState<ScheduledTaskRun | null>(null);
   const [filter, setFilter] = useState<RunFilter>(EMPTY_FILTER);
@@ -155,6 +164,25 @@ const TaskRunHistory: React.FC<TaskRunHistoryProps> = ({ task, runs }) => {
     });
     handleFilterChange(newFilter);
   };
+
+  // 以前这里只有成功分支：网关没就绪或请求失败时，store 里留着空数组，
+  // 界面照常渲染「暂无运行记录」——「查不到」和「没有」长得一模一样。
+  if (runsStatus !== ScheduledTaskDataStatus.Ready) {
+    return (
+      <ScheduledTaskDataState
+        status={runsStatus}
+        error={runsError}
+        onRetry={() => {
+          reportScheduledTaskAction('task_history_retry', {
+            source: 'scheduled_task_history',
+            ...taskAnalyticsParams,
+            ...getFilterAnalyticsParams(filter),
+          });
+          loadInitial(filter);
+        }}
+      />
+    );
+  }
 
   return (
     <div>
@@ -243,6 +271,16 @@ const TaskRunHistory: React.FC<TaskRunHistoryProps> = ({ task, runs }) => {
                 <span className="shrink-0 text-sm text-foreground">
                   {formatDateTime(new Date(run.startedAt))}
                 </span>
+                {/* 本轮实际跑的模型（自动兜底换过模型时，这里就是换后的那个，
+                    而不是任务上配的）。老记录没有这个字段，所以可能缺席。 */}
+                {run.model && (
+                  <span
+                    className="max-w-[11rem] shrink-0 truncate text-xs text-secondary"
+                    title={run.model}
+                  >
+                    {run.model}
+                  </span>
+                )}
                 {run.status === 'error' && run.error && (
                   <span
                     className="min-w-0 flex-1 truncate text-xs text-red-500"

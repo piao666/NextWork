@@ -17,7 +17,6 @@ import {
   LibrarySourceFilter,
 } from '../shared/library/constants';
 import type { LibrarySessionRef } from '../shared/library/types';
-import { OpenClawEnginePhase } from '../shared/openclawEngine/constants';
 import { ProviderAuthType, ProviderName, ProviderRegistry } from '../shared/providers';
 import AgentsView from './components/agent/AgentsView';
 import ForceExitDialog from './components/commandDispatcher/ForceExitDialog';
@@ -197,10 +196,6 @@ const [mainView, setMainView] = useState<'cowork' | 'skills' | 'scheduledTasks' 
   const [, forceLanguageRefresh] = useState(0);
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
   const [sidebarWidth, setSidebarWidth] = useState(244);
-  const initialOpenClawEngineStatusRef = useRef(coworkService.getOpenClawEngineStatusSnapshot());
-  const [isEngineStartupOverlayVisible, setIsEngineStartupOverlayVisible] = useState(
-    () => initialOpenClawEngineStatusRef.current?.phase === OpenClawEnginePhase.Starting,
-  );
   const [appUpdateState, setAppUpdateState] = useState<AppUpdateRuntimeState>({
     status: AppUpdateStatus.Idle,
     source: null,
@@ -330,30 +325,6 @@ const initPassRunningRef = useRef(false);
     setMainView('cowork');
     setIsSidebarCollapsed(false);
   }, [newUserOnboardingStep, shouldShowNewUserOnboarding]);
-
-  useEffect(() => {
-    let isCurrent = true;
-    const resolveOverlayVisible = (phase?: string | null) =>
-      phase === OpenClawEnginePhase.Starting;
-
-    coworkService.getOpenClawEngineStatus()
-      .then((status) => {
-        if (!isCurrent) return;
-        setIsEngineStartupOverlayVisible(resolveOverlayVisible(status?.phase));
-      })
-      .catch((error) => {
-        console.debug('[App] failed to refresh OpenClaw engine status for sidebar promo timing:', error);
-      });
-
-    const unsubscribe = coworkService.onOpenClawEngineStatus((status) => {
-      setIsEngineStartupOverlayVisible(resolveOverlayVisible(status.phase));
-    });
-
-    return () => {
-      isCurrent = false;
-      unsubscribe();
-    };
-  }, []);
 
   const waitWithTimeout = useCallback(
     async <T,>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> => {
@@ -1931,7 +1902,6 @@ if (ENABLE_OFFICIAL_FIRST_RUN_WELCOME && privacyAgreed === false) {
           updateNotice={!isSidebarCollapsed && !isUpdateInteractionBlocked ? updateCard : null}
           hideAdBanner={isUpdateCardExpanded}
           hideLogin={enterpriseConfig?.ui?.login === 'hide'}
-          isEngineStartupOverlayVisible={isEngineStartupOverlayVisible}
         />
         <div className="flex-1 min-w-0">
           <div

@@ -694,6 +694,10 @@ const MINIMAL_OPENCLAW_AGENTS_TEMPLATE = [
   '- 用户已有自定义内容时保留并遵循，不得覆盖。',
 ].join('\n');
 
+// 留档，勿改：自 4dde9a2e5（2026-09-21 首轮提示词按需加载）起这条 push 已删除，
+// 本段不再进入 AGENTS.md 托管节。语言纪律的权威版本在 resources/SYSTEM_PROMPT.md
+// 的「## Language」段。2026-09-23 的「字段名中文化」曾补在本常量里，等于没生效
+// （用户实测仍在回复里看到 delivery / none / announce），新增规则请改那份文件。
 const _MANAGED_LANGUAGE_POLICY_PROMPT = [
   '## 语言纪律',
   '',

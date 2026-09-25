@@ -153,6 +153,9 @@ export const IpcChannel = {
   StatusUpdate: 'scheduledTask:statusUpdate',
   RunUpdate: 'scheduledTask:runUpdate',
   Refresh: 'scheduledTask:refresh',
+  // 兜底换模型：引擎/主进程自己把任务的模型换掉了，渲染层除了重新拉任务列表，
+  // 还得告诉用户「换过了」。任务级别的事件，与上面两个轮询事件分开。
+  ModelAutoSwitched: 'scheduledTask:modelAutoSwitched',
 } as const;
 
 // 鈹€鈹€鈹€ Migration Keys 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€

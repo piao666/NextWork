@@ -18,8 +18,18 @@ interface ScheduledTaskState {
   viewMode: ScheduledTaskViewMode;
   runs: Record<string, ScheduledTaskRun[]>;
   runsHasMore: Record<string, boolean>;
+  // 运行历史的三态，缺席（undefined）表示"还没发起过请求"，按旧行为渲染空态。
+  // 没有它时，网关未就绪/请求失败与"真的没有运行记录"在界面上长得一模一样。
+  runsStatus: Record<string, ScheduledTaskDataStatusValue>;
+  runsError: Record<string, string | null>;
   allRuns: ScheduledTaskRunWithName[];
   allRunsHasMore: boolean;
+  // 「已经派发出去、还没等到结局」的手动运行：taskId -> 派发时刻。它不是引擎状态
+  // 而是本地锁 —— 点了立即运行到引擎真正跑起来之间有一段空窗（cron.run 只是排队），
+  // 这期间引擎状态里 runningAtMs 还是空的，任何一次任务列表回读都会把乐观的「运行中」
+  // 抹掉，按钮就重新变成可点，用户网络一卡就玩命点、任务被连着排好几次（0925 报障）。
+  // 解锁条件见 scheduledTaskService.settlePendingRun。
+  pendingRunAtMs: Record<string, number>;
   taskListStatus: ScheduledTaskDataStatusValue;
   allRunsStatus: ScheduledTaskDataStatusValue;
   taskListError: string | null;
@@ -33,8 +43,11 @@ const initialState: ScheduledTaskState = {
   viewMode: 'list',
   runs: {},
   runsHasMore: {},
+  runsStatus: {},
+  runsError: {},
   allRuns: [],
   allRunsHasMore: false,
+  pendingRunAtMs: {},
   taskListStatus: ScheduledTaskDataStatus.Starting,
   allRunsStatus: ScheduledTaskDataStatus.Starting,
   taskListError: null,
@@ -66,6 +79,21 @@ const scheduledTaskSlice = createSlice({
       state.allRunsStatus = ScheduledTaskDataStatus.Error;
       state.allRunsError = action.payload;
     },
+    setRunsStatus(
+      state,
+      action: PayloadAction<{ taskId: string; status: ScheduledTaskDataStatusValue }>,
+    ) {
+      const { taskId, status } = action.payload;
+      state.runsStatus[taskId] = status;
+      if (status !== ScheduledTaskDataStatus.Error) {
+        state.runsError[taskId] = null;
+      }
+    },
+    setRunsError(state, action: PayloadAction<{ taskId: string; error: string }>) {
+      const { taskId, error } = action.payload;
+      state.runsStatus[taskId] = ScheduledTaskDataStatus.Error;
+      state.runsError[taskId] = error;
+    },
     setError(state, action: PayloadAction<string | null>) {
       state.error = action.payload;
     },
@@ -91,6 +119,9 @@ const scheduledTaskSlice = createSlice({
       }
       delete state.runs[action.payload];
       delete state.runsHasMore[action.payload];
+      delete state.runsStatus[action.payload];
+      delete state.runsError[action.payload];
+      delete state.pendingRunAtMs[action.payload];
       state.allRuns = state.allRuns.filter(r => r.taskId !== action.payload);
     },
     updateTaskState(state, action: PayloadAction<{ taskId: string; taskState: TaskState }>) {
@@ -103,9 +134,28 @@ const scheduledTaskSlice = createSlice({
     // poll overwrites this with the real state.
     markTaskRunning(state, action: PayloadAction<string>) {
       const task = state.tasks.find(t => t.id === action.payload);
-      if (task && !task.state.runningAtMs) {
+      if (!task) return;
+      if (!task.state.runningAtMs) {
         task.state.runningAtMs = Date.now();
       }
+      // 派发出手这一瞬间，上一轮的失败结论就作废了。详情页的红色 lastError 块、
+      // 顶部的「模型不可用」黄色 banner 判的都是 lastError —— 不在这里清，它们会
+      // 一直挂在界面上，直到引擎把新 state 写回来（轮询 3s/15s，撞上引擎冷启动
+      // 更久）。用户的原话就是「我点了重跑，这个异常应该立马清空」，所以清在
+      // 派发点，而不是等结局。
+      //
+      // 只清 lastError，不动 lastStatus / lastRunAtMs：那两项是「上一次运行」的
+      // 如实记录（失败就是失败，发生时点也没变），这一跑真跑完了会被
+      // updateTaskState 连同 lastError 一起覆盖。若这一跑又失败，红块会带着新的
+      // 错误回来。
+      task.state.lastError = null;
+    },
+    /** 手动运行已派发（或模型兜底又派发了一轮）：锁住运行按钮，见 pendingRunAtMs。 */
+    markRunPending(state, action: PayloadAction<{ taskId: string; atMs: number }>) {
+      state.pendingRunAtMs[action.payload.taskId] = action.payload.atMs;
+    },
+    clearRunPending(state, action: PayloadAction<string>) {
+      delete state.pendingRunAtMs[action.payload];
     },
     selectTask(state, action: PayloadAction<string | null>) {
       state.selectedTaskId = action.payload;
@@ -120,6 +170,8 @@ const scheduledTaskSlice = createSlice({
     ) {
       state.runs[action.payload.taskId] = action.payload.runs;
       state.runsHasMore[action.payload.taskId] = action.payload.hasMore;
+      state.runsStatus[action.payload.taskId] = ScheduledTaskDataStatus.Ready;
+      state.runsError[action.payload.taskId] = null;
     },
     appendRuns(
       state,
@@ -171,6 +223,8 @@ export const {
   setAllRunsStatus,
   setTaskListError,
   setAllRunsError,
+  setRunsStatus,
+  setRunsError,
   setError,
   setTasks,
   addTask,
@@ -178,6 +232,8 @@ export const {
   removeTask,
   updateTaskState,
   markTaskRunning,
+  markRunPending,
+  clearRunPending,
   selectTask,
   setViewMode,
   setRuns,

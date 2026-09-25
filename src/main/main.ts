@@ -6728,7 +6728,19 @@ if (!gotTheLock) {
         );
         return false;
       }
-      await getCronJobService().runJob(options.jobId);
+      const service = getCronJobService();
+      if (result.action === 'switched') {
+        // 这一轮是引擎按点自己触发的，用户没在现场：任务里的模型已经被改写，不主动
+        // 说一句，用户只会看到模型莫名其妙变了（2026-09-25 用户要求：「模型报错应该
+        // 提示当前模型报错，自动切换成了其他模型」）。手动运行那条路不走这里 —— 它
+        // 把 switchedTo 直接回给渲染层，渲染层自己弹 toast，在这里再推一次就成了两句。
+        service.notifyModelAutoSwitched({
+          jobId: options.jobId,
+          fromModel: options.modelRef,
+          toModel: result.modelRef,
+        });
+      }
+      await service.runJob(options.jobId);
       console.log(
         `[CronJobService] auto-retried job ${options.jobId} after model catalog refresh` +
           (result.action === 'switched' ? ` (now on ${result.modelRef})` : ''),
@@ -16695,10 +16707,94 @@ if (sessionAgentId !== 'main') {
         })
       : null;
 
+    // ─── 临时诊断：启动白屏 DOM 探针（2026-09-24）────────────────────────────
+    // 用户报"启动白屏"，但白屏那一刻 main 侧日志一片空白，renderer 也没打任何东西，
+    // 无法判断当时 DOM 里究竟有什么、renderer 是不是卡死。这里在每次页面加载完成后
+    // 每秒抓一次 #root 快照：executeJavaScript 带 900ms 超时，超时即等于 renderer
+    // 主线程卡死（这是纯日志做不到的判据）。40 秒后自停。
+    // 定位结束后整段删除，连同下面四个 webContents 事件日志。
+    const STARTUP_PAINT_PROBE_DURATION_MS = 40_000;
+    const STARTUP_PAINT_PROBE_INTERVAL_MS = 1_000;
+    const STARTUP_PAINT_PROBE_QUERY = `(() => {
+      const root = document.getElementById('root');
+      const body = document.body;
+      const raw = body && body.innerText ? body.innerText : '';
+      const text = raw.replace(/\\s+/g, ' ').trim();
+      return JSON.stringify({
+        ready: document.readyState,
+        vis: document.visibilityState,
+        rootKids: root ? root.childElementCount : -1,
+        rootHtmlLen: root ? root.innerHTML.length : -1,
+        bodyKids: body ? body.childElementCount : -1,
+        hasSidebar: !!document.querySelector('aside, nav, [data-sidebar]'),
+        hasCoworkFrame: !!document.querySelector('[data-skin-cowork-frame]'),
+        textLen: text.length,
+        text: text.slice(0, 90),
+      });
+    })()`;
+    let startupPaintProbeTimer: NodeJS.Timeout | null = null;
+
+    const stopStartupPaintProbe = (): void => {
+      if (startupPaintProbeTimer !== null) {
+        clearInterval(startupPaintProbeTimer);
+        startupPaintProbeTimer = null;
+      }
+    };
+
+    const probeStartupPaintOnce = async (elapsedMs: number): Promise<void> => {
+      const target = mainWindow;
+      if (!target || target.isDestroyed()) return;
+      const startedAt = Date.now();
+      let snapshot: string;
+      try {
+        snapshot = await Promise.race([
+          target.webContents.executeJavaScript(STARTUP_PAINT_PROBE_QUERY, true) as Promise<string>,
+          new Promise<string>(resolve => setTimeout(() => resolve('__TIMEOUT__'), 900)),
+        ]);
+      } catch (error) {
+        snapshot = `__ERROR__ ${error instanceof Error ? error.message : String(error)}`;
+      }
+      const cost = Date.now() - startedAt;
+      if (snapshot === '__TIMEOUT__') {
+        console.warn(`[StartupPaint] +${elapsedMs}ms RENDERER UNRESPONSIVE (no reply within ${cost}ms)`);
+        return;
+      }
+      console.log(`[StartupPaint] +${elapsedMs}ms ${snapshot} (reply ${cost}ms)`);
+    };
+
+    const startStartupPaintProbe = (): void => {
+      stopStartupPaintProbe();
+      const probeStartedAt = Date.now();
+      console.log('[StartupPaint] probe started (page loaded)');
+      startupPaintProbeTimer = setInterval(() => {
+        const elapsedMs = Date.now() - probeStartedAt;
+        if (elapsedMs > STARTUP_PAINT_PROBE_DURATION_MS) {
+          stopStartupPaintProbe();
+          console.log('[StartupPaint] probe finished');
+          return;
+        }
+        void probeStartupPaintOnce(elapsedMs);
+      }, STARTUP_PAINT_PROBE_INTERVAL_MS);
+    };
+
+    mainWindow.webContents.on('did-start-loading', () => {
+      console.log('[StartupPaint] did-start-loading (page load/reload begins)');
+    });
+    mainWindow.webContents.on('did-fail-load', (_event, code, description, url) => {
+      console.warn(`[StartupPaint] did-fail-load code=${code} desc="${description}" url=${url}`);
+    });
+    mainWindow.webContents.on('unresponsive', () => {
+      console.warn('[StartupPaint] webContents UNRESPONSIVE');
+    });
+    mainWindow.webContents.on('responsive', () => {
+      console.log('[StartupPaint] webContents responsive again');
+    });
+
     mainWindow.webContents.on('did-finish-load', () => {
       developmentLoadRecovery?.handleDidFinishLoad();
       clearLoadWatchdog();
       loadRecoveryAttempts = 0;
+      startStartupPaintProbe();
       // NOTE: 不在此 markFirstFrameRendered。ready-to-show 之后（或之前）到达的
       // did-finish-load 若 mark 会抢在 renderer 提交对话主界面之前消费
       // pendingShowOnFirstFrame，导致窗口过早显示（空框架）。首次显示仅由
@@ -16813,6 +16909,7 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
 
     // 当窗口关闭时，清除引用
     mainWindow.on('closed', () => {
+      stopStartupPaintProbe();
       developmentLoadRecovery?.dispose();
       clearLoadWatchdog();
       clearTimeout(showFallbackTimer);
@@ -17774,8 +17871,10 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
         void migrateScheduledTaskAnnounceJobs(scheduledTaskHandlerDeps).catch(err => {
           console.warn('[Main] Scheduled task IM announce job migration failed:', err);
         });
-        // Tasks created before isolated targets were normalized onto their own
-        // cron session would otherwise keep restarting from an empty transcript.
+        // 修掉 sessionTarget 与 payload.kind 不匹配的存量任务：0924 那条写反的
+        // isolated→main 归一化留下的 agentTurn + main（引擎拒收整个任务，用户改什么
+        // 都保存失败），以及 0925 实验留下的 session:cron:<jobId>（形态合法、每跑必
+        // 在引擎 admission 阶段失败）。判据见 scheduledTask/sessionTargetPolicy.ts。
         void migrateScheduledTaskSessionTargets(scheduledTaskHandlerDeps).catch(err => {
           console.warn('[Main] Scheduled task session target migration failed:', err);
         });

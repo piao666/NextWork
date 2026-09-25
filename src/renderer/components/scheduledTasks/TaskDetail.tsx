@@ -14,6 +14,7 @@ import { RootState } from '../../store';
 import { setViewMode } from '../../store/slices/scheduledTaskSlice';
 import { sanitizeUserVisibleBrandText } from '../../utils/brandSanitizer';
 import EditIcon from '../icons/EditIcon';
+import LoadingIcon from '../icons/LoadingIcon';
 import TrashIcon from '../icons/TrashIcon';
 import { getTaskAnalyticsParams, reportScheduledTaskAction } from './analytics';
 import TaskRunHistory from './TaskRunHistory';
@@ -56,9 +57,15 @@ const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
   const runs = useSelector((state: RootState) => state.scheduledTask.runs[task.id] ?? []);
   const availableModels = useSelector((state: RootState) => state.model.availableModels);
 
+  // 已派发还没等到结局的手动运行（见 scheduledTaskService 的 pendingRunAtMs）：
+  // 引擎状态里 runningAtMs 是空的，光看引擎状态按钮会在这段空窗里又变成可点。
+  const pendingRunAtMs = useSelector(
+    (state: RootState) => state.scheduledTask.pendingRunAtMs[task.id],
+  );
   const displayStatus = getTaskDisplayStatus(task);
-  const isRunning = displayStatus === 'running';
-  const runningAtMs = task.state.runningAtMs;
+  const isRunning = displayStatus === 'running' || pendingRunAtMs !== undefined;
+  // 计时从派发时刻起算：引擎的 runningAtMs 要等下一轮状态回来才写进来。
+  const runningAtMs = task.state.runningAtMs ?? pendingRunAtMs;
   const runActionLabel = i18nService.t(
     isRunning ? 'scheduledTasksStatusRunning' : 'scheduledTasksRun',
   );
@@ -241,7 +248,13 @@ const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
             title={runActionLabel}
             aria-label={runActionLabel}
           >
-            <PlayIcon className="h-4 w-4" />
+            {/* 运行中把 ▶ 换成转圈：光是禁用+变淡看不出「已经发出去了」，
+                用户网络一卡就会接着点。 */}
+            {isRunning ? (
+              <LoadingIcon className="h-4 w-4 animate-spin" aria-hidden="true" />
+            ) : (
+              <PlayIcon className="h-4 w-4" />
+            )}
           </button>
           <TaskToggle
             enabled={task.enabled}

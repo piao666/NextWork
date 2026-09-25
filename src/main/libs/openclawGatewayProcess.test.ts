@@ -1,11 +1,23 @@
-import { type ChildProcess } from 'child_process';
+import * as childProcess from 'child_process';
 import { EventEmitter } from 'events';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { afterEach, describe, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi, type Mock } from 'vitest';
 
 import { spawnOpenClawGatewayProcess, stopOpenClawGatewayProcess } from './openclawGatewayProcess';
+
+type ChildProcess = childProcess.ChildProcess;
+
+// Windows shutdown terminates through `taskkill`. The real one must never run
+// against a fake child — PID 123 belongs to whatever this machine says it does
+// — so it is stubbed for the whole file and the stub is what the tests count.
+vi.mock('child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('child_process')>();
+  return { ...actual, execFileSync: vi.fn(() => '') };
+});
+
+const execFileSyncMock = childProcess.execFileSync as unknown as Mock;
 
 const tempDirs: string[] = [];
 
@@ -41,6 +53,37 @@ afterEach(() => {
 });
 
 describe('stopOpenClawGatewayProcess', () => {
+  const isWindows = process.platform === 'win32';
+  // Windows takes far longer to confirm an exit it already forced.
+  const forceWaitMs = isWindows ? 30_000 : 2_000;
+
+  /**
+   * The termination requests actually issued.
+   *
+   * Shutdown kills the *process tree*, so there is no `child.kill` call to
+   * assert on: Windows goes through `taskkill`, POSIX through `process.kill`.
+   * Signal 0 is the liveness probe, not a termination, and is filtered out.
+   */
+  const terminationCalls = (): Array<unknown[]> => (
+    isWindows
+      ? execFileSyncMock.mock.calls.filter(([command]) => command === 'taskkill')
+      : vi.mocked(process.kill).mock.calls.filter(([, signal]) => signal !== 0 && signal !== undefined)
+  );
+  const terminationSignals = (): unknown[] => (
+    vi.mocked(process.kill).mock.calls
+      .map(([, signal]) => signal)
+      .filter((signal) => signal !== 0 && signal !== undefined)
+  );
+
+  beforeEach(() => {
+    // A fake child must never probe — or signal — a real process that happens
+    // to own PID 123.
+    vi.spyOn(process, 'kill').mockReturnValue(true);
+    execFileSyncMock.mockReset();
+    execFileSyncMock.mockReturnValue('');
+    execFileSyncMock.mockClear();
+  });
+
   const makeChild = () => Object.assign(new EventEmitter(), {
     pid: 123,
     exitCode: null as number | null,
@@ -55,7 +98,10 @@ describe('stopOpenClawGatewayProcess', () => {
     const pending = stopOpenClawGatewayProcess(child).then(stopped);
 
     await vi.advanceTimersByTimeAsync(5_300);
-    expect(child.kill).toHaveBeenCalledExactlyOnceWith('SIGTERM');
+    expect(terminationCalls()).toHaveLength(1);
+    // The gateway's own children are what actually leak, so the tree walk —
+    // never a bare `child.kill` — is what has to run here.
+    expect(child.kill).not.toHaveBeenCalled();
     expect(stopped).not.toHaveBeenCalled();
     child.emit('exit', 0, null);
     await pending;
@@ -71,7 +117,10 @@ describe('stopOpenClawGatewayProcess', () => {
     const pending = stopOpenClawGatewayProcess(child).then(stopped);
 
     await vi.advanceTimersByTimeAsync(6_000);
-    expect(child.kill).toHaveBeenNthCalledWith(2, 'SIGKILL');
+    expect(terminationCalls()).toHaveLength(2);
+    if (!isWindows) {
+      expect(terminationSignals()).toEqual(['SIGTERM', 'SIGKILL']);
+    }
     expect(stopped).not.toHaveBeenCalled();
     child.emit('exit', null, 'SIGKILL');
     await pending;
@@ -88,34 +137,118 @@ describe('stopOpenClawGatewayProcess', () => {
     const pending = stopOpenClawGatewayProcess(child);
     const rejected = expect(pending).rejects.toThrow('did not exit after SIGKILL');
 
-    await vi.advanceTimersByTimeAsync(8_000);
+    await vi.advanceTimersByTimeAsync(6_000 + forceWaitMs);
     await rejected;
     expect(vi.getTimerCount()).toBe(0);
     expect(child.listenerCount('exit')).toBe(0);
     expect(child.listenerCount('error')).toBe(0);
   });
 
-  test('preserves kill errors and continues waiting for actual exit', async () => {
+  // The POSIX path lets a signal error through; Windows folds a failed
+  // `taskkill` into "already gone", so each platform gets its own expectation.
+  test.skipIf(isWindows)('preserves kill errors and continues waiting for actual exit', async () => {
     vi.useFakeTimers();
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     const child = makeChild();
-    vi.mocked(child.kill).mockImplementation(() => {
-      child.emit('error', new Error('EPERM'));
-      return false;
-    });
+    vi.mocked(process.kill).mockImplementation(() => { throw new Error('EPERM'); });
     const pending = stopOpenClawGatewayProcess(child);
     const rejected = expect(pending).rejects.toThrow('EPERM');
 
-    await vi.advanceTimersByTimeAsync(8_000);
+    await vi.advanceTimersByTimeAsync(6_000 + forceWaitMs);
     await rejected;
-    expect(child.kill).toHaveBeenCalledTimes(2);
+    expect(terminationCalls()).toHaveLength(2);
+  });
+
+  test.skipIf(!isWindows)('keeps waiting when taskkill itself fails', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const child = makeChild();
+    execFileSyncMock.mockImplementation(() => { throw new Error('EPERM'); });
+    const stopped = vi.fn();
+    const pending = stopOpenClawGatewayProcess(child).then(stopped);
+    const rejected = expect(pending).rejects.toThrow('did not exit after SIGKILL');
+
+    // A refusing taskkill is not a reason to settle early: the process may
+    // still be tearing down, and only a confirmed exit may release the caller.
+    await vi.advanceTimersByTimeAsync(6_000 + forceWaitMs);
+    await rejected;
+    expect(terminationCalls()).toHaveLength(2);
+    expect(stopped).not.toHaveBeenCalled();
   });
 
   test('recognizes an already completed signal exit', async () => {
     const child = makeChild();
     child.signalCode = 'SIGTERM';
     await stopOpenClawGatewayProcess(child);
-    expect(child.kill).not.toHaveBeenCalled();
+    expect(terminationCalls()).toHaveLength(0);
+  });
+
+  // Windows finishes tearing a process down before, or long after, Electron
+  // delivers its exit event — the two ways the old two-second deadline either
+  // killed a live gateway or flagged a dead one as unkillable.
+  test.skipIf(!isWindows)('recognizes a stale child whose Windows process is already gone', async () => {
+    vi.useFakeTimers();
+    const child = makeChild();
+    vi.mocked(process.kill).mockImplementation(() => {
+      throw Object.assign(new Error('kill ESRCH'), { code: 'ESRCH' });
+    });
+
+    await stopOpenClawGatewayProcess(child);
+
+    expect(terminationCalls()).toHaveLength(0);
+  });
+
+  test.skipIf(!isWindows)('accepts OS-confirmed termination while the exit event is delayed', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const child = makeChild();
+    const stopped = vi.fn();
+    const pending = stopOpenClawGatewayProcess(child).then(stopped);
+
+    // SIGTERM is ignored, so the force kill lands at the grace deadline.
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(terminationCalls()).toHaveLength(2);
+    expect(stopped).not.toHaveBeenCalled();
+
+    // The kernel has it gone; the exit event has not arrived.
+    vi.mocked(process.kill).mockImplementation(() => {
+      throw Object.assign(new Error('kill ESRCH'), { code: 'ESRCH' });
+    });
+    await vi.advanceTimersByTimeAsync(250);
+    await pending;
+    expect(stopped).toHaveBeenCalledOnce();
+  });
+
+  test.skipIf(!isWindows)('waits for slow teardown past the old two-second deadline', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const child = makeChild();
+    const stopped = vi.fn();
+    const pending = stopOpenClawGatewayProcess(child).then(stopped);
+
+    // Past the POSIX deadline the promise must still be pending: nothing has
+    // confirmed the exit, and a respawn now would race the dying process.
+    await vi.advanceTimersByTimeAsync(6_000 + 5_000);
+    expect(stopped).not.toHaveBeenCalled();
+
+    child.emit('exit', null, 'SIGKILL');
+    await pending;
+    expect(stopped).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  test.skipIf(!isWindows)('does not accept access-denied as proof of exit', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const child = makeChild();
+    vi.mocked(process.kill).mockImplementation(() => {
+      throw Object.assign(new Error('kill EPERM'), { code: 'EPERM' });
+    });
+    const pending = stopOpenClawGatewayProcess(child);
+    const rejected = expect(pending).rejects.toThrow('did not exit after SIGKILL');
+
+    await vi.advanceTimersByTimeAsync(6_000 + forceWaitMs + 1_000);
+    await rejected;
   });
 });
 

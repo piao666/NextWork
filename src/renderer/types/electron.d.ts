@@ -2179,6 +2179,11 @@ interface IElectronAPI {
       callback: (data: import('../../scheduledTask/types').ScheduledTaskRunEvent) => void,
     ) => () => void;
     onRefresh: (callback: () => void) => () => void;
+    onModelAutoSwitched: (
+      callback: (
+        data: import('../../scheduledTask/types').ScheduledTaskModelAutoSwitchEvent,
+      ) => void,
+    ) => () => void;
   };
   permissions: {
     checkCalendar: () => Promise<{

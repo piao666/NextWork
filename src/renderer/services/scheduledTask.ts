@@ -1,12 +1,15 @@
 import { ScheduledTaskDataStatus } from '../../scheduledTask/constants';
+import { isScheduledTaskModelUnavailableError } from '../../scheduledTask/modelUnavailable';
 import type {
   RunFilter,
   ScheduledTask,
   ScheduledTaskChannelOption,
   ScheduledTaskConversationOption,
   ScheduledTaskInput,
+  ScheduledTaskModelAutoSwitchEvent,
   ScheduledTaskRunEvent,
   ScheduledTaskStatusEvent,
+  TaskState,
 } from '../../scheduledTask/types';
 import { store } from '../store';
 import {
@@ -14,6 +17,8 @@ import {
   addTask,
   appendAllRuns,
   appendRuns,
+  clearRunPending,
+  markRunPending,
   markTaskRunning,
   removeTask,
   setAllRuns,
@@ -21,6 +26,8 @@ import {
   setAllRunsStatus,
   setError,
   setRuns,
+  setRunsError,
+  setRunsStatus,
   setTaskListError,
   setTaskListStatus,
   setTasks,
@@ -32,6 +39,32 @@ import { i18nService } from './i18n';
 
 function showToast(message: string): void {
   window.dispatchEvent(new CustomEvent('app:showToast', { detail: message }));
+}
+
+/**
+ * 手动运行「已派发但等不到结局」时的兜底时限：解锁并回读引擎状态。
+ * 真正在跑的任务由引擎状态（runningAtMs）继续锁着，所以这里只是不放任按钮
+ * 永久卡死 —— 产物是「引擎重启把排队中的运行丢了、结局永远不回来」这类情况。
+ */
+const PENDING_RUN_WATCHDOG_MS = 180_000;
+
+/**
+ * 模型不可用的失败不算「跑完」：主进程会自己把任务模型换掉再跑一轮
+ *（applyCronModelFallback，网络慢时一轮要几十秒），这期间锁不能放。
+ * 换成了会走 onModelAutoSwitched 重新计时；换不成也没有后文，所以给个宽限期。
+ */
+const PENDING_RUN_MODEL_FALLBACK_GRACE_MS = 30_000;
+
+/**
+ * 运行历史回读要不要退回加载态：只有筛选条件真的变了才退。
+ *
+ * 退加载态是有意义的 —— 筛选换了却还挂着上一组结果，用户会以为筛选没生效。
+ * 但「同一条件下的回读」（点运行后的刷新、onRefresh 重放）必须静默：运行历史
+ * 区在非 Ready 态会被整块换成「正在加载定时任务...」，点一次 ▶ 就把刚看完的
+ * 历史清空重载一遍（0925 报障）。
+ */
+function isSameRunFilter(a?: RunFilter, b?: RunFilter): boolean {
+  return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 }
 
 function hasTaskDataAnomaly(task: ScheduledTask): boolean {
@@ -66,11 +99,70 @@ export class ScheduledTaskService {
   private taskListRequestId = 0;
   private allRunsRequestId = 0;
   private runRequestIds = new Map<string, number>();
+  // 记住每个任务最后一次"首页"请求的参数，用于网关就绪（onRefresh）后重放，
+  // 以及手动运行后刷新时保住用户当前的筛选条件。
+  private lastRunsRequests = new Map<string, { limit: number; filter?: RunFilter }>();
   private lastAllRunsRequest: { limit?: number; filter?: RunFilter } | null = null;
+  /** 每个任务的兜底解锁计时器，见 schedulePendingRunWatchdog。 */
+  private pendingRunTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  /**
+   * 派发一次运行并锁住按钮。锁与乐观的「运行中」一起置位，后者让列表/详情立刻
+   * 显示运行中（引擎状态要等下一次轮询才回来）。
+   */
+  private lockRunButton(taskId: string): void {
+    store.dispatch(markRunPending({ taskId, atMs: Date.now() }));
+    store.dispatch(markTaskRunning(taskId));
+    this.schedulePendingRunWatchdog(taskId, PENDING_RUN_WATCHDOG_MS);
+  }
+
+  private unlockRunButton(taskId: string): void {
+    const timer = this.pendingRunTimers.get(taskId);
+    if (timer) {
+      clearTimeout(timer);
+      this.pendingRunTimers.delete(taskId);
+    }
+    store.dispatch(clearRunPending(taskId));
+  }
+
+  private schedulePendingRunWatchdog(taskId: string, delayMs: number): void {
+    const existing = this.pendingRunTimers.get(taskId);
+    if (existing) clearTimeout(existing);
+    const scheduledFor = store.getState().scheduledTask.pendingRunAtMs[taskId];
+    const timer = setTimeout(() => {
+      this.pendingRunTimers.delete(taskId);
+      // 期间又派发过一轮（模型兜底重跑）就归新的计时器管，别把新的锁放掉。
+      if (store.getState().scheduledTask.pendingRunAtMs[taskId] !== scheduledFor) return;
+      store.dispatch(clearRunPending(taskId));
+      // 本地没等到结局说明引擎状态已经不可信（运行被丢掉了），回读一次对齐。
+      void this.loadTasks();
+    }, delayMs);
+    this.pendingRunTimers.set(taskId, timer);
+  }
+
+  /**
+   * 引擎把结局写回来了就解锁。判据是 `lastRunAtMs >= 派发时刻`：引擎只在
+   * applyRunOutcome（跑完/失败/跳过）里写 lastRunAtMs，而上一轮的旧结局时间更早，
+   * 所以这个比较能区分「我们这次派发的这一跑结束了」和「状态因为别的原因变了一下」
+   * —— 后者若被当成结束，按钮会在运行还没开始时就被放开。
+   */
+  private settlePendingRun(taskId: string, state: TaskState): void {
+    const pendingAtMs = store.getState().scheduledTask.pendingRunAtMs[taskId];
+    if (pendingAtMs === undefined) return;
+    if ((state.lastRunAtMs ?? 0) < pendingAtMs) return;
+    if (state.lastStatus === 'error' && isScheduledTaskModelUnavailableError(state.lastError)) {
+      // 模型报错但系统会换模型再跑（0925 用户要求：「模型报错，如果切换了 auto
+      // 模式也能执行，就不要重置」）—— 不算结束，只把兜底时限缩短到宽限期。
+      this.schedulePendingRunWatchdog(taskId, PENDING_RUN_MODEL_FALLBACK_GRACE_MS);
+      return;
+    }
+    this.unlockRunButton(taskId);
+  }
 
   private refreshAfterRun(taskId: string): void {
     void this.loadTasks();
-    void this.loadRuns(taskId);
+    const last = this.lastRunsRequests.get(taskId);
+    void this.loadRuns(taskId, last?.limit ?? 20, 0, last?.filter);
     if (this.lastAllRunsRequest) {
       void this.loadAllRuns(this.lastAllRunsRequest.limit, 0, this.lastAllRunsRequest.filter);
     }
@@ -87,6 +179,8 @@ export class ScheduledTaskService {
   destroy(): void {
     this.cleanupFns.forEach(fn => fn());
     this.cleanupFns = [];
+    this.pendingRunTimers.forEach(timer => clearTimeout(timer));
+    this.pendingRunTimers.clear();
     this.initialized = false;
   }
 
@@ -101,6 +195,8 @@ export class ScheduledTaskService {
           taskState: event.state,
         }),
       );
+      // 结局回来了就把运行按钮放回可点（手动运行那条锁，见 runManually）。
+      this.settlePendingRun(event.taskId, event.state);
     });
     this.cleanupFns.push(cleanupStatus);
 
@@ -112,11 +208,31 @@ export class ScheduledTaskService {
     // Listen for full refresh events (e.g., after first poll or migration)
     const cleanupRefresh = api.onRefresh(() => {
       void this.loadTasks();
+      // 网关就绪后把已经打开过的任务详情一起补上：引擎冷启动或休眠恢复期间
+      // 运行历史停在「引擎启动中」，以前只能靠用户切走再回来才恢复。
+      this.lastRunsRequests.forEach((request, taskId) => {
+        void this.loadRuns(taskId, request.limit, 0, request.filter);
+      });
       if (this.lastAllRunsRequest) {
         void this.loadAllRuns(this.lastAllRunsRequest.limit, 0, this.lastAllRunsRequest.filter);
       }
     });
     this.cleanupFns.push(cleanupRefresh);
+
+    // 自动兜底换模型走的是另一条回路：引擎按点触发的那一轮跑失败，主进程直接把
+    // 任务里的模型换掉再重跑，渲染层拿不到任何返回值 —— 只看得到任务详情里的模型
+    // 莫名其妙变了。这里补上那句话（文案与手动运行共用：原模型不可用 → 已切到 X）。
+    const cleanupModelSwitch = api.onModelAutoSwitched(
+      (event: ScheduledTaskModelAutoSwitchEvent) => {
+        showToast(
+          i18nService.t('scheduledTasksRunAutoSwitchedModel').replace('{model}', event.toModel),
+        );
+        // 换完模型紧接着就重跑一轮（见 main.ts 的 handleCronModelUnavailableFailure），
+        // 所以要重新锁 + 重新计时：不重锁的话刚放开的那一下按钮又能点了。
+        this.lockRunButton(event.jobId);
+      },
+    );
+    this.cleanupFns.push(cleanupModelSwitch);
   }
 
   async loadTasks(): Promise<void> {
@@ -125,7 +241,14 @@ export class ScheduledTaskService {
 
     const requestId = this.taskListRequestId + 1;
     this.taskListRequestId = requestId;
-    store.dispatch(setTaskListStatus(ScheduledTaskDataStatus.Loading));
+    // 已经有可用数据时，回读走静默刷新，不退回 Loading：TaskList 在 Loading 态会把
+    // 整片列表换成一组骨架卡，而点一次 ▶ 之后 refreshAfterRun 正好要回读一次 ——
+    // 用户在界面上看到的就是「我重跑一下，定时任务列表被重新加载了一遍」（0925
+    // 报障）。没有可用数据（首次进入 / 上次加载失败 / 引擎还没起来）时才进 Loading，
+    // 那才是真的没有东西可显示。
+    if (store.getState().scheduledTask.taskListStatus !== ScheduledTaskDataStatus.Ready) {
+      store.dispatch(setTaskListStatus(ScheduledTaskDataStatus.Loading));
+    }
     try {
       const result = await api.list();
       if (this.taskListRequestId !== requestId) return;
@@ -242,19 +365,24 @@ export class ScheduledTaskService {
   async runManually(id: string): Promise<void> {
     const api = window.electron?.scheduledTasks;
     if (!api) return;
+    // 已经派发、还在等结局的任务，按钮是锁的；这里再兜一道，防住旁路（列表菜单、
+    // 键盘、还没重渲染的旧帧）在锁生效前又发一次 —— 重复派发会让引擎连着排好几次
+    // 运行，用户看到的就是「这个任务一直在发」。
+    if (store.getState().scheduledTask.pendingRunAtMs[id] !== undefined) return;
 
     const task = store.getState().scheduledTask.tasks.find(t => t.id === id);
-    // 刷新服务端模型目录：管理端禁用模型后，store 里的目录可能还是 focus/WS
-    // 触发前的旧快照；main 侧的兜底决议吃的是同一份目录缓存。
-    await authService.refreshServerModels();
-    // 模型不可用不再拦在这里（2026-09-24 用户要求：“哪怕模型报错也要给我走其他
-    // 的模型进行兜底”）：main 侧 runManually 会先把不可用的任务模型换成能用的
-    // 再跑（见 main.ts 的 applyCronModelFallback），换成功了回传 switchedTo，
-    // 下面提示用户模型被换过。
-    // Optimistic: flip the task to "running" right away so the button/status
-    // react instantly instead of waiting for the next gateway status poll.
-    store.dispatch(markTaskRunning(id));
+    // 锁必须落在第一个 await 之前：下面的模型目录刷新是网络请求，网络一卡就是好几
+    // 秒，而旧代码把乐观的「运行中」放在它后面 —— 那几秒里按钮一直是活的，用户就在
+    // 这个窗口里玩命点（0925 报障）。解锁条件见 settlePendingRun。
+    this.lockRunButton(id);
     try {
+      // 刷新服务端模型目录：管理端禁用模型后，store 里的目录可能还是 focus/WS
+      // 触发前的旧快照；main 侧的兜底决议吃的是同一份目录缓存。
+      await authService.refreshServerModels();
+      // 模型不可用不再拦在这里（2026-09-24 用户要求：“哪怕模型报错也要给我走其他
+      // 的模型进行兜底”）：main 侧 runManually 会先把不可用的任务模型换成能用的
+      // 再跑（见 main.ts 的 applyCronModelFallback），换成功了回传 switchedTo，
+      // 下面提示用户模型被换过。
       const result = await api.runManually(id);
       if (!result?.success) {
         throw new Error(result?.error || 'Failed to run task');
@@ -278,7 +406,9 @@ export class ScheduledTaskService {
       const message = err instanceof Error ? err.message : String(err);
       showToast(`${i18nService.t('scheduledTasksRunFailed')}: ${message}`);
       store.dispatch(setError(message));
-      // Roll back the optimistic running state.
+      // 硬失败：这一跑根本没派出去（网关/模型拒绝），锁要立刻放掉让按钮回到可点。
+      // 成功那条路不解锁 —— 派发成功不等于跑完，等 settlePendingRun 拿到结局。
+      this.unlockRunButton(id);
       void this.loadTasks();
       throw err;
     }
@@ -300,11 +430,29 @@ export class ScheduledTaskService {
     const api = window.electron?.scheduledTasks;
     if (!api) return;
 
+    const isInitialRequest = !offset || offset <= 0;
+    if (isInitialRequest) {
+      const previous = this.lastRunsRequests.get(taskId);
+      this.lastRunsRequests.set(taskId, { limit, filter });
+      // 已经拿到过数据、筛选条件也没变，就走静默刷新（见 isSameRunFilter）。
+      const loaded = store.getState().scheduledTask.runsStatus[taskId];
+      if (loaded !== ScheduledTaskDataStatus.Ready || !isSameRunFilter(previous?.filter, filter)) {
+        store.dispatch(setRunsStatus({ taskId, status: ScheduledTaskDataStatus.Loading }));
+      }
+    }
     const requestId = (this.runRequestIds.get(taskId) ?? 0) + 1;
     this.runRequestIds.set(taskId, requestId);
     try {
       const result = await api.listRuns(taskId, limit, offset, filter);
       if (this.runRequestIds.get(taskId) !== requestId) return;
+      // 网关还没就绪（引擎冷启动/休眠恢复期）不是「没有运行记录」：
+      // 标成 Starting，onRefresh 到达后会自动重放这次请求。
+      if (result.ready === false) {
+        if (isInitialRequest) {
+          store.dispatch(setRunsStatus({ taskId, status: ScheduledTaskDataStatus.Starting }));
+        }
+        return;
+      }
       if (result.success && result.runs) {
         const hasMore = result.runs.length >= limit;
         if (offset && offset > 0) {
@@ -312,10 +460,18 @@ export class ScheduledTaskService {
         } else {
           store.dispatch(setRuns({ taskId, runs: result.runs, hasMore }));
         }
+      } else if (isInitialRequest) {
+        store.dispatch(
+          setRunsError({ taskId, error: result.error || 'Failed to load run history' }),
+        );
       }
     } catch (err: unknown) {
       if (this.runRequestIds.get(taskId) !== requestId) return;
-      store.dispatch(setError(err instanceof Error ? err.message : String(err)));
+      const message = err instanceof Error ? err.message : String(err);
+      if (isInitialRequest) {
+        store.dispatch(setRunsError({ taskId, error: message }));
+      }
+      store.dispatch(setError(message));
     }
   }
 
@@ -325,8 +481,13 @@ export class ScheduledTaskService {
 
     const isInitialRequest = !offset || offset <= 0;
     if (isInitialRequest) {
+      const previous = this.lastAllRunsRequest;
       this.lastAllRunsRequest = { limit, filter };
-      store.dispatch(setAllRunsStatus(ScheduledTaskDataStatus.Loading));
+      // 与 loadRuns 同理：重跑后的回读不再把整块「全部运行历史」退回加载态。
+      const loaded = store.getState().scheduledTask.allRunsStatus;
+      if (loaded !== ScheduledTaskDataStatus.Ready || !isSameRunFilter(previous?.filter, filter)) {
+        store.dispatch(setAllRunsStatus(ScheduledTaskDataStatus.Loading));
+      }
     }
     const requestId = this.allRunsRequestId + 1;
     this.allRunsRequestId = requestId;

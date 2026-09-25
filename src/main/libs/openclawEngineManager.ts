@@ -457,6 +457,11 @@ export class OpenClawEngineManager extends EventEmitter {
   private readonly gatewayGenerationByProcess = new WeakMap<GatewayProcess, number>();
   private readonly gatewayFailureByProcess = new WeakMap<GatewayProcess, OpenClawGatewayFailureSnapshot>();
   private readonly expectedGatewayExits = new WeakSet<object>();
+  // A restart whose stop never confirmed the exit is abandoned: the restart
+  // threw and no start followed it, so nobody is left to bring the gateway
+  // back. Whoever owns the process must finish that restart once the process
+  // is finally gone — see recoverAbandonedRestart.
+  private readonly abandonedRestartStops = new WeakSet<object>();
   private gatewayGeneration = 0;
   private lastGatewayFailure: OpenClawGatewayFailureSnapshot | null = null;
   private gatewayRestartTimer: NodeJS.Timeout | null = null;
@@ -1635,7 +1640,18 @@ export class OpenClawEngineManager extends EventEmitter {
     const pid = this.gatewayProcess && 'pid' in this.gatewayProcess ? this.gatewayProcess.pid : 'none';
     console.log(`${gwDiagTs()} restartGateway: reason=${reason}, pid=${pid}, port=${this.gatewayPort ?? 'none'}`);
     console.log(`${gwDiagTs()} restartGateway: stopping existing gateway...`);
-    await this.stopGateway({ restarting: true });
+    const stopping = this.gatewayProcess;
+    try {
+      await this.stopGateway({ restarting: true });
+    } catch (error) {
+      // This restart ends here — the start below never runs. Mark the process
+      // so its eventual exit can finish what the failed stop gave up on;
+      // without the mark the gateway stays down until someone clicks retry.
+      if (stopping && this.gatewayProcess === stopping) {
+        this.abandonedRestartStops.add(stopping);
+      }
+      throw error;
+    }
     if (generation !== this.gatewayLifecycleGeneration) return this.getStatus();
     // Reset restart counter on manual restart so user can always retry
     this.gatewayRestartAttempt = 0;
@@ -2632,7 +2648,11 @@ export class OpenClawEngineManager extends EventEmitter {
       this.scheduleGatewayRestart();
     });
 
-    (child as NodeJS.EventEmitter).once('exit', (code: number | null, signal?: string) => {
+    // `close` fires after `exit` *and* after the child's stdio pipes drain, so
+    // the crash tail read below is complete. Recovery driven by `exit` alone
+    // can miss the last stderr chunk — the very lines that name a config or
+    // plugin failure — and then classify the crash from a truncated log.
+    (child as NodeJS.EventEmitter).once('close', (code: number | null, signal?: string) => {
       console.log(`${gwDiagTs()} gateway process exited with code=${code}, signal=${signal ?? 'none'}`);
       const recentOutput = (this.gatewayRecentOutput.get(child) ?? []).join('\n');
       this.gatewayRecentOutput.delete(child);
@@ -2645,6 +2665,7 @@ export class OpenClawEngineManager extends EventEmitter {
       }
       if (this.expectedGatewayExits.has(child)) {
         this.expectedGatewayExits.delete(child);
+        this.recoverAbandonedRestart(child, wasCurrentProcess);
         return;
       }
       if (this.shutdownRequested) return;
@@ -2727,6 +2748,34 @@ export class OpenClawEngineManager extends EventEmitter {
 
       this.scheduleGatewayRestart();
     });
+  }
+
+  /**
+   * Finish a restart whose stop gave up.
+   *
+   * The stop never confirmed the exit, so the restart threw and no start
+   * followed it — the gateway stays down until someone clicks retry. The
+   * process is positively gone now, which is exactly the precondition the
+   * failed stop could not establish, so the recovery it abandoned is owed here.
+   *
+   * The generation check is what keeps this from firing on app quit: a plain
+   * `stopGateway()` advances the generation, a restart does not. `shutdown`
+   * cannot stand in for that — the stop sets it on its way in and only a start
+   * clears it, so it is still true at this point on both paths.
+   */
+  private recoverAbandonedRestart(child: GatewayProcess, wasCurrentProcess: boolean): void {
+    if (!this.abandonedRestartStops.delete(child)) return;
+    if (!wasCurrentProcess || this.startGatewayPromise) return;
+    if (this.gatewayGenerationByProcess.get(child) !== this.gatewayLifecycleGeneration) {
+      console.log(`${gwDiagTs()} abandoned restart left alone: the lifecycle moved on`);
+      return;
+    }
+    console.warn(`${gwDiagTs()} the gateway the failed stop could not kill has now exited; restarting`);
+    this.shutdownRequested = false;
+    // It died without the graceful stop, so its single-instance lock is still
+    // on disk and would block the replacement.
+    this.cleanupStaleGatewayLocksSafely('post-abandoned-stop');
+    this.scheduleGatewayRestart();
   }
 
   private scheduleGatewayRestart(): void {
