@@ -9,6 +9,11 @@ build/*
 !build/icons/
 !build/icons/**
 release/
+# release/ 里的安装包被浏览器/下载器落到项目根目录时的残留目录与未完成下载文件
+# （如「诊断包」「诊断包(1)」；.crdownload 是浏览器的半成品后缀）。只忽略，不删。
+诊断包*/
+*.crdownload
+*.crdownload.*
 node_modules
 .pnpm-store/
 dist
