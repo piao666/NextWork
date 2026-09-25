@@ -1,4 +1,4 @@
-import { CronJobService } from '../../../scheduledTask/cronJobService';
+import { CronJobService, type ScheduledTaskOwnerScope } from '../../../scheduledTask/cronJobService';
 import { APP_NAME } from '../../appConstants';
 
 type GatewayClientLike = {
@@ -20,6 +20,12 @@ export interface CronJobServiceDeps {
     jobId: string;
     modelRef: string;
   }) => Promise<boolean>;
+  /**
+   * 定时任务的账号归属过滤。引擎侧的 cron 数据没有账号维度（见
+   * ScheduledTaskOwnerScope），归属由主进程记在本地库，这里只负责把读写接口透传
+   * 给 CronJobService。缺席 = 不过滤。
+   */
+  ownerScope?: ScheduledTaskOwnerScope;
 }
 
 let cronJobService: CronJobService | null = null;
@@ -43,6 +49,7 @@ export function getCronJobService(): CronJobService {
       ensureGatewayReady: () => adapter.ensureReady(),
       appDataName: APP_NAME,
       onModelUnavailableFailure: deps.onModelUnavailableFailure,
+      ownerScope: deps.ownerScope,
     });
   }
   return cronJobService;

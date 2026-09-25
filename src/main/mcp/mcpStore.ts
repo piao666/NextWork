@@ -1,6 +1,7 @@
 import Database from 'better-sqlite3';
 import crypto from 'crypto';
 
+import { LOCAL_ACCOUNT_OWNER_KEY } from '../accountOwner';
 import type { McpLaunchResolution } from './mcpLaunchResolution';
 
 export interface McpServerRecord {
@@ -80,9 +81,19 @@ interface McpLaunchResolutionRow {
 
 export class McpStore {
   private db: Database.Database;
+  /**
+   * 当前登录账号的归属键。
+   *
+   * MCP 服务器的 config_json 里装着 env / headers —— 也就是第三方服务的 API Key。
+   * 不过滤的话，B 登录后不但能在连接器页看到 A 的服务器，B 的引擎还会带着 A 的密钥
+   * 去连那些服务（getEnabledServers 是引擎配置的注入源）。
+   * 默认落 'local'：不传回调的调用方（测试、旧版入口）保持原行为。
+   */
+  private readonly getOwnerAccountKey: () => string;
 
-  constructor(db: Database.Database) {
+  constructor(db: Database.Database, options?: { getOwnerAccountKey?: () => string }) {
     this.db = db;
+    this.getOwnerAccountKey = options?.getOwnerAccountKey ?? (() => LOCAL_ACCOUNT_OWNER_KEY);
   }
 
   private parseJsonValue<T>(value: string | null | undefined, fallback: T): T {
@@ -239,9 +250,9 @@ export class McpStore {
   listServers(): McpServerRecord[] {
     const rows = this.db
       .prepare(
-        'SELECT id, name, description, enabled, transport_type, config_json, created_at, updated_at FROM mcp_servers ORDER BY created_at ASC',
+        'SELECT id, name, description, enabled, transport_type, config_json, created_at, updated_at FROM mcp_servers WHERE owner_account_key = ? ORDER BY created_at ASC',
       )
-      .all() as McpServerRow[];
+      .all(this.getOwnerAccountKey()) as McpServerRow[];
     return rows.map((row) => this.deserializeRow(row));
   }
 
@@ -263,10 +274,19 @@ export class McpStore {
 
     this.db
       .prepare(
-        `INSERT INTO mcp_servers (id, name, description, enabled, transport_type, config_json, created_at, updated_at)
-       VALUES (?, ?, ?, 1, ?, ?, ?, ?)`,
+        `INSERT INTO mcp_servers (id, name, description, enabled, transport_type, config_json, owner_account_key, created_at, updated_at)
+       VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?)`,
       )
-      .run(id, normalized.name, normalized.description, normalized.transportType, configJson, now, now);
+      .run(
+        id,
+        normalized.name,
+        normalized.description,
+        normalized.transportType,
+        configJson,
+        this.getOwnerAccountKey(),
+        now,
+        now,
+      );
 
     return this.getServer(id)!;
   }
@@ -301,6 +321,18 @@ export class McpStore {
     return this.getServer(id);
   }
 
+  /**
+   * 服务器是否归当前账号（供用户出口的 IPC 写闸使用）。
+   *
+   * `getServer` 不带归属过滤（内部流程按 id 直取），用户出口单独判一次。
+   */
+  isServerVisibleForCurrentAccount(id: string): boolean {
+    const row = this.db
+      .prepare('SELECT owner_account_key FROM mcp_servers WHERE id = ?')
+      .get(id) as { owner_account_key: string } | undefined;
+    return row ? row.owner_account_key === this.getOwnerAccountKey() : false;
+  }
+
   deleteServer(id: string): boolean {
     const existing = this.getServer(id);
     if (!existing) return false;
@@ -324,9 +356,9 @@ export class McpStore {
   getEnabledServers(): McpServerRecord[] {
     const rows = this.db
       .prepare(
-        'SELECT id, name, description, enabled, transport_type, config_json, created_at, updated_at FROM mcp_servers WHERE enabled = 1 ORDER BY created_at ASC',
+        'SELECT id, name, description, enabled, transport_type, config_json, created_at, updated_at FROM mcp_servers WHERE enabled = 1 AND owner_account_key = ? ORDER BY created_at ASC',
       )
-      .all() as McpServerRow[];
+      .all(this.getOwnerAccountKey()) as McpServerRow[];
     return rows.map((row) => this.deserializeRow(row));
   }
 }

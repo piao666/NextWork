@@ -204,6 +204,9 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
     ) => {
       try {
         const mcpRuntime = getMcpRuntime();
+        if (!mcpRuntime.getStore().isServerVisibleForCurrentAccount(id)) {
+          throw new Error('该 MCP 服务器属于其他账号，当前账号无法操作。');
+        }
         const normalizedData = normalizeMcpServerInput(data as Partial<McpServerFormData>);
         const server = mcpRuntime.getStore().updateServer(id, normalizedData);
         if (server?.enabled) {
@@ -224,6 +227,9 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
   ipcMain.handle(McpIpcChannel.Delete, async (_event, id: string) => {
     try {
       const mcpRuntime = getMcpRuntime();
+      if (!mcpRuntime.getStore().isServerVisibleForCurrentAccount(id)) {
+        throw new Error('该 MCP 服务器属于其他账号，当前账号无法操作。');
+      }
       mcpRuntime.getStore().deleteServer(id);
       const servers = mcpRuntime.getStore().listServers();
       syncMcpConfig(syncOpenClawConfig, 'mcp-server-deleted');
@@ -264,6 +270,9 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
   ipcMain.handle(McpIpcChannel.SetEnabled, async (_event, options: { id: string; enabled: boolean }) => {
     try {
       const mcpRuntime = getMcpRuntime();
+      if (!mcpRuntime.getStore().isServerVisibleForCurrentAccount(options.id)) {
+        throw new Error('该 MCP 服务器属于其他账号，当前账号无法操作。');
+      }
       mcpRuntime.getStore().setEnabled(options.id, options.enabled);
       if (options.enabled) {
         mcpRuntime.ensureLaunchResolution(options.id, 'mcp-server-enabled');

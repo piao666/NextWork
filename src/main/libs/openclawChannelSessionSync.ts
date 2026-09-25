@@ -337,6 +337,15 @@ export interface ChannelSessionSyncDeps {
   /** Optional synchronous lookup: jobId → delivery routing (to suppress local
    *  cron sessions for jobs that announce into an IM conversation). */
   resolveJobDelivery?: (jobId: string) => ScheduledTaskJobDelivery | null;
+  /**
+   * 该定时任务是否归当前账号。
+   *
+   * 引擎的 cron 会话是全局的（session key 里只有 agent 与任务 id，没有账号维度），
+   * 而本地 "[定时]" 会话要按当前账号落归属。不拦的话，换账号登录会把上一个账号的
+   * 定时任务会话镜像进新账号 —— 新账号的用户点开 [定时] 会话就能看到别人任务跑
+   * 出来的内容。
+   */
+  isJobVisibleForCurrentAccount?: (jobId: string) => boolean;
 }
 
 export class OpenClawChannelSessionSync {
@@ -345,6 +354,7 @@ export class OpenClawChannelSessionSync {
   private readonly getDefaultCwd: (agentId?: string) => string;
   private readonly resolveJobName: ((jobId: string) => string | null) | null;
   private readonly resolveJobDelivery: ((jobId: string) => ScheduledTaskJobDelivery | null) | null;
+  private readonly isJobVisibleForCurrentAccount: ((jobId: string) => boolean) | null;
 
   /** In-memory cache: openclawSessionKey → local sessionId. */
   private readonly syncedSessionKeys = new Map<string, string>();
@@ -365,6 +375,7 @@ export class OpenClawChannelSessionSync {
     this.getDefaultCwd = deps.getDefaultCwd;
     this.resolveJobName = deps.resolveJobName ?? null;
     this.resolveJobDelivery = deps.resolveJobDelivery ?? null;
+    this.isJobVisibleForCurrentAccount = deps.isJobVisibleForCurrentAccount ?? null;
   }
 
   private updateLocalSessionCwdIfNeeded(session: CoworkSession, agentId: string): void {
@@ -825,9 +836,21 @@ export class OpenClawChannelSessionSync {
    * until the first `cron.list` lands. Callers that only hold a session key
    * (polling recovery) omit it and rely on those caches.
    */
+  /**
+   * 任务归属闸的统一入口。未注入回调时放行（测试与不关心隔离的调用方保持原行为）。
+   */
+  private isCronJobVisible(jobId: string): boolean {
+    return this.isJobVisibleForCurrentAccount ? this.isJobVisibleForCurrentAccount(jobId) : true;
+  }
+
   resolveOrCreateCronSession(sessionKey: string, jobSnapshot?: unknown): string | null {
     const cronKey = parseOpenClawCronSessionKey(sessionKey);
     if (!cronKey) return null;
+
+    // 归属闸放在最前，连 syncedSessionKeys 缓存都不信任：这个实例跨账号复用
+    // （换账号只重启网关，ChannelSessionSync 不重建），缓存里可能留着上一个账号
+    // 拿到的 sessionId。
+    if (!this.isCronJobVisible(cronKey.scheduledTaskId)) return null;
 
     // Jobs that announce their result into an IM conversation don't get a
     // local "[定时]" session: the delivered message lands in the IM
@@ -924,6 +947,7 @@ export class OpenClawChannelSessionSync {
   findExistingCronSessionId(sessionKey: string): string | null {
     const cronKey = parseOpenClawCronSessionKey(sessionKey);
     if (!cronKey) return null;
+    if (!this.isCronJobVisible(cronKey.scheduledTaskId)) return null;
 
     const cached = this.syncedSessionKeys.get(cronKey.cacheKey)
       ?? this.syncedSessionKeys.get(sessionKey);

@@ -95,6 +95,10 @@ export function registerAgentHandlers(deps: AgentHandlerDeps): void {
 
   ipcMain.handle(AgentIpcChannel.Get, async (_event, id: string) => {
     try {
+      // id 是用户可读的 slug，换账号后能猜中并读走他人的 systemPrompt / 人设。
+      if (!getCoworkStore().isAgentVisibleForCurrentAccount(id)) {
+        throw new Error('该数字员工属于其他账号，当前账号无法访问。');
+      }
       const agent = getAgentManager().getAgent(id);
       return { success: true, agent };
     } catch (error) {
@@ -127,6 +131,9 @@ export function registerAgentHandlers(deps: AgentHandlerDeps): void {
     AgentIpcChannel.Update,
     async (_event, id: string, updates: UpdateAgentRequest) => {
       try {
+        if (!getCoworkStore().isAgentVisibleForCurrentAccount(id)) {
+          throw new Error('该数字员工属于其他账号，当前账号无法操作。');
+        }
         const previousAgent = getAgentManager().getAgent(id);
         const previousWorkingDirectory = previousAgent?.workingDirectory?.trim() || '';
         const nextWorkingDirectory = updates.workingDirectory?.trim() || '';
@@ -216,6 +223,9 @@ export function registerAgentHandlers(deps: AgentHandlerDeps): void {
 
   ipcMain.handle(AgentIpcChannel.Delete, async (_event, id: string) => {
     try {
+      if (!getCoworkStore().isAgentVisibleForCurrentAccount(id)) {
+        throw new Error('该数字员工属于其他账号，当前账号无法操作。');
+      }
       const agentExists = id !== AgentId.Main && getAgentManager().getAgent(id) !== null;
       const deletedSessionIds = agentExists ? getCoworkStore().listSessionIdsByAgent(id) : [];
       const router = getCoworkEngineRouter();

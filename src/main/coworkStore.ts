@@ -1114,9 +1114,10 @@ this.writeSessionProjections([id], () => {
        WHERE scheduled_task_id = ?
          AND parent_session_id IS NULL
          AND COALESCE(NULLIF(TRIM(agent_id), ''), ?) = ?
+         AND owner_account_key = ?
        ORDER BY created_at DESC, id DESC
        LIMIT 1`,
-      [normalizedTaskId, AgentId.Main, normalizedAgentId],
+      [normalizedTaskId, AgentId.Main, normalizedAgentId, this.getOwnerAccountKey()],
     );
     return row?.id ?? null;
   }
@@ -1619,6 +1620,20 @@ this.writeSessionProjections([id], () => {
     return sessionIds;
   }
 
+  /**
+   * 会话是否归当前账号（供用户出口的 IPC 写闸使用）。
+   *
+   * 会话列表/搜索早已按归属过滤，但 delete / rename / pin 这些**按 id 直取**的
+   * 通道没有 —— 会话 id 虽是猜不到的 UUID，仍可能从桌面通知、IM 回执或旧剪贴板
+   * 带过来，拿到它就能删掉或改掉上一个账号的会话。
+   */
+  isSessionVisibleForCurrentAccount(id: string): boolean {
+    const row = this.db
+      .prepare('SELECT owner_account_key FROM cowork_sessions WHERE id = ?')
+      .get(id) as { owner_account_key: string } | undefined;
+    return row ? row.owner_account_key === this.getOwnerAccountKey() : false;
+  }
+
   deleteSession(id: string): string[] {
     const affectedArtifactIds = this.runSessionTransaction(() => {
       this.markMemorySourcesInactiveBySession(id);
@@ -1906,10 +1921,11 @@ this.writeSessionProjections([id], () => {
       SELECT cwd, updated_at
       FROM cowork_sessions
       WHERE cwd IS NOT NULL AND TRIM(cwd) != ''
+        AND owner_account_key = ?
       ORDER BY updated_at DESC
       LIMIT ?
     `,
-      [Math.max(limit * 8, limit)],
+      [this.getOwnerAccountKey(), Math.max(limit * 8, limit)],
     );
 
     const deduped: string[] = [];
@@ -3063,6 +3079,12 @@ this.writeSessionProjections([id], () => {
       params.push(afterMs);
     }
 
+    // 会话搜索必须限定在当前账号内：cowork_messages 自己不带账号列（靠 session_id
+    // 关联），不在这里过滤的话，引擎的"搜一下之前聊过什么"会翻出另一个账号的聊天
+    // 正文 —— 这是已隔离的表里唯一一条能读到别人对话内容的路径。
+    clauses.push('s.owner_account_key = ?');
+    params.push(this.getOwnerAccountKey());
+
     const rows = this.getAll<{
       session_id: string;
       title: string;
@@ -3149,6 +3171,11 @@ this.writeSessionProjections([id], () => {
       params.push(afterMs);
     }
 
+    // 同 conversationSearch：这个出口是引擎"最近聊了什么"工具的数据源，不过滤
+    // 就会把另一个账号的会话标题、时间直接摆出来。
+    clauses.push('owner_account_key = ?');
+    params.push(this.getOwnerAccountKey());
+
     const whereClause = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
 
     const rows = this.getAll<{
@@ -3208,10 +3235,14 @@ this.writeSessionProjections([id], () => {
       updated_at: number;
     }
 
-    const rows = this.getAll<AgentRow>(`
+    const rows = this.getAll<AgentRow>(
+      `
       SELECT * FROM agents
+      WHERE owner_account_key = ? OR is_default = 1
       ORDER BY COALESCE(sort_order, 2147483647) ASC, is_default DESC, created_at ASC
-    `);
+    `,
+      [this.getOwnerAccountKey()],
+    );
 
     return rows.map(row => this.mapAgentRow(row));
   }
@@ -3275,8 +3306,8 @@ this.writeSessionProjections([id], () => {
       this.db
         .prepare(
           `
-        INSERT INTO agents (id, name, description, usage_example, system_prompt, identity, model, working_directory, icon, skill_ids, subagent_allow_agent_ids, enabled, is_default, source, preset_id, dialog_main_title, dialog_sub_title, quick_commands, last_used_at, market_update_time, market_content_update_time, sort_order, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)
+        INSERT INTO agents (id, name, description, usage_example, system_prompt, identity, model, working_directory, icon, skill_ids, subagent_allow_agent_ids, enabled, is_default, source, preset_id, dialog_main_title, dialog_sub_title, quick_commands, last_used_at, market_update_time, market_content_update_time, owner_account_key, sort_order, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)
       `,
         )
         .run(
@@ -3298,6 +3329,7 @@ this.writeSessionProjections([id], () => {
           JSON.stringify(request.quickCommands || []),
           request.marketUpdateTime || null,
           request.marketContentUpdateTime || null,
+          this.getOwnerAccountKey(),
           this.getNextAgentSortOrder(),
           now,
           now,
@@ -3452,6 +3484,23 @@ this.writeSessionProjections([id], () => {
     });
     reorder(finalIds);
     return this.listAgents();
+  }
+
+  /**
+   * 数字员工是否归当前账号（供用户出口的 IPC 读写闸使用）。
+   *
+   * `getAgent` 刻意不带归属过滤 —— 引擎按 agentId 直取来定位 workspace 目录，
+   * 加了会让引擎找不到自己的 agent。但用户出口必须单独判一次：agent id 是用户
+   * 可读的 slug（`main`、`test12334`），不像会话那样是猜不到的 UUID —— 实测换账号
+   * 后靠 id 能直接删掉上一个账号的数字员工。
+   */
+  isAgentVisibleForCurrentAccount(id: string): boolean {
+    const row = this.db
+      .prepare('SELECT owner_account_key, is_default FROM agents WHERE id = ?')
+      .get(id) as { owner_account_key: string; is_default: number } | undefined;
+    if (!row) return false;
+    // 内置助手（is_default=1）对所有账号可见，与 listAgents 的豁免保持一致。
+    return row.is_default === 1 || row.owner_account_key === this.getOwnerAccountKey();
   }
 
   deleteAgent(id: string): boolean {
@@ -3667,7 +3716,10 @@ this.writeSessionProjections([id], () => {
       enabled: number;
       installed_at: number;
       config: string | null;
-    }>('SELECT * FROM user_plugins ORDER BY installed_at ASC');
+    }>(
+      'SELECT * FROM user_plugins WHERE owner_account_key = ? ORDER BY installed_at ASC',
+      [this.getOwnerAccountKey()],
+    );
 
     return rows.map(row => ({
       pluginId: row.plugin_id,
@@ -3683,9 +3735,9 @@ this.writeSessionProjections([id], () => {
 
   addUserPlugin(plugin: UserInstalledPlugin): void {
     this.db.prepare(
-      `INSERT INTO user_plugins (plugin_id, source, spec, registry, version, enabled, installed_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(plugin_id) DO UPDATE SET
+      `INSERT INTO user_plugins (owner_account_key, plugin_id, source, spec, registry, version, enabled, installed_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(owner_account_key, plugin_id) DO UPDATE SET
          source = excluded.source,
          spec = excluded.spec,
          registry = excluded.registry,
@@ -3693,6 +3745,7 @@ this.writeSessionProjections([id], () => {
          enabled = excluded.enabled,
          installed_at = excluded.installed_at`,
     ).run(
+      this.getOwnerAccountKey(),
       plugin.pluginId,
       plugin.source,
       plugin.spec,
@@ -3704,17 +3757,20 @@ this.writeSessionProjections([id], () => {
   }
 
   removeUserPlugin(pluginId: string): void {
-    this.db.prepare('DELETE FROM user_plugins WHERE plugin_id = ?').run(pluginId);
+    this.db
+      .prepare('DELETE FROM user_plugins WHERE plugin_id = ? AND owner_account_key = ?')
+      .run(pluginId, this.getOwnerAccountKey());
   }
 
   setUserPluginEnabled(pluginId: string, enabled: boolean): void {
-    this.db.prepare('UPDATE user_plugins SET enabled = ? WHERE plugin_id = ?')
-      .run(enabled ? 1 : 0, pluginId);
+    this.db.prepare('UPDATE user_plugins SET enabled = ? WHERE plugin_id = ? AND owner_account_key = ?')
+      .run(enabled ? 1 : 0, pluginId, this.getOwnerAccountKey());
   }
 
   getUserPluginConfig(pluginId: string): Record<string, unknown> | null {
     const row = this.getOne<{ config: string | null }>(
-      'SELECT config FROM user_plugins WHERE plugin_id = ?', [pluginId],
+      'SELECT config FROM user_plugins WHERE plugin_id = ? AND owner_account_key = ?',
+      [pluginId, this.getOwnerAccountKey()],
     );
     if (!row?.config) return null;
     try {
@@ -3725,8 +3781,8 @@ this.writeSessionProjections([id], () => {
   }
 
   setUserPluginConfig(pluginId: string, config: Record<string, unknown>): void {
-    this.db.prepare('UPDATE user_plugins SET config = ? WHERE plugin_id = ?')
-      .run(JSON.stringify(config), pluginId);
+    this.db.prepare('UPDATE user_plugins SET config = ? WHERE plugin_id = ? AND owner_account_key = ?')
+      .run(JSON.stringify(config), pluginId, this.getOwnerAccountKey());
   }
 
   getUserPlugin(pluginId: string): UserInstalledPlugin | undefined {
@@ -3739,7 +3795,10 @@ this.writeSessionProjections([id], () => {
       enabled: number;
       installed_at: number;
       config: string | null;
-    }>('SELECT * FROM user_plugins WHERE plugin_id = ?', [pluginId]);
+    }>(
+      'SELECT * FROM user_plugins WHERE plugin_id = ? AND owner_account_key = ?',
+      [pluginId, this.getOwnerAccountKey()],
+    );
 
     if (!row) return undefined;
     return {

@@ -2894,8 +2894,9 @@ const getCurrentOwnerAccountKey = (): string => {
  * 见 SqliteStore.claimUnownedAccountDataForAccount。
  */
 const ensureAccountDataOwnerClaimed = (reason: string): void => {
+  const ownerAccountKey = getCurrentOwnerAccountKey();
   try {
-    const claimed = getStore().claimUnownedAccountDataForAccount(getCurrentOwnerAccountKey());
+    const claimed = getStore().claimUnownedAccountDataForAccount(ownerAccountKey);
     if (claimed) {
       console.log(
         `[AccountIsolation] claimed legacy data (${reason}): `
@@ -2904,6 +2905,21 @@ const ensureAccountDataOwnerClaimed = (reason: string): void => {
     }
   } catch (error) {
     console.warn('[AccountIsolation] failed to claim legacy account data:', error);
+  }
+  // 数字员工 / MCP / 插件走各自独立的栅栏（见 claimUnownedAccountAssetsForAccount）：
+  // 会话/记忆那个栅栏在本机早就写死了，复用的话这三张表永远轮不到认领，老用户升级后
+  // 会看到一个空的数字员工 / MCP / 插件列表。
+  try {
+    const claimedAssets = getStore().claimUnownedAccountAssetsForAccount(ownerAccountKey);
+    if (claimedAssets) {
+      console.log(
+        `[AccountIsolation] claimed legacy assets (${reason}): `
+        + `${claimedAssets.agents} agent(s), ${claimedAssets.mcpServers} mcp server(s), `
+        + `${claimedAssets.plugins} plugin(s)`,
+      );
+    }
+  } catch (error) {
+    console.warn('[AccountIsolation] failed to claim legacy account assets:', error);
   }
 };
 
@@ -4327,6 +4343,9 @@ const getCoworkEngineRouter = () => {
               resolveAgentDefaultWorkingDirectory(agentId) || os.homedir(),
             resolveJobName: jobId => getCronJobService().getJobNameSync(jobId),
             resolveJobDelivery: jobId => getCronJobService().getJobDeliverySync(jobId),
+            // 任务归别的账号时不为它建本地 "[定时]" 会话（见 ChannelSessionSyncDeps）。
+            isJobVisibleForCurrentAccount: jobId =>
+              getCronJobService().isJobVisibleForCurrentAccount(jobId),
           });
           openClawRuntimeAdapter.setChannelSessionSync(channelSessionSync);
         }
@@ -4443,6 +4462,10 @@ const getMcpRuntime = (): McpRuntime => {
   if (!mcpRuntime) {
     mcpRuntime = new McpRuntime({
       getStore,
+      // MCP 配置里含第三方服务的 API Key，且 getEnabledServers 是引擎配置的注入源：
+      // 不按账号过滤的话，B 登录后不但能看到 A 的服务器，B 的引擎还会带着 A 的密钥
+      // 去连那些服务。
+      getOwnerAccountKey: getCurrentOwnerAccountKey,
       syncOpenClawConfig,
       // Persisted bridge secret: it reaches the engine as
       // LOBSTER_MCP_BRIDGE_SECRET and is substituted into the resolved
@@ -12568,6 +12591,9 @@ if (sessionAgentId !== 'main') {
 
   ipcMain.handle(CoworkIpcChannel.DeleteSession, async (_event, sessionId: string) => {
     try {
+      if (!getCoworkStore().isSessionVisibleForCurrentAccount(sessionId)) {
+        throw new Error('该会话属于其他账号，当前账号无法操作。');
+      }
       getCoworkEngineRouter().stopSession(sessionId);
       const coworkStoreInstance = getCoworkStore();
       coworkStoreInstance.deleteSession(sessionId);
@@ -12608,6 +12634,11 @@ if (sessionAgentId !== 'main') {
 
   ipcMain.handle(CoworkIpcChannel.DeleteSessions, async (_event, sessionIds: string[]) => {
     try {
+      const visibleStore = getCoworkStore();
+      const foreignIds = sessionIds.filter(id => !visibleStore.isSessionVisibleForCurrentAccount(id));
+      if (foreignIds.length > 0) {
+        throw new Error('选中的会话里有属于其他账号的，当前账号无法操作。');
+      }
       const runtime = getCoworkEngineRouter();
       sessionIds.forEach(sessionId => {
         runtime.stopSession(sessionId);
@@ -12643,6 +12674,9 @@ if (sessionAgentId !== 'main') {
     async (_event, options: { sessionId: string; pinned: boolean }) => {
       try {
         const coworkStoreInstance = getCoworkStore();
+        if (!coworkStoreInstance.isSessionVisibleForCurrentAccount(options.sessionId)) {
+          throw new Error('该会话属于其他账号，当前账号无法操作。');
+        }
         const pinOrder = coworkStoreInstance.setSessionPinned(options.sessionId, options.pinned);
         return { success: true, pinOrder };
       } catch (error) {
@@ -12663,6 +12697,9 @@ if (sessionAgentId !== 'main') {
           return { success: false, error: 'Title is required' };
         }
         const coworkStoreInstance = getCoworkStore();
+        if (!coworkStoreInstance.isSessionVisibleForCurrentAccount(options.sessionId)) {
+          throw new Error('该会话属于其他账号，当前账号无法操作。');
+        }
         coworkStoreInstance.updateSession(options.sessionId, { title }, { touchUpdatedAt: false });
         return { success: true };
       } catch (error) {
@@ -13867,6 +13904,13 @@ if (sessionAgentId !== 'main') {
   initCronJobServiceManager({
     getOpenClawRuntimeAdapter: () => openClawRuntimeAdapter,
     onModelUnavailableFailure: handleCronModelUnavailableFailure,
+    // 定时任务的归属只能记在本地库（引擎的 cron_jobs 没有账号维度、cron.list 也不
+    // 接受账号参数），过滤落在 CronJobService.resolveVisibleJobIds。
+    ownerScope: {
+      getOwnerAccountKey: getCurrentOwnerAccountKey,
+      loadOwners: () => getStore().listScheduledTaskOwners(),
+      saveOwners: entries => getStore().saveScheduledTaskOwners(entries),
+    },
   });
   initScheduledTaskHelpers({
     getIMGatewayManager: () => ({

@@ -24,6 +24,14 @@ const USER_MEMORIES_MIGRATION_KEY = 'userMemories.migration.v1.completed';
 const AGENT_WORKING_DIRECTORY_BACKFILL_KEY = 'agents.workingDirectoryBackfill.v1.completed';
 /** 存量数据"已被某个账号认领"的一次性栅栏，见 claimUnownedAccountDataForAccount。 */
 const ACCOUNT_DATA_CLAIM_KEY = 'accountData.ownerClaim.v1.completed';
+/**
+ * 数字员工 / MCP / 插件的一次性认领栅栏。
+ *
+ * 刻意与 ACCOUNT_DATA_CLAIM_KEY 分开：那个栅栏在会话/记忆上线时（2026-09-23）就写死了，
+ * 复用它会让这三张后来才加归属的表永远等不到认领机会。
+ * 见 claimUnownedAccountAssetsForAccount。
+ */
+const ACCOUNT_ASSETS_CLAIM_KEY = 'accountData.ownerClaim.assets.v1.completed';
 
 export class SqliteStore {
   private db: Database.Database;
@@ -239,15 +247,20 @@ export class SqliteStore {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS mcp_servers (
         id TEXT PRIMARY KEY,
-        name TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
         description TEXT NOT NULL DEFAULT '',
         enabled INTEGER NOT NULL DEFAULT 1,
         transport_type TEXT NOT NULL DEFAULT 'stdio',
         config_json TEXT NOT NULL DEFAULT '{}',
+        owner_account_key TEXT NOT NULL DEFAULT '${LOCAL_ACCOUNT_OWNER_KEY}',
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
     `);
+
+    // 注：这里的 name 过去是 UNIQUE，MCP 服务器按账号隔离之后刻意去掉了约束 ——
+    // "每个账号各有一套同名服务器"本来就是隔离的应有之义。约束拆掉的同时，老库
+    // 由 initializeTables 末尾的迁移重建表补齐 owner_account_key 列。
 
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS mcp_launch_resolutions (
@@ -272,15 +285,20 @@ export class SqliteStore {
     `);
 
     // Create user plugins table
+    // 主键是 (owner_account_key, plugin_id)：插件按账号各装各的，同 id 在不同账号下
+    // 是两条独立记录。老库由下面 "插件按账号隔离" 的迁移重建成这个形状。
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS user_plugins (
-        plugin_id TEXT PRIMARY KEY,
+        owner_account_key TEXT NOT NULL DEFAULT '${LOCAL_ACCOUNT_OWNER_KEY}',
+        plugin_id TEXT NOT NULL,
         source TEXT NOT NULL,
         spec TEXT NOT NULL,
         registry TEXT,
         version TEXT,
         enabled INTEGER NOT NULL DEFAULT 1,
-        installed_at INTEGER NOT NULL
+        installed_at INTEGER NOT NULL,
+        config TEXT,
+        PRIMARY KEY (owner_account_key, plugin_id)
       );
     `);
 
@@ -356,6 +374,50 @@ export class SqliteStore {
       }
     } catch {
       // Migration not needed
+    }
+
+    // Migration: 插件按账号隔离（2026-09-25）。
+    //
+    // user_plugins 原本是 plugin_id 单主键，语义是"全设备只能装一份同 id 的插件"——
+    // 换个账号后不但能看到上一个账号装的插件，而且装同一个插件会命中 addUserPlugin 的
+    // ON CONFLICT 把对方的记录直接改写成自己的（对方的插件就此消失）。
+    // 这里重建成 (owner_account_key, plugin_id) 复合主键，让"各账号各装各的"成立。
+    // SQLite 改不了主键，只能建新表搬数据。
+    try {
+      const pluginColumns = this.db.pragma('table_info(user_plugins)') as Array<{ name: string }>;
+      if (pluginColumns.length > 0 && !pluginColumns.some(c => c.name === 'owner_account_key')) {
+        // config 列正常已由上面那段迁移补上；这里再兜一次，避免将来调整顺序时
+        // SELECT 到一个不存在的列。
+        if (!pluginColumns.some(c => c.name === 'config')) {
+          this.db.exec('ALTER TABLE user_plugins ADD COLUMN config TEXT;');
+        }
+        this.db.exec(`
+          CREATE TABLE user_plugins_migrated (
+            owner_account_key TEXT NOT NULL DEFAULT '${LOCAL_ACCOUNT_OWNER_KEY}',
+            plugin_id TEXT NOT NULL,
+            source TEXT NOT NULL,
+            spec TEXT NOT NULL,
+            registry TEXT,
+            version TEXT,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            installed_at INTEGER NOT NULL,
+            config TEXT,
+            PRIMARY KEY (owner_account_key, plugin_id)
+          );
+        `);
+        this.db.exec(`
+          INSERT INTO user_plugins_migrated
+            (owner_account_key, plugin_id, source, spec, registry, version, enabled, installed_at, config)
+          SELECT '${LOCAL_ACCOUNT_OWNER_KEY}', plugin_id, source, spec, registry, version,
+                 enabled, installed_at, config
+          FROM user_plugins;
+        `);
+        this.db.exec('DROP TABLE user_plugins;');
+        this.db.exec('ALTER TABLE user_plugins_migrated RENAME TO user_plugins;');
+        this.didRunMigration = true;
+      }
+    } catch (error) {
+      console.warn('[AccountIsolation] failed to migrate user_plugins:', error);
     }
 
     // Migrations - safely add columns if they don't exist
@@ -511,6 +573,15 @@ export class SqliteStore {
       };
       addOwnerColumn('cowork_sessions');
       addOwnerColumn('user_memories');
+      // 数字员工（agents）同样按账号分桶。
+      //
+      // 这里刻意**不**做"每个账号一份 id='main' 的内置助手"：那需要把表重建成
+      // (owner_account_key, id) 复合主键（SQLite 改不了主键，只能建新表搬数据），
+      // 而且会牵动引擎侧按 agentId 定位 workspace-<agentId> 目录的逻辑。
+      // 改为读侧豁免：列表里 is_default=1 的内置助手对所有账号可见（每个账号的会话
+      // 默认都挂在它上面，藏起来会让侧栏出现"有会话却没有对应员工"的错位），
+      // 用户自建的员工则严格按账号过滤。见 CoworkStore.listAgents。
+      addOwnerColumn('agents');
       this.db.exec(`
         CREATE INDEX IF NOT EXISTS idx_cowork_sessions_owner_account
         ON cowork_sessions(owner_account_key, updated_at DESC);
@@ -519,8 +590,80 @@ export class SqliteStore {
         CREATE INDEX IF NOT EXISTS idx_user_memories_owner_account
         ON user_memories(owner_account_key, updated_at DESC);
       `);
+      this.db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_agents_owner_account
+        ON agents(owner_account_key);
+      `);
     } catch {
       // Column already exists or migration not needed.
+    }
+
+    // Migration: MCP 服务器的账号隔离（2026-09-25）。
+    //
+    // 除了补归属列，这里还要把 name 上的 UNIQUE 约束拆掉 —— 那条约束的语义是
+    // "全设备只能有一个叫这个名字的服务器"，而按账号隔离之后"每个账号各有一套同名
+    // 服务器"才是正常的：不拆的话，第二个账号装同一个 MCP（企查查、github 之类）
+    // 会直接 INSERT 失败。
+    //
+    // SQLite 改不了列约束，只能建新表搬数据。mcp_servers 通常只有个位数行，代价可控。
+    try {
+      const mcpColumns = this.db.pragma('table_info(mcp_servers)') as Array<{ name: string }>;
+      if (mcpColumns.length > 0 && !mcpColumns.some(c => c.name === 'owner_account_key')) {
+        this.db.exec(`
+          CREATE TABLE mcp_servers_migrated (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            transport_type TEXT NOT NULL DEFAULT 'stdio',
+            config_json TEXT NOT NULL DEFAULT '{}',
+            owner_account_key TEXT NOT NULL DEFAULT '${LOCAL_ACCOUNT_OWNER_KEY}',
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+          );
+        `);
+        this.db.exec(`
+          INSERT INTO mcp_servers_migrated
+            (id, name, description, enabled, transport_type, config_json, owner_account_key, created_at, updated_at)
+          SELECT id, name, description, enabled, transport_type, config_json,
+                 '${LOCAL_ACCOUNT_OWNER_KEY}', created_at, updated_at
+          FROM mcp_servers;
+        `);
+        this.db.exec('DROP TABLE mcp_servers;');
+        this.db.exec('ALTER TABLE mcp_servers_migrated RENAME TO mcp_servers;');
+        this.didRunMigration = true;
+      }
+    } catch (error) {
+      console.warn('[AccountIsolation] failed to migrate mcp_servers:', error);
+    }
+
+    // Migration: 定时任务的账号归属（2026-09-25）。
+    //
+    // 定时任务的本体存在引擎侧（cron_jobs），而引擎的归属维度是 store_key —— 那是 home
+    // 路径，一台机器一个值，跟登录账号毫无关系，cron.list 也不带账号参数。所以换账号
+    // 登录后，界面照旧列出上一个账号的任务（连同它的失败状态与报错），现场观感就是
+    // "数据没隔离"。
+    //
+    // 引擎的 cron.* 不接受自定义字段（见 src/scheduledTask/metaStore.ts 里同一结论），
+    // 所以归属只能由 app 侧另存一张表：任务 id → 归属账号键。
+    //
+    // 这里同样只做"读侧过滤"，不删也不改引擎里的任务 —— A 的任务仍在引擎里、仍会按
+    // cron 照跑照报错。要让它随登录态停下，得在引擎侧做到按账号分区（另一批的活）。
+    // 本表保证的是：B 看不到 A 的任务。
+    try {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS scheduled_task_owner (
+          task_id TEXT PRIMARY KEY,
+          owner_account_key TEXT NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+      `);
+      this.db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_scheduled_task_owner_account
+        ON scheduled_task_owner(owner_account_key);
+      `);
+    } catch {
+      // Table already exists or migration not needed.
     }
 
     // Migration: Add working_directory / employee-market columns to agents
@@ -860,6 +1003,110 @@ export class SqliteStore {
       + `${claimed.sessions} session(s), ${claimed.memories} memory row(s)`,
     );
     return claimed;
+  }
+
+  /**
+   * 认领还没有归属的数字员工、MCP 服务器与插件。
+   *
+   * 与 claimUnownedAccountDataForAccount 分开是**必须**的，不是风格取舍：那个方法用的
+   * 栅栏（`accountData.ownerClaim.v1.completed`）在 2026-09-23 会话/记忆上线时就写死了，
+   * 复用同一个栅栏会让后来才加归属的这三张表永远等不到认领机会 —— 老用户升级后数字
+   * 员工、MCP、插件列表会全是空的（数据还在，只是没人认领，读侧按账号过滤掉了）。
+   * 各自独立的栅栏让每张表都有自己的"第一次"。
+   *
+   * 数字员工里 is_default = 1 的内置助手不认领：它对所有账号都可见（见 initializeTables
+   * 里 agents 的说明），认领了反而会把它变成首个登录账号的专属。
+   */
+  claimUnownedAccountAssetsForAccount(
+    ownerAccountKey: string,
+  ): { agents: number; mcpServers: number; plugins: number } | null {
+    if (!ownerAccountKey || ownerAccountKey === LOCAL_ACCOUNT_OWNER_KEY) return null;
+    try {
+      if (this.get(ACCOUNT_ASSETS_CLAIM_KEY)) return null;
+    } catch {
+      return null;
+    }
+
+    let claimed: { agents: number; mcpServers: number; plugins: number };
+    try {
+      const claim = this.db.transaction(() => ({
+        agents: this.db
+          .prepare(
+            'UPDATE agents SET owner_account_key = ? WHERE owner_account_key = ? AND is_default = 0',
+          )
+          .run(ownerAccountKey, LOCAL_ACCOUNT_OWNER_KEY).changes,
+        mcpServers: this.db
+          .prepare('UPDATE mcp_servers SET owner_account_key = ? WHERE owner_account_key = ?')
+          .run(ownerAccountKey, LOCAL_ACCOUNT_OWNER_KEY).changes,
+        plugins: this.db
+          .prepare('UPDATE user_plugins SET owner_account_key = ? WHERE owner_account_key = ?')
+          .run(ownerAccountKey, LOCAL_ACCOUNT_OWNER_KEY).changes,
+      }));
+      claimed = claim();
+    } catch (error) {
+      console.warn('[AccountIsolation] failed to claim unowned account assets:', error);
+      return null;
+    }
+
+    this.set(ACCOUNT_ASSETS_CLAIM_KEY, {
+      ownerAccountKey,
+      claimedAt: Date.now(),
+      agents: claimed.agents,
+      mcpServers: claimed.mcpServers,
+      plugins: claimed.plugins,
+    });
+    console.log(
+      `[AccountIsolation] claimed unowned assets for ${ownerAccountKey}: `
+      + `${claimed.agents} agent(s), ${claimed.mcpServers} mcp server(s), `
+      + `${claimed.plugins} plugin(s)`,
+    );
+    return claimed;
+  }
+
+  /**
+   * 定时任务的账号归属（task_id → 归属账号键）。
+   *
+   * 引擎侧的 cron.list 不带账号参数、cron_jobs 表也没有账号列，所以"这条任务是谁建的"
+   * 只能由 app 侧记在这里。过滤落在 CronJobService.resolveVisibleJobIds。
+   */
+  listScheduledTaskOwners(): Map<string, string> {
+    try {
+      const rows = this.db
+        .prepare('SELECT task_id, owner_account_key FROM scheduled_task_owner')
+        .all() as Array<{ task_id: string; owner_account_key: string }>;
+      return new Map(rows.map(row => [row.task_id, row.owner_account_key]));
+    } catch (error) {
+      console.warn('[AccountIsolation] failed to list scheduled task owners:', error);
+      return new Map();
+    }
+  }
+
+  /**
+   * 登记定时任务的归属。
+   *
+   * 调用方只在"这条任务此前没有归属"时写（存量任务在首次被读到时就地认领给当前账号，
+   * 与 claimUnownedAccountDataForAccount 的取舍一致），所以 ON CONFLICT 的覆盖分支
+   * 实际不会被"后来的账号抢走已有归属"这条路径命中。
+   */
+  saveScheduledTaskOwners(entries: ReadonlyArray<readonly [string, string]>): void {
+    const rows = entries.filter(([taskId, ownerKey]) => taskId && ownerKey);
+    if (rows.length === 0) return;
+    try {
+      const stmt = this.db.prepare(`
+        INSERT INTO scheduled_task_owner (task_id, owner_account_key, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(task_id) DO UPDATE SET
+          owner_account_key = excluded.owner_account_key,
+          updated_at = excluded.updated_at
+      `);
+      const now = Date.now();
+      const tx = this.db.transaction(() => {
+        for (const [taskId, ownerKey] of rows) stmt.run(taskId, ownerKey, now);
+      });
+      tx();
+    } catch (error) {
+      console.warn('[AccountIsolation] failed to save scheduled task owners:', error);
+    }
   }
 
   // Expose database for cowork operations
