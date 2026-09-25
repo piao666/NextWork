@@ -636,7 +636,8 @@ class AuthService {
         void this.fetchProfileSummary();
         this.refreshQuota();
         // 登录是账号切换的入口：把 Redux 里可能残留的上一个账号的会话清掉再重拉。
-        await this.resetCoworkViewForAccountChange();
+        // （门户通道的登录态由主进程落 auth_user，这里只需要重拉，不需要再写 user_config）
+        await this.completeAccountSwitch();
         return true;
       }
       writeAuthRendererLog('warn', 'login callback exchange was rejected');
@@ -886,9 +887,14 @@ class AuthService {
 
   // ==================== 私有方法 ====================
 
-  saveUserToConfig(user: UserInfo): void {
+  /**
+   * 写入本地登录态。返回 Promise 以便调用方等待落盘 —— 主进程按 kv 里的当前账号
+   * 过滤会话与记忆，不等落盘就重拉列表会读到上一个账号的空结果。
+   * 不 await 的旧调用点行为不变（写失败依旧只记日志，不打断登录流程）。
+   */
+  async saveUserToConfig(user: UserInfo): Promise<void> {
     try {
-      localStore.setItem(USER_CONFIG_KEY, {
+      await localStore.setItem(USER_CONFIG_KEY, {
         isLoggedIn: true,
         userInfo: user,
       });
@@ -1174,6 +1180,24 @@ class AuthService {
     } catch (error) {
       console.warn('[AuthService] failed to reload cowork sessions after account change:', error);
     }
+  }
+
+  /**
+   * 登录成功后的账号收敛入口 —— **所有登录通道都必须调这里**。
+   *
+   * 登出时列表已经被清空（applyLoggedOutState），这里不重拉的话，登录后侧边栏
+   * 会一直空着直到下次冷启动，现场观感就是"重新登录后历史记录不见了"。
+   * 2026-09-25 的现场：短信/多企业登录（LoginView 两条出口）漏了这一步，只有
+   * 门户 OAuth 回调（handleCallback）调过，所以走短信登录的用户切账号后看不到历史。
+   *
+   * 必须先 await 登录态落盘再重拉：主进程是按 kv 里的当前账号过滤会话的，
+   * 落盘完成前重拉会读到上一个账号（或未登录时 'local'）的空结果。
+   */
+  async completeAccountSwitch(user?: UserInfo | null): Promise<void> {
+    if (user) {
+      await this.saveUserToConfig(user);
+    }
+    await this.resetCoworkViewForAccountChange();
   }
 
   /**

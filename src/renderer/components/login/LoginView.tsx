@@ -129,6 +129,9 @@ const LoginView: React.FC<LoginViewProps> = ({
           // 登录成功立即进对话界面，不等引擎/模型加载（模型同步放后台异步执行，
           // 失败有降级路径，不再让登录页卡在网关重启上）
           onLoginSuccess?.();
+          // 账号收敛：等登录态落盘后按新账号重拉会话列表。登出时列表已被清空，
+          // 不在这里重拉的话切账号后侧边栏一直是空的（只走门户 OAuth 的老路径会漏）。
+          void authService.completeAccountSwitch(response.user!);
           void authService.triggerModelLoad().catch((error) => {
             console.warn('[LoginView] Background model load failed (non-blocking):', error);
           });
@@ -203,8 +206,8 @@ const LoginView: React.FC<LoginViewProps> = ({
           
           console.log('[LoginView] Response user after supplement:', JSON.stringify(response.user));
           
-          // 补充完整后保存到本地配置
-          authService.saveUserToConfig(response.user);
+          // 补充完整后落盘并收敛账号视图（写配置 + 按新账号重拉会话列表）
+          void authService.completeAccountSwitch(response.user);
           console.log('[LoginView] 完整用户信息已保存:', response.user);
         }
         
