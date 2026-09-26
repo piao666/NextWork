@@ -48,6 +48,7 @@ import {
   markCompactionNotified,
   openBtwThread,
   prependMessages,
+  removeOptimisticUserMessage,
   setActivity,
   setConfig,
   setContextCompacting,
@@ -63,6 +64,7 @@ import {
   setSessions,
   setStreaming,
   settleBtwEntry,
+  settleOptimisticUserMessage,
   updateCurrentSessionModelOverride,
   updateMessageContent,
   updateSessionCwd,
@@ -202,6 +204,12 @@ class CoworkService {
    * turn —— 判据见 STALLED_TURN_SILENCE_MS。
    */
   private lastTurnEventAt = new Map<string, number>();
+  /**
+   * 已经画在界面上、还没等到主进程回显的乐观用户气泡，按会话排队（FIFO）。
+   * 发送时先本地渲染，主进程把这条 turn 写进对话后按内容出队、原地落定。
+   * 来龙去脉见 coworkSlice 的 settleOptimisticUserMessage。
+   */
+  private pendingOptimisticUserMessages = new Map<string, Array<{ id: string; content: string }>>();
   private newUserWelcomeAnimationTimer: ReturnType<typeof setInterval> | null = null;
   private readonly btwAbortRunIds = new Set<string>();
   private readonly queuedFollowUpCoordinator = new CoworkQueuedFollowUpCoordinator({
@@ -413,6 +421,21 @@ class CoworkService {
       if (message.type === 'user' && typeof message.content === 'string' && message.content.includes(DIRECT_REPLAY_PROMPT_MARKER)) {
         console.log('[CoworkService] skipping composed direct-replay user message for session', sessionId);
         return;
+      }
+      // 这条 user 消息是不是本地已经乐观画过的那条？是就原地落定（换成主进程
+      // 回显的 id 与 metadata），不追加第二条气泡；不是则照常插入 —— 主进程的
+      // 回显永远优先，绝不让乐观渲染吞掉一条真实消息。
+      if (message.type === 'user' && typeof message.content === 'string') {
+        const optimisticMessageId = this.consumeOptimisticUserMessage(sessionId, message.content);
+        if (optimisticMessageId && this.optimisticUserMessageExists(sessionId, optimisticMessageId)) {
+          store.dispatch(settleOptimisticUserMessage({ sessionId, optimisticMessageId, message }));
+          this.logDiagnostic(
+            'debug',
+            `[CoworkOptimisticUser] settled locally-drawn bubble ${optimisticMessageId} `
+            + `with the echoed message ${message.id} for session ${sessionId}.`,
+          );
+          return;
+        }
       }
       store.dispatch(addMessage({ sessionId, message, beforeMessageId }));
     });
@@ -1347,6 +1370,92 @@ class CoworkService {
     }
   }
 
+  /**
+   * 发送前先把用户气泡画出来（2026-09-26）。
+   *
+   * 主进程的 continue handler 里排着引擎等待与模型门（实测 Elapsed 6777ms，
+   * 冷启动那次 18084ms），走完才会由 adapter 写这条用户消息并回显。在那之前
+   * 用户看到的只有「输入框已空 + 转圈已出 + 自己刚打的话不见」。本地画一条不
+   * 等任何 IPC，回显到达时原地换掉，不留第二条气泡。
+   */
+  private addOptimisticUserMessage(sessionId: string, prompt: string): string {
+    const optimisticMessageId = `optimistic-user-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    store.dispatch(addMessage({
+      sessionId,
+      message: {
+        id: optimisticMessageId,
+        type: 'user',
+        content: prompt,
+        timestamp: Date.now(),
+        metadata: { optimisticPending: true },
+      },
+    }));
+    const queue = this.pendingOptimisticUserMessages.get(sessionId) ?? [];
+    queue.push({ id: optimisticMessageId, content: prompt });
+    this.pendingOptimisticUserMessages.set(sessionId, queue);
+    this.logDiagnostic(
+      'debug',
+      `[CoworkOptimisticUser] drew user bubble locally for session ${sessionId} `
+      + `(id=${optimisticMessageId}, contentLength=${prompt.length}, pending=${queue.length}).`,
+    );
+    return optimisticMessageId;
+  }
+
+  /**
+   * 取出一条待落定的乐观气泡，按**最早**（FIFO）的同内容条目匹配。
+   *
+   * 内容在队列里不是唯一键：用户连发两句一模一样的话是常态（2026-09-26 用户
+   * 截图里就有连着两条「测试12334」），先进先出才对得上一一对应。
+   */
+  private consumeOptimisticUserMessage(sessionId: string, content: string): string | null {
+    const queue = this.pendingOptimisticUserMessages.get(sessionId);
+    if (!queue?.length) return null;
+    const index = queue.findIndex(item => item.content === content);
+    if (index === -1) {
+      // 队列里还有等待落定的乐观气泡，但这条回显的内容对不上。已知路径里不
+      // 该出现（交接轮已在插入前挡掉、天气闸组合后 content 仍是原话），所以
+      // 记一笔：真多出一条气泡时，凭这行日志就能定位是哪条对不上。
+      // 必须走 logDiagnostic —— renderer 的 console.warn 不会落盘
+      // （main.ts 的 console-message 转发只认 error 级别）。
+      this.logDiagnostic(
+        'warn',
+        `[CoworkOptimisticUser] echoed user message for session ${sessionId} matched no pending optimistic bubble `
+        + `(contentLength=${content.length}, pending=${queue.length}); keeping the queue intact.`,
+      );
+      return null;
+    }
+    const [consumed] = queue.splice(index, 1);
+    if (queue.length === 0) {
+      this.pendingOptimisticUserMessages.delete(sessionId);
+    }
+    return consumed.id;
+  }
+
+  /** 这条乐观气泡还在界面数据结构里吗（会话可能已经被整体替换过）。 */
+  private optimisticUserMessageExists(sessionId: string, optimisticMessageId: string): boolean {
+    const state = store.getState().cowork;
+    if (state.currentSession?.id === sessionId
+      && state.currentSession.messages.some(message => message.id === optimisticMessageId)) {
+      return true;
+    }
+    return (state.detachedTailMessagesBySessionId[sessionId] ?? [])
+      .some(message => message.id === optimisticMessageId);
+  }
+
+  /** 发送被拒 / 根本没到达引擎：摘掉还没落定的乐观气泡（输入框随后要回填）。 */
+  private discardOptimisticUserMessages(sessionId: string): void {
+    const queue = this.pendingOptimisticUserMessages.get(sessionId);
+    if (!queue?.length) return;
+    this.logDiagnostic(
+      'info',
+      `[CoworkOptimisticUser] dropped ${queue.length} unsettled user bubble(s) for session ${sessionId}.`,
+    );
+    for (const item of queue) {
+      store.dispatch(removeOptimisticUserMessage({ sessionId, optimisticMessageId: item.id }));
+    }
+    this.pendingOptimisticUserMessages.delete(sessionId);
+  }
+
   async continueSession(options: CoworkContinueOptions): Promise<boolean> {
     const cowork = window.electron?.cowork;
     if (!cowork) {
@@ -1371,6 +1480,15 @@ class CoworkService {
       timestamp: Date.now(),
     }));
 
+    // 乐观渲染：用户气泡不等这个 IPC 返回（模型门与引擎等待见
+    // addOptimisticUserMessage 的注释）；提交被拒时在下面摘掉。
+    // 直连交接轮例外：那条 prompt 是一整段回放，主进程侧会被刻意跳过、永远
+    // 不回显（见 onStreamMessage 的 MARKER 分支），插了就没机会落定；而且
+    // 交接分支自己已经画好这一轮的用户气泡了。
+    if (!options.prompt.includes(DIRECT_REPLAY_PROMPT_MARKER)) {
+      this.addOptimisticUserMessage(options.sessionId, options.prompt);
+    }
+
     const result = await cowork.continueSession({
       sessionId: options.sessionId,
       prompt: options.prompt,
@@ -1391,6 +1509,10 @@ class CoworkService {
       manualModelSelection: this.resolveManualModelSelection(options.sessionId),
     });
     if (!result.success) {
+      // 这句话没能进对话：先摘掉乐观气泡。留着它的话，CoworkPromptInput 会
+      // 因为「消息数变多了」而判定消息已进对话、不再回填输入框，用户白打的
+      // 字就丢了（那条判断的来龙去脉见 CoworkPromptInput 的提交被拒分支）。
+      this.discardOptimisticUserMessages(options.sessionId);
       const currentActivity = store.getState().cowork.activityBySessionId[options.sessionId];
       store.dispatch(setActivity({
         sessionId: options.sessionId,
@@ -1792,6 +1914,12 @@ class CoworkService {
     this.logDiagnostic('info', `stop requested for session ${sessionId}.`);
     const result = await cowork.stopSession(sessionId);
     if (result.success) {
+      // 这一轮已被停掉，它多半不会再回显用户消息了（乐观气泡见
+      // addOptimisticUserMessage），把还没落定的摘掉；万一回显仍在途中，
+      // onStreamMessage 会因为找不到乐观条而走正常插入 —— 真实消息不会丢。
+      // 必须排在 handleSessionIdle 之前：跟进队列可能立刻发出下一条 continue，
+      // 那时队列里应该只剩它自己新插的那条。
+      this.discardOptimisticUserMessages(sessionId);
       this.setCurrentSessionStreaming(sessionId, false, 'stop_session_completed');
       store.dispatch(updateSessionStatus({ sessionId, status: 'idle' }));
       // Manual stop must also land a terminal activity entry. The main process

@@ -1149,6 +1149,65 @@ const coworkSlice = createSlice({
       }
     },
 
+    /**
+     * 落定一条乐观用户消息（2026-09-26）。
+     *
+     * 用户按下发送时先在本地画出自己的气泡，主进程把这个 turn 写进对话后在这里
+     * 原地换成它回显的那条 —— 位置、时序都保住。此前用户气泡排在
+     * `cowork:session:continue` 整个 IPC 之后，而那个 handler 里还压着引擎等待与
+     * 模型门（实测 Elapsed 6777ms；冷启动那次 18084ms），期间输入框已清空、转圈
+     * 已出现，唯独用户自己刚打的话不见 —— 用户原话「我发的内容要加载半天」。
+     *
+     * 只在窗口（或游离尾部）里真有这条乐观消息时才替换；找不到就交给调用方走
+     * 普通 addMessage，绝不把真实消息吞掉。
+     */
+    settleOptimisticUserMessage(state, action: PayloadAction<{ sessionId: string; optimisticMessageId: string; message: CoworkMessage }>) {
+      const { sessionId, optimisticMessageId, message } = action.payload;
+      if (state.currentSession?.id === sessionId) {
+        const messageIndex = state.currentSession.messages.findIndex(item => item.id === optimisticMessageId);
+        if (messageIndex !== -1) {
+          state.currentSession.messages[messageIndex] = message;
+          applyPendingMediaStatusUpdates(state, sessionId, state.currentSession.messages[messageIndex]);
+          upsertRailIndexItem(state, sessionId, message);
+          const sessionIndex = state.sessions.findIndex(s => s.id === sessionId);
+          if (sessionIndex !== -1) {
+            state.sessions[sessionIndex].updatedAt = message.timestamp;
+          }
+          markSessionUnread(state, sessionId);
+          return;
+        }
+      }
+      const detachedMessages = state.detachedTailMessagesBySessionId[sessionId];
+      const detachedIndex = detachedMessages?.findIndex(item => item.id === optimisticMessageId) ?? -1;
+      if (detachedIndex !== -1 && detachedMessages) {
+        detachedMessages[detachedIndex] = message;
+        applyPendingMediaStatusUpdates(state, sessionId, detachedMessages[detachedIndex]);
+      }
+    },
+
+    /**
+     * 摘掉一条没有落定的乐观气泡（发送被拒、或根本没到达引擎）。
+     *
+     * 这一步是必须的：CoworkPromptInput 用「消息数有没有变多」来判断这句话是否
+     * 已经进了对话，乐观条会把这个计数抬高一格，于是"提交在到达引擎前就被拒"
+     * 的分支不再回填输入框，用户白打的字就丢了。
+     */
+    removeOptimisticUserMessage(state, action: PayloadAction<{ sessionId: string; optimisticMessageId: string }>) {
+      const { sessionId, optimisticMessageId } = action.payload;
+      if (state.currentSession?.id === sessionId) {
+        const messageIndex = state.currentSession.messages.findIndex(item => item.id === optimisticMessageId);
+        if (messageIndex !== -1) {
+          state.currentSession.messages.splice(messageIndex, 1);
+          state.currentSession.totalMessages = Math.max(0, state.currentSession.totalMessages - 1);
+        }
+      }
+      const detachedMessages = state.detachedTailMessagesBySessionId[sessionId];
+      const detachedIndex = detachedMessages?.findIndex(item => item.id === optimisticMessageId) ?? -1;
+      if (detachedIndex !== -1 && detachedMessages) {
+        detachedMessages.splice(detachedIndex, 1);
+      }
+    },
+
     // Runs on every streaming delta, so it intentionally leaves session
     // updatedAt untouched to keep the list order stable during runs.
     updateMessageContent(state, action: PayloadAction<{ sessionId: string; messageId: string; content: string; metadata?: Record<string, unknown> }>) {
@@ -1575,6 +1634,8 @@ export const {
   setMessageRailIndex,
   setMessageWindow,
   addMessage,
+  settleOptimisticUserMessage,
+  removeOptimisticUserMessage,
   prependMessages,
   updateMessageContent,
   updateToolUseMediaStatus,

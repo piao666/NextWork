@@ -92,6 +92,12 @@ export interface CoworkMessageMetadata {
   isError?: boolean;
   isStreaming?: boolean;
   isFinal?: boolean;
+  /**
+   * 已经画在界面上、还没等到主进程回显的乐观用户气泡（见
+   * renderer/services/cowork.ts 的 addOptimisticUserMessage）。主进程把这条
+   * turn 写进对话后，整条消息会被它回显的那条替换掉，这个标记只在等待期间存在。
+   */
+  optimisticPending?: boolean;
   isThinking?: boolean;
   isCommentary?: boolean;
   skillIds?: string[];
