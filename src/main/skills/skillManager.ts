@@ -12,7 +12,7 @@ import { SkillCatalog } from '../../shared/skills/constants';
 import { isComputerUseKitInstalled } from '../computerUse/computerUseKit';
 import { cpRecursiveAsync, cpRecursiveSync } from '../fsCompat';
 import { t } from '../i18n';
-import { getElectronNodeRuntimePath } from '../libs/coworkUtil';
+import { ensureWindowsHideScript, getElectronNodeRuntimePath } from '../libs/coworkUtil';
 import { resolveNodeRuntimeForSpawn } from '../libs/nodeRuntime';
 import { appendPythonRuntimeToEnv } from '../libs/pythonRuntime';
 import { mergeReports, scanMultipleSkillDirs, SkillSourceLinkError } from '../libs/skillSecurity/skillSecurityScanner';
@@ -1116,57 +1116,8 @@ const resolveGitCommand = (): { command: string; env?: NodeJS.ProcessEnv } => {
   return { command: gitExe, env };
 };
 
-/**
- * On Windows, ensure a Node.js --require init script that monkey-patches
- * child_process so all descendant processes inherit windowsHide: true.
- * Returns the script path, or null on non-Windows / failure.
- */
-const WINDOWS_HIDE_SCRIPT = [
-  "'use strict';",
-  'if (process.platform === "win32") {',
-  '  const cp = require("child_process");',
-  '  const hide = (o) => {',
-  '    if (o == null) return { windowsHide: true };',
-  '    if (typeof o !== "object") return o;',
-  '    if (Object.prototype.hasOwnProperty.call(o, "windowsHide")) return o;',
-  '    return { ...o, windowsHide: true };',
-  '  };',
-  '  for (const fn of ["spawn", "spawnSync", "exec", "execFile", "fork"]) {',
-  '    const orig = cp[fn];',
-  '    if (typeof orig !== "function") continue;',
-  '    cp[fn] = function (...a) {',
-  '      const optsIdx = fn === "exec" ? 1 : fn === "fork" || fn === "spawn" || fn === "spawnSync" || fn === "execFile" ? 2 : 1;',
-  '      if (a.length > optsIdx && typeof a[optsIdx] === "object" && a[optsIdx] !== null) {',
-  '        a[optsIdx] = hide(a[optsIdx]);',
-  '      } else if (a.length === optsIdx) {',
-  '        a.push(hide(undefined));',
-  '      }',
-  '      return orig.apply(this, a);',
-  '    };',
-  '  }',
-  '}',
-].join('\n');
-
-let _windowsHideScriptPath: string | null | undefined;
-
-const ensureWindowsHideScript = (): string | null => {
-  if (process.platform !== 'win32') return null;
-  if (_windowsHideScriptPath !== undefined) return _windowsHideScriptPath;
-  try {
-    const dir = path.join(app.getPath('userData'), 'bin');
-    fs.mkdirSync(dir, { recursive: true });
-    const scriptPath = path.join(dir, 'skill_windows_hide.cjs');
-    const existing = fs.existsSync(scriptPath) ? fs.readFileSync(scriptPath, 'utf8') : '';
-    if (existing !== WINDOWS_HIDE_SCRIPT) {
-      fs.writeFileSync(scriptPath, WINDOWS_HIDE_SCRIPT, 'utf8');
-    }
-    _windowsHideScriptPath = scriptPath;
-    return scriptPath;
-  } catch {
-    _windowsHideScriptPath = null;
-    return null;
-  }
-};
+// windowsHide 静音脚本由 coworkUtil 统一提供（skill 安装与钉钉 dws 两条链共用
+// 同一份，避免同一路径上两份内容互相覆盖）。用法见下方 npx 下载链路。
 
 const runCommand = (
   command: string,
