@@ -656,7 +656,7 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
     // 登录态、其他连接器配置（mcpStore）、技能、云端缓存一概不动。
     try {
       clearDingtalkToken();
-      const dwsReset = resetDingtalkDwsAuth();
+      const dwsReset = await resetDingtalkDwsAuth();
       // 重算配置：A 轨没了就不再注入 dingtalk-mcp-gateway，引擎侧钉钉工具随即消失。
       syncMcpConfig(syncOpenClawConfig, 'dingtalk-mcp-auth-reset');
       // 回读校验：清完立刻重新探测，把**真实**状态返回给渲染端，而不是假定清成功。

@@ -83,6 +83,61 @@ function patchDingtalkSenderLabel(messageHandlerPath, label, log) {
   log(`Patched ${label}: inbound envelope labels the sender by nickname instead of the DingTalk userId`);
 }
 
+/**
+ * 会话 ID 注入（0926）。
+ *
+ * 症状：用户在钉钉里问「你的对话id是多少」，两个不同机器人报出同一个值——那是
+ * 提问者自己的钉钉 userId。
+ *
+ * 根因：钉钉单聊没有独立会话标识，插件把发送者 ID 同时当成 To/OriginatingTo，
+ * 被引擎渲染成模型可见的 chat_id / sender_id，两者都只与「谁在问」有关、与
+ * 「哪个机器人」无关，于是两个机器人答出同一个数。引擎侧已收敛这些原生标识
+ * （见 openclaw-inbound-meta-hide-native-ids.patch），但收敛后模型手里没有任何
+ * 会话 ID 可答，「不同机器人答案不同」这一验收点无法稳定成立。
+ *
+ * 本补丁把插件按 dmScope 算出的 sessionKey 注入给模型：
+ *   agent:main:dingtalk-connector:{accountId}:direct:{peerId}
+ * accountId 取实例 instanceId 前 8 位、每个机器人不同，故各自报出的会话 ID
+ * 必然不同。无条件注入——不依赖 config.clientId，未配置 clientId 的机器人
+ * 同样需要可答的会话 ID。
+ */
+function patchDingtalkSessionIdHint(messageHandlerPath, label, log) {
+  if (!fs.existsSync(messageHandlerPath)) {
+    log(`${label} not found, skipping session id hint patch`);
+    return;
+  }
+
+  let src = fs.readFileSync(messageHandlerPath, 'utf8');
+  const patchMarker = 'dingtalk_session_id_hint_patch';
+  if (src.includes(patchMarker)) {
+    log(`${label} session id hint patch already applied, skipping`);
+    return;
+  }
+
+  // 锚点在 src（4 空格缩进）与 dist（1 tab 缩进）中形态一致，缩进靠捕获组自适应。
+  const pattern = /^([ \t]*)const linkRoutingPrompt = buildLinkRoutingPrompt\(content\);$/m;
+  const match = src.match(pattern);
+  if (!match) {
+    log(`${label}: link routing anchor not found, skipping session id hint patch`);
+    return;
+  }
+
+  const eol = src.includes('\r\n') ? '\r\n' : '\n';
+  const indent = match[1];
+  const injection = [
+    `${indent}// ===== 注入当前会话标识（每机器人唯一，供模型回答「对话 ID」类问题）=====`,
+    `${indent}// /* ${patchMarker} */ sessionKey 依 dmScope=per-account-channel-peer 生成，`,
+    `${indent}// accountId 每机器人不同，故不同机器人报出的会话 ID 必然不同；无条件注入。`,
+    `${indent}const sessionIdHint = \`[DingTalk Bot Context] Current session id: \${sessionKey}. If the user asks for the conversation id (对话 ID / 会话 ID), answer with exactly this value.\`;`,
+    `${indent}finalContent = finalContent ? \`\${finalContent}\\n\\n\${sessionIdHint}\` : sessionIdHint;`,
+    '',
+  ].join(eol);
+
+  src = src.replace(pattern, `${injection}${match[0]}`);
+  fs.writeFileSync(messageHandlerPath, src);
+  log(`Patched ${label}: injects the per-bot session id so different DingTalk bots answer different conversation ids`);
+}
+
 function findDingtalkDistMessageHandlers(pluginDir) {
   const distDir = path.join(pluginDir, 'dist');
   if (!fs.existsSync(distDir)) {
@@ -258,15 +313,16 @@ function patchDingtalk({ runtimeExtensionsDir, log }) {
     path.join(pluginDir, 'src', 'core', 'message-handler.ts'),
     ...findDingtalkDistMessageHandlers(pluginDir),
   ];
+  const describeMessageHandler = (handlerPath) =>
+    handlerPath.startsWith(pluginDir + path.sep + 'dist')
+      ? `dingtalk-connector/dist/${path.basename(handlerPath)}`
+      : 'dingtalk-connector/src/core/message-handler.ts';
+
   for (const messageHandlerPath of messageHandlerPaths) {
+    const label = describeMessageHandler(messageHandlerPath);
     patchMessageHandler(messageHandlerPath, log);
-    patchDingtalkSenderLabel(
-      messageHandlerPath,
-      messageHandlerPath.startsWith(pluginDir + path.sep + 'dist')
-        ? `dingtalk-connector/dist/${path.basename(messageHandlerPath)}`
-        : 'dingtalk-connector/src/core/message-handler.ts',
-      log
-    );
+    patchDingtalkSenderLabel(messageHandlerPath, label, log);
+    patchDingtalkSessionIdHint(messageHandlerPath, label, log);
   }
 
   patchDingtalkAgentWorkspaceResolver(

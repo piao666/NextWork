@@ -457,6 +457,68 @@ function getWindowsGitToolDirs(bashPath: string): string[] {
   return candidates.filter((dir) => existsSync(dir));
 }
 
+/**
+ * Windows 专用的 child_process 静音脚本（由调用方以 `--require <path>` 注入）。
+ *
+ * 本项目反复踩同一个坑：GUI 启动的 app 里 spawn 一个控制台程序（.cmd / .exe），
+ * Windows 会为它分配新的控制台窗口。父进程设的 `windowsHide` 只按住直接被 spawn
+ * 的那一个，孙子进程照样弹 —— 屏幕上就是「黑窗一闪」。
+ *
+ * 这个脚本把 child_process 的 spawn/spawnSync/exec/execFile/fork 各包一层，让没有
+ * 显式声明 windowsHide 的调用默认带上它，于是整条后代链都不再弹窗。
+ *
+ * 注入方式必须是 node 参数 `--require <scriptPath>`，不能用 NODE_OPTIONS 环境变量：
+ * 路径含空格时会被拆成两段。现网用法见 skillManager 的 npx 下载链路。
+ */
+const WINDOWS_HIDE_SCRIPT = [
+  "'use strict';",
+  'if (process.platform === "win32") {',
+  '  const cp = require("child_process");',
+  '  const hide = (o) => {',
+  '    if (o == null) return { windowsHide: true };',
+  '    if (typeof o !== "object") return o;',
+  '    if (Object.prototype.hasOwnProperty.call(o, "windowsHide")) return o;',
+  '    return { ...o, windowsHide: true };',
+  '  };',
+  '  for (const fn of ["spawn", "spawnSync", "exec", "execFile", "fork"]) {',
+  '    const orig = cp[fn];',
+  '    if (typeof orig !== "function") continue;',
+  '    cp[fn] = function (...a) {',
+  '      const optsIdx = fn === "exec" ? 1 : fn === "fork" || fn === "spawn" || fn === "spawnSync" || fn === "execFile" ? 2 : 1;',
+  '      if (a.length > optsIdx && typeof a[optsIdx] === "object" && a[optsIdx] !== null) {',
+  '        a[optsIdx] = hide(a[optsIdx]);',
+  '      } else if (a.length === optsIdx) {',
+  '        a.push(hide(undefined));',
+  '      }',
+  '      return orig.apply(this, a);',
+  '    };',
+  '  }',
+  '}',
+].join('\n');
+
+let windowsHideScriptPath: string | null | undefined;
+
+/**
+ * 确保静音脚本落盘并返回路径；非 Windows 或失败返回 null（调用方据此跳过注入）。
+ * 路径与历史版本保持一致（<userData>/bin/skill_windows_hide.cjs），避免同一台机器
+ * 上两份内容互相打架。
+ */
+export function ensureWindowsHideScript(): string | null {
+  if (process.platform !== 'win32') return null;
+  if (windowsHideScriptPath !== undefined) return windowsHideScriptPath;
+  try {
+    const dir = join(app.getPath('userData'), 'bin');
+    mkdirSync(dir, { recursive: true });
+    const scriptPath = join(dir, 'skill_windows_hide.cjs');
+    writeFileSync(scriptPath, WINDOWS_HIDE_SCRIPT, 'utf8');
+    windowsHideScriptPath = scriptPath;
+    return scriptPath;
+  } catch {
+    windowsHideScriptPath = null;
+    return null;
+  }
+}
+
 export function ensureElectronNodeShim(electronPath: string, npmBinDir?: string): string | null {
   try {
     const shimDir = join(app.getPath('userData'), 'cowork', 'bin');

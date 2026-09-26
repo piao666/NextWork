@@ -617,8 +617,9 @@ const MANAGED_TEXT_FILE_WRITE_PROMPT = [
 // name the tools: the composer's selectable card renders the tool call's
 // `questions` payload, so a plain-text clarification can never become a card.
 // Appending it here alone is not enough — the same rule is repeated in
-// turnCapabilityPrompt.ts COMMAND_EXECUTION_PROMPT and resources/SYSTEM_PROMPT.md,
-// because each of those reaches the model on paths this workspace prompt does not.
+// turnCapabilityPrompt.ts ASK_USER_INTERACTION_PROMPT (the unconditional section)
+// and resources/SYSTEM_PROMPT.md, because each of those reaches the model on
+// paths this workspace prompt does not.
 const MANAGED_ASK_BEFORE_ASSUME_PROMPT = [
   '## Ask Before Assuming',
   '',
@@ -663,9 +664,12 @@ const MANAGED_DINGTALK_MINIMAL_POLICY_PROMPT = [
   '## 钉钉操作纪律',
   '',
   '- 钉钉操作必须使用产品内钉钉通道；禁止改用浏览器、桌面自动化或其他 GUI 方式操作钉钉客户端。',
+  '- 发消息必须选用**以你当前登录的钉钉账号本人身份**发送的发送类工具；不得用应用、机器人或群机器人 webhook 之类的身份发送——那会让接收方看到"机器人"而不是用户本人，用户会当成故障上报。',
+  '- 发送类工具有 AI 标识参数（`clawType`），发消息必须传 `"ai"`，否则消息缺少「通过AI发送」角标。',
   '- 发送前确认真实目标：解析结果与用户指名不一致、出现多候选或模糊匹配时不得发送，先向用户列出候选并确认。',
+  '- 发送完成后如实回显真实目标、真实发送者与真实状态；不得编造成员数、发送状态或成功结果。回执里的发送者照抄工具返回的真实值——发现不是本人身份时立刻向用户指出并停下，不得继续发送。',
+  '- 考勤、工时、打卡、统计这类按日期汇总的查询必须逐日勾稽：覆盖查询范围内的每一天，某天无记录、接口报错、不在考勤组或休息日等缺数据情况单独一行说明，不得静默跳过让用户以为那天没有数据。加班时长、工时这类结论必须由工具返回的原始数据得出，并在回执里列出所依据的日期范围与原始数值，不得凭印象给一个数。',
   '- 鉴权失败（未连接、授权过期、token 失效、缺少认证数据）时立即停止重试，引导用户到「连接器」页找到钉钉卡片点「连接」重新授权；不得给出终端命令或工程细节。',
-  '- 发送完成后如实回显真实目标、真实发送者和真实状态；不得编造成员数、发送状态或成功结果。',
 ].join('\n');
 
 const MINIMAL_OPENCLAW_AGENTS_TEMPLATE = [
@@ -726,6 +730,11 @@ const MANAGED_PRODUCT_FEATURE_NAME_PROMPT = [
   '  并向用户说明原名称是什么。',
 ].join('\n');
 
+// 留档，勿改：与下面的 _MANAGED_DINGTALK_MESSAGING_PROMPT 同批下线——自 4dde9a2e5
+// （2026-09-21 首轮提示词按需加载）起 push 已删除，本段不再进入 AGENTS.md 托管节。
+// 「发送类回执必须标注实际发送者」「日期类按日勾稽」等语义已并入上面的
+// MANAGED_DINGTALK_MINIMAL_POLICY_PROMPT（仅在钉钉已连接时注入）。新增钉钉规则
+// 请改那一条——补在这里等于没生效。
 const _MANAGED_DINGTALK_RECEIPT_FIDELITY_PROMPT = [
   '## 钉钉回执保真',
   '',
@@ -749,6 +758,10 @@ const _MANAGED_DINGTALK_RECEIPT_FIDELITY_PROMPT = [
   '- 不得仅凭退出码宣称成功；部分结果、未知投递状态与失败项必须如实保留。',
 ].join('\n');
 
+// 留档，勿改：自 4dde9a2e5（2026-09-21 首轮提示词按需加载）起 push 已删除，本段
+// 不再进入 AGENTS.md 托管节。这里面的「发消息走产品内钉钉通道」「工具名与参数不得
+// 盲猜」「发消息禁走 dws CLI」「AI 标识参数 clawType 必传」「回执逐字段回显」等语义，
+// 权威版本是上面的 MANAGED_DINGTALK_MINIMAL_POLICY_PROMPT。新增规则请改那一条。
 const _MANAGED_DINGTALK_MESSAGING_PROMPT = [
   '## 钉钉能力双轨全量清单：MCP 网关 + 本机 dws 技能',
   '',

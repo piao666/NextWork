@@ -1,13 +1,15 @@
 import { spawn, spawnSync } from 'child_process';
 import { randomUUID } from 'crypto';
 import { app, BrowserWindow } from 'electron';
-import { existsSync, rmSync } from 'fs';
+import { existsSync, readFileSync, rmSync } from 'fs';
 import { homedir } from 'os';
 import { join } from 'path';
 
+import { loadAuthUrlWithPlaceholder } from './authWindowPlaceholder';
 import { coworkLog } from './coworkLogger';
 import {
   ensureElectronNodeShim,
+  ensureWindowsHideScript,
   getElectronNodeRuntimePath,
 } from './coworkUtil';
 import {
@@ -116,6 +118,11 @@ export function getPathDwsVersion(): string | null {
   if (dwsPathProbeCache && now - dwsPathProbeCache.at < DWS_PATH_PROBE_TTL_MS) {
     return dwsPathProbeCache.version;
   }
+  // 这里刻意**不**走 resolveDwsInvocation：本函数探测的就是「PATH 上的那一个 dws」
+  // （用来判断要不要补装内置版），换成内置版 js 入口等于把问题问没了。代价是 PATH
+  // 上若真有 npm 全局装的 dws.cmd，仍是一次 shell 嵌套；但它只在「内置版尚未装好」
+  // 时才会被调用（见 applyPackagedEnvOverrides 的前置 return），且带 60s 缓存，
+  // 不在连接器卡片的 15s 轮询路径上，不是「每 30 秒黑窗」的来源。
   const command = dwsFoundOnPath() ? 'dws' : null;
   let version: string | null = null;
   if (command) {
@@ -204,6 +211,85 @@ function resolveDwsCommand(): string | null {
   return dwsFoundOnPath() ? 'dws' : null;
 }
 
+/**
+ * 定位内置版 dws 的 **node 脚本入口**（`node_modules/dingtalk-workspace-cli/<bin>`）。
+ *
+ * 为什么要绕开 `.bin/dws.cmd`：win32 上那是 npm 生成的批处理 shim，用 `shell: true`
+ * 起它，链路是 `cmd.exe → dws.cmd → node → dws.exe`，其中 cmd.exe 与 dws.exe 都是
+ * 控制台程序，Windows 各给它们分配一个新控制台窗口 —— 客户机实测的「每 30 秒黑窗
+ * 一闪」正是这两个 conhost（父进程的 windowsHide 只按住直接被 spawn 的那一个）。
+ *
+ * dws 的 bin 本身就是 node 脚本，用 Electron 的 node（ELECTRON_RUN_AS_NODE）直接跑，
+ * 链路上一个控制台程序都没有。入口路径以包内 package.json 的 `bin` 字段为准，
+ * 不硬编码相对路径（包结构升级时不会静默失效）。
+ */
+function resolveDwsJsEntry(): string | null {
+  const pkgDir = join(getDwsToolsDir(), 'node_modules', DWS_PACKAGE);
+  try {
+    const pkgJsonPath = join(pkgDir, 'package.json');
+    if (!existsSync(pkgJsonPath)) return null;
+    const pkg = JSON.parse(readFileSync(pkgJsonPath, 'utf-8')) as {
+      bin?: string | Record<string, string>;
+    };
+    const bin = pkg.bin;
+    const rel =
+      typeof bin === 'string'
+        ? bin
+        : bin && typeof bin === 'object'
+          ? (bin.dws ?? Object.values(bin)[0])
+          : undefined;
+    if (!rel) return null;
+    const entry = join(pkgDir, rel);
+    return existsSync(entry) ? entry : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 一次 dws 调用的完整描述（命令 + 固定参数 + 环境 + 是否需要 shell）。 */
+interface DwsInvocation {
+  command: string;
+  args: string[];
+  env: NodeJS.ProcessEnv;
+  shell: boolean;
+  /** 日志用：本次实际定位到的 dws（js 入口路径或 .cmd 路径）。 */
+  label: string;
+}
+
+/**
+ * 解析这次的 dws 该怎么起。**三处调用（auth status / auth logout / auth login）
+ * 必须统一走这里** —— 历史上探测与授权两条运行时路径各写各的 spawn 参数，漏改
+ * 一处就会单独复发黑窗或单独复发 127 秒退（见 buildDwsRuntimeEnv 的注释）。
+ *
+ * 优先直跑 js（无控制台窗口）；拿不到 js 入口（包结构变了 / 只有 PATH 上的旧版）
+ * 才退回 `.cmd` + shell 的老路径，保证功能不退化。
+ */
+function resolveDwsInvocation(): DwsInvocation | null {
+  const env = buildDwsRuntimeEnv();
+  const jsEntry = resolveDwsJsEntry();
+  if (jsEntry) {
+    const args: string[] = [];
+    // dws 自己还会 spawn 它的原生 dws.exe —— 那也是控制台程序，光让最外层不带
+    // 窗口不够。用 --require 把 windowsHide 补丁注入 dws 进程，让它的后代链继承。
+    // （用命令行参数而非 NODE_OPTIONS：路径含空格时后者会被拆成两段。）
+    const hideScript = ensureWindowsHideScript();
+    if (hideScript) {
+      args.push('--require', hideScript);
+    }
+    args.push(jsEntry);
+    return {
+      command: getElectronNodeRuntimePath(),
+      args,
+      env: { ...env, ELECTRON_RUN_AS_NODE: '1' },
+      shell: false,
+      label: jsEntry,
+    };
+  }
+  const command = resolveDwsCommand();
+  if (!command) return null;
+  return { command, args: [], env, shell: process.platform === 'win32', label: command };
+}
+
 // node shim 目录只解析一次（建 shim 是文件写 + 日志追加，探测路径 15s 轮询会反复调）。
 let dwsNodeShimDirCache: string | null | undefined;
 
@@ -264,21 +350,21 @@ export function getDingtalkDwsAuth(): DingtalkDwsAuthInfo {
     return dwsAuthCache.info;
   }
   const info: DingtalkDwsAuthInfo = { authenticated: false };
-  const command = resolveDwsCommand();
-  if (!command) {
+  const invocation = resolveDwsInvocation();
+  if (!invocation) {
     logDwsProbeOnce(
       'no-command',
       'B轨探测：未能定位 dws（内置版未安装，PATH 上也没有）→ 按未认证处理',
     );
   } else {
     try {
-      const result = spawnSync(command, ['auth', 'status'], {
+      const result = spawnSync(invocation.command, [...invocation.args, 'auth', 'status'], {
         encoding: 'utf-8',
         timeout: 8000,
         windowsHide: true,
-        shell: process.platform === 'win32',
+        shell: invocation.shell,
         // 缺 node shim 时 dws 在 127 上秒退，探测恒为未认证（B 轨永远 authed=false）。
-        env: buildDwsRuntimeEnv(),
+        env: invocation.env,
       });
       const stdout = (result.stdout || '').trim();
       let json: Record<string, unknown> | null = null;
@@ -300,13 +386,13 @@ export function getDingtalkDwsAuth(): DingtalkDwsAuthInfo {
         const stderr = String(result.stderr || '').trim();
         logDwsProbeOnce(
           `${result.status ?? '?'}|${stdout.slice(0, 300)}|${stderr.slice(0, 300)}|${result.error?.message ?? ''}`,
-          `B轨探测：dws auth status 未认证 · command=${command} · exit=${result.status ?? '?'} · stdout=${stdout || '(空)'} · stderr=${stderr.slice(0, 300) || '(空)'} · error=${result.error ? result.error.message : '(无)'}`,
+          `B轨探测：dws auth status 未认证 · command=${invocation.label} · exit=${result.status ?? '?'} · stdout=${stdout || '(空)'} · stderr=${stderr.slice(0, 300) || '(空)'} · error=${result.error ? result.error.message : '(无)'}`,
         );
       }
     } catch (error) {
       logDwsProbeOnce(
         `throw:${error instanceof Error ? error.message : String(error)}`,
-        `B轨探测异常：${error instanceof Error ? error.message : String(error)} · command=${command}`,
+        `B轨探测异常：${error instanceof Error ? error.message : String(error)} · command=${invocation.label}`,
       );
     }
   }
@@ -327,47 +413,31 @@ export interface DingtalkDwsResetResult {
   message: string;
 }
 
-/**
- * 重置 B 轨 dws 授权（连接器卡片右上角「重置」的救援入口）。
- *
- * dws 的令牌存在它自己的存储里：新版（>=1.0.53）走 macOS keychain / Windows DPAPI，
- * 旧版走 `~/.dws/.data` 文件。这里优先让 CLI 自己登出（它最清楚该清哪条 keychain），
- * 再兜底删 `~/.dws` 覆盖混装过旧版的机器。
- * 不碰 dws 的安装目录（dws-tools）——重置的是授权，不是把 CLI 卸了重装。
- */
-export function resetDingtalkDwsAuth(): DingtalkDwsResetResult {
-  const command = resolveDwsCommand();
-  let loggedOut = false;
-  if (command) {
-    try {
-      const result = spawnSync(command, ['auth', 'logout'], {
-        encoding: 'utf-8',
-        timeout: 15_000,
-        windowsHide: true,
-        shell: process.platform === 'win32',
-        env: buildDwsRuntimeEnv(),
-      });
-      loggedOut = result.status === 0;
-      // 成败都记账：dws 若不支持 auth logout（旧版 / 子命令改名），这行是唯一能
-      // 看出「B 轨其实没清掉」的地方——否则界面显示重置成功、实际还连着。
-      coworkLog(
-        loggedOut ? 'INFO' : 'WARN',
-        'dingtalk-dws',
-        loggedOut
-          ? '重置 B 轨：dws auth logout 成功'
-          : `重置 B 轨：dws auth logout 未成功（exit=${result.status ?? '?'}）· stdout=${(result.stdout || '').trim().slice(0, 200) || '(空)'} · stderr=${String(result.stderr || '').trim().slice(0, 200) || '(空)'}`,
-      );
-    } catch (error) {
-      coworkLog(
-        'WARN',
-        'dingtalk-dws',
-        `重置 B 轨：dws auth logout 调用异常：${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
-  } else {
-    coworkLog('WARN', 'dingtalk-dws', '重置 B 轨：未定位到 dws，仅做 ~/.dws 兜底清理');
-  }
+/** `dws auth logout` 的输出，只用于日志（成败都要留下证据）。 */
+interface DwsLogoutOutput {
+  stdout: string;
+  stderr: string;
+  /** 非正常退出时的说明（超时 / 调用异常 / exit code），拼进日志。 */
+  note?: string;
+}
 
+function logDwsLogoutResult(loggedOut: boolean, output: DwsLogoutOutput): void {
+  // 成败都记账：dws 若不支持 auth logout（旧版 / 子命令改名），这行是唯一能
+  // 看出「B 轨其实没清掉」的地方——否则界面显示重置成功、实际还连着。
+  coworkLog(
+    loggedOut ? 'INFO' : 'WARN',
+    'dingtalk-dws',
+    loggedOut
+      ? `重置 B 轨：dws auth logout 成功${output.note ? `（${output.note}）` : ''}`
+      : `重置 B 轨：dws auth logout 未成功（${output.note ? `${output.note} · ` : ''}stdout=${output.stdout.trim().slice(0, 200) || '(空)'} · stderr=${output.stderr.trim().slice(0, 200) || '(空)'}）`,
+  );
+}
+
+/**
+ * 收尾：兜底删旧版令牌 + 清探测缓存 + 组装结果。同步/异步两条路共用这一份，
+ * 避免「改了同步版忘了异步版」的逻辑漂移。
+ */
+function finishDingtalkDwsReset(loggedOut: boolean): DingtalkDwsResetResult {
   // 兜底：旧版 dws（<1.0.53）的 ~/.dws/.data 文件式令牌。**只删这一个令牌路径，
   // 不删整个 ~/.dws 目录**——同目录下还可能放 dws 自己的配置，删宽了会连带毁掉。
   const dwsLegacyToken = join(homedir(), '.dws', '.data');
@@ -396,6 +466,91 @@ export function resetDingtalkDwsAuth(): DingtalkDwsResetResult {
   };
 }
 
+const DWS_LOGOUT_TIMEOUT_MS = 15_000;
+
+/**
+ * 重置 B 轨 dws 授权（连接器卡片「重置」按钮 + 登出链共用）。
+ *
+ * dws 的令牌存在它自己的存储里：新版（>=1.0.53）走 macOS keychain / Windows DPAPI，
+ * 旧版走 `~/.dws/.data` 文件。这里优先让 CLI 自己登出（它最清楚该清哪条 keychain），
+ * 再兜底删 `~/.dws` 覆盖混装过旧版的机器。
+ * 不碰 dws 的安装目录（dws-tools）——重置的是授权，不是把 CLI 卸了重装。
+ *
+ * 实现是异步的（`spawn` + Promise，不是 `spawnSync`）：`spawnSync` 会阻塞主进程
+ * 事件循环最长 DWS_LOGOUT_TIMEOUT_MS，而这条链有两个调用方——「重置」按钮（用户
+ * 在等结果，卡一下尚可忍）和登出（用户点完「退出登录」就该回登录页，卡 15 秒就是
+ * 界面假死）。与其维护同步/异步两份实现，不如统一异步：调用方 `await` 一下即可。
+ */
+export function resetDingtalkDwsAuth(): Promise<DingtalkDwsResetResult> {
+  const invocation = resolveDwsInvocation();
+  if (!invocation) {
+    coworkLog('WARN', 'dingtalk-dws', '重置 B 轨：未定位到 dws，仅做 ~/.dws 兜底清理');
+    return Promise.resolve(finishDingtalkDwsReset(false));
+  }
+
+  return new Promise<DingtalkDwsResetResult>(resolve => {
+    let settled = false;
+    const settle = (loggedOut: boolean): void => {
+      if (settled) return;
+      settled = true;
+      resolve(finishDingtalkDwsReset(loggedOut));
+    };
+
+    const stdoutChunks: string[] = [];
+    const stderrChunks: string[] = [];
+    const collectedOutput = (note?: string): DwsLogoutOutput => ({
+      stdout: stdoutChunks.join(''),
+      stderr: stderrChunks.join(''),
+      note,
+    });
+
+    try {
+      const child = spawn(invocation.command, [...invocation.args, 'auth', 'logout'], {
+        windowsHide: true,
+        shell: invocation.shell,
+        env: invocation.env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      child.stdout?.on('data', chunk => stdoutChunks.push(String(chunk)));
+      child.stderr?.on('data', chunk => stderrChunks.push(String(chunk)));
+
+      const timer = setTimeout(() => {
+        try {
+          child.kill();
+        } catch {
+          // 进程可能已经自己退出了，忽略。
+        }
+        logDwsLogoutResult(false, collectedOutput('超时'));
+        settle(false);
+      }, DWS_LOGOUT_TIMEOUT_MS);
+
+      child.on('error', error => {
+        clearTimeout(timer);
+        coworkLog(
+          'WARN',
+          'dingtalk-dws',
+          `重置 B 轨：dws auth logout 调用异常：${error.message}`,
+        );
+        settle(false);
+      });
+
+      child.on('close', code => {
+        clearTimeout(timer);
+        const loggedOut = code === 0;
+        logDwsLogoutResult(loggedOut, collectedOutput(`exit=${code ?? '?'}`));
+        settle(loggedOut);
+      });
+    } catch (error) {
+      coworkLog(
+        'WARN',
+        'dingtalk-dws',
+        `重置 B 轨：dws auth logout 调用异常：${error instanceof Error ? error.message : String(error)}`,
+      );
+      settle(false);
+    }
+  });
+}
+
 export const DINGTALK_CLI_LOGIN_TIMEOUT_MS = 6 * 60 * 1000;
 
 export type DingtalkCliLoginResult =
@@ -412,18 +567,18 @@ export async function runDingtalkCliLogin(): Promise<DingtalkCliLoginResult> {
   if (!dws.present) {
     return { success: false, code: 'no_dws', message: dws.message };
   }
-  const command = resolveDwsCommand();
-  if (!command) {
+  const invocation = resolveDwsInvocation();
+  if (!invocation) {
     return { success: false, code: 'no_dws', message: '未能定位 dws 可执行文件' };
   }
   try {
-    const child = spawn(command, ['auth', 'login', '--recommend'], {
+    const child = spawn(invocation.command, [...invocation.args, 'auth', 'login', '--recommend'], {
       detached: true,
       stdio: 'ignore',
       windowsHide: true,
-      shell: process.platform === 'win32',
+      shell: invocation.shell,
       // 与 in-app 授权同一根因：缺 node shim 时 dws 秒退，浏览器授权页开不出来。
-      env: buildDwsRuntimeEnv(),
+      env: invocation.env,
     });
     child.unref?.();
   } catch (error) {
@@ -635,8 +790,8 @@ export async function ensureDingtalkDwsAuth(
     coworkLog('INFO', 'dingtalk-dws', `dws refresh token 临期（${auth.expiresAt}），强制续期授权`);
     onMessage?.('钉钉工作台令牌即将到期，需再授权一次续期（听记/日历/待办等辅助能力）…');
   }
-  const command = resolveDwsCommand();
-  if (!command) {
+  const invocation = resolveDwsInvocation();
+  if (!invocation) {
     // 装了但找不到可执行文件同样表现为「点连接没弹窗」，跟「dws 假装没装」要能分开。
     coworkLog(
       'WARN',
@@ -646,7 +801,7 @@ export async function ensureDingtalkDwsAuth(
     return { authenticated: false, performed: false, message: 'dws 不可用' };
   }
 
-  coworkLog('INFO', 'dingtalk-dws', `dws not authenticated, starting in-app auth login · command=${command}`);
+  coworkLog('INFO', 'dingtalk-dws', `dws not authenticated, starting in-app auth login · command=${invocation.label}`);
   onMessage?.('钉钉工作台需要授权一次（听记/日历/待办等辅助能力）…');
 
   return await new Promise<DingtalkDwsAuthResult>((resolve) => {
@@ -741,7 +896,10 @@ export async function ensureDingtalkDwsAuth(
           settleWithProbe(true, '授权窗口已关闭');
         }
       });
-      authWindow.loadURL(url).then(
+      loadAuthUrlWithPlaceholder(authWindow, url, {
+        text: '正在打开钉钉工作台授权页…',
+        hint: '首次加载需要几秒',
+      }).then(
         () => {
           coworkLog('INFO', 'dingtalk-dws', 'dws 授权页加载完成，等待用户在窗口内扫码/确认');
         },
@@ -761,11 +919,11 @@ export async function ensureDingtalkDwsAuth(
     }, DWS_AUTH_LOGIN_TIMEOUT_MS);
 
     try {
-      child = spawn(command, ['auth', 'login', '--no-browser', '--recommend'], {
+      child = spawn(invocation.command, [...invocation.args, 'auth', 'login', '--no-browser', '--recommend'], {
         // 必须带 node shim：缺了 dws 秒退，授权链接不输出 → 授权窗永不创建。
-        env: buildDwsRuntimeEnv(),
+        env: invocation.env,
         windowsHide: true,
-        shell: process.platform === 'win32',
+        shell: invocation.shell,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
     } catch (error) {
@@ -785,7 +943,7 @@ export async function ensureDingtalkDwsAuth(
     child.stdout?.on('data', onData);
     child.stderr?.on('data', onData);
     child.on('error', (error) => {
-      coworkLog('ERROR', 'dingtalk-dws', `dws auth login 进程错误：${error.message} · command=${command}`);
+      coworkLog('ERROR', 'dingtalk-dws', `dws auth login 进程错误：${error.message} · command=${invocation.label}`);
       settleWithProbe(false, `dws 授权进程失败：${error.message}`);
     });
     child.on('close', (code) => {
@@ -806,7 +964,7 @@ export async function ensureDingtalkDwsAuth(
           coworkLog(
             'WARN',
             'dingtalk-dws',
-            `dws auth login 未输出授权链接即退出（exit=${code ?? '?'}）· command=${command} · 输出：${output.trim().slice(-500) || '(空)'}`,
+            `dws auth login 未输出授权链接即退出（exit=${code ?? '?'}）· command=${invocation.label} · 输出：${output.trim().slice(-500) || '(空)'}`,
           );
         }
         settleWithProbe(false, `dws 授权未完成（exit=${code ?? '?'}）`);

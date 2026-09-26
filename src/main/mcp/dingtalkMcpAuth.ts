@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import { BrowserWindow } from 'electron';
 import http from 'http';
 
+import { loadAuthUrlWithPlaceholder } from '../libs/authWindowPlaceholder';
 import {
   attachDingtalkAuthCloseButton,
   dingtalkAuthWebPreferences,
@@ -670,7 +671,10 @@ export async function startDingtalkLogin(parentWindow?: BrowserWindow | null): P
         }
       }).catch(error => settle(error instanceof Error ? error : new Error(String(error))));
 
-      authWindow.loadURL(authorizeUrl).catch(error => settle(error));
+      loadAuthUrlWithPlaceholder(authWindow, authorizeUrl, {
+        text: '正在打开钉钉扫码授权页…',
+        hint: '首次加载需要几秒',
+      }).catch(error => settle(error));
     });
   } catch (error) {
     callbackServer.close();

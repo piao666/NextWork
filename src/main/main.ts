@@ -359,7 +359,7 @@ import {
   setCopilotTokenState,
 } from './libs/copilotTokenManager';
 import { saveCoworkApiConfig } from './libs/coworkConfigStore';
-import { getCoworkLogPath } from './libs/coworkLogger';
+import { coworkLog, getCoworkLogPath } from './libs/coworkLogger';
 import {
   registerProxyTokenRefresher,
   startCoworkOpenAICompatProxy,
@@ -388,6 +388,7 @@ import {
   performPendingDataMigrationRestoreSync,
 } from './libs/dataMigration/dataMigrationService';
 import { DesktopNotificationManager } from './libs/desktopNotificationManager';
+import { resetDingtalkDwsAuth } from './libs/dingtalkDwsInstall';
 import { getDshEngineManager } from './libs/dshEngineManager';
 import {
   getAppBackendBaseUrl,
@@ -558,6 +559,7 @@ import {
 import { isBlankPngBuffer } from './libs/thumbnailBlankDetect';
 import { migrateLegacyUserDataToCurrentApp } from './libs/userDataMigration';
 import { getLogFilePath, getRecentMainLogEntries, initLogger } from './logger';
+import { clearDingtalkToken } from './mcp/dingtalkTokenStore';
 import { type AskUserResponse, McpRuntime } from './mcp/mcpRuntime';
 import {
   createAccountScopedFetch,
@@ -8474,6 +8476,100 @@ if (!gotTheLock) {
     cachedMediaGenerationEntitled = defaultGateState.mediaGenerationEntitled;
   };
 
+  /**
+   * 登出与换账号时的钉钉凭证清理：A 轨同步删、B 轨异步清。
+   *
+   * 钉钉凭证是「身份」不是缓存，必须随账号生命周期走：换账号后若上一个账号的
+   * A 轨令牌还在，引擎 resolve 时照旧注入 dingtalk-mcp-gateway，新账号就用着
+   * 上一个账号的钉钉身份发消息（客户机 0926 实测：消息以机器人身份发出、对方
+   * 收不到、卡片还显示「已链接」）。在此之前登出链一处都不清（`dingtalkLogout`
+   * 是零引用的死代码），所以换账号必然串身份。
+   *
+   * 分两段是因为两条轨道的代价差三个数量级：
+   * - A 轨是本地加密文件，同步删即可，且**必须在下面那次 syncOpenClawConfig
+   *   之前**清掉——那一次 sync 就会带上「无令牌」的结果，不必额外再同步一次；
+   * - B 轨要 spawn `dws auth logout`，超时上限 15s。`resetDingtalkDwsAuth` 因此整个
+   *   是异步的：登出链上同步等 15 秒，用户看到的就是「点完退出登录界面假死」。
+   *   清完再补一次 config sync。
+   */
+  const clearDingtalkCredentials = (reason: string): void => {
+    clearDingtalkToken();
+    coworkLog(
+      'INFO',
+      'dingtalk-auth',
+      `${reason}：已删 A 轨令牌（dingtalk-token.enc），引擎下次 resolve 不再注入 mcp-gw`,
+    );
+
+    void resetDingtalkDwsAuth()
+      .then(result => {
+        coworkLog('INFO', 'dingtalk-auth', `${reason}：B 轨结果 → ${result.message}`);
+        return syncOpenClawConfig({
+          reason: 'dingtalk-credentials-cleared',
+          restartGatewayIfRunning: false,
+        });
+      })
+      .catch(error => {
+        coworkLog(
+          'WARN',
+          'dingtalk-auth',
+          `${reason}：B 轨清理异常：${error instanceof Error ? error.message : String(error)}`,
+        );
+      });
+  };
+
+  const DINGTALK_CREDS_OWNER_KEY = 'dingtalk_creds_owner_account_id';
+
+  const resolveAccountIdForOwnership = (user: Record<string, unknown> | null): string | null => {
+    if (!user) return null;
+    const yid = typeof user.yid === 'string' ? user.yid.trim() : '';
+    if (yid) return yid;
+    const userId = typeof user.userId === 'string' ? user.userId.trim() : '';
+    return userId || null;
+  };
+
+  /**
+   * 钉钉凭证归属判定：账号换了就清，同账号不动。
+   *
+   * 补的是「登出」盖不住的那条路——token 过期后被判 RefreshRejected（不清钉钉，
+   * 因为用户很可能只是要重登同一个账号），但如果他随后用**另一个账号**登进来，
+   * 上一个账号的钉钉身份就会跟着新账号继续用。所以在登录成功点按归属账号再判一次。
+   *
+   * 拿不到账号标识时**什么都不做**：宁可不清楚，也不能把还能用的凭证误清掉。
+   */
+  const reconcileDingtalkCredentialOwner = (user: Record<string, unknown> | null): void => {
+    const accountId = resolveAccountIdForOwnership(user);
+    if (!accountId) {
+      coworkLog('WARN', 'dingtalk-auth', '登录后钉钉凭证归属判定：账号标识为空，跳过清理');
+      return;
+    }
+
+    let previousOwner: string | null = null;
+    try {
+      const stored = getStore().get(DINGTALK_CREDS_OWNER_KEY);
+      previousOwner = typeof stored === 'string' && stored.trim() ? stored.trim() : null;
+    } catch (error) {
+      coworkLog(
+        'WARN',
+        'dingtalk-auth',
+        `登录后钉钉凭证归属判定：读归属记录失败：${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+
+    try {
+      getStore().set(DINGTALK_CREDS_OWNER_KEY, accountId);
+    } catch (error) {
+      coworkLog(
+        'WARN',
+        'dingtalk-auth',
+        `登录后钉钉凭证归属判定：写归属记录失败：${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+
+    if (previousOwner && previousOwner !== accountId) {
+      clearDingtalkCredentials(`换账号（${previousOwner} → ${accountId}）`);
+    }
+  };
+
   const clearLocalAuthSession = (options: {
     reason: AuthSessionChangeReason;
     notifyRenderer: boolean;
@@ -8484,6 +8580,12 @@ if (!gotTheLock) {
     clearAuthUser();
     clearServerModelMetadata();
     resetAuthQuotaGateState();
+
+    // 钉钉凭证跟着「登出」走，但不跟「token 过期」走：RefreshRejected 是用户要
+    // 重登同一个账号，清掉等于让人白连一次钉钉（A 轨要重扫码、B 轨要重新授权）。
+    if (options.reason === AuthSessionChangeReason.UserLogout) {
+      clearDingtalkCredentials('登出清理');
+    }
 
     const quotaGateSyncScheduled = syncOpenClawConfigIfAuthQuotaGateChanged(previousQuotaGateState);
     if (!quotaGateSyncScheduled) {
@@ -8677,6 +8779,9 @@ if (!gotTheLock) {
       // （仅首次生效，由 kv 栅栏把关）。不做这一步，升级上来的老用户登录后
       // 会因为读侧已按账号过滤而看到空的历史列表。
       ensureAccountDataOwnerClaimed('login');
+      // 钉钉凭证归属：换账号就清（覆盖「token 过期后用另一个账号登录」这条不经
+      // 登出的路），同账号重登不动。必须放在 saveAuthUser 之后——判定要用新账号。
+      reconcileDingtalkCredentialOwner(body.data.user);
       console.log('[Auth] exchange user data:', JSON.stringify(body.data.user));
       const previousQuotaGateState = getAuthQuotaGateState();
       const quota = normalizeQuota(body.data.quota);

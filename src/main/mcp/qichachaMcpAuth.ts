@@ -2,6 +2,8 @@ import crypto from 'crypto';
 import { BrowserWindow } from 'electron';
 import http from 'http';
 
+import { loadAuthUrlWithPlaceholder } from '../libs/authWindowPlaceholder';
+
 const QICHACHA_ISSUER = 'https://agent.qcc.com';
 const QICHACHA_RESOURCE = 'https://agent.qcc.com/mcp/company/stream';
 const QICHACHA_CLIENT_NAME = 'NextClaw';
@@ -225,7 +227,10 @@ export async function startQichachaMcpApiKeyLogin(parentWindow?: BrowserWindow |
         settle(new Error('Qichacha authorization timed out.'));
       }, QICHACHA_AUTH_TIMEOUT_MS);
 
-      authWindow.loadURL(authorizeUrl).catch(error => settle(error));
+      loadAuthUrlWithPlaceholder(authWindow, authorizeUrl, {
+        text: '正在打开企查查授权页…',
+        hint: '首次加载需要几秒',
+      }).catch(error => settle(error));
     });
   } catch (error) {
     callbackServer.close();
