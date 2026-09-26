@@ -214,6 +214,7 @@ const InlineSkillEditor = forwardRef<InlineSkillEditorHandle, InlineSkillEditorP
   const savedRangeRef = useRef<Range | null>(null);
   const restoreCaretToEndRef = useRef(false);
   const initializedRef = useRef(false);
+  const skillsSignatureRef = useRef('');
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
 
@@ -252,17 +253,29 @@ const InlineSkillEditor = forwardRef<InlineSkillEditorHandle, InlineSkillEditorP
   const rebuild = useCallback((text: string) => {
     const editor = editorRef.current;
     if (!editor) return;
-    editor.replaceChildren(document.createTextNode(text));
+    // Skills are visual context prefixes. Keep them before the editable prompt
+    // so the prompt text and caret always remain on their right.
+    editor.replaceChildren();
     skills.forEach((skill) => editor.appendChild(createSkillNode(skill)));
-    editor.appendChild(document.createTextNode(''));
+    editor.appendChild(document.createTextNode(text));
   }, [skills]);
 
   useLayoutEffect(() => {
     const editor = editorRef.current;
     if (!editor) return;
+    const skillsSignature = skills.map(skill => skill.skillKey).join('\u0000');
+    const skillsChanged = skillsSignatureRef.current !== skillsSignature;
+    skillsSignatureRef.current = skillsSignature;
     if (!initializedRef.current) {
       rebuild(value);
       initializedRef.current = true;
+      setCaretAtEditorEnd();
+      return;
+    }
+
+    if (skillsChanged) {
+      rebuild(value);
+      setCaretAtEditorEnd();
       return;
     }
 
@@ -295,10 +308,7 @@ const InlineSkillEditor = forwardRef<InlineSkillEditorHandle, InlineSkillEditorP
 
     if (getPlainText(editor) !== value) {
       rebuild(value);
-      console.debug(
-        `[InlineSkillEditor] rebuilt content; valueLen=${value.length}, skills=${skills.length}, `
-        + `caretHolder=${restoreCaretToEndRef.current}.`,
-      );
+      setCaretAtEditorEnd();
     }
     if (restoreCaretToEndRef.current) {
       restoreCaretToEndRef.current = false;
