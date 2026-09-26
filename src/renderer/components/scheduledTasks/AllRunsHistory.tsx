@@ -5,7 +5,7 @@ import { useSelector } from 'react-redux';
 import { ScheduledTaskDataStatus, TaskStatus } from '../../../scheduledTask/constants';
 import type { RunFilter, ScheduledTaskRunWithName } from '../../../scheduledTask/types';
 import { i18nService } from '../../services/i18n';
-import { scheduledTaskService } from '../../services/scheduledTask';
+import { scheduledTaskService, RUN_PAGE_SIZE } from '../../services/scheduledTask';
 import { RootState } from '../../store';
 import { getFilterAnalyticsParams, getRunAnalyticsParams, reportScheduledTaskAction } from './analytics';
 import DateInput from './DateInput';
@@ -77,7 +77,7 @@ const AllRunsHistory: React.FC = () => {
   );
 
   const loadInitial = useCallback((f: RunFilter) => {
-    scheduledTaskService.loadAllRuns(50, 0, f);
+    scheduledTaskService.loadAllRuns(RUN_PAGE_SIZE, 0, f);
   }, []);
 
   useEffect(() => {
@@ -120,7 +120,7 @@ const AllRunsHistory: React.FC = () => {
       loadedCount: allRuns.length,
       ...getFilterAnalyticsParams(filter),
     });
-    scheduledTaskService.loadAllRuns(50, allRuns.length, filter);
+    scheduledTaskService.loadAllRuns(RUN_PAGE_SIZE, allRuns.length, filter);
   };
 
   const handleViewSession = (run: ScheduledTaskRunWithName) => {
@@ -262,6 +262,14 @@ const AllRunsHistory: React.FC = () => {
                     {/* Task title */}
                     <div className="text-sm text-foreground truncate">
                       {run.taskName}
+                      {run.taskDeleted && (
+                        <span
+                          className="ml-1.5 inline-block align-middle rounded border border-border-subtle px-1 py-px text-[10px] leading-tight text-secondary"
+                          title={i18nService.t('scheduledTasksTaskDeletedHint')}
+                        >
+                          {i18nService.t('scheduledTasksTaskDeleted')}
+                        </span>
+                      )}
                       {run.status === 'running' && (
                         <svg
                           className="inline-block w-3 h-3 ml-1.5 animate-spin text-blue-500"

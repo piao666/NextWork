@@ -5,13 +5,13 @@ import {
   XCircleIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
 
 import { ScheduledTaskDataStatus, TaskStatus } from '../../../scheduledTask/constants';
 import type { RunFilter, ScheduledTask, ScheduledTaskRun } from '../../../scheduledTask/types';
 import { i18nService } from '../../services/i18n';
-import { scheduledTaskService } from '../../services/scheduledTask';
+import { scheduledTaskService, RUN_PAGE_SIZE } from '../../services/scheduledTask';
 import { RootState } from '../../store';
 import { getFilterAnalyticsParams, getRunAnalyticsParams, getTaskAnalyticsParams, reportScheduledTaskAction } from './analytics';
 import DateInput from './DateInput';
@@ -88,10 +88,18 @@ const TaskRunHistory: React.FC<TaskRunHistoryProps> = ({ task, runs }) => {
   const runsError = useSelector(
     (state: RootState) => state.scheduledTask.runsError[taskId] ?? null,
   );
+  // 引擎侧的历史总条数（不带筛选）。首屏拉不完时用它告诉用户下面还有多少 ——
+  // 只显示一页却不说还有多少，用户会以为「历史就这些」。
+  const runsTotal = useSelector(
+    (state: RootState) => state.scheduledTask.runsTotal[taskId] ?? 0,
+  );
   const [viewingRun, setViewingRun] = useState<ScheduledTaskRun | null>(null);
   const [filter, setFilter] = useState<RunFilter>(EMPTY_FILTER);
 
   const hasActiveFilter = Boolean(filter.startDate || filter.endDate || filter.status);
+  // 还没拉到本地的条数。总数是引擎侧全量、不含筛选条件，所以只在无筛选时才算，
+  // 否则「共 136 条」会和筛选后的 5 条并排显示，反而让人以为列表漏了。
+  const remaining = !hasActiveFilter && runsTotal > runs.length ? runsTotal - runs.length : 0;
 
   const displayedRuns = useMemo(
     () => (hasActiveFilter ? applyClientFilter(runs, filter) : runs),
@@ -104,7 +112,7 @@ const TaskRunHistory: React.FC<TaskRunHistoryProps> = ({ task, runs }) => {
 
   const loadInitial = useCallback(
     (f: RunFilter) => {
-      scheduledTaskService.loadRuns(taskId, 20, 0, f);
+      scheduledTaskService.loadRuns(taskId, RUN_PAGE_SIZE, 0, f);
     },
     [taskId],
   );
@@ -145,15 +153,45 @@ const TaskRunHistory: React.FC<TaskRunHistoryProps> = ({ task, runs }) => {
     handleFilterChange(nextFilter);
   };
 
-  const handleLoadMore = async () => {
-    reportScheduledTaskAction('task_history_load_more', {
-      source: 'scheduled_task_history',
-      loadedCount: runs.length,
-      ...taskAnalyticsParams,
-      ...getFilterAnalyticsParams(filter),
-    });
-    await scheduledTaskService.loadRuns(taskId, 50, runs.length, filter);
-  };
+  // 滚到底自动续页和手动按钮共用这一个入口。防重入是必须的：连续滚动时
+// IntersectionObserver 会连着回调好几次，不拦就会同时发几个相同 offset 的请求。
+  const loadingMoreRef = useRef(false);
+  const handleLoadMore = useCallback(async () => {
+    if (loadingMoreRef.current) return;
+    loadingMoreRef.current = true;
+    try {
+      reportScheduledTaskAction('task_history_load_more', {
+        source: 'scheduled_task_history',
+        loadedCount: runs.length,
+        ...taskAnalyticsParams,
+        ...getFilterAnalyticsParams(filter),
+      });
+      await scheduledTaskService.loadRuns(taskId, RUN_PAGE_SIZE, runs.length, filter);
+    } finally {
+      loadingMoreRef.current = false;
+    }
+  }, [taskId, runs.length, filter, taskAnalyticsParams]);
+
+  // 列表末尾的哨兵：滚到跟前就自动续下一页。
+  //
+  // 「加载更多」以前只有按钮，而一次只来 20 条 —— 一百多条历史要点好几次，
+  // 用户滚到底以为已经看完了（报障原话：「下滑到底下，结果下午两点的数据没展示」），
+  // 反倒是一点状态筛选就"冒"出来，因为服务端筛选是边拉边滤直到凑够条数。
+  // 这里让「滚到底」真的等于「看完」。
+  const loadMoreRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!hasMore) return;
+    const el = loadMoreRef.current;
+    if (!el) return;
+    const observer = new IntersectionObserver(
+      entries => {
+        if (entries.some(entry => entry.isIntersecting)) void handleLoadMore();
+      },
+      { rootMargin: '160px' },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [hasMore, handleLoadMore]);
 
   const handleDateFilterChange = (newFilter: RunFilter) => {
     reportScheduledTaskAction('task_history_filter_date', {
@@ -303,14 +341,29 @@ const TaskRunHistory: React.FC<TaskRunHistoryProps> = ({ task, runs }) => {
         </div>
       )}
 
+      {!hasActiveFilter && runsTotal > 0 && (
+        <div className="mt-2 text-center text-xs text-secondary">
+          {i18nService
+            .t('scheduledTasksRunsShown')
+            .replace('{shown}', String(runs.length))
+            .replace('{total}', String(runsTotal))}
+        </div>
+      )}
+
       {hasMore && (
-        <button
-          type="button"
-          onClick={handleLoadMore}
-          className="w-full py-2 mt-2 text-sm text-primary hover:text-primary-hover transition-colors"
-        >
-          {i18nService.t('scheduledTasksLoadMore')}
-        </button>
+        <div ref={loadMoreRef}>
+          <button
+            type="button"
+            onClick={handleLoadMore}
+            className="w-full py-2 mt-2 text-sm text-primary hover:text-primary-hover transition-colors"
+          >
+            {remaining > 0
+              ? i18nService
+                  .t('scheduledTasksLoadMoreRemaining')
+                  .replace('{count}', String(remaining))
+              : i18nService.t('scheduledTasksLoadMore')}
+          </button>
+        </div>
       )}
 
       {viewingRun && (

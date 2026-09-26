@@ -18,6 +18,10 @@ interface ScheduledTaskState {
   viewMode: ScheduledTaskViewMode;
   runs: Record<string, ScheduledTaskRun[]>;
   runsHasMore: Record<string, boolean>;
+  // 该任务在引擎侧的历史总条数。详情页首屏只拉一页（见 RUN_PAGE_SIZE），
+  // 没有它用户不知道下面还压着多少条 —— 这是「历史记录看不到」报障的一半原因：
+  // 列表看起来到底了，其实一百多条都排在列表末尾那个不起眼的按钮后面。
+  runsTotal: Record<string, number>;
   // 运行历史的三态，缺席（undefined）表示"还没发起过请求"，按旧行为渲染空态。
   // 没有它时，网关未就绪/请求失败与"真的没有运行记录"在界面上长得一模一样。
   runsStatus: Record<string, ScheduledTaskDataStatusValue>;
@@ -43,6 +47,7 @@ const initialState: ScheduledTaskState = {
   viewMode: 'list',
   runs: {},
   runsHasMore: {},
+  runsTotal: {},
   runsStatus: {},
   runsError: {},
   allRuns: [],
@@ -119,6 +124,7 @@ const scheduledTaskSlice = createSlice({
       }
       delete state.runs[action.payload];
       delete state.runsHasMore[action.payload];
+      delete state.runsTotal[action.payload];
       delete state.runsStatus[action.payload];
       delete state.runsError[action.payload];
       delete state.pendingRunAtMs[action.payload];
@@ -187,6 +193,9 @@ const scheduledTaskSlice = createSlice({
       }
       state.runsHasMore[taskId] = hasMore;
     },
+    setRunsTotal(state, action: PayloadAction<{ taskId: string; total: number }>) {
+      state.runsTotal[action.payload.taskId] = action.payload.total;
+    },
     addOrUpdateRun(state, action: PayloadAction<ScheduledTaskRun>) {
       const { taskId } = action.payload;
       if (!state.runs[taskId]) {
@@ -238,6 +247,7 @@ export const {
   setViewMode,
   setRuns,
   appendRuns,
+  setRunsTotal,
   addOrUpdateRun,
   setAllRuns,
   appendAllRuns,

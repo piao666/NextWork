@@ -28,6 +28,7 @@ import {
   setRuns,
   setRunsError,
   setRunsStatus,
+  setRunsTotal,
   setTaskListError,
   setTaskListStatus,
   setTasks,
@@ -92,6 +93,21 @@ function checkTasksForAnomalies(tasks: ScheduledTask[]): void {
   const msg = i18nService.t('scheduledTasksDataAnomalyWarning').replace('{name}', name);
   showToast(msg);
 }
+
+/**
+ * 运行历史每页条数，取引擎单次请求的上限（CRON_RUNS_MAX_PAGE_SIZE = 200）。
+ *
+ * 这个值直接决定「进详情页默认能看到多少历史」。以前是 20：每 10 分钟一跑的
+ * 任务只覆盖最近 3 小时，前一天的历史全被挤在默认视图外 —— 用户看到的就是
+ * 「历史记录没了」。更坑的是点一下状态筛选反而能看到：服务端 matchesRunFilter
+ * 是边拉边滤、直到凑够条数才停，筛掉最近那批之后自然就扫到更早的记录，
+ * 于是同一个任务「不筛选看不到、筛选才看得到」。
+ *
+ * 拉满一页能覆盖绝大多数任务的全部历史（实测一台机器上最多 136 条）；超出部分
+ * 仍有「加载更多」，且详情页列表下方会显示「已显示 N 条 / 共 M 条」。
+ * 「定时任务 → 历史」（跨任务那个列表）共用同一个值。
+ */
+export const RUN_PAGE_SIZE = 200;
 
 export class ScheduledTaskService {
   private cleanupFns: (() => void)[] = [];
@@ -162,7 +178,7 @@ export class ScheduledTaskService {
   private refreshAfterRun(taskId: string): void {
     void this.loadTasks();
     const last = this.lastRunsRequests.get(taskId);
-    void this.loadRuns(taskId, last?.limit ?? 20, 0, last?.filter);
+    void this.loadRuns(taskId, last?.limit ?? RUN_PAGE_SIZE, 0, last?.filter);
     if (this.lastAllRunsRequest) {
       void this.loadAllRuns(this.lastAllRunsRequest.limit, 0, this.lastAllRunsRequest.filter);
     }
@@ -426,7 +442,12 @@ export class ScheduledTaskService {
     }
   }
 
-  async loadRuns(taskId: string, limit = 20, offset?: number, filter?: RunFilter): Promise<void> {
+  async loadRuns(
+    taskId: string,
+    limit = RUN_PAGE_SIZE,
+    offset?: number,
+    filter?: RunFilter,
+  ): Promise<void> {
     const api = window.electron?.scheduledTasks;
     if (!api) return;
 
@@ -472,6 +493,23 @@ export class ScheduledTaskService {
         store.dispatch(setRunsError({ taskId, error: message }));
       }
       store.dispatch(setError(message));
+    }
+  }
+
+  /**
+   * 拉一次该任务的历史总条数，供详情页显示「已显示 N 条 / 共 M 条」。计数是列表的
+   * 装饰，失败就静默跳过 —— 不能因为它把整个历史列表打成错误态。
+   */
+  async loadRunCount(taskId: string): Promise<void> {
+    const api = window.electron?.scheduledTasks;
+    if (!api?.countRuns) return;
+    try {
+      const result = await api.countRuns(taskId);
+      if (result.success && typeof result.count === 'number') {
+        store.dispatch(setRunsTotal({ taskId, total: result.count }));
+      }
+    } catch {
+      // 尽力而为。
     }
   }
 

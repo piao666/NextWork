@@ -93,6 +93,15 @@ export interface ScheduledTaskRun {
 
 export interface ScheduledTaskRunWithName extends ScheduledTaskRun {
   taskName: string;
+  /**
+   * 这条记录所属的 job 已经不在当前任务列表里了：任务被删除，或者引擎把同名任务
+   * 重建过（jobId 变了，旧记录留在旧 id 上）。
+   *
+   * 记录本身照常展示 —— 删任务不该顺手抹掉历史，用户明确要「哪怕删了也要留着」——
+   * 但必须标出来。不标的话它会混在正常记录里显示「成功」，用户当成自己某个现存
+   * 任务的记录去找，进哪个任务的详情页都找不到，只会得出「历史丢了」的结论。
+   */
+  taskDeleted?: boolean;
 }
 
 export interface ScheduledTaskInput {

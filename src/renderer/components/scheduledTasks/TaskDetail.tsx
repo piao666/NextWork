@@ -84,6 +84,9 @@ const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
 
   useEffect(() => {
     void scheduledTaskService.loadRuns(task.id);
+    // 历史总条数跟着任务走：挂载拉一次，切换任务时重拉。TaskRunHistory 的首批加载
+    // effect 依赖是空的（只挂载跑一次），所以换个任务时的刷新落在这里。
+    void scheduledTaskService.loadRunCount(task.id);
   }, [task.id]);
 
   // Resolve the delivery channel/target to the same friendly names the form
@@ -129,6 +132,8 @@ const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
     if (wasRunningRef.current !== isRunningNow) {
       wasRunningRef.current = isRunningNow;
       void scheduledTaskService.loadRuns(task.id);
+      // 刚跑完一轮，总数也多了一条 —— 不重拉的话「共 N 条」会一直差一条。
+      void scheduledTaskService.loadRunCount(task.id);
     }
   }, [runningAtMs, task.id]);
 

@@ -1376,6 +1376,9 @@ export class CronJobService {
             nameMap.get(entry.jobId) ||
             extractRunTitle(entry.summary) ||
             entry.jobId,
+          // nameMap 只装当前还存在的任务（含 disabled）。落不进去 = 任务没了，
+          // 这条是它留下的历史 —— 照常显示，但要打标。
+          taskDeleted: !nameMap.has(entry.jobId),
         });
         if (visibleRuns.length >= targetCount) break;
       }
