@@ -946,7 +946,19 @@ export function stripFileLinksFromText(text: string): string {
   return result;
 }
 
-const BARE_FILE_PATH_RE = /(?:^|[\s"'`(])((?:\/|[A-Za-z]:[\\/])?(?:[^\s"'`()\[\]\\/]+[\\/]+)+[^\s"'`()\[\]\\/]+\.(?:png|jpe?g|gif|webp|bmp|avif|mp4|webm|mov|docx|xlsx|pptx|pdf|md|txt|log|csv|yaml|yml|html?|svg))(?:[\s"'`)]|$)/gm;
+// 「标签：值」式交付必须抓成干净路径，这需要两处配合（实测 2026-09-26：
+// 「- 位置：C:\…\中秋节月饼.pptx」）。
+//
+// 路径体里的全角冒号必须排除：中文答复几乎都用「标签：值」交付路径，而标签前
+// 的空格本身就是合法起始边界，只靠边界字符集的话匹配会从空格处起跳、把「位置：」
+// 一并吞进路径；排掉全角冒号后这个起点自然失败。
+// 起始边界则要补上全角冒号，好让引擎回退到「：」之后重新起跳，抓到真正的路径。
+//
+// 不这么做的后果是静默的：吞了标签的脏路径被 toAbsoluteArtifactPath 当相对路径
+// 拼到 cwd 前面 → 落盘校验必然找不到这个文件 → 卡片被丢，用户界面上一条交付卡片
+// 都没有，而模型明明已经写好了文件。全角冒号在 Windows 路径里非法，两处改动都
+// 不会误伤正常路径。
+const BARE_FILE_PATH_RE = /(?:^|[\s"'`(：])((?:\/|[A-Za-z]:[\\/])?(?:[^\s"'`()\[\]\\/：]+[\\/]+)+[^\s"'`()\[\]\\/：]+\.(?:png|jpe?g|gif|webp|bmp|avif|mp4|webm|mov|docx|xlsx|pptx|pdf|md|txt|log|csv|yaml|yml|html?|svg))(?:[\s"'`)]|$)/gm;
 // 引擎 home 目录名带版本后缀（v2026.8.1 起为 `openclaw-8.1`），前缀匹配必须容忍
 // 这个后缀，否则整条路径抓不出来——macOS 上 "Application Support" 含空格，
 // 只有本正则能跨空格抓到完整路径，BARE_FILE_PATH_RE 会断在空格处。
@@ -955,8 +967,12 @@ const OPENCLAW_WORKSPACE_FILE_PATH_RE = /((?:~|\/Users\/[^/\n]+|[A-Za-z]:[\\/][^
 // like markdown file links: they surface deliverables regardless of the
 // session cwd. A bare path in prose only becomes an artifact when it lives
 // inside the cwd.
+// A bare `位置：` counts as such a statement too (model phrasing measured
+// 2026-09-26: "- 位置：C:\…\中秋节月饼.pptx"). Accepting it is safe because the
+// downstream checks still require a file extension plus an explicit
+// directory/drive, so prose like "位置：第 3 页" produces nothing.
 const SAVED_FILE_INTENT_LABEL_RE =
-  /(?:文件(?:已)?保存(?:在|到|为|至|于)?(?:当前|指定|目标)?目录|文件(?:已)?保存(?:在|到|为|至|于)?|文件(?:已)?路径|文件位置|保存(?:到|在|为|至|于)|输出(?:到|为|至)|导出(?:到|为|至)|下载(?:到|至)|写入(?:到|至)?)\s*[:：]?[\s"'`（）()]*/g;
+  /(?:文件(?:已)?保存(?:在|到|为|至|于)?(?:当前|指定|目标)?目录|文件(?:已)?保存(?:在|到|为|至|于)?|文件(?:已)?路径|(?:文件)?位置|保存(?:到|在|为|至|于)|输出(?:到|为|至)|导出(?:到|为|至)|下载(?:到|至)|写入(?:到|至)?)\s*[:：]?[\s"'`（）()]*/g;
 const SAVED_FILE_INTENT_EXT_RE = /\.(?:png|jpe?g|gif|webp|bmp|avif|mp4|webm|mov|docx|xlsx|pptx|pdf|md|txt|log|csv|yaml|yml|html?|svg)\b/i;
 
 function isNormalizedOpenClawWorkspacePath(pathValue: string): boolean {
