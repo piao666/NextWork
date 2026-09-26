@@ -2,6 +2,8 @@ import { randomUUID } from 'crypto';
 import fs from 'fs';
 import path from 'path';
 
+import { removeDirTreeSafelyAsync } from '../libs/removeDirTreeSafely';
+
 const PLUGIN_INSTALL_STAGING_DIR = 'plugin-install-staging';
 
 interface PluginManifestIdentity {
@@ -41,7 +43,10 @@ export const createPluginInstallStagingDir = (extensionsDir: string): string => 
 };
 
 export const cleanupPluginInstallStagingDir = async (stagingDir: string): Promise<void> => {
-  await fs.promises.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+  // The OpenClaw installer populates the staging dir with peer-dependency
+  // junctions into node_modules, so a recursive rm here would follow them out
+  // of the staging dir (see libs/removeDirTreeSafely).
+  await removeDirTreeSafelyAsync(stagingDir);
   await fs.promises.rmdir(path.dirname(stagingDir)).catch(() => {});
 };
 
@@ -100,7 +105,9 @@ export const publishStagedPluginDirectory = async (
           );
         }
       } else {
-        await fs.promises.rm(backupPath, { recursive: true, force: true }).catch(() => {});
+        // backupPath is a moved plugin directory and still carries its
+        // junctions — never recursive-rm it (see libs/removeDirTreeSafely).
+        await removeDirTreeSafelyAsync(backupPath);
         backupPath = null;
       }
     }
@@ -109,7 +116,9 @@ export const publishStagedPluginDirectory = async (
 
   if (backupPath) {
     try {
-      await fs.promises.rm(backupPath, { recursive: true, force: true });
+      // Same as above: the backup holds plugin junctions, unlink them rather
+      // than following them into the runtime.
+      await removeDirTreeSafelyAsync(backupPath);
     } catch (error) {
       console.warn(`[PluginManager] Failed to remove plugin install backup at ${backupPath}.`, error);
     }

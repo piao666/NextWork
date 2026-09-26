@@ -10,6 +10,7 @@ import {
   findThirdPartyExtensionsDir,
   listBundledOpenClawExtensionManifests,
 } from '../libs/openclawLocalExtensions';
+import { removeDirTreeSafelyAsync } from '../libs/removeDirTreeSafely';
 import {
   cleanupPluginInstallStagingDir,
   createPluginInstallStagingDir,
@@ -403,7 +404,12 @@ export class PluginManager {
     const pluginDir = path.join(extensionsDir, pluginId);
     try {
       if (fs.existsSync(pluginDir)) {
-        await fs.promises.rm(pluginDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 500 });
+        // Not fs.promises.rm(recursive): this directory carries a
+        // `node_modules/openclaw` junction pointing at the runtime root, so a
+        // recursive rm follows it and deletes the engine instead of the plugin
+        // — that is the "引擎入口文件缺失" users hit after uninstalling a
+        // plugin. See libs/removeDirTreeSafely.
+        await removeDirTreeSafelyAsync(pluginDir);
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -416,7 +422,8 @@ export class PluginManager {
       const statePluginDir = path.join(stateExtDir, pluginId);
       try {
         if (fs.existsSync(statePluginDir)) {
-          await fs.promises.rm(statePluginDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 500 });
+          // Same hazard as the pluginDir removal above: never follow links.
+          await removeDirTreeSafelyAsync(statePluginDir);
         }
       } catch {
         // Best-effort: state dir cleanup failure is non-fatal

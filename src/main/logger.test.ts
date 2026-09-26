@@ -15,7 +15,7 @@ import { test, expect } from 'vitest';
 // ---------------------------------------------------------------------------
 
 const LOG_RETENTION_DAYS = 7;
-const LOG_FILE_RE = /^main-\d{4}-\d{2}-\d{2}(\.old)?\.log$/;
+const LOG_FILE_RE = /^main-\d{4}-\d{2}-\d{2}(?:\.old|\.\d+)?\.log$/;
 
 type FileEntry = { name: string; mtimeMs: number };
 
@@ -67,6 +67,15 @@ test('pattern: matches normal daily log', () => {
 
 test('pattern: matches .old variant', () => {
   expect(LOG_FILE_RE.test('main-2026-03-19.old.log')).toBeTruthy();
+});
+
+test('pattern: matches numbered rotation variant', () => {
+  expect(LOG_FILE_RE.test('main-2026-03-19.1.log')).toBeTruthy();
+  expect(LOG_FILE_RE.test('main-2026-03-19.12.log')).toBeTruthy();
+});
+
+test('pattern: rejects a numbered .old compound', () => {
+  expect(LOG_FILE_RE.test('main-2026-03-19.1.old.log')).toBeFalsy();
 });
 
 test('pattern: matches oldest edge-case date', () => {

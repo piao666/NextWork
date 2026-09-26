@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 
 import { cpRecursiveSync } from '../fsCompat';
+import { removeDirTreeSafely, removeDirTreeSafelyAsync } from './removeDirTreeSafely';
 
 const LOCAL_EXTENSIONS_DIR = 'openclaw-extensions';
 const THIRD_PARTY_EXTENSIONS_DIR = 'third-party-extensions';
@@ -128,7 +129,7 @@ const copyExtensionDirCleanly = (sourceDir: string, targetDir: string): void => 
   if (samePath(sourceDir, targetDir)) {
     return;
   }
-  fs.rmSync(targetDir, { recursive: true, force: true });
+  removeDirTreeSafely(targetDir);
   cpRecursiveSync(sourceDir, targetDir, { force: true });
 };
 
@@ -867,7 +868,11 @@ export const syncBundledThirdPartyOpenClawExtensionsIntoThirdPartyDir = async ()
       }
       const sourcePluginDir = path.join(sourceDir, entry.name);
       const targetPluginDir = path.join(targetDir, entry.name);
-      await fs.promises.rm(targetPluginDir, { recursive: true, force: true });
+      // Never fs.promises.rm(recursive) here: the target plugin dir carries a
+      // `node_modules/openclaw` junction pointing back at the runtime root, so a
+      // recursive rm deletes the engine instead of the plugin (see
+      // removeDirTreeSafely for the 2026-09-26 incident).
+      await removeDirTreeSafelyAsync(targetPluginDir);
       await fs.promises.cp(sourcePluginDir, targetPluginDir, { recursive: true, force: true });
       copied.push(entry.name);
     }
@@ -1082,8 +1087,15 @@ export const cleanupStaleThirdPartyPluginsFromBundledDir = (
     for (const baseDir of staleDirs) {
       const staleDir = path.join(baseDir, id);
       try {
-        if (fs.statSync(staleDir).isDirectory()) {
-          fs.rmSync(staleDir, { recursive: true, force: true });
+        // lstat, not stat: a link here must be unlinked, never entered — a
+        // recursive rm would follow it out of this directory (see
+        // removeDirTreeSafely for the 2026-09-26 incident).
+        const stat = fs.lstatSync(staleDir);
+        if (stat.isSymbolicLink()) {
+          fs.unlinkSync(staleDir);
+          removed.push(id);
+        } else if (stat.isDirectory()) {
+          removeDirTreeSafely(staleDir);
           removed.push(id);
         }
       } catch {

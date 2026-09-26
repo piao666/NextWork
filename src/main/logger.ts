@@ -23,6 +23,52 @@ import { sanitizeLogArguments } from './libs/sanitizeForLog';
 const LOG_RETENTION_DAYS = 7;
 const LOG_MAX_SIZE = 80 * 1024 * 1024; // 80 MB
 
+/**
+ * Daily main logs plus their rotated archives, in one place so pruning and
+ * export agree on what counts as a log file. Accepts the legacy `.old.log`
+ * name because installs upgraded from older builds already have those on disk.
+ */
+export const LOG_FILE_RE = /^main-\d{4}-\d{2}-\d{2}(?:\.old|\.\d+)?\.log$/;
+
+/**
+ * Rotate the active log to the next free archive name instead of letting
+ * electron-log do it.
+ *
+ * electron-log's default (transports/file/index.js archiveLogFn) renames to a
+ * fixed `main-<date>.old.log` and, when that rename throws — the usual case on
+ * a user's machine, where AV or a sync client holds the file open — falls back
+ * to `file.crop(256 KB)`. Since this logger rotates on size *and* reuses one
+ * file name per calendar day, a machine writing >80 MB/day hits it repeatedly:
+ * the second rotation of the day overwrites the first archive, and any failed
+ * rename truncates 80 MB of diagnostics down to 256 KB — the "my logs were
+ * wiped" report. 2026-09-26: a user machine showed exactly that, and it cost us
+ * the evidence for two engine incidents on the same box.
+ *
+ * So: pick the first unused `main-<date>.<n>.log`, and if the rename fails,
+ * leave the file alone and keep appending. An oversized log is recoverable;
+ * a cropped one is not.
+ */
+function rotateLogWithoutDataLoss(file: { toString(): string }): void {
+  try {
+    const activePath = String(file);
+    const parsed = path.parse(activePath);
+    for (let index = 1; index < 1000; index += 1) {
+      const archivePath = path.join(parsed.dir, `${parsed.name}.${index}${parsed.ext}`);
+      try {
+        if (fs.existsSync(archivePath)) continue;
+        fs.renameSync(activePath, archivePath);
+      } catch {
+        // Deliberately no crop fallback: keep writing to the active file rather
+        // than discard what is already in it.
+      }
+      return;
+    }
+  } catch {
+    // Never throw: electron-log calls this synchronously from its write path,
+    // where escaping here would take logging down entirely.
+  }
+}
+
 /** Captured on first resolvePathFn call; used for pruning and export. */
 let _logDir: string | undefined;
 
@@ -49,6 +95,9 @@ export function initLogger(): void {
   log.transports.file.level = 'debug';
   log.transports.file.maxSize = LOG_MAX_SIZE;
   log.transports.file.format = '[{y}-{m}-{d} {h}:{i}:{s}.{ms}] [{level}] {text}';
+  // Take over rotation: never overwrite an archive, never crop on failure
+  // (see rotateLogWithoutDataLoss for the 2026-09-26 wiped-logs incident).
+  log.transports.file.archiveLogFn = (file) => rotateLogWithoutDataLoss(file);
 
   // Console transport config
   log.transports.console.level = 'debug';
@@ -111,7 +160,7 @@ function pruneOldLogs(): void {
   const cutoffMs = Date.now() - LOG_RETENTION_DAYS * 24 * 60 * 60 * 1000;
 
   for (const file of fs.readdirSync(dir)) {
-    if (!/^main-\d{4}-\d{2}-\d{2}(\.old)?\.log$/.test(file)) continue;
+    if (!LOG_FILE_RE.test(file)) continue;
     const filePath = path.join(dir, file);
     try {
       if (fs.statSync(filePath).mtimeMs < cutoffMs) {
@@ -141,7 +190,7 @@ export function getRecentMainLogEntries(): Array<{ archiveName: string; filePath
   const cutoffMs = Date.now() - LOG_RETENTION_DAYS * 24 * 60 * 60 * 1000;
 
   return fs.readdirSync(dir)
-    .filter((f) => /^main-\d{4}-\d{2}-\d{2}(\.old)?\.log$/.test(f))
+    .filter((f) => LOG_FILE_RE.test(f))
     .map((f) => ({ archiveName: f, filePath: path.join(dir, f) }))
     .filter(({ filePath }) => {
       try {
