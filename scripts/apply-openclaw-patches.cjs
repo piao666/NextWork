@@ -429,6 +429,39 @@ const v20260801StrongPatchValidators = {
       ],
     },
   ],
+  'openclaw-ask-user-cancel-ends-turn.patch': [
+    {
+      file: 'src/agents/tools/ask-user-tool.ts',
+      snippets: [
+        'The user dismissed the question without answering',
+        'No answer arrived; proceed with best judgment.',
+      ],
+      // `terminate: true` appears twice in this file (the prompt-delivery-failure
+      // branch has one too), and the dismissal note is worthless unless it sits
+      // INSIDE the cancelled branch: a partial revert that folded the note back
+      // into a shared ternary would restore "proceed with best judgment" for a
+      // dismissed card — exactly the 2026-09-26 regression. orderedSnippets pins
+      // the guard, the note, the terminate marker and the surviving fallback in
+      // that order.
+      orderedSnippets: [
+        'if (status === "cancelled") {',
+        'The user dismissed the question without answering',
+        'terminate: true,',
+        'No answer arrived; proceed with best judgment.',
+      ],
+    },
+    {
+      file: 'src/agents/tools/secrets-tool.ts',
+      snippets: ['The user dismissed the credential request without answering'],
+      // Same contract, same partial-revert risk as ask_user above.
+      orderedSnippets: [
+        'if (status === "cancelled") {',
+        'The user dismissed the credential request without answering',
+        'terminate: true,',
+        'No credential arrived; proceed with best judgment.',
+      ],
+    },
+  ],
   'openclaw-inbound-meta-hide-native-ids.patch': [
     {
       file: 'src/auto-reply/reply/inbound-meta.ts',

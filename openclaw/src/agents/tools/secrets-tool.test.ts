@@ -257,8 +257,8 @@ describe("secrets tool", () => {
     );
   });
 
-  it.each(["pending", "expired", "cancelled"] as const)(
-    "returns no_answer when a credential request is %s",
+  it.each(["pending", "expired"] as const)(
+    "returns no_answer without ending the turn when a credential request is %s",
     async (status) => {
       const gateway = gatewayStub(async (method, _options, params) => {
         if (method === "question.request") {
@@ -273,6 +273,8 @@ describe("secrets tool", () => {
       }).execute(`call-${status}`, { action: "request", name: "SERVICE_API_KEY", kind: "secret" });
 
       expect(result.details).toEqual({ status: "no_answer" });
+      // Not answered yet — the task must survive the wait.
+      expect((result as { terminate?: boolean }).terminate).not.toBe(true);
       expect(gateway.mock.mock.calls.some(([method]) => method === "secrets.store.list")).toBe(
         false,
       );
@@ -289,6 +291,31 @@ describe("secrets tool", () => {
       }
     },
   );
+
+  it("ends the turn when the user dismisses the credential request", async () => {
+    const gateway = gatewayStub(async (method, _options, params) => {
+      if (method === "question.request") {
+        return { id: params.id };
+      }
+      return { status: "cancelled" };
+    });
+
+    const result = await createSecretsTool({
+      sessionKey: "agent:main:dismissed",
+      gatewayCall: gateway.call,
+    }).execute("call-dismissed", { action: "request", name: "SERVICE_API_KEY", kind: "secret" });
+
+    // Guessing a credential is worse than guessing a style: end the turn.
+    expect(result).toMatchObject({
+      terminate: true,
+      details: { status: "no_answer" },
+      content: [
+        expect.objectContaining({
+          text: expect.stringMatching(/dismissed the credential request without answering/i),
+        }),
+      ],
+    });
+  });
 
   it.each([
     { boundary: "wait timeout", marker: "stored", abort: false },

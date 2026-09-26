@@ -475,3 +475,52 @@ catalog 桥接本就可能丢契约。落地效果是 `shouldCatalogTool` 返回
 
 **已知限制**：插件 `AskUserQuestion` **本次没有**加 `catalogMode`。两个功能重叠的工具同时直出
 会互相干扰（且 schema 不同），是否也直出留待真机验证后再定。
+
+### 关闭卡片 = 终止本轮：`no_answer` 曾经等于「请自便」（0926）
+
+工具能出卡片之后暴露的下一层：**用户把卡片关掉，模型自己拍板把活干完了**。
+
+真机证据（同一句「帮我做个ppt，介绍中秋月饼得」）：模型读 `pptx` 的 `SKILL.md` → 调 `ask_user`
+弹卡片 → 用户**直接关闭** → 模型自述「用户取消了提问，那我需要根据最佳判断来决定」→ 自定
+7 页 / 传统中式 / 深红金配色 → 开始写 `slide1.html`、`slide2.html`。任务**没有停**。
+
+**链路**（关闭卡片为什么等于「继续」）：
+
+```
+卡片 X 按钮  CoworkQuestionWizard.tsx handleDeny
+  → { behavior: 'deny' }                          （不带 resolvedBy）
+  → openclawRuntimeAdapter.resolveNativeQuestion  else 分支
+  → gateway question.resolve { id, cancel: true }
+  → question-manager.cancel() → status "cancelled"
+  → ask-user-tool.ts finishWait → noAnswerResult("cancelled")
+  → 文案 "The question was cancelled; proceed with best judgment."   ← 病灶
+```
+
+`noAnswerResult` 把 `cancelled` 和 `pending`（等待超时）/ `expired`（过期）归为一类，都让模型
+「按最佳判断继续」。但取消是**用户说了话**，超时只是**用户还没答**——前者必须停，后者必须活。
+
+**修法**（本补丁 `openclaw-ask-user-cancel-ends-turn.patch`）：只改 `cancelled` 分支——
+
+1. 文案改成明确的停止指令（「不要假设答案、不要继续任务、用一句话收尾并等用户下次发言」）；
+2. 附 `terminate: true`。这是 runner 的**有意终止**标记（`incomplete-turn-recovery.ts` 的
+   `intentionalTermination`），本轮就此结算，不触发续跑。既有的 prompt-delivery-failed 分支
+   （`ask-user-tool.ts:694` 附近）早有同样的用法，本次是照它对齐。
+
+**`pending` / `expired` 不动**——超时或过期不是「不」，掐掉任务比继续更糟。
+
+**同类出口一并过闸**：
+
+- `secrets-tool.ts` 的 `noSecretAnswerResult` 有逐字相同的问题（凭证卡片被关 → 「proceed with
+  best judgment」）。猜一个凭证比猜一个配色更糟，同样只在 `cancelled` 分支终止。
+- 插件链路的 `openclaw-extensions/ask-user-question/index.ts`（**不在 vendored 树内，直接改源码，
+  不需要 patch**）：`behavior === 'deny'` 时返回的是删除确认时代的遗留文案 "User denied the
+  operation."，且没有终止标记。改成同一条停止文案 + `terminate: true`（工具结果上的 `terminate`
+  由 `embedded-agent-subscribe.handlers.tools.completion.ts` 以 duck-typing 读取，插件结果同样
+  生效）。
+
+**注意**：`terminate` 要被 runner 认作「有意终止」，要求**该批工具调用全部**带这个标记
+（`incomplete-turn-recovery.ts` 的 `every(...)`）。模型把 `ask_user` 与别的工具放在同一批里调时
+不成立——真机上 `ask_user` 单独成批，故实际命中。
+
+**仍未解**：卡片关闭后 app 侧只负责让卡片消失，本轮状态由引擎结算；用户看到的是一句收尾话 +
+会话回到等待态，与「已停止」按钮的语义尚未统一。

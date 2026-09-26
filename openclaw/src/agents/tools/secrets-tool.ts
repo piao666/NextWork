@@ -144,11 +144,22 @@ export function normalizeSecretsRequestParams(value: unknown): NormalizedSecrets
 
 function noSecretAnswerResult(status: "pending" | "expired" | "cancelled") {
   const details = { status: "no_answer" as const };
-  const note =
-    status === "cancelled"
-      ? "The credential request was cancelled; proceed with best judgment."
-      : "No credential arrived; proceed with best judgment.";
-  return textResult(`${note}\n\n${JSON.stringify(details, null, 2)}`, details);
+  if (status === "cancelled") {
+    // Same contract as ask_user: a dismissed card means "stop", not "invent a
+    // credential". Proceeding on best judgment here is worse than for a plain
+    // question — the model would guess a secret or silently drop the user's
+    // chosen provider. `terminate: true` is the runner's intentional-termination
+    // marker, so the turn settles instead of continuing. Timeout/expiry keep the
+    // old wording: those mean the user has not answered yet, not "no".
+    return {
+      ...textResult(
+        `The user dismissed the credential request without answering. Do not guess a credential and do not continue the task; close the turn with one short line and wait for the user's next message.\n\n${JSON.stringify(details, null, 2)}`,
+        details,
+      ),
+      terminate: true,
+    };
+  }
+  return textResult(`No credential arrived; proceed with best judgment.\n\n${JSON.stringify(details, null, 2)}`, details);
 }
 
 async function fetchSecretStore(gatewayCall: GatewayQuestionCall, signal?: AbortSignal) {

@@ -413,11 +413,28 @@ function answeredResult(questions: readonly QuestionRequestQuestion[], answers: 
 
 function noAnswerResult(status: Exclude<QuestionWaitAnswerResult["status"], "answered">) {
   const payload = { status: "no_answer" as const };
-  const note =
-    status === "cancelled"
-      ? "The question was cancelled; proceed with best judgment."
-      : "No answer arrived; proceed with best judgment.";
-  return textResult(`${note}\n\n${JSON.stringify(payload, null, 2)}`, payload);
+  if (status === "cancelled") {
+    // Dismissing the question is an answer of its own: "not now, stop". Telling
+    // the model to proceed with best judgment turned that into a license to
+    // choose the very values the question existed to settle — on 2026-09-26 a
+    // user closed the style card and the run went on to author all seven
+    // slides anyway. `terminate: true` is the runner's intentional-termination
+    // marker (see embedded-agent-runner incomplete-turn-recovery), so the turn
+    // settles here instead of continuing on invented defaults. Only the
+    // cancelled branch terminates: a wait timeout or expiry is the user simply
+    // not having answered yet, which must not kill the task.
+    return {
+      ...textResult(
+        `The user dismissed the question without answering. Do not assume an answer and do not continue the task; close the turn with one short line and wait for the user's next message.\n\n${JSON.stringify(payload, null, 2)}`,
+        payload,
+      ),
+      terminate: true,
+    };
+  }
+  return textResult(
+    `No answer arrived; proceed with best judgment.\n\n${JSON.stringify(payload, null, 2)}`,
+    payload,
+  );
 }
 
 async function waitForPromptDelivery(

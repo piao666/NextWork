@@ -150,7 +150,6 @@ import ComposeIcon from '../icons/ComposeIcon';
 import FileTypeIcon from '../icons/fileTypes/FileTypeIcon';
 import SidebarToggleIcon from '../icons/SidebarToggleIcon';
 import SubagentIcon from '../icons/SubagentIcon';
-import TaskPauseIcon from '../icons/TaskPauseIcon';
 import MarkdownContent from '../MarkdownContent';
 import type { AgentSelectorOption } from './AgentContextAvatar';
 import AssistantTurnBlock, { ContextCompactionDivider } from './AssistantTurnBlock';
@@ -1476,13 +1475,34 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     return coworkService.respondToPermission(requestId, result);
   }, [debugPermission, setDebugPermissionKind]);
 
+  const sessionIdForQuestionStop = currentSession?.id;
+
   const handleQuestionPermissionResponse = useCallback(
-    async (result: CoworkPermissionResult) => (
-      questionPermission
-        ? respondToPendingInteraction(questionPermission.requestId, result)
-        : false
-    ),
-    [questionPermission, respondToPendingInteraction],
+    async (result: CoworkPermissionResult) => {
+      if (!questionPermission) return false;
+      const responded = await respondToPendingInteraction(questionPermission.requestId, result);
+      // 关闭提问卡片 = 用户不想回答 = 本轮到此为止。
+      //
+      // 引擎侧已经这么认了：ask_user 的 cancelled 分支带 terminate（见
+      // scripts/patches/v2026.8.1/openclaw-ask-user-cancel-ends-turn.patch），模型
+      // 不会再自己拍板把活干完。但那条路径仍放模型说一句收尾，界面上的活动占位也要
+      // 等 run 结束事件才落——用户看到的是「卡片没了、任务还挂着」。这里补一刀
+      // stopSession，把「关闭卡片」变成字面意义的立即中止，顺带把「正在处理工具结果」
+      // 那类占位收干净（stopSession 会落 Completed 活动并置会话为 idle）。
+      //
+      // 只对提问卡片做：权限卡片的 deny 是「这一次操作别做」，模型换个方式继续即可，
+      // 停掉整轮是另一回事。样式调试的假请求同样排除——它没有真实的引擎挂起项。
+      if (
+        responded
+        && !debugPermission
+        && sessionIdForQuestionStop
+        && result.behavior === 'deny'
+      ) {
+        await coworkService.stopSession(sessionIdForQuestionStop);
+      }
+      return responded;
+    },
+    [questionPermission, respondToPendingInteraction, debugPermission, sessionIdForQuestionStop],
   );
 
   const handleInlinePermissionResponse = useCallback(
@@ -6386,23 +6406,6 @@ if (isAgentBrowserPreviewTabOpen) {
                   onConfirm={() => { void handleConfirmPlan(planConfirmationMessageId); }}
                   onAdjust={() => handleAdjustPlan(planConfirmationMessageId)}
                 />
-              )}
-              {/* 逃生口：浮层时代权限卡可以「最小化」退回输入框，内联后没有那条路。
-                  会话还在跑（流式 / 上下文压缩 / subagent）时留一个停止入口，否则
-                  用户只能干等引擎跑到停。样式调试态不显示（假会话没有可停的东西）。 */}
-              {isSessionBusy && !debugActive && (
-                <div className="mt-2 flex items-center justify-end">
-                  <button
-                    type="button"
-                    onClick={() => { void Promise.resolve(onStop()).catch(() => {}); }}
-                    className="inline-flex items-center gap-1.5 rounded-full px-2 py-1 text-[13px] font-medium leading-5 text-secondary transition-colors hover:text-foreground"
-                    aria-label={i18nService.t('stop')}
-                    title={i18nService.t('stop')}
-                  >
-                    <TaskPauseIcon className="h-4 w-4" aria-hidden="true" />
-                    {i18nService.t('stop')}
-                  </button>
-                </div>
               )}
             </div>
           )}

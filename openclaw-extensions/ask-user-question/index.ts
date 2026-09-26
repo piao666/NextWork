@@ -177,8 +177,23 @@ const plugin = {
           const response = await askUser(config, { ...input, sessionKey });
 
           if (response.behavior === 'deny') {
+            // Dismissing the card is an answer of its own: "not now, stop".
+            // The old wording ("User denied the operation.") read as a step-level
+            // hiccup and the run kept going on invented defaults — the same hole
+            // the built-in ask_user had (2026-09-26: a user closed the style card
+            // and seven slides were authored anyway). `terminate` rides the tool
+            // result as a plain field (the completion handler duck-types it), so
+            // the runner settles the turn instead of continuing. A 120s timeout
+            // lands here too: nobody at the keyboard also means "wait for me",
+            // not "pick something".
             return {
-              content: [{ type: 'text', text: 'User denied the operation.' }],
+              content: [
+                {
+                  type: 'text',
+                  text: "The user dismissed the question without answering. Do not assume an answer and do not continue the task; close the turn with one short line and wait for the user's next message.",
+                },
+              ],
+              terminate: true,
             };
           }
 

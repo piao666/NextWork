@@ -1,0 +1,182 @@
+diff --git a/src/agents/tools/ask-user-tool.test.ts b/src/agents/tools/ask-user-tool.test.ts
+index de49f314f..23222f9aa 100644
+--- a/src/agents/tools/ask-user-tool.test.ts
++++ b/src/agents/tools/ask-user-tool.test.ts
+@@ -346,8 +346,7 @@ describe("ask_user execution", () => {
+   it.each([
+     ["expired", "No answer arrived"],
+     ["pending", "No answer arrived"],
+-    ["cancelled", "question was cancelled"],
+-  ] as const)("maps %s to no_answer", async (status, text) => {
++  ] as const)("maps %s to no_answer without ending the turn", async (status, text) => {
+     const gateway = gatewayStub(async (method, _opts, params) =>
+       method === "question.request" ? { id: params.id } : { status },
+     );
+@@ -359,6 +358,8 @@ describe("ask_user execution", () => {
+ 
+     expect(result.details).toEqual({ status: "no_answer" });
+     expect(result.content[0]).toMatchObject({ text: expect.stringContaining(text) });
++    // A timeout or an expiry means "not answered yet", not "no" — the task must survive.
++    expect((result as { terminate?: boolean }).terminate).not.toBe(true);
+     if (status === "pending") {
+       expect(gateway.mock).toHaveBeenCalledWith(
+         "question.resolve",
+@@ -368,6 +369,32 @@ describe("ask_user execution", () => {
+     }
+   });
+ 
++  it("ends the turn when the user dismisses the question", async () => {
++    const gateway = gatewayStub(async (method, _opts, params) =>
++      method === "question.request" ? { id: params.id } : { status: "cancelled" },
++    );
++    const result = await createAskUserTool({
++      sessionKey: "agent:main:dismissed",
++      gatewayCall: gateway.call,
++    }).execute("call-dismissed", validArgs);
++
++    // Dismissing is an answer of its own; without `terminate` the model reads the
++    // cancellation as permission to pick the very defaults the card existed to
++    // settle (2026-09-26: a user closed the style card, seven slides got authored).
++    expect(result).toMatchObject({
++      terminate: true,
++      details: { status: "no_answer" },
++      content: [
++        expect.objectContaining({
++          text: expect.stringMatching(/dismissed the question without answering/i),
++        }),
++      ],
++    });
++    expect(result.content[0]).toMatchObject({
++      text: expect.stringContaining("do not continue the task"),
++    });
++  });
++
+   it("rejects a second pending question in the same session", async () => {
+     let finishWait: ((value: unknown) => void) | undefined;
+     const gateway = gatewayStub(async (method, _opts, params) => {
+diff --git a/src/agents/tools/ask-user-tool.ts b/src/agents/tools/ask-user-tool.ts
+index 01e555e19..bea5beefa 100644
+--- a/src/agents/tools/ask-user-tool.ts
++++ b/src/agents/tools/ask-user-tool.ts
+@@ -413,11 +413,28 @@ function answeredResult(questions: readonly QuestionRequestQuestion[], answers:
+ 
+ function noAnswerResult(status: Exclude<QuestionWaitAnswerResult["status"], "answered">) {
+   const payload = { status: "no_answer" as const };
+-  const note =
+-    status === "cancelled"
+-      ? "The question was cancelled; proceed with best judgment."
+-      : "No answer arrived; proceed with best judgment.";
+-  return textResult(`${note}\n\n${JSON.stringify(payload, null, 2)}`, payload);
++  if (status === "cancelled") {
++    // Dismissing the question is an answer of its own: "not now, stop". Telling
++    // the model to proceed with best judgment turned that into a license to
++    // choose the very values the question existed to settle — on 2026-09-26 a
++    // user closed the style card and the run went on to author all seven
++    // slides anyway. `terminate: true` is the runner's intentional-termination
++    // marker (see embedded-agent-runner incomplete-turn-recovery), so the turn
++    // settles here instead of continuing on invented defaults. Only the
++    // cancelled branch terminates: a wait timeout or expiry is the user simply
++    // not having answered yet, which must not kill the task.
++    return {
++      ...textResult(
++        `The user dismissed the question without answering. Do not assume an answer and do not continue the task; close the turn with one short line and wait for the user's next message.\n\n${JSON.stringify(payload, null, 2)}`,
++        payload,
++      ),
++      terminate: true,
++    };
++  }
++  return textResult(
++    `No answer arrived; proceed with best judgment.\n\n${JSON.stringify(payload, null, 2)}`,
++    payload,
++  );
+ }
+ 
+ async function waitForPromptDelivery(
+diff --git a/src/agents/tools/secrets-tool.test.ts b/src/agents/tools/secrets-tool.test.ts
+index 7928e0e3a..a9383d1e3 100644
+--- a/src/agents/tools/secrets-tool.test.ts
++++ b/src/agents/tools/secrets-tool.test.ts
+@@ -257,8 +257,8 @@ describe("secrets tool", () => {
+     );
+   });
+ 
+-  it.each(["pending", "expired", "cancelled"] as const)(
+-    "returns no_answer when a credential request is %s",
++  it.each(["pending", "expired"] as const)(
++    "returns no_answer without ending the turn when a credential request is %s",
+     async (status) => {
+       const gateway = gatewayStub(async (method, _options, params) => {
+         if (method === "question.request") {
+@@ -273,6 +273,8 @@ describe("secrets tool", () => {
+       }).execute(`call-${status}`, { action: "request", name: "SERVICE_API_KEY", kind: "secret" });
+ 
+       expect(result.details).toEqual({ status: "no_answer" });
++      // Not answered yet — the task must survive the wait.
++      expect((result as { terminate?: boolean }).terminate).not.toBe(true);
+       expect(gateway.mock.mock.calls.some(([method]) => method === "secrets.store.list")).toBe(
+         false,
+       );
+@@ -290,6 +292,31 @@ describe("secrets tool", () => {
+     },
+   );
+ 
++  it("ends the turn when the user dismisses the credential request", async () => {
++    const gateway = gatewayStub(async (method, _options, params) => {
++      if (method === "question.request") {
++        return { id: params.id };
++      }
++      return { status: "cancelled" };
++    });
++
++    const result = await createSecretsTool({
++      sessionKey: "agent:main:dismissed",
++      gatewayCall: gateway.call,
++    }).execute("call-dismissed", { action: "request", name: "SERVICE_API_KEY", kind: "secret" });
++
++    // Guessing a credential is worse than guessing a style: end the turn.
++    expect(result).toMatchObject({
++      terminate: true,
++      details: { status: "no_answer" },
++      content: [
++        expect.objectContaining({
++          text: expect.stringMatching(/dismissed the credential request without answering/i),
++        }),
++      ],
++    });
++  });
++
+   it.each([
+     { boundary: "wait timeout", marker: "stored", abort: false },
+     { boundary: "delivery failure", marker: "stored", abort: false },
+diff --git a/src/agents/tools/secrets-tool.ts b/src/agents/tools/secrets-tool.ts
+index db823a8cd..ed60db0ba 100644
+--- a/src/agents/tools/secrets-tool.ts
++++ b/src/agents/tools/secrets-tool.ts
+@@ -144,11 +144,22 @@ export function normalizeSecretsRequestParams(value: unknown): NormalizedSecrets
+ 
+ function noSecretAnswerResult(status: "pending" | "expired" | "cancelled") {
+   const details = { status: "no_answer" as const };
+-  const note =
+-    status === "cancelled"
+-      ? "The credential request was cancelled; proceed with best judgment."
+-      : "No credential arrived; proceed with best judgment.";
+-  return textResult(`${note}\n\n${JSON.stringify(details, null, 2)}`, details);
++  if (status === "cancelled") {
++    // Same contract as ask_user: a dismissed card means "stop", not "invent a
++    // credential". Proceeding on best judgment here is worse than for a plain
++    // question — the model would guess a secret or silently drop the user's
++    // chosen provider. `terminate: true` is the runner's intentional-termination
++    // marker, so the turn settles instead of continuing. Timeout/expiry keep the
++    // old wording: those mean the user has not answered yet, not "no".
++    return {
++      ...textResult(
++        `The user dismissed the credential request without answering. Do not guess a credential and do not continue the task; close the turn with one short line and wait for the user's next message.\n\n${JSON.stringify(details, null, 2)}`,
++        details,
++      ),
++      terminate: true,
++    };
++  }
++  return textResult(`No credential arrived; proceed with best judgment.\n\n${JSON.stringify(details, null, 2)}`, details);
+ }
+ 
+ async function fetchSecretStore(gatewayCall: GatewayQuestionCall, signal?: AbortSignal) {

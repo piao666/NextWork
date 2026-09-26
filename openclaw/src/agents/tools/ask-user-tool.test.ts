@@ -346,8 +346,7 @@ describe("ask_user execution", () => {
   it.each([
     ["expired", "No answer arrived"],
     ["pending", "No answer arrived"],
-    ["cancelled", "question was cancelled"],
-  ] as const)("maps %s to no_answer", async (status, text) => {
+  ] as const)("maps %s to no_answer without ending the turn", async (status, text) => {
     const gateway = gatewayStub(async (method, _opts, params) =>
       method === "question.request" ? { id: params.id } : { status },
     );
@@ -359,6 +358,8 @@ describe("ask_user execution", () => {
 
     expect(result.details).toEqual({ status: "no_answer" });
     expect(result.content[0]).toMatchObject({ text: expect.stringContaining(text) });
+    // A timeout or an expiry means "not answered yet", not "no" — the task must survive.
+    expect((result as { terminate?: boolean }).terminate).not.toBe(true);
     if (status === "pending") {
       expect(gateway.mock).toHaveBeenCalledWith(
         "question.resolve",
@@ -366,6 +367,32 @@ describe("ask_user execution", () => {
         { id: questionId, cancel: true, resolvedBy: "wait-timeout" },
       );
     }
+  });
+
+  it("ends the turn when the user dismisses the question", async () => {
+    const gateway = gatewayStub(async (method, _opts, params) =>
+      method === "question.request" ? { id: params.id } : { status: "cancelled" },
+    );
+    const result = await createAskUserTool({
+      sessionKey: "agent:main:dismissed",
+      gatewayCall: gateway.call,
+    }).execute("call-dismissed", validArgs);
+
+    // Dismissing is an answer of its own; without `terminate` the model reads the
+    // cancellation as permission to pick the very defaults the card existed to
+    // settle (2026-09-26: a user closed the style card, seven slides got authored).
+    expect(result).toMatchObject({
+      terminate: true,
+      details: { status: "no_answer" },
+      content: [
+        expect.objectContaining({
+          text: expect.stringMatching(/dismissed the question without answering/i),
+        }),
+      ],
+    });
+    expect(result.content[0]).toMatchObject({
+      text: expect.stringContaining("do not continue the task"),
+    });
   });
 
   it("rejects a second pending question in the same session", async () => {
