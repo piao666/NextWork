@@ -413,6 +413,22 @@ const legacyStrongPatchValidators = {
 };
 
 const v20260801StrongPatchValidators = {
+  'openclaw-ask-user-direct-only.patch': [
+    {
+      file: 'src/agents/tools/ask-user-tool.ts',
+      snippets: ['catalogMode: "direct-only"'],
+      // That marker also exists in six other tool files (computer / view_image /
+      // structured_output / sessions_yield / heartbeat_respond / system_agent), so
+      // the existence check alone is weak. orderedSnippets pins it inside THIS
+      // factory's return object, between `parameters` and `execute`.
+      orderedSnippets: [
+        'description: describeAskUserTool(),',
+        'parameters: AskUserToolSchema,',
+        'catalogMode: "direct-only",',
+        'execute: async (toolCallId, args, signal) => {',
+      ],
+    },
+  ],
   'openclaw-inbound-meta-hide-native-ids.patch': [
     {
       file: 'src/auto-reply/reply/inbound-meta.ts',

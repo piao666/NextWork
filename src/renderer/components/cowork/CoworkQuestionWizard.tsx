@@ -569,7 +569,7 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
                     <button
                       type="button"
                       onClick={() => handleSelectOption(currentQuestion, option.label)}
-                      className={`group flex h-11 w-full items-center gap-3 p-2.5 text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 ${
+                      className={`group flex min-h-11 w-full items-center gap-3 p-2.5 text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 ${
                         isSelected
                           ? 'rounded-lg bg-primary/10'
                           : 'hover:rounded-lg hover:bg-surface-raised'

@@ -303,8 +303,8 @@ Invalid arguments for tool "openclaw:core:ask_user": questions: must be array.
 raw_params={"id":"ask_user","questions":"[{\"id\": \"survey_topic\", ...
 ```
 
-模型重试若干次（含改试 `AskUserQuestion`，报错同源——两者是同一个工具的两个名字）后放弃，
-退回纯文本反问。
+模型重试若干次（含改试 `AskUserQuestion`；两者报错同源，但**并不是**同一个工具，见下文
+「两者的真实差异」）后放弃，退回纯文本反问。
 
 **修法**（`src/agents/tool-search-runtime.ts`）：`assertCatalogInputMatchesSchema` 抛错前加
 一次宽容尝试——`relaxStringifiedJsonArguments` 只对「schema 期望 array/object、当前值是
@@ -352,3 +352,126 @@ patch**：锚点不唯一即 exit 1、已含 helper 名则 no-op、`--dry-run` �
 
 **落盘方式**：与 `openclaw-edit-noop-no-terminate.patch` 同一惯例——补丁本体 +
 `openclaw/src/agents/tool-search-runtime.ts` 一起提交（不做 skip-worktree）。
+
+## `ask_user` 的可见性：第三层根因（0926）
+
+上面 0924 那节把「卡片退化成纯文本」归到**参数校验**，并配套改了提示词。两层修完后用户
+仍在 0.3.4 上遇到同一症状（「帮我做一个ppt，介绍中秋节月饼」→ 模型列了 6 个风格的纯文本
+反问，没有卡片）。实测下来还有**第三层：工具可见性**。
+
+**根因**：`ask_user` 从来没进过发给模型的 tools 数组。desktop 把 `tools.toolSearch.mode`
+钉成 `directory`，且 `forceDirectMessageTool` 恒为 false ⇒ `directToolNames` 为空
+（`src/agents/tool-surface-plan.ts`）；`ask_user` 的 family 是 `"openclaw"`，不满足
+`isCoreCodingSurfaceToolName` 只认的 `base-coding` / `shell` ⇒ `isDirectVisibleCatalogTool`
+恒 false（`src/agents/tool-search-catalog.ts`）。于是它只进 catalog、不进 `visible`，模型
+必须走 `tool_search` → `tool_describe` → `tool_call` 三步才能触达。弱模型走到一半放弃。
+
+**两条佐证**：
+
+1. 目录渲染把描述**截到 180 字符**（`src/agents/tool-search-directory.ts` 的
+   `compactDirectoryDescription`）。`describeAskUserTool()`（`tool-description-presets.ts`）
+   全文 8 句，截断后模型看到的信息里**「Put every selectable choice in `options`」被整句切
+   掉**——而这正是「选项要放进 options 才会渲染成卡片」的唯一直接指令。
+2. 插件 `AskUserQuestion` 的描述（`openclaw-extensions/ask-user-question/index.ts`）还是
+   删除确认时代的遗留：「Use this tool BEFORE executing any delete operation… Do NOT use
+   this tool for non-delete commands.」它也进目录，截断后剩下的是「删除确认器」语义。
+
+**修法**（本补丁 `openclaw-ask-user-direct-only.patch`）：给 `createAskUserTool` 的返回对象加
+`catalogMode: "direct-only"`。这是引擎既有范式（`computer` / `view_image` /
+`structured_output` / `sessions_yield` / `heartbeat_respond` / `system_agent` 共 6 处），字段
+注释原话是 *"Keep this tool model-visible; hidden catalog bridges cannot preserve its result
+contract."*——语义精确对上：`ask_user` 的执行依赖进程内的 `askUserQuestions` registry，走
+catalog 桥接本就可能丢契约。落地效果是 `shouldCatalogTool` 返回 false ⇒ 不进目录 ⇒ 直接进
+`visible`，**完整 schema 与未经截断的完整描述**都到模型面前。
+
+### 两者的真实差异（纠正上一节的断言）
+
+0924 那节写的「两者是同一个工具的两个名字」是**错的**，实测 schema 不同：
+
+| | 内置 `ask_user` | 插件 `AskUserQuestion` |
+|---|---|---|
+| `questions` 上限 | **3** | **4** |
+| `id` 字段 | **必填**（`^[a-z][a-z0-9_]*$`） | 无此字段 |
+| `header` | 必填 | 可选 |
+| `additionalProperties` | **false**（严格） | — |
+| `timeoutSeconds` | 有 | 无 |
+
+内置 schema 是 `additionalProperties: false` 的严格对象，**按插件形状传参会硬拒**。这个错误
+认知会误导后续维护者继续往「参数校验」方向修，所以在此纠正。
+
+**配套（app 侧，不在本补丁内）**：
+
+- `src/main/libs/agentEngine/turnCapabilityPrompt.ts` 的 `ASK_USER_INTERACTION_PROMPT`：
+  「先 `tool_describe` 再 `tool_call`」的两步指引对直出后的新引擎已不成立，改成先直接调用、
+  仅在延迟目录下才回退两步（已发布的旧引擎仍是 deferred，两种措辞都要对）。
+- 插件 `AskUserQuestion` 的描述改成通用提问语义，并把「把选项放进 `options` → 卡片」这句放进
+  **第一句**——它同样受 180 字符截断约束。
+- `ASK_USER_INTERACTION_PROMPT` 补「混合缺失项」规则，见下节。
+
+### 真机验证与第四层：`options` 必填导致「混合缺失项」退回纯文本（0926）
+
+直出修复在 dev 真机上**已经生效**，两条日志证据：
+
+| 轮次 | 输入 | 结果 |
+| --- | --- | --- |
+| 15:43:58 | （多步任务，中途遇到纯可枚举的决策点） | `embedded run tool start: tool=ask_user`（**直接调用**，非 `tool_call` 包装），104 秒后 `question.waitAnswer` + `human_input_resolved` = 卡片弹出并被点选 ✅ |
+| 16:01:21 | 「帮我把这个通知发出去」 | 整轮仅 1 次 `model-fetch`、**0 次 tool start**，4 秒输出纯文本「请告诉我：通知的具体内容是什么？要发到哪里？（钉钉群、邮件、或其他渠道）」 ❌ |
+
+两轮跑的是同一份 bundle（`vendor/openclaw-runtime/win-x64/gateway-bundle.mjs`，mtime 15:14:13，
+含 `catalogMode:"direct-only"`；之后每次 launcher 日志都是 `bundle size=30.5MB` 与之吻合），
+所以**不是可见性问题**。
+
+**第四层根因是 `options` 必填**。`AskUserToolSchema`（`ask-user-tool.ts:46-60`）里 `options` 是
+`{ minItems: 2, maxItems: 4 }` 且**没有 `Type.Optional`**，question 的 description 原话就是
+*"Single-sentence question only. Put all selectable choices in options."* —— 这个工具从 schema
+上**问不了任何自由输入型问题**。
+
+于是「发通知」这种「既缺内容（自由输入）、又缺渠道（可枚举）」的混合场景，模型没法用一次
+`ask_user` 表达，就整组退回纯文本（并连带违反「不要把选项写进正文」「不要自造『其他』选项」
+两条禁令）。提示词原先把「可枚举 → 工具」与「不可枚举 → 纯文本」拆成两条独立规则，
+**没有覆盖两者同时出现**的情况。
+
+**修法（app 侧）**：`ASK_USER_INTERACTION_PROMPT` 增加一条混合场景规则——可枚举的那部分必须走
+提问工具，自由输入的那部分在正文里一并问或等选项卡答复后再追问；不能因为有一项做不成选项就
+把整组退回纯文本。
+
+**已知限制**：schema 层的「自由输入」能力（`options` 可选 + 卡片带输入框）本次未动，那会牵连
+`AskUserQuestion` 卡片渲染与 UI 组件，留待接口设计后再做。
+
+### 卡片的触发权：模型的「可默认」豁免（0926）
+
+即使工具已直出、schema 与提示词都就位，卡片仍可能不出现——因为**模型可以选择不问**。
+
+真机证据（同一句「帮我做一个ppt，介绍中秋月饼」）：
+
+| 版本 | 模型行为 | 结果 |
+| --- | --- | --- |
+| 0.3.4（工具未直出） | 纯文本「请确认使用的风格」+ 列 6 个风格 | 无卡片，但它**想**问 |
+| dev（工具已直出） | 读 `pptx` 技能 → 写脚本 → 生成 7 页 PPT（16:13:11–16:16:24，3m13s，日志全程 `read`/`write`/`exec`/`edit`） | **零提问**，`ask_user` 调用次数 0 |
+
+两处提示词的门槛都不够严：
+
+- `resources/SYSTEM_PROMPT.md`：只在缺失项「会**实质阻碍任务继续**」时才提问——PPT 风格不阻碍
+  任务继续（模型能默认），所以被放过。
+- `turnCapabilityPrompt.ts` 的 `ASK_USER_INTERACTION_PROMPT`：写的是「会实质改变交付结果」，但同段
+  末尾紧跟一句「**能按惯例安全默认时直接推进，也不要问**」，正好把前面的「必须问」架空——模型
+  借这个豁免直接开干。
+
+**修法（app 侧，两处一起）**：
+
+1. `ASK_USER_INTERACTION_PROMPT` 明确「能按惯例安全默认」**只适用于有公认唯一答案的维度**
+   （技术格式、接口约定、行业惯例）；外观风格、配色、输出格式、篇幅页数这类**没有唯一默认值、
+   定稿后再改等于整份返工**的维度不在其列，必须先问。
+2. `SYSTEM_PROMPT.md` 的门槛从「会实质阻碍任务继续」改成「会实质改变交付结果」，并补上
+   「外观风格、输出格式、篇幅这类无唯一默认值、改起来要返工的维度必须先问」。
+
+⚠️ **`SYSTEM_PROMPT.md` 有字符数契约**：`tests/promptContent.test.ts:29` 断言
+`core.length <= 1500`（`core` = 整个 `resources/SYSTEM_PROMPT.md`）。本次改动前 1428、改后 1463，
+**余量只剩 37 字符**——后续再加字必须先删等量内容，或与维护者确认放宽阈值。
+
+**仍未解**：`pptx` 这类技能链本身可能也在推「直接做完」——命中技能时模型会读 `SKILL.md` 并按
+其流程执行，而该流程里没有「先问风格」这一步。技能文件是商店下游副本（见 `AGENTS.md`），
+改它会被打回，故本次未动。
+
+**已知限制**：插件 `AskUserQuestion` **本次没有**加 `catalogMode`。两个功能重叠的工具同时直出
+会互相干扰（且 schema 不同），是否也直出留待真机验证后再定。

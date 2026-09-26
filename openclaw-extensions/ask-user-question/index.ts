@@ -155,12 +155,14 @@ const plugin = {
       return {
         name: 'AskUserQuestion',
         label: 'Ask User Question',
+        // The first sentence must survive the tool-search directory's 180-char
+        // description clip (openclaw tool-search-directory.ts): it carries the one
+        // instruction that makes a clarification render as a selectable card.
         description: [
-        'Ask the user a question with predefined options and wait for their response.',
-        'Use this tool BEFORE executing any delete operation (rm, trash, rmdir, unlink, git clean).',
-        'The user will see a confirmation dialog with the options you provide.',
-        'Do NOT use this tool for non-delete commands.',
-      ].join(' '),
+          'Ask the user a question and wait for their answer. Put every selectable choice in `options`; the desktop app renders those options as a selectable card.',
+          "Use it when a required choice is genuinely the user's and enumerable (2-4 items).",
+          'Set `multiSelect` only when the user may pick several at once; do not add an "Other" option.',
+        ].join(' '),
       parameters: AskUserQuestionSchema,
       async execute(_id: string, params: unknown) {
         const input = params as AskUserInput;
