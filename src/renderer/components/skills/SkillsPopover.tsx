@@ -21,6 +21,8 @@ interface SkillsPopoverProps {
   anchorRef: React.RefObject<HTMLElement>;
   asSubmenu?: boolean;
   autoFocusSearch?: boolean;
+  /** Keep the input picker grouped with official skills first. */
+  officialFirst?: boolean;
   onMouseEnter?: () => void;
   onMouseLeave?: () => void;
 }
@@ -54,6 +56,7 @@ const SkillsPopover: React.FC<SkillsPopoverProps> = ({
   anchorRef,
   asSubmenu = false,
   autoFocusSearch = true,
+  officialFirst = false,
   onMouseEnter,
   onMouseLeave,
 }) => {
@@ -83,6 +86,9 @@ const SkillsPopover: React.FC<SkillsPopoverProps> = ({
         : '';
       return searchable.includes(query) || description.toLowerCase().includes(query);
     });
+  const orderedSkills = officialFirst
+    ? [...filteredSkills].sort((a, b) => Number(b.isOfficial) - Number(a.isOfficial))
+    : filteredSkills;
 
   useEffect(() => {
     if (!isOpen) return;
@@ -243,12 +249,12 @@ const SkillsPopover: React.FC<SkillsPopoverProps> = ({
         </div>
 
         <div className="mt-1.5 min-h-0 flex-1 overflow-x-hidden overflow-y-auto">
-          {filteredSkills.length === 0 ? (
+          {orderedSkills.length === 0 ? (
             <div className="px-4 py-6 text-center text-sm text-[#868686] dark:text-secondary">
               {i18nService.t('noSkillsAvailable')}
             </div>
           ) : (
-            filteredSkills.map((skill, index) => {
+            orderedSkills.map((skill, index) => {
               const isActive = activeSkillIds.includes(skill.skillKey);
               const nameParts = skillService.resolveInstalledSkillNameParts(skill);
               const description = shouldUseFallbackDescription
@@ -259,7 +265,7 @@ const SkillsPopover: React.FC<SkillsPopoverProps> = ({
                   skill.descriptionZh,
                 ))
                 : '';
-              const customSkillIndex = filteredSkills
+              const customSkillIndex = orderedSkills
                 .slice(0, index)
                 .filter(candidate => !candidate.isOfficial)
                 .length;

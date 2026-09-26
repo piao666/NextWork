@@ -21,11 +21,6 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { createPortal } from 'react-dom';
 import { useDispatch, useSelector } from 'react-redux';
 
-// 临时诊断（2026-09-24，定位「提交失败回填后光标跑到文字前面」）：确认 renderer 到
-// 底有没有加载带 caret 归位的这一版。HMR 对本组件偶发不生效，日志里有这行才说明
-// 改动真的在跑，否则"没好"只是旧代码在测。定位完删掉。
-console.debug('[CoworkPromptInput] module loaded (caret-restore build 2026-09-24).');
-
 import {
   CoworkBtwCommandValidationError,
   createCoworkBtwRunId,
@@ -65,18 +60,18 @@ import {
 } from '../../services/coworkPromptPayload';
 import { getPortalPricingUrl } from '../../services/endpoints';
 import { i18nService } from '../../services/i18n';
-import {
-  applyModelModePreference,
-  migrateSessionModelMode,
-  pinSessionModelModeIfAbsent,
-  resolveManualModelMode,
-} from '../../services/modelModePreference';
 import { getInstalledKitSkillIds } from '../../services/kitCapability';
 import {
   LogReporterAction,
   LogReporterEntry,
   reportYdAnalyzer,
 } from '../../services/logReporter';
+import {
+  applyModelModePreference,
+  migrateSessionModelMode,
+  pinSessionModelModeIfAbsent,
+  resolveManualModelMode,
+} from '../../services/modelModePreference';
 import { getOnboardingErrorCode, reportOnboardingAction } from '../../services/onboardingAnalytics';
 import { resolveInstalledSkillNameSync, resolveLocalizedText } from '../../services/skill';
 import { RootState, store } from '../../store';
@@ -195,6 +190,11 @@ import { useCoworkVoiceInput } from './voiceInput/useCoworkVoiceInput';
 import VoiceInputButton from './voiceInput/VoiceInputButton';
 import VoiceInputRecordingStatus from './voiceInput/VoiceInputRecordingStatus';
 import { getCoworkVoiceRecordingUiState } from './voiceInput/voiceInputUiState';
+
+// 临时诊断（2026-09-24，定位「提交失败回填后光标跑到文字前面」）：确认 renderer 到
+// 底有没有加载带 caret 归位的这一版。HMR 对本组件偶发不生效，日志里有这行才说明
+// 改动真的在跑，否则"没好"只是旧代码在测。定位完删掉。
+console.debug('[CoworkPromptInput] module loaded (caret-restore build 2026-09-24).');
 
 const logPromptModelSelection = (
   level: 'debug' | 'warn',
@@ -1156,13 +1156,15 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       setIsTemplateHeightLocked(inputSource === 'template' && newValue.trim().length > 0);
       // Height sync happens in the auto-resize effect after re-render.
       if (inputSource === 'template') {
-        // Anchor the filled template at its start so it reads top-down — the
-        // controlled value swap otherwise leaves the caret/scroll at the end.
+        // Quick commands are editable prompts: place the caret after the
+        // complete text so typing continues at the end.
         requestAnimationFrame(() => {
           const textarea = textareaRef.current;
           if (!textarea) return;
-          textarea.setSelectionRange(0, 0);
-          textarea.scrollTop = 0;
+          const end = textarea.value.length;
+          textarea.setSelectionRange(end, end);
+          textarea.scrollTop = textarea.scrollHeight;
+          inlineEditorRef.current?.setCaretPosition(end);
         });
       }
     },
@@ -2909,7 +2911,7 @@ const effectiveModelIsAvailable = useMemo(() => (
     resetGoalInput(false);
     draftStartedAnalyticsRef.current = false;
     inputSourceOverrideRef.current = null;
-}, [value, steerInputActive, steerValue, isVoiceRecording, stopVoiceRecordingAndRecognize, goalInputActive, goalInputMode, resetGoalInput, isStreaming, canSteer, remoteManaged, disabled, isPatchingModel, onSubmit, onGoalCommand, activeSkillIds, skills, activeKitIds, marketplaceKits, installedKits, attachments, browserAnnotationBatches, workingDirectory, dispatch, draftKey, selectedTextSnippets, pendingSteers.length, resolveSubmitModelAccessPrompt, isLoggedIn, hasAccessibleUserModel, isPlanMode, planConfirmation, reportPromptControl, getPromptCapabilityAnalyticsParams, getPromptContextAnalyticsParams, getPromptInputSource, goal, sessionId, preparePromptPayload, modelSupportsImage, queuedMediaSelection, effectiveModelIsAvailable, modelSelectionRefreshPending, effectiveSelectedModel?.id, effectiveSelectedModel?.providerKey, currentAgentId, props.contextAgentId, props.sessionId, props.showFolderSelector]);
+}, [value, steerInputActive, steerValue, isVoiceRecording, stopVoiceRecordingAndRecognize, goalInputActive, goalInputMode, resetGoalInput, isStreaming, canSteer, remoteManaged, disabled, isPatchingModel, onSubmit, onGoalCommand, activeSkillIds, skills, activeKitIds, marketplaceKits, installedKits, attachments, browserAnnotationBatches, workingDirectory, dispatch, draftKey, selectedTextSnippets, pendingSteers.length, resolveSubmitModelAccessPrompt, isLoggedIn, hasAccessibleUserModel, isPlanMode, planConfirmation, reportPromptControl, getPromptCapabilityAnalyticsParams, getPromptContextAnalyticsParams, getPromptInputSource, goal, sessionId, preparePromptPayload, modelSupportsImage, queuedMediaSelection, effectiveModelIsAvailable, modelSelectionRefreshPending, effectiveSelectedModel?.id, effectiveSelectedModel?.providerKey, currentAgentId, props.contextAgentId, props.sessionId, props.showFolderSelector, placeCaretAtEndAfterRestore]);
   handleSubmitRef.current = handleSubmit;
 
   const handleSelectSkill = useCallback((skill: Skill) => {
@@ -4513,6 +4515,7 @@ const effectiveModelIsAvailable = useMemo(() => (
               onMouseEnter={handleSkillSubmenuEnter}
               onMouseLeave={handleSkillSubmenuLeave}
               autoFocusSearch={false}
+              officialFirst
             />
           )}
         </div>,
@@ -4583,6 +4586,7 @@ const effectiveModelIsAvailable = useMemo(() => (
             onManageSkills={handleManageSkills}
             anchorRef={poolSkillsButtonRef}
             autoFocusSearch={false}
+            officialFirst
           />
         )}
       </div>
@@ -4679,8 +4683,28 @@ const effectiveModelIsAvailable = useMemo(() => (
     ? largeTaskStopButton
     : largeSubmitButton;
 
+  const handleAttachmentPreviewMouseDown = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
+    if (
+      event.button !== 0
+      || event.target !== event.currentTarget
+      || disabled
+      || voiceInputLocksEditing
+    ) {
+      return;
+    }
+
+    // The attachment row is part of the prompt surface. Keep the current
+    // selection when its empty area is clicked instead of blurring the editor.
+    event.preventDefault();
+    inlineEditorRef.current?.focus();
+    textareaRef.current?.focus();
+  }, [disabled, voiceInputLocksEditing]);
+
   const attachmentPreviewContent = hasAttachments ? (
-    <div className="flex flex-wrap gap-2">
+    <div
+      className="flex cursor-text flex-wrap gap-2"
+      onMouseDown={handleAttachmentPreviewMouseDown}
+    >
       {attachments.map((attachment) => {
         const ml = mediaLabels.find(m => m.attachment.path === attachment.path);
         return (
