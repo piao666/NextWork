@@ -979,6 +979,66 @@ function renderSpreadsheetCellContent(value: string): string {
   return `<a href="${escapeAttr(trimmed)}" target="_blank" rel="noopener noreferrer" title="${escapeAttr(value)}"><img src="${escapeAttr(trimmed)}" class="cell-img" alt="" loading="lazy" onerror="this.remove()"></a>`;
 }
 
+// Column sizing for the shared sheet grid. Width comes from the text: each
+// column is sized to its widest ordinary cell, with full-width glyphs costing a
+// 13px em and everything else about half, clamped to a normal range so no column
+// is narrower than a usable header box or wider than a readable measure;
+// anything longer wraps inside that box. What the file itself declares for a
+// column (`<cols>`, read back as `!cols`) is applied as a floor on top of that,
+// never as the answer — see declaredSheetColumnPx for why.
+const MIN_SHEET_COLUMN_PX = 60;
+const MAX_SHEET_COLUMN_PX = 320;
+const SHEET_CELL_CHROME_PX = 17; // 8px padding on both sides + the collapsed border
+const SHEET_WIDE_GLYPH_PX = 13;
+const SHEET_NARROW_GLYPH_PX = 7;
+const SHEET_IMAGE_CELL_PX = 120; // matches the .cell-img max-width
+// A declared width is only a floor for the column (see resolvedWidths), so both
+// bounds are about sanity: the floor keeps a narrow declaration from collapsing,
+// the ceiling keeps a pathological `<cols>` value from pushing the grid off the
+// page.
+const DECLARED_COLUMN_MIN_PX = 40;
+const DECLARED_COLUMN_MAX_PX = MAX_SHEET_COLUMN_PX;
+const SHEET_WCH_TO_PX = 7; // character-width -> pixel, matching the in-app preview
+const SHEET_WCH_LEAD_PX = 12; // its trailing padding, also matched
+// CJK, Hangul, kana and full-width punctuation share the full-width em box.
+const WIDE_GLYPH_RE =
+  /[ᄀ-ᅟ⺀-〾ぁ-㏿㐀-䶿一-鿿ꀀ-꓏가-힣豈-﫿︰-﹯＀-｠￠-￦]/;
+
+/**
+ * Width the sheet itself declares for a column, in px, or null when the file
+ * does not size it. Excel stores column widths in character units, which is what
+ * `wch`/`width` hold. Treat it as a floor, not as the column's final size: a
+ * sheet routinely declares a column narrower than the text inside it — Excel
+ * then lets that text spill into the empty cell next door, which a grid cell
+ * cannot do — and the declared values on a generated questionnaire measured well
+ * under what the in-app preview actually draws.
+ */
+function declaredSheetColumnPx(
+  column: { wpx?: number; wch?: number; width?: number } | undefined,
+): number | null {
+  const explicitPx = Number(column?.wpx);
+  if (Number.isFinite(explicitPx) && explicitPx > 0) {
+    return Math.max(DECLARED_COLUMN_MIN_PX, Math.min(DECLARED_COLUMN_MAX_PX, Math.round(explicitPx)));
+  }
+  const characterWidth = Number(column?.wch ?? column?.width);
+  if (!Number.isFinite(characterWidth) || characterWidth <= 0) return null;
+  const px = Math.round(characterWidth * SHEET_WCH_TO_PX) + SHEET_WCH_LEAD_PX;
+  return Math.max(DECLARED_COLUMN_MIN_PX, Math.min(DECLARED_COLUMN_MAX_PX, px));
+}
+
+function estimateSheetColumnPx(text: string): number {
+  let width = isImageUrlCell(text) ? SHEET_IMAGE_CELL_PX : 0;
+  // A cell may hold several `<br>`-separated lines; the widest one sets the box.
+  for (const line of String(text ?? '').split('\n')) {
+    let lineWidth = 0;
+    for (const char of line) {
+      lineWidth += WIDE_GLYPH_RE.test(char) ? SHEET_WIDE_GLYPH_PX : SHEET_NARROW_GLYPH_PX;
+    }
+    if (lineWidth > width) width = lineWidth;
+  }
+  return Math.max(MIN_SHEET_COLUMN_PX, Math.min(MAX_SHEET_COLUMN_PX, width + SHEET_CELL_CHROME_PX));
+}
+
 // SheetJS <=0.18.5 does not populate `!images` (bookImages parsing landed in
 // newer CE builds), so embedded pictures are extracted straight from the xlsx
 // zip: worksheet drawing rels -> drawing blip rIds -> media files.
@@ -1113,15 +1173,50 @@ async function snapshotXlsx(fileName: string, data: ArrayBuffer): Promise<Docume
     const sheet = workbook.Sheets[sheetName];
     const ref = sheet['!ref'];
     const rows: string[] = [];
+    // Column widths, indexed from the first column of the used range.
+    const columnWidths: number[] = [];
+    const paragraphWidths: number[] = [];
+    // Widths the file declares for its columns, used as a floor only — see
+    // declaredSheetColumnPx.
+    const declaredWidths: number[] = [];
+    let columnCount = 0;
+    // The widths the file declares for its own columns, indexed by absolute
+    // column number so a sheet whose used range starts past column A still
+    // lines up.
+    const declaredColumns = (sheet['!cols'] ?? []) as Array<
+      { wpx?: number; wch?: number; width?: number } | undefined
+    >;
+    const recordColumnWidth = (index: number, text: string | null, declared: number | null) => {
+      if (declared !== null) declaredWidths[index] = declared;
+      if (text === null) {
+        columnWidths[index] = Math.max(columnWidths[index] ?? 0, MIN_SHEET_COLUMN_PX);
+        return;
+      }
+      const estimated = estimateSheetColumnPx(text);
+      if (estimated >= MAX_SHEET_COLUMN_PX) {
+        // A paragraph-sized cell does not get to size its column: Excel lets
+        // such text spill past the column or wrap inside it, and sizing from it
+        // here is what pushed the 序号 column to the ceiling when an
+        // instruction line lived in cell A1. Kept as a fallback for a column
+        // where every cell is that long.
+        paragraphWidths[index] = Math.max(paragraphWidths[index] ?? 0, estimated);
+        return;
+      }
+      columnWidths[index] = Math.max(columnWidths[index] ?? 0, estimated);
+    };
     if (ref) {
       const range = XLSX.utils.decode_range(ref);
+      columnCount = range.e.c - range.s.c + 1;
       for (let r = range.s.r; r <= range.e.r; r++) {
         const cells: string[] = [];
         for (let c = range.s.c; c <= range.e.c; c++) {
+          const columnIndex = c - range.s.c;
+          const declaredWidth = declaredSheetColumnPx(declaredColumns[c]);
           const addr = XLSX.utils.encode_cell({ r, c });
           const cell = sheet[addr];
           if (!cell) {
             cells.push('<td></td>');
+            recordColumnWidth(columnIndex, null, declaredWidth);
             continue;
           }
           const style = cell.s as
@@ -1135,9 +1230,11 @@ async function snapshotXlsx(fileName: string, data: ArrayBuffer): Promise<Docume
             styleParts.push(`color:#${style.font.color.rgb}`);
           }
           const bold = style?.font?.bold ? 'font-weight:bold;' : '';
-          const content = renderSpreadsheetCellContent(String(cell.w ?? cell.v ?? ''));
+          const text = String(cell.w ?? cell.v ?? '');
+          const content = renderSpreadsheetCellContent(text);
           const styleAttr = styleParts.length || bold ? ` style="${bold}${styleParts.join(';')}"` : '';
           cells.push(`<td${styleAttr}>${content}</td>`);
+          recordColumnWidth(columnIndex, text, declaredWidth);
         }
         rows.push(`<tr>${cells.join('')}</tr>`);
       }
@@ -1152,9 +1249,31 @@ async function snapshotXlsx(fileName: string, data: ArrayBuffer): Promise<Docume
       ? `<h3 class="sheet-title">${escapeHtml(sheetName)} 图片</h3><div class="sheet-images">${embeddedImages.join('')}</div>`
       : '';
 
+    // The grid is laid out from these widths (table-layout: fixed), so a column
+    // keeps its width instead of the browser re-deriving one from the text on
+    // every screen.
+    const resolvedWidths = Array.from({ length: columnCount }, (_, index) => {
+      const contentWidth = columnWidths[index] ?? paragraphWidths[index] ?? MIN_SHEET_COLUMN_PX;
+      // A declared width is a floor, never the final answer. A sheet may size a
+      // column narrower than the text in it — that is exactly what Excel relies
+      // on when it lets a long label spill into the empty cell beside it — and a
+      // grid cell cannot spill, it can only wrap. Sizing from the declaration
+      // alone turned a title into a one-character-per-line column, so the
+      // content wins and the declared width only keeps a deliberately wide
+      // column wide.
+      return Math.max(contentWidth, declaredWidths[index] ?? 0);
+    });
+    const gridWidth = resolvedWidths.reduce((sum, width) => sum + width, 0);
+    const colgroup = resolvedWidths.length
+      ? `<colgroup>${resolvedWidths
+          .map(width => `<col style="width:${width}px">`)
+          .join('')}</colgroup>`
+      : '';
+    const gridWidthAttr = gridWidth > 0 ? ` style="max-width:${gridWidth}px"` : '';
+
     return `<section class="sheet" data-name="${escapeAttr(sheetName)}">
       <h3 class="sheet-title">${escapeHtml(sheetName)}</h3>
-      <div class="sheet-scroll"><table>${rows.join('')}</table></div>
+      <div class="sheet-scroll"><table${gridWidthAttr}>${colgroup}${rows.join('')}</table></div>
       ${embeddedHtml}
     </section>`;
   });
@@ -1163,7 +1282,7 @@ async function snapshotXlsx(fileName: string, data: ArrayBuffer): Promise<Docume
     warnings.push(`${embeddedImageSkipped} embedded image(s) were skipped (unsupported or over the limit).`);
   }
 
-  if (!sheetsHtml.some(s => s.includes('<table><tr'))) {
+  if (!sheetsHtml.some(s => s.includes('<tr>'))) {
     warnings.push('Spreadsheet preview is empty; sharing the raw file instead.');
     return { html: '', warnings };
   }
@@ -1173,8 +1292,20 @@ async function snapshotXlsx(fileName: string, data: ArrayBuffer): Promise<Docume
     .sheet:last-child { margin-bottom: 0; }
     .sheet-title { font: 600 14px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif; color: #111827; margin: 0 0 8px; }
     .sheet-scroll { overflow-x: auto; border: 1px solid #e5e7eb; border-radius: 4px; background: #fff; }
-    .sheet table { border-collapse: collapse; font: 13px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; color: #111827; }
-    .sheet th, .sheet td { border: 1px solid #e5e7eb; padding: 4px 8px; min-width: 60px; white-space: nowrap; }
+    /* The table carries the sum of the estimated column widths as its max-width
+       (see estimateSheetColumnPx) and lays out with table-layout: fixed, so the
+       <colgroup> shipped with each sheet is honoured instead of the browser
+       re-deriving column widths from the text. The grid still fills the page up
+       to that budget, and a viewport narrower than it scrolls inside
+       .sheet-scroll rather than squeezing every column. */
+    .sheet table { border-collapse: collapse; width: 100%; table-layout: fixed; font: 13px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; color: #111827; }
+    /* Cells wrap instead of staying on one line: a questionnaire/notes sheet
+       routinely puts a whole paragraph in one cell (instructions, open-ended
+       answers), and with nowrap that single cell stretched its column to the
+       full sentence width while every other column stayed narrow. Wrapping lets
+       the fixed widths above stand, and long unbroken strings (ids, urls) still
+       break instead of overflowing. */
+    .sheet th, .sheet td { border: 1px solid #e5e7eb; padding: 4px 8px; min-width: 60px; white-space: normal; overflow-wrap: break-word; word-break: break-word; vertical-align: top; }
     .sheet tr:first-child th, .sheet tr:first-child td { font-weight: 600; background: #f9fafb; }
     .cell-img { max-width: 120px; max-height: 120px; object-fit: contain; border: 1px solid #e5e7eb; border-radius: 4px; vertical-align: middle; display: inline-block; margin: 2px; }
     .sheet-images { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
