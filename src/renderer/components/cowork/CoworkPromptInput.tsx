@@ -4452,6 +4452,7 @@ const effectiveModelIsAvailable = useMemo(() => (
               autoFocusSearch={false}
             />
           )}
+              officialFirst
         </div>,
         document.body,
       )}
@@ -4522,6 +4523,7 @@ const effectiveModelIsAvailable = useMemo(() => (
             autoFocusSearch={false}
           />
         )}
+            officialFirst
       </div>
       <Tooltip content={i18nService.t('kits')} position={TooltipPosition.Top} delay={250} contentClassName="bg-[#1d222e]/85 text-[#eef0f4] border-white/10 backdrop-blur-none">
         <div
