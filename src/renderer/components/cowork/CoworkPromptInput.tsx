@@ -882,6 +882,11 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     const agents = useSelector((state: RootState) => state.agent.agents);
     const coworkAgentEngine = useSelector((state: RootState) => state.cowork.config.agentEngine);
     const availableModels = useSelector((state: RootState) => state.model.availableModels);
+    // 账号代际：登录 / 登出 / 换账号时自增（见 authSlice 的 setLoggedIn/setLoggedOut）。
+    // 模型清单是**按账号**下发的，而 agent 默认模型是全局的（无账号列），所以
+    // 「模型解析不到」这个判据只在同一个账号内才等价于「上游下架了」。跨账号时
+    // 必须靠这个代际把自愈挡开，否则换账号会把上一个账号的基线判成失效模型。
+    const authAccountGeneration = useSelector((state: RootState) => state.auth.accountGeneration);
     const currentSession = useSelector((state: RootState) => state.cowork.currentSession);
     const sessionInputLocked = useSelector((state: RootState) => (
       sessionId ? state.cowork.inputLockedSessionIds.includes(sessionId) : false
@@ -4071,12 +4076,70 @@ const effectiveModelIsAvailable = useMemo(() => (
   // 标记一起带走）。此时开关是从数据层派生的，用户点不动、点开也会被导数回去，
   // 提交还会被拦成"模型不可用"。所以一旦发现失效引用就自己跑一次 restore：
   // agent 默认模型对齐到当前可用基线、清会话 override。
+  //
+  // ══ 跨账号前提（2026-09-26 修）══
+  // 「解析不到」只在**同一个账号内**才等价于「上游下架」。模型清单是按账号下发的
+  // （换账号后条数都会变，实测 25 → 15），而 agent 默认模型存在全局 agents 表里、
+  // 没有账号列。于是换账号时会出现：新账号清单里没有上一个账号的基线模型 → 判成
+  // 「失效」→ 把全局 agent 默认模型改写成新账号清单的第一条；而切回原账号后这个
+  // 改写**不会回滚**（该模型在原账号清单里解析得到，自愈不再触发）。症状就是 auto
+  // 的默认档莫名换成了别的模型。所以这里加两道门：
+  //   ① 清单里必须有服务端模型 —— 账号代际变化期间清单只剩内置本地模型，拿它算
+  //      基线会把 agent 默认模型写成本地模型，那是另一类污染；
+  //   ② 账号代际变化后先不动，等清单真的换成新账号那份（指纹变化）再按新账号的
+  //      基线对齐一次，这样切过去、切回来两个方向都能对上。
   const autoHealSignatureRef = useRef<string>('');
   const autoHealInFlightRef = useRef(false);
+  const autoHealAccountGenerationRef = useRef<number | null>(null);
+  const autoHealPendingAccountResyncRef = useRef<{ generation: number; fingerprint: string } | null>(null);
+  const modelCatalogFingerprint = useMemo(
+    () => availableModels.map(model => model.id).sort().join('|'),
+    [availableModels],
+  );
   useEffect(() => {
     if (availableModels.length === 0) return;
+    // 只剩内置本地模型（登出途中 / 账号态未就绪）：算不出服务端基线，一律不动。
+    if (!availableModels.some(model => model.isServerModel === true)) return;
     if (isPatchingModel || isPersistingAgentModel) return;
     if (autoHealInFlightRef.current) return;
+
+    if (autoHealAccountGenerationRef.current !== authAccountGeneration) {
+      autoHealAccountGenerationRef.current = authAccountGeneration;
+      autoHealSignatureRef.current = '';
+      autoHealPendingAccountResyncRef.current = {
+        generation: authAccountGeneration,
+        fingerprint: modelCatalogFingerprint,
+      };
+      logPromptModelSelection(
+        'debug',
+        `[AutoSwitchTrace] account generation changed → ${authAccountGeneration};`
+        + ' auto heal suspended until the model catalog settles',
+      );
+      return;
+    }
+
+    const pendingResync = autoHealPendingAccountResyncRef.current;
+    if (pendingResync && pendingResync.generation === authAccountGeneration) {
+      // 清单还没换成新账号那份：这一帧不做任何判定。内存里的 availableModels
+      // 可能仍是上一个账号的，拿它判「模型失效」正是本轮要修的那个 bug。
+      // 指纹不变时挂着是安全的：清单没变说明模型集合没变，本来也轮不到自愈；
+      // 一旦清单真的变了（换账号到位，或同账号内真下架），下面这条就接手。
+      if (pendingResync.fingerprint === modelCatalogFingerprint) return;
+      // 清单已换成新账号那份：按新账号的基线对齐一次（手选态不动，那是用户的选择）。
+      autoHealPendingAccountResyncRef.current = null;
+      if (manualModelMode) return;
+      autoHealSignatureRef.current = '';
+      logPromptModelSelection(
+        'debug',
+        `[AutoSwitchTrace] account generation ${authAccountGeneration} settled; resyncing auto baseline`,
+      );
+      autoHealInFlightRef.current = true;
+      void restoreAutoModelMode({ background: true }).finally(() => {
+        autoHealInFlightRef.current = false;
+      });
+      return;
+    }
+
     const agentDefaultInvalid = !!agentDefaultModelRef
       && !isModelRefResolvable(agentDefaultModelRef, availableModels);
     const overrideInvalid = !!sessionModelOverride

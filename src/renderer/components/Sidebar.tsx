@@ -162,7 +162,6 @@ const Sidebar: React.FC<SidebarProps> = ({
   const currentAgentId = useSelector((state: RootState) => state.agent.currentAgentId);
   const agents = useSelector((state: RootState) => state.agent.agents);
   const isPortalLoggedIn = useSelector((state: RootState) => state.auth.isLoggedIn);
-  const isAuthLoading = useSelector((state: RootState) => state.auth.isLoading);
   const sessions = useSelector(selectCoworkSessions);
   const currentSessionId = useSelector(selectCurrentSessionId);
   const isEnterpriseLoggedIn = useSelector((state: RootState) => state.login.isLoggedIn);

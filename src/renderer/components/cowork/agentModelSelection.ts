@@ -61,6 +61,18 @@ export function isModelRefResolvable(modelRef: string, availableModels: Model[])
  * isDefaultText 全是 0。此时**不能返回 null**：auto 会既换不掉失效的旧模型、
  * 也没有可回落的基线，用户看到的就是"模型不可用 + auto 关着点不开"。
  * 降级链：服务端默认 → 服务端第一个可访问的对话模型 → 本地第一个可访问模型。
+ *
+ * ⚠️ 调用前提：`availableModels` 必须与 agent 默认模型**属于同一个账号**。
+ * 模型清单按账号下发，agent 默认模型却是全局的（agents 表无账号列），跨账号调用
+ * 会把「新账号清单里没有它」误判成「上游下架了」，从而把基线改写成新账号清单的
+ * 第一条，且切回原账号后不会回滚（2026-09-26 实测 25 → 15 个模型的换账号场景）。
+ * 守卫落在调用方（CoworkPromptInput 的自愈 effect，按 auth.accountGeneration 挡）。
+ *
+ * 降级链最后那级「服务端第一个可访问的对话模型」**刻意保留**：它是"服务端没有
+ * isDefaultText 标记、且旧模型确实已下架"时唯一的出路（0921 实测 qwen3.6-flash
+ * 下架后 27 个模型的 isDefaultText 全为 0）。去掉它会让 auto 既换不掉失效模型
+ * 也没有可回落项，退回"模型不可用 + auto 关着点不开"的老 bug。去掉「清单第一条
+ * 顺序不稳定」这个隐患要靠上面的账号守卫，不是靠砍这一级。
  */
 export function resolveAutoBaselineModel(availableModels: Model[]): Model | null {
   const accessible = availableModels.filter(model => model.accessible !== false);
