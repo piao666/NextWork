@@ -3205,14 +3205,49 @@ export class OpenClawConfigSync {
         const userPlugins = this.getUserPlugins();
         const managedWebSearchPluginIds = new Set<string>(configuredWebSearchPluginIds);
 
+        /**
+         * 改写插件条目时**只改 enabled，不要顺手抹掉已有的 config**。
+         *
+         * 背景（2026-09-26 定位「外观定制套件工具不可用」）：ask-user-question /
+         * lobster-media-generation / nextwork-web-search / browser 的 config 里存着
+         * MCP bridge 的 callbackUrl，而 bridge 是**主进程内的 HTTP server**，起停
+         * 由 app 的启动时序决定。原先这几处一律写成 `{ enabled: true }`，一旦某次
+         * 同步早于 bridge 就绪（`getXxxCallbackUrl()` 返回 null），那一次就会把盘上
+         * 的好 config 打成空壳（只剩 enabled）；引擎下次加载时插件 register 里
+         * `if (!callbackUrl || !secret) return;` 直接早退，工具**整体**从工具面消失
+         * ——实测日志 `[nextwork-media-generation] skipped: callbackUrl or secret
+         * not configured.`，之后模型 tool_search 全库找不到皮肤管理/生图工具，皮肤
+         * 套件因此彻底不可用（且不会自愈：坏 config 会一直被后续 sync 沿用）。
+         *
+         * 保留旧 config 是兜底：拿不到 bridge URL 时不动它，等 bridge 就绪的那次
+         * 同步（紧随其后的 `ensureRunning:mcpConfig` 等）再刷新成新端口。根因的
+         * 顺序修复在 main.ts 的 syncOpenClawConfig 入口，这里保证「即使那句失效，
+         * 也不会把已有配置打坏」。
+         */
+        const pluginEntryWithDefault = (
+          pluginId: string,
+          enabled: boolean,
+        ): Record<string, unknown> => {
+          const existing = cleanedExistingEntries[pluginId];
+          const existingConfig = existing && typeof existing === 'object' && !Array.isArray(existing)
+            ? (existing as Record<string, unknown>).config
+            : undefined;
+          return {
+            ...(existingConfig && typeof existingConfig === 'object' && !Array.isArray(existingConfig)
+              ? { config: existingConfig }
+              : {}),
+            enabled,
+          };
+        };
+
         const pluginEntries: Record<string, unknown> = {
           // Preserve ALL existing plugin entries so runtime auto-injected
           // plugins (moonshot, minimax, volcengine, browser, etc.) survive
           // config rewrites.  Our managed entries below override stale values.
           ...cleanedExistingEntries,
-          [BUNDLED_BROWSER_PLUGIN_ID]: { enabled: true },
+          [BUNDLED_BROWSER_PLUGIN_ID]: pluginEntryWithDefault(BUNDLED_BROWSER_PLUGIN_ID, true),
           ...Object.fromEntries(
-            configuredWebSearchPluginIds.map(pluginId => [pluginId, { enabled: true }]),
+            configuredWebSearchPluginIds.map(pluginId => [pluginId, pluginEntryWithDefault(pluginId, true)]),
           ),
           ...Object.fromEntries(
             preinstalledPlugins.map(plugin => {
@@ -3243,8 +3278,8 @@ export class OpenClawConfigSync {
           ...(hasPreinstalledPlugin('feishu-openclaw-plugin')
             ? { feishu: { enabled: false } }
             : {}),
-          ...(hasAskUserPlugin ? { 'ask-user-question': { enabled: true } } : {}),
-          ...(hasMediaGenPlugin ? { 'lobster-media-generation': { enabled: true } } : {}),
+          ...(hasAskUserPlugin ? { 'ask-user-question': pluginEntryWithDefault('ask-user-question', true) } : {}),
+          ...(hasMediaGenPlugin ? { 'lobster-media-generation': pluginEntryWithDefault('lobster-media-generation', true) } : {}),
           ...(hasModelCompatConfig
             ? {
                 [OPENCLAW_MODEL_COMPAT_PLUGIN_ID]: {
@@ -4985,6 +5020,20 @@ export class OpenClawConfigSync {
         // Preserve non-default gateway settings (e.g. custom port).
         if (existing.gateway && existing.gateway.mode !== 'local') {
           mergedConfig.gateway = existing.gateway;
+        }
+        // Preserve the agent model wiring. A logged-out (or otherwise
+        // degraded) sync resolves no API model and lands here, but that is not
+        // a fresh install: the file already holds a managed config. Dropping
+        // `agents` leaves agents.defaults.model empty, and a gateway restarted
+        // inside that window resolves no configured model and silently falls
+        // back to its built-in OpenAI default (openai/gpt-5.6-sol) — a model
+        // this deployment cannot serve. `agents` carries no ${VAR}
+        // placeholders, so it is safe to keep.
+        if (existing.agents) {
+          mergedConfig.agents = existing.agents;
+          console.log(
+            '[OpenClawConfigSync] minimal config: preserved existing agents section (model wiring kept across a model-less sync)',
+          );
         }
         // existing.models is intentionally NOT preserved — it references
         // ${LOBSTER_APIKEY_*} env vars that may no longer be set.

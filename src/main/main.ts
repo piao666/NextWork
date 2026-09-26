@@ -2763,6 +2763,13 @@ const ensureOpenClawRunningForCowork = async () => {
   if (status.phase === 'running') {
     // Token proxy handles dynamic token injection — no need to restart
     // the gateway for token changes. Just wait for any in-flight refresh.
+    //
+    // 但 bridge 必须补一次：gateway 跑着不代表 bridge 起过。渲染层的
+    // ChannelSync（`channel-sync-ensure-ready`）会抢在 bootstrap/ensureRunning
+    // 之前把 gateway 拉起，这里与下面的 starting 分支都会直接返回，
+    // 于是 bridge 永不启动（媒体/皮肤/提问工具整体不可用，见
+    // ensureMcpBridgeStarted 的长注释）。幂等，代价近似 0。
+    await ensureMcpBridgeStarted('ensureRunning:gateway-already-running');
     await waitForPendingTokenRefresh();
     trace(`returning running (after waitForPendingTokenRefresh, phase=${manager.getStatus().phase})`);
     return manager.getStatus();
@@ -2772,6 +2779,8 @@ const ensureOpenClawRunningForCowork = async () => {
     // message with a "会话启动失败" error. Instead stay pending until this
     // exact boot reaches a terminal phase, so the renderer keeps showing the
     // optimistic loading state and the message flows through once ready.
+    // 同上一分支：这条早退路径也要保证 bridge 就绪。
+    await ensureMcpBridgeStarted('ensureRunning:gateway-already-starting');
     const inFlight = manager.getInFlightStartGatewayPromise();
     trace(`phase=starting, awaiting gateway boot (inFlight=${Boolean(inFlight)})`);
     const booted = await (inFlight ?? manager.startGateway('ensure-running-while-starting'));
@@ -2786,9 +2795,7 @@ const ensureOpenClawRunningForCowork = async () => {
 
   // Ensure AskUser server is started and config is synced before launching the gateway,
   // so that mcp.servers config is available in openclaw.json when the gateway loads.
-  await startAskUserServer().catch((err: unknown) => {
-    console.error('[OpenClaw] ensureRunning: AskUser server startup failed (non-fatal):', err);
-  });
+  await ensureMcpBridgeStarted('ensureRunning');
   trace('after startAskUserServer');
   const syncResult = await syncOpenClawConfig({
     reason: 'ensureRunning:mcpConfig',
@@ -3761,6 +3768,45 @@ const _syncOpenClawConfigImpl = async (
   });
 };
 
+/**
+ * 让 MCP bridge（主进程内的 loopback HTTP server）先就绪。
+ *
+ * 谁必须调它：**任何会把 bridge 回调 URL 写进 openclaw.json 的同步**，以及
+ * **任何可能绕过启动序列直接让 gateway 跑起来的早退路径**。`syncOpenClawConfig`
+ * 入口已经统一调过一次（见那里的长注释），这里提供同一个幂等的函数给
+ * `ensureOpenClawRunningForCowork` 的早退分支用。
+ *
+ * 背景（2026-09-26 定位「NextWork 外观定制套件工具不可用」）：openclaw.json 里
+ * ask-user-question / lobster-media-generation / nextwork-web-search 的
+ * `config.callbackUrl` 由 `getMcpRuntime().getXxxCallbackUrl()` 提供，而那个
+ * server 是**主进程内**的 HTTP server。任何早于它启动的同步都会写出缺 config 的
+ * 空壳条目，引擎加载插件时 register 里 `if (!callbackUrl || !secret) return;`
+ * 早退、工具**整体**从工具面消失（实测：模型 tool_search 全库找不到
+ * `lobsterai_skin_manage` / `nextclaw_image_generate`，皮肤套件因此彻底不可用）。
+ *
+ * 启动路径上此前只修过 bootstrap（2672 行先起 bridge 再 sync），但
+ * `syncOpenClawConfig` 有 40+ 个调用点，其中 initApp 里 `reason: 'startup'`
+ * 那次（createWindow 之后、ensureOpenClawRunningForCowork 之前）就排在 bridge
+ * 前面。一旦它写出的坏 config 被某个抢先启动的 gateway 读到（渲染层
+ * ChannelSync 的 `channel-sync-ensure-ready` 会抢跑 startGateway），坏配置就留在
+ * 盘上：`ensureOpenClawRunningForCowork` 看到 phase 已是 running/starting 会直接
+ * 早退，连 bridge 也就不会再启动，于是**永久不可用**。本机 2026-09-24 19:44 那次
+ * 启动的日志完整复现了这条链：19:44:58 registered（gateway 读到的还是上一轮的好
+ * config）→ 19:44:56 `reason=startup` 的同步写坏 → 19:45:17 / 19:45:19
+ * `skipped: callbackUrl or secret not configured`。
+ *
+ * 幂等且廉价：`McpRuntime.startAskUserServer()` 开头 `if (bridgeServer?.port) return;`。
+ */
+const ensureMcpBridgeStarted = async (reason: string): Promise<void> => {
+  try {
+    await startAskUserServer();
+  } catch (error) {
+    // 失败不阻断调用方：openclawConfigSync 侧会保留已有 config
+    // （见 pluginEntryWithDefault），不会因此把盘上的好配置打坏。
+    console.error(`[OpenClaw] ${reason}: MCP bridge startup failed (non-fatal):`, error);
+  }
+};
+
 const syncOpenClawConfig = async (
   options: SyncOpenClawConfigOptions = { reason: 'unknown' },
 ): Promise<SyncOpenClawConfigResult> => {
@@ -3769,7 +3815,9 @@ const syncOpenClawConfig = async (
   const restartRequired =
     options.restartGatewayIfRunning === true
     || options.expectedImpact === OpenClawConfigImpact.Restart;
-  const resultPromise = startAfterPrevious.then(() => _syncOpenClawConfigImpl(options));
+  const resultPromise = startAfterPrevious
+    .then(() => ensureMcpBridgeStarted('config sync'))
+    .then(() => _syncOpenClawConfigImpl(options));
   const barrierPromise = resultPromise.then((result) => {
     if (!result.success) {
       throw new Error(result.error || 'OpenClaw config sync failed.');
