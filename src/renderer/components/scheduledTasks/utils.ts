@@ -75,6 +75,14 @@ export function formatScheduledTaskLastError(lastError: string): string {
   if (errorKey === CoworkErrorI18nKey.RateLimit) {
     return i18nService.t('scheduledTasksModelTemporarilyUnavailable');
   }
+  // 余额不足统一走企业版文案，与任务对话页（coworkErrorDisplay 的
+  // translateCoworkErrorKey）说同一句。企业员工自己没有充值入口，「请充值后重试」
+  // 对他不可执行 —— 2026-09-26 用户反馈：同一个余额不足，运行历史说「API 余额
+  // 不足，请充值后重试。」、点进任务对话页说「当前余额不足，请企业管理员充值
+  // 后继续使用」，并排看是两句不同的话。IM 回执同步（imGatewayManager）。
+  if (errorKey === CoworkErrorI18nKey.InsufficientBalance) {
+    return i18nService.t('coworkErrorEnterpriseInsufficientBalance');
+  }
   if (errorKey) {
     return i18nService.t(errorKey);
   }

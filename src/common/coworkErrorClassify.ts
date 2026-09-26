@@ -50,6 +50,21 @@ export function isCoworkErrorI18nKey(value: string): value is string {
 const LOBSTERAI_QUOTA_EXHAUSTED_PATTERN =
   /\b4020[0-2]\b|(?:今日)?免费额度.*(用完|耗尽)|本月积分.*(用完|耗尽)|积分额度.*(用完|耗尽)|free.*quota.*(exhausted|used up|limit)|monthly.*credits?.*(exhausted|used up|limit)/i;
 
+/**
+ * 「余额/额度不足」这一族**持续性欠费**信号的宽判定 —— **只喂 token proxy 收集证据**
+ * （经 `isLobsterAIQuotaExhaustedError`），刻意不并进上面那条
+ * `LOBSTERAI_QUOTA_EXHAUSTED_PATTERN`：后者还挂在 ERROR_RULES 的 QuotaExhausted 规则上、
+ * 且排在 billing 规则**之前**，并进去会把「用户额度不足」抢答成 QuotaExhausted，
+ * 把这条 billing 规则里本来正确的 `/ (?:余额|额度)不足 /`（→「API 余额不足，请充值后重试。」）
+ * 永远压在下面。两条 pattern 分工：窄的是引擎/业务码口径，宽的是上游直回的欠费文案口径。
+ *
+ * 2026-09-26 客户机实证：NewAPI 对令牌额度用尽的返回是
+ * `HTTP 403: 用户额度不足, 剩余额度: ¥0.000000` —— 窄 pattern 一个词都不认，代理层因此
+ * 从不记证据，下游只能盲信引擎给的 `failoverReason: "auth"`，把欠费说成登录过期。
+ */
+const QUOTA_INSUFFICIENT_EVIDENCE_PATTERN =
+  /(?:用户|账户|账号|企业)?(?:余额|额度|积分|配额)\s*(?:不足|已用尽|已耗尽)|insufficient[_ ]?(?:user[_ ])?(?:quota|balance|credits?)|(?:令牌|密钥|token|key)[^\n]{0,12}(?:额度|quota)[^\n]{0,12}(?:用尽|耗尽|不足)/i;
+
 const MODEL_CAPACITY_OVERLOAD_PATTERN =
   /overloaded_error|\boverloaded\b|(?:selected\s+)?model\s+(?:is\s+)?at capacity|system capacity(?: limits?)?|(?:service|model).*(?:high demand|high load)|服务过载|当前负载过高|系统容量(?:不足|限制)?/i;
 
@@ -191,7 +206,10 @@ export function classifyErrorKey(error: string): string | null {
 }
 
 export function isLobsterAIQuotaExhaustedError(error: string): boolean {
-  return LOBSTERAI_QUOTA_EXHAUSTED_PATTERN.test(error);
+  // 宽窄两条都要过：窄的是引擎/业务码口径（40200-40202、免费额度、本月积分），
+  // 宽的是上游直回的欠费文案口径（「用户额度不足, 剩余额度: ¥0.000000」）。
+  return LOBSTERAI_QUOTA_EXHAUSTED_PATTERN.test(error)
+    || QUOTA_INSUFFICIENT_EVIDENCE_PATTERN.test(error);
 }
 
 /**

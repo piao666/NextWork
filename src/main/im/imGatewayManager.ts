@@ -7,7 +7,7 @@
 import Database from 'better-sqlite3';
 import { EventEmitter } from 'events';
 
-import { classifyErrorKey, looksLikeLocalizedErrorCopy } from '../../common/coworkErrorClassify';
+import { classifyErrorKey, CoworkErrorI18nKey, looksLikeLocalizedErrorCopy } from '../../common/coworkErrorClassify';
 import type { CoworkStore } from '../coworkStore';
 import { t } from '../i18n';
 import type { CoworkRuntime } from '../libs/agentEngine/types';
@@ -291,8 +291,13 @@ export class IMGatewayManager extends EventEmitter {
           // 一律中文（2026-09-24 用户要求「所有报错都要中文」）。读起来已经是
           // 中文的文案（引擎自己的友好提示、我们自己写的）保持原样，其余英文
           // 模板换成通用提示 —— 引擎原文仍在 main 日志里可查。
+          //
+          // 余额不足走企业版文案：IM 用户是企业员工，自己没有充值入口 —— 与
+          // 对话页、定时任务运行历史保持同一句（2026-09-26 用户要求统一）。
           const friendlyMessage = errorKey
-            ? t(errorKey)
+            ? t(errorKey === CoworkErrorI18nKey.InsufficientBalance
+              ? 'coworkErrorEnterpriseInsufficientBalance'
+              : errorKey)
             : looksLikeLocalizedErrorCopy(error.message)
               ? error.message
               : t('coworkErrorUnknown');

@@ -2186,6 +2186,28 @@ function isLobsterAILoginExpiredMetadata(
     || metadata.providerRuntimeFailureKind?.trim() === 'auth_invalid_token';
 }
 
+/**
+ * 引擎是否**明确**在说「凭证本身失效了」。
+ *
+ * `isLobsterAILoginExpiredMetadata` 为真有四条理由，但它们的可信度差很远：
+ * `failoverReason:"auth"` 只是引擎的粗归类 —— 2026-09-26 客户机实证它会把上游
+ * 403 欠费也算进来（而且同一情况 10:50 之后又改判成 `timeout`，自己也拿不准）；
+ * 而 HTTP 401、`auth_refresh`、`auth_invalid_token` 是引擎在指名道姓地说
+ * 「token 刷新失败 / token 无效」，那是真的该请用户重新登录。
+ *
+ * 这条区分只用在**欠费证据的采纳条件**上：明确失效时不让窗口期内恰好残留的
+ * 欠费证据翻案（否则真的 token 过期会被误报成「余额不足」），模糊归类时才以
+ * 代理层握着的上游原文为准。
+ */
+function isExplicitTokenFailureMetadata(
+  metadata: OpenClawSafeRuntimeErrorMetadata | undefined,
+): boolean {
+  const kind = metadata?.providerRuntimeFailureKind?.trim();
+  return metadata?.httpCode?.trim() === '401'
+    || kind === 'auth_refresh'
+    || kind === 'auth_invalid_token';
+}
+
 export function resolveOpenClawRuntimeErrorMessage(
   errorMessage: string,
   metadata?: OpenClawSafeRuntimeErrorMetadata,
@@ -2245,12 +2267,45 @@ export function resolveOpenClawRuntimeError(
   // before the generic classifier below, whose catch-all LLM-request rule would
   // otherwise answer first and mask the metadata signal.
   if (isOpenClawGenericLlmRequestFailed(normalized)) {
-    if (isLobsterAILoginExpiredMetadata(metadata)) {
-      consumeRecentOpenClawTokenProxyQuotaError();
+    // 只取一次：欠费证据在这一整个分支里是共享的（原来三处各 consume 一次，
+    // 前一处取走后两处必然拿到 null，本就只可能命中一条）。
+    const recentQuotaError = consumeRecentOpenClawTokenProxyQuotaError();
+    // 引擎**明确**说是凭证失效（HTTP 401 / `auth_refresh` / `auth_invalid_token`）时，
+    // 窗口期内恰好残留的欠费证据不该推翻它 —— 那才是真的「请重新登录」，按证据翻成
+    // 「余额不足」会把用户引去充值。只有单凭 `failoverReason:"auth"` 这种引擎自己
+    // 也没拿准的粗归类（客户机那次 `providerRuntimeFailureKind` 给的是 `unclassified`），
+    // 才让代理层的欠费证据说话。
+    const explicitTokenFailure = isExplicitTokenFailureMetadata(metadata);
+    if (
+      isLobsterAILoginExpiredMetadata(metadata)
+      && (!recentQuotaError || explicitTokenFailure)
+    ) {
       return buildResolvedRuntimeError(t(CoworkErrorI18nKey.LobsterAILoginExpired));
     }
+    // 引擎只凭 `failoverReason:"auth"` 就断言「登录已过期」，而代理层手上握着欠费证据 ——
+    // 以证据为准。
+    //
+    // 2026-09-26 客户机实证：同一个 403「用户额度不足, 剩余额度: ¥0.000000」，
+    // 手动会话拿到原文时文案是对的；cron run 拿到的是 `LLM request failed.` +
+    // `failoverReason:"auth"` + `providerRuntimeFailureKind:"unclassified"` + **不带 httpCode**，
+    // 于是走了上面那条 `failoverReason === 'auth'` 的兜底判成登录过期 —— 用户照着
+    // 「请重新登录」去做永远修不好。（`isLobsterAILoginExpiredMetadata` 里那条
+    // `httpCode === '403'` 排除也正因为 httpCode 没传上来而形同虚设。）
+    // 引擎侧的正确归类（403 欠费应走 billing 而非 auth）另见问题文档。
+    if (isLobsterAILoginExpiredMetadata(metadata)) {
+      const enterpriseQuotaError = resolveEnterpriseQuotaError(
+        metadata?.errorCode ?? metadata?.code ?? recentQuotaError?.code,
+        recentQuotaError?.message ?? '',
+      );
+      if (enterpriseQuotaError) {
+        return buildResolvedRuntimeError(
+          getEnterpriseQuotaErrorMessage(enterpriseQuotaError),
+          enterpriseQuotaError,
+        );
+      }
+      return buildResolvedRuntimeError(t(CoworkErrorI18nKey.InsufficientBalance));
+    }
     if (metadataClassifiedKey) {
-      const recentQuotaError = consumeRecentOpenClawTokenProxyQuotaError();
       if (metadataClassifiedKey === CoworkErrorI18nKey.QuotaExhausted) {
         const enterpriseQuotaError = resolveEnterpriseQuotaError(
           metadata?.errorCode ?? metadata?.code ?? recentQuotaError?.code,
@@ -2265,7 +2320,6 @@ export function resolveOpenClawRuntimeError(
       }
       return buildResolvedRuntimeError(t(metadataClassifiedKey));
     }
-    const recentQuotaError = consumeRecentOpenClawTokenProxyQuotaError();
     if (recentQuotaError) {
       const enterpriseQuotaError = resolveEnterpriseQuotaError(
         recentQuotaError.code,

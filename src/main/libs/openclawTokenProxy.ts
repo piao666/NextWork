@@ -20,7 +20,17 @@ import {
 } from './loopbackFixedPort';
 
 const PROXY_BIND_HOST = '127.0.0.1';
-const RECENT_QUOTA_ERROR_TTL_MS = 30_000;
+/**
+ * 欠费证据的保鲜窗口。
+ *
+ * 30_000 原是照「一次瞬时抖动」定的，但**余额/额度不足是持续状态**：余额为 0 不会
+ * 30 秒后自己恢复；而引擎从收到上游 403 到发出 chat.error 要过一整段请求超时，
+ * 常常把 30 秒窗口耗光 —— 证据还没被读就过期，等于没记。
+ * 2026-09-26 客户机实证：cron run 报 `failoverReason:"auth"` 的那次，上游 403 原文是
+ * 「用户额度不足, 剩余额度: ¥0.000000」，证据没能活到判定时刻，于是被判成登录过期。
+ * 放宽到 5 分钟。证据仍是「取出即清」（consume），只会作用于紧随其后的第一条错误。
+ */
+const RECENT_QUOTA_ERROR_TTL_MS = 300_000;
 const GEMINI_FALLBACK_THOUGHT_SIGNATURE = 'skip_thought_signature_validator';
 const TRANSIENT_UPSTREAM_CONNECT_ERROR_CODES = new Set([
   'EAI_AGAIN',

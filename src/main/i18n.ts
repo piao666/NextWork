@@ -156,6 +156,11 @@ browserCredentialApprovalHeader: '保存的登录信息',
     coworkErrorFreeQuotaExhausted:
       '积分额度已用完，请升级套餐后继续使用。[立即升级/充值](https://lobsterai.youdao.com/portal#/pricing)',
     coworkErrorInsufficientBalance: 'API 余额不足，请充值后重试。',
+    // 企业版余额不足：企业员工自己手上没有充值入口，「请充值后重试」对他不可执行。
+    // 对话页（renderer 的 coworkErrorEnterpriseInsufficientBalance）从一开始就说
+    // 「请企业管理员充值」，IM 回执与定时任务运行历史也要跟它说同一句 —— 2026-09-26
+    // 用户反馈同一个余额不足，运行历史和任务对话页并排看是两句不同的话。
+    coworkErrorEnterpriseInsufficientBalance: '当前余额不足，请企业管理员充值后继续使用',
     // 企业套餐额度耗尽（41606~41608）。缺失这三条时 getEnterpriseQuotaErrorMessage
     // 会把 i18n key 原样透出到对话里，用户看到 coworkErrorEnterprise... 这种裸 key。
     coworkErrorEnterpriseMemberQuotaExhausted:
@@ -589,6 +594,10 @@ browserCredentialApprovalHeader: 'Saved login',
     coworkErrorFreeQuotaExhausted:
       'Your credits have been used up. Upgrade your plan to continue.\n\n[Upgrade or recharge](https://lobsterai.youdao.com/portal#/pricing)',
     coworkErrorInsufficientBalance: 'Insufficient API balance. Please top up and try again.',
+    // Enterprise-flavoured counterpart, matching the renderer's copy so the chat
+    // page and the IM / scheduled-task surfaces say the same thing.
+    coworkErrorEnterpriseInsufficientBalance:
+      'Insufficient balance. Ask your enterprise administrator to recharge and try again.',
     // Enterprise plan quota exhaustion (41606~41608). Without these entries
     // getEnterpriseQuotaErrorMessage leaks the raw i18n key into the chat.
     coworkErrorEnterpriseMemberQuotaExhausted:
