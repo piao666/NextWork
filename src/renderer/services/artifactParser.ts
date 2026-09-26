@@ -12,6 +12,25 @@ import {
 import type { CoworkMessage } from '../types/cowork';
 
 /**
+ * Collapse repeated path separators (`C:\\Users\\x` → `C:\Users\x`).
+ *
+ * The model over-escapes Windows paths inside tool-call arguments: measured on
+ * a real session (2026-09-26), `write`'s `toolInput.path` and the engine's own
+ * `Successfully wrote ... bytes to <path>` receipt both carry double
+ * backslashes, while the model writes the same path with single backslashes in
+ * its final reply. The two forms then hash to different dedupe keys, so one
+ * file yields two artifact cards in the same turn — the tool-side card and the
+ * reply-side card — even though `dedupeArtifactsForDisplay` runs on both.
+ *
+ * A leading `\\` (UNC prefix) is preserved: collapsing it to `\server\share`
+ * could make a network path collide with a same-named local one.
+ */
+function collapseRepeatedPathSeparators(filePath: string): string {
+  const uncPrefix = /^[\\/]{2}(?![\\/])/.test(filePath) ? filePath.slice(0, 2) : '';
+  return uncPrefix + filePath.slice(uncPrefix.length).replace(/([\\/])\1+/g, '$1');
+}
+
+/**
  * Normalize a local artifact path from markdown, MEDIA tokens, or tool metadata.
  */
 export function normalizeArtifactFilePath(filePath: string): string {
@@ -44,7 +63,7 @@ export function normalizeArtifactFilePath(filePath: string): string {
   }
   // Strip leading / before drive letter (e.g. /D:/path from file:///D:/path)
   if (/^\/[A-Za-z]:/.test(normalized)) normalized = normalized.slice(1);
-  return normalized;
+  return collapseRepeatedPathSeparators(normalized);
 }
 
 /**
