@@ -30,6 +30,7 @@ import { createDeferredCore } from "../shared/deferred.js";
 import { normalizeDeliveryContext } from "../utils/delivery-context.shared.js";
 import { markBackgrounded } from "./bash-process-registry.js";
 import { describeExecTool } from "./bash-tools.descriptions.js";
+import { resolveDingTalkSendViaDwsDenial } from "./bash-tools.exec-dingtalk-send-guard.js";
 import { processGatewayAllowlist } from "./bash-tools.exec-host-gateway.js";
 import { executeNodeHostCommand } from "./bash-tools.exec-host-node.js";
 import {
@@ -458,6 +459,16 @@ export function createExecTool(
           ...preparedRunEnvironment,
           warnings,
         });
+
+        // 硬闸门（bash-tools.exec-dingtalk-send-guard.ts）：钉钉发消息禁止走 dws CLI。
+        // 必须排在 host 分支之前——node host 下面会提前 return；命中即拒绝并把改道指引回给模型。
+        const dingTalkSendViaDwsDenial = resolveDingTalkSendViaDwsDenial({
+          command: params.command,
+          cwd: workdir ?? "",
+        });
+        if (dingTalkSendViaDwsDenial) {
+          throw new ExecProcessPreflightError(dingTalkSendViaDwsDenial);
+        }
 
         if (host === "node") {
           return executeNodeHostCommand({
