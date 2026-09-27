@@ -470,6 +470,7 @@ import {
   DEFAULT_MANAGED_AGENT_ID,
   OpenClawChannelSessionSync,
 } from './libs/openclawChannelSessionSync';
+import { trackConfigSync } from './libs/configSyncGate';
 import { CONFIG_DELIVERY_FALLBACK_REASON_PREFIX, deliverOpenClawConfigToGateway, OpenClawConfigDeliveryMode } from './libs/openclawConfigDelivery';
 import {
   classifyAppConfigChange,
@@ -3815,9 +3816,14 @@ const syncOpenClawConfig = async (
   const restartRequired =
     options.restartGatewayIfRunning === true
     || options.expectedImpact === OpenClawConfigImpact.Restart;
-  const resultPromise = startAfterPrevious
-    .then(() => ensureMcpBridgeStarted('config sync'))
-    .then(() => _syncOpenClawConfigImpl(options));
+  // 登记到 configSyncGate：turn 起跑前会等这次同步（写文件 + config.set 热投递）
+  // 收敛，免得投递的 reload 换代掉正在起跑的 turn（0926 22:59 那次 supersede）。
+  // 见 src/main/libs/configSyncGate.ts 文件头。登记不改 await 语义。
+  const resultPromise = trackConfigSync(
+    startAfterPrevious
+      .then(() => ensureMcpBridgeStarted('config sync'))
+      .then(() => _syncOpenClawConfigImpl(options)),
+  );
   const barrierPromise = resultPromise.then((result) => {
     if (!result.success) {
       throw new Error(result.error || 'OpenClaw config sync failed.');

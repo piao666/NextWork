@@ -147,6 +147,7 @@ import {
   stripTrailingSilentReplyTail,
   stripTrailingSilentReplyToken,
 } from '../openclawHistory';
+import { hasInFlightConfigSync, waitForConfigSyncSettled } from '../configSyncGate';
 import { buildOpenClawLocalTimeContextPrompt } from '../openclawLocalTimeContextPrompt';
 import {
   resolveOpenClawThinkingLevelForModel,
@@ -6244,6 +6245,21 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     const imageAttachmentValidation = validateRuntimeImageAttachments(options.imageAttachments);
     if (imageAttachmentValidation.ok === false) {
       throw new Error(imageAttachmentValidation.error);
+    }
+    // 配置同步收敛闸（0926）：引擎处理 config reload 时会换代 prepared model
+    // runtime owner，起跑前若不把在飞的配置同步等落地，turn 会在 chat.send 之后被
+    // supersede 抛错（详见 src/main/libs/configSyncGate.ts 文件头）。超时则照常起跑。
+    // 位置要求：必须排在 activeTurns.set() 之前——等待中的 turn 才算不得「活跃」，
+    // 否则任何等 turn 空闲的投递侧逻辑都会跟它互相等死。
+    if (hasInFlightConfigSync()) {
+      const configSyncWaitStartedAtMs = Date.now();
+      const configSyncSettled = await waitForConfigSyncSettled();
+      console.log(
+        '[OpenClawRuntime] waited for in-flight config sync before turn start.',
+        `Session ${sessionId}.`,
+        `Waited ${Date.now() - configSyncWaitStartedAtMs}ms.`,
+        `Settled ${configSyncSettled}.`,
+      );
     }
     const firstResponseTiming: FirstResponseTiming = { turnStartedAtMs: Date.now() };
     markCoworkTurnStart(sessionId);

@@ -106,7 +106,11 @@ const buildCapabilityGroup = (
   maxItems: number,
 ): string[] => {
   if (refs.length === 0) {
-    return [`    <${groupName} count="0" />`];
+    // 空的能力组整条省略，不输出 `count="0"`：模型会把「0」读成「该能力缺失」
+    // 的证据。0926 实测——外观定制套件本就不依赖任何 MCP server（其 mcpServers
+    // 定义恒为 []），模型却据 `<mcpServers count="0" />` 断定「两个专用工具当前
+    // 并未接入本会话」并拒绝执行，尽管那两个工具在同一次会话里刚刚调用成功过。
+    return [];
   }
 
   const visibleRefs = refs.slice(0, maxItems);

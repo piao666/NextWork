@@ -36,6 +36,10 @@ import ActivityGroupBlock from './ActivityGroupBlock';
 import AgentContextAvatar, { type AgentSelectorOption } from './AgentContextAvatar';
 import AssistantMessageItem from './AssistantMessageItem';
 import AssistantMessageMeta from './AssistantMessageMeta';
+import {
+  isCoworkErrorBearingMessage,
+  resolveCoworkErrorGroupDisplay,
+} from './coworkActiveError';
 import EnginePreparingPanel from './EnginePreparingPanel';
 import MediaPollingIndicator from './MediaPollingIndicator';
 import { MessageCopyButton } from './MessageActionButton';
@@ -595,6 +599,22 @@ const AssistantTurnBlock: React.FC<{
     return Math.max(0, endMs - turnStartMs);
   }, [turn, turnStartMs, isStreamingTurn, liveNowMs]);
   const visibleAssistantItems = getVisibleAssistantItems(turn.assistantItems);
+  // 本轮错误收敛成一份呈现（判词 + 技术详情），与输入框上方 warning 条同源 ——
+  // `resolveCoworkErrorGroupDisplay` 和 `resolveActiveCoworkError` 用的是同一套判据，
+  // 历史轮次里的报错卡片因此和当时的 warning 说的是同一句话。
+  //
+  // 一次失败常落两条错误消息（主进程带 errorDetail 的那条 + 引擎兜底/只有 error 的那条），
+  // 对话流里原本两条各渲染一张卡片、文案还各不相同：2026-09-26 用户要求整组只在第一条的
+  // 位置渲染一张卡片，组内其余消息不再重复（判词与详情都取整组收敛的结果）。
+  const turnErrorDisplay = useMemo(() => {
+    const errorMessages: CoworkMessage[] = [];
+    for (const item of turn.assistantItems) {
+      if ('message' in item && isCoworkErrorBearingMessage(item.message)) {
+        errorMessages.push(item.message);
+      }
+    }
+    return resolveCoworkErrorGroupDisplay(errorMessages);
+  }, [turn.assistantItems]);
   const consolidatedItems = useMemo(
     () => consolidateMediaPolling(visibleAssistantItems),
     [visibleAssistantItems],
@@ -784,6 +804,11 @@ const AssistantTurnBlock: React.FC<{
   }, [turn.id]);
 
   const renderSystemMessage = (message: CoworkMessage) => {
+    // 本轮的报错走整组收敛的判词与详情源，与输入框上方的 warning 条同源
+    //（`turnErrorDisplay` 与 `resolveActiveCoworkError` 共用一套判据）。
+    const groupError = turnErrorDisplay && isCoworkErrorBearingMessage(message)
+      ? turnErrorDisplay
+      : null;
     const isError = !hasText(message.content) && typeof message.metadata?.error === 'string';
     const rawContent = hasText(message.content)
       ? message.content
@@ -796,7 +821,9 @@ const AssistantTurnBlock: React.FC<{
     if (isCreditQuotaExhaustedKey(errorKey)) {
       return <CreditQuotaExhaustedBanner />;
     }
-    const displayContent = getSystemMessageDisplayContent(message, normalizedContent);
+    const displayContent = groupError
+      ? groupError.title
+      : getSystemMessageDisplayContent(message, normalizedContent);
     const content = mapDisplayText ? mapDisplayText(displayContent) : displayContent;
     if (!content.trim() && !isContextCompactionMessage(message)) return null;
 
@@ -810,7 +837,9 @@ const AssistantTurnBlock: React.FC<{
       );
     }
 
-    const errorDetail = parseCoworkErrorDetail(message.metadata?.errorDetail);
+    // 报错的技术详情取自整组收敛时选中的那条（带 errorDetail 的优先）；非错误消息取自己。
+    const detailSource = groupError ? groupError.detailSource : message;
+    const errorDetail = parseCoworkErrorDetail(detailSource.metadata?.errorDetail);
     const errorModelLine = errorDetail ? buildErrorModelLine(errorDetail) : null;
 
     return (
@@ -917,6 +946,20 @@ const AssistantTurnBlock: React.FC<{
     // 已被输入框上方的错误条接管的错误消息，不在对话流里重复渲染。
     const itemMessageId = 'message' in item && item.message ? item.message.id : null;
     if (itemMessageId && suppressedMessageIds?.has(itemMessageId)) return null;
+
+    // 本轮的报错：组内只在第一条错误消息的位置渲染一张卡片，判词与技术详情取整组收敛的
+    // 结果（`turnErrorDisplay`，与警告条同源）。其余同组错误消息不重复渲染 —— 引擎兜底
+    // 消息即使落在 assistant 分支，也并到这张卡片里讲。
+    if (
+      itemMessageId
+      && turnErrorDisplay
+      && 'message' in item
+      && isCoworkErrorBearingMessage(item.message)
+    ) {
+      if (itemMessageId !== turnErrorDisplay.messageIds[0]) return null;
+      const errorCard = renderSystemMessage(item.message);
+      return errorCard ? <div key={itemMessageId}>{errorCard}</div> : null;
+    }
 
     if (item.type === 'media_polling_group') {
       const nextItem = items[index + 1];

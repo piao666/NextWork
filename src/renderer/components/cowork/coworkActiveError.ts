@@ -12,7 +12,7 @@ import {
   sanitizeCoworkErrorBrandText,
 } from '../../../shared/cowork/errorDetail';
 import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
-import { resolveFriendlyCoworkErrorText } from '../../services/coworkErrorDisplay';
+import { isEngineFailureFallbackText, resolveFriendlyCoworkErrorText } from '../../services/coworkErrorDisplay';
 import { i18nService } from '../../services/i18n';
 import {
   type CoworkImageAttachment,
@@ -67,10 +67,26 @@ const DETAIL_LINE_MAX_CHARS = 240;
  */
 const ERROR_BEARING_TYPES: ReadonlySet<CoworkMessage['type']> = new Set(['system', 'assistant']);
 
+/**
+ * 引擎失败时会把兜底文案合成一条**普通 assistant 消息**写进转录 —— 没有
+ * `metadata.isError`、也没有 `metadata.error`（见
+ * openclawRuntimeAdapter 的 isOpenClawFailureFinalText 与 cron 历史同步路径），
+ * 所以它一直是「不在错误条管辖范围内」的普通回复。可它和真正的错误消息说的是
+ * 同一件事：这一轮挂了。不把它算进来，错误条就会和它在对话流里各讲一句 ——
+ * 2026-09-26 用户实证：「当前余额不足，请企业管理员充值后继续使用」（错误条，
+ * 取自带 errorDetail 的 system 消息）与「模型请求失败，请重试…」（对话流里的
+ * 兜底消息）并排出现，用户以为是两个报错。
+ */
+const isEngineFailureFallbackMessage = (message: CoworkMessage): boolean => (
+  message.type === 'assistant'
+  && message.metadata?.isThinking !== true
+  && isEngineFailureFallbackText(message.content)
+);
+
 export const isCoworkErrorBearingMessage = (message: CoworkMessage): boolean => (
   ERROR_BEARING_TYPES.has(message.type)
   && (message.metadata?.isError === true || hasText(message.metadata?.error))
-);
+) || isEngineFailureFallbackMessage(message);
 
 /** 与用户可见对话流无关、需要跳过倒扫的消息：工具调用/结果，以及既无错误又无文本的系统消息（上下文压缩分隔、媒体完成提示等）。 */
 const isStreamNoise = (message: CoworkMessage): boolean => {
@@ -98,6 +114,24 @@ const messageErrorText = (message: CoworkMessage): string => {
 };
 
 /**
+ * 一组错误里由谁定标题。
+ *
+ * 默认取组尾 —— 它通常是最具体的那条。但引擎兜底 assistant 消息
+ *（`isEngineFailureFallbackMessage`）也可能落在组尾，它只有一句通用文案，
+ * 顶掉组里带 errorDetail 的那条（余额不足、429 …）就把准确的判词弄丢了。
+ * 所以优先取组内最后一条带结构化 errorDetail 的，其次才是带 error 的。
+ */
+const resolveTitleSourceMessage = (group: CoworkMessage[]): CoworkMessage => {
+  for (let index = group.length - 1; index >= 0; index -= 1) {
+    if (group[index].metadata?.errorDetail) return group[index];
+  }
+  for (let index = group.length - 1; index >= 0; index -= 1) {
+    if (hasText(group[index].metadata?.error)) return group[index];
+  }
+  return group[group.length - 1];
+};
+
+/**
  * 一组错误的友好主文案。
  *
  * 「模型不可用」压过组内其他任何一条：同一轮里引擎判定 `model not allowed` 之后，
@@ -115,7 +149,7 @@ const resolveErrorTitle = (group: CoworkMessage[]): string => {
     return sanitizeCoworkErrorBrandText(i18nService.t(CoworkErrorI18nKey.ModelUnavailable));
   }
 
-  const message = group[group.length - 1];
+  const message = resolveTitleSourceMessage(group);
   const friendly = resolveFriendlyCoworkErrorText({
     content: message.content,
     error: typeof message.metadata?.error === 'string' ? message.metadata.error : undefined,
@@ -125,6 +159,39 @@ const resolveErrorTitle = (group: CoworkMessage[]): string => {
   if (friendly.trim()) return friendly.trim();
   const key = classifyErrorKey(messageErrorText(message));
   return sanitizeCoworkErrorBrandText(i18nService.t(key ?? 'coworkErrorUnknown'));
+};
+
+/**
+ * 一段消息里的错误收敛成一份面向用户的呈现（对话流的历史轮次用）。
+ *
+ * 与输入框上方 warning 条（`resolveActiveCoworkError`）同源 —— 同一个失败，在对话流
+ * 的历史轮次里和当时的 warning 上必须是同一句话。2026-09-26 用户实证：历史轮次那张
+ * 报错卡片说的是「模型请求失败，请重试…」（该条消息自己的文案），而当时 warning 说的是
+ * 带 errorDetail 判出来的「当前余额不足，请企业管理员充值后继续使用」，两处并排看
+ * 像两个不同的报错。
+ *
+ * `messageIds` 按传入顺序给出组内错误消息 id：调用方只在第一条的位置渲染这一张卡片，
+ * 组内其余错误消息不再各渲染一张（同一次失败的多条错误消息就是这么重复出来的）。
+ */
+export interface CoworkErrorGroupDisplay {
+  /** 整组收敛出的一句判词，等同于当时 warning 的标题。 */
+  title: string;
+  /** 技术详情该取自哪条消息：带 errorDetail 的优先，回落组尾。 */
+  detailSource: CoworkMessage;
+  /** 组内错误消息 id，按消息顺序。 */
+  messageIds: readonly string[];
+}
+
+export const resolveCoworkErrorGroupDisplay = (
+  messages: readonly CoworkMessage[],
+): CoworkErrorGroupDisplay | null => {
+  const group = messages.filter(isCoworkErrorBearingMessage);
+  if (group.length === 0) return null;
+  return {
+    title: resolveErrorTitle(group),
+    detailSource: resolveTitleSourceMessage(group),
+    messageIds: group.map(message => message.id),
+  };
 };
 
 const buildErrorDetailLine = (message: CoworkMessage): string | null => {
@@ -178,7 +245,9 @@ const buildErrorDetailText = (message: CoworkMessage): ErrorDetailBlock | null =
  *
  * 不能只认「连着挂」的那几条：一次失败常落多条错误，带 errorDetail（模型、HTTP
  * 状态码、服务端原文）的往往不是最后那条 —— 只取尾部那条的话，错误条就成了
- * 光有标题、点开技术详情什么都没有的空壳。
+ * 光有标题、点开技术详情什么都没有的空壳。引擎的失败兜底 assistant 消息同样
+ * 算在里面（`isEngineFailureFallbackMessage`），它和错误消息讲的是一件事，
+ * 由错误条一处讲完，对话流里不再重复。
  */
 const collectTurnErrorGroup = (
   messages: CoworkMessage[],

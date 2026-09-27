@@ -153,6 +153,20 @@ const ENGINE_ASSISTANT_FALLBACK_TEMPLATES: Array<[RegExp, string]> = [
   ],
 ];
 
+/**
+ * 这段文本是不是引擎的失败兜底模板。判定与 {@link localizeEngineFallbackAssistantText}
+ * 同源：英文原文命中模板，或者是这些模板已经本地化之后的样子（写入转录时就换了中文）。
+ * 错误条要靠它认出「引擎把兜底文案当普通 assistant 消息写进转录」的那条消息
+ *（见 coworkActiveError 的 isCoworkErrorBearingMessage）。
+ */
+export const isEngineFailureFallbackText = (text?: string | null): boolean => {
+  const trimmed = (text ?? '').trim();
+  if (!trimmed) return false;
+  return ENGINE_ASSISTANT_FALLBACK_TEMPLATES.some(([pattern, key]) => (
+    pattern.test(trimmed) || i18nService.t(key) === trimmed
+  ));
+};
+
 export const localizeEngineFallbackAssistantText = (text?: string | null): string => {
   const input = text ?? '';
   const trimmed = input.trim();
