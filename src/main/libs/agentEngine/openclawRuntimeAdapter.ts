@@ -227,6 +227,8 @@ import {
   findTailAlignment,
   getLocalMediaAttachmentsKey,
   isSameReconciledEntry,
+  mergePendingScheduledTaskRunEntries,
+  PENDING_SCHEDULED_TASK_RUN_FLAG,
   type ReconciledConversationEntry,
 } from './openclawConversationReconciliation';
 import {
@@ -3165,6 +3167,12 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    * 所以此前从未调用过 sessions.messages.subscribe，渠道会话因此没有实时通道。
    */
   private readonly subscribedChannelMessageKeys = new Set<string>();
+  /**
+   * 已经把任务提示词写进会话的 cron run（sessionId + jobId + runAtMs）。
+   * 引擎对同一次 run 会重复广播 started 事件，没有这个去重就会写进多条一模一样的
+   * 任务消息。
+   */
+  private readonly surfacedCronRunTaskMessages = new Set<string>();
   /** Channel sessionKeys explicitly deleted by the user. Polling will not re-create these. */
   private readonly deletedChannelKeys = new Set<string>();
   /** Sessions that were manually stopped by the user. Used to suppress the timeout hint
@@ -10029,6 +10037,14 @@ this.logAssistantModelLabel(
   private markCronSessionRunning(payload: unknown): void {
     if (!this.channelSessionSync) return;
 
+    // Both handlers are fed every cron event (see the `cron` branch in
+    // handleGatewayEvent), and extractCronRunSessionKey accepts started *and*
+    // finished — so without this guard a single event would run the run-raise
+    // and the run-settle pass back to back. That is what made 执行中 invisible:
+    // a payload raised the session to running and the very next statement
+    // settled it to completed (2ms apart, measured 2026-09-27).
+    if (!isRecord(payload) || payload.action !== 'started') return;
+
     // The gateway's own jobs (heartbeat monitor, skill collection review) are
     // not scheduled tasks the user ever created: showing them as "[定时]" rows
     // that spin on every internal wake would be pure noise.
@@ -10055,6 +10071,8 @@ this.logAssistantModelLabel(
 
     this.rememberSessionKey(sessionId, sessionKey);
     this.cronRunsInFlight.set(sessionId, Date.now());
+    // 让任务在界面上立刻可见：run 一开始就把任务提示词写进目标会话。
+    this.surfaceCronRunTaskMessage(sessionId, payload);
 
     const session = this.store.getSession(sessionId);
     if (!session || session.status === 'running') return;
@@ -10077,8 +10095,55 @@ this.logAssistantModelLabel(
    * session it owns. Tracked through the run's own key, not the delivery-aware
    * history key.
    */
+  /**
+   * Writes the scheduled task's own prompt into the target conversation the
+   * moment its run starts.
+   *
+   * The engine runs a job in its own run-scoped session and only mirrors the
+   * result into the delivery conversation, so until the run finishes that
+   * conversation is completely silent — the task looked like it produced an
+   * answer out of nowhere. Surfacing the prompt up front makes a scheduled run
+   * read like any other turn: the request first, then the answer.
+   *
+   * Marked with PENDING_SCHEDULED_TASK_RUN_FLAG: the engine's transcript has no
+   * counterpart for this entry (the task was never sent in this conversation),
+   * so reconciliation would otherwise drop it on the first replace after the
+   * run settles.
+   */
+  private surfaceCronRunTaskMessage(sessionId: string, payload: unknown): void {
+    if (!isRecord(payload)) return;
+    const job = isRecord(payload.job) ? payload.job : null;
+    const jobPayload = job && isRecord(job.payload) ? job.payload : null;
+    const message = typeof jobPayload?.message === 'string' ? jobPayload.message.trim() : '';
+    if (!message) return;
+
+    const jobId = typeof payload.jobId === 'string' ? payload.jobId : '';
+    const runAtMs = typeof payload.runAtMs === 'number' ? payload.runAtMs : 0;
+    const runKey = `${sessionId}\x1f${jobId}\x1f${runAtMs}`;
+    if (this.surfacedCronRunTaskMessages.has(runKey)) return;
+
+    // 同一轮重复广播会落到同一个 runKey 上；另外这条 user 消息可能已经由别的
+    // 路径写进去了，落库前再看一眼尾部，避免同一条任务消息出现两次。
+    const last = this.store.getRecentConversationMessages(sessionId, 1)[0];
+    if (last && last.type === 'user' && last.content.trim() === message) return;
+
+    this.surfacedCronRunTaskMessages.add(runKey);
+    this.store.addMessage(sessionId, {
+      type: 'user',
+      content: message,
+      metadata: { [PENDING_SCHEDULED_TASK_RUN_FLAG]: true },
+    });
+    console.log(
+      '[CronRunStatus] surfaced cron task message up front.',
+      `Session ${sessionId}.`,
+      `Job ${jobId}.`,
+      `Chars ${message.length}.`,
+    );
+  }
+
   private markCronSessionFinished(payload: unknown): void {
     if (!this.channelSessionSync) return;
+    if (!isRecord(payload) || payload.action !== 'finished') return;
 
     const sessionKey = extractCronRunSessionKey(payload);
     if (!sessionKey || !isCronSessionKey(sessionKey)) return;
@@ -10880,6 +10945,19 @@ this.logAssistantModelLabel(
       const errorRunId = eventRunId
         ?? errorTurn?.runId
         ?? (typeof data.runId === 'string' ? data.runId : null);
+      // 失败的终态在 lifecycle phase=error 这一刻就已经确定，但下面的兜底窗口要等到
+      // gateway 的 chat error（或 20s 超时）才落状态。这段窗口里任务调度侧的结算
+      // 还会把会话刷成 completed（见 markCronSessionFinished），侧边栏因此长时间显示
+      // 「已完成」——2026-09-27 实测定时任务失败后 15s 图标才变红。
+      // 这里只提前状态位：错误消息、chat.abort、turn 清理仍留在兜底窗口里，语义不变。
+      if (errorTurn && !this.isPrewarmTurnActive(errorTurn)) {
+        const failingSession = this.store.getSession(sessionId);
+        if (failingSession && failingSession.status !== 'error') {
+          this.store.updateSession(sessionId, { status: 'error' });
+          this.emitSessionStatus(sessionId, 'error');
+          this.notifySessionsChanged(sessionId);
+        }
+      }
       setTimeout(() => {
         const turn = this.activeTurns.get(sessionId);
         if (!turn) return; // Already handled by handleChatError
@@ -14281,6 +14359,14 @@ this.logAssistantModelLabel(
           'alignIdx:', alignment?.localIdx ?? -1,
         );
       }
+
+      // Neither branch above can see the「定时任务已发起」message the app wrote
+      // itself: the engine's transcript has no counterpart for it (the task was
+      // not sent in this conversation — the delivery mirror only carries the
+      // result), so tail alignment never matches it and both branches drop it.
+      // Merge it back so the task message the user just watched appear does not
+      // vanish the moment the run settles.
+      entriesToStore = mergePendingScheduledTaskRunEntries(entriesToStore, localEntries);
 
       this.store.replaceConversationMessages(sessionId, applyLocalTimestampsToEntries(entriesToStore, localEntries));
       this.channelSyncCursor.set(sessionId, authoritativeEntries.length);

@@ -268,6 +268,11 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
   const showRunningStatus = task.status === CoworkSessionStatusValue.Running;
   const showCompletedStatus = task.indicator === AgentSidebarIndicator.CompletedUnread;
   const showErrorStatus = task.status === CoworkSessionStatusValue.Error;
+  // 左侧插槽（absolute left-1）同时只容纳一个标记：状态标记与任务类型标记
+  // （定时任务时钟 / IM 平台 logo）位置重合，靠 DOM 顺序决定叠放，后渲染的类型标记
+  // 会盖住运行中、未读和失败告警。因此状态标记优先，类型标记让位。
+  const showStatusMarker = showRunningStatus || showCompletedStatus || showErrorStatus;
+  const showTypeMarker = !showStatusMarker && !isBatchMode;
   const statusLabel = showRunningStatus
     ? i18nService.t('myAgentSidebarRunning')
     : showCompletedStatus
@@ -300,7 +305,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
       {!isActivityRow
         && !isBatchMode
         && !isRenaming
-        && (showRunningStatus || showCompletedStatus || showErrorStatus) && (
+        && showStatusMarker && (
         <span
           className="absolute left-1 top-1/2 inline-flex h-3.5 w-3.5 -translate-y-1/2 items-center justify-center"
           title={statusLabel}
@@ -359,7 +364,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
         />
       ) : (
         <>
-          {task.isScheduledTask && (
+          {task.isScheduledTask && showTypeMarker && (
             <span
               className={`absolute left-1 top-1/2 inline-flex h-3.5 w-3.5 -translate-y-1/2 items-center justify-center ${
                 isSelectionDisabled ? 'text-foreground/30' : 'text-secondary'
@@ -371,7 +376,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
               <ClockIcon className="h-3.5 w-3.5" aria-hidden="true" />
             </span>
           )}
-          {imPlatformLogo && imPlatformLabel && (
+          {imPlatformLogo && imPlatformLabel && showTypeMarker && (
             <span
               className="absolute left-1 top-1/2 inline-flex h-3.5 w-3.5 -translate-y-1/2 items-center justify-center"
               role="img"

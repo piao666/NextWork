@@ -100,6 +100,38 @@ test('task rows render running, completed, and error status markers in the fixed
   expect(errorHtml).toContain('text-[#F00E0E]');
 });
 
+test('the leading slot shows the status marker instead of the task type marker', () => {
+  const originalLanguage = i18nService.getLanguage();
+  try {
+    i18nService.setLanguage('zh', { persist: false });
+    // 定时任务失败时时钟会盖住红色告警，因此状态标记优先，类型标记让位。
+    const failingScheduledHtml = renderTask(true, { status: CoworkSessionStatusValue.Error });
+    expect(failingScheduledHtml).toContain('text-[#F00E0E]');
+    expect(failingScheduledHtml).not.toContain('aria-label="定时任务"');
+
+    const runningScheduledHtml = renderTask(true, {
+      status: CoworkSessionStatusValue.Running,
+      indicator: AgentSidebarIndicator.Running,
+    });
+    expect(runningScheduledHtml).toContain('src="/icon_loading.png"');
+    expect(runningScheduledHtml).not.toContain('aria-label="定时任务"');
+
+    const failingImHtml = renderTask(false, {
+      title: '[微信] group:o9cq',
+      imPlatform: 'weixin',
+      status: CoworkSessionStatusValue.Error,
+    });
+    expect(failingImHtml).toContain('text-[#F00E0E]');
+    expect(failingImHtml).not.toContain('aria-label="微信"');
+
+    // 无状态标记时类型标记照常显示。
+    const idleScheduledHtml = renderTask(true);
+    expect(idleScheduledHtml).toContain('aria-label="定时任务"');
+  } finally {
+    i18nService.setLanguage(originalLanguage, { persist: false });
+  }
+});
+
 test('task row actions keep the overflow menu immediately before the pin action', () => {
   const html = renderTask(false);
   const overflowIndex = html.indexOf(i18nService.t('coworkSessionActions'));
