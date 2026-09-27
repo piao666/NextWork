@@ -228,6 +228,13 @@ interface CronJobServiceDeps {
 export interface ScheduledTaskJobDelivery {
   mode: DeliveryModeType;
   channel?: string;
+  /**
+   * IM 投递目标（peer id）与账号。
+   * `resolveOrCreateCronSession` 靠它把「结果投递到 IM」的 run 归属到那条会话，
+   * 从而让 run 的实时事件落到用户正在看的对话里；只留 mode/channel 就没法定位。
+   */
+  to?: string;
+  accountId?: string;
 }
 
 type InternalScheduledTaskCandidate = {
@@ -889,11 +896,13 @@ export class CronJobService {
 
   private cacheJobDelivery(
     jobId: string,
-    delivery?: { mode: DeliveryModeType; channel?: string } | null,
+    delivery?: { mode: DeliveryModeType; channel?: string; to?: string; accountId?: string } | null,
   ): void {
     this.jobDeliveryCache.set(jobId, {
       mode: delivery?.mode ?? DeliveryMode.None,
       ...(delivery?.channel ? { channel: delivery.channel } : {}),
+      ...(delivery?.to ? { to: delivery.to } : {}),
+      ...(delivery?.accountId ? { accountId: delivery.accountId } : {}),
     });
   }
 
@@ -1001,6 +1010,30 @@ export class CronJobService {
       return true;
     }
     return owner === ownerKey;
+  }
+
+  /**
+   * 当前账号名下的任务 id 集合；null = 不做过滤。
+   *
+   * 与 resolveVisibleJobIds 的区别：那个面向"引擎返回的全量任务"（顺带完成就地认领），
+   * 这个面向"引擎返回的全量运行历史"—— cron.runs 的 scope:'all' 只回 jobId，没有任务
+   * 对象。两处的归属判定必须同源，否则会出现"任务列表里没有这个任务、运行历史里却有
+   * 它的记录"这种矛盾观感。
+   *
+   * 调用前必须先跑过一次 listGatewayJobs：未登记的老任务在那里被就地认领，否则这里
+   * 会把它们当"别人的任务"整批滤掉，老用户升级后就只剩空的历史列表。
+   */
+  private visibleOwnedJobIds(): Set<string> | null {
+    const scope = this.ownerScope;
+    if (!scope) return null;
+    const ownerKey = scope.getOwnerAccountKey();
+    if (!ownerKey || ownerKey === LOCAL_ACCOUNT_OWNER_KEY) return null;
+    const owners = scope.loadOwners();
+    const ids = new Set<string>();
+    owners.forEach((owner, id) => {
+      if (owner === ownerKey) ids.add(id);
+    });
+    return ids;
   }
 
   /**
@@ -1255,6 +1288,12 @@ export class CronJobService {
     const job = await this.getJobRaw(jobId);
     if (job && isInternalScheduledTaskJob(job)) return [];
 
+    // 别的账号的任务：getJobRaw 拿不到它（listGatewayJobs 已按账号过滤），但下面这条
+    // 请求是直接打引擎的 cron.runs —— 不过闸的话，换账号后靠残留的 jobId 就能问出
+    // 上一个账号任务的运行记录与报错。未登记的任务走就地认领路径放行，与
+    // isJobVisibleForCurrentAccount 同一取舍。
+    if (!this.isJobVisibleForCurrentAccount(jobId)) return [];
+
     const client = await this.client();
     const visibleLimit = normalizeRunPageNumber(limit);
     const visibleOffset = normalizeRunPageNumber(offset);
@@ -1300,6 +1339,8 @@ export class CronJobService {
   async countRuns(jobId: string): Promise<number> {
     const job = await this.getJobRaw(jobId);
     if (job && isInternalScheduledTaskJob(job)) return 0;
+    // 与 listRuns 同一道闸：这条也直接打引擎，不过闸就能问出别人任务的运行次数。
+    if (!this.isJobVisibleForCurrentAccount(jobId)) return 0;
 
     const client = await this.client();
     // limit 不能传 0：cron.runs 的 schema 是
@@ -1338,6 +1379,10 @@ export class CronJobService {
     // Run-history suppression needs each job's full delivery config (jobs
     // without an explicit delivery target must not show delivery failures).
     const deliveryMap = new Map(jobs.map(job => [job.id, job.delivery]));
+    // 运行历史走 cron.runs 的 scope:'all'：entries 里是全设备的记录，只有 jobId。
+    // 上面这次 listGatewayJobs 已经完成了未登记任务的就地认领，所以此刻算出来的集合
+    // 就是"当前账号名下"的完整集合。
+    const visibleJobIds = this.visibleOwnedJobIds();
     const targetCount = visibleOffset + visibleLimit;
     const visibleRuns: ScheduledTaskRunWithName[] = [];
     for (const job of jobs) {
@@ -1367,6 +1412,7 @@ export class CronJobService {
 
       for (const entry of entries) {
         if (internalJobIds.has(entry.jobId)) continue;
+        if (visibleJobIds && !visibleJobIds.has(entry.jobId)) continue;
         const run = mapGatewayRun(entry, deliveryMap.get(entry.jobId));
         if (!matchesRunFilter(run, filter)) continue;
         visibleRuns.push({

@@ -93,6 +93,30 @@ describe('rebranded kit name restore', () => {
   });
 });
 
+describe('business entity names keep their English spelling', () => {
+  const publicBrand = '企业AI工作台';
+
+  test('does not rebrand a DingTalk group name that mixes English and Chinese', () => {
+    const content = [
+      '消息已成功发送到 nextwork龙虾产研群。',
+      '- 群名称/收件人：nextwork龙虾产研群',
+      '- 群成员数：21人',
+    ].join('\n');
+
+    expect(sanitizeBrandText(content)).toBe(content);
+  });
+
+  test('does not rebrand a brand word glued to Chinese characters or hyphens', () => {
+    expect(sanitizeBrandText('项目管理部NextWork')).toBe('项目管理部NextWork');
+    expect(sanitizeBrandText('nextwork-BUG解决群')).toBe('nextwork-BUG解决群');
+  });
+
+  test('still rebrands the product name when it stands alone', () => {
+    expect(sanitizeBrandText('用 NextWork 发消息')).toBe(`用 ${publicBrand} 发消息`);
+    expect(sanitizeBrandText('**OpenClaw** 是内部名')).toBe(`**${publicBrand}** 是内部名`);
+  });
+});
+
 describe('internal tool identifiers', () => {
   test('maps a branded tool identifier written inside inline code', () => {
     expect(sanitizeBrandText('使用 `lobsterai_skin_manage` 动作创建草稿'))

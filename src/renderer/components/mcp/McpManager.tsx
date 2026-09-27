@@ -117,6 +117,10 @@ const ClampedText: React.FC<{ text: string; className?: string }> = ({ text, cla
 const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpenAgentConversation }) => {
   const dispatch = useDispatch();
   const servers = useSelector((state: RootState) => state.mcp.servers);
+  // 换账号要重拉：MCP 服务器在主进程已按 owner_account_key 隔离，而这份列表是常驻
+  // 内存的 —— 根 reducer 会在 accountGeneration 变化时把它清空（见 store/index.ts），
+  // 但已挂载的组件不会因此再拉一次，不补这个依赖就会停在空列表。
+  const accountGeneration = useSelector((state: RootState) => state.auth.accountGeneration);
 
   const [activeTab, setActiveTab] = useState<McpTab>('installed');
   const [searchQuery, setSearchQuery] = useState('');
@@ -184,7 +188,7 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
     };
     loadServers();
     return () => { isActive = false; };
-  }, [dispatch]);
+  }, [dispatch, accountGeneration]);
 
   useEffect(() => {
     return mcpService.onChanged(async () => {

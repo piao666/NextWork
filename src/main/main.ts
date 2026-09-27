@@ -2518,6 +2518,10 @@ const getBrowserCredentialService = (): BrowserCredentialService => {
     browserCredentialService = new BrowserCredentialService(
       getStore().getDatabase(),
       safeStorage,
+      process.platform,
+      // 保存的网站密码按账号分桶。这里传闭包而非当场取值：getCurrentOwnerAccountKey
+      // 定义在本函数之后（与 getCoworkStore 同一处理）。
+      () => getCurrentOwnerAccountKey(),
     );
   }
   return browserCredentialService;
@@ -2916,20 +2920,35 @@ const ensureAccountDataOwnerClaimed = (reason: string): void => {
   } catch (error) {
     console.warn('[AccountIsolation] failed to claim legacy account data:', error);
   }
-  // 数字员工 / MCP / 插件走各自独立的栅栏（见 claimUnownedAccountAssetsForAccount）：
-  // 会话/记忆那个栅栏在本机早就写死了，复用的话这三张表永远轮不到认领，老用户升级后
-  // 会看到一个空的数字员工 / MCP / 插件列表。
+  // 数字员工 / MCP / 插件 / 账号私有配置走各自独立的栅栏（见
+  // claimUnownedAccountAssetsForAccount）：会话/记忆那个栅栏在本机早就写死了，复用的话
+  // 这几张表永远轮不到认领，老用户升级后会看到一个空的数字员工 / MCP / 插件列表，
+  // 工作目录与 embedding 密钥也会静默回落到默认值。
   try {
     const claimedAssets = getStore().claimUnownedAccountAssetsForAccount(ownerAccountKey);
     if (claimedAssets) {
       console.log(
         `[AccountIsolation] claimed legacy assets (${reason}): `
         + `${claimedAssets.agents} agent(s), ${claimedAssets.mcpServers} mcp server(s), `
-        + `${claimedAssets.plugins} plugin(s)`,
+        + `${claimedAssets.plugins} plugin(s), ${claimedAssets.configs} config value(s)`,
       );
     }
   } catch (error) {
     console.warn('[AccountIsolation] failed to claim legacy account assets:', error);
+  }
+  // 保存的网站密码：老行统一落在 'local'，不认领的话老用户升级后已存的密码会
+  // "凭空消失"（没有任何账号看得到 local 分区）。这条无需 kv 栅栏 —— 认领就是把
+  // local 行改写归属，跑完即无 local 行，天然幂等。
+  try {
+    const claimedCredentials = getBrowserCredentialService().claimUnownedCredentials(ownerAccountKey);
+    if (claimedCredentials > 0) {
+      console.log(
+        `[AccountIsolation] claimed legacy browser credentials (${reason}): `
+        + `${claimedCredentials} credential(s)`,
+      );
+    }
+  } catch (error) {
+    console.warn('[AccountIsolation] failed to claim legacy browser credentials:', error);
   }
 };
 
@@ -2945,6 +2964,23 @@ const getCoworkStore = () => {
     }
   }
   return coworkStore;
+};
+
+/**
+ * 会话 id 越权闸：供「按 id 直取」的 IPC 出口使用。
+ *
+ * 会话列表 / 搜索早已按账号过滤，但这些通道只认 id —— id 虽是不易猜的 UUID，
+ * 仍可能从桌面通知、IM 回执、旧剪贴板，或「库」页里的他人条目流到当前账号手上，
+ * 拿到它就能读到、续写、导出或 fork 上一个账号的会话。写闸（delete / rename /
+ * pin）已在用同一判定（CoworkStore.isSessionVisibleForCurrentAccount），这里把
+ * 读与控制类出口补齐。
+ *
+ * 注意：底层 `CoworkStore.getSession` 刻意不做过滤（引擎侧要按 id 读任意会话，
+ * 包括正在收尾的上一个账号的），所以闸只能加在用户出口上，不能下沉到 store。
+ */
+const isSessionAccessibleForCurrentAccount = (sessionId: string | null | undefined): boolean => {
+  const id = typeof sessionId === 'string' ? sessionId.trim() : '';
+  return id.length > 0 && getCoworkStore().isSessionVisibleForCurrentAccount(id);
 };
 
 let agentManager: AgentManager | null = null;
@@ -5215,6 +5251,18 @@ const readBooleanFlag = (value: unknown): boolean => (
   value === true || value === 1 || value === '1'
 );
 
+/**
+ * 读取持久化的 auth token。
+ *
+ * 必须留在模块顶层：启动预热与 auth:getModels 共用的 loadServerModelCatalog
+ * 同样是顶层函数，会直接引用它。此前它定义在 initApp 内部，增量编译缓存掩盖了
+ * 这个作用域错误；一旦全量编译（或依赖文件变动触发 main.ts 重检）就会报
+ * TS2304 Cannot find name 'getAuthTokens'。
+ */
+const getAuthTokens = (): { accessToken: string; refreshToken: string } | null => {
+  return getStore().get<{ accessToken: string; refreshToken: string }>('auth_tokens') || null;
+};
+
 const getAuthUserDepartmentId = (): string => {
   try {
     const user = getStore().get<Record<string, unknown>>(AUTH_USER_STORE_KEY);
@@ -5388,22 +5436,39 @@ const fetchTextServerModelMetadata = async (): Promise<ServerModelMetadata[]> =>
     }));
 };
 
-// 启动预热的模型列表抓取器：走与 renderer auth:getModels IPC 同款的
-// /api/platform/modellist 端点（net.fetch + 原始 accessToken + departmentId），
-// 返回 {code:0,success,data:[...]} 信封并规整成 ServerModelMetadataInput。
-// 专供 runStartupCacheWarmup 在启动同步前填满 serverModelMetadataCache 用。
-// 不走 getServerApiBaseUrl()/api/models/available —— 那条 baseUrl 被 newapi_config
-// 覆盖成 model-api-test.maas.com.cn，返回非信封体 → cache 空 → 只写 1 模型 → 硬重启。
-const WARMUP_MODEL_FETCH_TIMEOUT_MS = 15_000;
+// 平台模型清单（/api/platform/modellist）的统一入口：启动预热与 renderer 的
+// auth:getModels 打的是同一个端点，这里做一次抓取、进程内缓存、失败回旧值。
+//
+// 背景（2026-09-27 实测）：该端点在启动窗口期偶发长时间不返回 —— 当天 173 次
+// 请求里 39 次卡满超时（09-25 起超时率从 <2% 涨到 ~20%）。旧行为把这个延迟
+// 1:1 转成了用户可感知的等待：warmup 串在 createWindow 之前（窗口晚 15.4s），
+// auth:getModels 失败即返回 success:false → renderer 不 dispatch setServerModels
+// → 模型选择器渲染成"请先在设置中配置模型"，直到 30s 聚焦节流重试才恢复
+// （实测空窗 2 分 25 秒）。现在：
+//   1) 超时压到 8s；
+//   2) TTL 内 + in-flight 复用，启动时不再对同一端点连打两遍；
+//   3) 抓不到就回上次成功的清单（内存 → electron-store 持久化），不再退回空数组。
+//
+// 仍然走 /api/platform/modellist 而非 getServerApiBaseUrl()/api/models/available：
+// 后者的 baseUrl 被 newapi_config 覆盖成 model-api-test.maas.com.cn，返回非信封体
+// （code=undefined）→ serverModelMetadataCache 空 → 启动同步只写 1 个 primaryModel
+// 进 openclaw.json → 网关按 1 模型加载 → run-preflight 误判"缺模型"硬重启 ~47s。
+const PLATFORM_MODEL_LIST_TIMEOUT_MS = 8_000;
 
-const fetchPlatformModelListForWarmup = async (
+type PlatformModelCatalogRows = {
+  text: Array<Record<string, unknown>>;
+  image: Array<Record<string, unknown>>;
+};
+
+const requestPlatformModelList = async (
   type: string,
   accessToken: string,
   departmentId: string,
-): Promise<ServerModelMetadataInput[]> => {
+): Promise<Array<Record<string, unknown>> | null> => {
   const url = new URL(getModelChannelsUrl());
   url.searchParams.set('type', type);
   url.searchParams.set('departmentId', departmentId);
+  console.log(`[Auth:getModels] requesting ${type} models at ${url.toString()}`);
   let resp;
   try {
     resp = await net.fetch(url.toString(), {
@@ -5412,18 +5477,19 @@ const fetchPlatformModelListForWarmup = async (
         'Content-Type': 'application/json',
         'tenant-id': '1',
       },
-      signal: AbortSignal.timeout(WARMUP_MODEL_FETCH_TIMEOUT_MS),
+      signal: AbortSignal.timeout(PLATFORM_MODEL_LIST_TIMEOUT_MS),
     });
   } catch (error) {
     console.warn(
-      `[Main] startup cache warmup: ${type} modellist request failed:`,
+      `[Auth:getModels] ${type} request timed out/failed; degrading to no ${type} models:`,
       error instanceof Error ? error.message : String(error),
     );
-    return [];
+    return null;
   }
+  console.log(`[Auth:getModels] ${type} response status:`, resp.status);
   if (!resp.ok) {
-    console.warn(`[Main] startup cache warmup: ${type} modellist non-OK (HTTP ${resp.status})`);
-    return [];
+    console.log(`[Auth:getModels] ${type} response not ok:`, resp.status, resp.statusText);
+    return null;
   }
   const body = await resp.json() as {
     code?: number;
@@ -5431,11 +5497,132 @@ const fetchPlatformModelListForWarmup = async (
     msg?: string | null;
     data?: Array<Record<string, unknown>>;
   };
+  console.log(`[Auth:getModels] ${type} response data:`, JSON.stringify(body).slice(0, 500));
   if (body.code !== 0 && body.success !== true) {
-    console.warn(`[Main] startup cache warmup: ${type} modellist rejected:`, body.msg);
-    return [];
+    console.log(`[Auth:getModels] ${type} response rejected:`, body.msg);
+    return null;
   }
-  const items = Array.isArray(body.data) ? body.data : [];
+  return Array.isArray(body.data) ? body.data : [];
+};
+
+const fetchPlatformModelCatalogFromNetwork = async (
+  accessToken: string,
+  departmentId: string,
+): Promise<PlatformModelCatalogRows | null> => {
+  // 文本与图像并行：旧的 warmup 抓取器是串行 await，一次超时会把另一条也拖进
+  // 下一个超时窗口，最坏翻倍。
+  const [text, image] = await Promise.all([
+    requestPlatformModelList('文本生成', accessToken, departmentId),
+    requestPlatformModelList('图像生成', accessToken, departmentId),
+  ]);
+  if (!text) return null; // 文本是主列表，缺它不算一次完整抓取
+  return { text, image: image ?? [] };
+};
+
+const SERVER_MODEL_CATALOG_STORE_KEY = 'server_model_catalog_cache';
+const SERVER_MODEL_CATALOG_TTL_MS = 60_000;
+// 旧缓存的兜底上限：服务端真的下架模型后，不该一直拿一天前的清单充数。
+const SERVER_MODEL_CATALOG_FALLBACK_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+type ServerModelCatalogCache = PlatformModelCatalogRows & { fetchedAt: number };
+
+let serverModelCatalogCache: ServerModelCatalogCache | null = null;
+let serverModelCatalogInFlight: Promise<PlatformModelCatalogRows | null> | null = null;
+
+const normalizeCatalogRows = (value: unknown): Array<Record<string, unknown>> =>
+  Array.isArray(value)
+    ? value.filter((row): row is Record<string, unknown> => (
+      !!row && typeof row === 'object' && !Array.isArray(row)
+    ))
+    : [];
+
+const readPersistedServerModelCatalog = (): ServerModelCatalogCache | null => {
+  try {
+    const raw = getStore().get<unknown>(SERVER_MODEL_CATALOG_STORE_KEY);
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const record = raw as { text?: unknown; image?: unknown; fetchedAt?: unknown };
+    const fetchedAt = readFiniteNumber(record.fetchedAt);
+    if (fetchedAt == null) return null;
+    if (Date.now() - fetchedAt > SERVER_MODEL_CATALOG_FALLBACK_MAX_AGE_MS) return null;
+    const text = normalizeCatalogRows(record.text);
+    const image = normalizeCatalogRows(record.image);
+    if (text.length === 0 && image.length === 0) return null;
+    return { text, image, fetchedAt };
+  } catch (error) {
+    console.debug('[ServerModelCatalog] persisted cache read failed (non-fatal):', error);
+    return null;
+  }
+};
+
+const rememberServerModelCatalog = (rows: PlatformModelCatalogRows): void => {
+  const previous = serverModelCatalogCache;
+  serverModelCatalogCache = { ...rows, fetchedAt: Date.now() };
+  if (
+    previous
+    && JSON.stringify(previous.text) === JSON.stringify(rows.text)
+    && JSON.stringify(previous.image) === JSON.stringify(rows.image)
+  ) {
+    return; // 内容没变就不写盘
+  }
+  try {
+    getStore().set(SERVER_MODEL_CATALOG_STORE_KEY, serverModelCatalogCache);
+  } catch (error) {
+    console.debug('[ServerModelCatalog] persisted cache write failed (non-fatal):', error);
+  }
+};
+
+const getServerModelCatalogFallback = (): ServerModelCatalogCache | null =>
+  serverModelCatalogCache ?? readPersistedServerModelCatalog();
+
+/**
+ * 启动预热与 auth:getModels 共用的清单入口。
+ * @param auth 调用方自己取好的凭据（各调用点分别在 IPC handler / initApp 作用域内
+ *   取值，这里不直接引用 getAuthTokens）。null 表示未登录/无部门 id，走缓存兜底。
+ * @param options.force 跳过 TTL 强制重新抓取（只在明确的"要一份新裁决"场景用）。
+ * @returns rows + stale 标记；stale=true 表示这次是旧缓存兜底。
+ */
+const loadServerModelCatalog = async (
+  auth: { accessToken: string; departmentId: string } | null,
+  options: { force?: boolean } = {},
+): Promise<{ rows: PlatformModelCatalogRows; stale: boolean } | null> => {
+  if (!auth) {
+    const fallback = getServerModelCatalogFallback();
+    return fallback ? { rows: fallback, stale: true } : null;
+  }
+  const { accessToken, departmentId } = auth;
+  const cached = serverModelCatalogCache;
+  if (!options.force && cached && Date.now() - cached.fetchedAt < SERVER_MODEL_CATALOG_TTL_MS) {
+    return { rows: cached, stale: false };
+  }
+  if (!serverModelCatalogInFlight) {
+    serverModelCatalogInFlight = fetchPlatformModelCatalogFromNetwork(accessToken, departmentId)
+      .finally(() => {
+        serverModelCatalogInFlight = null;
+      });
+  }
+  const fetched = await serverModelCatalogInFlight;
+  if (fetched && fetched.text.length > 0) {
+    rememberServerModelCatalog(fetched);
+    return { rows: fetched, stale: false };
+  }
+  const fallback = getServerModelCatalogFallback();
+  if (fallback) {
+    console.warn(
+      '[Auth:getModels] platform model list unavailable; serving cached catalog'
+      + ` (age ${Math.round((Date.now() - fallback.fetchedAt) / 1000)}s,`
+      + ` ${fallback.text.length} text / ${fallback.image.length} image models)`,
+    );
+    return { rows: fallback, stale: true };
+  }
+  return null;
+};
+
+// 平台原始行 → serverModelMetadataCache 的输入形态。warmup 用它填缓存，
+// 让启动同步阶段的 resolveMatchedProvider 不必落回 lobsterai-server fallback。
+const mapPlatformModelRowsToMetadata = (
+  type: string,
+  items: Array<Record<string, unknown>>,
+): ServerModelMetadataInput[] => {
   const modelSupportsImage = (tags: unknown): boolean => (
     Array.isArray(tags) && tags.some(tag => String(tag).trim() === '可读图')
   );
@@ -6384,10 +6571,6 @@ if (!gotTheLock) {
    */
   const saveAuthTokens = (accessToken: string, refreshToken: string) => {
     getStore().set('auth_tokens', { accessToken, refreshToken });
-  };
-
-  const getAuthTokens = (): { accessToken: string; refreshToken: string } | null => {
-    return getStore().get<{ accessToken: string; refreshToken: string }>('auth_tokens') || null;
   };
 
   const clearAuthTokens = () => {
@@ -7458,12 +7641,16 @@ if (!gotTheLock) {
         const subtitle = selectedModel
           ? t('mediaVideoConfirmSubtitle', { model: mediaModelDisplayName(selectedModel, selectedModel) })
           : '';
-        const questionText = t('mediaVideoConfirmQuestion');
         // 取消判断用的是选项 label，必须和上面下发的同一份文案（语言切换下也一致）。
         const cancelLabel = t('mediaVideoConfirmCancel');
+        // 正文留空：卡片只保留标题、模型副信息与选项，不再显示「提交后无法取消 /
+        // 耗时较长 / 链接有时效」那两段说明。正文空掉后不能再拿它当 answers 的 key
+        // （渲染端 getAnswerKey = id ?? question），固定 id 顶上，避免出现空字符串键。
+        const questionId = 'media-video-confirm';
         const confirmResponse = await getMcpRuntime().askUserInternal(
           [{
-            question: questionText,
+            id: questionId,
+            question: '',
             title: t('mediaVideoConfirmTitle'),
             subtitle,
             options: [
@@ -7475,10 +7662,21 @@ if (!gotTheLock) {
           { sessionKey: request.context.sessionKey },
         );
 
-        const userCancelled = confirmResponse?.behavior === 'deny'
-          || confirmResponse?.answers?.[questionText] === cancelLabel;
+        // 超时兜底和用户拒绝都落成 deny，但必须分开说：把「没人应答」讲成
+        // 「用户取消」会让人以为自己的点击被吞了。
+        if (confirmResponse?.timedOut) {
+          console.log('[MediaGeneration] video generation confirmation timed out with no answer.');
+          return {
+            content: [{ type: 'text', text: 'Video generation was not started: the confirmation card timed out before anyone answered. Ask the user to confirm again.' }],
+            isError: true,
+            details: { status: 'cancelled', reason: 'CONFIRM_TIMEOUT' },
+          };
+        }
 
-        if (userCancelled) {
+        // 按答案的「值」判定，而不是按 key：这道卡片只有一个提问、两个选项，
+        // key 的形态（id / 正文）不该决定取消与否。
+        const pickedCancel = Object.values(confirmResponse?.answers ?? {}).includes(cancelLabel);
+        if (confirmResponse?.behavior === 'deny' || pickedCancel) {
           console.log('[MediaGeneration] user cancelled video generation confirmation.');
           return {
             content: [{ type: 'text', text: 'Video generation cancelled by user.' }],
@@ -9193,7 +9391,7 @@ const serverBaseUrl = getAppBackendBaseUrl();
     }
   });
 
-  ipcMain.handle(AuthIpcChannel.GetModels, async () => {
+  ipcMain.handle(AuthIpcChannel.GetModels, async (_event, options?: { force?: boolean }) => {
     try {
       const tokens = getAuthTokens();
       if (!tokens) {
@@ -9206,63 +9404,20 @@ const serverBaseUrl = getAppBackendBaseUrl();
         return { success: false, error: 'MISSING_DEPT_ID' };
       }
 
-      const buildModelListUrl = (type: string): string => {
-        const url = new URL(getModelChannelsUrl());
-        url.searchParams.set('type', type);
-        url.searchParams.set('departmentId', departmentId);
-        return url.toString();
-      };
-
-      const fetchModelList = async (type: string) => {
-        const url = buildModelListUrl(type);
-        console.log(`[Auth:getModels] requesting ${type} models at ${url}`);
-        // 限时兜底：启动链路首个网络步骤，无上限等待会把 splash 钉在 100%
-        // （该 IPC 由 renderer authService.init → loadServerModels 同步等待）。
-        // 超时视为"该类型无模型"，降级继续，不让启动挂死。
-        let resp;
-        try {
-          resp = await net.fetch(url, {
-            headers: {
-              'Authorization': `Bearer ${tokens.accessToken}`,
-              'Content-Type': 'application/json',
-              'tenant-id': '1',
-            },
-            signal: AbortSignal.timeout(SERVER_MODEL_FETCH_TIMEOUT_MS),
-          });
-        } catch (error) {
-          console.warn(
-            `[Auth:getModels] ${type} request timed out/failed; degrading to no ${type} models:`,
-            error instanceof Error ? error.message : String(error),
-          );
-          return null;
-        }
-        console.log(`[Auth:getModels] ${type} response status:`, resp.status);
-        if (!resp.ok) {
-          console.log(`[Auth:getModels] ${type} response not ok:`, resp.status, resp.statusText);
-          return null;
-        }
-        const body = await resp.json() as {
-          code?: number;
-          success?: boolean;
-          msg?: string | null;
-          data?: Array<Record<string, unknown>>;
-        };
-        console.log(`[Auth:getModels] ${type} response data:`, JSON.stringify(body).slice(0, 500));
-        if (body.code !== 0 && body.success !== true) {
-          console.log(`[Auth:getModels] ${type} response rejected:`, body.msg);
-          return null;
-        }
-        return Array.isArray(body.data) ? body.data : [];
-      };
-
-      const [textRawModels, imageRawModels] = await Promise.all([
-        fetchModelList('文本生成'),
-        fetchModelList('图像生成'),
-      ]);
-
-      if (!textRawModels) {
+      // 共享抓取入口：TTL 内直接复用（启动时 warmup 刚拉过就不重复打）、
+      // in-flight 去重、抓不到回上次成功的清单。限时仍在入口内部
+      // （PLATFORM_MODEL_LIST_TIMEOUT_MS），无上限等待会把 splash 钉在 100%。
+      // force 只由 renderer 的显式刷新（refreshServerModels）给出。
+      const catalog = await loadServerModelCatalog(
+        { accessToken: tokens.accessToken, departmentId },
+        { force: options?.force === true },
+      );
+      if (!catalog) {
+        console.log('[Auth:getModels] no server model catalog available (no tokens/departmentId and no usable cache)');
         return { success: false };
       }
+      const textRawModels = catalog.rows.text;
+      const imageRawModels = catalog.rows.image;
 
       const modelSupportsImage = (tags: unknown): boolean => (
         Array.isArray(tags) && tags.some(tag => String(tag).trim() === '可读图')
@@ -9329,6 +9484,15 @@ const serverBaseUrl = getAppBackendBaseUrl();
       if (data.data.length === 0) {
         console.log('[Auth:getModels] No enabled models returned from platform model list');
         return { success: false };
+      }
+      if (catalog.stale) {
+        // 缓存兜底：这批清单不是这一轮新抓的，没有新信息需要同步。跳过
+        // updateServerModelMetadata 与其后 F2-F6 的配置同步/重启判定，避免拿同一批
+        // 数据重跑一遍（那会白白多一次 openclaw.json 写入与网关热投递）。
+        console.log(
+          `[Auth:getModels] serving cached server model catalog (${data.data.length} models); skipping config sync`,
+        );
+        return { success: true, models: data.data, stale: true };
       }
       // Cache server model metadata for use in OpenClaw config sync (supportsImage, etc.)
       const serverModelsChanged = updateServerModelMetadata(data.data);
@@ -11402,6 +11566,10 @@ const engineWaitStartedAtMs = Date.now();
       },
     ) => {
       try {
+        // 续跑属于别人的会话：既越权读（引擎会带上它的历史），也越权写（结果回写进去）。
+        if (!isSessionAccessibleForCurrentAccount(options?.sessionId)) {
+          return { success: false, error: 'Session not found' };
+        }
         const ipcStartedAtMs = Date.now();
         const requestAccountScope = getCurrentMediaAccountScope();
         console.log(
@@ -11879,6 +12047,10 @@ if (sessionAgentId !== 'main') {
         if (!sessionId || !sourcePath) {
           return { success: false, error: 'Missing session or source file' };
         }
+        // 归档是往会话的 cwd 里拷文件，跨账号会把内容投进别人的工作目录。
+        if (!isSessionAccessibleForCurrentAccount(sessionId)) {
+          return { success: false, error: 'Session not found' };
+        }
 
         const session = getCoworkStore().getSession(sessionId);
         if (!session || session.agentId === AgentId.Main || !session.cwd?.trim()) {
@@ -12006,6 +12178,10 @@ if (sessionAgentId !== 'main') {
         : '';
       if (!sessionId || !prompt) {
         return { ok: false, error: 'direct_request_incomplete' };
+      }
+      // temp- 会话只活在 renderer 内存里（没有库记录），只对已落库的真 id 校验归属。
+      if (!sessionId.startsWith('temp-') && !isSessionAccessibleForCurrentAccount(sessionId)) {
+        return { ok: false, error: 'direct_session_not_found' };
       }
       // 已落库的直连会话（真 id）：每一轮的 user 消息都在这里写库，assistant
       // 回复由 renderer 在 finalize 时经 appendDirectReply 补上。会话行本身由
@@ -12375,6 +12551,8 @@ if (sessionAgentId !== 'main') {
       const sessionId = typeof options?.sessionId === 'string' ? options.sessionId.trim() : '';
       const content = typeof options?.content === 'string' ? options.content : '';
       if (!sessionId || !content.trim()) return { ok: false };
+      // 往会话追写 assistant 回复：跨账号写入会污染别人的历史记录。
+      if (!isSessionAccessibleForCurrentAccount(sessionId)) return { ok: false };
       try {
         getCoworkStore().addMessage(sessionId, {
           type: 'assistant',
@@ -12396,6 +12574,8 @@ if (sessionAgentId !== 'main') {
     ): Promise<{ ok: boolean }> => {
       const sessionId = typeof request?.sessionId === 'string' ? request.sessionId.trim() : '';
       if (!sessionId) return { ok: false };
+      // 打断属于别人的会话。
+      if (!isSessionAccessibleForCurrentAccount(sessionId)) return { ok: false };
       directChannel.stop({ sessionId, handoff: Boolean(request.handoff) });
       return { ok: true };
     });
@@ -12447,6 +12627,14 @@ if (sessionAgentId !== 'main') {
         success: false,
         runId,
         error: t('coworkBtwSingleLine'),
+      };
+    }
+    // 侧问会带出该会话的上下文，必须限定在当前账号内。
+    if (!isSessionAccessibleForCurrentAccount(sessionId)) {
+      return {
+        success: false,
+        runId,
+        error: 'Session not found',
       };
     }
     try {
@@ -12514,6 +12702,15 @@ if (sessionAgentId !== 'main') {
       };
     }
 
+    if (!isSessionAccessibleForCurrentAccount(sessionId)) {
+      return {
+        success: false,
+        aborted: false,
+        runId,
+        error: 'Session not found',
+      };
+    }
+
     try {
       console.debug(
         '[CoworkBtw] side-question stop IPC received.',
@@ -12578,6 +12775,15 @@ if (sessionAgentId !== 'main') {
         `Client steer ${clientSteerId}.`,
         `Chars ${text.length}.`,
       );
+      if (!isSessionAccessibleForCurrentAccount(sessionId)) {
+        return {
+          success: false,
+          status: CoworkSteerStatus.Rejected,
+          clientSteerId,
+          reason: CoworkSteerRejectReason.RuntimeRejected,
+          error: 'Session not found',
+        };
+      }
 
       const engineStatus = await ensureOpenClawRunningForCowork();
       if (engineStatus.phase !== 'running') {
@@ -12638,6 +12844,9 @@ if (sessionAgentId !== 'main') {
           error: 'Session id and goal command are required.',
         };
       }
+      if (!isSessionAccessibleForCurrentAccount(sessionId)) {
+        return { success: false, error: 'Session not found' };
+      }
       const runtime = getCoworkEngineRouter();
       if (!runtime.runGoalCommand) {
         return {
@@ -12664,6 +12873,10 @@ if (sessionAgentId !== 'main') {
 
   ipcMain.handle(CoworkIpcChannel.StopSession, async (_event, sessionId: string) => {
     try {
+      // 停掉属于别人的会话：会打断对方正在跑的任务。
+      if (!isSessionAccessibleForCurrentAccount(sessionId)) {
+        return { success: false, error: 'Session not found' };
+      }
       const runtime = getCoworkEngineRouter();
       runtime.stopSession(sessionId);
       return { success: true };
@@ -12948,6 +13161,11 @@ if (sessionAgentId !== 'main') {
           return { success: false, error: 'Session id is required' };
         }
 
+        if (!isSessionAccessibleForCurrentAccount(sessionId)) {
+          console.warn('[CoworkFork] fork request referenced a session owned by another account');
+          return { success: false, error: 'Session not found' };
+        }
+
         const runtime = getCoworkEngineRouter();
         const coworkStoreInstance = getCoworkStore();
         const sourceSession = coworkStoreInstance.getSession(sessionId);
@@ -13009,6 +13227,11 @@ if (sessionAgentId !== 'main') {
 
   ipcMain.handle('cowork:session:get', async (_event, sessionId: string) => {
     try {
+      // 按 id 直取的读出口：不过这道闸，拿到别人的会话 id 就能读到全量消息正文。
+      if (!isSessionAccessibleForCurrentAccount(sessionId)) {
+        console.warn('[CoworkIPC] session:get rejected a session that belongs to another account.');
+        return { success: false, error: 'Session not found' };
+      }
       const session = getCoworkStore().getSession(sessionId);
       if (session) {
         // Same composed-replay expansion as startSession/getMessages: this
@@ -13047,6 +13270,9 @@ if (sessionAgentId !== 'main') {
 
   ipcMain.handle('cowork:session:remoteManaged', async (_event, sessionId: string) => {
     try {
+      if (!isSessionAccessibleForCurrentAccount(sessionId)) {
+        return { success: true, remoteManaged: false };
+      }
       const mapping = getIMGatewayManager()
         ?.getIMStore()
         ?.getSessionMappingByCoworkSessionId(sessionId);
@@ -13174,6 +13400,10 @@ if (sessionAgentId !== 'main') {
     async (_event, options: { sessionId: string; limit?: number; offset?: number }) => {
       try {
         const { sessionId, limit = COWORK_MESSAGE_PAGE_SIZE, offset = 0 } = options;
+        if (!isSessionAccessibleForCurrentAccount(sessionId)) {
+          console.warn('[CoworkIPC] session:getMessages rejected a session that belongs to another account.');
+          return { success: false, error: 'Session not found' };
+        }
         const store = getCoworkStore();
         const total = store.countSessionMessages(sessionId);
         const messages = expandDirectReplayMessages(
@@ -13195,6 +13425,9 @@ if (sessionAgentId !== 'main') {
 
   ipcMain.handle(CoworkIpcChannel.GetSessionMessageRailIndex, async (_event, sessionId: string) => {
     try {
+      if (!isSessionAccessibleForCurrentAccount(sessionId)) {
+        return { success: false, error: 'Session not found' };
+      }
       const store = getCoworkStore();
       const items = store.getSessionMessageRailIndex(sessionId);
       console.log(
@@ -13212,6 +13445,13 @@ if (sessionAgentId !== 'main') {
 
   ipcMain.handle('cowork:session:contextUsage', async (_event, sessionId: string) => {
     try {
+      if (!isSessionAccessibleForCurrentAccount(sessionId)) {
+        return {
+          success: false,
+          error: 'Session not found',
+          reason: CoworkContextUsageFailureReason.GatewayError,
+        };
+      }
       const usage = await getCoworkEngineRouter().getContextUsage(sessionId);
       return {
         success: true,
@@ -13229,6 +13469,9 @@ if (sessionAgentId !== 'main') {
 
   ipcMain.handle('cowork:session:compactContext', async (_event, sessionId: string) => {
     try {
+      if (!isSessionAccessibleForCurrentAccount(sessionId)) {
+        return { success: false, error: 'Session not found' };
+      }
       const result = await getCoworkEngineRouter().compactContext(sessionId);
       return { success: true, ...result };
     } catch (error) {
@@ -13405,6 +13648,7 @@ if (sessionAgentId !== 'main') {
     getDatabase: () => getStore().getDatabase(),
     getAppVersion: () => app.getVersion(),
     getDownloadsPath: () => app.getPath('downloads'),
+    isSessionAccessibleForCurrentAccount,
   });
 
   // ── Subagent tracking IPC ──────────────────────────────────────────────
@@ -13412,6 +13656,7 @@ if (sessionAgentId !== 'main') {
   registerCoworkSubagentHandlers({
     getOpenClawRuntimeAdapter: () => openClawRuntimeAdapter,
     getCoworkEngineRouter,
+    isSessionAccessibleForCurrentAccount,
   });
 
   ipcMain.handle('cowork:media:cancel', async (_event, taskId: string) => {
@@ -17677,7 +17922,10 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     // 上次退出前若仍处于登录态，kv 里的 auth_user 还在 —— 把升级上来的存量会话与
     // 记忆认领给这个账号，否则加了账号过滤之后老用户会看不到自己的历史。
     ensureAccountDataOwnerClaimed('startup');
-    const libraryLocalStore = new LibraryLocalStore(store.getDatabase());
+    const libraryLocalStore = new LibraryLocalStore(
+      store.getDatabase(),
+      getCurrentOwnerAccountKey,
+    );
     const emitLibraryChanged = (payload: LibraryChangedPayload): void => {
       for (const window of BrowserWindow.getAllWindows()) {
         if (!window.isDestroyed()) window.webContents.send(LibraryIpc.Changed, payload);
@@ -18001,6 +18249,27 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       // Non-fatal: the config sync retries this and reports its own error.
     });
 
+    // ── Step 1: Show window ASAP ──────────────────────────────────────
+    // CSP 必须在任何页面加载前生效。createWindow 再往前挪到预热之前：下面那句
+    // `await runStartupCacheWarmup` 打的是平台 modellist，该端点在启动窗口期
+    // 偶发长时间不返回（2026-09-27 实测超时率 ~20%），串在窗口创建前会让窗口
+    // 整整晚一个超时周期才出现（当天三次启动分别晚 15.2s / 15.4s / 15.4s）。
+    // 窗口先出，预热那次抓取的结果由 renderer 的 auth:getModels 复用同一个
+    // in-flight 请求拿到，不会对同一端点连打两遍。
+    setContentSecurityPolicy();
+    registerVoiceInputPermissionHandler({
+      session: session.defaultSession,
+      getMainWindow: () => mainWindow,
+      isDev,
+      startUrl: process.env.ELECTRON_START_URL,
+    });
+
+    profiler.mark('createWindow');
+    console.log('[Main] initApp: creating window');
+    createWindow();
+    profiler.measure('createWindow');
+    console.log('[Main] initApp: window created');
+
     // ── Pre-warm quota & model caches so provider resolution and config sync
     // see real server data instead of empty defaults ──
     if (getAuthTokens()) {
@@ -18012,19 +18281,23 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
         cachedSubscriptionStatus,
         clientVersion: app.getVersion(),
         t,
-        // 走与 renderer auth:getModels 同款 platform/modellist 端点（net.fetch +
-        // 原始 accessToken + departmentId），返回 {code:0,data:[...]} 信封。
+        // 走与 renderer auth:getModels 同一个共享入口（loadServerModelCatalog）：
+        // TTL 内 + in-flight 复用让启动时对同一端点只抓一遍；抓不到时回上次成功的
+        // 清单，而不是像以前那样把"成功的那一半"写进 serverModelMetadataCache
+        // （文本超时会只剩图像模型，缓存被写残）。
         // 绝不沿用 getServerApiBaseUrl()/api/models/available —— 该 baseUrl 被
         // newapi_config 覆盖成 model-api-test.maas.com.cn，/api/models/available
         // 返回非信封体（code=undefined）→ cache 空启动同步只写 1 模型 → 硬重启。
         fetchServerModels: async () => {
           const tokens = getAuthTokens();
-          if (!tokens) return [];
           const departmentId = getAuthUserDepartmentId();
-          if (!departmentId) return [];
-          const textModels = await fetchPlatformModelListForWarmup('文本生成', tokens.accessToken, departmentId);
-          const imageModels = await fetchPlatformModelListForWarmup('图像生成', tokens.accessToken, departmentId);
-          return [...textModels, ...imageModels];
+          if (!tokens || !departmentId) return [];
+          const catalog = await loadServerModelCatalog({ accessToken: tokens.accessToken, departmentId });
+          if (!catalog) return [];
+          return [
+            ...mapPlatformModelRowsToMetadata('文本生成', catalog.rows.text),
+            ...mapPlatformModelRowsToMetadata('图像生成', catalog.rows.image),
+          ];
         },
       });
       cachedSubscriptionStatus = warmupResult.subscriptionStatus;
@@ -18060,24 +18333,6 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     } catch (err) {
       console.warn('[OpenClaw] main agent workspace migration failed (non-fatal):', err);
     }
-
-    // ── Step 1: Show window ASAP ──────────────────────────────────────
-    // CSP + createWindow moved before skill initialisation so the user
-    // sees the loading UI within ~1-2 s instead of waiting for the full
-    // skill bootstrap (~6-8 s previously).
-    setContentSecurityPolicy();
-    registerVoiceInputPermissionHandler({
-      session: session.defaultSession,
-      getMainWindow: () => mainWindow,
-      isDev,
-      startUrl: process.env.ELECTRON_START_URL,
-    });
-
-    profiler.mark('createWindow');
-    console.log('[Main] initApp: creating window');
-    createWindow();
-    profiler.measure('createWindow');
-    console.log('[Main] initApp: window created');
 
     profiler.mark('skillManager');
     const manager = getSkillManager();

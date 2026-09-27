@@ -13,6 +13,11 @@ export interface SessionDiagnosticsHandlerDeps {
   getDatabase: () => Database.Database;
   getAppVersion: () => string;
   getDownloadsPath: () => string;
+  /**
+   * 会话是否归当前账号。诊断包会把会话全量消息（含 systemPrompt / cwd）打包成
+   * zip 落盘，是「按 id 直取」里外泄面最大的一条，必须先过归属闸。
+   */
+  isSessionAccessibleForCurrentAccount: (sessionId: string | null | undefined) => boolean;
 }
 
 const ensureZipFileName = (value: string): string => (
@@ -34,6 +39,9 @@ export function registerSessionDiagnosticsHandlers(
         const sessionId = typeof options?.sessionId === 'string' ? options.sessionId.trim() : '';
         if (!sessionId) {
           return { success: false, error: 'Session id is required' };
+        }
+        if (!deps.isSessionAccessibleForCurrentAccount(sessionId)) {
+          return { success: false, error: 'Session not found' };
         }
 
         const diagnosticsData = readSessionDiagnosticsData(deps.getDatabase(), sessionId);

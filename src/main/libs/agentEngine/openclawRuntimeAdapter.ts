@@ -201,7 +201,6 @@ import {
   extractCronDeliveredTarget,
   extractCronFinishedSessionKey,
   extractCronRunSessionKey,
-  isCronRunAnnouncedToIm,
   isSystemOwnedCronJob,
 } from './cronDeliveryTarget';
 import {
@@ -1471,6 +1470,17 @@ export function isPlanModeResponseComplete(text: string): boolean {
   return structuralLineCount >= 8 || (structuralLineCount >= 5 && sectionCount >= 3);
 }
 
+/**
+ * cron 无人值守 run 的会话键：`agent:main:cron:<jobId>:run:<runId>`。这类 run
+ * 的前言明确允许「没有需要做的事时就只回复 NO_REPLY」，而引擎的 silent-reply
+ * cleanup 会把该 token 从 transcript 里一起抹掉，于是 app 手上连一个字面量都
+ * 拿不到。只能按会话键认出它们，才能把「零可见但正常结束」判成静默完成，而不是
+ * 空回复故障。
+ */
+function isUnattendedCronRunSessionKey(sessionKey: string): boolean {
+  return /:cron:[^:]+:run:/.test(sessionKey);
+}
+
 function isOpenClawFailureFinalText(text: string): boolean {
   const trimmed = text.trim();
   return trimmed.includes(OpenClawFailureFinalText.AgentFailedBeforeReply)
@@ -1536,6 +1546,14 @@ type BufferedAgentEvent = {
 type ChannelHistorySyncEntry = {
   role: 'user' | 'assistant';
   text: string;
+  /**
+   * 引擎侧这条消息真实发生的时刻（毫秒）。历史同步落库时要带回本地：渠道会话
+   * （尤其定时任务）的消息是跑完以后一次性拉回来的，全部盖上「同步那一刻」的
+   * 时间戳，界面上就会把跑了几秒的一轮渲染成「已完成 · 0s」。引擎在 chat.history
+   * 的响应里本来就带着它（chat-display-projection.sanitize.ts 的顶层 timestamp），
+   * 此前只是在这一层被丢掉了。
+   */
+  timestamp?: number;
   metadata?: Record<string, unknown>;
 };
 
@@ -2596,6 +2614,31 @@ const extractLastAssistantSegmentInTurn = (messages: unknown[]): string => {
   return lastAssistantText;
 };
 
+/**
+ * 当前轮最后一条 assistant 消息在引擎侧的真实时刻（毫秒），取不到返回 undefined。
+ * 渠道会话（尤其定时任务）的正文是跑完以后从 chat.history 补回来的，落库时不带上
+ * 这个值就只能盖成「同步那一刻」，界面上把跑了几秒的一轮显示成「已完成 · 0s」。
+ */
+const extractLastAssistantTimestampInTurn = (messages: unknown[]): number | undefined => {
+  let lastUserIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
+    if (isRecord(msg) && (msg as Record<string, unknown>).role === 'user') {
+      lastUserIdx = i;
+      break;
+    }
+  }
+
+  const startIdx = lastUserIdx >= 0 ? lastUserIdx + 1 : 0;
+  const entries = extractGatewayHistoryEntries(messages.slice(startIdx));
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    if (entries[i].role === 'assistant' && typeof entries[i].timestamp === 'number') {
+      return entries[i].timestamp;
+    }
+  }
+  return undefined;
+};
+
 const inspectCurrentTurnToolWork = (
   messages: unknown[],
 ): { hasToolWork: boolean; toolResultChars: number } => {
@@ -3115,6 +3158,13 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   private readonly channelSyncCursor = new Map<string, number>();
   /** Sessions re-created after user deletion — use latestOnly sync to avoid replaying old history. */
   private readonly reCreatedChannelSessionIds = new Set<string>();
+  /**
+   * 已向引擎注册「会话消息订阅」的渠道 sessionKey。
+   * 引擎投递 chat/agent 事件时按 sessionMessageSubscribers 过滤——没有订阅者
+   * 的连接一条都收不到；本地会话由 app 自己发起 run（走 control-ui 可见路径），
+   * 所以此前从未调用过 sessions.messages.subscribe，渠道会话因此没有实时通道。
+   */
+  private readonly subscribedChannelMessageKeys = new Set<string>();
   /** Channel sessionKeys explicitly deleted by the user. Polling will not re-create these. */
   private readonly deletedChannelKeys = new Set<string>();
   /** Sessions that were manually stopped by the user. Used to suppress the timeout hint
@@ -5240,6 +5290,11 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         // Only process sessions matching the current platformAgentBindings.
         if (!this.channelSessionSync.isCurrentBindingKey(key)) continue;
         channelCount++;
+        // 渠道会话在引擎侧只有「已订阅的连接」能收到实时事件；趁每轮轮询把已发现
+        // 的渠道会话补订上（幂等），让回复能像本地对话一样实时上屏。
+        if (this.channelSessionSync.isChannelSessionKey(key)) {
+          this.ensureChannelMessageSubscription(key);
+        }
         // Polling is the recovery path when a real-time sessions.changed event
         // was missed. Resolve every supported key kind here; cron run keys must
         // use their stable job cache so unique run ids never enter the channel
@@ -5293,6 +5348,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
           }
         }
       }
+      console.log('[ChannelSync] poll scanned — rows:', sessions.length, 'channelCount:', channelCount, 'newSessionsToSync:', newSessionsToSync.length);
       if (newSessionIds.length > 0) {
         this.notifySessionsChanged(newSessionIds);
         console.log('[ChannelSync] discovered', channelCount, 'channel sessions, including', newSessionIds.length, 'new sessions');
@@ -5306,28 +5362,38 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       // that weren't picked up during initial sync or real-time events.
       if (channelCount > 0) {
         const syncedThisCycle = new Set<string>();
+        // TEMP DIAGNOSTIC (0927): 渠道会话「回复不逐步出现」排查。记录每个会话被
+        // 跳过增量同步的原因，用来区分 binding / fullySynced / activeTurn 三条路径。
+        const sweepSkipReasons: string[] = [];
+        const recordSkip = (key: string, reason: string): void => {
+          if (sweepSkipReasons.length < 20) sweepSkipReasons.push(`${key || '<no-key>'}=${reason}`);
+        };
         for (const row of sessions) {
           const key = typeof row?.key === 'string' ? row.key : '';
           if (!key) continue;
           if (!this.channelSessionSync.isChannelSessionKey(key)) continue;
-          if (this.deletedChannelKeys.has(this.getDeletedChannelKey(key))) continue;
-          if (this.heartbeatSessionKeys.has(key)) continue;
+          if (this.deletedChannelKeys.has(this.getDeletedChannelKey(key))) { recordSkip(key, 'deleted'); continue; }
+          if (this.heartbeatSessionKeys.has(key)) { recordSkip(key, 'heartbeat'); continue; }
           // Skip sessions belonging to a previously-bound agent
-          if (!this.channelSessionSync.isCurrentBindingKey(key)) continue;
+          if (!this.channelSessionSync.isCurrentBindingKey(key)) { recordSkip(key, 'binding'); continue; }
           const sessionId = isCronSessionKey(key)
             ? this.channelSessionSync.resolveSession(key)
             : this.sessionIdBySessionKey.get(key);
-          if (!sessionId || !this.fullySyncedSessions.has(sessionId)) continue;
+          if (!sessionId) { recordSkip(key, 'no-sessionId'); continue; }
+          if (!this.fullySyncedSessions.has(sessionId)) { recordSkip(key, 'not-fully-synced'); continue; }
           // Safety net: only sync each sessionId once per poll cycle
           if (syncedThisCycle.has(sessionId)) continue;
           syncedThisCycle.add(sessionId);
           // Skip sessions with an active turn (they handle their own sync)
-          if (this.activeTurns.has(sessionId)) continue;
+          if (this.activeTurns.has(sessionId)) { recordSkip(key, 'active-turn'); continue; }
           try {
             await this.incrementalChannelSync(sessionId, key);
           } catch (err) {
             console.warn('[ChannelSync] incremental sync failed for', key, err);
           }
+        }
+        if (sweepSkipReasons.length > 0) {
+          console.log('[ChannelSync] incremental sweep skipped:', sweepSkipReasons.join(', '));
         }
       }
     } catch (error) {
@@ -7880,6 +7946,8 @@ this.logAssistantModelLabel(
     this.failAllPendingBtwRuns(t('coworkBtwDisconnected'), 'gateway stopped');
     this.gatewayClientGeneration += 1;
     this.stopChannelPolling();
+    // 订阅是挂在具体连接上的，连接换掉即失效；清空后由轮询重新订阅。
+    this.subscribedChannelMessageKeys.clear();
     this.cancelGatewayReconnect();
     this.stopTickWatchdog();
     // Stop whichever client exists — the promoted one or the pending one.
@@ -9826,6 +9894,8 @@ this.logAssistantModelLabel(
     }
 
     this.rememberSessionKey(sessionId, sessionKey);
+    // lifecycle 到达说明该渠道会话正在跑 run —— 立刻补订阅，不等下一轮轮询。
+    this.ensureChannelMessageSubscription(sessionKey);
     const isNewlyKnownSession = !this.knownChannelSessionIds.has(sessionId);
     // Leave discovery ownership to pollChannelSessions. Marking the session as
     // known here would prevent that poll from scheduling its initial full
@@ -9860,6 +9930,13 @@ this.logAssistantModelLabel(
     }
     if (phase === AgentLifecyclePhase.Start && runId) {
       this.reportChannelPromptSubmit(sessionId, sessionKey, runId, activeTurn);
+    }
+    // 渠道会话在 app 侧没有实时流：引擎把该 run 的事件发给 connector 自己，不向本地
+    // 客户端广播，所以助手的回复只能靠历史同步补。此前唯一的补偿是每
+    // CHANNEL_POLL_INTERVAL_MS 一轮的轮询，turn 一结束就得等下一轮才可能上屏。
+    // 这里在 lifecycle 收尾时立刻补一次，把「整轮跑完才一次性冒出」的窗口压到最短。
+    if (phase === AgentLifecyclePhase.End || phase === AgentLifecyclePhase.Error) {
+      this.syncChannelAfterTurn(sessionId, sessionKey);
     }
   }
 
@@ -9966,10 +10043,12 @@ this.logAssistantModelLabel(
     let sessionId = this.channelSessionSync.findExistingCronSessionId(sessionKey);
 
     if (!sessionId) {
-      // Jobs announcing their result into an IM conversation get no local
-      // "[定时]" session by design — the run shows up in that conversation, which
-      // already has its own real-time status path.
-      if (isCronRunAnnouncedToIm(payload)) return;
+      // Jobs announcing their result into an IM conversation own no local
+      // "[定时]" session — resolveOrCreateCronSession attributes those runs to
+      // the IM conversation that receives the result. This used to return early
+      // for them, which left a run's start with no local state at all: the
+      // conversation stayed silent until the delivery mirror was reconciled
+      // after the run finished, and the sidebar never showed 执行中.
       sessionId = this.channelSessionSync.resolveOrCreateCronSession(sessionKey, payload);
     }
     if (!sessionId) return;
@@ -12340,6 +12419,35 @@ this.logAssistantModelLabel(
       );
       await this.syncFinalAssistantWithHistory(sessionId, turn);
       const syncedVisibleText = turn.currentAssistantSegmentText.trim() || turn.currentText.trim();
+      // cron 无人值守 run 的静默完成（0927）：前言明确允许「没有需要做的事时
+      // 就只回复 NO_REPLY」，模型照做之后，引擎的 silent-reply cleanup 会把这一
+      // 轮的 NO_REPLY 从 transcript 里抹掉——chat.final 不带 message、chat.history
+      // 只剩 user 一条，于是 app 手上没有任何字符可判，只能落到「空回复故障」，
+      // 给用户推一条假的失败告警。心跳 ack 与字面 NO_REPLY 各有出口（见上方
+      // isHeartbeatAckText / isSilentReplyText 两个分支），这里补的是第三条路径：
+      // 文本已被引擎抹掉、连字面量都拿不到的那种静默。
+      if (!syncedVisibleText && isUnattendedCronRunSessionKey(turn.sessionKey)) {
+        turn.currentText = '';
+        turn.currentAssistantSegmentText = '';
+        if (turn.assistantMessageId) {
+          this.deleteAssistantMessage(sessionId, turn.assistantMessageId);
+          turn.assistantMessageId = null;
+        }
+        this.deleteSilentAssistantMessages(sessionId);
+        console.debug(
+          '[OpenClawRuntime] treated an empty unattended cron run as a silent completion.',
+          `sessionId=${sessionId}`,
+          `runId=${payload.runId ?? turn.runId}`,
+        );
+        // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
+        if (!this.isPrewarmTurnActive(turn)) {
+          this.store.updateSession(sessionId, { status: 'completed' });
+          this.emit('complete', sessionId, payload.runId ?? turn.runId);
+        }
+        this.cleanupSessionTurn(sessionId);
+        this.resolveTurn(sessionId);
+        return;
+      }
       if (this.hasTurnToolWork(sessionId, turn)) {
         const visibleRetryRisk = this.shouldWaitForVisibleFinalContinuation(
           sessionId,
@@ -14231,6 +14339,8 @@ this.logAssistantModelLabel(
       const retryDelaysMs = [0, 120, 250, 500];
       let historyMessages: unknown[] | null = null;
       let canonicalText = '';
+      // 本轮正文在引擎侧的真实时刻，落库时回填，别让界面把耗时算成 0（见 helper）。
+      let canonicalAssistantTimestamp: number | undefined;
       let isChannel = false;
 
       for (const delayMs of retryDelaysMs) {
@@ -14316,6 +14426,7 @@ this.logAssistantModelLabel(
         }
 
         if (canonicalText) {
+          canonicalAssistantTimestamp = extractLastAssistantTimestampInTurn(history.messages);
           break;
         }
       }
@@ -14403,7 +14514,7 @@ this.logAssistantModelLabel(
             null,
             turn.model || this.resolveCurrentModelForSession(sessionId),
           ),
-        });
+        }, canonicalAssistantTimestamp);
         turn.assistantMessageId = assistantMessage.id;
         this.emit('message', sessionId, assistantMessage);
         return;
@@ -14464,6 +14575,7 @@ this.logAssistantModelLabel(
         historyEntries.push({
           role: role as 'user' | 'assistant',
           text,
+          ...(typeof entry.timestamp === 'number' ? { timestamp: entry.timestamp } : {}),
           ...(metadata ? { metadata } : {}),
         });
       }
@@ -14637,7 +14749,7 @@ this.logAssistantModelLabel(
               type: 'user',
               content: lastUser.text,
               metadata: lastUser.metadata ?? {},
-            });
+            }, lastUser.timestamp);
             this.emit('message', sessionId, userMessage);
           }
         }
@@ -14733,14 +14845,14 @@ this.logAssistantModelLabel(
           type: 'user',
           content: entry.text,
           metadata: entry.metadata ?? {},
-        });
+        }, entry.timestamp);
         console.debug('[syncChannelUserMessages] inserted user message before assistant, sessionId:', sessionId);
       } else {
         userMessage = this.store.addMessage(sessionId, {
           type: 'user',
           content: entry.text,
           metadata: entry.metadata ?? {},
-        });
+        }, entry.timestamp);
       }
       this.emit('message', sessionId, userMessage);
     }
@@ -14780,12 +14892,61 @@ this.logAssistantModelLabel(
    * Delegates to reconcileWithHistory which handles diff and update.
    */
   private async incrementalChannelSync(sessionId: string, sessionKey: string): Promise<void> {
+    // 重建会话先补最新一条 user 消息（保持原有意图：不把重建前的历史灌回来），
+    // 但**不能就此 return**。该标记只由 cleanupSessionTurn / onSessionDeleted 清除，
+    // 而渠道 run 的终态事件不保证到达 app 侧；标记一旦残留，这里就会永久只同步
+    // user 消息 —— 助手回复再无增量来路，界面停在上一条 user 消息不动，直到某个
+    // 全量路径（如 cron 投递）把整轮一次性补齐。这正是「整轮跑完才一次性冒出」。
     if (this.reCreatedChannelSessionIds.has(sessionId)) {
+      // 正常流程下该标记应在 cleanupSessionTurn 里清掉；一旦这里持续命中，
+      // 就说明渠道 run 的终态事件没到达 app、标记残留了（本次 bug 的直接证据）。
+      console.log('[ChannelSync] incremental sync in re-created session mode — sessionId:', sessionId);
       await this.syncLatestChannelUserMessage(sessionId, sessionKey);
-      return;
     }
 
     await this.syncSessionHistoryFromGateway(sessionId, sessionKey);
+  }
+
+  /**
+   * 给渠道会话注册引擎侧的「会话消息订阅」。
+   *
+   * 引擎（gateway/server-chat）投递 chat/agent 事件时，投递目标由
+   * `deliverySessionKeys.flatMap(k => [...sessionMessageSubscribers.get(k)])` 决定：
+   * 没有订阅者的连接拿不到任何实时事件。本地会话是 app 自己发起的 run，走
+   * control-ui 可见路径；渠道会话（钉钉等）的 run 由 connector 发起，不在那条
+   * 路径上，而 app 历史上从未调用过 sessions.messages.subscribe —— 于是 app 侧
+   * 对渠道会话完全没有实时通道，只能等每 CHANNEL_POLL_INTERVAL_MS 一轮的历史
+   * 同步。这正是「消息不逐条出现、整轮跑完才一次性冒出、也没有加载中状态」。
+   *
+   * 幂等：同一 sessionKey 只订阅一次；失败时移出集合，下一轮轮询会重试。
+   */
+  private ensureChannelMessageSubscription(sessionKey: string): void {
+    if (!sessionKey) return;
+    if (this.subscribedChannelMessageKeys.has(sessionKey)) return;
+    const client = this.gatewayClient;
+    if (!client) return;
+    this.subscribedChannelMessageKeys.add(sessionKey);
+    void client.request('sessions.messages.subscribe', { key: sessionKey }, {
+      timeoutMs: OpenClawRuntimeAdapter.GATEWAY_SESSION_SUBSCRIBE_TIMEOUT_MS,
+    })
+      .then((result) => {
+        // 必须检查引擎的确认位：RPC 返回不等于订阅生效（权限、key 不合法等都会
+        // 让引擎回 subscribed:false）。不检查就会打出「已订阅」的假成功日志。
+        if ((result as { subscribed?: boolean } | undefined)?.subscribed !== true) {
+          this.subscribedChannelMessageKeys.delete(sessionKey);
+          console.warn(
+            '[ChannelSync] channel session message subscription NOT confirmed:',
+            sessionKey,
+            JSON.stringify(result),
+          );
+          return;
+        }
+        console.log('[ChannelSync] subscribed to channel session message events:', sessionKey);
+      })
+      .catch((error) => {
+        this.subscribedChannelMessageKeys.delete(sessionKey);
+        console.warn('[ChannelSync] failed to subscribe to channel session message events:', sessionKey, error);
+      });
   }
 
   /**

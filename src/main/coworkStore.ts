@@ -953,15 +953,18 @@ export class CoworkStore {
   }
 
   private upsertConfig(key: string, value: string, now: number): void {
+    // 配置按账号分桶：工作目录、embedding 密钥、memory 开关、人设这些都是账号私有的，
+    // 主键从 key 变成 (owner_account_key, key) —— 否则换账号会继承上一个账号的工作目录
+    // 与密钥。老库的迁移在 sqliteStore 的 initializeTables。
     this.db
       .prepare(
-        `INSERT INTO cowork_config (key, value, updated_at)
-         VALUES (?, ?, ?)
-         ON CONFLICT(key) DO UPDATE SET
+        `INSERT INTO cowork_config (owner_account_key, key, value, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(owner_account_key, key) DO UPDATE SET
            value = excluded.value,
            updated_at = excluded.updated_at`,
       )
-      .run(key, value, now);
+      .run(this.getOwnerAccountKey(), key, value, now);
   }
 
   createSession(
@@ -1673,15 +1676,19 @@ this.writeSessionProjections([id], () => {
       return [];
     }
 
+    // 只扫**当前账号**的会话：knownAgentIds 来自 listAgents()（按账号过滤），
+    // 若扫描不带 owner，B 登录时会把 A 自定义数字员工下的会话当「孤儿」整批删掉
+    // —— 那是跨账号的数据删除，不可逆。
     const rows = this.db
       .prepare(
         `
         SELECT id, agent_id
         FROM cowork_sessions
         WHERE agent_id IS NOT NULL AND TRIM(agent_id) <> ''
+          AND owner_account_key = ?
       `,
       )
-      .all() as Array<{ id: string; agent_id: string }>;
+      .all(this.getOwnerAccountKey()) as Array<{ id: string; agent_id: string }>;
     const orphanIds = rows
       .filter((row) => {
         const agentId = row.agent_id.trim();
@@ -2188,9 +2195,12 @@ this.writeSessionProjections([id], () => {
     sessionId: string,
     beforeMessageId: string,
     message: Omit<CoworkMessage, 'id' | 'timestamp'>,
+    timestamp?: number,
   ): CoworkMessage {
     const id = uuidv4();
-    const now = Date.now();
+    // created_at 与 updated_at 同用传入的时刻，与 addMessage 的既有语义保持一致：
+    // user 消息的时间戳本来就被允许回退（见 coworkStore.test 的 backward user times）。
+    const now = timestamp ?? Date.now();
 
     // Get the target message's sequence
     const targetRow = this.db
@@ -2200,7 +2210,7 @@ this.writeSessionProjections([id], () => {
 
     if (targetSequence === undefined) {
       // Fallback to normal append if the target message is not found
-      return this.addMessage(sessionId, message);
+      return this.addMessage(sessionId, message, timestamp);
     }
 
     this.writeSessionProjections([sessionId], () => {
@@ -2471,8 +2481,9 @@ this.writeSessionProjections([id], () => {
       'dreamingTimezone',
     ] as const;
     const configRows = this.getAll<{ key: string; value: string }>(
-      `SELECT key, value FROM cowork_config WHERE key IN (${configKeys.map(() => '?').join(', ')})`,
-      [...configKeys],
+      `SELECT key, value FROM cowork_config
+       WHERE owner_account_key = ? AND key IN (${configKeys.map(() => '?').join(', ')})`,
+      [this.getOwnerAccountKey(), ...configKeys],
     );
     const cfg = new Map(configRows.map(r => [r.key, r.value]));
 
@@ -3022,6 +3033,8 @@ this.writeSessionProjections([id], () => {
 
   markOrphanImplicitMemoriesStale(): void {
     const now = Date.now();
+    // 必须限定当前账号：这个方法在「删会话」后触发，若不限 owner，B 删掉自己一个
+    // 会话就会把 A 那些失去来源的隐式记忆一起标成 stale（A 那边表现为记忆凭空变少）。
     this.db
       .prepare(
         `
@@ -3029,6 +3042,7 @@ this.writeSessionProjections([id], () => {
       SET status = 'stale', updated_at = ?
       WHERE is_explicit = 0
         AND status = 'created'
+        AND owner_account_key = ?
         AND NOT EXISTS (
           SELECT 1
           FROM user_memory_sources s
@@ -3036,7 +3050,7 @@ this.writeSessionProjections([id], () => {
         )
     `,
       )
-      .run(now);
+      .run(now, this.getOwnerAccountKey());
   }
 
   private getLatestMessageByType(sessionId: string, type: 'user' | 'assistant'): string {

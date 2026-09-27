@@ -30,6 +30,7 @@ describe('LibraryLocalStore', () => {
         title TEXT NOT NULL,
         cwd TEXT NOT NULL,
         agent_id TEXT,
+        owner_account_key TEXT NOT NULL DEFAULT 'local',
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );

@@ -856,11 +856,11 @@ type RawQuestion = Record<string, unknown>;
  */
 const PERMISSION_QUESTION_SETS: Partial<Record<StyleDebugPermissionKind, RawQuestion[]>> = {
   // 视频生成前的确认：title / subtitle 是 main.ts 内部提问才有的字段。
-  // 标题一行写全（题干留空），与那处「一句警告 + 当前模型」的形态一致。
+  // 题干留空（正文不显示），形态 = 标题一行 + 当前模型 + 两个选项。
   [StyleDebugPermissionKind.ModelConfirm]: [
     {
       question: '',
-      title: '确认生成视频？提交后将无法取消',
+      title: '确认生成视频？',
       subtitle: '当前模型: banana-2',
       options: [
         { label: '确认生成', description: '开始视频生成任务' },

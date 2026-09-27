@@ -2237,9 +2237,11 @@ interface IElectronAPI {
       outcome?: AuthRefreshOutcome;
     }>;
     getAccessToken: () => Promise<string | null>;
-    getModels: () => Promise<{
+    getModels: (options?: { force?: boolean }) => Promise<{
       success: boolean;
       error?: string;
+      // stale=true：主进程抓取失败，回的是上次成功缓存的清单。
+      stale?: boolean;
       models?: Array<{
         modelId: string;
         modelName: string;

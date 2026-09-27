@@ -7102,7 +7102,12 @@ test('finished isolated cron event syncs the stable scheduled-task conversation'
       },
     });
 
-    expect(resolveCronSession).toHaveBeenCalledWith(cronSessionKey);
+    // resolveOrCreateCronSession 收第二个 job snapshot 参数（交付路由要靠它分辨
+    // IM 播报型任务），这里断言事件快照确实被递了进去，而不只是键对上了。
+    expect(resolveCronSession).toHaveBeenCalledWith(
+      cronSessionKey,
+      expect.objectContaining({ action: 'finished', status: 'ok' }),
+    );
     await vi.advanceTimersByTimeAsync(2_000);
     expect(syncSessionHistory).toHaveBeenCalledWith(session.id, cronSessionKey);
   } finally {

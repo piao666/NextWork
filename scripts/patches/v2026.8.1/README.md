@@ -558,6 +558,47 @@ catalog 桥接本就可能丢契约。落地效果是 `shouldCatalogTool` 返回
 `scripts/build-openclaw-runtime.sh` 的 patchHash 比对触发重建——跑
 `npm run openclaw:runtime:win-x64`（或 `npm run electron:dev:openclaw`）即生效。
 
+## 钉钉消息禁走内置 `message` 工具的硬闸门（0927）
+
+`openclaw-message-dingtalk-connector-routing-gate.patch`：模型用引擎内置的 `message` 工具把消息
+投向钉钉渠道时，在工具真正执行前拒绝，并把改道指引（走 MCP 三件套 + `clawType: "ai"`）回给模型。
+
+**现场**（2026-09-27 客户机实测上报，用户原话「消息没收到，而且发送者没显示该账号的人，有时候有
+有时候没有」）：同一台机器、相隔两分钟的两轮，输入都是「打开钉钉，给陈京发消息说，京京中午吃点
+好的」——
+
+- 11:44 一轮：先 `tool_call` 做工具搜索 → 选中 `dingtalk-mcp-gateway__dingtalk_call` →
+  `POST /dingtalk/token` → `identity resolved via get_current_user_profile: userName=吴慧丽`，
+  **真发出去**，回执带桥侧补的「发送者：吴慧丽 · 卓世科技（海南）股份有限公司」；
+- 11:46 一轮：同样先 `tool_call` → 这次选中内置 `message` → 引擎把「陈京」解析成**群**会话
+  `agent:main:dingtalk-connector:group:陈京`，投到一个不存在的群，而 `outbound/deliver` 仍然报
+  `failed to mirror outbound delivery into session transcript; channel send already succeeded`
+  ——**对方没收到，模型照抄「发送状态：成功」**（这句不是撒谎，是引擎给的信号）。
+
+三个症状同一个根因：没走 MCP ⇒ ①消息没送达；②返回文本里没有桥侧补的「发送者：」行 ⇒ 回执退化成
+提示词兜底文案「当前连接的钉钉账号」；③工具搜索命中哪个工具不稳定 ⇒「有时候有有时候没有」。
+
+AGENTS.md 托管节与回执提示词早就写着「禁止用内置 `message` 发钉钉」，但弱模型每轮是**先搜再选**，
+搜出谁顺手用谁，纯提示词约束守不住，所以在工具执行前加闸门。
+
+**修法**：闸门本体 `src/agents/tools/message-tool-dingtalk-routing-guard.ts`，在
+`src/agents/tools/message-tool-execution.ts` 的 `createMessageTool` 里、账户授权边界
+（`enforceTrustedTurnExplicitAccount`）之后调 `resolveDingTalkConnectorOutboundDenial`，命中即
+`throw`。判据用引擎解析后的最终渠道 `scope.channel`（已涵盖模型传的 channel、target 前缀与
+fallback），另传本次运行所在会话的渠道 `effectiveCurrentChannel.currentChannelProvider`——
+**在钉钉会话里回复用户（@机器人）走的就是这条 `message` 通道，必须放行，否则机器人直接哑掉**。
+只拦 `dingtalk-connector` / `dingtalk` 两个渠道 id，企微、飞书、微信等不受影响。逃生门：
+`OPENCLAW_ALLOW_MESSAGE_TO_DINGTALK=1`，仅本地诊断用。
+
+配套提示词修正（`src/main/libs/openclawConfigSync.ts`，不在 patch 内）：回执模板里「发送者」字段
+原来的兜底是「没有该行就写『当前连接的钉钉账号』」——那等于把「没走对通道」粉饰成一份完整成功
+回执。现在改成「返回里没有这一行 = 本次发送根本没走钉钉 MCP 通道」，要求模型停下如实告知用户
+消息可能未送达、去「连接器」页确认连接后重发，不得把发送状态写成「成功」。
+
+**生效方式**：patch 文件新增后 `patches/*.patch` 的 sha256 变化，会让
+`scripts/build-openclaw-runtime.sh` 的 patchHash 比对触发重建——跑
+`npm run openclaw:runtime:win-x64`（或 `npm run electron:dev:openclaw`）即生效。
+
 ## Windows PowerShell 重定向落盘的编码（0927）
 
 `openclaw-windows-shell-redirect-utf8.patch`：模型用 `exec` 把命令输出重定向落盘
@@ -645,3 +686,115 @@ no-op 并保留旧内容。恢复命令：`cp gateway-bundle.mjs.bak-powershell-
 **落盘方式**：与 `openclaw-edit-noop-no-terminate.patch` 同一惯例——补丁本体 +
 `openclaw/src/agents/shell-utils.ts` + `openclaw/src/agents/bash-tools.exec-runtime.ts`
 一起提交（不做 skip-worktree）。
+
+## 空 `arguments` 的无参调用被误判为 malformed（0927）
+
+`openclaw-openai-completions-empty-tool-call-args.patch`：模型经网关以 legacy
+`function_call` 帧返回**空 arguments** 的无参工具调用时，引擎把整个 tool call 判为不完整
+并丢弃，整轮对话以一句无法诊断的报错收尾。
+
+**现场**（2026-09-27 dev 本机复现）：定时任务「小妙招分享」（模型
+`lobsterai-server/kimi-k2.5`、`sessionTarget: isolated`）第 3 轮——已拿到
+`dingtalk_get_tool_schema` 的结果后继续跑——在 `09:21:44.845` 报：
+
+```
+rawError=Provider returned an incomplete or malformed tool call
+```
+
+**链路**（`packages/ai/src/providers/openai-completions-tool-calls.ts`）：
+
+1. kimi-k2.5 经 NewAPI 网关以 legacy `function_call` 帧返回工具调用，`arguments`
+   为空串。这是**合法的无参调用形态**——OpenAI 协议允许 `arguments` 整体省略；
+2. `createOpenAICompletionsToolCallDeltaNormalizer` 在 `finishReason === "function_call"`
+   时确认该 call，其 `function.arguments` 仍为空；
+3. `transports/openai-completions-stream.ts:633` 的 `if (toolArgumentsDelta)` 为假，
+   于是 `block.partialArgs` 保持 `""`；
+4. `mapOpenAIStopReason("function_call")` = `toolUse` ⇒ 成功路径上的
+   `finalizeOpenAICompletionsToolCalls` 走到 `partialArgs.trim().length === 0`
+   判定 ⇒ `rejectToolCalls()`。
+
+`rejectToolCalls()` 当时做两件坏事：把 `stopReason` 打成 `error`，并把**已有的**
+`errorMessage` 覆盖成通用文案，再把所有 toolCall 从 content 里删掉。于是
+`packages/ai/src/providers/openai-completions.ts:219-226` 抛出那句 "malformed tool call"，
+**真因（空参数字段是合法形态）被这句话盖掉**。
+
+`openai-completions.legacy-function-call.test.ts` 里已有用例断言这条 message 形态，
+佐证空 `arguments` 走 legacy 帧是引擎**预期内**的输入。
+
+**修法**（三处配合，缺一不可）：
+
+1. 空/非字符串的 `partialArgs` 规范化为 `"{}"`——`{}` 能正确执行无参工具；
+2. 校验只保留 **name 为空**才 reject；
+3. `rejectToolCalls` 只在 `errorMessage` 为空时才写通用文案，**不再覆盖真因**。
+
+**排除的线**：`allowSingularToolCall` 在流里已传 `true`（单数 `tool_call` 不是真凶）；
+token proxy 只被动记录；`kimi-compat`（`openclawConfigSync.ts:1972`）属 `MoonshotKimiK3`，
+与 k2.5 无关。**偶发性已证**：同日 12:31 那轮 kimi-k2.5 连跑 4 次请求全部成功。
+
+### 运行时产物热修（dev 立即生效）
+
+dev 引擎跑 `vendor/openclaw-runtime/win-x64/`。**0927 起该目录已无 `gateway-bundle.mjs`**
+——`resolveOpenClawEntry` 的 bundle 快路径（`openclawEngineManager.ts:1977`）不再命中，
+改走 `openclaw.mjs` ESM 入口 ⇒ `dist/worker/worker.mjs`。所以热修落点只有两处：
+
+| 产物 | 形态 |
+| --- | --- |
+| `openclaw/dist/worker/worker.mjs` | minified，单行 |
+| `vendor/openclaw-runtime/win-x64/dist/worker/worker.mjs` | 同上（构建时由 openclaw/dist 复制） |
+
+锚点是 `rejectToolCalls` 那一段的旧形态
+（`` Ot.stopReason=`error`,Ot.errorMessage=`Provider returned an incomplete or malformed tool call`, ``），
+改后为 `typeof` 判空守卫 + `for(let _tc of Dn)...(_tc.partialArgs=`{}`)` 的规范化循环。
+`_tc.partialArgs` 是本次热修独有标记，可作幂等检测。**`gateway.asar` 属发版布局，不在此列。**
+
+**落盘方式**：补丁本体 +
+`openclaw/packages/ai/src/providers/openai-completions-tool-calls.ts` 一起提交
+（不做 skip-worktree）。
+
+## ping_pong 的熔断晚于上游风控（0927）
+
+`openclaw-ping-pong-critical-threshold.patch`：模型陷入 ping-pong 死循环时，引擎要等到
+`count >= 20` 才 block，而上游 NewAPI 在此之前就把请求拒了——一轮对话被拖到 237 秒、
+51 轮后以 400 收尾。
+
+**现场**（2026-09-27 dev 本机）：普通对话会话 `agent:main:lobsterai:6cae1cad-…`、
+模型 `qwen3.6-flash`：
+
+| 时刻 | 事件 |
+| --- | --- |
+| 09:41:03 | `detector=ping_pong level=warning action=warn count=10 pairedTool=exec` |
+| 09:41:03–09:41:40 | 每约 4 秒一轮，`warn` 一路涨到 `count=19`，**每轮照常执行** |
+| 09:41:47 | `count=20` ⇒ `level=critical action=block` |
+| 09:41:50 | 上游 400：`InternalError.Algo.InvalidParameter: Repetitive tool calls detected…` |
+
+`durationMs=237319`、`iterations=51`。
+
+**根因不是「没有熔断」，是熔断来晚了**。机制本身是对的：`packages/agent-core/src/agent-loop.ts:686`
+把 `criticalToolLoopSeen` 作为 `terminal` 传入，**第一次 critical 只 deny 并提示模型
+「不要重复这个动作」**，第二次 critical 才附 `terminate: true` 结束整轮
+（`completeToolLoopInterventionBatch`，`agent-loop.ts:1709-1731`）。问题在第一次 critical
+的阈值 `CRITICAL_THRESHOLD = 20` 与上游容忍度撞在一起——`count=20` 时交替尾巴里两种签名
+各出现约 10 次，上游正好在这时拒掉，而 deny **之前**那一轮请求已经带着这 20 条重复历史
+发出去了。
+
+**修法**：新增专属常量 `PING_PONG_CRITICAL_THRESHOLD = 12`，只改 ping_pong 那一处判定。
+**刻意不动 `CRITICAL_THRESHOLD`**——它同时被 `known_poll_no_progress`（`:675`/`:687`）与
+`generic_repeat`（`:740`）使用，统一降低会缩短无关检测器的判决线。`12` 的余量：交替尾巴里
+单签名的出现次数约 6，远低于上游阈值（≈10）；且 warning（10）到 critical（12）仍留 2 轮
+自主窗口，不改变 warning 分支的语义。
+
+`noProgressEvidence` 条件保留——它要求交替尾巴里两侧的 `resultHash` 都稳定不变，
+正常的「读→改→读→改」（结果每次都不同）不满足，不会误伤。
+
+**同类机制参考**：`openclaw-aborted-tool-loop-breaker.patch` 已经用同一思路给 aborted
+结果加了低阈值（warning 5 / critical 8），本补丁只是把 ping_pong 也拉齐。
+
+### 运行时产物热修（dev 立即生效）
+
+同上一节：两处 `dist/worker/worker.mjs`（`openclaw/` 与 `vendor/openclaw-runtime/win-x64/`）。
+锚点（唯一）：`Pr.count>=CRITICAL_THRESHOLD&&Pr.noProgressEvidence`，改后为
+`Pr.count>=12&&Pr.noProgressEvidence`。`CRITICAL_THRESHOLD=20` 的 const 定义**保持不变**
+（另外两个检测器继续用它），所以**不能**用「把 20 改成 12」的方式热修。
+
+**落盘方式**：补丁本体 + `openclaw/src/agents/tool-loop-detection.ts` 一起提交
+（不做 skip-worktree）。

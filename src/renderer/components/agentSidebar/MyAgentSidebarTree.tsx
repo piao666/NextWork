@@ -124,6 +124,9 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
   const currentAgentId = useSelector((state: RootState) => state.agent.currentAgentId);
   const dispatch = useDispatch();
   const currentSessionId = useSelector(selectCurrentSessionId);
+  // 数字员工在主进程按账号过滤，换账号时根 reducer 会清空列表（见 store/index.ts）——
+  // 已挂载的侧边栏必须跟着重拉，否则换账号后自建员工整片消失。
+  const accountGeneration = useSelector((state: RootState) => state.auth.accountGeneration);
   const [isCreateOpen, setIsCreateOpen] = useState(false);
   const [isPinnedSectionExpanded, setIsPinnedSectionExpanded] = useState(true);
   const [isMyTasksSectionExpanded, setIsMyTasksSectionExpanded] = useState(true);
@@ -167,7 +170,7 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
 
   useEffect(() => {
     void agentService.loadAgents();
-  }, []);
+  }, [accountGeneration]);
 
   const handleSelectTask = useCallback(async (task: AgentSidebarTaskNode) => {
     onTaskSelected?.({

@@ -1496,7 +1496,9 @@ contextBridge.exposeInMainWorld('electron', {
     logout: () => ipcRenderer.invoke(AuthIpcChannel.Logout),
     refreshToken: () => ipcRenderer.invoke(AuthIpcChannel.RefreshToken),
     getAccessToken: () => ipcRenderer.invoke(AuthIpcChannel.GetAccessToken),
-    getModels: () => ipcRenderer.invoke(AuthIpcChannel.GetModels),
+    // force=true 跳过主进程的清单 TTL 缓存，强制重新抓取（显式刷新场景用）。
+    getModels: (options?: { force?: boolean }) =>
+      ipcRenderer.invoke(AuthIpcChannel.GetModels, options),
     getPricingCatalog: () => ipcRenderer.invoke(AuthIpcChannel.GetPricingCatalog),
     getProfileSummary: () => ipcRenderer.invoke(AuthIpcChannel.GetProfileSummary),
     claimCreditsFinalReward: (campaignCode: string) =>

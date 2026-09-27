@@ -56,8 +56,9 @@ type QuestionItem = {
 const AUTO_ADVANCE_DELAY_MS = 220;
 
 /**
- * 问题正文里的 `~~删除线~~`：主进程的视频生成确认用它写小字提示，
- * 原样输出会把两对波浪线一起露在界面上。换行交给 whitespace-pre-line。
+ * 问题正文里的 `~~删除线~~`：卡片不呈现删除线（确认类卡面不该有「已作废」的
+ * 视觉），只把两对波浪线标记剥掉当普通文字，免得标记原样露在界面上。
+ * 换行交给 whitespace-pre-line。
  */
 const renderQuestionText = (text: string): React.ReactNode[] => {
   const pattern = /~~([^~]+)~~/g;
@@ -68,9 +69,7 @@ const renderQuestionText = (text: string): React.ReactNode[] => {
     if (match.index > lastIndex) {
       parts.push(text.slice(lastIndex, match.index));
     }
-    parts.push(
-      <span key={match.index} className="text-secondary line-through">{match[1]}</span>,
-    );
+    parts.push(match[1]);
     lastIndex = match.index + match[0].length;
   }
   if (lastIndex < text.length) {

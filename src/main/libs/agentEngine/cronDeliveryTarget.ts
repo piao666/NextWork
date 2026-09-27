@@ -172,6 +172,56 @@ export function isCronRunAnnouncedToIm(payload: unknown): boolean {
   return mode === DeliveryMode.Announce && Boolean(channel) && PlatformRegistry.isIMChannel(channel);
 }
 
+/** Resolved IM target read off a cron job's own delivery definition. */
+export interface CronAnnounceImTarget {
+  channel: string;
+  to: string;
+  accountId?: string;
+  agentId?: string;
+}
+
+/**
+ * Reads the IM delivery target off the job snapshot a cron event carries —
+ * available the moment the run is admitted, unlike `extractCronDeliveredTarget`,
+ * which only sees the resolved target after the delivery already went out.
+ *
+ * LobsterAI needs the pre-run target to attribute the run's real-time events to
+ * the IM conversation that will receive its result: the engine broadcasts a
+ * run's chat/agent events only under the run's own session key, so without this
+ * mapping the app drops every one of them and the user sees nothing until the
+ * delivery mirror lands after the run finished.
+ */
+export function extractCronAnnounceImTarget(payload: unknown): CronAnnounceImTarget | null {
+  if (!isRecord(payload)) return null;
+  const job = isRecord(payload.job) ? payload.job : null;
+  const delivery = job && isRecord(job.delivery) ? job.delivery : null;
+  if (!delivery) return null;
+
+  const mode = typeof delivery.mode === 'string' ? delivery.mode.trim() : '';
+  if (mode !== DeliveryMode.Announce) return null;
+
+  const channel = typeof delivery.channel === 'string' ? delivery.channel.trim() : '';
+  if (!channel || !PlatformRegistry.isIMChannel(channel)) return null;
+
+  const to = typeof delivery.to === 'string' ? delivery.to.trim() : '';
+  if (!to) return null;
+
+  const accountId = typeof delivery.accountId === 'string' && delivery.accountId.trim()
+    ? delivery.accountId.trim()
+    : undefined;
+
+  const agentId = typeof job?.agentId === 'string' && job.agentId.trim()
+    ? job.agentId.trim()
+    : undefined;
+
+  return {
+    channel,
+    to,
+    ...(accountId ? { accountId } : {}),
+    ...(agentId ? { agentId } : {}),
+  };
+}
+
 /**
  * The job's human-readable name, read from the job snapshot a cron event
  * carries — null when the snapshot has none.

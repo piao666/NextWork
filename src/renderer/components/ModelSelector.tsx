@@ -320,6 +320,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   const globalSelectedModel = useSelector((state: RootState) => state.model.defaultSelectedModel);
   const currentAgentId = useSelector((state: RootState) => state.agent.currentAgentId);
   const isLoggedIn = useSelector((state: RootState) => state.auth.isLoggedIn);
+  const isAuthLoading = useSelector((state: RootState) => state.auth.isLoading);
   const selectedModel = controlled ? value ?? null : globalSelectedModel;
   const selectedModelKey = selectedModel ? getModelIdentityKey(selectedModel) : '';
   const availableModels = useSelector((state: RootState) => state.model.availableModels);
@@ -770,6 +771,18 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
             <span className={`${triggerTextClassName} min-w-0 truncate`}>{selectedModel.name}</span>
             <ChevronDownIcon className={`${triggerIconClassName} shrink-0 dark:text-claude-darkTextSecondary text-claude-textSecondary`} />
           </button>
+        </div>
+      );
+    }
+
+    // 已登录且仍在恢复登录态/拉服务端清单：此时的"空"是暂时的，别让用户照
+    // 着"请先在设置中配置模型"去设置里找。启动早期的空列表曾持续到分钟级
+    // （平台 modellist 偶发超时），现在主进程有清单缓存兜底，这段只在首次
+    // 启动、平台接口不通且没有任何缓存时命中。
+    if (isLoggedIn && isAuthLoading) {
+      return (
+        <div className="px-3 py-1.5 rounded-xl bg-surface text-secondary text-sm">
+          {i18nService.t('modelSelectorModelsLoading')}
         </div>
       );
     }

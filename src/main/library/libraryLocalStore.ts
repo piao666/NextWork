@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3';
 import crypto from 'crypto';
 
+import { LOCAL_ACCOUNT_OWNER_KEY } from '../accountOwner';
 import {
   type LibraryArtifactType,
   LibraryAvailability,
@@ -112,11 +113,15 @@ export type LibraryStoredLocalArtifact = Omit<LocalArtifactItem, 'latestSession'
   latestSession?: LibrarySessionRef;
 };
 
+// 可见性 = 「存在一条指向它的会话关系」**且**那条会话归当前账号。
+// 少了后半句，B 的「库」会直接列出 A 的产物（文件名 + 绝对路径 + 会话标题），
+// 点开还能拉起 A 的会话 —— 而 library_* 表自身没有账号维度，只能靠 JOIN 会话拿。
 const VISIBLE_TASK_RELATION_PREDICATE = `EXISTS (
   SELECT 1
   FROM library_artifact_sessions visible_relation
   JOIN cowork_sessions visible_session ON visible_session.id = visible_relation.session_id
   WHERE visible_relation.artifact_id = a.id
+    AND visible_session.owner_account_key = ?
 )`;
 
 const escapeLike = (value: string): string => value.replace(/[\\%_]/g, match => `\\${match}`);
@@ -162,14 +167,32 @@ export const decodeLibraryLocalCursor = (cursor?: string): LibraryLocalCursor | 
 };
 
 export class LibraryLocalStore {
-  constructor(private readonly db: Database.Database) {}
+  constructor(
+    private readonly db: Database.Database,
+    /**
+     * 当前账号归属键：库的可见性靠它过滤（library_* 表没有账号列，只能 JOIN
+     * cowork_sessions 拿）。默认落 LOCAL（测试场景）；生产由 main.ts 注入
+     * `getCurrentOwnerAccountKey`。
+     */
+    private readonly getOwnerAccountKey: () => string = () => LOCAL_ACCOUNT_OWNER_KEY,
+  ) {}
 
   listTaskGroups(options: LibraryLocalTaskGroupsOptions = {}): LibraryLocalTaskGroupsData {
-    return listLibraryLocalTaskGroups(this.db, options, itemIds => this.getVisibleItems(itemIds).items);
+    return listLibraryLocalTaskGroups(
+      this.db,
+      options,
+      itemIds => this.getVisibleItems(itemIds).items,
+      this.getOwnerAccountKey(),
+    );
   }
 
   listTaskItems(options: LibraryLocalTaskItemsOptions): LibraryLocalTaskItemsData {
-    return listLibraryLocalTaskItems(this.db, options, itemIds => this.getVisibleItems(itemIds).items);
+    return listLibraryLocalTaskItems(
+      this.db,
+      options,
+      itemIds => this.getVisibleItems(itemIds).items,
+      this.getOwnerAccountKey(),
+    );
   }
 
   list(options: LibraryLocalListOptions = {}): LibraryLocalListData {
@@ -186,7 +209,8 @@ export class LibraryLocalStore {
       throw new LibraryLocalDataError(LibraryErrorCode.InvalidCursor, 'Invalid local library cursor.');
     }
     const where: string[] = [VISIBLE_TASK_RELATION_PREDICATE];
-    const params: Array<string | number> = [];
+    // 谓词排在 where[0]，它的 owner 参数也必须排在最前（后面按 where 顺序追加）。
+    const params: Array<string | number> = [this.getOwnerAccountKey()];
 
     if (options.category && options.category !== LibraryCategory.All) {
       where.push('a.category = ?');
@@ -310,7 +334,7 @@ export class LibraryLocalStore {
       WHERE a.id = ?
         AND a.availability <> ?
         AND ${VISIBLE_TASK_RELATION_PREDICATE}
-    `).get(itemId, LibraryAvailability.Missing) as LocalArtifactRow | undefined;
+    `).get(itemId, LibraryAvailability.Missing, this.getOwnerAccountKey()) as LocalArtifactRow | undefined;
     if (!row) return null;
     const item = this.hydrateVisibleRows([row])[0];
     if (!item) return null;
@@ -326,7 +350,7 @@ export class LibraryLocalStore {
       WHERE a.id = ?
         AND a.availability <> ?
         AND ${VISIBLE_TASK_RELATION_PREDICATE}
-    `).get(itemId, LibraryAvailability.Missing) as LocalArtifactRow | undefined;
+    `).get(itemId, LibraryAvailability.Missing, this.getOwnerAccountKey()) as LocalArtifactRow | undefined;
     if (!row) return null;
     return this.hydrateVisibleRows([row])[0] ?? null;
   }
@@ -341,7 +365,7 @@ export class LibraryLocalStore {
       WHERE a.id IN (${placeholders})
         AND a.availability <> ?
         AND ${VISIBLE_TASK_RELATION_PREDICATE}
-    `).all(...itemIds, LibraryAvailability.Missing) as LocalArtifactRow[];
+    `).all(...itemIds, LibraryAvailability.Missing, this.getOwnerAccountKey()) as LocalArtifactRow[];
     const items = this.hydrateVisibleRows(rows);
     const visibleItemIds = new Set(items.map(item => item.itemId));
     return {

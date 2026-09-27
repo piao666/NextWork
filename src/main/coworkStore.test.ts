@@ -23,6 +23,7 @@ import BetterSqlite3 from 'better-sqlite3';
 import { CoworkSystemMessageKind } from '../common/coworkSystemMessages';
 import { AgentAvatarSvg, DefaultAgentAvatarIcon, encodeAgentAvatarIcon } from '../shared/agent/avatar';
 import { CoworkForkMode } from '../shared/cowork/constants';
+import { LOCAL_ACCOUNT_OWNER_KEY } from './accountOwner';
 import { CoworkStore } from './coworkStore';
 import { ContinuityCapsuleSource } from './libs/agentEngine/coworkContinuityCapsule';
 import type { SessionProjectionChanges } from './libs/sessionProjectionNotifications';
@@ -48,6 +49,7 @@ function setupDb(): void {
       pinned INTEGER NOT NULL DEFAULT 0,
       pin_order INTEGER,
       cwd TEXT NOT NULL,
+      owner_account_key TEXT NOT NULL DEFAULT '${LOCAL_ACCOUNT_OWNER_KEY}',
       system_prompt TEXT NOT NULL DEFAULT '',
       model_override TEXT NOT NULL DEFAULT '',
       execution_mode TEXT NOT NULL DEFAULT 'local',
@@ -89,8 +91,11 @@ function setupDb(): void {
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS cowork_config (
-      key TEXT PRIMARY KEY,
-      value TEXT
+      owner_account_key TEXT NOT NULL DEFAULT 'local',
+      key TEXT NOT NULL,
+      value TEXT,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (owner_account_key, key)
     );
   `);
 
@@ -120,6 +125,7 @@ function setupDb(): void {
 	      icon TEXT NOT NULL DEFAULT '',
       skill_ids TEXT NOT NULL DEFAULT '[]',
       subagent_allow_agent_ids TEXT NOT NULL DEFAULT '[]',
+      owner_account_key TEXT NOT NULL DEFAULT '${LOCAL_ACCOUNT_OWNER_KEY}',
       enabled INTEGER NOT NULL DEFAULT 1,
       pinned INTEGER NOT NULL DEFAULT 0,
       pin_order INTEGER,
@@ -146,6 +152,7 @@ function setupDb(): void {
       confidence REAL NOT NULL DEFAULT 0.75,
       is_explicit INTEGER NOT NULL DEFAULT 0,
       status TEXT NOT NULL DEFAULT 'created',
+      owner_account_key TEXT NOT NULL DEFAULT 'local',
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL,
       last_used_at INTEGER

@@ -105,6 +105,11 @@ export const DINGTALK_AUTH_CANCELLED = 'auth_cancelled';
  *  死 token、把卡片翻回「连接」；其余情况宁可多等一轮也不把自己登出
  *  （见 [[dingtalk-mcp-layer-split]]）。 */
 export function isDefinitiveTokenFailure(error: unknown): boolean {
+  // 服务端 HTTP 200 却拒绝发令牌的形态由 refreshDingtalkToken 打标，优先认标记：
+  // 它比文案正则可靠（服务端返回的 code 文案不可枚举）。
+  if (error && typeof error === 'object' && (error as Record<string, unknown>)[TOKEN_REJECTED_FLAG] === true) {
+    return true;
+  }
   const message = error instanceof Error ? error.message : String(error);
   return (
     /invalid_grant|invalid token|invalid_token|invalid_request|unauthorized|access_denied|revok|refresh.*expir|authoriz.*expir|已失效|已过期|已撤销|未授权/i.test(message)
@@ -139,6 +144,14 @@ interface TokenResponse {
   userId?: string;
   userName?: string;
   success?: boolean;
+  // 服务端业务错误字段。钉钉刷新失败时回的是 HTTP 200 + 业务码（响应里没有
+  // accessToken），只解析 accessToken 的话错误消息里就只剩「no access token」，
+  // 服务端到底说了什么被吞掉，探活也就认不出这是「已被撤销」。
+  code?: string;
+  errorCode?: string;
+  error?: string;
+  message?: string;
+  msg?: string;
   // some DingTalk payloads nest data under "result"
   result?: TokenResponse;
 }
@@ -148,6 +161,26 @@ function trimNonEmpty(value: unknown): string | undefined {
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : undefined;
 }
+
+/** 把服务端返回的业务错误码/消息拼成一行，供错误消息与日志使用；没有则返回空串。 */
+function describeTokenResponseError(tokenResp: TokenResponse): string {
+  const code = trimNonEmpty(tokenResp.code)
+    ?? trimNonEmpty(tokenResp.errorCode)
+    ?? trimNonEmpty(tokenResp.error);
+  const message = trimNonEmpty(tokenResp.message) ?? trimNonEmpty(tokenResp.msg);
+  return [code, message].filter(Boolean).join(' · ');
+}
+
+/** 服务端明确拒绝令牌链的标记：HTTP 200 但响应里没有令牌，这不是网络抖动。 */
+const TOKEN_REJECTED_FLAG = 'dingtalkTokenRejected';
+
+/**
+ * 构造「服务端已明确拒绝令牌链」的错误。refreshDingtalkToken 用它，
+ * isDefinitiveTokenFailure 靠这个标记把「已被钉钉撤销」和「网络抖动」分开——
+ * 前者要清 token 让卡片翻回「连接」，后者必须保守保持已连接、绝不误登出。
+ */
+export const tokenRejectedError = (message: string): Error =>
+  Object.assign(new Error(message), { [TOKEN_REJECTED_FLAG]: true });
 
 async function fetchClientId(): Promise<string> {
   const response = await fetch(`${DINGTALK_MCP_BASE}${DINGTALK_CLIENT_ID_PATH}`, {
@@ -701,7 +734,16 @@ export async function refreshDingtalkToken(): Promise<string> {
   });
   const accessToken = trimNonEmpty(tokenResp.accessToken);
   if (!accessToken) {
-    throw new Error('DingTalk: refresh returned no access token.');
+    // 走到这里说明 refresh 请求本身成功（HTTP 200）、服务端却不肯给 access token
+    // ——这是服务端对令牌链的明确拒绝，不是网络抖动。必须带上服务端的 code/message，
+    // 否则 isDefinitiveTokenFailure 认不出这个形态，探活返回 'unknown'，卡片就会
+    // 停在假的「已连接」，而引擎侧每次取 token 都是 401（用户实测：卡片绿色、
+    // 对话里连续 12 次工具调用失败自动停止）。
+    const serverError = describeTokenResponseError(tokenResp);
+    console.warn(`[DingTalk] refresh rejected by server${serverError ? `: ${serverError}` : ' (empty response)'}.`);
+    throw tokenRejectedError(
+      `DingTalk: refresh returned no access token.${serverError ? ` Server said: ${serverError}` : ''}`,
+    );
   }
   const overrides = dingtalkTokenTtlOverrides();
   const expiresInSec = overrides.accessTtlSec
@@ -723,6 +765,14 @@ export async function refreshDingtalkToken(): Promise<string> {
 }
 
 /**
+ * 共享同一个进行中的 refresh：网关会为每个 mcp-gw server 各取一次 token（实测
+ * 一次断线是 28~30 路并发），不去重就是同毫秒打 30 个 /oauth2/refreshToken 到钉钉——
+ * 既浪费、又可能触发限流，而且多路各自回写 token 会互相覆盖。失败结果同样共享，
+ * 调用方一起拿到同一个 rejection。
+ */
+let inFlightTokenRefresh: Promise<string> | null = null;
+
+/**
  * Return a valid access token, refreshing first if the cached one is near
  * expiry. Throws if the user must re-scan (refresh token expired / no token).
  */
@@ -730,7 +780,11 @@ export async function getValidDingtalkAccessToken(): Promise<string> {
   const stored = loadDingtalkToken();
   if (!stored) throw new Error('DingTalk: not logged in.');
   if (isAccessTokenValid(stored)) return stored.accessToken;
-  return refreshDingtalkToken();
+  if (inFlightTokenRefresh) return inFlightTokenRefresh;
+  inFlightTokenRefresh = refreshDingtalkToken().finally(() => {
+    inFlightTokenRefresh = null;
+  });
+  return inFlightTokenRefresh;
 }
 
 /**

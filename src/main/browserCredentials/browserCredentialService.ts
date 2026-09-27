@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3';
 import crypto from 'crypto';
 
+import { LOCAL_ACCOUNT_OWNER_KEY } from '../accountOwner';
 import {
   type BrowserCredentialAvailability,
   BrowserCredentialAvailabilityReason,
@@ -85,6 +86,14 @@ const rowToSummary = (row: BrowserCredentialRow): BrowserCredentialSummary => ({
   ...(row.last_used_at ? { lastUsedAt: row.last_used_at } : {}),
 });
 
+/**
+ * 保存的网站账号密码。
+ *
+ * 表按 `owner_account_key` 分桶：这是最敏感的一类本地数据（可解密回明文），
+ * 不隔离的话换账号后 B 不但能 list 出 A 存过的所有 origin/username，还能直接
+ * 解密取密码 —— 而且老表的 `UNIQUE(origin, username)` 会让「B 存一个与 A 同
+ * 站同名的凭据」写入失败，等于凭据跨账号互踩。
+ */
 export class BrowserCredentialService {
   private initialized = false;
 
@@ -92,6 +101,11 @@ export class BrowserCredentialService {
     private readonly db: Database.Database,
     private readonly encryption: BrowserCredentialCrypto,
     private readonly platform: NodeJS.Platform = process.platform,
+    /**
+     * 当前账号归属键。默认落 LOCAL（测试/未接线场景）；生产由 main.ts 注入
+     * `getCurrentOwnerAccountKey`。
+     */
+    private readonly getOwnerAccountKey: () => string = () => LOCAL_ACCOUNT_OWNER_KEY,
   ) {}
 
   getAvailability(): BrowserCredentialAvailability {
@@ -118,18 +132,20 @@ export class BrowserCredentialService {
   list(origin?: string): BrowserCredentialSummary[] {
     this.ensureTable();
     const normalizedOrigin = origin ? normalizeBrowserCredentialOrigin(origin) : undefined;
+    const ownerKey = this.getOwnerAccountKey();
     const rows = normalizedOrigin
       ? this.db.prepare(`
           SELECT id, origin, username, encrypted_password, created_at, updated_at, last_used_at
           FROM browser_credentials
-          WHERE origin = ?
+          WHERE owner_account_key = ? AND origin = ?
           ORDER BY username COLLATE NOCASE ASC
-        `).all(normalizedOrigin) as BrowserCredentialRow[]
+        `).all(ownerKey, normalizedOrigin) as BrowserCredentialRow[]
       : this.db.prepare(`
           SELECT id, origin, username, encrypted_password, created_at, updated_at, last_used_at
           FROM browser_credentials
+          WHERE owner_account_key = ?
           ORDER BY origin COLLATE NOCASE ASC, username COLLATE NOCASE ASC
-        `).all() as BrowserCredentialRow[];
+        `).all(ownerKey) as BrowserCredentialRow[];
     return rows.map(rowToSummary);
   }
 
@@ -141,39 +157,42 @@ export class BrowserCredentialService {
     const password = validatePassword(request.password);
     const encryptedPassword = this.encryption.encryptString(password);
     const now = Date.now();
+    const ownerKey = this.getOwnerAccountKey();
     const requestedId = request.id?.trim();
 
     if (requestedId) {
+      // getRow 已带 owner 条件，拿不到（= 属于别人或已删除）就报"不存在"，
+      // 而不是把别人的行改掉。
       const current = this.getRow(requestedId);
       if (!current) throw new Error('The saved browser credential no longer exists.');
       this.db.prepare(`
         UPDATE browser_credentials
         SET origin = ?, username = ?, encrypted_password = ?, updated_at = ?
-        WHERE id = ?
-      `).run(origin, username, encryptedPassword, now, requestedId);
+        WHERE id = ? AND owner_account_key = ?
+      `).run(origin, username, encryptedPassword, now, requestedId, ownerKey);
       return rowToSummary(this.requireRow(requestedId));
     }
 
     const existing = this.db.prepare(`
       SELECT id, origin, username, encrypted_password, created_at, updated_at, last_used_at
       FROM browser_credentials
-      WHERE origin = ? AND username = ? COLLATE NOCASE
-    `).get(origin, username) as BrowserCredentialRow | undefined;
+      WHERE owner_account_key = ? AND origin = ? AND username = ? COLLATE NOCASE
+    `).get(ownerKey, origin, username) as BrowserCredentialRow | undefined;
     if (existing) {
       this.db.prepare(`
         UPDATE browser_credentials
         SET username = ?, encrypted_password = ?, updated_at = ?
-        WHERE id = ?
-      `).run(username, encryptedPassword, now, existing.id);
+        WHERE id = ? AND owner_account_key = ?
+      `).run(username, encryptedPassword, now, existing.id, ownerKey);
       return rowToSummary(this.requireRow(existing.id));
     }
 
     const id = crypto.randomUUID();
     this.db.prepare(`
       INSERT INTO browser_credentials (
-        id, origin, username, encrypted_password, created_at, updated_at, last_used_at
-      ) VALUES (?, ?, ?, ?, ?, ?, NULL)
-    `).run(id, origin, username, encryptedPassword, now, now);
+        id, owner_account_key, origin, username, encrypted_password, created_at, updated_at, last_used_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+    `).run(id, ownerKey, origin, username, encryptedPassword, now, now);
     return rowToSummary(this.requireRow(id));
   }
 
@@ -181,7 +200,9 @@ export class BrowserCredentialService {
     this.ensureTable();
     const normalizedId = id.trim();
     if (!normalizedId) return false;
-    return this.db.prepare('DELETE FROM browser_credentials WHERE id = ?').run(normalizedId).changes > 0;
+    return this.db
+      .prepare('DELETE FROM browser_credentials WHERE id = ? AND owner_account_key = ?')
+      .run(normalizedId, this.getOwnerAccountKey()).changes > 0;
   }
 
   getSecret(id: string, expectedOrigin: string): BrowserCredentialSecret {
@@ -200,8 +221,24 @@ export class BrowserCredentialService {
 
   markUsed(id: string): void {
     this.ensureTable();
-    this.db.prepare('UPDATE browser_credentials SET last_used_at = ? WHERE id = ?')
-      .run(Date.now(), id.trim());
+    this.db.prepare('UPDATE browser_credentials SET last_used_at = ? WHERE id = ? AND owner_account_key = ?')
+      .run(Date.now(), id.trim(), this.getOwnerAccountKey());
+  }
+
+  /**
+   * 把升级前存下的、还没有账号归属的凭据认领给指定账号（一次性）。
+   *
+   * 与 SqliteStore 的两个 claim 不同，这里不需要 kv 栅栏：认领就是把 `local` 行
+   * 改写成 owner，跑完就不再有 `local` 行，天然幂等 —— 不认领的话，老用户升级后
+   * 已保存的密码会"凭空消失"（它们落在没有账号看的 local 分区里）。
+   */
+  claimUnownedCredentials(ownerAccountKey: string): number {
+    this.ensureTable();
+    const ownerKey = ownerAccountKey?.trim();
+    if (!ownerKey || ownerKey === LOCAL_ACCOUNT_OWNER_KEY) return 0;
+    return this.db
+      .prepare('UPDATE browser_credentials SET owner_account_key = ? WHERE owner_account_key = ?')
+      .run(ownerKey, LOCAL_ACCOUNT_OWNER_KEY).changes;
   }
 
   private assertAvailable(): void {
@@ -213,17 +250,43 @@ export class BrowserCredentialService {
 
   private ensureTable(): void {
     if (this.initialized) return;
-    this.db.exec(`
+    const createSql = `
       CREATE TABLE IF NOT EXISTS browser_credentials (
         id TEXT PRIMARY KEY,
+        owner_account_key TEXT NOT NULL DEFAULT '${LOCAL_ACCOUNT_OWNER_KEY}',
         origin TEXT NOT NULL,
         username TEXT NOT NULL,
         encrypted_password BLOB NOT NULL,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL,
         last_used_at INTEGER,
-        UNIQUE(origin, username COLLATE NOCASE)
+        UNIQUE(owner_account_key, origin, username COLLATE NOCASE)
       );
+    `;
+    this.db.exec(createSql);
+
+    // 老库形状：无 owner 列，且唯一约束是 (origin, username)。SQLite 改不了约束，
+    // 只能整表重建 —— 那条旧约束会让「B 存一个与 A 同 origin 同名的凭据」直接
+    // 唯一冲突，等于两个账号在同一网站上只能共存一份密码。
+    const columns = this.db.pragma('table_info(browser_credentials)') as Array<{ name: string }>;
+    if (columns.length > 0 && !columns.some(column => column.name === 'owner_account_key')) {
+      // 索引会随 RENAME 留在旧表上，改名后 DROP TABLE 会把它一起带走，
+      // 所以先删掉、建完新表再重建。
+      this.db.exec('DROP INDEX IF EXISTS idx_browser_credentials_origin;');
+      this.db.exec('ALTER TABLE browser_credentials RENAME TO browser_credentials_legacy;');
+      this.db.exec(createSql);
+      this.db.exec(`
+        INSERT INTO browser_credentials (
+          id, owner_account_key, origin, username, encrypted_password, created_at, updated_at, last_used_at
+        )
+        SELECT id, '${LOCAL_ACCOUNT_OWNER_KEY}', origin, username, encrypted_password,
+               created_at, updated_at, last_used_at
+        FROM browser_credentials_legacy;
+      `);
+      this.db.exec('DROP TABLE browser_credentials_legacy;');
+    }
+
+    this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_browser_credentials_origin
         ON browser_credentials(origin);
     `);
@@ -234,8 +297,8 @@ export class BrowserCredentialService {
     return this.db.prepare(`
       SELECT id, origin, username, encrypted_password, created_at, updated_at, last_used_at
       FROM browser_credentials
-      WHERE id = ?
-    `).get(id) as BrowserCredentialRow | undefined;
+      WHERE id = ? AND owner_account_key = ?
+    `).get(id, this.getOwnerAccountKey()) as BrowserCredentialRow | undefined;
   }
 
   private requireRow(id: string): BrowserCredentialRow {

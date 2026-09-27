@@ -37,6 +37,30 @@ describe('sanitizeUserVisibleBrandText', () => {
   });
 });
 
+describe('business entity names keep their English spelling', () => {
+  const publicBrand = '企业AI工作台';
+
+  test('does not rebrand a DingTalk group name that mixes English and Chinese', () => {
+    const content = [
+      '消息已成功发送到 nextwork龙虾产研群。',
+      '- 群名称/收件人：nextwork龙虾产研群',
+      '- 群成员数：21人',
+    ].join('\n');
+
+    expect(sanitizeUserVisibleBrandText(content)).toBe(content);
+  });
+
+  test('does not rebrand a brand word glued to Chinese characters or hyphens', () => {
+    expect(sanitizeUserVisibleBrandText('项目管理部NextWork')).toBe('项目管理部NextWork');
+    expect(sanitizeUserVisibleBrandText('nextwork-BUG解决群')).toBe('nextwork-BUG解决群');
+  });
+
+  test('still rebrands the product name when it stands alone', () => {
+    expect(sanitizeUserVisibleBrandText('用 NextWork 发消息')).toBe(`用 ${publicBrand} 发消息`);
+    expect(sanitizeUserVisibleBrandText('**OpenClaw** 是内部名')).toBe(`**${publicBrand}** 是内部名`);
+  });
+});
+
 describe('expert kit name protection', () => {
   const publicBrand = '\u4f01\u4e1aAI\u5de5\u4f5c\u53f0';
   const kitName = 'NextWork 外观定制';

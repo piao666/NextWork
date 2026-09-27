@@ -1,20 +1,20 @@
 import { replaceBrandedToolIdentifiers } from '../../shared/branding/brandedToolIdentifiers';
 import {
+  BRAND_WORD_REPLACEMENT,
+  createBrandWordReplacement,
+} from '../../shared/branding/brandWordReplacement';
+import {
   collectProtectedBrandPhraseRanges,
   restoreProtectedBrandPhraseNames,
 } from '../../shared/branding/protectedBrandPhrases';
 
 const USER_VISIBLE_BRAND_REPLACEMENTS: Array<[RegExp, string]> = [
-  [/\blobsterai-server\b/gi, '企业AI工作台'],
-  [/\bLobsterAI\b/g, '企业AI工作台'],
-  [/\blobsterai\b/gi, '企业AI工作台'],
-  [/\blobster\b/gi, '企业AI工作台'],
-  [/\bOpenClaw\b/g, '企业AI工作台'],
-  [/\bopenclaw\b/gi, '企业AI工作台'],
-  [/\bNextWork\b/g, '企业AI工作台'],
-  [/\bnextwork\b/gi, '企业AI工作台'],
-  [/\bNextClaw\b/g, '企业AI工作台'],
-  [/\bnextclaw\b/gi, '企业AI工作台'],
+  [/\blobsterai-server\b/gi, BRAND_WORD_REPLACEMENT],
+  // 品牌词两侧紧邻中文/连字符时按业务数据原样保留（钉钉群名这类中英混合名），
+  // 详见 brandWordReplacement.ts 文件头。
+  ...['lobsterai', 'lobster', 'openclaw', 'nextwork', 'nextclaw'].map(
+    createBrandWordReplacement,
+  ),
 ];
 
 interface ProtectedRange {

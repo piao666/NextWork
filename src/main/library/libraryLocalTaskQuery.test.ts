@@ -35,6 +35,7 @@ describe('local library task grid queries', () => {
     db = new Database(':memory:');
     db.exec(`CREATE TABLE cowork_sessions (
       id TEXT PRIMARY KEY, title TEXT NOT NULL, agent_id TEXT,
+      owner_account_key TEXT NOT NULL DEFAULT 'local',
       created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
     )`);
     initializeLibraryTables(db);

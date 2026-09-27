@@ -1169,6 +1169,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     mediaTokenPricingThinkingOutput: '思考输出',
     mediaTokenBillingEstimateNote: '按实际 token 扣费，列表价格为默认 1 张输出的预估消耗。',
     modelSelectorNoModels: '请先在设置中配置模型',
+    modelSelectorModelsLoading: '模型列表加载中…',
     coworkModelRefreshing: '模型列表正在刷新，请稍后再试。',
     coworkApiConfigTitle: 'API 配置',
     coworkApiConfigHint:
@@ -5194,6 +5195,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     mediaTokenBillingEstimateNote:
       'Billed by actual tokens. List price is the estimate for the default 1-image output.',
     modelSelectorNoModels: 'Please configure models in settings first',
+    modelSelectorModelsLoading: 'Loading model list…',
     coworkModelRefreshing: 'Models are refreshing. Please try again shortly.',
     coworkApiConfigTitle: 'API Configuration',
     coworkApiConfigHint:

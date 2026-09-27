@@ -1,17 +1,14 @@
 import { replaceBrandedToolIdentifiers } from '../../shared/branding/brandedToolIdentifiers';
+import { createBrandWordReplacement } from '../../shared/branding/brandWordReplacement';
 import {
   collectProtectedBrandPhraseRanges,
   restoreProtectedBrandPhraseNames,
 } from '../../shared/branding/protectedBrandPhrases';
 
 const BRAND_REPLACEMENTS: Array<[RegExp, string]> = [
-  [/\bNextCLaw\b/g, '企业AI工作台'],
-  [/\bNextClaw\b/g, '企业AI工作台'],
-  [/\bnextclaw\b/g, '企业AI工作台'],
-  [/\bOpenClaw\b/g, '企业AI工作台'],
-  [/\bopenclaw\b/g, '企业AI工作台'],
-  [/\bNextWork\b/g, '企业AI工作台'],
-  [/\bnextwork\b/g, '企业AI工作台'],
+  // 品牌词两侧紧邻中文/连字符时按业务数据原样保留（钉钉群名这类中英混合名），
+  // 详见 brandWordReplacement.ts 文件头。
+  ...['nextclaw', 'openclaw', 'nextwork'].map(createBrandWordReplacement),
 ];
 
 interface ProtectedRange {

@@ -16,7 +16,7 @@ import type { CoworkSession, CoworkStore } from '../coworkStore';
 import { t } from '../i18n';
 import type { IMStore } from '../im/imStore';
 import type { Platform } from '../im/types';
-import { extractCronJobName, isCronRunAnnouncedToIm } from './agentEngine/cronDeliveryTarget';
+import { extractCronAnnounceImTarget, extractCronJobName, isCronRunAnnouncedToIm } from './agentEngine/cronDeliveryTarget';
 
 const LOBSTERAI_SESSION_PREFIX = 'lobsterai:';
 const FEISHU_GROUP_CHAT_ID_RE = /^oc_/i;
@@ -843,6 +843,54 @@ export class OpenClawChannelSessionSync {
     return this.isJobVisibleForCurrentAccount ? this.isJobVisibleForCurrentAccount(jobId) : true;
   }
 
+  /**
+   * Resolves the IM conversation a cron run's result is announced into, so the
+   * run can be attributed to the conversation the user is actually watching.
+   *
+   * Prefers the event's job snapshot — a run admitted while the polling caches
+   * are still cold (right after a restart) still resolves from it — then falls
+   * back to the polling delivery cache.
+   */
+  private resolveImDeliverySession(jobSnapshot: unknown, jobId: string): string | null {
+    const snapshot = extractCronAnnounceImTarget(jobSnapshot);
+    const cached = this.resolveJobDelivery?.(jobId) ?? null;
+
+    const cachedChannelIsIm = Boolean(
+      cached?.channel && PlatformRegistry.isIMChannel(cached.channel),
+    );
+    const channel = snapshot?.channel ?? (cachedChannelIsIm ? cached?.channel ?? '' : '');
+    const to = snapshot?.to ?? cached?.to ?? '';
+    if (!channel || !to) {
+      console.debug(
+        '[ChannelSessionSync] announcing cron run has no resolvable IM target yet:',
+        { jobId, channel, hasTo: Boolean(to) },
+      );
+      return null;
+    }
+
+    const conversation = this.resolveOrCreateConversationForDeliveryMirror(
+      channel,
+      to,
+      snapshot?.accountId ?? cached?.accountId,
+      snapshot?.agentId,
+    );
+    if (!conversation) {
+      console.debug(
+        '[ChannelSessionSync] no IM conversation mapped for announcing cron run:',
+        { jobId, channel, to },
+      );
+      return null;
+    }
+
+    console.log(
+      '[ChannelSessionSync] cron run attributed to its IM conversation.',
+      `Job ${jobId}.`,
+      `Session ${conversation.sessionId}.`,
+      `SessionKey ${conversation.sessionKey}.`,
+    );
+    return conversation.sessionId;
+  }
+
   resolveOrCreateCronSession(sessionKey: string, jobSnapshot?: unknown): string | null {
     const cronKey = parseOpenClawCronSessionKey(sessionKey);
     if (!cronKey) return null;
@@ -857,18 +905,26 @@ export class OpenClawChannelSessionSync {
     // conversation record, and a per-job session here would duplicate it.
     // Run transcripts stay accessible from the scheduled-task run history.
     //
+    // They do, however, need to be attributed to that IM conversation. The
+    // engine broadcasts a run's chat/agent events only under the run's own
+    // session key, so returning null here left those events with no local
+    // session to land in — the app dropped every one of them and the result
+    // surfaced only once the delivery mirror was reconciled after the run
+    // finished («整轮跑完才一次性冒出»).
+    //
     // Routing is read off the event's job snapshot first (when the caller has
     // it): both polling caches are empty until the first `cron.list` lands and
     // are cleared by stopPolling, so a run that finishes inside that window
     // used to slip past this guard and create a session the job never wanted.
-    if (isCronRunAnnouncedToIm(jobSnapshot)) return null;
-    const delivery = this.resolveJobDelivery?.(cronKey.scheduledTaskId) ?? null;
-    if (
-      delivery?.mode === ScheduledTaskDeliveryMode.Announce &&
-      delivery.channel &&
-      PlatformRegistry.isIMChannel(delivery.channel)
-    ) {
-      return null;
+    const cachedDelivery = this.resolveJobDelivery?.(cronKey.scheduledTaskId) ?? null;
+    const cachedAnnouncesToIm = cachedDelivery?.mode === ScheduledTaskDeliveryMode.Announce
+      && Boolean(cachedDelivery.channel)
+      && PlatformRegistry.isIMChannel(cachedDelivery.channel as string);
+    if (isCronRunAnnouncedToIm(jobSnapshot) || cachedAnnouncesToIm) {
+      // Deliberately no fallback to a local "[定时]" session: when the target
+      // cannot be resolved the run stays untracked rather than duplicating the
+      // conversation it delivers into.
+      return this.resolveImDeliverySession(jobSnapshot, cronKey.scheduledTaskId);
     }
 
     const cached = this.syncedSessionKeys.get(cronKey.cacheKey)

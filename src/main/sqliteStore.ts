@@ -155,11 +155,16 @@ export class SqliteStore {
       );
     `);
 
+    // cowork_config 存的是账号私有配置（工作目录 / memory 开关 / embedding 密钥 /
+    // dreaming / 人设 systemPrompt），所以主键是 (owner_account_key, key)：换个账号
+    // 不该继承上一个账号的工作目录与密钥。老库由 initializeTables 末尾的迁移重建。
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS cowork_config (
-        key TEXT PRIMARY KEY,
+        owner_account_key TEXT NOT NULL DEFAULT '${LOCAL_ACCOUNT_OWNER_KEY}',
+        key TEXT NOT NULL,
         value TEXT NOT NULL,
-        updated_at INTEGER NOT NULL
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (owner_account_key, key)
       );
     `);
 
@@ -637,6 +642,39 @@ export class SqliteStore {
       console.warn('[AccountIsolation] failed to migrate mcp_servers:', error);
     }
 
+    // Migration: cowork_config 的账号隔离（2026-09-27）。
+    //
+    // 这张表存的是账号私有配置：工作目录、memory 开关、embedding provider 与密钥、
+    // dreaming 参数、人设 systemPrompt。原本 key 是主键 —— 一台机器一份，换账号登录后
+    // B 直接继承 A 的工作目录与 embedding 密钥（读 getConfig 也就读到了别人的）。
+    //
+    // 主键要变成 (owner_account_key, key)，而 SQLite 改不了主键，只能重建表。老行统一
+    // 落 LOCAL，随后由 claimUnownedAccountAssetsForAccount 归给第一个登录的账号（与
+    // agents / mcp_servers / plugins 同一套"第一次认领"逻辑），这样老用户升级后自己的
+    // 配置不会凭空消失 —— 不认领的话读侧按账号过滤，配置会全部静默回落到默认值。
+    try {
+      const configColumns = this.db.pragma('table_info(cowork_config)') as Array<{ name: string }>;
+      if (configColumns.length > 0 && !configColumns.some(c => c.name === 'owner_account_key')) {
+        this.db.exec(`
+          DROP TABLE IF EXISTS cowork_config_legacy;
+          ALTER TABLE cowork_config RENAME TO cowork_config_legacy;
+          CREATE TABLE cowork_config (
+            owner_account_key TEXT NOT NULL DEFAULT '${LOCAL_ACCOUNT_OWNER_KEY}',
+            key TEXT NOT NULL,
+            value TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (owner_account_key, key)
+          );
+          INSERT INTO cowork_config (owner_account_key, key, value, updated_at)
+          SELECT '${LOCAL_ACCOUNT_OWNER_KEY}', key, value, updated_at FROM cowork_config_legacy;
+          DROP TABLE cowork_config_legacy;
+        `);
+        this.didRunMigration = true;
+      }
+    } catch (error) {
+      console.warn('[AccountIsolation] failed to migrate cowork_config:', error);
+    }
+
     // Migration: 定时任务的账号归属（2026-09-25）。
     //
     // 定时任务的本体存在引擎侧（cron_jobs），而引擎的归属维度是 store_key —— 那是 home
@@ -766,8 +804,8 @@ export class SqliteStore {
         let existingSystemPrompt = '';
         try {
           const spRow = this.db
-            .prepare("SELECT value FROM cowork_config WHERE key = 'systemPrompt'")
-            .get() as { value: string } | undefined;
+            .prepare("SELECT value FROM cowork_config WHERE key = 'systemPrompt' AND owner_account_key = ?")
+            .get(LOCAL_ACCOUNT_OWNER_KEY) as { value: string } | undefined;
           if (spRow?.value) {
             existingSystemPrompt = spRow.value;
           }
@@ -868,8 +906,8 @@ export class SqliteStore {
     try {
       if (this.get<string>(AGENT_WORKING_DIRECTORY_BACKFILL_KEY) !== '1') {
         const cwdRow = this.db
-          .prepare("SELECT value FROM cowork_config WHERE key = 'workingDirectory'")
-          .get() as { value: string } | undefined;
+          .prepare("SELECT value FROM cowork_config WHERE key = 'workingDirectory' AND owner_account_key = ?")
+          .get(LOCAL_ACCOUNT_OWNER_KEY) as { value: string } | undefined;
         const legacyWorkingDirectory = cwdRow?.value?.trim() || '';
         if (legacyWorkingDirectory) {
           const result = this.db
@@ -1006,11 +1044,11 @@ export class SqliteStore {
   }
 
   /**
-   * 认领还没有归属的数字员工、MCP 服务器与插件。
+   * 认领还没有归属的数字员工、MCP 服务器、插件与账号私有配置。
    *
    * 与 claimUnownedAccountDataForAccount 分开是**必须**的，不是风格取舍：那个方法用的
    * 栅栏（`accountData.ownerClaim.v1.completed`）在 2026-09-23 会话/记忆上线时就写死了，
-   * 复用同一个栅栏会让后来才加归属的这三张表永远等不到认领机会 —— 老用户升级后数字
+   * 复用同一个栅栏会让后来才加归属的这几张表永远等不到认领机会 —— 老用户升级后数字
    * 员工、MCP、插件列表会全是空的（数据还在，只是没人认领，读侧按账号过滤掉了）。
    * 各自独立的栅栏让每张表都有自己的"第一次"。
    *
@@ -1019,7 +1057,7 @@ export class SqliteStore {
    */
   claimUnownedAccountAssetsForAccount(
     ownerAccountKey: string,
-  ): { agents: number; mcpServers: number; plugins: number } | null {
+  ): { agents: number; mcpServers: number; plugins: number; configs: number } | null {
     if (!ownerAccountKey || ownerAccountKey === LOCAL_ACCOUNT_OWNER_KEY) return null;
     try {
       if (this.get(ACCOUNT_ASSETS_CLAIM_KEY)) return null;
@@ -1027,7 +1065,7 @@ export class SqliteStore {
       return null;
     }
 
-    let claimed: { agents: number; mcpServers: number; plugins: number };
+    let claimed: { agents: number; mcpServers: number; plugins: number; configs: number };
     try {
       const claim = this.db.transaction(() => ({
         agents: this.db
@@ -1040,6 +1078,10 @@ export class SqliteStore {
           .run(ownerAccountKey, LOCAL_ACCOUNT_OWNER_KEY).changes,
         plugins: this.db
           .prepare('UPDATE user_plugins SET owner_account_key = ? WHERE owner_account_key = ?')
+          .run(ownerAccountKey, LOCAL_ACCOUNT_OWNER_KEY).changes,
+        // 账号私有配置（工作目录 / embedding 密钥 / 人设等）同样只认领一次。
+        configs: this.db
+          .prepare('UPDATE cowork_config SET owner_account_key = ? WHERE owner_account_key = ?')
           .run(ownerAccountKey, LOCAL_ACCOUNT_OWNER_KEY).changes,
       }));
       claimed = claim();
@@ -1054,11 +1096,12 @@ export class SqliteStore {
       agents: claimed.agents,
       mcpServers: claimed.mcpServers,
       plugins: claimed.plugins,
+      configs: claimed.configs,
     });
     console.log(
       `[AccountIsolation] claimed unowned assets for ${ownerAccountKey}: `
       + `${claimed.agents} agent(s), ${claimed.mcpServers} mcp server(s), `
-      + `${claimed.plugins} plugin(s)`,
+      + `${claimed.plugins} plugin(s), ${claimed.configs} config value(s)`,
     );
     return claimed;
   }

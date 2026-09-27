@@ -1,0 +1,27 @@
+diff --git a/src/agents/tool-loop-detection.ts b/src/agents/tool-loop-detection.ts
+index 271854bc8..fdc724716 100644
+--- a/src/agents/tool-loop-detection.ts
++++ b/src/agents/tool-loop-detection.ts
+@@ -51,6 +51,13 @@ const TOOL_CALL_HISTORY_SIZE = 30;
+ export const UNKNOWN_TOOL_THRESHOLD = 10;
+ const CRITICAL_THRESHOLD = 20;
+ const GLOBAL_CIRCUIT_BREAKER_THRESHOLD = 30;
++// Ping-pong alternation backed by stable outcomes is a confirmed no-progress
++// loop, so it must be broken well before the generic critical threshold. The
++// provider rejects a conversation whose identical tool calls repeat too often
++// (NewAPI answers 400 InternalError.Algo.InvalidParameter), and waiting for the
++// generic threshold lets the request carrying that repetition reach the
++// provider first, turning a recoverable loop into a hard turn failure.
++export const PING_PONG_CRITICAL_THRESHOLD = 12;
+ export const ABORTED_TOOL_LOOP_WARNING_THRESHOLD = 5;
+ export const ABORTED_TOOL_LOOP_CRITICAL_THRESHOLD = 8;
+ export const ABORTED_TOOL_LOOP_TOTAL_THRESHOLD = 20;
+@@ -701,7 +708,7 @@ export function detectToolCallLoop(
+     ? `pingpong:${canonicalPairKey(currentHash, pingPong.pairedSignature)}`
+     : `pingpong:${toolName}:${currentHash}`;
+ 
+-  if (pingPong.count >= CRITICAL_THRESHOLD && pingPong.noProgressEvidence) {
++  if (pingPong.count >= PING_PONG_CRITICAL_THRESHOLD && pingPong.noProgressEvidence) {
+     log.error(
+       `Critical ping-pong loop detected: alternating calls count=${pingPong.count} currentTool=${toolName}`,
+     );

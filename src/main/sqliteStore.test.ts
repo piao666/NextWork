@@ -14,6 +14,7 @@ vi.mock('electron', () => ({
 }));
 
 import { DB_FILENAME } from './appConstants';
+import { LOCAL_ACCOUNT_OWNER_KEY } from './accountOwner';
 import { SqliteStore } from './sqliteStore';
 
 let tempDirs: string[] = [];
@@ -112,6 +113,33 @@ test('backfills agent working directories from legacy cowork config only once', 
   ]);
 
   reopenedStore.close();
+});
+
+test('migrates cowork_config into per-account buckets during startup', async () => {
+  const userDataPath = createTempUserDataPath();
+  createLegacyDatabase(userDataPath);
+
+  const store = await SqliteStore.create(userDataPath);
+  const db = store.getDatabase();
+  const columns = db.pragma('table_info(cowork_config)') as Array<{ name: string; pk: number }>;
+  // 主键必须变成 (owner_account_key, key)：老结构只有 key 一个主键列（一台机器一份），
+  // 换账号后 B 会直接继承 A 的工作目录与 embedding 密钥。
+  expect(columns.filter(column => column.pk > 0).map(column => column.name).sort())
+    .toEqual(['key', 'owner_account_key']);
+
+  const rows = db.prepare('SELECT owner_account_key, key, value FROM cowork_config ORDER BY key')
+    .all() as Array<{ owner_account_key: string; key: string; value: string }>;
+  // 老行统一落 'local'，随后由 claimUnownedAccountAssetsForAccount 认领给首个登录账号。
+  expect(rows).toEqual([
+    { owner_account_key: LOCAL_ACCOUNT_OWNER_KEY, key: 'workingDirectory', value: '/repo/legacy' },
+  ]);
+
+  const legacyTable = db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'cowork_config_legacy'")
+    .get() as { name: string } | undefined;
+  expect(legacyTable).toBeUndefined();
+
+  store.close();
 });
 
 test('creates continuity capsule table during startup migration', async () => {

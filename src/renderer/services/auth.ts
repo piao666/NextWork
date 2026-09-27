@@ -1233,9 +1233,12 @@ class AuthService {
    * Load available models from server and dispatch to store.
    * @param accessToken - Optional access token to use (for login flow before Redux state is updated)
    */
-  private async loadServerModels(_accessToken?: string): Promise<boolean> {
+  private async loadServerModels(
+    _accessToken?: string,
+    options: { force?: boolean } = {},
+  ): Promise<boolean> {
     try {
-      const modelsResult = await window.electron.auth.getModels();
+      const modelsResult = await window.electron.auth.getModels({ force: options.force === true });
       if (!modelsResult.success) {
         if (modelsResult.error === 'MISSING_DEPT_ID') {
           await this.forceLogout('登录信息不完整，请重新登录');
@@ -1283,7 +1286,9 @@ class AuthService {
    */
   async refreshServerModels(): Promise<boolean> {
     this.lastRefreshTime = Date.now();
-    return this.loadServerModels();
+    // force：这条路径要的是"当下"的裁决（定时任务 preflight、任务编辑表单、
+    // 诊断），不能吃主进程那份 60s TTL 的清单缓存。
+    return this.loadServerModels(undefined, { force: true });
   }
 
   /**

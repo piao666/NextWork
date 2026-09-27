@@ -31,6 +31,11 @@ export type AskUserRequest = {
   requestId: string;
   sessionKey?: string;
   questions: Array<{
+    /**
+     * 渲染端 answers 的 key（`getAnswerKey = id ?? question`）。正文留空的提问
+     * （如视频生成确认）必须给 id，否则 answers 的 key 会退化成空字符串。
+     */
+    id?: string;
     question: string;
     header?: string;
     title?: string;
@@ -43,6 +48,11 @@ export type AskUserRequest = {
 export type AskUserResponse = {
   behavior: 'allow' | 'deny';
   answers?: Record<string, string>;
+  /**
+   * 超时兜底产生的 deny（无人应答），与用户主动拒绝/关卡片区分开：
+   * 调用方据此说「确认超时」而不是「用户取消」，免得把系统兜底说成用户意图。
+   */
+  timedOut?: boolean;
 };
 
 type PendingAskUser = {
@@ -212,7 +222,7 @@ export class McpBridgeServer {
         log('INFO', `AskUser (internal) timeout, requestId=${requestId}`);
         this.pendingAskUser.delete(requestId);
         this.onAskUserDismissCallback?.(requestId);
-        resolve({ behavior: 'deny' });
+        resolve({ behavior: 'deny', timedOut: true });
       }, timeoutMs);
 
       this.pendingAskUser.set(requestId, { requestId, resolve, timer });

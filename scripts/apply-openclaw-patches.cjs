@@ -462,6 +462,43 @@ const v20260801StrongPatchValidators = {
       ],
     },
   ],
+  'openclaw-message-dingtalk-connector-routing-gate.patch': [
+    {
+      file: 'src/agents/tools/message-tool-execution.ts',
+      snippets: ['resolveDingTalkConnectorOutboundDenial({', 'targetChannel: scope.channel,'],
+      // The gate must sit AFTER the account-authorization boundary and BEFORE the
+      // send path widens the account (scope.accountId mutation / broadcast plan),
+      // otherwise a denied DingTalk send could still be authorized first. Pin the
+      // three lines in order so a partial revert that drops just the call site —
+      // leaving the guard module imported but never invoked — fails loudly.
+      orderedSnippets: [
+        'enforceTrustedTurnExplicitAccount({',
+        'decisions.runBoundary(() => {',
+        'resolveDingTalkConnectorOutboundDenial({',
+        'targetChannel: scope.channel,',
+      ],
+    },
+    {
+      // Created by this patch alone, so its presence is itself the applied marker.
+      file: 'src/agents/tools/message-tool-dingtalk-routing-guard.ts',
+      snippets: [
+        'const DINGTALK_OUTBOUND_CHANNELS = new Set(["dingtalk-connector", "dingtalk"]);',
+      ],
+      // Two ways this gate silently stops guarding: the bypass branch gets widened
+      // or removed (gate always fires, or never), and the current-channel exemption
+      // gets inverted (`!isDingTalkOutboundChannel(currentChannelProvider)`), which
+      // would block replies INTO a DingTalk conversation and mute the bot. Pin the
+      // three decisions in order and forbid the inverted form.
+      orderedSnippets: [
+        'if (process.env[BYPASS_ENV] === "1") {',
+        'if (!isDingTalkOutboundChannel(params.targetChannel)) {',
+        'if (isDingTalkOutboundChannel(params.currentChannelProvider)) {',
+      ],
+      forbiddenSnippets: [
+        'if (!isDingTalkOutboundChannel(params.currentChannelProvider)) {',
+      ],
+    },
+  ],
   'openclaw-inbound-meta-hide-native-ids.patch': [
     {
       file: 'src/auto-reply/reply/inbound-meta.ts',
@@ -482,6 +519,41 @@ const v20260801StrongPatchValidators = {
         'forwarded_from_id: normalizePromptMetadataString(entry.forwardedFromId),',
         'e164: senderE164Digits && senderE164Digits === senderIdDigits ? undefined : senderE164,',
         'chat_id: shouldIncludeConversationInfo ? normalizeOptionalString(ctx.OriginatingTo) : undefined,',
+      ],
+    },
+  ],
+  'openclaw-openai-completions-empty-tool-call-args.patch': [
+    {
+      file: 'packages/ai/src/providers/openai-completions-tool-calls.ts',
+      snippets: ['call.partialArgs = "{}";'],
+      // The patch does two things: it normalizes an absent argument body to `{}`
+      // (a legal no-argument call) and it narrows the reject condition to a
+      // missing NAME only. A partial revert that keeps just one half silently
+      // restores the kimi-k2.5 failure — normalizing without narrowing still
+      // rejects the call for an empty `partialArgs`, and narrowing without
+      // normalizing lets the empty body reach finalizeTerminalToolCallArguments,
+      // which throws. Pin all three edits in order.
+      orderedSnippets: [
+        'if (typeof output.errorMessage !== "string" || output.errorMessage.trim().length === 0) {',
+        'call.partialArgs = "{}";',
+        'if (toolCalls.some((call) => typeof call.name !== "string" || call.name.trim().length === 0)) {',
+      ],
+    },
+  ],
+  'openclaw-ping-pong-critical-threshold.patch': [
+    {
+      file: 'src/agents/tool-loop-detection.ts',
+      snippets: ['export const PING_PONG_CRITICAL_THRESHOLD = 12;'],
+      // `CRITICAL_THRESHOLD` (20) is shared with the polling and generic-repeat
+      // detectors, so the patch must NOT simply lower it — doing so would shorten
+      // unrelated detectors' fuse. The forbidden form is the pre-patch comparison:
+      // it means ping-pong fell back to the generic threshold and the provider
+      // will answer 400 before the loop is broken.
+      orderedSnippets: [
+        'if (pingPong.count >= PING_PONG_CRITICAL_THRESHOLD && pingPong.noProgressEvidence) {',
+      ],
+      forbiddenSnippets: [
+        'if (pingPong.count >= CRITICAL_THRESHOLD && pingPong.noProgressEvidence) {',
       ],
     },
   ],
