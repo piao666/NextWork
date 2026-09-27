@@ -58,7 +58,7 @@ import { buildCursorPositionResponse, stripDsrRequests } from "./pty-dsr.js";
 import type { AgentToolResult } from "./runtime/index.js";
 import { createSessionSlug } from "./session-slug.js";
 import { maybeWrapCommandWithShellSnapshot } from "./shell-snapshot.js";
-import { createStreamingBinaryOutputSanitizer, getShellConfig } from "./shell-utils.js";
+import { createStreamingBinaryOutputSanitizer, getShellConfig, getShellEncodingPrelude } from "./shell-utils.js";
 import { registerTrustedToolNoStartError } from "./tool-result-error.js";
 import { withoutGatewayToolCallerIdentity } from "./tools/gateway-caller-context.js";
 export { applyPathPrepend, normalizePathPrepend } from "../infra/path-prepend.js";
@@ -926,11 +926,20 @@ export async function runExecProcess({
       env: shellRuntimeEnv,
     });
 
-    const childArgv = [shell, ...shellArgs, commandWithShellSnapshot];
+    // Windows PowerShell 的 `>` / `Set-Content` 等默认写 UTF-16LE（5.1），模型把命令输出
+    // 落盘再按 utf-8 读回来会乱码，接着换 gbk / latin-1 / binary 反复重读同一个坏文件直到
+    // 整轮卡死。prelude 拼在整个命令最前面，脚本里任意位置的 `>` 都受 $PSDefaultParameterValues
+    // 支配；其它平台该函数返回 undefined，命令原样透传。详见 getShellEncodingPrelude。
+    const shellEncodingPrelude = getShellEncodingPrelude(shell);
+    const commandWithShellEncoding = shellEncodingPrelude
+      ? `${shellEncodingPrelude}; ${commandWithShellSnapshot}`
+      : commandWithShellSnapshot;
+
+    const childArgv = [shell, ...shellArgs, commandWithShellEncoding];
     if (opts.usePty) {
       return {
         mode: "pty" as const,
-        ptyCommand: commandWithShellSnapshot,
+        ptyCommand: commandWithShellEncoding,
         childFallbackArgv: childArgv,
         env: shellRuntimeEnv,
         stdinMode: "pipe-open" as const,

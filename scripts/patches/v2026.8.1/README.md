@@ -524,3 +524,124 @@ catalog 桥接本就可能丢契约。落地效果是 `shouldCatalogTool` 返回
 
 **仍未解**：卡片关闭后 app 侧只负责让卡片消失，本轮状态由引擎结算；用户看到的是一句收尾话 +
 会话回到等待态，与「已停止」按钮的语义尚未统一。
+
+## 钉钉发消息禁走 dws 的硬闸门（0926）
+
+`openclaw-dingtalk-send-via-dws-hard-gate.patch`：模型用 `exec` 跑 `dws chat` 把钉钉消息发出去
+时，在命令真正执行前拒绝，并把改道指引（走 MCP 三件套 + `clawType: "ai"`）回给模型。
+
+**现场**（2026-09-26 用户实测上报）：同一台机器、同一个 `qwen3.6-flash` 会话设置下，两条链路的
+结果完全不同——
+
+- 走 MCP 的一轮（23:43 私聊）：回执是「消息已成功发送到曹旭阳。」+ `- 收件人/消息内容/发送状态/
+  发送者/AI标识` 五行，**格式完全正确**；
+- 走 dws 的一轮（22:52 群发）：thinking 第一步就是 `read` dingtalk-chat 技能，随后
+  `exec → dws chat +send-to-group`，回执退化成「已在 X 发送：> 内容 / 发送成功 ✅」，而图片里
+  那条「发送详情 + 消息ID: card_…」也是 MCP 路径（`card_` 是 MCP 的 messageId，dws 给的是
+  `openTaskId`）。
+
+根因不是「格式规则失效」，而是**路径走错**：`dingtalk-chat` 技能文档（由 dws 装到
+`~/.agents/skills`，再同步进 userData/SKILLs）通篇教 `dws chat +dm/+send-to-group/+messages-send`，
+弱模型读了就照做；AGENTS.md 托管节里「发消息禁走 dws CLI」的约束被技能文档盖过去。而 dws 发出的
+消息既没有「通过AI发送」角标，返回里也没有桥侧补的「发送者：」「群成员数：」字段，模型回执拿不到
+内容只能自由发挥。
+
+**修法**：`src/agents/bash-tools.exec-run.ts` 在 host 分支（`host === "node"` 会提前 return）**之前**
+调 `resolveDingTalkSendViaDwsDenial`，命中即 `throw new ExecProcessPreflightError(结果)`——模型读到
+的是可读的拒绝文案而不是内部异常。闸门本体在 `src/agents/bash-tools.exec-dingtalk-send-guard.ts`：
+按 shell 分隔符切段后判定段首是否为 `dws`/`dws.cmd`/`dws.exe`，服务名为 `chat`，子命令命中
+`+dm` / `+send-to-group` / `+messages-send`（含 `…-card`）或 `emotion send`。查询类命令
+（`+chat-messages` / `+conversation-list` / `+search-msg` / `+chat-members-list` 等）不受影响。
+逃生门：`OPENCLAW_ALLOW_DWS_DINGTALK_SEND=1`，仅本地诊断用。
+
+**生效方式**：patch 文件新增后 `patches/*.patch` 的 sha256 变化，会让
+`scripts/build-openclaw-runtime.sh` 的 patchHash 比对触发重建——跑
+`npm run openclaw:runtime:win-x64`（或 `npm run electron:dev:openclaw`）即生效。
+
+## Windows PowerShell 重定向落盘的编码（0927）
+
+`openclaw-windows-shell-redirect-utf8.patch`：模型用 `exec` 把命令输出重定向落盘
+（`dws attendance … --format json > check-result.json 2>&1`）后，按 utf-8 读回来是乱码，
+于是换编码反复重读同一个坏文件直到整轮卡死。
+
+**现场**（2026-09-27 用户实测上报）：三轮考勤问答，前两轮成功，第三轮「查看上面是哪天缺卡」
+卡死。模型先落盘，随后依次用 utf-8 → gbk → latin-1 → binary 读同一个文件全败；它甚至**认出
+了 BOM**（thinking 原文「啊，这是 UTF-16 LE 编码」）改用 utf-16 读，却又报「JSON 中有控制字符」，
+再换 gbk / latin-1 / binary / utf-8-sig 重读十几轮，最后放弃并向用户报告「文件因 PowerShell
+重定向产生了编码问题」，任务未完成。它的 thinking 里早就写下 `Let me use the raw JSON output
+from the previous command instead`（工具结果里确有完整数据），但没有真去做。
+
+**根因：输出被破坏两次，两层都必须修，缺一层中文就是坏的。**逐层实测排除过：
+
+| 层 | 机制 | 默认值 | 症状 |
+| --- | --- | --- | --- |
+| **解码** | `>` 走**文本**路径，PowerShell 先用 `[Console]::OutputEncoding` 解码 native 命令的 stdout | 5.1 上是 OEM 代码页（中文机器 936/GBK） | `dws`/`node` 输出的 UTF-8 中文被按 GBK 误解，`"弘源·总部广场A座"` → `"寮樻簮路鎬婚儴骞垮満A搴?"`（模型实测报出的原话） |
+| **写入** | `>` 是 `Out-File` 的语法糖 | 5.1 上是 UTF-16LE | 落盘文件头两字节 `FF FE`，正文每个 ASCII 字符后跟 `\x00` |
+
+**关键点：不落盘时 PowerShell 直接透传字节、不解码**，所以只有落盘路径中招——这解释了为什么
+前两轮（数据小、模型直接读工具结果）成功，而第三轮（数据大、必须落盘）失败。
+
+实测四组对照（`node -e` 输出含中文的 JSON，逐字节 `od` 比对）：
+
+| 场景 | 结果 |
+| --- | --- |
+| 不落盘 | `e5 bc 98 e6 ba 90` = 弘源 ✅ 正确 UTF-8 |
+| 落盘，无 prelude | `ff fe` + `ee 5b 3b 6a` ❌ UTF-16LE **且中文已坏** |
+| 落盘，只修写入层 | `ef bb bf` + `e5 af ae e6 a8 bb` = **寮樻** ❌ UTF-8 但中文仍坏 |
+| **落盘，两层全修** | `ef bb bf` + `e5 bc 98 e6 ba 90` = **弘源** ✅ 读回 `弘源\xb7总部广场A座` |
+
+**回归**：设 `[Console]::OutputEncoding` 后，不落盘路径的输出字节与设置前**逐字节相同**（实测
+对比过），因为那条路走字节透传、不经过解码。
+
+**修法**：`src/agents/shell-utils.ts` 新增 `getShellEncodingPrelude(shell)`——仅在 win32 且
+shell 是 `powershell.exe`/`pwsh.exe` 时返回一段 prelude；`src/agents/bash-tools.exec-runtime.ts`
+把它拼在整个命令最前面（`prelude; 原命令`），脚本里任意位置的 `>` 都受它支配。PTY 与 child
+两条路径共用同一份拼好的命令，`supervisor` 拿到的 `ptyCommand` 也随之生效；其它平台函数返回
+undefined，命令原样透传。
+
+prelude 六项，顺序有意义（`[Console]::OutputEncoding` 必须在任何命令执行之前生效）：
+
+```
+[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false)
+$OutputEncoding=[System.Text.UTF8Encoding]::new($false)
+$PSDefaultParameterValues['Out-File:Encoding']='utf8'        # `>`
+$PSDefaultParameterValues['Set-Content:Encoding']='utf8'
+$PSDefaultParameterValues['Add-Content:Encoding']='utf8'
+$PSDefaultParameterValues['Export-Csv:Encoding']='utf8'
+```
+
+**注意两类取值的机制不同、不可互换**：`Console.OutputEncoding` 是 **Encoding 属性**，接受
+`[System.Text.UTF8Encoding]::new($false)` 对象；而 `$PSDefaultParameterValues` 走 cmdlet 参数
+绑定，有 **ValidateSet**，只吃字符串。写入层用 `-Encoding utf8` 而不是传 Encoding 对象，是因为
+后者会被参数校验**直接拒绝**（实测「无法对参数 Encoding 执行参数验证」），而
+`unknown/string/unicode/bigendianunicode/utf8/utf7/utf32/ascii/default/oem` 这个集合在 5.1 里
+**根本没有"无 BOM"的取值**——这是 PowerShell 5.1 的已知缺陷。显式传了 `-Encoding` 的调用不受
+影响；PowerShell 自身先写后读的闭环也不会被破坏（读写编码一致，`Get-Content` 会自动吃掉 BOM）。
+
+**已知限制（重要）**：落盘文件仍带 **UTF-8 BOM**。另测过用同名函数劫持 `Out-File` 来自己写
+无 BOM 文件，**失败**：`>` 是语法级重定向，不走命令解析，函数不会被调用（实测文件根本不生成）。
+要彻底无 BOM 只能装 PowerShell 7（`resolvePowerShellPath()` 会优先用它），或改由引擎侧接管
+落盘（不现实——命令是模型生成的）。
+
+BOM 相比原来的 UTF-16LE 仍是决定性改善：UTF-16LE 下按任何编码读都是满屏 `\x00`，报错毫无线索；
+BOM 下第一次按 utf-8 读就会拿到 `Unexpected UTF-8 BOM (decode using utf-8-sig)`，**直接给出
+解法**（Python/Node 两侧都已实测确认）。
+
+### 运行时产物热修（dev 立即生效）
+
+`scripts/patch-gateway-bundle-powershell-utf8.cjs`（**Patch E**），按 Patch C/D 的同一惯例写成
+锚定式 in-place patch：两个锚点各自唯一性检查、已含 helper 名则 no-op、`--dry-run` 只验不写、
+写前留 `.bak-powershell-utf8-<stamp>` 备份。锚点是 `let{shell:ne,args:ce}=bRi(),ve=await TPS(`
+与 `le=[ne,...ce,ve];return o.usePty?`（`ne`/`ce`/`ve`/`le` 分别是 shell / shellArgs /
+已包装命令 / argv 尾部，**这些 minified 名是当次 build 特有的，bundle 重建后要重新推导**）。
+`ve` 在 `le` 里也被引用，所以两处一起刷新——否则 PTY 失败回退用的 argv 仍是不带 prelude 的版本。
+应用后跑 `node --check` 验过 32MB bundle 语法。`gateway.asar` 属发版布局，不在此列。
+
+⚠️ **改 prelude 内容后必须先从备份恢复 bundle 再重打**：脚本的幂等检测只看
+`__lobsterUtf8FileEncodingPrelude` 这个名字在不在，所以在**已打过的 bundle** 上重跑会直接
+no-op 并保留旧内容。恢复命令：`cp gateway-bundle.mjs.bak-powershell-utf8-<stamp> gateway-bundle.mjs`
+然后重跑本脚本。
+
+**落盘方式**：与 `openclaw-edit-noop-no-terminate.patch` 同一惯例——补丁本体 +
+`openclaw/src/agents/shell-utils.ts` + `openclaw/src/agents/bash-tools.exec-runtime.ts`
+一起提交（不做 skip-worktree）。
