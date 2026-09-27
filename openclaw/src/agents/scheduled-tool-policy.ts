@@ -16,6 +16,16 @@ export type ScheduledToolPolicyContext = (
 ) & {
   /** Restrict-only policy for the rebuilt exec tool; absence keeps baseline exec. */
   execTarget?: { host: "gateway"; ask?: "always" };
+  /**
+   * 本次运行禁止模型自行对外发送(cron 投递方式为「不投递」/webhook 时由
+   * run-executor 置位)。纯 restrict:命中后 resolveRequesterToolPolicies 会把
+   * OUTBOUND_MESSAGING_TOOL_NAMES 并入 subagentPolicy.deny。
+   *
+   * 为什么走这条凭据而不是直接改内存里的工具面:embedded 与 CLI 两条 runner 各自
+   * 装配工具,唯一的共同汇聚点就是 resolveRequesterToolPolicies;它只认得到这份
+   * server-stamped 的 scheduledToolPolicy,所以约束必须挂在这里才能两条都覆盖。
+   */
+  denyOutboundMessaging?: boolean;
 };
 
 /** Separates a scheduled creator's authorization identity from its delivery route. */
@@ -47,6 +57,7 @@ export function resolveScheduledToolPolicyContext(params: {
   scheduledToolPolicy?: unknown;
   callerOrigin?: unknown;
   execTarget?: unknown;
+  denyOutboundMessaging?: unknown;
 }): ScheduledToolPolicyContext | undefined {
   if (params.toolsAllow === undefined) {
     return undefined;
@@ -85,8 +96,15 @@ export function resolveScheduledToolPolicyContext(params: {
           },
         }
       : {};
+  // 与 execTarget 同样的口径:入参优先,其次接受「已经是 ScheduledToolPolicyContext」
+  // 的回读。它只可能把工具面收窄,漏读的唯一后果是退回前言约束,不会放宽任何策略。
+  const rawSuppressed = isRecord(rawPolicy) ? rawPolicy.denyOutboundMessaging : undefined;
+  const suppressed =
+    (params.denyOutboundMessaging ?? rawSuppressed) === true
+      ? { denyOutboundMessaging: true as const }
+      : {};
   if (policy.mode === "trusted") {
-    return { ...policy, ...pinned };
+    return { ...policy, ...pinned, ...suppressed };
   }
   return {
     ...policy,
@@ -94,5 +112,6 @@ export function resolveScheduledToolPolicyContext(params: {
       params.callerOrigin ?? (isRecord(rawPolicy) ? rawPolicy.ownerOrigin : undefined),
     ),
     ...pinned,
+    ...suppressed,
   };
 }

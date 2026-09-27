@@ -46,6 +46,21 @@ import { AUTOMATIONS_TOOL_NAME } from "./tools/automations-tool-name.js";
 export { resolveProviderToolPolicy };
 
 /**
+ * 直接把内容送到某个会话/渠道的工具。两处用它:
+ * - 子代理(子代理只能通过 announce 链回话,见 SUBAGENT_TOOL_DENY_ALWAYS)
+ * - cron 的「不投递」运行 —— 那种运行的结果不该送到任何渠道,模型也不该自己找
+ *   路外发。2026-09-26:投递方式选「不投递」的定时任务,模型仍自行调用
+ *   conversations_send 把内容发到了钉钉。
+ */
+export const OUTBOUND_MESSAGING_TOOL_NAMES = [
+  "message",
+  "sessions_send",
+  "conversations_list",
+  "conversations_send",
+  "conversations_turn",
+];
+
+/**
  * Tools always denied for sub-agents regardless of depth.
  * These are system-level or interactive tools that sub-agents should never use.
  */
@@ -58,11 +73,7 @@ const SUBAGENT_TOOL_DENY_ALWAYS = [
   "session_status",
   AUTOMATIONS_TOOL_NAME,
   // Direct user/session sends - subagents communicate through announce chain
-  "message",
-  "sessions_send",
-  "conversations_list",
-  "conversations_send",
-  "conversations_turn",
+  ...OUTBOUND_MESSAGING_TOOL_NAMES,
 ];
 
 /** Tools that only make sense for orchestrator sub-agents that can spawn children. */

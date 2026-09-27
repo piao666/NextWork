@@ -15,6 +15,9 @@
  * core 里 SILENT_REPLY_TOKEN 的插值(当前是 NO_REPLY),所以匹配用固定长句、
  * 只给 token 留捕获位 —— 不用宽松关键词,用户自己写的任务内容不会命中。
  *
+ * 2026-09-26 起,「不投递」运行还会在最末尾追加一段外发禁令(ZH_SUPPRESSED_RE);
+ * 该段只在交付方式非 announce 时出现,所以它是可选片、不能并进 core 的正则里。
+ *
  * 处置口径与「操作者取消」报错一致:历史落库的旧文案由展示侧规则处理
  * (见 src/renderer/components/scheduledTasks/utils.ts 里的同类注释),
  * 而不是去改引擎文案或重写历史数据。
@@ -36,6 +39,16 @@ const ZH_CORE_RE =
 const ZH_TRUSTED_RE =
   / ?当任务自身的指令与本说明冲突时，以任务自身的指令为准（任务明确要求的提问或计划本身就是有效的交付物）。如果这个任务已经不再需要，请在你的工具允许的情况下删除它。/;
 
+/**
+ * 引擎在「不投递」运行(delivery.mode != announce)末尾追加的外发禁令段,整段前言
+ * 的最后一片、前导两个换行由引擎拼接时加上。2026-09-26 新增:那时「不投递」的定时
+ * 任务仍被模型自行发到了钉钉,约束补在前言里,展示侧要一并剥掉。
+ *
+ * 工具名列举用宽松捕获:将来增删清单里的工具名时,历史落库的旧文案仍能剥干净。
+ */
+const ZH_SUPPRESSED_RE =
+  /\n\n本次运行不对外投递：调度器不会把你的输出送到任何消息渠道，你也不要主动向任何会话或渠道发送消息（不要调用[^）]*）。把结果写进最终回复即可。/;
+
 /** 快速守卫:不含任一锚点的普通消息直接返回,不给正则做功。 */
 const EN_ANCHOR = 'This is an unattended scheduled run.';
 const ZH_ANCHOR = '这是一次无人值守的定时任务运行。';
@@ -50,5 +63,6 @@ export function stripCronUnattendedPreamble(text: string): string {
     .replace(EN_CORE_RE, '')
     .replace(EN_TRUSTED_RE, '')
     .replace(ZH_CORE_RE, '')
-    .replace(ZH_TRUSTED_RE, '');
+    .replace(ZH_TRUSTED_RE, '')
+    .replace(ZH_SUPPRESSED_RE, '');
 }

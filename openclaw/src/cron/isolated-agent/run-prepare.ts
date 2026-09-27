@@ -557,7 +557,12 @@ export async function prepareCronRunContext(params: {
     } else {
       commandBody = `${base}\n${timeLine}`.trim();
     }
-    commandBody = appendCronUnattendedRunPreamble(commandBody, { externalHook: isExternalHook });
+    commandBody = appendCronUnattendedRunPreamble(commandBody, {
+      externalHook: isExternalHook,
+      // 只有 deliver=announce 才算「投递」；none / webhook 的运行结果都不会自动
+      // 送到消息渠道，因此一并禁止模型自行外发（见 appendCronUnattendedRunPreamble）。
+      deliverySuppressed: deliveryPlan.mode !== "announce",
+    });
 
     const skillsSnapshot = await resolveCronSkillsSnapshot({
       workspaceDir,

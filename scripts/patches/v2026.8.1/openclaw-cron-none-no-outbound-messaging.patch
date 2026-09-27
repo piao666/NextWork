@@ -1,0 +1,231 @@
+diff --git a/src/agents/agent-tools.policy.ts b/src/agents/agent-tools.policy.ts
+index f3764cb53..bcd0c35d5 100644
+--- a/src/agents/agent-tools.policy.ts
++++ b/src/agents/agent-tools.policy.ts
+@@ -45,6 +45,21 @@ import { AUTOMATIONS_TOOL_NAME } from "./tools/automations-tool-name.js";
+ 
+ export { resolveProviderToolPolicy };
+ 
++/**
++ * 直接把内容送到某个会话/渠道的工具。两处用它:
++ * - 子代理(子代理只能通过 announce 链回话,见 SUBAGENT_TOOL_DENY_ALWAYS)
++ * - cron 的「不投递」运行 —— 那种运行的结果不该送到任何渠道,模型也不该自己找
++ *   路外发。2026-09-26:投递方式选「不投递」的定时任务,模型仍自行调用
++ *   conversations_send 把内容发到了钉钉。
++ */
++export const OUTBOUND_MESSAGING_TOOL_NAMES = [
++  "message",
++  "sessions_send",
++  "conversations_list",
++  "conversations_send",
++  "conversations_turn",
++];
++
+ /**
+  * Tools always denied for sub-agents regardless of depth.
+  * These are system-level or interactive tools that sub-agents should never use.
+@@ -58,11 +73,7 @@ const SUBAGENT_TOOL_DENY_ALWAYS = [
+   "session_status",
+   AUTOMATIONS_TOOL_NAME,
+   // Direct user/session sends - subagents communicate through announce chain
+-  "message",
+-  "sessions_send",
+-  "conversations_list",
+-  "conversations_send",
+-  "conversations_turn",
++  ...OUTBOUND_MESSAGING_TOOL_NAMES,
+ ];
+ 
+ /** Tools that only make sense for orchestrator sub-agents that can spawn children. */
+diff --git a/src/agents/conversation-capability-profile.ts b/src/agents/conversation-capability-profile.ts
+index e897b9959..bb562a861 100644
+--- a/src/agents/conversation-capability-profile.ts
++++ b/src/agents/conversation-capability-profile.ts
+@@ -264,6 +264,8 @@ export function resolveConversationCapabilityProfile(
+     groupPolicySessionKey: params.scheduledToolPolicy?.ownerSessionKey,
+     requireConfiguredGroupAccount: params.scheduledToolPolicy?.mode === "account",
+     conversationPolicy: pickSandboxToolPolicy(params.conversationToolPolicy),
++    // cron「不投递」运行:凭据里置了位就摘掉外发工具(见 ScheduledToolPolicyContext)。
++    denyOutboundMessaging: params.scheduledToolPolicy?.denyOutboundMessaging === true,
+   });
+   const { groupPolicy, senderPolicy, subagentPolicy, inheritedToolPolicy } = requesterPolicies;
+   const profilePolicy = mergeAlsoAllowPolicy(
+diff --git a/src/agents/requester-tool-policy.ts b/src/agents/requester-tool-policy.ts
+index 66977ca01..2dde2b91c 100644
+--- a/src/agents/requester-tool-policy.ts
++++ b/src/agents/requester-tool-policy.ts
+@@ -7,6 +7,7 @@ import type { OpenClawConfig } from "../config/types.openclaw.js";
+ import type { InputProvenance } from "../sessions/input-provenance.js";
+ import { normalizeInputProvenance } from "../sessions/input-provenance.js";
+ import {
++  OUTBOUND_MESSAGING_TOOL_NAMES,
+   resolveGroupToolPolicy,
+   resolveInheritedToolPolicyForSession,
+   resolveSubagentToolPolicyForSession,
+@@ -72,6 +73,13 @@ type RequesterToolPolicyParams = {
+   requireConfiguredGroupAccount?: boolean;
+   /** Policy prepared by the trusted channel ingress owner for this conversation. */
+   conversationPolicy?: SandboxToolPolicy;
++  /**
++   * 本次运行禁止模型自行对外发送(cron 投递方式为「不投递」时置位)。
++   * 命中时把 OUTBOUND_MESSAGING_TOOL_NAMES 整体并入 subagentPolicy.deny ——
++   * 这条策略是 embedded 与 CLI/MCP 两条工具面 pipeline 的唯一共同汇聚点,
++   * 所以只需在这一处表达,两条 runner 就都会摘掉那些外发工具。
++   */
++  denyOutboundMessaging?: boolean;
+ };
+ 
+ function policyFromEnvelope(
+@@ -196,7 +204,7 @@ export function resolveRequesterToolPolicies(
+     cfg: params.config,
+   });
+   const delegatedPolicy = resolveDelegatedPolicy({ ...params, subagentSessionKey }, subagentStore);
+-  const subagentPolicy =
++  const resolvedSubagentPolicy =
+     subagentSessionKey &&
+     isSubagentEnvelopeSession(subagentSessionKey, {
+       cfg: params.config,
+@@ -206,6 +214,18 @@ export function resolveRequesterToolPolicies(
+           store: subagentStore,
+         })
+       : undefined;
++  // 「不投递」的运行:结果不送到任何渠道,模型也不该自己找路外发。只并 deny、
++  // 不碰 allow —— 这条约束只会让工具面更小,不会放宽任何既有策略。
++  const subagentPolicy =
++    params.denyOutboundMessaging === true
++      ? {
++          ...resolvedSubagentPolicy,
++          deny: [
++            ...(resolvedSubagentPolicy?.deny ?? []),
++            ...OUTBOUND_MESSAGING_TOOL_NAMES,
++          ],
++        }
++      : resolvedSubagentPolicy;
+   if (delegatedPolicy.delegated) {
+     // The persisted projection already includes both global and group sender policy.
+     // Re-resolving either without external identity would incorrectly select its wildcard.
+diff --git a/src/agents/scheduled-tool-policy.ts b/src/agents/scheduled-tool-policy.ts
+index a349a1e83..7a441ea7e 100644
+--- a/src/agents/scheduled-tool-policy.ts
++++ b/src/agents/scheduled-tool-policy.ts
+@@ -16,6 +16,16 @@ export type ScheduledToolPolicyContext = (
+ ) & {
+   /** Restrict-only policy for the rebuilt exec tool; absence keeps baseline exec. */
+   execTarget?: { host: "gateway"; ask?: "always" };
++  /**
++   * 本次运行禁止模型自行对外发送(cron 投递方式为「不投递」/webhook 时由
++   * run-executor 置位)。纯 restrict:命中后 resolveRequesterToolPolicies 会把
++   * OUTBOUND_MESSAGING_TOOL_NAMES 并入 subagentPolicy.deny。
++   *
++   * 为什么走这条凭据而不是直接改内存里的工具面:embedded 与 CLI 两条 runner 各自
++   * 装配工具,唯一的共同汇聚点就是 resolveRequesterToolPolicies;它只认得到这份
++   * server-stamped 的 scheduledToolPolicy,所以约束必须挂在这里才能两条都覆盖。
++   */
++  denyOutboundMessaging?: boolean;
+ };
+ 
+ /** Separates a scheduled creator's authorization identity from its delivery route. */
+@@ -47,6 +57,7 @@ export function resolveScheduledToolPolicyContext(params: {
+   scheduledToolPolicy?: unknown;
+   callerOrigin?: unknown;
+   execTarget?: unknown;
++  denyOutboundMessaging?: unknown;
+ }): ScheduledToolPolicyContext | undefined {
+   if (params.toolsAllow === undefined) {
+     return undefined;
+@@ -85,8 +96,15 @@ export function resolveScheduledToolPolicyContext(params: {
+           },
+         }
+       : {};
++  // 与 execTarget 同样的口径:入参优先,其次接受「已经是 ScheduledToolPolicyContext」
++  // 的回读。它只可能把工具面收窄,漏读的唯一后果是退回前言约束,不会放宽任何策略。
++  const rawSuppressed = isRecord(rawPolicy) ? rawPolicy.denyOutboundMessaging : undefined;
++  const suppressed =
++    (params.denyOutboundMessaging ?? rawSuppressed) === true
++      ? { denyOutboundMessaging: true as const }
++      : {};
+   if (policy.mode === "trusted") {
+-    return { ...policy, ...pinned };
++    return { ...policy, ...pinned, ...suppressed };
+   }
+   return {
+     ...policy,
+@@ -94,5 +112,6 @@ export function resolveScheduledToolPolicyContext(params: {
+       params.callerOrigin ?? (isRecord(rawPolicy) ? rawPolicy.ownerOrigin : undefined),
+     ),
+     ...pinned,
++    ...suppressed,
+   };
+ }
+diff --git a/src/cron/isolated-agent/run-executor.ts b/src/cron/isolated-agent/run-executor.ts
+index 144c612b7..b0f6d9602 100644
+--- a/src/cron/isolated-agent/run-executor.ts
++++ b/src/cron/isolated-agent/run-executor.ts
+@@ -328,6 +328,12 @@ function createCronPromptExecutor(params: {
+     scheduledToolPolicy: validatedScheduledToolPolicy,
+     callerOrigin: params.job.toolsAllowProvenance?.callerOrigin,
+     execTarget: params.job.toolsAllowExecTarget,
++    // 只有 deliver=announce 的运行结果会由调度器送到消息渠道;不投递与 webhook 都
++    // 不会。那两种运行下模型不该自己找路外发,把外发类工具从本次运行的工具面摘掉。
++    // 2026-09-26:「不投递」的每日古诗任务仍被模型用 conversations_send 发到了钉钉。
++    // 这份凭据是 embedded 与 CLI 两条 runner 唯一能共同读到的位置(见
++    // ScheduledToolPolicyContext.denyOutboundMessaging)。
++    denyOutboundMessaging: params.sourceDelivery.reason !== "cron_announce",
+   });
+   const { sourceDelivery } = params;
+   const sourceReplyDeliveryMode = sourceDelivery.sourceReplyDeliveryMode;
+diff --git a/src/cron/isolated-agent/run-prepare-runtime.ts b/src/cron/isolated-agent/run-prepare-runtime.ts
+index c30be0940..cde55f48e 100644
+--- a/src/cron/isolated-agent/run-prepare-runtime.ts
++++ b/src/cron/isolated-agent/run-prepare-runtime.ts
+@@ -140,10 +140,17 @@ export async function retireRolledCronSessionMcpRuntime(params: {
+ 
+ export function appendCronUnattendedRunPreamble(
+   commandBody: string,
+-  opts: { externalHook: boolean },
++  opts: { externalHook: boolean; deliverySuppressed?: boolean },
+ ) {
+   const core = `这是一次无人值守的定时任务运行。没有人在场澄清或确认，请用现有信息把任务完成。你的最终回复就是交付物——不是计划、不是确认收到、也不是请求指示。如果没有需要做的事，就只回复 ${SILENT_REPLY_TOKEN}。如果有环节失败，请如实说明失败的是什么、你尝试过什么——重试与失败告警由调度器负责。`;
+   const trustedExtra =
+     " 当任务自身的指令与本说明冲突时，以任务自身的指令为准（任务明确要求的提问或计划本身就是有效的交付物）。如果这个任务已经不再需要，请在你的工具允许的情况下删除它。";
+-  return `${commandBody}\n\n${core}${opts.externalHook ? "" : trustedExtra}`;
++  // 「不投递」的含义必须传达到模型：调度器不会把结果送到任何消息渠道，模型也
++  // 不得自己找路外发。少了这段，模型为了兑现「最终回复就是交付物」会自行调用
++  // conversations_send / message 把内容直接发到 IM（2026-09-26：用户选了「不投递」
++  // 的每日古诗任务，钉钉仍然收到机器人卡片，就是这个缺口）。
++  const suppressed = opts.deliverySuppressed
++    ? "\n\n本次运行不对外投递：调度器不会把你的输出送到任何消息渠道，你也不要主动向任何会话或渠道发送消息（不要调用 message、conversations、sessions_send 这类外发工具）。把结果写进最终回复即可。"
++    : "";
++  return `${commandBody}\n\n${core}${opts.externalHook ? "" : trustedExtra}${suppressed}`;
+ }
+diff --git a/src/cron/isolated-agent/run-prepare.ts b/src/cron/isolated-agent/run-prepare.ts
+index d1dcffd98..7f076b766 100644
+--- a/src/cron/isolated-agent/run-prepare.ts
++++ b/src/cron/isolated-agent/run-prepare.ts
+@@ -557,7 +557,12 @@ export async function prepareCronRunContext(params: {
+     } else {
+       commandBody = `${base}\n${timeLine}`.trim();
+     }
+-    commandBody = appendCronUnattendedRunPreamble(commandBody, { externalHook: isExternalHook });
++    commandBody = appendCronUnattendedRunPreamble(commandBody, {
++      externalHook: isExternalHook,
++      // 只有 deliver=announce 才算「投递」；none / webhook 的运行结果都不会自动
++      // 送到消息渠道，因此一并禁止模型自行外发（见 appendCronUnattendedRunPreamble）。
++      deliverySuppressed: deliveryPlan.mode !== "announce",
++    });
+ 
+     const skillsSnapshot = await resolveCronSkillsSnapshot({
+       workspaceDir,
+diff --git a/src/gateway/tool-resolution.ts b/src/gateway/tool-resolution.ts
+index fc96c085c..2a67ccb7a 100644
+--- a/src/gateway/tool-resolution.ts
++++ b/src/gateway/tool-resolution.ts
+@@ -213,6 +213,8 @@ export function resolveGatewayScopedTools(params: {
+         : "when-sender-id",
+     groupPolicySessionKey: params.scheduledToolPolicy?.ownerSessionKey,
+     requireConfiguredGroupAccount: params.scheduledToolPolicy?.mode === "account",
++    // cron「不投递」运行:凭据里置了位就摘掉外发工具(见 ScheduledToolPolicyContext)。
++    denyOutboundMessaging: params.scheduledToolPolicy?.denyOutboundMessaging === true,
+   });
+   const { groupPolicy, senderPolicy, subagentPolicy, inheritedToolPolicy } = requesterPolicies;
+   const sandboxRuntime = resolveSandboxRuntimeStatus({

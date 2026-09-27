@@ -213,6 +213,8 @@ export function resolveGatewayScopedTools(params: {
         : "when-sender-id",
     groupPolicySessionKey: params.scheduledToolPolicy?.ownerSessionKey,
     requireConfiguredGroupAccount: params.scheduledToolPolicy?.mode === "account",
+    // cron「不投递」运行:凭据里置了位就摘掉外发工具(见 ScheduledToolPolicyContext)。
+    denyOutboundMessaging: params.scheduledToolPolicy?.denyOutboundMessaging === true,
   });
   const { groupPolicy, senderPolicy, subagentPolicy, inheritedToolPolicy } = requesterPolicies;
   const sandboxRuntime = resolveSandboxRuntimeStatus({

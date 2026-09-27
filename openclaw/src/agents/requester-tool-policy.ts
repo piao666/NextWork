@@ -7,6 +7,7 @@ import type { OpenClawConfig } from "../config/types.openclaw.js";
 import type { InputProvenance } from "../sessions/input-provenance.js";
 import { normalizeInputProvenance } from "../sessions/input-provenance.js";
 import {
+  OUTBOUND_MESSAGING_TOOL_NAMES,
   resolveGroupToolPolicy,
   resolveInheritedToolPolicyForSession,
   resolveSubagentToolPolicyForSession,
@@ -72,6 +73,13 @@ type RequesterToolPolicyParams = {
   requireConfiguredGroupAccount?: boolean;
   /** Policy prepared by the trusted channel ingress owner for this conversation. */
   conversationPolicy?: SandboxToolPolicy;
+  /**
+   * 本次运行禁止模型自行对外发送(cron 投递方式为「不投递」时置位)。
+   * 命中时把 OUTBOUND_MESSAGING_TOOL_NAMES 整体并入 subagentPolicy.deny ——
+   * 这条策略是 embedded 与 CLI/MCP 两条工具面 pipeline 的唯一共同汇聚点,
+   * 所以只需在这一处表达,两条 runner 就都会摘掉那些外发工具。
+   */
+  denyOutboundMessaging?: boolean;
 };
 
 function policyFromEnvelope(
@@ -196,7 +204,7 @@ export function resolveRequesterToolPolicies(
     cfg: params.config,
   });
   const delegatedPolicy = resolveDelegatedPolicy({ ...params, subagentSessionKey }, subagentStore);
-  const subagentPolicy =
+  const resolvedSubagentPolicy =
     subagentSessionKey &&
     isSubagentEnvelopeSession(subagentSessionKey, {
       cfg: params.config,
@@ -206,6 +214,18 @@ export function resolveRequesterToolPolicies(
           store: subagentStore,
         })
       : undefined;
+  // 「不投递」的运行:结果不送到任何渠道,模型也不该自己找路外发。只并 deny、
+  // 不碰 allow —— 这条约束只会让工具面更小,不会放宽任何既有策略。
+  const subagentPolicy =
+    params.denyOutboundMessaging === true
+      ? {
+          ...resolvedSubagentPolicy,
+          deny: [
+            ...(resolvedSubagentPolicy?.deny ?? []),
+            ...OUTBOUND_MESSAGING_TOOL_NAMES,
+          ],
+        }
+      : resolvedSubagentPolicy;
   if (delegatedPolicy.delegated) {
     // The persisted projection already includes both global and group sender policy.
     // Re-resolving either without external identity would incorrectly select its wildcard.

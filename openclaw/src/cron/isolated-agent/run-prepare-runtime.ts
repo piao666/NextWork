@@ -140,10 +140,17 @@ export async function retireRolledCronSessionMcpRuntime(params: {
 
 export function appendCronUnattendedRunPreamble(
   commandBody: string,
-  opts: { externalHook: boolean },
+  opts: { externalHook: boolean; deliverySuppressed?: boolean },
 ) {
   const core = `这是一次无人值守的定时任务运行。没有人在场澄清或确认，请用现有信息把任务完成。你的最终回复就是交付物——不是计划、不是确认收到、也不是请求指示。如果没有需要做的事，就只回复 ${SILENT_REPLY_TOKEN}。如果有环节失败，请如实说明失败的是什么、你尝试过什么——重试与失败告警由调度器负责。`;
   const trustedExtra =
     " 当任务自身的指令与本说明冲突时，以任务自身的指令为准（任务明确要求的提问或计划本身就是有效的交付物）。如果这个任务已经不再需要，请在你的工具允许的情况下删除它。";
-  return `${commandBody}\n\n${core}${opts.externalHook ? "" : trustedExtra}`;
+  // 「不投递」的含义必须传达到模型：调度器不会把结果送到任何消息渠道，模型也
+  // 不得自己找路外发。少了这段，模型为了兑现「最终回复就是交付物」会自行调用
+  // conversations_send / message 把内容直接发到 IM（2026-09-26：用户选了「不投递」
+  // 的每日古诗任务，钉钉仍然收到机器人卡片，就是这个缺口）。
+  const suppressed = opts.deliverySuppressed
+    ? "\n\n本次运行不对外投递：调度器不会把你的输出送到任何消息渠道，你也不要主动向任何会话或渠道发送消息（不要调用 message、conversations、sessions_send 这类外发工具）。把结果写进最终回复即可。"
+    : "";
+  return `${commandBody}\n\n${core}${opts.externalHook ? "" : trustedExtra}${suppressed}`;
 }

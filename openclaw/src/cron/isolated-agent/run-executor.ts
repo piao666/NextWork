@@ -328,6 +328,12 @@ function createCronPromptExecutor(params: {
     scheduledToolPolicy: validatedScheduledToolPolicy,
     callerOrigin: params.job.toolsAllowProvenance?.callerOrigin,
     execTarget: params.job.toolsAllowExecTarget,
+    // 只有 deliver=announce 的运行结果会由调度器送到消息渠道;不投递与 webhook 都
+    // 不会。那两种运行下模型不该自己找路外发,把外发类工具从本次运行的工具面摘掉。
+    // 2026-09-26:「不投递」的每日古诗任务仍被模型用 conversations_send 发到了钉钉。
+    // 这份凭据是 embedded 与 CLI 两条 runner 唯一能共同读到的位置(见
+    // ScheduledToolPolicyContext.denyOutboundMessaging)。
+    denyOutboundMessaging: params.sourceDelivery.reason !== "cron_announce",
   });
   const { sourceDelivery } = params;
   const sourceReplyDeliveryMode = sourceDelivery.sourceReplyDeliveryMode;
