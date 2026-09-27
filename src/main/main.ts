@@ -11800,15 +11800,52 @@ if (sessionAgentId !== 'main') {
           .catch(error => {
             console.error('[Cowork] continue error:', error);
             try {
-              const existing = getCoworkStore().getSession(options.sessionId);
-              if (existing?.status === 'error') return;
+              const coworkStore = getCoworkStore();
+              const existing = coworkStore.getSession(options.sessionId);
+              // 短路条件刻意不看「状态是不是 error」：settle 把 running 抹成
+              // completed、随后 loadSession 重整，store 里完全可能既没有可见错误、
+              // 又停在一个终态上（2026-09-27 用户实证）。只有尾部确实挂着一条可见
+              // 错误，才算这一轮的失败已经有人讲过了，不再重复落一条。
+              const tailMessage = existing?.messages?.[existing.messages.length - 1];
+              const tailIsVisibleError = Boolean(
+                tailMessage
+                && (tailMessage.metadata?.isError === true || tailMessage.metadata?.error),
+              );
+              if (existing?.status === 'error' && tailIsVisibleError) return;
               const errorMessage = error instanceof Error ? error.message : String(error);
+              // 状态先落定，消息再补。状态是错误条与 settle 的唯一判据：只要它是
+              // error，这一轮就不会被写成 completed；万一 addMessage 失败，也只是
+              // 少一条文字，不能让会话又回到 running 被抹掉。
+              coworkStore.updateSession(options.sessionId, { status: 'error' });
+              // 后台 turn 失败必须在 store 里留下痕迹。旧行为只给 renderer 发一个
+              // 瞬态事件：会话一旦被重整（loadSession、ChannelSync settle）它就没了，
+              // 界面上只剩一条没人回的用户消息 —— 用户看到的是「任务突然停了，
+              // 既没有结果也没有报错」。2026-09-27 用户实证：定时任务重试撞上网关
+              // 重启窗口（code 1012 service restart），sessions.patch 失败从这个
+              // catch 抛出，随后这一轮被 settle 成 completed，输入框上方的错误条
+              // （resolveActiveCoworkError）永远拿不到它。
+              const errorMsg = coworkStore.addMessage(options.sessionId, {
+                type: 'system',
+                content: errorMessage,
+                metadata: { error: errorMessage, isError: true },
+              });
               const windows = BrowserWindow.getAllWindows();
               windows.forEach(win => {
                 if (win.isDestroyed()) return;
+                // 先把刚落库的那条推给 renderer：它进来之后 showStreamFailure 的
+                // hasRecentMatchingErrorMessage 会命中同一条，不会在对话里再补一份。
+                win.webContents.send('cowork:stream:message', {
+                  sessionId: options.sessionId,
+                  message: errorMsg,
+                });
                 win.webContents.send('cowork:stream:error', {
                   sessionId: options.sessionId,
                   error: errorMessage,
+                  // 这条错已经被主进程落库、并且随上面那条 stream:message 一起推给
+                  // renderer 了。带上这个标记，renderer 只做收尾（停 activity、置
+                  // error、结束流式），绝不再自己补一条 —— 同一次失败在对话里只能有
+                  // 一条报错。二选一由这个事实决定，不靠两边文案比对去重碰运气。
+                  persisted: true,
                 });
               });
             } catch (handlerError) {

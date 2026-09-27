@@ -610,12 +610,12 @@ class CoworkService {
     this.streamListenerCleanups.push(completeCleanup);
 
     // Error listener
-    const errorCleanup = cowork.onStreamError(({ sessionId, error }) => {
+    const errorCleanup = cowork.onStreamError(({ sessionId, error, persisted }) => {
       if (this.isStillRunningError(error)) {
         this.handleStillRunningRejection(sessionId, error);
         return;
       }
-      this.showStreamFailure(sessionId, error);
+      this.showStreamFailure(sessionId, error, undefined, { skipMessage: persisted === true });
     });
     this.streamListenerCleanups.push(errorCleanup);
 
@@ -674,8 +674,17 @@ class CoworkService {
    * 把一次运行失败落到界面上：终止 activity、置 error 状态、清流式标记，并在
    * 对话里补一条可见的错误消息。用户明确要求过：报错必须留在对话里看得见，
    * 不能只弹一个 toast（切模型、刷新都不能把它抹掉）。
+   *
+   * `options.skipMessage`：这次失败已经由主进程落库、并作为一条 stream:message
+   * 推了过来（事件上的 `persisted`）。此时只做收尾、不再补消息 —— 同一次失败在
+   * 对话里只能有一条报错，二选一靠事件带过来的事实决定，不靠文案比对去重。
    */
-  private showStreamFailure(sessionId: string, rawError: string, displayOverride?: string): void {
+  private showStreamFailure(
+    sessionId: string,
+    rawError: string,
+    displayOverride?: string,
+    options?: { skipMessage?: boolean },
+  ): void {
     const currentActivity = store.getState().cowork.activityBySessionId[sessionId];
     store.dispatch(setActivity({
       sessionId,
@@ -686,6 +695,9 @@ class CoworkService {
     store.dispatch(updateSessionStatus({ sessionId, status: 'error' }));
     this.setCurrentSessionStreaming(sessionId, false, 'stream_error');
     this.queuedFollowUpCoordinator.handleSessionError(sessionId);
+    if (options?.skipMessage === true) {
+      return;
+    }
     if (!rawError && !displayOverride) {
       return;
     }

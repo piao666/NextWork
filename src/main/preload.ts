@@ -843,8 +843,13 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.on('cowork:stream:complete', handler);
       return () => ipcRenderer.removeListener('cowork:stream:complete', handler);
     },
-    onStreamError: (callback: (data: { sessionId: string; error: string }) => void) => {
-      const handler = (_event: any, data: { sessionId: string; error: string }) => callback(data);
+    onStreamError: (
+      callback: (data: { sessionId: string; error: string; persisted?: boolean }) => void,
+    ) => {
+      const handler = (
+        _event: any,
+        data: { sessionId: string; error: string; persisted?: boolean },
+      ) => callback(data);
       ipcRenderer.on('cowork:stream:error', handler);
       return () => ipcRenderer.removeListener('cowork:stream:error', handler);
     },

@@ -1422,7 +1422,13 @@ interface IElectronAPI {
     onStreamComplete: (
       callback: (data: { sessionId: string; claudeSessionId: string | null }) => void,
     ) => () => void;
-    onStreamError: (callback: (data: { sessionId: string; error: string }) => void) => () => void;
+    /**
+     * `persisted`：这条错已经由主进程落库、并随 stream:message 推过来了，
+     * renderer 只收尾、不再补一条（同一次失败在对话里只能有一条报错）。
+     */
+    onStreamError: (
+      callback: (data: { sessionId: string; error: string; persisted?: boolean }) => void,
+    ) => () => void;
     onSessionsChanged: (
       callback: (data?: CoworkSessionsChangedPayload) => void,
     ) => () => void;
