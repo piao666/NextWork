@@ -734,49 +734,124 @@ export async function getValidDingtalkAccessToken(): Promise<string> {
 }
 
 /**
- * Best-effort userName fill for the receipt identity. The OAuth token exchange
- * (/oauth2/getToken) returns corp fields only — login logs show user=undefined
- * — so receipts collapse to the bare corp name ("发送人：卓世科技…") when the
- * user expects their own name. DingTalk's users/me endpoint should fill it.
- * Unlike the earlier .mjs-side attempt (silent — stdout is the MCP protocol
- * channel there, logs are impossible), this runs in the MAIN process with full
- * logging so a wrong endpoint/header is visible in the dev log and fixable on
- * the next iteration. Called from mcpRuntime's token callback; once per
- * process, result persisted into the token store.
+ * Best-effort userName fill for the receipt identity.
+ *
+ * 走过的弯路（0927 实测闭环，别再回头）：OAuth token 交换 /oauth2/getToken 只回
+ * corp 字段（日志恒为 user=undefined），于是回执退化成「发送者：<企业名>」；随后改成
+ * 打钉钉 OpenAPI `api.dingtalk.com/v1.0/contact/users/me`（header 用
+ * `x-acs-dingtalk-access-token`）—— header 名是对的，但**那条路永远走不通**：
+ * getToken 换回来的是 mcp-gw 自己的 access token，受众是
+ * https://mcp-gw.dingtalk.com/server/**。证据：用刚从本地桥取到的真 token 直打
+ * users/me 仍是 400 `InvalidAuthentication 不合法的access_token`，而**同一个 token**
+ * 打 mcp-gw 返回 200 + 52 个工具；全量日志里 `identity enriched via users/me` 命中
+ * 0 次、失败 4 次（即从未成功过一次）。正解是问 mcp-gw 自己：通讯录 server 的
+ * get_current_user_profile 返回 `orgEmployeeModel.orgUserName`（本人姓名）与 userId
+ * —— 服务端本来就知道「我」是谁（所有 send_*_as_user 都按当前用户执行）。
+ *
+ * Runs in the MAIN process (the .mjs gateway can't log — stdout is the MCP protocol
+ * channel), called from mcpRuntime's token callback, result persisted into the token store.
  */
-let userNameEnrichTried = false;
-export async function ensureDingtalkUserName(accessToken: string): Promise<string | undefined> {
-  const stored = loadDingtalkToken();
-  if (stored?.userName) return stored.userName;
-  if (userNameEnrichTried) return undefined;
-  userNameEnrichTried = true;
+/**
+ * 失败后的重试冷却。原实现是进程级 once 布尔：第一次失败就整进程放弃，
+ * 一旦那一次恰好赶上网络抖动/刚落地的 token，回执就永久退化成企业名
+ * （0926 实测：22:06:01 失败一次后，22:59 那轮连请求都没再发过）。
+ * 改成冷却窗口：频繁调用的链路上不会每次 tools/call 都打网络，但过一会儿
+ * 还能自愈；成功拿到名字后写进 token store，后续走 stored.userName 短路。
+ */
+let userNameEnrichRetryAt = 0;
+const USER_NAME_ENRICH_RETRY_MS = 5 * 60 * 1000;
+
+/** 通讯录 server 的 id（mcp-gw 28 个 server 之一）。id 在 dws.exe 里没有产品标签，
+ *  这个值是实测认定的：只有它暴露 get_current_user_profile。 */
+const DINGTALK_CONTACT_SERVER_ID =
+  'db4b26cb38ea6a8739ad55d1997fa1da608cd36b33a6cf0f77884f70c49382fe';
+/** mcp-gw 可能把响应挂成长连接，不加中止会让调用永不 settle。30s 与 gateway 侧一致。 */
+const DINGTALK_SELF_PROFILE_TIMEOUT_MS = 30 * 1000;
+
+/**
+ * 取「当前登录用户」的姓名 + userId。只取这两项，不落手机号/邮箱（响应里还有
+ * orgUserMobile、orgAuthEmail 等，不需要就别存）。
+ */
+async function fetchDingtalkSelfProfile(
+  accessToken: string,
+): Promise<{ userName?: string; userId?: string } | undefined> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), DINGTALK_SELF_PROFILE_TIMEOUT_MS);
   try {
-    const resp = await fetch('https://api.dingtalk.com/v1.0/contact/users/me', {
+    const resp = await fetch(`${DINGTALK_MCP_GW_BASE}/${DINGTALK_CONTACT_SERVER_ID}`, {
+      method: 'POST',
       headers: {
-        // The exact header this endpoint honors for mcp-gw user tokens is
-        // undocumented; send the plausible trio so whichever it checks passes.
-        'x-ai-application-user-token': accessToken,
+        'content-type': 'application/json',
+        // mcp-gw 要求客户端显式接受 application/json，否则直接回
+        // -32600 "Not Acceptable: Client must accept application/json"（实测）。
+        accept: 'application/json',
+        // 两个 header 都带：authorization 是标准 MCP OAuth，x-user-access-token 是
+        // mcp-gw 自家约定（同 dingtalkMcpGatewayServer 的 authHeaders）。
+        authorization: 'Bearer ' + accessToken,
         'x-user-access-token': accessToken,
-        authorization: `Bearer ${accessToken}`,
       },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'get_current_user_profile', arguments: {} },
+      }),
+      cache: 'no-store',
+      signal: controller.signal,
     });
     const text = await resp.text();
     if (!resp.ok) {
-      console.warn(`[DingTalk] users/me identity fetch failed: HTTP ${resp.status} ${text.slice(0, 200)}`);
+      console.warn(`[DingTalk] get_current_user_profile failed: HTTP ${resp.status} ${text.slice(0, 200)}`);
       return undefined;
     }
-    const data = JSON.parse(text) as { nick?: string; name?: string; userName?: string };
-    const name = trimNonEmpty(data.nick) ?? trimNonEmpty(data.name) ?? trimNonEmpty(data.userName);
-    if (name) {
-      const fresh = loadDingtalkToken();
-      if (fresh) saveDingtalkToken({ ...fresh, userName: name });
-      console.log(`[DingTalk] identity enriched via users/me: userName=${name}`);
-      return name;
+    // tools/call 回的是 { result: { content: [{ type:'text', text:'<json>' }] } }，
+    // 内层 text 才是通讯录接口自己的 JSON，要解两层。
+    const envelope = JSON.parse(text) as {
+      error?: unknown;
+      result?: { content?: Array<{ type?: string; text?: string }> };
+    };
+    if (envelope.error) {
+      console.warn(`[DingTalk] get_current_user_profile rpc error: ${JSON.stringify(envelope.error).slice(0, 200)}`);
+      return undefined;
     }
-    console.warn(`[DingTalk] users/me returned no nick: ${text.slice(0, 200)}`);
-    return undefined;
+    const inner = (envelope.result?.content ?? []).map(c => c?.text ?? '').join('');
+    const payload = JSON.parse(inner) as {
+      result?: Array<{ orgEmployeeModel?: { orgUserName?: string; userId?: string } }>;
+    };
+    const model = payload.result?.[0]?.orgEmployeeModel;
+    return {
+      userName: trimNonEmpty(model?.orgUserName),
+      userId: trimNonEmpty(model?.userId),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function ensureDingtalkUserName(accessToken: string): Promise<string | undefined> {
+  const stored = loadDingtalkToken();
+  if (stored?.userName) return stored.userName;
+  if (Date.now() < userNameEnrichRetryAt) return undefined;
+  userNameEnrichRetryAt = Date.now() + USER_NAME_ENRICH_RETRY_MS;
+  try {
+    const identity = await fetchDingtalkSelfProfile(accessToken);
+    if (!identity?.userName && !identity?.userId) return undefined;
+    const fresh = loadDingtalkToken();
+    if (fresh) {
+      saveDingtalkToken({
+        ...fresh,
+        ...(identity.userName ? { userName: identity.userName } : {}),
+        ...(identity.userId ? { userId: identity.userId } : {}),
+      });
+    }
+    if (identity.userName) {
+      // 成功路径留一条 INFO：这条曾经 0 成功（users/me 时代），出问题时要能一眼看出
+      // 是「没拿到」还是「没去拿」。
+      console.log(`[DingTalk] identity resolved via get_current_user_profile: userName=${identity.userName}`);
+    }
+    return identity.userName;
   } catch (error) {
-    console.warn('[DingTalk] users/me identity fetch error:', error);
+    console.warn('[DingTalk] get_current_user_profile identity fetch error:', error);
     return undefined;
   }
 }

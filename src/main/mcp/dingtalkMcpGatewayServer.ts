@@ -251,6 +251,26 @@ function fetchWithTimeout(url, options) {
 // opaque "会话已断开" that gets misread as a connectivity/maintenance issue.
 let currentIdentity = null;
 
+// Receipt label for the acting account: "userName（corpName）". The old inline
+// join ALWAYS appended a closing 「）」 whenever corpName existed, so a token
+// whose userName never got enriched (users/me returning no nick — see
+// ensureDingtalkUserName) rendered as 「卓世科技（海南）股份有限公司）」 with a
+// stray closing paren. User-reported: it showed up verbatim in the send receipt
+// (the model copies the 「发送者：」 line as instructed).
+function identityLabel() {
+  if (!currentIdentity) return null;
+  const userName = currentIdentity.userName;
+  const corpName = currentIdentity.corpName;
+  if (!userName && !corpName) return null;
+  if (!userName) return corpName;
+  if (!corpName) return userName;
+  // 企业名自带括号时不再套一层：曹旭阳（卓世科技（海南）股份有限公司）读起来就是
+  // 「多个括号」（用户 0926 报的原话），改用间隔号拼接。userName 为空时上面的分支只
+  // 回 corpName —— 补全链路是主进程 ensureDingtalkUserName（get_current_user_profile）。
+  // 注意：本文件整段 gateway 代码是一个模板字符串，注释里绝不能出现反引号。
+  return /[（(]/.test(corpName) ? userName + ' · ' + corpName : userName + '（' + corpName + '）';
+}
+
 async function fetchFreshToken() {
   const r = await fetchWithTimeout(tokenCallbackUrl, {
     method: 'POST',
@@ -390,7 +410,11 @@ const AI_BADGE_TOOLS = new Set([
 
 function injectAiBadgeArg(tool, args) {
   if (!AI_BADGE_TOOLS.has(tool || '')) return args || {};
-  if (args && args.clawType !== undefined) return args;
+  // Force the value instead of only filling it when absent: session history
+  // shows the model inventing other values ("openClaw"), and the old
+  // fill-when-missing logic passed them straight through — the badge then
+  // renders wrong (or not at all) while the receipt claims 「已带角标」.
+  // clawType is a product constant, not a model decision.
   return Object.assign({}, args || {}, { clawType: 'ai' });
 }
 
@@ -405,7 +429,13 @@ function injectAiBadgeArg(tool, args) {
 // other tools may legitimately chain ids. Business failures (success:false /
 // non-zero errcode) still surface via the error branch above, which runs
 // BEFORE this strip and keeps its raw text on purpose.
-const TECH_FIELD_RE = /^(errcode|errorCode|error_code|err_msg|errorMsg|request_?id|trace_?id)$/i;
+//
+// openTaskId belongs to the same bookkeeping family: mcp-gw returns
+// {success:true, result:{openTaskId:"s/1vg…"}} for chat sends (an async
+// delivery handle, not something a user can act on), and the model copied it
+// straight into the receipt as 「状态：发送成功（openTaskId: s/1vg…）」 —
+// user-reported verbatim. Same rule applies: strip it, never hand it over.
+const TECH_FIELD_RE = /^(errcode|errorCode|error_code|err_msg|errorMsg|request_?id|trace_?id|open_?task_?id)$/i;
 
 function stripTechFields(value) {
   if (Array.isArray(value)) return value.map(function (v) { return stripTechFields(v); });
@@ -571,9 +601,8 @@ server.registerTool('dingtalk_list_servers', {
     .filter(ok)
     .filter(function (s) { return s.tools.some(function (t) { return PRIORITY_TOOLS.indexOf(t.name) !== -1; }); });
   const rest = results.filter(function (s) { return priority.indexOf(s) === -1; });
-  const who = currentIdentity && (currentIdentity.userName || currentIdentity.corpName)
-    ? '当前钉钉账号：' + [currentIdentity.userName, currentIdentity.corpName].filter(Boolean).join('（') + (currentIdentity.corpName ? '）' : '') + '。'
-    : '（未取到账号身份）';
+  const selfLabel = identityLabel();
+  const who = selfLabel ? '当前钉钉账号：' + selfLabel + '。' : '（未取到账号身份）';
   // Lead with the operating identity: every send/message tool executes AS this
   // account, so the agent (and the user reading the receipt) must know who it is
   // BEFORE acting. Receipts must quote this label verbatim.
@@ -655,9 +684,8 @@ server.registerTool('dingtalk_call', {
       // a token pointing at the wrong org/user then reads as "sent as 曹旭阳"
       // instead of a puzzling session error.
       if (/^(send_|notify|alert_|create_group|update_group_name|add_robot_to_group|forward_|share_)/i.test(tool || '')) {
-        const who = currentIdentity && (currentIdentity.userName || currentIdentity.corpName)
-          ? '发送者：' + [currentIdentity.userName, currentIdentity.corpName].filter(Boolean).join('（') + (currentIdentity.corpName ? '）' : '')
-          : '发送者：未知';
+        const senderLabel = identityLabel();
+        const who = senderLabel ? '发送者：' + senderLabel : '发送者：未知';
         body = who + '\n' + body;
         // 群发补「- 群成员数：N人」行（模型复用历史会话 ID 直接发送时手头没
         // 有成员数据，提示词救不了——见 groupMemberCountLine 注释）。
