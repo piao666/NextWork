@@ -467,14 +467,14 @@ const LoginView: React.FC<LoginViewProps> = ({
                     onKeyDown={(e) => handleKeyDown(e, 'login')}
                     placeholder="请输入验证码"
                     disabled={isLoading || !codeSent}
-                    className="flex-1 px-4 py-3 rounded-xl bg-surface border border-border text-foreground text-sm placeholder-muted focus:outline-none focus:ring-2 focus:ring-primary/50 focus:border-primary disabled:opacity-50 disabled:bg-gray-50 transition-colors"
+                    className="flex-1 px-4 py-3 rounded-xl bg-surface border border-border text-foreground text-sm placeholder-muted focus:outline-none focus:ring-2 focus:ring-primary/50 focus:border-primary disabled:opacity-50 disabled:bg-surface-raised transition-colors"
                     maxLength={4}
                   />
                   <button
                     onClick={handleSendCode}
                     disabled={isLoading || countdown > 0 || !isPhoneValid}
                     style={{
-                      backgroundColor: (isLoading || countdown > 0 || !isPhoneValid) ? '#F5F5F5' : 'var(--lobster-primary-hover)',
+                      backgroundColor: (isLoading || countdown > 0 || !isPhoneValid) ? 'var(--lobster-surface-raised)' : 'var(--lobster-primary-hover)',
                       color: (isLoading || countdown > 0 || !isPhoneValid) ? 'var(--lobster-text-muted)' : '#FFFFFF'
                     }}
                     className="px-4 py-3 rounded-xl text-sm font-medium hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed transition-all whitespace-nowrap"

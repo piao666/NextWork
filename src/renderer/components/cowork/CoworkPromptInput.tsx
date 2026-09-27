@@ -126,6 +126,7 @@ import {
   ACTIVE_CONTEXT_BADGE_ICON_WRAP_CLASS,
   ACTIVE_CONTEXT_BADGE_REMOVE_ICON_CLASS,
 } from '../common/activeContextBadgeStyles';
+import { isScheduledTaskSession } from '../agentSidebar/scheduledTaskSession';
 import Modal from '../common/Modal';
 import EditIcon from '../icons/EditIcon';
 import GoalIcon from '../icons/GoalIcon';
@@ -4212,6 +4213,31 @@ const effectiveModelIsAvailable = useMemo(() => (
     }, AUTO_RESTORE_DEBOUNCE_MS);
   };
 
+  // 定时任务会话的底部模型选择器显示「任务真正用的模型」，而不是会话偏好派生的
+  // Auto。定时任务的模型是引擎 cron 工具写在任务 payload.model 上的（见 openclaw
+  // 的 cron/isolated-agent/model-selection.ts，payload.model 优先级最高，不在允许
+  // 名单时整轮报错、不降级），而会话自身的 model_override 是空的 → 走下面的 auto
+  // 判定只会显示 Auto，与消息标签里实际跑的模型自相矛盾（2026-09-27 用户报障：
+  // 任务跑 qwen3.5-plus，输入框右下角写着 Auto）。
+  const scheduledTasks = useSelector((state: RootState) => state.scheduledTask.tasks);
+  const scheduledTaskModelRef = useMemo(() => {
+    const session = currentSession;
+    // currentSession 还没切到本会话时不判定，免得把上一个会话的任务模型显示出来。
+    if (!session || session.id !== sessionId) return '';
+    if (!isScheduledTaskSession(session.scheduledTaskId, session.title, session.parentSessionId)) {
+      return '';
+    }
+    const task = scheduledTasks.find(item => item.id === session.scheduledTaskId);
+    // systemEvent 类任务不经过模型，没有 model 字段。
+    return task?.payload.kind === 'agentTurn' ? task.payload.model?.trim() ?? '' : '';
+  }, [currentSession, scheduledTasks, sessionId]);
+  const scheduledTaskModel = useMemo<Model | null>(() => {
+    if (!scheduledTaskModelRef) return null;
+    // 解析不到（套餐里已下架等）也要如实显示裸 id，不能因此退回 Auto。
+    return resolveOpenClawModelRef(scheduledTaskModelRef, availableModels)
+      ?? ({ id: '__invalid__', name: scheduledTaskModelRef.split('/').pop() || scheduledTaskModelRef } as Model);
+  }, [scheduledTaskModelRef, availableModels]);
+
   const largeModelSelector = showModelSelector ? (
     <div ref={modelSelectorGroupRef} className="flex min-w-0 flex-col items-start gap-1">
       <ModelSelector
@@ -4224,22 +4250,25 @@ const effectiveModelIsAvailable = useMemo(() => (
         // 落库期间不再锁 trigger：锁住会让下拉整个打不开，体感就是"点了没
         // 反应"。并发落库由 onChange/restore 的 requestId 顶替收敛。
         disabled={modelSelectionRefreshPending}
-        defaultLabel="Auto"
+        // 定时任务会话显示任务 payload.model（引擎实际用的那个）：不给 defaultLabel
+        // 「Auto」、不给 auto 开关，也不允许手选 —— 手选只写 session.model_override，
+        // 对任务下一轮跑什么模型没有任何影响，能点就等于骗人。
+        defaultLabel={scheduledTaskModel ? undefined : 'Auto'}
         // 外面按钮与开关同源（都看用户意图 manualModelMode），不再看数据层派生的
         // autoModeActive：patch 没落地时那个值让开关和按钮互相打架。
-        value={manualModelMode
+        value={scheduledTaskModel ?? (manualModelMode
           ? agentModelIsInvalid && currentSession?.modelOverride
             ? { id: '__invalid__', name: currentSession.modelOverride.split('/').pop() || currentSession.modelOverride } as Model
             : effectiveSelectedModel
-          : null}
-        autoSwitch={{
+          : null)}
+        autoSwitch={scheduledTaskModel ? undefined : {
           // 开关显示「用户意图」，不是数据层派生的 autoModeActive：数据层要等
           // patch 落地才回 auto，而 patch 撞上引擎配置窗口会失败/延迟，用派生值
           // 会把开关锁死在 OFF —— 点了没反应就是"来回切换切不动"。
           on: !manualModelMode,
           onToggle: handleToggleAutoModelMode,
         }}
-        selectionDisabled={autoModeActive}
+        selectionDisabled={scheduledTaskModel ? true : autoModeActive}
         onChange={async (nextModel, meta: ModelSelectorChangeMeta) => {
           // 不再按 busy 丢弃手选：丢弃会让"下拉能打开、点了模型却没反应"，
           // 与开关的静默 return 是同一类病。并发落库由下面的 requestId 顶替
