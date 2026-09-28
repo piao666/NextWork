@@ -35,8 +35,13 @@ export type RoutingLedgerUpgrade = {
    * 'vision' = the turn carried image attachments and was moved onto an
    * image-capable model regardless of the text verdict (2026-09-22); the
    * tier field still records the judged tier, so stats reading `via` alone
-   * must not fold these into the judged-upgrade bucket. */
-  via: 'engine-route' | 'direct-route' | 'null-fallback' | 'vision';
+   * must not fold these into the judged-upgrade bucket.
+   * 'long-task-shape' = the local deterministic shape rule
+   * (isLongTaskShaped) overrode a NON-null verdict that said simple/medium
+   * (2026-09-28). Kept separate from 'null-fallback' on purpose: that one
+   * means "the classifier failed", this one means "the classifier answered
+   * and was overruled" — two different defects to fix. */
+  via: 'engine-route' | 'direct-route' | 'null-fallback' | 'vision' | 'long-task-shape';
 };
 
 export type RoutingLedgerEntry = {

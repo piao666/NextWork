@@ -7034,8 +7034,30 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       const nullInheritedTier = !classification && !tierClassifyRuleHit
         ? readLastRoutingVerdictBySession(sessionId).tier
         : null;
+      // 【硬规则 · 2026-09-28】长任务形态独立于分类器判决：命中即升档。
+      //
+      // 旧实现只在分类器**失败**（null）时拿它兜底，于是它被一个可能判错的 LLM
+      // 判决推翻。2026-09-26 05:52 台账实证（用户 09-28 报障"做了个超烂的 ppt，
+      // 根本没升"）：「帮我做一个ppt，关于新…」分类器 2373ms **正常返回**
+      // `writing:draft / simple` —— simple 直接掐死升档，整个 PPT 跑在
+      // qwen3.6-flash 上。可「做个…ppt」这条本地判定是确定性、0ms、不依赖模型的，
+      // 它的重量在交付物里而不在句子里（同一件事写长了就被判成
+      // agent:multi_step_planning/complex，09-21 台账），让分类器的 simple/medium
+      // 覆盖它没有道理。所以改成与分类结论**取并集**：命中即升。
+      //
+      // 只改这条判定的**位置**，不碰词表 —— 往词表加词是 0923（auto 档位）与 0924
+      // （生图技能）各踩一次的坑，只会把误判从一种句式搬到另一种。代价照实说：
+      // 「分析这份数据」这类不在词表里的重活仍不升档，那是 Phase 3
+      // （category → 榜单维度接线，见文件下方 6632 段）的活，不在本次范围。
+      const longTaskShapeHit = isLongTaskShaped(prompt);
       const nullTierFallback = !classification && !tierClassifyRuleHit
-        && (isLongTaskShaped(prompt) || nullInheritedTier === 'strong');
+        && (longTaskShapeHit || nullInheritedTier === 'strong');
+      /** 本轮最终要求的档位：分类判决、null 兜底、长任务硬规则三者取并集。 */
+      const wantsStrongTierForTurn = wantsStrongTier || nullTierFallback || longTaskShapeHit;
+      /** 升档来源，进台账（vision 路由优先级更高，见下面 upgradeTrail）。 */
+      const strongTierVia: 'engine-route' | 'null-fallback' | 'long-task-shape' = wantsStrongTier
+        ? 'engine-route'
+        : (!classification && !tierClassifyRuleHit ? 'null-fallback' : 'long-task-shape');
       // Upgrade target comes from the STRONG CHAIN HEAD (2026-09-21), no
       // longer the frozen DIRECT_STRONG_TIER_MODEL constant — a product
       // reorder of the chain now decides which model complex turns actually
@@ -7048,14 +7070,14 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       // becomes the vision model instead (resolved off the same chain order,
       // so it stays domestic-only and quality-ordered).
       const upgradeTarget = visionRouteModel ?? strongTierModel;
-      const upgradedToStrongTier = (wantsStrongTier || nullTierFallback)
+      const upgradedToStrongTier = wantsStrongTierForTurn
         && !!upgradeTarget
         && currentModel !== upgradeTarget;
       if (upgradedToStrongTier) {
         effectiveModel = upgradeTarget;
       }
       turnRouteSummary =
-        `tier=${(wantsStrongTier || nullTierFallback) ? 'strong' : 'default'} `
+        `tier=${wantsStrongTierForTurn ? 'strong' : 'default'} `
         + `upgraded=${upgradedToStrongTier} visionTarget=${visionRouteModel ?? 'none'}`;
       // Routing ledger W2/W3 (engine channel, 0913 decision A): the classify
       // outcome (success and null both) plus the upgrade record when this
@@ -7080,7 +7102,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         nullReason: classifyNullReason(classification, classifyTookMs, tierClassifyTimeoutMs),
         model: tierClassifyModel,
         tookMs: classifyTookMs,
-        tier: (wantsStrongTier || nullTierFallback) ? 'strong' : 'default',
+        tier: wantsStrongTierForTurn ? 'strong' : 'default',
         pinned: false,
         ruleId: tierClassifyRuleHit?.ruleId,
         upgradeTrail: upgradedToStrongTier
@@ -7090,15 +7112,16 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
               to: upgradeTarget,
               via: visionRouteModel && upgradeTarget === visionRouteModel
                 ? 'vision'
-                : (wantsStrongTier ? 'engine-route' : 'null-fallback'),
+                : strongTierVia,
             }]
           : undefined,
       });
       console.log(
         `[CoworkEngineRoute] classify session=${sessionId} ` +
         `result=${classification ? `${classification.category}/${classification.complexity}` : 'null'} ` +
-        `took=${classifyTookMs}ms tier=${(wantsStrongTier || nullTierFallback) ? 'strong' : 'default'}` +
+        `took=${classifyTookMs}ms tier=${wantsStrongTierForTurn ? 'strong' : 'default'}` +
         (nullTierFallback ? ' nullFallback→strong' : '') +
+        (longTaskShapeHit && !wantsStrongTier ? ` hardRule=${strongTierVia}` : '') +
         (tierClassifyRuleHit ? ` rule=${tierClassifyRuleHit.ruleId}` : ''),
       );
     }

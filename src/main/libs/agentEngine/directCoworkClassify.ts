@@ -67,7 +67,22 @@ complexity 枚举：simple（一句话可答）| medium（需组织知识但不�
 
 注意：翻译/总结/润色/简化不是 simple——复杂度取决于被处理的内容（翻译技术文档、总结长报告应判 medium 或更高）。simple 只用于打招呼、简单事实问答、单个短句翻译。
 
+判断「生成/制作/产出」类任务（做 PPT、写文档、做表格、生成报告、画图、做网页等）时，按「产出物的复杂度」定档，而不是按动作本身的轻重：一份完整的 PPT（多页、结构化、需排版）或一份正式文档/报告，默认 complex；只有产出物极其简单（一句话、一张图、一个极短片段）才可能降为 simple/medium。
+
 禁止输出分析过程，直接输出 JSON。`;
+
+/**
+ * 2026-09-28 算法侧补丁：新增「交付物重量」判据段（「判断『生成/制作/产出』类任务…」
+ * 那一段）。此前四档定义全是句子层面的（「一句话可答」「需组织知识」），唯一一条纠偏
+ * 只覆盖翻译/总结/润色/简化，漏掉「产出交付物」这一整类，于是「帮我做一个ppt」被判
+ * writing:draft / simple（2026-09-26 05:52 台账，2373ms 正常返回，不是超时）→ 不满足
+ * wantsStrongTier → 整个 PPT 跑在 qwen3.6-flash 上，产出质量崩。同一件事写成
+ * 「…写一份报告，并生成一个ppt」就被判 complex 升档（09-21 台账）—— 判据是句子长短，
+ * 不是任务重量。
+ * 客户端侧的兜底（长任务形态与分类判决取并集，见 openclawRuntimeAdapter.ts）不能替代
+ * 这里 —— 词表未扩，「出个周报」这类词表外的重活仍然不升档。
+ * 交接文档：docs/复杂度路由/0928-意图分类器提示词问题交接.md
+ */
 
 const VALID_COMPLEXITIES: readonly string[] = ['simple', 'medium', 'complex', 'reasoning'];
 /** Default classification window (ms) — callers re-export the resolved value
@@ -410,6 +425,15 @@ export async function classifyDirectComplexity(
       stream: true,
       temperature: 0,
       max_tokens: 1024,
+      // 2026-09-28 关思考：classify 只等一个 ~60 token 的 JSON，可两条腿都是思考
+      // 模型、思考文本还走 content 通道 —— 实测主腿 deepseek-v4-flash-0731 的完整
+      // JSON 要 8.8~12.1s（首 delta 只要 1.1s，探针按首 delta 记 latency，才显得
+      // 「1.1s 很快」）。2500ms 窗口必然在 JSON 到达前 abort → 每次 result=null →
+      // 升档其实全靠 null-fallback 兜着。加本字段后实测 1.0~1.6s。
+      // 认不出该字段的网关会静默忽略（doubao 两条腿实测如此，未报 400），行为退回
+      // 改动前，不倒退。要观测思考原文可用 env COWORK_DIRECT_CLASSIFY_EXTRA_BODY
+      // 传 enable_thinking:true 覆盖（env 在后展开，优先级更高）。
+      enable_thinking: false,
       ...(options.extraBody ?? {}),
       messages: [
         { role: 'system', content: CLASSIFY_PROMPT },

@@ -7033,10 +7033,16 @@ if (!gotTheLock) {
         availableModelIds: getAutoFailoverAvailableModelIds(),
       });
       const complexity = race.classification?.complexity;
-      if (complexity) {
-        return complexity === 'complex' || complexity === 'reasoning' ? 'strong' : 'default';
+      if (complexity === 'complex' || complexity === 'reasoning') {
+        return 'strong';
       }
-      return isLongTaskShaped(trimmed) ? 'strong' : null;
+      // 【硬规则 · 2026-09-28】与对话侧同构（见 openclawRuntimeAdapter 的
+      // longTaskShapeHit 段）：长任务形态覆盖 simple/medium 判决 —— 任务内容是
+      // 「做个ppt」时，按句子长短判出来的 simple 不该把定时任务钉在 default 档。
+      if (isLongTaskShaped(trimmed)) {
+        return 'strong';
+      }
+      return complexity ? 'default' : null;
     } catch {
       return null;
     }
@@ -12593,7 +12599,7 @@ if (sessionAgentId !== 'main') {
         || resolveDefaultAgentModelRef();
       const userPickedModel = Boolean(requestModelOverride) && requestModelOverride !== agentDefaultModelRef;
       let directRouteUpgraded = false;
-      let directRouteVia: 'direct-route' | 'null-fallback' = 'direct-route';
+      let directRouteVia: 'direct-route' | 'null-fallback' | 'long-task-shape' = 'direct-route';
       if (routeTierEnabled && !userPickedModel) {
         const wantsStrongTier = classification !== null
           && (classification.complexity === 'complex' || classification.complexity === 'reasoning');
@@ -12611,19 +12617,26 @@ if (sessionAgentId !== 'main') {
         const nullInheritedTier = !classification && !classifyRuleHit
           ? readLastRoutingVerdictBySession(sessionId).tier
           : null;
+        // 【硬规则 · 2026-09-28】长任务形态与分类结论取并集，命中即升档 ——
+        // 与引擎侧同构（详见 openclawRuntimeAdapter 的 longTaskShapeHit 段：
+        // 分类器正常返回 writing:draft/simple 掐死 PPT 升档的 09-26 台账实证）。
+        const longTaskShapeHit = isLongTaskShaped(prompt);
         const nullTierFallback = !classification && !classifyRuleHit
-          && (isLongTaskShaped(prompt) || nullInheritedTier === 'strong');
+          && (longTaskShapeHit || nullInheritedTier === 'strong');
+        const wantsStrongTierForTurn = wantsStrongTier || nullTierFallback || longTaskShapeHit;
         if (
-          (wantsStrongTier || nullTierFallback)
+          wantsStrongTierForTurn
           && !!strongTierModel
           && modelId !== strongTierModel
         ) {
           turnModelId = strongTierModel;
           directRouteUpgraded = true;
           if (nullTierFallback) directRouteVia = 'null-fallback';
+          else if (!wantsStrongTier) directRouteVia = 'long-task-shape';
           console.log(
             `[CoworkDirect] route #${requestId} session=${sessionId} ` +
             `${wantsStrongTier ? classification?.complexity : 'null'}${nullTierFallback ? ' nullFallback→strong' : ''}` +
+            (longTaskShapeHit && !wantsStrongTier ? ` hardRule=${directRouteVia}` : '') +
             ` → strong tier ${strongTierModel}`,
           );
         }

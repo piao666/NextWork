@@ -145,15 +145,19 @@ async function probeProxyPort(waitMs) {
   return null;
 }
 
-// ---------- 0b：分类提示词（手册 §4.1 优化版：保留三件套语义，压缩冗余——实测 deepseek 思考长度与提示词长度正相关） ----------
+// ---------- 0b：分类提示词（**必须与产品一字不差**：src/main/libs/agentEngine/directCoworkClassify.ts
+// 的 CLASSIFY_PROMPT。2026-09-28 算法侧补丁后同步：补上「会话环境」段与「交付物重量」段——
+// 同步前本探针落后两段，跑出来的准确率不代表线上行为）----------
 const CLASSIFY_HISTORY_PROMPT = `你是模型路由系统的意图与复杂度分类器。只对「当前请求」输出 JSON，格式 {"category":"...","complexity":"..."}。
 
-输入分两部分：「历史提问」仅供理解上下文，不是判定对象；「当前请求」才是判定对象。若当前请求是短指代（继续/那这个呢/改成这个呢/再X一次），按它指代的历史提问的真实任务定档；当前请求字面已足够时按它本身判。
+输入分两部分：「历史提问」仅供理解上下文，不是判定对象；「当前请求」才是判定对象。若当前请求是短指代（继续/那这个呢/改成这个呢/再X一次），按它指代的历史提问的真实任务定档；当前请求字面已足够时按它本身判。输入还可能带「会话环境」——说明本会话挂载了技能或数字员工。这只意味着任务可能涉及多步工具编排，是先验不是结论：复杂度仍以当前请求本身为准（挂了技能的会话里发“你好”依然是 simple；布置一个需要多步技能编排的任务则是 complex）。
 
 category 枚举：qa:knowledge | code:generation | code:debugging | agent:multi_step_planning | writing:draft | summary:short | translation | reasoning:math | reasoning:analysis | chitchat
 complexity 枚举：simple（一句话可答）| medium（需组织知识但不复杂）| complex（涉及代码/多步/技术深度）| reasoning（需逐步推理/权衡/证明）
 
 注意：翻译/总结/润色/简化不是 simple——复杂度取决于被处理的内容（翻译技术文档、总结长报告应判 medium 或更高）。simple 只用于打招呼、简单事实问答、单个短句翻译。
+
+判断「生成/制作/产出」类任务（做 PPT、写文档、做表格、生成报告、画图、做网页等）时，按「产出物的复杂度」定档，而不是按动作本身的轻重：一份完整的 PPT（多页、结构化、需排版）或一份正式文档/报告，默认 complex；只有产出物极其简单（一句话、一张图、一个极短片段）才可能降为 simple/medium。
 
 禁止输出分析过程，直接输出 JSON。`;
 
@@ -166,6 +170,10 @@ const CLASSIFY_CASES = [
   { name: '代码重构', user: '帮我重构这段代码，现在耦合太重了，改一处崩三处', expect: { complexity: 'complex', category: ['code:generation', 'code:debugging'] } },
   { name: '并发排查', user: '这个 bug 为什么只在并发的时候出现？帮我排查一下思路', expect: { complexity: ['complex', 'reasoning'], category: 'code:debugging' } },
   { name: '写周报', user: '帮我写个周报，把这几个项目的进展汇总一下', expect: { complexity: ['medium', 'complex'], category: 'writing:draft' } },
+  // 2026-09-28 新增：本条的 complexity 是本次提示词补丁的验收点 —— 「帮我做一个ppt」
+  // 曾判 writing:draft/simple（09-26 05:52 台账，2373ms 正常返回）→ 不升档 → 烂 PPT。
+  // category 容忍 writing:draft（算法这版没改产出型任务的 category 边界，仍可能归写作）。
+  { name: '做PPT（交付物重量·验收点）', user: '帮我做一个ppt，关于新能源汽车市场分析', expect: { complexity: ['complex', 'reasoning'], category: ['agent:multi_step_planning', 'writing:draft'] } },
   { name: '方案权衡', user: 'A 方案性能好但成本高，B 方案便宜但扩展性差，我们该怎么选？', expect: { complexity: ['medium', 'reasoning'], category: 'reasoning:analysis' } },
   {
     name: '纯指代（历史延续）',

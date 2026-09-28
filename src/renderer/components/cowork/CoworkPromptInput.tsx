@@ -320,6 +320,33 @@ const isImageMimeType = (mimeType: string): boolean => {
   return mimeType.startsWith('image/');
 };
 
+/**
+ * PDF 走多模态的桥（2026-09-28）。
+ *
+ * 为什么不直接把 PDF 当附件塞给引擎：引擎确实认 `application/pdf`（归 document 类、
+ * 上限 100MB），但 document 附件会被 `hydrationSuppressed` —— 模型只拿到
+ * `media://inbound/<id>` 路径，正文里那条 `[media attached: ...]` 被删掉；核心又
+ * **不带 PDF 抽取器**（要靠插件的 `contracts.documentExtractors`，环境里一个都没有，
+ * 真走到那步报 `PDF extraction disabled or unavailable`）。所以那条路是死路：不报错，
+ * 但模型看不到内容。
+ *
+ * 唯一可行 = 客户端把 PDF 渲成图片，借既有的 image 通道送过去（引擎 image 分支、
+ * vision 路由 `turnImageCount>0` 都已存在）。渲图能力是现成的：
+ * `DialogIpc.GenerateThumbnail` → LibraryThumbnailService → `renderPdf`（内部走
+ * pdfjs），返回 `data:image/png;base64,…`，形状与 readFileAsDataUrl 一致，
+ * 所以调用点可以无差别处理。
+ *
+ * 只渲首页：多页 PDF 的取舍留到链路跑通后再定。
+ */
+const isPdfFilePath = (filePath: string): boolean =>
+  filePath.toLowerCase().endsWith('.pdf');
+
+const readPdfAsImageDataUrl = (filePath: string) =>
+  window.electron.dialog.generateThumbnail({
+    filePath,
+    requestId: `cowork-pdf-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+  });
+
 const extractBase64FromDataUrl = (dataUrl: string): { mimeType: string; base64Data: string } | null => {
   const match = /^data:(.+);base64,(.*)$/.exec(dataUrl);
   if (!match) return null;
@@ -3382,9 +3409,13 @@ const effectiveModelIsAvailable = useMemo(() => (
       }
 
       // Check if this is an image file and model supports images
-      const fileIsImage = nativePath
+      // PDF 也算「能走视觉通道的附件」——见 isPdfFilePath 注释。
+      const fileIsPdf = nativePath
+        ? isPdfFilePath(nativePath)
+        : file.type === 'application/pdf';
+      const fileIsImage = fileIsPdf || (nativePath
         ? isImagePath(nativePath)
-        : isImageMimeType(file.type);
+        : isImageMimeType(file.type));
 
       console.log('[CoworkPromptInput] handleIncomingFiles: processing file', {
         name: file.name,
@@ -3400,9 +3431,12 @@ const effectiveModelIsAvailable = useMemo(() => (
       if (fileIsImage) {
         if (modelSupportsImage) {
           // For images on vision-capable models, read as data URL
+          // PDF：改走缩略图管道渲成 PNG（见 isPdfFilePath 注释）。
           if (nativePath) {
             try {
-              const result = await window.electron.dialog.readFileAsDataUrl(nativePath);
+              const result = fileIsPdf
+                ? await readPdfAsImageDataUrl(nativePath)
+                : await window.electron.dialog.readFileAsDataUrl(nativePath);
               if (result.success && result.dataUrl) {
                 console.log('[CoworkPromptInput] handleIncomingFiles: native image read OK', { nativePath, dataUrlLength: result.dataUrl.length });
                 addAttachment(nativePath, { isImage: true, dataUrl: result.dataUrl });
@@ -3500,10 +3534,14 @@ const effectiveModelIsAvailable = useMemo(() => (
       }
       let hasImageWithoutVision = false;
       for (const filePath of result.paths) {
-        if (isImagePath(filePath)) {
+        // PDF 同 handleIncomingFiles：渲成 PNG 走视觉通道（见 isPdfFilePath 注释）。
+        const filePathIsPdf = isPdfFilePath(filePath);
+        if (filePathIsPdf || isImagePath(filePath)) {
           if (modelSupportsImage) {
             try {
-              const readResult = await window.electron.dialog.readFileAsDataUrl(filePath);
+              const readResult = filePathIsPdf
+                ? await readPdfAsImageDataUrl(filePath)
+                : await window.electron.dialog.readFileAsDataUrl(filePath);
               if (readResult.success && readResult.dataUrl) {
                 console.debug('[CoworkPromptInput] handleAddFile: image read OK', {
                   dataUrlLength: readResult.dataUrl.length,
