@@ -10,6 +10,7 @@ const { spawnSync } = require('child_process');
 const asar = require('@electron/asar');
 const { OPENCLAW_BUNDLE_ASSET_TARGETS } = require('./openclaw-bundle-assets.cjs');
 const { ensurePortablePythonRuntime, checkRuntimeHealth } = require('./setup-python-runtime.js');
+const { ensurePortableGit, checkPortableGitHealth } = require('./setup-mingit.js');
 const { syncLocalOpenClawExtensions } = require('./sync-local-openclaw-extensions.cjs');
 const { packMultipleSources } = require('./pack-openclaw-tar.cjs');
 const { DIST_DIFFS_EXTENSION_DIR, DIST_EXTENSIONS_DIR, summarizeGatewayAsarEntries } = require('./openclaw-runtime-packaging.cjs');
@@ -1005,6 +1006,9 @@ async function beforePack(context) {
     return;
   }
 
+  console.log('[electron-builder-hooks] Windows target detected, ensuring PortableGit is prepared...');
+  await ensurePortableGit({ required: true });
+
   console.log('[electron-builder-hooks] Windows target detected, ensuring portable Python runtime is prepared...');
   await ensurePortablePythonRuntime({ required: true });
   const runtimeRoot = path.join(__dirname, '..', 'resources', 'python-win');
@@ -1020,6 +1024,27 @@ async function beforePack(context) {
 
 async function afterPack(context) {
   if (isWindowsTarget(context)) {
+    const packagedPortableGitRoot = path.join(context.appOutDir, 'resources', 'mingit');
+    const packagedBash = findPackagedBash(context.appOutDir);
+    if (!packagedBash) {
+      throw new Error(
+        '[electron-builder-hooks] Windows package is missing PortableGit bash.exe. '
+        + `Expected ${path.join(packagedPortableGitRoot, 'bin', 'bash.exe')} `
+        + `or ${path.join(packagedPortableGitRoot, 'usr', 'bin', 'bash.exe')}.`
+      );
+    }
+    verifyPackagedPortableGitRuntimeDirs(context.appOutDir);
+    const packagedPortableGitHealth = checkPortableGitHealth(packagedPortableGitRoot, {
+      execute: process.platform === 'win32',
+    });
+    if (!packagedPortableGitHealth.ok) {
+      throw new Error(
+        '[electron-builder-hooks] Packaged PortableGit health check failed. '
+        + packagedPortableGitHealth.reason
+      );
+    }
+    console.log(`[electron-builder-hooks] Verified packaged PortableGit health: ${packagedBash}`);
+
     // afterPack runs after extraResources are in place and before the NSIS
     // targets archive appOutDir, so the sizes measured here are exactly what
     // the installer will stage at install time.

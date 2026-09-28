@@ -109,12 +109,92 @@ function findPortableGitBash(baseDir = OUTPUT_DIR) {
   ];
 
   for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) {
+    if (isNonEmptyFile(candidate)) {
       return candidate;
     }
   }
 
   return null;
+}
+
+function checkPortableGitHealth(baseDir = OUTPUT_DIR, options = {}) {
+  const execute = options.execute ?? process.platform === 'win32';
+  const bashPath = findPortableGitBash(baseDir);
+  const cygpathPath = path.join(baseDir, 'usr', 'bin', 'cygpath.exe');
+  const gitCandidates = [
+    path.join(baseDir, 'cmd', 'git.exe'),
+    path.join(baseDir, 'bin', 'git.exe'),
+  ];
+  const gitPath = gitCandidates.find(isNonEmptyFile) || null;
+  const missing = [];
+
+  if (!bashPath) {
+    missing.push(path.join(baseDir, 'bin', 'bash.exe') + ' or ' + path.join(baseDir, 'usr', 'bin', 'bash.exe'));
+  }
+  if (!isNonEmptyFile(cygpathPath)) {
+    missing.push(cygpathPath);
+  }
+  if (!gitPath) {
+    missing.push(gitCandidates.join(' or '));
+  }
+
+  if (missing.length > 0) {
+    return { ok: false, bashPath, gitPath, cygpathPath, missing, reason: `Missing required files: ${missing.join(', ')}` };
+  }
+
+  if (!execute) {
+    return { ok: true, bashPath, gitPath, cygpathPath, missing: [] };
+  }
+
+  const healthEnv = { ...process.env };
+  const pathKeys = Object.keys(healthEnv).filter((key) => key.toUpperCase() === 'PATH');
+  const inheritedPath = pathKeys.map((key) => healthEnv[key]).filter(Boolean).join(path.delimiter);
+  for (const key of pathKeys) delete healthEnv[key];
+  healthEnv.PATH = [
+    path.join(baseDir, 'cmd'),
+    path.join(baseDir, 'bin'),
+    path.join(baseDir, 'usr', 'bin'),
+    inheritedPath,
+  ].filter(Boolean).join(path.delimiter);
+  healthEnv.SYSTEMROOT = process.env.SYSTEMROOT || process.env.SystemRoot || 'C:\\Windows';
+  healthEnv.HOME = process.env.HOME || process.env.USERPROFILE || '';
+  const bashResult = spawnSync(bashPath, ['-c', 'cygpath -u "C:\\\\Windows"'], {
+    encoding: 'utf8',
+    timeout: 15_000,
+    windowsHide: true,
+    env: healthEnv,
+  });
+  const bashOutput = `${bashResult.stdout || ''}${bashResult.stderr || ''}`.trim();
+  if (bashResult.error || bashResult.status !== 0 || !/^\/c\/Windows\/?$/i.test(String(bashResult.stdout || '').trim())) {
+    return {
+      ok: false,
+      bashPath,
+      gitPath,
+      cygpathPath,
+      missing: [],
+      reason: `Git Bash cygpath health check failed (status=${String(bashResult.status)}, output=${bashOutput || '(empty)'}, error=${bashResult.error?.message || '(none)'})`,
+    };
+  }
+
+  const gitResult = spawnSync(gitPath, ['--version'], {
+    encoding: 'utf8',
+    timeout: 15_000,
+    windowsHide: true,
+    env: healthEnv,
+  });
+  const gitOutput = `${gitResult.stdout || ''}${gitResult.stderr || ''}`.trim();
+  if (gitResult.error || gitResult.status !== 0 || !/^git version\s+/i.test(String(gitResult.stdout || '').trim())) {
+    return {
+      ok: false,
+      bashPath,
+      gitPath,
+      cygpathPath,
+      missing: [],
+      reason: `PortableGit health check failed (status=${String(gitResult.status)}, output=${gitOutput || '(empty)'}, error=${gitResult.error?.message || '(none)'})`,
+    };
+  }
+
+  return { ok: true, bashPath, gitPath, cygpathPath, missing: [] };
 }
 
 async function downloadArchive(url, destination) {
@@ -256,11 +336,14 @@ async function ensurePortableGit(options = {}) {
     return { ok: true, skipped: true, bashPath: null };
   }
 
-  const existingBash = findPortableGitBash();
-  if (existingBash) {
+  const existingHealth = checkPortableGitHealth();
+  if (existingHealth.ok) {
     ensurePortableGitRuntimeDirs(required);
-    console.log(`[setup-mingit] PortableGit already prepared: ${existingBash}`);
-    return { ok: true, skipped: false, bashPath: existingBash };
+    console.log(`[setup-mingit] PortableGit already prepared and healthy: ${existingHealth.bashPath}`);
+    return { ok: true, skipped: false, bashPath: existingHealth.bashPath, gitPath: existingHealth.gitPath };
+  }
+  if (fs.existsSync(OUTPUT_DIR)) {
+    console.warn(`[setup-mingit] Existing PortableGit is incomplete or unhealthy; rebuilding it. Reason: ${existingHealth.reason}`);
   }
 
   const archive = await resolveArchive(required);
@@ -269,22 +352,20 @@ async function ensurePortableGit(options = {}) {
   }
 
   extractArchive(archive.archivePath);
-  const resolvedBash = findPortableGitBash();
-  if (!resolvedBash) {
-    throw new Error(
-      'PortableGit extraction finished but bash.exe is missing. '
-      + `Checked: ${path.join(OUTPUT_DIR, 'bin', 'bash.exe')} and ${path.join(OUTPUT_DIR, 'usr', 'bin', 'bash.exe')}`
-    );
-  }
-
   ensurePortableGitRuntimeDirs(required);
   pruneUnneededFiles();
 
+  const finalHealth = checkPortableGitHealth();
+  if (!finalHealth.ok) {
+    throw new Error(`PortableGit extraction finished but health check failed. ${finalHealth.reason}`);
+  }
+
   const finalSize = getDirSize(OUTPUT_DIR);
-  console.log(`[setup-mingit] PortableGit ready: ${resolvedBash}`);
+  console.log(`[setup-mingit] PortableGit ready: ${finalHealth.bashPath}`);
+  console.log(`[setup-mingit] PortableGit executable ready: ${finalHealth.gitPath}`);
   console.log(`[setup-mingit] Total size: ~${(finalSize / 1024 / 1024).toFixed(1)} MB`);
 
-  return { ok: true, skipped: false, bashPath: resolvedBash };
+  return { ok: true, skipped: false, bashPath: finalHealth.bashPath, gitPath: finalHealth.gitPath };
 }
 
 async function main() {
@@ -302,4 +383,5 @@ if (require.main === module) {
 module.exports = {
   ensurePortableGit,
   findPortableGitBash,
+  checkPortableGitHealth,
 };

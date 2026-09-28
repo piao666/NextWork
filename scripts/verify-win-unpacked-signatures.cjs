@@ -4,10 +4,20 @@ const { execFileSync } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { checkPortableGitHealth } = require('./setup-mingit.js');
 
 const repoRoot = path.join(__dirname, '..');
 const unpackedDir = path.join(repoRoot, 'release', 'win-unpacked');
 const productExe = 'NextWork.exe';
+const portableGitRoot = path.join(unpackedDir, 'resources', 'mingit');
+const portableGitBashCandidates = [
+  path.join(portableGitRoot, 'bin', 'bash.exe'),
+  path.join(portableGitRoot, 'usr', 'bin', 'bash.exe'),
+];
+const portableGitRuntimeDirs = [
+  path.join(unpackedDir, 'resources', 'mingit', 'dev', 'shm'),
+  path.join(unpackedDir, 'resources', 'mingit', 'dev', 'mqueue'),
+];
 
 function fail(message) {
   console.error(`[VerifyWinSign] ${message}`);
@@ -66,6 +76,29 @@ if (process.platform !== 'win32') {
 if (!fs.existsSync(unpackedDir)) {
   fail(`missing ${path.relative(repoRoot, unpackedDir)}. Run npm run dist:win:unpacked first.`);
 }
+
+const portableGitBash = portableGitBashCandidates.find((candidate) => fs.existsSync(candidate));
+if (!portableGitBash) {
+  fail(
+    'win-unpacked is missing PortableGit bash.exe. Expected one of: '
+    + portableGitBashCandidates.map((candidate) => path.relative(repoRoot, candidate)).join(', ')
+    + '. Run npm run dist:win:unpacked again before signing.'
+  );
+}
+
+const missingPortableGitRuntimeDirs = portableGitRuntimeDirs.filter((dir) => !fs.existsSync(dir));
+if (missingPortableGitRuntimeDirs.length > 0) {
+  fail(
+    'win-unpacked is missing PortableGit runtime directories: '
+    + missingPortableGitRuntimeDirs.map((dir) => path.relative(repoRoot, dir)).join(', ')
+    + '. Run npm run dist:win:unpacked again before signing.'
+  );
+}
+const portableGitHealth = checkPortableGitHealth(portableGitRoot, { execute: true });
+if (!portableGitHealth.ok) {
+  fail(`win-unpacked PortableGit health check failed: ${portableGitHealth.reason}`);
+}
+console.log(`[VerifyWinSign] verified packaged PortableGit health: ${path.relative(repoRoot, portableGitBash)}.`);
 
 const binaries = collectBinaries(unpackedDir);
 if (binaries.length === 0) {
