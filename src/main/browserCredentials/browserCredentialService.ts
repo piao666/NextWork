@@ -241,6 +241,30 @@ export class BrowserCredentialService {
       .run(ownerKey, LOCAL_ACCOUNT_OWNER_KEY).changes;
   }
 
+  /**
+   * 把 fromKey 名下的凭据改挂到 toKey —— 账号归属键口径升级时的搬家，与
+   * SqliteStore.reassignAccountDataOwner 同一个起因与语义（见那里的注释）。
+   *
+   * 表上有 UNIQUE(owner_account_key, origin, username COLLATE NOCASE)：目标键下已有
+   * 同 origin 同用户名的凭据时用 OR IGNORE 跳过（保留目标侧现值），源行留在旧键、
+   * 不再被任何账号读到 —— 宁可少搬一条，也不覆盖或抛错。
+   */
+  reassignCredentials(fromKey: string, toKey: string): number {
+    const from = fromKey?.trim();
+    const to = toKey?.trim();
+    if (!from || !to || from === to) return 0;
+    if (from === LOCAL_ACCOUNT_OWNER_KEY || to === LOCAL_ACCOUNT_OWNER_KEY) return 0;
+    this.ensureTable();
+    try {
+      return this.db
+        .prepare('UPDATE OR IGNORE browser_credentials SET owner_account_key = ? WHERE owner_account_key = ?')
+        .run(to, from).changes;
+    } catch (error) {
+      console.warn('[AccountIsolation] failed to reassign browser credentials:', error);
+      return 0;
+    }
+  }
+
   private assertAvailable(): void {
     const availability = this.getAvailability();
     if (!availability.available) {

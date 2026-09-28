@@ -235,6 +235,8 @@ export const useAgentSidebarState = ({
   const currentAgentId = useSelector((state: RootState) => state.agent.currentAgentId);
   const currentSessionId = useSelector(selectCurrentSessionId);
   const sessions = useSelector(selectCoworkSessions);
+  // 换账号：桶里装的全是上一个账号的会话摘要，必须整体丢掉再重拉（见下面的重置 effect）。
+  const accountGeneration = useSelector((state: RootState) => state.auth.accountGeneration);
   const completedUnreadSessionIds = useSelector(selectCompletedUnreadSessionIds);
   const pendingPermissionSessionIds = useSelector(selectPendingPermissionSessionIds);
 
@@ -252,6 +254,8 @@ export const useAgentSidebarState = ({
   const activeAgentIdsRef = useRef(new Set<string>());
   const loggedScheduledMarkerSignatureByAgentIdRef = useRef(new Map<string, string>());
   const initializedDefaultExpansionRef = useRef(false);
+  /** 上一次已应用的账号代号；初值即当前值，避免挂载时白清一次桶。 */
+  const appliedAccountGenerationRef = useRef(accountGeneration);
   /**
    * Latest committed sidebar state, readable from callbacks that must not
    * re-create on every render (task deletion needs it to pick the reload depth).
@@ -487,12 +491,43 @@ export const useAgentSidebarState = ({
     });
   }, [loadAgentTasks]);
 
+  /**
+   * 换账号时把会话桶整体丢掉，再让下面的首载 effect 重拉。
+   *
+   * 桶只有两条更新路径：offset=0 的 replace 加载，和从 redux 增量 merge；
+   * 而 mergeSessions 只增不删、下面那个 redux 同步 effect 也只插不移除。
+   * 于是首载 effect 的 `loadedAgentIdsRef` 短路就成了漏洞：换账号后 agentId
+   * 还是那几个，既不重拉、也没人把旧账号的摘要移走，上一个账号的会话会一直
+   * 挂在侧边栏上（2026-09-27 用户实测：切到 account:157 后仍看得见
+   * account:5 的「你好」，以及登出窗口期写下的 owner='local' 的 [定时] 会话）。
+   *
+   * 这两个 effect 在同一个 commit 里按声明顺序执行：先清桶与 loadedAgentIdsRef，
+   * 首载 effect 随即对每个 agent 走 replace 重拉 —— 顺序不能调换。
+   */
+  useEffect(() => {
+    if (appliedAccountGenerationRef.current === accountGeneration) return;
+    appliedAccountGenerationRef.current = accountGeneration;
+    loadedAgentIdsRef.current.clear();
+    loggedScheduledMarkerSignatureByAgentIdRef.current.clear();
+    latestTaskPreviewsRef.current = {};
+    latestVisibleTaskLimitRef.current = {};
+    setTaskPreviewsByAgentId({});
+    setHasMoreTasksByAgentId({});
+    setFailedAgentIds([]);
+    // 可见条数是「该 agent 桶展开到第几条」，跟着桶一起重置，否则新桶会被
+    // 上一个账号留下的深度带偏（桶里只有 3 条却按 10 条展开）。
+    setVisibleTaskLimitByAgentId({});
+  }, [accountGeneration]);
+
   useEffect(() => {
     sortedEnabledAgents.forEach((agent) => {
       if (loadedAgentIdsRef.current.has(agent.id)) return;
       void loadAgentTasks(agent.id, { replace: true });
     });
-  }, [loadAgentTasks, sortedEnabledAgents]);
+    // accountGeneration 必须在这里：换账号时 sortedEnabledAgents 很可能一字未变
+    // （数字员工列表重拉甚至可能失败），只清 ref 不会让这个 effect 重跑，
+    // 结果就是清了桶却没人重拉 —— 侧边栏空白。
+  }, [loadAgentTasks, sortedEnabledAgents, accountGeneration]);
 
   useEffect(() => {
     const activeAgentIds = new Set(enabledAgents.map((agent) => agent.id));

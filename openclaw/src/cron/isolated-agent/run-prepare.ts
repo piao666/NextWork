@@ -53,6 +53,7 @@ import {
   appendCronUnattendedRunPreamble,
   resolveCronAuthSelection,
   loadCronExternalContentRuntime,
+  loadCronRecentHistoryRuntime,
   loadSessionAccessorRuntime,
   resolveCronAgentTurnMessage,
   retireRolledCronSessionMcpRuntime,
@@ -557,6 +558,18 @@ export async function prepareCronRunContext(params: {
     } else {
       commandBody = `${base}\n${timeLine}`.trim();
     }
+    // isolated 的 run 每轮都是全新会话，模型看不到自己上一轮说了什么 —— 「每天给
+    // 我 3 个成语」这类任务因此总在重复同一批高频条目。这里把该任务最近几轮真实
+    // 发出过的内容接回本轮 prompt（数据源是引擎 run history 的 summary，见
+    // run-recent-history.runtime.ts）。只对 isolated 注入：current 与
+    // session:<key> 目标本来就有可读的会话上下文，再塞一份历史只会白占预算。
+    if (input.job.sessionTarget === "isolated") {
+      const { buildRecentRunHistoryBlock } = await loadCronRecentHistoryRuntime();
+      const recentRuns = buildRecentRunHistoryBlock(input.job.id);
+      if (recentRuns) {
+        commandBody = `${commandBody}\n\n${recentRuns}`;
+      }
+    }
     commandBody = appendCronUnattendedRunPreamble(commandBody, {
       externalHook: isExternalHook,
       // 只有 deliver=announce 才算「投递」；none / webhook 的运行结果都不会自动
@@ -620,34 +633,63 @@ export async function prepareCronRunContext(params: {
       authProfileId,
       authProfileIdSource: authSelection?.source,
     };
-    preparedModelRuntimeLease = await acquireAgentRunPreparedModelRuntime(
-      {
-        // Embedded execution borrows this exact per-agent config projection.
-        // Keep the published generation pinned without dropping cron's defaults.
-        config: cfgWithAgentDefaults,
-        agentId,
-        agentDir,
-        workspaceDir,
-        allowGatewaySubagentBinding: true,
-        runtimePluginSelections: runtimePluginCandidates.map((candidate) => {
-          const runtime = resolveSessionRuntimeOverrideForProvider({
-            provider: candidate.provider,
-            entry: cronSession.sessionEntry,
-            cfg: cfgWithAgentDefaults,
-          });
-          return runtime
-            ? { provider: candidate.provider, modelId: candidate.model, runtime, agentId }
-            : { provider: candidate.provider, modelId: candidate.model, agentId };
-        }),
-      },
-      {
+    // Lease admission input, shared by the first attempt and the generation-retry below.
+    // Typed from the callee so the conditional runtimePluginSelections shape stays exact.
+    const leaseInput: Parameters<typeof acquireAgentRunPreparedModelRuntime>[0] = {
+      // Embedded execution borrows this exact per-agent config projection.
+      // Keep the published generation pinned without dropping cron's defaults.
+      config: cfgWithAgentDefaults,
+      agentId,
+      agentDir,
+      workspaceDir,
+      allowGatewaySubagentBinding: true,
+      runtimePluginSelections: runtimePluginCandidates.map((candidate) => {
+        const runtime = resolveSessionRuntimeOverrideForProvider({
+          provider: candidate.provider,
+          entry: cronSession.sessionEntry,
+          cfg: cfgWithAgentDefaults,
+        });
+        return runtime
+          ? { provider: candidate.provider, modelId: candidate.model, runtime, agentId }
+          : { provider: candidate.provider, modelId: candidate.model, agentId };
+      }),
+    };
+    try {
+      preparedModelRuntimeLease = await acquireAgentRunPreparedModelRuntime(leaseInput, {
         catalogMode: "static",
         ...(publishedRuntime
           ? { pluginGeneration: publishedRuntime.pluginGeneration }
           : { pluginMetadataSnapshot: modelOwner.metadataSnapshot }),
         abortSignal: input.abortSignal ?? input.signal,
-      },
-    );
+      });
+    } catch (error) {
+      // publishedRuntime.pluginGeneration is the snapshot taken at the top of this function;
+      // several hundred lines of preparation (model / session / tool-policy resolution) run
+      // between that read and this admission, and one config sync, plugin install/removal or
+      // engine reload inside that window replaces the plugin generation. Admitting with the
+      // stale generation is then refused by design — a historic generation must never publish
+      // over the configured owner. Observed 2026-09-27: 21:36:10
+      // syncOpenClawConfig reason=server-models-updated, 21:36:12 the run started, 21:36:16
+      // this error surfaced.
+      // Nothing can be stale when no snapshot was read, so rethrow as-is — a retry would only
+      // repeat the identical path.
+      if (!(error instanceof PreparedModelRuntimeOwnerNotPublishedError) || !publishedRuntime) {
+        throw error;
+      }
+      // Retry once WITHOUT the pinned generation: lease admission then rebinds to whatever the
+      // configured owner currently is (the !options.pluginGeneration branch in
+      // prepared-model-runtime-lease.ts), mirroring the engine's own fallback in
+      // prepared-model-catalog.ts. A single retry: it succeeds once the replacement has
+      // committed, and fails honestly while one is still in flight — no waiting, no loop.
+      logWarn(
+        `[cron:${input.job.id}] prepared model runtime generation was superseded during preparation; retrying lease admission against the current configured owner.`,
+      );
+      preparedModelRuntimeLease = await acquireAgentRunPreparedModelRuntime(leaseInput, {
+        catalogMode: "static",
+        pluginMetadataSnapshot: modelOwner.metadataSnapshot,
+        abortSignal: input.abortSignal ?? input.signal,
+      });
+    }
     const runContinuationSession = usesExactRunSession
       ? createCronRunContinuationSession({
           cronSession,

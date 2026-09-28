@@ -15,6 +15,7 @@ import LazyRenderTurn from './LazyRenderTurn';
 import {
   buildConversationTurns,
   buildDisplayItems,
+  dropDuplicateCronRunPrompts,
 } from './messageDisplayUtils';
 import UserMessageItem from './UserMessageItem';
 
@@ -63,7 +64,10 @@ const ConversationTurnsView: React.FC<ConversationTurnsViewProps> = ({
   headerAgent = null,
   renderTurnWrapper,
 }) => {
-  const displayItems = useMemo(() => buildDisplayItems(messages), [messages]);
+  const displayItems = useMemo(
+    () => buildDisplayItems(dropDuplicateCronRunPrompts(messages)),
+    [messages],
+  );
   const turns = useMemo(() => buildConversationTurns(displayItems), [displayItems]);
 
   if (turns.length === 0) {

@@ -31,10 +31,27 @@ export const parseOpenClawCronSessionKey = (
 
   const agentId = agentMatch[1];
   const scheduledTaskId = agentMatch[2];
+  // cacheKey 是「同一个 job 的身份」，只认 scheduledTaskId —— 刻意不含 agentId，
+  // 也不含 runId。引擎对同一个 job 会同时用两种写法广播事件：
+  //
+  //   cron:<jobId>                             （legacy，finish/settle 路径实测在用）
+  //   agent:<agentId>:cron:<jobId>:run:<runId> （agent 事件流）
+  //
+  // 以前这里按写法分开缓存，于是同一个 job 拿到两个 cacheKey、两套绑定、两个本地
+  // 会话。IM 播报的归属判定只在新写法那条上生效，legacy 那条是「两个轮询缓存都还
+  // 空着」时建出来的本地 "[定时]" 会话，之后永久残留 —— 2026-09-27 实测
+  // [钉钉] 私聊 与 [定时] 27822e75 各落了一份一模一样的播报正文。
+  //
+  // 更重的是副作用：handleAgentEvent 的防串台闸要求「按 runId 解析」与「按
+  // sessionKey 解析」结果一致，两边分属两个会话时整轮事件被逐条丢弃
+  // （sessionId mismatch, dropping，当天 749 次），内容只能靠收尾后从
+  // chat.history 回灌。归一后两种写法回落到同一个 cacheKey，该闸自然不再触发。
+  //
+  // jobId 是 UUID，全局唯一，所以省掉 agentId 不会让不同 agent 撞车。
   return {
     agentId,
     scheduledTaskId,
-    cacheKey: `agent:${agentId}:cron:${scheduledTaskId}`,
+    cacheKey: `cron:${scheduledTaskId}`,
   };
 };
 

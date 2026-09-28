@@ -22,6 +22,7 @@ import {
 function makeTask(overrides: {
   enabled?: boolean;
   runningAtMs?: number | null;
+  lastRunAtMs?: number | null;
   lastStatus?: ScheduledTask['state']['lastStatus'];
   lastError?: string | null;
   payloadModel?: string;
@@ -44,7 +45,7 @@ function makeTask(overrides: {
     sessionKey: null,
     state: {
       nextRunAtMs: null,
-      lastRunAtMs: null,
+      lastRunAtMs: overrides.lastRunAtMs ?? null,
       lastStatus: overrides.lastStatus ?? null,
       lastError: overrides.lastError ?? null,
       lastDurationMs: null,
@@ -73,6 +74,32 @@ describe('getTaskDisplayStatus', () => {
   test('disabled task shows paused regardless of last result', () => {
     expect(getTaskDisplayStatus(makeTask({ enabled: false, lastStatus: 'error' }))).toBe(
       TaskDisplayStatus.Paused,
+    );
+  });
+
+  // 引擎的 lastStatus='running' 会残留：run 开始时写进 job state，结束时的写回
+  // 一旦被丢（2026-09-27 当天 116 次 started 对 115 次 finished，17:41:15 那一轮
+  // 永远没有结局事件）就一直留到下一轮成功才被覆盖；而引擎从不写 runningAtMs，
+  // 这个标记是界面判「运行中」的唯一依据。没有时效护栏时卡片会永远显示运行中，
+  // 用户看到的就是「上个任务没停止，还显示执行 26 分钟」。
+  test('a stale running marker stops counting as running', () => {
+    const staleStartMs = Date.now() - 15 * 60 * 1000 - 1_000;
+    expect(
+      getTaskDisplayStatus(makeTask({ lastStatus: 'running', lastRunAtMs: staleStartMs })),
+    ).not.toBe(TaskDisplayStatus.Running);
+  });
+
+  test('a fresh running marker still wins', () => {
+    expect(
+      getTaskDisplayStatus(makeTask({ lastStatus: 'running', lastRunAtMs: Date.now() - 30_000 })),
+    ).toBe(TaskDisplayStatus.Running);
+  });
+
+  test('without a start timestamp the running marker is trusted', () => {
+    // 没有起点就无从谈「陈旧」：宁可多显示一会儿运行中，也不能把真在跑的任务
+    // 说成没跑。
+    expect(getTaskDisplayStatus(makeTask({ lastStatus: 'running', lastRunAtMs: null }))).toBe(
+      TaskDisplayStatus.Running,
     );
   });
 

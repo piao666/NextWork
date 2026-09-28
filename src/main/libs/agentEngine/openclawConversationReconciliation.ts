@@ -97,6 +97,77 @@ export const applyLocalTimestampsToEntries = (
 };
 
 /**
+ * 本地独有的「定时任务已发起」消息的标记位。
+ *
+ * cron 的 run 一开始，app 就把任务的提示词作为一条 user 消息写进目标会话；
+ * 引擎的 IM transcript 里没有对应项（任务不是在 IM 里发的，delivery mirror
+ * 只带结果），所以尾部对齐永远匹配不上它，全量替换会把用户刚看到的任务消息
+ * 在跑完后抹掉。带上这个标记，reconcile 会把它并回结果之前。
+ */
+export const PENDING_SCHEDULED_TASK_RUN_FLAG = 'pendingScheduledTaskRun';
+
+export const isPendingScheduledTaskRunEntry = (
+  entry: { role: 'user' | 'assistant'; metadata?: Record<string, unknown> },
+): boolean => {
+  return entry.role === 'user'
+    && Boolean(entry.metadata && entry.metadata[PENDING_SCHEDULED_TASK_RUN_FLAG]);
+};
+
+/**
+ * OpenClaw 写进 run 会话历史时会先把 cron 提示词包成 `[cron:<id> <name>] <prompt>`，
+ * 再追加 "Current time: …" 时间块和无人值守前言。
+ */
+const CRON_PROMPT_PREFIX_RE = /^\s*\[cron:[^\]\n]*\]\s*/;
+
+/**
+ * 权威条目是否就是这段提示词本身（只是被引擎加了包装）。
+ *
+ * app 提前表面的那条只有裸提示词，而引擎回灌的同一条带着路由前缀、时间块和
+ * 前言，精确比对永远对不上 —— 同一轮 run 会因此在同一会话里并排留下两条 user
+ * 消息，渲染层剥掉 `[cron:…]` 前缀后两条长得一模一样，用户看到的就是「发了两遍」。
+ * 比对前先剥掉路由前缀，再看权威条是不是以这段提示词开头（后面跟换行或结束）。
+ */
+export const isCronPromptCoveredBy = (authoritativeText: string, prompt: string): boolean => {
+  const stripped = authoritativeText.replace(CRON_PROMPT_PREFIX_RE, '');
+  const trimmed = prompt.trim();
+  if (!trimmed || !stripped.startsWith(trimmed)) return false;
+  const next = stripped.charAt(trimmed.length);
+  return next === '' || next === '\n';
+};
+
+/**
+ * 把本地独有的「定时任务已发起」条目并回权威结果里，插在最后一条 assistant
+ * 之前 —— 任务消息在时间上先于它触发的结果。
+ *
+ * 幂等：role+text 已在权威条目里的不会重复插入，调用多次结果一致。引擎包过
+ * 包装的那条也算「已在」：run 跑完后必须把提前表面的合成条丢掉、只留权威条。
+ */
+export const mergePendingScheduledTaskRunEntries = (
+  authoritative: ReadonlyArray<ReconciledConversationEntry>,
+  local: ReadonlyArray<ReconciledConversationEntry>,
+): ReconciledConversationEntry[] => {
+  const pending = local.filter(isPendingScheduledTaskRunEntry);
+  if (pending.length === 0) return [...authoritative];
+
+  const present = new Set(authoritative.map((entry) => `${entry.role}\x1f${entry.text}`));
+  const missing = pending.filter((entry) => {
+    if (present.has(`${entry.role}\x1f${entry.text}`)) return false;
+    return !authoritative.some(
+      (auth) => auth.role === entry.role && isCronPromptCoveredBy(auth.text, entry.text),
+    );
+  });
+  if (missing.length === 0) return [...authoritative];
+
+  const lastAssistantIdx = authoritative.findLastIndex((entry) => entry.role === 'assistant');
+  if (lastAssistantIdx < 0) return [...authoritative, ...missing];
+  return [
+    ...authoritative.slice(0, lastAssistantIdx),
+    ...missing,
+    ...authoritative.slice(lastAssistantIdx),
+  ];
+};
+
+/**
  * Find the tail-alignment point between local and authoritative entries.
  *
  * `chat.history` can return a bounded tail window that starts in the middle of

@@ -30,6 +30,7 @@ import {
   migrateScheduledTaskRunsToOpenclaw,
   migrateScheduledTasksToOpenclaw,
 } from '../scheduledTask/migrate';
+import type { ScheduledTask } from '../scheduledTask/types';
 import {
   AgentId,
 } from '../shared/agent/constants';
@@ -193,7 +194,7 @@ import {
 } from '../shared/shareDeployment/constants';
 import type { ShellOpenFailureReason as ShellOpenFailureReasonType } from '../shared/shell/constants';
 import { type ShellGetBrowserAppsInput, ShellIpc, ShellOpenFailureReason } from '../shared/shell/constants';
-import { buildAccountOwnerKey, LOCAL_ACCOUNT_OWNER_KEY } from './accountOwner';
+import { buildAccountOwnerKey, buildLegacyAccountOwnerKey, LOCAL_ACCOUNT_OWNER_KEY } from './accountOwner';
 import { AgentManager } from './agentManager';
 import { APP_NAME, APP_USER_MODEL_ID, DB_FILENAME, DEEP_LINK_PROTOCOLS, PRODUCT_NAME } from './appConstants';
 import { applyMacAppMenu } from './appMenu';
@@ -454,6 +455,13 @@ import {
   type DevelopmentMainWindowLoadRecovery,
   MainWindowLoadErrorCode,
 } from './libs/mainWindowLoadRecovery';
+import {
+  markMcpUpgradeResetComplete,
+  planMcpUpgradeReset,
+  resetMcpRuntimeFiles,
+  resetMcpRuntimeStores,
+  scheduleDingtalkDwsLogout,
+} from './libs/mcpUpgradeReset';
 import { inferImageMimeTypeFromDataUrl, type PersistedGeneratedImageAsset, persistGeneratedImageAssets, type PersistGeneratedImageAssetsResult, persistGeneratedVideoAssets, type RemoteGeneratedMediaAsset } from './libs/mediaAssetPersistence';
 import { createNextWorkWebSearchHandler } from './libs/nextWorkWebSearch';
 import {
@@ -547,10 +555,7 @@ import {
 import { SqliteBackupTrigger } from './libs/sqliteBackup/constants';
 import { SqliteBackupManager } from './libs/sqliteBackup/sqliteBackupManager';
 import { getOrCreateStableLoopbackSecret } from './libs/stableLoopbackSecret';
-import {
-  buildServerModelCapabilityHeaders,
-  runStartupCacheWarmup,
-} from './libs/startupCacheWarmup';
+import { runStartupCacheWarmup } from './libs/startupCacheWarmup';
 import {
   applySystemProxyEnv,
   resolveSystemProxyUrlForTargets,
@@ -2888,18 +2893,65 @@ const ensureOpenClawTokenProxyConfigApplied = (): Promise<boolean> => {
  * getCoworkStore() 需要它，而后者定义在 auth 区块之前。
  * 未登录 / 读不到用户时返回 'local'，存量数据保持可见可写。
  */
-const getCurrentOwnerAccountKey = (): string => {
+const getCurrentOwnerUser = (): Record<string, unknown> | null => {
   try {
     const store = getStore();
     const authUser = store.get<Record<string, unknown>>(AUTH_USER_STORE_KEY) ?? null;
-    if (authUser) return buildAccountOwnerKey(authUser);
-    // 旧登录通道（短信登录）只往 kv 的 user_config.userInfo 写登录态、不写 auth_user，
-    // 那条通道进来的账号同样要分桶，否则它们的会话会全部挤在 'local' 里。
+    if (authUser) return authUser;
+    // 旧登录通道（多企业短信登录）只往 kv 的 user_config.userInfo 写登录态、不写
+    // auth_user，那条通道进来的账号同样要分桶，否则它们的会话会全部挤在 'local' 里。
     const userConfig = store.get<{ userInfo?: Record<string, unknown> }>('user_config');
-    return buildAccountOwnerKey(userConfig?.userInfo ?? null);
+    return userConfig?.userInfo ?? null;
+  } catch (error) {
+    console.warn('[AccountIsolation] failed to read owner account user:', error);
+    return null;
+  }
+};
+
+const getCurrentOwnerAccountKey = (): string => {
+  try {
+    return buildAccountOwnerKey(getCurrentOwnerUser());
   } catch (error) {
     console.warn('[AccountIsolation] failed to resolve owner account key:', error);
     return LOCAL_ACCOUNT_OWNER_KEY;
+  }
+};
+
+/**
+ * 归属键口径升级时的数据搬家（2026-09-27）。
+ *
+ * 旧口径把「多企业短信登录」的 `id`（= `String(租户内序号)`，实测 17800000012 与
+ * 17800000063 都是 `"1"`）当分区键，同租户下不同账号因此共用一个桶 —— 63 建的
+ * 定时任务切到 12 仍看得见。口径改成「手机号优先于 id」（见 accountOwner.ts）后，
+ * 这里把旧键名下的数据精确搬到新键（旧键能用旧口径对同一个 user 复算出来，不是
+ * "谁先登录谁拿走"）。不搬的话，账号会认不出自己旧代码期间写下的任务与会话。
+ *
+ * 幂等：搬完旧键就没有行了，每次登录重跑都命中 0 行。
+ */
+const reconcileLegacyAccountOwnerKey = (reason: string): void => {
+  const user = getCurrentOwnerUser();
+  if (!user) return;
+  const nextKey = buildAccountOwnerKey(user);
+  const legacyKey = buildLegacyAccountOwnerKey(user);
+  // local 不参与：那是"没有归属"的语义，走 claim 那条路。
+  if (nextKey === LOCAL_ACCOUNT_OWNER_KEY || legacyKey === LOCAL_ACCOUNT_OWNER_KEY) return;
+  if (legacyKey === nextKey) return;
+  try {
+    const moved = getStore().reassignAccountDataOwner(legacyKey, nextKey);
+    const total = Object.values(moved).reduce((sum, count) => sum + count, 0);
+    if (total > 0) {
+      console.log(`[AccountIsolation] migrated legacy owner key (${reason}): ${legacyKey} → ${nextKey} ${JSON.stringify(moved)}`);
+    }
+  } catch (error) {
+    console.warn('[AccountIsolation] failed to migrate legacy account owner key:', error);
+  }
+  try {
+    const movedCredentials = getBrowserCredentialService().reassignCredentials(legacyKey, nextKey);
+    if (movedCredentials > 0) {
+      console.log(`[AccountIsolation] migrated legacy owner key (${reason}): ${movedCredentials} browser credential(s)`);
+    }
+  } catch (error) {
+    console.warn('[AccountIsolation] failed to migrate legacy browser credentials:', error);
   }
 };
 
@@ -2909,6 +2961,9 @@ const getCurrentOwnerAccountKey = (): string => {
  */
 const ensureAccountDataOwnerClaimed = (reason: string): void => {
   const ownerAccountKey = getCurrentOwnerAccountKey();
+  // 先把"键算错了"的数据搬到新键（归属键口径升级，2026-09-27），再认领"没有归属"的
+  // 老数据。两批互不重叠：前者动的是 account:* ，后者只动 local。
+  reconcileLegacyAccountOwnerKey(reason);
   try {
     const claimed = getStore().claimUnownedAccountDataForAccount(ownerAccountKey);
     if (claimed) {
@@ -6598,15 +6653,13 @@ if (!gotTheLock) {
 
   const getCurrentMediaAccountScope = (): MediaAccountScope | null => {
     if (!getAuthTokens()) return null;
-    const user = getAuthUser();
-    const userId = typeof user?.yid === 'string' && user.yid.trim()
-      ? user.yid
-      : typeof user?.userId === 'string' && user.userId.trim()
-        ? user.userId
-        : '';
-    return userId
-      ? { ownerAccountKey: userId, accountGeneration: authAccountGeneration }
-      : null;
+    // 与账号归属键同源（2026-09-27）。原先这里只从 auth_user 里取字符串型 yid/userId，
+    // 而多企业短信登录通道两个都不写、也不认它那个 `String(租户内序号)` 的 id ——
+    // 那条通道下发媒体/发布一律 fail-closed 报「请登录」。ownerAccountKey 全链路只做
+    // 相等比较（见 mediaAccountIsolation.ts），不发给后端，所以与归属键对齐取值即可。
+    const ownerAccountKey = getCurrentOwnerAccountKey();
+    if (!ownerAccountKey || ownerAccountKey === LOCAL_ACCOUNT_OWNER_KEY) return null;
+    return { ownerAccountKey, accountGeneration: authAccountGeneration };
   };
 
   const capturePublishingRequest = (): {
@@ -6761,47 +6814,51 @@ if (!gotTheLock) {
     getBaseUrl: getAppBackendBaseUrl,
   }));
 
-  type AvailableServerModel = ServerModelMetadataInput & {
-    modelId: string;
-    modelName: string;
-    provider: string;
-    apiFormat: string;
-    costMultiplier?: number;
-    description?: string;
-    moreModel?: boolean;
-    accessible?: boolean;
-    restrictionHint?: string;
-  };
-
   const loadAvailableServerModels = async (options: {
     reason: string;
     awaitConfigSync?: boolean;
     forceConfigSync?: boolean;
-  }): Promise<AvailableServerModel[]> => {
-    const serverBaseUrl = getServerApiBaseUrl();
-    if (isBusinessApiOnCooldown('models/available')) {
-      throw new Error('Server model endpoint unavailable (cooldown).');
+  }): Promise<ServerModelMetadataInput[]> => {
+    // 数据源：平台模型清单（/api/platform/modellist），与 renderer 的 auth:getModels、
+    // 启动预热 `fetchServerModels` 走同一条**实测可用**的路。**绝不用**
+    // getServerApiBaseUrl()/api/models/available —— 该 baseUrl 被 newapi_config
+    // 覆盖成 model-api-test.maas.com.cn，那个域名返回非信封体
+    //（`{"message":"无权进行此操作，access token 无效","success":false}`，无 code/data），
+    // 旧代码在下面 throw，于是整条链路在第一步就炸。
+    // 2026-09-27 用户机器实测（定时任务「成语」每 5 分钟一轮、模型 glm-5.1）：
+    // 15:15:03.928 `[Auth:getModels] Response data: {...access token 无效...}`
+    // → 15:15:03.930 `[CronJobService] model-unavailable auto retry failed`
+    // —— 相隔 2ms、每轮恒伴发生：定时任务的「模型不可用」兜底一次都没换成过模型，
+    // 任务就一轮轮躺在死模型上失败，用户看到的就是「模型不可用却没自动切」。
+    // 同款端点纪律的其它两处头注：startupCacheWarmup.ts 的 fetchServerModels、
+    // initApp 里的启动预热闭包。
+    const preflightTokens = getAuthTokens();
+    const preflightDepartmentId = getAuthUserDepartmentId();
+    const catalog = preflightTokens && preflightDepartmentId
+      ? await loadServerModelCatalog(
+        { accessToken: preflightTokens.accessToken, departmentId: preflightDepartmentId },
+        { force: true },
+      )
+      : null;
+    if (!catalog) {
+      throw new Error('Server model endpoint unavailable (no catalog).');
     }
-    const url = appendKeyfromQuery(`${serverBaseUrl}/api/models/available`);
-    console.log(`[Auth:getModels] requesting available models at ${url}`);
-    const resp = await fetchWithAuth(url, {
-      headers: buildServerModelCapabilityHeaders(app.getVersion()),
-    });
-    console.log('[Auth:getModels] Response status:', resp.status);
-    if (resp.status === 404) noteBusinessApiMeltdown('models/available');
-    if (!resp.ok) {
-      throw new Error(`Server model request failed with HTTP ${resp.status}.`);
+    if (catalog.stale) {
+      // 只拿到上次成功的旧清单：没有新信息，但**仍然**往下走同步 —— 兜底的目的是
+      // 「让引擎的 allowlist 跟上这份目录」，旧目录也比落后的 allowlist 强。
+      //（auth:getModels 常规路径在 stale 时跳过同步，两者语义不同，不要互相看齐。）
+      console.warn(
+        '[Auth:getModels] preflight refresh served a stale model catalog; '
+        + 'syncing the allowlist from it anyway',
+      );
     }
-
-    const data = (await resp.json()) as {
-      code: number;
-      message?: string;
-      data?: AvailableServerModel[];
+    const data = {
+      code: 0,
+      data: [
+        ...mapPlatformModelRowsToMetadata('文本生成', catalog.rows.text),
+        ...mapPlatformModelRowsToMetadata('图像生成', catalog.rows.image),
+      ],
     };
-    console.log('[Auth:getModels] Response data:', JSON.stringify(data).slice(0, 500));
-    if (data.code !== 0 || !Array.isArray(data.data)) {
-      throw new Error(data.message || 'Server model response is invalid.');
-    }
 
     const serverModelsChanged = updateServerModelMetadata(data.data);
     const serverModelIds = data.data.map(model => model.modelId);
@@ -6863,9 +6920,9 @@ if (!gotTheLock) {
     });
   };
 
-  let pendingServerModelPreflightRefresh: Promise<AvailableServerModel[]> | null = null;
+  let pendingServerModelPreflightRefresh: Promise<ServerModelMetadataInput[]> | null = null;
 
-  const refreshServerModelsForRunPreflight = (): Promise<AvailableServerModel[]> => {
+  const refreshServerModelsForRunPreflight = (): Promise<ServerModelMetadataInput[]> => {
     if (pendingServerModelPreflightRefresh) {
       return pendingServerModelPreflightRefresh;
     }
@@ -6929,6 +6986,12 @@ if (!gotTheLock) {
     fallbackModelRef: string;
     /** 失败钩子要先把服务端目录刷到最新再判；手动运行前渲染层已经刷过。 */
     refreshCatalogFirst?: boolean;
+    /**
+     * 调用来源，只影响日志文案：`failure` = 任务已经因为模型不可用失败了一轮；
+     * `preflight` = 赶在下一轮运行之前主动检查（用户要的「执行之前就做两件事」）。
+     * 两者走同一套决议，区分开只是为了排查时能一眼看出是哪条路切的。
+     */
+    source?: 'failure' | 'preflight';
   }): Promise<
     | { action: 'keep' }
     | { action: 'switched'; modelRef: string }
@@ -6961,14 +7024,28 @@ if (!gotTheLock) {
       ...tried,
       normalizeModelIdForFailover(taskModelRef),
     ]);
+    // 写回候选链里挑出的那个**具体模型**，而不是清空 payload.model 去走 Auto。
+    // 2026-09-28 用户口径（原话）：「如果模型没报错按照模型的加载不要走 auto，
+    // 只有异常才走 auto」。0927 那句「改成 auto 模式，自己切换模型」的本意是
+    // 「自动换一个能用的模型」，而清空成 Auto 的实际执行结果是任务**长期停在
+    // Auto**：任务里再没有模型名，界面胶囊一直显示 "Auto"，用户看不出它到底在用
+    // 哪个模型，也没有任何机制把原模型找回来 —— GatewayPayload 只有 message /
+    // timeoutSeconds / model / thinking，压根没有可放「原模型」的字段，一旦清空
+    // 就永久丢失。写成具体模型后任务里始终是一个明确的名字，跑通与否一眼可查。
+    // 同一次改动也把「执行前的检查」接上了（见 handleCronRunPreflightModelCheck）：
+    // 模型还在目录里就什么都不做，不在就换成一个能用的，而不是先失败一轮。
+    // 目录整体为空或候选链耗尽时上面已 give-up —— 那种情况没有可换的模型，任务
+    // 照旧失败并如实报错，不假装成功。
     await service.updateJob(options.jobId, {
       payload: { ...task.payload, model: plan.modelRef },
     });
     // 模型换了，任务详情/列表要跟着变 —— 否则用户看到的还是那个死掉的模型。
     service.refreshRenderers();
     console.log(
-      `[CronJobService] job ${options.jobId} model "${taskModelRef}" unavailable → ` +
-        `switched to "${plan.modelRef}" (tier=${plan.tier}, by=${plan.decidedBy})`,
+      `[CronJobService] ${options.source === 'preflight' ? 'run-preflight: ' : ''}` +
+        `job ${options.jobId} model "${taskModelRef}" unavailable → ` +
+        `switched the job to "${plan.modelRef}" (`
+        + `tier=${plan.tier}, by=${plan.decidedBy})`,
     );
     return { action: 'switched', modelRef: plan.modelRef };
   };
@@ -7011,6 +7088,73 @@ if (!gotTheLock) {
     } catch (error) {
       console.warn(
         `[CronJobService] model-unavailable auto retry failed for job ${options.jobId}:`,
+        error,
+      );
+      return false;
+    }
+  };
+
+  /**
+   * 服务端目录刷新的窗口：一批任务的 nextRunAtMs 常常挤在同一分钟里，逐个去刷
+   * 平台接口既没必要也容易被限流，窗口内复用上一次的快照即可（判据仍是同一份
+   * 内存快照，getAutoFailoverAvailableModelIds 读的就是它）。
+   */
+  const CRON_PREFLIGHT_CATALOG_REFRESH_INTERVAL_MS = 60_000;
+  let lastCronPreflightCatalogRefreshAtMs = 0;
+
+  /**
+   * 执行前的模型可用性检查 —— 引擎按点触发的那一轮跑起来**之前**，先看任务钉的模型
+   * 还在不在服务端目录里（2026-09-27 用户要求，原话：「定时任务执行之前就做两件事：
+   * 1.模型是否存在可用，如果可以那么展示模型。2.不可用展示 auto」；0928 把兜底口径
+   * 定死：「如果模型没报错按照模型的加载不要走 auto，只有异常才走 auto」—— 所以兜底
+   * 的结果是换一个**具体可用的模型**，而不是把任务清成 Auto）。
+   *
+   * 为什么除了下面那条失败后的路，还要有这条执行前的：失败后那条得等任务真的拿死模型
+   * 跑一轮、失败一轮才动手，用户先看到一个失败的任务和一个错的模型名，一个调度周期
+   * （本例 5 分钟）白扔。检查落在下一轮运行前的窗口内（CronJobService 按 nextRunAtMs
+   * 判定），修完再跑：可用就是那个模型名，不可用就换成一个能用的具体模型 —— 两者都是
+   * 任务里真实存着的值，不靠展示层修饰。
+   *
+   * 与失败后那条共用同一套决议（applyCronModelFallback → planCronModelFallback），
+   * 于是三件事天然一致：模型还在目录里 → keep，什么都不做；不在 → 写回候选链挑出的
+   * 具体模型；目录没同步（no-catalog）或候选链耗尽 → give-up，什么都不做，留给下面
+   * 那条失败后的路接手。**这里不重跑任务** —— 这一轮的运行由引擎自己按点触发，本钩子
+   * 只负责把模型提前修好。
+   */
+  const handleCronRunPreflightModelCheck = async (options: {
+    jobId: string;
+    modelRef: string;
+  }): Promise<boolean> => {
+    try {
+      const now = Date.now();
+      const shouldRefreshCatalog =
+        now - lastCronPreflightCatalogRefreshAtMs >= CRON_PREFLIGHT_CATALOG_REFRESH_INTERVAL_MS;
+      if (shouldRefreshCatalog) {
+        lastCronPreflightCatalogRefreshAtMs = now;
+      }
+      const result = await applyCronModelFallback({
+        jobId: options.jobId,
+        fallbackModelRef: options.modelRef,
+        refreshCatalogFirst: shouldRefreshCatalog,
+        source: 'preflight',
+      });
+      if (result.action !== 'switched') {
+        // keep = 模型还在目录里，任务照旧跑；give-up = 目录或候选链给不出替代，
+        // 也照旧跑（真失败了下一条路会接手）。两种都不打扰用户。
+        return false;
+      }
+      // 用户没主动改过任何东西，任务模型却变了：必须说一句，否则下轮用户只会发现
+      // 「我的模型怎么变了」。文案与失败后那条路同一份（「已自动切换到 ... 运行」），
+      // 不是报错提示 —— 报错提示的口径另见 CoworkPromptInput 里模型胶囊的注释。
+      getCronJobService().notifyModelAutoSwitched({
+        jobId: options.jobId,
+        fromModel: options.modelRef,
+        toModel: result.modelRef,
+      });
+      return true;
+    } catch (error) {
+      console.warn(
+        `[CronJobService] run-preflight model check failed for job ${options.jobId}:`,
         error,
       );
       return false;
@@ -14345,12 +14489,23 @@ if (sessionAgentId !== 'main') {
   initCronJobServiceManager({
     getOpenClawRuntimeAdapter: () => openClawRuntimeAdapter,
     onModelUnavailableFailure: handleCronModelUnavailableFailure,
+    onRunPreflightModelCheck: handleCronRunPreflightModelCheck,
     // 定时任务的归属只能记在本地库（引擎的 cron_jobs 没有账号维度、cron.list 也不
     // 接受账号参数），过滤落在 CronJobService.resolveVisibleJobIds。
     ownerScope: {
       getOwnerAccountKey: getCurrentOwnerAccountKey,
       loadOwners: () => getStore().listScheduledTaskOwners(),
       saveOwners: entries => getStore().saveScheduledTaskOwners(entries),
+    },
+    // 列表的本地快照（2026-09-27）：引擎冷启要 20~30s，这段时间定时任务页只能显示
+    // 「服务正在启动...」，而用户对这块的预期是"打开就有"。存一份上次读到的列表，
+    // 引擎没就绪时先显示它，gateway client 连上后由轮询刷新覆盖。按账号分桶，与上面
+    // 归属过滤同一把钥匙。
+    taskSnapshot: {
+      load: ownerKey =>
+        getStore().get<ScheduledTask[]>(`scheduled_tasks_snapshot:${ownerKey}`) ?? null,
+      save: (ownerKey, tasks) =>
+        getStore().set(`scheduled_tasks_snapshot:${ownerKey}`, tasks),
     },
   });
   initScheduledTaskHelpers({
@@ -17914,6 +18069,17 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     // 执行用户数据迁移（如果需要，从 NextClaw/LobsterAI 迁移到 NextWork）
     await migrateUserDataIfNeeded();
 
+    // 版本升级后重置 MCP / 钉钉的「连接态」数据 —— 否则升级后界面照旧显示
+    // 「已连接/已优化」，引擎却因为安装目录已被替换、OAuth 令牌已过期而连不上。
+    // 详见 libs/mcpUpgradeReset.ts 的文件头。
+    //
+    // 分两段插在这里的原因：阶段 1 要在 sqlite 打开前删文件，阶段 2 要在下面的
+    // `getMcpRuntime()`（MCP 子系统实例化）之前清表 —— 晚了就只是清了个内存副本。
+    const mcpUpgradeResetPlan = planMcpUpgradeReset();
+    if (mcpUpgradeResetPlan.shouldReset) {
+      resetMcpRuntimeFiles(mcpUpgradeResetPlan);
+    }
+
     profiler.mark('initStore');
     console.log('[Main] initApp: starting initStore()');
     store = await initStore();
@@ -17922,6 +18088,21 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     // 上次退出前若仍处于登录态，kv 里的 auth_user 还在 —— 把升级上来的存量会话与
     // 记忆认领给这个账号，否则加了账号过滤之后老用户会看不到自己的历史。
     ensureAccountDataOwnerClaimed('startup');
+
+    // MCP 重置的阶段 2：清 `mcp_launch_resolutions`（假的 ready + 失效 install_dir）
+    // 与引擎侧 `mcp_oauth_stores`（过期的远程 MCP 令牌）。`mcp_servers` 与 `im_config`
+    // 刻意保留 —— 用户只需重连，不必重新配置。
+    if (mcpUpgradeResetPlan.shouldReset) {
+      try {
+        resetMcpRuntimeStores(store.getDatabase(), getOpenClawEngineManager().getStateDir());
+        // 主清理成功才写回版本标记；dws 那一段（阶段 3）失败不回退标记，
+        // 否则每次启动都会重删 mcp-packages/，MCP 会反复重装。
+        markMcpUpgradeResetComplete(mcpUpgradeResetPlan);
+      } catch (err) {
+        console.warn('[Main] MCP upgrade reset failed (will retry next launch):', err);
+      }
+    }
+
     const libraryLocalStore = new LibraryLocalStore(
       store.getDatabase(),
       getCurrentOwnerAccountKey,
@@ -18334,29 +18515,34 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       console.warn('[OpenClaw] main agent workspace migration failed (non-fatal):', err);
     }
 
-    profiler.mark('skillManager');
-    const manager = getSkillManager();
-    try {
-      manager.migrateToCanonicalDirectoryLayout();
-      await manager.syncBundledSkillsToUserData();
-      await manager.syncOpenClawBundledSkillsToUserData(getOpenClawEngineManager().getRuntimeRoot());
-      manager.syncSkillCatalogFromLocalSkills();
-      console.log('[Main] initApp: canonical skill materialization done');
-    } catch (error) {
-      console.error('[Main] initApp: canonical skill materialization failed:', error);
-    }
-
-    profiler.mark('syncOpenClawConfig');
-    const startupSync = await syncOpenClawConfig({
-      reason: 'startup',
-      restartGatewayIfRunning: false,
-    });
-    if (!startupSync.success) {
-      console.error('[OpenClaw] Startup config sync failed:', startupSync.error);
-    }
-    profiler.measure('syncOpenClawConfig');
+    // 引擎启动与技能物化并行（不再串行）。
+    //
+    // 这两块原来是一前一后：技能物化（约 7s：31 个技能的目录指纹比较 + 37 条
+    // CLI 可用性探测，两者都是串行）跑完才轮到 ensureRunning → syncOpenClawConfig
+    // → startGateway，于是引擎冷启被整体推后，而引擎自己还要 20s（spawn→ready）
+    // 加 3.3s 建 client，用户看到的就是「启动后 35s 定时任务才可用」（2026-09-27
+    // 实测 19:45:11.401 启动 → 19:45:46.938 gateway client ready）。
+    //
+    // 为什么可以先起引擎：
+    // - 配置里的技能清单确实由物化决定（getSkillsList → listSkills() →
+    //   listSkillDirs(SKILLs) 是扫目录），但引擎侧用的清单不是启动时快照：
+    //   gateway 每次 skills RPC（server-methods/skills.ts）与每轮 sandbox 上下文
+    //   （agents/sandbox/context.ts）都重新 loadWorkspaceSkills 扫目录，且目录
+    //   watcher 通过 getSkillsSnapshotVersion 让缓存失效（config-reload-plan.ts
+    //   里 `{ prefix: "skills", kind: "none" }` 也印证清单来源不是配置）。
+    // - 物化（约 7s）短于引擎冷启（约 20s），并行跑完时引擎还在 bootstrap：首次
+    //   读技能必然晚于目录补齐，所以并行不会让引擎吃进缺项清单。
+    // - ensureRunning 内部那次 syncOpenClawConfig 约 0.5s，与后面 startup sync 相隔
+    //   整个物化时长，不会并发写配置文件。
     void ensureOpenClawRunningForCowork()
       .then(() => {
+        // MCP 重置的阶段 3：清 dws（钉钉 B 轨）登录态。令牌在系统 keychain/DPAPI，
+        // 只能靠 `dws auth logout` 撤销；该调用会 spawn 外部进程（15s 超时上限）且在
+        // Windows 上闪控制台窗口，所以刻意放在 gateway ready 之后、且不 await ——
+        // 完全离开冷启动关键路径。
+        if (mcpUpgradeResetPlan.shouldReset) {
+          scheduleDingtalkDwsLogout();
+        }
         // Start cron polling once the gateway is confirmed running.
         try {
           getCronJobService().startPolling();
@@ -18384,6 +18570,28 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       .catch(error => {
         console.error('[OpenClaw] Failed to auto-start gateway on app startup:', error);
       });
+
+    profiler.mark('skillManager');
+    const manager = getSkillManager();
+    try {
+      manager.migrateToCanonicalDirectoryLayout();
+      await manager.syncBundledSkillsToUserData();
+      await manager.syncOpenClawBundledSkillsToUserData(getOpenClawEngineManager().getRuntimeRoot());
+      manager.syncSkillCatalogFromLocalSkills();
+      console.log('[Main] initApp: canonical skill materialization done');
+    } catch (error) {
+      console.error('[Main] initApp: canonical skill materialization failed:', error);
+    }
+
+    profiler.mark('syncOpenClawConfig');
+    const startupSync = await syncOpenClawConfig({
+      reason: 'startup',
+      restartGatewayIfRunning: false,
+    });
+    if (!startupSync.success) {
+      console.error('[OpenClaw] Startup config sync failed:', startupSync.error);
+    }
+    profiler.measure('syncOpenClawConfig');
 
 
     // ── Step 2-4: Remaining skill bootstrap (non-blocking) ───────────

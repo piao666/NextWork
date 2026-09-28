@@ -786,6 +786,42 @@ const fingerprintSkillDirectoryAsync = async (
   return hash.digest('hex');
 };
 
+/**
+ * 技能物化判定的并发度。
+ *
+ * 取 8：够把等待重叠掉，又不至于同时拉起 37 个 cmd.exe 与正在 bootstrap 的引擎
+ * 抢 CPU（并发拉满时 renderer 会连续报 `[StartupPaint] RENDERER UNRESPONSIVE`）。
+ */
+const SKILL_MATERIALIZATION_CONCURRENCY = 8;
+
+/**
+ * 有限并发地跑一批异步任务，结果顺序与输入一致。
+ *
+ * 技能物化原先是每条 `for` 循环里逐个 await：31 个 repository 技能的目录指纹遍历
+ * （2026-09-27 实测约 6.7s）与 37 条 `where` 探测（一条 100~250ms，合计约 5s）
+ * 串起来，是启动期桌面端最长的一段等待（物化整体 18.4s）。两者都是纯读、互不依赖，
+ * 慢在等待而不是算力，所以重叠即可（同一次改动把引擎 spawn 提前到了物化之前，
+ * 见 main.ts initApp）。
+ */
+const mapWithConcurrency = async <T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> => {
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    for (;;) {
+      const index = cursor;
+      cursor += 1;
+      if (index >= items.length) return;
+      results[index] = await worker(items[index], index);
+    }
+  });
+  await Promise.all(runners);
+  return results;
+};
+
 const retainManagedSkillAfterRefreshFailure = async (
   previousState: BundledSkillState,
   nextState: BundledSkillState,
@@ -2182,29 +2218,56 @@ export class SkillManager {
 
       const bundledSkillDirs = listSkillDirs(bundledRoot);
       console.log('[skills] syncBundledSkillsToUserData: found', bundledSkillDirs.length, 'bundled skills');
-      for (const dir of bundledSkillDirs) {
-        const sourceId = path.basename(dir);
-        if (bundledIds && !bundledIds.has(sourceId)) {
-          console.log(`[skills] syncBundledSkillsToUserData: skipping non-bundled "${sourceId}"`);
+      // 阶段 1（并发）：判定每个技能是跳过、已是最新、还是要拷贝。全是读操作
+      // （指纹遍历 + `where` 探测），互不依赖 —— 见 mapWithConcurrency 注释。
+      type RepositorySkillDecision =
+        | { kind: 'skip' }
+        | { kind: 'unchanged'; id: string; fingerprint: string }
+        | {
+          kind: 'copy';
+          id: string;
+          dir: string;
+          targetDir: string;
+          targetExists: boolean;
+          fingerprint: string;
+        };
+      const decisions = await mapWithConcurrency(
+        bundledSkillDirs,
+        SKILL_MATERIALIZATION_CONCURRENCY,
+        async (dir): Promise<RepositorySkillDecision> => {
+          const sourceId = path.basename(dir);
+          if (bundledIds && !bundledIds.has(sourceId)) {
+            console.log(`[skills] syncBundledSkillsToUserData: skipping non-bundled "${sourceId}"`);
+            return { kind: 'skip' };
+          }
+          const identity = readSkillDirIdentity(dir);
+          const id = canonicalSkillKey(identity.skillKey, sourceId);
+          const enabled = state[id]?.enabled ?? bundledDefaults?.[id]?.enabled ?? true;
+          const targetDir = path.join(userRoot, id);
+          const targetExists = fs.existsSync(targetDir);
+          if ((!enabled && !targetExists) || !(await isSkillEligibleForDefaultMaterializationAsync(dir, skillEnv, hasAvailableCommand))) {
+            console.log(`[skills] Skipping ineligible repository skill "${id}"`);
+            return { kind: 'skip' };
+          }
+          const sourceFingerprint = await fingerprintSkillDirectoryAsync(dir, REPOSITORY_MANAGED_IGNORED_FILES);
+          const targetFingerprint = targetExists
+            ? await fingerprintSkillDirectoryAsync(targetDir, REPOSITORY_MANAGED_IGNORED_FILES)
+            : null;
+          if (targetFingerprint === sourceFingerprint) {
+            return { kind: 'unchanged', id, fingerprint: sourceFingerprint };
+          }
+          return { kind: 'copy', id, dir, targetDir, targetExists, fingerprint: sourceFingerprint };
+        },
+      );
+
+      // 阶段 2（串行）：真正落盘。拷贝带 rename 与回滚顺序，保持串行执行。
+      for (const decision of decisions) {
+        if (decision.kind === 'skip') continue;
+        if (decision.kind === 'unchanged') {
+          nextState[decision.id] = { fingerprint: decision.fingerprint };
           continue;
         }
-        const identity = readSkillDirIdentity(dir);
-        const id = canonicalSkillKey(identity.skillKey, sourceId);
-        const enabled = state[id]?.enabled ?? bundledDefaults?.[id]?.enabled ?? true;
-        const targetDir = path.join(userRoot, id);
-        const targetExists = fs.existsSync(targetDir);
-        if ((!enabled && !targetExists) || !(await isSkillEligibleForDefaultMaterializationAsync(dir, skillEnv, hasAvailableCommand))) {
-          console.log(`[skills] Skipping ineligible repository skill "${id}"`);
-          continue;
-        }
-        const sourceFingerprint = await fingerprintSkillDirectoryAsync(dir, REPOSITORY_MANAGED_IGNORED_FILES);
-        const targetFingerprint = targetExists
-          ? await fingerprintSkillDirectoryAsync(targetDir, REPOSITORY_MANAGED_IGNORED_FILES)
-          : null;
-        if (targetFingerprint === sourceFingerprint) {
-          nextState[id] = { fingerprint: sourceFingerprint };
-          continue;
-        }
+        const { id, dir, targetDir, targetExists, fingerprint: sourceFingerprint } = decision;
 
         // Repository-bundled skills are product code. Keep their deployed copy
         // aligned with the current package even when an older local copy was
@@ -2329,37 +2392,74 @@ export class SkillManager {
     const nextState: BundledSkillState = {};
     const skillEnv = buildSkillEnv();
     const hasAvailableCommand = createCommandAvailabilityCheckerAsync(skillEnv);
-    for (const sourceDir of listSkillDirs(sourceRoot)) {
-      const sourceId = path.basename(sourceDir);
-      const identity = readSkillDirIdentity(sourceDir);
-      const skillKey = canonicalSkillKey(identity.skillKey, sourceId);
-      const targetDir = path.join(targetRoot, skillKey);
-      const enabled = state[skillKey]?.enabled ?? defaults[skillKey]?.enabled ?? true;
-      if (!enabled || !(await isSkillEligibleForDefaultMaterializationAsync(sourceDir, skillEnv, hasAvailableCommand))) {
-        if (isLegacyOpenClawBundledCopy(targetDir, sourceDir)) {
-          await fs.promises.rm(targetDir, { recursive: true, force: true });
-          console.log(`[skills] Removed legacy ineligible OpenClaw bundled skill "${skillKey}"`);
-        } else {
+    // 阶段 1（并发）：判定，见 mapWithConcurrency 注释。
+    type OpenClawSkillDecision =
+      | { kind: 'skip' }
+      | { kind: 'remove-legacy'; skillKey: string; targetDir: string }
+      | { kind: 'unchanged'; skillKey: string; fingerprint: string }
+      | {
+        kind: 'materialize';
+        skillKey: string;
+        sourceDir: string;
+        targetDir: string;
+        targetFingerprint: string | null;
+        fingerprint: string;
+      };
+    const decisions = await mapWithConcurrency(
+      listSkillDirs(sourceRoot),
+      SKILL_MATERIALIZATION_CONCURRENCY,
+      async (sourceDir): Promise<OpenClawSkillDecision> => {
+        const sourceId = path.basename(sourceDir);
+        const identity = readSkillDirIdentity(sourceDir);
+        const skillKey = canonicalSkillKey(identity.skillKey, sourceId);
+        const targetDir = path.join(targetRoot, skillKey);
+        const enabled = state[skillKey]?.enabled ?? defaults[skillKey]?.enabled ?? true;
+        if (!enabled || !(await isSkillEligibleForDefaultMaterializationAsync(sourceDir, skillEnv, hasAvailableCommand))) {
+          if (isLegacyOpenClawBundledCopy(targetDir, sourceDir)) {
+            return { kind: 'remove-legacy', skillKey, targetDir };
+          }
           console.log(`[skills] Skipping ineligible OpenClaw bundled skill "${skillKey}"`);
+          return { kind: 'skip' };
         }
-        continue;
-      }
-      if (repositorySkillIds.has(skillKey)) {
-        console.log(`[skills] Skipping OpenClaw bundled duplicate "${skillKey}"; repository skill owns this key`);
-        continue;
-      }
-      const sourceFingerprint = await fingerprintSkillDirectoryAsync(sourceDir);
-      const targetFingerprint = fs.existsSync(targetDir)
-        ? await fingerprintSkillDirectoryAsync(targetDir)
-        : null;
-      const targetIsManagedAndUnchanged = previousState[skillKey]?.fingerprint === targetFingerprint;
+        if (repositorySkillIds.has(skillKey)) {
+          console.log(`[skills] Skipping OpenClaw bundled duplicate "${skillKey}"; repository skill owns this key`);
+          return { kind: 'skip' };
+        }
+        const sourceFingerprint = await fingerprintSkillDirectoryAsync(sourceDir);
+        const targetFingerprint = fs.existsSync(targetDir)
+          ? await fingerprintSkillDirectoryAsync(targetDir)
+          : null;
+        const targetIsManagedAndUnchanged = previousState[skillKey]?.fingerprint === targetFingerprint;
 
-      if (targetIsManagedAndUnchanged && targetFingerprint !== null && sourceFingerprint === targetFingerprint) {
-        nextState[skillKey] = { fingerprint: sourceFingerprint };
-        this.openClawBundledSkillIds.add(skillKey);
+        if (targetIsManagedAndUnchanged && targetFingerprint !== null && sourceFingerprint === targetFingerprint) {
+          return { kind: 'unchanged', skillKey, fingerprint: sourceFingerprint };
+        }
+        if (targetFingerprint !== null && !targetIsManagedAndUnchanged) return { kind: 'skip' };
+        return {
+          kind: 'materialize',
+          skillKey,
+          sourceDir,
+          targetDir,
+          targetFingerprint,
+          fingerprint: sourceFingerprint,
+        };
+      },
+    );
+
+    // 阶段 2（串行）：真正落盘，见上面的拷贝顺序理由。
+    for (const decision of decisions) {
+      if (decision.kind === 'skip') continue;
+      if (decision.kind === 'remove-legacy') {
+        await fs.promises.rm(decision.targetDir, { recursive: true, force: true });
+        console.log(`[skills] Removed legacy ineligible OpenClaw bundled skill "${decision.skillKey}"`);
         continue;
       }
-      if (targetFingerprint !== null && !targetIsManagedAndUnchanged) continue;
+      if (decision.kind === 'unchanged') {
+        nextState[decision.skillKey] = { fingerprint: decision.fingerprint };
+        this.openClawBundledSkillIds.add(decision.skillKey);
+        continue;
+      }
+      const { skillKey, sourceDir, targetDir, targetFingerprint, fingerprint: sourceFingerprint } = decision;
       const stagingDir = `${targetDir}.openclaw-staging`;
       const backupDir = `${targetDir}.openclaw-backup`;
       try {

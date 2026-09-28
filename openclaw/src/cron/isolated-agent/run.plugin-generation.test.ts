@@ -152,6 +152,89 @@ describe("runCronIsolatedAgentTurn plugin generation carry", () => {
     expect(preparedRuntimeMocks.acquireRuntime).not.toHaveBeenCalled();
   });
 
+  it("retries lease admission against the current owner when the pinned generation was superseded", async () => {
+    // 复现 2026-09-27 的线上事故：配置同步（reason=server-models-updated，用户放开模型）
+    // 在「读到世代快照」和「申请租约」之间换掉了插件世代。第一次申请带着已过期的世代被拒，
+    // 应当不带世代重试一次并成功，而不是把整轮 run 判死。
+    const config = {
+      agents: { entries: { default: { thinkingDefault: "high" as const } } },
+    };
+    const metadataSnapshot = createPluginMetadataSnapshot({
+      config,
+      manifestRegistry: { plugins: [], diagnostics: [] },
+    });
+    const pluginGeneration = {
+      configuredCatalogEntries: [],
+      inlineProviderModels: [],
+      pluginMetadataSnapshot: metadataSnapshot,
+    } satisfies PreparedModelRuntimePluginGeneration;
+    const { resolveAgentConfig } = await vi.importActual<
+      typeof import("../../agents/agent-scope-config.js")
+    >("../../agents/agent-scope-config.js");
+    resolveAgentConfigMock.mockImplementation(resolveAgentConfig);
+    loadModelCatalogOwnerMock.mockResolvedValue({
+      agentId: "default",
+      agentDir: "/tmp/dispatch-agent-dir",
+      workspaceDir: "/tmp/workspace",
+      config,
+      metadataSnapshot,
+      modelCatalog: { entries: [], routeVariants: [] },
+    });
+    preparedRuntimeMocks.loadDispatchRuntime.mockResolvedValue({
+      agentId: "default",
+      agentDir: "/tmp/dispatch-agent-dir",
+      workspaceDir: "/tmp/dispatch-workspace",
+      config,
+      pluginGeneration,
+    });
+    const release = vi.fn();
+    preparedRuntimeMocks.acquireRuntime
+      .mockRejectedValueOnce(
+        new PreparedModelRuntimeOwnerNotPublishedError(
+          "prepared model runtime plugin generation was superseded for /tmp/dispatch-agent-dir",
+        ),
+      )
+      .mockResolvedValueOnce({
+        snapshot: { config, metadataSnapshot, pluginRegistry: createEmptyPluginRegistry() },
+        pluginGeneration: { ...pluginGeneration, pluginRegistry: createEmptyPluginRegistry() },
+        release,
+      });
+    mockRunCronFallbackPassthrough();
+    runEmbeddedAgentMock.mockResolvedValue({
+      payloads: [{ text: "test output" }],
+      meta: { agentMeta: {} },
+    });
+
+    await expect(
+      runCronIsolatedAgentTurn(makeIsolatedAgentParamsFixture({ cfg: config, agentId: "default" })),
+    ).resolves.toMatchObject({ status: "ok" });
+    // 恰好两次：带世代的一次 + 不带世代的一次重试。
+    expect(preparedRuntimeMocks.acquireRuntime).toHaveBeenCalledTimes(2);
+    const retryOptions = preparedRuntimeMocks.acquireRuntime.mock.calls[1]?.[1] as Record<
+      string,
+      unknown
+    >;
+    // 重试必须丢掉被取代的世代，并回落到 catalog 元数据快照，否则 lease 会原样再拒一次。
+    expect(retryOptions).not.toHaveProperty("pluginGeneration");
+    expect(retryOptions.pluginMetadataSnapshot).toBe(metadataSnapshot);
+    expect(release).toHaveBeenCalledOnce();
+  });
+
+  it("fails honestly when the generation is still superseded on retry", async () => {
+    // 换代尚未提交时两次都该失败 —— 重试只有一次，不允许等待或死循环。
+    preparedRuntimeMocks.loadDispatchRuntime.mockResolvedValue(undefined);
+    preparedRuntimeMocks.acquireRuntime.mockRejectedValue(
+      new PreparedModelRuntimeOwnerNotPublishedError("superseded again"),
+    );
+    mockRunCronFallbackPassthrough();
+
+    // publishedRuntime 为空时没有可陈旧的世代，重试无从谈起：原样抛且不申请租约。
+    await expect(runCronIsolatedAgentTurn(makeIsolatedAgentParamsFixture())).rejects.toThrow(
+      "superseded again",
+    );
+    expect(preparedRuntimeMocks.acquireRuntime).toHaveBeenCalledTimes(1);
+  });
+
   it("releases the prepared lease when continuation initialization fails", async () => {
     const state = await import("./run-session-state.js");
     const initialize = vi.spyOn(state, "createCronRunContinuationSession").mockReturnValue({

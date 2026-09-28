@@ -228,6 +228,7 @@ import {
   getLocalMediaAttachmentsKey,
   isSameReconciledEntry,
   mergePendingScheduledTaskRunEntries,
+  isCronPromptCoveredBy,
   PENDING_SCHEDULED_TASK_RUN_FLAG,
   type ReconciledConversationEntry,
 } from './openclawConversationReconciliation';
@@ -3167,12 +3168,6 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    * 所以此前从未调用过 sessions.messages.subscribe，渠道会话因此没有实时通道。
    */
   private readonly subscribedChannelMessageKeys = new Set<string>();
-  /**
-   * 已经把任务提示词写进会话的 cron run（sessionId + jobId + runAtMs）。
-   * 引擎对同一次 run 会重复广播 started 事件，没有这个去重就会写进多条一模一样的
-   * 任务消息。
-   */
-  private readonly surfacedCronRunTaskMessages = new Set<string>();
   /** Channel sessionKeys explicitly deleted by the user. Polling will not re-create these. */
   private readonly deletedChannelKeys = new Set<string>();
   /** Sessions that were manually stopped by the user. Used to suppress the timeout hint
@@ -4672,12 +4667,22 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // Same for cron runs: a scheduled run is announced by the gateway's own
     // `cron` events, and its row may not report an active run while the job is
     // mid-flight — honoring the row here would end the loading state early.
-    if (this.isCronRunInFlight(coworkSessionId) && !terminalStatus) {
+    //
+    // This must not depend on the row's terminal status. A cron run executes in
+    // its own run-scoped session, so the row for the conversation it delivers
+    // into still carries the *previous* turn's terminal state for the whole run.
+    // The polling loop walks every channel key and resolves the cron key and the
+    // delivery conversation's own key to the same local session, so a terminal
+    // row used to fall through to the reset below and drop the in-flight marker
+    // mid-run: the next cycle then saw "not in flight, still 执行中" and settled
+    // the session early (measured 2026-09-27 18:49: running 18:49:13, marker
+    // dropped 18:49:17, settled 18:49:21 — while the run finished 18:49:32).
+    // Cron events plus the age-out in `isCronRunInFlight` own this lifecycle.
+    if (this.isCronRunInFlight(coworkSessionId)) {
       return false;
     }
     if (terminalStatus) {
       this.channelLifecycleRunBySessionKey.delete(openClawSessionKey);
-      this.cronRunsInFlight.delete(coworkSessionId);
     }
 
     const hasActiveRun =
@@ -10196,16 +10201,27 @@ this.logAssistantModelLabel(
     if (!message) return;
 
     const jobId = typeof payload.jobId === 'string' ? payload.jobId : '';
-    const runAtMs = typeof payload.runAtMs === 'number' ? payload.runAtMs : 0;
-    const runKey = `${sessionId}\x1f${jobId}\x1f${runAtMs}`;
-    if (this.surfacedCronRunTaskMessages.has(runKey)) return;
 
-    // 同一轮重复广播会落到同一个 runKey 上；另外这条 user 消息可能已经由别的
-    // 路径写进去了，落库前再看一眼尾部，避免同一条任务消息出现两次。
+    // 只按「尾部是不是已经就是这条任务消息」去重，不再按 runKey
+    // （sessionId + jobId + runAtMs）短路。runAtMs 是调度槽位时间，而同一个槽位会被
+    // 重复使用（手动运行，以及引擎 preserve 语义下不消费槽位的强制 run），所以一旦某一轮
+    // 落过一次，后面每一轮都会被永久跳过。2026-09-27 实测：21:36:12 那次失败之后，
+    // 21:48:51 的下一轮 run 没有落 user 消息，成功的成语回复和上一轮的错误消息就被 UI
+    // 归进同一个 turn —— 耗时算成 13m9s，「已完成」和错误条同时显示。
+    // 尾部检查本身就挡得住同一轮的重复广播：引擎对同一次 run 重复广播 started 事件时，
+    // 两次广播之间不会有新消息插进来，尾部仍然是刚才落下的那条 user 消息。
+    // 另外这条 user 消息可能已经由别的路径写进去了，落库前再看一眼尾部，避免同一条任务
+    // 消息出现两次 —— 引擎回灌的那条带 `[cron:<id> <name>]` 包装和时间块，也要按提示词
+    // 本体认出来。
     const last = this.store.getRecentConversationMessages(sessionId, 1)[0];
-    if (last && last.type === 'user' && last.content.trim() === message) return;
+    if (
+      last
+      && last.type === 'user'
+      && (last.content.trim() === message || isCronPromptCoveredBy(last.content, message))
+    ) {
+      return;
+    }
 
-    this.surfacedCronRunTaskMessages.add(runKey);
     this.store.addMessage(sessionId, {
       type: 'user',
       content: message,
@@ -10219,6 +10235,29 @@ this.logAssistantModelLabel(
     );
   }
 
+  /**
+   * 收口一次 cron run 的终态（引擎的 `cron` finished 事件）。
+   *
+   * @param payload 引擎 `cron` 事件的原始载荷（`unknown`，本函数自己做类型收窄；
+   *   调用方 handleGatewayEvent 的 cron 分支原样透传）。本函数只读这几个字段：
+   *   - `action`：必须是 `'finished'`，started 事件由 markCronSessionRunning 处理；
+   *   - `jobId` / `job` / `sessionKey` / `runAtMs`：交给 extractCronRunSessionKey 和
+   *     resolveOrCreateCronSession 解析本地会话，本函数不直接解释；
+   *   - `status`：引擎 CronRunStatus，`'ok' | 'error' | 'skipped'`；
+   *   - `error`：失败时的引擎原文（引擎在 ops-run.ts / ops-lifecycle.ts 的
+   *     finished emit 里带上的 `error` 字段）。只有 `status === 'error'` 且它非空
+   *     才算一次失败。
+   *
+   * @returns 无（`void`）。以下情况提前返回、不做任何结算：
+   *   - 没有 channelSessionSync；
+   *   - payload 不是对象，或 `action !== 'finished'`；
+   *   - 解析不出 cron 会话 key，或本地没有/建不出对应会话。
+   *   正常路径的两种终态：
+   *   - 失败 → 会话状态置 `error` + 写一条错误消息（供输入框上方的错误条渲染），
+   *     然后 return（不再走下面的 completed 分支）；
+   *   - 其它 → 仅当会话当前是 `running` 才置 `completed`，否则原样不动
+   *     （避免把后来者的状态结算掉）。
+   */
   private markCronSessionFinished(payload: unknown): void {
     if (!this.channelSessionSync) return;
     if (!isRecord(payload) || payload.action !== 'finished') return;
@@ -10226,13 +10265,42 @@ this.logAssistantModelLabel(
     const sessionKey = extractCronRunSessionKey(payload);
     if (!sessionKey || !isCronSessionKey(sessionKey)) return;
 
-    const sessionId = this.channelSessionSync.findExistingCronSessionId(sessionKey);
+    // Jobs announcing into an IM conversation own no local "[定时]" session, so
+    // `findExistingCronSessionId` has nothing to return for them. Resolve the
+    // same way the run's start did: the delivery conversation is what carries
+    // 执行中, and nothing else would ever settle it back (the polling fallback
+    // deliberately stands down while the in-flight marker is held).
+    const sessionId = this.channelSessionSync.findExistingCronSessionId(sessionKey)
+      ?? this.channelSessionSync.resolveOrCreateCronSession(sessionKey, payload);
     if (!sessionId) return;
 
     this.cronRunsInFlight.delete(sessionId);
 
     const session = this.store.getSession(sessionId);
-    if (!session || session.status !== 'running') return;
+    if (!session) return;
+
+    // 引擎在 finished 事件里给了这一轮的终态，之前这里一律当成功结算。
+    // 后果是「准备阶段就被拒」的失败在界面上完全消失：引擎还没发起 chat 就被
+    // 拒掉（例如 PreparedModelRuntimeOwnerNotPublishedError —— 插件世代在准备
+    // 模型期间被换掉），gateway 从没产生 chat 消息，所以
+    // ① lifecycle phase=error 的兜底等不到（它依赖 activeTurns，这条路径根本没
+    //    建立过 turn）；
+    // ② 这里又无条件写成 completed；
+    // ③ 随后的 CronHistorySync 拿到空历史（[CronHistorySync] empty history）。
+    // 三者叠加 = 会话里只剩开头那条任务提示词，输入框上方的错误条没有任何数据源，
+    // 用户看到「任务失败了但啥报错也没有」（2026-09-27 21:04 实机，用户连问三次）。
+    const runError = typeof payload.error === 'string' ? payload.error.trim() : '';
+    if (payload.status === 'error' && runError) {
+      if (session.status !== 'error') {
+        this.store.updateSession(sessionId, { status: 'error' });
+        this.emitSessionStatus(sessionId, 'error');
+      }
+      this.surfaceCronRunFailureMessage(sessionId, runError, payload);
+      this.notifySessionsChanged(sessionId);
+      return;
+    }
+
+    if (session.status !== 'running') return;
 
     this.store.updateSession(sessionId, { status: 'completed' });
     console.log(
@@ -10243,6 +10311,68 @@ this.logAssistantModelLabel(
     );
     this.emitSessionStatus(sessionId, 'completed');
     this.notifySessionsChanged(sessionId);
+  }
+
+  /**
+   * 把 cron run 的失败写进会话 —— 输入框上方错误条的唯一数据源就是转录里的错误
+   * 消息（见 coworkActiveError 的文件头注释），没有这条消息，一次「准备阶段就被
+   * 拒」的失败在会话里只剩开头那条任务提示词，用户看到的是「任务失败了但报错呢」。
+   *
+   * 只管从没建立过 turn 的失败：有 turn 的失败由 lifecycle phase=error 的兜底写
+   * （那条路径会落状态 + 错误消息 + abort），这里若也写就会同一次失败出两条报错
+   * （2026-09-27 已修过一次「同一次失败只出一条报错」，不能再倒退）。
+   *
+   * @param sessionId 本地会话 id，由 markCronSessionFinished 解析好后传入（已确认
+   *   该会话存在）。错误消息写进这个会话。
+   * @param rawError 引擎给的失败原文，已 trim 且非空。典型形如
+   *   `prepared model runtime plugin generation was superseded for <agentDir>`。
+   *   本函数不解析它的含义，只负责归类 + 落库。
+   * @param payload 同一个 cron finished 事件载荷，**仅用于日志**（取其中的
+   *   `jobId` 便于排查是哪次 run）。不参与任何判定。
+   *
+   * @returns 无（`void`）。两种情况什么都不写：
+   *   - 会话尾部最后一条已经是**落库文案相同**的 `system` 错误消息（有 turn 的失败已由
+   *     lifecycle 兜底写过，去重靠这一条 —— 比的是归类后的 content 而不是 rawError）；
+   *   - 归类后文案为空、addMessage 没落成（不会发生，保留兜底语义）。
+   *   正常路径副作用：往会话追加一条 `type: 'system'` 消息，metadata 带
+   *   `error`（友好文案）与可选 `errorDetail`（技术详情），并 emit `message` /
+   *   `error` 两个事件 —— 错误条就靠这条消息点亮。
+   */
+  private surfaceCronRunFailureMessage(
+    sessionId: string,
+    rawError: string,
+    payload: Record<string, unknown>,
+  ): void {
+    // 与所有其它错误出口同构：归类出友好文案 + 技术详情，错误条据此渲染。
+    // 引擎的 cron 终态只给一个 error 字符串（没有 provider/model 前缀），直接
+    // 交给归类器即可 —— 新增的「模型运行时世代被取代」规则在 main 侧同样生效。
+    const resolvedError = resolveOpenClawRuntimeError(rawError);
+
+    // 尾部已经挂着同一条错误就不再补 —— 与 lifecycle 兜底路径共存时的去重。
+    // 比的是**落库后的 content**（归类文案，实际就是个 i18n key），不是引擎原文：
+    // 拿 rawError 去比永远不相等，去重形同虚设。2026-09-27 实测同一个失败落了两条
+    // 一模一样的 `coworkErrorRuntimeReloaded` 错误消息，就是这里比错了对象。
+    //
+    // 读的必须是**含 system 行**的尾部：原先用 getRecentConversationMessages，
+    // 它的 SQL 写死 `type IN ('user','assistant')`（那是给 ChannelSync 比对网关
+    // user/assistant 窗口用的，不能改），于是 `last.type === 'system'` 永远为假，
+    // 这个去重从写下的那天起就没生效过。
+    const last = this.store.getRecentSessionMessages(sessionId, 1)[0];
+    if (last && last.type === 'system' && last.content.trim() === resolvedError.message) return;
+
+    const errorMsg = this.store.addMessage(sessionId, {
+      type: 'system',
+      content: resolvedError.message,
+      metadata: buildRuntimeErrorMetadata(resolvedError),
+    });
+    console.log(
+      '[CronRunStatus] cron run failed, surfacing error message.',
+      `Session ${sessionId}.`,
+      `Job ${typeof payload.jobId === 'string' ? payload.jobId : '(unknown)'}.`,
+      `Error ${rawError.slice(0, 200)}`,
+    );
+    this.emit('message', sessionId, errorMsg);
+    this.emit('error', sessionId, resolvedError.message);
   }
 
   private scheduleCronSessionSyncAfterFinish(payload: unknown): void {
@@ -14918,8 +15048,14 @@ this.logAssistantModelLabel(
         if (lastUser) {
           // Dedup: skip if this message already exists locally
           const session = this.store.getSession(sessionId);
+          // 引擎把 cron 提示词包成 `[cron:<id> <name>] <prompt>` 再追加时间块与
+          // 无人值守前言后才放进 run 的历史，而 app 在 run 一开始就把裸提示词
+          // surface 进了同一个会话。精确比对认不出这是同一条，于是每轮 run 都会
+          // 并排留下两条 user 消息 —— 渲染层剥掉 `[cron:…]` 前缀后两条长得一模
+          // 一样，用户看到的就是「任务消息发了两遍」。按提示词本体认。
           const existingUser = session?.messages.find(
-            (m: CoworkMessage) => m.type === 'user' && m.content.trim() === lastUser.text,
+            (m: CoworkMessage) => m.type === 'user'
+              && (m.content.trim() === lastUser.text || isCronPromptCoveredBy(lastUser.text, m.content)),
           );
           if (existingUser) {
             if (getLocalMediaAttachmentsKey(existingUser.metadata) !== getLocalMediaAttachmentsKey(lastUser.metadata)) {

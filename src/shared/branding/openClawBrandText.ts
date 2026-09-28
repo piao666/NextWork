@@ -23,3 +23,33 @@ export const replaceOpenClawBrandText = (text?: string | null): string => {
   if (!OPENCLAW_BRAND_PROBE.test(text)) return text;
   return text.replace(OPENCLAW_BRAND_PATTERN, 'NextWork');
 };
+
+/**
+ * 文案出口的扩展闸：除 openclaw 外，把 lobster 系内部名也一并处理掉。
+ *
+ * 供「用户可见文案」使用（全局 toast、i18n 文案）。起因 2026-09-27 测试反馈：
+ * 定时任务「模型不可用已自动切换」的 toast 里显示了 provider 前缀
+ * `lobsterai-server/qwen3.6-flash` —— 那条 toast 只经过 replaceOpenClawBrandText，
+ * 而它只认 openclaw。
+ *
+ * 为什么不直接把 replaceOpenClawBrandText 扩成这个：那一个还挂在若干可能携带
+ * 真实文件系统路径的出口上（安装目录里就有一个叫 LobsterAI 的段），一律改写会让
+ * 用户复制出来的路径失效。所以文案出口单独用这一个。
+ *
+ * 两条保护：
+ * - `lobster\s*ai` 后面紧跟 `.` 时不替换 —— 挡住 https://lobsterai.youdao.com
+ *   这类域名（i18n 里真有几条带它的 URL，改坏就没法点了）；
+ * - 模型 ref 的 provider 前缀只抹前缀、保留模型 id：toast 里显示 `qwen3.6-flash`
+ *   而不是 `lobsterai-server/qwen3.6-flash`。
+ */
+const MODEL_REF_PROVIDER_PREFIX = /\blobsterai-server\//gi;
+const LOOSE_BRAND_PATTERN = /openclaw|lobster\s*ai(?!\.)|\blobster\b(?!\.)/gi;
+const LOOSE_BRAND_PROBE = /openclaw|lobster/i;
+
+export const replaceUserVisibleEngineBrandText = (text?: string | null): string => {
+  if (typeof text !== 'string' || !text) return text ?? '';
+  if (!LOOSE_BRAND_PROBE.test(text)) return text;
+  return text
+    .replace(MODEL_REF_PROVIDER_PREFIX, '')
+    .replace(LOOSE_BRAND_PATTERN, 'NextWork');
+};

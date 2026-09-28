@@ -38,6 +38,22 @@ export const CoworkErrorI18nKey = {
   ToolCallingUnsupported: 'coworkErrorToolCallingUnsupported',
   ApiModeUnsupported: 'coworkErrorApiModeUnsupported',
   ConversationContentInvalid: 'coworkErrorConversationContentInvalid',
+  /**
+   * 引擎「准备好的模型运行时」在这一轮中途被判为已被取代
+   * （PreparedModelRuntimeOwnerNotPublishedError，见
+   * openclaw/src/agents/prepared-model-runtime-lease.ts）：插件世代
+   * （plugin generation）在准备模型期间被换掉 —— 配置同步、装/卸插件、引擎
+   * 重载都会触发，这一轮因此被拒绝。属于可自愈的瞬时失败，**不是**用户的
+   * 模型/额度/网络问题，所以不能落进 coworkErrorUnknown 那句「请检查模型配置」。
+   */
+  RuntimeReloaded: 'coworkErrorRuntimeReloaded',
+  /**
+   * 应用（gateway）重启打断了一个正在跑的定时任务（cron run）。引擎原文形如
+   * `cron: job interrupted by gateway restart`。和 RuntimeReloaded 同类 ——
+   * 可自愈的瞬时中断，**不是**用户的模型/额度/网络问题：重启后重跑即可。
+   * 归到 coworkErrorModelRequestFailed 会把人支去查模型配置。
+   */
+  CronRunInterruptedByRestart: 'coworkErrorCronRunInterruptedByRestart',
 } as const;
 
 export function isCoworkErrorI18nKey(value: string): value is string {
@@ -75,6 +91,16 @@ const UNAVAILABLE_NETWORK_CODE_PATTERN = String.raw`(?:ECONNREFUSED|ECONNRESET|E
 const ERROR_RULES: Array<[RegExp, string]> = [
   // OAuth / token refresh failures. Must precede generic auth handling.
   [new RegExp(`oauth.*(invalid|expired|failed|error|scope|token|callback|authorization|not completed)|auth[_ ]refresh|refresh[_ ]timeout|callback[_ ](timeout|validation)|${OAUTH_TOKEN_PATTERN}.*(expired|invalid)|invalid.*${OAUTH_TOKEN_PATTERN}|\\btoken\\b(?:\\s+has)?\\s+expired|\\binvalid\\s+token\\b|authorization method`, 'i'), CoworkErrorI18nKey.OAuthInvalid],
+  // 欠费优先于「权限」与「限流」（2026-09-27）。`forbidden` / `access denied` 这类
+  // 泛词规则排在下面，会把「403 Forbidden: 余额不足」这种夹带权限字样的欠费文本抢答成
+  // ModelAccessDenied —— 用户被告知"没权限"，实际该充值；定时任务侧还会据此触发
+  // 「自动换个模型重跑」，而换哪个都没钱。这里前置的是**欠费证据的窄判定**
+  // （QUOTA_INSUFFICIENT_EVIDENCE_PATTERN，与 token proxy 收集证据用的是同一条）。
+  //
+  // 刻意不整条前移下面的 billing 规则：那条含 `billing`、`\b402\b`、`quota[_ ]exceeded`
+  // 等宽词，前移会把 `RESOURCE_EXHAUSTED: quota exceeded` 从「限流」抢成「欠费」
+  // （见 rate-limit 规则上方的注释，那是刻意的既有语义）。
+  [QUOTA_INSUFFICIENT_EVIDENCE_PATTERN, CoworkErrorI18nKey.InsufficientBalance],
   // Provider/model permission errors. Must precede generic auth handling.
   [/无权访问|没有权限|access denied|access.*forbidden|forbidden|permission denied|auth[_ ]scope/i, CoworkErrorI18nKey.ModelAccessDenied],
   // `model not allowed: <provider>/<model>` 是引擎对「这个账号拿不到这个模型」的
@@ -131,6 +157,27 @@ const ERROR_RULES: Array<[RegExp, string]> = [
   [/gateway.*disconnect|client disconnected/i, 'coworkErrorGatewayDisconnected'],
   [/service restart/i, 'coworkErrorServiceRestart'],
   [/gateway.*draining|draining.*restart/i, 'coworkErrorGatewayDraining'],
+  // 模型运行时世代被取代（见 CoworkErrorI18nKey.RuntimeReloaded）。2026-09-27
+  // 实机：定时任务「成语」21:04 中招（当时正好在同步配置/重载引擎），任务详情页
+  // 只给出兜底的「任务执行出错，请重试。如果问题持续出现，请检查模型配置。」，
+  // 真正的原因（插件世代被取代）被 formatScheduledTaskLastError 的兜底吃掉，
+  // 用户连问三次「报错呢」「到底哪里干没了」。归到这一类后，用户看到的是
+  // 「刚更新过配置/插件，重试即可」，而不是被支去查模型配置。
+  [
+    /prepared model runtime plugin generation was superseded|PreparedModelRuntimeOwnerNotPublished/i,
+    CoworkErrorI18nKey.RuntimeReloaded,
+  ],
+  // 应用（gateway）重启打断了正在跑的 cron run（见
+  // CoworkErrorI18nKey.CronRunInterruptedByRestart）。2026-09-27 23:25 实机：
+  // 用户重启 app 装新包，正好打断一次手动触发的「科技早报」，会话里落了一条
+  // 「任务执行失败」，文案却是兜底的「模型请求失败，请重试…」—— 用户被支去
+  // 查模型配置，而真实原因（重启）和模型毫无关系。引擎原文是英文模板，
+  // 不命中上面任何 restart 规则（`service restart` / `draining restart` 都不匹配
+  // `job interrupted by gateway restart`），故必须显式列一条。
+  [
+    /job interrupted by gateway restart|interrupted by (?:a )?gateway restart/i,
+    CoworkErrorI18nKey.CronRunInterruptedByRestart,
+  ],
   // Local file write/tool validation failures. Must precede generic network handling.
   [/Validation failed for tool ["']write["'][\s\S]*(path|must have required properties path)|write failed|failed to write/i, CoworkErrorI18nKey.FileWriteFailed],
   // Engine-side session transcript lock: another task still owns the session

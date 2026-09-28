@@ -1,5 +1,6 @@
 import {
   AUTO_FAILOVER_CANDIDATE_CHAINS,
+  PROVIDER_LOBSTERAI_SERVER,
   normalizeModelIdForFailover,
   resolveNextAutoFailoverModel,
   type AutoFailoverTier,
@@ -27,6 +28,37 @@ import {
  *
  * 目录快照是唯一判据：没有快照（服务端模型列表没同步到）时一律放弃 ——
  * 宁可不换，也不拿旧知识猜一个可能同样已死的模型。
+ *
+ * ══ 原 ref 已经丢了怎么办（2026-09-28）══
+ *
+ * 2026-09-27 及以前的兜底是**把 payload.model 清空**（写 `{ model: null }`，
+ * 引擎按 mergeCronPayload 删掉该字段）—— 造型号时挑出的候选被当场丢弃，只留
+ * 一个 "Auto"。2026-09-27 20:13 实机日志：
+ *
+ *   job d0eb3a45 model "lobsterai-server/qwen3.6-flash" unavailable →
+ *   switched the job to Auto (catalog suggested "lobsterai-server/MiniMax-M2.5",
+ *   tier=default, by=same-tier)
+ *
+ * 挑出来了、判过档了，结果写进任务的是 Auto —— 之后这个任务每轮走引擎的 auto
+ * 路由（于是消息标签显示引擎当轮挑的模型），输入框却恒显示 "Auto"，两者对不上，
+ * 用户 2026-09-28 报障："这俩任务一开始是不同的模型，结果另外一个展示 qwen
+ * 结果都是 auto 了，是不是这块没做升档？"。
+ *
+ * 清空成 Auto 还断了自己的后路：`payload.model` 空了以后，
+ * 上游两道闸（CronJobService 的 maybeCheckModelBeforeRun /
+ * maybeAutoRetryModelUnavailable）都以 `if (!modelRef) return` 早退，理由是
+ * "No pinned model means the job is already on Auto — nothing to switch" ——
+ * 而**任务表单里模型是必填的**（TaskForm 的 scheduledTasksFormValidationModelRequired，
+ * 且它的 ModelSelector 连 auto 项都没有），用户根本造不出"故意不钉模型"的任务。
+ * 所以"空 model"只可能来自上面那次清空，是**损坏态**，不是用户意图；按"用户选择
+ * Auto"对待等于把它永久钉死（实机：成语任务 20:13 被清空后到 09-28 一直 Auto）。
+ *
+ * 因此这里把空 ref 也接进来：判不出原档位（`tierOfChainMember` 无从下手），
+ * 直接按任务内容判档 —— 正是用户要的"根据任务的复杂程度自己切换模型"。
+ * 前缀也剥不出来了，由调用方用 providerPrefixWhenCurrentRefMissing 补上
+ * （候选链全是那一个 provider 下的服务端模型，见 coworkAutoFailover 的
+ * DOMESTIC ONLY 纪律）；不补就把裸 id 写进任务，引擎按 `<provider>/<id>`
+ * 匹配时会拒掉，等于换个姿势继续失败。
  */
 export type CronModelFallbackPlan =
   | { action: 'retry-current' }
@@ -72,10 +104,28 @@ export async function planCronModelFallback(params: {
   resolvePromptTier: () => Promise<AutoFailoverTier | null>;
   /** 已试过的模型（短 id，含任务原本的模型）。 */
   triedModelIds?: readonly string[];
+  /**
+   * `currentModelRef` 已经丢了（任务被旧版兜底清空成 Auto）时，是否仍然按任务
+   * 内容判档挑一个模型写回。默认 **true**：那种空 ref 是损坏态、不是用户意图
+   * （判据见文件头的 2026-09-28 段），放弃就等于把任务永久钉死在 Auto 上。
+   *
+   * 显式传 false 可拿回旧语义（把空 ref 当"纯投递类 payload"放弃）。
+   */
+  switchWhenCurrentRefMissing?: boolean;
+  /**
+   * 上一种情况下补的 provider 前缀 —— 原 ref 没了，剥不出前缀来。
+   * 缺省是候选链所属的那个服务端 provider（链全是它下面的模型，所以写着
+   * `lobsterai-server/x` 的 ref 是引擎一定认的形式）；不补的话写进任务的是裸
+   * id，引擎按 `<provider>/<id>` 匹配时会拒掉，等于换个姿势继续失败。
+   */
+  providerPrefixWhenCurrentRefMissing?: string;
 }): Promise<CronModelFallbackPlan> {
   const rawRef = params.currentModelRef?.trim() ?? '';
   const currentId = normalizeModelIdForFailover(rawRef);
-  if (!currentId) {
+  // 空 ref = 任务被旧版兜底清空过（表单必填，用户造不出来）。默认照样往下走去
+  // 换一个模型 —— 见文件头 2026-09-28 段。
+  const currentRefMissing = !currentId;
+  if (currentRefMissing && params.switchWhenCurrentRefMissing === false) {
     return { action: 'give-up', reason: 'empty-model-ref' };
   }
 
@@ -87,13 +137,15 @@ export async function planCronModelFallback(params: {
     return { action: 'give-up', reason: 'no-catalog' };
   }
 
-  // 刷新目录后模型还在 → 保持既有行为（拿同一个模型重跑一次）。
-  if (catalog.has(currentId)) {
+  // 刷新目录后模型还在 → 保持既有行为（拿同一个模型重跑一次）。空 ref 没有
+  // "还在不在"可言，跳过这一判。
+  if (currentId && catalog.has(currentId)) {
     return { action: 'retry-current' };
   }
 
-  const triedModelIds = [...(params.triedModelIds ?? []), currentId];
-  const chainTier = tierOfChainMember(currentId);
+  // 空串不能留在 tried 里：它不匹配任何候选，留着只是噪音（下游按 id 相等过滤）。
+  const triedModelIds = [...(params.triedModelIds ?? []), currentId].filter(Boolean);
+  const chainTier = currentId ? tierOfChainMember(currentId) : null;
   let tier: AutoFailoverTier;
   let decidedBy: CronModelFallbackDecision;
   if (chainTier) {
@@ -127,8 +179,13 @@ export async function planCronModelFallback(params: {
 
   // 沿用原 ref 的 provider 前缀（`lobsterai-server/x` → `lobsterai-server/y`）：
   // 裸 id 与带前缀的 ref 在引擎名单里都可能出现，前缀由任务自己决定，不由这里改。
+  // 原 ref 丢了（清空过）时剥不出来，用调用方给的缺省前缀补上。
   const slashIndex = rawRef.indexOf('/');
-  const providerPrefix = slashIndex >= 0 ? rawRef.slice(0, slashIndex + 1) : '';
+  const providerPrefix = slashIndex >= 0
+    ? rawRef.slice(0, slashIndex + 1)
+    : (currentRefMissing
+      ? params.providerPrefixWhenCurrentRefMissing ?? `${PROVIDER_LOBSTERAI_SERVER}/`
+      : '');
   return {
     action: 'switch',
     modelRef: `${providerPrefix}${chosen}`,

@@ -7,9 +7,25 @@ import {
   setTasks,
 } from '../store/slices/scheduledTaskSlice';
 
-const { dispatch } = vi.hoisted(() => ({ dispatch: vi.fn() }));
+// loadTasks / loadRuns / loadAllRuns 都要先读当前状态，再决定要不要把界面退回
+// Loading（「回读走静默刷新」那条规则）。而 store 是从 Redux 单例上取的，测试里
+// 没有真 store —— mock 只给 dispatch 的话，一进 loadTasks 就
+// `TypeError: store.getState is not a function`，断言根本跑不到。所以补一份最小
+// 状态树；初值取 starting（非 ready），与用例期望的 Loading→Starting 一致。
+const { dispatch, getState } = vi.hoisted(() => {
+  const state = {
+    scheduledTask: {
+      taskListStatus: 'starting',
+      allRunsStatus: 'starting',
+      runsStatus: {} as Record<string, string>,
+      pendingRunAtMs: {} as Record<string, number>,
+      tasks: [] as unknown[],
+    },
+  };
+  return { dispatch: vi.fn(), getState: vi.fn(() => state) };
+});
 
-vi.mock('../store', () => ({ store: { dispatch } }));
+vi.mock('../store', () => ({ store: { dispatch, getState } }));
 vi.mock('./i18n', () => ({
   i18nService: { t: (key: string) => key },
 }));

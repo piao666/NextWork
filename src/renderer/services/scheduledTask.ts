@@ -17,7 +17,7 @@ import {
   addTask,
   appendAllRuns,
   appendRuns,
-  clearRunPending,
+  clearTaskRunning,
   markRunPending,
   markTaskRunning,
   removeTask,
@@ -34,6 +34,7 @@ import {
   setTasks,
   updateTask,
   updateTaskState,
+  resetPendingRuns,
 } from '../store/slices/scheduledTaskSlice';
 import { authService } from './auth';
 import { i18nService } from './i18n';
@@ -85,9 +86,18 @@ function hasTaskDataAnomaly(task: ScheduledTask): boolean {
   return false;
 }
 
+/**
+ * 已经提示过的那批异常任务（id 名单）。同一批异常不重复提示：列表现在会有两次回读
+ * ——引擎没就绪时的本地快照、就绪后的真数据——名单没变时不该弹第二个 toast。
+ */
+let lastAnomalySignature: string | null = null;
+
 function checkTasksForAnomalies(tasks: ScheduledTask[]): void {
   const anomalous = tasks.filter(hasTaskDataAnomaly);
   if (anomalous.length === 0) return;
+  const signature = anomalous.map(task => task.id).sort().join('\u0000');
+  if (signature === lastAnomalySignature) return;
+  lastAnomalySignature = signature;
 
   const name = anomalous[0].name;
   const msg = i18nService.t('scheduledTasksDataAnomalyWarning').replace('{name}', name);
@@ -138,7 +148,10 @@ export class ScheduledTaskService {
       clearTimeout(timer);
       this.pendingRunTimers.delete(taskId);
     }
-    store.dispatch(clearRunPending(taskId));
+    // 走 clearTaskRunning 而不是 clearRunPending：解锁意味着这一轮的结局已经落定
+    // （或确实等不来了），本地那条乐观的 runningAtMs 必须一起收掉 —— 详情页的
+    // 「已运行 {duration}」读的就是它，只解按钮不清计时，界面会继续显示运行中。
+    store.dispatch(clearTaskRunning(taskId));
   }
 
   private schedulePendingRunWatchdog(taskId: string, delayMs: number): void {
@@ -149,7 +162,9 @@ export class ScheduledTaskService {
       this.pendingRunTimers.delete(taskId);
       // 期间又派发过一轮（模型兜底重跑）就归新的计时器管，别把新的锁放掉。
       if (store.getState().scheduledTask.pendingRunAtMs[taskId] !== scheduledFor) return;
-      store.dispatch(clearRunPending(taskId));
+      // 等不到结局就是引擎侧把这一轮丢了，本地那条乐观的运行态已经不可信：
+      // 一起收掉再回读，别让计时器在没有主人的情况下继续跑。
+      store.dispatch(clearTaskRunning(taskId));
       // 本地没等到结局说明引擎状态已经不可信（运行被丢掉了），回读一次对齐。
       void this.loadTasks();
     }, delayMs);
@@ -175,6 +190,55 @@ export class ScheduledTaskService {
     this.unlockRunButton(taskId);
   }
 
+  /**
+   * 用主进程回的权威任务列表，收掉本地已经站不住的派发锁。
+   *
+   * 只在就绪回读（ready:true）时调用 —— 引擎没起来时主进程回来的是上次成功的快照，
+   * 那个快照本身就可能停在「运行中」那一刻，拿它做判据会把正在跑的任务误判成结束。
+   *
+   * 两条判据，任一成立就解锁：
+   *   ① `lastRunAtMs >= 派发时刻`：那一轮已经收尾（引擎只在结局里写 lastRunAtMs，
+   *      与 settlePendingRun 同一套判据，只是这里不依赖事件推送，回读也能收敛）。
+   *   ② 主进程明确说它现在不在跑，且派发已经过了兜底时限：这一轮压根没跑起来
+   *      （引擎排队中重启、上一个进程死掉），不可能再等来结局。
+   *
+   * 存在的意义就是给计时器一个不依赖 setTimeout 的停止点。原来只有 180s 的
+   * PENDING_RUN_WATCHDOG_MS 兜底，而它是进程内定时器 —— app 重启即消失，锁就
+   * 永久留下，界面一直显示「运行中」，耗时每秒往上加。
+   */
+  private reconcileLocalRunState(tasks: ScheduledTask[]): void {
+    const pending = store.getState().scheduledTask.pendingRunAtMs;
+    const ids = Object.keys(pending);
+    if (ids.length === 0) return;
+
+    const nowMs = Date.now();
+    for (const id of ids) {
+      const pendingAtMs = pending[id];
+      const task = tasks.find(t => t.id === id);
+      // 任务已经不在了，锁跟着走。
+      if (!task) {
+        console.debug('[ScheduledTask] clearing local run lock for a removed task:', id);
+        store.dispatch(clearTaskRunning(id));
+        continue;
+      }
+      if ((task.state.lastRunAtMs ?? 0) >= pendingAtMs) {
+        store.dispatch(clearTaskRunning(id));
+        continue;
+      }
+      const engineSaysIdle =
+        !task.state.runningAtMs && task.state.lastStatus !== 'running';
+      if (engineSaysIdle && nowMs - pendingAtMs > PENDING_RUN_WATCHDOG_MS) {
+        console.debug('[ScheduledTask] clearing a stale local run lock:', JSON.stringify({
+          taskId: id,
+          pendingAtMs,
+          lastRunAtMs: task.state.lastRunAtMs,
+          lastStatus: task.state.lastStatus,
+        }));
+        store.dispatch(clearTaskRunning(id));
+      }
+    }
+  }
+
   private refreshAfterRun(taskId: string): void {
     void this.loadTasks();
     const last = this.lastRunsRequests.get(taskId);
@@ -187,6 +251,12 @@ export class ScheduledTaskService {
   async init(): Promise<void> {
     if (this.initialized) return;
     this.initialized = true;
+
+    // 上个进程留下的派发锁在新进程里不可能还成立：那一轮要么已经跑完，要么随进程
+    // 一起没了；而当初兜底的 setTimeout 是进程内的，重启即失效。不在这里丢掉，
+    // pendingRunAtMs 就成了一份没有主人的计时器 —— 任务卡片会一直显示「运行中」，
+    // 耗时还随着时间往上滚（2026-09-27 报障：「我本地停止…还显示执行 26 分钟」）。
+    store.dispatch(resetPendingRuns());
 
     this.setupListeners();
     await this.loadTasks();
@@ -269,11 +339,23 @@ export class ScheduledTaskService {
       const result = await api.list();
       if (this.taskListRequestId !== requestId) return;
       if (result.ready === false) {
+        // 引擎还没起来（冷启动 20~30s）。主进程会顺手把上次读到的列表快照带回来
+        // （见 ScheduledTaskSnapshotStore）：有快照就直接显示，不要把用户已经见过的
+        // 列表换成「定时任务服务正在启动...」——那是"数据凭空消失"的观感，也是这份
+        // 快照存在的全部理由。确实没有任何数据时才进 Starting。
+        if (result.tasks && result.tasks.length > 0) {
+          checkTasksForAnomalies(result.tasks);
+          store.dispatch(setTasks(result.tasks));
+          return;
+        }
         store.dispatch(setTaskListStatus(ScheduledTaskDataStatus.Starting));
         return;
       }
       if (result.success && result.tasks) {
         checkTasksForAnomalies(result.tasks);
+        // 先收本地锁再落权威列表：就绪回读是「引擎真的说话了」，本地乐观态到这一
+        // 刻已经没有存在理由，收不掉就会出现「任务早停了、界面还在滚已运行时间」。
+        this.reconcileLocalRunState(result.tasks);
         store.dispatch(setTasks(result.tasks));
       } else {
         const message = result.error || 'Failed to load scheduled tasks';

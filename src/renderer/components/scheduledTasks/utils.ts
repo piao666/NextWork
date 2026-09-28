@@ -1,6 +1,6 @@
 import cronstrue from 'cronstrue/i18n';
 
-import { classifyErrorKey, CoworkErrorI18nKey, looksLikeLocalizedErrorCopy } from '../../../common/coworkErrorClassify';
+import { classifyErrorKey, CoworkErrorI18nKey, isLobsterAIQuotaExhaustedError, looksLikeLocalizedErrorCopy } from '../../../common/coworkErrorClassify';
 import { stripCronUnattendedPreamble } from '../../../common/cronUnattendedPreamble';
 import { isScheduledTaskModelUnavailableError } from '../../../scheduledTask/modelUnavailable';
 import type {
@@ -105,6 +105,34 @@ export function formatScheduledTaskLastError(lastError: string): string {
  */
 export function formatScheduledTaskRunError(runError: string | null | undefined): string {
   return sanitizeUserVisibleBrandText(formatScheduledTaskLastError(runError ?? ''));
+}
+
+/**
+ * 原始报错文本，仅当它被友好文案替换掉时才返回 —— 供界面上的「技术详情」展开。
+ *
+ * coworkErrorClassify 的注释里写明这是设计承诺（「the original stays available in
+ * the technical-details disclosure」），对话侧兑现了（AssistantTurnBlock 的
+ * SystemErrorTechnicalDetail），定时任务侧三个界面（详情页 / 运行历史 / 运行弹窗）
+ * 一个都没兑现 —— 原文在 UI 层被彻底丢掉，剩下的只有一句没有信息量的兜底
+ * 「任务执行出错，请重试」。2026-09-27 用户对着失败的任务连问三次「报错也没有？
+ * 到底哪里干没了？」「warning 报错呢？」。brand 消毒也算替换（原文里的服务商名
+ * 值得诊断时看一眼），所以按消毒后的结果比较。
+ *
+ * @param lastError 任务级 `task.state.lastError`，或单次 run 的 `run.error`。
+ *   可能为 `null` / `undefined` / 空串（成功 run 就是这种），原样来自 gateway。
+ * @returns 界面上「技术详情」该展开的原文：
+ *   - 原文非空且被改写过（友好文案或 brand 消毒改变了它）→ 返回 trim 后的原文；
+ *   - 原文为空（含只有空白）→ `null`；
+ *   - 原文与友好文案一字不差 → `null`（没被吞，不必复读一遍）。
+ *   调用方拿 `null` 就整块不渲染「技术详情」，所以返回 null 是常态、不是错误。
+ */
+export function resolveScheduledTaskErrorDetail(
+  lastError: string | null | undefined,
+): string | null {
+  const raw = (lastError ?? '').trim();
+  if (!raw) return null;
+  const friendly = formatScheduledTaskRunError(raw);
+  return friendly && friendly !== raw ? raw : null;
 }
 
 const WEEKDAY_KEYS = [
@@ -789,9 +817,37 @@ export const TaskDisplayStatus = {
 } as const;
 export type TaskDisplayStatus = typeof TaskDisplayStatus[keyof typeof TaskDisplayStatus];
 
+/**
+ * 引擎报 `lastStatus: 'running'` 但早就没收尾时，多久之后不再当「运行中」。
+ *
+ * 这个标记由引擎在 run 开始时写进 job state，正常情况下结束时的写回会覆盖它。
+ * 但写回会被丢：2026-09-27 当天日志里 116 次 `started` 对 115 次 `finished`，
+ * 17:41:15 那一轮永远没有结局事件（引擎侧 receipt 却是 ok），标记就留在了 job
+ * state 里，直到下一轮成功才被覆盖。而**引擎从不写 `runningAtMs`**（state_json
+ * 里根本没这个字段），这个标记是界面判「运行中」的唯一依据 —— 于是任务早跑完了，
+ * 卡片和详情页还在转，用户看到的就是「上个任务没停止」。
+ *
+ * 判据用 `lastRunAtMs`：它是**本轮开始时刻**，真在跑的任务也不会刷新它，所以
+ * `now - lastRunAtMs` 就是这一轮已经过去的时间。取 15 分钟是为了留足余量 ——
+ * 实测所有 cron 运行都在 3 分钟内（最长 65.7s），15 分钟足够长到不会误伤，
+ * 又足够短到能在用户察觉之前把残留收掉。
+ *
+ * `lastRunAtMs` 为 null 时不做判断（保守认 Running）：没有起点就无从谈「陈旧」，
+ * 宁可多显示一会儿运行中，也不能把真在跑的任务说成没跑。
+ */
+const RUNNING_STALE_MS = 15 * 60 * 1000;
+
 export function getTaskDisplayStatus(task: ScheduledTask): TaskDisplayStatus {
   const { state } = task;
-  if (state.runningAtMs || state.lastStatus === 'running') return TaskDisplayStatus.Running;
+  if (state.runningAtMs) return TaskDisplayStatus.Running;
+  if (state.lastStatus === 'running') {
+    const startedAtMs = state.lastRunAtMs;
+    if (startedAtMs === null || Date.now() - startedAtMs <= RUNNING_STALE_MS) {
+      return TaskDisplayStatus.Running;
+    }
+    // 残留：本轮早就过了任何可能的运行时长，引擎却没留下结局。按「上一次运行」
+    // 的如实结论往下判 —— running 不是结论，不该被当成结论展示。
+  }
   if (!task.enabled) return TaskDisplayStatus.Paused;
   if (state.lastStatus === 'success') return TaskDisplayStatus.Success;
   if (state.lastStatus === 'error') return TaskDisplayStatus.Error;
@@ -842,6 +898,12 @@ export function isScheduledTaskModelUnavailable(
   // the model. Success nulls out lastError, so this never contradicts a green run.
   const lastError = task.state.lastError;
   if (lastError && isScheduledTaskModelUnavailableError(lastError)) return true;
+
+  // 服务端原因优先：lastError 已经明说是欠费/额度用尽，就不要再落到下面的目录判定
+  // —— 那时「ref 不在目录里」只是套餐随充值状态变化的表征（没钱 → 服务端不返回该
+  // 模型），而 banner 会劝用户「重新选择模型」，对没钱这件事毫无帮助。2026-09-27
+  // 账号 17800000012 实测：403 欠费的任务横幅挂着「模型不可用」，用户以为自己选错了模型。
+  if (lastError && isLobsterAIQuotaExhaustedError(lastError)) return false;
 
   // Catalog verdict: the ref no longer resolves against the synced model list.
   // This fires regardless of run status: an admin disabling a model removes it

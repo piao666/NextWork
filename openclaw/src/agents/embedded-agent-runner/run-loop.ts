@@ -605,6 +605,7 @@ export async function runPreparedEmbeddedLoop(
         attemptCompactionCount: terminalAttemptCompactionCount,
         prepared: terminalPrepared,
         finalizationOutcome: settledTurnFinalizationOutcome,
+        afterTerminalFailure: settledTurnFinalizationAfterFailure,
       } = finalizedTerminal;
       lastRunPromptUsage = finalizedTerminal.lastRunPromptUsage;
       if (
@@ -689,6 +690,7 @@ export async function runPreparedEmbeddedLoop(
         apiKeyInfo: getApiKeyInfo(),
         agentHarnessId: agentHarness.id,
         settledTurnFinalizationOutcome,
+        settledTurnFinalizationAfterFailure,
         pluginHarnessOwnsTransport,
         pluginHarnessOwnsAuthBootstrap,
         reportedModelRef,

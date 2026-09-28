@@ -5,15 +5,26 @@ import {
 } from '@shared/auth/constants';
 
 /**
- * Per-account stable scope for library cloud / sites. Mirrors the upstream
- * (official) createAccountOwnerKey precedence — userId ?? id ?? yid — without
- * the enterprise prefix, since the enterprise account pipeline is not merged
- * into this branch.
+ * Per-account stable scope for library cloud / sites.
+ *
+ * 与主进程 accountOwner.ts 的 pickAccountOwnerId 同一口径：能被区分账号的字段
+ * （userId / 手机号）优先，租户内序号类的 `id` 垫底。两个账号算出同一个值时，
+ * `accountGeneration` 不会变，账号级重置（侧栏会话桶、自建员工列表）就整套哑掉。
  */
 const resolveAccountOwnerKey = (user: UserProfile | null | undefined): string | null => {
   const userId = user?.userId?.trim();
   if (userId) return userId;
+  // 手机号必须排在 id 前面（2026-09-27）。多企业短信登录通道组装 user 时写的是
+  // `id: String(loginData.userId)`，而那个 userId 是**租户内序号** —— 实测
+  // 17800000012 与 17800000063 都是 `"1"`。拿它当账号标识会让两个账号算出同一个
+  // key、accountGeneration 也相等，于是换账号时渲染层不重置（侧栏残留上一个账号
+  // 的会话，用户截图报障）。手机号是那条通道里唯一能区分账号的字段。
+  const phone = user?.phone?.trim();
+  if (phone) return phone;
+  // id 允许字符串形态：老通道存的是 `String(id)`，不是数字。数字 id 是 profile
+  // 接口的租户内序号，只在实在没有别的标识时才用。
   const id = user?.id ?? user?.userId;
+  if (typeof id === 'string' && id.trim()) return id.trim();
   if (typeof id === 'number' && Number.isFinite(id)) return String(id);
   const yid = user?.yid?.trim();
   if (yid) return yid;

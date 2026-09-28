@@ -1,4 +1,4 @@
-import { replaceOpenClawBrandText } from '@shared/branding/openClawBrandText';
+import { replaceUserVisibleEngineBrandText } from '@shared/branding/openClawBrandText';
 
 import { configService } from './config';
 
@@ -2190,6 +2190,10 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkErrorModelRequestFailed: '模型请求失败，请重试。如果问题持续出现，请查看技术详情或检查模型配置。',
     coworkErrorToolLoopBlocked: '模型重复调用了同一工具，任务已停止以避免无效循环。请重试或换一种说法。',
     coworkErrorSessionFileLocked: '检测到该对话仍有任务在执行，暂时无法发送新消息。任务完成后将自动恢复。',
+    // 引擎的模型运行时随配置/插件更新重新加载，这一轮被拒（可自愈）。刻意不写成
+    // 「请检查模型配置」—— 2026-09-27 用户就是被那句支去查模型，实际只需重试。
+    coworkErrorRuntimeReloaded: '模型运行时刚随配置或插件更新重新加载，本次运行已取消。稍后会自动重试。',
+    coworkErrorCronRunInterruptedByRestart: '应用重启导致这次任务被中断，没有产生结果。重新运行一次即可。',
     coworkErrorTechnicalDetails: '技术详情',
     coworkErrorModelLabel: '模型',
     coworkErrorModelSourceNextWorkPlan: 'NextWork 套餐',
@@ -6281,6 +6285,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
       'Model request failed. Please retry. If the issue persists, review the technical details or check your model configuration.',
     coworkErrorToolLoopBlocked: 'The model repeatedly called the same tool, so the task was stopped to prevent a loop. Retry or rephrase the request.',
     coworkErrorSessionFileLocked: 'A task is still running in this conversation. New messages are temporarily unavailable and will be restored automatically when the task finishes.',
+    coworkErrorRuntimeReloaded: 'The model runtime reloaded after a configuration or plugin update, so this run was cancelled. It will retry automatically.',
+    coworkErrorCronRunInterruptedByRestart: 'The app restarted while this task was running, so it was interrupted and produced no result. Just run it again.',
     coworkErrorTechnicalDetails: 'Technical details',
     coworkErrorModelLabel: 'Model',
     coworkErrorModelSourceNextWorkPlan: 'NextWork plan',
@@ -8325,9 +8331,10 @@ class I18nService {
       // 尝试从另一种语言获取
       const fallbackTranslation = translations[this.currentLanguage === 'zh' ? 'en' : 'zh'][key];
       // 兜底再走一道引擎名替换：现值里已经没有 openclaw 了，挡的是将来新加的文案。
-      return replaceOpenClawBrandText(fallbackTranslation || key);
+      // 用扩展闸（含 lobster 系内部名）：这条是全部 UI 文案的唯一总出口，宁可宽一点。
+      return replaceUserVisibleEngineBrandText(fallbackTranslation || key);
     }
-    return replaceOpenClawBrandText(translation);
+    return replaceUserVisibleEngineBrandText(translation);
   }
 
   subscribe(listener: () => void): () => void {

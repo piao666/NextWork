@@ -11,7 +11,7 @@ import {
   AppUpdateStatus,
   isManualDownloadUrl,
 } from '../shared/appUpdate/constants';
-import { replaceOpenClawBrandText } from '../shared/branding/openClawBrandText';
+import { replaceUserVisibleEngineBrandText } from '../shared/branding/openClawBrandText';
 import {
   LibraryNavigationEvent,
   LibrarySourceFilter,
@@ -1584,7 +1584,9 @@ useEffect(() => {
       const message = (e as CustomEvent<string>).detail;
       // toast 的 detail 大量来自主进程的 Error message（steer / BTW / 发送失败 / 修复失败等），
       // 里面会带内部引擎名。统一在这里过一道，各处 dispatch 点就不必各自处理。
-      if (message) showToast(replaceOpenClawBrandText(message));
+      // 用扩展闸而不是 replaceOpenClawBrandText：定时任务「已自动切换模型」的 toast
+      // 里带的是 provider 前缀 `lobsterai-server/<model>`，只认 openclaw 的那道拦不住。
+      if (message) showToast(replaceUserVisibleEngineBrandText(message));
     };
     window.addEventListener('app:showToast', handler);
     return () => window.removeEventListener('app:showToast', handler);

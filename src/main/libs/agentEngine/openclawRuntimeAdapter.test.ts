@@ -2370,7 +2370,11 @@ test('pollChannelSessions recovers a missed cron event without retaining run-sco
   const channelSyncState = channelSync as unknown as { rejectedKeys: Set<string> };
   expect(channelSyncState.rejectedKeys.size).toBe(0);
   expect(adapter.sessionIdBySessionKey.get(sessionKey)).toBe(session.id);
-  expect(adapter.latestCronSessionKeyByCacheKey.get('agent:ops:cron:daily-monitor')).toBe(sessionKey);
+  // cacheKey 是「同一个 job 的本地身份」，刻意不含 agentId / runId —— 引擎对同一个
+  // job 会同时用 `cron:<jobId>` 和 `agent:<agentId>:cron:<jobId>:run:<runId>` 两种
+  // 写法广播事件，分开缓存会让同一个 job 长出两套绑定、两个本地会话。这里查的是
+  // 归一后的身份，值仍是引擎给的原样 sessionKey。
+  expect(adapter.latestCronSessionKeyByCacheKey.get('cron:daily-monitor')).toBe(sessionKey);
   expect(requests.map(request => request.method)).toEqual(['sessions.list', 'chat.history']);
 });
 
@@ -4549,6 +4553,14 @@ function createReconcileStore(
         return session.messages
           .filter((message) => message.type === 'user' || message.type === 'assistant')
           .slice(-limit);
+      },
+      // 真 store 的 getRecentSessionMessages **不过滤 type**（它存在的意义就是
+      // 给「这条会话最后落的是什么」这类判定用，见 coworkStore 里的注释），替身
+      // 必须照做 —— 否则 surfaceCronRunFailureMessage 那类调用点在测试里会
+      // TypeError（该方法缺了会在运行时炸，而不是编译期）。
+      getRecentSessionMessages: (sessionId: string, limit: number) => {
+        if (sessionId !== session.id) return [];
+        return session.messages.slice(-limit);
       },
       getAllConversationMessages: (sessionId: string) => {
         if (sessionId !== session.id) return [];
@@ -10606,6 +10618,14 @@ function createHistoryStore(messages: Array<Record<string, unknown>>) {
           .filter((message) => message.type === 'user' || message.type === 'assistant')
           .slice(-limit);
       },
+      // 真 store 的 getRecentSessionMessages **不过滤 type**（它存在的意义就是
+      // 给「这条会话最后落的是什么」这类判定用，见 coworkStore 里的注释），替身
+      // 必须照做 —— 否则 surfaceCronRunFailureMessage 那类调用点在测试里会
+      // TypeError（该方法缺了会在运行时炸，而不是编译期）。
+      getRecentSessionMessages: (sessionId: string, limit: number) => {
+        if (sessionId !== session.id) return [];
+        return session.messages.slice(-limit);
+      },
       getAllConversationMessages: (sessionId: string) => {
         if (sessionId !== session.id) return [];
         return session.messages
@@ -10734,7 +10754,10 @@ test('cron run system history tracks equal-length runs by raw session key', asyn
   ]);
   expect(adapter.gatewayHistoryCountBySession.has(session.id)).toBe(false);
   expect(adapter.cronHistoryCursorBySession.get(session.id)).toEqual({
-    runHistoryKey: secondRunKey,
+    // runHistoryKey 由 cacheKey（已按 jobId 归一）拼 runId，所以这里是
+    // `cron:<jobId>:run:<runId>` 而不是原始 sessionKey —— 归一后同一个 job 的
+    // legacy 与 agent 两种写法共享同一份 run 游标，正是这个用例要的「按 run 区分」。
+    runHistoryKey: 'cron:drink-water:run:run-2',
     count: 1,
   });
 });

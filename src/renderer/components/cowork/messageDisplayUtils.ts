@@ -20,6 +20,7 @@ import { i18nService } from '../../services/i18n';
 import type { Artifact } from '../../types/artifact';
 import type { CoworkMessage, CoworkMessageMetadata } from '../../types/cowork';
 import type { MediaPollingGroup } from './MediaPollingIndicator';
+import { stripCronMetadataPrefix } from '../scheduledTasks/utils';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -1054,6 +1055,60 @@ export const getTurnActivityFingerprint = (turn: ConversationTurn): string => {
 };
 
 // ── Build pipeline ───────────────────────────────────────────────────────────
+
+/** app 在 run 一开始就写进会话的那条（只有裸提示词）。 */
+const isSurfacedCronPrompt = (message: CoworkMessage | undefined): boolean =>
+  message?.type === 'user' && message.metadata?.pendingScheduledTaskRun === true;
+
+/** 引擎跑完回灌的那条（带 `[cron:<id> <name>]` 包装、时间块和前言）。 */
+const isEngineCronRunPrompt = (message: CoworkMessage | undefined): boolean =>
+  message?.type === 'user' && typeof message.metadata?.openclawCronRunSessionKey === 'string';
+
+/**
+ * 相邻的「同一轮定时任务 run」user 消息去重（仅展示层，不改落库数据）。
+ *
+ * 同一轮 run 会在会话里并排留下两条 user 消息：app 在 run 一开始就把任务提示词
+ * 写进去，引擎跑完回灌的同一条带着 `[cron:<id> <name>]` 前缀、时间块和无人值守
+ * 前言。渲染层剥掉这些包装后两条一模一样，用户看到的就是「任务消息发了两遍」。
+ * 落库侧已不再产生新的重复，但早期会话里已经存在的那几对不会自己消失。
+ *
+ * 只在「一条是提前表面的、紧邻的另条是引擎回灌的」时才算重复：用户自己连发两条
+ * 同样内容的消息照常显示两条；两轮 run 恰好首尾相接（中间没有回复）时，相邻的
+ * 两条也都带 cron 标记，但它们各有各的任务消息，同样照常显示。
+ */
+export const dropDuplicateCronRunPrompts = (messages: CoworkMessage[]): CoworkMessage[] => {
+  const kept: CoworkMessage[] = [];
+  let previousUser: CoworkMessage | null = null;
+  let previousUserText: string | null = null;
+
+  for (const message of messages) {
+    if (message.type !== 'user') {
+      kept.push(message);
+      previousUser = null;
+      previousUserText = null;
+      continue;
+    }
+
+    // 比的是剥掉 cron 包装后的正文，否则裸提示词和引擎回灌条永远不相等
+    const normalized = stripCronMetadataPrefix(message.content ?? '');
+    const sameTurnDuplicate = previousUser !== null
+      && normalized !== ''
+      && normalized === previousUserText
+      && (
+        (isSurfacedCronPrompt(message) && isEngineCronRunPrompt(previousUser))
+        || (isEngineCronRunPrompt(message) && isSurfacedCronPrompt(previousUser))
+      );
+    if (sameTurnDuplicate) {
+      continue;
+    }
+
+    previousUser = message;
+    previousUserText = normalized || null;
+    kept.push(message);
+  }
+
+  return kept;
+};
 
 export const buildDisplayItems = (messages: CoworkMessage[]): DisplayItem[] => {
   const items: DisplayItem[] = [];

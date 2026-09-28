@@ -1,0 +1,176 @@
+import { expect,test } from 'vitest';
+
+import { planCronModelFallback } from './cronModelFallback';
+
+/** 只把用例关心的候选放进快照，挑选结果才可预期（链的顺序见
+ * coworkAutoFailover 的 AUTO_FAILOVER_CANDIDATE_CHAINS）。 */
+const catalog = (...ids: string[]) => new Set(ids);
+
+const promptTier = (value: 'strong' | 'default' | null) => async () => value;
+
+// ==================== 既有行为（回归） ====================
+
+test('原模型还在目录里：照旧重跑，不换', async () => {
+  const plan = await planCronModelFallback({
+    currentModelRef: 'lobsterai-server/qwen3.6-flash',
+    availableModelIds: catalog('qwen3.6-flash'),
+    resolvePromptTier: promptTier('strong'),
+  });
+  expect(plan).toEqual({ action: 'retry-current' });
+});
+
+test('原模型没了但在 default 档：同档换，保留原 provider 前缀', async () => {
+  const plan = await planCronModelFallback({
+    currentModelRef: 'lobsterai-server/qwen3.6-flash',
+    availableModelIds: catalog('MiniMax-M2.5'),
+    resolvePromptTier: promptTier('strong'),
+  });
+  // qwen3.6-flash 自己也死了（不在快照里），链往下走到 MiniMax-M2.5。
+  expect(plan).toEqual({
+    action: 'switch',
+    modelRef: 'lobsterai-server/MiniMax-M2.5',
+    tier: 'default',
+    decidedBy: 'same-tier',
+  });
+});
+
+test('原模型不在任何链里：按任务内容判档', async () => {
+  const plan = await planCronModelFallback({
+    currentModelRef: 'lobsterai-server/some-custom-model',
+    availableModelIds: catalog('glm-5.3'),
+    resolvePromptTier: promptTier('strong'),
+  });
+  expect(plan).toEqual({
+    action: 'switch',
+    modelRef: 'lobsterai-server/glm-5.3',
+    tier: 'strong',
+    decidedBy: 'prompt-tier',
+  });
+});
+
+test('同档没有活着的候选：跨到另一档', async () => {
+  const plan = await planCronModelFallback({
+    currentModelRef: 'lobsterai-server/qwen3.6-flash',
+    // default 档一个都没有，只有 strong 的 glm-5.3。
+    availableModelIds: catalog('glm-5.3'),
+    resolvePromptTier: promptTier('default'),
+  });
+  expect(plan).toEqual({
+    action: 'switch',
+    modelRef: 'lobsterai-server/glm-5.3',
+    tier: 'strong',
+    decidedBy: 'other-tier',
+  });
+});
+
+test('没有目录快照：放弃，不拿旧知识猜', async () => {
+  const plan = await planCronModelFallback({
+    currentModelRef: 'lobsterai-server/qwen3.6-flash',
+    availableModelIds: null,
+    resolvePromptTier: promptTier('strong'),
+  });
+  expect(plan).toEqual({ action: 'give-up', reason: 'no-catalog' });
+});
+
+test('候选链全耗尽：放弃', async () => {
+  const plan = await planCronModelFallback({
+    currentModelRef: 'lobsterai-server/qwen3.6-flash',
+    availableModelIds: catalog('glm-5.3'),
+    // 两档唯一活着的候选都试过了。
+    triedModelIds: ['glm-5.3', 'qwen3.6-flash'],
+    resolvePromptTier: promptTier('default'),
+  });
+  expect(plan).toEqual({ action: 'give-up', reason: 'chain-exhausted' });
+});
+
+// ==================== 原 ref 已丢失（2026-09-28 补的缺口） ====================
+
+// 背景：2026-09-27 及以前的兜底把任务 payload.model 清空成 Auto（挑出来的
+// 候选 MiniMax-M2.5 被当场丢弃），清完上游两道闸又都以 `if (!modelRef) return`
+// 早退 —— 任务从此永久停在 Auto。任务表单里模型是必填的，用户造不出这种状态，
+// 所以它是损坏态，必须能被捞回来。
+
+test('原 ref 已丢失：按任务内容判档换一个，并补回服务端前缀', async () => {
+  const plan = await planCronModelFallback({
+    currentModelRef: '',
+    availableModelIds: catalog('MiniMax-M2.5', 'glm-5.3'),
+    resolvePromptTier: promptTier('strong'),
+  });
+  // 没有原 ref 就没有档位信息，只能按任务内容判 —— 正是用户要的
+  // 「根据任务的复杂程度自己切换模型」。
+  expect(plan).toEqual({
+    action: 'switch',
+    modelRef: 'lobsterai-server/glm-5.3',
+    tier: 'strong',
+    decidedBy: 'prompt-tier',
+  });
+});
+
+test('原 ref 已丢失且判不出档：按 default 档处理', async () => {
+  const plan = await planCronModelFallback({
+    currentModelRef: '   ',
+    availableModelIds: catalog('MiniMax-M2.5'),
+    resolvePromptTier: promptTier(null),
+  });
+  expect(plan).toEqual({
+    action: 'switch',
+    modelRef: 'lobsterai-server/MiniMax-M2.5',
+    tier: 'default',
+    decidedBy: 'prompt-tier',
+  });
+});
+
+test('原 ref 已丢失：显式退回旧语义（放弃）', async () => {
+  const plan = await planCronModelFallback({
+    currentModelRef: '',
+    availableModelIds: catalog('MiniMax-M2.5'),
+    resolvePromptTier: promptTier('strong'),
+    switchWhenCurrentRefMissing: false,
+  });
+  expect(plan).toEqual({ action: 'give-up', reason: 'empty-model-ref' });
+});
+
+test('原 ref 已丢失：前缀可由调用方覆盖', async () => {
+  const plan = await planCronModelFallback({
+    currentModelRef: '',
+    availableModelIds: catalog('MiniMax-M2.5'),
+    resolvePromptTier: promptTier('default'),
+    providerPrefixWhenCurrentRefMissing: 'custom-provider/',
+  });
+  expect(plan).toMatchObject({ action: 'switch', modelRef: 'custom-provider/MiniMax-M2.5' });
+});
+
+test('原 ref 已丢失：没有目录照样放弃', async () => {
+  const plan = await planCronModelFallback({
+    currentModelRef: '',
+    availableModelIds: catalog(),
+    resolvePromptTier: promptTier('strong'),
+  });
+  expect(plan).toEqual({ action: 'give-up', reason: 'no-catalog' });
+});
+
+test('原 ref 已丢失：候选链耗尽照样放弃，绝不空转', async () => {
+  const plan = await planCronModelFallback({
+    currentModelRef: '',
+    availableModelIds: catalog('MiniMax-M2.5'),
+    triedModelIds: ['MiniMax-M2.5'],
+    resolvePromptTier: promptTier('default'),
+  });
+  expect(plan).toEqual({ action: 'give-up', reason: 'chain-exhausted' });
+});
+
+test('原 ref 已丢失：tried 里的空串不干扰挑选', async () => {
+  const plan = await planCronModelFallback({
+    currentModelRef: '',
+    availableModelIds: catalog('MiniMax-M2.5', 'qwen3.6-flash'),
+    // 调用方跨轮记忆里攒下的空串（旧版每轮都往里塞一个）不该匹配掉任何候选。
+    triedModelIds: ['', '   '],
+    resolvePromptTier: promptTier('default'),
+  });
+  expect(plan).toEqual({
+    action: 'switch',
+    modelRef: 'lobsterai-server/MiniMax-M2.5',
+    tier: 'default',
+    decidedBy: 'prompt-tier',
+  });
+});

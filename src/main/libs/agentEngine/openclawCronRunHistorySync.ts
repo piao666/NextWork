@@ -5,6 +5,8 @@ import {
   shouldSuppressHeartbeatText,
 } from '../openclawHistory';
 import {
+  isCronPromptCoveredBy,
+  isPendingScheduledTaskRunEntry,
   isSameHistoryEntry,
   type ReconciledConversationEntry,
 } from './openclawConversationReconciliation';
@@ -146,9 +148,19 @@ export const findCronRunHistoryLocalMatch = (
 ): CronRunLocalHistoryEntry | undefined => {
   return localEntries.find((entry) => {
     if (usedLocalMessageIds.has(entry.id)) return false;
-    if (!isSameHistoryEntry(entry, authoritative)) return false;
     const importedSessionKey = getCronRunHistorySessionKey(entry.metadata);
-    return !importedSessionKey || importedSessionKey === sessionKey;
+    if (importedSessionKey && importedSessionKey !== sessionKey) return false;
+    if (isSameHistoryEntry(entry, authoritative)) return true;
+
+    // run 一开始 app 就把任务提示词作为一条 user 消息写进了会话（裸提示词），
+    // 而引擎回灌的同一条带着 `[cron:<id> <name>]` 前缀、时间块和无人值守前言。
+    // 精确比对认不出这是同一条，于是每轮 run 都会在会话里并排留下两条 user
+    // 消息 —— 渲染层剥掉 `[cron:…]` 前缀后两条长得一模一样，用户看到的就是
+    // 「任务消息发了两遍」。按提示词本体认；命中后调用方只合并 metadata、
+    // 保留提前表面的那条，正是想要的「只显示一条」。
+    return entry.role === authoritative.role
+      && isPendingScheduledTaskRunEntry(entry)
+      && isCronPromptCoveredBy(authoritative.text, entry.text);
   });
 };
 

@@ -112,8 +112,19 @@ export function isRunnableJob(params: {
     const lastRunAtMs = job.state.lastRunAtMs;
     // Startup loads persisted state before maintenance recompute. Suppress a
     // completed stale slot, but still replay a newer slot due by restart time.
+    //
+    // The guard must not be gated on the startup-catchup flag
+    // (allowCronMissedRunByLastRun). Forced and manual runs take the `preserve`
+    // schedule mode (see ops-run.ts), which deliberately leaves nextRunAtMs
+    // untouched — and by definition that preserved timestamp is already past
+    // due. A plain timer tick only checks `now >= next` and, without this
+    // guard, finds the very slot the run just consumed still due and fires it
+    // again. Observed live 2026-09-27: the same job ran twice 18-40s apart and
+    // the second run delivered a second copy of the same briefing to DingTalk.
+    // A slot whose scheduled time is at or before lastRunAtMs has been
+    // consumed; only genuinely newer slots fall through to the replay path
+    // below.
     const alreadyCompletedDueCronSlot =
-      params.allowCronMissedRunByLastRun &&
       job.schedule.kind === "cron" &&
       (lastRunStatus === "ok" || lastRunStatus === "skipped") &&
       typeof lastRunAtMs === "number" &&

@@ -565,7 +565,16 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
   ipcMain.handle(ScheduledTaskIpc.List, async () => {
     try {
       if (!(await ensureScheduledTaskGatewayClient(getOpenClawRuntimeAdapter))) {
-        return { success: true, ready: false, tasks: [] };
+        // 引擎还没起来：把上次读到的列表先给出去（见 ScheduledTaskSnapshotStore），
+        // 让定时任务页有东西可显示。ready 仍返回 false —— 它的语义是"网关还没连上"，
+        // 渲染层据此知道这只是快照，等第一轮轮询的 refresh 事件再回读一次真的。
+        let snapshot: ScheduledTask[] = [];
+        try {
+          snapshot = getCronJobService().listJobsSnapshot();
+        } catch (error) {
+          console.warn('[ScheduledTask] failed to read the task list snapshot:', error);
+        }
+        return { success: true, ready: false, tasks: snapshot };
       }
       const tasks = await getCronJobService().listJobs();
       return { success: true, ready: true, tasks };

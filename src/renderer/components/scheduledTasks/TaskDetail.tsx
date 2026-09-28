@@ -31,6 +31,7 @@ import {
   formatScheduleLabel,
   getTaskDisplayStatus,
   isScheduledTaskModelUnavailable,
+  resolveScheduledTaskErrorDetail,
 } from './utils';
 
 const lastRunStatusLabelKeys: Record<TaskStatus, string> = {
@@ -219,6 +220,11 @@ const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
   // survives belongs to jobs that picked a channel/conversation or real
   // failures — show the banner for those.
   const showErrorBanner = Boolean(task.state.lastError && lastStatus === TaskStatus.Error);
+  // 友好文案之下的引擎原文（只有被替换过才有）。没有它时，一句「任务执行出错，
+  // 请重试」就等于把失败原因彻底丢掉 —— 2026-09-27 用户就是找不到报错在哪。
+  const errorDetail = showErrorBanner
+    ? resolveScheduledTaskErrorDetail(task.state.lastError)
+    : null;
   const showConsecutiveWarning = task.state.consecutiveErrors >= 2;
   // Saved model no longer resolves against the current catalog: the next
   // trigger fails at the engine allowlist, so surface it here (not only in
@@ -413,6 +419,16 @@ const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
         {showErrorBanner && (
           <div className="mt-3 break-words rounded-lg border border-red-500/20 bg-red-500/[0.06] px-3 py-2 text-xs leading-5 text-red-600 dark:text-red-400">
             {sanitizeUserVisibleBrandText(formatScheduledTaskLastError(task.state.lastError ?? ''))}
+            {errorDetail && (
+              <details className="mt-1.5">
+                <summary className="cursor-pointer text-muted transition-colors hover:text-secondary">
+                  {i18nService.t('coworkErrorTechnicalDetails')}
+                </summary>
+                <pre className="mt-1.5 max-h-48 overflow-y-auto whitespace-pre-wrap break-words rounded-md bg-surface-raised px-3 py-2 font-mono text-code text-secondary">
+                  {errorDetail}
+                </pre>
+              </details>
+            )}
           </div>
         )}
         {showConsecutiveWarning && (

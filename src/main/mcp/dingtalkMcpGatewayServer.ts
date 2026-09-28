@@ -561,9 +561,11 @@ const PRIORITY_TOOLS = [
 ];
 
 server.registerTool('dingtalk_list_servers', {
-  description: 'Enumerate all DingTalk mcp-gw MCP servers and their tools. Returns [{server, tools:[{name,description}]}] — compact (name+description only, NO inputSchema) so the full 28-server catalog fits in context. Servers exposing common chat/contact/todo tools are listed FIRST. Call this FIRST to find which server exposes the tool you need. Then call dingtalk_get_tool_schema(server, tool) to get the inputSchema for the specific tool BEFORE constructing args. Cached for the process lifetime after the first call.',
-  inputSchema: {},
-}, async () => {
+  description: 'Find which DingTalk mcp-gw server exposes the capability you need. PREFER passing query (keyword like 考勤/attendance/todo/日程/发消息): you then get ONLY the matching servers and tools with FULL descriptions. Without query it enumerates all 28 servers (name + truncated description) — large, so use it only when you genuinely have no keyword yet. If a query returns nothing, the capability is NOT in the gateway: do NOT retry other keywords or re-list, tell the user plainly instead. Then call dingtalk_get_tool_schema(server, tool) for the inputSchema BEFORE constructing args. Cached for the process lifetime.',
+  inputSchema: {
+    query: z.string().optional().describe('Optional keyword, Chinese or English (e.g. 考勤, attendance, todo, 日程, 发消息, contact). Case-insensitive substring match over tool names and descriptions. Omit only when you have no keyword to try.'),
+  },
+}, async ({ query }) => {
   // Probe all servers IN PARALLEL (28 concurrent HTTPS calls ≈ 1–3s) rather
   // than sequentially — the first discovery is the only time this cost is paid,
   // and the result is implicit in modeCache/sessionCache for subsequent calls.
@@ -575,19 +577,18 @@ server.registerTool('dingtalk_list_servers', {
   // of lines, which overflowed the agent's context so it only saw the first few
   // servers and wrongly concluded capabilities (e.g. "no send-message tool") were
   // absent. inputSchema is now fetched on demand via dingtalk_get_tool_schema.
-  // Descriptions are sliced to 200 chars: even compact, ~700 tools × long Chinese
-  // descriptions can still exceed the tool-result size cap, so every char counts.
+  // Descriptions are NOT sliced here: the keyword path returns filtered results,
+  // so truncating would only hide information the model just asked for. The
+  // full-catalogue path below slices to 120 chars per tool instead — even
+  // compact, ~700 tools × long Chinese descriptions overflow the tool-result cap.
   // Servers exposing PRIORITY_TOOLS are reordered to the front (stable sort) so a
-  // truncated result still shows the daily-use tools first.
+  // result still shows the daily-use tools first.
   const results = await Promise.all(SERVER_IDS.map(async (id) => {
     try {
       const r = await mcpRpc(id, 'tools/list', {});
       const tools = r.msg && r.msg.result && Array.isArray(r.msg.result.tools)
         ? r.msg.result.tools.map(function (t) {
-            return {
-              name: t.name,
-              description: (t.description || '').slice(0, 200),
-            };
+            return { name: t.name, description: t.description || '' };
           })
         : [];
       return { server: id, mode: modeCache.get(id) || null, tools };
@@ -597,16 +598,50 @@ server.registerTool('dingtalk_list_servers', {
     }
   }));
   const ok = (s) => Array.isArray(s && s.tools);
-  const priority = results
-    .filter(ok)
-    .filter(function (s) { return s.tools.some(function (t) { return PRIORITY_TOOLS.indexOf(t.name) !== -1; }); });
-  const rest = results.filter(function (s) { return priority.indexOf(s) === -1; });
   const selfLabel = identityLabel();
   const who = selfLabel ? '当前钉钉账号：' + selfLabel + '。' : '（未取到账号身份）';
   // Lead with the operating identity: every send/message tool executes AS this
   // account, so the agent (and the user reading the receipt) must know who it is
   // BEFORE acting. Receipts must quote this label verbatim.
-  return textResult(who + '\n\n' + JSON.stringify(priority.concat(rest), null, 2));
+  const keyword = typeof query === 'string' ? query.trim().toLowerCase() : '';
+  if (keyword) {
+    // Keyword path: only the matching tools, with their full descriptions.
+    const hits = results
+      .filter(ok)
+      .map(function (s) {
+        const tools = s.tools.filter(function (t) {
+          return (t.name + ' ' + (t.description || '')).toLowerCase().indexOf(keyword) !== -1;
+        });
+        return { server: s.server, mode: s.mode, tools: tools };
+      })
+      .filter(function (s) { return s.tools.length > 0; });
+    // An empty keyword result is the single most useful answer available here: it
+    // is how the model learns the capability does not exist. Without it the agent
+    // kept re-listing the whole catalogue hunting for a tool that was never there
+    // (2026-09-27 attendance incident: 447s of looping before the stall watchdog).
+    if (hits.length === 0) {
+      return textResult(who + '\n\n没有匹配「' + keyword + '」的钉钉工具。' +
+        '这说明该能力不在钉钉 MCP 网关里（也可能是对应 server 暂时不可达）。' +
+        '不要换关键词反复调用本工具，也不要再列全量清单——直接如实告诉用户这个能力当前不可用，' +
+        '并说明网关覆盖的是消息、通讯录、待办、日程、文档等已开放能力。');
+    }
+    return textResult(who + '\n\n' + JSON.stringify(hits, null, 2));
+  }
+  const priority = results
+    .filter(ok)
+    .filter(function (s) { return s.tools.some(function (t) { return PRIORITY_TOOLS.indexOf(t.name) !== -1; }); });
+  const rest = results.filter(function (s) { return priority.indexOf(s) === -1; });
+  const trimmed = priority.concat(rest).map(function (s) {
+    if (!Array.isArray(s.tools)) return s;
+    return {
+      server: s.server,
+      mode: s.mode,
+      tools: s.tools.map(function (t) {
+        return { name: t.name, description: (t.description || '').slice(0, 120) };
+      }),
+    };
+  });
+  return textResult(who + '\n\n' + JSON.stringify(trimmed, null, 2));
 });
 
 server.registerTool('dingtalk_get_tool_schema', {

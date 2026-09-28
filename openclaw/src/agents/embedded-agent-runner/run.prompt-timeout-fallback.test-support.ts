@@ -162,7 +162,7 @@ describe("runEmbeddedAgent prompt timeout fallback handoff", () => {
       disableTools: true,
       skipPreparedUserTurnMessage: true,
       prompt:
-        "The previous assistant turn completed its tool calls but did not produce a user-visible answer. Continue from the current transcript and produce the final user-visible answer now. Do not repeat completed tool calls or restart from scratch.",
+        "The previous assistant turn completed its tool calls but did not produce a user-visible answer. No further tool calls are possible in this reply, so do not announce a next action, promise to retry later, or describe what you are about to do — nothing after this message will run. If the task is finished, state the result. If it is not finished, say plainly what is still missing or failed and why; a short, honest failure report is the correct answer here.",
     });
     expect(mockedGetApiKeyForModel).toHaveBeenCalledTimes(1);
   });

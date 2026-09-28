@@ -78,6 +78,49 @@ test('auth: engine model-not-allowed verdict maps to the unavailable-model copy'
   expect(classifyError('Model not allowed: lobsterai-server/deepseek-v4-pro')).toBe('coworkErrorModelUnavailable');
 });
 
+// 引擎在准备模型期间发现插件世代（plugin generation）已被换掉，就拒掉这一轮
+// （PreparedModelRuntimeOwnerNotPublishedError）。规则表原本不认识这句话，于是落进
+// formatScheduledTaskLastError 的兜底「任务执行出错，请重试。如果问题持续出现，请检查
+// 模型配置。」—— 用户被支去查模型配置，实际只需要重试。
+// 2026-09-27 实机：定时任务「成语」21:04 中招（当时正在同步配置/重载引擎），任务详情页
+// 只剩那句废话，用户连问三次「报错呢」「到底哪里干没了」。
+test('lifecycle: superseded model runtime generation maps to the runtime-reload copy', () => {
+  expect(
+    classifyError(
+      'prepared model runtime plugin generation was superseded for C:\\Users\\u\\openclaw-8.1\\state\\agents\\main\\agent',
+    ),
+  ).toBe('coworkErrorRuntimeReloaded');
+  expect(classifyError('PreparedModelRuntimeOwnerNotPublishedError')).toBe('coworkErrorRuntimeReloaded');
+});
+
+// 应用（gateway）重启会打断正在跑的 cron run，引擎给的终态原文是
+// `cron: job interrupted by gateway restart`。规则表原本不认识这句英文模板，
+// 于是落进 resolveOpenClawRuntimeError 最后那道兜底，写成
+// 「模型请求失败，请重试。如果问题持续出现，请查看技术详情或检查模型配置。」
+// —— 重启和模型毫无关系，用户被支去查模型配置。
+// 2026-09-27 23:25 实机：用户重启 app 装新包，正好打断一次手动触发的「科技早报」，
+// 会话里出现「任务执行失败」+ 这条风马牛不相及的模型报错。
+test('lifecycle: a run cut off by an app restart maps to the restart-interrupted copy', () => {
+  expect(classifyError('cron: job interrupted by gateway restart')).toBe(
+    'coworkErrorCronRunInterruptedByRestart',
+  );
+  // 引擎在不同出口会带/不带 `cron: ` 前缀，两种都要命中。
+  expect(classifyError('job interrupted by gateway restart')).toBe(
+    'coworkErrorCronRunInterruptedByRestart',
+  );
+  // 大小写与冠词不应改变结论。
+  expect(classifyError('Job interrupted by a gateway restart')).toBe(
+    'coworkErrorCronRunInterruptedByRestart',
+  );
+});
+
+// 反证：新规则只吃「restart 打断任务」这一句，不能把已有的 restart 家族抢走。
+// `service restart` 与 `draining restart` 各有自己的文案，且出现得更频繁。
+test('lifecycle: the restart-interrupted rule does not swallow the other restart copy', () => {
+  expect(classifyError('OpenClaw service restart detected')).toBe('coworkErrorServiceRestart');
+  expect(classifyError('gateway is draining before restart')).toBe('coworkErrorGatewayDraining');
+});
+
 // ==================== Billing errors ====================
 
 test('billing: DeepSeek insufficient_balance', () => {

@@ -1,5 +1,6 @@
 import { markReplyPayloadForSourceSuppressionDelivery } from "../../../auto-reply/reply-payload.js";
 import { formatErrorMessage } from "../../../infra/errors.js";
+import { classifyAgentRunTerminalOutcome } from "../../agent-run-terminal-outcome.js";
 import { resolveSettledTurnFinalizationText } from "../../harness/settled-turn-finalization-result.js";
 import type {
   AgentHarness,
@@ -62,6 +63,12 @@ export async function prepareTerminalWithSettledTurnFinalization(input: {
   };
 }) {
   const initial = input.initial;
+  // The isolated finalizer replaces the attempt's terminal with its own success,
+  // so the original failure would otherwise be invisible downstream and the reply
+  // would read as a normal completion. Keep that fact for consumers that must not
+  // present a host-authored recovery answer as a finished task.
+  const afterTerminalFailure =
+    classifyAgentRunTerminalOutcome(initial.terminalState.outcome) === "failure";
   let attempt = initial.attempt;
   let lastRunPromptUsage = input.lastRunPromptUsage;
   let prepared = prepareEmbeddedRunTerminal({
@@ -92,6 +99,7 @@ export async function prepareTerminalWithSettledTurnFinalization(input: {
       ...initial,
       prepared,
       lastRunPromptUsage,
+      afterTerminalFailure,
       finalizationOutcome: "not-attempted" as const,
     };
   }
@@ -158,6 +166,7 @@ export async function prepareTerminalWithSettledTurnFinalization(input: {
       sessionFileUsed: attempt.sessionFileUsed,
       prepared,
       lastRunPromptUsage,
+      afterTerminalFailure,
       finalizationOutcome:
         finalization.outcome === "empty" ? ("completed-empty" as const) : ("answered" as const),
     };
@@ -170,6 +179,7 @@ export async function prepareTerminalWithSettledTurnFinalization(input: {
       ...initial,
       prepared,
       lastRunPromptUsage,
+      afterTerminalFailure,
       finalizationOutcome: "failed" as const,
     };
   }

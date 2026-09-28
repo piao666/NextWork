@@ -220,6 +220,17 @@ export type EmbeddedAgentRunMeta = {
   failureSignal?: EmbeddedRunFailureSignal;
   /** Bounded, sanitized unresolved Code Mode failure for operator diagnostics. */
   terminalToolFailure?: EmbeddedRunTerminalToolFailure;
+  /**
+   * Outcome of the host's isolated settled-turn finalizer when it had to author
+   * the visible reply because the model's own turn ended without one.
+   */
+  settledTurnFinalizationOutcome?: "answered" | "completed-empty" | "failed";
+  /**
+   * That reply replaced a turn whose own terminal state was already a failure
+   * (timeout/stall), so it is host-authored recovery output rather than a
+   * finished task and must not be reported to the user as ordinary completion.
+   */
+  settledTurnFinalizationAfterFailure?: boolean;
   /** Stop reason for the agent run (e.g., "completed", "tool_calls"). */
   stopReason?: string;
   /** Pending tool calls when stopReason is "tool_calls". */

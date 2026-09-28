@@ -70,7 +70,14 @@ const SWITCHABLE_FAILURE_KINDS = new Set(['rate_limit', 'overloaded', 'empty_res
 
 /** Reason that marks the model as gone/forbidden server-side (the
  * "backend disabled the model" case, e.g. the 2026-09-16 pro-403). */
-const PROVIDER_LOBSTERAI_SERVER = 'lobsterai-server';
+/**
+ * The provider prefix every server-side model ref carries
+ * (`lobsterai-server/qwen3.6-flash`). Exported so the cron fallback planner can
+ * restore it when a job's model ref was cleared and the prefix is no longer
+ * recoverable from the job itself — the candidate chains are all server-side
+ * models, so this is the only prefix they can appear under.
+ */
+export const PROVIDER_LOBSTERAI_SERVER = 'lobsterai-server';
 const HTTP_FORBIDDEN = '403';
 
 /**

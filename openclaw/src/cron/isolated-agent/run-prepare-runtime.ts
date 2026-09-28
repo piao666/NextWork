@@ -51,12 +51,19 @@ const cronExternalContentRuntimeLoader = createLazyImportLoader(
 const cronAuthProfileRuntimeLoader = createLazyImportLoader(
   () => import("./run-auth-profile.runtime.js"),
 );
+const cronRecentHistoryRuntimeLoader = createLazyImportLoader(
+  () => import("./run-recent-history.runtime.js"),
+);
 export async function loadSessionAccessorRuntime() {
   return await sessionAccessorRuntimeLoader.load();
 }
 
 export async function loadCronExternalContentRuntime() {
   return await cronExternalContentRuntimeLoader.load();
+}
+
+export async function loadCronRecentHistoryRuntime() {
+  return await cronRecentHistoryRuntimeLoader.load();
 }
 
 async function loadCronAuthProfileRuntime() {

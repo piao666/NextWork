@@ -220,6 +220,12 @@ export async function resolveEmbeddedRunTerminal(input: {
   apiKeyInfo: ResolvedProviderAuth | null;
   agentHarnessId: string;
   settledTurnFinalizationOutcome: "not-attempted" | "answered" | "completed-empty" | "failed";
+  /**
+   * The finalizer's reply replaced a turn whose own terminal state was already a
+   * failure (timeout/stall). The visible answer is host-authored recovery output,
+   * not a finished task, so consumers must not report it as ordinary completion.
+   */
+  settledTurnFinalizationAfterFailure?: boolean;
   pluginHarnessOwnsTransport: boolean;
   pluginHarnessOwnsAuthBootstrap: boolean;
   reportedModelRef: { provider: string; model: string };
@@ -698,6 +704,12 @@ async function completeEmbeddedRun(
         toolSummary: input.attemptToolSummary,
         ...(input.failureSignal ? { failureSignal: input.failureSignal } : {}),
         ...(input.terminalToolFailure ? { terminalToolFailure: input.terminalToolFailure } : {}),
+        ...(input.settledTurnFinalizationOutcome !== "not-attempted"
+          ? { settledTurnFinalizationOutcome: input.settledTurnFinalizationOutcome }
+          : {}),
+        ...(input.settledTurnFinalizationAfterFailure
+          ? { settledTurnFinalizationAfterFailure: true }
+          : {}),
       },
       ...copyAttemptDeliveryState(input.attempt),
     },

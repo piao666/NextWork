@@ -141,9 +141,18 @@ const scheduledTaskSlice = createSlice({
     markTaskRunning(state, action: PayloadAction<string>) {
       const task = state.tasks.find(t => t.id === action.payload);
       if (!task) return;
-      if (!task.state.runningAtMs) {
-        task.state.runningAtMs = Date.now();
-      }
+      // 每次派发都刷新起点，不做「已有值就保留」的判断。
+      //
+      // 旧写法是 `if (!task.state.runningAtMs)`，本意是别让同一轮被重复计时，
+      // 实际后果是**重跑接着上一轮算**：详情页那句「已运行 {duration}」是拿
+      // `now - runningAtMs` 现算的，起点停在上一轮就不动了，用户点一次重跑会
+      // 看到耗时从上一个起点继续往上滚。2026-09-27 报障原话：「我重跑结果上个
+      // 任务没停止，还显示执行 26 分钟」—— 26m30s 正是该实例启动到下一次重启的
+      // 间隔，起点压根不是这一轮。
+      //
+      // markTaskRunning 只在派发点调用（runManually / onModelAutoSwitched），
+      // 每次调用都对应一次「新的一轮」，所以刷新起点永远是对的。
+      task.state.runningAtMs = Date.now();
       // 派发出手这一瞬间，上一轮的失败结论就作废了。详情页的红色 lastError 块、
       // 顶部的「模型不可用」黄色 banner 判的都是 lastError —— 不在这里清，它们会
       // 一直挂在界面上，直到引擎把新 state 写回来（轮询 3s/15s，撞上引擎冷启动
@@ -162,6 +171,29 @@ const scheduledTaskSlice = createSlice({
     },
     clearRunPending(state, action: PayloadAction<string>) {
       delete state.pendingRunAtMs[action.payload];
+    },
+    /**
+     * 主进程给了权威结局之后，把本地乐观的运行态一起收掉。
+     *
+     * pendingRunAtMs 以前只有一个进程内 setTimeout（PENDING_RUN_WATCHDOG_MS = 180s）
+     * 兜底，跑不到或 app 重启就永久残留 —— 计时器读的是它，用户看到的就是「任务早就
+     * 停了，界面还在滚已运行时间」。这里补一个不依赖定时器的权威清理点：判定见
+     * scheduledTaskService.reconcileLocalRunState，触发点是每一次网关就绪的完整回读。
+     */
+    clearTaskRunning(state, action: PayloadAction<string>) {
+      const task = state.tasks.find(t => t.id === action.payload);
+      if (task) {
+        task.state.runningAtMs = null;
+      }
+      delete state.pendingRunAtMs[action.payload];
+    },
+    /**
+     * 丢掉所有本地派发锁。只在上个进程的残留不可能还成立时调用（app 启动时）：
+     * 新进程里的 pendingRunAtMs 只可能来自上一份渲染层 store，而它对应的那一轮
+     * 要么早就跑完、要么随进程一起没了，继续留着只会让任务卡片一直显示「运行中」。
+     */
+    resetPendingRuns(state) {
+      state.pendingRunAtMs = {};
     },
     selectTask(state, action: PayloadAction<string | null>) {
       state.selectedTaskId = action.payload;
@@ -243,6 +275,8 @@ export const {
   markTaskRunning,
   markRunPending,
   clearRunPending,
+  clearTaskRunning,
+  resetPendingRuns,
   selectTask,
   setViewMode,
   setRuns,
