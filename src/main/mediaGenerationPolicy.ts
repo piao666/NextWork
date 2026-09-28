@@ -171,6 +171,26 @@ export type MediaGenerationGateResult =
   | { allowed: true }
   | { allowed: false; reason: MediaGenerationGateReason; message: string };
 
+/**
+ * selection 里"这一媒体类型"有没有可用的模型。
+ *
+ * 优先读显式的 `imageModelId` / `videoModelId` —— MediaModelPicker 用服务端下发的
+ * 默认模型（isDefaultImage / isDefaultVideo）把对侧补进去时，补的就是这两个字段。
+ * 只有 `mode` 正好等于该类型时才退回 `modelId`（更早的单类型形态里 `modelId` 就是它）。
+ * `auto` 不走这里，它在 gate 里直接放行。
+ */
+const selectionHasMediaModel = (
+  selection: MediaSelectionState,
+  mediaType: 'image' | 'video',
+): boolean => {
+  const sideModelId = mediaType === 'image' ? selection.imageModelId : selection.videoModelId;
+  if (sideModelId?.trim()) return true;
+  const modeMatches = mediaType === 'image'
+    ? selection.mode === MediaSelectionMode.Image
+    : selection.mode === MediaSelectionMode.Video;
+  return modeMatches && Boolean(selection.modelId?.trim());
+};
+
 export const resolveMediaGenerationGate = (input: {
   action: string;
   tool: string;
@@ -188,19 +208,55 @@ export const resolveMediaGenerationGate = (input: {
     };
   }
 
-  if (input.selection?.mode === MediaSelectionMode.Image && isVideoMediaGenerationTool(input.tool)) {
+  // auto 模式两侧都带（MediaModelPicker 的 buildMediaSelection 拼的就是
+  // imageModelId + videoModelId），两个工具都放行 —— 行为保持不变。
+  if (input.selection.mode === MediaSelectionMode.Auto) {
+    return { allowed: true };
+  }
+
+  // 2026-09-28：不许静默替代，但也不该"明明能跑却拦着"。
+  //
+  // 现场：用户说「帮我生成一个韩立 3s 的视频动画」，那一轮 selection 是
+  // `{mode:'image', modelId:'wan2.7-image-pro', imageModelId:'', videoModelId:''}`
+  // —— 只有图、视频侧空着。这里按 mode 硬拒了视频工具，模型于是退化成调
+  // image 工具出了一张 PNG，全程没报错（主日志 2026-09-28 20:17）。
+  //
+  // 现在分两种：
+  //   a) selection 里**带着**目标类型的模型 id → 放行，就用那个模型生成。
+  //      MediaModelPicker 会拿服务端下发的默认模型（isDefaultImage /
+  //      isDefaultVideo）把对侧补进 selection，这就是「先走默认」；可用模型
+  //      只有一个时，用户不会被问任何东西。
+  //   b) 确实没有 → 拒，把选择权交回用户（不许换媒体、不许只回文字、不许
+  //      自己换模型）。
+  // action="list" 不在闸门管辖内（见上方 action !== Generate 的早退），
+  // 所以模型可以先列一次可用模型再决定卡片里放什么选项。
+  if (isVideoMediaGenerationTool(input.tool) && !selectionHasMediaModel(input.selection, 'video')) {
     return {
       allowed: false,
       reason: MediaGenerationGateReason.WrongMediaType,
-      message: 'Video generation is not available. The user selected an image generation model for this turn.',
+      message: 'Video generation is not available: this turn is not armed with a video generation model. '
+        + 'Do NOT substitute an image for the video the user asked for — do not call nextclaw_image_generate as a replacement, and do not answer with a text-only prompt. '
+        + 'Find out what is available first: call nextclaw_video_generate with action="list". '
+        + 'Then hand the choice back to the user with the ask_user tool, in their own language: '
+        + 'if nothing is available, tell the user a video model must be added before this can run, and do not offer choices; '
+        + 'if exactly one is available, do not ask which one — say you will switch to it, and use ask_user only to confirm the switch; '
+        + 'if more than one is available, list every one of them as an ask_user option by its real model name — the user cannot guess what the others are. '
+        + 'Never change the media model yourself, and never generate a different kind of media than the user asked for.',
     };
   }
 
-  if (input.selection?.mode === MediaSelectionMode.Video && isImageMediaGenerationTool(input.tool)) {
+  if (isImageMediaGenerationTool(input.tool) && !selectionHasMediaModel(input.selection, 'image')) {
     return {
       allowed: false,
       reason: MediaGenerationGateReason.WrongMediaType,
-      message: 'Image generation is not available. The user selected a video generation model for this turn.',
+      message: 'Image generation is not available: this turn is not armed with an image generation model. '
+        + 'Do NOT substitute a video for the image the user asked for — do not call nextclaw_video_generate as a replacement, and do not answer with a text-only prompt. '
+        + 'Find out what is available first: call nextclaw_image_generate with action="list". '
+        + 'Then hand the choice back to the user with the ask_user tool, in their own language: '
+        + 'if nothing is available, tell the user an image model must be added before this can run, and do not offer choices; '
+        + 'if exactly one is available, do not ask which one — say you will switch to it, and use ask_user only to confirm the switch; '
+        + 'if more than one is available, list every one of them as an ask_user option by its real model name — the user cannot guess what the others are. '
+        + 'Never change the media model yourself, and never generate a different kind of media than the user asked for.',
     };
   }
 

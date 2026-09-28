@@ -31,12 +31,27 @@ interface CoworkModelErrorNoticeProps {
   /** 技术详情全文（多行）；为空时不显示「技术详情」入口。 */
   detailText?: string | null;
   /**
-   * 重试入口。**不传就整条不渲染重试按钮** —— 模型的"重试"动作是重发上一条
-   * 用户消息，只有「这一轮任务挂了」这类错误才有可重发的内容；模型切换失败
-   * 这类纯告知的提示没有，硬塞一个重发按钮就是误导。
+   * 主按钮的点击入口。**不传就整条不渲染按钮** —— 按钮的动作要么是重发上一条
+   * 用户消息，要么是换模型 / 充值 / 重新登录（见 coworkActiveError 的
+   * CoworkErrorActionKind）；模型切换失败这类纯告知的提示两者都没有，硬塞一个
+   * 按钮就是误导。
    */
   onRetry?: () => void;
-  /** 会话正在跑、或找不到可重发的上一条消息时置灰。 */
+  /**
+   * 主按钮文案；不给就用默认的「重试」。模型类 / 欠费类 / 认证类错误会换成
+   * 「切换模型」「去充值」「重新登录」—— 原样重发对它们毫无意义，摆个重试
+   * 只是把人骗在原地反复撞墙（2026-09-28 用户要求）。
+   */
+  actionLabel?: string;
+  /**
+   * 主按钮置灰。只在「主按钮是重试、却没有可重发的上一条消息」时为真。
+   *
+   * 刻意**不**看会话是不是正在跑：错误条能显示，就说明这一轮已经落了终态，
+   * 此时那个「正在跑」只可能是没自愈的残留位（见 CoworkSessionDetail 的
+   * 状态异常重置与 openclawRuntimeAdapter 的 handleChatError）。拿它置灰等于把
+   * 唯一的出口藏掉，用户看到的就是「一直卡死」（2026-09-28 用户实证）。
+   * 动作类按钮（切换模型 / 去充值 / 重新登录）不依赖上一条消息，也不参与这条判据。
+   */
   retryDisabled?: boolean;
 }
 
@@ -45,6 +60,7 @@ const CoworkModelErrorNotice: React.FC<CoworkModelErrorNoticeProps> = ({
   detailLine: rawDetailLine,
   detailText: rawDetailText,
   onRetry,
+  actionLabel,
   retryDisabled = false,
 }) => {
   // 最后一道闸：报错文案里不允许出现内部引擎名/旧品牌名（OpenClaw、LobsterAI，
@@ -159,8 +175,12 @@ const CoworkModelErrorNotice: React.FC<CoworkModelErrorNoticeProps> = ({
             // 底色在 hover / disabled 下都不变（设计稿要求恒定 #8F5858），禁用只留一个鼠标指针提示
             className="ml-auto flex shrink-0 items-center justify-center text-white disabled:cursor-not-allowed"
             style={{
-              width: 52,
+              // 宽度自适应：按钮文案不再只有「重试」两个字，换成「切换模型」
+              // 「重新登录」这类更长的动作后，固定 52px 会把字挤出去。minWidth
+              // 保住原设计里「重试」那一档的视觉宽度。
+              minWidth: 52,
               height: 28,
+              padding: '0 12px',
               borderRadius: 30,
               background: '#8F5858',
               fontFamily: '"PingFang SC"',
@@ -169,7 +189,7 @@ const CoworkModelErrorNotice: React.FC<CoworkModelErrorNoticeProps> = ({
               lineHeight: '24px',
             }}
           >
-            {i18nService.t('retry')}
+            {actionLabel ?? i18nService.t('retry')}
           </button>
         )}
       </div>

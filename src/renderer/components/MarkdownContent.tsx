@@ -498,7 +498,7 @@ const createMarkdownComponents = (
     <p className="my-2 font-medium text-foreground" {...props}>{children}</p>
   ),
   p: ({ node: _node, className: _className, children, ...props }: any) => (
-    // 段落只带设计稿的字体规格（.markdown-paragraph：PingFang SC / 15px / 行高 24px / #181818），
+    // 段落只带 .markdown-paragraph 的字体规格（PingFang SC / 15px / 行高 20px，行高见 index.css），
     // 上下间距一律由外层决定——写死在此的 `my-3 first:mt-0 last:mb-0` 会顶掉紧凑间距。
     // 错误红字、次要色这类特例在调用处都带 `!important`（`[&_p]:!text-red-500` 等），仍能压过这里。
     <p className="markdown-paragraph" {...props}>

@@ -1994,7 +1994,13 @@ if (ENABLE_OFFICIAL_FIRST_RUN_WELCOME && privacyAgreed === false) {
             ? undefined
             : handleShowSettings
         }
-        suspended={showSettings || showUpdateModal || showLoginView}
+        // The onboarding tour owns the whole screen while it runs, and the
+        // engine failure dialog stacked on top of it overlapped the tour's own
+        // panel (2026-09-28). `isOverlayActive` already covers every full-screen
+        // overlay — onboarding included — so the dialog waits its turn instead.
+        // Nothing is lost by hiding it: the engine status stays Error while the
+        // tour runs, so the dialog comes back the moment the tour closes.
+        suspended={isOverlayActive || showLoginView}
       />
 
       {/* 设置窗口显示在所有主内容之上，但不影响主界面的交互 */}

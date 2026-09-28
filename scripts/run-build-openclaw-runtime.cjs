@@ -34,7 +34,13 @@ function resolveBashExecutable(rootDir) {
     });
     if (result.status === 0 && result.stdout) {
       const paths = result.stdout.trim().split(/\r?\n/).map(p => p.trim()).filter(Boolean);
-      const gitBash = paths.find(p => !isWindowsSystemBash(p));
+      // ⚠️ 这里按 utf-8 解 `where` 的输出，而 `where` 走的是系统 OEM 代码页
+      // （中文机器上是 GBK）—— 路径里只要含中文（本仓库就在 D:\...\项目\... 下），
+      // 解出来就是乱码，拿它去 spawn 必然 ENOENT。所以解出来的路径必须用
+      // existsSync 再验一次，验不过就当这条不算数、继续往下找（下面第 3 段用
+      // existsSync 找 bundled mingit 的那条路是安全的，不会踩这个坑）。
+      // 2026-09-28：打包链在 check-js-shadow 之后「静默断」的根因就是这条。
+      const gitBash = paths.find(p => !isWindowsSystemBash(p) && fs.existsSync(p));
       if (gitBash) return gitBash;
     }
   } catch {}
@@ -112,6 +118,14 @@ const result = spawnSync(bashExecutable, [scriptPath, targetId], {
   env,
   stdio: 'inherit',
 });
+
+// spawnSync 失败时 status 是 null（进程根本没起来，不是脚本自己退的），真原因
+// 在 error 里（ENOENT / EINVAL …）。原来这里直接 exit(1) 什么都不打，上层 npm
+// 的 && 链看起来就是「上一步跑完莫名其妙断了」——2026-09-28 光这一点就耗掉了
+// 用户几个小时。别再把它删掉。
+if (result.error) {
+  console.error('[run-build-openclaw-runtime] failed to launch bash:', result.error.message);
+}
 
 if (typeof result.status === 'number') {
   process.exit(result.status);

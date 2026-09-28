@@ -61,21 +61,16 @@ const ARTIFACT_FILE_SHARE_SOURCE_TYPES: Partial<Record<ArtifactType, ArtifactFil
 // 可打包的单文件，分享项目目录也与「分享这个产物」的语义不符。部署入口已于
 // 2026-09-03 下线后这里曾临时改走目录分享，2026-09-21 按产品决定移除。
 
+// 视频不提供分享入口：分享服务端尚未覆盖视频文件，点下去只会落到失败态
+// （2026-09-28 产品决定先撤掉入口）。所有 UI 入口——会话产物卡片、产物面板工具栏、
+// 图库预览——都经 isArtifactFileShareable 收口，所以这道闸门放在这里就能全站生效。
+// 下面 GeneratedVideoFile 相关的识别、lookupKey 与请求构造刻意保留：后端补齐视频
+// 分享能力后，把这里恢复成「按 mediaOrigin 判定 + legacy HTTPS 结果放行」即可。
+
 export function getArtifactFileShareSourceType(
   artifact: Artifact,
 ): ArtifactFileShareSourceType | null {
-  if (
-    artifact.type === ArtifactTypeValue.Video
-    && (
-      artifact.mediaOrigin?.type === ArtifactMediaOriginType.GeneratedVideo
-      || (
-        artifact.legacyGeneratedVideoCandidate
-        && /^https:\/\//i.test(artifact.remoteUrl?.trim() || '')
-      )
-    )
-  ) {
-    return HtmlShareSourceType.GeneratedVideoFile;
-  }
+  if (artifact.type === ArtifactTypeValue.Video) return null;
   return ARTIFACT_FILE_SHARE_SOURCE_TYPES[artifact.type] ?? null;
 }
 

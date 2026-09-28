@@ -173,7 +173,8 @@ describe('artifactFileSharePolicy', () => {
     expect(isArtifactFileShareable(artifact)).toBe(false);
   });
 
-  test('builds a generated video request without a local path or URL', () => {
+  test('never shares a model-generated video', () => {
+    // 分享服务端尚未覆盖视频文件：即便带上模型生成来源，UI 也不下发分享入口。
     const artifact = makeArtifact(ArtifactTypeValue.Video, {
       filePath: '/tmp/generated-video.mp4',
       remoteUrl: 'https://provider.example/video.mp4?token=temporary',
@@ -185,30 +186,21 @@ describe('artifactFileSharePolicy', () => {
       source: 'tool',
     });
 
-    expect(buildArtifactFileShareRequest(artifact, 'fallback-session', 'Share')).toEqual({
-      source: ArtifactFileShareRequestSource.GeneratedVideo,
-      sourceType: HtmlShareSourceType.GeneratedVideoFile,
-      sessionId: 'session-1',
-      artifactId: 'artifact-1',
-      lookupKey: 'generated_video_file:task:123:2',
-      title: 'Artifact title',
-      accessMode: HtmlShareAccessMode.Code,
-      taskId: '123',
-      outputIndex: 2,
-    });
+    expect(getArtifactFileShareSourceType(artifact)).toBeNull();
+    expect(isArtifactFileShareable(artifact)).toBe(false);
+    expect(buildArtifactFileShareRequest(artifact, 'fallback-session', 'Share')).toBeNull();
   });
 
-  test('allows only tool-marked legacy HTTPS video results to enter source resolution', () => {
+  test('never shares a tool-marked legacy HTTPS video result', () => {
     const artifact = makeArtifact(ArtifactTypeValue.Video, {
       remoteUrl: 'https://provider.example/video.mp4?token=temporary',
       legacyGeneratedVideoCandidate: true,
       source: 'tool',
     });
-    const request = buildArtifactFileShareRequest(artifact, 'fallback-session', 'Share');
 
-    expect(request?.source).toBe(ArtifactFileShareRequestSource.GeneratedVideo);
-    expect(request?.taskId).toBeUndefined();
-    expect(request?.legacyResultUrl).toBe(artifact.remoteUrl);
+    expect(getArtifactFileShareSourceType(artifact)).toBeNull();
+    expect(isArtifactFileShareable(artifact)).toBe(false);
+    expect(buildArtifactFileShareRequest(artifact, 'fallback-session', 'Share')).toBeNull();
   });
 
   test('never shares local service artifacts', () => {

@@ -1174,6 +1174,7 @@ const AssistantTurnBlock: React.FC<{
                         onDeployLocalService={onDeployLocalService}
                         onOpenHtmlFile={onOpenHtmlFile}
                         onOpenPreview={onOpenArtifactPreview}
+                        reserveShareSlot={artifactCards.length > 1}
                       />
                     ))}
                   </div>

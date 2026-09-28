@@ -15,8 +15,16 @@
  *
  * 会话没有自己的记录时（本次改动之前建的老对话）按数据层事实判定：override
  * 存在且不等于 agent 默认模型 = 用户在这个对话里真手选过；否则按 auto（那种
- * override 是新建会话时的预填）。判定后立刻固化到会话记录，之后再拨别处的
- * 开关都不再影响它 —— 这是「不影响其他对话」这条诉求的落点。
+ * override 是新建会话时的预填）。判定后固化到会话记录，之后再拨别处的开关都
+ * 不再影响它 —— 这是「不影响其他对话」这条诉求的落点。
+ *
+ * ⚠️ 只固化「手选」，不固化「auto」（2026-09-28 用户实测后改）：auto 是"没有
+ * 记录时"的默认结论，固化它没有任何收益，却会让判定再也回不去 —— 会话记录在
+ * resolveManualModelMode 里优先级最高，数据层后来出现什么变化都不再被采信。
+ * 当时的现场：重新登录后一整批历史任务显示 Auto，而它们数据库里的
+ * model_override 明明还写着 qwen3.6-flash（见 pinSessionModelModeIfAbsent）。
+ * 同理，写用户意图的入口也只该由「用户拨开关/点模型」触发 —— 系统自愈绝不能
+ * 走 applyModelModePreference（见 CoworkPromptInput 的 restoreAutoModelMode）。
  */
 export type ModelModePreference = 'auto' | 'manual';
 
@@ -153,14 +161,17 @@ export function resolveManualModelMode(options: {
 }
 
 /**
- * 把一个会话的模式钉下来（只在还没有记录时写）。UI 打开会话时调用：判过之后
- * 固化，后续别处拨开关就不再回头影响这个对话。
+ * 把一个会话的模式钉下来（只在还没有记录、且是「手选」时写）。
+ *
+ * 只钉 'manual'：手选是用户意图，钉住它才谈得上「不影响其他对话」。
+ * 'auto' 一律不写 —— 理由见文件头；传进来也直接忽略，免得调用方以为钉上了。
  */
 export function pinSessionModelModeIfAbsent(sessionId?: string | null, mode?: ModelModePreference): void {
   const sid = sessionId?.trim() ?? '';
   if (!sid) return;
+  if (mode !== 'manual') return;
   if (readSessionModelMode(sid)) return;
-  writeSessionModelMode(sid, mode ?? 'auto');
+  writeSessionModelMode(sid, 'manual');
 }
 
 /**

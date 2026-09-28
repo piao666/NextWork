@@ -23,39 +23,73 @@ interface SavedMediaSelection {
   video?: { modelId: string; modelName: string };
 }
 
+type MediaSelectionEntry = { modelId: string; modelName: string };
+
+/** 服务端模型列表里的默认图模型：先认 isDefaultImage 标记，再退回 qwen 兜底链。 */
+const findServerDefaultImageModel = (imageModels: MediaModel[]): MediaModel | undefined =>
+  imageModels.find(m => m.isDefaultImage)
+  || imageModels.find(m => {
+    const id = m.modelId.toLowerCase();
+    return id === 'qwen2.0' || id === 'qwen-2.0';
+  })
+  || imageModels.find(m => m.modelId.toLowerCase().includes('qwen'));
+
+/** 服务端模型列表里的默认视频模型：只认 isDefaultVideo 标记，不猜。 */
+const findServerDefaultVideoModel = (videoModels: MediaModel[]): MediaModel | undefined =>
+  videoModels.find(m => m.isDefaultVideo);
+
+const toSelectionEntry = (model?: MediaModel): MediaSelectionEntry | undefined =>
+  model ? { modelId: model.modelId, modelName: model.displayName } : undefined;
+
 /**
- * auto 模式的媒体模型自主选择：平台默认图/视频模型（isDefaultImage/
- * isDefaultVideo 标记）拼成 selection。图侧无标记时沿用 fetchModels 的
- * qwen 兜底链；视频侧无标记不预填（保守——mode 退化为只带 image，绝不
- * 因为找不到默认而把媒体生成禁掉）。返回 undefined = 没有任何默认可填
- * （调用方保持现状不动 selection）。
+ * 拼一处媒体选择：**用户已经选上的那一侧原样保留**，缺的那一侧用**服务端下发的
+ * 默认模型**补上（图 = isDefaultImage / qwen 兜底链，视频 = isDefaultVideo）。
+ *
+ * 2026-09-28 现场：用户说「帮我生成一个韩立 3s 的视频动画」，那一轮 selection 是
+ * `{mode:'image', modelId:'wan2.7-image-pro', imageModelId:'', videoModelId:''}`
+ * —— 只有图、视频侧整个空着。于是 gate 按 WRONG_MEDIA_TYPE 拒掉视频工具，模型
+ * 自己退化成调 image 工具出了一张 PNG，全程没报错（主日志 20:17）。
+ * 根因不是服务端缺数据：视频列表里 `doubao-seedance-2-0-260128` 明确带
+ * `isDefaultVideo:1`，是这里在"只有一侧有来源"时把另一侧直接丢了。
+ *
+ * 现在两侧都补：只要对侧有服务端默认就一起带上、mode 升为 auto —— 用户要图走图、
+ * 要视频走视频，都用服务端默认。这**不是"自主切换"**（已选上的那一侧一个字都不动，
+ * 手选记忆照旧只写 localStore，这里不碰），而是"先走默认"。
+ * 对侧确实没有默认时才退回单类型形态，由 gate 兜底把选择权交回用户。
+ * 返回 undefined = 两侧都没有可填来源（调用方保持现状不动 selection）。
+ */
+const buildMediaSelection = (input: {
+  imageModels: MediaModel[];
+  videoModels: MediaModel[];
+  imageEntry?: MediaSelectionEntry;
+  videoEntry?: MediaSelectionEntry;
+}): MediaGenerationSelection | undefined => {
+  const image = input.imageEntry ?? toSelectionEntry(findServerDefaultImageModel(input.imageModels));
+  const video = input.videoEntry ?? toSelectionEntry(findServerDefaultVideoModel(input.videoModels));
+  if (!image && !video) return undefined;
+  if (image && video) {
+    return {
+      mode: 'auto',
+      modelId: image.modelId,
+      modelName: image.modelName,
+      imageModelId: image.modelId,
+      videoModelId: video.modelId,
+    };
+  }
+  if (image) {
+    return { mode: 'image', modelId: image.modelId, modelName: image.modelName };
+  }
+  return { mode: 'video', modelId: video!.modelId, modelName: video!.modelName };
+};
+
+/**
+ * auto 模式（文本模型开关 ON）的媒体模型自主选择：纯服务端默认驱动，
+ * 不看手选记忆。返回 undefined = 没有任何默认可填（调用方保持现状不动 selection）。
  */
 const buildAutoMediaSelection = (
   imageModels: MediaModel[],
   videoModels: MediaModel[],
-): MediaGenerationSelection | undefined => {
-  const imageDefault = imageModels.find(m => m.isDefaultImage)
-    || imageModels.find(m => {
-      const id = m.modelId.toLowerCase();
-      return id === 'qwen2.0' || id === 'qwen-2.0';
-    })
-    || imageModels.find(m => m.modelId.toLowerCase().includes('qwen'));
-  const videoDefault = videoModels.find(m => m.isDefaultVideo);
-  if (!imageDefault && !videoDefault) return undefined;
-  if (imageDefault && videoDefault) {
-    return {
-      mode: 'auto',
-      modelId: imageDefault.modelId,
-      modelName: imageDefault.displayName,
-      imageModelId: imageDefault.modelId,
-      videoModelId: videoDefault.modelId,
-    };
-  }
-  if (imageDefault) {
-    return { mode: 'image', modelId: imageDefault.modelId, modelName: imageDefault.displayName };
-  }
-  return { mode: 'video', modelId: videoDefault!.modelId, modelName: videoDefault!.displayName };
-};
+): MediaGenerationSelection | undefined => buildMediaSelection({ imageModels, videoModels });
 
 interface MediaModelListResponseItem {
   name?: unknown;
@@ -827,50 +861,34 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
         }
         const imageEntry = saved?.image;
         const videoEntry = saved?.video;
-        const imageValid = imageEntry && imageModels.some(m => m.modelId === imageEntry.modelId);
-        const videoValid = videoEntry && videoModels.some(m => m.modelId === videoEntry.modelId);
+        // 手选记忆里"仍然有效"（模型还在列表里）的那一侧，另一侧交给
+        // buildMediaSelection 用服务端默认补齐 —— 见它的注释。
+        const validImageEntry = imageEntry && imageModels.some(m => m.modelId === imageEntry.modelId)
+          ? imageEntry
+          : undefined;
+        const validVideoEntry = videoEntry && videoModels.some(m => m.modelId === videoEntry.modelId)
+          ? videoEntry
+          : undefined;
 
-        if (imageValid && videoValid) {
-          dispatch(setMediaSelection({
-            draftKey,
-            selection: {
-              mode: 'auto',
-              modelId: imageEntry.modelId,
-              modelName: imageEntry.modelName,
-              imageModelId: imageEntry.modelId,
-              videoModelId: videoEntry!.modelId,
-            },
-          }));
-        } else if (imageValid) {
-          dispatch(setMediaSelection({
-            draftKey,
-            selection: { mode: 'image', modelId: imageEntry.modelId, modelName: imageEntry.modelName },
-          }));
-        } else if (videoValid) {
-          dispatch(setMediaSelection({
-            draftKey,
-            selection: { mode: 'video', modelId: videoEntry!.modelId, modelName: videoEntry!.modelName },
-          }));
-          setActiveTab('video');
+        if (validImageEntry || validVideoEntry) {
+          const selection = buildMediaSelection({
+            imageModels,
+            videoModels,
+            imageEntry: validImageEntry,
+            videoEntry: validVideoEntry,
+          });
+          if (selection) {
+            dispatch(setMediaSelection({ draftKey, selection }));
+          }
+          if (!validImageEntry && validVideoEntry) {
+            setActiveTab('video');
+          }
         } else {
-          // Prefer the image model configured as default by the platform.
-          const defaultImageModel = imageModels.find(m => m.isDefaultImage)
-            || imageModels.find(m => {
-              const id = m.modelId.toLowerCase();
-              return id === 'qwen2.0' || id === 'qwen-2.0';
-            }) || imageModels.find(m => {
-              const id = m.modelId.toLowerCase();
-              return id.includes('qwen');
-            });
-          if (defaultImageModel) {
-            dispatch(setMediaSelection({
-              draftKey,
-              selection: {
-                mode: 'image',
-                modelId: defaultImageModel.modelId,
-                modelName: defaultImageModel.displayName,
-              },
-            }));
+          // 一条手选记忆都没有：直接用服务端默认（图 + 视频）。
+          const defaultImageModel = findServerDefaultImageModel(imageModels);
+          const selection = buildMediaSelection({ imageModels, videoModels });
+          if (defaultImageModel && selection) {
+            dispatch(setMediaSelection({ draftKey, selection }));
             localStore.setItem(MEDIA_SELECTION_KV_KEY, {
               image: {
                 modelId: defaultImageModel.modelId,
@@ -968,6 +986,33 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
       lastAutoSelectionRef.current = null;
     }
   }, [autoModelMode, draftKey, dispatch, mediaModels.image, mediaModels.video]);
+
+  /**
+   * 模型列表到位后，给"只带一侧"的媒体选择补上**服务端默认的另一侧**
+   * （见 buildMediaSelection 注释里的 2026-09-28 现场：用户要视频、selection
+   * 却只有图 → 视频工具被 gate 拒 → 模型自己出了张 PNG）。
+   *
+   * 单独放一个 effect、而不是塞进上面那几条一次性路径里，是因为模型列表**晚于**
+   * 选择到位是常态（未登录 / 加载中 / 换会话建 draft），而那些路径只跑一次、
+   * 拿不到后来才到的列表。这里只升级单类型形态：`none` 是"用户没选"（不动），
+   * `auto` 已经两侧都有了（不动）。
+   * dispatch 之后 selection 变成 auto，本 effect 重跑即早退，不会自激。
+   */
+  useEffect(() => {
+    const current = selectionRef.current;
+    if (!current || current.mode === 'none' || current.mode === 'auto') return;
+    const currentEntry: MediaSelectionEntry | undefined = current.modelId
+      ? { modelId: current.modelId, modelName: current.modelName ?? current.modelId }
+      : undefined;
+    const upgraded = buildMediaSelection({
+      imageModels: mediaModels.image,
+      videoModels: mediaModels.video,
+      imageEntry: current.mode === 'image' ? currentEntry : undefined,
+      videoEntry: current.mode === 'video' ? currentEntry : undefined,
+    });
+    if (!upgraded || upgraded.mode === current.mode) return;
+    dispatch(setMediaSelection({ draftKey, selection: upgraded }));
+  }, [draftKey, dispatch, mediaModels.image, mediaModels.video, selection]);
 
   useEffect(() => {
     if (selection && selection.mode !== 'none') return;

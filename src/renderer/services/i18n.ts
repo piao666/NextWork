@@ -2198,18 +2198,43 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkErrorSessionContinueFailed: '发送消息失败：{error}',
     coworkModelSwitchFailed: '模型切换失败，请稍后重试。',
     coworkErrorEngineNotReady: 'AI 引擎正在启动中，请稍等几秒后重试。',
-    coworkErrorUnknown: '任务执行出错，请重试。如果问题持续出现，请检查模型配置。',
+    // 2026-09-28 改文案。尾句原文案是「如果问题持续出现，请检查模型配置」，等于把
+    // 人支去查模型 —— 可这条是**未归类**的通用兜底，原因可能是网络、引擎、超时，
+    // 跟模型配置未必有关系，用户照着查完全是白费功夫。改成引导他做当下能做的两件
+    // 事：再试一次 / 展开技术详情看原因。归到这条的错误一定可重试（动作判定见
+    // coworkActiveError），所以「重试」这个说法在这里是准的。
+    coworkErrorUnknown: '任务执行出错。可以点「重试」把这条消息再发一次；如果反复失败，展开「技术详情」看看具体原因。',
     // 引擎的通用 LLM 失败兜底（"LLM request failed." 及其变体）本身不带原因，
     // 客户端无法判定具体是断网、超时还是其他错误，因此不把它归因为网络问题。
-    coworkErrorModelRequestFailed: '模型请求失败，请重试。如果问题持续出现，请查看技术详情或检查模型配置。',
+    // 同上：不说「检查模型配置」，这条是可重试类。
+    coworkErrorModelRequestFailed: '模型请求失败。可以点「重试」把这条消息再发一次；如果反复失败，展开「技术详情」看看具体原因。',
     // 引擎判「这一跑没有产出可见回复」（incomplete turn）。刻意不说「检查模型配置」：
     // 这不是模型配置问题，用户该做的只是回复「继续」或把问题重发。
     coworkErrorModelNoVisibleReply: '模型这一轮没有生成回复（思考已完成，但没有输出内容）。可以直接回复「继续」，或把问题重新发一次。',
+    // 错误条主按钮的三种「该做的事」。模型类 / 欠费类 / 认证类错误原样重发毫无
+    // 意义（见 coworkActiveError 的 CoworkErrorActionKind），按钮直接换成对应
+    // 动作 —— 2026-09-28 用户要求：「肯定是这条路走错了，咱马上引导用户怎么做
+    // 是对的」。文案要短，它们是按钮不是句子。
+    coworkErrorActionSwitchModel: '切换模型',
+    coworkErrorActionRecharge: '去充值',
+    coworkErrorActionRelogin: '重新登录',
+    // 同一类不可重试的错误反复出现（≥3 轮）时追加在「技术详情」末尾的提醒。
+    // 2026-09-28 用户要求：「同一个错误重复多次就提醒他，肯定是这条路走错了」。
+    // 措辞刻意不提具体次数 —— 阈值将来会调，文案不该跟着改。
+    coworkErrorRepeatedFailureHint: '注意：这一类问题已经反复出现了。同样的做法重复再多次，结果大概率还是一样 —— 先点上面的按钮把问题处理掉，再继续这件事。',
     coworkErrorToolLoopBlocked: '模型重复调用了同一工具，任务已停止以避免无效循环。请重试或换一种说法。',
     coworkErrorSessionFileLocked: '检测到该对话仍有任务在执行，暂时无法发送新消息。任务完成后将自动恢复。',
     // 引擎的模型运行时随配置/插件更新重新加载，这一轮被拒（可自愈）。刻意不写成
     // 「请检查模型配置」—— 2026-09-27 用户就是被那句支去查模型，实际只需重试。
-    coworkErrorRuntimeReloaded: '模型运行时刚随配置或插件更新重新加载，本次运行已取消。稍后会自动重试。',
+    //
+    // 2026-09-28 测试反馈原句「模型运行时刚随配置或插件更新重新加载，本次运行已取消。
+    // 稍后会自动重试。」读着绕口，改说人话：黑话「模型运行时」→「AI 引擎」；
+    // 「刚随……重新加载」这个「随…」的介动结构中文不通；「本次运行」和「运行时」
+    // 只差一字、紧挨着像同义反复；尾句无主语，看不出「谁重试」，也看不出「要不要
+    // 我做什么」。**语义一个字没改**：仍是「可自愈 + 用户不必操作」，其余出口的
+    // 判据（isSelfHealingCronRunError 挂起 cron 失败）就压在这层语义上，
+    // 别顺手把「自动重试」这半句改没。
+    coworkErrorRuntimeReloaded: '刚更新了配置或插件，AI 引擎重启了一下，这一轮被中断。稍后会自动重试，无需操作。',
     coworkErrorCronRunInterruptedByRestart: '应用重启导致这次任务被中断，没有产生结果。重新运行一次即可。',
     coworkErrorTechnicalDetails: '技术详情',
     coworkErrorModelLabel: '模型',
@@ -6298,15 +6323,30 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkErrorSessionContinueFailed: 'Failed to send message: {error}',
     coworkModelSwitchFailed: 'Failed to switch model. Please try again later.',
     coworkErrorEngineNotReady: 'AI engine is starting up. Please wait a few seconds and try again.',
+    // Changed 2026-09-28 — see the Chinese entry above: this key is the
+    // *unclassified* fallback, so the old "check your model configuration" tail
+    // sent users down a path that often had nothing to do with the failure.
     coworkErrorUnknown:
-      'Task failed due to an unexpected error. Please retry. If the issue persists, check your model configuration.',
+      'The task failed. Tap "Retry" to send that message again; if it keeps failing, expand "Technical details" to see the cause.',
+    // Same as the Chinese entry above — this engine fallback carries no cause and
+    // every error landing here is retryable.
     coworkErrorModelRequestFailed:
-      'Model request failed. Please retry. If the issue persists, review the technical details or check your model configuration.',
+      'The model request failed. Tap "Retry" to send that message again; if it keeps failing, expand "Technical details" to see the cause.',
     coworkErrorModelNoVisibleReply:
       'The model finished thinking but produced no reply. Reply "continue" or resend your question to try again.',
+    // 见中文段的说明：错误条主按钮的三种「该做的事」。
+    coworkErrorActionSwitchModel: 'Switch model',
+    coworkErrorActionRecharge: 'Add credits',
+    coworkErrorActionRelogin: 'Sign in again',
+    // 见中文段的说明：同一类不可重试错误反复出现时追加在技术详情末尾的提醒。
+    coworkErrorRepeatedFailureHint:
+      'Heads-up: this kind of failure has happened repeatedly. Repeating the same action will most likely give the same result — use the button above to fix the problem first, then carry on.',
     coworkErrorToolLoopBlocked: 'The model repeatedly called the same tool, so the task was stopped to prevent a loop. Retry or rephrase the request.',
     coworkErrorSessionFileLocked: 'A task is still running in this conversation. New messages are temporarily unavailable and will be restored automatically when the task finishes.',
-    coworkErrorRuntimeReloaded: 'The model runtime reloaded after a configuration or plugin update, so this run was cancelled. It will retry automatically.',
+    // 中文段同步改过（2026-09-28 测试反馈原句绕口）：对齐「AI 引擎重启 / 这一轮被
+    // 中断 / 会自动重试、无需操作」这层语义，别再回来翻回 "model runtime"。
+    coworkErrorRuntimeReloaded:
+      'The AI engine restarted after a configuration or plugin update, so this run was interrupted. It will retry automatically — no action needed.',
     coworkErrorCronRunInterruptedByRestart: 'The app restarted while this task was running, so it was interrupted and produced no result. Just run it again.',
     coworkErrorTechnicalDetails: 'Technical details',
     coworkErrorModelLabel: 'Model',

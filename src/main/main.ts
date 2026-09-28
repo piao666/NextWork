@@ -579,6 +579,7 @@ import {
   isVideoMediaGenerationTool,
   MediaGenerationGateReason,
   MediaGenerationTool,
+  MediaSelectionMode,
   type MediaSelectionState,
   resolveMediaGenerationGate,
 } from './mediaGenerationPolicy';
@@ -7547,9 +7548,23 @@ if (!gotTheLock) {
     const selection = resolveMediaSelectionForSession(sessionId);
     const prompt = typeof args.prompt === 'string' ? args.prompt : '';
     const explicitModel = canonicalizeMediaModelId(typeof args.model === 'string' ? args.model : '');
-    const resolvedModelFromSelection = isImageMediaGenerationTool(tool)
-      ? canonicalizeMediaModelId(selection?.imageModelId || selection?.modelId || '')
-      : canonicalizeMediaModelId(selection?.videoModelId || selection?.modelId || '');
+    // 2026-09-28: `modelId` is the "currently armed media model" and its media
+    // type is whatever `mode` says it is — it is NOT a type-agnostic fallback.
+    // Using `selection.videoModelId || selection.modelId` for the video tool
+    // meant that under `mode:'auto'` (where `modelId` is the image model) the
+    // model's explicit video pick was rewritten to the image model:
+    //   tool=nextclaw_video_generate selectedModel=wan2.7-image-pro
+    //   selectedModelSource=selection-override   (2026-09-28 main log)
+    // So: video falls back to `modelId` only when `mode` says that model IS a
+    // video model; image keeps the old fallback except under `mode:'video'`.
+    const selectionModelForTool = isImageMediaGenerationTool(tool)
+      ? (selection?.imageModelId
+        || (selection?.mode !== MediaSelectionMode.Video ? selection?.modelId : '')
+        || '')
+      : (selection?.videoModelId
+        || (selection?.mode === MediaSelectionMode.Video ? selection?.modelId : '')
+        || '');
+    const resolvedModelFromSelection = canonicalizeMediaModelId(selectionModelForTool);
     let selectedModel = explicitModel || resolvedModelFromSelection;
     let selectedModelSource = explicitModel ? 'tool' : resolvedModelFromSelection ? 'selection' : 'none';
 
@@ -7862,56 +7877,19 @@ if (!gotTheLock) {
 
       const endpoint = mediaType === 'image' ? '/api/media/images/generate' : '/api/media/videos/generate';
 
-      // Video generation confirmation: inform user about duration
-      if (mediaType === 'video') {
-        const subtitle = selectedModel
-          ? t('mediaVideoConfirmSubtitle', { model: mediaModelDisplayName(selectedModel, selectedModel) })
-          : '';
-        // 取消判断用的是选项 label，必须和上面下发的同一份文案（语言切换下也一致）。
-        const cancelLabel = t('mediaVideoConfirmCancel');
-        // 正文留空：卡片只保留标题、模型副信息与选项，不再显示「提交后无法取消 /
-        // 耗时较长 / 链接有时效」那两段说明。正文空掉后不能再拿它当 answers 的 key
-        // （渲染端 getAnswerKey = id ?? question），固定 id 顶上，避免出现空字符串键。
-        const questionId = 'media-video-confirm';
-        const confirmResponse = await getMcpRuntime().askUserInternal(
-          [{
-            id: questionId,
-            question: '',
-            title: t('mediaVideoConfirmTitle'),
-            subtitle,
-            options: [
-              { label: t('mediaVideoConfirmGenerate'), description: t('mediaVideoConfirmGenerateDescription') },
-              { label: cancelLabel, description: t('mediaVideoConfirmCancelDescription') },
-            ],
-          }],
-          undefined,
-          { sessionKey: request.context.sessionKey },
-        );
-
-        // 超时兜底和用户拒绝都落成 deny，但必须分开说：把「没人应答」讲成
-        // 「用户取消」会让人以为自己的点击被吞了。
-        if (confirmResponse?.timedOut) {
-          console.log('[MediaGeneration] video generation confirmation timed out with no answer.');
-          return {
-            content: [{ type: 'text', text: 'Video generation was not started: the confirmation card timed out before anyone answered. Ask the user to confirm again.' }],
-            isError: true,
-            details: { status: 'cancelled', reason: 'CONFIRM_TIMEOUT' },
-          };
-        }
-
-        // 按答案的「值」判定，而不是按 key：这道卡片只有一个提问、两个选项，
-        // key 的形态（id / 正文）不该决定取消与否。
-        const pickedCancel = Object.values(confirmResponse?.answers ?? {}).includes(cancelLabel);
-        if (confirmResponse?.behavior === 'deny' || pickedCancel) {
-          console.log('[MediaGeneration] user cancelled video generation confirmation.');
-          return {
-            content: [{ type: 'text', text: 'Video generation cancelled by user.' }],
-            isError: true,
-            details: { status: 'cancelled', reason: 'USER_CANCELLED' },
-          };
-        }
-      }
-
+      // 2026-09-28：视频生成的"确认卡片"按产品要求去掉，与图片生成一致——直接执行。
+      //
+      // 那张卡片原本是"告知用户耗时/不可取消/链接时效"，但正文早先已经按产品要求
+      // 清空（只剩标题 +「当前模型：xxx」，见 i18n 的 mediaVideoConfirm* 词条），
+      // 于是它退化成了纯粹的挡路：能走到这一行的调用，selection 里必然已经 armed
+      // 了具体模型（gate 只放行这一种），也就是"用哪个模型"早有答案，一张不传递
+      // 任何新信息的卡片没有任何可确认的东西。
+      // 现场（用户截图 2026-09-28）：全网视频模型只有 doubao-seedance-2-0-260128
+      // 一个、且服务端标了 isDefaultVideo=1，模型都已经在调工具了，用户还得点一次
+      // "确认生成"才肯跑——「就一个，还是默认的，还得确认？」
+      // 真正需要用户拍板的事（例如一个可用模型都没有）不再在这里拦，交给
+      // mediaGenerationPolicy 的 gate 文案 + ask_user，文案里按"零个/唯一/多个"
+      // 三种情形分别处理。
       let params: Record<string, unknown> = {};
       if (args.image) {
         const existing = (args.images as string[]) || [];

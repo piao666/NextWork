@@ -37,6 +37,10 @@ const translations: Record<LanguageType, Record<string, string>> = {
     permissionNotificationBodyGeneric: 'Agent 请求执行操作，等待你的确认',
     questionNotificationTitle: '等待你的回答',
     questionNotificationBody: '需要你回答问题后才能继续',
+    // 2026-09-28 起**零引用**：视频生成前那张"确认生成视频？"卡片已按产品要求
+    // 去掉（见 main.ts 里 action==='generate' 分支的注释），视频与图片一致直接执行。
+    // 词条留着是因为卡片可能再回来（正文原本那几段"耗时较长 / 提交后无法取消 /
+    // 链接有时效"是最早被清空的），真删之前先看 main.ts 那段注释。
     mediaVideoConfirmTitle: '确认生成视频？',
     mediaVideoConfirmSubtitle: '当前模型：{model}',
     mediaVideoConfirmGenerate: '确认生成',
@@ -471,6 +475,10 @@ browserCredentialApprovalHeader: '保存的登录信息',
     permissionNotificationBodyGeneric: 'The agent requests to run an action and is waiting for your confirmation.',
     questionNotificationTitle: 'Waiting for Your Answer',
     questionNotificationBody: 'Waiting for your answer to continue.',
+    // Unreferenced since 2026-09-28: the "Confirm video generation?" card was
+    // removed at the product owner's request (see the action==='generate' branch
+    // in main.ts) - video now runs straight through like image. Kept in case the
+    // card comes back; check that comment in main.ts before deleting.
     mediaVideoConfirmTitle: 'Confirm video generation?',
     mediaVideoConfirmSubtitle: 'Current model: {model}',
     mediaVideoConfirmGenerate: 'Generate',

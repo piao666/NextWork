@@ -39,6 +39,12 @@ interface ModelSelectorProps {
   autoSwitch?: { on: boolean; onToggle: () => void };
   /** 禁用手选（auto 生效中）：列表项只可浏览、悬停查看，不可点选。 */
   selectionDisabled?: boolean;
+  /**
+   * 受控开合：传了就以它为准（内部 state 退居备用），不传 = 老行为，自己管自己。
+   * 加它是因为错误条上的「切换模型」要能把这个下拉直接打开，而错误条挂在
+   * CoworkSessionDetail、下拉在 CoworkPromptInput 里，只能由上往下推。
+   */
+  open?: boolean;
   /** 下拉开合回调（父层用来清理"关了开关但没选模型"的 UI 瞬态）。 */
   onOpenChange?: (open: boolean) => void;
   /** Disable interaction while the selected model is being persisted. */
@@ -276,6 +282,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   defaultLabel,
   autoSwitch,
   selectionDisabled = false,
+  open,
   onOpenChange,
   disabled = false,
   compact = false,
@@ -286,7 +293,17 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   triggerMaxWidth,
 }) => {
   const dispatch = useDispatch();
-  const [isOpen, setIsOpen] = React.useState(false);
+  const [isOpenState, setInternalOpen] = React.useState(false);
+  // 受控开合：传了 open 就以 props 为准，否则自己管（老行为，既有调用方零影响）。
+  const isOpen = open ?? isOpenState;
+  // 内部想开/关时一并把意图报给父层 —— 受控模式下光改内部 state 是关不掉的
+  //（isOpen 由 props 决定：选中模型、点空白处这些内部关闭动作会变成哑巴）。
+  // 不受控时父层多数不传 onOpenChange，退化成纯内部操作。下面那个「向父层通报
+  // 开合」的 effect 会因此多报一次同值，父层 setState 同值直接 bail out，无害。
+  const setIsOpen = React.useCallback((next: boolean) => {
+    setInternalOpen(next);
+    onOpenChange?.(next);
+  }, [onOpenChange]);
   const [resolvedDirection, setResolvedDirection] = React.useState<'up' | 'down'>('down');
   const [portalStyle, setPortalStyle] = React.useState<React.CSSProperties>({});
   const [listMaxHeight, setListMaxHeight] = React.useState<number>(LIST_MAX_HEIGHT);

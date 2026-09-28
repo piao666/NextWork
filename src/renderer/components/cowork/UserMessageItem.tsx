@@ -128,7 +128,7 @@ const ReEditButton: React.FC<{
 
 // ── UserMessageSkillBadges ───────────────────────────────────────────────────
 
-const UserMessageSkillBadge: React.FC<{ skill: Skill }> = ({ skill }) => {
+const UserMessageSkillBadge: React.FC<{ skill: Skill; className?: string }> = ({ skill, className }) => {
   const displayName = resolveInstalledSkillNameSync(skill);
   const description = resolveInstalledSkillDescriptionSync(skillService.getLocalizedSkillDescription(
     skill.id,
@@ -138,7 +138,7 @@ const UserMessageSkillBadge: React.FC<{ skill: Skill }> = ({ skill }) => {
   ));
   return (
     <div
-      className="inline-flex h-7 max-w-[240px] shrink-0 items-center gap-1.5 rounded-md bg-primary-muted px-2.5 text-[13px] font-normal leading-none text-foreground"
+      className={`inline-flex h-7 max-w-[240px] shrink-0 items-center gap-1.5 rounded-md bg-primary-muted px-2.5 text-[13px] font-normal leading-none text-foreground${className ? ` ${className}` : ''}`}
       title={description}
     >
       <SkillIcon className="h-3.5 w-3.5 shrink-0 text-primary" />
@@ -322,7 +322,12 @@ const UserMessageItem: React.FC<{
                   </div>
                 )}
                 {hasOrderedSkills && (
-                  <div className="flex flex-wrap items-center gap-1.5 whitespace-pre-wrap break-words">
+                  // 必须保持行内流：徽标是 inline-flex，文本片段是裸 span。
+                  // 曾用 flex flex-wrap items-center，徽标会变成独立一列把整段正文推右
+                  // （看起来像居中），且 items-center 把它垂直居中到正文腰部；
+                  // 是否并排还取决于「徽标 + 最长行」能否塞进一行，导致现象时有时无。
+                  // 徽标的 mr-1.5/align-middle 由调用点传入，避免影响 flex 分支（无 placement 场景）的间距。
+                  <div className="whitespace-pre-wrap break-words">
                     {orderedCapabilitySegments.map((segment, index) => {
                       if (segment.kind === 'text') {
                         return segment.text
@@ -331,7 +336,13 @@ const UserMessageItem: React.FC<{
                       }
                       const skill = skillById.get(segment.skillId);
                       return skill
-                        ? <UserMessageSkillBadge key={`skill-${segment.skillId}-${index}`} skill={skill} />
+                        ? (
+                          <UserMessageSkillBadge
+                            key={`skill-${segment.skillId}-${index}`}
+                            skill={skill}
+                            className="mr-1.5 align-middle"
+                          />
+                        )
                         : null;
                     })}
                   </div>

@@ -34,6 +34,20 @@ import { hasText } from './messageDisplayUtils';
  * 从尾部那条往上连着挂的都算这一组：文案取尾部那条，技术详情把整组汇总起来，
  * 组内消息 id 一并交给对话流去重（`suppressedMessageIds`）—— 错误只在一处讲。
  */
+/**
+ * 错误条上那个主按钮该做什么。
+ *
+ * 用户 2026-09-28 定的规矩：**原样重发结果必然相同**的错误不给「重试」——
+ * 换模型、充值、重新登录这三类问题，把上一条用户消息再发一遍不会有任何不同的
+ * 结果，摆一个重试按钮只是把人骗在原地反复撞墙。所以这些类的错误条，主按钮
+ * 直接换成该做的那件事；其余（限流 / 超时 / 网络 / 服务端 / 通用失败…）保留
+ * 重试，因为它们真的有可能下一次就过。
+ *
+ * 落点是错误条上的「操作交互选择」；另一半提醒在详情里（标题与
+ * mergeGroupErrorDetailText），两处配合把「哪里错了」和「该怎么做」讲全。
+ */
+export type CoworkErrorActionKind = 'retry' | 'switchModel' | 'recharge' | 'relogin';
+
 export interface ActiveCoworkError {
   messageId: string;
   /** 面向用户的友好主文案（复用 cowork 的错误分类 + i18n）。 */
@@ -47,7 +61,13 @@ export interface ActiveCoworkError {
    * 比如「模型不允许」后面又跟一条「模型请求失败」），对话流里不再重复渲染。
    */
   suppressedMessageIds: readonly string[];
-  /** 错误之前最近一条 user 消息的原文，重试就是把它原样再发一次。 */
+  /** 主按钮该做什么。非 'retry' 时错误条上不再出现「重试」，见 CoworkErrorActionKind。 */
+  action: CoworkErrorActionKind;
+  /**
+   * 错误之前最近一条 user 消息的原文，重试就是把它原样再发一次。
+   * `action !== 'retry'` 时它照样带着（换完模型、充完值、重新登录之后，用户
+   * 往往还是要接着把这件事说一遍），只是不再当重试载荷用。
+   */
   retryPrompt: string | null;
   /** 重发要一并带回的能力选择与附件。 */
   retryPayload: {
@@ -159,6 +179,118 @@ const resolveErrorTitle = (group: CoworkMessage[]): string => {
   if (friendly.trim()) return friendly.trim();
   const key = classifyErrorKey(messageErrorText(message));
   return sanitizeCoworkErrorBrandText(i18nService.t(key ?? 'coworkErrorUnknown'));
+};
+
+/**
+ * 各动作对应的错误归类。这三张表就是用户 2026-09-28 定的**不可重试集合**：
+ * 模型类 + 欠费类 + 认证类。原样重发对它们毫无意义。
+ */
+const RELOGIN_ERROR_KEYS: ReadonlySet<string> = new Set([
+  CoworkErrorI18nKey.AuthInvalid,
+  CoworkErrorI18nKey.AuthMissing,
+  CoworkErrorI18nKey.LobsterAILoginExpired,
+  CoworkErrorI18nKey.OAuthInvalid,
+]);
+
+const RECHARGE_ERROR_KEYS: ReadonlySet<string> = new Set([
+  CoworkErrorI18nKey.QuotaExhausted,
+  CoworkErrorI18nKey.FreeQuotaExhausted,
+  CoworkErrorI18nKey.InsufficientBalance,
+]);
+
+const SWITCH_MODEL_ERROR_KEYS: ReadonlySet<string> = new Set([
+  CoworkErrorI18nKey.ModelUnavailable,
+  CoworkErrorI18nKey.ModelAccessDenied,
+  CoworkErrorI18nKey.ModelParameterUnsupported,
+  CoworkErrorI18nKey.ToolCallingUnsupported,
+  CoworkErrorI18nKey.ApiModeUnsupported,
+  CoworkErrorI18nKey.MultimodalContentUnavailable,
+]);
+
+/**
+ * 这一组错误该给出的动作。
+ *
+ * 优先级**认证 > 欠费 > 模型**，与标题那条链（上面 resolveErrorTitle 里
+ * ModelUnavailable 压过全组）刻意不同：标题回答「这是什么问题」，动作回答
+ * 「现在该干什么」。凭证失效或余额为零的时候，换哪个模型都一样跑不动 ——
+ * 把「切换模型」摆在最前面只会让人白换一轮，所以动作层面这两类必须先出。
+ * 反过来，模型类错误几乎不会和这两类同组，实际冲突的场景基本不存在。
+ *
+ * 一条都没命中 = 原样重发有可能拿到不同结果（限流、超时、网络抖动、服务端
+ * 5xx、引擎瞬时重载…），保留「重试」。
+ */
+const resolveErrorAction = (group: CoworkMessage[]): CoworkErrorActionKind => {
+  const keys = new Set<string>();
+  for (const entry of group) {
+    const key = classifyErrorKey(messageErrorText(entry));
+    if (key) keys.add(key);
+  }
+  const hits = (candidates: ReadonlySet<string>): boolean => {
+    for (const key of candidates) if (keys.has(key)) return true;
+    return false;
+  };
+  if (hits(RELOGIN_ERROR_KEYS)) return 'relogin';
+  if (hits(RECHARGE_ERROR_KEYS)) return 'recharge';
+  if (hits(SWITCH_MODEL_ERROR_KEYS)) return 'switchModel';
+  return 'retry';
+};
+
+/**
+ * 同一类错误在整场会话里反复出现到这个次数，就在技术详情末尾补一句提醒。
+ *
+ * 2026-09-28 用户要求：「同一个错误重复多次就提醒他，肯定是这条路走错了」。
+ * 三类动作（换模型 / 充值 / 重新登录）的共同点是**原样重发必然得到相同结果** ——
+ * 它们反复出现，说明用户一直在用同一种做法撞同一堵墙，光靠错误条上一句判词不够，
+ * 得有人把这件事挑明。可重试的那些（限流 / 超时 / 网络抖动 / 服务端 5xx）刻意
+ * 不算：它们本来就可能下一次就过，反复出现不构成「走错了」的证据，硬提醒反而会
+ * 让人在本该再试一次的时候放弃。
+ */
+const REPEAT_HINT_MIN_COUNT = 3;
+
+/**
+ * 会话里「按轮算」出现过几次该类动作的失败。
+ *
+ * 以 user 消息为轮边界分组，而不是数错误消息条数：一次失败常在一个 turn 里连落
+ * 好几条错误（「模型不允许」+「模型请求失败」），按条数算会把一次失败记成两三次，
+ * 一轮就够触发提醒了。
+ */
+const countRepeatedActionErrors = (
+  messages: readonly CoworkMessage[],
+  action: CoworkErrorActionKind,
+): number => {
+  if (action === 'retry') return 0;
+  let count = 0;
+  let group: CoworkMessage[] = [];
+  const flush = (): void => {
+    if (group.length > 0 && resolveErrorAction(group) === action) count += 1;
+    group = [];
+  };
+  for (const message of messages) {
+    if (message.type === 'user' && hasText(message.content)) {
+      flush();
+      continue;
+    }
+    if (isCoworkErrorBearingMessage(message)) group.push(message);
+  }
+  flush();
+  return count;
+};
+
+/**
+ * 反复失败时把提醒接到技术详情末尾。
+ *
+ * 挂在详情而不是标题上，是用户 2026-09-28 分配的落点：「一部分提醒，咱在 warning
+ * 详情里面告诉他」。详情本来为空（这一组错误没有结构化 errorDetail）时提醒单独成段，
+ * 否则错误条会连「技术详情」入口都不渲染，这句话就没地方露脸了。
+ */
+const withRepeatHint = (
+  detailText: string | null,
+  messages: readonly CoworkMessage[],
+  action: CoworkErrorActionKind,
+): string | null => {
+  if (countRepeatedActionErrors(messages, action) < REPEAT_HINT_MIN_COUNT) return detailText;
+  const hint = i18nService.t('coworkErrorRepeatedFailureHint');
+  return detailText ? `${detailText}\n\n${hint}` : hint;
 };
 
 /**
@@ -379,6 +511,9 @@ export const resolveActiveCoworkError = (
           detailLine: null,
           detailText: null,
           suppressedMessageIds: [],
+          // 这一出口没有可归类的错误消息（只是会话停在 error、尾部挂着一条没人
+          // 回的用户消息），没有任何证据指向模型 / 额度 / 认证 —— 按可重试处理。
+          action: 'retry',
           retryPrompt: hasText(message.content) ? message.content : null,
           retryPayload: {
             skillIds: message.metadata?.skillIds,
@@ -395,12 +530,16 @@ export const resolveActiveCoworkError = (
     const retrySourceIndex = findRetrySourceIndex(messages, index);
     const retrySource = retrySourceIndex >= 0 ? messages[retrySourceIndex] : null;
     const errorGroup = collectTurnErrorGroup(messages, index, retrySourceIndex);
+    // 动作先算出来：它既喂给错误条（按钮换成该做的事），也决定技术详情末尾要不要
+    // 补那句「这类问题已经反复出现」。
+    const action = resolveErrorAction(errorGroup);
     return {
       messageId: message.id,
       title: resolveErrorTitle(errorGroup),
       detailLine: mergeGroupErrorDetailLine(errorGroup),
-      detailText: mergeGroupErrorDetailText(errorGroup),
+      detailText: withRepeatHint(mergeGroupErrorDetailText(errorGroup), messages, action),
       suppressedMessageIds: errorGroup.map(grouped => grouped.id),
+      action,
       retryPrompt: retrySource && hasText(retrySource.content) ? retrySource.content : null,
       retryPayload: {
         skillIds: retrySource?.metadata?.skillIds,

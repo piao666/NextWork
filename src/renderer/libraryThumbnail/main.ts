@@ -193,20 +193,20 @@ const waitForMeasuredElement = async (
   }
 };
 
-// 缩放基准默认是整个元素（整页、整张幻灯片）。docx 走另一套，因为它有两个
-// 跟其它类型不一样的地方：
+// docx 走另一套定标，因为它和幻灯片有两个不一样的地方：
 //
-//  1. docx-preview 给 section 设的是 pageSize.minHeight（A4 = 1123px）。只写了
-//     半页的文档按整页缩放就被压成中间一条 —— 看上去就是「内容没按文件的内容
-//     居中」。所以 docx 传内容盒进来，按正文区域缩放。
-//  2. A4 是竖版，缩略图是 480x270 的横版。按高度自适应时页面只占 480 里的
-//     794*(254/1123) ≈ 180px，左右各留 150px 容器底色 —— 这就是「左右有个灰色
-//     的背景」。所以 docx 按宽度定标：白底必然铺满左右，宁可上下裁一点。
+//  1. docx-preview 给 section 设的是 pageSize 的 minHeight（A4 = 1123px）。
+//     只写了半页的文档按整页缩放就被压成中间一条 —— 「内容没按文件的内容居中」。
+//     所以 docx 传正文盒（section > article）进来当基准。
+//  2. A4/Letter 是竖版，缩略图是 480x270 的横版。按高度适应时页面只占宽度的一小
+//     半，左右各留一百多像素容器底色 —— 「左右有个灰色的背景」。所以 docx 按
+//     **页面宽度**定标：无论正文多长，纸的左右边界都顶到容器边。
 //
-// 只有当按宽度会把内容放得过大（高度超出容器四倍）时才退回完整容纳，
-// 免得缩略图里只剩一条缝。A4 竖版在 480x270 里的比值是 3.3，仍然铺满。
-const ThumbnailFillWidthMaxOverflow = 4;
-
+// 定标 = max(页面铺满宽度所需, min(正文撑满高度所需, 正文不超出宽度所允许的))：
+//   - 第一项保证左右不留灰；
+//   - 第二项让半页文档放大到填满高度（而不是缩成一小条）；
+//   - 第三项防止第二项把正文横向撑出容器、把字裁掉。
+// 正文装得下就垂直居中，装不下就贴顶显示文档开头。
 const fitElement = async (
   element: HTMLElement,
   width: number,
@@ -221,24 +221,30 @@ const fitElement = async (
   element.style.transform = 'none';
   element.style.transformOrigin = 'top left';
   const bounds = await waitForMeasuredElement(element);
-  const box = contentBox && contentBox.width > 0 && contentBox.height > 0
-    ? contentBox
-    : { left: 0, top: 0, width: bounds.width, height: bounds.height };
+  const pageWidth = bounds.width;
+  const pageHeight = bounds.height;
   const availableWidth = Math.max(1, width - (padding * 2));
   const availableHeight = Math.max(1, height - (padding * 2));
-  const widthScale = availableWidth / box.width;
-  const heightScale = availableHeight / box.height;
-  const scale = Math.min(
-    fillWidth && widthScale <= (heightScale * ThumbnailFillWidthMaxOverflow)
-      ? widthScale
-      : heightScale,
-    widthScale,
-    1,
-  );
+  const hasContentBox = Boolean(contentBox && contentBox.width > 0 && contentBox.height > 0);
+  const contentWidth = hasContentBox ? contentBox!.width : pageWidth;
+  const contentHeight = hasContentBox ? contentBox!.height : pageHeight;
+  const pageWidthScale = availableWidth / pageWidth;
+  const contentHeightScale = availableHeight / contentHeight;
+  const contentWidthLimit = availableWidth / contentWidth;
+  const scale = fillWidth
+    ? Math.max(pageWidthScale, Math.min(contentHeightScale, contentWidthLimit))
+    : Math.min(pageWidthScale, availableHeight / pageHeight, 1);
+  // 对齐算的是正文盒：装得下就居中，装不下就贴顶（显示文档开头），元素本身允许
+  // 溢出容器 —— 纸的白底因此盖住容器底色。
+  const contentTopInPage = (hasContentBox ? contentBox!.top : 0) * scale;
+  const contentVisualHeight = contentHeight * scale;
   element.style.position = 'absolute';
-  // 居中算的是内容盒，元素本身允许溢出容器 —— 白底因此盖住容器底色。
-  element.style.left = `${((width - (box.width * scale)) / 2) - (box.left * scale)}px`;
-  element.style.top = `${((height - (box.height * scale)) / 2) - (box.top * scale)}px`;
+  element.style.left = `${padding + ((availableWidth - (pageWidth * scale)) / 2)}px`;
+  element.style.top = `${
+    contentVisualHeight >= availableHeight
+      ? padding - contentTopInPage
+      : padding + ((availableHeight - contentVisualHeight) / 2) - contentTopInPage
+  }px`;
   element.style.margin = '0';
   element.style.transform = `scale(${scale})`;
 };

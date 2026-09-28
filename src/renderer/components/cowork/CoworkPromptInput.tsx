@@ -40,6 +40,7 @@ import {
 import { isPlanImplementationApproval } from '../../../shared/cowork/planMode';
 import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
 import type { CoworkSkillPlacement } from '../../../shared/cowork/skillPlacement';
+import { LibraryThumbnailRequestPriority } from '../../../shared/library/thumbnail';
 import {
   type CoworkPendingSteer,
   CoworkSteerStatus,
@@ -345,6 +346,10 @@ const readPdfAsImageDataUrl = (filePath: string) =>
   window.electron.dialog.generateThumbnail({
     filePath,
     requestId: `cowork-pdf-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    // Visible：这是用户正等着发出去的那条消息的附件，必须抢在发送前渲完 ——
+    // 落到后台队列就是「附件一直在转圈」。图库预渲染（NearViewport / Background）
+    // 与之共用同一个调度器，所以优先级必须显式抢占，不能省。
+    priority: LibraryThumbnailRequestPriority.Visible,
   });
 
 const extractBase64FromDataUrl = (dataUrl: string): { mimeType: string; base64Data: string } | null => {
@@ -571,6 +576,12 @@ interface CoworkPromptInputProps {
   onWorkingDirectoryChange?: (dir: string) => void;
   showFolderSelector?: boolean;
   showModelSelector?: boolean;
+  /**
+   * 「打开模型选择器」的外部请求：值一变就把它打开。错误条上的「切换模型」
+   * （模型类错误的主按钮）靠它把输入框里的下拉直接推出来 —— 两者分属不同组件，
+   * 传递增信号比让回调一路穿过整个输入框省事。
+   */
+  modelSelectorOpenSignal?: number;
   showAgentSelector?: boolean;
   showReadOnlyContext?: boolean;
   readOnlyContextTrailingText?: string;
@@ -861,6 +872,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       onWorkingDirectoryChange,
       showFolderSelector = false,
       showModelSelector = false,
+      modelSelectorOpenSignal,
       showAgentSelector = false,
       showReadOnlyContext = false,
       readOnlyContextTrailingText,
@@ -946,6 +958,16 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     const [addMenuPosition, setAddMenuPosition] = useState({ left: 0, bottom: 0 });
     const [showSkillsPopover, setShowSkillsPopover] = useState(false);
     const [mediaModelPickerOpen, setMediaModelPickerOpen] = useState(false);
+    // 模型选择器的开合在这里收口，好让错误条也能把它打开（见 modelSelectorOpenSignal）。
+    const [modelSelectorOpen, setModelSelectorOpen] = useState(false);
+    const modelSelectorOpenSignalRef = useRef(modelSelectorOpenSignal);
+    useEffect(() => {
+      if (modelSelectorOpenSignal === undefined) return;
+      if (modelSelectorOpenSignalRef.current === modelSelectorOpenSignal) return;
+      modelSelectorOpenSignalRef.current = modelSelectorOpenSignal;
+      if (!showModelSelector) return;
+      setModelSelectorOpen(true);
+    }, [modelSelectorOpenSignal, showModelSelector]);
     const [goalInputActive, setGoalInputActive] = useState(false);
     const [goalInputMode, setGoalInputMode] = useState<GoalInputMode>('start');
     const [goalEditModalOpen, setGoalEditModalOpen] = useState(false);
@@ -1350,19 +1372,32 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     // "这个对话没有手选"（老会话会闪一下 auto）。
     : resolveManualModelMode({}));
   const [manualModelMode, setManualModelModeState] = useState(resolveModeForCurrentContext);
-  const setManualModelMode = (manual: boolean): void => {
+  /**
+   * 翻转模式开关/按钮的显示态，并按需落到「用户意图」的持久化里。
+   *
+   * persist=false 只给系统自愈用（restoreAutoModelMode 的 background 路径）：
+   * applyModelModePreference 是「用户想要什么」的落笔（会话记录 + 新建任务预设），
+   * 而自愈是系统行为。让它写这一笔，后果是**静默抹掉用户的手选**：预设键被
+   * removeItem 后，"用户选了 auto" 与 "从来没选过" 变得不可区分，所有
+   * override == agent 默认的会话整片翻成 auto（2026-09-28 用户实测的"重新登录
+   * 上来都是 auto"）。手点开关那两条路径照旧持久化（见 handleToggleAutoModelMode）。
+   */
+  const setManualModelMode = (manual: boolean, options?: { persist?: boolean }): void => {
     setManualModelModeState(manual);
+    if (options?.persist === false) return;
     applyModelModePreference(sessionId, manual);
   };
   // 切换会话（含 temp → 真实 id）或会话内 override / agent 默认变化时重算：老会话
   // 没有自己的记录，就这一次判定生效并就地钉住，之后别处拨开关不再回头影响它。
   // 固化只在数据齐了之后做（会话已挂载 + agent 默认模型已就绪）—— 否则会把
   // 「还没加载出来」当成「没有 override / override 不等于默认」钉错模式。
+  // 只钉「手选」：auto 是"没有记录时"的默认结论，钉下来只会让判定再也回不去
+  // （2026-09-28 用户实测的那批 Auto），理由见 services/modelModePreference.ts 文件头。
   useEffect(() => {
     const resolved = resolveModeForCurrentContext();
     setManualModelModeState(resolved);
-    if (sessionId && sessionLoaded && agentDefaultModelRef) {
-      pinSessionModelModeIfAbsent(sessionId, resolved ? 'manual' : 'auto');
+    if (sessionId && sessionLoaded && agentDefaultModelRef && resolved) {
+      pinSessionModelModeIfAbsent(sessionId, 'manual');
     }
     // isSameModelRef 每次渲染都是新函数，走上面的 ref 取最新，不进依赖数组。
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -4021,7 +4056,11 @@ const effectiveModelIsAvailable = useMemo(() => (
   // 不该挡住用户用其他模型继续对话：auto 轮的模型由引擎路由，不依赖这次落库。
   const restoreAutoModelMode = async (options?: { background?: boolean }): Promise<void> => {
     const isBackgroundHeal = options?.background === true;
-    setManualModelMode(false);
+    // 只翻显示态，不写「用户意图」：这条路径既被用户手点开关调用（那一笔已由
+    // handleToggleAutoModelMode 落下），也被系统自愈调用（account generation
+    // 变化 / 模型失效触发的 background 路径）。自愈写进去就会静默抹掉用户手选，
+    // 且把预设键 removeItem 得和"从未选过"不可区分 —— 见 setManualModelMode 注释。
+    setManualModelMode(false, { persist: false });
     // ② agent 默认模型恢复到服务端默认（仅当被手选改写过）。
     if (currentAgent && agentDefaultModelRef) {
       const autoBaseline = resolveAutoBaselineModel(availableModels);
@@ -4378,6 +4417,11 @@ const effectiveModelIsAvailable = useMemo(() => (
         // 落库期间不再锁 trigger：锁住会让下拉整个打不开，体感就是"点了没
         // 反应"。并发落库由 onChange/restore 的 requestId 顶替收敛。
         disabled={modelSelectionRefreshPending}
+        // 受控开合：错误条上的「切换模型」要能把这个下拉直接打开（信号见 props
+        // 的 modelSelectorOpenSignal）。ModelSelector 内部想关（选中模型、点空白）
+        // 会经 onOpenChange 回报，所以这里放心接管。
+        open={modelSelectorOpen}
+        onOpenChange={setModelSelectorOpen}
         // 定时任务相关会话显示任务 payload.model（引擎实际用的那个）：不给 auto
         // 开关，也不允许手选 —— 手选只写 session.model_override，对任务下一轮跑
         // 什么模型没有任何影响，能点就等于骗人。

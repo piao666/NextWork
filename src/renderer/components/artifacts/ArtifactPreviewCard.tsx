@@ -37,6 +37,9 @@ const AppIcon: React.FC<{ className?: string }> = ({ className }) => (
  * the open action stays aligned across every card in a session. The real button
  * is mirrored invisibly instead of using a fixed-width spacer because its width
  * is driven by its own padding and label, and grows with longer translations.
+ * Reserved only while the group holds more than one card (see reserveShareSlot):
+ * a lone card has nothing to align with, so it keeps the open action flush against
+ * the card's right edge instead of blank space.
  */
 const ShareButtonPlaceholder: React.FC = () => (
   <span
@@ -369,6 +372,13 @@ interface ArtifactPreviewCardProps {
    * artifact panel (e.g. the scheduled task run modal).
    */
   onOpenPreview?: (artifact: Artifact) => void;
+  /**
+   * Whether to keep the invisible share-button placeholder when this card has no
+   * share entry. Callers pass false when the group holds a single card, so the
+   * open action can sit flush against the card's right edge instead of leaving
+   * blank space where the share button would have been.
+   */
+  reserveShareSlot?: boolean;
 }
 
 const ArtifactPreviewCard: React.FC<ArtifactPreviewCardProps> = ({
@@ -377,6 +387,7 @@ const ArtifactPreviewCard: React.FC<ArtifactPreviewCardProps> = ({
   onOpenLocalService,
   onOpenHtmlFile,
   onOpenPreview,
+  reserveShareSlot = true,
 }) => {
   const dispatch = useDispatch();
   const artifactFileShare = useOptionalArtifactFileShare();
@@ -421,6 +432,9 @@ const ArtifactPreviewCard: React.FC<ArtifactPreviewCardProps> = ({
   const supportsOpenMenu = descriptor.supportsOpenMenu;
   const shareEntryAvailable = ENABLE_OFFICIAL_SHARE_ENTRY && Boolean(artifactFileShare);
   const canShare = shareEntryAvailable && isArtifactFileShareable(artifact);
+  // 组里只有这一张卡片时不留占位：「打开方式」直接贴到卡片右缘，否则会白留一段
+  // 和分享按钮等宽的空白。
+  const showSharePlaceholder = shareEntryAvailable && !canShare && reserveShareSlot;
   const cardClassName = 'artifact-preview-card-row group flex min-h-[66px] items-center gap-3 px-4 py-3 transition-colors w-full text-left rounded-xl';
   const iconClassName = 'h-full w-full';
   const localServiceUrl = artifact.type === ArtifactTypeValue.LocalService
@@ -507,7 +521,7 @@ const ArtifactPreviewCard: React.FC<ArtifactPreviewCardProps> = ({
             />
             <span>{t('htmlShare')}</span>
           </button>
-        ) : shareEntryAvailable ? (
+        ) : showSharePlaceholder ? (
           <ShareButtonPlaceholder />
         ) : null}
         {dropdownOpen && (
@@ -572,7 +586,7 @@ const ArtifactPreviewCard: React.FC<ArtifactPreviewCardProps> = ({
           />
           <span>{t('htmlShare')}</span>
         </button>
-      ) : shareEntryAvailable ? (
+      ) : showSharePlaceholder ? (
         <ShareButtonPlaceholder />
       ) : null}
     </div>

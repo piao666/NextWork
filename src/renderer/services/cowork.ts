@@ -797,6 +797,23 @@ class CoworkService {
   }
 
   /**
+   * 引擎此刻是否仍在启动。
+   *
+   * 判据与 CoworkView 直连交接的 pollHandoff 同源：phase 只有 running / ready
+   * 才算就绪。引擎没起好时这一轮必然失败，但**原因不是「任务出错」** —— 拿引擎
+   * 原文去走错误分类，最后只会兜底成一句「任务执行出错，请重试」（引擎未就绪时
+   * 的 error 是 status.message 或 "AI engine is initializing…"，ERROR_RULES 里
+   * 一条都认不出）。用户看到的就是「AI 引擎正在启动中」的 toast 和「任务执行
+   * 出错」的错误条同时挂在屏幕上，两句说的是相反的事（2026-09-28 用户截图）。
+   *
+   * 快照为 null（还没收到过任何引擎状态）时**不**判定为未就绪：宁可走原来的
+   * 分类链，也不要把一次真实失败洗成「引擎启动中」，那会把真正的病因藏起来。
+   */
+  private isEngineStillStarting(): boolean {
+    return this.openClawStatus?.phase === 'starting';
+  }
+
+  /**
    * 把一次运行失败落到界面上：终止 activity、置 error 状态、清流式标记，并在
    * 对话里补一条可见的错误消息。用户明确要求过：报错必须留在对话里看得见，
    * 不能只弹一个 toast（切模型、刷新都不能把它抹掉）。
@@ -827,7 +844,13 @@ class CoworkService {
     if (!rawError && !displayOverride) {
       return;
     }
-    const displayError = displayOverride ?? classifyError(rawError);
+    // 引擎还在启动时，这一轮要按「等几秒重发」来报，而不是按「任务出错」报 ——
+    // 判据与理由见 isEngineStillStarting。文案刻意和 toast 用同一句，两处说的是
+    // 同一件事；真实原因仍留在 metadata.error 里，展开技术详情能看到。
+    const displayError = displayOverride
+      ?? (this.isEngineStillStarting()
+        ? i18nService.t('coworkErrorEngineNotReady')
+        : classifyError(rawError));
     const currentSession = store.getState().cowork.currentSession;
     const session = currentSession?.id === sessionId ? currentSession : null;
     if (hasRecentMatchingErrorMessage(session, rawError, displayError)) {

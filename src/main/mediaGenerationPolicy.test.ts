@@ -50,15 +50,52 @@ test('media generation gate allows generate when UI selection is present', () =>
 });
 
 test('media generation gate blocks wrong media type from selected turn model', () => {
-  expect(resolveMediaGenerationGate({
+  const result = resolveMediaGenerationGate({
     action: 'generate',
     tool: MediaGenerationTool.Image,
     selection: { mode: MediaSelectionMode.Video, modelId: 'doubao-seedance-2-0-260128' },
-  })).toEqual({
-    allowed: false,
-    reason: MediaGenerationGateReason.WrongMediaType,
-    message: 'Image generation is not available. The user selected a video generation model for this turn.',
   });
+  expect(result.allowed).toBe(false);
+  if (result.allowed) return;
+  expect(result.reason).toBe(MediaGenerationGateReason.WrongMediaType);
+  // 2026-09-28 文案契约：不许静默替代，必须把选择权交回用户。旧文案只说
+  // "not available"，模型于是自行将就 —— 用户要视频却拿到一张 PNG
+  // （主日志 2026-09-28 20:17）。这三条是这次修复的关键约束，改文案时别丢。
+  expect(result.message).toContain('ask_user');
+  expect(result.message).toContain('Never change the media model yourself');
+  expect(result.message).toContain('do not call nextclaw_video_generate as a replacement');
+});
+
+test('media generation gate allows the video tool when the selection carries a video model', () => {
+  // 2026-09-28：MediaModelPicker 会用服务端下发的默认模型（isDefaultVideo）把
+  // 缺的那一侧补进 selection，这就是「先走默认」。补上之后本轮就该**直接跑**，
+  // 而不是先弹卡片问用户 —— 现场那轮 selection 只有图、视频侧空着，这里硬拒，
+  // 模型才自己退化成出了张 PNG。
+  expect(resolveMediaGenerationGate({
+    action: 'generate',
+    tool: MediaGenerationTool.Video,
+    selection: {
+      mode: MediaSelectionMode.Image,
+      modelId: 'wan2.7-image-pro',
+      imageModelId: 'wan2.7-image-pro',
+      videoModelId: 'doubao-seedance-2-0-260128',
+    },
+  })).toEqual({ allowed: true });
+});
+
+test('media generation gate stops asking the user to pick when only one model exists', () => {
+  // 视频模型当前只有一个（doubao-seedance-2-0-260128），所以"让用户选"是伪选择：
+  // 唯一可用时只说会切过去、请用户确认；多个可用时才逐个列出来。
+  const result = resolveMediaGenerationGate({
+    action: 'generate',
+    tool: MediaGenerationTool.Video,
+    selection: { mode: MediaSelectionMode.Image, modelId: 'wan2.7-image-pro', imageModelId: 'wan2.7-image-pro' },
+  });
+  expect(result.allowed).toBe(false);
+  if (result.allowed) return;
+  expect(result.message).toContain('nextclaw_video_generate with action="list"');
+  expect(result.message).toContain('do not ask which one');
+  expect(result.message).toContain('list every one of them');
 });
 
 test('media selection preserves a media skill explicitly selected for the turn', () => {
