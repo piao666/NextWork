@@ -172,6 +172,9 @@ export interface CoworkSession {
   title: string;
   claudeSessionId: string | null;
   scheduledTaskId: string | null;
+  /** 结果被播报进本会话的那个定时任务（本会话自己不属于它）：定时任务把结果
+   * 投到钉钉/企微等 IM 会话时记下，输入框底部据此显示任务真正用的模型。 */
+  attributedTaskId?: string | null;
   status: CoworkSessionStatus;
   pinned: boolean;
   pinOrder?: number | null;
@@ -342,6 +345,8 @@ export interface CoworkSessionSummary {
   id: string;
   title: string;
   scheduledTaskId: string | null;
+  /** 结果被播报进本会话的那个定时任务（本会话自己不属于它）。 */
+  attributedTaskId?: string | null;
   status: CoworkSessionStatus;
   pinned: boolean;
   pinOrder?: number | null;

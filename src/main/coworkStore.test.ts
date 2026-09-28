@@ -45,6 +45,7 @@ function setupDb(): void {
       title TEXT NOT NULL,
       claude_session_id TEXT,
       scheduled_task_id TEXT,
+      attributed_task_id TEXT,
       status TEXT NOT NULL DEFAULT 'idle',
       pinned INTEGER NOT NULL DEFAULT 0,
       pin_order INTEGER,
@@ -609,6 +610,42 @@ test('getRecentConversationMessages reads beyond the session page and excludes n
   );
   expect(store.getRecentConversationMessages(sid, 0)).toEqual([]);
   expect(store.getRecentConversationMessages(sid, Number.POSITIVE_INFINITY)).toEqual([]);
+});
+
+// 上面的 getRecentConversationMessages 刻意排掉 system，因为它的用途是跟网关的
+// user/assistant 窗口逐条比对。但「会话尾部是不是已经挂着这条报错」这类判断正好
+// 需要看到 system —— 用被过滤的读法去匹配 system，`last.type === 'system'` 永远为假，
+// 去重从写下的那天起就没生效（2026-09-27：一次 cron 失败在 8ms 内落下两条一模一样的
+// 「模型请求失败」system 消息，seq 25 / 26，metadata 全同）。
+test('getRecentSessionMessages includes system rows, unlike the conversation reader', () => {
+  const sid = 'sess-recent-including-system';
+  insertSession(sid);
+
+  insertMessage('u-1', sid, 'user', 'prompt', '{}', 1, 1);
+  insertMessage('a-2', sid, 'assistant', 'reply', '{}', 2, 2);
+  insertMessage('s-3', sid, 'system', '模型请求失败，请重试。', '{"error":"模型请求失败，请重试。"}', 3, 3);
+  // 双写的第二条：内容和 metadata 与上一条完全相同，只有 seq 和 id 不同。
+  insertMessage('s-4', sid, 'system', '模型请求失败，请重试。', '{"error":"模型请求失败，请重试。"}', 3, 4);
+
+  // 尾部一条：含 system 的读法拿到的是那条报错，去重因此能命中。
+  expect(store.getRecentSessionMessages(sid, 1).map(message => message.type)).toEqual(['system']);
+  expect(store.getRecentSessionMessages(sid, 1)[0].content).toBe('模型请求失败，请重试。');
+
+  // 同一下标用被过滤的读法拿到的是 assistant —— 这正是原先去重失效的原因。
+  expect(store.getRecentConversationMessages(sid, 1).map(message => message.type)).toEqual([
+    'assistant',
+  ]);
+
+  expect(store.getRecentSessionMessages(sid, 10).map(message => message.type)).toEqual([
+    'user',
+    'assistant',
+    'system',
+    'system',
+  ]);
+
+  // 边界与既有读法保持一致。
+  expect(store.getRecentSessionMessages(sid, 0)).toEqual([]);
+  expect(store.getRecentSessionMessages(sid, Number.POSITIVE_INFINITY)).toEqual([]);
 });
 
 test('getSession returns all messages when ALL have corrupt metadata', () => {
@@ -1371,4 +1408,98 @@ test.each([false, true])('agent transaction preserves deleted artifact IDs (orph
     deletedSessionIds: ['agent-session'],
     affectedArtifactIds: ['agent-file'],
   });
+});
+
+// ---------------------------------------------------------------------------
+// 定时任务归属（2026-09-28 用户报障）
+//
+// 场景：定时任务跑完把结果播报进一个 IM 会话（科技早报 → 钉钉私聊），用户在钉钉
+// 里看的正是那个会话，输入框底部要显示任务真正在跑的模型，而不是 Auto。IM 会话
+// 自己的 model_override 是空的，scheduled_task_id 又必须留空（留空是为了保住钉钉
+// 图标和平台标签，见 AgentTaskRow 的三元判），所以归属只能落在独立的一列上。
+// ---------------------------------------------------------------------------
+
+test('records which cron task an IM session carries, readable from both paths', () => {
+  const session = store.createSession('[钉钉] 私聊', '/tmp', '', 'local', [], 'main');
+
+  store.setSessionAttributedTaskId(session.id, 'job-keji');
+
+  // 两条读路径都要带上：会话详情（getSession —— 输入框用的就是它）与列表。
+  expect(store.getSession(session.id)?.attributedTaskId).toBe('job-keji');
+  expect(store.listSessions().find((item) => item.id === session.id)?.attributedTaskId)
+    .toBe('job-keji');
+});
+
+test('attribution never touches scheduled_task_id', () => {
+  const session = store.createSession('[钉钉] 私聊', '/tmp', '', 'local', [], 'main');
+
+  store.setSessionAttributedTaskId(session.id, 'job-keji');
+
+  // 一旦写进 scheduled_task_id，侧边栏就把这个钉钉会话当成任务会话，钉钉图标和
+  // 平台标签一起消失 —— 所以归属必须是另一个字段。
+  expect(store.getSession(session.id)?.scheduledTaskId ?? null).toBeNull();
+});
+
+test('a task-owned session keeps its own binding while also carrying an attribution', () => {
+  const own = store.createSession(
+    '[定时] job-keji', '/tmp', '', 'local', [], 'main', '',
+    { scheduledTaskId: 'job-keji' },
+  );
+
+  store.setSessionAttributedTaskId(own.id, 'job-other');
+
+  const reloaded = store.getSession(own.id);
+  expect(reloaded?.scheduledTaskId).toBe('job-keji');
+  expect(reloaded?.attributedTaskId).toBe('job-other');
+});
+
+test('a later announcement from another task replaces the attribution', () => {
+  const session = store.createSession('[钉钉] 私聊', '/tmp', '', 'local', [], 'main');
+  store.setSessionAttributedTaskId(session.id, 'job-keji');
+  store.setSessionAttributedTaskId(session.id, 'job-gucheng');
+
+  // 输入框底部只有一个位置，显示最近播报的那个任务。
+  expect(store.getSession(session.id)?.attributedTaskId).toBe('job-gucheng');
+});
+
+test('blank ids neither throw nor clear an existing attribution', () => {
+  const session = store.createSession('[钉钉] 私聊', '/tmp', '', 'local', [], 'main');
+  store.setSessionAttributedTaskId(session.id, 'job-keji');
+
+  expect(() => {
+    store.setSessionAttributedTaskId(session.id, '   ');
+    store.setSessionAttributedTaskId('', 'job-other');
+  }).not.toThrow();
+  expect(store.getSession(session.id)?.attributedTaskId).toBe('job-keji');
+});
+
+test('attribution stays inside the current account', () => {
+  const session = store.createSession('[钉钉] 私聊', '/tmp', '', 'local', [], 'main');
+  db.prepare('UPDATE cowork_sessions SET owner_account_key = ? WHERE id = ?')
+    .run('account:someone-else', session.id);
+
+  store.setSessionAttributedTaskId(session.id, 'job-keji');
+
+  // 别人的会话不该被本账号的播报改掉归属（写不进去就静默不动，只影响展示）。
+  const stored = db.prepare('SELECT attributed_task_id FROM cowork_sessions WHERE id = ?')
+    .get(session.id) as { attributed_task_id: string | null };
+  expect(stored.attributed_task_id).toBeNull();
+});
+
+test('re-attributing the same task does not write the row again', () => {
+  const session = store.createSession('[钉钉] 私聊', '/tmp', '', 'local', [], 'main');
+  // 会话投影只含 title/agentId/createdAt/updatedAt，写归属本来就不会产生投影通知，
+  // 所以这里数的是**真正落库的行数**（连接级 total_changes），不是通知次数。
+  const writeCount = () => (db.prepare('SELECT total_changes() AS n').get() as { n: number }).n;
+
+  const before = writeCount();
+  store.setSessionAttributedTaskId(session.id, 'job-keji');
+  const afterFirst = writeCount();
+  // ChannelSessionSync 的轮询每 10 秒对同一个 run 重新归属一次（实机日志见
+  // setSessionAttributedTaskId 的注释），后两次是同值，不该再落一行。
+  store.setSessionAttributedTaskId(session.id, 'job-keji');
+  store.setSessionAttributedTaskId(session.id, 'job-keji');
+
+  expect(afterFirst).toBeGreaterThan(before);
+  expect(writeCount()).toBe(afterFirst);
 });

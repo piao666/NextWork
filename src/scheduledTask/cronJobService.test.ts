@@ -1,10 +1,18 @@
-import { describe, expect, test, vi } from 'vitest';
+import { beforeEach, describe, expect, test, vi } from 'vitest';
 
 vi.mock('electron', () => ({
   BrowserWindow: { getAllWindows: () => [] },
 }));
 
+// 目录快照换成替身：这一块的判据只有「原模型还在不在清单里」，而真实现读的是
+// main 进程里的一个模块级缓存（claudeSettings 的 serverModelMetadataCache），
+// 测试里没法直接喂。
+vi.mock('../main/libs/claudeSettings', () => ({
+  getAllServerModelMetadata: vi.fn(() => []),
+}));
+
 import { LOCAL_ACCOUNT_OWNER_KEY } from '../main/accountOwner';
+import { getAllServerModelMetadata } from '../main/libs/claudeSettings';
 
 import {
   DeliveryMode,
@@ -573,9 +581,14 @@ describe('CronJobService delivery cache', () => {
       payload: { kind: PayloadKind.AgentTurn, message: 'brief' },
       delivery: { mode: DeliveryMode.Announce, channel: 'openclaw-weixin', to: 'x@im.wechat' },
     });
+    // `to` 也要跟着缓存：IM 播报型定时任务的运行结果要归属到「用户正在看的那个
+    // 会话」，而归属判定（OpenClawChannelSessionSync.resolveImDeliverySession）
+    // 只有 channel 没有 to 是解析不出会话的 —— 缺 to 时它会直接返回 null，结果是
+    // 任务跑完了但界面上什么都看不到。这里如实断言缓存带着它。
     expect(service.getJobDeliverySync('wx-job')).toEqual({
       mode: DeliveryMode.Announce,
       channel: 'openclaw-weixin',
+      to: 'WxId_ZhangSan@im.wechat',
     });
 
     await service.updateJob('wx-job', { delivery: { mode: DeliveryMode.None } });
@@ -1250,5 +1263,358 @@ describe('CronJobService model-unavailable auto retry', () => {
 
     expect(hook).not.toHaveBeenCalled();
     service.stopPolling();
+  });
+});
+
+describe('CronJobService run-preflight model check', () => {
+  // 只在下一轮开始前 1 分钟内检查（PREFLIGHT_WINDOW_MS = 60_000），所以
+  // nextRunAtMs 要贴着现在。
+  function makePreflightService(options: {
+    jobs: () => Array<ReturnType<typeof makeGatewayJob>>;
+    onRunPreflightModelCheck?: (info: { jobId: string; modelRef: string }) => Promise<boolean>;
+  }) {
+    const request = vi.fn(async <T>(method: string) => {
+      if (method === 'cron.list') {
+        return { jobs: options.jobs() } as T;
+      }
+      return {} as T;
+    });
+    const service = new CronJobService({
+      getGatewayClient: () => ({ request }),
+      ensureGatewayReady: async () => {},
+      onRunPreflightModelCheck: options.onRunPreflightModelCheck,
+    });
+    return { service, request };
+  }
+
+  test('hands over a job whose model ref was cleared (the Auto-stuck job)', async () => {
+    // 2026-09-28：旧版兜底把 payload.model 清空成 Auto 之后，这一处原来以
+    // `if (!modelRef) return` 早退，任务从此永久停在 Auto（实机：成语任务
+    // 2026-09-27 20:13 被清空，次日仍是 Auto）。任务表单里模型是必填的
+    // （TaskForm 连 auto 项都没有），用户造不出"故意不钉模型"的任务 —— 所以
+    // 空 model 是损坏态，必须交下去让 main 侧按任务内容重挑一个。
+    const job = makeGatewayJob({
+      id: 'job-cleared',
+      payload: { kind: PayloadKind.AgentTurn, message: '每日发送3个成语给我' },
+      state: { nextRunAtMs: Date.now() + 1_000 },
+    });
+    const hook = vi.fn(async () => true);
+    const { service, request } = makePreflightService({
+      jobs: () => [job],
+      onRunPreflightModelCheck: hook,
+    });
+
+    service.startPolling();
+    service.notifyGatewayReady();
+    await vi.waitFor(() =>
+      expect(hook).toHaveBeenCalledWith({ jobId: 'job-cleared', modelRef: '' }),
+    );
+    expect(request).toHaveBeenCalled();
+    service.stopPolling();
+  });
+
+  test('keeps checking a job that still carries a pinned model', async () => {
+    const job = makeGatewayJob({
+      id: 'job-pinned',
+      payload: {
+        kind: PayloadKind.AgentTurn,
+        message: 'Report',
+        model: 'lobsterai-server/qwen3.6-flash',
+      },
+      state: { nextRunAtMs: Date.now() + 1_000 },
+    });
+    const hook = vi.fn(async () => true);
+    const { service } = makePreflightService({ jobs: () => [job], onRunPreflightModelCheck: hook });
+
+    service.startPolling();
+    service.notifyGatewayReady();
+    await vi.waitFor(() =>
+      expect(hook).toHaveBeenCalledWith({
+        jobId: 'job-pinned',
+        modelRef: 'lobsterai-server/qwen3.6-flash',
+      }),
+    );
+    service.stopPolling();
+  });
+
+  test('never touches built-in jobs that carry no model by design', async () => {
+    // heartbeat / skillCollectionReview 走的不是这条模型路径（它们本来就不带
+    // model 字段），给它们补模型是纯粹的误伤 —— 这一刀保证放宽闸门只影响
+    // agentTurn。
+    const job = makeGatewayJob({
+      id: 'job-heartbeat',
+      payload: { kind: OpenClawSystemPayloadKind.Heartbeat },
+      state: { nextRunAtMs: Date.now() + 1_000 },
+    });
+    const hook = vi.fn(async () => true);
+    const { service, request } = makePreflightService({
+      jobs: () => [job],
+      onRunPreflightModelCheck: hook,
+    });
+
+    service.startPolling();
+    service.notifyGatewayReady();
+    await vi.waitFor(() => expect(request).toHaveBeenCalled());
+    expect(hook).not.toHaveBeenCalled();
+    service.stopPolling();
+  });
+
+  test('leaves jobs whose next run is not imminent alone', async () => {
+    const job = makeGatewayJob({
+      id: 'job-far',
+      payload: { kind: PayloadKind.AgentTurn, message: 'Report' },
+      state: { nextRunAtMs: Date.now() + 10 * 60_000 },
+    });
+    const hook = vi.fn(async () => true);
+    const { service, request } = makePreflightService({
+      jobs: () => [job],
+      onRunPreflightModelCheck: hook,
+    });
+
+    service.startPolling();
+    service.notifyGatewayReady();
+    await vi.waitFor(() => expect(request).toHaveBeenCalled());
+    expect(hook).not.toHaveBeenCalled();
+    service.stopPolling();
+  });
+
+  test('checks each upcoming run at most once', async () => {
+    const job = makeGatewayJob({
+      id: 'job-once',
+      payload: { kind: PayloadKind.AgentTurn, message: 'Report' },
+      state: { nextRunAtMs: Date.now() + 1_000 },
+    });
+    const hook = vi.fn(async () => true);
+    const { service } = makePreflightService({ jobs: () => [job], onRunPreflightModelCheck: hook });
+
+    service.startPolling();
+    service.notifyGatewayReady();
+    await vi.waitFor(() => expect(hook).toHaveBeenCalledTimes(1));
+
+    service.notifyGatewayReady();
+    await new Promise(resolve => setTimeout(resolve, 30));
+    expect(hook).toHaveBeenCalledTimes(1);
+    service.stopPolling();
+  });
+});
+
+describe('CronJobService model auto-switch record', () => {
+  // 任务钉住的模型被兜底换掉之后，要能记住「换过了、原来是哪个」—— 执行前检查靠
+  // 这份记录在原模型恢复后把任务换回去（见 restoreAutoSwitchedModel）。记录存在任务
+  // payload 里（引擎的 mergeCronPayload 用 `{...existing}` 透传未知字段），所以这里
+  // 既测写入，也测它读回来还在。
+  //
+  // 界面**不读**这两个字段：模型胶囊一直如实显示 payload.model。2026-09-28 上午
+  // 曾用它们把胶囊显示成 "Auto"，当天下午用户改了口径 ——「不要求切换 auto 模式了，
+  // 展示切换的模型即可」—— 展示层那段判据已经删掉。
+  const mockedCatalog = vi.mocked(getAllServerModelMetadata);
+
+  beforeEach(() => {
+    mockedCatalog.mockReset();
+    mockedCatalog.mockReturnValue([]);
+  });
+
+  function makeAutoSwitchService(
+    jobs: Array<ReturnType<typeof makeGatewayJob>>,
+    options: {
+      onRunPreflightModelCheck?: (info: { jobId: string; modelRef: string }) => Promise<boolean>;
+    } = {},
+  ) {
+    const request = vi.fn(async <T>(method: string, params?: unknown) => {
+      if (method === 'cron.list') {
+        return { jobs } as T;
+      }
+      if (method === 'cron.update') {
+        const update = params as { id: string; patch?: { payload?: Record<string, unknown> } };
+        const target = (jobs as unknown as Array<Record<string, unknown>>).find(
+          job => job.id === update.id,
+        );
+        if (target && update.patch?.payload) {
+          target.payload = { ...(target.payload as Record<string, unknown>), ...update.patch.payload };
+        }
+        return (target ?? jobs[0]) as T;
+      }
+      return {} as T;
+    });
+    const service = new CronJobService({
+      getGatewayClient: () => ({ request }),
+      ensureGatewayReady: async () => {},
+      onRunPreflightModelCheck: options.onRunPreflightModelCheck,
+    });
+    return { service, request };
+  }
+
+  /** 每一次 cron.update 实际发出去的 payload。 */
+  function payloadPatches(request: ReturnType<typeof vi.fn>): Array<Record<string, unknown>> {
+    return request.mock.calls
+      .filter(call => call[0] === 'cron.update')
+      .map(call => (call[1] as { patch?: { payload?: Record<string, unknown> } }).patch?.payload)
+      .filter((payload): payload is Record<string, unknown> => Boolean(payload));
+  }
+
+  const restore = (
+    service: CronJobService,
+    job: ReturnType<typeof makeGatewayJob>,
+  ): Promise<void> =>
+    (
+      service as unknown as {
+        restoreAutoSwitchedModel(target: unknown): Promise<void>;
+      }
+    ).restoreAutoSwitchedModel(job);
+
+  function switchedJob(overrides: Record<string, unknown> = {}) {
+    return makeGatewayJob({
+      id: 'job-switch',
+      payload: {
+        kind: PayloadKind.AgentTurn,
+        message: '每日发送3个成语',
+        model: 'lobsterai-server/MiniMax-M2.5',
+        modelAutoSwitchFrom: 'lobsterai-server/qwen3.6-flash',
+        modelAutoSwitchTo: 'lobsterai-server/MiniMax-M2.5',
+      },
+      ...overrides,
+    });
+  }
+
+  test('mapGatewayJob surfaces the auto-switch record', () => {
+    const job = mapGatewayJob(switchedJob());
+
+    expect(job.payload).toMatchObject({
+      model: 'lobsterai-server/MiniMax-M2.5',
+      modelAutoSwitchFrom: 'lobsterai-server/qwen3.6-flash',
+      modelAutoSwitchTo: 'lobsterai-server/MiniMax-M2.5',
+    });
+  });
+
+  test('a job that was never auto-switched carries neither field', () => {
+    const job = mapGatewayJob(makeGatewayJob());
+
+    expect(job.payload).not.toHaveProperty('modelAutoSwitchFrom');
+    expect(job.payload).not.toHaveProperty('modelAutoSwitchTo');
+  });
+
+  test('notifyModelAutoSwitched writes the record into the job payload', async () => {
+    const job = makeGatewayJob({
+      id: 'job-switch',
+      payload: {
+        kind: PayloadKind.AgentTurn,
+        message: '每日发送3个成语',
+        model: 'lobsterai-server/MiniMax-M2.5',
+      },
+    });
+    const { service, request } = makeAutoSwitchService([job]);
+
+    service.notifyModelAutoSwitched({
+      jobId: 'job-switch',
+      fromModel: 'lobsterai-server/qwen3.6-flash',
+      toModel: 'lobsterai-server/MiniMax-M2.5',
+    });
+
+    await vi.waitFor(() => {
+      expect(payloadPatches(request)).toContainEqual(
+        expect.objectContaining({
+          model: 'lobsterai-server/MiniMax-M2.5',
+          modelAutoSwitchFrom: 'lobsterai-server/qwen3.6-flash',
+          modelAutoSwitchTo: 'lobsterai-server/MiniMax-M2.5',
+        }),
+      );
+    });
+  });
+
+  test('re-notifying the same switch does not write the row again', async () => {
+    // 同一次兜底会被两条钩子各推一次（失败后 / 执行前检查），两条都写就是白刷
+    // 两遍任务列表。
+    const job = makeGatewayJob({
+      id: 'job-switch',
+      payload: {
+        kind: PayloadKind.AgentTurn,
+        message: '每日发送3个成语',
+        model: 'lobsterai-server/MiniMax-M2.5',
+      },
+    });
+    const { service, request } = makeAutoSwitchService([job]);
+    const event = {
+      jobId: 'job-switch',
+      fromModel: 'lobsterai-server/qwen3.6-flash',
+      toModel: 'lobsterai-server/MiniMax-M2.5',
+    };
+
+    service.notifyModelAutoSwitched(event);
+    await vi.waitFor(() => expect(payloadPatches(request)).toHaveLength(1));
+
+    service.notifyModelAutoSwitched(event);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    expect(payloadPatches(request)).toHaveLength(1);
+  });
+
+  test('restores the original model once the catalog lists it again', async () => {
+    const job = switchedJob();
+    mockedCatalog.mockReturnValue([{ modelId: 'qwen3.6-flash' } as never]);
+    const { service, request } = makeAutoSwitchService([job]);
+
+    await restore(service, job);
+
+    expect(payloadPatches(request)).toContainEqual(
+      expect.objectContaining({ model: 'lobsterai-server/qwen3.6-flash' }),
+    );
+  });
+
+  test('keeps the fallback model while the original is still missing from the catalog', async () => {
+    const job = switchedJob();
+    // 清单里只有兜底换上的那个，原模型还没回来。
+    mockedCatalog.mockReturnValue([{ modelId: 'MiniMax-M2.5' } as never]);
+    const { service, request } = makeAutoSwitchService([job]);
+
+    await restore(service, job);
+
+    expect(payloadPatches(request)).toEqual([]);
+  });
+
+  test('leaves a job alone when the user changed the model by hand', async () => {
+    // 手改过就不算「自动切换态」了（model 已经不等于当初换上的那个），
+    // 换不换回是用户说了算，不是这条兜底路径的战场。
+    const job = switchedJob({
+      payload: {
+        kind: PayloadKind.AgentTurn,
+        message: '每日发送3个成语',
+        model: 'lobsterai-server/deepseek-v4-flash-0731',
+        modelAutoSwitchFrom: 'lobsterai-server/qwen3.6-flash',
+        modelAutoSwitchTo: 'lobsterai-server/MiniMax-M2.5',
+      },
+    });
+    mockedCatalog.mockReturnValue([{ modelId: 'qwen3.6-flash' } as never]);
+    const { service, request } = makeAutoSwitchService([job]);
+
+    await restore(service, job);
+
+    expect(payloadPatches(request)).toEqual([]);
+  });
+
+  test('still hands the job to the preflight hook when restoring blows up', async () => {
+    // 换回原模型那一步抛错时（读目录、写任务都可能失败），这条执行前检查必须照旧
+    // 交给 hook —— 漏掉这次调用等于让整轮检查凭空消失，比"没换回原模型"严重得多。
+    const job = switchedJob({
+      id: 'job-restore-throws',
+      state: { nextRunAtMs: Date.now() + 1_000 },
+    });
+    mockedCatalog.mockImplementation(() => {
+      throw new Error('catalog exploded');
+    });
+    const hook = vi.fn(async () => true);
+    const { service } = makeAutoSwitchService([job], { onRunPreflightModelCheck: hook });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    service.startPolling();
+    service.notifyGatewayReady();
+
+    await vi.waitFor(() =>
+      expect(hook).toHaveBeenCalledWith({
+        jobId: 'job-restore-throws',
+        modelRef: 'lobsterai-server/MiniMax-M2.5',
+      }),
+    );
+
+    service.stopPolling();
+    warn.mockRestore();
   });
 });

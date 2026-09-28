@@ -1,4 +1,4 @@
-import { classifyErrorKey, CoworkErrorI18nKey } from '../common/coworkErrorClassify';
+import { classifyErrorKey, CoworkErrorI18nKey, isLobsterAIQuotaExhaustedError } from '../common/coworkErrorClassify';
 
 // OpenClaw cron 拒绝 payload.model 的报错原文（引擎侧
 // openclaw/src/cron/isolated-agent/model-selection.ts -> formatCronPayloadModelRejection）：
@@ -25,6 +25,14 @@ const CRON_MODEL_OVERRIDE_REJECTION_RE =
 export function isScheduledTaskModelUnavailableError(lastError: string | null | undefined): boolean {
   if (!lastError) return false;
   if (CRON_MODEL_OVERRIDE_REJECTION_RE.test(lastError)) return true;
+  // 欠费优先于「模型不可用」。上游对余额耗尽常回带 forbidden / 无权访问 字样的
+  // 403（NewAPI 实测：`403 用户额度不足, 剩余额度: ¥0.000000`，引擎还会把它归一成
+  // failoverReason=auth、文案只剩 `LLM request failed.`），会被下面的权限规则抢答成
+  // ModelAccessDenied。界面于是把「该充值」说成「该重新选择模型」—— 换哪个模型都没钱；
+  // main 侧还会据此真的改掉 payload.model 重跑并 toast「已自动切换到 …」。
+  // 2026-09-27 账号 17800000012 实测（测试反馈：以前提示余额不足，现在提示模型不可用）。
+  // 复用 token proxy 收集欠费证据的同一个判定，不另立正则。
+  if (isLobsterAIQuotaExhaustedError(lastError)) return false;
   const errorKey = classifyErrorKey(lastError);
   return (
     errorKey === 'coworkErrorModelNotFound'

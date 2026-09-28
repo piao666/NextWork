@@ -5,6 +5,8 @@ import {
   isManagedSessionKey,
   parseChannelSessionKey,
 } from '../main/libs/openclawChannelSessionSync';
+import { normalizeModelIdForFailover } from '../main/libs/agentEngine/coworkAutoFailover';
+import { getAllServerModelMetadata } from '../main/libs/claudeSettings';
 import { PlatformRegistry } from '../shared/platform';
 import type {
   DeliveryMode as DeliveryModeType,
@@ -73,8 +75,16 @@ type GatewayPayload =
       kind: typeof PayloadKind.AgentTurn;
       message: string;
       timeoutSeconds?: number;
-      model?: string;
+      /**
+       * `null` 是「清空任务钉住的模型、回到 Auto」，与 undefined（这次不动模型）
+       * 是两回事：引擎按 patch.model 的类型分派删除/设置，省略字段等于保留旧值。
+       */
+      model?: string | null;
       thinking?: string;
+      /** 模型被自动换掉的记录，透传自 ScheduledTaskPayload（见那边的注释）。
+       * 引擎把它当未知字段原样保留 —— mergeCronPayload 走 `{...existing}`。 */
+      modelAutoSwitchFrom?: string;
+      modelAutoSwitchTo?: string;
     }
   | {
       kind: typeof PayloadKind.SystemEvent;
@@ -211,14 +221,39 @@ export interface ScheduledTaskOwnerScope {
   saveOwners(entries: ReadonlyArray<readonly [string, string]>): void;
 }
 
+/**
+ * 定时任务列表的本地快照（2026-09-27）。
+ *
+ * 任务本体在引擎侧（cron_jobs），app 每次启动都要等引擎冷启 + gateway client 握手
+ * 才读得到列表——期间渲染层只能显示「定时任务服务正在启动...」，而用户对这块的预期
+ * 是"打开就有"（1.0 时代任务存在本地，确实打开就有）。折中做法：每次成功读到列表
+ * 就存一份，引擎没就绪时先把上一份显示出来，等 gateway client 连上再接轮询覆盖。
+ *
+ * 按 ownerKey 分桶，与 ownerScope 同一把钥匙——否则换账号会看到上一个账号的任务
+ * （0925 修过的那类问题，见 ScheduledTaskOwnerScope）。
+ */
+export interface ScheduledTaskSnapshotStore {
+  load(ownerKey: string): ScheduledTask[] | null;
+  save(ownerKey: string, tasks: ScheduledTask[]): void;
+}
+
 interface CronJobServiceDeps {
   getGatewayClient: () => GatewayClientLike | null;
   ensureGatewayReady: () => Promise<void>;
   appDataName?: string;
   /** 账号归属过滤；缺席 = 不做过滤。见 ScheduledTaskOwnerScope。 */
   ownerScope?: ScheduledTaskOwnerScope;
+  /** 列表的本地快照；缺席 = 引擎没起来时列表仍为空。见 ScheduledTaskSnapshotStore。 */
+  taskSnapshot?: ScheduledTaskSnapshotStore;
   /** Auto-retry hook for model-unavailable run failures (see field docs). */
   onModelUnavailableFailure?: (info: {
+    jobId: string;
+    modelRef: string;
+  }) => Promise<boolean>;
+  /** Pre-run model check hook (see field docs): invoked shortly BEFORE a job's
+   *  next scheduled run so a model that is already known to be unavailable gets
+   *  switched to a usable one before the run can fail on it. */
+  onRunPreflightModelCheck?: (info: {
     jobId: string;
     modelRef: string;
   }) => Promise<boolean>;
@@ -482,7 +517,25 @@ function toGatewayPayload(payload: ScheduledTaskPayload, appDataName?: string): 
     ...(typeof payload.timeoutSeconds === 'number'
       ? { timeoutSeconds: payload.timeoutSeconds }
       : {}),
-    ...(payload.model ? { model: payload.model } : {}),
+    // payload.model 空串是「切 Auto，清掉任务钉住的模型」。引擎按 patch.model
+    // 的类型分派（openclaw/src/cron/service/payload-merge.ts 的 mergeCronPayload）：
+    // 字符串 = 设置、null = 删除、字段省略 = 保留旧值。这里若按 falsy 把 '' 连同
+    // 字段一起省掉，patch 里就没有 model，引擎会原样留住那个刚被判死的模型 ——
+    // 「已自动切换到 Auto」只写进了日志，任务下一轮照样拿着死模型失败（2026-09-27
+    // 实测：同一任务连续 5 次 "model unavailable → switched the job to Auto"，
+    // 每次都切、读回来还是旧模型）。undefined 仍走省略：那是「这次不动模型」。
+    // 注意：0928 起模型兜底**不再走清空**（改成写回一个具体可用的模型，见 main.ts
+    // 的 applyCronModelFallback），所以 `''` 这条分支只剩「调用方显式要求清空」一种
+    // 来路 —— 映射本身仍然正确，别删。
+    ...(payload.model === '' ? { model: null } : payload.model ? { model: payload.model } : {}),
+    // 自动切换记录（见 ScheduledTaskPayload 的注释）。省略 = 这次不动这两个字段，
+    // 与引擎对未知字段的「保留旧值」语义一致；只有显式给出时才写。
+    // 换回原模型那条路**不删**它 —— 判据「model 还等于 modelAutoSwitchTo 吗」在
+    // 换回后自然不成立，标记自动失效。
+    ...(payload.modelAutoSwitchFrom
+      ? { modelAutoSwitchFrom: payload.modelAutoSwitchFrom }
+      : {}),
+    ...(payload.modelAutoSwitchTo ? { modelAutoSwitchTo: payload.modelAutoSwitchTo } : {}),
   };
 }
 
@@ -701,6 +754,8 @@ function mapGatewayPayload(payload: GatewayPayload): ScheduledTaskPayload {
         ? { timeoutSeconds: payload.timeoutSeconds }
         : {}),
       ...(payload.model ? { model: payload.model } : {}),
+      ...(payload.modelAutoSwitchFrom ? { modelAutoSwitchFrom: payload.modelAutoSwitchFrom } : {}),
+      ...(payload.modelAutoSwitchTo ? { modelAutoSwitchTo: payload.modelAutoSwitchTo } : {}),
     };
   }
 
@@ -832,11 +887,25 @@ export class CronJobService {
   private readonly appDataName: string;
   /** 账号归属过滤；undefined = 不过滤（测试与未接入场景）。 */
   private readonly ownerScope?: ScheduledTaskOwnerScope;
+  /** 列表的本地快照；undefined = 引擎没起来时列表仍为空。 */
+  private readonly taskSnapshot?: ScheduledTaskSnapshotStore;
+  /** 上次写进快照的内容（含桶的 ownerKey），用于跳过多余的重复写入。 */
+  private lastTaskSnapshot: { ownerKey: string; json: string } | null = null;
   /** Optional auto-retry hook: invoked when polling observes a run fail with a
    *  model-unavailable error. The main process implements the manual-retry
    *  behavior (refresh server model catalog + force config sync, then re-run
    *  the job if the model is still listed). */
   private readonly onModelUnavailableFailure?: (info: {
+    jobId: string;
+    modelRef: string;
+  }) => Promise<boolean>;
+  /** Pre-run model check hook: invoked while polling sees a job's next run
+   *  approaching, so an unavailable model is switched to a usable one BEFORE the
+   *  run burns a cycle failing on it (2026-09-27 user requirement: "定时任务执行
+   *  之前就做两件事：模型可用就留着，不可用就切 auto"；0928 定死兜底口径：
+   *  "如果模型没报错按照模型的加载不要走 auto，只有异常才走 auto" —— 兜底写成
+   *  一个具体可用的模型，不是把任务清成 Auto)。 */
+  private readonly onRunPreflightModelCheck?: (info: {
     jobId: string;
     modelRef: string;
   }) => Promise<boolean>;
@@ -848,6 +917,10 @@ export class CronJobService {
   /** jobId -> timestamp of the last auto model-retry, used to rate-limit the
    *  hook so one failing run only triggers one automatic re-run. */
   private lastModelAutoRetryAtMs: Map<string, number> = new Map();
+  /** jobId -> the `nextRunAtMs` whose pre-run model check already ran. Keyed by
+   *  the upcoming run rather than by time so one run gets exactly one check no
+   *  matter how many polls land inside the pre-run window. */
+  private preflightCheckedNextRunAtMs: Map<string, number> = new Map();
   /** Synchronous jobId -> name cache, populated during polling. */
   private jobNameCache: Map<string, string> = new Map();
   /** Synchronous jobId → delivery routing cache, populated during polling.
@@ -869,13 +942,19 @@ export class CronJobService {
    *  most one automatic re-run, and a retry that fails again (model genuinely
    *  gone) stays quiet for this window instead of looping. */
   private static readonly MODEL_RETRY_COOLDOWN_MS = 10 * 60_000;
+  /** How close to `nextRunAtMs` a job must be before the pre-run model check
+   *  fires. Wide enough to cover the slow (15s) poll cadence several times over,
+   *  narrow enough that a job is not checked on every poll all day long. */
+  private static readonly PREFLIGHT_WINDOW_MS = 60_000;
 
   constructor(deps: CronJobServiceDeps) {
     this.getGatewayClient = deps.getGatewayClient;
     this.ensureGatewayReady = deps.ensureGatewayReady;
     this.appDataName = deps.appDataName?.trim() || 'NextWork';
     this.onModelUnavailableFailure = deps.onModelUnavailableFailure;
+    this.onRunPreflightModelCheck = deps.onRunPreflightModelCheck;
     this.ownerScope = deps.ownerScope;
+    this.taskSnapshot = deps.taskSnapshot;
   }
 
   /**
@@ -1215,7 +1294,51 @@ export class CronJobService {
 
   async listJobs(): Promise<ScheduledTask[]> {
     const jobs = await this.listGatewayJobs();
-    return jobs.filter(job => !isInternalScheduledTaskJob(job)).map(mapGatewayJob);
+    const tasks = jobs.filter(job => !isInternalScheduledTaskJob(job)).map(mapGatewayJob);
+    this.saveTaskSnapshot(tasks);
+    return tasks;
+  }
+
+  /**
+   * 引擎还没就绪时能拿到的列表：上一次成功读到的那份（见 ScheduledTaskSnapshotStore）。
+   * 读不到就返回空数组，调用方据此走「服务正在启动」那一支。
+   */
+  listJobsSnapshot(): ScheduledTask[] {
+    const snapshot = this.taskSnapshot;
+    if (!snapshot) return [];
+    try {
+      return snapshot.load(this.snapshotOwnerKey()) ?? [];
+    } catch (error) {
+      console.warn('[CronJobService] failed to read the task list snapshot:', error);
+      return [];
+    }
+  }
+
+  /**
+   * 未登录 / 未接入归属过滤时归到 LOCAL_ACCOUNT_OWNER_KEY —— 与 resolveVisibleJobIds
+   * 同一口径：这两种情况下列表本来就不按账号过滤，快照也不该按账号取。
+   */
+  private snapshotOwnerKey(): string {
+    return this.ownerScope?.getOwnerAccountKey() || LOCAL_ACCOUNT_OWNER_KEY;
+  }
+
+  private saveTaskSnapshot(tasks: ScheduledTask[]): void {
+    const snapshot = this.taskSnapshot;
+    if (!snapshot) return;
+    try {
+      const ownerKey = this.snapshotOwnerKey();
+      const serialized = JSON.stringify(tasks);
+      // 轮询每 15s 会让渲染层回读一次列表，内容没变就别反复写库（也免得 kv 的
+      // change 事件空转）。带上 ownerKey 一起比：换账号后即使列表恰好相同，
+      // 也要写进新账号那个桶。
+      if (this.lastTaskSnapshot?.ownerKey === ownerKey && this.lastTaskSnapshot.json === serialized) {
+        return;
+      }
+      snapshot.save(ownerKey, tasks);
+      this.lastTaskSnapshot = { ownerKey, json: serialized };
+    } catch (error) {
+      console.warn('[CronJobService] failed to persist the task list snapshot:', error);
+    }
   }
 
   async getJob(id: string): Promise<ScheduledTask | null> {
@@ -1272,11 +1395,55 @@ export class CronJobService {
    * 其他模型」。只发提示，不重复刷新（换模型那一步已经 refreshRenderers 过）。
    */
   notifyModelAutoSwitched(event: ScheduledTaskModelAutoSwitchEvent): void {
+    // 先把「换过了、从谁换到谁」写进任务本身（见 ScheduledTaskPayload 的
+    // modelAutoSwitchFrom / modelAutoSwitchTo）：执行前检查靠它判断「原模型是不是
+    // 恢复可用了、该不该换回去」（restoreAutoSwitchedModel）。
+    //
+    // 只发 IPC 是不够的 —— 那只是一次性提示，重启 app 之后就丢了，换回逻辑也就
+    // 无从判断该不该动手。
+    void this.recordModelAutoSwitch(event).catch(error => {
+      console.warn(
+        '[CronJobService] failed to record the model auto-switch:',
+        event.jobId,
+        error,
+      );
+    });
     BrowserWindow.getAllWindows().forEach(window => {
       if (!window.isDestroyed()) {
         window.webContents.send(IpcChannel.ModelAutoSwitched, event);
       }
     });
+  }
+
+  /**
+   * 把「这个任务现在用的模型是自动换来的、原来是谁」写进任务 payload。
+   *
+   * 这份记录只服务于「原模型恢复后换回」（见 restoreAutoSwitchedModel）——
+   * **界面不读它**：模型胶囊一直如实显示 payload.model，也就是引擎实际在跑的那个。
+   *
+   * 写完必须 refreshRenderers：兜底那一步也刷过任务列表（main.ts 的
+   * applyCronModelFallback 换完模型就刷），但**那一次推送里还没有这两个字段** ——
+   * 不补一次，任务列表要等下一轮 15 秒轮询才拿到完整状态。
+   *
+   * 引擎会把这两个字段原样留着：mergeCronPayload 合并同 kind 的 patch 时走
+   * `{...existing}`，未知字段既不过滤也不做 schema 校验（payload 里的
+   * toolsAllowIsDefault 是同一个口子上的先例）。
+   */
+  private async recordModelAutoSwitch(event: ScheduledTaskModelAutoSwitchEvent): Promise<void> {
+    const job = await this.getJobRaw(event.jobId);
+    if (!job || job.payload.kind !== PayloadKind.AgentTurn) return;
+    const payload = mapGatewayPayload(job.payload);
+    if (payload.kind !== PayloadKind.AgentTurn) return;
+    const from = event.fromModel.trim();
+    const to = event.toModel.trim();
+    if (!from || !to) return;
+    // 同一次兜底可能被两条钩子各推一次（失败后 / 执行前检查），已经是这个状态
+    // 就别再写一遍，免得白刷一次任务列表。
+    if (payload.modelAutoSwitchFrom === from && payload.modelAutoSwitchTo === to) return;
+    await this.updateJob(event.jobId, {
+      payload: { ...payload, modelAutoSwitchFrom: from, modelAutoSwitchTo: to },
+    });
+    this.refreshRenderers();
   }
 
   async listRuns(
@@ -1459,6 +1626,7 @@ export class CronJobService {
     this.lastKnownStates.clear();
     this.lastKnownRunAtMs.clear();
     this.lastModelAutoRetryAtMs.clear();
+    this.preflightCheckedNextRunAtMs.clear();
     this.jobNameCache.clear();
     this.jobDeliveryCache.clear();
     this.runningJobIds.clear();
@@ -1539,6 +1707,7 @@ export class CronJobService {
           }
         }
         this.lastKnownRunAtMs.set(job.id, lastRunAtMs);
+        this.maybeCheckModelBeforeRun(job);
       }
 
       const currentIds = new Set(visibleJobs.map(job => job.id));
@@ -1546,6 +1715,7 @@ export class CronJobService {
         if (!currentIds.has(knownId)) {
           this.lastKnownStates.delete(knownId);
           this.lastKnownRunAtMs.delete(knownId);
+          this.preflightCheckedNextRunAtMs.delete(knownId);
         }
       }
 
@@ -1583,6 +1753,108 @@ export class CronJobService {
   }
 
   /**
+   * Check the job's model shortly BEFORE its next scheduled run, so a model the
+   * catalog no longer lists is switched to a usable one ahead of time instead of
+   * being discovered by a failed run.
+   *
+   * Why before rather than after (2026-09-27 user requirement, verbatim: "定时任务
+   * 执行之前就做两件事：1.模型是否存在可用，如果可以那么展示模型。2.不可用展示
+   * auto"; 0928 定死兜底口径: "如果模型没报错按照模型的加载不要走 auto，只有异常才
+   * 走 auto"): the failure path below costs a whole schedule cycle — the job runs on
+   * the dead model, fails, and only then gets switched, so the user sees a failed
+   * run and a wrong model name in the meantime. Checking inside the pre-run window
+   * makes the switch land before the run starts, and the switch **writes back a
+   * concrete model ref** (main.ts's applyCronModelFallback), so the job always
+   * carries a definite model name — it never sits on "Auto" with no way back.
+   *
+   * Only jobs whose next run is imminent are checked, and each upcoming run is
+   * checked at most once (`preflightCheckedNextRunAtMs`), so this neither polls
+   * the catalog constantly nor re-checks a job that just got fixed.
+   */
+  private maybeCheckModelBeforeRun(job: GatewayJob): void {
+    const hook = this.onRunPreflightModelCheck;
+    if (!hook || !job.enabled) return;
+    // A run in flight already read its payload; the switch would only apply to
+    // the run after it, which the next poll will see with a fresh nextRunAtMs.
+    if (job.state.runningAtMs) return;
+    // 只管用户创建的 agentTurn 任务：引擎内置的 heartbeat /
+    // skillCollectionReview 本来就不带 model 字段（它们不走这条模型路径），
+    // 给它们补模型是纯粹的误伤。
+    if (job.payload.kind !== 'agentTurn') return;
+    // 空 model 照样交下去。任务表单里模型是必填的（TaskForm 的
+    // scheduledTasksFormValidationModelRequired，且它那个 ModelSelector 连 auto
+    // 项都没有），用户根本造不出"故意不钉模型"的任务 —— 所以空 model 只可能是
+    // 旧版兜底把 payload.model 清空（写 { model: null }）留下的**损坏态**，而
+    // 那种任务恰恰最需要被捞回来：清空以后模型名就永久丢了，没有任何别的机制能
+    // 把它找回来。早退等于把它钉死在 Auto 上（2026-09-28 用户报障的成语任务
+    // 20:13 被清空、到次日一直显示 Auto）。判据详见 libs/cronModelFallback.ts
+    // 的文件头。
+    const modelRef = job.payload.model?.trim() || '';
+    const nextRunAtMs = job.state.nextRunAtMs;
+    if (!nextRunAtMs) return;
+    // Negative deltas (overdue, or a run the engine has not started yet) count as
+    // imminent on purpose: that is exactly the moment worth fixing.
+    if (nextRunAtMs - Date.now() > CronJobService.PREFLIGHT_WINDOW_MS) return;
+    if (this.preflightCheckedNextRunAtMs.get(job.id) === nextRunAtMs) return;
+    this.preflightCheckedNextRunAtMs.set(job.id, nextRunAtMs);
+    // 先看能不能把原模型换回来（见 restoreAutoSwitchedModel）：换回来了 hook 自然
+    // 判它可用 → keep；换不动（原模型还没恢复）就照旧交给 hook 兜底。顺序不能反
+    // —— 反了 hook 会先对着兜底模型判一次，维持现状。
+    //
+    // catch 在 then **前面**：换回那一步万一抛错（读目录、写任务都可能失败），
+    // 也要照旧把任务交给 hook —— 漏掉这次调用等于让这一轮的执行前检查整轮消失，
+    // 比"没换回原模型"严重得多。
+    void this.restoreAutoSwitchedModel(job)
+      .catch((error) => {
+        console.warn(
+          '[CronJobService] restoring the original model failed:',
+          job.id,
+          error,
+        );
+      })
+      .then(() => hook({ jobId: job.id, modelRef }))
+      .catch((error) => {
+        console.warn('[CronJobService] run-preflight model check failed:', job.id, error);
+      });
+  }
+
+  /**
+   * 任务原先钉住的模型在服务端目录里又出现了 → 换回去（2026-09-28 用户拍板：
+   * 原模型恢复后「要，自动换回」）。
+   *
+   * 只管「自动切换态」的任务，判据是 `model` 正好还是当初兜底换上的 `to`：用户
+   * 自己改过模型（`model !== to`）就不插手 —— 那是他的决定。
+   *
+   * 换回后**不删**那两条标记：判据是「`model` 还等于 `to` 吗」，换回后自然不成立
+   * （`model` 已经变回 `from`），所以不需要任何清理逻辑。界面一直如实显示
+   * payload.model，换回后胶囊也就跟着显示回原模型名。
+   *
+   * 目录判据与 main.ts 的 getAutoFailoverAvailableModelIds 同源（都走
+   * getAllServerModelMetadata），短 id 也共用 normalizeModelIdForFailover 归一化，
+   * 免得两边对「这个模型还在不在」给出不同答案。
+   */
+  private async restoreAutoSwitchedModel(job: GatewayJob): Promise<void> {
+    if (job.payload.kind !== PayloadKind.AgentTurn) return;
+    const payload = mapGatewayPayload(job.payload);
+    if (payload.kind !== PayloadKind.AgentTurn) return;
+    const from = payload.modelAutoSwitchFrom?.trim();
+    const to = payload.modelAutoSwitchTo?.trim();
+    if (!from || !to) return;
+    if ((payload.model?.trim() || '') !== to) return;
+    const models = getAllServerModelMetadata();
+    if (!models.length) return;
+    const fromId = normalizeModelIdForFailover(from);
+    if (!fromId) return;
+    if (!models.some(model => model.modelId === fromId)) return;
+    await this.updateJob(job.id, { payload: { ...payload, model: from } });
+    console.log(
+      `[CronJobService] run-preflight: the original model "${from}" is back in the catalog → ` +
+        `restored job ${job.id} (was on "${to}")`,
+    );
+    this.refreshRenderers();
+  }
+
+  /**
    * Mirror the manual retry path when a run fails with a model-unavailable
    * error: the engine's config-synced allowlist can lag behind the server
    * model catalog, so engine-triggered runs keep failing while a manual retry
@@ -1595,6 +1867,13 @@ export class CronJobService {
     if (!hook || !job.enabled) return;
     const lastError = task.state.lastError;
     if (!lastError || !isScheduledTaskModelUnavailableError(lastError)) return;
+    // 这里**不**放宽空 model（对比 maybeCheckModelBeforeRun 那一处）：这个钩子
+    // 只在任务报了"模型不可用"之后才接手，而空 model 的任务走的是引擎的 auto
+    // 路由 —— 那一轮不会报 model not allowed（实机：成语任务被清空后每轮都跑
+    // 成功，只是界面显示 Auto）。空 model 的捞回交给运行前的
+    // maybeCheckModelBeforeRun，它本来就在下一轮开始前动手术。留着这道闸还能
+    // 保住另一件事：**非 agentTurn 的任务**（引擎内置的 heartbeat /
+    // skillCollectionReview）不掺和这条模型路径。
     const modelRef = task.payload.kind === 'agentTurn' ? task.payload.model?.trim() || '' : '';
     if (!modelRef) return;
     const lastRetryAtMs = this.lastModelAutoRetryAtMs.get(job.id) ?? 0;

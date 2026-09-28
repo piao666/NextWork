@@ -844,6 +844,21 @@ export class OpenClawChannelSessionSync {
   }
 
   /**
+   * 这个 job 是不是「把结果播报到 IM 会话」。只看轮询缓存里的 delivery 配置
+   * （事件里带了任务快照时调用方另有 isCronRunAnnouncedToIm 可判）。
+   *
+   * 缓存未热时返回 false —— 判不出来不等于不是，调用方各自按自己的窗口语义兜底：
+   * resolveOrCreateCronSession 用「快照 / 缓存都判不出就别建会话」挡住，
+   * findExistingCronSessionId 则维持原行为（命中旧绑定就继续用）。
+   */
+  private cronJobAnnouncesToIm(jobId: string): boolean {
+    const delivery = this.resolveJobDelivery?.(jobId) ?? null;
+    return delivery?.mode === ScheduledTaskDeliveryMode.Announce
+      && Boolean(delivery.channel)
+      && PlatformRegistry.isIMChannel(delivery.channel as string);
+  }
+
+  /**
    * Resolves the IM conversation a cron run's result is announced into, so the
    * run can be attributed to the conversation the user is actually watching.
    *
@@ -882,6 +897,12 @@ export class OpenClawChannelSessionSync {
       return null;
     }
 
+    // 记下这个 IM 会话承载的是哪个任务：用户盯着的就是这个会话，输入框底部要
+    // 显示任务真正用的模型，而 IM 会话自己的 model_override 是空的 → 不记归属
+    // 就只能显示 Auto（2026-09-28 用户报障：科技早报跑完，底部写着 Auto）。
+    // 独立列而不复用 scheduled_task_id，理由见 CoworkStore 的同名方法。
+    this.coworkStore.setSessionAttributedTaskId(conversation.sessionId, jobId);
+
     console.log(
       '[ChannelSessionSync] cron run attributed to its IM conversation.',
       `Job ${jobId}.`,
@@ -916,16 +937,34 @@ export class OpenClawChannelSessionSync {
     // it): both polling caches are empty until the first `cron.list` lands and
     // are cleared by stopPolling, so a run that finishes inside that window
     // used to slip past this guard and create a session the job never wanted.
-    const cachedDelivery = this.resolveJobDelivery?.(cronKey.scheduledTaskId) ?? null;
-    const cachedAnnouncesToIm = cachedDelivery?.mode === ScheduledTaskDeliveryMode.Announce
-      && Boolean(cachedDelivery.channel)
-      && PlatformRegistry.isIMChannel(cachedDelivery.channel as string);
+    const cachedAnnouncesToIm = this.cronJobAnnouncesToIm(cronKey.scheduledTaskId);
     if (isCronRunAnnouncedToIm(jobSnapshot) || cachedAnnouncesToIm) {
       // Deliberately no fallback to a local "[定时]" session: when the target
       // cannot be resolved the run stays untracked rather than duplicating the
       // conversation it delivers into.
+      //
+      // 顺手把这个 job 的本地绑定从缓存里摘掉 —— IM 分支不写 syncedSessionKeys，
+      // 不摘的话陈旧绑定会一直活着，等下一次「判不出 IM」的调用翻出来用。
+      // 2026-09-27 22:32 实测：started 事件归属 fadf60a7（IM），3 秒后同一个 run 的
+      // finished 事件归属 f26561a6（本地 "[定时]"），同一份科技早报正文落了两个
+      // 会话 —— 引擎那边只跑了一次，界面上却像「两个对话都执行了」。
+      // finished 事件的 payload 不带投递目标，而此时轮询缓存又冷，IM 判定必然失效，
+      // 所以这里不摘，这条路径就永远有这个漏。
+      //
+      // 只摘绑定，不删会话：历史上已经建出来的旧 "[定时]" 会话留在侧边栏不动。
+      this.syncedSessionKeys.delete(cronKey.cacheKey);
+      this.syncedSessionKeys.delete(sessionKey);
       return this.resolveImDeliverySession(jobSnapshot, cronKey.scheduledTaskId);
     }
+
+    // 走到这里说明「确定不是 IM 投递」或「此刻判不出来」。两种情况都继续往下建本地
+    // "[定时]" 会话 —— 判不出来时也建，是刻意的：delivery 路由要等轮询缓存热了才查
+    // 得到，而缓存冷（重启后的头几轮）恰恰是任务最可能被补跑的时候。若在这里挂起，
+    // 一个非 IM 的任务会因为「缓存还没热」而永远建不出会话，任务面板里什么都看不到。
+    // 代价是 announce→IM 的任务在这个窗口里也会先建出一个本地会话（2026-09-27
+    // 18:24 那次启动补跑就是），但那个会话之后再也不会被写：跑起来之后
+    // findExistingCronSessionId 对 IM 播报型 job 一律返回 null，run 归属到 IM 会话，
+    // 本地这个只安静地留在侧边栏。
 
     const cached = this.syncedSessionKeys.get(cronKey.cacheKey)
       ?? this.syncedSessionKeys.get(sessionKey);
@@ -999,11 +1038,21 @@ export class OpenClawChannelSessionSync {
    * created before the delivery cache was warm — must keep reporting its run
    * status wherever the job happens to announce its result, so status paths use
    * this lookup instead of resolveOrCreateCronSession.
+   *
+   * 例外：播报到 IM 的 job 一律不认本地 "[定时]" 会话，哪怕它已经存在 ——
+   * 「已存在的会话继续报状态」这条取舍已被推翻。2026-09-27 实测：同一个 job 两边
+   * 同时写（本地会话收实时事件、IM 会话收投递镜像），同一份播报正文落两处；
+   * 更重的是 handleAgentEvent 的防串台闸看到「按 runId 解析」与「按 sessionKey
+   * 解析」分属两个会话，把整轮流式事件逐条丢掉（当天 749 次）。
+   *
+   * 这里返回 null 之后，调用方随即走 resolveOrCreateCronSession，把 run 归属到
+   * IM 会话。历史上已经建出来的旧 "[定时]" 会话留在侧边栏不动，只是不再被写。
    */
   findExistingCronSessionId(sessionKey: string): string | null {
     const cronKey = parseOpenClawCronSessionKey(sessionKey);
     if (!cronKey) return null;
     if (!this.isCronJobVisible(cronKey.scheduledTaskId)) return null;
+    if (this.cronJobAnnouncesToIm(cronKey.scheduledTaskId)) return null;
 
     const cached = this.syncedSessionKeys.get(cronKey.cacheKey)
       ?? this.syncedSessionKeys.get(sessionKey);

@@ -4220,17 +4220,58 @@ const effectiveModelIsAvailable = useMemo(() => (
   // 判定只会显示 Auto，与消息标签里实际跑的模型自相矛盾（2026-09-27 用户报障：
   // 任务跑 qwen3.5-plus，输入框右下角写着 Auto）。
   const scheduledTasks = useSelector((state: RootState) => state.scheduledTask.tasks);
-  const scheduledTaskModelRef = useMemo(() => {
+  /** 当前会话对应的定时任务；不是定时任务会话时为 null。 */
+  const scheduledTask = useMemo(() => {
     const session = currentSession;
-    // currentSession 还没切到本会话时不判定，免得把上一个会话的任务模型显示出来。
-    if (!session || session.id !== sessionId) return '';
-    if (!isScheduledTaskSession(session.scheduledTaskId, session.title, session.parentSessionId)) {
-      return '';
-    }
-    const task = scheduledTasks.find(item => item.id === session.scheduledTaskId);
-    // systemEvent 类任务不经过模型，没有 model 字段。
-    return task?.payload.kind === 'agentTurn' ? task.payload.model?.trim() ?? '' : '';
+    // currentSession 还没切到本会话时不判定，免得把上一个会话的任务信息显示出来。
+    if (!session || session.id !== sessionId) return null;
+    // 两条来路。其一：本会话就是任务自己的会话。其二：本会话只是被任务播报过
+    // 一次（钉钉/企微等 IM 会话，主进程在归属时把任务 id 记在 attributedTaskId
+    // 上，见 openclawChannelSessionSync 的 resolveImDeliverySession）—— 用户看的
+    // 就是那个 IM 会话，同样要显示任务真正在跑的模型。
+    //
+    // 第二条来路刻意**不**并进 isScheduledTaskSession：那是「本会话属于这个任务」
+    // 的判定，为 true 会让侧边栏把它渲染成任务行、顺手去掉 IM 平台的图标和标签
+    // （AgentTaskRow 的 imPlatformLogo/Label 三元判），钉钉会话就不再像钉钉会话了。
+    const taskId = isScheduledTaskSession(
+      session.scheduledTaskId,
+      session.title,
+      session.parentSessionId,
+    )
+      ? session.scheduledTaskId
+      : session.attributedTaskId ?? null;
+    if (!taskId) return null;
+    return scheduledTasks.find(item => item.id === taskId) ?? null;
   }, [currentSession, scheduledTasks, sessionId]);
+  const scheduledTaskModelRef = useMemo(() => {
+    // systemEvent 类任务不经过模型，没有 model 字段。
+    if (scheduledTask?.payload.kind !== 'agentTurn') return '';
+    // 如实显示任务上配着的那个模型。任务原本钉的模型不可用时，主进程会把兜底换上
+    // 的那个写回 payload.model（见 cronModelFallback），所以这里显示的就是**引擎
+    // 实际在跑的那一个**，包括它是被系统自动换来的。
+    //
+    // 2026-09-28 上午曾把「这个模型是自动换来的」显示成 "Auto"（当天早些时候的
+    // 口径是「模型不可用就展示 auto」），当天下午用户改了口径：**不要求 auto 了，
+    // 展示切换的模型即可**。于是改回如实显示 —— 这样底部胶囊和消息里实际跑的模型
+    // 永远一致，不会再有「消息里跑的是 MiniMax-M2.5、底下写着 Auto」的自相矛盾。
+    //
+    // ⚠️ 不要退回去在展示层「看到模型判死就直接显示 Auto」：界面会先于实际状态
+    // 变成 Auto，而引擎下一轮仍拿着那个已经不能用的模型去跑。界面必须等于实际状态。
+    //
+    // （AgentTurnPayload 的 modelAutoSwitchFrom / modelAutoSwitchTo 仍然保留，但只
+    // 用于「原模型恢复后自动换回」，不再参与显示 —— 见那边的注释。）
+    return scheduledTask.payload.model?.trim() ?? '';
+  }, [scheduledTask]);
+  // 定时任务会话显示任务 payload.model（引擎实际用的那个）—— 如实显示，不在
+  // 展示层做任何修饰。只有任务本来就没有模型字段（systemEvent 类）时这里才是
+  // null，胶囊回落 defaultLabel 的 "Auto"。
+  //
+  // 这块只属于定时任务：普通对话不存在「从某个模型切到 auto」这一步 ——
+  // agentModelIsInvalid 那条路只提示用户重选，不会替他切。
+  //
+  // 被任务播报过的 IM 会话走同一套显示（见上面 scheduledTask 的第二条来路）：
+  // 用户看的要么是任务自己的会话、要么是收到结果的那个 IM 会话，两处都得显示
+  // 任务用的模型，否则「消息里跑的是 deepseek，底部写着别的」照旧对不上。
   const scheduledTaskModel = useMemo<Model | null>(() => {
     if (!scheduledTaskModelRef) return null;
     // 解析不到（套餐里已下架等）也要如实显示裸 id，不能因此退回 Auto。
@@ -4250,25 +4291,35 @@ const effectiveModelIsAvailable = useMemo(() => (
         // 落库期间不再锁 trigger：锁住会让下拉整个打不开，体感就是"点了没
         // 反应"。并发落库由 onChange/restore 的 requestId 顶替收敛。
         disabled={modelSelectionRefreshPending}
-        // 定时任务会话显示任务 payload.model（引擎实际用的那个）：不给 defaultLabel
-        // 「Auto」、不给 auto 开关，也不允许手选 —— 手选只写 session.model_override，
-        // 对任务下一轮跑什么模型没有任何影响，能点就等于骗人。
+        // 定时任务相关会话显示任务 payload.model（引擎实际用的那个）：不给 auto
+        // 开关，也不允许手选 —— 手选只写 session.model_override，对任务下一轮跑
+        // 什么模型没有任何影响，能点就等于骗人。
         defaultLabel={scheduledTaskModel ? undefined : 'Auto'}
         // 外面按钮与开关同源（都看用户意图 manualModelMode），不再看数据层派生的
         // autoModeActive：patch 没落地时那个值让开关和按钮互相打架。
-        value={scheduledTaskModel ?? (manualModelMode
-          ? agentModelIsInvalid && currentSession?.modelOverride
-            ? { id: '__invalid__', name: currentSession.modelOverride.split('/').pop() || currentSession.modelOverride } as Model
-            : effectiveSelectedModel
-          : null)}
-        autoSwitch={scheduledTaskModel ? undefined : {
+        // value 有三条路：有模型 → 显示模型名；是定时任务会话但没有模型
+        // （systemEvent 类任务）→ null，交给 defaultLabel 的 "Auto"；
+        // 普通对话 → 照旧走用户手选那套。不展示任何报错。
+        value={scheduledTaskModel
+          ? scheduledTaskModel
+          : (scheduledTask
+            ? null
+            : manualModelMode
+              ? agentModelIsInvalid && currentSession?.modelOverride
+                ? { id: '__invalid__', name: currentSession.modelOverride.split('/').pop() || currentSession.modelOverride } as Model
+                : effectiveSelectedModel
+              : null)}
+        // 锁的判据是 scheduledTask 而不是 scheduledTaskModel：后者在没有模型时是
+        // null（胶囊显示 Auto），拿它当判据会把下拉和开关重新放开，正是上面说的
+        // "能点就等于骗人"。
+        autoSwitch={scheduledTask ? undefined : {
           // 开关显示「用户意图」，不是数据层派生的 autoModeActive：数据层要等
           // patch 落地才回 auto，而 patch 撞上引擎配置窗口会失败/延迟，用派生值
           // 会把开关锁死在 OFF —— 点了没反应就是"来回切换切不动"。
           on: !manualModelMode,
           onToggle: handleToggleAutoModelMode,
         }}
-        selectionDisabled={scheduledTaskModel ? true : autoModeActive}
+        selectionDisabled={scheduledTask ? true : autoModeActive}
         onChange={async (nextModel, meta: ModelSelectorChangeMeta) => {
           // 不再按 busy 丢弃手选：丢弃会让"下拉能打开、点了模型却没反应"，
           // 与开关的静默 return 是同一类病。并发落库由下面的 requestId 顶替
@@ -4362,7 +4413,7 @@ const effectiveModelIsAvailable = useMemo(() => (
           {i18nService.t('agentModelInvalidHint')}
         </span>
       )}
-    </div>
+      </div>
   ) : null;
 
   const addMenuAction = !remoteManaged ? (

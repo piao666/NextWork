@@ -305,3 +305,44 @@ test('adds cowork fork columns during migration', async () => {
 
   store.close();
 });
+
+// 场景（2026-09-28 用户报障）：定时任务把结果播报进一个钉钉会话，那个会话自己
+// 不属于这个任务（scheduled_task_id 必须留空，否则侧边栏把它当任务会话渲染、
+// 顺手丢掉钉钉图标），可用户看的就是它 —— 输入框底部要显示任务真正在跑的模型，
+// 于是单独记一条归属。老库必须补上这一列，否则启动后第一次归属就撞 no such column。
+test('adds the cron attribution column during migration', async () => {
+  const userDataPath = createTempUserDataPath();
+  createLegacyDatabase(userDataPath);
+
+  const legacyDb = new Database(path.join(userDataPath, DB_FILENAME));
+  legacyDb.exec(`
+    CREATE TABLE cowork_sessions (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      scheduled_task_id TEXT,
+      cwd TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+  `);
+  legacyDb.prepare(
+    `INSERT INTO cowork_sessions (id, title, cwd, created_at, updated_at)
+     VALUES ('legacy-im-session', '[钉钉] 私聊', '/repo/legacy', 1, 1)`,
+  ).run();
+  legacyDb.close();
+
+  const store = await SqliteStore.create(userDataPath);
+  const columns = store.getDatabase()
+    .pragma('table_info(cowork_sessions)') as Array<{ name: string }>;
+  expect(columns.map((column) => column.name)).toContain('attributed_task_id');
+
+  store.getDatabase()
+    .prepare("UPDATE cowork_sessions SET attributed_task_id = 'job-keji' WHERE id = 'legacy-im-session'")
+    .run();
+  const row = store.getDatabase()
+    .prepare("SELECT attributed_task_id, scheduled_task_id FROM cowork_sessions WHERE id = 'legacy-im-session'")
+    .get() as { attributed_task_id: string | null; scheduled_task_id: string | null };
+  expect(row).toEqual({ attributed_task_id: 'job-keji', scheduled_task_id: null });
+
+  store.close();
+});

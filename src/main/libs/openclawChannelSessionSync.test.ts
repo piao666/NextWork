@@ -157,7 +157,9 @@ test('channel sync reuses one local session for run-scoped cron session keys', (
     rejectedKeys: Set<string>;
   };
   expect(Array.from(internalState.syncedSessionKeys.entries())).toEqual([
-    ['agent:ops:cron:daily-monitor', 'cron-session-1'],
+    // 键是 cacheKey（已按 jobId 归一），不是原始 sessionKey ——
+    // legacy `cron:<jobId>` 与 agent `agent:<aid>:cron:<jobId>:run:<rid>` 共享这一条。
+    ['cron:daily-monitor', 'cron-session-1'],
   ]);
   expect(internalState.rejectedKeys.size).toBe(0);
 });
@@ -595,6 +597,124 @@ test('channel sync suppresses local cron sessions for IM-announce jobs', () => {
   expect(sync.resolveOrCreateCronSession('agent:main:cron:unknown-job:run:run-1')).toBe(
     'cron-session-3',
   );
+});
+
+// 场景（2026-09-28 用户报障）：科技早报的投递是 announce → 钉钉，结果落进一个 IM
+// 会话。那个会话自己不属于这个任务（scheduled_task_id 必须留空，否则侧边栏把它
+// 当任务会话渲染、丢掉钉钉图标），可用户在钉钉里看的就是它 —— 输入框底部要显示
+// 任务真正在跑的模型，否则「消息里跑 deepseek、底部写着 Auto」照旧对不上。所以
+// 归属那一刻顺手把任务 id 记下来。
+test('IM-announce cron run records which task the IM session is carrying', () => {
+  const setSessionAttributedTaskId = vi.fn();
+  const sync = new OpenClawChannelSessionSync({
+    coworkStore: {
+      getSession: (id: string) => (id === 'dingtalk-live' ? { id } : null),
+      createSession: () => {
+        throw new Error('the IM conversation already exists; createSession should not be called');
+      },
+      setSessionAttributedTaskId,
+    },
+    imStore: {
+      getSessionMapping: () => null,
+      updateSessionLastActive: () => {},
+      deleteSessionMapping: () => {},
+      createSessionMapping: () => {},
+      // 真实的钉钉私聊映射（2026-09-28 实机）：账号 49f7dd23 下的 peer
+      // 300249264926180255，正是任务的 delivery.to。
+      listSessionMappings: () => [{
+        imConversationId: '49f7dd23:direct:300249264926180255',
+        platform: 'dingtalk',
+        coworkSessionId: 'dingtalk-live',
+        agentId: 'main',
+        openClawSessionKey:
+          'agent:main:dingtalk-connector:49f7dd23:direct:300249264926180255',
+        createdAt: 1,
+        lastActiveAt: 1,
+      }],
+    },
+    getDefaultCwd: () => '/tmp',
+    resolveJobDelivery: () => ({
+      mode: DeliveryMode.Announce,
+      channel: 'dingtalk-connector',
+      to: '300249264926180255',
+      accountId: '49f7dd23',
+    }),
+  });
+
+  // 这一轮的事件归到用户真正在看的那个 IM 会话，而不是另建一个本地 "[定时]" 会话
+  // —— createSession 的替身是抛错的，真建了这里就炸。
+  expect(sync.resolveOrCreateCronSession('agent:main:cron:keji-job:run:run-1'))
+    .toBe('dingtalk-live');
+  // 同时把任务 id 记在那个会话上，界面才知道该显示哪个模型。
+  expect(setSessionAttributedTaskId).toHaveBeenCalledWith('dingtalk-live', 'keji-job');
+});
+
+// 场景：投递路由要等轮询缓存热了才查得到。缓存冷的头几轮，announce→IM 的任务会
+// 被当成「判不出投递目标」而先建出一个本地 "[定时]" 会话；缓存热了之后必须把那条
+// 绑定摘掉 —— IM 分支不写 syncedSessionKeys，不摘的话陈旧绑定会一直活着，等下一次
+// 「判不出 IM」的调用翻出来用。2026-09-27 22:32 实测就是这个漏：started 事件归属
+// fadf60a7（IM 私聊），3 秒后同一个 run 的 finished 事件归属 f26561a6（本地
+// "[定时]"），一份科技早报正文落了两个会话，看起来像「两个对话都执行了」。
+test('channel sync drops the stale local cron binding once the job is known to announce to IM', () => {
+  let nextId = 0;
+  const createSession = vi.fn((
+    title: string,
+    cwd: string,
+    systemPrompt: string,
+    executionMode: 'local',
+    activeSkillIds: string[],
+    agentId: string,
+  ) => ({
+    id: `cron-session-${++nextId}`,
+    title,
+    claudeSessionId: null,
+    scheduledTaskId: null,
+    status: 'idle' as const,
+    pinned: false,
+    cwd,
+    systemPrompt,
+    modelOverride: '',
+    executionMode,
+    activeSkillIds,
+    agentId,
+    messages: [],
+    createdAt: 1,
+    updatedAt: 1,
+  }));
+  // 第一次问的时候轮询缓存还是冷的 —— 这正是 finished 事件到达时的处境（它的
+  // payload 不带投递目标），判不出 IM；之后轮询把投递目标补上，才判出是 IM 播报。
+  let deliveryCacheWarm = false;
+  const sync = new OpenClawChannelSessionSync({
+    coworkStore: {
+      getSession: () => null,
+      createSession,
+    },
+    imStore: {
+      getSessionMapping: () => null,
+      updateSessionLastActive: () => {},
+      deleteSessionMapping: () => {},
+      createSessionMapping: () => {},
+    },
+    getDefaultCwd: () => '/repo/main',
+    resolveJobName: () => 'Tech brief',
+    resolveJobDelivery: (jobId: string) => {
+      if (jobId !== 'tech-brief') return null;
+      if (!deliveryCacheWarm) return null;
+      return { mode: DeliveryMode.Announce, channel: 'openclaw-weixin' };
+    },
+  });
+
+  // 缓存冷：判不出投递目标，按现状建本地会话（不然非 IM 的任务在重启后的头几轮
+  // 会永远建不出会话，任务面板里什么都看不到）。
+  expect(sync.resolveOrCreateCronSession('cron:tech-brief')).toBe('cron-session-1');
+
+  deliveryCacheWarm = true;
+
+  // 缓存热了：判出是 IM 播报，不再建本地会话，同时把上面那条陈旧绑定摘掉。
+  expect(sync.resolveOrCreateCronSession('cron:tech-brief')).toBe(null);
+
+  const internalState = sync as unknown as { syncedSessionKeys: Map<string, string> };
+  expect(internalState.syncedSessionKeys.has('cron:tech-brief')).toBe(false);
 });
 
 test('channel sync treats stale agent ids as non-current after platform binding changes', () => {

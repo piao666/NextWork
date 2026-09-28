@@ -105,6 +105,7 @@ export class SqliteStore {
         title TEXT NOT NULL,
         claude_session_id TEXT,
         scheduled_task_id TEXT,
+        attributed_task_id TEXT,
         status TEXT NOT NULL DEFAULT 'idle',
         pinned INTEGER NOT NULL DEFAULT 0,
         pin_order INTEGER,
@@ -458,6 +459,16 @@ export class SqliteStore {
 
       if (!colNames.includes('scheduled_task_id')) {
         this.db.exec('ALTER TABLE cowork_sessions ADD COLUMN scheduled_task_id TEXT;');
+        this.didRunMigration = true;
+      }
+
+      // 定时任务把结果播报进一个 IM 会话时，那个 IM 会话本身不属于这个任务
+      // （scheduled_task_id 必须留空，否则侧边栏会把它当任务会话渲染、丢掉 IM
+      // 平台的图标和标签，见 AgentTaskRow）。可用户看的恰恰是这个会话，输入框
+      // 底部要显示"这个任务真正在用什么模型"，所以单独记一条归属：存任务 id，
+      // 展示时回查任务拿 payload.model —— 任务模型后来被兜底换掉也能跟着变。
+      if (!colNames.includes('attributed_task_id')) {
+        this.db.exec('ALTER TABLE cowork_sessions ADD COLUMN attributed_task_id TEXT;');
         this.didRunMigration = true;
       }
 
@@ -1041,6 +1052,67 @@ export class SqliteStore {
       + `${claimed.sessions} session(s), ${claimed.memories} memory row(s)`,
     );
     return claimed;
+  }
+
+  /**
+   * 把 fromKey 名下的账号数据整体改挂到 toKey —— 账号归属键**口径升级**时的搬家。
+   *
+   * 起因 2026-09-27：多企业短信登录通道写的是 `id: String(loginData.userId)`，而那个
+   * userId 是**租户内序号**（实测 17800000012 与 17800000063 都是 `"1"`），于是同一
+   * 租户下的不同账号共用一个 `account:1` 分区 —— 63 建的定时任务切到 12 仍看得见。
+   * 口径改成「手机号优先于 id」（见 accountOwner.ts）之后，每个账号会算出自己的新键，
+   * 旧键名下的数据必须跟着搬，否则账号认不出自己旧代码期间写下的任务与会话。
+   *
+   * 与两个 claim 方法的区别：claim 处理的是 `local`（没有归属的老数据，交给首个登录
+   * 账号），这里处理的是**有归属但键算错了**的数据。旧键可以用旧口径对同一个 user
+   * 对象精确复算出来，所以这次搬家是精确的、不是"谁先登录谁拿走"。
+   *
+   * 幂等：搬完 fromKey 名下就没有行了，重复调用命中 0 行。
+   */
+  reassignAccountDataOwner(fromKey: string, toKey: string): Record<string, number> {
+    const from = fromKey?.trim();
+    const to = toKey?.trim();
+    if (!from || !to || from === to) return {};
+    // local 不参与：那是"没有归属"的语义，搬家会把升级上来的存量数据误判成某个
+    // 账号的私有数据（且 claim 才是它的正路）。
+    if (from === LOCAL_ACCOUNT_OWNER_KEY || to === LOCAL_ACCOUNT_OWNER_KEY) return {};
+    try {
+      const move = this.db.transaction(() => {
+        const counts: Record<string, number> = {};
+        const simpleMoves: Array<[string, string]> = [
+          ['cowork_sessions', 'cowork_sessions'],
+          ['user_memories', 'user_memories'],
+          ['mcp_servers', 'mcp_servers'],
+          ['user_plugins', 'user_plugins'],
+          ['scheduled_task_owner', 'scheduled_task_owner'],
+        ];
+        for (const [name, table] of simpleMoves) {
+          counts[name] = this.db
+            .prepare(`UPDATE ${table} SET owner_account_key = ? WHERE owner_account_key = ?`)
+            .run(to, from).changes;
+        }
+        // 内置助手（is_default = 1）对每个账号都可见，不算谁的私有数据（与
+        // claimUnownedAccountAssetsForAccount 同一个取舍）。
+        counts.agents = this.db
+          .prepare('UPDATE agents SET owner_account_key = ? WHERE owner_account_key = ? AND is_default = 0')
+          .run(to, from).changes;
+        // cowork_config 主键是 (owner_account_key, key)：目标键下已经有同名 key 时不搬，
+        // 源行留在旧键（旧键不会再被任何账号读到）。宁可少搬一条，也不覆盖目标侧的现值。
+        counts.cowork_config = this.db
+          .prepare('UPDATE OR IGNORE cowork_config SET owner_account_key = ? WHERE owner_account_key = ?')
+          .run(to, from).changes;
+        return counts;
+      });
+      const counts = move();
+      const total = Object.values(counts).reduce((sum, n) => sum + n, 0);
+      if (total > 0) {
+        console.log(`[AccountIsolation] reassigned data ${from} → ${to}: ${JSON.stringify(counts)}`);
+      }
+      return counts;
+    } catch (error) {
+      console.warn('[AccountIsolation] failed to reassign account data owner:', error);
+      return {};
+    }
   }
 
   /**

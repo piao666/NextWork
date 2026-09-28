@@ -547,6 +547,9 @@ export interface CoworkSession {
   activeSkillIds: string[];
   agentId: string;
   scheduledTaskId?: string | null;
+  /** 结果被播报进本会话的那个定时任务（本会话自己不属于它）。见 sqliteStore 的
+   * attributed_task_id 迁移注释。 */
+  attributedTaskId?: string | null;
   messages: CoworkMessage[];
   /** Offset of the first loaded message in the full message history. */
   messagesOffset: number;
@@ -585,6 +588,8 @@ export interface CoworkSessionSummary {
   imPlatform?: Platform | null;
   parentSessionId?: string | null;
   scheduledTaskId?: string | null;
+  /** 结果被播报进本会话的那个定时任务（本会话自己不属于它）。 */
+  attributedTaskId?: string | null;
   forkedAt?: number | null;
   forkMode?: CoworkForkModeType;
   goal?: CoworkGoal | null;
@@ -780,6 +785,7 @@ interface CoworkSessionSummaryRow {
   agent_id: string | null;
   im_platform?: string | null;
   scheduled_task_id?: string | null;
+  attributed_task_id?: string | null;
   parent_session_id?: string | null;
   forked_at?: number | null;
   fork_mode?: string | null;
@@ -905,6 +911,7 @@ export class CoworkStore {
       : 'NULL AS im_platform';
 
     return `${sessionAlias}.id, ${sessionAlias}.title, ${sessionAlias}.scheduled_task_id,
+      ${sessionAlias}.attributed_task_id,
       ${sessionAlias}.status, ${sessionAlias}.pinned, ${sessionAlias}.pin_order,
       ${sessionAlias}.agent_id, ${imPlatformColumn},
       ${sessionAlias}.parent_session_id, ${sessionAlias}.forked_at, ${sessionAlias}.fork_mode,
@@ -943,6 +950,7 @@ export class CoworkStore {
       agentId: row.agent_id || 'main',
       imPlatform: this.normalizeIMPlatform(row.im_platform),
       scheduledTaskId: row.scheduled_task_id?.trim() || null,
+      attributedTaskId: row.attributed_task_id?.trim() || null,
       parentSessionId: row.parent_session_id ?? null,
       forkedAt: row.forked_at ?? null,
       forkMode: (row.fork_mode as CoworkForkModeType | undefined) ?? CoworkForkMode.None,
@@ -1049,6 +1057,7 @@ this.writeSessionProjections([id], () => {
       active_skill_ids?: string | null;
       agent_id?: string | null;
       scheduled_task_id?: string | null;
+      attributed_task_id?: string | null;
       goal_json?: string | null;
       created_at: number;
       updated_at: number;
@@ -1056,7 +1065,7 @@ this.writeSessionProjections([id], () => {
 
     const row = this.getOne<SessionRow>(
       `
-      SELECT id, title, claude_session_id, status, pinned, pin_order, cwd, system_prompt, model_override, execution_mode, active_skill_ids, agent_id, scheduled_task_id, goal_json, created_at, updated_at
+      SELECT id, title, claude_session_id, status, pinned, pin_order, cwd, system_prompt, model_override, execution_mode, active_skill_ids, agent_id, scheduled_task_id, attributed_task_id, goal_json, created_at, updated_at
       FROM cowork_sessions
       WHERE id = ?
     `,
@@ -1096,6 +1105,7 @@ this.writeSessionProjections([id], () => {
       activeSkillIds,
       agentId: row.agent_id || 'main',
       scheduledTaskId: row.scheduled_task_id?.trim() || null,
+      attributedTaskId: row.attributed_task_id?.trim() || null,
       messages,
       messagesOffset: messageOffset,
       totalMessages,
@@ -1123,6 +1133,43 @@ this.writeSessionProjections([id], () => {
       [normalizedTaskId, AgentId.Main, normalizedAgentId, this.getOwnerAccountKey()],
     );
     return row?.id ?? null;
+  }
+
+  /**
+   * 记下「本会话承载了哪个定时任务的结果」—— 任务把结果播报进一个 IM 会话时调用。
+   *
+   * 只写归属，**不碰 scheduled_task_id**：那个列的意思是「本会话就是任务自己的
+   * 会话」，侧边栏据此把它渲染成任务行、并去掉 IM 平台的图标和标签
+   * （AgentTaskRow 的 imPlatformLogo/Label 三元判），IM 会话必须留空。
+   *
+   * 一个 IM 会话可能被多个任务播报，只记最近一次 —— 输入框底部只有一个位置。
+   * 取回来的任务也可能已经被删，展示层查不到就自然回落（等价于没有这条归属）。
+   */
+  setSessionAttributedTaskId(sessionId: string, taskId: string): void {
+    const normalizedSessionId = sessionId.trim();
+    const normalizedTaskId = taskId.trim();
+    if (!normalizedSessionId || !normalizedTaskId) return;
+
+    // 值没变就直接收工。ChannelSessionSync 的轮询每 10 秒会对**同一个 run** 重新
+    // 归属一次（2026-09-28 实机：同一对 job/session 从 08:14:25 起每 10 秒一条
+    // "cron run attributed to its IM conversation"，连续十几分钟），无条件 UPDATE
+    // 会让会话投影通知也跟着每 10 秒响一次，渲染层白刷一遍会话列表。
+    const ownerKey = this.getOwnerAccountKey();
+    const current = this.getOne<{ attributed_task_id: string | null }>(
+      'SELECT attributed_task_id FROM cowork_sessions WHERE id = ? AND owner_account_key = ?',
+      [normalizedSessionId, ownerKey],
+    );
+    if ((current?.attributed_task_id?.trim() || '') === normalizedTaskId) return;
+
+    this.writeSessionProjections([normalizedSessionId], () => {
+      this.db
+        .prepare(
+          `UPDATE cowork_sessions
+           SET attributed_task_id = ?
+           WHERE id = ? AND owner_account_key = ?`,
+        )
+        .run(normalizedTaskId, normalizedSessionId, ownerKey);
+    });
   }
 
   getContinuityCapsule(sessionId: string): CoworkContinuityCapsule | null {
@@ -2000,6 +2047,39 @@ this.writeSessionProjections([id], () => {
         SELECT id, type, content, metadata, created_at, sequence, ROWID as rowid_
         FROM cowork_messages
         WHERE session_id = ? AND type IN ('user', 'assistant')
+        ORDER BY COALESCE(sequence, created_at) DESC, created_at DESC, ROWID DESC
+        LIMIT ?
+      )
+      ORDER BY COALESCE(sequence, created_at) ASC, created_at ASC, rowid_ ASC
+    `,
+      [sessionId, boundedLimit],
+    );
+
+    return this.mapConversationMessageRows(sessionId, rows);
+  }
+
+  /**
+   * Read the tail of a session **including** non-conversation rows (`system`),
+   * which `getRecentConversationMessages` deliberately filters out because it
+   * exists to be diffed against the gateway's user/assistant window.
+   *
+   * Callers that ask "is the last thing in this session already X" need this
+   * one: an error message dedupe built on the filtered reader can never see the
+   * `system` row it is supposed to match, so `last.type === 'system'` is never
+   * true and the guard silently never fires (2026-09-27: one cron failure landed
+   * two identical「模型请求失败」system rows 8ms apart, seq 25 and 26).
+   */
+  getRecentSessionMessages(sessionId: string, limit: number): CoworkMessage[] {
+    if (!Number.isFinite(limit) || limit <= 0) return [];
+    const boundedLimit = Math.floor(limit);
+
+    const rows = this.getAll<CoworkMessageRow>(
+      `
+      SELECT id, type, content, metadata, created_at, sequence
+      FROM (
+        SELECT id, type, content, metadata, created_at, sequence, ROWID as rowid_
+        FROM cowork_messages
+        WHERE session_id = ?
         ORDER BY COALESCE(sequence, created_at) DESC, created_at DESC, ROWID DESC
         LIMIT ?
       )

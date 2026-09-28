@@ -25,6 +25,27 @@ export interface AgentTurnPayload {
   message: string;
   timeoutSeconds?: number;
   model?: string;
+  /**
+   * 任务钉住的模型不可用、被系统自动换掉时留下的记录（2026-09-28）。
+   * `from` 是用户原本设的那个模型，`to` 是兜底换上的那个。
+   *
+   * 唯一用途：每轮运行前的执行前检查拿它判断「原模型是不是回到模型目录了」，回来了
+   * 就把任务的 model 换回 `from`（见 cronJobService 的 restoreAutoSwitchedModel）——
+   * 即用户 2026-09-28 明确要的「原模型恢复了要自动换回」。
+   *
+   * 界面**不读**这两个字段：模型胶囊一直如实显示 payload.model，也就是引擎实际在跑
+   * 的那一个（包括它是被自动换来的）。当天早些时候曾用它们把胶囊显示成 "Auto"，
+   * 当天下午用户改了口径 ——「不要求切换 auto 模式了，展示切换的模型即可」——
+   * 展示层那段判据已经删掉。**别再往这两个字段上挂显示逻辑**。
+   *
+   * 为什么存在 payload 里而不是 app 侧另建一张表：引擎的 mergeCronPayload 用
+   * `{...existing}` 合并同 kind 的 patch（openclaw/src/cron/service/payload-merge.ts），
+   * 未知字段原样透传且不做 schema 校验 —— payload 里的 toolsAllowIsDefault 是
+   * 同一个口子上的先例。省掉新建表 + 迁移，也不必给 CronJobService 加依赖
+   * （它的构造在 main.ts，加依赖就得改那个文件）。
+   */
+  modelAutoSwitchFrom?: string;
+  modelAutoSwitchTo?: string;
 }
 
 export interface SystemEventPayload {
