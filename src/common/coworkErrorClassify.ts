@@ -54,6 +54,18 @@ export const CoworkErrorI18nKey = {
    * 归到 coworkErrorModelRequestFailed 会把人支去查模型配置。
    */
   CronRunInterruptedByRestart: 'coworkErrorCronRunInterruptedByRestart',
+  /**
+   * 引擎「这一跑没有产出任何可见回复」的兜底模板（incomplete turn：
+   * `Agent couldn't generate a response.` / `The agent run failed before
+   * producing a reply.`）。刻意与 ModelRequestFailed 分开 —— 那条说的是
+   * 「请求确实失败了，重试一次」，这条说的是「模型想完了但一个字没吐出来」，
+   * 用户该做的是回复「继续」或把问题重发，**不是**去查模型配置。
+   *
+   * 2026-09-28 测试实证（会话 74922ea9）：assistant 只落了 2 个字符的思考流
+   * （`isThinking:true, isStreaming:true`）就断了，15 秒后引擎判 incomplete turn，
+   * 用户看到的却是「模型请求失败，请重试…」，照着「检查模型配置」查完全是白费。
+   */
+  ModelNoVisibleReply: 'coworkErrorModelNoVisibleReply',
 } as const;
 
 export function isCoworkErrorI18nKey(value: string): value is string {
@@ -226,9 +238,24 @@ const ERROR_RULES: Array<[RegExp, string]> = [
   // IM 回执、定时任务详情页各自把英文原样透出（2026-09-24 测试反馈的
   // "新的英文报错"）。对话侧 localizeEngineFallbackAssistantText 已单独覆盖
   // assistant 正文出口，这里补上是为了让另外两个出口也翻得到。
+  //
+  // 2026-09-28 拆分：这族模板原先**一律**归 ModelRequestFailed，等于把「模型
+  // 想完了但一个字没吐出来」也讲成「模型请求失败，请重试…」，用户被支去查
+  // 模型配置。现在按**用户该做什么**分两组 —— incomplete turn 那组见
+  // CoworkErrorI18nKey.ModelNoVisibleReply 的注释，剩下的通用失败仍在
+  // ModelRequestFailed。两组都保持在表尾不动。
   [/context overflow/i, 'coworkErrorInputTooLong'],
+  // 引擎「这一跑没有产出任何可见回复」（incomplete turn）—— 见
+  // CoworkErrorI18nKey.ModelNoVisibleReply 的注释。必须与下面那条通用失败分开：
+  // 归到 ModelRequestFailed 会把用户支去查模型配置，而实际只需要回复「继续」
+  // 或重发。带副作用的那条变体（"…Note: some tool actions may have already
+  // been executed…"）也落这里，引擎原文仍在技术详情里可查。
   [
-    /agent failed before reply|something went wrong while processing your request|agent couldn'?t generate a response|the agent run failed before producing a reply/i,
+    /agent couldn'?t generate a response|the agent run failed before producing a reply/i,
+    CoworkErrorI18nKey.ModelNoVisibleReply,
+  ],
+  [
+    /agent failed before reply|something went wrong while processing your request/i,
     CoworkErrorI18nKey.ModelRequestFailed,
   ],
   // Unknown / unclassified errors from upstream (OpenClaw wraps unrecognized errors)
