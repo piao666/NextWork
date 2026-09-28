@@ -197,8 +197,6 @@ export const LibraryLimits = {
   MaxCandidateBatchStringLength: 200_000,
   MaxFavoriteCloudPages: 5,
   MaxFilteredCloudPages: 10,
-  /** 云端对账台账逐条保留的上限：只用于诊断，不能让返回体无限膨胀 */
-  MaxDiagEntries: 500,
   WatchDirectoryLimit: 512,
   WatchDebounceMs: 300,
   ReconcileBatchSize: 100,

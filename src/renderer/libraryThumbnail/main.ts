@@ -193,23 +193,85 @@ const waitForMeasuredElement = async (
   }
 };
 
+// 缩放基准默认是整个元素（整页、整张幻灯片）。docx 走另一套，因为它有两个
+// 跟其它类型不一样的地方：
+//
+//  1. docx-preview 给 section 设的是 pageSize.minHeight（A4 = 1123px）。只写了
+//     半页的文档按整页缩放就被压成中间一条 —— 看上去就是「内容没按文件的内容
+//     居中」。所以 docx 传内容盒进来，按正文区域缩放。
+//  2. A4 是竖版，缩略图是 480x270 的横版。按高度自适应时页面只占 480 里的
+//     794*(254/1123) ≈ 180px，左右各留 150px 容器底色 —— 这就是「左右有个灰色
+//     的背景」。所以 docx 按宽度定标：白底必然铺满左右，宁可上下裁一点。
+//
+// 只有当按宽度会把内容放得过大（高度超出容器四倍）时才退回完整容纳，
+// 免得缩略图里只剩一条缝。A4 竖版在 480x270 里的比值是 3.3，仍然铺满。
+const ThumbnailFillWidthMaxOverflow = 4;
+
 const fitElement = async (
   element: HTMLElement,
   width: number,
   height: number,
-  padding = 12,
+  options: {
+    padding?: number;
+    contentBox?: { left: number; top: number; width: number; height: number } | null;
+    fillWidth?: boolean;
+  } = {},
 ): Promise<void> => {
+  const { padding = 12, contentBox, fillWidth = false } = options;
   element.style.transform = 'none';
   element.style.transformOrigin = 'top left';
   const bounds = await waitForMeasuredElement(element);
+  const box = contentBox && contentBox.width > 0 && contentBox.height > 0
+    ? contentBox
+    : { left: 0, top: 0, width: bounds.width, height: bounds.height };
   const availableWidth = Math.max(1, width - (padding * 2));
   const availableHeight = Math.max(1, height - (padding * 2));
-  const scale = Math.min(availableWidth / bounds.width, availableHeight / bounds.height, 1);
+  const widthScale = availableWidth / box.width;
+  const heightScale = availableHeight / box.height;
+  const scale = Math.min(
+    fillWidth && widthScale <= (heightScale * ThumbnailFillWidthMaxOverflow)
+      ? widthScale
+      : heightScale,
+    widthScale,
+    1,
+  );
   element.style.position = 'absolute';
-  element.style.left = `${Math.max(padding, (width - (bounds.width * scale)) / 2)}px`;
-  element.style.top = `${Math.max(padding, (height - (bounds.height * scale)) / 2)}px`;
+  // 居中算的是内容盒，元素本身允许溢出容器 —— 白底因此盖住容器底色。
+  element.style.left = `${((width - (box.width * scale)) / 2) - (box.left * scale)}px`;
+  element.style.top = `${((height - (box.height * scale)) / 2) - (box.top * scale)}px`;
   element.style.margin = '0';
   element.style.transform = `scale(${scale})`;
+};
+
+// docx-preview 把每一节的内容挂成 section > article，页眉页脚是 section 的另外
+// 几个子节点，所以 article 的盒正好是「文件的内容」——正文区域的实际范围。
+// 内容太少时不拿它当基准：按两三行的高度缩放会把纸放大到 1:1 只剩左上角一块。
+const DocxContentBoxMinHeightPx = 120;
+
+const resolveDocxContentBox = (
+  page: HTMLElement,
+): { left: number; top: number; width: number; height: number } | null => {
+  const pageBox = page.getBoundingClientRect();
+  if (pageBox.width <= 0 || pageBox.height <= 0) return null;
+  const articles = Array.from(page.querySelectorAll<HTMLElement>(':scope > article'));
+  if (articles.length === 0) return null;
+  let left = Number.POSITIVE_INFINITY;
+  let top = Number.POSITIVE_INFINITY;
+  let right = Number.NEGATIVE_INFINITY;
+  let bottom = Number.NEGATIVE_INFINITY;
+  for (const article of articles) {
+    const bounds = article.getBoundingClientRect();
+    if (bounds.width <= 0 || bounds.height <= 0) continue;
+    left = Math.min(left, bounds.left - pageBox.left);
+    top = Math.min(top, bounds.top - pageBox.top);
+    right = Math.max(right, bounds.right - pageBox.left);
+    bottom = Math.max(bottom, bounds.bottom - pageBox.top);
+  }
+  const box = { left, top, width: right - left, height: bottom - top };
+  if (!Number.isFinite(box.left) || box.width <= 0 || box.height < DocxContentBoxMinHeightPx) {
+    return null;
+  }
+  return box;
 };
 
 const renderImageBytesToPng = async (
@@ -364,7 +426,14 @@ const renderDocx = async (
   await waitForStableLayout();
   const page = resolveDocumentPageElement();
   if (!page) throw new Error('DOCX page is unavailable');
-  await fitElement(page, request.width, request.height, 8);
+  // 内容盒和 section 必须量在同一帧上：section 刚挂上时还报 0x0，先等它稳定，
+  // 否则量到的是上一帧的正文高度。
+  await waitForMeasuredElement(page);
+  await fitElement(page, request.width, request.height, {
+    padding: 8,
+    contentBox: resolveDocxContentBox(page),
+    fillWidth: true,
+  });
 };
 
 // docx-preview mounts its stylesheet as a preceding child of the wrapper, so
@@ -477,7 +546,7 @@ const {
         metrics,
       );
     }
-    await fitElement(slide, request.width, request.height, 4);
+    await fitElement(slide, request.width, request.height, { padding: 4 });
     await waitForPptxSlideLayout(slide);
     return metrics;
   } catch (error) {

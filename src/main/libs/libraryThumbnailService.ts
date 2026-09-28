@@ -61,7 +61,12 @@ export const LibraryThumbnailCacheVersion = {
   // Bumped when the capture barrier stopped accepting a stale (pre-fit) frame:
   // v3 entries are pictures of the page before it was scaled and centred, and
   // they outlive every upgrade until the source file itself changes.
-  PresentedFrame: 'presentation-stamp-v4',
+  // v5: docx thumbnails are fitted to the body box instead of the A4 page box.
+  // v6: ...and docx is scaled to fill the thumbnail width, so neither the A4
+  // page box nor a half-empty page can leave the container's grey showing down
+  // both sides. v5 entries still carry that grey, and cached entries outlive
+  // upgrades until the source file itself changes.
+  PresentedFrame: 'presentation-stamp-v6',
   PptxFirstSlidePresentedFrame: 'pptx-source-aware-presentation-stamp-v6',
 } as const;
 // A rendered thumbnail that lands under this many bytes is a solid-background

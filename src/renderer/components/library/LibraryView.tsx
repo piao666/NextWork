@@ -1,7 +1,6 @@
 import {
   ArrowPathIcon,
   ArrowTopRightOnSquareIcon,
-  BugAntIcon,
   ChatBubbleLeftRightIcon,
   ClipboardDocumentIcon,
   DocumentIcon,
@@ -99,7 +98,6 @@ import {
   formatLibraryDateGroupTitle,
   getLibraryDateGroupKey,
 } from './libraryDateGrouping';
-import LibraryDiagnosticsPanel from './LibraryDiagnosticsPanel';
 import {
   getLibraryCardActionIds,
   LibraryItemAction,
@@ -389,9 +387,6 @@ const LibraryViewContent: React.FC<LibraryViewProps> = ({
     LibraryCloudAvailabilityFilter.All,
   );
   const [viewMode, setViewMode] = useState<LibraryViewMode>(LibraryViewMode.Grid);
-  // 「我的文件」诊断入口：云端条目「凭空少了」这类问题只在用户机器上复现，
-  // 光靠转述没法判断是接口没返回、客户端过滤掉了，还是当前筛选挡住了。
-  const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [localData, setLocalData] = useState<LibraryLocalListData>(EMPTY_LOCAL);
   const [cloudData, setCloudData] = useState<LibraryCloudListData>(EMPTY_CLOUD);
   const [loadActivity, setLoadActivity] = useState<{
@@ -1722,24 +1717,6 @@ const LibraryViewContent: React.FC<LibraryViewProps> = ({
             />
           ))}
         </div>
-        {/* 诊断入口放在 tab 行而不是各 tab 的工具栏里：本地/云端都要能点，
-            而「条目少了」这件事往往就是本地与云端对不上。 */}
-        <Tooltip
-          content={i18nService.t('libraryDiagTitle')}
-          position={TooltipPosition.Bottom}
-          align={TooltipAlign.End}
-          delay={250}
-        >
-          <button
-            type="button"
-            onClick={() => setShowDiagnostics(value => !value)}
-            aria-pressed={showDiagnostics}
-            aria-label={i18nService.t('libraryDiagTitle')}
-            className={`non-draggable ml-auto inline-flex h-8 w-8 items-center justify-center rounded-lg border ${showDiagnostics ? 'border-primary/40 bg-primary/10 text-primary' : 'border-border text-secondary hover:bg-surface-raised'}`}
-          >
-            <BugAntIcon className="h-4 w-4" />
-          </button>
-        </Tooltip>
       </div>
 
       <main
@@ -2011,22 +1988,6 @@ const LibraryViewContent: React.FC<LibraryViewProps> = ({
         />
       )}
 
-      {showDiagnostics && (
-        <LibraryDiagnosticsPanel
-          context={{
-            source,
-            category,
-            keyword,
-            favoritesOnly,
-            cloudAvailability,
-            favoriteOwnerScope: favoriteOwnerScope ?? '',
-            isAuthenticated,
-            sitesHidden,
-            viewMode,
-          }}
-          onClose={() => setShowDiagnostics(false)}
-        />
-      )}
     </div>
   );
 };
