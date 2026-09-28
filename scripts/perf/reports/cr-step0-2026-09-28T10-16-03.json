@@ -1,0 +1,140 @@
+{
+  "ts": "2026-09-28T10-16-03",
+  "port": 47880,
+  "model": "deepseek-v4-flash-0731",
+  "ttftStats": null,
+  "classifyCases": [
+    {
+      "name": "打招呼",
+      "latencyMs": 1225,
+      "ok": true,
+      "parsed": {
+        "complexity": "simple",
+        "category": "chitchat"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "{\n  \"category\": \"chitchat\",\n  \"complexity\": \"simple\"\n}{\"category\":\"chitchat\",\"complexity\":\"simple\"}"
+    },
+    {
+      "name": "简单事实",
+      "latencyMs": 1110,
+      "ok": true,
+      "parsed": {
+        "complexity": "medium",
+        "category": "qa:knowledge"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们需要根据当前请求判断类别和复杂度。当前请求是\"JavaScript 的闭包是什么？\"这是一个知识问答，关于编程概念。类别应该是qa:knowledge。复杂度：这是一个需要解释的概念，不是一句话能简单回答的，需要组织知识，但不涉及代码调试或多步规划。所以是medium。注意：它可能涉及代码示例，但主要是概念解释。所以输出{\"category\":\"qa:knowledge\",\"complexity\":\"medium\"}。{\"category\":\"qa:knowledge\",\"complexity\":\"medium\"}"
+    },
+    {
+      "name": "反低估-润色",
+      "latencyMs": 1279,
+      "ok": true,
+      "parsed": {
+        "complexity": "medium",
+        "category": "writing:draft"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们需要判断当前请求。历史提问为空？输入只有当前请求：“帮我把这段产品文案润色一下：我们的软件很快，功能很多，界面好看，大家快来用。” 这是一个润色任务，属于writing:draft类别。复杂度：文案很短，但需要润色，属于写作类，不是简单的翻译。根据规则，润色/简化不是simple，复杂度取决于被处理的内容。这里内容非常短，但需要组织语言，我认为是medium？但规则说“翻译/总结/润色/简化不是 simple——复杂度取决于被处理的内容（翻译技术文档、总结长报告应判 medium 或更高）”。这里内容很短，所以可能medium还是simple？它说不是simple，所以至少medium。但内容极其简单，可能medium。另外“生成/制作/产出”类任务按产出物复杂度，但这是润色，不是生成。润色短文案，产出物是几句话，应该medium。category是writing:draft。complexity：medium。{\"category\":\"writing:draft\",\"complexity\":\"medium\"}"
+    },
+    {
+      "name": "反低估-翻译",
+      "latencyMs": 1248,
+      "ok": true,
+      "parsed": {
+        "complexity": "medium",
+        "category": "translation"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们需要判断当前请求。当前请求是“翻译这段技术文档：The gateway serializes requests through a single event loop and applies token-bucket rate limiting per session.” 这是一个翻译任务。根据规则，翻译不是simple，复杂度取决于被处理的内容。这里是一个技术文档句子，涉及网关、事件循环、令牌桶限流等术语。内容是单个句子，但技术性中等。复杂度应该定为medium还是complex？规则说“翻译技术文档、总结长报告应判 medium 或更高”。这里是一句技术文档，但句子不长，术语常见。我认为medium合适。category是translation。所以输出{\"category\":\"translation\",\"complexity\":\"medium\"}。注意当前请求是翻译，不是指代。所以直接判。{\"category\":\"translation\",\"complexity\":\"medium\"}"
+    },
+    {
+      "name": "代码重构",
+      "latencyMs": 1115,
+      "ok": true,
+      "parsed": {
+        "complexity": "complex",
+        "category": "code:generation"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们需要根据规则判断当前请求。历史提问为空。当前请求是“帮我重构这段代码，现在耦合太重了，改一处崩三处”。这是一个代码重构任务，属于代码生成或调试？重构代码是修改现有代码以提高质量，属于code:generation还是code:debugging？通常重构是修改代码结构，不改变功能，属于code:generation（生成代码）或code:debugging（修复问题）？实际上，重构是代码修改，可能涉及理解现有代码并改进，属于code:generation更合适，因为不是调试bug，而是改进设计。类别应为code:generation。复杂度：重构代码需要分析耦合，涉及多步和深度技术，属于complex。注意规则中complex包括“涉及代码/多步/技术深度”。这里明显是代码重构，且耦合问题复杂，所以complex。输出JSON。{\"category\":\"code:generation\",\"complexity\":\"complex\"}"
+    },
+    {
+      "name": "并发排查",
+      "latencyMs": 1132,
+      "ok": true,
+      "parsed": {
+        "complexity": "reasoning",
+        "category": "code:debugging"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们需要理解用户需求。当前请求是：“这个 bug 为什么只在并发的时候出现？帮我排查一下思路”。这是一个中文请求，关于并发相关的bug排查。历史提问为空。会话环境未提及。\n\n我们需要分类和复杂度。\n\ncategory枚举：qa:knowledge、code:generation、code:debugging、agent:multi_step_planning、writing:draft、summary:short、translation、reasoning:math、reasoning:analysis、chitchat。\n\n这里用户问的是bug排查思路，属于代码调试或分析。具体是“为什么只在并发时出现”以及“帮我排查思路”。这属于debugging，因为它涉及bug排查。也可能是reasoning:analysis？但更贴近code:debugging。\n\n复杂度：需要多步分析，涉及并发技术深度，应该是complex或reasoning。根据定义，complex是“涉及代码/多步/技术深度”，reasoning是“需逐步推理/权衡/证明”。这里要求排查思路，需要逐步推理可能的原因，权衡各种可能性，应该是reasoning。但类别是code:debugging，复杂度可以是complex或reasoning。我们看定义：complex（涉及代码/多步/技术深度）和reasoning（需逐步推理/权衡/证明）。并发bug排查确实需要推理，但也可以认为是复杂的调试。通常这类问题会涉及多步排查，所以complex也行。但要求中“帮我排查一下思路”意味着需要提供思路，可能包括分析原因，权衡。我倾向于reasoning。\n\n但注意分类是code:debugging，复杂度可以是complex。考虑到并发问题需要深入分析，我选择complex或reasoning。让我们看指南：“complex（涉及代码/多步/技术深度）” 和 “reasoning（需逐步推理/权衡/证明）”。并发bug排查肯定需要逐步推理，所以reasoning更准确。但注意category和complexity是独立的。category是code:debugging，complexity可以是reasoning。所以输出{\"category\":\"code:debugging\",\"complexity\":\"reasoning\"}。\n\n但也要考虑用户只是问“思路”，可能要求计划，也可能属于agent:multi_step_planning？不，那是多步工具编排。这里不是。\n\n所以最终决定：category: code:debugging, complexity: reasoning。\n\n输出JSON。{\"category\":\"code:debugging\",\"complexity\":\"reasoning\"}"
+    },
+    {
+      "name": "写周报",
+      "latencyMs": 1038,
+      "ok": true,
+      "parsed": {
+        "complexity": "complex",
+        "category": "writing:draft"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们需要判断当前请求。用户说\"帮我写个周报，把这几个项目的进展汇总一下\"。这是生成类任务，产出物是周报。周报需要汇总几个项目的进展，可能涉及多项目信息整合，结构化撰写。复杂度上，写周报不是简单一句话，需要组织内容，可能涉及多个项目，所以应该是complex或medium？根据规则，生成/制作类任务按产出物复杂度定档。一份周报，尤其是汇总多个项目进展的周报，属于正式文档，默认complex。即使可能不算特别复杂，但包含多个项目，需要结构化，至少medium到complex。这里明确说\"这几个项目\"，说明多个项目，需要整合，属于复杂。category应该是writing:draft，因为写周报是写作草稿。complexity我认为complex。但也要考虑是否有足够信息？用户没有提供具体项目，但请求本身是写周报，可能后续补充。但判决基于当前请求。所以输出{\"category\":\"writing:draft\",\"complexity\":\"complex\"}。{\"category\":\"writing:draft\",\"complexity\":\"complex\"}"
+    },
+    {
+      "name": "做PPT（交付物重量·验收点）",
+      "latencyMs": 1091,
+      "ok": true,
+      "parsed": {
+        "complexity": "complex",
+        "category": "writing:draft"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们只需要输出JSON，判定category和complexity。当前请求是做PPT，关于新能源汽车市场分析。这是一个内容生成任务，产出物是PPT，市场分析报告，多页结构化，应该属于complex。category可能是agent:multi_step_planning还是writing:draft？注意：做PPT可能涉及多步工具编排，但这里是请求生成PPT内容，可能是写作类。但要求是\"帮我做一个ppt\"，属于生成文档，应该归为writing:draft还是agent呢？根据规则，如果涉及多步技能编排，但当前请求本身是生成PPT，产出物复杂，所以complex。category选择writing:draft比较合适。但也可以用agent? 注意category枚举有agent:multi_step_planning，适用于需要多步计划的任务。做PPT本身可能需要规划，但更接近写作生成。不过根据规则“生成/制作/产出”类任务按产出物复杂度定档，这里应该是complex。我选择category: writing:draft，complexity: complex。{\"category\":\"writing:draft\",\"complexity\":\"complex\"}"
+    },
+    {
+      "name": "方案权衡",
+      "latencyMs": 1147,
+      "ok": true,
+      "parsed": {
+        "complexity": "reasoning",
+        "category": "reasoning:analysis"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们需要判断当前请求。它是在咨询如何选择两个方案，A性能好成本高，B便宜扩展性差。这属于权衡分析，需要推理。类别应该是reasoning:analysis还是agent:multi_step_planning？这不是多步任务，是决策分析。复杂度是reasoning。输出JSON。{\"category\":\"reasoning:analysis\",\"complexity\":\"reasoning\"}"
+    },
+    {
+      "name": "纯指代（历史延续）",
+      "latencyMs": 1144,
+      "ok": true,
+      "parsed": {
+        "complexity": "medium",
+        "category": "reasoning:analysis"
+      },
+      "complexityOk": true,
+      "categoryOk": null,
+      "raw": "我们需要对当前请求进行分类。当前请求是“那这个方案呢”，这是一个短指代，指的是历史提问中的某个方案。历史提问是“我们缓存层想换成分布式缓存”和“redis 和 memcached 怎么选”。所以“那这个方案呢”可能指的是之前讨论的某个方案，但这里没有明确说明。不过根据上下文，用户可能是在询问关于缓存方案的选择或者某个具体的方案。由于是短指代，我们需要按它指代的历史提问的真实任务定档。历史提问是关于缓存选型的，属于技术决策，需要分析比较，可能涉及多步规划或推理。但具体看，第一个是“我们缓存层想换成分布式缓存”，第二个是“redis 和 memcached 怎么选”。所以当前请求“那这个方案呢”可能是指某个方案的选择或评估。这应该是属于agent:multi_step_planning？还是qa:knowledge？或者reasoning:analysis？\n\n我们需要看任务类型。用户问的是“redis和memcached怎么选”，这是一个技术选型问题，需要比较两者的优缺点，根据场景选择。这属于知识问答，但可能涉及分析。复杂度上，需要组织知识，可能medium。不过当前请求是“那这个方案呢”，可能是在讨论一个具体方案，但由于没有具体描述，我们只能根据上下文推断。可能指代的是“用redis作为分布式缓存”这个方案？或者是之前提到的某个方案？但历史只有两个问题，没有明确提到具体方案。所以可能“那这个方案呢”是指“换成分布式缓存”这个方案？或者是“redis和memcached怎么选”中提到的某个？由于是短指代，我们按指代的历史提问的真实任务定档。历史提问是选型，所以应该是qa:knowledge？或者是reasoning:analysis？因为选型需要分析比较，权衡利弊，可以认为是reasoning:analysis。但复杂度呢？选型问题通常需要对比多个维度，可能medium或complex？但这里只是“那这个方案呢”，如果是指代一个具体方案，可能只需要针对该方案分析，但根据上下文，它很可能是在问“redis作为分布式缓存这个方案怎么样？”那么这就是一个技术评估，需要分析优缺点、适用场景等，属于reasoning:analysis。复杂度可能是medium，因为需要组织知识但不复杂。或者complex？因为涉及技术深度。\n\n再看规则：complexity中等是“需组织知识但不复杂”，复杂是“涉及代码/多步/技术深度”。这里选型问题有一定技术深度，但不算特别复杂。另一个复杂是“agent:multi_step_planning”，这是多步规划。而这里只是选型，可能不需要多步。\n\n另外注意，当前请求是“那这个方案呢”，可能是在之前对话中已经给出了一个方案，用户问这个方案怎么样。但历史问题只有两个，所以可能是在第二个问题之后，用户想确认某个方案。所以任务还是选型。我认为category可以是reasoning:analysis，因为需要分析权衡。或者qa:knowledge？但如果是问“怎么选”，更像是分析。我倾向于reasoning:analysis。\n\n复杂度：由于是选型，需要比较，可能medium。但考虑到技术深度，也可能complex。不过规则说“complex（涉及代码/多步/技术深度）”，这里技术深度有，但不算很深？实际上redis vs memcached是常见的选型，有明确的比较点，比如持久化、数据结构、性能等，所以medium是合适的。\n\n另外，我们还需要注意“会话环境”没有提供，所以不考虑。\n\n因此，我决定category: reasoning:analysis, complexity: medium。\n\n但需要确认是否可能是agent:multi_step_planning？因为用户说“我们缓存层想换成分布式缓存”，可能涉及整体架构变更，是多步骤的。但当前请求“那这个方案呢”指代可能是某个具体方案，而选型本身是第一步，后面可能还有实施计划，但当前问题只是选型评估，所以应该不是agent。所以还是reasoning:analysis。\n\n另外，注意规则：如果当前请求是短指代，按它指代的历史提问的真实任务定档。历史提问的真实任务就是“怎么选”，所以是分析。所以输出JSON。{\"category\":\"reasoning:analysis\",\"complexity\":\"medium\"}"
+    },
+    {
+      "name": "总结上文",
+      "latencyMs": 1360,
+      "ok": true,
+      "parsed": {
+        "complexity": "medium",
+        "category": "summary:short"
+      },
+      "complexityOk": true,
+      "categoryOk": true,
+      "raw": "我们需要 classify current request. History: \"总结一下上面聊的内容\" means summarize the content above. Current request asks for summary. Need determine category and complexity. We have no actual history content provided, but the request is summary: summary:short? The instruction says category enums include summary:short. Complexity depends on content being summarized, but we don't know. However, the current request itself is short and simple. But since it asks to summarize previous chat, likely medium? Let's parse.\n\nUser says \"总结一下上面聊的内容\" (summarize what we just talked about). This is a summary task. Category should be summary:short. Complexity: It depends on the length and complexity of the content. But we don't have content. However, the request itself is a simple command. But the instruction says \"翻译/总结/润色/简化不是 simple——复杂度取决于被处理的内容（翻译技术文档、总结长报告应判 medium 或更高）\". Since we don't know the prior content, but it's a conversation summary. Probably medium? Actually, the prior conversation might be a simple chat? But we don't have it. We need infer from context? The input only has current request, no history. So we might treat it as a generic summary request. Usually summarizing a conversation is a summary task with medium complexity because it requires condensing info. But if conversation is short, simple. Since we don't know, we can choose medium to be safe? Let's see instruction: \"若当前请求是短指代... 按它指代的历史提问的真实任务定档；当前请求字面已足够时按它本身判。\" Here the current request is \"总结一下上面聊的内容\" - it's a direct request for summary. It refers to above chat content, but the task itself is summary. The complexity depends on content; we have no content, but the request is short. However, the instruction explicitly says summary is not simple, complexity depends on processed content. Without content, maybe we should judge as medium? But there is no history given, so maybe we treat as simple? Let's think.\n\nThe system prompt says: \"只用对「当前请求」输出 JSON...\". So the output should be for this request. The request is \"总结一下上面聊的内"
+    }
+  ]
+}
