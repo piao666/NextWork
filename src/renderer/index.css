@@ -108,9 +108,8 @@ blockquote {
   color: var(--lobster-foreground);
   /* 正文里的超长无空白 token（URL 编码的本地路径 `/Users/x/project/%E4%BA%A9...`、
    * 长 URL、长命令）默认整块溢出后被外层裁掉，需要断行。这里必须用 anywhere 而不是
-   * break-word：段落是 display:flex（见 .markdown-paragraph），裸文本成匿名 flex item，
-   * min-width:auto 取 min-content 尺寸 —— 只有 anywhere 会把软换行点计入 min-content，
-   * break-word 不计入，flex item 依旧拒绝收缩、照样溢出。 */
+   * break-word：无空白 token 的 min-content 尺寸只有 anywhere 会把软换行点计入，
+   * break-word 不计入，长路径照样把段落顶出容器。 */
   overflow-wrap: anywhere;
 }
 
@@ -1296,17 +1295,17 @@ body.model-dropdown-open .draggable {
   background: var(--lobster-scroll-thumb);
 }
 
-/* Markdown 段落：PingFang SC、15px、行高 20px（原设计稿为 24px，按评审统一收紧）。
-   wrap 是为了段落里混排 <code>/<a> 时不横向溢出；错误红字等特例走调用处的 !important。
+/* Markdown 段落：PingFang SC、15px、普通正文行高 20px（原设计稿为 24px，按评审统一收紧）；
+   带硬换行的信息行（推送日期/任务状态这类）走下面的 :has(>br) 取行高 22px + 行间 8px。
+   错误红字等特例走调用处的 !important。
    这里刻意不钉 color：段落色由容器统一下发（浅色 #181818 / 深色 #868686，见 .markdown-content），
    钉死 #181818 会让深色主题下的正文近黑落深灰底而不可见，引用块内的段落也一并看不见。
-   overflow-wrap/min-width 这组是接上面 flex 的锅：裸文本成匿名 flex item、元素子项（<a>/<code>）
-   成 flex item，默认 min-width:auto 时都只肯收到 min-content，长路径会把段落顶出容器，
-   必须靠 anywhere 收窄 min-content + min-width:0 放行元素子项。 */
+   display 必须是 block，不要改回 flex：段落里的 <br> 与相邻元素会各自成为 flex item，
+   align-items:center 把单行 item 相对多行 item 垂直居中，「📅推送日期 / ✅任务状态」这种
+   两行信息行会阶梯错位（实测可复现）；块级流由文本自然折行，长 URL 交给 anywhere 断。
+   min-width:0 这组留着：混排的 <a>/<code> 是 inline-flex，仍需放行收缩。 */
 .markdown-paragraph {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
+  display: block;
   font-family: 'PingFang SC', 'Hiragino Sans GB', -apple-system, BlinkMacSystemFont,
     'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
   font-size: 15px;
@@ -1314,6 +1313,21 @@ body.model-dropdown-open .draggable {
   line-height: 20px;
   letter-spacing: normal;
   overflow-wrap: anywhere;
+}
+
+/* 信息行规格（设计稿）：行高 22px。只认「段落里有硬换行」这一条件，
+   普通正文段落不受影响。 */
+.markdown-paragraph:has(> br) {
+  line-height: 22px;
+}
+
+/* 段落内的 <br>：块级断行 + 承担信息行的 8px 行间距。
+   <br> 变块级后不再靠 inline 语义换行，而是自身成块把前后文本分成独立行盒，
+   于是 margin 才能在行与行之间生效（inline 的 <br> 设 margin 是无效的）。 */
+.markdown-paragraph > br {
+  display: block;
+  content: '';
+  margin-top: 8px;
 }
 
 .markdown-paragraph > * {
