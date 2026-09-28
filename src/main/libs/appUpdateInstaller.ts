@@ -1236,6 +1236,7 @@ export const WINDOWS_UAC_DECLINED_EXIT_CODE = 1223;
  */
 const WINDOWS_INSTALLER_LAUNCH_TIMEOUT_MS = 300_000;
 const WINDOWS_INSTALLER_PATH_ENV = 'NEXTWORK_UPDATE_INSTALLER_PATH';
+const WINDOWS_INSTALLER_WORKDIR_ENV = 'NEXTWORK_UPDATE_INSTALLER_WORKDIR';
 
 export interface WindowsPowerShellCandidateOptions {
   systemRoot: string;
@@ -1333,6 +1334,17 @@ export function resolveWindowsPowerShellPath(
  * ShellExecute and reports a declined prompt as Win32Exception 1223, which
  * this script turns into a distinct exit code — the exception *message* is
  * localized by the OS, so the native error code is the only stable signal.
+ *
+ * The working directory is forced outside the install tree because the child
+ * inherits it and keeps it for its whole lifetime: NSIS rename-operates the old
+ * install directory away before laying down the new one, and Windows refuses
+ * that rename with ERROR_SHARING_VIOLATION (32) while *any* process still has
+ * the directory as its CWD. Launching from a desktop shortcut makes the app's
+ * CWD the install directory, and both this PowerShell and the installer it
+ * starts would inherit it — so the upgrade could never get past the rename.
+ * `$workdir` has to be non-empty or Start-Process refuses the parameter, and
+ * the app's own directory is exactly what must be avoided, so `$env:TEMP` is
+ * the fallback.
  */
 export function buildWindowsInstallerLaunchScript(
   extraArgs: readonly string[] = [],
@@ -1345,7 +1357,14 @@ export function buildWindowsInstallerLaunchScript(
     `$installer = $env:${WINDOWS_INSTALLER_PATH_ENV}; ` +
     `if ([string]::IsNullOrWhiteSpace($installer)) { ` +
     `[Console]::Error.WriteLine('Installer path is missing'); exit 1 }; ` +
-    `try { Start-Process -FilePath $installer -ArgumentList ${argumentList} } ` +
+    `$workdir = $env:${WINDOWS_INSTALLER_WORKDIR_ENV}; ` +
+    `if ([string]::IsNullOrWhiteSpace($workdir)) { $workdir = $env:TEMP }; ` +
+    // SystemRoot is the last resort: Start-Process rejects an empty
+    // -WorkingDirectory outright (a parameter-binding error, not a launch
+    // failure), so an empty value here would turn a working update into the
+    // no-argument wizard fallback. C:\Windows is never the install directory.
+    `if ([string]::IsNullOrWhiteSpace($workdir)) { $workdir = $env:SystemRoot }; ` +
+    `try { Start-Process -FilePath $installer -WorkingDirectory $workdir -ArgumentList ${argumentList} } ` +
     `catch { ` +
     `$native = $_.Exception.NativeErrorCode; ` +
     `if ($null -eq $native -and $_.Exception.InnerException) { $native = $_.Exception.InnerException.NativeErrorCode }; ` +
@@ -1355,11 +1374,67 @@ export function buildWindowsInstallerLaunchScript(
   );
 }
 
+/**
+ * A directory the installer launcher can safely sit in.
+ *
+ * The app is normally started from a desktop shortcut, which makes the install
+ * directory its CWD; every process started without an explicit directory
+ * inherits it, and Windows blocks renaming a directory that any live process
+ * has as its CWD. The temp directory is always outside the install tree, and
+ * the drive root covers the (vanishingly unlikely) case where the temp path
+ * cannot be resolved at all — it can never be the install directory, because
+ * NSIS never installs into a bare drive root.
+ */
+function resolveInstallerWorkingDirectory(): string {
+  try {
+    const temp = app.getPath('temp');
+    if (temp && path.isAbsolute(temp)) return temp;
+  } catch {
+    // `app` is unavailable outside the Electron main process.
+  }
+  return path.parse(process.execPath).root || 'C:\\';
+}
+
+/**
+ * Run `task` with the main process parked in `directory`.
+ *
+ * `shell.openPath` cannot pass a working directory to ShellExecute, so the
+ * process's own CWD is the only lever — and that CWD is the install directory
+ * whenever the app was started from its shortcut, which is exactly what the
+ * installer must not inherit. Restored afterwards because `process.chdir` is
+ * process-wide: on the error path this app keeps running and has to stay a
+ * normal citizen, and a retry re-parks it anyway.
+ */
+async function withProcessWorkingDirectory<T>(
+  directory: string,
+  task: () => Promise<T>,
+): Promise<T> {
+  let previous: string | null = null;
+  try {
+    previous = process.cwd();
+    process.chdir(directory);
+  } catch {
+    previous = null;
+  }
+  try {
+    return await task();
+  } finally {
+    if (previous !== null) {
+      try {
+        process.chdir(previous);
+      } catch {
+        // The previous directory may have been renamed away by the install.
+      }
+    }
+  }
+}
+
 function execFileWithExitCode(
   file: string,
   args: string[],
   timeoutMs: number,
   env?: NodeJS.ProcessEnv,
+  cwd?: string,
 ): Promise<{ code: number; stderr: string }> {
   return new Promise(resolve => {
     execFile(
@@ -1370,6 +1445,7 @@ function execFileWithExitCode(
         timeout: timeoutMs,
         windowsHide: true,
         env,
+        cwd,
       },
       (error, _stdout, stderr) => {
         if (!error) {
@@ -1411,6 +1487,11 @@ async function installWindowsNsis(
   const extraArgs = options?.noDefenderExclusion === true
     ? [WINDOWS_NO_DEFENDER_EXCLUSION_ARG]
     : [];
+  // Nothing that outlives this call may sit in the install directory: the app
+  // was started from a desktop shortcut, so its CWD is the install directory,
+  // and the installer has to rename that directory away. Both the launcher and
+  // the installer it spawns are pointed at the temp directory instead.
+  const workDir = resolveInstallerWorkingDirectory();
   const powerShellPath = resolveWindowsPowerShellPath();
   if (powerShellPath) {
     console.log(`[AppUpdate] Using trusted Windows PowerShell: ${powerShellPath}`);
@@ -1430,7 +1511,9 @@ async function installWindowsNsis(
         {
           ...process.env,
           [WINDOWS_INSTALLER_PATH_ENV]: exePath,
+          [WINDOWS_INSTALLER_WORKDIR_ENV]: workDir,
         },
+        workDir,
       )
     : {
         code: 1,
@@ -1463,7 +1546,10 @@ async function installWindowsNsis(
   console.warn(
     `[AppUpdate] Installer launcher fallback, invocation_source=app-update launcher_fallback=${WindowsInstallerLauncherFallback.WizardNoArgs} updated_flag=false ui_mode=interactive`,
   );
-  const launchError = await shell.openPath(exePath);
+  const launchError = await withProcessWorkingDirectory(
+    workDir,
+    () => shell.openPath(exePath),
+  );
   if (launchError) {
     console.error(`[AppUpdate] failed to launch installer: ${launchError}`);
     // Leave the user a manual path instead of failing silently: reveal the

@@ -81,6 +81,7 @@ Var lobsterHiddenExecLaunchError
   Var lobsterOldInstallRollbackStatus
   Var lobsterOldInstallRollbackError
   Var lobsterOldInstallCurrentDirectory
+  Var lobsterOldInstallParkedDirectory
   Var lobsterOldUninstallCandidatePath
   Var lobsterOldUninstallCandidatePathNormalized
   Var lobsterOldUninstallStartTick
@@ -334,6 +335,14 @@ Function lobsterExecHiddenProcess
   StrCpy $2 0
   StrCpy $3 0
   StrCpy $9 ""
+  ; CreateProcessW inherits THIS process's CWD when lpCurrentDirectory is NULL,
+  ; and this installer is normally started by the app it is replacing -- from a
+  ; desktop shortcut, so the CWD is the install directory. A helper parked
+  ; there keeps the directory un-renamable (MoveFileW -> ERROR_SHARING_VIOLATION
+  ; 32) for as long as it lives, which is what made the old-install rename fail
+  ; and pushed every update onto the slow legacy uninstaller. Park outside the
+  ; tree first; nothing here reads the CWD, every path is absolute.
+  System::Call 'kernel32::SetCurrentDirectoryW(w "$TEMP")i'
   StrCmp $1 "wait" 0 LobsterHiddenExecStartupInfo
 
   ; Capture file for stdout+stderr; stdin comes from NUL so a helper that
@@ -465,7 +474,13 @@ FunctionEnd
 
 ; Exec replacement: fire and forget; the error flag is set when the process
 ; could not be created.
+; Detached helpers run unattended for minutes (recursive deletes of ~1GB trees),
+; and CreateProcessW inherits this process's CWD when lpCurrentDirectory is
+; NULL. A helper parked in the install directory keeps that directory
+; un-renamable for as long as it runs, which breaks the NEXT update's
+; old-install rename. Park our CWD outside the install tree before spawning.
 !macro LobsterExecHiddenDetached
+  System::Call 'kernel32::SetCurrentDirectoryW(w "$TEMP")i'
   !insertmacro LobsterExecHidden "detach"
   StrCmp $lobsterHiddenExecExitCode "error" 0 +2
     SetErrors
@@ -564,14 +579,32 @@ FunctionEnd
   ; directory, including on the helper-not-found path.
   CreateDirectory "$nextworkAppDataDir"
   StrCmp $lobsterTrustedPowerShellPath "" StopNextWorkProcessesDone
+  ; A process running from the install directory keeps that directory
+  ; un-renamable (MoveFileW -> ERROR_SHARING_VIOLATION 32) even when its image
+  ; name is nothing like the product name: the legacy uninstaller, mingit
+  ; helpers and any stray tool spawned from resources\ all qualify. Match on
+  ; the executable path as well as the name, or the old-install rename below
+  ; fails and the update falls back to the minutes-long legacy uninstaller.
+  ;
+  ; This process is excluded by pid. ${PRODUCT_FILENAME} normally lives in
+  ; %TEMP% or the update cache, but a channel/manual artifact run from inside
+  ; the install directory would otherwise match itself and terminate the
+  ; install underway -- a failure the user cannot recover from in place.
+  System::Call 'Kernel32::SetEnvironmentVariable(t "LOBSTERAI_INSTALL_ROOT", t "$INSTDIR")i'
+  System::Call 'Kernel32::SetEnvironmentVariable(t "LOBSTERAI_INSTALLER_PID", t "$lobsterInstallerPid")i'
   Push '"$lobsterTrustedPowerShellPath" -NoProfile -NonInteractive -Command "\
     $$names = @(\"${PRODUCT_FILENAME}\");\
     $$patterns = @(\"*${PRODUCT_FILENAME}*\");\
+    $$root = $$env:LOBSTERAI_INSTALL_ROOT;\
+    $$installerPid = -1;\
+    if ($$env:LOBSTERAI_INSTALLER_PID) { try { $$installerPid = [int]$$env:LOBSTERAI_INSTALLER_PID } catch { $$installerPid = -1 } };\
     if (\"${PRODUCT_FILENAME}\" -ne \"NextWork Test\") { $$names += \"NextClaw\"; $$patterns += \"*NextClaw*\" };\
     for ($$i = 0; $$i -lt 30; $$i++) {\
       $$procs = @();\
       foreach ($$name in $$names) { $$procs += Get-Process -Name $$name -ErrorAction SilentlyContinue };\
       $$procs += Get-Process node -ErrorAction SilentlyContinue | Where-Object { $$path = $$_.Path; $$patterns | Where-Object { $$path -like $$_ } };\
+      if ($$root) { $$procs += Get-Process -ErrorAction SilentlyContinue | Where-Object { try { $$exe = $$_.Path } catch { $$exe = $$null }; $$exe -and $$exe.StartsWith($$root, \"OrdinalIgnoreCase\") -and $$_.Id -ne $$installerPid } };\
+      $$procs = @($$procs | Sort-Object -Property Id -Unique);\
       if ($$procs.Count -eq 0) { exit 0 };\
       $$procs | Stop-Process -Force -ErrorAction SilentlyContinue;\
       Start-Sleep -Milliseconds 500;\
@@ -579,6 +612,8 @@ FunctionEnd
     exit 3"'
   !insertmacro LobsterExecHiddenExitCode
   Pop $0
+  System::Call 'Kernel32::SetEnvironmentVariable(t "LOBSTERAI_INSTALL_ROOT", t "")i'
+  System::Call 'Kernel32::SetEnvironmentVariable(t "LOBSTERAI_INSTALLER_PID", t "")i'
   StrCpy $R2 $0
   StrCpy $lobsterTargetProcessesStopStatus "numeric-exit-code"
   StrCmp $R2 "error" 0 +2
@@ -594,14 +629,25 @@ FunctionEnd
   ; re-check time; 0 means the blockers died right after the verdict.
   System::Call 'Kernel32::SetEnvironmentVariable(t "LOBSTERAI_STOP_LOG_PATH", t "$nextworkAppDataDir\install-timing.log")i'
   System::Call 'Kernel32::SetEnvironmentVariable(t "LOBSTERAI_STOP_ATTEMPT_ID", t "$lobsterInstallerAttemptId")i'
+  ; Same two selectors as the kill loop above, or this dump answers "who is
+  ; holding the directory?" with the wrong list: a survivor that only the
+  ; path rule finds would be omitted, and the rename failure would look
+  ; unexplained while the log claims nothing was left.
+  System::Call 'Kernel32::SetEnvironmentVariable(t "LOBSTERAI_INSTALL_ROOT", t "$INSTDIR")i'
+  System::Call 'Kernel32::SetEnvironmentVariable(t "LOBSTERAI_INSTALLER_PID", t "$lobsterInstallerPid")i'
   Push '"$lobsterTrustedPowerShellPath" -NoProfile -NonInteractive -Command "\
     $$ts = Get-Date -Format \"yyyy-MM-dd HH:mm:ss\";\
     $$names = @(\"${PRODUCT_FILENAME}\");\
     $$patterns = @(\"*${PRODUCT_FILENAME}*\");\
+    $$root = $$env:LOBSTERAI_INSTALL_ROOT;\
+    $$installerPid = -1;\
+    if ($$env:LOBSTERAI_INSTALLER_PID) { try { $$installerPid = [int]$$env:LOBSTERAI_INSTALLER_PID } catch { $$installerPid = -1 } };\
     if (\"${PRODUCT_FILENAME}\" -ne \"NextWork Test\") { $$names += \"NextClaw\"; $$patterns += \"*NextClaw*\" };\
     $$procs = @();\
     foreach ($$name in $$names) { $$procs += Get-Process -Name $$name -ErrorAction SilentlyContinue };\
     $$procs += Get-Process node -ErrorAction SilentlyContinue | Where-Object { $$path = $$_.Path; $$patterns | Where-Object { $$path -like $$_ } };\
+    if ($$root) { $$procs += Get-Process -ErrorAction SilentlyContinue | Where-Object { try { $$exe = $$_.Path } catch { $$exe = $$null }; $$exe -and $$exe.StartsWith($$root, \"OrdinalIgnoreCase\") -and $$_.Id -ne $$installerPid } };\
+    $$procs = @($$procs | Sort-Object -Property Id -Unique);\
     foreach ($$p in $$procs) {\
       $$fp = \"unknown\";\
       try { if ($$p.Path) { $$fp = $$p.Path } } catch { };\
@@ -612,6 +658,8 @@ FunctionEnd
   Pop $1
   System::Call 'Kernel32::SetEnvironmentVariable(t "LOBSTERAI_STOP_LOG_PATH", t "")i'
   System::Call 'Kernel32::SetEnvironmentVariable(t "LOBSTERAI_STOP_ATTEMPT_ID", t "")i'
+  System::Call 'Kernel32::SetEnvironmentVariable(t "LOBSTERAI_INSTALL_ROOT", t "")i'
+  System::Call 'Kernel32::SetEnvironmentVariable(t "LOBSTERAI_INSTALLER_PID", t "")i'
   FileOpen $9 "$nextworkAppDataDir\install-timing.log" a
   FileSeek $9 0 END
   !insertmacro GetTimestamp $8
@@ -702,9 +750,21 @@ FunctionEnd
   !insertmacro ResolveTrustedPowerShell
   StrCmp $lobsterTrustedPowerShellPath "" LobsterHeartbeatSkip
   LobsterHeartbeatLaunch:
+  ; The watcher lives for the whole install, and NSIS Exec passes no working
+  ; directory (CreateProcessW lpCurrentDirectory = NULL), so the child inherits
+  ; THIS process's CWD. The in-app updater launches the installer from the
+  ; installed app, so that CWD is the install directory itself -- and Windows
+  ; refuses to rename a directory that is any process's current directory
+  ; (MoveFileW -> ERROR_SHARING_VIOLATION 32). A live watcher sitting in the
+  ; install directory therefore makes the old-install rename fail for the
+  ; entire install, which is what pushed updates onto the slow legacy
+  ; uninstaller fallback. Park our CWD outside the install tree first; the
+  ; watcher also re-parks itself as its first statement (belt and braces, in
+  ; case a later SetOutPath moves this process back).
+  System::Call 'kernel32::SetCurrentDirectoryW(w "$TEMP")i'
   System::Call 'Kernel32::SetEnvironmentVariable(t "LOBSTERAI_NIS_HEARTBEAT", t "$lobsterHeartbeatPath")i'
   System::Call 'Kernel32::SetEnvironmentVariable(t "LOBSTERAI_NIS_WATCHER_PID", t "$lobsterInstallerPid")i'
-  Exec '"$lobsterTrustedPowerShellPath" -NoProfile -NonInteractive -WindowStyle Hidden -Command "$$start = Get-Date; $$t = Get-Date -Format \"yyyy-MM-dd HH:mm:ss\"; Add-Content -LiteralPath $$env:LOBSTERAI_NIS_HEARTBEAT -Value \"$$t phase=heartbeat-started watcher_pid=$$env:LOBSTERAI_NIS_WATCHER_PID\" -ErrorAction SilentlyContinue; $$pidInt = [int]$$env:LOBSTERAI_NIS_WATCHER_PID; while ($$true) { Start-Sleep -Milliseconds 500; try { $$proc = Get-Process -Id $$pidInt -ErrorAction Stop } catch { $$proc = $$null }; if (-not $$proc) { $$t = Get-Date -Format \"yyyy-MM-dd HH:mm:ss\"; $$elapsed = [int]((Get-Date) - $$start).TotalMilliseconds; Add-Content -LiteralPath $$env:LOBSTERAI_NIS_HEARTBEAT -Value \"$$t phase=installer-gone elapsed_ms=$$elapsed\" -ErrorAction SilentlyContinue; exit 0 }; $$t = Get-Date -Format \"yyyy-MM-dd HH:mm:ss\"; Add-Content -LiteralPath $$env:LOBSTERAI_NIS_HEARTBEAT -Value \"$$t phase=alive\" -ErrorAction SilentlyContinue }"'
+  Exec '"$lobsterTrustedPowerShellPath" -NoProfile -NonInteractive -WindowStyle Hidden -Command "Set-Location $$env:TEMP; $$start = Get-Date; $$t = Get-Date -Format \"yyyy-MM-dd HH:mm:ss\"; Add-Content -LiteralPath $$env:LOBSTERAI_NIS_HEARTBEAT -Value \"$$t phase=heartbeat-started watcher_pid=$$env:LOBSTERAI_NIS_WATCHER_PID\" -ErrorAction SilentlyContinue; $$pidInt = [int]$$env:LOBSTERAI_NIS_WATCHER_PID; while ($$true) { Start-Sleep -Milliseconds 500; try { $$proc = Get-Process -Id $$pidInt -ErrorAction Stop } catch { $$proc = $$null }; if (-not $$proc) { $$t = Get-Date -Format \"yyyy-MM-dd HH:mm:ss\"; $$elapsed = [int]((Get-Date) - $$start).TotalMilliseconds; Add-Content -LiteralPath $$env:LOBSTERAI_NIS_HEARTBEAT -Value \"$$t phase=installer-gone elapsed_ms=$$elapsed\" -ErrorAction SilentlyContinue; exit 0 }; $$t = Get-Date -Format \"yyyy-MM-dd HH:mm:ss\"; Add-Content -LiteralPath $$env:LOBSTERAI_NIS_HEARTBEAT -Value \"$$t phase=alive\" -ErrorAction SilentlyContinue }"'
   System::Call 'Kernel32::SetEnvironmentVariable(t "LOBSTERAI_NIS_HEARTBEAT", t "")i'
   System::Call 'Kernel32::SetEnvironmentVariable(t "LOBSTERAI_NIS_WATCHER_PID", t "")i'
   LobsterHeartbeatSkip:
@@ -1764,10 +1824,24 @@ ${If} ${Silent}
     InitPluginsDir
     SetOutPath "$PLUGINSDIR"
 
+    ; Windows refuses MoveFileW on a directory that is ANY process's current
+    ; directory (ERROR_SHARING_VIOLATION 32), and an in-app update starts this
+    ; installer from the very app being replaced -- launched from a desktop
+    ; shortcut, so its CWD is the install directory. Park this process outside
+    ; the tree before the rename below decides anything; every path here is
+    ; absolute, so the CWD is not read again. (This complements the park in
+    ; lobsterExecHiddenProcess, which covers the helpers this installer spawns.)
+    ; $lobsterOldInstallParkedDirectory is logged with the rename start, so a
+    ; future field failure can be told apart: a value still inside the install
+    ; tree means this park did not take, one outside it means the lock belongs
+    ; to some other process and the survivor dump is where to look.
+    System::Call 'kernel32::SetCurrentDirectoryW(w "$TEMP")i'
+    GetFullPathName $lobsterOldInstallParkedDirectory "."
+
     FileOpen $9 "$nextworkAppDataDir\install-timing.log" a
     FileSeek $9 0 END
     !insertmacro GetTimestamp $8
-    FileWrite $9 "$8 phase=old-install-rename-start attempt_id=$lobsterInstallerAttemptId instdir=$lobsterOldInstallOriginalPath registered_instdir=$lobsterOldInstallRegisteredPath current_directory=$lobsterOldInstallCurrentDirectory install_mode=$installMode$\r$\n"
+    FileWrite $9 "$8 phase=old-install-rename-start attempt_id=$lobsterInstallerAttemptId instdir=$lobsterOldInstallOriginalPath registered_instdir=$lobsterOldInstallRegisteredPath current_directory=$lobsterOldInstallCurrentDirectory current_directory_after_park=$lobsterOldInstallParkedDirectory install_mode=$installMode$\r$\n"
     FileClose $9
 
     StrCpy $lobsterOldInstallRenameReason "registered-install-missing"
@@ -1829,10 +1903,18 @@ ${If} ${Silent}
       !insertmacro GetTimestamp $8
       FileWrite $9 "$8 phase=old-install-rename-attempt attempt_id=$lobsterInstallerAttemptId attempt=$lobsterOldInstallRenameAttempts result=failed win32_error=$lobsterOldInstallRenameError$\r$\n"
       FileClose $9
-      IntCmp $lobsterOldInstallRenameAttempts 3 OldInstallRenameComplete OldInstallRenameRetry OldInstallRenameComplete
+      ; ERROR_SHARING_VIOLATION here means a live process still has the install
+      ; tree as its working directory (Windows refuses to rename a directory
+      ; that is anybody's CWD). Parking our own CWD outside the tree again is
+      ; cheap, and the longer window below covers the last stragglers being
+      ; killed off or released by antivirus scanning -- the previous 3 x 250ms
+      ; gave up after half a second and handed the user a multi-minute legacy
+      ; uninstall that then failed the upgrade outright.
+      System::Call 'kernel32::SetCurrentDirectoryW(w "$TEMP")i'
+      IntCmp $lobsterOldInstallRenameAttempts 10 OldInstallRenameComplete OldInstallRenameRetry OldInstallRenameComplete
 
     OldInstallRenameRetry:
-      Sleep 250
+      Sleep 500
       Goto OldInstallRenameAttempt
 
     OldInstallRenameVerificationFailed:
