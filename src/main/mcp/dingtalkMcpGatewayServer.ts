@@ -556,14 +556,22 @@ const server = new McpServer({ name: 'dingtalk-mcp-gateway', version: '1.0.0' })
 const PRIORITY_TOOLS = [
   'send_direct_message_as_user', 'send_message_as_user', 'send_personal_message',
   'search_groups_by_keyword', 'search_messages_by_keyword',
+  // enterprise_person_search 是 ai-search server 上真正的「按姓名/部门/职位/工号/
+  // 手机号找人」工具，返回 result[].openDingTalkId —— 也就是发私聊要填的
+  // receiverOpenDingTalkId 的唯一来路（已实测 tools/list + tools/call 双向验证）。
+  // 这里原先是 search_user_by_key_word / search_contact_by_key_word /
+  // search_user_by_mobile 三个名字，mcp-gw 上都不存在，于是「找人」这一档的优先
+  // 排序从未生效、ai-search 也从未被排到前面；注释原本就写着要保「找人」，
+  // 补上真名才兑现。旧名保留无害（仅做字符串比较）。
+  'enterprise_person_search',
   'search_user_by_key_word', 'search_contact_by_key_word', 'search_user_by_mobile',
   'get_user_todos_in_current_org', 'create_personal_todo', 'get_my_todo_list',
 ];
 
 server.registerTool('dingtalk_list_servers', {
-  description: 'Find which DingTalk mcp-gw server exposes the capability you need. PREFER passing query (keyword like 考勤/attendance/todo/日程/发消息): you then get ONLY the matching servers and tools with FULL descriptions. Without query it enumerates all 28 servers (name + truncated description) — large, so use it only when you genuinely have no keyword yet. If a query returns nothing, the capability is NOT in the gateway: do NOT retry other keywords or re-list, tell the user plainly instead. Then call dingtalk_get_tool_schema(server, tool) for the inputSchema BEFORE constructing args. Cached for the process lifetime.',
+  description: 'Find which DingTalk mcp-gw server exposes the capability you need. PREFER passing query (keyword like 考勤/attendance/todo/日程/发消息/找人): you then get ONLY the matching servers and tools with FULL descriptions. LOOKING FOR A PERSON BY NAME (to DM them or check their profile/position/job number/phone)? Stop hunting: it is enterprise_person_search on server ai-search, and its result carries the openDingTalkId that send_personal_message needs as receiverOpenDingTalkId. Searching 通讯录 / 联系人 / contact will NOT match it — that tool is named person_search and described as 企业内找人 — so an empty result there does not mean the capability is missing. Without query it enumerates all 28 servers (name + truncated description) — large, so use it only when you genuinely have no keyword yet. If a query returns nothing, the capability is NOT in the gateway: do NOT retry other keywords or re-list, tell the user plainly instead. Then call dingtalk_get_tool_schema(server, tool) for the inputSchema BEFORE constructing args. Cached for the process lifetime.',
   inputSchema: {
-    query: z.string().optional().describe('Optional keyword, Chinese or English (e.g. 考勤, attendance, todo, 日程, 发消息, contact). Case-insensitive substring match over tool names and descriptions. Omit only when you have no keyword to try.'),
+    query: z.string().optional().describe('Optional keyword, Chinese or English (e.g. 考勤, attendance, todo, 日程, 发消息, 找人, 姓名, 联系人). Case-insensitive substring match over tool names and descriptions. Note: to find a person by name use 找人/姓名 (server ai-search, tool enterprise_person_search) — 通讯录/联系人/contact match only directory-ADMIN tools like tag and join-request management, never the person search. Omit only when you have no keyword to try.'),
   },
 }, async ({ query }) => {
   // Probe all servers IN PARALLEL (28 concurrent HTTPS calls ≈ 1–3s) rather

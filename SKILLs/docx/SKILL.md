@@ -20,6 +20,9 @@ Use "Text extraction" or "Raw XML access" sections below
 Use "Creating a new Word document" workflow
 
 ### Editing Existing Document
+- **A document you generated earlier in this same task**
+  Do NOT reopen it as raw XML. Change the docx-js source and re-export with `Packer.toBuffer()`.
+
 - **Your own document + simple changes**
   Use "Basic OOXML editing" workflow
 
@@ -56,10 +59,18 @@ You need raw XML access for: comments, complex formatting, document structure, e
 
 When creating a new Word document from scratch, use **docx-js**, which allows you to create Word documents using JavaScript/TypeScript.
 
+**NEVER assemble `word/document.xml` by hand, by string concatenation, or by templating.**
+A single malformed element - most often a bare numeric tag such as `<0/>` emitted from a
+chapter loop - makes the whole file unopenable: Word, the in-app preview and every XML
+parser reject it with `StartTag: invalid element name`. docx-js emits well-formed
+`w:`-namespaced XML for you, and there is no case where writing that XML yourself is
+needed to create a new document.
+
 ### Workflow
 1. **MANDATORY - READ ENTIRE FILE**: Read [`docx-js.md`](docx-js.md) (~500 lines) completely from start to finish. **NEVER set any range limits when reading this file.** Read the full file content for detailed syntax, critical formatting rules, and best practices before proceeding with document creation.
 2. Create a JavaScript/TypeScript file using Document, Paragraph, TextRun components (You can assume all dependencies are installed, but if not, refer to the dependencies section below)
 3. Export as .docx using Packer.toBuffer()
+4. **MANDATORY - validate the file before reporting it** (see "Validating the output"). A document that fails validation is not a deliverable - fix the generator and re-export.
 
 ## Editing an existing Word document
 
@@ -70,6 +81,11 @@ When editing an existing Word document, use the **Document library** (a Python l
 2. Unpack the document: `python ooxml/scripts/unpack.py <office_file> <output_directory>`
 3. Create and run a Python script using the Document library (see "Document Library" section in ooxml.md)
 4. Pack the final document: `python ooxml/scripts/pack.py <input_directory> <office_file>`
+5. **MANDATORY - validate the file before reporting it** (see "Validating the output").
+
+**CRITICAL**: when editing XML directly, only modify elements that already exist. Never
+emit a bare numeric tag or a tag without a namespace prefix - `<0/>` and the like are
+invalid XML and corrupt the entire document.
 
 The Document library provides both high-level methods for common operations and direct DOM access for complex scenarios.
 
@@ -153,6 +169,23 @@ Example - Changing "30 days" to "60 days" in a sentence:
      ```
    - Check that no unintended changes were introduced
 
+
+## Validating the output
+
+Every .docx you produce - newly created or edited - must parse before you report it as
+finished. This is what catches hand-editing mistakes (invalid element names, unclosed tags)
+that otherwise produce a file Word cannot open:
+
+```bash
+python -c "import sys,zipfile,xml.dom.minidom as m;z=zipfile.ZipFile(sys.argv[1]);[m.parse(z.open(n)) for n in z.namelist() if n.endswith('.xml')];print('OK')" output.docx
+```
+
+Replace `output.docx` with the real path. The command prints `OK` when every XML part in
+the package is well-formed; anything else is a parse error naming the offending part - fix
+the source and re-generate.
+
+A document that fails this check is not a deliverable. Never report a .docx as ready, and
+never describe its contents as finished, when this check has not passed.
 
 ## Converting Documents to Images
 

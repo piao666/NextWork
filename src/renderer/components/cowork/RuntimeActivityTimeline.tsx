@@ -113,9 +113,23 @@ const RuntimeActivityTimeline: React.FC<{
   const failedSubagents = subagents.filter(subagent => (
     subagent.status === 'error' && subagent.createdAt >= runStartedAt
   ));
+  // 未完成时显示**本轮从开始到现在**的总时长，不是「停留在当前阶段的时长」。
+  //
+  // 原来未完成走 `now - latestEntry.timestamp`：每来一个新的阶段事件就归零重算。
+  // 可流式吐字**不推**阶段事件，于是一轮里只要模型在连续生成，这个数字就只涨不
+  // 归零。2026-09-28 用户对着「模型仍在响应，请耐心等待... 2m 1s」问「这块很慢
+  // 大概一分多钟」，又怀疑「人家返回了，结果我们一直保持了一个状态？」—— 那个
+  // 2m1s 既不是本轮总时长（那一轮实际跑了 4 分钟，10 次工具循环），也不是真的卡
+  // 了 2 分钟，只是「当前阶段」的停留时长，语义和用户的直觉对不上，反而把人引向
+  // 「是不是卡住了」。
+  //
+  // 总时长只增不减，配上状态文案（已取回 N 项结果，正在组织回答…）才答得出
+  // 「这轮到底跑到哪了」。完成态仍然用终态事件时间减去起点，**不要在完成态改用它
+  // 的 now**：完成时上面那个 interval 已经停了，now 会冻在最后一次 tick 上，不再
+  // 等于终态时刻（历史轮就是这么拿到「已完成 · Xs」的）。
   const durationMs = isFinished
     ? Math.max(0, latestEntry.timestamp - runStartedAt)
-    : Math.max(0, now - latestEntry.timestamp);
+    : Math.max(0, now - runStartedAt);
   const displayDurationMs = runningSubagents.length > 0
     ? Math.max(0, now - Math.min(...runningSubagents.map(subagent => subagent.createdAt)))
     : durationMs;

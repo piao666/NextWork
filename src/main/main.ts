@@ -4409,10 +4409,18 @@ const bindCoworkRuntimeForwarder = (): void => {
       // seq=21/22、32/33、45/46、49/50 四对，**每对相隔仅 4~6ms**：
       //   - 第一条来自 openclawRuntimeAdapter 的 surfaceCronRunFailureMessage
       //    （addMessage 之后紧跟 emit('message') 和 emit('error')），
-      //     形态上是带 errorDetail 的那条；
+      //     形态上只有 `{ error }`；
       //   - 第二条就是这里落下的 —— emit('error') 同步回调进来，兜底去重失效，
-      //     于是又写了一条只有 `{ error }` 的。同一失败在界面上落两遍。
+      //     于是又写了一条。同一失败在界面上落两遍。
       // 用户 2026-09-28 报的就是这个「每条错误落两遍」。
+      //
+      // ⚠️ 上面「谁带 errorDetail」这层，同一天下午在 f1195055 的 cron 轮上又出了
+      // 一组变体（seq 145/147，**相隔 14.3 秒**、中间还夹着一条 assistant 消息 146），
+      // 那一组的形态与这里相反：**先落的那条（145，surfaceCronRunFailureMessage）
+      // 只有 `{ error }`，后落的（147，handleChatError）才带 errorDetail**。
+      // 两条出口的原文形态不同、谁先到也不固定，所以只在 openclawRuntimeAdapter
+      // 内部两两去重就够，这里的判据必须**只比归类后的文案**（下面就是），
+      // 拿引擎原文去比必然失灵。
       //
       // openclawRuntimeAdapter 那边 2026-09-27 已经因为同一个坑修过一次
       //（surfaceCronRunFailureMessage 的去重从 getRecentConversationMessages 换成

@@ -335,6 +335,17 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
   };
 
   const handleSubmit = async () => {
+    // 每题必答是主进程（resolveNativeQuestion）与引擎（question-manager 的
+    // validateAnswers）共同的硬约束：只要有一题没答案，整单就会被拒，用户那边只
+    // 看到一句「提交失败，请重试」，不知道差在哪。所以先在本地自查一次，把漏答的
+    // 题当成用户可见的提示，并把用户带到那一题上。
+    const firstUnanswered = questions.findIndex((_, index) => !hasAnswer(index));
+    if (firstUnanswered >= 0) {
+      setSubmitError(i18nService.t('coworkQuestionWizardUnansweredHint'));
+      goToStep(firstUnanswered);
+      return;
+    }
+
     const finalAnswers = { ...answers };
     Object.entries(otherInputs).forEach(([index, otherValue]) => {
       const question = questions[Number(index)];
@@ -392,7 +403,15 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
     }
   };
 
-  /** 跳过当前问题：还有下一题就去下一题，最后一题直接交已有答案。 */
+  /**
+   * 跳过当前问题：还有下一题就去下一题，最后一题按已有答案交卷。
+   *
+   * 「按已有答案交卷」只在每题都有答案时才成立 —— 主进程和引擎都要求每题有非空
+   * 答案（缺一题就是 invalidAnswer），缺答案的提交必然被拒。以前这里直接走提交，
+   * 于是「跳过最后一题」永远换来一句「提交失败，请重试」，卡片还留在原地，用户
+   * 既不知道差在哪，也以为卡片坏了。现在如实提示并把用户带回第一个没答的题；
+   * 真想结束本轮的出口是右上角的关闭（等同放弃这次提问）。
+   */
   const handleSkip = () => {
     setSubmitError(null);
     if (isLastStep) {

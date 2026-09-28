@@ -8677,7 +8677,34 @@ this.logAssistantModelLabel(
         fallbackModelRef = '';
       }
     }
-    return buildOpenClawRuntimeErrorDetail(rawErrorMessage, displayMessage, metadata, {
+
+    // 翻案之后，技术摘要（错误条副标题那行 `模型 | 错误描述`）也要跟着换成
+    // **上游那句原文** —— 只改主文案会留下这个现场（2026-09-28 15:59 用户截图）：
+    //   第一行「当前内容未通过模型服务的安全审核，请调整内容后重试。」（翻案结果）
+    //   第二行「deepseek-v4-flash-0731 | LLM 请求失败: provider rejected the request
+    //          schema or tool payload.」（引擎合成的模板）
+    // 两句并排是**互相矛盾**的：一个说内容有问题，一个说请求格式有问题。副标题的
+    // 原料是 detailRawErrorMessage（引擎原文），而引擎那条 400 的原文里上游一个字
+    // 都没剩（推导见 resolveOpenClawRuntimeError 里翻案那段注释）。既然引擎原文对
+    // 用户毫无用处、还会把人带偏，这里换成 token proxy 抓到的上游原文 ——
+    // `<400> ***.***.DataInspectionFailed: Input text data may contain inappropriate
+    // content.`，它才解释得通「为什么被拦」。
+    //
+    // 判据用「**已经翻案成功的文案**」而不是在这里重新分类：分类结果就是
+    // displayMessage，整张规则表里只有 ContentFiltered 这一个文案需要换原料，
+    // 其余错误照旧用引擎原文（那才是诊断要看的真东西）。再带一次 peek 是为了
+    // 兜住另一条路：ERROR_RULES 里的 ContentFiltered **宽规则**命中了上游原文的
+    // 场合，proxy 里未必有这次失败的证据，那就别拿一条不相关的证据去替换。
+    //
+    // 截 300 字符：证据本体是整段 JSON（proxy 侧按日志上限截到 2000），原样铺在
+    // 副标题上太长；这里要的只是那句能读懂判词的文本。
+    let detailRawErrorMessage = rawErrorMessage;
+    if (displayMessage === resolveCoworkErrorCopy(CoworkErrorI18nKey.ContentFiltered)) {
+      const rejected = peekRecentOpenClawTokenProxyContentInspectionError();
+      if (rejected) detailRawErrorMessage = rejected.message.slice(0, 300);
+    }
+
+    return buildOpenClawRuntimeErrorDetail(detailRawErrorMessage, displayMessage, metadata, {
       fallbackModelRef: fallbackModelRef || undefined,
       resolveModelSource: resolveModelSourceForOpenClawProvider,
     });
@@ -9907,7 +9934,27 @@ this.logAssistantModelLabel(
       params = { id: pending.requestId, cancel: true };
     }
 
-    await client.request(OpenClawGatewayMethod.QuestionResolve, params);
+    try {
+      await client.request(OpenClawGatewayMethod.QuestionResolve, params);
+    } catch (error) {
+      // 引擎侧这道提问已经不在了：超时（expired）、被别处取消（cancelled），或引擎
+      // 重启后 manager 换了新记录。此时卡片上任何回执都送不出去，而渲染层只有在
+      // 收到成功回执时才会把卡片撤下 —— 于是卡片永久挂在输入框上，用户看到的是
+      // 「关不掉」。按「已结算」处理：清掉本地挂起、通知界面收卡片。
+      // 网络类失败不在此列（网关掉线等），照旧抛出去，卡片留着让用户重试。
+      const message = error instanceof Error ? error.message : String(error ?? '');
+      const code = isRecord(error) && typeof error.code === 'string' ? error.code : '';
+      const alreadySettled = /was not found|is already (answered|cancelled|expired)|QUESTION_NOT_FOUND|ALREADY_TERMINAL/i
+        .test(`${code} ${message}`);
+      if (!alreadySettled) {
+        throw error;
+      }
+      console.warn(
+        '[OpenClawRuntime] native question was already settled engine-side; dropping the local card.',
+        `Request ${pending.requestId}.`,
+        `Reason ${message || code}.`,
+      );
+    }
     this.handleNativeQuestionResolved({ id: pending.requestId });
   }
 
@@ -10478,17 +10525,27 @@ this.logAssistantModelLabel(
     // 交给归类器即可 —— 新增的「模型运行时世代被取代」规则在 main 侧同样生效。
     const resolvedError = resolveOpenClawRuntimeError(rawError);
 
-    // 尾部已经挂着同一条错误就不再补 —— 与 lifecycle 兜底路径共存时的去重。
-    // 比的是**落库后的 content**（归类文案，实际就是个 i18n key），不是引擎原文：
-    // 拿 rawError 去比永远不相等，去重形同虚设。2026-09-27 实测同一个失败落了两条
-    // 一模一样的 `coworkErrorRuntimeReloaded` 错误消息，就是这里比错了对象。
+    // 尾部已经挂着同一条错误就不再补 —— 与其它错误出口共存时的去重。
+    // 比的是**落库后的 content**（归类文案），不是引擎原文：拿 rawError 去比永远
+    // 不相等，去重形同虚设。2026-09-27 实测同一个失败落了两条一模一样的
+    // `coworkErrorRuntimeReloaded` 错误消息，就是这里比错了对象。
     //
     // 读的必须是**含 system 行**的尾部：原先用 getRecentConversationMessages，
     // 它的 SQL 写死 `type IN ('user','assistant')`（那是给 ChannelSync 比对网关
     // user/assistant 窗口用的，不能改），于是 `last.type === 'system'` 永远为假，
     // 这个去重从写下的那天起就没生效过。
-    const last = this.store.getRecentSessionMessages(sessionId, 1)[0];
-    if (last && last.type === 'system' && last.content.trim() === resolvedError.message) return;
+    //
+    // ⚠️ 2026-09-28 从「只看最后一条」放宽成「最近 5 条里找」。只看尾条挡不住
+    // 真正的对手：同一次失败的另一个出口是 handleChatError（chat.error 终态，
+    // 比 cron 终态晚十几秒），而两条之间**还会插进别的消息**。实机 15:59 那次
+    // 排列是 seq 145(system 错误) / 146(assistant「The agent run failed before
+    // producing a reply.」) / 147(同一条错误，来自 handleChatError)，尾条永远是
+    // 146，`last.type === 'system'` 为假 —— 这条去重整个没起作用，用户读到两遍。
+    // 两边都放宽之后，谁先落到都挡得住（另一个出口那条已同步加了同样的判据）。
+    const alreadySurfaced = this.store.getRecentSessionMessages(sessionId, 5).some(
+      (message) => message.type === 'system' && message.content.trim() === resolvedError.message,
+    );
+    if (alreadySurfaced) return;
 
     const errorMsg = this.store.addMessage(sessionId, {
       type: 'system',
@@ -14295,17 +14352,64 @@ this.logAssistantModelLabel(
     }
     this.clearContextMaintenanceState(sessionId, turn, 'chat error');
     this.store.updateSession(sessionId, { status: 'error' });
-    // Persist error message to SQLite so it survives session switches
-    const errorMsg = this.store.addMessage(sessionId, {
-      type: 'system',
-      content: errorMessage,
-      metadata: buildRuntimeErrorMetadata({
-        ...resolvedError,
-        message: errorMessage, ...(errorDetail ? { errorDetail } : {}),
-      }),
-    });
-    this.emit('message', sessionId, errorMsg);
-    this.emit('error', sessionId, errorMessage);
+
+    // 落库之前先看这条错误**是不是已经有人落过了**。
+    //
+    // 同一次 run 的失败会从两条出口各来一遍，中间隔十几秒：
+    //   1. cron 终态 —— surfaceCronRunFailureMessage（引擎的 cron 事件先到）；
+    //   2. 本函数 —— chat.error 终态（引擎过一会儿才补发 chat 事件）。
+    // 2026-09-28 15:59 实机（会话 f1195055，定时任务「科技早报」）：
+    //   15:59:37.963 → seq 145，(system)「当前内容未通过模型服务的安全审核…」，
+    //                  metadata 只有 `{error}`；
+    //   15:59:52.225 → seq 147，**同一句话**，这次带 errorDetail。
+    // 用户在错误条上把同一句话读了两遍（截图里那两行就是这么来的）。
+    //
+    // ⚠️ 不能照抄 surfaceCronRunFailureMessage 的「只看最后一条」：这两条之间还
+    // 插着一条 assistant 消息（seq 146「The agent run failed before producing a
+    // reply.」，chat.final 兜底落的），尾条永远是它，比不中。所以取最近 5 条找。
+    //
+    // 比的是**归类后的文案**（errorMessage），不是引擎原文 —— 两条出口拿到的原文
+    // 形态本来就不同（cron 终态只给一个 error 字符串、这条带完整 errorDetail），
+    // 拿原文比永远不相等，去重会形同虚设。这是 2026-09-27
+    // surfaceCronRunFailureMessage 踩过的坑（注释见该函数），别在这里重犯。
+    const recentSystemMessages = this.store.getRecentSessionMessages(sessionId, 5);
+    const alreadySurfaced = recentSystemMessages.find(
+      (message) => message.type === 'system' && message.content.trim() === errorMessage.trim(),
+    );
+
+    if (alreadySurfaced) {
+      // 已经有同文案的错误条：**不再新增一条**，只把这次才拿到的技术详情补上去
+      //（cron 终态那条只有 `{error}`，provider / model / failoverReason 全在这次的
+      // errorDetail 里，补上用户点「技术详情」才看得到东西）。
+      // 合并而不是覆盖：updateMessage 是**整体替换** metadata 的，直接塞新的会把
+      // 原有的 error 字段冲掉。
+      if (errorDetail) {
+        const mergedMetadata: CoworkMessageMetadata = {
+          ...(isRecord(alreadySurfaced.metadata) ? alreadySurfaced.metadata : {}),
+          ...buildRuntimeErrorMetadata({
+            ...resolvedError,
+            message: errorMessage, ...(errorDetail ? { errorDetail } : {}),
+          }),
+        };
+        this.store.updateMessage(sessionId, alreadySurfaced.id, { metadata: mergedMetadata });
+        this.emit('messageUpdate', sessionId, alreadySurfaced.id, alreadySurfaced.content, mergedMetadata);
+      }
+    } else {
+      // Persist error message to SQLite so it survives session switches
+      const errorMsg = this.store.addMessage(sessionId, {
+        type: 'system',
+        content: errorMessage,
+        metadata: buildRuntimeErrorMetadata({
+          ...resolvedError,
+          message: errorMessage, ...(errorDetail ? { errorDetail } : {}),
+        }),
+      });
+      this.emit('message', sessionId, errorMsg);
+      this.emit('error', sessionId, errorMessage);
+    }
+
+    // ⚠️ 收尾一律照做，**不要因为上面去重命中就提前 return**：cleanupSessionTurn
+    // 与 rejectTurn 缺了会让这一轮永远不结算（会话卡在 running、后续消息发不出去）。
     this.cleanupSessionTurn(sessionId);
     this.rejectTurn(sessionId, new Error(errorMessage));
     void this.syncSessionHistoryFromGateway(sessionId, erroredSessionKey);

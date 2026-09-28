@@ -1599,6 +1599,11 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkActivityStepRunFailed: '运行校验 {target} 失败',
     coworkContextMaintenanceRunning: '正在整理上下文...',
     coworkModelResponseWaitingLong: '模型仍在响应，请耐心等待…',
+    // 长等待超过 30 秒、且本轮已经调过工具时改说这句，把「已取回多少项结果」
+    // 摆出来（{count} 由调用方 replace）。用词刻意中性：工具不止检索，还有
+    // 读写文件、跑命令，说「资料」会窄。0 项时仍走上面那句
+    // coworkModelResponseWaitingLong，见 getStreamingActivityStatusText。
+    coworkModelResponseWaitingLongWithProgress: '已取回 {count} 项结果，正在组织回答…',
     coworkToolNoErrorDetail: '执行失败（无详细错误输出）',
     coworkToolOutputLine: '行',
     coworkToolOutputLines: '行',
@@ -1651,6 +1656,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkQuestionWizardSubmit: '提交',
     coworkQuestionWizardSubmitting: '提交中…',
     coworkQuestionWizardSubmitFailed: '提交失败，请重试。',
+    coworkQuestionWizardUnansweredHint: '还有题目未作答，请作答后再提交；想直接结束本轮，点右上角关闭。',
     coworkQuestionWizardOther: '其他',
     coworkQuestionWizardAnswer: '回答',
     coworkQuestionWizardOtherPlaceholder: '请输入自定义答案',
@@ -5666,6 +5672,10 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkActivityStepRunFailed: 'Validation {target} failed',
     coworkContextMaintenanceRunning: 'Organizing context...',
     coworkModelResponseWaitingLong: 'The model is still responding. This may take a little longer…',
+    // Long-wait variant used once the turn has actually gathered tool results;
+    // see the zh entry for why the wording stays neutral. {count} is replaced
+    // by the caller. Falls back to the key above when nothing was gathered yet.
+    coworkModelResponseWaitingLongWithProgress: 'Gathered {count} result(s), composing the answer…',
     coworkToolNoErrorDetail: 'Failed (no error details)',
     coworkToolOutputLine: 'line',
     coworkToolOutputLines: 'lines',
@@ -5721,6 +5731,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkQuestionWizardSubmit: 'Submit',
     coworkQuestionWizardSubmitting: 'Submitting…',
     coworkQuestionWizardSubmitFailed: 'Submission failed. Please try again.',
+    coworkQuestionWizardUnansweredHint: 'Some questions are still unanswered. Answer them before submitting, or close the card to end this turn.',
     coworkQuestionWizardOther: 'Other',
     coworkQuestionWizardAnswer: 'Answer',
     coworkQuestionWizardOtherPlaceholder: 'Enter a custom answer',

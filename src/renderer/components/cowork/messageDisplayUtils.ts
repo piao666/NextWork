@@ -380,6 +380,32 @@ export const getActivityStageStatusText = (
   }
 };
 
+/**
+ * 本轮**已经取回、且没失败**的工具结果数 —— 长等待文案里的「{count} 项结果」。
+ *
+ * 口径：带 toolUseId 的 tool_result，同一个 toolUseId 只算一次；失败的不算
+ *（失败不该被说成「拿到的资料」）。没有 toolUseId 的 tool_result 不计入，
+ * 宁可少算也不误算。
+ *
+ * 注意与上面 getStreamingActivityStatusText 里那个 `toolResultIds` 的区别：
+ * 那个 Set 用来判定「有没有尚未返回的 tool_use」（在途工具），所以**失败的结果
+ * 也必须计入**才算「这个工具已经回来了」，别为了复用而给它加失败过滤 ——
+ * 加了会让失败的工具永远显示成「正在执行」。两个口径不同，各算各的。
+ *
+ * 跨轮问题不存在：传进来的 messages 是**本轮**的（调用方 AssistantTurnBlock 的
+ * activityMessages 由本 turn 的 consolidatedItems 派生），不会把上一轮的算进来。
+ */
+const countGatheredToolResults = (messages: CoworkMessage[]): number => {
+  const gathered = new Set<string>();
+  for (const message of messages) {
+    if (message.type !== 'tool_result') continue;
+    if (message.metadata?.isError || message.metadata?.error) continue;
+    const id = message.metadata?.toolUseId;
+    if (typeof id === 'string' && id) gathered.add(id);
+  }
+  return gathered.size;
+};
+
 export const getStreamingActivityStatusText = (
   messages: CoworkMessage[],
   isContextMaintenance = false,
@@ -426,13 +452,37 @@ export const getStreamingActivityStatusText = (
   }
 
   const stageStatus = getActivityStageStatusText(activityStage);
-  return isLongWaiting && (
+  const isLongModelWait = isLongWaiting && (
     activityStage === CoworkActivityStage.WaitingForModel
     || activityStage === CoworkActivityStage.Thinking
     || !activityStage
-  )
-    ? i18nService.t('coworkModelResponseWaitingLong')
-    : stageStatus ?? getGenericRunningStatusText();
+  );
+
+  if (isLongModelWait) {
+    // 长等待时把「这一轮已经取回多少项结果」摆出来，别再只说「请耐心等待」。
+    //
+    // 2026-09-28 用户对着这条状态行连着问了两次：「这块很慢大概一分多钟」、
+    // 「人家返回了，结果我们一直保持了一个状态？」。实机数据（会话 f1195055
+    // 14:55 那轮）是 10 次工具循环，请求体 62KB→228KB、toolMessages 0→10，
+    // 相邻两轮间隔最长 68 秒。那 68 秒里界面一个字都没有 —— 因为模型在生成
+    // 下一轮的调用参数，不产出可见正文，而**上一轮取回的结果其实已经躺在
+    // activityMessages 里了**，只是没人把它讲出来。原文案「模型仍在响应，请
+    // 耐心等待…」字面上没说错（模型确实在响应），但信息量为零，配上右边一直
+    // 涨的秒数，读起来就是「卡死了」。
+    //
+    // 只报「已取回 N 项结果」这一个数：不报工具名、不报文件名、不报路径 ——
+    // 具体内容是上面那块可展开执行记录的职责，这条状态行的定位见
+    // getToolExecutionStatusText 的文件头注释。0 项时（纯思考、没调过工具）
+    // 退回原文案，那时确实没有进展可报。
+    const gatheredCount = countGatheredToolResults(messages);
+    if (gatheredCount > 0) {
+      return i18nService.t('coworkModelResponseWaitingLongWithProgress')
+        .replace('{count}', String(gatheredCount));
+    }
+    return i18nService.t('coworkModelResponseWaitingLong');
+  }
+
+  return stageStatus ?? getGenericRunningStatusText();
 };
 
 /**
