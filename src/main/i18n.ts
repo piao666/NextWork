@@ -212,6 +212,9 @@ browserCredentialApprovalHeader: '保存的登录信息',
       '模型流式响应一直为空：模型服务连续返回空的 SSE data 帧。请稍后重试，或检查当前模型代理配置。',
     coworkErrorUnknown: '任务执行出错，请重试。如果问题持续出现，请检查模型配置。',
     coworkErrorModelRequestFailed: '模型请求失败，请重试。如果问题持续出现，请查看技术详情或检查模型配置。',
+    // 引擎判「这一跑没有产出可见回复」（incomplete turn）。刻意不说「检查模型配置」：
+    // 这不是模型配置问题，用户该做的只是回复「继续」或把问题重发。
+    coworkErrorModelNoVisibleReply: '模型这一轮没有生成回复（思考已完成，但没有输出内容）。可以直接回复「继续」，或把问题重新发一次。',
     coworkErrorCronRunInterruptedByRestart: '应用重启导致这次任务被中断，没有产生结果。重新运行一次即可。',
     coworkErrorToolLoopBlocked: '模型重复调用了同一工具，任务已停止以避免无效循环。请重试或换一种说法。',
     coworkBtwDisconnected: 'AI 引擎连接中断，顺便问问未能完成。',
@@ -662,6 +665,8 @@ browserCredentialApprovalHeader: 'Saved login',
       'Task failed due to an unexpected error. Please retry. If the issue persists, check your model configuration.',
     coworkErrorModelRequestFailed:
       'Model request failed. Please retry. If the issue persists, review the technical details or check your model configuration.',
+    coworkErrorModelNoVisibleReply:
+      'The model finished thinking but produced no reply. Reply "continue" or resend your question to try again.',
     coworkErrorToolLoopBlocked: 'The model repeatedly called the same tool, so the task was stopped to prevent a loop. Retry or rephrase the request.',
     coworkBtwDisconnected: 'The AI engine disconnected before the BTW side question completed.',
     coworkBtwTimeout: 'The BTW side question timed out. Please try again.',
