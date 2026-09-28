@@ -29,8 +29,11 @@ import {
   type CoworkSteerRequest,
   CoworkSteerStatus,
 } from '../../shared/cowork/steer';
+import {
+  createDirectTypewriter,
+  type DirectTypewriter,
+} from '../components/cowork/directTypewriter';
 import { store } from '../store';
-import { isManualModelSelectionForSession, forgetSessionModelMode } from './modelModePreference';
 import {
   addMessage,
   addPendingSteer,
@@ -103,9 +106,12 @@ import {
   shouldReloadCurrentSessionForChange,
 } from './coworkSessionRefreshPolicy';
 import { i18nService } from './i18n';
+import { forgetSessionModelMode, isManualModelSelectionForSession } from './modelModePreference';
 import { reportOnboardingAction } from './onboardingAnalytics';
 
 const STREAM_ERROR_DUPLICATE_WINDOW_MS = 10_000;
+const ASSISTANT_PRESENTATION_MIN_TOTAL_CHARS = 80;
+const ASSISTANT_PRESENTATION_MIN_JUMP_CHARS = 24;
 const maybeHandleAuthError = (key: string | null): void => {
   if (key === CoworkErrorI18nKey.AuthInvalid || key === CoworkErrorI18nKey.OAuthInvalid) {
     void authService.forceLogout('登录已过期，请重新登录');
@@ -211,6 +217,13 @@ class CoworkService {
    */
   private pendingOptimisticUserMessages = new Map<string, Array<{ id: string; content: string }>>();
   private newUserWelcomeAnimationTimer: ReturnType<typeof setInterval> | null = null;
+  private assistantPresentationStreams = new Map<string, {
+    sessionId: string;
+    messageId: string;
+    targetContent: string;
+    metadata?: Record<string, unknown>;
+    typewriter: DirectTypewriter;
+  }>();
   private readonly btwAbortRunIds = new Set<string>();
   private readonly queuedFollowUpCoordinator = new CoworkQueuedFollowUpCoordinator({
     getState: () => store.getState(),
@@ -297,6 +310,94 @@ class CoworkService {
       return;
     }
     store.dispatch(setStreaming(isStreaming));
+  }
+
+  private assistantPresentationKey(sessionId: string, messageId: string): string {
+    return `${sessionId}:${messageId}`;
+  }
+
+  private shouldSmoothAssistantContent(
+    content: string,
+    metadata?: Record<string, unknown>,
+  ): boolean {
+    return Array.from(content).length >= ASSISTANT_PRESENTATION_MIN_TOTAL_CHARS
+      && metadata?.isThinking !== true
+      && metadata?.isCommentary !== true
+      && metadata?.isError !== true;
+  }
+
+  private startAssistantPresentation(
+    sessionId: string,
+    messageId: string,
+    initialContent: string,
+    targetContent: string,
+    metadata?: Record<string, unknown>,
+  ): void {
+    const key = this.assistantPresentationKey(sessionId, messageId);
+    this.assistantPresentationStreams.get(key)?.typewriter.stop();
+
+    const entry = {
+      sessionId,
+      messageId,
+      targetContent,
+      metadata,
+      typewriter: null as unknown as DirectTypewriter,
+    };
+    entry.typewriter = createDirectTypewriter((visibleContent) => {
+      const activeEntry = this.assistantPresentationStreams.get(key);
+      if (activeEntry !== entry) return;
+      const completed = visibleContent === entry.targetContent;
+      store.dispatch(updateMessageContent({
+        sessionId,
+        messageId,
+        content: visibleContent,
+        metadata: completed
+          ? entry.metadata
+          : { ...entry.metadata, isStreaming: true, isFinal: false },
+      }));
+      if (completed) {
+        entry.typewriter.stop();
+        this.assistantPresentationStreams.delete(key);
+      }
+    }, initialContent);
+    this.assistantPresentationStreams.set(key, entry);
+    entry.typewriter.push(targetContent);
+  }
+
+  private presentAssistantMessageUpdate(
+    sessionId: string,
+    messageId: string,
+    content: string,
+    metadata?: Record<string, unknown>,
+  ): boolean {
+    const key = this.assistantPresentationKey(sessionId, messageId);
+    const activeEntry = this.assistantPresentationStreams.get(key);
+    if (activeEntry) {
+      activeEntry.targetContent = content;
+      activeEntry.metadata = { ...activeEntry.metadata, ...metadata };
+      activeEntry.typewriter.push(content);
+      return true;
+    }
+
+    const currentMessage = store.getState().cowork.currentSession?.messages
+      .find(message => message.id === messageId);
+    if (
+      currentMessage?.type !== 'assistant'
+      || !this.shouldSmoothAssistantContent(content, { ...currentMessage.metadata, ...metadata })
+      || !content.startsWith(currentMessage.content)
+      || Array.from(content.slice(currentMessage.content.length)).length < ASSISTANT_PRESENTATION_MIN_JUMP_CHARS
+    ) {
+      return false;
+    }
+
+    this.startAssistantPresentation(
+      sessionId,
+      messageId,
+      currentMessage.content,
+      content,
+      { ...currentMessage.metadata, ...metadata },
+    );
+    return true;
   }
 
   async init(): Promise<void> {
@@ -437,6 +538,29 @@ class CoworkService {
           return;
         }
       }
+      if (
+        message.type === 'assistant'
+        && this.shouldSmoothAssistantContent(message.content, message.metadata)
+      ) {
+        const initialContent = Array.from(message.content).slice(0, 2).join('');
+        store.dispatch(addMessage({
+          sessionId,
+          beforeMessageId,
+          message: {
+            ...message,
+            content: initialContent,
+            metadata: { ...message.metadata, isStreaming: true, isFinal: false },
+          },
+        }));
+        this.startAssistantPresentation(
+          sessionId,
+          message.id,
+          initialContent,
+          message.content,
+          message.metadata,
+        );
+        return;
+      }
       store.dispatch(addMessage({ sessionId, message, beforeMessageId }));
     });
     this.streamListenerCleanups.push(messageCleanup);
@@ -475,7 +599,9 @@ class CoworkService {
           `received final message metadata for session ${sessionId}, message ${messageId}, model ${metadata.model}`,
         );
       }
-      store.dispatch(updateMessageContent({ sessionId, messageId, content, metadata }));
+      if (!this.presentAssistantMessageUpdate(sessionId, messageId, content, metadata)) {
+        store.dispatch(updateMessageContent({ sessionId, messageId, content, metadata }));
+      }
     });
     this.streamListenerCleanups.push(messageUpdateCleanup);
 
@@ -1028,6 +1154,8 @@ class CoworkService {
     this.contextUsageAutoSuppressedUntilBySessionId.clear();
     this.contextUsageBackoffUntil.clear();
     this.btwAbortRunIds.clear();
+    this.assistantPresentationStreams.forEach(entry => entry.typewriter.stop());
+    this.assistantPresentationStreams.clear();
   }
 
   async loadSessions(agentId?: string): Promise<void> {

@@ -1386,16 +1386,10 @@ body.model-dropdown-open .draggable {
   color: var(--lobster-text-secondary);
 }
 
-/* 输入框占位文案（设计稿）：PingFang SC、14px、行高 24px、#B5B5B5 → 主题 muted 文字色。
-   覆盖调用处的 text-secondary/60；text-align: justify 同设计稿，单行时浏览器本就不生效，
-   这行是多行占位，保留声明即可。不套 display: flex —— 占位要和真实输入的正文顶端对齐，
-   居中会错位。走主题变量后深浅两态自动跟随，无需再补 .dark 覆盖 */
+/* 输入框占位文案复用真实编辑区的字体、行高和内边距，确保文字与 caret 对齐。
+   此处只保留占位文案自身的字重、对齐和颜色。 */
 .cowork-prompt-placeholder {
-  font-family: 'PingFang SC', 'Hiragino Sans GB', -apple-system, BlinkMacSystemFont,
-    'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
-  font-size: 14px;
   font-weight: normal;
-  line-height: 24px;
   text-align: justify;
   letter-spacing: normal;
   color: var(--lobster-text-muted);

@@ -96,4 +96,26 @@ describe('createDirectTypewriter', () => {
     expect(frames).toEqual([]);
     typewriter.stop();
   });
+
+  it('continues from an already visible prefix', () => {
+    const frames: string[] = [];
+    const typewriter = createDirectTypewriter(visible => frames.push(visible), 'already');
+
+    typewriter.push('already visible');
+    advance(1);
+
+    expect(frames[0]).toBe('already v');
+    typewriter.stop();
+  });
+
+  it('does not split surrogate-pair characters', () => {
+    const frames: string[] = [];
+    const typewriter = createDirectTypewriter(visible => frames.push(visible));
+
+    typewriter.push('A😀B');
+    advance(1);
+
+    expect(frames[0]).toBe('A😀');
+    typewriter.stop();
+  });
 });

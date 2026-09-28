@@ -549,6 +549,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     let sawContent = false;
     let firstChunkMs: number | null = null;
     let finalized = false;
+    let completionPending = false;
     // 直连的 SSE 到达粒度很粗（首轮常常整段一起到），直接 dispatch 会让用户看到
     // "一下子就蹦出来一整个"。这里只平滑 content 的显示节奏，思考块（reasoning）
     // 仍即时渲染 —— 长思考被拖成打字机会很难受。
@@ -559,6 +560,9 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         content: visible,
         metadata: { isThinking: false, isStreaming: true, isDirect: true },
       }));
+      if (completionPending && visible === acc) {
+        finalize();
+      }
     });
 
     const noteFirstToken = () => {
@@ -571,12 +575,13 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       unsubChunk();
       unsubState();
       unsubHandoff();
+      typewriter.stop();
     };
     const finalize = (error?: string) => {
       if (finalized) return;
       finalized = true;
       cleanup();
-      // 收敛打字机：把队列里剩下的字一次性放完，否则流结束后会停在一段半截文本上。
+      // 正常完成会等打字机自然追平；错误和外部清理仍需立即停止定时器。
       typewriter.flush();
       typewriter.stop();
       dispatch(setStreaming(false));
@@ -636,7 +641,16 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         // 交给打字机放出：到达粒度由上游决定，显示节奏由这里兜住。
         typewriter.push(acc);
       }
-      if (done) finalize(error);
+      if (done) {
+        if (error) {
+          finalize(error);
+        } else {
+          completionPending = true;
+          if (typewriter.getVisibleText() === acc) {
+            finalize();
+          }
+        }
+      }
     });
     const unsubState = window.electron.cowork.direct.onStreamState(({ sessionId: sid }) => {
       if (sid === sessionId) console.debug('[CoworkDirect] state change', sid);

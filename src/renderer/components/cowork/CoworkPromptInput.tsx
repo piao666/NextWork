@@ -119,6 +119,7 @@ import { getAgentDisplayName } from '../../utils/agentDisplay';
 import { applyOptimisticGoalCommand } from '../../utils/goalCommand';
 import { resolveOpenClawModelRef, toOpenClawModelRef } from '../../utils/openclawModelRef';
 import { getCompactFolderName } from '../../utils/path';
+import { isScheduledTaskSession } from '../agentSidebar/scheduledTaskSession';
 import type { BrowserAnnotationPayload } from '../artifacts';
 import {
   ACTIVE_CONTEXT_BADGE_BUTTON_CLASS,
@@ -126,7 +127,6 @@ import {
   ACTIVE_CONTEXT_BADGE_ICON_WRAP_CLASS,
   ACTIVE_CONTEXT_BADGE_REMOVE_ICON_CLASS,
 } from '../common/activeContextBadgeStyles';
-import { isScheduledTaskSession } from '../agentSidebar/scheduledTaskSession';
 import Modal from '../common/Modal';
 import EditIcon from '../icons/EditIcon';
 import GoalIcon from '../icons/GoalIcon';
@@ -5107,6 +5107,7 @@ const effectiveModelIsAvailable = useMemo(() => (
               placeholder={voiceRecordingUiState.shouldHideInputPlaceholder ? '' : textareaPlaceholderText}
               disabled={disabled || voiceInputLocksEditing}
               className={`${textareaClass} relative z-10`}
+              placeholderClassName={textareaClass}
               wrapperClassName={wrapperClassName}
               style={{ ...style, minHeight: `${minHeight}px`, maxHeight: `${maxHeight}px` }}
               onChange={(newValue, caretOffset) => {

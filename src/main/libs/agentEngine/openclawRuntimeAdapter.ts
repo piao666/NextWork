@@ -111,6 +111,7 @@ import {
 import { getSkillCatalogRedactionLines } from '../../skills/skillCatalog';
 import type { SubagentMessageStore } from '../../subagentMessageStore';
 import type { SubagentRunStore } from '../../subagentRunStore';
+import { hasInFlightConfigSync, waitForConfigSyncSettled } from '../configSyncGate';
 import { setCoworkProxySessionId } from '../coworkOpenAICompatProxy';
 import {
   extractOpenClawAssistantStreamDelta,
@@ -147,7 +148,6 @@ import {
   stripTrailingSilentReplyTail,
   stripTrailingSilentReplyToken,
 } from '../openclawHistory';
-import { hasInFlightConfigSync, waitForConfigSyncSettled } from '../configSyncGate';
 import { buildOpenClawLocalTimeContextPrompt } from '../openclawLocalTimeContextPrompt';
 import {
   resolveOpenClawThinkingLevelForModel,
@@ -3226,6 +3226,8 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   // Keep renderer updates frequent enough to preserve a visibly smooth answer
   // stream. SQLite writes remain separately throttled at 250ms below.
   private static readonly MESSAGE_UPDATE_THROTTLE_MS = 50;
+  private static readonly FALLBACK_STREAM_INTERVAL_MS = 24;
+  private static readonly FALLBACK_STREAM_MAX_DURATION_MS = 4_500;
 
   /** Throttle state for SQLite store writes during streaming */
   private lastStoreUpdateTime: Map<string, number> = new Map();
@@ -8376,6 +8378,82 @@ this.logAssistantModelLabel(
     }
   }
 
+  /**
+   * Some provider transports buffer final-answer text until chat.final. Keep
+   * that fallback visibly progressive without changing normal live streams.
+   */
+  private async emitFallbackAssistantStream(
+    sessionId: string,
+    turn: ActiveTurn,
+    content: string,
+    timestamp?: number,
+    existingMessageId?: string | null,
+  ): Promise<void> {
+    const characters = Array.from(content);
+    if (characters.length === 0 || turn.assistantMessageId) return;
+
+    const maxChunks = Math.max(
+      1,
+      Math.floor(
+        OpenClawRuntimeAdapter.FALLBACK_STREAM_MAX_DURATION_MS
+          / OpenClawRuntimeAdapter.FALLBACK_STREAM_INTERVAL_MS,
+      ),
+    );
+    const chunkSize = Math.max(1, Math.ceil(characters.length / maxChunks));
+    const firstContent = characters.slice(0, chunkSize).join('');
+    const messageId = existingMessageId || this.store.addMessage(sessionId, {
+      type: 'assistant',
+      content: firstContent,
+      metadata: { isStreaming: true, isFinal: false, model: turn.model },
+    }, timestamp).id;
+    turn.assistantMessageId = messageId;
+    turn.currentAssistantSegmentText = firstContent;
+    turn.currentText = firstContent;
+    if (existingMessageId) {
+      this.store.updateMessage(sessionId, messageId, {
+        content: firstContent,
+        metadata: { isStreaming: true, isFinal: false, model: turn.model },
+      });
+      this.emit('messageUpdate', sessionId, messageId, firstContent, {
+        isStreaming: true,
+        isFinal: false,
+        model: turn.model,
+      });
+    } else {
+      const message = this.store.getSession(sessionId)?.messages.find(item => item.id === messageId);
+      if (message) this.emit('message', sessionId, message);
+    }
+
+    for (let offset = chunkSize; offset < characters.length; offset += chunkSize) {
+      await new Promise<void>(resolve => setTimeout(resolve, OpenClawRuntimeAdapter.FALLBACK_STREAM_INTERVAL_MS));
+      if (this.activeTurns.get(sessionId) !== turn || turn.stopRequested) return;
+      const nextContent = characters.slice(0, Math.min(offset + chunkSize, characters.length)).join('');
+      turn.currentAssistantSegmentText = nextContent;
+      turn.currentText = nextContent;
+      this.store.updateMessage(sessionId, messageId, {
+        content: nextContent,
+        metadata: { isStreaming: true, isFinal: false, model: turn.model },
+      });
+      this.emit('messageUpdate', sessionId, messageId, nextContent, {
+        isStreaming: true,
+        isFinal: false,
+        model: turn.model,
+      });
+    }
+
+    if (this.activeTurns.get(sessionId) !== turn || turn.stopRequested) return;
+    const finalMetadata = this.buildFinalAssistantMetadata(
+      sessionId,
+      messageId,
+      turn.model || this.resolveCurrentModelForSession(sessionId),
+    );
+    this.store.updateMessage(sessionId, messageId, {
+      content,
+      metadata: finalMetadata,
+    });
+    this.emit('messageUpdate', sessionId, messageId, content, finalMetadata);
+  }
+
   private resolveCurrentModelForSession(sessionId: string): string {
     const session = this.store.getSession(sessionId);
     if (session?.modelOverride) {
@@ -12228,30 +12306,52 @@ this.logAssistantModelLabel(
         this.emit('messageUpdate', sessionId, turn.assistantMessageId, persistedSegmentText, finalMetadata);
       }
     } else if (finalSegmentText) {
-      const reusedMessageId = this.reuseFinalAssistantMessage(sessionId, finalSegmentText, turn.model);
-      if (reusedMessageId) {
-        turn.assistantMessageId = reusedMessageId;
-      } else {
-        const msgTimestamp = isRecord(payload.message) && typeof (payload.message as Record<string, unknown>).timestamp === 'number'
-          ? (payload.message as Record<string, unknown>).timestamp as number : undefined;
-        const assistantMessage = this.store.addMessage(sessionId, {
-          type: 'assistant',
-          content: finalSegmentText,
-          metadata: this.buildFinalAssistantMetadata(
-            sessionId,
-            null,
-            turn.model || this.resolveCurrentModelForSession(sessionId),
-          ),
-        }, msgTimestamp);
-        this.logAssistantModelLabel(
-          'chat.final-new-message',
-          sessionId,
-          assistantMessage.id,
-          null,
-          turn.model,
+      const msgTimestamp = isRecord(payload.message) && typeof (payload.message as Record<string, unknown>).timestamp === 'number'
+        ? (payload.message as Record<string, unknown>).timestamp as number : undefined;
+      const shouldUseFallbackStream = finalSegmentText.length >= 80
+          && !turn.hasSeenAgentAssistantStream
+          && !previousSegmentText
+          && !stoppedByToolUse
+          && !stoppedByIncomplete
+          && !stoppedByError
+          && !turn.hasContextMaintenanceTool
+          && turn.toolUseMessageIdByToolCallId.size === 0;
+      if (shouldUseFallbackStream) {
+        const reusableMessageId = findReusableFinalAssistantMessageId(
+          this.store.getSession(sessionId)?.messages ?? [],
+          finalSegmentText,
         );
-        turn.assistantMessageId = assistantMessage.id;
-        this.emit('message', sessionId, assistantMessage);
+        await this.emitFallbackAssistantStream(
+          sessionId,
+          turn,
+          finalSegmentText,
+          msgTimestamp,
+          reusableMessageId,
+        );
+      } else {
+        const reusedMessageId = this.reuseFinalAssistantMessage(sessionId, finalSegmentText, turn.model);
+        if (reusedMessageId) {
+          turn.assistantMessageId = reusedMessageId;
+        } else {
+          const assistantMessage = this.store.addMessage(sessionId, {
+            type: 'assistant',
+            content: finalSegmentText,
+            metadata: this.buildFinalAssistantMetadata(
+              sessionId,
+              null,
+              turn.model || this.resolveCurrentModelForSession(sessionId),
+            ),
+          }, msgTimestamp);
+          this.logAssistantModelLabel(
+            'chat.final-new-message',
+            sessionId,
+            assistantMessage.id,
+            null,
+            turn.model,
+          );
+          turn.assistantMessageId = assistantMessage.id;
+          this.emit('message', sessionId, assistantMessage);
+        }
       }
     }
 
