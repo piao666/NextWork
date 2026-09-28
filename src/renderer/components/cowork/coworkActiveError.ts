@@ -194,6 +194,54 @@ export const resolveCoworkErrorGroupDisplay = (
   };
 };
 
+/** 没有覆盖时的共享空集合（只读，调用方只做 `has` 查询）。 */
+const EMPTY_ERROR_ID_SET: ReadonlySet<string> = new Set<string>();
+
+/**
+ * 本轮里「已经被同轮后续的成功回复覆盖」的错误消息 id 集合 —— 命中的整组错误
+ * 在对话流里连普通系统气泡都不再渲染。
+ *
+ * 为什么需要这个出口（2026-09-28 用户实证，任务「[定时] 成语」/ 会话 1b57f2c2）：
+ * **同一个 turn 里**引擎先因欠费失败落了两条「当前余额不足，请企业管理员充值后
+ * 继续使用」（13:54:56，`rawErrorMessage: HTTP 403: 用户额度不足, 剩余额度: ¥0.000000`），
+ * 账号充值后引擎在同一轮里继续跑，14:29:36 产出了正常的最终回复 —— 这轮的 user
+ * 消息到最终回复之间只夹着那两条错误，于是错误卡片被画在了最终回复上方：一轮
+ * 「既失败又成功」。用户问「定时任务执行过程中为啥还有之前的报错信息？我当前账号
+ * 有钱了」。（同一 turn 的「已处理 34m 37s」也是这么来的：起点取轮内 user 消息、
+ * 终点取最终回复，中间那段重试等待全被算进耗时。）
+ *
+ * 判据与 `resolveActiveCoworkError` 最后那条出口同源 —— 那边是「尾部遇到正常的
+ * assistant 回复，说明错误已被后续对话覆盖，不再展示」，这里把同一句话用在
+ * **轮内**：错误组之后只要还有一条非思考、非错误、有正文的助手消息，这一轮就是
+ * 实际跑成了，残留的错误卡片只会把用户支去充值/换模型。
+ *
+ * 刻意只看**错误组之后**的消息：错误之前的普通正文（「我先读一下文件」这类过程
+ * 说明）是失败前的铺垫，不是覆盖信号。也刻意不认 user 消息 —— turn 内不该有，
+ * 真有新 user 消息就是新一轮，错误自然归上一轮。
+ */
+export const resolveSupersededCoworkErrorIds = (
+  messages: readonly CoworkMessage[],
+): ReadonlySet<string> => {
+  const group = messages.filter(isCoworkErrorBearingMessage);
+  if (group.length === 0) return EMPTY_ERROR_ID_SET;
+
+  let lastErrorIndex = -1;
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    if (isCoworkErrorBearingMessage(messages[index])) {
+      lastErrorIndex = index;
+      break;
+    }
+  }
+
+  for (let index = lastErrorIndex + 1; index < messages.length; index += 1) {
+    const message = messages[index];
+    if (message.type !== 'assistant' || message.metadata?.isThinking === true) continue;
+    if (isCoworkErrorBearingMessage(message) || !hasText(message.content)) continue;
+    return new Set(group.map(entry => entry.id));
+  }
+  return EMPTY_ERROR_ID_SET;
+};
+
 const buildErrorDetailLine = (message: CoworkMessage): string | null => {
   const detail = parseCoworkErrorDetail(message.metadata?.errorDetail);
   if (!detail) return null;

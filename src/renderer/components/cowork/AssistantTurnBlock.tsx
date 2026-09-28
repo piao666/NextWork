@@ -39,6 +39,7 @@ import AssistantMessageMeta from './AssistantMessageMeta';
 import {
   isCoworkErrorBearingMessage,
   resolveCoworkErrorGroupDisplay,
+  resolveSupersededCoworkErrorIds,
 } from './coworkActiveError';
 import EnginePreparingPanel from './EnginePreparingPanel';
 import MediaPollingIndicator from './MediaPollingIndicator';
@@ -64,7 +65,7 @@ import {
   isDuplicateGeneratedVideoAssistantMessage,
   type ToolGroupItem,
 } from './messageDisplayUtils';
-import RuntimeActivityTimeline, { RuntimeActivityPlacement } from './RuntimeActivityTimeline';
+import RuntimeActivityTimeline from './RuntimeActivityTimeline';
 import ThinkingBlock, { isMostlyChinese } from './ThinkingBlock';
 import ToolCallGroup from './ToolCallGroup';
 
@@ -468,12 +469,24 @@ const AssistantTurnHeader: React.FC<{
   // 折叠入口或按钮在，它就得露面 —— 耗时算不出来（刚发出、引擎还没回第一句）
   // 时按 0s 起算，跑完却算不出来就只写「已完成」，别渲染成「已处理 」。
   const hasDuration = typeof processedMs === 'number';
+  // 完成态还要多一道闸：**0ms 与「算不出来」等价**。
+  // processedMs = turn 起点（user 消息 timestamp）→ 终点（turn 内最大 timestamp）相减，
+  // 现实中一轮至少几百毫秒，**恰好差 0 只可能是两侧拿到了同一个时间戳**。最典型的
+  // 来源是 coworkStore.replaceConversationMessages 的三级兜底
+  //（`entry.timestamp ?? existingTimestamp ?? now`）：前两级都落空时，整批重插的消息
+  // 会共用方法开头那一次 Date.now()，相减必然为 0 —— 那是「没数据」，不是「跑得快」。
+  // 上面注释已经定了规矩「跑完却算不出来就只写『已完成』」，这里把 0 归进「算不出来」，
+  // 别让界面写出「已完成 · 0s」这种等于没说的数字（2026-09-28 用户实机看到并报
+  //「这块时间也不对」）。
+  // ⚠️ 只加在完成态。isStreaming 分支下面那句 `hasDuration ? processedMs : 0` 是
+  // **故意的** —— 刚发出、引擎还没回第一句时按 0s 起算，别顺手一起改掉。
+  const completedDurationText = hasDuration && processedMs > 0
+    ? i18nService.t('coworkTurnCompletedFor').replace('{duration}', formatElapsedDuration(processedMs))
+    : null;
   const summaryText = isStreaming
     ? i18nService.t('coworkTurnProcessedFor')
       .replace('{duration}', formatElapsedDuration(hasDuration ? processedMs : 0))
-    : hasDuration
-      ? i18nService.t('coworkTurnCompletedFor').replace('{duration}', formatElapsedDuration(processedMs))
-      : i18nService.t('coworkStatusCompleted');
+    : completedDurationText ?? i18nService.t('coworkStatusCompleted');
   return (
     <div>
       <div className="flex items-center gap-2">
@@ -615,6 +628,17 @@ const AssistantTurnBlock: React.FC<{
     }
     return resolveCoworkErrorGroupDisplay(errorMessages);
   }, [turn.assistantItems]);
+  // 「这一轮后来又跑成了」时，错误整组连普通系统气泡都不再渲染 —— 否则同一轮里
+  // 先欠费失败、账号充值后继续跑出最终回复的定时任务，会同时显示错误卡片和成功
+  // 回复，用户看到一轮「既失败又成功」并问「执行过程中为啥还有之前的报错信息？
+  // 我当前账号有钱了」（2026-09-28 实证，判据见 `resolveSupersededCoworkErrorIds`，
+  // 与 `resolveActiveCoworkError` 的「错误已被后续对话覆盖」同源）。
+  const supersededErrorIds = useMemo(
+    () => resolveSupersededCoworkErrorIds(
+      turn.assistantItems.flatMap(item => ('message' in item ? [item.message] : [])),
+    ),
+    [turn.assistantItems],
+  );
   const consolidatedItems = useMemo(
     () => consolidateMediaPolling(visibleAssistantItems),
     [visibleAssistantItems],
@@ -804,6 +828,10 @@ const AssistantTurnBlock: React.FC<{
   }, [turn.id]);
 
   const renderSystemMessage = (message: CoworkMessage) => {
+    // 本轮错误已被同轮后续的成功回复覆盖（`supersededErrorIds`）：整条不渲染 ——
+    // 既不出错误卡片（含技术详情），也不退化成普通系统气泡。这轮的用户可见结果
+    // 就是那条最终回复。
+    if (supersededErrorIds.has(message.id)) return null;
     // 本轮的报错走整组收敛的判词与详情源，与输入框上方的 warning 条同源
     //（`turnErrorDisplay` 与 `resolveActiveCoworkError` 共用一套判据）。
     const groupError = turnErrorDisplay && isCoworkErrorBearingMessage(message)
@@ -1126,13 +1154,6 @@ const AssistantTurnBlock: React.FC<{
             {!headerAgent && thinkingTranslateAction && (
               <div className="flex items-center justify-end">{thinkingTranslateAction}</div>
             )}
-            {activityTimeline.length > 0 ? (
-              <RuntimeActivityTimeline
-                entries={activityTimeline}
-                messages={activityMessages}
-                placement={RuntimeActivityPlacement.Preparation}
-              />
-            ) : null}
             {showProcessContent && mergedThinkingBlock}
             {inlineChunks.map(({ chunk, index: chunkIndex }) => (
               chunk.kind === 'activity_group'
@@ -1196,7 +1217,6 @@ const AssistantTurnBlock: React.FC<{
               <RuntimeActivityTimeline
                 entries={activityTimeline}
                 messages={activityMessages}
-                placement={RuntimeActivityPlacement.Execution}
                 subagents={subagents}
                 suppressFailure={suppressFailureActivity}
               />

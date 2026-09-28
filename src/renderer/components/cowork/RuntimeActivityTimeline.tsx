@@ -15,31 +15,29 @@ import {
 
 const MODEL_RESPONSE_WAITING_HINT_DELAY_MS = 30_000;
 
-export const RuntimeActivityPlacement = {
-  Preparation: 'preparation',
-  Execution: 'execution',
-} as const;
-export type RuntimeActivityPlacement = (
-  typeof RuntimeActivityPlacement[keyof typeof RuntimeActivityPlacement]
-);
-
-const PREPARATION_STAGES = new Set<CoworkActivityTimelineEntry['stage']>([
-  CoworkActivityStage.PreparingRequest,
-  CoworkActivityStage.ConnectingService,
-  CoworkActivityStage.PreparingSession,
-  CoworkActivityStage.BuildingContext,
-  CoworkActivityStage.SendingRequest,
-  CoworkActivityStage.WaitingForModel,
-]);
-
 const isTerminalStage = (stage: CoworkActivityTimelineEntry['stage']): boolean => (
   stage === CoworkActivityStage.Completed || stage === CoworkActivityStage.Failed
 );
 
+/**
+ * 本轮的状态行：**只有这一个位置**（本轮末尾，进行中时 sticky 贴底），本轮
+ * 进行到哪个阶段都显示在这里 —— 准备阶段不再例外。
+ *
+ * 曾经准备阶段的行渲染在本轮顶部、只有执行阶段才落到这条底部状态行上。但
+ * 「准备阶段」正是最需要反馈的时候：点输入框上方错误条的「重试」要先重连、
+ * 要重新准备请求，这段时间对话内容都还没发出去。那行显示在本轮顶部 —— 长
+ * 对话滚到底时它在视口外，用户点完重试看到的是错误条消失、底下空无一物，
+ * 分不清点上没点上（2026-09-28 用户实证：「点击这块重试的时候，底下少个
+ * 加载中的状态」）。现在准备阶段也在这条底部状态行上现身，扫光与秒数从点下
+ * 重试那一刻就开始走。
+ *
+ * 只是「摆在哪」变了，状态本身没变：时间线、阶段判定（终态 / 失败行 / 正文
+ * 产出）与收尾方式全部沿用原样，常规一轮（发消息 → 准备 → 执行 → 完成或失败）
+ * 的节奏与判据不受影响；历史轮不传时间线，照旧不显示。
+ */
 const RuntimeActivityTimeline: React.FC<{
   entries: CoworkActivityTimelineEntry[];
   messages: CoworkMessage[];
-  placement?: RuntimeActivityPlacement;
   subagents?: SubagentSessionSummary[];
   /**
    * 这轮的失败已经由输入框上方的错误条接管（错误文案 + 技术详情 + 重试都在
@@ -51,7 +49,6 @@ const RuntimeActivityTimeline: React.FC<{
 }> = ({
   entries,
   messages,
-  placement = RuntimeActivityPlacement.Execution,
   subagents = [],
   suppressFailure = false,
 }) => {
@@ -81,7 +78,6 @@ const RuntimeActivityTimeline: React.FC<{
 
   if (!latestEntry) return null;
 
-  const isPreparation = PREPARATION_STAGES.has(latestEntry.stage);
   const runningSubagents = subagents.filter(subagent => subagent.status === 'running');
   // 本轮已经吐出了正文：失败行不再占位。
   //
@@ -113,13 +109,6 @@ const RuntimeActivityTimeline: React.FC<{
   ) {
     return null;
   }
-  if (
-    placement === RuntimeActivityPlacement.Preparation
-      ? !isPreparation
-      : isPreparation && runningSubagents.length === 0
-  ) {
-    return null;
-  }
 
   const failedSubagents = subagents.filter(subagent => (
     subagent.status === 'error' && subagent.createdAt >= runStartedAt
@@ -148,12 +137,9 @@ const RuntimeActivityTimeline: React.FC<{
   return (
     <div
       className={`flex min-h-7 items-center gap-2 py-1 pl-1 ${
-        placement === RuntimeActivityPlacement.Execution && isActive
-          ? 'sticky bottom-0 z-10 bg-background'
-          : ''
+        isActive ? 'sticky bottom-0 z-10 bg-background' : ''
       }`}
       data-runtime-activity-timeline
-      data-runtime-activity-placement={placement}
       role={isActive ? 'status' : undefined}
       aria-live={isActive ? 'polite' : undefined}
     >

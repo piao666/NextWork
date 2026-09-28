@@ -6,7 +6,7 @@ import {
   CoworkActivityStage,
   type CoworkActivityTimelineEntry,
 } from '../../../shared/cowork/constants';
-import RuntimeActivityTimeline, { RuntimeActivityPlacement } from './RuntimeActivityTimeline';
+import RuntimeActivityTimeline from './RuntimeActivityTimeline';
 
 test('renders a truthful current runtime stage with elapsed time', () => {
   const entries: CoworkActivityTimelineEntry[] = [{
@@ -19,7 +19,6 @@ test('renders a truthful current runtime stage with elapsed time', () => {
   const html = renderToStaticMarkup(React.createElement(RuntimeActivityTimeline, {
     entries,
     messages: [],
-    placement: RuntimeActivityPlacement.Preparation,
   }));
 
   expect(html).toContain('正在等待模型响应');
@@ -44,7 +43,6 @@ test('shows only the current preparation stage instead of stacking completed sta
   const html = renderToStaticMarkup(React.createElement(RuntimeActivityTimeline, {
     entries,
     messages: [],
-    placement: RuntimeActivityPlacement.Preparation,
   }));
 
   expect(html).toContain('正在等待模型响应');

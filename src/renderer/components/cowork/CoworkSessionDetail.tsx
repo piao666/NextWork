@@ -4904,8 +4904,16 @@ if (isAgentBrowserPreviewTabOpen) {
   // 点重试半天不关闭）。重试若再失败会落一条**新**的错误消息（新的 messageId），
   // 错误条照常弹出来；换会话时这条排除记录作废。
   const [dismissedErrorMessageId, setDismissedErrorMessageId] = useState<string | null>(null);
+  // 点重试时那组错误的 id：错误条收起的同时，对话流里那块报错卡片也得跟着退场。
+  // 不记的话，对话流里错误卡片的去留还挂在错误条上（`suppressedErrorIds` 只认
+  // 当前错误条），错误条一收，用户点完重试反而看见报错卡片从对话里冒回来 ——
+  // 「重试中」的画面里挂着上一轮的报错，和底下那条刚点亮的加载行互相打架
+  //（2026-09-28 用户要求：重试过程不属于对话状态，要干净）。
+  // 只增不减：重试可能连点多次、每次的组不一样，旧的也该一直藏着。
+  const [dismissedErrorGroupIds, setDismissedErrorGroupIds] = useState<readonly string[]>([]);
   useEffect(() => {
     setDismissedErrorMessageId(null);
+    setDismissedErrorGroupIds([]);
   }, [currentSession?.id]);
   // 会话内模型切换落库失败的提示（CoworkPromptInput 上报）。**本地 UI 态，不进
   // 转录**：切换失败是「这次操作没成」，不是「这一轮任务挂了」，落一条 isError
@@ -4932,23 +4940,64 @@ if (isAgentBrowserPreviewTabOpen) {
     return resolved;
   }, [currentSession?.status, dismissedErrorMessageId, messages]);
   // 对话流里要被错误条收掉的那些错误消息（尾部连着挂的一组，不止一条），查表用。
-  const suppressedErrorIds = useMemo(
-    () => new Set(activeError?.suppressedMessageIds ?? []),
-    [activeError],
-  );
+  // 除了当前错误条接管的那组，还包括点过重试、错误条已经收掉的那些组（见
+  // dismissedErrorGroupIds）—— 重试期间对话里不该再挂着上一轮的报错卡片。
+  const suppressedErrorIds = useMemo(() => {
+    const ids = new Set(activeError?.suppressedMessageIds ?? []);
+    for (const id of dismissedErrorGroupIds) ids.add(id);
+    return ids;
+  }, [activeError, dismissedErrorGroupIds]);
 
   // 错误条的「重试」：把出错之前最近一条用户消息原样再发一次（含当时带的图片/
   // 选文）。**不看输入框里的草稿** —— 2026-09-22 用户明确改回这条规则：模型不可用
   // 时的重试就是重试之前那一轮对话。
+  //
+  // 与对话流程的边界（2026-09-28 核对过，改动只落在渲染位置与下面这份本地态上）：
+  // - 写进活动时间线的是**既有**的 `PreparingRequest`，它在 `setActivity` 里本来就是
+  //   「这一轮从零开始」的信号（凭它清空上一轮的陈旧时间线，见 coworkSlice），不是
+  //   为「重试」新造的阶段。引擎真接手后它照常被后续阶段顶掉 —— 数据层上，重试完
+  //   的这一轮与常规一轮没有任何区别。
+  // - 活动按 sessionId 存，时间线也只喂最后一轮（历史轮传空），所以既不串会话、
+  //   也不在历史轮留痕；跑完 / 失败 / 用户手动停止都会走终态收尾。
+  // - 收起错误组只影响对话流里那几张报错卡片的显隐（渲染层抑制），不改进转录、
+  //   不改会话状态；换会话、以及重试没发出去，都会还原。
   const handleRetryActiveError = useCallback(() => {
     const pendingError = activeError;
     if (!pendingError?.retryPrompt || isSessionBusy) return;
     setDismissedErrorMessageId(pendingError.messageId);
+    setDismissedErrorGroupIds(previous => (
+      previous.length === 0
+        ? pendingError.suppressedMessageIds
+        : [...new Set([...previous, ...pendingError.suppressedMessageIds])]
+    ));
     // 点下去立刻点亮「正在准备请求…」。重试要走过一段异步链路（技能/kit 解析、
     // 引擎就绪检查、IPC）才轮到 coworkService 去设状态，中间几秒对话下面是空的：
     // warning 收了、loading 还没来，用户不知道点上没点上（2026-09-22 用户反馈：
-    // 三秒真空期）。这里就地先设成准备中，发送没成功再撤回来。
+    // 三秒真空期）。这里就地先设成准备中，发送没成功再撤回来。这条活动能看见 ——
+    // 准备阶段同样渲染在本轮末尾那条底部状态行上（见 RuntimeActivityTimeline）。
     const retrySessionId = currentSession?.id;
+    const retryRunId = currentActivity?.runId;
+    // 重试没送到引擎时，把刚点亮的状态收干净：streaming 位要撤，刚补的那条
+    // PreparingRequest 活动也要落一个终态 —— 只撤 streaming 的话，底部状态行
+    // 会永远停在「正在准备请求…」扫光、秒数一直涨，看着像卡死（与手动停止
+    // 那条「残留 entry 让状态行一直转」同一个坑）。收尾用 `Completed` 而不是清空
+    // 时间线：它在状态行上等价于「不显示」，又和手动停止的收尾方式一致；清空会
+    // 让底部退回兜底分支，露出发送前的旧提示。
+    // 同时把「已经收起」的标记也退回去：重试压根没发出去，错误条和报错卡片都
+    // 得回来，否则这一屏既没有重试入口（错误条被 dismissed 挡住）、又没有报错
+    // 痕迹（那组错误刚被 dismissedErrorGroupIds 收掉），用户只能干瞪眼。
+    const finishRetryActivity = () => {
+      dispatch(setStreaming(false));
+      setDismissedErrorMessageId(null);
+      setDismissedErrorGroupIds([]);
+      if (!retrySessionId) return;
+      dispatch(setActivity({
+        sessionId: retrySessionId,
+        runId: retryRunId,
+        stage: CoworkActivityStage.Completed,
+        timestamp: Date.now(),
+      }));
+    };
     if (retrySessionId) {
       dispatch(setActivity({
         sessionId: retrySessionId,
@@ -4983,13 +5032,14 @@ if (isAgentBrowserPreviewTabOpen) {
           { skillIds: retrySkillIds, kitIds: retryKitIds },
         );
         // 没发出去就把 loading 撤回来，别让它一直转。
-        if (started === false) dispatch(setStreaming(false));
+        if (started === false) finishRetryActivity();
       } catch {
-        dispatch(setStreaming(false));
+        finishRetryActivity();
       }
     })();
   }, [
     activeError,
+    currentActivity?.runId,
     currentSession?.id,
     dispatch,
     installedKits,
