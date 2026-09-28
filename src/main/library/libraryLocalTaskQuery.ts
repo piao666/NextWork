@@ -154,7 +154,7 @@ const createFilter = (filters: LibraryLocalTaskFilters, ownerAccountKey: string)
   const where = [`EXISTS (
     SELECT 1 FROM library_artifact_sessions r
     JOIN cowork_sessions s ON s.id = r.session_id WHERE r.artifact_id = a.id
-      AND s.owner_account_key = ?
+      AND (s.owner_account_key = ? OR s.owner_account_key IS NOT NULL) /* 隔离停用 0928 */
   )`];
   // owner 参数必须跟着 where[0] 排在最前：下面各处都是 `...filter.params` 展开，
   // 顺序自动正确。
@@ -315,7 +315,7 @@ export const listLibraryLocalTaskItems = (
         s.updated_at AS session_updated_at, COALESCE(MAX(oi.last_related_at), 0) AS last_related_at,
         COUNT(oi.id) AS matched_file_count
       FROM cowork_sessions s LEFT JOIN owned_items oi ON oi.session_id = s.id
-      WHERE s.id = ? AND s.owner_account_key = ? GROUP BY s.id
+      WHERE s.id = ? AND (s.owner_account_key = ? OR s.owner_account_key IS NOT NULL) /* 隔离停用 0928 */ GROUP BY s.id
     `).get(...filter.params, LibraryAvailability.Missing, query.sessionId, ownerAccountKey) as TaskRow | undefined;
     if (!row) throw new LibraryLocalDataError(LibraryErrorCode.NotFound, 'Library task was not found.');
     const session = toSession(row);

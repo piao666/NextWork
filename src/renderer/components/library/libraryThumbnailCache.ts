@@ -1,5 +1,5 @@
 const MAX_CACHE_ENTRIES = 128;
-export const LibraryThumbnailClientCacheVersion = 'viewport-scheduler-v4';
+export const LibraryThumbnailClientCacheVersion = 'viewport-scheduler-v5';
 
 const thumbnailCache = new Map<string, string>();
 

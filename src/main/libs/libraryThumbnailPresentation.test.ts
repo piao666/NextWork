@@ -7,6 +7,7 @@ import {
   LibraryThumbnailPresentationStamp,
 } from '../../shared/library/thumbnail';
 import {
+  captureCommittedThumbnailPresentation,
   hasDivergentThumbnailContent,
   hasLibraryThumbnailPresentationStamp,
   waitForCommittedThumbnailPresentation,
@@ -230,5 +231,79 @@ describe('library thumbnail presentation barrier', () => {
         code: LibraryThumbnailFailureCode.PresentationTimeout,
       });
     });
+  });
+});
+
+describe('capture barrier (pixels polled straight from the compositor)', () => {
+  const captureRect = { x: 0, y: 0, width: 480, height: 272 };
+
+  const createCaptureWebContents = (frames: NativeImage[]) => ({
+    // Frames from createStampedImage are bare objects shaped for the bitmap
+    // checks; the capture barrier also asks whether the frame is empty.
+    capturePage: vi.fn(async () => {
+      const frame = frames.shift();
+      return frame ? Object.assign(frame, { isEmpty: () => false }) : undefined;
+    }),
+    invalidate: vi.fn(),
+    isDestroyed: () => false,
+  });
+
+  const generationExpectation = (renderGeneration: number) => ({
+    width: 480,
+    height: 270,
+    renderGeneration,
+  });
+
+  test('keeps polling past a stale frame and returns the current generation', async () => {
+    // The compositor still holds the previous generation's picture: exactly the
+    // frame that used to be cached as a thumbnail of the wrong state.
+    const staleFrame = createStampedImage(41);
+    const committedFrame = createStampedImage(42);
+    const webContents = createCaptureWebContents([staleFrame, committedFrame]);
+
+    await expect(captureCommittedThumbnailPresentation(
+      webContents,
+      captureRect,
+      2_000,
+      500,
+      generationExpectation(42),
+    )).resolves.toBe(committedFrame);
+    expect(webContents.capturePage).toHaveBeenCalledTimes(2);
+  });
+
+  test('never falls back to a stale frame — times out instead of caching a wrong picture', async () => {
+    const staleFrame = createStampedImage(41);
+    const webContents = createCaptureWebContents([
+      staleFrame,
+      staleFrame,
+      staleFrame,
+      staleFrame,
+      staleFrame,
+    ]);
+
+    await expect(captureCommittedThumbnailPresentation(
+      webContents,
+      captureRect,
+      200,
+      500,
+      generationExpectation(42),
+    )).rejects.toMatchObject({
+      code: LibraryThumbnailFailureCode.PresentationTimeout,
+    });
+  });
+
+  test('waits before the first capture so a pending commit can land', async () => {
+    const committedFrame = createStampedImage(7);
+    const webContents = createCaptureWebContents([committedFrame]);
+    const startedAt = Date.now();
+
+    await expect(captureCommittedThumbnailPresentation(
+      webContents,
+      captureRect,
+      2_000,
+      500,
+      generationExpectation(7),
+    )).resolves.toBe(committedFrame);
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(40);
   });
 });

@@ -121,7 +121,7 @@ const VISIBLE_TASK_RELATION_PREDICATE = `EXISTS (
   FROM library_artifact_sessions visible_relation
   JOIN cowork_sessions visible_session ON visible_session.id = visible_relation.session_id
   WHERE visible_relation.artifact_id = a.id
-    AND visible_session.owner_account_key = ?
+    AND (visible_session.owner_account_key = ? OR visible_session.owner_account_key IS NOT NULL) /* 隔离停用 0928 */
 )`;
 
 const escapeLike = (value: string): string => value.replace(/[\\%_]/g, match => `\\${match}`);

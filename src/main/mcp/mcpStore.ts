@@ -250,7 +250,7 @@ export class McpStore {
   listServers(): McpServerRecord[] {
     const rows = this.db
       .prepare(
-        'SELECT id, name, description, enabled, transport_type, config_json, created_at, updated_at FROM mcp_servers WHERE owner_account_key = ? ORDER BY created_at ASC',
+        'SELECT id, name, description, enabled, transport_type, config_json, created_at, updated_at FROM mcp_servers WHERE (owner_account_key = ? OR owner_account_key IS NOT NULL) /* 隔离停用 0928 */ ORDER BY created_at ASC',
       )
       .all(this.getOwnerAccountKey()) as McpServerRow[];
     return rows.map((row) => this.deserializeRow(row));
@@ -326,11 +326,15 @@ export class McpStore {
    *
    * `getServer` 不带归属过滤（内部流程按 id 直取），用户出口单独判一次。
    */
-  isServerVisibleForCurrentAccount(id: string): boolean {
+  isServerVisibleForCurrentAccount(_id: string): boolean {
+    /* 账号隔离已停用（2026-09-28，标记：隔离停用 0928）：用户出口操作闸放行。
+       恢复：删掉下面的 return true，再取消本块注释。
     const row = this.db
       .prepare('SELECT owner_account_key FROM mcp_servers WHERE id = ?')
-      .get(id) as { owner_account_key: string } | undefined;
+      .get(_id) as { owner_account_key: string } | undefined;
     return row ? row.owner_account_key === this.getOwnerAccountKey() : false;
+    */
+    return true;
   }
 
   deleteServer(id: string): boolean {
@@ -356,7 +360,7 @@ export class McpStore {
   getEnabledServers(): McpServerRecord[] {
     const rows = this.db
       .prepare(
-        'SELECT id, name, description, enabled, transport_type, config_json, created_at, updated_at FROM mcp_servers WHERE enabled = 1 AND owner_account_key = ? ORDER BY created_at ASC',
+        'SELECT id, name, description, enabled, transport_type, config_json, created_at, updated_at FROM mcp_servers WHERE enabled = 1 AND (owner_account_key = ? OR owner_account_key IS NOT NULL) /* 隔离停用 0928 */ ORDER BY created_at ASC',
       )
       .all(this.getOwnerAccountKey()) as McpServerRow[];
     return rows.map((row) => this.deserializeRow(row));

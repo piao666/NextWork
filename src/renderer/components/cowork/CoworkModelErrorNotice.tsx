@@ -36,7 +36,7 @@ interface CoworkModelErrorNoticeProps {
    * 这类纯告知的提示没有，硬塞一个重发按钮就是误导。
    */
   onRetry?: () => void;
-  /** 会话正在跑、样式调试假会话、或找不到可重发的上一条消息时置灰。 */
+  /** 会话正在跑、或找不到可重发的上一条消息时置灰。 */
   retryDisabled?: boolean;
 }
 

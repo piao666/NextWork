@@ -421,7 +421,11 @@ class AuthService {
         return;
       }
       console.log('[AuthService] Received model-list-update event, refreshing server models');
-      void this.loadServerModels();
+      // force：WS 推的就是「模型授权变了」这件事本身，必须绕开主进程那份 60s TTL
+      // 清单缓存（main.ts 的 loadServerModelCatalog）。不带 force 时收到推送后拿回来
+      // 的还是缓存里的旧清单 —— 被后台停用的模型仍留在 availableModels 里，红字不出现、
+      // 定时任务也继续跑得动，socket 等于白监听。2026-09-28 用户报的就是这条。
+      void this.refreshServerModels();
     };
     websocketService.on('model-list-update', this.handleModelListUpdateBound);
 
@@ -436,7 +440,8 @@ class AuthService {
     this.unsubQuotaChanged = window.electron.auth.onQuotaChanged(() => {
       this.refreshQuota();
       void this.fetchProfileSummary();
-      this.loadServerModels();
+      // 配额/授权是同一次后台变更的两面，照 WS 那条一样要「当下」的清单。
+      void this.refreshServerModels();
     });
     this.unsubWindowState = window.electron.window.onStateChanged((state: any) => {
       if (state.isFocused && store.getState().auth.isLoggedIn) {
@@ -445,7 +450,9 @@ class AuthService {
           this.lastRefreshTime = now;
           this.refreshQuota();
           void this.fetchProfileSummary();
-          this.loadServerModels();
+          // 用户回到窗口时给的必须是「当下」的裁决（后台可能在离开期间改了授权），
+          // 30s 节流照旧兜着频率。
+          void this.refreshServerModels();
         }
       }
     });

@@ -953,7 +953,12 @@ export class CronJobService {
     this.appDataName = deps.appDataName?.trim() || 'NextWork';
     this.onModelUnavailableFailure = deps.onModelUnavailableFailure;
     this.onRunPreflightModelCheck = deps.onRunPreflightModelCheck;
-    this.ownerScope = deps.ownerScope;
+    // 账号隔离已停用（2026-09-28）：不注入归属 scope，于是三处闸门
+    // （resolveVisibleJobIds / isJobVisibleForCurrentAccount / visibleOwnedJobIds）
+    // 全部走 "!scope → 放行" 分支，定时任务列表与操作不再按账号过滤。
+    // 恢复：把下面两行换回来（注释掉这行 undefined）。
+    this.ownerScope = undefined; /* 隔离停用 0928 */
+    // this.ownerScope = deps.ownerScope;
     this.taskSnapshot = deps.taskSnapshot;
   }
 

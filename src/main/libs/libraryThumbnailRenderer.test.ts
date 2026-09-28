@@ -228,7 +228,10 @@ describe('LibraryThumbnailRenderer', () => {
     }));
     renderer = new LibraryThumbnailRenderer({
       platform: 'win32',
-      presentationTimeoutMs: 50,
+      // The barrier waits before its first capture (the compositor commits the
+      // rendered frame a beat after the renderer resolves), so the budget has to
+      // cover that wait plus the frames the mocks hand out.
+      presentationTimeoutMs: 1_000,
       productionHtmlPath: '/tmp/thumbnail.html',
     });
 
@@ -272,7 +275,10 @@ describe('LibraryThumbnailRenderer', () => {
     );
     renderer = new LibraryThumbnailRenderer({
       platform: 'win32',
-      presentationTimeoutMs: 50,
+      // The barrier waits before its first capture (the compositor commits the
+      // rendered frame a beat after the renderer resolves), so the budget has to
+      // cover that wait plus the frames the mocks hand out.
+      presentationTimeoutMs: 1_000,
       productionHtmlPath: '/tmp/thumbnail.html',
     });
 
@@ -309,7 +315,10 @@ describe('LibraryThumbnailRenderer', () => {
     }));
     renderer = new LibraryThumbnailRenderer({
       platform: 'win32',
-      presentationTimeoutMs: 50,
+      // The barrier waits before its first capture (the compositor commits the
+      // rendered frame a beat after the renderer resolves), so the budget has to
+      // cover that wait plus the frames the mocks hand out.
+      presentationTimeoutMs: 1_000,
       productionHtmlPath: '/tmp/thumbnail.html',
     });
 
@@ -350,7 +359,10 @@ describe('LibraryThumbnailRenderer', () => {
     );
     renderer = new LibraryThumbnailRenderer({
       platform: 'win32',
-      presentationTimeoutMs: 50,
+      // The barrier waits before its first capture (the compositor commits the
+      // rendered frame a beat after the renderer resolves), so the budget has to
+      // cover that wait plus the frames the mocks hand out.
+      presentationTimeoutMs: 1_000,
       productionHtmlPath: '/tmp/thumbnail.html',
     });
 
@@ -391,7 +403,10 @@ describe('LibraryThumbnailRenderer', () => {
     );
     renderer = new LibraryThumbnailRenderer({
       platform: 'win32',
-      presentationTimeoutMs: 50,
+      // The barrier waits before its first capture (the compositor commits the
+      // rendered frame a beat after the renderer resolves), so the budget has to
+      // cover that wait plus the frames the mocks hand out.
+      presentationTimeoutMs: 1_000,
       productionHtmlPath: '/tmp/thumbnail.html',
     });
 

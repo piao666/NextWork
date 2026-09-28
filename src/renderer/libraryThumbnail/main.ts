@@ -730,6 +730,11 @@ style.textContent = `
   .thumbnail-document-root {
     background: #eceff3 !important;
   }
+  /* docx-preview names its wrapper from the className we pass it
+     (thumbnail-docx becomes thumbnail-docx-wrapper), so the stock .docx-wrapper
+     selector never matched and the wrapper kept its own gray background and
+     30px padding - every docx thumbnail carried a gray band across the top. */
+  .thumbnail-document-root .thumbnail-docx-wrapper,
   .thumbnail-document-root .docx-wrapper {
     padding: 0 !important;
     background: transparent !important;

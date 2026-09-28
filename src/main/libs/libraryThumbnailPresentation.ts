@@ -259,6 +259,21 @@ const withCaptureTimeout = (
 });
 
 /**
+ * Backoff between capture attempts: the gap between "the renderer resolved" and
+ * "the compositor committed the frame it drew" is real. Measured on a 480x270
+ * docx thumbnail (Windows, off-screen window): a capture taken the moment the
+ * render resolved still held the *pre-fit* frame — the page at 1:1, top-left
+ * aligned, cropped — while the same DOM captured ~150ms later was the correctly
+ * scaled and centred page. Polling every 50ms never caught up inside the 3s
+ * budget, because hammering invalidate+capturePage keeps interrupting the very
+ * commit being waited for. So wait first, then double up to a ceiling.
+ */
+const captureRetryDelayMs = (attempt: number): number => Math.min(
+  LibraryThumbnailLimits.PresentationRetryDelayMaxMs,
+  LibraryThumbnailLimits.PresentationRetryDelayMs * (2 ** attempt),
+);
+
+/**
  * Captures the window until the presentation stamp of the current render
  * generation shows up in the pixels.
  *
@@ -271,10 +286,13 @@ const withCaptureTimeout = (
  * depend on the compositor scheduling frames, so all platforms poll captures
  * here instead.
  *
- * A capture that never matches the stamp is still returned when the caller does
- * not demand divergent content — a stale-but-usable thumbnail beats none, and
- * it matches the macOS branch's long-standing behaviour. HTML stays strict
- * because its sandboxed iframe can leave a blank first paint behind.
+ * A frame whose stamp does not match the current render generation is an
+ * earlier generation's picture — the page before the current document was laid
+ * out and fitted. Returning it hands the user a thumbnail of the wrong state
+ * (and the disk cache then keeps it for as long as the source file is
+ * untouched), so it is never accepted as a fallback: the caller retries in a
+ * fresh window and otherwise shows the file-type placeholder. HTML is stricter
+ * still, because its sandboxed iframe can leave a blank first paint behind.
  */
 export const captureCommittedThumbnailPresentation = async (
   webContents: ThumbnailCaptureWebContents,
@@ -284,9 +302,10 @@ export const captureCommittedThumbnailPresentation = async (
   expectation: LibraryThumbnailPresentationExpectation,
 ): Promise<NativeImage> => {
   const deadline = Date.now() + presentationTimeoutMs;
-  let lastCandidate: NativeImage | undefined;
-  for (;;) {
+  for (let attempt = 0; ; attempt += 1) {
     if (webContents.isDestroyed()) break;
+    // Let the pending commit land before asking for pixels.
+    await delay(captureRetryDelayMs(attempt));
     let image: NativeImage | undefined;
     try {
       webContents.invalidate();
@@ -304,12 +323,9 @@ export const captureCommittedThumbnailPresentation = async (
       const contentReady = !expectation.requireDivergentContent
         || (geometry !== null && hasDivergentThumbnailContent(bitmap, expectation));
       if (stampMatches && contentReady) return image;
-      lastCandidate = image;
     }
     if (Date.now() >= deadline) break;
-    await delay(LibraryThumbnailLimits.PresentationRetryDelayMs);
   }
-  if (lastCandidate && !expectation.requireDivergentContent) return lastCandidate;
   throw new LibraryThumbnailError(
     LibraryThumbnailFailureCode.PresentationTimeout,
     'Thumbnail presentation timed out',

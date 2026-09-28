@@ -196,8 +196,6 @@ import {
   type CoworkTextExportFormat as CoworkTextExportFormatValue,
   mergeCoworkTextExportMessages,
 } from './sessionExport';
-import type { StyleDebugPayload } from './styleDebugSession';
-import { useStyleDebugState } from './StyleDebugToggle';
 import SubagentTurnLinks from './SubagentTurnLinks';
 import UserMessageContent from './UserMessageContent';
 import UserMessageItem from './UserMessageItem';
@@ -230,11 +228,6 @@ interface CoworkSessionDetailProps {
    * "环境准备中"面板（冷启动 20～40 秒，只转圈会被当成卡死）。
    */
   enginePreparing?: boolean;
-  /**
-   * 样式调试假会话（仅开发环境由 CoworkView 注入）。非空时下面所有会话数据
-   * 都改读它，且真实副作用链路（发送/拉取/写盘）整体旁路。
-   */
-  debugPayload?: StyleDebugPayload | null;
 }
 
 const VISIBLE_ACTIVITY_STAGES = new Set<CoworkActivityStage>([
@@ -1308,33 +1301,22 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   onNewChat,
   updateBadge,
   enginePreparing = false,
-  debugPayload = null,
 }) => {
   const dispatch = useDispatch();
   const isMac = window.electron?.platform === 'darwin';
   const isWindows = window.electron?.platform === 'win32';
-  // 样式调试：selector 照常无条件调用（hook 顺序不变），只把结果换成假会话数据。
-  const reduxCurrentSession = useSelector(selectCurrentSession);
-  const reduxIsStreaming = useSelector(selectIsStreaming);
-  const reduxCurrentActivity = useSelector(selectCurrentActivity);
-  const reduxActivityTimeline = useSelector(selectCurrentActivityTimeline);
-  const debugActive = debugPayload !== null;
-  const currentSession = debugPayload?.session ?? reduxCurrentSession;
-  const isStreaming = debugPayload ? debugPayload.isStreaming : reduxIsStreaming;
-  const currentActivity = debugPayload ? null : reduxCurrentActivity;
-  const currentActivityTimeline = debugPayload ? debugPayload.activityTimeline : reduxActivityTimeline;
+  const currentSession = useSelector(selectCurrentSession);
+  const isStreaming = useSelector(selectIsStreaming);
+  const currentActivity = useSelector(selectCurrentActivity);
+  const currentActivityTimeline = useSelector(selectCurrentActivityTimeline);
   // 「需要用户确认」的三类系统交互（提问 / 执行权限 / 计划确认）统一内联在
   // 输入框槽位（见下面的 Input Area）：待答期间输入框本体让位，答完卡片消失。
   // 挂起权限按 toolName 分流 —— 提问类走 CoworkQuestionWizard，其余（Bash 审批
-  // 那类）走 CoworkPermissionCard；样式调试的假请求共用同一个字段，同样分流。
+  // 那类）走 CoworkPermissionCard。
   const pendingPermission = useSelector(selectFirstCurrentSessionPendingPermission);
-  const styleDebug = useStyleDebugState();
-  const debugPermission = styleDebug.permissionRequest;
-  const setDebugPermissionKind = styleDebug.setPermissionKind;
-  const activePermission = debugPermission ?? pendingPermission ?? null;
   const questionPermission =
-    activePermission?.toolName === ASK_USER_QUESTION_TOOL_NAME ? activePermission : null;
-  const inlinePermission = questionPermission ? null : activePermission;
+    pendingPermission?.toolName === ASK_USER_QUESTION_TOOL_NAME ? pendingPermission : null;
+  const inlinePermission = questionPermission ? null : pendingPermission;
   const [subagents, setSubagents] = useState<SubagentSessionSummary[]>([]);
   const [subagentsLoading, setSubagentsLoading] = useState(false);
   const [selectedSubagent, setSelectedSubagent] = useState<SubagentSessionSummary | null>(null);
@@ -1375,8 +1357,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       if (agentId === AgentId.Main) {
         // 主 agent：会话内改文件夹只落在当前会话本身（回切/继续都读会话 cwd），
         // 不回写 agent 的默认工作目录，避免设置面板的默认被会话改动覆盖。
-        // 样式调试态：假会话不写库。
-        if (sessionId && !debugActive) {
+        if (sessionId) {
           void coworkService.updateSessionCwd(sessionId, dir);
         }
       } else if (agentId) {
@@ -1384,7 +1365,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
         void agentService.updateAgent(agentId, { workingDirectory: dir });
       }
     },
-    [currentSession?.agentId, currentSession?.id, debugActive],
+    [currentSession?.agentId, currentSession?.id],
   );
   const skills = useSelector((state: RootState) => state.skill.skills);
   const activeSkillIds = useSelector((state: RootState) => state.skill.activeSkillIds);
@@ -1429,11 +1410,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     currentSession?.id ? state.cowork.contextMaintenanceSessionIds.includes(currentSession.id) : false
   );
   const isContextBusy = isContextCompacting || isContextMaintenance;
-  // 样式调试态：假会话的「运行中」子代理只用于展示样式，不该把会话顶成 busy
-  // （否则「已完成」档也会一直显示打字点）。redux 里残留的 running 子代理同理。
-  const hasRunningSubagents = debugActive
-    ? false
-    : subagents.some(subagent => subagent.status === 'running');
+  const hasRunningSubagents = subagents.some(subagent => subagent.status === 'running');
   // OpenClaw can complete the parent session after sessions_yield while a
   // delegated subagent is still working. Keep the UI active until that child
   // reaches a terminal state, without changing the persisted parent status.
@@ -1463,17 +1440,11 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     scrollToBottomSettleTimersRef.current = [];
   }, []);
 
-  // 系统交互卡片的回执：假请求（样式调试）没有对应的引擎挂起项，提交只当作收起卡片。
+  // 系统交互卡片的回执。
   const respondToPendingInteraction = useCallback(async (
     requestId: string,
     result: CoworkPermissionResult,
-  ) => {
-    if (debugPermission) {
-      setDebugPermissionKind(null);
-      return true;
-    }
-    return coworkService.respondToPermission(requestId, result);
-  }, [debugPermission, setDebugPermissionKind]);
+  ) => coworkService.respondToPermission(requestId, result), []);
 
   const sessionIdForQuestionStop = currentSession?.id;
 
@@ -1491,10 +1462,9 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       // 那类占位收干净（stopSession 会落 Completed 活动并置会话为 idle）。
       //
       // 只对提问卡片做：权限卡片的 deny 是「这一次操作别做」，模型换个方式继续即可，
-      // 停掉整轮是另一回事。样式调试的假请求同样排除——它没有真实的引擎挂起项。
+      // 停掉整轮是另一回事。
       if (
         responded
-        && !debugPermission
         && sessionIdForQuestionStop
         && result.behavior === 'deny'
       ) {
@@ -1502,7 +1472,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       }
       return responded;
     },
-    [questionPermission, respondToPendingInteraction, debugPermission, sessionIdForQuestionStop],
+    [questionPermission, respondToPendingInteraction, sessionIdForQuestionStop],
   );
 
   const handleInlinePermissionResponse = useCallback(
@@ -1577,8 +1547,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const sessionId = currentSession?.id;
   const handleGoalCommand = useCallback((command: string) => {
     if (!currentSession?.id) return Promise.resolve(false);
-    // 样式调试态：假会话不发真实 goal 命令。
-    if (debugActive) return Promise.resolve(false);
     const goalAction = command.split(/\s+/, 2)[1] ?? 'unknown';
     console.debug(`[CoworkGoal] dispatching goal command action=${goalAction} for session ${currentSession.id}.`);
     return coworkService.runGoalCommand({
@@ -1592,7 +1560,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
         void coworkService.refreshContextUsage(currentSession.id, { notifyCompaction: false });
       }
     });
-  }, [currentSession?.id, debugActive]);
+  }, [currentSession?.id]);
   const latestProposedPlan = useMemo(
     () => currentSession ? findLatestProposedPlan(currentSession.messages) : null,
     [currentSession],
@@ -1816,18 +1784,14 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       params: getConversationControlAnalyticsParams(),
     });
     setShowCompactConfirm(false);
-    // 样式调试态：假会话不触发真实压缩。
-    if (debugActive) return;
     void coworkService.compactContext(currentSession.id);
-  }, [currentSession?.id, getConversationControlAnalyticsParams, debugActive]);
+  }, [currentSession?.id, getConversationControlAnalyticsParams]);
 
   const handleForkMessage = useCallback((messageId: string) => {
     if (!currentSession?.id) {
       console.warn('[CoworkFork] message fork was ignored because no session is selected');
       return;
     }
-    // 样式调试态：假会话不做真实分叉。
-    if (debugActive) return;
     if (isStreaming || currentSession.status === CoworkSessionStatusValue.Running) {
       window.dispatchEvent(new CustomEvent('app:showToast', {
         detail: i18nService.t('coworkForkRunningBlocked'),
@@ -1841,11 +1805,9 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       sessionId: currentSession.id,
       forkedFromMessageId: messageId,
     });
-  }, [currentSession?.id, currentSession?.status, isStreaming, debugActive]);
+  }, [currentSession?.id, currentSession?.status, isStreaming]);
 
   const handleConfirmPlan = useCallback(async (messageId: string) => {
-    // 样式调试态：假会话不发消息（确认卡片照样能点，只是不落真实链路）。
-    if (debugActive) return;
     if (!currentSession?.id || !latestProposedPlan || latestProposedPlan.messageId !== messageId) return;
     if (isSessionBusy || currentSession.status === CoworkSessionStatusValue.Running) {
       window.dispatchEvent(new CustomEvent('app:showToast', {
@@ -1882,14 +1844,9 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       sessionId: currentSession.id,
       messageId,
     }));
-  }, [confirmExecutionSkillPrompt, currentSession?.id, currentSession?.status, debugActive, dispatch, isSessionBusy, latestProposedPlan, onContinue]);
+  }, [confirmExecutionSkillPrompt, currentSession?.id, currentSession?.status, dispatch, isSessionBusy, latestProposedPlan, onContinue]);
 
   const handleAdjustPlan = useCallback((messageId: string) => {
-    // 样式调试态：只把焦点还给输入框（假会话不写库）。
-    if (debugActive) {
-      promptInputRef.current?.focus();
-      return;
-    }
     if (!currentSession?.id || !latestProposedPlan || latestProposedPlan.messageId !== messageId) return;
     dispatch(setPlanConfirmationHandled({
       sessionId: currentSession.id,
@@ -1905,7 +1862,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       'CoworkSessionDetail',
       `User chose to adjust proposed plan ${messageId} for session ${currentSession.id}.`,
     );
-  }, [currentSession?.id, debugActive, dispatch, latestProposedPlan]);
+  }, [currentSession?.id, dispatch, latestProposedPlan]);
 
   const handleAssistantTextSelection = useCallback(() => {
     if (remoteManaged) return;
@@ -2049,8 +2006,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
 
   const handleSubmitBtwDraft = useCallback(() => {
     if (!btwThread || !currentSession?.id) return;
-    // 样式调试态：假会话不发真实旁路提问。
-    if (debugActive) return;
     const selectedTextSnippets = btwThread.selectedTextSnippets ?? [];
     const displayQuestion = normalizeCoworkBtwQuestion(btwThread.draft);
     const composerQuestion = buildCoworkBtwComposerQuestion(
@@ -2089,7 +2044,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
         selectedTextSnippetIds: selectedTextSnippets.map(snippet => snippet.id),
       },
     });
-  }, [btwThread, currentSession?.id, debugActive]);
+  }, [btwThread, currentSession?.id]);
 
   const handleLocateSelectedText = useCallback((sourceMessageId: string) => {
     const container = scrollContainerRef.current;
@@ -2192,11 +2147,9 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const contentRowRef = useRef<HTMLDivElement>(null);
   const promptInputAreaRef = useRef<HTMLDivElement>(null);
   const promptContentAnchorRef = useRef<HTMLDivElement>(null);
-  // 样式调试：selector 照常无条件调用，数据源换成假产物（假会话 id 不在 redux 里）。
-  const reduxSessionArtifacts = useSelector((state: RootState) =>
+  const rawSessionArtifacts = useSelector((state: RootState) =>
     sessionId ? state.artifact.artifactsBySession[sessionId] ?? EMPTY_ARTIFACTS : EMPTY_ARTIFACTS
   );
-  const rawSessionArtifacts = debugPayload?.artifacts ?? reduxSessionArtifacts;
   const sessionArtifacts = useMemo(
     () => dedupeArtifactsForDisplay(
       rawSessionArtifacts,
@@ -2219,8 +2172,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const shouldPinArtifactAddTab = artifactTabsIsOverflowing || artifactTabsCanScrollLeft || artifactTabsCanScrollRight;
   const fetchSubagents = useCallback(async (targetSessionId: string, options: { showLoading?: boolean } = {}) => {
     if (!targetSessionId) return;
-    // 样式调试态：假会话没有子代理可查，也不该打真实 IPC。
-    if (debugActive) return;
     if (options.showLoading) {
       setSubagentsLoading(true);
     }
@@ -2252,7 +2203,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
         setSubagentsLoading(false);
       }
     }
-  }, [currentSession?.id, debugActive]);
+  }, [currentSession?.id]);
 
   useEffect(() => {
     const previousStatus = previousParentSessionStatusRef.current;
@@ -2282,8 +2233,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
 
   useEffect(() => {
     if (!sessionId) return undefined;
-    // 样式调试态：不轮询真实子代理列表。
-    if (debugActive) return undefined;
     const hasRunningSubagents = subagents.some(subagent => subagent.status === 'running');
     const shouldPoll = isSubagentPreviewTabOpen ||
       hasRunningSubagents ||
@@ -2295,23 +2244,20 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     return () => window.clearInterval(timer);
   }, [
     currentSession?.status,
-    debugActive,
     fetchSubagents,
     isSubagentPreviewTabOpen,
     sessionId,
     subagents,
   ]);
 
-  // 样式调试态下直接用假 subagents（真实拉取链路已被旁路）。
-  const effectiveSubagents = debugPayload?.subagents ?? subagents;
   const subagentsByRunId = useMemo(() => new Map(
-    effectiveSubagents.map(subagent => [subagent.id, subagent]),
-  ), [effectiveSubagents]);
+    subagents.map(subagent => [subagent.id, subagent]),
+  ), [subagents]);
   const selectedSubagentForPanel = useMemo(() => (
     selectedSubagent
-      ? effectiveSubagents.find(subagent => subagent.id === selectedSubagent.id) ?? selectedSubagent
+      ? subagents.find(subagent => subagent.id === selectedSubagent.id) ?? selectedSubagent
       : null
-  ), [selectedSubagent, effectiveSubagents]);
+  ), [selectedSubagent, subagents]);
 
   const getToolGroupSubagents = useCallback((group: ToolGroupItem): SubagentSessionSummary[] => {
     const seen = new Set<string>();
@@ -3830,8 +3776,6 @@ if (isAgentBrowserPreviewTabOpen) {
   }, [currentSession?.messages]);
 
   useEffect(() => {
-    // 样式调试态：假消息不参与产物检测（会写 redux 甚至移文件）。
-    if (debugActive) return;
     if (!sessionId || !currentSession?.messages?.length) return;
 
     try {
@@ -3898,8 +3842,6 @@ if (isAgentBrowserPreviewTabOpen) {
 
   useEffect(() => {
     const detectProjectCandidates = window.electron?.shareDeployment?.detectProjectCandidates;
-    // 样式调试态：假会话没有真实工程目录可扫，跳过 IPC 探测。
-    if (debugActive) return;
     if (!sessionId || !detectProjectCandidates) return;
     const workingDirectory = currentSession?.cwd || '';
     type DetectProjectCandidatesInput = Parameters<typeof detectProjectCandidates>[0];
@@ -4009,15 +3951,13 @@ if (isAgentBrowserPreviewTabOpen) {
         }
       }
     });
-  }, [currentSession?.cwd, debugActive, dispatch, rawSessionArtifacts, sessionId]);
+  }, [currentSession?.cwd, dispatch, rawSessionArtifacts, sessionId]);
 
   // Mid-turn artifact detection: detect MEDIA/file artifacts from backfilled tool results
   // while still streaming. The main effect above runs on message content changes with no
   // streaming gate, but only detects from tool_use/link/markdown signals; backfilled
   // tool_result MEDIA tokens are additionally handled here during the turn.
   useEffect(() => {
-    // 样式调试态：跳过流式产物检测（会读盘）。
-    if (debugActive) return;
     if (!sessionId || !isStreaming || !currentSession?.messages?.length) return;
 
     try {
@@ -4115,10 +4055,9 @@ if (isAgentBrowserPreviewTabOpen) {
   }, [currentSession?.id, getConversationControlAnalyticsParams]);
 
   useEffect(() => {
-    if (debugActive) return;
     if (!currentSession?.id || messageRailIndex.length > 0) return;
     void coworkService.loadSessionMessageRailIndex(currentSession.id);
-  }, [currentSession?.id, debugActive, messageRailIndex.length]);
+  }, [currentSession?.id, messageRailIndex.length]);
 
   const loadTextExportMessages = useCallback(async (): Promise<CoworkMessage[]> => {
     if (!currentSession) return [];
@@ -4221,8 +4160,6 @@ if (isAgentBrowserPreviewTabOpen) {
 
   const handleExportDiagnostics = useCallback(async () => {
     if (!currentSession?.id) return;
-    // 样式调试态：假会话不打真实诊断收集。
-    if (debugActive) return;
     reportConversationNavigationAction({
       actionType: 'export_diagnostics_submit',
       params: getConversationControlAnalyticsParams(),
@@ -4244,7 +4181,7 @@ if (isAgentBrowserPreviewTabOpen) {
         ? i18nService.t('coworkExportDiagnosticsSuccess')
         : result.error || i18nService.t('coworkExportDiagnosticsFailed'),
     }));
-  }, [currentSession?.id, getConversationControlAnalyticsParams, debugActive]);
+  }, [currentSession?.id, getConversationControlAnalyticsParams]);
 
   const handleShareClick = (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -4833,7 +4770,6 @@ if (isAgentBrowserPreviewTabOpen) {
       return;
     }
 
-    if (debugActive) return;
     if (!currentSession?.id || isLoadingRailTargetRef.current) return;
 
     isLoadingRailTargetRef.current = true;
@@ -4846,7 +4782,7 @@ if (isAgentBrowserPreviewTabOpen) {
 
     currentRailIndexRef.current = railIndex;
     setCurrentRailIndex(railIndex);
-  }, [currentSession?.id, currentSession?.messages.length, currentSession?.totalMessages, isStreaming, updateShouldAutoScroll, debugActive]);
+  }, [currentSession?.id, currentSession?.messages.length, currentSession?.totalMessages, isStreaming, updateShouldAutoScroll]);
 
   // lastMessageContent and messagesLength are now sourced from memoized
   // selectors (selectLastMessageContent / selectCurrentMessagesLength)
@@ -5006,7 +4942,7 @@ if (isAgentBrowserPreviewTabOpen) {
   // 时的重试就是重试之前那一轮对话。
   const handleRetryActiveError = useCallback(() => {
     const pendingError = activeError;
-    if (!pendingError?.retryPrompt || isSessionBusy || debugActive) return;
+    if (!pendingError?.retryPrompt || isSessionBusy) return;
     setDismissedErrorMessageId(pendingError.messageId);
     // 点下去立刻点亮「正在准备请求…」。重试要走过一段异步链路（技能/kit 解析、
     // 引擎就绪检查、IPC）才轮到 coworkService 去设状态，中间几秒对话下面是空的：
@@ -5055,7 +4991,6 @@ if (isAgentBrowserPreviewTabOpen) {
   }, [
     activeError,
     currentSession?.id,
-    debugActive,
     dispatch,
     installedKits,
     isSessionBusy,
@@ -5390,16 +5325,12 @@ if (isAgentBrowserPreviewTabOpen) {
     ? railItems.length - 1
     : currentRailIndex;
   // 计划确认卡片的判据：最新那份计划 + 处于计划模式 + 没在跑 + 这轮还没确认过。
-  // 样式调试开关直接短路成「认最新那份计划」—— 计划确认不由 permission 通道派生
-  // （要协作模式 + 确认状态 + 文案哈希三样都对上，假会话喂不出这套状态）。
-  const planConfirmationReady = styleDebug.planConfirmation || (
-    Boolean(latestProposedPlan)
+  const planConfirmationReady = Boolean(latestProposedPlan)
     && draftCollaborationMode === CoworkCollaborationMode.Plan
     && !isSessionBusy
     && planConfirmation?.state === PlanConfirmationState.Awaiting
     && planConfirmation.messageId === latestProposedPlan?.messageId
-    && planConfirmation.planTextHash === latestProposedPlan?.planTextHash
-  );
+    && planConfirmation.planTextHash === latestProposedPlan?.planTextHash;
   const planConfirmationMessageId = planConfirmationReady
     ? (latestProposedPlan?.messageId ?? null)
     : null;
@@ -5463,10 +5394,8 @@ if (isAgentBrowserPreviewTabOpen) {
         : turn.assistantItems;
       const showAssistantBlock = visibleAssistantItems.length > 0 || showTypingIndicator;
       // Always render last 3 turns (needed for streaming, auto-scroll, and smooth UX)
-      // 样式调试假会话要一屏铺满所有分支，懒渲染只会留最后 3 轮。
       const alwaysRender = index >= turns.length - 3
-        || index === forcedRailTurnIndex
-        || Boolean(debugPayload);
+        || index === forcedRailTurnIndex;
 
       // Compute one rail index per conversation turn (must match grouped rail item logic).
       const hasAssistantContent = turn.assistantItems.some(
@@ -5529,22 +5458,16 @@ if (isAgentBrowserPreviewTabOpen) {
                   );
                 }}
                 showTypingIndicator={showTypingIndicator}
-                enginePreparing={
-                  debugPayload
-                    ? isLastTurn && debugPayload.enginePreparing
-                    : enginePreparing && isLastTurn
-                }
+                enginePreparing={enginePreparing && isLastTurn}
                 activityTimeline={isLastTurn ? currentActivityTimeline : []}
-                subagents={isLastTurn ? effectiveSubagents : []}
+                subagents={isLastTurn ? subagents : []}
                 isStreamingTurn={isSessionBusy && isLastTurn}
                 showCopyButtons={!isSessionBusy || !isLastTurn}
                 headerAgent={assistantHeaderAgent}
                 completedGoal={
-                  debugPayload
-                    ? (isLastTurn ? debugPayload.completedGoal : null)
-                    : isLastTurn && currentSession.goal?.status === CoworkGoalStatus.Complete
-                      ? currentSession.goal
-                      : null
+                  isLastTurn && currentSession.goal?.status === CoworkGoalStatus.Complete
+                    ? currentSession.goal
+                    : null
                 }
               />
             </div>
@@ -6372,8 +6295,6 @@ if (isAgentBrowserPreviewTabOpen) {
               detailLine={activeError.detailLine}
               detailText={activeError.detailText}
               onRetry={handleRetryActiveError}
-              // 样式调试态不参与置灰：调样式时看到的必须是真的样子（点下去由
-              // handleRetryActiveError 内部挡掉，不会真发消息）。
               retryDisabled={isSessionBusy || !activeError.retryPrompt}
             />
           ) : null}
@@ -6414,9 +6335,8 @@ if (isAgentBrowserPreviewTabOpen) {
           <div className={hasPendingInteraction ? 'hidden' : undefined}>
           <CoworkPromptInput
             ref={promptInputRef}
-            // 样式调试态：输入框只用于看样式，提交/停止一律不落到真实会话。
-            onSubmit={debugActive ? () => {} : handleSubmitPrompt}
-            onStop={debugActive ? () => {} : onStop}
+            onSubmit={handleSubmitPrompt}
+            onStop={onStop}
             isStreaming={isSessionBusy}
             canSteer={isStreaming && !isContextBusy}
             placeholder={i18nService.t(remoteManaged ? 'coworkRemoteManagedPlaceholder' : 'coworkContinuePlaceholder')}
@@ -6553,7 +6473,7 @@ if (isAgentBrowserPreviewTabOpen) {
                 : undefined}
               subagentPanel={(
                 <SubagentPanelContent
-                  subagents={effectiveSubagents}
+                  subagents={subagents}
                   loading={subagentsLoading}
                   selectedSubagent={selectedSubagentForPanel}
                   onBackToList={() => setSelectedSubagent(null)}

@@ -23,7 +23,6 @@ import ForceExitDialog from './components/commandDispatcher/ForceExitDialog';
 import { CoworkView } from './components/cowork';
 import { CoworkShortcutDirection, CoworkUiEvent } from './components/cowork/constants';
 import EngineFailureOverlay from './components/cowork/EngineFailureOverlay';
-import StyleDebugToggle, { useStyleDebugState } from './components/cowork/StyleDebugToggle';
 import { useEnterpriseLogo } from './components/EnterpriseLogo';
 import LibraryView from './components/library/LibraryView';
 import { LoginView } from './components/login';
@@ -296,12 +295,6 @@ const initPassRunningRef = useRef(false);
   }, []);
 
   const isLoginRequired = enterpriseConfig?.ui?.login !== 'hide' && !isLoggedIn;
-  // ── 确认卡片的样式调试（dev-only）──────────────────────────────────────────
-  // 与假会话共用同一个「样式调试」开关（状态在 styleDebugToggle 的模块级 store 里，
-  // 这里和 CoworkSessionDetail 读的是同一份）。三类系统交互（提问 / 执行权限 /
-  // 计划确认）都内联在会话的输入框槽位，假请求由 CoworkSessionDetail 直接读 store；
-  // 这一层只剩悬浮条本身。生产构建下恒为关闭。
-  const styleDebug = useStyleDebugState();
   const isUpdateInteractionBlocked = shouldBlockAppInteractionForUpdate(
     isUserInitiatedUpdateFlowActive,
     appUpdateState.status,
@@ -2043,17 +2036,6 @@ if (ENABLE_OFFICIAL_FIRST_RUN_WELCOME && privacyAgreed === false) {
         />
       )}
       <ForceExitDialog />
-      {/* 样式调试悬浮条（dev-only，内部自带 DEV 门禁）：假会话 + 确认卡片形态。 */}
-      <StyleDebugToggle
-        enabled={styleDebug.enabled}
-        bottomState={styleDebug.bottomState}
-        permissionKind={styleDebug.permissionKind}
-        planConfirmation={styleDebug.planConfirmation}
-        toggle={styleDebug.toggle}
-        setBottomState={styleDebug.setBottomState}
-        setPermissionKind={styleDebug.setPermissionKind}
-        setPlanConfirmation={styleDebug.setPlanConfirmation}
-      />
       </SkinPresentationScope>
     </SkinProvider>
   );

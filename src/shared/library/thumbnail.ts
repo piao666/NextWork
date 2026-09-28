@@ -36,9 +36,13 @@ export const LibraryThumbnailLimits = {
   CaptureTimeoutMs: 5_000,
   PresentationTimeoutMs: 3_000,
   MaxRenderAttempts: 2,
-  // Interval between capture attempts while waiting for the window to commit a
-  // frame whose presentation stamp matches the current render generation.
+  // First wait (PresentationRetryDelayMs) and the ceiling it doubles up to
+  // (PresentationRetryDelayMaxMs) between capture attempts, while waiting for
+  // the window to commit a frame whose presentation stamp matches the current
+  // render generation. A fixed short interval starves that commit rather than
+  // catching it — see captureCommittedThumbnailPresentation.
   PresentationRetryDelayMs: 50,
+  PresentationRetryDelayMaxMs: 300,
 } as const;
 
 export const LibraryThumbnailRequestPriority = {

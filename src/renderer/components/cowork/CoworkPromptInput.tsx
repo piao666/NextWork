@@ -3883,19 +3883,13 @@ const effectiveModelIsAvailable = useMemo(() => (
     void handleIncomingFiles(files, 'paste');
   }, [disabled, handleIncomingFiles, voiceInputLocksEditing]);
 
-  const canSubmit = !disabled
-    && !isVoiceRecognizing
-    && !isPatchingModel
-    // auto 态下 override 失效是脏数据（见 autoModelActive 注释），不挡提交：
-    // 引擎会换模型。手选态照旧挡住（模型不可用必须让用户先改）。
-    && (!agentModelIsInvalid || !manualModelMode)
-    && (effectiveModelIsAvailable || resolveSubmitModelAccessPrompt() === ModelAccessPromptKind.Login)
-    && (!!activeTextareaValue.trim() || (!steerInputActive && (hasAttachments || browserAnnotationBatches.length > 0)));
+  // canSubmit 已下移到「定时任务模型是否可用」的判定之后 —— 它现在要读那个判据，
+  // 而判据依赖 scheduledTask，定义在下面。
 
-  // 手选模式下模型不可用（这个 ref 不在服务端模型列表里解析不出来）→ 正在跑
-  // 的任务立刻停。提交时的拦截由上面的 canSubmit 管；这里补的是「任务已经跑起来
-  // 之后，模型才被判成不可用」那条路 —— 不能让它带着一个失效模型继续往下跑完。
-  // 只管手选（非 auto）：auto 态模型不可用是换下一个模型，不是停。
+  // 手选模式下模型不可用（这个 ref 不在服务端模型列表里解析不出来）→ 正在跑的任务
+  // 立刻停。提交时的拦截由 canSubmit 管（定义见下方定时任务模型判定之后）；这里补的
+  // 是「任务已经跑起来之后，模型才被判成不可用」那条路 —— 不能让它带着一个失效模型
+  // 继续往下跑完。只管手选（非 auto）：auto 态模型不可用是换下一个模型，不是停。
   // 2026-09-22 用户反复要求：非 auto 下模型报错/不可用，任务当场停止。
   const stopForInvalidModelRef = useRef(onStop);
   stopForInvalidModelRef.current = onStop;
@@ -4278,6 +4272,53 @@ const effectiveModelIsAvailable = useMemo(() => (
     return resolveOpenClawModelRef(scheduledTaskModelRef, availableModels)
       ?? ({ id: '__invalid__', name: scheduledTaskModelRef.split('/').pop() || scheduledTaskModelRef } as Model);
   }, [scheduledTaskModelRef, availableModels]);
+  // 任务钉的那个模型已经不在服务端目录里（后台停用 / 套餐下架，服务端推 MODEL_AUTH_CHANGED
+  // 后目录会实时更新）→ 胶囊照旧如实显示裸 id（那就是引擎手里那个，界面必须等于实际状态），
+  // 但底下要跟一条红字、提交要挡住。判据复用上面已经算好的伪 Model，不再解析第二次。
+  //
+  // 定时任务会话不给手选，所以这里不是「让用户重选模型」，而是告诉他这个任务已经跑不动了：
+  // 要么去任务里改模型，要么等后台把模型放回来。
+  const scheduledTaskModelIsInvalid = scheduledTaskModel?.id === '__invalid__';
+
+  const canSubmit = !disabled
+    && !isVoiceRecognizing
+    && !isPatchingModel
+    // auto 态下 override 失效是脏数据（见 autoModelActive 注释），不挡提交：
+    // 引擎会换模型。手选态照旧挡住（模型不可用必须让用户先改）。
+    && (!agentModelIsInvalid || !manualModelMode)
+    // 定时任务会话没有「用户手选」这一步可救 —— 它钉的是任务 payload.model，
+    // 所以不看 auto/手选，一律挡住：拿一个后台已经停掉的模型去跑，跑完也只是一条
+    // 模型报错，不如不让它发出去。
+    && !scheduledTaskModelIsInvalid
+    && (effectiveModelIsAvailable || resolveSubmitModelAccessPrompt() === ModelAccessPromptKind.Login)
+    && (!!activeTextareaValue.trim() || (!steerInputActive && (hasAttachments || browserAnnotationBatches.length > 0)));
+
+  // 定时任务会话：任务已经跑起来之后，模型才被后台停用（WS 推 MODEL_AUTH_CHANGED →
+  // 目录实时更新 → 这个 ref 解析不出来）→ 与普通对话一样当场停轮次，并落一条可见的
+  // 模型错误给上面的 warning 条和对话流。上面的 canSubmit 管「还没发出去」，
+  // 这里管「已经跑起来了」。
+  useEffect(() => {
+    if (!scheduledTaskModelIsInvalid || !scheduledTaskModelRef || !isStreaming || !sessionId) return;
+    logPromptModelSelection(
+      'warn',
+      `scheduled task model ${scheduledTaskModelRef} for session ${sessionId} became unavailable while running; stopping the turn.`,
+    );
+    dispatch(addMessage({
+      sessionId,
+      message: {
+        id: `scheduled-model-unavailable-${Date.now()}`,
+        type: 'system',
+        content: i18nService.t('scheduledTasksFormValidationModelUnavailable'),
+        timestamp: Date.now(),
+        metadata: {
+          // 与普通对话那条同源，走 model not allowed 分类。
+          error: `model not allowed: ${scheduledTaskModelRef}`,
+          isError: true,
+        },
+      },
+    }));
+    stopForInvalidModelRef.current?.();
+  }, [dispatch, isStreaming, scheduledTaskModelIsInvalid, scheduledTaskModelRef, sessionId]);
 
   const largeModelSelector = showModelSelector ? (
     <div ref={modelSelectorGroupRef} className="flex min-w-0 flex-col items-start gap-1">
@@ -4299,7 +4340,8 @@ const effectiveModelIsAvailable = useMemo(() => (
         // autoModeActive：patch 没落地时那个值让开关和按钮互相打架。
         // value 有三条路：有模型 → 显示模型名；是定时任务会话但没有模型
         // （systemEvent 类任务）→ null，交给 defaultLabel 的 "Auto"；
-        // 普通对话 → 照旧走用户手选那套。不展示任何报错。
+        // 普通对话 → 照旧走用户手选那套（模型不可用由下面那条红字提示，见
+        // scheduledTaskModelIsInvalid）。
         value={scheduledTaskModel
           ? scheduledTaskModel
           : (scheduledTask
@@ -4408,9 +4450,11 @@ const effectiveModelIsAvailable = useMemo(() => (
           reportModelSelected(selectedModel, meta.group, 'agent', currentAgentId);
         }}
       />
-      {agentModelIsInvalid && manualModelMode && (
+      {(scheduledTaskModelIsInvalid || (agentModelIsInvalid && manualModelMode)) && (
         <span className="max-w-60 text-[11px] leading-4 text-red-500">
-          {i18nService.t('agentModelInvalidHint')}
+          {i18nService.t(scheduledTaskModelIsInvalid
+            ? 'scheduledTasksFormValidationModelUnavailable'
+            : 'agentModelInvalidHint')}
         </span>
       )}
       </div>

@@ -815,7 +815,7 @@ export class SqliteStore {
         let existingSystemPrompt = '';
         try {
           const spRow = this.db
-            .prepare("SELECT value FROM cowork_config WHERE key = 'systemPrompt' AND owner_account_key = ?")
+            .prepare("SELECT value FROM cowork_config WHERE key = 'systemPrompt' AND (owner_account_key = ? OR owner_account_key IS NOT NULL) /* 隔离停用 0928 */")
             .get(LOCAL_ACCOUNT_OWNER_KEY) as { value: string } | undefined;
           if (spRow?.value) {
             existingSystemPrompt = spRow.value;
@@ -917,7 +917,7 @@ export class SqliteStore {
     try {
       if (this.get<string>(AGENT_WORKING_DIRECTORY_BACKFILL_KEY) !== '1') {
         const cwdRow = this.db
-          .prepare("SELECT value FROM cowork_config WHERE key = 'workingDirectory' AND owner_account_key = ?")
+          .prepare("SELECT value FROM cowork_config WHERE key = 'workingDirectory' AND (owner_account_key = ? OR owner_account_key IS NOT NULL) /* 隔离停用 0928 */")
           .get(LOCAL_ACCOUNT_OWNER_KEY) as { value: string } | undefined;
         const legacyWorkingDirectory = cwdRow?.value?.trim() || '';
         if (legacyWorkingDirectory) {

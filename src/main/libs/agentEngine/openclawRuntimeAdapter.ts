@@ -2255,6 +2255,27 @@ const getEnterpriseQuotaErrorMessage = (
   }
 };
 
+/**
+ * 余额不足对外只有一句话。
+ *
+ * `CoworkErrorI18nKey.InsufficientBalance` 的译文是「API 余额不足，请充值后重试。」——
+ * 那是给「自己就能充值」的场景写的。本产品是企业版：员工手上没有充值入口，这句对他
+ * 不可执行。定时任务运行历史（renderer 的 formatScheduledTaskLastError）与 IM 回执
+ * （imGatewayManager）说的都是企业版那句，会话错误条没有理由说另一句。
+ *
+ * 2026-09-28 测试反馈：同一个余额不足，会话错误条说「登录状态已过期，请重新登录后
+ * 继续使用 NextWork 套餐模型。」、定时任务详情页说「当前余额不足，请企业管理员充值后
+ * 继续使用」，并排看是两句不同的话。归类归归类，文案只有一句。
+ *
+ * 只换文案，不动判定：企业配额那三种精确文案（成员周期额度/共享额度/积分包过期）
+ * 各有自己的 key，不经过这里。
+ */
+const resolveCoworkErrorCopy = (key: string): string => (
+  key === CoworkErrorI18nKey.InsufficientBalance
+    ? t('coworkErrorEnterpriseInsufficientBalance')
+    : t(key)
+);
+
 const buildResolvedRuntimeError = (
   message: string,
   enterpriseQuotaError: EnterpriseQuotaErrorDetails | null = null,
@@ -2282,7 +2303,7 @@ export function resolveOpenClawRuntimeError(
   // preserved raw metadata identifies a provider-capacity failure.
   if (metadataClassifiedKey === CoworkErrorI18nKey.ModelOverloaded) {
     consumeRecentOpenClawTokenProxyQuotaError();
-    return buildResolvedRuntimeError(t(metadataClassifiedKey));
+    return buildResolvedRuntimeError(resolveCoworkErrorCopy(metadataClassifiedKey));
   }
   // OpenClaw's generic "LLM request failed." template names no cause of its own,
   // so whatever the preserved metadata says must win over the raw text. Handle it
@@ -2292,20 +2313,29 @@ export function resolveOpenClawRuntimeError(
     // 只取一次：欠费证据在这一整个分支里是共享的（原来三处各 consume 一次，
     // 前一处取走后两处必然拿到 null，本就只可能命中一条）。
     const recentQuotaError = consumeRecentOpenClawTokenProxyQuotaError();
-    // 引擎**明确**说是凭证失效（HTTP 401 / `auth_refresh` / `auth_invalid_token`）时，
-    // 窗口期内恰好残留的欠费证据不该推翻它 —— 那才是真的「请重新登录」，按证据翻成
-    // 「余额不足」会把用户引去充值。只有单凭 `failoverReason:"auth"` 这种引擎自己
-    // 也没拿准的粗归类（客户机那次 `providerRuntimeFailureKind` 给的是 `unclassified`），
-    // 才让代理层的欠费证据说话。
     const explicitTokenFailure = isExplicitTokenFailureMetadata(metadata);
-    if (
-      isLobsterAILoginExpiredMetadata(metadata)
-      && (!recentQuotaError || explicitTokenFailure)
-    ) {
+    // 只有引擎**明确**说凭证失效（HTTP 401 / `auth_refresh` / `auth_invalid_token`）
+    // 才请用户重新登录。单凭 `failoverReason:"auth"` 不足以判登录过期 —— 那是引擎
+    // 自己也没拿准的粗归类，实证里它装的基本都是 403 欠费：
+    //   2026-09-26 客户机、09-27 本机 17:53/17:56/18:01 三次、09-28 测试反馈，
+    //   上游原文全是 `403 用户额度不足, 剩余额度: ¥0.000000`，引擎日志里
+    //   `failover decision: ... reason=auth`，而发给 app 的 metadata 只剩
+    //   `failoverReason:"auth"`（没有 httpCode、没有原文，见引擎
+    //   embedded-agent-subscribe.handlers.lifecycle.ts 的 lifecycleErrorMetadata）。
+    // 原先这里还留了一条「有欠费证据才翻案」的口子（`!recentQuotaError`），但那份证据
+    // 是 token proxy 的全局单例、**取一次就清**，而同一份失败会被好几个出口各归类一次
+    // （lifecycle 兜底 / chat error / chat.final 兜底 / cron 终态），谁先跑到谁把证据
+    // 拿走 —— 于是同一次欠费，会话错误条说「登录状态已过期」、定时任务详情页说
+    // 「当前余额不足」，用户看到两句互相矛盾的话（2026-09-28 测试反馈）。
+    // 判据不该依赖「谁先消费」这种时序运气：真·登录过期有那三条硬证据兜着，
+    // 剩下的模糊 auth 按实证归到余额不足。
+    if (isLobsterAILoginExpiredMetadata(metadata) && explicitTokenFailure) {
       return buildResolvedRuntimeError(t(CoworkErrorI18nKey.LobsterAILoginExpired));
     }
-    // 引擎只凭 `failoverReason:"auth"` 就断言「登录已过期」，而代理层手上握着欠费证据 ——
-    // 以证据为准。
+    // 走到这里 = 引擎说这是 auth 类的错，但一条硬证据都没有：要么是按
+    // `failoverReason:"auth"` 粗归类，要么是 httpCode 传上来了 403 被
+    // `isLobsterAILoginExpiredMetadata` 排除掉。两种都按余额不足说 —— 上游 403 的
+    // 具体原因在代理层握着的原文里（`recentQuotaError`），能取出企业配额的精确文案就用它。
     //
     // 2026-09-26 客户机实证：同一个 403「用户额度不足, 剩余额度: ¥0.000000」，
     // 手动会话拿到原文时文案是对的；cron run 拿到的是 `LLM request failed.` +
@@ -2325,7 +2355,7 @@ export function resolveOpenClawRuntimeError(
           enterpriseQuotaError,
         );
       }
-      return buildResolvedRuntimeError(t(CoworkErrorI18nKey.InsufficientBalance));
+      return buildResolvedRuntimeError(resolveCoworkErrorCopy(CoworkErrorI18nKey.InsufficientBalance));
     }
     if (metadataClassifiedKey) {
       if (metadataClassifiedKey === CoworkErrorI18nKey.QuotaExhausted) {
@@ -2340,7 +2370,7 @@ export function resolveOpenClawRuntimeError(
           );
         }
       }
-      return buildResolvedRuntimeError(t(metadataClassifiedKey));
+      return buildResolvedRuntimeError(resolveCoworkErrorCopy(metadataClassifiedKey));
     }
     if (recentQuotaError) {
       const enterpriseQuotaError = resolveEnterpriseQuotaError(
@@ -2386,7 +2416,7 @@ export function resolveOpenClawRuntimeError(
         );
       }
     }
-    return buildResolvedRuntimeError(t(classifiedKey));
+    return buildResolvedRuntimeError(resolveCoworkErrorCopy(classifiedKey));
   }
 
   // Last line of defence: engine copy that already reads as Chinese (its own

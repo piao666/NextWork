@@ -58,8 +58,11 @@ interface QueuedThumbnailRequest {
 export const LibraryThumbnailCacheVersion = {
   RasterCanvas: 'raster-canvas-v1',
   DirectCanvas: 'direct-canvas-v1',
-  PresentedFrame: 'presentation-stamp-v3',
-  PptxFirstSlidePresentedFrame: 'pptx-source-aware-presentation-stamp-v5',
+  // Bumped when the capture barrier stopped accepting a stale (pre-fit) frame:
+  // v3 entries are pictures of the page before it was scaled and centred, and
+  // they outlive every upgrade until the source file itself changes.
+  PresentedFrame: 'presentation-stamp-v4',
+  PptxFirstSlidePresentedFrame: 'pptx-source-aware-presentation-stamp-v6',
 } as const;
 // A rendered thumbnail that lands under this many bytes is a solid-background
 // blank frame (a 480x270 fill is ~1.3 KB). Older builds cached those permanently;

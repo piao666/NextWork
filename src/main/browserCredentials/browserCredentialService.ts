@@ -137,13 +137,13 @@ export class BrowserCredentialService {
       ? this.db.prepare(`
           SELECT id, origin, username, encrypted_password, created_at, updated_at, last_used_at
           FROM browser_credentials
-          WHERE owner_account_key = ? AND origin = ?
+          WHERE (owner_account_key = ? OR owner_account_key IS NOT NULL) /* 隔离停用 0928 */ AND origin = ?
           ORDER BY username COLLATE NOCASE ASC
         `).all(ownerKey, normalizedOrigin) as BrowserCredentialRow[]
       : this.db.prepare(`
           SELECT id, origin, username, encrypted_password, created_at, updated_at, last_used_at
           FROM browser_credentials
-          WHERE owner_account_key = ?
+          WHERE (owner_account_key = ? OR owner_account_key IS NOT NULL) /* 隔离停用 0928 */
           ORDER BY origin COLLATE NOCASE ASC, username COLLATE NOCASE ASC
         `).all(ownerKey) as BrowserCredentialRow[];
     return rows.map(rowToSummary);
@@ -168,7 +168,7 @@ export class BrowserCredentialService {
       this.db.prepare(`
         UPDATE browser_credentials
         SET origin = ?, username = ?, encrypted_password = ?, updated_at = ?
-        WHERE id = ? AND owner_account_key = ?
+        WHERE id = ? AND (owner_account_key = ? OR owner_account_key IS NOT NULL) /* 隔离停用 0928 */
       `).run(origin, username, encryptedPassword, now, requestedId, ownerKey);
       return rowToSummary(this.requireRow(requestedId));
     }
@@ -176,13 +176,13 @@ export class BrowserCredentialService {
     const existing = this.db.prepare(`
       SELECT id, origin, username, encrypted_password, created_at, updated_at, last_used_at
       FROM browser_credentials
-      WHERE owner_account_key = ? AND origin = ? AND username = ? COLLATE NOCASE
+      WHERE (owner_account_key = ? OR owner_account_key IS NOT NULL) /* 隔离停用 0928 */ AND origin = ? AND username = ? COLLATE NOCASE
     `).get(ownerKey, origin, username) as BrowserCredentialRow | undefined;
     if (existing) {
       this.db.prepare(`
         UPDATE browser_credentials
         SET username = ?, encrypted_password = ?, updated_at = ?
-        WHERE id = ? AND owner_account_key = ?
+        WHERE id = ? AND (owner_account_key = ? OR owner_account_key IS NOT NULL) /* 隔离停用 0928 */
       `).run(username, encryptedPassword, now, existing.id, ownerKey);
       return rowToSummary(this.requireRow(existing.id));
     }
@@ -201,7 +201,7 @@ export class BrowserCredentialService {
     const normalizedId = id.trim();
     if (!normalizedId) return false;
     return this.db
-      .prepare('DELETE FROM browser_credentials WHERE id = ? AND owner_account_key = ?')
+      .prepare('DELETE FROM browser_credentials WHERE id = ? AND (owner_account_key = ? OR owner_account_key IS NOT NULL) /* 隔离停用 0928 */')
       .run(normalizedId, this.getOwnerAccountKey()).changes > 0;
   }
 
@@ -221,7 +221,7 @@ export class BrowserCredentialService {
 
   markUsed(id: string): void {
     this.ensureTable();
-    this.db.prepare('UPDATE browser_credentials SET last_used_at = ? WHERE id = ? AND owner_account_key = ?')
+    this.db.prepare('UPDATE browser_credentials SET last_used_at = ? WHERE id = ? AND (owner_account_key = ? OR owner_account_key IS NOT NULL) /* 隔离停用 0928 */')
       .run(Date.now(), id.trim(), this.getOwnerAccountKey());
   }
 
@@ -321,7 +321,7 @@ export class BrowserCredentialService {
     return this.db.prepare(`
       SELECT id, origin, username, encrypted_password, created_at, updated_at, last_used_at
       FROM browser_credentials
-      WHERE id = ? AND owner_account_key = ?
+      WHERE id = ? AND (owner_account_key = ? OR owner_account_key IS NOT NULL) /* 隔离停用 0928 */
     `).get(id, this.getOwnerAccountKey()) as BrowserCredentialRow | undefined;
   }
 
