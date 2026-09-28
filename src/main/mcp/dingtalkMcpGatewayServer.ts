@@ -568,6 +568,163 @@ const PRIORITY_TOOLS = [
   'get_user_todos_in_current_org', 'create_personal_todo', 'get_my_todo_list',
 ];
 
+// ── 跨 server 工具名纠正 ───────────────────────────────────────────────────
+// 同一套能力在 28 个 server 上存在多份重名/近名副本：搜群在发消息那个 server
+// (0a16…) 上叫 search_groups_by_keyword，在另一个 server (450e…) 上叫
+// search_groups；搜消息同理（search_messages_by_keyword ↔ search_messages）。
+// server 在目录里只以 hex id 出现、不带任何产品标签，于是模型会把 A server 的
+// 工具名拿去调 B server。
+// 2026-09-28 实测事故：模型用 search_messages 调 0a16… → 裸 TOOL_NOT_FOUND，
+// 错误里没有任何「真名是什么 / 这个名字在哪儿存在」的线索，模型遂换关键词盲试
+// 9 次，整轮 70 秒，最后回复「没找到这个群」。失败即纠正一次，就能省掉整段瞎试。
+const serverToolsCache = new Map();
+const SERVER_TOOLS_TTL_MS = 10 * 60 * 1000;
+
+// 工具清单缓存：既给下面的纠正逻辑用，也让 dingtalk_list_servers 的重复调用不再
+// 每次重打 30 个 server（那 30 个并发 HTTPS 就是目录查询里的固定开销）。
+async function toolsOfServer(id) {
+  const hit = serverToolsCache.get(id);
+  if (hit && Date.now() - hit.at < SERVER_TOOLS_TTL_MS) return hit.tools;
+  const r = await mcpRpc(id, 'tools/list', {});
+  const tools = r.msg && r.msg.result && Array.isArray(r.msg.result.tools)
+    ? r.msg.result.tools.map(function (t) {
+        return { name: t.name, description: t.description || '' };
+      })
+    : [];
+  // 探测失败（空数组）不缓存：否则一次网络抖动会把「这个 server 没有工具」钉死
+  // 十分钟，纠正逻辑反而指错路。
+  if (tools.length > 0) serverToolsCache.set(id, { at: Date.now(), tools: tools });
+  return tools;
+}
+
+function stemOf(name) {
+  return String(name || '').split('_').slice(0, 2).join('_');
+}
+
+// 给定 (server, tool) 的 TOOL_NOT_FOUND，返回一段给模型看的纠正提示；无线索时
+// 返回空串（调用方退回原来的裸错误）。
+async function explainToolNotFound(srv, tool) {
+  const wanted = String(tool || '');
+  if (!wanted) return '';
+  const ids = [srv].concat(SERVER_IDS.filter(function (id) { return id !== srv; }));
+  const probes = await Promise.all(ids.map(function (id) {
+    return toolsOfServer(id).then(
+      function (tools) { return { id: id, names: tools.map(function (t) { return t.name; }) }; },
+      function () { return { id: id, names: [] }; },
+    );
+  }));
+  const mine = probes.filter(function (p) { return p.id === srv; })[0];
+  const ownNames = mine ? mine.names : [];
+  const lines = [];
+
+  // 情形一：名字本身是对的，只是挂在了别的 server 上。
+  const exact = probes.filter(function (p) {
+    return p.id !== srv && p.names.indexOf(wanted) !== -1;
+  });
+  if (exact.length > 0) {
+    lines.push('工具 ' + wanted + ' 不在你指定的 server 上，但在这些 server 上存在：'
+      + exact.map(function (p) { return p.id; }).join('、')
+      + '。若你要的本就是这份能力，换用上面的 server 重调一次。');
+  }
+
+  // 情形二：server 是对的，名字是别的 server 上那份的写法。
+  if (ownNames.length > 0) {
+    const stem = stemOf(wanted);
+    const near = ownNames.filter(function (n) {
+      return n !== wanted && (n.indexOf(stem) === 0 || stem.indexOf(stemOf(n)) === 0);
+    });
+    if (near.length > 0) {
+      lines.push('你指定的这个 server 上没有 ' + wanted + '，但有一组名字相近的工具：'
+        + near.slice(0, 10).join(' / ')
+        + '。你要的能力很可能就在其中——server 保持不变，只换工具名重调一次。');
+    }
+  }
+
+  if (lines.length === 0) return '';
+  lines.push('不要把同一个错误调用换关键词反复重试；按上面的 server+tool 改一次，或者如实告诉用户这个能力当前不可用。');
+  return lines.join('\n');
+}
+
+// ── 参数名不匹配纠正 + 重复调用闸门 ──────────────────────────────────────────
+// 参数名传错同样伪装成「失败 + 空」：search_groups_by_keyword 的 schema 要
+// {OpenSearchRequest:{query}}，传 {keyword} 时 mcp-gw **不报缺必填**，直接回
+// {"result":{"value":[]},"success":false}——和「真的查无此群」长得完全一样。
+// 2026-09-28 实测事故：模型照提示词的示例参数名连试 33 次、空转 98 秒；换成
+// 真参数名当场命中。所以失败且结果为空时，必须取 schema 对一遍 args 的键名，
+// 把「参数名不对」这点破——否则模型无从自我纠正。
+const toolSchemaCache = new Map();
+
+async function schemaOfTool(srv, tool) {
+  const key = srv + '|' + tool;
+  const hit = toolSchemaCache.get(key);
+  if (hit && Date.now() - hit.at < SERVER_TOOLS_TTL_MS) return hit.schema;
+  const r = await mcpRpc(srv, 'tools/list', {});
+  const list = r.msg && r.msg.result && Array.isArray(r.msg.result.tools) ? r.msg.result.tools : [];
+  const found = list.filter(function (t) { return t.name === tool; })[0];
+  const schema = found && found.inputSchema ? found.inputSchema : null;
+  if (schema) toolSchemaCache.set(key, { at: Date.now(), schema: schema });
+  return schema;
+}
+
+function describeSchemaShape(schema) {
+  const props = schema && schema.properties && typeof schema.properties === 'object'
+    ? Object.keys(schema.properties) : [];
+  const required = Array.isArray(schema && schema.required) ? schema.required : [];
+  return props.map(function (k) {
+    const sub = schema.properties[k];
+    if (sub && sub.type === 'object' && sub.properties) {
+      const inner = Object.keys(sub.properties);
+      const innerReq = Array.isArray(sub.required) ? sub.required : [];
+      return k + ' = {' + inner.map(function (n) {
+        return n + (innerReq.indexOf(n) !== -1 ? '(必填)' : '');
+      }).join(', ') + '}';
+    }
+    return k + (required.indexOf(k) !== -1 ? '(必填)' : '');
+  }).join('；');
+}
+
+async function explainArgMismatch(srv, tool, args) {
+  const schema = await schemaOfTool(srv, tool).catch(function () { return null; });
+  const props = schema && schema.properties && typeof schema.properties === 'object'
+    ? Object.keys(schema.properties) : [];
+  if (props.length === 0) return '';
+  const required = Array.isArray(schema.required) ? schema.required : [];
+  const given = args && typeof args === 'object' && !Array.isArray(args) ? Object.keys(args) : [];
+  const unknown = given.filter(function (k) { return props.indexOf(k) === -1; });
+  const missing = required.filter(function (k) { return given.indexOf(k) === -1; });
+  if (unknown.length === 0 && missing.length === 0) return '';
+  const parts = [];
+  if (missing.length > 0) parts.push('缺少必填参数 ' + missing.join('、') + '。');
+  if (unknown.length > 0) parts.push('你传的 ' + unknown.join('、') + ' 不在这个工具的参数列表里。');
+  return '**你这次调用的参数名和工具要求对不上**——钉钉对错误的参数名不报错，只会回一个空结果冒充「查无数据」。'
+    + parts.join('')
+    + ' 这个工具要求 args 形如：' + describeSchemaShape(schema)
+    + '。请按上面的形状改一次参数名后重调（一律以 schema 为准，不要照抄提示词或技能文档里的示例参数名）。';
+}
+
+// 同一个 (server, tool, args) 完全不变的重复调用，结果必然一样。加这道闸门是
+// 因为模型会把「失败/空」读成「再试一次就会好」——2026-09-28 实测同一调用重复
+// 33 次、98 秒。第 3 次起直接打断，逼它换做法或如实收尾。对发送类工具同样有效
+// （同参数重复发消息本来就会重复送达）。
+const recentCallLog = new Map();
+const DUP_WINDOW_MS = 90 * 1000;
+const DUP_LIMIT = 3;
+
+function duplicateCallGate(srv, tool, args) {
+  const key = srv + '|' + tool + '|' + JSON.stringify(args || {});
+  const now = Date.now();
+  const prev = recentCallLog.get(key);
+  const rec = prev && now - prev.firstAt < DUP_WINDOW_MS ? prev : { count: 0, firstAt: now };
+  rec.count += 1;
+  recentCallLog.set(key, rec);
+  if (rec.count < DUP_LIMIT) return '';
+  return '你已经用**完全相同的参数**调用过 ' + tool + ' ' + (rec.count - 1) + ' 次，钉钉每次返回的都是同一个结果，第 '
+    + rec.count + ' 次也一样。**重复同一次调用不会改变结果。**请立刻换做法：'
+    + '改用别的工具（例如列群/列会话类工具取全量列表）、'
+    + '或先 dingtalk_get_tool_schema 核对参数名、'
+    + '或直接如实告诉用户你没找到——**不要再重复这个调用**。';
+}
+
 server.registerTool('dingtalk_list_servers', {
   description: 'Find which DingTalk mcp-gw server exposes the capability you need. PREFER passing query (keyword like 考勤/attendance/todo/日程/发消息/找人): you then get ONLY the matching servers and tools with FULL descriptions. LOOKING FOR A PERSON BY NAME (to DM them or check their profile/position/job number/phone)? Stop hunting: it is enterprise_person_search on server ai-search, and its result carries the openDingTalkId that send_personal_message needs as receiverOpenDingTalkId. Searching 通讯录 / 联系人 / contact will NOT match it — that tool is named person_search and described as 企业内找人 — so an empty result there does not mean the capability is missing. Without query it enumerates all 28 servers (name + truncated description) — large, so use it only when you genuinely have no keyword yet. If a query returns nothing, the capability is NOT in the gateway: do NOT retry other keywords or re-list, tell the user plainly instead. Then call dingtalk_get_tool_schema(server, tool) for the inputSchema BEFORE constructing args. Cached for the process lifetime.',
   inputSchema: {
@@ -591,14 +748,12 @@ server.registerTool('dingtalk_list_servers', {
   // compact, ~700 tools × long Chinese descriptions overflow the tool-result cap.
   // Servers exposing PRIORITY_TOOLS are reordered to the front (stable sort) so a
   // result still shows the daily-use tools first.
+  // toolsOfServer caches each server's tool list for 10 minutes, so repeat calls
+  // in the same turn (and the correction path in dingtalk_call) skip the 30
+  // concurrent HTTPS round-trips entirely.
   const results = await Promise.all(SERVER_IDS.map(async (id) => {
     try {
-      const r = await mcpRpc(id, 'tools/list', {});
-      const tools = r.msg && r.msg.result && Array.isArray(r.msg.result.tools)
-        ? r.msg.result.tools.map(function (t) {
-            return { name: t.name, description: t.description || '' };
-          })
-        : [];
+      const tools = await toolsOfServer(id);
       return { server: id, mode: modeCache.get(id) || null, tools };
     } catch (e) {
       const err = e instanceof Error ? e.message : String(e);
@@ -692,17 +847,25 @@ server.registerTool('dingtalk_call', {
   inputSchema: {
     server: z.string().min(1).describe('mcp-gw server id (hex or named) — get it from dingtalk_list_servers'),
     tool: z.string().min(1).describe('MCP tool name (snake_case), e.g. get_user_todos_in_current_org / create_personal_todo'),
-    args: z.record(z.string(), z.unknown()).optional().describe('Tool arguments as a JSON object (passed as JSON-RPC params.arguments)'),
+    args: z.record(z.string(), z.unknown()).optional().describe('Tool arguments as a JSON object. The BUSINESS parameters go HERE, nested one level down — server / tool / args are the only three top-level keys. Example: {"dimension":["name"],"keyword":"吴慧丽"}. Passing them at the top level (or omitting args) makes mcp-gw run the tool with EMPTY arguments and return {"result":[],"success":true}, which looks exactly like "no data found" but is not.'),
   },
 }, async ({ server: srv, tool, args }) => {
   if (!srv || !tool) {
     return textResult('server and tool are required', true);
   }
+  // 完全相同的 (server, tool, args) 重复到第 3 次已无信息增量，直接打断
+  // （见 duplicateCallGate 注释：模型会把「空/失败」读成「再试一次就会好」）。
+  const dupHint = duplicateCallGate(srv, tool, args);
+  if (dupHint) return textResult(dupHint, true);
   try {
     const r = await mcpRpc(srv, 'tools/call', { name: tool, arguments: injectAiBadgeArg(tool, args) });
     const msg = r.msg;
     if (msg && msg.error) {
-      return textResult(annotateOrgNotAuthorized('mcp-gw error: ' + JSON.stringify(msg.error)), true);
+      const errJson = JSON.stringify(msg.error);
+      const hint = /TOOL_NOT_FOUND|tool was not found|tool not found/i.test(errJson)
+        ? await explainToolNotFound(srv, tool)
+        : '';
+      return textResult(annotateOrgNotAuthorized('mcp-gw error: ' + errJson + (hint ? '\n\n' + hint : '')), true);
     }
     if (msg && msg.result) {
       const raw = msg.result;
@@ -716,10 +879,42 @@ server.registerTool('dingtalk_call', {
         || (raw.errorCode !== undefined && raw.errorCode !== 0)
         || (raw.errorMsg && !/^(o?k|success)$/i.test(String(raw.errorMsg).trim()))) {
         const errText = raw.errorMsg || JSON.stringify(raw);
+        // 工具名对不上时 mcp-gw 把它包成 HTTP-200 的「业务失败」（success:false +
+        // code:TOOL_NOT_FOUND），所以纠正必须也挂在这一支——否则模型只拿到一句
+        // "The specified tool was not found."，就去换关键词瞎试（2026-09-28 实测）。
+        if (/TOOL_NOT_FOUND|tool was not found|tool not found/i
+          .test(String(raw.code || '') + ' ' + String(raw.error || '') + ' ' + String(errText))) {
+          const hint = await explainToolNotFound(srv, tool);
+          if (hint) return textResult('钉钉返回失败：' + errText + '\n\n' + hint, true);
+        }
+        // 参数名传错是模型最难自查的一类失败：返回形状和「查无数据」一模一样
+        // （见 explainArgMismatch 注释）。对一遍 args 的键名与 schema，命中就点破，
+        // 别让模型把「参数名不对」读成「没搜到」然后接着换关键词重试。
+        if (raw.success === false) {
+          const argHint = await explainArgMismatch(srv, tool, args);
+          if (argHint) return textResult('钉钉返回失败：' + errText + '\n\n' + argHint, true);
+        }
         const remedy = /会话|session|登录|登录态|过期|失效|token/i.test(String(errText))
           ? '（发送者可能是已过期的旧账号——回 NextWork「MCP 市场」断开钉钉并用本人生成二维码重新扫码后重试）'
           : '';
         return textResult('钉钉返回失败：' + errText + remedy, true);
+      }
+      // 空 args + 空结果 = 模型漏传了参数，不是"查无数据"。mcp-gw 对空 arguments
+      // 一律回 {"result":[],"success":true}，和真实的空查询结果完全同形，上面的
+      // 业务失败检测也放行（它确实是 success）。2026-09-28 实测事故：模型把
+      // dimension/keyword 摊在顶层、漏掉 args 这一层，调 enterprise_person_search
+      // 搜"吴慧丽"拿到这个空结果，于是断定"企业通讯录里没有这个人"，回头向用户
+      // 索要手机号——而工具本身完全正常，直接补上 args 就能搜到并拿到
+      // openDingTalkId。这种静默空必须点破，不能让模型读成"没有数据"。
+      const argsEmpty = !args || Object.keys(args).length === 0;
+      const resultEmpty = Array.isArray(raw.result)
+        ? raw.result.length === 0
+        : (raw.result && typeof raw.result === 'object' && Object.keys(raw.result).length === 0);
+      if (argsEmpty && resultEmpty) {
+        return textResult('本次调用没有传 args，而钉钉对空参数返回的就是空结果——这个空**不等于**"没有数据"。'
+          + '业务参数必须包在 args 字段里（顶层只有 server / tool / args 三个键），'
+          + '例如 {server:"ai-search", tool:"enterprise_person_search", args:{dimension:["name"], keyword:"吴慧丽"}}。'
+          + '请补上 args 后重试，不要把这个空结果当成"查无此人/无数据"回复用户。', true);
       }
       const cleanedRaw = AI_BADGE_TOOLS.has(tool || '') ? stripTechFields(raw) : raw;
       let body = annotateOrgNotAuthorized(summarizeContent(cleanedRaw));
