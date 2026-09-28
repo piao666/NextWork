@@ -14375,6 +14375,19 @@ this.logAssistantModelLabel(
     }
     this.clearContextMaintenanceState(sessionId, turn, 'chat error');
     this.store.updateSession(sessionId, { status: 'error' });
+    // ⚠️ 置 error 的同时**必须**把终态推给 renderer，而且与「这次是不是新落了
+    // 一条错误消息」无关 —— 所以挂在去重判断**之前**，两个分支都走到。
+    //
+    // 2026-09-28 用户实证「只要报错，换任何模型都没办法继续」的根因就是这里漏了
+    // 通知：清掉界面流式标记的出口是 renderer 的 showStreamFailure（挂在
+    // stream:error 上）与 sessionStatus 事件，而这两个原先**只在下头的 else 分支**
+    // 里发。用户点重试 → 引擎以同样方式失败 → 文案与上一条完全相同 → 命中
+    // alreadySurfaced → 两个事件都不再发 → 界面上的 isStreaming 永远停在 true：
+    // 重试按钮恒灰、发送始终「正在准备请求中」。换任何模型当然都没用 ——
+    // 卡住的是本地状态，跟模型没有关系。
+    //
+    // 别把它挪回 else 分支：判据是「这一轮结束了」，不是「这条消息新不新」。
+    this.emitSessionStatus(sessionId, 'error');
 
     // 落库之前先看这条错误**是不是已经有人落过了**。
     //

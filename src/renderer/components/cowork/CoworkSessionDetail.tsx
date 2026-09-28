@@ -4963,7 +4963,17 @@ if (isAgentBrowserPreviewTabOpen) {
   //   不改会话状态；换会话、以及重试没发出去，都会还原。
   const handleRetryActiveError = useCallback(() => {
     const pendingError = activeError;
-    if (!pendingError?.retryPrompt || isSessionBusy) return;
+    // 这里刻意**不**拿 isSessionBusy 拦门。错误条能显示，就证明这一轮已经落了终态
+    //（它只在「尾部最新一条非噪声消息就是这轮的错误」时出现，见 coworkActiveError），
+    // 本轮不可能还在跑 —— 此时本地的 busy 位只可能是**残留**。
+    //
+    // 2026-09-28 用户实证的「只要报错，之后换任何模型都没办法继续」就是被这一拦
+    // 挡死的：终态事件没送到 renderer（根因在 openclawRuntimeAdapter 的
+    // handleChatError，已修），isStreaming 永远停在 true，点重试就静默 return ——
+    // 按钮还被下面那条判据置了灰，用户连「点了没反应」都看不到。既然这个位不会
+    // 自己好，就只能在这里放行；残留位由下面 dispatch(setStreaming(true)) 接管，
+    // 发送没成功再走 finishRetryActivity 收干净。
+    if (!pendingError?.retryPrompt) return;
     setDismissedErrorMessageId(pendingError.messageId);
     setDismissedErrorGroupIds(previous => (
       previous.length === 0
@@ -5043,7 +5053,6 @@ if (isAgentBrowserPreviewTabOpen) {
     currentSession?.id,
     dispatch,
     installedKits,
-    isSessionBusy,
     marketplaceKits,
     onContinue,
     skills,
@@ -6345,7 +6354,10 @@ if (isAgentBrowserPreviewTabOpen) {
               detailLine={activeError.detailLine}
               detailText={activeError.detailText}
               onRetry={handleRetryActiveError}
-              retryDisabled={isSessionBusy || !activeError.retryPrompt}
+              // 判据与 handleRetryActiveError 同源：错误条可见就说明这一轮已经终态，
+              // 此时 isSessionBusy 只可能是残留位（终态事件没送到 renderer）。拿它
+              // 置灰等于把重试入口直接藏掉 —— 用户看到的就是「一直卡死」。
+              retryDisabled={!activeError.retryPrompt}
             />
           ) : null}
           {/* 系统交互槽位：引擎停下来等回答的三类交互（提问 / 执行权限 / 计划确认）
