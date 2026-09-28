@@ -799,8 +799,9 @@ export class OpenClawEngineManager extends EventEmitter {
    * silent, and the only visible symptom was "gateway already running" five
    * times in a row.
    *
-   * Returns true only when the process was terminated, which the caller reads
-   * as "this lock needs no further reporting".
+   * Returns true once this call has settled the lock, which the caller reads
+   * as "this lock needs no further reporting" — either the owner was
+   * terminated, or it terminated nothing because the pid is not ours at all.
    */
   private terminateOrphanGatewayIfOwn(
     result: GatewayLockCleanupResult,
@@ -900,6 +901,28 @@ export class OpenClawEngineManager extends EventEmitter {
     console.warn(
       `${gwDiagTs()} orphan gateway from a previous run: pid=${pid} (parent ${parentPid ?? 'unreadable'}) path=${result.lockPath} context=${context} — terminated ${killed} process(es)`,
     );
+    if (killed === 0) {
+      // Nothing was terminated, so this pid does not name a process of ours at
+      // all. killProcessTree answers 0 both when the pid is gone and when it is
+      // held by something we cannot signal (a Session-0 service host, say), and
+      // neither is our gateway. Re-entering the cleanup below would only ask
+      // `isProcessAlive` again — and on 2026-09-28 that answered "alive" for a
+      // number svchost.exe had taken over, so the lock this method had already
+      // judged an orphan stayed on disk and every restart after it died on
+      // "gateway already running ... lock timeout". The lock is ours to drop.
+      try {
+        fs.rmSync(result.lockPath, { force: true });
+        console.warn(
+          `${gwDiagTs()} orphan reclaim: owner pid=${pid} terminated nothing (number gone or not ours), removed our lock path=${result.lockPath} context=${context}`,
+        );
+      } catch (error) {
+        console.warn(
+          `${gwDiagTs()} orphan reclaim: lock remove failed path=${result.lockPath} context=${context}:`,
+          error,
+        );
+      }
+      return true;
+    }
     // The lock is ours to reclaim now that its owner is gone. Re-entering with
     // reclaim disabled keeps a still-live owner — Unix signals land
     // asynchronously, so the process can outlive this return — from looping
