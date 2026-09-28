@@ -4272,12 +4272,20 @@ const effectiveModelIsAvailable = useMemo(() => (
     return resolveOpenClawModelRef(scheduledTaskModelRef, availableModels)
       ?? ({ id: '__invalid__', name: scheduledTaskModelRef.split('/').pop() || scheduledTaskModelRef } as Model);
   }, [scheduledTaskModelRef, availableModels]);
-  // 任务钉的那个模型已经不在服务端目录里（后台停用 / 套餐下架，服务端推 MODEL_AUTH_CHANGED
-  // 后目录会实时更新）→ 胶囊照旧如实显示裸 id（那就是引擎手里那个，界面必须等于实际状态），
-  // 但底下要跟一条红字、提交要挡住。判据复用上面已经算好的伪 Model，不再解析第二次。
+  // 任务钉的那个模型已经不在服务端目录里（后台停用 / 套餐下架，服务端推
+  // MODEL_AUTH_CHANGED 后目录会实时更新）→ 胶囊照旧如实显示裸 id（那就是引擎手里
+  // 那个，界面必须等于实际状态），但底下要跟一条红字、提交要挡住。判据复用上面已经
+  // 算好的伪 Model（`__invalid__` 是 scheduledTaskModel 解析失败时的占位 id），
+  // 不再解析第二次。
   //
-  // 定时任务会话不给手选，所以这里不是「让用户重选模型」，而是告诉他这个任务已经跑不动了：
-  // 要么去任务里改模型，要么等后台把模型放回来。
+  // 定时任务会话不给手选，所以红字不是「让用户重选模型」，而是告诉他这个任务已经跑不
+  // 动了：要么去任务里改模型，要么等后台把模型放回来。
+  //
+  // ⚠️ 判据的边界（别当它比实际更准）：这里只认**服务端目录**，不代表引擎一定跑不动
+  // —— 引擎侧还有 tryLobsteraiServerFallback 那类兜底，目录里没有时它也可能照跑。
+  // 反过来，目录数据本身也可能不可信：主进程的清单接口抓失败时渲染层会降级用公开定价
+  // 目录（见 auth.ts 的 loadPublicPricingCatalogModels），那份目录不含企业侧模型，
+  // 会让这里的判据**误报**。已知风险，暂按「宁可拦一下也不让失效模型跑完」取向前者。
   const scheduledTaskModelIsInvalid = scheduledTaskModel?.id === '__invalid__';
 
   const canSubmit = !disabled

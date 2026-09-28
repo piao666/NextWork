@@ -1,4 +1,5 @@
 import { isInternalCompactionSystemText } from '../../common/coworkSystemMessages';
+import { isOpenClawBookkeepingModel } from '../../common/openclawModelMarkers';
 import {
   parseScheduledReminderPrompt,
   parseSimpleScheduledReminderText,
@@ -355,7 +356,13 @@ export const extractGatewayHistoryEntry = (message: unknown): GatewayHistoryEntr
         };
       }
     }
-    if (typeof message.model === 'string') {
+    // 引擎的**记账行**（`delivery-mirror` / `gateway-injected`）没有真实模型，它那个
+    // model 字段是标记不是模型名。这里不拦住的话，伪名会一路走到 metadata.model，
+    // 最后被 AssistantMessageMeta 当成模型名显示在消息底下（2026-09-28 用户实机看到的
+    // 字面量「delivery-mirror」）。这里是所有历史回灌的公共入口，拦这里最彻底。
+    // 定义、为什么展示层也要拦一道、为什么判据必须具名而不能按形状猜：
+    // 见 src/common/openclawModelMarkers.ts 的文件头。
+    if (typeof message.model === 'string' && !isOpenClawBookkeepingModel(message.model)) {
       model = message.model;
     }
   }

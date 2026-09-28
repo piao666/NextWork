@@ -1,7 +1,7 @@
 import { net } from 'electron';
 import http from 'http';
 
-import { isLobsterAIQuotaExhaustedError } from '../../common/coworkErrorClassify';
+import { isLobsterAIQuotaExhaustedError, isUpstreamContentInspectionError } from '../../common/coworkErrorClassify';
 import {
   AuthRefreshOutcome,
   AuthRefreshReason,
@@ -48,8 +48,78 @@ const CHROMIUM_CONNECT_ERROR_CODE_RE = /\b(ERR_(?:ADDRESS_UNREACHABLE|CONNECTION
 let proxyServer: http.Server | null = null;
 let proxyPort: number | null = null;
 let recentQuotaError: OpenClawTokenProxyQuotaError | null = null;
+let recentContentInspectionError: OpenClawTokenProxyContentInspectionError | null = null;
 let proxyConfig: OpenClawTokenProxyConfig | null = null;
 let proxyStopping = false;
+
+/**
+ * ── 上下文膨胀观测（2026-09-28 加，只观测，不改变转发行为）──────────────
+ *
+ * 引擎把「一轮 turn 内的每次模型调用」都打到这个 proxy 上，而一轮 turn 里会串好几次
+ * 调用：模型发 tool_call → 引擎执行（含自动跟随的 web_fetch 抓网页全文）→ 结果并进
+ * 下一轮 prompt → 再调模型。**请求体于是轮轮变大，单轮耗时跟着涨**。
+ *
+ * 2026-09-28 实机（钉钉私聊 f1195055 的「科技早报」那一轮，就是用户截的那张图）实测：
+ *   14:37:04  188KB  → 17.2s（898 个 SSE 事件）
+ *   14:37:23  238KB  → 18.1s（901 个）
+ *   14:37:44  318KB  → 52.8s（2609 个）  ← 界面显示「模型仍在响应…1m 3s」
+ * 那一轮 14:37:43 模型一次发了 4 个 tool_call，引擎跟了 4 个 web_fetch
+ *（工具 ID 形态 `tool_search_code:call_xxx:web_fetch:N`），抓回的网页全文全部累加进
+ * 下一次请求 —— 188→238→318KB 就是这么来的。
+ *
+ * 为什么要 burst 计数：本 proxy 只看得到 HTTP 请求，**拿不到 sessionId / runId**。
+ * 单看一句 `bytes=` 既分不清谁是谁，也看不出「一轮抓了几个网页」。于是按时间把连续
+ * 的请求归成一串（同一 turn 内两次调用间隔只有几十秒，实测 19s / 21s），用
+ * burstRequest 标出这是本串第几次、burstCumulativeBytes 标出累计体积 —— 这两个数
+ * 连起来看，膨胀形状一眼可辨。
+ *
+ * ⚠️ 已知不精确处：两个会话同时跑时会被算进同一串。gap 阈值取大正是为了不把一轮
+ * turn 拆成两串（宁可偶尔合并，也不要拆散）。所以这行日志只用来**发现**问题，
+ * 不要拿单个数字出结论。
+ */
+const PROXY_REQUEST_BURST_GAP_MS = 120_000;
+const proxyRequestBurstState = {
+  lastRequestAtMs: 0,
+  requestIndex: 0,
+  cumulativeBytes: 0,
+};
+
+/**
+ * 从请求体里数出「已经堆进 context 的工具结果条数」。
+ *
+ * role === 'tool' 的消息就是历次工具执行回灌给模型的结果（网页全文、命令输出…），
+ * 条数直接反映这一轮 turn 已经往上下文里塞了多少东西 —— 比只看字节数更能说明
+ * 「是不是某一类任务在猛抓网页」。
+ *
+ * 解析失败一律返回 -1：本 proxy 也转发非 chat 的请求（body 只有几十字节），那些本来
+ * 就数不出 messages，返回 -1 是为了明确区分「数不出来」和「就是 0 条」。
+ * 体积已在几百 KB 级别，一次 JSON.parse 的几毫秒相对单轮几十秒可以忽略。
+ */
+const summarizeProxyRequestBody = (
+  body: Buffer,
+): { messageCount: number; toolMessageCount: number; model: string } => {
+  try {
+    const parsed = JSON.parse(body.toString('utf8')) as { model?: unknown; messages?: unknown };
+    const messages = Array.isArray(parsed.messages) ? parsed.messages : [];
+    let toolMessageCount = 0;
+    for (const message of messages) {
+      if (
+        message
+        && typeof message === 'object'
+        && (message as { role?: unknown }).role === 'tool'
+      ) {
+        toolMessageCount += 1;
+      }
+    }
+    return {
+      messageCount: messages.length,
+      toolMessageCount,
+      model: typeof parsed.model === 'string' ? parsed.model : '(unknown)',
+    };
+  } catch {
+    return { messageCount: -1, toolMessageCount: -1, model: '(unparsable)' };
+  }
+};
 
 // Injected dependencies
 let tokenGetter: (() => { accessToken: string; refreshToken: string } | null) | null = null;
@@ -82,6 +152,29 @@ export type OpenClawTokenProxyConfig = {
 type OpenClawTokenProxyQuotaError = {
   message: string;
   code?: string | number;
+  capturedAt: number;
+};
+
+/**
+ * 上游内容安全审核拒绝的现场证据（2026-09-28）。
+ *
+ * 和上面的 quota 证据是同一个套路、同一个理由：**上游原文只在这里出现过一次**。
+ * 上游对流式请求回 `400 {"code":"data_inspection_failed", ...}`，而引擎的 failover
+ * 层把 HTTP 400 一律判成 `failoverReason:"format"` + `providerRuntimeFailureKind:"schema"`，
+ * 发到 app 时上游原文已经丢光（只剩「provider rejected the request schema or tool
+ * payload」）。没有这份证据，归类器就只能照那句模板说「请求内容异常，请重新发送」，
+ * 而重发必然再被拦。判据的完整推导见 coworkErrorClassify 的
+ * isUpstreamContentInspectionError 注释。
+ *
+ * ⚠️ 与 quota 证据的**关键区别：读取方只读不消费**（peek，见
+ * peekRecentOpenClawTokenProxyContentInspectionError）。同一份失败会被好几个出口
+ * 各归类一次（lifecycle 兜底 / chat error / chat.final 兜底 / cron 终态），
+ * 「取一次就清」会变成谁先跑到谁说了算 —— quota 那条已经在这上面栽过，注释见
+ * openclawRuntimeAdapter 的 resolveOpenClawRuntimeError。过期一律交给 TTL。
+ */
+type OpenClawTokenProxyContentInspectionError = {
+  /** 上游给的判词原文（含 DataInspectionFailed），仅用于日志与判据。 */
+  message: string;
   capturedAt: number;
 };
 
@@ -153,6 +246,7 @@ export function stopOpenClawTokenProxy(): void {
     proxyStopping = true;
     proxyServer.close();
     recentQuotaError = null;
+    recentContentInspectionError = null;
     newapiConfigGetter = null;
     clientVersionGetter = null;
     serverModelsGetter = null;
@@ -182,6 +276,24 @@ export function consumeRecentOpenClawTokenProxyQuotaError(
 ): OpenClawTokenProxyQuotaError | null {
   const error = recentQuotaError;
   recentQuotaError = null;
+  if (!error) {
+    return null;
+  }
+  if (now - error.capturedAt > RECENT_QUOTA_ERROR_TTL_MS) {
+    return null;
+  }
+  return error;
+}
+
+/**
+ * 读最近一次「上游内容安全审核拒绝」的证据 —— **只读不消费**（理由见
+ * OpenClawTokenProxyContentInspectionError 的注释）。返回 null 表示 TTL 内没有
+ * 这样一次拒绝。调用方（resolveOpenClawRuntimeError）不要自己再清它。
+ */
+export function peekRecentOpenClawTokenProxyContentInspectionError(
+  now = Date.now(),
+): OpenClawTokenProxyContentInspectionError | null {
+  const error = recentContentInspectionError;
   if (!error) {
     return null;
   }
@@ -352,6 +464,40 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
 
     const clientVersion = clientVersionGetter?.() ?? '';
     let requestBody = upstreamBody;
+    // 记下即将发出去的请求体大小 —— 上游偶发返回**空 body 的 400**（2026-09-28
+    // 09:32 / 12:54 / 13:18 同一个定时任务三次，见 pipeUpstreamErrorResponse），
+    // 空 body 说明它是在解析/校验请求体这一层就拒了，和归类出来的「请求内容异常」
+    // 无关。本地能拿到的线索只有体积这一条：实测那次上游花了 1154ms 才回 400，
+    // 像是把 body 读完才拒的，几百 KB 的上下文撞上网关 body 上限正是这个形状。
+    // 出事时拿这行和前面的 `[model-fetch] start` 对时间戳，就能判断是不是体积问题。
+    if (Buffer.isBuffer(requestBody)) {
+      // burst 归串：与上一次请求间隔超过阈值就认为换了一轮 turn
+      //（语义与不精确处见 proxyRequestBurstState 的注释）。
+      const nowMs = Date.now();
+      const gapSincePrevMs = nowMs - proxyRequestBurstState.lastRequestAtMs;
+      if (proxyRequestBurstState.requestIndex === 0 || gapSincePrevMs > PROXY_REQUEST_BURST_GAP_MS) {
+        proxyRequestBurstState.requestIndex = 0;
+        proxyRequestBurstState.cumulativeBytes = 0;
+      }
+      proxyRequestBurstState.requestIndex += 1;
+      proxyRequestBurstState.cumulativeBytes += requestBody.length;
+      proxyRequestBurstState.lastRequestAtMs = nowMs;
+
+      const requestShape = summarizeProxyRequestBody(requestBody);
+      console.log(
+        `[OpenClawTokenProxy] forwarding upstream request body bytes=${requestBody.length} url=${upstreamUrl}`,
+        // burstRequest 从 #1 起算。它 > 1 且 gapSincePrevMs 只有几十秒，就说明这是
+        // 同一轮 turn 内的后续调用；再看 burstCumulativeBytes 与 toolMessages 的走势，
+        // 就能认出「一轮抓一堆网页把上下文撑大」这种形状。
+        `burstRequest=#${proxyRequestBurstState.requestIndex}`,
+        `burstCumulativeBytes=${proxyRequestBurstState.cumulativeBytes}`,
+        // -1 = 本串第一条（没有「上一次」可算间隔），不是异常值。
+        `gapSincePrevMs=${proxyRequestBurstState.requestIndex === 1 ? -1 : gapSincePrevMs}`,
+        `messages=${requestShape.messageCount}`,
+        `toolMessages=${requestShape.toolMessageCount}`,
+        `model=${requestShape.model}`,
+      );
+    }
     let result = await forwardRequestWithTransientRetry(
       upstreamUrl,
       req.method || 'POST',
@@ -941,6 +1087,29 @@ function scanProxyBodyForQuotaError(body: Buffer, now = Date.now()): void {
   }
 }
 
+/**
+ * 上游错误 body 里的内容安全审核判词 —— 与 scanProxyBodyForQuotaError 并列：
+ * 同一个 body 上扫两件事，互不影响。
+ *
+ * ⚠️ 只在**非 2xx 透传**那条路上调用（pipeUpstreamErrorResponse 的两个分支）。
+ * 不要挪到成功响应的扫描点上：只有上游拒了这次请求才叫「审核拒绝」，
+ * 模型正常吐出的正文里出现「敏感内容」字样是另一回事。
+ */
+function scanProxyBodyForContentInspection(body: Buffer, now = Date.now()): void {
+  const text = body.toString('utf8');
+  if (!isUpstreamContentInspectionError(text)) {
+    return;
+  }
+  recentContentInspectionError = {
+    message: text.replace(/\s+/g, ' ').trim().slice(0, UPSTREAM_ERROR_BODY_LOG_LIMIT),
+    capturedAt: now,
+  };
+  console.error(
+    '[OpenClawTokenProxy] upstream rejected the request on content inspection; '
+    + `recording the evidence for error classification. body=${recentContentInspectionError.message}`,
+  );
+}
+
 async function forwardRequest(
   url: string,
   method: string,
@@ -1028,6 +1197,13 @@ function buildUpstreamRequestHeaders(
 function pipeResponse(result: UpstreamResult, res: http.ServerResponse): void {
   res.writeHead(result.status, result.headers);
 
+  // 上游报错时 body 是**错误正文**，不是 SSE 流 —— 必须走单独一条路，不能按
+  // SSE 去扫终止包。原因与后果见 pipeUpstreamErrorResponse 的文件头注释。
+  if (result.status >= 400) {
+    pipeUpstreamErrorResponse(result, res);
+    return;
+  }
+
   if (result.isStream) {
     pipeStreamingResponseWithQuotaScan(result.body, res);
   } else if (Buffer.isBuffer(result.body)) {
@@ -1036,6 +1212,102 @@ function pipeResponse(result: UpstreamResult, res: http.ServerResponse): void {
   } else {
     pipeWebReadableResponseWithQuotaScan(result.body as unknown as ReadableStream<Uint8Array>, res);
   }
+}
+
+/** logUpstreamErrorBody 最多记多少个字符（够看清上游的判词，又不至于灌爆日志）。 */
+const UPSTREAM_ERROR_BODY_LOG_LIMIT = 2_000;
+
+/**
+ * 上游返回非 2xx（4xx/5xx）时的透传。
+ *
+ * 为什么不能按 SSE 处理：这类响应的 body 就是**上游的错误正文**。NewAPI 在流式
+ * 接口上带着 `content-type: text/event-stream` 返回一段 JSON 错误是常见形态，
+ * body 里根本没有 `[DONE]` / `finish_reason` 这类终止包。按 SSE 去扫必然判成
+ *「流被截断」，接着 endProxyResponseAfterScan 里的 abortProxyResponse 会把响应
+ * 掐断 —— 下游（引擎）读到的就是一个**没读完就被关闭**的响应，只能报出 fetch
+ * 自己的错误消息：实测 `rawError=400 terminated`，`terminated` 是 undici 对
+ *「响应未读完即被关闭」的说法，`400` 则是已经发出去的状态行。引擎据此归类成
+ *「请求内容异常，请重新发送或新建对话后重试」—— 一句和真实原因毫无关系的话，
+ * 用户重发当然没用（2026-09-28 用户实证：同一定时任务 09:32 / 12:54 / 13:18
+ * 三连撞，全是这条）。
+ *
+ * 所以这里原样读完、原样结束，并把 body 摘要记进日志 —— 在此之前这段内容是被
+ * **整个丢掉**的，日志里只剩一句 `upstream SSE outcome=unexpected_eof events=0`，
+ * 谁也说不清上游到底报了什么。
+ *
+ * ⚠️ 别再让非 2xx 走 SSE 扫描/abort 那条路。这不是「顺手的清理」，它是把错误
+ * 原因销毁掉的那一步：修掉它，引擎才能拿到上游原文、归类才能准。
+ *
+ * 配额错误仍然照扫：403 欠费就藏在这类错误 body 里（scanProxyBodyForQuotaError）。
+ */
+function pipeUpstreamErrorResponse(result: UpstreamResult, res: http.ServerResponse): void {
+  if (Buffer.isBuffer(result.body)) {
+    scanProxyBodyForQuotaError(result.body);
+    scanProxyBodyForContentInspection(result.body);
+    logUpstreamErrorBody(result.status, result.body);
+    res.end(result.body);
+    return;
+  }
+
+  const chunks: Buffer[] = [];
+  let settled = false;
+  const settle = (): void => {
+    if (settled) return;
+    settled = true;
+    const body = Buffer.concat(chunks);
+    scanProxyBodyForQuotaError(body);
+    scanProxyBodyForContentInspection(body);
+    logUpstreamErrorBody(result.status, body);
+    if (!res.destroyed && !res.writableEnded) {
+      res.end();
+    }
+  };
+
+  if (isNodeReadableStream(result.body)) {
+    result.body.on('data', (chunk: Buffer | Uint8Array | string) => {
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      chunks.push(buffer);
+      writeProxyResponseChunk(res, buffer);
+    });
+    result.body.on('end', settle);
+    result.body.on('error', (err) => {
+      console.error('[OpenClawTokenProxy] upstream error-body read error', err);
+      settle();
+    });
+    return;
+  }
+
+  const reader = (result.body as unknown as ReadableStream<Uint8Array>).getReader();
+  const pump = (): void => {
+    reader.read().then(({ done, value }) => {
+      if (done) {
+        settle();
+        return;
+      }
+      const buffer = Buffer.from(value);
+      chunks.push(buffer);
+      writeProxyResponseChunk(res, buffer);
+      pump();
+    }).catch((err) => {
+      console.error('[OpenClawTokenProxy] upstream error-body read error', err);
+      settle();
+    });
+  };
+  pump();
+}
+
+/**
+ * 记录上游错误响应的正文摘要 —— 排查「上游为什么拒」的唯一线索。
+ * 空白折叠成单空格，避免多行 JSON 把日志撑开。
+ */
+function logUpstreamErrorBody(status: number, body: Buffer): void {
+  const text = body.toString('utf8').replace(/\s+/g, ' ').trim();
+  const preview = text.length > UPSTREAM_ERROR_BODY_LOG_LIMIT
+    ? `${text.slice(0, UPSTREAM_ERROR_BODY_LOG_LIMIT)}…`
+    : text;
+  console.error(
+    `[OpenClawTokenProxy] upstream error response status=${status} bytes=${body.length} body=${preview || '(empty)'}`,
+  );
 }
 
 function isNodeReadableStream(body: unknown): body is NodeJS.ReadableStream {

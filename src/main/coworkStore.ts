@@ -7,6 +7,9 @@ import path from 'path';
 import { v4 as uuidv4 } from 'uuid';
 
 import { CoworkSystemMessageKind } from '../common/coworkSystemMessages';
+// 引擎的记账标记判据（`delivery-mirror` / `gateway-injected` 不是模型名）。
+// 本文件只用它来**识别并跳过**这类值，不产生任何新语义。定义与判据见该文件头。
+import { isOpenClawBookkeepingModel } from '../common/openclawModelMarkers';
 import { AgentId, normalizeAgentAvatarIcon } from '../shared/agent';
 import {
   COWORK_MESSAGE_PAGE_SIZE,
@@ -28,6 +31,10 @@ import {
   type CoworkSelectedTextSnippet,
   CoworkSelectedTextSource,
 } from '../shared/cowork/selectedText';
+// 「这一条消息属于哪一轮定时任务 run」。同一个 run 的全部 assistant 消息共用同一个值，
+// 权威 entry 由 openclawCronRunHistorySync.withCronRunHistoryMetadata 打上、本地行由
+// app 落库时打上 —— 两侧同源同名（见 shared/cowork/openclawCronSessionKey.ts）。
+import { OpenClawCronRunMetadataKey } from '../shared/cowork/openclawCronSessionKey';
 import type {
   KitReference,
   ResolvedKitCapabilities,
@@ -370,6 +377,85 @@ function parseTimeToMs(input?: string | null): number | null {
 
 function normalizeMessageTimestamp(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
+}
+
+/**
+ * 从**本地已落库**的一条消息里取出「可以拿来当模型名用」的 model。
+ *
+ * 字段语义：`cowork_messages.metadata.model` 是「这条 assistant 消息实际跑的是哪个模型」，
+ * 渲染层 AssistantMessageMeta → getMessageModelLabel 直接拿它显示在消息底下。
+ *
+ * 为什么需要它（2026-09-28 用户实机报「这块末尾的模型名词呢？我要说几次啊？」）：
+ * 模型名有**两个来源**，而它们的可靠性正好相反 ——
+ *   1. 引擎回灌的 chat.history：assistant 行的 model 大量是**记账标记**
+ *      `delivery-mirror`（那一轮调了 message 工具投递，引擎把投递结果回写成镜像行）。
+ *      它已在入口被 openclawHistory.extractGatewayHistoryEntry 拦掉，所以到这一层是**空**。
+ *   2. 本地落库：真 model 是有的（日志实测 `chat.final-persist ... after=lobsterai-server/qwen3.6-flash`
+ *      、`usage-event engineReported=deepseek-v4-flash-0731`）。
+ * 而 replaceConversationMessages 是 **DELETE 全部 + 用 uuidv4 重插**，重插时 metadata 只保留
+ * `entry.metadata`（即上面第 1 条那份、已经没了 model）—— 本地那份真 model 被整体丢掉，
+ * 消息底下的模型名位置就空了。这就是「明明跑了模型，却不显示模型名」的完整成因。
+ *
+ * ⚠️ 不要再把这里的判据放宽或删掉：
+ *   - 必须跳过 isOpenClawBookkeepingModel：把 `delivery-mirror` 当模型名回填，用户看到的
+ *     就是那个字面量（2026-09-28 早些时候正是这个症状，用户已连报两次）。
+ *   - 必须 parse 失败即返回 null：metadata 是 TEXT 列，历史脏值/半截 JSON 都可能存在，
+ *     抛异常会让整个会话的历史替换失败。
+ */
+function readReusableLocalModel(metadata: unknown): string | null {
+  if (typeof metadata !== 'string' || !metadata) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(metadata);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const model = (parsed as { model?: unknown }).model;
+  if (typeof model !== 'string') return null;
+  const trimmed = model.trim();
+  if (!trimmed || isOpenClawBookkeepingModel(trimmed)) return null;
+  return trimmed;
+}
+
+/**
+ * 取出一条消息所属的「定时任务 run 标识」（`openclawCronRunSessionKey`）。
+ *
+ * 两种形态都吃：数据库列里是 JSON 字符串，权威 entry 里是已解析的 metadata 对象 ——
+ * 调用方不必自己 parse。取不到（普通会话、脏 JSON、字段缺失）一律 null。
+ *
+ * 用途只有一个：同一轮 run 的模型兜底（见 existingModelsByRunKey 的注释）。
+ */
+function readCronRunSessionKey(metadata: unknown): string | null {
+  let source: unknown = metadata;
+  if (typeof metadata === 'string') {
+    if (!metadata) return null;
+    try {
+      source = JSON.parse(metadata);
+    } catch {
+      return null;
+    }
+  }
+  if (!source || typeof source !== 'object' || Array.isArray(source)) return null;
+  const value = (source as Record<string, unknown>)[OpenClawCronRunMetadataKey.SessionKey];
+  return typeof value === 'string' && value.trim() ? value.trim() : null;
+}
+
+/**
+ * 把本地原有的真 model 回填进即将重插的 metadata —— 只在**权威值缺失或不可用**时回填。
+ *
+ * 优先级是刻意的：引擎这次**明确给了真模型名**就听引擎的（那是最新一次 run 的事实），
+ * 只有它没给（或缺席、或是 `delivery-mirror` 这类记账标记）时，才沿用本地上一轮存下的。
+ * 判据与成因见 readReusableLocalModel 的注释，两处必须一起看。
+ */
+function applyReusableLocalModel(
+  metadata: Record<string, unknown>,
+  localModel: string | undefined,
+): Record<string, unknown> {
+  if (!localModel) return metadata;
+  const current = typeof metadata.model === 'string' ? metadata.model.trim() : '';
+  if (current && !isOpenClawBookkeepingModel(current)) return metadata;
+  return { ...metadata, model: localModel };
 }
 
 function shouldAutoDeleteMemoryText(text: string): boolean {
@@ -2363,13 +2449,18 @@ this.writeSessionProjections([id], () => {
       const existingRows = this.db
         .prepare(
           `
-          SELECT type, content, created_at
+          SELECT type, content, created_at, metadata
           FROM cowork_messages
           WHERE session_id = ? AND type IN ('user', 'assistant')
           ORDER BY COALESCE(sequence, created_at) ASC, created_at ASC, ROWID ASC
         `,
         )
-        .all(sessionId) as Array<{ type: 'user' | 'assistant'; content: string; created_at: number }>;
+        .all(sessionId) as Array<{
+          type: 'user' | 'assistant';
+          content: string;
+          created_at: number;
+          metadata: string | null;
+        }>;
       const existingTimestamps = new Map<string, number[]>();
       for (const row of existingRows) {
         const timestamp = normalizeMessageTimestamp(Number(row.created_at));
@@ -2378,6 +2469,40 @@ this.writeSessionProjections([id], () => {
         const timestamps = existingTimestamps.get(key) ?? [];
         timestamps.push(timestamp);
         existingTimestamps.set(key, timestamps);
+      }
+
+      // 与 existingTimestamps 完全对称的第二条索引：本地原有的**真 model**。
+      // 重插时用它回填（见 readReusableLocalModel 的注释 —— 不回填的话消息底下的
+      // 模型名位置会空）。只收「能当模型名用」的值，记账标记与脏值在这里就被滤掉，
+      // 所以回填出去的必然是干净的。顺序与 existingTimestamps 一致（同一个 SQL 的
+      // 同一个顺序），shift() 取的就是同一条本地消息。
+      const existingModels = new Map<string, string[]>();
+      for (const row of existingRows) {
+        const model = readReusableLocalModel(row.metadata);
+        if (!model) continue;
+        const key = `${row.type}\x1f${row.content}`;
+        const models = existingModels.get(key) ?? [];
+        models.push(model);
+        existingModels.set(key, models);
+      }
+
+      // 第二级兜底：**同一轮 run 的模型**。
+      // 为什么非有这一级不可（2026-09-28 实测 [定时] 27822e75 会话 fb46ff88）：
+      // 引擎 chat.history 里一轮 run 只有**最终产出**那条 assistant 带真 model，
+      // 中间过程行（「已获取素材。现在抓取候选条目详情…」这类）在引擎侧就是记账行 ——
+      // 上面那条按内容精确匹配的索引对它们永远命不中，回填不出来，用户看到的就是
+      // **过程消息底下模型名空白**（他截图里那条 13:25 正是这一类）。
+      // 同一个 run 必然同一个模型，所以取该 run 里出现过的那个真 model 兜给本 run 全部消息。
+      // 只在精确匹配没命中时才用它（见下面回填处的两级优先）；普通会话没有 run key，
+      // 这一级自然不生效，不会把不相干的模型串到别的会话去。
+      const existingModelsByRunKey = new Map<string, string>();
+      for (const row of existingRows) {
+        const model = readReusableLocalModel(row.metadata);
+        if (!model) continue;
+        const runKey = readCronRunSessionKey(row.metadata);
+        if (runKey && !existingModelsByRunKey.has(runKey)) {
+          existingModelsByRunKey.set(runKey, model);
+        }
       }
 
       // Delete all existing user/assistant messages for this session
@@ -2396,19 +2521,59 @@ this.writeSessionProjections([id], () => {
         .get(sessionId) as { max_seq: number } | undefined;
       let nextSeq = (seqRow?.max_seq ?? 0) + 1;
       let lastUserMessageAt: number | null = null;
+      // 诊断计数器：落到末级 `?? now` 兜底的消息数 + 样例（见循环后的那条日志）。
+      // 加它的原因见下方 messageTimestamp 处的注释。
+      let nowFallbackCount = 0;
+      const nowFallbackSamples: string[] = [];
 
       for (const entry of authoritative) {
         const id = uuidv4();
         const baseMetadata = { isStreaming: false, isFinal: true };
-        const finalMetadata = entry.metadata
+        const mergedMetadata: Record<string, unknown> = entry.metadata
           ? { ...baseMetadata, ...entry.metadata }
           : baseMetadata;
         const existingKey = `${entry.role}\x1f${entry.text}`;
         const matchingExistingTimestamps = existingTimestamps.get(existingKey);
         const existingTimestamp = matchingExistingTimestamps?.shift();
-        const messageTimestamp = normalizeMessageTimestamp(entry.timestamp)
+        // 回填本地原有的真 model。权威侧这次若是**空**的就必须回填 —— 引擎 chat.history
+        // 给 assistant 行的是记账标记 `delivery-mirror`（入口已拦掉，所以到这里是空），
+        // 不回填则消息底下的模型名位置空白（2026-09-28 用户已连报两次）。
+        // 两级优先，顺序是刻意的：
+        //   1. `type\x1fcontent` 精确匹配 —— 同一条消息自己上一轮存下的模型，最准；
+        //   2. 同 run 兜底 —— 过程消息在引擎侧压根没有模型，只有这一级能救，
+        //      判据与实测见 existingModelsByRunKey 的注释。
+        // ⚠️ 只对 assistant 回填：user 消息的 metadata 里**也带** run key，不加这道闸
+        // 会把模型名写到用户消息上（渲染层 user 侧本不显示模型名，那是脏数据）。
+        // 为什么不能只拦入口、为什么判据要具名：见 readReusableLocalModel 的注释。
+        const existingRunKey = readCronRunSessionKey(mergedMetadata);
+        const finalMetadata = entry.role === 'assistant'
+          ? applyReusableLocalModel(
+            mergedMetadata,
+            existingModels.get(existingKey)?.shift()
+              ?? (existingRunKey ? existingModelsByRunKey.get(existingRunKey) : undefined),
+          )
+          : mergedMetadata;
+        const normalizedEntryTimestamp = normalizeMessageTimestamp(entry.timestamp);
+        const messageTimestamp = normalizedEntryTimestamp
           ?? existingTimestamp
           ?? now;
+        // 末级兜底统计（权威侧与本地历史**都**没有时间戳时才走到 `now`）。
+        //
+        // 为什么要专门统计它：`now` 是方法开头取的**同一个** Date.now()，同一次替换里
+        // 落到这一级的消息 created_at 会**完全相同** —— 而渲染层的「本轮耗时」正是
+        // turn 起点（user 消息 timestamp）与终点（turn 内最大 timestamp）相减，
+        // 差值因此恒为 0，界面写出「已完成 · 0s」（2026-09-28 用户实机报
+        //「这块时间也不对」/「执行完成居然没有完成时间？」）。
+        // 2026-09-28 实机会话 f26561a6（[定时] 科技早报）就是这种形状：seq=22/23/24
+        // 三条 created_at 一字不差，而同一会话 10:26 那批的时间戳却正常递增。
+        // 两批的差别只可能在「引擎 chat.history 有没有带 timestamp」——线上日志里
+        // CronHistorySync 不打这个字段，所以在此埋点，下一次复现即可定位到底哪一级丢的。
+        if (normalizedEntryTimestamp == null && existingTimestamp === undefined) {
+          nowFallbackCount += 1;
+          if (nowFallbackSamples.length < 3) {
+            nowFallbackSamples.push(`${entry.role}: ${entry.text.slice(0, 24).replace(/\s+/g, ' ')}`);
+          }
+        }
         if (entry.role === 'user') {
           lastUserMessageAt = Math.max(lastUserMessageAt ?? 0, messageTimestamp);
         }
@@ -2428,6 +2593,18 @@ this.writeSessionProjections([id], () => {
             messageTimestamp,
             nextSeq++,
           );
+      }
+
+      // 诊断日志：只在**真的**有消息落到末级兜底时打，正常路径（引擎给了时间戳，
+      // 或本地历史能回填）一条都不打，不污染日志。判据与取证目的见上面
+      // messageTimestamp 处的注释。
+      if (nowFallbackCount > 0) {
+        console.log(
+          '[CoworkStore] replaceConversationMessages: no timestamp from the authoritative side or local history; these messages share one `now` and will read as 0s in the turn timer.',
+          `Session ${sessionId}.`,
+          `Affected ${nowFallbackCount} of ${authoritative.length}.`,
+          `Samples: ${nowFallbackSamples.join(' | ')}.`,
+        );
       }
 
       // Reconciliation runs repeatedly for channel-synced sessions: assistant

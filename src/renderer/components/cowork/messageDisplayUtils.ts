@@ -9,6 +9,7 @@ import {
   CoworkSystemMessageKind,
   isInternalCompactionSystemText,
 } from '../../../common/coworkSystemMessages';
+import { isOpenClawBookkeepingModel } from '../../../common/openclawModelMarkers';
 import {
   CoworkActivityStage,
   type CoworkActivityStage as CoworkActivityStageValue,
@@ -1261,6 +1262,11 @@ export const buildConversationTurns = (items: DisplayItem[]): ConversationTurn[]
 export const getMessageModelLabel = (metadata?: CoworkMessageMetadata | null): string | null => {
   const model = typeof metadata?.model === 'string' ? metadata.model.trim() : '';
   if (!model) return null;
+  // 引擎的记账标记不是模型名，宁可这段不显示也不能把「delivery-mirror」当模型名
+  // 摆给用户看。入口（openclawHistory.extractGatewayHistoryEntry）已经拦了一道，
+  // 这里再拦一道是为了**已经落库**的旧脏值 —— 那些消息不会再走一遍回灌，只有展示
+  // 层能兜住。两处的定义与判据见 src/common/openclawModelMarkers.ts 文件头。
+  if (isOpenClawBookkeepingModel(model)) return null;
   return model.includes('/') ? (model.split('/').pop() || model) : model;
 };
 

@@ -321,6 +321,32 @@ function precompileLocalExtensions(runtimeRoot, buildHint) {
   }
 }
 
+// precompile-openclaw-extensions.cjs 对「目录里有 node_modules 的插件」启用 esbuild
+// 的 packages:'external'，插件入口里的 @sinclair/typebox 这类裸包 import 会被原样保留，
+// 必须由 runtime 根的 node_modules 提供（开发机靠仓库根兜底，打包版没有那一层，
+// 于是插件整体加载失败、工具全部消失 —— 2026-09-28 客户机现场）。
+//
+// 为什么必须挂在这里而不是只靠 openclaw:runtime:* 那条链：
+//   1. dist:win / dist:win:unpacked 不重跑 openclaw:runtime:*，只吃 vendor 树的现状；
+//   2. 上面的 ensureBundledLocalExtensions 在 index.js 缺失时会重跑 precompile，
+//      把裸包 import 重新外置，而它自己不会跟着补依赖；
+//   3. runtime 树一旦被 openclaw:ensure 重建，手工补过的依赖就没了。
+// 脚本幂等（已就位即打印 already present 并返回），零网络，可无条件每轮跑。
+function ensureBundledExternalDeps(runtimeRoot, buildHint) {
+  const scriptPath = path.join(__dirname, 'install-openclaw-channel-deps.cjs');
+  const result = spawnSync(process.execPath, [scriptPath, runtimeRoot], {
+    cwd: path.join(__dirname, '..'),
+    stdio: 'inherit',
+  });
+
+  if (result.status !== 0) {
+    throw new Error(
+      '[electron-builder-hooks] Failed to install bundled OpenClaw external deps. '
+      + `Run \`${buildHint}\` before packaging.`,
+    );
+  }
+}
+
 function ensureBundledLocalExtensions(runtimeRoot, buildHint) {
   const requiredLocalExtensions = ['mcp-bridge', 'ask-user-question', 'lobster-media-generation'];
   const missingCompiledExtensions = requiredLocalExtensions.filter(
@@ -355,6 +381,9 @@ function ensureBundledOpenClawRuntime(context) {
   const buildHint = getOpenClawRuntimeBuildHint(targetId);
 
   ensureBundledLocalExtensions(runtimeRoot, buildHint);
+  // 紧跟在可能重跑 precompile 的步骤之后：只要插件入口里还有被外置的裸包 import，
+  // 就在这里把依赖补齐，后续所有平台的 extraResources / tar 打包都拿得到。
+  ensureBundledExternalDeps(runtimeRoot, buildHint);
 
   const requiredExternalPaths = [
     path.join(runtimeRoot, 'node_modules'),

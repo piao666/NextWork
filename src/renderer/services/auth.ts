@@ -421,10 +421,16 @@ class AuthService {
         return;
       }
       console.log('[AuthService] Received model-list-update event, refreshing server models');
-      // force：WS 推的就是「模型授权变了」这件事本身，必须绕开主进程那份 60s TTL
-      // 清单缓存（main.ts 的 loadServerModelCatalog）。不带 force 时收到推送后拿回来
-      // 的还是缓存里的旧清单 —— 被后台停用的模型仍留在 availableModels 里，红字不出现、
-      // 定时任务也继续跑得动，socket 等于白监听。2026-09-28 用户报的就是这条。
+      // ⚠️ force 不能去掉，这是「后台改了模型」唯一的权威信号。服务端推这个事件的
+      // 全部意义就是「你自己那份清单过期了，来拿新的」。
+      //
+      // 不带 force 会吃主进程那份 60s TTL 缓存（main.ts 的 loadServerModelCatalog 里
+      // SERVER_MODEL_CATALOG_TTL_MS）—— 收到推送后拿回来的还是旧清单，被后台停用的
+      // 模型仍留在 availableModels 里：红字不出现、定时任务照样跑得动，socket 等于白
+      // 监听（2026-09-28 用户报的就是这条）。
+      //
+      // 但 force 的代价见 refreshServerModels 的注释：会触发配置同步与引擎 reload，
+      // 能作废正在跑的那一轮。所以**只有这一处和显式动作配 force**，别扩散。
       void this.refreshServerModels();
     };
     websocketService.on('model-list-update', this.handleModelListUpdateBound);
@@ -440,8 +446,10 @@ class AuthService {
     this.unsubQuotaChanged = window.electron.auth.onQuotaChanged(() => {
       this.refreshQuota();
       void this.fetchProfileSummary();
-      // 配额/授权是同一次后台变更的两面，照 WS 那条一样要「当下」的清单。
-      void this.refreshServerModels();
+      // 不 force：配额变化只说明「额度变了」，不是「模型列表变了」的信号。
+      // 给它 force 会每次真打平台接口 + 可能触发一次引擎 reload，重载直接作废正在
+      // 跑的定时任务（2026-09-28 踩过）。判据与代价见 refreshServerModels 的注释。
+      this.loadServerModels();
     });
     this.unsubWindowState = window.electron.window.onStateChanged((state: any) => {
       if (state.isFocused && store.getState().auth.isLoggedIn) {
@@ -450,9 +458,9 @@ class AuthService {
           this.lastRefreshTime = now;
           this.refreshQuota();
           void this.fetchProfileSummary();
-          // 用户回到窗口时给的必须是「当下」的裁决（后台可能在离开期间改了授权），
-          // 30s 节流照旧兜着频率。
-          void this.refreshServerModels();
+          // 不 force：用户来回切窗口就真打一次平台接口 + 可能触发一次引擎 reload，
+      // 代价远大于收益（30s 节流也挡不住切得勤的时候）。同上，见 refreshServerModels。
+      this.loadServerModels();
         }
       }
     });
@@ -1284,16 +1292,32 @@ class AuthService {
   }
 
   /**
-   * Force a server model catalog refresh (auth:getModels) outside the
-   * login / focus / WebSocket-driven flows. Surfaces that need a fresh
-   * verdict on a saved model (scheduled-task run preflight, task edit form,
-   * diagnostics) call this — the cached catalog may predate an admin
-   * disabling the model, which none of the passive refresh triggers
-   * (focus is throttled to 30s, the WS push may never fire) would catch.
+   * 强制刷新服务端模型清单（auth:getModels）—— 绕开主进程那份 60s TTL 缓存。
+   *
+   * ⚠️ 改这块之前先把这段读完（这块被来回改过多次，每次都是单点决定 force /
+   * 不 force，没人看全局，结果按下葫芦浮起瓢）。
+   *
+   * `force` 这个字段的代价**不是**「多打一次网络请求」这么简单。主进程拿到一份
+   * 新清单后会走 updateServerModelMetadata → F2-F6 判定；一旦判出模型集合真的变了，
+   * 就会重写 openclaw.json 并让引擎 reload 运行时 —— **而引擎 reload 会作废正在跑
+   * 的那一轮**，界面报「模型运行时刚随配置或插件更新重新加载，本次运行已取消」
+   * （2026-09-28 实机：定时任务刚起跑就撞上 reload，整轮白跑）。
+   *
+   * 判据只有一条：**这个调用点是不是「后台改了模型」的权威信号**。
+   *   - 是 → force。目前只有两处：WS 的 model-list-update 推送（见
+   *     handleModelListUpdateBound），以及定时任务 preflight / 任务编辑表单 /
+   *     诊断这些要「当下裁决」的显式动作。
+   *   - 否 → 不 force，吃 TTL 缓存。配额变化、窗口聚焦、登录/恢复路径都属于这类
+   *     —— 它们只说明「用户回来了 / 额度变了」，不说明「模型变了」。对它 force
+   *     等于拿一次引擎重载赌运气，而赌输的代价是打断用户正在跑的任务。
+   *
+   * ⚠️ 2026-09-28 踩过的坑（别再犯）：把配额变化和窗口聚焦也改成 force，9 分钟里
+   * 打了 16 次平台接口、触发 6 次配置同步、引擎连着重载十几次，正在跑的定时任务
+   * 全被作废。**这两处不要再加 force。**
    */
   async refreshServerModels(): Promise<boolean> {
     this.lastRefreshTime = Date.now();
-    // force：这条路径要的是"当下"的裁决（定时任务 preflight、任务编辑表单、
+    // force：这条路径要的是「当下」的裁决（定时任务 preflight、任务编辑表单、
     // 诊断），不能吃主进程那份 60s TTL 的清单缓存。
     return this.loadServerModels(undefined, { force: true });
   }

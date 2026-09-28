@@ -260,6 +260,37 @@ export function isLobsterAIQuotaExhaustedError(error: string): boolean {
 }
 
 /**
+ * 「上游内容安全审核拒了这次请求」的**窄判定** —— 和上面那条欠费证据同一个套路：
+ * **只喂 token proxy 收集证据**（经 proxy 的 recentContentInspectionError），
+ * 归类时由 openclawRuntimeAdapter 的 resolveOpenClawRuntimeError 读它翻案。
+ *
+ * 为什么必须由 proxy 单独取证（2026-09-28 定时任务「科技早报」同一天 5 次复现，
+ * 用户原话「我已经说了 5 次了」）：上游（NewAPI，阿里云百炼系）对流式请求回的是
+ *   `400 {"error":{"code":"data_inspection_failed","message":
+ *          "<400> ***.***.DataInspectionFailed: Input text data may contain inappropriate content."}}`
+ * 而引擎（OpenClaw）的 failover 层把 HTTP 400 一律判成 `failoverReason:"format"`
+ * + `providerRuntimeFailureKind:"schema"`，发给 app 的 errorDetail 里**只剩**它自己
+ * 合成的 `rawErrorMessage:"LLM request failed: provider rejected the request schema
+ * or tool payload."` —— 上游原文一个字都没带过来。于是本仓的归类器拿到的是那句
+ * schema 模板，命中 ERROR_RULES 的 RequestParameterInvalid → 用户看到
+ * 「请求内容异常，请重新发送或新建对话后重试。」—— **重发必然再被拦**，
+ * 这行字对用户完全无用，照着做永远修不好。
+ * （修复前的现场：13:31:28 proxy 侧能看到 <400> DataInspectionFailed，
+ *  13:31:43 落库的 errorDetail 里却只有那句 schema 模板。）
+ *
+ * ⚠️ 窄是刻意的，别扩成「含审核字样就认」：ERROR_RULES 里那条 ContentFiltered
+ * 宽规则（含 `content.*(review|filter)`、`敏感词`、`内容安全` 等）是给**已经拿到
+ * 上游原文**的场合用的；拿它当证据判据，用户自己写的「帮我审核一下这份内容」
+ * 这类正文会被误判成上游拒绝。
+ */
+const CONTENT_INSPECTION_REJECTED_PATTERN =
+  /data[_ ]inspection[_ ]failed|input text data may contain inappropriate content/i;
+
+export function isUpstreamContentInspectionError(error: string): boolean {
+  return CONTENT_INSPECTION_REJECTED_PATTERN.test(error);
+}
+
+/**
  * CJK text (Han characters plus CJK/full-width punctuation). Used to tell
  * "copy written for the user" apart from "raw English template from upstream".
  */

@@ -153,7 +153,11 @@ import {
   resolveOpenClawThinkingLevelForModel,
   resolveSessionDefaultThinkingLevel,
 } from '../openclawModelThinkingLevels';
-import { consumeRecentOpenClawTokenProxyQuotaError, getOpenClawTokenProxyPort } from '../openclawTokenProxy';
+import {
+  consumeRecentOpenClawTokenProxyQuotaError,
+  getOpenClawTokenProxyPort,
+  peekRecentOpenClawTokenProxyContentInspectionError,
+} from '../openclawTokenProxy';
 import {
   findRedundantFinalPrefixMessageId,
   findReusableCommittedAssistantMessageId,
@@ -2305,6 +2309,48 @@ export function resolveOpenClawRuntimeError(
     consumeRecentOpenClawTokenProxyQuotaError();
     return buildResolvedRuntimeError(resolveCoworkErrorCopy(metadataClassifiedKey));
   }
+
+  // 上游内容安全审核拒了这次请求的翻案（2026-09-28 定时任务「科技早报」同一天 5 次，
+  // 用户原话「我已经说了 5 次了，我现在有点崩溃」）。
+  //
+  // 病灶：上游回的是 `400 {"code":"data_inspection_failed","message":"<400>
+  // ***.***.DataInspectionFailed: Input text data may contain inappropriate content."}`，
+  // 而引擎的 failover 层把 HTTP 400 一律判成 `failoverReason:"format"` +
+  // `providerRuntimeFailureKind:"schema"`，发给 app 的 errorDetail 里上游原文一个字
+  // 都没剩（只有它自己合成的 `LLM request failed: provider rejected the request
+  // schema or tool payload.`）。本仓据此落到 RequestParameterInvalid，用户看到
+  // 「请求内容异常，请重新发送或新建对话后重试。」—— **重发必然再被拦**。
+  // 实测现场：13:31:28 proxy 看到 DataInspectionFailed，13:31:43 落库的 errorDetail
+  // 里只有那句 schema 模板。
+  //
+  // 唯一见过上游原文的是 token proxy，所以只有它握有这条证据。判据与「为什么不
+  // 复用 ERROR_RULES 那条 ContentFiltered 宽规则」见
+  // coworkErrorClassify.isUpstreamContentInspectionError 的注释。
+  //
+  // 两个刻意的选择：
+  //   1. **只读不消费**（peek）。同一份失败会被好几个出口各归类一次（lifecycle 兜底 /
+  //      chat error / chat.final 兜底 / cron 终态），「取一次就清」会变成谁先跑到谁
+  //      说了算 —— 下面欠费那段注释（isLobsterAILoginExpiredMetadata 附近）记着这
+  //      条教训：同一次失败在会话错误条和定时任务详情页说成两句互相矛盾的话。
+  //      过期交给 TTL，不靠消费清场。
+  //   2. **只在引擎把它判成 RequestParameterInvalid 时才翻案**。这一条同时是
+  //      「这次失败确实来自上游 400」的代理判据 —— 引擎只在 400/schema 类失败上
+  //      给这个 key，于是不会拿一次无关失败去撞 proxy 里那条证据。
+  //
+  // 判据同时看 metadata 与错误原文两条：cron 终态那条路（surfaceCronRunFailureMessage
+  // → 本函数的单参数调用）**根本不传 metadata**，只听 metadataClassifiedKey 会让
+  // 定时任务这一侧漏掉翻案 —— 而定时任务正是这条 bug 的主场（5 次复现全在 cron 上）。
+  const formatFailureKey = metadataClassifiedKey ?? classifyErrorKey(normalized);
+  if (formatFailureKey === CoworkErrorI18nKey.RequestParameterInvalid) {
+    const rejected = peekRecentOpenClawTokenProxyContentInspectionError();
+    if (rejected) {
+      console.log(
+        '[OpenClawRuntime] upstream content inspection rejected this request; '
+        + 'classifying it as ContentFiltered instead of RequestParameterInvalid.',
+      );
+      return buildResolvedRuntimeError(resolveCoworkErrorCopy(CoworkErrorI18nKey.ContentFiltered));
+    }
+  }
   // OpenClaw's generic "LLM request failed." template names no cause of its own,
   // so whatever the preserved metadata says must win over the raw text. Handle it
   // before the generic classifier below, whose catch-all LLM-request rule would
@@ -3225,6 +3271,22 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    */
   private readonly cronRunsInFlight = new Map<string, number>();
   /**
+   * 被挂起的「自愈中」定时任务失败，key = 本地会话 id（见
+   * holdSelfHealingCronFailure）。持有窗口由 `timer` 兜底；窗口内同会话下一轮
+   * started 到达即整项丢弃（引擎确实补跑了，那条错误永不展示）。
+   *
+   * 与 cronRunsInFlight 是两回事：那个记「有 run 在跑」，这个记「有一轮失败了
+   * 但还没到该告诉用户的时候」。挂起期间 cronRunsInFlight 会被刻意保持住，
+   * 让轮询兜底别把会话结算成 completed/error。
+   */
+  private readonly pendingSelfHealingCronFailures = new Map<string, {
+    /** 引擎给的失败原文（已 trim 非空），落库时原样交给归类器。 */
+    rawError: string;
+    /** 仅用于日志，说明挂起的是哪次调度。 */
+    jobId: string;
+    timer: ReturnType<typeof setTimeout> & { unref?: () => void };
+  }>();
+  /**
    * Job ids the gateway owns itself (heartbeat monitor, skill collection
    * review), learned from their cron events. Their sessions are internal
    * machinery: no local "[定时]" row may be created for them from any path.
@@ -3247,6 +3309,23 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   /** Delay before pulling a cron delivery mirror into the mapped conversation,
    *  giving the gateway time to flush the transcript append. */
   private static readonly CRON_DELIVERY_SYNC_DELAY_MS = 2_000;
+  /**
+   * 「自愈中」定时任务失败的持有窗口（见 holdSelfHealingCronFailure）。
+   *
+   * 窗口内不把失败摆给用户 —— 引擎重载窗口过后调度器会把这一轮补跑起来，
+   * 那一刻的错误只是中间态。窗口走完仍没有新一轮 run 才判定它真的停了，
+   * 落回常规失败路径。
+   *
+   * 取值依据（2026-09-28 本机实测）：12:59:31 那一轮失败于插件世代切换窗口
+   * （`prepared model runtime plugin generation was superseded`），13:02:29
+   * 引擎重启完成后同一任务自动补跑，间隔 178 秒 —— 那次的引擎启动本身极慢
+   * （`startup milestone (218924ms since spawn)`），属于偏长的一档。5 分钟
+   * 在它之上留了余量。
+   *
+   * 不要再往小调：调小了等于窗口还没走完就落库，用户又会在「还在自动重试」
+   * 的时候看到红字报错（这正是这块要修的症状）。
+   */
+  private static readonly CRON_SELF_HEALING_FAILURE_HOLD_MS = 5 * 60_000;
   private static readonly FULL_HISTORY_SYNC_LIMIT = 50;
 
   /** Gateway WS auto-reconnect state */
@@ -4809,6 +4888,9 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     this.channelSessionSync.clearCache();
     this.channelLifecycleRunBySessionKey.clear();
     this.cronRunsInFlight.clear();
+    // 挂起中的「自愈中」失败一并作废：引擎缓存都清了，那几轮早翻篇，
+    // 到点再补报一条迟到几分钟的错只会误导。
+    this.clearPendingSelfHealingCronFailures();
     for (const [sessionKey] of this.sessionIdBySessionKey.entries()) {
       if (this.channelSessionSync.isChannelSessionKey(sessionKey)) {
         this.sessionIdBySessionKey.delete(sessionKey);
@@ -8025,6 +8107,9 @@ this.logAssistantModelLabel(
     this.heartbeatSessionKeys.clear();
     this.channelLifecycleRunBySessionKey.clear();
     this.cronRunsInFlight.clear();
+    // 同 clearChannelSessionCache：挂起中的「自愈中」失败随缓存作废，
+    // 不再补报（见 clearPendingSelfHealingCronFailures）。
+    this.clearPendingSelfHealingCronFailures();
     this.stoppedSessions.clear();
     this.recentlyClosedRunIds.clear();
     this.terminalBtwRunIds.clear();
@@ -10183,6 +10268,10 @@ this.logAssistantModelLabel(
     if (!sessionId) return;
 
     this.rememberSessionKey(sessionId, sessionKey);
+    // 上一轮失败被挂起、这一轮又跑起来了 —— 就是引擎/调度器在重载窗口过后把
+    // 它补跑回来。那条错误属于中间态，整项丢掉，永不展示（见
+    // holdSelfHealingCronFailure）。
+    this.dropPendingSelfHealingCronFailure(sessionId, sessionKey);
     this.cronRunsInFlight.set(sessionId, Date.now());
     // 让任务在界面上立刻可见：run 一开始就把任务提示词写进目标会话。
     this.surfaceCronRunTaskMessage(sessionId, payload);
@@ -10282,9 +10371,12 @@ this.logAssistantModelLabel(
    *   - 没有 channelSessionSync；
    *   - payload 不是对象，或 `action !== 'finished'`；
    *   - 解析不出 cron 会话 key，或本地没有/建不出对应会话。
-   *   正常路径的两种终态：
-   *   - 失败 → 会话状态置 `error` + 写一条错误消息（供输入框上方的错误条渲染），
-   *     然后 return（不再走下面的 completed 分支）；
+   *   正常路径的终态：
+   *   - 失败但属于「引擎自己会补跑」的那类（`RuntimeReloaded`）→ **挂起**，
+   *     既不置状态也不写错误消息，等持有窗口的结果（见
+   *     holdSelfHealingCronFailure），然后 return；
+   *   - 其它失败 → 会话状态置 `error` + 写一条错误消息（供输入框上方的错误条
+   *     渲染），然后 return（不再走下面的 completed 分支）；
    *   - 其它 → 仅当会话当前是 `running` 才置 `completed`，否则原样不动
    *     （避免把后来者的状态结算掉）。
    */
@@ -10321,6 +10413,14 @@ this.logAssistantModelLabel(
     // 用户看到「任务失败了但啥报错也没有」（2026-09-27 21:04 实机，用户连问三次）。
     const runError = typeof payload.error === 'string' ? payload.error.trim() : '';
     if (payload.status === 'error' && runError) {
+      // 「引擎自己会补跑」的那类失败先挂起：不置 error 状态、不落错误消息，
+      // 让界面上这一轮维持「执行中」= 事实上的「还在自动重试」。用户要的是
+      // 「加载过程中不要展示刚才的异常，除非报错停止了」，正常失败仍然照下面
+      // 立刻报（见 holdSelfHealingCronFailure）。
+      if (this.isSelfHealingCronRunError(runError)) {
+        this.holdSelfHealingCronFailure(sessionId, runError, payload);
+        return;
+      }
       if (session.status !== 'error') {
         this.store.updateSession(sessionId, { status: 'error' });
         this.emitSessionStatus(sessionId, 'error');
@@ -10403,6 +10503,173 @@ this.logAssistantModelLabel(
     );
     this.emit('message', sessionId, errorMsg);
     this.emit('error', sessionId, resolvedError.message);
+  }
+
+  /**
+   * 这类 cron 失败是不是「引擎自己会补跑」的
+   *（见 CoworkErrorI18nKey.RuntimeReloaded / CoworkErrorI18nKey.AuthMissing）。
+   *
+   * 判据取**归类结果**，不匹配引擎原文措辞 —— 原文随引擎版本变，而归类规则
+   * 集中在 coworkErrorClassify 的 ERROR_RULES 里（同一条规则也管普通对话，
+   * 语义经 2026-09-27 实机校准过）。
+   *
+   * 收两条：
+   *   - RuntimeReloaded：插件世代在准备模型期间被换掉（配置同步、装/卸插件、
+   *     引擎重载都会触发）。2026-09-28 实测 12:59:31 失败 → 13:02:29 引擎补跑。
+   *   - AuthMissing（引擎原文 `No API key found for provider "lobsterai-server"`）：
+   *     lobsterai-server 的 token 由 token proxy 托管，**不再作为环境变量注入**
+   *     （见 claudeSettings.ts 的 resolveAllProviderApiKeys 注释），所以这条错误的
+   *     成因只有一种 —— 凭证还没送到引擎手上，而它**必然会被送到**（proxy 就绪即
+   *     换好）。纯瞬态。2026-09-28 实机会话 1b57f2c2：13:53:35 落下这条错误，
+   *     15 秒后（13:53:50）同一任务又起了一轮，那轮凭证已就绪、直接跑进业务逻辑
+   *     （下一层报的是余额不足）。不挂起的话，用户看到的是「模型凭证未同步成功，
+   *     请重启应用或重新登录后再试。」——一句把他支去重启 app 的误导，而且约 20 秒
+   *     后就被下一轮的判词整组顶掉（用户原话：「执行过程中有个报错的啥？
+   *     一瞬间又没了？」）。
+   *
+   * ⚠️ 只收这两条。CronRunInterruptedByRestart
+   *（「应用重启导致这次任务被中断，没有产生结果。重新运行一次即可。」）看着像
+   * 同类，其实是**终态** —— 没有任何东西会替用户补跑，必须立刻报出来。
+   * 别把这条也并进来，那样用户重启 app 打断的任务会既没结果也不报错。
+   */
+  private isSelfHealingCronRunError(rawError: string): boolean {
+    const key = classifyErrorKey(rawError);
+    return key === CoworkErrorI18nKey.RuntimeReloaded
+      || key === CoworkErrorI18nKey.AuthMissing;
+  }
+
+  /**
+   * 挂起一次「自愈中」的定时任务失败，而不是立刻落成错误。
+   *
+   * 为什么必须挂起：这类失败的共同点是**引擎/调度器还会替用户再跑一轮**，当场落错误
+   * 只会把一条属于中间态的异常摆到用户面前。
+   *   - RuntimeReloaded 的文案自己就写着「稍后会自动重试」，引擎确实会补跑 ——
+   *     2026-09-28 本机实测，12:59:31 这一轮失败于插件世代切换窗口
+   *    （`prepared model runtime plugin generation was superseded`），13:02:29 引擎
+   *     重启完成后同一任务自动补跑（`Status error -> running`），间隔 178 秒。
+   *   - AuthMissing（`No API key found for provider "lobsterai-server"`）是凭证送达
+   *     引擎之前的瞬态，文案却是「请重启应用或重新登录」——把用户支去干一件没用的事。
+   *     它的实测证据、为什么必然自愈、以及为什么只收这两条，见
+   *     isSelfHealingCronRunError 的注释。
+   * 旧行为把这条失败当场落成错误条 + 红色状态，用户看到的是「已取消，稍后会自动
+   * 重试」和下面「模型仍在响应，请耐心等待… 2m 2s」并排 —— 两条属于**不同 run**
+   * 的相反结论堆在一起，用户的判词是「我模型正常，上来就报错」「这块加载过程怎么
+   * 还展示报错了」。
+   *
+   * 挂起期间：不落错误消息、不置 error 状态、并**重新打上** cronRunsInFlight
+   *（markCronSessionFinished 在上面已经删过一次），让轮询兜底不结算 —— 会话维持
+   * 「执行中」，也就是事实上的「还在自动重试」。之后两条出路：
+   *   - 同会话新一轮 started 到达 → dropPendingSelfHealingCronFailure 整项丢弃；
+   *   - 持有窗口走完仍无新一轮 → flushPendingSelfHealingCronFailure 落回常规失败。
+   *
+   * 只管 cron 路径（本函数只被 markCronSessionFinished 调用）。普通对话里引擎
+   * 重载打断一轮**不会**有任何自动补跑，那条链路必须立刻报错 —— 否则用户永远
+   * 不知道这一轮没了。
+   *
+   * 已知缺口：挂起表只在内存里，窗口内 app 重启会把挂起项丢掉（那次失败就不再
+   * 补报）。重启后引擎自己也会重来一轮，用户看到的是新一轮在跑，不会卡住。
+   */
+  private holdSelfHealingCronFailure(
+    sessionId: string,
+    rawError: string,
+    payload: Record<string, unknown>,
+  ): void {
+    const jobId = typeof payload.jobId === 'string' ? payload.jobId : '';
+
+    // 同会话可能连续挂起（重载窗口里失败两次、两次都该被补跑）：整项重置，
+    // 持有窗口从**最近一次**失败起算，免得旧定时器提前把这轮判死。
+    const existing = this.pendingSelfHealingCronFailures.get(sessionId);
+    if (existing) {
+      clearTimeout(existing.timer);
+    }
+
+    const timer = setTimeout(() => {
+      this.flushPendingSelfHealingCronFailure(sessionId);
+    }, OpenClawRuntimeAdapter.CRON_SELF_HEALING_FAILURE_HOLD_MS);
+    // 挂起项不该拖住主进程退出（app 关闭时还挂着项是正常状态）。
+    timer.unref?.();
+
+    this.pendingSelfHealingCronFailures.set(sessionId, { rawError, jobId, timer });
+    this.cronRunsInFlight.set(sessionId, Date.now());
+
+    console.log(
+      '[CronRunStatus] cron run failed inside a runtime reload window; holding the error until the automatic retry window closes.',
+      `Session ${sessionId}.`,
+      `Job ${jobId || '(unknown)'}.`,
+      `HoldMs ${OpenClawRuntimeAdapter.CRON_SELF_HEALING_FAILURE_HOLD_MS}.`,
+      `Error ${rawError.slice(0, 200)}`,
+    );
+  }
+
+  /**
+   * 新一轮 run 起来了 = 上一轮那条「自愈中」的失败确实自愈了，整项丢弃 ——
+   * 它不会变成用户看到的错误。由 markCronSessionRunning 在 run 起始处调用。
+   */
+  private dropPendingSelfHealingCronFailure(sessionId: string, sessionKey: string): void {
+    const pending = this.pendingSelfHealingCronFailures.get(sessionId);
+    if (!pending) return;
+
+    clearTimeout(pending.timer);
+    this.pendingSelfHealingCronFailures.delete(sessionId);
+    console.log(
+      '[CronRunStatus] cron run retried after a held runtime-reload failure; the earlier error stays hidden.',
+      `Session ${sessionId}.`,
+      `SessionKey ${sessionKey}.`,
+    );
+  }
+
+  /**
+   * 持有窗口走完仍没有新一轮 run：判定它真的停了，落回常规失败路径
+   *（置 error + 写错误消息）—— 用户这才该看到报错（「除非报错停止了」）。
+   */
+  private flushPendingSelfHealingCronFailure(sessionId: string): void {
+    const pending = this.pendingSelfHealingCronFailures.get(sessionId);
+    if (!pending) return;
+    this.pendingSelfHealingCronFailures.delete(sessionId);
+
+    const session = this.store.getSession(sessionId);
+    // 会话已在挂起期间被删：没什么可报的，把 in-flight 标记收掉即可。
+    if (!session) {
+      this.cronRunsInFlight.delete(sessionId);
+      return;
+    }
+
+    // 挂起期间会话可能已被别的路径翻篇（用户手动跑了一轮、IM 渠道来了新消息…）。
+    // 那就别再补一条迟到的报错 —— 它说的那次失败早就不代表当前状态了。
+    // 正常情况这里一定是 running（挂起时刻意没动状态，in-flight 标记也挡住了
+    // 轮询兜底），能走到这个分支说明有人抢先把会话结算了。
+    if (session.status !== 'running') {
+      this.cronRunsInFlight.delete(sessionId);
+      console.log(
+        '[CronRunStatus] held runtime-reload failure dropped; the session moved on before the hold window closed.',
+        `Session ${sessionId}.`,
+        `Status ${session.status}.`,
+      );
+      return;
+    }
+
+    this.cronRunsInFlight.delete(sessionId);
+    this.store.updateSession(sessionId, { status: 'error' });
+    this.emitSessionStatus(sessionId, 'error');
+    this.surfaceCronRunFailureMessage(sessionId, pending.rawError, { jobId: pending.jobId });
+    this.notifySessionsChanged(sessionId);
+    console.log(
+      '[CronRunStatus] no automatic retry followed the held failure; surfacing it now.',
+      `Session ${sessionId}.`,
+      `Job ${pending.jobId || '(unknown)'}.`,
+      `Error ${pending.rawError.slice(0, 200)}`,
+    );
+  }
+
+  /**
+   * 丢弃全部挂起项（引擎缓存被清、app 关闭等）。意愿是「不再补报」：这些失败
+   * 早已被新一轮 run 或重启翻篇，迟到几分钟的报错只会误导。
+   */
+  private clearPendingSelfHealingCronFailures(): void {
+    for (const pending of this.pendingSelfHealingCronFailures.values()) {
+      clearTimeout(pending.timer);
+    }
+    this.pendingSelfHealingCronFailures.clear();
   }
 
   private scheduleCronSessionSyncAfterFinish(payload: unknown): void {

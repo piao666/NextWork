@@ -1,6 +1,12 @@
 import { ipcMain } from 'electron';
 
 import {
+  classifyErrorKey,
+  CoworkErrorI18nKey,
+  isUpstreamContentInspectionError,
+} from '../../../common/coworkErrorClassify';
+import { peekRecentOpenClawTokenProxyContentInspectionError } from '../../libs/openclawTokenProxy';
+import {
   DeliveryMode as STDeliveryMode,
   IpcChannel as ScheduledTaskIpc,
   PayloadKind as STPayloadKind,
@@ -41,6 +47,44 @@ const CASE_SENSITIVE_GROUP_TARGET_PLATFORMS = new Set<Platform>([
   DINGTALK_PLATFORM,
   WECOM_PLATFORM,
 ]);
+
+/**
+ * 把「上游内容安全审核拒了这次请求」这条证据补到 cron run 的 error 上。
+ *
+ * 为什么必须在这一层补（2026-09-28 定时任务「科技早报」同一天 5 次，用户原话
+ * 「我已经说了 5 次了，我现在有点崩溃」）：
+ * 引擎记在 cron run 上的 error 是它自己 failover 层的结论 ——
+ * `LLM request failed: provider rejected the request schema or tool payload.`
+ * （上游回的是 400 + `{"code":"data_inspection_failed","message":"<400>
+ * ***.***.DataInspectionFailed: Input text data may contain inappropriate content."}`，
+ * 引擎把 400 一律判成 failoverReason=format，上游原文一个字都没留下来）。
+ * 渲染层的 formatScheduledTaskLastError 只拿得到那句 schema 模板，归类成
+ * RequestParameterInvalid → 任务详情页、运行历史都写「请求内容异常，请重新发送
+ * 或新建对话后重试。」—— **重发必然再被拦**。
+ * 唯一见过上游原文的是同进程的 token proxy，所以只有这一层能翻案。
+ *
+ * ⚠️ 只**追加**判词，绝不把 error 换成友好文案：渲染层的「技术详情」靠
+ * `原文 !== 友好文案` 决定要不要展开原文（resolveScheduledTaskErrorDetail），
+ * 换成文案等于把原文吞了 —— 那正是 2026-09-27 用户连问三次「报错呢」要修的东西。
+ * 追加后原文更完整（多了上游判词），技术详情里能看到真正的原因。
+ *
+ * 判据三重收窄，避免误伤真正的「请求参数异常」：
+ *   1. 这条 run 自己的 error 得先被归成 RequestParameterInvalid（= 引擎只在
+ *      400/schema 类失败上给的结论，等价于「这次失败确实来自上游 400」）；
+ *   2. proxy 在 TTL 内确实收到过 `data_inspection_failed`；
+ *   3. error 里还没有那段判词（有就说明引擎/别处已经带上了，不重复追加）。
+ */
+const annotateRunsWithContentInspection = <T extends { error?: string | null }>(runs: T[]): T[] => {
+  return runs.map((run) => {
+    const raw = typeof run.error === 'string' ? run.error.trim() : '';
+    if (!raw) return run;
+    if (isUpstreamContentInspectionError(raw)) return run;
+    if (classifyErrorKey(raw) !== CoworkErrorI18nKey.RequestParameterInvalid) return run;
+    const rejected = peekRecentOpenClawTokenProxyContentInspectionError();
+    if (!rejected) return run;
+    return { ...run, error: `${raw} (${rejected.message})` };
+  });
+};
 
 type ConversationMappingForList = {
   imConversationId: string;
@@ -720,7 +764,9 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
           console.debug('[ScheduledTask] list job run history deferred; gateway is not ready.');
           return { success: true, ready: false, runs: [] };
         }
-        const runs = await getCronJobService().listRuns(taskId, limit, offset, filter);
+        const runs = annotateRunsWithContentInspection(
+          await getCronJobService().listRuns(taskId, limit, offset, filter),
+        );
         console.debug('[ScheduledTask] list job run history result:', JSON.stringify({
           taskId,
           limit,
@@ -774,7 +820,9 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
           console.debug('[ScheduledTask] list all run history deferred; gateway is not ready.');
           return { success: true, ready: false, runs: [] };
         }
-        const runs = await getCronJobService().listAllRuns(limit, offset, filter);
+        const runs = annotateRunsWithContentInspection(
+          await getCronJobService().listAllRuns(limit, offset, filter),
+        );
         console.debug('[ScheduledTask] list all run history result:', JSON.stringify({
           limit,
           offset,

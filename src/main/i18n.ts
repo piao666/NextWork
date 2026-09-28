@@ -187,7 +187,11 @@ browserCredentialApprovalHeader: '保存的登录信息',
     coworkErrorRateLimit: '访问流量太密集啦，短暂等待后重试，或者切换其他模型',
     coworkErrorModelOverloaded: '模型服务当前繁忙或容量不足，请稍后重试。',
     coworkErrorFileWriteFailed: '文件写入失败，请检查保存路径是否存在，或换一个文件名后重试。',
-    coworkErrorContentFiltered: '当前话题可能包含敏感内容，请换个话题后重试。',
+    // 2026-09-28 改文案，与 renderer/services/i18n.ts 的同名 key 保持一致。
+    // 原「当前话题可能包含敏感内容，请换个话题后重试。」对定时任务不可执行
+    // （那边要改的是任务提示词/素材）。⚠️ 不要再改回「换个话题」，
+    // 详见 common/coworkErrorClassify.ts 里 isUpstreamContentInspectionError 的注释。
+    coworkErrorContentFiltered: '当前内容未通过模型服务的安全审核，请调整内容后重试。',
     coworkErrorMultimodalContentUnavailable: '附件内容读取失败，请确认文件可访问后重新发送。',
     coworkErrorResourceUnavailable: '请求的服务或资源不可用，请切换模型后重试。',
     coworkErrorRequestParameterInvalid: '请求内容异常，请重新发送或新建对话后重试。',
@@ -627,8 +631,10 @@ browserCredentialApprovalHeader: 'Saved login',
     coworkErrorRateLimit: 'Too many requests. Please try again later.',
     coworkErrorModelOverloaded:
       'The model service is temporarily busy or at capacity. Please try again later.',
+    // Changed 2026-09-28; keep in sync with the Chinese entry above and with
+    // renderer/services/i18n.ts. Do not revert to "try a different topic".
     coworkErrorContentFiltered:
-      'This topic may contain sensitive content. Please try a different topic.',
+      'The content did not pass the model service\'s safety review. Please adjust it and try again.',
     coworkErrorMultimodalContentUnavailable: 'Unable to read the attachment. Make sure the file is accessible and send it again.',
     coworkErrorResourceUnavailable: 'The requested service or resource is unavailable. Switch models and try again.',
     coworkErrorRequestParameterInvalid: 'The request content is invalid. Send it again or start a new conversation.',

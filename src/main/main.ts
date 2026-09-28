@@ -1802,6 +1802,40 @@ const openClawAgentAllowlistsHaveServerModels = (modelIds: string[]): boolean =>
   }
 };
 
+/**
+ * 「配置最后一次**同步成功**」的时刻 —— 只服务于下面 openClawGatewayStartedBeforeConfigWrite。
+ *
+ * 为什么需要这个锚点（2026-09-28 实测。用户报「改完了感觉中间思考时间、正在准备请求要等
+ * 那么久」，紧接着又报「我刚才找了一个账号没钱的，结果她还加载半天离谱？」）：
+ *
+ * 原判据是 `config.mtime > 网关spawn时刻 + 100`，而这个不等式**一旦为真就永远为真** ——
+ * 同步本身会写 openclaw.json（mtime 变成"现在"），网关 spawn 时刻却是个常量，于是：
+ *     判据为真 → 触发同步 → 写文件（mtime 更新）→ 引擎 [reload] config change detected
+ *   → 下一轮判据仍为真 → 再触发同步 → …
+ * 自激循环，永不停歇。当天日志正是这个图案，**每 9 秒一轮**：
+ *   `syncOpenClawConfig START reason=server-models-config-newer-than-gateway`
+ *   `sync() ok=true changed=true`
+ *   `[reload] config change detected (agents.defaults.modelPolicy, agents.defaults.sessionStore)`
+ *   `[reload] config hot reload applied`
+ * 同一行日志里 metadataChanged / missingFromConfig / agentAllowlistsMissing **全是 false**，
+ * 只有 gatewayConfigStale=true 撑着；11 点起连续 22 + 22 + 5 轮全 true，再也回不到 false。
+ *
+ * 代价（这就是"加载半天"的真身，与账号有没有钱无关）：
+ *   - 引擎每 9 秒重建一次 agent runtime，任何请求撞进 reload 窗口都要等 ——
+ *     `[CronRunStatus] cron run failed inside a runtime reload window` 是直接证据；
+ *   - 13:49 那次 renderer 被每 10 秒一轮的 sessions change 压到持续 UNRESPONSIVE 30 秒
+ *     （`MaxListenersExceededWarning: 11 did-stop-loading listeners`、连接被拖到
+ *     `downstreamClosedAfterMs=4973` 才关）。
+ *
+ * 语义修正：这个判据真正想问的是「**自上次同步之后**，config 有没有被外部改过」，
+ * 而不是「自网关启动之后有没有被改过」。同步成功即把"已知状态"推进到当下。
+ *
+ * ⚠️ 不要再把判据改回只比 gatewaySpawnedAt —— 死循环会立刻回来。
+ * ⚠️ 只在同步**成功**时更新锚点（见 syncOpenClawConfig）。失败还更新会把真正的 stale
+ *    掩盖掉，引擎会拿着旧配置一直跑。
+ */
+let openClawLastConfigSyncedAt = 0;
+
 const openClawGatewayStartedBeforeConfigWrite = (): boolean => {
   try {
     const manager = getOpenClawEngineManager();
@@ -1810,8 +1844,13 @@ const openClawGatewayStartedBeforeConfigWrite = (): boolean => {
     const gatewaySpawnedAt = manager.getGatewaySpawnedAt();
     if (!gatewaySpawnedAt) return false;
 
+    // 锚点取"网关启动"与"上次同步成功"里**较晚**的那个：网关是新起的就比网关，
+    // 网关跑着但刚同步过就比那次同步 —— 两者取其一，就不会出现"同步把自己越推越新"
+    // 的自激循环（详见 openClawLastConfigSyncedAt 的注释）。
+    // +100ms 是文件系统 mtime 精度的容差，保留。
+    const anchor = Math.max(gatewaySpawnedAt, openClawLastConfigSyncedAt);
     const configStat = fs.statSync(manager.getConfigPath());
-    return configStat.mtimeMs > gatewaySpawnedAt + 100;
+    return configStat.mtimeMs > anchor + 100;
   } catch (error) {
     console.debug('[Auth:getModels] failed to compare OpenClaw gateway/config timestamps:', error);
     return false;
@@ -3937,7 +3976,16 @@ const syncOpenClawConfig = async (
   );
 
   try {
-    return await resultPromise;
+    const result = await resultPromise;
+    // 同步成功 = 磁盘上的 config 已经等于"我们想要的样子"，把已知状态推进到当下。
+    // 这是打断 openClawGatewayStartedBeforeConfigWrite 自激循环的关键一步：不重新锚定的话，
+    // 本次同步写下的 config mtime 会让下一轮判据继续为真，于是每 9 秒再来一轮
+    // （完整机制与实测代价见 openClawLastConfigSyncedAt 的注释）。
+    // ⚠️ 只在 success 时更新。失败还更新会把真正的 stale 掩盖掉，引擎拿着旧配置一直跑。
+    if (result.success) {
+      openClawLastConfigSyncedAt = Date.now();
+    }
+    return result;
   } catch (error) {
     return {
       success: false,
@@ -4349,7 +4397,27 @@ const bindCoworkRuntimeForwarder = (): void => {
     const errorText = (rawError ?? '').trim();
     if (!errorText) return null;
     try {
-      const recent = store.getRecentConversationMessages(sessionId, 5);
+      // ⚠️ 必须用 getRecentSessionMessages，**不许换回 getRecentConversationMessages**。
+      //
+      // 这里要读的是**错误消息**，而错误消息的 type 是 'system'；偏偏
+      // getRecentConversationMessages 的 SQL 写死了 `type IN ('user','assistant')`
+      //（那是 ChannelSync 比对网关 user/assistant 窗口用的，**也不要改那个方法**），
+      // 于是 `message.type !== 'system'` 对返回的每一条都成立 → duplicated 恒为
+      // false → 这段去重自写下那天起就没生效过，永远无条件补一条。
+      //
+      // 2026-09-28 实证（钉钉私聊会话 f1195055）：库里每条错误都成对出现，
+      // seq=21/22、32/33、45/46、49/50 四对，**每对相隔仅 4~6ms**：
+      //   - 第一条来自 openclawRuntimeAdapter 的 surfaceCronRunFailureMessage
+      //    （addMessage 之后紧跟 emit('message') 和 emit('error')），
+      //     形态上是带 errorDetail 的那条；
+      //   - 第二条就是这里落下的 —— emit('error') 同步回调进来，兜底去重失效，
+      //     于是又写了一条只有 `{ error }` 的。同一失败在界面上落两遍。
+      // 用户 2026-09-28 报的就是这个「每条错误落两遍」。
+      //
+      // openclawRuntimeAdapter 那边 2026-09-27 已经因为同一个坑修过一次
+      //（surfaceCronRunFailureMessage 的去重从 getRecentConversationMessages 换成
+      // getRecentSessionMessages），这里是漏网的同一处，别再改回去。
+      const recent = store.getRecentSessionMessages(sessionId, 5);
       const duplicated = recent.some((message) => {
         if (message.type !== 'system') return false;
         const metadataError = typeof message.metadata?.error === 'string'

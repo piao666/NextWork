@@ -80,6 +80,26 @@ export const buildCronRunHistoryEntries = (
     }, sessionKey, entries.length));
   }
 
+  // 诊断日志：引擎 chat.history 里**没带 timestamp** 的条目数。
+  //
+  // 这些条目往下走到 coworkStore.replaceConversationMessages 时，「权威侧时间戳」这一级
+  // 是空的，只能靠「本地同内容消息」回填；**首次出现的内容**回填不了，就会和同批其余的
+  // 消息共用一次 `now` —— 整批 created_at 完全相同，渲染层的本轮耗时（turn 起点与终点
+  // 相减）因此恒为 0s。2026-09-28 用户实机在会话 f26561a6（[定时] 科技早报）看到
+  // 「已完成 · 0s」并报「这块时间也不对」，而同一会话更早那批的时间戳是正常递增的，
+  // 差别只可能在引擎这批 history 有没有带 timestamp —— 线上日志原本不打这个字段，
+  // 在此埋点，下一次复现即可直接判定。
+  // 只在真的缺时才打，正常情况（引擎带了时间戳）一条不打。
+  const entriesMissingTimestamp = entries.filter((entry) => entry.timestamp == null);
+  if (entriesMissingTimestamp.length > 0) {
+    console.log(
+      '[CronHistorySync] gateway history entries carried no timestamp; they cannot seed the turn timer.',
+      `SessionKey ${sessionKey}.`,
+      `Missing ${entriesMissingTimestamp.length} of ${entries.length}.`,
+      `Roles: ${entriesMissingTimestamp.map((entry) => entry.role).join(', ')}.`,
+    );
+  }
+
   return entries;
 };
 
