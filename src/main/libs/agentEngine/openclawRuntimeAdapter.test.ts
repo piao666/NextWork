@@ -4799,6 +4799,38 @@ test('chat-only deltas update the visible assistant message before final', () =>
   );
 });
 
+test('final-only assistant text uses a bounded progressive fallback', async () => {
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: 'Say hello', timestamp: 1, metadata: {} },
+  ]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  const turn = createActiveTurn(session.id, sessionKey, 'run-final-only');
+  const updates: Array<{ content: string; metadata?: Record<string, unknown> }> = [];
+  adapter.activeTurns.set(session.id, turn);
+  adapter.on('messageUpdate', (_sessionId, _messageId, content, metadata) => {
+    updates.push({ content, metadata });
+  });
+
+  await (adapter as unknown as {
+    emitFallbackAssistantStream: (
+      sessionId: string,
+      activeTurn: typeof turn,
+      content: string,
+    ) => Promise<void>;
+  }).emitFallbackAssistantStream(session.id, turn, '这是一个较长的最终回答，用于验证渐进式显示。');
+
+  expect(updates.length).toBeGreaterThan(1);
+  expect(updates.at(-1)).toMatchObject({
+    content: '这是一个较长的最终回答，用于验证渐进式显示。',
+    metadata: { isStreaming: false, isFinal: true },
+  });
+  expect(session.messages.find(message => message.type === 'assistant')).toMatchObject({
+    content: '这是一个较长的最终回答，用于验证渐进式显示。',
+    metadata: { isStreaming: false, isFinal: true },
+  });
+});
+
 test('submitSteer uses the native chat.send steer queue in OpenClaw v2026.8.1', async () => {
   const { session, store } = createReconcileStore([]);
   const adapter = new OpenClawRuntimeAdapter(store, {});

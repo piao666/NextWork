@@ -36,6 +36,7 @@ interface InlineSkillEditorProps {
   placeholder: string;
   disabled?: boolean;
   className?: string;
+  placeholderClassName?: string;
   wrapperClassName?: string;
   style?: React.CSSProperties;
   onChange: (value: string, caretOffset: number) => void;
@@ -202,6 +203,7 @@ const InlineSkillEditor = forwardRef<InlineSkillEditorHandle, InlineSkillEditorP
   placeholder,
   disabled = false,
   className = '',
+  placeholderClassName = '',
   wrapperClassName = 'relative w-full',
   style,
   onChange,
@@ -421,7 +423,10 @@ const InlineSkillEditor = forwardRef<InlineSkillEditorHandle, InlineSkillEditorP
   return (
     <div className={wrapperClassName} onMouseDown={handleWrapperMouseDown}>
       {!value && skills.length === 0 && (
-        <div className="cowork-prompt-placeholder pointer-events-none absolute inset-0 px-4 py-2 text-secondary/60">
+        <div
+          className={`${placeholderClassName} cowork-prompt-placeholder pointer-events-none absolute inset-0 text-secondary/60`}
+          style={{ ...style, textIndent: undefined }}
+        >
           {placeholder}
         </div>
       )}

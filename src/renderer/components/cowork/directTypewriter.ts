@@ -32,9 +32,9 @@ export interface DirectTypewriter {
   getVisibleText(): string;
 }
 
-export function createDirectTypewriter(sink: TypewriterSink): DirectTypewriter {
-  let target = '';
-  let visibleLength = 0;
+export function createDirectTypewriter(sink: TypewriterSink, initialText = ''): DirectTypewriter {
+  let targetChars = Array.from(initialText);
+  let visibleLength = targetChars.length;
   let timer: ReturnType<typeof setTimeout> | null = null;
 
   const clearTimer = (): void => {
@@ -55,13 +55,13 @@ export function createDirectTypewriter(sink: TypewriterSink): DirectTypewriter {
   // tick 与 schedule 相互引用，都用函数声明以便提升。
   function tick(): void {
     timer = null;
-    const backlog = target.length - visibleLength;
+    const backlog = targetChars.length - visibleLength;
     if (backlog <= 0) {
       return;
     }
     visibleLength += charsForThisTick(backlog);
-    sink(target.slice(0, visibleLength));
-    if (visibleLength < target.length) {
+    sink(targetChars.slice(0, visibleLength).join(''));
+    if (visibleLength < targetChars.length) {
       schedule();
     }
   }
@@ -74,25 +74,25 @@ export function createDirectTypewriter(sink: TypewriterSink): DirectTypewriter {
   return {
     push(fullText: string) {
       // 目标文本可能比上一次短（上游重发/纠偏），回退显示位置避免越界。
-      target = fullText;
-      if (visibleLength > target.length) {
-        visibleLength = target.length;
-        sink(target.slice(0, visibleLength));
+      targetChars = Array.from(fullText);
+      if (visibleLength > targetChars.length) {
+        visibleLength = targetChars.length;
+        sink(targetChars.slice(0, visibleLength).join(''));
       }
       schedule();
     },
     flush() {
       clearTimer();
-      if (visibleLength !== target.length) {
-        visibleLength = target.length;
-        sink(target.slice(0, visibleLength));
+      if (visibleLength !== targetChars.length) {
+        visibleLength = targetChars.length;
+        sink(targetChars.slice(0, visibleLength).join(''));
       }
     },
     stop() {
       clearTimer();
     },
     getVisibleText() {
-      return target.slice(0, visibleLength);
+      return targetChars.slice(0, visibleLength).join('');
     },
   };
 }
