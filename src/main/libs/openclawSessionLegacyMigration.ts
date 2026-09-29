@@ -242,6 +242,29 @@ export async function migrateLegacySessionStorageWithDoctor(params: {
     console.log(`[OpenClaw] Legacy session doctor exited: code=${result.code} elapsedMs=${Date.now() - startedAt}`);
 
     if (result.code !== 0) {
+      // The doctor exits non-zero whenever *any* of its checks fail, not only
+      // when the import does. In v2026.8.1 it runs a gateway health check after
+      // the import, and on a first launch the gateway has not been forked yet
+      // (doStartGateway forks it only after this call returns), so that check
+      // always reports ECONNREFUSED. The import itself can still have completed:
+      // a legacy store is archived only after every one of its records was
+      // imported and validated. If all legacy stores are gone, the data did
+      // move — treat it as migrated so a trailing check cannot block startup.
+      // 2026-09-29: without this, every upgraded mac showed
+      // "旧版会话数据迁移失败（退出码 1）。" and refused to boot, then worked on
+      // the next launch (by then the stores had already been archived).
+      const unmigratedPaths = legacyPaths.filter(fileExists);
+      if (unmigratedPaths.length === 0) {
+        console.warn(
+          `[OpenClaw] Legacy session doctor exited with code ${result.code}, but all`
+          + ` ${legacyPaths.length} legacy store(s) were already migrated and archived;`
+          + ' continuing gateway startup.',
+        );
+        console.error(`[OpenClaw] Legacy session doctor output with exit code ${result.code}:`
+          + `\nstderr tail:\n${tailLog(result.stderr)}\nstdout tail:\n${tailLog(result.stdout)}`);
+        return { status: 'migrated', code: result.code, migratedPaths: legacyPaths };
+      }
+
       const failure = `旧版会话数据迁移失败（退出码 ${result.code}）。`;
       // The log keeps the English phrasing so it can be matched against the
       // doctor's own output; only the user-facing summary is translated.

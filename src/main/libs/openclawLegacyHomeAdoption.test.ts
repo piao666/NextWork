@@ -105,6 +105,15 @@ function createStateDb(
       state_key TEXT NOT NULL PRIMARY KEY,
       value_json TEXT
     );
+    -- Real shape from openclaw/src/state/openclaw-state-schema.sql:997-1003 —
+    -- config_path is the PRIMARY KEY, which is what a path rewrite collides on.
+    CREATE TABLE config_health_entries (
+      config_path TEXT NOT NULL PRIMARY KEY,
+      last_known_good_json TEXT,
+      last_promoted_good_json TEXT,
+      last_observed_suspicious_signature TEXT,
+      updated_at_ms INTEGER NOT NULL
+    );
     CREATE TABLE delivery_queue_entries (
       entry_id TEXT NOT NULL PRIMARY KEY,
       payload_json TEXT NOT NULL
@@ -407,6 +416,8 @@ describe('adoptLegacyOpenClawHome', () => {
     try {
       db.prepare('INSERT INTO gateway_boot_lifecycle (boot_id, phase) VALUES (?, ?)').run('boot-1', 'ready');
       db.prepare('INSERT INTO config_machine_state (state_key, value_json) VALUES (?, ?)').run('cfg', '{}');
+      db.prepare('INSERT INTO config_health_entries (config_path, updated_at_ms) VALUES (?, ?)')
+        .run(path.join(legacyHome(userData), 'state', 'openclaw.json'), 1);
       db.prepare('INSERT INTO migration_runs (run_id, applied_at) VALUES (?, ?)').run('run-1', 1);
       db.prepare('INSERT INTO schema_meta (meta_key, schema_version) VALUES (?, ?)').run('primary', SCHEMA_15);
     } finally {
@@ -425,6 +436,7 @@ describe('adoptLegacyOpenClawHome', () => {
     // Runtime state bound to the OLD home path must not survive the rename.
     expect(countRows(userData, 'gateway_boot_lifecycle')).toBe(0);
     expect(countRows(userData, 'config_machine_state')).toBe(0);
+    expect(countRows(userData, 'config_health_entries')).toBe(0);
     // The database's own schema history is a different matter: on the seeding
     // path this database IS the continuation of the legacy one, so its
     // checkpoints stay. Clearing them would make the engine re-run migrations.
@@ -438,6 +450,43 @@ describe('adoptLegacyOpenClawHome', () => {
     } finally {
       seeded.close();
     }
+  });
+
+  // Regression for 2026-09-29. `config_path` is config_health_entries' PRIMARY
+  // KEY, and both entries of `buildLegacyHomePrefixes` fold onto the SAME new
+  // home path, so two legacy rows — one under <userData>/openclaw, one under
+  // the sibling NextClaw/openclaw — collided mid-rewrite and aborted the entire
+  // adoption with `UNIQUE constraint failed: config_health_entries.config_path`
+  // on every boot. The failure is caught and only logs `retrying next boot`, so
+  // the upgrade silently never carried the user's cron list, IM pairings,
+  // plugin state or MCP OAuth across.
+  it('does not collide on the config-health primary key when two legacy prefixes fold together', async () => {
+    const userData = path.join(tempRoot, 'config-health-collision');
+    buildLegacyHomeWithData(userData);
+    const db = new Database(legacyDbPath(userData));
+    try {
+      const nextClawHome = path.resolve(
+        path.join(path.dirname(path.resolve(userData)), 'NextClaw', 'openclaw'),
+      );
+      const insert = db.prepare(
+        'INSERT INTO config_health_entries (config_path, updated_at_ms) VALUES (?, ?)',
+      );
+      insert.run(path.join(path.resolve(legacyHome(userData)), 'state', 'openclaw.json'), 1);
+      insert.run(path.join(nextClawHome, 'state', 'openclaw.json'), 1);
+    } finally {
+      db.close();
+    }
+
+    const result = await adoptLegacyOpenClawHome({
+      userDataPath: userData,
+      newHomeDir: newHome(userData),
+      runtimeRoot: tempRoot,
+      electronNodeRuntimePath: process.execPath,
+      env: {},
+    });
+
+    expect(result.status).toBe(LegacyHomeAdoptionStatus.Adopted);
+    expect(fs.existsSync(path.join(newHome(userData), MARKER))).toBe(true);
   });
 
   it('never merges the outbound queue but does re-point cron runtime grants', async () => {

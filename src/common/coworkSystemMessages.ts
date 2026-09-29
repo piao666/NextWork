@@ -34,3 +34,18 @@ export const isInternalSessionBoundarySystemText = (text: string): boolean => {
 
 /** @deprecated Use isInternalSessionBoundarySystemText instead. */
 export const isInternalCompactionSystemText = isInternalSessionBoundarySystemText;
+
+/**
+ * Canonical prefix the engine puts on model-facing internal system turns
+ * (restart recovery, stranded-reply retry, subagent resume — see
+ * openclaw/src/sessions/system-turn-prompt.ts). The engine hands these to the
+ * client as role `user`, not `system`, so INTERNAL_SESSION_BOUNDARY_SYSTEM_TEXT_RE
+ * above never sees them. Left unfiltered they surface as user messages in the
+ * transcript and make `chat.history` look non-empty, which is what made the app
+ * mint a fresh "[OpenClaw]" session on every launch (2026-09-29).
+ */
+const ENGINE_SYSTEM_TURN_PREFIX_RE = /^\[System\](?:\s|$)/;
+
+/** True for engine-internal system turns projected as user-role text. */
+export const isEngineSystemTurnText = (text: string): boolean =>
+  ENGINE_SYSTEM_TURN_PREFIX_RE.test(text.trim());

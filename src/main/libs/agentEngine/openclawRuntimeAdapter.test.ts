@@ -2375,7 +2375,15 @@ test('pollChannelSessions recovers a missed cron event without retaining run-sco
   // 写法广播事件，分开缓存会让同一个 job 长出两套绑定、两个本地会话。这里查的是
   // 归一后的身份，值仍是引擎给的原样 sessionKey。
   expect(adapter.latestCronSessionKeyByCacheKey.get('cron:daily-monitor')).toBe(sessionKey);
-  expect(requests.map(request => request.method)).toEqual(['sessions.list', 'chat.history']);
+  // sessions.messages.subscribe 由 ensureChannelMessageSubscription 在每轮轮询里补发
+  // （幂等：同一 key 只订一次，引擎未确认则移出集合等下一轮重试）。这里 mock 对任意
+  // 非 sessions.list 的调用都回 {"messages":[]}，没有 subscribed:true，所以会被判
+  // 「未确认」——但请求本身照样发出，方法序列必须把它记进来。
+  expect(requests.map(request => request.method)).toEqual([
+    'sessions.list',
+    'sessions.messages.subscribe',
+    'chat.history',
+  ]);
 });
 
 test('pollChannelSessions does not materialize an empty OpenClaw main routing session', async () => {
@@ -2414,10 +2422,16 @@ test('pollChannelSessions does not materialize an empty OpenClaw main routing se
   await adapter.pollChannelSessions();
 
   expect(createSession).not.toHaveBeenCalled();
+  // 每轮轮询都会对已发现的渠道 key 补发一次 sessions.messages.subscribe；这里的
+  // mock 永远不返回 subscribed:true，订阅被判未确认并从集合移出，所以第二轮会再发
+  // 一次（与「失败时移出集合，下一轮轮询会重试」的注释一致）。这属于渠道会话的实时
+  // 通道注册，与「是否物化本地会话」无关 —— createSession 仍然一次都没被调用。
   expect(requests.map(request => request.method)).toEqual([
     'sessions.list',
+    'sessions.messages.subscribe',
     'chat.history',
     'sessions.list',
+    'sessions.messages.subscribe',
   ]);
 });
 
@@ -10125,7 +10139,10 @@ test('lifecycle error fallback waits before aborting a gateway run', async () =>
     await vi.advanceTimersByTimeAsync(2_000);
 
     expect(requests.some((request) => request.method === 'chat.abort')).toBe(false);
-    expect(session.status).toBe('completed');
+    // 2026-09-27 起 lifecycle phase=error 会「提前状态位」：兜底窗口只延后错误消息、
+    // chat.abort 和 turn 清理，会话状态在这一刻就落 error —— 否则任务调度侧的结算会
+    // 把失败会话刷回 completed，侧边栏要等 15s 才变红。abort 的延迟语义没有变。
+    expect(session.status).toBe('error');
 
     await vi.advanceTimersByTimeAsync(18_000);
 
@@ -10212,7 +10229,11 @@ test('lifecycle error fallback ignores a later run for the same session', async 
     await vi.advanceTimersByTimeAsync(20_000);
 
     expect(requests.some((request) => request.method === 'chat.abort')).toBe(false);
-    expect(session.status).toBe('completed');
+    // 同样受「提前状态位」影响：old-run 的 lifecycle error 一到就把状态落成 error，
+    // 即使随后 new-run 已经接管。真实链路里 new-run 的 phase=start 事件会把它刷回
+    // running；本用例只模拟到「换 turn」，所以停在这里的是 error。这条测试真正要守
+    // 的是下面两行 —— abort 没发出去、activeTurns 仍是 new-run。
+    expect(session.status).toBe('error');
     expect(adapter.activeTurns.get(session.id)?.runId).toBe('new-run');
   } finally {
     vi.useRealTimers();

@@ -1,4 +1,7 @@
-import { isInternalSessionBoundarySystemText } from '../../common/coworkSystemMessages';
+import {
+  isEngineSystemTurnText,
+  isInternalSessionBoundarySystemText,
+} from '../../common/coworkSystemMessages';
 import { isOpenClawBookkeepingModel } from '../../common/openclawModelMarkers';
 import {
   parseScheduledReminderPrompt,
@@ -319,6 +322,13 @@ export const extractGatewayHistoryEntry = (message: unknown): GatewayHistoryEntr
     return null;
   }
   if (role === 'system' && isInternalSessionBoundarySystemText(text)) {
+    return null;
+  }
+  // 引擎的内部 system turn（重启恢复 / 滞留回复重试 / 子代理续跑）下发时 role 是 `user`
+  // 而不是 `system`，上面那条 system 闸拦不到它。放过的后果（2026-09-29 实机）：它被当成
+  // 用户消息渲染进对话流，同时让 main session 的 history 显得「有内容」→ 每次启动都新建
+  // 一个 [OpenClaw] 本地会话。这里是所有历史回灌的公共入口，拦这里最彻底。
+  if (isEngineSystemTurnText(text)) {
     return null;
   }
 

@@ -5277,6 +5277,11 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     }
   }
 
+  /**
+   * 这个 main-agent session 值不值得建一个本地 Cowork 会话 —— 判据是里面有没有真人
+   * 发来的消息。引擎自己的内部轮次（重启恢复、失败的心跳 run）不算，否则每次启动的
+   * 恢复轮都会新建一个 [OpenClaw] 会话（2026-09-29 实机）。
+   */
   private async hasMeaningfulPolledMainSessionHistory(
     client: GatewayClientLike,
     sessionKey: string,
@@ -5295,8 +5300,13 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         return false;
       }
       const messages = Array.isArray(history?.messages) ? history.messages : [];
-      const meaningfulEntries = this.collectChannelHistoryEntries(messages, false, false);
-      if (meaningfulEntries.length > 0) {
+      // 只有「真人发来的消息」才算这个 main session 有内容可同步。引擎自己的内部轮次
+      // （重启恢复注入、失败的心跳 run）连同它们触发的回复都不算 —— 否则每次启动的恢复轮
+      // 都会让这里判定「有内容」，于是新建一个 [OpenClaw] 本地会话（2026-09-29 实机）。
+      // 引擎的内部 system turn 已在 extractGatewayHistoryEntry 里被拦掉，这里按 role 再收一次口。
+      const humanEntries = this.collectChannelHistoryEntries(messages, false, false)
+        .filter((entry) => entry.role === 'user');
+      if (humanEntries.length > 0) {
         this.emptyPolledMainSessionSignatures.delete(sessionKey);
         return true;
       }

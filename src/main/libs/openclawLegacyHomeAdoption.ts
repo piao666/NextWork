@@ -110,6 +110,16 @@ const BLACKLIST_TABLES = new Set([
   'gateway_restart_sentinel',
   'config_machine_state',
   'config_revision_keys',
+  // Per-config-path health snapshots (last-known-good JSON, observed
+  // signatures). `config_path` is this table's PRIMARY KEY, so carrying it over
+  // makes rewriteStoredHomePaths collide two legacy rows onto the same new
+  // path and abort the whole adoption with
+  // `UNIQUE constraint failed: config_health_entries.config_path` — on every
+  // boot, forever, because the failed run writes no marker (2026-09-29).
+  // Like the two entries above it this is runtime state bound to the OLD home:
+  // the value is a cache keyed by a path that is about to change, and the
+  // engine re-seeds one row per config path on demand.
+  'config_health_entries',
   'cron_job_scratch',
   'diagnostic_events',
   // Outbound message retry queue. Carrying these over makes the new app

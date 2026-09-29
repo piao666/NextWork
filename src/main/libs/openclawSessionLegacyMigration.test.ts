@@ -214,6 +214,39 @@ describe('openclawSessionLegacyMigration', () => {
     expect(logError).toHaveBeenCalledWith(expect.stringContaining('A legacy store was retained by doctor.'));
   });
 
+  test('treats the import as migrated when doctor exits non-zero after archiving every store', async () => {
+    // Real shape from 2026-09-29: v2026.8.1 runs a gateway health check AFTER the
+    // import, and on a first launch the gateway has not been forked yet (it is
+    // forked after this call returns), so the doctor always exits 1 with
+    // ECONNREFUSED while the import itself succeeded and archived the store.
+    // That exit code used to block gateway startup and showed
+    // "旧版会话数据迁移失败（退出码 1）。" on every upgraded mac.
+    const legacyPath = path.join(stateDir, 'agents', 'main', 'sessions', 'sessions.json');
+    writeFile(legacyPath);
+    const logError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const runner = vi.fn<LegacySessionMigrationRunner>().mockImplementation(async () => {
+      fs.renameSync(legacyPath, `${legacyPath}.migrated`);
+      return {
+        code: 1,
+        stdout: '',
+        stderr: 'Health check failed: GatewayTransportError: Gateway not reachable at ws://127.0.0.1:18790 (ECONNREFUSED).\n',
+      };
+    });
+
+    const result = await migrateLegacySessionStorageWithDoctor({
+      stateDir, configPath, runtimeRoot, electronNodeRuntimePath: process.execPath, env: {}, runner,
+    });
+
+    expect(result).toEqual({ status: 'migrated', code: 1, migratedPaths: [legacyPath] });
+    expect(fs.existsSync(legacyPath)).toBe(false);
+    // The doctor output must still reach the log: the exit code no longer fails
+    // closed, so this line is the only remaining evidence of what it complained
+    // about. tailLog() used to drop it.
+    expect(logError).toHaveBeenCalledWith(expect.stringContaining('Health check failed'));
+    expect(logError).toHaveBeenCalledWith(expect.stringContaining('ECONNREFUSED'));
+  });
+
   test('records lock owner and residual stores when doctor reports contention', async () => {
     const legacyPath = path.join(stateDir, 'agents', 'main', 'sessions', 'sessions.json');
     writeFile(legacyPath);
