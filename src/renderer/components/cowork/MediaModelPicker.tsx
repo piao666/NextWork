@@ -912,14 +912,36 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
     }
   }, [isOpen, isLoggedIn, fetchModels]);
 
+  /**
+   * 换 draft 时主动拉一次模型列表。
+   *
+   * 2026-09-28 现场（回归脚本 22:13 的 video 用例，会话 7044f884）：界面上没有
+   * 任何错误条，但视频根本没生成出来 —— 模型被 gate 拒了三次，最后回了一句
+   * 「当前会话未配备视频生成模型」。根因就在这条守卫上：
+   *
+   * 它原来是 `if (!isLoggedIn || (selection && selection.mode !== 'none')) return;`
+   * ——「这个 draft 已经有选择就不拉了」。可 `selection` 是被**下面那条手选记忆
+   * 恢复 effect 抢先填上的**（localStore 的 `media_selection` 只存了 image，
+   * 恢复出来就是 `{mode:'image', modelId:'wan2.7-image-pro'}`），于是这条 effect
+   * 每次都在第一行早退 → `state.cowork.mediaModels` 恒为 `{image:[], video:[]}`
+   * （全仓唯一写入点是 fetchModels 里的 dispatch(setMediaModels)，见 1577 行切片）。
+   * 列表空 → buildMediaSelection 拿不到 `isDefaultVideo` 的服务端默认视频模型 →
+   * 补不出对侧 → 升级 effect 判 `upgraded.mode === current.mode` 直接返回 →
+   * selection 永远停在单类型 image → 视频工具被 gate 按 WRONG_MEDIA_TYPE 拒。
+   *
+   * 所以「已有选择就不拉」这个早退是错的：**单类型 selection 恰恰是最需要列表的
+   * 场景**（要靠列表补对侧默认模型）。同时加一条 store 缓存短路 —— mediaModels 是
+   * 全局单例，别的实例拉过一次就直接复用，不再重复打网络。
+   */
   const autoLoadedDraftKeyRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!isLoggedIn || (selection && selection.mode !== 'none')) return;
+    if (!isLoggedIn) return;
+    if (mediaModels.image.length > 0 || mediaModels.video.length > 0) return;
     if (autoLoadedDraftKeyRef.current === draftKey) return;
 
     autoLoadedDraftKeyRef.current = draftKey;
     void fetchModels();
-  }, [draftKey, fetchModels, isLoggedIn, selection]);
+  }, [draftKey, fetchModels, isLoggedIn, mediaModels.image.length, mediaModels.video.length]);
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
