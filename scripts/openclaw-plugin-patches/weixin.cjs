@@ -5,7 +5,7 @@ const path = require('path');
 
 const { readJsonFile, writeJsonFile } = require('./common.cjs');
 
-const WEIXIN_PLUGIN_VERSION = '2.4.3';
+const WEIXIN_PLUGIN_VERSION = '2.4.9';
 const WEIXIN_LAZY_OUTBOUND_HOOKS_MARKER = 'lobster_weixin_lazy_outbound_hooks';
 const WEIXIN_LAZY_INBOUND_SDK_MARKER = 'lobster_weixin_lazy_inbound_sdk';
 
@@ -43,10 +43,14 @@ function patchWeixinNarrowSdkImports(filePath, label, log) {
       );
     },
   );
-  src = src.replaceAll(
-    'openclaw/plugin-sdk/channel-runtime',
-    'openclaw/plugin-sdk/channel-reply-pipeline',
-  );
+  // Upstream 2.4.7 already imports from `channel-message`; only the older
+  // 2.4.3 layout still needs its `channel-runtime` subpath renamed.
+  if (!src.includes('openclaw/plugin-sdk/channel-message')) {
+    src = src.replaceAll(
+      'openclaw/plugin-sdk/channel-runtime',
+      'openclaw/plugin-sdk/channel-reply-pipeline',
+    );
+  }
 
   if (src !== original) {
     fs.writeFileSync(filePath, src);
@@ -112,11 +116,15 @@ function patchWeixinLazyInboundSdk(processMessagePath, label, log) {
     return;
   }
 
-  const typingImport = /import \{ createTypingCallbacks \} from "openclaw\/plugin-sdk\/channel-reply-pipeline";\r?\n/;
+  // Upstream 2.4.7 moved this import to `channel-message`; detect whichever
+  // subpath this build uses so the lazy import re-enters the same module.
+  const typingImport = /import \{ createTypingCallbacks \} from "openclaw\/plugin-sdk\/(channel-message|channel-reply-pipeline)";\r?\n/;
+  const typingMatch = src.match(typingImport);
   const commandAuthImport = /import \{\s*resolveSenderCommandAuthorizationWithRuntime,\s*resolveDirectDmAuthorizationOutcome,?\s*\} from "openclaw\/plugin-sdk\/command-auth";\r?\n/;
-  if (!typingImport.test(src) || !commandAuthImport.test(src)) {
+  if (!typingMatch || !commandAuthImport.test(src)) {
     throw new Error(`${label}: expected eager inbound SDK imports were not found`);
   }
+  const typingSubpath = typingMatch[1];
   src = src.replace(typingImport, '').replace(commandAuthImport, '');
 
   const authorizationCall = /^(\s*)const \{ senderAllowedForCommands, commandAuthorized \} =/m;
@@ -134,7 +142,7 @@ function patchWeixinLazyInboundSdk(processMessagePath, label, log) {
   }
   src = src.replace(
     typingCall,
-    '$1const { createTypingCallbacks } = await import("openclaw/plugin-sdk/channel-reply-pipeline");\n$1const typingCallbacks = createTypingCallbacks(',
+    `$1const { createTypingCallbacks } = await import("openclaw/plugin-sdk/${typingSubpath}");\n$1const typingCallbacks = createTypingCallbacks(`,
   );
 
   fs.writeFileSync(processMessagePath, src);
@@ -245,81 +253,6 @@ function patchWeixinAllowFromWildcard(processMsgPath, label, log) {
   }
 }
 
-/**
- * The Weixin sendmessage API can return an HTTP 200 response with a non-zero
- * `ret` field. The upstream plugin treated every HTTP 200 as a successful
- * delivery, which made cron mark rejected messages as delivered.
- */
-function patchWeixinSendMessageResponseValidation(apiPath, label, log) {
-  if (!fs.existsSync(apiPath)) {
-    return;
-  }
-
-  let src = fs.readFileSync(apiPath, 'utf8');
-  const patchMarker = 'nextwork_weixin_sendmessage_response_validation';
-  if (src.includes(patchMarker)) {
-    log(`${label} sendmessage response validation already applied, skipping`);
-    return;
-  }
-
-  const isTypeScript = apiPath.endsWith('.ts');
-  const oldCall = isTypeScript
-    ? `  await apiPostFetch({
-    baseUrl: params.baseUrl,
-    endpoint: "ilink/bot/sendmessage",
-    body: JSON.stringify({ ...params.body, base_info: buildBaseInfo() }),
-    token: params.token,
-    timeoutMs: params.timeoutMs ?? DEFAULT_API_TIMEOUT_MS,
-    label: "sendMessage",
-  });`
-    : `    await apiPostFetch({
-        baseUrl: params.baseUrl,
-        endpoint: "ilink/bot/sendmessage",
-        body: JSON.stringify({ ...params.body, base_info: buildBaseInfo() }),
-        token: params.token,
-        timeoutMs: params.timeoutMs ?? DEFAULT_API_TIMEOUT_MS,
-        label: "sendMessage",
-    });`;
-  const newCall = isTypeScript
-    ? `  const rawText = await apiPostFetch({
-    baseUrl: params.baseUrl,
-    endpoint: "ilink/bot/sendmessage",
-    body: JSON.stringify({ ...params.body, base_info: buildBaseInfo() }),
-    token: params.token,
-    timeoutMs: params.timeoutMs ?? DEFAULT_API_TIMEOUT_MS,
-    label: "sendMessage",
-  });
-  const response = JSON.parse(rawText) as { ret?: unknown; errmsg?: unknown };
-  if (typeof response.ret === "number" && response.ret !== 0) {
-    // nextwork_weixin_sendmessage_response_validation
-    throw new Error(
-      \`sendMessage rejected: ret=\${response.ret} errmsg=\${String(response.errmsg ?? "")}\`,
-    );
-  }`
-    : `    const rawText = await apiPostFetch({
-        baseUrl: params.baseUrl,
-        endpoint: "ilink/bot/sendmessage",
-        body: JSON.stringify({ ...params.body, base_info: buildBaseInfo() }),
-        token: params.token,
-        timeoutMs: params.timeoutMs ?? DEFAULT_API_TIMEOUT_MS,
-        label: "sendMessage",
-    });
-    const response = JSON.parse(rawText);
-    if (typeof response.ret === "number" && response.ret !== 0) {
-        // nextwork_weixin_sendmessage_response_validation
-        throw new Error(\`sendMessage rejected: ret=\${response.ret} errmsg=\${String(response.errmsg ?? "")}\`);
-    }`;
-
-  if (!src.includes(oldCall)) {
-    log(`${label} sendmessage response validation source did not match, skipping`);
-    return;
-  }
-
-  src = src.replace(oldCall, newCall);
-  fs.writeFileSync(apiPath, src);
-  log(`${label}: reject non-zero sendmessage API responses`);
-}
-
 function patchWeixinMissingContextToken(channelPath, label, log) {
   if (!fs.existsSync(channelPath)) {
     return;
@@ -333,33 +266,149 @@ function patchWeixinMissingContextToken(channelPath, label, log) {
   }
 
   const isTypeScript = channelPath.endsWith('.ts');
-  const oldBlock = isTypeScript
-    ? `  if (!params.contextToken) {
-    aLog.warn(\`sendWeixinOutbound: contextToken missing for to=\${params.to}, sending without context\`);
-  }`
-    : `    if (!params.contextToken) {
-        aLog.warn(\`sendWeixinOutbound: contextToken missing for to=\${params.to}, sending without context\`);
-    }`;
-  const newBlock = isTypeScript
-    ? `  if (!params.contextToken) {
-    // nextwork_weixin_missing_context_token
-    throw new Error(
-      \`Weixin delivery requires an active conversation context for to=\${params.to}. Ask the recipient to send a new message before retrying.\`,
-    );
-  }`
-    : `    if (!params.contextToken) {
-        // nextwork_weixin_missing_context_token
-        throw new Error(\`Weixin delivery requires an active conversation context for to=\${params.to}. Ask the recipient to send a new message before retrying.\`);
-    }`;
-
-  if (!src.includes(oldBlock)) {
+  // 2.4.9 formats the TypeScript source with the `aLog.warn` call wrapped across
+  // lines while the compiled dist keeps it inline, so locate the guard block by
+  // its own indentation instead of a fixed single-line literal.
+  const newline = src.includes('\r\n') ? '\r\n' : '\n';
+  const indent = isTypeScript ? '  ' : '    ';
+  const startMarker = `${newline}${indent}if (!params.contextToken) {`;
+  const startIndex = src.indexOf(startMarker);
+  const endMarker = `${newline}${indent}}`;
+  const endIndex = startIndex === -1 ? -1 : src.indexOf(endMarker, startIndex);
+  if (startIndex === -1 || endIndex === -1) {
     log(`${label} missing context token validation source did not match, skipping`);
     return;
   }
 
-  src = src.replace(oldBlock, newBlock);
+  const replacementBlock = isTypeScript
+    ? `${indent}if (!params.contextToken) {${newline}${indent}  // ${patchMarker}${newline}${indent}  throw new Error(${newline}${indent}    \`Weixin delivery requires an active conversation context for to=\${params.to}. Ask the recipient to send a new message before retrying.\`,${newline}${indent}  );${newline}${indent}}`
+    : `${indent}if (!params.contextToken) {${newline}${indent}    // ${patchMarker}${newline}${indent}    throw new Error(\`Weixin delivery requires an active conversation context for to=\${params.to}. Ask the recipient to send a new message before retrying.\`);${newline}${indent}}`;
+
+  const bodyStart = startIndex + newline.length;
+  const bodyEnd = endIndex + endMarker.length;
+  src = src.slice(0, bodyStart) + replacementBlock + src.slice(bodyEnd);
   fs.writeFileSync(channelPath, src);
   log(`${label}: reject delivery without an active conversation context`);
+}
+
+/**
+ * Upstream `startAccount` awaits `notifyStart` (a ~2.7s network round-trip) *before*
+ * booting the monitor. During that window the gateway health monitor sees
+ * `setStatus({ running: true })` with no live ingress, restarts the account, and
+ * aborts the signal this very start call reserved. When `notifyStart` finally
+ * returns, the monitor is handed an aborted signal, so its
+ * `while (!abortSignal?.aborted)` body never executes: the channel reports
+ * "started" while polling zero times, WeChat never sees the bot online, and
+ * inbound messages silently stop (log signature: `Monitor started` and
+ * `Monitor ended` in the same millisecond).
+ *
+ * Boot the monitor first and report `notifyStart` in the background instead.
+ */
+function patchWeixinStartAccountOrder(channelPath, label, log) {
+  if (!fs.existsSync(channelPath)) {
+    return;
+  }
+
+  let src = fs.readFileSync(channelPath, 'utf8');
+  const marker = 'nextwork_weixin_notify_start_after_monitor';
+  if (src.includes(marker)) {
+    log(`${label} startAccount ordering already patched, skipping`);
+    return;
+  }
+
+  const newline = src.includes('\r\n') ? '\r\n' : '\n';
+  const isTypeScript = channelPath.endsWith('.ts');
+  const indent = isTypeScript ? '      ' : '            ';
+  const lines = src.split(newline);
+
+  // Drop the blocking notifyStart try/catch that sits ahead of the monitor boot.
+  const notifyCallIndex = lines.findIndex((line) => line.includes('await notifyStart({'));
+  if (notifyCallIndex === -1) {
+    log(`${label} startAccount notifyStart call not found, skipping`);
+    return;
+  }
+  let blockStart = notifyCallIndex;
+  while (blockStart >= 0 && !/^\s*try \{$/.test(lines[blockStart])) {
+    blockStart -= 1;
+  }
+  let blockEnd = lines.findIndex(
+    (line, index) =>
+      index > notifyCallIndex && line.includes('notifyStart failed during startup (ignored)'),
+  );
+  if (blockStart === -1 || blockEnd === -1) {
+    log(`${label} startAccount notifyStart block bounds not found, skipping`);
+    return;
+  }
+  while (blockEnd < lines.length && lines[blockEnd].trim() !== '}') {
+    blockEnd += 1;
+  }
+  if (blockEnd >= lines.length) {
+    log(`${label} startAccount notifyStart block terminator not found, skipping`);
+    return;
+  }
+  lines.splice(blockStart, blockEnd - blockStart + 1);
+
+  // Rename the returned monitor task so notifyStart can run alongside it.
+  const returnIndex = lines.findIndex((line) => line.includes('return monitorWeixinProvider({'));
+  if (returnIndex === -1) {
+    log(`${label} startAccount monitor return not found, skipping`);
+    return;
+  }
+  lines[returnIndex] = lines[returnIndex].replace(
+    'return monitorWeixinProvider({',
+    'const weixinMonitorTask = monitorWeixinProvider({',
+  );
+
+  let callEnd = returnIndex;
+  while (callEnd < lines.length && lines[callEnd].trim() !== '});') {
+    callEnd += 1;
+  }
+  if (callEnd >= lines.length) {
+    log(`${label} startAccount monitor call terminator not found, skipping`);
+    return;
+  }
+
+  const inserted = [
+    `${indent}// ${marker}: boot the monitor before the ~2.7s notifyStart round-trip.`,
+    `${indent}// Awaiting notifyStart first let the gateway health monitor restart this`,
+    `${indent}// account mid-start, so the signal handed to the monitor was already`,
+    `${indent}// aborted and it exited without polling a single time.`,
+    `${indent}// The guard below turns that failure loud: an already-aborted signal means`,
+    `${indent}// this start was superseded, so refuse to boot a monitor that would poll`,
+    `${indent}// zero times and still report the channel as running.`,
+    `${indent}if (ctx.abortSignal?.aborted) {`,
+    `${indent}  const abortedMessage =`,
+    `${indent}    "startAccount received an already-aborted signal; refusing to boot the weixin monitor";`,
+    `${indent}  aLog.error(abortedMessage);`,
+    `${indent}  ctx.setStatus?.({ accountId: account.accountId, running: false });`,
+    `${indent}  throw new Error(abortedMessage);`,
+    `${indent}}`,
+    `${indent}void notifyStart({`,
+    `${indent}  baseUrl: account.baseUrl,`,
+    `${indent}  token: account.token,`,
+    `${indent}})`,
+    `${indent}  .then((resp) => {`,
+    `${indent}    aLog.info("notifyStart acknowledged: ret=" + String(resp.ret));`,
+    `${indent}    if (resp.ret !== undefined && resp.ret !== 0) {`,
+    `${indent}      aLog.warn("notifyStart: ret=" + String(resp.ret) + " errmsg=" + String(resp.errmsg ?? ""));`,
+    `${indent}    }`,
+    `${indent}  })`,
+    `${indent}  .catch((err) => {`,
+    `${indent}    aLog.warn("notifyStart failed during startup (ignored): " + String(err));`,
+    `${indent}  });`,
+    `${indent}return weixinMonitorTask;`,
+  ].join(newline);
+
+  // The diagnostics must land *before* the monitor call: `monitorWeixinProvider`
+  // runs its `while (!abortSignal?.aborted)` guard synchronously, so a check
+  // placed after the call would already be too late.
+  const head = lines.slice(0, returnIndex).join(newline);
+  const monitorCall = lines.slice(returnIndex, callEnd + 1).join(newline);
+  const tail = lines.slice(callEnd + 1).join(newline);
+  src = `${head}${newline}${inserted}${newline}${monitorCall}${tail.length > 0 ? newline + tail : ''}`;
+
+  fs.writeFileSync(channelPath, src);
+  log(`${label}: boot monitor before notifyStart (fixes zero-poll false start)`);
 }
 
 function patchWeixin({ runtimeExtensionsDir, log }) {
@@ -463,16 +512,6 @@ function patchWeixin({ runtimeExtensionsDir, log }) {
     'openclaw-weixin/dist/src/messaging/process-message.js',
     log
   );
-  patchWeixinSendMessageResponseValidation(
-    path.join(runtimeExtensionsDir, 'openclaw-weixin', 'src', 'api', 'api.ts'),
-    'openclaw-weixin/src/api/api.ts',
-    log
-  );
-  patchWeixinSendMessageResponseValidation(
-    path.join(runtimeExtensionsDir, 'openclaw-weixin', 'dist', 'src', 'api', 'api.js'),
-    'openclaw-weixin/dist/src/api/api.js',
-    log
-  );
   patchWeixinMissingContextToken(
     path.join(runtimeExtensionsDir, 'openclaw-weixin', 'src', 'channel.ts'),
     'openclaw-weixin/src/channel.ts',
@@ -483,6 +522,17 @@ function patchWeixin({ runtimeExtensionsDir, log }) {
     'openclaw-weixin/dist/src/channel.js',
     log
   );
+
+  patchWeixinStartAccountOrder(
+    path.join(runtimeExtensionsDir, 'openclaw-weixin', 'src', 'channel.ts'),
+    'openclaw-weixin/src/channel.ts',
+    log,
+  );
+  patchWeixinStartAccountOrder(
+    path.join(runtimeExtensionsDir, 'openclaw-weixin', 'dist', 'src', 'channel.js'),
+    'openclaw-weixin/dist/src/channel.js',
+    log,
+  );
 }
 
 module.exports = {
@@ -490,5 +540,6 @@ module.exports = {
   patchWeixin,
   patchWeixinLazyInboundSdk,
   patchWeixinLazyOutboundHooks,
+  patchWeixinStartAccountOrder,
   patchWeixinNarrowSdkImports,
 };

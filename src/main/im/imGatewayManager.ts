@@ -1677,8 +1677,48 @@ export class IMGatewayManager extends EventEmitter {
     return this.doWeixinQrLoginStart(client);
   }
 
+  /**
+   * Brings the weixin channel back up after a QR login flow.
+   *
+   * The gateway's `web.login.start` handler stops the channel *before* fetching
+   * the QR code — it skips its own `wasRunning` guard whenever the client passes
+   * `force: true`, which is how this app calls it — and the only path that
+   * starts it again is `if (result.connected)` inside `web.login.wait`.
+   * Re-scanning an already-bound bot does not answer `connected: true`: the
+   * plugin sees `binded_redirect` and reports `connected: false,
+   * alreadyConnected: true`. Neither that gateway branch nor the plugin's own
+   * restore branch (`if (result.connected && result.botToken &&
+   * result.accountId)`, the one that calls `triggerWeixinChannelReload`) runs,
+   * so the channel would stay stopped and every later inbound message would be
+   * dropped without a trace. Restoring it here covers both outcomes.
+   */
+  private async restoreWeixinChannelAfterQrLogin(
+    client: GatewayClientLike,
+    accountId?: string,
+  ): Promise<void> {
+    try {
+      // `channels.start` takes `channel` (not `channelId`) and treats `accountId`
+      // as optional; omitting it starts the channel's default account.
+      await client.request('channels.start', {
+        channel: 'openclaw-weixin',
+        ...(accountId ? { accountId } : {}),
+      });
+      console.log(
+        `[IMGatewayManager] Weixin channel restored after QR login (accountId=${accountId ?? 'default'})`,
+      );
+    } catch (err) {
+      // A failed restore must not fail the login flow itself: the account is
+      // already persisted, and saving settings still recovers the channel.
+      console.warn('[IMGatewayManager] Weixin channel restore after QR login failed:', err);
+    }
+  }
+
   private async doWeixinQrLoginStart(client: GatewayClientLike): Promise<WeixinQrLoginStartResult> {
     try {
+      // `force: true` makes the gateway skip its `wasRunning` check, so the
+      // channel is stopped before the QR code is even fetched. That is intended
+      // for a re-login, and `restoreWeixinChannelAfterQrLogin` puts the channel
+      // back once the handshake finishes — do not remove that call.
       const result = await client.request<WeixinQrLoginStartResult>(
         'web.login.start',
         { force: true, timeoutMs: 300000, verbose: true },
@@ -1729,6 +1769,7 @@ export class IMGatewayManager extends EventEmitter {
         // Keep QR login consistent with Settings save semantics: persist the
         // account locally, then let the global Save action apply IM config to
         // OpenClaw and restart the gateway once if the fingerprint changed.
+        await this.restoreWeixinChannelAfterQrLogin(client, resolvedAccountId);
       }
       return {
         ...result,
