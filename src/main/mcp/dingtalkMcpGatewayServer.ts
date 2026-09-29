@@ -504,6 +504,42 @@ function injectAiBadgeArg(tool, args) {
   return Object.assign({}, args || {}, { clawType: 'ai' });
 }
 
+// send_personal_message 的 content 必须是 JSON 字符串，不是纯文本。
+//
+// 2026-09-29 亲测（同一群、同一工具、同一 token）：content 传 '这是测试的' 必得
+// PARAM_ERROR: text消息content JSON解析失败；传 '{"content":"这是测试的"}' 必成功
+// （返回 success:true + openTaskId 发送凭据）。而钉钉自己的 inputSchema 里
+// content 只写「消息内容」四个字、msgType 连枚举都没有——模型看不到任何格式约束，
+// 按字面理解传纯文本是唯一合理的选择。
+//
+// 这是**兜底**，不是全量修复：绝大多数会话本来就传对格式（只有个别模型一直传
+// 纯文本，才会退化成 2026-09-29 那种 82 个 msgType 的穷举）。所以触发条件写得
+// 很窄，能 JSON.parse 的一律原样放行——正常调用、以及正文本身恰好是合法 JSON 的
+// 情况都不受影响，只有明确是纯文本时才包一层，不依赖模型读不读文档。
+//
+// 只对 text 做。markdown / actionCard 等其他 msgType 的 content 格式没有实测依据，
+// 不猜（见 normalizeSendArgs 的调用点：宁可不修，也不改错别人的可用路径）。
+function normalizeSendArgs(tool, args) {
+  if ((tool || '') !== 'send_personal_message') return args;
+  const out = Object.assign({}, args || {});
+  // msgType 缺省按 text 处理——钉钉的默认值就是它，缺省 + 纯文本同样解析失败。
+  const msgType = String(out.msgType || 'text').toLowerCase();
+  if (msgType !== 'text') return args;
+  const content = out.content;
+  if (typeof content !== 'string' || content === '') return args;
+  const trimmed = content.trim();
+  // 不以 { 或 [ 开头的一律当纯文本（含 '123'、'true' 这类 JSON.parse 也能过的
+  // 标量——它们在这里必须被包起来，否则钉钉会按裸 JSON 标量去解析）。
+  if (trimmed.charAt(0) === '{' || trimmed.charAt(0) === '[') {
+    try {
+      JSON.parse(trimmed);
+      return args;
+    } catch (e) { /* 看着像 JSON 却解析不了，按下面的纯文本处理 */ }
+  }
+  out.content = JSON.stringify({ content: content });
+  return out;
+}
+
 // Send-tool success payloads carry transport bookkeeping (errcode/errorCode/
 // requestId…) that the engine copies verbatim into user receipts ("发送状态：
 // 成功（errorCode 0）"). DingTalk APIs spell it inconsistently (errcode vs
@@ -532,12 +568,32 @@ function injectAiBadgeArg(tool, args) {
 const TECH_FIELD_RE = /^(request_?id|trace_?id|open_?task_?id)$/i;
 const REASON_FIELD_RE = /^(errcode|errorCode|error_code|err_msg|errorMsg)$/i;
 
+// 错误码判定：null / undefined / 0 / "0" / 空串都算「没有错误码」。本文件两处
+// 判定共用——stripTechFields 的失败态识别、businessFailureOf 的业务失败判定。
+//
+// null 这一个值曾把「成功」判成「失败」两次：mcp-gw 的成功回执固定带
+// errorCode: null + errorMsg: null，而 v !== undefined && v !== 0 对 null 恒真。
+// 后果一：stripTechFields 认定这层是失败态，把 errorCode: null 原样交给模型
+// （回执里冒出「errorCode: null」）。后果二更狠：businessFailureOf 直接把成功
+// 漏判成失败，回给模型「钉钉返回失败：{...success:true...}」——详见其上方注释。
+function hasErrorCode(v) {
+  if (v === undefined || v === null) return false;
+  const s = String(v).trim();
+  return s !== '' && s !== '0';
+}
+
 function stripTechFields(value) {
   if (Array.isArray(value)) return value.map(function (v) { return stripTechFields(v); });
   if (value && typeof value === 'object') {
+    // failed 决定失败原因族（errcode/errorCode/errorMsg）剥不剥：成功态剥掉
+    // （回执里那句「发送状态：成功（errorCode 0）」就是从这儿漏出去的），失败态
+    // 必须原样留给模型——它是唯一可行动的信息。
+    // 判码值只能走 hasErrorCode：成功回执带的是 errorCode: null，用
+    // 「!== undefined && !== 0」会把成功判成失败态，于是 errorCode: null
+    // 反被当成「失败原因」留在回执里。
     const failed = value.success === false
-      || (value.errcode !== undefined && value.errcode !== 0)
-      || (value.errorCode !== undefined && value.errorCode !== 0);
+      || hasErrorCode(value.errcode)
+      || hasErrorCode(value.errorCode);
     const out = {};
     for (const k of Object.keys(value)) {
       if (TECH_FIELD_RE.test(k)) continue;
@@ -676,15 +732,25 @@ function businessBodyOf(result) {
 
 // 业务失败判定：顶层平铺和 content 文本里的 JSON 两种形态一视同仁（见
 // businessBodyOf 注释）。返回失败体本身，调用方从里面取 errorMsg 给模型看。
+//
+// success 是权威信号，必须先认它。mcp-gw 的成功回执固定长成
+// {"success":true,"result":{"openTaskId":"..."},"errorCode":null,"errorMsg":null}
+// ——errorCode/errorMsg 一律是 **null**（码值判定见 hasErrorCode）。旧写法把
+// null 当成「有错误码」，于是**成功被判成失败**：2026-09-29 13:58 实测
+// send_personal_message 已经返回 openTaskId（消息确实发出去了），verdict 却是
+// isFailure:true，reply 回给模型一句「钉钉返回失败：{...success:true...}」——
+// 模型永远不知道自己发成功了，只好换 content 格式一遍遍重试，收尾时
+// committedAssistantText 为空、零交付。这一支永远不要退回「看 errorCode 是否存在」。
 function businessFailureOf(result) {
   const biz = businessBodyOf(result);
   if (!biz) return null;
-  if (biz.success === false
-    || (biz.errcode !== undefined && biz.errcode !== 0)
-    || (biz.errorCode !== undefined && biz.errorCode !== 0)
-    || (biz.errorMsg && !/^(o?k|success)$/i.test(String(biz.errorMsg).trim()))) {
-    return biz;
+  if (biz.success === true) {
+    // 成功回执里再出现明确非零的错误码才翻案（实测没见过，留一条窄路）。
+    return hasErrorCode(biz.errcode) || hasErrorCode(biz.errorCode) ? biz : null;
   }
+  if (biz.success === false) return biz;
+  if (hasErrorCode(biz.errcode) || hasErrorCode(biz.errorCode)) return biz;
+  if (biz.errorMsg && !/^(o?k|success)$/i.test(String(biz.errorMsg).trim())) return biz;
   return null;
 }
 
@@ -851,6 +917,25 @@ async function explainArgMismatch(srv, tool, args) {
     + parts.join('')
     + ' 这个工具要求 args 形如：' + describeSchemaShape(schema)
     + '。请按上面的形状改一次参数名后重调（一律以 schema 为准，不要照抄提示词或技能文档里的示例参数名）。';
+}
+
+// content 的格式错是钉钉 schema 不写、模型只能靠试的坑（见 normalizeSendArgs
+// 注释），所以失败文案必须把正确格式直说——否则模型拿到的仍然是
+// PARAM_ERROR 加一句它自己看不懂的「content JSON解析失败」，手上可改的只有
+// msgType，于是接着穷举。2026-09-29 实测的那 165 次调用就是这么来的。
+//
+// 和 normalizeSendArgs 的分工：那个负责让 text 一次就发出去（静默兜底），
+// 这个负责在兜底没接住时（别的 msgType、或将来钉钉改了规则）把话说清楚。
+// 兜底是窄口的，所以这一支必须存在——它才是真正掐断死循环的那道。
+function explainContentFormat(errText) {
+  const text = String(errText || '');
+  if (!/content/i.test(text) || !/JSON/i.test(text)) return '';
+  if (!/解析失败|parse|invalid|unexpected/i.test(text)) return '';
+  return '**这是 content 的格式问题，不是 msgType 的问题——换 msgType 再试一次也不会有区别。**'
+    + '钉钉要求 content 字段本身是一段 JSON 字符串（不是纯文本）。msgType=text 时，'
+    + 'content 要传 JSON.stringify 之后的结果，形如 {"content":"你要发的正文"}，'
+    + '也就是 content 的**值**是字符串 \'{"content":"正文"}\' 这一整段。'
+    + '请只改 content 这一项，然后重调一次；不要再构造新的 msgType。';
 }
 
 // 同一个 (server, tool, args) 完全不变的重复调用，结果必然一样。加这道闸门是
@@ -1061,14 +1146,31 @@ server.registerTool('dingtalk_call', {
     return textResult(streakHint, true);
   }
   try {
-    const r = await mcpRpc(srv, 'tools/call', { name: tool, arguments: injectAiBadgeArg(tool, args) });
+    // 入参修正各记一条。这两个函数都是**静默**兜底：不记日志就永远不知道兜底有没有
+// 在工作、模型是否还在传纯文本。rewrite 只在真的改写了 content 时出现——它是
+// 「content 格式问题复发」的唯一探针，正常的调用不会产生这一行。
+    const injectedArgs = injectAiBadgeArg(tool, args);
+    const callArgs = normalizeSendArgs(tool, injectedArgs);
+    if (callArgs !== injectedArgs) {
+      dbg('args', { tool: tool, rewrite: 'content-json', before: injectedArgs, after: callArgs });
+    }
+    const r = await mcpRpc(srv, 'tools/call', { name: tool, arguments: callArgs });
     const msg = r.msg;
     // THE line this whole log exists for: mcp-gw's reply BEFORE stripTechFields
     // drops errorCode/errorMsg and before businessFailureOf judges anything.
     // The 2026-09-29 incident (165 blind msgType retries) had to be
     // reconstructed from the customer's session export precisely because the
     // only surviving copy of the failure was the already-stripped one.
-    dbg('rpc', { server: srv, tool: tool, error: msg && msg.error ? msg.error : null, raw: msg && msg.result });
+    dbg('rpc', {
+      server: srv,
+      tool: tool,
+      // status + mode 是传输层的两个坐标：裸 POST 与 initialize 握手失败时的返回
+      // 形态完全不同（见 mcpRpc），没有这两项时分不清「钉钉拒了」和「握手没成」。
+      status: r.status,
+      mode: modeCache.get(srv),
+      error: msg && msg.error ? msg.error : null,
+      raw: msg && msg.result,
+    });
     if (msg && msg.error) {
       noteToolFailure(srv, tool);
       const errJson = JSON.stringify(msg.error);
@@ -1093,7 +1195,18 @@ server.registerTool('dingtalk_call', {
       // Records WHICH verdict the gateway reached, so a report shows whether a
       // failure was even recognized — the 09-29 bug was a misjudged success,
       // i.e. a gap between this verdict and the raw body above it.
-      dbg('verdict', { tool: tool, isFailure: !!failure, failure: failure || null });
+      // successRaw / bizFound 是专为「成功被判失败」「失败被判成功」两族事故留的
+      // 观测点：2026-09-29 13:58 那次就是 success:true 却 isFailure:true（见
+      // businessFailureOf 注释）。原值和判定结果必须并排出现，矛盾才一眼可见——
+      // 只记判定结果的话，判错的时候这条日志本身就是错的，等于没有证据。
+      const verdictBiz = businessBodyOf(raw);
+      dbg('verdict', {
+        tool: tool,
+        isFailure: !!failure,
+        successRaw: verdictBiz ? verdictBiz.success : undefined,
+        bizFound: !!verdictBiz,
+        failure: failure || null,
+      });
       if (failure) {
         noteToolFailure(srv, tool);
         const errText = failure.errorMsg || JSON.stringify(failure);
@@ -1108,6 +1221,17 @@ server.registerTool('dingtalk_call', {
         // 参数名传错是模型最难自查的一类失败：返回形状和「查无数据」一模一样
         // （见 explainArgMismatch 注释）。对一遍 args 的键名与 schema，命中就点破，
         // 别让模型把「参数名不对」读成「没搜到」然后接着换关键词重试。
+        // content 格式错要排在参数名之前判：这种失败时参数名其实是对的，
+        // explainArgMismatch 会放行，模型手上就只剩一个 msgType 可改（见
+        // explainContentFormat 注释）。
+        const fmtHint = explainContentFormat(errText);
+        if (fmtHint) {
+          // hint 标出是哪条纠正救的场：content-format 命中就说明模型又传了纯文本
+          // 且兜底没接住（换了非 text 的 msgType）——和 args 那行 rewrite 一起看，
+          // 这两条是同一个坑的两个探针。
+          dbg('reply', { tool: tool, isError: true, hint: 'content-format', body: '钉钉返回失败：' + errText + '\n\n' + fmtHint });
+          return textResult('钉钉返回失败：' + errText + '\n\n' + fmtHint, true);
+        }
         if (failure.success === false) {
           const argHint = await explainArgMismatch(srv, tool, args);
           if (argHint) return textResult('钉钉返回失败：' + errText + '\n\n' + argHint, true);
@@ -1176,6 +1300,11 @@ server.registerTool('dingtalk_call', {
 
 process.once('SIGINT', () => process.exit(0));
 process.once('SIGTERM', () => process.exit(0));
+
+// 第一行日志。拿到文件先看这条：确认日志确实在工作、写的是哪个路径。
+// 没有这一行 = dbg() 全程 no-op（env 没注入，或已经写失败熔断过一次），
+// 别把「日志是空的」读成「这次没有异常」——这两件事完全相反。
+dbg('boot', { log: DBG_PATH, pid: process.pid, node: process.version });
 
 await server.connect(new StdioServerTransport());
 `;
