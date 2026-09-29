@@ -28,19 +28,28 @@ type ResolveAgentModelSelectionResult = {
  * resolved model. Callers persist user changes to the agent model before
  * passing that value back here, so image capability checks must honour it.
  *
- * Inside a **session** (has sessionId) the agent-level resolution
- * (session override → agent model → fallback) is authoritative.
+ * Inside a **session** (has sessionId) the **session's own** model_override is
+ * authoritative — it is what the user picked for *this* conversation. `agentSelectedModel`
+ * is an agent-level (global) value: falling back to it while the session has no override
+ * makes this session's pill follow whatever the agent model was last changed to, so
+ * picking a model in one conversation silently relabels every other picked-mode
+ * conversation (2026-09-29 用户实测："我选了个 glm-5.1，结果之前的历史对话好几个都
+ * 变成了 glm-5.1"). Only when the session has no resolvable override do we fall back.
  */
 export function resolveEffectiveModel({
   sessionId,
+  sessionOverrideModel,
   agentSelectedModel,
   globalSelectedModel,
 }: {
   sessionId: string | undefined;
+  /** 会话自己的 model_override 解析出的模型；没选过 / 解析不出来时传 null。 */
+  sessionOverrideModel?: Model | null;
   agentSelectedModel: Model | null;
   globalSelectedModel: Model | null;
 }): Model | null {
-  return sessionId ? agentSelectedModel : globalSelectedModel;
+  if (!sessionId) return globalSelectedModel;
+  return sessionOverrideModel ?? agentSelectedModel;
 }
 
 /**

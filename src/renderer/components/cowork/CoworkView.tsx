@@ -27,6 +27,7 @@ import {
   HOME_CONTEXT_KEY,
   isManualModelSelectionForSession,
   migrateSessionModelMode,
+  readSessionModelMode,
 } from '../../services/modelModePreference';
 import { quickActionService } from '../../services/quickAction';
 import { skillService } from '../../services/skill';
@@ -918,7 +919,26 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       //
       // 恒留空 = 数据层 auto，语义反而正确（失效引用那种情况也一并被覆盖：本来就不该
       // 发下去）。用户在会话里手选仍走 patchSession 写 override，判定不受影响。
-      const sessionModelOverride = '';
+      //
+      // ⚠️ 2026-09-29 之二：上面的"恒留空"漏了一种情形 —— **用户刚在首页手选了模型**。
+      // 那条路走的是改 agent 默认模型 + 写 HOME_CONTEXT_KEY 记录，并不会给新会话
+      // 留下任何模型锚点；而胶囊在会话上下文里的显示值取自 agent 级选中模型
+      // （agentModelSelection.ts 的 resolveEffectiveModel），于是这条会话的胶囊会跟着
+      // agent 默认漂：用户在别的对话里换一次模型，它们集体变成新模型。用户实测原话
+      // "我选了个 glm-5.1，结果之前的历史对话好几个都变成了 glm-5.1"（那条会话库里
+      // override 是空的、记录是 manual —— 判定要显示模型名，而它能显示的模型名只有
+      // agent 默认那一个）。
+      //
+      // 所以：首页手选过才预填，且要能解析得到（失效引用绝不下发）；没手选仍留空 ——
+      // 留空是"这条会话就是 auto"的可靠信号，新建对话一律 auto 与复杂度路由都靠它。
+      const homePickedModelRef = currentAgentSelectedModel
+        ? toOpenClawModelRef(currentAgentSelectedModel)
+        : '';
+      const sessionModelOverride = readSessionModelMode(HOME_CONTEXT_KEY) === 'manual'
+        && homePickedModelRef
+        && isModelRefResolvable(homePickedModelRef, availableModels)
+        ? homePickedModelRef
+        : '';
 
       // 直连资格判定必须赶在建会话之前：引擎启动窗口期的这一轮走 token proxy，
       // 但会话本身要先落库 —— 旧实现只在 renderer 内存里建 `temp-` 会话，左侧
@@ -1002,6 +1022,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       // 模型时，这个手选意图要跟着进到会话里；迁移会顺手清掉首页记录，于是下一个
       // 新对话又回到默认的 auto。没手选过就什么都不搬 —— 会话不留记录，按数据层
       // 的空 override 判 auto（见 services/modelModePreference.ts 文件头 09-29 段）。
+      logCoworkViewModel(`model mode handoff: home → ${tempSessionId} (override=${sessionModelOverride || '(empty)'})`);
       migrateSessionModelMode(HOME_CONTEXT_KEY, tempSessionId);
       // 清掉首页"本次选中"态：该文件夹已通过 onWorkingDirectoryChange 写回 agent，
       // 后续新建对话应回显 agent 当前默认目录，而不是被首页临时选择一直压着。

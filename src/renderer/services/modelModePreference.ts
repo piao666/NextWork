@@ -22,7 +22,8 @@
  * 记录时"的默认结论，固化它没有任何收益，却会让判定再也回不去 —— 会话记录在
  * resolveManualModelMode 里优先级最高，数据层后来出现什么变化都不再被采信。
  * 当时的现场：重新登录后一整批历史任务显示 Auto，而它们数据库里的
- * model_override 明明还写着 qwen3.6-flash（见 pinSessionModelModeIfAbsent）。
+ * model_override 明明还写着 qwen3.6-flash（当时那批会话正是被 pin 固化出来的，
+ * 该固化入口已在 09-29 之四连同函数一起删除）。
  * 同理，写用户意图的入口也只该由「用户拨开关/点模型」触发 —— 系统自愈绝不能
  * 走 applyModelModePreference（见 CoworkPromptInput 的 restoreAutoModelMode）。
  *
@@ -59,8 +60,73 @@
  *
  * 现在写入口只在手选时置 '1'，永不 removeItem —— 这枚键退化成单向前进的历史标记，
  * 回答的是"用户曾经手选过吗"这个历史问题，而"后来选了 auto"并不会让这个历史变成
- * "没选过"。会话级记录的优先级更高，用户想回 auto 随时盖得住，"清不掉"不会带来
- * 回不去的问题。
+ * "没选过"。想回 auto 随时回得去：那是会话记录（写 'auto'）加"override 被一起清空"
+ * 一起兜住的，见下一段第 ① 条。
+ *
+ * ## 2026-09-29 之三：记录不是最高权威，顺序也是判据
+ *
+ * 下面三条都是当天实测报障（「手选过的对话显示 Auto」「发完消息自己切回 auto」）
+ * 逼出来的，缺一条症状都还在：
+ *
+ * ① **auto 记录不再无条件采信**。老规矩是"会话记录优先于数据层事实"，但线上用户
+ *    机器的表里躺着一批被刷成 auto 的脏记录（取证：连续二十多条 auto），记录优先
+ *    就把用户的手选整片吃掉。现在只有 'manual' 记录直接采信；'auto' 记录要让位给
+ *    数据层 —— 会话 override 指向别的模型 = 用户真在这个对话里点选过，压过记录，
+ *    并顺手把那条脏记录修正回 manual。override 为空才是 auto（新会话、拨回 auto
+ *    后清空、IM 渠道、老数据都在这一条）。
+ *
+ * ② **「用户曾经手选过吗」不能只问 app 级键**（hasEverPickedManually）。那枚键在
+ *    用户机器上根本不存在（0929 之前写 auto 走 removeItem），一缺，所有依赖它的
+ *    兜底就恒判 auto，那批「没有记录 / 记录被刷成 auto」的老会话再也回不到模型名。
+ *    现在再补一条：整张会话表里只要有一处 'manual' 就算数 —— 表是用户手选的直接
+ *    产物，比 app 级键结实。
+ *
+ *    ⚠️ 但它**只能用在"override 恰好等于 agent 默认"那一条**（之四收紧）：它是一个
+ *    全局历史标记，回答不了"**这个**会话是不是手选"。放在别处就是"用户在任意一处
+ *    手选过 → 传染给每一个会话"。
+ *
+ * ③ **「会话数据还没到位」不等于「没有记录」**（resolveManualModelModeBeforeSessionLoad）。
+ *    记录存在 localStorage 里、同步可读，过渡期也该先问它；老实现直接拿 app 级
+ *    预设猜，而新建会话、切换会话、发完首条消息恰好都落在这个窗口里 —— 表现出来
+ *    就是"不管输入啥都走 auto"。**没有记录时按 auto**，不再回落到全局标记（之四）。
+ *
+ * 另有一条**顺序纪律在调用方**（CoworkPromptInput 里那两个依赖 sessionId 的
+ * effect）：把记录从 temp- 搬到真 id 的那个必须排在"重算显示态"之前 —— 两条 effect
+ * 在同一次 commit 内按定义顺序执行，而写 localStorage 不触发 React 重渲染，顺序
+ * 反了，那个 auto 就永远停在界面上（2026-09-29 实测日志里两条只差 3ms）。
+ *
+ * ## 2026-09-29 之四：全局标记不能冒充"这个会话的意图"
+ *
+ * 报障（原话）：「我选了个 glm-5.1，结果之前的历史对话好几个都变成了 glm-5.1」，
+ * 截图那条会话的消息标签是 `qwen3.6-flash`、底部胶囊却是 `glm-5.1`。
+ *
+ * ④ **两个病灶叠在一起**：
+ *    1. **显示层取错了模型**。胶囊（CoworkPromptInput 的 effectiveSelectedModel）
+ *       在会话上下文返回的是 `agentSelectedModel` —— agent 级的**全局选中模型**，
+ *       不是这个对话自己的 override。所以"在任意一处换模型"会让所有手选态会话的
+ *       胶囊一起跟着变。修：resolveEffectiveModel 接受 `sessionOverrideModel` 并
+ *       优先返回它（解析不出来才回落 agent 默认）。
+ *    2. **"就地钉住判定"把错误结论固化了**。CoworkPromptInput 的 effect 里
+ *       `resolved` 为真就 pinSessionModelModeIfAbsent(sessionId, 'manual')，而
+ *       resolved 在没有会话记录时会回落全局标记 —— 每打开一个历史对话都被钉成
+ *       manual，且 **manual 记录洗不掉**（下面 `stored === 'manual'` 直接采信）。
+ *       用户机器取证：`18:27:03 ~ 18:29:10` 每 2~5 秒写一条 `write <sid> → manual`，
+ *       同一时刻 `[ModelModeSet]`（用户真点开关/选模型才打）一条都没有。
+ *       修：pin 连同函数一起删除；改由 reconcileSessionModelMode 把「记录 manual、
+ *       override 却是空的」脏记录清成 auto。
+ *
+ *    为什么 override 为空的会话非清不可：那种会话**没有任何"自己用过哪个模型"的
+ *    证据**，manual 态下胶囊唯一能显示的就是 agent 当前的默认模型 —— 不清掉的话，
+ *    判定链改得再对，界面上那几个历史对话还是跟着 agent 默认模型漂。
+ *
+ * ⑤ **判据来源必须与会话绑定**。收紧后的完整判定链（override 空 → auto；agent 默认
+ *    未知 → auto；override ≠ agent 默认 → 手选；override == agent 默认 → 才问全局
+ *    标记）。全局标记只影响**显示**，不再写任何会话记录。
+ *
+ * 排查用日志：`[ModelModeTrace]`（每次重算打全部判据）、`[ModelModeSet]`（显示态
+ * 翻转 + 调用栈）、`[ModelModeStore]`（写入 / 迁移 / reconcile）。后两者必须走
+ * log.fromRenderer 落盘，`console.debug` **不会被转发到主进程日志**（当天先踩了
+ * 这个坑，白等一轮）。
  */
 export type ModelModePreference = 'auto' | 'manual';
 
@@ -109,6 +175,47 @@ function markUserPickedModelOnce(): void {
   }
 }
 
+/**
+ * 「用户曾经手选过模型吗」——历史问题，不针对某个会话。
+ *
+ * app 级键是第一顺位；但它**可能不存在**：0929 之前写 auto 走的是 removeItem，
+ * 线上用户机器实测（2026-09-29 取证：`AppData\Roaming\NextWorkDev\Local Storage`
+ * 里只有 `...bySession`，没有 `cowork.manualModelMode`）。键一缺，所有依赖它的
+ * 兜底就恒判 auto，那批「没有会话记录 / 记录被刷成 auto」的老会话再也回不到
+ * 模型名。所以再补一条：**整张会话表里只要有一处 'manual'，就说明用户手选过**。
+ * 会话表是用户手选的直接产物，比 app 级键更结实。
+ *
+ * ⚠️ 它回答的是"**用户**曾经手选过吗"，回答不了"**这个会话**是不是手选"
+ * （2026-09-29 之四）。所以只允许用在"override 恰好等于 agent 默认、数据层完全
+ * 同形"那一条兜底上（resolveManualModelMode 末尾、isManualModelSelectionForSession
+ * 末尾）；放进 `!override` 或"会话数据没到位"那两条里，就会让"用户在任意一处手选
+ * 过一次"传染给每一个打开的历史对话 —— 那正是本次报障的机制。
+ */
+export function hasEverPickedManually(): boolean {
+  if (readAppPreference() === 'manual') return true;
+  return Object.values(readSessionPreferenceMap()).includes('manual');
+}
+
+/**
+ * 这个文件的写入/迁移留痕。
+ *
+ * ⚠️ 必须走 `log.fromRenderer` 落盘：`console.debug` **不会被转发到主进程日志**
+ * （2026-09-29 实测踩过 —— 加了三条 console.debug，日志里一条都没有，排查时白跑
+ * 一轮）。没有 bridge 时降级到 console，至少 dev 控制台看得到。
+ */
+function logModeStore(message: string): void {
+  try {
+    const fromRenderer = window.electron?.log?.fromRenderer;
+    if (fromRenderer) {
+      void fromRenderer('debug', 'ModelModeStore', message);
+      return;
+    }
+  } catch {
+    // 落到下面的 console。
+  }
+  console.debug(`[ModelModeStore] ${message}`);
+}
+
 function readSessionPreferenceMap(): Record<string, ModelModePreference> {
   try {
     const raw = window.localStorage.getItem(SESSION_PREFERENCE_KEY);
@@ -146,6 +253,7 @@ export function writeSessionModelMode(sessionId: string, mode: ModelModePreferen
   if (!sid) return;
   const map = readSessionPreferenceMap();
   if (map[sid] === mode) return;
+  logModeStore(`write ${sid} → ${mode}`);
   map[sid] = mode;
   writeSessionPreferenceMap(map);
 }
@@ -161,7 +269,11 @@ export function migrateSessionModelMode(fromSessionId?: string | null, toSession
   if (!from || !to || from === to) return;
   const map = readSessionPreferenceMap();
   const mode = map[from];
-  if (!mode) return;
+  if (!mode) {
+    logModeStore(`migrate ${from} → ${to} skipped (no record on ${from})`);
+    return;
+  }
+  logModeStore(`migrate ${from} → ${to} (${mode})`);
   delete map[from];
   map[to] = mode;
   writeSessionPreferenceMap(map);
@@ -198,45 +310,98 @@ export function resolveManualModelMode(options: {
   if (!sid) return readSessionModelMode(HOME_CONTEXT_KEY) === 'manual';
 
   const stored = readSessionModelMode(sid);
-  if (stored) return stored === 'manual';
+  // 记录说手选 = 用户意图，直接采信。脏记录（被 pin 自动钉出来、override 却是空的）
+  // 由调用方的 reconcileSessionModelMode 在重算之前清掉，所以走到这里还留着 manual
+  // 的，就是真手选（或手选后 override 尚在）—— 这里不能自己再判一次 override，
+  // 否则"手选后 patch 落库前的窗口"会被判成 auto。
+  if (stored === 'manual') return true;
+  // 记录说 auto 时**不能直接采信**：这张表里可能躺着把老会话整片刷成 auto 的
+  // 脏记录（2026-09-29 用户机器取证：连续二十多条 auto，且 app 级键根本不存在）。
+  // 「记录优先于数据层事实」这条老规矩碰上脏数据，就会把用户的手选静默吃掉 ——
+  // 症状正是用户报的「之前选的是非 auto，重新打开变成 Auto」。往下走数据层判定。
 
   const override = options.sessionModelOverride?.trim() ?? '';
   if (!override) {
-    // 会话根本没有 override：数据层就是 auto。老数据、IM 渠道是这条，新建会话
-    // （09-29 起不再预填 override）也是这条。
+    // 没有 override：数据层就是 auto。老数据、IM 渠道是这条，新建会话
+    // （09-29 起不再预填 override）也是这条；用户拨回 auto 后 override 已被
+    // 清空同样落这里 —— 与记录里的 'auto' 一致，采信。
+    //
+    // ⚠️ 这里**绝不**回落到"曾经手选过"（2026-09-29 之四，见文件头）：override
+    // 空 = 这个对话数据层没有任何模型证据，拿全局标记兜它就等于让"用户在别处手选
+    // 过一次"传染给每一个打开的历史对话 —— 表现是它们的胶囊集体显示 agent 当前的
+    // 默认模型（因为它没有自己的模型可显示），而且下面那条 pin 会把结论固化成
+    // 洗不掉的 manual 记录。用户报障："我选了个 glm-5.1，结果之前的历史对话好几个
+    // 都变成了 glm-5.1"。
     return false;
   }
   const agentDefault = options.agentDefaultModel?.trim() ?? '';
   if (!agentDefault) {
     // agent 默认模型还没加载出来：此时"override ≠ agent 默认"恒成立，拿它判手选
-    // 会把 auto 会话误钉成手选。退回预设值，等数据到位后 effect 会重算。
-    return readAppPreference() === 'manual';
+    // 会把 auto 会话误钉成手选。直接按 auto，等数据到位后 effect 会重算。
+    return false;
   }
   const sameAsAgentDefault = options.isSameModelRef
     ? options.isSameModelRef(override, agentDefault)
     : override === agentDefault;
-  // override ≠ agent 默认 = 用户真手选过（引擎侧 isSessionModelUserPicked 同规则）。
-  if (!sameAsAgentDefault) return true;
-  // override 恰好等于 agent 默认 = 历史遗留的预填态：0928 那批会话当年就是被 UI
-  // 「手选即改写 agent 默认模型」写成的这个形状，"用户手选过"与"新建时预填"在数据层
-  // 完全同形，只能靠 app 级预设区分。2026-09-29 起新建会话不再预填 override，所以
-  // 走到这里的只可能是老会话。
-  return readAppPreference() === 'manual';
+  // override 指向别的模型 = 用户真在这个对话里点选过（引擎侧 isSessionModelUserPicked
+  // 同规则）。这是硬事实，**压过记录里的 auto**；顺手把那条脏记录修正回 manual，
+  // 让判定不必每次都依赖 override（修正只有这一个方向：只固化手选，见文件头）。
+  if (!sameAsAgentDefault) {
+    if (stored === 'auto') writeSessionModelMode(sid, 'manual');
+    return true;
+  }
+  // override 恰好等于 agent 默认 = 历史遗留的预填态（或"手选时把 agent 默认一起
+  // 改写"留下的形状），"用户手选过"与"新建时预填"在这里完全同形，只能问历史标记。
+  // 这条**只影响显示**：胶囊会显示这个会话自己的 override（= 它自己的值，不随
+  // agent 默认漂），所以不再是"打开一个老会话就被钉成 agent 当前模型"。
+  return hasEverPickedManually();
 }
 
 /**
- * 把一个会话的模式钉下来（只在还没有记录、且是「手选」时写）。
+ * 清掉「override 为空的 manual 记录」这类脏记录 —— 判定链收紧后的收尾（2026-09-29 之四）。
  *
- * 只钉 'manual'：手选是用户意图，钉住它才谈得上「不影响其他对话」。
- * 'auto' 一律不写 —— 理由见文件头；传进来也直接忽略，免得调用方以为钉上了。
+ * 记录说 manual 但数据层 override 是空的，只可能出在两种历史形状上：
+ * ① 被 pinSessionModelModeIfAbsent 自动钉出来的（它当年把"全局曾经手选过"当成
+ *    "这个会话是手选"，见文件头）—— 用户机器实测：18:27:03~18:29:10 每 2~5 秒
+ *    一个会话被写成 manual，同一时刻用户操作日志 `[ModelModeSet]` 一条都没有；
+ * ② 用户手选过、但 patch 落库失败且 override 被回滚成空的。
+ * 两种形状在数据层不可区分，统一按 auto 处理：没有 override 就没有"这个对话用过
+ * 哪个模型"的证据，显示 Auto 是诚实的（那一轮的模型本来就由 auto 路由决定），
+ * 而 ① 是这次报障的主因 —— 不清掉的话判定链改得再对，界面上那几个历史对话
+ * 还是显示 agent 当前的默认模型。
+ *
+ * 只写 'auto'（覆盖那条 manual），不动 override：override 由引擎/主进程管。
  */
-export function pinSessionModelModeIfAbsent(sessionId?: string | null, mode?: ModelModePreference): void {
+export function reconcileSessionModelMode(
+  sessionId?: string | null,
+  sessionModelOverride?: string | null,
+): void {
   const sid = sessionId?.trim() ?? '';
   if (!sid) return;
-  if (mode !== 'manual') return;
-  if (readSessionModelMode(sid)) return;
-  writeSessionModelMode(sid, 'manual');
+  if (readSessionModelMode(sid) !== 'manual') return;
+  if ((sessionModelOverride?.trim() ?? '')) return;
+  logModeStore(`reconcile ${sid}: manual → auto (no override on the session)`);
+  writeSessionModelMode(sid, 'auto');
 }
+
+/**
+ * ⚠️ 已删除 `pinSessionModelModeIfAbsent`（2026-09-29 之四）。
+ *
+ * 它的职责是"老会话没有自己的记录时，把那一次判定就地固化下来"。问题出在**判据**
+ * 上：调用方传的是"当前显示态 resolved"，而 resolved 在没有会话记录时会回落全局
+ * 标记（"用户曾经在别处手选过"），于是**每打开一个历史对话都会被钉成 manual**，
+ * 且记录一旦是 manual 就再也回不去（resolveManualModelMode 直接采信）。用户机器
+ * 取证：18:27:03~18:29:10 每 2~5 秒写一条 manual、同一时刻用户操作日志一条没有。
+ *
+ * 它想挡的两件事，现在各有正解，不需要它：
+ * - 「手选态别被别处拨开关影响」→ 用户真手选会写 override，数据层判定（override
+ *   ≠ agent 默认）本身就是持久的，不依赖记录；
+ * - 「手选会话显示自己的模型名」→ 显示层直接读会话自己的 override（见
+ *   agentModelSelection.resolveEffectiveModel 的 sessionOverrideModel），
+ *   不需要先钉一个 manual 才能显示。
+ * 死代码留着就会被人再拿去用，所以连函数一起删。历史脏记录由
+ * reconcileSessionModelMode 负责清。
+ */
 
 /**
  * 写模式偏好：有会话写该会话的记录，没有会话（新建任务/首页）写 HOME_CONTEXT_KEY
@@ -248,6 +413,8 @@ export function pinSessionModelModeIfAbsent(sessionId?: string | null, mode?: Mo
  */
 export function applyModelModePreference(sessionId: string | undefined | null, manual: boolean): void {
   const mode: ModelModePreference = manual ? 'manual' : 'auto';
+  // 用户意图的落笔点：一条 log 看清"谁、在哪个上下文、写了什么"。
+  logModeStore(`apply sessionId=${sessionId || '(home)'} → ${mode}`);
   // 只在手选时碰 app 级键：它记的是"用户曾经手选过"这个**全局事实**，只置位、不清除。
   // 拨回 auto 是**当前这个上下文**的意图，由下面的会话记录承担 —— 若在这里把它抹掉，
   // 那批「没有会话记录 + override == agent 默认」的老会话会跟着整片翻成 auto（0928
@@ -263,15 +430,28 @@ export function applyModelModePreference(sessionId: string | undefined | null, m
  * 「已有会话，但会话数据还没挂到本地」时的过渡猜法。
  *
  * 此时 override 读不到，`resolveManualModelMode` 会判成 auto —— 一个手选过的老会话
- * 打开瞬间就会先显示 Auto 再跳回模型名。用 app 级预设兜这一下：用户手选过就先按
- * 手选显示，数据到位后 effect 会重算成真实值。
+ * 打开瞬间就会先显示 Auto 再跳回模型名。
  *
- * ⚠️ 只在 sessionId **非空**时用它（某个老会话正在加载）。新建对话上下文没有这个
- * 问题，那边直接按 HOME_CONTEXT_KEY 判 —— 拿 app 预设去兜新建对话，正是「上次手选
- * 过就漏给每一个新对话」的老毛病。
+ * **先查会话自己的记录**：记录存在 localStorage 里、同步可读，根本不需要等会话
+ * 数据；有记录就以它为准（这也是唯一权威）。2026-09-29 用户实测的「打开对话变
+ * Auto、发完消息也变 Auto」就是这里漏了这一步：老实现直接拿 app 级预设猜，而那枚
+ * 键在用户机器上根本不存在（取证见 hasEverPickedManually），于是**只要赶上"会话
+ * 数据还没到位"的窗口就一律显示 Auto**，而新建会话、切换会话、发完首条消息都恰好
+ * 落在这个窗口里。
+ *
+ * 没有记录才退回历史标记 —— 那时确实只剩"用户曾经手选过吗"这个模糊信号。
+ *
+ * ⚠️ 只在 sessionId **非空**时用它（某个会话正在加载）。新建对话上下文直接按
+ * HOME_CONTEXT_KEY 判 —— 拿历史标记去兜新建对话，正是「上次手选过就漏给每一个
+ * 新对话」的老毛病。
  */
-export function resolveManualModelModeBeforeSessionLoad(): boolean {
-  return readAppPreference() === 'manual';
+export function resolveManualModelModeBeforeSessionLoad(sessionId?: string | null): boolean {
+  const stored = readSessionModelMode(sessionId);
+  if (stored) return stored === 'manual';
+  // 没有记录就是 auto —— **不回落到"曾经手选过"**（2026-09-29 之四）。那枚全局标记
+  // 在这个窗口里的唯一效果，是让每一个刚打开的历史对话先显示模型名（= agent 当前
+  // 默认模型）再等数据到位后跳回 Auto，而且下面那条 pin 会把这个错误结论就地固化。
+  return false;
 }
 
 /**
@@ -291,7 +471,11 @@ export function isManualModelSelectionForSession(
   const sid = sessionId?.trim() ?? '';
   if (!sid) return readSessionModelMode(HOME_CONTEXT_KEY) === 'manual';
   const stored = readSessionModelMode(sid);
-  if (stored) return stored === 'manual';
+  if (stored === 'manual') return true;
+  // stored === 'auto' 同样不直接采信（可能是脏记录，理由见 resolveManualModelMode），
+  // 与显示态保持同一口径：能显示模型名，透传就得告诉主进程这是手选。
   if (sessionModelOverride !== undefined && !(sessionModelOverride?.trim() ?? '')) return false;
-  return readAppPreference() === 'manual';
+  // override 为空已经在上一条返回；走到这里的 override 要么非空要么未知，与显示态
+  // `resolveManualModelMode` 末尾那条回落同一个口径（只有这条保留全局标记）。
+  return hasEverPickedManually();
 }
