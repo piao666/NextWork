@@ -206,7 +206,6 @@ const [mainView, setMainView] = useState<'cowork' | 'skills' | 'scheduledTasks' 
   });
   const [showUpdateModal, setShowUpdateModal] = useState(false);
   const [showUpdateInstallConfirm, setShowUpdateInstallConfirm] = useState(false);
-  const [isUpdateCardExpanded, setIsUpdateCardExpanded] = useState(false);
   const [isUserInitiatedUpdateFlowActive, setIsUserInitiatedUpdateFlowActive] = useState(false);
   const [privacyAgreed, setPrivacyAgreed] = useState<boolean | null>(null);
   const [newUserOnboardingStep, setNewUserOnboardingStep] =
@@ -1757,7 +1756,6 @@ useEffect(() => {
       updateState={appUpdateState}
       onUpdate={handleConfirmUpdate}
       onShowDetails={handleOpenUpdateModal}
-      onExpandedChange={setIsUpdateCardExpanded}
     />
   ) : null;
   const canUseWindowsTopBarActions = isInitialized && !initError && !isUpdateInteractionBlocked;
@@ -1895,7 +1893,6 @@ if (ENABLE_OFFICIAL_FIRST_RUN_WELCOME && privacyAgreed === false) {
           onToggleCollapse={handleToggleSidebar}
           onWidthChange={setSidebarWidth}
           updateNotice={!isSidebarCollapsed && !isUpdateInteractionBlocked ? updateCard : null}
-          hideAdBanner={isUpdateCardExpanded}
           hideLogin={enterpriseConfig?.ui?.login === 'hide'}
         />
         <div className="flex-1 min-w-0">

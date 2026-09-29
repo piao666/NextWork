@@ -352,7 +352,6 @@ import {
   setStoreGetter,
   updateServerModelMetadata,
 } from './libs/claudeSettings';
-import { appendClientBannerVersion } from './libs/clientBannerRequest';
 import {
   clearCopilotTokenState,
   initCopilotTokenManager,
@@ -9399,104 +9398,10 @@ if (!gotTheLock) {
     }
   });
 
-  ipcMain.handle(AuthIpcChannel.GetActiveClientBanner, async () => {
-    try {
-const serverBaseUrl = getAppBackendBaseUrl();
-      if (isBusinessApiOnCooldown('client-banners')) return { success: false };
-      const url = appendKeyfromQuery(`${serverBaseUrl}/api/client-banners/active?placement=desktop_sidebar`);
-      const resp = await net.fetch(url);
-      if (resp.status === 404) noteBusinessApiMeltdown('client-banners');
-      if (!resp.ok) return { success: false };
-      const body = (await resp.json()) as { code: number; data: Record<string, unknown> | null };
-      if (body.code !== 0) return { success: false };
-      return { success: true, data: body.data ?? null };
-    } catch {
-      return { success: false };
-    }
-  });
-
-  ipcMain.handle(AuthIpcChannel.GetActiveClientBanners, async () => {
-    try {
-const serverBaseUrl = getAppBackendBaseUrl();
-      if (isBusinessApiOnCooldown('client-banners')) return { success: false };
-      const url = appendKeyfromQuery(`${serverBaseUrl}/api/client-banners/active-list?placement=desktop_sidebar`);
-      const resp = await net.fetch(url);
-      if (resp.status === 404) noteBusinessApiMeltdown('client-banners');
-      if (!resp.ok) return { success: false };
-      const body = (await resp.json()) as { code: number; data: Record<string, unknown>[] | null };
-      if (body.code !== 0) return { success: false };
-      return { success: true, data: Array.isArray(body.data) ? body.data : [] };
-    } catch {
-      return { success: false };
-    }
-  });
-
-  ipcMain.handle(AuthIpcChannel.GetClientBannerSnapshot, async () => {
-    const serverBaseUrl = getServerApiBaseUrl();
-    try {
-      const snapshotUrl = appendKeyfromQuery(
-        appendClientBannerVersion(
-          `${serverBaseUrl}/api/client-banners/snapshot?placement=desktop_sidebar`,
-          app.getVersion(),
-        ),
-      );
-      const snapshotResponse = await net.fetch(snapshotUrl, { cache: 'no-store' });
-      if (snapshotResponse.ok) {
-        const snapshotBody = (await snapshotResponse.json()) as {
-          code: number;
-          data?: {
-            serverTime?: string;
-            nextRefreshAt?: string | null;
-            banners?: Record<string, unknown>[];
-          };
-        };
-        if (snapshotBody.code === 0
-            && snapshotBody.data
-            && typeof snapshotBody.data.serverTime === 'string'
-            && Array.isArray(snapshotBody.data.banners)) {
-          return {
-            success: true,
-            data: {
-              serverTime: snapshotBody.data.serverTime,
-              nextRefreshAt: snapshotBody.data.nextRefreshAt ?? null,
-              clientVersion: app.getVersion(),
-              banners: snapshotBody.data.banners,
-            },
-          };
-        }
-      }
-    } catch {
-      // Fall through to the legacy list endpoint during mixed-version rollout.
-    }
-
-    try {
-      const legacyUrl = appendKeyfromQuery(
-        appendClientBannerVersion(
-          `${serverBaseUrl}/api/client-banners/active-list?placement=desktop_sidebar`,
-          app.getVersion(),
-        ),
-      );
-      const legacyResponse = await net.fetch(legacyUrl, { cache: 'no-store' });
-      if (!legacyResponse.ok) return { success: false };
-      const legacyBody = (await legacyResponse.json()) as {
-        code: number;
-        data: Record<string, unknown>[] | null;
-      };
-      if (legacyBody.code !== 0) return { success: false };
-      return {
-        success: true,
-        data: {
-          serverTime: new Date().toISOString(),
-          nextRefreshAt: null,
-          clientVersion: app.getVersion(),
-          banners: Array.isArray(legacyBody.data) ? legacyBody.data : [],
-        },
-      };
-    } catch {
-      return { success: false };
-    }
-  });
-
+  // 侧边栏广告位（client banner）已于 2026-09-29 整体下线：
+  // 原 GetActiveClientBanner / GetActiveClientBanners / GetClientBannerSnapshot
+  // 三个 handler 连同 shared 常量、preload 暴露与渲染层组件一并移除，
+  // 服务端 /api/client-banners/* 不再有客户端调用方。
   ipcMain.handle(AuthIpcChannel.Logout, async () => {
     try {
       const tokens = getAuthTokens();

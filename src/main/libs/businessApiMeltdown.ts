@@ -2,7 +2,7 @@
  * 业务接口 404 熔断。
  *
  * 自研 nextclaw-server 处于迁移过渡期,部分业务路由(/api/user/quota、/api/user/profile、
- * /api/client-banners/*、/api/user/profile-summary、/api/models/available 等)尚未实现,
+ * /api/user/profile-summary、/api/models/available 等)尚未实现,
  * 任何请求都会被 Spring 当成静态资源抛 NoResourceFoundException,每条刷一坨 ERROR 堆栈。
  *
  * 客户端高频调用(窗口聚焦刷新、onQuotaChanged、启动预热、多实例叠加)会把日志刷爆卡死。

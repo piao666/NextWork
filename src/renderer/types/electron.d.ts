@@ -608,29 +608,6 @@ interface CreditsFinalRewardClaimData {
   expiresAt: string;
 }
 
-interface ClientBannerData {
-  id: number;
-  placement: string;
-  activityDescription: string;
-  weight?: number;
-  status?: number;
-  minClientVersion?: string | null;
-  onlineAt?: string;
-  offlineAt?: string;
-  linkUrl: string;
-  imageUrl: string;
-  imageWidth?: number;
-  imageHeight?: number;
-  updatedAt?: string;
-}
-
-interface ClientBannerSnapshotData {
-  serverTime: string;
-  nextRefreshAt: string | null;
-  clientVersion: string;
-  banners: ClientBannerData[];
-}
-
 interface ProfileSummaryData {
   id: number;
   nickname: string;
@@ -2321,12 +2298,6 @@ interface IElectronAPI {
     }>;
     getProfileSummary: () => Promise<{ success: boolean; data?: ProfileSummaryData }>;
     claimCreditsFinalReward: (campaignCode: string) => Promise<{ success: boolean; data?: CreditsFinalRewardClaimData; error?: string }>;
-    getActiveClientBanner: () => Promise<{ success: boolean; data?: ClientBannerData | null }>;
-    getActiveClientBanners: () => Promise<{ success: boolean; data?: ClientBannerData[] }>;
-    getClientBannerSnapshot: () => Promise<{
-      success: boolean;
-      data?: ClientBannerSnapshotData;
-    }>;
     getPendingCallback: () => Promise<string | null>;
     onCallback: (callback: (data: { code: string }) => void) => () => void;
     onQuotaChanged: (callback: () => void) => () => void;
