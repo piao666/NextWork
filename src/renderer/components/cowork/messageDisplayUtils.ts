@@ -7,7 +7,7 @@ import {
   ContextCompactionMode,
   ContextCompactionStatus,
   CoworkSystemMessageKind,
-  isInternalCompactionSystemText,
+  isInternalSessionBoundarySystemText,
 } from '../../../common/coworkSystemMessages';
 import { isOpenClawBookkeepingModel } from '../../../common/openclawModelMarkers';
 import {
@@ -20,8 +20,8 @@ import { hasToolResultMediaAssets, normalizeFilePathForDedup } from '../../servi
 import { i18nService } from '../../services/i18n';
 import type { Artifact } from '../../types/artifact';
 import type { CoworkMessage, CoworkMessageMetadata } from '../../types/cowork';
-import type { MediaPollingGroup } from './MediaPollingIndicator';
 import { stripCronMetadataPrefix } from '../scheduledTasks/utils';
+import type { MediaPollingGroup } from './MediaPollingIndicator';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -968,17 +968,17 @@ export const isForkCompactionSummaryMessage = (message: CoworkMessage): boolean 
   message.type === 'system' && message.metadata?.kind === CoworkSystemMessageKind.ForkCompactionSummary
 );
 
-export const isLegacyInternalCompactionSystemMessage = (message: CoworkMessage): boolean => (
+export const isInternalSessionBoundarySystemMessage = (message: CoworkMessage): boolean => (
   message.type === 'system'
   && !message.metadata?.kind
-  && isInternalCompactionSystemText(message.content)
+  && isInternalSessionBoundarySystemText(message.content)
 );
 
 const isRenderableAssistantOrSystemMessage = (message: CoworkMessage): boolean => {
   if (isSilentAssistantMessage(message)) {
     return false;
   }
-  if (isLegacyInternalCompactionSystemMessage(message)) {
+  if (isInternalSessionBoundarySystemMessage(message)) {
     return false;
   }
   if (isForkCompactionSummaryMessage(message)) {
@@ -1170,7 +1170,7 @@ export const buildDisplayItems = (messages: CoworkMessage[]): DisplayItem[] => {
     if (isSilentAssistantMessage(message)) {
       continue;
     }
-    if (isLegacyInternalCompactionSystemMessage(message)) {
+    if (isInternalSessionBoundarySystemMessage(message)) {
       continue;
     }
 

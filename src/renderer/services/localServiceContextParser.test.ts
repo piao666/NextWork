@@ -229,6 +229,24 @@ describe('parseLocalServiceArtifactsFromMessages', () => {
     expect(artifacts[0].localService?.projectDirectory).toBeUndefined();
   });
 
+  test('treats an internal reset label as a conversation boundary', () => {
+    const artifacts = parseLocalServiceArtifactsFromMessages([
+      makeMessage('user-1', 'user', 'start service'),
+      makeMessage('bash-1', 'tool_use', '', {
+        toolName: 'bash',
+        toolInput: { command: 'cd /Users/admin/project/old-app && npm run dev' },
+      }),
+      makeMessage('reset-1', 'system', 'Reset'),
+      makeMessage('browser-1', 'tool_use', '', {
+        toolName: 'browser',
+        toolInput: { action: 'navigate', url: 'http://localhost:7003' },
+      }),
+    ], 'session-1');
+
+    expect(artifacts).toHaveLength(1);
+    expect(artifacts[0].localService?.projectDirectory).toBeUndefined();
+  });
+
   test('keeps a service start directory ahead of a later diagnostic shell cwd', () => {
     const artifacts = parseLocalServiceArtifactsFromMessages([
       makeMessage('user-1', 'user', '启动服务'),
