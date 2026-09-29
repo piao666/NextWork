@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest';
 
-import { isInternalCompactionSystemText } from '../../common/coworkSystemMessages';
+import { isInternalSessionBoundarySystemText } from '../../common/coworkSystemMessages';
 import {
   buildScheduledReminderSystemMessage,
   extractGatewayHistoryEntries,
@@ -149,9 +149,11 @@ describe('openclawHistory', () => {
     expect(entry).toEqual({ role: 'system', text: 'Reminder fired' });
   });
 
-  test('filters internal compaction system labels', () => {
-    expect(isInternalCompactionSystemText('Compaction')).toBe(true);
-    expect(isInternalCompactionSystemText('--- COMPACTION ---')).toBe(true);
+  test('filters internal session boundary system labels', () => {
+    expect(isInternalSessionBoundarySystemText('Compaction')).toBe(true);
+    expect(isInternalSessionBoundarySystemText('--- COMPACTION ---')).toBe(true);
+    expect(isInternalSessionBoundarySystemText('Reset')).toBe(true);
+    expect(isInternalSessionBoundarySystemText('--- reset ---')).toBe(true);
     expect(
       extractGatewayHistoryEntry({
         role: 'system',
@@ -164,10 +166,16 @@ describe('openclawHistory', () => {
         content: [{ type: 'text', text: '--- COMPACTION ---' }],
       })
     ).toBeNull();
+    expect(
+      extractGatewayHistoryEntry({
+        role: 'system',
+        content: [{ type: 'text', text: 'Reset' }],
+      })
+    ).toBeNull();
   });
 
   test('keeps user-visible system messages that mention compaction', () => {
-    expect(isInternalCompactionSystemText('Context compaction completed')).toBe(false);
+    expect(isInternalSessionBoundarySystemText('Context compaction completed')).toBe(false);
     expect(
       extractGatewayHistoryEntry({
         role: 'system',

@@ -75,6 +75,17 @@ test('display items retain an independent wrapper failure after a nested tool su
   expect(items.filter(item => item.type === 'tool_group')).toHaveLength(2);
 });
 
+test('display items hide internal session boundary labels', () => {
+  const items = buildDisplayItems([{
+    id: 'reset-boundary',
+    type: 'system',
+    content: 'Reset',
+    timestamp: 1,
+  }]);
+
+  expect(items).toEqual([]);
+});
+
 test('commentary messages participate in the execution trace', () => {
   expect(isActivityConsolidatedItem({
     type: 'assistant',

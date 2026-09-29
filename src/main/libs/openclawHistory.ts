@@ -1,4 +1,4 @@
-import { isInternalCompactionSystemText } from '../../common/coworkSystemMessages';
+import { isInternalSessionBoundarySystemText } from '../../common/coworkSystemMessages';
 import { isOpenClawBookkeepingModel } from '../../common/openclawModelMarkers';
 import {
   parseScheduledReminderPrompt,
@@ -318,7 +318,7 @@ export const extractGatewayHistoryEntry = (message: unknown): GatewayHistoryEntr
   if (shouldSuppressHeartbeatText(role, text)) {
     return null;
   }
-  if (role === 'system' && isInternalCompactionSystemText(text)) {
+  if (role === 'system' && isInternalSessionBoundarySystemText(text)) {
     return null;
   }
 

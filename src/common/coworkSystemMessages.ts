@@ -25,8 +25,12 @@ export const ContextCompactionStatus = {
 export type ContextCompactionStatus =
   typeof ContextCompactionStatus[keyof typeof ContextCompactionStatus];
 
-const INTERNAL_COMPACTION_SYSTEM_TEXT_RE = /^[\s`*_~"'()[\]{}<>.,!?;:=+\-]*compaction[\s`*_~"'()[\]{}<>.,!?;:=+\-]*$/i;
+const INTERNAL_SESSION_BOUNDARY_SYSTEM_TEXT_RE = /^[\s`*_~"'()[\]{}<>.,!?;:=+\-]*(?:compaction|reset)[\s`*_~"'()[\]{}<>.,!?;:=+\-]*$/i;
 
-export const isInternalCompactionSystemText = (text: string): boolean => {
-  return INTERNAL_COMPACTION_SYSTEM_TEXT_RE.test(text.trim());
+/** Returns true for engine bookkeeping labels projected as system text. */
+export const isInternalSessionBoundarySystemText = (text: string): boolean => {
+  return INTERNAL_SESSION_BOUNDARY_SYSTEM_TEXT_RE.test(text.trim());
 };
+
+/** @deprecated Use isInternalSessionBoundarySystemText instead. */
+export const isInternalCompactionSystemText = isInternalSessionBoundarySystemText;

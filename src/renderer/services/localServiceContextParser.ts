@@ -1,6 +1,6 @@
 import {
   CoworkSystemMessageKind,
-  isInternalCompactionSystemText,
+  isInternalSessionBoundarySystemText,
 } from '../../common/coworkSystemMessages';
 import {
   ShareDeploymentCandidateSource,
@@ -528,7 +528,7 @@ function isConversationBoundary(message: CoworkMessage): boolean {
   const kind = message.metadata?.kind;
   return kind === CoworkSystemMessageKind.ContextCompaction
     || kind === CoworkSystemMessageKind.ForkCompactionSummary
-    || (!kind && isInternalCompactionSystemText(message.content));
+    || (!kind && isInternalSessionBoundarySystemText(message.content));
 }
 
 export function parseLocalServiceArtifactsFromMessages(
