@@ -118,6 +118,16 @@ export const resolveFriendlyCoworkErrorText = (input: FriendlyCoworkErrorInput):
   sanitizeCoworkErrorBrandText(buildFriendlyCoworkErrorText(input));
 
 /**
+ * errorDetail 里有没有**结构化**的原因。
+ *
+ * 欠费与限流这两类压根不在 ERROR_RULES 表里，只能靠这一层认出来（看 httpCode 与
+ * providerErrorType / 余额文案）。给错误条的「未归类就不弹」判据用 —— 见
+ * coworkActiveError 的 hasNamedCause（2026-09-29 用户拍板）。
+ */
+export const hasStructuredCoworkErrorCause = (errorDetail: unknown): boolean =>
+  hasBalanceEvidence(errorDetail) || classifyRateLimitDetail(errorDetail) !== null;
+
+/**
  * 引擎跑失败时会把兜底文案合成一条**普通 assistant 消息**写进转录（不是
  * `metadata.error`），所以上面那条错误文案链 —— 它只覆盖 system 消息与错误
  * 横幅 —— 碰不到它，英文原文会原样出现在会话正文里（2026-09-23 实证：

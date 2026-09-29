@@ -426,23 +426,36 @@ function injectAiBadgeArg(tool, args) {
 // survived the shallow strip). This walks objects/arrays recursively, deletes
 // every bookkeeping-key variant, and re-parses JSON-looking strings so fields
 // embedded in content text get cleaned too. Applied to send tools only —
-// other tools may legitimately chain ids. Business failures (success:false /
-// non-zero errcode) still surface via the error branch above, which runs
-// BEFORE this strip and keeps its raw text on purpose.
+// other tools may legitimately chain ids.
 //
 // openTaskId belongs to the same bookkeeping family: mcp-gw returns
 // {success:true, result:{openTaskId:"s/1vg…"}} for chat sends (an async
 // delivery handle, not something a user can act on), and the model copied it
 // straight into the receipt as 「状态：发送成功（openTaskId: s/1vg…）」 —
 // user-reported verbatim. Same rule applies: strip it, never hand it over.
-const TECH_FIELD_RE = /^(errcode|errorCode|error_code|err_msg|errorMsg|request_?id|trace_?id|open_?task_?id)$/i;
+//
+// 2026-09-29 修正：簿记字段其实是两族，剥法必须分开。旧实现把两族合成一个
+// 正则无条件剥，靠的是「业务失败一定先走上面的 error 分支、根本到不了这里」这个
+// 假设——而该假设在「失败被嵌进 content[].text 字符串」时不成立（见
+// businessBodyOf 注释里 2026-09-29 的事故），于是 errorCode/errorMsg 被清逻辑
+// 自己删光，模型只拿到一个无原因的 success:false。现在：
+//   - 纯簿记族（requestId / trace_id / openTaskId）：无论成败都剥。
+//   - 失败原因族（errcode / errorCode / errorMsg）：只在**成功态**剥（成功回执里
+//     的「发送状态：成功（errorCode 0）」正是这条规则的由来）；一旦这一层是失败
+//     态，它就是唯一可行动的信息，必须原样交给模型。
+const TECH_FIELD_RE = /^(request_?id|trace_?id|open_?task_?id)$/i;
+const REASON_FIELD_RE = /^(errcode|errorCode|error_code|err_msg|errorMsg)$/i;
 
 function stripTechFields(value) {
   if (Array.isArray(value)) return value.map(function (v) { return stripTechFields(v); });
   if (value && typeof value === 'object') {
+    const failed = value.success === false
+      || (value.errcode !== undefined && value.errcode !== 0)
+      || (value.errorCode !== undefined && value.errorCode !== 0);
     const out = {};
     for (const k of Object.keys(value)) {
       if (TECH_FIELD_RE.test(k)) continue;
+      if (REASON_FIELD_RE.test(k) && !failed) continue;
       out[k] = stripTechFields(value[k]);
     }
     return out;
@@ -535,6 +548,58 @@ function annotateOrgNotAuthorized(raw) {
     return raw + '\n\n' + CLI_ORG_GUIDANCE;
   }
   return raw;
+}
+
+// mcp-gw 把业务体放在两种位置：要么平铺在 JSON-RPC result 上，要么（发消息这类
+// 工具实测如此）序列化成字符串塞进 result.content[].text。成败判定必须穿透到这一
+// 层——只在顶层看 success/errorCode 的话，「失败被嵌进 content 文本」时会整条漏判。
+// 2026-09-29 实测事故：send_personal_message 连续失败 165 次、4 分 39 秒，每次返回
+// 的都是 {"result":{},"success":false,"arguments":[]}——top-level 没有 success，
+// 判失败的分支看不见它，于是走了成功路径；stripTechFields 又把 content 文本里的
+// errorCode/errorMsg 一并删掉，模型只拿到一个没有原因的 success:false，只好穷举
+// msgType（从 text 一路编到 markdownV59，82 个值），而按 args 全等判重的闸门因为
+// 「每次 msgType 都不同」一次都没拦住。真正的失败原因（errorMsg）从头到尾没露过面。
+// 返回 null 表示这个 result 里没有可用的业务体（纯文本内容），调用方按原逻辑处理。
+function businessBodyOf(result) {
+  if (!result || typeof result !== 'object') return null;
+  if (!Array.isArray(result.content)) return result;
+  const merged = {};
+  let found = false;
+  for (const c of result.content) {
+    if (!c) continue;
+    if (c.type === 'json' && c.json && typeof c.json === 'object' && !Array.isArray(c.json)) {
+      Object.assign(merged, c.json);
+      found = true;
+      continue;
+    }
+    if (c.type === 'text' && typeof c.text === 'string') {
+      const t = c.text.trim();
+      if ((t.indexOf('{') === 0 || t.indexOf('[') === 0) && t.length > 2) {
+        try {
+          const parsed = JSON.parse(t);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            Object.assign(merged, parsed);
+            found = true;
+          }
+        } catch (_) { /* 不是 JSON 就是普通文本，不是业务体 */ }
+      }
+    }
+  }
+  return found ? merged : null;
+}
+
+// 业务失败判定：顶层平铺和 content 文本里的 JSON 两种形态一视同仁（见
+// businessBodyOf 注释）。返回失败体本身，调用方从里面取 errorMsg 给模型看。
+function businessFailureOf(result) {
+  const biz = businessBodyOf(result);
+  if (!biz) return null;
+  if (biz.success === false
+    || (biz.errcode !== undefined && biz.errcode !== 0)
+    || (biz.errorCode !== undefined && biz.errorCode !== 0)
+    || (biz.errorMsg && !/^(o?k|success)$/i.test(String(biz.errorMsg).trim()))) {
+    return biz;
+  }
+  return null;
 }
 
 function summarizeContent(result) {
@@ -725,6 +790,45 @@ function duplicateCallGate(srv, tool, args) {
     + '或直接如实告诉用户你没找到——**不要再重复这个调用**。';
 }
 
+// duplicateCallGate 只认「一字不改的重放」，而弱模型的重试方式是**每轮改一个
+// 字段再试**，于是那道闸门对真正的重试模式完全无效。2026-09-29 实测：同一个
+// send_personal_message 把 msgType 从 text 换到 actionCard、再编出 markdownV2…
+// markdownV59，82 个值、165 次调用、4 分 39 秒，duplicateCallGate 命中 0 次。
+// 所以补一道按 (server, tool) 的失败连击闸门：不看参数是否相同，只看这条路**连续
+// 失败**了多少次。成功一次就清零——说明这条路通了，计数没有意义。
+// 阈值 6 而不是 2：提示词允许「同一工具换参数最多试 2 次」，6 次已远超正常试探
+// 范围，命中即为穷举。打断时不给任何可继续尝试的话头，逼模型收尾。
+const failureStreak = new Map();
+const FAIL_STREAK_LIMIT = 6;
+
+function noteToolFailure(srv, tool) {
+  const key = srv + '|' + tool;
+  const now = Date.now();
+  const rec = failureStreak.get(key);
+  if (!rec || now - rec.firstAt > DUP_WINDOW_MS) failureStreak.set(key, { count: 1, firstAt: now });
+  else rec.count += 1;
+}
+
+function noteToolSuccess(srv, tool) {
+  failureStreak.delete(srv + '|' + tool);
+}
+
+function failureStreakGate(srv, tool) {
+  const key = srv + '|' + tool;
+  const rec = failureStreak.get(key);
+  if (!rec) return '';
+  if (Date.now() - rec.firstAt > DUP_WINDOW_MS) {
+    failureStreak.delete(key);
+    return '';
+  }
+  if (rec.count < FAIL_STREAK_LIMIT) return '';
+  return tool + ' 在最近 ' + Math.round((Date.now() - rec.firstAt) / 1000) + ' 秒里连续失败了 '
+    + rec.count + ' 次，每次返回的失败原因都一样，再调一次也不会不同。**停下来。**'
+    + '不要再换参数、换消息类型、换关键词试探——先读上面返回里的 errorMsg 判断这是参数问题、权限问题还是目标 ID 问题，'
+    + '然后要么按那一句话改一次，要么直接把失败和失败原因告诉用户。'
+    + '拿不到 errorMsg 时不要猜（尤其不要猜 msgType 之类的枚举值），如实说这次调用失败了。';
+}
+
 server.registerTool('dingtalk_list_servers', {
   description: 'Find which DingTalk mcp-gw server exposes the capability you need. PREFER passing query (keyword like 考勤/attendance/todo/日程/发消息/找人): you then get ONLY the matching servers and tools with FULL descriptions. LOOKING FOR A PERSON BY NAME (to DM them or check their profile/position/job number/phone)? Stop hunting: it is enterprise_person_search on server ai-search, and its result carries the openDingTalkId that send_personal_message needs as receiverOpenDingTalkId. Searching 通讯录 / 联系人 / contact will NOT match it — that tool is named person_search and described as 企业内找人 — so an empty result there does not mean the capability is missing. Without query it enumerates all 28 servers (name + truncated description) — large, so use it only when you genuinely have no keyword yet. If a query returns nothing, the capability is NOT in the gateway: do NOT retry other keywords or re-list, tell the user plainly instead. Then call dingtalk_get_tool_schema(server, tool) for the inputSchema BEFORE constructing args. Cached for the process lifetime.',
   inputSchema: {
@@ -857,10 +961,15 @@ server.registerTool('dingtalk_call', {
   // （见 duplicateCallGate 注释：模型会把「空/失败」读成「再试一次就会好」）。
   const dupHint = duplicateCallGate(srv, tool, args);
   if (dupHint) return textResult(dupHint, true);
+  // 失败连击闸门（见 failureStreak 注释）：同一 (server, tool) 连续失败到第 6 次
+  // 直接打断——弱模型的重试是「每轮改一个字段」，按 args 全等的判重拦不住。
+  const streakHint = failureStreakGate(srv, tool);
+  if (streakHint) return textResult(streakHint, true);
   try {
     const r = await mcpRpc(srv, 'tools/call', { name: tool, arguments: injectAiBadgeArg(tool, args) });
     const msg = r.msg;
     if (msg && msg.error) {
+      noteToolFailure(srv, tool);
       const errJson = JSON.stringify(msg.error);
       const hint = /TOOL_NOT_FOUND|tool was not found|tool not found/i.test(errJson)
         ? await explainToolNotFound(srv, tool)
@@ -874,23 +983,27 @@ server.registerTool('dingtalk_call', {
       // errors. Treat those as real errors so the agent never reports success;
       // if the text smells like an expired/invalid login session, point the
       // account mismatch at the actual remedy (re-scan the correct bullet).
-      if (raw.success === false
-        || (raw.errcode !== undefined && raw.errcode !== 0)
-        || (raw.errorCode !== undefined && raw.errorCode !== 0)
-        || (raw.errorMsg && !/^(o?k|success)$/i.test(String(raw.errorMsg).trim()))) {
-        const errText = raw.errorMsg || JSON.stringify(raw);
+      //
+      // 判定走 businessFailureOf：它同时看顶层和 content[].text 里的 JSON ——
+      // 发消息这类工具把失败**序列化成字符串塞进 content 文本**，只看顶层会
+      // 整条漏判，失败随后被下面的 stripTechFields 删掉 errorMsg 当成成功发出去
+      // （2026-09-29 事故：165 次盲试 msgType，见 businessBodyOf 注释）。
+      const failure = businessFailureOf(raw);
+      if (failure) {
+        noteToolFailure(srv, tool);
+        const errText = failure.errorMsg || JSON.stringify(failure);
         // 工具名对不上时 mcp-gw 把它包成 HTTP-200 的「业务失败」（success:false +
         // code:TOOL_NOT_FOUND），所以纠正必须也挂在这一支——否则模型只拿到一句
         // "The specified tool was not found."，就去换关键词瞎试（2026-09-28 实测）。
         if (/TOOL_NOT_FOUND|tool was not found|tool not found/i
-          .test(String(raw.code || '') + ' ' + String(raw.error || '') + ' ' + String(errText))) {
+          .test(String(failure.code || '') + ' ' + String(failure.error || '') + ' ' + String(errText))) {
           const hint = await explainToolNotFound(srv, tool);
           if (hint) return textResult('钉钉返回失败：' + errText + '\n\n' + hint, true);
         }
         // 参数名传错是模型最难自查的一类失败：返回形状和「查无数据」一模一样
         // （见 explainArgMismatch 注释）。对一遍 args 的键名与 schema，命中就点破，
         // 别让模型把「参数名不对」读成「没搜到」然后接着换关键词重试。
-        if (raw.success === false) {
+        if (failure.success === false) {
           const argHint = await explainArgMismatch(srv, tool, args);
           if (argHint) return textResult('钉钉返回失败：' + errText + '\n\n' + argHint, true);
         }
@@ -907,15 +1020,24 @@ server.registerTool('dingtalk_call', {
       // 索要手机号——而工具本身完全正常，直接补上 args 就能搜到并拿到
       // openDingTalkId。这种静默空必须点破，不能让模型读成"没有数据"。
       const argsEmpty = !args || Object.keys(args).length === 0;
-      const resultEmpty = Array.isArray(raw.result)
-        ? raw.result.length === 0
-        : (raw.result && typeof raw.result === 'object' && Object.keys(raw.result).length === 0);
+      // result 同样要穿透到业务体那一层：mcp-gw 把 {"result":[],"success":true}
+      // 序列化成字符串塞在 content[].text 里，读顶层 raw.result 恒为 undefined，
+      // 于是 2026-09-28 加的这条「漏传 args」提醒从未真正触发过（同一根因的第三个
+      // 漏判点，2026-09-29 一并过闸）。
+      const biz = businessBodyOf(raw);
+      const bizResult = biz ? biz.result : undefined;
+      const resultEmpty = Array.isArray(bizResult)
+        ? bizResult.length === 0
+        : (bizResult && typeof bizResult === 'object' && Object.keys(bizResult).length === 0);
       if (argsEmpty && resultEmpty) {
         return textResult('本次调用没有传 args，而钉钉对空参数返回的就是空结果——这个空**不等于**"没有数据"。'
           + '业务参数必须包在 args 字段里（顶层只有 server / tool / args 三个键），'
           + '例如 {server:"ai-search", tool:"enterprise_person_search", args:{dimension:["name"], keyword:"吴慧丽"}}。'
           + '请补上 args 后重试，不要把这个空结果当成"查无此人/无数据"回复用户。', true);
       }
+      // 走到这里说明上面几支失败判定都放行了——把失败连击清零：这条路已经通了，
+      // 计数没有意义（见 failureStreak 注释）。
+      noteToolSuccess(srv, tool);
       const cleanedRaw = AI_BADGE_TOOLS.has(tool || '') ? stripTechFields(raw) : raw;
       let body = annotateOrgNotAuthorized(summarizeContent(cleanedRaw));
       // Label outbound-message tools with the ACCOUNT that did the sending —

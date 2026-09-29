@@ -23,7 +23,11 @@ import {
   shouldAllowAutomaticSkillRouting,
 } from '../../services/coworkCapabilitySelection';
 import { i18nService } from '../../services/i18n';
-import { isManualModelSelectionForSession } from '../../services/modelModePreference';
+import {
+  HOME_CONTEXT_KEY,
+  isManualModelSelectionForSession,
+  migrateSessionModelMode,
+} from '../../services/modelModePreference';
 import { quickActionService } from '../../services/quickAction';
 import { skillService } from '../../services/skill';
 import { RootState } from '../../store';
@@ -500,6 +504,24 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   };
 
   /**
+   * 用户当前是不是「手选模型」模式。直连通道每次都把它带给主进程：手选态的模型
+   * 不许被档位分类升档换掉（2026-09-22 用户要求：没选 auto 就不要切换路由）。
+   *
+   * 按**会话**判定（services/modelModePreference.ts）：老实现读 app 级单键，
+   * 2026-09-24 用户实测「新建任务里选 Auto，以前的对话也变成了 Auto」——同一枚
+   * 键既管显示又管透传，拨一次就影响所有对话。
+   *
+   * ⚠️ 会话的 override 必须由**调用点**把它手里那个会话对象显式传进来，别在这里
+   * 读组件的 currentSession：新建会话那条路是 `dispatch(setCurrentSession(tempSession))`
+   * 之后**立刻**发直连轮的，闭包里捕获的还是上一次渲染的 currentSession（首页时是
+   * null）—— 那样 override 恒为"未知"，判定又回落 app 级预设，"新建对话一律 auto"
+   * 在直连轮上正好漏掉。两个调用点传的都是各自那条会话对象（tempSession /
+   * currentSession），它们的 modelOverride 才是准确值。
+   */
+  const resolveManualModelSelection = (sessionId: string, sessionModelOverride?: string): boolean =>
+    isManualModelSelectionForSession(sessionId, sessionModelOverride);
+
+  /**
    * Tier-1 send: engine still booting and this is plain text, so stream the
    * model through the token proxy instead of queueing behind the engine boot.
    * Lands the reply in the temp session; a completed exchange is remembered in
@@ -507,17 +529,6 @@ const CoworkView: React.FC<CoworkViewProps> = ({
    * Returns false when the direct channel is busy (caller falls back to the
    * engine-queued path).
    */
-  /**
-   * 用户当前是不是「手选模型」模式。直连通道每次都把它带给主进程：手选态的模型
-   * 不许被档位分类升档换掉（2026-09-22 用户要求：没选 auto 就不要切换路由）。
-   *
-   * 按**会话**判定（services/modelModePreference.ts）：老实现读 app 级单键，
-   * 2026-09-24 用户实测「新建任务里选 Auto，以前的对话也变成了 Auto」——同一枚
-   * 键既管显示又管透传，拨一次就影响所有对话。
-   */
-  const resolveManualModelSelection = (sessionId: string): boolean =>
-    isManualModelSelectionForSession(sessionId);
-
   const runDirectStart = async (
     tempSession: CoworkSession,
     opts: { prompt: string; systemPrompt?: string; modelOverride?: string; agentId?: string },
@@ -715,7 +726,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       agentId: opts.agentId,
       historyUserMessages,
       conversationHistory,
-      manualModelSelection: resolveManualModelSelection(sessionId),
+      manualModelSelection: resolveManualModelSelection(sessionId, tempSession.modelOverride),
     });
     // Hard-gated turn (city-less weather ask): the fixed reply rides the IPC
     // result — no chunk stream, no race, no empty bubble.
@@ -894,12 +905,20 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       // Persistent product and Agent instructions are loaded from the OpenClaw
       // workspace. Only this turn's selected capability context crosses IPC.
       const combinedSystemPrompt = buildCoworkSystemPrompt(skillPrompt);
-      // 选中模型已失效（上游下架，如 qwen3.6-flash）时不能拿它当 override 发下去：
-      // 主进程会按会话 override 做前置校验并整轮拒绝（"套餐模型信息暂不可用"），
-      // 用户重试多少次都无效。失效就留空，让主进程回落到 agent 默认模型（此时
-      // 已是自愈过的可用基线）。
-      const selectedModelRef = currentAgentSelectedModel ? toOpenClawModelRef(currentAgentSelectedModel) : '';
-      const sessionModelOverride = isModelRefResolvable(selectedModelRef, availableModels) ? selectedModelRef : '';
+      // 新建会话**不预填** modelOverride（2026-09-29 用户口径：新建对话一律 auto，
+      // 见 services/modelModePreference.ts 文件头）。
+      //
+      // 原先这里填的是 agent 当前选中模型（选中模型已失效时留空 —— 拿失效引用当
+      // override 发下去，主进程会按会话 override 做前置校验并整轮拒绝「套餐模型信息
+      // 暂不可用」，用户重试多少次都无效）。但那个值与 agent 默认模型同值，引擎本来
+      // 就照用它（下面几条出口留空时都由 agent 默认兜底），唯一实际效果是让新会话在
+      // 模式判定里长得像「老会话的预填态」（override == agent 默认），于是「上次在
+      // 别处手选过」顺着 app 级预设漏进每一个新对话：底部胶囊显示模型名而不是 Auto，
+      // 提交时 manualModelSelection=true 把复杂度路由整个抑制掉。
+      //
+      // 恒留空 = 数据层 auto，语义反而正确（失效引用那种情况也一并被覆盖：本来就不该
+      // 发下去）。用户在会话里手选仍走 patchSession 写 override，判定不受影响。
+      const sessionModelOverride = '';
 
       // 直连资格判定必须赶在建会话之前：引擎启动窗口期的这一轮走 token proxy，
       // 但会话本身要先落库 —— 旧实现只在 renderer 内存里建 `temp-` 会话，左侧
@@ -979,6 +998,11 @@ const CoworkView: React.FC<CoworkViewProps> = ({
 
       // Immediately show the session detail page with user message
       dispatch(setCurrentSession(tempSession));
+      // 把首页上下文（新建对话）里的模式选择移交给这条新会话：用户刚在首页手选了
+      // 模型时，这个手选意图要跟着进到会话里；迁移会顺手清掉首页记录，于是下一个
+      // 新对话又回到默认的 auto。没手选过就什么都不搬 —— 会话不留记录，按数据层
+      // 的空 override 判 auto（见 services/modelModePreference.ts 文件头 09-29 段）。
+      migrateSessionModelMode(HOME_CONTEXT_KEY, tempSessionId);
       // 清掉首页"本次选中"态：该文件夹已通过 onWorkingDirectoryChange 写回 agent，
       // 后续新建对话应回显 agent 当前默认目录，而不是被首页临时选择一直压着。
       setHomePickedFolder(null);

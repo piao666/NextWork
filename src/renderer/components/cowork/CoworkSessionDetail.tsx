@@ -4944,10 +4944,17 @@ if (isAgentBrowserPreviewTabOpen) {
     // resolveOpenClawModelRef 一定返回 null（见 utils/openclawModelRef 的
     // launch-noise 说明），于是模型好端端的就弹卡片。判据已删 —— warning 一律由
     // 转录里本轮落下的报错消息驱动（resolveActiveCoworkError）。
-    const resolved = resolveActiveCoworkError(messages, currentSession?.status);
+    // 2026-09-29：不再传 sessionStatus —— resolveActiveCoworkError 里那条「会话停在
+    // error + 尾部挂着一条没人回的用户消息就弹兜底报错」的出口已被用户拍板删除（纯靠
+    // 状态硬造，会把「其实已经干完了」的轮次也报成失败）。所以下面 useMemo 的依赖里
+    // 也一并去掉了 currentSession?.status：它不再影响这条 warning 的算路。
+    // 2026-09-29 补：sessionId 只喂给「错误条没弹」那条日志（用户要求方便下次报错
+    // 回收、快速定位），不参与判断。所以依赖里加上 currentSession?.id —— 它是会话
+    // 自身的标识，一个会话内不变，不会引起多余重算。
+    const resolved = resolveActiveCoworkError(messages, { sessionId: currentSession?.id });
     if (resolved && resolved.messageId === dismissedErrorMessageId) return null;
     return resolved;
-  }, [currentSession?.status, dismissedErrorMessageId, messages]);
+  }, [currentSession?.id, dismissedErrorMessageId, messages]);
   // 对话流里要被错误条收掉的那些错误消息（尾部连着挂的一组，不止一条），查表用。
   // 除了当前错误条接管的那组，还包括点过重试、错误条已经收掉的那些组（见
   // dismissedErrorGroupIds）—— 重试期间对话里不该再挂着上一轮的报错卡片。

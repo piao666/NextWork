@@ -8700,6 +8700,34 @@ this.logAssistantModelLabel(
         fallbackModelRef = '';
       }
     }
+    // 2026-09-29 已知问题（用户反馈包 25de0e0b，暂未改，等定方向）：这条 turn 的
+    // errorDetail 落库后**只剩两行** ——
+    //   {"model":"deepseek-v4-pro-0813","rawErrorMessage":"LLM request failed."}
+    // 服务商、HTTP 状态码、failoverReason、providerRuntimeFailureKind 一个都没有，
+    // 用户展开「技术详情」等于什么都没看到，而这正是他排查时唯一能拿的东西。
+    //
+    // 两层原因，都不是本函数能修的：
+    //   1. 引擎发来的 metadata 里**就只有 model**
+    //      （normalizeOpenClawSafeRuntimeErrorMetadata 保留了 13 个字段，不是这里
+    //      过滤掉的 —— 它没丢东西，是上游本来就没给）。
+    //      2026-09-29 补充实证：这是「原始错误被吞掉」的结果，不是丢字段 ——
+    //      引擎 formatUserFacingAssistantErrorText 对**未被任何规则归类**的错误
+    //      （rawPassthrough && !schemaFriendlyError）刻意回落到 GENERIC
+    //      "LLM request failed."；而 failoverReason / httpCode / provider 本来就由
+    //      同一段 raw 反推，这段 raw 恰无特征，于是全空。抑制是**有意**的：原文会
+    //      流向 IM 渠道，embedded-agent-subscribe.handlers.lifecycle.test.ts:234
+    //      用 SECRET_CANARY 断言其不得外泄，所以**不能简单把原文放回**（已试并否决）。
+    //      完整定位与可行方向见 docs/error/2026-09-29-收尾轮失败吞掉原始错误.md
+    //   2. 本该兜底的 fallbackModelRef 这次也空：它同时来自 turn.model 与
+    //      resolveCurrentModelForSession，两个都没给出 `provider/model` 形态的引用，
+    //      于是 buildOpenClawRuntimeErrorDetail 里 provider 无来源，连带
+    //      providerDisplayName / modelSource 一起缺失。
+    //      待查「为什么空」——落到这条出口时 turn 是否已被 cleanup、还是
+    //      resolveCurrentModelForSession 当场返回了空串，两者都还没实证。
+    //
+    // 未改的理由：把 provider 补全只是让详情多一行，改变不了「引擎没给原因」这个
+    // 事实；真正缺的信息（上游 HTTP 码、引擎的 failover 归类）在引擎侧，本仓补不出来。
+    // 先记录，别在这里硬编一个看起来像原因的值。
 
     // 翻案之后，技术摘要（错误条副标题那行 `模型 | 错误描述`）也要跟着换成
     // **上游那句原文** —— 只改主文案会留下这个现场（2026-09-28 15:59 用户截图）：
@@ -8727,10 +8755,50 @@ this.logAssistantModelLabel(
       if (rejected) detailRawErrorMessage = rejected.message.slice(0, 300);
     }
 
-    return buildOpenClawRuntimeErrorDetail(detailRawErrorMessage, displayMessage, metadata, {
+    const errorDetail = buildOpenClawRuntimeErrorDetail(detailRawErrorMessage, displayMessage, metadata, {
       fallbackModelRef: fallbackModelRef || undefined,
       resolveModelSource: resolveModelSourceForOpenClawProvider,
     });
+
+    // 2026-09-29 用户要求「加个日志，方便下次报错信息回收，快速定位」。
+    //
+    // 为什么落在这里：本函数是 turn 失败**落库的唯一汇聚点** —— 上面 4 处调用
+    // （11587 / 12889 / 13316 / 14396，覆盖 chat 终态、incomplete-turn、cron、
+    // resume 各条路）全都经过它，一处打点即全覆盖，不会有哪条路径漏记。
+    //
+    // 收什么：这一次失败**手里到底有什么**。上面那段注释记的「errorDetail 只剩
+    // model + rawErrorMessage」在用户反馈包里只能从技术详情反推，日志里没有痕迹；
+    // 补上后下次回收就能直接对出：
+    //   - raw：引擎原文（是不是被安全策略吞成了 GENERIC "LLM request failed."）；
+    //   - display：我们自己归类出来的文案（哪条规则命中的）；
+    //   - metadata：引擎发来的原始字段（failoverReason / httpCode / provider 到底
+    //     有没有 —— 这是判「引擎没给」还是「我们丢了」的唯一凭据）；
+    //   - fallbackModelRef：上面 §2 那个「待查为什么空」的悬案，日志能就地取证；
+    //   - detail：最后真正落库的东西，也就是用户点开「技术详情」看到的那几行。
+    //
+    // 级别 warn（不是 log）：这是失败路径，warn 在日志文件里必然落盘（实测
+    // main-YYYY-MM-DD.log 连 debug 都收），而它本来就是排查入口。
+    // 频率 = 每次 turn 失败一次，不会刷屏。
+    const serializeForLog = (value: unknown): string => {
+      try {
+        return JSON.stringify(value) ?? 'null';
+      } catch {
+        return '<unserializable>';
+      }
+    };
+    console.warn(
+      '[OpenClawRuntime] turn error detail'
+      + ` | session=${sessionId}`
+      + ` | runId=${turn?.runId ?? 'none'}`
+      + ` | model=${turn?.model ?? 'none'}`
+      + ` | fallbackModelRef=${fallbackModelRef || 'none'}`
+      + ` | display="${displayMessage}"`
+      + ` | raw="${rawErrorMessage}"`
+      + ` | metadata=${serializeForLog(metadata ?? null)}`
+      + ` | detail=${serializeForLog(errorDetail ?? null)}`,
+    );
+
+    return errorDetail;
   }
 
   /**

@@ -214,8 +214,17 @@ browserCredentialApprovalHeader: '保存的登录信息',
       '模型流式响应格式异常：模型服务返回了空的 SSE data 帧。请稍后重试，或检查当前模型代理配置。',
     coworkErrorModelStreamOnlyEmptySseData:
       '模型流式响应一直为空：模型服务连续返回空的 SSE data 帧。请稍后重试，或检查当前模型代理配置。',
-    coworkErrorUnknown: '任务执行出错，请重试。如果问题持续出现，请检查模型配置。',
-    coworkErrorModelRequestFailed: '模型请求失败，请重试。如果问题持续出现，请查看技术详情或检查模型配置。',
+    // 2026-09-29 与 renderer 对齐（那边 0928 已改）。原先尾句是「请检查模型配置」，
+    // 而这两条都是**未归类**的兜底：原因可能是网络、引擎、超时，跟模型配置未必有关，
+    // 用户照着查完全是白费功夫。改成引导他做当下能做的两件事：再试一次 / 展开技术详情。
+    // 归到这两条的错误一定可重试（动作判定见 coworkActiveError），所以「重试」是准的。
+    //
+    // 两边必须同文案：这条 system 消息是**主进程**写的（buildTurnErrorDetail → t()，
+    // 见 openclawRuntimeAdapter），而错误条是渲染进程渲染的 —— 不一致时同一次失败
+    // 会在两个位置说成两句话。2026-09-29 用户反馈的「模型请求失败」包即为实证：
+    // 落库的 system 消息是这里的旧文案，界面上已经是 renderer 的新文案。
+    coworkErrorUnknown: '任务执行出错。可以点「重试」把这条消息再发一次；如果反复失败，展开「技术详情」看看具体原因。',
+    coworkErrorModelRequestFailed: '模型请求失败。可以点「重试」把这条消息再发一次；如果反复失败，展开「技术详情」看看具体原因。',
     // 引擎判「这一跑没有产出可见回复」（incomplete turn）。刻意不说「检查模型配置」：
     // 这不是模型配置问题，用户该做的只是回复「继续」或把问题重发。
     coworkErrorModelNoVisibleReply: '模型这一轮没有生成回复（思考已完成，但没有输出内容）。可以直接回复「继续」，或把问题重新发一次。',
@@ -669,10 +678,14 @@ browserCredentialApprovalHeader: 'Saved login',
       'Model stream format error: the model service returned an empty SSE data frame. Please retry later or check the current model proxy configuration.',
     coworkErrorModelStreamOnlyEmptySseData:
       'Model stream stayed empty: the model service kept returning empty SSE data frames. Please retry later or check the current model proxy configuration.',
+    // Mirrors the Chinese entries above and the renderer copy (changed there on
+    // 2026-09-28). The old "check your model configuration" tail sent users down a
+    // path unrelated to most failures landing here, and the main process (which
+    // writes the system message) must read the same as the renderer banner.
     coworkErrorUnknown:
-      'Task failed due to an unexpected error. Please retry. If the issue persists, check your model configuration.',
+      'The task failed. Tap "Retry" to send that message again; if it keeps failing, expand "Technical details" to see the cause.',
     coworkErrorModelRequestFailed:
-      'Model request failed. Please retry. If the issue persists, review the technical details or check your model configuration.',
+      'The model request failed. Tap "Retry" to send that message again; if it keeps failing, expand "Technical details" to see the cause.',
     coworkErrorModelNoVisibleReply:
       'The model finished thinking but produced no reply. Reply "continue" or resend your question to try again.',
     coworkErrorToolLoopBlocked: 'The model repeatedly called the same tool, so the task was stopped to prevent a loop. Retry or rephrase the request.',

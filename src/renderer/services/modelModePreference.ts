@@ -25,13 +25,60 @@
  * model_override 明明还写着 qwen3.6-flash（见 pinSessionModelModeIfAbsent）。
  * 同理，写用户意图的入口也只该由「用户拨开关/点模型」触发 —— 系统自愈绝不能
  * 走 applyModelModePreference（见 CoworkPromptInput 的 restoreAutoModelMode）。
+ *
+ * ## 2026-09-29：新建对话一律 auto（用户口径）
+ *
+ * 用户原话「新建对话的时候默认是 auto 模式」。原实现把 app 级键当「下一个新建
+ * 对话继承什么模式」的预设，于是用户在**任意一处**手选过模型之后，**每一个**新建
+ * 对话都继承手选：底部胶囊显示模型名而不是 Auto，提交时 manualModelSelection 还是
+ * true —— 复杂度路由在新对话里被整个抑制掉。
+ *
+ * 现在「新建对话上下文」有自己的记录（HOME_CONTEXT_KEY，与草稿的 '__home__'
+ * 同一字面量）：
+ * - 新建对话只读它，没有记录就是默认的 auto；用户在这个上下文里当场手选才写它。
+ * - 回到首页（coworkService.clearSession）清掉它 —— 手选只对那一次新建上下文有效。
+ * - 新建会话发第一条消息时把记录移交给新会话（CoworkView.handleStartSession 的
+ *   migrateSessionModelMode），于是「首页手选 → 发消息」仍然延续手选。
+ *
+ * app 级键**保留**（写入语义另有变化，见下一段）：它现在只服务「会话没有自己的记录、
+ * override 又恰好等于 agent 默认」那种预填态的兜底（resolveManualModelMode 的最后
+ * 一条），0928 的恢复动作（在新建任务里手选一次即救回那批历史会话）依赖它。
+ *
+ * 配套（缺一不可）：新建会话不再预填 modelOverride（CoworkView.handleStartSession）。
+ * 预填值与 agent 默认同值、引擎本来就照用它，唯一实际效果是让新会话在老会话的判据
+ * 里「同形」（override == agent 默认），把上面那条兜底也套到新对话头上 —— 表现就是
+ * 发完第一条消息界面由 Auto 跳成模型名。
+ *
+ * ## 2026-09-29 之二：app 级键只置位、不再清除（补上 0928 病灶的另一半）
+ *
+ * app 级键原先用 removeItem 表达 auto，于是"用户选了 auto"与"从来没选过"不可区分
+ * —— 0928 那三条里当时只堵住了系统自愈那一路（`restoreAutoModelMode` 带
+ * persist:false），用户**手拨**这一路还开着：任何一次「在某个对话里拨回 auto」都会
+ * 把它抹掉，那批「没有会话记录 + override == agent 默认」的老会话随即整片翻成 auto，
+ * 而拨开关的人本意只是这一个对话改回 auto（原话「我不要影响到其他对话」）。
+ *
+ * 现在写入口只在手选时置 '1'，永不 removeItem —— 这枚键退化成单向前进的历史标记，
+ * 回答的是"用户曾经手选过吗"这个历史问题，而"后来选了 auto"并不会让这个历史变成
+ * "没选过"。会话级记录的优先级更高，用户想回 auto 随时盖得住，"清不掉"不会带来
+ * 回不去的问题。
  */
 export type ModelModePreference = 'auto' | 'manual';
 
-/** app 级：新建任务上下文的预设值。沿用旧键，旧值 '1' = 手选。 */
+/**
+ * app 级：**只**用于「老会话没有自己的记录、override 又恰好等于 agent 默认」那种
+ * 预填态的兜底判定（见 resolveManualModelMode 最后一条）。不再当「新建对话的预设」，
+ * 见文件头 09-29 段。沿用旧键：'1' = 用户曾手选过，而且**只会被写下、不会被删掉**
+ * （见 markUserPickedModelOnce）。
+ */
 const APP_PREFERENCE_KEY = 'cowork.manualModelMode';
 /** 会话级：sessionId → 模式，一张表存全部会话，便于迁移与将来清理。 */
 const SESSION_PREFERENCE_KEY = 'cowork.manualModelMode.bySession';
+/**
+ * 首页 / 新建对话上下文（还没有 sessionId）在这张表里的 id。刻意与草稿的
+ * `draftKey`（CoworkPromptInput 的 `sessionId || '__home__'`）用同一字面量：
+ * 两者的"上下文"定义本来就该是同一个。
+ */
+export const HOME_CONTEXT_KEY = '__home__';
 
 function readAppPreference(): ModelModePreference {
   try {
@@ -42,15 +89,23 @@ function readAppPreference(): ModelModePreference {
   }
 }
 
-function writeAppPreference(mode: ModelModePreference): void {
+/**
+ * 记下「用户手选过模型」这个全局事实：**只置位，没有反向操作**。
+ *
+ * 原先是 `writeAppPreference(mode)`，写 auto 用 removeItem —— 于是"用户选了 auto"
+ * 与"从来没选过"在数据层不可区分，**任何一次「在某个对话里拨回 auto」都会把它抹掉**，
+ * 那批「没有会话记录 + override == agent 默认」的老会话随即整片翻成 auto，而拨开关
+ * 的人本意只是这一个对话改回 auto（0928 病灶的另一半，见文件头）。
+ *
+ * 现在退化为单调的历史标记：它回答的是"用户曾经手选过吗"，这个事实不会因为后来
+ * 选了 auto 而变成"没选过"。会话级记录（写 sessionId 或 HOME_CONTEXT_KEY）优先级
+ * 更高，随时盖得住它，所以不清除不会让用户「回不去 auto」。
+ */
+function markUserPickedModelOnce(): void {
   try {
-    if (mode === 'manual') {
-      window.localStorage.setItem(APP_PREFERENCE_KEY, '1');
-    } else {
-      window.localStorage.removeItem(APP_PREFERENCE_KEY);
-    }
+    window.localStorage.setItem(APP_PREFERENCE_KEY, '1');
   } catch {
-    // 同上：退化为内存态由调用方的 useState 承担。
+    // localStorage 不可用（隐私模式等）：退化为内存态由调用方的 useState 承担。
   }
 }
 
@@ -95,7 +150,11 @@ export function writeSessionModelMode(sessionId: string, mode: ModelModePreferen
   writeSessionPreferenceMap(map);
 }
 
-/** temp- 会话拿到真实 id 后把记录搬过去，免得模式在首条消息后"重置"。 */
+/**
+ * 把模式记录从一枚 id 搬到另一枚（搬完删掉旧的）。两个用途：temp- 会话拿到真实 id
+ * 后搬过去，免得模式在首条消息后"重置"；新建对话发第一条消息时把 HOME_CONTEXT_KEY
+ * 上的记录搬给新会话，让「首页手选 → 发消息」延续手选意图（见文件头 09-29 段）。
+ */
 export function migrateSessionModelMode(fromSessionId?: string | null, toSessionId?: string | null): void {
   const from = fromSessionId?.trim() ?? '';
   const to = toSessionId?.trim() ?? '';
@@ -134,14 +193,17 @@ export function resolveManualModelMode(options: {
   isSameModelRef?: (a: string, b: string) => boolean;
 }): boolean {
   const sid = options.sessionId?.trim() ?? '';
-  if (!sid) return readAppPreference() === 'manual';
+  // 新建对话（首页大输入框，还没有会话）：只看它自己的记录，没有就是 auto ——
+  // 用户上一次在别处手选过什么，不该漏进一个全新的对话（见文件头 09-29 段）。
+  if (!sid) return readSessionModelMode(HOME_CONTEXT_KEY) === 'manual';
 
   const stored = readSessionModelMode(sid);
   if (stored) return stored === 'manual';
 
   const override = options.sessionModelOverride?.trim() ?? '';
   if (!override) {
-    // 会话根本没有 override（老数据、IM 渠道等）：数据层就是 auto。
+    // 会话根本没有 override：数据层就是 auto。老数据、IM 渠道是这条，新建会话
+    // （09-29 起不再预填 override）也是这条。
     return false;
   }
   const agentDefault = options.agentDefaultModel?.trim() ?? '';
@@ -155,8 +217,10 @@ export function resolveManualModelMode(options: {
     : override === agentDefault;
   // override ≠ agent 默认 = 用户真手选过（引擎侧 isSessionModelUserPicked 同规则）。
   if (!sameAsAgentDefault) return true;
-  // override 恰好等于 agent 默认 = 新建会话时的预填（或首页手选后建的会话）：
-  // 听「新建任务」上下文的预设值。
+  // override 恰好等于 agent 默认 = 历史遗留的预填态：0928 那批会话当年就是被 UI
+  // 「手选即改写 agent 默认模型」写成的这个形状，"用户手选过"与"新建时预填"在数据层
+  // 完全同形，只能靠 app 级预设区分。2026-09-29 起新建会话不再预填 override，所以
+  // 走到这里的只可能是老会话。
   return readAppPreference() === 'manual';
 }
 
@@ -175,25 +239,59 @@ export function pinSessionModelModeIfAbsent(sessionId?: string | null, mode?: Mo
 }
 
 /**
- * 写模式偏好：有会话写该会话的记录，没有会话（新建任务/首页）只写预设值。
- * 两头都会顺带更新 app 级预设 —— 用户这次表达的模式意图，下一个新建对话继承。
+ * 写模式偏好：有会话写该会话的记录，没有会话（新建任务/首页）写 HOME_CONTEXT_KEY
+ * 的记录。
+ *
+ * app 级键只在手选时置位（拨回 auto 不动它）：它**不再**代表「下一个新建对话继承
+ * 什么模式」（那是 09-29 之前的语义，也是"新建对话都是非 auto"的病根），也不再被
+ * 清除 —— 现在只服务老会话预填态的兜底判定，见文件头。
  */
 export function applyModelModePreference(sessionId: string | undefined | null, manual: boolean): void {
   const mode: ModelModePreference = manual ? 'manual' : 'auto';
-  writeAppPreference(mode);
+  // 只在手选时碰 app 级键：它记的是"用户曾经手选过"这个**全局事实**，只置位、不清除。
+  // 拨回 auto 是**当前这个上下文**的意图，由下面的会话记录承担 —— 若在这里把它抹掉，
+  // 那批「没有会话记录 + override == agent 默认」的老会话会跟着整片翻成 auto（0928
+  // 病灶的另一半），而拨开关的人本意只是这一个对话改回 auto（见 markUserPickedModelOnce）。
+  if (manual) markUserPickedModelOnce();
   const sid = sessionId?.trim() ?? '';
-  if (sid) writeSessionModelMode(sid, mode);
+  // 没有 sessionId = 首页/新建对话上下文：记在 HOME_CONTEXT_KEY 上。只写这里而不是
+  // 只写 app 级，是为了让这次手选只对**这一个**新建上下文有效，不漏给每一个新对话。
+  writeSessionModelMode(sid || HOME_CONTEXT_KEY, mode);
+}
+
+/**
+ * 「已有会话，但会话数据还没挂到本地」时的过渡猜法。
+ *
+ * 此时 override 读不到，`resolveManualModelMode` 会判成 auto —— 一个手选过的老会话
+ * 打开瞬间就会先显示 Auto 再跳回模型名。用 app 级预设兜这一下：用户手选过就先按
+ * 手选显示，数据到位后 effect 会重算成真实值。
+ *
+ * ⚠️ 只在 sessionId **非空**时用它（某个老会话正在加载）。新建对话上下文没有这个
+ * 问题，那边直接按 HOME_CONTEXT_KEY 判 —— 拿 app 预设去兜新建对话，正是「上次手选
+ * 过就漏给每一个新对话」的老毛病。
+ */
+export function resolveManualModelModeBeforeSessionLoad(): boolean {
+  return readAppPreference() === 'manual';
 }
 
 /**
  * 提交时带给主进程的 `manualModelSelection`（手选态下主进程不做 auto failover /
- * 复杂度路由换模型）。会话有记录按记录；没有记录（会话刚建、还没被 UI 打开过）
- * 沿用 app 级预设，与旧行为一致。
+ * 复杂度路由换模型）。会话有记录按记录；没有记录时看数据层事实：
+ * - `sessionModelOverride` 是**空串** = 数据层就是 auto（新建会话即此态，09-29 起
+ *   不再预填 override）→ false。这里**绝不能**拿 app 级预设兜底，否则"上次在别处
+ *   手选过"会让每个新对话的首条消息都被当成手选，复杂度路由整个失效。
+ * - `sessionModelOverride` 是 **undefined** = 调用方压根拿不到这个会话（不认识这个
+ *   id），override 未知 → 保持旧行为回落 app 级预设，别把一个看不清的手选会话误降。
+ * - override 非空（老会话的预填态）→ 也回落 app 级预设，与旧行为一致。
  */
-export function isManualModelSelectionForSession(sessionId?: string | null): boolean {
+export function isManualModelSelectionForSession(
+  sessionId?: string | null,
+  sessionModelOverride?: string | null,
+): boolean {
   const sid = sessionId?.trim() ?? '';
-  if (!sid) return readAppPreference() === 'manual';
+  if (!sid) return readSessionModelMode(HOME_CONTEXT_KEY) === 'manual';
   const stored = readSessionModelMode(sid);
   if (stored) return stored === 'manual';
+  if (sessionModelOverride !== undefined && !(sessionModelOverride?.trim() ?? '')) return false;
   return readAppPreference() === 'manual';
 }

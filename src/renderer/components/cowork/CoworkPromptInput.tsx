@@ -72,6 +72,7 @@ import {
   migrateSessionModelMode,
   pinSessionModelModeIfAbsent,
   resolveManualModelMode,
+  resolveManualModelModeBeforeSessionLoad,
 } from '../../services/modelModePreference';
 import { getOnboardingErrorCode, reportOnboardingAction } from '../../services/onboardingAnalytics';
 import { resolveInstalledSkillNameSync, resolveLocalizedText } from '../../services/skill';
@@ -1357,8 +1358,13 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   // 选完外面按钮显示模型名）。数据层手选 = override ≠ agent 默认（持久）。
   //
   // 模式偏好按**会话**归属（services/modelModePreference.ts）：拨一次开关只写
-  // 当前会话 + 新建任务预设，别的对话一概不动。原先是 app 级单键，2026-09-24
-  // 用户实测「新建任务里选 Auto，以前的对话也变成了 Auto」就是它，见该文件头。
+  // 当前会话的记录，别的对话一概不动。原先是 app 级单键，2026-09-24 用户实测
+  // 「新建任务里选 Auto，以前的对话也变成了 Auto」就是它，见该文件头。
+  //
+  // 2026-09-29 起新建对话一律 auto：没有 sessionId 时这条偏好写在 HOME_CONTEXT_KEY
+  // 上（与草稿的 '__home__' 同一格），而不是 app 级键 —— 用户上一次在别处手选过
+  // 什么，不再漏给下一个新对话。app 级键降级成「老会话预填态」的兜底，见该文件头。
+  //
   // 注意引擎侧 isSessionModelUserPicked 仍看数据层 override，这里管的是开关/
   // 按钮的显示态与提交时带给主进程的 manualModelSelection。
   const resolveModeForCurrentContext = (): boolean => (sessionLoaded
@@ -1368,19 +1374,25 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       agentDefaultModel: agentDefaultModelRef,
       isSameModelRef: isSameModelRefRef.current,
     })
-    // 会话数据还没到位：先按「新建任务」上下文的预设显示，别把"没加载"当成
-    // "这个对话没有手选"（老会话会闪一下 auto）。
-    : resolveManualModelMode({}));
+    // 会话数据还没到位：有 sessionId = 某个已有会话正在加载，override 还读不到，
+    // 先用 app 级预设猜一下（否则手选过的老会话会闪一下 auto，数据到位再跳回来）；
+    // 没有 sessionId = 新建对话上下文，按它自己的记录判，没有就是 auto
+    // （2026-09-29 用户口径：新建对话一律 auto，见 modelModePreference.ts 文件头）。
+    : sessionId
+      ? resolveManualModelModeBeforeSessionLoad()
+      : resolveManualModelMode({}));
   const [manualModelMode, setManualModelModeState] = useState(resolveModeForCurrentContext);
   /**
    * 翻转模式开关/按钮的显示态，并按需落到「用户意图」的持久化里。
    *
    * persist=false 只给系统自愈用（restoreAutoModelMode 的 background 路径）：
-   * applyModelModePreference 是「用户想要什么」的落笔（会话记录 + 新建任务预设），
-   * 而自愈是系统行为。让它写这一笔，后果是**静默抹掉用户的手选**：预设键被
-   * removeItem 后，"用户选了 auto" 与 "从来没选过" 变得不可区分，所有
-   * override == agent 默认的会话整片翻成 auto（2026-09-28 用户实测的"重新登录
-   * 上来都是 auto"）。手点开关那两条路径照旧持久化（见 handleToggleAutoModelMode）。
+   * applyModelModePreference 是「用户想要什么」的落笔（会话记录，没有会话时记到
+   * HOME_CONTEXT_KEY），而自愈是系统行为。让它写这一笔，后果是**把 auto 固化到那个
+   * 会话的记录上** —— 会话记录的优先级最高（resolveManualModelMode 的 stored 分支），
+   * 一写下去就再也不看数据层事实，用户手选过的会话被静默降成 auto 且回不去
+   * （2026-09-28 用户实测的"重新登录上来都是 auto"；当时还有 app 键被 removeItem
+   * 那一路，已在 modelModePreference.ts 里关掉）。
+   * 手点开关那两条路径照旧持久化（见 handleToggleAutoModelMode）。
    */
   const setManualModelMode = (manual: boolean, options?: { persist?: boolean }): void => {
     setManualModelModeState(manual);
@@ -4058,8 +4070,8 @@ const effectiveModelIsAvailable = useMemo(() => (
     const isBackgroundHeal = options?.background === true;
     // 只翻显示态，不写「用户意图」：这条路径既被用户手点开关调用（那一笔已由
     // handleToggleAutoModelMode 落下），也被系统自愈调用（account generation
-    // 变化 / 模型失效触发的 background 路径）。自愈写进去就会静默抹掉用户手选，
-    // 且把预设键 removeItem 得和"从未选过"不可区分 —— 见 setManualModelMode 注释。
+    // 变化 / 模型失效触发的 background 路径）。自愈写进去就会**把 auto 固化到那个
+    // 会话的记录上**，把用户的手选静默降掉且回不去 —— 见 setManualModelMode 注释。
     setManualModelMode(false, { persist: false });
     // ② agent 默认模型恢复到服务端默认（仅当被手选改写过）。
     if (currentAgent && agentDefaultModelRef) {

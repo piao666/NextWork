@@ -105,6 +105,48 @@ export const hasLibraryThumbnailPresentationStamp = (
  * luminance variance beyond the uniform-blank threshold — dark pages gain
  * light text, light pages gain dark text, either way the range opens up.
  */
+/**
+ * Diagnostics only — never used to accept or reject a frame. Reports the visible
+ * sample count and luminance range of the same content region
+ * `hasDivergentThumbnailContent` scores, which separates the two faults that
+ * both surface as a capture timeout: a bitmap whose every sample has alpha <= 8
+ * means `capturePage` handed back a frame nothing was composited into (the
+ * window was never drawn), whereas a drawn-but-uniform page still yields
+ * visible samples with a near-zero range.
+ */
+const sampleThumbnailBitmap = (
+  bitmap: Uint8Array,
+  expectation: LibraryThumbnailPresentationExpectation,
+): { visibleSamples: number; luminanceRange: number } => {
+  const geometry = resolveThumbnailBitmapGeometry(bitmap, expectation);
+  if (!geometry) return { visibleSamples: 0, luminanceRange: -1 };
+  const contentRowLimit = Math.floor(expectation.height * geometry.verticalScale);
+  const pixelCount = Math.floor(bitmap.length / 4);
+  const sampleStep = Math.max(
+    1,
+    Math.floor(pixelCount / LibraryThumbnailVisualThreshold.MaxSamples),
+  );
+  let visibleSamples = 0;
+  let minimumLuminance = 255;
+  let maximumLuminance = 0;
+  for (let pixel = 0; pixel < pixelCount; pixel += sampleStep) {
+    if (Math.floor(pixel / geometry.bitmapWidth) >= contentRowLimit) continue;
+    const offset = pixel * 4;
+    if (bitmap[offset + 3] <= 8) continue;
+    // Electron returns a premultiplied BGRA bitmap.
+    const luminance = Math.round(
+      (bitmap[offset + 2] * 0.2126) + (bitmap[offset + 1] * 0.7152) + (bitmap[offset] * 0.0722),
+    );
+    visibleSamples += 1;
+    minimumLuminance = Math.min(minimumLuminance, luminance);
+    maximumLuminance = Math.max(maximumLuminance, luminance);
+  }
+  return {
+    visibleSamples,
+    luminanceRange: visibleSamples === 0 ? -1 : maximumLuminance - minimumLuminance,
+  };
+};
+
 export const hasDivergentThumbnailContent = (
   bitmap: Uint8Array,
   expectation: LibraryThumbnailPresentationExpectation,
@@ -302,6 +344,21 @@ export const captureCommittedThumbnailPresentation = async (
   expectation: LibraryThumbnailPresentationExpectation,
 ): Promise<NativeImage> => {
   const deadline = Date.now() + presentationTimeoutMs;
+  // What the last attempt actually saw. Without this a timeout is an opaque
+  // "3s elapsed": it cannot be told apart from `capturePage` handing back an
+  // empty image (no composited frame at all — the window was never drawn),
+  // from a frame that is there but carries no stamp, from a frame whose stamp
+  // matches but which HTML's luminance barrier still rejects.
+  const observed = {
+    attempts: 0,
+    imageEmpty: true,
+    bitmapBytes: 0,
+    geometryResolved: false,
+    stampMatched: false,
+    contentReady: false,
+    visibleSamples: 0,
+    luminanceRange: -1,
+  };
   for (let attempt = 0; ; attempt += 1) {
     if (webContents.isDestroyed()) break;
     // Let the pending commit land before asking for pixels.
@@ -316,16 +373,24 @@ export const captureCommittedThumbnailPresentation = async (
     } catch {
       image = undefined;
     }
+    observed.attempts = attempt + 1;
+    observed.imageEmpty = !image || image.isEmpty();
     if (image && !image.isEmpty()) {
       const bitmap = image.toBitmap();
+      observed.bitmapBytes = bitmap.length;
       const geometry = resolveThumbnailBitmapGeometry(bitmap, expectation);
-      const stampMatches = geometry !== null && hasStampInBitmap(bitmap, geometry, expectation);
-      const contentReady = !expectation.requireDivergentContent
+      observed.geometryResolved = geometry !== null;
+      observed.stampMatched = geometry !== null && hasStampInBitmap(bitmap, geometry, expectation);
+      observed.contentReady = !expectation.requireDivergentContent
         || (geometry !== null && hasDivergentThumbnailContent(bitmap, expectation));
-      if (stampMatches && contentReady) return image;
+      const sampled = sampleThumbnailBitmap(bitmap, expectation);
+      observed.visibleSamples = sampled.visibleSamples;
+      observed.luminanceRange = sampled.luminanceRange;
+      if (observed.stampMatched && observed.contentReady) return image;
     }
     if (Date.now() >= deadline) break;
   }
+  console.warn('[LibraryThumbnail] Presentation capture never matched', observed);
   throw new LibraryThumbnailError(
     LibraryThumbnailFailureCode.PresentationTimeout,
     'Thumbnail presentation timed out',

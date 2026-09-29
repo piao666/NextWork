@@ -480,6 +480,20 @@ const AssistantTurnHeader: React.FC<{
   //「这块时间也不对」）。
   // ⚠️ 只加在完成态。isStreaming 分支下面那句 `hasDuration ? processedMs : 0` 是
   // **故意的** —— 刚发出、引擎还没回第一句时按 0s 起算，别顺手一起改掉。
+  //
+  // 2026-09-29 已知问题（用户反馈包 25de0e0b，暂未改，等定文案）：这一行只看
+  // 「跑完没跑完」，**不看本轮成没成** —— `!isStreaming && processedMs > 0` 就写
+  // 「已完成」。而失败轮恰恰也是「跑完了」，于是界面同时出现「已完成 · 5m 7s」和
+  // 「模型请求失败」错误条，用户当场问「这到底成没成」。
+  // 现场：产物 /Users/fengyan/projects/product-radar/2026-09-29.html 已写成功
+  //（46676 bytes，tool_result isError:false），之后那一轮收尾 LLM 调用失败 → 落
+  // system 错误消息 → 整轮被判失败。所以「已完成」三个字本身没错，错在它和错误条
+  // 同时出现时没人解释。
+  // 可行的判据已经有了、不必新增信号：本轮 assistantItems 里若含
+  // isCoworkErrorBearingMessage() 为真的消息（见 coworkActiveError.ts），本轮即为
+  // 失败轮；本组件也已拿到 suppressedMessageIds（被错误条接管的错误 id 集合）。
+  // 差的是**失败时这一行该说什么**（「已中断」？「已停止」？还是保留耗时、只把
+  // 「已完成」换掉）—— 属展示层文案，等用户拍板再动。
   const completedDurationText = hasDuration && processedMs > 0
     ? i18nService.t('coworkTurnCompletedFor').replace('{duration}', formatElapsedDuration(processedMs))
     : null;

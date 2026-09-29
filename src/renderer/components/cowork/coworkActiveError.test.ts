@@ -137,25 +137,74 @@ test('重试会带回上一条用户消息的能力选择、图片与选文', ()
   expect(result?.retryPayload.selectedTextSnippets).toEqual([snippet]);
 });
 
-test('会话停在 error 且尾部是没人回的用户消息时给出兜底重试', () => {
-  const result = resolveActiveCoworkError([
+test('会话停在 error 但尾部没有错误消息时不弹兜底条', () => {
+  // 2026-09-29 用户拍板：不再靠 session 状态硬造报错。原先这里会给一条
+  // coworkErrorUnknown + 重试，可整场会话没有任何错误证据 —— 而「执行中有一部分
+  // 失败」「引擎结束了还有很多内容没执行完毕」都会落进这个形状。该展示什么，
+  // 由引擎写进对话流的内容负责。
+  expect(resolveActiveCoworkError([
     message({ id: 'u1', type: 'user', content: '跑一下这个任务' }),
-  ], 'error');
-
-  expect(result?.title).toBe('任务执行出错，请重试。如果问题持续出现，请检查模型配置。');
-  expect(result?.detailLine).toBeNull();
-  expect(result?.retryPrompt).toBe('跑一下这个任务');
+  ])).toBeNull();
 });
 
-test('会话停在 error 但尾部已有正常回复时不展示', () => {
+test('尾部已有正常回复时不展示', () => {
   expect(resolveActiveCoworkError([
     message({ id: 'u1', type: 'user', content: '跑一下' }),
     message({ id: 'a1', type: 'assistant', content: '跑完了' }),
-  ], 'error')).toBeNull();
+  ])).toBeNull();
 });
 
-test('会话还在跑时不会因为尾部是用户消息就报错', () => {
+test('整组错误都没给出具体原因时不弹错误条', () => {
+  // 2026-09-29 用户拍板：引擎认不出问题时只会回落成 GENERIC（"LLM request failed."），
+  // metadata 里的 failoverReason / httpCode / provider 一并全空 —— 这种错误条讲不出
+  // 任何用户能用的东西，把这一轮原样交回对话流即可。
+  // 现场即用户反馈包 25de0e0b：产物已写成功（46676 bytes），收尾轮 LLM 失败。
   expect(resolveActiveCoworkError([
-    message({ id: 'u1', type: 'user', content: '跑一下' }),
-  ], 'running')).toBeNull();
+    message({ id: 'u1', type: 'user', content: '生成产品雷达' }),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: '模型请求失败，请重试。如果问题持续出现，请查看技术详情或检查模型配置。',
+      metadata: {
+        error: '模型请求失败，请重试。如果问题持续出现，请查看技术详情或检查模型配置。',
+        isError: true,
+        errorDetail: { model: 'deepseek-v4-pro-0813', rawErrorMessage: 'LLM request failed.' },
+      },
+    }),
+  ])).toBeNull();
+});
+
+test('组里只要有一条说得清原因，错误条照旧弹', () => {
+  // 兜底消息 + 欠费消息同组（2026-09-26 那个现场）时不能一起吞掉：欠费是靠
+  // errorDetail 的 httpCode + 余额文案认出来的，与 GENERIC 那条并不同源。
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '生成产品雷达' }),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: '模型请求失败，请重试。',
+      metadata: {
+        error: '模型请求失败，请重试。',
+        isError: true,
+        errorDetail: { model: 'glm-5', rawErrorMessage: 'LLM request failed.' },
+      },
+    }),
+    message({
+      id: 'e2',
+      type: 'system',
+      content: '当前余额不足',
+      metadata: {
+        error: '当前余额不足',
+        isError: true,
+        errorDetail: {
+          model: 'glm-5',
+          httpCode: '403',
+          rawErrorMessage: 'HTTP 403: 用户额度不足, 剩余额度: ¥0.000000',
+        },
+      },
+    }),
+  ]);
+
+  expect(result?.messageId).toBe('e2');
+  expect(result?.action).toBe('recharge');
 });

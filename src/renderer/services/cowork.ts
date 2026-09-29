@@ -106,7 +106,11 @@ import {
   shouldReloadCurrentSessionForChange,
 } from './coworkSessionRefreshPolicy';
 import { i18nService } from './i18n';
-import { forgetSessionModelMode, isManualModelSelectionForSession } from './modelModePreference';
+import {
+  forgetSessionModelMode,
+  HOME_CONTEXT_KEY,
+  isManualModelSelectionForSession,
+} from './modelModePreference';
 import { reportOnboardingAction } from './onboardingAnalytics';
 
 const STREAM_ERROR_DUPLICATE_WINDOW_MS = 10_000;
@@ -256,7 +260,15 @@ class CoworkService {
    * 所有老对话一起按 auto 处理（2026-09-24 用户实测的"影响其他对话"）。
    */
   private resolveManualModelSelection(sessionId?: string | null): boolean {
-    return isManualModelSelectionForSession(sessionId);
+    const sid = sessionId?.trim() ?? '';
+    // 会话的 override 也要一起交给判定：新建会话不再预填 override（09-29），
+    // 「override 明确为空」因此成了「这是新对话、按 auto」的可靠信号 —— 只传 id
+    // 的话判定只能回落 app 级预设，新对话的首条消息会被当成手选。
+    // 只认 currentSession（带完整字段的那个）：不是它名下的会话就拿不到 override，
+    // 传 undefined（＝未知 → 回落 app 级预设），别传空串（＝误判成新会话）。
+    const { currentSession } = store.getState().cowork;
+    const session = currentSession?.id === sid ? currentSession : undefined;
+    return isManualModelSelectionForSession(sid, session?.modelOverride);
   }
 
   private logDiagnostic(
@@ -1456,8 +1468,10 @@ class CoworkService {
 
     const result = await cowork.startSession({
       ...options,
-      // 新会话：还没自己的模式记录时按「新建任务」上下文的预设走（见
-      // services/modelModePreference.ts），已存在的会话按它自己的记录。
+      // 新会话：没有自己的模式记录、override 又是空的（09-29 起不再预填 override）
+      // → 判 auto，复杂度路由照常生效；用户在首页手选的会话，发消息时已经把那条
+      // 记录迁进来了（CoworkView.handleStartSession），按记录走。见
+      // services/modelModePreference.ts 文件头 09-29 段。
       manualModelSelection: this.resolveManualModelSelection(pendingSessionId),
     });
     if (result.success && result.session) {
@@ -2869,6 +2883,12 @@ class CoworkService {
     // the new-task view after the user has explicitly left that session.
     this.latestLoadSessionRequestId += 1;
     store.dispatch(clearCurrentSession());
+    // 回到首页 = 回到「新建对话」上下文：把它的模式记录清掉，下一个新对话从
+    // 默认的 auto 起（2026-09-29 用户口径）。用户在这个上下文里手选过模型只对
+    // 那一次有效 —— 发消息时已经移交给会话（CoworkView.handleStartSession），
+    // 这里再清一次是给"手选完没发消息就点了新建"的路径兜底。
+    // 老会话不受影响：它们读自己的会话记录 / app 级兜底，与这枚键无关。
+    forgetSessionModelMode(HOME_CONTEXT_KEY);
     if (options.restoreAgentSkills) {
       restoreCurrentAgentDefaultSkills();
     }
