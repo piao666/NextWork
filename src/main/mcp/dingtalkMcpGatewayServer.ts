@@ -47,6 +47,14 @@ export const DingtalkMcpGatewayEnv = {
   TokenCallbackUrl: 'LOBSTER_DINGTALK_TOKEN_CALLBACK_URL',
   /** Shared bridge secret (same name as computer-use; accepted by McpBridgeServer central auth). */
   BridgeSecret: 'LOBSTER_MCP_BRIDGE_SECRET',
+  /**
+   * Absolute path of the gateway's append-only debug log. The .mjs has no usable
+   * output channel of its own — stdout IS the MCP protocol channel, and stderr
+   * is not persisted in a packaged GUI app — so a customer-side field report
+   * used to be undebuggable without a terminal on the machine. Absent or empty
+   * disables logging entirely. See dbg() in the script.
+   */
+  LogPath: 'LOBSTER_DINGTALK_MCP_LOG_PATH',
 } as const;
 
 const SERVER_SCRIPT_NAME = 'dingtalk-mcp-gateway-server.mjs';
@@ -73,6 +81,27 @@ export function ensureDingtalkMcpGatewayServerScript(): string {
     fs.writeFileSync(scriptPath, DINGTALK_MCP_GATEWAY_SCRIPT, 'utf8');
   }
   return scriptPath;
+}
+
+/**
+ * The gateway's debug-log env, or {} when it cannot be computed.
+ *
+ * Deliberately isolated in its own try/catch and deliberately spreadable:
+ * logging is an observability add-on. Failing to compute userData must degrade
+ * to "no log file" and NEVER abort server resolution — resolve returning null
+ * (let alone throwing) removes the DingTalk tools from the engine's config
+ * entirely, which is far worse than a missing log.
+ */
+function dingtalkGatewayLogEnv(): Record<string, string> {
+  try {
+    return {
+      [DingtalkMcpGatewayEnv.LogPath]: path.join(
+        app.getPath('userData'), 'mcp-bridge', 'logs', 'dingtalk-mcp-gateway.log',
+      ),
+    };
+  } catch {
+    return {};
+  }
 }
 
 type ResolveDingtalkMcpGatewayServerOptions = {
@@ -122,6 +151,11 @@ export function resolveDingtalkMcpGatewayServer(
     [DingtalkMcpGatewayEnv.ZodRoot]: zodRoot,
     [DingtalkMcpGatewayEnv.TokenCallbackUrl]: options.dingtalkTokenCallbackUrl,
     [DingtalkMcpGatewayEnv.BridgeSecret]: options.bridgeSecret,
+    // Logs live beside the script itself (userData/mcp-bridge/), so one path
+    // below the app's data dir holds everything a collector needs. The logs/
+    // dir is created lazily by the script, never here — and the whole thing is
+    // optional (see dingtalkGatewayLogEnv): no path, no logging, no impact.
+    ...dingtalkGatewayLogEnv(),
   };
   if (!systemNodePath) {
     env.ELECTRON_RUN_AS_NODE = '1';
@@ -153,6 +187,7 @@ export function resolveDingtalkMcpGatewayServer(
 const DINGTALK_MCP_GATEWAY_SCRIPT = String.raw`import process from 'node:process';
 import { pathToFileURL } from 'node:url';
 import path from 'node:path';
+import fs from 'node:fs';
 
 function requireEnv(name) {
   const value = process.env[name]?.trim();
@@ -160,6 +195,57 @@ function requireEnv(name) {
   return value;
 }
 function moduleUrl(...parts) { return pathToFileURL(path.join(...parts)).href; }
+
+// ---- Debug log ------------------------------------------------------------
+// Why a FILE and not console: stdout carries the MCP protocol, and stderr does
+// not survive into a packaged GUI app's persisted logs — so every previous
+// field report about this gateway ("it keeps retrying / it says sent but the
+// user got nothing") arrived with no evidence of what mcp-gw actually returned.
+// DBG_PATH is injected by the main process as
+// <userData>/mcp-bridge/logs/dingtalk-mcp-gateway.log; when unset, every dbg()
+// is a no-op and the gateway behaves exactly as before.
+// Best-effort by construction: logging must never break a tool call, so every
+// fs call is guarded and failures are swallowed. Rotates once past
+// DBG_MAX_BYTES — the retry loops this exists to diagnose must not fill a disk.
+const DBG_PATH = (process.env.LOBSTER_DINGTALK_MCP_LOG_PATH || '').trim();
+const DBG_MAX_BYTES = 8 * 1024 * 1024;
+const DBG_MAX_CHARS = 20000;
+let dbgDirReady = false;
+let dbgOff = false;
+
+function dbg(scope, payload) {
+  // Two independent zero-cost escape hatches. Either no path was injected at
+  // all (DBG_PATH empty — the main process only fails to inject it if it could
+  // not compute userData), or a write already failed once (dbgOff). Both mean
+  // this function does NOTHING for the rest of the process: logging is an
+  // add-on and must stay invisible — never a startup gate, never a per-call
+  // cost, never a reason a tool call or the server load is delayed.
+  if (!DBG_PATH || dbgOff) return;
+  try {
+    if (!dbgDirReady) {
+      fs.mkdirSync(path.dirname(DBG_PATH), { recursive: true });
+      dbgDirReady = true;
+    }
+    let text;
+    if (typeof payload === 'string') text = payload;
+    else {
+      try { text = JSON.stringify(payload); } catch (e) { text = String(payload); }
+    }
+    if (text === undefined || text === null) text = String(payload);
+    if (text.length > DBG_MAX_CHARS) {
+      text = text.slice(0, DBG_MAX_CHARS) + '...<+' + (text.length - DBG_MAX_CHARS) + ' chars>';
+    }
+    try {
+      if (fs.statSync(DBG_PATH).size > DBG_MAX_BYTES) fs.renameSync(DBG_PATH, DBG_PATH + '.1');
+    } catch (e) { /* 首次写入没有文件可 stat，属正常 */ }
+    fs.appendFileSync(DBG_PATH, new Date().toISOString() + ' [' + scope + '] ' + text + '\n', 'utf8');
+  } catch (e) {
+    // Trip the breaker instead of throwing again on every later call: a
+    // read-only dir, a full disk or a vanished path must cost one failed write
+    // for the whole process, not one per tool call.
+    dbgOff = true;
+  }
+}
 
 const sdkRoot = requireEnv('LOBSTER_DINGTALK_MCP_SDK_ROOT');
 const zodRoot = requireEnv('LOBSTER_DINGTALK_ZOD_ROOT');
@@ -957,17 +1043,32 @@ server.registerTool('dingtalk_call', {
   if (!srv || !tool) {
     return textResult('server and tool are required', true);
   }
+  // Logged BEFORE the gates so a report shows the exact args the model meant to
+  // send, including the ones a gate then blocked.
+  dbg('call', { server: srv, tool: tool, args: args });
   // 完全相同的 (server, tool, args) 重复到第 3 次已无信息增量，直接打断
   // （见 duplicateCallGate 注释：模型会把「空/失败」读成「再试一次就会好」）。
   const dupHint = duplicateCallGate(srv, tool, args);
-  if (dupHint) return textResult(dupHint, true);
+  if (dupHint) {
+    dbg('gate', { tool: tool, gate: 'duplicate', args: args });
+    return textResult(dupHint, true);
+  }
   // 失败连击闸门（见 failureStreak 注释）：同一 (server, tool) 连续失败到第 6 次
   // 直接打断——弱模型的重试是「每轮改一个字段」，按 args 全等的判重拦不住。
   const streakHint = failureStreakGate(srv, tool);
-  if (streakHint) return textResult(streakHint, true);
+  if (streakHint) {
+    dbg('gate', { tool: tool, gate: 'failure-streak' });
+    return textResult(streakHint, true);
+  }
   try {
     const r = await mcpRpc(srv, 'tools/call', { name: tool, arguments: injectAiBadgeArg(tool, args) });
     const msg = r.msg;
+    // THE line this whole log exists for: mcp-gw's reply BEFORE stripTechFields
+    // drops errorCode/errorMsg and before businessFailureOf judges anything.
+    // The 2026-09-29 incident (165 blind msgType retries) had to be
+    // reconstructed from the customer's session export precisely because the
+    // only surviving copy of the failure was the already-stripped one.
+    dbg('rpc', { server: srv, tool: tool, error: msg && msg.error ? msg.error : null, raw: msg && msg.result });
     if (msg && msg.error) {
       noteToolFailure(srv, tool);
       const errJson = JSON.stringify(msg.error);
@@ -989,6 +1090,10 @@ server.registerTool('dingtalk_call', {
       // 整条漏判，失败随后被下面的 stripTechFields 删掉 errorMsg 当成成功发出去
       // （2026-09-29 事故：165 次盲试 msgType，见 businessBodyOf 注释）。
       const failure = businessFailureOf(raw);
+      // Records WHICH verdict the gateway reached, so a report shows whether a
+      // failure was even recognized — the 09-29 bug was a misjudged success,
+      // i.e. a gap between this verdict and the raw body above it.
+      dbg('verdict', { tool: tool, isFailure: !!failure, failure: failure || null });
       if (failure) {
         noteToolFailure(srv, tool);
         const errText = failure.errorMsg || JSON.stringify(failure);
@@ -1010,6 +1115,9 @@ server.registerTool('dingtalk_call', {
         const remedy = /会话|session|登录|登录态|过期|失效|token/i.test(String(errText))
           ? '（发送者可能是已过期的旧账号——回 NextWork「MCP 市场」断开钉钉并用本人生成二维码重新扫码后重试）'
           : '';
+        // Paired with the 'verdict' entry above: together they show exactly what
+        // the model was told, which is what its next move reacts to.
+        dbg('reply', { tool: tool, isError: true, body: '钉钉返回失败：' + errText + remedy });
         return textResult('钉钉返回失败：' + errText + remedy, true);
       }
       // 空 args + 空结果 = 模型漏传了参数，不是"查无数据"。mcp-gw 对空 arguments
@@ -1054,10 +1162,14 @@ server.registerTool('dingtalk_call', {
           body = body + '\n' + await groupMemberCountLine(srv, cid);
         }
       }
+      dbg('reply', { tool: tool, isError: false, body: body });
       return textResult(body, false);
     }
     return textResult(annotateOrgNotAuthorized('Unexpected mcp-gw response (HTTP ' + r.status + '): ' + JSON.stringify(msg).slice(0, 800)), true);
   } catch (e) {
+    // Thrown, not returned: token-callback failures and transport errors land
+    // here, and they were previously invisible on the customer side.
+    dbg('throw', { tool: tool, message: e instanceof Error ? e.message : String(e) });
     return textResult(annotateOrgNotAuthorized('dingtalk_call failed: ' + (e instanceof Error ? e.message : String(e))), true);
   }
 });
