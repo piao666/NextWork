@@ -16,7 +16,11 @@ import {
   type LibraryThumbnailRenderResult,
   withLibraryThumbnailErrorMetrics,
 } from '../../shared/library/thumbnail';
-import { captureCommittedThumbnailPresentation } from './libraryThumbnailPresentation';
+import {
+  captureCommittedThumbnailPresentation,
+  waitForCommittedThumbnailPresentation,
+  type LibraryThumbnailPresentationExpectation,
+} from './libraryThumbnailPresentation';
 import { isLikelyBlankThumbnailBitmap } from './libraryThumbnailValidation';
 
 interface ThumbnailSize {
@@ -256,44 +260,18 @@ export class LibraryThumbnailRenderer {
     renderGeneration: number,
     metrics?: LibraryThumbnailRenderMetrics,
   ): Promise<Buffer> {
-    let image: NativeImage;
-    // Every platform waits on direct captures: the compositor-pushed frame
-    // path used to run on win32 only and delivered no stamped frame at all on
-    // some Windows hosts (see captureCommittedThumbnailPresentation). HTML
-    // still demands divergent content because its sandboxed srcdoc iframe can
-    // composite after the stamp appears (observed as a ~1KB blank fill).
-    const presentationExpectation = {
+    const image = (await this.captureCommittedFrame(
+      rendererWindow,
+      size,
+      extension,
+      renderGeneration,
+      metrics,
+    )).crop({
+      x: 0,
+      y: 0,
       width: size.width,
       height: size.height,
-      renderGeneration,
-      ...(extension === '.html' ? { requireDivergentContent: true } : {}),
-    };
-    try {
-      image = await captureCommittedThumbnailPresentation(
-        rendererWindow.webContents,
-        {
-          x: 0,
-          y: 0,
-          width: size.width,
-          height: size.height + LibraryThumbnailPresentationStamp.Height,
-        },
-        this.presentationTimeoutMs,
-        this.captureTimeoutMs,
-        presentationExpectation,
-      );
-      image = image.crop({
-        x: 0,
-        y: 0,
-        width: size.width,
-        height: size.height,
-      });
-    } catch (error) {
-      throw withLibraryThumbnailErrorMetrics(
-        error,
-        LibraryThumbnailFailureCode.PresentationFailed,
-        metrics ?? {},
-      );
-    }
+    });
     const capturedSize = image.getSize();
     if (image.isEmpty() || capturedSize.width <= 0 || capturedSize.height <= 0) {
       throw new LibraryThumbnailError(
@@ -329,6 +307,89 @@ export class LibraryThumbnailRenderer {
       );
     }
     return png;
+  }
+
+  /**
+   * Asks the thumbnail window to hand over the frame it has already committed.
+   *
+   * Direct captures go first on every platform: the compositor-pushed frame
+   * path used to run on win32 only and delivered no stamped frame at all on
+   * some Windows hosts (see captureCommittedThumbnailPresentation). HTML still
+   * demands divergent content because its sandboxed srcdoc iframe can composite
+   * after the stamp appears (observed as a ~1KB blank fill).
+   *
+   * If that direct route burns its whole budget without ever seeing a stamped
+   * frame, the compositor-pushed route gets one turn. These two are not
+   * variants of the same request — one has the main process polling the window
+   * for pixels, the other has the compositor pushing frames to a subscriber —
+   * and a host that starves one does not necessarily starve the other. A
+   * machine whose GPU compositor cannot create its shared context (the
+   * `Failed to create shared context for virtualization` failure seen on
+   * Intel + NVIDIA Optimus + a virtual display adapter) can feed `capturePage`
+   * nothing but empty bitmaps while still pushing frames to subscribers.
+   *
+   * Only a presentation timeout reaches the fallback. Every other failure, and
+   * every acceptance condition on both routes, is left exactly as it was.
+   */
+  private async captureCommittedFrame(
+    rendererWindow: BrowserWindow,
+    size: ThumbnailSize,
+    extension: string,
+    renderGeneration: number,
+    metrics?: LibraryThumbnailRenderMetrics,
+  ): Promise<NativeImage> {
+    const presentationExpectation: LibraryThumbnailPresentationExpectation = {
+      width: size.width,
+      height: size.height,
+      renderGeneration,
+      ...(extension === '.html' ? { requireDivergentContent: true } : {}),
+    };
+    try {
+      return await captureCommittedThumbnailPresentation(
+        rendererWindow.webContents,
+        {
+          x: 0,
+          y: 0,
+          width: size.width,
+          height: size.height + LibraryThumbnailPresentationStamp.Height,
+        },
+        this.presentationTimeoutMs,
+        this.captureTimeoutMs,
+        presentationExpectation,
+      );
+    } catch (error) {
+      const failure = getLibraryThumbnailFailureDetails(
+        error,
+        LibraryThumbnailFailureCode.PresentationFailed,
+      );
+      if (failure.code !== LibraryThumbnailFailureCode.PresentationTimeout) {
+        throw withLibraryThumbnailErrorMetrics(
+          error,
+          LibraryThumbnailFailureCode.PresentationFailed,
+          metrics ?? {},
+        );
+      }
+      console.warn('[LibraryThumbnail] Direct capture never saw a frame; trying the compositor frame path', {
+        extension,
+        renderGeneration,
+        sourceSizeBytes: metrics?.sourceSizeBytes,
+        width: size.width,
+        height: size.height,
+      });
+      try {
+        return await waitForCommittedThumbnailPresentation(
+          rendererWindow.webContents,
+          this.presentationTimeoutMs,
+          presentationExpectation,
+        );
+      } catch (fallbackError) {
+        throw withLibraryThumbnailErrorMetrics(
+          fallbackError,
+          LibraryThumbnailFailureCode.PresentationFailed,
+          metrics ?? {},
+        );
+      }
+    }
   }
 
   private decodeDirectPng(
