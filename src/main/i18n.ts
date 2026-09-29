@@ -371,6 +371,9 @@ browserCredentialApprovalHeader: '保存的登录信息',
     imWeixinOpenClawHint:
       '微信通过 NextWork 运行时运行，Bot 将在 NextWork Gateway 启动后自动连接。',
     imWeixinConfigReadyOpenClaw: '微信配置已就绪，通过 NextWork 运行。',
+    // 与 renderer/services/i18n.ts 的同名 key 一致：主进程没有办法复用渲染层
+    // 的字典，而 `weixinQrLoginWait` 客户端超时的结果要直接显示给用户看。
+    imWeixinQrExpired: '二维码已过期，请重新获取',
 
     // NIM
     imNimFillCredentials: '请补全 AppKey、Account 和 Token 后重新测试连通性。',
@@ -854,6 +857,7 @@ browserCredentialApprovalHeader: 'Saved login',
     imWeixinOpenClawHint:
       'WeChat runs via NextWork runtime. The bot will connect automatically when NextWork Gateway starts.',
     imWeixinConfigReadyOpenClaw: 'WeChat configuration is ready, running via NextWork.',
+    imWeixinQrExpired: 'QR code expired, please try again',
 
     // NIM
     imNimFillCredentials:

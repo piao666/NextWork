@@ -368,7 +368,15 @@ function patchWeixinStartAccountOrder(channelPath, label, log) {
     return;
   }
 
-  const inserted = [
+  // Two blocks are spliced around the monitor call, not one in front of it:
+  // the monitor boot itself is the line being renamed, so anything that has to
+  // run *before* it (the abort guard — `monitorWeixinProvider` checks
+  // `abortSignal.aborted` synchronously) goes above, and anything that has to
+  // run *after* it (the background notifyStart, plus the return of the task)
+  // goes below. Returning before the `const` declaration is declared is a
+  // temporal-dead-zone error, which is what an earlier single-block version of
+  // this patch did.
+  const guardLines = [
     `${indent}// ${marker}: boot the monitor before the ~2.7s notifyStart round-trip.`,
     `${indent}// Awaiting notifyStart first let the gateway health monitor restart this`,
     `${indent}// account mid-start, so the signal handed to the monitor was already`,
@@ -383,6 +391,9 @@ function patchWeixinStartAccountOrder(channelPath, label, log) {
     `${indent}  ctx.setStatus?.({ accountId: account.accountId, running: false });`,
     `${indent}  throw new Error(abortedMessage);`,
     `${indent}}`,
+  ].join(newline);
+
+  const notifyLines = [
     `${indent}void notifyStart({`,
     `${indent}  baseUrl: account.baseUrl,`,
     `${indent}  token: account.token,`,
@@ -399,13 +410,10 @@ function patchWeixinStartAccountOrder(channelPath, label, log) {
     `${indent}return weixinMonitorTask;`,
   ].join(newline);
 
-  // The diagnostics must land *before* the monitor call: `monitorWeixinProvider`
-  // runs its `while (!abortSignal?.aborted)` guard synchronously, so a check
-  // placed after the call would already be too late.
   const head = lines.slice(0, returnIndex).join(newline);
   const monitorCall = lines.slice(returnIndex, callEnd + 1).join(newline);
   const tail = lines.slice(callEnd + 1).join(newline);
-  src = `${head}${newline}${inserted}${newline}${monitorCall}${tail.length > 0 ? newline + tail : ''}`;
+  src = `${head}${newline}${guardLines}${newline}${monitorCall}${newline}${notifyLines}${tail.length > 0 ? newline + tail : ''}`;
 
   fs.writeFileSync(channelPath, src);
   log(`${label}: boot monitor before notifyStart (fixes zero-poll false start)`);

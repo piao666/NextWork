@@ -49,7 +49,11 @@ type GatewayClientLike = {
   request: <T = Record<string, unknown>>(
     method: string,
     params?: unknown,
-    opts?: { expectFinal?: boolean },
+    // Mirrors the gateway client's own option: a number overrides its
+    // client-wide default, `null` disables the request timer entirely.
+    // Omitting `timeoutMs` leaves that default in place — which is what the
+    // QR-login calls below must NOT do (see weixinQrLoginWait).
+    opts?: { expectFinal?: boolean; timeoutMs?: number | null },
   ) => Promise<T>;
 };
 
@@ -1661,6 +1665,26 @@ export class IMGatewayManager extends EventEmitter {
   }
 
   /**
+   * How long this side waits for a QR scan before giving up on the attempt.
+   *
+   * The gateway bounds the same call much later — it refreshes the QR up to 3
+   * times and one QR lives about 2 minutes, so its own `params.timeoutMs` runs
+   * to 8 minutes. That budget is fine for the gateway, but the channel is
+   * *stopped* for the whole of it (see `restoreWeixinChannelAfterQrLogin`), and
+   * every inbound message in that window is dropped without a trace. Measured
+   * 2026-09-29: the QR was shown at 14:18:11 and the channel stayed down until
+   * the app was restarted at 14:24:38 — 6m49s of dropped messages — while the
+   * gateway's wait had still not returned.
+   *
+   * 120000 is not a new number: the renderer already gives up at exactly 2
+   * minutes and shows 「二维码已过期，请重新获取」 (IMSettings.tsx). Matching it
+   * here makes the main process stop holding the channel at the same moment the
+   * UI stops waiting for it — the user retries with 扫码 and the channel is
+   * already back by then.
+   */
+  private static readonly WEIXIN_QR_LOGIN_WAIT_TIMEOUT_MS = 120000;
+
+  /**
    * Start Weixin QR code login via OpenClaw Gateway RPC.
    * Returns the QR code data URL and a session key for polling.
    */
@@ -1691,25 +1715,70 @@ export class IMGatewayManager extends EventEmitter {
    * result.accountId)`, the one that calls `triggerWeixinChannelReload`) runs,
    * so the channel would stay stopped and every later inbound message would be
    * dropped without a trace. Restoring it here covers both outcomes.
+   *
+   * Restoring means walking the accounts one by one: `web.login.start` stops the
+   * whole channel — 2026-09-29 14:35 实测一次扫码让四个 bot 全部 `notifystop`
+   * （`Monitor ended` ×4）—— but `channels.start` starts exactly ONE account,
+   * because the gateway resolves `params.accountId` → the plugin's
+   * `defaultAccountId` → `listAccountIds()[0]` and never treats a missing
+   * `accountId` as "all of them". Passing only the account this login flow
+   * learned about is what left the other three bots down: the contact on the
+   * new bot kept working while every contact on the old bots stopped getting
+   * replies.
    */
   private async restoreWeixinChannelAfterQrLogin(
     client: GatewayClientLike,
     accountId?: string,
   ): Promise<void> {
+    const stopped = await this.listStoppedWeixinAccountIds(client);
+    // Prefer the accounts the status reports as down; when the status cannot be
+    // read, fall back to the one account this flow already knows about, and
+    // failing that to the channel default (omitting `accountId`).
+    const targets: Array<string | undefined> = stopped.length > 0
+      ? stopped
+      : accountId ? [accountId] : [undefined];
+    for (const target of targets) {
+      try {
+        // `channels.start` takes `channel` (not `channelId`).
+        await client.request('channels.start', {
+          channel: 'openclaw-weixin',
+          ...(target ? { accountId: target } : {}),
+        });
+        console.log(
+          `[IMGatewayManager] Weixin channel restored after QR login (accountId=${target ?? 'default'})`,
+        );
+      } catch (err) {
+        // A failed restore must not fail the login flow itself: the account is
+        // already persisted, and saving settings still recovers the channel.
+        console.warn(
+          `[IMGatewayManager] Weixin channel restore after QR login failed (accountId=${target ?? 'default'}):`,
+          err,
+        );
+      }
+    }
+  }
+
+  /**
+   * Weixin account ids that the runtime reports as not running.
+   *
+   * Starting an account the plugin already runs would boot a second monitor —
+   * `startAccount` has no "already running" guard, it just sets `running: true`
+   * and calls `monitorWeixinProvider` — so the ones already up are skipped
+   * rather than started again.
+   *
+   * Returns `[]` on any failure: a status probe must not be allowed to delay or
+   * break putting the channel back.
+   */
+  private async listStoppedWeixinAccountIds(client: GatewayClientLike): Promise<string[]> {
     try {
-      // `channels.start` takes `channel` (not `channelId`) and treats `accountId`
-      // as optional; omitting it starts the channel's default account.
-      await client.request('channels.start', {
-        channel: 'openclaw-weixin',
-        ...(accountId ? { accountId } : {}),
-      });
-      console.log(
-        `[IMGatewayManager] Weixin channel restored after QR login (accountId=${accountId ?? 'default'})`,
-      );
+      const runtimeStatus = await this.requestOpenClawChannelsStatus(client);
+      return this.getWeixinAccountSnapshots(runtimeStatus)
+        .filter((account) => account.running !== true)
+        .map((account) => readString(account.accountId))
+        .filter((id): id is string => Boolean(id));
     } catch (err) {
-      // A failed restore must not fail the login flow itself: the account is
-      // already persisted, and saving settings still recovers the channel.
-      console.warn('[IMGatewayManager] Weixin channel restore after QR login failed:', err);
+      console.warn('[IMGatewayManager] Weixin account status before restore failed:', err);
+      return [];
     }
   }
 
@@ -1722,11 +1791,22 @@ export class IMGatewayManager extends EventEmitter {
       const result = await client.request<WeixinQrLoginStartResult>(
         'web.login.start',
         { force: true, timeoutMs: 300000, verbose: true },
+        // Client-side timer off, same reason as in weixinQrLoginWait: the
+        // gateway already bounds this call via the `timeoutMs` param above.
+        { timeoutMs: null },
       );
       console.log('[IMGatewayManager] Weixin QR login start result:', result.message);
       return result;
     } catch (err) {
       console.error('[IMGatewayManager] Weixin QR login start failed:', err);
+      // The gateway stops the channel *before* fetching the QR code, so an
+      // error here can leave it stopped — whether the failure came before or
+      // after that stop is not knowable from here, and `channels.start` is
+      // harmless on a channel that is already up.
+      await this.restoreWeixinChannelAfterQrLogin(
+        client,
+        this.getConfig().weixin?.accountId?.trim() || undefined,
+      );
       return { message: `Failed to start Weixin login: ${String(err)}` };
     }
   }
@@ -1745,6 +1825,17 @@ export class IMGatewayManager extends EventEmitter {
         // OpenClaw's current web.login.wait schema has no sessionKey field, so
         // the QR flow still has to pass the plugin session key through accountId.
         { timeoutMs: 480000, ...(sessionKey ? { accountId: sessionKey } : {}) },
+        // 2026-09-29 14:10 本机实测：gateway 用 31191ms 才返回「已连接过此
+        // OpenClaw，无需重复连接。」，而 client 的默认请求超时只有 30000ms ——
+        // 客户端比引擎早 1.2 秒放弃，抛 GatewayClientRequestTimeoutError，前端
+        // 报「登录失败」，引擎那边却已经返回成功了。所以这里要显式指定超时。
+        //
+        // 但不能不设超时：不设的话客户端会一直等到引擎自己的 8 分钟边
+        // 界，而这段时间渠道是被停着的（见 WEIXIN_QR_LOGIN_WAIT_TIMEOUT_MS
+        // 的注释）。上限取和渲染层同一个 2 分钟：扫码没扫成就在 2 分钟处
+        // 收手、立刻恢复渠道，用户重新点扫码拿新码即可。
+        // 第二个参数才是 client 选项（第一个是 params）。
+        { timeoutMs: IMGatewayManager.WEIXIN_QR_LOGIN_WAIT_TIMEOUT_MS },
       );
       const alreadyConnected = result.alreadyConnected === true
         || isWeixinAlreadyConnectedMessage(result.message);
@@ -1778,8 +1869,36 @@ export class IMGatewayManager extends EventEmitter {
       };
     } catch (err) {
       console.error('[IMGatewayManager] Weixin QR login wait failed:', err);
+      // The wait can fail for reasons that say nothing about the channel's
+      // health — a client timeout is the common one. `web.login.start` stopped
+      // the channel before fetching the QR code and the gateway only restarts
+      // it on the success paths this `try` covers, so a failed wait leaves the
+      // channel down unless it is put back here. 2026-09-29 14:10 实测：一次
+      // 客户端超时正是这样把渠道停到了现在（此后日志再无 `weixin monitor
+      // started`，入站消息全部静默丢弃）。
+      await this.restoreWeixinChannelAfterQrLogin(
+        client,
+        this.getConfig().weixin?.accountId?.trim() || undefined,
+      );
+      // 超时不是错误、是「这一轮没人扫」：返回「二维码已过期」而不是把
+      // `Login failed: Error: gateway request timeout ...` 甩到界面上。渲染层
+      // 的 2 分钟定时器给的是同一句话，谁先落地都一致。
+      if (IMGatewayManager.isGatewayRequestTimeoutError(err, 'web.login.wait')) {
+        return { connected: false, message: t('imWeixinQrExpired') };
+      }
       return { connected: false, message: `Login failed: ${String(err)}` };
     }
+  }
+
+  /**
+   * Mirrors `openclawRuntimeAdapter.isGatewayRequestTimeout`: the gateway client
+   * rejects a timed-out request with a message naming the method, verbatim
+   * `gateway request timeout for ${method}` — no duration in the text.
+   */
+  private static isGatewayRequestTimeoutError(error: unknown, method: string): boolean {
+    const message = error instanceof Error ? error.message : String(error);
+    const escaped = method.replace(/\./g, '\\.');
+    return new RegExp(`gateway request timeout for ${escaped}`, 'i').test(message);
   }
 
   // ---------------------------------------------------------------------------
