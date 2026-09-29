@@ -331,7 +331,14 @@ const UserMessageItem: React.FC<{
                     {orderedCapabilitySegments.map((segment, index) => {
                       if (segment.kind === 'text') {
                         return segment.text
-                          ? <span key={`text-${index}`}>{segment.text}</span>
+                          ? (
+                            <span
+                              key={`text-${index}`}
+                              className="min-w-0 max-w-full whitespace-pre-wrap break-words [overflow-wrap:anywhere]"
+                            >
+                              {segment.text}
+                            </span>
+                          )
                           : null;
                       }
                       const skill = skillById.get(segment.skillId);
