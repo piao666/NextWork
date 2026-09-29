@@ -198,15 +198,16 @@ const waitForMeasuredElement = async (
 //  1. docx-preview 给 section 设的是 pageSize 的 minHeight（A4 = 1123px）。
 //     只写了半页的文档按整页缩放就被压成中间一条 —— 「内容没按文件的内容居中」。
 //     所以 docx 传正文盒（section > article）进来当基准。
-//  2. A4/Letter 是竖版，缩略图是 480x270 的横版。按高度适应时页面只占宽度的一小
-//     半，左右各留一百多像素容器底色 —— 「左右有个灰色的背景」。所以 docx 按
-//     **页面宽度**定标：无论正文多长，纸的左右边界都顶到容器边。
+//  2. A4/Letter 是竖版，缩略图是 480x270 的横版，长宽比差 2.5 倍。按整张纸装下
+//     时正文只占宽度一小半，左右各留一百多像素容器底色 —— 「左右有个灰色的背景」。
 //
-// 定标 = max(页面铺满宽度所需, min(正文撑满高度所需, 正文不超出宽度所允许的))：
-//   - 第一项保证左右不留灰；
-//   - 第二项让半页文档放大到填满高度（而不是缩成一小条）；
-//   - 第三项防止第二项把正文横向撑出容器、把字裁掉。
-// 正文装得下就垂直居中，装不下就贴顶显示文档开头。
+// 定标 = min(正文撑满高度所需, 正文不超出宽度所允许的)：正文等比缩到刚好装进
+// 容器，整页可见、一字不裁。
+//
+// 竖版纸配横版容器必然留灰，这是刻意选的那一半。曾经改成按**页面宽度**定标来消灭
+// 灰边（max(页面铺满宽度, ...)），代价是纵向裁掉六成正文 —— 缩略图只剩标题和开头
+// 两段，比重度灰边更难认。宽度那点灰是更轻的一头。
+// 正文装得下就垂直居中；装不下（浮点误差下的边缘情形）就贴顶显示文档开头。
 const fitElement = async (
   element: HTMLElement,
   width: number,
@@ -214,10 +215,10 @@ const fitElement = async (
   options: {
     padding?: number;
     contentBox?: { left: number; top: number; width: number; height: number } | null;
-    fillWidth?: boolean;
+    fitContentBox?: boolean;
   } = {},
 ): Promise<void> => {
-  const { padding = 12, contentBox, fillWidth = false } = options;
+  const { padding = 12, contentBox, fitContentBox = false } = options;
   element.style.transform = 'none';
   element.style.transformOrigin = 'top left';
   const bounds = await waitForMeasuredElement(element);
@@ -231,8 +232,8 @@ const fitElement = async (
   const pageWidthScale = availableWidth / pageWidth;
   const contentHeightScale = availableHeight / contentHeight;
   const contentWidthLimit = availableWidth / contentWidth;
-  const scale = fillWidth
-    ? Math.max(pageWidthScale, Math.min(contentHeightScale, contentWidthLimit))
+  const scale = fitContentBox
+    ? Math.min(contentHeightScale, contentWidthLimit)
     : Math.min(pageWidthScale, availableHeight / pageHeight, 1);
   // 对齐算的是正文盒：装得下就居中，装不下就贴顶（显示文档开头），元素本身允许
   // 溢出容器 —— 纸的白底因此盖住容器底色。
@@ -438,7 +439,7 @@ const renderDocx = async (
   await fitElement(page, request.width, request.height, {
     padding: 8,
     contentBox: resolveDocxContentBox(page),
-    fillWidth: true,
+    fitContentBox: true,
   });
 };
 

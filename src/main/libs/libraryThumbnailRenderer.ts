@@ -375,6 +375,7 @@ export class LibraryThumbnailRenderer {
         sourceSizeBytes: metrics?.sourceSizeBytes,
         width: size.width,
         height: size.height,
+        window: this.describeThumbnailWindow(rendererWindow),
       });
       try {
         return await waitForCommittedThumbnailPresentation(
@@ -390,6 +391,37 @@ export class LibraryThumbnailRenderer {
         );
       }
     }
+  }
+
+  /**
+   * The window state the capture barrier cannot see.
+   *
+   * The barrier reports what it asked for and what came back, never whether the
+   * window it asked was actually on screen. To a capture loop, a window parked
+   * at -10000 with opacity 0 looks exactly the same whether the compositor
+   * declined to draw it or `showInactive` never took effect at all — and every
+   * field below is one of the things that decides whether a window gets
+   * composited. Read defensively: a window torn down mid-capture throws from
+   * most of these, and a throw here must not mask the failure being logged.
+   */
+  private describeThumbnailWindow(rendererWindow: BrowserWindow): Record<string, unknown> {
+    const probe = (read: () => unknown): unknown => {
+      try {
+        return read();
+      } catch (error) {
+        return error instanceof Error ? `unavailable: ${error.message}` : 'unavailable';
+      }
+    };
+    return {
+      visible: probe(() => rendererWindow.isVisible()),
+      minimized: probe(() => rendererWindow.isMinimized()),
+      opacity: probe(() => rendererWindow.getOpacity()),
+      position: probe(() => rendererWindow.getPosition()),
+      bounds: probe(() => rendererWindow.getBounds()),
+      contentSize: probe(() => rendererWindow.getContentSize()),
+      destroyed: probe(() => rendererWindow.isDestroyed()),
+      webContentsDestroyed: probe(() => rendererWindow.webContents.isDestroyed()),
+    };
   }
 
   private decodeDirectPng(
@@ -455,7 +487,14 @@ export class LibraryThumbnailRenderer {
     rendererWindow.webContents.on('will-navigate', event => {
       event.preventDefault();
     });
-    rendererWindow.webContents.on('render-process-gone', () => {
+    rendererWindow.webContents.on('render-process-gone', (_event, details) => {
+      // The window is torn down right here, so whatever capture is waiting on it
+      // can only report a plain presentation timeout afterwards — the real
+      // cause (crash / OOM / killed) is lost unless it is logged before that.
+      console.warn('[LibraryThumbnail] Thumbnail renderer process gone', {
+        reason: details.reason,
+        exitCode: details.exitCode,
+      });
       this.resetWindow(rendererWindow);
     });
     rendererWindow.on('closed', () => {

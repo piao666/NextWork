@@ -67,6 +67,12 @@ export const LibraryThumbnailCacheVersion = {
   // both sides. v5 entries still carry that grey, and cached entries outlive
   // upgrades until the source file itself changes.
   PresentedFrame: 'presentation-stamp-v6',
+  // v7: docx goes back to fitting the body box. v6's width fill cropped the page
+  // to its first paragraphs — a portrait body box cannot both span 480px and
+  // stay inside 270px — which turned out to be harder to recognise than the grey
+  // it removed. Its own key rather than a PresentedFrame bump, so html
+  // thumbnails (whose rendering did not change) keep their cache.
+  DocxBodyBoxFit: 'docx-body-box-fit-v1',
   PptxFirstSlidePresentedFrame: 'pptx-source-aware-presentation-stamp-v6',
 } as const;
 // A rendered thumbnail that lands under this many bytes is a solid-background
@@ -91,6 +97,9 @@ export const getLibraryThumbnailCacheVersion = (filePath: string): string => {
   const extension = path.extname(filePath).toLowerCase();
   if (extension === '.pptx') {
     return LibraryThumbnailCacheVersion.PptxFirstSlidePresentedFrame;
+  }
+  if (extension === '.docx') {
+    return LibraryThumbnailCacheVersion.DocxBodyBoxFit;
   }
   if (isLibraryRasterThumbnailExtension(extension)) {
     return LibraryThumbnailCacheVersion.RasterCanvas;

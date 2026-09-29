@@ -344,53 +344,98 @@ export const captureCommittedThumbnailPresentation = async (
   expectation: LibraryThumbnailPresentationExpectation,
 ): Promise<NativeImage> => {
   const deadline = Date.now() + presentationTimeoutMs;
-  // What the last attempt actually saw. Without this a timeout is an opaque
-  // "3s elapsed": it cannot be told apart from `capturePage` handing back an
-  // empty image (no composited frame at all — the window was never drawn),
-  // from a frame that is there but carries no stamp, from a frame whose stamp
-  // matches but which HTML's luminance barrier still rejects.
-  const observed = {
-    attempts: 0,
-    imageEmpty: true,
-    bitmapBytes: 0,
-    geometryResolved: false,
-    stampMatched: false,
-    contentReady: false,
-    visibleSamples: 0,
-    luminanceRange: -1,
-  };
+  // Everything the loop saw, attempt by attempt. A timeout on its own says only
+  // "3s elapsed"; these fields separate the faults that share that one symptom:
+  // a capturePage call that rejected (the compositor/GPU fault — the call
+  // itself fails), one that resolved with an empty image (the window never
+  // painted), one whose bitmap size the geometry check rejects (the window's
+  // scale factor and the capture rect disagree), one whose stamp does not match
+  // the render generation (a stale frame), and one that clears both barriers
+  // but is still the pre-iframe blank fill HTML refuses. Rejection and empty
+  // image used to be folded into a single `imageEmpty` flag, which is exactly
+  // the distinction a GPU fault needs.
+  const timeline: Array<Record<string, unknown>> = [];
+  let destroyed = false;
   for (let attempt = 0; ; attempt += 1) {
-    if (webContents.isDestroyed()) break;
+    if (webContents.isDestroyed()) {
+      destroyed = true;
+      break;
+    }
+    const attemptStartedAt = Date.now();
+    const delayMs = captureRetryDelayMs(attempt);
     // Let the pending commit land before asking for pixels.
-    await delay(captureRetryDelayMs(attempt));
+    await delay(delayMs);
     let image: NativeImage | undefined;
+    let captureError: string | null = null;
     try {
       webContents.invalidate();
       image = await withCaptureTimeout(
         webContents.capturePage(rect, { stayHidden: true, stayAwake: true }),
         captureTimeoutMs,
       );
-    } catch {
+    } catch (error) {
+      captureError = error instanceof LibraryThumbnailError
+        ? `${error.code}: ${error.message}`
+        : error instanceof Error
+          ? `${error.name}: ${error.message}`
+          : String(error);
       image = undefined;
     }
-    observed.attempts = attempt + 1;
-    observed.imageEmpty = !image || image.isEmpty();
+    const entry: Record<string, unknown> = {
+      attempt: attempt + 1,
+      delayMs,
+      captureError,
+      imageEmpty: !image || image.isEmpty(),
+    };
+    const pushEntry = (): void => {
+      entry.elapsedMs = Date.now() - attemptStartedAt;
+      timeline.push(entry);
+    };
     if (image && !image.isEmpty()) {
+      const size = image.getSize();
       const bitmap = image.toBitmap();
-      observed.bitmapBytes = bitmap.length;
       const geometry = resolveThumbnailBitmapGeometry(bitmap, expectation);
-      observed.geometryResolved = geometry !== null;
-      observed.stampMatched = geometry !== null && hasStampInBitmap(bitmap, geometry, expectation);
-      observed.contentReady = !expectation.requireDivergentContent
+      const stampMatched = geometry !== null && hasStampInBitmap(bitmap, geometry, expectation);
+      const contentReady = !expectation.requireDivergentContent
         || (geometry !== null && hasDivergentThumbnailContent(bitmap, expectation));
       const sampled = sampleThumbnailBitmap(bitmap, expectation);
-      observed.visibleSamples = sampled.visibleSamples;
-      observed.luminanceRange = sampled.luminanceRange;
-      if (observed.stampMatched && observed.contentReady) return image;
+      entry.imageSize = `${size.width}x${size.height}`;
+      entry.bitmapBytes = bitmap.length;
+      // The resolved geometry, or null with the expected pixel count alongside
+      // it — a null here means the bitmap the window handed back cannot be a
+      // scaled capture of expectation.width x (expectation.height + stamp).
+      entry.geometry = geometry === null
+        ? null
+        : `${geometry.bitmapWidth}x${geometry.bitmapHeight}`
+          + ` h=${Math.round(geometry.horizontalScale * 1000) / 1000}`
+          + ` v=${Math.round(geometry.verticalScale * 1000) / 1000}`;
+      entry.expectedPixels = expectation.width
+        * (expectation.height + LibraryThumbnailPresentationStamp.Height);
+      entry.stampMatched = stampMatched;
+      entry.contentReady = contentReady;
+      entry.visibleSamples = sampled.visibleSamples;
+      entry.luminanceRange = sampled.luminanceRange;
+      pushEntry();
+      if (stampMatched && contentReady) return image;
+    } else {
+      pushEntry();
     }
     if (Date.now() >= deadline) break;
   }
-  console.warn('[LibraryThumbnail] Presentation capture never matched', observed);
+  console.warn('[LibraryThumbnail] Presentation capture never matched', {
+    destroyed,
+    budgetMs: presentationTimeoutMs,
+    captureTimeoutMs,
+    rect,
+    expectation: {
+      width: expectation.width,
+      height: expectation.height,
+      renderGeneration: expectation.renderGeneration,
+      requireDivergentContent: expectation.requireDivergentContent === true,
+      stampHeight: LibraryThumbnailPresentationStamp.Height,
+    },
+    attempts: timeline,
+  });
   throw new LibraryThumbnailError(
     LibraryThumbnailFailureCode.PresentationTimeout,
     'Thumbnail presentation timed out',
