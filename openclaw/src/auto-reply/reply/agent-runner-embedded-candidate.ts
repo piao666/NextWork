@@ -221,6 +221,7 @@ export async function runEmbeddedFallbackCandidate(
         toolProgressDetail: turn.toolProgressDetail,
         suppressToolErrorWarnings: turn.opts?.suppressToolErrorWarnings,
         toolsAllow: turn.opts?.toolsAllow,
+        pluginFilter: turn.opts?.pluginFilter,
         disableTools: turn.opts?.disableTools,
         toolAuthorityFingerprint: resolveFollowupRunToolAuthorityFingerprint(
           turn.followupRun,

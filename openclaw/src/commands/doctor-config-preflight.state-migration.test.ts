@@ -742,7 +742,7 @@ describe("runDoctorConfigPreflight state migration", () => {
     expect(recordSuccessfulStartupMigrations).not.toHaveBeenCalled();
   });
 
-  it("keeps ownerless install-record failures blocking", async () => {
+  it("starts degraded when an installed plugin has no payload path", async () => {
     needsStartupMigrationCheckpoint.mockReturnValue(true);
     queueConfigSnapshot(
       {
@@ -764,7 +764,7 @@ describe("runDoctorConfigPreflight state migration", () => {
         warnings: [],
         issues: [],
       },
-      3,
+      4,
     );
     runPostCorePluginConvergence.mockResolvedValueOnce(
       makeStartupConvergenceResult({
@@ -787,12 +787,12 @@ describe("runDoctorConfigPreflight state migration", () => {
       }),
     );
 
-    await expect(runDoctorConfigPreflight(startupCheckpointOptions)).rejects.toThrow(
-      'Plugin "discord" has no install path.',
-    );
+    await runDoctorConfigPreflight(startupCheckpointOptions);
 
-    expect(listActiveDegradedPlugins()).toEqual([]);
-    expect(recordSuccessfulStartupMigrations).not.toHaveBeenCalled();
+    expect(listActiveDegradedPlugins()).toEqual([
+      expect.objectContaining({ pluginId: "discord", state: "configured-unavailable" }),
+    ]);
+    expect(recordSuccessfulStartupMigrations).toHaveBeenCalledOnce();
   });
 
   it("checkpoints startup migrations without loading plugin convergence when the plan is empty", async () => {
@@ -898,7 +898,7 @@ describe("runDoctorConfigPreflight state migration", () => {
     expect(startupMigrationLeaseRelease).toHaveBeenCalledOnce();
   });
 
-  it("blocks gateway readiness when plugin repair warnings remain", async () => {
+  it("checkpoints readiness and reports plugin repair warnings", async () => {
     needsStartupMigrationCheckpoint.mockReturnValue(true);
     runPostCorePluginConvergence.mockResolvedValueOnce(
       makeStartupConvergenceResult({
@@ -912,20 +912,14 @@ describe("runDoctorConfigPreflight state migration", () => {
       }),
     );
 
-    await expect(
-      runDoctorConfigPreflight({
-        migrateLegacyConfig: false,
-        invalidConfigNote: false,
-        requireStartupMigrationCheckpoint: true,
-      }),
-    ).rejects.toThrow("Configured plugin discord is not installed");
+    await runDoctorConfigPreflight(startupCheckpointOptions);
 
     expect(recordSuccessfulStateMigrations).toHaveBeenCalledWith({
       env: acquireStartupMigrationLeaseWithWait.mock.calls[0]?.[0]?.env,
       identity: expectMigrationIdentity(),
       lease: startupMigrationLease,
     });
-    expect(recordSuccessfulStartupMigrations).not.toHaveBeenCalled();
+    expect(recordSuccessfulStartupMigrations).toHaveBeenCalledOnce();
     expect(note).toHaveBeenCalledWith(
       "- Configured plugin discord is not installed. Run `openclaw update repair` to retry plugin repair.",
       "Doctor warnings",

@@ -4,12 +4,18 @@ import { isChannelConfigMetadataKey } from "../../../channels/config-metadata.js
 import { getBootstrapChannelPlugin } from "../../../channels/plugins/bootstrap-registry.js";
 import { loadBundledChannelDoctorContractApi } from "../../../channels/plugins/doctor-contract-api.js";
 import type { OpenClawConfig } from "../../../config/types.js";
+import { createSubsystemLogger } from "../../../logging/subsystem.js";
+import { findUninspectedPluginDiagnostic } from "../../../plugins/discovery-availability.js";
+import { discoverConfiguredPluginLoadPaths } from "../../../plugins/discovery.js";
+import { applyPluginDoctorCompatibilityMigration } from "../../../plugins/doctor-compatibility-migration.js";
 import {
   applyPluginDoctorCompatibilityMigrations,
   collectDoctorConfigRepairPluginIds,
 } from "../../../plugins/doctor-contract-registry.js";
 import { listDoctorConfiguredChannelIds } from "./configured-channel-ids.js";
 import { isRecord } from "./legacy-config-record-shared.js";
+
+const log = createSubsystemLogger("plugins/doctor-contracts");
 
 type ChannelDoctorCompatibilityMutation = {
   config: OpenClawConfig;
@@ -108,6 +114,16 @@ export function applyChannelDoctorCompatibilityMigrations(
   changes: string[];
 } {
   let nextCfg = cfg as OpenClawConfig;
+  const loadPaths = nextCfg.plugins?.load?.paths ?? [];
+  if (loadPaths.length > 0) {
+    const warning = findUninspectedPluginDiagnostic(
+      discoverConfiguredPluginLoadPaths({ loadPaths }).diagnostics,
+    );
+    if (warning) {
+      log.warn(warning.message);
+      return { next: cfg, changes: [] };
+    }
+  }
   const changes: string[] = [];
   migrateHeartbeatVisibility(cfg, changes);
   const unresolvedChannelIds: string[] = [];
@@ -116,12 +132,18 @@ export function applyChannelDoctorCompatibilityMigrations(
     configEntryPolicy: "raw",
     sort: "codepoint",
   })) {
-    const normalizeCompatibilityConfig = resolveBundledChannelCompatibilityNormalizer(channelId);
-    if (!normalizeCompatibilityConfig) {
-      unresolvedChannelIds.push(channelId);
-      continue;
-    }
-    const mutation = normalizeCompatibilityConfig({ cfg: nextCfg });
+    const mutation = applyPluginDoctorCompatibilityMigration({
+      pluginId: channelId,
+      config: nextCfg,
+      normalize: ({ cfg: candidate }) => {
+        const normalize = resolveBundledChannelCompatibilityNormalizer(channelId);
+        if (!normalize) {
+          unresolvedChannelIds.push(channelId);
+          return { config: candidate, changes: [] };
+        }
+        return normalize({ cfg: candidate });
+      },
+    });
     if (!mutation || mutation.changes.length === 0) {
       continue;
     }

@@ -32,7 +32,11 @@ vi.mock("../config/config.js", async (importOriginal) => {
   mocks.actualReadConfigFileSnapshot.mockImplementation(actual.readConfigFileSnapshot);
   return {
     ...actual,
-    readConfigFileSnapshot: mocks.readConfigFileSnapshot,
+    readConfigFileSnapshot: async (...args: unknown[]) => ({
+      issues: [],
+      warnings: [],
+      ...(await mocks.readConfigFileSnapshot(...args)),
+    }),
   };
 });
 vi.mock("../infra/sqlite-readonly-location.js", async (importOriginal) => {
@@ -145,7 +149,7 @@ describe("runDoctorLintCli", () => {
     mocks.resolveDoctorContributionHealthChecks.mockResolvedValue([gatewayCheck]);
     const registerChecks = vi
       .spyOn(bundledHealthChecks, "registerBundledHealthChecks")
-      .mockImplementation(() => {});
+      .mockReturnValue([]);
     const resolveStateMode = vi
       .spyOn(bundledHealthChecks, "resolveBundledHealthCheckPluginStateMode")
       .mockReturnValue("direct");
@@ -614,7 +618,8 @@ describe("runDoctorLintCli", () => {
       mocks.actualReadConfigFileSnapshot(...args),
     );
     const inspectSourceConfig = vi.fn(async (ctx: { cfg: OpenClawConfig }) => {
-      expect(ctx.cfg.agents?.defaults?.workspace).toBe(path.join(stateDir, "workspace"));
+      const actualWorkspace = path.normalize(ctx.cfg.agents?.defaults?.workspace ?? "");
+      expect(actualWorkspace).toBe(path.join(stateDir, "workspace"));
       return [];
     });
     registerHealthCheck({
@@ -626,16 +631,12 @@ describe("runDoctorLintCli", () => {
 
     const stdout = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
     try {
-      await expect(
-        runDoctorLintCli(runtime, {
-          json: true,
-          severityMin: "error",
-          onlyIds: [
-            "memory-core/managed-local-embedding-setup",
-            "test/source-config-interpolation",
-          ],
-        }),
-      ).resolves.toBe(0);
+      const exitCode = await runDoctorLintCli(runtime, {
+        json: true,
+        severityMin: "error",
+        onlyIds: ["memory-core/managed-local-embedding-setup", "test/source-config-interpolation"],
+      });
+      expect(exitCode, String(stdout.mock.calls.at(-1)?.[0])).toBe(0);
       expect(JSON.parse(String(stdout.mock.calls.at(-1)?.[0]))).toMatchObject({
         ok: true,
         checksRun: 2,

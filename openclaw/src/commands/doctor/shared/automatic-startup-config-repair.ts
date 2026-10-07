@@ -64,16 +64,21 @@ export function planStartupConfigRepair(
     authoredRaw: snapshot.parsed,
     resolvedRaw: snapshot.sourceConfig,
   });
+  const validation = config ? validateConfigObjectWithPlugins(config) : undefined;
   if (
     !config ||
     isDeepStrictEqual(config, snapshot.sourceConfig) ||
-    !validateConfigObjectWithPlugins(config).ok ||
+    !validation?.ok ||
     findDoctorLegacyConfigIssues(config, config).length > 0
   ) {
     return null;
   }
 
-  return buildStartupConfigRepairPlan(snapshot, config, changes);
+  return buildStartupConfigRepairPlan(
+    { ...snapshot, warnings: validation.warnings },
+    config,
+    changes,
+  );
 }
 
 /**

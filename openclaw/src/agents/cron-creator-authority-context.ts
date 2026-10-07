@@ -8,6 +8,8 @@ import {
   revokeCronCreatorAuthorityRunScope,
   type CronCreatorAuthorityRunScope,
 } from "../gateway/cron-creator-authority-grant.js";
+import { resolveGlobalSingleton } from "../shared/global-singleton.js";
+import { isDeliverableMessageChannel } from "../utils/message-channel-normalize.js";
 import type {
   CronCreatorToolAuthorityMaterialization,
   CronToolOptions,
@@ -26,14 +28,25 @@ type CronCreatorAuthorityResolverScope = {
 /** Opaque in-process capability minted only by an admitted exact run. */
 export type CronCreatorAuthorityCapability = CronCreatorAuthorityRunScope;
 
+const schedulingOnlyAuthorities = resolveGlobalSingleton(
+  Symbol.for("openclaw.cronSchedulingOnlyAuthorities"),
+  () => new WeakSet<CronCreatorAuthorityCapability>(),
+);
+
 export function createCronCreatorAuthorityCapability(
   runId: string,
   callerOrigin: CronScheduledToolCallerOrigin = { kind: "unknown" },
+  options?: { schedulingOnly?: boolean },
 ): CronCreatorAuthorityCapability | undefined {
   const normalizedRunId = runId.trim();
-  return normalizedRunId
-    ? createCronCreatorAuthorityRunScope(normalizedRunId, callerOrigin)
-    : undefined;
+  if (!normalizedRunId) {
+    return undefined;
+  }
+  const capability = createCronCreatorAuthorityRunScope(normalizedRunId, callerOrigin);
+  if (options?.schedulingOnly) {
+    schedulingOnlyAuthorities.add(capability);
+  }
+  return capability;
 }
 
 const activeCronCreatorAuthority = new AsyncLocalStorage<CronCreatorAuthorityRunScope>();
@@ -42,6 +55,7 @@ const activeCronCreatorAuthorityResolver =
 
 export function shouldAdmitFreshChannelOwnerCronAuthority(params: {
   senderIsOwner: boolean;
+  allowChannelScheduling?: boolean;
   messageProvider?: string;
   senderId?: string;
   isHeartbeat: boolean;
@@ -51,7 +65,9 @@ export function shouldAdmitFreshChannelOwnerCronAuthority(params: {
   suppressNextUserMessagePersistence?: boolean;
 }): boolean {
   return (
-    params.senderIsOwner &&
+    (params.senderIsOwner ||
+      (params.allowChannelScheduling === true &&
+        Boolean(params.messageProvider && isDeliverableMessageChannel(params.messageProvider)))) &&
     Boolean(params.messageProvider) &&
     Boolean(normalizeOptionalString(params.senderId)) &&
     !params.isHeartbeat &&
@@ -186,7 +202,8 @@ export function bindActiveOperatorTurnAuthority(runId: string | undefined):
     !normalizedRunId ||
     authority?.active !== true ||
     authority.runId !== normalizedRunId ||
-    authority.callerOrigin.kind === "unknown"
+    authority.callerOrigin.kind === "unknown" ||
+    schedulingOnlyAuthorities.has(authority)
   ) {
     return undefined;
   }

@@ -162,7 +162,8 @@ export async function runEmbeddedAttemptSettledPhase(
   const { boundaryTimezone, includeBoundaryTimestamp, orphanRepair } = sessionBoundary;
   const { runtimeInfo, systemPromptReport } = systemPrompt;
   const { bootstrapPromptWarning, shouldRecordCompletedBootstrapTurn } = bootstrap;
-  const { effectiveTools, emptyExplicitToolAllowlistError, toolSearch } = toolCatalog;
+  const { effectiveTools, emptyExplicitToolAllowlistError, toolSearch, toolSearchRunPlan } =
+    toolCatalog;
   const { tools, uncompactedEffectiveTools } = bundleTools;
   const { nestedToolActivities } = toolBase;
   const hookAgentId = input.setup.sessionAgentId;
@@ -246,9 +247,11 @@ export async function runEmbeddedAttemptSettledPhase(
       },
       context: {
         ...(boundaryTimezone ? { boundaryTimezone } : {}),
+        capabilityToolNames: toolSearchRunPlan.capabilityToolNames,
         includeBoundaryTimestamp,
         isRawModelRun: input.isRawModelRun,
         ...(preparedUserTurnMessage ? { preparedUserTurnMessage } : {}),
+        sandboxSessionKey: input.setup.sandboxSessionKey,
         sessionAgentId: input.setup.sessionAgentId,
         setActiveSessionSystemPrompt,
         ...(systemPromptReport ? { systemPromptReport } : {}),

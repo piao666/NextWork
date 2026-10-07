@@ -1,3 +1,4 @@
+import { isTransientNetworkError } from "openclaw/plugin-sdk/retry-runtime";
 import { normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runtime";
 import type { Page, Request, Response, Route } from "playwright-core";
 import { toErrorObject } from "../infra/errors.js";
@@ -13,6 +14,8 @@ import {
 import { markPageRefBlocked, markTargetBlocked, pageTargetInfo } from "./pw-session-connection.js";
 
 type BrowserDocumentNavigationRequestKind = "top-level" | "subframe";
+
+const NAVIGATION_GUARD_CLEANUP_TIMEOUT_MS = 1_000;
 
 /** Classify requests that can navigate the selected page or one of its frames. */
 function classifyBrowserDocumentNavigationRequest(
@@ -421,33 +424,101 @@ export async function gotoPageWithNavigationGuard(
     browserProxyMode: opts.browserProxyMode,
   });
   let blockedError: unknown = null;
-
-  const handler = async (route: Route, request: Request) => {
-    if (blockedError) {
-      await route.abort().catch(() => {});
-      return;
-    }
-    const requestKind = classifyBrowserDocumentNavigationRequest(opts.page, request);
-    if (!requestKind) {
-      await continueRouteSafely(route);
-      return;
-    }
+  let guardError: { error: unknown } | undefined;
+  let guardActive = true;
+  let stopGuard!: () => void;
+  const stopSignal = new Promise<void>((resolve) => {
+    stopGuard = resolve;
+  });
+  const inFlight = new Set<Promise<void>>();
+  const abortRoute = async (route: Route) => {
     try {
-      await assertBrowserNavigationAllowed({
-        url: request.url(),
-        ...navigationPolicy,
-      });
-    } catch (err) {
-      if (isPolicyDenyNavigationError(err)) {
-        if (requestKind === "top-level") {
-          blockedError = err;
-        }
-        await route.abort().catch(() => {});
-        return;
-      }
-      throw err;
+      await route.abort();
+    } catch {
+      // A closed page or an already-handled route needs no further action.
     }
-    await continueRouteSafely(route);
+  };
+
+  const handler = (route: Route, request: Request): Promise<void> => {
+    const operation = (async () => {
+      // Playwright dispatches route callbacks independently of page.goto. All
+      // failures belong to this navigation, never the process event loop.
+      try {
+        if (!guardActive || blockedError || guardError) {
+          await abortRoute(route);
+          return;
+        }
+        const requestKind = classifyBrowserDocumentNavigationRequest(opts.page, request);
+        if (requestKind) {
+          try {
+            const allowed = await Promise.race([
+              assertBrowserNavigationAllowed({
+                url: request.url(),
+                ...navigationPolicy,
+              }).then(() => true),
+              stopSignal.then(() => false),
+            ]);
+            if (!allowed) {
+              await abortRoute(route);
+              return;
+            }
+          } catch (err) {
+            if (isPolicyDenyNavigationError(err)) {
+              if (requestKind === "top-level") {
+                blockedError = err;
+              }
+            } else if (!(requestKind === "subframe" && isTransientNetworkError(err))) {
+              guardError ??= { error: err };
+            }
+            // A failed subframe lookup must not fail a valid main document.
+            // Only lookup errors are isolated: continuation failures below
+            // remain observable even if they carry a transient network code.
+            await abortRoute(route);
+            return;
+          }
+        }
+        if (!guardActive || blockedError || guardError) {
+          await abortRoute(route);
+          return;
+        }
+        await continueRouteSafely(route);
+      } catch (err) {
+        guardError ??= { error: err };
+        await abortRoute(route);
+      }
+    })();
+    inFlight.add(operation);
+    const settled = () => {
+      inFlight.delete(operation);
+    };
+    void operation.then(settled, settled);
+    return operation;
+  };
+
+  const cleanupGuard = async (): Promise<unknown> => {
+    // Cancel admission and pending DNS before unroute: its browser-side update
+    // can hang on a lost transport. The losing DNS promise remains observed.
+    guardActive = false;
+    stopGuard();
+    const cleanup = (async () => {
+      const error = await removePageNavigationRequestGuard(opts.page, handler);
+      await Promise.allSettled(inFlight);
+      return error;
+    })();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        cleanup,
+        new Promise<Error>((resolve) => {
+          timer = setTimeout(
+            () => resolve(new Error("Browser navigation guard cleanup timed out")),
+            NAVIGATION_GUARD_CLEANUP_TIMEOUT_MS,
+          );
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
   };
 
   try {
@@ -455,7 +526,7 @@ export async function gotoPageWithNavigationGuard(
   } catch (err) {
     // Playwright registers the client route before browser-side setup can fail.
     // Remove this exact handler without replacing the original setup error.
-    await removePageNavigationRequestGuard(opts.page, handler);
+    await cleanupGuard();
     throw err;
   }
   let response: Response | null = null;
@@ -469,7 +540,7 @@ export async function gotoPageWithNavigationGuard(
     navigationError = err;
   }
 
-  const cleanupError = await removePageNavigationRequestGuard(opts.page, handler);
+  const cleanupError = await cleanupGuard();
   if (blockedError) {
     await closeBlockedNavigationTarget({
       cdpUrl: opts.cdpUrl,
@@ -477,6 +548,9 @@ export async function gotoPageWithNavigationGuard(
       targetId: opts.targetId,
     });
     throw toErrorObject(blockedError, "Non-Error thrown");
+  }
+  if (guardError) {
+    throw toErrorObject(guardError.error, "Non-Error thrown");
   }
   // A live-page cleanup failure is observable, but the original navigation
   // error owns the result and must not lose its precedence.

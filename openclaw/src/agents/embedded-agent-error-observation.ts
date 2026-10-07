@@ -6,7 +6,7 @@ import { normalizeOptionalString } from "@openclaw/normalization-core/string-coe
 import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
 import { readLoggingConfig } from "../logging/config.js";
 import { redactIdentifier } from "../logging/redact-identifier.js";
-import { getDefaultRedactPatterns, redactSensitiveText } from "../logging/redact.js";
+import { redactToolPayloadTextWithConfig } from "../logging/redact.js";
 import {
   classifyProviderRuntimeFailureKind,
   getApiErrorPayloadFingerprint,
@@ -74,13 +74,8 @@ function redactObservationText(text: string | undefined): string | undefined {
   // Observation logs must stay redacted even when operators disable general-purpose
   // log redaction, otherwise raw provider payloads leak back into always-on logs.
   const configuredPatterns = resolveConfiguredRedactPatterns();
-  return redactSensitiveText(text, {
-    mode: "tools",
-    patterns: [
-      ...getDefaultRedactPatterns(),
-      ...configuredPatterns,
-      ...OBSERVATION_EXTRA_REDACT_PATTERNS,
-    ],
+  return redactToolPayloadTextWithConfig(text, {
+    redactPatterns: [...configuredPatterns, ...OBSERVATION_EXTRA_REDACT_PATTERNS],
   });
 }
 

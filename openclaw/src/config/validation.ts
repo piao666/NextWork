@@ -7,6 +7,7 @@ import type { ChannelDmAllowFromMode } from "../channels/plugins/dm-access.js";
 import { planManifestModelCatalogSuppressions } from "../model-catalog/index.js";
 import { listChannelIdsForOwnershipMigration } from "../plugins/channel-presence-policy.js";
 import { normalizePluginsConfig, normalizePluginId } from "../plugins/config-state.js";
+import * as availability from "../plugins/discovery-availability.js";
 import { loadInstalledPluginIndexInstallRecordsSync } from "../plugins/installed-plugin-index-record-reader.js";
 import type { PluginManifestRegistry } from "../plugins/manifest-registry.js";
 import type { PluginMetadataSnapshot } from "../plugins/plugin-metadata-snapshot.js";
@@ -255,6 +256,10 @@ function validateConfigObjectWithPluginsBase(
     }
     registryDiagnosticsPushed = true;
     for (const diag of registry.diagnostics) {
+      if (diag.configDisposition === "preserve") {
+        warnings.push(availability.pluginDiagnosticToConfigWarning(diag, "plugins.load.paths"));
+        continue;
+      }
       const explicitPath = diag.pluginId
         ? resolveExplicitPluginReferencePath(explicitPluginReferences, diag.pluginId)
         : undefined;
@@ -287,6 +292,10 @@ function validateConfigObjectWithPluginsBase(
   };
 
   const ensureLoadedRegistryInfo = (): RegistryInfo => registryInfo ?? loadValidationRegistry();
+  const preserveUnavailableConfig = availability.createUnavailablePluginConfigPreserver(
+    () => ensureLoadedRegistryInfo().registry.diagnostics,
+    warnings,
+  );
 
   const ensureCompatPluginIds = (): ReadonlySet<string> => {
     if (compatPluginIds) {
@@ -483,7 +492,7 @@ function validateConfigObjectWithPluginsBase(
       return;
     }
     const activeProviderIds = collectActiveWebSearchProviderIds();
-    if (activeProviderIds.includes(trimmed)) {
+    if (activeProviderIds.includes(trimmed) || preserveUnavailableConfig(issuePath)) {
       return;
     }
     const installCatalogEntry = resolveWebSearchInstallCatalogEntries().find(
@@ -605,7 +614,7 @@ function validateConfigObjectWithPluginsBase(
   if (config.channels && isRecord(config.channels)) {
     for (const key of Object.keys(config.channels)) {
       const trimmed = key.trim();
-      if (!trimmed) {
+      if (!trimmed || preserveUnavailableConfig(`channels.${trimmed}`)) {
         continue;
       }
       if (!allowedChannels.has(trimmed)) {
@@ -690,7 +699,7 @@ function validateConfigObjectWithPluginsBase(
         }
       }
     }
-    if (!heartbeatChannelIds.has(normalized)) {
+    if (!heartbeatChannelIds.has(normalized) && !preserveUnavailableConfig(issuePath)) {
       issues.push({ path: issuePath, message: `unknown heartbeat target: ${target}` });
     }
   };

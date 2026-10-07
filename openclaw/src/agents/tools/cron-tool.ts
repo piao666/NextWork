@@ -450,21 +450,28 @@ export function createCronTool(opts?: CronToolOptions, deps?: CronToolDeps): Any
               const hasTarget =
                 (typeof delivery?.channel === "string" && delivery.channel.trim()) ||
                 (typeof delivery?.to === "string" && delivery.to.trim());
-              const shouldInfer =
-                (deliveryValue == null || delivery) &&
-                (mode === "" || mode === "announce") &&
-                !hasTarget;
-              if (shouldInfer) {
+              const canInfer =
+                (deliveryValue == null || delivery) && (mode === "" || mode === "announce");
+              if (canInfer) {
                 const inferred = resolveCronCreationDelivery({
                   cfg: runtimeConfig,
                   currentDeliveryContext: opts.currentDeliveryContext,
                   agentSessionKey: opts.agentSessionKey,
                 });
-                if (inferred) {
+                if (inferred && !hasTarget) {
                   (job as { delivery?: unknown }).delivery = {
                     ...inferred,
                     ...delivery,
                   } satisfies CronDelivery;
+                } else if (
+                  inferred?.accountId &&
+                  delivery &&
+                  !delivery.accountId &&
+                  normalizeLowercaseStringOrEmpty(delivery.channel) === inferred.channel
+                ) {
+                  // An explicit recipient still uses the active channel account.
+                  // Do not inherit a thread or override an explicit account/other channel.
+                  delivery.accountId = inferred.accountId;
                 }
               }
             }

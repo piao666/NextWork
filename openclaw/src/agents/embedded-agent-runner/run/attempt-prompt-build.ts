@@ -22,9 +22,11 @@ import {
 import type { getGlobalHookRunner } from "../../../plugins/hook-runner-global.js";
 import { annotateInterSessionPromptText } from "../../../sessions/input-provenance.js";
 import { resolveAdmittedRunActiveAssertion } from "../../admitted-run-context.js";
+import { resolveProcessToolScopeKey } from "../../bash-process-scope.js";
 import type { createCacheTrace } from "../../cache-trace.js";
 import { DEFAULT_CONTEXT_TOKENS } from "../../defaults.js";
 import { describeProviderRequestRoutingSummary } from "../../provider-attribution.js";
+import { buildActiveProcessSessionRuntimeFacts } from "../../runtime-facts-prompt.js";
 import type { AgentMessage } from "../../runtime/index.js";
 import type { AgentSession, SessionManager } from "../../sessions/index.js";
 import {
@@ -433,6 +435,7 @@ type PromptContextAttempt = Pick<
   | "contextTokenBudget"
   | "currentInboundContext"
   | "currentInboundEventKind"
+  | "operation"
   | "sessionId"
   | "sessionKey"
   | "suppressNextUserMessagePersistence"
@@ -478,6 +481,7 @@ type EmbeddedAttemptPromptContext = {
 export function prepareEmbeddedAttemptPromptContext(input: {
   attempt: PromptContextAttempt;
   boundaryTimezone?: string;
+  capabilityToolNames: ReadonlySet<string>;
   includeBoundaryTimestamp: boolean;
   isRawModelRun: boolean;
   messages: AgentMessage[];
@@ -485,6 +489,7 @@ export function prepareEmbeddedAttemptPromptContext(input: {
   heartbeatOutcomeContext?: string;
   prompt: PromptAssemblyContext;
   replaceSessionMessages: (messages: AgentMessage[]) => void;
+  sandboxSessionKey: string;
   sessionAgentId: string;
   setActiveSessionSystemPrompt: (systemPrompt: string) => void;
   systemPromptReport?: SessionSystemPromptReport;
@@ -616,12 +621,29 @@ export function prepareEmbeddedAttemptPromptContext(input: {
       input.setActiveSessionSystemPrompt(runtimeSystemPrompt);
     }
   }
+  // Background process snapshots stay below the system cache boundary: the stable
+  // system prompt keeps the process guidance while this per-turn carrier reports what
+  // is running now. Runtime-only turns never install the carrier, and raw probes or
+  // settled finalization do not act on background work.
+  const activeProcessRuntimeFacts =
+    isRuntimeOnlyTurn ||
+    input.isRawModelRun ||
+    attempt.operation === "settled-tool-finalization" ||
+    !input.capabilityToolNames.has("process")
+      ? undefined
+      : buildActiveProcessSessionRuntimeFacts({
+          scopeKey: resolveProcessToolScopeKey({
+            sessionKey: input.sandboxSessionKey,
+            agentId: input.sessionAgentId,
+          }),
+        });
   const runtimeContextForHook = isRuntimeOnlyTurn
     ? undefined
     : [
         currentInboundContextText,
         promptSubmission.runtimeContext?.trim(),
         input.heartbeatOutcomeContext?.trim(),
+        activeProcessRuntimeFacts,
       ]
         .filter((value): value is string => Boolean(value))
         .join("\n\n") || undefined;

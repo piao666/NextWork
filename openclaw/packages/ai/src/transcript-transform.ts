@@ -1,5 +1,6 @@
 import { resolveModelBoundThinkingReplayMode } from "./providers/anthropic-model-contract.js";
 import { isImageWithMediaPayload } from "./providers/tool-result-text.js";
+import { prepareReplayMessages } from "./transcript-replay-validation.js";
 import type {
   Api,
   AssistantMessage,
@@ -102,6 +103,9 @@ function transformAssistant<TApi extends Api>(
     if (block.type === "text") {
       return sameModel ? block : { type: "text" as const, text: block.text };
     }
+    if (block.type !== "toolCall") {
+      return block;
+    }
     const { thoughtSignature: _, ...unsigned } = block;
     // Pairing uses these IDs as shared keys, before model-specific normalization runs.
     const trimmedId = block.id.trim();
@@ -123,7 +127,7 @@ export function transformMessages<TApi extends Api>(
   normalizeToolCallId?: (id: string, model: Model<TApi>, source: AssistantMessage) => string,
 ): Message[] {
   const toolCallIdMap = new Map<string, string>();
-  const normalized = messages.map((message) =>
+  const normalized = prepareReplayMessages(messages).map((message) =>
     message.content == null ? Object.assign({}, message, { content: [] }) : message,
   );
   const transformed = downgradeUnsupportedImages(normalized, model).map((message) => {

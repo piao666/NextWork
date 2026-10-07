@@ -4,6 +4,7 @@ import {
   normalizeCronScheduledToolCallerOrigin,
   type CronScheduledToolCallerOrigin,
 } from "../cron/scheduled-tool-policy.js";
+import { resolveGlobalMap } from "../shared/global-singleton.js";
 
 export type CronCreatorAuthorityGrant = Readonly<{
   runId: string;
@@ -26,7 +27,16 @@ type CronCreatorAuthorityGrantEntry = {
   onOperationAbort?: () => void;
 };
 
-const grantsByToken = new Map<string, CronCreatorAuthorityGrantEntry>();
+// Bundled gateway handlers and plugin SDK chunks must redeem the same grants.
+const grantsByToken = resolveGlobalMap<string, CronCreatorAuthorityGrantEntry>(
+  Symbol.for("openclaw.cronCreatorAuthorityGrants"),
+  (grants) => {
+    for (const { scope } of grants.values()) {
+      revokeCronCreatorAuthorityRunScope(scope);
+    }
+    grants.clear();
+  },
+);
 
 function expiredAuthorityError(): Error & { status: number } {
   return Object.assign(

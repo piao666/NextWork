@@ -272,6 +272,10 @@ async function executeAgentTurnInternalWithRetryState(
     if (info.phase === "model_call_started" || info.phase === "process_spawned") {
       commitMcpAppModelContext();
     }
+    if (info.phase === "model_call_started") {
+      // The transcript now owns this turn; whole-turn replay would re-admit its keyed user.
+      overloadRetryState.modelCallStarted = true;
+    }
     if (info.phase === "tool_execution_started" || info.phase === "assistant_output_started") {
       markOverloadRetryUnsafeToReplay(overloadRetryState);
     }
@@ -536,6 +540,7 @@ async function executeAgentTurnInternal(
     retryCount: 0,
     turnStartedAtMs: Date.now(),
     unsafeToReplay: false,
+    modelCallStarted: false,
     noticeSent: false,
     completed: false,
   };

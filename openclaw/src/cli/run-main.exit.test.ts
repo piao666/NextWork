@@ -64,6 +64,7 @@ const pinConfigDirMock = vi.hoisted(() => vi.fn());
 const pinRuntimePathsMock = vi.hoisted(() => vi.fn());
 const ensurePathMock = vi.hoisted(() => vi.fn());
 const assertRuntimeMock = vi.hoisted(() => vi.fn());
+const installUnhandledRejectionHandlerMock = vi.hoisted(() => vi.fn());
 const closeActiveMemorySearchManagersMock = vi.hoisted(() => vi.fn(async () => {}));
 const hasMemoryRuntimeMock = vi.hoisted(() => vi.fn(() => false));
 const listRegisteredAgentHarnessesMock = vi.hoisted(() => vi.fn((): unknown[] => []));
@@ -330,6 +331,11 @@ vi.mock("../infra/path-env.js", () => ({
 
 vi.mock("../infra/runtime-guard.js", () => ({
   assertSupportedRuntime: assertRuntimeMock,
+}));
+
+vi.mock("../infra/unhandled-rejections.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../infra/unhandled-rejections.js")>()),
+  installUnhandledRejectionHandler: installUnhandledRejectionHandlerMock,
 }));
 
 vi.mock("../plugins/memory-runtime.js", () => ({
@@ -1012,6 +1018,51 @@ describe("runCli exit behavior", () => {
     const parseOrder = commanderParseAsyncMock.mock.invocationCallOrder[0] ?? 0;
     expect(captureOrder).toBeGreaterThan(0);
     expect(parseOrder).toBeGreaterThan(captureOrder);
+  });
+
+  it.each([
+    { name: "bare Gateway", args: ["gateway"], proxy: undefined, full: false },
+    { name: "Gateway run", args: ["gateway", "run"], proxy: undefined, full: false },
+    {
+      name: "Gateway after proxy bootstrap",
+      args: ["gateway", "run"],
+      proxy: "http://127.0.0.1:19876",
+      full: false,
+    },
+    {
+      name: "full Commander Gateway",
+      args: ["--log-level", "debug", "gateway", "run"],
+      proxy: undefined,
+      full: true,
+    },
+  ])("installs the rejection policy once before $name starts", async ({ args, proxy, full }) => {
+    commanderParseAsyncMock.mockImplementationOnce(async () => {
+      expect(installUnhandledRejectionHandlerMock).toHaveBeenCalledOnce();
+    });
+    if (full) {
+      tryRouteCliMock.mockResolvedValueOnce(false);
+      buildProgramMock.mockReturnValueOnce({
+        commands: [{ name: () => "gateway", aliases: () => [] }],
+        parseAsync: commanderParseAsyncMock,
+      });
+    }
+    await withEnvAsync(
+      {
+        HTTP_PROXY: proxy,
+        HTTPS_PROXY: undefined,
+        ALL_PROXY: undefined,
+        http_proxy: undefined,
+        https_proxy: undefined,
+        all_proxy: undefined,
+        OPENCLAW_DEBUG_PROXY_ENABLED: undefined,
+        OPENCLAW_DEBUG_PROXY_REQUIRE: undefined,
+      },
+      () => runCli(["node", "openclaw", ...args]),
+    );
+
+    expect(commanderParseAsyncMock).toHaveBeenCalledOnce();
+    expect(installUnhandledRejectionHandlerMock).toHaveBeenCalledOnce();
+    expect(buildProgramMock).toHaveBeenCalledTimes(full ? 1 : 0);
   });
 
   it("configures the gateway foreground fast path with the standard CLI bootstrap", async () => {

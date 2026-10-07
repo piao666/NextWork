@@ -798,3 +798,546 @@ dev 引擎跑 `vendor/openclaw-runtime/win-x64/`。**0927 起该目录已无 `ga
 
 **落盘方式**：补丁本体 + `openclaw/src/agents/tool-loop-detection.ts` 一起提交
 （不做 skip-worktree）。
+
+## 重新出现的 workspace setup marker 夺权（0918 上游 / 1001 落盘）
+
+**上游 commit**：`36454575c`，patch 名 `openclaw-workspace-setup-recovery.patch`。
+
+**现象**：一次已完成的 workspace 迁移之后，被淘汰的 setup JSON 又被重新生成出来，并重新拿到
+权威，导致启动迁移和 Doctor 同时报 `legacy workspace setup conflicts with canonical SQLite
+state`——**即使 canonical 的 setup 状态与上一次迁移 receipt 仍然吻合**。用户侧表现为启动迁移
+反复失败、一键修复也修不动。
+
+**根因**：`state-migrations.workspace-setup.ts` 只按「源或 claim 可能存在」
+（`sourceOrClaimMayExist`）决定要不要把 legacy 源纳入候选，不看它是不是「迁移已完成之后又冒出来
+的新世代」。于是一个已经退休的文件只要重新出现，就会被当作待迁移的有效源，与 SQLite 里的
+canonical 状态冲突。
+
+**修法**（一个新模块 + 三处接线）：
+- 新增 `state-migrations.workspace-setup-recovery.ts`，导出 `hasPendingWorkspaceSetupRecovery()`
+  与 `recoverReappearedWorkspaceSetup()`。
+- `workspace-setup.ts` 的候选收集里，`sourceOrClaimMayExist(sourcePath)` 之外**并上**
+  `hasPendingWorkspaceSetupRecovery(source, params.env)`——先让它进入候选，才有机会被鉴别与归档。
+- 同文件在 `receipt` 存在时调用 `recoverReappearedWorkspaceSetup(...)`，命中则**直接返回**恢复结果。
+- `workspace-setup-store.ts` 的 `setupFingerprint` 由模块私有改为 `export`，供恢复模块比对指纹。
+
+**放行三个前提缺一不可**：同一个 canonical workspace 身份、一份「上一份源已被删除」的已完成
+receipt、以及匹配的 canonical setup 指纹。进来的文件还必须通过既有的版本/字段/时间戳校验，
+且只包含 SQLite 里已经有的里程碑。
+
+**归档而不是删除**：清理前先把原始字节存成独立普通文件
+`OPENCLAW_STATE_DIR/workspace-setup-quarantine/<source-key-hash>/<sha256>.json`，校验大小和
+SHA-256，再把路径与新源摘要记进一条**非权威**的迁移 receipt。备份拒绝符号链接/硬链接穿越，
+保留 UTF-8 BOM 与空白字符。**只更新迁移账本，不动 SQLite 里的 workspace setup 事实**。
+
+**我方落盘**：
+- `scripts/patches/v2026.8.1/openclaw-workspace-setup-recovery.patch`（861 行，与上游逐字节一致）
+- `scripts/apply-openclaw-patches.cjs` 的 `v20260801StrongPatchValidators` 加 entry（严格字母序，
+  落在 `openclaw-windows-file-path-redaction.patch` 之后）
+- `src/main/libs/openclawPatches/v20260801UpgradeDecisions.test.ts` 的 `RETAINED_PATCHES` 登记
+- 引擎树落 4 个文件（2 改 + 2 新），洗回 LF；复跑 `Applied: 0, Skipped: 65` 幂等
+
+**刻意未搬的两件**（承载件缺，且不属于运行时 bug 修复）：
+- `scripts/bundle-openclaw-startup-migration.cjs`——上游的**构建期守卫**：打 bundle 时再校验一遍
+  引擎源码里确实有 patch 痕迹（`await recoverReappearedWorkspaceSetup(`），没有就拒绝打包。我方
+  没有这个脚本，也**没有任何等价的「patch 未应用就拒绝 bundle」检查**（`grep persistConfig scripts/`
+  零命中）——我方流程是 `apply-openclaw-patches.cjs` → build，应用与打包本来就是前后两步。属
+  防御性 fail-fast，不搬。
+- `tests/openclawWorkspaceSetupRecovery.integration.test.ts`——依赖上游的
+  `src/shared/openclawEngine/startupMigration.ts`（`OpenClawStartupMigrationOwner`）与
+  `tests/helpers/openclawGatewayRepairSmoke`，这两个在我方**零命中**（我方启动迁移走
+  `openclawConfigSync.ts` / `openclawEngineManager.ts`，没有这层抽象）。该测试本身是
+  `describe.skipIf(!process.env.OPENCLAW_STARTUP_MIGRATION_RUNTIME)` 型，默认整组跳过，
+  搬过来也跑不了。
+
+## 模型调用已开始后不再整轮 replay（0918 上游 / 1001 落盘）
+
+**上游 commit**：`3213ef065`，patch 名 `openclaw-skip-turn-replay-after-model-call.patch`。
+（该 commit 在**孤儿分支**上、不在 `netease/main`，`%P` 为空；但 patch 本体与我方逐字节一致。）
+
+**现象**：provider 真的报了错（HTTP 503、超时……），用户看到的却是通用的 `LLM request failed.`，
+真实错因被吞掉。日志里真正的报错是 `Session transcript keyed user is outside the current turn`。
+
+**根因**：一次已经**开始**的模型调用会把本轮的 keyed user 消息提交进 transcript。此后若整轮
+replay，就会与这条已提交的记录相撞——replay 被引擎拒绝，**provider 的真错反而被 replay 失败
+盖住**。
+
+**修法**：给 `OverloadRetryState` 加 `modelCallStarted: boolean`。
+- `agent-runner-execution.ts`：收到 `model_call_started` 相位时置 true；初始 state 置 false。
+- `agent-runner-error-handler.ts`：**两处**外层 replay 门（overload 重试、transient HTTP 重试）
+  各加一条 `!params.overloadRetryState.modelCallStarted`。
+- 既有参数化测试把 `model_call_started` 并进「不 replay 的相位」用例集，另加 2 条直测。
+
+**注意别混**：`tool_execution_started` / `assistant_output_started` 走的是另一条路
+（`markOverloadRetryUnsafeToReplay`），本补丁**不动**它。两者语义不同：那条是「重放不安全」，
+这条是「transcript 已经接管本轮」。
+
+**我方落盘**：
+- `scripts/patches/v2026.8.1/openclaw-skip-turn-replay-after-model-call.patch`（128 行，逐字节一致）
+- `scripts/apply-openclaw-patches.cjs` 的 `v20260801StrongPatchValidators` 加 entry
+- `RETAINED_PATCHES` 登记（`openclaw-skip-disabled-web-search-discovery.patch` 之后）
+- 引擎树落 3 个文件（2 改 + 1 测试），洗回 LF；复跑 `Applied: 0, Skipped: 66` 幂等
+
+## Windows / POSIX 路径被误当 AWS 密钥 redact（0914 上游 / 1002 落盘）
+
+**上游 commit**：`6a6768bb4`（`fix(openclaw): strengthen windows file path redaction patch`），
+patch 名 `openclaw-windows-file-path-redaction.patch`。
+
+**现象**：文件路径被日志脱敏误伤。任何含 40 字符 base64 形态片段的**根路径**
+（`/Users/tester/Library/Application Support/LobsterAI/.../gateway-token`、
+`C:/Users/.../deck.pptx`）会命中 AWS Secret Access Key 启发式而被 mask，用户与模型看到的是
+被打码的路径——**mac 上路径不可读就是这个**。
+
+**两条路线的差别（本段重点）**：
+- 我方旧 patch（28 行）在 `AWS_SECRET_ACCESS_KEY_VALUE_BOUNDARY` 上加
+  `(?<![A-Za-z]:)` lookbehind，只挡「字母 + 冒号」紧跟 token 的盘符型路径。
+- 上游强化版改用**路径感知判定**：新增 `src/logging/redact-file-path.ts` 的
+  `isAwsSecretFilePathMatch(input, offset, token)`，按 `FILE_PATH_ROOT`（`file:///`、`X:/`、
+  `\\`、`/`、`~/`、`$HOME/`、`./`）判根，按引号/参数边界判范围，且要求 token 有**文件名延续**
+  （`.`/`-`/`_`/`\`）才豁免——完整 AWS token 永不豁免。
+- **我方 lookbehind 是缺陷方案，必须移除**：它会让 `x:` + 完整密钥这类「冒号前缀」**漏 redact**；
+  上游测试用例 `x:${secret}` 明确要求继续 mask。
+
+**修法（上游强化版，6 文件）**：`redact-patterns.ts` 导出 `AWS_...REDACT_PATTERN`；新增
+`redact-file-path.ts`；`redact.ts` 加 `bareAwsSecretPatterns` / `builtInPatternStarts` 两个
+Weak 容器与 `mergeRedactPatterns`，在**两处**脱敏路径上对 bare-AWS 模式套用路径豁免（区分内置与
+用户自定义规则，用户规则始终优先）；`redact.test.ts` 保留 windowsPath 断言；新增
+`redact-file-path.test.ts`（14 case）；`embedded-agent-error-observation.ts` 改用
+`redactToolPayloadTextWithConfig`。
+
+**我方落盘**：
+- `scripts/patches/v2026.8.1/openclaw-windows-file-path-redaction.patch`（**421 行**，上游强化版，逐字节一致）
+- `scripts/apply-openclaw-patches.cjs` 的 `v20260801StrongPatchValidators` 条目换成上游 6 文件版；
+  旧的 lookbehind 校验串同步删除
+- 引擎树先手工回退两处旧痕迹（`redact-patterns.ts` 去 lookbehind、`redact.test.ts` 去 windowsPath
+  断言），再由 applier 正向 apply 落 7 个文件（5 改 + 2 新），洗回 LF
+- `RETAINED_PATCHES` 无需改（patch 文件名未变）
+- 复跑 `Applied: 0, Skipped: 66` 幂等；`vitest run redact-file-path.test.ts redact.test.ts` = 213 passed
+
+## Active exec sessions 移出 system prompt 缓存边界（0922 上游 / 1002 落盘）
+
+**上游 commit**：`1bc4d0930`（`fix(openclaw): keep active exec sessions below system prompt cache
+boundary`），patch 名 `openclaw-active-exec-sessions-runtime-context.patch`。
+
+**现象**：OpenAI Completions 路由下，整个 system prompt 是历史**前面的一条消息**。只要后台有 `exec`
+进程在跑，每轮的 `Active exec sessions:` 快照就不同 → **请求首字节被改写** → provider 的前缀缓存
+**整段 miss**，历史按全价重计。上游 2026-09-22 的账单显示每次 miss 约重算 850K tokens。
+
+**修法**：把每轮的 `Active exec sessions:` 快照从 system prompt 的 `## Runtime` 段搬进**当前用户轮的
+隐藏 runtime-context 载体**（对齐上游 `#140799`，v2026.9.3 发布）。稳定的指引行
+（`Before input: process log; ...`）仍留在 system prompt（只要 `process` 工具可调用）。载体块仅当会话
+作用域有运行中后台进程时才发出，空闲轮不增字节。另：`prepareEmbeddedAttemptPromptContext` 现在要求
+`capabilityToolNames` 与 `sandboxSessionKey`，由 settled 阶段从 prepared tool catalog 与 attempt setup 供给。
+
+**行为保留**：纯运行时轮（心跳/cron 无用户消息）在 v2026.8.1 不装载体，因此看不到进程列表；compaction
+钩子仍保留结构化 `activeProcessSessions` 数据。
+
+**范围**：14 文件——`runtime-facts-prompt.ts` 新增 `buildActiveProcessSessionRuntimeFacts` 与
+`ACTIVE_EXEC_SESSIONS_HEADER`；`attempt-prompt-build.ts` 构造、`attempt-settle.ts` 传参；
+`system-prompt.ts` / `attempt-system-prompt-prepare.ts` 去掉快照渲染。
+
+**我方落盘**：
+- `scripts/patches/v2026.8.1/openclaw-active-exec-sessions-runtime-context.patch`（574 行，逐字节一致）
+- `scripts/apply-openclaw-patches.cjs` 的 `v20260801StrongPatchValidators` 加 entry（7 文件校验 +
+  `forbiddenSnippets` 反查旧标识）
+- `RETAINED_PATCHES` 登记（`openclaw-aborted-tool-loop-breaker.patch` 之后）
+- `v20260801UpgradeDecisions.test.ts` 加 `expectPatchContains` 断言
+- 引擎树落 14 文件（5 改 + 9 测试/新建），洗回 LF；复跑幂等 `Applied: 0, Skipped: 67`
+
+## 插件不可用不再阻断整个 Gateway 启动（0918 上游 / 1002 落盘）
+
+**上游 commit**：`835c4b750`，patch 名 `zzz-openclaw-plugin-degraded-startup.patch`。
+
+**现象**：插件修复失败、或插件来源拿不到 doctor 载荷时，启动前置检查**直接抛异常**，
+一个坏插件就能把整条 Gateway 拖下水 —— `doctor-config-preflight-startup.ts` 用
+`blockingDiagnostic` 直接阻断启动。
+
+**修法（上游 46 文件 / 2463 行）**：
+- 新增 `collectPluginHealthAvailability(findings, pluginId, run)`：把每个插件的注册/加载异常
+  **收敛成 `HealthFinding`**（带 `errorCode`）而不是让它冒泡。`registerBundledHealthChecks` 因此
+  从 `void` 改为返回 `HealthFinding[]`，memory-core / codex / policy / cua-computer /
+  worker-provider 五处注册全部套进它。
+- `listExtensionHealthChecksForDoctor(coreChecks, unavailablePlugins)` 新增第二参数：对不可用
+  owner 的 check **保留 id 选择能力但换成 stub**（`detect` 只回该 finding、`repair` 置空），
+  既不执行陈旧回调，也不破坏健康轮次的注册。
+- `doctor-config-preflight-startup.ts` 改走
+  `setActiveDegradedPlugins(pluginConvergence.quarantinedPlugins)` + 启动迁移告警，
+  `blockingDiagnostic` 退出；`doctor-config-preflight-plugin-verification.ts` 的失败改走
+  `convergence.smokeFailures`。
+- 新建 `src/flows/plugin-health-availability.ts`、`src/plugins/discovery-availability.ts`、
+  `src/plugins/doctor-compatibility-migration.ts`、`src/flows/doctor-config-validation-findings.ts`。
+- 顺带：`configValidationIssuesToHealthFindings` 从 `doctor-core-checks.ts` **移入**
+  `doctor-config-validation-findings.ts`（原文件改 re-export）；
+  `finalConfigValidationCheck.detect` 的早退条件由 `!snap.exists || snap.valid` 收窄成
+  `!snap.exists`，并**新增消费 `snap.warnings`**。
+- 顺带：`doctor-lint --json` 输出新增 `warnings` 数组与 finding 的 `errorCode` 字段。
+
+**我方落盘（45 文件 / 2421 行）**：
+- **剔除了上游 `src/cli/update-cli/post-core-plugin-convergence.test.ts` 的整段 hunk**：
+  我方该文件是独立演进版（blob `a90f88df` ≠ 上游 pre-image `b619c024009`），整段打不上；
+  剔除后其余 45 文件 `git apply --check` 全过。
+- `scripts/apply-openclaw-patches.cjs` 的 validator 以**追加赋值**形式写入
+  （`v20260801StrongPatchValidators['zzz-openclaw-plugin-degraded-startup.patch'] = [...]`，
+  6 文件校验 + 3 处 `forbiddenSnippets` 反查旧标识）
+- `RETAINED_PATCHES` 登记（`zz-openclaw-task-cwd-system-prompt.patch` 之后）
+- 引擎树落 45 文件，洗回 LF；复跑幂等 `Applied: 0, Skipped: 68`
+- **手工并合 1 处**：`post-core-plugin-convergence.test.ts` 的 guidance 断言改成
+  `` `Fix file access for ${path.join("/p/brave", "package.json")} ...` ``（上游 hunk 3）。
+  源码用 `path.join` 在 Windows 产反斜杠，测试硬编码正斜杠必红 —— 这是**既有红**、与 patch
+  本体无关，但补上 hunk 3 才是上游完整形态。
+
+**测试**：`post-core-plugin-convergence.test.ts` 32 passed。其余 11 个受影响测试文件
+`1 failed | 114 passed | 3 skipped`；唯一失败是
+`src/commands/doctor-lint.test.ts > reports disabled Codex plugin routes through doctor lint`
+（`checksRun: 1` 但 `findings: []`、exitCode 0）。**已用探针证实与本次落盘无关**：
+- 该用例的判定链 `codex-route-config-scan.ts` → `codex-route-model-ref.ts` →
+  `codex-plugin-diagnostics.ts` → `openai-routing.ts` **全部不在本 patch 的 45 文件内**，
+  `codexSessionRoutesCheck` 一字未改；
+- 用一次性探针（不引入任何被 patch 管理的文件）直接调用
+  `collectDisabledCodexPluginRouteIssues(用例 cfg, {...process.env})`，返回 **`[]`**。
+  即该判定在 B7 落盘前后的输入与实现完全相同，属**环境相关的既有红**
+  （`ctx.env` 取自 `{...process.env}`，本机环境下 `gpt-5.5` 未被判为 codex runtime）。
+
+## SQLite 只读 worker 结果走 stdout 被原生钩子污染（0918 上游 / 1002 落盘）
+
+**上游 commit**：`f6945a7c7`，patch 名 `openclaw-sqlite-readonly-result-file.patch`（397 行 / 3 文件）。
+
+**现象**：只读快照的 worker 把结果 `JSON.stringify` 后写 stdout，父进程 `JSON.parse(stdout)` 严格解析。
+Windows 上进程钩子／安全软件**在 worker 成功退出之后仍会往 stdout 追加诊断**（本机实测就会混入
+`#< CLIXML ...>` 这类 PowerShell 进度流）→ 解析失败 → 整条只读快照链路报 "returned invalid JSON"。
+
+**修法**：结果改走**每次调用的私有临时文件**
+（`<private-tmp>/openclaw-sqlite-result-<pid>-<uuid>/result.json`）。父进程用
+`readSqliteReadOnlyWorkerResult` 读：`lstat` 校验单硬链接、`≤64KB`、`O_NOFOLLOW` 打开后 `fstat`
+比对身份；子进程 `writeFileSync(..., { flag: "wx", mode: 0o600 })` 独占创建。
+**刻意不留 stdout fallback** —— patch 的提交信息原话是 "Rebuild the parent and worker together;
+there is deliberately no stdout fallback"。worker 的「缺参」分支也从写 stdout 改成写 stderr。
+
+**我方落盘**：
+- patch 397 行（2 改 + 1 新）逐字节拷入
+- validator 追加赋值：3 文件校验，含 `forbiddenSnippets: ['JSON.parse(stdout)']`（旧解析）
+  与 `['process.stdout.write(JSON.stringify']`（worker 旧写法）反查
+- `RETAINED_PATCHES` 登记（`openclaw-skip-turn-replay-after-model-call.patch` 之后）
+- 引擎树落 3 文件，洗回 LF；复跑幂等 `Applied: 0, Skipped: 69`
+- 主仓 patch 集合断言 19 passed
+
+**测试**：`src/infra/sqlite-readonly-location.test.ts` = `22 failed | 23 passed | 3 skipped`。
+**22 条全是 Windows 平台既有红、与本次落盘零关系**，三条判据：
+1. 15 条集中在 `private cache allocation failure {ENOSPC,EDQUOT,EACCES,EPERM,EROFS} × 3 mode`
+   —— 测试 mock `XDG_CACHE_HOME` 后断言错误消息含该路径，但 `tmp-openclaw-dir.ts` 写死
+   `skipPreferredOnWindows: true` → Windows 上 preferredDir 被忽略、staging root 走 `%TEMP%` → 必红；
+2. 3 条是 `expected 438 to be 448`（`mode & 0o777`，0o666 vs 0o700）—— Windows 无 POSIX 权限位；
+3. 其余 4 条（错误对象不匹配 / `disk I/O error errcode=778`）同源。
+   这些用例走 `prepareSqliteReadOnlyLocationInProcess`，而 B10 对
+   `resolvePrivateSqliteSnapshotStagingRoot` / `sqliteSnapshotStagingError` / in-process 路径
+   **只有 context 与引用行、没有修改**（grep 证实），patch 也不含任何测试文件。
+- **反向验证修复确实生效**：失败里**没有一条**是 `returned no JSON result` / `invalid JSON`，
+  且首个失败用例已拿到 `prepared.location` 才断在权限位上 → 新的结果文件协议在 Windows 上跑通。
+
+## 私有 Windows 目录改走 koffi 原生，不再 spawn PowerShell（0918 上游 / 1002 落盘）
+
+**上游 commit**：`3ed97da45`（backport 上游 `d1175e88b` / PR #140593，对应 v2026.9.3），
+patch 名 `openclaw-windows-private-directory-native.patch`（888 行 / 6 文件）。
+
+**现象**：v2026.8.1 用 `powershell.exe -EncodedCommand` + C# `Add-Type` 编译步骤创建私有 SQLite
+暂存目录。安全软件或组策略一旦拒绝 `LobsterAI.exe → powershell.exe`（CreateProcess ACCESS_DENIED，
+Node 报成 `spawn EPERM`），**老会话导入、设备身份迁移、Gateway write-admission 预检、Doctor 全部中断，
+且一键修复与重装都救不回**。
+
+**修法**：改用 koffi 调 Win32 安全 API —— `OpenProcessToken` → `GetTokenInformation(TokenUser)`
+→ `ConvertSidToStringSidW` 取当前进程 SID，拼 SDDL
+`O:<sid>D:P(A;OICI;FA;;;<sid>)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`，
+经 `ConvertStringSecurityDescriptorToSecurityDescriptorW` 转成 SECURITY_ATTRIBUTES 后由
+`CreateDirectoryW` **原子创建**（protected + inheritable DACL，避免 create-then-ACL 的竞态）。
+`sqlite-private-directory.ts` 由 211 行砍到 20 行、整段删除 PowerShell 实现，改为
+`import { createPrivateWindowsDirectory } from "./windows-private-directory.js"`；
+`windows-powershell-spawn.ts` 的 `sanitizePowerShellOutputText` 由 export 改私有（已无外部消费者）。
+
+**LobsterAI 追加（上游 commit 里没有的一段）**：koffi 加载失败时（stub 包，或安全软件拦 addon），
+**`%USERPROFILE%` 内的根目录回退到「独占 mkdir + 继承 owner/SYSTEM/Administrators ACL」**，
+profile 之外的根仍 **fail-closed**。理由：`%USERPROFILE%`（含 `%LOCALAPPDATA%` 与用户 `%TEMP%`）
+本身的 DACL 已等价；其余位置不接受降级。
+
+**我方落盘（6 处；上游同一提交动 11 处）**：
+- patch 888 行 / 6 文件（2 改 + 4 新增，其中 3 个是测试）逐字节拷入
+- 新建 `scripts/openclaw-native-private-directory.cjs`（守卫，67 行逐字节）
+- `scripts/prune-openclaw-runtime.cjs`：加 `resolvePackagesToStub(target)` /
+  `trimKoffiBuildFiles` / `readRuntimeTarget` / `isWindowsRuntimeTarget`，Step 2 与 Step 2a 改走
+  过滤后的列表 —— **Windows runtime 保留 koffi 真包**（当前产物里它是 stub，仅 3.0K），并裁掉
+  `doc`/`vendor`/`CHANGELOG.md`/`cnoke.cjs` 这些构建期内容。顺带更新了 koffi 那行已经过时的注释
+  （原文写「not needed in gateway mode」，B14 之后不成立）。
+- `scripts/bundle-openclaw-gateway.cjs`：require 守卫 + 两处 `assertOpenClawBundleUsesNativePrivateDirectory`
+  （up-to-date 早退分支 + 构建完成分支）
+- validator 追加赋值（2 文件校验；`sqlite-private-directory.ts` 反查 `Add-Type -TypeDefinition` /
+  `resolveSystemBin("powershell")` / `OpenClawPrivateDirectory`）
+- `RETAINED_PATCHES` +1、新建 `tests/openclawNativePrivateDirectory.test.ts`、
+  `tests/pruneOpenClawRuntime.test.ts` 补 3 个 koffi 用例
+- 引擎树落 6 文件 → 洗 LF → 复跑幂等 **`Applied: 0, Skipped: 70`**
+
+**我方刻意不落的 3 处（上游有、我方无对应文件）**：`scripts/openclaw-runtime-payload.cjs`、
+`scripts/bundle-openclaw-startup-migration.cjs`、`tests/openclawWindowsPayload.test.ts`。
+其中第一个是**等价满足**而非缺失：上游该脚本负责「koffi 是 stub 时把 `@koromix/koffi-*` 平台包一并
+排除」，而我方 prune 的 Step 2a 只删**有作用域的**被 stub 包的平台兄弟目录，koffi 未加作用域前缀
+→ `@koromix/koffi-win32-x64` **从来就没被剔除**（实测 runtime 里 1.1M 仍在），所以「保留真 koffi」
+之后平台包天然齐备，不需要这一步。
+
+**测试**：引擎 `windows-private-directory.test.ts` + `sqlite-private-directory.windows.test.ts`
++ `sqlite-private-directory.test.ts` = **15 passed**（含真跑 koffi 原生路径的
+`creates protected directories without spawning PowerShell or a compiler`）；
+主仓 `openclawNativePrivateDirectory.test.ts` + `pruneOpenClawRuntime.test.ts`（9）+
+`v20260801UpgradeDecisions.test.ts` = **30 passed**。
+
+**⚠️ 构建闸门（不是缺陷，是设计）**：守卫要求 bundle 里出现 NATIVE marker
+`(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`。落 B14 后**旧的缓存 bundle 会被 `bundle-openclaw-gateway`
+拦下并 `exit 1`** —— 因为它的 mtime 比 entry 新但仍含 PowerShell 实现。正常构建流程
+（patch → 重建 dist → bundle）不会命中；只有「dist 没重建、bundle 命中 cache」时才 fail-closed，
+这是刻意的：宁可失败也不要发一个仍 spawn PowerShell 的包。
+
+## IM 配对改走 Gateway RPC，客户端不再读写旧 JSON（0911 上游 / 1002 落盘）
+
+**上游 commit**：`d79b4db6f`（`fix(im): manage pairing through OpenClaw gateway`，2026-09-11）。
+patch 名 `openclaw-channel-pairing-list-details.patch`，**189 行 / 3 文件**：给 gateway-protocol 的
+`channel-pairing.ts` 加可选字段 `allowFrom`/`code` 与入参 `includeCodes`/`includeAllowFrom`，
+改 `src/gateway/server-methods/channel-pairing.ts` 及其测试；**默认响应与 `operator.pairing` 权限不变**。
+上游另有设计说明 `specs/refactors/openclaw-upgrade/2026-09-10-im-pairing-sqlite.md`（我方无此文件）。
+
+**为什么是我方真缺陷**：v2026.8.1 已把 IM 待配对请求与已批准名单搬进共享 SQLite，启动迁移只负责把旧
+`credentials/*-pairing.json`、`*-allowFrom.json` **一次性导入**。而我方 `src/main/im/imPairingStore.ts`
+（**187 行**）仍在**持续读写这些 JSON** → 新请求进 SQLite 不进旧 JSON（界面看不到）；界面批准写回旧
+JSON（运行时读的是 SQLite，**授权不生效**）。取证：`git apply --check` **PASS** 且该文件仍是
+fs/path/JSON 实现。
+
+**引擎 patch 为什么不可省**：`channels.pairing.list` 默认**不返回配对码、不返回授权名单**（防越权泄露）；
+客户端「让用户输码后按码定位请求」必须显式请求 → 没有这个 patch，界面拿不到码。
+
+**我方落盘**：
+- 新建 `src/shared/im/pairing.ts`（46 行）：IPC 名、`OpenClawPairingMethod`、5 个失败码、DTO
+- `src/main/im/imPairingStore.ts` **整份覆盖**为 91 行版：不再碰 fs/path/JSON；
+  list 调 RPC `{channel, accountId?, includeCodes: true, includeAllowFrom: true}` + zod 校验 +
+  **scope 校验防串号**；`resolvePairingCode` **按码唯一匹配**后交 `{channel, accountId, requestId}` 给官方
+  approve/dismiss（不重算身份、不复制 schema、不改写官方审批事务）；超时 10s
+- `src/main/main.ts` 三个 handler 改走 `getGatewayClient() ?? null`，失败按 `IMPairingError.code` 回报
+  （网关不可用明确报错，**不回退旧 JSON**）；**删掉批准后的 `syncOpenClawConfig` 与 `getStateDir()`**
+- `preload.ts` / `renderer/services/im.ts` / `renderer/types/*` 三方法补 `accountId`；
+  七个实例页传 `instanceId.slice(0, 8)`（与配置同步一致），企业微信的输入与反馈状态也按账号区分；
+  `i18n.ts` zh/en 各 +6 键
+- validator 追加赋值（1 文件 / 4 snippets）、`RETAINED_PATCHES` +1、renderer 10 文件
+- **删除** `tests/imPairingStore.test.mjs`（测的是已不存在的 JSON 实现）；新建
+  `src/main/im/imPairingStore.test.ts`（113 行）、`tests/imPairingStore.integration.test.ts`（162 行，
+  `test.skipIf(!runtimeRoot)`，需 `OPENCLAW_PAIRING_RUNTIME` 指向带补丁产物）+ fixture 3 文件
+- 引擎树落 3 文件 → 洗 LF → 复跑幂等 **`Applied: 0, Skipped: 71`**
+- **NIM 实例页没有配对区，未改**
+
+**测试**：主仓 `imPairingStore.test.ts` **21 passed**；引擎 `channel-pairing.test.ts` **6 passed**
+（含新增「显式请求才返回码与账号级批准」）；patch 集合断言 **19 passed**。
+
+**⚠️ 配对策略在部分渠道不是访问控制保障（我方实测，非照搬上游）**：
+
+| 渠道 | 我方证据 | 结论 |
+| --- | --- | --- |
+| QQ | `vendor/openclaw-plugins/qqbot/package.json` = `@tencent-connect/openclaw-qqbot` **2.0.1**，与上游同版 | 上游「未注册 `pairing` adapter，官方 RPC 不接受该渠道」**直接适用** |
+| 钉钉 | 我方 **0.8.23**（上游写 0.8.26）；`dist/message-handler-0NLKAqHU.mjs:1357` 明写 `dmPolicy === "pairing"` → `dmPolicy="pairing" 暂不支持，将按 "open" 策略处理` | **同病且我方实证**：钉钉 pairing 不得当访问控制 |
+| POPO | `vendor/openclaw-plugins/` 与 `vendor/openclaw-runtime/win-x64/third-party-extensions/` 里**都没有 `moltbot-popo`**（但 `src/shared/platform/constants.ts:98-102` 已登记 `id: 'popo'` / `channel: 'moltbot-popo'`） | 上游那条限制**对我方当前产物不适用**（插件未随包），将来随包需重核 |
+
+→ **B4 修好的是「客户端与引擎数据源不一致」，不等于「配对策略在所有渠道生效」**，两者分开验收。
+
+---
+
+## 微信扫码按 channel 选 provider，不再按加载顺序取第一个（0918 上游 / 1003 落盘）
+
+上游 `81708519e`（2026-09-18，`fix(im): route Weixin QR login by channel instead of first-loaded
+provider`），13 文件 / 474 insertions。patch 名 `openclaw-web-login-channel-routing.patch`，
+**211 行 / 3 文件**。
+
+**为什么是我方真缺陷**：我方引擎 `openclaw/src/gateway/server-methods/web.ts` 的
+`resolveWebLoginProvider = () => listChannelPlugins().find(...)` **按加载顺序取第一个**注册了
+`web.login.start/wait` 的插件，而取到的 `provider.id` 会直接进 `context.stopChannel` /
+`context.startChannel`。我方**两个插件都注册了这两个方法**：
+
+- `vendor/openclaw-plugins/qqbot/dist/index.cjs` 与 `src/channel.ts:76`：`gatewayMethods: ['web.login.start', 'web.login.wait']`
+- `vendor/openclaw-plugins/openclaw-weixin/src/channel.ts:578/595`：`loginWithQrStart` + `loginWithQrWait`
+
+→ **QQ + 微信并存时，微信扫码可能停掉 QQ 渠道、并调用 QQ 的 QR 实现**。取证：
+`git apply --check --ignore-whitespace --directory=openclaw` **PASS**（我方仍是 `find()` 版）。
+
+**上游改法**：`find()` → `listWebLoginProviders()`（`filter`）；`channel` 从 `rawParams` 取并 `trim()`；
+`channel === undefined && providers.length > 1` → `INVALID_REQUEST`「channel is required when multiple web
+login providers are available」；`channel` 指定但无此 provider → 「web login provider is not available
+for channel …」；**单一 provider 时保持「不传 channel」兼容**。两个 schema 各加
+`channel: Type.Optional(NonEmptyString)`。
+
+**我方落盘**：
+
+- 引擎树落 3 文件：`src/gateway/server-methods/web.ts`、`packages/gateway-protocol/src/schema/channels.ts`、
+  新文件 `src/gateway/server-methods/web.channel.test.ts`（127 行）
+- validator 追加赋值（2 文件；`web.ts` 带 `forbiddenSnippets: ['const resolveWebLoginProvider = () =>']`）、
+  `RETAINED_PATCHES` +1
+- 客户端 `src/main/im/imGatewayManager.ts`：`doWeixinQrLoginStart` 与 `weixinQrLoginWait` 的 params 各加
+  `channel: WEIXIN_OPENCLAW_CHANNEL`（**该常量我方已有**，见 `:42`）；start 补**载荷防呆**
+  （`qrDataUrl` / `sessionKey` 非字符串或空 → `throw`），catch 里对这条自家文案**透传不套 "Failed to start" 前缀**
+- `src/renderer/components/im/IMSettings.tsx`：`sessionKey` 校验**前置**（不再先闪一下二维码再报错）；
+  成功路径与 `finally` 各补 `await imService.loadStatus()`（重扫会停掉上一次的渠道连接）；
+  错误块改为「本次扫码连接失败: <原因>」
+- i18n 两处各 +`imWeixinQrInvalidResponse`；`imWeixinQrFailed` 由「连接失败」改「本次扫码连接失败」
+- 插件侧：新建 `scripts/openclaw-plugin-patches/qqbot-qr-login.cjs`（47 行）并在
+  `scripts/openclaw-plugin-preparers/qqbot.cjs` 接线；新建 `tests/fixtures/qqbot-2.0.1-qr-login.cjs`（62 行）；
+  `tests/prepare-openclaw-qqbot.test.ts` 引入 `publishedRuntime` 并 +2 个 QR 用例（原 2 → **4**）
+- 引擎树落 3 文件 → 洗 LF → 复跑幂等 **`Applied: 0, Skipped: 72`**
+
+**测试**：引擎 `web.channel.test.ts` **6 passed**；主仓 `prepare-openclaw-qqbot.test.ts` **4 passed**；
+`v20260801UpgradeDecisions.test.ts` **19 passed**；`src/main/im` **56 passed | 1 skipped**；
+i18n **4 passed**；`electron-tsconfig` 与根 `tsconfig` 均无报错。
+
+**⚠️ 上游同一 PR 里对我方无实效、刻意未搬的两项**：
+
+1. `WeixinQrLoginTimeout`（`Start: 5min` / `Wait: 8min` / `RpcGrace: 10s`）与「客户端 deadline =
+   插件 timeout + RpcGrace」。上游目的是让客户端别早于插件放弃。我方**已有更彻底的等价物**：
+   `doWeixinQrLoginStart` 的 client opts 是 `{ timeoutMs: null }`（**直接关掉客户端计时器**，靠 params 的
+   `timeoutMs: 300000` 约束）；`weixinQrLoginWait` 的 client opts 是刻意定的
+   `WEIXIN_QR_LOGIN_WAIT_TIMEOUT_MS = 120000`（`imGatewayManager.ts` 的注释记着 2026-09-29 14:10 实测：
+   引擎 31.2s 才返回而 client 默认 30s 提前放弃）。**搬上游会把「2 分钟收手、立刻恢复渠道」回退掉**。
+2. 新建 `src/shared/im/weixin.ts`。我方**没有这个文件**也没有 `WeixinPlugin`（微信 QR 走**字面量**
+   `'web.login.start'`）；channel id 常量 `WEIXIN_OPENCLAW_CHANNEL` 已内联在 `imGatewayManager.ts:42`。
+
+**⚠️ 上游该测试文件里的三个 exit-hook 用例**（`flushes on %s...`、`keeps beforeExit flushing...`、
+`rejects changed or missing shutdown hooks...`）依赖上游的 `patchQQExitHooks`（**我方 preparer 没有这个
+机制**）→ 无实效，**未搬**；只搬 B9 的两个 QR 用例。
+
+**qqbot 插件 patch 对我方的适用性（实测，非照搬）**：我方 `vendor/openclaw-plugins/qqbot/package.json`
+= `@tencent-connect/openclaw-qqbot` **2.0.1**，与上游同版。锚点逐条命中：`startQrLogin`@`dist/index.cjs:10695`、
+`parseChannelInput`@`:10747`，`credentialsReject = rej;`=1、`onFailure: (err) => credentialsReject(err)`=1、
+`pendingSessions.delete(key);`=3；而补丁后的特征串 `void credentialsPromise.catch`=**0**、
+`if (pendingSessions.get(key) === session)`=**0** → 我方产物**未打过该补丁，pre-image 成立**。
+
+## IM/渠道会话拿不到原生定时任务（0918 上游 / 1003 落盘）
+
+**上游**：`eb83958f1` — `fix(im): restore native scheduled tasks and Feishu delivery`（2026-09-21）。
+
+**我方判据**（不是照抄上游阅读笔记，是逐条实测）：
+
+- **缺陷真实存在**。`commands.ownerAllowFrom` 里写通配 `'*'` **没有任何效果**——引擎在
+  `src/auto-reply/command-auth.ts:321` 用 `stripWildcardAllowFrom(configOwnerAllowFromList)` 把通配
+  **显式剔除**后才是 `explicitOwners`（`:162-172` 的 `isWildcardAllowFromEntry`）。所以
+  `MANAGED_OWNER_ALLOW_FROM = ['gateway-client', '*']` 里的 `'*'` 是**死项**：注释写着「让所有过了渠道
+  allowFrom 闸门的发送者被认成 owner」，但引擎从来不认。IM 发送者因此永远不是 owner，owner-only 的
+  调度工具对他们**不可见**——用户从钉钉/微信说「每天 9 点提醒我」，模型根本没有这个工具可调。
+- **上游的修法不是「让通配生效」**，而是新增一个**范围受限的 opt-in**：`cron.allowChannelScheduling`
+  让渠道准入的会话**用自己的工具权限**建任务，且 `createCronCreatorAuthorityCapability(..., { schedulingOnly: !command.senderIsOwner })`
+  会把非 owner 的能力标成 scheduling-only，而 `bindActiveOperatorTurnAuthority` 又会
+  `schedulingOnlyAuthorities.has(authority)` 短路 —— **拿不到 operator 权限**。安全上比通配克制得多。
+
+**落盘内容**
+
+- 引擎 patch `zz-openclaw-channel-scheduling-authority.patch`（**623 行 / 15 文件**，含 2 个新测试文件）。
+  主线四处：①`cron-creator-authority-grant.ts` 的 `grantsByToken` 从**模块级 Map** 改到
+  `resolveGlobalMap(Symbol.for("openclaw.cronCreatorAuthorityGrants"), …)`——bundled gateway handler 与
+  插件 SDK chunk 是**两份模块拷贝**，单次使用的 grant 原来跨不过这道墙；②`cron-creator-authority-context.ts`
+  引入 `schedulingOnlyAuthorities` + `shouldAdmitFreshChannelOwnerCronAuthority` 的
+  `allowChannelScheduling` 分支（要求 `isDeliverableMessageChannel(messageProvider)`）；
+  ③`attempt-tool-prepare.ts` 用 `runWithCronCreatorAuthorityCapabilityResolver` 包住
+  `createOpenClawCodingTools`；④config schema 四处（`types.cron.ts` / `zod-schema.root-shape.ts` /
+  `schema.labels.ts` / `schema.help.automation.ts`）登记 `allowChannelScheduling`。另含 `cron-tool.ts` 一处
+  **独立的真修复**：显式带收件人时不继承 thread，但**继承当前账号 id**（`delivery.accountId`）。
+- 客户端：`openclawConfigSync.ts` **删掉 `'*'`**（零行为变化，因为它本来就不生效；改的是**意图表达**
+  与那句**说反了的注释**）+ `cron` 块加 `allowChannelScheduling: true`。
+- 引擎树落 15 文件 → 洗 LF → 复跑幂等 **`Applied: 0, Skipped: 73`**（目录 patch 总数 71 → 72 → **73**）。
+
+**⚠️ 上游同一 commit 里对我方无实效、刻意未搬的两项**：
+
+1. `src/scheduledTask/enginePrompt.ts`（+10）与 `enginePrompt.test.ts`（+9）把提示词里的 `cron` 一律改成
+   `automations`。我方**早已是 automations 版**（`enginePrompt.ts` 是我方自写的 6 条精简版），且
+   `enginePrompt.test.ts` 的断言 `expect(prompt).not.toMatch(/\bcron\b/i)` **比上游更严** → 搬了是倒退。
+2. `zod-schema.root-shape.ts` 里那条把 `import { TelemetryConfigSchema }` 从文件中段挪到顶部的 hunk，
+   与本次修复无关（顺手 lint）。**照搬了**，因为拆 hunk 的风险高于收益，且它零行为影响——留此备注备查。
+
+**⚠️ 落 schema 类 patch 的连带影响（本次首次遇到，记下来）**：`allowChannelScheduling` 是**配置 schema
+里的新键**，而 `vendor/openclaw-runtime/current` 是**上次构建产出的 bundle**。于是
+`openclawConfigSync.runtime.test.ts > passes validation from the pinned OpenClaw runtime` 会红：
+
+```
+× openclaw.json:N — cron: Unrecognized key: "allowChannelScheduling"
+```
+
+它用 vendor bundle 的 `openclaw.mjs config validate` 校验。**这不是代码缺陷**：打包链
+（`dist:win:test` → `predist:win` → `openclaw:runtime:win-x64:pack` → `run-windows-openclaw-runtime.cjs:42`
+→ `openclaw:runtime:win-x64`）里含 `npm run openclaw:patch`，**下次打包会重建 vendor 并自动带上本 patch**。
+在此之前本地跑这条测试会红，属预期。此前 B12/B10/B9 没暴露这点，是因为它们**都没动 config schema**。
+
+**测试**：引擎 10 文件 **61 passed**（含新 `zod-schema.cron-channel-scheduling.test.ts` 与
+`attempt-tool-prepare.cron-authority.test.ts`）；`v20260801UpgradeDecisions.test.ts` patch 集合断言 passed；
+`openclawConfigSync.runtime.test.ts` **115 passed / 3 failed**（1 条 = 上面那条 vendor bundle 未重建，
+2 条 = 既有红基线 `maxTokens defaults` / `DingTalk policies`，`git stash` 对照逐条确证）；
+`tests/openclawConfigSync.test.mjs` **6 passed / 7 failed**，**与 stash 掉本次改动的基线完全一致**（13 tests /
+6 pass / 7 fail）→ 7 条全是既有红。`electron-tsconfig` 对我改动的文件无报错。
+
+---
+
+## OpenAI 兼容工具调用的畸形参数：修复 + 续跑（0923 上游 / 1003 落盘）
+
+**上游**：`fb721a544` — `fix(openclaw): repair and continue malformed OpenAI-compatible tool calls`（2026-09-23）。
+
+**上游要解决的两件事**（commit message 原文）：
+
+> v2026.8.1 rejects a complete tool call whose arguments contain a raw control character or invalid
+> escape, dropping side-effecting turns after tools already ran. Backport upstream string-literal
+> repair to OpenAI-compatible completions and allow up to two internal continuations for a rejected
+> call instead of failing the whole turn.
+
+拆成两个 patch：
+
+- **`openclaw-malformed-tool-call-continuation.patch`**（**807 行 / 7 文件**，含 4 个新文件）：被拒的工具调用
+  **不再是整轮终结**——`malformed-tool-call-recovery.ts` 判定「这是一次被拒的工具调用轮」，
+  `continueAfterMalformedToolCall` 在 `terminal-resolution.ts:268` 的终局解析里先给出 `retry`，
+  跑满两次有界续跑后才回到原有的 incomplete-turn 错误路径。**7 文件全部落树**（`git apply --check`
+  现在对每个文件都报 `patch does not apply` = 内容已在树里）。
+- **`openclaw-openai-completions-tool-call-repair.patch`**（**554 行 / 5 文件**）：`transport-stream-shared.ts`
+  引入 `finalizeTerminalToolCallArguments` 的 `repairStringLiterals` 选项 +
+  `readMalformedToolCallArgumentsDiagnostics`，`json-parse.ts` 补字符串字面量修复。
+  **我方版本不是上游原版**，见下。
+
+**⚠️ 我方与上游在同一个函数上的语义分歧（本次唯一需要裁决处）**
+
+上游 patch 的 `openai-completions-tool-calls.ts` 段与我方**已有的**
+`openclaw-openai-completions-empty-tool-call-args.patch` 改的是**同一个函数的同一段**（两边 pre-image blob
+逐字节同为 `3669e1018`），改动却**互相冲突**：
+
+| | 上游 | 我方 |
+|---|---|---|
+| 空 `arguments`（`""` / 缺省） | 归为 `empty_arguments`，**拒绝**，靠续跑再问一次 | 规范成 `{}`，**当场执行** |
+| 无效字符串转义 / 原始控制字符 | `repairStringLiterals` **修复后执行** | （我方原 patch 未涉及） |
+| 被拒时的 `errorMessage` | 无条件覆盖 | **已更具体则保留** |
+
+**裁决：保留我方语义。** 依据不是偏好，是**我方 patch 注释里记录的实测场景**：kimi-k2.5 走 legacy
+`function_call` lane 时返回的就是**省略 `arguments` 的形状**，而它对每次重问都返回同样的形状——上游的续跑
+**不收敛**，两次跑完照样整轮失败；填 `{}` 当场就把工具跑起来了。两者适用场景不重叠，因此：
+
+- 上游的 diagnostics 机制（`malformed_tool_call_arguments`）**整份保留**——它让续跑不必靠匹配错误文本触发，
+  且只记录形状、从不留参数正文。
+- 空 `arguments` **不进** diagnostics，直接走 `{}`。
+- 续跑机制**对真正畸形的 JSON 仍然生效**（`invalid_arguments`）。
+
+**落盘内容**
+
+- `openclaw-openai-completions-empty-tool-call-args.patch` **退役**，其语义并入
+  `openclaw-openai-completions-tool-call-repair.patch`——后者从上游 6 文件裁成 **5 文件**，其中
+  `openai-completions-tool-calls.ts` 的 hunk 用**我方并合版**重新生成（`git diff --no-index` 自上游 pre-image
+  `3669e1018` 到我方并合态，blob `8f225eb9e`）。退役登记：`RETAINED_PATCHES` −1、`RETIRED_PATCHES` +1。
+- `strongPatchValidators['openclaw-openai-completions-tool-call-repair.patch']` **新建**：`snippets` 钉上游三项
+  （`readMalformedToolCallArgumentsDiagnostics` / `MALFORMED_TOOL_CALL_DIAGNOSTIC_TYPE` /
+  `providerStopReason?: string;`），`forbiddenSnippets: ['rejectToolCalls();']`——**无参调用只存在于上游
+  pre-image**，我方每一次都带显式 `details.reason`；`orderedSnippets` 钉我方「先补 `{}`、再查 name、再修复
+  字符串」的顺序（只做一半会静默复现 kimi-k2.5 失败：只补不窄化仍会因空 `partialArgs` 被拒；只窄化不补会让
+  空 body 落进 `finalizeTerminalToolCallArguments` 抛错）。
+- `openai-completions.legacy-function-call.test.ts`（上游 6 文件里的第 6 个）**改的是我方版本**：
+  `invalid string escape` / `unescaped control character` 两条**照搬上游**从「拒绝」移到「修复后执行」；
+  `empty arguments` **不走上游的拒绝路**——从拒绝列表移除，改为我方独有的 `normalizes … to an empty object`
+  用例（modern + legacy 两条 lane 各一，`{}` + `stopReason: "toolUse"` + 无 diagnostics）。
+- 上游新测试文件 `terminal-resolution.malformed-tool-call.test.ts` 自带的
+  `SETTLED_TOOL_TERMINAL_CONTINUATION_INSTRUCTION` 文案副本**改回我方版本**——我方在
+  `incomplete-turn-recovery.ts:39-45` 刻意改写过这句（弱模型曾在停滞轮后承诺「接下来我试试…」，而该轮工具
+  已禁用、什么都不会发生，读起来像承诺实则任务已放弃），照搬上游文案会把它退回去。
+- 引擎树落 12 文件 → 洗 LF → 复跑幂等 **`Applied: 0, Skipped: 74`**（目录 patch 总数 73 → 75 → 退役 1 → **74**）。
+
+**测试**：引擎 `packages/ai/src` **113 files / 2112 passed**；`src/agents/embedded-agent-runner` 的 7 个
+malformed 相关文件 **77 passed**；`v20260801UpgradeDecisions.test.ts` patch 集合断言 **21 passed**（含新增的
+`keeps our own empty-argument repair inside the upstream tool-call continuation patch`）。

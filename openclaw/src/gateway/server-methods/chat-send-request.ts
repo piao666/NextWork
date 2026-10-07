@@ -40,6 +40,7 @@ type ChatSendRequestParams = {
   cwd?: string;
   skillFilter?: string[];
   toolsAllow?: string[];
+  pluginFilter?: string[];
   intent?: ChatSendIntent;
   thinking?: string;
   fastMode?: FastMode;

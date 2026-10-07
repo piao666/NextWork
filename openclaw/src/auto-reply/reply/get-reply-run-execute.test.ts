@@ -17,6 +17,34 @@ describe("fresh channel owner cron authority admission", () => {
     },
   );
 
+  it.each(["feishu", "telegram", "discord"])(
+    "admits a non-owner channel turn only with scheduling enabled: %s",
+    (messageProvider) => {
+      const turn = { ...BASE, senderIsOwner: false, messageProvider };
+      expect(shouldAdmitFreshChannelOwnerCronAuthority(turn)).toBe(false);
+      expect(
+        shouldAdmitFreshChannelOwnerCronAuthority({ ...turn, allowChannelScheduling: false }),
+      ).toBe(false);
+      expect(
+        shouldAdmitFreshChannelOwnerCronAuthority({ ...turn, allowChannelScheduling: true }),
+      ).toBe(true);
+    },
+  );
+
+  it.each(["webchat", "cron", "heartbeat", "webhook", "sessions_send", "unknown-channel"])(
+    "does not grant channel scheduling to internal or unknown sources: %s",
+    (messageProvider) => {
+      expect(
+        shouldAdmitFreshChannelOwnerCronAuthority({
+          ...BASE,
+          senderIsOwner: false,
+          messageProvider,
+          allowChannelScheduling: true,
+        }),
+      ).toBe(false);
+    },
+  );
+
   it.each([
     { name: "non-owner", overrides: { senderIsOwner: false } },
     { name: "missing provider", overrides: { messageProvider: undefined } },
@@ -28,5 +56,15 @@ describe("fresh channel owner cron authority admission", () => {
     { name: "replayed turn", overrides: { suppressNextUserMessagePersistence: true } },
   ])("rejects $name", ({ overrides }) => {
     expect(shouldAdmitFreshChannelOwnerCronAuthority({ ...BASE, ...overrides })).toBe(false);
+    if (overrides.senderIsOwner !== false) {
+      expect(
+        shouldAdmitFreshChannelOwnerCronAuthority({
+          ...BASE,
+          senderIsOwner: false,
+          allowChannelScheduling: true,
+          ...overrides,
+        }),
+      ).toBe(false);
+    }
   });
 });

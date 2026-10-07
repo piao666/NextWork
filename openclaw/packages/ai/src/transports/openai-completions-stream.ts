@@ -669,6 +669,7 @@ export async function processCompletionsStream(
   finalizeOpenAICompletionsToolCalls(output, {
     allowSilentToolCallPromotion:
       finishReason === "stop" || (sawNativeToolCallDelta && (options?.sawStreamDONE?.() ?? false)),
+    providerStopReason: finishReason,
     onConfirmedToolCall(block, contentIndex) {
       if (directMode || block.type !== "toolCall") {
         return;

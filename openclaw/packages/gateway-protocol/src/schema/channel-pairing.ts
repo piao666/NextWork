@@ -10,10 +10,12 @@ const ChannelPairingAccountSchema = closedObject({
   accountId: NonEmptyString,
   accountLabel: Type.Optional(NonEmptyString),
   notifySupported: Type.Boolean(),
+  allowFrom: Type.Optional(Type.Array(Type.String())),
 });
 
 const ChannelPairingRequestSchema = closedObject({
   requestId: NonEmptyString,
+  code: Type.Optional(NonEmptyString),
   channel: NonEmptyString,
   channelLabel: NonEmptyString,
   accountId: NonEmptyString,
@@ -31,6 +33,8 @@ const ChannelPairingRequestSchema = closedObject({
 export const ChannelsPairingListParamsSchema = closedObject({
   channel: Type.Optional(NonEmptyString),
   accountId: Type.Optional(NonEmptyString),
+  includeCodes: Type.Optional(Type.Boolean()),
+  includeAllowFrom: Type.Optional(Type.Boolean()),
 });
 
 export const ChannelsPairingListResultSchema = closedObject({

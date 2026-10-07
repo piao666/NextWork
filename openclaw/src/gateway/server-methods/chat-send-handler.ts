@@ -391,6 +391,7 @@ async function handleChatSendWithOptions(
       client,
       context,
       toolsAllow: normalizedRequest.value.p.toolsAllow ?? options?.toolsAllow,
+      pluginFilter: normalizedRequest.value.p.pluginFilter,
       skillWorkshopProposalRevision: options?.skillWorkshopProposalRevision,
       cronCreatorAuthority,
       externalAuthorityAdmission,

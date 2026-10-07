@@ -25,6 +25,7 @@ import {
   shouldApplyNonVisibleTurnRetryGuard,
   type IncompleteTurnAttempt,
 } from "./incomplete-turn-classification.js";
+import { isMalformedToolCallAssistantTurn } from "./malformed-tool-call-recovery.js";
 import type { EmbeddedRunAttemptResult } from "./types.js";
 
 // Allow one immediate continuation plus one follow-up continuation before
@@ -355,7 +356,12 @@ export function resolveSettledToolTerminalContinuationInstruction(params: {
     hasAcceptedSessionSpawn(attempt.acceptedSessionSpawns) ||
     attempt.clientToolCalls ||
     attempt.yieldDetected ||
-    attempt.didSendDeterministicApprovalPrompt
+    attempt.didSendDeterministicApprovalPrompt ||
+    // A rejected tool call resumes through the malformed-call continuation; a final-answer
+    // pass here would drop the action the model was still taking.
+    isMalformedToolCallAssistantTurn(
+      attempt.currentAttemptAssistant ?? attempt.lastAssistant ?? null,
+    )
   ) {
     return null;
   }

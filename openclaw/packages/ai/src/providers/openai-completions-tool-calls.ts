@@ -2,13 +2,18 @@ import { randomUUID } from "node:crypto";
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import type { ChatCompletionChunk } from "openai/resources/chat/completions.js";
 import { measureUtf8AppendBytes } from "../transports/openai-transport-shared.js";
-import { finalizeTerminalToolCallArguments } from "../transports/transport-stream-shared.js";
-import type { ToolCall } from "../types.js";
+import {
+  finalizeTerminalToolCallArguments,
+  readMalformedToolCallArgumentsDiagnostics,
+} from "../transports/transport-stream-shared.js";
+import type { AssistantMessageDiagnostic, ToolCall } from "../types.js";
 
 type ChatCompletionToolCallDelta = ChatCompletionChunk.Choice.Delta.ToolCall;
 const MAX_BUFFERED_TOOL_CALL_ARGUMENT_BYTES = 256_000;
 const MAX_BUFFERED_LEGACY_FOLLOWING_DELTA_BYTES = 256_000;
 const MAX_BUFFERED_LEGACY_FOLLOWING_DELTAS = 1_024;
+/** Terminal fact the embedded runner consumes to continue after a rejected, unexecuted call. */
+const MALFORMED_TOOL_CALL_DIAGNOSTIC_TYPE = "malformed_tool_call_arguments";
 
 type NormalizedOpenAICompletionsDelta = {
   delta: ChatCompletionChunk.Choice.Delta;
@@ -17,6 +22,8 @@ type NormalizedOpenAICompletionsDelta = {
 
 type OpenAICompletionsToolCallFinalizationOptions<TBlock extends object> = {
   allowSilentToolCallPromotion?: boolean;
+  /** Provider finish_reason mapped to a stop reason, recorded only in rejection diagnostics. */
+  providerStopReason?: string;
   onConfirmedToolCall?: (block: TBlock, contentIndex: number) => void;
 };
 
@@ -230,7 +237,12 @@ export function createOpenAICompletionsToolCallDeltaNormalizer(): (
 
 /** Publish only executable calls; streaming scratch state never belongs in replay. */
 export function finalizeOpenAICompletionsToolCalls<TBlock extends object>(
-  output: { content: TBlock[]; stopReason: string; errorMessage?: string },
+  output: {
+    content: TBlock[];
+    stopReason: string;
+    errorMessage?: string;
+    diagnostics?: AssistantMessageDiagnostic[];
+  },
   options: OpenAICompletionsToolCallFinalizationOptions<TBlock> = {},
 ): void {
   const isToolCall = (block: TBlock) => (block as { type?: unknown }).type === "toolCall";
@@ -269,7 +281,10 @@ export function finalizeOpenAICompletionsToolCalls<TBlock extends object>(
     partialArgs?: unknown;
   };
   const toolCalls = output.content.filter(isToolCall) as FinalToolCall[];
-  const rejectToolCalls = () => {
+  // A rejected call never executes. The diagnostic lets the runner continue the
+  // turn without matching error text; it records shape facts only, never
+  // argument text.
+  const rejectToolCalls = (details: Record<string, unknown>) => {
     output.stopReason = "error";
     // Keep a more specific reason when one already exists (an unknown
     // finish_reason, a transport failure): overwriting it hides the real cause
@@ -278,25 +293,55 @@ export function finalizeOpenAICompletionsToolCalls<TBlock extends object>(
       output.errorMessage = "Provider returned an incomplete or malformed tool call";
     }
     output.content = output.content.filter((candidate) => !isToolCall(candidate));
+    output.diagnostics = [
+      ...(output.diagnostics ?? []),
+      {
+        type: MALFORMED_TOOL_CALL_DIAGNOSTIC_TYPE,
+        timestamp: Date.now(),
+        details: {
+          toolCallCount: toolCalls.length,
+          ...(options.providerStopReason ? { providerStopReason: options.providerStopReason } : {}),
+          ...details,
+        },
+      },
+    ];
   };
   // An absent argument body is a legal no-argument call, not a malformed one:
   // the OpenAI protocol allows `arguments` to be omitted entirely, and
   // kimi-k2.5 (through the gateway) returns exactly that shape on the legacy
   // function_call lane. Treating it as malformed discarded the call and failed
   // the entire turn, even though `{}` executes the tool correctly.
+  //
+  // Upstream classifies the empty body as `empty_arguments` and rejects it,
+  // leaning on the malformed-tool-call continuation to ask the model again.
+  // That does not converge for the provider above — every reprompt returns the
+  // same omitted-`arguments` shape, so the turn still dies after both
+  // continuations. Filling in `{}` executes the call on the first attempt, so
+  // the empty case is handled here and the continuation stays reserved for
+  // genuinely invalid JSON (below).
   for (const call of toolCalls) {
     if (typeof call.partialArgs !== "string" || call.partialArgs.trim().length === 0) {
       call.partialArgs = "{}";
     }
   }
-  if (toolCalls.some((call) => typeof call.name !== "string" || call.name.trim().length === 0)) {
-    rejectToolCalls();
+  const missingNameCall = toolCalls.find(
+    (call) => typeof call.name !== "string" || call.name.trim().length === 0,
+  );
+  if (missingNameCall) {
+    rejectToolCalls({ reason: "missing_name" });
     return;
   }
   try {
-    finalizeTerminalToolCallArguments(toolCalls, (call) => call.partialArgs);
-  } catch {
-    rejectToolCalls();
+    // OpenAI-compatible providers do not validate tool-call JSON server-side, so
+    // complete buffers get string-literal repair; truncated buffers stay rejected.
+    finalizeTerminalToolCallArguments(toolCalls, (call) => call.partialArgs, undefined, {
+      repairStringLiterals: true,
+    });
+  } catch (error) {
+    rejectToolCalls({
+      reason: "invalid_arguments",
+      ...readMalformedToolCallArgumentsDiagnostics(error),
+    });
     return;
   }
 

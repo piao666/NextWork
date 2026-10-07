@@ -18,6 +18,7 @@ import { createSkillInstructionDeliveryCache } from "../../agent-tools.read.js";
 import { getChannelAgentToolMeta } from "../../channel-tools.js";
 import type { CodeModeSkill } from "../../code-mode-skills.js";
 import { resolveConversationCapabilityProfile } from "../../conversation-capability-profile.js";
+import { runWithCronCreatorAuthorityCapabilityResolver } from "../../cron-creator-authority-context.js";
 import {
   isLocalModelLeanEnabled,
   resolveLocalModelLeanPreserveToolNames,
@@ -37,6 +38,7 @@ import {
 } from "../../tool-search.js";
 import { resolveAgentToolSurfacePlan } from "../../tool-surface-plan.js";
 import type { ComputerContextEpoch } from "../../tools/computer-tool.js";
+import { INCOMPLETE_CRON_CREATOR_AUTHORITY_MESSAGE } from "../../tools/cron-tool-creator-cap.js";
 import type {
   CronCreatorToolAllowlistEntry,
   CronToolsAllowCaptureRef,
@@ -45,6 +47,7 @@ import { log } from "../logger.js";
 import { resolveAttemptToolPolicyMessageProvider } from "./attempt-run-decisions.js";
 import { resolveAttemptSpawnWorkspaceDir } from "./attempt-thread-helpers.js";
 import {
+  applyEmbeddedAttemptPluginFilter,
   applyEmbeddedAttemptToolsAllow,
   resolveEmbeddedAttemptToolConstructionPlan,
 } from "./attempt-tool-construction-plan.js";
@@ -246,7 +249,7 @@ export function prepareEmbeddedAttemptToolBase(params: {
   const constructedToolsRaw = !shouldConstructTools
     ? []
     : (() => {
-        const allTools = createOpenClawCodingTools({
+        const toolOptions: OpenClawCodingToolsOptions = {
           agentId: params.sessionAgentId,
           ...toolRunContext,
           messageChannel: attempt.messageChannel,
@@ -369,6 +372,18 @@ export function prepareEmbeddedAttemptToolBase(params: {
           conversationCapabilityProfile: runtimeCapabilityProfile,
           scheduledToolPolicy: attempt.scheduledToolPolicy,
           onYield: params.onYield,
+        };
+        const allTools = runWithCronCreatorAuthorityCapabilityResolver({
+          capability: attempt.cronCreatorAuthorityCapability,
+          runId: attempt.runId,
+          resolve: async () => {
+            const provenance = cronCreatorToolAllowlistCaptureRef.value;
+            if (!provenance) {
+              throw new Error(INCOMPLETE_CRON_CREATOR_AUTHORITY_MESSAGE);
+            }
+            return { tools: [...cronCreatorToolAllowlist], provenance };
+          },
+          run: () => createOpenClawCodingTools(toolOptions),
         });
         // The built-in harness retains its existing authoritative wrappers.
         // Only plugin harnesses receive and require the projected host capability.
@@ -380,7 +395,15 @@ export function prepareEmbeddedAttemptToolBase(params: {
           toolMeta: (tool) => getPluginToolMeta(tool),
         });
         params.markCoreToolStage("attempt:tools-allow");
-        return filteredTools;
+        // Per-turn plugin window: narrows plugin-owned tools to the plugins this
+        // turn named, leaving the core surface exactly as toolsAllow left it.
+        // Undefined (the default) keeps every plugin tool in place.
+        const pluginFilteredTools = applyEmbeddedAttemptPluginFilter(
+          filteredTools,
+          attempt.pluginFilter,
+          { toolMeta: (tool) => getPluginToolMeta(tool) },
+        );
+        return pluginFilteredTools;
       })();
   const toolsRaw = inspectingCodeModeRecovery
     ? constructedToolsRaw.filter((tool) => normalizeToolPolicyName(tool.name) === "read")

@@ -12,7 +12,6 @@ import {
 } from "./doctor-config-preflight-checkpoint.js";
 import type { DoctorConfigPreflightPluginSnapshotRead } from "./doctor-config-preflight-plugin-index.js";
 import {
-  formatStartupPluginVerificationFailure,
   refreshStartupPluginQuarantine,
   runStartupUpgradeConvergence,
 } from "./doctor-config-preflight-plugin-verification.js";
@@ -110,11 +109,6 @@ export async function completeStartupMigrationPreflight(params: {
             ...(params.measure ? { measure: params.measure } : {}),
           });
       setActiveDegradedPlugins(pluginConvergence.quarantinedPlugins);
-      if (pluginConvergence.blockingDiagnostic) {
-        throwStartupMigrationRefusal(
-          formatStartupPluginVerificationFailure(pluginConvergence.blockingDiagnostic),
-        );
-      }
       if (params.shouldRecordStartupCheckpoint) {
         const convergedSnapshotRead = await params.readConfigSnapshotForPreflight(false);
         const convergedBaseConfig =

@@ -66,6 +66,7 @@ type StartChatDispatchParams = {
   client: GatewayRequestHandlerOptions["client"];
   context: GatewayRequestHandlerOptions["context"];
   toolsAllow?: string[];
+  pluginFilter?: string[];
   skillWorkshopProposalRevision?: SkillWorkshopProposalRevisionConstraint;
   cronCreatorAuthority: ReturnType<ChatSendExternalAuthorityAdmission["resolve"]>;
   externalAuthorityAdmission: ChatSendExternalAuthorityAdmission | undefined;
@@ -96,6 +97,7 @@ export function startChatDispatch(params: StartChatDispatchParams): void {
     client,
     context,
     toolsAllow,
+    pluginFilter,
     skillWorkshopProposalRevision,
     cronCreatorAuthority,
     externalAuthorityAdmission,
@@ -277,6 +279,7 @@ export function startChatDispatch(params: StartChatDispatchParams): void {
               ctx,
               cfg,
               toolsAllow,
+              pluginFilter,
               dispatcherOptions: replyDispatch.dispatcherOptions,
               onSessionMetadataChanges: (changes) =>
                 changes.forEach((change) => emitSessionsChanged(context, change)),

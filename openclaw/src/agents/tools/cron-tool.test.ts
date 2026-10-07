@@ -2571,6 +2571,36 @@ describe("cron tool", () => {
     expect(delivery?.to).toBeUndefined();
   });
 
+  it.each([
+    { channel: "feishu", mode: "announce", expectedAccount: "bot-a" },
+    { channel: "feishu", mode: "announce", accountId: "bot-b", expectedAccount: "bot-b" },
+    { channel: "telegram", mode: "announce", expectedAccount: undefined },
+    { channel: "feishu", mode: "none", expectedAccount: undefined },
+  ])("preserves channel account routing for an explicit recipient: %j", async (testCase) => {
+    const delivery = {
+      mode: testCase.mode,
+      channel: testCase.channel,
+      to: "user:other-recipient",
+      ...(testCase.accountId ? { accountId: testCase.accountId } : {}),
+    };
+    expect(
+      await executeAddAndReadDelivery({
+        callId: "call-explicit-recipient-account",
+        agentSessionKey: "agent:main:feishu:bot-a:direct:sender",
+        currentDeliveryContext: {
+          channel: "feishu",
+          to: "user:sender",
+          accountId: "bot-a",
+          threadId: "current-thread",
+        },
+        delivery,
+      }),
+    ).toEqual({
+      ...delivery,
+      ...(testCase.expectedAccount ? { accountId: testCase.expectedAccount } : {}),
+    });
+  });
+
   it("does not let current delivery context override explicit delivery targets", async () => {
     expect(
       await executeAddAndReadDelivery({

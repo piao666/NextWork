@@ -23,6 +23,7 @@ import { findChatChannelMeta, normalizeChatChannelId } from "../channels/registr
 import { isBlockedObjectKey } from "../infra/prototype-keys.js";
 import { normalizePluginsConfig } from "../plugins/config-state.js";
 import { getCurrentPluginMetadataSnapshot } from "../plugins/current-plugin-metadata-snapshot.js";
+import { findUninspectedPluginDiagnostic } from "../plugins/discovery-availability.js";
 import type { PluginDiscoveryResult } from "../plugins/discovery.js";
 import { collectConfiguredSpeechProviderIds } from "../plugins/gateway-startup-speech-providers.js";
 import { resolveInstalledPluginIndexPolicyHash } from "../plugins/installed-plugin-index-policy.js";
@@ -1083,7 +1084,10 @@ export function materializePluginAutoEnableCandidatesInternal(params: {
   const changes: string[] = [];
   const autoEnabledReasons = new Map<string, string[]>();
 
-  if (next.plugins?.enabled === false) {
+  if (
+    next.plugins?.enabled === false ||
+    findUninspectedPluginDiagnostic(params.manifestRegistry.diagnostics)
+  ) {
     return { config: next, changes, autoEnabledReasons: {} };
   }
 

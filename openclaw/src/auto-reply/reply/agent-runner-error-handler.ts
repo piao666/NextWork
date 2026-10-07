@@ -66,6 +66,12 @@ export type OverloadRetryState = {
   retryCount: number;
   turnStartedAtMs: number;
   unsafeToReplay: boolean;
+  /**
+   * A started model call commits this turn's keyed user message and, on failure, its error
+   * reply. Replaying the whole turn afterwards can only collide with that committed turn
+   * ("Session transcript keyed user is outside the current turn"), so only pre-call failures replay.
+   */
+  modelCallStarted: boolean;
   noticeSent: boolean;
   noticeTimer?: ReturnType<typeof setTimeout>;
   noticeDelivery?: Promise<void>;
@@ -291,6 +297,7 @@ export async function handleAgentExecutionError(params: {
   if (
     isOverloaded &&
     !params.overloadRetryState.unsafeToReplay &&
+    !params.overloadRetryState.modelCallStarted &&
     params.overloadRetryState.retryCount < MAX_OVERLOAD_RETRIES
   ) {
     params.overloadRetryState.retryCount += 1;
@@ -419,6 +426,7 @@ export async function handleAgentExecutionError(params: {
     isTransientHttp &&
     (!providerRequestError || providerRequestError.allowTransientHttpRetry) &&
     !params.overloadRetryState.unsafeToReplay &&
+    !params.overloadRetryState.modelCallStarted &&
     params.consumeTransientHttpRetry()
   ) {
     params.state.pendingLifecycleTerminal = undefined;

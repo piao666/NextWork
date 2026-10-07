@@ -7,6 +7,7 @@ import {
   resolveMemorySlotDecision,
 } from "../plugins/config-state.js";
 import { isPluginEnabledByDefaultForPlatform } from "../plugins/default-enablement.js";
+import { findUninspectedPluginDiagnostic } from "../plugins/discovery-availability.js";
 import { resolveManifestCommandAliasOwnerInRegistry } from "../plugins/manifest-command-aliases.js";
 import type { PluginManifestRegistry } from "../plugins/manifest-registry.js";
 import {
@@ -160,6 +161,10 @@ export function validateExplicitPluginConfig(params: {
     issues,
     warnings,
   } = params;
+  // An unavailable configured path may override any discovered plugin's schema.
+  if (findUninspectedPluginDiagnostic(registry.diagnostics)) {
+    return;
+  }
   const blockedPluginDiagnostics = new Map<string, { message: string; source?: string }>();
   const blockedPluginDiagnosticsWithSource: Array<{ message: string; source: string }> = [];
   const normalizeBlockedDiagnosticPath = (value: string | undefined): string => {

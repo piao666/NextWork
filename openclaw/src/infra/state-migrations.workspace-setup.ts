@@ -31,6 +31,10 @@ import {
   readReceipt,
   type MigrationReceipt,
 } from "./state-migrations.workspace-setup-receipts.js";
+import {
+  hasPendingWorkspaceSetupRecovery,
+  recoverReappearedWorkspaceSetup,
+} from "./state-migrations.workspace-setup-recovery.js";
 import { listSandboxWorkspaceDirs } from "./state-migrations.workspace-setup-sandbox.js";
 import {
   canonicalCoversParsedSource,
@@ -252,20 +256,22 @@ function addLegacyWorkspaceSources(params: {
     homedir: params.homedir,
   });
   for (const [priority, sourcePath] of paths.setupStatePaths.entries()) {
-    if (sourceOrClaimMayExist(sourcePath)) {
-      params.add(
-        createLegacySource({
-          kind: "setup",
-          rootDir: sourcePath.endsWith(LEGACY_WORKSPACE_STATE_CURRENT_FILENAME)
-            ? path.dirname(sourcePath)
-            : path.dirname(path.dirname(sourcePath)),
-          sourcePath,
-          workspaceKey: identity.workspaceKey,
-          workspaceDir: identity.workspacePath,
-          workspaceAliasPath: paths.workspacePath,
-          priority,
-        }),
-      );
+    const source = createLegacySource({
+      kind: "setup",
+      rootDir: sourcePath.endsWith(LEGACY_WORKSPACE_STATE_CURRENT_FILENAME)
+        ? path.dirname(sourcePath)
+        : path.dirname(path.dirname(sourcePath)),
+      sourcePath,
+      workspaceKey: identity.workspaceKey,
+      workspaceDir: identity.workspacePath,
+      workspaceAliasPath: paths.workspacePath,
+      priority,
+    });
+    if (
+      sourceOrClaimMayExist(sourcePath) ||
+      hasPendingWorkspaceSetupRecovery(source, params.env)
+    ) {
+      params.add(source);
     }
   }
   for (const [priority, sourcePath] of paths.stateDirAttestationPaths.entries()) {
@@ -481,6 +487,19 @@ async function migrateOneSource(params: {
       changes: [],
       warnings: [`Failed reading legacy workspace state: ${formatErrorMessage(error)}`],
     };
+  }
+  if (receipt) {
+    const recovered = await recoverReappearedWorkspaceSetup({
+      ...params,
+      sourceRoot,
+      sourceClaim,
+      hasSource,
+      hasClaim,
+      assertIdentity: () => assertConfiguredWorkspaceIdentity(params.source),
+    });
+    if (recovered) {
+      return recovered;
+    }
   }
   // One artifact after verified removal is a new generation, including a source
   // already renamed before a crash. Collisions keep the stricter receipt check.

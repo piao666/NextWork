@@ -26,6 +26,7 @@ import {
   CHANNEL_PAIRING_PENDING_TTL_MS,
   dismissChannelPairingRequest,
   listChannelPairingRequests,
+  readChannelAllowFromStore,
   resolveChannelPairingRequestId,
 } from "../../pairing/pairing-store.js";
 import { resolveGatewayPluginConfig } from "../runtime-plugin-config.js";
@@ -142,6 +143,7 @@ function publicAccount(account: PairingAccount) {
 function publicRequest(params: {
   account: PairingAccount;
   request: Awaited<ReturnType<typeof listChannelPairingRequests>>[number];
+  includeCode?: boolean;
 }): ChannelsPairingRequest {
   const adapter = params.account.plugin.pairing;
   if (!adapter) {
@@ -158,6 +160,7 @@ function publicRequest(params: {
   const senderId = params.request.meta?.senderId ?? params.request.id;
   return {
     requestId: resolveChannelPairingRequestId(params.account.plugin.id, params.request),
+    ...(params.includeCode ? { code: params.request.code } : {}),
     channel: params.account.plugin.id,
     channelLabel: params.account.plugin.meta.label,
     accountId: params.account.accountId,
@@ -217,18 +220,39 @@ export const channelPairingHandlers: GatewayRequestHandlers = {
         ...(parsed.accountId ? { accountId: parsed.accountId } : {}),
       });
       const requests: ChannelsPairingRequest[] = [];
+      const publicAccounts = [];
       for (const account of accounts) {
         const pending = await listChannelPairingRequests(
           account.plugin.id,
           process.env,
           account.accountId,
         );
-        requests.push(...pending.map((request) => publicRequest({ account, request })));
+        requests.push(
+          ...pending.map((request) =>
+            publicRequest({
+              account,
+              request,
+              includeCode: parsed.includeCodes,
+            }),
+          ),
+        );
+        publicAccounts.push({
+          ...publicAccount(account),
+          ...(parsed.includeAllowFrom
+            ? {
+                allowFrom: await readChannelAllowFromStore(
+                  account.plugin.id,
+                  process.env,
+                  account.accountId,
+                ),
+              }
+            : {}),
+        });
       }
       respond(
         true,
         {
-          accounts: accounts.map(publicAccount),
+          accounts: publicAccounts,
           requests,
           commandOwnerConfigured: hasConfiguredCommandOwners(cfg),
           limits: {

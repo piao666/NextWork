@@ -10,10 +10,12 @@ import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { compileConfigRegex } from "../security/config-regex.js";
 import { readLoggingConfig } from "./config.js";
 import { replacePatternBounded } from "./redact-bounded.js";
+import { isAwsSecretFilePathMatch } from "./redact-file-path.js";
 import { isFullContextToolPayloadRedaction } from "./redact-internal.js";
 import {
   AWS_SECRET_ACCESS_KEY_FIELD_KEYS,
   AWS_SECRET_ACCESS_KEY_VALUE_PATTERN,
+  AWS_SECRET_ACCESS_KEY_VALUE_REDACT_PATTERN,
   BASE64_SAFE_TOKEN_BOUNDARY,
   BODY_SECRET_KEYS,
   CHUNK_UNSAFE_PATTERN_SOURCES,
@@ -44,6 +46,8 @@ const shellReferencePreservingPatterns = new WeakSet<RegExp>();
 const chunkUnsafePatterns = new WeakSet<RegExp>();
 const formAwareEqualsAssignmentPatterns = new WeakSet<RegExp>();
 const sourceAssignmentPatterns = new WeakSet<RegExp>();
+const bareAwsSecretPatterns = new WeakSet<RegExp>();
+const builtInPatternStarts = new WeakMap<readonly RedactPattern[], number>();
 let defaultResolvedPatterns: RegExp[] | undefined;
 let toolPayloadResolvedPatterns: RegExp[] | undefined;
 
@@ -151,7 +155,7 @@ function normalizeMode(value?: string): RedactSensitiveMode {
   return value === "off" ? "off" : DEFAULT_REDACT_MODE;
 }
 
-function parsePattern(raw: RedactPattern): RegExp | null {
+function parsePattern(raw: RedactPattern, builtIn = false): RegExp | null {
   let pattern: RegExp | null = null;
   if (raw instanceof RegExp) {
     if (raw.flags.includes("g")) {
@@ -174,6 +178,11 @@ function parsePattern(raw: RedactPattern): RegExp | null {
   if (pattern && typeof raw === "string" && SHELL_REFERENCE_PRESERVING_PATTERN_SOURCES.has(raw)) {
     shellReferencePreservingPatterns.add(pattern);
   }
+  if (pattern && builtIn && raw === AWS_SECRET_ACCESS_KEY_VALUE_REDACT_PATTERN) {
+    // compileConfigRegex caches by source; keep custom rules from sharing this exemption.
+    pattern = new RegExp(pattern.source, pattern.flags);
+    bareAwsSecretPatterns.add(pattern);
+  }
   if (pattern && typeof raw === "string" && TOOL_PAYLOAD_AMBIGUOUS_ASSIGNMENT_PATTERNS.has(raw)) {
     sourceAssignmentPatterns.add(pattern);
   }
@@ -194,18 +203,34 @@ function parsePattern(raw: RedactPattern): RegExp | null {
 
 function resolvePatterns(value?: readonly RedactPattern[]): RegExp[] {
   if (value === TOOL_PAYLOAD_REDACT_PATTERNS) {
-    toolPayloadResolvedPatterns ??= TOOL_PAYLOAD_REDACT_PATTERNS.map(parsePattern).filter(
-      (re): re is RegExp => Boolean(re),
-    );
+    toolPayloadResolvedPatterns ??= TOOL_PAYLOAD_REDACT_PATTERNS.map((raw) =>
+      parsePattern(raw, true),
+    ).filter((re): re is RegExp => Boolean(re));
     return toolPayloadResolvedPatterns;
   }
-  if (!value?.length) {
-    defaultResolvedPatterns ??= DEFAULT_REDACT_PATTERNS.map(parsePattern).filter(
-      (re): re is RegExp => Boolean(re),
-    );
+  if (!value?.length || value === DEFAULT_REDACT_PATTERNS) {
+    defaultResolvedPatterns ??= DEFAULT_REDACT_PATTERNS.map((raw) =>
+      parsePattern(raw, true),
+    ).filter((re): re is RegExp => Boolean(re));
     return defaultResolvedPatterns;
   }
-  return value.map(parsePattern).filter((re): re is RegExp => Boolean(re));
+  const builtInStart = builtInPatternStarts.get(value) ?? value.length;
+  return value
+    .map((raw, index) => parsePattern(raw, index >= builtInStart))
+    .filter((re): re is RegExp => Boolean(re));
+}
+
+function mergeRedactPatterns(
+  custom: readonly RedactPattern[] | undefined,
+  builtIn: readonly RedactPattern[],
+): readonly RedactPattern[] {
+  if (!custom?.length) {
+    return builtIn;
+  }
+  const patterns = [...custom, ...builtIn];
+  // User rules stay authoritative even when their source equals a built-in heuristic.
+  builtInPatternStarts.set(patterns, custom.length);
+  return patterns;
 }
 
 function includesDefaultRedactPatterns(value?: readonly RedactPattern[]): boolean {
@@ -705,6 +730,16 @@ function redactMatch(
   const selected = selectSecretCapture(match, groups);
   const token = selected.value;
   if (
+    bareAwsSecretPatterns.has(pattern) &&
+    isAwsSecretFilePathMatch(
+      context?.input ?? "",
+      (context?.offset ?? -1) + match.length - token.length,
+      token,
+    )
+  ) {
+    return match;
+  }
+  if (
     sourceAssignmentPatterns.has(pattern) &&
     context?.preserveSourceAssignment?.(
       context.input ?? "",
@@ -833,6 +868,16 @@ function markPatternMatchRedaction(
     fullMatch,
     match.slice(1).map((value) => (typeof value === "string" ? value : "")),
   );
+  if (
+    bareAwsSecretPatterns.has(pattern) &&
+    isAwsSecretFilePathMatch(
+      input,
+      match.index + fullMatch.length - selected.value.length,
+      selected.value,
+    )
+  ) {
+    return;
+  }
   const tokenStart =
     selected.value === fullMatch
       ? 0
@@ -949,10 +994,7 @@ function resolveToolPayloadRedaction(
   loggingConfig: LoggingConfig | undefined = readLoggingConfig(),
 ): RedactOptions {
   const userPatterns = loggingConfig?.redactPatterns;
-  const patterns =
-    userPatterns && userPatterns.length > 0
-      ? [...userPatterns, ...DEFAULT_REDACT_PATTERNS]
-      : undefined;
+  const patterns = mergeRedactPatterns(userPatterns, DEFAULT_REDACT_PATTERNS);
   return { mode: "tools", patterns };
 }
 
@@ -960,15 +1002,10 @@ function resolveModelVisibleToolPayloadRedaction(
   loggingConfig: LoggingConfig | undefined = readLoggingConfig(),
 ): RedactOptions {
   const userPatterns = loggingConfig?.redactPatterns;
-  const hasUserPatterns = userPatterns && userPatterns.length > 0;
   return {
     mode: "tools",
-    patterns: hasUserPatterns
-      ? [...userPatterns, ...TOOL_PAYLOAD_REDACT_PATTERNS]
-      : TOOL_PAYLOAD_REDACT_PATTERNS,
-    sensitiveFieldPatterns: hasUserPatterns
-      ? [...userPatterns, ...DEFAULT_REDACT_PATTERNS]
-      : DEFAULT_REDACT_PATTERNS,
+    patterns: mergeRedactPatterns(userPatterns, TOOL_PAYLOAD_REDACT_PATTERNS),
+    sensitiveFieldPatterns: mergeRedactPatterns(userPatterns, DEFAULT_REDACT_PATTERNS),
   };
 }
 
@@ -1244,7 +1281,9 @@ export function redactModelVisibleSecrets<T>(value: T): T {
 }
 
 export function getDefaultRedactPatterns(): string[] {
-  return [...DEFAULT_REDACT_PATTERNS];
+  const patterns = [...DEFAULT_REDACT_PATTERNS];
+  builtInPatternStarts.set(patterns, 0);
+  return patterns;
 }
 
 // Applies already-resolved redaction to a batch of lines without re-resolving options.

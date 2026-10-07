@@ -68,6 +68,24 @@ function applyRuntimeToolsAllow(
   };
 }
 
+/**
+ * Mirrors `applyRuntimeToolsAllow` for the per-turn plugin filter. Kept
+ * separate because the two lists are orthogonal: `toolsAllow` narrows the
+ * whole tool surface, `pluginFilter` only withholds plugin-owned tools.
+ */
+function applyRuntimePluginFilter(
+  replyOptions: InternalDispatchReplyOptions | undefined,
+  pluginFilter: string[] | undefined,
+): InternalDispatchReplyOptions | undefined {
+  if (pluginFilter === undefined) {
+    return replyOptions;
+  }
+  return {
+    ...replyOptions,
+    pluginFilter,
+  };
+}
+
 function resolveForegroundReplyOrderKey(finalized: FinalizedMsgContext): string | undefined {
   const sessionKey = normalizeOptionalString(finalized.SessionKey);
   const channel =
@@ -201,6 +219,7 @@ export async function dispatchInboundMessage(params: {
   cfg: OpenClawConfig;
   dispatcher: ReplyDispatcher;
   toolsAllow?: string[];
+  pluginFilter?: string[];
   replyOptions?: InternalDispatchReplyOptions;
   replyResolver?: InternalGetReplyFromConfig;
   dispatchReplyFromConfig?: DispatchReplyFromConfig;
@@ -210,7 +229,10 @@ export async function dispatchInboundMessage(params: {
   outboundHooks?: "enabled" | "disabled";
   onSettled?: () => void | Promise<void>;
 }): Promise<DispatchInboundResult> {
-  const replyOptions = applyRuntimeToolsAllow(params.replyOptions, params.toolsAllow);
+  const replyOptions = applyRuntimePluginFilter(
+    applyRuntimeToolsAllow(params.replyOptions, params.toolsAllow),
+    params.pluginFilter,
+  );
   const replyPayloadRunState = params.replyPayloadRunState ?? {
     runId: replyOptions?.runId,
   };
@@ -402,6 +424,7 @@ type PlainInboundDispatcherParams = {
   cfg: OpenClawConfig;
   dispatcherOptions: ReplyDispatcherOptions;
   toolsAllow?: string[];
+  pluginFilter?: string[];
   replyOptions?: InternalDispatchReplyOptions;
   replyResolver?: InternalGetReplyFromConfig;
   onSessionMetadataChanges?: (changes: CommandSessionMetadataChange[]) => void;
@@ -447,6 +470,7 @@ async function dispatchInboundMessageWithPlainDispatcherCore(
     cfg: params.cfg,
     dispatcher,
     toolsAllow: params.toolsAllow,
+    pluginFilter: params.pluginFilter,
     replyResolver: params.replyResolver,
     replyOptions: params.replyOptions,
     replyPayloadRunState,
@@ -460,6 +484,7 @@ export async function dispatchInboundMessageWithDispatcher(params: {
   cfg: OpenClawConfig;
   dispatcherOptions: ReplyDispatcherOptions;
   toolsAllow?: string[];
+  pluginFilter?: string[];
   replyOptions?: InternalDispatchReplyOptions;
   replyResolver?: InternalGetReplyFromConfig;
 }): Promise<DispatchInboundResult> {
@@ -474,6 +499,7 @@ export async function dispatchInboundMessageWithProjectedDispatcher(params: {
   cfg: OpenClawConfig;
   dispatcherOptions: ProjectedOptions;
   toolsAllow?: string[];
+  pluginFilter?: string[];
   replyOptions?: InternalDispatchReplyOptions;
   replyResolver?: InternalGetReplyFromConfig;
   onSessionMetadataChanges?: (changes: CommandSessionMetadataChange[]) => void;

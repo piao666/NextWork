@@ -16,16 +16,16 @@ import { assertValidParams } from "./validation.js";
 
 const WEB_LOGIN_METHODS = new Set(["web.login.start", "web.login.wait"]);
 
-/** Resolves the channel plugin that currently owns web QR-login methods. */
-const resolveWebLoginProvider = () =>
-  listChannelPlugins().find((plugin) =>
+/** Lists loaded providers without silently choosing by display order. */
+const listWebLoginProviders = () =>
+  listChannelPlugins().filter((plugin) =>
     [
       ...(plugin.gatewayMethods ?? []),
       ...(plugin.gatewayMethodDescriptors ?? []).map((descriptor) => descriptor.name),
     ].some((method) => WEB_LOGIN_METHODS.has(method)),
-  ) ?? null;
+  );
 
-type WebLoginProvider = NonNullable<ReturnType<typeof resolveWebLoginProvider>>;
+type WebLoginProvider = ReturnType<typeof listWebLoginProviders>[number];
 type WebLoginGateway = NonNullable<WebLoginProvider["gateway"]>;
 type WebLoginGatewayMethod = "loginWithQrStart" | "loginWithQrWait";
 
@@ -92,7 +92,32 @@ function resolveWebLoginRequest<TMethod extends WebLoginGatewayMethod>(params: {
   run: NonNullable<WebLoginGateway[TMethod]>;
 } | null {
   const accountId = resolveAccountId(params.rawParams);
-  const provider = resolveWebLoginProvider();
+  const channel = (params.rawParams as { channel?: string }).channel?.trim();
+  const providers = listWebLoginProviders();
+  if (channel === undefined && providers.length > 1) {
+    params.respond(
+      false,
+      undefined,
+      errorShape(
+        ErrorCodes.INVALID_REQUEST,
+        "channel is required when multiple web login providers are available",
+      ),
+    );
+    return null;
+  }
+  const provider =
+    channel === undefined ? providers[0] : providers.find((candidate) => candidate.id === channel);
+  if (!provider && channel !== undefined) {
+    params.respond(
+      false,
+      undefined,
+      errorShape(
+        ErrorCodes.INVALID_REQUEST,
+        `web login provider is not available for channel ${channel}`,
+      ),
+    );
+    return null;
+  }
   if (!provider) {
     respondProviderUnavailable({
       respond: params.respond,

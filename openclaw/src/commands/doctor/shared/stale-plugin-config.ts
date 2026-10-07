@@ -5,6 +5,7 @@ import { resolveAgentWorkspaceDir, tryResolveDefaultAgentId } from "../../../age
 import { CHANNEL_IDS } from "../../../channels/ids.js";
 import type { OpenClawConfig } from "../../../config/types.openclaw.js";
 import { normalizePluginId } from "../../../plugins/config-state.js";
+import { hasIncompletePluginDiscovery } from "../../../plugins/discovery-availability.js";
 import { loadInstalledPluginIndexInstallRecordsSync } from "../../../plugins/installed-plugin-index-records.js";
 import { loadManifestMetadataSnapshot } from "../../../plugins/manifest-contract-eligibility.js";
 import {
@@ -87,7 +88,7 @@ function collectPluginRegistryState(
     officialIds,
     knownChannelIds,
     missingInstalledIds: new Set([...installedIds].filter((pluginId) => !knownIds.has(pluginId))),
-    hasDiscoveryErrors: registry.diagnostics.some((diag) => diag.level === "error"),
+    hasDiscoveryErrors: hasIncompletePluginDiscovery(registry.diagnostics),
   };
 }
 

@@ -182,6 +182,10 @@ export const ChatSendParamsSchema = closedObject({
   cwd: Type.Optional(Type.String()),
   skillFilter: Type.Optional(Type.Array(NonEmptyString)),
   toolsAllow: Type.Optional(Type.Array(NonEmptyString)),
+  // Per-turn plugin filter: plugin-owned tools outside this list are withheld
+  // for the turn; core tools are never narrowed. Mirrors skillFilter's
+  // omit-vs-empty contract (omitted = no opinion, [] = no plugins).
+  pluginFilter: Type.Optional(Type.Array(NonEmptyString)),
   intent: Type.Optional(ChatSendIntentSchema),
   thinking: Type.Optional(Type.String()),
   fastMode: Type.Optional(Type.Union([Type.Boolean(), Type.Literal("auto")])),

@@ -220,8 +220,10 @@ function createFixture() {
       cache: {},
     },
     context: {
+      capabilityToolNames: new Set<string>(),
       includeBoundaryTimestamp: false,
       isRawModelRun: false,
+      sandboxSessionKey: "agent:main:session-1",
       sessionAgentId: "main",
       setActiveSessionSystemPrompt: vi.fn(),
       systemPromptText: "system",

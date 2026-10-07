@@ -251,6 +251,7 @@ function createFixture() {
         effectiveTools: [{ name: "read" }],
         emptyExplicitToolAllowlistError: undefined,
         toolSearch: { compacted: false },
+        toolSearchRunPlan: { capabilityToolNames: new Set<string>() },
       },
     },
     sessionLock: {
@@ -260,6 +261,7 @@ function createFixture() {
       effectiveFsWorkspaceOnly: false,
       effectiveWorkspace: "/workspace",
       sandbox: null,
+      sandboxSessionKey: "agent:main",
       sessionAgentId: "main",
     },
     diagnostics: { diagnosticTrace: {}, runTrace: {} },

@@ -1,5 +1,5 @@
 import { QUEUED_USER_MESSAGE_MARKER } from "openclaw/plugin-sdk/agent-runtime-test-contracts";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SessionSystemPromptReport } from "../../../config/sessions/types.js";
 import type { AgentMessage } from "../../runtime/index.js";
 import type { ToolResultPromptProjectionState } from "../session-prompt-state.js";
@@ -36,6 +36,9 @@ vi.mock("../tool-result-truncation.js", () => ({
   truncateOversizedToolResultsInMessages: hoisted.truncateOversizedToolResultsInMessages,
 }));
 
+import { addSession } from "../../bash-process-registry.js";
+import { createProcessSessionFixture } from "../../bash-process-registry.test-helpers.js";
+import { resetProcessRegistryForTests } from "../../bash-process-registry.test-support.js";
 import { prepareEmbeddedAttemptPromptContext } from "./attempt-prompt-build.js";
 
 const messages = [
@@ -84,6 +87,7 @@ function createPrompt(overrides?: Record<string, unknown>) {
 
 function createInput(options?: {
   attempt?: EmbeddedRunAttemptParams;
+  capabilityToolNames?: ReadonlySet<string>;
   preparedUserTurnMessage?: AgentMessage;
   prompt?: ReturnType<typeof createPrompt>;
   report?: SessionSystemPromptReport;
@@ -94,6 +98,7 @@ function createInput(options?: {
   return {
     input: {
       attempt: options?.attempt ?? createAttempt(),
+      capabilityToolNames: options?.capabilityToolNames ?? new Set<string>(),
       includeBoundaryTimestamp: false,
       isRawModelRun: false,
       messages,
@@ -102,6 +107,7 @@ function createInput(options?: {
         ({ role: "user", content: "Visible request", timestamp: 123 } as AgentMessage),
       prompt: options?.prompt ?? createPrompt(),
       replaceSessionMessages,
+      sandboxSessionKey: "agent:main:session-1",
       sessionAgentId: "agent-1",
       setActiveSessionSystemPrompt,
       systemPromptReport: report,
@@ -113,6 +119,10 @@ function createInput(options?: {
     setActiveSessionSystemPrompt,
   };
 }
+
+afterEach(() => {
+  resetProcessRegistryForTests();
+});
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -188,6 +198,52 @@ describe("prepareEmbeddedAttemptPromptContext", () => {
     );
     const clonedProjectionState = hoisted.truncateOversizedToolResultsInMessages.mock.calls[0]?.[4];
     expect(clonedProjectionState).not.toBe(projectionState);
+  });
+
+  it("carries background process snapshots as hidden runtime context, not system prompt", () => {
+    const active = createProcessSessionFixture({
+      id: "sess-active",
+      command: "sleep 600",
+      backgrounded: true,
+      pid: 1234,
+      cwd: "/tmp/work",
+    });
+    active.scopeKey = "agent:main:session-1";
+    addSession(active);
+    const withProcess = createInput({ capabilityToolNames: new Set(["process"]) });
+
+    const result = prepareEmbeddedAttemptPromptContext(withProcess.input);
+
+    expect(result.systemPromptForHook).toBe("Base system prompt");
+    expect(withProcess.setActiveSessionSystemPrompt).not.toHaveBeenCalled();
+    expect(result.promptForSession).toBe("Visible request");
+    expect(result.promptForModel).toBe("Visible request");
+    expect(result.runtimeContextMessageForCurrentTurn?.content).toContain("Active exec sessions:");
+    expect(result.runtimeContextMessageForCurrentTurn?.content).toContain(
+      "- sess-active running pid=1234 cwd=/tmp/work :: sleep 600",
+    );
+    expect(result.llmBoundaryPromptForPrecheck).not.toContain("Active exec sessions:");
+
+    const withoutProcessTool = prepareEmbeddedAttemptPromptContext(createInput().input);
+    expect(withoutProcessTool.runtimeContextMessageForCurrentTurn?.content).not.toContain(
+      "Active exec sessions:",
+    );
+
+    const rawProbe = prepareEmbeddedAttemptPromptContext({
+      ...createInput({ capabilityToolNames: new Set(["process"]) }).input,
+      isRawModelRun: true,
+    });
+    expect(rawProbe.runtimeContextMessageForCurrentTurn?.content).not.toContain(
+      "Active exec sessions:",
+    );
+
+    const otherScope = prepareEmbeddedAttemptPromptContext({
+      ...createInput({ capabilityToolNames: new Set(["process"]) }).input,
+      sandboxSessionKey: "agent:main:session-2",
+    });
+    expect(otherScope.runtimeContextMessageForCurrentTurn?.content).not.toContain(
+      "Active exec sessions:",
+    );
   });
 
   it("includes persisted sender context in the overflow-precheck prompt", () => {

@@ -11,13 +11,8 @@ import {
 import { resolveCompatibilityHostVersion } from "../version.js";
 import { measureDoctorConfigPreflightStep } from "./doctor-config-preflight-measure.js";
 
-type StartupPluginVerificationDiagnostic = {
-  kind: "plugin-verification";
-  messages: string[];
-};
-
 type StartupPluginConvergenceResult = {
-  blockingDiagnostic: StartupPluginVerificationDiagnostic | null;
+  warnings?: string[];
   quarantinedPlugins: DegradedPlugin[];
 };
 
@@ -59,10 +54,8 @@ function buildStartupPluginQuarantine(params: {
   failures: readonly PluginPayloadSmokeFailure[];
 }): DegradedPlugin[] {
   return buildDegradedPluginsFromVerificationFailures(
-    params.failures.filter(
-      (failure) =>
-        Boolean(failure.installPath) &&
-        isStartupPluginVerificationFailureActive({ cfg: params.cfg, failure }),
+    params.failures.filter((failure) =>
+      isStartupPluginVerificationFailureActive({ cfg: params.cfg, failure }),
     ),
   );
 }
@@ -83,7 +76,7 @@ export async function runStartupUpgradeConvergence(params: {
 }): Promise<StartupPluginConvergenceResult> {
   const plan = await planStartupPluginVerification(params);
   if (!plan.required) {
-    return { blockingDiagnostic: null, quarantinedPlugins: [] };
+    return { quarantinedPlugins: [] };
   }
   const { runPostCorePluginConvergence } = await measureDoctorConfigPreflightStep(
     "plugin-convergence-import",
@@ -120,27 +113,8 @@ export async function runStartupUpgradeConvergence(params: {
     cfg: params.cfg,
     failures: convergence.smokeFailures,
   });
-  const nonBlockingWarningKeys = new Set(
-    convergence.smokeFailures
-      .filter(
-        (failure) =>
-          Boolean(failure.installPath) ||
-          !isStartupPluginVerificationFailureActive({ cfg: params.cfg, failure }),
-      )
-      .map((failure) => JSON.stringify([failure.pluginId, `${failure.reason}: ${failure.detail}`])),
-  );
-  const blockingMessages = convergence.warnings
-    .filter(
-      (warning) =>
-        !warning.pluginId ||
-        !nonBlockingWarningKeys.has(JSON.stringify([warning.pluginId, warning.reason])),
-    )
-    .map((warning) => `${warning.message} ${warning.guidance.join(" ")}`.trim());
   return {
-    blockingDiagnostic:
-      blockingMessages.length > 0
-        ? { kind: "plugin-verification", messages: blockingMessages }
-        : null,
+    ...(warnings.length > 0 ? { warnings } : {}),
     quarantinedPlugins,
   };
 }
@@ -152,7 +126,7 @@ export async function refreshStartupPluginQuarantine(params: {
 }): Promise<StartupPluginConvergenceResult> {
   const plan = await planStartupPluginVerification(params);
   if (!plan.required) {
-    return { blockingDiagnostic: null, quarantinedPlugins: [] };
+    return { quarantinedPlugins: [] };
   }
   const { runActivePluginPayloadSmokeCheck } = await measureDoctorConfigPreflightStep(
     "plugin-payload-verification-import",
@@ -199,29 +173,7 @@ function mapStartupPluginQuarantineRefresh(params: {
   failures: readonly PluginPayloadSmokeFailure[];
 }): StartupPluginConvergenceResult {
   const quarantinedPlugins = buildStartupPluginQuarantine(params);
-  const blockingFailures = params.failures.filter(
-    (failure) =>
-      !failure.installPath &&
-      isStartupPluginVerificationFailureActive({ cfg: params.cfg, failure }),
-  );
   return {
-    blockingDiagnostic:
-      blockingFailures.length > 0
-        ? {
-            kind: "plugin-verification",
-            messages: blockingFailures.map(formatStartupPluginSmokeFailure),
-          }
-        : null,
     quarantinedPlugins,
   };
-}
-
-export function formatStartupPluginVerificationFailure(
-  diagnostic: StartupPluginVerificationDiagnostic,
-): string {
-  return [
-    "OpenClaw plugin verification failed; refusing to report the gateway ready.",
-    ...diagnostic.messages.map((message) => `- ${message}`),
-    "Resolve the plugin verification errors above, then restart the Gateway.",
-  ].join("\n");
 }

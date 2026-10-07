@@ -11,6 +11,9 @@ import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
 import { buildPluginApi, createUnavailableRuntime } from "./api-builder.js";
 import { hasPluginConfigMigrationSource } from "./config-contract-matches.js";
+import { findUninspectedPluginDiagnostic } from "./discovery-availability.js";
+import { discoverConfiguredPluginLoadPaths } from "./discovery.js";
+import { applyPluginDoctorCompatibilityMigration } from "./doctor-compatibility-migration.js";
 import type { PluginManifestRecord, PluginManifestRegistry } from "./manifest-registry.js";
 import { createPluginCacheKey, PluginLruCache } from "./plugin-cache-primitives.js";
 import { getPluginCache, getPluginCacheRoot } from "./plugin-cache.js";
@@ -792,6 +795,14 @@ export function runPluginSetupConfigMigrations(params: {
   config: OpenClawConfig;
   changes: string[];
 } {
+  const loadPaths = params.config.plugins?.load?.paths ?? [];
+  const warning = findUninspectedPluginDiagnostic(
+    discoverConfiguredPluginLoadPaths({ loadPaths, env: params.env }).diagnostics,
+  );
+  if (warning) {
+    log.warn(warning.message);
+    return { config: params.config, changes: [] };
+  }
   let next = params.config;
   const changes: string[] = [];
   const pluginIds = resolveRelevantSetupMigrationPluginIds(params);
@@ -805,7 +816,11 @@ export function runPluginSetupConfigMigrations(params: {
     env: params.env,
     pluginIds,
   }).configMigrations) {
-    const migration = entry.migrate(next);
+    const migration = applyPluginDoctorCompatibilityMigration({
+      pluginId: entry.pluginId,
+      config: next,
+      normalize: ({ cfg }) => entry.migrate(cfg) ?? { config: cfg, changes: [] },
+    });
     if (!migration || migration.changes.length === 0) {
       continue;
     }

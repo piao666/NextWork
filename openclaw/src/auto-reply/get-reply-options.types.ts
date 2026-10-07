@@ -197,6 +197,13 @@ export type GetReplyOptions = {
   disableTools?: boolean;
   /** Runtime tool allow-list for this turn. Empty means no tools. */
   toolsAllow?: string[];
+  /**
+   * Per-turn plugin filter: plugin-owned tools outside this list are withheld
+   * for the turn. Orthogonal to `toolsAllow` — core and bundle tools are never
+   * narrowed by it. Unset keeps every plugin tool; an explicit empty list
+   * withholds all of them.
+   */
+  pluginFilter?: string[];
   /** If true, include the heartbeat response tool for structured heartbeat outcomes. */
   enableHeartbeatTool?: boolean;
   /** If true, keep the heartbeat response tool available even under narrow tool profiles. */

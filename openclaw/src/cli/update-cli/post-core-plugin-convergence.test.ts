@@ -639,7 +639,7 @@ describe("runPostCorePluginConvergence", () => {
     const message =
       'Plugin "brave" failed post-core payload smoke check (unreadable-package-json): Could not read package.json at /p/brave/package.json: EACCES: permission denied';
     const guidance = [
-      "Fix file access for /p/brave/package.json so it is readable by the user running OpenClaw. For EACCES or EPERM, correct its ownership or permissions; otherwise resolve the reported filesystem I/O error, then retry.",
+      `Fix file access for ${path.join("/p/brave", "package.json")} so it is readable by the user running OpenClaw. For EACCES or EPERM, correct its ownership or permissions; otherwise resolve the reported filesystem I/O error, then retry.`,
       "Run `openclaw plugins inspect brave --runtime --json` for details.",
     ];
     expect(result.warnings).toStrictEqual([

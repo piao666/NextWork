@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { drainGlobalSingletonLifecycleState } from "../shared/global-singleton.js";
 import {
   consumeCronCreatorAuthorityGrant,
   createCronCreatorAuthorityRunScope,
@@ -7,6 +8,36 @@ import {
 } from "./cron-creator-authority-grant.js";
 
 describe("cron creator authority grants", () => {
+  it("revokes pending grants and detaches operation listeners on gateway restart", async () => {
+    const scope = createCronCreatorAuthorityRunScope("restart-run");
+    const operation = new AbortController();
+    const removeListener = vi.spyOn(operation.signal, "removeEventListener");
+    const grant = mintCronCreatorAuthorityGrant(scope, operation.signal);
+    await drainGlobalSingletonLifecycleState("restart");
+    expect(scope.active).toBe(false);
+    expect(scope.signal.aborted).toBe(true);
+    expect(scope.grantTokens.size).toBe(0);
+    expect(removeListener).toHaveBeenCalledWith("abort", expect.any(Function));
+    expect(() => consumeCronCreatorAuthorityGrant(grant)).toThrow("no longer active");
+  });
+
+  it("shares single-use grants and revocation across gateway and SDK module copies", async () => {
+    vi.resetModules();
+    const sdk = await import("./cron-creator-authority-grant.js");
+    const scope = sdk.createCronCreatorAuthorityRunScope("sdk-run");
+    try {
+      const grant = sdk.mintCronCreatorAuthorityGrant(scope);
+      expect(() => consumeCronCreatorAuthorityGrant(grant)).not.toThrow();
+      expect(() => sdk.consumeCronCreatorAuthorityGrant(grant)).toThrow("no longer active");
+      const pending = sdk.mintCronCreatorAuthorityGrant(scope);
+      revokeCronCreatorAuthorityRunScope(scope);
+      expect(() => sdk.consumeCronCreatorAuthorityGrant(pending)).toThrow("no longer active");
+      expect(scope.grantTokens.size).toBe(0);
+    } finally {
+      sdk.revokeCronCreatorAuthorityRunScope(scope);
+    }
+  });
+
   it("consumes an exact live grant only once", () => {
     const scope = createCronCreatorAuthorityRunScope("run-1");
     const grant = mintCronCreatorAuthorityGrant(scope);

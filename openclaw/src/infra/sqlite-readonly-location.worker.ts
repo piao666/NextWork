@@ -3,6 +3,10 @@ import {
   prepareSqliteReadOnlyLocationInProcess,
   prepareSqliteReadOnlyLocationSyncInProcess,
 } from "./sqlite-readonly-location.js";
+import {
+  SQLITE_READONLY_RESULT_FILE_ARG,
+  writeSqliteReadOnlyResultFile,
+} from "./sqlite-readonly-result-file.js";
 
 function formatWorkerError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -14,13 +18,16 @@ function formatWorkerError(error: unknown): string {
 async function runWorker(): Promise<void> {
   const mode = process.argv[3];
   const pathname = process.argv[4];
-  if ((mode !== "sync" && mode !== "async") || !pathname) {
+  const resultPath = process.argv[6];
+  if (
+    (mode !== "sync" && mode !== "async") ||
+    !pathname ||
+    process.argv[5] !== SQLITE_READONLY_RESULT_FILE_ARG ||
+    !resultPath
+  ) {
     process.exitCode = 1;
-    process.stdout.write(
-      JSON.stringify({
-        ok: false,
-        message: "SQLite read-only worker requires a mode and a database path",
-      }),
+    process.stderr.write(
+      "SQLite read-only worker requires a mode, a database path, and a result file\n",
     );
     return;
   }
@@ -29,13 +36,23 @@ async function runWorker(): Promise<void> {
       mode === "sync"
         ? prepareSqliteReadOnlyLocationSyncInProcess(pathname)
         : await prepareSqliteReadOnlyLocationInProcess(pathname);
-    process.stdout.write(JSON.stringify({ ok: true, location: prepared.location }));
+    try {
+      writeSqliteReadOnlyResultFile(resultPath, { ok: true, location: prepared.location });
+    } catch (error) {
+      prepared.cleanup();
+      throw error;
+    }
   } catch (error) {
     process.exitCode = 1;
-    process.stdout.write(JSON.stringify({ ok: false, message: formatWorkerError(error) }));
+    writeSqliteReadOnlyResultFile(resultPath, { ok: false, message: formatWorkerError(error) });
   }
 }
 
 if (process.argv[2] === SQLITE_READONLY_CHILD_ARG) {
-  void runWorker();
+  void runWorker().catch((error: unknown) => {
+    process.exitCode = 1;
+    process.stderr.write(
+      `SQLite read-only worker failed to write its result: ${formatWorkerError(error)}\n`,
+    );
+  });
 }

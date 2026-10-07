@@ -371,16 +371,39 @@ describe.each([
   );
 
   it.each([
-    { reason: "incomplete JSON", name: "lookup", arguments: '{"query":"cats"' },
-    { reason: "malformed JSON", name: "lookup", arguments: '{"query":}' },
-    { reason: "invalid string escape", name: "lookup", arguments: String.raw`{"query":"cats\q"}` },
-    { reason: "unescaped control character", name: "lookup", arguments: '{"query":"cats\n"}' },
-    { reason: "non-object JSON", name: "lookup", arguments: '["cats"]' },
-    { reason: "empty arguments", name: "lookup", arguments: "" },
-    { reason: "missing function name", name: "", arguments: '{"query":"cats"}' },
+    {
+      reason: "incomplete JSON",
+      name: "lookup",
+      arguments: '{"query":"cats"',
+      details: {
+        reason: "invalid_arguments",
+        argumentChars: 15,
+        repairAttempted: true,
+        parseError: "unexpected_token",
+        parseErrorPosition: 15,
+      },
+    },
+    {
+      reason: "malformed JSON",
+      name: "lookup",
+      arguments: '{"query":}',
+      details: { reason: "invalid_arguments", parseError: "unexpected_token" },
+    },
+    {
+      reason: "non-object JSON",
+      name: "lookup",
+      arguments: '["cats"]',
+      details: { reason: "invalid_arguments", parseError: "non_object" },
+    },
+    {
+      reason: "missing function name",
+      name: "",
+      arguments: '{"query":"cats"}',
+      details: { reason: "missing_name" },
+    },
   ] as const)(
     "rejects an authoritative modern tool terminal with $reason",
-    async ({ name, arguments: rawArguments }) => {
+    async ({ name, arguments: rawArguments, details }) => {
       const { eventTypes, result } = await collectFixture(
         confirmedModernCallChunks(rawArguments, { id: "call_malformed", name }),
       );
@@ -388,20 +411,121 @@ describe.each([
       expect(result.errorMessage).toContain("incomplete or malformed tool call");
       expect(result.content.filter((block) => block.type === "toolCall")).toHaveLength(0);
       expect(eventTypes).not.toContain("toolcall_end");
+      expect(result.diagnostics).toEqual([
+        {
+          type: "malformed_tool_call_arguments",
+          timestamp: expect.any(Number),
+          details: expect.objectContaining({ toolCallCount: 1, ...details }),
+        },
+      ]);
+      // Diagnostics describe the buffer's shape only and never retain argument text.
+      expect(JSON.stringify(result.diagnostics)).not.toContain("cats");
     },
   );
 
   it.each([
-    { reason: "incomplete JSON", arguments: '{"query":"cats"' },
-    { reason: "invalid string escape", arguments: String.raw`{"query":"cats\q"}` },
-    { reason: "unescaped control character", arguments: '{"query":"cats\n"}' },
-  ] as const)("rejects an authoritative legacy function terminal with $reason", async (value) => {
-    const { eventTypes, result } = await collectFixture(confirmedLegacyCallChunks(value.arguments));
+    {
+      reason: "invalid string escape",
+      arguments: String.raw`{"query":"cats\q"}`,
+      expected: { query: String.raw`cats\q` },
+    },
+    {
+      reason: "unescaped control character",
+      arguments: '{"query":"cats\n\tdogs"}',
+      expected: { query: "cats\n\tdogs" },
+    },
+  ] as const)(
+    "repairs a complete modern tool terminal with $reason",
+    async ({ arguments: rawArguments, expected }) => {
+      const { eventTypes, result } = await collectFixture(
+        confirmedModernCallChunks(rawArguments, { id: "call_repaired" }),
+      );
+      expect(result.stopReason).toBe("toolUse");
+      const toolCalls = result.content.filter((block) => block.type === "toolCall");
+      expect(toolCalls).toHaveLength(1);
+      expect(toolCalls[0]).toMatchObject({ id: "call_repaired", arguments: expected });
+      expect(result.diagnostics).toBeUndefined();
+      expect(eventTypes).toContain("toolcall_end");
+    },
+  );
+
+  // Deliberately not upstream's `empty_arguments` rejection. Upstream classifies
+  // an absent argument body as malformed and leans on the malformed-call
+  // continuation to ask again; the provider this path exists for returns the
+  // same omitted-`arguments` shape on every reprompt, so that never converges
+  // and the turn dies. Normalizing to `{}` executes the call on the first
+  // attempt, which is also what the OpenAI protocol says an omitted body means.
+  it.each([
+    { reason: "an absent argument body", arguments: "" },
+    { reason: "a blank argument body", arguments: "   " },
+  ] as const)(
+    "normalizes $reason on a modern tool terminal to an empty object",
+    async ({ arguments: rawArguments }) => {
+      const { eventTypes, result } = await collectFixture(
+        confirmedModernCallChunks(rawArguments, { id: "call_empty" }),
+      );
+      expect(result.stopReason).toBe("toolUse");
+      const toolCalls = result.content.filter((block) => block.type === "toolCall");
+      expect(toolCalls).toHaveLength(1);
+      expect(toolCalls[0]).toMatchObject({ id: "call_empty", arguments: {} });
+      expect(result.diagnostics).toBeUndefined();
+      expect(eventTypes).toContain("toolcall_end");
+    },
+  );
+
+  it("rejects an authoritative legacy function terminal with incomplete JSON", async () => {
+    const { eventTypes, result } = await collectFixture(
+      confirmedLegacyCallChunks('{"query":"cats"'),
+    );
     expect(result.stopReason).toBe("error");
     expect(result.errorMessage).toContain("incomplete or malformed tool call");
     expect(result.content.filter((block) => block.type === "toolCall")).toHaveLength(0);
     expect(eventTypes).not.toContain("toolcall_end");
+    expect(result.diagnostics?.[0]).toMatchObject({
+      type: "malformed_tool_call_arguments",
+      details: { reason: "invalid_arguments", providerStopReason: "toolUse" },
+    });
   });
+
+  it.each([
+    {
+      reason: "invalid string escape",
+      arguments: String.raw`{"query":"cats\q"}`,
+      expected: { query: String.raw`cats\q` },
+    },
+    {
+      reason: "unescaped control character",
+      arguments: '{"query":"cats\n"}',
+      expected: { query: "cats\n" },
+    },
+  ] as const)(
+    "repairs a complete legacy function terminal with $reason",
+    async ({ arguments: rawArguments, expected }) => {
+      const { eventTypes, result } = await collectFixture(confirmedLegacyCallChunks(rawArguments));
+      expect(result.stopReason).toBe("toolUse");
+      const toolCalls = result.content.filter((block) => block.type === "toolCall");
+      expect(toolCalls).toHaveLength(1);
+      expect(toolCalls[0]).toMatchObject({ name: "lookup", arguments: expected });
+      expect(eventTypes).toContain("toolcall_end");
+    },
+  );
+
+  // Our own lane: kimi-k2.5 omits the argument body entirely on the legacy
+  // function_call lane, so `{}` executes the call instead of failing the turn.
+  it.each([
+    { reason: "an absent argument body", arguments: "" },
+    { reason: "a blank argument body", arguments: "   " },
+  ] as const)(
+    "normalizes $reason on a legacy function terminal to an empty object",
+    async ({ arguments: rawArguments }) => {
+      const { eventTypes, result } = await collectFixture(confirmedLegacyCallChunks(rawArguments));
+      expect(result.stopReason).toBe("toolUse");
+      const toolCalls = result.content.filter((block) => block.type === "toolCall");
+      expect(toolCalls).toHaveLength(1);
+      expect(toolCalls[0]).toMatchObject({ name: "lookup", arguments: {} });
+      expect(eventTypes).toContain("toolcall_end");
+    },
+  );
 
   it("rejects every parallel call when a sibling has incomplete arguments", async () => {
     const { eventTypes, result } = await collectFixture([

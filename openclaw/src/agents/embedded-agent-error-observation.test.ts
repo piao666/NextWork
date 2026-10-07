@@ -33,6 +33,14 @@ describe("buildApiErrorObservationFields", () => {
     expect(observed.rawErrorPreview).not.toContain("req_overload");
   });
 
+  it("preserves quoted file paths while masking nearby credentials", () => {
+    const path = "/Users/tester/Library/Application Support/LobsterAI/openclaw/state/gateway-token";
+    const credential = "Wj7/".repeat(10);
+    const observed = buildApiErrorObservationFields(`Cannot read "${path}"; secret: ${credential}`);
+    expect(observed.rawErrorPreview).toContain(path);
+    expect(observed.rawErrorPreview).not.toContain(credential);
+  });
+
   it("forces token redaction for observation previews", () => {
     const observed = buildApiErrorObservationFields(
       `Authorization: Bearer ${OBSERVATION_BEARER_TOKEN}`,

@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   listPlugins: vi.fn(),
   listRequests: vi.fn(),
   notify: vi.fn(),
+  readAllowFrom: vi.fn(),
 }));
 
 vi.mock("../../channels/plugins/index.js", () => ({
@@ -29,6 +30,7 @@ vi.mock("../../pairing/pairing-store.js", () => ({
   CHANNEL_PAIRING_PENDING_TTL_MS: 3_600_000,
   dismissChannelPairingRequest: mocks.dismiss,
   listChannelPairingRequests: mocks.listRequests,
+  readChannelAllowFromStore: mocks.readAllowFrom,
   resolveChannelPairingRequestId: vi.fn(() => "opaque-request-id"),
 }));
 vi.mock("../runtime-plugin-config.js", () => ({
@@ -90,10 +92,59 @@ beforeEach(() => {
   mocks.listPlugins.mockReturnValue([pairingPlugin]);
   mocks.hasOwners.mockReturnValue(false);
   mocks.listRequests.mockResolvedValue([]);
+  mocks.readAllowFrom.mockResolvedValue([]);
   mocks.bootstrapOwner.mockResolvedValue({ ownerEntry: "whatsapp:+1555", status: "configured" });
 });
 
 describe("channel DM pairing gateway handlers", () => {
+  it("returns codes and account-scoped approvals only when explicitly requested", async () => {
+    mocks.listRequests.mockResolvedValue([
+      {
+        id: "sender-fixture",
+        code: "FIXTURE1",
+        createdAt: "2026-07-20T10:00:00.000Z",
+        lastSeenAt: "2026-07-20T10:00:00.000Z",
+        meta: { accountId: "personal" },
+      },
+    ]);
+    mocks.readAllowFrom.mockResolvedValue(["approved-fixture"]);
+
+    const respond = await invoke("channels.pairing.list", {
+      channel: "whatsapp",
+      accountId: "personal",
+      includeCodes: true,
+      includeAllowFrom: true,
+    });
+
+    expect(respond).toHaveBeenCalledWith(
+      true,
+      expect.objectContaining({
+        accounts: [
+          expect.objectContaining({ accountId: "personal", allowFrom: ["approved-fixture"] }),
+        ],
+        requests: [expect.objectContaining({ requestId: "opaque-request-id", code: "FIXTURE1" })],
+      }),
+      undefined,
+    );
+    expect(mocks.readAllowFrom).toHaveBeenCalledWith("whatsapp", process.env, "personal");
+    expect(mocks.approve).not.toHaveBeenCalled();
+  });
+
+  it("does not expose codes when only the allowlist was requested", async () => {
+    mocks.listRequests.mockResolvedValue([
+      {
+        id: "sender-fixture",
+        code: "FIXTURE1",
+        createdAt: "2026-07-20T10:00:00.000Z",
+        lastSeenAt: "2026-07-20T10:00:00.000Z",
+      },
+    ]);
+    const respond = await invoke("channels.pairing.list", { includeAllowFrom: true });
+    expect(respond.mock.calls[0]?.[0]).toBe(true);
+    expect(JSON.stringify(respond.mock.calls)).not.toContain("FIXTURE1");
+    expect(mocks.readAllowFrom).toHaveBeenCalledTimes(1);
+  });
+
   it("lists only pairing-policy accounts without exposing the human code", async () => {
     mocks.listRequests.mockResolvedValue([
       {
@@ -143,6 +194,7 @@ describe("channel DM pairing gateway handlers", () => {
       undefined,
     );
     expect(JSON.stringify(respond.mock.calls)).not.toContain("SECRET12");
+    expect(mocks.readAllowFrom).not.toHaveBeenCalled();
   });
 
   it("approves access even when the optional notification fails", async () => {

@@ -2,6 +2,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { attachToolAllowlistIntersection } from "../../tool-policy.js";
 import {
+  applyEmbeddedAttemptPluginFilter,
   applyEmbeddedAttemptToolsAllow,
   mergeForcedEmbeddedAttemptToolsAllow,
   resolveEmbeddedAttemptToolConstructionPlan,
@@ -221,6 +222,161 @@ describe("applyEmbeddedAttemptToolsAllow", () => {
       "includeCoreTools",
       false,
     );
+  });
+});
+
+describe("applyEmbeddedAttemptPluginFilter", () => {
+  // Two plugins own tools on this surface; everything else carries no
+  // ownership metadata and stands in for core entries.
+  const pluginToolMeta = (tool: { name: string }) => {
+    if (tool.name.startsWith("docx_")) {
+      return { pluginId: "docx" };
+    }
+    if (tool.name.startsWith("lark_")) {
+      return { pluginId: "openclaw-lark" };
+    }
+    return undefined;
+  };
+
+  it("leaves the whole surface untouched when the turn has no plugin opinion", () => {
+    const tools = [{ name: "read" }, { name: "docx_create" }, { name: "lark_send" }];
+
+    expect(
+      applyEmbeddedAttemptPluginFilter(tools, undefined, { toolMeta: pluginToolMeta }).map(
+        (tool) => tool.name,
+      ),
+    ).toEqual(["read", "docx_create", "lark_send"]);
+  });
+
+  it("treats an explicit empty pluginFilter as no plugin tools while keeping core tools", () => {
+    // The decisive difference from applyEmbeddedAttemptToolsAllow: an empty
+    // list still keeps every tool that carries no plugin ownership.
+    const tools = [{ name: "read" }, { name: "exec" }, { name: "docx_create" }];
+
+    expect(
+      applyEmbeddedAttemptPluginFilter(tools, [], { toolMeta: pluginToolMeta }).map(
+        (tool) => tool.name,
+      ),
+    ).toEqual(["read", "exec"]);
+  });
+
+  it("narrows plugin-owned tools to the named plugins without touching core tools", () => {
+    const tools = [{ name: "read" }, { name: "docx_create" }, { name: "lark_send" }];
+
+    expect(
+      applyEmbeddedAttemptPluginFilter(tools, ["docx"], { toolMeta: pluginToolMeta }).map(
+        (tool) => tool.name,
+      ),
+    ).toEqual(["read", "docx_create"]);
+  });
+
+  it("keeps engine-owned bundle capabilities even when the turn names a plugin", () => {
+    // bundle-mcp / bundle-lsp carry plugin ownership but never appear in the
+    // installed-plugin list this filter is built from. Exempting them keeps the
+    // dimension two-way: naming a plugin must not silently drop MCP/LSP tools.
+    const tools = [
+      { name: "read" },
+      { name: "docx_create" },
+      { name: "lark_send" },
+      { name: "strict__probe" },
+      { name: "lsp_hover_typescript" },
+    ];
+    const toolMeta = (tool: { name: string }) => {
+      if (tool.name.includes("__")) {
+        return { pluginId: "bundle-mcp" };
+      }
+      if (tool.name.startsWith("lsp_")) {
+        return { pluginId: "bundle-lsp" };
+      }
+      return pluginToolMeta(tool);
+    };
+
+    expect(
+      applyEmbeddedAttemptPluginFilter(tools, ["docx"], { toolMeta }).map((tool) => tool.name),
+    ).toEqual(["read", "docx_create", "strict__probe", "lsp_hover_typescript"]);
+  });
+
+  it("keeps engine-owned bundle capabilities under an explicit empty filter", () => {
+    const tools = [{ name: "read" }, { name: "docx_create" }, { name: "strict__probe" }];
+    const toolMeta = (tool: { name: string }) =>
+      tool.name.includes("__") ? { pluginId: "bundle-mcp" } : pluginToolMeta(tool);
+
+    expect(
+      applyEmbeddedAttemptPluginFilter(tools, [], { toolMeta }).map((tool) => tool.name),
+    ).toEqual(["read", "strict__probe"]);
+  });
+
+  it("keeps tools that carry no ownership metadata out of the plugin dimension", () => {
+    const tools = [{ name: "read" }, { name: "orphan_probe" }];
+
+    expect(
+      applyEmbeddedAttemptPluginFilter(tools, [], { toolMeta: () => undefined }).map(
+        (tool) => tool.name,
+      ),
+    ).toEqual(["read", "orphan_probe"]);
+  });
+
+  it("keeps a tool whose ownership metadata carries a blank plugin id", () => {
+    const tools = [{ name: "read" }, { name: "mystery_probe" }];
+    const toolMeta = (tool: { name: string }) =>
+      tool.name === "mystery_probe" ? { pluginId: "   " } : undefined;
+
+    expect(applyEmbeddedAttemptPluginFilter(tools, [], { toolMeta }).map((tool) => tool.name)).toEqual(
+      ["read", "mystery_probe"],
+    );
+  });
+
+  it("normalizes plugin ids before matching", () => {
+    const tools = [{ name: "read" }, { name: "docx_create" }];
+
+    expect(
+      applyEmbeddedAttemptPluginFilter(tools, ["DOCX"], { toolMeta: pluginToolMeta }).map(
+        (tool) => tool.name,
+      ),
+    ).toEqual(["read", "docx_create"]);
+  });
+
+  it("ignores blank filter entries instead of matching every plugin", () => {
+    const tools = [{ name: "read" }, { name: "docx_create" }, { name: "lark_send" }];
+
+    expect(
+      applyEmbeddedAttemptPluginFilter(tools, ["", "   "], { toolMeta: pluginToolMeta }).map(
+        (tool) => tool.name,
+      ),
+    ).toEqual(["read"]);
+  });
+
+  it("stays orthogonal to toolsAllow: the surface narrows first, plugins second", () => {
+    // toolsAllow decides which tools exist at all; pluginFilter only decides
+    // which plugin-owned ones survive. Core tools must never be dropped by the
+    // plugin dimension, which is why the two are separate lists.
+    const tools = [
+      { name: "read" },
+      { name: "exec" },
+      { name: "docx_create" },
+      { name: "lark_send" },
+    ];
+    const allowed = applyEmbeddedAttemptToolsAllow(tools, [
+      "read",
+      "exec",
+      "docx_create",
+      "lark_send",
+    ]);
+
+    expect(
+      applyEmbeddedAttemptPluginFilter(allowed, ["docx"], { toolMeta: pluginToolMeta }).map(
+        (tool) => tool.name,
+      ),
+    ).toEqual(["read", "exec", "docx_create"]);
+  });
+
+  it("keeps every tool when no ownership resolver is supplied", () => {
+    const tools = [{ name: "read" }, { name: "docx_create" }];
+
+    expect(applyEmbeddedAttemptPluginFilter(tools, []).map((tool) => tool.name)).toEqual([
+      "read",
+      "docx_create",
+    ]);
   });
 });
 

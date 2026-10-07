@@ -20,6 +20,8 @@ import {
 import { collectConfiguredWorkerProviderIds } from "../plugins/worker-provider-config.js";
 import { listBundledWorkerProviderOwners } from "../plugins/worker-provider-manifest.js";
 import { getHealthCheck, registerHealthCheck } from "./health-check-registry.js";
+import type { HealthFinding } from "./health-checks.js";
+import { collectPluginHealthAvailability } from "./plugin-health-availability.js";
 
 type EmbeddingProviderSetupInspectionResult =
   | Awaited<ReturnType<InspectEmbeddingProviderSetup>>
@@ -77,7 +79,13 @@ export function resolveBundledHealthCheckPluginStateMode(
   ) {
     return "direct";
   }
-  const isolatedIds = new Set(loadMemoryCoreHealthApi().pluginStateIsolatedDoctorCheckIds ?? []);
+  let isolatedIds: Set<string>;
+  try {
+    isolatedIds = new Set(loadMemoryCoreHealthApi().pluginStateIsolatedDoctorCheckIds ?? []);
+  } catch {
+    // Registration reports the unavailable API; retain private-state inspection.
+    return "isolated";
+  }
   const skippedIds = new Set(selection.skipIds ?? []);
   const selectedOnlyIds = [...new Set(selection.onlyIds ?? [])].filter((id) => !skippedIds.has(id));
   const selectedIsolatedIds =
@@ -101,77 +109,88 @@ export function registerBundledHealthChecks(params: {
   runWithPluginStateSnapshot?: <T>(
     run: (pluginMetadataEnv: NodeJS.ProcessEnv) => Promise<T>,
   ) => Promise<T>;
-}): void {
+}): HealthFinding[] {
+  const findings: HealthFinding[] = [];
   const env = params.env ?? process.env;
-  loadMemoryCoreHealthApi().registerMemoryCoreDoctorChecks?.({
-    getHealthCheck,
-    registerHealthCheck,
-    async inspectEmbeddingProviderSetup(providerParams) {
-      const inspect = async (pluginMetadataEnv: NodeJS.ProcessEnv) => {
-        const manifestRegistry: PluginManifestRegistry =
-          loadPluginManifestRegistryForPluginRegistry({
-            config: params.cfg,
-            workspaceDir: params.cwd,
-            env: pluginMetadataEnv,
-          });
-        const inspector = resolveProviderPolicySurface(providerParams.provider, {
-          manifestRegistry,
-        })?.inspectEmbeddingProviderSetup;
-        return inspector
-          ? await inspector({ ...providerParams, env: pluginMetadataEnv })
-          : undefined;
-      };
-      return params.runWithPluginStateSnapshot
-        ? await params.runWithPluginStateSnapshot(inspect)
-        : await inspect(env);
-    },
-    memoryCoreActive: isMemoryCoreActive(params.cfg),
+  collectPluginHealthAvailability(findings, "memory-core", () => {
+    loadMemoryCoreHealthApi().registerMemoryCoreDoctorChecks?.({
+      getHealthCheck,
+      registerHealthCheck,
+      async inspectEmbeddingProviderSetup(providerParams) {
+        const inspect = async (pluginMetadataEnv: NodeJS.ProcessEnv) => {
+          const manifestRegistry: PluginManifestRegistry =
+            loadPluginManifestRegistryForPluginRegistry({
+              config: params.cfg,
+              workspaceDir: params.cwd,
+              env: pluginMetadataEnv,
+            });
+          const inspector = resolveProviderPolicySurface(providerParams.provider, {
+            manifestRegistry,
+          })?.inspectEmbeddingProviderSetup;
+          return inspector
+            ? await inspector({ ...providerParams, env: pluginMetadataEnv })
+            : undefined;
+        };
+        return params.runWithPluginStateSnapshot
+          ? await params.runWithPluginStateSnapshot(inspect)
+          : await inspect(env);
+      },
+      memoryCoreActive: isMemoryCoreActive(params.cfg),
+    });
   });
   if (shouldRegisterCodexManagedHealth(params.cfg)) {
-    const registry = loadPluginManifestRegistryForPluginRegistry({
-      config: params.cfg,
-      workspaceDir: params.cwd,
-      env,
-      pluginIds: ["codex"],
+    collectPluginHealthAvailability(findings, "codex", () => {
+      const registry = loadPluginManifestRegistryForPluginRegistry({
+        config: params.cfg,
+        workspaceDir: params.cwd,
+        env,
+        pluginIds: ["codex"],
+      });
+      const owner = registry.plugins.find((plugin) => plugin.id === "codex");
+      // Doctor must inspect the selected runtime's artifact, including official external installs.
+      // A bundled-first lookup can inspect a different version or bypass the selected owner's trust.
+      if (!owner || (owner.origin !== "bundled" && owner.trustedOfficialInstall !== true)) {
+        throw new MissingPublicSurfaceError(
+          "Unable to resolve Codex doctor health API: install the official Codex plugin with openclaw plugins install @openclaw/codex",
+        );
+      }
+      // Retained stable plugins can predate health APIs while an upgrade awaits capability consent.
+      // Only load an advertised surface; a broken declaration must still fail visibly.
+      if (owner.doctorHealthChecks === true) {
+        loadPluginPublicArtifactModuleSync<
+          Required<Pick<BundledHealthApi, "registerCodexManagedAppServerDoctorChecks">>
+        >({
+          pluginRoot: owner.rootDir,
+          artifactBasename: "api.js",
+          origin: owner.origin === "bundled" ? "bundled" : "global",
+        }).registerCodexManagedAppServerDoctorChecks({ getHealthCheck, registerHealthCheck });
+      }
     });
-    const owner = registry.plugins.find((plugin) => plugin.id === "codex");
-    // Doctor must inspect the selected runtime's artifact, including official external installs.
-    // A bundled-first lookup can inspect a different version or bypass the selected owner's trust.
-    if (!owner || (owner.origin !== "bundled" && owner.trustedOfficialInstall !== true)) {
-      throw new MissingPublicSurfaceError(
-        "Unable to resolve Codex doctor health API: install the official Codex plugin with openclaw plugins install @openclaw/codex",
-      );
-    }
-    // Retained stable plugins can predate health APIs while an upgrade awaits capability consent.
-    // Only load an advertised surface; a broken declaration must still fail visibly.
-    if (owner.doctorHealthChecks === true) {
-      loadPluginPublicArtifactModuleSync<
-        Required<Pick<BundledHealthApi, "registerCodexManagedAppServerDoctorChecks">>
-      >({
-        pluginRoot: owner.rootDir,
-        artifactBasename: "api.js",
-        origin: owner.origin === "bundled" ? "bundled" : "global",
-      }).registerCodexManagedAppServerDoctorChecks({ getHealthCheck, registerHealthCheck });
-    }
   }
   if (shouldRegisterPolicyHealth(params)) {
-    loadBundledPluginPublicArtifactModuleSync<BundledHealthApi>({
-      dirName: "policy",
-      artifactBasename: "api.js",
-    }).registerPolicyDoctorChecks?.({ registerHealthCheck });
+    collectPluginHealthAvailability(findings, "policy", () => {
+      loadBundledPluginPublicArtifactModuleSync<BundledHealthApi>({
+        dirName: "policy",
+        artifactBasename: "api.js",
+      }).registerPolicyDoctorChecks?.({ registerHealthCheck });
+    });
   }
   if (shouldRegisterPluginHealth(params.cfg, "cua-computer")) {
-    loadBundledPluginPublicArtifactModuleSync<BundledHealthApi>({
-      dirName: "cua-computer",
-      artifactBasename: "api.js",
-    }).registerCuaDriverDoctorChecks?.({ registerHealthCheck });
+    collectPluginHealthAvailability(findings, "cua-computer", () => {
+      loadBundledPluginPublicArtifactModuleSync<BundledHealthApi>({
+        dirName: "cua-computer",
+        artifactBasename: "api.js",
+      }).registerCuaDriverDoctorChecks?.({ registerHealthCheck });
+    });
   }
-  registerBundledWorkerProviderHealthChecks(params, env);
+  registerBundledWorkerProviderHealthChecks(params, env, findings);
+  return findings;
 }
 
 function registerBundledWorkerProviderHealthChecks(
   params: { cfg: OpenClawConfig; cwd?: string },
   env: NodeJS.ProcessEnv,
+  findings: HealthFinding[],
 ): void {
   const providerIds = collectConfiguredWorkerProviderIds(params.cfg);
   if (providerIds.length === 0) {
@@ -182,10 +201,12 @@ function registerBundledWorkerProviderHealthChecks(
     listBundledWorkerProviderOwners(manifestRegistry, providerIds).map((owner) => owner.pluginId),
   );
   for (const pluginId of pluginIds) {
-    loadBundledPluginPublicArtifactModuleFromCandidatesSync<WorkerProviderHealthApi>({
-      dirName: pluginId,
-      artifactCandidates: ["doctor-health-api.js"],
-    })?.registerWorkerProviderDoctorChecks?.({ getHealthCheck, registerHealthCheck });
+    collectPluginHealthAvailability(findings, pluginId, () => {
+      loadBundledPluginPublicArtifactModuleFromCandidatesSync<WorkerProviderHealthApi>({
+        dirName: pluginId,
+        artifactCandidates: ["doctor-health-api.js"],
+      })?.registerWorkerProviderDoctorChecks?.({ getHealthCheck, registerHealthCheck });
+    });
   }
 }
 

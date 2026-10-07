@@ -35,10 +35,15 @@ export async function runStructuredHealthRepairs(
   const { note } = await import("../../packages/terminal-core/src/note.js");
 
   const workspaceDir = resolveDoctorWorkspaceDir(ctx.cfg, ctx.env);
-  registerBundledHealthChecks({ cfg: ctx.cfg, cwd: workspaceDir });
-  const checks = listExtensionHealthChecksForDoctor(await resolveCoreChecks()).map(
-    defineSplitHealthCheckInput,
-  );
+  const availabilityFindings = registerBundledHealthChecks({
+    cfg: ctx.cfg,
+    cwd: workspaceDir,
+    env: ctx.env,
+  });
+  const checks = listExtensionHealthChecksForDoctor(
+    await resolveCoreChecks(),
+    availabilityFindings,
+  ).map(defineSplitHealthCheckInput);
   const result = await runDoctorHealthRepairs(
     withDoctorHealthCheckFacts(ctx, {
       mode: "fix" as const,
@@ -53,8 +58,9 @@ export async function runStructuredHealthRepairs(
   if (result.changes.length > 0) {
     note(result.changes.join("\n"), "Doctor changes");
   }
-  if (result.warnings.length > 0) {
-    note(result.warnings.join("\n"), "Doctor warnings");
+  const warnings = [...availabilityFindings.map((finding) => finding.message), ...result.warnings];
+  if (warnings.length > 0) {
+    note(warnings.join("\n"), "Doctor warnings");
   }
 }
 

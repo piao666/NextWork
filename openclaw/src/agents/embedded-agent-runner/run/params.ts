@@ -299,6 +299,14 @@ export type RunEmbeddedAgentParams = {
   bootstrapContextRunKind?: BootstrapContextRunKind;
   /** Optional tool allow-list; when set, only these tools are sent to the model. */
   toolsAllow?: string[];
+  /**
+   * Optional per-turn plugin filter: plugin-owned tools whose registration
+   * names a plugin outside this list are withheld for the run. Core and bundle
+   * tools are never affected — unlike `toolsAllow`, which narrows the whole
+   * tool surface and takes the core tools with it. Unset keeps every plugin
+   * tool in place; an explicit empty list withholds all of them.
+   */
+  pluginFilter?: string[];
   /** Preserve the visible tool schemas while allowing execution only for these names. */
   toolExecutionAllow?: readonly string[];
   /** Exact attempt authority attached to the active steering backend. */

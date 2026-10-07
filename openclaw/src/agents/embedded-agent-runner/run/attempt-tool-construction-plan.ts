@@ -90,6 +90,75 @@ export function applyEmbeddedAttemptToolsAllow<T extends { name: string }>(
 }
 
 /**
+ * Engine-owned bundled capabilities that are not user-installed plugins. The
+ * installed-plugin directory this filter is built from never lists them, so
+ * leaving them inside the plugin dimension would make the filter one-way:
+ * naming any plugin would drop every bundled MCP/LSP tool for the turn, and no
+ * filter entry could ever name them back. They are treated as owned by nobody
+ * and always survive.
+ *
+ * If MCP/LSP tools ever become selectable through this dimension, this
+ * exemption has to go with it.
+ */
+const PLUGIN_FILTER_EXEMPT_PLUGIN_IDS: ReadonlySet<string> = new Set(["bundle-mcp", "bundle-lsp"]);
+
+/**
+ * Applies the turn's plugin filter to a concrete tool list: plugin-owned tools
+ * whose registration names a plugin outside the filter are dropped, everything
+ * else survives.
+ *
+ * This is deliberately NOT a second `applyEmbeddedAttemptToolsAllow`. A
+ * `toolsAllow` entry is evaluated against the whole tool surface, so asking it
+ * for "just this plugin" also removes every core tool the caller forgot to
+ * enumerate (the runtime says so itself: "Allowlist contains only plugin
+ * entries; core tools will not be available."). Here the plugin dimension is
+ * additive: a tool with no plugin ownership metadata — a core tool, or a
+ * wrapper that dropped its metadata — is never narrowed by this filter, and
+ * neither are the exempt bundled capabilities above. The caller therefore
+ * cannot break the core surface, or lose MCP/LSP tools, by naming a plugin.
+ *
+ * Follows the skillFilter two-way contract: `undefined` leaves every plugin
+ * tool in place (the caller has no plugin opinion for this turn), while an
+ * explicit empty list keeps none of them (the caller means "no plugins").
+ */
+export function applyEmbeddedAttemptPluginFilter<T extends { name: string }>(
+  tools: T[],
+  pluginFilter?: readonly string[],
+  options?: {
+    toolMeta?: (tool: T) => { pluginId: string } | undefined;
+  },
+): T[] {
+  if (pluginFilter === undefined) {
+    return tools;
+  }
+  const toolMeta = options?.toolMeta;
+  if (!toolMeta) {
+    return tools;
+  }
+  const allowed = new Set(
+    pluginFilter.map((entry) => normalizeToolPolicyName(entry)).filter((entry) => entry.length > 0),
+  );
+  return tools.filter((tool) => {
+    const meta = toolMeta(tool);
+    // No plugin ownership: a core tool, or a wrapper that dropped its
+    // metadata. Outside the plugin dimension this filter governs.
+    if (!meta) {
+      return true;
+    }
+    const pluginId = normalizeToolPolicyName(meta.pluginId);
+    if (!pluginId) {
+      return true;
+    }
+    // Bundled MCP/LSP capabilities carry plugin ownership on paper but are
+    // never in the filter's candidate list; keep them out of the one-way trap.
+    if (PLUGIN_FILTER_EXEMPT_PLUGIN_IDS.has(pluginId)) {
+      return true;
+    }
+    return allowed.has(pluginId);
+  });
+}
+
+/**
  * Adds host-required tools to a narrowed runtime allowlist. Wildcard and
  * undefined allowlists already cover every required tool.
  */

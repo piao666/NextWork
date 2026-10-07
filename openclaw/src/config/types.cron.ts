@@ -22,6 +22,8 @@ export type CronFailureDestinationConfig = {
 
 export type CronConfig = {
   enabled?: boolean;
+  /** Allow fresh channel-admitted user turns to schedule with their existing tool authority. */
+  allowChannelScheduling?: boolean;
   /** Skip startup catch-up for recurring jobs that became due while the gateway was offline. */
   skipMissedJobs?: boolean;
   triggers?: {

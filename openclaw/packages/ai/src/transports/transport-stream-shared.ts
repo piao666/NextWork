@@ -12,10 +12,15 @@ import type {
 } from "@openclaw/llm-core";
 import { asNonArrayRecord, asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
 import { createAssistantMessageEventStream } from "../utils/event-stream.js";
+import { shortHash } from "../utils/hash.js";
 import { headersToRecord } from "../utils/headers.js";
+import { repairJson } from "../utils/json-parse.js";
 import { projectProviderError, type ProviderErrorProjection } from "../utils/provider-error.js";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.js";
-import { parseJsonObjectPreservingUnsafeIntegers } from "./json-unsafe-integers.js";
+import {
+  parseJsonObjectPreservingUnsafeIntegers,
+  quoteUnsafeIntegerLiterals,
+} from "./json-unsafe-integers.js";
 
 type ContextUsage = NonNullable<Usage["contextUsage"]>;
 
@@ -68,16 +73,139 @@ export function coerceTransportToolCallArguments(argumentsValue: unknown): Recor
   return {};
 }
 
-/** Admit only complete object-shaped terminal tool arguments; partial parsing is preview-only. */
+/** Content-free class of the JSON failure a provider's terminal argument buffer produced. */
+type MalformedToolCallArgumentsParseError =
+  | "empty"
+  | "non_object"
+  | "unexpected_end"
+  | "unterminated_string"
+  | "bad_control_character"
+  | "bad_escape"
+  | "trailing_content"
+  | "unexpected_token";
+
+/**
+ * Bounded, content-free diagnostics for a rejected terminal argument buffer. The parse
+ * error class and position separate truncated buffers (failure at the end) from complete
+ * buffers the model wrote invalid JSON into, without retaining any argument text.
+ */
+export type MalformedToolCallArgumentsDiagnostics = {
+  argumentChars: number;
+  argumentHash: string;
+  repairAttempted: boolean;
+  parseError: MalformedToolCallArgumentsParseError;
+  parseErrorPosition?: number;
+};
+
+/**
+ * Rejected terminal tool-call arguments. Diagnostics stay off `code`, `cause`, and
+ * `errorBody` so provider error projection (and failover classification) of transports
+ * that surface this error is unchanged.
+ */
+class MalformedToolCallArgumentsError extends Error {
+  readonly diagnostics: MalformedToolCallArgumentsDiagnostics;
+
+  constructor(message: string, diagnostics: MalformedToolCallArgumentsDiagnostics) {
+    super(message);
+    this.diagnostics = diagnostics;
+  }
+}
+
+const JSON_PARSE_ERROR_CLASSES: ReadonlyArray<
+  readonly [RegExp, MalformedToolCallArgumentsParseError]
+> = [
+  [/Unexpected end of JSON input/i, "unexpected_end"],
+  [/Unterminated string/i, "unterminated_string"],
+  [/Bad control character/i, "bad_control_character"],
+  [/Bad (?:escaped character|Unicode escape)/i, "bad_escape"],
+  [/Unexpected non-whitespace character after JSON/i, "trailing_content"],
+];
+
+function classifyMalformedToolCallArguments(value: unknown): {
+  parseError: MalformedToolCallArgumentsParseError;
+  parseErrorPosition?: number;
+} {
+  if (typeof value !== "string") {
+    return { parseError: "non_object" };
+  }
+  if (value.trim().length === 0) {
+    return { parseError: "empty" };
+  }
+  try {
+    JSON.parse(quoteUnsafeIntegerLiterals(value));
+    return { parseError: "non_object" };
+  } catch (error) {
+    // Only the engine's fixed wording is inspected; the message itself can quote
+    // argument text, so it is never stored.
+    const message = error instanceof Error ? error.message : "";
+    const parseError =
+      JSON_PARSE_ERROR_CLASSES.find(([pattern]) => pattern.test(message))?.[1] ??
+      "unexpected_token";
+    const position = /\bat position (\d+)/.exec(message)?.[1];
+    return position === undefined
+      ? { parseError }
+      : { parseError, parseErrorPosition: Number(position) };
+  }
+}
+
+function createMalformedToolCallArgumentsError(
+  value: unknown,
+  errorMessage: string,
+  repairAttempted: boolean,
+): MalformedToolCallArgumentsError {
+  const text = typeof value === "string" ? value : undefined;
+  return new MalformedToolCallArgumentsError(errorMessage, {
+    argumentChars: text?.length ?? 0,
+    argumentHash: text === undefined ? "" : shortHash(text),
+    repairAttempted,
+    ...classifyMalformedToolCallArguments(value),
+  });
+}
+
+/** Reads the content-free diagnostics attached by a rejected terminal argument parse. */
+export function readMalformedToolCallArgumentsDiagnostics(
+  error: unknown,
+): MalformedToolCallArgumentsDiagnostics | undefined {
+  return error instanceof MalformedToolCallArgumentsError ? error.diagnostics : undefined;
+}
+
+/**
+ * Repair a complete-but-invalid terminal argument buffer. Providers that skip server-side
+ * JSON validation can finish a tool call whose string values carry raw control characters
+ * or invalid escapes. Only string-literal repairs are applied and every valid escape is
+ * preserved as written; truncated or non-object buffers stay rejected so a cut-off write
+ * never executes with partial arguments.
+ */
+function repairTerminalToolCallArguments(value: string): Record<string, unknown> | null {
+  const repaired = repairJson(value, { preserveValidControlEscapes: true });
+  if (repaired === value) {
+    return null;
+  }
+  return parseJsonObjectPreservingUnsafeIntegers(repaired);
+}
+
+/**
+ * Admit only complete object-shaped terminal tool arguments; partial parsing is preview-only.
+ * `repairStringLiterals` opts a stream whose provider may deliver unvalidated tool input into
+ * string-literal repair before rejection.
+ */
 export function parseTerminalToolCallArguments(
   value: unknown,
   errorMessage = MALFORMED_TOOL_CALL_TERMINAL_ERROR_MESSAGE,
+  options?: { repairStringLiterals?: boolean },
 ): Record<string, unknown> {
   const parsed = parseJsonObjectPreservingUnsafeIntegers(value);
-  if (!parsed) {
-    throw new Error(errorMessage);
+  if (parsed) {
+    return parsed;
   }
-  return parsed;
+  const repairStringLiterals = options?.repairStringLiterals === true && typeof value === "string";
+  if (repairStringLiterals) {
+    const repaired = repairTerminalToolCallArguments(value);
+    if (repaired) {
+      return repaired;
+    }
+  }
+  throw createMalformedToolCallArgumentsError(value, errorMessage, repairStringLiterals);
 }
 
 /** Validate a complete sibling set before mutating any call into executable state. */
@@ -85,9 +213,11 @@ export function finalizeTerminalToolCallArguments<T extends { arguments: Record<
   calls: readonly T[],
   readArguments: (call: T) => unknown,
   errorMessage?: string,
+  options?: { repairStringLiterals?: boolean },
 ): void {
   const validated = calls.map(
-    (call) => [call, parseTerminalToolCallArguments(readArguments(call), errorMessage)] as const,
+    (call) =>
+      [call, parseTerminalToolCallArguments(readArguments(call), errorMessage, options)] as const,
   );
   for (const [call, argumentsValue] of validated) {
     call.arguments = argumentsValue;

@@ -442,6 +442,23 @@ async function migrateWithExclusiveStateOwnership(params: {
     };
   }
 
+  // Match the runtime reader: valid SQLite keys remain authoritative even when
+  // a downgrade or native client recreated a different retired JSON identity.
+  // Validate the source first and keep pending claims subject to import recovery.
+  // No receipt may be recorded for key material that we have not imported.
+  if (hasSource) {
+    const canonical = readCanonicalIdentity(openOpenClawStateDatabase({ env: params.env }).db);
+    if (canonical && classifyCanonicalRow(canonical, snapshot.identity) === "different") {
+      return {
+        changes: [],
+        warnings: [],
+        notices: [
+          `Preserved retired device identity ${activePath}: its keys differ from the valid canonical identity; canonical SQLite identity remains authoritative. Archive or delete the retired file to clear this notice.`,
+        ],
+      };
+    }
+  }
+
   if (activePath === params.detected.sourcePath) {
     try {
       params.beforeClaim?.(params.detected.sourcePath);

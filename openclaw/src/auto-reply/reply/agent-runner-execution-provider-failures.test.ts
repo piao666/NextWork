@@ -345,6 +345,58 @@ describe("executeAgentTurn: provider failures", () => {
     }
   });
 
+  it("surfaces a provider HTTP 503 without replaying once the model call started", async () => {
+    vi.useFakeTimers();
+    state.runEmbeddedAgentMock.mockImplementationOnce(async (params: EmbeddedAgentParams) => {
+      params.onExecutionPhase?.({ phase: "model_call_started" });
+      throw createOpenAiServiceUnavailableError();
+    });
+
+    const executeAgentTurn = await getExecuteAgentTurnForTest();
+    const resultPromise = executeAgentTurn(
+      createMinimalRunAgentTurnParams({
+        sessionCtx: createNonDirectFailureSessionCtx(NON_DIRECT_FAILURE_SURFACE_CASES[0]),
+      }),
+    );
+    await vi.advanceTimersByTimeAsync(2_500);
+    const result = await resultPromise;
+
+    expect(state.runEmbeddedAgentMock).toHaveBeenCalledTimes(1);
+    expect(result.kind).toBe("final");
+    if (result.kind === "final") {
+      expect(result.payload.isError).toBe(true);
+      expect(result.payload.text).toBe(PROVIDER_INTERNAL_ERROR_USER_MESSAGE);
+    }
+  });
+
+  it("does not replay a stream interrupted after the model call started", async () => {
+    // The started call already committed the keyed user message and its failed reply, so a
+    // replay would fail with "Session transcript keyed user is outside the current turn".
+    vi.useFakeTimers();
+    state.runEmbeddedAgentMock.mockImplementationOnce(async (params: EmbeddedAgentParams) => {
+      params.onExecutionPhase?.({ phase: "model_call_started" });
+      throw new FailoverError("LLM request timed out.", {
+        reason: "timeout",
+        provider: "lobsterai-server",
+        model: "deepseek-flash",
+        status: 408,
+        rawError: "terminated",
+      });
+    });
+
+    const executeAgentTurn = await getExecuteAgentTurnForTest();
+    const resultPromise = executeAgentTurn(createMinimalRunAgentTurnParams());
+    await vi.advanceTimersByTimeAsync(2_500);
+    const result = await resultPromise;
+
+    expect(state.runEmbeddedAgentMock).toHaveBeenCalledTimes(1);
+    expect(result.kind).toBe("final");
+    if (result.kind === "final") {
+      expect(result.payload.isError).toBe(true);
+      expect(result.payload.text).toContain("timed out");
+    }
+  });
+
   it.each(NON_DIRECT_FAILURE_SURFACE_CASES)(
     "surfaces provider authentication failures in $label chats",
     async (testCase) => {
@@ -535,7 +587,7 @@ describe("executeAgentTurn: provider failures", () => {
     });
   });
 
-  it.each(["tool_execution_started", "assistant_output_started"] as const)(
+  it.each(["tool_execution_started", "assistant_output_started", "model_call_started"] as const)(
     "does not replay an overloaded turn after %s",
     async (phase) => {
       state.runEmbeddedAgentMock.mockImplementationOnce(async (params: EmbeddedAgentParams) => {

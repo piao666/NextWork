@@ -14,6 +14,14 @@ import {
   createPrivateSqliteTempDirectorySync,
   resolvePrivateSqliteSnapshotStagingRoot,
 } from "./sqlite-private-directory.js";
+import {
+  createSqliteReadOnlyResultFile,
+  createSqliteReadOnlyResultFileSync,
+  createSqliteReadOnlyWorkerError,
+  readSqliteReadOnlyWorkerResult,
+  SQLITE_READONLY_RESULT_FILE_ARG,
+  type SqliteReadOnlyWorkerResult,
+} from "./sqlite-readonly-result-file.js";
 
 const MAX_SNAPSHOT_ATTEMPTS = 10;
 const COPY_BUFFER_BYTES = 1024 * 1024;
@@ -23,7 +31,6 @@ const SQLITE_RESULT_CODE_MASK = 0xff;
 const SQLITE_JOURNAL_MAGIC = Buffer.from([0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]);
 const SQLITE_SNAPSHOT_STAGING_PREFIX = `openclaw-sqlite-readonly-${process.pid}-`;
 export const SQLITE_READONLY_CHILD_ARG = "--openclaw-sqlite-readonly-child";
-const SQLITE_READONLY_STDERR_TAIL_CHARS = 4_000;
 const pendingTempDirectoryCleanup = new Set<string>();
 let cleanupExitHandlerInstalled = false;
 
@@ -45,8 +52,6 @@ type PreparedSqliteReadOnlyLocation = {
   cleanup: () => boolean;
   location: string;
 };
-
-type SqliteReadOnlyWorkerResult = { ok: true; location: string } | { ok: false; message: string };
 
 class SqliteSourceChangedError extends Error {}
 
@@ -598,53 +603,14 @@ function resolveSqliteReadOnlyWorkerUrl(): URL {
   });
 }
 
-function isSqliteReadOnlyWorkerResult(value: unknown): value is SqliteReadOnlyWorkerResult {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return false;
-  }
-  if (Object.keys(value).length !== 2 || !("ok" in value)) {
-    return false;
-  }
-  return (
-    (value.ok === true && "location" in value && typeof value.location === "string") ||
-    (value.ok === false && "message" in value && typeof value.message === "string")
-  );
-}
-
-function createSqliteReadOnlyWorkerError(message: string, stderr: string): Error {
-  const stderrTail = stderr.trim().slice(-SQLITE_READONLY_STDERR_TAIL_CHARS);
-  return new Error(
-    `SQLite read-only worker ${message}${stderrTail ? `\nstderr (tail): ${stderrTail}` : ""}`,
-  );
-}
-
-function parseSqliteReadOnlyWorkerResult(
-  stdout: string,
-  stderr: string,
-): SqliteReadOnlyWorkerResult {
-  if (!stdout.trim()) {
-    throw createSqliteReadOnlyWorkerError("returned no JSON result", stderr);
-  }
-  let message: unknown;
-  try {
-    message = JSON.parse(stdout);
-  } catch {
-    throw createSqliteReadOnlyWorkerError("returned invalid JSON", stderr);
-  }
-  if (!isSqliteReadOnlyWorkerResult(message)) {
-    throw createSqliteReadOnlyWorkerError("returned an invalid result", stderr);
-  }
-  return message;
-}
-
 function adoptSqliteReadOnlyWorkerResult(params: {
   failure?: string;
   stderr: string;
-  stdout: string;
+  resultPath: string;
 }): PreparedSqliteReadOnlyLocation {
   let result: SqliteReadOnlyWorkerResult;
   try {
-    result = parseSqliteReadOnlyWorkerResult(params.stdout, params.stderr);
+    result = readSqliteReadOnlyWorkerResult(params.resultPath, params.stderr);
   } catch (error) {
     if (params.failure) {
       throw createSqliteReadOnlyWorkerError(params.failure, params.stderr);
@@ -664,48 +630,64 @@ export async function prepareSqliteReadOnlyLocation(
   pathname: string,
 ): Promise<PreparedSqliteReadOnlyLocation> {
   const workerUrl = resolveSqliteReadOnlyWorkerUrl();
-  return await new Promise((resolve, reject) => {
-    execFile(
-      process.execPath,
-      [
-        ...resolveRuntimeWorkerArgv(workerUrl),
-        SQLITE_READONLY_CHILD_ARG,
-        "async",
-        path.resolve(pathname),
-      ],
-      { encoding: "utf8" },
-      (error, stdout, stderr) => {
-        try {
-          const failure = error ? `exited unsuccessfully: ${error.message}` : undefined;
-          resolve(adoptSqliteReadOnlyWorkerResult({ failure, stderr, stdout }));
-        } catch (workerError) {
-          reject(workerError instanceof Error ? workerError : new Error(String(workerError)));
-        }
-      },
-    );
-  });
+  const resultPath = await createSqliteReadOnlyResultFile();
+  try {
+    return await new Promise<PreparedSqliteReadOnlyLocation>((resolve, reject) => {
+      execFile(
+        process.execPath,
+        [
+          ...resolveRuntimeWorkerArgv(workerUrl),
+          SQLITE_READONLY_CHILD_ARG,
+          "async",
+          path.resolve(pathname),
+          SQLITE_READONLY_RESULT_FILE_ARG,
+          resultPath,
+        ],
+        { encoding: "utf8" },
+        (error, _stdout, stderr) => {
+          try {
+            const failure = error
+              ? `exited unsuccessfully (${error.signal ? `signal ${error.signal}` : `code ${error.code}`}): ${error.message}`
+              : undefined;
+            resolve(adoptSqliteReadOnlyWorkerResult({ failure, stderr, resultPath }));
+          } catch (workerError) {
+            reject(workerError instanceof Error ? workerError : new Error(String(workerError)));
+          }
+        },
+      );
+    });
+  } finally {
+    removeTempDirectory(path.dirname(resultPath));
+  }
 }
 
 export function prepareSqliteReadOnlyLocationSync(
   pathname: string,
 ): PreparedSqliteReadOnlyLocation {
   const workerUrl = resolveSqliteReadOnlyWorkerUrl();
-  const result = spawnSync(
-    process.execPath,
-    [
-      ...resolveRuntimeWorkerArgv(workerUrl),
-      SQLITE_READONLY_CHILD_ARG,
-      "sync",
-      path.resolve(pathname),
-    ],
-    { encoding: "utf8" },
-  );
-  const failure = result.error
-    ? `failed to start: ${result.error.message}`
-    : result.status === 0
-      ? undefined
-      : `exited with ${result.signal ? `signal ${result.signal}` : `code ${result.status}`}`;
-  return adoptSqliteReadOnlyWorkerResult({ failure, stderr: result.stderr, stdout: result.stdout });
+  const resultPath = createSqliteReadOnlyResultFileSync();
+  try {
+    const result = spawnSync(
+      process.execPath,
+      [
+        ...resolveRuntimeWorkerArgv(workerUrl),
+        SQLITE_READONLY_CHILD_ARG,
+        "sync",
+        path.resolve(pathname),
+        SQLITE_READONLY_RESULT_FILE_ARG,
+        resultPath,
+      ],
+      { encoding: "utf8" },
+    );
+    const failure = result.error
+      ? `failed to start: ${result.error.message}`
+      : result.status === 0
+        ? undefined
+        : `exited with ${result.signal ? `signal ${result.signal}` : `code ${result.status}`}`;
+    return adoptSqliteReadOnlyWorkerResult({ failure, stderr: result.stderr ?? "", resultPath });
+  } finally {
+    removeTempDirectory(path.dirname(resultPath));
+  }
 }
 
 async function prepareSqliteSnapshotSource(

@@ -33,11 +33,11 @@ import {
 } from "./zod-schema.root-support.js";
 import { sensitive } from "./zod-schema.sensitive.js";
 import { CommandsSchema, MessagesSchema, SessionSchema } from "./zod-schema.session.js";
+import { TelemetryConfigSchema } from "./zod-schema.telemetry.js";
 
 const BrowserSsrFPolicyConfigSchema = SsrFPolicyConfigSchema.extend({
   blockedHostnames: z.array(z.string()).optional(),
 });
-import { TelemetryConfigSchema } from "./zod-schema.telemetry.js";
 
 // OpenTelemetry instrument names start with an ASCII letter and allow only these characters.
 // The 128-character prefix cap leaves ample room within the dependency's 255-character name cap.
@@ -324,6 +324,7 @@ export const OpenClawSchemaShape = {
   cron: z
     .strictObject({
       enabled: z.boolean().optional(),
+      allowChannelScheduling: z.boolean().optional(),
       skipMissedJobs: z.boolean().optional(),
       triggers: z
         .strictObject({

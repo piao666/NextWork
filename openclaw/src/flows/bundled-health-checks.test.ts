@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
-import { MissingPublicSurfaceError } from "../plugin-sdk/facade-loader.js";
 import type { PluginManifestRegistry } from "../plugins/manifest-registry.js";
 import { loadPluginManifest } from "../plugins/manifest.js";
 import type { ProviderPolicySurface } from "../plugins/provider-policy-surface.js";
@@ -503,12 +502,12 @@ describe("registerBundledHealthChecks", () => {
     if (state === "broken-api") {
       writeFileSync(join(workspaceDir, "api.js"), 'throw new Error("selected artifact failed");');
     }
-    expect(() => registerBundledHealthChecks({ cfg: codexConfig, cwd: workspaceDir })).toThrow(
-      state === "broken-api"
-        ? "selected artifact failed"
-        : state === "missing-export"
-          ? TypeError
-          : MissingPublicSurfaceError,
+    expect(registerBundledHealthChecks({ cfg: codexConfig, cwd: workspaceDir })).toContainEqual(
+      expect.objectContaining({
+        source: "codex",
+        severity: "warning",
+        message: expect.stringContaining("unavailable"),
+      }),
     );
     expect(getHealthCheck("codex/managed-app-server")).toBeUndefined();
     expect(mocks.registerCodexManagedAppServerDoctorChecks).not.toHaveBeenCalled();

@@ -5,6 +5,59 @@ const path = require('path');
 
 const { readJsonFile, writeJsonFile } = require('./common.cjs');
 
+const LARK_NATIVE_MODULE_PATCH_VERSION = '2026.7.16';
+
+function patchNativeModuleCompatibility(larkPluginDir, log) {
+  if (!fs.existsSync(larkPluginDir)) return;
+
+  const pkg = readJsonFile(path.join(larkPluginDir, 'package.json'));
+  if (pkg?.name !== '@larksuite/openclaw-lark' || pkg.version !== LARK_NATIVE_MODULE_PATCH_VERSION) {
+    throw new Error(
+      `openclaw-lark native module patch expects @larksuite/openclaw-lark@${LARK_NATIVE_MODULE_PATCH_VERSION}, found ${pkg?.name ?? 'unknown'}@${pkg?.version ?? 'unknown'}; review the patch`,
+    );
+  }
+  if (pkg.type !== undefined && pkg.type !== 'commonjs') {
+    throw new Error('openclaw-lark native module patch expects CommonJS artifacts; review the patch');
+  }
+
+  // These published CommonJS files retain import.meta.url. Node's native loader
+  // detects ESM syntax and then fails at exports, even in an unexecuted branch.
+  // Windows' jiti fallback hides the problem; fix the artifact for both loaders.
+  const replacements = [
+    [
+      path.join('src', 'core', 'version.js'),
+      'const __filename = (0, node_url_1.fileURLToPath)(import.meta.url);',
+      // Using __filename here would reference the uninitialized local binding.
+      'const __filename = module.filename;',
+    ],
+    [
+      path.join('src', 'core', 'token-store.js'),
+      "const _require = (0, node_module_1.createRequire)(typeof __filename !== 'undefined' ? __filename : import.meta.url);",
+      'const _require = (0, node_module_1.createRequire)(__filename);',
+    ],
+  ];
+  // Validate both files before writing either, including partially patched caches.
+  const updates = replacements.map(([relativePath, before, after]) => {
+    const file = path.join(larkPluginDir, relativePath);
+    if (!fs.existsSync(file)) {
+      throw new Error(`openclaw-lark native module patch: missing ${relativePath}`);
+    }
+    const source = fs.readFileSync(file, 'utf8');
+    const beforeCount = source.split(before).length - 1;
+    const afterCount = source.split(after).length - 1;
+    if (!source.includes('Object.defineProperty(exports, "__esModule", { value: true });')
+      || !((beforeCount === 1 && afterCount === 0) || (beforeCount === 0 && afterCount === 1))) {
+      throw new Error(`openclaw-lark native module patch: unsupported ${relativePath}; review the patch`);
+    }
+    return { file, relativePath, source, patched: source.replace(before, after) };
+  });
+  for (const { file, relativePath, source, patched } of updates) {
+    if (source === patched) continue;
+    fs.writeFileSync(file, patched);
+    log(`Patched openclaw-lark/${relativePath}: native CommonJS module loading`);
+  }
+}
+
 const larkToolContracts = [
   'feishu_ask_user_question',
   'feishu_auth',
@@ -255,6 +308,9 @@ function ${patchMarker}(name) {
 
 function patchLark({ runtimeExtensionsDir, log }) {
   const larkPluginDir = path.join(runtimeExtensionsDir, 'openclaw-lark');
+  // 先修原生加载（import.meta.url → CommonJS）：这一步失败会让整个插件注册不上，
+  // 后面几个补丁再对也没意义；且它带版本硬校验，插件源升版时必须当场报错而不是静默跳过。
+  patchNativeModuleCompatibility(larkPluginDir, log);
   patchDeferredStartup(larkPluginDir, log);
   patchToolContracts(larkPluginDir, log);
   patchFilenameEncoding(larkPluginDir, log);

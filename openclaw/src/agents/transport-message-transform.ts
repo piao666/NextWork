@@ -1,4 +1,5 @@
 import { resolveModelBoundThinkingReplayMode } from "@openclaw/ai/internal/anthropic";
+import { prepareReplayMessages } from "@openclaw/ai/internal/shared";
 /**
  * Normalizes transcript messages before provider transport replay. It drops
  * unsafe failed turns, maps tool-call ids across model boundaries, and fills
@@ -75,11 +76,15 @@ export function transformTransportMessages(
   },
 ): Context["messages"] {
   const allowSyntheticToolResults = defaultAllowSyntheticToolResults(model.api);
+  // Shared pairing can recover legacy missing/alias IDs from an unambiguous call frame.
+  const validated = prepareReplayMessages(messages, {
+    preserveLegacyToolResults: allowSyntheticToolResults,
+  });
   const syntheticToolResultText = OPENAI_RESPONSES_ABORTED_OUTPUT_APIS.has(model.api)
     ? "aborted"
     : "No result provided";
   const toolCallIdMap = new Map<string, string>();
-  const transformed = messages.map((msg) => {
+  const transformed = validated.map((msg) => {
     if (msg.role === "user") {
       return msg;
     }
@@ -171,7 +176,7 @@ export function transformTransportMessages(
   // their adjacent results together; pre-filtering the call can misattribute its result
   // to an older turn that reused the same provider id.
   const replayable = transformed.filter((_, index) => {
-    const original = messages[index];
+    const original = validated[index];
     if (!original) {
       return true;
     }

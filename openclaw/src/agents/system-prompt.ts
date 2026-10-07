@@ -38,7 +38,6 @@ import type { AgentPromptSurfaceKind } from "../plugins/types.js";
 import { parseCronRunScopeSuffix } from "../sessions/session-key-utils.js";
 import { listDeliverableMessageChannels } from "../utils/message-channel.js";
 import { truncateUtf8Prefix } from "../utils/utf8-truncate.js";
-import type { ActiveProcessSessionReference } from "./bash-process-references.js";
 import type { BootstrapMode } from "./bootstrap-mode.js";
 import {
   buildFullBootstrapPromptLines,
@@ -117,7 +116,6 @@ export type SystemPromptRuntimeInfo = {
   chatType?: string;
   capabilities?: string[];
   repoRoot?: string;
-  activeProcessSessions?: ActiveProcessSessionReference[];
   activeNode?: string;
 };
 
@@ -1557,30 +1555,17 @@ export function buildAgentSystemPrompt(params: {
     "## Runtime",
     buildRuntimeLine(runtimeInfo, runtimeChannel, runtimeCapabilities, params.defaultThinkLevel),
     ...(modelIdentityLine ? [modelIdentityLine] : []),
+    // Background process snapshots change between turns, so they travel in the
+    // per-turn runtime-context carrier; only the stable guidance stays in this prefix.
     ...(hasProcess
-      ? buildActiveProcessSessionReferenceLines(runtimeInfo?.activeProcessSessions)
+      ? [
+          "Before input: process log; log/poll shows waitingForInput/stdinWritable. Lost id: process list.",
+        ]
       : []),
     `Reasoning=${reasoningLevel}; hidden unless on/stream. Toggle /reasoning; /status shows when enabled.`,
   );
 
   return lines.filter(Boolean).join("\n");
-}
-
-function buildActiveProcessSessionReferenceLines(
-  sessions: ActiveProcessSessionReference[] | undefined,
-): string[] {
-  if (!sessions?.length) {
-    return [];
-  }
-  return [
-    "Active exec sessions:",
-    ...sessions.map((session) => {
-      const pid = typeof session.pid === "number" ? ` pid=${session.pid}` : "";
-      const cwd = session.cwd ? ` cwd=${sanitizeForPromptLiteral(session.cwd)}` : "";
-      return `- ${session.sessionId} ${session.status}${pid}${cwd} :: ${sanitizeForPromptLiteral(session.name)}`;
-    }),
-    "Before input: process log; log/poll shows waitingForInput/stdinWritable. Lost id: process list.",
-  ];
 }
 
 function buildRuntimeLine(

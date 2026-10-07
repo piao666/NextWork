@@ -522,21 +522,43 @@ const v20260801StrongPatchValidators = {
       ],
     },
   ],
-  'openclaw-openai-completions-empty-tool-call-args.patch': [
+  // Two fixes converge on one function here: upstream B6 adds the
+  // `malformed_tool_call_arguments` diagnostic the runner consumes to continue a
+  // rejected, unexecuted call (plus the `providerStopReason` it records and
+  // string-literal repair for complete-but-invalid argument buffers); our own
+  // fix rides along inside the same hunk.
+  //
+  // Ours: an absent argument body is a legal no-argument call, not a malformed
+  // one — kimi-k2.5 (through the gateway) returns exactly that shape on the
+  // legacy function_call lane, and treating it as malformed discarded the call
+  // and failed the whole turn. Upstream instead classifies the empty body as
+  // `empty_arguments` and leans on the malformed-call continuation, which does
+  // not converge for that provider: every reprompt returns the same
+  // omitted-`arguments` shape. Normalizing to `{}` executes the call on the
+  // first attempt, so the empty case is handled here and the continuation stays
+  // reserved for genuinely invalid JSON.
+  //
+  // A partial revert that keeps only one half of our fix silently restores the
+  // kimi-k2.5 failure — normalizing without narrowing still rejects the call for
+  // an empty `partialArgs`, and narrowing without normalizing lets the empty
+  // body reach finalizeTerminalToolCallArguments, which throws. Pin all edits in
+  // order.
+  'openclaw-openai-completions-tool-call-repair.patch': [
     {
       file: 'packages/ai/src/providers/openai-completions-tool-calls.ts',
-      snippets: ['call.partialArgs = "{}";'],
-      // The patch does two things: it normalizes an absent argument body to `{}`
-      // (a legal no-argument call) and it narrows the reject condition to a
-      // missing NAME only. A partial revert that keeps just one half silently
-      // restores the kimi-k2.5 failure — normalizing without narrowing still
-      // rejects the call for an empty `partialArgs`, and narrowing without
-      // normalizing lets the empty body reach finalizeTerminalToolCallArguments,
-      // which throws. Pin all three edits in order.
+      snippets: [
+        'readMalformedToolCallArgumentsDiagnostics',
+        'MALFORMED_TOOL_CALL_DIAGNOSTIC_TYPE',
+        'providerStopReason?: string;',
+      ],
+      // A bare `rejectToolCalls()` call exists only in the upstream pre-image;
+      // every call in the merged version carries an explicit `details` reason.
+      forbiddenSnippets: ['rejectToolCalls();'],
       orderedSnippets: [
         'if (typeof output.errorMessage !== "string" || output.errorMessage.trim().length === 0) {',
         'call.partialArgs = "{}";',
-        'if (toolCalls.some((call) => typeof call.name !== "string" || call.name.trim().length === 0)) {',
+        'const missingNameCall = toolCalls.find(',
+        'repairStringLiterals: true',
       ],
     },
   ],
@@ -620,6 +642,51 @@ const v20260801StrongPatchValidators = {
     {
       file: 'src/agents/tool-loop-detection.test.ts',
       snippets: ['blocks repeated aborted tool results before the generic critical threshold'],
+    },
+  ],
+  'openclaw-active-exec-sessions-runtime-context.patch': [
+    {
+      file: 'src/agents/runtime-facts-prompt.ts',
+      snippets: [
+        'export function buildActiveProcessSessionRuntimeFacts',
+        'export const ACTIVE_EXEC_SESSIONS_HEADER = "Active exec sessions:"',
+      ],
+    },
+    {
+      file: 'src/agents/system-prompt.ts',
+      snippets: [
+        'Before input: process log; log/poll shows waitingForInput/stdinWritable. Lost id: process list.',
+      ],
+      forbiddenSnippets: ['activeProcessSessions', 'buildActiveProcessSessionReferenceLines'],
+    },
+    {
+      file: 'src/agents/embedded-agent-runner/run/attempt-system-prompt-prepare.ts',
+      snippets: ['senderIsOwner: attempt.senderIsOwner,'],
+      forbiddenSnippets: ['listActiveProcessSessionReferences', 'activeProcessSessions'],
+    },
+    {
+      file: 'src/agents/embedded-agent-runner/run/attempt-prompt-build.ts',
+      snippets: [
+        'buildActiveProcessSessionRuntimeFacts({',
+        '!input.capabilityToolNames.has("process")',
+      ],
+    },
+    {
+      file: 'src/agents/embedded-agent-runner/run/attempt-settle.ts',
+      snippets: [
+        'capabilityToolNames: toolSearchRunPlan.capabilityToolNames',
+        'sandboxSessionKey: input.setup.sandboxSessionKey',
+      ],
+    },
+    {
+      file: 'src/agents/embedded-agent-runner/run/attempt-prompt-context.test.ts',
+      snippets: [
+        'carries background process snapshots as hidden runtime context, not system prompt',
+      ],
+    },
+    {
+      file: 'src/agents/embedded-agent-runner/system-prompt.test.ts',
+      snippets: ['keeps process guidance static and never renders background process snapshots'],
     },
   ],
   'openclaw-browser-blocked-hostnames.patch': [
@@ -983,6 +1050,26 @@ const v20260801StrongPatchValidators = {
       forbiddenSnippets: ['derivePromptSegments(rawUserText)'],
     },
   ],
+  'openclaw-skip-turn-replay-after-model-call.patch': [
+    {
+      file: 'src/auto-reply/reply/agent-runner-error-handler.ts',
+      snippets: [
+        'modelCallStarted: boolean',
+        '!params.overloadRetryState.modelCallStarted',
+      ],
+    },
+    {
+      file: 'src/auto-reply/reply/agent-runner-execution.ts',
+      snippets: [
+        'overloadRetryState.modelCallStarted = true',
+        'modelCallStarted: false',
+      ],
+    },
+    {
+      file: 'src/auto-reply/reply/agent-runner-execution-provider-failures.test.ts',
+      snippets: ['without replaying once the model call started'],
+    },
+  ],
   'openclaw-subagent-cleanup-finalize-best-effort.patch': [
     {
       file: 'src/agents/subagents/registry/subagent-registry-lifecycle-announce-cleanup.ts',
@@ -999,6 +1086,35 @@ const v20260801StrongPatchValidators = {
     {
       file: 'src/agents/subagents/registry/subagent-registry-lifecycle.test.ts',
       snippets: ['does not reject cleanup after bookkeeping when the ended hook throws'],
+    },
+  ],
+  'openclaw-transcript-replay-validation.patch': [
+    {
+      file: 'packages/ai/src/transcript-replay-validation.ts',
+      snippets: [
+        'export function sanitizeReplayMessages(',
+        'export function prepareReplayMessages(',
+        'typeof value === "string" && value.trim().length > 0',
+        'preserveLegacyToolResults',
+        'locations.length < 8',
+        '[transcript-replay] Invalid historical fields omitted:',
+      ],
+    },
+    {
+      file: 'packages/ai/src/transcript-transform.ts',
+      snippets: ['prepareReplayMessages(messages).map(', 'if (block.type !== "toolCall")'],
+    },
+    {
+      file: 'packages/ai/src/internal/shared.ts',
+      snippets: ['export * from "../transcript-replay-validation.js";'],
+    },
+    {
+      file: 'src/agents/transport-message-transform.ts',
+      snippets: [
+        'const validated = prepareReplayMessages(messages,',
+        'preserveLegacyToolResults: allowSyntheticToolResults',
+        'const original = validated[index];',
+      ],
     },
   ],
   'openclaw-view-image-task-cwd.patch': [
@@ -1028,14 +1144,70 @@ const v20260801StrongPatchValidators = {
   ],
   'openclaw-windows-file-path-redaction.patch': [
     {
+      file: 'src/agents/embedded-agent-error-observation.ts',
+      snippets: [
+        'return redactToolPayloadTextWithConfig(text, {',
+      ],
+    },
+    {
       file: 'src/logging/redact-patterns.ts',
       snippets: [
-        'const AWS_SECRET_ACCESS_KEY_VALUE_BOUNDARY = String.raw`(^|[^A-Za-z0-9/+=_])(?<!;base64,[A-Za-z0-9+/=]*)(?<![A-Za-z]:)`;',
+        'export const AWS_SECRET_ACCESS_KEY_VALUE_REDACT_PATTERN',
+      ],
+    },
+    {
+      file: 'src/logging/redact-file-path.ts',
+      snippets: [
+        'export function isAwsSecretFilePathMatch',
+        'const FILE_PATH_CONTEXT_LIMIT = 4096',
+        'const hasFilenameContinuation =',
+        'start >= tokenStart',
+      ],
+    },
+    {
+      file: 'src/logging/redact.ts',
+      snippets: [
+        'const bareAwsSecretPatterns = new WeakSet<RegExp>()',
+        'builtIn && raw === AWS_SECRET_ACCESS_KEY_VALUE_REDACT_PATTERN',
+        'builtInPatternStarts.set(patterns, custom.length)',
+        'builtInPatternStarts.set(patterns, 0)',
+        'isAwsSecretFilePathMatch(',
+        'context?.input ?? ""',
+        'match.index + fullMatch.length - selected.value.length',
       ],
     },
     {
       file: 'src/logging/redact.test.ts',
       snippets: ['const windowsPath = "C:/Users/tester/lobsterai/project/chinajoy-ppt/deck.pptx"'],
+    },
+    {
+      file: 'src/logging/redact-file-path.test.ts',
+      snippets: [
+        'keeps custom and registered secret rules authoritative inside paths',
+        'still masks explicitly labeled path-shaped credentials',
+      ],
+    },
+  ],
+  'openclaw-workspace-setup-recovery.patch': [
+    {
+      file: 'src/infra/state-migrations.workspace-setup-recovery.ts',
+      snippets: [
+        'export const WORKSPACE_SETUP_QUARANTINE_DIRNAME = "workspace-setup-quarantine";',
+        'export const WORKSPACE_SETUP_RECOVERY_RESOLUTION = "archived-reappeared-setup";',
+        'export function hasPendingWorkspaceSetupRecovery(',
+        'export async function recoverReappearedWorkspaceSetup(params: {',
+      ],
+    },
+    {
+      file: 'src/infra/state-migrations.workspace-setup-store.ts',
+      snippets: ['export function setupFingerprint(params: {'],
+    },
+    {
+      file: 'src/infra/state-migrations.workspace-setup.ts',
+      snippets: [
+        'hasPendingWorkspaceSetupRecovery(source, params.env)',
+        'assertIdentity: () => assertConfiguredWorkspaceIdentity(params.source)',
+      ],
     },
   ],
   'zz-openclaw-task-cwd-system-prompt.patch': [
@@ -1084,6 +1256,168 @@ const v20260801StrongPatchValidators = {
     },
   ],
 };
+
+v20260801StrongPatchValidators['zzz-openclaw-plugin-degraded-startup.patch'] = [
+  {
+    file: 'src/commands/doctor-config-preflight-startup.ts',
+    snippets: [
+      'setActiveDegradedPlugins(pluginConvergence.quarantinedPlugins)',
+      'params.startupMigrationWarnings.length > 0',
+      'throwStartupMigrationIdentityChanged()',
+    ],
+    forbiddenSnippets: ['pluginConvergence.blockingDiagnostic'],
+  },
+  {
+    file: 'src/commands/doctor-config-preflight-plugin-verification.ts',
+    snippets: ['failures: convergence.smokeFailures', 'failures: smoke.failures'],
+    forbiddenSnippets: ['blockingDiagnostic', '&& Boolean(failure.installPath)'],
+  },
+  {
+    file: 'src/plugins/discovery-availability.ts',
+    snippets: ['configDisposition: "preserve"', 'errorCode', 'createUnavailablePluginConfigPreserver'],
+  },
+  {
+    file: 'src/config/validation.ts',
+    snippets: ['availability.createUnavailablePluginConfigPreserver'],
+  },
+  {
+    file: 'src/plugins/doctor-compatibility-migration.ts',
+    snippets: ['cloneConfigWithResolutionFacts(params.config)', 'config: params.config, changes: [], warnings: [warning]'],
+  },
+  {
+    file: 'src/flows/plugin-health-availability.ts',
+    snippets: ['error instanceof HealthCheckRegistrationError', 'describePluginAvailabilityFailure'],
+  },
+];
+
+v20260801StrongPatchValidators['openclaw-sqlite-readonly-result-file.patch'] = [
+  {
+    file: 'src/infra/sqlite-readonly-result-file.ts',
+    snippets: [
+      'export const SQLITE_READONLY_RESULT_FILE_ARG = "--openclaw-sqlite-readonly-result-file"',
+      'const MAX_RESULT_BYTES = 64 * 1024',
+      'export function writeSqliteReadOnlyResultFile(',
+      'export function readSqliteReadOnlyWorkerResult(',
+      'flag: "wx"',
+    ],
+  },
+  {
+    file: 'src/infra/sqlite-readonly-location.ts',
+    snippets: [
+      'createSqliteReadOnlyResultFile,',
+      'SQLITE_READONLY_RESULT_FILE_ARG,',
+      'readSqliteReadOnlyWorkerResult(params.resultPath, params.stderr)',
+      'removeTempDirectory(path.dirname(resultPath))',
+    ],
+    forbiddenSnippets: ['JSON.parse(stdout)', 'SQLITE_READONLY_STDERR_TAIL_CHARS = 4_000'],
+  },
+  {
+    file: 'src/infra/sqlite-readonly-location.worker.ts',
+    snippets: [
+      'writeSqliteReadOnlyResultFile(resultPath, { ok: true, location: prepared.location })',
+      'process.argv[5] !== SQLITE_READONLY_RESULT_FILE_ARG',
+    ],
+    forbiddenSnippets: ['process.stdout.write(JSON.stringify'],
+  },
+];
+
+v20260801StrongPatchValidators['openclaw-windows-private-directory-native.patch'] = [
+  {
+    file: 'src/infra/windows-private-directory.ts',
+    snippets: [
+      'const koffi: typeof import("koffi").default = require("koffi");',
+      'export function createPrivateWindowsDirectory(directoryPath: string): void {',
+      'export function createProfileScopedWindowsDirectory(',
+      'export function isWindowsPathInsideUserProfile(',
+    ],
+  },
+  {
+    file: 'src/infra/sqlite-private-directory.ts',
+    snippets: ['import { createPrivateWindowsDirectory } from "./windows-private-directory.js";'],
+    forbiddenSnippets: [
+      'Add-Type -TypeDefinition',
+      'resolveSystemBin("powershell")',
+      'OpenClawPrivateDirectory',
+    ],
+  },
+];
+
+v20260801StrongPatchValidators['openclaw-channel-pairing-list-details.patch'] = [
+  {
+    file: 'packages/gateway-protocol/src/schema/channel-pairing.ts',
+    snippets: [
+      'includeCodes: Type.Optional(Type.Boolean()),',
+      'includeAllowFrom: Type.Optional(Type.Boolean()),',
+      'code: Type.Optional(NonEmptyString),',
+      'allowFrom: Type.Optional(Type.Array(Type.String())),',
+    ],
+  },
+];
+
+// Web QR-login must be addressed by channel: the previous implementation picked
+// the first loaded provider via `find()`, so with both QQ and Weixin installed
+// a Weixin scan could stop and query the QQ channel instead.
+v20260801StrongPatchValidators['openclaw-web-login-channel-routing.patch'] = [
+  {
+    file: 'src/gateway/server-methods/web.ts',
+    snippets: [
+      'const listWebLoginProviders = () =>',
+      'channel is required when multiple web login providers are available',
+      'web login provider is not available for channel ${channel}',
+    ],
+    forbiddenSnippets: ['const resolveWebLoginProvider = () =>'],
+  },
+  {
+    file: 'packages/gateway-protocol/src/schema/channels.ts',
+    snippets: ['channel: Type.Optional(NonEmptyString),'],
+  },
+];
+
+// IM-channel sessions could not schedule at all: `commands.ownerAllowFrom`
+// drops wildcards, so a channel sender was never an owner and the owner-only
+// scheduler tool stayed hidden. The fix adds a scoped opt-in (`cron.allowChannelScheduling`)
+// that admits channel senders for scheduling only, never for operator authority.
+// The grant registry also moves onto globalThis so the bundled gateway and the
+// plugin SDK resolve the same single-use grants.
+v20260801StrongPatchValidators['zz-openclaw-channel-scheduling-authority.patch'] = [
+  {
+    file: 'src/gateway/cron-creator-authority-grant.ts',
+    snippets: [
+      'Symbol.for("openclaw.cronCreatorAuthorityGrants")',
+      'revokeCronCreatorAuthorityRunScope(scope);',
+    ],
+    forbiddenSnippets: ['const grantsByToken = new Map<string, CronCreatorAuthorityGrantEntry>();'],
+  },
+  {
+    file: 'src/agents/cron-creator-authority-context.ts',
+    snippets: [
+      'Symbol.for("openclaw.cronSchedulingOnlyAuthorities")',
+      'allowChannelScheduling?: boolean;',
+      'schedulingOnlyAuthorities.has(authority)',
+      'isDeliverableMessageChannel(params.messageProvider)',
+    ],
+  },
+  {
+    file: 'src/agents/embedded-agent-runner/run/attempt-tool-prepare.ts',
+    snippets: ['runWithCronCreatorAuthorityCapabilityResolver({'],
+  },
+  {
+    file: 'src/auto-reply/reply/get-reply-run-execute.ts',
+    snippets: ['allowChannelScheduling: cfg.cron?.allowChannelScheduling,'],
+  },
+  {
+    file: 'src/config/types.cron.ts',
+    snippets: ['allowChannelScheduling?: boolean;'],
+  },
+  {
+    file: 'src/config/zod-schema.root-shape.ts',
+    snippets: ['allowChannelScheduling: z.boolean().optional(),'],
+  },
+  {
+    file: 'src/config/schema.labels.ts',
+    snippets: ['"cron.allowChannelScheduling": "Allow Channel Scheduling",'],
+  },
+];
 
 const strongPatchValidators = openclawVersion === 'v2026.8.1'
   ? v20260801StrongPatchValidators

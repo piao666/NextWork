@@ -174,7 +174,7 @@ function canonicalFingerprint(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
 
-function setupFingerprint(params: {
+export function setupFingerprint(params: {
   workspacePath: string;
   bootstrapSeededAt: string | null;
   setupCompletedAt: string | null;
