@@ -67,6 +67,11 @@ export function isChatSendToolsAllowForwardingEnabled(): boolean {
  * model can discover them. The only per-turn allowlist is the explicit,
  * unapproved Plan Mode safety boundary; normal OpenClaw policy, sandboxing,
  * and approvals still govern every tool execution.
+ *
+ * 2026-10-04 的例外在**另一个字段**上，不是这里的 `toolsAllow`：插件的 per-turn
+ * 过滤走 `pluginFilter`（chat.send 的独立字段，只覆盖插件自有工具），且只在分类器
+ * **点名**（非空结果）时由 app 侧下发 —— 空结果不下发，工具面原样。纪律本身没动：
+ * 没有任何东西「主动」摘工具，只有分类器给出了明确指向时才收窄那一个维度。
  */
 export function resolveTurnToolsAllow(input: TurnToolPolicyInput): string[] | undefined {
   if (input.planMode && !input.planModeExecutionApproved) {

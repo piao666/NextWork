@@ -11,6 +11,7 @@ import { describe, expect, test } from 'vitest';
  *   (fall through to the model).
  */
 import {
+  isLightInteractionShaped,
   isLongTaskShaped,
   isShortAnaphoraShaped,
   matchClassificationRules,
@@ -190,4 +191,56 @@ describe('isShortAnaphoraShaped（ledger 读取的廉价门闸）', () => {
       expect(isShortAnaphoraShaped(prompt)).toBe(false);
     },
   );
+});
+
+/**
+ * 轻交互形态（2026-10-03）：否决「分类器失败时继承上一轮 strong」那一臂。
+ *
+ * 由来：用户报障「同一会话跑完复杂任务，顺手插一句『今天礼拜几』，结果强档
+ * 模型思考了半天」。那**不是**升档残留（升档每轮从基线重算），而是
+ * openclawRuntimeAdapter 的 nullTierFallback 会读上一轮台账的 tier 继承。
+ * 契约与 isLongTaskShaped 对称：那个管「长得像重活 → 保守升」，这个管
+ * 「长得像轻问 → 保守不继承」。误判代价轻（分类器正常时照常覆盖），
+ * 所以判据宁窄勿宽。
+ */
+describe('isLightInteractionShaped · 继承否决位（2026-10-03）', () => {
+  test.each([
+    '今天礼拜几', // 用户报障原句
+    '今天星期几？',
+    '现在几点了',
+    '北京今天天气怎么样？', // 既有测试已确认 isLongTaskShaped=false，但旧口径下上一轮 strong 仍会升档
+    '你好', // 寒暄（规则层已短路，这里保持一致的判定）
+    '在吗？',
+  ])('轻问「%s」→ true（分类器失败时不继承上一轮档位）', (prompt) => {
+    expect(isLightInteractionShaped(prompt)).toBe(true);
+  });
+
+  test.each([
+    '继续', // ① 短指代：引用上一轮的真实任务，判轻交互会复发 0916 事故
+    '那这个呢', // ① 同上
+    '再来一次', // ① 同上
+    '这份报告怎么样才能做好？', // ② 含交付物名词 —— 是任务不是寒暄
+    '帮我生成一个ppt文件', // ② 含交付物名词
+    '翻译这句话', // ③ 无疑问形态（真任务，只是短）
+    '这个ppt不错', // ② 含名词；也无疑问形态
+    '这段 Python 一直报 IndentationError，帮我看看怎么回事', // ④ 超 20 字
+    '那这个方案还有哪些风险需要评估呢，请详细说明', // ④ 超长
+  ])('非轻问「%s」→ false（保持继承行为）', (prompt) => {
+    expect(isLightInteractionShaped(prompt)).toBe(false);
+  });
+
+  test('空与空白不命中', () => {
+    expect(isLightInteractionShaped('')).toBe(false);
+    expect(isLightInteractionShaped('   ')).toBe(false);
+  });
+
+  test('与 isLongTaskShaped 互斥：重活形态永远不算轻交互', () => {
+    // nullTierFallback 的两臂共享一个 prompt，这层互斥是「只改继承臂、
+    // 不动 longTaskShapeHit」这句注释的验证条件。
+    const longTasks = ['帮我写一份项目季度总结报告', '制作ppt', '输出一份报告'];
+    for (const prompt of longTasks) {
+      expect(isLongTaskShaped(prompt)).toBe(true);
+      expect(isLightInteractionShaped(prompt)).toBe(false);
+    }
+  });
 });

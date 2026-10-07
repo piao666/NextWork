@@ -8,37 +8,55 @@ import {
   getCurrentOpenClawPatchDir,
 } from './patchTestUtils';
 
+// Every .patch shipped in scripts/patches/<version> must be listed here: the
+// "ships exactly the reviewed patch set" test below asserts set equality with
+// the on-disk directory, so adding a patch without registering it turns it red.
 const RETAINED_PATCHES = [
   'openclaw-aborted-tool-loop-breaker.patch',
+  'openclaw-active-exec-sessions-runtime-context.patch',
   'openclaw-antml-tool-call-sanitizer.patch',
+  'openclaw-ask-user-cancel-ends-turn.patch',
+  'openclaw-ask-user-direct-only.patch',
   'openclaw-auth-migration-config-commit.patch',
   'openclaw-automations-compact-description.patch',
   'openclaw-browser-blocked-hostnames.patch',
+  'openclaw-browser-cdp-dispatch-rejection.patch',
+  'openclaw-browser-navigation-error-containment.patch',
   'openclaw-btw-published-runtime-parity.patch',
   'openclaw-build-nonascii-dist-artifact-args.patch',
   'openclaw-chat-metadata-startup-sidecar-guard.patch',
+  'openclaw-channel-pairing-list-details.patch',
+  'openclaw-web-login-channel-routing.patch',
   'openclaw-chat-send-cwd-decoupling.patch',
   'openclaw-chat-send-skill-filter.patch',
   'openclaw-chat-send-tools-allow.patch',
   'openclaw-cli-startup-metadata-windows-timeout.patch',
   'openclaw-control-ui-asset-retention-skip-rehash.patch',
+  'openclaw-cron-none-no-outbound-messaging.patch',
   'openclaw-cron-on-demand-skill-filter.patch',
   'openclaw-cron-preparation-failure-state.patch',
   'openclaw-cron-skip-missed-jobs.patch',
   'openclaw-cron-unattended-preamble-zh.patch',
+  'openclaw-device-identity-preservation.patch',
+  'openclaw-dingtalk-send-via-dws-hard-gate.patch',
   'openclaw-doctor-setup-native-sdk-resolver.patch',
   'openclaw-edit-noop-no-terminate.patch',
   'openclaw-gateway-config-read-trace.patch',
+  'openclaw-gateway-fast-path-rejection-handler.patch',
   'openclaw-im-bound-agent-run-cwd.patch',
   'openclaw-inbound-meta-hide-native-ids.patch',
   'openclaw-inferred-plugin-install-allowlist.patch',
   'openclaw-lancedb-optional-transformers.patch',
   'openclaw-lobsterai-model-compat-api.patch',
   'openclaw-lobsterai-startup-recovery.patch',
+  'openclaw-malformed-tool-call-continuation.patch',
   'openclaw-managed-npm-junction-cleanup.patch',
   'openclaw-memory-sidecar-archive-generations.patch',
+  'openclaw-message-dingtalk-connector-routing-gate.patch',
   'openclaw-omit-default-model-from-system-prompt.patch',
   'openclaw-openai-compatible-cache-control.patch',
+  'openclaw-openai-completions-tool-call-repair.patch',
+  'openclaw-ping-pong-critical-threshold.patch',
   'openclaw-plugin-archive-windows-timeout.patch',
   'openclaw-project-memory-negative-probe.patch',
   'openclaw-provider-auth-warm-cooperative-exit.patch',
@@ -52,14 +70,23 @@ const RETAINED_PATCHES = [
   'openclaw-skill-loader-log-dedupe.patch',
   'openclaw-skip-derive-prompt-segments-deadloop.patch',
   'openclaw-skip-disabled-web-search-discovery.patch',
+  'openclaw-skip-turn-replay-after-model-call.patch',
+  'openclaw-sqlite-readonly-result-file.patch',
   'openclaw-subagent-cleanup-finalize-best-effort.patch',
   'openclaw-tool-call-stringified-json-args.patch',
   'openclaw-tool-update-diagnostic-progress.patch',
+  'openclaw-transcript-replay-validation.patch',
   'openclaw-view-image-task-cwd.patch',
   'openclaw-windows-file-path-redaction.patch',
+  'openclaw-windows-private-directory-native.patch',
   'openclaw-windows-process-start-identity-timeout.patch',
+  'openclaw-windows-shell-redirect-utf8.patch',
+  'openclaw-workspace-setup-recovery.patch',
+  'zz-openclaw-channel-scheduling-authority.patch',
   'zz-openclaw-skill-sidecar-metadata.patch',
   'zz-openclaw-task-cwd-system-prompt.patch',
+  'zzz-openclaw-chat-send-plugin-filter.patch',
+  'zzz-openclaw-plugin-degraded-startup.patch',
 ] as const;
 
 const RETIRED_PATCHES = [
@@ -70,6 +97,7 @@ const RETIRED_PATCHES = [
   'openclaw-live-tool-result-cache-stability.patch',
   'openclaw-mcp-shared-runtime.patch',
   'openclaw-openai-compatible-replay-errors.patch',
+  'openclaw-openai-completions-empty-tool-call-args.patch',
   'openclaw-repeated-tool-call-id.patch',
   'openclaw-sessions-queue-steer-rpc.patch',
   'openclaw-stop-loop-after-aborted-tool-run.patch',
@@ -88,6 +116,26 @@ test('ships exactly the reviewed patch set', () => {
 
   test.each(RETIRED_PATCHES)('retires %s', (patchFile) => {
     expectCurrentOpenClawPatchMissing(patchFile);
+  });
+
+  test('keeps our own empty-argument repair inside the upstream tool-call continuation patch', () => {
+    expectPatchContains('openclaw-openai-completions-tool-call-repair.patch', [
+      '+  // An absent argument body is a legal no-argument call, not a malformed one:',
+      '+      call.partialArgs = "{}";',
+      '+  const missingNameCall = toolCalls.find(',
+      '+      repairStringLiterals: true,',
+    ]);
+  });
+
+  test('keeps background process snapshots below the system prompt cache boundary', () => {
+    expectPatchContains('openclaw-active-exec-sessions-runtime-context.patch', [
+      '+export function buildActiveProcessSessionRuntimeFacts',
+      '-      ? buildActiveProcessSessionReferenceLines(runtimeInfo?.activeProcessSessions)',
+      '+  const activeProcessRuntimeFacts =',
+      '+        activeProcessRuntimeFacts,',
+      '+        capabilityToolNames: toolSearchRunPlan.capabilityToolNames,',
+      'carries background process snapshots as hidden runtime context, not system prompt',
+    ]);
   });
 
   test('keeps LobsterAI-specific reliability and Goal compatibility surfaces', () => {

@@ -70,6 +70,8 @@ vite-dev.log
 .port5175-run.log
 .tmp-*.log
 SKILLs/**/.qa-server.*.log
+# Packaged diagnostic log dumps (nextwork-logs-<timestamp>.zip) — never source.
+nextwork-logs-*.zip
 
 # Editor-local files
 .vscode/

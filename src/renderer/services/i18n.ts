@@ -168,6 +168,11 @@ const translations: Record<LanguageType, Record<string, string>> = {
       '开启后会将该模型标记为可返回思考内容；实际是否产生思考取决于模型能力和自定义参数',
     contextWindow: '上下文窗口',
     contextWindowHint: '模型一次可处理的最大 token 数量，窗口越大可容纳越多对话历史与文档。较低的窗口大小可能无法体验完整功能，实际支持的窗口大小取决于模型本身。',
+    maxOutputTokens: '最大输出 Token',
+    maxOutputTokensPlaceholder: '自动',
+    maxOutputTokensHint:
+      '单次回复（含思考过程）最多生成的 token 数。留空时按模型自动推断；调大前请确认服务商支持该上限。',
+    maxOutputTokensInvalid: '最大输出 Token 需为 {min} 到 {max} 之间的整数',
     customParams: '自定义参数',
     customParamsHint:
       '以 JSON 格式填写需要透传给模型的额外参数，如 {"reasoning_effort": "high"}。这些参数将直接传递给模型 API。',
@@ -3309,7 +3314,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     imWeixinQrScanPrompt: '请使用微信扫描下方二维码',
     imWeixinQrWaiting: '等待扫码确认...',
     imWeixinQrSuccess: '已获取配置，保存后生效',
-    imWeixinQrFailed: '连接失败',
+    imWeixinQrFailed: '本次扫码连接失败',
+    imWeixinQrInvalidResponse: '未能获取有效的微信二维码，请重试；若持续失败，请更新应用。',
     imWeixinQrExpired: '二维码已过期，请重新获取',
     imWeixinQrAccountMissing:
       '微信已连接过此 NextWork，但未找到本地账号 ID。请重新加载状态后再试。',
@@ -4159,6 +4165,11 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     contextWindow: 'Context Window',
     contextWindowHint:
       'Maximum tokens the model can process at once. A larger window fits more conversation history and documents. A smaller window may limit features. Actual supported size depends on the model itself.',
+    maxOutputTokens: 'Max Output Tokens',
+    maxOutputTokensPlaceholder: 'Auto',
+    maxOutputTokensHint:
+      'Maximum tokens per response, including thinking. Leave empty to infer it from the model; raise it only when your provider supports that limit.',
+    maxOutputTokensInvalid: 'Max output tokens must be a whole number between {min} and {max}.',
     customParams: 'Custom Params',
     customParamsHint:
       'Extra parameters to pass through to the model API in JSON format, e.g. {"reasoning_effort": "high"}.',
@@ -7478,7 +7489,9 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     imWeixinQrScanPrompt: 'Scan the QR code below with WeChat',
     imWeixinQrWaiting: 'Waiting for scan confirmation...',
     imWeixinQrSuccess: 'Configuration received. Save to apply.',
-    imWeixinQrFailed: 'Connection failed',
+    imWeixinQrFailed: 'This QR login attempt failed',
+    imWeixinQrInvalidResponse:
+      'Could not get a valid WeChat QR code. Try again; if this continues, update the app.',
     imWeixinQrExpired: 'QR code expired, please try again',
     imWeixinQrAccountMissing:
       'WeChat is already connected to this NextWork, but no local account ID was found. Refresh status and try again.',

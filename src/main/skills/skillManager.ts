@@ -20,6 +20,7 @@ import type { SecurityReportAction,SkillSecurityReport } from '../libs/skillSecu
 import { SqliteStore } from '../sqliteStore';
 import { type SkillCatalogEntry, writeSkillCatalog } from './skillCatalog';
 import { isArkApiKeyAvailableForEngine, isSkillHiddenFromModel } from './mediaSkillVisibility';
+import { readSkillWatchSnapshot, type SkillWatchSnapshot } from './skillWatchSnapshot';
 
 /**
  * Resolve the user's login shell PATH on macOS/Linux.
@@ -1897,6 +1898,9 @@ export class SkillManager {
   private watchers: fs.FSWatcher[] = [];
   private notifyTimer: NodeJS.Timeout | null = null;
   private changeListeners: Array<() => void> = [];
+  // Last readable watch snapshot; compared in scheduleNotify() so unrelated
+  // filesystem events do not reattach watchers or notify the renderer.
+  private watchSnapshot: SkillWatchSnapshot | null = null;
   private pendingInstalls = new Map<string, {
     tempDir: string;
     cleanupPath: string | null;
@@ -3387,16 +3391,29 @@ export class SkillManager {
       } catch { /* ignore scan errors */ }
     }
 
-    // Root-level watch: only react to directory additions/removals (new/deleted skills).
+    // Read the current watch snapshot BEFORE attaching watchers. It records both
+    // the set of directories to watch and a fingerprint of the skill definition
+    // bytes; scheduleNotify() compares against it so unrelated filesystem events
+    // no longer reattach the watchers or notify the renderer.
+    // (Upstream 0b9842a13 passes its full root list here; we deliberately keep
+    // the single user skills root to preserve our existing watch scope.)
+    let snapshot: SkillWatchSnapshot;
+    try {
+      snapshot = readSkillWatchSnapshot([root], [SKILL_FILE_NAME, SKILLS_CONFIG_FILE]);
+    } catch (error) {
+      console.warn('[skills] Failed to read skill watch snapshot:', error);
+      return;
+    }
+
+    // Root events are candidates; scheduleNotify() then compares content
+    // fingerprints before deciding whether anything actually changed. A directory
+    // name can contain dots and removed entries cannot be stat'ed, so we must not
+    // guess from the extension here.
     const rootWatchHandler = (_event: string, filename: string | null) => {
       if (!filename) { this.scheduleNotify(); return; }
       // Ignore hidden files/dirs and known non-skill files
       if (filename.startsWith('.')) return;
-      // Accept directory changes (new skill added/removed) and config file
-      if (filename === SKILLS_CONFIG_FILE) { this.scheduleNotify(); return; }
-      // For other filenames, check if it looks like a skill directory entry
-      // (no extension = likely a directory name)
-      if (!path.extname(filename)) { this.scheduleNotify(); }
+      this.scheduleNotify();
     };
 
     // Skill-directory-level watch: only react to skill definition file changes.
@@ -3414,18 +3431,23 @@ export class SkillManager {
       console.warn('[skills] Failed to watch skills root:', root, error);
     }
 
-    for (const dir of listSkillDirs(root)) {
+    // Watch every directory in the snapshot (this includes the root itself, and
+    // empty skill directories whose SKILL.md may arrive later). Upstream does the
+    // same, so a directory with a dot in its name is no longer silently ignored.
+    for (const dir of snapshot.directories) {
       try {
         this.watchers.push(fs.watch(dir, skillDirWatchHandler));
       } catch (error) {
         console.warn('[skills] Failed to watch skill directory:', dir, error);
       }
     }
+    this.watchSnapshot = snapshot;
   }
 
   stopWatching(): void {
     this.watchers.forEach(watcher => watcher.close());
     this.watchers = [];
+    this.watchSnapshot = null;
     if (this.notifyTimer) {
       clearTimeout(this.notifyTimer);
       this.notifyTimer = null;
@@ -3435,6 +3457,12 @@ export class SkillManager {
   handleWorkingDirectoryChange(): void {
     this.startWatching();
     this.notifySkillsChanged();
+  }
+
+  /** Roots observed by the skill watcher. Kept in one place so startWatching()
+   *  and the debounced fingerprint comparison agree on the watched set. */
+  private getSkillWatchRoots(): string[] {
+    return [this.ensureSkillsRoot()];
   }
 
   private scheduleNotify(): void {
@@ -3448,8 +3476,23 @@ export class SkillManager {
       } catch (error) {
         console.warn('[skills] Failed to remove duplicate skill directories after a filesystem change:', error);
       }
-      this.startWatching();
-      this.notifySkillsChanged();
+      // Compare against the previous snapshot instead of blindly reattaching
+      // watchers and notifying: on Windows fs.watch also reports reads and
+      // attribute touches, which used to trigger skill-triggered config restarts.
+      try {
+        const snapshot = readSkillWatchSnapshot(this.getSkillWatchRoots(), [SKILL_FILE_NAME, SKILLS_CONFIG_FILE]);
+        if (snapshot.readError) throw snapshot.readError;
+        const previous = this.watchSnapshot;
+        this.watchSnapshot = snapshot;
+        // Only reattach watchers when the directory set changed (a directory was
+        // added, removed, or replaced at the same path).
+        if (snapshot.watchFingerprint !== previous?.watchFingerprint) this.startWatching();
+        // Only notify when a skill definition actually changed.
+        if (snapshot.contentFingerprint !== previous?.contentFingerprint) this.notifySkillsChanged();
+      } catch (error) {
+        // Retain the last readable snapshot; a transient read failure is not a deletion.
+        console.warn('[skills] Failed to compare skill definitions:', error);
+      }
     }, WATCH_DEBOUNCE_MS);
   }
 

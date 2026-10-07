@@ -126,8 +126,12 @@ describe('resolveDimensionOrderedChain · 档内按维度重排', () => {
     expect(ordered[0]).toBe('glm-5.3');
     expect(ordered[1]).toBe('glm-5.2');
     expect(ordered.slice(2, 4)).toEqual(['deepseek-v4-pro-0813', 'deepseek-v4-flash-0731']);
-    // qwen3.7-max 数学分最高（82.1）但 ttft 8.99s，必须排最后。
-    expect(ordered[ordered.length - 1]).toBe('qwen3.7-max');
+    // qwen3.7-max 数学分最高（82.1）但 ttft 8.99s，被延迟闸挡在维度 head 之外。
+    // ⚠️ 闸的语义是「不能当 head、整体排到未闸者之后」，**不是**「绝对末位」：
+    // 被闸者彼此之间仍按证据级/能力分排，所以数学分第二的 qwen3.6-plus
+    // （62.4，ttft 4.46s 同样被闸）才是全链末位。
+    expect(ordered[ordered.length - 2]).toBe('qwen3.7-max');
+    expect(ordered[ordered.length - 1]).toBe('qwen3.6-plus');
   });
 
   test('编程维度：只有综合分的 doubao-pro 不得越级压过 glm-5.2 的实测分', () => {
@@ -145,7 +149,9 @@ describe('resolveDimensionOrderedChain · 档内按维度重排', () => {
     // 这条断言记录的是**排序结果**，不是「该升到 flash」：升档方向由 Phase 3 的
     // 方向闸把关（目标链内位次不得低于当前模型），否则会把 glm-5.3 降级成 flash。
     expect(ordered[0]).toBe('deepseek-v4-flash-0731');
-    expect(ordered[ordered.length - 1]).toBe('qwen3.7-max');   // 75.1 但被闸
+    // 末两位同上一条：两个 qwen 都被闸，闸内按能力分排（75.1 > 60.1）。
+    expect(ordered[ordered.length - 2]).toBe('qwen3.7-max');   // 75.1 但被闸
+    expect(ordered[ordered.length - 1]).toBe('qwen3.6-plus');  // 60.1 且被闸
   });
 
   test('default 链同样可重排，且链成员不丢失', () => {

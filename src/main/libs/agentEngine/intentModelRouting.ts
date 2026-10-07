@@ -7,19 +7,30 @@
  * category → 榜单维度映射表 —— 在此之前 category 只写台账，从不参与任何决策，
  * 模型选择完全由 AUTO_FAILOVER_CANDIDATE_CHAINS 的综合分顺序决定。
  *
- * ⚠️ 接入状态（2026-09-23）：**本模块目前没有接入任何链路，是纯备好的数据层。**
- * 全仓没有任何文件 import 它，`resolveDimensionOrderedChain` 也还没有被
- * `coworkAutoFailover.resolveStrongTierModel` 调用 —— 档位升级仍完全按
- * AUTO_FAILOVER_CANDIDATE_CHAINS 的原链序取 head，**auto 模式的模型选择行为
- * 与建此文件之前逐字相同**。类别（category）也仍然只写台账、不参与决策。
+ * ✅ 接入状态（2026-10-01 · Phase 3）：**已接入**。`resolveDimensionOrderedChain`
+ * 现由 `coworkAutoFailover.resolveStrongTierModel(availableModelIds, dimension?)`
+ * 调用，两个升档点（引擎通道 openclawRuntimeAdapter.runTurn、direct 通道
+ * main.ts）都从分类结果的 category 换出维度再传进去 —— 「按任务类型选模型」
+ * 自本日起真正生效。**无开关、默认即生效**（2026-10-01 用户拍板「直接改」）：
+ * 唯一会退回链序的情况是分类器自己没出结果（null / 超时），此时维度为 null，
+ * 强链走恒等分支 —— 那是事实上的「这轮没有任务类型可依据」，不是逃生门。
  *
- * 想接入（即「按任务类型选模型」真正生效）时，最小改动是三步：
- *   1. `resolveStrongTierModel(availableModelIds, dimension?)` —— dimension 必须
- *      **可选**，缺省时恒等返回原链（既有测试全绿的前提条件就是这条）；
- *   2. 调用点从分类结果的 category 经 `resolveDimensionForCategory` 换出维度再传进去；
- *   3. **必须同时加升档方向闸**：目标模型在链内的位次低于当前模型时**不升级**。
- *      没有这道闸，「推理」维度的链头是 deepseek-v4-flash-0731（实测 79.7 全链最高），
- *      会把本该在 glm-5.3 上的复杂轮次**降级**成 flash，而台账照样记 tier=strong。
+ * 接入时落实的三条纪律（原设计要求，留档备查）：
+ *   1. `resolveStrongTierModel` 的 dimension 参数**可选**，缺省时恒等返回原链
+ *      （既有测试全绿的前提条件就是这条）；
+ *   2. 调用点用下面的 `resolveDimensionForClassification` 从 category 换维度；
+ *   3. **必须同时有升档方向闸**（`coworkAutoFailover.isStrongTierUpgradeAllowed`）：
+ *      目标模型在链内的位次低于当前模型时**不升级**。
+ *      ⚠️ 2026-10-02 口径修正：闸的比较用**与选目标同一条链**的位次 —— 有具体
+ *      维度时就是重排后的链，无维度时重排函数恒等返回原链。本条原写作「闸的比较
+ *      必须用原链位次，用重排后的链比较等于没闸」，**已推翻，别再照它改回去**。
+ *      推翻依据（实测，详见该函数的注释）：用原链位次时，只要 current 落在强链
+ *      靠前的位置（failover 把基线换成 pro-0813 就会出现），各维度目标的原链位次
+ *      全部更低，升档被**永久拦死**（`directionGate=blocked`）。
+ *      原句担心的「推理轮次的链头 flash-0731 会把 glm-5.3 上的复杂轮次降级」——
+ *      那正是本模块的设计意图（推理任务跑推理最强的模型）：拿综合分的尺子去拦
+ *      专项选择，等于让「按任务类型选模型」在最后一步被自己推翻。台账 tier 仍记
+ *      strong 也不矛盾，它记的是档位，不是「升到了原链第几名的模型」。
  *
  * 数据来源（2026-09 快照，用户提供的两份榜单，均为国产模型、不含海外）：
  * - benchlm_china_models_table.html —— 8 个能力维度实测分（AG/CO/RE/MM/KN/ML/IF/MA）
@@ -264,6 +275,22 @@ export function resolveModelDimensionScore(
 export function resolveDimensionForCategory(category: string): IntentDimension {
   const key = (category ?? '').trim();
   return CATEGORY_DIMENSION[key] ?? 'general';
+}
+
+/**
+ * 分类结果 → 维度，两个升档点共用，保证引擎侧与 direct 侧口径一致。
+ *
+ * 与 `resolveDimensionForCategory` 的关键差别是**分类为 null 时返回 null 而不是
+ * 'general'**：两者语义不同，台账要能分开 ——
+ *   - `null`      = 维度这一层根本没参与（分类器超时 / 开关关闭）
+ *   - `'general'` = 参与了，但这个 category 没有对应维度（chitchat / 未知 category /
+ *                   short-anaphora-tier 的 'inherited:strong'），保持链序
+ * 混成一个值会让「维度有没有生效」这件事在台账里查不出来。
+ */
+export function resolveDimensionForClassification(
+  classification: { category: string } | null | undefined,
+): IntentDimension | null {
+  return classification ? resolveDimensionForCategory(classification.category) : null;
 }
 
 /**

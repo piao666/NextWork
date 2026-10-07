@@ -230,6 +230,14 @@ browserCredentialApprovalHeader: '保存的登录信息',
     coworkErrorModelNoVisibleReply: '模型这一轮没有生成回复（思考已完成，但没有输出内容）。可以直接回复「继续」，或把问题重新发一次。',
     coworkErrorCronRunInterruptedByRestart: '应用重启导致这次任务被中断，没有产生结果。重新运行一次即可。',
     coworkErrorToolLoopBlocked: '模型重复调用了同一工具，任务已停止以避免无效循环。请重试或换一种说法。',
+    // 输出长度上限（stopReason=length）从「未完成」兜底里拆出来单独成条：兜底文案只说
+    // 「没有产出」，用户不知道该做什么。两条按**能否调到设置**分叉，判定见
+    // resolveOpenClawOutputLimitErrorMessage —— 只有用户自配的 provider 才有
+    // 「最大输出 Token」这一项，套餐模型（LobsterAIPlan）没有，所以那条不能提设置。
+    coworkErrorOutputLimitReached:
+      '模型单次回复达到了输出长度上限，任务没有完成。可以继续发消息让它从中断处接着做；如果反复出现，可以让它分段完成，比如分批写入文件、用脚本生成大段数据。',
+    coworkErrorOutputLimitReachedWithSettings:
+      '模型单次回复达到了输出长度上限，任务没有完成。可以继续发消息让它从中断处接着做；如果反复出现，可以在模型设置中调大「最大输出 Token」，或让它分段完成，比如分批写入文件、用脚本生成大段数据。',
     coworkBtwDisconnected: 'AI 引擎连接中断，顺便问问未能完成。',
     coworkBtwTimeout: '顺便问问等待回答超时，请重试。',
     coworkBtwInvalidResult: 'AI 引擎返回了无效的顺便问问结果。',
@@ -273,6 +281,14 @@ browserCredentialApprovalHeader: '保存的登录信息',
     dataMigrationRestoreProgressTitle: '正在导入 NextWork 数据',
     dataMigrationRestoreProgressDesc: '正在恢复备份并校验数据，完成后应用会自动重启。',
     dataMigrationRestoreProgressWarning: '请不要关闭应用或重启电脑，否则可能中断本次数据迁移。',
+
+    // ── IM pairing (state lives in the OpenClaw gateway, not client JSON) ──
+    imPairingGatewayUnavailable: 'AI 引擎尚未连接，请待网关启动后重试。',
+    imPairingInvalidTarget: '配对平台或机器人账号无效。',
+    imPairingRequestNotFound: '配对码不存在、已过期或已处理，请核对机器人账号和配对码。',
+    imPairingCodeAmbiguous: '该配对码对应多个请求，请在具体机器人账号下操作。',
+    imPairingInvalidResponse: 'AI 引擎配对接口返回异常，请确认已更新内置引擎。',
+    imPairingOperationFailed: '无法确认配对操作是否完成，请稍后重试：{error}',
 
     // ── IM connectivity test messages ───────────────────────────────────
     // Common
@@ -374,6 +390,7 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // 与 renderer/services/i18n.ts 的同名 key 一致：主进程没有办法复用渲染层
     // 的字典，而 `weixinQrLoginWait` 客户端超时的结果要直接显示给用户看。
     imWeixinQrExpired: '二维码已过期，请重新获取',
+    imWeixinQrInvalidResponse: '未能获取有效的微信二维码，请重试；若持续失败，请更新应用。',
 
     // NIM
     imNimFillCredentials: '请补全 AppKey、Account 和 Token 后重新测试连通性。',
@@ -692,6 +709,10 @@ browserCredentialApprovalHeader: 'Saved login',
     coworkErrorModelNoVisibleReply:
       'The model finished thinking but produced no reply. Reply "continue" or resend your question to try again.',
     coworkErrorToolLoopBlocked: 'The model repeatedly called the same tool, so the task was stopped to prevent a loop. Retry or rephrase the request.',
+    coworkErrorOutputLimitReached:
+      'The model hit its output length limit before finishing this task. Send another message to let it continue where it stopped. If this keeps happening, ask it to work in smaller steps, such as writing files in batches or generating large data with a script.',
+    coworkErrorOutputLimitReachedWithSettings:
+      'The model hit its output length limit before finishing this task. Send another message to let it continue where it stopped. If this keeps happening, raise Max Output Tokens in the model settings, or ask it to work in smaller steps, such as writing files in batches or generating large data with a script.',
     coworkBtwDisconnected: 'The AI engine disconnected before the BTW side question completed.',
     coworkBtwTimeout: 'The BTW side question timed out. Please try again.',
     coworkBtwInvalidResult: 'The AI engine returned an invalid BTW side-question result.',
@@ -738,6 +759,14 @@ browserCredentialApprovalHeader: 'Saved login',
       'Restoring the backup and validating data. NextWork will restart automatically when finished.',
     dataMigrationRestoreProgressWarning:
       'Do not close the app or restart the computer, or the migration may be interrupted.',
+
+    // ── IM pairing (state lives in the OpenClaw gateway, not client JSON) ──
+    imPairingGatewayUnavailable: 'The AI engine is not connected. Retry after the gateway starts.',
+    imPairingInvalidTarget: 'Invalid pairing platform or bot account.',
+    imPairingRequestNotFound: 'The pairing code is missing, expired, or already handled. Check the bot account and code.',
+    imPairingCodeAmbiguous: 'Multiple requests match this code. Select the specific bot account.',
+    imPairingInvalidResponse: 'Unexpected pairing response. Check that the bundled AI engine is up to date.',
+    imPairingOperationFailed: 'Could not confirm whether the pairing operation completed. Try again later: {error}',
 
     // ── IM connectivity test messages ───────────────────────────────────
     // Common
@@ -858,6 +887,8 @@ browserCredentialApprovalHeader: 'Saved login',
       'WeChat runs via NextWork runtime. The bot will connect automatically when NextWork Gateway starts.',
     imWeixinConfigReadyOpenClaw: 'WeChat configuration is ready, running via NextWork.',
     imWeixinQrExpired: 'QR code expired, please try again',
+    imWeixinQrInvalidResponse:
+      'Could not get a valid WeChat QR code. Try again; if this continues, update the app.',
 
     // NIM
     imNimFillCredentials:

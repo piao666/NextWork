@@ -23,6 +23,7 @@ import {
   classifyDirectComplexityRace,
   resolveClassifyExtraBody,
 } from './directCoworkClassify';
+import { AUTO_FAILOVER_CANDIDATE_CHAINS } from './coworkAutoFailover';
 
 type FetchCall = { url: string; init: RequestInit };
 
@@ -222,7 +223,13 @@ describe('classifyDirectComplexityRace 双路并发（0914 领导评审#2）', (
 describe('classifyDirectComplexityRace 候选链化（0917 领导跟进：分类器腿不写死）', () => {
   const PRIMARY = 'deepseek-v4-flash-0731';
   const FALLBACK = 'doubao-seed-2-0-lite';
-  const CHAIN_NEXT = 'qwen3.6-flash';
+  // 双 null 后的补跑候选 = default 链上第一个不在双腿里的模型，由
+  // classifyDirectComplexityRace 经 resolveNextAutoFailoverModel(tier:'default')
+  // 选出。⚠️ 不要写成固定名字：这条测试写于 0917，当时链头是 qwen3.6-flash，
+  // 2026-09-21 链按综合分重排后链头成了 MiniMax-M2.5 —— 写死名字会在每次
+  // 产品重排候选链时静默变红（实测漂移过一次）。按实现的选法动态取。
+  const CHAIN_NEXT = AUTO_FAILOVER_CANDIDATE_CHAINS.default
+    .find(model => model !== PRIMARY && model !== FALLBACK) ?? '';
   const TRUNCATED = [chunkEvent('截断')]; // 无 [DONE] 无 JSON → null
   const VALID = [chunkEvent('{"category": "chitchat", "complexity": "simple"}'), DONE];
 
@@ -447,6 +454,115 @@ describe('skillContextHint 注入（0917 领导决策：技能/数字员工由�
     const body = JSON.parse(String(calls[0].init.body)) as { messages: Array<{ content: string }> };
     const user = body.messages.find((m) => m.role === 'user')!;
     expect(user.content).not.toContain('【会话环境】');
+  });
+});
+
+describe('classifyDirectComplexity 技能索引（Phase 2 只读期 2026-10-02）', () => {
+  const INDEX = [
+    { id: 'docx', name: 'Word 文档生成', description: '生成 .docx 文档' },
+    { id: 'ppt', name: 'PPT 生成', description: '生成演示文稿' },
+  ];
+
+  test('传了索引 → user message 追加【可用技能】块（id：名称 — 简介）', async () => {
+    const calls = mockFetch([chunkEvent('{"category": "chitchat", "complexity": "simple", "skillId": null}'), DONE]);
+    await classifyDirectComplexity({ ...OPTIONS, skillIndex: INDEX });
+    const body = JSON.parse(String(calls[0].init.body)) as { messages: Array<{ role: string; content: string }> };
+    const user = body.messages.find((m) => m.role === 'user')!;
+    expect(user.content).toContain('【可用技能】');
+    expect(user.content).toContain('- docx：Word 文档生成 — 生成 .docx 文档');
+    expect(user.content).toContain('- ppt：PPT 生成 — 生成演示文稿');
+    // 索引块在最后：判定对象（当前请求）仍在它前面。
+    expect(user.content.indexOf('当前请求：')).toBeLessThan(user.content.indexOf('【可用技能】'));
+  });
+
+  test('命中索引的 id → 原样保留（category/complexity 不受影响）', async () => {
+    mockFetch([
+      chunkEvent('{"category": "writing:draft", "complexity": "complex", "skillId": "ppt"}'),
+      DONE,
+    ]);
+    const result = await classifyDirectComplexity({ ...OPTIONS, skillIndex: INDEX });
+    expect(result).toEqual({ category: 'writing:draft', complexity: 'complex', skillId: 'ppt' });
+  });
+
+  test('越界 id（幻觉/拼错）→ skillId 记 null，不污染下发', async () => {
+    mockFetch([
+      chunkEvent('{"category": "writing:draft", "complexity": "complex", "skillId": "powerpoint-maker"}'),
+      DONE,
+    ]);
+    const result = await classifyDirectComplexity({ ...OPTIONS, skillIndex: INDEX });
+    expect(result).toEqual({ category: 'writing:draft', complexity: 'complex', skillId: null });
+  });
+
+  test('没传索引 → 返回值不含 skillId 键（既有整对象断言的成立条件）', async () => {
+    mockFetch([chunkEvent('{"category": "chitchat", "complexity": "simple"}'), DONE]);
+    const result = await classifyDirectComplexity({ ...OPTIONS });
+    expect(result).toEqual({ category: 'chitchat', complexity: 'simple' });
+    expect(result).not.toHaveProperty('skillId');
+  });
+});
+
+describe('classifyDirectComplexity 插件索引（Phase 4 只读期 2026-10-03）', () => {
+  const PLUGINS = [
+    { id: 'user-mail', description: '收发邮件' },
+    { id: 'calendar', description: '日程管理' },
+    { id: 'no-desc-plugin' },
+    { id: 'extra-plugin', description: '额外插件' },
+  ];
+
+  test('传了索引 → user message 追加【可用插件】块（id — 描述）', async () => {
+    const calls = mockFetch([chunkEvent('{"category": "chitchat", "complexity": "simple", "pluginIds": []}'), DONE]);
+    await classifyDirectComplexity({ ...OPTIONS, pluginIndex: PLUGINS });
+    const body = JSON.parse(String(calls[0].init.body)) as { messages: Array<{ role: string; content: string }> };
+    const user = body.messages.find((m) => m.role === 'user')!;
+    expect(user.content).toContain('【可用插件】');
+    expect(user.content).toContain('- user-mail — 收发邮件');
+    // 无描述条目只剩 id，不留空壳破折号。
+    expect(user.content).toContain('- no-desc-plugin');
+    expect(user.content).not.toContain('- no-desc-plugin —');
+    // 插件块在判定对象之后（索引块一律放最后）。
+    expect(user.content.indexOf('当前请求：')).toBeLessThan(user.content.indexOf('【可用插件】'));
+  });
+
+  test('命中索引的 id → 原样保留（数组，按模型给的顺序）', async () => {
+    mockFetch([
+      chunkEvent('{"category": "chitchat", "complexity": "simple", "pluginIds": ["user-mail", "calendar"]}'),
+      DONE,
+    ]);
+    const result = await classifyDirectComplexity({ ...OPTIONS, pluginIndex: PLUGINS });
+    expect(result).toEqual({
+      category: 'chitchat',
+      complexity: 'simple',
+      pluginIds: ['user-mail', 'calendar'],
+    });
+  });
+
+  test('越界剔除 + 去重 + 超过 3 个截断到 3', async () => {
+    mockFetch([
+      chunkEvent(
+        '{"category":"chitchat","complexity":"simple",'
+        + '"pluginIds":["ghost","user-mail","user-mail","calendar","no-desc-plugin","extra-plugin"]}',
+      ),
+      DONE,
+    ]);
+    const result = await classifyDirectComplexity({ ...OPTIONS, pluginIndex: PLUGINS });
+    // ghost 越界被剔除、user-mail 重复只留一个、四个命中截到 3。
+    expect(result?.pluginIds).toEqual(['user-mail', 'calendar', 'no-desc-plugin']);
+  });
+
+  test('没选到（[] / 非数组）→ 空数组，不含幻觉 id', async () => {
+    mockFetch([
+      chunkEvent('{"category": "chitchat", "complexity": "simple", "pluginIds": "user-mail"}'),
+      DONE,
+    ]);
+    const result = await classifyDirectComplexity({ ...OPTIONS, pluginIndex: PLUGINS });
+    expect(result).toEqual({ category: 'chitchat', complexity: 'simple', pluginIds: [] });
+  });
+
+  test('没传索引 → 返回值不含 pluginIds 键（既有整对象断言的成立条件）', async () => {
+    mockFetch([chunkEvent('{"category": "chitchat", "complexity": "simple"}'), DONE]);
+    const result = await classifyDirectComplexity({ ...OPTIONS });
+    expect(result).toEqual({ category: 'chitchat', complexity: 'simple' });
+    expect(result).not.toHaveProperty('pluginIds');
   });
 });
 

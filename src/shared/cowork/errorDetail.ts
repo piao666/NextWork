@@ -45,6 +45,8 @@ export interface CoworkErrorDetail {
   rawErrorPreview?: string;
   failoverReason?: string;
   providerRuntimeFailureKind?: string;
+  /** Model stop reason reported with the failure, e.g. `length` at the output limit. */
+  stopReason?: string;
 }
 
 const COWORK_ERROR_DETAIL_METADATA_KEYS = [
@@ -56,6 +58,7 @@ const COWORK_ERROR_DETAIL_METADATA_KEYS = [
   'rawErrorPreview',
   'failoverReason',
   'providerRuntimeFailureKind',
+  'stopReason',
 ] as const;
 
 type CoworkErrorDetailMetadataKey = typeof COWORK_ERROR_DETAIL_METADATA_KEYS[number];
@@ -114,6 +117,7 @@ const COWORK_ERROR_DETAIL_DISPLAY_ORDER: Array<keyof CoworkErrorDetail> = [
   'providerErrorType',
   'failoverReason',
   'providerRuntimeFailureKind',
+  'stopReason',
   'providerErrorMessagePreview',
   'rawErrorMessage',
   'rawErrorPreview',
@@ -251,6 +255,7 @@ const COWORK_ERROR_DETAIL_LABELS: Record<keyof CoworkErrorDetail, string> = {
   providerErrorMessagePreview: '服务端返回',
   rawErrorMessage: '原始错误',
   rawErrorPreview: '原始错误预览',
+  stopReason: '停止原因',
 };
 
 /**

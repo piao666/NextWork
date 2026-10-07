@@ -1,4 +1,5 @@
 import { isMediaGenerationSkillId } from '../../mediaGenerationPolicy';
+import type { TurnPluginIndexEntry } from '../../../shared/pluginRouting';
 
 export const TurnCapability = {
   Office: 'office',
@@ -27,6 +28,13 @@ type TurnCapabilityPromptInput = {
    * 缺省 false = 完全保持旧行为。
    */
   platformMediaToolsPreferred?: boolean;
+  /**
+   * Phase 4-A（2026-10-04）：分类器判定「与本轮请求相关」的插件（已命中本轮下发
+   * 索引的那几个）。**只用来在本轮能力提示里点名，工具面一个字节不动** —— 见
+   * buildRoutedPluginPrompt 的长注释。缺省 = 本轮没有判定结果（非 auto / 超时 /
+   * 分类器没选到），此时不注入任何东西，输出与改动前逐字相同。
+   */
+  routedPlugins?: readonly TurnPluginIndexEntry[];
 };
 
 const OFFICE_SKILL_IDS = new Set(['docx', 'xlsx', 'pptx']);
@@ -325,8 +333,60 @@ const COMMAND_EXECUTION_PROMPT = [
   '涉及本机文件、目录、安装位置或命令结果时，必须实际调用可用 Tool 并依据真实结果回答。不得用文字、HTML/XML 标签、折叠块或伪 Tool Call 假装正在执行。',
 ].join('\n');
 
+/** 本轮点名的插件描述截断长度（与分类器侧 CLASSIFY_PLUGIN_DESC_CHARS 同量级）。 */
+const CLASSIFY_ROUTED_PLUGIN_DESC_CHARS = 160;
+
+/**
+ * Phase 4-A（2026-10-04）：把分类器判定的「本轮相关插件」注入本轮能力提示。
+ *
+ * **为什么不摘工具（这条最要紧）**：引擎开着 Tool Search（directory 模式），
+ * `turnToolPolicy.resolveTurnToolsAllow` 的注释写死了一条纪律 ——「A prompt
+ * classifier must never remove tools before the model can discover them」，
+ * 它允许的 per-turn 白名单只有「用户**显式**进入的未批准计划模式」那一种。分类器
+ * 自动摘工具会打破这条，代价是模型可能发现不了本该用的工具。本函数走的是另一条
+ * 路：**工具一个不少**，只是把本轮的注意力点一下名。
+ *
+ * **只给描述、不给插件 id**：模型看到的是工具名与工具描述，看不到插件的注册 id
+ * （`getPluginToolMeta` 是引擎侧 WeakMap 元数据，不进模型上下文）。写 id 是噪音，
+ * 写描述模型才能把「收发邮件」对上邮件的那些工具。描述缺失的条目退化成 id（总比
+ * 没有强）。
+ *
+ * **用户侧完全不可见**：这段进的是 `[Turn capability policy]` 段，跟着
+ * `[Current user request]` 一起发给引擎，只作用于当前请求、不进对话历史，界面上
+ * 不出现任何东西。分类器选错了也只是让模型多看一眼无关能力。
+ *
+ * **与 pluginFilter 的分工（2026-10-04 起）**：本函数永远只点名、不动工具面；真实
+ * 的收窄由 `pluginFilter`（chat.send 的独立字段，只覆盖插件自有工具）承担，且同样
+ * 只在分类器点名（非空）时下发。二者是同一次分类器结果的两条腿 —— 前者让模型知道
+ * 往哪儿看，后者才真的把无关插件的工具摘掉；所以「点错」的代价不再只是多看一眼，
+ * 而是本轮那个插件的工具真的用不了（只在分类器给出明确指向时才会发生）。
+ */
+function buildRoutedPluginPrompt(plugins: readonly TurnPluginIndexEntry[]): string {
+  const lines: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of plugins) {
+    const id = typeof entry?.id === 'string' ? entry.id.trim() : '';
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const description = typeof entry?.description === 'string'
+      ? entry.description.replace(/\s+/g, ' ').trim().slice(0, CLASSIFY_ROUTED_PLUGIN_DESC_CHARS)
+      : '';
+    lines.push(description ? `- ${description}` : `- ${id}`);
+  }
+  if (!lines.length) return '';
+  return [
+    '## 本轮相关插件能力',
+    '',
+    '以下能力与本轮请求相关，请优先使用它们提供的工具（工具清单本身不受影响）：',
+    ...lines,
+  ].join('\n');
+}
+
 export function buildTurnCapabilityPrompt(input: TurnCapabilityPromptInput): string {
   const capabilities = resolveTurnCapabilities(input);
+  const routedPluginPrompt = input.routedPlugins?.length
+    ? buildRoutedPluginPrompt(input.routedPlugins)
+    : '';
   const sections = [
 // 无条件段：不参与 capability 判定，任何一轮都要注入（见 ASK_USER_INTERACTION_PROMPT 注释）。
     ASK_USER_INTERACTION_PROMPT,
@@ -345,6 +405,8 @@ export function buildTurnCapabilityPrompt(input: TurnCapabilityPromptInput): str
         case TurnCapability.CommandExecution: return COMMAND_EXECUTION_PROMPT;
       }
     }),
+    // 插件点名放最后：它是「注意力补充」，不该插在能力纪律前面打断阅读。
+    ...(routedPluginPrompt ? [routedPluginPrompt] : []),
   ];
 
   return sections.join('\n\n');

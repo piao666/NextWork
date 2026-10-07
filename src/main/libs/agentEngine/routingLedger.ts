@@ -17,6 +17,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { DirectClassification } from './directCoworkClassify';
+import type { IntentDimension } from './intentModelRouting';
 
 export type RoutingLedgerNullReason =
   | 'timeout'
@@ -58,6 +59,38 @@ export type RoutingLedgerEntry = {
     recentUserMessages: string[];
   };
   result: { category: string; complexity: string } | null;
+  /** Phase 3 (2026-10-01): 本轮升档按哪个榜单维度排序选出目标模型。
+   *  - 具体维度 = 分类成功且 category 命中映射表（这一轮「按任务类型选模型」生效）；
+   *  - `'general'` = 分类成功但 category 没有对应维度（chitchat / 未知 category /
+   *    short-anaphora-tier 的 'inherited:strong'）—— 参与了，但保持链序；
+   *  - 缺省 = 维度未参与（分类器 null / 超时）。
+   *  后两者必须能分开，否则「维度到底有没有在生效」在台账里查不出来。
+   *  **可选**：读取侧无运行时校验（直接 `as RoutingLedgerEntry`），历史行不含
+   *  此字段必须照常反序列化。 */
+  dimension?: IntentDimension;
+  /** Phase 2 只读期（2026-10-02）：分类器直选的技能 id（已在写入侧校验命中
+   *  本轮下发的索引；越界/非字符串一律记 null）。
+   *  **只读阶段它不生效** —— 这一轮真正启用的技能仍来自 two-stage，两者是否
+   *  一致要靠 `[SkillRoute][readonly]` 那条日志配对统计（台账写入点在技能 await
+   *  之前，这里拿不到 two-stage 结果，故不为此改动 append-only 时序）。
+   *  缺省 = 本轮没下发索引（非 auto / 技能路由门未开 / direct 通道）。
+   *  **引擎通道独有**：direct 通道没有技能路由、也不下发索引，故 main.ts 刻意
+   *  不写此字段 —— 不是「两处写入点漂移」，别照 dimension 的同步要求去补。
+   *  **可选**：读取侧无运行时校验（直接 `as RoutingLedgerEntry`），历史行不含
+   *  此字段必须照常反序列化。 */
+  skillId?: string | null;
+  /** Phase 4 只读期（2026-10-03）：分类器直选的插件 id（已在写入侧校验命中本轮
+   *  下发的索引；越界/非字符串/重复一律剔除，去重后最多 3 个）。
+   *  **2026-10-04 起已生效**（10-03 → 10-04 为只读期）：非空时由 adapter 下发给
+   *  引擎的 `pluginFilter`，真实收窄本轮插件工具面（只摘插件自有工具）；空数组
+   *  不下发（裁决「只在点名轮次收窄」，理由见 openclawRuntimeAdapter
+   *  chatSendParamsValue 处）。三个旧卡点的解法见同一处的 Phase 4 注释。
+   *  缺省 = 本轮没下发索引（分类器门未开：非 auto / 手选模型 / 超时前）。
+   *  **引擎通道独有**：direct 通道不下发插件索引，故 main.ts 刻意不写此字段 ——
+   *  与 skillId 同口径，不是「两处写入点漂移」。
+   *  **可选**：读取侧无运行时校验（直接 `as RoutingLedgerEntry`），历史行不含
+   *  此字段必须照常反序列化。 */
+  pluginIds?: string[];
   nullReason: RoutingLedgerNullReason | null;
   /** Classifier model actually used. */
   model: string;

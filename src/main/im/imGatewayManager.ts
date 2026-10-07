@@ -1790,11 +1790,23 @@ export class IMGatewayManager extends EventEmitter {
       // back once the handshake finishes — do not remove that call.
       const result = await client.request<WeixinQrLoginStartResult>(
         'web.login.start',
-        { force: true, timeoutMs: 300000, verbose: true },
+        // `channel` decides which web-login provider answers: with both the QQ
+        // and Weixin plugins installed the gateway now refuses to guess, and it
+        // uses this id to pick the plugin *and* the channel to stop/start
+        // around the handshake.
+        { channel: WEIXIN_OPENCLAW_CHANNEL, force: true, timeoutMs: 300000, verbose: true },
         // Client-side timer off, same reason as in weixinQrLoginWait: the
         // gateway already bounds this call via the `timeoutMs` param above.
         { timeoutMs: null },
       );
+      // A provider that answers without a usable payload would otherwise render
+      // an empty QR card with no way forward; fail like any other login error.
+      if (typeof result?.qrDataUrl !== 'string' || !result.qrDataUrl.trim()) {
+        throw new Error(result?.message || t('imWeixinQrInvalidResponse'));
+      }
+      if (typeof result.sessionKey !== 'string' || !result.sessionKey.trim()) {
+        throw new Error(t('imWeixinQrInvalidResponse'));
+      }
       console.log('[IMGatewayManager] Weixin QR login start result:', result.message);
       return result;
     } catch (err) {
@@ -1807,6 +1819,11 @@ export class IMGatewayManager extends EventEmitter {
         client,
         this.getConfig().weixin?.accountId?.trim() || undefined,
       );
+      // Our own payload validation already carries the exact user-facing copy;
+      // re-wrapping it would prepend the English "Failed to start" prefix.
+      if (err instanceof Error && err.message === t('imWeixinQrInvalidResponse')) {
+        return { message: err.message };
+      }
       return { message: `Failed to start Weixin login: ${String(err)}` };
     }
   }
@@ -1824,7 +1841,7 @@ export class IMGatewayManager extends EventEmitter {
         'web.login.wait',
         // OpenClaw's current web.login.wait schema has no sessionKey field, so
         // the QR flow still has to pass the plugin session key through accountId.
-        { timeoutMs: 480000, ...(sessionKey ? { accountId: sessionKey } : {}) },
+        { channel: WEIXIN_OPENCLAW_CHANNEL, timeoutMs: 480000, ...(sessionKey ? { accountId: sessionKey } : {}) },
         // 2026-09-29 14:10 本机实测：gateway 用 31191ms 才返回「已连接过此
         // OpenClaw，无需重复连接。」，而 client 的默认请求超时只有 30000ms ——
         // 客户端比引擎早 1.2 秒放弃，抛 GatewayClientRequestTimeoutError，前端

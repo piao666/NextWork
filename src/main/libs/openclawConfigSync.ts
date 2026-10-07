@@ -3,6 +3,7 @@ import { app } from 'electron';
 import fs from 'fs';
 import yaml from 'js-yaml';
 import path from 'path';
+import { isDeepStrictEqual } from 'util';
 
 import { AgentId, DefaultAgentProfile } from '../../shared/agent';
 import { NEXTWORK_IDENTITY_POLICY_PROMPT } from '../../shared/branding/identityPrompt';
@@ -89,6 +90,7 @@ import {
   hasRuntimeOpenClawExtension,
   resolveOpenClawExtensionPluginId,
 } from './openclawLocalExtensions';
+import { withManagedOpenClawModelPolicy, withoutOpenClawWriteMetadata } from './openclawManagedModelPolicy';
 import { ensureDefaultIdentity, getMainAgentWorkspacePath } from './openclawMemoryFile';
 import { resolveOpenClawCatalogModelMaxTokens } from './openclawModelCatalog';
 import { buildQQAccountConfig, OpenClawQQPlugin, QQ_APPROVALS_DISABLED } from './openclawQQConfig';
@@ -481,12 +483,14 @@ const resolveModelDisplayName = (modelId: string, userModelName?: string): strin
 const MANAGED_OWNER_ALLOW_FROM = [
   // Internal `chat.send` turns identify the sender as bare `gateway-client`.
   // Prefixing with `webchat:` does not round-trip through owner resolution,
-  // so owner-only tools like `cron` never become available.
+  // so owner-only tools like `automations` never become available.
   'gateway-client',
-  // Native IM channel senders use their platform user ID (e.g. telegram:xxx),
-  // which would not match 'gateway-client'. Use wildcard so all senders that
-  // pass the per-channel allowFrom gate are also recognised as owners.
-  '*',
+  // Deliberately no `'*'` entry. The engine strips wildcards out of
+  // `commands.ownerAllowFrom` before matching (`stripWildcardAllowFrom` in
+  // `src/auto-reply/command-auth.ts`), so a wildcard here never made channel
+  // senders owners — it only read as if it did. Channel sessions get
+  // scheduling through `cron.allowChannelScheduling` below instead, which is
+  // scoped to scheduling alone and never confers owner/operator authority.
 ];
 
 const MANAGED_WEB_SEARCH_TOOL = 'web_search';
@@ -1267,6 +1271,11 @@ type ProviderDescriptor = {
    * 优先级高于 modelDefaults.reasoning。
    */
   resolveModelReasoning?: (modelId: string, codingPlanEnabled: boolean) => boolean | undefined;
+  /**
+   * 开启 Coding Plan 时查询模型上限所用的 OpenClaw 目录 provider。
+   * 仅影响目录查询；模型仍写在 providerId 下，避免改动模型引用。
+   */
+  codingPlanCatalogProviderId?: string;
   modelDefaults?: Partial<{
     reasoning: boolean;
     cost: { input: number; output: number; cacheRead: number; cacheWrite: number };
@@ -1354,17 +1363,26 @@ const resolveModelMaxTokensForOpenClaw = (options: {
   modelId: string;
   sessionModelId: string;
   descriptor: ProviderDescriptor;
+  codingPlanEnabled: boolean;
   contextWindow?: number;
 }): number | undefined => {
+  const catalogProviderId = options.codingPlanEnabled
+    ? options.descriptor.codingPlanCatalogProviderId ?? options.descriptor.providerId
+    : options.descriptor.providerId;
   const catalogMaxTokens = options.api === OpenClawApiConst.AnthropicMessages
     ? resolveCatalogModelMaxTokens(
-      options.descriptor.providerId,
+      catalogProviderId,
       options.modelId,
       options.sessionModelId,
     )
     : undefined;
+  // Catalog rows only raise the default: placeholder rows such as
+  // volcengine-plan/ark-code-latest (4096) sit below what we already send.
+  const raisedCatalogMaxTokens = catalogMaxTokens === undefined
+    ? undefined
+    : Math.max(catalogMaxTokens, OPENCLAW_DEFAULT_MODEL_MAX_TOKENS);
   const rawMaxTokens = options.maxTokens
-    ?? catalogMaxTokens
+    ?? raisedCatalogMaxTokens
     ?? options.descriptor.modelDefaults?.maxTokens
     ?? (
       options.api === OpenClawApiConst.AnthropicMessages
@@ -1481,6 +1499,7 @@ const PROVIDER_REGISTRY: Record<string, ProviderDescriptor> = {
     providerId: OpenClawProviderId.Volcengine,
     resolveApi: ({ apiType, baseURL }) => mapApiTypeToOpenClawApi(apiType, undefined, baseURL),
     normalizeBaseUrl: stripChatCompletionsSuffix,
+    codingPlanCatalogProviderId: OpenClawProviderId.VolcenginePlan,
   },
 
   [ProviderName.Minimax]: {
@@ -1730,6 +1749,7 @@ export const buildProviderSelection = (options: {
     modelId: options.modelId,
     sessionModelId,
     descriptor,
+    codingPlanEnabled: !!options.codingPlanEnabled,
     contextWindow,
   });
   const request = shouldUseEnvProxyForProviderBaseUrl(baseUrl)
@@ -2369,6 +2389,37 @@ const buildManagedBrowserProxyExtraArgs = (browserWebAccess: BrowserWebAccessCon
   return proxyUrl ? [`${CHROME_PROXY_SERVER_ARG_PREFIX}${proxyUrl}`] : [];
 };
 
+// Route Feishu instances by the *same* account slots that sync() writes.
+// Filtering secrets by appSecret would drop an instance whose secret is not filled in yet
+// and shift every later account's secret up by one slot (secret of A lands on B).
+const getSyncedFeishuInstances = (instances: FeishuInstanceConfig[]): FeishuInstanceConfig[] => (
+  instances.filter(instance => instance.enabled && instance.appId)
+);
+
+// DingTalk/QQ/WeCom/POPO share Feishu's two-field split: a primary credential
+// decides whether the account exists, and a separate secret is injected through
+// env. Both sides must select with the *primary* field, otherwise the secret
+// side can drop an instance whose secret is not filled in yet and shift every
+// later account's secret up by one slot (secret of A lands on B). Telegram and
+// Discord carry no such split — their botToken is both the key and the secret.
+const getSyncedDingTalkInstances = (
+  instances: DingTalkInstanceConfig[],
+): DingTalkInstanceConfig[] => (
+  instances.filter(instance => instance.enabled && instance.clientId)
+);
+
+const getSyncedQQInstances = (instances: QQInstanceConfig[]): QQInstanceConfig[] => (
+  instances.filter(instance => instance.enabled && instance.appId)
+);
+
+const getSyncedWecomInstances = (instances: WecomInstanceConfig[]): WecomInstanceConfig[] => (
+  instances.filter(instance => instance.enabled && instance.botId)
+);
+
+const getSyncedPopoInstances = (instances: PopoInstanceConfig[]): PopoInstanceConfig[] => (
+  instances.filter(instance => instance.enabled && instance.appKey)
+);
+
 type OpenClawConfigSyncDeps = {
   engineManager: OpenClawEngineManager;
   getCoworkConfig: () => CoworkConfig;
@@ -2486,9 +2537,18 @@ export class OpenClawConfigSync {
     } catch {
       // Engine manager may not be fully initialised (e.g. in tests).
     }
+    // Preserve every other meta field: OpenClaw stores `meta.migrations`
+    // (e.g. modelPolicyAllowlist) there, and dropping it makes the runtime treat
+    // the legacy `agents.defaults.models` map as a live allowlist again on every
+    // start — the runtime re-materializes the policy, we drop it, and the config
+    // flip-flops.  `lastTouchedAt` is retired in v2026.8.1 (machine state), so it
+    // is dropped rather than carried back in.
+    const meta = { ...asConfigRecord(config.meta) };
+    delete meta.lastTouchedAt;
     return {
       ...config,
       meta: {
+        ...meta,
         ...(version ? { lastTouchedVersion: version } : {}),
       },
     };
@@ -3009,8 +3069,13 @@ export class OpenClawConfigSync {
     // See: openclaw/openclaw#58678, #33310, #61613
     let existingGateway: Record<string, unknown> = {};
     let existingPlugins: Record<string, unknown> = {};
+    // Kept whole (not just gateway/plugins) so the rebuilt config can carry the
+    // runtime-owned `modelPolicy` + `meta.migrations` forward instead of
+    // resetting them on every sync.
+    let existingConfig: Record<string, unknown> = {};
     try {
       const existing = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+      existingConfig = asConfigRecord(existing) ?? {};
       existingGateway = (existing.gateway ?? {}) as Record<string, unknown>;
       // Filtered: plugin-index-managed keys (e.g. `installs`) must never be
       // preserved back into the file — they poison config.set hot delivery.
@@ -3063,7 +3128,7 @@ export class OpenClawConfigSync {
       `[OpenClawConfigSync] agents.defaults.imageModel = ${imageModelRef ?? '(未配置)'}`,
     );
 
-    const managedConfig: Record<string, unknown> = {
+    let managedConfig: Record<string, unknown> = {
       gateway: {
         // Preserve ALL existing gateway fields so runtime-seeded values
         // survive config rewrites.  Our managed fields below override
@@ -3197,6 +3262,11 @@ export class OpenClawConfigSync {
       },
       cron: {
         enabled: true,
+        // A channel-admitted sender is not an owner (see MANAGED_OWNER_ALLOW_FROM
+        // above), so without this the scheduler tool stays hidden in every IM
+        // conversation. The engine admits such turns for scheduling only and
+        // never hands them owner/operator authority.
+        allowChannelScheduling: true,
         ...(this.usesOpenClaw831ConfigSchema() ? {} : { skipMissedJobs: coworkConfig.skipMissedJobs === true }),
         sessionRetention: '7d',
       },
@@ -3622,7 +3692,7 @@ export class OpenClawConfigSync {
     }
 
     // Sync Feishu OpenClaw channel config (via @larksuite/openclaw-lark) — multi-instance via accounts
-    const enabledFeishuInstances = feishuInstances.filter(i => i.enabled && i.appId);
+    const enabledFeishuInstances = getSyncedFeishuInstances(feishuInstances);
     if (enabledFeishuInstances.length > 0) {
       const buildFeishuAccountConfig = (
         inst: (typeof enabledFeishuInstances)[0],
@@ -3673,7 +3743,7 @@ export class OpenClawConfigSync {
     }
 
     // Sync DingTalk OpenClaw channel config (via dingtalk-connector plugin) — multi-instance via accounts
-    const enabledDingTalkInstances = dingTalkInstances.filter(i => i.enabled && i.clientId);
+    const enabledDingTalkInstances = getSyncedDingTalkInstances(dingTalkInstances);
     if (enabledDingTalkInstances.length > 0) {
       const buildDingTalkAccountConfig = (
         inst: (typeof enabledDingTalkInstances)[0],
@@ -3713,7 +3783,7 @@ export class OpenClawConfigSync {
     }
 
     // Tencent QQBot 2.0 separates open chat access from native approvals.
-    const enabledQQInstances = qqInstances.filter(i => i.enabled && i.appId);
+    const enabledQQInstances = getSyncedQQInstances(qqInstances);
     if (enabledQQInstances.length > 0) {
       // All instances go into `accounts` dict
       const accounts: Record<string, unknown> = {};
@@ -3731,7 +3801,7 @@ export class OpenClawConfigSync {
     }
 
     // Sync WeCom OpenClaw channel config (via wecom-openclaw-plugin) — multi-instance via accounts
-    const enabledWecomInstances = wecomInstances.filter(i => i.enabled && i.botId);
+    const enabledWecomInstances = getSyncedWecomInstances(wecomInstances);
     if (enabledWecomInstances.length > 0) {
       const accounts: Record<string, unknown> = {};
       for (let idx = 0; idx < enabledWecomInstances.length; idx++) {
@@ -3764,7 +3834,7 @@ export class OpenClawConfigSync {
     }
 
     // Sync POPO OpenClaw channel config (via moltbot-popo plugin) — multi-instance via accounts
-    const enabledPopoInstances = popoInstances.filter(i => i.enabled && i.appKey);
+    const enabledPopoInstances = getSyncedPopoInstances(popoInstances);
     if (enabledPopoInstances.length > 0) {
       const popoAccounts: Record<string, unknown> = {};
       for (let idx = 0; idx < enabledPopoInstances.length; idx++) {
@@ -3974,6 +4044,13 @@ export class OpenClawConfigSync {
     // _agentBinding into channel configs because OpenClaw plugins using
     // additionalProperties:false reject the extra field and crash.
 
+    // `agents.defaults` above is rebuilt from scratch, so the runtime-owned
+    // model policy and its `meta.migrations` marker would be dropped here.
+    // Carry the previous state forward instead: an unmarked config makes the
+    // runtime re-treat `agents.defaults.models` as a live allowlist on every
+    // start, silently relaxing an authored policy.
+    managedConfig = withManagedOpenClawModelPolicy(managedConfig, existingConfig);
+
     const nextContent = `${JSON.stringify(managedConfig, null, 2)}\n`;
     console.log('[OpenClawConfigSync] sync() managedConfig key fields:', {
       providers: (managedConfig.models as Record<string, unknown>)?.providers,
@@ -3988,16 +4065,14 @@ export class OpenClawConfigSync {
       currentContent = '';
     }
 
-    // Compare ignoring `meta` — it contains timestamps that change on every
-    // write and should not trigger a gateway restart.
+    // OpenClaw may reorder object keys during config writes. Compare values,
+    // retaining array order and migration markers, but ignoring write provenance.
     const configChanged = (() => {
       if (!currentContent) return true;
       try {
-        const cur = JSON.parse(currentContent);
-        delete cur.meta;
-        const nxt = JSON.parse(nextContent);
-        delete nxt.meta;
-        return JSON.stringify(cur) !== JSON.stringify(nxt);
+        const cur = withoutOpenClawWriteMetadata(JSON.parse(currentContent));
+        const nxt = withoutOpenClawWriteMetadata(JSON.parse(nextContent));
+        return !isDeepStrictEqual(cur, nxt);
       } catch {
         return currentContent !== nextContent;
       }
@@ -4021,8 +4096,8 @@ export class OpenClawConfigSync {
     if (configChanged) {
       // Diagnostic: diff gateway and plugins sections to identify what triggers OpenClaw restart
       try {
-        const currentObj = currentContent ? JSON.parse(currentContent) : {};
-        const nextObj = JSON.parse(nextContent);
+        const currentObj = withoutOpenClawWriteMetadata(currentContent ? JSON.parse(currentContent) : {});
+        const nextObj = withoutOpenClawWriteMetadata(JSON.parse(nextContent));
         const curGw = JSON.stringify(currentObj.gateway ?? {});
         const nxtGw = JSON.stringify(nextObj.gateway ?? {});
         const curPl = JSON.stringify(currentObj.plugins ?? {});
@@ -4038,16 +4113,15 @@ export class OpenClawConfigSync {
         }
         if (curPl !== nxtPl) {
           console.log(`${gwDiagTs()} plugins DIFF:`);
-          console.log(`${gwDiagTs()} old plugin entry keys:`, Object.keys((currentObj.plugins?.entries) ?? {}).sort().join(','));
-          console.log(`${gwDiagTs()} new plugin entry keys:`, Object.keys((nextObj.plugins?.entries) ?? {}).sort().join(','));
+          console.log(`${gwDiagTs()} old plugin entry keys:`, Object.keys(asConfigRecord(asConfigRecord(currentObj.plugins)?.entries) ?? {}).sort().join(','));
+          console.log(`${gwDiagTs()} new plugin entry keys:`, Object.keys(asConfigRecord(asConfigRecord(nextObj.plugins)?.entries) ?? {}).sort().join(','));
         } else {
           console.log(`${gwDiagTs()} plugins section UNCHANGED`);
         }
         // Check which top-level keys actually changed
         const allKeys = new Set([...Object.keys(currentObj), ...Object.keys(nextObj)]);
         changedTopLevelKeys = [...allKeys].filter(k => {
-          if (k === 'meta') return false;
-          return JSON.stringify(currentObj[k]) !== JSON.stringify(nextObj[k]);
+          return !isDeepStrictEqual(currentObj[k], nextObj[k]);
         });
         console.log(`${gwDiagTs()} top-level changed keys:`, changedTopLevelKeys.join(',') || '(none)');
       } catch { /* ignore parse errors in diag */ }
@@ -4150,9 +4224,10 @@ export class OpenClawConfigSync {
       }
     }
 
-    // Feishu — per-instance secrets (must match sync() indexing: enabled instances only)
+    // Preserve the same account slots as sync(), including incomplete credentials.
+    // Skipping an empty secret would assign the next account's secret to this one.
     const feishuInstances = this.getFeishuInstances();
-    const enabledFeishu = feishuInstances.filter(i => i.enabled && i.appSecret);
+    const enabledFeishu = getSyncedFeishuInstances(feishuInstances);
     for (let idx = 0; idx < enabledFeishu.length; idx++) {
       if (idx === 0) {
         env.LOBSTER_FEISHU_APP_SECRET = enabledFeishu[idx].appSecret;
@@ -4161,9 +4236,12 @@ export class OpenClawConfigSync {
       }
     }
 
-    // DingTalk — per-instance secrets (must match sync() indexing: enabled instances only)
+    // DingTalk — per-instance secrets. Slot them by the same predicate sync()
+    // uses to create the accounts (clientId, the primary credential), never by
+    // clientSecret: an instance whose secret is not filled in yet would drop out
+    // here and shift every later account's secret up by one slot.
     const dingTalkInstances = this.getDingTalkInstances();
-    const enabledDingTalk = dingTalkInstances.filter(i => i.enabled && i.clientSecret);
+    const enabledDingTalk = getSyncedDingTalkInstances(dingTalkInstances);
     for (let idx = 0; idx < enabledDingTalk.length; idx++) {
       if (idx === 0) {
         env.LOBSTER_DINGTALK_CLIENT_SECRET = enabledDingTalk[idx].clientSecret;
@@ -4177,9 +4255,10 @@ export class OpenClawConfigSync {
       env.LOBSTER_DINGTALK_GW_TOKEN = gatewayToken;
     }
 
-    // QQ — per-instance secrets (must match sync() indexing: enabled instances only)
+    // QQ — per-instance secrets. Match sync()'s account slots (appId), not
+    // appSecret — see the DingTalk note above for why.
     const qqInstances = this.getQQInstances();
-    const enabledQQ = qqInstances.filter(i => i.enabled && i.appSecret);
+    const enabledQQ = getSyncedQQInstances(qqInstances);
     for (let idx = 0; idx < enabledQQ.length; idx++) {
       if (idx === 0) {
         env.LOBSTER_QQ_CLIENT_SECRET = enabledQQ[idx].appSecret;
@@ -4188,9 +4267,10 @@ export class OpenClawConfigSync {
       }
     }
 
-    // WeCom — per-instance secrets (must match sync() indexing: enabled instances only)
+    // WeCom — per-instance secrets. Match sync()'s account slots (botId), not
+    // secret — see the DingTalk note above for why.
     const wecomInstances = this.getWecomInstances();
-    const enabledWecom = wecomInstances.filter(i => i.enabled && i.secret);
+    const enabledWecom = getSyncedWecomInstances(wecomInstances);
     for (let idx = 0; idx < enabledWecom.length; idx++) {
       if (idx === 0) {
         env.LOBSTER_WECOM_SECRET = enabledWecom[idx].secret;
@@ -4199,8 +4279,9 @@ export class OpenClawConfigSync {
       }
     }
 
-    // POPO — per-instance secrets (must match sync() indexing: enabled instances only)
-    const enabledPopo = this.getPopoInstances().filter(i => i.enabled && i.appSecret);
+    // POPO — per-instance secrets. Match sync()'s account slots (appKey), not
+    // appSecret — see the DingTalk note above for why.
+    const enabledPopo = getSyncedPopoInstances(this.getPopoInstances());
     for (let idx = 0; idx < enabledPopo.length; idx++) {
       if (idx === 0) {
         env.LOBSTER_POPO_APP_SECRET = enabledPopo[idx].appSecret;
@@ -5067,17 +5148,23 @@ export class OpenClawConfigSync {
       }
     }
 
+    const agentDefaults = asConfigRecord(asConfigRecord(mergedConfig.agents)?.defaults);
+    // Recover a previously generated invalid model policy even while provider
+    // credentials are unavailable; startup migration still validates this config.
+    // Do not mark fresh, not-yet-configured installations as already migrated.
+    if (asConfigRecord(agentDefaults?.modelPolicy)) {
+      mergedConfig = withManagedOpenClawModelPolicy(mergedConfig, mergedConfig);
+    }
+
     const nextContent = `${JSON.stringify(mergedConfig, null, 2)}\n`;
 
-    // Compare ignoring `meta` timestamps to avoid unnecessary writes.
+    // Preserve migration semantics while ignoring write provenance.
     const unchanged = (() => {
       if (!currentContent) return false;
       try {
-        const cur = JSON.parse(currentContent);
-        delete cur.meta;
-        const nxt = JSON.parse(nextContent);
-        delete nxt.meta;
-        return JSON.stringify(cur) === JSON.stringify(nxt);
+        const cur = withoutOpenClawWriteMetadata(JSON.parse(currentContent));
+        const nxt = withoutOpenClawWriteMetadata(JSON.parse(nextContent));
+        return isDeepStrictEqual(cur, nxt);
       } catch {
         return currentContent === nextContent;
       }

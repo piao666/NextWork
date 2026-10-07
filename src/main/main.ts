@@ -135,6 +135,7 @@ import {
   HtmlShareStatus,
   type HtmlShareStatus as HtmlShareStatusValue,
 } from '../shared/htmlShare/constants';
+import { IMPairingIpc } from '../shared/im/pairing';
 import type {
   InstalledKitRecord,
   KitReference,
@@ -209,8 +210,8 @@ import { setLanguage, t } from './i18n';
 import { IMGatewayConfig, IMGatewayManager } from './im';
 import {
   approvePairingCode,
+  IMPairingError,
   listPairingRequests,
-  readAllowFromStore,
   rejectPairingRequest,
 } from './im/imPairingStore';
 import { pollNimQrLogin, startNimQrLogin } from './im/nimQrLoginService';
@@ -278,6 +279,7 @@ import {
 import {
   isAutoFailoverEnabled,
   isRetiredServerModelRef,
+  isStrongTierUpgradeAllowed,
   normalizeModelIdForFailover,
   resolveNextAutoFailoverModel,
   resolveStrongTierModel,
@@ -305,6 +307,12 @@ import {
 } from './libs/agentEngine/directCoworkStream';
 import { recordGatewayConnectionEvent } from './libs/agentEngine/gatewayConnectionDiagnostics';
 import {
+  DIMENSION_LABEL,
+  describeModelDimensionScore,
+  resolveDimensionForClassification,
+  type IntentDimension,
+} from './libs/agentEngine/intentModelRouting';
+import {
   appendRoutingLedgerEntry,
   classifyNullReason,
   initRoutingLedger,
@@ -317,6 +325,7 @@ import {
   quitAppWithoutConfirmation,
   showAppQuitConfirmation,
 } from './libs/appQuitConfirmation';
+import { hideAppWindowsForQuit } from './libs/appQuitWindows';
 import { AppUpdateCoordinator, INSTALLATION_UUID_KEY } from './libs/appUpdateCoordinator';
 import { AuthCallbackRouter } from './libs/authCallbackRouter';
 import {
@@ -488,6 +497,7 @@ import {
   OpenClawConfigImpactReason,
   removeImpactDecisionReasons,
 } from './libs/openclawConfigImpact';
+import { ConfigWorkloadState } from './libs/openclawConfigObservation';
 import { buildProviderSelection, OpenClawConfigSync } from './libs/openclawConfigSync';
 import {
   isHardRestartInFlight,
@@ -595,7 +605,7 @@ import {
   saveOpenClawSessionPolicyConfig,
 } from './openclawSessionPolicy/store';
 import { registerVoiceInputPermissionHandler } from './permissions/voiceInputPermission';
-import { isHiddenUserPluginId } from './plugins/pluginManager';
+import { isHiddenUserPluginId, PluginManager } from './plugins/pluginManager';
 import { type OpenClawSkillStatusEntry, SkillManager } from './skills/skillManager';
 import { getSkillServiceManager } from './skills/skillServices';
 import {
@@ -3328,6 +3338,44 @@ const hasActiveGatewayWorkloads = (): boolean => {
   return false;
 };
 
+/**
+ * Extra workload evidence for the automatic config-restart gate.
+ *
+ * The IM tracker is added on top of the existing ActiveTurn/cron condition,
+ * never replacing it: a native IM run is announced by `sessions.changed` and
+ * does not register an ActiveTurn, so `hasActiveSessions()` alone called a
+ * mid-flight WeChat/DingTalk turn "idle" and let a config restart interrupt it.
+ *
+ * Uses this fork's `getCronJobService` rather than upstream's `peekCronJobService`
+ * accessor: ours throws before init and the catch below already covers that, so
+ * a separate non-throwing peek helper would add nothing. (Upstream b9f03477a;
+ * its `writeConfigDiagnostic` / `observeConfigRecovery` logging is intentionally
+ * not ported — this fork has no consumer for it.)
+ */
+const getConfigRestartWorkloads = () => {
+  const runtime = openClawRuntimeAdapter?.getConfigRestartWorkloadSnapshot();
+  let cronBusy: boolean | null = null;
+  try {
+    cronBusy = getCronJobService()?.hasRunningJobs() ?? null;
+  } catch {
+    // CronJobService may not be initialized yet.
+  }
+  const state = runtime?.state === ConfigWorkloadState.Busy || cronBusy === true
+    ? ConfigWorkloadState.Busy
+    : !runtime || runtime.state === ConfigWorkloadState.Unknown || cronBusy === null
+      ? ConfigWorkloadState.Unknown
+      : ConfigWorkloadState.Idle;
+  return { state, runtime, cronBusy };
+};
+
+/**
+ * `Unknown` (no client, no poll yet, a probe that failed) never blocks a
+ * restart: only positively observed work does. So adding the IM signal can only
+ * make the gate more conservative, never more eager.
+ */
+const hasActiveConfigRestartWorkloads = (): boolean =>
+  getConfigRestartWorkloads().state === ConfigWorkloadState.Busy;
+
 const clearDeferredRestart = () => {
   if (deferredRestartTimer) {
     clearInterval(deferredRestartTimer);
@@ -3499,7 +3547,11 @@ const retryFallbackConfigDeliveryOverRpc = async (reason: string): Promise<boole
     // The restart below is already the fallback; never arm a second one.
     scheduleDeferredRestart: () => {},
   });
-  return delivery.mode === OpenClawConfigDeliveryMode.Rpc;
+  // `Applied` (upstream 0b9842a13) also means the on-disk config is already in
+  // effect — the gateway confirmed it by snapshot — so the restart this recheck
+  // exists to avoid is equally moot and must not be scheduled.
+  return delivery.mode === OpenClawConfigDeliveryMode.Rpc
+    || delivery.mode === OpenClawConfigDeliveryMode.Applied;
 };
 
 const executeDeferredGatewayRestart = async (reason: string) => {
@@ -3573,7 +3625,7 @@ const scheduleDeferredGatewayRestart = (reason: string) => {
   );
   deferredRestartReason = reason;
   deferredRestartTimer = setInterval(() => {
-    if (!hasActiveGatewayWorkloads()) {
+    if (!hasActiveConfigRestartWorkloads()) {
       void executeDeferredGatewayRestart(reason);
     }
   }, DEFERRED_RESTART_POLL_MS);
@@ -3799,7 +3851,7 @@ const _syncOpenClawConfigImpl = async (
     };
   }
 
-  if (hasActiveGatewayWorkloads()) {
+  if (hasActiveConfigRestartWorkloads()) {
     console.log(`${D()} ──── RESTART DEFERRED (active workloads). reason=${options.reason}`);
     scheduleDeferredGatewayRestart(options.reason);
     return {
@@ -4547,6 +4599,14 @@ const getCoworkEngineRouter = () => {
           // This keeps automatic routing aware of OpenClaw-only skills as
           // well as local, user-installed, and marketplace skills.
           getEnabledSkillIndex: () => getSkillManager().getSkillCatalogIndexEntries(),
+          // Phase 4 只读期（2026-10-03）：与技能索引同批下发给分类器的插件目录。
+          // 实例**必须复用** —— listPluginIndexSync 的 5 秒缓存是实例级的，每次现
+          // new 一个 PluginManager 会让缓存永不命中，退化成每轮对每个插件各做一次
+          // fs.readFileSync。闭包捕获一个实例即可（构造本身只是存下 store 引用）。
+          getEnabledPluginIndex: (() => {
+            let manager: PluginManager | null = null;
+            return () => (manager ??= new PluginManager(getCoworkStore())).listPluginIndexSync();
+          })(),
           resolveSkillFilterKeys: skillIds => getSkillManager().resolveSkillKeys(skillIds),
           getSkillCatalogEntryCount: () => getSkillManager().getSkillCatalogEntryCount(),
           getSkillCatalogSkillKeys: () => getSkillManager().getSkillCatalogSkillKeys(),
@@ -4637,7 +4697,7 @@ const getDesktopNotificationManager = (): DesktopNotificationManager => {
         flushOpenSessionFromNotification();
       },
       updateTrayReminder: (count: number, onClick?: () => void) => {
-        updateTrayReminder(() => mainWindow, { count, onClick });
+        updateTrayReminder(() => isQuitting ? null : mainWindow, { count, onClick });
       },
     });
   }
@@ -5133,6 +5193,8 @@ const flushOpenSessionFromNotification = (): void => {
 };
 
 const focusMainWindowForReason = (reason: string): void => {
+  // 退出流程里窗口可能已经在收尾，此时重建窗口会把用户已经看不见的界面又拉回来。
+  if (isQuitting) return;
   const targetWindow = mainWindow && !mainWindow.isDestroyed()
     ? mainWindow
     : ensureMainWindowForReason?.(reason) ?? null;
@@ -6208,7 +6270,7 @@ if (!gotTheLock) {
   let pendingShowOnFirstFrame = false;
 
   const focusMainWindow = (reason: string) => {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (isQuitting || !mainWindow || mainWindow.isDestroyed()) return;
     try {
       if (!mainWindow.isVisible() && !hasRenderedFirstFrame) {
         pendingShowOnFirstFrame = true;
@@ -12474,7 +12536,18 @@ if (sessionAgentId !== 'main') {
       // deepseek-v4-pro-0813 measured gateway ttft 2.71s (vs flash 1.59s),
       // qwen3.7-max 9.0s / glm-5 14.8s disqualified; g-5.5 was faster (1.88s)
       // but is GPT-5.5 (overseas) and stays excluded.
-      const strongTierModel = resolveStrongTierModel(getAutoFailoverAvailableModelIds());
+      // Phase 3 (2026-10-01): 与引擎侧同构 —— category 换出的榜单维度决定升到哪个
+      // 强档模型。classification 为 null（分类器没出结果 / 超时）时维度为 null，
+      // 强链走恒等分支，与本改动之前逐字相同。direct 通道没有 vision 路由，所以
+      // 不需要引擎侧那个 visionOverride 例外。
+      const directDimension: IntentDimension | null = resolveDimensionForClassification(classification);
+      // 清单快照取一次，两个用途共用：目录过滤 + 方向闸的「current 已被下架」判定
+      // （下架即放行换掉，见 isStrongTierUpgradeAllowed 2026-10-02 补的分支）。
+      const directAvailableModelIds = getAutoFailoverAvailableModelIds();
+      const strongTierModel = resolveStrongTierModel(
+        directAvailableModelIds,
+        directDimension,
+      );
       let turnModelId = modelId;
       const requestModelOverride = request.modelOverride?.trim() || '';
       const agentDefaultModelRef = getAgentManager()
@@ -12511,16 +12584,27 @@ if (sessionAgentId !== 'main') {
           wantsStrongTierForTurn
           && !!strongTierModel
           && modelId !== strongTierModel
+          // 与引擎侧同一道方向闸：只在换到一个**位次更靠前**的强档候选时才升。
+          // 位次口径随 directDimension 走（2026-10-02 修正）：目标取自维度重排链，
+          // 闸就在同一条链上比 —— 用原链位次会让「基线落在强链靠前的会话」把
+          // 所有维度升档永久拦死（见 coworkAutoFailover.isStrongTierUpgradeAllowed
+          // 的实测证据）。
+          && isStrongTierUpgradeAllowed(modelId, strongTierModel, directDimension, directAvailableModelIds)
         ) {
           turnModelId = strongTierModel;
           directRouteUpgraded = true;
           if (nullTierFallback) directRouteVia = 'null-fallback';
           else if (!wantsStrongTier) directRouteVia = 'long-task-shape';
+          const directDimensionTrace = directDimension && directDimension !== 'general'
+            ? ` dim=${directDimension}/${DIMENSION_LABEL[directDimension]}`
+              + ` target=${describeModelDimensionScore(strongTierModel, directDimension)}`
+            : (directDimension === 'general' ? ' dim=general(链序)' : ' dim=none');
           console.log(
             `[CoworkDirect] route #${requestId} session=${sessionId} ` +
             `${wantsStrongTier ? classification?.complexity : 'null'}${nullTierFallback ? ' nullFallback→strong' : ''}` +
             (longTaskShapeHit && !wantsStrongTier ? ` hardRule=${directRouteVia}` : '') +
-            ` → strong tier ${strongTierModel}`,
+            ` → strong tier ${strongTierModel}` +
+            directDimensionTrace,
           );
         }
       }
@@ -12547,6 +12631,9 @@ if (sessionAgentId !== 'main') {
           result: classification
             ? { category: classification.category, complexity: classification.complexity }
             : null,
+          // Phase 3：与引擎侧台账同字段同语义（缺省 = 维度未参与；'general' =
+          // 参与了但 category 无对应维度）。两处写入点必须同步。
+          dimension: directDimension ?? undefined,
           nullReason: classifyNullReason(classification, classifyTookMs, classifyTimeoutMs),
           // Ledger records the classifier that actually produced the verdict
           // (the winning race leg); an all-null race keeps the primary —
@@ -15010,53 +15097,50 @@ if (sessionAgentId !== 'main') {
 
   // ---- Pairing IPC handlers ----
 
-  ipcMain.handle('im:pairing:list', async (_event, platform: string) => {
+  ipcMain.handle(IMPairingIpc.List, async (_event, platform: string, accountId?: string) => {
     try {
-      const stateDir = getOpenClawEngineManager().getStateDir();
-      const requests = listPairingRequests(platform, stateDir);
-      const allowFrom = readAllowFromStore(platform, stateDir);
-      return { success: true, requests, allowFrom };
+      const result = await listPairingRequests(openClawRuntimeAdapter?.getGatewayClient() ?? null, platform, accountId);
+      return { success: true, ...result };
     } catch (error) {
+      console.error('[IMPairing] Failed to list requests:', error);
       return {
         success: false,
         requests: [],
+        accounts: [],
         allowFrom: [],
-        error: error instanceof Error ? error.message : 'Failed to list pairing requests',
+        error: t(error instanceof IMPairingError ? error.code : 'imPairingOperationFailed', {
+          error: error instanceof Error ? error.message : String(error),
+        }),
       };
     }
   });
 
-  ipcMain.handle('im:pairing:approve', async (_event, platform: string, code: string) => {
+  ipcMain.handle(IMPairingIpc.Approve, async (_event, platform: string, code: string, accountId?: string) => {
     try {
-      const stateDir = getOpenClawEngineManager().getStateDir();
-      const approved = approvePairingCode(platform, code, stateDir);
-      if (!approved) {
-        return { success: false, error: 'Pairing code not found or expired' };
-      }
-      await syncOpenClawConfig({
-        reason: `im-pairing-approval:${platform}`,
-      });
+      await approvePairingCode(openClawRuntimeAdapter?.getGatewayClient() ?? null, platform, code, accountId);
       return { success: true };
     } catch (error) {
+      console.error('[IMPairing] Failed to approve request:', error);
       return {
         success: false,
-        error: error instanceof Error ? error.message : 'Failed to approve pairing code',
+        error: t(error instanceof IMPairingError ? error.code : 'imPairingOperationFailed', {
+          error: error instanceof Error ? error.message : String(error),
+        }),
       };
     }
   });
 
-  ipcMain.handle('im:pairing:reject', async (_event, platform: string, code: string) => {
+  ipcMain.handle(IMPairingIpc.Reject, async (_event, platform: string, code: string, accountId?: string) => {
     try {
-      const stateDir = getOpenClawEngineManager().getStateDir();
-      const rejected = rejectPairingRequest(platform, code, stateDir);
-      if (!rejected) {
-        return { success: false, error: 'Pairing code not found or expired' };
-      }
+      await rejectPairingRequest(openClawRuntimeAdapter?.getGatewayClient() ?? null, platform, code, accountId);
       return { success: true };
     } catch (error) {
+      console.error('[IMPairing] Failed to dismiss request:', error);
       return {
         success: false,
-        error: error instanceof Error ? error.message : 'Failed to reject pairing request',
+        error: t(error instanceof IMPairingError ? error.code : 'imPairingOperationFailed', {
+          error: error instanceof Error ? error.message : String(error),
+        }),
       };
     }
   });
@@ -17118,6 +17202,8 @@ if (sessionAgentId !== 'main') {
 
   // 创建主窗口
   const createWindow = () => {
+    // 退出中不再创建：清理流程已经 hide 掉所有窗口，新建会把界面又弹回来。
+    if (isQuitting) return;
     // 如果窗口已经存在，就不再创建新窗口
     if (mainWindow && !mainWindow.isDestroyed()) {
       if (mainWindow.isMinimized()) mainWindow.restore();
@@ -17296,7 +17382,7 @@ if (sessionAgentId !== 'main') {
     // "应用没打开"。开机自启保持仅托盘,不弹窗。
     const SHOW_FALLBACK_DELAY_MS = 10_000;
     const showFallbackTimer = setTimeout(() => {
-      if (!mainWindow || mainWindow.isDestroyed()) return;
+      if (isQuitting || !mainWindow || mainWindow.isDestroyed()) return;
       if (mainWindow.isVisible() || hasRenderedFirstFrame) return;
       if (isAutoLaunched()) return;
       console.warn(
@@ -17309,7 +17395,7 @@ if (sessionAgentId !== 'main') {
     let hasOpenedDevelopmentTools = false;
     const developmentLoadRecovery: DevelopmentMainWindowLoadRecovery | null = isDev
       ? createDevelopmentMainWindowLoadRecovery({
-          isTargetAvailable: () => !createdMainWindow.isDestroyed(),
+          isTargetAvailable: () => !isQuitting && !createdMainWindow.isDestroyed(),
           loadDevelopmentUrl: () => createdMainWindow.loadURL(
             withInitialThemeQuery(DEV_SERVER_URL, getInitialTheme()),
           ),
@@ -17540,6 +17626,9 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     // 下方 pendingShowOnFirstFrame 排队再显示，打开瞬间即是对话界面数据。
     // 开机自启仍不弹窗，仅托盘。
     mainWindow.once('ready-to-show', () => {
+      // 退出流程里首帧可能刚好赶在 hide 之后到达：再排一次显示会把已经藏掉的
+      // 窗口放回来，托盘与 cron 轮询也没必要再起。
+      if (isQuitting) return;
       if (!isAutoLaunched()) {
         pendingShowOnFirstFrame = true;
       }
@@ -17550,7 +17639,7 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       // 挂上 Electron 内置的英文默认菜单（Electron/File/Edit/View/Window）。
       applyMacAppMenu({ productName: PRODUCT_NAME, isDev });
       // 窗口就绪后创建系统托盘
-      createTray(() => mainWindow);
+      createTray(() => isQuitting ? null : mainWindow);
 
       // Start cron polling after the window is ready.
       (async () => {
@@ -17587,6 +17676,7 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
   };
 
   ensureMainWindowForReason = (reason: string): BrowserWindow | null => {
+    if (isQuitting) return null;
     if (mainWindow && !mainWindow.isDestroyed()) return mainWindow;
     console.log(`[Main] recreating main window after ${reason}`);
     createWindow();
@@ -17915,6 +18005,10 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
   const runAppCleanupAndExit = (trigger: string) => {
     isCleanupInProgress = true;
     isQuitting = true;
+    // 先把窗口全部藏掉再清理：清理是异步的（引擎停服、渠道断连都要等），
+    // 不先给反馈的话界面会僵硬地挂着，用户以为程序卡死。窗口只是 hide，
+    // renderer 还活着，清理流程该走的消息照走。
+    hideAppWindowsForQuit();
 
     const watchdog = setTimeout(() => {
       console.error(
@@ -18705,7 +18799,7 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       if (currentLanguage !== lastLanguage) {
         lastLanguage = currentLanguage;
         setLanguage(currentLanguage === 'en' ? 'en' : 'zh');
-        updateTrayMenu(() => mainWindow);
+        updateTrayMenu(() => isQuitting ? null : mainWindow);
         applyMacAppMenu({ productName: PRODUCT_NAME, isDev });
       }
 
@@ -18750,7 +18844,7 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
 
     // 在 macOS 上，当点击 dock 图标时显示已有窗口或重新创建
     app.on('activate', () => {
-      if (isDataMigrationRestoreInProgress) {
+      if (isQuitting || isDataMigrationRestoreInProgress) {
         return;
       }
       if (mainWindow && !mainWindow.isDestroyed()) {

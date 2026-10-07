@@ -40,6 +40,7 @@ import {
   spawnOpenClawGatewayProcess,
   stopOpenClawGatewayProcess,
 } from './openclawGatewayProcess';
+import { describeOpenClawGatewayStall, parseOpenClawGatewayStall } from './openclawGatewayStall';
 import { migrateOpenClaw6xAgentDatabasesTo81Home } from './openclawHomeAgentDbMigration';
 import { adoptLegacyOpenClawHome } from './openclawLegacyHomeAdoption';
 import { cleanupStaleThirdPartyPluginsFromBundledDir, ensureThirdPartyPluginPeerLinks, healThirdPartyPluginSdkSubpaths, listLocalOpenClawExtensionIds,syncLocalOpenClawExtensionsIntoRuntime } from './openclawLocalExtensions';
@@ -2622,10 +2623,28 @@ export class OpenClawEngineManager extends EventEmitter {
       }
     };
 
+    // A gateway whose event loop is blocked is indistinguishable from a dead
+    // one at the socket level: health polls hang, the RPC handshake times out,
+    // and the recovery path restarts a process that was never broken. The
+    // gateway reports these windows itself — surface them under one greppable
+    // tag (`[OpenClawStall]`) instead of leaving them to be reconstructed from
+    // log timestamps. The warning is retrospective (emitted once the window
+    // closes), so it cannot gate a restart already in flight — its value is
+    // naming the culprit phase.
+    const reportGatewayStalls = (text: string) => {
+      for (const line of text.split(/\r?\n/)) {
+        const stall = parseOpenClawGatewayStall(line);
+        if (stall) {
+          console.warn(`[OpenClawStall] ${describeOpenClawGatewayStall(stall)}`);
+        }
+      }
+    };
+
     child.stdout?.on('data', (chunk) => {
       appendLog(chunk, 'stdout');
       const text = sanitizeTextForLog(typeof chunk === 'string' ? chunk : chunk.toString());
       logStartupMilestone(text);
+      reportGatewayStalls(text);
       console.log(`[OpenClaw stdout] ${OpenClawEngineManager.rewriteUtcTimestamps(text)}`);
     });
     child.stderr?.on('data', (chunk) => {

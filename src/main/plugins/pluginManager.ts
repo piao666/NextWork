@@ -5,6 +5,7 @@ import os from 'os';
 import path from 'path';
 
 import type { CoworkStore, PluginSource } from '../coworkStore';
+import type { TurnPluginIndexEntry } from '../../shared/pluginRouting';
 import { resolveNodePackageCliCommand } from '../libs/nodeRuntime';
 import {
   findThirdPartyExtensionsDir,
@@ -225,14 +226,26 @@ function generateHintsFromSchema(
   return hints;
 }
 
+/** 插件路由索引的进程内缓存 TTL（理由见 listPluginIndexSync）。 */
+const PLUGIN_INDEX_CACHE_TTL_MS = 5000;
+
 export class PluginManager {
   private store: CoworkStore;
+  /** 见 listPluginIndexSync —— 只缓存路由索引，listPlugins 本身不缓存。 */
+  private pluginIndexCache: { atMs: number; entries: TurnPluginIndexEntry[] } | null = null;
 
   constructor(store: CoworkStore) {
     this.store = store;
   }
 
-  async listPlugins(): Promise<PluginListItem[]> {
+  /**
+   * 同步版插件清单（Phase 4，2026-10-03）。
+   *
+   * 与 listPlugins 是同一段逻辑，只是去掉了 async —— 每轮路由（adapter 的
+   * getEnabledPluginIndex）没有 await 的机会，必须能同步取。原 listPlugins 内部
+   * 本来一次 await 都没有，这里是逐字搬迁，行为不变。
+   */
+  listPluginsSync(): PluginListItem[] {
     const hiddenIds = getHiddenPluginIds();
     const userPlugins = this.store.listUserPlugins();
     const dirsToSearch = [
@@ -277,6 +290,41 @@ export class PluginManager {
     }
 
     return items;
+  }
+
+  /** 异步外壳，保持既有调用方（IPC handlers）不变。 */
+  async listPlugins(): Promise<PluginListItem[]> {
+    return this.listPluginsSync();
+  }
+
+  /**
+   * 插件路由索引（Phase 4 只读期，2026-10-03）：喂给意图分类器的「本轮可选的插件目录」。
+   *
+   * 与 listPluginsSync 只差两处：
+   *   ① 只留 `enabled` —— 停用的插件本轮根本不在引擎工具面里，喂给分类器等于让它
+   *      选一个选不中的东西；
+   *   ② 只吐 {id, description} —— 形状与理由见 TurnPluginIndexEntry 的注释。
+   *
+   * 同步取用是硬要求：调用点是每轮的 runTurn（adapter options.getEnabledPluginIndex），
+   * 与 getEnabledSkillIndex 同一条路，那里没有 await 的机会。
+   *
+   * 缓存 5 秒：完整跑一遍要对每个插件做一次 fs.readFileSync（读
+   * openclaw.plugin.json），几十个插件的量级下每轮重读是纯浪费。5 秒短到「刚装的
+   * 插件下一轮就进目录」，长到覆盖同一条消息里的多次取用。不做失效通知 —— 装/卸
+   * 插件本来就会触发引擎重启，届时进程内缓存自然重建。
+   */
+  listPluginIndexSync(): TurnPluginIndexEntry[] {
+    const now = Date.now();
+    if (this.pluginIndexCache && now - this.pluginIndexCache.atMs < PLUGIN_INDEX_CACHE_TTL_MS) {
+      return this.pluginIndexCache.entries;
+    }
+    const entries = this.listPluginsSync()
+      .filter(plugin => plugin.enabled)
+      .map(plugin => (plugin.description?.trim()
+        ? { id: plugin.pluginId, description: plugin.description.trim() }
+        : { id: plugin.pluginId }));
+    this.pluginIndexCache = { atMs: now, entries };
+    return entries;
   }
 
   async installPlugin(params: PluginInstallParams, onLog?: PluginInstallLogCallback): Promise<PluginInstallResult> {

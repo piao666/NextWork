@@ -147,6 +147,26 @@ describe('formatCoworkErrorDetailText', () => {
   test('returns empty string for an empty detail', () => {
     expect(formatCoworkErrorDetailText({})).toBe('');
   });
+
+  // 输出上限（stopReason=length）这条字段是从 ChatEventPayload 一路复制进
+  // errorDetail 的，链路上任何一处漏掉，技术详情里就少一行 —— 用户看不到
+  // 「这轮为什么断了」的机器判据。字段标签与展示顺序由 errorDetail.ts 的两张表
+  // 决定，这里一并钉住（上游测试断言英文 key 形式，我方详情已本地化）。
+  test('shows the stop reason before the raw message', () => {
+    const detail = buildCoworkErrorDetail({
+      rawErrorMessage: 'Agent run ended before producing a complete result.',
+      displayMessage: '模型单次回复达到了输出长度上限，任务没有完成。',
+      metadata: { provider: 'volcengine', model: 'glm-5.3', stopReason: 'length' },
+    });
+
+    expect(detail?.stopReason).toBe('length');
+    expect(formatCoworkErrorDetailText(detail ?? {})).toBe([
+      '服务商: volcengine',
+      '模型: glm-5.3',
+      '停止原因: length',
+      '原始错误: Agent run ended before producing a complete result.',
+    ].join('\n'));
+  });
 });
 
 describe('parseCoworkErrorDetail', () => {

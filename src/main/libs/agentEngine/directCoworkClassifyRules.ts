@@ -143,6 +143,49 @@ export function isShortAnaphoraShaped(prompt: string): boolean {
   return ANAPHORA_CONTINUE_RE.test(text) || ANAPHORA_POINTING_RE.test(text) || ANAPHORA_CHANGE_RE.test(text);
 }
 
+const MAX_LIGHT_INTERACTION_CHARS = 20;
+
+// 疑问形态：问号，或常见疑问词。刻意不含「呢」以外的语气词之外的东西 —— 判据
+// 越宽，误否决继承的面越大。
+const LIGHT_QUESTION_RE = /[?？]|吗|呢|多少|几|什么|怎么|如何|为什么|哪个|哪一|是不是|有没有/;
+
+/**
+ * 轻量交互形态（2026-10-03）：一句短问，既无任务动词也无交付物名词。
+ *
+ * 用途只有一个 —— **否决「分类器失败时继承上一轮 strong 档位」那一臂**
+ * （见 openclawRuntimeAdapter 的 nullTierFallback 表达式）。
+ *
+ * 用户 2026-10-03 报障形态：同一会话跑完复杂任务后顺手问「今天礼拜几？」，
+ * 分类器超时 → `nullInheritedTier = 'strong'` → 用强档模型答一句话。
+ * ⚠️ 这**不是**升档残留 —— 升档每轮从基线重算、从不写回会话
+ * （openclawRuntimeAdapter:7091-7111，0914 评审#4「mixed sessions must flip
+ * tiers per message」）。是**继承跨话题传播**：2026-09-23 为修「生图相邻两轮
+ * 档位跳变」引入的继承，注释只堵了「话题真切换时分类器成功即覆盖」，
+ * 漏了「话题切换 × 分类器失败」这个交叉。
+ *
+ * 与 isLongTaskShaped 对称：那个是「长得像重活 → 保守升」，这个是
+ * 「长得像轻问 → 保守不继承」。两者都是本地确定性判定，0ms、不依赖模型。
+ *
+ * 判据（四道，全过才 true）：
+ *   ① 非空且 ≤ MAX_LIGHT_INTERACTION_CHARS；
+ *   ② **不是短指代** —— 「继续 / 那这个呢」引用的是上一轮的真实任务，判成
+ *      轻交互会让它掉回 flash，正好复发 0916 事故。调用方本就有
+ *      `tierClassifyRuleHit` 短路（指代命中规则层后该分支整个为 false），
+ *      这里是防御性冗余；
+ *   ③ **无交付物名词** —— 「这份报告怎么样才能做好？」是任务不是寒暄；
+ *   ④ 有疑问形态（问号 / 疑问词）或本身就是寒暄。
+ *
+ * Precision over recall（同规则层契约）：误判只让某个重活在**分类器失败时**
+ * 降回基线一轮，分类器正常时照常覆盖；漏判就是维持现状。
+ */
+export function isLightInteractionShaped(prompt: string): boolean {
+  const text = prompt?.trim() ?? '';
+  if (!text || text.length > MAX_LIGHT_INTERACTION_CHARS) return false;
+  if (isShortAnaphoraShaped(text)) return false;
+  if (LONG_TASK_NOUN_RE.test(text)) return false;
+  return LIGHT_QUESTION_RE.test(text) || isGreeting(text);
+}
+
 function isGreeting(prompt: string): boolean {
   const text = prompt.trim();
   return text.length <= MAX_GREETING_CHARS && GREETING_RE.test(text);

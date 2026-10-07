@@ -4,7 +4,9 @@ import {
   AUTO_FAILOVER_CANDIDATE_CHAINS,
   isAutoFailoverEligibleError,
   isAutoFailoverEnabled,
+  isStrongTierUpgradeAllowed,
   normalizeModelIdForFailover,
+  resolveMidTurnUpgrade,
   resolveNextAutoFailoverModel,
   resolveStrongTierModel,
   resolveTierForModel,
@@ -158,6 +160,64 @@ describe('resolveStrongTierModel 升档目标', () => {
   });
 });
 
+/**
+ * 升档方向闸（2026-10-02 口径修正）。此前**零测试覆盖**，本次补三条行为契约：
+ *  ① 带具体维度 → 位次改用维度重排链（修复「failover 之后维度升档被永久锁死」）；
+ *  ② 不带维度   → 仍是原强链位次（既有行为一字未变，靠 `general`/缺省恒等重排保证）；
+ *  ③ current 已被服务端下架 → 一律放行（用户 2026-10-02：「当前模型不可用就应该继续替换」）。
+ *
+ * 链序事实（2026-10-02，来自 resolveDimensionOrderedChain 的实测输出）：
+ *   原强链：    glm-5.3(0) > pro-0813(1) > kimi-k2.6(2) > glm-5.2(3) > … > glm-5.1(7) > flash-0731(8)
+ *   reasoning： flash-0731(0) > glm-5.3(1) > glm-5.2(2) > pro-0813(3) > kimi-k2.5(4) > …
+ *   code：      glm-5.3(0) > glm-5.2(1) > glm-5.1(2) > pro-0813(3) > kimi-k2.6(4) > …
+ */
+describe('isStrongTierUpgradeAllowed 升档方向闸', () => {
+  test('带维度：位次用维度重排链 —— 实测场景（failover 到 pro-0813 后仍能升到推理头）', () => {
+    // 真机 2026-10-02：pre-run failover 把基线换成 pro-0813（原链位次 1）之后，
+    // reasoning 的目标 flash-0731（原链位次 8）被旧口径判成「越升越差」，
+    // 每轮 directionGate=blocked、upgraded=false。换成维度链位次后放行。
+    expect(isStrongTierUpgradeAllowed(
+      'lobsterai-server/deepseek-v4-pro-0813',
+      'deepseek-v4-flash-0731',
+      'reasoning',
+    )).toBe(true);
+    // code 维度同理：pro-0813 在 code 链位次 3，目标是位次 2 的 glm-5.1。
+    expect(isStrongTierUpgradeAllowed('lobsterai-server/deepseek-v4-pro-0813', 'glm-5.1', 'code')).toBe(true);
+  });
+
+  test('同一次换模型：不带维度 / general 仍是原强链位次口径（既有行为不变）', () => {
+    expect(isStrongTierUpgradeAllowed('deepseek-v4-pro-0813', 'deepseek-v4-flash-0731')).toBe(false);
+    expect(isStrongTierUpgradeAllowed('deepseek-v4-pro-0813', 'deepseek-v4-flash-0731', 'general')).toBe(false);
+    // 原链位次口径下本来该放行的，两种写法都要放行。
+    expect(isStrongTierUpgradeAllowed('glm-5.1', 'deepseek-v4-pro-0813', 'general')).toBe(true);
+  });
+
+  test('带维度：目标在维度链上更靠后仍要拦（「越升越差」的防护没被撤掉）', () => {
+    // code 链 glm-5.3(0) 比 glm-5.2(1) 靠前 —— 目标是更差的，必须拦。
+    expect(isStrongTierUpgradeAllowed('glm-5.3', 'glm-5.2', 'code')).toBe(false);
+  });
+
+  test('current 已被服务端下架 → 一律放行（不可用就继续替换）', () => {
+    // code 链上 glm-5.3 位次 0 比 glm-5.1 位次 2 靠前：不传清单时会被拦，
+    // 于是这一轮继续跑在那个已下架的 glm-5.3 上 —— 正是要修的场景。
+    expect(isStrongTierUpgradeAllowed('glm-5.3', 'glm-5.1', 'code')).toBe(false);
+    // 传了清单且 current 不在其中 → 放行，换到可用的 glm-5.1。
+    expect(isStrongTierUpgradeAllowed(
+      'glm-5.3', 'glm-5.1', 'code',
+      new Set(['deepseek-v4-pro-0813', 'glm-5.1']),
+    )).toBe(true);
+    // 清单里有 current → 回到位次口径。
+    expect(isStrongTierUpgradeAllowed('glm-5.3', 'glm-5.1', 'code', new Set(['glm-5.3', 'glm-5.1']))).toBe(false);
+    // 空集 = 「没有快照」而非「什么都不在」—— 不据此放行（与 getAutoFailoverAvailableModelIds
+    // 的 null 契约一致：拿不到清单就不判）。
+    expect(isStrongTierUpgradeAllowed('glm-5.3', 'glm-5.1', 'code', new Set())).toBe(false);
+  });
+
+  test('current 不在强链（agent 默认模型）→ 放行（升到强档即向上）', () => {
+    expect(isStrongTierUpgradeAllowed('lobsterai-server/c-sonnet-4-6', 'glm-5.1', 'code')).toBe(true);
+  });
+});
+
 describe('resolveTierForModel 档位归属', () => {
   test('strong 链成员 → strong（含 ref 前缀）', () => {
     expect(resolveTierForModel('glm-5.3')).toBe('strong');
@@ -246,5 +306,68 @@ describe('isAutoFailoverEnabled 开关', () => {
   test('COWORK_AUTO_FAILOVER=0 一键关（事故回退）', () => {
     process.env.COWORK_AUTO_FAILOVER = '0';
     expect(isAutoFailoverEnabled()).toBe(false);
+  });
+});
+
+/**
+ * 执行中升档目标（Phase ① 只读期，2026-10-03）。补的是 auto 的「下半环」：
+ * 换模型此前只有「开始前」与「turn 报错后」两个入口，turn 内跑了几十轮工具、
+ * 反复自救失败时没有任何反馈回路（开环）。本函数是闭环里的决策步。
+ *
+ * 契约里最要紧的一条：**只在 default 档升**。`consecutiveToolErrorCount` 的原
+ * 设计意图就是识别 dead external service，服务挂了换多强的模型都一样；只有
+ * 「还在弱档却反复自救失败」才是能力不足的可靠签名。
+ *
+ * 本期**只读** —— 调用方（adapter 的 observeMidTurnUpgrade）只把返回值写进
+ * `[CoworkMidTurnUpgrade][readonly]` 日志，不改变行为。
+ */
+describe('resolveMidTurnUpgrade 执行中升档目标（Phase ①）', () => {
+  test('default 档 → 升到强链 head（含 ref 前缀、以及链外基线）', () => {
+    expect(resolveMidTurnUpgrade({ currentModel: 'qwen3.6-flash' })).toBe('glm-5.3');
+    expect(resolveMidTurnUpgrade({ currentModel: 'lobsterai-server/qwen3.6-flash' })).toBe('glm-5.3');
+    // agent 基线多为 c-sonnet-4-6：不在强链 → 判 default 档 → 该升。
+    expect(resolveMidTurnUpgrade({ currentModel: 'lobsterai-server/c-sonnet-4-6' })).toBe('glm-5.3');
+  });
+
+  test('已在强档 → null（没得升；且强档下的连续失败更像外部服务问题）', () => {
+    for (const model of ['glm-5.3', 'deepseek-v4-pro-0813', 'kimi-k2.6', 'glm-5.1']) {
+      expect(resolveMidTurnUpgrade({ currentModel: model })).toBeNull();
+    }
+    // ref 前缀同样判进强档。
+    expect(resolveMidTurnUpgrade({ currentModel: 'lobsterai-server/glm-5.3' })).toBeNull();
+  });
+
+  test('空 current → null（无从判断档位）', () => {
+    expect(resolveMidTurnUpgrade({ currentModel: '' })).toBeNull();
+    expect(resolveMidTurnUpgrade({ currentModel: null })).toBeNull();
+    expect(resolveMidTurnUpgrade({ currentModel: undefined })).toBeNull();
+  });
+
+  test('目标已在 tried → null（不回头重试，ref 前缀同样命中）', () => {
+    expect(resolveMidTurnUpgrade({
+      currentModel: 'qwen3.6-flash',
+      triedModels: ['glm-5.3'],
+    })).toBeNull();
+    expect(resolveMidTurnUpgrade({
+      currentModel: 'qwen3.6-flash',
+      triedModels: ['lobsterai-server/glm-5.3'],
+    })).toBeNull();
+  });
+
+  test('目录过滤：head 下架 → 顺延到目录里最靠前的 live 候选', () => {
+    expect(resolveMidTurnUpgrade({
+      currentModel: 'qwen3.6-flash',
+      availableModelIds: new Set(['deepseek-v4-pro-0813', 'kimi-k2.6']),
+    })).toBe('deepseek-v4-pro-0813');
+  });
+
+  test('带维度 → 维度链 head（与「选目标」同一把尺子）', () => {
+    // reasoning 维度链头是 flash-0731（实测 79.7），与综合链 head glm-5.3 不同 ——
+    // 这正是 Phase 3「按任务类型选模型」在执行中升档上的延续。
+    expect(resolveMidTurnUpgrade({ currentModel: 'qwen3.6-flash', dimension: 'reasoning' }))
+      .toBe('deepseek-v4-flash-0731');
+    // general / null → 恒等重排，回到综合链序。
+    expect(resolveMidTurnUpgrade({ currentModel: 'qwen3.6-flash', dimension: 'general' })).toBe('glm-5.3');
+    expect(resolveMidTurnUpgrade({ currentModel: 'qwen3.6-flash', dimension: null })).toBe('glm-5.3');
   });
 });

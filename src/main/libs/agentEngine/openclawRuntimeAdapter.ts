@@ -55,6 +55,8 @@ import {
 import {
   buildCoworkErrorDetail,
   type CoworkErrorDetail,
+  // 值导入：这个枚举在运行时要读 `.LobsterAIPlan`，加 `type` 会被抹成 undefined。
+  CoworkErrorModelSource,
 } from '../../../shared/cowork/errorDetail';
 import {
   type CoworkGoal,
@@ -127,6 +129,7 @@ import {
   parseChannelSessionKey,
   parseManagedSessionKey,
 } from '../openclawChannelSessionSync';
+import { ConfigWorkloadState } from '../openclawConfigObservation';
 import {
   OPENCLAW_AGENT_TIMEOUT_SECONDS,
   type OpenClawProviderModelSource,
@@ -179,7 +182,9 @@ import {
   isAutoFailoverEnabled,
   isModelNotAllowedError,
   isRetiredServerModelRef,
+  isStrongTierUpgradeAllowed,
   normalizeModelIdForFailover,
+  resolveMidTurnUpgrade,
   resolveNextAutoFailoverModel,
   resolveStrongTierModel,
   resolveTierForModel,
@@ -209,6 +214,7 @@ import {
 } from './cronDeliveryTarget';
 import {
   buildSkillContextHint,
+  CLASSIFY_WITH_SKILLS_TIMEOUT_MS,
   classifyDirectComplexityRace,
   type ClassifyDirectRaceResult,
   DEFAULT_CLASSIFY_TIMEOUT_MS,
@@ -218,11 +224,18 @@ import {
 } from './directCoworkClassify';
 import {
   type ClassificationRuleHit,
+  isLightInteractionShaped,
   isLongTaskShaped,
   isShortAnaphoraShaped,
   matchClassificationRules,
 } from './directCoworkClassifyRules';
 import { recordGatewayConnectionEvent } from './gatewayConnectionDiagnostics';
+import {
+  DIMENSION_LABEL,
+  describeModelDimensionScore,
+  resolveDimensionForClassification,
+  type IntentDimension,
+} from './intentModelRouting';
 import { buildMediaGenerationTurnInstruction } from './mediaGenerationTurnInstruction';
 import { OpenClawApprovalController } from './openclawApprovalController';
 import {
@@ -243,6 +256,7 @@ import {
   findCronRunHistoryLocalMatch,
   shouldReplaceLocalConversationWithCronHistory,
 } from './openclawCronRunHistorySync';
+import { OpenClawImWorkloadTracker } from './openclawImWorkloadTracker';
 import {
   buildOpenClawTranscriptOversizedError,
   inspectOpenClawTranscriptSafety,
@@ -295,6 +309,7 @@ import {
   isChatSendToolsAllowForwardingEnabled,
   resolveTurnToolsAllow,
 } from './turnToolPolicy';
+import type { TurnPluginIndexEntry } from '../../../shared/pluginRouting';
 import type {
   CoworkContextUsage,
   CoworkContinueOptions,
@@ -336,7 +351,10 @@ const FORK_COMPACTION_SUMMARY_MAX_CHARS = 40_000;
 // The GatewayClient auto-reconnects and typically succeeds on the second
 // attempt.  Keep a broad timeout to accommodate plugin loading and runtime
 // warmup on slow machines.
-const GATEWAY_READY_TIMEOUT_MS = 60_000;
+// Kept clear of the 60s timeouts plugins commonly use for their own child
+// processes: a plugin stalling the gateway event loop for exactly 60s used to
+// blow this handshake by milliseconds and trigger a needless gateway restart.
+const GATEWAY_READY_TIMEOUT_MS = 90_000;
 // 冷启动后浏览器服务的首次初始化实测可能超过 20 秒（见 requestBrowserControl 的用例）。
 // 这里给浏览器服务自己的操作截止时间留足余量；15s 会让首次 /profiles、/ 请求
 // 在冷启动时提前返回 "request deadline exceeded"。RPC 层再加 5s slack。
@@ -541,12 +559,16 @@ export type PersistedSegmentPickReason =
   | 'both_empty'
   | 'previous_only'
   | 'final_only'
-  | 'stream_authority_same_or_longer'
+  | 'stream_authority_longer'
+  | 'equal_length_prefer_chat_final'
   | 'stream_shorter_prefer_chat_final'
   | 'chat_path_prefer_final';
 
 /**
- * Prefer agent-stream segment text when it is authoritative (longer or equal vs chat.final).
+ * Prefer agent-stream segment text only when it is strictly longer than chat.final.
+ * When equal length, prefer chat.final: agent stream text is a flattened
+ * representation from the gateway that may lose newlines (replaced by spaces),
+ * while chat.final preserves the original content-block formatting.
  * When only the chat path updated the UI, prefer chat.final extraction.
  */
 export function pickPersistedAssistantSegment(
@@ -566,10 +588,13 @@ export function pickPersistedAssistantSegment(
     return { content: prev, reason: 'previous_only' };
   }
   if (hasSeenAgentAssistantStream) {
-    if (prev.length >= fin.length) {
-      return { content: prev, reason: 'stream_authority_same_or_longer' };
+    if (prev.length > fin.length) {
+      return { content: prev, reason: 'stream_authority_longer' };
     }
-    return { content: fin, reason: 'stream_shorter_prefer_chat_final' };
+    // When equal length, prefer chat.final: agent stream text is a flattened
+    // representation from the gateway that may lose newlines (replaced by spaces),
+    // while chat.final preserves the original content-block formatting.
+    return { content: fin, reason: prev.length === fin.length ? 'equal_length_prefer_chat_final' : 'stream_shorter_prefer_chat_final' };
   }
   return { content: fin, reason: 'chat_path_prefer_final' };
 }
@@ -672,6 +697,37 @@ export function isGeneratedSkillCatalogRead(toolName: string, args: unknown): bo
 }
 
 const GENERATED_SKILL_CATALOG_PLACEHOLDER = '[generated skill catalog]';
+
+/**
+ * 改造 1a（2026-10-02）· 技能路由给意图分类器让路。
+ *
+ * 背景（0928 方案 P0）：一轮消息里，分类器双腿 race 与技能 two-stage（shortlist
+ * → route）各持 2500ms 窗口、打同一个 token proxy —— 最多 4 个 LLM 请求抢一份
+ * 稀缺资源，实测当天 17 次分类只成功 1 次、`[SkillRouter] Elapsed 2558ms` 卡在
+ * 窗口上。「时好时坏」的全部来源就是这场争抢。
+ *
+ * 分工原则：分类是升档的唯一判据，技能判定的兜底只是「这轮不选技能」，后者语义上
+ * 完全可以让路。所以：
+ *   - `START_DELAY_MS`：技能 promise 建好后先等这么久再发包，让分类器先占上游
+ *     （关思考后分类实测 1.0~1.6s，300ms 足够它把请求发出去）。
+ *   - `STAGE_TIMEOUT_MS`：shortlist / route 各给 2000ms（原各 2500ms）。两段合计
+ *     4000ms，加错开 300ms = 4300ms 最坏，仍落在网关预热的吸收窗口里。
+ *
+ * ⚠️ 实测记录（2026-10-02，调 2000 的依据，别再往下调）：
+ *   先按 1500 上线测了 6 轮，其中 3 轮的 `[SkillRouter] Elapsed` 精确落在
+ *   **1800ms = 300 错开 + 1500 超时**上（1819 / 1828 / 1814），即 shortlist 被
+ *   窗口砍掉、候选直接为空。对照 09-29 的改造前基线：**成功选出候选的那几次
+ *   Elapsed 是 2480 / 2940 / 3500 / 3164 / 2852 / 2535ms**，而 `Candidates none`
+ *   的多数在 1200~1550ms —— 后者是模型**正常快速回答「没有匹配技能」**，不是
+ *   超时。两条合起来说明：真正选得出来的时候要 2.4s 以上，1500ms 会误伤。
+ *   2000 能覆盖 1200~2000 这一段，且仍给分类器留出 300ms 先手。
+ *
+ * 退路（观测后按台账调，别凭感觉）：改成 2000 后若 `Elapsed` 仍密集卡在
+ * 4300ms 上限附近，说明 shortlist 本身要更久，考虑把 START_DELAY_MS 改 0
+ * （放弃错开、把带宽还给技能，一行）。
+ */
+const SKILL_ROUTE_START_DELAY_MS = 300;
+const SKILL_ROUTE_STAGE_TIMEOUT_MS = 2000;
 
 const escapeRegExpPattern = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
@@ -805,6 +861,13 @@ type OpenClawRuntimeAdapterOptions = {
   getSkillCatalogEntryCount?: () => number;
   getSkillCatalogSkillKeys?: () => string[];
   getEnabledSkillIndex?: () => readonly TurnSkillIndexEntry[];
+  /** Phase 4 只读期（2026-10-03）：本轮 enabled 的插件索引，喂给意图分类器。
+   *  与 getEnabledSkillIndex 同为**同步**取数（每轮 runTurn 里没有 await 的机会），
+   *  实现见 pluginManager.listPluginIndexSync。
+   *  ⚠️ 与技能不同，这里**没有对应的「门」** —— 插件侧还没有任何路由机制，也就
+   *  没有 automaticPluginRoutingAllowed 可判，下发条件只能是「分类器本轮真的跑了
+   *  && 索引非空」。见下面插件段的注释。 */
+  getEnabledPluginIndex?: () => readonly TurnPluginIndexEntry[];
   getSkillRouterPort?: () => number | null;
   routeTurnSkill?: (options: RouteTurnSkillOptions) => Promise<string | null>;
   shortlistTurnSkills?: (options: ShortlistTurnSkillsOptions) => Promise<TurnSkillIndexEntry[]>;
@@ -1152,6 +1215,15 @@ type ActiveTurn = {
    * this context is needed to surface an honest error message instead.
    */
   toolLoopBlockReason?: string;
+  /**
+   * Phase ① 只读观测（2026-10-03）：本轮分类出的榜单维度，由 runTurn 的
+   * `classifyDimension` 带进来（缺省 = 分类器 null / 非 auto 轮）。
+   *
+   * **只服务于执行中升档的观测日志**（`observeMidTurnUpgrade`）。路由本身在
+   * runTurn 的局部变量里走完全程，不读这个字段 —— 所以给它赋值不会改变任何
+   * 路由行为，接线升档（方案 §四 ②）时才有第二个消费者。
+   */
+  routingDimension?: IntentDimension;
   mediaStatusPollCountByToolCallId: Map<string, number>;
   mediaStatusPollCountByTaskId: Map<string, number>;
   mediaStatusPollBaseByToolCallId: Map<string, number>;
@@ -2048,6 +2120,22 @@ export const isIncompleteStopReason = (stopReason: string | undefined): boolean 
   return stopReason === GatewayStopReason.Length;
 };
 
+/**
+ * OpenClaw fails a run that exhausted the model's output budget with a generic
+ * "ended before producing a complete result" error. Explain the output limit
+ * instead, and only point at the Max Output Tokens setting when the model comes
+ * from a user-configured provider that actually has it.
+ */
+export function resolveOpenClawOutputLimitErrorMessage(
+  stopReason: string | undefined,
+  modelSource: CoworkErrorModelSource | undefined,
+): string | null {
+  if (!isIncompleteStopReason(stopReason)) return null;
+  return modelSource && modelSource !== CoworkErrorModelSource.LobsterAIPlan
+    ? t('coworkErrorOutputLimitReachedWithSettings')
+    : t('coworkErrorOutputLimitReached');
+}
+
 export function normalizeOpenClawRuntimeErrorMessage(errorMessage: string): string {
   const normalized = errorMessage.trim();
   switch (normalized) {
@@ -2078,6 +2166,7 @@ export type OpenClawSafeRuntimeErrorMetadata = {
   providerErrorMessagePreview?: string;
   rawErrorPreview?: string;
   rawErrorHash?: string;
+  stopReason?: string;
 };
 
 const COWORK_ERROR_KEY_BY_OPENCLAW_FAILOVER_REASON: Record<string, string> = {
@@ -2141,6 +2230,7 @@ function normalizeOpenClawSafeRuntimeErrorMetadata(
     'providerErrorMessagePreview',
     'rawErrorPreview',
     'rawErrorHash',
+    'stopReason',
   ] as const) {
     const value = pickStringField(metadata, key);
     if (value) normalized[key] = value;
@@ -3050,34 +3140,58 @@ const mergeStreamingText = (
     return { text: previousText, mode };
   }
 
+  let result: { text: string; mode: TextStreamMode };
+  let branch = '';
+
   if (mode === 'snapshot') {
     if (previousText.startsWith(incomingText) && incomingText.length < previousText.length) {
-      return { text: previousText, mode };
+      result = { text: previousText, mode };
+      branch = 'snapshot:keep-previous';
+    } else {
+      result = { text: incomingText, mode };
+      branch = 'snapshot:take-incoming';
     }
-    return { text: incomingText, mode };
-  }
-
-  if (mode === 'delta') {
+  } else if (mode === 'delta') {
     if (incomingText.startsWith(previousText)) {
-      return { text: incomingText, mode: 'snapshot' };
+      result = { text: incomingText, mode: 'snapshot' };
+      branch = 'delta:upgrade-to-snapshot';
+    } else {
+      result = { text: previousText + incomingText, mode: 'delta' };
+      branch = 'delta:append';
     }
-    return { text: previousText + incomingText, mode };
+  } else if (incomingText.startsWith(previousText)) {
+    result = { text: incomingText, mode: 'snapshot' };
+    branch = 'unknown:detect-snapshot';
+  } else if (previousText.startsWith(incomingText)) {
+    result = { text: previousText, mode: 'snapshot' };
+    branch = 'unknown:keep-previous-snapshot';
+  } else if (incomingText.includes(previousText) && incomingText.length > previousText.length) {
+    result = { text: incomingText, mode: 'snapshot' };
+    branch = 'unknown:includes-snapshot';
+  } else {
+    // Overlap detection removed: coincidental suffix-prefix matches (e.g. "...p" + "ptx")
+    // would incorrectly strip characters. Once snapshot detection above has failed,
+    // treat the incoming text as a pure delta append.
+    result = { text: previousText + incomingText, mode: 'delta' };
+    branch = 'unknown:fallback-delta';
   }
 
-  if (incomingText.startsWith(previousText)) {
-    return { text: incomingText, mode: 'snapshot' };
-  }
-  if (previousText.startsWith(incomingText)) {
-    return { text: previousText, mode: 'snapshot' };
-  }
-  if (incomingText.includes(previousText) && incomingText.length > previousText.length) {
-    return { text: incomingText, mode: 'snapshot' };
+  // Diagnostic: detect character loss during merge
+  if (previousText.length > 0 && result.text.length < previousText.length && result.text.length > 0) {
+    console.warn(
+      '[mergeStreamingText:charLoss]',
+      `branch=${branch}`,
+      `mode=${mode}`,
+      `prevLen=${previousText.length}`,
+      `inLen=${incomingText.length}`,
+      `outLen=${result.text.length}`,
+      `prev="${previousText.slice(-80)}"`,
+      `in="${incomingText.slice(0, 80)}"`,
+      `out="${result.text.slice(-80)}"`,
+    );
   }
 
-  // Overlap detection removed: coincidental suffix-prefix matches (e.g. "...p" + "ptx")
-  // would incorrectly strip characters. Once snapshot detection above has failed,
-  // treat the incoming text as a pure delta append.
-  return { text: previousText + incomingText, mode: 'delta' };
+  return result;
 };
 
 const sleep = async (ms: number): Promise<void> => {
@@ -3263,6 +3377,8 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    * cannot immediately overwrite their loading state with `completed`.
    */
   private readonly channelLifecycleRunBySessionKey = new Map<string, ChannelSessionLifecycleRun>();
+  /** Extra IM evidence for the automatic config-restart gate; never UI state. */
+  private readonly configRestartImWorkloads = new OpenClawImWorkloadTracker();
   /**
    * Cron runs in flight, by local session id. Cron events drive the sidebar's
    * 执行中 state for scheduled-task sessions; the polling fallback must not talk
@@ -4736,6 +4852,8 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     row: Record<string, unknown>;
     /** Set for scheduled-task sessions, whose runs are tracked by cron events. */
     isCronRun?: boolean;
+    /** Poll revision captured by the caller so a mid-poll mutation invalidates it. */
+    workloadPollRevision?: number;
   }): boolean {
     const { coworkSessionId, openClawSessionKey, row, isCronRun } = options;
     const session = this.store.getSession(coworkSessionId);
@@ -4764,6 +4882,18 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
 
     const rawStatus = typeof row.status === 'string' ? row.status.trim().toLowerCase() : '';
     const terminalStatus = resolveChannelSessionTerminalStatus(rawStatus);
+
+    if (parseChannelSessionKey(openClawSessionKey) && !this.isSessionInStopCooldown(coworkSessionId)) {
+      this.configRestartImWorkloads.poll({
+        revision: options.workloadPollRevision ?? this.configRestartImWorkloads.beginPoll(),
+        sessionKey: openClawSessionKey,
+        sessionId: coworkSessionId,
+        hasActiveRun: row.hasActiveRun,
+        terminal: terminalStatus !== null,
+        runId: typeof row.runId === 'string' ? row.runId.trim() : '',
+        lifecycleTtlMs: this.getChannelLifecycleRunTtlMs(),
+      });
+    }
 
     // A native IM run is announced by `sessions.changed`, but does not appear
     // in OpenClaw's chat-specific `hasActiveRun` tracker. Keep that explicit
@@ -4823,14 +4953,23 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     return true;
   }
 
+  /**
+   * Shared age-out for IM lifecycle runs: the configured agent timeout plus the
+   * grace window. Used both to keep a fresh lifecycle run authoritative in
+   * status resolution and to bound how long the workload tracker holds it.
+   */
+  private getChannelLifecycleRunTtlMs(): number {
+    const configuredTimeoutMs = Number.isFinite(this.agentTimeoutSeconds)
+      ? Math.max(1, this.agentTimeoutSeconds) * 1_000
+      : OPENCLAW_AGENT_TIMEOUT_SECONDS * 1_000;
+    return configuredTimeoutMs + OpenClawRuntimeAdapter.CHANNEL_LIFECYCLE_RUN_GRACE_MS;
+  }
+
   private getFreshChannelLifecycleRun(sessionKey: string): ChannelSessionLifecycleRun | null {
     const activeRun = this.channelLifecycleRunBySessionKey.get(sessionKey);
     if (!activeRun) return null;
 
-    const configuredTimeoutMs = Number.isFinite(this.agentTimeoutSeconds)
-      ? Math.max(1, this.agentTimeoutSeconds) * 1_000
-      : OPENCLAW_AGENT_TIMEOUT_SECONDS * 1_000;
-    const maxAgeMs = configuredTimeoutMs + OpenClawRuntimeAdapter.CHANNEL_LIFECYCLE_RUN_GRACE_MS;
+    const maxAgeMs = this.getChannelLifecycleRunTtlMs();
     if (Date.now() - activeRun.observedAtMs <= maxAgeMs) {
       return activeRun;
     }
@@ -4881,6 +5020,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   }
 
   clearChannelSessionCache(): void {
+    this.configRestartImWorkloads.reset();
     if (!this.channelSessionSync) {
       return;
     }
@@ -5373,6 +5513,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       return;
     }
     const client = this.gatewayClient;
+    const workloadPollRevision = this.configRestartImWorkloads.beginPoll();
     // Reuse the existing poll cadence for marker cleanup instead of creating
     // one timer per IM run. This bounds memory even if both a terminal event
     // and the corresponding terminal sessions.list row are lost.
@@ -5395,6 +5536,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         console.warn('[ChannelSync] pollChannelSessions: sessions.list returned non-array sessions:', typeof sessions, 'full result keys:', Object.keys(result as Record<string, unknown>));
         return;
       }
+      this.configRestartImWorkloads.completePoll(workloadPollRevision);
       let channelCount = 0;
       const newSessionsToSync: Array<{ sessionId: string; sessionKey: string }> = [];
       const newSessionIds: string[] = [];
@@ -5458,6 +5600,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
             openClawSessionKey: key,
             row: row as Record<string, unknown>,
             isCronRun: isCronSessionKey(key),
+            workloadPollRevision,
           });
           this.syncChannelSessionModelOverride({
             coworkSessionId: sessionId,
@@ -6161,6 +6304,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   }
 
   stopSession(sessionId: string): void {
+    this.configRestartImWorkloads.forgetSession(sessionId);
     const turn = this.activeTurns.get(sessionId);
     if (turn) {
       turn.stopRequested = true;
@@ -6271,6 +6415,28 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
 
   hasActiveSessions(): boolean {
     return this.activeTurns.size > 0;
+  }
+
+  /**
+   * Read-only workload evidence for the automatic config-restart gate. IM runs
+   * are added on top of the existing ActiveTurn signal because a native IM run
+   * does not register one (it is announced by `sessions.changed` only), which
+   * previously let a restart interrupt a live WeChat/DingTalk turn.
+   */
+  getConfigRestartWorkloadSnapshot() {
+    const im = this.configRestartImWorkloads.snapshot(this.getChannelLifecycleRunTtlMs());
+    const activeTurns = this.activeTurns.size;
+    const connected = this.gatewayClient !== null;
+    const state = activeTurns > 0 || im.activeSessions > 0 ? ConfigWorkloadState.Busy
+      : !connected ? ConfigWorkloadState.Unknown : im.state;
+    return {
+      state,
+      activeTurns,
+      im,
+      connected,
+      connectionGeneration: this.gatewayClientGeneration,
+      tickAgeMs: this.lastTickTimestamp > 0 ? Math.max(0, Date.now() - this.lastTickTimestamp) : null,
+    };
   }
 
   getSessionConfirmationMode(sessionId: string): 'modal' | 'text' | null {
@@ -6637,31 +6803,54 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // 【非 auto 模式 · 本版本不改】技能/插件属于「对话上下文」的一部分，与模型
     // 是否 auto 无关，仍按 automaticSkillRoutingAllowed 正常执行；分类器在非 auto
     // 下不下发技能清单、不输出 skillId（见下面分类器块的门），技能照走 two-stage。
-    // 插件侧暂无 per-turn 启停机制，契约见 DirectClassification.pluginIds 的注释。
+    // 插件侧已有 per-turn 过滤（`pluginFilter`，2026-10-04 落地），但**只由分类器
+    // 驱动、且只在点名轮生效** —— 非 auto 轮不产生 pluginIds，插件工具面保持原样。
     //
-    // ── 本次改造【还差什么没整完】（2026-09-23 用户决定先停在 Phase 1）──────
-    // 已落地：Phase 0（intentModelRouting.ts 数据层，未接入）+ Phase 1（这一段）。
-    // 分类器目前**只出 {category, complexity}，不产出 skillId**，所以技能路由仍是
-    // 下面启动的 two-stage（shortlist → route），模型档位也与改造前完全一致。
+    // ── 本次改造【还差什么没整完】（截至 2026-10-03）────────────────────────
+    // 已落地：Phase 0（intentModelRouting.ts 数据层）+ Phase 1（这一段）+
+    //   **Phase 3 的维度接线**（2026-10-01 用户拍板「完整生效」）：classification
+    //   的 category 在下面的升档段换出榜单维度，`resolveStrongTierModel` 按维度
+    //   重排强链后再取 head —— 「按任务类型选模型」自本日起真正生效；配套的升档
+    //   方向闸 `isStrongTierUpgradeAllowed` 与台账 `dimension` 字段（两处写入点）
+    //   同批落地，无开关、默认即生效。
+    //   direct 通道（main.ts，默认关）同批做了同构接线，口径一致。
+    //   **Phase 2 技能只读**（2026-10-02）+ **Phase 4 插件只读**（2026-10-03）：
+    //   分类器一次调用同时回答「哪个档 / 哪个技能 / 哪些插件」——分类器块下发
+    //   skillIndex 与 pluginIndex，输出 skillId 与 pluginIds（两者都必须精确命中
+    //   本轮下发的 id 集合，越界一律剔除）。技能侧仍**只写日志与台账**，two-stage
+    //   照跑（观测面 = `[SkillRoute][readonly]` 日志 + 台账 skillId 字段，一致率
+    //   达标才进 Phase 3a）；插件侧已于 **2026-10-04 进写入**（见下面的 Phase 4）。
+    //   改造 1a（技能两段错开 300ms + 各段窗口 2000ms）同批。
     // 没做的（按依赖顺序，想接着做从这里开始）：
-    //   Phase 2 · 分类器扩容：一次调用同时回答「哪个模型档」与「哪个技能」——
-    //       ClassifyDirectOptions 加 skillIndex，CLASSIFY_PROMPT 并入
-    //       turnSkillRouter 的判定纪律，输出加 skillId（必须精确命中候选 id 集合，
-    //       越界即 null）；索引要自带 compaction（截断 160 字符 + 总上限 12000），
-    //       带索引时用独立窗口 3500ms。**必须先只读不写**：拿到 skillId 只写日志和
-    //       台账、仍走 two-stage，用生产数据证明直选精度够了再切。
-    //   Phase 3 · 切换写入：turnSkillIds = skillId ? [skillId] : []。这条写入必须
-    //       留在 automaticSkillRoutingAllowed 内，否则会打破下面的双向契约
+    //   Phase 3a · 技能直选写入：turnSkillIds = skillId ? [skillId] : []。这条写入
+    //       必须留在 automaticSkillRoutingAllowed 内，否则会打破下面的双向契约
     //       （无技能信息 → **省略** skillFilter；显式 [] → skillFilter: []）。
-    //       同一阶段还要：维度接进 resolveStrongTierModel + 升档方向闸（见
-    //       intentModelRouting.ts 顶部接入说明）、台账加 dimension/skillId 字段
-    //       （两处写入点：本文件的 appendRoutingLedgerEntry 与 main.ts 的 direct 通道）、
-    //       COWORK_SKILL_ROUTER_MODE 开关（classify 默认 / two-stage 回退，
+    //       还要 COWORK_SKILL_ROUTER_MODE 开关（classify 默认 / two-stage 回退，
     //       **同一个变量同时决定「是否下发索引」与「是否走直选」**，不许两处各自判断）。
-    //   插件（pluginIds）：本版本完全没动，per-turn 启停机制在引擎侧根本不存在，
-    //       落地前得先给引擎加工具面过滤。
-    //   direct 通道（main.ts，默认关）：本次一行未动。将来若开启，其 dimension 只能
-    //       由本地 resolveDimensionForCategory 补算，与引擎侧口径必须一致。
+    //       注：台账 skillId 字段已在只读期落地，且**只写引擎这一处** —— direct 通道
+    //       没有技能路由、也不下发索引，刻意不写（不是「两处写入点漂移」，别照
+    //       dimension 的同步要求去补）。
+    //   Phase 4 · 插件直选写入：**2026-10-04 已落地**（把 pluginIds 变成真实的工具
+    //       面收窄）。原先的三个卡点全部解决，解法记下来免得下次重新踩：
+    //         ① `toolsAllow` 是**整个工具面**的白名单，按插件切会连核心工具一起切掉
+    //            —— 解法不是把 pluginId 塞进 toolsAllow，而是在**引擎侧新开一个只
+    //            覆盖插件维度的字段** `pluginFilter`（chat.send schema → dispatch →
+    //            replyOptions → agent opts → attempt 工具面，只摘 getPluginToolMeta
+    //            命中、且不在名单里的工具；无插件归属的核心/bundle 工具永不参与）。
+    //         ② turnToolPolicy.ts:64-70 的纪律「分类器不得在模型发现工具之前摘工具」
+    //            —— 用户裁决（2026-10-04）**「只在点名轮次收窄」**：分类器输出空数组
+    //            时 app 侧不下发 pluginFilter，工具面保持原样；只有明确点名（非空）
+    //            才收窄。纪律没有被推翻 —— 没有任何东西「主动」摘工具，只有分类器
+    //            给出了明确指向时才收窄这一个维度。
+    //         ③ app 侧转发开关与 schema —— 已复验（2026-10-04）：源码 schema
+    //            （logs-chat.ts:184）接受该字段；vendor 与当前源码树同源（build-info
+    //            的 commit 与源码树一致），且 `pluginFilter` **不**走
+    //            OPENCLAW_CHAT_SEND_TOOLS_ALLOW 那道 env 门（那是 toolsAllow 的历史
+    //            包袱，与插件过滤无关）。
+    //       另一条硬约束仍在：只读期的 pluginIds 只为 auto 轮产生（整块分类器都在 auto
+    //       门内），要做「非 auto 也自动切插件」得单独设计这条链路，别指望它。
+    //   （注：Phase 3 原本把「维度接线」与「技能直选」写在同一条里，2026-10-01 只
+    //     交付了维度接线那一半，技能直选拆出来记为 Phase 3a。）
     const systemPromptText = options.systemPrompt ?? session.systemPrompt ?? '';
     const requestedSkillIds = options.skillIds ?? agent?.skillIds;
     // ── 显式媒体技能增强（chenjin 侧，2026-09-22）──────────────────────────
@@ -6751,6 +6940,10 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     }> | null = automaticSkillRoutingAllowed
       ? (async () => {
         const routeStartedAtMs = Date.now();
+        // 改造 1a：先让分类器 race 把请求发出去，再启动技能两段（背景见
+        // SKILL_ROUTE_START_DELAY_MS 的注释）。计时起点在延迟**之前**，
+        // 下面日志里的 Elapsed 含这段错开，观测时一眼能看出它的成本。
+        await new Promise(resolve => setTimeout(resolve, SKILL_ROUTE_START_DELAY_MS));
         let candidates: TurnSkillIndexEntry[] = [];
         let selectedSkillId: string | null = null;
         try {
@@ -6764,6 +6957,8 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
               port: proxyPort,
               model: resolveClassifyModel(),
               extraBody: resolveClassifyExtraBody(),
+              // 改造 1a：单段预算 2500 → 1500（理由见常量注释）。
+              timeoutMs: SKILL_ROUTE_STAGE_TIMEOUT_MS,
             });
           }
           if (candidates.length > 0 && proxyPort) {
@@ -6773,6 +6968,8 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
               port: proxyPort,
               model: resolveClassifyModel(),
               extraBody: resolveClassifyExtraBody(),
+              // 改造 1a：单段预算 2500 → 1500（理由见常量注释）。
+              timeoutMs: SKILL_ROUTE_STAGE_TIMEOUT_MS,
             });
           }
         } catch (error) {
@@ -6821,6 +7018,15 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     let tierClassifyStartedAtMs = 0;
     let tierClassifyModel = '';
     let tierClassifyTimeoutMs = DEFAULT_CLASSIFY_TIMEOUT_MS;
+    // Phase 4 只读期（2026-10-03）：本轮下发给分类器的插件候选数（0 = 没下发）。
+    // 只读期日志要用它，而算它的 `classifyPluginIndex` 是分类器调用块内的局部变量
+    // —— 声明必须落在这里（块外、且在使用点之前），否则块内那句赋值会被 TDZ 拦下。
+    let classifyPluginIndexCount = 0;
+    // Phase 4-A（2026-10-04）：本轮下发的插件候选原文（id + 描述），carry out 给
+    // 能力提示用 —— 点位在 buildTurnCapabilityPrompt，离这里几百行，块内的
+    // `classifyPluginIndex` 到那儿早看不见了。与 count 同一条纪律：声明必须在
+    // 使用点之前、块外，否则块内赋值撞 TDZ。
+    let classifyPluginEntries: readonly TurnPluginIndexEntry[] = [];
     let tierClassifyHistoryUserMessages: string[] = [];
     let tierClassifyRuleHit: ClassificationRuleHit | null = null;
     // 【非 auto 模式 · 本版本不改】用户手选模型（manualModelSelection，或会话
@@ -6867,10 +7073,60 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
           userContents.pop();
         }
         tierClassifyHistoryUserMessages = userContents.slice(-2);
+        // ── Phase 2 只读期（2026-10-02）：把技能索引一并发给分类器 ──────────
+        // 分类器一次调用同时回答「哪个档」与「哪个技能」，取代 two-stage 的两段
+        // 串行请求 —— 那是 P0 争抢的根源（见 SKILL_ROUTE_START_DELAY_MS 注释）。
+        // **本期只读**：`classification.skillId` 只进日志与台账，下面 two-stage
+        // 照跑，两边结果可逐轮对照；切换写入是 Phase 3a。
+        //
+        // 下发条件 = 技能路由这一轮真的开着。门没开时本轮根本没有技能路由，索引
+        // 发过去只会白撑 prompt 体积，而且分类器选出来的 id 没人消费。
+        // 池子必须复用 `routableSkillIndex`（已排除媒体技能）—— 另起一个
+        // getEnabledSkillIndex() 会让媒体技能从这条新通道溜回来。
+        const classifySkillIndex = automaticSkillRoutingAllowed && routableSkillIndex.length > 0
+          ? routableSkillIndex
+          : undefined;
+        // ── Phase 4：把插件索引一并发给分类器 ─────────────────────────────────
+        // 与技能索引并列下发，让同一次调用顺带多回答一个问题「本轮该用哪些插件」。
+        // **2026-10-04 起写入已接**：只读期（10-03 → 10-04）只进日志与台账；现在
+        // 非空的 pluginIds 会作为 `pluginFilter` 真实收窄本轮插件工具面（接线与
+        // 「空数组不下发」的折中口径见 chatSendParamsValue 处）。
+        //
+        // ⚠️ 这里**没有门可判** —— 与上面技能那道 automaticSkillRoutingAllowed 刻意
+        // 不对称：插件侧根本不存在路由机制，也就没有「门」这个东西。能判的只有
+        // 「分类器本轮真的跑了」（整个块已经在这道条件里）与「索引非空」。
+        // 后果要说清楚：非 auto 轮**同样产生不了 pluginIds**，因为整块分类器都在
+        // 非 auto 那道门外（见上面的注释）。将来做非 auto 的插件自动切换时，这条
+        // 链路得单独设计，别指望它 —— 这与技能侧「非 auto 走 two-stage」是两回事。
+        //
+        // 取数失败照 enabledSkillIndex 的先例吞掉降级：插件目录读不出来（目录被删、
+        // 权限）不该让整轮分类失败。
+        let classifyPluginIndex: readonly TurnPluginIndexEntry[] | undefined;
+        if (this.options.getEnabledPluginIndex) {
+          try {
+            const enabledPluginIndex = this.options.getEnabledPluginIndex() ?? [];
+            classifyPluginIndex = enabledPluginIndex.length > 0 ? enabledPluginIndex : undefined;
+          } catch (error) {
+            console.warn(
+              '[PluginRoute] failed to read enabled plugin index; continuing without plugin routing.',
+              error,
+            );
+          }
+        }
+        classifyPluginIndexCount = classifyPluginIndex?.length ?? 0;
+        classifyPluginEntries = classifyPluginIndex ?? [];
         tierClassifyModel = classifyModel.trim();
+        // 带索引时窗口放宽到 CLASSIFY_WITH_SKILLS_TIMEOUT_MS：索引把 user message
+        // 从一两行撑成几十条技能目录，2500ms 不够。Phase 4 起插件索引也算数
+        // （条件里的 `|| classifyPluginIndex`）—— 插件目录通常远小于技能目录，但
+        // 两条链互不依赖，「只带插件索引」是能到达的状态。env 覆盖优先级不变。
+        // ⚠️ 实际窗口必须写回 tierClassifyTimeoutMs —— 台账的 classifyNullReason
+        // 拿它区分 'timeout' 与 'thinking-tail'，这里写错会让超时被误记成解析失败。
         tierClassifyTimeoutMs = process.env.COWORK_DIRECT_CLASSIFY_TIMEOUT_MS
           ? Number(process.env.COWORK_DIRECT_CLASSIFY_TIMEOUT_MS)
-          : DEFAULT_CLASSIFY_TIMEOUT_MS;
+          : classifySkillIndex || classifyPluginIndex
+            ? CLASSIFY_WITH_SKILLS_TIMEOUT_MS
+            : DEFAULT_CLASSIFY_TIMEOUT_MS;
         // Step 4 rule layer (0913 decision ⑤): deterministic classes skip
         // the model call. Anaphora inherits the ledger's latest verdict —
         // the non-null classification when one exists, otherwise the latest
@@ -6909,6 +7165,13 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
             model: tierClassifyModel,
             extraBody: resolveClassifyExtraBody(),
             timeoutMs: tierClassifyTimeoutMs,
+            // Phase 2 只读期：索引随分类器一起下发（见上面 classifySkillIndex 的
+            // 注释）。undefined 时这条链路完全不存在，输出与改动前逐字相同。
+            skillIndex: classifySkillIndex,
+            // Phase 4：插件索引与技能索引同批下发（两条链互不依赖，任一条可以
+            // 单独缺席）。窗口沿用同一个 CLASSIFY_WITH_SKILLS_TIMEOUT_MS —— 上面
+            // 的放宽条件已经把「只带插件索引」也算进去了。
+            pluginIndex: classifyPluginIndex,
             // Catalog snapshot (2026-09-17): classifier legs retired
             // server-side are chain-replaced instead of erroring every
             // turn — same source the auto-failover candidate filter uses.
@@ -7017,6 +7280,31 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // model-label trace (the tier consts are block-scoped and the log fires
     // further down). Diagnostics only — nothing routes off this string.
     let turnRouteSummary = 'tier=unclassified';
+    // Phase 2 只读期（2026-10-02）：分类器直选的技能 id，carried out of the
+    // classify block for the read-only comparison log after the two-stage await
+    // (both the block's `classification` const and the skill await are
+    // block-scoped, and they sit in different blocks — the classify block ends
+    // above the skill routing section).
+    //   `undefined` = 本轮没下发索引（非 auto / 技能门未开），字段不落台账；
+    //   `null`      = 下发了但分类器没选出（或越界被校验判空）；
+    //   字符串      = 已校验命中索引的 id。
+    // **只读阶段它不生效** —— 真正启用哪个技能仍由下面的 two-stage 决定。
+    let classifySkillId: string | null | undefined;
+    // Phase 4：分类器直选的插件 id 列表，同样 carried out of the classify block ——
+    // 台账写入点（appendRoutingLedgerEntry）、对比日志与 chatSendParamsValue 的
+    // pluginFilter 都在块外，块内看不见。
+    //   `undefined` = 本轮没下发插件索引（分类器门未开：非 auto / 手选模型 / 索引为空）；
+    //   数组（可以为空）= 下发了，已逐字校验命中索引、去重、截到 CLASSIFY_PLUGIN_MAX_IDS 个。
+    // **2026-10-04 起生效**（此前只读）：非空时作为 `pluginFilter` 下发，收窄本轮插件
+    // 工具面；空数组在 app 侧折成「不下发」（裁决理由见 chatSendParamsValue 处）。
+    let classifyPluginIds: string[] | undefined;
+    // Phase ① 只读观测（2026-10-03）：本轮分类维度，同样要 carried out of the
+    // classify block —— turn 注册处的 `routingDimension`（observeMidTurnUpgrade
+    // 据它挑升档目标：维度链 head 与综合链 head 不是同一个模型）在块外，
+    // 而它原本是块内的一条 const，块作用域看不见。语义与台账 dimension 字段
+    // 一致：null = 分类器没给判定（超时 / 非 auto 轮没起分类），'general' =
+    // 判定到了但 category 无对应维度（链序不变），其余 = 已按该维度重排链序。
+    let classifyDimension: IntentDimension | null = null;
 
     if (tierClassifyPromise) {
       const race = await tierClassifyPromise;
@@ -7060,8 +7348,17 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       // 「分析这份数据」这类不在词表里的重活仍不升档，那是 Phase 3
       // （category → 榜单维度接线，见文件下方 6632 段）的活，不在本次范围。
       const longTaskShapeHit = isLongTaskShaped(prompt);
+      // 2026-10-03：继承那一臂加轻交互否决位（isLightInteractionShaped）。用户报障
+      // 形态：「同一会话跑完复杂任务 → 顺手问『今天礼拜几』→ 分类器超时 →
+      // nullInheritedTier='strong' → 强档模型答一句话」。上面那段注释只堵了
+      // 「话题真切换时分类器成功即覆盖」，漏的正是「话题切换 × 分类器失败」这个交叉。
+      //
+      // 只否决继承臂，**不碰 longTaskShapeHit**（两臂独立，改动面最小）。
+      // 两臂实际互斥：重活形态命中要求 prompt 含任务动词或交付物名词，而
+      // isLightInteractionShaped 第三道判据（无交付物名词）会先返回 false。
       const nullTierFallback = !classification && !tierClassifyRuleHit
-        && (longTaskShapeHit || nullInheritedTier === 'strong');
+        && (longTaskShapeHit
+            || (nullInheritedTier === 'strong' && !isLightInteractionShaped(prompt)));
       /** 本轮最终要求的档位：分类判决、null 兜底、长任务硬规则三者取并集。 */
       const wantsStrongTierForTurn = wantsStrongTier || nullTierFallback || longTaskShapeHit;
       /** 升档来源，进台账（vision 路由优先级更高，见下面 upgradeTrail）。 */
@@ -7073,22 +7370,73 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       // reorder of the chain now decides which model complex turns actually
       // run on. Catalog-filtered: a head retired server-side upgrades to the
       // next live candidate instead of failing every complex turn.
+      //
+      // Phase 3 (2026-10-01): the head is now picked off a **dimension-ordered**
+      // chain — the classifier's category decides which leaderboard capability
+      // dimension the turn is ranked by, so「推理类用推理强的、编程类用编程强的」
+      // actually happens. `classifyDimension` is null only when the classifier
+      // itself returned nothing (null/timeout), in which case the chain comes
+      // back identically and this line is byte-for-byte the pre-Phase-3
+      // behaviour. 'general' means the verdict arrived but the category has no
+      // mapped dimension (chitchat, and short-anaphora-tier's
+      // 'inherited:strong') — chain order is kept on purpose.
+      classifyDimension = resolveDimensionForClassification(classification);
+      // Phase 2 只读期：分类器直选的技能 id（只在下发了索引时存在此键；越界
+      // 已在 directCoworkClassify.toClassification 里判成 null）。carried out
+      // for the ledger row and the comparison log — see the declaration's note.
+      classifySkillId = classification?.skillId;
+      // Phase 4 只读期：分类器直选的插件 id（只在下发了索引时存在此键；越界 / 非
+      // 字符串 / 重复已在 directCoworkClassify.toClassification 里剔除干净）。
+      // 与技能不同，这里**没有对照组** —— 插件侧不存在 two-stage 那样的既有路由，
+      // 所以没有 `[SkillRoute][readonly] ... match=` 那种一致率可算，只能看分布
+      // （分类器拿到插件目录后到底会选谁、会不会滥选）。这条日志就是那个观测面。
+      classifyPluginIds = classification?.pluginIds;
+      if (classifyPluginIds !== undefined) {
+        console.log(
+          `[PluginRoute][readonly] session=${sessionId.slice(0, 8)}`
+          + ` enabled=${classifyPluginIndexCount}`
+          + ` picked=${classifyPluginIds.length ? classifyPluginIds.join(',') : 'none'}`,
+        );
+      }
+      // 清单快照取一次，两个用途共用：① resolveStrongTierModel 的目录过滤；
+      // ② 方向闸判「current 是否已被服务端下架」（下架即放行换掉，见该函数
+      // 2026-10-02 补的那条分支）。纯查询，但没必要调两次。
+      const routeAvailableModelIds = this.options.getAutoFailoverAvailableModelIds?.() ?? null;
       const strongTierModel = resolveStrongTierModel(
-        this.options.getAutoFailoverAvailableModelIds?.() ?? null,
+        routeAvailableModelIds,
+        classifyDimension,
       );
       // An image turn must not upgrade onto a text-only strong head: the aim
       // becomes the vision model instead (resolved off the same chain order,
       // so it stays domestic-only and quality-ordered).
       const upgradeTarget = visionRouteModel ?? strongTierModel;
+      // 升档方向闸只作用于**文本强档目标**。vision 是另一套语义（图轮必须换到能
+      // 读图的模型），必须无条件优先 —— 若把闸也套到 vision 上，current 已是强链
+      // 靠前模型（如 glm-5.3）的带图轮会被拦在文本强档，下面 7155 起的 vision 兜底
+      // 块虽然还会换模型，但台账 upgradeTrail 会漏记、via='vision' 统计失真。
+      const visionOverride = visionRouteModel !== null;
+      // 方向闸的位次口径随 `classifyDimension` 走（2026-10-02）：目标是从维度重排
+      // 链取的，闸就在同一条链上比位次 —— 否则 failover 把基线换成链上靠前的模型
+      // 之后，所有维度目标都会被判「变差」而永久拦死（实测见
+      // isStrongTierUpgradeAllowed 的注释）。
+      const directionGateBlocked = wantsStrongTierForTurn
+        && !!strongTierModel
+        && !visionOverride
+        && !isStrongTierUpgradeAllowed(
+          currentModel, strongTierModel, classifyDimension, routeAvailableModelIds);
       const upgradedToStrongTier = wantsStrongTierForTurn
         && !!upgradeTarget
-        && currentModel !== upgradeTarget;
+        && currentModel !== upgradeTarget
+        && (visionOverride
+          || isStrongTierUpgradeAllowed(
+            currentModel, strongTierModel, classifyDimension, routeAvailableModelIds));
       if (upgradedToStrongTier) {
         effectiveModel = upgradeTarget;
       }
       turnRouteSummary =
         `tier=${wantsStrongTierForTurn ? 'strong' : 'default'} `
-        + `upgraded=${upgradedToStrongTier} visionTarget=${visionRouteModel ?? 'none'}`;
+        + `upgraded=${upgradedToStrongTier} visionTarget=${visionRouteModel ?? 'none'}`
+        + ` dim=${classifyDimension ?? 'none'}`;
       // Routing ledger W2/W3 (engine channel, 0913 decision A): the classify
       // outcome (success and null both) plus the upgrade record when this
       // turn promotes to the strong tier. Per-turn routing (0914 评审#4)
@@ -7109,6 +7457,21 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         result: classification
           ? { category: classification.category, complexity: classification.complexity }
           : null,
+        // Phase 3: 这轮升档目标按哪个维度排出（缺省 = 维度未参与；'general' = 参与
+        // 了但 category 无对应维度）。两个写入点（本处与 main.ts direct 通道）必须
+        // 同步，否则两通道口径漂移。
+        dimension: classifyDimension ?? undefined,
+        // Phase 2 只读期：分类器直选的技能 id。**只读阶段它不生效**，本轮真正
+        // 启用的技能仍来自 two-stage（对比日志在技能 await 之后单独打）。
+        // 缺省 = 本轮没下发索引（非 auto / 技能路由门未开）。**direct 通道刻意
+        // 不写这个字段**：direct 侧没有技能路由、也不下发索引，缺省即「未参与」
+        // —— 这不是两处写入点漂移，别照着「两处必须同步」去补。
+        skillId: classifySkillId,
+        // Phase 4 只读期：分类器直选的插件 id。**只读阶段它不生效** —— 插件工具面
+        // 本轮完全没有动。缺省 = 本轮没下发插件索引（分类器门未开 / 索引为空）。
+        // **direct 通道刻意不写这个字段**：direct 侧不下发插件索引，缺省即「未参与」
+        // —— 与 skillId 同口径，别照着「两处必须同步」去补。
+        pluginIds: classifyPluginIds,
         nullReason: classifyNullReason(classification, classifyTookMs, tierClassifyTimeoutMs),
         model: tierClassifyModel,
         tookMs: classifyTookMs,
@@ -7126,13 +7489,25 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
             }]
           : undefined,
       });
+      // Phase 3 可观测性：一眼看出「这轮按什么维度选了谁、依据哪张表的哪个分、
+      // 有没有被方向闸拦下」。vision 覆盖时 target 显示的是视觉模型，与文本维度
+      // 无关，就不展开 target 段，免得误导排查。target 只在**真的升档**时才展开：
+      // default 档这轮不换模型，报出 target 会让人误以为模型换了。
+      const dimensionTrace = classifyDimension && classifyDimension !== 'general'
+        ? ` dim=${classifyDimension}/${DIMENSION_LABEL[classifyDimension]}`
+          + (wantsStrongTierForTurn && upgradeTarget && !visionOverride
+            ? ` target=${describeModelDimensionScore(upgradeTarget, classifyDimension)}`
+            : '')
+          + (directionGateBlocked ? ' directionGate=blocked' : '')
+        : (classifyDimension === 'general' ? ' dim=general(链序)' : ' dim=none');
       console.log(
         `[CoworkEngineRoute] classify session=${sessionId} ` +
         `result=${classification ? `${classification.category}/${classification.complexity}` : 'null'} ` +
         `took=${classifyTookMs}ms tier=${wantsStrongTierForTurn ? 'strong' : 'default'}` +
         (nullTierFallback ? ' nullFallback→strong' : '') +
         (longTaskShapeHit && !wantsStrongTier ? ` hardRule=${strongTierVia}` : '') +
-        (tierClassifyRuleHit ? ` rule=${tierClassifyRuleHit.ruleId}` : ''),
+        (tierClassifyRuleHit ? ` rule=${tierClassifyRuleHit.ruleId}` : '') +
+        dimensionTrace,
       );
     }
 
@@ -7332,6 +7707,19 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     if (skillRoutePromise) {
       const skillRouteOutcome = await skillRoutePromise;
       turnSkillIds = skillRouteOutcome.selectedSkillId ? [skillRouteOutcome.selectedSkillId] : [];
+      // Phase 2 只读期一致率观测（2026-10-02）：分类器直选 vs two-stage 的结果
+      // 在这里配对打印，grep 这一条统计匹配率 —— 连续观测 3~5 天、一致率 ≥90%
+      // 才进 Phase 3a 写入切换。放在此处是因为分类台账的写入点在技能 await
+      // **之前**，台账里拿不到 two-stage 的结果，不为此改动台账的 append-only 时序。
+      // ⚠️ 只在**真的下发了技能索引**（classifySkillId !== undefined）的轮次打：
+      // 未下发的轮次两边都是空，计进去会把一致率虚高，让 90% 判据失真。
+      if (classifySkillId !== undefined) {
+        const twoStageSkillId = skillRouteOutcome.selectedSkillId ?? null;
+        console.log(
+          `[SkillRoute][readonly] classify=${classifySkillId ?? 'none'} `
+          + `twoStage=${twoStageSkillId ?? 'none'} match=${classifySkillId === twoStageSkillId}`,
+        );
+      }
     }
     let skillCatalogEntryCount: number | null = null;
     let skillCatalogSkillKeys: string[] = [];
@@ -7352,9 +7740,18 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     const planModeExecutionApproved = containsPlanModePrompt(systemPromptText)
       && isPlanImplementationApproval(effectivePrompt)
       && sessionHasProposedPlan(session.messages);
+    // Phase 4-A（2026-10-04）：把分类器判定的插件点名进本轮能力提示 —— **工具面
+    // 一个字节不动**，只是让模型对本轮的注意力有个落点（理由与纪律见
+    // buildRoutedPluginPrompt 的长注释）。选中集的原文只能从 `classifyPluginEntries`
+    // 里回捞：分类器只回 id，描述在候选池里。
+    const routedPluginIds = classifyPluginIds ?? [];
+    const routedPlugins = routedPluginIds.length
+      ? classifyPluginEntries.filter(entry => routedPluginIds.includes(entry.id))
+      : [];
     const turnCapabilityPrompt = buildTurnCapabilityPrompt({
       prompt: effectivePrompt,
       skillIds: turnSkillIds,
+      routedPlugins,
       skillCatalogSkillKeys,
       skillsDirPath: path.join(app.getPath('userData'), 'SKILLs').replace(/\\/g, '/'),
       platformMediaToolsPreferred,
@@ -7477,6 +7874,10 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
           options,
           triedModels: options.autoFailoverTriedModels ?? [],
         },
+      // Phase ① 只读观测（2026-10-03）：把本轮维度带进来，供
+      // observeMidTurnUpgrade 算「如果现在升档会升到谁」（维度链 head 与链序
+      // head 是不同的目标）。路由本身不读这个字段，见 ActiveTurn 上的注释。
+      routingDimension: classifyDimension ?? undefined,
       knownRunIds: new Set([runId]),
       assistantMessageId: null,
       committedAssistantText: '',
@@ -7562,6 +7963,24 @@ this.logAssistantModelLabel(
         deliver: false,
         idempotencyKey: runId,
         ...(turnSkillIds !== undefined ? { skillFilter: turnSkillIds } : {}),
+        // Phase 4 · 插件直选写入（2026-10-04）：把分类器直选的插件变成真实的工具面
+        // 收窄。引擎侧的 `pluginFilter` 只摘「插件自有工具」，核心与 bundle 工具一个
+        // 不受影响（语义见 openclaw 树 attempt-tool-construction-plan 的
+        // applyEmbeddedAttemptPluginFilter）—— 这正是 Phase 4 卡点①要的那件事：
+        // `toolsAllow` 是全工具面白名单，按插件切会连 read/write 一起切掉，所以另开
+        // 这个只覆盖插件维度的字段，而不是把 pluginId 塞进 toolsAllow。
+        //
+        // **只在点名轮次下手**（用户裁决，2026-10-04）：分类器输出空数组时不下发。
+        // 引擎侧 `pluginFilter: []` 的语义是「本轮一个插件工具都不要」，照发等于闲聊
+        // 轮把插件工具全摘掉 —— 正是 turnToolPolicy.ts:64-70 那条纪律（分类器不得在
+        // 模型发现工具之前摘工具）要防的事。空数组 = 分类器没有明确指向，本轮工具面
+        // 保持原样。代价如实记着：这条折中收窄得了「点名轮」，收窄不了「空数组轮」。
+        //
+        // 与 skillFilter 的写法刻意不同：技能侧 `[]` 是有意义的「明确不要技能」，且
+        // 有 automaticSkillRoutingAllowed 那道门保证它只在安全场合出现；插件侧没有
+        // 那道门（见上面 Phase 4 只读期的注释），所以在 app 侧这一跳就把 `[]` 折成
+        // 「不下发」。引擎仍保留 `[]` 的完整语义，别当成死代码删掉。
+        ...(classifyPluginIds?.length ? { pluginFilter: classifyPluginIds } : {}),
         // 0918: vendored OpenClaw v2026.8.1 closedObject schema rejects the
         // unknown `toolsAllow` property with INVALID_REQUEST (turn dies at
         // chat.send). Forward only after an engine build that accepts it.
@@ -8072,6 +8491,11 @@ this.logAssistantModelLabel(
         this.scheduleGatewayReconnect();
       },
       onEvent: (event: GatewayEventFrame) => {
+        // A replaced gateway client can still emit buffered events from its old
+        // socket after a reconnect. Ignore them so stale frames cannot replay
+        // over the fresh connection's state (the same guard already protects
+        // onHelloOk / onClose above). (Upstream b9f03477a.)
+        if (clientGeneration !== this.gatewayClientGeneration) return;
         this.handleGatewayEvent(event);
       },
     });
@@ -8140,6 +8564,7 @@ this.logAssistantModelLabel(
     this.heartbeatSessionKeys.clear();
     this.channelLifecycleRunBySessionKey.clear();
     this.cronRunsInFlight.clear();
+    this.configRestartImWorkloads.reset();
     // 同 clearChannelSessionCache：挂起中的「自愈中」失败随缓存作废，
     // 不再补报（见 clearPendingSelfHealingCronFailures）。
     this.clearPendingSelfHealingCronFailures();
@@ -10231,6 +10656,9 @@ this.logAssistantModelLabel(
     }
 
     if (phase === AgentLifecyclePhase.Start) {
+      if (!this.isSessionInStopCooldown(sessionId)) {
+        this.configRestartImWorkloads.start(sessionKey, sessionId, runId);
+      }
       this.channelLifecycleRunBySessionKey.set(sessionKey, {
         runId,
         observedAtMs: Date.now(),
@@ -10244,6 +10672,7 @@ this.logAssistantModelLabel(
         this.reCreatedChannelSessionIds.add(sessionId);
       }
     } else {
+      this.configRestartImWorkloads.end(sessionKey, runId);
       this.channelLifecycleRunBySessionKey.delete(sessionKey);
     }
 
@@ -12231,6 +12660,10 @@ this.logAssistantModelLabel(
         this.turnHistorySync.scheduleToolResultBackfill(sessionId, toolCallId);
       }
       if (turn.consecutiveToolErrorCount >= resolveMaxConsecutiveToolErrors()) {
+        // Phase ① 只读观测（2026-10-03）：先把「此刻若升档会升到谁」写进日志，
+        // **不改变行为** —— 下一行照旧停轮。观测 3~5 天后据此决定是否接线
+        // （方案 §四 ②）。接线时这个调用点原样保留，它会变成真正的分流点。
+        this.observeMidTurnUpgrade(sessionId, turn);
         this.stopTurnOnConsecutiveToolErrors(sessionId, turn);
         return;
       }
@@ -12256,6 +12689,41 @@ this.logAssistantModelLabel(
     });
     this.emit('message', sessionId, runawayMessage);
     this.stopSession(sessionId);
+  }
+
+  /**
+   * Phase ① 只读观测（2026-10-03）：执行中升档的决策快照，**不改变任何行为**。
+   *
+   * 触发条件本期只接信号 A（`consecutiveToolErrorCount` 达阈值，默认 12）。
+   * 引擎侧还有信号 B（`toolLoopBlockReason` —— 引擎 tool-loop-detection 的
+   * critical 干预，「无进展的重复」语义最贴「模型陷进去了」）与信号 C（输出
+   * 反复截断），按方案 §四 先做最小面，B/C 留到 ③ 评估是否接。
+   *
+   * 为什么只出日志、不写台账：台账是 per-turn append-only（每条 = 一轮分类，
+   * 写入点在技能 await 之前），执行中的事件没有可写入的时序位置；硬塞一条会
+   * 破坏「一条 = 一轮」的语义，统计靠 grep 这一行即可。
+   *
+   * 为什么包 try/catch：观测是旁路，**永远不能影响主流程** —— 决策函数内部
+   * 若因清单缺失等原因抛出，代价必须是「少一条日志」，绝不能是「这轮不停了」。
+   */
+  private observeMidTurnUpgrade(sessionId: string, turn: ActiveTurn): void {
+    try {
+      const currentModel = turn.model || '';
+      const target = resolveMidTurnUpgrade({
+        currentModel,
+        triedModels: turn.autoFailover?.triedModels,
+        dimension: turn.routingDimension,
+        availableModelIds: this.options.getAutoFailoverAvailableModelIds?.() ?? null,
+      });
+      console.warn(
+        `[CoworkMidTurnUpgrade][readonly] session=${sessionId} `
+        + `signal=consecutive-tool-errors(${turn.consecutiveToolErrorCount}) `
+        + `current=${currentModel || 'none'} tier=${resolveTierForModel(currentModel)} `
+        + `dim=${turn.routingDimension ?? 'none'} wouldUpgradeTo=${target ?? 'none'}`,
+      );
+    } catch (error) {
+      console.warn('[CoworkMidTurnUpgrade][readonly] observation failed:', error);
+    }
   }
 
   private handleChatEvent(payload: unknown, seq?: number): void {
@@ -12766,6 +13234,14 @@ this.logAssistantModelLabel(
 
     const streamedText = turn.currentText;
     if (previousText && streamedText && streamedText.length < previousText.length) {
+      console.warn(
+        '[handleChatDelta:revert]',
+        `sessionId=${sessionId}`,
+        `lostChars=${previousText.length - streamedText.length}`,
+        `mode=${previousTextStreamMode}->${turn.textStreamMode}`,
+        `prevTail="${previousText.slice(-80)}"`,
+        `newTail="${streamedText.slice(-80)}"`,
+      );
       turn.currentText = previousText;
       turn.currentContentText = previousContentText;
       turn.currentContentBlocks = previousContentBlocks;
@@ -12875,6 +13351,16 @@ this.logAssistantModelLabel(
       `previousTextLen=${previousText.length}`,
       `finalTextLen=${finalText.length}`
     );
+    // Diagnostic: detect character loss in final message vs streamed text
+    if (previousText && finalText && finalText.length < previousText.length && finalText.length > 0) {
+      console.warn(
+        '[handleChatFinal:charLoss]',
+        `sessionId=${sessionId}`,
+        `lostChars=${previousText.length - finalText.length}`,
+        `prevTail="${previousText.slice(-120)}"`,
+        `finalTail="${finalText.slice(-120)}"`,
+      );
+    }
     if (!stoppedByError && !stoppedByIncomplete && isHeartbeatAckText(finalText)) {
       turn.currentText = finalText;
       turn.currentAssistantSegmentText = '';
@@ -14443,7 +14929,24 @@ this.logAssistantModelLabel(
     if (/^400\b/.test(errorMessage)) {
       errorMessage += '\n\n[Hint: If the model attempted to read an image file, this may be because the model does not support image input. Consider using a vision-capable model or avoid sending image files.]';
     }
-    const errorDetail = this.buildTurnErrorDetail(sessionId, turn, resolved.detailRawErrorMessage, errorMessage, errorMetadata);
+    let errorDetail = this.buildTurnErrorDetail(sessionId, turn, resolved.detailRawErrorMessage, errorMessage, errorMetadata);
+    // 输出上限（stopReason=length）在引擎侧是**通用**失败：它和「跑了一半没产出」
+    // 共用同一句兜底文案，用户看不出该做什么。换成专门解释后，三个前置条件缺一不可：
+    //   ① detailRawErrorMessage === rawErrorMessage —— 文案没被别处替换过。工具循环
+    //      否决（resolveTurnErrorMessageWithToolLoopContext）会换掉它，那种情况该显示
+    //      否决原因，不是输出上限。
+    //   ② !enterpriseQuotaError —— 欠费/配额是独立终态，优先于输出上限，指去「调大
+    //      max tokens」会把用户带偏。
+    //   ③ 替换文案后把 detail.rawErrorMessage 归一为真正的 payload 原文，
+    //      技术详情里仍能看到引擎原话。
+    // A tool-loop veto has already replaced the copy; its detail carries the veto reason.
+    const outputLimitMessage = resolved.detailRawErrorMessage === rawErrorMessage && !resolvedError.enterpriseQuotaError
+      ? resolveOpenClawOutputLimitErrorMessage(errorMetadata.stopReason, errorDetail?.modelSource)
+      : null;
+    if (outputLimitMessage) {
+      errorMessage = outputLimitMessage;
+      errorDetail = { ...errorDetail, rawErrorMessage };
+    }
 
     const erroredSessionKey = turn.sessionKey;
     // 0918 外层兜底入口 1/3：chat.error 终态先过 turn recovery（同模型重驱，
@@ -15963,6 +16466,7 @@ this.logAssistantModelLabel(
    */
   onSessionDeleted(sessionId: string): void {
     this.discardPendingBtwRunsForSession(sessionId);
+    this.configRestartImWorkloads.forgetSession(sessionId);
     this.cronHistoryCursorBySession.delete(sessionId);
 
     // Remove sessionIdBySessionKey entries pointing to this session

@@ -16,6 +16,7 @@ vi.mock('electron', () => ({
   },
 }));
 
+import { classifyErrorKey } from '../../../common/coworkErrorClassify';
 import {
   ContextCompactionStatus,
   CoworkSystemMessageKind,
@@ -36,10 +37,11 @@ import {
 import {
   ASK_USER_QUESTION_TOOL_NAME,
 } from '../../../shared/cowork/constants';
+import { CoworkErrorModelSource } from '../../../shared/cowork/errorDetail';
 import { CoworkSelectedTextSource } from '../../../shared/cowork/selectedText';
 import { CoworkSteerRejectReason, CoworkSteerStatus } from '../../../shared/cowork/steer';
 import { OpenClawTranscriptSafetyLimit } from '../../../shared/openclawTranscript/constants';
-import { t } from '../../i18n';
+import { setLanguage, t } from '../../i18n';
 import { writeSkillCatalog } from '../../skills/skillCatalog';
 import { OpenClawChannelSessionSync } from '../openclawChannelSessionSync';
 import {
@@ -66,6 +68,7 @@ import {
   pickPersistedAssistantSegment,
   resolveMaxConsecutiveToolErrors,
   resolveMaxToolCallsPerTurn,
+  resolveOpenClawOutputLimitErrorMessage,
   resolveOpenClawRuntimeError,
   resolveOpenClawRuntimeErrorMessage,
   resolveOpenClawToolLoopErrorOverride,
@@ -279,14 +282,22 @@ test('plan mode assistant snapshot jitter keeps one visible plan message', () =>
   expect(turn.committedAssistantText).toBe('');
 });
 
-test('pickPersistedAssistantSegment: stream authority keeps previous when same length or longer', () => {
+test('pickPersistedAssistantSegment: stream authority keeps previous only when strictly longer', () => {
   expect(pickPersistedAssistantSegment('aa', 'a', true)).toEqual({
     content: 'aa',
-    reason: 'stream_authority_same_or_longer',
+    reason: 'stream_authority_longer',
+  });
+});
+
+test('pickPersistedAssistantSegment: equal length prefers chat.final (preserves formatting)', () => {
+  // Agent stream may flatten newlines to spaces; chat.final preserves original formatting.
+  expect(pickPersistedAssistantSegment('a b', 'a\nb', true)).toEqual({
+    content: 'a\nb',
+    reason: 'equal_length_prefer_chat_final',
   });
   expect(pickPersistedAssistantSegment('same', 'same', true)).toEqual({
     content: 'same',
-    reason: 'stream_authority_same_or_longer',
+    reason: 'equal_length_prefer_chat_final',
   });
 });
 
@@ -1010,6 +1021,44 @@ test('resolveOpenClawToolLoopErrorOverride leaves unrelated errors untouched', (
   expect(resolveOpenClawToolLoopErrorOverride(undefined, OPENCLAW_INCOMPLETE_TURN_ERROR_TEXT)).toBeNull();
   // Loop veto seen, but the run failed for a different reason.
   expect(resolveOpenClawToolLoopErrorOverride(TOOL_LOOP_POLL_BLOCK_TEXT, 'LLM request failed.')).toBeNull();
+});
+
+test('resolveOpenClawOutputLimitErrorMessage only explains output-limit stops', () => {
+  for (const stopReason of [undefined, 'stop', 'error', 'toolUse']) {
+    expect(resolveOpenClawOutputLimitErrorMessage(stopReason, CoworkErrorModelSource.CodingPlan)).toBeNull();
+  }
+});
+
+test('resolveOpenClawOutputLimitErrorMessage points at Max Output Tokens only for configurable models', () => {
+  // LobsterAI plan models have no output-limit setting to change.
+  expect(resolveOpenClawOutputLimitErrorMessage('length', CoworkErrorModelSource.LobsterAIPlan))
+    .toBe(t('coworkErrorOutputLimitReached'));
+  expect(resolveOpenClawOutputLimitErrorMessage('length', undefined))
+    .toBe(t('coworkErrorOutputLimitReached'));
+  for (const modelSource of [
+    CoworkErrorModelSource.CodingPlan,
+    CoworkErrorModelSource.CustomProvider,
+    CoworkErrorModelSource.BuiltinProvider,
+    CoworkErrorModelSource.BuiltinOAuth,
+  ]) {
+    expect(resolveOpenClawOutputLimitErrorMessage('length', modelSource))
+      .toBe(t('coworkErrorOutputLimitReachedWithSettings'));
+  }
+});
+
+// 新文案不能再被 ERROR_RULES 二次归类：它的末句已经是给用户看的动作指引，
+// 被归类后会叠上另一套「重试/换模型」建议（见 0927 欠费被报成模型不可用）。
+test('output-limit copy is shown verbatim instead of being reclassified by error rules', () => {
+  try {
+    for (const language of ['zh', 'en'] as const) {
+      setLanguage(language);
+      for (const key of ['coworkErrorOutputLimitReached', 'coworkErrorOutputLimitReachedWithSettings']) {
+        expect(classifyErrorKey(t(key)), `${language}:${key}`).toBeNull();
+      }
+    }
+  } finally {
+    setLanguage('zh');
+  }
 });
 
 test('estimateOpenClawChatSendFrameBytes measures the full RPC frame as UTF-8 JSON', () => {
@@ -6069,6 +6118,41 @@ test('chat error replaces generic LLM failure using safe OpenClaw metadata', () 
   expect(session.status).toBe('error');
   expect(errorSpy).toHaveBeenCalledWith(session.id, expect.stringContaining('OAuth 授权已失效'));
   expect(persistedError?.content).toContain('OAuth 授权已失效');
+});
+
+// 端到端：引擎报 stopReason=length 时，落库文案换成可读的输出上限解释，
+// 同时技术详情里保留引擎原话与机器判据（stopReason / modelSource）。
+test('chat error at the output limit shows readable copy and keeps the raw error in details', () => {
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: 'hello', timestamp: 1, metadata: {} },
+  ]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  const errorSpy = vi.fn();
+  adapter.on('error', errorSpy);
+  const turn = createActiveTurn(session.id, sessionKey, 'run-output-limit');
+  turn.model = 'lobsterai-server/glm-5.3-flash';
+  adapter.activeTurns.set(session.id, turn);
+  const rawErrorMessage = 'Agent run ended before producing a complete result.';
+
+  adapter.handleChatEvent({
+    state: 'error',
+    runId: turn.runId,
+    sessionKey,
+    errorMessage: rawErrorMessage,
+    stopReason: 'length',
+  }, 1);
+
+  const persistedError = session.messages.find((message) => message.type === 'system');
+  expect(session.status).toBe('error');
+  expect(persistedError?.content).toBe(t('coworkErrorOutputLimitReached'));
+  expect(persistedError?.metadata?.errorDetail).toMatchObject({
+    provider: 'lobsterai-server',
+    modelSource: CoworkErrorModelSource.LobsterAIPlan,
+    rawErrorMessage,
+    stopReason: 'length',
+  });
+  expect(errorSpy).toHaveBeenCalledWith(session.id, t('coworkErrorOutputLimitReached'));
 });
 
 test('chat error can consume quota signal after lifecycle error schedules fallback', () => {

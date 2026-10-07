@@ -3,6 +3,12 @@ import {
   OpenClawEnginePhase,
 } from '../../shared/openclawEngine/constants';
 import { logOpenClawConfigLockDiagnostics } from './openclawConfigDiagnostics';
+import {
+  CONFIG_APPLICATION_CHECK_TIMEOUT_MS,
+  confirmOpenClawConfigApplied,
+  isOpenClawConfigApplied,
+  type OpenClawConfigSnapshot,
+} from './openclawConfigApplication';
 
 /**
  * Reliable delivery of openclaw.json changes to a RUNNING gateway.
@@ -36,6 +42,13 @@ export const OpenClawConfigDeliveryMode = {
    * is scheduled — the failure is surfaced as an error instead.
    */
   Rejected: 'rejected',
+  /**
+   * The current on-disk target already matches a gateway snapshot whose
+   * application is confirmed (read-back check, e.g. after a config.set timeout
+   * or before writing). Nothing was written or the late success was verified, so
+   * no restart is needed. (Upstream 0b9842a13.)
+   */
+  Applied: 'applied',
 } as const;
 export type OpenClawConfigDeliveryMode =
   typeof OpenClawConfigDeliveryMode[keyof typeof OpenClawConfigDeliveryMode];
@@ -103,6 +116,16 @@ const isConfigValidationRejection = (error: unknown): boolean => {
 };
 
 /**
+ * A timed-out `config.set` is ambiguous: the write may have landed after we gave
+ * up waiting. Classify it so the caller can attempt a bounded read-back before
+ * degrading to a restart. (Upstream 0b9842a13 via `classifyDiagnosticError`.)
+ */
+const isConfigTimeout = (error: unknown): boolean => {
+  const message = error instanceof Error ? error.message : String(error);
+  return /timeout|timed out/i.test(message);
+};
+
+/**
  * Remove `plugins` keys the gateway's `config.set` schema rejects (they are
  * owned by the plugin index, not the config file — see
  * OPENCLAW_PLUGIN_INDEX_MANAGED_KEYS). The on-disk file tolerates them via a
@@ -163,8 +186,8 @@ async function attemptRpcClient(
 async function requestConfigSet(
   client: OpenClawConfigRpcClient,
   raw: string,
-): Promise<void> {
-  const snapshot = await client.request<{ hash?: unknown }>(
+): Promise<boolean> {
+  const snapshot = await client.request<OpenClawConfigSnapshot>(
     'config.get',
     {},
     { timeoutMs: CONFIG_GET_TIMEOUT_MS },
@@ -172,11 +195,16 @@ async function requestConfigSet(
   const baseHash = typeof snapshot?.hash === 'string' && snapshot.hash.trim()
     ? snapshot.hash.trim()
     : undefined;
+  // If the current target is already in effect (e.g. a previous set timed out
+  // but actually landed), skip the write entirely instead of round-tripping the
+  // gateway. Returns true to signal "applied, nothing sent".
+  if (isOpenClawConfigApplied(snapshot, raw)) return true;
   await client.request(
     'config.set',
     { raw, ...(baseHash ? { baseHash } : {}) },
     { timeoutMs: CONFIG_SET_TIMEOUT_MS },
   );
+  return false;
 }
 
 /**
@@ -278,7 +306,10 @@ export async function deliverOpenClawConfigToGateway(
   }
 
   try {
-    await requestConfigSet(client, raw);
+    const applied = await requestConfigSet(client, raw);
+    if (applied) {
+      return finish(OpenClawConfigDeliveryMode.Applied, 'current config application confirmed; write skipped');
+    }
     return finish(OpenClawConfigDeliveryMode.Rpc, 'config.set acked');
   } catch (error) {
     diagnoseLockFailure(error);
@@ -289,12 +320,31 @@ export async function deliverOpenClawConfigToGateway(
           `config.set rejected payload: ${describeError(error)}; restart skipped`,
         );
       }
+      // A timeout is ambiguous: the set may have landed after we stopped
+      // waiting. Confirm against the gateway before falling back to a restart —
+      // an unnecessary restart here is exactly the loop this fix prevents.
+      if (isConfigTimeout(error)) {
+        const applied = await confirmOpenClawConfigApplied({
+          readConfigFile: () => stripPluginIndexManagedKeysFromRawConfig(input.readConfigFile()),
+          readSnapshot: () => client.request<OpenClawConfigSnapshot>(
+            'config.get',
+            {},
+            { timeoutMs: CONFIG_APPLICATION_CHECK_TIMEOUT_MS },
+          ),
+        });
+        if (applied) {
+          return finish(OpenClawConfigDeliveryMode.Applied, 'current config application confirmed after timeout');
+        }
+      }
       return fallback(`config.set failed: ${describeError(error)}`);
     }
     // Another writer (e.g. the gateway itself) touched the file between our
     // hash read and the set. Re-read the hash once and retry.
     try {
-      await requestConfigSet(client, raw);
+      const applied = await requestConfigSet(client, raw);
+      if (applied) {
+        return finish(OpenClawConfigDeliveryMode.Applied, 'current config application confirmed; write skipped');
+      }
       return finish(OpenClawConfigDeliveryMode.Rpc, 'config.set acked after hash retry');
     } catch (retryError) {
       diagnoseLockFailure(retryError);

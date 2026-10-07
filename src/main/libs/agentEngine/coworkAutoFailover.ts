@@ -22,7 +22,12 @@
  *   as-is (the tried-list still prevents loops).
  *
  * Pure module: no fs, no electron imports; the adapter injects the catalog
- * snapshot, so this stays unit-testable.
+ * snapshot, so this stays unit-testable. Its ONE local import is
+ * `intentModelRouting` (pure data + pure functions — no IO, no env, no
+ * electron) for the Phase 3 dimension-ordered strong-chain pick. The
+ * dependency is one-way on purpose: `intentModelRouting` re-implements id
+ * normalization instead of importing from here, so no cycle forms (see its
+ * `toShortId` comment).
  */
 
 /**
@@ -55,6 +60,9 @@
  *   - adapter   引擎档位路由升级、vision 路由
  * 所有落点都必须带 `options.manualModelSelection !== true` 这一刀。
  */
+
+import { resolveDimensionOrderedChain } from './intentModelRouting';
+import type { IntentDimension } from './intentModelRouting';
 
 /** Structural subset of OpenClawSafeRuntimeErrorMetadata — kept local so
  * this module does not import the 12k-line adapter. */
@@ -259,13 +267,161 @@ export function resolveNextAutoFailoverModel(input: {
  */
 export function resolveStrongTierModel(
   availableModelIds?: ReadonlySet<string> | null,
+  dimension?: IntentDimension | null,
 ): string {
-  const chain = AUTO_FAILOVER_CANDIDATE_CHAINS.strong;
+  const baseChain = AUTO_FAILOVER_CANDIDATE_CHAINS.strong;
+  // Phase 3 (2026-10-01): 档内按榜单维度重排后再取 head。`dimension` 缺省 /
+  // null / 'general' 时 `resolveDimensionOrderedChain` 恒等返回**同一个数组**
+  // —— 下面 find / [0] 与原实现逐字相同，这就是既有 coworkAutoFailover.test.ts
+  // 里那 5 条单参数断言（全部期望 'glm-5.3'）继续全绿的证明条件。
+  //
+  // 顺序很重要：**先按维度重排，再在新链上做目录过滤**。反过来的话，「维度
+  // head 被服务端下架」就不会顺延到该维度的第二名，而是退回原链序。
+  const chain = resolveDimensionOrderedChain(baseChain, dimension);
   if (availableModelIds) {
     const live = chain.find(candidate => availableModelIds.has(candidate));
     if (live) return live;
   }
   return chain[0] ?? '';
+}
+
+/**
+ * 升档方向闸（Phase 3, 2026-10-01；**2026-10-02 口径修正：改按维度链位次判**）
+ * —— 防「越升越差」。
+ *
+ * 判据必须与「选目标」用**同一把尺子**：升档目标是从维度重排后的链取 head，那
+ * 「好不好」就在同一条重排链上比位次。
+ *   - 有具体维度（非 null / 非 'general'）→ 在 `resolveDimensionOrderedChain`
+ *     重排后的强链上比位次；
+ *   - 无维度 → 重排函数**恒等返回原数组**，就是原强链位次，与 Phase 3 之前
+ *     逐字相同（既有的、不带 dimension 的断言继续全绿的证明条件）。
+ *
+ * ⚠️ 2026-10-02 口径修正 —— 本段**推翻**上一版注释里「判据必须用原强链位次、
+ * 绝不能用重排后的链」那句告诫，别再照它改回去：
+ *
+ * 上一版坚持原链位次，理由是「位次代表综合质量名次，误用重排链会让闸失效——
+ * reasoning 维度头是实测 79.7 的 deepseek-v4-flash-0731，它会合法顶掉 glm-5.3」。
+ * 但 Phase 3 上线后，**「flash-0731 在推理任务上顶掉 glm-5.3」恰恰是设计意图**：
+ * 分类结果说这轮是推理任务，就该跑推理最强的模型。拿综合分的尺子去拦它，等于
+ * 让「按任务类型选模型」在最后一步被自己全部推翻。
+ *
+ * 实测证据（2026-10-02 真机，auto 模式）：
+ *   agent 基线模型被服务端下架 → pre-run failover 把基线换成
+ *   `deepseek-v4-pro-0813`（**原链位次 1**）→ 此后每轮 currentModel 都是它，而
+ *   各维度 head 的原链位次是 reasoning flash-0731=8 / code glm-5.1=7 /
+ *   instruction kimi-k2.5=5 / knowledge flash-0731=8 …… **全部大于 1**，于是
+ *   全部被拦。日志原样：
+ *     [CoworkAutoFailover] pre-run gate blocked model "lobsterai-server/glm-5.3";
+ *       switching the agent baseline for "123" to "deepseek-v4-pro-0813" and re-gating.
+ *     [CoworkEngineRoute] ... dim=reasoning/推理 target=deepseek-v4-flash-0731
+ *       推理=79.7(实测) directionGate=blocked
+ *     [CoworkModelLabel] ... currentModel=lobsterai-server/deepseek-v4-pro-0813
+ *       tier=strong upgraded=false
+ *   即：**越是被 failover 保底修好的会话，维度升档越升不动**（位次越靠前越锁死）。
+ *   也解释了「auto 模式开了却看不到升档」——基线恰好落在强链靠前的 agent 上必现。
+ *
+ * ⚠️ 另一条不能照 0928 文档字面写：判据不是「目标位次低于当前就不升」。auto 模式下
+ * `session.modelOverride` 从不被升档写回（ensureSessionModelForTurn 只 patch 引擎侧
+ * 会话模型，不落 store），每轮 currentModel 多是 agent 默认模型、多数**不在强链内**，
+ * `indexOf` 返回 -1 —— 字面实现会让 `-1 < 任意位次` 恒成立，把升档整个堵死。
+ * 所以 current 不在链内时必须放行。
+ *
+ * 分支（维度重排链上的位次）：
+ *  - target 为空            → false（没得升）
+ *  - current 为空           → true（无从比较，按旧行为放行）
+ *  - current === target     → false（位次相同不算升，调用方另有同判定）
+ *  - **current 不在实时清单** → true（**2026-10-02 补**：已被服务端下架的模型没有
+ *    「位次」可言，链内位次只是历史排名；拿它去拦一次换模型，等于让这轮**继续跑在
+ *    那个不可用的模型上**。2026-10-02 用户原话：「如果当前模型不可用，应该继续
+ *    替换」——实测形态：current=glm-5.3（不在清单）在 code 维度链上位次 0，会把
+ *    可用的 glm-5.1（位次 2）判成「变差」而拦住。）
+ *  - current 不在链内        → true（default 档 / 未知模型，升到强档即向上）
+ *  - target 不在链内         → true（不是一次强档升级，不该由本闸接管）
+ *  - 都在链内               → 仅 target 位次更靠前才放行
+ */
+export function isStrongTierUpgradeAllowed(
+  currentModel: string | null | undefined,
+  targetModel: string | null | undefined,
+  dimension?: IntentDimension | null,
+  /**
+   * 实时模型清单（短 id）。传了才判「current 是否已下架」；缺省（以及既有不传的
+   * 单测）不判，行为与加这个参数之前逐字相同。
+   */
+  availableModelIds?: ReadonlySet<string> | null,
+): boolean {
+  const current = normalizeModelIdForFailover(currentModel ?? '');
+  const target = normalizeModelIdForFailover(targetModel ?? '');
+  if (!target) return false;
+  if (!current) return true;
+  if (current === target) return false;
+  // 当前模型已被服务端下架 —— 必须换掉。它的链内位次是历史排名，不能拿来拦。
+  if (availableModelIds && availableModelIds.size > 0 && !availableModelIds.has(current)) {
+    return true;
+  }
+  // 与 resolveStrongTierModel 取 head 用的是同一次重排（缺省/`general` 时恒等
+  // 返回原数组，位次即原强链位次）。
+  const chain = resolveDimensionOrderedChain(AUTO_FAILOVER_CANDIDATE_CHAINS.strong, dimension);
+  const currentIndex = chain.indexOf(current);
+  if (currentIndex < 0) return true;
+  const targetIndex = chain.indexOf(target);
+  if (targetIndex < 0) return true;
+  return targetIndex < currentIndex;
+}
+
+/**
+ * 执行中升档目标（**Phase ①，2026-10-03，只读期**）。
+ *
+ * 补的是 auto 的「下半环」：换模型此前只有「开始前」与「turn 报错后」两个入口
+ * （见文件头纪律与 adapter 的 failover 分支），turn 内跑了几十轮工具、反复自救
+ * 失败时没有任何反馈回路 —— 开环。本函数是闭环里的决策步：**给定「当前模型 +
+ * 已试列表 + 本轮维度」，回答「该升到谁」，或 null 表示不升。**
+ *
+ * 为什么只在 default 档升（这是本函数最重要的一条）：
+ * `consecutiveToolErrorCount` 的原设计意图就是识别 **dead external service**
+ * （见其字段注释），服务挂了换多强的模型都一样。只有「还在弱档、却反复自救
+ * 失败」才是**能力不足**的可靠签名 —— 也正是 auto 该兜的场景。已在强档 →
+ * 返回 null，让调用方保持现有的「停」，不制造「换个强模型再撞一次」的白跑。
+ *
+ * **只读期它不生效**：调用方（adapter 的 observeMidTurnUpgrade）只把返回值写进
+ * 日志。接线改动行为前，先用 3~5 天真实数据验证判据是否成立（方案 §四）。
+ *
+ * 判据复用既有函数，绝不新造候选：
+ *   - 档位归属   resolveTierForModel（决定了「已在强档则不升」）
+ *   - 升档目标   resolveStrongTierModel（维度链 head，目录过滤）
+ * 方向闸 `isStrongTierUpgradeAllowed` **刻意不调** —— 理由见函数体内 ① 的注释
+ * （「已在强档不升」这一条已蕴含它，显式调用是恒真的噪音）。
+ */
+export function resolveMidTurnUpgrade(input: {
+  /** 这一轮正在跑（且反复失败）的模型 ref。 */
+  currentModel: string | null | undefined;
+  /** 与 failover 共用的同一份已试列表 —— 升过又失败的模型不再回选。 */
+  triedModels?: readonly string[] | null;
+  /** 本轮分类出的榜单维度（缺省/`general` 时链序，与升档目标同一把尺子）。 */
+  dimension?: IntentDimension | null;
+  availableModelIds?: ReadonlySet<string> | null;
+}): string | null {
+  const current = normalizeModelIdForFailover(input.currentModel ?? '');
+  if (!current) return null;
+
+  // ① 已在强档 → 不升（没得升；且强档下的连续失败更像外部服务问题）。
+  //
+  //    这一条同时**替代了方向闸**，所以下面刻意不调 isStrongTierUpgradeAllowed：
+  //    能走到这里的 current 按定义不在强链内，而方向闸对「current 不在链内」
+  //    的分支是一律放行（`chain.indexOf(current) < 0 → true`）—— 显式调用只会
+  //    是个恒真的噪音，让读者以为它在起作用。⚠️ 若将来放宽本条件（比如允许
+  //    强档内按位次往上换），必须把方向闸补回来，「越升越差」那时才重新可能。
+  if (resolveTierForModel(current) === 'strong') return null;
+
+  const target = resolveStrongTierModel(input.availableModelIds, input.dimension);
+  if (!target) return null;
+
+  // ② 试过的不再选 —— 候选链的遍历语义与 failover 一致（ref 前缀同样归一化）。
+  const tried = new Set(
+    (input.triedModels ?? []).map(model => normalizeModelIdForFailover(model)).filter(Boolean),
+  );
+  if (tried.has(normalizeModelIdForFailover(target))) return null;
+
+  return target;
 }
 
 /**
