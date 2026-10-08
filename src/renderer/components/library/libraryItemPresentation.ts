@@ -56,7 +56,10 @@ export const getLibraryAccessModeLabel = (item: LibraryItem): string | undefined
 // Only the file name is meaningful in the library UI, so strip any directory prefix.
 export const getLibraryFileNameWithoutPath = (value: string): string => {
   const trimmed = value.trim();
-  if (!trimmed) return value;
+  // 返回 trim 后的值而不是原值：纯空白的 title（例如云端条目只存了空格）
+  // 若原样返回就是真值，会让 getLibraryDisplayFileName 的 `title || entryFile`
+  // 兜底永远不触发，文件名位置显示一片空白。
+  if (!trimmed) return trimmed;
   return trimmed.split(/[\\/]/).pop()?.trim() || trimmed;
 };
 
