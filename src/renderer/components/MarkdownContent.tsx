@@ -9,13 +9,11 @@ import rehypeKatex from 'rehype-katex';
 // @ts-ignore
 import rehypeRaw from 'rehype-raw';
 // @ts-ignore
-import remarkGfm from 'remark-gfm';
-// @ts-ignore
 import remarkMath from 'remark-math';
 
 import { i18nService } from '../services/i18n';
 import { type ShellActionResult, showShellFailureToast, showToast } from '../utils/localFileActions';
-import { preprocessMarkdown } from './artifacts/share/markdownPreprocess';
+import { preprocessMarkdown, REMARK_GFM_NO_SINGLE_TILDE } from './artifacts/share/markdownPreprocess';
 import CodeBlock from './CodeBlock';
 
 // DingTalk's client deep-link scheme (dingtalk://dingtalkclient/...) arrives in
@@ -862,7 +860,7 @@ const MarkdownContent: React.FC<MarkdownContentProps> = ({
         </div>
       )}
       <ReactMarkdown
-        remarkPlugins={[remarkGfm, remarkMath]}
+        remarkPlugins={[REMARK_GFM_NO_SINGLE_TILDE, remarkMath]}
         rehypePlugins={[rehypeKatex, rehypeRaw, rehypePruneDangerous, rehypeCollapseLineBreaks]}
         urlTransform={safeUrlTransform}
         components={components}

@@ -190,3 +190,22 @@ test('does not blow up with blank lines before tables inside a wrapper div', () 
   expect(html).toContain('天气</td>');
   expect(html).not.toMatch(/\n{4,}/);
 });
+
+test('a lone tilde used for Chinese ranges is not treated as strikethrough', () => {
+  // remark-gfm defaults to singleTilde:true, so the first two `~` of a
+  // paragraph paired up and a whole clause ("40~50℃的温水…泡10") got a line
+  // through it in the task/妙招 rendering.
+  const content = '① 用 40~50℃ 的温水没过柿子，泡 10~24 小时即可。';
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, { content }));
+
+  expect(html).not.toContain('<del>');
+  expect(html).toContain('40~50℃');
+  expect(html).toContain('10~24');
+});
+
+test('the standard double tilde still renders strikethrough', () => {
+  const content = '这条 ~~已作废~~ 请忽略';
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, { content }));
+
+  expect(html).toContain('<del>已作废</del>');
+});

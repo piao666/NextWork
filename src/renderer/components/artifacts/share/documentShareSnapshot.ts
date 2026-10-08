@@ -24,8 +24,6 @@ import rehypeKatex from 'rehype-katex';
 // @ts-ignore
 import rehypeRaw from 'rehype-raw';
 // @ts-ignore
-import remarkGfm from 'remark-gfm';
-// @ts-ignore
 import remarkMath from 'remark-math';
 
 // @ts-ignore
@@ -36,7 +34,7 @@ import {
   supplementDocxPageNumbers,
   waitForDocxLayout,
 } from '../renderers/docxPagination';
-import { extractSnapshotStyles, preprocessMarkdown } from './markdownPreprocess';
+import { extractSnapshotStyles, preprocessMarkdown, REMARK_GFM_NO_SINGLE_TILDE } from './markdownPreprocess';
 import { fixPptxData } from './pptxFix';
 
 export interface DocumentSnapshotResult {
@@ -452,7 +450,7 @@ function renderMarkdownToHtml(markdown: string): string {
     createElement(
       ReactMarkdown as any,
       {
-        remarkPlugins: [remarkGfm, remarkMath],
+        remarkPlugins: [REMARK_GFM_NO_SINGLE_TILDE, remarkMath],
         rehypePlugins: [rehypeKatex, rehypeRaw],
         urlTransform: (url: string, _key?: string, node?: { tagName?: string }) => {
           const trimmed = url.trim();

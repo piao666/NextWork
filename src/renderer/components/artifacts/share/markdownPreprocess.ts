@@ -3,6 +3,22 @@
  * (documentShareSnapshot) and the in-app markdown viewer (MarkdownContent).
  */
 
+// @ts-ignore
+import remarkGfm from 'remark-gfm';
+
+/**
+ * `remark-gfm` accepts a *single* `~` as a strikethrough delimiter unless told
+ * otherwise — `singleTilde` defaults to true in
+ * micromark-extension-gfm-strikethrough. Chinese prose uses a lone `~` for
+ * ranges and approximations (`40~50℃`、`3~5 天`), so the first two tildes of a
+ * paragraph pair up and everything between them is rendered struck through:
+ * a "泡10~24小时" clause in a 妙招 paragraph came out with a line through it.
+ * Pin the standard `~~text~~` form instead, which is also what GitHub renders.
+ * Both remark entry points (viewer + share snapshot) must use this constant.
+ */
+// @ts-ignore
+export const REMARK_GFM_NO_SINGLE_TILDE = [remarkGfm, { singleTilde: false }];
+
 export interface SnapshotStyleOverrides {
   background: string;
   color: string;
