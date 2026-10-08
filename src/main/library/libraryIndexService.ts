@@ -46,6 +46,19 @@ interface LibraryIndexServiceOptions {
   onChanged: (payload: LibraryChangedPayload) => void;
   getMetadata: <T>(key: string) => T | undefined;
   setMetadata: <T>(key: string, value: T) => void;
+  /** 自动巡检要扫的工作目录（应用工作目录 + 各数字员工的工作目录）。 */
+  getWorkspaceDirectories: () => string[];
+}
+
+/**
+ * 目录导入的结果。`truncated` 为真表示目录过大、遍历在上限处提前结束，只收下了
+ * 已经走过的部分。只为服务内部与测试使用，不下发到渲染层。
+ */
+export interface LibraryImportLocalDirectoryData {
+  items: LocalArtifactItem[];
+  ignoredPaths: string[];
+  scannedCount: number;
+  truncated: boolean;
 }
 
 const LibraryIndexMetadataKey = {
@@ -113,6 +126,7 @@ export class LibraryIndexService {
   private readonly onChanged: (payload: LibraryChangedPayload) => void;
   private readonly getMetadata: LibraryIndexServiceOptions['getMetadata'];
   private readonly setMetadata: LibraryIndexServiceOptions['setMetadata'];
+  private readonly getWorkspaceDirectories: LibraryIndexServiceOptions['getWorkspaceDirectories'];
   private readonly watchers = new Map<string, DirectoryWatchEntry>();
   private readonly itemPaths = new Map<string, string>();
   private readonly watchTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -121,6 +135,8 @@ export class LibraryIndexService {
   private phase: LibraryIndexStatus['phase'] = LibraryIndexPhase.Idle;
   private stopped = false;
   private watcherDegraded = false;
+  private lastWorkspaceSyncAt = 0;
+  private workspaceSync: Promise<void> | null = null;
 
   constructor(options: LibraryIndexServiceOptions) {
     this.store = options.store;
@@ -128,6 +144,7 @@ export class LibraryIndexService {
     this.onChanged = options.onChanged;
     this.getMetadata = options.getMetadata;
     this.setMetadata = options.setMetadata;
+    this.getWorkspaceDirectories = options.getWorkspaceDirectories;
   }
 
   start(): void {
@@ -210,6 +227,99 @@ export class LibraryIndexService {
       this.onChanged({ reason: 'recorded', itemIds: items.map(item => item.itemId) });
     }
     return { items, ignoredPaths };
+  }
+
+  /**
+   * 递归导入一个目录下的可预览文件（BFS，广度优先）。只走 manual 通道：不建会话
+   * 关系、产物由「本地文件」哨兵分组呈现 —— 这是重装 / 删数据之后，把仍然留在
+   * 工作目录里的产物收回「本地产物」的唯一路径。
+   *
+   * 剪枝与容错：目录级复用 `isExcludedPath`（node_modules / .cowork-temp / 库缓存
+   * 目录）；单个目录读失败只记 ignored 不中断；符号链接一律跳过，避免与真实路径
+   * 重复入库或成环。上限见 LibraryLimits.SyncDirectoryMax*。
+   */
+  async importLocalDirectory(rootPath: string): Promise<LibraryImportLocalDirectoryData> {
+    const items: LocalArtifactItem[] = [];
+    const ignoredPaths: string[] = [];
+    let scannedCount = 0;
+    let truncated = false;
+    const queue: Array<{ directory: string; depth: number }> = [
+      { directory: path.resolve(rootPath), depth: 0 },
+    ];
+    for (let cursor = 0; cursor < queue.length && !truncated; cursor += 1) {
+      const { directory, depth } = queue[cursor];
+      if (depth > LibraryLimits.SyncDirectoryMaxDepth) continue;
+      let entries: fs.Dirent[];
+      try {
+        entries = await fs.promises.readdir(directory, { withFileTypes: true });
+      } catch {
+        ignoredPaths.push(directory);
+        continue;
+      }
+      for (const entry of entries) {
+        if (scannedCount >= LibraryLimits.SyncDirectoryMaxFiles) {
+          truncated = true;
+          break;
+        }
+        const entryPath = path.join(directory, entry.name);
+        if (entry.isDirectory()) {
+          if (!this.isExcludedPath(entryPath)) {
+            queue.push({ directory: entryPath, depth: depth + 1 });
+          }
+          continue;
+        }
+        if (!entry.isFile()) continue;
+        scannedCount += 1;
+        try {
+          const indexed = await this.resolveIndexedFile(entryPath, LibraryOrigin.Manual);
+          // 扩展名不可入库的文件属于正常跳过，不计入 ignoredPaths。
+          if (!indexed) continue;
+          const storedItem = this.store.upsertFile(indexed);
+          this.addWatch(storedItem.itemId, storedItem.filePath);
+          const visibleItem = this.store.getVisibleItem(storedItem.itemId);
+          if (visibleItem) items.push(visibleItem);
+        } catch {
+          ignoredPaths.push(entryPath);
+        }
+      }
+    }
+    if (items.length > 0) {
+      this.onChanged({ reason: LibraryChangeReason.Recorded, itemIds: items.map(item => item.itemId) });
+    }
+    return { items, ignoredPaths, scannedCount, truncated };
+  }
+
+  /**
+   * 打开「我的文件」时的自动巡检：把工作目录（以及各数字员工的工作目录）里还没
+   * 入库的可预览文件收进来。没有这个动作，重装 / 删除应用数据之后留在磁盘上的
+   * 产物就永远回不到列表 —— 索引不会自己发现文件，它只有「从会话消息解析出的
+   * 候选」这一个写入源，而会话已经随应用数据一起没了。
+   *
+   * 节流：页面每次打开都会调用，切页签会反复命中，所以同一窗口内直接返回。
+   * 并发调用共享同一次扫描。整个过程不阻塞调用方 —— 有新增产物时由 onChanged
+   * 推动渲染层刷新。
+   */
+  syncWorkspaceFiles(): void {
+    if (this.stopped || this.workspaceSync) return;
+    if (Date.now() - this.lastWorkspaceSyncAt < LibraryLimits.SyncWorkspaceIntervalMs) return;
+    const directories = [...new Set(this.getWorkspaceDirectories()
+      .map(directory => directory.trim())
+      .filter(directory => directory.length > 0)
+      .map(directory => path.resolve(directory)))];
+    if (directories.length === 0) return;
+    this.lastWorkspaceSyncAt = Date.now();
+    this.workspaceSync = (async () => {
+      for (const directory of directories) {
+        if (this.stopped) return;
+        try {
+          await this.importLocalDirectory(directory);
+        } catch (error) {
+          console.warn('[Library] Workspace sync failed:', directory, error);
+        }
+      }
+    })().finally(() => {
+      this.workspaceSync = null;
+    });
   }
 
   async repair(): Promise<LibraryIndexStatus> {

@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest';
 
-import { LibraryItemKind } from '../../../shared/library/constants';
+import { LibraryItemKind, LibraryLocalFilesSessionId } from '../../../shared/library/constants';
 import type { LibraryItem } from '../../../shared/library/types';
 import {
   getLibraryCardActionIds,
@@ -108,6 +108,22 @@ describe('library item action policy', () => {
     const item = {
       ...makeItem(LibraryItemKind.SharedFile),
       latestSession: undefined,
+    } as LibraryItem;
+    expect(getLibraryCardActionIds(item)).not.toContain(LibraryItemAction.RelatedSessions);
+  });
+
+  test('omits related sessions for an imported local artifact that only has a sentinel session', () => {
+    const item = {
+      ...makeItem(LibraryItemKind.LocalArtifact),
+      latestSession: {
+        sessionId: LibraryLocalFilesSessionId,
+        title: '',
+        agentId: 'main',
+        createdAt: 0,
+        updatedAt: 0,
+        lastRelatedAt: 0,
+      },
+      relatedSessionCount: 0,
     } as LibraryItem;
     expect(getLibraryCardActionIds(item)).not.toContain(LibraryItemAction.RelatedSessions);
   });

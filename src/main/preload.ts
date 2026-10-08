@@ -1124,6 +1124,7 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(LibraryIpc.RecordCandidates, candidates),
     addLocalFiles: (filePaths: string[]) =>
       ipcRenderer.invoke(LibraryIpc.AddLocalFiles, filePaths),
+    syncWorkspaceFiles: () => ipcRenderer.invoke(LibraryIpc.SyncWorkspaceFiles),
     setFavorite: (input: LibraryFavoriteInput) =>
       ipcRenderer.invoke(LibraryIpc.SetFavorite, input),
     openLocal: (itemId: string) => ipcRenderer.invoke(LibraryIpc.OpenLocal, itemId),

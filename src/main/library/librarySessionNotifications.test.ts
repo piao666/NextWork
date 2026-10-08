@@ -13,6 +13,7 @@ const createService = (relatedSessionIds: string[]) => {
     onChanged,
     getMetadata: () => undefined,
     setMetadata: () => undefined,
+    getWorkspaceDirectories: () => [],
   });
   return { service, onChanged, listSessionIdsWithArtifactRelations };
 };

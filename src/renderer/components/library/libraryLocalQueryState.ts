@@ -1,6 +1,7 @@
 import {
   LibraryAvailability,
   LibraryCategory,
+  LibraryOrigin,
 } from '../../../shared/library/constants';
 import { compareLibraryLocalItems } from '../../../shared/library/localOrdering';
 import type {
@@ -71,7 +72,10 @@ export const matchesLibraryLocalQuery = (
   item: LocalArtifactItem,
   query: LibraryLocalQuery,
 ): boolean => {
-  if (item.availability === LibraryAvailability.Missing || item.relatedSessionCount < 1) return false;
+  if (item.availability === LibraryAvailability.Missing) return false;
+  // 手动添加 / 从磁盘导入的产物没有会话关系（relatedSessionCount 恒为 0），
+  // 可见性由哨兵会话保证，不能按关系计数排除。
+  if (item.relatedSessionCount < 1 && item.origin !== LibraryOrigin.Manual) return false;
   if (query.category !== LibraryCategory.All && item.category !== query.category) return false;
   if (query.favoritesOnly && !item.isFavorite) return false;
   const keyword = normalizeSearchText(query.keyword.trim());

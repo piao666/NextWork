@@ -1698,6 +1698,7 @@ interface IElectronAPI {
     addLocalFiles: (
       filePaths: string[],
     ) => Promise<LibraryResult<LibraryAddLocalFilesData>>;
+    syncWorkspaceFiles: () => Promise<LibraryResult<undefined>>;
     setFavorite: (
       input: LibraryFavoriteInput,
     ) => Promise<LibraryResult<{ favorite: boolean }>>;

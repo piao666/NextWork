@@ -43,9 +43,13 @@ const PREVIEW_PROMOTED_ACTIONS = new Set<LibraryItemAction>([
   LibraryItemAction.ToggleFavorite,
 ]);
 
+// 本地产物必须以关系计数为准，不能看 latestSession：手动添加 / 从磁盘导入的产物
+// 没有关系行，但会被补上一个哨兵会话（见 LibraryLocalFilesSessionId），拿它当
+// 「有归属」会凭空长出一个点进去必定失败的「关联任务」入口。
 const hasRelatedSessions = (item: LibraryItem): boolean => (
-  Boolean(item.latestSession)
-  || (item.itemKind === LibraryItemKind.LocalArtifact && item.relatedSessionCount > 0)
+  item.itemKind === LibraryItemKind.LocalArtifact
+    ? item.relatedSessionCount > 0
+    : Boolean(item.latestSession)
 );
 
 const getLibraryItemActionIds = (item: LibraryItem): readonly LibraryItemAction[] => {

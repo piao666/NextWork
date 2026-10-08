@@ -8,6 +8,7 @@ import {
   LibraryErrorCode,
   LibraryFavoriteScope,
   LibraryItemKind,
+  LibraryLocalFilesSessionId,
   LibraryLocalProtocol,
   LibraryLocalSort,
   LibraryOrigin,
@@ -143,7 +144,7 @@ describe('LibraryLocalStore', () => {
     insertSession('session-1', 'Visible task', 100);
     const visible = upsertLinkedFile();
     const hidden = store.upsertFile({
-      ...indexedFile(200, LibraryOrigin.Manual),
+      ...indexedFile(200, LibraryOrigin.Backfill),
       pathKey: '/workspace/hidden.pdf',
       filePath: '/workspace/hidden.pdf',
       fileName: 'hidden.pdf',
@@ -153,6 +154,65 @@ describe('LibraryLocalStore', () => {
       items: [expect.objectContaining({ itemId: visible.itemId })],
       unavailableItemIds: [hidden.itemId, 'unknown'],
     });
+  });
+
+  test('keeps an unowned manual artifact visible under the local-files sentinel task', () => {
+    insertSession('session-1', 'Visible task', 100);
+    const linked = upsertLinkedFile();
+    const manual = store.upsertFile({
+      ...indexedFile(300, LibraryOrigin.Manual),
+      pathKey: '/workspace/imported.pdf',
+      filePath: '/workspace/imported.pdf',
+      fileName: 'imported.pdf',
+    });
+
+    const page = store.list({ pageSize: 1 });
+    // 哨兵时间戳为 0，无会话归属的产物稳定排在所有真实会话之后。
+    expect(page.list.map(item => item.itemId)).toEqual([linked.itemId]);
+    expect(page.hasMore).toBe(true);
+    const tail = store.list({ pageSize: 1, cursor: page.nextCursor });
+    expect(tail.list.map(item => item.itemId)).toEqual([manual.itemId]);
+    expect(tail.list[0]).toMatchObject({
+      itemId: manual.itemId,
+      relatedSessionCount: 0,
+      latestSession: {
+        sessionId: LibraryLocalFilesSessionId,
+        title: '',
+        agentId: 'main',
+        createdAt: 0,
+        updatedAt: 0,
+        lastRelatedAt: 0,
+      },
+    });
+    expect(store.list().counts.total).toBe(2);
+    // 哨兵 ref 必须能过下游的排序/分页校验器。
+    expect(() => getLibraryLocalOrderKey(tail.list[0])).not.toThrow();
+    expect(store.getVisibleItem(manual.itemId)).toMatchObject({ itemId: manual.itemId });
+    expect(store.getDetail(manual.itemId)?.sessions).toEqual([]);
+  });
+
+  test('groups unowned manual artifacts into the sentinel task and lists them by that id', () => {
+    insertSession('session-1', 'Task', 100);
+    upsertLinkedFile();
+    const manual = store.upsertFile({
+      ...indexedFile(300, LibraryOrigin.Manual),
+      pathKey: '/workspace/imported.pdf',
+      filePath: '/workspace/imported.pdf',
+      fileName: 'imported.pdf',
+    });
+
+    const groups = store.listTaskGroups();
+    expect(groups.groups.map(group => group.session.sessionId))
+      .toEqual(['session-1', LibraryLocalFilesSessionId]);
+    expect(groups.counts.total).toBe(2);
+    const sentinel = groups.groups[1];
+    expect(sentinel.matchedFileCount).toBe(1);
+    expect(sentinel.previewItems.map(item => item.itemId)).toEqual([manual.itemId]);
+
+    const items = store.listTaskItems({ sessionId: LibraryLocalFilesSessionId });
+    expect(items.session).toMatchObject({ sessionId: LibraryLocalFilesSessionId, title: '' });
+    expect(items.matchedFileCount).toBe(1);
+    expect(items.items.map(item => item.itemId)).toEqual([manual.itemId]);
   });
 
   test('restores the same indexed artifact and favorite when a new task links the file', () => {
@@ -254,7 +314,7 @@ describe('LibraryLocalStore', () => {
 
   test('applies task visibility before pagination so hidden rows cannot create short pages', () => {
     insertSession('session-1', 'Task', 100);
-    const hidden = store.upsertFile(indexedFile(400, LibraryOrigin.Manual));
+    const hidden = store.upsertFile(indexedFile(400, LibraryOrigin.Backfill));
     const newest = upsertLinkedFile({
       ...indexedFile(300),
       pathKey: '/workspace/newest.pdf',
@@ -286,7 +346,7 @@ describe('LibraryLocalStore', () => {
   });
 
   test('rejects a late relation when its task no longer exists', () => {
-    const stored = store.upsertFile(indexedFile(100, LibraryOrigin.Manual));
+    const stored = store.upsertFile(indexedFile(100, LibraryOrigin.Backfill));
 
     const rejected = store.upsertFile(indexedFile(200), candidate('deleted-session', 200));
 

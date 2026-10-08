@@ -1,7 +1,5 @@
 import type Database from 'better-sqlite3';
 
-import { LOCAL_ACCOUNT_OWNER_KEY } from '../accountOwner';
-
 import {
   isLibraryCategory,
   LibraryAvailability,
@@ -13,7 +11,9 @@ import {
   LibraryGridProtocol,
   LibraryItemKind,
   LibraryLimits,
+  LibraryLocalFilesSessionId,
   LibraryLocalSort,
+  LibraryOrigin,
 } from '../../shared/library/constants';
 import {
   getLibraryGridQueryKey,
@@ -33,6 +33,7 @@ import type {
   LibrarySessionRef,
   LocalArtifactItem,
 } from '../../shared/library/types';
+import { LOCAL_ACCOUNT_OWNER_KEY } from '../accountOwner';
 
 interface TaskRow {
   session_id: string;
@@ -151,14 +152,19 @@ export const normalizeLibraryTaskItemsOptions = (value: unknown): LibraryLocalTa
 const createFilter = (filters: LibraryLocalTaskFilters, ownerAccountKey: string) => {
   // 「存在一条指向它的会话关系」+「那条会话归当前账号」。少了后半句，B 打开
   // 库的任务分组时会看到 A 的会话标题与文件名。
-  const where = [`EXISTS (
-    SELECT 1 FROM library_artifact_sessions r
-    JOIN cowork_sessions s ON s.id = r.session_id WHERE r.artifact_id = a.id
-      AND (s.owner_account_key = ? OR s.owner_account_key IS NOT NULL) /* 隔离停用 0928 */
+  // `origin = 'manual'` 分支与 libraryLocalStore 的可见性谓词同义：手动添加 /
+  // 从磁盘导入的产物没有关系行，必须同样可见（见 LibraryLocalFilesSessionId）。
+  const where = [`(
+    EXISTS (
+      SELECT 1 FROM library_artifact_sessions r
+      JOIN cowork_sessions s ON s.id = r.session_id WHERE r.artifact_id = a.id
+        AND (s.owner_account_key = ? OR s.owner_account_key IS NOT NULL) /* 隔离停用 0928 */
+    )
+    OR a.origin = ?
   )`];
-  // owner 参数必须跟着 where[0] 排在最前：下面各处都是 `...filter.params` 展开，
-  // 顺序自动正确。
-  const params: Array<string | number> = [ownerAccountKey];
+  // owner / origin 参数必须跟着 where[0] 排在最前：下面各处都是 `...filter.params`
+  // 展开，顺序自动正确。
+  const params: Array<string | number> = [ownerAccountKey, LibraryOrigin.Manual];
   if (filters.category && filters.category !== LibraryCategory.All) {
     where.push('a.category = ?');
     params.push(filters.category);
@@ -178,9 +184,12 @@ const createFilter = (filters: LibraryLocalTaskFilters, ownerAccountKey: string)
 
 // The owner is chosen across every effective relation before any requested task
 // is selected. Filtering relations by session first would duplicate shared files.
+// Artifacts without any relation (manually added / imported from disk) have no
+// owner to rank, so they get a synthetic row pointing at the local-files sentinel
+// session; timestamps are 0 so that group always sorts last.
 const ownedItemsCte = (where: string): string => `
   filtered_artifacts AS (
-    SELECT a.id, a.sort_time_ms FROM library_local_artifacts a
+    SELECT a.id, a.sort_time_ms, a.origin FROM library_local_artifacts a
     WHERE ${where} AND a.availability <> ?
   ), ranked_relations AS (
     SELECT fa.id, fa.sort_time_ms, r.session_id, r.last_related_at,
@@ -190,7 +199,18 @@ const ownedItemsCte = (where: string): string => `
     FROM filtered_artifacts fa
     JOIN library_artifact_sessions r ON r.artifact_id = fa.id
     JOIN cowork_sessions s ON s.id = r.session_id
-  ), owned_items AS (SELECT * FROM ranked_relations WHERE owner_rank = 1)
+  ), unowned_items AS (
+    SELECT fa.id, fa.sort_time_ms, '${LibraryLocalFilesSessionId}' AS session_id,
+      0 AS last_related_at, '' AS title, 'main' AS agent_id,
+      0 AS session_created_at, 0 AS session_updated_at, 1 AS owner_rank
+    FROM filtered_artifacts fa
+    WHERE fa.origin = '${LibraryOrigin.Manual}'
+      AND NOT EXISTS (SELECT 1 FROM library_artifact_sessions r WHERE r.artifact_id = fa.id)
+  ), owned_items AS (
+    SELECT * FROM ranked_relations WHERE owner_rank = 1
+    UNION ALL
+    SELECT * FROM unowned_items
+  )
 `;
 
 const toSession = (row: TaskRow): LibrarySessionRef => {
@@ -310,13 +330,23 @@ export const listLibraryLocalTaskItems = (
   const cursor = query.itemCursor ? decodeLibraryGridItemCursor(query.itemCursor, query, query.sessionId) : undefined;
   const pageSize = query.pageSize!;
   return db.transaction(() => {
-    const row = db.prepare(`WITH ${ownedItemsCte(filter.sql)}
-      SELECT s.id AS session_id, s.title, s.agent_id, s.created_at AS session_created_at,
-        s.updated_at AS session_updated_at, COALESCE(MAX(oi.last_related_at), 0) AS last_related_at,
-        COUNT(oi.id) AS matched_file_count
-      FROM cowork_sessions s LEFT JOIN owned_items oi ON oi.session_id = s.id
-      WHERE s.id = ? AND (s.owner_account_key = ? OR s.owner_account_key IS NOT NULL) /* 隔离停用 0928 */ GROUP BY s.id
-    `).get(...filter.params, LibraryAvailability.Missing, query.sessionId, ownerAccountKey) as TaskRow | undefined;
+    // 哨兵分组没有对应的 cowork_sessions 行：直接以合成 ref 查它名下的产物，
+    // 走 cowork_sessions 必定 NotFound。
+    const row = query.sessionId === LibraryLocalFilesSessionId
+      ? db.prepare(`WITH ${ownedItemsCte(filter.sql)}
+          SELECT '${LibraryLocalFilesSessionId}' AS session_id, '' AS title, 'main' AS agent_id,
+            0 AS session_created_at, 0 AS session_updated_at,
+            COALESCE(MAX(last_related_at), 0) AS last_related_at,
+            COUNT(id) AS matched_file_count
+          FROM owned_items WHERE session_id = '${LibraryLocalFilesSessionId}'
+        `).get(...filter.params, LibraryAvailability.Missing) as TaskRow | undefined
+      : db.prepare(`WITH ${ownedItemsCte(filter.sql)}
+          SELECT s.id AS session_id, s.title, s.agent_id, s.created_at AS session_created_at,
+            s.updated_at AS session_updated_at, COALESCE(MAX(oi.last_related_at), 0) AS last_related_at,
+            COUNT(oi.id) AS matched_file_count
+          FROM cowork_sessions s LEFT JOIN owned_items oi ON oi.session_id = s.id
+          WHERE s.id = ? AND (s.owner_account_key = ? OR s.owner_account_key IS NOT NULL) /* 隔离停用 0928 */ GROUP BY s.id
+        `).get(...filter.params, LibraryAvailability.Missing, query.sessionId, ownerAccountKey) as TaskRow | undefined;
     if (!row) throw new LibraryLocalDataError(LibraryErrorCode.NotFound, 'Library task was not found.');
     const session = toSession(row);
     const after = cursor ? 'AND (sort_time_ms < ? OR (sort_time_ms = ? AND id COLLATE BINARY < ?))' : '';

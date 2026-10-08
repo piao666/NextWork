@@ -340,6 +340,20 @@ export const registerLibraryIpcHandlers = ({
     }
   });
 
+  // 打开「我的文件」时的自动巡检。目录由主进程从设置里取（渲染层不传参），
+  // 立即返回：扫描在后台跑，发现新产物时由 Changed 推动渲染层刷新。
+  ipcMain.handle(LibraryIpc.SyncWorkspaceFiles, () => {
+    try {
+      indexService.syncWorkspaceFiles();
+      return success(undefined);
+    } catch (error) {
+      return failure(
+        LibraryErrorCode.Internal,
+        error instanceof Error ? error.message : 'Workspace sync could not be started.',
+      );
+    }
+  });
+
   ipcMain.handle(LibraryIpc.SetFavorite, (_event, value: unknown) => {
     try {
       if (!value || typeof value !== 'object' || Array.isArray(value)) {

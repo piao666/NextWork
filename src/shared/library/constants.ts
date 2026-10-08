@@ -174,6 +174,7 @@ export const LibraryIpc = {
   GetLocalDetail: 'library:getLocalDetail',
   RecordCandidates: 'library:recordCandidates',
   AddLocalFiles: 'library:addLocalFiles',
+  SyncWorkspaceFiles: 'library:syncWorkspaceFiles',
   SetFavorite: 'library:setFavorite',
   OpenLocal: 'library:openLocal',
   RevealLocal: 'library:revealLocal',
@@ -203,7 +204,24 @@ export const LibraryLimits = {
   ReconcileIntervalMs: 60_000,
   RecentVerificationWindowMs: 10 * 60_000,
   MissingRetentionMs: 7 * 24 * 60 * 60_000,
+  // 自动巡检工作目录时的遍历护栏：目录可能很大（用户把工作目录设到磁盘根或
+  // home），没有上限会长时间占住主进程。
+  SyncDirectoryMaxFiles: 5_000,
+  SyncDirectoryMaxDepth: 12,
+  // 巡检节流窗口：每次打开「我的文件」都会触发，切页签会反复命中。
+  SyncWorkspaceIntervalMs: 60_000,
 } as const;
+
+/**
+ * 无会话归属产物的伪分组标识。手动添加 / 从磁盘导入的产物的 origin 是
+ * `manual`、没有 `library_artifact_sessions` 关系，但必须能在「本地产物」
+ * 列表里显示——否则重装或删数据后，留在工作目录里的产物永远回不来。
+ * 列表按会话分组，所以给这类产物合成一个稳定的伪会话（见
+ * libraryLocalStore 的哨兵 latestSession 与 libraryLocalTaskQuery 的
+ * UNION 分支）。必须满足 `isLibraryIdentifier`：非空且不超过
+ * LibraryLimits.MaxIdentifierLength。
+ */
+export const LibraryLocalFilesSessionId = 'library-local-files';
 
 /**
  * 索引策略版本：产物识别规则一变就必须 +1。渲染层发现版本不一致会清掉回填游标

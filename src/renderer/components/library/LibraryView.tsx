@@ -31,6 +31,7 @@ import {
   LibraryErrorCode,
   LibraryItemKind,
   LibraryLimits,
+  LibraryLocalFilesSessionId,
   LibraryLocalProtocol,
   LibraryLocalSort,
   LibrarySourceFilter,
@@ -139,7 +140,7 @@ import {
 } from './libraryRefreshCoordinator';
 import { getLibrarySessionAnchorKey, type LibraryScrollAnchor } from './libraryScrollAnchor';
 import LibraryCloudView from './LibrarySharedFilesView';
-import { groupLibraryItemsByTask } from './libraryTaskGrouping';
+import { groupLibraryItemsByTask, LIBRARY_LOCAL_FILES_DATE_KEY } from './libraryTaskGrouping';
 import LibraryThumbnail from './LibraryThumbnail';
 import LibraryVirtualizedGroups, {
   LIBRARY_GRID_STYLE,
@@ -234,6 +235,14 @@ const formatLibrarySessionTime = (value: number): string => new Intl.DateTimeFor
   i18nService.getLanguage() === 'zh' ? 'zh-CN' : 'en-US',
   { hour: '2-digit', minute: '2-digit' },
 ).format(new Date(value));
+
+/**
+ * 「本地文件」组的会话时间恒为哨兵 0，展示时退回组内最新产物的时间，
+ * 否则标题旁会显示 1970 年。
+ */
+const getLocalFilesGroupSortTime = (items: ReadonlyArray<{ sortTime: number }>): number => (
+  items.reduce((latest, item) => Math.max(latest, item.sortTime), 0)
+);
 
 const SourceTab: React.FC<{
   source: LibrarySourceFilter;
@@ -1170,6 +1179,10 @@ const LibraryViewContent: React.FC<LibraryViewProps> = ({
 
   useEffect(() => {
     mountedRef.current = true;
+    // 打开「我的文件」时自动巡检工作目录：索引自己不认磁盘上的文件，重装或删除
+    // 应用数据之后留在工作目录里的产物只能靠这一步收回来。主进程侧带节流，
+    // 扫描完有新产物会通过 Changed 推回这里刷新。
+    void window.electron.library.syncWorkspaceFiles();
     const coordinator = new LibraryRefreshCoordinator({
       onFlush: batch => refreshBatchHandlerRef.current(batch),
       onError: refreshError => {
@@ -1249,26 +1262,36 @@ const LibraryViewContent: React.FC<LibraryViewProps> = ({
       const dates = new Map<string, LibraryDateGroup>();
       for (const group of taskGrid.groups) {
         const sessionId = group.session.sessionId;
-        const dateKey = getLibraryDateGroupKey(group.session.updatedAt);
+        const isLocalFiles = sessionId === LibraryLocalFilesSessionId;
+        const dateKey = isLocalFiles
+          ? LIBRARY_LOCAL_FILES_DATE_KEY
+          : getLibraryDateGroupKey(group.session.updatedAt);
         let date = dates.get(dateKey);
         if (!date) {
           date = {
             key: dateKey,
-            title: formatLibraryDateGroupTitle(group.session.updatedAt, {
-              locale,
-              todayLabel: i18nService.t('libraryTime_today'),
-              yesterdayLabel: i18nService.t('libraryTime_yesterday'),
-              now,
-            }),
+            title: isLocalFiles
+              ? i18nService.t('libraryLocalFilesGroup')
+              : formatLibraryDateGroupTitle(group.session.updatedAt, {
+                locale,
+                todayLabel: i18nService.t('libraryTime_today'),
+                yesterdayLabel: i18nService.t('libraryTime_yesterday'),
+                now,
+              }),
             sessionGroups: [],
           };
           dates.set(dateKey, date);
         }
         date.sessionGroups.push({
           key: sessionId,
-          session: group.session,
-          title: group.session.title,
-          sortTime: group.session.updatedAt,
+          // 哨兵组没有可跳转的会话：带上 session 会让标题变成按钮，点击去打开一个
+          // 并不存在的 cowork 会话（onOpenSession 直接 loadSession）。
+          ...(isLocalFiles ? {} : { session: group.session }),
+          // 哨兵组的「本地文件」标题由日期层给出，会话层不再重复一遍。
+          title: isLocalFiles ? '' : group.session.title,
+          sortTime: isLocalFiles
+            ? getLocalFilesGroupSortTime(group.items)
+            : group.session.updatedAt,
           items: group.items,
           disclosure: {
             expanded: group.expanded,
@@ -1286,25 +1309,31 @@ const LibraryViewContent: React.FC<LibraryViewProps> = ({
       return [...dates.values()];
     }
     return groupLibraryItemsByTask(localData.list).map(dateBucket => {
+      const isLocalFilesDate = dateBucket.dateKey === LIBRARY_LOCAL_FILES_DATE_KEY;
       const sessionGroups = dateBucket.sessionBuckets.map(sessionBucket => {
         const firstItem = sessionBucket.items[0];
         const session = firstItem.latestSession;
+        const isLocalFiles = session.sessionId === LibraryLocalFilesSessionId;
         return {
           key: `${dateBucket.dateKey}:${sessionBucket.sessionKey}`,
-          title: session?.title ?? i18nService.t('libraryCloudGroup'),
-          sortTime: sessionBucket.representativeTime,
-          ...(session ? { session } : {}),
+          title: isLocalFiles ? '' : session.title,
+          sortTime: isLocalFiles
+            ? getLocalFilesGroupSortTime(sessionBucket.items)
+            : sessionBucket.representativeTime,
+          ...(isLocalFiles ? {} : { session }),
           items: sessionBucket.items,
         };
       });
       return {
         key: dateBucket.dateKey,
-        title: formatLibraryDateGroupTitle(dateBucket.representativeTime, {
-          locale,
-          todayLabel: i18nService.t('libraryTime_today'),
-          yesterdayLabel: i18nService.t('libraryTime_yesterday'),
-          now,
-        }),
+        title: isLocalFilesDate
+          ? i18nService.t('libraryLocalFilesGroup')
+          : formatLibraryDateGroupTitle(dateBucket.representativeTime, {
+            locale,
+            todayLabel: i18nService.t('libraryTime_today'),
+            yesterdayLabel: i18nService.t('libraryTime_yesterday'),
+            now,
+          }),
         sessionGroups,
       };
     });

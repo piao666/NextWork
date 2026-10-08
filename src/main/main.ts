@@ -18184,6 +18184,12 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       onChanged: emitLibraryChanged,
       getMetadata: key => store?.get(key),
       setMetadata: (key, value) => store?.set(key, value),
+      // 自动巡检的落点：应用工作目录 + 各数字员工自己的工作目录。产物只可能落在
+      // 这些地方，扫它们既不会漏，也不会把用户自己的文档目录拉进资料库。
+      getWorkspaceDirectories: () => [
+        getCoworkStore().getConfig().workingDirectory,
+        ...getAgentManager().listAgents().map(agent => agent.workingDirectory ?? ''),
+      ],
     });
     // 清掉历史遗留的孤儿会话（挂在已删除数字员工上的那些）：它们没有归属、点进去也
     // 打不通模型，引擎只会回 `Session patch failed unexpectedly`（2026-09-21 实测）。

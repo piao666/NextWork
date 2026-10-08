@@ -1,7 +1,6 @@
 import type Database from 'better-sqlite3';
 import crypto from 'crypto';
 
-import { LOCAL_ACCOUNT_OWNER_KEY } from '../accountOwner';
 import {
   type LibraryArtifactType,
   LibraryAvailability,
@@ -10,6 +9,7 @@ import {
   LibraryFavoriteScope,
   LibraryItemKind,
   LibraryLimits,
+  LibraryLocalFilesSessionId,
   LibraryLocalProtocol,
   LibraryLocalSort,
   LibraryOrigin,
@@ -39,6 +39,7 @@ import type {
   LibrarySessionRelation,
   LocalArtifactItem,
 } from '../../shared/library/types';
+import { LOCAL_ACCOUNT_OWNER_KEY } from '../accountOwner';
 import { listLibraryLocalTaskGroups, listLibraryLocalTaskItems } from './libraryLocalTaskQuery';
 
 interface LocalArtifactRow {
@@ -116,13 +117,33 @@ export type LibraryStoredLocalArtifact = Omit<LocalArtifactItem, 'latestSession'
 // 可见性 = 「存在一条指向它的会话关系」**且**那条会话归当前账号。
 // 少了后半句，B 的「库」会直接列出 A 的产物（文件名 + 绝对路径 + 会话标题），
 // 点开还能拉起 A 的会话 —— 而 library_* 表自身没有账号维度，只能靠 JOIN 会话拿。
-const VISIBLE_TASK_RELATION_PREDICATE = `EXISTS (
-  SELECT 1
-  FROM library_artifact_sessions visible_relation
-  JOIN cowork_sessions visible_session ON visible_session.id = visible_relation.session_id
-  WHERE visible_relation.artifact_id = a.id
-    AND (visible_session.owner_account_key = ? OR visible_session.owner_account_key IS NOT NULL) /* 隔离停用 0928 */
+// `origin = 'manual'` 分支是无会话归属产物的唯一入口：手动添加 / 从磁盘导入的产物
+// 没有关系行（重装或删数据后留在工作目录里的产物就属于这类），不放行就永远回不到
+// 列表。参数顺序固定为 (ownerAccountKey, LibraryOrigin.Manual)，调用点按序传。
+const VISIBLE_TASK_RELATION_PREDICATE = `(
+  EXISTS (
+    SELECT 1
+    FROM library_artifact_sessions visible_relation
+    JOIN cowork_sessions visible_session ON visible_session.id = visible_relation.session_id
+    WHERE visible_relation.artifact_id = a.id
+      AND (visible_session.owner_account_key = ? OR visible_session.owner_account_key IS NOT NULL) /* 隔离停用 0928 */
+  )
+  OR a.origin = ?
 )`;
+
+/**
+ * 无会话归属产物的哨兵会话。时间戳全 0：保证「本地文件」分组稳定排在列表末尾，
+ * 且 `isLibraryTimestamp(0)` 为真、`sessionId` 满足 `isLibraryIdentifier`，因此
+ * 排序键、分页校验、网格校验、预览弹窗等下游校验器无需特判即可通过。
+ */
+const LOCAL_FILES_SESSION: LibrarySessionRef = {
+  sessionId: LibraryLocalFilesSessionId,
+  title: '',
+  agentId: 'main',
+  createdAt: 0,
+  updatedAt: 0,
+  lastRelatedAt: 0,
+};
 
 const escapeLike = (value: string): string => value.replace(/[\\%_]/g, match => `\\${match}`);
 
@@ -209,8 +230,9 @@ export class LibraryLocalStore {
       throw new LibraryLocalDataError(LibraryErrorCode.InvalidCursor, 'Invalid local library cursor.');
     }
     const where: string[] = [VISIBLE_TASK_RELATION_PREDICATE];
-    // 谓词排在 where[0]，它的 owner 参数也必须排在最前（后面按 where 顺序追加）。
-    const params: Array<string | number> = [this.getOwnerAccountKey()];
+    // 谓词排在 where[0]，它的两个参数（owner、manual 放行）也必须排在最前
+    // （后面按 where 顺序追加）。
+    const params: Array<string | number> = [this.getOwnerAccountKey(), LibraryOrigin.Manual];
 
     if (options.category && options.category !== LibraryCategory.All) {
       where.push('a.category = ?');
@@ -290,6 +312,18 @@ export class LibraryLocalStore {
       ), owned_items AS (
         SELECT fa.*, rr.* FROM filtered_artifacts fa
         JOIN ranked_relations rr ON rr.artifact_id = fa.id AND rr.relation_rank = 1
+        UNION ALL
+        SELECT fa.*, fa.id AS artifact_id, '${LibraryLocalFilesSessionId}' AS session_id,
+          '${LibraryRelationKind.Referenced}' AS relation_kind, 0 AS first_related_at,
+          0 AS last_related_at, NULL AS last_message_id, NULL AS session_artifact_id,
+          '' AS title, 'main' AS agent_id, 0 AS session_created_at,
+          0 AS session_updated_at, 1 AS relation_rank
+        FROM filtered_artifacts fa
+        WHERE fa.origin = '${LibraryOrigin.Manual}'
+          AND NOT EXISTS (
+            SELECT 1 FROM library_artifact_sessions owned_relation
+            WHERE owned_relation.artifact_id = fa.id
+          )
       )
       SELECT * FROM owned_items
       ${cursorWhere}
@@ -334,7 +368,7 @@ export class LibraryLocalStore {
       WHERE a.id = ?
         AND a.availability <> ?
         AND ${VISIBLE_TASK_RELATION_PREDICATE}
-    `).get(itemId, LibraryAvailability.Missing, this.getOwnerAccountKey()) as LocalArtifactRow | undefined;
+    `).get(itemId, LibraryAvailability.Missing, this.getOwnerAccountKey(), LibraryOrigin.Manual) as LocalArtifactRow | undefined;
     if (!row) return null;
     const item = this.hydrateVisibleRows([row])[0];
     if (!item) return null;
@@ -350,7 +384,7 @@ export class LibraryLocalStore {
       WHERE a.id = ?
         AND a.availability <> ?
         AND ${VISIBLE_TASK_RELATION_PREDICATE}
-    `).get(itemId, LibraryAvailability.Missing, this.getOwnerAccountKey()) as LocalArtifactRow | undefined;
+    `).get(itemId, LibraryAvailability.Missing, this.getOwnerAccountKey(), LibraryOrigin.Manual) as LocalArtifactRow | undefined;
     if (!row) return null;
     return this.hydrateVisibleRows([row])[0] ?? null;
   }
@@ -365,7 +399,7 @@ export class LibraryLocalStore {
       WHERE a.id IN (${placeholders})
         AND a.availability <> ?
         AND ${VISIBLE_TASK_RELATION_PREDICATE}
-    `).all(...itemIds, LibraryAvailability.Missing, this.getOwnerAccountKey()) as LocalArtifactRow[];
+    `).all(...itemIds, LibraryAvailability.Missing, this.getOwnerAccountKey(), LibraryOrigin.Manual) as LocalArtifactRow[];
     const items = this.hydrateVisibleRows(rows);
     const visibleItemIds = new Set(items.map(item => item.itemId));
     return {
@@ -858,8 +892,11 @@ export class LibraryLocalStore {
 
   private hydrateVisibleRows(rows: LocalArtifactRow[], owners?: RelationRow[]): LocalArtifactItem[] {
     const items = this.hydrateRows(rows, owners);
+    // latestSession 的有无即「有归属会话」：真会话来自关系表，手动入库的产物拿的是
+    // 合成哨兵（见 hydrateRows）。不能再要求 relatedSessionCount > 0，否则手动添加 /
+    // 从磁盘导入的产物会被这里静默丢掉。
     const visibleItems = items.filter((item): item is LocalArtifactItem => (
-      Boolean(item.latestSession) && item.relatedSessionCount > 0
+      Boolean(item.latestSession)
     ));
     if (visibleItems.length !== items.length) {
       throw new LibraryLocalDataError(LibraryErrorCode.InvalidLocalData, 'Local library owner projection is unavailable.');
@@ -897,6 +934,9 @@ export class LibraryLocalStore {
       if (!isLibraryIdentifier(row.id)) {
         throw new LibraryLocalDataError(LibraryErrorCode.InvalidLocalData, 'Invalid local library item identifier.');
       }
+      // 无会话归属的手动产物没有关系行，补哨兵会话，让它落进「本地文件」分组。
+      const latestSession = latestByArtifact.get(row.id)
+        ?? (row.origin === LibraryOrigin.Manual ? LOCAL_FILES_SESSION : undefined);
       return {
         itemKind: LibraryItemKind.LocalArtifact,
         itemId: row.id,
@@ -905,7 +945,7 @@ export class LibraryLocalStore {
         sortTime: row.sort_time_ms,
         createdAt: row.created_at,
         isFavorite: favoriteIds.has(row.id),
-        ...(latestByArtifact.get(row.id) ? { latestSession: latestByArtifact.get(row.id) } : {}),
+        ...(latestSession ? { latestSession } : {}),
         filePath: row.file_path,
         artifactType: row.artifact_type,
         extension: row.extension,

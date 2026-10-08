@@ -404,13 +404,16 @@ const LibraryVirtualizedGroups: React.FC<{
                   >
                     {row.group.title}
                   </button>
-                ) : (
+                ) : row.group.title ? (
                   <h3
                     title={row.group.title}
                     className={`min-w-0 max-w-xl truncate ${MANAGEMENT_TITLE_TEXT} font-semibold text-foreground`}
                   >
                     {row.group.title}
                   </h3>
+                ) : (
+                  // 无会话的哨兵组不给标题（标题由日期层给出），占位以保持右侧控件靠右。
+                  <span aria-hidden="true" />
                 )}
                 <div className="flex shrink-0 items-center gap-3">
                   {viewMode === LibraryViewMode.Grid && (

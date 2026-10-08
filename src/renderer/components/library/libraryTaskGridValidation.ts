@@ -6,6 +6,7 @@ import {
   LibraryItemKind,
   LibraryLimits,
   LibraryLocalSort,
+  LibraryOrigin,
 } from '../../../shared/library/constants';
 import {
   getLibraryGridQueryKey,
@@ -89,7 +90,10 @@ const validateItems = (values: unknown, session: LibrarySessionRef): LocalArtifa
       || !isLibraryTimestamp(value.createdAt)
       || (value.availability !== LibraryAvailability.Available
         && value.availability !== LibraryAvailability.PermissionDenied)
-      || !isCount(value.relatedSessionCount) || value.relatedSessionCount < 1
+      || !isCount(value.relatedSessionCount)
+      // 手动添加 / 从磁盘导入的产物没有会话关系，计数恒为 0；它的可见性由哨兵会话
+      // 保证（下面的 sameLibraryGridSession 仍会校验哨兵 ref）。
+      || (value.relatedSessionCount < 1 && value.origin !== LibraryOrigin.Manual)
       || typeof value.filePath !== 'string' || typeof value.isFavorite !== 'boolean') {
       return invalid('Invalid task grid artifact.');
     }

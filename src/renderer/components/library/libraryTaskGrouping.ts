@@ -1,9 +1,17 @@
+import { LibraryLocalFilesSessionId } from '../../../shared/library/constants';
 import { compareLibraryLocalItems } from '../../../shared/library/localOrdering';
 import type { LocalArtifactItem } from '../../../shared/library/types';
 import {
   getLibraryDateGroupKey,
   type LibraryDateSessionBucket,
 } from './libraryDateGrouping';
+
+/**
+ * 无会话归属产物（手动添加 / 磁盘导入）的日期桶标识。它们的时间戳是哨兵 0，
+ * 落进真实日期桶会显示成 1970 年，所以单独成桶；排序上哨兵时间最小，
+ * 这个桶自然排在最后。
+ */
+export const LIBRARY_LOCAL_FILES_DATE_KEY = 'local-files';
 
 /** Input is a validated snapshot. Task ordering precedes file/date grouping. */
 export const groupLibraryItemsByTask = (
@@ -15,7 +23,9 @@ export const groupLibraryItemsByTask = (
     const session = item.latestSession;
     let task = tasks.get(session.sessionId);
     if (!task) {
-      const dateKey = getLibraryDateGroupKey(session.updatedAt);
+      const dateKey = session.sessionId === LibraryLocalFilesSessionId
+        ? LIBRARY_LOCAL_FILES_DATE_KEY
+        : getLibraryDateGroupKey(session.updatedAt);
       let date = dates.get(dateKey);
       if (!date) {
         date = { dateKey, representativeTime: session.updatedAt, sessionBuckets: [] };
