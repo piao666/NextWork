@@ -579,12 +579,6 @@ interface CoworkPromptInputProps {
   onWorkingDirectoryChange?: (dir: string) => void;
   showFolderSelector?: boolean;
   showModelSelector?: boolean;
-  /**
-   * 「打开模型选择器」的外部请求：值一变就把它打开。错误条上的「切换模型」
-   * （模型类错误的主按钮）靠它把输入框里的下拉直接推出来 —— 两者分属不同组件，
-   * 传递增信号比让回调一路穿过整个输入框省事。
-   */
-  modelSelectorOpenSignal?: number;
   showAgentSelector?: boolean;
   showReadOnlyContext?: boolean;
   readOnlyContextTrailingText?: string;
@@ -875,7 +869,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       onWorkingDirectoryChange,
       showFolderSelector = false,
       showModelSelector = false,
-      modelSelectorOpenSignal,
       showAgentSelector = false,
       showReadOnlyContext = false,
       readOnlyContextTrailingText,
@@ -961,16 +954,8 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     const [addMenuPosition, setAddMenuPosition] = useState({ left: 0, bottom: 0 });
     const [showSkillsPopover, setShowSkillsPopover] = useState(false);
     const [mediaModelPickerOpen, setMediaModelPickerOpen] = useState(false);
-    // 模型选择器的开合在这里收口，好让错误条也能把它打开（见 modelSelectorOpenSignal）。
+    // 模型选择器的开合在这里收口（受控）。
     const [modelSelectorOpen, setModelSelectorOpen] = useState(false);
-    const modelSelectorOpenSignalRef = useRef(modelSelectorOpenSignal);
-    useEffect(() => {
-      if (modelSelectorOpenSignal === undefined) return;
-      if (modelSelectorOpenSignalRef.current === modelSelectorOpenSignal) return;
-      modelSelectorOpenSignalRef.current = modelSelectorOpenSignal;
-      if (!showModelSelector) return;
-      setModelSelectorOpen(true);
-    }, [modelSelectorOpenSignal, showModelSelector]);
     const [goalInputActive, setGoalInputActive] = useState(false);
     const [goalInputMode, setGoalInputMode] = useState<GoalInputMode>('start');
     const [goalEditModalOpen, setGoalEditModalOpen] = useState(false);
@@ -4531,9 +4516,8 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         // 落库期间不再锁 trigger：锁住会让下拉整个打不开，体感就是"点了没
         // 反应"。并发落库由 onChange/restore 的 requestId 顶替收敛。
         disabled={modelSelectionRefreshPending}
-        // 受控开合：错误条上的「切换模型」要能把这个下拉直接打开（信号见 props
-        // 的 modelSelectorOpenSignal）。ModelSelector 内部想关（选中模型、点空白）
-        // 会经 onOpenChange 回报，所以这里放心接管。
+        // 受控开合。ModelSelector 内部想关（选中模型、点空白）会经
+        // onOpenChange 回报，所以这里放心接管。
         open={modelSelectorOpen}
         onOpenChange={setModelSelectorOpen}
         // 定时任务相关会话显示任务 payload.model（引擎实际用的那个）：不给 auto

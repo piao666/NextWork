@@ -2214,17 +2214,12 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // 引擎判「这一跑没有产出可见回复」（incomplete turn）。刻意不说「检查模型配置」：
     // 这不是模型配置问题，用户该做的只是回复「继续」或把问题重发。
     coworkErrorModelNoVisibleReply: '模型这一轮没有生成回复（思考已完成，但没有输出内容）。可以直接回复「继续」，或把问题重新发一次。',
-    // 错误条主按钮的三种「该做的事」。模型类 / 欠费类 / 认证类错误原样重发毫无
-    // 意义（见 coworkActiveError 的 CoworkErrorActionKind），按钮直接换成对应
-    // 动作 —— 2026-09-28 用户要求：「肯定是这条路走错了，咱马上引导用户怎么做
-    // 是对的」。文案要短，它们是按钮不是句子。
-    coworkErrorActionSwitchModel: '切换模型',
-    coworkErrorActionRecharge: '去充值',
-    coworkErrorActionRelogin: '重新登录',
+    // 2026-10-08：错误条主按钮「永远都是重试」（用户拍板「这块没有去充值」），
+    // 原先那三条动作文案（coworkErrorActionSwitchModel / Recharge / Relogin）随之删除。
     // 同一类不可重试的错误反复出现（≥3 轮）时追加在「技术详情」末尾的提醒。
     // 2026-09-28 用户要求：「同一个错误重复多次就提醒他，肯定是这条路走错了」。
     // 措辞刻意不提具体次数 —— 阈值将来会调，文案不该跟着改。
-    coworkErrorRepeatedFailureHint: '注意：这一类问题已经反复出现了。同样的做法重复再多次，结果大概率还是一样 —— 先点上面的按钮把问题处理掉，再继续这件事。',
+    coworkErrorRepeatedFailureHint: '注意：这一类问题已经反复出现了。同样的做法重复再多次，结果大概率还是一样 —— 建议换个做法（比如换个模型、确认账户额度、重新登录）再继续这件事。',
     coworkErrorToolLoopBlocked: '模型重复调用了同一工具，任务已停止以避免无效循环。请重试或换一种说法。',
     coworkErrorSessionFileLocked: '检测到该对话仍有任务在执行，暂时无法发送新消息。任务完成后将自动恢复。',
     // 引擎的模型运行时随配置/插件更新重新加载，这一轮被拒（可自愈）。刻意不写成
@@ -6341,13 +6336,10 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
       'The model request failed. Tap "Retry" to send that message again; if it keeps failing, expand "Technical details" to see the cause.',
     coworkErrorModelNoVisibleReply:
       'The model finished thinking but produced no reply. Reply "continue" or resend your question to try again.',
-    // 见中文段的说明：错误条主按钮的三种「该做的事」。
-    coworkErrorActionSwitchModel: 'Switch model',
-    coworkErrorActionRecharge: 'Add credits',
-    coworkErrorActionRelogin: 'Sign in again',
+    // 见中文段的说明：错误条主按钮恒为重试，原先的三条动作文案已删除。
     // 见中文段的说明：同一类不可重试错误反复出现时追加在技术详情末尾的提醒。
     coworkErrorRepeatedFailureHint:
-      'Heads-up: this kind of failure has happened repeatedly. Repeating the same action will most likely give the same result — use the button above to fix the problem first, then carry on.',
+      'Heads-up: this kind of failure has happened repeatedly. Repeating the same action will most likely give the same result — try a different approach (for example switch model, check your account credits, or sign in again), then carry on.',
     coworkErrorToolLoopBlocked: 'The model repeatedly called the same tool, so the task was stopped to prevent a loop. Retry or rephrase the request.',
     coworkErrorSessionFileLocked: 'A task is still running in this conversation. New messages are temporarily unavailable and will be restored automatically when the task finishes.',
     // 中文段同步改过（2026-09-28 测试反馈原句绕口）：对齐「AI 引擎重启 / 这一轮被

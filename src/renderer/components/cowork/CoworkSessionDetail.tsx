@@ -166,8 +166,7 @@ import {
   isWheelScrollingAwayFromBottom,
   shouldAutoScrollForPosition,
 } from './conversationScrollPolicy';
-import { ModelAccessPromptKind, ModelAccessPromptModal } from '../ModelSelector';
-import { type CoworkErrorActionKind, resolveActiveCoworkError } from './coworkActiveError';
+import { resolveActiveCoworkError } from './coworkActiveError';
 import CoworkBtwFloatingPanel from './CoworkBtwFloatingPanel';
 import CoworkModelErrorNotice from './CoworkModelErrorNotice';
 import CoworkPermissionCard from './CoworkPermissionCard';
@@ -4912,14 +4911,6 @@ if (isAgentBrowserPreviewTabOpen) {
   //（2026-09-28 用户要求：重试过程不属于对话状态，要干净）。
   // 只增不减：重试可能连点多次、每次的组不一样，旧的也该一直藏着。
   const [dismissedErrorGroupIds, setDismissedErrorGroupIds] = useState<readonly string[]>([]);
-  // 「切换模型」要把输入框里的下拉推出来 —— 错误条在这儿、下拉在 CoworkPromptInput
-  // 里，只能把请求递进去（见那边的 modelSelectorOpenSignal）。用递增计数而不是
-  // 布尔：连点两次要能再打开一次。
-  const [modelSelectorOpenSignal, setModelSelectorOpenSignal] = useState(0);
-  // 「去充值 / 重新登录」复用模型选择器那套现成的引导弹窗
-  //（ModelAccessPromptModal：Login → authService.login()，Subscribe → 打开充值页），
-  // 不自己造一个新的。
-  const [modelAccessPrompt, setModelAccessPrompt] = useState<ModelAccessPromptKind | null>(null);
   useEffect(() => {
     setDismissedErrorMessageId(null);
     setDismissedErrorGroupIds([]);
@@ -5090,11 +5081,6 @@ if (isAgentBrowserPreviewTabOpen) {
    * 充值后引擎又在同一轮里继续跑成了」那种形态（见 resolveSupersededCoworkErrorIds），
    * 那时 status 可能短暂停在 error 而 turn 其实还活着，反复抢状态会误伤。
    */
-  /**
-   * 已经点过动作按钮的错误 id。点过之后主按钮回落成「重试」—— 详见 activeErrorAction。
-   * 用 Set 而不是单个 id：同一屏可能前后脚过掉几种错误（先欠费、充值后又是模型不可用）。
-   */
-  const [performedActionErrorIds, setPerformedActionErrorIds] = useState<ReadonlySet<string>>(() => new Set());
   const staleStreamingResetRef = useRef<string | null>(null);
   useEffect(() => {
     if (!activeError || !isStreaming) return;
@@ -5104,74 +5090,15 @@ if (isAgentBrowserPreviewTabOpen) {
     staleStreamingResetRef.current = resetKey;
     dispatch(setStreaming(false));
   }, [activeError, currentSession?.id, currentSession?.status, dispatch, isStreaming]);
-  /** 错误条主按钮的文案 key。`retry` 给 null —— 落回组件自带的「重试」，那是有年头的既有文案。 */
-  const coworkErrorActionLabelKey: Record<CoworkErrorActionKind, string | null> = {
-    retry: null,
-    switchModel: 'coworkErrorActionSwitchModel',
-    recharge: 'coworkErrorActionRecharge',
-    relogin: 'coworkErrorActionRelogin',
-  };
   /**
-   * 错误条主按钮的统一入口。
+   * 错误条上的按钮**只有重试**（2026-10-08 用户拍板：「这块没有去充值，永远都是重试」）。
    *
-   * 用户 2026-09-28 定的规矩：模型类 / 欠费类 / 认证类错误**不给重试** —— 原样
-   * 重发结果必然相同（依据见 coworkActiveError 的 CoworkErrorActionKind），按钮
-   * 换成该做的那件事（「肯定是这条路走错了，咱马上引导用户怎么做是对的」）；其余
-   * 照旧重试。动作一律落到现成入口上，不新造页面：
-   *  - switchModel → 把输入框里的模型下拉推开（信号见 modelSelectorOpenSignal）
-   *  - recharge    → ModelAccessPromptModal 的 Subscribe，主按钮直接开充值页
-   *  - relogin     → ModelAccessPromptModal 的 Login，主按钮走 authService.login()
+   * 2026-09-28 那版在欠费 / 认证 / 模型类错误上把按钮换成「去充值 / 重新登录 /
+   * 切换模型」的动作按钮，现已取消 —— 主按钮恒等于 `handleRetryActiveError`，
+   * 点下去就是把上一条用户消息原样再发一次。`coworkActiveError` 派生的 `action`
+   * 仍保留：它还在驱动「同一类错误反复出现（≥3 轮）时在技术详情末尾补一句提醒」，
+   * 只是不再决定按钮的文案与行为。
    */
-  const handleErrorAction = useCallback(() => {
-    const pendingError = activeError;
-    if (!pendingError) return;
-    // 点了动作按钮就记一笔：用户做完该做的事回到这里时，主按钮回落成「重试」，
-    // 把上一条消息重发出去。不记的话按钮永远停在「去充值 / 重新登录」，点一次
-    // 弹一次，那条消息再也没有发出去的入口 —— 和「一直卡死」是同一类问题。
-    const effectiveAction = performedActionErrorIds.has(pendingError.messageId)
-      ? 'retry'
-      : pendingError.action;
-    // ⚠️ 这里必须跟着 effectiveAction 走，不能读 pendingError.action：主按钮上显示的
-    // 就是 activeErrorAction（点过一次动作之后回落成「重试」），读原始 action 的话
-    // 按钮写着「重试」、点下去却又弹一次模型选择器 / 充值页 —— 显示与行为两套判据
-    // 迟早对不上。
-    // 点的是真动作才记一笔：用户做完该做的事回到这里时，主按钮回落成「重试」，
-    // 把上一条消息重发出去。不记的话按钮永远停在「去充值 / 重新登录」，点一次
-    // 弹一次，那条消息再也没有发出去的入口 —— 和「一直卡死」是同一类问题。
-    if (effectiveAction !== 'retry') {
-      setPerformedActionErrorIds(previous => new Set(previous).add(pendingError.messageId));
-    }
-    switch (effectiveAction) {
-      case 'switchModel':
-        setModelSelectorOpenSignal(signal => signal + 1);
-        return;
-      case 'recharge':
-        setModelAccessPrompt(ModelAccessPromptKind.Subscribe);
-        return;
-      case 'relogin':
-        setModelAccessPrompt(ModelAccessPromptKind.Login);
-        return;
-      default:
-        // 'retry'：这一轮挂了，重发上一条用户消息。
-        handleRetryActiveError();
-    }
-  }, [activeError, handleRetryActiveError, performedActionErrorIds]);
-  /**
-   * 错误条主按钮此刻该做的事。
-   *
-   * 点过动作按钮（切换模型 / 去充值 / 重新登录）之后回落到 `retry`：用户把该做的
-   * 事做完了，下一步本来就是「把这条消息再发一次」。不回落的话按钮永远停在
-   * 「去充值」，点一次弹一次充值页 —— 用户充完值回来仍然发不出这条消息。
-   *
-   * 判据挂在 messageId 上：重发后又失败会是一条新错误、新 id，按钮自己变回
-   * 「去充值」这类正解；误点一下也不会把人卡在重试上。
-   */
-  const activeErrorAction = activeError && performedActionErrorIds.has(activeError.messageId)
-    ? 'retry' as const
-    : activeError?.action;
-  const activeErrorActionLabel = activeErrorAction
-    ? coworkErrorActionLabelKey[activeErrorAction] ?? undefined
-    : undefined;
   // 用户继续发消息 = 这一页已经翻过去了，模型切换失败的提示跟着收掉（它不像转录
   // 里的错误条那样会被新消息自然顶掉，本地态得自己清）。
   const handleSubmitPrompt = useCallback(
@@ -6468,25 +6395,15 @@ if (isAgentBrowserPreviewTabOpen) {
               title={activeError.title}
               detailLine={activeError.detailLine}
               detailText={activeError.detailText}
-              onRetry={handleErrorAction}
-              actionLabel={activeErrorActionLabel}
+              onRetry={handleRetryActiveError}
               // 判据与 handleRetryActiveError 同源：错误条可见就说明这一轮已经终态，
               // 此时 isSessionBusy 只可能是残留位（终态事件没送到 renderer）。拿它
               // 置灰等于把重试入口直接藏掉 —— 用户看到的就是「一直卡死」。
-              // 动作类按钮（切换模型 / 去充值 / 重新登录）不依赖可重发的上一条
-              // 消息，所以不参与这条判据；点过一次之后动作回落到 retry，那时才
-              // 需要检查有没有可重发的上一条（见 activeErrorAction）。
-              retryDisabled={activeErrorAction === 'retry' && !activeError.retryPrompt}
+              // 唯一会置灰的情况：尾部的错误前面没有可重发的 user 消息
+              //（`retryPrompt` 为空），重试没有载荷可发。
+              retryDisabled={!activeError.retryPrompt}
             />
           ) : null}
-          {/* 「去充值 / 重新登录」的引导弹窗：复用模型选择器那套现成入口，主按钮
-              分别落到充值页与 authService.login()。错误条上的动作类按钮靠它落地。 */}
-          {modelAccessPrompt && (
-            <ModelAccessPromptModal
-              promptKind={modelAccessPrompt}
-              onClose={() => setModelAccessPrompt(null)}
-            />
-          )}
           {/* 系统交互槽位：引擎停下来等回答的三类交互（提问 / 执行权限 / 计划确认）
               就地占用输入框的位置 —— 待答期间输入框本体让位（保持挂载、视觉隐藏，
               免得组件内没发出去的附件、选中片段与录音态被卸载丢掉）。答完卡片消失、
@@ -6535,7 +6452,6 @@ if (isAgentBrowserPreviewTabOpen) {
             onManageSkills={remoteManaged ? undefined : onManageSkills}
             onManageKits={remoteManaged ? undefined : onManageKits}
             showModelSelector={true}
-            modelSelectorOpenSignal={modelSelectorOpenSignal}
             showReadOnlyContext={!isArtifactPanelExpanded}
             showNewUserWelcomeLoginOverlay={isNewUserWelcomeSession}
             readOnlyContextTrailingText={isArtifactPanelExpanded ? undefined : i18nService.t('aiGeneratedDisclaimer')}

@@ -41,8 +41,7 @@ interface ModelSelectorProps {
   selectionDisabled?: boolean;
   /**
    * 受控开合：传了就以它为准（内部 state 退居备用），不传 = 老行为，自己管自己。
-   * 加它是因为错误条上的「切换模型」要能把这个下拉直接打开，而错误条挂在
-   * CoworkSessionDetail、下拉在 CoworkPromptInput 里，只能由上往下推。
+   * 调用方（CoworkPromptInput）用它把下拉开合与自己的 UI 瞬态收口到一处。
    */
   open?: boolean;
   /** 下拉开合回调（父层用来清理"关了开关但没选模型"的 UI 瞬态）。 */
