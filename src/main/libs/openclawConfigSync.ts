@@ -230,6 +230,31 @@ const OPENCLAW_LOBSTERAI_COMPLETIONS_DEFAULT_MAX_TOKENS = 32768;
 const OPENCLAW_DEEPSEEK_FALLBACK_REASONING_EFFORTS: readonly string[] = [
   'minimal', 'low', 'medium', 'high',
 ];
+/**
+ * 下发给引擎的模型上下文窗口上限，对齐引擎自身的保守兜底
+ * `DEFAULT_CONTEXT_TOKENS = 200_000`（openclaw/src/agents/defaults.ts）。
+ *
+ * 为什么需要它：引擎的自动压缩只在 prompt 顶到「模型窗口 − reserve」时才触发
+ * （preemptive-compaction.ts 的 `overflowTokens > 0`），而服务端清单给这些模型
+ * 声明了 100 万窗口（constants.ts 中多处 1_000_000 / 1_048_576 / 1_050_000）。
+ * 实测一个 99 轮长会话涨到 53.5 万 token 仍从未压过（诊断包 capsule.json 的
+ * lastCompactedAt 为 undefined），每轮都把整部历史重送一遍，吐字明显变慢。
+ * 压缩后由客户端连续性胶囊（coworkContinuityCapsule）接管上下文——该闭环
+ * （引擎压缩事件 → refreshContinuityCapsule(PostCompaction) → 胶囊注入）已存在，
+ * 只是从未被触发。
+ *
+ * 只在「声明值 > 上限」时下调，undefined 与非正数原样透传（判定语义同
+ * isValidContextWindow）。注意：maxTokens 的合法上界仍按**声明值**校验
+ * （见 buildProviderSelection），不受此钳制影响——输出上限与压缩触发窗口是两件事。
+ */
+export const OPENCLAW_ENGINE_CONTEXT_WINDOW_CEILING = 200_000;
+
+const clampEngineContextWindow = (declared: number | undefined): number | undefined =>
+  typeof declared === 'number'
+  && Number.isFinite(declared)
+  && declared > OPENCLAW_ENGINE_CONTEXT_WINDOW_CEILING
+    ? OPENCLAW_ENGINE_CONTEXT_WINDOW_CEILING
+    : declared;
 const CHROME_PROXY_SERVER_ARG_PREFIX = '--proxy-server=';
 
 const EXPLICIT_CONTEXT_CACHE_LOG_PREFIX = '********************';
@@ -1731,13 +1756,18 @@ export const buildProviderSelection = (options: {
     }
   }
   const hasModelCompat = Object.keys(modelCompatFields).length > 0;
-  const contextWindow = runtimeProfileDefinition?.contextWindow
+  // 模型窗口的声明值（服务端清单 / registry / runtime profile）。
+  // maxTokens 的合法上界仍按它校验——输出上限与「压缩触发窗口」是两件事，
+  // 不应因下面对引擎窗口的钳制而改变（kimi-k3 的 1_048_576 maxTokens 属另一条线）。
+  const declaredContextWindow = runtimeProfileDefinition?.contextWindow
     ?? ProviderRegistry.resolveModelContextWindow(
       providerName,
       options.modelId,
       options.contextWindow,
     )
     ?? descriptor.modelDefaults?.contextWindow;
+  // 下发给引擎的窗口过一道上限，让引擎的自动压缩在合理位置触发（完整理由见常量的块注释）。
+  const contextWindow = clampEngineContextWindow(declaredContextWindow);
   const resolvedMaxTokens = runtimeProfileDefinition?.maxTokens
     ?? ProviderRegistry.resolveModelMaxTokens(
       providerName,
@@ -1751,7 +1781,7 @@ export const buildProviderSelection = (options: {
     sessionModelId,
     descriptor,
     codingPlanEnabled: !!options.codingPlanEnabled,
-    contextWindow,
+    contextWindow: declaredContextWindow,
   });
   const request = shouldUseEnvProxyForProviderBaseUrl(baseUrl)
     ? { proxy: { mode: 'env-proxy' as const } }
