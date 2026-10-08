@@ -1341,3 +1341,50 @@ i18n **4 passed**；`electron-tsconfig` 与根 `tsconfig` 均无报错。
 **测试**：引擎 `packages/ai/src` **113 files / 2112 passed**；`src/agents/embedded-agent-runner` 的 7 个
 malformed 相关文件 **77 passed**；`v20260801UpgradeDecisions.test.ts` patch 集合断言 **21 passed**（含新增的
 `keeps our own empty-argument repair inside the upstream tool-call continuation patch`）。
+
+## 可见输出退化防护（1008）
+
+`openclaw-repetitive-output-recovery.patch` 修的是一轮回复**整段都是同一个字符**的问题——现场是 251 个 `!`。
+
+先说性质，因为它决定了修在哪一层：诊断包 `messages.jsonl` 里 `content` 长 251、`!` 计数 251、
+`outputTokens` 251，**字符/token 比 1.00**；同会话前一条正常中文轮的比例是 1.78。计费成功、有真实 usage。
+所以 `!` 是**上游真实产出的 token**，不是本地替换、不是 markdown 渲染、不是前端显示问题。8 次重放
+（含 106924 token 上下文 + 长图 + 流式 + 27 组结构化工具历史，全部超过现场的 85062）一律正常，说明根因是
+「模型 + 该上下文」的偶发退化（repetition degeneration），**不在我方链路**。
+
+**为什么现有重试闸一道都没拦下**
+
+`incomplete-turn-recovery.ts` 的三道闸（silent-error / reasoning-only / empty-response）前提都是**没有可见
+文本**；251 个 `!` 是可见文本，于是引擎把它判成**成功回合**（`embedded run agent end: isError=false`），
+`resolveIncompleteTurnPayloadText` 的第一条守卫（`payloadCount !== 0 && !incompleteTerminalAssistant &&
+!thinkingOnlyTerminal`）直接 `return null` 放行。缺口就在这里：**没有任何一道闸检查可见文本的质量**。
+
+**判据**
+
+- `isRepetitiveText`：`trim` 后长度 ≥ 100、去重后不同字符数 ≤ 2、单字符占比 ≥ 0.95，三条同时满足才命中。
+  `≤ 2` 是防误杀的关键——ASCII art、分隔线、条形图边框的字符种类远超 2，一律进不来。**阈值不放宽**。
+- `isRepetitiveAssistantTurn` 的辅助信号：有 usage 时要求 `outputTokens / 可见字符数 ≥ 0.85`（退化重复的比值
+  贴近 1.0，正常中文是 1.5~1.9）；拿不到 usage 时不以此阻塞，靠上面三条文字判据。
+
+**两段式防护**
+
+1. `terminal-resolution.ts` 在 malformed 块之后、`emptyAssistantReplyIsSilent` 之前插入
+   `continueAfterRepetitiveOutput`——与 malformed 续跑同构，`REPETITIVE_OUTPUT_RETRY_LIMIT = 1`，只重试一次。
+2. 重试耗尽后，`incomplete-turn-resolution.ts` 的 `repetitiveVisibleOutput` 让「有可见文本就放行」的两条守卫
+   同时失效，payload 被替换成 `⚠️ Agent couldn't generate a response. Please try again.`——**不让 251 个 `!`
+   落到用户面前**。
+
+副作用守卫全部沿用既有条件：`aborted` / `timedOut` / `terminal.kind === "failed"` / `clientToolCalls` /
+`yieldDetected` / `didSendDeterministicApprovalPrompt` / `lastToolError` /
+`replayMetadata.hadPotentialSideEffects` 任一命中都不续跑，避免在可能有副作用的轮次重复执行工具。
+
+**落盘内容**：新增 `repetitive-output-recovery.ts` 与 2 个测试文件；`terminal-resolution.ts` /
+`incomplete-turn-resolution.ts` / `terminal-retry-state.ts` 三处接线（`EmbeddedRunTerminalRetryState` 增
+`repetitiveOutputAttempts`）。
+
+**测试**：`repetitive-output-recovery.test.ts` **24 条** + `terminal-resolution.repetitive-output.test.ts`
+**3 条**（含 `payloads[0].text` 等于 incomplete-turn 提示、`not.toContain("!")`、`meta.error.kind ===
+"incomplete_turn"`）；`v20260801UpgradeDecisions.test.ts` patch 集合断言 **21 passed**；复跑 applier 幂等
+**`Applied: 0, Skipped: 76`**（本 patch 走 `Already applied:` 反向 check，不是 `(forward check confirms)`
+那一档）；`tsgo:core` 全量只剩 3 条既有红（`src/gateway`、`src/infra`、`src/plugins`，均不在本次改动面内）；
+主进程 `electron-tsconfig.json` **exit 0 / 0 errors**。
