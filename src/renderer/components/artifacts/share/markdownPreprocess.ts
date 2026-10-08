@@ -15,9 +15,15 @@ import remarkGfm from 'remark-gfm';
  * a "泡10~24小时" clause in a 妙招 paragraph came out with a line through it.
  * Pin the standard `~~text~~` form instead, which is also what GitHub renders.
  * Both remark entry points (viewer + share snapshot) must use this constant.
+ *
+ * The tuple type is explicit on purpose: an array literal stored in a variable
+ * loses the contextual `Pluggable` type react-markdown gives to inline props,
+ * so `tsc` in the root build rejects a bare `[...]` here.
  */
-// @ts-ignore
-export const REMARK_GFM_NO_SINGLE_TILDE = [remarkGfm, { singleTilde: false }];
+export const REMARK_GFM_NO_SINGLE_TILDE: [typeof remarkGfm, { singleTilde: boolean }] = [
+  remarkGfm,
+  { singleTilde: false },
+];
 
 export interface SnapshotStyleOverrides {
   background: string;
