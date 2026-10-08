@@ -286,6 +286,29 @@ export function consumeRecentOpenClawTokenProxyQuotaError(
 }
 
 /**
+ * 读最近一次「上游因额度不足拒了请求」的证据 —— **只读不消费**。
+ *
+ * 与 consume 版的分工：consume 那条是主归类链路（`LLM request failed.` 一族）在用的，
+ * 语义是「这条证据归这一次判定」。这个 peek 版是给**模型类错误**的欠费翻案用的
+ * （`resolveOpenClawRuntimeError` 里 `Unknown model: lobsterai-server/…` 那段）：
+ * 两种归类可能落在同一份失败上，用 consume 会变成谁先跑到谁把证据拿走，另一处就说成
+ * 别的判词 —— 2026-09-28 那次「会话错误条说登录过期、定时任务详情页说余额不足」正是
+ * 这么来的。过期交给 TTL，调用方不要自己清。
+ */
+export function peekRecentOpenClawTokenProxyQuotaError(
+  now = Date.now(),
+): OpenClawTokenProxyQuotaError | null {
+  const error = recentQuotaError;
+  if (!error) {
+    return null;
+  }
+  if (now - error.capturedAt > RECENT_QUOTA_ERROR_TTL_MS) {
+    return null;
+  }
+  return error;
+}
+
+/**
  * 读最近一次「上游内容安全审核拒绝」的证据 —— **只读不消费**（理由见
  * OpenClawTokenProxyContentInspectionError 的注释）。返回 null 表示 TTL 内没有
  * 这样一次拒绝。调用方（resolveOpenClawRuntimeError）不要自己再清它。

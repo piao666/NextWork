@@ -95,6 +95,7 @@ import { ensureDefaultIdentity, getMainAgentWorkspacePath } from './openclawMemo
 import { resolveOpenClawCatalogModelMaxTokens } from './openclawModelCatalog';
 import { buildQQAccountConfig, OpenClawQQPlugin, QQ_APPROVALS_DISABLED } from './openclawQQConfig';
 import { getOpenClawTokenProxyPort } from './openclawTokenProxy';
+import { clearQuotaExhaustionEvidence, recordQuotaExhaustionEvidence } from './quotaExhaustionEvidence';
 import { getActiveSystemProxyUrl, isSystemProxyEnabled } from './systemProxy';
 
 const gwDiagTs = (): string => {
@@ -2876,6 +2877,17 @@ export class OpenClawConfigSync {
       const proxyPort = getOpenClawTokenProxyPort();
       if (proxyPort) {
         const providerId = OpenClawProviderId.LobsteraiServer;
+
+        // proxyPort 在跑 = 走的是 NextWork 套餐（服务端按账号额度下发模型目录）。
+        // 这种前提下服务端一个模型都没下发，是**额度/套餐层面的状态**，不是模型名
+        // 写错 —— 登记证据，让引擎随后那句 `Unknown model: lobsterai-server/<id>`
+        // 被改判成「余额不足」（见 quotaExhaustionEvidence 的注释）。清单恢复非空
+        // 即清场，避免充值之后还按旧状态说欠费。
+        if (serverModels.length === 0) {
+          recordQuotaExhaustionEvidence('server-model-catalog-empty');
+        } else {
+          clearQuotaExhaustionEvidence();
+        }
 
         if (serverModels.length > 0 || !allProvidersMap[providerId]) {
           const firstServerModelId = serverModels[0]?.modelId || modelId;

@@ -48,6 +48,10 @@ import {
   __openClawTokenProxyTestUtils,
   consumeRecentOpenClawTokenProxyQuotaError,
 } from '../openclawTokenProxy';
+import {
+  recordQuotaExhaustionEvidence,
+  resetQuotaExhaustionEvidenceForTest,
+} from '../quotaExhaustionEvidence';
 import { ContinuityCapsuleSource } from './coworkContinuityCapsule';
 import {
   buildOpenClawChatSendPayloadTooLargeError,
@@ -715,6 +719,75 @@ test('resolveOpenClawRuntimeErrorMessage restores recent quota error hidden by O
 
 test('resolveOpenClawRuntimeErrorMessage classifies raw LobsterAI quota errors', () => {
   expect(resolveOpenClawRuntimeErrorMessage('本月积分已用完')).toContain('积分额度已用完');
+});
+
+// 2026-10-08：「欠费优先于模型不可用」，口径与定时任务侧
+// （src/scheduledTask/modelUnavailable.ts:28-35）一致。
+//
+// 引擎那条 `Unknown model: lobsterai-server/<id>. Found agents.defaults.models[…],
+// but no matching models.providers[…]` 是**查注册表失败**，一个上游请求都没发出去
+// —— 用户以为是「模型下架了」，真因是账号额度耗尽（服务端按额度下发套餐目录）。
+const MANAGED_PACKAGE_UNKNOWN_MODEL =
+  'Unknown model: lobsterai-server/glm-5.1. Found agents.defaults.models["lobsterai-server/glm-5.1"], but no matching models.providers["lobsterai-server"].models[] entry.';
+
+test('resolveOpenClawRuntimeErrorMessage prefers quota exhaustion over Unknown model for managed package models', () => {
+  consumeRecentOpenClawTokenProxyQuotaError();
+  resetQuotaExhaustionEvidenceForTest();
+  // 企业配额码走精确文案（与上面 LLM-request-failed 分支同一套），
+  // 不用那个泛化的「余额不足」兜底。
+  __openClawTokenProxyTestUtils.rememberQuotaError({
+    message: '41606 member monthly quota exhausted',
+    code: 41606,
+  });
+
+  expect(resolveOpenClawRuntimeErrorMessage(MANAGED_PACKAGE_UNKNOWN_MODEL))
+    .toContain('成员周期额度');
+  // peek 语义：证据不被这次判定吃掉（同一份失败还会被别的出口归类一次）
+  expect(consumeRecentOpenClawTokenProxyQuotaError()).not.toBeNull();
+});
+
+test('resolveOpenClawRuntimeErrorMessage falls back to the generic quota copy without an enterprise code', () => {
+  consumeRecentOpenClawTokenProxyQuotaError();
+  resetQuotaExhaustionEvidenceForTest();
+  __openClawTokenProxyTestUtils.rememberQuotaError({
+    message: '403 用户额度不足, 剩余额度: ¥0.000000',
+    code: 40202,
+  });
+
+  expect(resolveOpenClawRuntimeErrorMessage(MANAGED_PACKAGE_UNKNOWN_MODEL))
+    .toContain('当前余额不足');
+});
+
+test('resolveOpenClawRuntimeErrorMessage blames quota when the server model catalog came back empty', () => {
+  consumeRecentOpenClawTokenProxyQuotaError();
+  resetQuotaExhaustionEvidenceForTest();
+  // 服务端在套餐模式下没下发任何模型 —— 状态型证据，不依赖「刚有请求被拒」
+  recordQuotaExhaustionEvidence('server-model-catalog-empty');
+
+  expect(resolveOpenClawRuntimeErrorMessage(MANAGED_PACKAGE_UNKNOWN_MODEL))
+    .toContain('当前余额不足');
+});
+
+test('resolveOpenClawRuntimeErrorMessage keeps Unknown model when no quota evidence exists', () => {
+  consumeRecentOpenClawTokenProxyQuotaError();
+  resetQuotaExhaustionEvidenceForTest();
+
+  expect(resolveOpenClawRuntimeErrorMessage(MANAGED_PACKAGE_UNKNOWN_MODEL))
+    .toContain('请求的模型不存在或不可用');
+});
+
+test('resolveOpenClawRuntimeErrorMessage does not blame quota for third-party provider model typos', () => {
+  consumeRecentOpenClawTokenProxyQuotaError();
+  resetQuotaExhaustionEvidenceForTest();
+  __openClawTokenProxyTestUtils.rememberQuotaError({
+    message: '本月积分已用完',
+    code: 40202,
+  });
+
+  // 自配 provider 报 Unknown model 是配置问题（模型名写错 / 清单没拉全），
+  // 跟着说「余额不足」会把用户带偏到充值上去。
+  expect(resolveOpenClawRuntimeErrorMessage('Unknown model: my-own-gateway/gpt-4o-typo'))
+    .toContain('请求的模型不存在或不可用');
 });
 
 test('resolveOpenClawRuntimeError keeps structured enterprise quota reason', () => {

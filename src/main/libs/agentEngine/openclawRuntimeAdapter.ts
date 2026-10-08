@@ -160,7 +160,9 @@ import {
   consumeRecentOpenClawTokenProxyQuotaError,
   getOpenClawTokenProxyPort,
   peekRecentOpenClawTokenProxyContentInspectionError,
+  peekRecentOpenClawTokenProxyQuotaError,
 } from '../openclawTokenProxy';
+import { peekQuotaExhaustionEvidence } from '../quotaExhaustionEvidence';
 import {
   findRedundantFinalPrefixMessageId,
   findReusableCommittedAssistantMessageId,
@@ -2375,6 +2377,21 @@ const buildResolvedRuntimeError = (
   enterpriseQuotaError: EnterpriseQuotaErrorDetails | null = null,
 ): ResolvedOpenClawRuntimeError => ({ message, enterpriseQuotaError });
 
+/**
+ * 引擎「这个账号拿不到这个模型」的报错里，被拒的 ref 挂在 NextWork 套餐 provider 上。
+ *
+ * 只认官方套餐 provider：自配的第三方 provider 报 `Unknown model` 是**配置问题**
+ * （模型名写错 / 清单没拉全），与账号额度无关，不能跟着说「余额不足」。
+ *
+ * 两种引擎文案都认（引擎换过一次措辞，同 `src/scheduledTask/modelUnavailable.ts`
+ * 顶部那段教训）：`Unknown model: <provider>/<id>` 与
+ * `Model not allowed: <provider>/<id>`。`nextwork-server` 是展示层改名后的形态
+ * （见 `src/shared/branding/openClawBrandText.ts`），一并认下 —— 归类链路有好几个
+ * 出口，不能假定每个出口拿到的都是未改名的原文。
+ */
+const MANAGED_PACKAGE_MODEL_REJECTION_RE =
+  /(?:unknown model|model not allowed):\s*(?:lobsterai-server|nextwork-server)\//i;
+
 export function resolveOpenClawRuntimeError(
   errorMessage: string,
   metadata?: OpenClawSafeRuntimeErrorMetadata,
@@ -2439,6 +2456,63 @@ export function resolveOpenClawRuntimeError(
         + 'classifying it as ContentFiltered instead of RequestParameterInvalid.',
       );
       return buildResolvedRuntimeError(resolveCoworkErrorCopy(CoworkErrorI18nKey.ContentFiltered));
+    }
+  }
+
+  // 欠费优先于「模型不可用」（2026-10-08 用户拍板；同一条口径在定时任务侧 2026-09-27
+  // 就已落地，见 src/scheduledTask/modelUnavailable.ts:28-35，账号 17800000012 实测
+  // 「以前提示余额不足，现在提示模型不可用」）。
+  //
+  // 病灶：引擎的 `Unknown model: lobsterai-server/<id>. Found agents.defaults.models[…],
+  // but no matching models.providers[…]` 是**查注册表那步就失败了**，一个上游请求都没
+  // 发出去 —— 引擎手里那份 models.providers[lobsterai-server].models[] 没有这个 id
+  // （判据见引擎 openclaw/src/agents/embedded-agent-runner/model.ts:496-499）。而那份
+  // 清单是 app 按服务端下发的套餐目录写进去的，服务端按账号额度下发：额度耗尽就不下发，
+  // 甚至整个目录为空（openclawConfigSync 里 serverModels 为空那条分支）。
+  // 于是用户看到「模型不存在或不可用」，真因是「没钱了」—— 换哪个模型都一样，引擎那句
+  // 「换个模型 / 去注册表里补一条」的行动建议完全跑偏。
+  //
+  // 只读不消费（peek）：同一份失败会被好几个出口各归类一次，「取一次就清」会变成谁先
+  // 跑到谁说了算，同一次欠费在会话错误条和定时任务详情页说成两句互相矛盾的话
+  // （2026-09-28 测试反馈已经踩过一次，见上面 isLobsterAILoginExpiredMetadata 附近的
+  // 长注释）。过期交给证据自己的 TTL。
+  //
+  // 证据本身有两条来路，都不要求「这一轮发过请求」：服务端下发的套餐清单为空
+  // （quotaExhaustionEvidence，状态型），以及 token proxy 拦到的 403 额度不足
+  // （瞬时型，走它自己的 TTL）。前者正是这个报错的主场 —— 既然清单是空的，引擎当然
+  // 找不到这个模型。
+  if (
+    (formatFailureKey === CoworkErrorI18nKey.ModelUnavailable
+      // 枚举里没有 ModelNotFound 成员，引擎的 `Unknown model:` 走的是 ERROR_RULES 里
+      // 那条字面量规则（src/common/coworkErrorClassify.ts），这里跟着用字面量。
+      || formatFailureKey === 'coworkErrorModelNotFound'
+      || formatFailureKey === CoworkErrorI18nKey.ModelAccessDenied)
+    && MANAGED_PACKAGE_MODEL_REJECTION_RE.test(normalized)
+  ) {
+    // 两条证据任一命中即可：service 清单为空（状态型，见 quotaExhaustionEvidence）
+    // 或 proxy 拦到过 403 额度不足（瞬时型，TTL 5 分钟）。前者覆盖「欠费后服务端
+    // 直接不下发模型目录」，后者覆盖「目录还在、只是每次请求都被额度挡回来」。
+    const recentQuotaError = peekRecentOpenClawTokenProxyQuotaError();
+    if (recentQuotaError || peekQuotaExhaustionEvidence()) {
+      // 企业配额那三种精确原因（成员周期额度 / 共享额度 / 积分包过期）各有自己的
+      // 文案，proxy 握着上游原文时优先用它 —— 与上面 LLM-request-failed 分支同一套。
+      const enterpriseQuotaError = resolveEnterpriseQuotaError(
+        recentQuotaError?.code,
+        recentQuotaError?.message ?? '',
+      );
+      if (enterpriseQuotaError) {
+        return buildResolvedRuntimeError(
+          getEnterpriseQuotaErrorMessage(enterpriseQuotaError),
+          enterpriseQuotaError,
+        );
+      }
+      console.log(
+        '[OpenClawRuntime] managed package model lookup failed while the account is '
+        + 'quota-exhausted; classifying it as InsufficientBalance instead of ModelNotFound.',
+      );
+      return buildResolvedRuntimeError(
+        resolveCoworkErrorCopy(CoworkErrorI18nKey.InsufficientBalance),
+      );
     }
   }
   // OpenClaw's generic "LLM request failed." template names no cause of its own,
