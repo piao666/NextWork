@@ -168,9 +168,12 @@ const PendingActivityStatus: React.FC<{ label: string }> = ({ label }) => (
 const CommentaryBlock: React.FC<{
   message: CoworkMessage;
   mapDisplayText?: (value: string) => string;
+  /** 本条消息的译文（已判定翻成功才传进来）；null/undefined = 显示原文。 */
+  displayOverride?: string | null;
   resolveLocalFilePath?: (href: string, text: string) => string | null;
-}> = ({ message, mapDisplayText, resolveLocalFilePath }) => {
-  const mappedContent = mapDisplayText ? mapDisplayText(message.content) : message.content;
+}> = ({ message, mapDisplayText, displayOverride, resolveLocalFilePath }) => {
+  const mappedContent = displayOverride
+    ?? (mapDisplayText ? mapDisplayText(message.content) : message.content);
   // 引擎的失败兜底文案是普通 assistant 消息，走哪条分支都可能，这里同样补一次。
   const content = localizeEngineFallbackAssistantText(mappedContent);
   if (!content.trim()) return null;
@@ -665,16 +668,26 @@ const AssistantTurnBlock: React.FC<{
     )),
     [consolidatedItems],
   );
-  const [isTranslatingThinking, setIsTranslatingThinking] = useState(false);
-  const [thinkingTranslations, setThinkingTranslations] = useState<Record<string, string>>({});
-  const [showThinkingTranslation, setShowThinkingTranslation] = useState(false);
+  const [isTranslating, setIsTranslating] = useState(false);
+  // 消息 id → 译文。思考、正文、过程评论共用这一张表：一个话题一颗开关全翻。
+  const [translations, setTranslations] = useState<Record<string, string>>({});
+  const [showTranslation, setShowTranslation] = useState(false);
+  // 本轮所有可翻文本：思考 + 正文 + 过程评论。旧实现只收思考 —— 用户盯着英文
+  // 正文点「译成中文」时，翻的是已自动收起的思考块，正文纹丝不动，看起来就是
+  // 「翻译没用」（2026-10-08 反馈）。
+  const translatableMessages = useMemo(
+    () => consolidatedItems.flatMap((item) => {
+      if (item.type !== 'assistant') return [];
+      const raw = mapDisplayText ? mapDisplayText(item.message.content) : item.message.content;
+      return raw.trim() ? [{ id: item.message.id, text: raw }] : [];
+    }),
+    [consolidatedItems, mapDisplayText],
+  );
   const thinkingSourceTexts = useMemo(
     () => thinkingMessages.map((msg) => (mapDisplayText ? mapDisplayText(msg.content) : msg.content)),
     [thinkingMessages, mapDisplayText],
   );
-  const canTranslateThinking = thinkingSourceTexts.some(
-    (text) => text.trim().length > 0 && !isMostlyChinese(text),
-  );
+  const canTranslate = translatableMessages.some((entry) => !isMostlyChinese(entry.text));
 
   // 一段话题里所有思考内容并成一条，交给顶部那一个「思考过程」块渲染：用户要的是
   // 「所有思考过程内容放在一个思考过程下面」，而不是每段思考各占一行（2026-09-24）。
@@ -691,60 +704,73 @@ const AssistantTurnBlock: React.FC<{
   }, [thinkingMessages, isStreamingTurn]);
   // 合并后的译文按段落拼起来：有译文的段落用译文，没有译文（本来就是中文）的
   // 段落用原文顶上 —— ThinkingBlock 是整块替换显示，缺段就会丢内容。
-  // 翻不翻由外部那颗「译成中文」的开关说了算（externalShowTranslation）。
+  // 翻不翻由外部那颗「译成中文」的开关说了算（externalShowTranslation ← showTranslation，
+  // 与正文/评论共用同一颗开关）。
   const mergedThinkingTranslation = useMemo(() => {
     if (thinkingMessages.length === 0) return null;
     return thinkingMessages
-      .map((msg, index) => thinkingTranslations[msg.id] ?? thinkingSourceTexts[index] ?? msg.content)
+      .map((msg, index) => translations[msg.id] ?? thinkingSourceTexts[index] ?? msg.content)
       .join('\n\n');
-  }, [thinkingMessages, thinkingTranslations, thinkingSourceTexts]);
+  }, [thinkingMessages, translations, thinkingSourceTexts]);
 
-  const handleTranslateThinking = async () => {
-    if (isTranslatingThinking || !canTranslateThinking) return;
+  const handleTranslate = async () => {
+    if (isTranslating || !canTranslate) return;
     // 翻过之后再点就是整块切回原文。
-    if (showThinkingTranslation) {
-      setShowThinkingTranslation(false);
+    if (showTranslation) {
+      setShowTranslation(false);
       return;
     }
-    setIsTranslatingThinking(true);
+    setIsTranslating(true);
     try {
-      const results = await Promise.all(thinkingSourceTexts.map(async (source, index) => {
-        if (!source.trim() || isMostlyChinese(source)) return null;
-        const messageId = thinkingMessages[index].id;
-        const cached = thinkingTranslations[messageId];
-        if (cached) return [messageId, cached] as const;
-        const translated = await translateService.translate(source);
-        const succeeded = Boolean(translated) && translated !== source && isMostlyChinese(translated);
-        return succeeded ? ([messageId, translated] as const) : null;
-      }));
-      const next: Record<string, string> = {};
-      for (const result of results) {
-        if (result) next[result[0]] = result[1];
+      // 只送还没翻过、且不是中文的段；一次批量交给翻译服务（内部限并发，不堆积）。
+      const pending = translatableMessages.filter(
+        (entry) => !isMostlyChinese(entry.text) && !translations[entry.id],
+      );
+      if (pending.length === 0) {
+        setShowTranslation(true);
+        return;
       }
-      if (Object.keys(next).length === 0) {
+      const results = await translateService.translateBatch(pending.map((entry) => entry.text));
+      const next = { ...translations };
+      let succeeded = 0;
+      for (let i = 0; i < pending.length; i += 1) {
+        const source = pending[i].text;
+        const translated = results[i];
+        if (translated && translated !== source && isMostlyChinese(translated)) {
+          next[pending[i].id] = translated;
+          succeeded += 1;
+        }
+      }
+      if (succeeded === 0) {
         window.dispatchEvent(new CustomEvent('app:showToast', {
           detail: i18nService.t('thinkingTranslateFailed'),
         }));
         return;
       }
-      setThinkingTranslations(next);
-      setShowThinkingTranslation(true);
+      setTranslations(next);
+      setShowTranslation(true);
     } finally {
-      setIsTranslatingThinking(false);
+      setIsTranslating(false);
     }
   };
 
+  /** 某条消息当前该显示的译文（译文开关关着时为 null = 显示原文）。 */
+  const resolveMessageTranslation = (messageId: string): string | null => (
+    showTranslation ? (translations[messageId] ?? null) : null
+  );
+
   // 这颗按钮由顶部耗时行（AssistantTurnHeader 的 action）承接，与「已处理 / 已完成」
   // 同一行展示；headerAgent 缺省时兜底渲染在内容区顶部，免得按钮凭空消失。
-  const thinkingTranslateAction = canTranslateThinking ? (
+  // 流式期间不给翻：正文还在长，翻了也会被下一帧顶掉，只会白烧一次翻译。
+  const translateAction = canTranslate && !isStreamingTurn ? (
     <button
       type="button"
-      onClick={handleTranslateThinking}
+      onClick={handleTranslate}
       className="inline-flex items-center gap-1 text-xs font-medium text-secondary/80 hover:text-foreground transition-colors px-1.5 py-1 rounded hover:bg-surface-raised/60"
     >
-      {isTranslatingThinking ? (
+      {isTranslating ? (
         <span className="px-1.5 py-1 animate-pulse">{i18nService.t('thinkingTranslating')}</span>
-      ) : showThinkingTranslation ? (
+      ) : showTranslation ? (
         i18nService.t('thinkingShowOriginal')
       ) : (
         <>
@@ -1058,6 +1084,7 @@ const AssistantTurnBlock: React.FC<{
             key={item.message.id}
             message={item.message}
             mapDisplayText={mapDisplayText}
+            displayOverride={resolveMessageTranslation(item.message.id)}
             resolveLocalFilePath={resolveLocalFilePath}
           />
         ) : (
@@ -1066,6 +1093,7 @@ const AssistantTurnBlock: React.FC<{
             message={item.message}
             resolveLocalFilePath={resolveLocalFilePath}
             mapDisplayText={mapDisplayText}
+            displayOverride={resolveMessageTranslation(item.message.id)}
             showCopyButton={isLastAssistant}
             onFork={isLastAssistant ? onForkMessage : undefined}
             turnMetadata={isLastAssistant ? (item.message.metadata as CoworkMessageMetadata) : undefined}
@@ -1143,7 +1171,7 @@ const AssistantTurnBlock: React.FC<{
       message={mergedThinkingMessage}
       mapDisplayText={mapDisplayText}
       externalTranslation={mergedThinkingTranslation}
-      externalShowTranslation={showThinkingTranslation}
+      externalShowTranslation={showTranslation}
     />
   ) : null;
 
@@ -1160,13 +1188,13 @@ const AssistantTurnBlock: React.FC<{
                 isProcessCollapsed={isProcessCollapsed}
                 canToggleProcess={canToggleProcess}
                 onToggleProcess={() => setIsProcessExpanded((value) => !value)}
-                action={thinkingTranslateAction}
+                action={translateAction}
               />
             ) : null}
             <div className={headerAgent ? 'mt-4 space-y-3' : 'space-y-3'}>
             {/* 没有头像名字行时耗时行不存在，那颗「译成中文」得自己找地方落。 */}
-            {!headerAgent && thinkingTranslateAction && (
-              <div className="flex items-center justify-end">{thinkingTranslateAction}</div>
+            {!headerAgent && translateAction && (
+              <div className="flex items-center justify-end">{translateAction}</div>
             )}
             {showProcessContent && mergedThinkingBlock}
             {inlineChunks.map(({ chunk, index: chunkIndex }) => (
@@ -1225,6 +1253,7 @@ const AssistantTurnBlock: React.FC<{
                 turnMetadata={deferredMetaTarget.turnMetadata}
                 completedGoal={deferredMetaTarget.hasAssistantAfter ? null : completedGoal}
                 mapDisplayText={mapDisplayText}
+                displayOverride={resolveMessageTranslation(deferredMetaTarget.message.id)}
                 onFork={onForkMessage}
               />
             )}

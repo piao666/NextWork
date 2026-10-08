@@ -544,6 +544,7 @@ function patchWeixin({ runtimeExtensionsDir, log }) {
 }
 
 module.exports = {
+  WEIXIN_PLUGIN_VERSION,
   assertWeixinPluginVersion,
   patchWeixin,
   patchWeixinLazyInboundSdk,

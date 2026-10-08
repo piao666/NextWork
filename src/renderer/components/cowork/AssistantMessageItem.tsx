@@ -19,6 +19,12 @@ const AssistantMessageItem: React.FC<{
   message: CoworkMessage;
   resolveLocalFilePath?: (href: string, text: string) => string | null;
   mapDisplayText?: (value: string) => string;
+  /**
+   * 本条消息的译文（已在父级清洗过、且判定为「翻成功」才传进来）。
+   * 有值时整块顶掉正文显示；null/undefined = 显示原文。
+   * 与 ThinkingBlock 的 externalTranslation 同构：译文只在显示层替换，不动 message.content。
+   */
+  displayOverride?: string | null;
   showCopyButton?: boolean;
   onFork?: (messageId: string) => void;
   turnMetadata?: CoworkMessageMetadata | null;
@@ -33,6 +39,7 @@ const AssistantMessageItem: React.FC<{
   message,
   resolveLocalFilePath,
   mapDisplayText,
+  displayOverride,
   showCopyButton = false,
   onFork,
   turnMetadata,
@@ -41,7 +48,8 @@ const AssistantMessageItem: React.FC<{
   deferMeta = false,
 }) => {
   const [expandedImage, setExpandedImage] = useState<ImagePreviewSource | null>(null);
-  const mappedContent = mapDisplayText ? mapDisplayText(message.content) : message.content;
+  const mappedContent = displayOverride
+    ?? (mapDisplayText ? mapDisplayText(message.content) : message.content);
   // 引擎把「跑失败」的兜底文案写成一条普通 assistant 消息，错误文案链覆盖不到，
   // 这里补一次中文化（只认引擎那两条模板，普通英文回复不受影响）。
   const rawContent = localizeEngineFallbackAssistantText(mappedContent);
@@ -98,6 +106,7 @@ const AssistantMessageItem: React.FC<{
                 turnMetadata={turnMetadata}
                 completedGoal={completedGoal}
                 mapDisplayText={mapDisplayText}
+                displayOverride={displayOverride}
                 onFork={onFork}
               />
             )}
@@ -120,6 +129,7 @@ const AssistantMessageItem: React.FC<{
           turnMetadata={turnMetadata}
           completedGoal={completedGoal}
           mapDisplayText={mapDisplayText}
+          displayOverride={displayOverride}
           onFork={onFork}
         />
       )}

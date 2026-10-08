@@ -95,10 +95,6 @@ export function registerAgentHandlers(deps: AgentHandlerDeps): void {
 
   ipcMain.handle(AgentIpcChannel.Get, async (_event, id: string) => {
     try {
-      // id 是用户可读的 slug，换账号后能猜中并读走他人的 systemPrompt / 人设。
-      if (!getCoworkStore().isAgentVisibleForCurrentAccount(id)) {
-        throw new Error('该数字员工属于其他账号，当前账号无法访问。');
-      }
       const agent = getAgentManager().getAgent(id);
       return { success: true, agent };
     } catch (error) {
@@ -131,9 +127,6 @@ export function registerAgentHandlers(deps: AgentHandlerDeps): void {
     AgentIpcChannel.Update,
     async (_event, id: string, updates: UpdateAgentRequest) => {
       try {
-        if (!getCoworkStore().isAgentVisibleForCurrentAccount(id)) {
-          throw new Error('该数字员工属于其他账号，当前账号无法操作。');
-        }
         const previousAgent = getAgentManager().getAgent(id);
         const previousWorkingDirectory = previousAgent?.workingDirectory?.trim() || '';
         const nextWorkingDirectory = updates.workingDirectory?.trim() || '';
@@ -176,11 +169,6 @@ export function registerAgentHandlers(deps: AgentHandlerDeps): void {
 
   ipcMain.handle(AgentIpcChannel.Reorder, async (_event, agentIds: string[]) => {
     try {
-      // 排序写的是 agents.pin_order，跨账号传 id 会把别人账号的排序一起改掉。
-      const foreign = agentIds.find(id => !getCoworkStore().isAgentVisibleForCurrentAccount(id));
-      if (foreign) {
-        throw new Error('该数字员工属于其他账号，当前账号无法操作。');
-      }
       const agents = getAgentManager().reorderAgents(agentIds);
       return { success: true, agents };
     } catch (error) {
@@ -193,11 +181,6 @@ export function registerAgentHandlers(deps: AgentHandlerDeps): void {
 
   ipcMain.handle(AgentIpcChannel.MarkAsUsed, async (_event, id: string) => {
     try {
-      // last_used_at 是账号私有状态：不过闸的话，B 只要知道 A 员工的 id 就能改掉
-      // A 那边的"最近使用"排序。
-      if (!getCoworkStore().isAgentVisibleForCurrentAccount(id)) {
-        throw new Error('该数字员工属于其他账号，当前账号无法操作。');
-      }
       getAgentManager().markAgentAsUsed(id);
       return { success: true };
     } catch (error) {
@@ -210,10 +193,6 @@ export function registerAgentHandlers(deps: AgentHandlerDeps): void {
 
   ipcMain.handle(AgentIpcChannel.MarkReadAtEntry, async (_event, id: string, entry: AgentReadEntry) => {
     try {
-      // sidebar_read_at / agents_view_read_at 同理：清掉别人的红点属于跨账号写。
-      if (!getCoworkStore().isAgentVisibleForCurrentAccount(id)) {
-        throw new Error('该数字员工属于其他账号，当前账号无法操作。');
-      }
       getAgentManager().markAgentReadAtEntry(id, entry);
       return { success: true };
     } catch (error) {
@@ -226,10 +205,6 @@ export function registerAgentHandlers(deps: AgentHandlerDeps): void {
 
   ipcMain.handle(AgentIpcChannel.CleanupLegacyIdentityBlock, async (_event, id: string) => {
     try {
-      // 这一步会改写该员工自己的提示词文件，属于写操作，同样按账号过闸。
-      if (!getCoworkStore().isAgentVisibleForCurrentAccount(id)) {
-        throw new Error('该数字员工属于其他账号，当前账号无法操作。');
-      }
       const result = await cleanupLegacyIdentityBlockForAgent(id, deps);
       return { success: true, result };
     } catch (error) {
@@ -241,9 +216,6 @@ export function registerAgentHandlers(deps: AgentHandlerDeps): void {
 
   ipcMain.handle(AgentIpcChannel.Delete, async (_event, id: string) => {
     try {
-      if (!getCoworkStore().isAgentVisibleForCurrentAccount(id)) {
-        throw new Error('该数字员工属于其他账号，当前账号无法操作。');
-      }
       const agentExists = id !== AgentId.Main && getAgentManager().getAgent(id) !== null;
       const deletedSessionIds = agentExists ? getCoworkStore().listSessionIdsByAgent(id) : [];
       const router = getCoworkEngineRouter();

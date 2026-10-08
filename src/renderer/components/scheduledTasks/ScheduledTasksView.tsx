@@ -52,8 +52,8 @@ const ScheduledTasksView: React.FC<ScheduledTasksViewProps> = ({
   const tasks = useSelector((state: RootState) => state.scheduledTask.tasks);
   const taskListStatus = useSelector((state: RootState) => state.scheduledTask.taskListStatus);
   const availableModels = useSelector((state: RootState) => state.model.availableModels);
-  // 定时任务在主进程按账号过滤（scheduled_task_owner），换账号时根 reducer 会清空这份
-  // 列表（见 store/index.ts）—— 已挂载的视图必须跟着重拉，否则换账号后停在空列表。
+  // 换账号时根 reducer 会清空这份列表（见 store/index.ts）—— 已挂载的视图必须
+  // 跟着重拉，否则换账号后停在空列表。
   const accountGeneration = useSelector((state: RootState) => state.auth.accountGeneration);
   const selectedTask = selectedTaskId ? (tasks.find(t => t.id === selectedTaskId) ?? null) : null;
   const [activeTab, setActiveTab] = useState<TabType>('tasks');

@@ -1543,6 +1543,8 @@ export const __openClawTokenProxyTestUtils = {
   scanProxySSEBufferForQuotaError,
   flushProxySSEBufferForQuotaError,
   rememberQuotaError,
+  // 过期窗口导出给测试对齐，免得断言里写死一个跟着常量漂移的数字。
+  RECENT_QUOTA_ERROR_TTL_MS,
   ProxySSETerminalKind,
   classifyTerminalProxySSEPacket,
   createProxySSEStreamScanState,

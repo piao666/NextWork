@@ -37,12 +37,21 @@ const electronMocks = vi.hoisted(() => {
       invalidate: ReturnType<typeof vi.fn>;
       isDestroyed: () => boolean;
       on: ReturnType<typeof vi.fn>;
+      removeListener: ReturnType<typeof vi.fn>;
+      setFrameRate: ReturnType<typeof vi.fn>;
       setWindowOpenHandler: ReturnType<typeof vi.fn>;
     };
   }> = [];
+  // Offscreen windows deliver their pixels through the `paint` event, so the
+  // fake window routes `invalidate` through the registered handlers the way
+  // Chromium does. Switching this off models a host whose compositor never
+  // hands the frame over at all — the case the direct-capture fallback exists
+  // for.
+  const offscreenPaint = { enabled: true };
 
   const BrowserWindow = vi.fn(function FakeBrowserWindow() {
     let destroyed = false;
+    const paintHandlers: Array<(event: unknown, dirty: unknown, image: unknown) => void> = [];
     const webContents = {
       beginFrameSubscription: vi.fn(),
       // The renderer polls captures until the frame carries the presentation
@@ -58,9 +67,36 @@ const electronMocks = vi.hoisted(() => {
         if (!response) throw new Error('Missing mocked thumbnail response');
         return Promise.resolve(response(request));
       }),
-      invalidate: vi.fn(),
+      // An offscreen repaint pushes the next queued frame to the `paint`
+      // listeners, which is what the renderer's OSR route waits on. Handing the
+      // frame out synchronously keeps the tests deterministic; `offscreenPaint`
+      // turns the delivery off to model a host that never composites the window,
+      // which must fall through to the direct capture path.
+      invalidate: vi.fn(() => {
+        if (!offscreenPaint.enabled) return;
+        const frame = presentationFrames.shift();
+        if (!frame) return;
+        for (const handler of [...paintHandlers]) {
+          handler({}, { x: 0, y: 0, width: 480, height: 270 }, frame);
+        }
+      }),
       isDestroyed: () => destroyed,
-      on: vi.fn(),
+      on: vi.fn((event: string, handler: unknown) => {
+        if (event === 'paint') {
+          paintHandlers.push(handler as (event: unknown, dirty: unknown, image: unknown) => void);
+        }
+      }),
+      removeListener: vi.fn((event: string, handler: unknown) => {
+        if (event !== 'paint') return;
+        const index = paintHandlers.indexOf(
+          handler as (event: unknown, dirty: unknown, image: unknown) => void,
+        );
+        if (index >= 0) paintHandlers.splice(index, 1);
+      }),
+      // ensureWindow 建完窗口就设离屏推帧率（见 libraryThumbnailRenderer.ts 里
+      // offscreen:true 那段），mock 少这一个方法会让每次渲染都抛
+      // 「setFrameRate is not a function」并被包装成 renderer_failed。
+      setFrameRate: vi.fn(),
       setWindowOpenHandler: vi.fn(),
     };
     const instance = {
@@ -83,7 +119,7 @@ const electronMocks = vi.hoisted(() => {
     return instance;
   });
 
-  return { BrowserWindow, presentationFrames, renderResponses, windows };
+  return { BrowserWindow, offscreenPaint, presentationFrames, renderResponses, windows };
 });
 
 vi.mock('electron', () => ({ BrowserWindow: electronMocks.BrowserWindow }));
@@ -101,6 +137,7 @@ beforeEach(async () => {
   electronMocks.renderResponses.length = 0;
   electronMocks.presentationFrames.length = 0;
   electronMocks.windows.length = 0;
+  electronMocks.offscreenPaint.enabled = true;
   electronMocks.BrowserWindow.mockClear();
   testDirectory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'library-thumbnail-renderer-'));
 });
@@ -239,8 +276,12 @@ describe('LibraryThumbnailRenderer', () => {
       renderer.render(await writeMarkdownFile(), { width: 480, height: 270 }),
     ).resolves.toEqual(PNG_BYTES);
 
+    // 取帧首选离屏 paint 推帧：本 mock 的 invalidate() 会把队列里的下一帧派发
+    // 给 paint 监听器。排队的两帧里第一帧是上一代（stamp 不匹配，重新
+    // invalidate 要下一帧），第二帧才带上当前代 → invalidate 恰好 2 次，而
+    // capturePage 那条降级路径一次都没走到。
     expect(electronMocks.windows[0]?.webContents.invalidate).toHaveBeenCalledTimes(2);
-    expect(electronMocks.windows[0]?.webContents.capturePage).toHaveBeenCalledTimes(2);
+    expect(electronMocks.windows[0]?.webContents.capturePage).not.toHaveBeenCalled();
   });
 
   test('rejects a blank Windows PPTX frame when the source first slide has content', async () => {
@@ -429,6 +470,33 @@ describe('LibraryThumbnailRenderer', () => {
       finalImagePng,
     ]);
     expect(electronMocks.windows).toHaveLength(1);
-    expect(electronMocks.windows[0]?.webContents.capturePage).toHaveBeenCalledTimes(2);
+    // 两次 raster 走 canvas 直出（pngBase64），中间的 markdown 走离屏推帧 ——
+    // 三条请求各自绑定自己的帧，capturePage 那条降级路径一次都没走到。
+    expect(electronMocks.windows[0]?.webContents.capturePage).not.toHaveBeenCalled();
+  });
+
+  test('falls back to the direct capture path when offscreen frames never arrive', async () => {
+    // 模拟「合成器不给帧」的那台机器：离屏 paint 永不派发，取帧只能靠降级路径。
+    electronMocks.offscreenPaint.enabled = false;
+    electronMocks.presentationFrames.push(createFrame(PNG_BYTES, undefined, 1));
+    electronMocks.renderResponses.push(request => ({
+      success: true,
+      renderGeneration: request.renderGeneration,
+      metrics: { renderDurationMs: 1 },
+    }));
+    renderer = new LibraryThumbnailRenderer({
+      platform: 'win32',
+      // 离屏这条路要等超时才让位，预算给小一点，免得每条用例都白等。
+      presentationTimeoutMs: 300,
+      productionHtmlPath: '/tmp/thumbnail.html',
+    });
+
+    await expect(
+      renderer.render(await writeMarkdownFile(), { width: 480, height: 270 }),
+    ).resolves.toEqual(PNG_BYTES);
+
+    expect(electronMocks.windows[0]?.webContents.capturePage).toHaveBeenCalledTimes(1);
+    // 离屏窗口必须设推帧率，否则静态页面只会推首帧、重绘请求错过就再也拿不到帧。
+    expect(electronMocks.windows[0]?.webContents.setFrameRate).toHaveBeenCalledWith(30);
   });
 });

@@ -1,6 +1,5 @@
 import { BrowserWindow } from 'electron';
 
-import { LOCAL_ACCOUNT_OWNER_KEY } from '../main/accountOwner';
 import {
   isManagedSessionKey,
   parseChannelSessionKey,
@@ -203,25 +202,6 @@ function logGatewayRunPageClamp(
 }
 
 /**
- * 定时任务的账号归属来源。
- *
- * 引擎侧的 cron_jobs 只有 store_key（home 路径）这一个归属维度，cron.list 也不接受
- * 账号参数，所以"这条任务属于哪个登录账号"只能由 app 侧记录与判定 —— 过滤因此发生在
- * 本服务内，而不是在网关查询里。
- *
- * 缺席（undefined）时整个过滤自动关闭，行为与加隔离之前完全一致 —— 这是测试与
- * 未接入主进程的场景所依赖的默认值。
- */
-export interface ScheduledTaskOwnerScope {
-  /** 当前登录账号的归属键；未登录返回 LOCAL_ACCOUNT_OWNER_KEY。 */
-  getOwnerAccountKey(): string;
-  /** 已登记的任务归属；本地库读取失败时应返回空 Map 而不是抛错。 */
-  loadOwners(): Map<string, string>;
-  /** 登记归属（存量任务首次被读到时就地认领，以及新建任务时写入）。 */
-  saveOwners(entries: ReadonlyArray<readonly [string, string]>): void;
-}
-
-/**
  * 定时任务列表的本地快照（2026-09-27）。
  *
  * 任务本体在引擎侧（cron_jobs），app 每次启动都要等引擎冷启 + gateway client 握手
@@ -229,20 +209,17 @@ export interface ScheduledTaskOwnerScope {
  * 是"打开就有"（1.0 时代任务存在本地，确实打开就有）。折中做法：每次成功读到列表
  * 就存一份，引擎没就绪时先把上一份显示出来，等 gateway client 连上再接轮询覆盖。
  *
- * 按 ownerKey 分桶，与 ownerScope 同一把钥匙——否则换账号会看到上一个账号的任务
- * （0925 修过的那类问题，见 ScheduledTaskOwnerScope）。
+ * 快照只有一份，不分账号。
  */
 export interface ScheduledTaskSnapshotStore {
-  load(ownerKey: string): ScheduledTask[] | null;
-  save(ownerKey: string, tasks: ScheduledTask[]): void;
+  load(): ScheduledTask[] | null;
+  save(tasks: ScheduledTask[]): void;
 }
 
 interface CronJobServiceDeps {
   getGatewayClient: () => GatewayClientLike | null;
   ensureGatewayReady: () => Promise<void>;
   appDataName?: string;
-  /** 账号归属过滤；缺席 = 不做过滤。见 ScheduledTaskOwnerScope。 */
-  ownerScope?: ScheduledTaskOwnerScope;
   /** 列表的本地快照；缺席 = 引擎没起来时列表仍为空。见 ScheduledTaskSnapshotStore。 */
   taskSnapshot?: ScheduledTaskSnapshotStore;
   /** Auto-retry hook for model-unavailable run failures (see field docs). */
@@ -885,12 +862,10 @@ export class CronJobService {
   private readonly getGatewayClient: () => GatewayClientLike | null;
   private readonly ensureGatewayReady: () => Promise<void>;
   private readonly appDataName: string;
-  /** 账号归属过滤；undefined = 不过滤（测试与未接入场景）。 */
-  private readonly ownerScope?: ScheduledTaskOwnerScope;
   /** 列表的本地快照；undefined = 引擎没起来时列表仍为空。 */
   private readonly taskSnapshot?: ScheduledTaskSnapshotStore;
-  /** 上次写进快照的内容（含桶的 ownerKey），用于跳过多余的重复写入。 */
-  private lastTaskSnapshot: { ownerKey: string; json: string } | null = null;
+  /** 上次写进快照的内容，用于跳过多余的重复写入。 */
+  private lastTaskSnapshot: string | null = null;
   /** Optional auto-retry hook: invoked when polling observes a run fail with a
    *  model-unavailable error. The main process implements the manual-retry
    *  behavior (refresh server model catalog + force config sync, then re-run
@@ -953,12 +928,6 @@ export class CronJobService {
     this.appDataName = deps.appDataName?.trim() || 'NextWork';
     this.onModelUnavailableFailure = deps.onModelUnavailableFailure;
     this.onRunPreflightModelCheck = deps.onRunPreflightModelCheck;
-    // 账号隔离已停用（2026-09-28）：不注入归属 scope，于是三处闸门
-    // （resolveVisibleJobIds / isJobVisibleForCurrentAccount / visibleOwnedJobIds）
-    // 全部走 "!scope → 放行" 分支，定时任务列表与操作不再按账号过滤。
-    // 恢复：把下面两行换回来（注释掉这行 undefined）。
-    this.ownerScope = undefined; /* 隔离停用 0928 */
-    // this.ownerScope = deps.ownerScope;
     this.taskSnapshot = deps.taskSnapshot;
   }
 
@@ -1020,118 +989,7 @@ export class CronJobService {
     const jobs = Array.isArray(result.jobs) ? result.jobs : [];
     await this.repairGatewayJobs(jobs, client);
     await this.repairNoneModeDeliveryResidue(jobs, client);
-    // 账号过滤放在所有 self-heal 之后：repair* 修的是任务本身（与归属无关），
-    // 让它们看到全量任务，不然上一个账号的残留任务永远修不到。
-    const visible = this.resolveVisibleJobIds(jobs);
-    return visible ? jobs.filter(job => visible.has(job.id)) : jobs;
-  }
-
-  /**
-   * 当前账号可见的任务 id 集合；返回 null = 不做过滤。
-   *
-   * 引擎侧的 cron 数据没有账号维度（见 ScheduledTaskOwnerScope），所以闸设在这里：
-   * 拿本地记的"任务 id → 归属键"与当前账号比对。
-   *
-   * 此前没有归属的任务在此就地认领给当前账号 —— 与会话/记忆的
-   * `claimUnownedAccountDataForAccount` 同一取舍：不认领的话，升级上来的老用户
-   * 会看到一个空的定时任务列表，那是"数据凭空消失"的观感。认领是持久的，所以
-   * 下一个账号不会再看到这些任务。
-   */
-  private resolveVisibleJobIds(jobs: GatewayJob[]): Set<string> | null {
-    const scope = this.ownerScope;
-    if (!scope) return null;
-    const ownerKey = scope.getOwnerAccountKey();
-    // 未登录不做过滤：任务仍在按 cron 跑，未登录时把它们藏起来只会让用户以为
-    // 任务丢了（登录态与后台任务的生命周期本来就不绑定，见本文件顶部说明）。
-    if (!ownerKey || ownerKey === LOCAL_ACCOUNT_OWNER_KEY) return null;
-
-    const owners = scope.loadOwners();
-    const unowned = jobs.filter(job => !owners.has(job.id)).map(job => job.id);
-    if (unowned.length > 0) {
-      scope.saveOwners(unowned.map(id => [id, ownerKey] as const));
-      for (const id of unowned) owners.set(id, ownerKey);
-    }
-    return new Set(jobs.filter(job => owners.get(job.id) === ownerKey).map(job => job.id));
-  }
-
-  /**
-   * 拦下对"属于其他账号的任务"的直接操作。
-   *
-   * listJobs / getJob / 运行历史走 listGatewayJobs，天然被过滤；但 toggleJob /
-   * runJob / updateJob / removeJob 是直接向网关发请求的，不过同一道闸的话，换账号后
-   * 仍能靠残留的任务 id 去停掉、跑起或删掉上一个账号的任务。
-   *
-   * 只拦"明确登记给别人"的任务：没有归属记录的在这里放行，让它们走 listGatewayJobs
-   * 那条就地认领路径 —— 否则新建但尚未登记的任务会立刻变成不可操作。
-   */
-  private assertJobVisible(jobId: string): void {
-    if (!this.isJobVisibleForCurrentAccount(jobId)) {
-      throw new Error('该定时任务属于其他账号，当前账号无法操作。');
-    }
-  }
-
-  /**
-   * 任务是否归当前账号。
-   *
-   * 除了本文件里的操作闸，会话镜像（openclawChannelSessionSync）也用这道闸判断
-   * "该不该为引擎里的这个 cron 会话建本地记录" —— 引擎的 cron 会话是全局的，
-   * 不拦的话换账号登录会把上一个账号的定时任务会话镜像进新账号，用户在新账号里
-   * 点开就能看到别人任务的运行内容。
-   *
-   * 未登记的任务就地认领后放行 —— 与 listGatewayJobs 同一取舍：老账号升级上来的
-   * 任务没有任何归属记录，这里若判否，用户在任务列表里看得见任务、却永远生不出
-   * 对应的 "[定时]" 会话。
-   */
-  isJobVisibleForCurrentAccount(jobId: string): boolean {
-    const scope = this.ownerScope;
-    if (!scope) return true;
-    const ownerKey = scope.getOwnerAccountKey();
-    if (!ownerKey || ownerKey === LOCAL_ACCOUNT_OWNER_KEY) return true;
-    const owners = scope.loadOwners();
-    const owner = owners.get(jobId);
-    if (!owner) {
-      scope.saveOwners([[jobId, ownerKey]]);
-      return true;
-    }
-    return owner === ownerKey;
-  }
-
-  /**
-   * 当前账号名下的任务 id 集合；null = 不做过滤。
-   *
-   * 与 resolveVisibleJobIds 的区别：那个面向"引擎返回的全量任务"（顺带完成就地认领），
-   * 这个面向"引擎返回的全量运行历史"—— cron.runs 的 scope:'all' 只回 jobId，没有任务
-   * 对象。两处的归属判定必须同源，否则会出现"任务列表里没有这个任务、运行历史里却有
-   * 它的记录"这种矛盾观感。
-   *
-   * 调用前必须先跑过一次 listGatewayJobs：未登记的老任务在那里被就地认领，否则这里
-   * 会把它们当"别人的任务"整批滤掉，老用户升级后就只剩空的历史列表。
-   */
-  private visibleOwnedJobIds(): Set<string> | null {
-    const scope = this.ownerScope;
-    if (!scope) return null;
-    const ownerKey = scope.getOwnerAccountKey();
-    if (!ownerKey || ownerKey === LOCAL_ACCOUNT_OWNER_KEY) return null;
-    const owners = scope.loadOwners();
-    const ids = new Set<string>();
-    owners.forEach((owner, id) => {
-      if (owner === ownerKey) ids.add(id);
-    });
-    return ids;
-  }
-
-  /**
-   * 新建任务时登记归属。
-   *
-   * 不登记的话它会落在"未登记"里，被下一个登录的账号就地认领走 —— 那时原账号反而
-   * 看不到自己刚建的任务。
-   */
-  private registerJobOwner(jobId: string): void {
-    const scope = this.ownerScope;
-    if (!scope) return;
-    const ownerKey = scope.getOwnerAccountKey();
-    if (!ownerKey || ownerKey === LOCAL_ACCOUNT_OWNER_KEY) return;
-    scope.saveOwners([[jobId, ownerKey]]);
+    return jobs;
   }
 
   /**
@@ -1254,14 +1112,12 @@ export class CronJobService {
       ...(input.sessionKey?.trim() ? { sessionKey: input.sessionKey.trim() } : {}),
     });
     const mapped = mapGatewayJob(job);
-    this.registerJobOwner(mapped.id);
     this.jobNameCache.set(mapped.id, mapped.name);
     this.cacheJobDelivery(mapped.id, mapped.delivery);
     return mapped;
   }
 
   async updateJob(id: string, input: Partial<ScheduledTaskInput>): Promise<ScheduledTask> {
-    this.assertJobVisible(id);
     const client = await this.client();
     const patch: Record<string, unknown> = {};
 
@@ -1288,7 +1144,6 @@ export class CronJobService {
   }
 
   async removeJob(id: string): Promise<void> {
-    this.assertJobVisible(id);
     const client = await this.client();
     await client.request('cron.remove', { id });
     this.lastKnownStates.delete(id);
@@ -1312,7 +1167,7 @@ export class CronJobService {
     const snapshot = this.taskSnapshot;
     if (!snapshot) return [];
     try {
-      return snapshot.load(this.snapshotOwnerKey()) ?? [];
+      return snapshot.load() ?? [];
     } catch (error) {
       console.warn('[CronJobService] failed to read the task list snapshot:', error);
       return [];
@@ -1320,27 +1175,20 @@ export class CronJobService {
   }
 
   /**
-   * 未登录 / 未接入归属过滤时归到 LOCAL_ACCOUNT_OWNER_KEY —— 与 resolveVisibleJobIds
-   * 同一口径：这两种情况下列表本来就不按账号过滤，快照也不该按账号取。
+   * 快照只有一份，不按账号分桶 —— 与列表本身同一口径。
    */
-  private snapshotOwnerKey(): string {
-    return this.ownerScope?.getOwnerAccountKey() || LOCAL_ACCOUNT_OWNER_KEY;
-  }
-
   private saveTaskSnapshot(tasks: ScheduledTask[]): void {
     const snapshot = this.taskSnapshot;
     if (!snapshot) return;
     try {
-      const ownerKey = this.snapshotOwnerKey();
       const serialized = JSON.stringify(tasks);
       // 轮询每 15s 会让渲染层回读一次列表，内容没变就别反复写库（也免得 kv 的
-      // change 事件空转）。带上 ownerKey 一起比：换账号后即使列表恰好相同，
-      // 也要写进新账号那个桶。
-      if (this.lastTaskSnapshot?.ownerKey === ownerKey && this.lastTaskSnapshot.json === serialized) {
+      // change 事件空转）。
+      if (this.lastTaskSnapshot === serialized) {
         return;
       }
-      snapshot.save(ownerKey, tasks);
-      this.lastTaskSnapshot = { ownerKey, json: serialized };
+      snapshot.save(tasks);
+      this.lastTaskSnapshot = serialized;
     } catch (error) {
       console.warn('[CronJobService] failed to persist the task list snapshot:', error);
     }
@@ -1365,14 +1213,12 @@ export class CronJobService {
   }
 
   async toggleJob(id: string, enabled: boolean): Promise<ScheduledTask> {
-    this.assertJobVisible(id);
     const client = await this.client();
     const job = await client.request<GatewayJob>('cron.update', { id, patch: { enabled } });
     return mapGatewayJob(job);
   }
 
   async runJob(id: string): Promise<void> {
-    this.assertJobVisible(id);
     const client = await this.client();
     await client.request('cron.run', { id });
     // The gateway enqueues the run and returns immediately. Poll right away
@@ -1460,12 +1306,6 @@ export class CronJobService {
     const job = await this.getJobRaw(jobId);
     if (job && isInternalScheduledTaskJob(job)) return [];
 
-    // 别的账号的任务：getJobRaw 拿不到它（listGatewayJobs 已按账号过滤），但下面这条
-    // 请求是直接打引擎的 cron.runs —— 不过闸的话，换账号后靠残留的 jobId 就能问出
-    // 上一个账号任务的运行记录与报错。未登记的任务走就地认领路径放行，与
-    // isJobVisibleForCurrentAccount 同一取舍。
-    if (!this.isJobVisibleForCurrentAccount(jobId)) return [];
-
     const client = await this.client();
     const visibleLimit = normalizeRunPageNumber(limit);
     const visibleOffset = normalizeRunPageNumber(offset);
@@ -1511,8 +1351,6 @@ export class CronJobService {
   async countRuns(jobId: string): Promise<number> {
     const job = await this.getJobRaw(jobId);
     if (job && isInternalScheduledTaskJob(job)) return 0;
-    // 与 listRuns 同一道闸：这条也直接打引擎，不过闸就能问出别人任务的运行次数。
-    if (!this.isJobVisibleForCurrentAccount(jobId)) return 0;
 
     const client = await this.client();
     // limit 不能传 0：cron.runs 的 schema 是
@@ -1551,10 +1389,6 @@ export class CronJobService {
     // Run-history suppression needs each job's full delivery config (jobs
     // without an explicit delivery target must not show delivery failures).
     const deliveryMap = new Map(jobs.map(job => [job.id, job.delivery]));
-    // 运行历史走 cron.runs 的 scope:'all'：entries 里是全设备的记录，只有 jobId。
-    // 上面这次 listGatewayJobs 已经完成了未登记任务的就地认领，所以此刻算出来的集合
-    // 就是"当前账号名下"的完整集合。
-    const visibleJobIds = this.visibleOwnedJobIds();
     const targetCount = visibleOffset + visibleLimit;
     const visibleRuns: ScheduledTaskRunWithName[] = [];
     for (const job of jobs) {
@@ -1584,7 +1418,6 @@ export class CronJobService {
 
       for (const entry of entries) {
         if (internalJobIds.has(entry.jobId)) continue;
-        if (visibleJobIds && !visibleJobIds.has(entry.jobId)) continue;
         const run = mapGatewayRun(entry, deliveryMap.get(entry.jobId));
         if (!matchesRunFilter(run, filter)) continue;
         visibleRuns.push({

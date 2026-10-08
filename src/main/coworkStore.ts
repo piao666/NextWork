@@ -892,8 +892,12 @@ export class CoworkStore {
   private readonly sessionProjectionNotifications: SessionProjectionNotifications;
   private readonly knownIMPlatforms = new Set<string>(PlatformRegistry.platforms);
   /**
-   * 当前登录账号的归属键。会话与长期记忆按它分桶，避免换账号后互相可见。
-   * 默认落 'local'（未登录），这样不传回调的调用方（测试、离线脚本）保持原行为。
+   * 写入 owner_account_key 列时填的值。
+   *
+   * 账号隔离已下线（2026-10-08）：读侧不再按它过滤，各账号的数据互相可见。
+   * 列本身不能删 —— cowork_config / user_plugins 的唯一约束是
+   * (owner_account_key, <id>) 复合主键，写别的值会让同一 key 在库里留下新旧两行。
+   * 默认落 'local'（未登录），不传回调的调用方（测试、离线脚本）保持原行为。
    */
   private readonly getOwnerAccountKey: () => string;
 
@@ -1047,9 +1051,8 @@ export class CoworkStore {
   }
 
   private upsertConfig(key: string, value: string, now: number): void {
-    // 配置按账号分桶：工作目录、embedding 密钥、memory 开关、人设这些都是账号私有的，
-    // 主键从 key 变成 (owner_account_key, key) —— 否则换账号会继承上一个账号的工作目录
-    // 与密钥。老库的迁移在 sqliteStore 的 initializeTables。
+    // 主键是 (owner_account_key, key) 复合键（历史遗留）。账号隔离已下线，owner
+    // 只作为主键的一部分写入，读侧不再按它过滤。
     this.db
       .prepare(
         `INSERT INTO cowork_config (owner_account_key, key, value, updated_at)
@@ -1213,10 +1216,9 @@ this.writeSessionProjections([id], () => {
        WHERE scheduled_task_id = ?
          AND parent_session_id IS NULL
          AND COALESCE(NULLIF(TRIM(agent_id), ''), ?) = ?
-         AND (owner_account_key = ? OR owner_account_key IS NOT NULL) /* 隔离停用 0928 */
        ORDER BY created_at DESC, id DESC
        LIMIT 1`,
-      [normalizedTaskId, AgentId.Main, normalizedAgentId, this.getOwnerAccountKey()],
+      [normalizedTaskId, AgentId.Main, normalizedAgentId],
     );
     return row?.id ?? null;
   }
@@ -1240,10 +1242,9 @@ this.writeSessionProjections([id], () => {
     // 归属一次（2026-09-28 实机：同一对 job/session 从 08:14:25 起每 10 秒一条
     // "cron run attributed to its IM conversation"，连续十几分钟），无条件 UPDATE
     // 会让会话投影通知也跟着每 10 秒响一次，渲染层白刷一遍会话列表。
-    const ownerKey = this.getOwnerAccountKey();
     const current = this.getOne<{ attributed_task_id: string | null }>(
-      'SELECT attributed_task_id FROM cowork_sessions WHERE id = ? AND (owner_account_key = ? OR owner_account_key IS NOT NULL) /* 隔离停用 0928 */',
-      [normalizedSessionId, ownerKey],
+      'SELECT attributed_task_id FROM cowork_sessions WHERE id = ?',
+      [normalizedSessionId],
     );
     if ((current?.attributed_task_id?.trim() || '') === normalizedTaskId) return;
 
@@ -1252,9 +1253,9 @@ this.writeSessionProjections([id], () => {
         .prepare(
           `UPDATE cowork_sessions
            SET attributed_task_id = ?
-           WHERE id = ? AND (owner_account_key = ? OR owner_account_key IS NOT NULL) /* 隔离停用 0928 */`,
+           WHERE id = ?`,
         )
-        .run(normalizedTaskId, normalizedSessionId, ownerKey);
+        .run(normalizedTaskId, normalizedSessionId);
     });
   }
 
@@ -1756,24 +1757,6 @@ this.writeSessionProjections([id], () => {
     return sessionIds;
   }
 
-  /**
-   * 会话是否归当前账号（供用户出口的 IPC 写闸使用）。
-   *
-   * 会话列表/搜索早已按归属过滤，但 delete / rename / pin 这些**按 id 直取**的
-   * 通道没有 —— 会话 id 虽是猜不到的 UUID，仍可能从桌面通知、IM 回执或旧剪贴板
-   * 带过来，拿到它就能删掉或改掉上一个账号的会话。
-   */
-  isSessionVisibleForCurrentAccount(_id: string): boolean {
-    /* 账号隔离已停用（2026-09-28，标记：隔离停用 0928）：用户出口操作闸放行。
-       恢复：删掉下面的 return true，再取消本块注释。
-    const row = this.db
-      .prepare('SELECT owner_account_key FROM cowork_sessions WHERE id = ?')
-      .get(_id) as { owner_account_key: string } | undefined;
-    return row ? row.owner_account_key === this.getOwnerAccountKey() : false;
-    */
-    return true;
-  }
-
   deleteSession(id: string): string[] {
     const affectedArtifactIds = this.runSessionTransaction(() => {
       this.markMemorySourcesInactiveBySession(id);
@@ -1813,19 +1796,15 @@ this.writeSessionProjections([id], () => {
       return [];
     }
 
-    // 只扫**当前账号**的会话：knownAgentIds 来自 listAgents()（按账号过滤），
-    // 若扫描不带 owner，B 登录时会把 A 自定义数字员工下的会话当「孤儿」整批删掉
-    // —— 那是跨账号的数据删除，不可逆。
     const rows = this.db
       .prepare(
         `
         SELECT id, agent_id
         FROM cowork_sessions
         WHERE agent_id IS NOT NULL AND TRIM(agent_id) <> ''
-          AND owner_account_key = ?
       `,
       )
-      .all(this.getOwnerAccountKey()) as Array<{ id: string; agent_id: string }>;
+      .all() as Array<{ id: string; agent_id: string }>;
     const orphanIds = rows
       .filter((row) => {
         const agentId = row.agent_id.trim();
@@ -1872,16 +1851,15 @@ this.writeSessionProjections([id], () => {
   }
 
   countSessions(agentId?: string): number {
-    const ownerKey = this.getOwnerAccountKey();
     if (agentId) {
       const row = this.db
-        .prepare("SELECT COUNT(*) as count FROM cowork_sessions WHERE COALESCE(NULLIF(TRIM(agent_id), ''), 'main') = ? AND (owner_account_key = ? OR owner_account_key IS NOT NULL) /* 隔离停用 0928 */")
-        .get(agentId, ownerKey) as { count: number } | undefined;
+        .prepare("SELECT COUNT(*) as count FROM cowork_sessions WHERE COALESCE(NULLIF(TRIM(agent_id), ''), 'main') = ?")
+        .get(agentId) as { count: number } | undefined;
       return row?.count || 0;
     }
     const row = this.db
-      .prepare('SELECT COUNT(*) as count FROM cowork_sessions WHERE (owner_account_key = ? OR owner_account_key IS NOT NULL) /* 隔离停用 0928 */')
-      .get(ownerKey) as
+      .prepare('SELECT COUNT(*) as count FROM cowork_sessions')
+      .get() as
       | { count: number }
       | undefined;
     return row?.count || 0;
@@ -1890,35 +1868,32 @@ this.writeSessionProjections([id], () => {
   listSessions(limit = COWORK_SESSION_PAGE_SIZE, offset = 0, agentId?: string): CoworkSessionSummary[] {
     let rows: CoworkSessionSummaryRow[];
     const summaryColumns = this.getSessionSummaryColumns();
-    const ownerKey = this.getOwnerAccountKey();
     if (agentId) {
       rows = this.getAll<CoworkSessionSummaryRow>(
         `
         SELECT ${summaryColumns}
         FROM cowork_sessions s
         WHERE COALESCE(NULLIF(TRIM(s.agent_id), ''), 'main') = ?
-          AND (s.owner_account_key = ? OR s.owner_account_key IS NOT NULL) /* 隔离停用 0928 */
         ORDER BY s.pinned DESC,
           CASE WHEN s.pinned = 1 THEN COALESCE(s.pin_order, s.updated_at, s.created_at) END ASC,
           CASE WHEN s.pinned = 0 THEN s.updated_at END DESC,
           s.updated_at DESC
         LIMIT ? OFFSET ?
       `,
-        [agentId, ownerKey, limit, offset],
+        [agentId, limit, offset],
       );
     } else {
       rows = this.getAll<CoworkSessionSummaryRow>(
         `
         SELECT ${summaryColumns}
         FROM cowork_sessions s
-        WHERE (s.owner_account_key = ? OR s.owner_account_key IS NOT NULL) /* 隔离停用 0928 */
         ORDER BY s.pinned DESC,
           CASE WHEN s.pinned = 1 THEN COALESCE(s.pin_order, s.updated_at, s.created_at) END ASC,
           CASE WHEN s.pinned = 0 THEN s.updated_at END DESC,
           s.updated_at DESC
         LIMIT ? OFFSET ?
       `,
-        [ownerKey, limit, offset],
+        [limit, offset],
       );
     }
 
@@ -1929,7 +1904,6 @@ this.writeSessionProjections([id], () => {
     const query = options.query.trim();
     if (!query) return this.countSessions(options.agentId);
 
-    const ownerKey = this.getOwnerAccountKey();
     const pattern = `%${this.escapeLikePattern(query)}%`;
     if (options.agentId) {
       const row = this.db
@@ -1939,10 +1913,9 @@ this.writeSessionProjections([id], () => {
           FROM cowork_sessions
           WHERE title LIKE ? ESCAPE '\\'
             AND COALESCE(NULLIF(TRIM(agent_id), ''), 'main') = ?
-            AND (owner_account_key = ? OR owner_account_key IS NOT NULL) /* 隔离停用 0928 */
         `,
         )
-        .get(pattern, options.agentId, ownerKey) as { count: number } | undefined;
+        .get(pattern, options.agentId) as { count: number } | undefined;
       return row?.count || 0;
     }
 
@@ -1952,10 +1925,9 @@ this.writeSessionProjections([id], () => {
         SELECT COUNT(*) as count
         FROM cowork_sessions
         WHERE title LIKE ? ESCAPE '\\'
-          AND (owner_account_key = ? OR owner_account_key IS NOT NULL) /* 隔离停用 0928 */
       `,
       )
-      .get(pattern, ownerKey) as { count: number } | undefined;
+      .get(pattern) as { count: number } | undefined;
     return row?.count || 0;
   }
 
@@ -1968,7 +1940,6 @@ this.writeSessionProjections([id], () => {
     const pattern = `%${this.escapeLikePattern(query)}%`;
     let rows: CoworkSessionSummaryRow[];
     const summaryColumns = this.getSessionSummaryColumns();
-    const ownerKey = this.getOwnerAccountKey();
     if (options.agentId) {
       rows = this.getAll<CoworkSessionSummaryRow>(
         `
@@ -1976,14 +1947,13 @@ this.writeSessionProjections([id], () => {
         FROM cowork_sessions s
         WHERE s.title LIKE ? ESCAPE '\\'
           AND COALESCE(NULLIF(TRIM(s.agent_id), ''), 'main') = ?
-          AND (s.owner_account_key = ? OR s.owner_account_key IS NOT NULL) /* 隔离停用 0928 */
         ORDER BY s.pinned DESC,
           CASE WHEN s.pinned = 1 THEN COALESCE(s.pin_order, s.updated_at, s.created_at) END ASC,
           CASE WHEN s.pinned = 0 THEN s.updated_at END DESC,
           s.updated_at DESC
         LIMIT ? OFFSET ?
       `,
-        [pattern, options.agentId, ownerKey, limit, offset],
+        [pattern, options.agentId, limit, offset],
       );
     } else {
       rows = this.getAll<CoworkSessionSummaryRow>(
@@ -1991,14 +1961,13 @@ this.writeSessionProjections([id], () => {
         SELECT ${summaryColumns}
         FROM cowork_sessions s
         WHERE s.title LIKE ? ESCAPE '\\'
-          AND (s.owner_account_key = ? OR s.owner_account_key IS NOT NULL) /* 隔离停用 0928 */
         ORDER BY s.pinned DESC,
           CASE WHEN s.pinned = 1 THEN COALESCE(s.pin_order, s.updated_at, s.created_at) END ASC,
           CASE WHEN s.pinned = 0 THEN s.updated_at END DESC,
           s.updated_at DESC
         LIMIT ? OFFSET ?
       `,
-        [pattern, ownerKey, limit, offset],
+        [pattern, limit, offset],
       );
     }
 
@@ -2065,11 +2034,10 @@ this.writeSessionProjections([id], () => {
       SELECT cwd, updated_at
       FROM cowork_sessions
       WHERE cwd IS NOT NULL AND TRIM(cwd) != ''
-        AND (owner_account_key = ? OR owner_account_key IS NOT NULL) /* 隔离停用 0928 */
       ORDER BY updated_at DESC
       LIMIT ?
     `,
-      [this.getOwnerAccountKey(), Math.max(limit * 8, limit)],
+      [Math.max(limit * 8, limit)],
     );
 
     const deduped: string[] = [];
@@ -2743,8 +2711,8 @@ this.writeSessionProjections([id], () => {
     ] as const;
     const configRows = this.getAll<{ key: string; value: string }>(
       `SELECT key, value FROM cowork_config
-       WHERE (owner_account_key = ? OR owner_account_key IS NOT NULL) /* 隔离停用 0928 */ AND key IN (${configKeys.map(() => '?').join(', ')})`,
-      [this.getOwnerAccountKey(), ...configKeys],
+       WHERE key IN (${configKeys.map(() => '?').join(', ')})`,
+      [...configKeys],
     );
     const cfg = new Map(configRows.map(r => [r.key, r.value]));
 
@@ -2859,11 +2827,10 @@ this.writeSessionProjections([id], () => {
       `
       SELECT cwd FROM cowork_sessions
       WHERE cwd IS NOT NULL AND cwd != ''
-        AND (owner_account_key = ? OR owner_account_key IS NOT NULL) /* 隔离停用 0928 */
       GROUP BY cwd
       HAVING MAX(updated_at) >= ?
     `,
-      [this.getOwnerAccountKey(), sinceMs],
+      [sinceMs],
     );
     return rows.map(row => row.cwd);
   }
@@ -2955,11 +2922,10 @@ this.writeSessionProjections([id], () => {
       SELECT id, text, fingerprint, confidence, is_explicit, status, created_at, updated_at, last_used_at
       FROM user_memories
       WHERE fingerprint = ? AND status != 'deleted'
-        AND (owner_account_key = ? OR owner_account_key IS NOT NULL) /* 隔离停用 0928 */
       ORDER BY updated_at DESC
       LIMIT 1
     `,
-      [fingerprint, this.getOwnerAccountKey()],
+      [fingerprint],
     );
 
     if (!existing) {
@@ -2969,10 +2935,9 @@ this.writeSessionProjections([id], () => {
           SELECT id, text, fingerprint, confidence, is_explicit, status, created_at, updated_at, last_used_at
           FROM user_memories
           WHERE status != 'deleted'
-            AND (owner_account_key = ? OR owner_account_key IS NOT NULL) /* 隔离停用 0928 */
           ORDER BY updated_at DESC
           LIMIT 200
-        `, [this.getOwnerAccountKey()]);
+        `, []);
         let bestCandidate: CoworkUserMemoryRow | null = null;
         let bestScore = 0;
         for (const candidate of candidates) {
@@ -3077,11 +3042,6 @@ this.writeSessionProjections([id], () => {
 
     const clauses: string[] = [];
     const params: Array<string | number> = [];
-
-    // 账号隔离：只列当前账号的记忆。存量行在首次登录时被认领（见
-    // SqliteStore.claimUnownedAccountDataForAccount），未登录的归属键是 'local'。
-    clauses.push('(owner_account_key = ? OR owner_account_key IS NOT NULL) /* 隔离停用 0928 */');
-    params.push(this.getOwnerAccountKey());
 
     if (!includeDeleted && status === 'all') {
       clauses.push(`status != 'deleted'`);
@@ -3217,9 +3177,8 @@ this.writeSessionProjections([id], () => {
     }>(`
       SELECT status, is_explicit, COUNT(*) AS count
       FROM user_memories
-      WHERE (owner_account_key = ? OR owner_account_key IS NOT NULL) /* 隔离停用 0928 */
       GROUP BY status, is_explicit
-    `, [this.getOwnerAccountKey()]);
+    `, []);
 
     const stats: CoworkUserMemoryStats = {
       total: 0,
@@ -3245,8 +3204,8 @@ this.writeSessionProjections([id], () => {
 
   autoDeleteNonPersonalMemories(): number {
     const rows = this.getAll<Pick<CoworkUserMemoryRow, 'id' | 'text'>>(
-      `SELECT id, text FROM user_memories WHERE status = 'created' AND (owner_account_key = ? OR owner_account_key IS NOT NULL) /* 隔离停用 0928 */`,
-      [this.getOwnerAccountKey()],
+      `SELECT id, text FROM user_memories WHERE status = 'created'`,
+      [],
     );
     if (rows.length === 0) return 0;
 
@@ -3294,8 +3253,6 @@ this.writeSessionProjections([id], () => {
 
   markOrphanImplicitMemoriesStale(): void {
     const now = Date.now();
-    // 必须限定当前账号：这个方法在「删会话」后触发，若不限 owner，B 删掉自己一个
-    // 会话就会把 A 那些失去来源的隐式记忆一起标成 stale（A 那边表现为记忆凭空变少）。
     this.db
       .prepare(
         `
@@ -3303,7 +3260,6 @@ this.writeSessionProjections([id], () => {
       SET status = 'stale', updated_at = ?
       WHERE is_explicit = 0
         AND status = 'created'
-        AND (owner_account_key = ? OR owner_account_key IS NOT NULL) /* 隔离停用 0928 */
         AND NOT EXISTS (
           SELECT 1
           FROM user_memory_sources s
@@ -3311,7 +3267,7 @@ this.writeSessionProjections([id], () => {
         )
     `,
       )
-      .run(now, this.getOwnerAccountKey());
+      .run(now);
   }
 
   private getLatestMessageByType(sessionId: string, type: 'user' | 'assistant'): string {
@@ -3353,12 +3309,6 @@ this.writeSessionProjections([id], () => {
       clauses.push('m.created_at > ?');
       params.push(afterMs);
     }
-
-    // 会话搜索必须限定在当前账号内：cowork_messages 自己不带账号列（靠 session_id
-    // 关联），不在这里过滤的话，引擎的"搜一下之前聊过什么"会翻出另一个账号的聊天
-    // 正文 —— 这是已隔离的表里唯一一条能读到别人对话内容的路径。
-    clauses.push('(s.owner_account_key = ? OR s.owner_account_key IS NOT NULL) /* 隔离停用 0928 */');
-    params.push(this.getOwnerAccountKey());
 
     const rows = this.getAll<{
       session_id: string;
@@ -3446,11 +3396,6 @@ this.writeSessionProjections([id], () => {
       params.push(afterMs);
     }
 
-    // 同 conversationSearch：这个出口是引擎"最近聊了什么"工具的数据源，不过滤
-    // 就会把另一个账号的会话标题、时间直接摆出来。
-    clauses.push('(owner_account_key = ? OR owner_account_key IS NOT NULL) /* 隔离停用 0928 */');
-    params.push(this.getOwnerAccountKey());
-
     const whereClause = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
 
     const rows = this.getAll<{
@@ -3513,10 +3458,9 @@ this.writeSessionProjections([id], () => {
     const rows = this.getAll<AgentRow>(
       `
       SELECT * FROM agents
-      WHERE (owner_account_key = ? OR owner_account_key IS NOT NULL) /* 隔离停用 0928 */ OR is_default = 1
       ORDER BY COALESCE(sort_order, 2147483647) ASC, is_default DESC, created_at ASC
     `,
-      [this.getOwnerAccountKey()],
+      [],
     );
 
     return rows.map(row => this.mapAgentRow(row));
@@ -3761,27 +3705,6 @@ this.writeSessionProjections([id], () => {
     return this.listAgents();
   }
 
-  /**
-   * 数字员工是否归当前账号（供用户出口的 IPC 读写闸使用）。
-   *
-   * `getAgent` 刻意不带归属过滤 —— 引擎按 agentId 直取来定位 workspace 目录，
-   * 加了会让引擎找不到自己的 agent。但用户出口必须单独判一次：agent id 是用户
-   * 可读的 slug（`main`、`test12334`），不像会话那样是猜不到的 UUID —— 实测换账号
-   * 后靠 id 能直接删掉上一个账号的数字员工。
-   */
-  isAgentVisibleForCurrentAccount(_id: string): boolean {
-    /* 账号隔离已停用（2026-09-28，标记：隔离停用 0928）：用户出口操作闸放行。
-       恢复：删掉下面的 return true，再取消本块注释。
-    const row = this.db
-      .prepare('SELECT owner_account_key, is_default FROM agents WHERE id = ?')
-      .get(_id) as { owner_account_key: string; is_default: number } | undefined;
-    if (!row) return false;
-    // 内置助手（is_default=1）对所有账号可见，与 listAgents 的豁免保持一致。
-    return row.is_default === 1 || row.owner_account_key === this.getOwnerAccountKey();
-    */
-    return true;
-  }
-
   deleteAgent(id: string): boolean {
     if (id === AgentId.Main) return false; // Cannot delete default agent
 
@@ -3996,8 +3919,8 @@ this.writeSessionProjections([id], () => {
       installed_at: number;
       config: string | null;
     }>(
-      'SELECT * FROM user_plugins WHERE (owner_account_key = ? OR owner_account_key IS NOT NULL) /* 隔离停用 0928 */ ORDER BY installed_at ASC',
-      [this.getOwnerAccountKey()],
+      'SELECT * FROM user_plugins ORDER BY installed_at ASC',
+      [],
     );
 
     return rows.map(row => ({
@@ -4037,19 +3960,19 @@ this.writeSessionProjections([id], () => {
 
   removeUserPlugin(pluginId: string): void {
     this.db
-      .prepare('DELETE FROM user_plugins WHERE plugin_id = ? AND (owner_account_key = ? OR owner_account_key IS NOT NULL) /* 隔离停用 0928 */')
-      .run(pluginId, this.getOwnerAccountKey());
+      .prepare('DELETE FROM user_plugins WHERE plugin_id = ?')
+      .run(pluginId);
   }
 
   setUserPluginEnabled(pluginId: string, enabled: boolean): void {
-    this.db.prepare('UPDATE user_plugins SET enabled = ? WHERE plugin_id = ? AND (owner_account_key = ? OR owner_account_key IS NOT NULL) /* 隔离停用 0928 */')
-      .run(enabled ? 1 : 0, pluginId, this.getOwnerAccountKey());
+    this.db.prepare('UPDATE user_plugins SET enabled = ? WHERE plugin_id = ?')
+      .run(enabled ? 1 : 0, pluginId);
   }
 
   getUserPluginConfig(pluginId: string): Record<string, unknown> | null {
     const row = this.getOne<{ config: string | null }>(
-      'SELECT config FROM user_plugins WHERE plugin_id = ? AND (owner_account_key = ? OR owner_account_key IS NOT NULL) /* 隔离停用 0928 */',
-      [pluginId, this.getOwnerAccountKey()],
+      'SELECT config FROM user_plugins WHERE plugin_id = ?',
+      [pluginId],
     );
     if (!row?.config) return null;
     try {
@@ -4060,8 +3983,8 @@ this.writeSessionProjections([id], () => {
   }
 
   setUserPluginConfig(pluginId: string, config: Record<string, unknown>): void {
-    this.db.prepare('UPDATE user_plugins SET config = ? WHERE plugin_id = ? AND (owner_account_key = ? OR owner_account_key IS NOT NULL) /* 隔离停用 0928 */')
-      .run(JSON.stringify(config), pluginId, this.getOwnerAccountKey());
+    this.db.prepare('UPDATE user_plugins SET config = ? WHERE plugin_id = ?')
+      .run(JSON.stringify(config), pluginId);
   }
 
   getUserPlugin(pluginId: string): UserInstalledPlugin | undefined {
@@ -4075,8 +3998,8 @@ this.writeSessionProjections([id], () => {
       installed_at: number;
       config: string | null;
     }>(
-      'SELECT * FROM user_plugins WHERE plugin_id = ? AND (owner_account_key = ? OR owner_account_key IS NOT NULL) /* 隔离停用 0928 */',
-      [pluginId, this.getOwnerAccountKey()],
+      'SELECT * FROM user_plugins WHERE plugin_id = ?',
+      [pluginId],
     );
 
     if (!row) return undefined;

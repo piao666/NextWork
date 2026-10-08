@@ -33,7 +33,6 @@ import type {
   LibrarySessionRef,
   LocalArtifactItem,
 } from '../../shared/library/types';
-import { LOCAL_ACCOUNT_OWNER_KEY } from '../accountOwner';
 
 interface TaskRow {
   session_id: string;
@@ -149,22 +148,20 @@ export const normalizeLibraryTaskItemsOptions = (value: unknown): LibraryLocalTa
   };
 };
 
-const createFilter = (filters: LibraryLocalTaskFilters, ownerAccountKey: string) => {
-  // 「存在一条指向它的会话关系」+「那条会话归当前账号」。少了后半句，B 打开
-  // 库的任务分组时会看到 A 的会话标题与文件名。
-  // `origin = 'manual'` 分支与 libraryLocalStore 的可见性谓词同义：手动添加 /
-  // 从磁盘导入的产物没有关系行，必须同样可见（见 LibraryLocalFilesSessionId）。
+const createFilter = (filters: LibraryLocalTaskFilters) => {
+  // 「存在一条指向它的会话关系」。`origin = 'manual'` 分支与 libraryLocalStore 的
+  // 可见性谓词同义：手动添加 / 从磁盘导入的产物没有关系行，必须同样可见
+  // （见 LibraryLocalFilesSessionId）。
   const where = [`(
     EXISTS (
       SELECT 1 FROM library_artifact_sessions r
       JOIN cowork_sessions s ON s.id = r.session_id WHERE r.artifact_id = a.id
-        AND (s.owner_account_key = ? OR s.owner_account_key IS NOT NULL) /* 隔离停用 0928 */
     )
     OR a.origin = ?
   )`];
-  // owner / origin 参数必须跟着 where[0] 排在最前：下面各处都是 `...filter.params`
+  // manual 参数必须跟着 where[0] 排在最前：下面各处都是 `...filter.params`
   // 展开，顺序自动正确。
-  const params: Array<string | number> = [ownerAccountKey, LibraryOrigin.Manual];
+  const params: Array<string | number> = [LibraryOrigin.Manual];
   if (filters.category && filters.category !== LibraryCategory.All) {
     where.push('a.category = ?');
     params.push(filters.category);
@@ -242,16 +239,13 @@ const hydrateOrderedItems = (ids: string[], hydrate: HydrateItems): LocalArtifac
   });
 };
 
-// ownerAccountKey 的默认值只为兼容「不走登录态」的直接调用（测试、以及未接登录态的
-// 旧调用点）：正常链路（IPC）必须显式传当前账号键，否则会读成未登录分区。
 export const listLibraryLocalTaskGroups = (
   db: Database.Database,
   options: LibraryLocalTaskGroupsOptions,
   hydrate: HydrateItems,
-  ownerAccountKey: string = LOCAL_ACCOUNT_OWNER_KEY,
 ): LibraryLocalTaskGroupsData => {
   const query = normalizeLibraryTaskGroupsOptions(options);
-  const filter = createFilter(query, ownerAccountKey);
+  const filter = createFilter(query);
   const cursor = query.taskCursor ? decodeLibraryGridTaskCursor(query.taskCursor, query) : undefined;
   const pageSize = query.taskPageSize!;
   return db.transaction(() => {
@@ -318,15 +312,13 @@ export const listLibraryLocalTaskGroups = (
   })();
 };
 
-// 同 listLibraryLocalTaskGroups：默认值只兜「不经登录态」的直接调用。
 export const listLibraryLocalTaskItems = (
   db: Database.Database,
   options: LibraryLocalTaskItemsOptions,
   hydrate: HydrateItems,
-  ownerAccountKey: string = LOCAL_ACCOUNT_OWNER_KEY,
 ): LibraryLocalTaskItemsData => {
   const query = normalizeLibraryTaskItemsOptions(options);
-  const filter = createFilter(query, ownerAccountKey);
+  const filter = createFilter(query);
   const cursor = query.itemCursor ? decodeLibraryGridItemCursor(query.itemCursor, query, query.sessionId) : undefined;
   const pageSize = query.pageSize!;
   return db.transaction(() => {
@@ -345,8 +337,8 @@ export const listLibraryLocalTaskItems = (
             s.updated_at AS session_updated_at, COALESCE(MAX(oi.last_related_at), 0) AS last_related_at,
             COUNT(oi.id) AS matched_file_count
           FROM cowork_sessions s LEFT JOIN owned_items oi ON oi.session_id = s.id
-          WHERE s.id = ? AND (s.owner_account_key = ? OR s.owner_account_key IS NOT NULL) /* 隔离停用 0928 */ GROUP BY s.id
-        `).get(...filter.params, LibraryAvailability.Missing, query.sessionId, ownerAccountKey) as TaskRow | undefined;
+          WHERE s.id = ? GROUP BY s.id
+        `).get(...filter.params, LibraryAvailability.Missing, query.sessionId) as TaskRow | undefined;
     if (!row) throw new LibraryLocalDataError(LibraryErrorCode.NotFound, 'Library task was not found.');
     const session = toSession(row);
     const after = cursor ? 'AND (sort_time_ms < ? OR (sort_time_ms = ? AND id COLLATE BINARY < ?))' : '';

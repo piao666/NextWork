@@ -22,16 +22,6 @@ type ChangePayload<T = unknown> = {
 
 const USER_MEMORIES_MIGRATION_KEY = 'userMemories.migration.v1.completed';
 const AGENT_WORKING_DIRECTORY_BACKFILL_KEY = 'agents.workingDirectoryBackfill.v1.completed';
-/** 存量数据"已被某个账号认领"的一次性栅栏，见 claimUnownedAccountDataForAccount。 */
-const ACCOUNT_DATA_CLAIM_KEY = 'accountData.ownerClaim.v1.completed';
-/**
- * 数字员工 / MCP / 插件的一次性认领栅栏。
- *
- * 刻意与 ACCOUNT_DATA_CLAIM_KEY 分开：那个栅栏在会话/记忆上线时（2026-09-23）就写死了，
- * 复用它会让这三张后来才加归属的表永远等不到认领机会。
- * 见 claimUnownedAccountAssetsForAccount。
- */
-const ACCOUNT_ASSETS_CLAIM_KEY = 'accountData.ownerClaim.assets.v1.completed';
 
 export class SqliteStore {
   private db: Database.Database;
@@ -382,13 +372,11 @@ export class SqliteStore {
       // Migration not needed
     }
 
-    // Migration: 插件按账号隔离（2026-09-25）。
+    // Migration: user_plugins 重建（2026-09-25）。
     //
-    // user_plugins 原本是 plugin_id 单主键，语义是"全设备只能装一份同 id 的插件"——
-    // 换个账号后不但能看到上一个账号装的插件，而且装同一个插件会命中 addUserPlugin 的
-    // ON CONFLICT 把对方的记录直接改写成自己的（对方的插件就此消失）。
-    // 这里重建成 (owner_account_key, plugin_id) 复合主键，让"各账号各装各的"成立。
-    // SQLite 改不了主键，只能建新表搬数据。
+    // 原本是 plugin_id 单主键，语义是"全设备只能装一份同 id 的插件"。这里重建成
+    // (owner_account_key, plugin_id) 复合主键（addUserPlugin 的 ON CONFLICT 依赖它）。
+    // 账号隔离已下线，复合主键保留。SQLite 改不了主键，只能建新表搬数据。
     try {
       const pluginColumns = this.db.pragma('table_info(user_plugins)') as Array<{ name: string }>;
       if (pluginColumns.length > 0 && !pluginColumns.some(c => c.name === 'owner_account_key')) {
@@ -423,7 +411,7 @@ export class SqliteStore {
         this.didRunMigration = true;
       }
     } catch (error) {
-      console.warn('[AccountIsolation] failed to migrate user_plugins:', error);
+      console.warn('[SqliteStore] failed to migrate user_plugins:', error);
     }
 
     // Migrations - safely add columns if they don't exist
@@ -566,18 +554,11 @@ export class SqliteStore {
       // Column already exists or migration not needed.
     }
 
-    // Migration: 账号级数据隔离（2026-09-23）。
+    // Migration: 账号归属列（2026-09-23）。
     //
-    // 背景：退出登录后换账号登录，新账号会完整看到上一个账号的会话列表与长期记忆——
-    // 因为这两张表过去没有任何账号维度，读写都是设备级全量。
-    //
-    // 处理方式刻意选了"加列 + 读侧过滤"而不是"按账号分库"：
-    // 分库要挪动/复制现有库文件，而本机是唯一数据源，一旦时机或条件写错就是不可逆的
-    // 数据事故；加列则零数据移动，最坏情况只是过滤没生效（回到今天的行为），可随时回退。
-    //
-    // 存量行一律回填 'local'（未登录归属）。已登录的老用户不会因此丢历史：登录时由
-    // claimUnownedAccountDataForAccount 把 local 行整体认领给首个登录账号（一次性，
-    // 由 kv 标记把关）。若不做认领，升级后所有老用户的会话会"凭空消失"。
+    // 曾经按 owner_account_key 分桶做读写过滤，隔离已下线（2026-10-08）：读侧不再按它
+    // 过滤，写侧仍在写入。列不能删 —— 见 CoworkStore.getOwnerAccountKey 的说明。
+    // 这段迁移保留，是为了让老库补上该列。
     try {
       const addOwnerColumn = (table: string) => {
         const cols = this.db.pragma(`table_info(${table})`) as Array<{ name: string }>;
@@ -589,14 +570,8 @@ export class SqliteStore {
       };
       addOwnerColumn('cowork_sessions');
       addOwnerColumn('user_memories');
-      // 数字员工（agents）同样按账号分桶。
-      //
-      // 这里刻意**不**做"每个账号一份 id='main' 的内置助手"：那需要把表重建成
-      // (owner_account_key, id) 复合主键（SQLite 改不了主键，只能建新表搬数据），
-      // 而且会牵动引擎侧按 agentId 定位 workspace-<agentId> 目录的逻辑。
-      // 改为读侧豁免：列表里 is_default=1 的内置助手对所有账号可见（每个账号的会话
-      // 默认都挂在它上面，藏起来会让侧栏出现"有会话却没有对应员工"的错位），
-      // 用户自建的员工则严格按账号过滤。见 CoworkStore.listAgents。
+      // 数字员工（agents）同样补归属列。曾经列表里 is_default=1 的内置助手对所有
+      // 账号可见、用户自建的员工严格按账号过滤；隔离下线后两者都不再过滤。
       addOwnerColumn('agents');
       this.db.exec(`
         CREATE INDEX IF NOT EXISTS idx_cowork_sessions_owner_account
@@ -614,14 +589,11 @@ export class SqliteStore {
       // Column already exists or migration not needed.
     }
 
-    // Migration: MCP 服务器的账号隔离（2026-09-25）。
+    // Migration: MCP 服务器重建（2026-09-25）。
     //
-    // 除了补归属列，这里还要把 name 上的 UNIQUE 约束拆掉 —— 那条约束的语义是
-    // "全设备只能有一个叫这个名字的服务器"，而按账号隔离之后"每个账号各有一套同名
-    // 服务器"才是正常的：不拆的话，第二个账号装同一个 MCP（企查查、github 之类）
-    // 会直接 INSERT 失败。
-    //
-    // SQLite 改不了列约束，只能建新表搬数据。mcp_servers 通常只有个位数行，代价可控。
+    // 补归属列，同时把 name 上的 UNIQUE 约束拆掉 —— 那条约束的语义是"全设备只能有
+    // 一个叫这个名字的服务器"，会让同名 MCP（企查查、github 之类）装第二个时直接
+    // INSERT 失败。账号隔离已下线，表形状保留。SQLite 改不了列约束，只能重建表。
     try {
       const mcpColumns = this.db.pragma('table_info(mcp_servers)') as Array<{ name: string }>;
       if (mcpColumns.length > 0 && !mcpColumns.some(c => c.name === 'owner_account_key')) {
@@ -650,19 +622,13 @@ export class SqliteStore {
         this.didRunMigration = true;
       }
     } catch (error) {
-      console.warn('[AccountIsolation] failed to migrate mcp_servers:', error);
+      console.warn('[SqliteStore] failed to migrate mcp_servers:', error);
     }
 
-    // Migration: cowork_config 的账号隔离（2026-09-27）。
+    // Migration: cowork_config 重建（2026-09-27）。
     //
-    // 这张表存的是账号私有配置：工作目录、memory 开关、embedding provider 与密钥、
-    // dreaming 参数、人设 systemPrompt。原本 key 是主键 —— 一台机器一份，换账号登录后
-    // B 直接继承 A 的工作目录与 embedding 密钥（读 getConfig 也就读到了别人的）。
-    //
-    // 主键要变成 (owner_account_key, key)，而 SQLite 改不了主键，只能重建表。老行统一
-    // 落 LOCAL，随后由 claimUnownedAccountAssetsForAccount 归给第一个登录的账号（与
-    // agents / mcp_servers / plugins 同一套"第一次认领"逻辑），这样老用户升级后自己的
-    // 配置不会凭空消失 —— 不认领的话读侧按账号过滤，配置会全部静默回落到默认值。
+    // 主键从 key 变成 (owner_account_key, key)。SQLite 改不了主键，只能重建表，
+    // 老行统一落 LOCAL。账号隔离已下线，但复合主键保留（见 CoworkStore.upsertConfig）。
     try {
       const configColumns = this.db.pragma('table_info(cowork_config)') as Array<{ name: string }>;
       if (configColumns.length > 0 && !configColumns.some(c => c.name === 'owner_account_key')) {
@@ -683,22 +649,13 @@ export class SqliteStore {
         this.didRunMigration = true;
       }
     } catch (error) {
-      console.warn('[AccountIsolation] failed to migrate cowork_config:', error);
+      console.warn('[SqliteStore] failed to migrate cowork_config:', error);
     }
 
-    // Migration: 定时任务的账号归属（2026-09-25）。
+    // Migration: 定时任务的账号归属表（2026-09-25）。
     //
-    // 定时任务的本体存在引擎侧（cron_jobs），而引擎的归属维度是 store_key —— 那是 home
-    // 路径，一台机器一个值，跟登录账号毫无关系，cron.list 也不带账号参数。所以换账号
-    // 登录后，界面照旧列出上一个账号的任务（连同它的失败状态与报错），现场观感就是
-    // "数据没隔离"。
-    //
-    // 引擎的 cron.* 不接受自定义字段（见 src/scheduledTask/metaStore.ts 里同一结论），
-    // 所以归属只能由 app 侧另存一张表：任务 id → 归属账号键。
-    //
-    // 这里同样只做"读侧过滤"，不删也不改引擎里的任务 —— A 的任务仍在引擎里、仍会按
-    // cron 照跑照报错。要让它随登录态停下，得在引擎侧做到按账号分区（另一批的活）。
-    // 本表保证的是：B 看不到 A 的任务。
+    // 曾经用来记录"任务是谁建的"以便读侧过滤（引擎 cron.list 不带账号参数）。
+    // 账号隔离已下线后无人读写，表保留不删 —— 零迁移原则，不动既有库文件。
     try {
       this.db.exec(`
         CREATE TABLE IF NOT EXISTS scheduled_task_owner (
@@ -815,8 +772,8 @@ export class SqliteStore {
         let existingSystemPrompt = '';
         try {
           const spRow = this.db
-            .prepare("SELECT value FROM cowork_config WHERE key = 'systemPrompt' AND (owner_account_key = ? OR owner_account_key IS NOT NULL) /* 隔离停用 0928 */")
-            .get(LOCAL_ACCOUNT_OWNER_KEY) as { value: string } | undefined;
+            .prepare("SELECT value FROM cowork_config WHERE key = 'systemPrompt'")
+            .get() as { value: string } | undefined;
           if (spRow?.value) {
             existingSystemPrompt = spRow.value;
           }
@@ -917,8 +874,8 @@ export class SqliteStore {
     try {
       if (this.get<string>(AGENT_WORKING_DIRECTORY_BACKFILL_KEY) !== '1') {
         const cwdRow = this.db
-          .prepare("SELECT value FROM cowork_config WHERE key = 'workingDirectory' AND (owner_account_key = ? OR owner_account_key IS NOT NULL) /* 隔离停用 0928 */")
-          .get(LOCAL_ACCOUNT_OWNER_KEY) as { value: string } | undefined;
+          .prepare("SELECT value FROM cowork_config WHERE key = 'workingDirectory'")
+          .get() as { value: string } | undefined;
         const legacyWorkingDirectory = cwdRow?.value?.trim() || '';
         if (legacyWorkingDirectory) {
           const result = this.db
@@ -1004,225 +961,6 @@ export class SqliteStore {
     this.emitter.emit('change', { key, newValue: undefined, oldValue } as ChangePayload);
   }
 
-  /**
-   * 把还没有账号归属的存量数据（owner_account_key = 'local'）整体认领给首个登录账号。
-   *
-   * 只在第一次认领时执行，之后由 kv 标记把关 —— 否则第二个账号登录时会再把上一个
-   * 账号已经认领过的数据抢走。未登录状态（'local'）直接返回，不做任何事。
-   *
-   * 之所以需要这一步：升级上来的老库里所有行都是 'local'，而读侧按当前账号过滤，
-   * 不认领的话老用户登录后历史会话与长期记忆会全部不可见（等于数据丢失的观感）。
-   */
-  claimUnownedAccountDataForAccount(
-    ownerAccountKey: string,
-  ): { sessions: number; memories: number } | null {
-    if (!ownerAccountKey || ownerAccountKey === LOCAL_ACCOUNT_OWNER_KEY) return null;
-    try {
-      if (this.get(ACCOUNT_DATA_CLAIM_KEY)) return null;
-    } catch {
-      return null;
-    }
-
-    let claimed: { sessions: number; memories: number };
-    try {
-      const claim = this.db.transaction(() => ({
-        sessions: this.db
-          .prepare('UPDATE cowork_sessions SET owner_account_key = ? WHERE owner_account_key = ?')
-          .run(ownerAccountKey, LOCAL_ACCOUNT_OWNER_KEY).changes,
-        memories: this.db
-          .prepare('UPDATE user_memories SET owner_account_key = ? WHERE owner_account_key = ?')
-          .run(ownerAccountKey, LOCAL_ACCOUNT_OWNER_KEY).changes,
-      }));
-      claimed = claim();
-    } catch (error) {
-      console.warn('[AccountIsolation] failed to claim unowned account data:', error);
-      return null;
-    }
-
-    // 标记写在事务外：它只是"已经认领过"的栅栏，写失败也不会重复认领出问题——
-    // 那时 local 行已经没有了，再认领只会命中 0 行。
-    this.set(ACCOUNT_DATA_CLAIM_KEY, {
-      ownerAccountKey,
-      claimedAt: Date.now(),
-      sessions: claimed.sessions,
-      memories: claimed.memories,
-    });
-    console.log(
-      `[AccountIsolation] claimed unowned data for ${ownerAccountKey}: `
-      + `${claimed.sessions} session(s), ${claimed.memories} memory row(s)`,
-    );
-    return claimed;
-  }
-
-  /**
-   * 把 fromKey 名下的账号数据整体改挂到 toKey —— 账号归属键**口径升级**时的搬家。
-   *
-   * 起因 2026-09-27：多企业短信登录通道写的是 `id: String(loginData.userId)`，而那个
-   * userId 是**租户内序号**（实测 17800000012 与 17800000063 都是 `"1"`），于是同一
-   * 租户下的不同账号共用一个 `account:1` 分区 —— 63 建的定时任务切到 12 仍看得见。
-   * 口径改成「手机号优先于 id」（见 accountOwner.ts）之后，每个账号会算出自己的新键，
-   * 旧键名下的数据必须跟着搬，否则账号认不出自己旧代码期间写下的任务与会话。
-   *
-   * 与两个 claim 方法的区别：claim 处理的是 `local`（没有归属的老数据，交给首个登录
-   * 账号），这里处理的是**有归属但键算错了**的数据。旧键可以用旧口径对同一个 user
-   * 对象精确复算出来，所以这次搬家是精确的、不是"谁先登录谁拿走"。
-   *
-   * 幂等：搬完 fromKey 名下就没有行了，重复调用命中 0 行。
-   */
-  reassignAccountDataOwner(fromKey: string, toKey: string): Record<string, number> {
-    const from = fromKey?.trim();
-    const to = toKey?.trim();
-    if (!from || !to || from === to) return {};
-    // local 不参与：那是"没有归属"的语义，搬家会把升级上来的存量数据误判成某个
-    // 账号的私有数据（且 claim 才是它的正路）。
-    if (from === LOCAL_ACCOUNT_OWNER_KEY || to === LOCAL_ACCOUNT_OWNER_KEY) return {};
-    try {
-      const move = this.db.transaction(() => {
-        const counts: Record<string, number> = {};
-        const simpleMoves: Array<[string, string]> = [
-          ['cowork_sessions', 'cowork_sessions'],
-          ['user_memories', 'user_memories'],
-          ['mcp_servers', 'mcp_servers'],
-          ['user_plugins', 'user_plugins'],
-          ['scheduled_task_owner', 'scheduled_task_owner'],
-        ];
-        for (const [name, table] of simpleMoves) {
-          counts[name] = this.db
-            .prepare(`UPDATE ${table} SET owner_account_key = ? WHERE owner_account_key = ?`)
-            .run(to, from).changes;
-        }
-        // 内置助手（is_default = 1）对每个账号都可见，不算谁的私有数据（与
-        // claimUnownedAccountAssetsForAccount 同一个取舍）。
-        counts.agents = this.db
-          .prepare('UPDATE agents SET owner_account_key = ? WHERE owner_account_key = ? AND is_default = 0')
-          .run(to, from).changes;
-        // cowork_config 主键是 (owner_account_key, key)：目标键下已经有同名 key 时不搬，
-        // 源行留在旧键（旧键不会再被任何账号读到）。宁可少搬一条，也不覆盖目标侧的现值。
-        counts.cowork_config = this.db
-          .prepare('UPDATE OR IGNORE cowork_config SET owner_account_key = ? WHERE owner_account_key = ?')
-          .run(to, from).changes;
-        return counts;
-      });
-      const counts = move();
-      const total = Object.values(counts).reduce((sum, n) => sum + n, 0);
-      if (total > 0) {
-        console.log(`[AccountIsolation] reassigned data ${from} → ${to}: ${JSON.stringify(counts)}`);
-      }
-      return counts;
-    } catch (error) {
-      console.warn('[AccountIsolation] failed to reassign account data owner:', error);
-      return {};
-    }
-  }
-
-  /**
-   * 认领还没有归属的数字员工、MCP 服务器、插件与账号私有配置。
-   *
-   * 与 claimUnownedAccountDataForAccount 分开是**必须**的，不是风格取舍：那个方法用的
-   * 栅栏（`accountData.ownerClaim.v1.completed`）在 2026-09-23 会话/记忆上线时就写死了，
-   * 复用同一个栅栏会让后来才加归属的这几张表永远等不到认领机会 —— 老用户升级后数字
-   * 员工、MCP、插件列表会全是空的（数据还在，只是没人认领，读侧按账号过滤掉了）。
-   * 各自独立的栅栏让每张表都有自己的"第一次"。
-   *
-   * 数字员工里 is_default = 1 的内置助手不认领：它对所有账号都可见（见 initializeTables
-   * 里 agents 的说明），认领了反而会把它变成首个登录账号的专属。
-   */
-  claimUnownedAccountAssetsForAccount(
-    ownerAccountKey: string,
-  ): { agents: number; mcpServers: number; plugins: number; configs: number } | null {
-    if (!ownerAccountKey || ownerAccountKey === LOCAL_ACCOUNT_OWNER_KEY) return null;
-    try {
-      if (this.get(ACCOUNT_ASSETS_CLAIM_KEY)) return null;
-    } catch {
-      return null;
-    }
-
-    let claimed: { agents: number; mcpServers: number; plugins: number; configs: number };
-    try {
-      const claim = this.db.transaction(() => ({
-        agents: this.db
-          .prepare(
-            'UPDATE agents SET owner_account_key = ? WHERE owner_account_key = ? AND is_default = 0',
-          )
-          .run(ownerAccountKey, LOCAL_ACCOUNT_OWNER_KEY).changes,
-        mcpServers: this.db
-          .prepare('UPDATE mcp_servers SET owner_account_key = ? WHERE owner_account_key = ?')
-          .run(ownerAccountKey, LOCAL_ACCOUNT_OWNER_KEY).changes,
-        plugins: this.db
-          .prepare('UPDATE user_plugins SET owner_account_key = ? WHERE owner_account_key = ?')
-          .run(ownerAccountKey, LOCAL_ACCOUNT_OWNER_KEY).changes,
-        // 账号私有配置（工作目录 / embedding 密钥 / 人设等）同样只认领一次。
-        configs: this.db
-          .prepare('UPDATE cowork_config SET owner_account_key = ? WHERE owner_account_key = ?')
-          .run(ownerAccountKey, LOCAL_ACCOUNT_OWNER_KEY).changes,
-      }));
-      claimed = claim();
-    } catch (error) {
-      console.warn('[AccountIsolation] failed to claim unowned account assets:', error);
-      return null;
-    }
-
-    this.set(ACCOUNT_ASSETS_CLAIM_KEY, {
-      ownerAccountKey,
-      claimedAt: Date.now(),
-      agents: claimed.agents,
-      mcpServers: claimed.mcpServers,
-      plugins: claimed.plugins,
-      configs: claimed.configs,
-    });
-    console.log(
-      `[AccountIsolation] claimed unowned assets for ${ownerAccountKey}: `
-      + `${claimed.agents} agent(s), ${claimed.mcpServers} mcp server(s), `
-      + `${claimed.plugins} plugin(s), ${claimed.configs} config value(s)`,
-    );
-    return claimed;
-  }
-
-  /**
-   * 定时任务的账号归属（task_id → 归属账号键）。
-   *
-   * 引擎侧的 cron.list 不带账号参数、cron_jobs 表也没有账号列，所以"这条任务是谁建的"
-   * 只能由 app 侧记在这里。过滤落在 CronJobService.resolveVisibleJobIds。
-   */
-  listScheduledTaskOwners(): Map<string, string> {
-    try {
-      const rows = this.db
-        .prepare('SELECT task_id, owner_account_key FROM scheduled_task_owner')
-        .all() as Array<{ task_id: string; owner_account_key: string }>;
-      return new Map(rows.map(row => [row.task_id, row.owner_account_key]));
-    } catch (error) {
-      console.warn('[AccountIsolation] failed to list scheduled task owners:', error);
-      return new Map();
-    }
-  }
-
-  /**
-   * 登记定时任务的归属。
-   *
-   * 调用方只在"这条任务此前没有归属"时写（存量任务在首次被读到时就地认领给当前账号，
-   * 与 claimUnownedAccountDataForAccount 的取舍一致），所以 ON CONFLICT 的覆盖分支
-   * 实际不会被"后来的账号抢走已有归属"这条路径命中。
-   */
-  saveScheduledTaskOwners(entries: ReadonlyArray<readonly [string, string]>): void {
-    const rows = entries.filter(([taskId, ownerKey]) => taskId && ownerKey);
-    if (rows.length === 0) return;
-    try {
-      const stmt = this.db.prepare(`
-        INSERT INTO scheduled_task_owner (task_id, owner_account_key, updated_at)
-        VALUES (?, ?, ?)
-        ON CONFLICT(task_id) DO UPDATE SET
-          owner_account_key = excluded.owner_account_key,
-          updated_at = excluded.updated_at
-      `);
-      const now = Date.now();
-      const tx = this.db.transaction(() => {
-        for (const [taskId, ownerKey] of rows) stmt.run(taskId, ownerKey, now);
-      });
-      tx();
-    } catch (error) {
-      console.warn('[AccountIsolation] failed to save scheduled task owners:', error);
-    }
-  }
 
   // Expose database for cowork operations
   getDatabase(): Database.Database {

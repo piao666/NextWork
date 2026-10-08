@@ -24,12 +24,10 @@ export interface CoworkSubagentHandlerDeps {
   getOpenClawRuntimeAdapter: () => CoworkSubagentRuntimeAdapter | null;
   getCoworkEngineRouter: () => CoworkSubagentEngineRouter;
   /**
-   * 父会话是否归当前账号。
+   * 父会话 id 是否可用。
    *
-   * 子代理的运行记录与对话正文都挂在父会话下，但 `subagent_runs` /
-   * `subagent_messages` 自身没有账号维度 —— 拿到别人的 parentSessionId（+ runId）
-   * 就能读到子代理对话正文、删掉运行记录。所以按 id 直取的三个出口都要先过这道闸，
-   * 判定与 main.ts 的会话出口同源（CoworkStore.isSessionVisibleForCurrentAccount）。
+   * 曾经用来判「父会话是否归当前账号」，账号隔离已下线（2026-10-08）后只剩
+   * 「id 非空」这一层校验，判定与 main.ts 的会话出口同源。
    */
   isSessionAccessibleForCurrentAccount: (sessionId: string | null | undefined) => boolean;
 }

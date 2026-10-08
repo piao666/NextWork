@@ -22,8 +22,11 @@ import { parseProposedPlanBlock } from './proposedPlanParser';
 export const getAssistantMessageCopyContent = (
   message: CoworkMessage,
   mapDisplayText?: (value: string) => string,
+  /** 当前显示的译文。有值时复制译文，让复制内容与界面所见一致。 */
+  displayOverride?: string | null,
 ): string => {
-  const rawContent = mapDisplayText ? mapDisplayText(message.content) : message.content;
+  const rawContent = displayOverride
+    ?? (mapDisplayText ? mapDisplayText(message.content) : message.content);
   const proposedPlan = parseProposedPlanBlock(rawContent);
   const displayContent = proposedPlan.visibleText.replace(MEDIA_TOKEN_DISPLAY_RE, '').trimEnd();
   return [
@@ -66,12 +69,15 @@ const AssistantMessageMeta: React.FC<{
   turnMetadata?: CoworkMessageMetadata | null;
   completedGoal?: CoworkGoal | null;
   mapDisplayText?: (value: string) => string;
+  /** 当前显示的译文（null = 显示原文）。复制按钮跟随界面所见。 */
+  displayOverride?: string | null;
   onFork?: (messageId: string) => void;
 }> = ({
   message,
   turnMetadata,
   completedGoal,
   mapDisplayText,
+  displayOverride,
   onFork,
 }) => {
   const modelLabel = getMessageModelLabel(turnMetadata);
@@ -81,7 +87,7 @@ const AssistantMessageMeta: React.FC<{
   const goalCompletionLabel = goalCompletionDuration
     ? i18nService.t('coworkGoalCompletedIn').replace('{duration}', goalCompletionDuration)
     : null;
-  const copyContent = getAssistantMessageCopyContent(message, mapDisplayText);
+  const copyContent = getAssistantMessageCopyContent(message, mapDisplayText, displayOverride);
 
   return (
     <div

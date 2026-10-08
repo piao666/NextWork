@@ -1473,19 +1473,6 @@ test('blank ids neither throw nor clear an existing attribution', () => {
   expect(store.getSession(session.id)?.attributedTaskId).toBe('job-keji');
 });
 
-test('attribution stays inside the current account', () => {
-  const session = store.createSession('[钉钉] 私聊', '/tmp', '', 'local', [], 'main');
-  db.prepare('UPDATE cowork_sessions SET owner_account_key = ? WHERE id = ?')
-    .run('account:someone-else', session.id);
-
-  store.setSessionAttributedTaskId(session.id, 'job-keji');
-
-  // 别人的会话不该被本账号的播报改掉归属（写不进去就静默不动，只影响展示）。
-  const stored = db.prepare('SELECT attributed_task_id FROM cowork_sessions WHERE id = ?')
-    .get(session.id) as { attributed_task_id: string | null };
-  expect(stored.attributed_task_id).toBeNull();
-});
-
 test('re-attributing the same task does not write the row again', () => {
   const session = store.createSession('[钉钉] 私聊', '/tmp', '', 'local', [], 'main');
   // 会话投影只含 title/agentId/createdAt/updatedAt，写归属本来就不会产生投影通知，

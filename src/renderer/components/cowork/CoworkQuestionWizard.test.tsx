@@ -69,11 +69,15 @@ describe('CoworkQuestionWizard（输入框槽位的提问卡片）', () => {
     expect(html).toContain('高清一档，出图约 20 秒');
   });
 
-  test('多步提问显示 n / N，跳过与提交都在（末步的跳过等同按已有答案交卷）', () => {
+  test('多步提问显示 n/N，跳过与提交都在（末步的跳过等同按已有答案交卷）', () => {
     const html = renderToStaticMarkup(
       <CoworkQuestionWizard permission={buildPermission(MULTI_STEP_QUESTIONS)} onRespond={() => {}} />,
     );
-    expect(html).toContain('1 / 2');
+    // 斜杠字形自带左右留白，进度单独包一层收掉，静态标记因此是
+    // 1<span class="-mx-0.5">/</span>2 而不是 '1 / 2'。
+    expect(html).toMatch(/1<span class="-mx-0\.5">\/<\/span>2/);
+    expect(html).toContain('coworkQuestionWizardPrevious');
+    expect(html).toContain('coworkQuestionWizardNext');
     expect(html).toContain('coworkQuestionWizardSkip');
     expect(html).toContain('coworkQuestionWizardSubmit');
   });
@@ -82,16 +86,20 @@ describe('CoworkQuestionWizard（输入框槽位的提问卡片）', () => {
     const html = renderToStaticMarkup(
       <CoworkQuestionWizard permission={buildPermission(SINGLE_QUESTION)} onRespond={() => {}} />,
     );
-    expect(html).not.toContain('1 / 1');
+    expect(html).not.toContain('coworkQuestionWizardPrevious');
+    expect(html).not.toContain('coworkQuestionWizardNext');
     expect(html).toContain('coworkQuestionWizardSkip');
     expect(html).toContain('coworkQuestionWizardSubmit');
   });
 
-  test('无标题的问题回落到通用标题', () => {
+  test('无 title 时标题位用问题正文，不再顶一句通用标题', () => {
     const html = renderToStaticMarkup(
       <CoworkQuestionWizard permission={buildPermission(SINGLE_QUESTION)} onRespond={() => {}} />,
     );
-    expect(html).toContain('coworkQuestionWizardTitle');
+    expect(html).toContain('确认用 banana-2 生成这张图？');
+    // 通用标题位只剩「title 与 question 都缺席」这一种触发，而 parseQuestionItems
+    // 要求 question 必须是字符串，所以这条文案在正常载荷下不可达。留着断言防回归。
+    expect(html).not.toContain('coworkQuestionWizardTitle');
   });
 
   test('title 存在时用 title 顶替通用标题', () => {

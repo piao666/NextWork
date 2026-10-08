@@ -63,11 +63,6 @@ export interface DingtalkInjectState {
 
 export interface McpRuntimeDeps {
   getStore: () => SqliteStore;
-  /**
-   * MCP 服务器的账号归属过滤；缺席 = 不过滤。MCP 配置里含第三方服务的 API Key，
-   * 换账号后必须互不可见（含引擎侧注入，见 getResolvedServers）。见 McpStore。
-   */
-  getOwnerAccountKey?: () => string;
   syncOpenClawConfig: (options: {
     reason: string;
     restartGatewayIfRunning?: boolean;
@@ -119,9 +114,7 @@ export class McpRuntime {
   getStore(): McpStore {
     if (!this.mcpStore) {
       const sqliteStore = this.deps.getStore();
-      this.mcpStore = new McpStore(sqliteStore.getDatabase(), {
-        getOwnerAccountKey: this.deps.getOwnerAccountKey,
-      });
+      this.mcpStore = new McpStore(sqliteStore.getDatabase());
     }
     return this.mcpStore;
   }

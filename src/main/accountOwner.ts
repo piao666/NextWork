@@ -1,14 +1,13 @@
 /**
  * 账号归属键（owner account key）。
  *
- * 本机持久化的用户数据（会话、消息、数字员工、长期记忆、产物索引）按这个键
- * 分桶，避免"退出登录 → 换账号登录"之后新账号看到上一个账号的资产。
+ * 2026-10-08 起账号隔离已下线：本键**只**用于往 owner_account_key 列里写值，
+ * 读侧不再按它过滤（见 CoworkStore.getOwnerAccountKey 的说明）。列不能删 ——
+ * cowork_config / user_plugins 的唯一约束是 (owner_account_key, <id>) 复合主键。
  *
  * 设计约束：
- * 1. 未登录 / 从没登录过的老数据一律落 LOCAL_ACCOUNT_OWNER_KEY —— 保证升级上来的
- *    存量数据仍然可见可写，不会因为加了隔离而"凭空消失"。
- * 2. 键的形态只做字符串比较，不做解析 —— 企业维度（`enterprise:<userId>:<enterpriseId>`）
- *    将来若要合入，只需换 buildAccountOwnerKey 的实现，存储层无需改动。
+ * 1. 未登录 / 从没登录过的老数据一律落 LOCAL_ACCOUNT_OWNER_KEY。
+ * 2. 键的形态只做字符串比较，不做解析。
  * 3. 与渲染层 authSlice 的 resolveAccountOwnerKey 保持同一优先级：
  *    yid 优先、其次 userId（与主进程 getAuthUserId 一致）。
  */
@@ -49,29 +48,8 @@ export const pickAccountOwnerId = (user: Record<string, unknown> | null | undefi
   return readAccountIdString(user?.id);
 };
 
-/**
- * 旧口径（2026-09-27 之前）：yid → userId → id，全部要求字符串。
- *
- * 只给迁移用：登录时用它算出"这个账号在旧代码下写进了哪个分区"，再把那个分区的
- * 数据改挂到新口径的分区上（见 SqliteStore.reassignAccountDataOwner）。没有它，
- * 修复会让已登录过的账号认不出自己旧代码期间写下的数据（定时任务、会话全部消失）。
- */
-export const pickLegacyAccountOwnerId = (user: Record<string, unknown> | null | undefined): string => {
-  const yid = typeof user?.yid === 'string' ? user.yid.trim() : '';
-  if (yid) return yid;
-  const userId = typeof user?.userId === 'string' ? user.userId.trim() : '';
-  if (userId) return userId;
-  return typeof user?.id === 'string' ? user.id.trim() : '';
-};
-
 /** 归一成落库用的归属键；没有有效账号时统一落 LOCAL。 */
 export const buildAccountOwnerKey = (user: Record<string, unknown> | null | undefined): string => {
   const id = pickAccountOwnerId(user);
-  return id ? `${ACCOUNT_OWNER_KEY_PREFIX}${id}` : LOCAL_ACCOUNT_OWNER_KEY;
-};
-
-/** 旧口径的归属键，只给迁移用（见 pickLegacyAccountOwnerId）。 */
-export const buildLegacyAccountOwnerKey = (user: Record<string, unknown> | null | undefined): string => {
-  const id = pickLegacyAccountOwnerId(user);
   return id ? `${ACCOUNT_OWNER_KEY_PREFIX}${id}` : LOCAL_ACCOUNT_OWNER_KEY;
 };

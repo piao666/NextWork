@@ -39,7 +39,6 @@ import type {
   LibrarySessionRelation,
   LocalArtifactItem,
 } from '../../shared/library/types';
-import { LOCAL_ACCOUNT_OWNER_KEY } from '../accountOwner';
 import { listLibraryLocalTaskGroups, listLibraryLocalTaskItems } from './libraryLocalTaskQuery';
 
 interface LocalArtifactRow {
@@ -114,19 +113,16 @@ export type LibraryStoredLocalArtifact = Omit<LocalArtifactItem, 'latestSession'
   latestSession?: LibrarySessionRef;
 };
 
-// 可见性 = 「存在一条指向它的会话关系」**且**那条会话归当前账号。
-// 少了后半句，B 的「库」会直接列出 A 的产物（文件名 + 绝对路径 + 会话标题），
-// 点开还能拉起 A 的会话 —— 而 library_* 表自身没有账号维度，只能靠 JOIN 会话拿。
+// 可见性 = 「存在一条指向它的会话关系」，或产物本来就是手动添加 / 从磁盘导入的。
 // `origin = 'manual'` 分支是无会话归属产物的唯一入口：手动添加 / 从磁盘导入的产物
 // 没有关系行（重装或删数据后留在工作目录里的产物就属于这类），不放行就永远回不到
-// 列表。参数顺序固定为 (ownerAccountKey, LibraryOrigin.Manual)，调用点按序传。
+// 列表。谓词的唯一参数固定为 LibraryOrigin.Manual，调用点按序传。
 const VISIBLE_TASK_RELATION_PREDICATE = `(
   EXISTS (
     SELECT 1
     FROM library_artifact_sessions visible_relation
     JOIN cowork_sessions visible_session ON visible_session.id = visible_relation.session_id
     WHERE visible_relation.artifact_id = a.id
-      AND (visible_session.owner_account_key = ? OR visible_session.owner_account_key IS NOT NULL) /* 隔离停用 0928 */
   )
   OR a.origin = ?
 )`;
@@ -190,12 +186,6 @@ export const decodeLibraryLocalCursor = (cursor?: string): LibraryLocalCursor | 
 export class LibraryLocalStore {
   constructor(
     private readonly db: Database.Database,
-    /**
-     * 当前账号归属键：库的可见性靠它过滤（library_* 表没有账号列，只能 JOIN
-     * cowork_sessions 拿）。默认落 LOCAL（测试场景）；生产由 main.ts 注入
-     * `getCurrentOwnerAccountKey`。
-     */
-    private readonly getOwnerAccountKey: () => string = () => LOCAL_ACCOUNT_OWNER_KEY,
   ) {}
 
   listTaskGroups(options: LibraryLocalTaskGroupsOptions = {}): LibraryLocalTaskGroupsData {
@@ -203,7 +193,6 @@ export class LibraryLocalStore {
       this.db,
       options,
       itemIds => this.getVisibleItems(itemIds).items,
-      this.getOwnerAccountKey(),
     );
   }
 
@@ -212,7 +201,6 @@ export class LibraryLocalStore {
       this.db,
       options,
       itemIds => this.getVisibleItems(itemIds).items,
-      this.getOwnerAccountKey(),
     );
   }
 
@@ -230,9 +218,8 @@ export class LibraryLocalStore {
       throw new LibraryLocalDataError(LibraryErrorCode.InvalidCursor, 'Invalid local library cursor.');
     }
     const where: string[] = [VISIBLE_TASK_RELATION_PREDICATE];
-    // 谓词排在 where[0]，它的两个参数（owner、manual 放行）也必须排在最前
-    // （后面按 where 顺序追加）。
-    const params: Array<string | number> = [this.getOwnerAccountKey(), LibraryOrigin.Manual];
+    // 谓词排在 where[0]，它的参数（manual 放行）也必须排在最前（后面按 where 顺序追加）。
+    const params: Array<string | number> = [LibraryOrigin.Manual];
 
     if (options.category && options.category !== LibraryCategory.All) {
       where.push('a.category = ?');
@@ -368,7 +355,7 @@ export class LibraryLocalStore {
       WHERE a.id = ?
         AND a.availability <> ?
         AND ${VISIBLE_TASK_RELATION_PREDICATE}
-    `).get(itemId, LibraryAvailability.Missing, this.getOwnerAccountKey(), LibraryOrigin.Manual) as LocalArtifactRow | undefined;
+    `).get(itemId, LibraryAvailability.Missing, LibraryOrigin.Manual) as LocalArtifactRow | undefined;
     if (!row) return null;
     const item = this.hydrateVisibleRows([row])[0];
     if (!item) return null;
@@ -384,7 +371,7 @@ export class LibraryLocalStore {
       WHERE a.id = ?
         AND a.availability <> ?
         AND ${VISIBLE_TASK_RELATION_PREDICATE}
-    `).get(itemId, LibraryAvailability.Missing, this.getOwnerAccountKey(), LibraryOrigin.Manual) as LocalArtifactRow | undefined;
+    `).get(itemId, LibraryAvailability.Missing, LibraryOrigin.Manual) as LocalArtifactRow | undefined;
     if (!row) return null;
     return this.hydrateVisibleRows([row])[0] ?? null;
   }
@@ -399,7 +386,7 @@ export class LibraryLocalStore {
       WHERE a.id IN (${placeholders})
         AND a.availability <> ?
         AND ${VISIBLE_TASK_RELATION_PREDICATE}
-    `).all(...itemIds, LibraryAvailability.Missing, this.getOwnerAccountKey(), LibraryOrigin.Manual) as LocalArtifactRow[];
+    `).all(...itemIds, LibraryAvailability.Missing, LibraryOrigin.Manual) as LocalArtifactRow[];
     const items = this.hydrateVisibleRows(rows);
     const visibleItemIds = new Set(items.map(item => item.itemId));
     return {

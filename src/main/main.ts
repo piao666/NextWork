@@ -195,7 +195,7 @@ import {
 } from '../shared/shareDeployment/constants';
 import type { ShellOpenFailureReason as ShellOpenFailureReasonType } from '../shared/shell/constants';
 import { type ShellGetBrowserAppsInput, ShellIpc, ShellOpenFailureReason } from '../shared/shell/constants';
-import { buildAccountOwnerKey, buildLegacyAccountOwnerKey, LOCAL_ACCOUNT_OWNER_KEY } from './accountOwner';
+import { buildAccountOwnerKey, LOCAL_ACCOUNT_OWNER_KEY } from './accountOwner';
 import { AgentManager } from './agentManager';
 import { APP_NAME, APP_USER_MODEL_ID, DB_FILENAME, DEEP_LINK_PROTOCOLS, PRODUCT_NAME } from './appConstants';
 import { applyMacAppMenu } from './appMenu';
@@ -2573,9 +2573,6 @@ const getBrowserCredentialService = (): BrowserCredentialService => {
       getStore().getDatabase(),
       safeStorage,
       process.platform,
-      // 保存的网站密码按账号分桶。这里传闭包而非当场取值：getCurrentOwnerAccountKey
-      // 定义在本函数之后（与 getCoworkStore 同一处理）。
-      () => getCurrentOwnerAccountKey(),
     );
   }
   return browserCredentialService;
@@ -2935,12 +2932,15 @@ const ensureOpenClawTokenProxyConfigApplied = (): Promise<boolean> => {
 };
 
 /**
- * 当前登录账号的归属键。会话与长期记忆按它分桶 —— 退出登录后换账号，
- * 新账号不会看到上一个账号的会话列表与记忆（见 src/main/accountOwner.ts）。
+ * 当前登录账号的归属键，只用于**写入** owner_account_key 列。
+ *
+ * 账号隔离已下线（2026-10-08）：读侧不再按它过滤，各账号数据互相可见。
+ * 保留取值是因为列本身不能删 —— cowork_config / user_plugins 的唯一约束是
+ * (owner_account_key, <id>) 复合主键，写别的值会让同一 key 在库里留下新旧两行。
  *
  * 直接读 kv 而不复用 getAuthUser()，是为了能在文件靠前的位置定义：
  * getCoworkStore() 需要它，而后者定义在 auth 区块之前。
- * 未登录 / 读不到用户时返回 'local'，存量数据保持可见可写。
+ * 未登录 / 读不到用户时返回 'local'。
  */
 const getCurrentOwnerUser = (): Record<string, unknown> | null => {
   try {
@@ -2952,7 +2952,7 @@ const getCurrentOwnerUser = (): Record<string, unknown> | null => {
     const userConfig = store.get<{ userInfo?: Record<string, unknown> }>('user_config');
     return userConfig?.userInfo ?? null;
   } catch (error) {
-    console.warn('[AccountIsolation] failed to read owner account user:', error);
+    console.warn('[Main] failed to read owner account user:', error);
     return null;
   }
 };
@@ -2961,98 +2961,8 @@ const getCurrentOwnerAccountKey = (): string => {
   try {
     return buildAccountOwnerKey(getCurrentOwnerUser());
   } catch (error) {
-    console.warn('[AccountIsolation] failed to resolve owner account key:', error);
+    console.warn('[Main] failed to resolve owner account key:', error);
     return LOCAL_ACCOUNT_OWNER_KEY;
-  }
-};
-
-/**
- * 归属键口径升级时的数据搬家（2026-09-27）。
- *
- * 旧口径把「多企业短信登录」的 `id`（= `String(租户内序号)`，实测 17800000012 与
- * 17800000063 都是 `"1"`）当分区键，同租户下不同账号因此共用一个桶 —— 63 建的
- * 定时任务切到 12 仍看得见。口径改成「手机号优先于 id」（见 accountOwner.ts）后，
- * 这里把旧键名下的数据精确搬到新键（旧键能用旧口径对同一个 user 复算出来，不是
- * "谁先登录谁拿走"）。不搬的话，账号会认不出自己旧代码期间写下的任务与会话。
- *
- * 幂等：搬完旧键就没有行了，每次登录重跑都命中 0 行。
- */
-const reconcileLegacyAccountOwnerKey = (reason: string): void => {
-  const user = getCurrentOwnerUser();
-  if (!user) return;
-  const nextKey = buildAccountOwnerKey(user);
-  const legacyKey = buildLegacyAccountOwnerKey(user);
-  // local 不参与：那是"没有归属"的语义，走 claim 那条路。
-  if (nextKey === LOCAL_ACCOUNT_OWNER_KEY || legacyKey === LOCAL_ACCOUNT_OWNER_KEY) return;
-  if (legacyKey === nextKey) return;
-  try {
-    const moved = getStore().reassignAccountDataOwner(legacyKey, nextKey);
-    const total = Object.values(moved).reduce((sum, count) => sum + count, 0);
-    if (total > 0) {
-      console.log(`[AccountIsolation] migrated legacy owner key (${reason}): ${legacyKey} → ${nextKey} ${JSON.stringify(moved)}`);
-    }
-  } catch (error) {
-    console.warn('[AccountIsolation] failed to migrate legacy account owner key:', error);
-  }
-  try {
-    const movedCredentials = getBrowserCredentialService().reassignCredentials(legacyKey, nextKey);
-    if (movedCredentials > 0) {
-      console.log(`[AccountIsolation] migrated legacy owner key (${reason}): ${movedCredentials} browser credential(s)`);
-    }
-  } catch (error) {
-    console.warn('[AccountIsolation] failed to migrate legacy browser credentials:', error);
-  }
-};
-
-/**
- * 把还没有账号归属的存量数据认领给当前登录账号。只在第一次认领时生效，
- * 见 SqliteStore.claimUnownedAccountDataForAccount。
- */
-const ensureAccountDataOwnerClaimed = (reason: string): void => {
-  const ownerAccountKey = getCurrentOwnerAccountKey();
-  // 先把"键算错了"的数据搬到新键（归属键口径升级，2026-09-27），再认领"没有归属"的
-  // 老数据。两批互不重叠：前者动的是 account:* ，后者只动 local。
-  reconcileLegacyAccountOwnerKey(reason);
-  try {
-    const claimed = getStore().claimUnownedAccountDataForAccount(ownerAccountKey);
-    if (claimed) {
-      console.log(
-        `[AccountIsolation] claimed legacy data (${reason}): `
-        + `${claimed.sessions} session(s), ${claimed.memories} memory row(s)`,
-      );
-    }
-  } catch (error) {
-    console.warn('[AccountIsolation] failed to claim legacy account data:', error);
-  }
-  // 数字员工 / MCP / 插件 / 账号私有配置走各自独立的栅栏（见
-  // claimUnownedAccountAssetsForAccount）：会话/记忆那个栅栏在本机早就写死了，复用的话
-  // 这几张表永远轮不到认领，老用户升级后会看到一个空的数字员工 / MCP / 插件列表，
-  // 工作目录与 embedding 密钥也会静默回落到默认值。
-  try {
-    const claimedAssets = getStore().claimUnownedAccountAssetsForAccount(ownerAccountKey);
-    if (claimedAssets) {
-      console.log(
-        `[AccountIsolation] claimed legacy assets (${reason}): `
-        + `${claimedAssets.agents} agent(s), ${claimedAssets.mcpServers} mcp server(s), `
-        + `${claimedAssets.plugins} plugin(s), ${claimedAssets.configs} config value(s)`,
-      );
-    }
-  } catch (error) {
-    console.warn('[AccountIsolation] failed to claim legacy account assets:', error);
-  }
-  // 保存的网站密码：老行统一落在 'local'，不认领的话老用户升级后已存的密码会
-  // "凭空消失"（没有任何账号看得到 local 分区）。这条无需 kv 栅栏 —— 认领就是把
-  // local 行改写归属，跑完即无 local 行，天然幂等。
-  try {
-    const claimedCredentials = getBrowserCredentialService().claimUnownedCredentials(ownerAccountKey);
-    if (claimedCredentials > 0) {
-      console.log(
-        `[AccountIsolation] claimed legacy browser credentials (${reason}): `
-        + `${claimedCredentials} credential(s)`,
-      );
-    }
-  } catch (error) {
-    console.warn('[AccountIsolation] failed to claim legacy browser credentials:', error);
   }
 };
 
@@ -3071,20 +2981,14 @@ const getCoworkStore = () => {
 };
 
 /**
- * 会话 id 越权闸：供「按 id 直取」的 IPC 出口使用。
+ * 会话 id 越权闸。
  *
- * 会话列表 / 搜索早已按账号过滤，但这些通道只认 id —— id 虽是不易猜的 UUID，
- * 仍可能从桌面通知、IM 回执、旧剪贴板，或「库」页里的他人条目流到当前账号手上，
- * 拿到它就能读到、续写、导出或 fork 上一个账号的会话。写闸（delete / rename /
- * pin）已在用同一判定（CoworkStore.isSessionVisibleForCurrentAccount），这里把
- * 读与控制类出口补齐。
- *
- * 注意：底层 `CoworkStore.getSession` 刻意不做过滤（引擎侧要按 id 读任意会话，
- * 包括正在收尾的上一个账号的），所以闸只能加在用户出口上，不能下沉到 store。
+ * 账号隔离已下线（2026-10-08）：不再比对会话归属，只剩「id 非空」这一层校验。
+ * 保留函数与其调用点，是为了不动 19 个 IPC 出口的守卫结构。
  */
 const isSessionAccessibleForCurrentAccount = (sessionId: string | null | undefined): boolean => {
   const id = typeof sessionId === 'string' ? sessionId.trim() : '';
-  return id.length > 0 && getCoworkStore().isSessionVisibleForCurrentAccount(id);
+  return id.length > 0;
 };
 
 let agentManager: AgentManager | null = null;
@@ -4626,9 +4530,6 @@ const getCoworkEngineRouter = () => {
               resolveAgentDefaultWorkingDirectory(agentId) || os.homedir(),
             resolveJobName: jobId => getCronJobService().getJobNameSync(jobId),
             resolveJobDelivery: jobId => getCronJobService().getJobDeliverySync(jobId),
-            // 任务归别的账号时不为它建本地 "[定时]" 会话（见 ChannelSessionSyncDeps）。
-            isJobVisibleForCurrentAccount: jobId =>
-              getCronJobService().isJobVisibleForCurrentAccount(jobId),
           });
           openClawRuntimeAdapter.setChannelSessionSync(channelSessionSync);
         }
@@ -4745,10 +4646,6 @@ const getMcpRuntime = (): McpRuntime => {
   if (!mcpRuntime) {
     mcpRuntime = new McpRuntime({
       getStore,
-      // MCP 配置里含第三方服务的 API Key，且 getEnabledServers 是引擎配置的注入源：
-      // 不按账号过滤的话，B 登录后不但能看到 A 的服务器，B 的引擎还会带着 A 的密钥
-      // 去连那些服务。
-      getOwnerAccountKey: getCurrentOwnerAccountKey,
       syncOpenClawConfig,
       // Persisted bridge secret: it reaches the engine as
       // LOBSTER_MCP_BRIDGE_SECRET and is substituted into the resolved
@@ -9292,10 +9189,6 @@ if (!gotTheLock) {
       saveAuthTokens(body.data.accessToken, body.data.refreshToken);
       saveAuthUser(body.data.user);
       authAccountGeneration += 1;
-      // 换账号后的归属收敛：把还没有账号归属的存量会话与记忆认领给当前账号
-      // （仅首次生效，由 kv 栅栏把关）。不做这一步，升级上来的老用户登录后
-      // 会因为读侧已按账号过滤而看到空的历史列表。
-      ensureAccountDataOwnerClaimed('login');
       // 钉钉凭证归属：换账号就清（覆盖「token 过期后用另一个账号登录」这条不经
       // 登出的路），同账号重登不动。必须放在 saveAuthUser 之后——判定要用新账号。
       reconcileDingtalkCredentialOwner(body.data.user);
@@ -13203,9 +13096,6 @@ if (sessionAgentId !== 'main') {
 
   ipcMain.handle(CoworkIpcChannel.DeleteSession, async (_event, sessionId: string) => {
     try {
-      if (!getCoworkStore().isSessionVisibleForCurrentAccount(sessionId)) {
-        throw new Error('该会话属于其他账号，当前账号无法操作。');
-      }
       getCoworkEngineRouter().stopSession(sessionId);
       const coworkStoreInstance = getCoworkStore();
       coworkStoreInstance.deleteSession(sessionId);
@@ -13246,11 +13136,6 @@ if (sessionAgentId !== 'main') {
 
   ipcMain.handle(CoworkIpcChannel.DeleteSessions, async (_event, sessionIds: string[]) => {
     try {
-      const visibleStore = getCoworkStore();
-      const foreignIds = sessionIds.filter(id => !visibleStore.isSessionVisibleForCurrentAccount(id));
-      if (foreignIds.length > 0) {
-        throw new Error('选中的会话里有属于其他账号的，当前账号无法操作。');
-      }
       const runtime = getCoworkEngineRouter();
       sessionIds.forEach(sessionId => {
         runtime.stopSession(sessionId);
@@ -13286,9 +13171,6 @@ if (sessionAgentId !== 'main') {
     async (_event, options: { sessionId: string; pinned: boolean }) => {
       try {
         const coworkStoreInstance = getCoworkStore();
-        if (!coworkStoreInstance.isSessionVisibleForCurrentAccount(options.sessionId)) {
-          throw new Error('该会话属于其他账号，当前账号无法操作。');
-        }
         const pinOrder = coworkStoreInstance.setSessionPinned(options.sessionId, options.pinned);
         return { success: true, pinOrder };
       } catch (error) {
@@ -13309,9 +13191,6 @@ if (sessionAgentId !== 'main') {
           return { success: false, error: 'Title is required' };
         }
         const coworkStoreInstance = getCoworkStore();
-        if (!coworkStoreInstance.isSessionVisibleForCurrentAccount(options.sessionId)) {
-          throw new Error('该会话属于其他账号，当前账号无法操作。');
-        }
         coworkStoreInstance.updateSession(options.sessionId, { title }, { touchUpdatedAt: false });
         return { success: true };
       } catch (error) {
@@ -14549,22 +14428,13 @@ if (sessionAgentId !== 'main') {
     getOpenClawRuntimeAdapter: () => openClawRuntimeAdapter,
     onModelUnavailableFailure: handleCronModelUnavailableFailure,
     onRunPreflightModelCheck: handleCronRunPreflightModelCheck,
-    // 定时任务的归属只能记在本地库（引擎的 cron_jobs 没有账号维度、cron.list 也不
-    // 接受账号参数），过滤落在 CronJobService.resolveVisibleJobIds。
-    ownerScope: {
-      getOwnerAccountKey: getCurrentOwnerAccountKey,
-      loadOwners: () => getStore().listScheduledTaskOwners(),
-      saveOwners: entries => getStore().saveScheduledTaskOwners(entries),
-    },
     // 列表的本地快照（2026-09-27）：引擎冷启要 20~30s，这段时间定时任务页只能显示
     // 「服务正在启动...」，而用户对这块的预期是"打开就有"。存一份上次读到的列表，
-    // 引擎没就绪时先显示它，gateway client 连上后由轮询刷新覆盖。按账号分桶，与上面
-    // 归属过滤同一把钥匙。
+    // 引擎没就绪时先显示它，gateway client 连上后由轮询刷新覆盖。
     taskSnapshot: {
-      load: ownerKey =>
-        getStore().get<ScheduledTask[]>(`scheduled_tasks_snapshot:${ownerKey}`) ?? null,
-      save: (ownerKey, tasks) =>
-        getStore().set(`scheduled_tasks_snapshot:${ownerKey}`, tasks),
+      // 键沿用历史格式（后缀原本是账号桶，现在恒为 local），免得已有快照读不到。
+      load: () => getStore().get<ScheduledTask[]>('scheduled_tasks_snapshot:local') ?? null,
+      save: tasks => getStore().set('scheduled_tasks_snapshot:local', tasks),
     },
   });
   initScheduledTaskHelpers({
@@ -18151,9 +18021,6 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     store = await initStore();
     profiler.measure('initStore');
     console.log('[Main] initApp: store initialized');
-    // 上次退出前若仍处于登录态，kv 里的 auth_user 还在 —— 把升级上来的存量会话与
-    // 记忆认领给这个账号，否则加了账号过滤之后老用户会看不到自己的历史。
-    ensureAccountDataOwnerClaimed('startup');
 
     // MCP 重置的阶段 2：清 `mcp_launch_resolutions`（假的 ready + 失效 install_dir）
     // 与引擎侧 `mcp_oauth_stores`（过期的远程 MCP 令牌）。`mcp_servers` 与 `im_config`
@@ -18171,7 +18038,6 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
 
     const libraryLocalStore = new LibraryLocalStore(
       store.getDatabase(),
-      getCurrentOwnerAccountKey,
     );
     const emitLibraryChanged = (payload: LibraryChangedPayload): void => {
       for (const window of BrowserWindow.getAllWindows()) {

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { describe, expect, test } from 'vitest';
 
 const {
+  WEIXIN_PLUGIN_VERSION,
   assertWeixinPluginVersion,
   patchWeixinLazyInboundSdk,
   patchWeixinLazyOutboundHooks,
@@ -91,8 +92,10 @@ describe('openclaw Weixin plugin startup patches', () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'weixin-plugin-patch-'));
     fs.writeFileSync(path.join(tempDir, 'package.json'), JSON.stringify({ version: '2.5.0' }));
 
+    // 期望串里的版本号从补丁脚本引入，不在这里写死：pin 一升，写死的断言必红，
+    // 而这条用例真正要盯的是「版本不匹配就 fail closed」，不是那个数字本身。
     expect(() => assertWeixinPluginVersion(tempDir)).toThrow(
-      'openclaw-weixin startup patch expects 2.4.3, found 2.5.0',
+      `openclaw-weixin startup patch expects ${WEIXIN_PLUGIN_VERSION}, found 2.5.0`,
     );
     fs.rmSync(tempDir, { recursive: true, force: true });
   });

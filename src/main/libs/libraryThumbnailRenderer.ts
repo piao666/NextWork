@@ -18,6 +18,8 @@ import {
 } from '../../shared/library/thumbnail';
 import {
   captureCommittedThumbnailPresentation,
+  hasDivergentThumbnailContent,
+  hasLibraryThumbnailPresentationStamp,
   waitForCommittedThumbnailPresentation,
   type LibraryThumbnailPresentationExpectation,
 } from './libraryThumbnailPresentation';
@@ -42,6 +44,15 @@ interface LibraryThumbnailRendererOptions {
 
 const LIBRARY_THUMBNAIL_PARTITION = 'library-thumbnail-renderer';
 const SLOW_RENDER_THRESHOLD_MS = 4_000;
+// Offscreen rendering only pushes a frame when the page changes unless a rate
+// is set, and the capture waits for a stamped frame from the current render
+// generation — so keep frames coming on a fixed cadence instead of depending on
+// the repaint requests landing at the right moment.
+const THUMBNAIL_OFFSCREEN_FRAME_RATE = 30;
+// How many per-frame verdicts the offscreen route keeps for its timeout log.
+// Enough to show the pattern (a stale generation repeating, a blank fill that
+// never fills in) without letting a 30fps stream grow the list unbounded.
+const OFFSCREEN_FRAME_LOG_LIMIT = 8;
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
 const isRenderResult = (value: unknown): value is LibraryThumbnailRenderResult => (
@@ -310,13 +321,22 @@ export class LibraryThumbnailRenderer {
   }
 
   /**
-   * Asks the thumbnail window to hand over the frame it has already committed.
+   * Asks the thumbnail window for the frame it has already committed.
    *
-   * Direct captures go first on every platform: the compositor-pushed frame
-   * path used to run on win32 only and delivered no stamped frame at all on
-   * some Windows hosts (see captureCommittedThumbnailPresentation). HTML still
-   * demands divergent content because its sandboxed srcdoc iframe can composite
-   * after the stamp appears (observed as a ~1KB blank fill).
+   * Offscreen rendering goes first. It is the only route that never asks the
+   * window compositor for anything: Chromium rasterizes the page itself and
+   * pushes the finished bitmap to `paint`. Every other route here waits on the
+   * compositor in some form — `capturePage` reads a surface the compositor has
+   * to produce, and the frame subscription waits for the compositor to schedule
+   * a frame — so a host that refuses one refuses the other, which is exactly
+   * what the reported machine does (it logs `Direct capture never saw a frame`
+   * and then starves the frame-subscription fallback inside the same budget).
+   *
+   * Direct captures run next: the compositor-pushed frame path used to run on
+   * win32 only and delivered no stamped frame at all on some Windows hosts (see
+   * captureCommittedThumbnailPresentation). HTML still demands divergent content
+   * because its sandboxed srcdoc iframe can composite after the stamp appears
+   * (observed as a ~1KB blank fill).
    *
    * If that direct route burns its whole budget without ever seeing a stamped
    * frame, the compositor-pushed route gets one turn. These two are not
@@ -328,8 +348,8 @@ export class LibraryThumbnailRenderer {
    * Intel + NVIDIA Optimus + a virtual display adapter) can feed `capturePage`
    * nothing but empty bitmaps while still pushing frames to subscribers.
    *
-   * Only a presentation timeout reaches the fallback. Every other failure, and
-   * every acceptance condition on both routes, is left exactly as it was.
+   * Only a presentation timeout reaches the next fallback. Every other failure,
+   * and every acceptance condition on all routes, is left exactly as it was.
    */
   private async captureCommittedFrame(
     rendererWindow: BrowserWindow,
@@ -344,8 +364,58 @@ export class LibraryThumbnailRenderer {
       renderGeneration,
       ...(extension === '.html' ? { requireDivergentContent: true } : {}),
     };
+    // The routes this frame went through before whichever one served it, in
+    // order. The success log names the winning route on its own; this is what
+    // says why the earlier ones gave up and what they cost — the whole question
+    // when a thumbnail stalls for seconds before it appears and the UI can only
+    // show that it eventually did.
+    const fallbacks: Array<Record<string, unknown>> = [];
+    const startedAt = Date.now();
+    const offscreenStartedAt = Date.now();
     try {
-      return await captureCommittedThumbnailPresentation(
+      const image = await this.waitForOffscreenFrame(
+        rendererWindow,
+        presentationExpectation,
+        this.presentationTimeoutMs,
+        extension,
+      );
+      this.logCaptureRoute('offscreen', startedAt, {
+        extension,
+        renderGeneration,
+        size,
+        fallbacks,
+        metrics,
+      });
+      return image;
+    } catch (offscreenError) {
+      const offscreenFailure = getLibraryThumbnailFailureDetails(
+        offscreenError,
+        LibraryThumbnailFailureCode.PresentationFailed,
+      );
+      if (offscreenFailure.code !== LibraryThumbnailFailureCode.PresentationTimeout) {
+        throw withLibraryThumbnailErrorMetrics(
+          offscreenError,
+          LibraryThumbnailFailureCode.PresentationFailed,
+          metrics ?? {},
+        );
+      }
+      fallbacks.push({
+        route: 'offscreen',
+        reason: offscreenFailure.code,
+        elapsedMs: Date.now() - offscreenStartedAt,
+      });
+      console.warn('[LibraryThumbnail] Offscreen capture never matched; trying the direct capture path', {
+        extension,
+        renderGeneration,
+        sourceSizeBytes: metrics?.sourceSizeBytes,
+        width: size.width,
+        height: size.height,
+        window: this.describeThumbnailWindow(rendererWindow),
+      });
+    }
+    const directStartedAt = Date.now();
+    try {
+      const image = await captureCommittedThumbnailPresentation(
         rendererWindow.webContents,
         {
           x: 0,
@@ -357,6 +427,14 @@ export class LibraryThumbnailRenderer {
         this.captureTimeoutMs,
         presentationExpectation,
       );
+      this.logCaptureRoute('direct-capture', startedAt, {
+        extension,
+        renderGeneration,
+        size,
+        fallbacks,
+        metrics,
+      });
+      return image;
     } catch (error) {
       const failure = getLibraryThumbnailFailureDetails(
         error,
@@ -369,6 +447,11 @@ export class LibraryThumbnailRenderer {
           metrics ?? {},
         );
       }
+      fallbacks.push({
+        route: 'direct-capture',
+        reason: failure.code,
+        elapsedMs: Date.now() - directStartedAt,
+      });
       console.warn('[LibraryThumbnail] Direct capture never saw a frame; trying the compositor frame path', {
         extension,
         renderGeneration,
@@ -378,11 +461,19 @@ export class LibraryThumbnailRenderer {
         window: this.describeThumbnailWindow(rendererWindow),
       });
       try {
-        return await waitForCommittedThumbnailPresentation(
+        const image = await waitForCommittedThumbnailPresentation(
           rendererWindow.webContents,
           this.presentationTimeoutMs,
           presentationExpectation,
         );
+        this.logCaptureRoute('compositor-frame', startedAt, {
+          extension,
+          renderGeneration,
+          size,
+          fallbacks,
+          metrics,
+        });
+        return image;
       } catch (fallbackError) {
         throw withLibraryThumbnailErrorMetrics(
           fallbackError,
@@ -391,6 +482,152 @@ export class LibraryThumbnailRenderer {
         );
       }
     }
+  }
+
+  /**
+   * The offscreen route: frames arrive because Chromium drew them, not because
+   * the window compositor did.
+   *
+   * The window this runs in is created with `offscreen: true` and is never
+   * shown, so there is no visible surface for the compositor to skip. Frames
+   * land on `paint` as finished bitmaps; a frame carrying an older render
+   * generation's stamp is the wrong picture and is rejected the same way the
+   * other routes reject it, with a repaint request standing in for the next
+   * attempt. A host that never draws at all still ends in a presentation
+   * timeout, which the caller turns into the next fallback.
+   */
+  private waitForOffscreenFrame(
+    rendererWindow: BrowserWindow,
+    expectation: LibraryThumbnailPresentationExpectation,
+    timeoutMs: number,
+    extension: string,
+  ): Promise<NativeImage> {
+    return new Promise<NativeImage>((resolve, reject) => {
+      const webContents = rendererWindow.webContents;
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let presentedFrameCount = 0;
+      // Every frame this route was handed, kept for the timeout log below. An
+      // empty array is the entire diagnosis on a host whose compositor never
+      // drew the window: this route is not turning frames down, it is not being
+      // given any. A populated array points at the acceptance test instead —
+      // which is why both verdicts are recorded per frame rather than only the
+      // number of frames seen.
+      const frames: Array<Record<string, unknown>> = [];
+      const finish = (error?: Error, image?: NativeImage): void => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        try {
+          webContents.removeListener('paint', handlePaint);
+        } catch {
+          // The renderer can disappear while a frame is being delivered.
+        }
+        if (error) reject(error);
+        else if (image) resolve(image);
+        else reject(new LibraryThumbnailError(
+          LibraryThumbnailFailureCode.PresentationFailed,
+          'Offscreen thumbnail presentation did not provide a frame',
+        ));
+      };
+      const handlePaint = (
+        _event: unknown,
+        _dirtyRect: unknown,
+        image: NativeImage,
+      ): void => {
+        if (settled) return;
+        presentedFrameCount += 1;
+        if (image && !image.isEmpty()) {
+          const bitmap = image.toBitmap();
+          const stampMatched = hasLibraryThumbnailPresentationStamp(image, expectation);
+          const contentReady = !expectation.requireDivergentContent
+            || hasDivergentThumbnailContent(bitmap, expectation);
+          if (frames.length < OFFSCREEN_FRAME_LOG_LIMIT) {
+            frames.push({
+              frame: presentedFrameCount,
+              size: image.getSize(),
+              stampMatched,
+              contentReady,
+            });
+          }
+          if (stampMatched && contentReady) {
+            finish(undefined, image);
+            return;
+          }
+        } else if (frames.length < OFFSCREEN_FRAME_LOG_LIMIT) {
+          frames.push({ frame: presentedFrameCount, empty: true });
+        }
+        // Ask for the next frame rather than waiting on a compositor that may
+        // never schedule one.
+        try {
+          webContents.invalidate();
+        } catch (error) {
+          finish(new LibraryThumbnailError(
+            LibraryThumbnailFailureCode.PresentationFailed,
+            error instanceof Error ? error.message : 'Thumbnail repaint failed',
+          ));
+        }
+      };
+      timer = setTimeout(() => {
+        // The single log that answers "why is this thumbnail missing" without a
+        // probe: `framesSeen: 0` means the host never composited the window at
+        // all, while a populated `frames` array means it did and every frame was
+        // turned down here — two hosts, two different fixes.
+        console.warn('[LibraryThumbnail] Offscreen capture never matched', {
+          extension,
+          renderGeneration: expectation.renderGeneration,
+          budgetMs: timeoutMs,
+          framesSeen: presentedFrameCount,
+          frames,
+          window: this.describeThumbnailWindow(rendererWindow),
+        });
+        finish(new LibraryThumbnailError(
+          LibraryThumbnailFailureCode.PresentationTimeout,
+          'Offscreen thumbnail presentation timed out',
+        ));
+      }, timeoutMs);
+      try {
+        webContents.on('paint', handlePaint);
+        webContents.invalidate();
+      } catch (error) {
+        finish(new LibraryThumbnailError(
+          LibraryThumbnailFailureCode.PresentationFailed,
+          error instanceof Error ? error.message : 'Offscreen thumbnail presentation failed',
+        ));
+      }
+    });
+  }
+
+  /**
+   * One line per completed capture, always, success included.
+   *
+   * The failure logs above only fire when a route gives up, so a host where the
+   * thumbnail simply works produced no log at all — which left nothing to
+   * compare a broken host against. `route` says which path won and `fallbacks`
+   * says what the ones before it cost when they did not; together they turn
+   * "the thumbnail took four seconds and then appeared" into a named cause.
+   */
+  private logCaptureRoute(
+    route: 'offscreen' | 'direct-capture' | 'compositor-frame',
+    startedAt: number,
+    context: {
+      extension: string;
+      renderGeneration: number;
+      size: ThumbnailSize;
+      fallbacks: Array<Record<string, unknown>>;
+      metrics?: LibraryThumbnailRenderMetrics;
+    },
+  ): void {
+    console.log('[LibraryThumbnail] Capture route resolved', {
+      route,
+      extension: context.extension,
+      renderGeneration: context.renderGeneration,
+      width: context.size.width,
+      height: context.size.height,
+      elapsedMs: Date.now() - startedAt,
+      sourceSizeBytes: context.metrics?.sourceSizeBytes,
+      fallbacks: context.fallbacks,
+    });
   }
 
   /**
@@ -471,8 +708,16 @@ export class LibraryThumbnailRenderer {
         enableWebSQL: false,
         disableDialogs: true,
         navigateOnDragDrop: false,
+        // Offscreen rendering is what makes this window's pixels reachable on a
+        // host whose compositor will not draw it: Chromium rasterizes the page
+        // itself and pushes finished bitmaps to `paint`, so the capture never
+        // has to wait on a compositor that has already refused every other
+        // route. The window is still shown off-screen below, so the capturePage
+        // routes keep behaving exactly as they did if this one comes back empty.
+        offscreen: true,
       },
     });
+    rendererWindow.webContents.setFrameRate(THUMBNAIL_OFFSCREEN_FRAME_RATE);
     rendererWindow.setMenu(null);
     rendererWindow.setSkipTaskbar(true);
     // macOS repositions an ordered-in window whose frame is fully outside the

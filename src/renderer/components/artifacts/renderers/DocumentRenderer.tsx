@@ -6,7 +6,6 @@ import { openLocalPathWithToast } from '@/utils/localFileActions';
 import { getPdfJsDocumentOptions, getPdfJsWorkerSrc } from '@/utils/pdfjsAssets';
 
 import { fixPptxData } from '../share/pptxFix';
-import { usePreviewDiagnostics } from '../PreviewDiagnosticsProvider';
 import { getDocxExpectedPageCount, repaginateDocx, supplementDocxPageNumbers, waitForDocxLayout } from './docxPagination';
 import { localizeArtifactErrorText } from './errorText';
 import {
@@ -55,9 +54,7 @@ function normalizeLocalFilePath(filePath: string): string {
  */
 function useFileContent(
   artifact: Artifact,
-  label: string,
 ): { data: ArrayBuffer | null; loading: boolean; error: string | null } {
-  const diag = usePreviewDiagnostics();
   const [data, setData] = useState<ArrayBuffer | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -66,20 +63,11 @@ function useFileContent(
     let cancelled = false;
 
     const load = async () => {
-      const source = artifact.content ? 'inline-content' : artifact.filePath ? 'file-path' : 'none';
-      diag.report(`${label}.load.start`, 'info', {
-        source,
-        filePath: artifact.filePath,
-        contentLength: artifact.content?.length ?? 0,
-      });
-
       if (artifact.content) {
         try {
           const buf = dataUrlToArrayBuffer(artifact.content);
           if (!cancelled) { setData(buf); setLoading(false); }
-          diag.report(`${label}.load.ready`, 'info', { source, bytes: buf.byteLength });
         } catch (e) {
-          diag.report(`${label}.load.failed`, 'error', { source, error: e });
           if (!cancelled) { setError(localizeArtifactErrorText(e instanceof Error ? e.message : String(e))); setLoading(false); }
         }
         return;
@@ -91,45 +79,24 @@ function useFileContent(
           const result = await window.electron.dialog.readFileAsDataUrl(filePath);
           if (cancelled) return;
           if (result?.success && result.dataUrl) {
-            const buf = dataUrlToArrayBuffer(result.dataUrl);
-            setData(buf);
-            diag.report(`${label}.load.ready`, 'info', {
-              source: 'file-path',
-              normalizedPath: filePath,
-              bytes: buf.byteLength,
-            });
+            setData(dataUrlToArrayBuffer(result.dataUrl));
           } else {
-            diag.report(`${label}.load.failed`, 'error', {
-              source: 'file-path',
-              normalizedPath: filePath,
-              error: result?.error,
-            });
             setError(localizeArtifactErrorText(result?.error) || '读取文件失败');
           }
         } catch (e) {
-          diag.report(`${label}.load.failed`, 'error', {
-            source: 'file-path',
-            normalizedPath: filePath,
-            error: e,
-          });
           if (!cancelled) setError(localizeArtifactErrorText(e instanceof Error ? e.message : String(e)));
         }
         setLoading(false);
         return;
       }
 
-      diag.report(`${label}.load.failed`, 'error', {
-        source: 'none',
-        reason: 'no-inline-content-and-no-readable-path',
-        hasReadFileAsDataUrlBridge: Boolean(window.electron?.dialog?.readFileAsDataUrl),
-      });
       setError(t('artifactNoPreview'));
       setLoading(false);
     };
 
     load();
     return () => { cancelled = true; };
-  }, [artifact.content, artifact.filePath, diag, label]);
+  }, [artifact.content, artifact.filePath]);
 
   return { data, loading, error };
 }
@@ -139,8 +106,7 @@ function useFileContent(
 const DOCX_BASE_WIDTH = 794; // A4 width in px at 96dpi
 
 const DocxSubRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) => {
-  const diag = usePreviewDiagnostics();
-  const { data, loading, error: loadError } = useFileContent(artifact, 'docx');
+  const { data, loading, error: loadError } = useFileContent(artifact);
   const containerRef = useRef<HTMLDivElement>(null);
   const wrapperRef = useRef<HTMLDivElement>(null);
   const [error, setError] = useState<string | null>(null);
@@ -166,7 +132,6 @@ const DocxSubRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) => {
     let cancelled = false;
 
     const render = async () => {
-      const startedAt = Date.now();
       try {
         const { renderAsync } = await import('docx-preview');
         if (cancelled || !containerRef.current) return;
@@ -198,20 +163,15 @@ const DocxSubRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) => {
         if (!cancelled) {
           setPageCount(renderedPageCount);
           setRendered(true);
-          diag.report('docx.render.ready', renderedPageCount > 0 ? 'info' : 'warn', {
-            pages: renderedPageCount,
-            ms: Date.now() - startedAt,
-          });
         }
       } catch (e) {
-        diag.report('docx.render.failed', 'error', { error: e, ms: Date.now() - startedAt });
         if (!cancelled) setError(localizeArtifactErrorText(e instanceof Error ? e.message : String(e)));
       }
     };
 
     render();
     return () => { cancelled = true; };
-  }, [data, loadError, diag]);
+  }, [data, loadError]);
 
   // Adaptive zoom based on container width
   useEffect(() => {
@@ -315,8 +275,7 @@ const DocxSubRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) => {
 const PDF_PAGE_GAP = 16;
 
 const PdfCanvasSubRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) => {
-  const diag = usePreviewDiagnostics();
-  const { data, loading, error: loadError } = useFileContent(artifact, 'pdf');
+  const { data, loading, error: loadError } = useFileContent(artifact);
   const [pageCount, setPageCount] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [pdfDoc, setPdfDoc] = useState<any>(null);
@@ -367,7 +326,6 @@ const PdfCanvasSubRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) =>
     let cancelled = false;
 
     const loadPdf = async () => {
-      const startedAt = Date.now();
       try {
         const pdfjsLib = await import('pdfjs-dist');
         pdfjsLib.GlobalWorkerOptions.workerSrc = getPdfJsWorkerSrc();
@@ -380,24 +338,14 @@ const PdfCanvasSubRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) =>
 
         setPdfDoc(pdf);
         setPageCount(pdf.numPages);
-        diag.report('pdf.load.ready', 'info', {
-          pages: pdf.numPages,
-          workerSrc: getPdfJsWorkerSrc(),
-          ms: Date.now() - startedAt,
-        });
       } catch (e) {
-        diag.report('pdf.load.failed', 'error', {
-          error: e,
-          workerSrc: getPdfJsWorkerSrc(),
-          ms: Date.now() - startedAt,
-        });
         if (!cancelled) setError(localizeArtifactErrorText(e instanceof Error ? e.message : String(e)));
       }
     };
 
     loadPdf();
     return () => { cancelled = true; };
-  }, [data, loadError, diag]);
+  }, [data, loadError]);
 
   if (error) {
     return (
@@ -576,7 +524,6 @@ const NativePdfSubRenderer: React.FC<{ artifact: Artifact; onFallback: () => voi
 };
 
 const PdfSubRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) => {
-  const diag = usePreviewDiagnostics();
   const [useCanvasFallback, setUseCanvasFallback] = useState(false);
 
   useEffect(() => {
@@ -584,12 +531,8 @@ const PdfSubRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) => {
   }, [artifact.contentVersion, artifact.filePath]);
 
   const handleFallback = useCallback(() => {
-    diag.report('pdf.native.fallback', 'warn', {
-      reason: 'native-preview-session-unavailable',
-      filePath: artifact.filePath,
-    });
     setUseCanvasFallback(true);
-  }, [diag, artifact.filePath]);
+  }, []);
 
   if (!artifact.filePath || artifact.content || useCanvasFallback) {
     return <PdfCanvasSubRenderer artifact={artifact} />;
@@ -600,8 +543,7 @@ const PdfSubRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) => {
 
 
 const LegacyPptxSubRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) => {
-  const diag = usePreviewDiagnostics();
-  const { data, loading, error: loadError } = useFileContent(artifact, 'pptx');
+  const { data, loading, error: loadError } = useFileContent(artifact);
   const iframeRef = React.useRef<HTMLIFrameElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const mainPreviewerRef = useRef<{ slideCount?: number; destroy?: () => void } | null>(null);
@@ -632,7 +574,6 @@ const LegacyPptxSubRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) =
     let cancelled = false;
 
     const render = async () => {
-      const startedAt = Date.now();
       try {
         const pptxPreview = await import('pptx-preview');
         const iframe = iframeRef.current;
@@ -640,13 +581,7 @@ const LegacyPptxSubRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) =
         if (cancelled || !iframeDoc) return;
 
         // Fix the PPTX data before passing to pptx-preview
-        const fixStartedAt = Date.now();
         const fixedData = await fixPptxData(data);
-        diag.report('pptx.fix.ready', 'info', {
-          beforeBytes: data.byteLength,
-          afterBytes: fixedData.byteLength,
-          ms: Date.now() - fixStartedAt,
-        });
         if (cancelled) return;
 
         mainPreviewerRef.current?.destroy?.();
@@ -682,7 +617,6 @@ const LegacyPptxSubRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) =
 
         const mainRoot = iframeDoc.getElementById('pptx-main');
         if (!mainRoot) {
-          diag.report('pptx.render.failed', 'error', { reason: 'iframe-root-missing' });
           setError('render_failed');
           return;
         }
@@ -707,21 +641,10 @@ const LegacyPptxSubRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) =
             );
           });
           setRendered(true);
-          diag.report('pptx.render.ready', 'info', {
-            slides: count,
-            renderedNodes: mainSlides.length,
-            ms: Date.now() - startedAt,
-          });
         } else {
-          diag.report('pptx.render.failed', 'error', {
-            reason: 'zero-slides',
-            slideCount: mainPreviewer.slideCount ?? null,
-            renderedNodes: mainSlides.length,
-          });
           setError('render_failed');
         }
       } catch (e) {
-        diag.report('pptx.render.failed', 'error', { error: e, ms: Date.now() - startedAt });
         if (!cancelled) setError(localizeArtifactErrorText(e instanceof Error ? e.message : String(e)));
       }
     };
@@ -732,7 +655,7 @@ const LegacyPptxSubRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) =
       mainPreviewerRef.current?.destroy?.();
       mainPreviewerRef.current = null;
     };
-  }, [data, loadError, diag]);
+  }, [data, loadError]);
 
   // Adaptive zoom for the rendered PPTX slides inside the iframe.
   useEffect(() => {
@@ -818,14 +741,12 @@ const PptxSubRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) => {
 
 // HTML slides fallback: load slideN.html files from the same directory
 const PptxHtmlFallback: React.FC<{ artifact: Artifact; data: ArrayBuffer }> = ({ artifact, data }) => {
-  const diag = usePreviewDiagnostics();
   const [slideHtmls, setSlideHtmls] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   const [useTextFallback, setUseTextFallback] = useState(false);
 
   useEffect(() => {
     if (!artifact.filePath) {
-      diag.report('pptx.fallback', 'warn', { mode: 'text-extraction', reason: 'no-file-path' });
       setUseTextFallback(true);
       setLoading(false);
       return;
@@ -862,14 +783,8 @@ const PptxHtmlFallback: React.FC<{ artifact: Artifact; data: ArrayBuffer }> = ({
       if (cancelled) return;
 
       if (htmls.length > 0) {
-        diag.report('pptx.fallback', 'warn', { mode: 'slide-html', slides: htmls.length, slidesDir });
         setSlideHtmls(htmls);
       } else {
-        diag.report('pptx.fallback', 'warn', {
-          mode: 'text-extraction',
-          reason: 'no-slide-html-found',
-          slidesDir,
-        });
         setUseTextFallback(true);
       }
       setLoading(false);
@@ -877,7 +792,7 @@ const PptxHtmlFallback: React.FC<{ artifact: Artifact; data: ArrayBuffer }> = ({
 
     loadSlideHtmls();
     return () => { cancelled = true; };
-  }, [artifact.filePath, diag]);
+  }, [artifact.filePath]);
 
   if (loading) {
     return <div className="flex items-center justify-center h-full text-muted text-sm">{t('artifactDocumentLoading')}</div>;
@@ -1045,22 +960,7 @@ function resolveDocumentBranch(extension: string): DocumentBranch {
 }
 
 const DocumentRenderer: React.FC<DocumentRendererProps> = ({ artifact }) => {
-  const diag = usePreviewDiagnostics();
-  const ext = getExtension(artifact.fileName || artifact.filePath || '');
-  const branch = resolveDocumentBranch(ext);
-
-  // document 类能不能出图，全看这里的扩展名认不认得出：认不出就落到
-  // FileInfoFallback —— 一张「用系统应用打开」的占位图，在用户眼里等同于
-  // 「这个文件没有预览」。所以认不出时必须留 warn，不能静默。
-  useEffect(() => {
-    diag.report('document.dispatch', branch === 'file-info-fallback' ? 'warn' : 'info', {
-      branch,
-      ext: ext || '(无扩展名)',
-      fileName: artifact.fileName,
-      filePath: artifact.filePath,
-      hasInlineContent: Boolean(artifact.content),
-    });
-  }, [diag, branch, ext, artifact.fileName, artifact.filePath, artifact.content]);
+  const branch = resolveDocumentBranch(getExtension(artifact.fileName || artifact.filePath || ''));
 
   switch (branch) {
     case 'docx':

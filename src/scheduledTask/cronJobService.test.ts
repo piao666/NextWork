@@ -11,7 +11,6 @@ vi.mock('../main/libs/claudeSettings', () => ({
   getAllServerModelMetadata: vi.fn(() => []),
 }));
 
-import { LOCAL_ACCOUNT_OWNER_KEY } from '../main/accountOwner';
 import { getAllServerModelMetadata } from '../main/libs/claudeSettings';
 
 import {
@@ -221,130 +220,6 @@ describe('CronJobService internal task filtering', () => {
     const runs = await service.listAllRuns(1, 1);
 
     expect(runs.map(run => run.taskId)).toEqual(['user-job-2']);
-  });
-});
-
-describe('CronJobService account owner scoping', () => {
-  // ownerScope 缺席时整个过滤关闭（见 cronJobService.ts 的 ScheduledTaskOwnerScope 注释），
-  // 所以下面每个用例都必须显式传入，否则测的是"没接隔离"的那条路径。
-  const makeOwnerScope = (ownerKey: string, owners: Record<string, string>) => {
-    const map = new Map(Object.entries(owners));
-    const saved: Array<readonly [string, string]> = [];
-    return {
-      saved,
-      scope: {
-        getOwnerAccountKey: () => ownerKey,
-        loadOwners: () => map,
-        saveOwners: (entries: ReadonlyArray<readonly [string, string]>) => {
-          for (const [id, owner] of entries) {
-            map.set(id, owner);
-            saved.push([id, owner] as const);
-          }
-        },
-      },
-    };
-  };
-
-  test('hides another account\'s runs from the global run history', async () => {
-    const myJob = makeGatewayJob({ id: 'job-mine', name: 'My task' });
-    const otherJob = makeGatewayJob({ id: 'job-other', name: 'Other task' });
-    const entries = [
-      { ts: 3, jobId: 'job-other', status: GatewayStatus.Ok, runAtMs: 3 },
-      { ts: 2, jobId: 'job-mine', status: GatewayStatus.Ok, runAtMs: 2 },
-      { ts: 1, jobId: 'job-other', status: GatewayStatus.Ok, runAtMs: 1 },
-    ];
-    const { scope } = makeOwnerScope('account:a', {
-      'job-mine': 'account:a',
-      'job-other': 'account:b',
-    });
-    const service = new CronJobService({
-      getGatewayClient: () => ({
-        request: async <T>(method: string) => {
-          if (method === 'cron.list') return { jobs: [myJob, otherJob] } as T;
-          if (method === 'cron.runs') return { entries } as T;
-          return {} as T;
-        },
-      }),
-      ensureGatewayReady: async () => {},
-      ownerScope: scope,
-    });
-
-    const runs = await service.listAllRuns(10, 0);
-
-    // cron.runs 的 scope:'all' 回的是全设备记录、只有 jobId，闸只能加在这里：
-    // 少了它 B 打开运行历史就能看到 A 的任务名、状态与报错。
-    expect(runs.map(run => run.taskId)).toEqual(['job-mine']);
-  });
-
-  test('refuses to read another account\'s run history or run count', async () => {
-    const otherJob = makeGatewayJob({ id: 'job-other', name: 'Other task' });
-    const gateways: Array<{ method: string; params?: unknown }> = [];
-    const { scope } = makeOwnerScope('account:a', { 'job-other': 'account:b' });
-    const service = new CronJobService({
-      getGatewayClient: () => ({
-        request: async <T>(method: string, params?: unknown) => {
-          gateways.push({ method, params });
-          if (method === 'cron.list') return { jobs: [otherJob] } as T;
-          return {} as T;
-        },
-      }),
-      ensureGatewayReady: async () => {},
-      ownerScope: scope,
-    });
-
-    // 这两条是直接打引擎的 cron.runs，不经过 listGatewayJobs 的任务过滤，
-    // 所以必须自己判一次归属 —— 否则靠残留 jobId 就能问出别人任务的运行记录。
-    expect(await service.listRuns('job-other')).toEqual([]);
-    expect(await service.countRuns('job-other')).toBe(0);
-    expect(gateways.filter(call => call.method === 'cron.runs')).toEqual([]);
-  });
-
-  test('claims unregistered legacy jobs to the current account instead of hiding them', async () => {
-    const legacyJob = makeGatewayJob({ id: 'job-legacy', name: 'Legacy task' });
-    const entries = [
-      { ts: 1, jobId: 'job-legacy', status: GatewayStatus.Ok, runAtMs: 1 },
-    ];
-    const { scope, saved } = makeOwnerScope('account:a', {});
-    const service = new CronJobService({
-      getGatewayClient: () => ({
-        request: async <T>(method: string) => {
-          if (method === 'cron.list') return { jobs: [legacyJob] } as T;
-          if (method === 'cron.runs') return { entries } as T;
-          return {} as T;
-        },
-      }),
-      ensureGatewayReady: async () => {},
-      ownerScope: scope,
-    });
-
-    const runs = await service.listAllRuns(10, 0);
-
-    // 老账号升级上来的任务没有任何归属记录：就地认领后必须放行，否则老用户
-    // 升级后任务列表看得见、运行历史却整片空掉。
-    expect(runs.map(run => run.taskId)).toEqual(['job-legacy']);
-    expect(saved).toEqual([['job-legacy', 'account:a']]);
-  });
-
-  test('does not filter runs while no account is signed in', async () => {
-    const otherJob = makeGatewayJob({ id: 'job-other', name: 'Other task' });
-    const entries = [
-      { ts: 1, jobId: 'job-other', status: GatewayStatus.Ok, runAtMs: 1 },
-    ];
-    const { scope } = makeOwnerScope(LOCAL_ACCOUNT_OWNER_KEY, { 'job-other': 'account:b' });
-    const service = new CronJobService({
-      getGatewayClient: () => ({
-        request: async <T>(method: string) => {
-          if (method === 'cron.list') return { jobs: [otherJob] } as T;
-          if (method === 'cron.runs') return { entries } as T;
-          return {} as T;
-        },
-      }),
-      ensureGatewayReady: async () => {},
-      ownerScope: scope,
-    });
-
-    expect((await service.listAllRuns(10, 0)).map(run => run.taskId)).toEqual(['job-other']);
-    expect(await service.listRuns('job-other')).toHaveLength(1);
   });
 });
 

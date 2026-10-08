@@ -3,7 +3,6 @@ import React, { useEffect, useRef, useState } from 'react';
 import { i18nService } from '@/services/i18n';
 import type { Artifact } from '@/types/artifact';
 
-import { usePreviewDiagnostics } from '../PreviewDiagnosticsProvider';
 import { localizeArtifactErrorText } from './errorText';
 
 const t = (key: string) => i18nService.t(key);
@@ -28,7 +27,6 @@ function injectHashNavInterceptor(html: string): string {
  * File-based HTML: served via local HTTP server for full Chrome-like fidelity.
  */
 const FileBasedHtmlRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) => {
-  const diag = usePreviewDiagnostics();
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   // When the backing file is missing/unreadable but inline content is
@@ -45,10 +43,6 @@ const FileBasedHtmlRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) =
 
     const setupSession = async () => {
       try {
-        diag.report('html.session.start', 'info', {
-          filePath: artifact.filePath,
-          hasInlineContent: Boolean(artifact.content),
-        });
         const result = await window.electron.artifact.createPreviewSession(artifact.filePath!);
         if (cancelled) {
           // 卸载发生在这个 await 期间：主进程已经把预览会话建好了（进了预览
@@ -65,36 +59,16 @@ const FileBasedHtmlRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) =
           setPreviewUrl(result.url);
           setError(null);
           setUseInlineFallback(false);
-          diag.report('html.session.ready', 'info', {
-            sessionId: result.sessionId,
-            url: result.url,
-          });
         } else if (result.reason === 'file-not-found') {
-          diag.report('html.session.failed', 'error', {
-            reason: result.reason,
-            error: result.error,
-            fallback: 'none',
-          });
           setError(i18nService.t('localFileNotFound'));
         } else if (artifact.content) {
-          diag.report('html.session.failed', 'warn', {
-            reason: result.reason,
-            error: result.error,
-            fallback: 'inline-content',
-          });
           setUseInlineFallback(true);
           setError(null);
         } else {
-          diag.report('html.session.failed', 'error', {
-            reason: result.reason,
-            error: result.error,
-            fallback: 'none',
-          });
           setError(localizeArtifactErrorText(result.error) || t('artifactSourceLoadFailed'));
         }
       } catch (e) {
         if (cancelled) return;
-        diag.report('html.session.error', 'error', { error: e });
         if (artifact.content) {
           setUseInlineFallback(true);
           setError(null);
@@ -113,7 +87,7 @@ const FileBasedHtmlRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) =
         sessionIdRef.current = null;
       }
     };
-  }, [artifact.filePath, artifact.content, diag]);
+  }, [artifact.filePath, artifact.content]);
 
   // Reload iframe when file content changes (triggered by file watcher)
   const contentVersion = artifact.contentVersion ?? artifact.content;
@@ -160,8 +134,6 @@ const FileBasedHtmlRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) =
       src={previewUrl}
       className="w-full h-full border-0"
       title={artifact.title}
-      onLoad={() => diag.report('html.iframe.loaded', 'info', { url: previewUrl })}
-      onError={() => diag.report('html.iframe.error', 'error', { url: previewUrl })}
     />
   );
 };
@@ -170,15 +142,7 @@ const FileBasedHtmlRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) =
  * Inline HTML (AI-generated): rendered via srcDoc with sandbox for security.
  */
 const InlineHtmlRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) => {
-  const diag = usePreviewDiagnostics();
   const html = artifact.content;
-
-  useEffect(() => {
-    diag.report('html.inline', html ? 'info' : 'warn', {
-      filePath: artifact.filePath,
-      htmlLength: html?.length ?? 0,
-    });
-  }, [diag, html, artifact.filePath]);
 
   if (!html) {
     return (

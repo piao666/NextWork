@@ -156,9 +156,13 @@ test('scans split SSE chunks and stores a recent quota error', () => {
 });
 
 test('expires stale remembered quota errors', () => {
-  testUtils.rememberQuotaError({ message: '本月积分已用完', code: 40202 }, 1_000);
+  const capturedAt = 1_000;
+  testUtils.rememberQuotaError({ message: '本月积分已用完', code: 40202 }, capturedAt);
 
-  expect(consumeRecentOpenClawTokenProxyQuotaError(32_000)).toBeNull();
+  // 超过 TTL 才作废——TTL 内那条由上面扫描 SSE 的用例覆盖。
+  expect(
+    consumeRecentOpenClawTokenProxyQuotaError(capturedAt + testUtils.RECENT_QUOTA_ERROR_TTL_MS + 1),
+  ).toBeNull();
 });
 
 test('hydrates missing Gemini package model tool call thought signatures', () => {
