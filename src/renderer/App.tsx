@@ -1386,7 +1386,17 @@ useEffect(() => {
         ...(shortcuts ?? {}),
       };
 
-      const matchesAction = (action: ShortcutAction) => matchesShortcut(event, activeShortcuts[action]);
+      // 焦点在输入框/可编辑区时不能一刀切地不响应：带 Ctrl/Cmd 的快捷键本来就
+      // 敲不出来、也按设计允许在文本框里触发（见 shortcuts.ts 的
+      // isTextEditingSafeShortcut）。这里按焦点态分流，编辑态只认带修饰键的组合，
+      // 非编辑态维持原样。此前是「编辑态直接 return、只放行停止当前任务」，结果
+      // 光标停在聊天输入框里时切换 Agent / 打开任务槽等快捷键全部失灵。
+      const isEditing = isTextEditingActive();
+      const matchesAction = (action: ShortcutAction) => (
+        isEditing
+          ? matchesShortcutWhileEditing(event, activeShortcuts[action])
+          : matchesShortcut(event, activeShortcuts[action])
+      );
       const stopCurrentTask = () => {
         event.preventDefault();
         if (mainView === 'cowork') {
@@ -1406,13 +1416,6 @@ useEffect(() => {
       }
 
       if (showUpdateModal || isUpdateInteractionBlocked) return;
-
-      if (isTextEditingActive()) {
-        if (matchesShortcutWhileEditing(event, activeShortcuts[ShortcutAction.StopCurrentTask])) {
-          stopCurrentTask();
-        }
-        return;
-      }
 
       if (matchesAction(ShortcutAction.NewChat)) {
         event.preventDefault();
