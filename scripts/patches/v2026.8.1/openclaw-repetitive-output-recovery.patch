@@ -1,0 +1,658 @@
+diff --git a/src/agents/embedded-agent-runner/run/incomplete-turn-resolution.ts b/src/agents/embedded-agent-runner/run/incomplete-turn-resolution.ts
+index 290c7190c..88519e551 100644
+--- a/src/agents/embedded-agent-runner/run/incomplete-turn-resolution.ts
++++ b/src/agents/embedded-agent-runner/run/incomplete-turn-resolution.ts
+@@ -22,6 +22,7 @@ import {
+   joinAssistantTexts,
+   type IncompleteTurnAttempt,
+ } from "./incomplete-turn-classification.js";
++import { isRepetitiveAssistantTurn } from "./repetitive-output-recovery.js";
+ import type { EmbeddedRunAttemptResult } from "./types.js";
+ 
+ type SilentToolResultAttempt = Pick<
+@@ -81,9 +82,15 @@ export function resolveIncompleteTurnPayloadText(params: {
+     !assistantState.visibleText.length &&
+     !hasTerminalOutput &&
+     Boolean(assistant && hasOnlyAssistantReasoningContent(assistant));
++  // A degenerate answer is visible text, so it is neither "incomplete-terminal"
++  // nor "thinking only"; without this the guards below treat it as a real answer.
++  const repetitiveVisibleOutput = isRepetitiveAssistantTurn(params.attempt);
+ 
+   if (
+-    (params.payloadCount !== 0 && !incompleteTerminalAssistant && !thinkingOnlyTerminal) ||
++    (params.payloadCount !== 0 &&
++      !incompleteTerminalAssistant &&
++      !thinkingOnlyTerminal &&
++      !repetitiveVisibleOutput) ||
+     (params.aborted && params.externalAbort) ||
+     params.timedOut ||
+     params.attempt.clientToolCalls ||
+@@ -122,6 +129,7 @@ export function resolveIncompleteTurnPayloadText(params: {
+     !reasoningOnlyAssistant &&
+     !thinkingOnlyTerminal &&
+     !emptyResponseAssistant &&
++    !repetitiveVisibleOutput &&
+     stopReason !== "error"
+   ) {
+     return null;
+diff --git a/src/agents/embedded-agent-runner/run/repetitive-output-recovery.test.ts b/src/agents/embedded-agent-runner/run/repetitive-output-recovery.test.ts
+new file mode 100644
+index 000000000..f3d51f3e4
+--- /dev/null
++++ b/src/agents/embedded-agent-runner/run/repetitive-output-recovery.test.ts
+@@ -0,0 +1,241 @@
++import { describe, expect, it, vi } from "vitest";
++import {
++  buildEmbeddedRunnerAssistant,
++  createMockUsage,
++  makeEmbeddedRunnerAttempt,
++} from "../../test-helpers/embedded-agent-runner-e2e-fixtures.js";
++import {
++  continueAfterRepetitiveOutput,
++  isRepetitiveAssistantTurn,
++  isRepetitiveText,
++  REPETITIVE_OUTPUT_RETRY_LIMIT,
++  resolveRepetitiveOutputRetryInstruction,
++} from "./repetitive-output-recovery.js";
++import { resolveEmbeddedRunAttemptTerminalState } from "./terminal-outcome.js";
++import { createEmbeddedRunTerminalRetryState } from "./terminal-retry-state.js";
++import type { EmbeddedRunAttemptResult } from "./types.js";
++
++// The reported incident: the whole visible answer was 251 "!" and the provider
++// billed exactly 251 output tokens for it.
++const REPEATED = "!".repeat(251);
++
++function repetitiveAssistant(outputTokens = REPEATED.length) {
++  return buildEmbeddedRunnerAssistant({
++    api: "openai-completions",
++    model: "kimi-k2.6",
++    stopReason: "stop",
++    content: [{ type: "text", text: REPEATED }],
++    usage: createMockUsage(85062, outputTokens),
++  });
++}
++
++function repetitiveAttempt(overrides: Partial<EmbeddedRunAttemptResult> = {}) {
++  const assistant = repetitiveAssistant();
++  return makeEmbeddedRunnerAttempt({
++    assistantTexts: [REPEATED],
++    lastAssistant: assistant,
++    currentAttemptAssistant: assistant,
++    replayMetadata: { hadPotentialSideEffects: false, replaySafe: true },
++    currentAttemptReplayMetadata: { hadPotentialSideEffects: false, replaySafe: true },
++    ...overrides,
++  });
++}
++
++describe("isRepetitiveText", () => {
++  it.each([
++    { name: "one symbol repeated 251 times", text: REPEATED, expected: true },
++    { name: "one symbol repeated with trailing newline", text: `${REPEATED}\n`, expected: true },
++    { name: "100 repeated symbols", text: "=".repeat(100), expected: true },
++    { name: "99 repeated symbols", text: "!".repeat(99), expected: false },
++    {
++      name: "two symbols alternating",
++      text: "+-".repeat(125),
++      expected: false,
++    },
++    {
++      name: "a real answer that quotes the repetition",
++      text: `${REPEATED}好的，我来处理。`,
++      expected: false,
++    },
++    { name: "a normal Chinese answer", text: "钉钉群已成功创建！群成员 28 人。", expected: false },
++    { name: "empty text", text: "", expected: false },
++  ])("classifies $name", ({ text, expected }) => {
++    expect(isRepetitiveText(text)).toBe(expected);
++  });
++});
++
++describe("isRepetitiveAssistantTurn", () => {
++  it("recognizes the incident turn", () => {
++    expect(isRepetitiveAssistantTurn(repetitiveAttempt())).toBe(true);
++  });
++
++  it("accepts the shape when the provider reported no usage", () => {
++    const assistant = repetitiveAssistant();
++    delete (assistant as Partial<typeof assistant>).usage;
++    expect(
++      isRepetitiveAssistantTurn(
++        repetitiveAttempt({ lastAssistant: assistant, currentAttemptAssistant: assistant }),
++      ),
++    ).toBe(true);
++  });
++
++  it("clears a tokenizer-merged run of punctuation", () => {
++    // A separator line costs a few tokens, not one per character.
++    const assistant = repetitiveAssistant(30);
++    expect(
++      isRepetitiveAssistantTurn(
++        repetitiveAttempt({
++          assistantTexts: ["-".repeat(120)],
++          lastAssistant: assistant,
++          currentAttemptAssistant: assistant,
++        }),
++      ),
++    ).toBe(false);
++  });
++
++  it("clears a normal answer", () => {
++    const answer = "钉钉群已成功创建！群成员 28 人。";
++    const assistant = buildEmbeddedRunnerAssistant({
++      stopReason: "stop",
++      content: [{ type: "text", text: answer }],
++      usage: createMockUsage(100, 18),
++    });
++    expect(
++      isRepetitiveAssistantTurn(
++        repetitiveAttempt({
++          assistantTexts: [answer],
++          lastAssistant: assistant,
++          currentAttemptAssistant: assistant,
++        }),
++      ),
++    ).toBe(false);
++  });
++});
++
++describe("resolveRepetitiveOutputRetryInstruction", () => {
++  it("continues a degenerate answer", () => {
++    const instruction = resolveRepetitiveOutputRetryInstruction({
++      aborted: false,
++      timedOut: false,
++      attempt: repetitiveAttempt(),
++    });
++    expect(instruction).toContain("long run of one repeated character");
++    expect(instruction).toContain("produce the real user-visible answer");
++  });
++
++  // Annotated rather than `as const`: the literal type would make
++  // `clientToolCalls` readonly, which the mutable attempt shape rejects.
++  const blockedCases: {
++    name: string;
++    aborted: boolean;
++    timedOut: boolean;
++    overrides: Partial<EmbeddedRunAttemptResult>;
++  }[] = [
++    { name: "caller abort", aborted: true, timedOut: false, overrides: {} },
++    { name: "timeout", aborted: false, timedOut: true, overrides: {} },
++    {
++      name: "failed prompt",
++      aborted: false,
++      timedOut: false,
++      overrides: { terminal: { kind: "failed", source: "prompt", error: new Error("boom") } },
++    },
++    {
++      name: "pending client tool",
++      aborted: false,
++      timedOut: false,
++      overrides: { clientToolCalls: [{ name: "pending", params: {} }] },
++    },
++    { name: "yield", aborted: false, timedOut: false, overrides: { yieldDetected: true } },
++    {
++      name: "approval prompt",
++      aborted: false,
++      timedOut: false,
++      overrides: { didSendDeterministicApprovalPrompt: true },
++    },
++    {
++      name: "committed tool side effects",
++      aborted: false,
++      timedOut: false,
++      overrides: {
++        replayMetadata: { hadPotentialSideEffects: true, replaySafe: false },
++      },
++    },
++  ];
++  it.each(blockedCases)("does not continue after a $name", ({ aborted, timedOut, overrides }) => {
++    expect(
++      resolveRepetitiveOutputRetryInstruction({
++        aborted,
++        timedOut,
++        attempt: repetitiveAttempt(overrides),
++      }),
++    ).toBeNull();
++  });
++
++  it("does not continue a normal answer", () => {
++    const answer = "钉钉群已成功创建！群成员 28 人。";
++    const assistant = buildEmbeddedRunnerAssistant({
++      stopReason: "stop",
++      content: [{ type: "text", text: answer }],
++      usage: createMockUsage(100, 18),
++    });
++    expect(
++      resolveRepetitiveOutputRetryInstruction({
++        aborted: false,
++        timedOut: false,
++        attempt: repetitiveAttempt({
++          assistantTexts: [answer],
++          lastAssistant: assistant,
++          currentAttemptAssistant: assistant,
++        }),
++      }),
++    ).toBeNull();
++  });
++});
++
++describe("continueAfterRepetitiveOutput", () => {
++  function continuationInput(attempt = repetitiveAttempt()) {
++    return {
++      runParams: { runId: "run:repetitive", sessionId: "session:repetitive" },
++      attempt,
++      retryState: createEmbeddedRunTerminalRetryState(),
++      terminalState: resolveEmbeddedRunAttemptTerminalState({
++        attempt,
++        assistant: attempt.currentAttemptAssistant ?? attempt.lastAssistant,
++      }),
++      activeErrorContext: { provider: "lobsterai-server", model: "kimi-k2.6" },
++      activateInternalPrompt: vi.fn(),
++    };
++  }
++
++  it("arms a bounded continuation and then yields to incomplete-turn resolution", () => {
++    const input = continuationInput();
++
++    for (let attempt = 1; attempt <= REPETITIVE_OUTPUT_RETRY_LIMIT; attempt += 1) {
++      expect(continueAfterRepetitiveOutput(input)).toBe(true);
++      expect(input.retryState.repetitiveOutputAttempts).toBe(attempt);
++    }
++    expect(continueAfterRepetitiveOutput(input)).toBe(false);
++    expect(input.retryState.repetitiveOutputAttempts).toBe(REPETITIVE_OUTPUT_RETRY_LIMIT);
++    expect(input.activateInternalPrompt).toHaveBeenCalledTimes(REPETITIVE_OUTPUT_RETRY_LIMIT);
++    expect(input.activateInternalPrompt).toHaveBeenCalledWith(
++      expect.stringContaining("long run of one repeated character"),
++    );
++  });
++
++  it.each([
++    {
++      name: "external abort",
++      overrides: { terminal: { kind: "aborted", source: "external" } },
++    },
++    {
++      name: "failed prompt",
++      overrides: { terminal: { kind: "failed", source: "prompt", error: new Error("boom") } },
++    },
++  ] as const)("does not arm a continuation after an $name", ({ overrides }) => {
++    const input = continuationInput(repetitiveAttempt(overrides));
++
++    expect(continueAfterRepetitiveOutput(input)).toBe(false);
++    expect(input.retryState.repetitiveOutputAttempts).toBe(0);
++    expect(input.activateInternalPrompt).not.toHaveBeenCalled();
++  });
++});
+\ No newline at end of file
+diff --git a/src/agents/embedded-agent-runner/run/repetitive-output-recovery.ts b/src/agents/embedded-agent-runner/run/repetitive-output-recovery.ts
+new file mode 100644
+index 000000000..5d975eb82
+--- /dev/null
++++ b/src/agents/embedded-agent-runner/run/repetitive-output-recovery.ts
+@@ -0,0 +1,162 @@
++/**
++ * Recovers a turn whose visible answer is a degenerate run of one repeated
++ * character (for example 251 "!").
++ *
++ * The non-visible answer guards in this directory all require *empty* visible
++ * text, so a turn that contained nothing but a repeated symbol passed every one
++ * of them and was reported as a successful answer. Detecting the shape of the
++ * text closes that gap; the retry then either produces a real answer or falls
++ * through to the incomplete-turn notice, which replaces the repetition.
++ */
++import { log } from "../logger.js";
++import {
++  joinAssistantTexts,
++  type IncompleteTurnAttempt,
++} from "./incomplete-turn-classification.js";
++import {
++  isEmbeddedRunTerminalAbort,
++  isEmbeddedRunTerminalTimeout,
++  type EmbeddedRunTerminalState,
++} from "./terminal-outcome.js";
++import type { EmbeddedRunTerminalRetryState } from "./terminal-retry-state.js";
++
++export const REPETITIVE_OUTPUT_RETRY_LIMIT = 1;
++// Thresholds stay deliberately tight. A repeated character is still a legal
++// answer in principle (rules, separators, ASCII art), so the guard only fires
++// on output that is long *and* almost entirely one or two characters.
++const REPETITIVE_OUTPUT_MIN_CHARS = 100;
++const REPETITIVE_OUTPUT_MAX_DISTINCT_CHARS = 2;
++const REPETITIVE_OUTPUT_MIN_DOMINANT_RATIO = 0.95;
++// A run of one repeated character costs the provider one token per character,
++// so an honest usage record reports about one output token per character. A
++// separator line is tokenizer-merged (many symbols per token) and therefore
++// fails this lower bound — this is the signal that keeps such runs out.
++const REPETITIVE_OUTPUT_MIN_TOKENS_PER_CHAR = 0.85;
++const REPETITIVE_OUTPUT_RETRY_INSTRUCTION =
++  "The previous assistant turn produced only a long run of one repeated character instead of an answer, so that output carries no information for the user. Ignore it and produce the real user-visible answer to the request now. Do not repeat the character run.";
++
++type RepetitiveOutputAttempt = Pick<
++  IncompleteTurnAttempt,
++  "assistantTexts" | "currentAttemptAssistant" | "lastAssistant"
++>;
++
++type TerminalAssistant = IncompleteTurnAttempt["lastAssistant"] | null | undefined;
++
++function readPositiveOutputTokens(assistant: TerminalAssistant): number | undefined {
++  if (!assistant || typeof assistant !== "object") {
++    return undefined;
++  }
++  const usage = (assistant as { usage?: unknown }).usage;
++  if (!usage || typeof usage !== "object") {
++    return undefined;
++  }
++  const output = (usage as { output?: unknown }).output;
++  return typeof output === "number" && Number.isFinite(output) && output > 0 ? output : undefined;
++}
++
++/** True when text is a long run of (almost) one repeated character. */
++export function isRepetitiveText(text: string): boolean {
++  const trimmed = text.trim();
++  if (trimmed.length < REPETITIVE_OUTPUT_MIN_CHARS) {
++    return false;
++  }
++  const counts = new Map<string, number>();
++  for (const character of trimmed) {
++    counts.set(character, (counts.get(character) ?? 0) + 1);
++    if (counts.size > REPETITIVE_OUTPUT_MAX_DISTINCT_CHARS) {
++      return false;
++    }
++  }
++  let dominant = 0;
++  for (const count of counts.values()) {
++    if (count > dominant) {
++      dominant = count;
++    }
++  }
++  return dominant / trimmed.length >= REPETITIVE_OUTPUT_MIN_DOMINANT_RATIO;
++}
++
++/**
++ * True when the turn's visible answer degrades to repetition rather than
++ * answering. Without a usage record the text shape alone decides; with one, an
++ * implausible character-to-token ratio clears the turn.
++ */
++export function isRepetitiveAssistantTurn(attempt: RepetitiveOutputAttempt): boolean {
++  const visibleText = joinAssistantTexts(attempt.assistantTexts);
++  if (!isRepetitiveText(visibleText)) {
++    return false;
++  }
++  const outputTokens = readPositiveOutputTokens(
++    attempt.currentAttemptAssistant ?? attempt.lastAssistant,
++  );
++  if (outputTokens === undefined) {
++    return true;
++  }
++  return outputTokens / visibleText.trim().length >= REPETITIVE_OUTPUT_MIN_TOKENS_PER_CHAR;
++}
++
++/** Builds the continuation instruction when the attempt's visible answer degenerated. */
++export function resolveRepetitiveOutputRetryInstruction(params: {
++  aborted: boolean;
++  timedOut: boolean;
++  attempt: IncompleteTurnAttempt;
++}): string | null {
++  if (
++    params.aborted ||
++    params.timedOut ||
++    params.attempt.terminal.kind === "failed" ||
++    params.attempt.clientToolCalls ||
++    params.attempt.yieldDetected ||
++    params.attempt.didSendDeterministicApprovalPrompt ||
++    params.attempt.lastToolError ||
++    // Same replay-safety precondition as the other visible-answer retries.
++    params.attempt.replayMetadata.hadPotentialSideEffects ||
++    !isRepetitiveAssistantTurn(params.attempt)
++  ) {
++    return null;
++  }
++  return REPETITIVE_OUTPUT_RETRY_INSTRUCTION;
++}
++
++/**
++ * Arms one bounded continuation for a degenerate answer and reports whether the
++ * run should retry. An exhausted continuation falls through to the ordinary
++ * incomplete-turn resolution, which replaces the repetition with its notice.
++ */
++export function continueAfterRepetitiveOutput(input: {
++  runParams: { runId: string; sessionId: string };
++  attempt: IncompleteTurnAttempt;
++  retryState: EmbeddedRunTerminalRetryState;
++  terminalState: EmbeddedRunTerminalState;
++  activeErrorContext: { provider: string; model: string };
++  activateInternalPrompt: (prompt: string) => void;
++}): boolean {
++  const { outcome } = input.terminalState;
++  const instruction = resolveRepetitiveOutputRetryInstruction({
++    aborted: isEmbeddedRunTerminalAbort(outcome),
++    timedOut: isEmbeddedRunTerminalTimeout(outcome),
++    attempt: input.attempt,
++  });
++  if (!instruction) {
++    return false;
++  }
++  const { retryState } = input;
++  const context =
++    `runId=${input.runParams.runId} sessionId=${input.runParams.sessionId} ` +
++    `provider=${input.activeErrorContext.provider}/${input.activeErrorContext.model} ` +
++    `visibleChars=${joinAssistantTexts(input.attempt.assistantTexts).trim().length}`;
++  if (retryState.repetitiveOutputAttempts >= REPETITIVE_OUTPUT_RETRY_LIMIT) {
++    log.warn(
++      `repetitive assistant output continuations exhausted: ${context} ` +
++        `attempts=${retryState.repetitiveOutputAttempts}/${REPETITIVE_OUTPUT_RETRY_LIMIT} — surfacing incomplete-turn error`,
++    );
++    return false;
++  }
++  retryState.repetitiveOutputAttempts += 1;
++  input.activateInternalPrompt(instruction);
++  log.warn(
++    `repetitive assistant output detected: ${context} — retrying ` +
++      `${retryState.repetitiveOutputAttempts}/${REPETITIVE_OUTPUT_RETRY_LIMIT} with visible-answer continuation`,
++  );
++  return true;
++}
+\ No newline at end of file
+diff --git a/src/agents/embedded-agent-runner/run/terminal-resolution.repetitive-output.test.ts b/src/agents/embedded-agent-runner/run/terminal-resolution.repetitive-output.test.ts
+new file mode 100644
+index 000000000..f18646640
+--- /dev/null
++++ b/src/agents/embedded-agent-runner/run/terminal-resolution.repetitive-output.test.ts
+@@ -0,0 +1,152 @@
++import { beforeEach, describe, expect, it, vi } from "vitest";
++import {
++  createMockUsage,
++  makeEmbeddedRunnerAttempt,
++} from "../../test-helpers/embedded-agent-runner-e2e-fixtures.js";
++import { createEmbeddedRunContextRecoveryState } from "./context-recovery-state.js";
++import { resolveEmbeddedRunAttemptTerminalState } from "./terminal-outcome.js";
++import { resolveEmbeddedRunTerminal } from "./terminal-resolution.js";
++import { createEmbeddedRunTerminalRetryState } from "./terminal-retry-state.js";
++
++vi.mock("./auth-profile-success.js", () => ({
++  markEmbeddedRunAuthProfileSuccess: vi.fn(),
++  reportEmbeddedRunSuccessfulAuthBinding: vi.fn(),
++}));
++
++// The reported incident: a 251-character answer that was nothing but "!".
++const REPEATED = "!".repeat(251);
++const INCOMPLETE_TURN_TEXT = "⚠️ Agent couldn't generate a response. Please try again.";
++
++type TerminalInput = Parameters<typeof resolveEmbeddedRunTerminal>[0];
++
++function repetitiveAssistant() {
++  return {
++    role: "assistant" as const,
++    api: "openai-completions",
++    provider: "lobsterai-server",
++    model: "kimi-k2.6",
++    stopReason: "stop" as const,
++    timestamp: 1,
++    content: [{ type: "text" as const, text: REPEATED }],
++    usage: createMockUsage(85062, REPEATED.length),
++  };
++}
++
++function makeTerminalInput(
++  assistantTexts: string[],
++  overrides: Partial<TerminalInput> = {},
++): TerminalInput {
++  const assistant = repetitiveAssistant();
++  const attempt = makeEmbeddedRunnerAttempt({
++    assistantTexts,
++    lastAssistant: assistant,
++    currentAttemptAssistant: assistant,
++    replayMetadata: { hadPotentialSideEffects: false, replaySafe: true },
++    currentAttemptReplayMetadata: { hadPotentialSideEffects: false, replaySafe: true },
++  });
++  const profileStore = { version: 1, profiles: {} } as never;
++  return {
++    runParams: {
++      sessionId: "session:repetitive",
++      sessionKey: "agent:main:repetitive",
++      runId: "run:repetitive",
++      agentDir: "/tmp/openclaw-repetitive",
++      workspaceDir: "/tmp/openclaw-repetitive",
++    } as TerminalInput["runParams"],
++    retryState: createEmbeddedRunTerminalRetryState(),
++    attempt,
++    attemptAssistant: assistant,
++    activeErrorContext: { provider: "lobsterai-server", model: "kimi-k2.6" },
++    modelApi: "openai-completions",
++    executionContract: undefined,
++    terminalState: resolveEmbeddedRunAttemptTerminalState({ attempt, assistant }),
++    payloadsWithToolMedia: [{ text: assistantTexts.join("\n\n") }],
++    recoveredFinalAssistantPayloadsAfterPromptTimeout: undefined,
++    finalAssistantVisibleText: assistantTexts.join("\n\n"),
++    finalAssistantRawText: assistantTexts.join("\n\n"),
++    agentMeta: {} as never,
++    attemptToolSummary: undefined,
++    failureSignal: undefined,
++    maxReasoningOnlyRetryAttempts: 2,
++    maxEmptyResponseRetryAttempts: 1,
++    attemptCompactionCount: 0,
++    replayState: { hadPotentialSideEffects: false, replayInvalid: false },
++    activePromptPersisted: true,
++    activateInternalPrompt: vi.fn(),
++    setSuppressNextUserMessagePersistence: vi.fn(),
++    armPostCompactionGuard: vi.fn(),
++    readTerminalToolPresentation: () => undefined,
++    resolveReplayInvalid: () => false,
++    setTerminalLifecycleMeta: vi.fn(),
++    maybeMarkAuthProfileFailure: vi.fn(async () => undefined),
++    assistantProfileFailureReason: null,
++    startedAtMs: Date.now(),
++    provider: "lobsterai-server",
++    modelId: "kimi-k2.6",
++    modelTransportId: "kimi-k2.6",
++    modelTransportApi: "openai-completions",
++    requestTransportOverrides: "none",
++    authProfileId: undefined,
++    profileFailureStore: profileStore,
++    attemptAuthProfileStore: profileStore,
++    apiKeyInfo: null,
++    agentHarnessId: "builtin-openclaw",
++    settledTurnFinalizationOutcome: "not-attempted",
++    pluginHarnessOwnsTransport: false,
++    pluginHarnessOwnsAuthBootstrap: false,
++    reportedModelRef: { provider: "lobsterai-server", model: "kimi-k2.6" },
++    traceAttempts: [],
++    traceAttemptUsesFallback: () => false,
++    thinkLevel: "low",
++    contextRecoveryState: createEmbeddedRunContextRecoveryState(),
++    ...overrides,
++  };
++}
++
++describe("terminal resolution for a degenerate repetitive answer", () => {
++  beforeEach(() => vi.clearAllMocks());
++
++  it("continues a turn whose whole answer was one repeated character", async () => {
++    const input = makeTerminalInput([REPEATED]);
++
++    await expect(resolveEmbeddedRunTerminal(input)).resolves.toEqual({ action: "retry" });
++    expect(input.activateInternalPrompt).toHaveBeenCalledWith(
++      expect.stringContaining("long run of one repeated character"),
++    );
++    expect(input.retryState.repetitiveOutputAttempts).toBe(1);
++  });
++
++  it("replaces the repetition with the incomplete-turn notice once exhausted", async () => {
++    const retryState = createEmbeddedRunTerminalRetryState();
++    retryState.repetitiveOutputAttempts = 1;
++    const input = makeTerminalInput([REPEATED], { retryState });
++
++    const resolved = await resolveEmbeddedRunTerminal(input);
++
++    expect(resolved.action).toBe("complete");
++    if (resolved.action !== "complete") {
++      return;
++    }
++    expect(resolved.result.payloads?.[0]?.text).toBe(INCOMPLETE_TURN_TEXT);
++    expect(resolved.result.payloads?.[0]?.text).not.toContain("!");
++    expect(resolved.result.meta.error?.kind).toBe("incomplete_turn");
++    expect(input.activateInternalPrompt).not.toHaveBeenCalled();
++    expect(retryState.repetitiveOutputAttempts).toBe(1);
++  });
++
++  it("leaves a normal answer alone", async () => {
++    const answer = "钉钉群已成功创建！群成员 28 人（已排除通讯录中未找到的 2 人）。";
++    const input = makeTerminalInput([answer]);
++
++    const resolved = await resolveEmbeddedRunTerminal(input);
++
++    expect(resolved.action).toBe("complete");
++    if (resolved.action !== "complete") {
++      return;
++    }
++    expect(resolved.result.payloads?.[0]?.text).toBe(answer);
++    expect(resolved.result.meta.error).toBeUndefined();
++    expect(input.activateInternalPrompt).not.toHaveBeenCalled();
++    expect(input.retryState.repetitiveOutputAttempts).toBe(0);
++  });
++});
+\ No newline at end of file
+diff --git a/src/agents/embedded-agent-runner/run/terminal-resolution.ts b/src/agents/embedded-agent-runner/run/terminal-resolution.ts
+index 5f9068b40..82bea1440 100644
+--- a/src/agents/embedded-agent-runner/run/terminal-resolution.ts
++++ b/src/agents/embedded-agent-runner/run/terminal-resolution.ts
+@@ -44,6 +44,7 @@ import {
+ } from "./incomplete-turn-resolution.js";
+ import type { RunEmbeddedAgentInternalParams as TerminalRunParams } from "./internal-params.js";
+ import { continueAfterMalformedToolCall } from "./malformed-tool-call-recovery.js";
++import { continueAfterRepetitiveOutput } from "./repetitive-output-recovery.js";
+ import {
+   isEmbeddedRunTerminalAbort,
+   isEmbeddedRunTerminalInterrupted,
+@@ -268,6 +269,12 @@ export async function resolveEmbeddedRunTerminal(input: {
+   if (!settledTurnFinalizationAttempted && continueAfterMalformedToolCall(input)) {
+     return { action: "retry" };
+   }
++  // A degenerate answer is visible text that carries no information, so every
++  // non-visible guard above passed it through as a successful turn. Retry once;
++  // if it degenerates again, the incomplete-turn text below replaces it.
++  if (!settledTurnFinalizationAttempted && continueAfterRepetitiveOutput(input)) {
++    return { action: "retry" };
++  }
+   const emptyAssistantReplyIsSilent = shouldTreatEmptyAssistantReplyAsSilent({
+     allowEmptyAssistantReplyAsSilent: runParams.allowEmptyAssistantReplyAsSilent,
+     terminalReplyExpectation: runParams.terminalReplyExpectation,
+diff --git a/src/agents/embedded-agent-runner/run/terminal-retry-state.ts b/src/agents/embedded-agent-runner/run/terminal-retry-state.ts
+index 6a17218c9..67af455bd 100644
+--- a/src/agents/embedded-agent-runner/run/terminal-retry-state.ts
++++ b/src/agents/embedded-agent-runner/run/terminal-retry-state.ts
+@@ -22,6 +22,7 @@ export type EmbeddedRunTerminalRetryState = {
+   emptyResponseAttempts: number;
+   missingAssistantAttempts: number;
+   malformedToolCallAttempts: number;
++  repetitiveOutputAttempts: number;
+   compactionContinuationAttempts: number;
+   compactionContinuationInstruction: string | null;
+   beforeFinalizeRevisionAttempts: number;
+@@ -34,6 +35,7 @@ export function createEmbeddedRunTerminalRetryState(): EmbeddedRunTerminalRetryS
+     emptyResponseAttempts: 0,
+     missingAssistantAttempts: 0,
+     malformedToolCallAttempts: 0,
++    repetitiveOutputAttempts: 0,
+     compactionContinuationAttempts: 0,
+     compactionContinuationInstruction: null,
+     beforeFinalizeRevisionAttempts: 0,

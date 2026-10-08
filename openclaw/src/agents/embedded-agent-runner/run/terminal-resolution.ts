@@ -44,6 +44,7 @@ import {
 } from "./incomplete-turn-resolution.js";
 import type { RunEmbeddedAgentInternalParams as TerminalRunParams } from "./internal-params.js";
 import { continueAfterMalformedToolCall } from "./malformed-tool-call-recovery.js";
+import { continueAfterRepetitiveOutput } from "./repetitive-output-recovery.js";
 import {
   isEmbeddedRunTerminalAbort,
   isEmbeddedRunTerminalInterrupted,
@@ -266,6 +267,12 @@ export async function resolveEmbeddedRunTerminal(input: {
   const settledTurnFinalizationAttempted = input.settledTurnFinalizationOutcome !== "not-attempted";
   // A rejected provider tool call never ran, so it continues even after committed side effects.
   if (!settledTurnFinalizationAttempted && continueAfterMalformedToolCall(input)) {
+    return { action: "retry" };
+  }
+  // A degenerate answer is visible text that carries no information, so every
+  // non-visible guard above passed it through as a successful turn. Retry once;
+  // if it degenerates again, the incomplete-turn text below replaces it.
+  if (!settledTurnFinalizationAttempted && continueAfterRepetitiveOutput(input)) {
     return { action: "retry" };
   }
   const emptyAssistantReplyIsSilent = shouldTreatEmptyAssistantReplyAsSilent({

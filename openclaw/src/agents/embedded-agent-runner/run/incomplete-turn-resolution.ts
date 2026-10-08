@@ -22,6 +22,7 @@ import {
   joinAssistantTexts,
   type IncompleteTurnAttempt,
 } from "./incomplete-turn-classification.js";
+import { isRepetitiveAssistantTurn } from "./repetitive-output-recovery.js";
 import type { EmbeddedRunAttemptResult } from "./types.js";
 
 type SilentToolResultAttempt = Pick<
@@ -81,9 +82,15 @@ export function resolveIncompleteTurnPayloadText(params: {
     !assistantState.visibleText.length &&
     !hasTerminalOutput &&
     Boolean(assistant && hasOnlyAssistantReasoningContent(assistant));
+  // A degenerate answer is visible text, so it is neither "incomplete-terminal"
+  // nor "thinking only"; without this the guards below treat it as a real answer.
+  const repetitiveVisibleOutput = isRepetitiveAssistantTurn(params.attempt);
 
   if (
-    (params.payloadCount !== 0 && !incompleteTerminalAssistant && !thinkingOnlyTerminal) ||
+    (params.payloadCount !== 0 &&
+      !incompleteTerminalAssistant &&
+      !thinkingOnlyTerminal &&
+      !repetitiveVisibleOutput) ||
     (params.aborted && params.externalAbort) ||
     params.timedOut ||
     params.attempt.clientToolCalls ||
@@ -122,6 +129,7 @@ export function resolveIncompleteTurnPayloadText(params: {
     !reasoningOnlyAssistant &&
     !thinkingOnlyTerminal &&
     !emptyResponseAssistant &&
+    !repetitiveVisibleOutput &&
     stopReason !== "error"
   ) {
     return null;

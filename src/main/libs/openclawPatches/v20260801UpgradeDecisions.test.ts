@@ -62,6 +62,7 @@ const RETAINED_PATCHES = [
   'openclaw-provider-auth-warm-cooperative-exit.patch',
   'openclaw-provider-fetch-transient-retry.patch',
   'openclaw-read-binary-guard.patch',
+  'openclaw-repetitive-output-recovery.patch',
   'openclaw-run-failure-detail.patch',
   'openclaw-safe-error-metadata.patch',
   'openclaw-session-goal-rpc.patch',
