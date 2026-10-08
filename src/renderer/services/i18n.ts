@@ -1228,6 +1228,10 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
       '常见原因是安装过程被安全软件拦截或中途退出。可先尝试一键修复（会从安装包残留资源自动恢复运行时）；若修复无效，请将安装目录加入安全软件信任区后，重新下载安装包覆盖安装。聊天记录、模型配置与工作区文件不会丢失。',
     coworkOpenClawErrorShort: '网关启动失败',
     coworkOpenClawErrorDefer: '稍后处理',
+    // 非阻断的启动提示（引擎可用，旁边某一步失败了），与上面的全屏失败弹窗区分开。
+    coworkEngineWarningLegacySessionMigration:
+      '部分旧版会话未能迁移，旧会话可能不会出现在列表中；新会话和现有功能不受影响。',
+    coworkEngineWarningDismiss: '知道了',
     openClawMaintenanceTitle: '运行维护',
     openClawRepairGatewayStateTitle: '修复启动问题',
     openClawRepairGatewayStateDesc: '备份并重建 NextWork 配置，然后重新启动网关。',
@@ -5296,6 +5300,10 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
       'This usually happens when security software blocks the installer or it exits early. Try Quick Repair first — it restores the runtime from leftover installer resources. If that fails, add the install directory to your security software allowlist, then download the installer again and reinstall. Chats, model settings, and workspace files are preserved.',
     coworkOpenClawErrorShort: 'Gateway failed to start',
     coworkOpenClawErrorDefer: 'Later',
+    // Non-blocking startup notice (the gateway is up; a step beside it failed).
+    coworkEngineWarningLegacySessionMigration:
+      'Some older conversations could not be migrated and may not appear in the session list. New chats and everything else work as usual.',
+    coworkEngineWarningDismiss: 'Got it',
     openClawMaintenanceTitle: 'Maintenance',
     openClawRepairGatewayStateTitle: 'Repair Startup Issues',
     openClawRepairGatewayStateDesc:

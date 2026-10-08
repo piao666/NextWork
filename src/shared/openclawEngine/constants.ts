@@ -54,6 +54,26 @@ export const OpenClawEngineErrorCode = {
 export type OpenClawEngineErrorCode =
   typeof OpenClawEngineErrorCode[keyof typeof OpenClawEngineErrorCode];
 
+/**
+ * Non-blocking startup notices, carried on OpenClawEngineStatus.warning. These
+ * describe work that failed without making the gateway unusable — the renderer
+ * shows them as a dismissible banner, never as the full-screen error overlay.
+ * They are format-stable codes (not user-facing text) so the renderer owns the
+ * wording in both languages; the raw diagnostic stays in the main log.
+ */
+export const OpenClawEngineWarningCode = {
+  /**
+   * 1.0-era `sessions.json` stores could not be imported into the 8.1 SQLite
+   * session store. Only the old conversations are affected — they may not show
+   * up in the session list. The engine, models, cron, channels and skills do
+   * not depend on that data, so startup continues.
+   */
+  LegacySessionMigrationFailed: 'legacy_session_migration_failed',
+} as const;
+
+export type OpenClawEngineWarningCode =
+  typeof OpenClawEngineWarningCode[keyof typeof OpenClawEngineWarningCode];
+
 export const OpenClawGatewayFailureKind = {
   HeapOutOfMemory: 'heap_out_of_memory',
 } as const;

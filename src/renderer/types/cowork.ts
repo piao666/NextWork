@@ -284,6 +284,13 @@ export interface OpenClawEngineStatus {
   gatewayPort?: number | null;
   gatewayHttpUrl?: string | null;
   canRetry: boolean;
+  /**
+   * Non-blocking startup notice: the gateway is usable, but part of the
+   * startup work failed (an OpenClawEngineWarningCode value). Shown as a
+   * dismissible banner — never as the full-screen failure overlay, which is
+   * reserved for `phase: 'error'`.
+   */
+  warning?: string;
 }
 
 export interface OpenClawGatewayRepairResult {

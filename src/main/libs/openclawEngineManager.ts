@@ -10,6 +10,7 @@ import path from 'path';
 import {
   OpenClawEngineErrorCode,
   OpenClawEnginePhase,
+  OpenClawEngineWarningCode,
   OpenClawGatewayFailureKind,
   type OpenClawGatewayFailureSnapshot,
 } from '../../shared/openclawEngine/constants';
@@ -125,6 +126,11 @@ export interface OpenClawEngineStatus {
   gatewayPort?: number | null;
   gatewayHttpUrl?: string | null;
   canRetry: boolean;
+  // Non-blocking startup notice: the gateway is (or will be) usable, but part
+  // of the startup work did not succeed. Carried on every status the manager
+  // emits while set, so the renderer can show a dismissible banner instead of
+  // the full-screen failure overlay that a `phase: 'error'` would raise.
+  warning?: string;
 }
 
 export interface OpenClawGatewayConnectionInfo {
@@ -465,6 +471,10 @@ export class OpenClawEngineManager extends EventEmitter {
   private readonly abandonedRestartStops = new WeakSet<object>();
   private gatewayGeneration = 0;
   private lastGatewayFailure: OpenClawGatewayFailureSnapshot | null = null;
+  // Set when a startup step failed in a way that must not block the gateway
+  // (see the legacy session migration call in doStartGateway). Reset at the
+  // start of every startGateway so a later successful boot stops reporting it.
+  private gatewayStartupWarning: string | null = null;
   private gatewayRestartTimer: NodeJS.Timeout | null = null;
   private gatewayRestartWait: { promise: Promise<boolean>; resolve: (retry: boolean) => void } | null = null;
   private gatewayRestartAttempt = 0;
@@ -1156,6 +1166,9 @@ export class OpenClawEngineManager extends EventEmitter {
 
   private async doStartGateway(): Promise<OpenClawEngineStatus> {
     this.shutdownRequested = false;
+    // Every boot re-evaluates its own non-blocking startup warnings: a
+    // migration that failed once must stop reporting as soon as it succeeds.
+    this.gatewayStartupWarning = null;
     const t0 = Date.now();
     const elapsed = () => `${Date.now() - t0}ms`;
 
@@ -1505,16 +1518,30 @@ export class OpenClawEngineManager extends EventEmitter {
     });
     if (this.shutdownRequested) return this.getStatus();
     if (legacySessionMigration.status === 'failed') {
-      this.setStatus({
-        phase: 'error',
-        version: runtime.version,
-        message: legacySessionMigration.error,
-        canRetry: true,
-      });
-      return this.getStatus();
+      // Data movement, not engine health. The doctor imports 1.0-era
+      // `sessions.json` stores into the 8.1 SQLite session store; when it fails
+      // the only loss is that the old conversations may not appear in the
+      // session list. The engine, models, cron, channels and skills do not
+      // depend on that data, so a failure here must never keep the gateway from
+      // starting — 2026-10-08: this branch used to setStatus(phase:'error') and
+      // return before the fork, which made one failed import render the whole
+      // app unusable on *every* launch, and the overlay's recommended "Quick
+      // Repair" (back up and rebuild openclaw.json) cannot address it at all —
+      // it just re-runs the same doomed import. The sibling migrations (legacy
+      // cron, legacy home adoption) already fail soft; this one now matches.
+      // The full doctor stderr/stdout tail is logged by
+      // migrateLegacySessionStorageWithDoctor above.
+      this.gatewayStartupWarning = OpenClawEngineWarningCode.LegacySessionMigrationFailed;
+      console.warn(
+        '[OpenClaw] Legacy session migration failed; continuing gateway startup.'
+        + ` error=${legacySessionMigration.error ?? 'unknown'}`,
+      );
     }
     if (legacySessionMigration.status === 'skipped'
       && legacySessionMigration.reason === 'missing-openclaw-cli') {
+      // Not a data problem: the engine runtime itself is incomplete, so the
+      // gateway could not run whatever we did here. Keep blocking, and keep the
+      // runtime-missing wording so the overlay offers the right fix.
       this.setStatus({
         phase: 'error',
         version: runtime.version,
@@ -2874,6 +2901,10 @@ export class OpenClawEngineManager extends EventEmitter {
     this.status = {
       ...next,
       message: next.message ? next.message.slice(0, 500) : undefined,
+      // A startup warning is recorded while the engine is still starting, and
+      // the `phase: 'running'` write that follows would otherwise drop it
+      // before the renderer can show the banner.
+      warning: next.warning ?? this.gatewayStartupWarning ?? undefined,
     };
     this.emit('status', this.getStatus());
   }

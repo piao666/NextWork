@@ -23,6 +23,7 @@ import ForceExitDialog from './components/commandDispatcher/ForceExitDialog';
 import { CoworkView } from './components/cowork';
 import { CoworkShortcutDirection, CoworkUiEvent } from './components/cowork/constants';
 import EngineFailureOverlay from './components/cowork/EngineFailureOverlay';
+import EngineStartupWarningNotice from './components/cowork/EngineStartupWarningNotice';
 import { useEnterpriseLogo } from './components/EnterpriseLogo';
 import LibraryView from './components/library/LibraryView';
 import { LoginView } from './components/login';
@@ -1999,6 +2000,11 @@ if (ENABLE_OFFICIAL_FIRST_RUN_WELCOME && privacyAgreed === false) {
         // tour runs, so the dialog comes back the moment the tour closes.
         suspended={isOverlayActive || showLoginView}
       />
+
+      {/* Non-blocking counterpart to the overlay above: the gateway is up, some
+          startup step beside it failed. Same suspension rules so it never
+          stacks on top of the onboarding tour or the login view. */}
+      <EngineStartupWarningNotice suspended={isOverlayActive || showLoginView} />
 
       {/* 设置窗口显示在所有主内容之上，但不影响主界面的交互 */}
       {showSettings && (
