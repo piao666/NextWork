@@ -143,6 +143,15 @@ export const CoworkForkMode = {
   None: 'none',
   Conversation: 'conversation',
   Worktree: 'worktree',
+  /**
+   * 会话交接（长会话「换车」）：不复制源会话历史、不继承 ForkCompactionSummary，
+   * 只把连续性胶囊（精华）整行复制过去。
+   *
+   * 与 Conversation 的两点关键差别（都不能靠传参绕开，见 coworkStore.forkSession）：
+   * ① Conversation 必然全量复制源历史；② contextMessages 传空数组时会回退扫描
+   * 源会话最近的压缩摘要并继承（getForkContextMessages）——语义正好相反。
+   */
+  CapsuleOnly: 'capsule-only',
 } as const;
 export type CoworkForkMode = typeof CoworkForkMode[keyof typeof CoworkForkMode];
 

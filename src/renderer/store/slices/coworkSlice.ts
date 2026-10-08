@@ -112,6 +112,16 @@ interface CoworkState {
   compactingSessionIds: string[];
   contextMaintenanceSessionIds: string[];
   notifiedCompactionBySessionId: Record<string, number>;
+  /**
+   * Keyed by sessionId，待用户处理的「开新对话」建议（压缩后占用仍偏高）。
+   * 值为触发这次建议的 compactionCount —— 两个按钮都要带着它去写 handled。
+   */
+  sessionHandoffBySessionId: Record<string, { compactionCount: number }>;
+  /**
+   * Keyed by sessionId，已经处理过的 compactionCount。同一次压缩不重复弹卡；
+   * 引擎再次压缩使 count 递增后重新具备提示资格。启动时从 localStorage 回填。
+   */
+  sessionHandoffHandledBySessionId: Record<string, number>;
   messageRailIndexBySessionId: Record<string, CoworkMessageRailIndexItem[]>;
   messageRailIndexLoadingBySessionId: Record<string, boolean>;
   remoteManaged: boolean;
@@ -154,6 +164,8 @@ const initialState: CoworkState = {
   compactingSessionIds: [],
   contextMaintenanceSessionIds: [],
   notifiedCompactionBySessionId: {},
+  sessionHandoffBySessionId: {},
+  sessionHandoffHandledBySessionId: {},
   messageRailIndexBySessionId: {},
   messageRailIndexLoadingBySessionId: {},
   remoteManaged: false,
@@ -1327,6 +1339,29 @@ const coworkSlice = createSlice({
       state.notifiedCompactionBySessionId[action.payload.sessionId] = action.payload.compactionCount;
     },
 
+    /** 压缩后占用仍偏高，出「开新对话」卡片。 */
+    suggestSessionHandoff(state, action: PayloadAction<{ sessionId: string; compactionCount: number }>) {
+      state.sessionHandoffBySessionId[action.payload.sessionId] = {
+        compactionCount: action.payload.compactionCount,
+      };
+    },
+
+    /**
+     * 用户处理了卡片（同意或拒绝都算）：卡片关掉，并记下处理到哪次压缩。
+     * 持久化不在这里做 —— slice 只改内存态，落盘由 coworkService 统一负责，
+     * 保持 reducer 纯函数。
+     */
+    dismissSessionHandoff(state, action: PayloadAction<{ sessionId: string; compactionCount: number }>) {
+      const { sessionId, compactionCount } = action.payload;
+      delete state.sessionHandoffBySessionId[sessionId];
+      state.sessionHandoffHandledBySessionId[sessionId] = compactionCount;
+    },
+
+    /** 启动时从 localStorage 回填「已处理」表。 */
+    setSessionHandoffHandled(state, action: PayloadAction<Record<string, number>>) {
+      state.sessionHandoffHandledBySessionId = action.payload;
+    },
+
     setRemoteManaged(state, action: PayloadAction<boolean>) {
       state.remoteManaged = action.payload;
     },
@@ -1646,6 +1681,9 @@ export const {
   setContextCompacting,
   setContextMaintenance,
   markCompactionNotified,
+  suggestSessionHandoff,
+  dismissSessionHandoff,
+  setSessionHandoffHandled,
   setRemoteManaged,
   updateSessionPinned,
   updateSessionTitle,

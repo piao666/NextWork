@@ -46,6 +46,7 @@ import {
   deleteSession as deleteSessionAction,
   deleteSessions as deleteSessionsAction,
   dequeuePendingPermission,
+  dismissSessionHandoff,
   enqueuePendingPermission,
   finishSessionNavigation as finishSessionNavigationAction,
   markCompactionNotified,
@@ -63,11 +64,13 @@ import {
   setMessageRailIndexLoading,
   setMessageWindow,
   setRemoteManaged,
+  setSessionHandoffHandled,
   setSessionInputLocked,
   setSessions,
   setStreaming,
   settleBtwEntry,
   settleOptimisticUserMessage,
+  suggestSessionHandoff,
   updateCurrentSessionModelOverride,
   updateMessageContent,
   updateSessionCwd,
@@ -112,6 +115,10 @@ import {
   isManualModelSelectionForSession,
 } from './modelModePreference';
 import { reportOnboardingAction } from './onboardingAnalytics';
+import {
+  readSessionHandoffHandledMap,
+  writeSessionHandoffHandled,
+} from './sessionHandoffPreference';
 
 const STREAM_ERROR_DUPLICATE_WINDOW_MS = 10_000;
 const ASSISTANT_PRESENTATION_MIN_TOTAL_CHARS = 80;
@@ -169,6 +176,15 @@ const hasRecentMatchingErrorMessage = (
 
 const CONTEXT_USAGE_REFRESH_DELAY_MS = 800;
 const FINAL_CONTEXT_USAGE_REFRESH_DELAYS_MS = [800, 2500, 6000, 12000] as const;
+/**
+ * 「压缩后占用仍偏高 → 建议开新对话（继承胶囊精华）」的触发阈值（百分比，0-100）。
+ *
+ * 取自现有 warning 线（引擎侧 `resolveContextUsageStatus` 用 ≥70 判 warning）前一步，
+ * 给用户一步提前量从容换车，而不是等卡死了才动。做成常量便于一处校准：
+ * 第一个真实长会话跑完若发现压缩后普遍降到 20% 以下、这里从不命中，
+ * 就该改成按 usedTokens 绝对值判定（见 plan 里的「需要实测校准的点」）。
+ */
+const SESSION_HANDOFF_PERCENT_THRESHOLD = 60;
 const CONTEXT_USAGE_AUTO_SUPPRESSION_MS = 5 * 60 * 1000;
 const CONTEXT_USAGE_REFRESH_BACKOFF_MS = 30_000;
 const MANUAL_CONTEXT_COMPACTION_WATCHDOG_MS = 130_000;
@@ -208,6 +224,16 @@ class CoworkService {
   private contextUsageAutoSuppressedUntilBySessionId = new Map<string, number>();
   private contextUsageBackoffUntil = new Map<string, number>();
   private contextCompactionWatchdogs = new Map<string, ReturnType<typeof setTimeout>>();
+  /**
+   * Keyed by sessionId：刚压完、还没拿到准确占用的那次 compactionCount。
+   *
+   * 为什么需要「等下一次」：压缩完成事件到达时引擎上报的用量还是压缩前的读数
+   * （真实指标要等引擎侧 1500ms 二次刷新回写，见 openclawRuntimeAdapter 里
+   * handleAgentCompactionEvent 之后的 refreshAndEmitContextUsage）。此刻读 percent
+   * 必然偏高、会把每一次压缩都判成「仍很高」。所以这里只记下次数，
+   * 下一次 handleContextUsageUpdate 到达时消费掉它再判定。
+   */
+  private pendingHandoffCompactionBySessionId = new Map<string, number>();
   /**
    * 每条会话最后一次收到真实流事件（activity / message / delta / complete）的
    * 时刻。用来区分「真的还在跑」和「引擎以为还在跑、其实早就没动静」的僵尸
@@ -414,6 +440,11 @@ class CoworkService {
 
   async init(): Promise<void> {
     if (this.initialized) return;
+
+    // 「开新对话」卡片的已处理记录从 localStorage 回填。必须早于
+    // setupStreamListeners：首屏那批 usage 更新若赶在回填之前到达，会把
+    // 已经处理过的会话重新判成「没处理过」而重复弹卡。
+    store.dispatch(setSessionHandoffHandled(readSessionHandoffHandledMap()));
 
     // Attach listeners before reads so a slow initial snapshot cannot miss
     // real-time events. Each snapshot is isolated and bounded: the Cowork view
@@ -993,19 +1024,58 @@ class CoworkService {
     const nextCount = usage.compactionCount;
     const previousCount = previous?.compactionCount;
     const alreadyNotified = state.notifiedCompactionBySessionId[usage.sessionId] ?? 0;
-    if (
-      notifyCompaction &&
-      typeof nextCount === 'number' &&
-      nextCount > 0 &&
-      typeof previousCount === 'number' &&
-      nextCount > previousCount &&
-      nextCount > alreadyNotified
-    ) {
+    const justCompacted = notifyCompaction
+      && typeof nextCount === 'number'
+      && nextCount > 0
+      && typeof previousCount === 'number'
+      && nextCount > previousCount
+      && nextCount > alreadyNotified;
+
+    // 顺序不能反：先消费「上一次留下的 pending」（那才是压缩**之后**的准确读数），
+    // 再为本次刚压完的压缩记下新的 pending。反过来的话，判定会当场读到压缩前
+    // 的读数 —— 它必然偏高，于是每一次压缩都会被判成「仍然很高」。
+    this.evaluateSessionHandoff(usage);
+
+    if (justCompacted) {
       store.dispatch(markCompactionNotified({
         sessionId: usage.sessionId,
         compactionCount: nextCount,
       }));
+      // 只记下次数，等下一次刷新（含引擎侧 1500ms 二次刷新）再判定要不要换车。
+      this.pendingHandoffCompactionBySessionId.set(usage.sessionId, nextCount);
     }
+  }
+
+  /**
+   * 压缩后占用仍偏高 → 出「开新对话」卡片。
+   *
+   * 调用点刻意放在 handleContextUsageUpdate 里而不是压缩事件里：这样消费的是
+   * 「下一次」刷新的读数，也就是引擎侧二次刷新后的准确值（原因见
+   * pendingHandoffCompactionBySessionId 的注释）。没有 pending 的更新直接返回。
+   */
+  private evaluateSessionHandoff(usage: CoworkContextUsage): void {
+    const pendingCount = this.pendingHandoffCompactionBySessionId.get(usage.sessionId);
+    if (typeof pendingCount !== 'number') return;
+    // 消费即删：只认紧随压缩完成之后的那一次更新，避免 pending 挂到很久以后的
+    // 某次手动刷新上（那时 percent 早就不是压缩后的读数，判定会失真）。
+    this.pendingHandoffCompactionBySessionId.delete(usage.sessionId);
+
+    if (typeof usage.percent !== 'number' || usage.percent < SESSION_HANDOFF_PERCENT_THRESHOLD) {
+      return;
+    }
+
+    // 同一次压缩已被用户处理过（点了「开新对话」或「不用了」）就不再弹。
+    const handledCount = store.getState().cowork.sessionHandoffHandledBySessionId[usage.sessionId] ?? 0;
+    if (handledCount >= pendingCount) return;
+
+    console.log(
+      `[SessionHandoff] suggesting a capsule-only handoff for session ${usage.sessionId} `
+      + `(percent=${usage.percent}, compactionCount=${pendingCount})`,
+    );
+    store.dispatch(suggestSessionHandoff({
+      sessionId: usage.sessionId,
+      compactionCount: pendingCount,
+    }));
   }
 
   private suppressAutomaticContextUsage(sessionId: string): void {
@@ -1200,6 +1270,8 @@ class CoworkService {
     this.contextUsageInFlightBySessionId.clear();
     this.contextUsageAutoSuppressedUntilBySessionId.clear();
     this.contextUsageBackoffUntil.clear();
+    // 换车判定的半成品状态跟着一起丢：跨会话重放一次旧 pending 会误判。
+    this.pendingHandoffCompactionBySessionId.clear();
     this.btwAbortRunIds.clear();
     this.assistantPresentationStreams.forEach(entry => entry.typewriter.stop());
     this.assistantPresentationStreams.clear();
@@ -2221,15 +2293,24 @@ class CoworkService {
       return { session: null, error: 'Cowork fork API is unavailable' };
     }
 
-    console.log(`[CoworkFork] requesting a local conversation fork for session ${options.sessionId}`);
+    const handoff = options.handoff === true;
+    console.log(
+      handoff
+        ? `[SessionHandoff] requesting a capsule-only handoff session for session ${options.sessionId}`
+        : `[CoworkFork] requesting a local conversation fork for session ${options.sessionId}`,
+    );
     try {
       const result = await cowork.forkSession(options);
       if (result.success && result.session) {
         store.dispatch(addSession(result.session));
         this.setCurrentSessionStreaming(result.session.id, false, 'fork_session_created');
-        console.log(`[CoworkFork] renderer received forked session ${result.session.id} successfully`);
+        console.log(
+          handoff
+            ? `[SessionHandoff] renderer received handoff session ${result.session.id} successfully`
+            : `[CoworkFork] renderer received forked session ${result.session.id} successfully`,
+        );
         window.dispatchEvent(new CustomEvent('app:showToast', {
-          detail: i18nService.t('coworkForkCreated'),
+          detail: i18nService.t(handoff ? 'coworkSessionHandoffCreated' : 'coworkForkCreated'),
         }));
         return { session: result.session };
       }
@@ -2244,6 +2325,33 @@ class CoworkService {
       console.error('[CoworkFork] renderer fork request failed:', error);
       return { session: null, error: message };
     }
+  }
+
+  /**
+   * 处理「开新对话」卡片（长会话换车）。
+   *
+   * 用户要求「不管同意不同意都要关闭选择」：两个分支都会 dismiss + 落盘，
+   * 差别只在 accepted 为真时多创建一次交接会话并切过去。
+   *
+   * 唯一例外：accepted 为真但 fork **失败**（典型原因是源会话此刻仍在跑，
+   * 引擎拒绝 fork）时**不关闭卡片** —— 用户并没有做出有效选择，关掉就再也点不到；
+   * forkSession 内部已 toast，这里保留卡片让用户稍后重试。
+   */
+  async handleSessionHandoff(options: {
+    sessionId: string;
+    compactionCount: number;
+    accepted: boolean;
+  }): Promise<void> {
+    const { sessionId, compactionCount, accepted } = options;
+
+    if (accepted) {
+      const result = await this.forkSession({ sessionId, handoff: true });
+      if (!result.session) return;
+      await this.loadSession(result.session.id);
+    }
+
+    store.dispatch(dismissSessionHandoff({ sessionId, compactionCount }));
+    writeSessionHandoffHandled(sessionId, compactionCount);
   }
 
   async exportSessionResultImage(options: {

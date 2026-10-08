@@ -13235,6 +13235,11 @@ if (sessionAgentId !== 'main') {
         sessionId: string;
         forkedFromMessageId?: string | null;
         title?: string;
+        /**
+         * 交接模式（长会话「换车」）：只把连续性胶囊的精华带到新会话，
+         * 不复制源历史、不继承 ForkCompactionSummary。
+         */
+        handoff?: boolean;
       },
     ) => {
       try {
@@ -13261,14 +13266,19 @@ if (sessionAgentId !== 'main') {
         }
 
         const forkedFromMessageId = options?.forkedFromMessageId?.trim() || null;
+        const handoff = options?.handoff === true;
         const forkedFromTimestamp = forkedFromMessageId
           ? coworkStoreInstance.getMessageTimestamp(sessionId, forkedFromMessageId)
           : null;
         const forkContextMessages: CoworkForkContextMessage[] = [];
-        const compactionSummary = await runtime.getForkCompactionSummary(
-          sessionId,
-          forkedFromTimestamp ?? undefined,
-        );
+        // 交接模式刻意跳过压缩摘要桥：精华由胶囊（copyContinuityCapsuleToFork）带过去，
+        // 再挂一份摘要就等于把源会话的老上下文又搬回来了。
+        const compactionSummary = handoff
+          ? null
+          : await runtime.getForkCompactionSummary(
+            sessionId,
+            forkedFromTimestamp ?? undefined,
+          );
         if (compactionSummary) {
           forkContextMessages.push({
             content: compactionSummary.summary,
@@ -13287,15 +13297,25 @@ if (sessionAgentId !== 'main') {
           console.log(`[CoworkFork] attached a compaction summary bridge from source session ${sessionId}`);
         }
 
-        console.log(`[CoworkFork] creating a local conversation fork from session ${sessionId}`);
+        if (handoff) {
+          // 交接模式统一用 [SessionHandoff] 前缀：真机取证时 `grep SessionHandoff`
+          // 能把渲染侧判定 → IPC → store 三层串成一条链。
+          console.log(`[SessionHandoff] creating a capsule-only handoff session from session ${sessionId}`);
+        } else {
+          console.log(`[CoworkFork] creating a local conversation fork from session ${sessionId}`);
+        }
         const session = coworkStoreInstance.forkSession({
           sourceSessionId: sessionId,
-          forkMode: CoworkForkMode.Conversation,
+          forkMode: handoff ? CoworkForkMode.CapsuleOnly : CoworkForkMode.Conversation,
           forkedFromMessageId,
           title: options?.title,
           contextMessages: forkContextMessages,
         });
-        console.log(`[CoworkFork] created local conversation fork ${session.id} successfully`);
+        console.log(
+          handoff
+            ? `[SessionHandoff] created handoff session ${session.id} (capsule-only, ${session.messages.length} messages)`
+            : `[CoworkFork] created local conversation fork ${session.id} successfully`,
+        );
         return { success: true, session };
       } catch (error) {
         console.error('[CoworkFork] failed to fork session:', error);

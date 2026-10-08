@@ -517,6 +517,58 @@ test('forkSession copies the source continuity capsule to the forked session', (
   expect(capsule?.currentObjective).toBe('Keep context after compaction.');
 });
 
+test('forkSession in capsule-only mode carries the capsule but no history', () => {
+  const source = store.createSession('Week-long task', '/tmp');
+  insertMessage('msg-handoff-1', source.id, 'user', 'first ask', null, 1, 1000);
+  insertMessage('msg-handoff-2', source.id, 'assistant', 'first answer', null, 2, 2000);
+  // 源会话自己带一条隐藏压缩桥：交接模式**不许**把它继承过去
+  // （这正是「传空 contextMessages 反而会带过来」的那条回退路径）。
+  insertMessage(
+    'msg-handoff-summary',
+    source.id,
+    'system',
+    'Old compacted context that must not follow the handoff.',
+    JSON.stringify({ hidden: true, kind: CoworkSystemMessageKind.ForkCompactionSummary }),
+    3,
+    3000,
+  );
+  store.upsertContinuityCapsule(source.id, {
+    version: 1,
+    sessionId: source.id,
+    revision: 4,
+    updatedAt: 3000,
+    lastSource: ContinuityCapsuleSource.PostRun,
+    lastCompactedAt: 3000,
+    currentObjective: 'Finish the week-long migration.',
+    userConstraints: [],
+    decisions: ['Keep the capsule bridge.'],
+    recentActions: [],
+    touchedFiles: [],
+    keySymbols: [],
+    verification: [],
+    nextSteps: ['Start the new task.'],
+    recentFailures: [],
+    activeCapabilities: [],
+    openQuestions: [],
+  });
+
+  const forked = store.forkSession({
+    sourceSessionId: source.id,
+    forkMode: CoworkForkMode.CapsuleOnly,
+  });
+
+  // 历史与压缩桥一律不带：新任务只有胶囊。
+  expect(forked.messages).toHaveLength(0);
+  expect(forked.title).toBe('Week-long task（续）');
+  expect(forked.forkMode).toBe(CoworkForkMode.CapsuleOnly);
+
+  // 精华随胶囊过去，且 lastCompactedAt 保留 —— 新任务首轮注入胶囊的放行依据。
+  const capsule = store.getContinuityCapsule(forked.id);
+  expect(capsule?.currentObjective).toBe('Finish the week-long migration.');
+  expect(capsule?.lastCompactedAt).toBe(3000);
+  expect(capsule?.lastSource).toBe(ContinuityCapsuleSource.Fork);
+});
+
 test('main agent lists legacy sessions with null agent id', () => {
   insertSession('legacy-main', null);
   insertSession('empty-main', '');

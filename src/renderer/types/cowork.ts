@@ -371,6 +371,11 @@ export interface CoworkForkSessionOptions {
   sessionId: string;
   forkedFromMessageId?: string | null;
   title?: string;
+  /**
+   * 交接模式（长会话「换车」）：新会话只继承连续性胶囊的精华，
+   * 不复制源历史、不继承 ForkCompactionSummary。
+   */
+  handoff?: boolean;
 }
 
 // Subagent session summary for sidebar display

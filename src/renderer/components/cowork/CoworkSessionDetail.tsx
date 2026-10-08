@@ -196,6 +196,7 @@ import {
   type CoworkTextExportFormat as CoworkTextExportFormatValue,
   mergeCoworkTextExportMessages,
 } from './sessionExport';
+import SessionHandoffCard from './SessionHandoffCard';
 import SubagentTurnLinks from './SubagentTurnLinks';
 import UserMessageContent from './UserMessageContent';
 import UserMessageItem from './UserMessageItem';
@@ -1409,6 +1410,11 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const isContextMaintenance = useSelector((state: RootState) =>
     currentSession?.id ? state.cowork.contextMaintenanceSessionIds.includes(currentSession.id) : false
   );
+  // 「压缩后占用仍偏高 → 建议开新任务」卡片。判定与去重都在 coworkService 里，
+  // 这里只读结果（切到新任务后 id 变了，卡片自然消失）。
+  const sessionHandoff = useSelector((state: RootState) =>
+    currentSession?.id ? state.cowork.sessionHandoffBySessionId[currentSession.id] : undefined
+  );
   const isContextBusy = isContextCompacting || isContextMaintenance;
   const hasRunningSubagents = subagents.some(subagent => subagent.status === 'running');
   // OpenClaw can complete the parent session after sessions_yield while a
@@ -1424,6 +1430,8 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const userDetachedFromBottomRef = useRef(false);
   const [isLoadingMoreMessages, setIsLoadingMoreMessages] = useState(false);
   const [showCompactConfirm, setShowCompactConfirm] = useState(false);
+  /** 「开启新任务」正在创建中：两个按钮一起禁用，避免连点造出两个新任务。 */
+  const [isSessionHandoffBusy, setIsSessionHandoffBusy] = useState(false);
   const [selectedTextAction, setSelectedTextAction] = useState<{
     text: string;
     sourceMessageId: string;
@@ -1806,6 +1814,35 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       forkedFromMessageId: messageId,
     });
   }, [currentSession?.id, currentSession?.status, isStreaming]);
+
+  const handleAcceptSessionHandoff = useCallback(() => {
+    if (!currentSession?.id || !sessionHandoff) return;
+    // 与「从此处分叉」同一道前置闸：源任务还在跑时引擎会拒绝 fork。
+    // 这里提前拦下并给出专门文案 —— 卡片**不关**，用户等任务结束还能再点。
+    if (isStreaming || currentSession.status === CoworkSessionStatusValue.Running) {
+      window.dispatchEvent(new CustomEvent('app:showToast', {
+        detail: i18nService.t('coworkSessionHandoffRunningBlocked'),
+      }));
+      return;
+    }
+    setIsSessionHandoffBusy(true);
+    void coworkService
+      .handleSessionHandoff({
+        sessionId: currentSession.id,
+        compactionCount: sessionHandoff.compactionCount,
+        accepted: true,
+      })
+      .finally(() => setIsSessionHandoffBusy(false));
+  }, [currentSession?.id, currentSession?.status, isStreaming, sessionHandoff]);
+
+  const handleDeclineSessionHandoff = useCallback(() => {
+    if (!currentSession?.id || !sessionHandoff) return;
+    void coworkService.handleSessionHandoff({
+      sessionId: currentSession.id,
+      compactionCount: sessionHandoff.compactionCount,
+      accepted: false,
+    });
+  }, [currentSession?.id, sessionHandoff]);
 
   const handleConfirmPlan = useCallback(async (messageId: string) => {
     if (!currentSession?.id || !latestProposedPlan || latestProposedPlan.messageId !== messageId) return;
@@ -6076,6 +6113,13 @@ if (isAgentBrowserPreviewTabOpen) {
                 />
               </div>
             </div>
+          )}
+          {sessionHandoff && (
+            <SessionHandoffCard
+              onAccept={handleAcceptSessionHandoff}
+              onDecline={handleDeclineSessionHandoff}
+              busy={isSessionHandoffBusy}
+            />
           )}
           <div className="h-20" />
         </div>

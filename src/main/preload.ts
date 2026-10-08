@@ -611,6 +611,7 @@ contextBridge.exposeInMainWorld('electron', {
       sessionId: string;
       forkedFromMessageId?: string | null;
       title?: string;
+      handoff?: boolean;
     }) => ipcRenderer.invoke(CoworkIpcChannel.ForkSession, options),
     getSession: (sessionId: string) => ipcRenderer.invoke('cowork:session:get', sessionId),
     markSessionViewed: (sessionId: string) =>

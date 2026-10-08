@@ -1399,9 +1399,11 @@ this.writeSessionProjections([id], () => {
     }
 
     const forkMode = options.forkMode ?? CoworkForkMode.Conversation;
+    // 交接模式：历史与压缩摘要一律不带，只保留本方法末尾的胶囊复制（精华）。
+    const capsuleOnly = forkMode === CoworkForkMode.CapsuleOnly;
     const id = uuidv4();
     const now = Date.now();
-    const title = options.title?.trim() || `${source.title} (分支)`;
+    const title = options.title?.trim() || (capsuleOnly ? `${source.title}（续）` : `${source.title} (分支)`);
     const cwd = options.cwdOverride ?? source.cwd;
     const forkedFromMessageId = options.forkedFromMessageId?.trim() || null;
     const forkBoundary = forkedFromMessageId
@@ -1413,17 +1415,24 @@ this.writeSessionProjections([id], () => {
       throw new Error(`Message ${forkedFromMessageId} not found in session ${options.sourceSessionId}`);
     }
 
-    const sourceMessages = this.getForkSourceMessages(
-      options.sourceSessionId,
-      messageLimitSequence,
-      forkedFromMessageId,
-    );
+    // 交接模式下这两项都刻意不取：不取历史 → 新会话消息列表为空；
+    // 不取 contextMessages → 不会在 getForkContextMessages 里回退继承源会话的
+    // ForkCompactionSummary（那正是「传空数组」反而会带过来 40k 摘要的原因）。
+    const sourceMessages = capsuleOnly
+      ? []
+      : this.getForkSourceMessages(
+        options.sourceSessionId,
+        messageLimitSequence,
+        forkedFromMessageId,
+      );
     const forkedMessageIds = new Map(sourceMessages.map(row => [row.id, uuidv4()]));
-    const contextMessages = this.getForkContextMessages(
-      options.sourceSessionId,
-      options.contextMessages ?? [],
-      forkBoundary,
-    );
+    const contextMessages = capsuleOnly
+      ? []
+      : this.getForkContextMessages(
+        options.sourceSessionId,
+        options.contextMessages ?? [],
+        forkBoundary,
+      );
     const insertSession = this.db.prepare(
       `
       INSERT INTO cowork_sessions (
