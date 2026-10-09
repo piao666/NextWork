@@ -1,0 +1,85 @@
+import { configureStore } from '@reduxjs/toolkit';
+import { ProviderName } from '@shared/providers';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { Provider } from 'react-redux';
+import { expect, test } from 'vitest';
+
+import type { Model } from '../../store/slices/modelSlice';
+import { toOpenClawModelRef } from '../../utils/openclawModelRef';
+import ModelIcon from '../ModelIcon';
+import AssistantMessageMeta from './AssistantMessageMeta';
+
+const modelFixture: Model = {
+  id: 'deepseek-v4-pro-0813',
+  name: 'DeepSeek',
+  providerKey: ProviderName.DeepSeek,
+  iconUrl: '/models/deepseek-black.svg',
+  iconUrlDark: '/models/deepseek-white.svg',
+};
+
+const renderMeta = (models: Model[], modelRef?: string) => {
+  const store = configureStore({
+    reducer: () => ({ model: { availableModels: models, selectedModel: models[0] } }),
+  });
+  return renderToStaticMarkup(React.createElement(Provider, {
+    store,
+    children: React.createElement(AssistantMessageMeta, {
+      message: { id: 'message-1', type: 'assistant', content: 'Done', timestamp: 1 },
+      turnMetadata: modelRef ? { model: modelRef } : undefined,
+    }),
+  }));
+};
+
+test('uses the same configured light and dark icons as the model list', () => {
+  const html = renderMeta([modelFixture], toOpenClawModelRef(modelFixture));
+  const listIcon = renderToStaticMarkup(React.createElement(ModelIcon, { model: modelFixture }));
+
+  expect(html).toContain(listIcon);
+  expect(html).toContain('src="/models/deepseek-black.svg"');
+  expect(html).toContain('src="/models/deepseek-white.svg"');
+  expect(html).toContain('dark:hidden');
+  expect(html).toContain('dark:block');
+  expect(html).not.toContain('<title>DeepSeek</title>');
+  expect(html).not.toContain('#4D6BFE');
+});
+
+test('resolves the historical provider instead of using the selected model or duplicate ID', () => {
+  const otherModel = { ...modelFixture, providerKey: ProviderName.OpenAI, iconUrl: '/other.svg', iconUrlDark: '/other-dark.svg' };
+  const html = renderMeta([otherModel, modelFixture], toOpenClawModelRef(modelFixture));
+
+  expect(html).toContain('src="/models/deepseek-black.svg"');
+  expect(html).not.toContain('src="/other.svg"');
+});
+
+test('resolves a model ID without a provider when it is unique', () => {
+  const html = renderMeta([modelFixture], modelFixture.id);
+  expect(html).toContain('src="/models/deepseek-black.svg"');
+});
+
+test('keeps the model-list dark-mode inversion fallback for GLM', () => {
+  const model: Model = { id: 'glm-test', name: 'GLM', providerKey: ProviderName.Zhipu, iconUrl: '/glm-black.png' };
+  const html = renderMeta([model], model.id);
+  expect(html).toContain('dark:block brightness-0 invert');
+});
+
+test('uses the same brand fallback as the model list when no image is configured', () => {
+  const model = { ...modelFixture, iconUrl: undefined, iconUrlDark: undefined };
+  const html = renderMeta([model], model.id);
+  expect(html).toContain(renderToStaticMarkup(React.createElement(ModelIcon, { model })));
+});
+
+test('does not borrow another model image when the recorded model is unavailable', () => {
+  const html = renderMeta([modelFixture], 'unknown-model');
+  expect(html).not.toContain('/models/deepseek-black.svg');
+  expect(html).toContain('unknown-model');
+});
+
+test('does not invent a model label when model metadata is missing', () => {
+  const html = renderToStaticMarkup(React.createElement(AssistantMessageMeta, {
+    message: { id: 'message-1', type: 'assistant', content: 'Done', timestamp: 1 },
+    turnMetadata: undefined,
+  }));
+
+  expect(html).not.toContain('<img');
+});

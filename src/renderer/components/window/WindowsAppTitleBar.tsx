@@ -2,8 +2,9 @@ import { MagnifyingGlassIcon } from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect } from 'react';
 
 import { i18nService } from '../../services/i18n';
+import { DEFAULT_SIDEBAR_WIDTH } from '../agentSidebar/constants';
 import { CoworkTaskSearchRequestSource, CoworkUiEvent } from '../cowork/constants';
-import ComposeIcon from '../icons/ComposeIcon';
+import SidebarMenuIcon, { SidebarMenuIconName } from '../icons/SidebarMenuIcon';
 import SidebarToggleIcon from '../icons/SidebarToggleIcon';
 import WindowTitleBar from './WindowTitleBar';
 
@@ -23,7 +24,7 @@ interface WindowsAppTitleBarProps {
 const WindowsAppTitleBar: React.FC<WindowsAppTitleBarProps> = ({
   isOverlayActive = false,
   isSidebarCollapsed = false,
-  sidebarWidth = 244,
+  sidebarWidth = DEFAULT_SIDEBAR_WIDTH,
   systemName,
   appVersion,
   onToggleSidebar,
@@ -72,7 +73,7 @@ const WindowsAppTitleBar: React.FC<WindowsAppTitleBarProps> = ({
     >
         <div
           data-skin-app-titlebar-sidebar="true"
-          className={`absolute left-0 top-0 z-10 flex h-[78px] shrink-0 ${
+          className={`absolute left-0 top-0 z-10 flex h-[92px] shrink-0 ${
           isSidebarCollapsed ? 'items-start gap-1 pl-3 pt-5' : 'flex-col bg-surface-raised px-3 pt-5'
         }`}
         style={isSidebarCollapsed ? undefined : { width: sidebarWidth }}
@@ -112,7 +113,7 @@ const WindowsAppTitleBar: React.FC<WindowsAppTitleBarProps> = ({
                     aria-label={newChatLabel}
                     title={newChatLabel}
                   >
-                    <ComposeIcon className="h-4 w-4" />
+                    <SidebarMenuIcon name={SidebarMenuIconName.NewTask} className="h-4 w-4" />
                   </button>
                 )}
               </div>
@@ -120,9 +121,9 @@ const WindowsAppTitleBar: React.FC<WindowsAppTitleBarProps> = ({
           )}
         </div>
         {!isSidebarCollapsed && (
-          <div className="mt-1 flex h-[38px] min-w-0 flex-col gap-1 self-stretch pl-2">
+          <div className="mt-[18px] flex h-[38px] min-w-0 flex-col gap-1 self-stretch pl-2">
             <span
-              className="truncate text-[18px] font-bold leading-[22px] text-[#181818] dark:text-foreground"
+              className="truncate text-[18px] font-normal leading-[22px] text-[#181818] dark:text-foreground"
               title={systemName ?? undefined}
             >
               {systemName || i18nService.t('cowork')}

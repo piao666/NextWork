@@ -7,6 +7,57 @@ import type { CoworkMessage } from '../../types/cowork';
 import AssistantTurnBlock, { ActivityIndicator } from './AssistantTurnBlock';
 import type { ConversationTurn } from './messageDisplayUtils';
 
+test.each(['', '正在分析问题'])('hides the thinking header during streaming with content %j', (content) => {
+  const turn: ConversationTurn = {
+    id: 'turn-thinking',
+    userMessage: null,
+    assistantItems: [{
+      type: 'assistant',
+      message: {
+        id: 'thinking-1',
+        type: 'assistant',
+        content,
+        timestamp: 1,
+        metadata: { isThinking: true, isStreaming: true },
+      },
+    }],
+  };
+
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, {
+    turn,
+    isStreamingTurn: true,
+  }));
+
+  expect(html).not.toContain(i18nService.t('reasoning'));
+  expect(html).not.toContain('icon-NW_icon_duihua_shendusikao');
+  expect(html).not.toContain('group-hover/thinking:opacity-100');
+  if (content) expect(html).toContain(content);
+});
+
+test('renders translation once in the completed thinking title row', () => {
+  const turn: ConversationTurn = {
+    id: 'turn-thinking-completed',
+    userMessage: null,
+    assistantItems: [{
+      type: 'assistant',
+      message: {
+        id: 'thinking-completed',
+        type: 'assistant',
+        content: 'Let me analyze this question.',
+        timestamp: 1,
+        metadata: { isThinking: true, isStreaming: false },
+      },
+    }],
+  };
+
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, { turn }));
+
+  expect(html).toContain(`${i18nService.t('reasoning')}</span><svg`);
+  expect(html).toContain('</button><div class="ml-auto flex shrink-0 items-center"><button');
+  expect(html.split(i18nService.t('thinkingTranslate'))).toHaveLength(2);
+  expect(html).not.toContain('class="flex items-center justify-end"');
+});
+
 test('system message file links resolve against the session working directory', () => {
   const systemMessage: CoworkMessage = {
     id: 'system-1',

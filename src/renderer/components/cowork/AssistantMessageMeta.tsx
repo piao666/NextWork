@@ -1,14 +1,18 @@
 import React from 'react';
+import { useSelector } from 'react-redux';
 
 import {
   type CoworkGoal,
   formatCoworkGoalCompletionDuration,
 } from '../../../shared/cowork/goal';
 import { i18nService } from '../../services/i18n';
+import type { RootState } from '../../store';
 import type { CoworkMessage, CoworkMessageMetadata } from '../../types/cowork';
+import { resolveOpenClawModelRef } from '../../utils/openclawModelRef';
 import { formatMessageDateTime } from '../../utils/tokenFormat';
 import GoalIcon from '../icons/GoalIcon';
 import MessageForkIcon from '../icons/MessageForkIcon';
+import ModelIcon from '../ModelIcon';
 import { reportConversationMessageAction } from './conversationAnalytics';
 import { MessageCopyButton } from './MessageActionButton';
 import {
@@ -57,6 +61,17 @@ const ForkButton: React.FC<{
     <MessageForkIcon className="h-4 w-4 text-secondary" />
   </button>
 );
+
+const MessageModelIcon: React.FC<{ modelRef: string; modelLabel: string }> = ({ modelRef, modelLabel }) => {
+  const models = useSelector((state: RootState) => state.model.availableModels);
+  const model = resolveOpenClawModelRef(modelRef, models);
+
+  return (
+    <span aria-hidden="true">
+      <ModelIcon model={model ?? { id: modelRef, name: modelLabel }} />
+    </span>
+  );
+};
 
 /**
  * 助手回复底部的操作 / 状态行：复制、分叉、模型名、时间。
@@ -122,7 +137,12 @@ const AssistantMessageMeta: React.FC<{
           />
         )}
       </span>
-      {modelLabel && <span>{modelLabel}</span>}
+      {modelLabel && (
+        <span className="inline-flex items-center gap-1.5">
+          <MessageModelIcon modelRef={turnMetadata?.model ?? modelLabel} modelLabel={modelLabel} />
+          <span>{modelLabel}</span>
+        </span>
+      )}
       <span>{formatMessageDateTime(message.timestamp)}</span>
     </div>
   );

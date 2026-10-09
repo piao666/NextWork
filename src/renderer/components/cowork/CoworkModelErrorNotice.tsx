@@ -12,11 +12,6 @@ import { MessageCopyButton } from './MessageActionButton';
  * 进来（title / detailLine / detailText / onRetry），组件自己不读会话数据 ——
  * 这样以后接别的错误来源（goal 超时、引擎断连）只要多写一个派生函数即可。
  *
- * 与输入框的拼接：卡片底部直角，靠 -mb-4（-16px）向下盖住输入框顶部的 16px
- * 圆角区，否则输入框圆角外侧会露出页面底色、看着像被切掉一块。盖住之后整个
- * 连体块的上圆角由卡片自己的 rounded-t-2xl 提供。卡片底 padding 比原设计
- * 多 16px，正好抵消下移的 16px，文字到底边的视觉距离不变。
- *
  * 版式：标题一行；「技术详情」入口跟在一行技术摘要（副标题）右边同一行 ——
  * 没有副标题时它才落到标题那一行。
  *
@@ -107,16 +102,15 @@ const CoworkModelErrorNotice: React.FC<CoworkModelErrorNoticeProps> = ({
 
   return (
     <div
-      className="-mb-4"
+      className="mb-[3px]"
       style={{
-        borderRadius: '16px 16px 0px 0px',
+        borderRadius: 16,
         background: '#FFF6F6',
-        // 上 16px、左右 24px；底部 12px 设计值 + 16px 补下移量
-        padding: '16px 24px 28px',
+        padding: '16px 24px 12px',
       }}
     >
       <div className="flex items-start gap-2">
-        <span className="flex h-6 shrink-0 items-center">
+        <span className="flex h-6 w-4 shrink-0 items-center">
           <i
             className="iconfont icon-ico_warning leading-none"
             style={{ fontSize: 16, color: '#F00E0E' }}
@@ -206,9 +200,9 @@ const CoworkModelErrorNotice: React.FC<CoworkModelErrorNoticeProps> = ({
               className="[&::-webkit-scrollbar-thumb]:bg-black/10 [&::-webkit-scrollbar-thumb:hover]:bg-black/10"
               style={{
                 height: 88,
-                padding: '8px 16px',
+                padding: '8px 24px',
                 borderRadius: 8,
-                background: '#F9EAEA',
+                background: '#FCEDED',
                 overflowY: 'auto',
               }}
             >

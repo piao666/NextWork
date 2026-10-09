@@ -1,3 +1,5 @@
+export const DEFAULT_SIDEBAR_WIDTH = 260;
+
 export const AgentSidebarIndicator = {
   None: 'none',
   PendingPermission: 'pending_permission',

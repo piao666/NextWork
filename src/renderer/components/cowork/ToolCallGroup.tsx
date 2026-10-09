@@ -303,7 +303,7 @@ const ToolCallGroup: React.FC<{
           最右端（2026-10-09）。文字过长时靠 min-w-0 收缩，箭头仍在可视范围内。 */}
       <div className="min-w-0">
         <div className="flex items-center gap-2 flex-wrap">
-          <span className={`text-sm text-secondary${isViewRow ? '' : ' font-medium'}`}>
+          <span className={`text-[15px] text-[#868686]${isViewRow ? '' : ' font-medium'}`}>
             {activityText}
           </span>
           {activityDetail && (
@@ -320,9 +320,8 @@ const ToolCallGroup: React.FC<{
           </div>
         )}
       </div>
-      {/* 折叠/展开指示：常显，展开时右转 90° */}
       <ChevronRightIcon
-        className={`mt-0.5 h-3 w-3 shrink-0 text-secondary transition-transform duration-200 ${
+        className={`mt-0.5 h-3 w-3 shrink-0 text-[#868686] opacity-0 group-hover/tool-heading:opacity-100 group-focus-visible/tool-heading:opacity-100 transition-[transform,opacity] duration-200 ${
           isExpanded ? 'rotate-90' : ''
         }`}
       />
@@ -341,7 +340,7 @@ const ToolCallGroup: React.FC<{
           reportToolToggle(nextExpanded);
           setIsExpandedState(nextExpanded);
         }}
-        className={`w-full flex items-start gap-2 text-left relative z-10 ${compact ? '' : 'group'}`}
+        className={`group/tool-heading w-full flex items-start gap-2 text-left relative z-10 ${compact ? '' : 'group'}`}
         aria-expanded={isExpanded}
       >
         {rowContent}

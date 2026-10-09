@@ -49,7 +49,7 @@ const PromptPanel: React.FC<PromptPanelProps> = ({ action, onPromptSelect }) => 
             >
               <i className="iconfont icon-Nw_icon_wenzi inline-flex h-4 w-4 shrink-0 items-center justify-center text-foreground" style={{ fontSize: 16, lineHeight: 1 }} aria-hidden="true" />
               <div className="flex min-w-0 items-center gap-2">
-                <span className="shrink-0 text-sm font-medium text-foreground">{prompt.label}</span>
+                <span className="shrink-0 text-sm font-normal text-foreground">{prompt.label}</span>
                 {prompt.description && <span className="truncate text-[13px] text-secondary">/ {prompt.description}</span>}
               </div>
                 <i

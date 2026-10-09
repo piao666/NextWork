@@ -524,14 +524,14 @@ const AssistantTurnHeader: React.FC<{
             disabled={!canToggleProcess}
             aria-expanded={canToggleProcess ? !isProcessCollapsed : undefined}
             aria-label={canToggleProcess ? i18nService.t('coworkTurnToggleProcess') : undefined}
-            className={`flex min-w-0 items-center gap-1 text-[15px] leading-[24px] text-secondary ${
-              canToggleProcess ? 'transition-colors hover:text-foreground' : 'cursor-default'
+            className={`group/process-heading flex min-w-0 items-center gap-1 text-[15px] leading-[24px] text-[#868686] ${
+              canToggleProcess ? '' : 'cursor-default'
             }`}
           >
             <span className="truncate">{summaryText}</span>
             {canToggleProcess && (
               <ChevronRightIcon
-                className={`h-3.5 w-3.5 flex-shrink-0 transition-transform duration-200 ${
+                className={`h-3.5 w-3.5 flex-shrink-0 opacity-0 group-hover/process-heading:opacity-100 group-focus-visible/process-heading:opacity-100 transition-[transform,opacity] duration-200 ${
                   isProcessCollapsed ? '' : 'rotate-90'
                 }`}
               />
@@ -759,8 +759,6 @@ const AssistantTurnBlock: React.FC<{
     showTranslation ? (translations[messageId] ?? null) : null
   );
 
-  // 这颗按钮由顶部耗时行（AssistantTurnHeader 的 action）承接，与「已处理 / 已完成」
-  // 同一行展示；headerAgent 缺省时兜底渲染在内容区顶部，免得按钮凭空消失。
   // 流式期间不给翻：正文还在长，翻了也会被下一帧顶掉，只会白烧一次翻译。
   const translateAction = canTranslate && !isStreamingTurn ? (
     <button
@@ -1166,12 +1164,14 @@ const AssistantTurnBlock: React.FC<{
   const canToggleProcess = Boolean(headerAgent) && !isStreamingTurn && hasProcessContent;
   const isProcessCollapsed = canToggleProcess && !isProcessExpanded;
   const showProcessContent = hasProcessContent && !isProcessCollapsed;
+  const showThinkingAction = showProcessContent && Boolean(mergedThinkingMessage);
   const mergedThinkingBlock = mergedThinkingMessage ? (
     <ThinkingBlock
       message={mergedThinkingMessage}
       mapDisplayText={mapDisplayText}
       externalTranslation={mergedThinkingTranslation}
       externalShowTranslation={showTranslation}
+      action={translateAction}
     />
   ) : null;
 
@@ -1188,12 +1188,11 @@ const AssistantTurnBlock: React.FC<{
                 isProcessCollapsed={isProcessCollapsed}
                 canToggleProcess={canToggleProcess}
                 onToggleProcess={() => setIsProcessExpanded((value) => !value)}
-                action={translateAction}
+                action={showThinkingAction ? null : translateAction}
               />
             ) : null}
             <div className={headerAgent ? 'mt-4 space-y-3' : 'space-y-3'}>
-            {/* 没有头像名字行时耗时行不存在，那颗「译成中文」得自己找地方落。 */}
-            {!headerAgent && translateAction && (
+            {!headerAgent && !showThinkingAction && translateAction && (
               <div className="flex items-center justify-end">{translateAction}</div>
             )}
             {showProcessContent && mergedThinkingBlock}

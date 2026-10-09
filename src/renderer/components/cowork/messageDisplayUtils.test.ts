@@ -5,6 +5,7 @@ import type { CoworkMessage } from '../../types/cowork';
 import {
   buildDisplayItems,
   chunkConsolidatedItemsForDisplay,
+  COWORK_DETAIL_CONTENT_CLASS,
   formatStructuredText,
   getActivityCurrentActionText,
   getActivityGroupHeaderLabel,
@@ -19,6 +20,10 @@ import {
   STRUCTURED_TEXT_FORMAT_MAX_CHARS,
   TOOL_RESULT_COLLAPSED_FULL_DISPLAY_MAX_CHARS,
 } from './messageDisplayUtils';
+
+test('centers the shared conversation and composer column with an 800px maximum width', () => {
+  expect(COWORK_DETAIL_CONTENT_CLASS).toBe('mx-auto w-full max-w-[800px]');
+});
 
 const createToolMessagePair = (
   id: string,

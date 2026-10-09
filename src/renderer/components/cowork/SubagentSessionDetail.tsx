@@ -6,7 +6,7 @@ import { i18nService } from '../../services/i18n';
 import type { RootState } from '../../store';
 import type { CoworkMessage, SubagentSessionSummary } from '../../types/cowork';
 import { getSubagentDisplayName } from '../../utils/subagentDisplay';
-import ComposeIcon from '../icons/ComposeIcon';
+import SidebarMenuIcon, { SidebarMenuIconName } from '../icons/SidebarMenuIcon';
 import SidebarToggleIcon from '../icons/SidebarToggleIcon';
 import ConversationTurnsView from './ConversationTurnsView';
 
@@ -128,7 +128,7 @@ const SubagentSessionDetail: React.FC<SubagentSessionDetailProps> = ({ subagent,
                 onClick={onNewChat}
                 className="h-8 w-8 inline-flex items-center justify-center rounded-lg text-secondary hover:bg-surface-raised transition-colors"
               >
-                <ComposeIcon className="h-4 w-4" />
+                <SidebarMenuIcon name={SidebarMenuIconName.NewTask} className="h-4 w-4" />
               </button>
               {updateBadge}
             </div>

@@ -73,6 +73,16 @@ test('task rows and hidden action controls remain keyboard reachable', () => {
   expect(html).toContain('focus-visible:opacity-[0.46]');
 });
 
+test('task titles use the requested color and only emphasize the active task', () => {
+  const idleHtml = renderTask(false);
+  const selectedHtml = renderTask(false, { isSelected: true });
+
+  expect(idleHtml).toContain('text-[#181818]');
+  expect(selectedHtml).toContain('text-[#181818]');
+  expect(idleHtml).toContain('class="truncate font-normal">Regular task</span>');
+  expect(selectedHtml).toContain('class="truncate font-medium">Regular task</span>');
+});
+
 test('task rows render running, completed, and error status markers in the fixed leading slot', () => {
   const runningHtml = renderTask(false, {
     status: CoworkSessionStatusValue.Running,

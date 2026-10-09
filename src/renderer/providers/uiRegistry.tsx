@@ -63,3 +63,26 @@ const PROVIDER_ICON_MAP: Record<string, React.ReactNode> = {
 export function getProviderIcon(id: string): React.ReactNode {
   return PROVIDER_ICON_MAP[id] ?? <CustomProviderIcon />;
 }
+
+const MODEL_ICON_PROVIDER_HINTS: Array<{ pattern: RegExp; providerName: ProviderName | ProviderIconId }> = [
+  { pattern: /doubao|豆包/i, providerName: ProviderIconId.Doubao },
+  { pattern: /deepseek/i, providerName: ProviderName.DeepSeek },
+  { pattern: /minimax/i, providerName: ProviderName.Minimax },
+  { pattern: /kimi|moonshot/i, providerName: ProviderName.Moonshot },
+  { pattern: /glm|zhipu/i, providerName: ProviderName.Zhipu },
+  { pattern: /qwen|qwq|qvq/i, providerName: ProviderName.Qwen },
+  { pattern: /claude|anthropic/i, providerName: ProviderName.Anthropic },
+  { pattern: /gemini/i, providerName: ProviderName.Gemini },
+  { pattern: /gpt|openai/i, providerName: ProviderName.OpenAI },
+  { pattern: /hy3|youdao/i, providerName: ProviderName.Youdaozhiyun },
+];
+
+export function resolveModelIconProviderKey(model: { name?: string; id?: string; providerKey?: string }): string {
+  const providerKey = model.providerKey?.trim();
+  if (providerKey && providerKey !== ProviderName.LobsteraiServer) return providerKey;
+
+  const searchableText = `${model.name ?? ''} ${model.id ?? ''}`;
+  return MODEL_ICON_PROVIDER_HINTS.find(({ pattern }) => pattern.test(searchableText))?.providerName
+    ?? providerKey
+    ?? '';
+}

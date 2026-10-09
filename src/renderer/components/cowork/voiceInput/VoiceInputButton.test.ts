@@ -24,7 +24,9 @@ describe('VoiceInputButton', () => {
 
     expect(html).toContain('aria-label="点击开始语音输入"');
     expect(html).toContain('title="点击开始语音输入"');
-    expect(html).toContain('<svg');
+    expect(html).toContain('icon-Nw_icon_luyinL');
+    expect(html).toContain('text-[#000000]');
+    expect(html).not.toContain('<svg');
   });
 
   test('uses the stop voice input label and stop square while recording', () => {
@@ -34,6 +36,7 @@ describe('VoiceInputButton', () => {
     expect(html).toContain('title="点击结束语音输入"');
     expect(html).toContain('rounded-[3px]');
     expect(html).not.toContain('<svg');
+    expect(html).not.toContain('icon-Nw_icon_luyinL');
   });
 
   test('keeps the stop square while recognition is settling', () => {
@@ -42,6 +45,7 @@ describe('VoiceInputButton', () => {
     expect(html).toContain('aria-label="正在识别语音"');
     expect(html).toContain('rounded-[3px]');
     expect(html).not.toContain('<svg');
+    expect(html).not.toContain('icon-Nw_icon_luyinL');
   });
 
   test('keeps the microphone clickable when quota is exhausted', () => {

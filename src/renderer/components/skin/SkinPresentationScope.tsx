@@ -69,13 +69,15 @@ const SkinPresentationScope: React.FC<SkinPresentationScopeProps> = ({
     setSuppression(state => synchronizeSkinPresentationSuppression(state, activeSkinId));
   }, [activeSkinId]);
 
-  const presentation = enabled && !isSkinPresentationSuppressed(suppression)
+  const isSkinActive = enabled && Boolean(activeSkin) && !isSkinPresentationSuppressed(suppression);
+  const presentation = isSkinActive
     ? activeSkin?.presentation
     : undefined;
 
   return (
     <div
       {...props}
+      data-skin-active={isSkinActive ? 'true' : undefined}
       data-skin-presentation={presentation?.mode}
       style={presentation ? { ...style, ...buildSkinPresentationStyle(presentation) } : style}
     >

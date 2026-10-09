@@ -8,7 +8,7 @@ import {
 } from '../../../shared/cowork/constants';
 import RuntimeActivityTimeline from './RuntimeActivityTimeline';
 
-test('renders a truthful current runtime stage with elapsed time', () => {
+test('renders a truthful current runtime stage without elapsed time', () => {
   const entries: CoworkActivityTimelineEntry[] = [{
     sessionId: 'session-1',
     runId: 'run-1',
@@ -22,7 +22,8 @@ test('renders a truthful current runtime stage with elapsed time', () => {
   }));
 
   expect(html).toContain('正在等待模型响应');
-  expect(html).toContain('5s');
+  expect(html).not.toContain('5s');
+  expect(html).not.toContain('tabular-nums');
   expect(html).toContain('data-runtime-activity-timeline="true"');
 });
 
@@ -98,4 +99,5 @@ test('maps running subagents to the bottom execution status', () => {
 
   expect(html).toContain('1 个子 Agent 正在后台执行');
   expect(html).not.toContain('任务已完成');
+  expect(html).not.toContain('tabular-nums');
 });

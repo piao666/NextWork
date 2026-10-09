@@ -7,7 +7,6 @@ import {
 import { i18nService } from '../../services/i18n';
 import type { CoworkMessage, SubagentSessionSummary } from '../../types/cowork';
 import {
-  formatElapsedDuration,
   getActivityStageStatusText,
   getStreamingActivityStatusText,
   hasText,
@@ -28,7 +27,7 @@ const isTerminalStage = (stage: CoworkActivityTimelineEntry['stage']): boolean =
  * 要重新准备请求，这段时间对话内容都还没发出去。那行显示在本轮顶部 —— 长
  * 对话滚到底时它在视口外，用户点完重试看到的是错误条消失、底下空无一物，
  * 分不清点上没点上（2026-09-28 用户实证：「点击这块重试的时候，底下少个
- * 加载中的状态」）。现在准备阶段也在这条底部状态行上现身，扫光与秒数从点下
+ * 加载中的状态」）。现在准备阶段也在这条底部状态行上现身，扫光从点下
  * 重试那一刻就开始走。
  *
  * 只是「摆在哪」变了，状态本身没变：时间线、阶段判定（终态 / 失败行 / 正文
@@ -52,17 +51,9 @@ const RuntimeActivityTimeline: React.FC<{
   subagents = [],
   suppressFailure = false,
 }) => {
-  const [now, setNow] = useState(() => Date.now());
   const [showLongWaitHint, setShowLongWaitHint] = useState(false);
   const latestEntry = entries[entries.length - 1];
   const isFinished = latestEntry ? isTerminalStage(latestEntry.stage) : false;
-
-  useEffect(() => {
-    if (!latestEntry || isFinished) return undefined;
-    setNow(Date.now());
-    const intervalId = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(intervalId);
-  }, [isFinished, latestEntry]);
 
   useEffect(() => {
     setShowLongWaitHint(false);
@@ -74,10 +65,9 @@ const RuntimeActivityTimeline: React.FC<{
     return () => window.clearTimeout(timeoutId);
   }, [isFinished, latestEntry]);
 
-  const runStartedAt = entries[0]?.timestamp ?? latestEntry?.timestamp ?? now;
-
   if (!latestEntry) return null;
 
+  const runStartedAt = entries[0]?.timestamp ?? latestEntry.timestamp;
   const runningSubagents = subagents.filter(subagent => subagent.status === 'running');
   // 本轮已经吐出了正文：失败行不再占位。
   //
@@ -113,26 +103,6 @@ const RuntimeActivityTimeline: React.FC<{
   const failedSubagents = subagents.filter(subagent => (
     subagent.status === 'error' && subagent.createdAt >= runStartedAt
   ));
-  // 未完成时显示**本轮从开始到现在**的总时长，不是「停留在当前阶段的时长」。
-  //
-  // 原来未完成走 `now - latestEntry.timestamp`：每来一个新的阶段事件就归零重算。
-  // 可流式吐字**不推**阶段事件，于是一轮里只要模型在连续生成，这个数字就只涨不
-  // 归零。2026-09-28 用户对着「模型仍在响应，请耐心等待... 2m 1s」问「这块很慢
-  // 大概一分多钟」，又怀疑「人家返回了，结果我们一直保持了一个状态？」—— 那个
-  // 2m1s 既不是本轮总时长（那一轮实际跑了 4 分钟，10 次工具循环），也不是真的卡
-  // 了 2 分钟，只是「当前阶段」的停留时长，语义和用户的直觉对不上，反而把人引向
-  // 「是不是卡住了」。
-  //
-  // 总时长只增不减，配上状态文案（已取回 N 项结果，正在组织回答…）才答得出
-  // 「这轮到底跑到哪了」。完成态仍然用终态事件时间减去起点，**不要在完成态改用它
-  // 的 now**：完成时上面那个 interval 已经停了，now 会冻在最后一次 tick 上，不再
-  // 等于终态时刻（历史轮就是这么拿到「已完成 · Xs」的）。
-  const durationMs = isFinished
-    ? Math.max(0, latestEntry.timestamp - runStartedAt)
-    : Math.max(0, now - runStartedAt);
-  const displayDurationMs = runningSubagents.length > 0
-    ? Math.max(0, now - Math.min(...runningSubagents.map(subagent => subagent.createdAt)))
-    : durationMs;
   const statusText = runningSubagents.length > 0
     ? i18nService.t(
         runningSubagents.length === 1
@@ -181,11 +151,6 @@ const RuntimeActivityTimeline: React.FC<{
       <span className={`min-w-0 flex-1 truncate text-sm ${isActive ? 'shimmer-text' : 'text-muted'}`}>
         {statusText}
       </span>
-      {(displayDurationMs >= 1_000 || isFinished) && (
-        <span className="shrink-0 text-xs tabular-nums text-muted">
-          {formatElapsedDuration(displayDurationMs)}
-        </span>
-      )}
     </div>
   );
 };

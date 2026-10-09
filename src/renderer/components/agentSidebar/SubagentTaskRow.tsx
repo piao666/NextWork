@@ -89,7 +89,7 @@ const SubagentTaskRow: React.FC<SubagentTaskRowProps> = ({
           />
         )}
 
-        <span className="min-w-0 flex-1 truncate pr-5">
+        <span className={`min-w-0 flex-1 truncate pr-5 text-[#181818] dark:text-foreground ${isSelected ? 'font-medium' : 'font-normal'}`}>
           {displayName}
         </span>
 

@@ -25,7 +25,7 @@ import { getCompactFolderName } from '../../utils/path';
 import { getVisibleIMPlatforms } from '../../utils/regionFilter';
 import Toast from '../common/Toast';
 import FolderSelectorPopover from '../cowork/FolderSelectorPopover';
-import ComposeIcon from '../icons/ComposeIcon';
+import SidebarMenuIcon, { SidebarMenuIconName } from '../icons/SidebarMenuIcon';
 import SidebarToggleIcon from '../icons/SidebarToggleIcon';
 // AgentSummary 类型现在�?Redux store 导入，不需要在这里重复定义
 // �?src/renderer/store/slices/agentSlice.ts
@@ -1024,7 +1024,7 @@ const AgentsView: React.FC<AgentsViewProps> = ({
                   onClick={onNewChat}
                   className="h-8 w-8 inline-flex items-center justify-center rounded-lg text-secondary hover:bg-surface-raised transition-colors"
                 >
-                  <ComposeIcon className="h-4 w-4" />
+                  <SidebarMenuIcon name={SidebarMenuIconName.NewTask} className="h-4 w-4" />
                 </button>
                 {updateBadge}
               </div>

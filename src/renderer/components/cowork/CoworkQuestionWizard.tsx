@@ -449,7 +449,7 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
   /**
    * 选项左侧的徽章；选中时翻成主色。
    *
-   * 未选中一律是同一个方框（白底 + 边框），框里装什么按提问形态分：
+   * 未选中一律是同一个无边框方块，框里装什么按提问形态分：
    * 单选装序号（1 / 2 / 3），复选留空 —— 多选没有「第几个」的语义，
    * 空框比数字更能说明「这几项可以一起勾」，勾在选中时出现。
    */
@@ -463,8 +463,8 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
         selected
           ? 'rounded-[6px] bg-primary text-[11px] font-medium text-primary-foreground dark:bg-primary'
           : options?.checkbox
-            ? 'rounded-lg border border-border bg-surface text-[11px] font-medium text-secondary'
-            : 'rounded-lg border border-border bg-surface text-[14px] font-normal leading-6 text-foreground'
+            ? 'rounded-lg bg-[#E1E3E8] group-hover:bg-white dark:bg-surface-raised dark:group-hover:bg-surface text-[11px] font-normal text-secondary'
+            : 'rounded-lg bg-[#E1E3E8] group-hover:bg-white dark:bg-surface-raised dark:group-hover:bg-surface text-[14px] font-normal leading-6 text-foreground'
       }`}
     >
       {options?.icon ?? (options?.checkbox ? null : index + 1)}
@@ -486,11 +486,6 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
           <div className="flex items-start gap-3">
             <div className="min-w-0 flex-1">
               <div className="flex items-start gap-1.5">
-                <i
-                  className="iconfont icon-NW_icon_duihua_tiwen mt-1 flex-shrink-0 text-[16px] text-secondary"
-                  style={{ lineHeight: 1 }}
-                  aria-hidden="true"
-                />
                 <div className="text-[15px] font-semibold leading-6 text-black whitespace-pre-line dark:text-foreground">
                   {renderQuestionText(cardTitle)}
                 </div>
@@ -547,14 +542,6 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
           {/* 题干 */}
           {/* 题干区：唯一可滚动的部分（卡片有高度上限，标题与底栏固定）。 */}
           <div key={stepIndex} className="animate-fade-in-up min-h-0 flex-1 overflow-y-auto">
-            {currentQuestion.header && (
-              <div className="mt-2.5 flex items-center gap-2">
-                <span className="inline-block rounded-full bg-primary/10 px-2 py-0.5 text-[11px] font-medium text-primary">
-                  {currentQuestion.header}
-                </span>
-              </div>
-            )}
-
             {showQuestionHeading ? (
               <h3 className="mt-2 text-[15px] font-semibold leading-snug text-foreground whitespace-pre-line">
                 {renderQuestionText(currentQuestion.question)}
@@ -587,10 +574,10 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
                     <button
                       type="button"
                       onClick={() => handleSelectOption(currentQuestion, option.label)}
-                      className={`group flex min-h-11 w-full items-center gap-3 p-2.5 text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 ${
+                      className={`group flex min-h-11 w-full items-center gap-3 p-2.5 text-left transition-colors hover:rounded-lg hover:bg-[#F3F4F6] dark:hover:bg-surface-raised focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/40 ${
                         isSelected
                           ? 'rounded-lg bg-primary/10'
-                          : 'hover:rounded-lg hover:bg-surface-raised'
+                          : ''
                       }`}
                     >
                       {renderStepBadge(optionIndex, isSelected, {
@@ -602,7 +589,7 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
                       <span className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2.5">
                         <span className="text-[14px] font-normal leading-6 text-foreground">{option.label}</span>
                         {option.description && (
-                          <span className="text-[14px] font-normal leading-6 text-secondary">{option.description}</span>
+                          <span className="text-[14px] font-normal leading-6 text-[#868686]">{option.description}</span>
                         )}
                       </span>
                       {/* 箭头是「选了就往下走」的提示，多选没有这一层语义（勾选即答案）。
@@ -623,17 +610,17 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
                 <>
                   <div className="mx-1.5 border-t border-border" />
                   <label
-                  className={`group flex h-11 cursor-text items-center gap-3 p-2.5 transition-colors ${
+                  className={`group flex h-11 cursor-text items-center gap-3 p-2.5 transition-colors hover:rounded-lg hover:bg-[#F3F4F6] dark:hover:bg-surface-raised ${
                     isOtherActive
                       ? 'rounded-lg bg-primary/10'
-                      : 'hover:rounded-lg hover:bg-surface-raised'
+                      : ''
                   }`}
                 >
                   {renderStepBadge(0, isOtherActive, {
                     checkbox: Boolean(currentQuestion.multiSelect),
                     icon: (
                       <i
-                        className="iconfont icon-Nw_icon_xiezuo"
+                        className="iconfont icon-NW_icon_bianji1"
                         style={{ fontSize: 16, lineHeight: 1 }}
                         aria-hidden="true"
                       />
@@ -662,7 +649,7 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
                       placeholder={i18nService.t(currentQuestion.isSecret
                         ? 'coworkQuestionWizardSecretPlaceholder'
                         : 'coworkQuestionWizardOtherPlaceholder')}
-                      className="min-w-0 flex-1 bg-transparent text-sm text-foreground placeholder:text-secondary/70 focus:outline-none"
+                      className="min-w-0 flex-1 bg-transparent text-sm font-normal text-foreground placeholder:text-[#B5B5B5] focus:outline-none"
                     />
                   </span>
                   </label>

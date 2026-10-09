@@ -14,7 +14,6 @@ import {
   useSortable,
   verticalListSortingStrategy,
 } from '@dnd-kit/sortable';
-import { ChevronDownIcon } from '@heroicons/react/24/outline';
 import { AgentId } from '@shared/agent';
 import React, { useCallback, useEffect, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
@@ -36,6 +35,7 @@ import {
   type CoworkSwitchAgentEventDetail,
   CoworkUiEvent,
 } from '../cowork/constants';
+import SidebarExpandIcon from '../icons/SidebarExpandIcon';
 import AgentTreeNode from './AgentTreeNode';
 import {
   type AgentSidebarBatchItem,
@@ -466,7 +466,7 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
   );
 
   const renderSortableAgentGroup = (agents: AgentSidebarAgentNode[]) => (
-    <div className="w-full min-w-0">
+    <div className="w-full min-w-0 pt-[10px]">
       <DndContext
         sensors={sensors}
         collisionDetection={closestCenter}
@@ -511,19 +511,16 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
   return (
     <div className="w-full min-w-0 pb-3" role="tree" aria-label={i18nService.t('myAgentSidebarTitle')}>
       {hasPinnedAgents && (
-        <div className="w-full min-w-0 space-y-0.5">
-          <div data-skin-sidebar-section="pinned" className="agent-sidebar-row-box sticky top-0 z-30 h-[30px] bg-surface-raised">
+        <div className="w-full min-w-0">
+          <div data-skin-sidebar-section="pinned" className="agent-sidebar-row-box agent-sidebar-section-mask sticky top-0 z-30 h-[18px] bg-surface-raised">
             <button
               type="button"
               onClick={() => setIsPinnedSectionExpanded((isExpanded) => !isExpanded)}
-              className="flex h-full w-full items-center gap-1 rounded-md pl-1 text-left text-[12px] font-normal text-[#181818] transition-colors hover:bg-[rgba(225,227,232,0.5)] dark:text-white dark:hover:bg-[rgba(255,255,255,0.08)]"
+              className="flex h-full w-full items-center gap-1.5 rounded-md py-0 pl-1 text-left text-[12px] font-normal leading-[18px] text-[#797979] transition-colors hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-[rgba(255,255,255,0.08)]"
               aria-expanded={isPinnedSectionExpanded}
             >
               <span className="truncate">{i18nService.t('myAgentSidebarPinned')}</span>
-              <ChevronDownIcon
-                className={`h-3.5 w-3.5 shrink-0 text-[#797979] transition-transform ${isPinnedSectionExpanded ? '' : '-rotate-90'}`}
-                aria-hidden="true"
-              />
+              <SidebarExpandIcon isExpanded={isPinnedSectionExpanded} />
             </button>
           </div>
           {isPinnedSectionExpanded && renderSortableAgentGroup(pinnedAgentNodes)}

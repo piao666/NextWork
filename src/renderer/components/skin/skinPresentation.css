@@ -83,6 +83,14 @@ html:not(.dark)
   background-color: var(--lobster-background) !important;
 }
 
+html:where([data-theme="classic-light"]):not(.dark)
+  :where(
+    [data-skin-cowork-frame="true"],
+    [data-skin-management-frame="true"]
+  ):not(:where([data-skin-active="true"] *)) {
+  --lobster-background: #ffffff;
+}
+
 [data-skin-presentation="immersive_shell"] [data-skin-management-toolbar="true"] {
   background: linear-gradient(
     to bottom,
@@ -94,14 +102,25 @@ html:not(.dark)
 }
 
 [data-skin-presentation="immersive_shell"] [data-skin-sidebar] {
-  color: var(--lobster-skin-foreground);
-  background: linear-gradient(
+  --sidebar-skin-background: linear-gradient(
     155deg,
     var(--lobster-skin-panel-raised),
     var(--lobster-skin-panel) 48%,
     color-mix(in srgb, var(--lobster-skin-panel) 86%, var(--lobster-skin-canvas))
-  ) !important;
+  );
+  color: var(--lobster-skin-foreground);
   box-shadow: none;
+}
+
+[data-skin-presentation="immersive_shell"] [data-skin-sidebar],
+[data-skin-presentation="immersive_shell"] [data-skin-sidebar] [data-skin-sidebar-section],
+[data-skin-presentation="immersive_shell"] [data-skin-sidebar] .agent-sidebar-section-mask::after,
+[data-skin-presentation="immersive_shell"] [data-skin-sidebar] .agent-sidebar-sticky-mask::after {
+  background: var(--sidebar-skin-background) 0 0 / var(--sidebar-skin-width, 260px) 100vh no-repeat fixed !important;
+}
+
+[data-skin-presentation="immersive_shell"] [data-skin-sidebar-scroll-fade="true"] {
+  display: none;
 }
 
 [data-skin-presentation="immersive_shell"] [data-skin-sidebar-header] {
@@ -119,12 +138,7 @@ html:not(.dark)
 }
 
 [data-skin-presentation="immersive_shell"] [data-skin-sidebar] [data-skin-sidebar-section] {
-  background: var(--lobster-skin-panel) !important;
   color: var(--lobster-skin-foreground);
-}
-
-[data-skin-presentation="immersive_shell"] [data-skin-sidebar] .agent-sidebar-sticky-mask::after {
-  background-color: var(--lobster-skin-panel) !important;
 }
 
 [data-skin-presentation="immersive_shell"] [data-skin-sidebar] [data-skin-sidebar-section] button {

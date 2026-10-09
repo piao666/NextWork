@@ -4,8 +4,8 @@ import React, { useEffect, useState } from 'react';
 
 import mediaGeneratingAnimation from '../../assets/lottie/media-generating.json';
 import { i18nService } from '../../services/i18n';
-import { getMediaToolKind } from './messageDisplayUtils';
 import type { ToolGroupItem } from './messageDisplayUtils';
+import { getMediaToolKind } from './messageDisplayUtils';
 
 export type MediaPollingGroup = {
   type: 'media_polling_group';
@@ -89,8 +89,7 @@ const MediaPollingIndicator: React.FC<{
         </span>
         <div className="flex-1 min-w-0 py-1">
           <div className="flex items-center gap-2 flex-wrap">
-            {/* 生成中→扫光；出图完成落回静态灰。 */}
-            <span className={`text-sm font-medium ${group.isComplete ? 'text-secondary' : 'shimmer-text'}`}>
+            <span className="text-[15px] font-medium text-[#868686]">
               {label}
             </span>
             <span className="text-xs text-muted break-all">
@@ -100,10 +99,11 @@ const MediaPollingIndicator: React.FC<{
               <button
                 type="button"
                 onClick={() => setIsExpanded((value) => !value)}
-                className="inline-flex items-center gap-1 text-xs text-muted hover:text-foreground transition-colors"
+                className="group/media-heading inline-flex items-center gap-1 text-[15px] text-[#868686]"
+                aria-expanded={isExpanded}
               >
                 <ChevronRightIcon
-                  className={`h-3 w-3 shrink-0 transition-transform duration-200 ${isExpanded ? 'rotate-90' : ''}`}
+                  className={`h-3 w-3 shrink-0 opacity-0 group-hover/media-heading:opacity-100 group-focus-visible/media-heading:opacity-100 transition-[transform,opacity] duration-200 ${isExpanded ? 'rotate-90' : ''}`}
                 />
                 {group.isComplete ? (isExpanded ? '收起详情' : '展开详情') : (isExpanded ? '收起历史记录' : collapsedHistoryText)}
               </button>
