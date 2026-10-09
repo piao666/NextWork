@@ -428,6 +428,28 @@ export function formatElapsedDuration(ms: number): string {
 }
 
 /**
+ * 引擎内部会话路由键，界面上不该出现。
+ *
+ * 形态是 OpenClaw 的 canonical session key `agent:<agentId>:<...>` —— 在对话里
+ * 创建的任务落成 `agent:<agentId>:lobsterai:<sessionId>`（另有一种遗留前缀
+ * `lobsterai:<sessionId>`，见 parseManagedSessionKey），IM 来源的任务落成
+ * `agent:<agentId>:<platform>:...`（含整段 JSON SessionContext）。两者都是引擎
+ * 内部标识：用户既看不懂，也无从操作。2026-10-09 用户对着任务详情页截图反馈
+ * 「在对话里创建的定时任务存在 LobsterAi……不要显示类似字段，过滤掉」。
+ *
+ * 只用来决定「会话键」这一项渲染与否，不参与任何路由判断：会话键本身仍照常
+ * 存库、照常传给 RunSessionModal 去加载会话。
+ *
+ * 判据取 `agent:` / `lobsterai:` 前缀（不枚举具体 agentId）：默认 agent 名叫
+ * `lobsterai`、渠道 agent 名可自定义，前缀判据才不会漏。历史遗留的短形态
+ * （`popo:ou_xxx` 这类 {platform}:{conversationId}）不匹配，保持原样展示。
+ */
+export function isEngineInternalSessionKey(sessionKey: string | null | undefined): boolean {
+  const raw = (sessionKey ?? '').trim();
+  return raw.startsWith('agent:') || raw.startsWith('lobsterai:');
+}
+
+/**
  * Remove the machine-routing "[cron:<id> <name>]" prefix and the engine-injected
  * "Current time: ... / Reference UTC: ..." context lines that OpenClaw appends to
  * cron prompts before they reach the agent. These are agent-facing metadata, not

@@ -13,6 +13,7 @@ import {
   formatScheduledTaskLastError,
   formatScheduledTaskRunError,
   getTaskDisplayStatus,
+  isEngineInternalSessionKey,
   isSavedTaskModelRefTrusted,
   isScheduledTaskModelUnavailable,
   stripCronMetadataPrefix,
@@ -567,5 +568,39 @@ describe('stripCronMetadataPrefix', () => {
     ].join('\n');
 
     expect(stripCronMetadataPrefix(input)).toBe('提醒中午吃饭');
+  });
+});
+
+describe('isEngineInternalSessionKey', () => {
+  // 对话里创建的任务：agent:<agentId>:lobsterai:<sessionId>（用户 2026-10-09 截图里
+  // 露出的就是这一形态）。渠道 agentId 可自定义，前缀判据必须覆盖任意 agentId。
+  test('hides managed session keys of the in-app conversation', () => {
+    expect(isEngineInternalSessionKey('agent:main:lobsterai:5566b19c-4104-43f0-b2f6-8ce862835098')).toBe(true);
+    expect(isEngineInternalSessionKey('agent:research:lobsterai:session-42')).toBe(true);
+    // 遗留短前缀，parseManagedSessionKey 也认这一种
+    expect(isEngineInternalSessionKey('lobsterai:sess-1')).toBe(true);
+  });
+
+  // IM 来源的任务同样是内部路由键：channel session key，含 JSON SessionContext 形态。
+  test('hides channel session keys', () => {
+    expect(isEngineInternalSessionKey('agent:main:telegram:user:12345')).toBe(true);
+    expect(
+      isEngineInternalSessionKey('agent:main:openai-user:dingtalk-connector:acct1:user:peer1'),
+    ).toBe(true);
+    expect(
+      isEngineInternalSessionKey('agent:main:openai-user:{"channel":"dingtalk-connector"}'),
+    ).toBe(true);
+  });
+
+  // 历史遗留的 {platform}:{conversationId} 短形态仍照原样展示。
+  test('keeps legacy short forms visible', () => {
+    expect(isEngineInternalSessionKey('popo:ou_someuser')).toBe(false);
+    expect(isEngineInternalSessionKey('custom:opaque:key:value')).toBe(false);
+  });
+
+  test('treats empty values as nothing to show', () => {
+    expect(isEngineInternalSessionKey(null)).toBe(false);
+    expect(isEngineInternalSessionKey(undefined)).toBe(false);
+    expect(isEngineInternalSessionKey('   ')).toBe(false);
   });
 });

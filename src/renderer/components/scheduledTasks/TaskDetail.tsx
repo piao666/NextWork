@@ -30,6 +30,7 @@ import {
   formatScheduledTaskLastError,
   formatScheduleLabel,
   getTaskDisplayStatus,
+  isEngineInternalSessionKey,
   isScheduledTaskModelUnavailable,
   resolveScheduledTaskErrorDetail,
 } from './utils';
@@ -359,7 +360,9 @@ const TaskDetail: React.FC<TaskDetailProps> = ({ task, onRequestDelete }) => {
               {deliveryLabel}
             </div>
           </div>
-          {task.sessionKey && (
+          {/* 会话键是引擎内部路由标识，只在历史遗留的短形态上才展示；
+              对话/IM 来源的任务一律过滤（见 isEngineInternalSessionKey）。 */}
+          {task.sessionKey && !isEngineInternalSessionKey(task.sessionKey) && (
             <div className="col-span-full">
               <div className={labelClass}>{i18nService.t('scheduledTasksSessionKey')}</div>
               <div
