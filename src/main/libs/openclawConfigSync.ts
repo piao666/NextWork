@@ -650,6 +650,18 @@ const MANAGED_TEXT_FILE_WRITE_PROMPT = [
 // turnCapabilityPrompt.ts ASK_USER_INTERACTION_PROMPT (the unconditional section)
 // and resources/SYSTEM_PROMPT.md, because each of those reaches the model on
 // paths this workspace prompt does not.
+//
+// The "raw content" clause (2026-09-30) closes a gap the enumeration clause left.
+// That clause only covered open values that still HAVE candidates (a city, a
+// topic, a date range) — it said nothing about the case where the blocker is the
+// user's own material (their notes, requirements, error output, a file). That
+// kind cannot be enumerated into `options`, so "never follow the card with more
+// questions in prose" left the model no legal move. Observed failure: the model
+// padded the card with a secondary enumerable dimension — it asked how the week
+// range should be written while the actual work notes, the thing it needed, were
+// never requested. The user answered the card and only then learned the material
+// was still missing. The clause tells the model to ask for such material in
+// prose instead. Keep it paired with the enumeration clause above.
 const MANAGED_ASK_BEFORE_ASSUME_PROMPT = [
   '## Ask Before Assuming',
   '',
@@ -669,6 +681,12 @@ const MANAGED_ASK_BEFORE_ASSUME_PROMPT = [
   '  own "other" input, so open values (a city, a destination, a date range, a topic) still get',
   '  2-4 likely candidates. If you can list candidates in prose ("Sichuan, Yunnan, Inner',
   '  Mongolia"), list them in `options` instead.',
+  '- Conversely, when the blocker IS the user\'s own raw content (their notes, requirements,',
+  '  error output, data to process, or a file to reference), the card cannot carry it: ask for',
+  '  it in one line of prose. That is not a "fallback to prose", and the "never follow the card',
+  '  with more questions in prose" rule above does not apply. Never pad the card with a secondary',
+  '  enumerable dimension just to have something to ask — the user answers the card and only then',
+  '  learns the real material was never supplied.',
   '- You have only 3 slots: spend them on what cannot be defaulted by convention. Whatever does',
   '  not fit gets the most reasonable default, stated in one line — state it, do not ask.',
   '- Never fill a missing parameter with a guessed default and present the result as the answer.',
