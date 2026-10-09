@@ -42,8 +42,7 @@ import UserMessageContent from './UserMessageContent';
 const CopyButton: React.FC<{
   content: string;
   onCopy?: (result: 'success' | 'failed') => void;
-  visible: boolean;
-}> = ({ content, onCopy, visible }) => {
+}> = ({ content, onCopy }) => {
   const [copied, setCopied] = useState(false);
 
   const handleCopy = async (e: React.MouseEvent) => {
@@ -67,10 +66,7 @@ const CopyButton: React.FC<{
     <button
       type="button"
       onClick={handleCopy}
-      className={`p-1.5 rounded-md hover:bg-surface-raised transition-all duration-200 ${
-        visible ? 'opacity-100' : 'opacity-0 pointer-events-none'
-      }`}
-      tabIndex={visible ? 0 : -1}
+      className="p-1.5 rounded-md hover:bg-surface-raised transition-all duration-200 opacity-0 pointer-events-none group-hover/user-message:opacity-100 group-hover/user-message:pointer-events-auto group-focus-within/user-message:opacity-100 group-focus-within/user-message:pointer-events-auto"
       title={i18nService.t('copyToClipboard')}
       aria-label={i18nService.t('copyToClipboard')}
     >
@@ -103,19 +99,15 @@ const CopyButton: React.FC<{
 // ── ReEditButton ─────────────────────────────────────────────────────────────
 
 const ReEditButton: React.FC<{
-  visible: boolean;
   onClick: () => void;
-}> = ({ visible, onClick }) => {
+}> = ({ onClick }) => {
   return (
     <button
       onClick={(e) => {
         e.stopPropagation();
         onClick();
       }}
-      className={`p-1.5 rounded-md hover:bg-surface-raised transition-all duration-200 ${
-        visible ? 'opacity-100' : 'opacity-0 pointer-events-none'
-      }`}
-      tabIndex={visible ? 0 : -1}
+      className="p-1.5 rounded-md hover:bg-surface-raised transition-all duration-200 opacity-0 pointer-events-none group-hover/user-message:opacity-100 group-hover/user-message:pointer-events-auto group-focus-within/user-message:opacity-100 group-focus-within/user-message:pointer-events-auto"
       title={i18nService.t('coworkReEdit')}
     >
       <i
@@ -280,7 +272,7 @@ const UserMessageItem: React.FC<{
 
   return (
     <div
-      className={`py-2 ${COWORK_DETAIL_GUTTER_CLASS} focus:outline-none`}
+      className={`group/user-message py-2 ${COWORK_DETAIL_GUTTER_CLASS} focus:outline-none`}
       tabIndex={0}
     >
       <div className={COWORK_DETAIL_CONTENT_CLASS}>
@@ -387,11 +379,10 @@ const UserMessageItem: React.FC<{
               </div>
               <div className="flex w-full items-center justify-end gap-2">
                 <div className={messageMetaClassName(true, 'right', 'gap-3', 'mt-0.5')}>
-                  <span className="cowork-user-message-time">{formatMessageDateTime(message.timestamp)}</span>
+                  <span className="cowork-user-message-time opacity-0 transition-opacity duration-200 group-hover/user-message:opacity-100 group-focus-within/user-message:opacity-100">{formatMessageDateTime(message.timestamp)}</span>
                   {modelLabel && <span>{modelLabel}</span>}
                   {onReEdit && (
                     <ReEditButton
-                      visible={true}
                       onClick={handleReEditClick}
                     />
                   )}
@@ -406,7 +397,6 @@ const UserMessageItem: React.FC<{
                         copiedLength: message.content.length,
                       },
                     })}
-                    visible={true}
                   />
                 </div>
                 {isGoalSettingMessage && (

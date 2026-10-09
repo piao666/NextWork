@@ -9,7 +9,7 @@ import { i18nService } from '../../services/i18n';
 import { scheduledTaskService } from '../../services/scheduledTask';
 import { RootState } from '../../store';
 import { selectTask, setViewMode } from '../../store/slices/scheduledTaskSlice';
-import ComposeIcon from '../icons/ComposeIcon';
+import SidebarMenuIcon, { SidebarMenuIconName } from '../icons/SidebarMenuIcon';
 import SidebarToggleIcon from '../icons/SidebarToggleIcon';
 import AllRunsHistory from './AllRunsHistory';
 import { getTaskAnalyticsParams, reportScheduledTaskAction } from './analytics';
@@ -232,7 +232,7 @@ const ScheduledTasksView: React.FC<ScheduledTasksViewProps> = ({
                 onClick={onNewChat}
                 className="h-8 w-8 inline-flex items-center justify-center rounded-lg text-secondary hover:bg-surface-raised transition-colors"
               >
-                <ComposeIcon className="h-4 w-4" />
+                <SidebarMenuIcon name={SidebarMenuIconName.NewTask} className="h-4 w-4" />
               </button>
               {updateBadge}
             </div>

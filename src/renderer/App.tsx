@@ -19,6 +19,7 @@ import {
 import type { LibrarySessionRef } from '../shared/library/types';
 import { ProviderAuthType, ProviderName, ProviderRegistry } from '../shared/providers';
 import AgentsView from './components/agent/AgentsView';
+import { DEFAULT_SIDEBAR_WIDTH } from './components/agentSidebar/constants';
 import ForceExitDialog from './components/commandDispatcher/ForceExitDialog';
 import { CoworkView } from './components/cowork';
 import { CoworkShortcutDirection, CoworkUiEvent } from './components/cowork/constants';
@@ -195,7 +196,7 @@ const [mainView, setMainView] = useState<'cowork' | 'skills' | 'scheduledTasks' 
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [, forceLanguageRefresh] = useState(0);
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
-  const [sidebarWidth, setSidebarWidth] = useState(244);
+  const [sidebarWidth, setSidebarWidth] = useState(DEFAULT_SIDEBAR_WIDTH);
   const [appUpdateState, setAppUpdateState] = useState<AppUpdateRuntimeState>({
     status: AppUpdateStatus.Idle,
     source: null,

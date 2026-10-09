@@ -289,8 +289,8 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
         isSelectionDisabled
           ? 'cursor-default text-foreground/30'
           : task.isSelected && !hasActiveSubagent
-          ? 'cursor-pointer bg-surface-raised text-foreground hover:bg-surface-raised'
-          : 'cursor-pointer text-secondary hover:bg-surface-raised dark:text-foreground hover:bg-surface-raised'
+          ? 'cursor-pointer bg-surface-raised text-[#181818] hover:bg-surface-raised dark:text-foreground'
+          : 'cursor-pointer text-[#181818] hover:bg-surface-raised dark:text-foreground'
       }`}
       onClick={handleRowClick}
       onKeyDown={handleRowKeyDown}
@@ -401,7 +401,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
             </span>
           )}
           <span className={`min-w-0 flex-1 ${isActivityRow ? 'flex flex-col gap-0.5' : 'truncate'}`}>
-            <span className="truncate">{displayTitle}</span>
+            <span className={`truncate ${task.isSelected && !hasActiveSubagent ? 'font-medium' : 'font-normal'}`}>{displayTitle}</span>
             {contextLabel && (
               <span className="flex min-w-0 items-center gap-1 text-[11px] font-normal leading-4 text-secondary">
                 {contextIcon && (

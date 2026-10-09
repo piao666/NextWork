@@ -59,7 +59,7 @@ import { toOpenClawModelRef } from '../../utils/openclawModelRef';
 import AgentAvatarIcon from '../agent/AgentAvatarIcon';
 import RecoverableAgentImageAvatar from '../agent/RecoverableAgentImageAvatar';
 import CreditsResetCampaignFloat from '../CreditsResetCampaignFloat';
-import ComposeIcon from '../icons/ComposeIcon';
+import SidebarMenuIcon, { SidebarMenuIconName } from '../icons/SidebarMenuIcon';
 import SidebarToggleIcon from '../icons/SidebarToggleIcon';
 import { ModelAccessPromptKind, ModelAccessPromptModal } from '../ModelSelector';
 import { PromptPanel, QuickActionBar } from '../quick-actions';
@@ -1462,12 +1462,6 @@ const CoworkView: React.FC<CoworkViewProps> = ({
 
   const homeDialogMainTitle = currentAgent?.dialogMainTitle?.trim()
     || (currentAgentId === 'main' ? '\u6211\u662f\u4e3bAgent' : i18nService.t('coworkWelcome'));
-  const homeDialogSubTitle = currentAgentId === 'main'
-    ? currentAgent?.dialogSubTitle?.trim()
-      || ' \u6838\u5fc3\u4e3b\u667a\u80fd\u4f53\uff0c\u5177\u5907\u7aef\u5230\u7aef\u7684\u81ea\u4e3b\u51b3\u7b56\u3001\u4efb\u52a1\u89c4\u5212\u4e0e\u95ed\u73af\u6267\u884c\u80fd\u529b\u3002'
-    : currentAgent
-      ? currentAgent.dialogSubTitle?.trim() ?? ''
-      : i18nService.t('coworkDescription');
 
   // Deselect quick action: restore the chip bar and deactivate the auto-enabled skill
   const handleQuickActionDeselect = () => {
@@ -1743,7 +1737,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
               onClick={onNewChat}
               className="h-8 w-8 inline-flex items-center justify-center rounded-lg text-secondary hover:bg-surface-raised transition-colors"
             >
-              <ComposeIcon className="h-4 w-4" />
+              <SidebarMenuIcon name={SidebarMenuIconName.NewTask} className="h-4 w-4" />
             </button>
             {updateBadge}
           </div>
@@ -1901,11 +1895,6 @@ const CoworkView: React.FC<CoworkViewProps> = ({
                     >
                       {currentAgentId === 'main' ? i18nService.t('coworkHomeQuestion') : homeDialogMainTitle}
                     </h2>
-                    {currentAgentId !== 'main' && homeDialogSubTitle && (
-                      <p className="truncate text-sm font-normal leading-5 text-secondary">
-                        {homeDialogSubTitle}
-                      </p>
-                    )}
                   </div>
                 </div>
               </div>

@@ -104,7 +104,7 @@ const ActivityGroupBlock: React.FC<{
     <div className="py-1">
       <button
         onClick={handleToggle}
-        className="flex max-w-full items-center gap-1.5 text-left group"
+        className="flex max-w-full items-center gap-1.5 text-left group/activity-heading"
         aria-expanded={isExpanded}
       >
           {isThoughtGroup ? (
@@ -120,9 +120,7 @@ const ActivityGroupBlock: React.FC<{
             aria-hidden="true"
           />
         )}
-        <span className={`min-w-0 truncate text-sm transition-colors ${
-          showLiveAction ? 'shimmer-text' : 'text-secondary group-hover:text-foreground'
-        }`}>
+        <span className="min-w-0 truncate text-[15px] text-[#868686]">
           {headerLabel}
         </span>
         {!showLiveAction && diffStats && (
@@ -137,7 +135,7 @@ const ActivityGroupBlock: React.FC<{
           </span>
         )}
         <ChevronRightIcon
-          className={`h-3 w-3 text-secondary flex-shrink-0 transition-transform duration-200 ${
+          className={`h-3 w-3 text-[#868686] flex-shrink-0 opacity-0 group-hover/activity-heading:opacity-100 group-focus-visible/activity-heading:opacity-100 transition-[transform,opacity] duration-200 ${
             isExpanded ? 'rotate-90' : ''
           }`}
         />

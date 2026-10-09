@@ -1,4 +1,3 @@
-import { ChevronRightIcon } from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
 
@@ -16,6 +15,7 @@ import { CoworkUiEvent } from '../cowork/constants';
 import EllipsisHorizontalIcon from '../icons/EllipsisHorizontalIcon';
 import PencilIcon from '../icons/PencilIcon';
 import PushPinIcon from '../icons/PushPinIcon';
+import SidebarExpandIcon from '../icons/SidebarExpandIcon';
 import SidebarMenuIcon, { SidebarMenuIconName } from '../icons/SidebarMenuIcon';
 import TrashIcon from '../icons/TrashIcon';
 import AgentTaskRow from './AgentTaskRow';
@@ -345,10 +345,10 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
   };
 
   return (
-    <div className="w-full min-w-0 space-y-1">
+    <div className="w-full min-w-0">
       <div
         data-skin-sidebar-section="agent"
-        className={`agent-sidebar-row-box group sticky top-[30px] ${isMenuOpen ? 'z-50' : 'z-20'} h-[30px] rounded-md bg-surface-raised ${
+        className={`agent-sidebar-row-box group sticky top-[28px] ${isMenuOpen ? 'z-50' : 'z-20'} h-[30px] rounded-md bg-surface-raised ${
           shouldRenderTasks ? 'agent-sidebar-sticky-mask' : ''
         }`}
       >
@@ -371,16 +371,13 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
             <AgentAvatar agent={agent} />
           </span>
           <span className="flex min-w-0 flex-1 items-center gap-1.5 text-left">
-            <span className="flex items-center min-w-0 flex-1 gap-1">
-              <span className="truncate font-normal text-[#191A1A] dark:text-foreground">{agentName}</span>
+            <span className="flex items-center min-w-0 flex-1 gap-1.5">
+              <span className={`truncate text-[#191A1A] dark:text-foreground ${isSelected ? 'font-medium' : 'font-normal'}`}>{agentName}</span>
               {isUnusedCustomAgent && (
                 <span className="h-2 w-2 shrink-0 rounded-full border border-white bg-[#F00E0E]" />
               )}
               {hasVisibleTasks && (
-                <ChevronRightIcon
-                  className={`h-2.5 w-2.5 shrink-0 text-[#797979] transition-transform ${agent.isExpanded ? 'rotate-90' : ''}`}
-                  aria-hidden="true"
-                />
+                <SidebarExpandIcon isExpanded={agent.isExpanded} />
               )}
             </span>
             <div
@@ -420,7 +417,7 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
               >
                 <SidebarMenuIcon
                   name={SidebarMenuIconName.NewTask}
-                  className="h-3 w-3 text-[#3A3A3A]"
+                  className="h-3 w-3"
                 />
               </button>
             </div>
@@ -520,7 +517,7 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
             role="group"
             aria-hidden={!agent.isExpanded}
           >
-            <div className="min-w-0 max-w-full w-full">
+            <div className="flex min-w-0 max-w-full w-full flex-col gap-0 pt-[10px]">
               {agent.hasLoadError && !hasVisibleTasks && (
                 <button
                   type="button"

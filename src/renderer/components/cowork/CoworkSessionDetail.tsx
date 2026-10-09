@@ -146,8 +146,8 @@ import {
   selectAutoPreviewArtifact,
 } from '../artifacts/autoPreviewPolicy';
 import { localizeArtifactErrorText } from '../artifacts/renderers/errorText';
-import ComposeIcon from '../icons/ComposeIcon';
 import FileTypeIcon from '../icons/fileTypes/FileTypeIcon';
+import SidebarMenuIcon, { SidebarMenuIconName } from '../icons/SidebarMenuIcon';
 import SidebarToggleIcon from '../icons/SidebarToggleIcon';
 import SubagentIcon from '../icons/SubagentIcon';
 import MarkdownContent from '../MarkdownContent';
@@ -5141,9 +5141,25 @@ if (isAgentBrowserPreviewTabOpen) {
   const handleSubmitPrompt = useCallback(
     (...args: Parameters<typeof onContinue>): ReturnType<typeof onContinue> => {
       setModelSwitchFailed(false);
+      clearScrollToBottomSettleTimers();
+      if (navigatingTimerRef.current) {
+        clearTimeout(navigatingTimerRef.current);
+        navigatingTimerRef.current = null;
+      }
+      isNavigatingRef.current = false;
+      userDetachedFromBottomRef.current = false;
+      scrollToBottomIntentRef.current = false;
+      updateShouldAutoScroll(true);
+      const container = scrollContainerRef.current;
+      if (container) {
+        container.scrollTo({ top: container.scrollHeight, behavior: 'auto' });
+      }
+      const lastRail = railItemCountRef.current > 0 ? railItemCountRef.current - 1 : -1;
+      currentRailIndexRef.current = lastRail;
+      setCurrentRailIndex(lastRail);
       return onContinue(...args);
     },
-    [onContinue],
+    [clearScrollToBottomSettleTimers, onContinue, updateShouldAutoScroll],
   );
   const latestAssistantTurn = useMemo(() => findLatestAssistantTurn(turns), [turns]);
   const loadedRailTurnMap = useMemo(() => buildLoadedRailTurnMap(turns), [turns]);
@@ -5627,7 +5643,7 @@ if (isAgentBrowserPreviewTabOpen) {
         }`}
       >
         {/* Left side: Toggle buttons (when collapsed) + Title */}
-        <div className="flex h-full flex-1 items-center gap-2 min-w-0">
+        <div className="flex h-full min-w-0 flex-1 items-center gap-2 pr-4">
           {isSidebarCollapsed && !isWindows && (
             <div className="non-draggable pl-[68px] flex items-center gap-1">
               <button
@@ -5642,12 +5658,12 @@ if (isAgentBrowserPreviewTabOpen) {
                 onClick={onNewChat}
                 className="h-8 w-8 inline-flex items-center justify-center rounded-lg text-secondary hover:bg-surface-raised transition-colors"
               >
-                <ComposeIcon className="h-4 w-4" />
+                <SidebarMenuIcon name={SidebarMenuIconName.NewTask} className="h-4 w-4" />
               </button>
               {updateBadge}
             </div>
           )}
-          <h1 className="text-sm leading-5 font-medium text-foreground truncate max-w-[360px]">
+          <h1 className="min-w-0 flex-1 truncate text-sm leading-5 font-medium text-foreground">
             {getSessionTitleForDisplay(currentSession.title) || i18nService.t('coworkNewSession')}
           </h1>
         </div>
@@ -6121,7 +6137,7 @@ if (isAgentBrowserPreviewTabOpen) {
               busy={isSessionHandoffBusy}
             />
           )}
-          <div className="h-20" />
+          <div className="h-1" data-conversation-bottom-spacer />
         </div>
 
         {/* Turn Navigation Rail 鈥?to the left of scrollbar */}
@@ -6424,9 +6440,6 @@ if (isAgentBrowserPreviewTabOpen) {
             </div>
           )}
           {/* 输入框上方的错误条：尾部有未处理的错误时才出现，点重试重发上一条用户消息。
-              这里刻意不加 z-10：卡片下移了 16px 去填输入框的顶部圆角区，
-              层级必须让给输入框本体（CoworkPromptInput 内部的 rounded-2xl z-10），
-              否则卡片的直角底边会把输入框的上圆角盖掉。
               槽位只有一个，切换失败提示优先于转录里的旧错误 —— 它是刚发生的
               那次操作的结果，旧错误还在的话切换成功后就露回来了。这条不带重试：
               没有可重发的上一条消息，重试按钮只会误导。 */}

@@ -468,9 +468,9 @@ const ArtifactPreviewCard: React.FC<ArtifactPreviewCardProps> = ({
           descriptor={descriptor}
           subtitle={subtitle}
           subtitleTitle={effectiveLocalServiceDirectory || undefined}
-          iconContainerClassName="flex-shrink-0 w-6 h-6 flex items-center justify-center px-0.5"
+          iconContainerClassName="flex-shrink-0 w-6 h-6 flex items-center justify-center"
           iconClassName={iconClassName}
-          titleClassName="text-sm font-medium text-foreground truncate"
+          titleClassName="text-[16px] font-medium text-foreground truncate"
           subtitleClassName="text-xs text-secondary truncate"
           unwrapped
           contentButtonProps={{
@@ -497,7 +497,7 @@ const ArtifactPreviewCard: React.FC<ArtifactPreviewCardProps> = ({
               return nextOpen;
             });
           }}
-          className="ml-auto inline-flex h-9 flex-shrink-0 items-center justify-center gap-1 rounded-lg border border-border bg-transparent px-3 text-sm font-medium text-foreground transition-colors hover:bg-surface-raised"
+          className="artifact-preview-card-action ml-auto inline-flex h-9 flex-shrink-0 items-center justify-center gap-1 rounded-lg border border-[#B5B5B5] dark:border-border bg-transparent px-3 text-sm font-medium text-foreground transition-colors hover:bg-surface-raised"
           aria-label={t('artifactPreviewCardOpenWith')}
         >
           <i
@@ -511,7 +511,7 @@ const ArtifactPreviewCard: React.FC<ArtifactPreviewCardProps> = ({
           <button
             type="button"
             onClick={handleShareClick}
-            className="inline-flex h-9 flex-shrink-0 items-center justify-center gap-1.5 rounded-lg border border-border bg-transparent px-3 text-sm font-medium text-foreground transition-colors hover:bg-surface-raised"
+            className="artifact-preview-card-action inline-flex h-9 flex-shrink-0 items-center justify-center gap-1.5 rounded-lg border border-[#B5B5B5] dark:border-border bg-transparent px-3 text-sm font-medium text-foreground transition-colors hover:bg-surface-raised"
             aria-label={t('htmlShare')}
           >
             <i
@@ -560,10 +560,10 @@ const ArtifactPreviewCard: React.FC<ArtifactPreviewCardProps> = ({
           descriptor={descriptor}
           subtitle={subtitle}
           subtitleTitle={effectiveLocalServiceDirectory || undefined}
-          iconContainerClassName="flex-shrink-0 w-6 h-6 flex items-center justify-center px-0.5"
+          iconContainerClassName="flex-shrink-0 w-6 h-6 flex items-center justify-center"
           iconClassName={iconClassName}
           contentClassName="flex-1 min-w-0"
-          titleClassName="text-sm font-medium text-foreground truncate"
+          titleClassName="text-[16px] font-medium text-foreground truncate"
           subtitleClassName="text-xs text-secondary truncate"
           unwrapped
         />
@@ -576,7 +576,7 @@ const ArtifactPreviewCard: React.FC<ArtifactPreviewCardProps> = ({
         <button
           type="button"
           onClick={handleShareClick}
-          className="inline-flex h-9 flex-shrink-0 items-center justify-center gap-1.5 rounded-lg border border-border bg-transparent px-3 text-sm font-medium text-foreground transition-colors hover:bg-surface-raised"
+          className="artifact-preview-card-action inline-flex h-9 flex-shrink-0 items-center justify-center gap-1.5 rounded-lg border border-[#B5B5B5] dark:border-border bg-transparent px-3 text-sm font-medium text-foreground transition-colors hover:bg-surface-raised"
           aria-label={t('htmlShare')}
         >
           <i

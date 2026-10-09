@@ -16,6 +16,7 @@ import { RootState } from '../../store';
 import { setMediaModels, setMediaSelection } from '../../store/slices/coworkSlice';
 import type { MediaGenerationMode, MediaGenerationSelection, MediaModel } from '../../types/mediaGeneration';
 import mediaGenAnimation from '../icons/MediaGenIcon.json';
+import ModelSelectionCheckIcon from '../icons/ModelSelectionCheckIcon';
 import { resolveSplitMediaPickerState } from './mediaModelPickerInteraction';
 
 interface SavedMediaSelection {
@@ -699,8 +700,8 @@ const resolveMediaModelIcon = (model: MediaModel): React.ReactNode => {
   return getProviderIcon(hint?.iconKey ?? ProviderName.Custom);
 };
 
-const renderMediaModelIcon = (model: MediaModel, compact: boolean): React.ReactNode => {
-  const sizeClassName = compact ? 'h-3.5 w-3.5' : 'h-5 w-5';
+const renderMediaModelIcon = (model: MediaModel): React.ReactNode => {
+  const sizeClassName = 'h-4 w-4';
   if (model.iconUrl || model.iconUrlDark) {
     return (
       <span className={`${sizeClassName} flex shrink-0 items-center justify-center`}>
@@ -1607,7 +1608,7 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
                   }`}
                 >
                   {/* 模型头像 */}
-                  {renderMediaModelIcon(model, useSeparateModelList)}
+                  {renderMediaModelIcon(model)}
                   {/* 模型名称 */}
                   <span className={useSeparateModelList
                     ? 'min-w-0 truncate text-sm font-normal leading-6 text-[#181818] dark:text-foreground'
@@ -1636,22 +1637,7 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
                     </span>
                   )}
                   <span className={`flex shrink-0 items-center justify-center ${useSeparateModelList ? 'h-4 w-4' : 'h-5 w-5'}`}>
-                    {isSelected && (
-                      <svg
-                        aria-hidden="true"
-                        viewBox="0 0 20 20"
-                        fill="none"
-                        className="h-4 w-4 text-[#294AFB] dark:text-white"
-                      >
-                        <path
-                          d="M16.25 5.75 8.5 13.5 4.75 9.75"
-                          stroke="currentColor"
-                          strokeWidth="2"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                        />
-                      </svg>
-                    )}
+                    {isSelected && <ModelSelectionCheckIcon />}
                   </span>
                 </button>
               );

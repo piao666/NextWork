@@ -9,6 +9,34 @@ import MarkdownContent, {
   shouldUseLargeMarkdownPreview,
 } from './MarkdownContent';
 
+test('renders local document links with a 12 percent blue background without changing web links', () => {
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, {
+    content: '[report.docx](file:///C:/project/report.docx) [website](https://example.com)',
+  }));
+  const fileLink = html.match(/<a[^>]*href="file:[^>]*>/)?.[0];
+  const webLink = html.match(/<a[^>]*href="https:[^>]*>/)?.[0];
+
+  expect(fileLink).toContain('rounded-[4px] bg-[#294AFB]/[0.12]');
+  expect(fileLink).toContain('text-[#294AFB]');
+  expect(fileLink).not.toContain('text-white');
+  expect(html).not.toContain('brightness-0 invert');
+  expect(webLink).not.toContain('bg-[#294AFB]');
+  expect(webLink).toContain('text-primary');
+});
+
+test('keeps the file icon beside a wrapping long path in narrow conversation columns', () => {
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, {
+    content: '[C:\\Users\\25512\\NextWork\\project\\今日AI新闻速览_20261009.docx](file:///C:/Users/25512/NextWork/project/report.docx)',
+  }));
+  const fileLink = html.match(/<a[^>]*href="file:[\s\S]*?<\/a>/)?.[0];
+
+  expect(fileLink).toContain('min-w-0 max-w-full flex-nowrap items-start');
+  expect(fileLink).not.toContain('flex-wrap');
+  expect(fileLink).toContain('h-3.5 w-3.5 shrink-0');
+  expect(fileLink).toContain('markdown-file-link min-w-0 flex-1 break-words [overflow-wrap:anywhere]');
+  expect(fileLink).toContain('bg-[#294AFB]/[0.12]');
+});
+
 test('large markdown preview threshold only applies to oversized content', () => {
   expect(shouldUseLargeMarkdownPreview('x'.repeat(8 * 1024))).toBe(false);
   expect(shouldUseLargeMarkdownPreview('x'.repeat(8 * 1024 + 1))).toBe(true);

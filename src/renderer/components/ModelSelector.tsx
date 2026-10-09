@@ -1,5 +1,4 @@
 import {
-  CheckIcon,
   ChevronDownIcon,
   ChevronRightIcon,
   ClockIcon,
@@ -11,13 +10,15 @@ import React from 'react';
 import { createPortal } from 'react-dom';
 import { useDispatch, useSelector } from 'react-redux';
 
-import { getProviderIcon, ProviderIconId } from '../providers/uiRegistry';
+import { getProviderIcon, resolveModelIconProviderKey } from '../providers/uiRegistry';
 import { authService } from '../services/auth';
 import { i18nService } from '../services/i18n';
 import { RootState } from '../store';
 import type { Model } from '../store/slices/modelSlice';
 import { getModelIdentityKey, isSameModelIdentity, setSelectedModel } from '../store/slices/modelSlice';
 import Modal from './common/Modal';
+import ModelSelectionCheckIcon from './icons/ModelSelectionCheckIcon';
+import ModelIcon, { needsDarkInvert } from './ModelIcon';
 import { getModelSelectorModels, getServerModelCategory, SERVER_MODEL_CATEGORIES, type ServerModelCategory } from './modelSelectorModels';
 
 interface ModelSelectorProps {
@@ -262,26 +263,6 @@ export function isModelAgenticBlocked(
     && model.agenticReady !== true;
 }
 
-const MODEL_ICON_PROVIDER_HINTS: Array<{ pattern: RegExp; providerName: ProviderName | ProviderIconId }> = [
-  { pattern: /doubao|豆包/i, providerName: ProviderIconId.Doubao },
-  { pattern: /deepseek/i, providerName: ProviderName.DeepSeek },
-  { pattern: /minimax/i, providerName: ProviderName.Minimax },
-  { pattern: /kimi|moonshot/i, providerName: ProviderName.Moonshot },
-  { pattern: /glm|zhipu/i, providerName: ProviderName.Zhipu },
-  { pattern: /qwen|qwq|qvq/i, providerName: ProviderName.Qwen },
-  { pattern: /claude|anthropic/i, providerName: ProviderName.Anthropic },
-  { pattern: /gemini/i, providerName: ProviderName.Gemini },
-  { pattern: /gpt|openai/i, providerName: ProviderName.OpenAI },
-  { pattern: /hy3|youdao/i, providerName: ProviderName.Youdaozhiyun },
-];
-
-// 天翼云 / GLM 的 logo 是深色位图，深色模式下需要反白；其他 provider 的 logo 保留品牌色不变
-const TIANYI_CLOUD_PATTERN = /天翼|tianyi|ctyun|esurfing|e-?surfing|ecloud|chinatelecom/i;
-const GLM_PATTERN = /^glm/i;
-const needsDarkInvert = (model: Pick<Model, 'name' | 'id' | 'iconUrl'>): boolean =>
-  TIANYI_CLOUD_PATTERN.test(`${model.name} ${model.id ?? ''} ${model.iconUrl ?? ''}`)
-  || GLM_PATTERN.test(`${model.name} ${model.id ?? ''}`);
-
 const ModelSelector: React.FC<ModelSelectorProps> = ({
   dropdownDirection = 'auto',
   value,
@@ -409,15 +390,6 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     ? 'font-normal text-[13px] leading-5'
     : 'font-medium text-sm';
   const triggerIconClassName = compact ? 'h-3.5 w-3.5' : 'h-4 w-4';
-  const resolveModelIconProviderKey = (model: Model): string => {
-    const providerKey = model.providerKey?.trim();
-    if (providerKey && providerKey !== ProviderName.LobsteraiServer) return providerKey;
-
-    const searchableText = `${model.name} ${model.id}`;
-    return MODEL_ICON_PROVIDER_HINTS.find(({ pattern }) => pattern.test(searchableText))?.providerName
-      ?? providerKey
-      ?? '';
-  };
   const renderProviderIcon = (model: Model): React.ReactNode => {
     const icon = getProviderIcon(resolveModelIconProviderKey(model));
     if (!React.isValidElement<{ className?: string }>(icon)) return icon;
@@ -462,7 +434,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     return () => {
       document.removeEventListener('mousedown', handleClickOutside, true);
     };
-  }, [isOpen]);
+  }, [isOpen, setIsOpen]);
 
   const resolveDirection = React.useCallback(() => {
     if (dropdownDirection !== 'auto') return dropdownDirection;
@@ -752,7 +724,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     };
     document.addEventListener('keydown', handleEscape);
     return () => document.removeEventListener('keydown', handleEscape);
-  }, [isOpen, isThinkingMenuOpen]);
+  }, [isOpen, isThinkingMenuOpen, setIsOpen]);
 
   React.useEffect(() => () => {
     if (hoverTimerRef.current) clearTimeout(hoverTimerRef.current);
@@ -879,6 +851,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
         onMouseEnter={(e) => handleModelHover(model, e)}
         onMouseLeave={handleModelHoverEnd}
         aria-disabled={blocked || selectionDisabled}
+        aria-pressed={selected}
         className={`flex h-8 w-full items-center gap-2 px-2 py-1.5 text-left text-black transition-colors dark:text-claude-darkText ${
           selectionDisabled
             ? 'cursor-not-allowed opacity-50'
@@ -886,13 +859,11 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
               ? 'cursor-pointer opacity-50'
               : blocked
               ? 'cursor-pointer opacity-60 hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-claude-darkSurfaceHover'
-              : selected
-                ? 'bg-[#E1E3E8] dark:bg-[#212C46]'
-                : 'hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-claude-darkSurfaceHover'
+              : 'hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-claude-darkSurfaceHover'
         }`}
       >
         {renderModelIcon(model)}
-        <span className={`min-w-0 truncate text-sm leading-5 ${selected ? 'font-medium' : 'font-normal'}`}>
+        <span className="min-w-0 truncate text-sm font-normal leading-5">
           {model.name}
         </span>
         {model.costMultiplier != null && model.costMultiplier > 0 && (
@@ -915,9 +886,9 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
         {restricted && !agenticBlocked && (
           <LockClosedIcon className="h-3.5 w-3.5 shrink-0 text-secondary" />
         )}
-        {selected && !blocked && (
-          <CheckIcon className="h-4 w-4 shrink-0 text-primary" strokeWidth={2.5} />
-        )}
+        <span aria-hidden="true" className="flex h-4 w-4 shrink-0 items-center justify-center">
+          {selected && !blocked && <ModelSelectionCheckIcon />}
+        </span>
       </button>
     );
   };
@@ -960,27 +931,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     );
   };
 
-  const renderModelIcon = (model: Model) => (
-    <span className="flex h-5 w-5 shrink-0 items-center justify-center text-secondary">
-      {model.iconUrl || model.iconUrlDark ? (
-        <>
-          <img
-            src={model.iconUrl || model.iconUrlDark}
-            alt={model.name}
-            className="h-5 w-5 rounded object-cover dark:hidden"
-          />
-          <img
-            src={model.iconUrlDark || model.iconUrl}
-            alt=""
-            aria-hidden="true"
-            className={`hidden h-5 w-5 rounded object-cover dark:block ${!model.iconUrlDark && needsDarkInvert(model) ? 'brightness-0 invert' : ''}`}
-          />
-        </>
-      ) : (
-        renderProviderIcon(model)
-      )}
-    </span>
-  );
+  const renderModelIcon = (model: Model) => <ModelIcon model={model} />;
 
   const renderServerModelItem = (model: Model) => {
     const selected = isSelected(model);
@@ -1000,6 +951,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
           onMouseEnter={(event) => handleModelHover(model, event)}
           onMouseLeave={handleModelHoverEnd}
           aria-disabled={restricted || selectionDisabled}
+          aria-pressed={selected}
           className={`group flex h-8 w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors ${
             selectionDisabled
               ? 'cursor-not-allowed opacity-50'
@@ -1007,9 +959,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
                 ? 'cursor-pointer opacity-50'
                 : restricted
                 ? 'cursor-pointer opacity-60 hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-claude-darkSurfaceHover'
-                : selected
-                  ? 'bg-[#E1E3E8] dark:bg-[#212C46]'
-                  : 'hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-claude-darkSurfaceHover'
+                : 'hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-claude-darkSurfaceHover'
           }`}
         >
           {renderModelIcon(model)}
@@ -1024,6 +974,9 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
           {restricted && (
             <LockClosedIcon className="h-3.5 w-3.5 shrink-0 text-secondary" />
           )}
+          <span aria-hidden="true" className="flex h-4 w-4 shrink-0 items-center justify-center">
+            {selected && !restricted && <ModelSelectionCheckIcon />}
+          </span>
         </button>
       </div>
     );
@@ -1232,7 +1185,6 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
     );
   };
 
-  // Auto 模式行位于下拉顶部；与普通模型选项一致，仅在选中时显示确认标记。
   const renderAutoSwitchRow = () => autoSwitch && (
     <button
       type="button"
@@ -1250,9 +1202,12 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
         />
         <span className="min-w-0 truncate">{i18nService.t('modelAutoModeLabel')}</span>
       </span>
-      {autoSwitch.on && (
-        <CheckIcon className="h-4 w-4 shrink-0 text-[#7C3AED]" strokeWidth={2.5} aria-hidden="true" />
-      )}
+      <span
+        aria-hidden="true"
+        className={`inline-flex h-[16px] w-[26px] shrink-0 items-center rounded-[999px] p-[2px] transition-colors ${autoSwitch.on ? 'bg-[#294AFB]' : 'bg-[#D9D9D9] dark:bg-neutral-600'}`}
+      >
+        <span className={`h-3 w-3 shrink-0 rounded-full bg-white shadow-sm transition-transform ${autoSwitch.on ? 'translate-x-[10px]' : 'translate-x-0'}`} />
+      </span>
     </button>
   );
 
@@ -1295,14 +1250,11 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
               <button
                 type="button"
                 onClick={() => handleModelSelect(null)}
-                className={`w-full px-3 py-2 text-left dark:text-claude-darkText text-claude-text flex items-center justify-between gap-2 transition-colors ${
-                  !selectedModel
-                    ? 'bg-primary/10 dark:bg-primary/15'
-                    : 'dark:hover:bg-claude-darkSurfaceHover hover:bg-claude-surfaceHover'
-                }`}
+                aria-pressed={!selectedModel}
+                className="w-full px-3 py-2 text-left dark:text-claude-darkText text-claude-text flex items-center justify-between gap-2 transition-colors dark:hover:bg-claude-darkSurfaceHover hover:bg-claude-surfaceHover"
               >
-                <span className={`truncate text-[13px] leading-5 ${!selectedModel ? 'font-medium' : 'font-normal'}`}>{defaultLabel}</span>
-                {!selectedModel && <CheckIcon className="h-4 w-4 shrink-0 text-primary" strokeWidth={2.5} />}
+                <span className="truncate text-[13px] font-normal leading-5">{defaultLabel}</span>
+                {!selectedModel && <ModelSelectionCheckIcon />}
               </button>
             )}
             {renderModelRows(visibleSections.primaryModels)}

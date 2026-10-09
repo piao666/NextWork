@@ -3,6 +3,8 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, test } from 'vitest';
 
 import { i18nService } from '../../services/i18n';
+import { DEFAULT_SIDEBAR_WIDTH } from '../agentSidebar/constants';
+import SidebarMenuIcon, { SidebarMenuIconName } from '../icons/SidebarMenuIcon';
 import WindowsAppTitleBar from './WindowsAppTitleBar';
 
 const originalWindowDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'window');
@@ -31,6 +33,17 @@ const renderTitleBar = (
 };
 
 describe('WindowsAppTitleBar', () => {
+  test('defaults to a 260px sidebar with an 18px enterprise-name gap and normal text', () => {
+    const html = renderTitleBar('win32', { systemName: 'Example Enterprise' });
+
+    expect(DEFAULT_SIDEBAR_WIDTH).toBe(260);
+    expect(html).toContain(`style="width:${DEFAULT_SIDEBAR_WIDTH}px"`);
+    expect(html).toContain('mt-[18px]');
+    expect(html).toContain('h-[92px]');
+    expect(html).toContain('text-[18px] font-normal');
+    expect(html).not.toContain('font-bold');
+  });
+
   test('collapsed: no enterprise name; keeps collapsed actions at content width', () => {
     const html = renderTitleBar('win32', {
       isSidebarCollapsed: true,
@@ -40,6 +53,11 @@ describe('WindowsAppTitleBar', () => {
 
     expect(html).not.toContain('Example Enterprise');
     expect(html).not.toContain('style="width:220px"');
+    const expectedIcon = renderToStaticMarkup(React.createElement(SidebarMenuIcon, {
+      name: SidebarMenuIconName.NewTask,
+      className: 'h-4 w-4',
+    }));
+    expect(html).toContain(expectedIcon);
   });
 
   test.each([
@@ -85,11 +103,11 @@ describe('WindowsAppTitleBar', () => {
     }
     expect(html.match(/h-3 w-3/g)).toHaveLength(3);
     expect(html).toContain('h-12 shrink-0 items-center justify-end bg-surface-raised px-3 py-3');
-    expect(html).toContain('absolute left-0 top-0 z-10 flex h-[78px]');
+    expect(html).toContain('absolute left-0 top-0 z-10 flex h-[92px]');
     expect(html).toContain('bg-surface-raised px-3 pt-5');
     expect(html).toContain('h-4 w-full shrink-0');
-    expect(html).toContain('mt-1 flex h-[38px] min-w-0 flex-col gap-1 self-stretch pl-2');
-    expect(html).toContain('text-[18px] font-bold leading-[22px] text-[#181818]');
+    expect(html).toContain('mt-[18px] flex h-[38px] min-w-0 flex-col gap-1 self-stretch pl-2');
+    expect(html).toContain('text-[18px] font-normal leading-[22px] text-[#181818]');
     expect(html).toContain('text-xs font-normal leading-3 text-[#797979]');
   });
 });

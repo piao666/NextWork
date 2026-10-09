@@ -1,7 +1,8 @@
-import { ChevronDownIcon, PlusIcon } from '@heroicons/react/24/outline';
+import { PlusIcon } from '@heroicons/react/24/outline';
 import React from 'react';
 
 import { i18nService } from '../../services/i18n';
+import SidebarExpandIcon from '../icons/SidebarExpandIcon';
 import Tooltip, { TooltipAlign, TooltipPosition } from '../ui/Tooltip';
 
 interface MyAgentSidebarHeaderProps {
@@ -18,18 +19,15 @@ const MyAgentSidebarHeader: React.FC<MyAgentSidebarHeaderProps> = ({
   showCreateAgentButton = true,
 }) => {
   return (
-    <div data-skin-sidebar-section="my-tasks" className="agent-sidebar-row-box group sticky top-0 z-30 flex h-[30px] items-center justify-between bg-surface-raised">
+    <div data-skin-sidebar-section="my-tasks" className="agent-sidebar-row-box agent-sidebar-section-mask group sticky top-0 z-30 flex h-[18px] items-center justify-between bg-surface-raised">
       <button
         type="button"
         onClick={onToggleExpanded}
-        className="flex h-full min-w-0 flex-1 items-center gap-1 rounded-md pl-1 text-left text-[12px] text-[#181818] transition-colors hover:bg-[rgba(225,227,232,0.5)] dark:text-white dark:hover:bg-[rgba(255,255,255,0.08)]"
+        className="flex h-full min-w-0 flex-1 items-center gap-1.5 rounded-md py-0 pl-1 text-left text-[12px] font-normal leading-[18px] text-[#797979] transition-colors hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-[rgba(255,255,255,0.08)]"
         aria-expanded={isExpanded}
       >
         <span className="truncate">{i18nService.t('myAgentSidebarTitle')}</span>
-        <ChevronDownIcon
-          className={`h-3.5 w-3.5 shrink-0 text-[#797979] transition-transform ${isExpanded ? '' : '-rotate-90'}`}
-          aria-hidden="true"
-        />
+        <SidebarExpandIcon isExpanded={isExpanded} />
       </button>
       <div className="flex shrink-0 items-center">
         {showCreateAgentButton && (

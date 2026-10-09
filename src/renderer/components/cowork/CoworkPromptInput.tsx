@@ -7,7 +7,6 @@ import {
   PauseCircleIcon,
   PlayCircleIcon,
 } from '@heroicons/react/24/outline';
-import { ArrowUpIcon } from '@heroicons/react/24/solid';
 import { AuthSubscriptionStatus } from '@shared/auth/constants';
 import {
   BrowserAnnotationAnchorKind,
@@ -40,11 +39,11 @@ import {
 import { isPlanImplementationApproval } from '../../../shared/cowork/planMode';
 import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
 import type { CoworkSkillPlacement } from '../../../shared/cowork/skillPlacement';
-import { LibraryThumbnailRequestPriority, PdfVisionRenderSize } from '../../../shared/library/thumbnail';
 import {
   type CoworkPendingSteer,
   CoworkSteerStatus,
 } from '../../../shared/cowork/steer';
+import { LibraryThumbnailRequestPriority, PdfVisionRenderSize } from '../../../shared/library/thumbnail';
 import { agentService } from '../../services/agent';
 import { authService } from '../../services/auth';
 import { configService, ConfigServiceEvent } from '../../services/config';
@@ -69,8 +68,8 @@ import {
 } from '../../services/logReporter';
 import {
   applyModelModePreference,
-  HOME_CONTEXT_KEY,
   hasEverPickedManually,
+  HOME_CONTEXT_KEY,
   migrateSessionModelMode,
   readSessionManualModel,
   readSessionModelMode,
@@ -509,7 +508,7 @@ const ContextLabelMaxLength = {
 const READ_ONLY_CONTEXT_COMPACT_WIDTH = 168;
 const LARGE_TOOLBAR_COMPACT_WIDTH = 520;
 const LARGE_PROMPT_SURFACE_CLASS = 'relative z-10 flex min-h-[140px] max-h-[320px] flex-col overflow-hidden rounded-2xl border border-[#EBEBEB] bg-surface shadow-[0px_4px_10px_0px_rgba(0,0,0,0.02)] dark:border-border';
-const LARGE_PROMPT_CONTEXT_FOOTER_CLASS = '-mt-2 min-h-10 rounded-b-2xl bg-black/[0.035] px-4 pb-2 pt-3.5 dark:bg-white/[0.05]';
+const LARGE_PROMPT_CONTEXT_FOOTER_CLASS = '-mt-2 min-h-10 rounded-b-2xl pl-[22px] pr-4 pb-2 pt-3.5';
 // Fixed textarea height while it holds quick-action template text (~7 lines
 // at 22px line-height plus padding). Shorter than maxHeight so the shortest
 // templates don't leave a large blank area; longer templates scroll inside.
@@ -5151,7 +5150,11 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       aria-label={i18nService.t('sendMessage')}
       title={sendButtonTitle}
     >
-      <ArrowUpIcon className={largeSendIconSizeClass} />
+      <i
+        aria-hidden="true"
+        className={`iconfont icon-NC_icon_fasong inline-flex items-center justify-center ${largeSendIconSizeClass}`}
+        style={{ fontSize: useCompactSendButton ? 16 : 18, lineHeight: 1 }}
+      />
     </button>
   );
 
@@ -5641,15 +5644,15 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   };
 
   const readOnlyContextRow = isLarge && showReadOnlyContext && !useHomeContextLayout ? (
-    <div className={`${LARGE_PROMPT_CONTEXT_FOOTER_CLASS} grid grid-cols-[minmax(0,1fr)_auto] items-center`}>
+    <div className={`${LARGE_PROMPT_CONTEXT_FOOTER_CLASS} grid grid-cols-[minmax(0,1fr)_auto] items-center bg-transparent`}>
       <div ref={readOnlyContextGroupRef} className="flex min-w-0 items-center gap-1">
         <button
           type="button"
           onClick={() => handleFolderSelectButton(showFolderMenu)}
           className={`flex h-7 items-center rounded-lg text-[13px] text-secondary transition-colors hover:bg-background/80 hover:text-foreground ${
             isReadOnlyContextCompact
-              ? 'w-7 flex-none justify-center'
-              : 'min-w-0 shrink gap-1.5 pl-[6px] pr-2'
+              ? 'w-7 flex-none justify-start'
+              : 'min-w-0 shrink gap-1.5 pl-0 pr-2'
           }`}
           title={workingDirectory || i18nService.t('noFolderSelected')}
           aria-label={i18nService.t('coworkOpenFolder')}
@@ -5953,7 +5956,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
                   </div>
                 </div>
               </div>
-              <div className={`${LARGE_PROMPT_CONTEXT_FOOTER_CLASS} flex items-center gap-1`}>
+              <div className={`${LARGE_PROMPT_CONTEXT_FOOTER_CLASS} flex items-center gap-1 bg-black/[0.035] dark:bg-white/[0.05]`}>
                 {showFolderSelector && (
                   <div className="relative min-w-0 shrink">
                     <button
@@ -5965,7 +5968,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
                         });
                         setShowFolderMenu(!showFolderMenu);
                       }}
-                      className={`flex h-7 max-w-[260px] items-center gap-1.5 rounded-lg pl-[6px] pr-2 text-[13px] transition-colors ${
+                      className={`flex h-7 max-w-[260px] items-center gap-1.5 rounded-lg pl-0 pr-2 text-[13px] transition-colors ${
                         showFolderRequiredWarning
                           ? 'ring-1 ring-warning text-warning animate-shake'
                           : `text-secondary hover:bg-background/80 hover:text-foreground ${
@@ -6216,7 +6219,11 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
                   aria-label={i18nService.t('sendMessage')}
                   title={sendButtonTitle}
                 >
-                  <ArrowUpIcon className="h-[17px] w-[17px]" />
+                  <i
+                    aria-hidden="true"
+                    className="iconfont icon-NC_icon_fasong inline-flex h-[17px] w-[17px] items-center justify-center"
+                    style={{ fontSize: 17, lineHeight: 1 }}
+                  />
                 </button>
               </div>
             )}

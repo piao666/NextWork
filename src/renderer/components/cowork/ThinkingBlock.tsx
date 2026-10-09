@@ -61,8 +61,7 @@ const renderContentWithLinks = (text: string): React.ReactNode => {
 /**
  * 整轮思考的合并块（2026-09-24 起一个话题只有这一个思考块，各段思考内容
  * 在 AssistantTurnBlock 里拼成一条再交进来）。外观与步骤条里那些行同构：
- * 一行「图标 + 思考过程 + 箭头」，没有卡片外框，左边缘跟工具行对齐；
- * 点这行展开正文，跑完自动收起。
+ * 流式时只显示正文，结束后显示标题，点标题展开正文，跑完自动收起。
  */
 const ThinkingBlock: React.FC<{
   message: CoworkMessage;
@@ -71,11 +70,13 @@ const ThinkingBlock: React.FC<{
   externalTranslation?: string | null;
   /** 回复块级的「显示原文 / 译成中文」开关 */
   externalShowTranslation?: boolean;
+  action?: React.ReactNode;
 }> = ({
   message,
   mapDisplayText,
   externalTranslation = null,
   externalShowTranslation = false,
+  action,
 }) => {
   const isCurrentlyStreaming = Boolean(message.metadata?.isStreaming);
   const [isExpanded, setIsExpanded] = useState(isCurrentlyStreaming);
@@ -112,28 +113,32 @@ const ThinkingBlock: React.FC<{
 
   return (
     <div className="overflow-hidden py-1">
-      {/* 行样式与 ActivityGroupBlock 的组头逐项对齐（图标 16px、gap 1.5、text-sm），
-          两行叠在一起时左边缘和文字基线都在同一条线上。 */}
-      <button
-        onClick={handleToggleExpanded}
-        aria-expanded={isExpanded}
-        className="flex max-w-full items-center gap-1.5 text-left group"
-      >
-        <i
-          className="iconfont icon-NW_icon_duihua_shendusikao flex-shrink-0 text-secondary group-hover:text-foreground transition-colors"
-          style={{ fontSize: 16, lineHeight: 1 }}
-          aria-hidden="true"
-        />
-        <span className="min-w-0 truncate text-sm transition-colors text-secondary group-hover:text-foreground">
-          {i18nService.t('reasoning')}
-        </span>
-        <ChevronRightIcon
-          className={`h-3 w-3 text-secondary flex-shrink-0 transition-transform duration-200 ${
-            isExpanded ? 'rotate-90' : ''
-          }`}
-        />
-      </button>
-      {isExpanded && (
+      {!isCurrentlyStreaming && (
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={handleToggleExpanded}
+            aria-expanded={isExpanded}
+            className="flex min-w-0 max-w-full items-center gap-1.5 text-left group/thinking"
+          >
+            <i
+              className="iconfont icon-NW_icon_duihua_shendusikao flex-shrink-0 text-secondary group-hover/thinking:text-foreground transition-colors"
+              style={{ fontSize: 16, lineHeight: 1 }}
+              aria-hidden="true"
+            />
+            <span className="min-w-0 truncate text-[15px] text-[#868686]">
+              {i18nService.t('reasoning')}
+            </span>
+            <ChevronRightIcon
+              className={`h-3 w-3 text-[#868686] flex-shrink-0 opacity-0 group-hover/thinking:opacity-100 group-focus-visible/thinking:opacity-100 transition-[transform,opacity] duration-200 ${
+                isExpanded ? 'rotate-90' : ''
+              }`}
+            />
+          </button>
+          {action && <div className="ml-auto flex shrink-0 items-center">{action}</div>}
+        </div>
+      )}
+      {(isCurrentlyStreaming || isExpanded) && (
         <div className="cowork-scrollbar ml-2 mt-1 max-h-[207px] overflow-y-auto border-l-4 border-border pl-4 pr-3 pb-2">
           <div className="text-xs leading-relaxed text-muted whitespace-pre-wrap pt-2">
             {renderContentWithLinks(renderedContent)}

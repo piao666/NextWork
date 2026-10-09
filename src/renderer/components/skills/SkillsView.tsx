@@ -1,7 +1,7 @@
 import React from 'react';
 
 import { i18nService } from '../../services/i18n';
-import ComposeIcon from '../icons/ComposeIcon';
+import SidebarMenuIcon, { SidebarMenuIconName } from '../icons/SidebarMenuIcon';
 import SidebarToggleIcon from '../icons/SidebarToggleIcon';
 import SkillsManager from './SkillsManager';
 
@@ -37,7 +37,7 @@ const SkillsView: React.FC<SkillsViewProps> = ({ isSidebarCollapsed, onToggleSid
                 onClick={onNewChat}
                 className="h-8 w-8 inline-flex items-center justify-center rounded-lg text-secondary hover:bg-surface-raised transition-colors"
               >
-                <ComposeIcon className="h-4 w-4" />
+                <SidebarMenuIcon name={SidebarMenuIconName.NewTask} className="h-4 w-4" />
               </button>
               {updateBadge}
             </div>
