@@ -1,9 +1,15 @@
+import crypto from 'crypto';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+
 import { describe, expect, test } from 'vitest';
 
 import {
   buildSessionDiagnosticsArchiveEntries,
   buildSessionDiagnosticsDefaultFileName,
   buildSessionDiagnosticsStats,
+  exportSessionDiagnosticsZip,
 } from './archive';
 import type { CoworkSessionDiagnosticsData } from './types';
 
@@ -164,5 +170,65 @@ describe('sessionDiagnosticsArchive', () => {
       visibleRailMessages: 1,
       maxToolResultContentChars: 11,
     });
+  });
+
+  test('lists an empty logs array when no logs ride along', () => {
+    const entries = buildSessionDiagnosticsArchiveEntries({
+      data: createDiagnosticsData(),
+      appVersion: '1.2.3',
+      exportedAt: '2026-07-03T00:00:00.000Z',
+    });
+
+    const manifest = JSON.parse(
+      entries.find((entry) => entry.archiveName === 'manifest.json')?.content ?? '{}',
+    );
+    expect(manifest.schemaVersion).toBe(2);
+    expect(manifest.logs).toEqual([]);
+  });
+
+  test('lists attached machine logs under logs/ in the manifest', () => {
+    const entries = buildSessionDiagnosticsArchiveEntries({
+      data: createDiagnosticsData(),
+      appVersion: '1.2.3',
+      exportedAt: '2026-07-03T00:00:00.000Z',
+      logEntries: [
+        { archiveName: 'main-2026-09-30.log', filePath: '/nowhere/main-2026-09-30.log' },
+        { archiveName: 'openclaw-2026-09-30.log', filePath: '/nowhere/openclaw-2026-09-30.log' },
+      ],
+    });
+
+    const manifest = JSON.parse(
+      entries.find((entry) => entry.archiveName === 'manifest.json')?.content ?? '{}',
+    );
+    expect(manifest.logs).toEqual([
+      'logs/main-2026-09-30.log',
+      'logs/openclaw-2026-09-30.log',
+    ]);
+  });
+
+  test('writes attached logs into the zip and skips ones that vanished', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'session-diagnostics-archive-'));
+    try {
+      const logPath = path.join(dir, 'main-2026-09-30.log');
+      // Incompressible payload: a run of repeated characters would deflate to
+      // almost nothing, which would not prove the log bytes reached the zip.
+      fs.writeFileSync(logPath, crypto.randomBytes(200_000));
+      const outputPath = path.join(dir, 'out.zip');
+
+      await exportSessionDiagnosticsZip(outputPath, {
+        data: createDiagnosticsData(),
+        appVersion: '1.2.3',
+        exportedAt: '2026-07-03T00:00:00.000Z',
+        logEntries: [
+          { archiveName: 'main-2026-09-30.log', filePath: logPath },
+          { archiveName: 'gone.log', filePath: path.join(dir, 'gone.log') },
+        ],
+      });
+
+      expect(fs.existsSync(outputPath)).toBe(true);
+      expect(fs.statSync(outputPath).size).toBeGreaterThan(150_000);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

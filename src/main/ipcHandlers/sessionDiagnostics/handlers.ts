@@ -8,6 +8,7 @@ import {
   exportSessionDiagnosticsZip,
 } from '../../sessionDiagnostics/archive';
 import { readSessionDiagnosticsData } from '../../sessionDiagnostics/repository';
+import type { CoworkSessionDiagnosticsLogEntry } from '../../sessionDiagnostics/types';
 
 export interface SessionDiagnosticsHandlerDeps {
   getDatabase: () => Database.Database;
@@ -18,6 +19,12 @@ export interface SessionDiagnosticsHandlerDeps {
    * zip 落盘，是「按 id 直取」里外泄面最大的一条，必须先过归属闸。
    */
   isSessionAccessibleForCurrentAccount: (sessionId: string | null | undefined) => boolean;
+  /**
+   * 采集随包带走的机器日志。日志是全机的（main / cowork / 网关 / 引擎），含所有
+   * 会话的文本，外泄面比会话数据本身更大；仍随包走，是因为日志只保留 7 天，
+   * 反馈回来时现场往往已经轮转没了，不打包就无法自证。
+   */
+  collectLogEntries?: () => CoworkSessionDiagnosticsLogEntry[];
 }
 
 const ensureZipFileName = (value: string): string => (
@@ -71,6 +78,7 @@ export function registerSessionDiagnosticsHandlers(
           data: diagnosticsData,
           appVersion: deps.getAppVersion(),
           exportedAt: new Date().toISOString(),
+          logEntries: deps.collectLogEntries?.() ?? [],
         });
 
         return { success: true, canceled: false, path: outputPath };

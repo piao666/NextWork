@@ -13798,6 +13798,27 @@ if (sessionAgentId !== 'main') {
     getAppVersion: () => app.getVersion(),
     getDownloadsPath: () => app.getPath('downloads'),
     isSessionAccessibleForCurrentAccount,
+    // Same log manifest the "export logs" handler ships. Logs are pruned after 7
+    // days, so a diagnostics package that leaves them out can arrive too late to
+    // prove anything — which is exactly how a 09-30 report lost its evidence.
+    collectLogEntries: () => {
+      const manager = getOpenClawEngineManager();
+      const windowsInstallTimingLogEntries = process.platform === 'win32'
+        ? Array.from(new Set([APP_NAME, 'NextWork', 'NextWorkTest', 'LobsterAI']))
+          .map((dirName) => ({
+            archiveName: `${dirName}-install-timing.log`,
+            filePath: path.join(app.getPath('appData'), dirName, 'install-timing.log'),
+          }))
+        : [];
+      return [
+        ...getRecentMainLogEntries(),
+        { archiveName: 'cowork.log', filePath: getCoworkLogPath() },
+        ...getRecentComputerUseLogEntries(),
+        ...manager.getRecentGatewayLogEntries(),
+        ...getRecentOpenClawDailyLogEntries(manager.getOpenClawDailyLogDir()),
+        ...windowsInstallTimingLogEntries,
+      ];
+    },
   });
 
   // ── Subagent tracking IPC ──────────────────────────────────────────────

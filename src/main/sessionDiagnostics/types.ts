@@ -61,3 +61,14 @@ export interface CoworkSessionDiagnosticsData {
   capsule: CoworkSessionDiagnosticsCapsuleRow | null;
   agent: CoworkSessionDiagnosticsAgentSnapshot | null;
 }
+
+/**
+ * A machine log file bundled into the diagnostics zip under `logs/`.
+ * Unlike the session rows above these are machine-wide, so a bundle carries
+ * every session's text — the price of being able to prove a failure at all,
+ * given logs are pruned after 7 days.
+ */
+export interface CoworkSessionDiagnosticsLogEntry {
+  archiveName: string;
+  filePath: string;
+}
