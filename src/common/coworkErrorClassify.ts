@@ -314,6 +314,32 @@ export function classifyErrorKey(error: string): string | null {
   return null;
 }
 
+/**
+ * 文本是不是「上游限流」这一族 —— 给**判定层**用，顶替缺失的结构化 failoverReason。
+ *
+ * 为什么需要它（2026-10-09 反馈包 01a9b4bb）：引擎把限流以 user-copy 文本透传
+ * （`⚠️ ⚠️ ⚠️ TPM (Tokens Per Minute) limit is exceeded for model: …`），而
+ * `coworkAutoFailover.ts` 的 `isAutoFailoverEligibleError` 只读
+ * `failoverReason` / `providerRuntimeFailureKind` / `httpCode` 三个结构化字段 ——
+ * 那条 metadata 里一个都没有，于是换模型这条路整条失效，落回「同模型立刻重驱」，
+ * 而 TPM 是分钟窗口，瞬时重驱必然撞回同一堵墙。详见该文件里
+ * `resolveTurnRecoveryDelayMs` 上方那段。
+ *
+ * **刻意复用 `classifyErrorKey` 而不是另写一条正则**：规则表的顺序就是判据的一部分 ——
+ * 欠费证据的窄判定（第 115 行 `QUOTA_INSUFFICIENT_EVIDENCE_PATTERN` → InsufficientBalance）
+ * 排在 rate-limit 规则（第 157 行）**之前**，直接自己写一条 rate 正则会把
+ * 「余额不足 / insufficient balance」抢答成限流，正是
+ * `insufficient-balance-vs-model-unavailable-0927` 踩过的坑。
+ *
+ * 判定层用文本兜底在本仓是既有范式（同一个 `coworkAutoFailover.ts` 里
+ * `isModelNotAllowedError`、`NON_RETRYABLE_MARKERS`、`isUpstreamContentInspectionError`
+ * 都是文本判据）—— 它不碰展示文案，不与「引擎返回什么就展示什么」冲突。
+ */
+export function isProviderRateLimitText(text: string | null | undefined): boolean {
+  const value = text?.trim();
+  return !!value && classifyErrorKey(value) === CoworkErrorI18nKey.RateLimit;
+}
+
 export function isLobsterAIQuotaExhaustedError(error: string): boolean {
   // 宽窄两条都要过：窄的是引擎/业务码口径（40200-40202、免费额度、本月积分），
   // 宽的是上游直回的欠费文案口径（「用户额度不足, 剩余额度: ¥0.000000」）。

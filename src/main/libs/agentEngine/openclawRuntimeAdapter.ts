@@ -9,6 +9,7 @@ import {
   classifyErrorKey,
   CoworkErrorI18nKey,
   isGenericLlmRequestFailedText,
+  isProviderRateLimitText,
   looksLikeLocalizedErrorCopy,
 } from '../../../common/coworkErrorClassify';
 import {
@@ -205,6 +206,7 @@ import {
   buildTurnRecoveryPrompt,
   isTurnRecoveryEligibleError,
   isTurnRecoveryEnabled,
+  resolveTurnRecoveryDelayMs,
   resolveTurnRecoveryMaxSteps,
 } from './coworkTurnRecovery';
 import { buildCoworkWorkspaceRehydrationBridge } from './coworkWorkspaceRehydration';
@@ -1174,6 +1176,12 @@ type ActiveTurn = {
   planModeSafetyRecoveryAbortedRunId?: string;
   /** Delayed recovery timer waiting for OpenClaw to release the aborted run's session file lock. */
   planModeSafetyRecoveryTimer?: ReturnType<typeof setTimeout>;
+  /**
+   * 限流轮的延迟重驱定时器（见 coworkTurnRecovery 的 resolveTurnRecoveryDelayMs）。
+   * 等待期 turn 保持 active —— 不 cleanup、不 resolve、不落 error，UI 停在
+   * 「执行中」扫光上；用户点停止或新 turn 顶掉时由 cleanupSessionTurn 清掉它。
+   */
+  turnRecoveryTimer?: ReturnType<typeof setTimeout>;
   /** Timestamp when this turn was created (for abort diagnostics). */
   startedAtMs: number;
   firstResponseTiming: FirstResponseTiming;
@@ -13886,7 +13894,7 @@ this.logAssistantModelLabel(
         && !turn.isPrewarmTurn
         && !this.stoppedSessions.has(sessionId)
         && !this.manuallyStoppedSessions.has(sessionId)
-        && isAutoFailoverEligibleError(errorMetadata)
+        && isAutoFailoverEligibleError(errorMetadata, rawErrorMessage)
       ) {
         const failedModel = turn.model || '';
         const triedModels = [...turn.autoFailover.triedModels, failedModel].filter(Boolean);
@@ -13916,6 +13924,9 @@ this.logAssistantModelLabel(
           const switchReason = errorMetadata.failoverReason
             || errorMetadata.providerRuntimeFailureKind
             || errorMetadata.httpCode
+            // 结构化字段全空、靠原文判出限流（2026-10-09 的 TPM 形状）——
+            // 让线上日志能区分「结构化字段」与「文本兜底」两条来路。
+            || (isProviderRateLimitText(rawErrorMessage) ? 'rate_limit(text)' : '')
             || 'unknown';
           console.warn(
             `[CoworkAutoFailover] session=${sessionId} model "${failedModel}" failed `
@@ -15003,11 +15014,35 @@ this.logAssistantModelLabel(
     const recoveryPrompt = buildTurnRecoveryPrompt(resendPayload.prompt);
 
     this.turnRecoveryStepCounters.set(sessionId, usedSteps + 1);
+    // 限流轮要等窗口过去才能重驱（见 resolveTurnRecoveryDelayMs）；其余形态保持
+    // 原有的「立刻重驱」语义不变。
+    const delayMs = resolveTurnRecoveryDelayMs(input, usedSteps + 1);
     console.warn(
       `[CoworkTurnRecovery] session=${sessionId} turn failed `
       + `(error=${String(input.errorMessage ?? input.stopReason ?? '').slice(0, 120)}); `
-      + `auto re-driving the turn (recovery step ${usedSteps + 1}/${maxSteps}).`,
+      + (delayMs > 0
+        ? `upstream rate limit — waiting ~${Math.round(delayMs / 1000)}s before re-driving `
+          + `(recovery step ${usedSteps + 1}/${maxSteps}).`
+        : `auto re-driving the turn (recovery step ${usedSteps + 1}/${maxSteps}).`),
     );
+    if (delayMs > 0) {
+      this.scheduleTurnRecoveryReDrive(sessionId, turn, recoveryPrompt, resendPayload.options, delayMs);
+    } else {
+      this.performTurnRecoveryReDrive(sessionId, turn, recoveryPrompt, resendPayload.options);
+    }
+    return true;
+  }
+
+  /**
+   * 「cleanup → resolve → 置 running → runTurn」原样搬出来，供立即重驱与延迟重驱
+   * 共用（2026-10-09 拆分，逻辑与拆分前逐字一致）。
+   */
+  private performTurnRecoveryReDrive(
+    sessionId: string,
+    turn: ActiveTurn,
+    recoveryPrompt: string,
+    options: RunTurnOptions,
+  ): void {
     this.cleanupSessionTurn(sessionId);
     this.resolveTurn(sessionId);
     // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
@@ -15017,7 +15052,7 @@ this.logAssistantModelLabel(
       this.emitSessionStatus(sessionId, 'running');
     }
     void this.runTurn(sessionId, recoveryPrompt, {
-      ...resendPayload.options,
+      ...options,
       // The user message is already persisted from the first attempt.
       skipInitialUserMessage: true,
     }).catch(retryError => {
@@ -15029,7 +15064,40 @@ this.logAssistantModelLabel(
       this.store.updateSession(sessionId, { status: 'error' });
       this.emit('error', sessionId, retryMessage);
     });
-    return true;
+  }
+
+  /**
+   * 限流轮的延迟重驱：等待期**保持 turn 与 turnToken 存活**（不 cleanup、不 resolve、
+   * 不落 error），到点后走与立即重驱同一条出口。
+   *
+   * 为什么不落 error 也不加提示：用户要的是「自动补上、无感」—— TPM 窗口过去后这轮
+   * 本来就会成功，界面停在既有的「执行中」状态行上就是正确语义；长等待另有
+   * RuntimeActivityTimeline 的 30s 提示兜底（MODEL_RESPONSE_WAITING_HINT_DELAY_MS）。
+   *
+   * 竞态：回调里按 turnToken 复核 —— 用户点停止（stoppedSessions /
+   * manuallyStoppedSessions）、新 turn 顶掉（activeTurns 换人）都直接放弃；
+   * turn 真被 cleanup 时 cleanupSessionTurn 会 clearTimeout 且置 undefined。
+   */
+  private scheduleTurnRecoveryReDrive(
+    sessionId: string,
+    turn: ActiveTurn,
+    recoveryPrompt: string,
+    options: RunTurnOptions,
+    delayMs: number,
+  ): void {
+    if (turn.turnRecoveryTimer) {
+      clearTimeout(turn.turnRecoveryTimer);
+    }
+    const turnToken = turn.turnToken;
+    turn.turnRecoveryTimer = setTimeout(() => {
+      const currentTurn = this.activeTurns.get(sessionId);
+      if (!currentTurn || currentTurn.turnToken !== turnToken) return;
+      currentTurn.turnRecoveryTimer = undefined;
+      if (this.stoppedSessions.has(sessionId) || this.manuallyStoppedSessions.has(sessionId)) {
+        return;
+      }
+      this.performTurnRecoveryReDrive(sessionId, currentTurn, recoveryPrompt, options);
+    }, delayMs);
   }
 
   private handleChatError(sessionId: string, turn: ActiveTurn, payload: ChatEventPayload): void {
@@ -16436,6 +16504,12 @@ this.logAssistantModelLabel(
       if (turn.planModeSafetyRecoveryTimer) {
         clearTimeout(turn.planModeSafetyRecoveryTimer);
         turn.planModeSafetyRecoveryTimer = undefined;
+      }
+      // 限流轮的延迟重驱定时器（见 scheduleTurnRecoveryReDrive）。走到这里说明
+      // turn 已经结束/被顶掉，等待中的那一轮不能复活。
+      if (turn.turnRecoveryTimer) {
+        clearTimeout(turn.turnRecoveryTimer);
+        turn.turnRecoveryTimer = undefined;
       }
       if (turn.finalCompletionTimer) {
         clearTimeout(turn.finalCompletionTimer);

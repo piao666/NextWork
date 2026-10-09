@@ -16,6 +16,8 @@
  * coworkAutoFailover.ts.
  */
 
+import { isProviderRateLimitText } from '../../../common/coworkErrorClassify';
+
 /** Turn recovery is on by default (兜底要的就是默认生效). Opt out for an
  * incident with COWORK_TURN_RECOVERY=0 — same shape as COWORK_AUTO_FAILOVER. */
 export function isTurnRecoveryEnabled(): boolean {
@@ -33,6 +35,42 @@ export function isTurnRecoveryEnabled(): boolean {
 export function resolveTurnRecoveryMaxSteps(): number {
   const raw = Number(process.env.COWORK_TURN_RECOVERY_MAX_STEPS);
   return Number.isFinite(raw) && raw >= 0 ? Math.trunc(raw) : 2;
+}
+
+/**
+ * 限流轮的等待时长 —— 默认 60s（TPM 是**每分钟**窗口），随重试步数递增，封顶 5 分钟。
+ *
+ * 为什么非要等（2026-10-09 反馈包 01a9b4bb）：模型跑完 9 次工具调用、只差收尾时撞上
+ * `⚠️ ⚠️ ⚠️ TPM (Tokens Per Minute) limit is exceeded for model: <id>`，而本模块原先
+ * **零延迟**地立刻同模型重驱 —— 分钟窗口还没过去，必然撞回同一堵墙，两次用尽后整轮落
+ * `status='error'`，用户一个字的结果都没拿到。
+ *
+ * 分工：auto 会话优先走 coworkAutoFailover 换模型（`isAutoFailoverEligibleError` 的
+ * 限流文本兜底会把这条路打开），**换不了**（候选链耗尽 / 候选不在服务端 catalog）才轮到
+ * 这里的等待重驱。两条都不落 error、都不让用户看见「任务执行失败」。
+ *
+ * 非限流一律返回 0，保持既有的「立刻重驱」语义不变；用户主动停止也返回 0（调用方本来
+ * 就被 `userAborted` 挡住，这里再挡一次是防御）。
+ *
+ * 数值 env：`COWORK_TURN_RECOVERY_RATE_LIMIT_DELAY_MS`（语义同 MAX_STEPS）。
+ */
+const DEFAULT_RATE_LIMIT_RECOVERY_DELAY_MS = 60_000;
+const MAX_RATE_LIMIT_RECOVERY_DELAY_MS = 300_000;
+
+function resolveRateLimitRecoveryBaseDelayMs(): number {
+  const raw = Number(process.env.COWORK_TURN_RECOVERY_RATE_LIMIT_DELAY_MS);
+  return Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : DEFAULT_RATE_LIMIT_RECOVERY_DELAY_MS;
+}
+
+/** 本次重驱前该等多久。`step` 从 1 起（第几次重驱）。 */
+export function resolveTurnRecoveryDelayMs(
+  input: TurnRecoveryEligibilityInput,
+  step = 1,
+): number {
+  if (input.userAborted) return 0;
+  if (!isProviderRateLimitText(input.errorMessage)) return 0;
+  const safeStep = Number.isFinite(step) && step > 0 ? Math.trunc(step) : 1;
+  return Math.min(resolveRateLimitRecoveryBaseDelayMs() * safeStep, MAX_RATE_LIMIT_RECOVERY_DELAY_MS);
 }
 
 /** The generic engine failure surface ("LLM request failed.") that the

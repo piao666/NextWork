@@ -61,6 +61,7 @@
  * 所有落点都必须带 `options.manualModelSelection !== true` 这一刀。
  */
 
+import { isProviderRateLimitText } from '../../../common/coworkErrorClassify';
 import { resolveDimensionOrderedChain } from './intentModelRouting';
 import type { IntentDimension } from './intentModelRouting';
 
@@ -93,16 +94,30 @@ const HTTP_FORBIDDEN = '403';
  * candidate instead of failing the turn. Absent metadata (unclassifiable
  * engine failures) does NOT fail over — an unknown shape gets the honest
  * error, not a silent model swap.
+ *
+ * 唯一的例外是**限流**（2026-10-09 反馈包 01a9b4bb）：引擎把限流以 user-copy 文本
+ * 透传，结构化字段可能一个都不带（现场 `errorDetail` 里只剩
+ * `{provider, model, modelSource, rawErrorMessage}`，`failoverReason` 缺失），
+ * 而它恰恰是最该换模型的一种失败 —— TPM 是**按模型**计的（原文
+ * `limit is exceeded for model: deepseek-v4.1-flash`），换一个模型立刻绕开窗口，
+ * 用户当场拿到结果。所以给这一族补文本判据（`errorText`）；其余「未知形态」
+ * 照旧不换，那条纪律没动。
+ *
+ * 文本判据复用 ERROR_RULES 的规则表顺序（见 isProviderRateLimitText），
+ * 欠费 / 账号类不会被误判成限流。
  */
-export function isAutoFailoverEligibleError(metadata: AutoFailoverErrorMetadata | undefined): boolean {
-  if (!metadata) return false;
+export function isAutoFailoverEligibleError(
+  metadata: AutoFailoverErrorMetadata | undefined,
+  errorText?: string | null,
+): boolean {
+  const meta = metadata ?? {};
 
-  const failoverReason = metadata.failoverReason?.trim();
+  const failoverReason = meta.failoverReason?.trim();
   if (failoverReason && SWITCHABLE_FAILOVER_REASONS.has(failoverReason)) {
     return true;
   }
 
-  const failureKind = metadata.providerRuntimeFailureKind?.trim();
+  const failureKind = meta.providerRuntimeFailureKind?.trim();
   if (failureKind && SWITCHABLE_FAILURE_KINDS.has(failureKind)) {
     return true;
   }
@@ -111,9 +126,14 @@ export function isAutoFailoverEligibleError(metadata: AutoFailoverErrorMetadata 
   // shape. A user-picked model still surfaces the error (picked sessions
   // never enter the failover path), an auto session switches candidates.
   if (
-    metadata.provider?.trim() === PROVIDER_LOBSTERAI_SERVER
-    && metadata.httpCode?.trim() === HTTP_FORBIDDEN
+    meta.provider?.trim() === PROVIDER_LOBSTERAI_SERVER
+    && meta.httpCode?.trim() === HTTP_FORBIDDEN
   ) {
+    return true;
+  }
+
+  // 文本兜底：引擎没给结构化字段，但原文明确是上游限流。
+  if (isProviderRateLimitText(errorText)) {
     return true;
   }
 
