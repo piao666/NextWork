@@ -78,27 +78,6 @@ test('auth: engine model-not-allowed verdict maps to the unavailable-model copy'
   expect(classifyError('Model not allowed: lobsterai-server/deepseek-v4-pro')).toBe('coworkErrorModelUnavailable');
 });
 
-// 上游（NewAPI）对「该分组下这个模型没挂任何可用渠道」的回执。它不是服务端泛故障：
-// 泛 503 规则（\b50[023]\b）会把用户支去「稍后重试」，可模型不换、渠道还是那个渠道，
-// 重试必然撞回同一句。归到 ModelUnavailable，用户看到的动作才是唯一有效的那个 —— 换模型。
-// 2026-10-09 用户反馈包 231231（会话 24e01b5d，qwen3.7-max）三轮「继续」全中此形。
-test('auth: upstream no-available-channel 503 maps to the unavailable-model copy', () => {
-  expect(classifyError(
-    'HTTP 503: 分组 nextclaw 下模型 qwen3.7-max 无可用渠道（distributor） (request id: 202610090315347301933208268d9d6finfHoPw)',
-  )).toBe('coworkErrorModelUnavailable');
-  expect(classifyError('no available channel for model gpt-4 under group default'))
-    .toBe('coworkErrorModelUnavailable');
-});
-
-// 守卫：泛 503 仍然归 ServerError（上面那条窄判定不许把「服务端真的挂了」一起吃掉）。
-// 引擎出站 IM 渠道那句 `no available channels detected` 同理不能误伤 —— 它说的是
-// 发消息的渠道，不是模型渠道。
-test('auth: generic 503 and outbound-channel copy stay out of the unavailable-model rule', () => {
-  expect(classifyError('HTTP 503: Service Unavailable')).toBe('coworkErrorServerError');
-  expect(classifyError('Channel is required (no available channels detected).'))
-    .not.toBe('coworkErrorModelUnavailable');
-});
-
 // 引擎在准备模型期间发现插件世代（plugin generation）已被换掉，就拒掉这一轮
 // （PreparedModelRuntimeOwnerNotPublishedError）。规则表原本不认识这句话，于是落进
 // formatScheduledTaskLastError 的兜底「任务执行出错，请重试。如果问题持续出现，请检查

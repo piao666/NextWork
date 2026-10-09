@@ -96,24 +96,6 @@ const QUOTA_INSUFFICIENT_EVIDENCE_PATTERN =
 const MODEL_CAPACITY_OVERLOAD_PATTERN =
   /overloaded_error|\boverloaded\b|(?:selected\s+)?model\s+(?:is\s+)?at capacity|system capacity(?: limits?)?|(?:service|model).*(?:high demand|high load)|服务过载|当前负载过高|系统容量(?:不足|限制)?/i;
 
-/**
- * 上游（NewAPI 系）「这个模型在当前令牌分组下一根可用渠道都没挂」的回执，形如
- * `HTTP 503: 分组 nextclaw 下模型 qwen3.7-max 无可用渠道（distributor）`。
- *
- * 它是**模型层面**的不可用（渠道没挂上），不是服务端泛故障 —— 表里那条
- * `\b50[023]\b` 的泛 503 规则会把用户支去「稍后重试」，可模型不换、渠道还是那个
- * 渠道，重试必然撞回同一句。归类必须与 `model not allowed` 一致（ModelUnavailable），
- * 用户看到的动作才是「换个模型」这个**唯一有效**的动作。
- *
- * 中文措辞是 NewAPI 硬编码的（`分组 X 下模型 Y 无可用渠道（distributor）`），
- * 本仓其它地方零占用，中文侧直接按字面认。英文侧必须带上模型语境 —— 引擎自己也有一条
- * `Channel is required (no available channels detected)`
- *（openclaw/src/infra/outbound/channel-selection.ts），说的是出站 IM 渠道、
- * 与模型无关，不能一起吃掉。
- */
-const MODEL_CHANNEL_UNAVAILABLE_PATTERN =
-  /无可用渠道|no available channels? (?:for|under) /i;
-
 const API_KEY_PATTERN = String.raw`(?:api\s*key|api[_-]?key|apikey)`;
 const OAUTH_TOKEN_PATTERN = String.raw`(?:oauth|access|refresh|bearer|id)[_ -]?token`;
 const UNAVAILABLE_NETWORK_CODE_PATTERN = String.raw`(?:ECONNREFUSED|ECONNRESET|ECONNABORTED|ENOTFOUND|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|EAI_AGAIN|UND_ERR_[A-Z_]+)`;
@@ -139,15 +121,6 @@ const ERROR_RULES: Array<[RegExp, string]> = [
   // 注意这一行必须排在权限规则后面：文本里带中文服务商名（企业AI工作台/...），
   // 少了这条规则时 looksLikeLocalizedErrorCopy 会把整行当成本地化文案原样透出。
   [/model not allowed/i, CoworkErrorI18nKey.ModelUnavailable],
-  // 上游「这个模型在当前分组下没有可用渠道」（见 MODEL_CHANNEL_UNAVAILABLE_PATTERN）。
-  // 与上一条同归 ModelUnavailable，用户动作都是「换个模型」。
-  //
-  // ⚠️ **必须排在下面 `\b50[023]\b` 那条泛 503 规则之前**，否则永远被它抢答成
-  // ServerError（「服务端出现错误，请稍后重试。」）。2026-10-09 用户反馈包 231231
-  // （会话 24e01b5d，模型 lobsterai-server/qwen3.7-max）实测：14:14 / 14:15 / 14:18
-  // 三轮「继续」全落回同一句 503，request id 各不相同 —— 每次都真打到了上游，
-  // 每次都被同一句话挡回。「稍后重试」是这条链路上唯一无效的动作。
-  [MODEL_CHANNEL_UNAVAILABLE_PATTERN, CoworkErrorI18nKey.ModelUnavailable],
   // Missing engine-side provider credentials ("No API key found for provider
   // <id>. Auth store: ... Configure auth for this agent (openclaw agents add
   // ...)"): the key was never configured/synced, not invalidated. Distinct
