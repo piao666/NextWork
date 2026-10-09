@@ -20,6 +20,7 @@ import {
 } from "./tool-loop-argument-churn.js";
 import { isKnownPollToolCall } from "./tool-loop-call-kind.js";
 import { getNoProgressStreak } from "./tool-loop-no-progress.js";
+import { getPingPongStreak } from "./tool-loop-ping-pong.js";
 import { TOOL_LOOP_WARNING_THRESHOLD } from "./tool-loop-thresholds.js";
 import { isWriteNoProgressOutcome } from "./tool-loop-write-outcome.js";
 
@@ -448,108 +449,6 @@ function getUnknownToolRepeatStreak(
   }
 
   return { count: streak, unknownToolName: repeatedUnknownToolName };
-}
-
-function getPingPongStreak(
-  history: readonly ToolCallRecord[],
-  currentSignature: string,
-): {
-  count: number;
-  pairedToolName?: string;
-  pairedSignature?: string;
-  noProgressEvidence: boolean;
-} {
-  const last = history.at(-1);
-  if (!last) {
-    return { count: 0, noProgressEvidence: false };
-  }
-
-  let otherSignature: string | undefined;
-  let otherToolName: string | undefined;
-  for (let i = history.length - 2; i >= 0; i -= 1) {
-    const call = history[i];
-    if (!call) {
-      continue;
-    }
-    if (call.argsHash !== last.argsHash) {
-      otherSignature = call.argsHash;
-      otherToolName = call.toolName;
-      break;
-    }
-  }
-
-  if (!otherSignature || !otherToolName) {
-    return { count: 0, noProgressEvidence: false };
-  }
-
-  let alternatingTailCount = 0;
-  for (let i = history.length - 1; i >= 0; i -= 1) {
-    const call = history[i];
-    if (!call) {
-      continue;
-    }
-    const expected = alternatingTailCount % 2 === 0 ? last.argsHash : otherSignature;
-    if (call.argsHash !== expected) {
-      break;
-    }
-    alternatingTailCount += 1;
-  }
-
-  if (alternatingTailCount < 2) {
-    return { count: 0, noProgressEvidence: false };
-  }
-
-  const expectedCurrentSignature = otherSignature;
-  if (currentSignature !== expectedCurrentSignature) {
-    return { count: 0, noProgressEvidence: false };
-  }
-
-  const tailStart = Math.max(0, history.length - alternatingTailCount);
-  let firstHashA: string | undefined;
-  let firstHashB: string | undefined;
-  let noProgressEvidence = true;
-  for (let i = tailStart; i < history.length; i += 1) {
-    const call = history[i];
-    if (!call) {
-      continue;
-    }
-    if (!call.resultHash) {
-      noProgressEvidence = false;
-      break;
-    }
-    if (call.argsHash === last.argsHash) {
-      if (!firstHashA) {
-        firstHashA = call.resultHash;
-      } else if (firstHashA !== call.resultHash) {
-        noProgressEvidence = false;
-        break;
-      }
-      continue;
-    }
-    if (call.argsHash === otherSignature) {
-      if (!firstHashB) {
-        firstHashB = call.resultHash;
-      } else if (firstHashB !== call.resultHash) {
-        noProgressEvidence = false;
-        break;
-      }
-      continue;
-    }
-    noProgressEvidence = false;
-    break;
-  }
-
-  // Need repeated stable outcomes on both sides before treating ping-pong as no-progress.
-  if (!firstHashA || !firstHashB) {
-    noProgressEvidence = false;
-  }
-
-  return {
-    count: alternatingTailCount + 1,
-    pairedToolName: last.toolName,
-    pairedSignature: last.argsHash,
-    noProgressEvidence,
-  };
 }
 
 function canonicalPairKey(signatureA: string, signatureB: string): string {

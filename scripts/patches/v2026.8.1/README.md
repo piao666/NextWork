@@ -799,6 +799,51 @@ dev 引擎跑 `vendor/openclaw-runtime/win-x64/`。**0927 起该目录已无 `ga
 **落盘方式**：补丁本体 + `openclaw/src/agents/tool-loop-detection.ts` 一起提交
 （不做 skip-worktree）。
 
+## ping-pong 交替被固定验证步骤打断（1009 落盘）
+
+**现象**：卓世科技 c1 原型任务（session `96e91139`，run `544a4943`）跑了 34 分钟未收敛，
+最终撞输出上限（`stopReason: "length"`，`maxTokens: 32768`）。诊断包 `messages.jsonl`
+取证：72 次 `edit` 全打在同一个 `maintenance.html` 上，第 8 次起退化为 A↔B 震荡——删掉
+Logo 里重复的「卓世科技」文字 → 渲染截图 → 又加回 → 再删……
+
+**根因不是「偶尔漏检」，是结构性漏检**。从第 32 个调用起模板固定为
+`[EDIT(A)] [EDIT(B)] exec read` 无限重复，三个检测器全部失效：
+
+| 检测器 | 失效机制 | 实际 vs 阈值 |
+|---|---|---|
+| `ping_pong` | 旧 `getPingPongStreak` 只扫**严格连续尾部**，并把「最近的异签名」当搭档——夹在中间的 `read` 顶替了真正的搭档，倒扫第三格就断 | count ≈ 3 ≪ 12 |
+| `generic_repeat` | 窗口 30 ÷ 阈值 10：窗口里 `edit(A)` 只出现 ≈7–8 次 | ≈7–8 ≪ 10 |
+| `argument_churn` | 遇 `toolName !== "edit"` 直接 break，且 warning-only | 恒 0 |
+
+**修法**：把 `getPingPongStreak` 从 `tool-loop-detection.ts` **搬进新模块**
+`src/agents/tool-loop-ping-pong.ts`，并把交替识别从「扫尾部」改成「**过滤法**」：
+
+1. 候选签名 = 窗口内出现 ≥2 次的 `argsHash` ∪ `{currentSignature}`
+2. 对每个无序对 `(X, Y)`：从 history 过滤出只含 X/Y 的子序列，要求长度 ≥2 且
+   **严格交替**，同时 `currentSignature ∈ {X, Y}` 且末尾签名 ≠ `currentSignature`
+3. 无进展证据：X 类 `resultHash` 各自全同、Y 类各自全同（沿用原语义）
+4. 取「**优先 `noProgressEvidence === true`，其次 count 大**」的那一对
+
+本案过滤后 = `A B A B …`（15 条）严格交替 ✓，`count = 16 ≥ 12` → **critical 阻断** ✓；
+`(exec, read)` 对因 `currentSignature = edit` 不在其中被自动排除，不会误报。
+
+**为什么拆模块**：`tool-loop-detection.ts` 已 768 有效行 > 700（`max-lines`），且不在
+`config/max-lines-baseline.txt`，而 ratchet 只允许 baseline 收缩、禁止新增——**拆分是该文件
+唯一合规的出路**（目录本就按检测器分文件：`tool-loop-no-progress.ts` / `-argument-churn.ts` /
+`-thresholds.ts` 等）。拆完 detection.ts 降到 677 行，顺手修掉既有 lint 红。
+
+**与既有测试的等价性**：连续交替场景下 `filtered.length == alternatingTailCount`，`count`
+语义完全一致；`does not flag ping-pong when alternation is broken` /
+`does not block a legitimate two-pass batch` / `does not block argument churn…` 三条靠
+「`currentSignature` 必须是这一对的一员」这一闸排除。单测 276 条全绿。
+
+**落盘方式**：补丁本体 + `openclaw/src/agents/tool-loop-detection.ts` + 新模块
+`tool-loop-ping-pong.ts` + 测试一起提交。
+
+**生效前提**：引擎跑的是编译产物（`dist/worker/worker.mjs`），本次是**函数重写 + 新模块**，
+无法用旧的字符串热修锚点方式，**必须重建 runtime**
+（`npm run openclaw:runtime:win-x64`）。
+
 ## 重新出现的 workspace setup marker 夺权（0918 上游 / 1001 落盘）
 
 **上游 commit**：`36454575c`，patch 名 `openclaw-workspace-setup-recovery.patch`。

@@ -579,6 +579,30 @@ const v20260801StrongPatchValidators = {
       ],
     },
   ],
+  'openclaw-ping-pong-interleaved-alternation.patch': [
+    {
+      file: 'src/agents/tool-loop-ping-pong.ts',
+      snippets: [
+        'export function getPingPongStreak(',
+        'const signatures = [...frequency]',
+        'const better =',
+      ],
+    },
+    {
+      file: 'src/agents/tool-loop-detection.ts',
+      snippets: ['import { getPingPongStreak } from "./tool-loop-ping-pong.js";'],
+      // The patch moves the alternation scan into its own module and replaces the
+      // tail scan with signature filtering. Pin the upstream algorithm's unique
+      // shape as forbidden: if `otherSignature`/`alternatingTailCount` reappear,
+      // the function was merged back (or the move was reverted) and the protected
+      // verification-step case is broken again. The judge line itself stays under
+      // openclaw-ping-pong-critical-threshold.patch and must survive unchanged.
+      forbiddenSnippets: [
+        'let otherSignature: string | undefined;',
+        'Math.max(0, history.length - alternatingTailCount)',
+      ],
+    },
+  ],
   'openclaw-edit-noop-no-terminate.patch': [
     {
       file: 'src/agents/sessions/tools/edit.ts',

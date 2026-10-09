@@ -1890,6 +1890,48 @@ describe("tool-loop-detection", () => {
       expect(loopResult.stuck).toBe(false);
     });
 
+    it("blocks ping-pong alternation split by a fixed verification step", () => {
+      const state = createState();
+      const readParams = { path: "/a.txt" };
+      const listParams = { dir: "/workspace" };
+      const verifyParams = { command: "screenshot" };
+
+      // read(A) list(B) exec(verify) 一轮轮重复。两个真实交替侧被固定验证步骤
+      // 隔开：上游「连续尾部 + 最近的异签名搭档」扫法在这里搭档会选到 verify，
+      // 且倒扫第三格就断，count 恒 ≈3，永远够不到阈值。过滤法应看穿 verify。
+      const rounds = 8;
+      for (let index = 0; index < rounds; index += 1) {
+        recordSuccessfulCall(
+          state,
+          "read",
+          readParams,
+          { content: [{ type: "text", text: "read stable" }], details: { ok: true } },
+          index * 3,
+        );
+        recordSuccessfulCall(
+          state,
+          "list",
+          listParams,
+          { content: [{ type: "text", text: "list stable" }], details: { ok: true } },
+          index * 3 + 1,
+        );
+        recordSuccessfulCall(
+          state,
+          "exec",
+          verifyParams,
+          { content: [{ type: "text", text: `shot ${index}` }], details: { ok: true } },
+          index * 3 + 2,
+        );
+      }
+
+      const loopResult = detectToolCallLoop(state, "read", readParams, enabledLoopDetectionConfig);
+      expectPingPongLoop(loopResult, {
+        level: "critical",
+        count: rounds * 2 + 1,
+        expectCriticalText: true,
+      });
+    });
+
     it("records fixed-size result hashes for large tool outputs", () => {
       const state = createState();
       const params = { action: "log", sessionId: "sess-big" };
