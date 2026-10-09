@@ -2799,7 +2799,11 @@ const ensureOpenClawRunningForCowork = async () => {
     console.log(`[CoworkTrace:ensureRunning] ${label} at +${Date.now() - traceStart}ms`);
   };
   trace('enter');
-  const configApplyStatus = await waitForOpenClawConfigApply('cowork engine startup');
+  const configApplyStatus = await waitForOpenClawConfigApply('cowork engine startup', {
+    // 发消息只看网关能不能收：deferred 期间新配置还没重启生效，但网关是 running，
+    // 旧配置照样能跑。拦住只会把「配置待应用」谎报成「引擎启动中」并让产品只读。
+    ignoreDeferredRestart: true,
+  });
   trace('after waitForOpenClawConfigApply');
   if (configApplyStatus) {
     trace(`returning configApplyStatus phase=${configApplyStatus.phase}`);
@@ -3296,6 +3300,16 @@ type SyncOpenClawConfigOptions = {
   restartGatewayIfRunning?: boolean;
   expectedImpact?: OpenClawConfigImpact;
   expectedServerModelIds?: string[];
+  /**
+   * 硬超时兜底（executeDeferredGatewayRestart）专用：跳过「有活跃任务就推迟」
+   * 守卫，真正执行这次重启。不设时保持原语义（活跃任务 → defer）。
+   *
+   * 2026-10-09 实录：deferred 的 5 分钟硬超时到点后调回本函数，又撞上同一个
+   * 活跃任务守卫 → 再次 defer，reason 前缀逐轮累加 `deferred:deferred:…`，
+   * 永不真正重启；`deferredRestartReason` 几乎恒为非空，导致所有会话发消息
+   * 都被判成「引擎启动中」。兜底路径必须能穿透它要兜底的那道守卫。
+   */
+  forceRestart?: boolean;
 };
 
 type SyncOpenClawConfigResult = {
@@ -3335,7 +3349,20 @@ const buildConfigApplyPendingStatus = (message: string): OpenClawEngineStatus =>
   };
 };
 
-const waitForOpenClawConfigApply = async (context: string): Promise<OpenClawEngineStatus | null> => {
+/**
+ * 配置同步／待应用状态对调用方的收敛点。
+ *
+ * options.ignoreDeferredRestart：调用方只关心「网关此刻能不能收消息」、不关心
+ * 新配置是否已重启生效时传 true。此时 deferred 直接放行 —— 网关仍在 running，
+ * deferred 只意味着「新配置等空闲才重启生效」，拿旧配置发消息完全成立。发消息
+ * 路径必须走这个分支：否则一次 deferred 就会把整个产品变成只读，还把原因谎报成
+ * 「引擎启动中」（2026-10-09 钉钉 MCP 变更 + 长任务实录：硬超时的兜底又被 defer
+ * 回来，`deferredRestartReason` 恒非空，所有会话发消息全被拒）。
+ */
+const waitForOpenClawConfigApply = async (
+  context: string,
+  options: { ignoreDeferredRestart?: boolean } = {},
+): Promise<OpenClawEngineStatus | null> => {
   const pendingApply = openClawConfigApplyState;
   if (pendingApply) {
     console.log(
@@ -3368,6 +3395,14 @@ const waitForOpenClawConfigApply = async (context: string): Promise<OpenClawEngi
   }
 
   if (deferredRestartReason) {
+    if (options.ignoreDeferredRestart) {
+      // 网关是 running 的，只是新配置待重启生效 —— 放行，别把它当障碍。
+      console.log(
+        '[OpenClawConfigApply] deferred restart pending, but caller accepts the running gateway;',
+        `proceeding. Context ${context}. Reason ${deferredRestartReason}.`,
+      );
+      return null;
+    }
     return buildConfigApplyPendingStatus(
       'OpenClaw is applying MCP configuration. Please try again shortly.',
     );
@@ -3474,10 +3509,18 @@ const executeDeferredGatewayRestart = async (reason: string) => {
   console.log(
     `${gwDiagTs()} executeDeferredGatewayRestart: performing deferred restart (reason: ${reason})`,
   );
+  // 只补一层 `deferred:` 前缀：reason 可能已经带着它（上一轮 defer 的 reason 被
+  // 原样传了回来），无条件再拼会写成 `deferred:deferred:…`（2026-10-09 实录）。
+  const deferredReason = reason.startsWith(DEFERRED_SYNC_REASON_PREFIX)
+    ? reason
+    : `${DEFERRED_SYNC_REASON_PREFIX}${reason}`;
   await syncOpenClawConfig({
-    reason: `${DEFERRED_SYNC_REASON_PREFIX}${reason}`,
+    reason: deferredReason,
     restartGatewayIfRunning: true,
     expectedImpact: OpenClawConfigImpact.Restart,
+    // 硬超时兜底：穿透活跃任务守卫真正重启。
+    // 见 SyncOpenClawConfigOptions.forceRestart 的 2026-10-09 说明。
+    forceRestart: true,
   });
 };
 
@@ -3755,7 +3798,11 @@ const _syncOpenClawConfigImpl = async (
     };
   }
 
-  if (hasActiveConfigRestartWorkloads()) {
+  // 有活跃任务时推迟重启，避免打断正在跑的 turn。但 forceRestart（deferred 的
+  // 5 分钟硬超时兜底）必须能穿透这道守卫：它就是为「等不到空闲也要重启、避免
+  // 配置漂移」而存在的，被自己拦下就退化成每 5 分钟空转一轮的死循环
+  // （2026-10-09：钉钉 MCP 变更 + 长任务，reason 累加到 `deferred:deferred:…`）。
+  if (hasActiveConfigRestartWorkloads() && !options.forceRestart) {
     console.log(`${D()} ──── RESTART DEFERRED (active workloads). reason=${options.reason}`);
     scheduleDeferredGatewayRestart(options.reason);
     return {
