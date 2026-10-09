@@ -59,6 +59,92 @@ return PNG_BYTES;
     expect(receivedSize).toEqual({ width: 480, height: 270 });
   });
 
+  test('lets a caller override the render size per request', async () => {
+    let receivedSize: { width: number; height: number } | undefined;
+    const service = new LibraryThumbnailService({
+      statFile: async () => createStat(100),
+      createThumbnail: async (_filePath, size) => {
+        receivedSize = size;
+        return PNG_BYTES;
+      },
+    });
+
+    await service.generate('/tmp/library-explicit-size.pdf', {
+      size: { width: 1240, height: 1754 },
+    });
+
+    expect(receivedSize).toEqual({ width: 1240, height: 1754 });
+  });
+
+  test('caches each render size separately for the same file', async () => {
+    const createCounts = new Map<string, number>();
+    const service = new LibraryThumbnailService({
+      statFile: async () => createStat(100),
+      createThumbnail: async (_filePath, size) => {
+        const sizeKey = `${size.width}x${size.height}`;
+        const next = (createCounts.get(sizeKey) ?? 0) + 1;
+        createCounts.set(sizeKey, next);
+        return Buffer.concat([PNG_BYTES, Buffer.from(sizeKey), Buffer.from([next])]);
+      },
+    });
+
+    const card = await service.generate('/tmp/library-two-sizes.pdf');
+    const vision = await service.generate('/tmp/library-two-sizes.pdf', {
+      size: { width: 1240, height: 1754 },
+    });
+    const cardAgain = await service.generate('/tmp/library-two-sizes.pdf');
+
+    expect(vision).not.toBe(card);
+    expect(cardAgain).toBe(card);
+    expect(Array.from(createCounts.values())).toEqual([1, 1]);
+  });
+
+  test('does not share an in-flight render across different sizes', async () => {
+    let createCount = 0;
+    const releases: Array<(value: Buffer) => void> = [];
+    const service = new LibraryThumbnailService({
+      statFile: async () => createStat(100),
+      createThumbnail: async () => {
+        createCount += 1;
+        return new Promise<Buffer>(resolve => {
+          releases.push(resolve);
+        });
+      },
+    });
+
+    const card = service.generate('/tmp/library-size-inflight.pdf');
+    const vision = service.generate('/tmp/library-size-inflight.pdf', {
+      size: { width: 1240, height: 1754 },
+    });
+    await flushTasks();
+    expect(createCount).toBe(2);
+
+    releases.forEach(release => release(PNG_BYTES));
+    await expect(Promise.all([card, vision])).resolves.toEqual([
+      PNG_DATA_URL,
+      PNG_DATA_URL,
+    ]);
+  });
+
+  test('falls back to the default size when the requested size is unusable', async () => {
+    const receivedSizes: Array<{ width: number; height: number }> = [];
+    const service = new LibraryThumbnailService({
+      statFile: async () => createStat(100),
+      createThumbnail: async (_filePath, size) => {
+        receivedSizes.push(size);
+        return PNG_BYTES;
+      },
+    });
+
+    // 三种非法输入都应落回默认尺寸；回退后的缓存键与「不传尺寸」一致，
+    // 所以同一路径只会真渲一次。
+    await service.generate('/tmp/library-bad-size.pdf', { size: { width: 0, height: -1 } });
+    await service.generate('/tmp/library-bad-size.pdf', { size: { width: 9000, height: 100 } });
+    await service.generate('/tmp/library-bad-size.pdf', { size: { width: Number.NaN, height: 100 } });
+
+    expect(receivedSizes).toEqual([{ width: 480, height: 270 }]);
+  });
+
   test('caches by resolved path, mtime and size', async () => {
     let mtimeMs = 100;
     let createCount = 0;

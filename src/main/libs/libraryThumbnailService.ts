@@ -9,6 +9,7 @@ import {
   LibraryThumbnailFailureCode,
   LibraryThumbnailRequestPriority,
   type LibraryThumbnailRequestPriorityType,
+  type LibraryThumbnailSize,
 } from '../../shared/library/thumbnail';
 
 interface ThumbnailFileStat {
@@ -17,13 +18,8 @@ interface ThumbnailFileStat {
   size: number;
 }
 
-interface ThumbnailSize {
-  width: number;
-  height: number;
-}
-
 interface LibraryThumbnailServiceOptions {
-  createThumbnail: (filePath: string, size: ThumbnailSize) => Promise<Buffer>;
+  createThumbnail: (filePath: string, size: LibraryThumbnailSize) => Promise<Buffer>;
   getCacheDirectory?: () => string;
   statFile?: (filePath: string) => Promise<ThumbnailFileStat>;
   // Returns true when a rendered frame is a uniform fill (genuinely blank).
@@ -34,12 +30,14 @@ interface LibraryThumbnailServiceOptions {
   maxConcurrency?: number;
   maxMemoryEntries?: number;
   maxDiskEntries?: number;
-  size?: ThumbnailSize;
+  size?: LibraryThumbnailSize;
 }
 
 interface LibraryThumbnailGenerateOptions {
   requestId?: string;
   priority?: LibraryThumbnailRequestPriorityType;
+  // 覆盖实例默认尺寸：不同尺寸按各自的缓存键渲染并缓存（见 generate）。
+  size?: LibraryThumbnailSize;
 }
 
 interface QueuedThumbnailRequest {
@@ -93,6 +91,31 @@ const isValidPngBuffer = (buffer: Buffer): boolean => (
   && buffer.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE)
 );
 
+// 单边像素上限：挡住 renderer 传来的异常尺寸把隐藏窗口和 canvas 撑爆。
+const MAX_THUMBNAIL_DIMENSION = 4096;
+
+/**
+ * 解析调用方显式指定的渲染尺寸。
+ *
+ * size 经 IPC 从 renderer 传进来，属外部输入，只接受正有限整数并设上限。
+ * 任何不合规的值一律静默回退到实例默认尺寸，不抛错——渲成卡片尺寸总好过让
+ * 整条附件链路失败。回退时 explicit 为 false，缓存键也与「没传尺寸」一致。
+ */
+const resolveThumbnailSize = (
+  requested: LibraryThumbnailSize | undefined,
+  fallback: LibraryThumbnailSize,
+): { size: LibraryThumbnailSize; explicit: boolean } => {
+  if (!requested) return { size: fallback, explicit: false };
+  const width = Math.floor(requested.width);
+  const height = Math.floor(requested.height);
+  const valid = Number.isFinite(width) && Number.isFinite(height)
+    && width > 0 && height > 0
+    && width <= MAX_THUMBNAIL_DIMENSION && height <= MAX_THUMBNAIL_DIMENSION;
+  return valid
+    ? { size: { width, height }, explicit: true }
+    : { size: fallback, explicit: false };
+};
+
 export const getLibraryThumbnailCacheVersion = (filePath: string): string => {
   const extension = path.extname(filePath).toLowerCase();
   if (extension === '.pptx') {
@@ -118,7 +141,7 @@ export class LibraryThumbnailService {
   private readonly maxConcurrency: number;
   private readonly maxMemoryEntries: number;
   private readonly maxDiskEntries: number;
-  private readonly size: ThumbnailSize;
+  private readonly size: LibraryThumbnailSize;
   private readonly memoryCache = new Map<string, string>();
   private readonly inFlight = new Map<string, QueuedThumbnailRequest>();
   private readonly requestsById = new Map<string, QueuedThumbnailRequest>();
@@ -178,12 +201,24 @@ export class LibraryThumbnailService {
       );
     }
 
-    const cacheKey = [
+    const { size: effectiveSize, explicit: hasExplicitSize } = resolveThumbnailSize(
+      options.size,
+      this.size,
+    );
+    const cacheKeyParts = [
       getLibraryThumbnailCacheVersion(resolvedPath),
       resolvedPath,
       stat.mtimeMs,
       stat.size,
-    ].join('\0');
+    ];
+    // 渲染尺寸必须并进缓存键：getDiskPath 是 sha256(cacheKey)，尺寸不入键的话，
+    // 图库先缓存的 480x270 卡片缩略图会被 cowork 的高分辨率请求直接命中，
+    // 修了等于没修。只在显式传尺寸时追加这一段，默认路径的键形状保持不变，
+    // 图库既有的磁盘缓存不会因此失效。
+    if (hasExplicitSize) {
+      cacheKeyParts.push(`${effectiveSize.width}x${effectiveSize.height}`);
+    }
+    const cacheKey = cacheKeyParts.join('\0');
     const memoryValue = this.getMemoryValue(cacheKey);
     if (memoryValue) return memoryValue;
 
@@ -223,7 +258,7 @@ let resolveRequest: (value: string) => void = () => undefined;
         const diskValue = await this.readDiskValue(cacheKey);
         if (diskValue) return diskValue;
 
-        const buffer = await this.createThumbnail(resolvedPath, this.size);
+        const buffer = await this.createThumbnail(resolvedPath, effectiveSize);
         if (!isValidPngBuffer(buffer)) {
           throw new LibraryThumbnailError(
             LibraryThumbnailFailureCode.DirectPngInvalid,

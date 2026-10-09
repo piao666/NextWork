@@ -8,6 +8,26 @@ export const LibraryThumbnailDimensions = {
   Height: 270,
 } as const;
 
+export interface LibraryThumbnailSize {
+  width: number;
+  height: number;
+}
+
+/**
+ * cowork 的 PDF 附件专用尺寸（2026-10-09）。
+ *
+ * PDF 附件借道图库缩略图管道渲染（见 CoworkPromptInput 的 isPdfFilePath 注释），
+ * 而那条管道的默认尺寸是图库卡片用的 480x270 横版 —— A4 竖版页 fit 进去只占
+ * 176x250px，简历正文的小字不足 4px，模型认不出就会自己编人名。所以发消息前
+ * 必须显式要高分辨率竖版（A4 比例约 150dpi），让正文铺满整页。
+ *
+ * 图库卡片缩略图不走这里，仍是 LibraryThumbnailDimensions。
+ */
+export const PdfVisionRenderSize: LibraryThumbnailSize = {
+  width: 1240,
+  height: 1754,
+};
+
 export const LibraryThumbnailPresentationStamp = {
   Height: 2,
   ColorTolerance: 12,
@@ -165,6 +185,9 @@ export interface LibraryThumbnailGenerateRequest {
   filePath: string;
   requestId: string;
   priority: LibraryThumbnailRequestPriorityType;
+  // 不传 = 用服务默认尺寸（图库卡片的 480x270）。传了 = 按该尺寸单独渲染并
+  // 单独缓存——cowork 的 PDF 附件靠它拿高分辨率（见 PdfVisionRenderSize）。
+  size?: LibraryThumbnailSize;
 }
 
 export interface LibraryThumbnailGenerateResponse {

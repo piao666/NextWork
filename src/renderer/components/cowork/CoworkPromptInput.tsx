@@ -40,7 +40,7 @@ import {
 import { isPlanImplementationApproval } from '../../../shared/cowork/planMode';
 import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
 import type { CoworkSkillPlacement } from '../../../shared/cowork/skillPlacement';
-import { LibraryThumbnailRequestPriority } from '../../../shared/library/thumbnail';
+import { LibraryThumbnailRequestPriority, PdfVisionRenderSize } from '../../../shared/library/thumbnail';
 import {
   type CoworkPendingSteer,
   CoworkSteerStatus,
@@ -343,6 +343,11 @@ const isImageMimeType = (mimeType: string): boolean => {
  * pdfjs），返回 `data:image/png;base64,…`，形状与 readFileAsDataUrl 一致，
  * 所以调用点可以无差别处理。
  *
+ * 尺寸必须显式传（2026-10-09）：这条管道默认是图库卡片的 480x270 横版，A4 竖版
+ * 页 fit 进去只占 176x250px，简历正文的小字不足 4px —— 模型认不出就会自己编
+ * 人名/性别（测试实测：陶维婷的简历被读成「黄晓轩、男」）。所以要 PdfVisionRenderSize
+ * 那样的高分辨率竖版，让正文铺满整页。尺寸会并进缩略图缓存键，与图库卡片各自缓存。
+ *
  * 只渲首页：多页 PDF 的取舍留到链路跑通后再定。
  */
 const isPdfFilePath = (filePath: string): boolean =>
@@ -356,6 +361,7 @@ const readPdfAsImageDataUrl = (filePath: string) =>
     // 落到后台队列就是「附件一直在转圈」。图库预渲染（NearViewport / Background）
     // 与之共用同一个调度器，所以优先级必须显式抢占，不能省。
     priority: LibraryThumbnailRequestPriority.Visible,
+    size: PdfVisionRenderSize,
   });
 
 const extractBase64FromDataUrl = (dataUrl: string): { mimeType: string; base64Data: string } | null => {

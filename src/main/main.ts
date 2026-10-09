@@ -16332,6 +16332,9 @@ if (sessionAgentId !== 'main') {
         const dataUrl = await libraryThumbnailService.generate(request.filePath, {
           requestId: request.requestId,
           priority: request.priority,
+          // 透传可选尺寸：cowork 的 PDF 附件靠它要高清竖版；不传则是图库卡片尺寸。
+          // 合法性由 service 内的 resolveThumbnailSize 兜底，这里不重复校验。
+          size: request.size,
         });
         return { success: true, dataUrl };
       } catch (error) {
