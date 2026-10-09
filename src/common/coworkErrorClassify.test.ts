@@ -1,6 +1,6 @@
 import { expect,test } from 'vitest';
 
-import { classifyErrorKey, isLobsterAIQuotaExhaustedError } from './coworkErrorClassify';
+import { classifyErrorKey, isLobsterAIQuotaExhaustedError, isProviderRateLimitText } from './coworkErrorClassify';
 
 const classifyError = (error: string) => classifyErrorKey(error) ?? error;
 
@@ -511,4 +511,32 @@ test('unknown: returns original error string', () => {
 
 test('unknown: empty string', () => {
   expect(classifyError('')).toBe('');
+});
+
+// ============ isProviderRateLimitText（判定层的限流文本兜底）============
+//
+// 2026-10-09 反馈包 01a9b4bb：引擎把限流以 user-copy 文本透传、结构化字段全空，
+// 判定层需要一个「这句是限流吗」的单一真源（coworkAutoFailover / coworkTurnRecovery 共用）。
+
+test('isProviderRateLimitText: 现场那句 TPM 原文 → true', () => {
+  expect(isProviderRateLimitText(
+    '⚠️ ⚠️ ⚠️ TPM (Tokens Per Minute) limit is exceeded for model: deepseek-v4.1-flash',
+  )).toBe(true);
+  expect(isProviderRateLimitText('429 Too Many Requests')).toBe(true);
+  expect(isProviderRateLimitText('rate limit exceeded, retry later')).toBe(true);
+});
+
+test('isProviderRateLimitText: 欠费 / 鉴权 / 通用失败 → false（规则表顺序没被破坏）', () => {
+  // 欠费证据的窄判定在 rate-limit 规则之前，这三句必须先落自己的族。
+  expect(isProviderRateLimitText('用户额度不足, 剩余额度: ¥0.000000')).toBe(false);
+  expect(isProviderRateLimitText('insufficient balance')).toBe(false);
+  expect(isProviderRateLimitText('Incorrect API key provided: sk-xxx')).toBe(false);
+  expect(isProviderRateLimitText('LLM request failed.')).toBe(false);
+});
+
+test('isProviderRateLimitText: 空值 → false', () => {
+  expect(isProviderRateLimitText('')).toBe(false);
+  expect(isProviderRateLimitText('   ')).toBe(false);
+  expect(isProviderRateLimitText(null)).toBe(false);
+  expect(isProviderRateLimitText(undefined)).toBe(false);
 });

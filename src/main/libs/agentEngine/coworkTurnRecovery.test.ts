@@ -4,6 +4,7 @@ import {
   buildTurnRecoveryPrompt,
   isTurnRecoveryEligibleError,
   isTurnRecoveryEnabled,
+  resolveTurnRecoveryDelayMs,
   resolveTurnRecoveryMaxSteps,
 } from './coworkTurnRecovery';
 
@@ -42,6 +43,53 @@ describe('isTurnRecoveryEnabled / resolveTurnRecoveryMaxSteps 开关与步数', 
     expect(resolveTurnRecoveryMaxSteps()).toBe(2);
     process.env.COWORK_TURN_RECOVERY_MAX_STEPS = '0';
     expect(resolveTurnRecoveryMaxSteps()).toBe(0);
+  });
+});
+
+/**
+ * 2026-10-09 反馈包 01a9b4bb：模型跑完 9 次工具调用、只差收尾时撞上 TPM 限流，
+ * 而本模块原先**零延迟**地立刻同模型重驱 —— 分钟窗口还没过去，必然撞回同一堵墙。
+ * 限流轮改成等窗口再重驱（auto 会话优先走 coworkAutoFailover 换模型，换不了才轮到
+ * 这里）；其余形态一律 0，保持既有的「立刻重驱」语义不变。
+ */
+describe('resolveTurnRecoveryDelayMs 限流延迟重驱', () => {
+  const originalEnv = process.env;
+  const TPM = '⚠️ ⚠️ ⚠️ TPM (Tokens Per Minute) limit is exceeded for model: deepseek-v4.1-flash';
+
+  beforeEach(() => {
+    process.env = { ...originalEnv };
+  });
+  afterEach(() => {
+    process.env = originalEnv;
+  });
+
+  test('限流 → 等窗口：默认 60s 起、随步数递增、封顶 5 分钟', () => {
+    delete process.env.COWORK_TURN_RECOVERY_RATE_LIMIT_DELAY_MS;
+    expect(resolveTurnRecoveryDelayMs({ errorMessage: TPM }, 1)).toBe(60_000);
+    expect(resolveTurnRecoveryDelayMs({ errorMessage: TPM }, 2)).toBe(120_000);
+    expect(resolveTurnRecoveryDelayMs({ errorMessage: TPM }, 99)).toBe(300_000);
+  });
+
+  test('非限流 → 0（立刻重驱的既有语义一个字都没改）', () => {
+    delete process.env.COWORK_TURN_RECOVERY_RATE_LIMIT_DELAY_MS;
+    expect(resolveTurnRecoveryDelayMs({ errorMessage: 'LLM request failed.' })).toBe(0);
+    expect(resolveTurnRecoveryDelayMs({ stopReason: 'error' })).toBe(0);
+    // 欠费不是限流：等多久都没用，不能拿它当限流去等。
+    expect(resolveTurnRecoveryDelayMs({ errorMessage: '余额不足' })).toBe(0);
+  });
+
+  test('用户主动停止 → 0（防御，调用方本来就被 userAborted 挡住）', () => {
+    expect(resolveTurnRecoveryDelayMs({ errorMessage: TPM, userAborted: true })).toBe(0);
+  });
+
+  test('env 覆盖基数；非数值 / 非正数回落默认', () => {
+    process.env.COWORK_TURN_RECOVERY_RATE_LIMIT_DELAY_MS = '5000';
+    expect(resolveTurnRecoveryDelayMs({ errorMessage: TPM }, 1)).toBe(5000);
+    expect(resolveTurnRecoveryDelayMs({ errorMessage: TPM }, 3)).toBe(15_000);
+    process.env.COWORK_TURN_RECOVERY_RATE_LIMIT_DELAY_MS = 'abc';
+    expect(resolveTurnRecoveryDelayMs({ errorMessage: TPM }, 1)).toBe(60_000);
+    process.env.COWORK_TURN_RECOVERY_RATE_LIMIT_DELAY_MS = '0';
+    expect(resolveTurnRecoveryDelayMs({ errorMessage: TPM }, 1)).toBe(60_000);
   });
 });
 

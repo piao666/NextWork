@@ -58,6 +58,27 @@ describe('isAutoFailoverEligibleError 可切换错误判定', () => {
     expect(isAutoFailoverEligibleError(undefined)).toBe(false);
     expect(isAutoFailoverEligibleError({})).toBe(false);
   });
+
+  // 2026-10-09 反馈包 01a9b4bb：引擎把限流以 user-copy 文本透传（原文
+  // `⚠️ ⚠️ ⚠️ TPM (Tokens Per Minute) limit is exceeded for model: …`），
+  // failoverReason / providerRuntimeFailureKind / httpCode 一个都不带 —— 换模型
+  // 这条本该生效的路整条失效，落回同模型立刻重驱，必然撞回分钟级的 TPM 窗口。
+  // 文本兜底只认限流这一族：TPM 是**按模型**计的，换模型立刻绕开。
+  test('限流原文、结构化字段全空 → 可切换（文本兜底）', () => {
+    expect(isAutoFailoverEligibleError(
+      undefined,
+      '⚠️ ⚠️ ⚠️ TPM (Tokens Per Minute) limit is exceeded for model: deepseek-v4.1-flash',
+    )).toBe(true);
+    expect(isAutoFailoverEligibleError({}, '429 Too Many Requests')).toBe(true);
+    expect(isAutoFailoverEligibleError({ provider: 'lobsterai-server' }, 'rate limit exceeded')).toBe(true);
+  });
+
+  test('欠费 / 账号 / 未知形态 → 仍不切（没放宽「未知不换模型」那条纪律）', () => {
+    expect(isAutoFailoverEligibleError(undefined, '余额不足，请充值')).toBe(false);
+    expect(isAutoFailoverEligibleError(undefined, 'Incorrect API key provided')).toBe(false);
+    expect(isAutoFailoverEligibleError(undefined, 'LLM request failed.')).toBe(false);
+    expect(isAutoFailoverEligibleError(undefined, 'some random failure')).toBe(false);
+  });
 });
 
 describe('resolveNextAutoFailoverModel 候选解析', () => {
