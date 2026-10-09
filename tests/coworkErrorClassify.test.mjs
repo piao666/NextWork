@@ -221,6 +221,20 @@ test('server: HTTP 503', () => {
   assert.equal(classifyError('Request failed with status 503'), 'coworkErrorServerError');
 });
 
+// 上游（NewAPI）「该分组下这个模型无可用渠道」的回执要走 ModelUnavailable，不走泛 503 规则 ——
+// 「稍后重试」对它是唯一无效的动作（模型不换，渠道还是那个渠道）。2026-10-09 用户反馈包
+// 231231 三轮「继续」全中此形。
+test('server: upstream no-available-channel 503 maps to the unavailable-model copy', () => {
+  assert.equal(
+    classifyError('HTTP 503: 分组 nextclaw 下模型 qwen3.7-max 无可用渠道（distributor） (request id: abc)'),
+    'coworkErrorModelUnavailable',
+  );
+  assert.equal(
+    classifyError('no available channel for model gpt-4 under group default'),
+    'coworkErrorModelUnavailable',
+  );
+});
+
 // ==================== Unrecognized errors (passthrough) ====================
 
 test('unknown: returns original error string', () => {
