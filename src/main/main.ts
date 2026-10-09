@@ -4108,7 +4108,12 @@ const repairOpenClawGatewayState = (): Promise<OpenClawGatewayRepairResult> => {
       return initialBusyResult;
     }
 
-    const pendingApplyStatus = await waitForOpenClawConfigApply('manual OpenClaw repair');
+    // 同族出口（见 SyncOpenClawConfigOptions 的 2026-10-09 说明）：repair 本就要
+    // 停网关重建再启动，完全覆盖 deferred 的意图，不该被它拦成 ConfigApplyPending
+    // 让用户看到一个与「修复」无关的「OpenClaw is applying MCP configuration」。
+    const pendingApplyStatus = await waitForOpenClawConfigApply('manual OpenClaw repair', {
+      ignoreDeferredRestart: true,
+    });
     if (pendingApplyStatus) {
       console.warn('[OpenClawRepair] repair was blocked while configuration changes are still applying.');
       return {
@@ -4147,7 +4152,18 @@ const repairOpenClawGatewayState = (): Promise<OpenClawGatewayRepairResult> => {
         openClawRuntimeAdapter.disconnectGatewayClient();
       }
 
-      await manager.stopGateway({ restarting: true });
+      // 停网关是为了「清干净再重建」，不是「重启」：restarting:true 会让 manager
+      // 写入一个没有对应启动在跑的 phase:'starting' 占位（openclawEngineManager
+      // .stopGateway 的 setStatus），而 doStopGateway 见 restarting 就提前 return，
+      // status 从此冻在这个 starting 上。紧接着本函数的 bootstrapOpenClawEngine →
+      // syncOpenClawConfig 会把 starting 当成「在途启动」，在 waitForGatewayStartup()
+      // 上空等到 GATEWAY_BOOT_TIMEOUT_MS(300s) 超时后判非 running → 整个修复恒报
+      // 失败，界面上只剩 stopGateway 写入的那句 "Restarting OpenClaw gateway..."
+      // （renderer 经 replaceOpenClawBrandText 显示为 "Restarting NextWork gateway..."）。
+      // 走普通 stop：generation 递增以取消在途启动、status 落到 ready/not_installed，
+      // sync 才能命中「非 running 且非 starting → 跳过硬重启、交给 ensureReady 启动」
+      // 这条修复本就该走的路（2026-10-09 用户实录：任务失败后点「开始修复」卡死 5 分钟）。
+      await manager.stopGateway();
       const backupResult = backupOpenClawConfig(originalPath);
       if (backupResult.backupPath) {
         console.log(`[OpenClawRepair] backed up OpenClaw config to ${backupResult.backupPath}.`);
@@ -11315,32 +11331,8 @@ if (!gotTheLock) {
         if (engineStatus.phase !== 'running') {
           return getEngineNotReadyResponse(engineStatus);
         }
-        const modelRunGate = await ensureServerModelReadyForRunWithAutoFailover({
-          modelOverride: options.modelOverride,
-          agentId: options.agentId,
-          manualModelSelection: options.manualModelSelection === true,
-        });
-        console.log(
-          '[CoworkFirstResponseTiming] server model gate.',
-          `allowed=${modelRunGate.allowed}`,
-          `Elapsed ${Date.now() - ipcStartedAtMs}ms.`,
-        );
-        if (modelRunGate.allowed === false) {
-          return { success: false, error: modelRunGate.error };
-        }
-const engineWaitStartedAtMs = Date.now();
-        const enginePhaseBeforeWait = getOpenClawEngineManager().getStatus().phase;
-        const engineStatusAfterWait = await ensureOpenClawRunningForCowork();
-        const engineWaitMs = Date.now() - engineWaitStartedAtMs;
-        console.log(
-          '[CoworkFirstResponseTiming] engine wait for start.',
-          `phaseBeforeWait=${enginePhaseBeforeWait}.`,
-          `phaseAfter=${engineStatusAfterWait.phase}.`,
-          `engineWaitMs=${engineWaitMs}ms.`,
-        );
-        if (engineStatusAfterWait.phase !== 'running') {
-          return getEngineNotReadyResponse(engineStatusAfterWait);
-        }
+        // 服务端模型 gate 与它后面的引擎等待都挪到会话落库之后了（2026-10-09），
+        // 见下面 addMessage(user) 之后那一段。
         if (!isMediaAccountScopeSnapshotCurrent(
           requestAccountScope,
           getCurrentMediaAccountScope(),
@@ -11464,6 +11456,60 @@ const engineWaitStartedAtMs = Date.now();
           content: prompt,
           metadata: messageMetadata,
         });
+
+        // ⚠️ 服务端模型 gate 原位置在 createSession **之前**（2026-10-09 挪到这里）。
+        //
+        // 挡在建会话前面时，「这轮模型跑不了」等于把整条任务抹掉：会话从未落库，
+        // 左侧历史里查无此任务，界面上只剩一个一闪而过的 toast，点进去也没有任何
+        // 报错记录。用户实测原话：「任务报错，就要展示报错记录，结果弹出以后就一个
+        // 弹窗，历史对话里面没看到返回结果」。
+        //
+        // 用户这条消息已经发出去了，它就该留下来 —— 会话照常落库，gate 拦下时补一条
+        // system 错误消息（形态与 persistCoworkRunErrorMessage 落的一致：type='system'
+        // + metadata.error，任何消息重载都能读回来）并把会话标 error，然后照常把
+        // session 回给 renderer：renderer 拿到 session 会进列表并切过去，用户看得见、
+        // 点得进、改完模型能接着跑。
+        const modelRunGate = await ensureServerModelReadyForRunWithAutoFailover({
+          modelOverride: options.modelOverride,
+          agentId: options.agentId,
+          manualModelSelection: options.manualModelSelection === true,
+        });
+        console.log(
+          '[CoworkFirstResponseTiming] server model gate.',
+          `allowed=${modelRunGate.allowed}`,
+          `Elapsed ${Date.now() - ipcStartedAtMs}ms.`,
+        );
+        if (modelRunGate.allowed === false) {
+          try {
+            coworkStoreInstance.addMessage(session.id, {
+              type: 'system',
+              content: modelRunGate.error,
+              metadata: { error: modelRunGate.error },
+            });
+            coworkStoreInstance.updateSession(session.id, { status: 'error' });
+          } catch (error) {
+            console.warn('[Cowork] failed to persist blocked-model run error:', error);
+          }
+          return {
+            success: false,
+            session: coworkStoreInstance.getSession(session.id) || session,
+            error: modelRunGate.error,
+          };
+        }
+
+        const engineWaitStartedAtMs = Date.now();
+        const enginePhaseBeforeWait = getOpenClawEngineManager().getStatus().phase;
+        const engineStatusAfterWait = await ensureOpenClawRunningForCowork();
+        const engineWaitMs = Date.now() - engineWaitStartedAtMs;
+        console.log(
+          '[CoworkFirstResponseTiming] engine wait for start.',
+          `phaseBeforeWait=${enginePhaseBeforeWait}.`,
+          `phaseAfter=${engineStatusAfterWait.phase}.`,
+          `engineWaitMs=${engineWaitMs}ms.`,
+        );
+        if (engineStatusAfterWait.phase !== 'running') {
+          return getEngineNotReadyResponse(engineStatusAfterWait);
+        }
 
         // City-clarification hard gate (2026-09-14): a plain-text weather ask
         // with no named city never reaches the engine — both configured models

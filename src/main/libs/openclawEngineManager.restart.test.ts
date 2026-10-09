@@ -280,6 +280,22 @@ describe('OpenClaw gateway restart supervision', () => {
     expect(manager.getStatus().phase).toBe(OpenClawEnginePhase.Starting);
   });
 
+  test('a plain stop settles on ready so a later config sync cannot mistake it for a live startup', async () => {
+    // Gateway repair (main.ts repairOpenClawGatewayState) stops the gateway with a
+    // plain stop before rebuilding config. With restarting:true the supervisor leaves
+    // phase at Starting even though nothing is booting; the repair's own
+    // syncOpenClawConfig then reads that as an in-flight startup and waits out
+    // GATEWAY_BOOT_TIMEOUT_MS (300s) before failing the whole repair with
+    // "Restarting OpenClaw gateway...". It must settle on ready instead.
+    const { manager, child } = makeSupervisor();
+    const pending = manager.stopGateway();
+    closeChild(child, 0);
+    await vi.advanceTimersByTimeAsync(1);
+    await pending;
+
+    expect(manager.getStatus().phase).toBe(OpenClawEnginePhase.Ready);
+  });
+
   test('keeps start callers waiting until automatic recovery reaches running', async () => {
     const { manager, internals, child } = makeSupervisor();
     const attempt = vi.spyOn(internals, 'doStartGateway')
