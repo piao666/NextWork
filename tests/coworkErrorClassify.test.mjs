@@ -181,6 +181,19 @@ test('rate: Gemini RESOURCE_EXHAUSTED', () => {
   assert.equal(classifyError('RESOURCE_EXHAUSTED: quota exceeded'), 'coworkErrorRateLimit');
 });
 
+// 引擎（message-patterns 的 rateLimit 表）认 `\btpm\b`，判成限流后又把上游原文
+// （NewAPI 自带 `⚠️ ⚠️ ` 前缀）拼上自己的 `⚠️ ` 透出来；本表原先四种措辞一个都不认，
+// 于是把一条限流降级成「模型请求失败。可以点「重试」…」。2026-10-09 反馈包
+// 「更新下数据看板sheet数据」会话 0c866609 两次中此形。
+test('rate: upstream TPM throttle keeps its rate-limit classification', () => {
+  assert.equal(
+    classifyError('⚠️ ⚠️ ⚠️ TPM (Tokens Per Minute) limit is exceeded for model: deepseek-v4-pro-0813'),
+    'coworkErrorRateLimit',
+  );
+  assert.equal(classifyError('tokens per minute limit exceeded'), 'coworkErrorRateLimit');
+  assert.equal(classifyError('tokens per day limit exceeded'), 'coworkErrorRateLimit');
+});
+
 // ==================== Network errors ====================
 
 test('network: ECONNREFUSED', () => {

@@ -163,7 +163,25 @@ const ERROR_RULES: Array<[RegExp, string]> = [
   [MODEL_CAPACITY_OVERLOAD_PATTERN, CoworkErrorI18nKey.ModelOverloaded],
   // Rate limit: HTTP 429 and Gemini RESOURCE_EXHAUSTED
   // (must precede billing so "RESOURCE_EXHAUSTED: quota exceeded" maps to rate-limit)
-  [/\b429\b|rate[_ ]limit|too many requests|RESOURCE_EXHAUSTED/i, CoworkErrorI18nKey.RateLimit],
+  //
+  // TPM 三条是 2026-10-09 补的，为的是跟引擎那张表对齐 —— 引擎侧
+  // openclaw/src/agents/failover/message-patterns.ts 的 rateLimit 表里 `\btpm\b` /
+  // "tokens per minute" / "tokens per day" 三条早就在，命中后走 user-copy 的
+  // extractProviderRateLimitMessage：它把**上游原文**再拼一个 `⚠️ ` 透出来，
+  // 而上游 NewAPI 自带的告警前缀本来就有两个，于是客户端收到的是三连叹号 ——
+  // 2026-10-09 用户反馈包「更新下数据看板sheet数据」会话 0c866609（模型
+  // lobsterai-server/deepseek-v4-pro-0813）两次撞的都是同一句
+  // `⚠️ ⚠️ ⚠️ TPM (Tokens Per Minute) limit is exceeded for model: …`。
+  //
+  // 本表原先只认 429 / rate limit / too many requests / RESOURCE_EXHAUSTED 四种措辞，
+  // 于是**引擎已经判成限流**的错误在这里被降级成「模型请求失败。可以点「重试」…」：
+  // 用户被支去重试，而 TPM 超限时立刻重试必然撞回同一堵墙（正确动作是等一会儿或换模型）。
+  //
+  // 只搬引擎表里**与欠费无歧义**的三条。`exceeded your current quota` /
+  // `quota exceeded` / `usage limit` 与中文「额度不足」那几条刻意不搬 ——
+  // 它们必须先落上面的 billing 规则，搬过来会把欠费抢答成限流
+  // （见 QUOTA_INSUFFICIENT_EVIDENCE_PATTERN 上方那段注释）。
+  [/\b429\b|rate[_ ]limit|too many requests|RESOURCE_EXHAUSTED|\btpm\b|tokens per minute|tokens per day/i, CoworkErrorI18nKey.RateLimit],
   // Billing: DeepSeek 402, OpenAI, OpenRouter, Qwen, StepFun, 企业AI工作台 pre-deduction
   [/\b403\b.*(insufficient|balance|quota|credits|Arrearage|billing)|insufficient.*(balance|quota|credits)|billing|quota[_ ]exceeded|Arrearage|account.*not.*in.*good.*standing|(?:余额|额度)不足|用户额度不足|预扣费|额度失败|\b402\b/i, CoworkErrorI18nKey.InsufficientBalance],
   // Image input failures: provider-specific per-image limits and attachment rejections.

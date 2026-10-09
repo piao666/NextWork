@@ -413,6 +413,18 @@ test('rate: Gemini RESOURCE_EXHAUSTED', () => {
   expect(classifyError('RESOURCE_EXHAUSTED: quota exceeded')).toBe('coworkErrorRateLimit');
 });
 
+test('rate: upstream TPM throttle keeps its rate-limit classification', () => {
+  // 2026-10-09 反馈包「更新下数据看板sheet数据」会话 0c866609 实证。引擎那边的
+  // message-patterns 表认 `\btpm\b`，判成限流后又把上游原文（NewAPI 自带 `⚠️ ⚠️ `
+  // 前缀）拼上自己的 `⚠️ ` 透出来，本表原先四种措辞一个都不认，于是把一条限流
+  // 降级成「模型请求失败。可以点「重试」…」—— 而 TPM 超限时立刻重试必然再撞。
+  expect(classifyError(
+    '⚠️ ⚠️ ⚠️ TPM (Tokens Per Minute) limit is exceeded for model: deepseek-v4-pro-0813',
+  )).toBe('coworkErrorRateLimit');
+  expect(classifyError('tokens per minute limit exceeded')).toBe('coworkErrorRateLimit');
+  expect(classifyError('tokens per day limit exceeded')).toBe('coworkErrorRateLimit');
+});
+
 // ==================== Model response timeouts ====================
 
 test('model response timeout: OpenClaw idle timeout', () => {
