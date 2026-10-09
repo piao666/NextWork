@@ -332,6 +332,34 @@ function formatValidationPath(error: TLocalizedValidationError): string {
   return path || "root";
 }
 
+/**
+ * TypeBox's built-in locale reports a model-invented field only as
+ * "must not have additional properties" — it never names the fields the tool
+ * actually declares, so the model can only guess (skill_workshop's `id` vs
+ * `proposal_id` took two rejected calls to land). Append the declared property
+ * names whenever an additionalProperties error is present; every tool benefits
+ * and no other failure shape gains text.
+ */
+function formatAllowedPropertiesHint(
+  parameters: Tool["parameters"],
+  errors: readonly TLocalizedValidationError[],
+): string {
+  if (!errors.some((error) => error.keyword === "additionalProperties")) {
+    return "";
+  }
+  if (!isJsonSchemaObject(parameters)) {
+    return "";
+  }
+  const properties = parameters.properties;
+  if (!isObjectBackedRecord(properties)) {
+    return "";
+  }
+  const names = Object.keys(properties).filter((name) => name.length > 0);
+  return names.length > 0
+    ? `\n\nAllowed properties for this tool: ${names.join(", ")}`
+    : "";
+}
+
 /** Finds the target tool and validates/coerces a model-emitted tool call. */
 export function validateToolCall(tools: Tool[], toolCall: ToolCall): unknown {
   const tool = tools.find((t) => t.name === toolCall.name);
@@ -367,13 +395,15 @@ export function validateToolArguments(tool: Tool, toolCall: ToolCall): unknown {
     return args;
   }
 
+  const validationErrors = validator.Errors(args);
   const errors =
-    validator
-      .Errors(args)
+    validationErrors
       .map((error) => `  - ${formatValidationPath(error)}: ${error.message}`)
       .join("\n") || "Unknown validation error";
 
   throw new Error(
-    `Validation failed for tool "${toolCall.name}":\n${errors}\n\nReceived arguments:\n${JSON.stringify(toolCall.arguments, null, 2)}`,
+    `Validation failed for tool "${toolCall.name}":\n${errors}`
+      + `${formatAllowedPropertiesHint(tool.parameters, validationErrors)}`
+      + `\n\nReceived arguments:\n${JSON.stringify(toolCall.arguments, null, 2)}`,
   );
 }

@@ -77,6 +77,7 @@ const RETAINED_PATCHES = [
   'openclaw-skip-turn-replay-after-model-call.patch',
   'openclaw-sqlite-readonly-result-file.patch',
   'openclaw-subagent-cleanup-finalize-best-effort.patch',
+  'openclaw-tool-argument-validation-allowed-properties.patch',
   'openclaw-tool-call-stringified-json-args.patch',
   'openclaw-tool-update-diagnostic-progress.patch',
   'openclaw-transcript-replay-validation.patch',
@@ -201,6 +202,10 @@ test('ships exactly the reviewed patch set', () => {
       'const searchEnabled = search?.enabled !== false',
       'searchEnabled && (search || hasPluginWebSearchConfig)',
       'uses the fast path when web %s is explicitly disabled',
+    ]);
+    expectPatchContains('openclaw-tool-argument-validation-allowed-properties.patch', [
+      'function formatAllowedPropertiesHint(',
+      'Allowed properties for this tool:',
     ]);
   });
 

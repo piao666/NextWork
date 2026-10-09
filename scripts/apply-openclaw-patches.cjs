@@ -1134,6 +1134,28 @@ const v20260801StrongPatchValidators = {
       snippets: ['does not reject cleanup after bookkeeping when the ended hook throws'],
     },
   ],
+  'openclaw-tool-argument-validation-allowed-properties.patch': [
+    {
+      file: 'packages/llm-core/src/validation.ts',
+      snippets: [
+        'function formatAllowedPropertiesHint(',
+        'error.keyword === "additionalProperties"',
+        '`\\n\\nAllowed properties for this tool: ${names.join(", ")}`',
+      ],
+      // Snippets alone cannot prove the hint reaches the model: the helper could
+      // exist while the throw stays untouched. orderedSnippets pins the call
+      // inside the final throw, after the per-field error list.
+      orderedSnippets: [
+        'const validationErrors = validator.Errors(args);',
+        '${formatAllowedPropertiesHint(tool.parameters, validationErrors)}',
+        'Received arguments:',
+      ],
+    },
+    {
+      file: 'packages/llm-core/src/validation.test.ts',
+      snippets: ['names the declared properties when the model invents a field'],
+    },
+  ],
   'openclaw-transcript-replay-validation.patch': [
     {
       file: 'packages/ai/src/transcript-replay-validation.ts',

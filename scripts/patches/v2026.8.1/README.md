@@ -1598,3 +1598,58 @@ Silicon 上非 Homebrew 安装的 whisper-cli 丢掉 Metal 判定，在 `rank()`
 **已发布的 1.0 / 1.0.1 不受本 patch 影响**——执行探测的是用户本机那份旧代码。
 
 **无法在 Windows 验证**：本修复只作用于 darwin 分支，真机验收需 Mac（观察是否仍有 `otool` 调用与弹框）。
+
+## 工具体校验报错点名合法字段名（1009）
+
+`openclaw-tool-argument-validation-allowed-properties.patch` 让模型传错字段名时**当场看到**合法字段
+清单，不再靠试错。
+
+**现场**（2026-10-09 反馈包 `01a9b4bb`，Mac 用户，appVersion 1.0.1）：模型为查提案连调
+`skill_workshop` 两次都被拒——第一次传 `id`，第二次仍传 `id`，第三次才改成 `proposal_id`。两次工具
+返回值都是同一句：
+
+```
+Validation failed for tool "skill_workshop":
+  - root: must not have additional properties
+```
+
+**根因**：这句报错由引擎通用 TypeBox 校验层产生
+（`packages/llm-core/src/validation.ts` 的 `validateToolArguments`），模板原先只说
+「must not have additional properties」，**一个字都不提该工具接受哪些字段**。而模型能看到的信息里
+也没有清单：`skill_workshop` 的 schema（`src/agents/tools/skill-workshop-tool-schema.ts`）把字段名
+分散在各字段自己的 `description` 里，工具级 description 是笼统一句。于是「字段名写错」对模型而言
+没有可执行的纠正方向，只能穷举。
+
+**修法**：只改报错消息，不改校验结果、不动任何工具 schema。校验错误里含 `additionalProperties`
+（按 keyword 精确判定，不是匹配文案，locale 换语言也不影响）时，从 `tool.parameters.properties`
+取出**声明过的**字段名，追加一行：
+
+```
+Validation failed for tool "skill_workshop":
+  - root: must not have additional properties
+
+Allowed properties for this tool: action, proposal_id, artifact_path, ...
+```
+
+新增 `formatAllowedPropertiesHint(parameters, errors)`；`validateToolArguments` 把
+`validator.Errors(args)` 的返回值留存下来同时喂给它，throw 的模板多一段插值。无 `properties`、或
+错误里没有 `additionalProperties` 时返回空串——**其他失败形态（缺字段、类型不符）的报错一个字都没
+变**，它们各有针对性更强的既有提示。
+
+**覆盖面**：所有工具经同一处校验（`packages/agent-core/src/agent-loop.ts` 的生产调用点唯一），任何
+工具写错参数名都立即受益，不限 `skill_workshop`。
+
+**为什么不动 `skill_workshop` 的 description**：模型在 schema 里看得到 `proposal_id` 的
+description，却仍写成 `id`，说明加大段说明不是可靠手段；在犯错当场点名合法字段才是对症的。改共享的
+llm-core 校验层比逐个工具补 description 更省、也更不漏。
+
+**测试**：`packages/llm-core/src/validation.test.ts` **14 passed**（原 11 + 3）——新增「模型发明字段
+时报出声明过的字段名」「`skill_workshop` 收到 `id` 时点名 `proposal_id`」「缺字段 / 类型不符**不**追加
+这一行」三条。既有用例全部用子串断言（`toThrow(/Validation failed for tool .../)`），追加文本不打断；
+`src/agents/agent-tools.schema.test.ts` **69 passed** 不受影响。`tsgo:core` 仍只剩 3 条既有红
+（gateway / infra / plugins），`packages/llm-core/**` 零命中。
+
+**生效条件**：引擎跑的是编译产物，本 patch 改的是源码（**新增函数 + 改 throw 模板**），无法用字符串
+热修锚点方式处理，**必须重建 runtime**（`npm run openclaw:runtime:win-x64`；dev 侧重建前先关掉 dev
+应用，避免 electron 占锁把产物留成空壳）。打包链（`predist:*` → `openclaw:runtime:*` → 内含
+`npm run openclaw:patch`）会在下次打包时自动带上。
