@@ -42,7 +42,10 @@ test('buildCoworkContinuityCapsule extracts task state from recent messages', ()
         isError: false,
         isFinal: true,
       }),
-      message('tool_result', 'npm test -- openclawRuntimeAdapter failed: expected summary length mismatch in src/main/libs/agentEngine/openclawRuntimeAdapter.test.ts'),
+      message('tool_result', 'npm test -- openclawRuntimeAdapter failed: expected summary length mismatch in src/main/libs/agentEngine/openclawRuntimeAdapter.test.ts', {
+        isError: true,
+        isFinal: true,
+      }),
     ],
   });
 
@@ -306,4 +309,102 @@ test('formatCoworkMiniContinuityCapsuleBridge keeps only the compact follow-up f
   expect(bridge).not.toContain('Touched files:');
   expect(bridge).not.toContain('src/main/libs/agentEngine/openclawRuntimeAdapter.ts');
   expect(bridge.length).toBeLessThanOrEqual(800);
+});
+
+// 2026-10-09 两份用户诊断包（会话 1476343c / 01a9b4bb）实证：tool_result 里装的
+// 绝大多数内容不是工具输出，而是**工具说明书**（读工具 schema、读技能 SKILL.md），
+// 正文本身含 failed / timeout / 失败 这类词。原先 FAILURE_RE 对全文跑，于是 capsule
+// 的「Recent failures」整段是文档摘抄 —— 包里 27 条 tool_result 全部 isError=false，
+// 却记了 4 条失败。判据只能是 metadata.isError。
+test('buildCoworkContinuityCapsule ignores tool documentation that merely mentions failures', () => {
+  const capsule = buildCoworkContinuityCapsule({
+    sessionId: 'session-doc-noise',
+    source: ContinuityCapsuleSource.PostRun,
+    now: 1000,
+    messages: [
+      // 读出工具 schema：正文里 failed / timeout 都是文档措辞，不是这个会话的失败
+      message(
+        'tool_result',
+        'Automations. Required top-level action. Never exec sleep/poll as timer. Failed/unknown required delivery retains it disabled. - {kind:"every",everyMs}. timeoutSeconds?}; timeoutSeconds 0=none.',
+        { isError: false, isFinal: true },
+      ),
+      // 成功输出里也有 "errors=" 字样 —— 曾被打包成「失败」
+      message('tool_result', '校验完成 errors=0; skipped=0.', { isError: false, isFinal: true }),
+      // 唯一的真失败：工具自己报了错
+      message(
+        'tool_result',
+        'Validation failed for tool "skill_workshop":\n  - root: must not have additional properties',
+        { isError: true, isFinal: true },
+      ),
+    ],
+  });
+
+  expect(capsule.recentFailures).toHaveLength(1);
+  expect(capsule.recentFailures[0]?.summary).toContain('failed for tool "skill_workshop"');
+  expect(capsule.recentFailures.join('\n')).not.toContain('errors=0');
+  expect(capsule.recentFailures.join('\n')).not.toContain('Never exec sleep/poll');
+});
+
+// 同类病在 nextSteps 上：原先抽的是全部消息拼接（含 tool_result），于是技能列表
+// JSON 碎片（`pending, create, clean] ip-geolocation: Create ip-geolocation`）和
+// 光秃秃的 `pending` 被当成「下一步」。nextSteps 只该来自 assistant 自己的话。
+test('buildCoworkContinuityCapsule takes next steps from the assistant, not tool output', () => {
+  const capsule = buildCoworkContinuityCapsule({
+    sessionId: 'session-next-steps',
+    source: ContinuityCapsuleSource.PostRun,
+    now: 1000,
+    messages: [
+      message('tool_result', 'pending, create, clean] ip-geolocation: Create ip-geolocation', {
+        isError: false,
+        isFinal: true,
+      }),
+      message('assistant', 'Next step: wire capsule bridge into buildOutboundPrompt.'),
+    ],
+  });
+
+  expect(capsule.nextSteps.join('\n')).toContain('wire capsule bridge');
+  expect(capsule.nextSteps.join('\n')).not.toContain('ip-geolocation');
+  expect(capsule.nextSteps).not.toContain('pending');
+});
+
+// decisions 与 recentActions 原先同源：同一个 DECISION_RE 抽同一段 assistantText，
+// 两份列表逐字相同（2026-10-09 包1 实测 9 条一模一样）。动作改从 tool_use 抽，
+// 才真的表示「做了什么」。
+test('buildCoworkContinuityCapsule keeps recent actions distinct from decisions', () => {
+  const capsule = buildCoworkContinuityCapsule({
+    sessionId: 'session-actions',
+    source: ContinuityCapsuleSource.PostRun,
+    now: 1000,
+    messages: [
+      message('assistant', '决定采用 session 级 capsule 表。'),
+      message('tool_use', 'Using tool: write', {
+        toolName: 'write',
+        toolUseId: 'write-store',
+        toolInput: { path: 'src/main/coworkStore.ts' },
+      }),
+    ],
+  });
+
+  expect(capsule.decisions.join('\n')).toContain('session 级 capsule 表');
+  expect(capsule.recentActions).toEqual(['write(path=src/main/coworkStore.ts)']);
+  expect(capsule.recentActions.join('\n')).not.toContain('session 级 capsule 表');
+});
+
+// toolInput 有平铺与 `{args:{…}}` 两种形态（引擎的 tool_search_code 包装），
+// 内层同名键优先。
+test('buildCoworkContinuityCapsule reads nested tool args for actions', () => {
+  const capsule = buildCoworkContinuityCapsule({
+    sessionId: 'session-actions-nested',
+    source: ContinuityCapsuleSource.PostRun,
+    now: 1000,
+    messages: [
+      message('tool_use', 'Using tool: automations', {
+        toolName: 'automations',
+        toolUseId: 'call-1',
+        toolInput: { args: { action: 'runs', jobId: 'f04324b2' }, id: 'automations' },
+      }),
+    ],
+  });
+
+  expect(capsule.recentActions).toEqual(['automations(action=runs, jobId=f04324b2)']);
 });

@@ -313,6 +313,54 @@ const extractSuccessfulTouchedFiles = (
   return touchedFiles;
 };
 
+/**
+ * 「最近做了什么动作」—— 从 tool_use 抽，而不是从 assistant 正文抽。
+ *
+ * 原先 recentActions 与 decisions 用的是**同一个正则**（DECISION_RE）抽**同一段
+ * 文本**（assistantText），结构上必然逐条相同：bridge 里 "Decisions:" 与
+ * "Recent actions:" 两段永远是同一份内容。既吃掉 bridge 的字符预算
+ *（MAX_BRIDGE_CHARS = 4000），又让模型以为动作数比实际多。
+ * 2026-10-09 包1（会话 1476343c）实测两份列表 9 条逐字相同。
+ *
+ * 动作的真实载体是工具调用，所以改从 tool_use 的 toolName + 关键参数抽摘要。
+ * 参数一个都取不到时退化成只留工具名（`automations` / `write`），不影响可用性。
+ */
+const TOOL_ACTION_ARG_KEYS = [
+  'action',
+  'command',
+  'path',
+  'filePath',
+  'query',
+  'url',
+  'pattern',
+  'jobId',
+] as const;
+
+const extractRecentToolActions = (messages: CoworkMessage[]): string[] => {
+  const actions: string[] = [];
+  for (const message of messages) {
+    if (message.type !== 'tool_use') continue;
+    const toolName = message.metadata?.toolName?.trim();
+    if (!toolName) continue;
+    // toolInput 有平铺与 `{args:{…}}` 两种形态（引擎的 tool_search_code 包装），
+    // 内层同名键优先，缺了回落到外层。
+    const toolInput = message.metadata?.toolInput;
+    const nested = isRecord(toolInput) && isRecord(toolInput.args) ? toolInput.args : {};
+    const args: Record<string, unknown> = isRecord(toolInput) ? { ...toolInput, ...nested } : {};
+    const details: string[] = [];
+    for (const key of TOOL_ACTION_ARG_KEYS) {
+      const value = args[key];
+      if (typeof value !== 'string') continue;
+      const text = truncateText(value, 60);
+      if (!text) continue;
+      details.push(`${key}=${text}`);
+      if (details.length >= 2) break;
+    }
+    actions.push(details.length > 0 ? `${toolName}(${details.join(', ')})` : toolName);
+  }
+  return actions;
+};
+
 const mergeFiles = (
   previous: CoworkContinuityCapsule['touchedFiles'] | undefined,
   next: CoworkContinuityCapsule['touchedFiles'],
@@ -459,10 +507,26 @@ const summarizeToolResults = (messages: CoworkMessage[]): {
     if (message.type !== 'tool_result') continue;
     const content = message.content;
     const commands = extractMatches(content, COMMAND_RE, 3);
-    const failures = extractMatches(content, FAILURE_RE, 3);
     if (commands.length > 0) {
       verification.push(...commands);
     }
+    // 只有**工具自己报的错**（metadata.isError）才算这个会话的失败。
+    //
+    // 判据必须是 isError，不能靠 FAILURE_RE 从正文里捞词：tool_result 里绝大
+    // 多数内容不是工具输出，而是**工具说明书** —— 读一次工具 schema、读一个技能
+    // 的 SKILL.md，正文里到处都是 "Failed/unknown required delivery…"、"失败就
+    // 修复生成脚本…" 这类句子。而 FAILURE_RE 是一条很宽的中英词表
+    //（failed/failure/error/exception/timeout/失败/报错/错误/超时），对全文跑，
+    // 捞到的「失败」几乎全是文档，不是这个会话的失败。
+    //
+    // 2026-10-09 两份用户诊断包实证：
+    //   包1（会话 1476343c）27 条 tool_result **全部 isError=false**，capsule 却
+    //     记了 4 条「失败」，条条出自 automations 工具说明与 SOUL.md 正文；
+    //   包2（会话 01a9b4bb）9 条里有 2 条真 isError=true，capsule 记的 4 条里
+    //     只有 1 条来自它们，另 3 条同样是文档 —— 连 `errors=0; skipped=0.`
+    //     这种**成功输出**都被当成了失败。
+    if (message.metadata?.isError !== true) continue;
+    const failures = extractMatches(content, FAILURE_RE, 3);
     for (const failure of failures) {
       recentFailures.push({
         ...(commands[0] ? { command: commands[0] } : {}),
@@ -478,7 +542,6 @@ export const buildCoworkContinuityCapsule = (options: ContinuityCapsuleRefreshOp
   const now = options.now ?? Date.now();
   const messages = options.messages.filter((message) => message.content.trim());
   const recentMessages = messages.slice(-40);
-  const recentText = recentMessages.map((message) => message.content).join('\n');
   const assistantText = recentMessages
     .filter((message) => message.type === 'assistant')
     .map((message) => message.content)
@@ -507,14 +570,20 @@ export const buildCoworkContinuityCapsule = (options: ContinuityCapsuleRefreshOp
     userConstraints: mergeStrings(previous?.userConstraints, extractMatches(userText, CONSTRAINT_RE, MAX_USER_CONSTRAINTS), MAX_USER_CONSTRAINTS),
     decisions: mergeStrings(previous?.decisions, extractMatches(assistantText, DECISION_RE, MAX_DECISIONS), MAX_DECISIONS),
     completedFacts: mergeStrings(previous?.completedFacts, extractCompletedFacts(assistantText), MAX_COMPLETED_FACTS),
-    recentActions: mergeStrings(previous?.recentActions, extractMatches(assistantText, DECISION_RE, MAX_RECENT_ACTIONS), MAX_RECENT_ACTIONS),
+    recentActions: mergeStrings(previous?.recentActions, extractRecentToolActions(recentMessages), MAX_RECENT_ACTIONS),
     touchedFiles: mergeFiles(
       previous?.touchedFiles.filter(entry => entry.reason?.startsWith('tool:')),
       extractSuccessfulTouchedFiles(recentMessages),
     ),
     keySymbols: previous?.keySymbols?.slice(0, MAX_KEY_SYMBOLS) ?? [],
     verification: mergeStrings(previous?.verification, toolSummary.verification, MAX_VERIFICATION),
-    nextSteps: mergeStrings(previous?.nextSteps, extractMatches(recentText, NEXT_STEP_RE, MAX_NEXT_STEPS), MAX_NEXT_STEPS),
+    // nextSteps 只看 assistant 自己说的话。原先抽的是**全部消息**的拼接
+    //（recentText，含 tool_result）——于是技能/工具文档里的词被当成「下一步」：
+    // 2026-10-09 包2 的 nextSteps 里躺着 `pending, create, clean] ip-geolocation:
+    // Create ip-geolocation`（技能列表 JSON 碎片）、光秃秃的 `pending`、`下一步`、
+    // `后续选择`，还有一句明显来自 SKILL.md 的「继续；同时用 `python3` 而非
+    // `python`（macOS 通常无 `python` 命令）」——而用户那台是 Windows。
+    nextSteps: mergeStrings(previous?.nextSteps, extractMatches(assistantText, NEXT_STEP_RE, MAX_NEXT_STEPS), MAX_NEXT_STEPS),
     recentFailures: mergeFailures(previous?.recentFailures, toolSummary.recentFailures),
     activeCapabilities: mergeCapabilities(previous?.activeCapabilities, extractCapabilities(recentMessages)),
     openQuestions: mergeChronologicalStrings(previous?.openQuestions, extractUserQuestions(recentMessages), MAX_OPEN_QUESTIONS),
