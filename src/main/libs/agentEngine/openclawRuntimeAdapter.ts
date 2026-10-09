@@ -1781,6 +1781,19 @@ const extractModelOverrideFromPatchResult = (
   response: unknown,
   fallbackModel: string | null | undefined,
 ): string | null | undefined => {
+  // 调用方明确要求清空（`sessions.patch` 的 `model: null`）：清空就是清空，别再往下猜。
+  //
+  // 引擎清空 override 的写法是把值置成 `undefined`，JSON 序列化时整个 `modelOverride`
+  // key 直接消失 —— 于是"已清空"这件事在回包里**没有任何显式痕迹**，下面 entry 那条
+  // 分支（靠 hasOwn 判显式 override）永远不成立。若继续往下走会落到 `resolved` 分支：
+  // 那是清空之后**重新解析出的有效模型**（agent 默认 / auto 基线），"清空"于是被读成
+  // 了"把会话钉在这个模型上"。
+  //
+  // 2026-10-09 现场（用户报「压根没办法切换 auto」）：点一次开关就把 override 重新钉成
+  // agent 默认一次，前端判定链又把「override 恰好等于 agent 默认」当模糊态、回落"曾经
+  // 手选过"这个全局标记，恒判手选 —— 界面跳回模型名，狂点 30+ 次都切不动；日志里
+  // 乐观清空（override=(empty)）与回弹（override=agent 默认）只差 19ms。
+  if (fallbackModel === null) return null;
   if (isRecord(response)) {
     const entry = isRecord(response.entry) ? response.entry : null;
     if (entry) {
@@ -1796,7 +1809,7 @@ const extractModelOverrideFromPatchResult = (
       if (resolvedModelRef) return resolvedModelRef;
     }
   }
-  if (fallbackModel === null || fallbackModel === undefined) return fallbackModel;
+  if (fallbackModel === undefined) return fallbackModel;
   return fallbackModel.trim() || null;
 };
 

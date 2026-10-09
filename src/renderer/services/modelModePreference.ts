@@ -71,9 +71,9 @@
  * ① **auto 记录不再无条件采信**。老规矩是"会话记录优先于数据层事实"，但线上用户
  *    机器的表里躺着一批被刷成 auto 的脏记录（取证：连续二十多条 auto），记录优先
  *    就把用户的手选整片吃掉。现在只有 'manual' 记录直接采信；'auto' 记录要让位给
- *    数据层 —— 会话 override 指向别的模型 = 用户真在这个对话里点选过，压过记录，
- *    并顺手把那条脏记录修正回 manual。override 为空才是 auto（新会话、拨回 auto
- *    后清空、IM 渠道、老数据都在这一条）。
+ *    数据层 —— 会话 override 指向别的模型 = 用户真在这个对话里点选过，压过记录。
+ *    override 为空才是 auto（新会话、拨回 auto 后清空、IM 渠道、老数据都在这一条）。
+ *    （这一步原本还"顺手把那条脏记录修正回 manual"，2026-10-09 删掉了，见之五。）
  *
  * ② **「用户曾经手选过吗」不能只问 app 级键**（hasEverPickedManually）。那枚键在
  *    用户机器上根本不存在（0929 之前写 auto 走 removeItem），一缺，所有依赖它的
@@ -120,8 +120,40 @@
  *    判定链改得再对，界面上那几个历史对话还是跟着 agent 默认模型漂。
  *
  * ⑤ **判据来源必须与会话绑定**。收紧后的完整判定链（override 空 → auto；agent 默认
- *    未知 → auto；override ≠ agent 默认 → 手选；override == agent 默认 → 才问全局
- *    标记）。全局标记只影响**显示**，不再写任何会话记录。
+ *    未知 → auto；override ≠ agent 默认 → 手选；override == agent 默认 → 先看这个会话
+ *    自己的记录，没记录才问全局标记）。全局标记只影响**显示**，不再写任何会话记录。
+ *
+ * ## 2026-10-09：主进程把「清空 override」读成「设成 agent 默认」
+ *
+ * 报障（用户原话）：「选择 auto 之后又自动切换回原来的模型，压根没办法切换 auto」。
+ * 该用户狂点了 30+ 次开关，日志里每轮都是同一个循环（时间戳取自现场）：
+ *
+ *   [ModelModeSet] manual=false persist=false caller=restoreAutoModelMode
+ *   switching session <sid> back to auto (clearing model override); was=<模型名>
+ *   [ModelModeTrace] resolved=false … stored=auto override=(empty)      ← 界面变 auto
+ *   [ModelModeTrace] resolved=true  … stored=auto override=<agent 默认>  ← 19ms 后跳回
+ *
+ * 两层病因，缺一不成案：
+ *
+ * ① **根因在主进程侧**（openclawRuntimeAdapter.ts 的 extractModelOverrideFromPatchResult）。
+ *    引擎清空 override 的写法是把它置成 `undefined`，JSON 序列化时整个 key 消失，回包里
+ *    "已清空"没有任何显式痕迹；主进程于是落到 `resolved` 分支 —— 那是清空后**重新解析出
+ *    的有效模型**（即 agent 默认 / auto 基线），"清空"被写成了"把会话钉在 agent 默认上"。
+ *    点一次钉一次，所以 override 恒等于 agent 默认。修：调用方传 `model: null`（明确要求
+ *    清空）时直接返回 null，不再往下猜。
+ *
+ * ② **判定链在"override == agent 默认"这一档不看记录**（上面 ⑤ 的末一条）：override 被
+ *    回弹后恰等于 agent 默认，判定回落到全局标记 hasEverPickedManually()（只置位、永不
+ *    清除）→ 恒判手选 → 界面跳回模型名。用户刚写下的 'auto' 一次都没被读过。
+ *    修：这一档先 `if (stored === 'auto') return false;`。
+ *
+ * 另外删掉了之三① 里"顺手把脏 auto 记录修正回 manual"那一步：它分不清"历史脏记录"与
+ * "用户几百毫秒前刚拨的 auto、override 还没清干净"，把后者的意图反写成 manual 之后就再
+ * 没有重算机会（manual 记录在链首直接被采信）。日志取证：用户 11:01:41.446 拨 auto 写下
+ * 'auto'，11:01:41.996 同一会话的记录已经变成 'manual'，此后几十次点击全部判手选。
+ *
+ * 复现/验证判据：点开关后看 `[ModelModeTrace]` 是否出现"`override=(empty)` 紧跟着
+ * `override=<非空>`"的回弹；修好后最后一轮应停在 `resolved=false`（override 保持空）。
  *
  * 排查用日志：`[ModelModeTrace]`（每次重算打全部判据）、`[ModelModeSet]`（显示态
  * 翻转 + 调用栈）、`[ModelModeStore]`（写入 / 迁移 / reconcile）。后两者必须走
@@ -344,16 +376,26 @@ export function resolveManualModelMode(options: {
     ? options.isSameModelRef(override, agentDefault)
     : override === agentDefault;
   // override 指向别的模型 = 用户真在这个对话里点选过（引擎侧 isSessionModelUserPicked
-  // 同规则）。这是硬事实，**压过记录里的 auto**；顺手把那条脏记录修正回 manual，
-  // 让判定不必每次都依赖 override（修正只有这一个方向：只固化手选，见文件头）。
-  if (!sameAsAgentDefault) {
-    if (stored === 'auto') writeSessionModelMode(sid, 'manual');
-    return true;
-  }
-  // override 恰好等于 agent 默认 = 历史遗留的预填态（或"手选时把 agent 默认一起
-  // 改写"留下的形状），"用户手选过"与"新建时预填"在这里完全同形，只能问历史标记。
-  // 这条**只影响显示**：胶囊会显示这个会话自己的 override（= 它自己的值，不随
-  // agent 默认漂），所以不再是"打开一个老会话就被钉成 agent 当前模型"。
+  // 同规则）。这是硬事实，**压过记录里的 auto**。
+  //
+  // ⚠️ 这里原先还顺手 `writeSessionModelMode(sid, 'manual')`（"把那条脏 auto 记录修正
+  // 回 manual，让判定不必每次都依赖 override"），**2026-10-09 连同修正一起删掉**：那条
+  // 修正分不清"历史脏记录"与"用户几百毫秒前刚拨的 auto、override 还没清干净"——后者是
+  // 用户此刻的意图，被反写成 manual 之后就再没有重算的机会（manual 记录在链首直接被
+  // 采信）。现场日志：用户 11:01:41.446 拨 auto（写入 'auto'），11:01:41.996 同一会话的
+  // 记录已经变成 'manual'，此后几十次点击全部判手选。判定本来就能从 override 这个事实
+  // 自己得出 manual，不需要写记录 —— 固化手选的收益抵不上吃掉用户意图的代价。
+  if (!sameAsAgentDefault) return true;
+  // override 恰好等于 agent 默认 = 数据层完全同形（历史遗留的预填态，或"手选时把 agent
+  // 默认一起改写"留下的形状），"用户手选过"与"新建时预填"在这里分不出来。
+  //
+  // 但**用户在这个上下文明确表过态就听它**：记录同步写下、指的就是这个会话，比"用户曾经
+  // 在别处手选过吗"这个全局、单调、不可逆的历史标记更接近事实。这一档原先不看记录、直接
+  // 回落 hasEverPickedManually()，等于让全局标记冒充"这个会话的意图"——文件头 09-29 之四
+  // 定的原则在这里漏了一处。2026-10-09 报障（切不到 auto）的另一半正是它：主进程把清空
+  // override 读成了"设成 agent 默认"，override 于是恒等于 agent 默认，判定每次都回落到
+  // appPicked=true → 判手选 → 界面跳回模型名。
+  if (stored === 'auto') return false;
   return hasEverPickedManually();
 }
 
