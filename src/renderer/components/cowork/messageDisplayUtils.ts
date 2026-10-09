@@ -2035,6 +2035,16 @@ const getToolSemanticKind = (
   return null;
 };
 
+/**
+ * 行标题是否属于「查看」语义（读文件 / cat / type / head / tail）。调用方据此把这些
+ * 行的标题降为常规字重：查看只是瞄一眼，跟写、改、执行并排时用同一档中粗会显得过重
+ * （2026-10-09）。判据复用 getToolSemanticKind，跟图标、文案的语义判定保持同一个源头。
+ */
+export const isViewSemanticTool = (
+  rawToolName: string | undefined,
+  toolInput: Record<string, unknown> | undefined,
+): boolean => getToolSemanticKind(rawToolName, toolInput) === 'view';
+
 const TOOL_SEMANTIC_ICONS: Record<ToolSemanticKind, string> = {
   view: 'icon-NW_icon_duihua_chakan',
   create: 'icon-NW_icon_duihua_chuangjian',

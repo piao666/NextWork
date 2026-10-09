@@ -64,10 +64,19 @@
   ) !important;
 }
 
+/* 浅色下 cowork 对话区走 surface（#FFFFFF），不再跟外壳的 background（#F8F9FB）
+   一样发灰；管理页维持原来的 background 底色。AI 换肤时由上面的
+   immersive_shell 规则接管，权重更高（0-2-0 > 0-1-1）。 */
 html:not(.dark)
   :where(
     [data-skin-cowork-frame="true"],
-    [data-skin-cowork="true"],
+    [data-skin-cowork="true"]
+  ) {
+  background-color: var(--lobster-surface) !important;
+}
+
+html:not(.dark)
+  :where(
     [data-skin-management-frame="true"],
     [data-skin-management-page="true"]
   ) {

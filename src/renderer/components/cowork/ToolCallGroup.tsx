@@ -14,7 +14,6 @@ import {
 import DiffView, { extractDiffFromToolInput } from './DiffView';
 import {
   formatToolInput,
-  getLargeToolResultSummary,
   getMediaToolKind,
   getRetainedMediaPollCount,
   getToolActivityDetail,
@@ -31,6 +30,7 @@ import {
   isMediaStatusPoll,
   isMediaStatusPollRunning,
   isTodoWriteToolName,
+  isViewSemanticTool,
   type ParsedTodoItem,
   parseMediaStreamingInfo,
   parseTodoWriteItems,
@@ -217,9 +217,10 @@ const ToolCallGroup: React.FC<{
     if (isCronTool && hasText(collapsedToolResultPreview)) {
       return truncatePreview(collapsedToolResultPreview.replace(/\s+/g, ' '));
     }
-    if (collapsedToolResult.isLarge && collapsedToolResult.sizeLabel) {
-      return getLargeToolResultSummary(collapsedToolResult.sizeLabel);
-    }
+    // 大段输出不再标注体积（2026-10-09 用户要求去掉「大段输出（26 KB）」）：
+    // 括号里的数字只是个噪声，展开就能看到内容。也不退回「N 行输出」——同一处
+    // 摘要换成行数只是把噪声换了个单位。
+    if (collapsedToolResult.isLarge) return null;
     return getToolResultLineCountSummary(collapsedToolResult.lineCount);
   })();
 
@@ -229,6 +230,8 @@ const ToolCallGroup: React.FC<{
     rawToolName,
     toolInput as Record<string, unknown> | undefined,
   );
+  // 「查看」类行的标题不加粗（2026-10-09）：判据与行图标同源，避免文案一套、字重一套。
+  const isViewRow = isViewSemanticTool(rawToolName, toolInput as Record<string, unknown> | undefined);
   const activityState = !toolResult
     ? 'running'
     : isToolError
@@ -280,7 +283,9 @@ const ToolCallGroup: React.FC<{
         style={{ lineHeight: 1 }}
         aria-hidden="true"
       />
-      {/* 进行中的蓝点已隐藏（原实现留档备查），成功态也不再打点，只保留失败态红点。
+      {/* 进行中的蓝点已隐藏（原实现留档备查），成功态也不再打点。失败态红点同样
+          撤下（2026-10-09）：失败语义已由行文案「xxx 执行失败」+ 下方红色摘要
+          表达，左侧再顶一个红点是重复信号。原实现留档备查。
       <span className={`mt-1.5 w-2 h-2 rounded-full flex-shrink-0 ${
         !toolResult && isSessionStreaming
           ? 'bg-blue-500 animate-pulse'
@@ -290,13 +295,15 @@ const ToolCallGroup: React.FC<{
               ? 'bg-red-500'
               : 'bg-green-500'
       }`} />
-      */}
       {toolResult && isToolError && (
         <span className="mt-1.5 w-2 h-2 rounded-full flex-shrink-0 bg-red-500" />
       )}
-      <div className="flex-1 min-w-0">
+      */}
+      {/* 文字列不再 flex-1 撑满：展开箭头要像组头那样紧跟文字，而不是被推到行的
+          最右端（2026-10-09）。文字过长时靠 min-w-0 收缩，箭头仍在可视范围内。 */}
+      <div className="min-w-0">
         <div className="flex items-center gap-2 flex-wrap">
-          <span className="text-sm font-medium text-secondary">
+          <span className={`text-sm text-secondary${isViewRow ? '' : ' font-medium'}`}>
             {activityText}
           </span>
           {activityDetail && (
@@ -305,17 +312,11 @@ const ToolCallGroup: React.FC<{
             </span>
           )}
         </div>
-        {toolResult && !isTodoWriteTool && (hasToolResultText || showNoDetailError) && (
-          <div className={`text-xs mt-0.5 ${
-            hasToolResultText
-              ? 'text-muted'
-              : showNoDetailError
-                ? 'text-red-500/80'
-                : 'text-muted'
-          }`}>
-            {hasToolResultText
-              ? toolResultSummary
-              : toolResultFallback}
+        {/* 摘要行只在真有摘要时占位：大文件的体积标注撤下后，这里若还无条件
+            渲染就会留下一个空的 2px 边距行。 */}
+        {toolResult && !isTodoWriteTool && (toolResultSummary || showNoDetailError) && (
+          <div className={`text-xs mt-0.5 ${toolResultSummary ? 'text-muted' : 'text-red-500/80'}`}>
+            {toolResultSummary ?? toolResultFallback}
           </div>
         )}
       </div>
