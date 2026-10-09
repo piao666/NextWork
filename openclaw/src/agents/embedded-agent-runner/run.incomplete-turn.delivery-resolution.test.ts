@@ -303,7 +303,10 @@ describe("incomplete-turn delivery resolution", () => {
     expect(incompleteTurnText).toBeNull();
   });
 
-  it("does not retry reasoning-only GPT turns after side effects", () => {
+  // Tool side effects do not block the continuation (it never replays the
+  // prompt), but a message-tool delivery does: the turn already sent the user
+  // something visible, and a second answer would duplicate it.
+  it("does not retry reasoning-only GPT turns after a message-tool delivery", () => {
     const retryInstruction = resolveReasoningOnlyRetryInstruction(
       makeReasoningRetryParams({
         assistantTexts: [],

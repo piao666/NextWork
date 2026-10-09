@@ -98,7 +98,10 @@ describe("incomplete-turn recovery policy", () => {
     },
   );
 
-  it("does not retry an empty turn after side effects", () => {
+  // Side effects do not block either visible-answer continuation: both append an
+  // internal control prompt to the live transcript instead of replaying the
+  // prompt, so settled tools from earlier in the turn are never re-run.
+  it("retries an empty turn after side effects with a visible-answer continuation", () => {
     const assistant = emptyAssistant({ stopReason: "stop", model: "gpt-5.4" });
     const attempt = emptyAttempt(assistant);
     attempt.replayMetadata = { hadPotentialSideEffects: true, replaySafe: false };
@@ -112,7 +115,26 @@ describe("incomplete-turn recovery policy", () => {
         timedOut: false,
         attempt,
       }),
-    ).toBeNull();
+    ).toBe(EMPTY_RESPONSE_RETRY_INSTRUCTION);
+  });
+
+  it("retries a reasoning-only turn after side effects with a visible-answer continuation", () => {
+    const assistant = buildEmbeddedRunnerAssistant({
+      content: [{ type: "thinking", thinking: "internal reasoning" }],
+    });
+    const attempt = emptyAttempt(assistant);
+    attempt.replayMetadata = { hadPotentialSideEffects: true, replaySafe: false };
+
+    expect(
+      resolveReasoningOnlyRetryInstruction({
+        provider: "openai",
+        modelId: "gpt-5.4",
+        modelApi: "openai-completions",
+        aborted: false,
+        timedOut: false,
+        attempt,
+      }),
+    ).toBe(REASONING_ONLY_RETRY_INSTRUCTION);
   });
 
   it("returns the reasoning continuation for Kimi Anthropic reasoning-only output", () => {

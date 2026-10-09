@@ -6,6 +6,7 @@ import { TOOL_FAILURE_INSTRUCTION } from "../../tool-outcome-instructions.js";
 import {
   hasCommittedMessagingToolDeliveryEvidence,
   hasCompletedMessagingToolDeliveryEvidence,
+  hasMessagingToolDeliveryEvidence,
 } from "../delivery-evidence.js";
 import { isZeroUsageEmptyStopAssistantTurn } from "../empty-assistant-turn.js";
 import {
@@ -91,11 +92,34 @@ export function shouldRetrySilentErrorAssistantTurn(params: {
   return hasOnlyAssistantReasoningContent(assistant);
 }
 
+/**
+ * Side effects that still block a visible-answer continuation even though it
+ * never replays the prompt. Committed messaging delivery and started async
+ * tools both mean the turn already produced user-visible effects of its own, so
+ * asking for a fresh visible answer on top of them risks a duplicate reply.
+ * Tool-level replay-unsafe effects are deliberately absent: they only make a
+ * prompt replay unsafe, which a continuation never performs.
+ */
+function hasContinuationBlockingSideEffects(attempt: IncompleteTurnAttempt): boolean {
+  return (
+    hasMessagingToolDeliveryEvidence(attempt) ||
+    (attempt.toolMetas ?? []).some((tool) => tool.asyncStarted === true)
+  );
+}
+
 function shouldSkipNonVisibleTurnRetry(params: {
   aborted: boolean;
   timedOut: boolean;
   attempt: IncompleteTurnAttempt;
-  /** Reply-optional silent classification tolerates committed side effects; retries never can. */
+  /**
+   * Tolerates committed side effects from earlier tool calls in the same turn.
+   * Only callers that never replay the prompt may set this: reply-optional
+   * silent classification (cron without a delivery route) and the
+   * visible-answer continuations, which append an internal control prompt to
+   * the live transcript through `activateInternalPrompt` instead of resending
+   * the user request. Prompt-replaying retries (`shouldRetryMissingAssistantTurn`)
+   * must never set it.
+   */
   tolerateSideEffects?: boolean;
 }): boolean {
   return Boolean(
@@ -168,7 +192,18 @@ export function resolveReasoningOnlyRetryInstruction(params: {
   timedOut: boolean;
   attempt: IncompleteTurnAttempt;
 }): string | null {
-  if (shouldSkipNonVisibleTurnRetry(params)) {
+  // A reasoning-only continuation appends an internal control prompt to the
+  // existing transcript; it never resends the user request or re-runs settled
+  // tools, so committed tool side effects from earlier in the turn are not a
+  // reason to skip it. This mirrors continueAfterMalformedToolCall, which
+  // continues after side effects for the same reason. Without it an agent that
+  // ran only read-only tools and then answered with reasoning alone (no visible
+  // text, no tool call) was denied the retry and the user got the incomplete-turn
+  // error even though a continuation would have recovered it.
+  if (shouldSkipNonVisibleTurnRetry({ ...params, tolerateSideEffects: true })) {
+    return null;
+  }
+  if (hasContinuationBlockingSideEffects(params.attempt)) {
     return null;
   }
 
@@ -397,7 +432,13 @@ export function resolveEmptyResponseRetryInstruction(params: {
   timedOut: boolean;
   attempt: IncompleteTurnAttempt;
 }): string | null {
-  if (shouldSkipNonVisibleTurnRetry(params)) {
+  // Same continuation policy as resolveReasoningOnlyRetryInstruction: the
+  // visible-answer retry appends an internal control prompt instead of replaying
+  // the prompt, so settled tool side effects do not block it.
+  if (shouldSkipNonVisibleTurnRetry({ ...params, tolerateSideEffects: true })) {
+    return null;
+  }
+  if (hasContinuationBlockingSideEffects(params.attempt)) {
     return null;
   }
 
