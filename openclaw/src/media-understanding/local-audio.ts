@@ -6,6 +6,7 @@ import { resolveEnvironmentValue } from "../infra/process-env.js";
 import { runExec } from "../process/exec.js";
 import { getOrCreatePromise } from "../shared/lazy-promise.js";
 import { optionalPathExists } from "./fs.js";
+import { readMachOLinkedLibraryPaths } from "./macho-linked-libraries.js";
 
 type LocalAudioCandidate = {
   id: "parakeet-mlx" | "whisper-cli" | "sherpa-onnx-offline" | "whisper";
@@ -245,13 +246,23 @@ async function inspectLinkedLibraries(
     libraryCache,
     key,
     async () => {
-      const command = platform === "darwin" ? "otool" : platform === "linux" ? "readelf" : null;
-      if (!command) {
+      // macOS reads the Mach-O load commands directly instead of shelling out
+      // to `otool`: that binary belongs to the Xcode Command Line Tools, and on
+      // a host without them it aborts with a GUI prompt that `catch` cannot
+      // intercept. See macho-linked-libraries.ts.
+      if (platform === "darwin") {
+        try {
+          const linked = await readMachOLinkedLibraryPaths(filePath);
+          return linked.length > 0 ? linked.join("\n") : null;
+        } catch {
+          return null;
+        }
+      }
+      if (platform !== "linux") {
         return null;
       }
       try {
-        const args = platform === "darwin" ? ["-L", filePath] : ["-d", filePath];
-        const result = await runExec(command, args, { timeoutMs: 1500 });
+        const result = await runExec("readelf", ["-d", filePath], { timeoutMs: 1500 });
         return `${result.stdout}\n${result.stderr ?? ""}`;
       } catch {
         return null;

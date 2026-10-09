@@ -1551,3 +1551,50 @@ applier 幂等 **`Applied: 0, Skipped: 78`**，本 patch 走 `Already applied:` 
 **主仓验证**：`npm run compile:electron` → **0 条 `error TS`**；`v20260801UpgradeDecisions.test.ts`
 → **1 file / 22 passed**（`RETAINED_PATCHES` +1、新增 `expectPatchContains` 断言）。`pnpm tsgo:core`
 仍有 3 条既有红（gateway / infra / plugins），**不落本改动面**。
+
+## macOS 音频后端探测不再调用 otool（1009）
+
+`openclaw-macos-linked-libraries-no-otool.patch`：macOS 上探测 `whisper-cli` 的链接库时不再执行
+`otool -L`，改为直接解析 Mach-O 的 load commands。
+
+**为什么**：`otool` 属 Xcode Command Line Tools。没装 CLT 的 Mac 上 `/usr/bin/otool` 是个 stub，
+一执行就打印 `xcode-select: note: No developer tools were found, requesting install.` 并退出非 0
+——与 1009 那起自动更新事故里的 `lipo` 同类（见 `src/main/libs/appUpdateInstaller.ts` 的纯 Node
+Mach-O 解析）。`catch` 只能吞掉退出码，**吞不掉它弹出的系统安装框**。
+
+**触发条件（窄，但不为零）**：`inspectLocalAudioSelection` 只在机器上**存在 `whisper-cli`** 时才走到
+这一步（`whisperCommand ? await inspectWhisperBackend(...)`）。多数 Mac 上 `whisper-cli` 来自
+Homebrew，而 Homebrew 安装时会先装 CLT，所以这条路径通常只在已有 CLT 的机器上被走到。保留此修复是
+因为它零行为风险、消除一类死路，**不是**为了救一个已证实的事故。
+
+**修法**：新增 `src/media-understanding/macho-linked-libraries.ts`，导出
+`readMachOLinkedLibraryPaths(filePath)`——读 Mach-O 头与 load commands，取出 `LC_LOAD_DYLIB` /
+`LC_LOAD_WEAK_DYLIB` / `LC_REEXPORT_DYLIB` 的 install name；覆盖 thin / fat 两种形态与大小端，
+fat 各 slice 合并去重。`local-audio.ts` 的 `inspectLinkedLibraries` 只在 darwin 分支改用它，
+**linux 的 `readelf` 路径原样保留**。
+
+**刻意不做「macOS 直接跳过探测」**：`inspectWhisperBackend` 拿这份链接库清单判**两件事**——CUDA
+（`:272`）和 **Metal**（`:281`，`/(?:ggml[-_]?metal|Metal\.framework)/i`）。跳过探测会让 Apple
+Silicon 上非 Homebrew 安装的 whisper-cli 丢掉 Metal 判定，在 `rank()` 里从 0 掉到 2。所以这里
+**保留能力、只换实现**。
+
+**测试**：`macho-linked-libraries.test.ts` **7 passed**——手搓 thin64 / 大端 thin32 / fat 去重 /
+非 dylib 命令 / 非 Mach-O 文件，外加一条**真货回归**（读引擎树内真实 darwin arm64 二进制，断言含
+`/usr/lib/libSystem.B.dylib`）。手搓字节极易把字节序写反（我方在 `parseMachOArchitectures` 上踩过
+两次），所以另有一条断言 fixture 前四字节 == `cf fa ed fe` 的用例兜底。
+`local-audio.test.ts` 9 passed / 1 failed，唯一失败是**既有红**：`path.join` 在 Windows 产反斜杠，
+而该用例断言硬编码 `/opt/homebrew/share/whisper-cpp/...` 正斜杠。
+
+**落盘**：patch **442 行 / 3 文件**（1 改 + 2 新）；validator 追加赋值（`local-audio.ts` 带
+`forbiddenSnippets: ['? "otool" :']` 反查旧三元式——注释里也出现过 `otool` 字样，所以禁用串必须带上
+三元式形态；新模块钉 `MACHO_LC_LOAD_DYLIB` / `MACHO_MAGIC_FAT` 常量）；`RETAINED_PATCHES` +1 +
+`expectPatchContains` 断言；复跑幂等 **`Applied: 0, Skipped: 80`**，本 patch 走 `Already applied:`
+反向 check。**正向可重建性单独验过**：临时仓库复位到 pre-image 后 `git apply` 成功，产物与引擎树
+逐字节相同。
+
+**⚠️ 生效条件**：引擎跑的是编译产物，本 patch 改的是源码 → 需**重建 runtime** 才对真机生效
+（macOS 侧要重建 darwin runtime；win-x64 不走这条分支，重建与否无行为差异）。打包链
+（`predist:*` → `openclaw:runtime:*` → 内含 `npm run openclaw:patch`）会在下次打包时自动带上。
+**已发布的 1.0 / 1.0.1 不受本 patch 影响**——执行探测的是用户本机那份旧代码。
+
+**无法在 Windows 验证**：本修复只作用于 darwin 分支，真机验收需 Mac（观察是否仍有 `otool` 调用与弹框）。

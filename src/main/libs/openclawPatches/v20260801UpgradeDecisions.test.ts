@@ -49,6 +49,7 @@ const RETAINED_PATCHES = [
   'openclaw-lancedb-optional-transformers.patch',
   'openclaw-lobsterai-model-compat-api.patch',
   'openclaw-lobsterai-startup-recovery.patch',
+  'openclaw-macos-linked-libraries-no-otool.patch',
   'openclaw-malformed-tool-call-continuation.patch',
   'openclaw-managed-npm-junction-cleanup.patch',
   'openclaw-memory-sidecar-archive-generations.patch',
@@ -137,6 +138,15 @@ test('ships exactly the reviewed patch set', () => {
       '+  return typeof record.message === "string" && record.message.includes("spawn EPERM");',
       '+  return `${message}; ${WINDOWS_SPAWN_DENIED_HINT}`;',
       '+  const spawnDenied = isWindowsSpawnDeniedError(err);',
+    ]);
+  });
+
+  test('keeps the macOS audio probe off the Xcode command line tools', () => {
+    expectPatchContains('openclaw-macos-linked-libraries-no-otool.patch', [
+      '+import { readMachOLinkedLibraryPaths } from "./macho-linked-libraries.js";',
+      '+          const linked = await readMachOLinkedLibraryPaths(filePath);',
+      '+export async function readMachOLinkedLibraryPaths(filePath: string): Promise<string[]> {',
+      '+const MACHO_LC_LOAD_DYLIB = 0x0c;',
     ]);
   });
 

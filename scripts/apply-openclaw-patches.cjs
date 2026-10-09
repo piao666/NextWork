@@ -873,6 +873,28 @@ const v20260801StrongPatchValidators = {
       ],
     },
   ],
+  'openclaw-macos-linked-libraries-no-otool.patch': [
+    {
+      file: 'src/media-understanding/local-audio.ts',
+      snippets: [
+        'import { readMachOLinkedLibraryPaths } from "./macho-linked-libraries.js";',
+        'if (platform === "darwin") {',
+        'return linked.length > 0 ? linked.join("\\n") : null;',
+      ],
+      // The pre-image probed macOS with `otool -L`; that ternary is exactly the
+      // shape a partial revert restores, and a revert silently brings the Xcode
+      // Command Line Tools install prompt back on every host that lacks them.
+      forbiddenSnippets: ['? "otool" :'],
+    },
+    {
+      file: 'src/media-understanding/macho-linked-libraries.ts',
+      snippets: [
+        'export async function readMachOLinkedLibraryPaths(',
+        'const MACHO_LC_LOAD_DYLIB = 0x0c;',
+        'const MACHO_MAGIC_FAT = 0xcafebabe;',
+      ],
+    },
+  ],
   'openclaw-openai-compatible-cache-control.patch': [
     {
       file: 'packages/ai/src/transports/openai-completions-params.ts',

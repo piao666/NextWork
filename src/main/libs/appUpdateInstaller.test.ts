@@ -82,6 +82,7 @@ import {
   MAC_SWAP_ROLLED_BACK_EXIT_CODE,
   MAC_SWAP_STAGING_INFIX,
   parseHdiutilAttachOutput,
+  parseMachOArchitectures,
   resolveWindowsPowerShellPath,
   swapInstallMacApp,
   WINDOWS_NO_DEFENDER_EXCLUSION_ARG,
@@ -513,6 +514,83 @@ describe('hdiutil plist parsing', () => {
   });
 });
 
+describe('Mach-O architecture parsing', () => {
+  const thin64 = (cpuType: number, littleEndian = true): Buffer => {
+    const header = Buffer.alloc(32);
+    // 小端二进制的头四个字节是 cf fa ed fe，其后的 cputype 同样是小端；
+    // 大端则整段都是大端。两种情形都照文件真实字节写，字节序交给解析器判。
+    header.writeUInt32BE(littleEndian ? 0xcffaedfe : 0xfeedfacf, 0);
+    if (littleEndian) {
+      header.writeUInt32LE(cpuType, 4);
+    } else {
+      header.writeUInt32BE(cpuType, 4);
+    }
+    return header;
+  };
+
+  const fat = (cpuTypes: number[], use64 = false): Buffer => {
+    const entrySize = use64 ? 32 : 20;
+    const header = Buffer.alloc(8 + cpuTypes.length * entrySize);
+    header.writeUInt32BE(use64 ? 0xcafebabf : 0xcafebabe, 0);
+    header.writeUInt32BE(cpuTypes.length, 4);
+    cpuTypes.forEach((cpuType, index) => {
+      header.writeUInt32BE(cpuType, 8 + index * entrySize);
+    });
+    return header;
+  };
+
+  test('reads thin little-endian binaries as macOS ships them', () => {
+    expect(parseMachOArchitectures(thin64(0x0100000c))).toEqual(['arm64']);
+    expect(parseMachOArchitectures(thin64(0x01000007))).toEqual(['x86_64']);
+  });
+
+  test('reads big-endian thin binaries', () => {
+    expect(parseMachOArchitectures(thin64(0x0100000c, false))).toEqual(['arm64']);
+  });
+
+  test('reads universal binaries and dedupes repeated slices', () => {
+    expect(parseMachOArchitectures(fat([0x0100000c, 0x01000007]))).toEqual(['arm64', 'x86_64']);
+    expect(parseMachOArchitectures(fat([0x0100000c, 0x0100000c]))).toEqual(['arm64']);
+    expect(parseMachOArchitectures(fat([0x0100000c, 0x01000007], true))).toEqual(['arm64', 'x86_64']);
+  });
+
+  test('reports unrecognized cputypes instead of failing the whole read', () => {
+    expect(parseMachOArchitectures(thin64(0x00000099))).toEqual(['unknown-0x99']);
+  });
+
+  test('rejects truncated headers, bad magic and implausible slice counts', () => {
+    expect(() => parseMachOArchitectures(Buffer.alloc(4))).toThrow(/truncated/);
+    expect(() => parseMachOArchitectures(Buffer.from('#!/bin/sh', 'utf8'))).toThrow(/Unrecognized Mach-O magic/);
+    const corrupted = fat([0x0100000c]);
+    corrupted.writeUInt32BE(4096, 4);
+    expect(() => parseMachOArchitectures(corrupted)).toThrow(/slice count/);
+    const shortFat = Buffer.alloc(10);
+    shortFat.writeUInt32BE(0xcafebabe, 0);
+    shortFat.writeUInt32BE(2, 4);
+    expect(() => parseMachOArchitectures(shortFat)).toThrow(/fat Mach-O header is truncated/);
+  });
+
+  // 构造的字节容易把字节序写反（这个测试自己就写反过两次），所以再拿仓库里
+  // 现成的 darwin 预编译产物对一遍真货。产物不存在时跳过，不让缺依赖变红。
+  test('matches the darwin binaries that ship in this repo', () => {
+    const samples: Array<[string, string[]]> = [
+      ['node_modules/better-sqlite3/prebuilds/darwin-arm64.node', ['arm64']],
+      ['node_modules/better-sqlite3/prebuilds/darwin-x64.node', ['x86_64']],
+      ['node_modules/@electron-internal/extract-zip/index.darwin-universal.node', ['x86_64', 'arm64']],
+    ];
+    let checked = 0;
+    for (const [relativePath, expected] of samples) {
+      if (!fs.existsSync(relativePath)) {
+        continue;
+      }
+      checked += 1;
+      const header = fs.readFileSync(relativePath).subarray(0, 4096);
+      expect(parseMachOArchitectures(header), relativePath).toEqual(expected);
+    }
+    expect(checked).toBeGreaterThan(0);
+  });
+});
+
 describe('mac swap builders', () => {
   beforeEach(() => {
     pathMocks.usePosix = true;
@@ -601,6 +679,28 @@ describe('macOS DMG install', () => {
   const respondMountedAtRequestedPoint = (cmd: string) => {
     const match = cmd.match(/-mountpoint '([^']+)'/);
     return attachMountedJson(match ? match[1] : '/Volumes/unexpected');
+  };
+
+  /**
+   * 架构校验现在直接读可执行文件的 Mach-O 头部（以前靠 `lipo -archs`，而
+   * lipo 来自 Xcode CLT，没装的机器会让整次更新失败）。这里造一个小端 64 位
+   * thin 文件头，架构跟着宿主 process.arch 走 —— 产品用宿主架构换算期望值
+   * （x64 → x86_64），写死就会在 x64 机器上必然被判架构不符。
+   */
+  const fakeMachOFileHandle = (
+    arch: 'x86_64' | 'arm64' = process.arch === 'x64' ? 'x86_64' : 'arm64',
+  ): fs.promises.FileHandle => {
+    const header = Buffer.alloc(4096);
+    header.writeUInt32BE(0xcffaedfe, 0); // 小端 MH_MAGIC_64 的实际字节
+    header.writeUInt32LE(arch === 'x86_64' ? 0x01000007 : 0x0100000c, 4);
+    return {
+      read: async (buffer: Buffer, offset: number, length: number) => {
+        const bytesRead = Math.min(length, header.length);
+        header.copy(buffer, offset, 0, bytesRead);
+        return { bytesRead, buffer };
+      },
+      close: async () => {},
+    } as unknown as fs.promises.FileHandle;
   };
 
   const isSwapInCommand = (cmd: string) =>
@@ -697,10 +797,6 @@ describe('macOS DMG install', () => {
           finish(null, 'NextWork');
         } else if (cmd.startsWith('plutil -extract CFBundleShortVersionString raw')) {
           finish(null, '2.0.0');
-        } else if (cmd.startsWith('lipo -archs')) {
-          // 产品用宿主 process.arch 换算出的期望架构校验包（x64 → x86_64），
-          // 所以 mock 必须跟着宿主走，否则在 x64 机器上必然被判架构不符。
-          finish(null, process.arch === 'x64' ? 'x86_64' : process.arch);
         } else {
           finish(null, '');
         }
@@ -741,6 +837,8 @@ describe('macOS DMG install', () => {
       }
       return Promise.resolve(['NextWork.app']);
     }) as never);
+    // 挂载点里的可执行文件在测试环境并不存在，架构校验的头部读取只能走桩。
+    vi.spyOn(fs.promises, 'open').mockResolvedValue(fakeMachOFileHandle());
   });
 
   afterEach(() => {

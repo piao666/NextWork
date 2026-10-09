@@ -118,13 +118,97 @@ async function readMacBundleMetadata(appBundlePath: string): Promise<{ bundleId:
   };
 }
 
+/**
+ * Mach-O 头部魔数。fat（通用二进制）恒为大端存放头部；thin 文件按自身
+ * 字节序存放，macOS 上实际出现的 x86_64/arm64 二进制都是小端，读出来因此
+ * 是 MH_CIGAM（0xcefaedfe / 0xcffaedfe）。
+ *
+ * 这里刻意不用 `lipo -archs`：它属于 Xcode Command Line Tools，没装 CLT 的
+ * 机器上 /usr/bin/lipo 只是个 stub，一执行就打印「No developer tools were
+ * found, requesting install.」并退出非 0，把所有这类 Mac 卡死在校验这一步，
+ * 更新永远装不上。自己读头部不依赖任何外部命令。
+ */
+const MACHO_MAGIC_32 = 0xfeedface;
+const MACHO_MAGIC_64 = 0xfeedfacf;
+const MACHO_CIGAM_32 = 0xcefaedfe;
+const MACHO_CIGAM_64 = 0xcffaedfe;
+const MACHO_MAGIC_FAT = 0xcafebabe;
+const MACHO_MAGIC_FAT_64 = 0xcafebabf;
+
+/** Mach-O cputype → 与 `lipo -archs` 相同的架构名。 */
+const MACHO_CPU_TYPE_NAMES: Record<number, string> = {
+  7: 'i386',
+  0x01000007: 'x86_64',
+  12: 'arm',
+  0x0100000c: 'arm64',
+  0x0200000c: 'arm64_32',
+};
+
+/** 头部最多几百字节，而主可执行文件可达数百 MB，所以只读开头这一段。 */
+const MACHO_HEADER_SCAN_BYTES = 4096;
+
+/** 通用二进制里合理 slice 数的上限，用来挡住损坏的长度字段。 */
+const MACHO_FAT_SLICE_LIMIT = 64;
+
+function machoArchitectureName(cpuType: number): string {
+  return MACHO_CPU_TYPE_NAMES[cpuType] ?? `unknown-0x${cpuType.toString(16)}`;
+}
+
+/**
+ * 解析 Mach-O 头部的架构列表。未识别的魔数与截断的头部按错误抛出，调用方
+ * 会将其归类为「读不出更新包信息」，而不是静默当作架构不符。
+ */
+export function parseMachOArchitectures(header: Buffer): string[] {
+  if (header.length < 8) {
+    throw new Error('Mach-O header is truncated');
+  }
+  const magic = header.readUInt32BE(0);
+
+  if (magic !== MACHO_MAGIC_FAT && magic !== MACHO_MAGIC_FAT_64) {
+    // thin：魔数本身就说明了字节序。
+    const littleEndian = magic === MACHO_CIGAM_32 || magic === MACHO_CIGAM_64;
+    if (!littleEndian && magic !== MACHO_MAGIC_32 && magic !== MACHO_MAGIC_64) {
+      throw new Error(`Unrecognized Mach-O magic 0x${magic.toString(16)}`);
+    }
+    const cpuType = littleEndian ? header.readUInt32LE(4) : header.readUInt32BE(4);
+    return [machoArchitectureName(cpuType)];
+  }
+
+  // fat_arch 是 20 字节，fat_arch_64 是 32 字节；两者 cputype 都在条目首字段。
+  const entrySize = magic === MACHO_MAGIC_FAT_64 ? 32 : 20;
+  const sliceCount = header.readUInt32BE(4);
+  if (sliceCount > MACHO_FAT_SLICE_LIMIT) {
+    throw new Error(`Implausible fat Mach-O slice count ${sliceCount}`);
+  }
+  const architectures: string[] = [];
+  for (let index = 0; index < sliceCount; index += 1) {
+    const entryOffset = 8 + index * entrySize;
+    if (entryOffset + 4 > header.length) {
+      throw new Error('fat Mach-O header is truncated');
+    }
+    architectures.push(machoArchitectureName(header.readUInt32BE(entryOffset)));
+  }
+  return Array.from(new Set(architectures));
+}
+
 async function readMacExecutableArchitectures(appBundlePath: string, executable: string): Promise<string[]> {
   const executablePath = path.join(appBundlePath, 'Contents', 'MacOS', executable);
-  const archOutput = await execAsync(`lipo -archs ${shellEscape(executablePath)}`, 15_000);
-  return archOutput
-    .split(/\s+/)
-    .map(arch => arch.trim())
-    .filter(Boolean);
+  let handle: Awaited<ReturnType<typeof fs.promises.open>> | null = null;
+  try {
+    handle = await fs.promises.open(executablePath, 'r');
+    const header = Buffer.alloc(MACHO_HEADER_SCAN_BYTES);
+    const { bytesRead } = await handle.read(header, 0, header.length, 0);
+    return parseMachOArchitectures(header.subarray(0, bytesRead));
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(
+      `${APP_UPDATE_INSTALL_METADATA_READ_ERROR}${APP_UPDATE_MARKER_DETAIL_SEPARATOR}${executablePath}: ${detail}`,
+    );
+  } finally {
+    if (handle) {
+      await handle.close().catch(() => {});
+    }
+  }
 }
 
 function getExpectedMacArch(): string {
