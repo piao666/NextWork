@@ -159,6 +159,38 @@
  * 翻转 + 调用栈）、`[ModelModeStore]`（写入 / 迁移 / reconcile）。后两者必须走
  * log.fromRenderer 落盘，`console.debug` **不会被转发到主进程日志**（当天先踩了
  * 这个坑，白等一轮）。
+ *
+ * ## 2026-10-09 之二：手选模型要有自己的存档（auto 开关是单向门）
+ *
+ * 报障（用户原话）：「我默认是 auto 对吧？我手动选择了模型，对话了。为啥切换
+ * 历史对话的时候展示的还是 auto？」日志里那条会话（b4650743）的完整时序：
+ *
+ *   16:33:01  handoff home → b4650743 (override=lobsterai-server/qwen3.6-flash)  ← 首页选模型发消息
+ *   16:33:21  用户拨开 auto 开关 → restoreAutoModelMode 清空 override (was=…qwen3.6-flash)
+ *   16:33:23  用户关掉 auto 开关 → handleToggleAutoModelMode 只写记录 manual
+ *   16:33:33  reconcile b4650743: manual → auto (no override on the session)      ← 十秒后自己变回 auto
+ *
+ * 两层病因：
+ *
+ * ① **auto 开关是单向门**。打开 auto 那一侧（restoreAutoModelMode）会把 override
+ *    清空、还会把 agent 默认模型恢复成 auto 基线；而关掉 auto 这一侧原先**只写
+ *    记录、不碰数据层**。于是"手选的模型"这个事实一旦经过一次 auto 往返就彻底
+ *    消失了 —— override 空了、agent 默认也换了，只剩"用户曾经关过 auto"这个
+ *    记录，而它正落在 ② 的枪口上。
+ *    修：新增 `SESSION_MANUAL_MODEL_KEY`（会话最近一次手选的模型），用户手选时
+ *    写、打开 auto 清 override 前存档、关掉 auto 时读出来钉回 override。三处
+ *    缺一不可（只写不存/只存不还，用户照样拿不回模型）。
+ *
+ * ② **reconcile 的判据被 ① 污染**。它把「记录 manual + override 空」一律当历史
+ *    脏记录清掉，而 ① 造出的正是这个形状。它本身还要求"每个会话只清一次"，但
+ *    那条守卫原先放在**组件内 ref** 里：切走一次（回首页发消息）组件重挂载、ref
+ *    重置，切回来就清了第二次 —— 时间戳正好对得上（16:33:30 重挂载、16:33:33
+ *    清）。修：守到模块级 Set（`reconciledSessionIds`，见 CoworkPromptInput），
+ *    进程重启才重置。
+ *
+ * 复现/验证判据：首页选模型 → 发消息 → 在会话里拨开 auto 再关掉 → 切走切回。
+ * 期望界面仍是模型名；日志里应看到 `anchoring session … to manual model …`，
+ * 且**没有** `reconcile … manual → auto (no override on the session)`。
  */
 export type ModelModePreference = 'auto' | 'manual';
 
@@ -171,6 +203,24 @@ export type ModelModePreference = 'auto' | 'manual';
 const APP_PREFERENCE_KEY = 'cowork.manualModelMode';
 /** 会话级：sessionId → 模式，一张表存全部会话，便于迁移与将来清理。 */
 const SESSION_PREFERENCE_KEY = 'cowork.manualModelMode.bySession';
+/**
+ * 会话级：某个对话**最近一次手选的模型**（sessionId → openclaw model ref）。
+ *
+ * 为什么不拿 `cowork_sessions.model_override` 兼任：那是引擎语义的字段，用户一
+ * 打开 auto 开关就被 restoreAutoModelMode 清空（引擎侧 auto 本来就该是空的），
+ * 而且清完**不可逆** —— 同一个动作还会把 agent 默认模型恢复成 auto 基线。用户
+ * 随后关掉 auto 想回到手动，手里已经没有任何"我刚才选的是哪个模型"的锚点：
+ * override 空了、agent 默认也被换走了，胶囊只剩 auto 基线那个名字可显示。
+ *
+ * 2026-10-09 用户实测原话：「我默认是 auto 对吧？我手动选择了模型，对话了。为啥
+ * 切换历史对话的时候展示的还是 auto？」——日志里那条会话（b4650743）正是走完
+ * "拨开 auto（override 被清）→ 关掉 auto（只写记录）"，10 秒后 reconcile 又把
+ * 那份 manual 记录当脏数据清成了 auto。
+ *
+ * 只在**用户表意**时写（手选、打开 auto 前存档），系统自愈一概不碰；会话删除时
+ * 与模式记录一起清。
+ */
+const SESSION_MANUAL_MODEL_KEY = 'cowork.manualModel.bySession';
 /**
  * 首页 / 新建对话上下文（还没有 sessionId）在这张表里的 id。刻意与草稿的
  * `draftKey`（CoworkPromptInput 的 `sessionId || '__home__'`）用同一字面量：
@@ -299,6 +349,17 @@ export function migrateSessionModelMode(fromSessionId?: string | null, toSession
   const from = fromSessionId?.trim() ?? '';
   const to = toSessionId?.trim() ?? '';
   if (!from || !to || from === to) return;
+  // 手选模型的存档跟着模式记录一起搬：temp- 会话转正、首页上下文移交新会话时，
+  // 只要模式搬过去了而模型没搬，用户一拨 auto 开关就再也拿不回自己选的那个
+  //（见 SESSION_MANUAL_MODEL_KEY 注释）。
+  const manualMap = readSessionManualModelMap();
+  const manualModel = manualMap[from];
+  if (manualModel) {
+    logModeStore(`migrate ${from} → ${to} (manual model ${manualModel})`);
+    delete manualMap[from];
+    manualMap[to] = manualModel;
+    writeSessionManualModelMap(manualMap);
+  }
   const map = readSessionPreferenceMap();
   const mode = map[from];
   if (!mode) {
@@ -316,9 +377,65 @@ export function forgetSessionModelMode(sessionId?: string | null): void {
   const sid = sessionId?.trim() ?? '';
   if (!sid) return;
   const map = readSessionPreferenceMap();
-  if (!(sid in map)) return;
-  delete map[sid];
-  writeSessionPreferenceMap(map);
+  if (sid in map) {
+    delete map[sid];
+    writeSessionPreferenceMap(map);
+  }
+  // 手选模型的存档跟着会话一起消失，两枚键的口径必须一致。
+  const manualMap = readSessionManualModelMap();
+  if (sid in manualMap) {
+    delete manualMap[sid];
+    writeSessionManualModelMap(manualMap);
+  }
+}
+
+function readSessionManualModelMap(): Record<string, string> {
+  try {
+    const raw = window.localStorage.getItem(SESSION_MANUAL_MODEL_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const result: Record<string, string> = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (key && typeof value === 'string' && value.trim()) result[key] = value;
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+function writeSessionManualModelMap(map: Record<string, string>): void {
+  try {
+    window.localStorage.setItem(SESSION_MANUAL_MODEL_KEY, JSON.stringify(map));
+  } catch {
+    // 与模式记录同一降级口径：localStorage 不可用时退化成内存态。
+  }
+}
+
+/** 读某个会话最近一次手选的模型；没记过返回 null。 */
+export function readSessionManualModel(sessionId?: string | null): string | null {
+  const sid = sessionId?.trim() ?? '';
+  if (!sid) return null;
+  return readSessionManualModelMap()[sid] ?? null;
+}
+
+/**
+ * 记下某个会话最近一次手选的模型。**只由用户表意触发**：在下拉里点模型，或在
+ * 打开 auto 清掉 override 之前把旧值存档（否则那一笔就被 auto 开关吃掉了）。
+ */
+export function rememberSessionManualModel(
+  sessionId?: string | null,
+  modelRef?: string | null,
+): void {
+  const sid = sessionId?.trim() ?? '';
+  const ref = modelRef?.trim() ?? '';
+  if (!sid || !ref) return;
+  const map = readSessionManualModelMap();
+  if (map[sid] === ref) return;
+  logModeStore(`remember ${sid} manual model → ${ref}`);
+  map[sid] = ref;
+  writeSessionManualModelMap(map);
 }
 
 /**

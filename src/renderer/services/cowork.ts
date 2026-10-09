@@ -1558,6 +1558,15 @@ class CoworkService {
       this.notifyOpenClawStatus(result.engineStatus);
     }
 
+    // 失败但会话已落库（典型：服务端模型 gate 拦下这一轮，主进程已经把用户消息和
+    // 一条 system 错误消息都写进了会话）：会话必须进左侧列表，否则「任务报错了」
+    // 这件事在界面上只剩一个一闪而过的 toast，历史对话里查无此任务、点进去也看不到
+    // 任何报错记录（用户 2026-10-09 实测原话：「历史对话里面，没看到返回结果」）。
+    // 主进程那侧的落库见 main.ts startSession handler 里 gate 那一段。
+    if (result.session) {
+      store.dispatch(addSession(result.session));
+    }
+
     // Show a user-visible error when session start fails
     if (result.error) {
       const errorContent = result.code === 'ENGINE_NOT_READY'
@@ -1575,7 +1584,7 @@ class CoworkService {
       }));
     }
     console.error('Failed to start session:', result.error);
-    return { session: null, error: result.error };
+    return { session: result.session ?? null, error: result.error };
   }
 
   /**

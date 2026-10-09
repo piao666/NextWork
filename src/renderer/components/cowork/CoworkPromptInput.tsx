@@ -69,10 +69,13 @@ import {
 } from '../../services/logReporter';
 import {
   applyModelModePreference,
+  HOME_CONTEXT_KEY,
   hasEverPickedManually,
   migrateSessionModelMode,
+  readSessionManualModel,
   readSessionModelMode,
   reconcileSessionModelMode,
+  rememberSessionManualModel,
   resolveManualModelMode,
   resolveManualModelModeBeforeSessionLoad,
 } from '../../services/modelModePreference';
@@ -856,6 +859,21 @@ function KitsMenuEntry({
   );
 }
 
+/**
+ * 已经做过脏记录清理的会话（reconcileSessionModelMode）。模块级 —— 跨组件挂载
+ * 保持，不是组件内 ref。
+ *
+ * 原先用 ref，切换会话 / 回首页会让组件重挂载、ref 重置，**同一次运行里同一个
+ * 会话会被清第二次**。2026-10-09 实测正是这样把用户的意图吃掉的：16:33:23 关掉
+ * auto 写下 manual，16:33:30 回首页发消息（组件重挂载），16:33:33 切回这条会话
+ * 时 reconcile 又跑了一遍 —— 此刻 override 刚好是空的（上一次打开 auto 时被清），
+ * 于是那份 manual 被当脏数据清成 auto，界面显示 Auto。
+ *
+ * 清理的语义本来就是"这个会话**首次**加载时校对一次"，不是"每次回到这个会话都
+ * 校对"。进程重启后这张集合清空，历史脏记录仍会被各会话首次加载清掉。
+ */
+const reconciledSessionIds = new Set<string>();
+
 const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInputProps>(
   (props, ref) => {
     const {
@@ -1298,9 +1316,12 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   const isPlanMode = draftCollaborationMode === CoworkCollaborationMode.Plan;
   const currentAgent = agents.find((agent) => agent.id === currentAgentId);
   const currentAgentSelectedModel = useAgentSelectedModel(currentAgentId, currentAgent?.model ?? '');
+  // persistAgentModelSelection 自 2026-10-09 起不再被使用：首页手选改为**不落库**
+  // （只记手选存档，见 onChange 首页分支的注释），因为它落的就是 auto 的意图分类
+  // 基线。hook 仍然挂着 `isPersistingAgentModel`，供下面 self-heal effect 那道
+  // 「落库窗口期不自愈」的挡板使用 —— 将来若重新引入 agent 级落库路径，挡板还在。
   const {
     isPersistingAgentModel,
-    persistAgentModelSelection,
   } = usePersistAgentModelSelection({
     agentId: currentAgentId,
     syncDefaultModel: currentAgentId === 'main' || currentAgent?.isDefault === true,
@@ -1340,11 +1361,8 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   isSameModelRefRef.current = isSameModelRef;
   // 上一个钉过模式的会话 id：temp- 会话拿到真实 id 时用它把记录搬过去。
   const pinnedSessionIdRef = useRef<string | null>(null);
-  // 已经做过脏记录清理的会话（见下面 effect 里的 reconcileSessionModelMode）。
-  // 每个会话只清一次：清理判据是"override 为空"，而会话内手选 patch 失败时
-  // override 会被回滚成空 —— 不设这个守卫的话，用户刚点完模型就被清成 auto，
-  // 正是 2026-09-22 报的"我没选 auto，为什么给我切模型"。
-  const reconciledSessionRef = useRef<string | null>(null);
+  // 已经做过脏记录清理的会话见模块级 reconciledSessionIds（跨重挂载保持，
+  // 理由写在它头上）。
   // auto 开关行在下拉顶部（ModelSelector autoSwitch）：开 = auto（列表项禁
   // 手选，复杂度路由生效，外面按钮显示"auto"）；关 = 手选模式（列表可点选，
   // 选完外面按钮显示模型名）。数据层手选 = override ≠ agent 默认（持久）。
@@ -1454,12 +1472,12 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   //
   // 取而代之的是 reconcile：把历史遗留的「记录说 manual、override 却是空的」脏记录
   // 清成 auto。必须在重算**之前**跑 —— 写 localStorage 不触发重渲染，顺序反了那个
-  // manual 就停在界面上。每个会话只清一次（reconciledSessionRef），否则会话内手选
-  // patch 失败把 override 回滚成空之后会被立刻清掉。
+  // manual 就停在界面上。每个会话只清一次（reconciledSessionIds，模块级、跨
+  // 重挂载保持），否则会话内手选 patch 失败把 override 回滚成空之后会被立刻清掉。
   useEffect(() => {
-    if (sessionId && sessionLoaded && reconciledSessionRef.current !== sessionId) {
+    if (sessionId && sessionLoaded && !reconciledSessionIds.has(sessionId)) {
       reconcileSessionModelMode(sessionId, sessionModelOverride);
-      reconciledSessionRef.current = sessionId;
+      reconciledSessionIds.add(sessionId);
     }
     const resolved = resolveModeForCurrentContext();
     setManualModelModeState(resolved);
@@ -4192,6 +4210,10 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       : '';
     // 数据层本来就是 auto（仅 UI 瞬态回位），无需落库。
     if (!previousModelOverride) return;
+    // 清掉之前先把"用户在这个对话里选过哪个模型"存档 —— 下面那一笔 patchSession
+    // 是不可逆的（引擎侧 auto 就该是空的），不留档的话用户随后关掉 auto 就再也
+    // 拿不回自己选的模型，只能显示 agent 的 auto 基线。
+    rememberSessionManualModel(sessionId, previousModelOverride);
     // temp- 会话尚未落库（首条消息发出之前），patchSession 必然失败并把 override
     // 回滚成原值——2026-09-21 实测「auto 态下重试永远失败」就是这么来的。
     // 这类会话只需清内存态，落库要等它拿到真实 id 之后。
@@ -4317,6 +4339,24 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       && !isModelRefResolvable(agentDefaultModelRef, availableModels);
     const overrideInvalid = !!sessionModelOverride
       && !isModelRefResolvable(sessionModelOverride, availableModels);
+    // 2026-10-09 之二：agent 默认模型**可用、但已偏离服务端 auto 基线**，也要自愈。
+    //
+    // auto 轮跑的就是 agent 默认模型（main.ts resolveCoworkRunModelRef 的兜底链是
+    // override → session.modelOverride → **agent 默认** → 平台默认），而它会被人为改脏：
+    // ①首页手选（2026-10-09 起已掐掉，见 onChange 首页分支）；②auto 自己的 pre-run
+    // failover（main.ts「switching the agent baseline」，基线被服务端下架时的保底）。
+    // 用户拍板「auto 只认服务端默认」。原先这里只在**模型不可用**时自愈，"被换成另一个
+    // 可用模型"永远自愈不回来 —— 用户实测：「你好」那个 auto 对话跑的是上次手选的
+    // kimi-k2.5，而服务端默认是 qwen3.6-flash。
+    //
+    // ⚠️ 只在**真 auto** 上判（!sessionModelOverride）：会话有非空 override 就是用户手选，
+    // 那时连 agent 默认都不该动（口径同上）。resolveAutoBaselineModel 只返回 accessible
+    // 的模型（自带降级链），所以被下架的基线不会被写回去、不会和 failover 来回打架。
+    const autoBaselineMismatch = !sessionModelOverride && !!agentDefaultModelRef && (() => {
+      const baseline = resolveAutoBaselineModel(availableModels);
+      return !!baseline
+        && !isSameModelRefRef.current(agentDefaultModelRef, toOpenClawModelRef(baseline));
+    })();
     // agent 默认模型只在 auto 态下动（手选态改它等于替用户做选择）。会话
     // override 失效也**只在 auto 态下清**：手选态下那是用户自己的选择，模型
     // 不可用就如实报错、由用户自己改，绝不能替他拨回 auto —— 2026-09-21 用户
@@ -4326,7 +4366,11 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     // 自己改，绝不替他拨回 auto（2026-09-22 用户原话："不要改，auto 模式才改"）。
     // 与上面的 autoModelActive、下面 canSubmit 的
     // `(!agentModelIsInvalid || !manualModelMode)` 是同一个口径，改一处要连带复核。
-    const shouldHeal = !manualModelMode && (agentDefaultInvalid || overrideInvalid);
+    // autoBaselineMismatch 只是把「agent 默认偏离服务端基线」也当成一种需要自愈的
+    // 状态 —— 自愈动作照旧由 restoreAutoModelMode 统一执行（它自己会再判一次是否真的
+    // 不一致，见其 ② 分支）。
+    const shouldHeal = !manualModelMode
+      && (agentDefaultInvalid || overrideInvalid || autoBaselineMismatch);
     if (!shouldHeal) {
       autoHealSignatureRef.current = '';
       return;
@@ -4364,13 +4408,80 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     if (autoRestoreTimerRef.current) clearTimeout(autoRestoreTimerRef.current);
   }, []);
 
+  /**
+   * 关掉 auto 开关 = 「这个对话我要自己定模型」。把这件事落到数据层：会话 override
+   * 为空时补上用户上一次手选的模型。
+   *
+   * 不补会怎样（2026-10-09 日志实测的整条链，会话 b4650743）：
+   * - 引擎侧 `isSessionModelUserPicked` 看的就是 override，空的时候这一轮仍走 auto
+   *   路由换模型 —— 与胶囊上写的名字不是一回事，用户"明明关了 auto 还被换模型"；
+   * - renderer 侧 `reconcileSessionModelMode` 会把「记录 manual + override 空」当成
+   *   历史脏数据清成 auto，用户关掉开关十秒后界面自己变回 Auto。
+   *
+   * 上一次选的模型由 rememberSessionManualModel 存着（打开 auto 清 override 之前
+   * 存的那一份档）；没有存档（这个对话从没手选过）就退回当前显示的那个模型 ——
+   * "关掉 auto"的语义本来也就是"别自己换，就用现在这个"。
+   */
+  const restoreManualModelAnchor = async (): Promise<void> => {
+    if (!sessionId) return;
+    const remembered = readSessionManualModel(sessionId);
+    const fallback = effectiveSelectedModel && effectiveSelectedModel.id !== '__invalid__'
+      ? toOpenClawModelRef(effectiveSelectedModel)
+      : '';
+    const modelRef = remembered || fallback;
+    if (!modelRef) return;
+    // 会话已经钉在这个模型上了，不必再落库一次。
+    if (sessionModelOverride && isSameModelRef(sessionModelOverride, modelRef)) return;
+    rememberSessionManualModel(sessionId, modelRef);
+    // temp- 会话还没落库，patchSession 必然失败并触发回滚（理由见 restoreAutoModelMode
+    // 里同一处注释），只更新内存态，落库等它拿到真实 id。
+    if (sessionId.startsWith('temp-')) {
+      logPromptModelSelection('debug', `anchoring temp session ${sessionId} to manual model ${modelRef} (in-memory only)`);
+      dispatch(updateCurrentSessionModelOverride({ sessionId, modelOverride: modelRef }));
+      return;
+    }
+    const requestId = modelPatchRequestIdRef.current + 1;
+    modelPatchRequestIdRef.current = requestId;
+    setIsPatchingModel(true);
+    logPromptModelSelection('debug', `anchoring session ${sessionId} to manual model ${modelRef}`);
+    dispatch(updateCurrentSessionModelOverride({ sessionId, modelOverride: modelRef }));
+    try {
+      const patchedSession = await coworkService.patchSession(sessionId, { model: modelRef });
+      if (requestId !== modelPatchRequestIdRef.current) return;
+      if (!patchedSession) {
+        // 失败**不回滚显示态**：回滚就是把它退回"override 空"，那正是这一轮要修的
+        // 病灶（引擎照旧 auto 路由、reconcile 照旧清）。内存里保持用户意图，下次
+        // 加载以库为准。
+        logPromptModelSelection('warn', `manual model anchor for session ${sessionId} returned no session`);
+        onModelSwitchResult?.('failed');
+        return;
+      }
+      logPromptModelSelection('debug', `anchored session ${sessionId} to ${patchedSession.modelOverride || modelRef}`);
+      onModelSwitchResult?.('succeeded');
+    } catch (error) {
+      if (requestId === modelPatchRequestIdRef.current) {
+        console.warn(`[CoworkPromptInput] manual model anchor for session ${sessionId} failed:`, error);
+        onModelSwitchResult?.('failed');
+      }
+    } finally {
+      if (requestId === modelPatchRequestIdRef.current) {
+        setIsPatchingModel(false);
+      }
+    }
+  };
+
   const handleToggleAutoModelMode = (): void => {
     if (!manualModelMode) {
-      // 当前 ON（用户意图 = auto）→ 关掉：纯本地翻转，不落库，任何"落库中"
+      // 当前 ON（用户意图 = auto）→ 关掉：显示态纯本地翻转，不落库，任何"落库中"
       // 状态都不该拦住它。顺手取消还在防抖窗口里的"回 auto"，免得刚关掉又被
       // 后台 patch 清回去。
+      //
+      // 数据层那一半单独走 restoreManualModelAnchor（异步、不挡 UI）：用户手选过
+      // 的模型在打开 auto 时被 restoreAutoModelMode 清掉了，这里得把它钉回去，
+      // 否则光有 manual 记录、override 是空的。
       setManualModelMode(true);
       cancelPendingAutoRestore();
+      void restoreManualModelAnchor();
       return;
     }
     // 当前 OFF → 打开：本地立刻翻回 auto（点击必须有反馈），落库走防抖——
@@ -4549,7 +4660,11 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
           on: !manualModelMode,
           onToggle: handleToggleAutoModelMode,
         }}
-        selectionDisabled={scheduledTask ? true : autoModeActive}
+        // 定时任务会话真锁死（理由见上）；auto 模式只置灰、不锁 —— 2026-10-09 用户
+        // 拍板：auto 下也得能改主意。灰是"这轮还没手选过"的状态显示，不是禁止点击，
+        // 点下去 onChange 里的 setManualModelMode(true) 会把模式翻成非 auto。
+        selectionDisabled={Boolean(scheduledTask)}
+        selectionDimmed={!scheduledTask && autoModeActive}
         onChange={async (nextModel, meta: ModelSelectorChangeMeta) => {
           // 不再按 busy 丢弃手选：丢弃会让"下拉能打开、点了模型却没反应"，
           // 与开关的静默 return 是同一类病。并发落库由下面的 requestId 顶替
@@ -4573,6 +4688,10 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
           // 决定（跟开关显示态同一条原则）。
           setManualModelMode(true);
           if (sessionId) {
+            // 手选的模型另存一份档：`session.model_override` 会被"打开 auto"清掉
+            // 且不可逆（见 rememberSessionManualModel 注释），用户再关掉 auto 时
+            // 要靠它找回原来选的是哪一个。
+            rememberSessionManualModel(sessionId, modelRef);
             const requestId = modelPatchRequestIdRef.current + 1;
             modelPatchRequestIdRef.current = requestId;
             const previousModelOverride = currentSession?.id === sessionId
@@ -4628,13 +4747,28 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
           }
           logPromptModelSelection(
             'debug',
-            `persisting agent ${currentAgentId} model ${modelRef}; selector group is ${meta.group}; server model is ${selectedModel.isServerModel === true}`,
+            `remembering home model ${modelRef} for agent ${currentAgentId}; selector group is ${meta.group}; server model is ${selectedModel.isServerModel === true}`,
           );
-          if (await persistAgentModelSelection(selectedModel)) {
-            // 首页路径：改的是 agent 默认模型本身，数据层仍"等于默认=auto"，
-            // 钉死手选模式让外面按钮显示模型名（跨上下文保持，拨回 ON 才退出）。
-            setManualModelMode(true);
-          }
+          // 2026-10-09 用户拍板：首页手选**只影响这一次新建的对话**，绝不再改数字
+          // 员工的默认模型。
+          //
+          // 原先这里走 persistAgentModelSelection → agentService.updateAgent(agentId,
+          // {model})，改的是 **agent 默认模型本身**（旧注释还写着"首页路径：改的是
+          // agent 默认模型本身"）。而 auto 模式的意图分类基线**就是这个默认模型**
+          // —— auto 会话刻意不写 session.model_override，每轮都从基线重新做分类。
+          // 于是「这个新对话想用 kimi」被写成了「这个数字员工默认用 kimi」，污染了
+          // 之后**所有** auto 会话的基线。用户实测原话：「我之前一个对话说你好，我
+          // 选择了 kimi，我这块新的对话按道理是 auto 模式，走的也是 kimi?」
+          //
+          // 现在只落一份手选存档，发第一条消息时由 CoworkView.handleStartSession
+          // 把它作为新会话的 model_override 带下去 —— 那次对话是手选态（跑用户选的
+          // 模型、不走意图分类），之后新建的对话回到干净的 auto。
+          // 判据：这条路径不再产生 `persisting agent main model` 日志。
+          setManualModelMode(true);
+          rememberSessionManualModel(HOME_CONTEXT_KEY, modelRef);
+          // 只更新 UI 选中态（首页胶囊要显示这次选的模型名）—— 纯 redux，不落库。
+          // 落库那一步不再做了，agent 默认模型必须保持 auto 的基线不动。
+          dispatch(setSelectedModel({ agentId: currentAgentId, model: selectedModel }));
           reportModelSelected(selectedModel, meta.group, 'agent', currentAgentId);
         }}
       />

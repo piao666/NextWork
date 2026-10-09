@@ -204,12 +204,32 @@ const UNNAMED_CAUSE_ERROR_KEYS: ReadonlySet<string> = new Set([
   'coworkErrorUnknown',
 ]);
 
+/**
+ * 这段文本是不是**我们自己**给出的具体判词（而不是「引擎说不出原因」那种兜底）。
+ *
+ * 为什么需要它：renderer 的失败分支会先把主进程给的原文过一遍 `classifyError`
+ * 再落进消息的 content（见 services/cowork.ts 的 continueSession 失败段），于是
+ * `hasNamedCause` 看到的 content **已经是译文** —— 而 classifyErrorKey 只认引擎原文，
+ * 对译文一无所知，一句说得清清楚楚的错误会被判成「说不出原因」→ 错误条整个不弹。
+ * 2026-10-09 用户实测「选 kimi k3 报错，没返回报错 warning 的组件」正是这个形状：
+ * 对话流里躺着「该套餐模型的任务兼容配置不受当前版本支持。」，warning 条却没出来。
+ *
+ * 判据刻意与 UNNAMED_CAUSE_ERROR_KEYS 对齐：只有**非兜底** key 的译文才算「有原因」，
+ * 「模型请求失败…」「任务执行出错…」这两句自己的兜底文案照旧不算。
+ */
+const isNamedCauseCopy = (text: string): boolean =>
+  Object.values(CoworkErrorI18nKey).some(key => (
+    !UNNAMED_CAUSE_ERROR_KEYS.has(key) && i18nService.t(key) === text
+  ));
+
 /** 一段文本能不能分类出**非兜底**的原因。 */
 const isNamedCauseText = (text?: string | null): boolean => {
   const trimmed = text?.trim();
   if (!trimmed) return false;
   const key = classifyErrorKey(trimmed);
-  return key !== null && !UNNAMED_CAUSE_ERROR_KEYS.has(key);
+  if (key !== null && !UNNAMED_CAUSE_ERROR_KEYS.has(key)) return true;
+  // 原文认不出，再看它是不是我们自己已经给出的判词（见 isNamedCauseCopy）。
+  return isNamedCauseCopy(trimmed);
 };
 
 /**

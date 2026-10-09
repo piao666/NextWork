@@ -180,6 +180,23 @@ const ERROR_RULES: Array<[RegExp, string]> = [
   [/Function tools with reasoning_effort are not supported.*use \/v1\/responses/i, CoworkErrorI18nKey.ApiModeUnsupported],
   [/['"]name['"] is a required property\s*-\s*['"]tools\.|invalid value:\s*web_search,?\s*value must be [`'\"]?function[`'\"]?/i, CoworkErrorI18nKey.ToolCallingUnsupported],
   [/encrypted content.*could not be (?:verified|decrypted|parsed)/i, CoworkErrorI18nKey.ConversationContentInvalid],
+  // 套餐模型前置校验的判定文案（main 的 `evaluateServerModelRunGate` →
+  // `getServerModelRunGateError`，文案是 main/i18n.ts 的 `serverModel*` 一族）。
+  //
+  // 这几句的特殊之处：**引擎压根没被调用**，判定是主进程自己下的。而
+  // coworkActiveError 的 hasNamedCause 只认「引擎给的证据」（结构化 errorDetail /
+  // 引擎原文），这几句中文它一条都认不出来 → 错误条整个不弹，界面上只剩对话流里
+  // 一条消息（甚至什么都不剩，gate 原先还挡在 createSession 之前）。
+  // 2026-10-09 用户实测「选 kimi k3 报错，没返回报错 warning 的组件」，随后拍板
+  // 「跑不起来就直接展示报错信息」——所以给它们一人一个 key：既点亮错误条，
+  // 又让界面上说的是可行动的那句话；原生文案仍在「技术详情」里可查。
+  //
+  // 映射口径：都归到「这个模型这一轮用不了」那一族。用户能做的动作完全一样
+  //（换模型 / 等一会儿），而原生文案里「请刷新后重试」这类说法反而把人支错方向。
+  [/套餐模型的任务兼容配置不受当前版本支持/, CoworkErrorI18nKey.ModelParameterUnsupported],
+  [/套餐模型信息暂不可用/, CoworkErrorI18nKey.ResourceUnavailable],
+  [/该模型尚未开放任务工具调用/, CoworkErrorI18nKey.ToolCallingUnsupported],
+  [/该模型正在进行任务能力验证/, CoworkErrorI18nKey.ModelUnavailable],
   // Gateway / connection issues
   [new RegExp(OpenClawTranscriptSafetyErrorCode.ActiveTranscriptOversized, 'i'), CoworkErrorI18nKey.TranscriptOversized],
   [new RegExp(`gatewayFailureKind=${OpenClawGatewayFailureKind.HeapOutOfMemory}|JavaScript heap out of memory`, 'i'), CoworkErrorI18nKey.GatewayHeapOutOfMemory],

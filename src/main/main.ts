@@ -4209,6 +4209,76 @@ const repairOpenClawGatewayState = (): Promise<OpenClawGatewayRepairResult> => {
   return promise;
 };
 
+/**
+ * 把运行期错误补落成一条 system 消息。
+ *
+ * 引擎侧有几处错误落库（openclawRuntimeAdapter 的 emit('error') 前一行），但并非
+ * 所有失败路径都走到——用户实测：上游把模型关掉后那几轮报错，库里一条 system
+ * 都没有。renderer 那边只把错误放进内存（coworkService 的 onStreamError →
+ * dispatch(addMessage)），一旦会话消息重载（切模型触发 reconcile、切走再回来、
+ * 刷新），内存那条就被库里的历史顶掉——用户看到的就是"报错记录被隐藏了"。
+ * 这里兜底写库，任何重载都能读回来。命中已有同文案错误时跳过，不与引擎自己那条重复。
+ *
+ * 2026-10-09 从 bindCoworkRuntimeForwarder 提到模块级：IPC handler
+ *（`cowork:session:start` / `cowork:session:continue`）跑在另一个作用域里，而服务端
+ * 模型 gate 拦下的那一轮同样必须留下记录 —— 同一个出口，同一个形态。
+ */
+const persistCoworkRunErrorMessage = (
+  store: ReturnType<typeof getCoworkStore>,
+  sessionId: string,
+  rawError: string,
+): CoworkMessage | null => {
+  const errorText = (rawError ?? '').trim();
+  if (!errorText) return null;
+  try {
+    // ⚠️ 必须用 getRecentSessionMessages，**不许换回 getRecentConversationMessages**。
+    //
+    // 这里要读的是**错误消息**，而错误消息的 type 是 'system'；偏偏
+    // getRecentConversationMessages 的 SQL 写死了 `type IN ('user','assistant')`
+    //（那是 ChannelSync 比对网关 user/assistant 窗口用的，**也不要改那个方法**），
+    // 于是 `message.type !== 'system'` 对返回的每一条都成立 → duplicated 恒为
+    // false → 这段去重自写下那天起就没生效过，永远无条件补一条。
+    //
+    // 2026-09-28 实证（钉钉私聊会话 f1195055）：库里每条错误都成对出现，
+    // seq=21/22、32/33、45/46、49/50 四对，**每对相隔仅 4~6ms**：
+    //   - 第一条来自 openclawRuntimeAdapter 的 surfaceCronRunFailureMessage
+    //    （addMessage 之后紧跟 emit('message') 和 emit('error')），
+    //     形态上只有 `{ error }`；
+    //   - 第二条就是这里落下的 —— emit('error') 同步回调进来，兜底去重失效，
+    //     于是又写了一条。同一失败在界面上落两遍。
+    // 用户 2026-09-28 报的就是这个「每条错误落两遍」。
+    //
+    // ⚠️ 上面「谁带 errorDetail」这层，同一天下午在 f1195055 的 cron 轮上又出了
+    // 一组变体（seq 145/147，**相隔 14.3 秒**、中间还夹着一条 assistant 消息 146），
+    // 那一组的形态与这里相反：**先落的那条（145，surfaceCronRunFailureMessage）
+    // 只有 `{ error }`，后落的（147，handleChatError）才带 errorDetail**。
+    // 两条出口的原文形态不同、谁先到也不固定，所以只在 openclawRuntimeAdapter
+    // 内部两两去重就够，这里的判据必须**只比归类后的文案**（下面就是），
+    // 拿引擎原文去比必然失灵。
+    //
+    // openclawRuntimeAdapter 那边 2026-09-27 已经因为同一个坑修过一次
+    //（surfaceCronRunFailureMessage 的去重从 getRecentConversationMessages 换成
+    // getRecentSessionMessages），这里是漏网的同一处，别再改回去。
+    const recent = store.getRecentSessionMessages(sessionId, 5);
+    const duplicated = recent.some((message) => {
+      if (message.type !== 'system') return false;
+      const metadataError = typeof message.metadata?.error === 'string'
+        ? message.metadata.error.trim()
+        : '';
+      return metadataError === errorText || message.content.trim() === errorText;
+    });
+    if (duplicated) return null;
+    return store.addMessage(sessionId, {
+      type: 'system',
+      content: errorText,
+      metadata: { error: errorText },
+    });
+  } catch (error) {
+    console.warn('[Cowork] failed to persist run error message:', error);
+    return null;
+  }
+};
+
 const bindCoworkRuntimeForwarder = (): void => {
   if (coworkRuntimeForwarderBound) return;
   const runtime = getCoworkEngineRouter();
@@ -4397,72 +4467,6 @@ const bindCoworkRuntimeForwarder = (): void => {
       // ignore
     }
   });
-
-  /**
-   * 把运行期错误补落成一条 system 消息。
-   *
-   * 引擎侧有几处错误落库（openclawRuntimeAdapter 的 emit('error') 前一行），但并非
-   * 所有失败路径都走到——用户实测：上游把模型关掉后那几轮报错，库里一条 system
-   * 都没有。renderer 那边只把错误放进内存（coworkService 的 onStreamError →
-   * dispatch(addMessage)），一旦会话消息重载（切模型触发 reconcile、切走再回来、
-   * 刷新），内存那条就被库里的历史顶掉——用户看到的就是"报错记录被隐藏了"。
-   * 这里兜底写库，任何重载都能读回来。命中已有同文案错误时跳过，不与引擎自己那条重复。
-   */
-  const persistCoworkRunErrorMessage = (
-    store: ReturnType<typeof getCoworkStore>,
-    sessionId: string,
-    rawError: string,
-  ): CoworkMessage | null => {
-    const errorText = (rawError ?? '').trim();
-    if (!errorText) return null;
-    try {
-      // ⚠️ 必须用 getRecentSessionMessages，**不许换回 getRecentConversationMessages**。
-      //
-      // 这里要读的是**错误消息**，而错误消息的 type 是 'system'；偏偏
-      // getRecentConversationMessages 的 SQL 写死了 `type IN ('user','assistant')`
-      //（那是 ChannelSync 比对网关 user/assistant 窗口用的，**也不要改那个方法**），
-      // 于是 `message.type !== 'system'` 对返回的每一条都成立 → duplicated 恒为
-      // false → 这段去重自写下那天起就没生效过，永远无条件补一条。
-      //
-      // 2026-09-28 实证（钉钉私聊会话 f1195055）：库里每条错误都成对出现，
-      // seq=21/22、32/33、45/46、49/50 四对，**每对相隔仅 4~6ms**：
-      //   - 第一条来自 openclawRuntimeAdapter 的 surfaceCronRunFailureMessage
-      //    （addMessage 之后紧跟 emit('message') 和 emit('error')），
-      //     形态上只有 `{ error }`；
-      //   - 第二条就是这里落下的 —— emit('error') 同步回调进来，兜底去重失效，
-      //     于是又写了一条。同一失败在界面上落两遍。
-      // 用户 2026-09-28 报的就是这个「每条错误落两遍」。
-      //
-      // ⚠️ 上面「谁带 errorDetail」这层，同一天下午在 f1195055 的 cron 轮上又出了
-      // 一组变体（seq 145/147，**相隔 14.3 秒**、中间还夹着一条 assistant 消息 146），
-      // 那一组的形态与这里相反：**先落的那条（145，surfaceCronRunFailureMessage）
-      // 只有 `{ error }`，后落的（147，handleChatError）才带 errorDetail**。
-      // 两条出口的原文形态不同、谁先到也不固定，所以只在 openclawRuntimeAdapter
-      // 内部两两去重就够，这里的判据必须**只比归类后的文案**（下面就是），
-      // 拿引擎原文去比必然失灵。
-      //
-      // openclawRuntimeAdapter 那边 2026-09-27 已经因为同一个坑修过一次
-      //（surfaceCronRunFailureMessage 的去重从 getRecentConversationMessages 换成
-      // getRecentSessionMessages），这里是漏网的同一处，别再改回去。
-      const recent = store.getRecentSessionMessages(sessionId, 5);
-      const duplicated = recent.some((message) => {
-        if (message.type !== 'system') return false;
-        const metadataError = typeof message.metadata?.error === 'string'
-          ? message.metadata.error.trim()
-          : '';
-        return metadataError === errorText || message.content.trim() === errorText;
-      });
-      if (duplicated) return null;
-      return store.addMessage(sessionId, {
-        type: 'system',
-        content: errorText,
-        metadata: { error: errorText },
-      });
-    } catch (error) {
-      console.warn('[Cowork] failed to persist run error message:', error);
-      return null;
-    }
-  };
 
   runtime.on('error', (sessionId: string, error: string) => {
     mediaSelectionBySession.delete(sessionId);
@@ -11465,9 +11469,9 @@ if (!gotTheLock) {
         // 弹窗，历史对话里面没看到返回结果」。
         //
         // 用户这条消息已经发出去了，它就该留下来 —— 会话照常落库，gate 拦下时补一条
-        // system 错误消息（形态与 persistCoworkRunErrorMessage 落的一致：type='system'
-        // + metadata.error，任何消息重载都能读回来）并把会话标 error，然后照常把
-        // session 回给 renderer：renderer 拿到 session 会进列表并切过去，用户看得见、
+        // system 错误消息（直接走 persistCoworkRunErrorMessage，与引擎运行期错误同一个
+        // 出口：形态一致、自带去重，任何消息重载都能读回来）并把会话标 error，然后照常
+        // 把 session 回给 renderer：renderer 拿到 session 会进列表并切过去，用户看得见、
         // 点得进、改完模型能接着跑。
         const modelRunGate = await ensureServerModelReadyForRunWithAutoFailover({
           modelOverride: options.modelOverride,
@@ -11481,11 +11485,7 @@ if (!gotTheLock) {
         );
         if (modelRunGate.allowed === false) {
           try {
-            coworkStoreInstance.addMessage(session.id, {
-              type: 'system',
-              content: modelRunGate.error,
-              metadata: { error: modelRunGate.error },
-            });
+            persistCoworkRunErrorMessage(coworkStoreInstance, session.id, modelRunGate.error);
             coworkStoreInstance.updateSession(session.id, { status: 'error' });
           } catch (error) {
             console.warn('[Cowork] failed to persist blocked-model run error:', error);
@@ -11749,9 +11749,20 @@ if (!gotTheLock) {
           `Elapsed ${Date.now() - ipcStartedAtMs}ms.`,
         );
         if (modelRunGate.allowed === false) {
+          // 与 startSession 里那一段同一条纪律（2026-10-09）：跑不起来就必须留下记录。
+          // 会话本来就在，但 renderer 失败分支补的那条错误消息只活在内存里 ——
+          // 切走再回来 / 刷新就被库里的历史顶掉，用户看到的就是「报错记录被隐藏了」
+          //（persistCoworkRunErrorMessage 的注释记着同一个症状）。走同一个落库出口。
+          try {
+            const store = getCoworkStore();
+            persistCoworkRunErrorMessage(store, options.sessionId, modelRunGate.error);
+            store.updateSession(options.sessionId, { status: 'error' });
+          } catch (error) {
+            console.warn('[Cowork] failed to persist blocked-model continue error:', error);
+          }
           return { success: false, error: modelRunGate.error };
         }
-const engineWaitStartedAtMs = Date.now();
+        const engineWaitStartedAtMs = Date.now();
         const enginePhaseBeforeWait = getOpenClawEngineManager().getStatus().phase;
         const engineStatusAfterWait = await ensureOpenClawRunningForCowork();
         const engineWaitMs = Date.now() - engineWaitStartedAtMs;

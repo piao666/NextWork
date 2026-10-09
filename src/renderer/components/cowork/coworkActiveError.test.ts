@@ -1,5 +1,7 @@
 import { expect, test } from 'vitest';
 
+import { CoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
+import { i18nService } from '../../services/i18n';
 import type { CoworkMessage } from '../../types/cowork';
 import { resolveActiveCoworkError } from './coworkActiveError';
 
@@ -207,4 +209,39 @@ test('组里只要有一条说得清原因，错误条照旧弹', () => {
 
   expect(result?.messageId).toBe('e2');
   expect(result?.action).toBe('recharge');
+});
+
+test('套餐模型 gate 拦下的一轮：本地判词也要点亮错误条，两条路径同一句话', () => {
+  // 2026-10-09 用户实测：本地选 kimi k3，报错「该套餐模型的任务兼容配置不受当前版本
+  // 支持。」，界面上却没有 warning 组件。这几句 gate 文案是**主进程自己**下的判词
+  //（引擎压根没被调用），原先 classifyErrorKey 一条都不认 → hasNamedCause 判成
+  //「引擎说不出原因」→ 错误条整个不弹。
+  const gateCopy = '该套餐模型的任务兼容配置不受当前版本支持。';
+
+  // 路径一：主进程落库的那条（persistCoworkRunErrorMessage），content 就是 gate 原话。
+  const persisted = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '你好' }),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: gateCopy,
+      metadata: { error: gateCopy, isError: true },
+    }),
+  ]);
+  expect(persisted).not.toBeNull();
+
+  // 路径二：renderer 失败分支落的那条，content 已经被 classifyError 换成了译文
+  //（见 services/cowork.ts 的 continueSession 失败段）。两条路径必须给出同一句话，
+  // 否则同一次失败在界面上有两种说法。
+  const inMemory = resolveActiveCoworkError([
+    message({ id: 'u2', type: 'user', content: '你好' }),
+    message({
+      id: 'e2',
+      type: 'assistant',
+      content: i18nService.t(CoworkErrorI18nKey.ModelParameterUnsupported),
+      metadata: { error: gateCopy, isError: true },
+    }),
+  ]);
+  expect(inMemory).not.toBeNull();
+  expect(inMemory?.title).toBe(persisted?.title);
 });

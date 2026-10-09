@@ -27,6 +27,7 @@ import {
   HOME_CONTEXT_KEY,
   isManualModelSelectionForSession,
   migrateSessionModelMode,
+  readSessionManualModel,
   readSessionModelMode,
 } from '../../services/modelModePreference';
 import { quickActionService } from '../../services/quickAction';
@@ -238,7 +239,9 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   const currentAgentId = useSelector((state: RootState) => state.agent.currentAgentId);
   const [homePickedFolder, setHomePickedFolder] = useState<string | null>(null);
   useEffect(() => {
-    // 切 agent 时清空首页"本次选中"态（主 agent 新建对话默认不预填）。
+    // 切 agent 时清空首页"本次选中"态：清掉后展示的是该 agent 自己的默认目录
+    // （选过一次就已写回 agent，见下面的 onWorkingDirectoryChange），
+    // 不会把上一个 agent 的临时选择带过来。
     setHomePickedFolder(null);
   }, [currentAgentId]);
   const startupCreditEntry = useStartupCreditCampaignEntry();
@@ -250,7 +253,9 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   const shouldPresentConversation = Boolean(currentSession || sessionNavigationTargetId);
   // 首页工作目录：优先带出当前 agent 配的默认文件夹(workingDirectory)，
   // 空时统一用全局默认目录(cowork_config.workingDirectory)兜底（数字员工同样兜底到默认 projects 目录）。
-  // 本次选中由 homePickedFolder 即时覆盖，切 agent 时清空。
+  // 本次选中由 homePickedFolder 即时覆盖，切 agent 时清空；而首页选中的目录会同时写回
+  // agent 的 workingDirectory（见 onWorkingDirectoryChange），所以"本次选中"被清掉后
+  // 回显的仍是用户上次选过的那一个，不会退回到更早的旧目录。
   const currentAgentWorkingDirectory = currentAgent?.workingDirectory?.trim() || config.workingDirectory || '';
   const effectiveHomeWorkingDirectory = (homePickedFolder ?? currentAgentWorkingDirectory) || '';
   const currentAgentSelectedModel = useAgentSelectedModel(currentAgentId, currentAgent?.model ?? '');
@@ -921,19 +926,26 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       // 发下去）。用户在会话里手选仍走 patchSession 写 override，判定不受影响。
       //
       // ⚠️ 2026-09-29 之二：上面的"恒留空"漏了一种情形 —— **用户刚在首页手选了模型**。
-      // 那条路走的是改 agent 默认模型 + 写 HOME_CONTEXT_KEY 记录，并不会给新会话
+      // 那条路原先走的是改 agent 默认模型 + 写 HOME_CONTEXT_KEY 记录，并不会给新会话
       // 留下任何模型锚点；而胶囊在会话上下文里的显示值取自 agent 级选中模型
       // （agentModelSelection.ts 的 resolveEffectiveModel），于是这条会话的胶囊会跟着
       // agent 默认漂：用户在别的对话里换一次模型，它们集体变成新模型。用户实测原话
       // "我选了个 glm-5.1，结果之前的历史对话好几个都变成了 glm-5.1"（那条会话库里
       // override 是空的、记录是 manual —— 判定要显示模型名，而它能显示的模型名只有
-      // agent 默认那一个）。
+      // agent 默认那一个）。2026-10-09 起首页手选不再改 agent 默认，锚点就是下面读的
+      // 那份手选存档（HOME_CONTEXT_KEY）。
       //
       // 所以：首页手选过才预填，且要能解析得到（失效引用绝不下发）；没手选仍留空 ——
       // 留空是"这条会话就是 auto"的可靠信号，新建对话一律 auto 与复杂度路由都靠它。
-      const homePickedModelRef = currentAgentSelectedModel
-        ? toOpenClawModelRef(currentAgentSelectedModel)
-        : '';
+      //
+      // 手选来源是**首页手选存档**（rememberSessionManualModel），不是
+      // currentAgentSelectedModel：2026-10-09 之二起首页手选不再改 agent 默认模型，
+      // 后者现在等于 agent 默认 —— 而 agent 默认是 auto 的意图分类基线、还会被 auto
+      // 自己的 failover 改写（`switching the agent baseline`），读者会读到脏值。
+      // 存档兜不到时（旧版本只写过 manual 模式记录、存档键还没上线）才退回 agent 级
+      // 选中模型，语义与「manual 记录 + 无 override → 引擎跑 agent 默认」一致。
+      const homePickedModelRef = readSessionManualModel(HOME_CONTEXT_KEY)
+        || (currentAgentSelectedModel ? toOpenClawModelRef(currentAgentSelectedModel) : '');
       const sessionModelOverride = readSessionModelMode(HOME_CONTEXT_KEY) === 'manual'
         && homePickedModelRef
         && isModelRefResolvable(homePickedModelRef, availableModels)
@@ -1022,10 +1034,15 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       // 模型时，这个手选意图要跟着进到会话里；迁移会顺手清掉首页记录，于是下一个
       // 新对话又回到默认的 auto。没手选过就什么都不搬 —— 会话不留记录，按数据层
       // 的空 override 判 auto（见 services/modelModePreference.ts 文件头 09-29 段）。
+      // 迁移之前先记下首页的手选态：这一轮要是失败得把它还回去（见下面失败分支）。
+      const homeModelModeBeforeSend = readSessionModelMode(HOME_CONTEXT_KEY);
       logCoworkViewModel(`model mode handoff: home → ${tempSessionId} (override=${sessionModelOverride || '(empty)'})`);
       migrateSessionModelMode(HOME_CONTEXT_KEY, tempSessionId);
-      // 清掉首页"本次选中"态：该文件夹已通过 onWorkingDirectoryChange 写回 agent，
-      // 后续新建对话应回显 agent 当前默认目录，而不是被首页临时选择一直压着。
+      // 清掉首页"本次选中"态：该文件夹已通过 onWorkingDirectoryChange 写回 agent
+      // （含主 agent —— 首页选择对所有 agent 一律落库），后续新建对话应回显 agent
+      // 当前默认目录，而不是被首页临时选择一直压着。
+      // ⚠️ 这里清得掉、回显正确的唯一前提是上面那步写回成功；谁要是再把主 agent
+      // 排除在写回之外，就会重现"选完发一条消息，新对话又变回旧文件夹"。
       setHomePickedFolder(null);
       currentSessionIdRef.current = tempSessionId;
       if (isPlanMode) {
@@ -1099,6 +1116,17 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         // 启动失败只走全局 toast（coworkService.startSession 已发 app:showToast），
         // 不再往对话里补一条 isError 的 assistant 消息——同一条错误出现两次，
         // 用户看到的"报错重复"就是这个。会话状态置 error 保住输入区的重试入口。
+        //
+        // ⚠️ 走到这里 = 会话**没能留下**（引擎没就绪、没选目录、IPC 失败这类；
+        // 模型 gate 拦下的那轮不算，它在主进程里照常落库并把 session 带回来了）。
+        // 那就把首页手选模型的记录搬回首页 —— 这一轮压根没跑成，用户的手选意图不该
+        // 被消费掉。记录在发送前已经从 HOME_CONTEXT_KEY 迁到这个 temp 会话上，不回滚
+        // 的话用户下一次在首页发消息就被判成 auto：2026-10-09 实测正是如此（手选
+        // kimi k3 报错后接着说「你好」，模式自己变成 auto，主进程还顺着 auto 把
+        // agent 基线换成了别的模型）。
+        if (homeModelModeBeforeSend === 'manual') {
+          migrateSessionModelMode(tempSessionId, HOME_CONTEXT_KEY);
+        }
         logCoworkViewModel(`session start failed: ${startError}`);
         dispatch(updateSessionStatus({ sessionId: tempSessionId, status: 'error' }));
         return false;
@@ -1899,11 +1927,14 @@ const CoworkView: React.FC<CoworkViewProps> = ({
                   onWorkingDirectoryChange={async (dir: string) => {
                     console.warn('[CoworkView] onWorkingDirectoryChange', { dir, currentAgentId });
                     setHomePickedFolder(dir);
-                    if (currentAgentId !== 'main') {
-                      // 数字员工保持原行为：写回各自库里的 working_directory。
-                      // 主 agent 不回写默认——设置的默认文件夹只由设置面板维护。
-                      await agentService.updateAgent(currentAgentId, { workingDirectory: dir });
-                    }
+                    // 首页选中的目录一律写回当前 agent 的 working_directory —— 主 agent
+                    // 与数字员工同一条路。只留在 homePickedFolder 里是不够的：发送消息时
+                    // handleStartSession 会清掉这个"本次选中"态（那里的注释写着"该文件夹已
+                    // 通过 onWorkingDirectoryChange 写回 agent"），于是下一个新对话回显库里
+                    // 的旧目录。而主 agent 的旧目录除此之外**没有任何 UI 能改**（设置面板里
+                    // 没有"默认工作目录"控件，见 AgentWorkingDirectoryField 只服务数字员工），
+                    // 用户就会看到"不管怎么选，新建对话还是原来那个文件夹"（2026-10-09 实测）。
+                    await agentService.updateAgent(currentAgentId, { workingDirectory: dir });
                   }}
                   showFolderSelector={true}
                   showModelSelector={true}
