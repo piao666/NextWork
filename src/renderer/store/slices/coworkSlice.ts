@@ -612,6 +612,15 @@ const coworkSlice = createSlice({
         }
         markSessionRead(state, action.payload.id);
       }
+      // isStreaming 是「当前打开的会话」的专属状态（同 updateSessionStatus 里那句
+      // 制约），切换会话时必须跟着新会话一起归一化，否则上一个会话的 running 会
+      // 残留在新会话上。这条不变量此前只在事件路径上维护，而事件对非当前会话一律
+      // 丢弃（见 setCurrentSessionStreaming），loadSession 又有好几条 return 早退会
+      // 跳过同步 —— 任一处漏掉，isStreaming 就永久冻结在 true：界面停在「已处理
+      // Ns」、过程区摊开、顶上没有展开箭头（2026-10-09 用户报的定时任务会话「已跑完
+      // 还显示『已处理』」正是这条残留）。clearCurrentSession 早就清了同一份状态，
+      // 这里补齐切换会话这条路。payload 为 null（回到首页）同样归零。
+      state.isStreaming = action.payload?.status === CoworkSessionStatusValue.Running;
     },
 
     finishSessionNavigation(state, action: PayloadAction<string>) {
