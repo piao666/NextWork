@@ -91,6 +91,52 @@ const buildAutoMediaSelection = (
   videoModels: MediaModel[],
 ): MediaGenerationSelection | undefined => buildMediaSelection({ imageModels, videoModels });
 
+/**
+ * 非 auto 档的媒体选择来源：**localStore 手选记忆 → 服务端默认**。
+ *
+ * 手选记忆里的那一侧必须仍然出现在服务端列表里才算数，缺的那一侧由
+ * buildMediaSelection 用服务端默认补齐；一条有效记忆都没有时直接退回服务端
+ * 默认图模型（isDefaultImage → qwen 兜底链），并把它写进手选记忆。
+ * 返回 undefined = 两侧都没有可填来源（列表空 / 未登录）。
+ *
+ * 抽出来是因为有**两个**入口都要用它：打开弹层时的 fetchModels，以及
+ * auto 档切回手选档时的回填 effect（2026-10-09 现场，见下方那条 effect）。
+ */
+const resolveStoredMediaSelection = async (
+  imageModels: MediaModel[],
+  videoModels: MediaModel[],
+): Promise<MediaGenerationSelection | undefined> => {
+  const rawSaved = await localStore.getItem<SavedMediaSelection>(MEDIA_SELECTION_KV_KEY);
+  const saved = normalizeSavedMediaSelection(rawSaved);
+  if (!isSameSavedMediaSelection(rawSaved, saved)) {
+    void localStore.setItem(MEDIA_SELECTION_KV_KEY, saved);
+  }
+
+  const validImageEntry = saved.image && imageModels.some(m => m.modelId === saved.image!.modelId)
+    ? saved.image
+    : undefined;
+  const validVideoEntry = saved.video && videoModels.some(m => m.modelId === saved.video!.modelId)
+    ? saved.video
+    : undefined;
+
+  if (validImageEntry || validVideoEntry) {
+    return buildMediaSelection({
+      imageModels,
+      videoModels,
+      imageEntry: validImageEntry,
+      videoEntry: validVideoEntry,
+    });
+  }
+
+  const defaultImageModel = findServerDefaultImageModel(imageModels);
+  const defaultSelection = buildMediaSelection({ imageModels, videoModels });
+  if (!defaultImageModel || !defaultSelection) return undefined;
+  void localStore.setItem(MEDIA_SELECTION_KV_KEY, {
+    image: { modelId: defaultImageModel.modelId, modelName: defaultImageModel.displayName },
+  });
+  return defaultSelection;
+};
+
 interface MediaModelListResponseItem {
   name?: unknown;
   type?: unknown;
@@ -854,47 +900,12 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
       }));
       const currentSelection = selectionRef.current;
       if (!autoModelMode && (!currentSelection || currentSelection.mode === 'none')) {
-        const rawSaved = await localStore.getItem<SavedMediaSelection>(MEDIA_SELECTION_KV_KEY);
-        const saved = normalizeSavedMediaSelection(rawSaved);
-        if (!isSameSavedMediaSelection(rawSaved, saved)) {
-          localStore.setItem(MEDIA_SELECTION_KV_KEY, saved);
-        }
-        const imageEntry = saved?.image;
-        const videoEntry = saved?.video;
-        // 手选记忆里"仍然有效"（模型还在列表里）的那一侧，另一侧交给
-        // buildMediaSelection 用服务端默认补齐 —— 见它的注释。
-        const validImageEntry = imageEntry && imageModels.some(m => m.modelId === imageEntry.modelId)
-          ? imageEntry
-          : undefined;
-        const validVideoEntry = videoEntry && videoModels.some(m => m.modelId === videoEntry.modelId)
-          ? videoEntry
-          : undefined;
-
-        if (validImageEntry || validVideoEntry) {
-          const selection = buildMediaSelection({
-            imageModels,
-            videoModels,
-            imageEntry: validImageEntry,
-            videoEntry: validVideoEntry,
-          });
-          if (selection) {
-            dispatch(setMediaSelection({ draftKey, selection }));
-          }
-          if (!validImageEntry && validVideoEntry) {
+        // 手选记忆 → 服务端默认，口径与下面那条回填 effect 完全一致（同一个函数）。
+        const selection = await resolveStoredMediaSelection(imageModels, videoModels);
+        if (selection) {
+          dispatch(setMediaSelection({ draftKey, selection }));
+          if (selection.mode === 'video') {
             setActiveTab('video');
-          }
-        } else {
-          // 一条手选记忆都没有：直接用服务端默认（图 + 视频）。
-          const defaultImageModel = findServerDefaultImageModel(imageModels);
-          const selection = buildMediaSelection({ imageModels, videoModels });
-          if (defaultImageModel && selection) {
-            dispatch(setMediaSelection({ draftKey, selection }));
-            localStore.setItem(MEDIA_SELECTION_KV_KEY, {
-              image: {
-                modelId: defaultImageModel.modelId,
-                modelName: defaultImageModel.displayName,
-              },
-            });
           }
         }
       }
@@ -1036,47 +1047,40 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
     dispatch(setMediaSelection({ draftKey, selection: upgraded }));
   }, [draftKey, dispatch, mediaModels.image, mediaModels.video, selection]);
 
+  /**
+   * 非 auto 档的媒体选择回填（2026-10-09）。
+   *
+   * 现场：用户在首页手选了 deepseek-v4-pro（文本模型离开 auto），随后说「生成一张
+   * 粉色大海的图片」——那一轮 mediaSelection 是空的，主进程据此注入
+   * [LobsterAI media generation - not selected]（明确要求"直接告诉用户本会话不能
+   * 用媒体生成"），模型照指令回答「本会话未启用媒体生成能力」；可界面上「图片模型」
+   * 明明勾着 qwen-image-2.0-pro。
+   *
+   * 根因：回填只挂在 draftKey 上。auto 档切回手选档时，上面那条 auto effect 会把仍是
+   * auto 覆盖值的 selection 重置成 {mode:'none'}（注释写着"让上方 localStore 恢复
+   * effect 接管"），而那条"恢复 effect"就是本 effect —— 它的依赖数组里没有
+   * autoModelMode，切档根本不重跑，selection 于是永久停在 none。
+   *
+   * 现在：依赖 autoModelMode（切档即重跑）与模型列表（列表晚于选择到位也能补），
+   * 回填口径与 fetchModels 完全一致（手选记忆 → 服务端默认）。
+   */
   useEffect(() => {
-    if (selection && selection.mode !== 'none') return;
     if (autoModelMode) return;
+    if (selection && selection.mode !== 'none') return;
+    // 列表还没到位（未登录 / 加载中）：不动 selection，等 setMediaModels 之后再补。
+    if (mediaModels.image.length === 0 && mediaModels.video.length === 0) return;
 
     let cancelled = false;
-    (async () => {
-      const rawSaved = await localStore.getItem<SavedMediaSelection>(MEDIA_SELECTION_KV_KEY);
-      const saved = normalizeSavedMediaSelection(rawSaved);
-      if (!isSameSavedMediaSelection(rawSaved, saved)) {
-        localStore.setItem(MEDIA_SELECTION_KV_KEY, saved);
-      }
-      if (cancelled) return;
-      const imageEntry = saved?.image;
-      const videoEntry = saved?.video;
-      if (imageEntry && videoEntry) {
-        dispatch(setMediaSelection({
-          draftKey,
-          selection: {
-            mode: 'auto',
-            modelId: imageEntry.modelId,
-            modelName: imageEntry.modelName,
-            imageModelId: imageEntry.modelId,
-            videoModelId: videoEntry.modelId,
-          },
-        }));
-      } else if (imageEntry) {
-        dispatch(setMediaSelection({
-          draftKey,
-          selection: { mode: 'image', modelId: imageEntry.modelId, modelName: imageEntry.modelName },
-        }));
-      } else if (videoEntry) {
-        dispatch(setMediaSelection({
-          draftKey,
-          selection: { mode: 'video', modelId: videoEntry.modelId, modelName: videoEntry.modelName },
-        }));
+    void (async () => {
+      const restored = await resolveStoredMediaSelection(mediaModels.image, mediaModels.video);
+      if (cancelled || !restored) return;
+      dispatch(setMediaSelection({ draftKey, selection: restored }));
+      if (restored.mode === 'video') {
         setActiveTab('video');
       }
     })();
     return () => { cancelled = true; };
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [draftKey, dispatch]);
+  }, [autoModelMode, draftKey, dispatch, mediaModels.image, mediaModels.video, selection]);
 
   const handleSelect = async (mode: MediaGenerationMode, model?: MediaModel) => {
     // auto 模式媒体模型自主选择——列表只读展示（勾的是平台默认），手选入口关闭
