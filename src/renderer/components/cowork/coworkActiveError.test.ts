@@ -176,6 +176,42 @@ test('整组错误都没给出具体原因时不弹错误条', () => {
   ])).toBeNull();
 });
 
+test('限流：结构化字段全空、只剩原文，也要点亮错误条并说明是限流', () => {
+  // 2026-10-09 反馈包 01a9b4bb 的现场形态：引擎把上游限流以 user-copy 文本透传，
+  // errorDetail 里只剩 { model, rawErrorMessage } —— failoverReason / httpCode /
+  // providerErrorType 一个都不带。这条错误条能弹，全靠它读原文再分类：
+  //   弹不弹 → hasNamedCause 第 1 步 hasStructuredCoworkErrorCause
+  //   说什么 → resolveErrorTitle 的 buildFriendlyCoworkErrorText
+  // 两条都走 coworkErrorDisplay 的 classifyRateLimitDetail，而它遍历到的最后一个
+  // 候选就是 rawErrorMessage。所以 ERROR_RULES 里那三条 TPM 措辞（同一天补的，
+  // 见 common/coworkErrorClassify.ts）是这条链路的唯一支点 —— 少了它，一条本该
+  // 弹的限流错误会被判成「引擎说不出原因」静默吞掉。
+  // content 刻意写成 GENERIC 兜底文案：真实现场落库的是译文，用兜底更严格 ——
+  // 只要标题仍能说成限流，就证明救它的确实是原文那条路，不是 content。
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '更新下数据看板sheet数据' }),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: '模型请求失败，请重试。',
+      metadata: {
+        error: '模型请求失败，请重试。',
+        isError: true,
+        errorDetail: {
+          model: 'deepseek-v4.1-flash',
+          rawErrorMessage:
+            '⚠️ ⚠️ ⚠️ TPM (Tokens Per Minute) limit is exceeded for model: deepseek-v4.1-flash',
+        },
+      },
+    }),
+  ]);
+
+  expect(result).not.toBeNull();
+  expect(result?.title).toBe(i18nService.t(CoworkErrorI18nKey.RateLimit));
+  // 限流原样重发可能拿到不同结果 → 归「重试」，不进那三张「原样重发无意义」的表。
+  expect(result?.action).toBe('retry');
+});
+
 test('组里只要有一条说得清原因，错误条照旧弹', () => {
   // 兜底消息 + 欠费消息同组（2026-09-26 那个现场）时不能一起吞掉：欠费是靠
   // errorDetail 的 httpCode + 余额文案认出来的，与 GENERIC 那条并不同源。
