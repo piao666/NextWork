@@ -721,9 +721,13 @@ async function installBundledDws(
   });
 
   if (!result.ok) {
-    const msg = `dws 下载失败：${(result.output || '').trim().slice(0, 300) || '未知错误'}`;
-    coworkLog('ERROR', 'dingtalk-dws', msg);
-    return { present: false, installed: false, message: msg };
+    // npm 的原始输出（EACCES 权限、registry 不通、postinstall 缺 node…）只进日志：
+    // 它是英文堆栈、还带用户主目录绝对路径（如 /Users/<name>/.npm/_cacache/tmp），
+    // 拼进 message 就会被界面整段贴给用户。message 是给用户看的一句话，排查现场
+    // 在日志里。
+    const detail = (result.output || '').trim().slice(0, 300) || '未知错误';
+    coworkLog('ERROR', 'dingtalk-dws', `dws 下载失败：${detail}`);
+    return { present: false, installed: false, message: '工作台 CLI 下载失败' };
   }
 
   if (!existsSync(getDwsBinaryPath())) {

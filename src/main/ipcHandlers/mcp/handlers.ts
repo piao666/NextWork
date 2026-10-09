@@ -493,10 +493,11 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
         // 透传 A 轨 PAT 结果给渲染端：false = 只有身份、数据权限缺，
         // 提示用户后续可「浏览器授权」补齐。
         patGranted: aTrackPatGranted,
-        // dws 安装失败（present:false）时 dws.message 是真实原因（npm 报错原文/
-        // 超时/缺 npm-cli.js），不能被授权步骤的默认文案「未尝试授权」覆盖——
-        // 装都没装上授权本来就不会尝试，覆盖只会吞掉失败原因，让用户看到
-        // 「自动下载失败：未尝试授权」这种零信息量的话。
+        // dws 安装失败（present:false）时用 dws.message（一句给用户看的话；npm 报错
+        // 原文、绝对路径只进主进程 coworkLog），不能让授权步骤的默认文案「未尝试
+        // 授权」把它覆盖——装都没装上，授权本来就不会尝试，覆盖只会把「其实是下载
+        // 失败」这条事实吞掉。渲染端对 present:false 已不再弹横幅（见 McpManager），
+        // 这句 message 仍会经「CLI 授权」这条 IPC 回到界面，所以不能退回 npm 原文。
         dws: {
           ...dws,
           authenticated: dwsAuth.authenticated,

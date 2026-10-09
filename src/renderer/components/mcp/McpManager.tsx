@@ -712,11 +712,14 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
         // 授权动作现在随连接连续弹窗（一次连接把两轨授权做完），说明也写在
         // 第二个授权窗顶部横幅里（见 dingtalkDwsInstall），这里不再单独弹任何
         // 提示条——需要的话用户下次在卡片上点「浏览器授权」即可补齐。
+        // 下载失败（present:false）同样不弹：钉钉本身已经连上（A 轨扫码成功），
+        // 只是听记/日历这类辅助能力没装上；曾在这里弹过橙色横幅并把 npm 的
+        // EACCES 原文整段糊给用户（用户反馈「这个报错不要展示」）。失败原因由
+        // 主进程 coworkLog 落盘，这里只留控制台一行。
         const dwsInfo = (result as { dws?: { present: boolean; installed: boolean; authenticated?: boolean; performed?: boolean; message: string } }).dws;
         if (isDingtalk && dwsInfo) {
           if (!dwsInfo.present) {
             console.warn(`[MCP] dws unavailable:`, dwsInfo.message);
-            setActionError(`钉钉已连接，但工作台 CLI 自动下载失败：${dwsInfo.message}。听记/日历等辅助能力将不可用，请稍后重试连接。`);
           } else if (dwsInfo.authenticated === false) {
             console.log(`[MCP] dws authorization incomplete (details in the auth window banner):`, dwsInfo.message);
           }
