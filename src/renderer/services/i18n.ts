@@ -1231,6 +1231,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // 非阻断的启动提示（引擎可用，旁边某一步失败了），与上面的全屏失败弹窗区分开。
     coworkEngineWarningLegacySessionMigration:
       '部分旧版会话未能迁移，旧会话可能不会出现在列表中；新会话和现有功能不受影响。',
+    coworkEngineWarningChildProcessSpawnBlocked:
+      '命令执行被安全软件拦截，安装技能、联网检索等功能会失败。请把 NextWork 安装目录加入安全软件（如 360、火绒）的信任区/白名单后重试。',
     coworkEngineWarningDismiss: '知道了',
     openClawMaintenanceTitle: '运行维护',
     openClawRepairGatewayStateTitle: '修复启动问题',
@@ -5298,6 +5300,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // Non-blocking startup notice (the gateway is up; a step beside it failed).
     coworkEngineWarningLegacySessionMigration:
       'Some older conversations could not be migrated and may not appear in the session list. New chats and everything else work as usual.',
+    coworkEngineWarningChildProcessSpawnBlocked:
+      "Security software is blocking command execution, so skill installs and web search will fail. Add the NextWork install directory to your security software's trust list (e.g. 360, Huorong) and try again.",
     coworkEngineWarningDismiss: 'Got it',
     openClawMaintenanceTitle: 'Maintenance',
     openClawRepairGatewayStateTitle: 'Repair Startup Issues',

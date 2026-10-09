@@ -2562,6 +2562,47 @@ export class OpenClawEngineManager extends EventEmitter {
   }
 
   /**
+   * The engine could not create a child process. Windows reports a refused
+   * CreateProcess as `spawn EPERM` (ERROR_ACCESS_DENIED, exit code 5), and the
+   * one failure logs two lines:
+   *
+   *   `[process/supervisor] spawn failed: runId=... reason=Error: spawn EPERM`
+   *   `[tools] exec failed: spawn EPERM raw_params={...}`
+   *
+   * Either is enough to recognise it. Verified against a real bundle where
+   * *every* `exec` failed — even `echo hello` — while the gateway itself
+   * spawned fine, because the block is on `NextWork.exe -> powershell.exe`
+   * rather than on the gateway. The gateway is healthy, so nothing else in the
+   * app reports a problem: the user just sees commands silently failing.
+   */
+  private static readonly CHILD_PROCESS_SPAWN_BLOCKED_PATTERNS: readonly RegExp[] = [
+    /\[process\/supervisor\]\s+spawn failed:.*\bspawn (?:EPERM|EACCES)\b/,
+    /\[tools\]\s+exec failed:\s*spawn (?:EPERM|EACCES)\b/,
+  ];
+
+  private recordChildProcessSpawnBlocked(text: string): void {
+    if (this.gatewayStartupWarning === OpenClawEngineWarningCode.ChildProcessSpawnBlocked) return;
+    const blocked = text
+      .split(/\r?\n/)
+      .some((line) =>
+        OpenClawEngineManager.CHILD_PROCESS_SPAWN_BLOCKED_PATTERNS.some((pattern) =>
+          pattern.test(line),
+        ),
+      );
+    if (!blocked) return;
+
+    this.gatewayStartupWarning = OpenClawEngineWarningCode.ChildProcessSpawnBlocked;
+    console.warn(
+      `${gwDiagTs()} child process spawn blocked (spawn EPERM/EACCES) — surfacing allow-list banner`,
+    );
+    // stderr arrives outside the status flow. Without this re-emit the banner
+    // would wait for the next setStatus, which on an otherwise healthy gateway
+    // may never come — leaving the user staring at a failed command with no
+    // explanation, which is the exact complaint this warning answers.
+    this.setStatus({ ...this.status, warning: OpenClawEngineWarningCode.ChildProcessSpawnBlocked });
+  }
+
+  /**
    * Emit gateway stderr one line at a time. The engine writes several log lines
    * per chunk, and a benign `warn` sharing a chunk with a real error would
    * otherwise drag the whole chunk down to `warn` — or, with the old
@@ -2679,6 +2720,7 @@ export class OpenClawEngineManager extends EventEmitter {
       const text = sanitizeTextForLog(typeof chunk === 'string' ? chunk : chunk.toString());
       const recentOutput = (this.gatewayRecentOutput.get(child) ?? []).join('\n');
       this.recordGatewayFatalFailure(child, recentOutput);
+      this.recordChildProcessSpawnBlocked(text);
       logStartupMilestone(text);
       OpenClawEngineManager.logGatewayStderr(text);
     });

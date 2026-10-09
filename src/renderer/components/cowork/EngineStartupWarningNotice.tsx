@@ -18,6 +18,8 @@ interface EngineStartupWarningNoticeProps {
 const WARNING_MESSAGE_KEYS: Record<string, string> = {
   [OpenClawEngineWarningCode.LegacySessionMigrationFailed]:
     'coworkEngineWarningLegacySessionMigration',
+  [OpenClawEngineWarningCode.ChildProcessSpawnBlocked]:
+    'coworkEngineWarningChildProcessSpawnBlocked',
 };
 
 const EngineStartupWarningNotice: React.FC<EngineStartupWarningNoticeProps> = ({ suspended = false }) => {

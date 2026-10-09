@@ -69,6 +69,17 @@ export const OpenClawEngineWarningCode = {
    * not depend on that data, so startup continues.
    */
   LegacySessionMigrationFailed: 'legacy_session_migration_failed',
+  /**
+   * The engine could not create a child process (`spawn EPERM`). On Windows
+   * this is almost always a security product (360 Total Security, Huorong,
+   * corporate EDR) or an application-control policy refusing the
+   * NextWork.exe -> powershell.exe/cmd.exe CreateProcess. The gateway itself
+   * stays healthy, so only the features that run commands (skill install,
+   * web search, clone/download) fail — which reads to the user as a broken
+   * app unless we name the cause. The renderer turns this into an
+   * allow-list instruction.
+   */
+  ChildProcessSpawnBlocked: 'child_process_spawn_blocked',
 } as const;
 
 export type OpenClawEngineWarningCode =
