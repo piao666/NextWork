@@ -536,6 +536,7 @@ import {
   startOpenClawTokenProxy,
   stopOpenClawTokenProxy,
 } from './libs/openclawTokenProxy';
+import { migrateLegacyWorkingDirectories } from './libs/legacyWorkingDirectoriesMigration';
 import { migrateMainAgentWorkspace } from './libs/openclawWorkspaceMigration';
 import { resolveLegacyOpenClawWorkspacePath } from './libs/openclawWorkspacePathMigration';
 import { ensurePythonRuntimeReady } from './libs/pythonRuntime';
@@ -18599,6 +18600,27 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
       );
     } catch (err) {
       console.warn('[OpenClaw] main agent workspace migration failed (non-fatal):', err);
+    }
+
+    // The engine-home adoption only rewrites paths inside the ENGINE's own
+    // database, so the app's three working-directory columns kept naming the
+    // pre-8.1 home after an upgrade and every session without a user-picked
+    // directory (cron, IM, channel) went on writing there. Runs after the
+    // one-time workspace file move above, which still needs the old value to
+    // find the files it copies. See the module for the full 2026-10-09 story.
+    try {
+      const normalized = migrateLegacyWorkingDirectories({
+        db: getStore().getDatabase(),
+        stateDir: getOpenClawEngineManager().getStateDir(),
+      });
+      if (normalized.config > 0 || normalized.agents > 0 || normalized.sessions > 0) {
+        console.log(
+          '[Main] normalized legacy OpenClaw working directories:',
+          `config=${normalized.config}, agents=${normalized.agents}, sessions=${normalized.sessions}`,
+        );
+      }
+    } catch (err) {
+      console.warn('[Main] legacy working-directory path migration failed (non-fatal):', err);
     }
 
     // 引擎启动与技能物化并行（不再串行）。

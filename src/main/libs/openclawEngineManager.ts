@@ -14,6 +14,7 @@ import {
   OpenClawGatewayFailureKind,
   type OpenClawGatewayFailureSnapshot,
 } from '../../shared/openclawEngine/constants';
+import { OPENCLAW_ENGINE_HOME_DIRNAME } from '../../shared/openclawEngineHome';
 import { configureGatewayConnectionDiagnostics } from './agentEngine/gatewayConnectionDiagnostics';
 import { ensureElectronNodeShim, getElectronNodeRuntimePath, getSkillsRoot } from './coworkUtil';
 import {
@@ -514,7 +515,7 @@ export class OpenClawEngineManager extends EventEmitter {
     const baseDirOverride = process.env.NEXTWORK_OPENCLAW_BASE_DIR;
     this.baseDir = baseDirOverride
       ? path.resolve(baseDirOverride)
-      : path.join(userDataPath, 'openclaw-8.1');
+      : path.join(userDataPath, OPENCLAW_ENGINE_HOME_DIRNAME);
     this.logsDir = path.join(this.baseDir, 'logs');
     // 网关连接诊断 JSONL（gateway-connection-diagnostics.log）的落盘目录。
     // 修复 2026-09-11：这行调用在 8.1 合并时丢失，导致 2.0 全部

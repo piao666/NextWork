@@ -12,7 +12,6 @@ vi.mock('../main/libs/claudeSettings', () => ({
 }));
 
 import { getAllServerModelMetadata } from '../main/libs/claudeSettings';
-
 import {
   DeliveryMode,
   GatewayStatus,
@@ -805,16 +804,21 @@ describe('mapGatewayJob', () => {
 });
 
 describe('normalizeScheduledTaskRuntimePaths', () => {
-  test('rewrites legacy macOS OpenClaw userData paths to the current app profile', () => {
+  test('rewrites legacy macOS OpenClaw userData paths to the current app profile and engine home', () => {
     const input = [
       'save to ~/Library/Application Support/NextClaw/openclaw/state/workspace-main/reports/',
       'run /Users/du/Library/Application Support/LobsterAI/openclaw/state/workspace-main/reports/generate.py',
     ].join('\n');
 
     expect(normalizeScheduledTaskRuntimePaths(input)).toBe([
-      'save to ~/Library/Application Support/NextWork/openclaw/state/workspace-main/reports/',
-      'run /Users/du/Library/Application Support/NextWork/openclaw/state/workspace-main/reports/generate.py',
+      'save to ~/Library/Application Support/NextWork/openclaw-8.1/state/workspace-main/reports/',
+      'run /Users/du/Library/Application Support/NextWork/openclaw-8.1/state/workspace-main/reports/generate.py',
     ].join('\n'));
+  });
+
+  test('is idempotent for a path that already names the current engine home', () => {
+    const input = 'C:\\Users\\du\\AppData\\Roaming\\NextWork\\openclaw-8.1\\state\\workspace-main\\out.md';
+    expect(normalizeScheduledTaskRuntimePaths(input)).toBe(input);
   });
 
   test('leaves ordinary project paths unchanged', () => {

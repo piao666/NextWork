@@ -1,11 +1,12 @@
 import { BrowserWindow } from 'electron';
 
+import { normalizeModelIdForFailover } from '../main/libs/agentEngine/coworkAutoFailover';
+import { getAllServerModelMetadata } from '../main/libs/claudeSettings';
 import {
   isManagedSessionKey,
   parseChannelSessionKey,
 } from '../main/libs/openclawChannelSessionSync';
-import { normalizeModelIdForFailover } from '../main/libs/agentEngine/coworkAutoFailover';
-import { getAllServerModelMetadata } from '../main/libs/claudeSettings';
+import { OPENCLAW_ENGINE_HOME_DIRNAME } from '../shared/openclawEngineHome';
 import { PlatformRegistry } from '../shared/platform';
 import type {
   DeliveryMode as DeliveryModeType,
@@ -271,25 +272,45 @@ const APP_DATA_ALIAS_PATTERN = APP_DATA_PATH_ALIASES
   .map(name => name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
   .join('|');
 
+// Task prompts are free text a model wrote once and the engine then stores
+// verbatim, so they can embed a runtime path from any earlier install. Two
+// things about such a path go stale, and both have to be fixed here because the
+// engine replays the stored prompt as-is:
+//
+//   - the app-data directory name (NextClaw / LobsterAI → the current profile),
+//     e.g. after the NextClaw→NextWork rename or when moving between profiles;
+//   - the engine home generation (`openclaw` → `openclaw-8.1`). This half was
+//     missing: the alias was corrected while `/openclaw/` was kept on purpose,
+//     so a prompt written against the 6.1 home kept naming a home the 8.1
+//     engine never reads (2026-10-09 — the daily-log cron's own task text was
+//     one of the paths pointing the model at the old workspace).
+//
+// The `openclaw` group requires a `/state/` immediately after it, so an
+// already-current `openclaw-8.1/state` cannot match and this stays idempotent.
 const MAC_APP_DATA_PATH_RE = new RegExp(
-  `(Library[\\\\/]Application Support[\\\\/])(?:${APP_DATA_ALIAS_PATTERN})(?=[\\\\/]openclaw[\\\\/]state(?:[\\\\/]|$))`,
+  `(Library[\\\\/]Application Support[\\\\/])(?:${APP_DATA_ALIAS_PATTERN})([\\\\/])openclaw([\\\\/]state(?:[\\\\/]|$))`,
   'g',
 );
 const WINDOWS_APP_DATA_PATH_RE = new RegExp(
-  `(AppData[\\\\/]Roaming[\\\\/])(?:${APP_DATA_ALIAS_PATTERN})(?=[\\\\/]openclaw[\\\\/]state(?:[\\\\/]|$))`,
+  `(AppData[\\\\/]Roaming[\\\\/])(?:${APP_DATA_ALIAS_PATTERN})([\\\\/])openclaw([\\\\/]state(?:[\\\\/]|$))`,
   'g',
 );
 const LINUX_APP_DATA_PATH_RE = new RegExp(
-  `(\\.config[\\\\/])(?:${APP_DATA_ALIAS_PATTERN})(?=[\\\\/]openclaw[\\\\/]state(?:[\\\\/]|$))`,
+  `(\\.config[\\\\/])(?:${APP_DATA_ALIAS_PATTERN})([\\\\/])openclaw([\\\\/]state(?:[\\\\/]|$))`,
   'g',
 );
 
-export function normalizeScheduledTaskRuntimePaths(text: string, appDataName = 'NextWork'): string {
+export function normalizeScheduledTaskRuntimePaths(
+  text: string,
+  appDataName = 'NextWork',
+  engineHomeDirName = OPENCLAW_ENGINE_HOME_DIRNAME,
+): string {
   if (!text) return text;
+  const replacement = `$1${appDataName}$2${engineHomeDirName}$3`;
   return text
-    .replace(MAC_APP_DATA_PATH_RE, `$1${appDataName}`)
-    .replace(WINDOWS_APP_DATA_PATH_RE, `$1${appDataName}`)
-    .replace(LINUX_APP_DATA_PATH_RE, `$1${appDataName}`);
+    .replace(MAC_APP_DATA_PATH_RE, replacement)
+    .replace(WINDOWS_APP_DATA_PATH_RE, replacement)
+    .replace(LINUX_APP_DATA_PATH_RE, replacement);
 }
 
 export function isInternalScheduledTaskJob(job: InternalScheduledTaskCandidate): boolean {
