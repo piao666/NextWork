@@ -1549,7 +1549,22 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     sessionId,
     sessionOverrideModel,
     agentSelectedModel,
-    globalSelectedModel: currentAgentSelectedModel,
+    // 2026-10-09 之二：**首页**（无会话）的手选模型以「首页手选存档」为准。
+    //
+    // selectAgentSelectedModel 的语义是"agent 默认模型是权威，override 只在与它相等
+    // 时才采信"（见 modelSlice.ts 那个 `isSameModelIdentity(override, resolved) ? ...`
+    // 分支，它是为会话内"预填 override == agent 默认"那个形态设计的）。首页手选自
+    // 本次起不再改 agent 默认 → override(用户选的) ≠ agent 默认 → 那个 selector 直接
+    // 返回 **agent 默认**，用户点了 kimi 却看到 qwen3.6-flash（旧代码显示正常，恰恰是
+    // 因为它顺手把 agent 默认也改成了 kimi，即本次要掐掉的那个污染）。
+    // 只在 manual 态下替换：auto 态显示的是 "auto" 字样，这个值只供能力判定用，
+    // 不该被一份可能过期的存档影响。
+    globalSelectedModel: !sessionId && manualModelMode
+      ? (resolveOpenClawModelRef(
+        readSessionManualModel(HOME_CONTEXT_KEY) ?? '',
+        availableModels,
+      ) ?? currentAgentSelectedModel)
+      : currentAgentSelectedModel,
   });
   const effectiveModelIsAvailable = useMemo(() => (
     !!effectiveSelectedModel
@@ -4285,7 +4300,16 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   //      基线对齐一次，这样切过去、切回来两个方向都能对上。
   const autoHealSignatureRef = useRef<string>('');
   const autoHealInFlightRef = useRef(false);
-  const autoHealAccountGenerationRef = useRef<number | null>(null);
+  // ⚠️ 初值必须是**本次挂载时的 generation**，不能是 null（2026-10-09 实测修正）。
+  // 用 null 时，每一次挂载都会命中下面「account generation changed」分支并 return ——
+  // `CoworkPromptInput` 在首页 ↔ 会话之间切换时会重挂载，ref 一重置就再判一次
+  // 「changed」（日志实测：generation 恒为 0、账号根本没换，17:21 那十几秒里连打
+  // 5 次）。而该分支一经进入就**挂起**，之后只有"模型清单指纹变化"能解锁。于是
+  // "账号没换过、清单也稳定"这个**常态**下，后面的自愈判定一次都跑不到：agent 默认
+  // 被首页手选改成 kimi-k2.5、服务端基线是 qwen3.6-flash，`restoring agent … default
+  // model to auto baseline` 一条都不出，新建的 auto 对话照跑 kimi。
+  // 真正的换账号会让 generation 在**同一次挂载内**变化，下面那个判等照样抓得到。
+  const autoHealAccountGenerationRef = useRef<number | null>(authAccountGeneration);
   const autoHealPendingAccountResyncRef = useRef<{ generation: number; fingerprint: string } | null>(null);
   const modelCatalogFingerprint = useMemo(
     () => availableModels.map(model => model.id).sort().join('|'),
