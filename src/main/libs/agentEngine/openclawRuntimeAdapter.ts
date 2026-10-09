@@ -2140,6 +2140,15 @@ export const isIncompleteStopReason = (stopReason: string | undefined): boolean 
  * "ended before producing a complete result" error. Explain the output limit
  * instead, and only point at the Max Output Tokens setting when the model comes
  * from a user-configured provider that actually has it.
+ *
+ * Two exits share this copy so one stop reads the same way wherever the user
+ * hits it: `handleChatError` (chat.error) and `handleChatFinal`'s
+ * `stoppedByIncomplete` branch (chat.final + stopReason=length). Callers pass
+ * the model source resolved from `turn.model`; when it is unknown the setting
+ * hint is dropped rather than pointing at a control the plan models do not have.
+ *
+ * Returns null only when the stop reason is not `length` — both exits guard on
+ * that first, so their `?? t('taskOutputTruncated')` fallback is type-only.
  */
 export function resolveOpenClawOutputLimitErrorMessage(
   stopReason: string | undefined,
@@ -13722,7 +13731,29 @@ this.logAssistantModelLabel(
         }
       }
 
-      const incompleteMessage = t('taskOutputTruncated');
+      // 输出长度上限原先用的是最初导入的通用兜底文案（taskOutputTruncated：
+      // 「部分结果已保留，但任务未确认完成」）—— 它只说「没做完」，没说用户
+      // 该做什么。而 chat.error 那条出口（handleChatError，15031 行）已经换成
+      // resolveOpenClawOutputLimitErrorMessage 分叉出来的解释文案。同一件事从
+      // 哪条出口被撞上，看到的必须是同一句话，这里跟着统一。
+      //
+      // modelSource 的取法与 buildTurnErrorDetail 同源（turn.model → provider →
+      // resolveModelSourceForOpenClawProvider）：取不到 provider 时给 undefined，
+      // 函数会退到不提「最大输出 Token」的那条 —— 套餐模型没有这个设置项。
+      let outputLimitModelRef = turn.model?.trim() || '';
+      if (!outputLimitModelRef) {
+        try {
+          outputLimitModelRef = this.resolveCurrentModelForSession(sessionId);
+        } catch {
+          outputLimitModelRef = '';
+        }
+      }
+      const outputLimitProvider = splitModelRef(outputLimitModelRef).provider;
+      const outputLimitModelSource = outputLimitProvider
+        ? resolveModelSourceForOpenClawProvider(outputLimitProvider)?.source
+        : undefined;
+      const incompleteMessage = resolveOpenClawOutputLimitErrorMessage(stopReason, outputLimitModelSource)
+        ?? t('taskOutputTruncated');
       this.store.updateSession(sessionId, { status: 'error' });
       const systemMessage = this.store.addMessage(sessionId, {
         type: 'system',

@@ -386,6 +386,9 @@ test('length final preserves partial output and tool results without completing 
   };
   const sessionKey = `agent:main:lobsterai:${session.id}`;
   const turn = createActiveTurn(session.id, sessionKey, 'run-length');
+  // 文案按 modelSource 分叉：套餐模型（lobsterai-server）没有「最大输出 Token」
+  // 设置项，落到不提设置的那条（与 chat.error 出口的 6198 用例判据同源）。
+  turn.model = 'lobsterai-server/glm-5.3-flash';
   const completeSpy = vi.fn();
   const errorSpy = vi.fn();
   adapter.on('complete', completeSpy);
@@ -423,7 +426,7 @@ test('length final preserves partial output and tool results without completing 
     stopReason: 'length',
   });
   const systemMessage = session.messages.find((message) => message.type === 'system');
-  expect(systemMessage?.content).toContain('部分结果已保留');
+  expect(systemMessage?.content).toBe(t('coworkErrorOutputLimitReached'));
   expect(systemMessage?.metadata).toMatchObject({
     isFinal: true,
     isIncomplete: true,

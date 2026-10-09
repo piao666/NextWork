@@ -139,6 +139,10 @@ browserCredentialApprovalHeader: '保存的登录信息',
       '[模型未输出内容] 模型已完成思考但未生成可见回复。你可以继续对话，让模型重新输出结果。',
     taskEmptyModelResponse:
       '[未收到有效回复] AI 服务未返回可展示内容，请稍后重试或切换模型。',
+    // 输出长度上限的**兜底**文案。两个真实出口已换成 coworkErrorOutputLimitReached /
+    // ...WithSettings（按 modelSource 分叉，会给出「继续 / 分段完成 / 调大 Token」的处置），
+    // 这条只在 resolveOpenClawOutputLimitErrorMessage 返回 null 时兜底 ——
+    // 见 openclawRuntimeAdapter.ts 的 handleChatFinal 与 handleChatError 两条出口。
     taskOutputTruncated:
       '[输出未完成] 模型已达到本次输出长度上限。部分结果已保留，但任务未确认完成；你可以继续对话以从中断处继续。',
     taskInterruptedByAppRestart:
@@ -615,6 +619,8 @@ browserCredentialApprovalHeader: 'Saved login',
       '[No output] The model finished thinking but did not generate a visible reply. You can continue the conversation to ask it to output the result.',
     taskEmptyModelResponse:
       '[No usable reply] The AI service did not return displayable content. Please try again later or switch models.',
+    // Fallback only — both real exits use coworkErrorOutputLimitReached /
+    // ...WithSettings (see handleChatFinal / handleChatError in openclawRuntimeAdapter.ts).
     taskOutputTruncated:
       '[Output incomplete] The model reached the output limit for this response. The partial result was preserved, but the task is not confirmed complete. Continue the conversation to resume.',
     taskInterruptedByAppRestart:
