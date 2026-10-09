@@ -164,6 +164,81 @@ describe("agent tool definition adapter logging", () => {
     expect(message).not.toContain("export XAI_API_KEY");
   });
 
+  it("explains a Windows spawn EPERM failure instead of leaving a dead end", async () => {
+    // Endpoint security software reports CreateProcess ACCESS_DENIED as `spawn EPERM`;
+    // the adapter must add the actionable hint or the model chases account privileges.
+    const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue("win32");
+    try {
+      const baseTool = {
+        name: "exec",
+        label: "exec",
+        description: "runs commands",
+        parameters: Type.Object({
+          command: Type.String(),
+        }),
+        execute: async () => {
+          throw Object.assign(new Error("spawn EPERM"), { code: "EPERM", syscall: "spawn" });
+        },
+      } satisfies AgentTool;
+      const [def] = toToolDefinitions([baseTool]);
+      if (!def) {
+        throw new Error("missing tool definition");
+      }
+
+      const result = await def.execute(
+        "call-exec-eperm",
+        { command: "echo test" },
+        undefined,
+        undefined,
+        extensionContext,
+      );
+
+      const serialized = JSON.stringify(result);
+      expect(serialized).toContain("spawn EPERM");
+      expect(serialized).toContain("endpoint security software");
+      expect(serialized).toContain("trust list");
+      expect(String(firstLogErrorMessage())).toContain("endpoint security software");
+    } finally {
+      platformSpy.mockRestore();
+    }
+  });
+
+  it("leaves a non-spawn Windows EPERM failure untouched", async () => {
+    const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue("win32");
+    try {
+      const baseTool = {
+        name: "read",
+        label: "Read",
+        description: "reads files",
+        parameters: Type.Object({
+          path: Type.String(),
+        }),
+        execute: async () => {
+          throw Object.assign(new Error("EPERM, Permission denied: C:\\locked"), {
+            code: "EPERM",
+            syscall: "rm",
+          });
+        },
+      } satisfies AgentTool;
+      const [def] = toToolDefinitions([baseTool]);
+      if (!def) {
+        throw new Error("missing tool definition");
+      }
+
+      const result = await def.execute(
+        "call-read-eperm",
+        { path: "notes.txt" },
+        undefined,
+        undefined,
+        extensionContext,
+      );
+
+      expect(JSON.stringify(result)).not.toContain("endpoint security software");
+    } finally {
+      platformSpy.mockRestore();
+    }
+  });
+
   it("omits raw exec commands from JSON-string failure params", async () => {
     const commandSecret = "issue85049-json-cleartext-token-ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890";
     const baseTool = {

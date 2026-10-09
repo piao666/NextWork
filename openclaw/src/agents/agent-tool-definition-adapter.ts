@@ -87,15 +87,49 @@ function isLegacyToolExecuteArgs(args: ToolExecuteArgsAny): args is ToolExecuteA
   return isAbortSignal(fifth);
 }
 
+// Windows endpoint security software (360安全卫士 / 火绒 / enterprise EDR) can refuse
+// `CreateProcess` when our process spawns a child; libuv surfaces Access Denied as a bare
+// `spawn EPERM`, which models misread as an account-privilege problem and then chase
+// `net localgroup administrators` or antivirus exclusions that never help. Append an
+// actionable hint so the failure explains itself instead of shipping a dead end.
+const WINDOWS_SPAWN_DENIED_HINT =
+  "This is almost always endpoint security software (e.g. 360安全卫士, 火绒, enterprise EDR) " +
+  "blocking child-process creation, not an account-privilege or command problem. Tell the user to " +
+  "either close the security manager or add NextWork and its install directory to that security " +
+  "software's trust list, then retry.";
+
+function isWindowsSpawnDeniedError(err: unknown): boolean {
+  if (process.platform !== "win32" || !err || typeof err !== "object") {
+    return false;
+  }
+  const record = err as Record<string, unknown>;
+  if (record.code === "EPERM" && record.syscall === "spawn") {
+    return true;
+  }
+  return typeof record.message === "string" && record.message.includes("spawn EPERM");
+}
+
+function appendWindowsSpawnDeniedHint(message: string): string {
+  if (message.includes(WINDOWS_SPAWN_DENIED_HINT)) {
+    return message;
+  }
+  return `${message}; ${WINDOWS_SPAWN_DENIED_HINT}`;
+}
+
 function describeToolExecutionError(err: unknown): {
   message: string;
   stack?: string;
 } {
+  const spawnDenied = isWindowsSpawnDeniedError(err);
   if (err instanceof Error) {
     const message = err.message?.trim() ? err.message : String(err);
-    return { message, stack: err.stack };
+    return {
+      message: spawnDenied ? appendWindowsSpawnDeniedHint(message) : message,
+      stack: err.stack,
+    };
   }
-  return { message: String(err) };
+  const message = String(err);
+  return { message: spawnDenied ? appendWindowsSpawnDeniedHint(message) : message };
 }
 
 function serializeToolParams(value: unknown): string {

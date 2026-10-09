@@ -1342,6 +1342,21 @@ v20260801StrongPatchValidators['openclaw-windows-private-directory-native.patch'
   },
 ];
 
+// Windows endpoint security software surfaces a refused CreateProcess as a bare `spawn EPERM`;
+// without the hint the model misreads it as an account-privilege problem and sends users down
+// the wrong path. The tool failure path must carry the actionable guidance.
+v20260801StrongPatchValidators['openclaw-windows-spawn-denied-hint.patch'] = [
+  {
+    file: 'src/agents/agent-tool-definition-adapter.ts',
+    snippets: [
+      'function isWindowsSpawnDeniedError(err: unknown): boolean {',
+      'record.message.includes("spawn EPERM")',
+      'appendWindowsSpawnDeniedHint(message)',
+      'either close the security manager or add NextWork and its install directory',
+    ],
+  },
+];
+
 v20260801StrongPatchValidators['openclaw-channel-pairing-list-details.patch'] = [
   {
     file: 'packages/gateway-protocol/src/schema/channel-pairing.ts',

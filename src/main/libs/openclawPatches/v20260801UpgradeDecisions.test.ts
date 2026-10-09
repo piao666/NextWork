@@ -62,6 +62,7 @@ const RETAINED_PATCHES = [
   'openclaw-provider-auth-warm-cooperative-exit.patch',
   'openclaw-provider-fetch-transient-retry.patch',
   'openclaw-read-binary-guard.patch',
+  'openclaw-reasoning-only-continuation-after-side-effects.patch',
   'openclaw-repetitive-output-recovery.patch',
   'openclaw-run-failure-detail.patch',
   'openclaw-safe-error-metadata.patch',
@@ -82,6 +83,7 @@ const RETAINED_PATCHES = [
   'openclaw-windows-private-directory-native.patch',
   'openclaw-windows-process-start-identity-timeout.patch',
   'openclaw-windows-shell-redirect-utf8.patch',
+  'openclaw-windows-spawn-denied-hint.patch',
   'openclaw-workspace-setup-recovery.patch',
   'zz-openclaw-channel-scheduling-authority.patch',
   'zz-openclaw-skill-sidecar-metadata.patch',
@@ -125,6 +127,15 @@ test('ships exactly the reviewed patch set', () => {
       '+      call.partialArgs = "{}";',
       '+  const missingNameCall = toolCalls.find(',
       '+      repairStringLiterals: true,',
+    ]);
+  });
+
+  test('keeps the Windows spawn EPERM hint on the tool failure path', () => {
+    expectPatchContains('openclaw-windows-spawn-denied-hint.patch', [
+      '+function isWindowsSpawnDeniedError(err: unknown): boolean {',
+      '+  return typeof record.message === "string" && record.message.includes("spawn EPERM");',
+      '+  return `${message}; ${WINDOWS_SPAWN_DENIED_HINT}`;',
+      '+  const spawnDenied = isWindowsSpawnDeniedError(err);',
     ]);
   });
 

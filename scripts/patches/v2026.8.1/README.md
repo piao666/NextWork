@@ -1388,3 +1388,121 @@ malformed 相关文件 **77 passed**；`v20260801UpgradeDecisions.test.ts` patch
 **`Applied: 0, Skipped: 76`**（本 patch 走 `Already applied:` 反向 check，不是 `(forward check confirms)`
 那一档）；`tsgo:core` 全量只剩 3 条既有红（`src/gateway`、`src/infra`、`src/plugins`，均不在本次改动面内）；
 主进程 `electron-tsconfig.json` **exit 0 / 0 errors**。
+
+## reasoning-only 续跑不再被工具副作用拦住（1009）
+
+现场是用户截图那条「模型这一轮没有生成回复（思考已完成，但没有输出内容）」，副标题 `deepseek-v4-pro-0813`。
+导出包 `messages.jsonl` 第 298 条 assistant 长 **16712 字符、纯 thinking、无正文无 tool call**，末尾断在
+「6. 推广视频制作：数据」——这是一轮已经跑过 **111 次工具调用**、上下文 **79.5 万字符**的长任务。
+
+**本该被救回，却死在第一道闸上**
+
+`incomplete-turn-resolution.ts:80-84` 先把它判成 `thinkingOnlyTerminal`；`terminal-resolution.ts:312-324`
+本有 `DEFAULT_REASONING_ONLY_RETRY_LIMIT = 2` + `REASONING_ONLY_RETRY_INSTRUCTION` 的可见答案续跑。但
+`incomplete-turn-recovery.ts` 的 `resolveReasoningOnlyRetryInstruction` **首行**就被
+`shouldSkipNonVisibleTurnRetry` 拦住，理由是 `replayMetadata.hadPotentialSideEffects`。
+
+那个布尔来自 `attempt-terminal-evidence.ts:35-42`；五个来源里首先命中的是 `hadUnsafeTools`
+（`toolMetas.some((entry) => entry.replaySafe !== true)`）——本轮只要调过 `exec`，哪怕只是 `dws doc read`
+这种只读命令，它也为 `true`。于是引擎跳过续跑，直接把 incomplete-turn 错误落到用户面前。
+
+**这条闸本来就该放行续跑**
+
+续跑走的是 `activateInternalPrompt`（`session-prompt-state.ts:100-104`）：只往 transcript 追加一条内部控制
+指令，**不重放用户请求、不重跑已结算的工具**。真正需要 `hadPotentialSideEffects` 保护的是
+`shouldRetryMissingAssistantTurn`（`terminal-resolution.ts:328-347`）——那种同 prompt 重放会重跑工具。
+同文件 `continueAfterMalformedToolCall`（`:268-271`）早就按这个口径放行，注释写得很直白：「A rejected
+provider tool call never ran, so it continues even after committed side effects.」本次只是把 reasoning-only
+与 empty-response 两条可见答案续跑对齐到这个既有口径。
+
+**仍然拦截的两类副作用**
+
+新增 `hasContinuationBlockingSideEffects`：**已通过 message 工具投递**（`hasMessagingToolDeliveryEvidence`，
+粗粒度 flag 也算）和**已有 async 工具在跑**（`toolMetas[].asyncStarted`）继续拦截——这两种情况下这一轮已经
+产生用户可见效果，再要一次「可见答案」会变成重复回复。`aborted` / `timedOut` /
+`terminal.kind === "failed"` / `clientToolCalls` / `yieldDetected` / `didSendDeterministicApprovalPrompt` /
+`lastToolError` / `hasAcceptedSessionSpawn` 全部沿用既有条件，未动。`shouldTreatEmptyAssistantReplyAsSilent`
+（cron 无投递路由的静默判定）走的是同一个 `tolerateSideEffects` 参数，本次**不改它的语义**，避免影响
+reply-optional 轮次。
+
+**旁证**：第二个导出包（`...-113931.zip`）显示用户重发同一句后，第 302-327 条正常完成了数据看板重建——
+说明这条错误本可被引擎自动救回。
+
+**取证判据**：用户机器日志里搜 `reasoning-only assistant turn detected`（`terminal-resolution.ts:319`）。
+本次必然搜不到——判定在闸门外就被 skip 了；修好之后同一现场应当出现 `retrying 1/2 with visible-answer
+continuation`。
+
+**落盘内容**：`incomplete-turn-recovery.ts` 新增 `hasContinuationBlockingSideEffects`，两处 resolver 改用
+`shouldSkipNonVisibleTurnRetry({ ...params, tolerateSideEffects: true })` 并追加非工具副作用检查，
+`tolerateSideEffects` 的 JSDoc 写清「只有不重放 prompt 的调用者才可置位」。
+
+**测试**：`vitest.agents-embedded-agent-incomplete-turn.config.ts` **4 files / 75 passed**。
+`incomplete-turn-recovery.test.ts` 一条改判（empty turn after side effects 由 `toBeNull()` 改为返回续跑
+指令）+ 新增一条 reasoning-only 用例；`run.incomplete-turn.delivery-resolution.test.ts` 一条测试名与注释澄清
+（拦截理由从 side effect 改为 message 投递）。复跑 applier 幂等 **`Applied: 0, Skipped: 77`**，
+本 patch 走 `Already applied:` 反向 check，不是 `(forward check confirms)` 那一档。
+
+**主仓两项验证**：`npm run compile:electron` → **0 条 `error TS`**（pre 钩子 `electron-builder
+install-app-deps` 正常 rebuild 了 better-sqlite3 / bufferutil / utf-8-validate）；`v20260801UpgradeDecisions.test.ts`
+→ **1 file / 21 passed**，集合相等断言在真跑环境下通过。
+
+**踩到并已修的环境坑（1009）**：首次用 `pnpm compile:electron` 跑不通，报 `[EPERM] operation not
+permitted, rename 'node_modules\electron' -> 'node_modules\.ignored\electron'`。根因**不是**本项目用 pnpm——
+本项目是 **npm 管理**（只有 `package-lock.json`，没有 `pnpm-lock.yaml` / `pnpm-workspace.yaml`；`node_modules`
+一直是 npm 布局，无 `.pnpm`、无 `.modules.yaml`）。是 **pnpm 11 默认开启的 `verify-deps-before-run`** 在
+`pnpm run` 之前发现「lockfile 与 node_modules 对不上」，于是自动执行 `pnpm install`，把 npm 布局的包逐个移进
+`node_modules/.ignored/`；搬到 `electron` 时撞上正在跑的 web-search MCP server
+（`node_modules/electron/dist/electron.exe` 跑 `SKILLs/web-search/dist/server/index.js`）占用而中止，留下
+**80 个条目（展开 98 项）**悬空，`.bin/*` shim 集体失效——症状就是成片的 `TS2307 Cannot find module
+'<第三方包>'` 加连带 `TS7006 implicitly has an 'any' type`（`typescript`、`vitest`、`@types/node`、
+`better-sqlite3`、`cheerio`、`tar`、`esbuild`、`electron-log/main`、`extract-zip`、
+`@modelcontextprotocol/sdk` 等）。
+
+**本仓一律用 `npm run`，不要用 `pnpm run`。** 恢复办法（不必让 pnpm 重装、零网络）：把 `.ignored` 下的
+条目搬回 `node_modules` 顶层（顶层无同名，0 冲突），`.ignored` 随之清空。恢复后 `npm run compile:electron`
+与 `v20260801UpgradeDecisions.test.ts` 立即全绿。
+
+## Windows 安全软件拦子进程时，exec 不再只吐裸 `spawn EPERM`（1009）
+
+现场是客户机 `LAPTOP-B1NG8CB8` 上「执行任务高频出现任务执行失败」：引擎日志里
+`[process/supervisor] spawn failed: runId=... reason=Error: spawn EPERM` 与
+`[tools] exec failed: spawn EPERM raw_params={"command":{"omitted":true,...}}` **成对出现**，连 `test`
+（sha256 前 16 位 `9f86d081884c7d65`）这种最简命令都起不来——检索 / 下载 skill / 克隆 github 这类任务
+**只有 exec 一条出口**，exec 全挂即任务 100% 失败，与模型、与上下文长度都无关。
+
+**根因**：客户机装了 **360安全卫士**（`Get-CimInstance -Namespace root/SecurityCenter2 -ClassName
+AntiVirusProduct` 查出），它拦 `NextWork.exe → powershell.exe` / `cmd.exe` 的 `CreateProcessW`（返回
+`ERROR_ACCESS_DENIED`，libuv 映射成 Node 的 `EPERM`；`pty:true` 时报 `(Command exited with code 5)`）。
+**不是** Windows 策略、**不是**权限等级、**不是** PowerShell 坏：同一标准用户（Medium Mandatory Level）
+在 cmd 里手跑 `powershell -NoProfile -NonInteractive -Command "echo PS_OK"` 打印 `PS_OK`（拉它的是被信任的
+explorer/cmd），换 `cmd.exe /d /s /c "echo ok"` 也成功——360 拦的是**按「父进程=NextWork」这条链的进程
+创建行为本身**，所以换 shell 无用。
+
+**为什么模型只会把用户带偏**：`spawn EPERM` 是裸 error message，`describeToolExecutionError`
+（`agent-tool-definition-adapter.ts:90`）原样透传，模型据此编出「需要管理员权限」，让用户去查
+`net localgroup administrators`、加杀软排除项——全是错路。
+
+**修法**：在**所有工具失败的唯一汇聚点** `describeToolExecutionError` 里加一层判定——win32 且
+（`err.code === "EPERM" && err.syscall === "spawn"`，或 message 含 `spawn EPERM`）时，往 message 追加
+`WINDOWS_SPAWN_DENIED_HINT`：点明这是安全软件拦进程创建、不是权限问题，并给出两条动作——**关闭安全管家**，
+或把 **NextWork 及其安装目录加入该安全软件的信任区**后重试。非 Windows、或非 spawn 的 EPERM
+（如文件系统 `EPERM, Permission denied`）一律不动。
+
+**落点**：`src/agents/agent-tool-definition-adapter.ts` 新增 `isWindowsSpawnDeniedError` /
+`appendWindowsSpawnDeniedHint` 与 `WINDOWS_SPAWN_DENIED_HINT` 常量，`describeToolExecutionError`
+两个分支改走 hint 包装。
+
+**为什么只改错误文案、不做 shell 回落**：现场证据（cmd 也拦）表明换 shell 无收益；真正缺的是把哑巴报错
+变成可读引导，客户能自助解决，换个客户换种杀软（火绒 / 金山 / 企业管控）也照样受益。
+
+**客户侧交付口径**：加 360 **信任区**（程序 `NextWork.exe` + 安装目录），一次加完长期有效——**不是**
+「装的时候关一下 360」，拦截发生在使用期间每次 exec，装完开回 360 就复现。
+
+**测试**：引擎 `agent-tool-definition-adapter.logging.test.ts` **2 files / 22 passed**——新增
+「explains a Windows spawn EPERM failure instead of leaving a dead end」（win32 + `spawn EPERM` → 出 hint）
+与「leaves a non-spawn Windows EPERM failure untouched」（win32 + `syscall: rm` → 不加 hint）两条。复跑
+applier 幂等 **`Applied: 0, Skipped: 78`**，本 patch 走 `Already applied:` 反向 check。
+
+**主仓验证**：`npm run compile:electron` → **0 条 `error TS`**；`v20260801UpgradeDecisions.test.ts`
+→ **1 file / 22 passed**（`RETAINED_PATCHES` +1、新增 `expectPatchContains` 断言）。`pnpm tsgo:core`
+仍有 3 条既有红（gateway / infra / plugins），**不落本改动面**。
