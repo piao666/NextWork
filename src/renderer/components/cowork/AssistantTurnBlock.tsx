@@ -637,6 +637,10 @@ const AssistantTurnBlock: React.FC<{
   // 一次失败常落两条错误消息（主进程带 errorDetail 的那条 + 引擎兜底/只有 error 的那条），
   // 对话流里原本两条各渲染一张卡片、文案还各不相同：2026-09-26 用户要求整组只在第一条的
   // 位置渲染一张卡片，组内其余消息不再重复（判词与详情都取整组收敛的结果）。
+  //
+  // `turnStart` 必须显式传：下面是**筛过的错误消息**，不含 user 消息，函数里倒找
+  // 不到轮次起点 —— 而定时任务专属文案（跟详情页对齐的那批）要先认出这是定时任务
+  // 轮次才套得上（2026-10-10）。
   const turnErrorDisplay = useMemo(() => {
     const errorMessages: CoworkMessage[] = [];
     for (const item of turn.assistantItems) {
@@ -644,8 +648,8 @@ const AssistantTurnBlock: React.FC<{
         errorMessages.push(item.message);
       }
     }
-    return resolveCoworkErrorGroupDisplay(errorMessages);
-  }, [turn.assistantItems]);
+    return resolveCoworkErrorGroupDisplay(errorMessages, { turnStart: turn.userMessage });
+  }, [turn.assistantItems, turn.userMessage]);
   // 「这一轮后来又跑成了」时，错误整组连普通系统气泡都不再渲染 —— 否则同一轮里
   // 先欠费失败、账号充值后继续跑出最终回复的定时任务，会同时显示错误卡片和成功
   // 回复，用户看到一轮「既失败又成功」并问「执行过程中为啥还有之前的报错信息？

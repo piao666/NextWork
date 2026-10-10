@@ -1114,12 +1114,22 @@ export const getTurnActivityFingerprint = (turn: ConversationTurn): string => {
 // ── Build pipeline ───────────────────────────────────────────────────────────
 
 /** app 在 run 一开始就写进会话的那条（只有裸提示词）。 */
-const isSurfacedCronPrompt = (message: CoworkMessage | undefined): boolean =>
+export const isSurfacedCronPrompt = (message: CoworkMessage | undefined): boolean =>
   message?.type === 'user' && message.metadata?.pendingScheduledTaskRun === true;
 
 /** 引擎跑完回灌的那条（带 `[cron:<id> <name>]` 包装、时间块和前言）。 */
-const isEngineCronRunPrompt = (message: CoworkMessage | undefined): boolean =>
+export const isEngineCronRunPrompt = (message: CoworkMessage | undefined): boolean =>
   message?.type === 'user' && typeof message.metadata?.openclawCronRunSessionKey === 'string';
+
+/**
+ * 这条消息是不是**定时任务那一轮**的起点。
+ *
+ * 判据与上面两条同源（故意不另写一份：字段哪天改名，这里跟着改就行）。
+ * 消费方是 coworkActiveError —— 定时任务那侧有一张专属报错表，对话侧要认出
+ * 轮次才套得上（2026-10-10）。
+ */
+export const isScheduledTaskTurnStart = (message: CoworkMessage | null | undefined): boolean =>
+  isSurfacedCronPrompt(message ?? undefined) || isEngineCronRunPrompt(message ?? undefined);
 
 /**
  * 相邻的「同一轮定时任务 run」user 消息去重（仅展示层，不改落库数据）。

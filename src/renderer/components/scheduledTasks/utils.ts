@@ -12,6 +12,7 @@ import type {
   ScheduledTaskDelivery,
   ScheduledTaskPayload,
 } from '../../../scheduledTask/types';
+import { replaceOpenClawBrandText } from '../../../shared/branding/openClawBrandText';
 import {
   imConversationDisplayName,
   ImPeerKind,
@@ -21,7 +22,6 @@ import {
 import { i18nService } from '../../services/i18n';
 import type { Model } from '../../store/slices/modelSlice';
 import { sanitizeUserVisibleBrandText } from '../../utils/brandSanitizer';
-import { replaceOpenClawBrandText } from '../../../shared/branding/openClawBrandText';
 import { resolveOpenClawModelRef } from '../../utils/openclawModelRef';
 
 const LOCAL_PROVIDER_PRECHECK_SKIPPED_RE = /local provider endpoint is not reachable/i;
@@ -52,29 +52,51 @@ const CRON_JOB_REMOVED_BY_OPERATOR_RE = /cron job removed by operator|Cancelled 
 // can strip it. Display-only.
 const CRON_TIME_CONTEXT_LINES_RE = /^(Current time:|Reference UTC:).*$/gm;
 
+/**
+ * 定时任务**专属**的报错归类 —— 只认「只有定时任务这条链路才会产生」的原因。
+ *
+ * 抽出来是为了让**对话侧**（coworkActiveError 的错误条与历史卡片）跟详情页说同一句话。
+ * 2026-10-10 用户反馈：定时任务跑挂了，对话里那条报错跟定时任务详情页的失败原因对不上。
+ * 差异就是这里这张表 —— 详情页先过它再过通用 `classifyErrorKey`，对话侧只过后者，
+ * 于是同一句引擎原文在两边落成两种说法（「暂无可用渠道，请检查连接」vs「任务执行出错，
+ * 请重试」这类）。方向由用户拍板：**以详情页为准**。
+ *
+ * 返回 i18n key；返回 null 表示这条报错不是定时任务特有的，调用方继续走通用链。
+ */
+export function resolveScheduledTaskOnlyErrorKey(raw: string): string | null {
+  if (CRON_DELIVERY_CHANNEL_REQUIRED_RE.test(raw)) {
+    return 'scheduledTasksDeliveryChannelRequired';
+  }
+  if (LEGACY_WORKSPACE_STATE_RE.test(raw)) {
+    return 'scheduledTasksLegacyWorkspaceData';
+  }
+  if (CRON_JOB_DISABLED_BY_OPERATOR_RE.test(raw)) {
+    return 'scheduledTasksRunCancelledJobPaused';
+  }
+  if (CRON_JOB_REMOVED_BY_OPERATOR_RE.test(raw)) {
+    return 'scheduledTasksRunCancelled';
+  }
+  if (LOCAL_PROVIDER_PRECHECK_SKIPPED_RE.test(raw)) {
+    return 'scheduledTasksLocalProviderRetrying';
+  }
+  if (isScheduledTaskModelUnavailableError(raw)) {
+    return 'scheduledTasksFormValidationModelUnavailable';
+  }
+  // 限流在定时任务里有自己的说法（`scheduledTasksModelTemporarilyUnavailable`），
+  // 与 cowork 通用限流文案不同 —— 定时任务没有「稍后手动重试」这个动作，文案要
+  // 落在「任务会在下个周期自己再跑」上。
+  if (classifyErrorKey(raw) === CoworkErrorI18nKey.RateLimit) {
+    return 'scheduledTasksModelTemporarilyUnavailable';
+  }
+  return null;
+}
+
 export function formatScheduledTaskLastError(lastError: string): string {
-  if (CRON_DELIVERY_CHANNEL_REQUIRED_RE.test(lastError)) {
-    return i18nService.t('scheduledTasksDeliveryChannelRequired');
-  }
-  if (LEGACY_WORKSPACE_STATE_RE.test(lastError)) {
-    return i18nService.t('scheduledTasksLegacyWorkspaceData');
-  }
-  if (CRON_JOB_DISABLED_BY_OPERATOR_RE.test(lastError)) {
-    return i18nService.t('scheduledTasksRunCancelledJobPaused');
-  }
-  if (CRON_JOB_REMOVED_BY_OPERATOR_RE.test(lastError)) {
-    return i18nService.t('scheduledTasksRunCancelled');
-  }
-  if (LOCAL_PROVIDER_PRECHECK_SKIPPED_RE.test(lastError)) {
-    return i18nService.t('scheduledTasksLocalProviderRetrying');
-  }
-  if (isScheduledTaskModelUnavailableError(lastError)) {
-    return i18nService.t('scheduledTasksFormValidationModelUnavailable');
+  const ownKey = resolveScheduledTaskOnlyErrorKey(lastError);
+  if (ownKey) {
+    return i18nService.t(ownKey);
   }
   const errorKey = classifyErrorKey(lastError);
-  if (errorKey === CoworkErrorI18nKey.RateLimit) {
-    return i18nService.t('scheduledTasksModelTemporarilyUnavailable');
-  }
   // 余额不足统一走企业版文案，与任务对话页（coworkErrorDisplay 的
   // translateCoworkErrorKey）说同一句。企业员工自己没有充值入口，「请充值后重试」
   // 对他不可执行 —— 2026-09-26 用户反馈：同一个余额不足，运行历史说「API 余额
