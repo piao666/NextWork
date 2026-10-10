@@ -33,21 +33,18 @@ interface ModelSelectorProps {
   /** Show a "default" option at the top of the dropdown (controlled mode only). */
   defaultLabel?: string;
   /**
-   * auto 开关行（复杂度路由）：渲染在下拉顶部、模型列表上方。on = auto（父层
-   * 需同时传 selectionDimmed：列表照旧是未选中的灰，但点一下就能手选、随即翻成
-   * 非 auto）；off = 手选模式。开关样式与数字员工/IM 机器人的 renderIMToggle 一致。
+   * auto 开关行（复杂度路由）：渲染在下拉顶部、模型列表上方。on = auto，off =
+   * 手选模式。开关样式与数字员工/IM 机器人的 renderIMToggle 一致。
    */
   autoSwitch?: { on: boolean; onToggle: () => void };
-  /** 禁用手选（定时任务会话）：列表项只可浏览、悬停查看，不可点选。 */
-  selectionDisabled?: boolean;
   /**
-   * 只置灰、不拦点击 —— auto 模式（2026-10-09 用户拍板）。
-   * 视觉与 selectionDisabled 一致（未选中态），但点一下就是手选，模式随即翻成非 auto。
-   * 两者必须分开：selectionDisabled 是真锁死（定时任务会话的模型由任务 payload 决定，
-   * 手选只写 session.model_override、对下一轮跑什么模型毫无影响，"能点就等于骗人"），
-   * 而 auto 只是"这轮还没手选过"，本来就该让人改主意。
+   * 禁用手选（定时任务会话）：列表项只可浏览、悬停查看，不可点选。理由是真锁死 ——
+   * 定时任务会话的模型由任务 payload 决定，手选只写 session.model_override、对下一轮
+   * 跑什么模型毫无影响，"能点就等于骗人"。
+   * 注意别再给 auto 模式加类似的置灰：2026-10-09 曾用 selectionDimmed 让 auto 下的
+   * 列表变灰，2026-10-10 用户拍板去掉 —— auto 只是"这轮还没手选过"，列表照常显示。
    */
-  selectionDimmed?: boolean;
+  selectionDisabled?: boolean;
   /**
    * 受控开合：传了就以它为准（内部 state 退居备用），不传 = 老行为，自己管自己。
    * 调用方（CoworkPromptInput）用它把下拉开合与自己的 UI 瞬态收口到一处。
@@ -270,7 +267,6 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   defaultLabel,
   autoSwitch,
   selectionDisabled = false,
-  selectionDimmed = false,
   open,
   onOpenChange,
   disabled = false,
@@ -855,11 +851,9 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
         className={`flex h-8 w-full items-center gap-2 px-2 py-1.5 text-left text-black transition-colors dark:text-claude-darkText ${
           selectionDisabled
             ? 'cursor-not-allowed opacity-50'
-            : selectionDimmed
-              ? 'cursor-pointer opacity-50'
-              : blocked
-              ? 'cursor-pointer opacity-60 hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-claude-darkSurfaceHover'
-              : 'hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-claude-darkSurfaceHover'
+            : blocked
+            ? 'cursor-pointer opacity-60 hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-claude-darkSurfaceHover'
+            : 'hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-claude-darkSurfaceHover'
         }`}
       >
         {renderModelIcon(model)}
@@ -955,11 +949,9 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
           className={`group flex h-8 w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors ${
             selectionDisabled
               ? 'cursor-not-allowed opacity-50'
-              : selectionDimmed
-                ? 'cursor-pointer opacity-50'
-                : restricted
-                ? 'cursor-pointer opacity-60 hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-claude-darkSurfaceHover'
-                : 'hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-claude-darkSurfaceHover'
+              : restricted
+              ? 'cursor-pointer opacity-60 hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-claude-darkSurfaceHover'
+              : 'hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-claude-darkSurfaceHover'
           }`}
         >
           {renderModelIcon(model)}

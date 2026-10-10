@@ -4709,11 +4709,11 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
           on: !manualModelMode,
           onToggle: handleToggleAutoModelMode,
         }}
-        // 定时任务会话真锁死（理由见上）；auto 模式只置灰、不锁 —— 2026-10-09 用户
-        // 拍板：auto 下也得能改主意。灰是"这轮还没手选过"的状态显示，不是禁止点击，
-        // 点下去 onChange 里的 setManualModelMode(true) 会把模式翻成非 auto。
+        // 定时任务会话真锁死（理由见上）。auto 模式不锁也不置灰 —— 2026-10-09 曾让
+        // auto 下的列表变灰，2026-10-10 用户拍板去掉：auto 只是"这轮还没手选过"，
+        // 不是禁止，列表照常显示，点下去 onChange 里的 setManualModelMode(true)
+        // 会把模式翻成非 auto。
         selectionDisabled={Boolean(scheduledTask)}
-        selectionDimmed={!scheduledTask && autoModeActive}
         onChange={async (nextModel, meta: ModelSelectorChangeMeta) => {
           // 不再按 busy 丢弃手选：丢弃会让"下拉能打开、点了模型却没反应"，
           // 与开关的静默 return 是同一类病。并发落库由下面的 requestId 顶替
