@@ -12182,17 +12182,48 @@ if (sessionAgentId !== 'main') {
             try {
               const coworkStore = getCoworkStore();
               const existing = coworkStore.getSession(options.sessionId);
-              // 短路条件刻意不看「状态是不是 error」：settle 把 running 抹成
+              // 短路有两个条件，都在下面（`status === 'error'` 只是**必要**条件，不是
+              // 判据本身）：① 尾部挂着一条可见错误 —— 这一轮的失败已经有人讲过了；
+              // ② 最近 5 条里有**同文案**的 system 错误 —— 理由见下面那段长注释。
+              // 光看 status 就把错误吞掉是不行的：settle 会把 running 抹成
               // completed、随后 loadSession 重整，store 里完全可能既没有可见错误、
-              // 又停在一个终态上（2026-09-27 用户实证）。只有尾部确实挂着一条可见
-              // 错误，才算这一轮的失败已经有人讲过了，不再重复落一条。
+              // 又停在一个终态上（2026-09-27 用户实证），那种必须把错误补落下来。
               const tailMessage = existing?.messages?.[existing.messages.length - 1];
               const tailIsVisibleError = Boolean(
                 tailMessage
                 && (tailMessage.metadata?.isError === true || tailMessage.metadata?.error),
               );
-              if (existing?.status === 'error' && tailIsVisibleError) return;
               const errorMessage = error instanceof Error ? error.message : String(error);
+              // ⚠️ 2026-10-10 实证（诊断包 b8c1ad37，1.0.1）：**只看尾条挡不住真正的对手**，
+              // 必须再比一次最近几条的文案。
+              //
+              // 对手是 handleChatError —— 它在「同文案的错误已经挂在那儿」时只
+              // updateMessage 补技术详情、**不新增**（去重见 openclawRuntimeAdapter
+              // 的 alreadySurfaced 分支），却照样走到结尾的 rejectTurn，于是这个 catch
+              // 必然被调到。而两次失败之间**总会插进一条 assistant 消息**（用户点重试 →
+              // 引擎先吐 thinking 流 → 又撞上限）：实机的排列是
+              //   seq 127 system 错误 #1 / 128 user 重试 / 129 assistant thinking / 130 …
+              // 尾条永远是那条 thinking，`tailIsVisibleError` 必然落空，于是白落一条。
+              //
+              // 白落这条的代价不止是多一行字：它手里只有 Error.message 一个字符串，
+              // **没有 stopReason、没有 errorDetail**，renderer 的错误条
+              //（resolveActiveCoworkError）因此永远认不出它 —— 用户看到的是对话里
+              // 裸露一段报错文字、底部再补一行「任务执行失败」，而真正的错误条还停在
+              // 上一轮的判词上。这就是用户报的「点了重试，底下出现两个报错信息」。
+              //
+              // 口径与另外两个错误出口对齐（surfaceCronRunFailureMessage 与
+              // handleChatError 都是「最近 5 条里找同文案的 system 行」，两处注释都在讲
+              // 这个教训）：**比 content，不比「有没有错误」**。只看有没有错误会把
+              //「旧错误条还挂着时、新一轮用另一个原因失败」误吞成静默 —— 那不是去重，
+              // 是漏报。
+              if (existing?.status === 'error') {
+                if (tailIsVisibleError) return;
+                const duplicateError = coworkStore
+                  .getRecentSessionMessages(options.sessionId, 5)
+                  .some(message => message.type === 'system'
+                    && message.content.trim() === errorMessage.trim());
+                if (duplicateError) return;
+              }
               // 状态先落定，消息再补。状态是错误条与 settle 的唯一判据：只要它是
               // error，这一轮就不会被写成 completed；万一 addMessage 失败，也只是
               // 少一条文字，不能让会话又回到 running 被抹掉。

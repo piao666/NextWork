@@ -54,13 +54,16 @@ test('没传 onContinue 时照旧只有「重试」，两个新按钮都不出�
 
 /**
  * 上面两条各自只测了半条链路（判据层 / 组件层），这条把两半接起来 —— 而且刻意
- * **照抄 CoworkSessionDetail 渲染错误条的那段 JSX**（含 outputLimitStopped 的三元
- * 分支），所以它红就意味着真机上那条错误条也出了问题，不是测试自己的构造有别。
+ * **照抄 CoworkSessionDetail 渲染错误条的那段 JSX**（含 outputLimitStopped /
+ * outputLimitNoSpace 的三元分支），所以它红就意味着真机上那条错误条也出了问题，
+ * 不是测试自己的构造有别。
  *
  * 覆盖的是 2026-10-10 那次改动的完整意图：stopReason=length 的一轮，用户看到的
  * 应该是「模型单次回复达到了输出长度上限…」+「继续 / 新建对话」，而**不是**「重试」。
  * 顺带钉住一个当天才修掉的坑：这条错误消息此前会被 hasNamedCause 判成「引擎说不出
  * 原因」整组吞掉，错误条根本不弹（详见 coworkActiveError 的 hasNamedCause）。
+ *
+ * 同一天晚些时候补的上下文写满那条形态见下一组用例。
  */
 test('输出上限：从转录消息一路到错误条，文案与「继续 / 新建对话」一次到位', () => {
   const outputLimitCopy = '模型单次回复达到了输出长度上限，任务没有完成。点「继续」让它接着写。';
@@ -93,9 +96,11 @@ test('输出上限：从转录消息一路到错误条，文案与「继续 / �
       title={activeError?.title ?? ''}
       detailLine={activeError?.detailLine}
       detailText={activeError?.detailText}
-      {...(activeError?.outputLimitStopped
-        ? { onContinue: () => {}, onNewChat: () => {} }
-        : { onRetry: () => {}, retryDisabled: !activeError?.retryPrompt })}
+      {...(activeError?.outputLimitNoSpace
+        ? { onNewChat: () => {} }
+        : activeError?.outputLimitStopped
+          ? { onContinue: () => {}, onNewChat: () => {} }
+          : { onRetry: () => {}, retryDisabled: !activeError?.retryPrompt })}
     />,
   );
 
@@ -106,4 +111,74 @@ test('输出上限：从转录消息一路到错误条，文案与「继续 / �
   expect(html).toContain(i18nService.t('coworkOutputLimitNewChat'));
   // 重试不该出现 —— 这一轮的重点就是它
   expect(html).not.toContain(i18nService.t('retry'));
+});
+
+// ── 上下文窗口写满：只给「新建对话」，不给「继续」 ────────────────────────────
+//
+// 同样是 stopReason=length，但引擎这一轮**一个字都没吐出来**（原文
+// "Agent couldn't generate a response."）。真身是上下文把窗口撑满、输出额度被夹到
+// 1 个 token（诊断包 b8c1ad37：estimatedInput=200670 / effectiveContext=200000 →
+// clamp_max_tokens output=1），点「继续」发出去的还是那份上下文，必然原地再撞一次。
+// 所以这一形态**故意不给「继续」**：给了就是一个点了没用的按钮。
+
+test('上下文写满：只传 onNewChat 时「新建对话」升为主按钮，没有「继续」', () => {
+  const html = renderToStaticMarkup(
+    <CoworkModelErrorNotice title="这次对话的内容已经超出模型能处理的长度" onNewChat={() => {}} />,
+  );
+
+  expect(html).toContain(i18nService.t('coworkOutputLimitNewChat'));
+  expect(html).not.toContain(`>${i18nService.t('coworkOutputLimitContinue')}<`);
+  expect(html).not.toContain(`>${i18nService.t('retry')}<`);
+  // 主按钮样式：红底白字。次按钮那套描边（#E3C9C9）不能出现 —— 它是唯一出路，
+  // 不该被降级成次要动作。
+  expect(html).toContain('#8F5858');
+  expect(html).not.toContain('#E3C9C9');
+});
+
+test('上下文写满：从转录消息一路到错误条，只有一个「新建对话」', () => {
+  const noSpaceCopy =
+    '这次对话的内容已经超出模型能处理的长度，模型没有空间生成回复。请新建对话继续。';
+  const messages: CoworkMessage[] = [
+    { id: 'u1', type: 'user', content: '需要', timestamp: 1 },
+    {
+      id: 'e1',
+      type: 'system',
+      content: noSpaceCopy,
+      timestamp: 2,
+      // 诊断包 b8c1ad37 第 126 条的原始 metadata：stopReason=length 加一句
+      // 引擎原文，一个字都没提到上下文 —— 判据全靠这两项。
+      metadata: {
+        error: noSpaceCopy,
+        errorDetail: {
+          model: 'deepseek-v4-pro-0813',
+          stopReason: 'length',
+          rawErrorMessage: "⚠️ Agent couldn't generate a response. Please try again.",
+        },
+      },
+    },
+  ];
+
+  const activeError = resolveActiveCoworkError(messages);
+  expect(activeError).not.toBeNull();
+  expect(activeError?.outputLimitNoSpace).toBe(true);
+
+  const html = renderToStaticMarkup(
+    <CoworkModelErrorNotice
+      title={activeError?.title ?? ''}
+      detailLine={activeError?.detailLine}
+      detailText={activeError?.detailText}
+      {...(activeError?.outputLimitNoSpace
+        ? { onNewChat: () => {} }
+        : activeError?.outputLimitStopped
+          ? { onContinue: () => {}, onNewChat: () => {} }
+          : { onRetry: () => {}, retryDisabled: !activeError?.retryPrompt })}
+    />,
+  );
+
+  expect(html).toContain('这次对话的内容已经超出模型能处理的长度');
+  expect(html).toContain(i18nService.t('coworkOutputLimitNewChat'));
+  // 「继续」按钮不能出现。判据要卡在标签之间（`>继续<`），不能拿裸词比 ——
+  // 标题正文「…请新建对话继续。」本身就带「继续」两个字。
+  expect(html).not.toContain(`>${i18nService.t('coworkOutputLimitContinue')}<`);
+  expect(html).not.toContain(`>${i18nService.t('retry')}<`);
 });

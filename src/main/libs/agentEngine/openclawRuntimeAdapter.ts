@@ -2183,8 +2183,16 @@ export const isIncompleteStopReason = (stopReason: string | undefined): boolean 
 export function resolveOpenClawOutputLimitErrorMessage(
   stopReason: string | undefined,
   modelSource: CoworkErrorModelSource | undefined,
+  /**
+   * 这一轮**一个字都没吐出来**（引擎原文 "Agent couldn't generate a response."
+   * 归类为 ModelNoVisibleReply）。真身是上下文窗口被写满、输出额度被夹到 1 个
+   * token，而不是「模型话太多写不完」—— 处置完全不同（新建对话 vs 继续），
+   * 所以在这里分叉。判据与理由见 main/i18n.ts 的 coworkErrorOutputLimitNoSpace。
+   */
+  options?: { noVisibleReply?: boolean },
 ): string | null {
   if (!isIncompleteStopReason(stopReason)) return null;
+  if (options?.noVisibleReply) return t('coworkErrorOutputLimitNoSpace');
   return modelSource && modelSource !== CoworkErrorModelSource.LobsterAIPlan
     ? t('coworkErrorOutputLimitReachedWithSettings')
     : t('coworkErrorOutputLimitReached');
@@ -15188,9 +15196,17 @@ this.logAssistantModelLabel(
     //      max tokens」会把用户带偏。
     //   ③ 替换文案后把 detail.rawErrorMessage 归一为真正的 payload 原文，
     //      技术详情里仍能看到引擎原话。
+    //
+    // 2026-10-10 起，替换出来的文案本身按**引擎原文**再分一次叉：原文归类成
+    // ModelNoVisibleReply（"Agent couldn't generate a response."）说明这一轮一个字
+    // 都没吐出来 —— 那是上下文窗口写满、输出额度被夹到 1，处置是「新建对话」而不是
+    // 「继续」。判定收在 resolveOpenClawOutputLimitErrorMessage 内部，这里只负责把
+    // 引擎原文递过去。
     // A tool-loop veto has already replaced the copy; its detail carries the veto reason.
     const outputLimitMessage = resolved.detailRawErrorMessage === rawErrorMessage && !resolvedError.enterpriseQuotaError
-      ? resolveOpenClawOutputLimitErrorMessage(errorMetadata.stopReason, errorDetail?.modelSource)
+      ? resolveOpenClawOutputLimitErrorMessage(errorMetadata.stopReason, errorDetail?.modelSource, {
+          noVisibleReply: classifyErrorKey(rawErrorMessage) === CoworkErrorI18nKey.ModelNoVisibleReply,
+        })
       : null;
     if (outputLimitMessage) {
       errorMessage = outputLimitMessage;

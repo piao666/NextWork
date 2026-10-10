@@ -243,8 +243,9 @@ browserCredentialApprovalHeader: '保存的登录信息',
     //   ① **书面、精简**。用户原话「不要口语化」「不要说一些奇怪的话」——
     //      「一气写下不完」「老是这样」这种像同事聊天的写法已被否掉。首句沿用
     //      原本那句判词，后面只留动作，不再解释、不再举例。
-    //   ② 别说成「对话长度过大」—— 那是上下文窗口的事（输入侧，归「压缩上下文」
-    //      按钮管），跟这里的输出侧额度是两码事，指错了用户会跑去开新对话。
+    //   ② 这两条别说成「对话长度过大」—— 它们说的是**模型还有输出额度、只是一次
+    //      写不完**，指去开新对话会把已经做好的部分全丢掉。上下文窗口被写满那种
+    //      是**第三种形态**，文案另立（见下面 coworkErrorOutputLimitNoSpace）。
     //   ③ 处置指向错误条上的按钮（「继续 / 新建对话」，见 renderer 的
     //      coworkActiveError.outputLimitStopped），不让用户自己去输入框打「继续」。
     //   ④ 不再提「分几次做」「分批写入文件、用脚本生成大段数据」—— 反复撞上限时
@@ -253,6 +254,25 @@ browserCredentialApprovalHeader: '保存的登录信息',
       '模型单次回复达到了输出长度上限，任务没有完成。点「继续」让它接着写。',
     coworkErrorOutputLimitReachedWithSettings:
       '模型单次回复达到了输出长度上限，任务没有完成。点「继续」让它接着写，或在模型设置里调大「最大输出 Token」。',
+    // 输出长度上限的**第三种形态**（2026-10-10，诊断包 b8c1ad37 实证）：引擎给
+    // stopReason=length，但这一轮**一个字都没吐出来** —— 它的原文是
+    // "Agent couldn't generate a response."，正是引擎 reasoning-only retries
+    // exhausted 那条出口（见 openclaw 的 terminal-resolution.ts）。
+    //
+    // 它的真实成因不是「模型话太多、一次写不完」，而是**上下文窗口已经写满**：
+    // 同一时刻的引擎日志是
+    //   `[completions] clamp_max_tokens … requested=32768 output=1
+    //    effectiveContext=200000 estimatedInput=200670`
+    // —— 输入顶穿了窗口，输出额度被夹到 **1 个 token**，模型吐一个 reasoning
+    // token 就撞 length；引擎重试两次仍没有可见输出，才判 incomplete turn。
+    //
+    // 所以这条**绝不能复用上面两条**（它们都指向「继续」）：点「继续」发出去的
+    // 还是那 200k 上下文，还是被夹到 1，用户会原地撞墙撞到放弃。正解是新建对话。
+    //
+    // 判据只看引擎证据：stopReason=length **且**引擎原文归类为 ModelNoVisibleReply
+    //（见 resolveOpenClawOutputLimitErrorMessage 的第三参数）。
+    coworkErrorOutputLimitNoSpace:
+      '这次对话的内容已经超出模型能处理的长度，模型没有空间生成回复。请新建对话继续。',
     coworkBtwDisconnected: 'AI 引擎连接中断，顺便问问未能完成。',
     coworkBtwTimeout: '顺便问问等待回答超时，请重试。',
     coworkBtwInvalidResult: 'AI 引擎返回了无效的顺便问问结果。',
@@ -733,6 +753,12 @@ browserCredentialApprovalHeader: 'Saved login',
       'The model hit its output length limit before finishing this task. Click Continue to let it resume.',
     coworkErrorOutputLimitReachedWithSettings:
       'The model hit its output length limit before finishing this task. Click Continue to let it resume, or raise Max Output Tokens in the model settings.',
+    // Third shape of the same stop reason — the context window is what ran out, so
+    // there is no room to generate anything at all (full reasoning on the zh entry
+    // above). These two must not point at Continue: resending just re-sends the
+    // same oversized context and hits the same wall.
+    coworkErrorOutputLimitNoSpace:
+      'This conversation has grown beyond the length the model can handle, leaving no room for a reply. Start a new chat to continue.',
     coworkBtwDisconnected: 'The AI engine disconnected before the BTW side question completed.',
     coworkBtwTimeout: 'The BTW side question timed out. Please try again.',
     coworkBtwInvalidResult: 'The AI engine returned an invalid BTW side-question result.',

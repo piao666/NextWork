@@ -51,8 +51,12 @@ interface CoworkModelErrorNoticeProps {
    */
   onContinue?: () => void;
   /**
-   * 「新建对话」按钮的点击入口，只在传了 onContinue 时才有意义。不传就不渲染
-   * 这个次按钮（「继续」仍是主按钮）。
+   * 「新建对话」按钮的点击入口。两种用法：
+   *   - 配着 onContinue 一起传 → 次级描边按钮，排在「继续」左边（输出长度上限
+   *     的「写不完」形态，两条路都留着）；
+   *   - **单独传**（不传 onContinue）→ 变成唯一的主按钮（上下文窗口写满那种形态，
+   *     「继续」点了只会原地撞墙，所以干脆不给）。
+   * 不传就整个按钮不存在。
    */
   onNewChat?: () => void;
   /** 「继续」按钮置灰。同上：错误条能显示就说明这一轮已落终态，别拿会话忙闲置灰。 */
@@ -234,6 +238,19 @@ const CoworkModelErrorNotice: React.FC<CoworkModelErrorNoticeProps> = ({
               {i18nService.t('coworkOutputLimitContinue')}
             </button>
           </div>
+        ) : onNewChat ? (
+          // 上下文窗口写满（coworkActiveError.outputLimitNoSpace）：这一轮引擎一个
+          // 字都没吐出来，点「继续」发出去的还是那份顶穿窗口的上下文、输出额度照样
+          // 被夹到 1 个 token，用户会原地撞墙。所以这里**不给「继续」**，只留唯一的
+          // 出路，并把它升为主按钮。
+          <button
+            type="button"
+            onClick={onNewChat}
+            className="ml-auto flex shrink-0 items-center justify-center text-white"
+            style={ERROR_NOTICE_PRIMARY_BUTTON_STYLE}
+          >
+            {i18nService.t('coworkOutputLimitNewChat')}
+          </button>
         ) : onRetry ? (
           <button
             type="button"

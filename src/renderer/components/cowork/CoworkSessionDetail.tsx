@@ -6519,20 +6519,26 @@ if (isAgentBrowserPreviewTabOpen) {
               // 输出长度上限换成「继续 / 新建对话」—— 这是「错误条永远都是重试」
               // （2026-10-08 拍板）的唯一定点例外，判定见 outputLimitStopped。
               // 其余错误照旧「重试」。
-              {...(activeError.outputLimitStopped
-                ? {
-                  onContinue: handleContinueAfterOutputLimit,
-                  onNewChat,
-                }
-                : {
-                  onRetry: handleRetryActiveError,
-                  // 判据与 handleRetryActiveError 同源：错误条可见就说明这一轮已经终态，
-                  // 此时 isSessionBusy 只可能是残留位（终态事件没送到 renderer）。拿它
-                  // 置灰等于把重试入口直接藏掉 —— 用户看到的就是「一直卡死」。
-                  // 唯一会置灰的情况：尾部的错误前面没有可重发的 user 消息
-                  //（`retryPrompt` 为空），重试没有载荷可发。
-                  retryDisabled: !activeError.retryPrompt,
-                })}
+              //
+              // 其中「上下文窗口写满」那种形态（outputLimitNoSpace，引擎一个字都没
+              // 吐出来）只给「新建对话」一个按钮：点「继续」发出去的还是那份顶穿
+              // 窗口的上下文，必然原地再撞一次，见 coworkActiveError 的判定注释。
+              {...(activeError.outputLimitNoSpace
+                ? { onNewChat }
+                : activeError.outputLimitStopped
+                  ? {
+                    onContinue: handleContinueAfterOutputLimit,
+                    onNewChat,
+                  }
+                  : {
+                    onRetry: handleRetryActiveError,
+                    // 判据与 handleRetryActiveError 同源：错误条可见就说明这一轮已经终态，
+                    // 此时 isSessionBusy 只可能是残留位（终态事件没送到 renderer）。拿它
+                    // 置灰等于把重试入口直接藏掉 —— 用户看到的就是「一直卡死」。
+                    // 唯一会置灰的情况：尾部的错误前面没有可重发的 user 消息
+                    //（`retryPrompt` 为空），重试没有载荷可发。
+                    retryDisabled: !activeError.retryPrompt,
+                  })}
             />
           ) : null}
           {/* 系统交互槽位：引擎停下来等回答的三类交互（提问 / 执行权限 / 计划确认）
