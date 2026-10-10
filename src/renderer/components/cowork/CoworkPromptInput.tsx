@@ -1407,6 +1407,11 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       'debug',
       `[ModelModeTrace] resolved=${resolved} sessionId=${sessionId || '(none)'}`
       + ` loaded=${sessionLoaded} stored=${readSessionModelMode(sessionId) ?? '(none)'}`
+      // 没有 sessionId 时判定读的是首页上下文（HOME_CONTEXT_KEY）那两枚记录，而
+      // `stored=` 打的是**当前会话**的记录，空会话恒为 '(none)' —— 首页记录看不见，
+      // 定位「点新建对话回空白页却判成手选」时缺的就是这两个字段（2026-10-10 起补）。
+      + ` homeMode=${readSessionModelMode(HOME_CONTEXT_KEY) ?? '(none)'}`
+      + ` homeModel=${readSessionManualModel(HOME_CONTEXT_KEY) ?? '(none)'}`
       + ` override=${sessionModelOverride === undefined ? '(undefined)' : (sessionModelOverride || '(empty)')}`
       + ` agentDefault=${agentDefaultModelRef || '(none)'} appPicked=${hasEverPickedManually()}`,
     );
@@ -1550,6 +1555,24 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     }
     return null;
   }, [sessionModelOverride, manualModelMode, currentSession, sessionId, availableModels]);
+  // 首页（新建对话上下文）手选态的胶囊取值：先读首页手选存档，解析不出来才回落
+  // agent 默认模型。回落那一半正是用户报的「新建对话显示 qwen3.6-flash」的形状
+  // （存档还在但为空/解析不了），所以只在这条异常支路留痕 —— 复现时一眼看出是
+  // "模式判成手选"还是"手选存档取不到值"（2026-10-10 起加，先取证后改）。
+  const homeArchivedModel = !sessionId && manualModelMode
+    ? (readSessionManualModel(HOME_CONTEXT_KEY) ?? '')
+    : '';
+  const homeResolvedModel = homeArchivedModel
+    ? resolveOpenClawModelRef(homeArchivedModel, availableModels)
+    : null;
+  if (!sessionId && manualModelMode && (!homeArchivedModel || !homeResolvedModel)) {
+    logPromptModelSelection(
+      'debug',
+      `[ModelModeTrace] home pill fallback: archived=${homeArchivedModel || '(empty)'}`
+      + ` resolved=${homeResolvedModel?.id ?? '(unresolved)'}`
+      + ` → falls back to agent default ${currentAgentSelectedModel?.id ?? '(none)'}`,
+    );
+  }
   const effectiveSelectedModel = resolveEffectiveModel({
     sessionId,
     sessionOverrideModel,
@@ -1565,10 +1588,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     // 只在 manual 态下替换：auto 态显示的是 "auto" 字样，这个值只供能力判定用，
     // 不该被一份可能过期的存档影响。
     globalSelectedModel: !sessionId && manualModelMode
-      ? (resolveOpenClawModelRef(
-        readSessionManualModel(HOME_CONTEXT_KEY) ?? '',
-        availableModels,
-      ) ?? currentAgentSelectedModel)
+      ? (homeResolvedModel ?? currentAgentSelectedModel)
       : currentAgentSelectedModel,
   });
   const effectiveModelIsAvailable = useMemo(() => (

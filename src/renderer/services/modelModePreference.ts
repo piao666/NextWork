@@ -378,12 +378,17 @@ export function forgetSessionModelMode(sessionId?: string | null): void {
   if (!sid) return;
   const map = readSessionPreferenceMap();
   if (sid in map) {
+    // 留痕：这条原先不打日志，于是"首页记录是什么时候被清的"在日志里完全看不见，
+    // 排查「点新建对话回空白页、胶囊还显示上一个模型」时缺的就是这一环
+    // （2026-10-10 用户报障，先取证后改）。
+    logModeStore(`forget ${sid} mode=${map[sid]}`);
     delete map[sid];
     writeSessionPreferenceMap(map);
   }
   // 手选模型的存档跟着会话一起消失，两枚键的口径必须一致。
   const manualMap = readSessionManualModelMap();
   if (sid in manualMap) {
+    logModeStore(`forget ${sid} manual model=${manualMap[sid]}`);
     delete manualMap[sid];
     writeSessionManualModelMap(manualMap);
   }
