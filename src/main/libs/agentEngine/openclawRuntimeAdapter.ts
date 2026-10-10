@@ -11218,12 +11218,38 @@ this.logAssistantModelLabel(
         this.holdSelfHealingCronFailure(sessionId, runError, payload);
         return;
       }
+      // 「操作者亲手把任务停用了」不是失败 —— 见
+      // CoworkErrorI18nKey.CronRunDisabledByOperator。引擎中止这一轮只是停用动作的
+      // 副作用，所以静默结算：不落错误消息、不置 error。用户刚点了停用开关，落一条
+      // 「模型请求失败。可以点『重试』」既误导（重试什么？任务已经停了）又和模型
+      // 毫无关系。2026-10-10 客户诊断包 b5cf3031 实机。
+      if (this.isOperatorStoppedCronRunError(runError)) {
+        this.settleCronTurnForRun(sessionId, sessionKey);
+        if (session.status !== 'idle') {
+          this.store.updateSession(sessionId, { status: 'idle' });
+        }
+        this.notifySessionsChanged(sessionId);
+        console.log(
+          '[CronRunStatus] operator disabled the cron job mid-run; settling the session silently.',
+          `Session ${sessionId}.`,
+          `Job ${typeof payload.jobId === 'string' ? payload.jobId : '(unknown)'}.`,
+          `Status ${session.status} -> idle.`,
+        );
+        return;
+      }
       if (session.status !== 'error') {
         this.store.updateSession(sessionId, { status: 'error' });
         this.emitSessionStatus(sessionId, 'error');
       }
       this.surfaceCronRunFailureMessage(sessionId, runError, payload);
       this.notifySessionsChanged(sessionId);
+      // 这一轮也必须在这里收尾 —— 上面那段注释假设的「有 turn 的失败由 lifecycle
+      // phase=error 兜底」对 cron 注入的轮**不成立**：引擎把 run 挂在 cron 私有
+      // sessionKey 上，abort 后的 state 事件只报那个 key，客户端挂在 IM 会话上的
+      // turn 收不到任何终态，它的 timeout watchdog 会在 3630s 后补一条假「任务
+      // 超时」（2026-10-10 16:46:01 实机，messages.jsonl seq=443）。详见
+      // settleCronTurnForRun 的注释。
+      this.settleCronTurnForRun(sessionId, sessionKey);
       return;
     }
 
@@ -11245,9 +11271,16 @@ this.logAssistantModelLabel(
    * 消息（见 coworkActiveError 的文件头注释），没有这条消息，一次「准备阶段就被
    * 拒」的失败在会话里只剩开头那条任务提示词，用户看到的是「任务失败了但报错呢」。
    *
-   * 只管从没建立过 turn 的失败：有 turn 的失败由 lifecycle phase=error 的兜底写
-   * （那条路径会落状态 + 错误消息 + abort），这里若也写就会同一次失败出两条报错
-   * （2026-09-27 已修过一次「同一次失败只出一条报错」，不能再倒退）。
+   * 只管**错误消息**这一件事：置状态 / abort / turn 收尾都由 markCronSessionFinished
+   * 的失败分支负责（turn 收尾见 settleCronTurnForRun）。这里若也置状态就是重复。
+   *
+   * ⚠️ 本条注释原先（2026-09-27）写的是「只管从没建立过 turn 的失败：有 turn 的失败
+   * 由 lifecycle phase=error 的兜底写」—— **那个前提对 cron 注入的轮不成立**，
+   * 2026-10-10 实机证伪：引擎把 run 挂在 cron 私有 sessionKey
+   * （`agent:main:cron:<jobId>:run:<runId>`）上，lifecycle / chat 终态只报那个 key，
+   * 客户端挂在 IM 会话上的 turn 一个都收不到。所以「有 turn 的失败」同样会走到这里，
+   * 同一次失败出两条报错的防线只剩下面按**归类文案**做的去重（alreadySurfaced）。
+   * 那段去重本身仍然有效，别因为前提变了就删掉。
    *
    * @param sessionId 本地会话 id，由 markCronSessionFinished 解析好后传入（已确认
    *   该会话存在）。错误消息写进这个会话。
@@ -11343,6 +11376,73 @@ this.logAssistantModelLabel(
     const key = classifyErrorKey(rawError);
     return key === CoworkErrorI18nKey.RuntimeReloaded
       || key === CoworkErrorI18nKey.AuthMissing;
+  }
+
+  /**
+   * 这类 cron 失败是不是「操作者在界面上把任务停用了」。
+   *
+   * 判据取**归类结果**（同 isSelfHealingCronRunError 的理由）：引擎原文
+   * `Cron job disabled by operator.` 的措辞归 coworkErrorClassify 的 ERROR_RULES 管，
+   * 规则集中在那边，别在这里匹配原文。
+   *
+   * 处置和其它 cron 失败**相反** —— 它不该报错，该静默结算。2026-10-10 客户诊断包
+   * b5cf3031 实机：15:45:42.472 界面埋点 `lobsterai_scheduled_task_action` →
+   * 15:45:42.531 `[ws] ⇄ res ✓ cron.update`(enabled:false) → 在跑的 run 被引擎中止，
+   * cron 终态给出这句话。旧行为把它归成「模型请求失败，可以点『重试』」落进会话
+   * （messages.jsonl seq=442），用户刚亲手停的任务被告知去重试。
+   */
+  private isOperatorStoppedCronRunError(rawError: string): boolean {
+    return classifyErrorKey(rawError) === CoworkErrorI18nKey.CronRunDisabledByOperator;
+  }
+
+  /**
+   * 收尾一次 cron run 在客户端留下的 turn（清 timeout watchdog）。
+   *
+   * 为什么 cron 的失败路径必须自己收尾，不能指望 lifecycle 兜底：
+   * turn 的 sessionKey **就是**引擎给这次 run 的 cron 私有 sessionKey
+   * （`agent:main:cron:<jobId>:run:<runId>` —— 见建 turn 时的
+   * `[Debug:ensureActiveTurn] creating turn` 日志，2026-10-10 15:45:31.159），
+   * 而这个 run 的 state / chat 事件引擎也只报给那个 key。客户端挂在 IM 会话上的
+   * turn 因此收不到任何终态，两条兜底都等不到：
+   *   - `handleChatEvent` 按 sessionId 找 turn，cron 的 chat 事件根本不发这个 id；
+   *   - lifecycle phase=error 同理。
+   * 不清它，`startTurnTimeoutWatchdog` 会原地等满
+   * `agentTimeoutSeconds + CLIENT_TIMEOUT_GRACE_MS`（默认 3600s + 30s = 60.5 分钟）
+   * 后误判「网关没发 abort」，补一条假的「任务超时」。
+   *
+   * 现场（2026-10-10 客户诊断包 b5cf3031）：15:45:42 操作者停用任务中止了 run
+   * `fa5d5fe2`，客户端 turn 留在 activeTurns 里，16:46:01.167 watchdog 收到
+   * `[AbortDiag] client-side timeout watchdog fired … elapsed=3630.0s … gateway did
+   * not deliver abort event`，用户在场外一小时后又收到一条假超时
+   * （messages.jsonl seq=443，metadata.isTimeout=true）。
+   *
+   * 判据用 **cacheKey**（`cron:<jobId>`，同一个 job 的身份），**不能**比 sessionKey 相等：
+   * 引擎对同一个 job 同时用两种写法广播事件（见 openclawCronSessionKey.ts 的注释）——
+   * finish/settle 路径给的是**不带 run** 的 `cron:<jobId>` / `agent:<id>:cron:<jobId>`，
+   * 而客户端 turn 的 sessionKey 来自 agent 事件流，是**带 run** 的
+   * `agent:<id>:cron:<jobId>:run:<runId>`。直接比 sessionKey 两边永远不相等，这条修复
+   * 会静默失效（2026-10-10 第一版就是这么写错的）。cacheKey 剥掉 agentId 与 runId、
+   * 只留 jobId，两种写法才对得上。
+   *
+   * 判据本身不能省：`cleanupSessionTurn` 是**无条件** `activeTurns.delete(sessionId)`
+   * 的（见其实现末尾），不比一下会把用户在这个会话里新起的那一轮也删掉。非 cron 轮
+   * （`agent:main:lobsterai:<id>`）解析不出 cronKey，天然被挡在外面。
+   *
+   * 清完之后如果 lifecycle / chat 事件**还是**到了，是安全的降级（不是竞态）：
+   * `handleChatEvent` 打 `no active turn` 直接丢，lifecycle phase=error 的兜底拿不到
+   * turn 直接 return，phase=end 全程走可选链。handleChatAborted 早就在做同一件事
+   * （它清完 turn 之后同样要面对迟到的终态），先例见其实现。
+   */
+  private settleCronTurnForRun(sessionId: string, sessionKey: string): void {
+    const activeTurn = this.activeTurns.get(sessionId);
+    if (!activeTurn) return;
+    const turnCronKey = parseOpenClawCronSessionKey(activeTurn.sessionKey);
+    const runCronKey = parseOpenClawCronSessionKey(sessionKey);
+    if (!turnCronKey || !runCronKey || turnCronKey.cacheKey !== runCronKey.cacheKey) return;
+    this.cleanupSessionTurn(sessionId);
+    // resolveTurn 对引擎事件建起来的 cron 轮通常是 no-op（它不在 pendingTurns 里），
+    // 但万一有哪条路径 await 了这一轮，这里负责把它放行。函数本身幂等。
+    this.resolveTurn(sessionId);
   }
 
   /**

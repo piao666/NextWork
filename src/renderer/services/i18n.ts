@@ -2254,13 +2254,38 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // 别顺手把「自动重试」这半句改没。
     coworkErrorRuntimeReloaded: '刚更新了配置或插件，AI 引擎重启了一下，这一轮被中断。稍后会自动重试，无需操作。',
     coworkErrorCronRunInterruptedByRestart: '应用重启导致这次任务被中断，没有产生结果。重新运行一次即可。',
-    // 输出长度上限错误条上的两个按钮，以及「继续」在会话里补发的那条 user 消息
-    //（2026-10-10）。这一种错误的出口不是「重发上一条用户消息」，而是「接着做」或
-    //「换个上下文重来」，判定与理由见 coworkActiveError.outputLimitStopped。
+    // 兜底文案：cron 路径上不渲染（markCronSessionFinished 认出这个 key 后静默结算，
+    // 用户主动停的任务不该弹错误条），这里只是防止同一次失败从别的出口透出。
+    coworkErrorCronRunDisabledByOperator: '任务已被停用，本轮运行已中止。',
+    // 输出长度上限的**交互提醒卡片**上的按钮与文案（2026-10-10）。这一种的出口不是
+    //「重发上一条用户消息」，而是「接着做」或「换个上下文重来」，判定与理由见
+    // coworkActiveError 的 outputLimitStopped / outputLimitNoSpace。
+    //
+    // 前三个 key 名字里的 outputLimit 是历史遗留：它们原本长在错误条上，当天随着
+    //「这一种不是报错」一起搬出了错误条。现在这几种形态复用**提问卡片**（题面 + 选项）
+    // 呈现，拼装逻辑见 renderer/components/cowork/outputLimitPrompt.ts。
     // continuePrompt 会作为一条 user 消息出现在对话流里，所以必须跟界面语言走。
     coworkOutputLimitContinue: '继续',
     coworkOutputLimitNewChat: '新建对话',
     coworkOutputLimitContinuePrompt: '继续',
+    // 上下文写满（outputLimitNoSpace）那张卡片的专属文案。措辞刻意全中性：不用
+    //「错误」「失败」「超出」这类判词，也不写「已达上限」—— 它是一个可以就地处理的
+    // 岔路口，不是一次报错。第二句负责打消「我的成果会不会没了」这个真实顾虑
+    //（压缩只动过程记录，不动结论与产出）。
+    coworkContextOverflowCardTitle: '这次对话的内容已经很长了',
+    coworkContextOverflowCardDescription:
+      '先整理一下前面的过程记录，就能接着往下做。整理只压缩过程记录，你的结论和产出不会丢。',
+    coworkContextOverflowCompactAndContinue: '压缩并继续',
+    // 同一种提醒的**第二形态**（outputLimitStopped）：输出额度够、但这一轮一次写不完。
+    // 它跟上下文写满的处置不同 —— 不用整理，接着写就行，所以标题与说明各写一套。
+    coworkReplyTruncatedCardTitle: '这次回复还没写完',
+    coworkReplyTruncatedCardDescription: '接着往下写就行，已经做好的部分不会丢。',
+    // 三个选项各自的小字说明（挂在对提问卡片复用出来的那份 options 上，见
+    // renderer/components/cowork/outputLimitPrompt.ts）。前两条对应两个形态的主出路，
+    // 措辞要与那个形态的处置一致：写满要先整理，没写完直接续。
+    coworkContextOverflowCompactHint: '先把前面的过程记录收拢一下，同一句话才有意义。',
+    coworkOutputLimitContinueHint: '从中断的地方接着做，已经做好的部分不会重跑。',
+    coworkOutputLimitNewChatHint: '这次对话留在侧边栏，另开一个新对话重新开始。',
     coworkErrorTechnicalDetails: '技术详情',
     coworkErrorModelLabel: '模型',
     coworkErrorModelSourceNextWorkPlan: 'NextWork 套餐',
@@ -6381,12 +6406,41 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkErrorRuntimeReloaded:
       'The AI engine restarted after a configuration or plugin update, so this run was interrupted. It will retry automatically — no action needed.',
     coworkErrorCronRunInterruptedByRestart: 'The app restarted while this task was running, so it was interrupted and produced no result. Just run it again.',
-    // Output-limit error bar: the two buttons, plus the user message the Continue
-    // button posts into the session (2026-10-10). See
-    // coworkActiveError.outputLimitStopped for why this error exits differently.
+    // Fallback copy only: the cron path never renders this (markCronSessionFinished
+    // settles silently when it recognises the key — a task the user disabled
+    // themselves should not raise an error banner).
+    coworkErrorCronRunDisabledByOperator: 'The task was disabled, so this run was stopped.',
+    // Buttons and copy for the output-limit **interactive reminder card** (2026-10-10).
+    // See coworkActiveError.outputLimitStopped / outputLimitNoSpace for why this case
+    // exits differently. The "outputLimit" in the first three keys is a leftover: they
+    // used to live on the error bar and left it the same day. These cases now reuse the
+    // ask-user card (question + options); the assembly lives in
+    // renderer/components/cowork/outputLimitPrompt.ts. continuePrompt shows up as a user
+    // message in the transcript, so it must follow the UI language.
     coworkOutputLimitContinue: 'Continue',
     coworkOutputLimitNewChat: 'New chat',
     coworkOutputLimitContinuePrompt: 'Continue',
+    // Copy specific to the context-full card (outputLimitNoSpace). Kept deliberately
+    // neutral — no "error"/"failed"/"exceeded", because it is a fork in the road, not a
+    // failure. The second sentence answers the real worry: tidy-up only touches the
+    // process log, not your results.
+    coworkContextOverflowCardTitle: 'This conversation has gotten quite long',
+    coworkContextOverflowCardDescription:
+      'Tidy up the earlier process log and it can keep going. Tidy-up only compresses the process log — your conclusions and output are kept.',
+    coworkContextOverflowCompactAndContinue: 'Tidy up and continue',
+    // Second shape of the same reminder (outputLimitStopped): the output budget is fine,
+    // this single reply just ran past the limit. Different remedy — no tidy-up needed,
+    // just keep writing — so it gets its own title and description.
+    coworkReplyTruncatedCardTitle: 'This reply was cut off',
+    coworkReplyTruncatedCardDescription:
+      'Just keep writing — nothing you have produced so far is lost.',
+    // Per-option blurbs, mounted on the options of the ask-user card this case is folded
+    // into (see renderer/components/cowork/outputLimitPrompt.ts). The first two follow
+    // whichever shape's remedy applies: context-full tidies up first, truncated just
+    // keeps going.
+    coworkContextOverflowCompactHint: 'Tidy up the earlier process log first — only then does "continue" mean anything.',
+    coworkOutputLimitContinueHint: 'Pick up where it stopped; finished work is not redone.',
+    coworkOutputLimitNewChatHint: 'Keep this conversation in the sidebar and start fresh in a new one.',
     coworkErrorTechnicalDetails: 'Technical details',
     coworkErrorModelLabel: 'Model',
     coworkErrorModelSourceNextWorkPlan: 'NextWork plan',

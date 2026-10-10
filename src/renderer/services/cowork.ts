@@ -38,6 +38,7 @@ import {
   addMessage,
   addPendingSteer,
   addSession,
+  addSessionToList,
   appendBtwEntry,
   appendSessions,
   clearBtwComposerIfUnchanged,
@@ -1547,10 +1548,13 @@ class CoworkService {
       manualModelSelection: this.resolveManualModelSelection(pendingSessionId),
     });
     if (result.success && result.session) {
-      store.dispatch(addSession(result.session));
-      if (result.session.status !== 'running') {
-        store.dispatch(setStreaming(false));
-      }
+      // 只用 addSessionToList：**这一层不许接管当前视图**。这个 await 横跨引擎
+      // 冷启动（实测十几到二十几秒），返回时用户可能已经点了「停止」+「新建对话」
+      // 离开这条会话 —— 那种情况下 addSession 会把 currentSessionId 指回这条会话，
+      // 等于把用户拽回刚离开的地方（2026-10-10 用户报的「点停止再新建对话，界面还
+      // 显示刚发的那句话，过一会再点一次才正常」）。要不要把 temp 会话换成真会话，
+      // 由唯一知道用户意图的调用方判断，见 CoworkView.handleStartSession 里的替换守卫。
+      store.dispatch(addSessionToList(result.session));
       return { session: result.session };
     }
 
@@ -1564,7 +1568,8 @@ class CoworkService {
     // 任何报错记录（用户 2026-10-09 实测原话：「历史对话里面，没看到返回结果」）。
     // 主进程那侧的落库见 main.ts startSession handler 里 gate 那一段。
     if (result.session) {
-      store.dispatch(addSession(result.session));
+      // 同上：只进列表、不接管视图，理由见上面那个 `addSessionToList` 的注释。
+      store.dispatch(addSessionToList(result.session));
     }
 
     // Show a user-visible error when session start fails

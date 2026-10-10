@@ -166,7 +166,7 @@ import {
   isWheelScrollingAwayFromBottom,
   shouldAutoScrollForPosition,
 } from './conversationScrollPolicy';
-import { resolveActiveCoworkError } from './coworkActiveError';
+import { type ActiveCoworkError,resolveActiveCoworkError } from './coworkActiveError';
 import CoworkBtwFloatingPanel from './CoworkBtwFloatingPanel';
 import CoworkModelErrorNotice from './CoworkModelErrorNotice';
 import CoworkPermissionCard from './CoworkPermissionCard';
@@ -184,6 +184,11 @@ import {
   MEDIA_TOKEN_DISPLAY_RE,
   type ToolGroupItem,
 } from './messageDisplayUtils';
+import {
+  buildOutputLimitPermission,
+  resolveOutputLimitChoice,
+  resolveOutputLimitPromptMode,
+} from './outputLimitPrompt';
 import PlanConfirmationCard from './PlanConfirmationCard';
 import { parseProposedPlanBlock } from './proposedPlanParser';
 import { buildSelectedKitContextPrompt } from './selectedKitContextPrompt';
@@ -4992,6 +4997,36 @@ if (isAgentBrowserPreviewTabOpen) {
     return ids;
   }, [activeError, dismissedErrorGroupIds]);
 
+  /**
+   * 输出长度上限的两种形态**不走错误条**，改成在输入框槽位问用户一句
+   *（2026-10-10 用户拍板：「都交互选择了，不要展示这个……因为我们不属于报错，
+   * 是上下文交互提醒」；随后又对着截图定了呈现方式：「我们这块有设计稿啊……
+   * agent 交互，替换 data-skin-prompt-input 这个部分的」）。
+   *
+   * 所以它复用**已有的提问卡片**（CoworkQuestionWizard：题面 + 选项 + 跳过/提交），
+   * 而不是另造一张专用卡片 —— 超限要不要接着做，本质上就是一次问用户，那套交互
+   * 早就做好了、设计稿也在。题意拼装见 outputLimitPrompt.ts，这里只做接线。
+   *
+   * 判据全在 resolveOutputLimitPromptMode 里（含两种形态的先后次序），这里只留一句：
+   * 裁剪的是这两个形态的**呈现方式**，不是 resolveActiveCoworkError 的判定本身 ——
+   * 错误条该不该弹、标题怎么起，仍旧全归那边。
+   */
+  const outputLimitPromptMode = resolveOutputLimitPromptMode(activeError);
+
+  /**
+   * 喂给 CoworkQuestionWizard 的那份「提问」，由 renderer **自己合成**：引擎那侧没有
+   * 人在等这个回答，所以回执不走 respondToPermission（那条路会去找引擎的待答问题，
+   * 找不到就静默丢掉），由下面的 handleOutputLimitQuestionResponse 就地处置。
+   *
+   * requestId 由 (sessionId, mode) 决定，所以逐次重渲染不会把它当成一个新问题 ——
+   * key 稳定、卡片不重挂载，已勾选的选项不会被打回。
+   */
+  const outputLimitQuestionPermission = useMemo(() => {
+    const sessionId = currentSession?.id;
+    if (!outputLimitPromptMode || !sessionId) return null;
+    return buildOutputLimitPermission(sessionId, outputLimitPromptMode);
+  }, [currentSession?.id, outputLimitPromptMode]);
+
   // 错误条的「重试」：把出错之前最近一条用户消息原样再发一次（含当时带的图片/
   // 选文）。**不看输入框里的草稿** —— 2026-09-22 用户明确改回这条规则：模型不可用
   // 时的重试就是重试之前那一轮对话。
@@ -5024,8 +5059,12 @@ if (isAgentBrowserPreviewTabOpen) {
    * 在这里放行；残留位由下面 dispatch(setStreaming(true)) 接管，发送没成功再走
    * finishResend 收干净。
    */
-  const beginErrorBarResend = useCallback(() => {
-    const pendingError = activeError;
+  const beginErrorBarResend = useCallback((pendingErrorSnapshot?: ActiveCoworkError | null) => {
+    // 默认取当下的活动错误。传快照是给「压缩并继续」用的：它要先把上下文压一遍
+    //（异步、而且会往会话里补一条系统消息），等压缩回来时尾部那条错误往往已经不是
+    //「最新非噪声消息」了，activeError 自己就算没了。所以那份错误得在点下去那一刻
+    // 先扣下来，见 handleCompactAndContinue。
+    const pendingError = pendingErrorSnapshot ?? activeError;
     if (!pendingError) return null;
     setDismissedErrorMessageId(pendingError.messageId);
     setDismissedErrorGroupIds(previous => (
@@ -5148,31 +5187,114 @@ if (isAgentBrowserPreviewTabOpen) {
    * 只带能力选择（skillIds / kitIds），**不带附件**：原消息连同附件仍在会话历史里，
    * 引擎看得见，重复发一遍只会让这一轮的载荷变重。
    */
-  const handleContinueAfterOutputLimit = useCallback(() => {
+  const handleContinueAfterOutputLimit = useCallback(async () => {
     const pending = beginErrorBarResend();
     if (!pending) return;
     const { pendingError, finishResend } = pending;
     const skillIds = pendingError.retryPayload.skillIds ?? [];
     const kitIds = pendingError.retryPayload.kitIds ?? [];
     const skillPrompt = buildSkillRoutingFromSelection(skillIds, kitIds);
-    void (async () => {
-      try {
-        const started = await onContinue(
-          i18nService.t('coworkOutputLimitContinuePrompt'),
-          skillPrompt,
-          undefined,
-          undefined,
-          undefined,
-          undefined,
-          undefined,
-          { skillIds, kitIds },
-        );
-        if (started === false) finishResend();
-      } catch {
-        finishResend();
-      }
-    })();
+    try {
+      const started = await onContinue(
+        i18nService.t('coworkOutputLimitContinuePrompt'),
+        skillPrompt,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { skillIds, kitIds },
+      );
+      if (started === false) finishResend();
+    } catch {
+      finishResend();
+    }
   }, [beginErrorBarResend, buildSkillRoutingFromSelection, onContinue]);
+
+  /**
+   * 上下文写满那张提醒卡片上的「压缩并继续」。
+   *
+   * 顺序是**先压缩、再继续**，不能反：此刻手里这份上下文已经把窗口顶穿了（引擎把
+   * 输出额度夹到 1 个 token，模型一个字都吐不出来）。原样发一句「继续」出去只会原地
+   * 再撞一次 —— 这正是旧版错误条只肯给「新建对话」的理由。压缩把历史收拢之后，同一
+   * 句话才有意义。
+   *
+   * 压缩走的就是上下文圆环那个手动压缩（coworkService.compactContext），不是新造的
+   * 通道；压完要不要建议开新对话，由既有的 evaluateSessionHandoff 拿**压缩后**的读数
+   * 判（coworkService 里那条 pendingHandoffCompactionBySessionId 的时序就是为了这个）
+   * ——「先压缩完了再计算总数据」这条口径落在那里，这里不重复一遍。
+   */
+  const handleCompactAndContinue = useCallback(async () => {
+    const sessionId = currentSession?.id;
+    const pendingError = activeError;
+    if (!sessionId || !pendingError) return;
+    const skillIds = pendingError.retryPayload.skillIds ?? [];
+    const kitIds = pendingError.retryPayload.kitIds ?? [];
+    const skillPrompt = buildSkillRoutingFromSelection(skillIds, kitIds);
+    // 压缩期间刻意不收卡片：这段 Promise 没结完，提问卡片自己就是进行中态（按钮禁用 +
+    // 转圈）—— 那次实测压了 221 秒，收掉用户只能干瞪眼。压缩没成也把卡片留着，
+    // 用户还能改选「新建对话」。
+    const compacted = await coworkService.compactContext(sessionId).catch(() => false);
+    if (!compacted) return;
+    // 压缩会往会话里补一条系统消息，尾部那条错误因此不再算「最新非噪声消息」，
+    // 错误条与卡片都会自己消失 —— 所以用点下去那一刻扣下的快照走公共前置
+    //（收错误组 + 点亮「正在准备请求…」）。
+    const pending = beginErrorBarResend(pendingError);
+    if (!pending) return;
+    const { finishResend } = pending;
+    try {
+      const started = await onContinue(
+        i18nService.t('coworkOutputLimitContinuePrompt'),
+        skillPrompt,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { skillIds, kitIds },
+      );
+      if (started === false) finishResend();
+    } catch {
+      finishResend();
+    }
+  }, [
+    activeError,
+    beginErrorBarResend,
+    buildSkillRoutingFromSelection,
+    currentSession?.id,
+    onContinue,
+  ]);
+
+  /**
+   * 提问卡片上的回答。两条出路：
+   *
+   * - **主出路**（整理后继续 / 直接继续）：就地开工，卡片交给 activeError 的自然变化
+   *   收拾 —— 压缩成功会往会话里补一条系统消息，尾部那条错误不再算「最新」，activeError
+   *   变 null，卡片自己消失；压不动则把卡片留着（用户还能改选「新建对话」）。
+   * - **「新建对话」**：回首页，原会话留在侧边栏。
+   *
+   * **跳过 / 关掉卡片走主出路**（2026-10-10 用户拍板：「他这块回头要是跳过就按照默认
+   * 继续的来」）—— 判据与理由都在 resolveOutputLimitChoice 里，这里不重复。
+   *
+   * 两条路都 **await 到底再返回**：`onRespond` 的 Promise 只要没结，提问卡片自己就是
+   * 进行中态。压缩那段实测能跑 221 秒，没有这层反馈用户只会以为点空了。
+   */
+  const handleOutputLimitQuestionResponse = useCallback(
+    async (result: CoworkPermissionResult): Promise<boolean> => {
+      const mode = outputLimitPromptMode;
+      if (!mode) return false;
+
+      if (resolveOutputLimitChoice(result, mode) === 'newChat') {
+        onNewChat?.();
+        return true;
+      }
+      // 两个形态的处置不同：写满要先整理再接着做，没写完直接续。
+      if (mode === 'contextFull') await handleCompactAndContinue();
+      else await handleContinueAfterOutputLimit();
+      return true;
+    },
+    [handleCompactAndContinue, handleContinueAfterOutputLimit, onNewChat, outputLimitPromptMode],
+  );
 
   /**
    * 「状态异常重置」：错误条已经可见（说明这一轮落了终态）、会话状态也是 error，
@@ -5565,8 +5687,13 @@ if (isAgentBrowserPreviewTabOpen) {
     && parseQuestionItems(questionPermission.toolName, questionPermission.toolInput).length > 0
     ? questionPermission
     : null;
+  // 输出长度上限那张（renderer 自己合成的提问）排在最前：它出现时这一轮已经终态，
+  // 引擎那边不会有别的待答交互同时在手。
   const hasPendingInteraction = Boolean(
-    renderableQuestionPermission || inlinePermission || planConfirmationMessageId,
+    outputLimitQuestionPermission
+      || renderableQuestionPermission
+      || inlinePermission
+      || planConfirmationMessageId,
   );
 
   const renderConversationTurns = () => {
@@ -6513,47 +6640,49 @@ if (isAgentBrowserPreviewTabOpen) {
           {/* 输入框上方的错误条：尾部有未处理的错误时才出现，点重试重发上一条用户消息。
               槽位只有一个，切换失败提示优先于转录里的旧错误 —— 它是刚发生的
               那次操作的结果，旧错误还在的话切换成功后就露回来了。这条不带重试：
-              没有可重发的上一条消息，重试按钮只会误导。 */}
+              没有可重发的上一条消息，重试按钮只会误导。
+
+              输出长度上限的两种形态**不在这里**：它们改到下面那个交互槽位去问了
+              （见 outputLimitQuestionPermission）。所以只要 outputLimitPromptMode 非空，
+              就算 activeError 还挂着也不出错误条 —— 它不是报错。 */}
           {modelSwitchFailed ? (
             <CoworkModelErrorNotice
               title={i18nService.t('coworkModelSwitchFailed')}
             />
-          ) : activeError ? (
+          ) : activeError && !outputLimitPromptMode ? (
             <CoworkModelErrorNotice
               title={activeError.title}
               detailLine={activeError.detailLine}
               detailText={activeError.detailText}
-              // 输出长度上限换成「继续 / 新建对话」—— 这是「错误条永远都是重试」
-              // （2026-10-08 拍板）的唯一定点例外，判定见 outputLimitStopped。
-              // 其余错误照旧「重试」。
-              //
-              // 其中「上下文窗口写满」那种形态（outputLimitNoSpace，引擎一个字都没
-              // 吐出来）只给「新建对话」一个按钮：点「继续」发出去的还是那份顶穿
-              // 窗口的上下文，必然原地再撞一次，见 coworkActiveError 的判定注释。
-              {...(activeError.outputLimitNoSpace
-                ? { onNewChat }
-                : activeError.outputLimitStopped
-                  ? {
-                    onContinue: handleContinueAfterOutputLimit,
-                    onNewChat,
-                  }
-                  : {
-                    onRetry: handleRetryActiveError,
-                    // 判据与 handleRetryActiveError 同源：错误条可见就说明这一轮已经终态，
-                    // 此时 isSessionBusy 只可能是残留位（终态事件没送到 renderer）。拿它
-                    // 置灰等于把重试入口直接藏掉 —— 用户看到的就是「一直卡死」。
-                    // 唯一会置灰的情况：尾部的错误前面没有可重发的 user 消息
-                    //（`retryPrompt` 为空），重试没有载荷可发。
-                    retryDisabled: !activeError.retryPrompt,
-                  })}
+              // 输出长度上限的两种形态已挪到下面的交互槽位去问（走提问卡片），
+              // 走到这里的都是其余错误 —— 照旧「重试」。
+              onRetry={handleRetryActiveError}
+              // 判据与 handleRetryActiveError 同源：错误条可见就说明这一轮已经终态，
+              // 此时 isSessionBusy 只可能是残留位（终态事件没送到 renderer）。拿它
+              // 置灰等于把重试入口直接藏掉 —— 用户看到的就是「一直卡死」。
+              // 唯一会置灰的情况：尾部的错误前面没有可重发的 user 消息
+              //（`retryPrompt` 为空），重试没有载荷可发。
+              retryDisabled={!activeError.retryPrompt}
             />
           ) : null}
-          {/* 系统交互槽位：引擎停下来等回答的三类交互（提问 / 执行权限 / 计划确认）
-              就地占用输入框的位置 —— 待答期间输入框本体让位（保持挂载、视觉隐藏，
-              免得组件内没发出去的附件、选中片段与录音态被卸载丢掉）。答完卡片消失、
-              输入框回来，卡片不在对话流里留痕。 */}
+          {/* 系统交互槽位：停下来等用户回答的几类交互（提问 / 执行权限 / 计划确认 /
+              输出长度上限）就地占用输入框的位置 —— 待答期间输入框本体让位（保持挂载、
+              视觉隐藏，免得组件内没发出去的附件、选中片段与录音态被卸载丢掉）。答完
+              卡片消失、输入框回来，卡片不在对话流里留痕。
+
+              最后那类与前三类的来路不同：它没有引擎侧的待答问题，permission 是
+              renderer 自己合成的（见 outputLimitQuestionPermission），所以回答也不
+              转发回引擎，直接由 handleOutputLimitQuestionResponse 就地处置。 */}
           {hasPendingInteraction && (
             <div className="flex flex-col">
+              {outputLimitQuestionPermission && (
+                <CoworkQuestionWizard
+                  key={outputLimitQuestionPermission.requestId}
+                  permission={outputLimitQuestionPermission}
+                  onRespond={handleOutputLimitQuestionResponse}
+                  compact={isArtifactPanelExpanded}
+                />
+              )}
               {renderableQuestionPermission && (
                 <CoworkQuestionWizard
                   key={renderableQuestionPermission.requestId}

@@ -751,8 +751,31 @@ describe('OpenClawConfigSync runtime config output', () => {
     const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
     expect(config.agents.defaults.compaction).toEqual({
       maxActiveTranscriptBytes: '32mb',
+      midTurnPrecheck: { enabled: true },
     });
     expect(config.session.maintenance.rotateBytes).toBeUndefined();
+  });
+
+  /**
+   * 2026-10-10 反馈包 f145df02（364 次工具调用）的治本开关，别删。
+   *
+   * 引擎每轮都在 pre-prompt 检查里算出 route=compact_only（实测 260120 token /
+   * 预算 180000，超 8 万），但那条路的授权只认 provider 上报的 context usage；
+   * lobsterai-server 从不上报，估算被判「diagnostic only」后放行 37 次，输出额度
+   * 被夹到 1 token，最后报「输出长度上限」。
+   *
+   * midTurnPrecheck 是引擎自带的另一条授权判据 —— 只看 route，不看估算来源 ——
+   * 默认关闭。官方说明它的适用场景是「长工具链会话在回合末压缩前就撑爆」，
+   * 正是这个会话。详见 docs/2026-10-10-上下文压缩永不触发-根因与token口径.md。
+   */
+  test('opens the OpenClaw mid-turn context precheck for long tool-loop sessions', async () => {
+    const sync = await createSync();
+
+    const result = sync.sync('mid-turn-precheck');
+    expect(result.ok).toBe(true);
+
+    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    expect(config.agents.defaults.compaction.midTurnPrecheck).toEqual({ enabled: true });
   });
 
   test('disables optimized OpenClaw heartbeat by default', async () => {

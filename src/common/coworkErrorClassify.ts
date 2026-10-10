@@ -99,6 +99,31 @@ export const CoworkErrorI18nKey = {
    */
   CronRunInterruptedByRestart: 'coworkErrorCronRunInterruptedByRestart',
   /**
+   * 操作者在界面上把定时任务**停用**了，正在跑的那一轮因此在半途被引擎中止
+   * （引擎原文 `Cron job disabled by operator.`）。
+   *
+   * 为什么必须单独立一条：引擎那句话里没有任何 ERROR_RULES 认得的词
+   * （`disabled` / `operator` 全表都不存在），于是整条落到兜底 —— 用户看到的是
+   * 「模型请求失败。可以点『重试』把这条消息再发一次」。可他刚刚**亲手**点了停用
+   * 开关，模型和网络都没事，而「重试」这个动作更是没有对象（任务已经停了）。
+   *
+   * 现场（2026-10-10 客户诊断包 b5cf3031，会话「钉钉私聊」）：
+   * 15:45:42.472 界面埋点 `lobsterai_scheduled_task_action` →
+   * 15:45:42.531 `[ws] ⇄ res ✓ cron.update`(enabled:false) →
+   * 15:45:42.513 正在跑的 run `fa5d5fe2` 的 compaction wait 被 abort →
+   * 15:45:42.566 客户端把 `Cron job disabled by operator.` 归成「模型请求失败」
+   * 落进会话（messages.jsonl seq=442）。
+   *
+   * ⚠️ cron 路径上**不渲染**这条文案：markCronSessionFinished 认出这个 key 后
+   * 静默结算（不落错误消息）—— 用户主动停的任务不该弹错误条。文案是给其它出口
+   * 兜底的（万一同一次失败从 handleChatError 的 chat.error 终态到达）。
+   *
+   * 别并进 CronRunInterruptedByRestart：那条是**必须立刻报出来**的终态（没有任何
+   * 东西会替用户补跑，见该 key 与 isSelfHealingCronRunError 的注释），并进来会把
+   * 「重启打断」也一起静默掉 —— 用户重启 app 打断的任务会既没结果也不报错。
+   */
+  CronRunDisabledByOperator: 'coworkErrorCronRunDisabledByOperator',
+  /**
    * 引擎「这一跑没有产出任何可见回复」的兜底模板（incomplete turn：
    * `Agent couldn't generate a response.` / `The agent run failed before
    * producing a reply.`）。刻意与 ModelRequestFailed 分开 —— 那条说的是
@@ -287,6 +312,17 @@ const ERROR_RULES: Array<[RegExp, string]> = [
   [
     /prepared model runtime plugin generation was superseded|PreparedModelRuntimeOwnerNotPublished/i,
     CoworkErrorI18nKey.RuntimeReloaded,
+  ],
+  // 操作者把定时任务停用了，正在跑的那一轮被引擎中止（见
+  // CoworkErrorI18nKey.CronRunDisabledByOperator）。2026-10-10 客户诊断包
+  // b5cf3031 实机：界面点停用 → `cron.update`(enabled:false) → 引擎立刻中止在跑的
+  // run 并把 `Cron job disabled by operator.` 写进 cron 终态。这句话里没有任何
+  // 本表认得的词（`disabled` / `operator` 全表都不存在），整条落到兜底，用户读到
+  // 「模型请求失败，可以点重试」—— 而他刚亲手停的任务，重试根本没有对象。
+  // 排在下面那条 restart 规则之前：两条正则不重叠，但这条更具体，先判更清楚。
+  [
+    /cron\s+job\s+disabled\s+by\s+operator|disabled\s+by\s+operator/i,
+    CoworkErrorI18nKey.CronRunDisabledByOperator,
   ],
   // 应用（gateway）重启打断了正在跑的 cron run（见
   // CoworkErrorI18nKey.CronRunInterruptedByRestart）。2026-09-27 23:25 实机：

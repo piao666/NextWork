@@ -17,6 +17,11 @@ import { MessageCopyButton } from './MessageActionButton';
  *
  * 两种形态：带重试（这一轮任务挂了，重发上一条用户消息）与不带重试（纯告知，
  * 如模型切换失败 —— 没有可重发的内容，见 onRetry 的注释）。
+ *
+ * 曾经还有第三种：输出长度上限（stopReason=length）把按钮换成「继续 / 新建对话」
+ *（2026-10-10 白天）。当天即被用户收回 —— 它的两种形态都改走输入框槽位的提问卡片
+ *（复用 CoworkQuestionWizard，题意拼装见 outputLimitPrompt.ts），理由是「我们不属于
+ * 报错，是上下文交互提醒」。所以这里只剩「重试」，别再把它加回来。
  */
 interface CoworkModelErrorNoticeProps {
   /** 友好主文案（复用 cowork 错误分类的 i18n 文案）。 */
@@ -40,27 +45,6 @@ interface CoworkModelErrorNoticeProps {
    * 唯一的出口藏掉，用户看到的就是「一直卡死」（2026-09-28 用户实证）。
    */
   retryDisabled?: boolean;
-  /**
-   * 「继续」按钮的点击入口。**传了就换成「继续 + 新建对话」两个按钮**，取代
-   * 默认的「重试」—— 给的是模型单次回复撞到输出长度上限（stopReason=length）
-   * 这一种场景：重试会把上一条用户消息原样重发（整轮工具调用全重跑），而用户
-   * 想做的只是接着做。
-   *
-   * 这是「按钮恒为重试」（2026-10-08 拍板）的唯一定点例外，判定与理由见
-   * coworkActiveError 的 outputLimitStopped。
-   */
-  onContinue?: () => void;
-  /**
-   * 「新建对话」按钮的点击入口。两种用法：
-   *   - 配着 onContinue 一起传 → 次级描边按钮，排在「继续」左边（输出长度上限
-   *     的「写不完」形态，两条路都留着）；
-   *   - **单独传**（不传 onContinue）→ 变成唯一的主按钮（上下文窗口写满那种形态，
-   *     「继续」点了只会原地撞墙，所以干脆不给）。
-   * 不传就整个按钮不存在。
-   */
-  onNewChat?: () => void;
-  /** 「继续」按钮置灰。同上：错误条能显示就说明这一轮已落终态，别拿会话忙闲置灰。 */
-  continueDisabled?: boolean;
 }
 
 /**
@@ -87,29 +71,12 @@ const ERROR_NOTICE_PRIMARY_BUTTON_STYLE: React.CSSProperties = {
   background: '#8F5858',
 };
 
-/**
- * 次按钮（新建对话）：同色描边、透明底。
- *
- * 取错误条自己的主题红 #8F5858 描边而不是全局 token —— 它长在这条粉底
- * (#FFF6F6) 的错误条里，跟着这条的配色走才是一套；换成中性的 border token
- * 会在这块暖色里显得像外来的。
- */
-const ERROR_NOTICE_SECONDARY_BUTTON_STYLE: React.CSSProperties = {
-  ...ERROR_NOTICE_BUTTON_BASE_STYLE,
-  border: '1px solid #E3C9C9',
-  background: 'transparent',
-  color: '#8F5858',
-};
-
 const CoworkModelErrorNotice: React.FC<CoworkModelErrorNoticeProps> = ({
   title: rawTitle,
   detailLine: rawDetailLine,
   detailText: rawDetailText,
   onRetry,
   retryDisabled = false,
-  onContinue,
-  onNewChat,
-  continueDisabled = false,
 }) => {
   // 最后一道闸：报错文案里不允许出现内部引擎名/旧品牌名（OpenClaw、LobsterAI，
   // 大小写都不算）。派生链路各自清洗过一轮，这里兜的是以后新接的错误来源 ——
@@ -214,44 +181,7 @@ const CoworkModelErrorNotice: React.FC<CoworkModelErrorNoticeProps> = ({
             </div>
           )}
         </div>
-        {onContinue ? (
-          // 输出长度上限：只有这里不是「重试」，理由见 onContinue 的注释。
-          // 主按钮靠右（次要动作用户扫一眼就走，主动作在手指顺路上）。
-          <div className="ml-auto flex shrink-0 items-center gap-2">
-            {onNewChat && (
-              <button
-                type="button"
-                onClick={onNewChat}
-                className="flex shrink-0 items-center justify-center"
-                style={ERROR_NOTICE_SECONDARY_BUTTON_STYLE}
-              >
-                {i18nService.t('coworkOutputLimitNewChat')}
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={onContinue}
-              disabled={continueDisabled}
-              className="flex shrink-0 items-center justify-center text-white disabled:cursor-not-allowed"
-              style={ERROR_NOTICE_PRIMARY_BUTTON_STYLE}
-            >
-              {i18nService.t('coworkOutputLimitContinue')}
-            </button>
-          </div>
-        ) : onNewChat ? (
-          // 上下文窗口写满（coworkActiveError.outputLimitNoSpace）：这一轮引擎一个
-          // 字都没吐出来，点「继续」发出去的还是那份顶穿窗口的上下文、输出额度照样
-          // 被夹到 1 个 token，用户会原地撞墙。所以这里**不给「继续」**，只留唯一的
-          // 出路，并把它升为主按钮。
-          <button
-            type="button"
-            onClick={onNewChat}
-            className="ml-auto flex shrink-0 items-center justify-center text-white"
-            style={ERROR_NOTICE_PRIMARY_BUTTON_STYLE}
-          >
-            {i18nService.t('coworkOutputLimitNewChat')}
-          </button>
-        ) : onRetry ? (
+        {onRetry ? (
           <button
             type="button"
             onClick={onRetry}

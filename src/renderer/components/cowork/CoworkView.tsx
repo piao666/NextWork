@@ -32,7 +32,7 @@ import {
 } from '../../services/modelModePreference';
 import { quickActionService } from '../../services/quickAction';
 import { skillService } from '../../services/skill';
-import { RootState } from '../../store';
+import { RootState, store } from '../../store';
 import {
   selectCoworkConfig,
   selectCurrentSession,
@@ -1134,7 +1134,17 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       if (!startedSession) {
         return false;
       }
-      if (currentSessionIdRef.current === tempSessionId) {
+      // 上面那个 await 横跨引擎冷启动（实测十几到二十几秒）。currentSessionIdRef 只在
+      // 发出这一轮时被写成 tempSessionId，用户中途点「停止」+「新建对话」并不会把它清掉，
+      // 所以只认 ref 是不够的：真会话一回来就会把已经回到首页的用户拽回这条会话
+      // （2026-10-10 用户报的「点停止再新建对话，界面还显示刚发的那句话，过一会再点
+      // 一次才正常」）。同时要求 store 里当前会话仍是这条 temp —— 用户离开后它是 null
+      // （clearCurrentSession），那就跳过替换，只把真会话留在左侧列表里。
+      const storeCurrentSessionId = store.getState().cowork.currentSessionId;
+      if (
+        currentSessionIdRef.current === tempSessionId
+        && storeCurrentSessionId === tempSessionId
+      ) {
         logCoworkViewModel(`replacing temp session ${tempSessionId} with started session ${startedSession.id}`);
         dispatch(setCurrentSession(startedSession));
         dispatch(setStreaming(startedSession.status === 'running'));
@@ -1142,7 +1152,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       } else {
         logCoworkViewModel(
           `skipped temp session replacement for ${startedSession.id}; `
-          + `current=${currentSessionIdRef.current ?? 'none'} temp=${tempSessionId}`,
+          + `ref=${currentSessionIdRef.current ?? 'none'} store=${storeCurrentSessionId ?? 'none'} temp=${tempSessionId}`,
         );
       }
       if (optimisticGoal !== undefined) {

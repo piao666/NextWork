@@ -764,6 +764,28 @@ const coworkSlice = createSlice({
       markSessionRead(state, action.payload.id);
     },
 
+    /**
+     * 只把会话并入左侧列表，**不接管当前视图**。
+     *
+     * `addSession` 会把 currentSession / currentSessionId 无条件指到这条会话上 ——
+     * 那是「用户主动打开一条会话」的语义。可 `coworkService.startSession` 的 await
+     * 横跨引擎冷启动（实测十几到二十几秒），返回时用户完全可能已经点了「停止」+
+     * 「新建对话」离开了这条会话；那时再切过去就是把用户拽回刚离开的地方
+     * （2026-10-10 用户报的「点停止再新建对话，界面还显示刚发的那句话，过一会再点
+     * 一次才正常」）。会话本身仍要进列表，否则这条新任务在左侧查无此条。
+     */
+    addSessionToList(state, action: PayloadAction<CoworkSession>) {
+      const summary = toSessionSummary(action.payload);
+      const sessionIndex = state.sessions.findIndex(s => s.id === summary.id);
+      if (sessionIndex === -1) {
+        state.sessions.unshift(summary);
+      } else {
+        state.sessions[sessionIndex] = summary;
+      }
+      migrateMediaSelectionToSession(state, action.payload.id);
+      markSessionRead(state, action.payload.id);
+    },
+
     updateSessionStatus(state, action: PayloadAction<{ sessionId: string; status: CoworkSessionStatus }>) {
       const { sessionId, status } = action.payload;
 
@@ -1660,6 +1682,7 @@ export const {
   removeDraftBrowserAnnotationBatch,
   clearDraftBrowserAnnotationBatches,
   addSession,
+  addSessionToList,
   updateSessionStatus,
   setSessionInputLocked,
   updateSessionGoal,

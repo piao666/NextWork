@@ -3280,6 +3280,21 @@ export class OpenClawConfigSync {
           mediaMaxMb: 30,
           compaction: {
             maxActiveTranscriptBytes: OpenClawTranscriptSafetyLimit.SoftConfigValue,
+            // 长工具链会话的即时压缩闸门（引擎 schema 默认 false）。
+            //
+            // 引擎每轮都在算 route=compact_only，但 pre-prompt 那条路的授权只认
+            // provider 上报的 context usage（attempt-prompt-preflight.ts 的
+            // compactionReplay 分支）；lobsterai-server 从不上报，估算被判为
+            //「diagnostic only」后放行——反馈包 f145df02 实测 37 次明知超出 8 万
+            // token 仍放行，输出额度被夹到 1 token，最后报「输出长度上限」。
+            //
+            // midTurnPrecheck 走的是另一条授权判据：只看 route，不看 pressureSource
+            //（tool-result-context-guard.ts 的 toMidTurnPrecheckRequest），每次工具
+            // 结果追加后、下一次模型调用前检查一次，命中即真压缩。官方对它的说明是
+            //「Keep disabled unless long tool-heavy sessions hit context overflow
+            // before normal turn-end compaction can run」——正是我们的场景。
+            // 详见 docs/2026-10-10-上下文压缩永不触发-根因与token口径.md。
+            midTurnPrecheck: { enabled: true },
           },
           ...(!this.usesOpenClaw831ConfigSchema() && taskWorkingDirectory
             ? { cwd: path.resolve(taskWorkingDirectory) }

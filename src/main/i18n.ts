@@ -241,6 +241,9 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // 这不是模型配置问题，用户该做的只是回复「继续」或把问题重发。
     coworkErrorModelNoVisibleReply: '模型这一轮没有生成回复（思考已完成，但没有输出内容）。可以直接回复「继续」，或把问题重新发一次。',
     coworkErrorCronRunInterruptedByRestart: '应用重启导致这次任务被中断，没有产生结果。重新运行一次即可。',
+    // 兜底文案：cron 路径上不渲染（markCronSessionFinished 认出这个 key 后静默结算，
+    // 用户主动停的任务不该弹错误条），这里只是防止同一次失败从别的出口透出。
+    coworkErrorCronRunDisabledByOperator: '任务已被停用，本轮运行已中止。',
     coworkErrorToolLoopBlocked: '模型重复调用了同一工具，任务已停止以避免无效循环。请重试或换一种说法。',
     // 输出长度上限（stopReason=length）从「未完成」兜底里拆出来单独成条：兜底文案只说
     // 「没有产出」，用户不知道该做什么。两条按**能否调到设置**分叉，判定见

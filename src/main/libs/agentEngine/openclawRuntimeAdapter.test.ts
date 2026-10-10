@@ -7395,6 +7395,153 @@ test('finished isolated cron event syncs the stable scheduled-task conversation'
   }
 });
 
+// 2026-10-10 客户诊断包 b5cf3031：操作者在界面上把定时任务停用了，引擎中止在跑的
+// 那一轮并给出 `Cron job disabled by operator.`。旧行为把它归成「模型请求失败。可以
+// 点『重试』把这条消息再发一次」落进会话 —— 可用户刚亲手点的停用开关，模型没事，
+// 「重试」也没有对象。现在要的是**静默结算**：不落错误消息、不置 error。
+//
+// payload 刻意用真实形态：isolated 任务的 finish 事件里没有 job.sessionKey，引擎只给
+// jobId —— extractCronRunSessionKey 据此**重建**出 `agent:main:cron:<jobId>`（不带
+// run），而同一 job 在 agent 事件流里的写法是带 run 的
+// `agent:main:cron:<jobId>:run:<runId>`（客户端 turn 的 sessionKey 就是这一种）。
+// 两种写法都必须能对上，判据靠 cacheKey。
+test('cron finished: a job the operator disabled is settled silently, not reported', () => {
+  const { session, store } = createReconcileStore([], { sessionId: 'cron-session-1' });
+  session.status = 'running';
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.on('error', vi.fn());
+  adapter.channelSessionSync = {
+    findExistingCronSessionId: vi.fn(() => null),
+    resolveOrCreateCronSession: vi.fn(() => session.id),
+  } as never;
+  const turn = createActiveTurn(
+    session.id,
+    'agent:main:cron:job-1:run:run-1',
+    'run-1',
+  );
+  adapter.activeTurns.set(session.id, turn);
+
+  adapter.handleGatewayEvent({
+    event: 'cron',
+    payload: {
+      action: 'finished',
+      status: 'error',
+      error: 'Cron job disabled by operator.',
+      jobId: 'job-1',
+      job: { id: 'job-1', sessionTarget: 'isolated', agentId: 'main' },
+    },
+  });
+
+  expect(session.messages.filter((message) => message.type === 'system')).toHaveLength(0);
+  expect(session.status).toBe('idle');
+  // 两种写法对上了，这一轮的 turn 也就收掉了。
+  expect(adapter.activeTurns.has(session.id)).toBe(false);
+});
+
+// 同一事件的两条出口都得能把这一轮的 turn 收掉 —— 不然它的 client-side timeout
+// watchdog 会原地等满 3600s + 30s 后补一条假的「任务超时」。现场就是这条：
+// 15:45:42 停用中止了 run，16:46:01 watchdog 补刀落进 messages.jsonl seq=443。
+test('cron finished: a real failure also clears the run turn so its watchdog cannot fire', async () => {
+  vi.useFakeTimers();
+  try {
+    const { session, store } = createReconcileStore([], { sessionId: 'cron-session-1' });
+    session.status = 'running';
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    adapter.on('error', vi.fn());
+    adapter.channelSessionSync = {
+      findExistingCronSessionId: vi.fn(() => null),
+      resolveOrCreateCronSession: vi.fn(() => session.id),
+    } as never;
+    const turn = createActiveTurn(session.id, 'agent:main:cron:job-2:run:run-2', 'run-2');
+    turn.timeoutTimer = setTimeout(() => {
+      throw new Error('client-side timeout watchdog must not survive a settled cron run');
+    }, 3_630_000);
+    adapter.activeTurns.set(session.id, turn);
+
+    adapter.handleGatewayEvent({
+      event: 'cron',
+      payload: {
+        action: 'finished',
+        status: 'error',
+        error: 'LLM request failed: provider returned an internal error',
+        jobId: 'job-2',
+        job: { id: 'job-2', sessionTarget: 'isolated', agentId: 'main' },
+      },
+    });
+
+    expect(session.status).toBe('error');
+    expect(session.messages.some((message) => message.type === 'system')).toBe(true);
+    expect(adapter.activeTurns.has(session.id)).toBe(false);
+
+    // 走过原 watchdog 窗口（60.5 分钟）也不该有任何补刀落地。
+    await vi.advanceTimersByTimeAsync(3_700_000);
+    expect(session.messages.filter((message) => message.type === 'assistant')).toHaveLength(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+// 反证：判据是 cacheKey（`cron:<jobId>`）。同一会话里用户新起的一轮（普通托管 key，
+// 解析不出 cronKey）不能被这次 cron 终态误删 —— cleanupSessionTurn 末尾是**无条件**
+// activeTurns.delete，判据省不得。
+test('cron finished: a non-cron turn in the same session is left alone', () => {
+  const { session, store } = createReconcileStore([], { sessionId: 'cron-session-1' });
+  session.status = 'running';
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.on('error', vi.fn());
+  adapter.channelSessionSync = {
+    findExistingCronSessionId: vi.fn(() => null),
+    resolveOrCreateCronSession: vi.fn(() => session.id),
+  } as never;
+  const userTurn = createActiveTurn(session.id, `agent:main:lobsterai:${session.id}`, 'run-user');
+  adapter.activeTurns.set(session.id, userTurn);
+
+  adapter.handleGatewayEvent({
+    event: 'cron',
+    payload: {
+      action: 'finished',
+      status: 'error',
+      error: 'Cron job disabled by operator.',
+      jobId: 'job-3',
+      job: { id: 'job-3', sessionTarget: 'isolated', agentId: 'main' },
+    },
+  });
+
+  expect(adapter.activeTurns.has(session.id)).toBe(true);
+});
+
+// 反证：**别的 job** 的终态也不能动这一轮的 turn。cacheKey 只认 jobId，所以这条是
+// 「cacheKey 相等」判据真正的边界 —— 上一条挡的是非 cron 轮，这条挡的是别的定时任务。
+test('cron finished: a turn belonging to a different job is left alone', () => {
+  const { session, store } = createReconcileStore([], { sessionId: 'cron-session-1' });
+  session.status = 'running';
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.on('error', vi.fn());
+  adapter.channelSessionSync = {
+    findExistingCronSessionId: vi.fn(() => null),
+    resolveOrCreateCronSession: vi.fn(() => session.id),
+  } as never;
+  const otherJobTurn = createActiveTurn(
+    session.id,
+    'agent:main:cron:another-job:run:run-x',
+    'run-x',
+  );
+  adapter.activeTurns.set(session.id, otherJobTurn);
+
+  adapter.handleGatewayEvent({
+    event: 'cron',
+    payload: {
+      action: 'finished',
+      status: 'error',
+      error: 'Cron job disabled by operator.',
+      jobId: 'job-4',
+      job: { id: 'job-4', sessionTarget: 'isolated', agentId: 'main' },
+    },
+  });
+
+  expect(adapter.activeTurns.has(session.id)).toBe(true);
+});
+
 test('late event for a closed run does not recreate a managed session turn', () => {
   const { session, store } = createReconcileStore([
     { id: 'msg-1', type: 'user', content: 'hello', timestamp: 1, metadata: {} },

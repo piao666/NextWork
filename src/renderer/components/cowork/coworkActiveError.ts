@@ -47,12 +47,15 @@ import { hasText, isScheduledTaskTurnStart } from './messageDisplayUtils';
  * 只剩一个用途：驱动「同一类错误反复出现（≥3 轮）时在技术详情末尾补一句提醒」
  *（见 withRepeatHint / countRepeatedActionErrors）。
  *
- * 2026-10-10 补：那条「永远都是重试」有一个**定点例外** —— 只对
- * `stopReason=length`（模型单次回复撞输出长度上限）换成「继续 / 新建对话」。
- * 例外**不走这个 action 类型**，走的是 ActiveCoworkError.outputLimitStopped，
- * 因为「重试=把上一条用户消息原样重发」在这里代价最大（整轮工具调用全重跑），
- * 而用户想做的明明是接着做；这跟「该充值还是该换模型」是两回事，不该混进 action。
- * 除它之外，任何错误都仍然只有「重试」。
+ * 2026-10-10 补：那条「永远都是重试」当天开过一个**定点例外**（对
+ * `stopReason=length` 换成「继续 / 新建对话」），但同一天就被用户收回 —— 输出长度
+ * 上限的两种形态都改走输入框槽位的**提问卡片**（复用 CoworkQuestionWizard，题意拼装
+ * 见 outputLimitPrompt.ts），错误条这边一行没留（理由见 CoworkModelErrorNotice 的
+ * 组件注释）。所以现在**没有例外**：错误条上的按钮就是「重试」。
+ *
+ * 例外当时也**不走这个 action 类型**，走的是 ActiveCoworkError.outputLimitStopped
+ * —— 那个字段现在改喂提问形态（见 resolveOutputLimitPromptMode），action 仍然只用于
+ * 下面这一件事。
  */
 export type CoworkErrorActionKind = 'retry' | 'switchModel' | 'recharge' | 'relogin';
 
@@ -77,17 +80,23 @@ export interface ActiveCoworkError {
   /**
    * 这一轮是被模型**输出长度上限**截断的（引擎 `stopReason=length`）。
    *
-   * 为真时错误条的按钮换成「继续 + 新建对话」—— 这是「按钮恒为重试」的唯一
-   * 例外，理由见 CoworkErrorActionKind 的注释。判定见 isOutputLimitStopMessage。
+   * 这个字段现在只喂给 resolveOutputLimitPromptMode（→ 提问卡片的 `replyTruncated`
+   * 形态，即「这一轮有可见输出、只是没写完」）。2026-10-10 用户拍板它不再是错误：
+   * 错误条上那个「继续 / 新建对话」按钮当天下线，改走输入框槽位的提问卡片。
+   * 判定见 isOutputLimitStopMessage。
    */
   outputLimitStopped: boolean;
   /**
    * 这条输出上限是**上下文窗口写满**的形态 —— 引擎一个字都没吐出来（原文
    * "Agent couldn't generate a response."，归类为 ModelNoVisibleReply）。
    *
-   * 与上面那种分开，是因为处置相反：这种形态点「继续」只会原地撞墙（发出去的
-   * 还是那份顶穿窗口的上下文，输出额度照样被夹到 1 个 token），正解是新建对话。
-   * 为真时错误条**只给「新建对话」一个按钮**，判定见 isOutputLimitNoSpaceMessage。
+   * 与上面那种分成两个字段，是因为处置相反：这种形态**得先整理上下文**才能接着做
+   *（原样发一句「继续」出去，还是那份顶穿窗口的上下文，输出额度照样被夹到 1 个
+   * token，原地再撞一次）。判据见 isOutputLimitNoSpaceMessage。
+   *
+   * 名字里的 "NoSpace" 说的正是这件事 —— 窗口没有空间了。至于「要不要新建对话」，
+   * 那是整理**之后**才轮到的问题：压缩后的占用若仍然偏高，由既有的 sessionHandoff
+   * 卡片（「开新对话」）接手（coworkService 的 evaluateSessionHandoff）。
    */
   outputLimitNoSpace: boolean;
   /**
