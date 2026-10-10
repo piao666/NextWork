@@ -79,13 +79,6 @@ const WindowsAppTitleBar: React.FC<WindowsAppTitleBarProps> = ({
         style={isSidebarCollapsed ? undefined : { width: sidebarWidth }}
       >
         <div className="flex h-4 w-full shrink-0 items-center justify-end">
-          {import.meta.env.DEV && !isSidebarCollapsed && (
-            <div data-sidebar-traffic-lights-preview="true" aria-hidden="true" className="mr-auto flex shrink-0 items-center gap-2">
-              <span className="h-[12px] w-[12px] rounded-full bg-[#FF5F57]" />
-              <span className="h-[12px] w-[12px] rounded-full bg-[#FEBC2E]" />
-              <span className="h-[12px] w-[12px] rounded-full bg-[#28C840]" />
-            </div>
-          )}
           {(onToggleSidebar || onNewChat || updateBadge) && (
             <div className="non-draggable flex shrink-0 items-center gap-2">
               <div className="flex shrink-0 items-center gap-4">

@@ -34,17 +34,17 @@ const renderTitleBar = (
 };
 
 describe('WindowsAppTitleBar', () => {
-  test('previews three 12px traffic lights only in expanded Windows development mode', () => {
-    vi.stubEnv('DEV', true);
+  test.each([true, false])('does not show simulated traffic lights in development=%s', (isDevelopment) => {
+    vi.stubEnv('DEV', isDevelopment);
     const html = renderTitleBar('win32');
-    expect(html).toContain('data-sidebar-traffic-lights-preview="true"');
-    expect(html.match(/h-\[12px\] w-\[12px\]/g)).toHaveLength(3);
+    expect(html).not.toContain('data-sidebar-traffic-lights-preview');
+    expect(html).not.toContain('bg-[#FF5F57]');
+    expect(html).not.toContain('bg-[#FEBC2E]');
+    expect(html).not.toContain('bg-[#28C840]');
     expect(html).toContain('flex shrink-0 items-center gap-4');
     expect(html).toContain('px-5 pt-5');
     expect(renderTitleBar('win32', { isSidebarCollapsed: true })).not.toContain('data-sidebar-traffic-lights-preview');
     expect(renderTitleBar('darwin')).toBe('');
-    vi.stubEnv('DEV', false);
-    expect(renderTitleBar('win32')).not.toContain('data-sidebar-traffic-lights-preview');
   });
 
   test('defaults to a 260px sidebar with an 18px enterprise-name gap and bold enterprise name', () => {
