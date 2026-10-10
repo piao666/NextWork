@@ -556,6 +556,17 @@ const SKILLS_CONFIG_FILE = 'skills.config.json';
 const SKILL_STATE_KEY = 'skills_state';
 const WATCH_DEBOUNCE_MS = 250;
 
+/**
+ * 技能目录全量同步扫描的耗时告警阈值（毫秒）。
+ *
+ * 单次扫描本身只要几百毫秒，但 `listSkills()` 会被多个 IPC handler 每次都整份重扫，
+ * `scheduleNotify()` 里又是两段同步 IO 串着跑，启动期并发起来能把主进程 event loop
+ * 整个按住——2026-10-10 启动实测冻结 6.4s，两个无关探针的 900ms/1500ms 定时器被同时
+ * 推迟到 6383ms/7769ms。这些扫描原先一行日志都不打，冻结时完全查不到是谁在跑，
+ * 所以超过这个阈值就落一行，用于归因。
+ */
+const SLOW_SKILL_SCAN_LOG_MS = 200;
+
 const FRONTMATTER_RE = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/;
 
 /** 中文字符判定（应用层硬闸补齐 nameZh/descriptionZh 用）。 */
@@ -2641,6 +2652,10 @@ export class SkillManager {
     }
   }
   listSkills(): SkillRecord[] {
+    // 全同步遍历：每个技能目录三次同步 IO（existsSync/readFileSync/statSync）。这个函数
+    // 被多个 IPC handler 每次都整份重扫，启动期几次并发调用会把主线程按住好几秒
+    // （2026-10-10 启动实测 event loop 冻结 6.4s）。超过阈值落一行，方便归因到调用方。
+    const listStartedAt = Date.now();
     const root = this.ensureSkillsRoot();
     const state = this.loadSkillStateMap();
     const defaults = this.loadSkillsDefaults([root]);
@@ -2681,6 +2696,10 @@ export class SkillManager {
       if (orderA !== orderB) return orderA - orderB;
       return a.name.localeCompare(b.name);
     });
+    const listCost = Date.now() - listStartedAt;
+    if (listCost > SLOW_SKILL_SCAN_LOG_MS) {
+      console.log(`[skills] listSkills slow: ${listCost}ms for ${skills.length} skills`);
+    }
     return skills;
   }
 
@@ -3471,14 +3490,21 @@ export class SkillManager {
     }
     this.notifyTimer = setTimeout(() => {
       this.notifyTimer = null;
+      // 本回调里的两段都是纯同步 IO，整个独占主进程 event loop。
+      // 2026-10-10 启动期实测出现过一次 6.4s 冻结（两个无关探针的 900ms/1500ms 定时器
+      // 被同时推迟到 6383ms/7769ms），而这段时间日志里查不到是谁在跑，所以分开计时，
+      // 超过阈值就落一行，下次复现直接归因，不必再靠推测。
+      const migrateStartedAt = Date.now();
       try {
         this.migrateToCanonicalDirectoryLayout();
       } catch (error) {
         console.warn('[skills] Failed to remove duplicate skill directories after a filesystem change:', error);
       }
+      const migrateCost = Date.now() - migrateStartedAt;
       // Compare against the previous snapshot instead of blindly reattaching
       // watchers and notifying: on Windows fs.watch also reports reads and
       // attribute touches, which used to trigger skill-triggered config restarts.
+      const snapshotStartedAt = Date.now();
       try {
         const snapshot = readSkillWatchSnapshot(this.getSkillWatchRoots(), [SKILL_FILE_NAME, SKILLS_CONFIG_FILE]);
         if (snapshot.readError) throw snapshot.readError;
@@ -3492,6 +3518,10 @@ export class SkillManager {
       } catch (error) {
         // Retain the last readable snapshot; a transient read failure is not a deletion.
         console.warn('[skills] Failed to compare skill definitions:', error);
+      }
+      const snapshotCost = Date.now() - snapshotStartedAt;
+      if (migrateCost + snapshotCost > SLOW_SKILL_SCAN_LOG_MS) {
+        console.log(`[skills] watcher debounce slow: migrateToCanonicalDirectoryLayout=${migrateCost}ms readSkillWatchSnapshot=${snapshotCost}ms`);
       }
     }, WATCH_DEBOUNCE_MS);
   }

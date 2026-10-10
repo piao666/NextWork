@@ -247,6 +247,87 @@ describe('registerScheduledTaskHandlers', () => {
     });
   });
 
+  test('does not resurrect a stray prefix from a polluted gateway session target', async () => {
+    // 2026-10-10 客户机实证：gateway 会话的 lastTo 里存着历史写脏的
+    // `channel:0606…`（0606… 是钉钉私聊 userid，不是群 channel id）。归一化已经
+    // 把它剥成裸 id，gateway 还原那一步绝不能把前缀贴回来 —— 一旦落库带前缀，
+    // dingtalk-connector 会把它整体当成 userId 去查人，发送静默失败。
+    const nativeUserId = '060600286821508330';
+    const request = vi.fn(async () => ({
+      sessions: [
+        {
+          lastChannel: 'dingtalk-connector',
+          lastTo: `channel:${nativeUserId}`,
+          lastAccountId: 'bfefa552',
+        },
+      ],
+    }));
+    const { cronJobService, deps } = makeDeps(OpenClawEnginePhase.Running, {
+      gatewayClient: { request },
+    });
+    registerScheduledTaskHandlers(deps);
+
+    const handler = registeredHandlers.get(ScheduledTaskIpc.Create);
+    await handler?.(undefined, {
+      name: 'dingtalk direct',
+      enabled: true,
+      schedule: { kind: 'cron', expr: '*/15 * * * *' },
+      payload: { kind: PayloadKind.AgentTurn, message: 'hi' },
+      delivery: {
+        mode: DeliveryMode.Announce,
+        channel: 'dingtalk-connector',
+        to: `channel:${nativeUserId}`,
+        accountId: 'bfefa552',
+      },
+    });
+
+    const input = cronJobService.addJob.mock.calls[0][0] as {
+      delivery: Record<string, unknown>;
+    };
+    expect(input.delivery).toEqual({
+      mode: DeliveryMode.Announce,
+      channel: 'dingtalk-connector',
+      to: nativeUserId,
+      accountId: 'bfefa552',
+    });
+  });
+
+  test('still restores the original casing when only the case differs', async () => {
+    const nativeUserId = '060600286821508330X';
+    const request = vi.fn(async () => ({
+      sessions: [
+        {
+          lastChannel: 'dingtalk-connector',
+          lastTo: nativeUserId,
+          lastAccountId: 'bfefa552',
+        },
+      ],
+    }));
+    const { cronJobService, deps } = makeDeps(OpenClawEnginePhase.Running, {
+      gatewayClient: { request },
+    });
+    registerScheduledTaskHandlers(deps);
+
+    const handler = registeredHandlers.get(ScheduledTaskIpc.Create);
+    await handler?.(undefined, {
+      name: 'dingtalk direct',
+      enabled: true,
+      schedule: { kind: 'cron', expr: '*/15 * * * *' },
+      payload: { kind: PayloadKind.AgentTurn, message: 'hi' },
+      delivery: {
+        mode: DeliveryMode.Announce,
+        channel: 'dingtalk-connector',
+        to: nativeUserId.toLowerCase(),
+        accountId: 'bfefa552',
+      },
+    });
+
+    const input = cronJobService.addJob.mock.calls[0][0] as {
+      delivery: Record<string, unknown>;
+    };
+    expect(input.delivery.to).toBe(nativeUserId);
+  });
+
   test('repairs only the casing of an existing WeCom group target', async () => {
     const nativeGroupId = 'wrrQeUDgAAeLCVE2WB3A39jXRlrSVEyA';
     const request = vi.fn(async () => ({

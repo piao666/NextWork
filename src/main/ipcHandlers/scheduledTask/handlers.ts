@@ -276,6 +276,25 @@ function applyLocalAnnounceDeliveryNormalization(
   return { platform, rawTo, parsedConversation };
 }
 
+/**
+ * 判断 gateway 还原值是否只在「大小写」上与当前目标不同。
+ *
+ * 这个还原（`resolveImDeliveryHintsFromSessions`）存在的唯一正当理由是
+ * **找回被会话键小写化的原始大小写**，不包含改结构。2026-10-10 客户机实证：
+ * 任务投递目标被写成 `channel:060600286821508330`（`0606…` 其实是她的钉钉
+ * 私聊 userid，不是群 channel id），归一化刚把它剥成裸 id，这一层又从 gateway
+ * 会话的 `lastTo` 把 `channel:` 前缀原样贴回去 —— 落库带前缀后，
+ * dingtalk-connector 的 `normalizeDingtalkTarget` 只认 `user:`/`group:`，
+ * `messaging.ts` 的兜底分支把整个字符串当成 userId 去查人，必然查不到，
+ * 发送静默失败。用户侧表现就是「钉钉只收到一条、客户端说发了好几条」。
+ *
+ * 所以只有长度与结构相同、仅大小写不同的还原才允许采纳；多了/换了前缀
+ * （`channel:`、`group:`、`user:` 等）一律拒绝，保留归一化后的目标。
+ */
+function isCasingOnlyTargetDifference(current: string, candidate: string): boolean {
+  return current !== candidate && current.toLowerCase() === candidate.toLowerCase();
+}
+
 async function restoreAnnounceDeliveryHintsFromGateway(
   normalizedInput: Record<string, any>,
   context: AnnounceNormalizationContext,
@@ -293,6 +312,11 @@ async function restoreAnnounceDeliveryHintsFromGateway(
   // missing accountId makes the cron delivery route into a fresh "default"
   // account session instead of the existing conversation. Restore both from
   // the gateway's session store, which keeps the original casing.
+  //
+  // 只还原大小写：gateway 里的 `lastTo` 可能本身就是历史写脏的值
+  // （2026-10-10 实证 `channel:0606…` 被当成"权威大小写"贴回已剥净的目标，
+  // 导致钉钉投递连续失败），结构不同的还原一律拒绝。判据见
+  // `isCasingOnlyTargetDifference`。
   try {
     if (await ensureScheduledTaskGatewayClient(getOpenClawRuntimeAdapter)) {
       const client = asGatewayRpcClient(getOpenClawRuntimeAdapter()?.getGatewayClient());
@@ -314,7 +338,7 @@ async function restoreAnnounceDeliveryHintsFromGateway(
             preferredAccountId: context.parsedConversation.accountId,
           });
           if (hints) {
-            if (hints.to !== delivery.to) {
+            if (isCasingOnlyTargetDifference(delivery.to, hints.to)) {
               console.log(
                 '[ScheduledTask] restored delivery.to casing from gateway session:',
                 delivery.to,
@@ -322,6 +346,13 @@ async function restoreAnnounceDeliveryHintsFromGateway(
                 hints.to,
               );
               delivery.to = hints.to;
+            } else if (hints.to !== delivery.to) {
+              console.warn(
+                '[ScheduledTask] ignored non-casing delivery.to from gateway session:',
+                delivery.to,
+                '!=',
+                hints.to,
+              );
             }
             if (!delivery.accountId && hints.accountId) {
               delivery.accountId = hints.accountId;
