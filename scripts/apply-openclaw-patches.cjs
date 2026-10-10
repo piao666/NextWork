@@ -795,6 +795,22 @@ const v20260801StrongPatchValidators = {
       snippets: ['strips Anthropic-namespaced XML function-call wrappers'],
     },
   ],
+  'openclaw-apply-patch-noop-no-terminate.patch': [
+    {
+      file: 'src/agents/apply-patch.ts',
+      snippets: ['LobsterAI: deliberately NOT `terminate: true` for no-op patches'],
+      // `terminate: true` on a no-op patch makes the runner read the tool batch as
+      // an intentional end-of-turn and skip its continuation attempt entirely, so
+      // the model never gets to emit a visible reply. The original was a spread —
+      // `...(result.noOp ? { terminate: true } : {})` — so the probe is the
+      // braced form; the added comment only ever spells it as `` `terminate: true` ``.
+      forbiddenSnippets: ['{ terminate: true }'],
+    },
+    {
+      file: 'src/agents/apply-patch.test.ts',
+      snippets: ['LobsterAI: deliberately NOT terminal — a no-op patch must not end the turn'],
+    },
+  ],
   'openclaw-cli-startup-metadata-windows-timeout.patch': [
     {
       file: 'scripts/write-cli-startup-metadata.ts',
@@ -1276,6 +1292,28 @@ const v20260801StrongPatchValidators = {
         'hasPendingWorkspaceSetupRecovery(source, params.env)',
         'assertIdentity: () => assertConfiguredWorkspaceIdentity(params.source)',
       ],
+    },
+  ],
+  'openclaw-write-noop-no-terminate.patch': [
+    {
+      file: 'src/agents/sessions/tools/write.ts',
+      snippets: [
+        'LobsterAI: deliberately NOT `terminate: true` — same reasoning as the',
+        'the tool loop detector already normalizes built-in write no-ops to',
+      ],
+      // `terminate: true` on a write no-op makes the runner read the tool batch as
+      // an intentional end-of-turn and skip its continuation attempt entirely, so
+      // the model never gets to emit a visible reply (the user sees
+      // 「模型未输出内容」). The patch removes the only such exit in write.ts —
+      // a partial revert would silently bring the aborted turn back, so forbid the
+      // pattern outright. Same probe shape as the edit patch: `terminate: true,`
+      // with the trailing comma, because the added comments only ever spell it as
+      // `` `terminate: true` ``.
+      forbiddenSnippets: ['terminate: true,'],
+    },
+    {
+      file: 'src/agents/sessions/tools/write.test.ts',
+      snippets: ['LobsterAI: deliberately NOT terminal. `terminate: true` makes the runner'],
     },
   ],
   'zz-openclaw-task-cwd-system-prompt.patch': [

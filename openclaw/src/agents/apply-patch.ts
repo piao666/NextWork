@@ -155,10 +155,22 @@ export function createApplyPatchTool(
         signal,
       });
 
+      // LobsterAI: deliberately NOT `terminate: true` for no-op patches — same
+      // reasoning as the edit tool's no-op branches (see edit.ts).
+      //
+      // The runner reads `terminate` as "this tool batch intentionally ended the
+      // turn": resolveSettledToolBatchEvidence sets intentionalTermination from it
+      // (embedded-agent-runner/run/incomplete-turn-recovery.ts) and the runner then
+      // skips its continuation attempt entirely. But a patch the normalizer
+      // (normalizeUpdateComparison folds CRLF and a missing trailing newline) reads
+      // as unchanged says nothing about whether the TASK is finished — it only means
+      // this particular patch produced no content delta. Ending the turn there costs
+      // the model its only chance to say what happened, and the user sees an empty
+      // reply instead of an answer. Report the no-op and let the model pick another
+      // route; re-patch churn is covered independently by the tool loop detector.
       return {
         content: [{ type: "text", text: result.text }],
         details: { summary: result.summary },
-        ...(result.noOp ? { terminate: true } : {}),
       };
     },
   };

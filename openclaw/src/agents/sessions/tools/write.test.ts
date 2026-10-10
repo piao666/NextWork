@@ -173,9 +173,13 @@ describe("write tool", () => {
         tool.execute("call-1", { path: filePath, content }, undefined),
       ).resolves.toMatchObject({ details: { changed: true, created: true } });
       await expect(fs.readFile(filePath)).resolves.toEqual(Buffer.from(content, "utf8"));
-      await expect(
-        tool.execute("call-2", { path: filePath, content }, undefined),
-      ).resolves.toMatchObject({ details: { changed: false }, terminate: true });
+      const noOpResult = await tool.execute("call-2", { path: filePath, content }, undefined);
+      expect(noOpResult).toMatchObject({ details: { changed: false } });
+      // LobsterAI: deliberately NOT terminal. `terminate: true` makes the runner
+      // treat the tool batch as an intentional end-of-turn and skip its continuation
+      // attempt, so the model never gets to emit a visible reply (see write.ts).
+      // A no-op write says nothing about whether the TASK is finished.
+      expect((noOpResult as { terminate?: boolean }).terminate).toBeFalsy();
     },
   );
 
@@ -216,7 +220,7 @@ describe("write tool", () => {
   });
 
   it.each(["hello\n", "café 🦀\r\n日本語 e\u0301\r\n", "\uFFFD\r\n"])(
-    "returns terminal no-op for identical UTF-8 content: %j",
+    "returns a non-terminal no-op for identical UTF-8 content: %j",
     async (content) => {
       const filePath = await createTempPath("identical.txt");
       await fs.writeFile(filePath, content, "utf-8");
@@ -226,7 +230,10 @@ describe("write tool", () => {
 
       const tc0 = expectDefined(result.content[0], "result.content[0] test invariant");
       expect("text" in tc0 ? tc0.text : "").toContain("No changes made");
-      expect((result as { terminate?: boolean }).terminate).toBe(true);
+      // LobsterAI: deliberately NOT terminal — a no-op write must not end the turn
+      // (see write.ts). `terminate: true` here made the runner skip its continuation
+      // attempt, so the model never emitted a visible reply.
+      expect((result as { terminate?: boolean }).terminate).toBeFalsy();
       expect(result.details).toEqual({ changed: false });
       await expect(fs.readFile(filePath)).resolves.toEqual(Buffer.from(content, "utf8"));
     },

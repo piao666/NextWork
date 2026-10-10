@@ -549,13 +549,26 @@ export function createWriteToolDefinition(
         if (signal?.aborted) {
           throw new Error("Operation aborted");
         }
-        // Terminal no-op: file already has identical content.
+        // No-op: file already has identical content.
+        //
+        // LobsterAI: deliberately NOT `terminate: true` — same reasoning as the
+        // edit tool's no-op branches. The runner reads `terminate` as "this tool
+        // batch intentionally ended the turn" (resolveSettledToolBatchEvidence sets
+        // intentionalTermination from it, embedded-agent-runner/run/incomplete-turn-recovery.ts)
+        // and then skips its continuation attempt entirely. A no-op write only means
+        // THIS FILE already holds this content; it says nothing about whether the TASK
+        // is finished. Real case (2026-10-10): the model re-wrote js/level.js with
+        // identical bytes while the turn's output budget was clamped hard by a nearly
+        // full context window, the runner ended the turn right after the tool result,
+        // and the model never got to emit a visible reply — the user saw「模型未输出
+        // 内容」instead of an answer. Re-write churn does not need this escape hatch:
+        // the tool loop detector already normalizes built-in write no-ops to
+        // `noProgress` and warns through argument_churn without blocking the call.
         if (precheck.state === "same") {
           return {
             ...textResult(`No changes made to ${path}. The file already has identical content.`, {
               changed: false,
             } satisfies WriteToolDetails),
-            terminate: true,
           };
         }
         const details = await resolveWriteDetails({ absolutePath, content, ops, path, precheck });

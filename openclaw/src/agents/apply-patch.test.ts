@@ -434,7 +434,7 @@ describe("applyPatch", () => {
     expect(result.summary.modified).toEqual(["source.txt"]);
   });
 
-  it("returns a terminal no-op without rewriting unchanged update hunks", async () => {
+  it("returns a non-terminal no-op without rewriting unchanged update hunks", async () => {
     const memory = createMemoryPatchSandbox({
       "source.txt": "foo\nbar\n",
     });
@@ -456,7 +456,10 @@ describe("applyPatch", () => {
 
     const tool = createApplyPatchTool(memory.options);
     const toolResult = await tool.execute("call-no-op", { input: patch }, undefined);
-    expect(toolResult.terminate).toBe(true);
+    // LobsterAI: deliberately NOT terminal — a no-op patch must not end the turn
+    // (see apply-patch.ts). `terminate: true` here made the runner skip its
+    // continuation attempt, so the model never emitted a visible reply.
+    expect(toolResult.terminate).toBeFalsy();
   });
 
   it("preserves line endings and EOF state for no-op update hunks", async () => {

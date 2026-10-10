@@ -207,30 +207,107 @@ U+201C/U+201D/U+201E/U+201F 的折叠仍在。
 禁止该模式回潮——只断言注释的话，「回退一个分支、留一个分支」这种半吊子改动仍会漏过，
 而它的表现依旧是整轮中断。
 
-**刻意保留的同类出口**：`src/agents/sessions/tools/write.ts:556` 也有一处
-`terminate: true`（`precheck.state === "same"`，文案
-`No changes made to ${path}. The file already has identical content.`），**本补丁不动它**。
+**当时刻意保留的同类出口（1010 已被推翻，见下一节）**：`src/agents/sessions/tools/write.ts`
+原有第三处 `terminate: true`（`precheck.state === "same"`，文案
+`No changes made to ${path}. The file already has identical content.`），0924 当时**不动它**。
 理由是判定方式不同类：`readOriginalWriteState` 做的是**精确逐字节比较**，工具确定无疑
 "文件已经是你要的样子"，此时模型继续对同一文件写同样内容通常意味着它在原地打转，
 终止反而是保护；而 edit 的两处（fuzzy 归一比较、`getNoChangeError`）都是**工具自己
 看不清**改动是否落地，模型有正当的下一步（换改法），终止才是误伤。
 
+这个理由只回答了「比较是否确定」，漏掉了「工具结果是否等于任务结束」——
+2026-10-10 的客户诊断包（`对对对.zip`）证明它同样会吞掉整轮，现已删除。
+
 ### 运行时产物热修（dev 立即生效）
 
 dev 跑的引擎在 `vendor/openclaw-runtime/win-x64/`（`openclaw/dist/` 是同一份 build 的
-复制），四处产物都需要手动热修才能让**当前**会话生效，重启引擎后生效：
+复制）。**当前需要热修的完整清单见下一节**；下表是 0924 edit 那轮的形态，文件名里的
+hash 会随 build 变化：
 
 | 产物 | 形态 |
 | --- | --- |
-| `openclaw/dist/sessions-CIG6ieyG.js` | 未 minify，`{ changed: false }),\n…terminate: true` |
-| `vendor/openclaw-runtime/win-x64/dist/sessions-CIG6ieyG.js` | 同上 |
+| `openclaw/dist/sessions-*.js` | 未 minify，`{ changed: false }),\n…terminate: true` |
+| `vendor/openclaw-runtime/win-x64/dist/sessions-*.js` | 同上 |
 | `vendor/openclaw-runtime/win-x64/dist/worker/worker.mjs` | minified，`{changed:!1}),terminate:!0};` |
 | `vendor/openclaw-runtime/win-x64/gateway-bundle.mjs` | minified，同上 |
 
 两个 minified 产物里 `{changed:!1}),terminate:!0};` 共出现 **3 次**（edit 两处 + write
-一处），热修必须按 edit 独有的文案（`identical to the original.` /
-`produced identical content.`）锚定，否则会误删 write 那处。`gateway.asar` 属发版布局，
+一处），热修必须按各工具独有的文案锚定，否则会误删别处。`gateway.asar` 属发版布局，
 不在此列。
+
+## write / apply-patch 的 no-op 也不再终止整轮（1010）
+
+`openclaw-write-noop-no-terminate.patch` + `openclaw-apply-patch-noop-no-terminate.patch`
+补的是同一个 root cause 的另外两条出口：**no-op 被 runner 读成「任务结束」**。
+
+**复现（2026-10-10 客户诊断包 `对对对.zip`，会话 `f145df02-2a1a-4477-9f95-1ba0061f4c32`，
+标题「你是谁？」）**：用户发「比例不行，而且层级不明显」，模型思考后调 `write` 重写
+`/Users/limengke/NextWork/project/js/level.js`，内容与磁盘**逐字节相同**，工具回
+`No changes made to js/level.js. The file already has identical content.`。此后 runner
+直接收尾：整轮 1m43s，**没有任何可见回复**，用户看到的是
+`[模型未输出内容] 模型已完成思考但未生成可见回复。`
+
+**链路**（引擎日志 `openclaw-2026-10-10.log`，UTC 08:17:44–08:18:24）：
+
+```
+08:18:24 embedded run tool start: runId=f143a195… tool=write
+08:18:24 embedded run tool end:   runId=f143a195… tool=write
+08:18:24 embedded run agent end:  runId=f143a195… isError=false   ← 工具后直接收尾
+08:18:24 embedded run prompt end: durationMs=39394               ← 没有第二轮 prompt start
+```
+
+工具结果 13ms 就回来了（`readOriginalWriteState` 判定 `same`），**没有第二次 LLM 调用**。
+客户端侧 `main-2026-10-10.log:22835` 记的正是兜底出口：
+`[OpenClawRuntime] thinking-only response detected after waiting for follow-up`。
+
+机制与 edit 那节完全同源：`terminate: true` → `resolveSettledToolBatchEvidence` 置
+`intentionalTermination`（`stopReason === "toolUse"` + 全部工具 `terminate === true`，
+本轮两条都满足）→ `resolveSettledToolTerminalContinuationInstruction` 在
+`incomplete-turn-recovery.ts:388` `return null` → 不生成续跑指令。
+
+**加重因素（不是根因）**：该会话上下文已近满窗，引擎把输出预算夹到极小——
+`[completions] clamp_max_tokens provider=lobsterai-server model=qwen3.6-flash
+requested=32768 output=3758 effectiveContext=200000 estimatedInput=196241`。即使不
+`terminate`，3758 tokens 也被长思考吃掉大半。但「整轮一个字都没吐」是 `terminate`
+造成的：没有它，模型至少能拿到一次续跑机会说话。
+
+**`apply-patch` 同类**：`src/agents/apply-patch.ts` 原来也在 `result.noOp` 时返回
+`...(result.noOp ? { terminate: true } : {})`，其 noOp 判据是
+`normalizeUpdateComparison`（只把 CRLF 折成 LF、补一个尾换行）——比 write 的逐字节
+更"宽容"，属于"工具看不清这次 patch 是否真的落地"，与 edit 的两处同性质，一并删除。
+
+**为什么删掉 terminate 不会让模型原地打转**：重复写同样内容本来就由
+`tool-loop-detection` 独立承担——它把内置 write 的 no-op 结果规范化成 `noProgress`
+（`tool-loop-detection.test.ts` 的 `normalizes built-in write no-ops that only differ
+by echoed path`），走 `argument_churn` 警告，且明确 `tool call remains allowed`。
+「防打转」不需要靠 `terminate` 这条把整轮判死的高压手段。
+
+**落盘**：
+- `scripts/patches/v2026.8.1/openclaw-write-noop-no-terminate.patch`（`write.ts` + `write.test.ts`，2 文件）
+- `scripts/patches/v2026.8.1/openclaw-apply-patch-noop-no-terminate.patch`（`apply-patch.ts` + 两个测试，3 文件）
+- `scripts/apply-openclaw-patches.cjs` 的 `v20260801StrongPatchValidators` 各加 entry：
+  write 那处用 `forbiddenSnippets: ['terminate: true,']`，apply-patch 那处原文是 spread，
+  探针用 `forbiddenSnippets: ['{ terminate: true }']`（注释里只写作 `` `terminate: true` ``，
+  不会被误判）
+- `RETAINED_PATCHES` 登记两条；复跑 `Applied: 0, Skipped: 84` 幂等
+
+**运行时产物热修（dev 立即生效，重启引擎后起效）**：这次共 **7 个文件 / 10 处**。
+未 minify 的那处必须注意——`)` 要留在捕获组内，否则 `textResult(...)` 会丢掉闭括号
+（本轮踩过一次，靠 `node --check` 抓出来）：
+
+| 产物 | 处数 | 形态 |
+| --- | --- | --- |
+| `openclaw/dist/sessions-BLtbL3p7.js` | 1 | 未 minify，write |
+| `openclaw/dist/core-coding-tools-9WWCZXPY.js` | 1 | 未 minify，apply-patch |
+| `openclaw/dist/worker/worker.mjs` | 2 | minified，write + apply-patch |
+| `vendor/openclaw-runtime/win-x64/dist/sessions-BLtbL3p7.js` | 1 | 未 minify，write |
+| `vendor/openclaw-runtime/win-x64/dist/core-coding-tools-9WWCZXPY.js` | 1 | 未 minify，apply-patch |
+| `vendor/openclaw-runtime/win-x64/dist/worker/worker.mjs` | 2 | minified，write + apply-patch |
+| `vendor/openclaw-runtime/win-x64/gateway-bundle.mjs` | 2 | minified，write + apply-patch |
+
+`gateway.asar` 属发版布局，不热修。**同一文件内多条规则必须串行累积**，不能都用原始
+内容 replace——否则后写覆盖前写，只生效最后一条（本轮也踩过）。改完 7 个文件全部跑过
+`node --check`。
 
 ## 入站元信息不再外泄渠道原生用户标识（0924）
 

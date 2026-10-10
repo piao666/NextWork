@@ -70,7 +70,6 @@ it("awaits one patch-owned root before completing a host no-op envelope", async 
     await expect(execution).resolves.toMatchObject({
       content: [{ type: "text", text: "No changes made to note.txt." }],
       details: { summary: { added: [], modified: [], deleted: [] } },
-      terminate: true,
     });
     expect(rootCalls).toBe(1);
     await expect(fs.readFile(filePath, "utf8")).resolves.toBe("unchanged\n");
