@@ -119,6 +119,16 @@ const KIMI_K3_SERVER_MODEL_IDS = new Set([
   'kimik3youdaoinner',
 ]);
 
+/**
+ * 套餐专属 K3 id 判定，喂给 resolveServerModelRefForRun 的
+ * isKnownServerModelCandidate（main.ts 的 ensureServerModelReadyForRun）：裸 id
+ * 不在任何 provider 清单里时，若命中则 fail-closed 要求刷新目录，避免把一个其实
+ * 属于套餐的模型错分给 custom provider。
+ *
+ * 认的是上游套餐的命名习惯（`-YoudaoInner` 后缀）。2026-10-10 实测 NextWork 服务端
+ * 29 条模型全为纯模型名、`YoudaoInner` 出现 0 次，所以当前恒为 false —— 但这条
+ * fail-closed 通路本身要守住，别随上游命名变化再漏掉。
+ */
 export const isKnownPackageKimiK3ModelId = (modelId: string): boolean =>
   modelId.trim().toLowerCase() === 'kimi-k3-youdaoinner';
 
