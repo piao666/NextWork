@@ -44,7 +44,15 @@ const MEDIA_OUTPUT_PATTERN = /图片|图像|海报|logo|插画|壁纸|图标|头
 const MEDIA_GENERATION_ACTION_PATTERN = /生成|制作|创建|创作|画(?:一|个|张|幅|出|下)|绘制|渲染|做(?:一|个|张|段|下)|generate|create|make|draw|render/i;
 const EXPLICIT_MEDIA_GENERATION_PATTERN = /生图|文生图|图生图|图片生成|图像生成|视频生成|文生视频|图生视频|画画|画个/i;
 
-const hasMediaGenerationIntent = (userPrompt?: string): boolean =>
+/**
+ * 本轮用户措辞是不是在要求生图/生视频。2026-10-10 起对外导出：main.ts 的媒体轮
+ * 判定（src/main/mediaTurnModelRouting.ts）复用它来决定「本轮由哪个模型驱动」。
+ *
+ * ⚠️ 作用域纪律（同 mediaGenerationPolicy.ts 里那段「别再往那张词表加词」）：
+ * 这里的判据**只**回答「这一轮要不要走媒体生成」，**不得**用来决定媒体技能对模型
+ * 是否可见（那条判据是 prefersPlatformMediaTools，刻意不看措辞）。词表也不要加词。
+ */
+export const hasMediaGenerationIntent = (userPrompt?: string): boolean =>
   typeof userPrompt === 'string'
   && (EXPLICIT_MEDIA_GENERATION_PATTERN.test(userPrompt)
     || (MEDIA_OUTPUT_PATTERN.test(userPrompt) && MEDIA_GENERATION_ACTION_PATTERN.test(userPrompt)));

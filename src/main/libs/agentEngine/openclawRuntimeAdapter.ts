@@ -1120,14 +1120,30 @@ type RunTurnOptions = {
    * (renderer services/modelModePreference.ts, per-session since 2026-09-24):
    * the user picked this model on purpose.
    *
-   * Needed because the UI writes the picked model into the agent default too,
-   * so `session.modelOverride !== agentDefault` — the only signal
-   * isSessionModelUserPicked has — is false for a real pick and the session
-   * looks auto-routed. Without this flag a disabled user-picked model gets
-   * silently switched by auto failover / tier routing instead of stopping and
-   * showing the error (2026-09-22 user report).
+   * Since 2026-10-09 the UI no longer writes the picked model into the agent
+   * default (home pick is redux-only), so `session.modelOverride !==
+   * agentDefault` — the only signal isSessionModelUserPicked has — is normally
+   * already true for a real pick. This flag still matters for the shape where
+   * the override happens to EQUAL the agent default (AgentSettingsPanel changed
+   * the agent default, restoreAutoModelMode, or an auto pre-run failover moved
+   * the baseline): there isSessionModelUserPicked misfires and this flag is the
+   * only reliable signal. Without it a disabled user-picked model gets silently
+   * switched by auto failover / tier routing instead of stopping and showing the
+   * error (2026-09-22 user report).
    */
   manualModelSelection?: boolean;
+  /**
+   * 本轮是媒体生成轮（生图/生视频），由 main.ts 判定后下发（口径见
+   * src/main/mediaTurnModelRouting.ts）。媒体轮有两条铁律：
+   *   1) 忽略手选的对话模型，本轮由 agent 默认模型驱动 —— 手选模型跑不了不该
+   *      连累一轮生图（2026-10-10 用户报告：手选 kimi-k3 后「生成一张粉色沙滩
+   *      大海的图片」直接弹「当前模型配置暂不兼容」）；
+   *   2) 全程**不写库** —— 不清 session.modelOverride、不改 agent 默认模型，
+   *      手选态一个字都不动。换模型只落在本轮的 effectiveModel 与 sessions.patch。
+   * 媒体后端模型不在这里，它照旧按 mediaSelection 走默认图/视频模型。
+   * 未传（undefined）＝普通轮，行为与改造前逐字一致。
+   */
+  mediaGenerationTurn?: boolean;
 };
 
 type ActiveTurn = {
@@ -1147,13 +1163,19 @@ type ActiveTurn = {
   emptyResponseRetryAttempt?: number;
   /**
    * 渲染层处于手选模型模式（按**会话**判定后下发，见 renderer
-   * services/modelModePreference.ts）。UI 手选会
-   * 把选中的模型同时写进 agent 默认模型，于是 isSessionModelUserPicked 那套
-   * 「override ≠ agent 默认」的判据对手选失效（两者相等），会话看起来像 auto
-   * 路由。没有这个标志，手选的模型一旦被上游下架就会被 auto failover / 档位
-   * 路由悄悄换掉，而不是停下来报错（2026-09-22 用户反馈）。
+   * services/modelModePreference.ts）。2026-10-09 起首页手选不再写 agent 默认
+   * 模型，所以「override ≠ agent 默认」通常已能判出手选；这条标志只在两者恰好
+   * 相等时（agent 默认被改过 / auto 换过基线）仍是唯一可靠信号。没有它，手选的
+   * 模型一旦被上游下架就会被 auto failover / 档位路由悄悄换掉，而不是停下来报错
+   * （2026-09-22 用户反馈）。
    */
   manualModelSelection?: boolean;
+  /**
+   * 本轮是媒体生成轮（生图/生视频），由 main.ts 判定后下发。见
+   * RunTurnOptions.mediaGenerationTurn —— 这里存一份是为了让错误后 failover
+   * （stopped-by-error 分支）也认这把刀：媒体轮不换模型，如实报错。
+   */
+  mediaGenerationTurn?: boolean;
   /**
    * Auto-mode failover re-send payload (2026-09-17 leader decision ①: a
    * disabled/overloaded model must switch candidates and retry, not surface
@@ -5828,6 +5850,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       selectedTextSnippets: options.selectedTextSnippets,
       browserAnnotations: options.browserAnnotations,
       manualModelSelection: options.manualModelSelection === true,
+      mediaGenerationTurn: options.mediaGenerationTurn === true,
     });
   }
 
@@ -5851,6 +5874,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       selectedTextSnippets: options.selectedTextSnippets,
       browserAnnotations: options.browserAnnotations,
       manualModelSelection: options.manualModelSelection === true,
+      mediaGenerationTurn: options.mediaGenerationTurn === true,
     });
   }
 
@@ -7133,13 +7157,28 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     let classifyPluginEntries: readonly TurnPluginIndexEntry[] = [];
     let tierClassifyHistoryUserMessages: string[] = [];
     let tierClassifyRuleHit: ClassificationRuleHit | null = null;
+    // 【媒体生成轮 · 2026-10-10】本轮由 main.ts 判定为生图/生视频（判据见
+    // src/main/mediaTurnModelRouting.ts）。这类轮次把手选的对话模型中立化：
+    // 驱动模型改用 agent 默认，且**全程不写库**——手选态一个字都不动（不
+    // session.modelOverride 清引用，也不改 agent 默认模型）。见 RunTurnOptions
+    // 上这段字段的完整说明。代价与边界（普通轮零影响、只看本轮措辞）都在那里。
+    const mediaNeutralized = options.mediaGenerationTurn === true;
     // 【非 auto 模式 · 本版本不改】用户手选模型（manualModelSelection，或会话
     // modelOverride 偏离 agent 默认）时整块路由跳过：选了什么模型就跑什么模型，
     // 意图分类器不得改判、不得升档。技能/插件不在这道门的管辖内 —— 它们是
     // 「对话上下文」的一部分，仍按 automaticSkillRoutingAllowed 正常执行（见上面
     // 的技能前置段）。分类器在非 auto 下不下发技能清单、不产出 skillId，技能走
     // 原 two-stage 路径，与改造前完全一致。
-    if (isEngineRouteTierEnabled() && !this.isSessionModelUserPicked(session) && !options.manualModelSelection) {
+    //
+    // 媒体轮也走这道门（mediaNeutralized）：本轮已固定用 agent 默认模型，档位
+    // 分类器不得再改判/升档 —— 档位链按**文本**能力排序，升档目标可能是读不了图
+    // 的纯文本模型，落到媒体轮上会重演读图失败面。
+    if (
+      isEngineRouteTierEnabled()
+      && !this.isSessionModelUserPicked(session)
+      && !options.manualModelSelection
+      && !mediaNeutralized
+    ) {
       // 2026-09-17 leader decision: skill / digital-employee involvement is
       // no longer hard-forced to the strong tier (0916's skill-forced rule
       // fabricated a complex verdict and skipped the classifier — a
@@ -7309,9 +7348,11 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     //
     // ⚠️ 只清 auto 态（`manualModelSelection !== true`）：手选态下这份引用可能是
     // 用户真的选了它 —— 不清、不换，让引擎的报错如实展示。完整纪律见
-    // coworkAutoFailover.ts 文件头的《改这条链路之前必读》。
+    // coworkAutoFailover.ts 文件头的《改这条链路之前必读》。媒体轮（mediaNeutralized）
+    // 同理不清：它只是本轮不采用手选，不代表可以动用户写在会话里的选择。
     if (
-      options.manualModelSelection !== true
+      !mediaNeutralized
+      && options.manualModelSelection !== true
       && isRetiredServerModelRef(
         session.modelOverride,
         this.options.getAutoFailoverAvailableModelIds?.() ?? null,
@@ -7327,13 +7368,23 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       session.modelOverride = '';
     }
 
-    const rawCurrentModel = session.modelOverride || agent?.model || '';
+    // 媒体轮按「会话没有 override」处理：驱动模型直接回落 agent 默认，本轮不读
+    // 用户手选（2026-10-10 用户要求）。下面两处写库都被 mediaNeutralized 挡住，
+    // 所以手选态一个字都不动 —— 只是这一轮不用它。
+    const effectiveOverride = mediaNeutralized ? '' : (session.modelOverride || '');
+    const rawCurrentModel = effectiveOverride || agent?.model || '';
     // Normalize only agent-level model refs (may need provider migration).
     // Session modelOverride is user-selected and must not be rewritten.
-    const currentModel = session.modelOverride
+    const currentModel = effectiveOverride
       ? rawCurrentModel
       : (rawCurrentModel ? this.normalizeModelRef(rawCurrentModel) : '');
-    if (!session.modelOverride && currentModel && currentModel !== rawCurrentModel && agent?.id) {
+    if (
+      !mediaNeutralized
+      && !session.modelOverride
+      && currentModel
+      && currentModel !== rawCurrentModel
+      && agent?.id
+    ) {
       this.store.updateAgent(agent.id, { model: currentModel });
     }
 
@@ -7359,9 +7410,11 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // the turn aims at a vision-capable catalog model instead.
     // Same gate as tier routing above — a user-picked model is a user
     // decision and keeps today's behaviour (including the renderer hint).
+    // 媒体轮同样跳过：本轮驱动模型已固定为 agent 默认，不再改判。
     const visionRoutingApplies = isEngineRouteTierEnabled()
       && !this.isSessionModelUserPicked(session)
-      && !options.manualModelSelection;
+      && !options.manualModelSelection
+      && !mediaNeutralized;
     const turnImageCount = options.imageAttachments?.length ?? 0;
     // Pure vision-filtered snapshot (generation models and the text-only
     // reverse whitelist are already excluded at the injection site); null
@@ -7730,7 +7783,9 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
           // openclawModelThinkingLevels.resolveSessionDefaultThinkingLevel）。
           thinkingLevel: session.thinkingLevel
             || resolveSessionDefaultThinkingLevel(effectiveModel),
-          source: session.modelOverride
+          // 媒体轮即便会话里攥着 override，补丁来源也记 AgentModel —— 与本轮生效
+          // 模型（agent 默认）一致，免得确认态跳过逻辑与错误语义按手选走。
+          source: session.modelOverride && !mediaNeutralized
             ? SessionModelPatchSource.SessionOverride
             : SessionModelPatchSource.AgentModel,
         });
@@ -7750,7 +7805,9 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         const message = error instanceof Error ? error.message : String(error);
         const nextModel = this.resolveStartupModelRejectionFailover({
           session,
-          manualModelSelection: options.manualModelSelection,
+          // 媒体轮与手选态同一出口：不换模型、不重试，让引擎的报错如实出去
+          // （复用 resolveStartupModelRejectionFailover 的手选短路）。
+          manualModelSelection: options.manualModelSelection === true || mediaNeutralized,
           failedModel: effectiveModel,
           triedModels: startupSyncTriedModels,
           errorMessage: message,
@@ -7966,6 +8023,9 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       // the failover decision runs in the chat.final handler, which only has
       // the ActiveTurn. See RunTurnOptions.manualModelSelection.
       manualModelSelection: options.manualModelSelection === true,
+      // 同上：错误后 failover 也在 chat.final 里判，媒体轮必须在那里就认得出来
+      // （媒体轮不换模型）。见 RunTurnOptions.mediaGenerationTurn。
+      mediaGenerationTurn: options.mediaGenerationTurn === true,
       emptyResponseRetryAttempt: options.emptyResponseRetryAttempt ?? 0,
       // Re-send payload for the auto failover path (2026-09-17): real turns
       // only — the prewarm ping never fails a user turn over. The options
@@ -13887,9 +13947,12 @@ this.logAssistantModelLabel(
         && failoverSession
         && !this.isSessionModelUserPicked(failoverSession)
         // 手选模型绝不被 failover 换掉：停下来让用户看到错误、自己决定换哪个
-        // （2026-09-22 用户要求）。isSessionModelUserPicked 在这里判不出来 ——
-        // UI 手选把选中的模型同时写进了 agent 默认模型，两者相等。
+        // （2026-09-22 用户要求）。2026-10-09 起首页手选不再写 agent 默认模型，
+        // 所以「两者相等」只在 agent 默认被改过 / 换过基线时成立，这条标志仍是
+        // 那道兜底。媒体轮同理不换（2026-10-10）：本轮驱动模型本就是 agent 默认，
+        // 换到别的候选反而可能跑不了图，如实报错即可。
         && !turn.manualModelSelection
+        && !turn.mediaGenerationTurn
         && turn.autoFailover
         && !turn.isPrewarmTurn
         && !this.stoppedSessions.has(sessionId)

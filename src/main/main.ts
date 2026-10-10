@@ -599,6 +599,7 @@ import {
   MediaGenerationRequestType,
   summarizeMediaGenerationParamsForLog,
 } from './mediaGenerationReferences';
+import { isMediaGenerationTurn } from './mediaTurnModelRouting';
 import { OpenClawSessionIpc } from './openclawSession/constants';
 import { OpenClawSessionPolicyIpc } from './openclawSessionPolicy/constants';
 import {
@@ -7281,6 +7282,13 @@ if (!gotTheLock) {
      * 陈旧引用是系统留下的脏数据，留着只会让每轮失败。
      */
     manualModelSelection?: boolean;
+    /**
+     * 本轮是媒体生成轮（生图/生视频），判定口径见 src/main/mediaTurnModelRouting.ts。
+     * 媒体轮**忽略手选的对话模型**，直接用 agent 默认模型（2026-10-10 用户要求：
+     * 手选模型跑不了不该连累一轮生图）；同时**不动**会话里攥着的手选引用 —— 只是
+     * 这一轮不用它。
+     */
+    mediaGenerationTurn?: boolean;
   }): string => {
     const coworkStore = getCoworkStore();
     const session = options.sessionId
@@ -7299,7 +7307,8 @@ if (!gotTheLock) {
     // "model not allowed" 如实展示给用户，由他自己改。完整纪律见
     // coworkAutoFailover.ts 文件头的《改这条链路之前必读》。
     if (
-      options.manualModelSelection !== true
+      options.mediaGenerationTurn !== true
+      && options.manualModelSelection !== true
       && session?.modelOverride
       && isRetiredServerModelRef(session.modelOverride, getAutoFailoverAvailableModelIds())
     ) {
@@ -7320,10 +7329,15 @@ if (!gotTheLock) {
       session.modelOverride = '';
     }
     const agentId = options.agentId?.trim() || session?.agentId || 'main';
-    const rawModelRef = options.modelOverride?.trim()
-      || session?.modelOverride?.trim()
-      || getAgentManager().getAgent(agentId)?.model?.trim()
-      || resolveDefaultAgentModelRef();
+    // 媒体轮：本轮忽略手选（options.modelOverride 与 session.modelOverride 都不看），
+    // 直接用 agent 默认模型。上面的陈旧引用清理同样被 mediaGenerationTurn 挡着 ——
+    // 手选态一个字不动，只是这一轮不用它（2026-10-10 用户要求）。
+    const rawModelRef = options.mediaGenerationTurn === true
+      ? (getAgentManager().getAgent(agentId)?.model?.trim() || resolveDefaultAgentModelRef())
+      : (options.modelOverride?.trim()
+        || session?.modelOverride?.trim()
+        || getAgentManager().getAgent(agentId)?.model?.trim()
+        || resolveDefaultAgentModelRef());
     return rawModelRef?.trim() || '';
   };
 
@@ -7504,6 +7518,13 @@ if (!gotTheLock) {
      * gate 错误交给用户看（2026-09-22 用户要求：非 auto 模式不要给我切换）。
      */
     manualModelSelection?: boolean;
+    /**
+     * 本轮是媒体生成轮（见 src/main/mediaTurnModelRouting.ts）。媒体轮**不进**
+     * 下面的候选重试循环 —— 那条链会 updateAgent 把用户的 agent 默认模型整条换掉，
+     * 违反「忽略手选但不写回」。媒体轮只对 agent 默认模型判一次 gate，允许就放行、
+     * 拦下就把错误如实交出去。
+     */
+    mediaGenerationTurn?: boolean;
   }): Promise<{ allowed: true } | { allowed: false; error: string }> => {
     // auto 态的候选重试：只在引擎 gate 拦下、且用户没手选时才换模型。候选一律由
     // resolveNextAutoFailoverModel 从路由链里取（见下面的循环），**不许**把用户
@@ -7517,6 +7538,7 @@ if (!gotTheLock) {
       gate.allowed === true
       || hasUserOverride
       || options.manualModelSelection === true
+      || options.mediaGenerationTurn === true
       || !isAutoFailoverEnabled()
       || !isEngineRouteTierEnabled()
     ) {
@@ -11432,6 +11454,16 @@ if (!gotTheLock) {
           mediaReferencesBySession.delete(session.id);
         }
 
+        // 本轮是不是媒体生成轮（口径见 src/main/mediaTurnModelRouting.ts）。判定
+        // 必须落在下面的服务端模型 gate **之前**：那个 gate 决定整轮跑不跑得起来，
+        // 而它是按模型判的 —— 媒体轮得先把自己认出来，才不会被手选模型的 gate 错误
+        // 拦下（2026-10-10 用户实测：手选 kimi-k3 + 「生成一张粉色沙滩大海的图片」
+        // 直接弹「当前模型配置暂不兼容」，图根本没生成）。
+        //
+        // 只看本轮措辞，不带跨轮记忆 —— 跨轮版本会把紧跟生图的一句「你好」也判成
+        // 媒体轮、换掉用户手选的模型，当天加当天撤，理由见该模块文件头。
+        const mediaGenerationTurn = isMediaGenerationTurn(prompt);
+
         if (options.imageAttachments?.length) {
           console.log('[Cowork:StartSession] imageAttachments received via IPC:', {
             count: options.imageAttachments.length,
@@ -11478,6 +11510,7 @@ if (!gotTheLock) {
           modelOverride: options.modelOverride,
           agentId: options.agentId,
           manualModelSelection: options.manualModelSelection === true,
+          mediaGenerationTurn,
         });
         console.log(
           '[CoworkFirstResponseTiming] server model gate.',
@@ -11635,6 +11668,7 @@ if (!gotTheLock) {
             selectedTextSnippets,
             browserAnnotations,
             manualModelSelection: options.manualModelSelection === true,
+            mediaGenerationTurn,
           })
           .catch(error => {
             console.error('[Cowork] session error:', error);
@@ -11740,9 +11774,15 @@ if (!gotTheLock) {
         if (engineStatus.phase !== 'running') {
           return getEngineNotReadyResponse(engineStatus);
         }
+        // 本轮是不是媒体生成轮：与 startSession 同一口径（判据说明见那里与
+        // src/main/mediaTurnModelRouting.ts）。必须落在下面的 gate 之前 —— 否则
+        // 手选模型跑不了时，这一轮生图会先被 gate 用旧模型拦下。
+        // 同样只看本轮措辞，不带跨轮记忆。
+        const mediaGenerationTurn = isMediaGenerationTurn(options.prompt);
         const modelRunGate = await ensureServerModelReadyForRunWithAutoFailover({
           sessionId: options.sessionId,
           manualModelSelection: options.manualModelSelection === true,
+          mediaGenerationTurn,
         });
         console.log(
           '[CoworkFirstResponseTiming] continue server model gate.',
@@ -11961,6 +12001,8 @@ if (sessionAgentId !== 'main') {
               skipInitialUserMessage: true,
               clarifyGate: true,
               manualModelSelection: options.manualModelSelection === true,
+              // 与原轮同一判定：合成天气轮是这一轮的续传，模型口径不能跳变。
+              mediaGenerationTurn,
             })
             .catch(error => {
               console.error('[Cowork] continue error:', error);
@@ -12133,6 +12175,7 @@ if (sessionAgentId !== 'main') {
             selectedTextSnippets,
             browserAnnotations,
             manualModelSelection: options.manualModelSelection === true,
+            mediaGenerationTurn,
           })
           .catch(error => {
             console.error('[Cowork] continue error:', error);

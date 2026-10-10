@@ -132,14 +132,26 @@ export type CoworkStartOptions = {
   browserAnnotations?: CoworkBrowserAnnotationMessageBatch[];
   /**
    * 渲染层处于手选模型模式（由渲染层按**会话**判定后随载荷下发，见
-   * renderer services/modelModePreference.ts）。UI 手选会
-   * 把选中的模型同时写进 agent 默认模型，于是 adapter 里
-   * isSessionModelUserPicked 那套「override ≠ agent 默认」的判据对手选失效，
-   * 手选会话看起来像 auto 路由。没有这个标志，手选模型被上游下架后会被 auto
-   * failover / 档位路由悄悄换掉，而不是停下来报错（2026-09-22 用户要求：
-   * 非 auto 模式必须第一时间停止并在对话里标注模型不可用）。
+   * renderer services/modelModePreference.ts）。
+   *
+   * 2026-10-09 起这条标志不再等于「override ≠ agent 默认」那条判据 —— 首页手选
+   * 已不再把选中的模型写进 agent 默认模型（见 CoworkPromptInput.tsx 手选分支的
+   * 注释），两者通常不相等。但当 override 恰好等于 agent 默认时（AgentSettingsPanel
+   * 改过 agent 默认、restoreAutoModelMode、或 auto 预跑 failover 换过基线），
+   * isSessionModelUserPicked 会把这轮误判成 auto，此时这条标志仍是唯一可靠信号。
+   * 没有这个标志，手选模型被上游下架后会被 auto failover / 档位路由悄悄换掉，
+   * 而不是停下来报错（2026-09-22 用户要求：非 auto 模式必须第一时间停止并在对话
+   * 里标注模型不可用）。
    */
   manualModelSelection?: boolean;
+  /**
+   * 本轮被判为媒体生成轮（生图/生视频），由 main.ts 判定后下发（判定口径见
+   * src/main/mediaTurnModelRouting.ts）。媒体轮**忽略手选的对话模型**、改用
+   * agent 默认模型驱动，且全程不写库（不清 session.modelOverride、不改 agent
+   * 默认模型）；媒体后端模型照旧按 mediaSelection 走默认图/视频模型。
+   * 未传（undefined）＝普通轮，行为与改造前逐字一致。
+   */
+  mediaGenerationTurn?: boolean;
 };
 
 export type CoworkContinueOptions = {
@@ -164,6 +176,8 @@ export type CoworkContinueOptions = {
   browserAnnotations?: CoworkBrowserAnnotationMessageBatch[];
   /** 见 CoworkStartOptions.manualModelSelection。 */
   manualModelSelection?: boolean;
+  /** 见 CoworkStartOptions.mediaGenerationTurn。 */
+  mediaGenerationTurn?: boolean;
 };
 
 export interface CoworkSessionPatchResult {

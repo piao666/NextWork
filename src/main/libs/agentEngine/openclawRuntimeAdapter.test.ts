@@ -4197,6 +4197,37 @@ test('continueSession continues after a redundant session override patch times o
   ]);
 });
 
+test('媒体轮改用 agent 默认模型驱动，忽略手选的对话模型', async () => {
+  const agentModel = 'lobsterai-server/qwen3.6-plus-YoudaoInner';
+  const { adapter, requests } = createRunTurnAdapter({
+    sessionModelOverride: 'lobsterai-server/kimi-k3',
+    agentModel,
+  });
+
+  await adapter.continueSession('session-1', '生成一张粉色沙滩大海的图片', {
+    manualModelSelection: true,
+    mediaGenerationTurn: true,
+  });
+
+  const patch = requests.find((request) => request.method === 'sessions.patch');
+  expect(patch?.params.model).toBe(agentModel);
+});
+
+test('普通轮仍然用手选的对话模型（媒体轮中立化不波及普通轮）', async () => {
+  const override = 'lobsterai-server/kimi-k3';
+  const { adapter, requests } = createRunTurnAdapter({
+    sessionModelOverride: override,
+    agentModel: 'lobsterai-server/qwen3.6-plus-YoudaoInner',
+  });
+
+  await adapter.continueSession('session-1', '帮我解释一下这段代码', {
+    manualModelSelection: true,
+  });
+
+  const patch = requests.find((request) => request.method === 'sessions.patch');
+  expect(patch?.params.model).toBe(override);
+});
+
 test('continueSession rejects an unconfirmed session override patch timeout before chat.send', async () => {
   const model = 'lobsterai-server/qwen3.6-plus-YoudaoInner';
   const { adapter, requests } = createRunTurnAdapter({

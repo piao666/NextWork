@@ -52,13 +52,23 @@
  *    陈旧引用同理：手选态下宁可让它报错，也不能替用户清掉或换掉。
  * 3) 换模型时**只走路由链**，绝不能把用户手选的模型、或非 auto 路径上的模型
  *    当成候选 —— 那等于把用户的选择偷偷搬进 auto 的路由里。
+ * 4) 媒体生成轮（2026-10-10，生图/生视频）：**忽略手选的对话模型**，本轮由 agent
+ *    默认模型驱动 —— 手选模型跑不了不该连累一轮生图（用户实测：手选 kimi-k3 后
+ *    「生成一张粉色沙滩大海的图片」直接弹「当前模型配置暂不兼容」，图没生成）。
+ *    判据与边界（只看本轮措辞、普通轮零影响）见 src/main/mediaTurnModelRouting.ts。
+ *    它借的是**上面两把既有刀**（手选短路），不是第三种 auto 模式：**不许**给媒体轮
+ *    派 auto failover 候选，更**不许**在媒体轮里 updateAgent 换基线 —— 忽略手选但
+ *    **不写回**（不清 session.modelOverride、不改 agent 默认模型）是硬约束。
  *
  * 落点清单（动其中任何一处，都回到这份纪律复核一遍）：
  *   - main.ts   resolveCoworkRunModelRef —— auto 态的陈旧引用清理
  *   - main.ts   ensureServerModelReadyForRunWithAutoFailover —— 候选重试
  *   - adapter   runTurn 的陈旧引用清理、resolveStartupModelRejectionFailover
  *   - adapter   引擎档位路由升级、vision 路由
- * 所有落点都必须带 `options.manualModelSelection !== true` 这一刀。
+ *   - adapter   错误后 failover（chat.final 分支）
+ * 所有落点都必须带 `options.manualModelSelection !== true` 这一刀；媒体轮的落点
+ * 额外带 `mediaGenerationTurn !== true` —— 语义同样是「不换模型」，但对媒体轮而言
+ * 「不写库」是硬约束，任何新写点都要先回到这份纪律复核。
  */
 
 import { isProviderRateLimitText } from '../../../common/coworkErrorClassify';
