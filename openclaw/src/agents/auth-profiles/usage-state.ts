@@ -34,7 +34,11 @@ export function resetAuthProfileFailureState(
 /** Returns true for providers whose auth-profile cooldowns are provider-managed. */
 export function isAuthCooldownBypassedForProvider(provider: string | undefined): boolean {
   const normalized = normalizeProviderId(provider ?? "");
-  return normalized === "openrouter" || normalized === "kilocode";
+  // LobsterAI's proxy owns login refresh and user quota enforcement. Its shared
+  // proxy credential must not disable unrelated models after one upstream fails.
+  return (
+    normalized === "openrouter" || normalized === "kilocode" || normalized === "lobsterai-server"
+  );
 }
 
 // Per-attempt transient failures (#87462, #116464): block only the failing

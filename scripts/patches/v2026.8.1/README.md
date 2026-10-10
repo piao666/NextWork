@@ -1785,3 +1785,46 @@ rejection，等于没修。
 **同期旁支（未处理）**：`b1739885-…` 这个 agent 为何在引擎里不存在，疑似老 home 的 cron 在 8.1
 迁移时把旧 `agentId` 带了过来（最近一条 commit `d6b4d9366` 修的是同一片区域）。不影响本次崩溃修
 复——修好之后这类任务只会静默失败，不会再拖垮引擎。
+
+## 套餐 provider 的凭证冷却不再拖黑同 provider 的兄弟模型（0916 上游 / 1010 落盘）
+
+`openclaw-lobsterai-provider-cooldown.patch`（**照抄上游** `ec08d9193`，merge `c270f921e`，PR #2688）
+给 `isAuthCooldownBypassedForProvider`（`src/agents/auth-profiles/usage-state.ts`）的 provider-managed
+名单加上 `"lobsterai-server"`。三个文件：源改 1 处 + 两个回归测试
+（`usage.test.ts`、`model-auth.profiles.test.ts`）。
+
+**现场**（2026-10-10 客户诊断包 `c4de398a`，appVersion 1.0.1，模型 `lobsterai-server/deepseek-v4.1-flash`）：
+用户发「帮我制作一个关于具身智能机器人研学内容的ppt」，界面报「**当前余额不足，请企业管理员充值
+后继续使用**」，而同一账号的企业算力余额是 **54,435.71**。落库的 errorDetail 原文：
+
+```
+Inline API key for provider "lobsterai-server" is temporarily disabled after a provider
+auth/billing failure. Retry after about 297 minutes, or switch to a different auth profile/API key.
+```
+
+**根因**：我们的套餐 provider 用代理占位符 `apiKey: 'proxy-managed'`（`openclawConfigSync.ts`），
+引擎的 `isConfigBackedInlineProviderApiKey` 判定它是字面量 inline key，于是**把它当凭证熔断** ——
+冷却期内 `assertInlineProviderApiKeyUsable` fail closed，**这个 provider 下所有模型在出门前就被
+拒**。297 分钟 = 300 − 3，对应 `DEFAULT_BILLING_BACKOFF_HOURS = 5`（首次即满额，errorCount 再涨
+指数退避到 24h 上限）；豁免名单里只有 openrouter / kilocode，没有 `lobsterai-server`。
+机制本身没错，是「代理占位符」没跟「托管 provider 的豁免名单」接上 —— 有道那边这个 provider 的
+apiKey 是真凭证（登录 accessToken），熔断有语义；NextWork 迁到 token proxy 后占位符不是凭证。
+（文案误报那一半在同批的 App 层修：`coworkErrorClassify.ts` 的 `ProviderCooldown`，
+2026-10-10。）
+
+**修法**：只改这一个谓词。上游 README 的原话——它是「失败持久化」与「auth 可用性」**共享**的
+谓词，行程里包含已持久化的 `inline-api-key:lobsterai-server` 冷却，改一处两条路都通，
+**不需要凭证或 SQLite 迁移**。
+
+**刻意不动的地方**：其他 provider 的冷却照旧；真实的登录失败与配额耗尽**仍会**到达用户
+（上游 README 明确保证，那两个测试就是钉这条的：冷却被绕过的同时，`hasAvailableAuthForProvider`
+与 `resolveApiKeyForProviderCore` 仍返回可用凭证）。
+
+**测试**：`npm run openclaw:patch` 后 `Applied: 1, Skipped: 84`；复跑 `Applied: 0, Skipped: 85`
+（幂等）。引擎侧 `usage.test.ts` / `model-auth.profiles.test.ts` 各 +1 条（`it.each` 展开），
+`v20260801UpgradeDecisions.test.ts` 的 `RETAINED_PATCHES` +1。
+
+**生效条件**：改的是引擎源码（函数体，无法用字符串热修锚点）→ **必须重建 runtime**（
+`openclaw:runtime:*`）。已发布的 1.0 / 1.0.1 不受本 patch 影响，要发新包才生效。
+
+**退役条件**：上游 `isAuthCooldownBypassedForProvider` 自带 `lobsterai-server` 时删掉本 patch。

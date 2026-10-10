@@ -181,6 +181,25 @@ test('billing: 额度失败 without HTTP code', () => {
   expect(classifyError('预扣费额度失败，用户剩余额度：￥0.000000')).toBe('coworkErrorInsufficientBalance');
 });
 
+// ⚠️ 回归闸（2026-10-10 诊断包 c4de398a）：**有余额却被报「余额不足」**的那次误报。
+// 引擎原文里的 `auth/billing failure` 会被下面 billing 规则的裸词 `billing` 命中，
+// 所以 ProviderCooldown 规则一旦被挪到 billing 规则后面，这条立刻复发。上游
+// `ec08d9193`（PR #2688）同名 key + 同形规则，两种措辞都要认。原文里**没有**任何
+// 余额/额度字样，因此不存在「把真欠费抢过来」的反向风险（同组反证见 billing 各条）。
+test('billing: provider credential cooldown is NOT reported as insufficient balance', () => {
+  const engineText =
+    'Inline API key for provider "lobsterai-server" is temporarily disabled after a provider auth/billing failure. Retry after about 297 minutes, or switch to a different auth profile/API key.';
+  expect(classifyError(engineText)).toBe('coworkErrorProviderCooldown');
+  // 措辞变体：`billing/auth` 倒序、句首小写、provider 名不同，都不能改判。
+  expect(
+    classifyError(
+      'inline api key for provider "some-other" is temporarily disabled after a provider billing/auth failure',
+    ),
+  ).toBe('coworkErrorProviderCooldown');
+  // 固定尾句单独出现（引擎另有出口只带这一半）。
+  expect(classifyError('Switch to a different auth profile/API key.')).toBe('coworkErrorProviderCooldown');
+});
+
 // ==================== Input too long ====================
 
 test('input: context length exceeded', () => {

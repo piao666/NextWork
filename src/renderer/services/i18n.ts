@@ -2172,6 +2172,13 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkErrorFreeQuotaExhausted:
       '当前模型的免费额度已用完，升级套餐后可继续使用。\n\n[立即升级](https://lobsterai.youdao.com/portal)',
     coworkErrorInsufficientBalance: 'API 余额不足，请充值后重试。',
+    // 引擎把套餐 provider 的接入凭证熔断了（不是余额问题）。2026-10-10 诊断包
+    // c4de398a：账上有 54,435.71 却被告知「当前余额不足」，真因是引擎那句
+    // `…temporarily disabled after a provider auth/billing failure…` 被判进 billing。
+    // 判据、现场与代价见 common/coworkErrorClassify.ts 的
+    // CoworkErrorI18nKey.ProviderCooldown。⚠️「与账号余额无关」这句别删。
+    coworkErrorProviderCooldown:
+      '该模型的接入凭证被上游临时停用（与账号余额无关），稍后会自动恢复。可先切换其他模型继续。',
     coworkCreditQuotaBannerTitle: '积分已用尽，请及时充值。',
     coworkCreditQuotaBannerDescription: '已达到使用上限，需购买 token 继续使用。',
     coworkCreditQuotaBannerAction: '去购买',
@@ -6294,6 +6301,11 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkErrorFreeQuotaExhausted:
       'The current model\'s free quota has been used up. Upgrade your plan to continue.\n\n[Upgrade now](https://lobsterai.youdao.com/portal)',
     coworkErrorInsufficientBalance: 'Insufficient API balance. Please top up and try again.',
+    // Upstream cooled down this model's access credential — NOT a balance problem.
+    // See CoworkErrorI18nKey.ProviderCooldown in common/coworkErrorClassify.ts
+    // (2026-10-10 diagnostics bundle c4de398a).
+    coworkErrorProviderCooldown:
+      'This model\'s access credential has been temporarily disabled upstream (not a balance issue). It will recover automatically — switch to another model in the meantime.',
     coworkCreditQuotaBannerTitle: 'Credits used up. Please recharge.',
     coworkCreditQuotaBannerDescription: 'You have reached the usage limit. Purchase tokens to continue.',
     coworkCreditQuotaBannerAction: 'Buy',

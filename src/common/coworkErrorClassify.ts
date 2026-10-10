@@ -21,6 +21,50 @@ export const CoworkErrorI18nKey = {
   QuotaExhausted: 'coworkErrorQuotaExhausted',
   FreeQuotaExhausted: 'coworkErrorFreeQuotaExhausted',
   InsufficientBalance: 'coworkErrorInsufficientBalance',
+  /**
+   * 引擎把 NextWork 套餐 provider 的**接入凭证熔断**了（冷却窗口内请求在出门前被拒）。
+   *
+   * ⚠️ 名字**对齐上游**：有道 `ec08d9193`（2026-09-16，PR #2688）用的就是
+   * `CoworkErrorI18nKey.ProviderCooldown`。保留同名是为了日后上游再动这个 key 时
+   * 能直接对上号 —— 别改名（见 docs/定时任务-英文报错透出链路与上游对照-2026-09-24.md §1.2）。
+   *
+   * 现场（2026-10-10 客户诊断包 c4de398a，会话「…签字证明…有图片版」，账号余额
+   * 54,435.71）：用户发「帮我制作一个关于具身智能机器人研学内容的ppt」，界面报
+   * 「当前余额不足，请企业管理员充值后继续使用」。落库的 errorDetail 原文是
+   *   `Inline API key for provider "lobsterai-server" is temporarily disabled after
+   *    a provider auth/billing failure. Retry after about 297 minutes, or switch to
+   *    a different auth profile/API key.`
+   * —— 引擎说的是「这个 provider 的凭证被临时停用」，**整句话里没有一个字提到余
+   * 额**，却被本文件 billing 规则里的裸词 `billing`（见 ERROR_RULES 的 billing 行）
+   * 抢答成 InsufficientBalance，再被 resolveCoworkErrorCopy 换成企业版文案。用户
+   * 照着「请管理员充值」去做永远修不好。上游对这条错误的定性就是本 key 的注释原话：
+   * **「A persisted local cooldown is not a new provider billing/auth failure.」**
+   *
+   * 引擎侧机制（openclaw/src/agents/auth-profiles/usage.ts）：被判成 `billing` 的
+   * 失败进入 disabled 车道，**首次即满额** `DEFAULT_BILLING_BACKOFF_HOURS = 5` 小时
+   * （297 = 300 − 3，说明熔断记录在这轮请求前 3 分钟；errorCount 再涨会指数退避到
+   * 上限 24 小时）；抛出点是 `assertInlineProviderApiKeyUsable`（fail closed）。
+   * 我们的套餐 provider 用的是代理占位符 apiKey `'proxy-managed'`
+   * （openclawConfigSync.ts:2943），必然命中引擎的 inline-key 判据。
+   *
+   * 为什么单独立一个 key、而不是并进 InsufficientBalance 或 ModelUnavailable：
+   *  - 说「余额不足」是误报，会把人支去充值；
+   *  - 说「模型不可用/请重新选择」也不对 —— 引擎已经给出了正确动作（等冷却、或
+   *    换 auth profile/API key），并进那条会把「稍后会自动恢复」这层信息丢掉；
+   *  - 错误条右侧那个「重试」按钮在这条错误上是**必然失败**的（冷却少则几分钟、
+   *    多则 5~24 小时），文案必须让用户知道要去换模型而不是原地重试。
+   *
+   * ⚠️ 这条只治「文案说不清」。**治本在引擎侧**：把 `lobsterai-server` 加进
+   * `isAuthCooldownBypassedForProvider`（openclaw/src/agents/auth-profiles/usage-state.ts）
+   * —— 上游 `ec08d9193` 的补丁 `openclaw-lobsterai-provider-cooldown.patch` 就是干
+   * 这个的，本仓目前**没抄**（2026-10-10 核对：patches 目录里没有该文件，引擎树里
+   * 名单仍只有 openrouter / kilocode）。补上之后这条错误根本不会产生。
+   *
+   * 分钟数（297 这类）刻意不进文案：本表是「文本 → key」的纯映射，插值要改归类
+   * 架构；原文仍在错误条的「技术详情」里可查。若日后要透出分钟数，落点是
+   * openclawRuntimeAdapter 的 resolveOpenClawRuntimeError，不要在这里塞参数。
+   */
+  ProviderCooldown: 'coworkErrorProviderCooldown',
   RateLimit: 'coworkErrorRateLimit',
   ModelOverloaded: 'coworkErrorModelOverloaded',
   ModelResponseTimeout: 'coworkErrorModelResponseTimeout',
@@ -101,6 +145,29 @@ const OAUTH_TOKEN_PATTERN = String.raw`(?:oauth|access|refresh|bearer|id)[_ -]?t
 const UNAVAILABLE_NETWORK_CODE_PATTERN = String.raw`(?:ECONNREFUSED|ECONNRESET|ECONNABORTED|ENOTFOUND|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|EAI_AGAIN|UND_ERR_[A-Z_]+)`;
 
 const ERROR_RULES: Array<[RegExp, string]> = [
+  // 引擎的「凭证被熔断」提示。**必须排在本表第一位**（2026-10-10 加）。
+  //
+  // 现场（诊断包 c4de398a）：`Inline API key for provider "lobsterai-server" is
+  // temporarily disabled after a provider auth/billing failure. Retry after about
+  // 297 minutes, or switch to a different auth profile/API key.`
+  //
+  // 为什么必须最前：这句话里的 `auth/billing failure` 会被下面 billing 规则里那个
+  // **裸词 `billing`** 命中（见 ERROR_RULES 的 billing 行），于是「凭证被临时停用」
+  // 被说成「API 余额不足」，最终经 resolveCoworkErrorCopy 换成「当前余额不足，请
+  // 企业管理员充值后继续使用」——用户账号里明明有钱。排在第一位就不给那条宽规则
+  // 抢答的机会。
+  //
+  // 为什么不并进上面的 OAuth 规则：`auth profile/API key` 这些词不会命中 OAuth 的
+  // 正则（它认的是 oauth/refresh/token expired 那一族），而且这两件事该给用户的
+  // 动作完全不同 —— OAuth 失效要重新授权，凭证熔断只能等冷却或换模型。
+  //
+  // 判据取的是**特征词组**而非整句：上游改措辞（`billing/auth`、句首大小写）也认
+  // 得出来；`switch to a different auth profile` 是这条错误的固定尾句，作为第二条
+  // 分支兜底。两条都不含任何余额/额度字样，不存在把真欠费抢过来的风险。
+  [
+    /temporarily\s+disabled\s+after\s+a\s+provider\s+(?:auth\/billing|billing\/auth)\s+failure|switch\s+to\s+a\s+different\s+auth\s+profile/i,
+    CoworkErrorI18nKey.ProviderCooldown,
+  ],
   // OAuth / token refresh failures. Must precede generic auth handling.
   [new RegExp(`oauth.*(invalid|expired|failed|error|scope|token|callback|authorization|not completed)|auth[_ ]refresh|refresh[_ ]timeout|callback[_ ](timeout|validation)|${OAUTH_TOKEN_PATTERN}.*(expired|invalid)|invalid.*${OAUTH_TOKEN_PATTERN}|\\btoken\\b(?:\\s+has)?\\s+expired|\\binvalid\\s+token\\b|authorization method`, 'i'), CoworkErrorI18nKey.OAuthInvalid],
   // 欠费优先于「权限」与「限流」（2026-09-27）。`forbidden` / `access denied` 这类
@@ -156,6 +223,13 @@ const ERROR_RULES: Array<[RegExp, string]> = [
   // （见 QUOTA_INSUFFICIENT_EVIDENCE_PATTERN 上方那段注释）。
   [/\b429\b|rate[_ ]limit|too many requests|RESOURCE_EXHAUSTED|\btpm\b|tokens per minute|tokens per day/i, CoworkErrorI18nKey.RateLimit],
   // Billing: DeepSeek 402, OpenAI, OpenRouter, Qwen, StepFun, 企业AI工作台 pre-deduction
+  //
+  // ⚠️ 这条里的**裸词 `billing`** 咬过一次人（2026-10-10 诊断包 c4de398a）：引擎的
+  // 「凭证被熔断」提示（`…temporarily disabled after a provider auth/billing
+  // failure…`）带着 `auth/billing failure` 字样，被这里判成 InsufficientBalance，
+  // 用户账上有 54,435.71 却被告知「当前余额不足，请企业管理员充值」。已由本表
+  // **第一条** ProviderCooldown 规则拦截；改这条时别把那条规则挪下去，也别
+  // 指望在这里靠收窄 `billing` 解决 —— 真欠费的文案形态太多，收窄会漏判欠费。
   [/\b403\b.*(insufficient|balance|quota|credits|Arrearage|billing)|insufficient.*(balance|quota|credits)|billing|quota[_ ]exceeded|Arrearage|account.*not.*in.*good.*standing|(?:余额|额度)不足|用户额度不足|预扣费|额度失败|\b402\b/i, CoworkErrorI18nKey.InsufficientBalance],
   // Image input failures: provider-specific per-image limits and attachment rejections.
   [/attachment.*image.*exceeds size limit|image exceeds size limit|image attachment .* exceeds the .* limit|single image.*too large|图片.*超过.*限制/i, 'coworkErrorImageAttachmentTooLarge'],

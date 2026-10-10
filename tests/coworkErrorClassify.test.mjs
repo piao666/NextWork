@@ -63,6 +63,21 @@ test('billing: HTTP 402', () => {
   assert.equal(classifyError('Request failed with status 402'), 'coworkErrorInsufficientBalance');
 });
 
+// ⚠️ 回归闸（2026-10-10 诊断包 c4de398a）：**有余额却被报「余额不足」**的那次误报。
+// 引擎原文里的 `auth/billing failure` 会被 billing 规则的裸词 `billing` 命中，所以
+// ProviderCooldown 规则一旦被挪到 billing 规则后面，这条立刻复发。与
+// src/common/coworkErrorClassify.test.ts 的同名用例必须保持一致。
+test('billing: provider credential cooldown is NOT reported as insufficient balance', () => {
+  const engineText =
+    'Inline API key for provider "lobsterai-server" is temporarily disabled after a provider auth/billing failure. Retry after about 297 minutes, or switch to a different auth profile/API key.';
+  assert.equal(classifyError(engineText), 'coworkErrorProviderCooldown');
+  assert.equal(
+    classifyError('inline api key for provider "some-other" is temporarily disabled after a provider billing/auth failure'),
+    'coworkErrorProviderCooldown',
+  );
+  assert.equal(classifyError('Switch to a different auth profile/API key.'), 'coworkErrorProviderCooldown');
+});
+
 // ==================== Input too long ====================
 
 test('input: context length exceeded', () => {

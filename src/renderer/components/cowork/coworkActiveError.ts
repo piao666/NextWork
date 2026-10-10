@@ -494,6 +494,15 @@ const SWITCH_MODEL_ERROR_KEYS: ReadonlySet<string> = new Set([
   CoworkErrorI18nKey.ToolCallingUnsupported,
   CoworkErrorI18nKey.ApiModeUnsupported,
   CoworkErrorI18nKey.MultimodalContentUnavailable,
+  // 「接入凭证被上游临时停用」（2026-10-10 诊断包 c4de398a）。归到换模型这一类，
+  // 是因为这条错误的行为与上面几条同构：**原样重发必然得到相同结果** —— 冷却少则
+  // 几分钟、多则 5~24 小时（见 coworkErrorClassify 的 ProviderCooldown 注释），
+  // 而文案本身就写着「可先切换其他模型继续」。用户在冷却窗口里连撞 ≥3 轮，说明
+  // 他没换模型，正是该补那句「这类问题已经反复出现」的场景。
+  //
+  // 归到 RECHARGE（充值）是 2026-10-10 之前的误报形态，绝不能再回去：那次用户
+  // 账上 54,435.71，被指去「请企业管理员充值」——照着做永远修不好。
+  CoworkErrorI18nKey.ProviderCooldown,
 ]);
 
 /**

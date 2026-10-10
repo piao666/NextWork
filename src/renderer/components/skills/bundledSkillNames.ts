@@ -15,6 +15,10 @@ import type { LocalizedText } from '../../types/skill';
 export const BUNDLED_SKILL_DISPLAY_NAMES: Record<string, LocalizedText> = {
   'article-writer': { zh: '长文写作', en: 'Article Writer' },
   'canvas-design': { zh: '画布设计', en: 'Canvas Design' },
+  // 2026-10-10 补登记：6bc452c24 把 chinese-calendar 加进 SKILLs/skills.config.json
+  // 时漏了这一行，bundledSkillNames.test.ts 的「covers every skill bundled in
+  // skills.config.json」当时是红的（缺显示名只会退化成英文 id，不影响功能）。
+  'chinese-calendar': { zh: '中文日历', en: 'Chinese Calendar' },
   'content-planner': { zh: '内容规划', en: 'Content Planner' },
   'create-plan': { zh: '计划生成', en: 'Create Plan' },
   'daily-trending': { zh: '每日热点', en: 'Daily Trending' },

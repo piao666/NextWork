@@ -1388,6 +1388,48 @@ describe("getApiKeyForModelCore", () => {
     expect(resolved.profileId).toBeUndefined();
   });
 
+  it.each(["literal", "env-secret-ref"] as const)(
+    "resolves LobsterAI proxy auth despite a persisted billing cooldown with %s",
+    async (credentialSource) => {
+      await withEnvAsync({ LOBSTER_PROXY_TOKEN: "proxy-managed" }, async () => {
+        const provider = "lobsterai-server";
+        const store: AuthProfileStore = {
+          version: 1,
+          profiles: {},
+          usageStats: {
+            [resolveInlineProviderApiKeyUsageId(provider)]: {
+              disabledUntil: Date.now() + 5 * 60 * 60_000,
+              disabledReason: "billing",
+            },
+          },
+        };
+        const cfg: OpenClawConfig = {
+          models: {
+            providers: {
+              [provider]: {
+                baseUrl: "http://127.0.0.1:12345/v1",
+                api: "openai-completions",
+                apiKey:
+                  credentialSource === "literal"
+                    ? "proxy-managed"
+                    : { source: "env", provider: "default", id: "LOBSTER_PROXY_TOKEN" },
+                models: [],
+              },
+            },
+          },
+        };
+
+        await expect(resolveApiKeyForProviderCore({ provider, store, cfg })).resolves.toMatchObject(
+          {
+            apiKey: "proxy-managed",
+            mode: "api-key",
+          },
+        );
+        await expect(hasAvailableAuthForProvider({ provider, store, cfg })).resolves.toBe(true);
+      });
+    },
+  );
+
   it("blocks explicit configured apiKey while its inline provider cooldown is active", async () => {
     const usageId = resolveInlineProviderApiKeyUsageId("demo-local");
     await expect(

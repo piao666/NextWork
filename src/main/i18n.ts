@@ -163,6 +163,14 @@ browserCredentialApprovalHeader: '保存的登录信息',
     coworkErrorFreeQuotaExhausted:
       '积分额度已用完，请升级套餐后继续使用。[立即升级/充值](https://lobsterai.youdao.com/portal#/pricing)',
     coworkErrorInsufficientBalance: 'API 余额不足，请充值后重试。',
+    // 引擎把套餐 provider 的接入凭证熔断了（不是余额问题）。2026-10-10 诊断包
+    // c4de398a：账上有 54,435.71 却被告知「当前余额不足」，真因是引擎那句
+    // `…temporarily disabled after a provider auth/billing failure…` 被 billing
+    // 规则里的裸词吞了。判据、现场与代价见 common/coworkErrorClassify.ts 的
+    // CoworkErrorI18nKey.ProviderCooldown。⚠️ 这句刻意点名「与账号余额无关」，
+    // 就是为了打断「去充值」这条错路，改文案时别把这层意思删掉。
+    coworkErrorProviderCooldown:
+      '该模型的接入凭证被上游临时停用（与账号余额无关），稍后会自动恢复。可先切换其他模型继续。',
     // 企业版余额不足：企业员工自己手上没有充值入口，「请充值后重试」对他不可执行。
     // 对话页（renderer 的 coworkErrorEnterpriseInsufficientBalance）从一开始就说
     // 「请企业管理员充值」，IM 回执与定时任务运行历史也要跟它说同一句 —— 2026-09-26
@@ -674,6 +682,12 @@ browserCredentialApprovalHeader: 'Saved login',
     coworkErrorFreeQuotaExhausted:
       'Your credits have been used up. Upgrade your plan to continue.\n\n[Upgrade or recharge](https://lobsterai.youdao.com/portal#/pricing)',
     coworkErrorInsufficientBalance: 'Insufficient API balance. Please top up and try again.',
+    // Upstream cooled down this model's access credential — NOT a balance problem.
+    // See CoworkErrorI18nKey.ProviderCooldown in common/coworkErrorClassify.ts
+    // (2026-10-10 diagnostics bundle c4de398a). Keep the "not a balance issue"
+    // clause: it is what stops users from going off to top up.
+    coworkErrorProviderCooldown:
+      'This model\'s access credential has been temporarily disabled upstream (not a balance issue). It will recover automatically — switch to another model in the meantime.',
     // Enterprise-flavoured counterpart, matching the renderer's copy so the chat
     // page and the IM / scheduled-task surfaces say the same thing.
     coworkErrorEnterpriseInsufficientBalance:

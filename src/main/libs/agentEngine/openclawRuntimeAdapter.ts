@@ -2258,6 +2258,21 @@ const COWORK_ERROR_KEY_BY_OPENCLAW_RUNTIME_FAILURE_KIND: Record<string, string> 
   empty_response: CoworkErrorI18nKey.ServerError,
 };
 
+/**
+ * 引擎 metadata 里可能带「凭证被本地冷却」复述的字段（按可信度排序）。
+ *
+ * 用于 `classifyOpenClawSafeRuntimeErrorMetadata` 与 `resolveOpenClawRuntimeError`：
+ * 只要这三个字段里有任意一个能整句命中 `CoworkErrorI18nKey.ProviderCooldown`，
+ * 就按「本地冷却」说，不允许上面两张表（failoverReason / failureKind）的粗归类
+ * 抢先 —— 引擎把冷却也标成 `billing`/`auth`，照那张表说就会变成「余额不足」
+ * 或「登录过期」，两句都是误报（2026-10-10 诊断包 c4de398a 实证）。
+ */
+const COOLDOWN_COPY_METADATA_FIELDS: Array<keyof OpenClawSafeRuntimeErrorMetadata> = [
+  'rawErrorPreview',
+  'errorMessage',
+  'error',
+];
+
 const pickStringField = (
   record: Record<string, unknown>,
   key: keyof OpenClawSafeRuntimeErrorMetadata,
@@ -2311,6 +2326,26 @@ function classifyOpenClawSafeRuntimeErrorMetadata(
   ) {
     return CoworkErrorI18nKey.ModelAccessDenied;
   }
+
+  // ⚠️ 「凭证被本地冷却」优先于引擎的粗归类（2026-10-10 诊断包 c4de398a）。
+  //
+  // 病灶：引擎把这次失败按 `failoverReason:"billing"` 报上来（下面那张映射表把
+  // billing 映射成 InsufficientBalance），而引擎原文说的是
+  // `Inline API key for provider "lobsterai-server" is temporarily disabled after
+  // a provider auth/billing failure.` —— 那是**已经在本地生效的冷却状态**被复述
+  // 了一遍，不是又发生了一次上游欠费（上游 `ec08d9193` PR #2688 的原话：
+  // "A persisted local cooldown is not a new provider billing/auth failure."）。
+  // 只看 failoverReason 就永远解析不出这一层，用户账户里 54,435.71 却被通知去充值。
+  //
+  // 为什么放在 403 规则**之后**：`lobsterai-server` + HTTP 403 判 ModelAccessDenied
+  // 是既有的、单独论证过的语义（见上式），不动它。两条判据互不重叠（403 那支
+  // 要求 httpCode 是 403，这支只看原文）。
+  //
+  // 只读不消费任何 token proxy 证据：冷却不是欠费，不该把欠费证据带走。
+  const cooldownCopyKey = COOLDOWN_COPY_METADATA_FIELDS
+    .map(field => metadata[field])
+    .find(candidate => candidate && classifyErrorKey(candidate) === CoworkErrorI18nKey.ProviderCooldown);
+  if (cooldownCopyKey) return CoworkErrorI18nKey.ProviderCooldown;
 
   // Some providers return an HTTP 200 SSE response whose terminal error text
   // contains an inner 503 capacity failure. OpenClaw can classify that text as
@@ -2580,6 +2615,19 @@ export function resolveOpenClawRuntimeError(
   // before the generic classifier below, whose catch-all LLM-request rule would
   // otherwise answer first and mask the metadata signal.
   if (isOpenClawGenericLlmRequestFailed(normalized)) {
+    // ⚠️ 「凭证被本地冷却」必须在这里就返回，不能等到下面 2630 行用
+    // metadataClassifiedKey —— 中间那条 auth 兜底（「引擎说是 auth 类错、
+    // 又没有明确 token 失效的硬证据，就按余额不足说」）会先命中并 return，
+    // 把冷却复述又变成「当前余额不足，请企业管理员充值后继续使用」
+    // （2026-10-10 诊断包 c4de398a 就是这么落到用户眼前的）。
+    //
+    // 引擎把冷却标成 `failoverReason:"auth"` 或 `"billing"` 都可能，
+    // `classifyOpenClawSafeRuntimeErrorMetadata` 已经按原文把这两种粗归类
+    // 都改判成 ProviderCooldown，这里只管让它别被后面的分支截胡。
+    // 同样只读不消费：冷却不是欠费，不能把 token proxy 的欠费证据带走。
+    if (metadataClassifiedKey === CoworkErrorI18nKey.ProviderCooldown) {
+      return buildResolvedRuntimeError(resolveCoworkErrorCopy(metadataClassifiedKey));
+    }
     // 只取一次：欠费证据在这一整个分支里是共享的（原来三处各 consume 一次，
     // 前一处取走后两处必然拿到 null，本就只可能命中一条）。
     const recentQuotaError = consumeRecentOpenClawTokenProxyQuotaError();

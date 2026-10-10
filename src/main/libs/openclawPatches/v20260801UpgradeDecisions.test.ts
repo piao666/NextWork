@@ -50,6 +50,7 @@ const RETAINED_PATCHES = [
   'openclaw-inferred-plugin-install-allowlist.patch',
   'openclaw-lancedb-optional-transformers.patch',
   'openclaw-lobsterai-model-compat-api.patch',
+  'openclaw-lobsterai-provider-cooldown.patch',
   'openclaw-lobsterai-startup-recovery.patch',
   'openclaw-macos-linked-libraries-no-otool.patch',
   'openclaw-malformed-tool-call-continuation.patch',

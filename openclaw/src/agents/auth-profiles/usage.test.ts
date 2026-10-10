@@ -1207,6 +1207,23 @@ describe("markAuthProfileFailure — locked update failure", () => {
 });
 
 describe("markInlineProviderApiKeyFailure", () => {
+  it.each(["auth", "auth_permanent", "billing"] as const)(
+    "does not persist a LobsterAI proxy cooldown after %s",
+    async (reason) => {
+      const store = makeStore(undefined);
+
+      await markInlineProviderApiKeyFailure({
+        store,
+        provider: "lobsterai-server",
+        reason,
+        modelId: "upstream-model-a",
+      });
+
+      expect(store.usageStats).toBeUndefined();
+      expect(storeMocks.updateAuthProfileStoreWithLock).not.toHaveBeenCalled();
+    },
+  );
+
   it("does not cool an inline key after a provider timeout", async () => {
     const store = makeStore(undefined);
 

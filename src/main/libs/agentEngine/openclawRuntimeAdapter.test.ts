@@ -857,6 +857,37 @@ test('resolveOpenClawRuntimeErrorMessage keeps LobsterAI HTTP 403 as model acces
   })).toContain('无权访问该模型');
 });
 
+// ⚠️ 回归闸（2026-10-10 诊断包 c4de398a）：**有余额却被报「余额不足」**。
+// 引擎把「本地冷却」也标成 billing / auth 粗归类，那两张映射表照着说就分别是
+// 「余额不足」和「登录过期」，两句都是误报。只有引擎原文（rawErrorPreview /
+// errorMessage）里的冷却措辞是权威判据。上游 `ec08d9193`（PR #2688）的原话：
+// "A persisted local cooldown is not a new provider billing/auth failure."
+test('resolveOpenClawRuntimeErrorMessage does not report a provider cooldown as insufficient balance', () => {
+  const coolingText =
+    'Inline API key for provider "lobsterai-server" is temporarily disabled after a provider auth/billing failure. Retry after about 297 minutes, or switch to a different auth profile/API key.';
+
+  // failoverReason:"billing" → 只看映射表会变成「当前余额不足，请企业管理员充值」。
+  const billingLabeled = resolveOpenClawRuntimeErrorMessage('LLM request failed.', {
+    provider: 'lobsterai-server',
+    model: 'deepseek-v4.1-flash',
+    failoverReason: 'billing',
+    rawErrorPreview: coolingText,
+  });
+  expect(billingLabeled).toContain('接入凭证被上游临时停用');
+  expect(billingLabeled).not.toContain('余额不足');
+
+  // failoverReason:"auth" 且不带 httpCode —— 走的是「模糊 auth 一律按余额不足」
+  // 那条兜底，它排在 metadataClassifiedKey 生效之前，必须在分支入口就挡掉。
+  const authLabeled = resolveOpenClawRuntimeErrorMessage('LLM request failed.', {
+    provider: 'lobsterai-server',
+    model: 'deepseek-v4.1-flash',
+    failoverReason: 'auth',
+    errorMessage: coolingText,
+  });
+  expect(authLabeled).toContain('接入凭证被上游临时停用');
+  expect(authLabeled).not.toContain('余额不足');
+});
+
 test('resolveOpenClawRuntimeErrorMessage classifies generic error from safe model access metadata', () => {
   expect(resolveOpenClawRuntimeErrorMessage('LLM request failed.', {
     provider: 'minimax',
