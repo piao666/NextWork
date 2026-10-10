@@ -1,38 +1,82 @@
 /**
  * 翻译服务 —— 会话里那颗「译成中文 / 原文」开关的后端。
  *
- * 两条通道按优先级回退：
- *  1. **服务端通用翻译接口** `/api/translate`（endpoints.getGeneralTranslateUrl）：
- *     专为翻译设计、走服务端 LLM，不与 agent 抢用户套餐的 newapi chat 通道 ——
- *     复杂任务把 chat 通道占满时，这条照样能出结果。一次最多 20 条。
- *  2. **兜底：newapi chat completions**（用户套餐网关）。服务端通道拿不到结果
- *     （未登录 / 后端 code!==200 / 网络失败）时才落这条，按候选模型依次试。
+ * 只有一条通道：**直连用户套餐的 newapi chat completions**，按候选模型依次试。
  *
- * 两条通道的所有请求都过同一个并发闸门（MAX_CONCURRENT_REQUESTS）：翻译请求绝不
- * 无限铺开 —— 否则一轮里几十段正文/思考同时发出去，会和 agent 自己的请求互相
- * 挤压，就是「进程堆积、越翻越慢」的成因。
+ * 不再走服务端 `/api/translate`（2026-10-10 删除）：那个接口单条文本硬限 200 字符，
+ * 思考过程和正文动辄几千到几万字符，整批必被 `code:400 单条文本过长` 拒绝 ——
+ * 挂在那条链上等于每次点击都先白跑一趟必败的请求，真正出结果的全是这条 chat 通道。
  *
- * 翻不出来时**返回原文**是刻意设计（正文/思考保持可读），但只发生在两条通道都
- * 明确拿不到译文时；后端 `code !== 200` 一律**不当成译文**（沿用 skill.ts 的判据，
- * 不拿原文冒充译文）。
+ * 所有请求都过同一个并发闸门（MAX_CONCURRENT_REQUESTS）：翻译请求绝不无限铺开 ——
+ * 否则一轮里几十段正文/思考同时发出去，会和 agent 自己的请求互相挤压，就是
+ * 「进程堆积、越翻越慢」的成因。
+ *
+ * 翻不出来时**返回原文**是刻意设计（正文/思考保持可读）；拿不到译文一律不冒充，
+ * 由调用方（AssistantTurnBlock）判定「整轮没翻出来」并提示用户。
+ *
+ * 译文判据：**含中文即可**（`containsChinese`），不要求中文占比过半。
+ * 早先用的是「中文占比 > 30%」，对含大量代码/英文标识符的译文必然误判 ——
+ * 一段 300 行 Python 正文的译文里中文只有个位数，占比 0.002，就被判成「没翻成功」，
+ * 于是思考能切中文、正文纹丝不动（2026-10-10 实证）。原文侧仍用「是否以中文为主」
+ * 判断要不要翻，两者判据不同、用途也不同，别合并。
  */
 
+import { store } from '../store';
 import { authService } from './auth';
-import { getGeneralTranslateUrl } from './endpoints';
 import { modelCallCounter } from './modelCallCounter';
 
 /** 同刻在途的翻译请求上限；超出的排队，避免与 agent 请求互相挤压。 */
 const MAX_CONCURRENT_REQUESTS = 3;
-/** 服务端翻译接口单次最多 20 条（后端限制，见 skill.ts 的 runLlmFallbackTranslations）。 */
-const SERVER_BATCH_SIZE = 20;
-/** 兜底 chat 通道的候选模型：只在服务端通道整批失败后才落到这里，不必铺开太多。 */
-const FALLBACK_CHAT_MODELS = ['qwen-turbo', 'qwen3.5-flash', 'qwen-plus'];
+/**
+ * 翻译用模型名里的「轻量」特征：翻译量大、便宜快是首要，能力够用即可。
+ * 命中的排在候选队首，没命中的按清单原有顺序跟在后面兜底。
+ */
+const LIGHTWEIGHT_MODEL_HINTS = ['turbo', 'flash', 'mini', 'lite', 'nano'];
+/**
+ * 套餐清单拿不到（未登录 / 还没拉到）时的最后回落。
+ * ⚠️ 这只是保底：生产网关未必注册这几个名字，正常情况下候选来自清单。
+ */
+const FALLBACK_TRANSLATE_MODELS = ['qwen-turbo', 'qwen3.5-flash', 'qwen-plus'];
 /** 单次请求超时。 */
 const REQUEST_TIMEOUT_MS = 60_000;
-/** 兜底 chat 通道的输出上限。 */
+/** 翻译请求的输出上限。 */
 const CHAT_MAX_TOKENS = 4000;
 
-const TRANSLATE_SYSTEM_PROMPT = '你是一个专业的技术翻译助手。请将用户提供的英文文本完整翻译成简洁、易懂的中文。注意：1) 必须翻译完整，不要遗漏任何内容；2) 品牌名称（如NextPPT、GitHub、WeChat、12306、88char-search等）应保持原文不翻译；3) 连字符连接的普通词组（如time-management、web-search等）必须翻译成中文，不要当作技术标识符；4) 只返回翻译结果，不要有任何解释或额外内容。';
+const TRANSLATE_SYSTEM_PROMPT = '你是一个专业的技术翻译助手。请将用户提供的英文文本完整翻译成简洁、易懂的中文。注意：1) 必须翻译完整，不要遗漏任何内容；2) 品牌名称（如NextPPT、GitHub、WeChat、12306、88char-search等）应保持原文不翻译；3) 连字符连接的普通词组（如time-management、web-search等）必须翻译成中文，不要当作技术标识符；4) 代码块、命令行、变量名/函数名等代码内容原样保留，只翻译其中的自然语言（注释、说明文字），不要改写代码；5) 只返回翻译结果，不要有任何解释或额外内容。';
+
+/** 文本里是否含中文字符 —— 译文侧判据的底线（见文件头「译文判据」）。 */
+export function containsChinese(text: string): boolean {
+  return /[一-龥]/.test(text);
+}
+
+/**
+ * 翻译候选模型：从当前账号的套餐模型清单里取，轻量模型优先。
+ *
+ * 为什么不再写死名字：清单是服务端下发的、与账号实际可用模型同一份数据
+ * （`auth:getModels` → `modelSlice.availableModels`，`Model.id` 就是网关的 modelId）。
+ * 写死三个 qwen 名时，生产网关只要没注册其中一个名字，整条翻译就会「翻译失败」——
+ * 而清单里本来就有当下真实可用的模型。
+ *
+ * 只读 Redux 快照，**绝不 force 刷新**：force 会触发引擎 reload、作废正在跑的那一轮
+ * （见 auth.ts 里 `refreshServerModels` 的告警段）。
+ */
+function resolveTranslateModels(): string[] {
+  const models = store.getState().model.availableModels ?? [];
+  const ids = models
+    .filter((model) => (
+      model.isServerModel === true
+      && model.accessible !== false
+      && model.modelType !== 2 // 2 = 图片模型，翻译用不上
+      && typeof model.id === 'string'
+      && model.id.length > 0
+    ))
+    .map((model) => model.id);
+  if (ids.length === 0) return FALLBACK_TRANSLATE_MODELS;
+  const preferred = ids.filter((id) => LIGHTWEIGHT_MODEL_HINTS.some(
+    (hint) => id.toLowerCase().includes(hint),
+  ));
+  return [...preferred, ...ids.filter((id) => !preferred.includes(id))];
+}
 
 /** 带超时且能清掉定时器的 Promise.race —— 裸 setTimeout 会让测试进程挂住。 */
 async function withTimeout<T>(task: Promise<T>, ms: number, label: string): Promise<T> {
@@ -114,9 +158,9 @@ class TranslateService {
       const cached = localStorage.getItem(this.CACHE_KEY);
       if (cached) {
         const data = JSON.parse(cached);
-        // 只加载真正翻译成功的缓存（翻译结果包含中文且不等于原文）
+        // 只加载真正翻译成功的缓存（译文含中文且不等于原文）
         for (const [key, value] of Object.entries(data)) {
-          if (typeof value === 'string' && value !== key && this.isChinese(value)) {
+          if (typeof value === 'string' && value !== key && containsChinese(value)) {
             this.cache.set(key, value);
           }
         }
@@ -203,7 +247,7 @@ class TranslateService {
         const value = translated[i] ?? text;
         results[index] = value;
         // 只缓存真正翻译成功的结果（不等于原文且含中文）。
-        if (value !== text && this.isChinese(value)) {
+        if (value !== text && containsChinese(value)) {
           this.cache.set(text, value);
         }
       }
@@ -242,105 +286,21 @@ class TranslateService {
     return value ?? text;
   }
 
-  // ── 双通道翻译 ──────────────────────────────────────────────────────────────
+  // ── 翻译通道 ────────────────────────────────────────────────────────────────
 
   /**
-   * 把一批待翻文本依次送两条通道，返回与输入等长的数组（翻不出来的回落原文）。
-   * 先整批走服务端接口（20 条一批、批间受并发闸门约束），没拿到的再走 chat 兜底。
+   * 把一批待翻文本交给大模型，返回与输入等长的数组（翻不出来的回落原文）。
+   * 段与段之间并发发出，但同刻在途受并发闸门约束。
    */
   private async translatePendingTexts(texts: string[]): Promise<string[]> {
-    const output: string[] = [...texts];
-    const missing = new Set<number>(texts.map((_, index) => index));
-
-    // 通道 1：服务端通用翻译接口
-    const batches: { indexes: number[]; texts: string[] }[] = [];
-    for (let start = 0; start < texts.length; start += SERVER_BATCH_SIZE) {
-      const indexes: number[] = [];
-      const batchTexts: string[] = [];
-      for (let i = start; i < Math.min(start + SERVER_BATCH_SIZE, texts.length); i += 1) {
-        indexes.push(i);
-        batchTexts.push(texts[i]);
-      }
-      batches.push({ indexes, texts: batchTexts });
-    }
-
-    const serverResults = await Promise.all(
-      batches.map((batch) => this.requestServerBatch(batch.texts)),
+    const results = await Promise.all(
+      texts.map((text) => this.requestChatTranslation(text)),
     );
-    for (let b = 0; b < batches.length; b += 1) {
-      const mapping = serverResults[b];
-      if (!mapping) continue;
-      const { indexes, texts: batchTexts } = batches[b];
-      for (let i = 0; i < indexes.length; i += 1) {
-        const source = batchTexts[i];
-        const translation = mapping[source];
-        if (typeof translation === 'string' && translation.trim() && translation !== source) {
-          output[indexes[i]] = translation.trim();
-          missing.delete(indexes[i]);
-        }
-      }
-    }
-
-    // 通道 2：chat completions 兜底 —— 只处理上面没拿到的，且并发受同一闸门约束。
-    const fallbackIndexes = [...missing];
-    if (fallbackIndexes.length > 0) {
-      const fallbackResults = await Promise.all(
-        fallbackIndexes.map((index) => this.requestChatTranslation(texts[index])),
-      );
-      for (let i = 0; i < fallbackIndexes.length; i += 1) {
-        const value = fallbackResults[i];
-        if (value) {
-          output[fallbackIndexes[i]] = value;
-        }
-      }
-    }
-
-    return output;
+    return texts.map((text, index) => results[index] ?? text);
   }
 
   /**
-   * 走服务端通用翻译接口。返回「原文 → 译文」映射；任一环节不成立都返回 null，
-   * 让调用方回退到 chat 通道 —— **绝不返回原文冒充译文**。
-   */
-  private async requestServerBatch(texts: string[]): Promise<Record<string, string> | null> {
-    const accessToken = authService.getAccessToken();
-    if (!accessToken) {
-      return null;
-    }
-    try {
-      const response = await this.withSlot(() => withTimeout(
-        window.electron.api.fetch({
-          url: getGeneralTranslateUrl(),
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${accessToken}`,
-          },
-          body: JSON.stringify({ texts, targetLang: 'zh' }),
-        }),
-        REQUEST_TIMEOUT_MS,
-        'server translate',
-      ));
-      if (!response.ok) {
-        console.warn('[Translate] server batch failed with status', response.status);
-        return null;
-      }
-      const data = response.data as { code?: number; data?: Record<string, string> } | undefined;
-      // 后端明确失败（code !== 200，如 LLM 全挂）→ 不静默回原文冒充译文。
-      if (data?.code !== 200 || !data.data) {
-        return null;
-      }
-      modelCallCounter.increment('translate-server');
-      return data.data;
-    } catch (error) {
-      console.warn('[Translate] server batch threw:', error);
-      return null;
-    }
-  }
-
-  /**
-   * 兜底：直连 newapi chat completions，按候选模型依次试一个。
-   * 只在服务端通道拿不到结果时才会被调用。
+   * 直连 newapi chat completions，按候选模型依次试一个。
    */
   private async requestChatTranslation(text: string): Promise<string | null> {
     let config: Awaited<ReturnType<typeof authService.getNewapiConfig>> = null;
@@ -353,7 +313,7 @@ class TranslateService {
       return null;
     }
 
-    for (const modelName of FALLBACK_CHAT_MODELS) {
+    for (const modelName of resolveTranslateModels()) {
       try {
         const response = await this.withSlot(() => withTimeout(
           fetch(`${config!.apiUrl}/v1/chat/completions`, {

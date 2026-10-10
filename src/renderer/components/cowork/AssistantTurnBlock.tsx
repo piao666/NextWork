@@ -20,7 +20,7 @@ import {
 } from '../../services/coworkErrorDisplay';
 import { getPortalPricingUrl } from '../../services/endpoints';
 import { i18nService } from '../../services/i18n';
-import { translateService } from '../../services/translate';
+import { containsChinese, translateService } from '../../services/translate';
 import type { Artifact } from '../../types/artifact';
 import type {
   CoworkMessage,
@@ -741,7 +741,10 @@ const AssistantTurnBlock: React.FC<{
       for (let i = 0; i < pending.length; i += 1) {
         const source = pending[i].text;
         const translated = results[i];
-        if (translated && translated !== source && isMostlyChinese(translated)) {
+        // 成功的判据是「译文含中文」，不是「中文占多数」—— 含大量代码/英文标识符的
+        // 正文（如 300 行 Python）译文里中文只有个位数，按占比判会被误判成没翻成功，
+        // 于是思考切了中文、正文不动（2026-10-10 实证，判据收在 translate.containsChinese）。
+        if (translated && translated !== source && containsChinese(translated)) {
           next[pending[i].id] = translated;
           succeeded += 1;
         }
