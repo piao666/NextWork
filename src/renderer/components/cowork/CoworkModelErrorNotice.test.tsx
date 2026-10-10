@@ -1,6 +1,9 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { expect, test } from 'vitest';
 
+import { i18nService } from '../../services/i18n';
+import type { CoworkMessage } from '../../types/cowork';
+import { resolveActiveCoworkError } from './coworkActiveError';
 import CoworkModelErrorNotice from './CoworkModelErrorNotice';
 
 test('aligns technical detail text with the title and model summary', () => {
@@ -20,4 +23,87 @@ test('keeps a 3px gap instead of overlapping the composer', () => {
   expect(html).toContain('class="mb-[3px]"');
   expect(html).not.toContain('-mb-4');
   expect(html).toContain('padding:16px 24px 12px');
+});
+
+// 输出上限（stopReason=length）是「按钮恒为重试」的唯一例外（2026-10-08 拍板那条
+// 决定，2026-10-10 开的定点口子）：重试会把上一条用户消息原样重发（整轮工具调用
+// 全重跑），而用户想要的只是接着做。这两条把「传了就换按钮 / 不传照旧」钉住 ——
+// 调用方 CoworkSessionDetail 正是按 activeError.outputLimitStopped 决定传哪个的。
+
+test('输出上限：传了 onContinue 就换成「新建对话 + 继续」，不再有「重试」', () => {
+  const html = renderToStaticMarkup(
+    <CoworkModelErrorNotice title="已超出输出长度上限" onContinue={() => {}} onNewChat={() => {}} />,
+  );
+
+  expect(html).toContain(i18nService.t('coworkOutputLimitContinue'));
+  expect(html).toContain(i18nService.t('coworkOutputLimitNewChat'));
+  expect(html).not.toContain(i18nService.t('retry'));
+  // 次按钮是同色描边、透明底 —— 与主按钮的红底区分开（两个都是红底就看不出主次）
+  expect(html).toContain('#E3C9C9');
+});
+
+test('没传 onContinue 时照旧只有「重试」，两个新按钮都不出现', () => {
+  const html = renderToStaticMarkup(
+    <CoworkModelErrorNotice title="请求超时" onRetry={() => {}} />,
+  );
+
+  expect(html).toContain(i18nService.t('retry'));
+  expect(html).not.toContain(i18nService.t('coworkOutputLimitContinue'));
+  expect(html).not.toContain(i18nService.t('coworkOutputLimitNewChat'));
+});
+
+/**
+ * 上面两条各自只测了半条链路（判据层 / 组件层），这条把两半接起来 —— 而且刻意
+ * **照抄 CoworkSessionDetail 渲染错误条的那段 JSX**（含 outputLimitStopped 的三元
+ * 分支），所以它红就意味着真机上那条错误条也出了问题，不是测试自己的构造有别。
+ *
+ * 覆盖的是 2026-10-10 那次改动的完整意图：stopReason=length 的一轮，用户看到的
+ * 应该是「模型单次回复达到了输出长度上限…」+「继续 / 新建对话」，而**不是**「重试」。
+ * 顺带钉住一个当天才修掉的坑：这条错误消息此前会被 hasNamedCause 判成「引擎说不出
+ * 原因」整组吞掉，错误条根本不弹（详见 coworkActiveError 的 hasNamedCause）。
+ */
+test('输出上限：从转录消息一路到错误条，文案与「继续 / 新建对话」一次到位', () => {
+  const outputLimitCopy = '模型单次回复达到了输出长度上限，任务没有完成。点「继续」让它接着写。';
+  const messages: CoworkMessage[] = [
+    { id: 'u1', type: 'user', content: '把离职的人从这个表里删除', timestamp: 1 },
+    {
+      id: 'e1',
+      type: 'system',
+      content: outputLimitCopy,
+      timestamp: 2,
+      // 截图那个现场：技术详情只有 服务商 / 模型 / 停止原因，没有「原始错误」——
+      // 引擎没吐出任何可分类的原文，弹条全靠 stopReason 这条机器判据。
+      metadata: {
+        error: outputLimitCopy,
+        isError: true,
+        errorDetail: {
+          provider: 'nextwork-server',
+          model: 'qwen3.6-flash',
+          stopReason: 'length',
+        },
+      },
+    },
+  ];
+
+  const activeError = resolveActiveCoworkError(messages);
+  expect(activeError).not.toBeNull();
+
+  const html = renderToStaticMarkup(
+    <CoworkModelErrorNotice
+      title={activeError?.title ?? ''}
+      detailLine={activeError?.detailLine}
+      detailText={activeError?.detailText}
+      {...(activeError?.outputLimitStopped
+        ? { onContinue: () => {}, onNewChat: () => {} }
+        : { onRetry: () => {}, retryDisabled: !activeError?.retryPrompt })}
+    />,
+  );
+
+  // 标题：主进程落库的那句判词原样透出（首句与旧文案相同，动作部分已精简）
+  expect(html).toContain('模型单次回复达到了输出长度上限，任务没有完成');
+  // 两个按钮：继续（主）+ 新建对话（次）
+  expect(html).toContain(i18nService.t('coworkOutputLimitContinue'));
+  expect(html).toContain(i18nService.t('coworkOutputLimitNewChat'));
+  // 重试不该出现 —— 这一轮的重点就是它
+  expect(html).not.toContain(i18nService.t('retry'));
 });

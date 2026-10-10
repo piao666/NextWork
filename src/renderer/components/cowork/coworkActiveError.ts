@@ -45,6 +45,13 @@ import { hasText } from './messageDisplayUtils';
  * **2026-10-08 用户拍板错误条「永远都是重试」之后，按钮不再消费它** —— 现在
  * 只剩一个用途：驱动「同一类错误反复出现（≥3 轮）时在技术详情末尾补一句提醒」
  *（见 withRepeatHint / countRepeatedActionErrors）。
+ *
+ * 2026-10-10 补：那条「永远都是重试」有一个**定点例外** —— 只对
+ * `stopReason=length`（模型单次回复撞输出长度上限）换成「继续 / 新建对话」。
+ * 例外**不走这个 action 类型**，走的是 ActiveCoworkError.outputLimitStopped，
+ * 因为「重试=把上一条用户消息原样重发」在这里代价最大（整轮工具调用全重跑），
+ * 而用户想做的明明是接着做；这跟「该充值还是该换模型」是两回事，不该混进 action。
+ * 除它之外，任何错误都仍然只有「重试」。
  */
 export type CoworkErrorActionKind = 'retry' | 'switchModel' | 'recharge' | 'relogin';
 
@@ -66,6 +73,13 @@ export interface ActiveCoworkError {
    * 按钮** —— 按钮恒为重试，见该类型的说明。
    */
   action: CoworkErrorActionKind;
+  /**
+   * 这一轮是被模型**输出长度上限**截断的（引擎 `stopReason=length`）。
+   *
+   * 为真时错误条的按钮换成「继续 + 新建对话」—— 这是「按钮恒为重试」的唯一
+   * 例外，理由见 CoworkErrorActionKind 的注释。判定见 isOutputLimitStopMessage。
+   */
+  outputLimitStopped: boolean;
   /**
    * 错误之前最近一条 user 消息的原文，重试就是把它原样再发一次。
    * 错误条按钮恒为重试（见 CoworkErrorActionKind），所以它始终是重试载荷；
@@ -116,6 +130,35 @@ export const isCoworkErrorBearingMessage = (message: CoworkMessage): boolean => 
   ERROR_BEARING_TYPES.has(message.type)
   && (message.metadata?.isError === true || hasText(message.metadata?.error))
 ) || isEngineFailureFallbackMessage(message);
+
+/**
+ * 引擎表示「这一轮输出被长度上限截断」的 stopReason 取值。
+ *
+ * 与主进程的 `GatewayStopReason.Length` 是同一个字面量（那个常量定义在
+ * openclawRuntimeAdapter 内部，renderer 取不到，所以这里单独写一份）。
+ */
+const OUTPUT_LIMIT_STOP_REASON = 'length';
+
+/**
+ * 这条错误是不是「模型单次回复撞到了输出长度上限」。
+ *
+ * 两个落库出口各写各的字段，所以两条判据都要认：
+ *   - `handleChatFinal` 的 stoppedByIncomplete 分支写的是**顶层**
+ *     `metadata.stopReason`（同一条消息还带 isIncomplete / isTruncated）；
+ *   - `handleChatError` 的输出上限分支写的是**结构化**的
+ *     `metadata.errorDetail.stopReason` —— 用户在「技术详情 → 停止原因」里看到的
+ *     就是它。
+ *
+ * `CoworkMessageMetadata` 带 `[key: string]: unknown`，顶层那个 stopReason 不在
+ * 类型声明里，所以要收窄成 string 再比。errorDetail 走既有的
+ * parseCoworkErrorDetail 解析（它已经处理过裸字符串 / 对象两种形态）。
+ */
+const isOutputLimitStopMessage = (message: CoworkMessage): boolean => {
+  const metadata = message.metadata;
+  if (!metadata) return false;
+  if (metadata.stopReason === OUTPUT_LIMIT_STOP_REASON) return true;
+  return parseCoworkErrorDetail(metadata.errorDetail)?.stopReason === OUTPUT_LIMIT_STOP_REASON;
+};
 
 /** 与用户可见对话流无关、需要跳过倒扫的消息：工具调用/结果，以及既无错误又无文本的系统消息（上下文压缩分隔、媒体完成提示等）。 */
 const isStreamNoise = (message: CoworkMessage): boolean => {
@@ -244,9 +287,22 @@ const isNamedCauseText = (text?: string | null): boolean => {
  *   2. errorDetail 里的引擎原文 —— 能分类出非兜底 key 就是说得出原因；
  *   3. 原文全都落在兜底档 → 引擎确实没说出原因（用户反馈包 25de0e0b 即此形）；
  *   4. 没有 errorDetail 时才退到正文 —— 引擎把兜底文案写成普通 assistant 消息的
- *      那条路（见 isEngineFailureFallbackMessage）。
+ *      那条路（见 isEngineFailureFallbackMessage）；
+ *   0. 输出上限（stopReason=length）在第 1 步之前直接认下 —— 它恰恰是「原因写在
+ *      stopReason 上、引擎原文里反而什么都没有」的终态，下面四步必然全落空。
+ *      详见下面那段的说明。
+ *
+ * 第 0 条为什么必须补（2026-10-10 实证，不是推测）：输出上限走的是引擎的通用失败
+ * 模板（"Agent run ended before producing a complete result."），ERROR_RULES 表尾
+ * 三条模板规则一条都不认，errorDetail 里也没有任何 rawError* / providerError* 文本
+ *（截图的「技术详情」正好只有 服务商 / 模型 / 模型来源 / 停止原因 四行，**没有
+ *「原始错误」**）。于是第 1~4 步全部落空，整组被判成「引擎说不出原因」→
+ * 错误条**一次都不弹**。stopReason 本身就是引擎给的**机器判词**（同一条数据在
+ * 技术详情里作为「停止原因: length」展示给用户），完全在上面「只看引擎证据」的
+ * 口径之内 —— 拿它当原因，比替换掉它去猜原文更可靠。
  */
 const hasNamedCause = (message: CoworkMessage): boolean => {
+  if (isOutputLimitStopMessage(message)) return true;
   const detail = parseCoworkErrorDetail(message.metadata?.errorDetail);
   if (hasStructuredCoworkErrorCause(detail)) return true;
   const engineTexts = [
@@ -395,6 +451,10 @@ const resolveErrorAction = (group: CoworkMessage[]): CoworkErrorActionKind => {
   if (hits(RELOGIN_ERROR_KEYS)) return 'relogin';
   if (hits(RECHARGE_ERROR_KEYS)) return 'recharge';
   if (hits(SWITCH_MODEL_ERROR_KEYS)) return 'switchModel';
+  // 输出上限（stopReason=length）也落在这里。action 现在只影响「同类错误反复出现」
+  // 那句附注（见 withRepeatHint，'retry' 一律不提醒），按钮已改由 outputLimitStopped
+  // 决定；而反复撞上限该做什么，错误条文案自己就写着（「老是这样，就分几次做」），
+  // 不需要再补一层提醒。
   return 'retry';
 };
 
@@ -733,6 +793,7 @@ export const resolveActiveCoworkError = (
       detailText: withRepeatHint(mergeGroupErrorDetailText(errorGroup), messages, action),
       suppressedMessageIds: errorGroup.map(grouped => grouped.id),
       action,
+      outputLimitStopped: errorGroup.some(isOutputLimitStopMessage),
       retryPrompt: retrySource && hasText(retrySource.content) ? retrySource.content : null,
       retryPayload: {
         skillIds: retrySource?.metadata?.skillIds,

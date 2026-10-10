@@ -238,10 +238,21 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // 「没有产出」，用户不知道该做什么。两条按**能否调到设置**分叉，判定见
     // resolveOpenClawOutputLimitErrorMessage —— 只有用户自配的 provider 才有
     // 「最大输出 Token」这一项，套餐模型（LobsterAIPlan）没有，所以那条不能提设置。
+    //
+    // 2026-10-10 措辞定稿（当天来回改过三轮，别再往口语化上改）：
+    //   ① **书面、精简**。用户原话「不要口语化」「不要说一些奇怪的话」——
+    //      「一气写下不完」「老是这样」这种像同事聊天的写法已被否掉。首句沿用
+    //      原本那句判词，后面只留动作，不再解释、不再举例。
+    //   ② 别说成「对话长度过大」—— 那是上下文窗口的事（输入侧，归「压缩上下文」
+    //      按钮管），跟这里的输出侧额度是两码事，指错了用户会跑去开新对话。
+    //   ③ 处置指向错误条上的按钮（「继续 / 新建对话」，见 renderer 的
+    //      coworkActiveError.outputLimitStopped），不让用户自己去输入框打「继续」。
+    //   ④ 不再提「分几次做」「分批写入文件、用脚本生成大段数据」—— 反复撞上限时
+    //      它们才是真解法，但对普通用户等于没说，位置也放不下（用户已否掉）。
     coworkErrorOutputLimitReached:
-      '模型单次回复达到了输出长度上限，任务没有完成。可以继续发消息让它从中断处接着做；如果反复出现，可以让它分段完成，比如分批写入文件、用脚本生成大段数据。',
+      '模型单次回复达到了输出长度上限，任务没有完成。点「继续」让它接着写。',
     coworkErrorOutputLimitReachedWithSettings:
-      '模型单次回复达到了输出长度上限，任务没有完成。可以继续发消息让它从中断处接着做；如果反复出现，可以在模型设置中调大「最大输出 Token」，或让它分段完成，比如分批写入文件、用脚本生成大段数据。',
+      '模型单次回复达到了输出长度上限，任务没有完成。点「继续」让它接着写，或在模型设置里调大「最大输出 Token」。',
     coworkBtwDisconnected: 'AI 引擎连接中断，顺便问问未能完成。',
     coworkBtwTimeout: '顺便问问等待回答超时，请重试。',
     coworkBtwInvalidResult: 'AI 引擎返回了无效的顺便问问结果。',
@@ -715,10 +726,13 @@ browserCredentialApprovalHeader: 'Saved login',
     coworkErrorModelNoVisibleReply:
       'The model finished thinking but produced no reply. Reply "continue" or resend your question to try again.',
     coworkErrorToolLoopBlocked: 'The model repeatedly called the same tool, so the task was stopped to prevent a loop. Retry or rephrase the request.',
+    // Plain and clipped, mirroring the zh note above (2026-10-10): keep the
+    //   original verdict, then just the action. No chit-chat phrasing, no
+    //   "work in smaller steps / writing files in batches" examples.
     coworkErrorOutputLimitReached:
-      'The model hit its output length limit before finishing this task. Send another message to let it continue where it stopped. If this keeps happening, ask it to work in smaller steps, such as writing files in batches or generating large data with a script.',
+      'The model hit its output length limit before finishing this task. Click Continue to let it resume.',
     coworkErrorOutputLimitReachedWithSettings:
-      'The model hit its output length limit before finishing this task. Send another message to let it continue where it stopped. If this keeps happening, raise Max Output Tokens in the model settings, or ask it to work in smaller steps, such as writing files in batches or generating large data with a script.',
+      'The model hit its output length limit before finishing this task. Click Continue to let it resume, or raise Max Output Tokens in the model settings.',
     coworkBtwDisconnected: 'The AI engine disconnected before the BTW side question completed.',
     coworkBtwTimeout: 'The BTW side question timed out. Please try again.',
     coworkBtwInvalidResult: 'The AI engine returned an invalid BTW side-question result.',

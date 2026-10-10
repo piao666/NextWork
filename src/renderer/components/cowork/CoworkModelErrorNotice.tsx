@@ -40,7 +40,62 @@ interface CoworkModelErrorNoticeProps {
    * 唯一的出口藏掉，用户看到的就是「一直卡死」（2026-09-28 用户实证）。
    */
   retryDisabled?: boolean;
+  /**
+   * 「继续」按钮的点击入口。**传了就换成「继续 + 新建对话」两个按钮**，取代
+   * 默认的「重试」—— 给的是模型单次回复撞到输出长度上限（stopReason=length）
+   * 这一种场景：重试会把上一条用户消息原样重发（整轮工具调用全重跑），而用户
+   * 想做的只是接着做。
+   *
+   * 这是「按钮恒为重试」（2026-10-08 拍板）的唯一定点例外，判定与理由见
+   * coworkActiveError 的 outputLimitStopped。
+   */
+  onContinue?: () => void;
+  /**
+   * 「新建对话」按钮的点击入口，只在传了 onContinue 时才有意义。不传就不渲染
+   * 这个次按钮（「继续」仍是主按钮）。
+   */
+  onNewChat?: () => void;
+  /** 「继续」按钮置灰。同上：错误条能显示就说明这一轮已落终态，别拿会话忙闲置灰。 */
+  continueDisabled?: boolean;
 }
+
+/**
+ * 错误条按钮的公共档位：高度 / 圆角 / 字号 / 内边距。
+ *
+ * 宽度自适应（padding 0 12px），minWidth 52 只是原设计这一档的视觉下限 ——
+ * 文案将来变长也不会被挤出去。底色在 hover / disabled 下都不变（设计稿要求），
+ * 禁用只留一个鼠标指针提示。
+ */
+const ERROR_NOTICE_BUTTON_BASE_STYLE: React.CSSProperties = {
+  minWidth: 52,
+  height: 28,
+  padding: '0 12px',
+  borderRadius: 30,
+  fontFamily: '"PingFang SC"',
+  fontSize: 14,
+  fontWeight: 'normal',
+  lineHeight: '24px',
+};
+
+/** 主按钮（重试 / 继续）：红底白字。 */
+const ERROR_NOTICE_PRIMARY_BUTTON_STYLE: React.CSSProperties = {
+  ...ERROR_NOTICE_BUTTON_BASE_STYLE,
+  background: '#8F5858',
+};
+
+/**
+ * 次按钮（新建对话）：同色描边、透明底。
+ *
+ * 取错误条自己的主题红 #8F5858 描边而不是全局 token —— 它长在这条粉底
+ * (#FFF6F6) 的错误条里，跟着这条的配色走才是一套；换成中性的 border token
+ * 会在这块暖色里显得像外来的。
+ */
+const ERROR_NOTICE_SECONDARY_BUTTON_STYLE: React.CSSProperties = {
+  ...ERROR_NOTICE_BUTTON_BASE_STYLE,
+  border: '1px solid #E3C9C9',
+  background: 'transparent',
+  color: '#8F5858',
+};
 
 const CoworkModelErrorNotice: React.FC<CoworkModelErrorNoticeProps> = ({
   title: rawTitle,
@@ -48,6 +103,9 @@ const CoworkModelErrorNotice: React.FC<CoworkModelErrorNoticeProps> = ({
   detailText: rawDetailText,
   onRetry,
   retryDisabled = false,
+  onContinue,
+  onNewChat,
+  continueDisabled = false,
 }) => {
   // 最后一道闸：报错文案里不允许出现内部引擎名/旧品牌名（OpenClaw、LobsterAI，
   // 大小写都不算）。派生链路各自清洗过一轮，这里兜的是以后新接的错误来源 ——
@@ -152,33 +210,46 @@ const CoworkModelErrorNotice: React.FC<CoworkModelErrorNoticeProps> = ({
             </div>
           )}
         </div>
-        {onRetry && (
+        {onContinue ? (
+          // 输出长度上限：只有这里不是「重试」，理由见 onContinue 的注释。
+          // 主按钮靠右（次要动作用户扫一眼就走，主动作在手指顺路上）。
+          <div className="ml-auto flex shrink-0 items-center gap-2">
+            {onNewChat && (
+              <button
+                type="button"
+                onClick={onNewChat}
+                className="flex shrink-0 items-center justify-center"
+                style={ERROR_NOTICE_SECONDARY_BUTTON_STYLE}
+              >
+                {i18nService.t('coworkOutputLimitNewChat')}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onContinue}
+              disabled={continueDisabled}
+              className="flex shrink-0 items-center justify-center text-white disabled:cursor-not-allowed"
+              style={ERROR_NOTICE_PRIMARY_BUTTON_STYLE}
+            >
+              {i18nService.t('coworkOutputLimitContinue')}
+            </button>
+          </div>
+        ) : onRetry ? (
           <button
             type="button"
             onClick={onRetry}
             disabled={retryDisabled}
             // 底色在 hover / disabled 下都不变（设计稿要求恒定 #8F5858），禁用只留一个鼠标指针提示
             className="ml-auto flex shrink-0 items-center justify-center text-white disabled:cursor-not-allowed"
-            style={{
-              // 文案恒为「重试」，minWidth 52 就是原设计这一档的视觉宽度；宽度仍
-              // 自适应（padding 0 12px），文案若将来变长也不会被挤出去。
-              minWidth: 52,
-              height: 28,
-              padding: '0 12px',
-              borderRadius: 30,
-              background: '#8F5858',
-              fontFamily: '"PingFang SC"',
-              fontSize: 14,
-              fontWeight: 'normal',
-              lineHeight: '24px',
-            }}
+            style={ERROR_NOTICE_PRIMARY_BUTTON_STYLE}
           >
             {/* 错误条只有一个动作：把上一条用户消息重发一次。2026-10-08 用户拍板
                 「永远都是重试」—— 此前欠费 / 认证 / 模型类换成「去充值」「重新登录」
-                「切换模型」的那版已取消。 */}
+                「切换模型」的那版已取消；2026-10-10 又给输出长度上限开了唯一的例外
+                （换成「继续 / 新建对话」，见上面那个分支）。 */}
             {i18nService.t('retry')}
           </button>
-        )}
+        ) : null}
       </div>
       {detailText && (
         // 展开/收起沿用侧栏任务组的做法：grid-rows 0fr↔1fr 带过渡，内容不必卸载。

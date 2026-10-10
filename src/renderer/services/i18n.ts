@@ -2247,6 +2247,13 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // 别顺手把「自动重试」这半句改没。
     coworkErrorRuntimeReloaded: '刚更新了配置或插件，AI 引擎重启了一下，这一轮被中断。稍后会自动重试，无需操作。',
     coworkErrorCronRunInterruptedByRestart: '应用重启导致这次任务被中断，没有产生结果。重新运行一次即可。',
+    // 输出长度上限错误条上的两个按钮，以及「继续」在会话里补发的那条 user 消息
+    //（2026-10-10）。这一种错误的出口不是「重发上一条用户消息」，而是「接着做」或
+    //「换个上下文重来」，判定与理由见 coworkActiveError.outputLimitStopped。
+    // continuePrompt 会作为一条 user 消息出现在对话流里，所以必须跟界面语言走。
+    coworkOutputLimitContinue: '继续',
+    coworkOutputLimitNewChat: '新建对话',
+    coworkOutputLimitContinuePrompt: '继续',
     coworkErrorTechnicalDetails: '技术详情',
     coworkErrorModelLabel: '模型',
     coworkErrorModelSourceNextWorkPlan: 'NextWork 套餐',
@@ -6361,6 +6368,12 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkErrorRuntimeReloaded:
       'The AI engine restarted after a configuration or plugin update, so this run was interrupted. It will retry automatically — no action needed.',
     coworkErrorCronRunInterruptedByRestart: 'The app restarted while this task was running, so it was interrupted and produced no result. Just run it again.',
+    // Output-limit error bar: the two buttons, plus the user message the Continue
+    // button posts into the session (2026-10-10). See
+    // coworkActiveError.outputLimitStopped for why this error exits differently.
+    coworkOutputLimitContinue: 'Continue',
+    coworkOutputLimitNewChat: 'New chat',
+    coworkOutputLimitContinuePrompt: 'Continue',
     coworkErrorTechnicalDetails: 'Technical details',
     coworkErrorModelLabel: 'Model',
     coworkErrorModelSourceNextWorkPlan: 'NextWork plan',

@@ -281,3 +281,97 @@ test('套餐模型 gate 拦下的一轮：本地判词也要点亮错误条，�
   expect(inMemory).not.toBeNull();
   expect(inMemory?.title).toBe(persisted?.title);
 });
+
+// ── 输出长度上限（stopReason=length）：错误条换成「继续 / 新建对话」 ──────────
+//
+// 判定落在 ActiveCoworkError.outputLimitStopped 上（2026-10-10 用户拍板：这是
+// 「错误条永远都是重试」的唯一定点例外）。两个落库出口各写各的字段，下面两条
+// 分别钉住：
+//   出口 A = handleChatFinal 的 stoppedByIncomplete（**顶层** metadata.stopReason）
+//   出口 B = handleChatError 的输出上限分支（**结构化** errorDetail.stopReason，
+//            即截图里「技术详情 → 停止原因: length」那行）
+// content 一律用主进程的真实文案（src/main/i18n.ts 的 coworkErrorOutputLimitReached），
+// 别写英文原文 —— renderer 的 ERROR_RULES 里没有任何一条认得出这句，弹不弹条
+// 全靠 stopReason 这个机器判据本身（见 hasNamedCause）。
+
+const OUTPUT_LIMIT_COPY =
+  '模型单次回复达到了输出长度上限，任务没有完成。点「继续」让它接着写。';
+
+test('输出上限：顶层 stopReason=length 也要点亮错误条并标记可「继续」', () => {
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '对照钉钉通讯录把离职的人删掉' }),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: OUTPUT_LIMIT_COPY,
+      metadata: {
+        error: OUTPUT_LIMIT_COPY,
+        isError: true,
+        isFinal: true,
+        isIncomplete: true,
+        isTruncated: true,
+        stopReason: 'length',
+      },
+    }),
+  ]);
+
+  expect(result).not.toBeNull();
+  expect(result?.outputLimitStopped).toBe(true);
+  // 标题就是主进程写进转录的那句文案 —— 它既不是 ERROR_RULES 认得出的原文，
+  // 也不是 CoworkErrorI18nKey 的译文，全靠「像不像已本地化的文案」那一路透出来。
+  // 钉住它：文案改动若把首句换成英文原文，这里立刻红。
+  expect(result?.title).toBe(OUTPUT_LIMIT_COPY);
+});
+
+test('输出上限：errorDetail 里的「停止原因: length」同样标记可「继续」', () => {
+  // 截图那个现场：技术详情只有 服务商 / 模型 / 模型来源 / 停止原因 四行，
+  // **没有「原始错误」** —— 引擎没吐出任何可分类的原文，弹条全靠 stopReason。
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '把离职的人从这个表里删除' }),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: OUTPUT_LIMIT_COPY,
+      metadata: {
+        error: OUTPUT_LIMIT_COPY,
+        isError: true,
+        errorDetail: {
+          provider: 'nextwork-server',
+          model: 'qwen3.6-flash',
+          modelSource: 'lobsterai-plan',
+          stopReason: 'length',
+        },
+      },
+    }),
+  ]);
+
+  expect(result).not.toBeNull();
+  expect(result?.outputLimitStopped).toBe(true);
+});
+
+test('限流、超时等其它错误不标记可「继续」（仍是重试）', () => {
+  const rateLimited = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '更新下数据看板sheet数据' }),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: '模型请求失败，请重试。',
+      metadata: {
+        error: '模型请求失败，请重试。',
+        isError: true,
+        errorDetail: {
+          model: 'deepseek-v4.1-flash',
+          rawErrorMessage:
+            '⚠️ ⚠️ ⚠️ TPM (Tokens Per Minute) limit is exceeded for model: deepseek-v4.1-flash',
+        },
+      },
+    }),
+  ]);
+  expect(rateLimited?.outputLimitStopped).toBe(false);
+
+  const timedOut = resolveActiveCoworkError([
+    message({ id: 'u2', type: 'user', content: '帮我看下这个' }),
+    idleTimeoutError('e2'),
+  ]);
+  expect(timedOut?.outputLimitStopped).toBe(false);
+});

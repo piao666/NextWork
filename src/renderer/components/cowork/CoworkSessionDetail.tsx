@@ -5005,75 +5005,119 @@ if (isAgentBrowserPreviewTabOpen) {
   //   也不在历史轮留痕；跑完 / 失败 / 用户手动停止都会走终态收尾。
   // - 收起错误组只影响对话流里那几张报错卡片的显隐（渲染层抑制），不改进转录、
   //   不改会话状态；换会话、以及重试没发出去，都会还原。
-  const handleRetryActiveError = useCallback(() => {
+  /**
+   * 错误条上「重发一条消息」的公共前置：收起这组错误 + 就地点亮「正在准备请求…」，
+   * 并返回一个把这两件事整体撤回的收尾函数（只有消息没送出去时才调）。
+   *
+   * 「重试」（重发上一条用户消息）与输出长度上限的「继续」（补发一句「继续」）
+   * 共用它 —— 两者差别只在发什么，前置与失败回滚完全一样。返回 null 表示当前没有
+   * 可操作的活动错误。
+   *
+   * 这里刻意**不**拿 isSessionBusy 拦门。错误条能显示，就证明这一轮已经落了终态
+   *（它只在「尾部最新一条非噪声消息就是这轮的错误」时出现，见 coworkActiveError），
+   * 本轮不可能还在跑 —— 此时本地的 busy 位只可能是**残留**。
+   *
+   * 2026-09-28 用户实证的「只要报错，之后换任何模型都没办法继续」就是被那一拦
+   * 挡死的：终态事件没送到 renderer（根因在 openclawRuntimeAdapter 的
+   * handleChatError，已修），isStreaming 永远停在 true，点重试就静默 return ——
+   * 按钮还被置了灰，用户连「点了没反应」都看不到。既然这个位不会自己好，就只能
+   * 在这里放行；残留位由下面 dispatch(setStreaming(true)) 接管，发送没成功再走
+   * finishResend 收干净。
+   */
+  const beginErrorBarResend = useCallback(() => {
     const pendingError = activeError;
-    // 这里刻意**不**拿 isSessionBusy 拦门。错误条能显示，就证明这一轮已经落了终态
-    //（它只在「尾部最新一条非噪声消息就是这轮的错误」时出现，见 coworkActiveError），
-    // 本轮不可能还在跑 —— 此时本地的 busy 位只可能是**残留**。
-    //
-    // 2026-09-28 用户实证的「只要报错，之后换任何模型都没办法继续」就是被这一拦
-    // 挡死的：终态事件没送到 renderer（根因在 openclawRuntimeAdapter 的
-    // handleChatError，已修），isStreaming 永远停在 true，点重试就静默 return ——
-    // 按钮还被下面那条判据置了灰，用户连「点了没反应」都看不到。既然这个位不会
-    // 自己好，就只能在这里放行；残留位由下面 dispatch(setStreaming(true)) 接管，
-    // 发送没成功再走 finishRetryActivity 收干净。
-    if (!pendingError?.retryPrompt) return;
+    if (!pendingError) return null;
     setDismissedErrorMessageId(pendingError.messageId);
     setDismissedErrorGroupIds(previous => (
       previous.length === 0
         ? pendingError.suppressedMessageIds
         : [...new Set([...previous, ...pendingError.suppressedMessageIds])]
     ));
-    // 点下去立刻点亮「正在准备请求…」。重试要走过一段异步链路（技能/kit 解析、
+    // 点下去立刻点亮「正在准备请求…」。重发要走过一段异步链路（技能/kit 解析、
     // 引擎就绪检查、IPC）才轮到 coworkService 去设状态，中间几秒对话下面是空的：
     // warning 收了、loading 还没来，用户不知道点上没点上（2026-09-22 用户反馈：
     // 三秒真空期）。这里就地先设成准备中，发送没成功再撤回来。这条活动能看见 ——
     // 准备阶段同样渲染在本轮末尾那条底部状态行上（见 RuntimeActivityTimeline）。
-    const retrySessionId = currentSession?.id;
-    const retryRunId = currentActivity?.runId;
-    // 重试没送到引擎时，把刚点亮的状态收干净：streaming 位要撤，刚补的那条
+    const resendSessionId = currentSession?.id;
+    const resendRunId = currentActivity?.runId;
+    // 消息没送到引擎时，把刚点亮的状态收干净：streaming 位要撤，刚补的那条
     // PreparingRequest 活动也要落一个终态 —— 只撤 streaming 的话，底部状态行
     // 会永远停在「正在准备请求…」扫光、秒数一直涨，看着像卡死（与手动停止
     // 那条「残留 entry 让状态行一直转」同一个坑）。收尾用 `Completed` 而不是清空
     // 时间线：它在状态行上等价于「不显示」，又和手动停止的收尾方式一致；清空会
     // 让底部退回兜底分支，露出发送前的旧提示。
-    // 同时把「已经收起」的标记也退回去：重试压根没发出去，错误条和报错卡片都
-    // 得回来，否则这一屏既没有重试入口（错误条被 dismissed 挡住）、又没有报错
+    // 同时把「已经收起」的标记也退回去：消息压根没发出去，错误条和报错卡片都
+    // 得回来，否则这一屏既没有操作入口（错误条被 dismissed 挡住）、又没有报错
     // 痕迹（那组错误刚被 dismissedErrorGroupIds 收掉），用户只能干瞪眼。
-    const finishRetryActivity = () => {
+    const finishResend = () => {
       dispatch(setStreaming(false));
       setDismissedErrorMessageId(null);
       setDismissedErrorGroupIds([]);
-      if (!retrySessionId) return;
+      if (!resendSessionId) return;
       dispatch(setActivity({
-        sessionId: retrySessionId,
-        runId: retryRunId,
+        sessionId: resendSessionId,
+        runId: resendRunId,
         stage: CoworkActivityStage.Completed,
         timestamp: Date.now(),
       }));
     };
-    if (retrySessionId) {
+    if (resendSessionId) {
       dispatch(setActivity({
-        sessionId: retrySessionId,
+        sessionId: resendSessionId,
         stage: CoworkActivityStage.PreparingRequest,
         timestamp: Date.now(),
       }));
       dispatch(setStreaming(true));
     }
+    return { pendingError, finishResend };
+  }, [
+    activeError,
+    currentActivity?.runId,
+    currentSession?.id,
+    dispatch,
+  ]);
+
+  /** 由能力选择（skillIds / kitIds）拼出随消息一起发出去的技能路由提示。 */
+  const buildSkillRoutingFromSelection = useCallback((
+    selectedSkillIds: string[],
+    selectedKitIds: string[],
+  ) => {
+    const kitSkillIds = selectedKitIds.flatMap(
+      kitId => getInstalledKitSkillIds(installedKits[kitId]),
+    );
+    const selectedSkills = [...new Set([...selectedSkillIds, ...kitSkillIds])]
+      .map(id => skills.find(skill => skill.id === id))
+      .filter((skill): skill is NonNullable<typeof skill> => skill !== undefined);
+    return [
+      buildSelectedKitContextPrompt(selectedKitIds, marketplaceKits, installedKits),
+      buildSelectedSkillRoutingPrompt(selectedSkills),
+    ].filter(Boolean).join('\n\n') || undefined;
+  }, [installedKits, marketplaceKits, skills]);
+
+  /**
+   * 错误条上的重试：把上一条用户消息**原样再发一次**。
+   *
+   * 2026-10-08 用户拍板「这块没有去充值，永远都是重试」—— 2026-09-28 那版在欠费 /
+   * 认证 / 模型类错误上把按钮换成「去充值 / 重新登录 / 切换模型」的动作按钮，现已取消。
+   * `coworkActiveError` 派生的 `action` 仍保留：它还在驱动「同一类错误反复出现
+   *（≥3 轮）时在技术详情末尾补一句提醒」，只是不再决定按钮的文案与行为。
+   *
+   * 唯一的例外是输出长度上限（见下面的 handleContinueAfterOutputLimit）：那一轮
+   * 已经有产物、重试等于把整轮工具调用推倒重来，所以换成「继续 / 新建对话」。分支
+   * 点在渲染错误条的地方（`activeError.outputLimitStopped`）。
+   */
+  const handleRetryActiveError = useCallback(() => {
+    // 「没有可重发的上一条消息」时按钮本来就是灰的，这里再挡一道 —— 顺带保证
+    // 不会白白把这组错误收起来。
+    if (!activeError?.retryPrompt) return;
+    const pending = beginErrorBarResend();
+    if (!pending) return;
+    const { pendingError, finishResend } = pending;
+    const retrySkillIds = pendingError.retryPayload.skillIds ?? [];
+    const retryKitIds = pendingError.retryPayload.kitIds ?? [];
+    const retrySkillPrompt = buildSkillRoutingFromSelection(retrySkillIds, retryKitIds);
     void (async () => {
       try {
-        const retrySkillIds = pendingError.retryPayload.skillIds ?? [];
-        const retryKitIds = pendingError.retryPayload.kitIds ?? [];
-        const retryKitSkillIds = retryKitIds.flatMap(
-          kitId => getInstalledKitSkillIds(installedKits[kitId]),
-        );
-        const retrySkills = [...new Set([...retrySkillIds, ...retryKitSkillIds])]
-          .map(id => skills.find(skill => skill.id === id))
-          .filter((skill): skill is NonNullable<typeof skill> => skill !== undefined);
-        const retrySkillPrompt = [
-          buildSelectedKitContextPrompt(retryKitIds, marketplaceKits, installedKits),
-          buildSelectedSkillRoutingPrompt(retrySkills),
-        ].filter(Boolean).join('\n\n') || undefined;
         const started = await onContinue(
           pendingError.retryPrompt as string,
           retrySkillPrompt,
@@ -5086,21 +5130,50 @@ if (isAgentBrowserPreviewTabOpen) {
           { skillIds: retrySkillIds, kitIds: retryKitIds },
         );
         // 没发出去就把 loading 撤回来，别让它一直转。
-        if (started === false) finishRetryActivity();
+        if (started === false) finishResend();
       } catch {
-        finishRetryActivity();
+        finishResend();
       }
     })();
-  }, [
-    activeError,
-    currentActivity?.runId,
-    currentSession?.id,
-    dispatch,
-    installedKits,
-    marketplaceKits,
-    onContinue,
-    skills,
-  ]);
+  }, [activeError, beginErrorBarResend, buildSkillRoutingFromSelection, onContinue]);
+
+  /**
+   * 输出长度上限的「继续」：在**当前会话**里补发一句「继续」，让模型从中断处接着做。
+   *
+   * 为什么不复用重试：重试发的是 `retryPrompt`（本轮最初那条用户消息），等于把
+   * 已经跑过的整轮工具调用推倒重来 —— 对「对照通讯录筛人」这类任务就是白跑几十秒。
+   * 继续只补一句话，引擎手里的上下文（上一条 user 消息 + 全部工具结果）原封不动，
+   * 模型接着往下做。
+   *
+   * 只带能力选择（skillIds / kitIds），**不带附件**：原消息连同附件仍在会话历史里，
+   * 引擎看得见，重复发一遍只会让这一轮的载荷变重。
+   */
+  const handleContinueAfterOutputLimit = useCallback(() => {
+    const pending = beginErrorBarResend();
+    if (!pending) return;
+    const { pendingError, finishResend } = pending;
+    const skillIds = pendingError.retryPayload.skillIds ?? [];
+    const kitIds = pendingError.retryPayload.kitIds ?? [];
+    const skillPrompt = buildSkillRoutingFromSelection(skillIds, kitIds);
+    void (async () => {
+      try {
+        const started = await onContinue(
+          i18nService.t('coworkOutputLimitContinuePrompt'),
+          skillPrompt,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          { skillIds, kitIds },
+        );
+        if (started === false) finishResend();
+      } catch {
+        finishResend();
+      }
+    })();
+  }, [beginErrorBarResend, buildSkillRoutingFromSelection, onContinue]);
+
   /**
    * 「状态异常重置」：错误条已经可见（说明这一轮落了终态）、会话状态也是 error，
    * 界面上的流式标记却还挂着 —— 那就是那个不会自愈的残留位。它会把输入框和发送
@@ -5127,15 +5200,6 @@ if (isAgentBrowserPreviewTabOpen) {
     staleStreamingResetRef.current = resetKey;
     dispatch(setStreaming(false));
   }, [activeError, currentSession?.id, currentSession?.status, dispatch, isStreaming]);
-  /**
-   * 错误条上的按钮**只有重试**（2026-10-08 用户拍板：「这块没有去充值，永远都是重试」）。
-   *
-   * 2026-09-28 那版在欠费 / 认证 / 模型类错误上把按钮换成「去充值 / 重新登录 /
-   * 切换模型」的动作按钮，现已取消 —— 主按钮恒等于 `handleRetryActiveError`，
-   * 点下去就是把上一条用户消息原样再发一次。`coworkActiveError` 派生的 `action`
-   * 仍保留：它还在驱动「同一类错误反复出现（≥3 轮）时在技术详情末尾补一句提醒」，
-   * 只是不再决定按钮的文案与行为。
-   */
   // 用户继续发消息 = 这一页已经翻过去了，模型切换失败的提示跟着收掉（它不像转录
   // 里的错误条那样会被新消息自然顶掉，本地态得自己清）。
   const handleSubmitPrompt = useCallback(
@@ -6452,13 +6516,23 @@ if (isAgentBrowserPreviewTabOpen) {
               title={activeError.title}
               detailLine={activeError.detailLine}
               detailText={activeError.detailText}
-              onRetry={handleRetryActiveError}
-              // 判据与 handleRetryActiveError 同源：错误条可见就说明这一轮已经终态，
-              // 此时 isSessionBusy 只可能是残留位（终态事件没送到 renderer）。拿它
-              // 置灰等于把重试入口直接藏掉 —— 用户看到的就是「一直卡死」。
-              // 唯一会置灰的情况：尾部的错误前面没有可重发的 user 消息
-              //（`retryPrompt` 为空），重试没有载荷可发。
-              retryDisabled={!activeError.retryPrompt}
+              // 输出长度上限换成「继续 / 新建对话」—— 这是「错误条永远都是重试」
+              // （2026-10-08 拍板）的唯一定点例外，判定见 outputLimitStopped。
+              // 其余错误照旧「重试」。
+              {...(activeError.outputLimitStopped
+                ? {
+                  onContinue: handleContinueAfterOutputLimit,
+                  onNewChat,
+                }
+                : {
+                  onRetry: handleRetryActiveError,
+                  // 判据与 handleRetryActiveError 同源：错误条可见就说明这一轮已经终态，
+                  // 此时 isSessionBusy 只可能是残留位（终态事件没送到 renderer）。拿它
+                  // 置灰等于把重试入口直接藏掉 —— 用户看到的就是「一直卡死」。
+                  // 唯一会置灰的情况：尾部的错误前面没有可重发的 user 消息
+                  //（`retryPrompt` 为空），重试没有载荷可发。
+                  retryDisabled: !activeError.retryPrompt,
+                })}
             />
           ) : null}
           {/* 系统交互槽位：引擎停下来等回答的三类交互（提问 / 执行权限 / 计划确认）
