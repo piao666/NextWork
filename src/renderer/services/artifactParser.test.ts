@@ -825,6 +825,17 @@ describe('parseMediaTokensFromText', () => {
     expect(artifacts[0].filePath).toBe('/tmp/output.png');
   });
 
+  // 模型会把引擎的 MEDIA 指令写成 markdown 链接样式，多包一对方括号
+  // （实测 2026-10-10 青禾计划会话，kimi-k2.5 输出
+  // `[MEDIA:C:\…\青禾二期会议邀请函.pptx]`）。不认这对括号的话，捕获到的路径
+  // 会带尾随 `]`，扩展名变成 `.pptx]`，这条交付就整条丢掉。
+  test('parses bracketed MEDIA token the model writes as a markdown link', () => {
+    const content = '[MEDIA:C:\\Users\\test\\decks\\invitation.pptx]';
+    const artifacts = parseMediaTokensFromText(content, 'msg1', 'sess1');
+    expect(artifacts).toHaveLength(1);
+    expect(artifacts[0].filePath).toBe('C:\\Users\\test\\decks\\invitation.pptx');
+  });
+
   test('parses macOS path with spaces (Application Support)', () => {
     const content = 'MEDIA: /Users/test/Library/Application Support/com.lobsterai/images/output.png';
     const artifacts = parseMediaTokensFromText(content, 'msg1', 'sess1');

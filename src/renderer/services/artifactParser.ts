@@ -785,7 +785,11 @@ export function parseLocalServiceUrlsFromText(
   return artifacts;
 }
 
-export const MEDIA_TOKEN_RE = /\bMEDIA:\s*`?([^`\n]+?)`?\s*$/gim;
+// 前导 `[`、尾随 `]` 都是可选的：模型会把 MEDIA 指令写成 markdown 链接样式
+// （实测 2026-10-10，kimi-k2.5 输出 `[MEDIA:C:\…\青禾二期会议邀请函.pptx]`）。
+// 不认这对括号的话，捕获到的是 `…邀请函.pptx]`，扩展名变成 `.pptx]`，类型解析
+// 失败，这条 MEDIA 交付就整条丢掉。
+export const MEDIA_TOKEN_RE = /(?:^|[^\w])[ \t]*\[?MEDIA:\s*`?([^`\n]+?)`?\]?\s*$/gim;
 
 export function parseMediaTokensFromText(
   messageContent: string,

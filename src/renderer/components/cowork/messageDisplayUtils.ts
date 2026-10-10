@@ -83,7 +83,13 @@ export const COWORK_DETAIL_GUTTER_CLASS = 'px-6 sm:px-8 lg:px-10';
 
 const TOOL_USE_ERROR_TAG_PATTERN = /^<tool_use_error>([\s\S]*?)<\/tool_use_error>$/i;
 const ANSI_ESCAPE_PATTERN = /\u001B\[[0-?]*[ -/]*[@-~]/g;
-export const MEDIA_TOKEN_DISPLAY_RE = /\n?MEDIA:\s*`?[^`\n]+?`?\s*$/gim;
+// 方括号是可选的：模型会把引擎的 MEDIA 指令写成 markdown 链接样式，多包一层
+// （实测 2026-10-10 青禾计划会话，kimi-k2.5 在正文末尾输出
+// `[MEDIA:C:\…\青禾二期会议邀请函.pptx]`）。引擎自己只认行首裸 `MEDIA:`
+// （openclaw `/^\s*MEDIA:/imu`），所以这对括号会原样落进正文。
+// 剥离时若不连前导 `[` 一起吃掉，界面上就会留下一个孤零零的 `[`
+// ——那正是用户看到的那一行。
+export const MEDIA_TOKEN_DISPLAY_RE = /\n?[ \t]*\[?MEDIA:\s*`?[^`\n]+?`?\]?\s*$/gim;
 const SILENT_TOKEN_RE = /^[`*_~"'""''()[\]{}<>.,!?;:，。！？；：\s-]{0,8}NO_REPLY[`*_~"'""''()[\]{}<>.,!?;:，。！？；：\s-]{0,8}$/i;
 export const TOOL_RESULT_COLLAPSED_FULL_DISPLAY_MAX_CHARS = 16 * 1024;
 export const TOOL_RESULT_COLLAPSED_PREVIEW_MAX_CHARS = 4 * 1024;
@@ -1358,8 +1364,10 @@ export const getContextCompactionMessageLabel = (message: CoworkMessage, fallbac
 
 // ── Media generation utilities ──────────────────────────────────────────────
 
-const MEDIA_TOKEN_MARKER_RE = /(^|\n)\s*MEDIA(?::\s*`?[^`\n]+?`?)?\s*$/im;
-const PARTIAL_MEDIA_TOKEN_MARKER_RE = /(^|\n)\s*(?:M|ME|MED|MEDI|MEDIA)(?::\s*`?[^`\n]+?`?)?\s*$/im;
+// 与 MEDIA_TOKEN_DISPLAY_RE 同源：方括号版也要认，否则带方括号的媒体回执
+// 会被判成普通正文，媒体完成提示漏掉。
+const MEDIA_TOKEN_MARKER_RE = /(^|\n)\s*\[?MEDIA(?::\s*`?[^`\n]+?`?)?\]?\s*$/im;
+const PARTIAL_MEDIA_TOKEN_MARKER_RE = /(^|\n)\s*\[?(?:M|ME|MED|MEDI|MEDIA)(?::\s*`?[^`\n]+?`?)?\]?\s*$/im;
 const MEDIA_FILE_LINK_DISPLAY_RE = /\[([^\]]+)\]\((file:\/\/[^)]*\.(?:png|jpe?g|gif|webp|bmp|avif|mp4|webm|mov)(?:\?[^)]*)?)\)/gi;
 const LOCAL_VIDEO_PATH_DISPLAY_RE = /(?:^|[\s"'`(：:])((?:\/|[A-Za-z]:\/)[^\n"'`()\[\]]+\.(?:mp4|webm|mov))(?:[\s"'`)]|$)/gi;
 const SAVED_GENERATED_MEDIA_RE = /^Saved generated (?:video|image)s?:/i;

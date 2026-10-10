@@ -121,7 +121,9 @@ export function collectSessionArtifacts(
         pushMediaFileArtifact(mediaArtifact, seenFilePaths);
       }
 
-      const contentWithoutMediaTokens = msg.content.replace(/\bMEDIA:\s*`?[^`\n]+?`?\s*$/gim, '');
+      // 与 MEDIA_TOKEN_RE 同源（方括号可选）：模型会把 MEDIA 指令写成
+      // `[MEDIA:path]` 形态，这里不一起剥掉，残留的方括号会混进下面的裸路径解析。
+      const contentWithoutMediaTokens = msg.content.replace(/(?:^|[^\w])[ \t]*\[?MEDIA:\s*`?[^`\n]+?`?\]?\s*$/gim, '');
       const contentWithoutFileLinks = stripFileLinksFromText(contentWithoutMediaTokens);
       const pathArtifacts = parseFilePathsFromText(contentWithoutFileLinks, msg.id, sessionId);
       for (const pa of pathArtifacts) {
