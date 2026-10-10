@@ -744,6 +744,7 @@ interface IElectronAPI {
       error?: string;
     }>;
     connectQichacha: () => Promise<{ success: boolean; servers?: McpServerConfigIPC[]; error?: string }>;
+    installDingtalk: () => Promise<{ success: boolean; servers?: McpServerConfigIPC[]; error?: string }>;
     connectDingtalk: () => Promise<{ success: boolean; cancelled?: boolean; servers?: McpServerConfigIPC[]; error?: string; patGranted?: boolean; dws?: McpDingtalkDwsInfo }>;
     connectDingtalkCli: () => Promise<{
       success: boolean;

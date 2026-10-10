@@ -3,6 +3,7 @@ import { CheckCircleIcon, XMarkIcon } from '@heroicons/react/24/outline';
 import React, { useCallback,useEffect, useMemo, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 
+import { DINGTALK_REGISTRY_ID } from '../../../shared/mcp/constants';
 import { mcpCategories,mcpRegistry } from '../../data/mcpRegistry';
 import { i18nService } from '../../services/i18n';
 import { mcpService } from '../../services/mcp';
@@ -133,6 +134,9 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
   const [editingServer, setEditingServer] = useState<McpServerConfig | null>(null);
   const [installingRegistry, setInstallingRegistry] = useState<McpRegistryEntry | null>(null);
   const [connectingRegistryId, setConnectingRegistryId] = useState<string | null>(null);
+  // 钉钉「安装」的动作态：只往 store 落一条记录（不扫码），与 connectingRegistryId
+  // （扫码连接的等待态）分开，两者在卡片上是不同的按钮。
+  const [isInstallingDingtalk, setIsInstallingDingtalk] = useState(false);
   // 钉钉卡片右上角的「重置」：悬停已链接卡片时出现，点了直接清本机 A/B 两轨
   // 授权数据（产品要求一键直达，不做二次确认弹窗）。
   const [isResettingDingtalk, setIsResettingDingtalk] = useState(false);
@@ -320,6 +324,39 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
     () => buildInstalledMcpItems(servers, dynamicRegistry),
     [dynamicRegistry, servers],
   );
+
+  // 钉钉的「已安装」状态来自 store 里的那条标记记录：市场 tab 点「安装」写入
+  // （IPC InstallDingtalk），它只落一条记录、不注入引擎——钉钉真正的 MCP server
+  // 由主进程按 A 轨扫码令牌在配置同步时 resolve 注入。已安装 tab 因此会把它自然
+  // 渲染成一张 registryGroup 卡（entry.kind = Bundle），下面按 registryId 特判，
+  // 把开关换成「连接 / 已链接」，让连接动作就落在已安装里做。
+  const dingtalkInstalled = installedRegistryIds.has(DINGTALK_REGISTRY_ID);
+
+  const isDingtalkGroup = (item: RegistryGroupItem): boolean =>
+    item.registryId === DINGTALK_REGISTRY_ID;
+
+  // 自愈：已链接但 store 里还没有那条记录（「安装」按钮上线前就扫过码、或从老版本
+  // 升级上来的用户）→ 主动补一条，否则他们「已安装」tab 里看不到钉钉，只能在市场里
+  // 操作。主进程的 ConnectDingtalk 成功分支也会补，这里只是让不经过连接动作的机器
+  // （本次启动时令牌本就有效）也能对齐。installDingtalk 幂等，补完 dingtalkInstalled
+  // 变 true，本 effect 不再跑。
+  useEffect(() => {
+    if (!dingtalkLinked || dingtalkInstalled) return;
+    let active = true;
+    void mcpService
+      .installDingtalk()
+      .then((result) => {
+        if (active && result.success && result.servers) {
+          dispatch(setMcpServers(result.servers));
+        }
+      })
+      .catch(() => {
+        // 补记录失败不影响连接状态本身，下轮状态刷新会再试。
+      });
+    return () => {
+      active = false;
+    };
+  }, [dingtalkLinked, dingtalkInstalled, dispatch]);
 
   const getRegistryGroupName = useCallback((item: RegistryGroupItem): string => {
     return item.registryEntry?.name || item.registryId;
@@ -659,6 +696,47 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
     setIsFormOpen(true);
   };
 
+  /**
+   * 钉钉的「安装」：只把它落进 MCP store（「已安装」tab 里立刻出现一张卡），
+   * 不当场扫码——连接是那张卡上的独立动作。市场 tab 的「安装」按钮走这里，
+   * 「连接 / 已链接」按钮走 handleInstallFromRegistry。
+   */
+  const handleInstallDingtalkConnector = async (entry: McpRegistryEntry) => {
+    if (isInstallingDingtalk) return;
+    reportMcpAction('dingtalk_install_submit', {
+      source: 'mcp_manager',
+      activeTab,
+      activeCategory,
+      ...getRegistryAnalyticsParams(entry),
+    });
+    setActionError('');
+    setIsInstallingDingtalk(true);
+    const result = await mcpService.installDingtalk();
+    setIsInstallingDingtalk(false);
+    if (!result.success) {
+      setActionError(result.error || i18nService.t('mcpCreateFailed'));
+      reportMcpAction('dingtalk_install_failed', {
+        source: 'mcp_manager',
+        activeTab,
+        activeCategory,
+        result: 'failed',
+        errorCode: 'dingtalk_install_failed',
+        ...getRegistryAnalyticsParams(entry),
+      });
+      return;
+    }
+    if (result.servers) {
+      dispatch(setMcpServers(result.servers));
+    }
+    reportMcpAction('dingtalk_install_success', {
+      source: 'mcp_manager',
+      activeTab,
+      activeCategory,
+      result: 'success',
+      ...getRegistryAnalyticsParams(entry),
+    });
+  };
+
   const handleInstallFromRegistry = (entry: McpRegistryEntry) => {
     reportMcpAction('marketplace_install_open', {
       source: 'mcp_manager',
@@ -882,6 +960,84 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
   const existingNames = useMemo(() => servers.map(s => s.name), [servers]);
 
   /**
+   * 钉钉的「连接 / 已链接」状态按钮 —— 只在「已安装」tab 的钉钉卡片上用。
+   *
+   * 这套交互原先是长在**市场**卡片上的，现在整体搬到「已安装」：市场里只留
+   * 「安装 / 已安装」两个静态状态（安装完了就是一枚绿标签，不带 hover），
+   * 连接（扫码）和它的全部悬停效果都在已安装那张卡上做，不用每次跑回市场。
+   * 三态：
+   *   - 已链接：绿色胶囊，悬停变「去对话」
+   *   - 授权已过期：琥珀色「重新连接」
+   *   - 未链接：主色「连接」/ 连接中
+   * `extra` 用于在同一个容器里再挂一颗按钮，`withReset` 打开时已链接态在容器
+   * 右上角挂「重置授权」小圆钮（悬停才显形）。
+   */
+  const renderDingtalkAffordance = (
+    entry: McpRegistryEntry,
+    options?: { withReset?: boolean; extra?: React.ReactNode },
+  ) => {
+    const linked = isEntryLinked(entry);
+    const connecting = connectingRegistryId === entry.id;
+    return (
+      <div className="group/dingtalk-reset relative flex items-center gap-1.5 flex-shrink-0">
+        {linked ? (
+          <button
+            type="button"
+            onClick={() => onOpenAgentConversation?.()}
+            className="group relative inline-flex items-center gap-1 px-[8px] py-1 text-xs font-medium rounded-lg text-green-600 dark:text-green-400 bg-green-500/10 hover:bg-primary hover:text-white transition-colors"
+          >
+            <span className="inline-flex items-center gap-1 group-hover:opacity-0 transition-opacity">
+              <CheckCircleIcon className="h-3.5 w-3.5" />
+              {i18nService.t('mcpLinked')}
+            </span>
+            <span className="absolute inset-0 inline-flex items-center justify-center px-[8px] opacity-0 group-hover:opacity-100 transition-opacity whitespace-nowrap">
+              {i18nService.t('mcpGoToChat')}
+            </span>
+          </button>
+        ) : dingtalkExpired ? (
+          <button
+            type="button"
+            onClick={() => handleInstallFromRegistry(entry)}
+            disabled={connecting}
+            className="px-[8px] py-1 text-xs rounded-lg bg-amber-500/10 text-amber-600 dark:text-amber-400 hover:bg-amber-500 hover:text-white dark:hover:bg-amber-500 transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
+          >
+            {i18nService.t('mcpDingtalkAuthExpired')}
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={() => handleInstallFromRegistry(entry)}
+            disabled={connecting}
+            className="px-[8px] py-1 text-xs rounded-lg bg-primary/[0.12] dark:bg-surface text-primary hover:bg-primary dark:hover:bg-primary hover:text-white dark:border dark:border-primary transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
+          >
+            {connecting ? (
+              <span className="inline-flex items-center gap-1.5">
+                <span className="h-3 w-3 inline-block animate-spin rounded-full border-2 border-primary/30 border-t-[#294AFB] dark:border-white/20 dark:border-t-white" />
+                {i18nService.t('mcpDingtalkConnecting')}
+              </span>
+            ) : (
+              i18nService.t('mcpDingtalkConnect')
+            )}
+          </button>
+        )}
+        {options?.extra}
+        {linked && options?.withReset && (
+          <button
+            type="button"
+            onClick={() => handleResetDingtalkAuth()}
+            disabled={isResettingDingtalk}
+            title={i18nService.t('mcpDingtalkReset')}
+            aria-label={i18nService.t('mcpDingtalkReset')}
+            className="absolute -right-1.5 -top-1.5 z-10 inline-flex h-3 w-3 items-center justify-center rounded-full border border-border bg-surface text-secondary opacity-0 shadow-subtle transition-opacity group-hover/dingtalk-reset:opacity-100"
+          >
+            <XMarkIcon className="h-2 w-2" />
+          </button>
+        )}
+      </div>
+    );
+  };
+
+  /**
    * Listen for MCP bridge sync events from the main process.
    * Main process broadcasts syncStart/syncDone after server config changes.
    */
@@ -1100,22 +1256,30 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
                         >
                           <TrashIcon className="h-3.5 w-3.5" />
                         </button>
-                        <div
-                          className={`w-9 h-5 rounded-full flex items-center transition-colors cursor-pointer flex-shrink-0 ${
-                            groupEnabled ? 'bg-primary' : 'bg-gray-400 dark:bg-gray-600'
-                          }`}
-                          onClick={() => handleToggleRegistryEnabled(
-                            item.registryId,
-                            item.servers,
-                            item.registryEntry,
-                          )}
-                        >
+                        {isDingtalkGroup(item) ? (
+                          // 钉钉的连接状态由 A 轨扫码令牌决定，与 store 里的开关无关，
+                          // 所以这张卡不给开关，只给「连接 / 已链接」（悬停可重置授权）。
+                          item.registryEntry
+                            ? renderDingtalkAffordance(item.registryEntry, { withReset: true })
+                            : null
+                        ) : (
                           <div
-                            className={`w-3.5 h-3.5 rounded-full bg-surface shadow-md transform transition-transform ${
-                              groupEnabled ? 'translate-x-[18px]' : 'translate-x-[3px]'
+                            className={`w-9 h-5 rounded-full flex items-center transition-colors cursor-pointer flex-shrink-0 ${
+                              groupEnabled ? 'bg-primary' : 'bg-gray-400 dark:bg-gray-600'
                             }`}
-                          />
-                        </div>
+                            onClick={() => handleToggleRegistryEnabled(
+                              item.registryId,
+                              item.servers,
+                              item.registryEntry,
+                            )}
+                          >
+                            <div
+                              className={`w-3.5 h-3.5 rounded-full bg-surface shadow-md transform transition-transform ${
+                                groupEnabled ? 'translate-x-[18px]' : 'translate-x-[3px]'
+                              }`}
+                            />
+                          </div>
+                        )}
                       </div>
                     </div>
 
@@ -1264,10 +1428,36 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
                         {entry.name}
                       </span>
                     </div>
-                    <div className="group/dingtalk-reset relative flex items-center gap-1.5 flex-shrink-0">
-                      {isEntryLinked(entry) ? (
+                    <div className="flex items-center gap-1.5 flex-shrink-0">
+                      {isDingtalkRegistryEntry(entry) ? (
+                        // 钉钉的安装与连接是两个动作：市场里只负责「安装 / 已安装」，
+                        // 安装（落进 store）后这里就只剩一个静态的「已安装」标签——
+                        // 连接（扫码）与它的全部 hover 交互都在「已安装」tab 那张卡上，
+                        // 不在市场里重复一遍。
+                        dingtalkInstalled ? (
+                          <span className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-medium rounded-lg text-green-600 dark:text-green-400 bg-green-500/10">
+                            <CheckCircleIcon className="h-3.5 w-3.5" />
+                            {i18nService.t('mcpInstalled')}
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => handleInstallDingtalkConnector(entry)}
+                            disabled={isInstallingDingtalk}
+                            className="px-[8px] py-1 text-xs rounded-lg bg-primary/[0.12] dark:bg-surface text-primary hover:bg-primary dark:hover:bg-primary hover:text-white dark:border dark:border-primary transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
+                          >
+                            {isInstallingDingtalk ? (
+                              <span className="inline-flex items-center gap-1.5">
+                                <span className="h-3 w-3 inline-block animate-spin rounded-full border-2 border-primary/30 border-t-[#294AFB] dark:border-white/20 dark:border-t-white" />
+                                {i18nService.t('mcpInstalling')}
+                              </span>
+                            ) : (
+                              i18nService.t('mcpInstall')
+                            )}
+                          </button>
+                        )
+                      ) : isEntryLinked(entry) ? (
                         isOAuthRegistryEntry(entry) ? (
-                          <>
                           <button
                             type="button"
                             onClick={() => onOpenAgentConversation?.()}
@@ -1281,39 +1471,13 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
                               {i18nService.t('mcpGoToChat')}
                             </span>
                           </button>
-                          {/* 重置入口：仅钉钉 + 仅「已链接」时存在，悬停卡片才显形。
-                              12×12 压在卡片按钮右上角上（-6px 偏移 = 内外各露一半）。
-                              上线救援用——授权卡死时一键清本机 A/B 两轨，重新扫码即可。 */}
-                          {isDingtalkRegistryEntry(entry) && (
-                            <button
-                              type="button"
-                              onClick={() => handleResetDingtalkAuth()}
-                              disabled={isResettingDingtalk}
-                              title={i18nService.t('mcpDingtalkReset')}
-                              aria-label={i18nService.t('mcpDingtalkReset')}
-                              className="absolute -right-1.5 -top-1.5 z-10 inline-flex h-3 w-3 items-center justify-center rounded-full border border-border bg-surface text-secondary opacity-0 shadow-subtle transition-opacity group-hover/dingtalk-reset:opacity-100"
-                            >
-                              <XMarkIcon className="h-2 w-2" />
-                            </button>
-                          )}
-                          </>
                         ) : (
                           <span className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-medium rounded-lg text-green-600 dark:text-green-400 bg-green-500/10">
                             <CheckCircleIcon className="h-3.5 w-3.5" />
                             {i18nService.t('mcpInstalled')}
                           </span>
                         )
-                      ) : isOAuthRegistryEntry(entry) && isDingtalkRegistryEntry(entry) && dingtalkExpired ? (
-                        <button
-                          type="button"
-                          onClick={() => handleInstallFromRegistry(entry)}
-                          disabled={connectingRegistryId === entry.id}
-                          className="px-[8px] py-1 text-xs rounded-lg bg-amber-500/10 text-amber-600 dark:text-amber-400 hover:bg-amber-500 hover:text-white dark:hover:bg-amber-500 transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
-                        >
-                          {i18nService.t('mcpDingtalkAuthExpired')}
-                        </button>
                       ) : isOAuthRegistryEntry(entry) ? (
-                        <>
                         <button
                           type="button"
                           onClick={() => handleInstallFromRegistry(entry)}
@@ -1323,13 +1487,12 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
                           {connectingRegistryId === entry.id ? (
                             <span className="inline-flex items-center gap-1.5">
                               <span className="h-3 w-3 inline-block animate-spin rounded-full border-2 border-primary/30 border-t-[#294AFB] dark:border-white/20 dark:border-t-white" />
-                              {i18nService.t(isDingtalkRegistryEntry(entry) ? 'mcpDingtalkConnecting' : 'mcpQichachaConnecting')}
+                              {i18nService.t('mcpQichachaConnecting')}
                             </span>
                           ) : (
-                            i18nService.t(isDingtalkRegistryEntry(entry) ? 'mcpDingtalkConnect' : 'mcpQichachaConnect')
+                            i18nService.t('mcpQichachaConnect')
                           )}
                         </button>
-                        </>
                       ) : (
                         <button
                           type="button"

@@ -219,6 +219,20 @@ class McpService {
     }
   }
 
+  async installDingtalk(): Promise<{ success: boolean; servers?: McpServerConfig[]; error?: string }> {
+    try {
+      const result = await window.electron.mcp.installDingtalk();
+      if (result.success && result.servers) {
+        this.servers = result.servers;
+      }
+      return result;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to install DingTalk connector';
+      console.error('Failed to install DingTalk connector:', error);
+      return { success: false, error: message };
+    }
+  }
+
   async connectDingtalk(): Promise<{ success: boolean; cancelled?: boolean; servers?: McpServerConfig[]; error?: string; patGranted?: boolean; dws?: McpDingtalkDwsInfo }> {
     try {
       const result = await window.electron.mcp.connectDingtalk();

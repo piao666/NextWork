@@ -3,7 +3,7 @@ import { app, BrowserWindow } from 'electron';
 import path from 'path';
 
 import { ASK_USER_QUESTION_TOOL_NAME, SESSION_AGNOSTIC_PERMISSION_SESSION_ID } from '../../shared/cowork/constants';
-import { McpIpcChannel } from '../../shared/mcp/constants';
+import { DINGTALK_REGISTRY_ID, McpIpcChannel } from '../../shared/mcp/constants';
 import { isComputerUseKitInstalled } from '../computerUse/computerUseKit';
 import { resolveComputerUseMcpServer } from '../computerUse/computerUseMcpServer';
 import { installComputerUseRuntime } from '../computerUse/computerUseRuntime';
@@ -405,6 +405,11 @@ export class McpRuntime {
     };
 
     for (const server of enabledServers) {
+      // 钉钉连接器在 store 里只是一条「已安装」标记记录（见 handlers 的
+      // InstallDingtalk）：它真正的 MCP server 是下面按 A 轨扫码令牌 resolve 注入的
+      // dingtalk-mcp-gateway。这条记录不能当普通 server 再注入一次——它的 url 是占位
+      // 值，注入后引擎里会多一条打不通的 server，还和 gateway 的能力重复。
+      if (server.registryId === DINGTALK_REGISTRY_ID) continue;
       if (server.transportType === 'stdio') {
         const launchResolver = this.getLaunchResolverManager();
         if (launchResolver.canOptimize(server)) {

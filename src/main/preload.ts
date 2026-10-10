@@ -200,6 +200,7 @@ contextBridge.exposeInMainWorld('electron', {
     retryLaunchResolution: (id: string) => ipcRenderer.invoke(McpIpcChannel.RetryLaunchResolution, id),
     fetchMarketplace: () => ipcRenderer.invoke(McpIpcChannel.FetchMarketplace),
     connectQichacha: () => ipcRenderer.invoke(McpIpcChannel.ConnectQichacha),
+    installDingtalk: () => ipcRenderer.invoke(McpIpcChannel.InstallDingtalk),
     connectDingtalk: () => ipcRenderer.invoke(McpIpcChannel.ConnectDingtalk),
     connectDingtalkCli: () => ipcRenderer.invoke(McpIpcChannel.DingtalkConnectCli),
     dingtalkAuthStatus: () => ipcRenderer.invoke(McpIpcChannel.DingtalkAuthStatus),

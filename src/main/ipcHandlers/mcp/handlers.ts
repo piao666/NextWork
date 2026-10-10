@@ -2,7 +2,7 @@ import { app, BrowserWindow, ipcMain } from 'electron';
 import { existsSync } from 'fs';
 import https from 'https';
 
-import { McpIpcChannel } from '../../../shared/mcp/constants';
+import { DINGTALK_REGISTRY_ID, McpIpcChannel } from '../../../shared/mcp/constants';
 import { DingtalkDiagnosticsIpcChannel } from '../../../shared/diagnostics/constants';
 import { normalizeMcpServerUrlInput } from '../../../shared/mcp/url';
 import { coworkLog } from '../../libs/coworkLogger';
@@ -17,7 +17,7 @@ import {
 } from '../../mcp/dingtalkMcpAuth';
 import { clearDingtalkToken, hasDingtalkToken, loadDingtalkToken } from '../../mcp/dingtalkTokenStore';
 import type { McpRuntime } from '../../mcp/mcpRuntime';
-import type { McpServerFormData } from '../../mcp/mcpStore';
+import type { McpServerFormData, McpStore } from '../../mcp/mcpStore';
 import { startQichachaMcpApiKeyLogin } from '../../mcp/qichachaMcpAuth';
 
 export interface McpHandlerDeps {
@@ -135,7 +135,30 @@ function buildQichachaServerData(
   };
 }
 
-const DINGTALK_REGISTRY_ID = 'dingtalk';
+/**
+ * 保证 store 里存在钉钉那条「已安装」标记记录（幂等）。市场点「安装」和扫码连接
+ * 成功两条路都会调用它——后者是给「安装」功能上线前就连接过的机器、以及从老版本
+ * 升级上来的用户兜底，否则他们已链接却在「已安装」tab 看不到钉钉。
+ *
+ * 展示名/描述由渲染端的本地 registry 条目提供（「已安装」tab 按 registryId 分组后
+ * 用 entry 的名称与多语言描述渲染），这里的 name 只是兜底。command/url 是占位值：
+ * 这条记录在 mcpRuntime.getResolvedServers 里被跳过，不会进引擎配置（钉钉真正的
+ * server 是按 A 轨令牌现算注入的 dingtalk-mcp-gateway）。
+ */
+function ensureDingtalkConnectorRecord(store: McpStore): void {
+  const exists = store
+    .listServers()
+    .some(server => server.registryId === DINGTALK_REGISTRY_ID);
+  if (exists) return;
+  store.createServer({
+    name: '钉钉',
+    description: '',
+    transportType: 'http',
+    url: 'dingtalk-mcp',
+    isBuiltIn: true,
+    registryId: DINGTALK_REGISTRY_ID,
+  });
+}
 
 export function registerMcpHandlers(deps: McpHandlerDeps): void {
   const { getMcpRuntime, syncOpenClawConfig } = deps;
@@ -357,6 +380,27 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
     }
   });
 
+  // 钉钉的「安装」：和普通 MCP 一样先落进「已安装」（用户随后在那里点「连接」扫
+  // 码），而不是每次都要跑回市场。这里只写一条**标记记录**——钉钉真正的 MCP
+  // server 由 A 轨扫码令牌驱动、在配置同步时现算注入（resolveDingtalkMcpGatewayServer），
+  // 所以这条记录不需要 command/url，且在引擎侧会被 mcpRuntime 跳过。也因此安装
+  // 本身不改变引擎配置，不触发 resync（省一次网关重启），只广播列表变更。
+  ipcMain.handle(McpIpcChannel.InstallDingtalk, async () => {
+    try {
+      const mcpRuntime = getMcpRuntime();
+      const store = mcpRuntime.getStore();
+      ensureDingtalkConnectorRecord(store);
+      const servers = store.listServers();
+      mcpRuntime.broadcastServersChanged();
+      return { success: true, servers };
+    } catch (error) {
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : 'Failed to install DingTalk connector',
+      };
+    }
+  });
+
   ipcMain.handle(McpIpcChannel.ConnectDingtalk, async (event) => {
     try {
       const ownerWindow = BrowserWindow.fromWebContents(event.sender);
@@ -478,6 +522,10 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
       //    MCP URLs to register here. Trigger a config resync so OpenClaw picks
       //    up the now-injected dingtalk-mcp-gateway server.
       const mcpRuntime = getMcpRuntime();
+      // 连上就意味着它应当出现在「已安装」里：补上那条标记记录（幂等）。覆盖
+      // 两类用户——「安装」按钮上线前就扫过码的机器，和从老版本升级上来的用户，
+      // 他们已链接却没有记录，卡片只会在市场里出现，「已安装」tab 是空的。
+      ensureDingtalkConnectorRecord(mcpRuntime.getStore());
       const servers = mcpRuntime.getStore().listServers();
       syncMcpConfig(syncOpenClawConfig, 'dingtalk-mcp-connected');
       // 成功返回也记账：客户端报「卡片显示已连接但对话里说未连接」时，要能对上
