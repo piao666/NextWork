@@ -189,6 +189,43 @@ function patchDingtalkOutboundErrorPropagation(channelPath, label, log) {
   log(`Patched ${label}: outbound text sends now propagate DingTalk API failures`);
 }
 
+/**
+ * 媒体路径的错误传播（2026-10-10）。
+ *
+ * `patchDingtalkOutboundErrorPropagation` 只认 `sendText` 的调用点，`sendMedia`
+ * 一直是裸 `return` —— 即使 `sendMediaToDingTalk` 返回 `ok: false` 也照样返回一个
+ * "成功"的结果给引擎。表现：投递失败被静默吞掉，`cron_run_receipts.status` 仍写
+ * `ok`，用户看到的是「任务跑成功了、客户端说发了好几条」，而钉钉一条没到。
+ *
+ * 这里补上与文本路径相同的 throw。两处共用 `dingtalk_outbound_error_propagation_patch`
+ * 标记，但各自的"是否已打"判据不同 —— 文本那处有 marker 不代表媒体这处也有。
+ */
+function patchDingtalkOutboundMediaErrorPropagation(channelPath, label, log) {
+  if (!fs.existsSync(channelPath)) {
+    return;
+  }
+
+  let src = fs.readFileSync(channelPath, 'utf8');
+  const patchMarker = 'dingtalk_outbound_error_propagation_patch';
+  const anchor = /(hasCardInstanceId: !!result\.cardInstanceId,\r?\n[ \t]*\}\)\);\r?\n)/;
+  if (!anchor.test(src)) {
+    log(`${label}: sendMedia outbound pattern not found, skipping media error propagation patch`);
+    return;
+  }
+  if (/hasCardInstanceId: !!result\.cardInstanceId,[\s\S]{0,120}?if \(!result\.ok\)/.test(src)) {
+    log(`${label} media outbound error propagation patch already applied, skipping`);
+    return;
+  }
+
+  src = src.replace(anchor, (_match, head) => (
+    `${head}\n      if (!result.ok) {\n` +
+    `        throw new Error(/* ${patchMarker} */ result.error || 'DingTalk outbound send failed');\n` +
+    `      }\n`
+  ));
+  fs.writeFileSync(channelPath, src);
+  log(`Patched ${label}: outbound media sends now propagate DingTalk API failures`);
+}
+
 function patchDingtalkAgentWorkspaceResolver(resolverPath, label, log) {
   if (!fs.existsSync(resolverPath)) {
     return;
@@ -350,6 +387,19 @@ function patchDingtalk({ runtimeExtensionsDir, log }) {
   );
   for (const runtimeBundlePath of findDingtalkDistRuntimeBundles(pluginDir)) {
     patchDingtalkOutboundErrorPropagation(
+      runtimeBundlePath,
+      `dingtalk-connector/dist/${path.basename(runtimeBundlePath)}`,
+      log
+    );
+  }
+
+  patchDingtalkOutboundMediaErrorPropagation(
+    path.join(pluginDir, 'src', 'channel.ts'),
+    'dingtalk-connector/src/channel.ts',
+    log
+  );
+  for (const runtimeBundlePath of findDingtalkDistRuntimeBundles(pluginDir)) {
+    patchDingtalkOutboundMediaErrorPropagation(
       runtimeBundlePath,
       `dingtalk-connector/dist/${path.basename(runtimeBundlePath)}`,
       log
