@@ -82,6 +82,12 @@ const MessageModelIcon: React.FC<{ modelRef: string; modelLabel: string }> = ({ 
 const AssistantMessageMeta: React.FC<{
   message: CoworkMessage;
   turnMetadata?: CoworkMessageMetadata | null;
+  /**
+   * 覆盖这一行显示的模型（含图标）。媒体生成轮传真正干活的媒体模型
+   * （如 wan2.7-image-pro），让标签显示「这轮干了活的模型」而不是驱动这一轮的
+   * 对话模型（2026-10-10 用户要求）。空值时回落 metadata.model，行为与改造前一致。
+   */
+  modelOverride?: string | null;
   completedGoal?: CoworkGoal | null;
   mapDisplayText?: (value: string) => string;
   /** 当前显示的译文（null = 显示原文）。复制按钮跟随界面所见。 */
@@ -90,12 +96,15 @@ const AssistantMessageMeta: React.FC<{
 }> = ({
   message,
   turnMetadata,
+  modelOverride,
   completedGoal,
   mapDisplayText,
   displayOverride,
   onFork,
 }) => {
-  const modelLabel = getMessageModelLabel(turnMetadata);
+  const overrideLabel = typeof modelOverride === 'string' ? modelOverride.trim() : '';
+  const modelLabel = overrideLabel || getMessageModelLabel(turnMetadata);
+  const modelIconRef = overrideLabel || turnMetadata?.model || modelLabel || '';
   const goalCompletionDuration = completedGoal
     ? formatCoworkGoalCompletionDuration(completedGoal)
     : null;
@@ -139,7 +148,7 @@ const AssistantMessageMeta: React.FC<{
       </span>
       {modelLabel && (
         <span className="inline-flex items-center gap-1.5">
-          <MessageModelIcon modelRef={turnMetadata?.model ?? modelLabel} modelLabel={modelLabel} />
+          <MessageModelIcon modelRef={modelIconRef} modelLabel={modelLabel} />
           <span>{modelLabel}</span>
         </span>
       )}

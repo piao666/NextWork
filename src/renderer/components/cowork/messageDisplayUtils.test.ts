@@ -5,7 +5,9 @@ import type { CoworkMessage } from '../../types/cowork';
 import {
   buildDisplayItems,
   chunkConsolidatedItemsForDisplay,
+  collectTurnMediaDisplayModel,
   COWORK_DETAIL_CONTENT_CLASS,
+  type ConsolidatedItem,
   formatStructuredText,
   getActivityCurrentActionText,
   getActivityGroupHeaderLabel,
@@ -434,4 +436,65 @@ test('tool input summary brands skin management actions', () => {
     action: 'register_asset',
     slot: 'workspace.backdrop',
   })).toBe('注册外观素材 · workspace.backdrop');
+});
+
+// ── 本轮显示模型（媒体生成轮标签） ──────────────────────────────────────────
+// 用户要求：手选对话模型时生图，底部标签要显示真正干活的媒体模型，而不是驱动
+// 这一轮的对话模型（2026-10-10）。
+
+const createMediaToolGroupItem = (
+  toolName: string,
+  toolResultDetails?: Record<string, unknown>,
+): ConsolidatedItem => ({
+  type: 'tool_group',
+  group: {
+    type: 'tool_group',
+    toolUse: {
+      id: `${toolName}-use`,
+      type: 'tool_use',
+      content: '',
+      timestamp: 1,
+      metadata: { toolName },
+    },
+    toolResult: toolResultDetails
+      ? {
+          id: `${toolName}-result`,
+          type: 'tool_result',
+          content: 'ok',
+          timestamp: 2,
+          metadata: { toolResultDetails },
+        }
+      : null,
+  },
+});
+
+test('media display model reads the model from this turn tool result', () => {
+  expect(collectTurnMediaDisplayModel([
+    createMediaToolGroupItem('nextclaw_image_generate', { model: 'wan2.7-image-pro' }),
+  ])).toBe('wan2.7-image-pro');
+  expect(collectTurnMediaDisplayModel([
+    createMediaToolGroupItem('nextclaw_video_generate', { model: 'doubao-seedance-1.0-pro' }),
+  ])).toBe('doubao-seedance-1.0-pro');
+});
+
+test('media display model ignores non-media turns and the default placeholder', () => {
+  // 普通对话轮：没有媒体工具，标签回落 metadata.model，行为与改造前一致。
+  expect(collectTurnMediaDisplayModel([])).toBeNull();
+  expect(collectTurnMediaDisplayModel([
+    createMediaToolGroupItem('web_search', { model: 'qwen3.6-flash' }),
+  ])).toBeNull();
+  // 媒体工具没报出具体模型时，主进程落的是 'default' 占位，不能拿它当模型名显示。
+  expect(collectTurnMediaDisplayModel([
+    createMediaToolGroupItem('nextclaw_image_generate', { model: 'default' }),
+  ])).toBeNull();
+  expect(collectTurnMediaDisplayModel([
+    createMediaToolGroupItem('nextclaw_image_generate'),
+  ])).toBeNull();
+});
+
+test('media display model keeps the latest model when a turn generates more than once', () => {
+  expect(collectTurnMediaDisplayModel([
+    createMediaToolGroupItem('nextclaw_image_generate', { model: 'qwen-image-2.0' }),
+    createMediaToolGroupItem('nextclaw_image_generate', { model: 'wan2.7-image-pro' }),
+  ])).toBe('wan2.7-image-pro');
 });

@@ -18,7 +18,7 @@ const modelFixture: Model = {
   iconUrlDark: '/models/deepseek-white.svg',
 };
 
-const renderMeta = (models: Model[], modelRef?: string) => {
+const renderMeta = (models: Model[], modelRef?: string, modelOverride?: string | null) => {
   const store = configureStore({
     reducer: () => ({ model: { availableModels: models, selectedModel: models[0] } }),
   });
@@ -27,9 +27,32 @@ const renderMeta = (models: Model[], modelRef?: string) => {
     children: React.createElement(AssistantMessageMeta, {
       message: { id: 'message-1', type: 'assistant', content: 'Done', timestamp: 1 },
       turnMetadata: modelRef ? { model: modelRef } : undefined,
+      modelOverride,
     }),
   }));
 };
+
+// 用户要求：手选对话模型时生图，底部标签要显示真正干活的媒体模型，而不是驱动
+// 这一轮的对话模型（2026-10-10）。
+test('media turn label shows the media model instead of the turn driver model', () => {
+  const html = renderMeta(
+    [modelFixture],
+    toOpenClawModelRef(modelFixture),
+    'wan2.7-image-pro',
+  );
+
+  expect(html).toContain('wan2.7-image-pro');
+  expect(html).not.toContain('deepseek-v4-pro-0813');
+});
+
+test('absent or blank model override falls back to the turn metadata model', () => {
+  expect(renderMeta([modelFixture], toOpenClawModelRef(modelFixture)))
+    .toContain('deepseek-v4-pro-0813');
+  expect(renderMeta([modelFixture], toOpenClawModelRef(modelFixture), ''))
+    .toContain('deepseek-v4-pro-0813');
+  expect(renderMeta([modelFixture], toOpenClawModelRef(modelFixture), '   '))
+    .toContain('deepseek-v4-pro-0813');
+});
 
 test('uses the same configured light and dark icons as the model list', () => {
   const html = renderMeta([modelFixture], toOpenClawModelRef(modelFixture));

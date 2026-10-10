@@ -1633,6 +1633,34 @@ export const collectMediaPollCounts = (items: ConsolidatedItem[]): Map<string, n
   return counts;
 };
 
+/**
+ * 本轮实际用的媒体生成模型（生图/生视频工具结果里那份），没有则 null。
+ *
+ * 用途：对话底部那行模型标签，在媒体生成轮要显示**媒体模型**而不是驱动这一轮的
+ * 对话模型（2026-10-10 用户要求：「我要生图，对话后面模型显示只能是图片/视频
+ * 模型」）。标签本身读的是 metadata.model（= 本轮的对话模型），所以这里从本轮的
+ * 工具结果里把真正干活的媒体模型捞出来，由 AssistantMessageMeta 覆盖显示。
+ *
+ * 取值点是工具结果 details.model（main.ts 的 mediaModelIdForOutput 写入，且已按
+ * selection-override 收敛成最终生效的模型）。一轮里有多条媒体结果时取最后一条；
+ * 只查询/取消这类没生成模型的工具会被 'default' 挡掉。
+ */
+export const collectTurnMediaDisplayModel = (items: ConsolidatedItem[]): string | null => {
+  let model: string | null = null;
+  for (const item of items) {
+    if (item.type !== 'tool_group') continue;
+    const { group } = item;
+    const toolName = group.toolUse.metadata?.toolName;
+    if (!getMediaToolKind(typeof toolName === 'string' ? toolName : undefined)) continue;
+    const details = getMediaStatusDetails(group);
+    const value = typeof details?.model === 'string' ? details.model.trim() : '';
+    if (value && value !== 'default') {
+      model = value;
+    }
+  }
+  return model;
+};
+
 const extractMediaPollStatus = (poll: ToolGroupItem): string | null => {
   const details = getMediaStatusDetails(poll);
   if (typeof details?.status === 'string' && details.status.trim()) {

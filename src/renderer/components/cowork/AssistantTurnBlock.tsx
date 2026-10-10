@@ -47,6 +47,7 @@ import { MessageCopyButton } from './MessageActionButton';
 import {
   chunkConsolidatedItemsForDisplay,
   collectMediaPollCounts,
+  collectTurnMediaDisplayModel,
   consolidateMediaPolling,
   type ConversationTurn,
   COWORK_DETAIL_CONTENT_CLASS,
@@ -844,6 +845,12 @@ const AssistantTurnBlock: React.FC<{
     }
     return null;
   }, [artifacts, consolidatedItems, showCopyButtons, videoPathArtifacts]);
+  // 本轮的「真正干活的模型」：媒体生成轮取媒体工具结果里落下的 model（如 wan2.7-image-pro），
+  // 让底部标签显示媒体模型而不是驱动这一轮的对话模型；非媒体轮为 null，回落 metadata.model。
+  const turnMediaDisplayModel = useMemo(
+    () => collectTurnMediaDisplayModel(consolidatedItems),
+    [consolidatedItems],
+  );
   const retainedMediaPollCountsRef = useRef<Map<string, number>>(new Map());
   const currentMediaPollCounts = useMemo(
     () => collectMediaPollCounts(consolidatedItems),
@@ -1095,6 +1102,7 @@ const AssistantTurnBlock: React.FC<{
             showCopyButton={isLastAssistant}
             onFork={isLastAssistant ? onForkMessage : undefined}
             turnMetadata={isLastAssistant ? (item.message.metadata as CoworkMessageMetadata) : undefined}
+            modelOverride={isLastAssistant ? turnMediaDisplayModel : null}
             completedGoal={isLastAssistant && !hasAssistantAfter ? completedGoal : null}
             deferMeta={defersMeta}
           />
@@ -1250,6 +1258,7 @@ const AssistantTurnBlock: React.FC<{
               <AssistantMessageMeta
                 message={deferredMetaTarget.message}
                 turnMetadata={deferredMetaTarget.turnMetadata}
+                modelOverride={turnMediaDisplayModel}
                 completedGoal={deferredMetaTarget.hasAssistantAfter ? null : completedGoal}
                 mapDisplayText={mapDisplayText}
                 displayOverride={resolveMessageTranslation(deferredMetaTarget.message.id)}

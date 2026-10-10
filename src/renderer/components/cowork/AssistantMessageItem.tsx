@@ -28,6 +28,8 @@ const AssistantMessageItem: React.FC<{
   showCopyButton?: boolean;
   onFork?: (messageId: string) => void;
   turnMetadata?: CoworkMessageMetadata | null;
+  /** 覆盖 meta 行显示的模型（媒体生成轮传真正干活的媒体模型）。见 AssistantMessageMeta。 */
+  modelOverride?: string | null;
   completedGoal?: CoworkGoal | null;
   forceSearchExpanded?: boolean;
   /**
@@ -43,6 +45,7 @@ const AssistantMessageItem: React.FC<{
   showCopyButton = false,
   onFork,
   turnMetadata,
+  modelOverride,
   completedGoal,
   forceSearchExpanded = false,
   deferMeta = false,
@@ -104,6 +107,7 @@ const AssistantMessageItem: React.FC<{
               <AssistantMessageMeta
                 message={message}
                 turnMetadata={turnMetadata}
+                modelOverride={modelOverride}
                 completedGoal={completedGoal}
                 mapDisplayText={mapDisplayText}
                 displayOverride={displayOverride}
@@ -127,6 +131,7 @@ const AssistantMessageItem: React.FC<{
         <AssistantMessageMeta
           message={message}
           turnMetadata={turnMetadata}
+          modelOverride={modelOverride}
           completedGoal={completedGoal}
           mapDisplayText={mapDisplayText}
           displayOverride={displayOverride}
