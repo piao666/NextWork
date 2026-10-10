@@ -386,9 +386,27 @@ export function evaluateServerModelRunGate(modelId: string): ServerModelRunGateR
   }
   if (!metadata.runtimeProfile) {
     if (isServerKimiK3Candidate(metadata)) {
+      // 服务端没下发 runtimeProfile，但模型名明确是 K3 → 回退到内置档案放行，
+      // 而不是硬拦。
+      //
+      // 2026-10-10：这里原来直接返回 RuntimeProfileMissing，结果是客户端把 K3
+      // 自己关在了门外 —— NextWork 的服务端是 new-api 转发网关，清单里从来不带
+      // runtimeProfile（22 个文本模型一个都没有，连 modelId/provider 都没有），
+      // 拦下之后请求根本到不了网关，用户看到的就是「当前模型配置暂不兼容」。
+      // 回退理由与 resolveModelRuntimeProfile 同源：K3 需要哪套 transport 是
+      // Kimi 官方文档规定的，客户端本来就掌握这个知识，而清单里其他需要非标准
+      // 兼容的模型（DeepSeek v4 / Qwen 系）也一直是按模型名自判的。
+      //
+      // 注意下面那组校验：apiFormat / supportsToolCalling / agenticReady 仍然
+      // 只对「服务端明确声明过 runtimeProfile」的模型生效（见本函数下半段）。
+      // 服务端既然一个受控字段都没声明，这几项无从校验，只能按「模型名命中即
+      // 信任」处理 —— 这是本条回退成立的代价，写在这里以免日后误当成漏检。
       return {
-        allowed: false,
-        reason: ServerModelRunGateReason.RuntimeProfileMissing,
+        allowed: true,
+        metadata: {
+          ...metadata,
+          runtimeProfile: ModelRuntimeProfile.MoonshotKimiK3,
+        },
       };
     }
     return { allowed: true, metadata };

@@ -229,19 +229,25 @@ describe('server model run gate', () => {
     });
   });
 
-  test('fails closed for a precise K3 candidate without a runtime profile', () => {
+  test('falls back to the built-in K3 profile when the server omits the runtime profile', () => {
+    // 2026-10-10：服务端（new-api 转发网关）从不下发 runtimeProfile，
+    // 原来这里 fail-closed 把 K3 自己拦死了，见 claudeSettings.ts 的
+    // evaluateServerModelRunGate 注释。命中 K3 候选时改为回退放行。
     updateServerModelMetadata([{
-      modelId: 'kimi-k3-YoudaoInner',
-      modelName: 'Kimi K3',
+      modelId: 'kimi-k3',
+      modelName: 'kimi-k3',
       provider: 'moonshot',
       apiFormat: 'openai',
       supportsToolCalling: true,
       agenticReady: true,
     }]);
 
-    expect(evaluateServerModelRunGate('kimi-k3-YoudaoInner')).toEqual({
-      allowed: false,
-      reason: ServerModelRunGateReason.RuntimeProfileMissing,
+    expect(evaluateServerModelRunGate('kimi-k3')).toMatchObject({
+      allowed: true,
+      metadata: {
+        modelId: 'kimi-k3',
+        runtimeProfile: 'moonshot-kimi-k3',
+      },
     });
   });
 
@@ -253,9 +259,12 @@ describe('server model run gate', () => {
       agenticReady: true,
     }]);
 
-    expect(evaluateServerModelRunGate('kimi-k3-YoudaoInner')).toEqual({
-      allowed: false,
-      reason: ServerModelRunGateReason.RuntimeProfileMissing,
+    expect(evaluateServerModelRunGate('kimi-k3-YoudaoInner')).toMatchObject({
+      allowed: true,
+      metadata: {
+        modelId: 'kimi-k3-YoudaoInner',
+        runtimeProfile: 'moonshot-kimi-k3',
+      },
     });
   });
 
