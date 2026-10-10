@@ -30,11 +30,26 @@ test('keeps the file icon beside a wrapping long path in narrow conversation col
   }));
   const fileLink = html.match(/<a[^>]*href="file:[\s\S]*?<\/a>/)?.[0];
 
-  expect(fileLink).toContain('min-w-0 max-w-full flex-nowrap items-start');
+  expect(fileLink).toContain('min-w-0 max-w-full flex-nowrap items-center');
   expect(fileLink).not.toContain('flex-wrap');
   expect(fileLink).toContain('h-3.5 w-3.5 shrink-0');
   expect(fileLink).toContain('markdown-file-link min-w-0 flex-1 break-words [overflow-wrap:anywhere]');
   expect(fileLink).toContain('bg-[#294AFB]/[0.12]');
+});
+
+test.each([
+  '[report.docx](file:///C:/project/report.docx)',
+  '[project](file:///C:/project/)',
+])('vertically centers local link icons without a top offset: %s', (content) => {
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, { content }));
+  const fileLink = html.match(/<a[^>]*href="file:[\s\S]*?<\/a>/)?.[0];
+
+  expect(fileLink).toContain('flex-nowrap items-center');
+  expect(fileLink).not.toContain('items-start');
+  expect(fileLink).not.toContain('mt-');
+  if (fileLink?.includes('<img')) {
+    expect(fileLink).toContain('my-0 h-3.5 w-3.5 shrink-0');
+  }
 });
 
 test('large markdown preview threshold only applies to oversized content', () => {

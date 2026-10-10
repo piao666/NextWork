@@ -19,11 +19,11 @@ const MyAgentSidebarHeader: React.FC<MyAgentSidebarHeaderProps> = ({
   showCreateAgentButton = true,
 }) => {
   return (
-    <div data-skin-sidebar-section="my-tasks" className="agent-sidebar-row-box agent-sidebar-section-mask group sticky top-0 z-30 flex h-[18px] items-center justify-between bg-surface-raised">
+    <div data-skin-sidebar-section="my-tasks" className="agent-sidebar-row-box agent-sidebar-section-mask group sticky top-0 z-30 flex h-[18px] items-center justify-between bg-[var(--sidebar-background)]">
       <button
         type="button"
         onClick={onToggleExpanded}
-        className="flex h-full min-w-0 flex-1 items-center gap-1.5 rounded-md py-0 pl-1 text-left text-[12px] font-normal leading-[18px] text-[#797979] transition-colors hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-[rgba(255,255,255,0.08)]"
+        className="sidebar-interactive-row flex h-full min-w-0 flex-1 items-center gap-1.5 rounded-md py-0 pl-2.5 text-left text-[12px] font-normal leading-[18px] text-[#797979] transition-colors"
         aria-expanded={isExpanded}
       >
         <span className="truncate">{i18nService.t('myAgentSidebarTitle')}</span>

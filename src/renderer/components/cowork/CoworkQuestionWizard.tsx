@@ -463,8 +463,8 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
         selected
           ? 'rounded-[6px] bg-primary text-[11px] font-medium text-primary-foreground dark:bg-primary'
           : options?.checkbox
-            ? 'rounded-lg bg-[#E1E3E8] group-hover:bg-white dark:bg-surface-raised dark:group-hover:bg-surface text-[11px] font-normal text-secondary'
-            : 'rounded-lg bg-[#E1E3E8] group-hover:bg-white dark:bg-surface-raised dark:group-hover:bg-surface text-[14px] font-normal leading-6 text-foreground'
+            ? 'rounded-lg bg-[#E1E3E8]/50 group-hover:bg-white dark:bg-surface-raised dark:group-hover:bg-surface text-[11px] font-normal text-secondary'
+            : 'rounded-lg bg-[#E1E3E8]/50 group-hover:bg-white dark:bg-surface-raised dark:group-hover:bg-surface text-[14px] font-normal leading-6 text-foreground'
       }`}
     >
       {options?.icon ?? (options?.checkbox ? null : index + 1)}
@@ -484,7 +484,7 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
       <div className={`flex ${compact ? 'max-h-[min(40vh,260px)]' : 'max-h-[min(60vh,420px)]'} flex-col overflow-hidden rounded-2xl border border-border bg-surface px-3.5 py-6`}>
           {/* 顶部：标题 + 步进 / 关闭 */}
           <div className="flex items-start gap-3">
-            <div className="min-w-0 flex-1">
+            <div className="min-w-0 flex-1 pl-2.5">
               <div className="flex items-start gap-1.5">
                 <div className="text-[15px] font-semibold leading-6 text-black whitespace-pre-line dark:text-foreground">
                   {renderQuestionText(cardTitle)}
@@ -510,8 +510,7 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
                   </button>
                   <span className="px-0.5 text-[14px] font-semibold leading-5 tabular-nums text-foreground">
                     {stepIndex + 1}
-                    {/* 斜杠字形自带左右留白，在 n / N 里显得松散：单独包一层收掉。 */}
-                    <span className="-mx-0.5">/</span>
+                    <span className="mx-1">/</span>
                     {totalSteps}
                   </span>
                   <button
@@ -543,7 +542,7 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
           {/* 题干区：唯一可滚动的部分（卡片有高度上限，标题与底栏固定）。 */}
           <div key={stepIndex} className="animate-fade-in-up min-h-0 flex-1 overflow-y-auto">
             {showQuestionHeading ? (
-              <h3 className="mt-2 text-[15px] font-semibold leading-snug text-foreground whitespace-pre-line">
+              <h3 className="mt-2 pl-2.5 text-[15px] font-semibold leading-snug text-foreground whitespace-pre-line">
                 {renderQuestionText(currentQuestion.question)}
               </h3>
             ) : null}
@@ -589,7 +588,7 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
                       <span className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2.5">
                         <span className="text-[14px] font-normal leading-6 text-foreground">{option.label}</span>
                         {option.description && (
-                          <span className="text-[14px] font-normal leading-6 text-[#868686]">{option.description}</span>
+                          <span className="text-[14px] font-[400] leading-6 text-[#868686]">{option.description}</span>
                         )}
                       </span>
                       {/* 箭头是「选了就往下走」的提示，多选没有这一层语义（勾选即答案）。
@@ -627,7 +626,7 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
                     ),
                   })}
                   <span className="flex min-w-0 flex-1 items-center gap-3">
-                    <span className="shrink-0 text-sm font-normal leading-6 text-foreground">
+                    <span className="shrink-0 text-sm font-[400] leading-6 text-foreground">
                       {currentQuestion.isSecret
                         ? i18nService.t('coworkQuestionWizardSecret')
                         : currentQuestion.options.length === 0
@@ -649,7 +648,7 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
                       placeholder={i18nService.t(currentQuestion.isSecret
                         ? 'coworkQuestionWizardSecretPlaceholder'
                         : 'coworkQuestionWizardOtherPlaceholder')}
-                      className="min-w-0 flex-1 bg-transparent text-sm font-normal text-foreground placeholder:text-[#B5B5B5] focus:outline-none"
+                      className="min-w-0 flex-1 bg-transparent text-sm font-[400] text-foreground placeholder:font-[400] placeholder:text-[#B5B5B5] focus:outline-none"
                     />
                   </span>
                   </label>

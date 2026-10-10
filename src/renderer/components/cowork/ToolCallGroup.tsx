@@ -21,16 +21,13 @@ import {
   getToolDisplayName,
   getToolResultCollapsedDisplay,
   getToolResultDisplay,
-  getToolResultLineCountSummary,
   getToolRowStatusIcon,
   hasText,
   isBashLikeToolName,
-  isCronToolName,
   isMediaGenerateRunning,
   isMediaStatusPoll,
   isMediaStatusPollRunning,
   isTodoWriteToolName,
-  isViewSemanticTool,
   type ParsedTodoItem,
   parseMediaStreamingInfo,
   parseTodoWriteItems,
@@ -170,7 +167,6 @@ const ToolCallGroup: React.FC<{
   compact?: boolean;
 }> = ({
   group,
-  isLastInSequence = true,
   mapDisplayText,
   retainedMediaPollCounts,
   footer,
@@ -183,7 +179,6 @@ const ToolCallGroup: React.FC<{
   const rawToolName = typeof toolUse.metadata?.toolName === 'string' ? toolUse.metadata.toolName : 'Tool';
   const toolName = getFriendlyToolLabel(rawToolName);
   const toolInput = toolUse.metadata?.toolInput;
-  const isCronTool = isCronToolName(rawToolName);
   const isTodoWriteTool = isTodoWriteToolName(rawToolName);
   const todoItems = isTodoWriteTool ? parseTodoWriteItems(toolInput) : null;
   const mapText = mapDisplayText ?? ((value: string) => value);
@@ -209,20 +204,6 @@ const ToolCallGroup: React.FC<{
   const showNoDetailError = isToolError && !hasToolResultText;
   const toolResultFallback = showNoDetailError ? i18nService.t('coworkToolNoErrorDetail') : '';
   const displayToolResult = hasExpandedToolResultText ? toolResultDisplay : toolResultFallback;
-  const collapsedToolResultPreview = collapsedToolResult?.text
-    ? mapText(collapsedToolResult.text)
-    : '';
-  const toolResultSummary = (() => {
-    if (!collapsedToolResult?.hasText) return null;
-    if (isCronTool && hasText(collapsedToolResultPreview)) {
-      return truncatePreview(collapsedToolResultPreview.replace(/\s+/g, ' '));
-    }
-    // 大段输出不再标注体积（2026-10-09 用户要求去掉「大段输出（26 KB）」）：
-    // 括号里的数字只是个噪声，展开就能看到内容。也不退回「N 行输出」——同一处
-    // 摘要换成行数只是把噪声换了个单位。
-    if (collapsedToolResult.isLarge) return null;
-    return getToolResultLineCountSummary(collapsedToolResult.lineCount);
-  })();
 
   const isBashTool = isBashLikeToolName(rawToolName);
   // 行首纯展示图标（不响应点击）：新生成的可预览产物走「查看」，其余按语义。
@@ -230,8 +211,6 @@ const ToolCallGroup: React.FC<{
     rawToolName,
     toolInput as Record<string, unknown> | undefined,
   );
-  // 「查看」类行的标题不加粗（2026-10-09）：判据与行图标同源，避免文案一套、字重一套。
-  const isViewRow = isViewSemanticTool(rawToolName, toolInput as Record<string, unknown> | undefined);
   const activityState = !toolResult
     ? 'running'
     : isToolError
@@ -276,63 +255,60 @@ const ToolCallGroup: React.FC<{
   // 行内容（图标 + 文案 + 摘要）两种形态共用：常规行包在 button 里可点开详情，
   // 组内紧凑行包在 div 里、只读。
   const rowContent = (
-    <>
-      {/* 语义图标：纯展示，不响应点击；认不出语义的行落到默认图标，不留空位。 */}
-      <i
-        className={`iconfont ${rowStatusIcon} flex-shrink-0 text-[16px] text-secondary -mr-0.5 mt-0.5`}
-        style={{ lineHeight: 1 }}
-        aria-hidden="true"
-      />
-      {/* 进行中的蓝点已隐藏（原实现留档备查），成功态也不再打点。失败态红点同样
-          撤下（2026-10-09）：失败语义已由行文案「xxx 执行失败」+ 下方红色摘要
-          表达，左侧再顶一个红点是重复信号。原实现留档备查。
-      <span className={`mt-1.5 w-2 h-2 rounded-full flex-shrink-0 ${
-        !toolResult && isSessionStreaming
-          ? 'bg-blue-500 animate-pulse'
-          : !toolResult
-            ? 'bg-blue-500'
-            : isToolError
-              ? 'bg-red-500'
-              : 'bg-green-500'
-      }`} />
-      {toolResult && isToolError && (
-        <span className="mt-1.5 w-2 h-2 rounded-full flex-shrink-0 bg-red-500" />
-      )}
-      */}
-      {/* 文字列不再 flex-1 撑满：展开箭头要像组头那样紧跟文字，而不是被推到行的
-          最右端（2026-10-09）。文字过长时靠 min-w-0 收缩，箭头仍在可视范围内。 */}
-      <div className="min-w-0">
-        <div className="flex items-center gap-2 flex-wrap">
-          <span className={`text-[15px] text-[#868686]${isViewRow ? '' : ' font-medium'}`}>
-            {activityText}
-          </span>
-          {activityDetail && (
-            <span className="max-w-full truncate text-xs text-muted" title={activityDetail}>
-              {activityDetail}
-            </span>
-          )}
-        </div>
-        {/* 摘要行只在真有摘要时占位：大文件的体积标注撤下后，这里若还无条件
-            渲染就会留下一个空的 2px 边距行。 */}
-        {toolResult && !isTodoWriteTool && (toolResultSummary || showNoDetailError) && (
-          <div className={`text-xs mt-0.5 ${toolResultSummary ? 'text-muted' : 'text-red-500/80'}`}>
-            {toolResultSummary ?? toolResultFallback}
-          </div>
+    <div className="min-w-0 max-w-full">
+      <div className="flex items-center gap-2">
+        {/* 语义图标：纯展示，不响应点击；认不出语义的行落到默认图标，不留空位。 */}
+        <i
+          className={`iconfont ${rowStatusIcon} inline-flex h-4 w-4 shrink-0 items-center justify-center text-[16px] -mr-0.5`}
+          style={{ lineHeight: 1 }}
+          aria-hidden="true"
+        />
+        {/* 进行中的蓝点已隐藏（原实现留档备查），成功态也不再打点。失败态红点同样
+            撤下（2026-10-09）：失败语义已由行文案「xxx 执行失败」+ 下方红色摘要
+            表达，左侧再顶一个红点是重复信号。原实现留档备查。
+        <span className={`mt-1.5 w-2 h-2 rounded-full flex-shrink-0 ${
+          !toolResult && isSessionStreaming
+            ? 'bg-blue-500 animate-pulse'
+            : !toolResult
+              ? 'bg-blue-500'
+              : isToolError
+                ? 'bg-red-500'
+                : 'bg-green-500'
+        }`} />
+        {toolResult && isToolError && (
+          <span className="mt-1.5 w-2 h-2 rounded-full flex-shrink-0 bg-red-500" />
         )}
+        */}
+        {/* 文字列不再 flex-1 撑满：展开箭头要像组头那样紧跟文字，而不是被推到行的
+            最右端（2026-10-09）。文字过长时靠 min-w-0 收缩，箭头仍在可视范围内。 */}
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            <span className="truncate">
+              {activityText}
+            </span>
+            {activityDetail && (
+              <span className="max-w-full truncate text-xs" title={activityDetail}>
+                {activityDetail}
+              </span>
+            )}
+          </div>
+        </div>
+        <ChevronRightIcon
+          className={`h-3 w-3 shrink-0 opacity-0 group-hover/tool-heading:opacity-100 group-focus-visible/tool-heading:opacity-100 transition-[transform,opacity] duration-200 ${
+            isExpanded ? 'rotate-90' : ''
+          }`}
+        />
       </div>
-      <ChevronRightIcon
-        className={`mt-0.5 h-3 w-3 shrink-0 text-[#868686] opacity-0 group-hover/tool-heading:opacity-100 group-focus-visible/tool-heading:opacity-100 transition-[transform,opacity] duration-200 ${
-          isExpanded ? 'rotate-90' : ''
-        }`}
-      />
-    </>
+      {toolResult && !isTodoWriteTool && showNoDetailError && (
+        <div className="pl-[22px] text-xs mt-0.5 text-red-500/80">
+          {toolResultFallback}
+        </div>
+      )}
+    </div>
   );
 
   return (
     <div className="relative py-1">
-      {!isLastInSequence && (
-        <div className="absolute left-[3.5px] top-[14px] bottom-[-8px] w-px bg-border" />
-      )}
       {/* 常规行与组内紧凑行只差 group hover 语义，点击行为一致：都能展开详情。 */}
       <button
         onClick={() => {
@@ -340,7 +316,7 @@ const ToolCallGroup: React.FC<{
           reportToolToggle(nextExpanded);
           setIsExpandedState(nextExpanded);
         }}
-        className={`group/tool-heading w-full flex items-start gap-2 text-left relative z-10 ${compact ? '' : 'group'}`}
+        className={`group/tool-heading w-full flex items-center gap-2 text-left text-[15px] font-[400] leading-6 text-[#868686] hover:text-foreground transition-colors relative z-10 ${compact ? '' : 'group'}`}
         aria-expanded={isExpanded}
       >
         {rowContent}
@@ -362,7 +338,7 @@ const ToolCallGroup: React.FC<{
               autoplay
               style={{ width: 36, height: 36 }}
             />
-            <span className="shimmer-text text-sm font-medium">
+            <span className="text-[15px] text-[#868686] font-medium">
               {i18nService.t(mediaKind === 'image' ? 'mediaGeneratingImage' : 'mediaGeneratingVideo')}
             </span>
             {streamingInfo.taskId && (

@@ -10,4 +10,5 @@ test('only the home footer has a background, not the conversation footer', () =>
   expect(sharedClass).not.toContain('bg-');
   expect(source).toContain('grid grid-cols-[minmax(0,1fr)_auto] items-center bg-transparent');
   expect(source).toContain('flex items-center gap-1 bg-black/[0.035] dark:bg-white/[0.05]');
+  expect(source.match(/data-skin-prompt-context-footer="true"/g)).toHaveLength(1);
 });

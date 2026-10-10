@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+
 import { renderToStaticMarkup } from 'react-dom/server';
 import { expect, test } from 'vitest';
 
@@ -13,16 +16,24 @@ test('aligns technical detail text with the title and model summary', () => {
 
   expect(html).toContain('flex items-start gap-2');
   expect(html).toContain('flex h-6 w-4 shrink-0 items-center');
-  expect(html).toContain('padding:8px 24px');
+  expect(html).toContain('margin-left:14px');
+  expect(html).toContain('padding:8px 24px 8px 10px');
   expect(html).toContain('background:#FCEDED');
   expect(html).toContain('服务商: test-provider');
 });
 
-test('keeps a 3px gap instead of overlapping the composer', () => {
+test('extends the error background underneath the composer rounded corners', () => {
   const html = renderToStaticMarkup(<CoworkModelErrorNotice title="请求超时" />);
-  expect(html).toContain('class="mb-[3px]"');
-  expect(html).not.toContain('-mb-4');
-  expect(html).toContain('padding:16px 24px 12px');
+  expect(html).toContain('class="-mb-4"');
+  expect(html).toContain('border-radius:16px 16px 0px 0px');
+  expect(html).toContain('background:#FFF6F6');
+  expect(html).toContain('padding:16px 24px 28px');
+  expect(html).not.toContain('mb-[3px]');
+});
+
+test('leaves 3px below expanded details after the 16px composer overlap', () => {
+  const source = readFileSync(path.resolve('src/renderer/components/cowork/CoworkModelErrorNotice.tsx'), 'utf8');
+  expect(source).toContain("padding: detailExpanded ? '16px 24px 19px' : '16px 24px 28px'");
 });
 
 // 输出上限（stopReason=length）是「按钮恒为重试」的唯一例外（2026-10-08 拍板那条

@@ -64,13 +64,9 @@ const SubagentTaskRow: React.FC<SubagentTaskRowProps> = ({
   return (
     <>
       <div
-        className={`group relative -ml-[6px] flex h-[26px] w-[calc(100%+12px)] cursor-pointer items-center gap-1.5 rounded-md ${
+        className={`agent-sidebar-row-box sidebar-interactive-row group relative flex h-[26px] cursor-pointer items-center gap-1.5 rounded-md ${
           isBatchMode ? 'pl-9' : 'pl-[52px]'
-        } pr-2.5 text-[length:var(--lobster-text-sidebarCompact)] font-normal transition-colors ${
-          isSelected
-            ? 'bg-surface-raised text-foreground '
-            : 'text-foreground/90 hover:bg-surface-raised hover:text-foreground '
-        }`}
+        } pr-2.5 text-[length:var(--lobster-text-sidebarCompact)] font-[400] text-foreground/90 transition-colors hover:text-foreground`}
         onClick={handleRowClick}
         role="treeitem"
         aria-level={3}
@@ -89,20 +85,20 @@ const SubagentTaskRow: React.FC<SubagentTaskRowProps> = ({
           />
         )}
 
-        <span className={`min-w-0 flex-1 truncate pr-5 text-[#181818] dark:text-foreground ${isSelected ? 'font-medium' : 'font-normal'}`}>
+        <span className="min-w-0 flex-1 truncate pr-5 font-[400] text-[#181818] dark:text-foreground">
           {displayName}
         </span>
 
         {subagent.status === 'running' ? (
-          <span className="inline-flex h-3 w-3 shrink-0 items-center justify-center transition-opacity group-hover:opacity-0">
-            <LoadingIcon className="h-3 w-3 animate-spin text-secondary" aria-hidden="true" />
+          <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center transition-opacity group-hover:opacity-0">
+            <LoadingIcon className="h-4 w-4 animate-spin text-secondary" aria-hidden="true" />
           </span>
         ) : subagent.status === 'error' ? (
-          <span className="shrink-0 whitespace-nowrap text-[11px] font-normal text-red-500/80 transition-opacity group-hover:opacity-0">
+          <span className="shrink-0 whitespace-nowrap text-[11px] font-[400] text-red-500/80 transition-opacity group-hover:opacity-0">
             {i18nService.t('subagentError') || 'Error'}
           </span>
         ) : (
-          <span className="shrink-0 whitespace-nowrap text-[11px] font-normal text-foreground/45 transition-opacity group-hover:opacity-0">
+          <span className="shrink-0 whitespace-nowrap text-[11px] font-[400] text-foreground/45 transition-opacity group-hover:opacity-0">
             {duration}
           </span>
         )}
@@ -119,7 +115,7 @@ const SubagentTaskRow: React.FC<SubagentTaskRowProps> = ({
             aria-label={i18nService.t('deleteSession')}
             title={i18nService.t('deleteSession')}
           >
-            <TrashIcon className="h-3.5 w-3.5" />
+            <TrashIcon className="h-4 w-4" />
           </button>
         )}
       </div>
@@ -131,7 +127,7 @@ const SubagentTaskRow: React.FC<SubagentTaskRowProps> = ({
         >
           <div className="flex items-center gap-3 px-5 py-4">
             <div className="p-2 rounded-full bg-red-100 dark:bg-red-900/30">
-              <ExclamationTriangleIcon className="h-5 w-5 text-red-600 dark:text-red-500" />
+              <ExclamationTriangleIcon className="h-4 w-4 text-red-600 dark:text-red-500" />
             </div>
             <h2 className="text-base text-foreground">
               {i18nService.t('deleteTaskConfirmTitle')}

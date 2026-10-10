@@ -164,11 +164,11 @@ const CoworkModelErrorNotice: React.FC<CoworkModelErrorNoticeProps> = ({
 
   return (
     <div
-      className="mb-[3px]"
+      className="-mb-4"
       style={{
-        borderRadius: 16,
+        borderRadius: '16px 16px 0px 0px',
         background: '#FFF6F6',
-        padding: '16px 24px 12px',
+        padding: detailExpanded ? '16px 24px 19px' : '16px 24px 28px',
       }}
     >
       <div className="flex items-start gap-2">
@@ -275,7 +275,7 @@ const CoworkModelErrorNotice: React.FC<CoworkModelErrorNoticeProps> = ({
           className={`grid transition-all duration-200 ease-out motion-reduce:transition-none ${
             detailExpanded ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0'
           }`}
-          style={{ marginTop: detailExpanded ? 12 : 0 }}
+          style={{ marginTop: detailExpanded ? 12 : 0, marginLeft: 14 }}
         >
           <div
             className={`relative min-h-0 ${
@@ -288,7 +288,7 @@ const CoworkModelErrorNotice: React.FC<CoworkModelErrorNoticeProps> = ({
               className="[&::-webkit-scrollbar-thumb]:bg-black/10 [&::-webkit-scrollbar-thumb:hover]:bg-black/10"
               style={{
                 height: 88,
-                padding: '8px 24px',
+                padding: '8px 24px 8px 10px',
                 borderRadius: 8,
                 background: '#FCEDED',
                 overflowY: 'auto',

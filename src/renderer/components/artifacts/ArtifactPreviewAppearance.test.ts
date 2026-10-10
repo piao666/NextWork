@@ -94,7 +94,10 @@ test.each([true, false])('renders 16px card titles with and without an open menu
 test('keeps default card colors separate from dark mode and custom skins', () => {
   const css = readFileSync(path.resolve('src/renderer/index.css'), 'utf8').replace(/\r\n/g, '\n');
   expect(css).toContain('.artifact-preview-card-row {\n  background-color: #F2F2F2;');
+  expect(css).toContain('.artifact-preview-card-row:hover {\n  background-color: #E6E6E6;');
   expect(css).toContain('.dark .artifact-preview-card-row {');
+  expect(css).toContain('.dark .artifact-preview-card-row:hover {\n  background-color: var(--lobster-surface-raised);');
+  expect(css).toContain('[data-skin-active="true"] .artifact-preview-card-row:hover {\n  background-color: var(--lobster-border);');
   expect(css).toContain('[data-skin-active="true"] .artifact-preview-card-row {\n  background-color: var(--lobster-surface-raised);');
   expect(css).toContain('[data-skin-active="true"] .artifact-preview-card-action {\n  border-color: var(--lobster-border);');
 });

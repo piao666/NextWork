@@ -73,14 +73,20 @@ test('task rows and hidden action controls remain keyboard reachable', () => {
   expect(html).toContain('focus-visible:opacity-[0.46]');
 });
 
-test('task titles use the requested color and only emphasize the active task', () => {
+test('task titles stay normal with hover feedback but no selected background', () => {
   const idleHtml = renderTask(false);
   const selectedHtml = renderTask(false, { isSelected: true });
 
   expect(idleHtml).toContain('text-[#181818]');
   expect(selectedHtml).toContain('text-[#181818]');
-  expect(idleHtml).toContain('class="truncate font-normal">Regular task</span>');
-  expect(selectedHtml).toContain('class="truncate font-medium">Regular task</span>');
+  expect(idleHtml).toContain('class="truncate font-[400]">Regular task</span>');
+  expect(selectedHtml).toContain('class="truncate font-[400]">Regular task</span>');
+  for (const html of [idleHtml, selectedHtml]) {
+    const row = html.match(/<div[^>]*role="treeitem"[^>]*>/)?.[0];
+    expect(row).toContain('sidebar-interactive-row');
+    expect(row).not.toContain('bg-surface-raised');
+    expect(row).not.toContain('sidebar-navigation-item-selected');
+  }
 });
 
 test('task rows render running, completed, and error status markers in the fixed leading slot', () => {
@@ -91,6 +97,7 @@ test('task rows render running, completed, and error status markers in the fixed
   expect(runningHtml).toContain('src="/icon_loading.png"');
   expect(runningHtml).toContain('animate-spin');
   expect(runningHtml).toContain('[animation-direction:reverse]');
+  expect(runningHtml).toContain('h-4 w-4 animate-spin');
 
   const completedHtml = renderTask(false, {
     status: CoworkSessionStatusValue.Completed,
@@ -108,6 +115,8 @@ test('task rows render running, completed, and error status markers in the fixed
   const errorHtml = renderTask(false, { status: CoworkSessionStatusValue.Error });
   expect(errorHtml).toContain('viewBox="0 0 1088 1024"');
   expect(errorHtml).toContain('text-[#F00E0E]');
+  const errorIcon = errorHtml.match(/<svg\b[^>]*class="[^"]*text-\[#F00E0E\][^"]*"[^>]*>/)?.[0];
+  expect(errorIcon).toContain('h-4 w-4');
 });
 
 test('the leading slot shows the status marker instead of the task type marker', () => {

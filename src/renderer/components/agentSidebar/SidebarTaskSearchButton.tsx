@@ -21,7 +21,7 @@ const SidebarTaskSearchButton: React.FC<SidebarTaskSearchButtonProps> = ({
       aria-label={label}
       title={label}
     >
-      <SidebarSearchIcon className="h-[18px] w-[18px]" />
+      <SidebarSearchIcon className="h-4 w-4" />
     </button>
   );
 };

@@ -18,7 +18,7 @@ const ExpandAgentTasksRow: React.FC<ExpandAgentTasksRowProps> = ({
   onSecondaryClick,
 }) => {
   return (
-    <div className="agent-sidebar-row-box flex h-7 items-center gap-5 rounded-md pl-1 pr-2.5 text-[length:var(--lobster-text-sidebarCompact)] font-normal">
+    <div className="agent-sidebar-row-box sidebar-interactive-row flex h-7 items-center gap-5 rounded-md pl-[30px] pr-2.5 text-[length:var(--lobster-text-sidebarCompact)] font-normal">
       <button
         type="button"
         onClick={onClick}

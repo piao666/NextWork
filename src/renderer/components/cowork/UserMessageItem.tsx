@@ -66,7 +66,7 @@ const CopyButton: React.FC<{
     <button
       type="button"
       onClick={handleCopy}
-      className="p-1.5 rounded-md hover:bg-surface-raised transition-all duration-200 opacity-0 pointer-events-none group-hover/user-message:opacity-100 group-hover/user-message:pointer-events-auto group-focus-within/user-message:opacity-100 group-focus-within/user-message:pointer-events-auto"
+      className="p-1.5 rounded-md hover:bg-surface-raised transition-all duration-200"
       title={i18nService.t('copyToClipboard')}
       aria-label={i18nService.t('copyToClipboard')}
     >
@@ -107,7 +107,7 @@ const ReEditButton: React.FC<{
         e.stopPropagation();
         onClick();
       }}
-      className="p-1.5 rounded-md hover:bg-surface-raised transition-all duration-200 opacity-0 pointer-events-none group-hover/user-message:opacity-100 group-hover/user-message:pointer-events-auto group-focus-within/user-message:opacity-100 group-focus-within/user-message:pointer-events-auto"
+      className="p-1.5 rounded-md hover:bg-surface-raised transition-all duration-200"
       title={i18nService.t('coworkReEdit')}
     >
       <i
@@ -272,14 +272,13 @@ const UserMessageItem: React.FC<{
 
   return (
     <div
-      className={`group/user-message py-2 ${COWORK_DETAIL_GUTTER_CLASS} focus:outline-none`}
-      tabIndex={0}
+      className={`py-2 ${COWORK_DETAIL_GUTTER_CLASS}`}
     >
       <div className={COWORK_DETAIL_CONTENT_CLASS}>
         <div>
           <div className="flex items-start gap-3 flex-row-reverse">
             <div className="w-full min-w-0 flex flex-col items-end">
-              <div className="cowork-user-message-bubble w-fit max-w-full text-foreground dark:bg-surface">
+              <div className="peer/user-bubble cowork-user-message-bubble w-fit max-w-full text-foreground dark:bg-surface">
                 {browserAnnotationCount > 0 && (
                   <div className={(selectedTextSnippets.length > 0 || displayContent?.trim() || displayImageAttachments.length > 0 || hasCapabilityBadges) ? 'mb-2' : ''}>
                     <div
@@ -377,9 +376,9 @@ const UserMessageItem: React.FC<{
                   </div>
                 )}
               </div>
-              <div className="flex w-full items-center justify-end gap-2">
-                <div className={messageMetaClassName(true, 'right', 'gap-3', 'mt-0.5')}>
-                  <span className="cowork-user-message-time opacity-0 transition-opacity duration-200 group-hover/user-message:opacity-100 group-focus-within/user-message:opacity-100">{formatMessageDateTime(message.timestamp)}</span>
+              <div className="flex w-fit max-w-full items-center justify-end gap-2 pt-0.5 opacity-0 pointer-events-none transition-opacity duration-200 peer-hover/user-bubble:opacity-100 peer-hover/user-bubble:pointer-events-auto hover:opacity-100 hover:pointer-events-auto has-[:focus-visible]:opacity-100 has-[:focus-visible]:pointer-events-auto">
+                <div className={messageMetaClassName(true, 'right', 'gap-3', 'mt-0')}>
+                  <span className="cowork-user-message-time">{formatMessageDateTime(message.timestamp)}</span>
                   {modelLabel && <span>{modelLabel}</span>}
                   {onReEdit && (
                     <ReEditButton

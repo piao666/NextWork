@@ -74,14 +74,21 @@ const WindowsAppTitleBar: React.FC<WindowsAppTitleBarProps> = ({
         <div
           data-skin-app-titlebar-sidebar="true"
           className={`absolute left-0 top-0 z-10 flex h-[92px] shrink-0 ${
-          isSidebarCollapsed ? 'items-start gap-1 pl-3 pt-5' : 'flex-col bg-surface-raised px-3 pt-5'
+          isSidebarCollapsed ? 'items-start gap-1 pl-5 pt-5' : 'flex-col bg-[var(--sidebar-background)] px-5 pt-5'
         }`}
         style={isSidebarCollapsed ? undefined : { width: sidebarWidth }}
       >
         <div className="flex h-4 w-full shrink-0 items-center justify-end">
+          {import.meta.env.DEV && !isSidebarCollapsed && (
+            <div data-sidebar-traffic-lights-preview="true" aria-hidden="true" className="mr-auto flex shrink-0 items-center gap-2">
+              <span className="h-[12px] w-[12px] rounded-full bg-[#FF5F57]" />
+              <span className="h-[12px] w-[12px] rounded-full bg-[#FEBC2E]" />
+              <span className="h-[12px] w-[12px] rounded-full bg-[#28C840]" />
+            </div>
+          )}
           {(onToggleSidebar || onNewChat || updateBadge) && (
             <div className="non-draggable flex shrink-0 items-center gap-2">
-              <div className="flex shrink-0 items-center gap-2">
+              <div className="flex shrink-0 items-center gap-4">
                 {updateBadge}
                 {onToggleSidebar && (
                   <button
@@ -121,9 +128,9 @@ const WindowsAppTitleBar: React.FC<WindowsAppTitleBarProps> = ({
           )}
         </div>
         {!isSidebarCollapsed && (
-          <div className="mt-[18px] flex h-[38px] min-w-0 flex-col gap-1 self-stretch pl-2">
+          <div className="mt-[18px] flex h-[38px] min-w-0 flex-col gap-1 self-stretch">
             <span
-              className="truncate text-[18px] font-normal leading-[22px] text-[#181818] dark:text-foreground"
+              className="truncate text-[18px] font-bold leading-[22px] text-[#181818] dark:text-foreground"
               title={systemName ?? undefined}
             >
               {systemName || i18nService.t('cowork')}

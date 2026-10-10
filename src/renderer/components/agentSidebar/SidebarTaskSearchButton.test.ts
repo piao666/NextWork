@@ -18,7 +18,7 @@ describe('SidebarTaskSearchButton', () => {
       expect(html).toContain(`aria-label="${label}"`);
       expect(html).toContain(`title="${label}"`);
       expect(html).toContain('h-8 w-8');
-      expect(html).toContain('h-[18px] w-[18px]');
+      expect(html).toContain('h-4 w-4');
       expect(html).toContain('aria-hidden="true"');
       expect(html).toContain('non-draggable');
       expect(html).not.toContain(`>${label}<`);

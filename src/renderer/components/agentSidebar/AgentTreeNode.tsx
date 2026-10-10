@@ -77,7 +77,7 @@ const AgentAvatar: React.FC<{ agent: AgentSidebarAgentNode }> = ({ agent }) => {
       <img
         src={`${import.meta.env.BASE_URL}new/left-zhuoxiaoxing.png`}
         alt={i18nService.t('defaultAgentDisplayName')}
-        className="block h-3.5 w-3.5 shrink-0 object-contain"
+        className="block h-4 w-4 shrink-0 object-contain"
         draggable={false}
       />
     );
@@ -85,7 +85,7 @@ const AgentAvatar: React.FC<{ agent: AgentSidebarAgentNode }> = ({ agent }) => {
 
   if (isAgentImageAvatar(agent.icon)) {
     return (
-      <div className="relative h-3.5 w-3.5 flex-shrink-0 overflow-hidden rounded-full border border-white bg-white dark:border-white">
+      <div className="relative h-4 w-4 flex-shrink-0 overflow-hidden rounded-full border border-white bg-white dark:border-white">
         <RecoverableAgentImageAvatar
           agentId={agent.id}
           icon={agent.icon}
@@ -99,9 +99,9 @@ const AgentAvatar: React.FC<{ agent: AgentSidebarAgentNode }> = ({ agent }) => {
   return (
     <AgentAvatarIcon
       value={agent.icon}
-      className="h-3.5 w-3.5"
-      iconClassName="h-3.5 w-3.5"
-      legacyClassName="text-[11px]"
+      className="h-4 w-4"
+      iconClassName="h-4 w-4"
+      legacyClassName="text-[16px]"
       fallbackText={getAgentDisplayName(agent).trim().slice(0, 1).toUpperCase() || 'A'}
     />
   );
@@ -170,7 +170,7 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
     'inline-flex h-5 w-5 items-center justify-center rounded text-foreground opacity-[0.3] transition-opacity hover:opacity-[0.46]';
   const rowEditActionButtonClassName =
     'inline-flex h-5 w-5 items-center justify-center rounded text-foreground opacity-[0.3] transition-opacity hover:opacity-[0.46]';
-  const menuIconClassName = 'h-3.5 w-3.5';
+  const menuIconClassName = 'h-4 w-4';
 
   const calculateMenuPosition = useCallback(() => {
     const rect = menuButtonRef.current?.getBoundingClientRect();
@@ -348,7 +348,7 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
     <div className="w-full min-w-0">
       <div
         data-skin-sidebar-section="agent"
-        className={`agent-sidebar-row-box group sticky top-[28px] ${isMenuOpen ? 'z-50' : 'z-20'} h-[30px] rounded-md bg-surface-raised ${
+        className={`agent-sidebar-row-box group sticky top-[28px] ${isMenuOpen ? 'z-50' : 'z-20'} h-[30px] rounded-md bg-[var(--sidebar-background)] ${
           shouldRenderTasks ? 'agent-sidebar-sticky-mask' : ''
         }`}
       >
@@ -365,14 +365,14 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
               void handleAgentHeaderClick();
             }
           }}
-          className="relative flex h-full w-full cursor-pointer items-center gap-1.5 rounded-md py-0 pl-1 pr-3 text-left text-sm text-secondary transition-colors hover:bg-[rgba(225,227,232,0.5)] hover:text-foreground dark:hover:bg-[rgba(255,255,255,0.08)]"
+          className="sidebar-interactive-row relative flex h-full w-full cursor-pointer items-center gap-1 rounded-md px-2.5 py-0 text-left text-sm text-secondary transition-colors hover:text-foreground"
         >
-          <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center leading-none text-foreground">
+          <span className="flex h-4 w-4 shrink-0 items-center justify-center leading-none text-foreground">
             <AgentAvatar agent={agent} />
           </span>
           <span className="flex min-w-0 flex-1 items-center gap-1.5 text-left">
             <span className="flex items-center min-w-0 flex-1 gap-1.5">
-              <span className={`truncate text-[#191A1A] dark:text-foreground ${isSelected ? 'font-medium' : 'font-normal'}`}>{agentName}</span>
+              <span className="truncate font-normal text-[#191A1A] dark:text-foreground">{agentName}</span>
               {isUnusedCustomAgent && (
                 <span className="h-2 w-2 shrink-0 rounded-full border border-white bg-[#F00E0E]" />
               )}
@@ -407,7 +407,7 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
                 className={rowActionButtonClassName}
                 aria-label={i18nService.t('coworkSessionActions')}
               >
-                <EllipsisHorizontalIcon className="h-3.5 w-3.5" />
+                <EllipsisHorizontalIcon className="h-4 w-4" />
               </button>
               <button
                 type="button"
@@ -417,7 +417,7 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
               >
                 <SidebarMenuIcon
                   name={SidebarMenuIconName.NewTask}
-                  className="h-3 w-3"
+                  className="h-4 w-4"
                 />
               </button>
             </div>
@@ -517,19 +517,19 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
             role="group"
             aria-hidden={!agent.isExpanded}
           >
-            <div className="flex min-w-0 max-w-full w-full flex-col gap-0 pt-[10px]">
+            <div className="flex min-w-0 max-w-full w-full flex-col gap-0 pt-[6px]">
               {agent.hasLoadError && !hasVisibleTasks && (
                 <button
                   type="button"
                   onClick={() => onRetryLoadTasks(agent.id)}
-                  className="-ml-[6px] flex h-7 w-[calc(100%+12px)] items-center rounded-md pl-[38px] pr-2.5 text-left text-[13px] text-red-500 transition-colors hover:bg-red-500/10"
+                  className="agent-sidebar-row-box flex h-7 items-center rounded-md pl-8 pr-2.5 text-left text-[13px] text-red-500 transition-colors hover:bg-red-500/10"
                 >
                   {i18nService.t('myAgentSidebarLoadFailed')}
                 </button>
               )}
 
               {agent.isLoadingTasks && !hasVisibleTasks && (
-                <div className="-ml-[6px] flex h-7 w-[calc(100%+12px)] items-center pl-[38px] pr-2.5 text-[13px] text-secondary">
+                <div className="agent-sidebar-row-box flex h-7 items-center pl-8 pr-2.5 text-[13px] text-secondary">
                   {i18nService.t('loading')}
                 </div>
               )}
@@ -565,7 +565,7 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
                 <button
                   type="button"
                   onClick={() => onRetryLoadTasks(agent.id)}
-                  className="-ml-[6px] flex h-7 w-[calc(100%+12px)] items-center rounded-md pl-[38px] pr-2.5 text-left text-[13px] text-red-500 transition-colors hover:bg-red-500/10"
+                  className="agent-sidebar-row-box flex h-7 items-center rounded-md pl-8 pr-2.5 text-left text-[13px] text-red-500 transition-colors hover:bg-red-500/10"
                 >
                   {i18nService.t('myAgentSidebarLoadFailed')}
                 </button>

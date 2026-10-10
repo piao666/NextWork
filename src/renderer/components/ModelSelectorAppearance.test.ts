@@ -88,3 +88,45 @@ test.each([false, true])('Auto renders a 26 by 16 switch with the correct state 
   expect(row).toContain(on ? 'translate-x-[10px]' : 'translate-x-0');
   expect(row).not.toContain('<svg');
 });
+
+test.each([false, true])('Auto uses the dropdown icon in the trigger when collapsed=%s', (collapsed) => {
+  const html = renderSelector(modelFixture, {
+    value: null,
+    onChange: vi.fn(),
+    defaultLabel: 'Auto',
+    collapsed,
+    compact: true,
+    autoSwitch: { on: true, onToggle: vi.fn() },
+  });
+  const trigger = html.match(/<button\b[^>]*>[\s\S]*?<\/button>/)?.[0] ?? '';
+  const switchRow = html.match(/<button[^>]*role="switch"[\s\S]*?<\/button>/)?.[0] ?? '';
+  const triggerIcon = trigger.match(/<i\b[^>]*icon-Nw_icon_zidongmoshi[^>]*><\/i>/)?.[0];
+
+  expect(triggerIcon).toBeDefined();
+  expect(triggerIcon).toContain('h-4 w-4');
+  expect(triggerIcon).toContain('font-size:16px');
+  expect(switchRow).toContain(triggerIcon);
+  expect(triggerIcon).not.toContain('text-');
+  expect(trigger).toContain('text-[#181818]');
+  expect(trigger).toContain('dark:text-claude-darkText');
+  expect(trigger).not.toContain('>A</span>');
+  if (collapsed) expect(trigger).toContain('aria-label="Auto"');
+  if (!collapsed) {
+    const label = trigger.match(/<span\b[^>]*>Auto<\/span>/)?.[0];
+    expect(label).toBeDefined();
+    expect(label).not.toContain('text-secondary');
+  }
+});
+
+test('named models keep their existing icon instead of the Auto glyph', () => {
+  const model = { ...modelFixture, iconUrl: '/test-model.png' };
+  const html = renderSelector(model, {
+    value: model,
+    onChange: vi.fn(),
+    defaultLabel: 'Auto',
+    autoSwitch: { on: false, onToggle: vi.fn() },
+  });
+  const trigger = html.match(/<button\b[^>]*>[\s\S]*?<\/button>/)?.[0] ?? '';
+  expect(trigger).toContain('src="/test-model.png"');
+  expect(trigger).not.toContain('icon-Nw_icon_zidongmoshi');
+});

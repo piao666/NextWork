@@ -466,7 +466,7 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
   );
 
   const renderSortableAgentGroup = (agents: AgentSidebarAgentNode[]) => (
-    <div className="w-full min-w-0 pt-[10px]">
+    <div className="w-full min-w-0 pt-[6px]">
       <DndContext
         sensors={sensors}
         collisionDetection={closestCenter}
@@ -511,12 +511,12 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
   return (
     <div className="w-full min-w-0 pb-3" role="tree" aria-label={i18nService.t('myAgentSidebarTitle')}>
       {hasPinnedAgents && (
-        <div className="w-full min-w-0">
-          <div data-skin-sidebar-section="pinned" className="agent-sidebar-row-box agent-sidebar-section-mask sticky top-0 z-30 h-[18px] bg-surface-raised">
+        <div className="mb-[26px] w-full min-w-0">
+          <div data-skin-sidebar-section="pinned" className="agent-sidebar-row-box agent-sidebar-section-mask sticky top-0 z-30 h-[18px] bg-[var(--sidebar-background)]">
             <button
               type="button"
               onClick={() => setIsPinnedSectionExpanded((isExpanded) => !isExpanded)}
-              className="flex h-full w-full items-center gap-1.5 rounded-md py-0 pl-1 text-left text-[12px] font-normal leading-[18px] text-[#797979] transition-colors hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-[rgba(255,255,255,0.08)]"
+              className="sidebar-interactive-row flex h-full w-full items-center gap-1.5 rounded-md py-0 pl-2.5 text-left text-[12px] font-normal leading-[18px] text-[#797979] transition-colors"
               aria-expanded={isPinnedSectionExpanded}
             >
               <span className="truncate">{i18nService.t('myAgentSidebarPinned')}</span>

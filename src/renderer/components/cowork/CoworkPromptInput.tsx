@@ -5975,7 +5975,10 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
                   </div>
                 </div>
               </div>
-              <div className={`${LARGE_PROMPT_CONTEXT_FOOTER_CLASS} flex items-center gap-1 bg-black/[0.035] dark:bg-white/[0.05]`}>
+              <div
+                data-skin-prompt-context-footer="true"
+                className={`${LARGE_PROMPT_CONTEXT_FOOTER_CLASS} flex items-center gap-1 bg-black/[0.035] dark:bg-white/[0.05]`}
+              >
                 {showFolderSelector && (
                   <div className="relative min-w-0 shrink">
                     <button

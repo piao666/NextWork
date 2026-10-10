@@ -17,6 +17,7 @@ import { RootState } from '../store';
 import type { Model } from '../store/slices/modelSlice';
 import { getModelIdentityKey, isSameModelIdentity, setSelectedModel } from '../store/slices/modelSlice';
 import Modal from './common/Modal';
+import AutoModeIcon from './icons/AutoModeIcon';
 import ModelSelectionCheckIcon from './icons/ModelSelectionCheckIcon';
 import ModelIcon, { needsDarkInvert } from './ModelIcon';
 import { getModelSelectorModels, getServerModelCategory, SERVER_MODEL_CATEGORIES, type ServerModelCategory } from './modelSelectorModels';
@@ -324,6 +325,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
   const isLoggedIn = useSelector((state: RootState) => state.auth.isLoggedIn);
   const isAuthLoading = useSelector((state: RootState) => state.auth.isLoading);
   const selectedModel = controlled ? value ?? null : globalSelectedModel;
+  const showAutoModeIcon = !selectedModel && Boolean(autoSwitch);
   const selectedModelKey = selectedModel ? getModelIdentityKey(selectedModel) : '';
   const availableModels = useSelector((state: RootState) => state.model.availableModels);
   const { serverModels, userModels, serverModelsByCategory } = React.useMemo(
@@ -1187,11 +1189,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
       className="flex h-8 w-full shrink-0 items-center justify-between gap-3 rounded-lg px-2 py-1.5 text-left text-[13px] font-medium leading-5 text-[#181818] transition-colors hover:bg-[rgba(225,227,232,0.5)] dark:text-claude-darkText dark:hover:bg-claude-darkSurfaceHover"
     >
       <span className="flex min-w-0 items-center gap-2">
-        <i
-          aria-hidden="true"
-          className="iconfont icon-Nw_icon_zidongmoshi inline-flex h-4 w-4 shrink-0 items-center justify-center"
-          style={{ fontSize: 16, lineHeight: 1 }}
-        />
+        <AutoModeIcon />
         <span className="min-w-0 truncate">{i18nService.t('modelAutoModeLabel')}</span>
       </span>
       <span
@@ -1264,9 +1262,11 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
         type="button"
         disabled={disabled}
         onClick={toggleOpen}
+        aria-label={collapsed ? selectedModel?.name ?? defaultLabel : undefined}
         className={`flex shrink-0 items-center text-[#181818] transition-[max-width,color,background-color] duration-400 ease-out hover:bg-[rgba(225,227,232,0.5)] disabled:cursor-wait disabled:opacity-70 dark:text-claude-darkText dark:hover:bg-claude-darkSurfaceHover ${collapsed ? triggerBodyClassName : `${triggerClassName} ${triggerMaxWidthClassNameOrDefault}`} ${isOpen ? 'bg-[rgba(225,227,232,0.5)] dark:bg-claude-darkSurfaceHover' : ''}`}
         style={triggerMaxWidth != null ? { maxWidth: triggerMaxWidth } : undefined}
       >
+        {showAutoModeIcon && <AutoModeIcon />}
         {(selectedModel?.iconUrl || selectedModel?.iconUrlDark) && (
           <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center">
             <img
@@ -1282,16 +1282,14 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
             />
           </span>
         )}
-        {collapsed && !selectedModel?.iconUrl && !selectedModel?.iconUrlDark && (
+        {collapsed && !showAutoModeIcon && !selectedModel?.iconUrl && !selectedModel?.iconUrlDark && (
           <span className="flex h-5 w-5 items-center justify-center rounded-full bg-surface-raised text-[10px] font-medium uppercase">
             {(selectedModel?.name ?? defaultLabel ?? '?').charAt(0)}
           </span>
         )}
         {collapsed ? null : (
           <>
-            {/* auto（defaultLabel）态文字与工具栏图标同色（prompt-toolbar-btn
-                的 --lobster-text-secondary）；手选模型名保持前景色。 */}
-            <span className={`${triggerTextClassName} min-w-0 truncate ${!selectedModel ? 'text-secondary' : ''}`}>{selectedModel?.name ?? defaultLabel ?? ''}</span>
+            <span className={`${triggerTextClassName} min-w-0 truncate`}>{selectedModel?.name ?? defaultLabel ?? ''}</span>
             {isModelAgenticBlocked(selectedModel) && (
               <ClockIcon
                 className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-300"

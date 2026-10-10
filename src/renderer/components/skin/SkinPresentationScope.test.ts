@@ -106,4 +106,23 @@ describe('workspace background theme isolation', () => {
     expect(selectors[0]).toContain(':not(:where([data-skin-active="true"] *))');
     expect(selectors[0]).not.toContain('data-skin-sidebar');
   });
+
+  test('matches default light top bars and the home input footer without recoloring content or custom skins', () => {
+    const css = postcss.parse(readFileSync(new URL('./skinPresentation.css', import.meta.url), 'utf8'));
+    const selectors: string[] = [];
+    css.walkRules(rule => {
+      rule.walkDecls('background-color', declaration => {
+        if (declaration.value === '#F3F4F6') selectors.push(rule.selector);
+      });
+    });
+
+    expect(selectors).toHaveLength(1);
+    expect(selectors[0]).toContain('html:where([data-theme="classic-light"]):not(.dark)');
+    expect(selectors[0]).toContain('[data-skin-app-titlebar="true"]');
+    expect(selectors[0]).toContain('[data-skin-session-titlebar="true"]');
+    expect(selectors[0]).toContain('[data-skin-prompt-context-footer="true"]');
+    expect(selectors[0]).toContain(':not(:where([data-skin-active="true"] *))');
+    expect(selectors[0]).not.toContain('data-skin-cowork-frame');
+    expect(selectors[0]).not.toContain('data-skin-management-frame');
+  });
 });

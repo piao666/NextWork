@@ -7,7 +7,6 @@ import { CoworkSessionStatusValue } from '../../types/cowork';
 import Modal from '../common/Modal';
 import {
   getIMSessionDisplayTitle,
-  getIMSessionPlatformIconClassName,
   getIMSessionPlatformLabel,
   getIMSessionPlatformLogo,
 } from '../cowork/imSessionDisplay';
@@ -74,7 +73,6 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
   contextIcon,
   isSelectionDisabled = false,
   showBatchOption = false,
-  hasActiveSubagent = false,
   onSelect,
   onDelete,
   onShare,
@@ -92,7 +90,6 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
   const displayTitle = task.isScheduledTask ? baseDisplayTitle : imDisplayTitle;
   const imPlatformLogo = task.isScheduledTask ? null : getIMSessionPlatformLogo(task.imPlatform);
   const imPlatformLabel = task.isScheduledTask ? null : getIMSessionPlatformLabel(task.imPlatform);
-  const imPlatformIconClassName = task.isScheduledTask ? null : getIMSessionPlatformIconClassName(task.imPlatform);
   // Keep a legacy prefix visible while editing so users can deliberately retain
   // or remove the heuristic marker. Persisted markers do not depend on the title.
   const editableTitle = task.isScheduledTask && hasLegacyScheduledTaskTitle(task.title)
@@ -259,7 +256,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
       : i18nService.t('myAgentSidebarUnreadResult');
   const menuItemClassName =
     'flex w-full items-center gap-2 whitespace-nowrap px-2.5 py-1.5 text-left text-[13px] text-foreground transition-colors hover:bg-surface-raised';
-  const menuIconClassName = 'h-3.5 w-3.5';
+  const menuIconClassName = 'h-4 w-4';
   const relativeTime = formatAgentTaskRelativeTime(task.updatedAt || task.createdAt);
   const showRelativeTime = !contextLabel && task.indicator !== AgentSidebarIndicator.PendingPermission;
   const pinLabel = task.pinned ? i18nService.t('coworkUnpinSession') : i18nService.t('coworkPinSession');
@@ -284,13 +281,11 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
       className={`agent-sidebar-row-box group relative flex items-center gap-1.5 rounded-md ${
         isActivityRow ? 'min-h-[48px] py-1.5' : 'h-[30px]'
       } ${
-        isBatchMode ? 'pl-1' : 'pl-6'
-      } ${isActivityRow ? 'pr-2.5' : 'pr-2.5'} text-sm font-normal transition-colors ${
+        isBatchMode ? 'pl-2.5' : 'pl-[30px]'
+      } ${isActivityRow ? 'pr-2.5' : 'pr-2.5'} text-sm font-[400] transition-colors ${
         isSelectionDisabled
           ? 'cursor-default text-foreground/30'
-          : task.isSelected && !hasActiveSubagent
-          ? 'cursor-pointer bg-surface-raised text-[#181818] hover:bg-surface-raised dark:text-foreground'
-          : 'cursor-pointer text-[#181818] hover:bg-surface-raised dark:text-foreground'
+          : 'sidebar-interactive-row cursor-pointer text-[#181818] dark:text-foreground'
       }`}
       onClick={handleRowClick}
       onKeyDown={handleRowKeyDown}
@@ -307,7 +302,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
         && !isRenaming
         && showStatusMarker && (
         <span
-          className="absolute left-1 top-1/2 inline-flex h-3.5 w-3.5 -translate-y-1/2 items-center justify-center"
+          className="absolute left-2.5 top-1/2 inline-flex h-4 w-4 -translate-y-1/2 items-center justify-center"
           title={statusLabel}
           aria-label={statusLabel}
         >
@@ -315,7 +310,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
             <img
               src={`${import.meta.env.BASE_URL}icon_loading.png`}
               alt=""
-              className="h-3.5 w-3.5 animate-spin [animation-direction:reverse]"
+              className="h-4 w-4 animate-spin [animation-direction:reverse]"
               aria-hidden="true"
               draggable={false}
             />
@@ -325,7 +320,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
           )}
           {showErrorStatus && (
             <AliTaskErrorIcon
-              className="h-3.5 w-3.5 text-[#F00E0E]"
+              className="h-4 w-4 text-[#F00E0E]"
               aria-hidden="true"
             />
           )}
@@ -360,25 +355,25 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
               handleRenameCancel();
             }
           }}
-          className="min-w-0 flex-1 rounded-md border border-border bg-background px-1.5 py-0.5 text-sm font-normal text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
+          className="min-w-0 flex-1 rounded-md border border-border bg-background px-1.5 py-0.5 text-sm font-[400] text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
         />
       ) : (
         <>
           {task.isScheduledTask && showTypeMarker && (
             <span
-              className={`absolute left-1 top-1/2 inline-flex h-3.5 w-3.5 -translate-y-1/2 items-center justify-center ${
+              className={`absolute left-2.5 top-1/2 inline-flex h-4 w-4 -translate-y-1/2 items-center justify-center ${
                 isSelectionDisabled ? 'text-foreground/30' : 'text-secondary'
               }`}
               role="img"
               title={scheduledTaskLabel}
               aria-label={scheduledTaskLabel}
             >
-              <ClockIcon className="h-3.5 w-3.5" aria-hidden="true" />
+              <ClockIcon className="h-4 w-4" aria-hidden="true" />
             </span>
           )}
           {imPlatformLogo && imPlatformLabel && showTypeMarker && (
             <span
-              className="absolute left-1 top-1/2 inline-flex h-3.5 w-3.5 -translate-y-1/2 items-center justify-center"
+              className="absolute left-2.5 top-1/2 inline-flex h-4 w-4 -translate-y-1/2 items-center justify-center"
               role="img"
               title={imPlatformLabel}
               aria-label={imPlatformLabel}
@@ -386,26 +381,26 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
               <img
                 src={imPlatformLogo}
                 alt=""
-                className={imPlatformIconClassName ?? undefined}
+                className="h-4 w-4 rounded-sm object-contain"
                 draggable={false}
               />
             </span>
           )}
           {isActivityRow && task.indicator === AgentSidebarIndicator.Running && (
             <span
-              className="absolute left-1 top-1/2 inline-flex h-3.5 w-3.5 -translate-y-1/2 items-center justify-center"
+              className="absolute left-2.5 top-1/2 inline-flex h-4 w-4 -translate-y-1/2 items-center justify-center"
               title={indicatorLabel}
               aria-label={indicatorLabel}
             >
-              <LoadingIcon className="h-3 w-3 animate-spin text-secondary" aria-hidden="true" />
+              <LoadingIcon className="h-4 w-4 animate-spin text-secondary" aria-hidden="true" />
             </span>
           )}
           <span className={`min-w-0 flex-1 ${isActivityRow ? 'flex flex-col gap-0.5' : 'truncate'}`}>
-            <span className={`truncate ${task.isSelected && !hasActiveSubagent ? 'font-medium' : 'font-normal'}`}>{displayTitle}</span>
+            <span className="truncate font-[400]">{displayTitle}</span>
             {contextLabel && (
-              <span className="flex min-w-0 items-center gap-1 text-[11px] font-normal leading-4 text-secondary">
+              <span className="flex min-w-0 items-center gap-1 text-[11px] font-[400] leading-4 text-secondary">
                 {contextIcon && (
-                  <span className="flex h-3 w-3 shrink-0 items-center justify-center" aria-hidden="true">
+                  <span className="flex h-4 w-4 shrink-0 items-center justify-center" aria-hidden="true">
                     {contextIcon}
                   </span>
                 )}
@@ -425,7 +420,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
           )}
           {showRelativeTime && (
             <span
-              className="shrink-0 whitespace-nowrap text-[12px] font-normal text-foreground/45 transition-opacity group-hover:opacity-0"
+              className="shrink-0 whitespace-nowrap text-[12px] font-[400] text-foreground/45 transition-opacity group-hover:opacity-0"
               title={relativeTime.full}
             >
               {relativeTime.compact}
@@ -464,7 +459,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
             aria-label={pinLabel}
             title={pinLabel}
           >
-            <PushPinIcon slashed={task.pinned} className="h-3.5 w-3.5" />
+            <PushPinIcon slashed={task.pinned} className="h-4 w-4" />
           </button>
         </div>
       )}
@@ -570,7 +565,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
         >
           <div className="flex items-center gap-3 px-5 py-4">
             <div className="p-2 rounded-full bg-red-100 dark:bg-red-900/30">
-              <ExclamationTriangleIcon className="h-5 w-5 text-red-600 dark:text-red-500" />
+              <ExclamationTriangleIcon className="h-4 w-4 text-red-600 dark:text-red-500" />
             </div>
             <h2 className="text-base text-foreground">
               {i18nService.t('deleteTaskConfirmTitle')}

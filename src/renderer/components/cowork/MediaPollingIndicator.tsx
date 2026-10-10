@@ -21,7 +21,7 @@ export type MediaPollingGroup = {
 const MediaPollingIndicator: React.FC<{
   group: MediaPollingGroup;
   isLastInSequence?: boolean;
-}> = ({ group, isLastInSequence = true }) => {
+}> = ({ group }) => {
   const [cancelling, setCancelling] = useState(false);
   const [cancelError, setCancelError] = useState<string | null>(null);
   const [isExpanded, setIsExpanded] = useState(false);
@@ -71,11 +71,8 @@ const MediaPollingIndicator: React.FC<{
 
   return (
     <div className="relative py-1">
-      {!isLastInSequence && (
-        <div className="absolute left-[3.5px] top-[14px] bottom-[-8px] w-px bg-border" />
-      )}
-      <div className="w-full flex items-start gap-2 relative z-10">
-        <span className="mt-0.5 w-[36px] h-[36px] flex-shrink-0 flex items-center justify-center">
+      <div className="group/media-heading w-full flex items-center gap-2 relative z-10 text-[15px] text-[#868686] hover:text-foreground transition-colors">
+        <span className="w-[36px] h-[36px] flex-shrink-0 flex items-center justify-center">
           {group.isComplete ? (
             <span className="w-2 h-2 rounded-full bg-green-500" />
           ) : (
@@ -89,7 +86,7 @@ const MediaPollingIndicator: React.FC<{
         </span>
         <div className="flex-1 min-w-0 py-1">
           <div className="flex items-center gap-2 flex-wrap">
-            <span className="text-[15px] font-medium text-[#868686]">
+            <span className="font-[400]">
               {label}
             </span>
             <span className="text-xs text-muted break-all">
@@ -99,7 +96,7 @@ const MediaPollingIndicator: React.FC<{
               <button
                 type="button"
                 onClick={() => setIsExpanded((value) => !value)}
-                className="group/media-heading inline-flex items-center gap-1 text-[15px] text-[#868686]"
+                className="inline-flex items-center gap-1 focus-visible:[&>svg]:opacity-100"
                 aria-expanded={isExpanded}
               >
                 <ChevronRightIcon

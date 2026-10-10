@@ -39,6 +39,20 @@ const SINGLE_QUESTION = [
 ];
 
 describe('CoworkQuestionWizard（输入框槽位的提问卡片）', () => {
+  test.each([false, true])('aligns headings with the option badge left edge (compact=%s)', (compact) => {
+    const html = renderToStaticMarkup(
+      <CoworkQuestionWizard
+        permission={buildPermission(MULTI_STEP_QUESTIONS)}
+        onRespond={() => {}}
+        compact={compact}
+      />,
+    );
+
+    expect(html).toContain('class="min-w-0 flex-1 pl-2.5"');
+    expect(html).toContain('<h3 class="mt-2 pl-2.5');
+    expect(html).toContain('items-center gap-3 p-2.5 text-left');
+  });
+
   test('hides the question robot and category badge while keeping the question', () => {
     const html = renderToStaticMarkup(
       <CoworkQuestionWizard permission={buildPermission([{
@@ -51,7 +65,7 @@ describe('CoworkQuestionWizard（输入框槽位的提问卡片）', () => {
     expect(html).not.toContain('icon-NW_icon_duihua_tiwen');
     expect(html).not.toContain('测试类型');
     expect(html).toContain('text-[14px] font-normal leading-6 text-foreground');
-    expect(html).toContain('text-[14px] font-normal leading-6 text-[#868686]');
+    expect(html).toContain('text-[14px] font-[400] leading-6 text-[#868686]');
     expect(html).toContain('hover:bg-[#F3F4F6]');
   });
 
@@ -67,12 +81,14 @@ describe('CoworkQuestionWizard（输入框槽位的提问卡片）', () => {
     const badges = html.match(/<span class="flex h-6 w-6[^>]*>/g) ?? [];
     expect(badges.length).toBeGreaterThan(0);
     for (const badge of badges) {
-      expect(badge).toContain('bg-[#E1E3E8]');
+      expect(badge).toContain('bg-[#E1E3E8]/50');
       expect(badge).toContain('group-hover:bg-white');
       expect(badge).toContain('dark:group-hover:bg-surface');
       expect(badge).not.toContain('border');
     }
     expect(html).toContain('placeholder:text-[#B5B5B5]');
+    expect(html).toContain('placeholder:font-[400]');
+    expect(html).toContain('shrink-0 text-sm font-[400] leading-6 text-foreground');
     expect(html).toContain('icon-NW_icon_bianji1');
     expect(html).not.toContain('icon-Nw_icon_xiezuo');
   });
@@ -111,9 +127,8 @@ describe('CoworkQuestionWizard（输入框槽位的提问卡片）', () => {
     const html = renderToStaticMarkup(
       <CoworkQuestionWizard permission={buildPermission(MULTI_STEP_QUESTIONS)} onRespond={() => {}} />,
     );
-    // 斜杠字形自带左右留白，进度单独包一层收掉，静态标记因此是
-    // 1<span class="-mx-0.5">/</span>2 而不是 '1 / 2'。
-    expect(html).toMatch(/1<span class="-mx-0\.5">\/<\/span>2/);
+    expect(html).toMatch(/1<span class="mx-1">\/<\/span>2/);
+    expect(html).not.toContain('-mx-0.5');
     expect(html).toContain('coworkQuestionWizardPrevious');
     expect(html).toContain('coworkQuestionWizardNext');
     expect(html).toContain('coworkQuestionWizardSkip');

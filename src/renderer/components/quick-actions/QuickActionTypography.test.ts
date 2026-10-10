@@ -15,7 +15,7 @@ const action: LocalizedQuickAction = {
   icon: '',
   color: '',
   skillMapping: '',
-  prompts: [{ id: 'summary', label: 'Summary', prompt: 'Summarize the document' }],
+  prompts: [{ id: 'summary', label: 'Summary', description: 'Document summary', prompt: 'Summarize the document' }],
 };
 
 describe('quick action typography', () => {
@@ -26,7 +26,8 @@ describe('quick action typography', () => {
       onActionSelect: () => undefined,
     }));
 
-    expect(html).toContain('font-normal');
+    expect(html).toContain('font-[400]');
+    expect(html).not.toContain('font-normal');
     expect(html).not.toMatch(/font-(medium|semibold|bold)/);
   });
 
@@ -41,7 +42,9 @@ describe('quick action typography', () => {
       }),
     }));
 
-    expect(html).toContain('text-sm font-normal text-foreground');
+    expect(html).toContain('text-sm font-[400] text-foreground');
+    expect(html).toContain('text-[13px] font-[400] text-secondary');
+    expect(html).not.toContain('font-normal');
     expect(html).not.toMatch(/font-(medium|semibold|bold)/);
   });
 });

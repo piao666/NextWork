@@ -66,12 +66,12 @@ const SIDEBAR_COLLAPSE_TRANSITION_MS = 200;
 
 const normalizeAgentId = (agentId?: string | null) => agentId?.trim() || AgentId.Main;
 const sidebarNavItemClassName =
-  'agent-sidebar-row-box flex h-[30px] items-center gap-1.5 rounded-md px-1 text-left text-[14px] text-foreground transition-colors hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-[rgba(255,255,255,0.08)]';
+  'agent-sidebar-row-box sidebar-interactive-row sidebar-navigation-item flex h-[30px] items-center gap-1 rounded-md px-2.5 text-left text-[14px] text-foreground transition-colors';
 const activeSidebarNavItemClassName =
-  `${sidebarNavItemClassName} bg-primary-muted font-medium hover:bg-primary-muted`;
-const sidebarMenuIconClassName = 'h-3.5 w-3.5 shrink-0 text-[#3A3A3A] dark:text-foreground';
+  `${sidebarNavItemClassName} sidebar-navigation-item-selected`;
+const sidebarMenuIconClassName = 'h-4 w-4 shrink-0 text-[#3A3A3A] dark:text-foreground';
 const sidebarBottomIconButtonClassName =
-  'inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-foreground/80 transition-colors hover:bg-black/[0.03] dark:hover:bg-white/[0.04]';
+  'sidebar-interactive-row inline-flex h-7 w-5 shrink-0 items-center justify-end rounded-md text-foreground/80 transition-colors';
 
 type SidebarAnalyticsSource = 'home_sidebar' | 'home_agent_sidebar';
 
@@ -159,6 +159,9 @@ const Sidebar: React.FC<SidebarProps> = ({
   const isPortalLoggedIn = useSelector((state: RootState) => state.auth.isLoggedIn);
   const sessions = useSelector(selectCoworkSessions);
   const currentSessionId = useSelector(selectCurrentSessionId);
+  const isNewTaskSelected = activeView === 'cowork'
+    && !currentSessionId
+    && normalizeAgentId(currentAgentId) === AgentId.Main;
   const isEnterpriseLoggedIn = useSelector((state: RootState) => state.login.isLoggedIn);
   const userInfo = useSelector((state: RootState) => state.login.userInfo);
   const isLoggedIn = isPortalLoggedIn || isEnterpriseLoggedIn;
@@ -614,7 +617,7 @@ const Sidebar: React.FC<SidebarProps> = ({
   return (
     <aside
       data-skin-sidebar="true"
-      className={`relative shrink-0 overflow-hidden bg-surface-raised font-normal ${
+      className={`relative shrink-0 overflow-hidden bg-[var(--sidebar-background)] font-normal ${
         isResizing ? '' : 'sidebar-transition'
       }`}
       style={{ width: isCollapsed ? 0 : sidebarWidth, '--sidebar-skin-width': `${sidebarWidth}px` } as React.CSSProperties}
@@ -628,10 +631,10 @@ const Sidebar: React.FC<SidebarProps> = ({
           transitionDuration: `${SIDEBAR_COLLAPSE_TRANSITION_MS}ms`,
         }}
       >
-      <div className={showHeaderRow ? 'pb-[26px]' : 'pb-[26px] pt-[60px]'}>
+      <div className={showHeaderRow ? 'shrink-0 pb-[26px]' : 'shrink-0 pb-[26px] pt-[60px]'}>
         {showHeaderRow && (
-          <div data-skin-sidebar-header="true" className="draggable sidebar-header-drag h-[92px] px-3 pt-5">
-            <div className={`flex h-4 items-center justify-end gap-2 ${isMac ? 'pl-[68px]' : ''}`}>
+          <div data-skin-sidebar-header="true" className="draggable sidebar-header-drag h-[92px] px-5 pt-5">
+            <div className={`flex h-4 items-center justify-end gap-4 ${isMac ? 'pl-[68px]' : ''}`}>
               <button
                 type="button"
                 onClick={onToggleCollapse}
@@ -654,9 +657,9 @@ const Sidebar: React.FC<SidebarProps> = ({
                 <AliSearchIcon className="h-4 w-4" />
               </button>
             </div>
-            <div className="mt-[18px] flex h-[38px] min-w-0 flex-col gap-1 pl-2">
+            <div className="mt-[18px] flex h-[38px] min-w-0 flex-col gap-1">
               <div
-                className="truncate text-[18px] font-normal leading-[22px] text-[#181818] dark:text-foreground"
+                className="truncate text-[18px] font-bold leading-[22px] text-[#181818] dark:text-foreground"
                 title={systemName ?? undefined}
               >
                 {systemName || i18nService.t('cowork')}
@@ -677,7 +680,8 @@ const Sidebar: React.FC<SidebarProps> = ({
               reportSidebarAction('new_task', { activeView, isCollapsed });
               onNewChat();
             }}
-            className={sidebarNavItemClassName}
+            className={isNewTaskSelected ? activeSidebarNavItemClassName : sidebarNavItemClassName}
+            aria-current={isNewTaskSelected ? 'page' : undefined}
           >
             <SidebarMenuIcon name={SidebarMenuIconName.NewTask} className={sidebarMenuIconClassName} />
             {i18nService.t('newChat')}
@@ -731,7 +735,7 @@ const Sidebar: React.FC<SidebarProps> = ({
                 style={{ left: skillsMenuPosition.left, top: skillsMenuPosition.top }}
               >
                 {[
-                  { key: 'skills', label: i18nService.t('skills'), icon: 'icon-NW_icon_jineng', action: onShowSkills },
+                  { key: 'skills', label: i18nService.t('skills'), icon: 'icon-NW_icon_jineng1', action: onShowSkills },
                   { key: 'mcp', label: i18nService.t('connectors'), icon: 'icon-NW_icon_lianjieqi', action: onShowMcp },
                   { key: 'kits', label: i18nService.t('kits'), icon: 'icon-NW_icon_zhuanjiataojian', action: onShowKits },
                 ].map((item) => (
@@ -744,16 +748,12 @@ const Sidebar: React.FC<SidebarProps> = ({
                       setSkillsMenuPosition(null);
                       item.action();
                     }}
-                    className={`flex h-[38px] w-36 items-center gap-[4px] rounded-lg px-2 text-left text-[14px] leading-5 text-[#181818] transition-colors hover:bg-[#F3F4F6] dark:text-foreground dark:hover:bg-white/[0.08] ${
-                      activeView === item.key ? 'bg-[#F3F4F6] font-medium dark:bg-white/[0.08]' : 'font-normal'
+                    className={`sidebar-interactive-row sidebar-navigation-item flex h-[38px] w-36 items-center gap-[4px] rounded-lg px-2 text-left text-[14px] font-[400] leading-5 text-[#181818] transition-colors dark:text-foreground ${
+                      activeView === item.key ? 'sidebar-navigation-item-selected' : ''
                     }`}
                   >
-                    {item.key === 'skills' ? (
-                      <SkillSelectionIcon className={sidebarMenuIconClassName} />
-                    ) : (
-                      <i className={`iconfont ${item.icon} inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center`} style={{ fontSize: 14, lineHeight: 1 }} aria-hidden="true" />
-                    )}
-                    <span>{item.label}</span>
+                    <i className={`iconfont ${item.icon} inline-flex h-4 w-4 shrink-0 items-center justify-center`} style={{ fontSize: 16, lineHeight: 1 }} aria-hidden="true" />
+                    <span className="font-[400]">{item.label}</span>
                   </button>
                 ))}
               </div>
@@ -849,13 +849,13 @@ const Sidebar: React.FC<SidebarProps> = ({
         </div>
         <div
           data-skin-sidebar-scroll-fade="true"
-          className={`pointer-events-none absolute inset-x-0 top-0 z-10 h-24 bg-gradient-to-b from-surface-raised to-transparent transition-opacity duration-150 ${
+          className={`pointer-events-none absolute inset-x-0 top-0 z-10 h-24 bg-gradient-to-b from-[var(--sidebar-background)] to-transparent transition-opacity duration-150 ${
             agentScrollEdges.top ? 'opacity-100' : 'opacity-0'
           }`}
         />
         <div
           data-skin-sidebar-scroll-fade="true"
-          className={`pointer-events-none absolute inset-x-0 top-[68px] z-10 h-3 bg-gradient-to-b from-surface-raised to-transparent transition-opacity duration-150 ${
+          className={`pointer-events-none absolute inset-x-0 top-[68px] z-10 h-3 bg-gradient-to-b from-[var(--sidebar-background)] to-transparent transition-opacity duration-150 ${
             agentScrollEdges.top ? 'opacity-40' : 'opacity-0'
           }`}
         />
@@ -914,14 +914,14 @@ const Sidebar: React.FC<SidebarProps> = ({
                   : 'cursor-not-allowed bg-gray-200 text-gray-400 dark:bg-gray-700 dark:text-gray-500'
               }`}
             >
-              <TrashIcon className="h-3.5 w-3.5" />
+              <TrashIcon className="h-4 w-4" />
               {i18nService.t('batchDelete')} ({selectedKeys.size})
             </button>
           </div>
         </div>
       ) : (
         <div className="shrink-0 pb-4 pt-2 transition-[padding-top] duration-200 ease-out">
-          <div className="flex items-center pl-5 pr-2 pt-1">
+          <div className="flex items-center px-5 pt-1">
             {!hideLogin && (
               <div className="relative min-w-0 flex-1">
                 {isLoggedIn && userInfo && (
@@ -935,8 +935,8 @@ const Sidebar: React.FC<SidebarProps> = ({
                     >
                       <WebpLogo
                         iconUrl={logoUrl}
-                        className="rounded-lg"
-                        style={{ width: 32, height: 32, objectFit: 'contain' }}
+                        className="rounded-full"
+                        style={{ width: 32, height: 32, objectFit: 'cover' }}
                       />
                       <div className="min-w-0 flex-1">
                         <div className="truncate text-[13px] font-normal leading-[18px] text-[#181818] dark:text-foreground">
@@ -971,7 +971,7 @@ const Sidebar: React.FC<SidebarProps> = ({
                                     fontFamily:
                                       'PingFang SC, -apple-system, BlinkMacSystemFont, sans-serif',
                                     fontSize: '16px',
-                                    fontWeight: 500,
+                                    fontWeight: 400,
                                     lineHeight: '22px',
                                   }}
                                 >
@@ -1058,7 +1058,7 @@ const Sidebar: React.FC<SidebarProps> = ({
                                 fontFamily:
                                   'PingFang SC, -apple-system, BlinkMacSystemFont, sans-serif',
                                 fontSize: '12px',
-                                fontWeight: 600,
+                                fontWeight: 400,
                                 lineHeight: '20px',
                               }}
                             >
@@ -1070,7 +1070,7 @@ const Sidebar: React.FC<SidebarProps> = ({
                                 fontFamily:
                                   'DIN Alternate, PingFang SC, -apple-system, BlinkMacSystemFont, sans-serif',
                                 fontSize: '30px',
-                                fontWeight: 700,
+                                fontWeight: 400,
                                 lineHeight: '1',
                               }}
                             >
@@ -1124,8 +1124,8 @@ const Sidebar: React.FC<SidebarProps> = ({
                 aria-label={i18nService.t('settings')}
               >
                 <i
-                  className="iconfont icon-Nw_icon_jinengguanli h-5 w-5 shrink-0"
-                  style={{ color: '#6B6B6B', fontSize: 20, lineHeight: 1 }}
+                  className="iconfont icon-Nw_icon_jinengguanli h-4 w-4 shrink-0"
+                  style={{ color: '#6B6B6B', fontSize: 16, lineHeight: 1 }}
                   aria-hidden="true"
                 />
               </button>
@@ -1148,9 +1148,9 @@ const Sidebar: React.FC<SidebarProps> = ({
         >
           <div className="flex items-center gap-3 px-5 py-4">
             <div className="p-2 rounded-full bg-red-100 dark:bg-red-900/30">
-              <ExclamationTriangleIcon className="h-5 w-5 text-red-600 dark:text-red-500" />
+              <ExclamationTriangleIcon className="h-4 w-4 text-red-600 dark:text-red-500" />
             </div>
-            <h2 className="text-base font-semibold text-foreground">
+            <h2 className="text-base font-normal text-foreground">
               {i18nService.t('batchDeleteConfirmTitle')}
             </h2>
           </div>
@@ -1171,13 +1171,13 @@ const Sidebar: React.FC<SidebarProps> = ({
                 });
                 setShowBatchDeleteConfirm(false);
               }}
-              className="px-4 py-2 text-sm font-medium rounded-lg text-secondary hover:bg-surface-raised transition-colors"
+              className="px-4 py-2 text-sm font-normal rounded-lg text-secondary hover:bg-surface-raised transition-colors"
             >
               {i18nService.t('cancel')}
             </button>
             <button
               onClick={handleBatchDelete}
-              className="px-4 py-2 text-sm font-medium rounded-lg bg-red-500 hover:bg-red-600 text-white transition-colors"
+              className="px-4 py-2 text-sm font-normal rounded-lg bg-red-500 hover:bg-red-600 text-white transition-colors"
             >
               {i18nService.t('batchDelete')} ({selectedKeys.size})
             </button>

@@ -8,7 +8,7 @@ import { i18nService } from '../../services/i18n';
 import AgentTreeNode from './AgentTreeNode';
 import type { AgentSidebarAgentNode } from './types';
 
-test('new-task icon inherits its button theme foreground like the overflow icon', () => {
+test.each([false, true])('employee selected=%s keeps hover-only appearance and theme-aware actions', (isSelected) => {
   const agent: AgentSidebarAgentNode = {
     id: 'test-agent',
     name: 'Test agent',
@@ -30,7 +30,7 @@ test('new-task icon inherits its button theme foreground like the overflow icon'
     store,
     children: React.createElement(AgentTreeNode, {
       agent,
-      isSelected: false,
+      isSelected,
       isBatchMode: false,
       batchAgentId: null,
       selectedKeys: new Set<string>(),
@@ -58,7 +58,13 @@ test('new-task icon inherits its button theme foreground like the overflow icon'
   expect(newTaskButton).toContain('text-foreground');
   expect(overflowButton).toContain('text-foreground');
   expect(icon).toContain('fill="currentColor"');
-  expect(icon).toContain('h-3 w-3');
+  expect(icon).toContain('h-4 w-4');
+  expect(overflowButton?.match(/<svg\b[^>]*>/)?.[0]).toContain('h-4 w-4');
+  expect(html).toContain('inline-block h-4 w-4');
   expect(icon).not.toContain('text-');
   expect(html).toContain('opacity-0 group-hover:opacity-100');
+  expect(html).toContain('sidebar-interactive-row');
+  expect(html).toContain('truncate font-normal text-[#191A1A]');
+  expect(html).not.toContain('font-medium');
+  expect(html).not.toContain('sidebar-navigation-item-selected');
 });

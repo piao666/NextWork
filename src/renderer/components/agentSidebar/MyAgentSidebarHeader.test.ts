@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { expect, test, vi } from 'vitest';
@@ -23,14 +26,14 @@ test.each([false, true])('task section keeps muted normal text and a six-pixel i
   expect(html).toContain('data-icon="icon-icon_xiala"');
 });
 
-test('the sticky section masks the ten-pixel gap without changing layout or blocking clicks', () => {
+test('the sticky section masks the six-pixel gap without changing layout or blocking clicks', () => {
   const css = readFileSync(path.resolve('src/renderer/index.css'), 'utf8');
   const mask = css.match(/\.agent-sidebar-section-mask::after,[\s\S]*?\}/)?.[0];
   expect(mask).toContain('position: absolute');
-  expect(mask).toContain('bottom: -10px');
-  expect(mask).toContain('height: 10px');
+  expect(mask).toContain('bottom: -6px');
+  expect(mask).toContain('height: 6px');
   expect(mask).toContain('pointer-events: none');
-  expect(mask).toContain('background-color: var(--lobster-surface-raised)');
+  expect(mask).toContain('background-color: var(--sidebar-background)');
   const skinCss = readFileSync(path.resolve('src/renderer/components/skin/skinPresentation.css'), 'utf8');
   expect(skinCss).toMatch(/\.agent-sidebar-section-mask::after,[^}]*background: var\(--sidebar-skin-background\)[^}]*fixed !important/);
 });
@@ -42,5 +45,11 @@ test('pinned tasks use the same sticky gap mask as my tasks', () => {
   expect(pinnedHeader).toContain('agent-sidebar-section-mask');
   expect(pinnedHeader).toContain('sticky top-0 z-30 h-[18px]');
 });
-import { readFileSync } from 'node:fs';
-import path from 'node:path';
+test('section headings and employee task lists each have a six-pixel gap', () => {
+  const tree = readFileSync(path.resolve('src/renderer/components/agentSidebar/MyAgentSidebarTree.tsx'), 'utf8');
+  const employee = readFileSync(path.resolve('src/renderer/components/agentSidebar/AgentTreeNode.tsx'), 'utf8');
+  expect(tree).toContain('className="w-full min-w-0 pt-[6px]"');
+  expect(employee).toContain('flex-col gap-0 pt-[6px]');
+  expect(tree).not.toContain('pt-[10px]');
+  expect(employee).not.toContain('pt-[10px]');
+});

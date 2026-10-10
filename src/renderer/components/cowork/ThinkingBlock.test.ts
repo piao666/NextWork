@@ -5,7 +5,7 @@ import { expect, test } from 'vitest';
 import { i18nService } from '../../services/i18n';
 import ThinkingBlock from './ThinkingBlock';
 
-test.each([true, false])('shows the thinking header only after streaming ends (%s)', (isStreaming) => {
+test.each([true, false])('keeps exactly one deep thinking header while streaming is %s', (isStreaming) => {
   const html = renderToStaticMarkup(React.createElement(ThinkingBlock, {
     message: {
       id: 'thinking-1',
@@ -16,14 +16,16 @@ test.each([true, false])('shows the thinking header only after streaming ends (%
     },
   }));
 
+  expect(html.split(i18nService.t('coworkActivityThoughtProcess'))).toHaveLength(2);
+  expect(html).not.toContain(i18nService.t('reasoning'));
+  expect(html).toContain('opacity-0 group-hover/thinking:opacity-100');
+  expect(html).toContain('group-focus-visible/thinking:opacity-100');
   if (isStreaming) {
     expect(html).toContain('分析内容');
-    expect(html).not.toContain(i18nService.t('reasoning'));
-    expect(html).not.toContain('icon-NW_icon_duihua_shendusikao');
-    expect(html).not.toContain('<button');
-    expect(html).not.toContain('<svg');
+    expect(html).toContain('text-[15px] leading-relaxed text-[#868686]');
+    expect(html).toContain('aria-expanded="true"');
   } else {
-    expect(html).toContain(`${i18nService.t('reasoning')}</span><svg`);
+    expect(html).toContain(`${i18nService.t('coworkActivityThoughtProcess')}</span><svg`);
     expect(html).toContain('aria-expanded="false"');
     expect(html).toContain('opacity-0 group-hover/thinking:opacity-100');
     expect(html).toContain('group-focus-visible/thinking:opacity-100');
@@ -32,14 +34,14 @@ test.each([true, false])('shows the thinking header only after streaming ends (%
   }
 });
 
-test('places the translation action beside the completed thinking heading', () => {
+test.each([true, false])('places translation beside the thinking heading while streaming is %s', (isStreaming) => {
   const html = renderToStaticMarkup(React.createElement(ThinkingBlock, {
     message: {
       id: 'thinking-completed',
       type: 'assistant',
       content: 'Thinking content',
       timestamp: 1,
-      metadata: { isThinking: true, isStreaming: false },
+      metadata: { isThinking: true, isStreaming },
     },
     action: React.createElement('button', null, i18nService.t('thinkingTranslate')),
   }));

@@ -307,10 +307,10 @@ import {
 } from './libs/agentEngine/directCoworkStream';
 import { recordGatewayConnectionEvent } from './libs/agentEngine/gatewayConnectionDiagnostics';
 import {
-  DIMENSION_LABEL,
   describeModelDimensionScore,
-  resolveDimensionForClassification,
+  DIMENSION_LABEL,
   type IntentDimension,
+  resolveDimensionForClassification,
 } from './libs/agentEngine/intentModelRouting';
 import {
   appendRoutingLedgerEntry,
@@ -361,6 +361,7 @@ import {
   setStoreGetter,
   updateServerModelMetadata,
 } from './libs/claudeSettings';
+import { trackConfigSync } from './libs/configSyncGate';
 import {
   clearCopilotTokenState,
   initCopilotTokenManager,
@@ -450,6 +451,7 @@ import {
   buildHtmlShareClientSourceKey,
 } from './libs/htmlShare/htmlShareSourceKey';
 import { getKeyfromAttribution, initializeKeyfromAttribution } from './libs/keyfromAttribution';
+import { migrateLegacyWorkingDirectories } from './libs/legacyWorkingDirectoriesMigration';
 import { LibraryThumbnailRenderer } from './libs/libraryThumbnailRenderer';
 import { LibraryThumbnailService } from './libs/libraryThumbnailService';
 import { isLikelyBlankThumbnailBitmap } from './libs/libraryThumbnailValidation';
@@ -486,7 +488,6 @@ import {
   DEFAULT_MANAGED_AGENT_ID,
   OpenClawChannelSessionSync,
 } from './libs/openclawChannelSessionSync';
-import { trackConfigSync } from './libs/configSyncGate';
 import { CONFIG_DELIVERY_FALLBACK_REASON_PREFIX, deliverOpenClawConfigToGateway, OpenClawConfigDeliveryMode } from './libs/openclawConfigDelivery';
 import {
   classifyAppConfigChange,
@@ -536,7 +537,6 @@ import {
   startOpenClawTokenProxy,
   stopOpenClawTokenProxy,
 } from './libs/openclawTokenProxy';
-import { migrateLegacyWorkingDirectories } from './libs/legacyWorkingDirectoriesMigration';
 import { migrateMainAgentWorkspace } from './libs/openclawWorkspaceMigration';
 import { resolveLegacyOpenClawWorkspacePath } from './libs/openclawWorkspacePathMigration';
 import { ensurePythonRuntimeReady } from './libs/pythonRuntime';
@@ -17324,7 +17324,7 @@ if (sessionAgentId !== 'main') {
             // 'hidden'（非 hiddenInset）才能用 setWindowButtonVisibility
             // 运行时按侧栏折叠状态隐藏/恢复红绿灯
             titleBarStyle: 'hidden' as const,
-            trafficLightPosition: { x: 12, y: 18 },
+            trafficLightPosition: { x: 20, y: 22 },
           }
         : isWindows
           ? {

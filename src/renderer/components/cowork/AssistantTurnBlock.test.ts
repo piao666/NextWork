@@ -7,7 +7,7 @@ import type { CoworkMessage } from '../../types/cowork';
 import AssistantTurnBlock, { ActivityIndicator } from './AssistantTurnBlock';
 import type { ConversationTurn } from './messageDisplayUtils';
 
-test.each(['', '正在分析问题'])('hides the thinking header during streaming with content %j', (content) => {
+test.each(['', '正在分析问题'])('keeps a single deep thinking header when streaming content exists (%j)', (content) => {
   const turn: ConversationTurn = {
     id: 'turn-thinking',
     userMessage: null,
@@ -29,9 +29,12 @@ test.each(['', '正在分析问题'])('hides the thinking header during streamin
   }));
 
   expect(html).not.toContain(i18nService.t('reasoning'));
-  expect(html).not.toContain('icon-NW_icon_duihua_shendusikao');
-  expect(html).not.toContain('group-hover/thinking:opacity-100');
-  if (content) expect(html).toContain(content);
+  expect(html.split(i18nService.t('coworkActivityThoughtProcess'))).toHaveLength(content ? 2 : 1);
+  if (content) {
+    expect(html).toContain('icon-NW_icon_duihua_shendusikao');
+    expect(html).toContain('group-hover/thinking:opacity-100');
+    expect(html).toContain(content);
+  }
 });
 
 test('renders translation once in the completed thinking title row', () => {
@@ -52,7 +55,7 @@ test('renders translation once in the completed thinking title row', () => {
 
   const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, { turn }));
 
-  expect(html).toContain(`${i18nService.t('reasoning')}</span><svg`);
+  expect(html).toContain(`${i18nService.t('coworkActivityThoughtProcess')}</span><svg`);
   expect(html).toContain('</button><div class="ml-auto flex shrink-0 items-center"><button');
   expect(html.split(i18nService.t('thinkingTranslate'))).toHaveLength(2);
   expect(html).not.toContain('class="flex items-center justify-end"');

@@ -22,6 +22,8 @@ test('renders a truthful current runtime stage without elapsed time', () => {
   }));
 
   expect(html).toContain('正在等待模型响应');
+  expect(html).toContain('text-[15px] text-[#868686]');
+  expect(html).not.toContain('shimmer-text');
   expect(html).not.toContain('5s');
   expect(html).not.toContain('tabular-nums');
   expect(html).toContain('data-runtime-activity-timeline="true"');

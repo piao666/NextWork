@@ -160,7 +160,7 @@ const PendingActivityStatus: React.FC<{ label: string }> = ({ label }) => (
       className="activity-indicator-dot ml-1 h-2 w-2 shrink-0 rounded-full bg-primary"
       aria-hidden="true"
     />
-    <span className="min-w-0 flex-1 truncate text-sm text-secondary">
+    <span className="min-w-0 flex-1 truncate text-[15px] text-[#868686]">
       {label}
     </span>
   </div>
@@ -180,7 +180,7 @@ const CommentaryBlock: React.FC<{
   if (!content.trim()) return null;
   return (
     <div
-      className="py-1 text-sm leading-6 text-foreground/90"
+      className="py-1 text-[15px] leading-6 text-[#868686]"
       data-commentary-block
       aria-label={i18nService.t('coworkCommentary')}
     >
@@ -525,7 +525,7 @@ const AssistantTurnHeader: React.FC<{
             disabled={!canToggleProcess}
             aria-expanded={canToggleProcess ? !isProcessCollapsed : undefined}
             aria-label={canToggleProcess ? i18nService.t('coworkTurnToggleProcess') : undefined}
-            className={`group/process-heading flex min-w-0 items-center gap-1 text-[15px] leading-[24px] text-[#868686] ${
+            className={`group/process-heading flex min-w-0 items-center gap-1 text-[15px] leading-[24px] text-[#868686] hover:text-foreground transition-colors ${
               canToggleProcess ? '' : 'cursor-default'
             }`}
           >

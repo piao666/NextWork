@@ -104,23 +104,23 @@ const ActivityGroupBlock: React.FC<{
     <div className="py-1">
       <button
         onClick={handleToggle}
-        className="flex max-w-full items-center gap-1.5 text-left group/activity-heading"
+        className="flex max-w-full items-center gap-1.5 text-left text-[15px] font-[400] leading-6 text-[#868686] hover:text-foreground transition-colors group/activity-heading"
         aria-expanded={isExpanded}
       >
           {isThoughtGroup ? (
           <i
-            className="iconfont icon-NW_icon_duihua_shendusikao flex-shrink-0 text-secondary group-hover:text-foreground transition-colors"
-            style={{ fontSize: 14, lineHeight: 1 }}
+            className="iconfont icon-NW_icon_duihua_shendusikao inline-flex h-4 w-4 shrink-0 items-center justify-center"
+            style={{ fontSize: 16, lineHeight: 1 }}
             aria-hidden="true"
           />
         ) : statusIcon && (
           <i
-            className={`iconfont ${statusIcon} flex-shrink-0 text-[16px] text-secondary`}
+            className={`iconfont ${statusIcon} inline-flex h-4 w-4 shrink-0 items-center justify-center text-[16px]`}
             style={{ lineHeight: 1 }}
             aria-hidden="true"
           />
         )}
-        <span className="min-w-0 truncate text-[15px] text-[#868686]">
+        <span className="min-w-0 truncate">
           {headerLabel}
         </span>
         {!showLiveAction && diffStats && (
@@ -135,7 +135,7 @@ const ActivityGroupBlock: React.FC<{
           </span>
         )}
         <ChevronRightIcon
-          className={`h-3 w-3 text-[#868686] flex-shrink-0 opacity-0 group-hover/activity-heading:opacity-100 group-focus-visible/activity-heading:opacity-100 transition-[transform,opacity] duration-200 ${
+          className={`h-3 w-3 flex-shrink-0 opacity-0 group-hover/activity-heading:opacity-100 group-focus-visible/activity-heading:opacity-100 transition-[transform,opacity] duration-200 ${
             isExpanded ? 'rotate-90' : ''
           }`}
         />

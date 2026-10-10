@@ -2600,7 +2600,8 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
                 type="text"
                 value={editedName}
                 onChange={(e) => setEditedName(e.target.value)}
-                className="w-full px-4 py-2 pr-16 h-10 text-[14px] rounded-lg focus:outline-none focus:ring-2 focus:ring-primary placeholder-muted bg-surface border-none text-foreground"
+                data-agent-form-field="true"
+                className="w-full px-4 py-2 pr-16 h-10 text-[14px] rounded-lg focus:outline-none focus:ring-2 focus:ring-primary placeholder-muted bg-surface border border-border text-foreground"
                 placeholder="请输入数字员工名称"
                 maxLength={20}
               />
@@ -2620,7 +2621,8 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
                 value={editedDescription}
                 onChange={(e) => setEditedDescription(e.target.value)}
                 rows={2}
-                className="w-full px-4 py-2 pb-8 pr-16 text-[14px] rounded-lg focus:outline-none focus:ring-2 focus:ring-primary resize-none placeholder-muted bg-surface border-none text-foreground"
+                data-agent-form-field="true"
+                className="w-full px-4 py-2 pb-8 pr-16 text-[14px] rounded-lg focus:outline-none focus:ring-2 focus:ring-primary resize-none placeholder-muted bg-surface border border-border text-foreground"
                 placeholder="请输入数字员工描述"
                 maxLength={100}
               />
@@ -2641,7 +2643,8 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
               <button
                 type="button"
                 onClick={() => setIsModelDropdownOpen(!isModelDropdownOpen)}
-                className="w-full px-4 py-2 h-10 text-[14px] rounded-lg focus:outline-none focus:ring-2 focus:ring-primary cursor-pointer flex items-center justify-between bg-surface border-none"
+                data-agent-form-field="true"
+                className="w-full px-4 py-2 h-10 text-[14px] rounded-lg focus:outline-none focus:ring-2 focus:ring-primary cursor-pointer flex items-center justify-between bg-surface border border-border"
               >
                 <span className="text-foreground">
                   {selectedModelLabel}
@@ -2697,7 +2700,8 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
                 onClick={() => {
                   setShowFolderMenu(!showFolderMenu);
                 }}
-                className="px-4 py-2 text-[14px] rounded-lg focus:outline-none cursor-pointer flex items-center bg-surface border-none"
+                data-agent-form-field="true"
+                className="px-4 py-2 text-[14px] rounded-lg focus:outline-none cursor-pointer flex items-center bg-surface border border-border"
               >
                 <FolderIcon className="h-4 w-4 shrink-0" />
                 <span className="min-w-0 truncate pl-4 pr-6 text-foreground">
@@ -2814,7 +2818,8 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
                 <textarea
                   value={editedSystemPrompt}
                   onChange={(e) => setEditedSystemPrompt(e.target.value)}
-                  className="w-full px-4 py-3 pb-10 text-[14px] rounded-lg focus:outline-none focus:ring-2 focus:ring-primary resize-none bg-surface border-none text-foreground"
+                  data-agent-form-field="true"
+                  className="w-full px-4 py-3 pb-10 text-[14px] rounded-lg focus:outline-none focus:ring-2 focus:ring-primary resize-none bg-surface border border-border text-foreground"
                   placeholder="请输入系统提示词"
                   maxLength={10000}
                   style={{ height: '305px' }}
@@ -2828,7 +2833,8 @@ const AgentDetailPanel: React.FC<AgentDetailPanelProps> = ({ agent, onSwitchAgen
                 <textarea
                   value={editedIdentity}
                   onChange={(e) => setEditedIdentity(e.target.value)}
-                  className="w-full px-4 py-3 pb-10 text-[14px] rounded-lg focus:outline-none focus:ring-2 focus:ring-primary resize-none bg-surface border-none text-foreground"
+                  data-agent-form-field="true"
+                  className="w-full px-4 py-3 pb-10 text-[14px] rounded-lg focus:outline-none focus:ring-2 focus:ring-primary resize-none bg-surface border border-border text-foreground"
                   placeholder="请输入员工身份描述"
                   style={{ height: '305px' }}
                   maxLength={10000}

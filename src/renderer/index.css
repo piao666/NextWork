@@ -138,7 +138,7 @@ blockquote {
 }
 
 .artifact-preview-card-row:hover {
-  background-color: var(--lobster-border);
+  background-color: #E6E6E6;
 }
 
 .dark .artifact-preview-card-row:hover {
@@ -366,23 +366,49 @@ body {
   display: none;
 }
 
+[data-skin-sidebar],
+[data-skin-app-titlebar-sidebar] {
+  --sidebar-background: var(--lobster-surface-raised);
+  --sidebar-row-hover: color-mix(in srgb, var(--lobster-foreground) 8%, transparent);
+  --sidebar-row-selected: var(--lobster-primary-muted);
+}
+
+html:where([data-theme="classic-light"]):not(.dark)
+  :is([data-skin-sidebar], [data-skin-app-titlebar-sidebar]):not(:where([data-skin-active="true"] *)) {
+  --sidebar-background: #F3F4F6;
+  --sidebar-row-hover: rgba(225, 227, 232, 0.5);
+  --sidebar-row-selected: #E1E3E8;
+}
+
 .agent-sidebar-row-box {
   box-sizing: border-box;
-  margin-left: 6px;
-  margin-right: 6px;
-  width: calc(100% - 12px);
+  width: 100%;
+}
+
+.sidebar-interactive-row:hover {
+  background-color: var(--sidebar-row-hover);
+}
+
+.sidebar-navigation-item {
+  font-weight: 400;
+}
+
+.sidebar-navigation-item-selected,
+.sidebar-navigation-item-selected:hover {
+  background-color: var(--sidebar-row-selected);
+  font-weight: 600;
 }
 
 .agent-sidebar-section-mask::after,
 .agent-sidebar-sticky-mask::after {
   position: absolute;
   right: 0;
-  bottom: -10px;
+  bottom: -6px;
   left: 0;
-  height: 10px;
+  height: 6px;
   pointer-events: none;
   content: '';
-  background-color: var(--lobster-surface-raised);
+  background-color: var(--sidebar-background);
 }
 
 .dreaming-scene-star {
@@ -792,6 +818,8 @@ body.model-dropdown-open .draggable {
 }
 
 .sidebar-action-btn-icon {
+  width: 16px;
+  height: 16px;
   font-size: 16px;
 }
 
@@ -818,9 +846,9 @@ body.model-dropdown-open .draggable {
 
 /* Sidebar 用户菜单弹窗内：复制图标 14px → 12px（其余属性继承基础类） */
 .iconfont.copy-button-icon.sidebar-copy-btn-sm {
-  width: 12px;
-  height: 12px;
-  font-size: 12px;
+  width: 16px;
+  height: 16px;
+  font-size: 16px;
 }
 
 .copy-tooltip {
