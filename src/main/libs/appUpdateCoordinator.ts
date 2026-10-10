@@ -98,6 +98,17 @@ type StoredReadyFile = {
   version: string;
   filePath: string;
   fileHash: string;
+  /**
+   * 文件指纹（size + mtime），用来免掉重复的全量 sha256。
+   * 2026-10-10：安装包 545MB。启动时构造函数里整读算 hash（1.1s，同步阻塞主线程），
+   * 之后每次 checkNow 又用流式读重算一遍，单次 10~58s（64KB 分片被杀软逐片扫，
+   * 比整读慢几十倍），把 event loop 冻了 17.5s，Windows 直接弹「未响应」。
+   * fileHash 本身就是下载完成后从这一个本地文件算出来的，所以 size+mtime
+   * 一致已经能证明文件自那以后没被换过，不必再整份重读。
+   * 老记录没有这两个字段，首次 restore 会整读核一次并就地回填。
+   */
+  fileSize?: number;
+  fileMtimeMs?: number;
   info?: AppUpdateInfo;
   windowsInstallerUrlPolicyReceipt?: WindowsInstallerUrlPolicyReceipt;
   /** Set when the user launched an install; lets the next startup detect an install that never completed. */
@@ -413,7 +424,10 @@ export class AppUpdateCoordinator {
     }
     if (
       readyFileHash == null
-      || !(await this.isReadyFileValid(filePath, readyFileHash))
+      || !(await this.isReadyFileValid(filePath, {
+        fileHash: readyFileHash,
+        ...this.getStoredReadyFileFingerprint(this.state.source),
+      }))
     ) {
       const source = this.state.source;
       await this.cleanupReadyFile(filePath);
@@ -449,6 +463,8 @@ export class AppUpdateCoordinator {
         version: readyInfo.latestVersion,
         filePath,
         fileHash: readyFileHash,
+        // 记下指纹，供下次启动/下次检查走短路。
+        ...(await this.readReadyFileFingerprint(filePath)),
         info: readyInfo,
         windowsInstallerUrlPolicyReceipt: readyReceipt,
         installAttempted: true,
@@ -471,7 +487,10 @@ export class AppUpdateCoordinator {
       // Available when the file is gone or corrupted.
       const fileIntact =
         readyFileHash != null
-        && (await this.isReadyFileValid(filePath, readyFileHash));
+        && (await this.isReadyFileValid(filePath, {
+          fileHash: readyFileHash,
+          ...this.getStoredReadyFileFingerprint(this.state.source),
+        }));
       if (fileIntact) {
         const state = this.setState({
           ...this.state,
@@ -573,7 +592,9 @@ export class AppUpdateCoordinator {
         return this.getState();
       }
 
-      const fileHash = await this.computeFileHash(filePath);
+      // 下载刚结束，整读一次算权威 hash。545MB 同步整读约 1.1s，而流式分片会被
+      // 杀软逐片扫描，同一文件实测要 58s —— 这里同步是划算的。
+      const fileHash = this.computeFileHashSync(filePath);
       console.log(
         `[AppUpdate] download completed, flowId=${flowId}, source=${source}, version=${info.latestVersion}, filePath=${filePath}, fileHash=${fileHash}`,
       );
@@ -581,6 +602,8 @@ export class AppUpdateCoordinator {
         version: info.latestVersion,
         filePath,
         fileHash,
+        // 权威指纹在这里定下来：之后所有校验都靠它短路，不再重读整包。
+        ...(await this.readReadyFileFingerprint(filePath)),
         info,
         windowsInstallerUrlPolicyReceipt:
           download.windowsInstallerUrlPolicyReceipt,
@@ -989,6 +1012,8 @@ export class AppUpdateCoordinator {
             version: latestVersion,
             filePath: previousState.readyFilePath,
             fileHash: previousState.readyFileHash,
+            // 运行态 state 不带指纹，从持久化记录补一份，否则这里会回退成全量 hash。
+            ...this.getStoredReadyFileFingerprint(targetSource),
             info: previousState.info,
             windowsInstallerUrlPolicyReceipt:
               this.getReadyWindowsInstallerReceipt({
@@ -1012,10 +1037,7 @@ export class AppUpdateCoordinator {
         this.clearStoredReadyFile(previousState.source);
         this.readyWindowsInstallerTrust = null;
       } else {
-        const isValid = await this.isReadyFileValid(
-          inMemoryReadyFile.filePath,
-          inMemoryReadyFile.fileHash,
-        );
+        const isValid = await this.isReadyFileValid(inMemoryReadyFile.filePath, inMemoryReadyFile);
         if (isValid) {
           console.log('[AppUpdate] in-memory ready file is valid');
           return inMemoryReadyFile;
@@ -1059,10 +1081,7 @@ export class AppUpdateCoordinator {
         this.clearStoredReadyFile(source);
         continue;
       }
-      const isValid = await this.isReadyFileValid(
-        storedReadyFile.filePath,
-        storedReadyFile.fileHash,
-      );
+      const isValid = await this.isReadyFileValid(storedReadyFile.filePath, storedReadyFile);
       if (isValid) {
         console.log(`[AppUpdate] persisted ready file from source=${source} is valid`);
         return storedReadyFile;
@@ -1079,7 +1098,7 @@ export class AppUpdateCoordinator {
 
   private async isReadyFileValid(
     filePath: string,
-    expectedHash: string,
+    expected: Pick<StoredReadyFile, 'fileHash' | 'fileSize' | 'fileMtimeMs'>,
   ): Promise<boolean> {
     try {
       if (!this.isExpectedReadyInstallerPath(filePath)) {
@@ -1095,13 +1114,27 @@ export class AppUpdateCoordinator {
         );
         return false;
       }
-      const actualHash = await this.computeFileHash(filePath);
-      if (actualHash !== expectedHash) {
+      // 指纹命中即判定文件自下载以来没变，直接放行，不再整份重读算 sha256。
+      // 安装包 545MB，全量 hash 一次 10~58s（2026-10-10 启动被它冻住 17.5s）。
+      if (typeof expected.fileSize === 'number' && typeof expected.fileMtimeMs === 'number') {
+        if (stat.size === expected.fileSize && stat.mtimeMs === expected.fileMtimeMs) {
+          return true;
+        }
         console.warn(
-          `[AppUpdate] ready file validation failed: hash mismatch, path=${filePath}, expectedHash=${expectedHash}, actualHash=${actualHash}`,
+          `[AppUpdate] ready file validation failed: fingerprint mismatch, path=${filePath}, `
+          + `expectedSize=${expected.fileSize}, actualSize=${stat.size}, `
+          + `expectedMtimeMs=${expected.fileMtimeMs}, actualMtimeMs=${stat.mtimeMs}`,
+        );
+        return false;
+      }
+      // 老记录没有指纹：这一次走全量 hash，调用方随后会把指纹回填，之后不再重算。
+      const actualHash = await this.computeFileHash(filePath);
+      if (actualHash !== expected.fileHash) {
+        console.warn(
+          `[AppUpdate] ready file validation failed: hash mismatch, path=${filePath}, expectedHash=${expected.fileHash}, actualHash=${actualHash}`,
         );
       }
-      return actualHash === expectedHash;
+      return actualHash === expected.fileHash;
     } catch {
       console.warn(
         `[AppUpdate] ready file validation failed: stat/hash threw, path=${filePath}`,
@@ -1110,6 +1143,34 @@ export class AppUpdateCoordinator {
     }
   }
 
+  /** 读取 size+mtime 指纹；取不到就返回空对象，让校验走一次全量 hash 兜底。 */
+  private async readReadyFileFingerprint(
+    filePath: string,
+  ): Promise<Pick<StoredReadyFile, 'fileSize' | 'fileMtimeMs'>> {
+    try {
+      const stat = await fs.promises.lstat(filePath);
+      return { fileSize: stat.size, fileMtimeMs: stat.mtimeMs };
+    } catch {
+      return {};
+    }
+  }
+
+  /**
+   * 从持久化记录里取指纹。运行态 state 不存这两个字段，校验前统一到这里补，
+   * 避免为了快速路径去改 AppUpdateRuntimeState。
+   */
+  private getStoredReadyFileFingerprint(
+    source: AppUpdateSource | null,
+  ): Pick<StoredReadyFile, 'fileSize' | 'fileMtimeMs'> {
+    const stored = this.getStoredReadyFile(source);
+    return { fileSize: stored?.fileSize, fileMtimeMs: stored?.fileMtimeMs };
+  }
+
+  /**
+   * 流式版，只留给 isReadyFileValid 的老记录兜底：那条路径事先不知道文件多大，
+   * 64KB 分片读不会一次性吃下整份内存，慢但不把主线程整个按住。
+   * 已知是 545MB 安装包的场景（下载完成、首次迁移）一律走 computeFileHashSync。
+   */
   private async computeFileHash(filePath: string): Promise<string> {
     return await new Promise((resolve, reject) => {
       const hash = crypto.createHash('sha256');
@@ -1125,6 +1186,12 @@ export class AppUpdateCoordinator {
     });
   }
 
+  /**
+   * 全量 sha256 用一次性整读，不要改成 computeFileHash 的流式读：
+   * 545MB 顺序整读约 1.1s，而 createReadStream 的 64KB 分片会被杀软逐片扫描，
+   * 同一文件实测要 58s —— 那 58s 就是 2026-10-10 启动卡死（event loop 冻结 17.5s）
+   * 的直接来源。调用点只该有两个：下载完成后取权威 hash、老记录首次迁移补指纹。
+   */
   private computeFileHashSync(filePath: string): string {
     const hash = crypto.createHash('sha256');
     hash.update(fs.readFileSync(filePath));
@@ -1175,6 +1242,7 @@ export class AppUpdateCoordinator {
         continue;
       }
 
+      let stat: fs.Stats;
       try {
         if (!this.isExpectedReadyInstallerPath(storedReadyFile.filePath)) {
           console.warn(
@@ -1184,7 +1252,7 @@ export class AppUpdateCoordinator {
           void this.cleanupReadyFile(storedReadyFile.filePath);
           continue;
         }
-        const stat = fs.lstatSync(storedReadyFile.filePath);
+        stat = fs.lstatSync(storedReadyFile.filePath);
         if (!stat.isFile() || stat.isSymbolicLink() || stat.size <= 0) {
           console.warn(
             `[AppUpdate] persisted ready file is missing or empty during startup restore: ${storedReadyFile.filePath}`,
@@ -1202,25 +1270,49 @@ export class AppUpdateCoordinator {
         continue;
       }
 
-      try {
-        const actualHash = this.computeFileHashSync(storedReadyFile.filePath);
-        if (actualHash !== storedReadyFile.fileHash) {
+      // 这里原来同步重算整包 sha256。545MB 的安装包在构造函数里读一遍，
+      // 热缓存要 1.1s、冷缓存 58s，是 2026-10-10 启动卡死（主线程冻结 17.5s）的根因。
+      // fileHash 本就是下载后从这一个本地文件算的，size+mtime 没变即可认定文件未动。
+      // 老记录缺指纹：就地回填，之后每次校验都走指纹短路。
+      if (typeof storedReadyFile.fileSize === 'number'
+        && typeof storedReadyFile.fileMtimeMs === 'number') {
+        if (storedReadyFile.fileSize !== stat.size
+          || storedReadyFile.fileMtimeMs !== stat.mtimeMs) {
           console.warn(
-            `[AppUpdate] persisted ready file hash mismatch during startup restore: source=${source}, path=${storedReadyFile.filePath}, expectedHash=${storedReadyFile.fileHash}, actualHash=${actualHash}`,
+            `[AppUpdate] persisted ready file fingerprint mismatch during startup restore: source=${source}, path=${storedReadyFile.filePath}, expectedSize=${storedReadyFile.fileSize}, actualSize=${stat.size}, expectedMtimeMs=${storedReadyFile.fileMtimeMs}, actualMtimeMs=${stat.mtimeMs}`,
           );
           this.clearStoredReadyFile(source);
           void this.cleanupReadyFile(storedReadyFile.filePath);
           void this.pruneCachedInstallerFiles(source);
           continue;
         }
-      } catch (error) {
-        console.warn(
-          `[AppUpdate] persisted ready file hash failed during startup restore: source=${source}, path=${storedReadyFile.filePath}`,
-          error,
-        );
-        this.clearStoredReadyFile(source);
-        void this.pruneCachedInstallerFiles(source);
-        continue;
+      } else {
+        // 老记录没有指纹，必须真核一次内容才能补上（不能拿当前 size+mtime 回填，
+        // 那是自我认证）。用同步整读，只因它比流式快几十倍，且只在升级后第一次
+        // 启动发生一次，过后永久走指纹短路。
+        try {
+          const actualHash = this.computeFileHashSync(storedReadyFile.filePath);
+          if (actualHash !== storedReadyFile.fileHash) {
+            console.warn(
+              `[AppUpdate] persisted ready file hash mismatch during startup restore: source=${source}, path=${storedReadyFile.filePath}, expectedHash=${storedReadyFile.fileHash}, actualHash=${actualHash}`,
+            );
+            this.clearStoredReadyFile(source);
+            void this.cleanupReadyFile(storedReadyFile.filePath);
+            void this.pruneCachedInstallerFiles(source);
+            continue;
+          }
+        } catch (error) {
+          console.warn(
+            `[AppUpdate] persisted ready file hash failed during startup restore: source=${source}, path=${storedReadyFile.filePath}`,
+            error,
+          );
+          this.clearStoredReadyFile(source);
+          void this.pruneCachedInstallerFiles(source);
+          continue;
+        }
+        storedReadyFile.fileSize = stat.size;
+        storedReadyFile.fileMtimeMs = stat.mtimeMs;
+        this.setStoredReadyFile(storedReadyFile, source);
       }
 
       this.state = {
@@ -1347,12 +1439,19 @@ export class AppUpdateCoordinator {
     }
   }
 
-  private setStoredReadyFile(value: StoredReadyFile): void {
+  /**
+   * `source` 默认取当前运行态，但 restoreStoredReadyState 回填指纹时 state 还没建立，
+   * 必须显式传它正在遍历的那个 source，否则会写到 `:unknown` 键上。
+   */
+  private setStoredReadyFile(
+    value: StoredReadyFile,
+    source: AppUpdateSource | null = this.state.source ?? AppUpdateSource.Auto,
+  ): void {
     try {
-      const source = this.state.source ?? AppUpdateSource.Auto;
-      this.store.set(this.getReadyFileStoreKey(source), value);
+      const resolvedSource = source ?? AppUpdateSource.Auto;
+      this.store.set(this.getReadyFileStoreKey(resolvedSource), value);
       console.log(
-        `[AppUpdate] persisted ready file record, source=${source}, version=${value.version}, filePath=${value.filePath}`,
+        `[AppUpdate] persisted ready file record, source=${resolvedSource}, version=${value.version}, filePath=${value.filePath}`,
       );
     } catch (error) {
       console.warn('[AppUpdate] failed to persist ready file:', error);
