@@ -84,24 +84,27 @@ const buildMediaSelection = (input: {
 };
 
 /**
- * auto 模式（文本模型开关 ON）的媒体模型自主选择：纯服务端默认驱动，
- * 不看手选记忆。返回 undefined = 没有任何默认可填（调用方保持现状不动 selection）。
+ * 2026-10-10 用户拍板：**auto 档只管常规对话模型，不碰图片/视频模型。**
+ *
+ * 原先这里有个 `buildAutoMediaSelection`，配合组件的 `autoModelMode` prop，
+ * 让 auto 档用平台默认图/视频模型覆盖 selection、并把列表禁掉（2026-09-16 的
+ * 设计）。用户否掉了这条联动 —— 他在 auto 档打开媒体模型列表，发现模型全点不了。
+ *
+ * 现在媒体选择只有一条来源（下方 `resolveStoredMediaSelection`：手选记忆 →
+ * 服务端默认），与文本模型在不在 auto 无关。**别再按 auto 档去覆盖 selection
+ * 或禁选列表** —— 那两件事都属于"文本模型的档位"，不该管媒体模型。
  */
-const buildAutoMediaSelection = (
-  imageModels: MediaModel[],
-  videoModels: MediaModel[],
-): MediaGenerationSelection | undefined => buildMediaSelection({ imageModels, videoModels });
 
 /**
- * 非 auto 档的媒体选择来源：**localStore 手选记忆 → 服务端默认**。
+ * 媒体选择的来源：**localStore 手选记忆 → 服务端默认**。
  *
  * 手选记忆里的那一侧必须仍然出现在服务端列表里才算数，缺的那一侧由
  * buildMediaSelection 用服务端默认补齐；一条有效记忆都没有时直接退回服务端
  * 默认图模型（isDefaultImage → qwen 兜底链），并把它写进手选记忆。
  * 返回 undefined = 两侧都没有可填来源（列表空 / 未登录）。
  *
- * 抽出来是因为有**两个**入口都要用它：打开弹层时的 fetchModels，以及
- * auto 档切回手选档时的回填 effect（2026-10-09 现场，见下方那条 effect）。
+ * 抽出来是因为有**两个**入口都要用它：打开弹层时的 fetchModels，以及下方的
+ * 回填 effect（2026-10-09 现场，见那条 effect）。
  */
 const resolveStoredMediaSelection = async (
   imageModels: MediaModel[],
@@ -835,10 +838,6 @@ interface MediaModelPickerProps {
   onOpenChange?: (open: boolean) => void;
   /** 作为"＋"菜单内子菜单项渲染（菜单行 + 右侧弹出下拉） */
   menuEntry?: boolean;
-  /** auto 模式（文本模型开关 ON）：媒体模型自主选择——用平台默认
-   * 图/视频模型填充 selection，不写手选记忆（localStore），列表禁选；
-   * OFF 时恢复现有手选行为。 */
-  autoModelMode?: boolean;
   /** 首页同时展示独立的图片生成、视频生成入口。 */
   splitTriggers?: boolean;
 }
@@ -847,7 +846,6 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
   draftKey,
   disabled,
   menuEntry = false,
-  autoModelMode = false,
   splitTriggers = false,
   onOpenChange,
 }) => {
@@ -900,7 +898,7 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
         video: videoModels,
       }));
       const currentSelection = selectionRef.current;
-      if (!autoModelMode && (!currentSelection || currentSelection.mode === 'none')) {
+      if (!currentSelection || currentSelection.mode === 'none') {
         // 手选记忆 → 服务端默认，口径与下面那条回填 effect 完全一致（同一个函数）。
         const selection = await resolveStoredMediaSelection(imageModels, videoModels);
         if (selection) {
@@ -916,7 +914,7 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
     } finally {
       setIsLoading(false);
     }
-  }, [autoModelMode, dispatch, draftKey, mediaModels.image.length, mediaModels.video.length]);
+  }, [dispatch, draftKey, mediaModels.image.length, mediaModels.video.length]);
 
   useEffect(() => {
     if (isOpen && isLoggedIn) {
@@ -983,43 +981,9 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
     return () => document.removeEventListener('keydown', handleEscape);
   }, [isOpen]);
 
-  // auto 模式媒体模型自主选择（2026-09-16）：ON = 用平台默认图/视频模型
-  // 覆盖 selection（绝不写 localStore——手选记忆原样保留，拨回 OFF 即恢复）；
-  // OFF = 若当前 selection 仍是 auto 覆盖值（ON 期间禁选不可能被改动）重置为
-  // mode:'none'，让上方 localStore 恢复 effect 接管（没有记忆就等价"从未选过"）。
-  // 模型列表未拉到（未登录/加载中）时不动 selection。
-  const lastAutoSelectionRef = useRef<MediaGenerationSelection | null>(null);
-  useEffect(() => {
-    if (autoModelMode) {
-      const auto = buildAutoMediaSelection(mediaModels.image, mediaModels.video);
-      if (auto) {
-        lastAutoSelectionRef.current = auto;
-        const current = selectionRef.current;
-        const unchanged = current
-          && current.mode === auto.mode
-          && current.modelId === auto.modelId
-          && current.imageModelId === auto.imageModelId
-          && current.videoModelId === auto.videoModelId;
-        if (!unchanged) {
-          dispatch(setMediaSelection({ draftKey, selection: auto }));
-        }
-      }
-      return;
-    }
-    const lastAuto = lastAutoSelectionRef.current;
-    if (lastAuto) {
-      const current = selectionRef.current;
-      const stillAuto = current
-        && current.mode === lastAuto.mode
-        && current.modelId === lastAuto.modelId
-        && current.imageModelId === lastAuto.imageModelId
-        && current.videoModelId === lastAuto.videoModelId;
-      if (stillAuto) {
-        dispatch(setMediaSelection({ draftKey, selection: { mode: 'none' } }));
-      }
-      lastAutoSelectionRef.current = null;
-    }
-  }, [autoModelMode, draftKey, dispatch, mediaModels.image, mediaModels.video]);
+  // 2026-10-10 起这里没有「auto 档覆盖 selection」的 effect 了：auto 只管常规对话
+  // 模型，不碰图片/视频模型（原 2026-09-16 的 buildAutoMediaSelection + 列表禁选已删，
+  // 理由见文件上方那段）。媒体选择只由 fetchModels 与下面的回填 effect 决定。
 
   /**
    * 模型列表到位后，给"只带一侧"的媒体选择补上**服务端默认的另一侧**
@@ -1049,24 +1013,20 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
   }, [draftKey, dispatch, mediaModels.image, mediaModels.video, selection]);
 
   /**
-   * 非 auto 档的媒体选择回填（2026-10-09）。
+   * 媒体选择回填：selection 还是 `none` 时，用手选记忆 → 服务端默认补上。
    *
-   * 现场：用户在首页手选了 deepseek-v4-pro（文本模型离开 auto），随后说「生成一张
-   * 粉色大海的图片」——那一轮 mediaSelection 是空的，主进程据此注入
-   * [LobsterAI media generation - not selected]（明确要求"直接告诉用户本会话不能
-   * 用媒体生成"），模型照指令回答「本会话未启用媒体生成能力」；可界面上「图片模型」
-   * 明明勾着 qwen-image-2.0-pro。
+   * 现场（2026-10-09）：用户在首页手选了 deepseek-v4-pro，随后说「生成一张粉色大海
+   * 的图片」——那一轮 mediaSelection 是空的，主进程据此注入 [LobsterAI media
+   * generation - not selected]（明确要求"直接告诉用户本会话不能用媒体生成"），
+   * 模型照指令回答「本会话未启用媒体生成能力」；可界面上「图片模型」明明勾着
+   * qwen-image-2.0-pro。根因是回填只挂在 draftKey 上，切档不重跑，selection 永久
+   * 停在 none。
    *
-   * 根因：回填只挂在 draftKey 上。auto 档切回手选档时，上面那条 auto effect 会把仍是
-   * auto 覆盖值的 selection 重置成 {mode:'none'}（注释写着"让上方 localStore 恢复
-   * effect 接管"），而那条"恢复 effect"就是本 effect —— 它的依赖数组里没有
-   * autoModelMode，切档根本不重跑，selection 于是永久停在 none。
-   *
-   * 现在：依赖 autoModelMode（切档即重跑）与模型列表（列表晚于选择到位也能补），
-   * 回填口径与 fetchModels 完全一致（手选记忆 → 服务端默认）。
+   * 现在依赖模型列表（列表晚于选择到位也能补），回填口径与 fetchModels 完全一致。
+   * **不依赖文本模型的档位**（2026-10-10 起 autoModelMode 已删）：媒体选择跟文本模型
+   * 在不在 auto 无关，这条 effect 对两种档位一视同仁。
    */
   useEffect(() => {
-    if (autoModelMode) return;
     if (selection && selection.mode !== 'none') return;
     // 列表还没到位（未登录 / 加载中）：不动 selection，等 setMediaModels 之后再补。
     if (mediaModels.image.length === 0 && mediaModels.video.length === 0) return;
@@ -1081,11 +1041,9 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
       }
     })();
     return () => { cancelled = true; };
-  }, [autoModelMode, draftKey, dispatch, mediaModels.image, mediaModels.video, selection]);
+  }, [draftKey, dispatch, mediaModels.image, mediaModels.video, selection]);
 
   const handleSelect = async (mode: MediaGenerationMode, model?: MediaModel) => {
-    // auto 模式媒体模型自主选择——列表只读展示（勾的是平台默认），手选入口关闭
-    if (autoModelMode) return;
     const saved = normalizeSavedMediaSelection(await localStore.getItem<SavedMediaSelection>(MEDIA_SELECTION_KV_KEY));
     const currentModelId = mode === 'image'
       ? canonicalizeMediaModelId(selection?.imageModelId ?? (selection?.mode === 'image' ? selection?.modelId : undefined))
@@ -1505,26 +1463,8 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
 
     return (
       <>
-        {/* auto 模式提示行：媒体模型自主选择中（列表只读，勾的是平台默认） */}
-        {autoModelMode && !useSeparateModelList && (
-          <div className="flex items-center gap-2 border-b border-border/60 bg-surface-raised/60 px-3 py-2 text-[12px] leading-4 text-secondary">
-            <svg
-              aria-hidden="true"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.5"
-              className="h-3.5 w-3.5 shrink-0"
-            >
-              <path
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                d="M9.813 15.904 9 18.75l-.813-2.846a4.5 4.5 0 0 0-3.09-3.09L2.25 12l2.846-.813a4.5 4.5 0 0 0 3.09-3.09L9 5.25l.813 2.846a4.5 4.5 0 0 0 3.09 3.09L15.75 12l-2.846.813a4.5 4.5 0 0 0-3.09 3.09ZM18.259 8.715 18 9.75l-.259-1.035a3.375 3.375 0 0 0-2.455-2.456L14.25 6l1.036-.259a3.375 3.375 0 0 0 2.455-2.456L18 2.25l.259 1.035a3.375 3.375 0 0 0 2.456 2.456L21.75 6l-1.035.259a3.375 3.375 0 0 0-2.456 2.456Z"
-              />
-            </svg>
-            <span className="truncate">Auto 模式：已自动使用平台默认模型，关闭 auto 后可手动选择</span>
-          </div>
-        )}
+        {/* 2026-10-10 起没有「Auto 模式已自动使用平台默认模型」那行提示了：
+            媒体模型不再受文本模型档位影响，列表随时可手选。 */}
         {/* Tabs */}
         {!useSeparateModelList && (
           <div className="border-b border-border/60 p-2">
@@ -1600,8 +1540,6 @@ const MediaModelPicker: React.FC<MediaModelPickerProps> = ({
                   className={`${useSeparateModelList
                     ? 'flex h-8 w-full items-center gap-2 rounded-lg px-2 py-1 text-left text-sm leading-6 transition-colors hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-white/[0.08]'
                     : 'flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs transition-colors'} ${
-                    autoModelMode ? 'cursor-not-allowed' : ''
-                  } ${
                     !useSeparateModelList && isSelected
                       ? 'bg-[#D9E5FF] dark:bg-[#212C46]'
                       : useSeparateModelList ? '' : 'hover:bg-claude-surfaceHover dark:hover:bg-claude-darkSurfaceHover'

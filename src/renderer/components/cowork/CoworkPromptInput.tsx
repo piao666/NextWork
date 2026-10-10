@@ -4996,7 +4996,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
               onMouseEnter={handleCloseSkillsPopover}
               onFocus={handleCloseSkillsPopover}
             >
-              <MediaModelPicker draftKey={draftKey} disabled={disabled || voiceInputLocksEditing} menuEntry autoModelMode={autoModeActive} />
+              <MediaModelPicker draftKey={draftKey} disabled={disabled || voiceInputLocksEditing} menuEntry />
             </div>
           )}
           {showSkillsPopover && !poolSkillsVisible && (
@@ -5101,7 +5101,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
           <MediaModelPicker
             draftKey={draftKey}
             disabled={disabled || voiceInputLocksEditing}
-            autoModelMode={autoModeActive}
             splitTriggers={useUnifiedLargeInputControls}
             onOpenChange={setMediaModelPickerOpen}
           />

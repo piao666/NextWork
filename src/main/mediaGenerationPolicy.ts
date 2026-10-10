@@ -147,7 +147,7 @@ export const resolveMediaExclusiveSkillFilter = (input: {
  * 这一轮是否应当走**平台自带媒体工具**（`nextclaw_image_generate` /
  * `nextclaw_video_generate`）而不是技能链（seedream / seedance / qwen-image）。
  *
- * 判定只看两件事：会话选了媒体模型（MediaModelPicker 在非 auto 且无记忆时会兜底
+ * 判定只看两件事：会话选了媒体模型（MediaModelPicker 在没有手选记忆时会兜底
  * 填平台默认图模型，所以"已登录"几乎等价于"有 selection"），且用户**没有显式点名**
  * 媒体技能。
  *
