@@ -1,12 +1,12 @@
 /**
  * Renderer-side document -> self-contained HTML snapshot for sharing.
  *
- * A shared document (pptx/docx/xlsx) is currently uploaded as its raw binary,
- * so the share page can only offer a download link. To render it inline we
- * pre-convert the document into a self-contained HTML string right before
- * upload, using the same browser renderers as the local preview
- * (pptx-preview / docx-preview / xlsx). The resulting HTML is sent to the
- * main process as a `data:text/html;base64,<...>` content, and the packager
+ * A shared document (pptx/docx/xlsx/markdown/text/pdf) is otherwise uploaded as
+ * its raw binary, so the share page can only offer a download link. To render
+ * it inline we pre-convert the document into a self-contained HTML string right
+ * before upload, using the same browser renderers as the local preview
+ * (pptx-preview / docx-preview / xlsx / pdfjs). The resulting HTML is sent to
+ * the main process as a `data:text/html;base64,<...>` content, and the packager
  * emits an `index.html` archive the backend can render.
  *
  * This is intentionally decoupled from the on-screen DocumentRenderer: sharing
@@ -28,6 +28,7 @@ import remarkMath from 'remark-math';
 
 // @ts-ignore
 import katexCss from '../../../../../node_modules/katex/dist/katex.min.css?raw';
+import { getPdfJsDocumentOptions, getPdfJsWorkerSrc } from '../../../utils/pdfjsAssets';
 import {
   getDocxExpectedPageCount,
   repaginateDocx,
@@ -100,8 +101,9 @@ export async function snapshotDocumentAsHtml(options: {
   if (extension === '.yaml' || extension === '.yml' || extension === '.txt') {
     return snapshotText(options.fileName, arrayBuffer);
   }
+  if (extension === '.pdf') return snapshotPdf(options.fileName, arrayBuffer);
 
-  // .pdf and other documents stay as raw files (backward compatible).
+  // Everything else stays a raw file (backward compatible).
   return { html: '', warnings: [] };
 }
 
@@ -1329,6 +1331,160 @@ async function snapshotXlsx(fileName: string, data: ArrayBuffer): Promise<Docume
   };
 }
 
+// --- PDF -------------------------------------------------------------------
+//
+// A PDF used to be uploaded as its raw bytes, and the packager keeps a raw
+// binary document as the download it always was — so the share URL handed the
+// file straight back to the browser, which opened it in the built-in PDF
+// viewer. That viewer's tab title is the document's own `/Title` metadata; with
+// none it falls back to the URL's file name, and with neither it shows
+// `(anonymous)`. `/Title` is written by whatever produced the file (Word,
+// Feishu, LaTeX) and is simply absent on engine-generated PDFs — which is why
+// testers saw a title on some shares and `(anonymous)` on others, and why the
+// fix belongs on this side: the share page shows exactly what we upload.
+//
+// Snapshotting the pages instead gives the shared page a real <title>, like
+// docx/pptx already get. The pages are rasterized because nothing in the client
+// can turn a PDF content stream back into markup; the trade-off is that the
+// text stops being selectable on the shared page.
+
+// Width the pages are rasterized at. Wider only costs bytes — the browser
+// scales the <img> back down to the column — so this is the point where body
+// text is comfortably readable, not a device-resolution one.
+const PDF_SNAPSHOT_RENDER_WIDTH_PX = 1100;
+// A page taller than this gets scaled back to fit. Printing a long web page to
+// PDF produces one page with a far taller aspect ratio than A4, and rasterizing
+// it at the full width allocates a canvas the browser will not hand out.
+const PDF_SNAPSHOT_MAX_PAGE_HEIGHT_PX = 4200;
+
+const PDF_SNAPSHOT_CSS = `
+  .pdf-snapshot { display: flex; flex-direction: column; align-items: center; gap: 16px; }
+  .pdf-snapshot .pdf-page { display: block; width: 100%; max-width: ${PDF_SNAPSHOT_RENDER_WIDTH_PX}px; height: auto; background: #fff; border-radius: 4px; box-shadow: 0 2px 12px rgba(0,0,0,0.12); }
+`;
+
+// Pages beyond this stay out of the snapshot. A truncated shared document still
+// beats a share that refuses to upload.
+const MAX_PDF_SNAPSHOT_PAGES = 80;
+// Text pages are re-encoded as WebP, where the glyph edges are the expensive
+// part, so they get a higher quality than the artwork default in WEBP_QUALITY.
+const PDF_SNAPSHOT_WEBP_QUALITY = 0.92;
+// Ceiling for the embedded page images, measured on the decoded bytes (i.e.
+// before base64's 4/3 expansion). The packager rejects a document archive over
+// MAX_CLIENT_ARCHIVE_BYTES (22 MiB) with an error, and the snapshot content has
+// its own MAX_ARTIFACT_SHARE_CONTENT_CHARS (30M chars) bound; deflate brings
+// the base64 payload back to roughly the decoded size, so 12 MiB of pixels
+// leaves both limits room for the markup around them.
+const MAX_PDF_SNAPSHOT_IMAGE_BYTES = 12 * 1024 * 1024;
+
+/** `data:image/...;base64,...` payload size in bytes. */
+function dataUrlPayloadBytes(dataUrl: string): number {
+  const base64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
+  return Math.floor((base64.length * 3) / 4);
+}
+
+function encodePdfPageImage(canvas: HTMLCanvasElement): string {
+  const webp = canvas.toDataURL('image/webp', PDF_SNAPSHOT_WEBP_QUALITY);
+  // toDataURL silently falls back to PNG when WebP encoding is unavailable.
+  return webp.startsWith('data:image/webp') ? webp : canvas.toDataURL('image/png');
+}
+
+async function snapshotPdf(
+  fileName: string,
+  data: ArrayBuffer,
+): Promise<DocumentSnapshotResult> {
+  const warnings: string[] = [];
+  try {
+    if (typeof document === 'undefined') {
+      throw new Error('no DOM available to rasterize the pages');
+    }
+    const pdfjs = await import('pdfjs-dist');
+    pdfjs.GlobalWorkerOptions.workerSrc = getPdfJsWorkerSrc();
+    const pdf = await pdfjs.getDocument({
+      data: new Uint8Array(data),
+      // Same cMap / standard-font configuration as the in-app preview and the
+      // library thumbnail: without it a CJK PDF (ReportLab's STSong-Light and
+      // friends) rasterizes into table rules with no glyphs on them.
+      ...getPdfJsDocumentOptions(),
+    }).promise;
+
+    try {
+      const pageTotal = pdf.numPages;
+      const lastPage = Math.min(pageTotal, MAX_PDF_SNAPSHOT_PAGES);
+      const pages: string[] = [];
+      let imageBytes = 0;
+
+      for (let pageNumber = 1; pageNumber <= lastPage; pageNumber += 1) {
+        const page = await pdf.getPage(pageNumber);
+        const baseViewport = page.getViewport({ scale: 1 });
+        const scale = Math.min(
+          PDF_SNAPSHOT_RENDER_WIDTH_PX / baseViewport.width,
+          PDF_SNAPSHOT_MAX_PAGE_HEIGHT_PX / baseViewport.height,
+        );
+        const viewport = page.getViewport({ scale });
+
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(viewport.width));
+        canvas.height = Math.max(1, Math.round(viewport.height));
+        const context = canvas.getContext('2d');
+        if (!context) throw new Error('PDF page canvas is unavailable');
+        // A PDF page is transparent wherever the document paints nothing, and
+        // the shared page draws on white cards — bake the paper in.
+        context.fillStyle = '#ffffff';
+        context.fillRect(0, 0, canvas.width, canvas.height);
+
+        await page.render({ canvasContext: context, viewport }).promise;
+        const dataUrl = encodePdfPageImage(canvas);
+        // Release the backing store now: at this size a live canvas is several
+        // megabytes, and holding one per page until GC would exhaust the
+        // renderer on a long document.
+        canvas.width = 0;
+        canvas.height = 0;
+
+        const bytes = dataUrlPayloadBytes(dataUrl);
+        // The first page is kept whatever it weighs, so the snapshot is never
+        // empty; after that the budget decides.
+        if (pages.length > 0 && imageBytes + bytes > MAX_PDF_SNAPSHOT_IMAGE_BYTES) {
+          warnings.push(
+            `${lastPage - pages.length} page(s) were left out to stay under the share size limit.`,
+          );
+          break;
+        }
+        imageBytes += bytes;
+        pages.push(`<img class="pdf-page" src="${dataUrl}" alt="Page ${pageNumber}" loading="lazy">`);
+      }
+
+      if (pageTotal > lastPage) {
+        warnings.push(
+          `Only the first ${lastPage} of ${pageTotal} page(s) are included in the shared page.`,
+        );
+      }
+      if (!pages.length) {
+        warnings.push('PDF preview is empty; sharing the raw file instead.');
+        return { html: '', warnings };
+      }
+
+      return {
+        html: wrapSnapPage(
+          buildTitle(fileName),
+          PDF_SNAPSHOT_CSS,
+          `<div class="pdf-snapshot">${pages.join('')}</div>`,
+          '',
+        ),
+        warnings,
+      };
+    } finally {
+      await pdf.destroy().catch(() => undefined);
+    }
+  } catch (e) {
+    return {
+      html: '',
+      warnings: [
+        `PDF conversion failed (${e instanceof Error ? e.message : String(e)}); sharing the raw file instead.`,
+      ],
+    };
+  }
+}
+
 // --- HTML wrapping ---------------------------------------------------------
 
 function buildTitle(fileName: string): string {
@@ -1383,7 +1539,8 @@ function escapeAttr(value: string): string {
 /**
  * Convenience: snapshot a document artifact and return the HTML as a
  * `data:text/html;base64,<...>` string ready to send to the main process,
- * or an empty string when the type isn't docx/pptx/xlsx (those stay raw).
+ * or an empty string when the type isn't one of the convertible ones (those
+ * stay raw).
  */
 export async function snapshotDocumentShareContent(options: {
   fileName: string;
@@ -1391,7 +1548,7 @@ export async function snapshotDocumentShareContent(options: {
   filePath?: string;
 }): Promise<{ content: string; warnings: string[] }> {
   const extension = resolveDocumentShareExtension(options.fileName, options.filePath);
-  const shareable = ['.pptx', '.docx', '.xlsx', '.xls', '.xlsm', '.csv', '.tsv', '.md', '.markdown', '.yaml', '.yml', '.txt'].includes(extension);
+  const shareable = ['.pptx', '.docx', '.xlsx', '.xls', '.xlsm', '.csv', '.tsv', '.md', '.markdown', '.yaml', '.yml', '.txt', '.pdf'].includes(extension);
   if (!shareable) return { content: options.content, warnings: [] };
 
   // If the content is already an HTML snapshot, leave it alone.

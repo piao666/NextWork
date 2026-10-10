@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import { snapshotDocumentShareContent } from './documentShareSnapshot';
 
@@ -517,5 +517,162 @@ describe('documentShareSnapshot markdown local images', () => {
     const decoded = decodeSnapshot(result.content);
 
     expect(decoded).not.toContain('data:text/html');
+  });
+});
+
+// A PDF used to be uploaded as its raw bytes, so the share page handed the file
+// back to the browser and the tab title came from the document's own /Title
+// metadata — present on Word/Feishu exports, absent on engine-generated files,
+// hence the testers' "sometimes there is a title, sometimes not". These cases
+// pin the replacement: the pages are rasterized into the snapshot, which is
+// what gives the share page a real <title>.
+const pdfEnv = vi.hoisted(() => ({
+  numPages: 2,
+  pageWidth: 800,
+  pageHeight: 1200,
+  pageDataUrl: 'data:image/webp;base64,AAAA',
+  renderedSizes: [] as Array<{ width: number; height: number }>,
+}));
+
+vi.mock('pdfjs-dist', () => ({
+  GlobalWorkerOptions: { workerSrc: '' },
+  getDocument: () => ({
+    promise: Promise.resolve({
+      numPages: pdfEnv.numPages,
+      getPage: async () => ({
+        getViewport: ({ scale }: { scale: number }) => ({
+          width: pdfEnv.pageWidth * scale,
+          height: pdfEnv.pageHeight * scale,
+        }),
+        render: async ({
+          canvasContext,
+        }: {
+          canvasContext: { canvas: { width: number; height: number } };
+        }) => {
+          pdfEnv.renderedSizes.push({
+            width: canvasContext.canvas.width,
+            height: canvasContext.canvas.height,
+          });
+          return { promise: Promise.resolve() };
+        },
+      }),
+      destroy: async () => undefined,
+    }),
+  }),
+}));
+
+// cMap/standard-font URLs resolve against window.location, which the node test
+// environment has no equivalent of.
+vi.mock('../../../utils/pdfjsAssets', () => ({
+  getPdfJsWorkerSrc: () => 'mock/pdf.worker.mjs',
+  getPdfJsDocumentOptions: () => ({
+    cMapUrl: 'mock/cmaps/',
+    cMapPacked: true,
+    standardFontDataUrl: 'mock/standard_fonts/',
+    disableFontFace: false,
+    useSystemFonts: true,
+  }),
+}));
+
+describe('documentShareSnapshot pdf', () => {
+  const PDF_CONTENT = `data:application/pdf;base64,${Buffer.from('%PDF-1.4\n').toString('base64')}`;
+
+  function stubCanvasEnvironment(): void {
+    const canvas = {
+      width: 0,
+      height: 0,
+      getContext(this: { width: number; height: number }) {
+        return { canvas: this, fillStyle: '', fillRect: () => undefined };
+      },
+      toDataURL: (type?: string) =>
+        type === 'image/webp'
+          ? pdfEnv.pageDataUrl
+          : pdfEnv.pageDataUrl.replace('image/webp', 'image/png'),
+    };
+    vi.stubGlobal('document', { createElement: () => canvas });
+  }
+
+  beforeEach(() => {
+    pdfEnv.numPages = 2;
+    pdfEnv.pageWidth = 800;
+    pdfEnv.pageHeight = 1200;
+    pdfEnv.pageDataUrl = 'data:image/webp;base64,AAAA';
+    pdfEnv.renderedSizes.length = 0;
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  test('rasterizes every page into the snapshot and titles the page after the file', async () => {
+    stubCanvasEnvironment();
+    const result = await snapshotDocumentShareContent({
+      fileName: '季度报告.pdf',
+      content: PDF_CONTENT,
+    });
+    const decoded = decodeSnapshot(result.content);
+
+    expect(decoded).toContain('<title>季度报告</title>');
+    expect(decoded.match(/class="pdf-page"/g)).toHaveLength(2);
+    expect(decoded).toContain('data:image/webp;base64,AAAA');
+    expect(result.warnings).toEqual([]);
+    // An A4-ish page: the 1100px width target wins over the height cap.
+    expect(pdfEnv.renderedSizes).toEqual([
+      { width: 1100, height: 1650 },
+      { width: 1100, height: 1650 },
+    ]);
+  });
+
+  test('scales a very tall page back to fit instead of allocating a huge canvas', async () => {
+    stubCanvasEnvironment();
+    pdfEnv.numPages = 1;
+    pdfEnv.pageWidth = 200;
+    pdfEnv.pageHeight = 4000;
+
+    await snapshotDocumentShareContent({ fileName: 'long.pdf', content: PDF_CONTENT });
+
+    expect(pdfEnv.renderedSizes).toEqual([{ width: 210, height: 4200 }]);
+  });
+
+  test('caps the page count and says so', async () => {
+    stubCanvasEnvironment();
+    pdfEnv.numPages = 81;
+
+    const result = await snapshotDocumentShareContent({
+      fileName: 'manual.pdf',
+      content: PDF_CONTENT,
+    });
+    const decoded = decodeSnapshot(result.content);
+
+    expect(decoded.match(/class="pdf-page"/g)).toHaveLength(80);
+    expect(result.warnings.join(' ')).toContain('Only the first 80 of 81 page(s)');
+  });
+
+  test('drops the pages that no longer fit the share size budget', async () => {
+    stubCanvasEnvironment();
+    // ~6.4 MiB of pixels per page (the base64 length times 3/4), so the second
+    // page crosses the 12 MiB budget the 22 MiB archive limit leaves room for.
+    pdfEnv.pageDataUrl = `data:image/webp;base64,${'A'.repeat(8_600_000)}`;
+
+    const result = await snapshotDocumentShareContent({
+      fileName: 'big.pdf',
+      content: PDF_CONTENT,
+    });
+    const decoded = decodeSnapshot(result.content);
+
+    expect(decoded.match(/class="pdf-page"/g)).toHaveLength(1);
+    expect(result.warnings.join(' ')).toContain('1 page(s) were left out');
+  });
+
+  test('shares the raw pdf when the pages cannot be rasterized', async () => {
+    // No canvas stub: rasterizing is impossible here, so the share must fall
+    // back to the file itself rather than fail.
+    const result = await snapshotDocumentShareContent({
+      fileName: '季度报告.pdf',
+      content: PDF_CONTENT,
+    });
+
+    expect(result.content).toBe(PDF_CONTENT);
+    expect(result.warnings.join(' ')).toContain('PDF conversion failed');
   });
 });
