@@ -341,6 +341,11 @@ const RAIL_LINE_DEFAULT_WIDTH = 8;
 const RAIL_LINE_ACTIVE_WIDTH = 28;
 const RAIL_LINE_HOVER_STEPS = [28, 18, 13, 10] as const;
 const RAIL_LINE_HEIGHT = 3;
+// 轨道上下各留一个箭头位：h-5(20px) + mb-2 / mt-2(8px) = 28px。
+// 按比例滑块的可滑动区间要与「线区」完全重合，改箭头尺寸时这里要跟着改。
+const RAIL_EDGE_INSET = 28;
+const RAIL_THUMB_WIDTH = 4;
+const RAIL_THUMB_HEIGHT = 28;
 const RAIL_TARGET_RENDER_RELEASE_DELAY = 2400;
 const RAIL_TARGET_SCROLL_RETRY_LIMIT = 6;
 
@@ -1693,6 +1698,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const isLoadingRailTargetRef = useRef(false);
   const turnElsCacheRef = useRef<HTMLElement[]>([]);
   const railLinesRef = useRef<HTMLDivElement>(null);
+  const railThumbRef = useRef<HTMLDivElement>(null);
   const [isScrollable, setIsScrollable] = useState(false);
   const [forcedRailTurnIndex, setForcedRailTurnIndex] = useState<number | null>(null);
   const forcedRailTurnReleaseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -4412,9 +4418,22 @@ if (isAgentBrowserPreviewTabOpen) {
     });
   };
 
+  // 按比例的滚动位置滑块（贴在轨道左侧）：滚一点动一点。
+  // 直接写 DOM —— 每次滚动都要更新，走 state 会让整棵会话树跟着每帧重渲染。
+  const syncRailThumb = useCallback((container: HTMLElement | null) => {
+    const thumb = railThumbRef.current;
+    if (!thumb || !container) return;
+    const maxScrollTop = container.scrollHeight - container.clientHeight;
+    const fraction = maxScrollTop > 0
+      ? Math.min(1, Math.max(0, container.scrollTop / maxScrollTop))
+      : 0;
+    thumb.style.top = `calc(${fraction} * (100% - ${RAIL_THUMB_HEIGHT}px))`;
+  }, []);
+
   const handleMessagesScroll = useCallback(() => {
     const container = scrollContainerRef.current;
     if (!container) return;
+    syncRailThumb(container);
     const distanceToBottom = container.scrollHeight - container.scrollTop - container.clientHeight;
     const nextShouldAutoScroll = shouldAutoScrollForPosition(
       distanceToBottom,
@@ -4520,6 +4539,7 @@ if (isAgentBrowserPreviewTabOpen) {
     currentSession?.messages.length,
     currentSession?.messagesOffset,
     currentSession?.totalMessages,
+    syncRailThumb,
     updateShouldAutoScroll,
   ]);
 
@@ -5597,6 +5617,25 @@ if (isAgentBrowserPreviewTabOpen) {
     railItems.length,
   ]);
 
+  // 轨道出现、切会话、内容变高（懒渲染补上来了）时把滑块摆到正确比例；
+  // 窗口尺寸变化不改 scrollTop，但会改内容高度，所以也要重算。
+  useEffect(() => {
+    const sync = () => syncRailThumb(scrollContainerRef.current);
+    const frameId = requestAnimationFrame(sync);
+    window.addEventListener('resize', sync);
+    return () => {
+      cancelAnimationFrame(frameId);
+      window.removeEventListener('resize', sync);
+    };
+  }, [
+    currentSession?.id,
+    currentSession?.messages.length,
+    currentSession?.messagesOffset,
+    isScrollable,
+    railItems.length,
+    syncRailThumb,
+  ]);
+
   // Auto scroll to bottom when new messages arrive or content updates (streaming)
   useEffect(() => {
     if (isNavigatingRef.current) {
@@ -6344,6 +6383,25 @@ if (isAgentBrowserPreviewTabOpen) {
               setRailTooltip(null);
             }}
           >
+            {/* 按比例的滚动位置滑块：可滑动区间与「线区」严格同高（上下各让出一个箭头位），
+                位置 = 会话容器的滚动比例，滚一点动一点。不在线上叠它 —— 线是「哪一轮」的锚点，
+                滑块是「滚到哪」的连续量，两者刻意分开：原生滚动条在最右，这个贴轨道左侧的空白。 */}
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute left-0 w-1"
+              style={{ top: RAIL_EDGE_INSET, bottom: RAIL_EDGE_INSET }}
+            >
+              <div
+                ref={railThumbRef}
+                className={`absolute left-0 rounded-full transition-colors ${
+                  isRailHovered
+                    ? 'bg-[var(--lobster-scroll-thumb-hover)]'
+                    : 'bg-[var(--lobster-scroll-thumb)]'
+                }`}
+                style={{ width: RAIL_THUMB_WIDTH, height: RAIL_THUMB_HEIGHT, top: 0 }}
+              />
+            </div>
+
             {/* Up Arrow */}
             <button
               type="button"
@@ -6374,8 +6432,12 @@ if (isAgentBrowserPreviewTabOpen) {
             >
               {railItems.map((msg, idx) => {
                 const isActive = idx === resolvedRailIndex;
-                const isHighlighted = hoveredRailIndex === null ? isActive : idx === hoveredRailIndex;
-                const lineWidth = getRailLineWidth(idx, resolvedRailIndex, hoveredRailIndex);
+                // 悬浮只叠加「光标处」的强调，不能把「当前阅读位置」打回普通态：
+                // 否则鼠标停在轨道上时，全条唯一的深色线会跟着光标跑，看起来像位置指示错位。
+                const isHighlighted = isActive || hoveredRailIndex === idx;
+                const lineWidth = isActive
+                  ? Math.max(getRailLineWidth(idx, resolvedRailIndex, hoveredRailIndex), RAIL_LINE_ACTIVE_WIDTH)
+                  : getRailLineWidth(idx, resolvedRailIndex, hoveredRailIndex);
                 return (
                   <button
                     key={msg.key}
