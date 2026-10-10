@@ -1653,3 +1653,58 @@ llm-core 校验层比逐个工具补 description 更省、也更不漏。
 热修锚点方式处理，**必须重建 runtime**（`npm run openclaw:runtime:win-x64`；dev 侧重建前先关掉 dev
 应用，避免 electron 占锁把产物留成空壳）。打包链（`predist:*` → `openclaw:runtime:*` → 内含
 `npm run openclaw:patch`）会在下次打包时自动带上。
+
+## 定时任务通知发不出去时，不再把整个引擎带走（1010）
+
+`openclaw-cron-notification-best-effort.patch` 把 cron 安全通知改成 best-effort：通知投不出去只记
+一条 warn，不再让进程退出。
+
+**现场**（2026-10-10 反馈包 `ab55d160`，Mac 用户，appVersion 1.0.1）：用户看到红条「AI 引擎连接中
+断，请重试。如果问题持续，请尝试重启应用。」日志实锤崩溃前一行是：
+
+```
+[openclaw] Unhandled promise rejection: Error: cron job agent is unavailable: b1739885-3ef7-4169-8d6b-c626cd7aa586
+[GW-RESTART-DIAG] gateway process exited with code=1, signal=none
+```
+
+09:40:00.030 定时任务「[定时] 竞品雷达日报」触发；09:40:01.427 WS 第二次断开时进程已经不在
+（`pid=null`，容忍模式判据失效）→ 本轮被 `rejectTurn`、session 置 `error`。09:40:03.498 supervisor
+重新 spawn，11 秒后恢复，但本轮已经死了。用户 10:00 重试即成功——**与用户那个任务本身无关**（8 次
+工具调用全部 exitCode:0，重试后 HTML 正常生成）。
+
+**根因**：任务引用的 agent `b1739885-…` 在当前引擎配置里不存在。`src/gateway/server-cron.ts`
+的 `resolveCronAgent` 对这种情况是**刻意**抛错的（`server-cron.test.ts` 断言
+`toThrow("cron job agent is unavailable: ghost")`），而这个错误从 cron 通知路径一路逃逸：
+
+```
+enqueueCronNotification (src/cron/service/wake.ts)
+  → resolveOriginDeliveryContext / enqueueSystemEvent / requestCronHeartbeat
+    → resolveCronTarget → resolveCronAgent → throw
+```
+
+没有任何一处 catch，落到 `src/infra/unhandled-rejections.ts` 的
+`process.on("unhandledRejection")`。逐条白名单（AbortError / `FATAL_ERROR_CODES` /
+`CONFIG_ERROR_CODES` / 瞬时网络·SQLite·fileWatch）全部不命中，于是走默认分支
+`console.error` + `exitWithTerminalRestore(...)` → `process.exit(1)`。`signal=none` 正是「自己退
+的」而非被系统杀掉，DiagnosticReports 里也没有对应的 .ips。
+
+**修法**：只把 `enqueueCronNotification` 整体包进 try/catch，catch 里
+`state.deps.log.warn({ jobId, kind, err }, "cron: notification target unavailable, dropping the notification")`
+之后静默返回。一次覆盖上面三条出口。catch 内**不重抛**——在这里二次抛错会变成新的 unhandled
+rejection，等于没修。
+
+**刻意不动的地方**：不改 `resolveCronAgent` 的抛错（那是它的既定契约，有测试锁着）；不改
+`unhandled-rejections.ts` 的 fail-fast 默认分支（全局策略，动它影响面太大）。也试过
+`--unhandled-rejections=warn`，已注册 handler 之后该标志不生效，排除。
+
+**测试**：`src/cron/service.failure-alert-notifications.test.ts` **5 passed**（正常路径不受影响，
+这个文件原本就覆盖 `enqueueCronNotification`）。主进程侧
+`src/main/libs/openclawPatches/v20260801UpgradeDecisions.test.ts` **24 passed**（`RETAINED_PATCHES`
++1 并新增一条 `expectPatchContains`）。
+
+**生效条件**：改的是源码（函数体包 try/catch，无法用字符串热修锚点），**必须重建 runtime**。
+**已发布的 1.0 / 1.0.1 不受本 patch 影响**——执行那段代码的是用户本机那份旧代码，要发新包才生效。
+
+**同期旁支（未处理）**：`b1739885-…` 这个 agent 为何在引擎里不存在，疑似老 home 的 cron 在 8.1
+迁移时把旧 `agentId` 带了过来（最近一条 commit `d6b4d9366` 修的是同一片区域）。不影响本次崩溃修
+复——修好之后这类任务只会静默失败，不会再拖垮引擎。

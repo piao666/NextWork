@@ -1,0 +1,89 @@
+LobsterAI version-scoped fix for OpenClaw v2026.8.1.
+Make cron safety notifications best-effort so an unresolvable agent target cannot kill the gateway.
+resolveCronTarget throws `cron job agent is unavailable` for a job whose agentId is no longer configured;
+unescaped, that rejection reaches the process-level unhandledRejection handler, which exits the process.
+No upstream commit yet: retire when the equivalent upstream fix passes these regressions.
+
+diff --git a/src/cron/service/wake.ts b/src/cron/service/wake.ts
+index 90ae25b77..36f005794 100644
+--- a/src/cron/service/wake.ts
++++ b/src/cron/service/wake.ts
+@@ -29,37 +29,56 @@ export function requestCronHeartbeat(
+   state.deps.requestHeartbeat({ source: "cron", ...opts });
+ }
+ 
+-/** Keeps safety notices with their creator and limits failure routes to explicit origins. */
++/**
++ * Keeps safety notices with their creator and limits failure routes to explicit origins.
++ *
++ * Best-effort by contract. All three deps below resolve the job's agent through
++ * resolveCronTarget -> resolveCronAgent, which throws `cron job agent is
++ * unavailable` when the job references an agent that is no longer configured
++ * (e.g. a job carried over from an older home whose agentId no longer exists).
++ * An escape from here reaches the process-level unhandledRejection handler,
++ * which treats an unrecognized rejection as fatal and calls process.exit(1),
++ * taking the gateway and every in-flight turn down with it. A notification that
++ * cannot be delivered must not cost more than the notification itself.
++ */
+ export function enqueueCronNotification(
+   state: CronServiceState,
+   job: CronJob,
+   text: string,
+   kind: "auto-disabled" | "failure-alert",
+ ): void {
+-  const sessionKey = kind === "failure-alert" ? resolveCronDeliverySessionKey(job) : job.sessionKey;
+-  const agentId =
+-    normalizeOptionalAgentId(job.agentId) ??
+-    normalizeOptionalAgentId(parseAgentSessionKey(sessionKey)?.agentId) ??
+-    normalizeOptionalAgentId(state.deps.resolveDefaultAgentId?.()) ??
+-    normalizeOptionalAgentId(state.deps.defaultAgentId);
+-  const deliveryContext =
+-    sessionKey || (kind === "auto-disabled" && agentId)
+-      ? state.deps.resolveOriginDeliveryContext?.({ agentId, sessionKey })
+-      : undefined;
+-  enqueueCronSystemEvent(state, text, {
+-    agentId,
+-    sessionKey,
+-    contextKey: `cron:${job.id}:${kind}`,
+-    ...(deliveryContext ? { deliveryContext } : {}),
+-  });
+-  if (kind === "auto-disabled" || job.wakeMode === "now" || sessionKey) {
+-    requestCronHeartbeat(state, {
+-      source: "notifications-event",
+-      intent: "immediate",
+-      reason: "wake",
++  try {
++    const sessionKey =
++      kind === "failure-alert" ? resolveCronDeliverySessionKey(job) : job.sessionKey;
++    const agentId =
++      normalizeOptionalAgentId(job.agentId) ??
++      normalizeOptionalAgentId(parseAgentSessionKey(sessionKey)?.agentId) ??
++      normalizeOptionalAgentId(state.deps.resolveDefaultAgentId?.()) ??
++      normalizeOptionalAgentId(state.deps.defaultAgentId);
++    const deliveryContext =
++      sessionKey || (kind === "auto-disabled" && agentId)
++        ? state.deps.resolveOriginDeliveryContext?.({ agentId, sessionKey })
++        : undefined;
++    enqueueCronSystemEvent(state, text, {
+       agentId,
+       sessionKey,
++      contextKey: `cron:${job.id}:${kind}`,
++      ...(deliveryContext ? { deliveryContext } : {}),
+     });
++    if (kind === "auto-disabled" || job.wakeMode === "now" || sessionKey) {
++      requestCronHeartbeat(state, {
++        source: "notifications-event",
++        intent: "immediate",
++        reason: "wake",
++        agentId,
++        sessionKey,
++      });
++    }
++  } catch (err) {
++    state.deps.log.warn(
++      { jobId: job.id, kind, err: err instanceof Error ? err.message : String(err) },
++      "cron: notification target unavailable, dropping the notification",
++    );
+   }
+ }
+ 

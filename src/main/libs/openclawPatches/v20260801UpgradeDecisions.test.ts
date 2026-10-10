@@ -33,6 +33,7 @@ const RETAINED_PATCHES = [
   'openclaw-cli-startup-metadata-windows-timeout.patch',
   'openclaw-control-ui-asset-retention-skip-rehash.patch',
   'openclaw-cron-none-no-outbound-messaging.patch',
+  'openclaw-cron-notification-best-effort.patch',
   'openclaw-cron-on-demand-skill-filter.patch',
   'openclaw-cron-preparation-failure-state.patch',
   'openclaw-cron-skip-missed-jobs.patch',
@@ -130,6 +131,15 @@ test('ships exactly the reviewed patch set', () => {
       '+      call.partialArgs = "{}";',
       '+  const missingNameCall = toolCalls.find(',
       '+      repairStringLiterals: true,',
+    ]);
+  });
+
+  test('keeps cron notifications best-effort so an unresolvable agent cannot exit the gateway', () => {
+    expectPatchContains('openclaw-cron-notification-best-effort.patch', [
+      '+  try {',
+      '+  } catch (err) {',
+      '+      { jobId: job.id, kind, err: err instanceof Error ? err.message : String(err) },',
+      '+      "cron: notification target unavailable, dropping the notification",',
     ]);
   });
 
