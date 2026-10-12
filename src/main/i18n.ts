@@ -192,6 +192,16 @@ browserCredentialApprovalHeader: '保存的登录信息',
       '企业额度已过期，请联系企业管理员续期后继续使用。',
     coworkErrorImageAttachmentTooLarge: '图片过大，超出当前模型可接收的范围。请压缩图片后再发送。',
     coworkErrorInputTooLong: '输入内容过长，超出模型上下文限制。',
+    // 会话上下文溢出、自动整理（auto-compaction）也救不回来。判据与现场见
+    // common/coworkErrorClassify.ts 的 CoworkErrorI18nKey.ContextOverflow
+    //（2026-10-12 诊断包 698a3a45）。
+    //
+    // ⚠️ 这一条**必须与 renderer 侧逐字相同**（同上 coworkErrorModelRequestFailed
+    // 那段注释的理由）：它经由 resolveOpenClawRuntimeError 落库成会话里的 system
+    // 消息，同时错误条又会用 renderer 的文案渲染一遍 —— 不一致时同一次失败会在
+    // 两个位置说成两句话。上面 InputTooLong 那种纯提示型的短文案不适用这个约束。
+    coworkErrorContextOverflow:
+      '当前对话内容已超出模型可处理的上下文，自动整理也没能继续。请新建对话重新开始，原对话记录仍会保留。',
     coworkErrorMessageTooLarge:
       '本次消息过大，请减少附件、压缩图片或拆分提交。（单次整体需小于 30MB）',
     coworkErrorImageInputNotSupported: '当前模型不支持读图，请切换到支持图像输入的模型后再试。',
@@ -711,6 +721,10 @@ browserCredentialApprovalHeader: 'Saved login',
     coworkErrorImageAttachmentTooLarge:
       'The image is too large for the current model. Compress it and try again.',
     coworkErrorInputTooLong: 'Input too long, exceeding model context limit.',
+    // Must match the renderer verbatim — see the zh entry above and
+    // CoworkErrorI18nKey.ContextOverflow.
+    coworkErrorContextOverflow:
+      'This conversation has outgrown the model\'s context window, and automatic tidy-up could not recover it. Start a new chat to continue — this conversation will be preserved.',
     coworkErrorMessageTooLarge:
       'This message is too large. Reduce attachments, compress images, or split it up. (Keep each message under about 30 MB.)',
     coworkErrorImageInputNotSupported:

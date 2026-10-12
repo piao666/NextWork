@@ -135,6 +135,38 @@ export const CoworkErrorI18nKey = {
    * 用户看到的却是「模型请求失败，请重试…」，照着「检查模型配置」查完全是白费。
    */
   ModelNoVisibleReply: 'coworkErrorModelNoVisibleReply',
+  /**
+   * 会话上下文溢出 —— 这一轮的 prompt 已经超出模型的上下文窗口，引擎的
+   * **自动整理（auto-compaction）也没能救回来**。
+   *
+   * 为什么必须是独立 key，而不是并进 coworkErrorInputTooLong：两者的**动作相反**。
+   * InputTooLong 那一族（HTTP 413 / payload too large / max_tokens）说的是「这次发
+   * 出去的东西太大」，缩一缩再发就行；这条说的是「**这段对话本身**已经装不下」，
+   * 用户手里没有任何可缩的东西 —— 正确出路只有新建对话（原样重发必然再撞同一堵墙，
+   * 因为撑爆窗口的是历史，不是这一句）。
+   *
+   * 现场（2026-10-12 客户诊断包 698a3a45，会话「以我上传的素材为唯一数据来源…」，
+   * 客户机 ZSKJ）：用户把 1MB 日志、5 万行 CSV/XLSX、5000 条 JSON 会话记录一股脑
+   * 喂进同一个会话（445 条消息）。引擎 stderr 落的是
+   *   `Auto-compaction failed (Context overflow: prompt too large for the model
+   *    (precheck).)`，
+   * chat.error 终态给出 `⚠️ Auto-compaction could not recover this turn. I kept this
+   * conversation mapped to the current session. Please try again, use /compact, or
+   * use /new to start a fresh session.`
+   *
+   * 这句话本表**一条规则都认不出**（`context.*length.*exceeded` / `payload.*too.*large`
+   * 全不匹配），于是整条落到兜底 ModelRequestFailed —— 用户读到「模型请求失败。可以点
+   * 「重试」…」，被支去重试/换模型，而这两个动作在这个场景下**必然失败**。
+   * 更糟的是 hasNamedCause 判「引擎说不出原因」→ 输入框上方的错误条**根本不弹**
+   * （日志三处留痕：`[Renderer][CoworkError] 错误条未弹（引擎未给出可识别原因）`），
+   * 用户连一个提示都看不到。
+   *
+   * ⚠️ 与提问卡片的 `coworkContextOverflow*` 那族文案（outputLimitPrompt 里的
+   * 「这次对话的内容已经很长了 / 压缩并继续 / 新建对话」）**不是一回事**：那族走的是
+   * `stopReason=length` 的判据（isOutputLimitStopMessage），治的是「模型还有输出额度、
+   * 只是写不完」；这条走 chat.error 终态，说的是「连整理都失败了」。名字相近，别合并。
+   */
+  ContextOverflow: 'coworkErrorContextOverflow',
 } as const;
 
 export function isCoworkErrorI18nKey(value: string): value is string {
@@ -260,6 +292,26 @@ const ERROR_RULES: Array<[RegExp, string]> = [
   [/attachment.*image.*exceeds size limit|image exceeds size limit|image attachment .* exceeds the .* limit|single image.*too large|图片.*超过.*限制/i, 'coworkErrorImageAttachmentTooLarge'],
   // Oversized Cowork/OpenClaw gateway message payloads.
   [/chat\.send payload too large|max payload size exceeded|gateway closed \(1009\)|message too big/i, 'coworkErrorMessageTooLarge'],
+  // 会话上下文溢出、自动整理（auto-compaction）也没救回来 —— 见
+  // CoworkErrorI18nKey.ContextOverflow 的注释（2026-10-12 诊断包 698a3a45）。
+  //
+  // 必须排在下面 Input too long 那条**之前**：`Context overflow: prompt too large
+  // for the model` 里的 `prompt too large` 会命中下面 `/payload.*too.*large/` 之外的
+  // 词吗？不会 —— 但引擎另一条措辞 `Context overflow: this conversation is too large
+  // for the model.` 里的 `too large` 同样逃得过。两条正则本不重叠，前置是因为这条
+  // **更具体**：它点名了 auto-compaction / context overflow 这两个引擎侧专有词，
+  // 而 InputTooLong 那条认的是泛化的「输入太长」。
+  //
+  // 三条分支各对应一种已实证的措辞：
+  //   ① `Auto-compaction could not recover this turn.`（chat.error 终态原文）；
+  //   ② `Auto-compaction failed (Context overflow: …)`（引擎 stderr）；
+  //   ③ `Context overflow: this conversation is too large for the model.`
+  //      （引擎的 refusal 模板，同样在 coworkErrorDisplay 的
+  //       ENGINE_ASSISTANT_FALLBACK_TEMPLATES 里出现过）。
+  [
+    /auto-?compaction\s+(?:could\s+not\s+recover|failed)|context\s+overflow|prompt\s+too\s+large\s+for\s+the\s+model/i,
+    CoworkErrorI18nKey.ContextOverflow,
+  ],
   // Input too long: context length, HTTP 413, Qwen, payload too large
   [/input.*too.*long|context.*length.*exceeded|range of input length|\b413\b|payload.*too.*large|request.*entity.*too.*large|max[_ ]tokens/i, 'coworkErrorInputTooLong'],
   // Selected model does not actually accept images even though the client attempted image input.
@@ -389,7 +441,11 @@ const ERROR_RULES: Array<[RegExp, string]> = [
   // 模型配置。现在按**用户该做什么**分两组 —— incomplete turn 那组见
   // CoworkErrorI18nKey.ModelNoVisibleReply 的注释，剩下的通用失败仍在
   // ModelRequestFailed。两组都保持在表尾不动。
-  [/context overflow/i, 'coworkErrorInputTooLong'],
+  //
+  // 原先这里还有一条 `/context overflow/i → 'coworkErrorInputTooLong'`（2026-10-12
+  // 删）：它认的是同一个病因，却指向「缩短对话内容后重试」那个**动作相反**的 key。
+  // 现在由上面那条 ContextOverflow 规则统一接管（`context\s+overflow` 是它的分支
+  // 之一，位置更靠前，必然先命中）—— 留着只会让同一句话在表里有两处出处。
   // 引擎「这一跑没有产出任何可见回复」（incomplete turn）—— 见
   // CoworkErrorI18nKey.ModelNoVisibleReply 的注释。必须与下面那条通用失败分开：
   // 归到 ModelRequestFailed 会把用户支去查模型配置，而实际只需要回复「继续」

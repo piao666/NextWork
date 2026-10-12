@@ -22,6 +22,10 @@ import { MessageCopyButton } from './MessageActionButton';
  *（2026-10-10 白天）。当天即被用户收回 —— 它的两种形态都改走输入框槽位的提问卡片
  *（复用 CoworkQuestionWizard，题意拼装见 outputLimitPrompt.ts），理由是「我们不属于
  * 报错，是上下文交互提醒」。所以这里只剩「重试」，别再把它加回来。
+ *
+ * 2026-10-12 再收一种：上下文溢出、引擎自动整理没腾出空间（`contextOverflow`）——
+ * 它挂在这里时唯一的按钮是「重试」，而这条错误原样重发必然再撞同一堵墙。处置仍是
+ * **挪出错误条**（进上面那张提问卡片），不是在这里换一个按钮。
  */
 interface CoworkModelErrorNoticeProps {
   /** 友好主文案（复用 cowork 错误分类的 i18n 文案）。 */

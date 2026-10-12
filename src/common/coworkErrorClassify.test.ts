@@ -261,6 +261,42 @@ test('input: max_tokens', () => {
   expect(classifyError('max_tokens exceeded')).toBe('coworkErrorInputTooLong');
 });
 
+// ==================== Context overflow / auto-compaction ====================
+//
+// 现场是 2026-10-12 客户诊断包 698a3a45（会话「以我上传的素材为唯一数据来源…」）：
+// 引擎 stderr 落 `Auto-compaction failed (Context overflow: prompt too large for the
+// model (precheck).)`，chat.error 终态落下面第一句。本表原先一条规则都不认，
+// 整组落到兜底 ModelRequestFailed —— 错误条因此**一次都不弹**
+//（`[Renderer][CoworkError] 错误条未弹（引擎未给出可识别原因）`），
+// 用户读到的是「模型请求失败，可以点重试」。见 CoworkErrorI18nKey.ContextOverflow。
+
+test('context overflow: chat.error 终态原文（诊断包 698a3a45）', () => {
+  expect(classifyError(
+    '⚠️ Auto-compaction could not recover this turn. I kept this conversation mapped to the '
+    + 'current session. Please try again, use /compact, or use /new to start a fresh session.'
+    + '\n\nTry starting a fresh session or using a model with a larger context window.',
+  )).toBe('coworkErrorContextOverflow');
+});
+
+test('context overflow: 引擎 stderr 形态', () => {
+  expect(classifyError('Auto-compaction failed (Context overflow: prompt too large for the model (precheck).)'))
+    .toBe('coworkErrorContextOverflow');
+});
+
+test('context overflow: 引擎 refusal 模板（原先落 InputTooLong）', () => {
+  expect(classifyError('Context overflow: this conversation is too large for the model.'))
+    .toBe('coworkErrorContextOverflow');
+});
+
+// 新规则**不能**吃掉 InputTooLong 那族的既有语义：那些说的是「这次发出去的东西太大」，
+// 缩一缩再发就行，动作与上下文溢出相反（见 CoworkErrorI18nKey.ContextOverflow 注释）。
+test('context overflow: 不抢 InputTooLong 的既有判据', () => {
+  expect(classifyError("This model's maximum context length is 8192 tokens. context length exceeded"))
+    .toBe('coworkErrorInputTooLong');
+  expect(classifyError('payload too large')).toBe('coworkErrorInputTooLong');
+  expect(classifyError('Request failed with status 413')).toBe('coworkErrorInputTooLong');
+});
+
 // ==================== PDF ====================
 
 test('pdf: could not process pdf', () => {

@@ -1322,7 +1322,25 @@ this.writeSessionProjections([id], () => {
     this.db.prepare(`DELETE FROM cowork_session_capsules WHERE session_id IN (${placeholders})`).run(...uniqueIds);
   }
 
-  private copyContinuityCapsuleToFork(sourceSessionId: string, forkedSessionId: string, timestamp: number): void {
+  /**
+   * 把源会话的连续性胶囊整行复制给新会话。
+   *
+   * `anchorBridge` 只给交接模式（capsule-only）用：交接的入口不止「压缩完仍然很满」
+   * 那一个，「上下文写满」那张卡片的「新建对话」是在**源会话压根没压缩过**的状态下
+   * 走的（用户明确要求那条路不要压缩）。而胶囊桥有前置条件 ——
+   * `buildContinuityCapsuleBridge` 第一句就是 `if (!capsule?.lastCompactedAt) return ''`
+   *（openclawRuntimeAdapter）—— 空着就等于新会话什么都带不过去，用户看到的是一个
+   * 白板新会话。这里补一个锚点（用 fork 时刻），让这份胶囊在新会话首轮被注入。
+   *
+   * 已经压过的源会话不动：它自己的 lastCompactedAt 才是真值，覆盖反而会把
+   * 「全量桥只注入一次」的节流判断（continuityFullBridgeCompactedAtBySession）打乱。
+   */
+  private copyContinuityCapsuleToFork(
+    sourceSessionId: string,
+    forkedSessionId: string,
+    timestamp: number,
+    options: { anchorBridge?: boolean } = {},
+  ): void {
     const source = this.getContinuityCapsule(sourceSessionId);
     if (!source) return;
     const copied: CoworkContinuityCapsule = {
@@ -1331,6 +1349,7 @@ this.writeSessionProjections([id], () => {
       revision: 1,
       updatedAt: timestamp,
       lastSource: ContinuityCapsuleSource.Fork,
+      ...(options.anchorBridge && !source.lastCompactedAt ? { lastCompactedAt: timestamp } : {}),
     };
     this.upsertContinuityCapsule(forkedSessionId, copied);
   }
@@ -1504,7 +1523,9 @@ this.writeSessionProjections([id], () => {
         );
       }
 
-      this.copyContinuityCapsuleToFork(options.sourceSessionId, id, now);
+      // 交接模式（capsuleOnly）要在源会话没压过时给胶囊补锚点，否则胶囊桥会被
+      // lastCompactedAt 的前置条件挡掉，新会话什么都继承不到。见该方法说明。
+      this.copyContinuityCapsuleToFork(options.sourceSessionId, id, now, { anchorBridge: capsuleOnly });
     });
 
     const forked = this.getSession(id);

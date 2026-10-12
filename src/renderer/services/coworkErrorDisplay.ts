@@ -168,7 +168,11 @@ const ENGINE_ASSISTANT_FALLBACK_TEMPLATES: Array<[RegExp, string]> = [
   ],
   [
     /^Context overflow: this conversation is too large for the model\./i,
-    'coworkErrorInputTooLong',
+    // 2026-10-12 从 coworkErrorInputTooLong 挪过来：这条说的是「**这段对话本身**
+    // 装不下」，用户手里没有可缩的东西，动作是新建对话，不是 InputTooLong 那句
+    //「缩短对话内容后重试」。同一个病因在 ERROR_RULES 里也归到 ContextOverflow
+    //（见 CoworkErrorI18nKey.ContextOverflow 的注释）。
+    CoworkErrorI18nKey.ContextOverflow,
   ],
   [
     /^Agent failed before reply:/i,
