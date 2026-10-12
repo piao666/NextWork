@@ -3064,6 +3064,35 @@ const isLobsteraiServerModelRef = (modelRef: string): boolean => {
   return getAllServerModelMetadata().some(model => model.modelId === normalized);
 };
 
+/**
+ * 引擎以「这个会话还在跑」为由拒绝了本次发送。
+ *
+ * 与渲染侧的 `isStillRunningError`（src/renderer/services/cowork.ts）**同源同判据**，
+ * 两处必须一起改：那边挂在 onStreamError 上决定怎么显示，这边决定要不要把事件送出去。
+ *
+ * 为什么不跟其它失败走同一条路（2026-10-13 客户机实证，会话 da7f4b16）：
+ * 它说的**不是「这一轮失败了」，而是「这次发送根本没发出去」**。两者混在一起，
+ * 主进程那套「这一轮已经报过错、别再补」的去重会把事件整条吞掉 —— 用户点了重试，
+ * 界面上却一点动静都没有（00:12:24 那次：上一次重试的轮还在跑，runTurn 抛
+ * `Session … is still running.`，而尾部正好挂着一条上一周期落下的错误，
+ * `tailIsVisibleError` 命中 → 直接 return）。
+ */
+const isSessionStillRunningErrorMessage = (message: string): boolean =>
+  /session .* is still running/i.test(message);
+
+/**
+ * 把一条流式错误推给所有渲染窗口（`cowork:stream:error`）。
+ *
+ * 只发事件、**不落库、不动会话状态** —— 专给「这次发送根本没发出去」这类
+ * 非失败通知用（判据见 isSessionStillRunningErrorMessage）。
+ */
+const sendCoworkStreamErrorEvent = (sessionId: string, errorMessage: string): void => {
+  BrowserWindow.getAllWindows().forEach(win => {
+    if (win.isDestroyed()) return;
+    win.webContents.send('cowork:stream:error', { sessionId, error: errorMessage });
+  });
+};
+
 const shouldRefreshServerQuotaForSession = (sessionId: string): boolean => {
   const session = getCoworkStore().getSession(sessionId);
   const sessionModelRef = session?.modelOverride?.trim();
@@ -11695,8 +11724,15 @@ if (!gotTheLock) {
             console.error('[Cowork] session error:', error);
             try {
               const existing = coworkStoreInstance.getSession(session.id);
-              if (existing?.status === 'error') return;
               const errorMessage = error instanceof Error ? error.message : String(error);
+              // 「上一轮还在跑」单独开路，不走下面那条 `status === 'error'` 短路：
+              // 那会把通知整条吞掉，renderer 的 handleStillRunningRejection 永远收不到，
+              // 用户点了重试却毫无反应（判据与理由见 isSessionStillRunningErrorMessage）。
+              if (isSessionStillRunningErrorMessage(errorMessage)) {
+                sendCoworkStreamErrorEvent(session.id, errorMessage);
+                return;
+              }
+              if (existing?.status === 'error') return;
               const windows = BrowserWindow.getAllWindows();
               windows.forEach(win => {
                 if (win.isDestroyed()) return;
@@ -12029,8 +12065,13 @@ if (sessionAgentId !== 'main') {
               console.error('[Cowork] continue error:', error);
               try {
                 const existing = getCoworkStore().getSession(options.sessionId);
-                if (existing?.status === 'error') return;
                 const errorMessage = error instanceof Error ? error.message : String(error);
+                // 同主链路：still-running 单独开路（理由见 isSessionStillRunningErrorMessage）。
+                if (isSessionStillRunningErrorMessage(errorMessage)) {
+                  sendCoworkStreamErrorEvent(options.sessionId, errorMessage);
+                  return;
+                }
+                if (existing?.status === 'error') return;
                 const windows = BrowserWindow.getAllWindows();
                 windows.forEach(win => {
                   if (win.isDestroyed()) return;
@@ -12203,6 +12244,18 @@ if (sessionAgentId !== 'main') {
             try {
               const coworkStore = getCoworkStore();
               const existing = coworkStore.getSession(options.sessionId);
+              const errorMessage = error instanceof Error ? error.message : String(error);
+              // ⚠️ 「上一轮还在跑」必须单独开路，**不能**落到下面的失败去重里：
+              // 它说的不是「这一轮失败了」，而是「这次发送根本没发出去」。落进去的
+              // 后果是整段被静默吞掉（`existing.status === 'error'` + 尾条可见错误
+              // 直接 return），renderer 的 handleStillRunningRejection 根本没机会弹
+              // 「当前任务还在运行，请稍候」—— 2026-10-13 客户机实证：用户连点几次
+              // 重试，界面上一点动静都没有。也**不能**在这里置 error / 落库：本轮并
+              // 没有失败，置 error 会把正在跑的那一轮的终态一起抹掉。
+              if (isSessionStillRunningErrorMessage(errorMessage)) {
+                sendCoworkStreamErrorEvent(options.sessionId, errorMessage);
+                return;
+              }
               // 短路有两个条件，都在下面（`status === 'error'` 只是**必要**条件，不是
               // 判据本身）：① 尾部挂着一条可见错误 —— 这一轮的失败已经有人讲过了；
               // ② 最近 5 条里有**同文案**的 system 错误 —— 理由见下面那段长注释。
@@ -12214,7 +12267,6 @@ if (sessionAgentId !== 'main') {
                 tailMessage
                 && (tailMessage.metadata?.isError === true || tailMessage.metadata?.error),
               );
-              const errorMessage = error instanceof Error ? error.message : String(error);
               // ⚠️ 2026-10-10 实证（诊断包 b8c1ad37，1.0.1）：**只看尾条挡不住真正的对手**，
               // 必须再比一次最近几条的文案。
               //

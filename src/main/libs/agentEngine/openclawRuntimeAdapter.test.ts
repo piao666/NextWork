@@ -11782,3 +11782,84 @@ test('刀2: chat.send flushed during tolerant mode is held, re-checked, and re-s
     vi.useRealTimers();
   }
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// cron 会话「丢终态」判定的四个角落（syncChannelSessionRunStatus 的 cron 分支）
+//
+// 2026-10-13 客户机回归：用户点「重试」发起的**普通轮**（activeTurns 里有、而
+// cronRunsInFlight 里没有）被这个分支当成「cron run 丢了终态」，紧跟的轮询周期
+//（实测间隔 1.9s）就把会话从 running 置成 error —— 正文正常出、底下却盖一条
+//「这一轮没有跑完」。四条用例把这个判定的四个角落钉住：用户轮不许碰、cron 轮
+// 与无轮时照旧收掉、追踪还在时一律不动。
+// ─────────────────────────────────────────────────────────────────────────────
+
+const syncCronRunStatus = (adapter: OpenClawRuntimeAdapter, sessionId: string): boolean =>
+  (adapter as unknown as {
+    syncChannelSessionRunStatus: (options: {
+      coworkSessionId: string;
+      openClawSessionKey: string;
+      row: Record<string, unknown>;
+      isCronRun?: boolean;
+    }) => boolean;
+  }).syncChannelSessionRunStatus({
+    coworkSessionId: sessionId,
+    openClawSessionKey: `agent:main:lobsterai:${sessionId}`,
+    row: {},
+    isCronRun: true,
+  });
+
+const setCronRunInFlight = (adapter: OpenClawRuntimeAdapter, sessionId: string): void => {
+  (adapter as unknown as { cronRunsInFlight: Map<string, number> })
+    .cronRunsInFlight.set(sessionId, Date.now());
+};
+
+test('a user-initiated turn on a cron session is never settled as a dropped cron run', () => {
+  const { session, store, getUpdateSessionCalls } = createReconcileStore([]);
+  session.status = 'running';
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.on('error', vi.fn());
+  adapter.activeTurns.set(
+    session.id,
+    createActiveTurn(session.id, `agent:main:lobsterai:${session.id}`, 'run-retry'),
+  );
+
+  expect(syncCronRunStatus(adapter, session.id)).toBe(false);
+  expect(session.status).toBe('running');
+  expect(getUpdateSessionCalls()).toHaveLength(0);
+});
+
+test('a cron-injected turn with no run tracking is still settled', () => {
+  const { session, store } = createReconcileStore([]);
+  session.status = 'running';
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.on('error', vi.fn());
+  adapter.activeTurns.set(
+    session.id,
+    createActiveTurn(session.id, 'agent:main:cron:job-1:run:run-1', 'run-1'),
+  );
+
+  expect(syncCronRunStatus(adapter, session.id)).toBe(true);
+  expect(session.status).toBe('error');
+});
+
+test('a running cron session with no active turn is settled', () => {
+  const { session, store } = createReconcileStore([]);
+  session.status = 'running';
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.on('error', vi.fn());
+
+  expect(syncCronRunStatus(adapter, session.id)).toBe(true);
+  expect(session.status).toBe('error');
+});
+
+test('a fresh cron run in flight leaves the session alone', () => {
+  const { session, store, getUpdateSessionCalls } = createReconcileStore([]);
+  session.status = 'running';
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.on('error', vi.fn());
+  setCronRunInFlight(adapter, session.id);
+
+  expect(syncCronRunStatus(adapter, session.id)).toBe(false);
+  expect(session.status).toBe('running');
+  expect(getUpdateSessionCalls()).toHaveLength(0);
+});
