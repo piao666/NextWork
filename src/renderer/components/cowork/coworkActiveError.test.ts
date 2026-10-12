@@ -247,12 +247,12 @@ test('组里只要有一条说得清原因，错误条照旧弹', () => {
   expect(result?.action).toBe('recharge');
 });
 
-test('套餐模型 gate 拦下的一轮：本地判词也要点亮错误条，两条路径同一句话', () => {
-  // 2026-10-09 用户实测：本地选 kimi k3，报错「该套餐模型的任务兼容配置不受当前版本
+test('平台模型 gate 拦下的一轮：本地判词也要点亮错误条，两条路径同一句话', () => {
+  // 2026-10-09 用户实测：本地选 kimi k3，报错「该平台模型的任务兼容配置不受当前版本
   // 支持。」，界面上却没有 warning 组件。这几句 gate 文案是**主进程自己**下的判词
   //（引擎压根没被调用），原先 classifyErrorKey 一条都不认 → hasNamedCause 判成
   //「引擎说不出原因」→ 错误条整个不弹。
-  const gateCopy = '该套餐模型的任务兼容配置不受当前版本支持。';
+  const gateCopy = '该平台模型的任务兼容配置不受当前版本支持。';
 
   // 路径一：主进程落库的那条（persistCoworkRunErrorMessage），content 就是 gate 原话。
   const persisted = resolveActiveCoworkError([
@@ -576,4 +576,25 @@ test('暂停任务中止的一轮：错误条照弹，且与定时任务详情�
   expect(result).not.toBeNull();
   expect(result?.title).toBe(PAUSED_COPY);
   expect(result?.title).toBe(i18nService.t('scheduledTasksRunCancelledJobPaused'));
+});
+
+// 同一支的另一半：用户**删除任务 / 取消某次运行**时，引擎中止在跑的那一轮
+// （`Cron job removed by operator.` / `Cancelled by operator.`）。它与暂停是两句不同的话
+//（详情页亦然：scheduledTasksRunCancelled vs ...JobPaused），所以这里连「不能显示成
+// 暂停那句」一起钉住。
+test('删除任务/取消运行中止的一轮：文案与详情页的「本次运行已取消。」同句', () => {
+  const CANCELLED_COPY = i18nService.t('coworkErrorCronRunCancelledByOperator');
+  const result = resolveActiveCoworkError([
+    cronTurnUser('u1', '每天发一条英语口语对话'),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: CANCELLED_COPY,
+      metadata: { error: CANCELLED_COPY },
+    }),
+  ]);
+
+  expect(result).not.toBeNull();
+  expect(result?.title).toBe(i18nService.t('scheduledTasksRunCancelled'));
+  expect(result?.title).not.toBe(i18nService.t('scheduledTasksRunCancelledJobPaused'));
 });

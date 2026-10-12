@@ -178,8 +178,8 @@ const translations: Record<LanguageType, Record<string, string>> = {
       '以 JSON 格式填写需要透传给模型的额外参数，如 {"reasoning_effort": "high"}。这些参数将直接传递给模型 API。',
     customParamsInvalidJson: '自定义参数格式不正确，请输入合法的 JSON 对象',
     kimiK3CustomParamsConflict: '以下参数由 Kimi K3 自动配置管理，请从自定义参数中移除：{keys}',
-    serverModelMetadataUnavailable: '套餐模型信息暂不可用，请刷新后重试',
-    serverModelRuntimeProfileUnsupported: '套餐模型兼容配置不受支持',
+    serverModelMetadataUnavailable: '平台模型信息暂不可用，请刷新后重试',
+    serverModelRuntimeProfileUnsupported: '平台模型兼容配置不受支持',
     serverModelToolCallingUnavailable: '该模型尚未开放任务工具调用',
     serverModelAgenticNotReady: '该模型正在进行任务能力验证',
     imageInput: '图像',
@@ -2161,7 +2161,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // Cowork 错误消息
     coworkErrorAuthInvalid: 'API 密钥无效或已过期，请在设置中检查并更新您的 API 密钥。',
     coworkErrorAuthMissing: '模型凭证未同步成功，请重启应用或重新登录后再试。',
-    coworkErrorNextWorkLoginExpired: '登录状态已过期，请重新登录后继续使用 NextWork 套餐模型。',
+    coworkErrorNextWorkLoginExpired: '登录状态已过期，请重新登录后继续使用 NextWork 平台模型。',
     coworkErrorOAuthInvalid: 'OAuth 授权已失效或权限不足，请重新授权后重试。',
     coworkErrorModelAccessDenied: '当前账号无权访问该模型，请切换模型或检查服务商账号权限。',
     // 与 agentModelInvalidHint 共用同一句话：模型下架 / 账号拿不到模型时，界面上
@@ -2277,6 +2277,10 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // （scheduledTasksRunCancelledJobPaused 与之同句）—— 同一个事件在界面上只有
     // 一种说法。
     coworkErrorCronRunDisabledByOperator: '任务已暂停，正在执行的本次运行已取消。',
+    // 操作者删除任务 / 直接取消某次运行，正在跑的那一轮被引擎中止。与上一条刻意
+    // 分开（暂停与取消是两句，定时任务运行历史亦然）；文案与详情页的
+    // scheduledTasksRunCancelled 一字不差。
+    coworkErrorCronRunCancelledByOperator: '本次运行已取消。',
     // 输出长度上限的**交互提醒卡片**上的按钮与文案（2026-10-10）。这一种的出口不是
     //「重发上一条用户消息」，而是「接着做」或「换个上下文重来」，判定与理由见
     // coworkActiveError 的 outputLimitStopped / outputLimitNoSpace。
@@ -2320,7 +2324,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkOutputLimitNewChatHint: '这次对话留在侧边栏，新对话会带上已完成的部分接着做。',
     coworkErrorTechnicalDetails: '技术详情',
     coworkErrorModelLabel: '模型',
-    coworkErrorModelSourceNextWorkPlan: 'NextWork 套餐',
+    coworkErrorModelSourceNextWorkPlan: 'NextWork 平台',
     coworkErrorModelSourceCustomModel: '自定义模型',
     coworkSessionLockLongRunning: '任务仍在后台执行，你可以继续等待或开始新对话。',
     coworkSessionLockNewConversation: '新开对话',
@@ -4249,8 +4253,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     customParamsInvalidJson: 'Invalid JSON format. Please enter a valid JSON object.',
     kimiK3CustomParamsConflict:
       'These parameters are managed automatically for Kimi K3. Remove them from Custom Params: {keys}',
-    serverModelMetadataUnavailable: 'Package model information is temporarily unavailable. Refresh and try again.',
-    serverModelRuntimeProfileUnsupported: 'The package model compatibility profile is not supported.',
+    serverModelMetadataUnavailable: 'Platform model information is temporarily unavailable. Refresh and try again.',
+    serverModelRuntimeProfileUnsupported: 'The platform model compatibility profile is not supported.',
     serverModelToolCallingUnavailable: 'Task tool calling is not yet available for this model.',
     serverModelAgenticNotReady: 'This model is still undergoing task capability validation.',
     imageInput: 'Image',
@@ -6352,7 +6356,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkErrorAuthMissing:
       'Model credentials did not sync. Restart the app or sign in again, then retry.',
     coworkErrorNextWorkLoginExpired:
-      'Your login session has expired. Sign in again to continue using NextWork plan models.',
+      'Your login session has expired. Sign in again to continue using NextWork platform models.',
     coworkErrorOAuthInvalid:
       'OAuth authorization is invalid or missing required access. Re-authenticate and try again.',
     coworkErrorModelAccessDenied:
@@ -6453,6 +6457,10 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // as the scheduled-task detail page / run history
     // (scheduledTasksRunCancelledJobPaused).
     coworkErrorCronRunDisabledByOperator: 'The task was paused, so this run was cancelled.',
+    // Same split as the Chinese copy: pausing and cancelling are two different
+    // things (the scheduled-task run history says so too). Matches
+    // scheduledTasksRunCancelled.
+    coworkErrorCronRunCancelledByOperator: 'This run was cancelled.',
     // Buttons and copy for the output-limit **interactive reminder card** (2026-10-10).
     // See coworkActiveError.outputLimitStopped / outputLimitNoSpace for why this case
     // exits differently. The "outputLimit" in the first three keys is a leftover: they
@@ -6496,7 +6504,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkOutputLimitNewChatHint: 'Keep this conversation in the sidebar — the new one picks up what is already done.',
     coworkErrorTechnicalDetails: 'Technical details',
     coworkErrorModelLabel: 'Model',
-    coworkErrorModelSourceNextWorkPlan: 'NextWork plan',
+    coworkErrorModelSourceNextWorkPlan: 'NextWork platform',
     coworkErrorModelSourceCustomModel: 'Custom model',
     coworkSessionLockLongRunning: 'The task is still running in the background. You can keep waiting or start a new conversation.',
     coworkSessionLockNewConversation: 'New conversation',

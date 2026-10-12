@@ -50,7 +50,7 @@ export function containsChinese(text: string): boolean {
 }
 
 /**
- * 翻译候选模型：从当前账号的套餐模型清单里取，轻量模型优先。
+ * 翻译候选模型：从当前账号的平台模型清单里取，轻量模型优先。
  *
  * 为什么不再写死名字：清单是服务端下发的、与账号实际可用模型同一份数据
  * （`auth:getModels` → `modelSlice.availableModels`，`Model.id` 就是网关的 modelId）。

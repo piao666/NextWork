@@ -157,6 +157,29 @@ test('lifecycle: the restart-interrupted rule does not swallow the other restart
   expect(classifyError('gateway is draining before restart')).toBe('coworkErrorGatewayDraining');
 });
 
+// 2026-10-12：操作者删除任务 / 直接取消某次运行时，正在跑的那一轮被引擎中止。引擎
+// 有两条原文（`Cron job removed by operator.` 来自 active-jobs.ts 的删除路径，
+// `Cancelled by operator.` 是 active-run-cancellation.ts 的默认兜底原因）。两者在表里
+// 一个词都认不出来，整条落到「任务执行出错。可以点『重试』」—— 可这是用户自己的动作，
+// 而那一轮已经不跑了，重试没有对象。与暂停那条（CronRunDisabledByOperator）一起，
+// 让对话侧和定时任务详情页说同一句话。
+test('lifecycle: a run cancelled by the operator maps to its own key', () => {
+  expect(classifyError('Cron job removed by operator.')).toBe('coworkErrorCronRunCancelledByOperator');
+  expect(classifyError('cron job removed by operator')).toBe('coworkErrorCronRunCancelledByOperator');
+  expect(classifyError('Cancelled by operator.')).toBe('coworkErrorCronRunCancelledByOperator');
+  expect(classifyError('agent run cancelled by operator')).toBe('coworkErrorCronRunCancelledByOperator');
+});
+
+// 反证：删任务那条不能把「暂停」抢走 —— 两者是两句话（「任务已暂停，正在执行的本次
+// 运行已取消。」vs「本次运行已取消。」），合并了定时任务详情页与对话侧就又对不上。
+test('lifecycle: the operator-cancelled rule does not swallow the operator-disabled copy', () => {
+  expect(classifyError('Cron job disabled by operator.')).toBe('coworkErrorCronRunDisabledByOperator');
+  // 反过来，「重启打断」也不该被这条吃掉。
+  expect(classifyError('cron: job interrupted by gateway restart')).toBe(
+    'coworkErrorCronRunInterruptedByRestart',
+  );
+});
+
 // ==================== Billing errors ====================
 
 test('billing: DeepSeek insufficient_balance', () => {

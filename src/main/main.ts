@@ -1932,7 +1932,7 @@ const waitForGatewayLastGoodServerModels = async (
 ): Promise<boolean> => {
   if (openClawGatewayLastGoodConfigHasServerModels(modelIds)) return true;
   // F4 同款竞态的 run-gate 补齐：网关冷启动 ~13s 内 last-good 尚未落盘，
-  // 立即判 false 会把"引擎还在启动"误报成"套餐模型信息暂不可用"。
+  // 立即判 false 会把"引擎还在启动"误报成"平台模型信息暂不可用"。
   // 引擎在 starting/running 时轮询等它写完；引擎已停/出错时不再空等。
   const manager = getOpenClawEngineManager();
   const deadline = Date.now() + timeoutMs;

@@ -85,7 +85,7 @@ import { buildCoworkSystemPrompt } from './skillSystemPrompt';
 /**
  * 过滤掉指向已下架模型的陈旧引用：可用则原样返回，失效则返回空串。
  * 上游下架模型后，会话/agent 里残留的旧引用会让主进程前置校验把整轮拒成
- * "套餐模型信息暂不可用"，用户重试多少次都无效（0921 实测），所以发送前统一
+ * "平台模型信息暂不可用"，用户重试多少次都无效（0921 实测），所以发送前统一
  * 在这里过滤，交给主进程回落到 agent 默认模型。
  */
 function resolveUsableModelRef(
@@ -915,7 +915,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       // 见 services/modelModePreference.ts 文件头）。
       //
       // 原先这里填的是 agent 当前选中模型（选中模型已失效时留空 —— 拿失效引用当
-      // override 发下去，主进程会按会话 override 做前置校验并整轮拒绝「套餐模型信息
+      // override 发下去，主进程会按会话 override 做前置校验并整轮拒绝「平台模型信息
       // 暂不可用」，用户重试多少次都无效）。但那个值与 agent 默认模型同值，引擎本来
       // 就照用它（下面几条出口留空时都由 agent 默认兜底），唯一实际效果是让新会话在
       // 模式判定里长得像「老会话的预填态」（override == agent 默认），于是「上次在

@@ -139,7 +139,7 @@ describe('formatCoworkErrorDetailText', () => {
 
     expect(text).toBe([
       '服务商: nextwork-server',
-      '模型来源: 平台套餐',
+      '模型来源: 平台模型',
       '原始错误: nextwork 请求失败.',
     ].join('\n'));
   });

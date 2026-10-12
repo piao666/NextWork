@@ -116,7 +116,7 @@ const annotateRunsWithContentInspection = <T extends { error?: string | null }>(
  *      （网络 / 限流 / 模型不允许 / schema 不符…），都轮不到欠费来解释；
  *   2. error 里还没有欠费证据（有就说明别处已经带上了，不重复追加）；
  *   3. 同进程的 token proxy 在 TTL 内确实收到过上游的欠费原文（瞬时型），
- *      或服务端最近下发的套餐模型清单是空的（状态型：额度耗尽服务端就不下发
+ *      或服务端最近下发的平台模型清单是空的（状态型：额度耗尽服务端就不下发
  *      模型目录，此时引擎连一次请求都发不出去，proxy 那条证据赶不上）；
  *   4. 追加后的文本必定命中渲染层的余额规则 —— 上游原话本身带「额度不足」，
  *      状态型那条由我们自己把话说明白。
@@ -130,9 +130,9 @@ const UNINFORMATIVE_RUN_ERROR_KEYS: ReadonlySet<string> = new Set([
   'coworkErrorUnknown',
 ]);
 
-/** 套餐模型清单为空时的判词 —— 见本函数注释第 3 条。 */
+/** 平台模型清单为空时的判词 —— 见本函数注释第 3 条。 */
 const EMPTY_PLAN_CATALOG_QUOTA_NOTICE =
-  '账号余额不足：服务端已不再下发任何套餐模型';
+  '账号余额不足：服务端已不再下发任何平台模型';
 
 const annotateErrorWithQuotaExhaustion = (raw: string): string | null => {
   const trimmed = raw.trim();

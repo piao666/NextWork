@@ -2456,7 +2456,7 @@ const getEnterpriseQuotaErrorMessage = (
  * （imGatewayManager）说的都是企业版那句，会话错误条没有理由说另一句。
  *
  * 2026-09-28 测试反馈：同一个余额不足，会话错误条说「登录状态已过期，请重新登录后
- * 继续使用 NextWork 套餐模型。」、定时任务详情页说「当前余额不足，请企业管理员充值后
+ * 继续使用 NextWork 平台模型。」、定时任务详情页说「当前余额不足，请企业管理员充值后
  * 继续使用」，并排看是两句不同的话。归类归归类，文案只有一句。
  *
  * 只换文案，不动判定：企业配额那三种精确文案（成员周期额度/共享额度/积分包过期）
@@ -13988,7 +13988,7 @@ this.logAssistantModelLabel(
       //
       // modelSource 的取法与 buildTurnErrorDetail 同源（turn.model → provider →
       // resolveModelSourceForOpenClawProvider）：取不到 provider 时给 undefined，
-      // 函数会退到不提「最大输出 Token」的那条 —— 套餐模型没有这个设置项。
+      // 函数会退到不提「最大输出 Token」的那条 —— 平台模型没有这个设置项。
       let outputLimitModelRef = turn.model?.trim() || '';
       if (!outputLimitModelRef) {
         try {

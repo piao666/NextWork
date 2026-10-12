@@ -154,7 +154,7 @@ browserCredentialApprovalHeader: '保存的登录信息',
 
     // Cowork error messages (shared with renderer via classifyErrorKey)
     coworkErrorAuthInvalid: 'API 密钥无效或已过期，请检查配置。',
-    coworkErrorLobsterAILoginExpired: '登录状态已过期，请重新登录后继续使用 LobsterAI 套餐模型。',
+    coworkErrorLobsterAILoginExpired: '登录状态已过期，请重新登录后继续使用 LobsterAI 平台模型。',
     coworkErrorOAuthInvalid: 'OAuth 授权已失效或权限不足，请重新授权后重试。',
     coworkErrorModelAccessDenied: '当前账号无权访问该模型，请切换模型或检查服务商账号权限。',
     coworkErrorModelUnavailable: '当前模型已不可用，请重新选择',
@@ -234,8 +234,8 @@ browserCredentialApprovalHeader: '保存的登录信息',
     coworkErrorServerError: '服务端出现错误，请稍后重试。',
     coworkErrorEngineNotReady: 'AI 引擎正在启动中，请稍等几秒后重试。',
     coworkErrorAgentMissing: '这个数字员工已被删除，对话无法继续。请在左侧新建对话再试。',
-    serverModelMetadataUnavailable: '套餐模型信息暂不可用，请刷新后重试。',
-    serverModelRuntimeProfileUnsupported: '该套餐模型的任务兼容配置不受当前版本支持。',
+    serverModelMetadataUnavailable: '平台模型信息暂不可用，请刷新后重试。',
+    serverModelRuntimeProfileUnsupported: '该平台模型的任务兼容配置不受当前版本支持。',
     serverModelToolCallingUnavailable: '该模型尚未开放任务工具调用。',
     serverModelAgenticNotReady: '该模型正在进行任务能力验证，请稍后再试。',
     coworkErrorModelStreamEmptySseData:
@@ -264,11 +264,17 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // 个事件在界面上只有一种说法（renderer 侧同 key 的兄弟条目
     // scheduledTasksRunCancelledJobPaused 与它同句）。
     coworkErrorCronRunDisabledByOperator: '任务已暂停，正在执行的本次运行已取消。',
+    // 操作者把任务删了 / 直接取消了某次运行，正在跑的那一轮被引擎中止（引擎原文
+    // `Cron job removed by operator.` 或 `Cancelled by operator.`，见
+    // CoworkErrorI18nKey.CronRunCancelledByOperator）。与上一条分开是**刻意的**：
+    // 暂停说的是「任务没了这一轮」，这条说的是「这一轮被取消」，定时任务运行历史
+    // 也是两句（scheduledTasksRunCancelled）。这里与那句一字不差。
+    coworkErrorCronRunCancelledByOperator: '本次运行已取消。',
     coworkErrorToolLoopBlocked: '模型重复调用了同一工具，任务已停止以避免无效循环。请重试或换一种说法。',
     // 输出长度上限（stopReason=length）从「未完成」兜底里拆出来单独成条：兜底文案只说
     // 「没有产出」，用户不知道该做什么。两条按**能否调到设置**分叉，判定见
     // resolveOpenClawOutputLimitErrorMessage —— 只有用户自配的 provider 才有
-    // 「最大输出 Token」这一项，套餐模型（LobsterAIPlan）没有，所以那条不能提设置。
+    // 「最大输出 Token」这一项，平台模型（LobsterAIPlan）没有，所以那条不能提设置。
     //
     // 2026-10-10 措辞定稿（当天来回改过三轮，别再往口语化上改）：
     //   ① **书面、精简**。用户原话「不要口语化」「不要说一些奇怪的话」——
@@ -696,7 +702,7 @@ browserCredentialApprovalHeader: 'Saved login',
     // Cowork error messages
     coworkErrorAuthInvalid: 'Invalid or expired API key. Please check your configuration.',
     coworkErrorLobsterAILoginExpired:
-      'Your login session has expired. Sign in again to continue using LobsterAI plan models.',
+      'Your login session has expired. Sign in again to continue using LobsterAI platform models.',
     coworkErrorOAuthInvalid: 'OAuth authorization is invalid or missing required access. Re-authenticate and try again.',
     coworkErrorModelAccessDenied: 'This account is not allowed to access the selected model. Switch models or check provider account permissions.',
     coworkErrorModelUnavailable: 'Model unavailable. Please select another',
@@ -764,9 +770,9 @@ browserCredentialApprovalHeader: 'Saved login',
     coworkErrorAgentMissing:
       'This digital employee has been deleted, so this conversation cannot continue. Start a new conversation from the sidebar.',
     serverModelMetadataUnavailable:
-      'Package model information is temporarily unavailable. Refresh and try again.',
+      'Platform model information is temporarily unavailable. Refresh and try again.',
     serverModelRuntimeProfileUnsupported:
-      'This package model task profile is not supported by the current version.',
+      'This platform model task profile is not supported by the current version.',
     serverModelToolCallingUnavailable:
       'Agent tool calling is not enabled for this model yet.',
     serverModelAgenticNotReady:

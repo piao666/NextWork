@@ -128,6 +128,33 @@ export const CoworkErrorI18nKey = {
    */
   CronRunDisabledByOperator: 'coworkErrorCronRunDisabledByOperator',
   /**
+   * 操作者把定时任务**删掉**（或直接取消某次运行），正在跑的那一轮被引擎中止。
+   * 引擎有两条原文都落在这里（见 ERROR_RULES 里那条合并规则）：
+   *   - `Cron job removed by operator.` —— 删除任务时取消在跑的 job
+   *     （openclaw/src/cron/active-jobs.ts）；
+   *   - `Cancelled by operator.` —— 取消运行的**默认兜底原因**，任何「中止在跑的
+   *     run」动作没给出更具体的原因时都用它
+   *     （openclaw/src/cron/service/active-run-cancellation.ts）。
+   *
+   * 与 CronRunDisabledByOperator 分开：那句说的是「任务被暂停，这一轮跟着没了」，
+   * 这句说的是「这一轮被取消」—— 定时任务详情页 / 运行历史也是两句
+   *（scheduledTasksRunCancelledJobPaused vs scheduledTasksRunCancelled），
+   * 对话侧照抄，别合并成一句。
+   *
+   * 为什么必须有这条：这两句原文在 ERROR_RULES 里一个词都认不出来，整条落到
+   * CoworkErrorI18nKey.Unknown 的「任务执行出错。可以点『重试』把这条消息再发一次」
+   * —— 可这是用户自己删除/取消的动作，不是故障，而「重试」更是没有对象（那一轮
+   * 已经不跑了）。2026-10-12 用户要求把定时任务详情页与对话记录两边的说法统一，
+   * 连同上一支一起收（详情页那边由 scheduledTasks/utils.ts 的
+   * CRON_JOB_REMOVED_BY_OPERATOR_RE 负责，两条链路认的是同一批原文）。
+   *
+   * 普通对话里也会出现 `Cancelled by operator.`（subagent 被 kill、exec 任务被取消
+   * —— openclaw/src/agents/bash-tools.exec-task-tracking.ts）。那句话的语义在所有
+   * 语境下都是「操作者主动中止了这一轮」，归到这里比落到「任务执行出错，请重试」
+   * 准确：用户点的是停止，不是撞了故障。
+   */
+  CronRunCancelledByOperator: 'coworkErrorCronRunCancelledByOperator',
+  /**
    * 引擎「这一跑没有产出任何可见回复」的兜底模板（incomplete turn：
    * `Agent couldn't generate a response.` / `The agent run failed before
    * producing a reply.`）。刻意与 ModelRequestFailed 分开 —— 那条说的是
@@ -335,7 +362,7 @@ const ERROR_RULES: Array<[RegExp, string]> = [
   [/Function tools with reasoning_effort are not supported.*use \/v1\/responses/i, CoworkErrorI18nKey.ApiModeUnsupported],
   [/['"]name['"] is a required property\s*-\s*['"]tools\.|invalid value:\s*web_search,?\s*value must be [`'\"]?function[`'\"]?/i, CoworkErrorI18nKey.ToolCallingUnsupported],
   [/encrypted content.*could not be (?:verified|decrypted|parsed)/i, CoworkErrorI18nKey.ConversationContentInvalid],
-  // 套餐模型前置校验的判定文案（main 的 `evaluateServerModelRunGate` →
+  // 平台模型前置校验的判定文案（main 的 `evaluateServerModelRunGate` →
   // `getServerModelRunGateError`，文案是 main/i18n.ts 的 `serverModel*` 一族）。
   //
   // 这几句的特殊之处：**引擎压根没被调用**，判定是主进程自己下的。而
@@ -348,8 +375,12 @@ const ERROR_RULES: Array<[RegExp, string]> = [
   //
   // 映射口径：都归到「这个模型这一轮用不了」那一族。用户能做的动作完全一样
   //（换模型 / 等一会儿），而原生文案里「请刷新后重试」这类说法反而把人支错方向。
-  [/套餐模型的任务兼容配置不受当前版本支持/, CoworkErrorI18nKey.ModelParameterUnsupported],
-  [/套餐模型信息暂不可用/, CoworkErrorI18nKey.ResourceUnavailable],
+  // ⚠️ 这两条同时保留**新旧两种措辞**：2026-10-12 用户拍板产品里不出现「套餐」
+  //（那是上游的订阅概念，我们没有），文案统一改成「平台模型」。但历史会话里
+  // 已经落库的旧文案还要能被认出来 —— 只认新词的话，用户翻旧对话时那几条本地
+  // 判词会掉出这张表，错误条又不弹了。
+  [/套餐模型的任务兼容配置不受当前版本支持|平台模型的任务兼容配置不受当前版本支持/, CoworkErrorI18nKey.ModelParameterUnsupported],
+  [/套餐模型信息暂不可用|平台模型信息暂不可用/, CoworkErrorI18nKey.ResourceUnavailable],
   [/该模型尚未开放任务工具调用/, CoworkErrorI18nKey.ToolCallingUnsupported],
   [/该模型正在进行任务能力验证/, CoworkErrorI18nKey.ModelUnavailable],
   // Gateway / connection issues
@@ -379,6 +410,18 @@ const ERROR_RULES: Array<[RegExp, string]> = [
   [
     /cron\s+job\s+disabled\s+by\s+operator|disabled\s+by\s+operator/i,
     CoworkErrorI18nKey.CronRunDisabledByOperator,
+  ],
+  // 操作者把定时任务删了（或直接取消某次运行），正在跑的那一轮被引擎中止
+  // （见 CoworkErrorI18nKey.CronRunCancelledByOperator）。这里合并两条原文：
+  //   - `Cron job removed by operator.`（删除任务时取消在跑的 job）；
+  //   - `Cancelled by operator.`（取消运行的默认兜底原因）。
+  // 排在上面 disabled 那条之后：正则互不重叠（`disabled` 与 `removed`/`cancelled`
+  // 是不同的词），顺序只为读起来清楚。
+  // 也排在下面 restart 那条之前 —— `job interrupted by gateway restart` 里没有
+  // `operator`，两条同样不重叠。
+  [
+    /cron\s+job\s+removed\s+by\s+operator|removed\s+by\s+operator|cancelled\s+by\s+operator/i,
+    CoworkErrorI18nKey.CronRunCancelledByOperator,
   ],
   // 应用（gateway）重启打断了正在跑的 cron run（见
   // CoworkErrorI18nKey.CronRunInterruptedByRestart）。2026-09-27 23:25 实机：

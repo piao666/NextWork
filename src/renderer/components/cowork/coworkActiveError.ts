@@ -325,7 +325,7 @@ const resolveTitleSourceMessage = (group: CoworkMessage[]): CoworkMessage => {
  * 一组错误的友好主文案。
  *
  * 「模型不可用」压过组内其他任何一条：同一轮里引擎判定 `model not allowed` 之后，
- * 往往还跟着一条主进程前置校验落下的「套餐模型信息暂不可用」，只按尾部那条取文案的话
+ * 往往还跟着一条主进程前置校验落下的「平台模型信息暂不可用」，只按尾部那条取文案的话
  * 用户看到的就是后者 —— 而真正该做的动作是换模型，跟「刷新后重试」毫无关系
  *（2026-09-24 用户实证截图）。这里统一到模型选择器下面那句
  * `agentModelInvalidHint`，同一个模型问题在界面上只有一种说法。
@@ -388,7 +388,7 @@ const UNNAMED_CAUSE_ERROR_KEYS: ReadonlySet<string> = new Set([
  * `hasNamedCause` 看到的 content **已经是译文** —— 而 classifyErrorKey 只认引擎原文，
  * 对译文一无所知，一句说得清清楚楚的错误会被判成「说不出原因」→ 错误条整个不弹。
  * 2026-10-09 用户实测「选 kimi k3 报错，没返回报错 warning 的组件」正是这个形状：
- * 对话流里躺着「该套餐模型的任务兼容配置不受当前版本支持。」，warning 条却没出来。
+ * 对话流里躺着「该平台模型的任务兼容配置不受当前版本支持。」，warning 条却没出来。
  *
  * 判据刻意与 UNNAMED_CAUSE_ERROR_KEYS 对齐：只有**非兜底** key 的译文才算「有原因」，
  * 「模型请求失败…」「任务执行出错…」这两句自己的兜底文案照旧不算。
@@ -804,7 +804,7 @@ interface ErrorDetailBlock {
   text: string;
   /**
    * 该块只是把我们自己的中文文案当成「原始错误」又摊了一遍 —— 消息上没有结构化
-   * detail，原文本身就是写给用户看的那句话（「套餐模型信息暂不可用，请刷新后重试。」）。
+   * detail，原文本身就是写给用户看的那句话（「平台模型信息暂不可用，请刷新后重试。」）。
    * 它已经在错误条标题上出现过，对排查零增量，同一组里另有块可看时不该再复读。
    */
   plainCopy: boolean;
@@ -865,7 +865,7 @@ const mergeGroupErrorDetailLine = (group: CoworkMessage[]): string | null => {
  *
  * 纯文案块（`plainCopy`）只在没有别的块可看时才留最后一条：否则技术详情就成了
  * 同一句话的复读 —— 2026-09-24 用户实证的「原始错误: 模型不可用: nextwork-server/
- * qwen3.6-flash」后面又跟一条「原始错误: 套餐模型信息暂不可用，请刷新后重试。」，
+ * qwen3.6-flash」后面又跟一条「原始错误: 平台模型信息暂不可用，请刷新后重试。」，
  * 后者是错误条标题，摊在这里没有任何技术信息。
  */
 const mergeGroupErrorDetailText = (group: CoworkMessage[]): string | null => {
