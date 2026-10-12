@@ -5170,7 +5170,7 @@ if (isAgentBrowserPreviewTabOpen) {
     // 当前这条错误不是超限形状，但这个会话**还在超限里**（主出路续写又失败了）——
     // 按粘住的那份算：卡片留着、错误条被互斥逻辑挡在外面。理由见 stickyOutputLimit。
     // activeError 为空时不粘：那时对话已经回到正常流，该收的都收掉了。
-    if (!activeError || stickyOutputLimit?.sessionId !== currentSession?.id) return null;
+    if (!activeError || !stickyOutputLimit || stickyOutputLimit.sessionId !== currentSession?.id) return null;
     const allMessages = messages ?? [];
     const stickyIndex = allMessages.findIndex(message => message.id === stickyOutputLimit.error.messageId);
     // 那条超限错误消息已经不在转录里了（被压缩吞掉）—— 上下文整理过，超限已经走出。
