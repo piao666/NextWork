@@ -1,6 +1,7 @@
 import {
   COWORK_IMAGE_ATTACHMENT_PREVIEW_FALLBACK_MAX_BYTES,
   type CoworkImageAttachmentPayload,
+  getCoworkAttachmentImageDataUrls,
   validateCoworkImageAttachmentSize,
 } from '../../shared/cowork/imageAttachments';
 import type { CoworkSelectedTextSnippet } from '../../shared/cowork/selectedText';
@@ -16,6 +17,8 @@ export interface CoworkPromptAttachment {
   isImage?: boolean;
   isDirectory?: boolean;
   dataUrl?: string;
+  /** 多页附件的逐页图片（PDF 专用）。语义与 DraftAttachment.dataUrls 一致。 */
+  dataUrls?: string[];
 }
 
 export interface PreparedCoworkPromptPayload {
@@ -99,10 +102,11 @@ export async function prepareCoworkPromptPayload(
   const createPreview = options.createImagePreviewDataUrl ?? createDefaultImagePreviewDataUrl;
 
   for (const attachment of options.attachments) {
-    let imageDataUrl = attachment.dataUrl;
+    // 多页 PDF 从这里展开：一个附件可能带 N 张图（每页一张），逐张进 imageAttachments。
+    let imageDataUrls = getCoworkAttachmentImageDataUrls(attachment);
     if (
       attachment.isImage
-      && !imageDataUrl
+      && imageDataUrls.length === 0
       && options.modelSupportsImage
       && !attachment.path.startsWith('inline:')
       && options.readFileAsDataUrl
@@ -110,64 +114,71 @@ export async function prepareCoworkPromptPayload(
       try {
         const result = await options.readFileAsDataUrl(attachment.path);
         if (result.success && result.dataUrl) {
-          imageDataUrl = result.dataUrl;
+          imageDataUrls = [result.dataUrl];
         }
       } catch {
         // Keep the attachment as a path when the file cannot be rehydrated.
       }
     }
 
-    if (!attachment.isImage || !imageDataUrl) continue;
-    const extracted = extractBase64FromDataUrl(imageDataUrl);
-    if (!extracted) continue;
+    if (!attachment.isImage || imageDataUrls.length === 0) continue;
 
-    const sizeValidation = validateCoworkImageAttachmentSize({
-      base64Data: extracted.base64Data,
-    });
-    if (!sizeValidation.ok) {
-      return {
-        success: false,
-        failure: {
-          code: CoworkPromptPayloadFailureCode.ImageTooLarge,
-          attachmentName: attachment.name,
-          sizeBytes: sizeValidation.sizeBytes,
-          maxBytes: sizeValidation.maxBytes,
-        },
-      };
-    }
+    // 一个附件可能出多张图（多页 PDF），逐张产出 payload —— 引擎侧本来就是
+    // 「一条 imageAttachments = 一张图」，这里保持同一形状，引擎侧无需改动。
+    let pushedAny = false;
+    for (const imageDataUrl of imageDataUrls) {
+      const extracted = extractBase64FromDataUrl(imageDataUrl);
+      if (!extracted) continue;
 
-    let previewMimeType: string | undefined;
-    let previewBase64Data: string | undefined;
-    if (sizeValidation.sizeBytes > COWORK_IMAGE_ATTACHMENT_PREVIEW_FALLBACK_MAX_BYTES) {
-      try {
-        const preview = extractBase64FromDataUrl(await createPreview(imageDataUrl));
-        if (preview) {
-          previewMimeType = preview.mimeType;
-          previewBase64Data = preview.base64Data;
-        }
-      } catch {
-        // Report a structured failure below.
-      }
-      if (!previewBase64Data) {
+      const sizeValidation = validateCoworkImageAttachmentSize({
+        base64Data: extracted.base64Data,
+      });
+      if (!sizeValidation.ok) {
         return {
           success: false,
           failure: {
-            code: CoworkPromptPayloadFailureCode.ImagePreviewFailed,
+            code: CoworkPromptPayloadFailureCode.ImageTooLarge,
             attachmentName: attachment.name,
+            sizeBytes: sizeValidation.sizeBytes,
+            maxBytes: sizeValidation.maxBytes,
           },
         };
       }
-    }
 
-    imageAttachments.push({
-      name: attachment.name,
-      mimeType: extracted.mimeType,
-      base64Data: extracted.base64Data,
-      sizeBytes: sizeValidation.sizeBytes,
-      ...(!attachment.path.startsWith('inline:') ? { localPath: attachment.path } : {}),
-      ...(previewMimeType && previewBase64Data ? { previewMimeType, previewBase64Data } : {}),
-    });
-    imageAttachmentPathsWithPayload.add(attachment.path);
+      let previewMimeType: string | undefined;
+      let previewBase64Data: string | undefined;
+      if (sizeValidation.sizeBytes > COWORK_IMAGE_ATTACHMENT_PREVIEW_FALLBACK_MAX_BYTES) {
+        try {
+          const preview = extractBase64FromDataUrl(await createPreview(imageDataUrl));
+          if (preview) {
+            previewMimeType = preview.mimeType;
+            previewBase64Data = preview.base64Data;
+          }
+        } catch {
+          // Report a structured failure below.
+        }
+        if (!previewBase64Data) {
+          return {
+            success: false,
+            failure: {
+              code: CoworkPromptPayloadFailureCode.ImagePreviewFailed,
+              attachmentName: attachment.name,
+            },
+          };
+        }
+      }
+
+      imageAttachments.push({
+        name: attachment.name,
+        mimeType: extracted.mimeType,
+        base64Data: extracted.base64Data,
+        sizeBytes: sizeValidation.sizeBytes,
+        ...(!attachment.path.startsWith('inline:') ? { localPath: attachment.path } : {}),
+        ...(previewMimeType && previewBase64Data ? { previewMimeType, previewBase64Data } : {}),
+      });
+      pushedAny = true;
+    }
+    if (pushedAny) imageAttachmentPathsWithPayload.add(attachment.path);
   }
 
   const attachmentLines = options.attachments

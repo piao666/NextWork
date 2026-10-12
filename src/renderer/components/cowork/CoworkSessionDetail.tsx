@@ -170,6 +170,7 @@ import {
   canScrollElementInWheelDirection,
   isWheelScrollingAwayFromBottom,
   shouldAutoScrollForPosition,
+  shouldLoadNewerConversationMessages,
   shouldShowConversationScrollFade,
 } from './conversationScrollPolicy';
 import { type ActiveCoworkError,resolveActiveCoworkError } from './coworkActiveError';
@@ -195,6 +196,7 @@ import {
   resolveOutputLimitChoice,
   resolveOutputLimitPromptMode,
 } from './outputLimitPrompt';
+import { isPdfFilePath, renderPdfPagesForVision } from './pdfVisionRender';
 import PlanConfirmationCard from './PlanConfirmationCard';
 import { parseProposedPlanBlock } from './proposedPlanParser';
 import { buildSelectedKitContextPrompt } from './selectedKitContextPrompt';
@@ -1507,6 +1509,8 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     top: number;
   } | null>(null);
   const isLoadingMoreMessagesRef = useRef(false);
+  /** 尾部补页的防重入闸（与 isLoadingMoreMessagesRef 对称，见 loadNewerMessages）。 */
+  const isLoadingNewerMessagesRef = useRef(false);
   const prevScrollHeightRef = useRef<number | null>(null);
   const scrollToBottomIntentRef = useRef(false);
   const scrollToBottomSettleTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
@@ -4543,6 +4547,35 @@ if (isAgentBrowserPreviewTabOpen) {
     }
 
 
+    // Load newer messages when scrolled past the loaded window's bottom.
+    // 与上面「加载更老」对称。rail 第一条 / 搜索定位走 loadMessageWindowAroundIndex，
+    // 会把窗口整个换到会话前一段（日志里就是 skipped item 0 ... 之后那次 2575px 跳转），
+    // 那之后往下滚到底本该继续补消息 —— 但此前从 store 到 service 都没有往「更新」方向
+    // 的入口（shouldLoadNewerConversationMessages 写好了却零引用），用户滚到窗口底部就
+    // 再也下不来。2026-10-12 接上这条路径。
+    if (!isLoadingNewerMessagesRef.current) {
+      const newerSessionId = currentSession?.id;
+      const loadedCount = currentSession?.messages.length ?? 0;
+      const windowOffset = currentSession?.messagesOffset ?? 0;
+      const totalCount = currentSession?.totalMessages ?? loadedCount;
+      if (
+        newerSessionId
+        && shouldLoadNewerConversationMessages(
+          windowOffset,
+          loadedCount,
+          totalCount,
+          distanceToBottom,
+          false,
+        )
+      ) {
+        isLoadingNewerMessagesRef.current = true;
+        logDetailDiagnostic(`loading newer messages after scrolling past the loaded window bottom for session ${newerSessionId}; window has ${loadedCount} of ${totalCount} messages from offset ${windowOffset}.`);
+        coworkService.loadNewerMessages(newerSessionId).catch(() => false).finally(() => {
+          isLoadingNewerMessagesRef.current = false;
+        });
+      }
+    }
+
     // Skip index recalculation during programmatic navigation
     if (isNavigatingRef.current) return;
 
@@ -4979,13 +5012,37 @@ if (isAgentBrowserPreviewTabOpen) {
             showToast(i18nService.t('coworkImageAttachmentOriginalMissing'));
             return;
           }
+          const previewPath = preview.localPath;
+
+          // 取回这个附件的图片。PDF 必须按原路径重新渲染全部页 —— 历史里的预览
+          // 只有首页，而 readFileAsDataUrl 读出来的是 PDF 原文（不是页图）。
+          // 渲染出的每一页都带着同一个 localPath，`setImageAttachments` 会按
+          // localPath 把它们合回一个附件。
+          let previewImageDataUrls: string[];
           try {
-            const readResult = await window.electron.dialog.readFileAsDataUrl(preview.localPath);
-            if (!readResult.success || !readResult.dataUrl) {
-              showToast(i18nService.t('coworkImageAttachmentOriginalMissing'));
-              return;
+            if (isPdfFilePath(previewPath)) {
+              const rendered = await renderPdfPagesForVision(previewPath);
+              if (!rendered.success) {
+                showToast(i18nService.t('coworkImageAttachmentOriginalMissing'));
+                return;
+              }
+              previewImageDataUrls = rendered.dataUrls;
+            } else {
+              const readResult = await window.electron.dialog.readFileAsDataUrl(previewPath);
+              if (!readResult.success || !readResult.dataUrl) {
+                showToast(i18nService.t('coworkImageAttachmentOriginalMissing'));
+                return;
+              }
+              previewImageDataUrls = [readResult.dataUrl];
             }
-            const extracted = extractBase64FromDataUrl(readResult.dataUrl);
+          } catch (error) {
+            console.warn('[CoworkSessionDetail] failed to restore image attachment for re-edit:', error);
+            showToast(i18nService.t('coworkImageAttachmentOriginalMissing'));
+            return;
+          }
+
+          for (const previewImageDataUrl of previewImageDataUrls) {
+            const extracted = extractBase64FromDataUrl(previewImageDataUrl);
             if (!extracted) {
               showToast(i18nService.t('coworkImageAttachmentOriginalMissing'));
               return;
@@ -4994,12 +5051,8 @@ if (isAgentBrowserPreviewTabOpen) {
               name: preview.name,
               mimeType: extracted.mimeType,
               base64Data: extracted.base64Data,
-              localPath: preview.localPath,
+              localPath: previewPath,
             });
-          } catch (error) {
-            console.warn('[CoworkSessionDetail] failed to restore image attachment for re-edit:', error);
-            showToast(i18nService.t('coworkImageAttachmentOriginalMissing'));
-            return;
           }
         }
         imageAttachments = restoredImages;
@@ -6596,7 +6649,10 @@ if (isAgentBrowserPreviewTabOpen) {
           onScroll={handleMessagesScroll}
           onWheel={handleMessagesWheel}
           onMouseUp={handleAssistantTextSelection}
-          className="cowork-scrollbar relative h-full min-h-0 overflow-y-auto pt-3"
+          // pb-16 与底部那层 h-16 的淡化遮罩等高：遮罩只在 isArtifactPanelExpanded 时
+          // 才关掉，滚到哪儿都盖着，底缘是最不透明的一段；没有这段留白的话，
+          // 最后一条消息紧贴容器底，正好被吃掉一截，看起来就是「内容滚不到底」。
+          className="cowork-scrollbar relative h-full min-h-0 overflow-y-auto pt-3 pb-16"
           style={{ scrollbarGutter: 'stable both-edges' }}
         >
           {selectedTextAction && (
@@ -6649,10 +6705,12 @@ if (isAgentBrowserPreviewTabOpen) {
           >
             {/* 按比例的滚动位置滑块：可滑动区间与「线区」严格同高（上下各让出一个箭头位），
                 位置 = 会话容器的滚动比例，滚一点动一点。不在线上叠它 —— 线是「哪一轮」的锚点，
-                滑块是「滚到哪」的连续量，两者刻意分开：原生滚动条在最右，这个贴轨道左侧的空白。 */}
+                滑块是「滚到哪」的连续量，两者刻意分开：原生滚动条在最右，这个贴轨道左侧的空白。
+                2026-10-12 起整块 hidden：它与紧挨右侧的原生滚动条职责重叠，并排看着像双滚动条；
+                「滚到哪」交给原生滚动条即可，轨道只负责「哪一轮」。实现保留，去掉 hidden 即恢复。 */}
             <div
               aria-hidden="true"
-              className="pointer-events-none absolute left-0 w-1"
+              className="pointer-events-none absolute left-0 w-1 hidden"
               style={{ top: RAIL_EDGE_INSET, bottom: RAIL_EDGE_INSET }}
             >
               <div
@@ -6691,8 +6749,13 @@ if (isAgentBrowserPreviewTabOpen) {
             <div
               ref={railLinesRef}
               onWheel={handleRailWheel}
-              className="overflow-y-auto overscroll-contain min-h-0"
-              style={{ maxHeight: 'calc(100% - 56px)', scrollbarWidth: 'none' }}
+              // scrollbarWidth:'none' 在这棵树里从来没起作用：index.css 有一条裸的
+              // ::-webkit-scrollbar 规则（等价于 *::-webkit-scrollbar），元素一旦命中它，
+              // Chromium 就整个忽略 scrollbar-width，线区右侧于是冒出一条 6px 滚动条，
+              // 紧挨着容器最右那条原生滚动条，看着就是「两个滚动条」。
+              // .scrollbar-hidden 额外带了 ::-webkit-scrollbar{display:none}，才真藏得住。
+              className="overflow-y-auto overscroll-contain min-h-0 scrollbar-hidden"
+              style={{ maxHeight: 'calc(100% - 56px)' }}
             >
               {railItems.map((msg, idx) => {
                 const isActive = idx === resolvedRailIndex;

@@ -2,6 +2,7 @@ import { PhotoIcon, SpeakerWaveIcon, VideoCameraIcon } from '@heroicons/react/24
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
+import { getCoworkAttachmentImageDataUrls } from '../../../shared/cowork/imageAttachments';
 import {
   filterMediaLabels,
   type MediaLabel,
@@ -117,7 +118,9 @@ const MediaMentionPicker: React.FC<MediaMentionPickerProps> = ({
 export default MediaMentionPicker;
 
 const MiniPreview: React.FC<{ item: MediaLabel }> = ({ item }) => {
-  const [thumbUrl, setThumbUrl] = useState<string | null>(item.attachment.dataUrl ?? null);
+  // 多页 PDF 取首图代表：这个缩略图只帮用户在 @ 列表里认出是哪个附件。
+  const primaryDataUrl = getCoworkAttachmentImageDataUrls(item.attachment)[0] ?? null;
+  const [thumbUrl, setThumbUrl] = useState<string | null>(primaryDataUrl);
   const [hasError, setHasError] = useState(false);
 
   useEffect(() => {
@@ -127,8 +130,8 @@ const MiniPreview: React.FC<{ item: MediaLabel }> = ({ item }) => {
       setThumbUrl(null);
       return;
     }
-    if (item.attachment.dataUrl) {
-      setThumbUrl(item.attachment.dataUrl);
+    if (primaryDataUrl) {
+      setThumbUrl(primaryDataUrl);
       return;
     }
     if (!item.attachment.path || item.attachment.path.startsWith('inline:')) {
@@ -149,7 +152,7 @@ const MiniPreview: React.FC<{ item: MediaLabel }> = ({ item }) => {
     })();
 
     return () => { cancelled = true; };
-  }, [item.attachment.dataUrl, item.attachment.path, item.mediaType]);
+  }, [primaryDataUrl, item.attachment.path, item.mediaType]);
 
   if (item.mediaType === MediaMentionType.Image && thumbUrl && !hasError) {
     return (

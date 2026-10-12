@@ -69,6 +69,8 @@ export interface CoworkSteerAttachment {
   isImage?: boolean;
   isDirectory?: boolean;
   dataUrl?: string;
+  /** 多页附件的逐页图片（PDF 专用）。语义与 DraftAttachment.dataUrls 一致。 */
+  dataUrls?: string[];
 }
 
 export interface CoworkQueuedMediaSelection {

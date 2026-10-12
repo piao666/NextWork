@@ -2,12 +2,12 @@ import { app, BrowserWindow, ipcMain } from 'electron';
 import { existsSync } from 'fs';
 import https from 'https';
 
-import { DINGTALK_REGISTRY_ID, McpIpcChannel } from '../../../shared/mcp/constants';
 import { DingtalkDiagnosticsIpcChannel } from '../../../shared/diagnostics/constants';
+import { DINGTALK_REGISTRY_ID, McpIpcChannel } from '../../../shared/mcp/constants';
 import { normalizeMcpServerUrlInput } from '../../../shared/mcp/url';
 import { coworkLog } from '../../libs/coworkLogger';
-import { ensureDingtalkDws, ensureDingtalkDwsAuth, getDingtalkDwsAuth, getDwsBinaryPath, getPathDwsVersion, resetDingtalkDwsAuth, runDingtalkCliLogin } from '../../libs/dingtalkDwsInstall';
 import { collectDingtalkDiagnostics } from '../../libs/dingtalkDiagnostics';
+import { type DingtalkDwsResetResult, ensureDingtalkDws, ensureDingtalkDwsAuth, getDingtalkDwsAuth, getDwsBinaryPath, getPathDwsVersion, resetDingtalkDwsAuth, runDingtalkCliLogin } from '../../libs/dingtalkDwsInstall';
 import { OpenClawConfigImpact } from '../../libs/openclawConfigImpact';
 import {
   DINGTALK_AUTH_CANCELLED,
@@ -177,10 +177,42 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
    * 回读校验：清完立刻重新探测，把**真实**状态交给调用方，不做假定。
    */
   const disconnectDingtalkAuthTracks = async (reason: string) => {
-    clearDingtalkToken();
-    const dwsReset = await resetDingtalkDwsAuth();
+    // 三步各自容错：清 A 轨令牌 → 登出 B 轨 dws → 重算引擎配置。任何一步失败都
+    // 只记账、**不抛出**。因为「卸载连接器」那条路在调这里之前就把 store 里那条
+    // 记录删掉了：若这里把异常抛出去，DeleteByRegistryId 的 catch 会把整个响应
+    // 判成 success:false，渲染端于是认为「没删掉」、把卡片放回「已安装」，用户
+    // 只能再点一次删除（客户看到的就是「一个删除要删两次」）。失败如实写日志，
+    // 并由下面的回读校验把真实状态透出。
+    try {
+      clearDingtalkToken();
+    } catch (error) {
+      coworkLog(
+        'ERROR',
+        'dingtalk-connect',
+        `${reason}：清 A 轨令牌失败（已跳过，不影响本次卸载/重置的结论）：${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    let dwsReset: DingtalkDwsResetResult;
+    try {
+      dwsReset = await resetDingtalkDwsAuth();
+    } catch (error) {
+      dwsReset = {
+        loggedOut: false,
+        removedLegacyToken: false,
+        message: `dws 登出调用异常：${error instanceof Error ? error.message : String(error)}`,
+      };
+      coworkLog('ERROR', 'dingtalk-connect', `${reason}：${dwsReset.message}`);
+    }
     // 重算配置：A 轨没了就不再注入 dingtalk-mcp-gateway，引擎侧钉钉工具随即消失。
-    syncMcpConfig(syncOpenClawConfig, reason);
+    try {
+      syncMcpConfig(syncOpenClawConfig, reason);
+    } catch (error) {
+      coworkLog(
+        'ERROR',
+        'dingtalk-connect',
+        `${reason}：重算引擎配置失败（授权已清，下次配置同步会再对齐）：${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
     const aAfter = getDingtalkAuthStatus();
     const dwsAfter = getDingtalkDwsAuth();
     coworkLog(

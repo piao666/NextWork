@@ -1163,6 +1163,19 @@ type ActiveTurn = {
   /** Number of app-level pure-empty response retries already attempted for this user turn. */
   emptyResponseRetryAttempt?: number;
   /**
+   * chat.final 不带正文时那次兜底的 chat.history 同步，**请求本身就失败了**
+   * （没有网关客户端 / 请求被网关打回），而不是「成功读到历史、历史里确实没有正文」。
+   *
+   * 这两件事必须分开。后者是 cron 无人值守 run 的合法静默完成（前言允许回
+   * NO_REPLY，引擎的 silent-reply cleanup 会把它从 transcript 里抹掉）；前者只是
+   * 我们没拿到内容，拿它当静默完成，等于替引擎宣布「本来就没有产出」。
+   *
+   * 2026-10-12 就是这么翻的车：chat.history 的 maxChars 常量取了 1e6、超过 schema
+   * 上限 500000，所有兜底请求全被 INVALID_REQUEST 打回，定时任务于是被写成
+   * 「已完成 · 正文为空」——用户看到的就是「显示已完成但什么都没有输出」。
+   */
+  finalHistorySyncErrored?: boolean;
+  /**
    * 渲染层处于手选模型模式（按**会话**判定后下发，见 renderer
    * services/modelModePreference.ts）。2026-10-09 起首页手选不再写 agent 默认
    * 模型，所以「override ≠ agent 默认」通常已能判出手选；这条标志只在两者恰好
@@ -14043,6 +14056,18 @@ this.logAssistantModelLabel(
       // isHeartbeatAckText / isSilentReplyText 两个分支），这里补的是第三条路径：
       // 文本已被引擎抹掉、连字面量都拿不到的那种静默。
       if (!syncedVisibleText && isUnattendedCronRunSessionKey(turn.sessionKey)) {
+        // 兜底那次 chat.history 请求自己就失败了 —— 我们并不知道引擎那边到底有没有
+        // 产出，不能替它宣布「静默完成」，否则定时任务会停在「已完成 · 正文为空」，
+        // 界面上就是一张空白卡片。如实报「未收到有效回复」，让运行状态落在 error 上。
+        if (turn.finalHistorySyncErrored) {
+          console.warn(
+            '[OpenClawRuntime] chat.history fallback failed on an empty cron final; reporting an empty response instead of a silent completion.',
+            `sessionId=${sessionId}`,
+            `runId=${payload.runId ?? turn.runId}`,
+          );
+          this.failPureEmptyResponse(sessionId, turn);
+          return;
+        }
         turn.currentText = '';
         turn.currentAssistantSegmentText = '';
         if (turn.assistantMessageId) {
@@ -16104,6 +16129,7 @@ this.logAssistantModelLabel(
     const client = this.gatewayClient;
     if (!client) {
       console.debug('[OpenClawRuntime] syncFinalAssistant — no gateway client, skipping');
+      turn.finalHistorySyncErrored = true;
       return;
     }
 
@@ -16205,6 +16231,9 @@ this.logAssistantModelLabel(
       }
 
       if (historyMessages) {
+        // 读到历史了 —— 本轮兜底不再是「没跑成」，把失败标志清掉（同一轮里
+        // handleChatFinal 与 deferred completion 会各调一次本函数）。
+        turn.finalHistorySyncErrored = false;
         // Preserve OpenClaw's assistant/tool ordering instead of collapsing all
         // reasoning from the turn into one trailing message. This also runs for
         // thinking-only turns that have no canonical visible text.
@@ -16319,6 +16348,9 @@ this.logAssistantModelLabel(
       this.emit('messageUpdate', sessionId, turn.assistantMessageId, canonicalSegmentText, finalMetadata);
     } catch (error) {
       console.warn('[OpenClawRuntime] chat.history sync after final failed:', error);
+      // 兜底没跑成 —— 调用方据此把「空」判成故障而不是静默完成（见
+      // ActiveTurn.finalHistorySyncErrored）。
+      turn.finalHistorySyncErrored = true;
     }
   }
 

@@ -16,6 +16,7 @@ const makeAttachment = (overrides: Partial<DraftAttachment>): DraftAttachment =>
   name: overrides.name ?? 'file.png',
   isImage: overrides.isImage,
   dataUrl: overrides.dataUrl,
+  dataUrls: overrides.dataUrls,
 });
 
 describe('mediaMentionUtils', () => {
@@ -32,6 +33,34 @@ describe('mediaMentionUtils', () => {
       MediaMentionType.Image,
       MediaMentionType.Image,
     ]);
+  });
+
+  test('counts a multi-page pdf as one image label and references its first page image', () => {
+    // 多页 PDF 是一张卡片（一个附件），所以 @ 标号只占一个；引用里带的 dataUrl
+    // 只是首图代表，真正的逐页图片由 imageAttachments 逐条送出。
+    const labels = computeMediaLabels([
+      makeAttachment({
+        path: 'C:/docs/需求.pdf',
+        name: '需求.pdf',
+        isImage: true,
+        dataUrls: ['data:image/png;base64,AAA', 'data:image/png;base64,BBB'],
+      }),
+      makeAttachment({
+        path: '/tmp/second.png',
+        name: 'second.png',
+        isImage: true,
+        dataUrl: 'data:image/png;base64,CCC',
+      }),
+    ]);
+
+    expect(labels.map(label => label.label)).toEqual(['图片1', '图片2']);
+
+    const refs = extractMediaReferencesFromPrompt('看看 @图片1', labels);
+    expect(refs[0]).toMatchObject({
+      fileName: '需求.pdf',
+      fileId: 'C:/docs/需求.pdf',
+      dataUrl: 'data:image/png;base64,AAA',
+    });
   });
 
   test('numbers mixed media by media type', () => {

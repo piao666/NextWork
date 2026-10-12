@@ -2073,6 +2073,12 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkAddImage: '添加图片',
     coworkInputFileLabel: '输入文件',
     coworkAttachmentRemove: '移除',
+    // PDF 附件一页渲一张图送模型（见 renderer/components/cowork/pdfVisionRender.ts）。
+    // 下面两条是页数/体积双闸门触发时的拒绝提示 —— 宁可不让上传，也不静默丢页。
+    coworkPdfTooManyPages: 'PDF「{name}」共 {count} 页，超过单次 {limit} 页的上限，请拆分后再添加。',
+    coworkPdfTooLarge: 'PDF「{name}」转成图片后体积超过 {limit}，请拆分或压缩后再添加。',
+    coworkPdfRenderFailed: 'PDF「{name}」读取失败，请确认文件是否损坏，或换一种格式。',
+    coworkAttachmentPageCount: '{count} 页',
     coworkShareSession: '分享',
     coworkExportImageInProgress: '正在导出图片...',
     coworkExportImageSuccess: '图片导出成功',
@@ -6264,6 +6270,14 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkAddImage: 'Add Image',
     coworkInputFileLabel: 'Input file',
     coworkAttachmentRemove: 'Remove',
+    // PDF attachments are rendered one image per page (see
+    // renderer/components/cowork/pdfVisionRender.ts). The two messages below are the
+    // refusals for the page-count / total-size gates: we reject the upload rather
+    // than silently dropping pages.
+    coworkPdfTooManyPages: 'This PDF (“{name}”) has {count} pages, which exceeds the {limit}-page limit. Split it and try again.',
+    coworkPdfTooLarge: 'This PDF (“{name}”) exceeds {limit} once converted to images. Split or compress it and try again.',
+    coworkPdfRenderFailed: 'Could not read the PDF “{name}”. Check that the file is not damaged, or try another format.',
+    coworkAttachmentPageCount: '{count} pages',
     coworkShareSession: 'Share',
     coworkExportImageInProgress: 'Exporting image...',
     coworkExportImageSuccess: 'Image exported successfully',

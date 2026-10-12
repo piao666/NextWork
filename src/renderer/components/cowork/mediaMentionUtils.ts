@@ -1,3 +1,4 @@
+import { getCoworkAttachmentImageDataUrls } from '../../../shared/cowork/imageAttachments';
 import type { DraftAttachment } from '../../store/slices/coworkSlice';
 import type { MediaAttachmentRef } from '../../types/mediaGeneration';
 
@@ -190,7 +191,9 @@ export function extractMediaReferencesFromPrompt(
       fileName: item.attachment.name,
       mimeType: getMediaMentionMimeType(item),
       localPath: item.attachment.path.startsWith('inline:') ? undefined : item.attachment.path,
-      dataUrl: item.attachment.dataUrl,
+      // 多页 PDF 在这里只带首图作代表：媒体引用指向的是「整个附件」（@图片N 按附件
+      // 计数，一个 PDF 仍只占一个标号），真正的逐页图片由 imageAttachments 负责送。
+      dataUrl: getCoworkAttachmentImageDataUrls(item.attachment)[0],
       role: MEDIA_ROLE_BY_TYPE[item.mediaType],
     });
   }

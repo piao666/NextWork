@@ -54,6 +54,23 @@ export function stripDataUrlPrefix(value: string): string {
   return match ? match[1] : value.trim();
 }
 
+/**
+ * 取一个附件的图片 data URL 列表（2026-10-12）。
+ *
+ * 附件有两种携带图片的形态：单图的 `dataUrl`，与多页 PDF 的 `dataUrls`。
+ * 消费方一律走这里，不要各自写 `dataUrls ?? dataUrl` —— 各写各的迟早会漏掉一处
+ * （多页 PDF 因此只送出一页，或反过来把单图当空数组丢掉）。
+ */
+export function getCoworkAttachmentImageDataUrls(
+  attachment: { dataUrl?: string; dataUrls?: readonly string[] },
+): string[] {
+  const multi = attachment.dataUrls?.filter(
+    (url): url is string => typeof url === 'string' && url.length > 0,
+  );
+  if (multi && multi.length > 0) return multi;
+  return attachment.dataUrl ? [attachment.dataUrl] : [];
+}
+
 export function estimateBase64DecodedBytes(base64Value: string): number {
   const base64 = stripDataUrlPrefix(base64Value).replace(/\s+/g, '');
   if (!base64) return 0;

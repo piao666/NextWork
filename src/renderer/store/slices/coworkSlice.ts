@@ -52,6 +52,18 @@ export interface DraftAttachment {
   isImage?: boolean;
   isDirectory?: boolean;
   dataUrl?: string;
+  /**
+   * 多页附件的逐页图片（2026-10-12）。
+   *
+   * 目前只有 PDF 会填：一页一张，按页序排列。为什么要挂在**同一个附件**上而不是
+   * 拆成多个附件 —— 附件身份就是 `path`（addDraftAttachment 按 path 去重、卡片
+   * 渲染用 key={path}、移除/查找也全按 path），拆开会让同一个 PDF 出现多张卡片、
+   * 并让 path 失去唯一性。
+   *
+   * 单图附件（粘贴、剪贴板、普通图片）继续只用 dataUrl；消费方请统一走
+   * getCoworkAttachmentImageDataUrls() 取数组，不要各自判断。
+   */
+  dataUrls?: string[];
 }
 
 export const PlanConfirmationState = {
@@ -1193,6 +1205,27 @@ const coworkSlice = createSlice({
     },
 
     /**
+     * Append newer messages when the user scrolls past the loaded window's bottom
+     * (2026-10-12). 对称于 prependMessages：rail 第一条 / 搜索定位会把窗口整个换到
+     * 会话前一段（setMessageWindow），那之后往下滚本该继续补消息，但此前从 store 到
+     * service 都没有往「更新」方向的入口，用户滚到窗口底部就再也下不去了。
+     *
+     * 补的是尾部，窗口起点不动 —— 别改 messagesOffset，它不是换窗。
+     */
+    appendMessages(state, action: PayloadAction<{ sessionId: string; messages: CoworkMessage[] }>) {
+      const { sessionId, messages } = action.payload;
+      if (state.currentSession?.id !== sessionId) return;
+      if (messages.length === 0) return;
+      const existingIds = new Set(state.currentSession.messages.map(m => m.id));
+      const toAppend = messages.filter(m => !existingIds.has(m.id));
+      if (toAppend.length === 0) return;
+      state.currentSession.messages = [...state.currentSession.messages, ...toAppend];
+      for (const message of toAppend) {
+        applyPendingMediaStatusUpdates(state, sessionId, message);
+      }
+    },
+
+    /**
      * 落定一条乐观用户消息（2026-09-26）。
      *
      * 用户按下发送时先在本地画出自己的气泡，主进程把这个 turn 写进对话后在这里
@@ -1704,6 +1737,7 @@ export const {
   settleOptimisticUserMessage,
   removeOptimisticUserMessage,
   prependMessages,
+  appendMessages,
   updateMessageContent,
   updateToolUseMediaStatus,
   setStreaming,

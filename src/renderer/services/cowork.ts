@@ -40,6 +40,7 @@ import {
   addSession,
   addSessionToList,
   appendBtwEntry,
+  appendMessages,
   appendSessions,
   clearBtwComposerIfUnchanged,
   clearCurrentSession,
@@ -2692,6 +2693,55 @@ class CoworkService {
       this.logDiagnostic('info', `older message page for session ${sessionId} was empty at offset ${newOffset}.`);
     } else {
       this.logDiagnostic('warn', `failed to load older messages for session ${sessionId}: ${result.error ?? 'unknown error'}`);
+    }
+    return false;
+  }
+
+  /**
+   * Load newer messages for the current session (scroll-down history).
+   *
+   * 对称于 loadMoreMessages、方向相反（2026-10-12）。窗口被 setMessageWindow 整个换到
+   * 会话前一段之后（rail 第一条 / 搜索定位 / 摘要跳转走的都是 loadMessageWindowAroundIndex），
+   * 用户往下滚到底要把后面的消息补回同一个窗口，但此前没有这条路径 ——
+   * shouldLoadNewerConversationMessages 写好了却零引用，用户滚到窗口底部就再也下不来。
+   *
+   * 补的是尾部：窗口起点不动，别动 messagesOffset。
+   */
+  async loadNewerMessages(sessionId: string): Promise<boolean> {
+    const cowork = window.electron?.cowork;
+    if (!cowork?.getSessionMessages) return false;
+
+    const state = store.getState().cowork;
+    if (state.currentSession?.id !== sessionId) return false;
+
+    const currentOffset = state.currentSession.messagesOffset;
+    const currentMessageCount = state.currentSession.messages.length;
+    const totalMessages = state.currentSession.totalMessages;
+    const nextOffset = currentOffset + currentMessageCount;
+    if (nextOffset >= totalMessages) return false;
+
+    const PAGE_SIZE = 50;
+    const limit = Math.min(PAGE_SIZE, totalMessages - nextOffset);
+
+    this.logDiagnostic(
+      'info',
+      `loading newer messages for session ${sessionId}; current view has ${currentMessageCount} of ${totalMessages} messages from offset ${currentOffset}.`,
+    );
+
+    const result = await cowork.getSessionMessages({ sessionId, limit, offset: nextOffset });
+    if (result.success && result.messages && result.messages.length > 0) {
+      store.dispatch(appendMessages({ sessionId, messages: result.messages }));
+      const nextCount = store.getState().cowork.currentSession?.messages.length ?? currentMessageCount;
+      this.logDiagnostic(
+        'info',
+        `appended newer messages for session ${sessionId}; added ${result.messages.length} messages at offset ${nextOffset}, and the view now has ${nextCount} of ${result.total ?? totalMessages} messages.`,
+      );
+      return true;
+    }
+    if (result.success) {
+      this.logDiagnostic('info', `newer message page for session ${sessionId} was empty at offset ${nextOffset}.`);
+    } else {
+      this.logDiagnostic('warn', `failed to load newer messages for session ${sessionId}: ${result.error ?? 'unknown error'}`);
     }
     return false;
   }

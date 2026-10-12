@@ -611,10 +611,41 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
     if (!pendingDelete || isDeleting) return;
     setIsDeleting(true);
     setActionError('');
+    const isDingtalkUninstall = pendingDelete.kind === 'registryGroup'
+      && pendingDelete.registryId === DINGTALK_REGISTRY_ID;
+    // 乐观移除：点下「确认删除」就当场把卡片从列表摘掉、并把弹窗关掉，不等主进程
+    // 那句 await 回来。卸载钉钉时主进程要登出 B 轨 dws（`dws auth logout` 超时上限
+    // 15s）+ 清 A 轨令牌 + 重算引擎配置（同步会重启网关），IPC 往返动辄十几秒；
+    // 此前整个过程中界面纹丝不动、确认按钮还变灰，用户判定「没删掉」，只好再点一次
+    // ——这就是「删两次」。
+    //
+    // dingtalkLinked 必须**同时**落到 false：下面那条自愈 effect 的条件是「已链接
+    // 却没有记录」，列表刚空那一刻它若还看着旧的 true，会立刻把记录补回来，卡片
+    // 原样复活。两个 setState 在同一个批次里，effect 只会看到收敛后的值。
+    const rollbackServers = servers;
+    const rollbackLinked = dingtalkLinked;
+    if (isDingtalkUninstall) setDingtalkLinked(false);
+    dispatch(setMcpServers(
+      pendingDelete.kind === 'server'
+        ? servers.filter(server => server.id !== pendingDelete.id)
+        : servers.filter(server => server.registryId !== pendingDelete.registryId),
+    ));
+    setPendingDelete(null);
+    // 弹窗已经关了，isDeleting 再挂十几秒只会静默拦住用户点下一个删除（守卫在
+    // handleConfirmDelete 开头）。防重入此刻由 pendingDelete=null 承担，这里放开。
+    setIsDeleting(false);
+
     const result = pendingDelete.kind === 'server'
       ? await mcpService.deleteServer(pendingDelete.id)
       : await mcpService.deleteByRegistryId(pendingDelete.registryId);
     if (!result.success) {
+      // 删失败：把乐观摘掉的卡片原样放回去，钉钉的连接状态也重新问一次真值
+      // （不能停在乐观的「未链接」上——那是我们猜的，不是后端的事实）。
+      dispatch(setMcpServers(rollbackServers));
+      if (isDingtalkUninstall) {
+        setDingtalkLinked(rollbackLinked);
+        refreshDingtalkAuth();
+      }
       setActionError(result.error || i18nService.t('mcpDeleteFailed'));
       setIsDeleting(false);
       reportMcpAction('delete_failed', {
@@ -631,15 +662,15 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
       return;
     }
     if (result.servers) {
-      // 卸载钉钉连接器时，主进程会连带清掉 A/B 两轨授权（记录删了、令牌还在的话
-      // 就白删了）。刷新的顺序要紧：先把「已链接」状态刷成 false，再落空列表——
-      // 反过来的话，列表一空 dingtalkInstalled 立刻变 false，下面那条自愈 effect
-      // 会趁 dingtalkLinked 还是旧值 true 的间隙把记录补回来，卡片看着又回来了。
-      if (pendingDelete.kind === 'registryGroup' && pendingDelete.registryId === DINGTALK_REGISTRY_ID) {
-        await refreshDingtalkAuth();
-      }
+      // 主进程回传的是删除后的权威列表，直接落地（钉钉那条此刻已经不在里面，
+      // 和上面乐观摘掉的结果一致）。
       dispatch(setMcpServers(result.servers));
     }
+    // 卸载钉钉连接器时主进程会连带清掉 A/B 两轨授权。这里的回读只是**校正**：
+    // dingtalkLinked 早在点确认那一刻就乐观置 false 了（自愈 effect 的护栏），
+    // 授权清理也已经走完（主进程是 await 完才返回的），所以不再需要卡在响应
+    // 路径上等它——那正是「点了十几秒没反应」的来源。
+    if (isDingtalkUninstall) refreshDingtalkAuth();
     reportMcpAction('delete_success', {
       source: 'mcp_manager',
       activeTab,
@@ -651,7 +682,6 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
           : { registryId: pendingDelete.registryId, mcpName: pendingDelete.name }),
     });
     setIsDeleting(false);
-    setPendingDelete(null);
   };
 
   const handleToggleRegistryEnabled = async (

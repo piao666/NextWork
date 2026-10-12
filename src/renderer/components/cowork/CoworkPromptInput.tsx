@@ -34,6 +34,7 @@ import {
   COWORK_IMAGE_ATTACHMENT_RUNTIME_SAFE_MAX_BYTES,
   estimateBase64DecodedBytes,
   formatCoworkImageAttachmentLimit,
+  getCoworkAttachmentImageDataUrls,
   validateCoworkImageAttachmentSize,
 } from '../../../shared/cowork/imageAttachments';
 import { isPlanImplementationApproval } from '../../../shared/cowork/planMode';
@@ -43,7 +44,7 @@ import {
   type CoworkPendingSteer,
   CoworkSteerStatus,
 } from '../../../shared/cowork/steer';
-import { LibraryThumbnailRequestPriority, PdfVisionRenderSize } from '../../../shared/library/thumbnail';
+import { PdfVisionMaxPages, PdfVisionMaxTotalBytes } from '../../../shared/library/thumbnail';
 import { agentService } from '../../services/agent';
 import { authService } from '../../services/auth';
 import { configService, ConfigServiceEvent } from '../../services/config';
@@ -177,6 +178,7 @@ import {
   resolveMediaMentionTrigger,
 } from './mediaMentionUtils';
 import MediaModelPicker from './MediaModelPicker';
+import { isPdfFilePath, renderPdfPagesForVision } from './pdfVisionRender';
 import {
   getAttachmentAnalyticsParams,
   getKitAnalyticsParams,
@@ -326,43 +328,8 @@ const isImageMimeType = (mimeType: string): boolean => {
   return mimeType.startsWith('image/');
 };
 
-/**
- * PDF 走多模态的桥（2026-09-28）。
- *
- * 为什么不直接把 PDF 当附件塞给引擎：引擎确实认 `application/pdf`（归 document 类、
- * 上限 100MB），但 document 附件会被 `hydrationSuppressed` —— 模型只拿到
- * `media://inbound/<id>` 路径，正文里那条 `[media attached: ...]` 被删掉；核心又
- * **不带 PDF 抽取器**（要靠插件的 `contracts.documentExtractors`，环境里一个都没有，
- * 真走到那步报 `PDF extraction disabled or unavailable`）。所以那条路是死路：不报错，
- * 但模型看不到内容。
- *
- * 唯一可行 = 客户端把 PDF 渲成图片，借既有的 image 通道送过去（引擎 image 分支、
- * vision 路由 `turnImageCount>0` 都已存在）。渲图能力是现成的：
- * `DialogIpc.GenerateThumbnail` → LibraryThumbnailService → `renderPdf`（内部走
- * pdfjs），返回 `data:image/png;base64,…`，形状与 readFileAsDataUrl 一致，
- * 所以调用点可以无差别处理。
- *
- * 尺寸必须显式传（2026-10-09）：这条管道默认是图库卡片的 480x270 横版，A4 竖版
- * 页 fit 进去只占 176x250px，简历正文的小字不足 4px —— 模型认不出就会自己编
- * 人名/性别（测试实测：陶维婷的简历被读成「黄晓轩、男」）。所以要 PdfVisionRenderSize
- * 那样的高分辨率竖版，让正文铺满整页。尺寸会并进缩略图缓存键，与图库卡片各自缓存。
- *
- * 只渲首页：多页 PDF 的取舍留到链路跑通后再定。
- */
-const isPdfFilePath = (filePath: string): boolean =>
-  filePath.toLowerCase().endsWith('.pdf');
-
-const readPdfAsImageDataUrl = (filePath: string) =>
-  window.electron.dialog.generateThumbnail({
-    filePath,
-    requestId: `cowork-pdf-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-    // Visible：这是用户正等着发出去的那条消息的附件，必须抢在发送前渲完 ——
-    // 落到后台队列就是「附件一直在转圈」。图库预渲染（NearViewport / Background）
-    // 与之共用同一个调度器，所以优先级必须显式抢占，不能省。
-    priority: LibraryThumbnailRequestPriority.Visible,
-    size: PdfVisionRenderSize,
-  });
-
+// PDF 的判定与渲染实现都在 pdfVisionRender（为什么 PDF 必须渲成图片、为什么不能
+// 只渲首页，见那个模块的顶部注释）。
 const extractBase64FromDataUrl = (dataUrl: string): { mimeType: string; base64Data: string } | null => {
   const match = /^data:(.+);base64,(.*)$/.exec(dataUrl);
   if (!match) return null;
@@ -371,6 +338,47 @@ const extractBase64FromDataUrl = (dataUrl: string): { mimeType: string; base64Da
 
 const showToast = (message: string): void => {
   window.dispatchEvent(new CustomEvent('app:showToast', { detail: message }));
+};
+
+/**
+ * PDF 附件 → 逐页图片。
+ *
+ * 职责只有两件：调 pdfVisionRender 渲染，以及把失败翻成用户能看懂的一句话。
+ * 「页数超限」「体积超限」都必须**明确拒绝并说明**，不能静默只带前几页 ——
+ * 静默丢内容正是这次要修的毛病。
+ */
+const readPdfAsImageDataUrls = async (filePath: string, fileName: string): Promise<string[] | null> => {
+  let result: Awaited<ReturnType<typeof renderPdfPagesForVision>>;
+  try {
+    result = await renderPdfPagesForVision(filePath);
+  } catch (error) {
+    console.error('[CoworkPromptInput] PDF vision render threw:', error);
+    showToast(i18nService.t('coworkPdfRenderFailed').replace('{name}', fileName));
+    return null;
+  }
+  if (result.success) return result.dataUrls;
+
+  const { reason, pageCount, message } = result.failure;
+  if (reason === 'too_many_pages') {
+    showToast(
+      i18nService.t('coworkPdfTooManyPages')
+        .replace('{name}', fileName)
+        .replace('{count}', String(pageCount ?? 0))
+        .replace('{limit}', String(PdfVisionMaxPages)),
+    );
+    return null;
+  }
+  if (reason === 'too_large') {
+    showToast(
+      i18nService.t('coworkPdfTooLarge')
+        .replace('{name}', fileName)
+        .replace('{limit}', formatCoworkImageAttachmentLimit(PdfVisionMaxTotalBytes)),
+    );
+    return null;
+  }
+  console.warn('[CoworkPromptInput] PDF vision render failed:', reason, message);
+  showToast(i18nService.t('coworkPdfRenderFailed').replace('{name}', fileName));
+  return null;
 };
 
 const DEFAULT_FREE_ASR_LIMIT_SECONDS = 20 * 60;
@@ -1230,12 +1238,28 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       }
     },
     setImageAttachments: (images: CoworkImageAttachment[]) => {
-      const newAttachments: CoworkAttachment[] = images.map((img, idx) => ({
-        path: img.localPath ?? `inline:${img.name}:reedit-${Date.now()}-${idx}`,
-        name: img.name,
-        isImage: true,
-        dataUrl: `data:${img.mimeType};base64,${img.base64Data}`,
-      }));
+      // 多页 PDF 在历史消息里是「一页一条」的 CoworkImageAttachment，但同属一个
+      // localPath。重编辑要还原成「一附件一卡片」（附件身份 = path），所以按
+      // localPath 分组：同组的页图合并进同一个附件的 dataUrls，顺序即消息顺序，
+      // 也就是页码顺序。没有 localPath 的内联图各自成组（组键带序号），
+      // 分组后退化成原来的逐条行为。
+      const groups = new Map<string, { name: string; dataUrls: string[] }>();
+      images.forEach((img, idx) => {
+        const groupKey = img.localPath ?? `inline:${img.name}:reedit-${Date.now()}-${idx}`;
+        const dataUrl = `data:${img.mimeType};base64,${img.base64Data}`;
+        const existing = groups.get(groupKey);
+        if (existing) {
+          existing.dataUrls.push(dataUrl);
+          return;
+        }
+        groups.set(groupKey, { name: img.name, dataUrls: [dataUrl] });
+      });
+
+      const newAttachments: CoworkAttachment[] = Array.from(groups, ([path, group]) => (
+        group.dataUrls.length > 1
+          ? { path, name: group.name, isImage: true, dataUrls: group.dataUrls }
+          : { path, name: group.name, isImage: true, dataUrl: group.dataUrls[0] }
+      ));
       dispatch(setDraftAttachments({ draftKey, attachments: newAttachments }));
     },
     setSelectedTextSnippets: (snippets: CoworkSelectedTextSnippet[]) => {
@@ -2374,52 +2398,61 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
 
     const runtimeSafeAttachments: CoworkAttachment[] = [];
     for (const attachment of sourceAttachments) {
-      if (!attachment.isImage || !attachment.dataUrl) {
+      // 一个附件可能带多张图（多页 PDF 每页一张）。逐张过 runtime-safe 压缩，
+      // 再按原形态写回：多页写回 dataUrls，单图写回 dataUrl（两者不会并存）。
+      const imageDataUrls = getCoworkAttachmentImageDataUrls(attachment);
+      if (!attachment.isImage || imageDataUrls.length === 0) {
         runtimeSafeAttachments.push(attachment);
         continue;
       }
 
-      const sourceImage = await createRuntimeSafeImageData(attachment.dataUrl);
-      if (!sourceImage) {
-        showToast(
-          i18nService.t('coworkImageAttachmentTooLarge')
-            .replace('{name}', attachment.name)
-            .replace('{limit}', formatCoworkImageAttachmentLimit(COWORK_IMAGE_ATTACHMENT_RUNTIME_SAFE_MAX_BYTES)),
-        );
-        reportPromptControl('submit_blocked', {
-          blockedReason: 'image_attachment_runtime_limit',
-          submitMethod,
-          ...getPromptTextAnalyticsParams(basePrompt),
-          attachmentCount: sourceAttachments.length,
-          imageAttachmentCount: sourceAttachments.filter(item => item.isImage).length,
+      const runtimeSafeImageDataUrls: string[] = [];
+      for (const imageDataUrl of imageDataUrls) {
+        const sourceImage = await createRuntimeSafeImageData(imageDataUrl);
+        if (!sourceImage) {
+          showToast(
+            i18nService.t('coworkImageAttachmentTooLarge')
+              .replace('{name}', attachment.name)
+              .replace('{limit}', formatCoworkImageAttachmentLimit(COWORK_IMAGE_ATTACHMENT_RUNTIME_SAFE_MAX_BYTES)),
+          );
+          reportPromptControl('submit_blocked', {
+            blockedReason: 'image_attachment_runtime_limit',
+            submitMethod,
+            ...getPromptTextAnalyticsParams(basePrompt),
+            attachmentCount: sourceAttachments.length,
+            imageAttachmentCount: sourceAttachments.filter(item => item.isImage).length,
+          });
+          return null;
+        }
+
+        const sizeValidation = validateCoworkImageAttachmentSize({
+          base64Data: sourceImage.base64Data,
+          sizeBytes: sourceImage.sizeBytes,
         });
-        return null;
+        if (!sizeValidation.ok) {
+          showToast(
+            i18nService.t('coworkImageAttachmentTooLarge')
+              .replace('{name}', attachment.name)
+              .replace('{limit}', formatCoworkImageAttachmentLimit(sizeValidation.maxBytes)),
+          );
+          reportPromptControl('submit_blocked', {
+            blockedReason: 'image_attachment_too_large',
+            submitMethod,
+            ...getPromptTextAnalyticsParams(basePrompt),
+            attachmentCount: sourceAttachments.length,
+            imageAttachmentCount: sourceAttachments.filter(item => item.isImage).length,
+          });
+          return null;
+        }
+
+        runtimeSafeImageDataUrls.push(`data:${sourceImage.mimeType};base64,${sourceImage.base64Data}`);
       }
 
-      const sizeValidation = validateCoworkImageAttachmentSize({
-        base64Data: sourceImage.base64Data,
-        sizeBytes: sourceImage.sizeBytes,
-      });
-      if (!sizeValidation.ok) {
-        showToast(
-          i18nService.t('coworkImageAttachmentTooLarge')
-            .replace('{name}', attachment.name)
-            .replace('{limit}', formatCoworkImageAttachmentLimit(sizeValidation.maxBytes)),
-        );
-        reportPromptControl('submit_blocked', {
-          blockedReason: 'image_attachment_too_large',
-          submitMethod,
-          ...getPromptTextAnalyticsParams(basePrompt),
-          attachmentCount: sourceAttachments.length,
-          imageAttachmentCount: sourceAttachments.filter(item => item.isImage).length,
-        });
-        return null;
-      }
-
-      runtimeSafeAttachments.push({
-        ...attachment,
-        dataUrl: `data:${sourceImage.mimeType};base64,${sourceImage.base64Data}`,
-      });
+      runtimeSafeAttachments.push(
+        attachment.dataUrls && attachment.dataUrls.length > 0
+          ? { ...attachment, dataUrls: runtimeSafeImageDataUrls, dataUrl: undefined }
+          : { ...attachment, dataUrl: runtimeSafeImageDataUrls[0] },
+      );
     }
 
     const result = await prepareCoworkPromptPayload({
@@ -3429,7 +3462,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     });
   };
 
-  const addAttachment = useCallback((filePath: string, options?: { isImage?: boolean; isDirectory?: boolean; dataUrl?: string }) => {
+  const addAttachment = useCallback((filePath: string, options?: { isImage?: boolean; isDirectory?: boolean; dataUrl?: string; dataUrls?: string[] }) => {
     if (!filePath) return;
     dispatch(addDraftAttachment({
       draftKey,
@@ -3439,6 +3472,8 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         isImage: options?.isImage,
         isDirectory: options?.isDirectory,
         dataUrl: options?.dataUrl,
+        // 多页 PDF：逐页图片挂在同一个附件上（附件身份是 path，不能拆成多张卡片）。
+        dataUrls: options?.dataUrls,
       },
     }));
   }, [dispatch, draftKey]);
@@ -3599,7 +3634,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       }
 
       // Check if this is an image file and model supports images
-      // PDF 也算「能走视觉通道的附件」——见 isPdfFilePath 注释。
+      // PDF 也算「能走视觉通道的附件」——见 pdfVisionRender.ts 顶部注释。
       const fileIsPdf = nativePath
         ? isPdfFilePath(nativePath)
         : file.type === 'application/pdf';
@@ -3620,13 +3655,23 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
 
       if (fileIsImage) {
         if (modelSupportsImage) {
-          // For images on vision-capable models, read as data URL
-          // PDF：改走缩略图管道渲成 PNG（见 isPdfFilePath 注释）。
           if (nativePath) {
+            // PDF 单独一条：渲染全部页（见 pdfVisionRender.ts 顶部注释），一页一张图。
+            // 闸门触发或渲染失败时函数内部已经弹过提示，这里直接跳过、不落附件 ——
+            // 绝不退化成「只带前几页」或「当普通文件附上」。
+            if (fileIsPdf) {
+              const pdfDataUrls = await readPdfAsImageDataUrls(nativePath, file.name);
+              if (pdfDataUrls && pdfDataUrls.length > 0) {
+                console.log('[CoworkPromptInput] handleIncomingFiles: pdf vision pages ready', {
+                  nativePath,
+                  pageCount: pdfDataUrls.length,
+                });
+                addAttachment(nativePath, { isImage: true, dataUrls: pdfDataUrls });
+              }
+              continue;
+            }
             try {
-              const result = fileIsPdf
-                ? await readPdfAsImageDataUrl(nativePath)
-                : await window.electron.dialog.readFileAsDataUrl(nativePath);
+              const result = await window.electron.dialog.readFileAsDataUrl(nativePath);
               if (result.success && result.dataUrl) {
                 console.log('[CoworkPromptInput] handleIncomingFiles: native image read OK', { nativePath, dataUrlLength: result.dataUrl.length });
                 addAttachment(nativePath, { isImage: true, dataUrl: result.dataUrl });
@@ -3643,6 +3688,27 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
             // No native path (clipboard/drag from browser):
             // 1. Read as dataUrl for preview + base64 vision
             // 2. Save to disk so the agent can access the file in later turns
+            //
+            // 剪贴板里的 PDF 例外：它没有 nativePath，但必须先落盘再按路径渲染 ——
+            // 原始字节的 data URL 既不能当图片给卡片预览（<img> 加载不出），也不能
+            // 当 image 送模型（mimeType 会是 application/pdf）。
+            if (fileIsPdf) {
+              const stagedPdfPath = await saveInlineFile(file);
+              if (!stagedPdfPath) {
+                showToast(i18nService.t('coworkPdfRenderFailed').replace('{name}', file.name));
+                continue;
+              }
+              const pdfDataUrls = await readPdfAsImageDataUrls(stagedPdfPath, file.name);
+              if (pdfDataUrls && pdfDataUrls.length > 0) {
+                console.log('[CoworkPromptInput] handleIncomingFiles: clipboard pdf vision pages ready', {
+                  stagedPdfPath,
+                  pageCount: pdfDataUrls.length,
+                });
+                addAttachment(stagedPdfPath, { isImage: true, dataUrls: pdfDataUrls });
+              }
+              continue;
+            }
+
             let dataUrl: string | null = null;
             try {
               dataUrl = await fileToDataUrl(file);
@@ -3724,14 +3790,26 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       }
       let hasImageWithoutVision = false;
       for (const filePath of result.paths) {
-        // PDF 同 handleIncomingFiles：渲成 PNG 走视觉通道（见 isPdfFilePath 注释）。
+        // PDF 同 handleIncomingFiles：渲染全部页走视觉通道（见 pdfVisionRender.ts 顶部注释）。
         const filePathIsPdf = isPdfFilePath(filePath);
         if (filePathIsPdf || isImagePath(filePath)) {
           if (modelSupportsImage) {
+            if (filePathIsPdf) {
+              // 失败的提示与拒绝都在 readPdfAsImageDataUrls 里，这里不落附件。
+              const pdfDataUrls = await readPdfAsImageDataUrls(
+                filePath,
+                getFileNameFromPath(filePath),
+              );
+              if (pdfDataUrls && pdfDataUrls.length > 0) {
+                console.debug('[CoworkPromptInput] handleAddFile: pdf vision pages ready', {
+                  pageCount: pdfDataUrls.length,
+                });
+                addAttachment(filePath, { isImage: true, dataUrls: pdfDataUrls });
+              }
+              continue;
+            }
             try {
-              const readResult = filePathIsPdf
-                ? await readPdfAsImageDataUrl(filePath)
-                : await window.electron.dialog.readFileAsDataUrl(filePath);
+              const readResult = await window.electron.dialog.readFileAsDataUrl(filePath);
               if (readResult.success && readResult.dataUrl) {
                 console.debug('[CoworkPromptInput] handleAddFile: image read OK', {
                   dataUrlLength: readResult.dataUrl.length,

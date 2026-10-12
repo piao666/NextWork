@@ -1,6 +1,7 @@
 import { FolderIcon } from '@heroicons/react/24/solid';
 import React, { useEffect, useState } from 'react';
 
+import { getCoworkAttachmentImageDataUrls } from '../../../shared/cowork/imageAttachments';
 import { i18nService } from '../../services/i18n';
 import type { DraftAttachment } from '../../store/slices/coworkSlice';
 import FileTypeIcon from '../icons/fileTypes/FileTypeIcon';
@@ -29,15 +30,19 @@ const AttachmentCard: React.FC<AttachmentCardProps> = ({ attachment, onRemove, l
 // ── Image thumbnail card ──────────────────────────────────────────
 
 const ImageCard: React.FC<AttachmentCardProps> = ({ attachment, onRemove, label }) => {
-  const [thumbUrl, setThumbUrl] = useState<string | null>(attachment.dataUrl ?? null);
+  // 一个附件可能带多张图（多页 PDF 每页一张）：卡片只显示首图，页数另标角标。
+  const imageDataUrls = getCoworkAttachmentImageDataUrls(attachment);
+  const primaryDataUrl = imageDataUrls[0] ?? null;
+  const pageCount = imageDataUrls.length;
+  const [thumbUrl, setThumbUrl] = useState<string | null>(primaryDataUrl);
   const [imgError, setImgError] = useState(false);
-  const [loading, setLoading] = useState(!attachment.dataUrl);
+  const [loading, setLoading] = useState(!primaryDataUrl);
   const [preview, setPreview] = useState<ImagePreviewSource | null>(null);
 
   // If no dataUrl, try loading via IPC
   useEffect(() => {
-    if (attachment.dataUrl) {
-      setThumbUrl(attachment.dataUrl);
+    if (primaryDataUrl) {
+      setThumbUrl(primaryDataUrl);
       setLoading(false);
       return;
     }
@@ -59,7 +64,7 @@ const ImageCard: React.FC<AttachmentCardProps> = ({ attachment, onRemove, label 
       }
     })();
     return () => { cancelled = true; };
-  }, [attachment.dataUrl, attachment.path]);
+  }, [primaryDataUrl, attachment.path]);
 
   const showFallback = imgError || (!thumbUrl && !loading);
 
@@ -86,6 +91,13 @@ const ImageCard: React.FC<AttachmentCardProps> = ({ attachment, onRemove, label 
           onClick={() => setPreview({ src: thumbUrl!, name: attachment.name, alt: attachment.name })}
           draggable={false}
         />
+      )}
+
+      {/* Page count badge — top-left (top-right is the delete button) */}
+      {pageCount > 1 && (
+        <div className="absolute left-1.5 top-1.5 rounded-full bg-neutral-950/70 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-white backdrop-blur-sm">
+          {i18nService.t('coworkAttachmentPageCount').replace('{count}', String(pageCount))}
+        </div>
       )}
 
       {/* Media label badge — bottom */}
