@@ -28,6 +28,7 @@
     "qwen-image": { "order": 214, "enabled": true },
     "skin-creator": { "order": 215, "enabled": false },
     "chinese-calendar": { "order": 216, "enabled": true },
+    "nextclaw": { "order": 217, "enabled": true },
     "films-search": { "order": 222, "enabled": true },
     "music-search": { "order": 223, "enabled": true },
     "technology-search": { "order": 225, "enabled": true },

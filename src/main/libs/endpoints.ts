@@ -41,7 +41,7 @@ export const isTestModeEnabled = (): boolean => {
 
 // Enterprise auth endpoints should not inherit persisted testMode in packaged apps.
 // This prevents production builds from silently calling test services.
-const isEnterpriseAuthTestMode = (): boolean => {
+export const isEnterpriseAuthTestMode = (): boolean => {
   const explicitApiEnv = getExplicitApiEnv();
   if (explicitApiEnv) {
     return explicitApiEnv === 'test';
@@ -88,6 +88,20 @@ export const getAppBackendBaseUrl = (): string => {
     ? 'https://nextclaw-server-test.maas.com.cn'
     : 'https://nextclaw-server.maas.com.cn';
 };
+
+/**
+ * 云平台 Agent-CLI 后端(企业人员管理 + 账单统计)。
+ * 独立域名,既不是 nextclaw-server,也不能被 newapi_config 覆盖。
+ *
+ * 用 isEnterpriseAuthTestMode() 而不是 isTestModeEnabled():这个后端吃的是
+ * 登录换来的 token,必须与 zs-admin 的登录/登出链路同环境。否则打包版里残留的
+ * 本地 testMode 会把 CLI 指向测试域名,拿生产 token 去调 → 权限/登录失败。
+ */
+export const getNextclawAdminBaseUrl = (): string => (
+  isEnterpriseAuthTestMode()
+    ? 'https://zs-admin-test.maas.com.cn'
+    : 'https://zs-admin.maas.com.cn'
+);
 
 /**
  * 分享服务(自研 nextclaw-server)——必须独立函数,禁止复用 getServerApiBaseUrl()

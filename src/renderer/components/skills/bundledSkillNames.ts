@@ -30,6 +30,7 @@ export const BUNDLED_SKILL_DISPLAY_NAMES: Record<string, LocalizedText> = {
   'imap-smtp-email': { zh: '邮件收发', en: 'Email (IMAP/SMTP)' },
   'local-tools': { zh: '本地工具', en: 'Local Tools' },
   'music-search': { zh: '音乐搜索', en: 'Music Search' },
+  'nextclaw': { zh: '企业人员与账单', en: 'Enterprise Users & Billing' },
   'pdf': { zh: 'PDF 处理', en: 'PDF Toolkit' },
   'playwright': { zh: 'Playwright 自动化', en: 'Playwright' },
   'pptx': { zh: 'PPT 制作', en: 'PowerPoint Slides' },

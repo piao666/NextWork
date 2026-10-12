@@ -67,6 +67,7 @@ import {
   getCoworkOpenAICompatProxyBaseURL,
   getCoworkOpenAICompatProxyToken,
 } from './coworkOpenAICompatProxy';
+import { buildNextclawAgentCliEnvVars } from './nextclawAgentCli';
 import type { LobsterBrowserMcpStdioLaunch } from './lobsterBrowserMcpServer';
 import {
   buildAgentEntry,
@@ -2495,6 +2496,8 @@ type OpenClawConfigSyncDeps = {
   getLobsterBrowserMcpCommand?: () => string | null;
   getLobsterBrowserMcpStdioLaunch?: () => LobsterBrowserMcpStdioLaunch | null;
   getMcpBridgeSecret?: () => string;
+  /** 云平台 Agent-CLI(nextclaw)的登录态 token;未登录返回 null。 */
+  getNextclawAccessToken?: () => string | null;
   getSkillsList?: () => Array<{ id: string; name: string; skillKey: string; enabled: boolean }>;
   getAgents?: () => Agent[];
   getUserPlugins?: () => Array<{ pluginId: string; enabled: boolean; config?: Record<string, unknown> }>;
@@ -2527,6 +2530,7 @@ export class OpenClawConfigSync {
   private readonly getLobsterBrowserMcpCommand?: () => string | null;
   private readonly getLobsterBrowserMcpStdioLaunch?: () => LobsterBrowserMcpStdioLaunch | null;
   private readonly getMcpBridgeSecret?: () => string;
+  private readonly getNextclawAccessToken?: () => string | null;
   private readonly getSkillsList?: () => Array<{ id: string; name: string; skillKey: string; enabled: boolean }>;
   private readonly getAgents?: () => Agent[];
   private readonly getUserPlugins: () => Array<{ pluginId: string; enabled: boolean; config?: Record<string, unknown> }>;
@@ -2560,6 +2564,7 @@ export class OpenClawConfigSync {
     this.getLobsterBrowserMcpCommand = deps.getLobsterBrowserMcpCommand;
     this.getLobsterBrowserMcpStdioLaunch = deps.getLobsterBrowserMcpStdioLaunch;
     this.getMcpBridgeSecret = deps.getMcpBridgeSecret;
+    this.getNextclawAccessToken = deps.getNextclawAccessToken;
     this.getSkillsList = deps.getSkillsList;
     this.getAgents = deps.getAgents;
     this.getUserPlugins = deps.getUserPlugins ?? (() => []);
@@ -4405,9 +4410,18 @@ export class OpenClawConfigSync {
       env[key] = inst.token;
     }
 
+    // 云平台 Agent-CLI(nextclaw)—— 只被引擎内的 CLI 现读,引擎自身不消费,
+    // 因此刻意不写进 openclaw.json 的 ${VAR} 占位符:代价是 token 轮换不会
+    // 触发引擎重启(规格 §6 的设计,重启客户端即刷新)。
+    Object.assign(env, buildNextclawAgentCliEnvVars({
+      accessToken: this.getNextclawAccessToken?.() ?? null,
+    }));
+
     const D = gwDiagTs;
     const keysSummary = Object.keys(env).sort().map(k => {
       const v = env[k];
+      // 用户登录态是真凭证:首尾字符也不许进日志(其余托管密钥按既有口径留前缀便于排障)。
+      if (k === 'LOBSTER_APIKEY_NEXTCLAW_ACCESS_TOKEN') return `${k}=***`;
       return `${k}=${v.length > 6 ? v.slice(0, 3) + '***' + v.slice(-2) : '***'}`;
     });
     console.log(`${D()} collectSecretEnvVars: ${Object.keys(env).length} keys: ${keysSummary.join(', ')}`);

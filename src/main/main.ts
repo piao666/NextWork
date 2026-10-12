@@ -3093,6 +3093,9 @@ const getOpenClawConfigSync = (): OpenClawConfigSync => {
       getBrowserWebAccessConfig: () => getStore().get<AppConfigSettings>('app_config')?.browserWebAccess,
       isEnterprise: () => !!getStore().get('enterprise_config'),
       getOpenClawSessionPolicy: () => loadOpenClawSessionPolicyConfig(getStore()),
+      // 云平台 Agent-CLI(nextclaw):只捕获闭包,真正读取发生在引擎 fork 前,
+      // 那时模块顶层的 getAuthTokens 早已初始化。
+      getNextclawAccessToken: () => getAuthTokens()?.accessToken ?? null,
       getSkillsList: () =>
         getSkillManager()
           .listSkills()

@@ -3349,6 +3349,25 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(env.LOBSTER_NIM_TOKEN_1).toBe('work-token');
   });
 
+  // 云平台 Agent-CLI(nextclaw):4 个变量只被引擎内的 CLI 现读,引擎自身不消费,
+  // 因此刻意不写进 openclaw.json 的 ${VAR} 占位符 —— token 轮换不会触发引擎重启。
+  test('injects the managed nextclaw Agent-CLI credentials into the engine env', async () => {
+    const sync = await createSync({ getNextclawAccessToken: () => 'nextclaw-access-token' });
+
+    const env = sync.collectSecretEnvVars();
+    expect(env.LOBSTER_APIKEY_NEXTCLAW_ACCESS_TOKEN).toBe('nextclaw-access-token');
+    expect(env.LOBSTER_APIKEY_NEXTCLAW_BASE_URL).toMatch(/^https:\/\/zs-admin/);
+    expect(Buffer.byteLength(env.LOBSTER_APIKEY_NEXTCLAW_AES_REQUEST_KEY, 'utf8')).toBe(32);
+    expect(Buffer.byteLength(env.LOBSTER_APIKEY_NEXTCLAW_AES_RESPONSE_KEY, 'utf8')).toBe(32);
+  });
+
+  test('degrades to an unauthenticated nextclaw CLI when no token getter is wired', async () => {
+    const sync = await createSync();
+
+    // 空串在 CLI 侧等价于「未登录」,报 exit 3 的中文提示;不能抛错拖垮整轮同步。
+    expect(sync.collectSecretEnvVars().LOBSTER_APIKEY_NEXTCLAW_ACCESS_TOKEN).toBe('');
+  });
+
   test('writes weixin channel config using dmPolicy and allowFrom instead of unsupported accountId', async () => {
     const { OpenClawConfigSync } = await import('./openclawConfigSync');
 
