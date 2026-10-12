@@ -89,18 +89,31 @@ import fontkit from '@pdf-lib/fontkit';
 import fs from 'fs';
 
 function findCjkFont() {
+    // Only single-font files work here. pdf-lib / fontkit cannot embed a TrueType
+    // Collection (.ttc): fontkit hands back a collection wrapper without the
+    // layout() method pdf-lib calls, and embedFont fails with
+    // "this.font.layout is not a function". That rules out the usual CJK system
+    // fonts on Windows (msyh.ttc, simsun.ttc) and macOS (PingFang.ttc, STHeiti
+    // Light.ttc, Songti.ttc) — always pick a standalone .ttf/.otf.
     const candidates = [
-        'C:/Windows/Fonts/msyh.ttc',
-        'C:/Windows/Fonts/simsun.ttc',
-        'C:/Windows/Fonts/simhei.ttf',
-        '/System/Library/Fonts/PingFang.ttc',
-        '/System/Library/Fonts/STHeiti Light.ttc',
-        '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc',
-        '/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc'
+        // Windows — single-file CJK fonts shipped with the OS
+        'C:/Windows/Fonts/simhei.ttf',   // 黑体
+        'C:/Windows/Fonts/simkai.ttf',   // 楷体
+        'C:/Windows/Fonts/simsunb.ttf',  // 宋体（粗）
+        'C:/Windows/Fonts/Deng.ttf',     // 等线
+        // macOS — Arial Unicode MS is the reliable standalone CJK font
+        '/Library/Fonts/Arial Unicode.ttf',
+        '/System/Library/Fonts/Supplemental/Arial Unicode.ttf',
+        // Linux
+        '/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttf',
+        '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.otf'
     ];
     const found = candidates.find(file => fs.existsSync(file));
     if (!found) {
-        throw new Error('No CJK font found. Install Noto Sans CJK or use another Unicode font.');
+        throw new Error(
+            'No single-file CJK font found (.ttc collections cannot be embedded by pdf-lib). ' +
+            'Deliver HTML instead, or ask the user to install a standalone .ttf CJK font.'
+        );
     }
     return found;
 }
@@ -110,9 +123,12 @@ async function createPDF() {
     pdfDoc.registerFontkit(fontkit);
 
     // Embed a Unicode font so non-Latin text renders correctly.
+    // Always pass subset: true — the default (false) embeds the whole font file and
+    // makes every generated PDF ~5 MB instead of a few KB. Draw all text before
+    // save(), since that is when the subset is actually built.
     const fontPath = findCjkFont();
     const fontBytes = fs.readFileSync(fontPath);
-    const cjkFont = await pdfDoc.embedFont(fontBytes);
+    const cjkFont = await pdfDoc.embedFont(fontBytes, { subset: true });
 
     // Add page
     const page = pdfDoc.addPage([595, 842]); // A4 size

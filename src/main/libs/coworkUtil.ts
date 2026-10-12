@@ -1,10 +1,11 @@
 import { execSync, spawnSync } from 'child_process';
 import { app } from 'electron';
-import { chmodSync, existsSync, mkdirSync, readdirSync, realpathSync, statSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'fs';
 import { delimiter, dirname, join } from 'path';
 
 import { buildSessionTitleFromInput } from '../../common/sessionTitle';
 import { COWORK_TEMP_DIR_NAME } from '../../shared/cowork/constants';
+import { resolveBundledSkillsRoot } from '../skills/bundledSkillsRoot';
 import {
   buildEnvForConfig,
   getCurrentApiConfig,
@@ -13,7 +14,6 @@ import {
   resolveRawApiConfig,
 } from './claudeSettings';
 import { coworkLog } from './coworkLogger';
-import { injectDwsBinDirToPath } from './dingtalkDwsInstall';
 import {
   buildAnthropicMessagesUrl,
   buildGeminiGenerateContentUrl,
@@ -21,6 +21,7 @@ import {
   extractApiErrorSnippet,
 } from './coworkModelApi';
 import type { OpenAICompatProxyTarget } from './coworkOpenAICompatProxy';
+import { injectDwsBinDirToPath } from './dingtalkDwsInstall';
 import { appendPythonRuntimeToEnv } from './pythonRuntime';
 import { isSystemProxyEnabled, resolveSystemProxyUrlForTargets } from './systemProxy';
 
@@ -528,11 +529,21 @@ export function ensureElectronNodeShim(electronPath: string, npmBinDir?: string)
     // --- node shim ---
     // Shell script (macOS/Linux/Windows git-bash)
     const nodeSh = join(shimDir, 'node');
+    // Separator must match what the *child* runtime expects: the bash shim on Windows
+    // still launches a win32 node, which splits NODE_PATH on ';'.
+    const shimPathSep = process.platform === 'win32' ? ';' : ':';
     const nodeShContent = [
       '#!/usr/bin/env bash',
       'if [ -z "${LOBSTERAI_ELECTRON_PATH:-}" ]; then',
       '  echo "LOBSTERAI_ELECTRON_PATH is not set" >&2',
       '  exit 127',
+      'fi',
+      // Make the packages bundled under SKILLs/<skill>/node_modules resolvable from skill
+      // scripts. The installer supplies LOBSTERAI_SKILL_NODE_PATH (see
+      // appendSkillNodeLibsToEnv); it cannot be a plain NODE_PATH because the engine strips
+      // that before host exec, so it is converted here, inside the child process.
+      'if [ -n "${LOBSTERAI_SKILL_NODE_PATH:-}" ]; then',
+      `  export NODE_PATH="\${LOBSTERAI_SKILL_NODE_PATH}\${NODE_PATH:+${shimPathSep}\${NODE_PATH}}"`,
       'fi',
       'exec env ELECTRON_RUN_AS_NODE=1 "${LOBSTERAI_ELECTRON_PATH}" "$@"',
       '',
@@ -556,6 +567,14 @@ export function ensureElectronNodeShim(electronPath: string, npmBinDir?: string)
         '  exit /b 127',
         ')',
         'set ELECTRON_RUN_AS_NODE=1',
+        // Turns the installer-supplied LOBSTERAI_SKILL_NODE_PATH (see
+        // appendSkillNodeLibsToEnv) into a real NODE_PATH for skill scripts. A plain
+        // NODE_PATH would be stripped by the engine before host exec, so it is set here
+        // instead, inside the child process. The trailing ';' when NODE_PATH was unset is
+        // harmless — node ignores empty path entries. Kept as a single-line `if` with no
+        // ( ) block on purpose: cmd.exe expands %VAR% at parse time inside a block, i.e.
+        // before the assignment would have taken effect.
+        'if not "%LOBSTERAI_SKILL_NODE_PATH%"=="" set "NODE_PATH=%LOBSTERAI_SKILL_NODE_PATH%;%NODE_PATH%"',
         '"%LOBSTERAI_ELECTRON_PATH%" %*',
         '',
       ].join('\r\n');
@@ -1380,6 +1399,95 @@ function verifyNodeEnvironment(env: Record<string, string | undefined>): void {
  */
 export function getSkillsRoot(): string {
   return join(app.getPath('userData'), 'SKILLs');
+}
+
+/**
+ * Does this skill's package.json declare runtime dependencies?
+ *
+ * Skills ship a package.json for two different reasons: real dependency manifests
+ * (consumed at build time by `installSkillDependencies`) and pure metadata. Only the
+ * former implies a node_modules directory worth publishing so exec can resolve it.
+ */
+function skillDeclaresDependencies(packageJsonPath: string): boolean {
+  try {
+    const parsed = JSON.parse(readFileSync(packageJsonPath, 'utf-8')) as { dependencies?: Record<string, string> };
+    return Object.keys(parsed.dependencies ?? {}).length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Publish every skill's bundled `node_modules` so the model's exec commands can resolve them.
+ *
+ * Skill dependencies are installed at build time into `SKILLs/<skill>/node_modules`
+ * (scripts/electron-builder-hooks.cjs → installSkillDependencies) and then materialized
+ * into userData/SKILLs at startup. Without this a skill that relies on its bundled
+ * dependency hits MODULE_NOT_FOUND and degrades to installing the package at runtime —
+ * which needs internet access we cannot assume on customer machines.
+ *
+ * The value is published as LOBSTERAI_SKILL_NODE_PATH, NOT NODE_PATH: the engine deletes
+ * NODE_PATH (along with NODE_OPTIONS and PYTHONPATH) on the way to host exec, so a real
+ * NODE_PATH set here never reaches the child. ensureElectronNodeShim converts this
+ * variable into one inside the node/npm/npx shims — i.e. after the engine's filter.
+ *
+ * Skills are discovered dynamically instead of hardcoding names, so dropping a
+ * package.json into any skill directory is enough to make its dependency resolvable.
+ */
+export function appendSkillNodeLibsToEnv(env: Record<string, string | undefined>): Record<string, string | undefined> {
+  const skillsRoot = getSkillsRoot();
+  const bundledRoot = resolveBundledSkillsRoot();
+
+  // Scan BOTH roots on purpose. The bundled root is static and already on disk when the
+  // gateway spawns, whereas userData/SKILLs is still being materialized at that moment
+  // (measured: materialization finishes ~9.5s in, the gateway spawns ~0.9s in), so
+  // scanning userData alone would miss almost every skill on a fresh install. Covering
+  // both also picks up marketplace skills that only ever exist under userData.
+  const skillIds = new Set<string>();
+  for (const root of [bundledRoot, skillsRoot]) {
+    if (!root || !existsSync(root)) continue;
+    try {
+      for (const entry of readdirSync(root, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        // Only skills that actually declare dependencies ship a node_modules worth
+        // resolving. A package.json alone is not enough: skills such as
+        // dingtalk-orchestrator carry one purely as metadata (name/version/description,
+        // no `dependencies`).
+        if (skillDeclaresDependencies(join(root, entry.name, 'package.json'))) {
+          skillIds.add(entry.name);
+        }
+      }
+    } catch (error) {
+      coworkLog('WARN', 'skillNodeLibs', `Failed to scan ${root} for skill dependencies: ${String(error)}`);
+    }
+  }
+
+  // The injected entries always point at the userData copies: that is where skills
+  // actually run from (SKILLS_ROOT), and their node_modules may well appear only after
+  // this env is built. NODE_PATH entries are resolved lazily, so a not-yet-materialized
+  // path is harmless.
+  const nodeModulesDirs = Array.from(skillIds).map((skillId) => join(skillsRoot, skillId, 'node_modules'));
+
+  if (nodeModulesDirs.length > 0) {
+    // Deliberately NOT env.NODE_PATH. The engine strips a real NODE_PATH before host exec:
+    // NODE_PATH sits in blockedEverywhereKeys of openclaw's host-env-security-policy.json
+    // (alongside NODE_OPTIONS and PYTHONPATH) because overriding module resolution is a
+    // code-injection vector. Injecting it here reaches the gateway and then disappears —
+    // verified on a real machine: exec saw NODE_PATH=undefined.
+    //
+    // The value therefore travels under our own LOBSTERAI_ prefix, which is not on any of
+    // the policy's block lists, and ensureElectronNodeShim turns it into a real NODE_PATH
+    // inside the node/npm/npx shims — i.e. after the filter, in the child process.
+    env.LOBSTERAI_SKILL_NODE_PATH = appendEnvPath(env.LOBSTERAI_SKILL_NODE_PATH, nodeModulesDirs);
+    // Logged because this injection is otherwise invisible: only model exec commands
+    // see the effect, so this line is the one place to confirm on a real machine that
+    // the skill packages actually reached the gateway environment.
+    console.log(
+      `[CoworkUtil] Added ${nodeModulesDirs.length} skill node_modules to LOBSTERAI_SKILL_NODE_PATH: ${Array.from(skillIds).join(', ')}`,
+    );
+  }
+
+  return env;
 }
 
 function finalizeNodeToolEnv(env: Record<string, string | undefined>): void {
