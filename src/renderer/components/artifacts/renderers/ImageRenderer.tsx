@@ -47,15 +47,18 @@ const ImageRenderer: React.FC<ImageRendererProps> = ({ artifact }) => {
   }
 
   return (
-    <div className="relative w-full h-full overflow-auto" ref={containerRef}>
+    // 外层承担 padding 与滚动，内层保留确定高度（h-full），
+    // 使 img 的 max-h-full 百分比能解析；若内层只给 min-h-full 则高度为 auto，
+    // max-height 会退化成 none，图片按容器宽度等比放大后纵向溢出被裁掉。
+    <div className="relative h-full w-full overflow-auto p-4" ref={containerRef}>
       <div
-        className="flex items-start justify-center min-h-full p-4"
+        className="flex h-full w-full items-center justify-center"
         style={{ transform: `scale(${scale})`, transformOrigin: 'center center' }}
       >
         <img
           src={artifact.content}
           alt={artifact.title}
-          className="max-w-full max-h-full object-contain"
+          className="max-h-full max-w-full object-contain"
           onError={() => setError(true)}
         />
       </div>
