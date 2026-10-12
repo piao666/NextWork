@@ -4223,6 +4223,8 @@ const repairOpenClawGatewayState = (): Promise<OpenClawGatewayRepairResult> => {
  * dispatch(addMessage)），一旦会话消息重载（切模型触发 reconcile、切走再回来、
  * 刷新），内存那条就被库里的历史顶掉——用户看到的就是"报错记录被隐藏了"。
  * 这里兜底写库，任何重载都能读回来。命中已有同文案错误时跳过，不与引擎自己那条重复。
+ * 「同文案」只限**同一轮内**（命中的那条之后还没有用户消息）—— 用户点重试又撞同一堵墙
+ * 是新的一轮，必须留下记录，见下面 duplicated 的判据（2026-10-12）。
  *
  * 2026-10-09 从 bindCoworkRuntimeForwarder 提到模块级：IPC handler
  *（`cowork:session:start` / `cowork:session:continue`）跑在另一个作用域里，而服务端
@@ -4265,12 +4267,17 @@ const persistCoworkRunErrorMessage = (
     //（surfaceCronRunFailureMessage 的去重从 getRecentConversationMessages 换成
     // getRecentSessionMessages），这里是漏网的同一处，别再改回去。
     const recent = store.getRecentSessionMessages(sessionId, 5);
-    const duplicated = recent.some((message) => {
+    const duplicated = recent.some((message, index) => {
       if (message.type !== 'system') return false;
       const metadataError = typeof message.metadata?.error === 'string'
         ? message.metadata.error.trim()
         : '';
-      return metadataError === errorText || message.content.trim() === errorText;
+      if (metadataError !== errorText && message.content.trim() !== errorText) return false;
+      // 命中的那条之后还有**用户消息**，说明这是用户又发起的一轮在报同一件事，
+      // 不是同一次失败的第二条出口 —— 必须落一条新的，否则新一轮的失败会被整条吞掉
+      //（用户点重试后界面一点提示都没有）。三处错误落库出口同一口径，见
+      // openclawRuntimeAdapter 的 findAlreadySurfacedError。
+      return !recent.slice(index + 1).some(later => later.type === 'user');
     });
     if (duplicated) return null;
     return store.addMessage(sessionId, {

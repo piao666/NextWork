@@ -11328,10 +11328,11 @@ this.logAssistantModelLabel(
     // producing a reply.」) / 147(同一条错误，来自 handleChatError)，尾条永远是
     // 146，`last.type === 'system'` 为假 —— 这条去重整个没起作用，用户读到两遍。
     // 两边都放宽之后，谁先落到都挡得住（另一个出口那条已同步加了同样的判据）。
-    const alreadySurfaced = this.store.getRecentSessionMessages(sessionId, 5).some(
-      (message) => message.type === 'system' && message.content.trim() === resolvedError.message,
-    );
-    if (alreadySurfaced) return;
+    //
+    // 2026-10-12 起判据收进 findAlreadySurfacedError：除了「5 条内同文案」，
+    // 还要**其后没有新的用户消息** —— 否则「用户重试 → 又撞同一堵墙」会被当成
+    // 同一次失败的第二条出口吞掉（欠费文案统一之后必然命中，见那个方法的注释）。
+    if (this.findAlreadySurfacedError(sessionId, resolvedError.message)) return;
 
     const errorMsg = this.store.addMessage(sessionId, {
       type: 'system',
@@ -11346,6 +11347,54 @@ this.logAssistantModelLabel(
     );
     this.emit('message', sessionId, errorMsg);
     this.emit('error', sessionId, resolvedError.message);
+  }
+
+  /**
+   * 这一轮里是否已经报过同一条错误（同一次失败的多条出口合并）。
+   *
+   * 判据两层：
+   *   1. 最近 5 条消息里有一条**落库文案相同**的 `system` 错误 —— 比的是归类后的
+   *      content，不是引擎原文：同一次失败的两条出口拿到的原文形态本来就不同
+   *      （cron 终态只给一个 error 字符串、chat.error 那条带完整 errorDetail），
+   *      比原文永远不相等（2026-09-27 踩过，见 surfaceCronRunFailureMessage 的注释）；
+   *   2. 那条错误**之后没有新的用户消息** —— 有就说明这是用户又发起的一轮撞了同一堵
+   *      墙，不是同一次失败的第二条出口。
+   *
+   * 第 2 层是 2026-10-12 补的，之前只有第 1 层，缺了它**跨轮**的同文案失败会被整条
+   * 吞掉：余额不足的第一轮落了一条 system 错误 → 用户点「重试」（renderer 同时把这条
+   * 错误记进 dismissed，错误条和对话流里的报错卡片一起收起）→ 新一轮以同样方式失败 →
+   * 这里命中「5 条内同文案」→ 不落消息、不 emit message / error → 界面上既没有错误条
+   *（旧的被 dismissed 压着）也没有新消息，用户看到的是「点了重试，什么反应都没有」。
+   * 2026-10-12 下午把三处欠费文案统一成同一句（QuotaExhausted / FreeQuotaExhausted /
+   * EnterpriseInsufficientBalance），这条去重的命中率从「几乎不会」变成「必然」，
+   * 当天就撞上了这个形态。
+   *
+   * 同一次失败的多条出口之间**不会有用户消息**（最多夹一条 assistant 兜底，2026-09-28
+   * 实机 seq 145(system) / 146(assistant) / 147(system)），所以第 2 层并不削弱去重本身，
+   * 它只把「新一轮撞同样的墙」从重复里摘出来。
+   */
+  private findAlreadySurfacedError(
+    sessionId: string,
+    displayMessage: string,
+  ): CoworkMessage | null {
+    const target = displayMessage.trim();
+    if (!target) return null;
+    const recent = this.store.getRecentSessionMessages(sessionId, 5);
+    // 从尾部倒着找最近的那条同文案 —— 更早的同文案必然在它前面、且必然也隔着用户消息，
+    // 判定与它一致，不必再看。
+    for (let index = recent.length - 1; index >= 0; index -= 1) {
+      const message = recent[index];
+      if (message.type !== 'system' || message.content.trim() !== target) continue;
+      const sameTurn = !recent.slice(index + 1).some(later => later.type === 'user');
+      if (sameTurn) return message;
+      console.log(
+        '[OpenClawRuntime] the same error copy is already in this session but a newer user message follows it; treating this failure as a new turn.',
+        `Session ${sessionId}.`,
+        `Message ${message.id}.`,
+      );
+      return null;
+    }
+    return null;
   }
 
   /**
@@ -15402,14 +15451,10 @@ this.logAssistantModelLabel(
     // 插着一条 assistant 消息（seq 146「The agent run failed before producing a
     // reply.」，chat.final 兜底落的），尾条永远是它，比不中。所以取最近 5 条找。
     //
-    // 比的是**归类后的文案**（errorMessage），不是引擎原文 —— 两条出口拿到的原文
-    // 形态本来就不同（cron 终态只给一个 error 字符串、这条带完整 errorDetail），
-    // 拿原文比永远不相等，去重会形同虚设。这是 2026-09-27
-    // surfaceCronRunFailureMessage 踩过的坑（注释见该函数），别在这里重犯。
-    const recentSystemMessages = this.store.getRecentSessionMessages(sessionId, 5);
-    const alreadySurfaced = recentSystemMessages.find(
-      (message) => message.type === 'system' && message.content.trim() === errorMessage.trim(),
-    );
+    // 比的是**归类后的文案**（errorMessage），不是引擎原文，而且只在**这一轮**里找
+    //（其后还有新的用户消息就是新的一轮，那属于「又撞了一次同样的墙」，必须照实报）
+    // —— 判据与理由都收在 findAlreadySurfacedError 里，别在这里重写一遍。
+    const alreadySurfaced = this.findAlreadySurfacedError(sessionId, errorMessage);
 
     if (alreadySurfaced) {
       // 已经有同文案的错误条：**不再新增一条**，只把这次才拿到的技术详情补上去
