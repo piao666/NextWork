@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import type { SubagentMessageStore } from '../../../subagentMessageStore';
 import type { SubagentRunStore, SubagentRunWithParent } from '../../../subagentRunStore';
 import { sanitizeUserVisibleBrandText } from '../../userVisibleBranding';
+import { CHAT_HISTORY_TEXT_MAX_CHARS } from '../chatHistoryMaxChars';
 import {
   parseSubagentGatewayHistoryMessages,
   type SubagentCoworkMessage,
@@ -731,6 +732,7 @@ export class SubagentTracker {
       const history = await client.request<{ messages?: unknown[] }>('chat.history', {
         sessionKey,
         limit: 100,
+        maxChars: CHAT_HISTORY_TEXT_MAX_CHARS,
       }, { timeoutMs: 10_000 });
 
       if (!Array.isArray(history?.messages) || history.messages.length === 0) {

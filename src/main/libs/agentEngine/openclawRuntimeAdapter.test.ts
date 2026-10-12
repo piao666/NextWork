@@ -52,6 +52,7 @@ import {
   recordQuotaExhaustionEvidence,
   resetQuotaExhaustionEvidenceForTest,
 } from '../quotaExhaustionEvidence';
+import { CHAT_HISTORY_TEXT_MAX_CHARS } from './chatHistoryMaxChars';
 import { ContinuityCapsuleSource } from './coworkContinuityCapsule';
 import {
   buildOpenClawChatSendPayloadTooLargeError,
@@ -413,7 +414,7 @@ test('length final preserves partial output and tool results without completing 
   expect(session.messages.some((message) => message.type === 'tool_result')).toBe(true);
   expect(historyRequest).toHaveBeenCalledWith(
     'chat.history',
-    { sessionKey, limit: 50 },
+    { sessionKey, limit: 50, maxChars: CHAT_HISTORY_TEXT_MAX_CHARS },
     { timeoutMs: 8_000 },
   );
 
@@ -552,7 +553,7 @@ test('length final reconciles reasoning and tool work present only in gateway hi
 
   expect(historyRequest).toHaveBeenCalledWith(
     'chat.history',
-    { sessionKey, limit: 50 },
+    { sessionKey, limit: 50, maxChars: CHAT_HISTORY_TEXT_MAX_CHARS },
     { timeoutMs: 8_000 },
   );
   expect(session.messages).toEqual(expect.arrayContaining([

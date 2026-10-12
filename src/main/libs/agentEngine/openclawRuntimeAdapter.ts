@@ -173,6 +173,7 @@ import {
   resolveChannelSessionNextStatus,
   resolveChannelSessionTerminalStatus,
 } from './channelSessionRunStatus';
+import { CHAT_HISTORY_TEXT_MAX_CHARS } from './chatHistoryMaxChars';
 import {
   CITY_CLARIFY_REPLY,
   isCityClarifyGateEnabled,
@@ -4828,6 +4829,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
         const history = await client.request<{ messages?: unknown[] }>('chat.history', {
           sessionKey,
           limit,
+          maxChars: CHAT_HISTORY_TEXT_MAX_CHARS,
         }, { timeoutMs: 5_000 });
         return Array.isArray(history?.messages) ? history.messages : undefined;
       },
@@ -5261,6 +5263,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       const history = await client.request<{ messages?: unknown[] }>('chat.history', {
         sessionKey,
         limit: OpenClawRuntimeAdapter.FULL_HISTORY_SYNC_LIMIT,
+        maxChars: CHAT_HISTORY_TEXT_MAX_CHARS,
       }, { timeoutMs: 10_000 });
       if (!Array.isArray(history?.messages) || history.messages.length === 0) {
         return (
@@ -13784,6 +13787,7 @@ this.logAssistantModelLabel(
         const history = await this.gatewayClient.request<{ messages?: unknown[] }>('chat.history', {
           sessionKey: turn.sessionKey,
           limit: 20,
+          maxChars: CHAT_HISTORY_TEXT_MAX_CHARS,
         }, { timeoutMs: 5_000 });
         if (Array.isArray(history?.messages)) {
           this.syncToolResultsFromHistory(sessionId, turn, history.messages);
@@ -15611,6 +15615,7 @@ this.logAssistantModelLabel(
       const history = await client.request<{ messages?: unknown[] }>('chat.history', {
         sessionKey,
         limit,
+        maxChars: CHAT_HISTORY_TEXT_MAX_CHARS,
       }, { timeoutMs: 10_000 });
       if (!Array.isArray(history?.messages) || history.messages.length === 0) {
         this.channelSyncCursor.set(sessionId, 0);
@@ -15673,6 +15678,7 @@ this.logAssistantModelLabel(
       const history = await client.request<{ sessionId?: string; messages?: unknown[] }>('chat.history', {
         sessionKey,
         limit: FINAL_HISTORY_SYNC_LIMIT,
+        maxChars: CHAT_HISTORY_TEXT_MAX_CHARS,
       }, { timeoutMs: 10_000 });
       const runHistoryKey = resolveOpenClawCronRunHistoryKey(sessionKey, history?.sessionId);
       if (!runHistoryKey) {
@@ -15843,6 +15849,7 @@ this.logAssistantModelLabel(
       const history = await client.request<{ messages?: unknown[] }>('chat.history', {
         sessionKey,
         limit,
+        maxChars: CHAT_HISTORY_TEXT_MAX_CHARS,
       }, { timeoutMs: 10_000 });
       if (!Array.isArray(history?.messages) || history.messages.length === 0) {
         console.log('[Reconcile] empty history — sessionId:', sessionId);
@@ -16049,6 +16056,7 @@ this.logAssistantModelLabel(
     const history = await client.request<{ messages?: unknown[] }>('chat.history', {
       sessionKey,
       limit: FINAL_HISTORY_SYNC_LIMIT,
+      maxChars: CHAT_HISTORY_TEXT_MAX_CHARS,
     }, { timeoutMs: 10_000 });
     if (!Array.isArray(history?.messages) || history.messages.length === 0) {
       this.channelSyncCursor.set(sessionId, 0);
@@ -16108,6 +16116,7 @@ this.logAssistantModelLabel(
         const history = await client.request<{ messages?: unknown[] }>('chat.history', {
           sessionKey: turn.sessionKey,
           limit: FINAL_HISTORY_SYNC_LIMIT,
+          maxChars: CHAT_HISTORY_TEXT_MAX_CHARS,
         }, { timeoutMs: 8_000 });
         if (
           options.requireActiveTurn
