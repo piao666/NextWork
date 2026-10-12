@@ -30,6 +30,7 @@ import {
   migrateScheduledTaskRunsToOpenclaw,
   migrateScheduledTasksToOpenclaw,
 } from '../scheduledTask/migrate';
+import { isUpstreamModelMissingError } from '../scheduledTask/modelUnavailable';
 import type { ScheduledTask } from '../scheduledTask/types';
 import {
   AgentId,
@@ -7128,6 +7129,12 @@ if (!gotTheLock) {
     const plan = await planCronModelFallback({
       currentModelRef: taskModelRef,
       availableModelIds: getAutoFailoverAvailableModelIds(),
+      // 上一轮是**上游**说「没有这个模型」时，模型目录已经不可信：目录（列表
+      // 接口）里列着它，恰恰就是那一轮 404 的原因，再判「它还在 → 重跑一次」
+      // 只会把同一个死模型继续喂下去（2026-10-12 glm-4.7 自旋 7 轮）。给这个
+      // 信号才敢跳过 retry-current，换成候选链里的具体模型。判据见
+      // isUpstreamModelMissingError；allowlist 拒绝那种请求没出本机的不在此列。
+      currentModelRejectedUpstream: isUpstreamModelMissingError(task?.state?.lastError),
       triedModelIds: cronModelFallbackTried.get(options.jobId) ?? [],
       resolvePromptTier: () =>
         resolveCronPromptTier(task?.payload?.kind === 'agentTurn' ? task.payload.message ?? '' : ''),

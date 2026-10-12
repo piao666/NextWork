@@ -174,3 +174,49 @@ test('原 ref 已丢失：tried 里的空串不干扰挑选', async () => {
     decidedBy: 'prompt-tier',
   });
 });
+
+// ==================== 上游说「没有这个模型」（2026-10-12 自旋事故） ====================
+
+// 背景：服务端的**模型列表**接口下发了 glm-4.7（于是引擎 allowlist 有它、任务表单
+// 选得到），推理网关那边却不认（`404 Model not exist`）。兜底原本只看列表判死活，
+// 于是「它还在目录里 → 拿同一个模型重跑一次」变成永久自旋：客户机上连续失败 7 轮，
+// 每轮日志都只有 `auto-retried ... after model catalog refresh`，模型名从头到尾
+// 没变过。上游已经明说没有它时，目录不再可信。
+
+test('上游说没有这个模型：即使目录里还列着它，也换掉', async () => {
+  const plan = await planCronModelFallback({
+    currentModelRef: 'lobsterai-server/glm-4.7',
+    // 列表接口仍在列着它 —— 正是这处不一致造成了自旋。
+    availableModelIds: catalog('glm-4.7', 'qwen3.6-plus'),
+    currentModelRejectedUpstream: true,
+    resolvePromptTier: promptTier('strong'),
+  });
+  // glm-4.7 不在任何候选链里 → 按任务内容判档（strong），取链上第一个活着的。
+  expect(plan).toEqual({
+    action: 'switch',
+    modelRef: 'lobsterai-server/qwen3.6-plus',
+    tier: 'strong',
+    decidedBy: 'prompt-tier',
+  });
+});
+
+test('上游说没有这个模型：没别人可换时照样放弃，不空转', async () => {
+  const plan = await planCronModelFallback({
+    currentModelRef: 'lobsterai-server/glm-4.7',
+    availableModelIds: catalog('glm-4.7'),
+    currentModelRejectedUpstream: true,
+    resolvePromptTier: promptTier('default'),
+  });
+  expect(plan).toEqual({ action: 'give-up', reason: 'chain-exhausted' });
+});
+
+test('没有上游信号（默认）：目录里还在就照旧重跑，不换', async () => {
+  // 与上面两条同一份输入，只差这个信号 —— 确认新分支只在「上游明说没有」时生效，
+  // allowlist 拒绝那种请求没出本机的失败照旧走「刷新目录后重跑一次」。
+  const plan = await planCronModelFallback({
+    currentModelRef: 'lobsterai-server/glm-4.7',
+    availableModelIds: catalog('glm-4.7', 'qwen3.6-plus'),
+    resolvePromptTier: promptTier('strong'),
+  });
+  expect(plan).toEqual({ action: 'retry-current' });
+});
