@@ -2167,10 +2167,14 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // 与 agentModelInvalidHint 共用同一句话：模型下架 / 账号拿不到模型时，界面上
     // 只能有一种说法（2026-09-22 用户要求统一）。
     coworkErrorModelUnavailable: '当前模型已不可用，请重新选择',
-    coworkErrorQuotaExhausted:
-      '积分额度已用完，请升级套餐后继续使用。[立即升级/充值](https://lobsterai.youdao.com/portal#/pricing)',
-    coworkErrorFreeQuotaExhausted:
-      '当前模型的免费额度已用完，升级套餐后可继续使用。\n\n[立即升级](https://lobsterai.youdao.com/portal)',
+    // 「余额用完」只有一种说法（2026-10-12 用户拍板）。原先这里是
+    // 「积分额度已用完，请升级套餐后继续使用。[立即升级/充值]…」——两个问题：
+    //   ① 产品里没有「积分」这个概念，用户看到「积分」不知道说的是什么；
+    //   ② 带升级/充值链接，而企业员工的账号由管理员充值，自己没有入口。
+    // 现在与 coworkErrorEnterpriseInsufficientBalance 同句，和定时任务详情页、
+    // IM 回执说的是同一句话（那里的口径本来就是企业版，2026-09-26 已统一过）。
+    coworkErrorQuotaExhausted: '当前余额不足，请企业管理员充值后继续使用',
+    coworkErrorFreeQuotaExhausted: '当前余额不足，请企业管理员充值后继续使用',
     coworkErrorInsufficientBalance: 'API 余额不足，请充值后重试。',
     // 引擎把套餐 provider 的接入凭证熔断了（不是余额问题）。2026-10-10 诊断包
     // c4de398a：账上有 54,435.71 却被告知「当前余额不足」，真因是引擎那句
@@ -2179,9 +2183,10 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // CoworkErrorI18nKey.ProviderCooldown。⚠️「与账号余额无关」这句别删。
     coworkErrorProviderCooldown:
       '该模型的接入凭证被上游临时停用（与账号余额无关），稍后会自动恢复。可先切换其他模型继续。',
-    coworkCreditQuotaBannerTitle: '积分已用尽，请及时充值。',
-    coworkCreditQuotaBannerDescription: '已达到使用上限，需购买 token 继续使用。',
-    coworkCreditQuotaBannerAction: '去购买',
+    // 同 coworkErrorQuotaExhausted 的口径：不出现「积分」，也不给用户一个
+    // 他自己用不了的充值入口 —— 企业员工的余额由管理员充值（2026-10-12）。
+    coworkCreditQuotaBannerTitle: '当前余额不足，请企业管理员充值后继续使用',
+    coworkCreditQuotaBannerDescription: '如需继续使用，请联系企业管理员充值。',
     coworkErrorEnterpriseInsufficientBalance: '当前余额不足，请企业管理员充值后继续使用',
     coworkErrorImageAttachmentTooLarge: '图片过大，超出当前模型可接收的范围。请压缩图片后再发送。',    coworkErrorInputTooLong: '输入内容过长，超出模型上下文限制，请缩短对话内容后重试。',
     coworkErrorMessageTooLarge:
@@ -2285,7 +2290,9 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // 措辞要与那个形态的处置一致：写满要先整理，没写完直接续。
     coworkContextOverflowCompactHint: '先把前面的过程记录收拢一下，同一句话才有意义。',
     coworkOutputLimitContinueHint: '从中断的地方接着做，已经做好的部分不会重跑。',
-    coworkOutputLimitNewChatHint: '这次对话留在侧边栏，另开一个新对话重新开始。',
+    // 2026-10-12 起这条出路**真的建一个新会话**并带着上下文切过去（原来只是回首页），
+    // 所以小字要说清「带过去什么」，不然用户以为又是白板重开。
+    coworkOutputLimitNewChatHint: '这次对话留在侧边栏，新对话会带上已完成的部分接着做。',
     coworkErrorTechnicalDetails: '技术详情',
     coworkErrorModelLabel: '模型',
     coworkErrorModelSourceNextWorkPlan: 'NextWork 套餐',
@@ -6326,19 +6333,18 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkErrorModelAccessDenied:
       'This account is not allowed to access the selected model. Switch models or check provider account permissions.',
     coworkErrorModelUnavailable: 'Model unavailable. Please select another',
-    coworkErrorQuotaExhausted:
-      'Your credits have been used up. Upgrade your plan to continue.\n\n[Upgrade or recharge](https://lobsterai.youdao.com/portal#/pricing)',
-    coworkErrorFreeQuotaExhausted:
-      'The current model\'s free quota has been used up. Upgrade your plan to continue.\n\n[Upgrade now](https://lobsterai.youdao.com/portal)',
+    coworkErrorQuotaExhausted: 'Insufficient balance. Ask your enterprise administrator to recharge and try again.',
+    coworkErrorFreeQuotaExhausted: 'Insufficient balance. Ask your enterprise administrator to recharge and try again.',
     coworkErrorInsufficientBalance: 'Insufficient API balance. Please top up and try again.',
     // Upstream cooled down this model's access credential — NOT a balance problem.
     // See CoworkErrorI18nKey.ProviderCooldown in common/coworkErrorClassify.ts
     // (2026-10-10 diagnostics bundle c4de398a).
     coworkErrorProviderCooldown:
       'This model\'s access credential has been temporarily disabled upstream (not a balance issue). It will recover automatically — switch to another model in the meantime.',
-    coworkCreditQuotaBannerTitle: 'Credits used up. Please recharge.',
-    coworkCreditQuotaBannerDescription: 'You have reached the usage limit. Purchase tokens to continue.',
-    coworkCreditQuotaBannerAction: 'Buy',
+    // No «Buy» action: the balance is topped up by the enterprise administrator,
+    // not by the user reading this banner (2026-10-12).
+    coworkCreditQuotaBannerTitle: 'Insufficient balance. Ask your enterprise administrator to recharge and continue.',
+    coworkCreditQuotaBannerDescription: 'Please ask your enterprise administrator to top up to continue.',
     coworkErrorEnterpriseInsufficientBalance:
       'Insufficient balance. Ask your enterprise administrator to recharge and try again.',
     coworkErrorImageAttachmentTooLarge:
@@ -6445,7 +6451,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // keeps going.
     coworkContextOverflowCompactHint: 'Tidy up the earlier process log first — only then does "continue" mean anything.',
     coworkOutputLimitContinueHint: 'Pick up where it stopped; finished work is not redone.',
-    coworkOutputLimitNewChatHint: 'Keep this conversation in the sidebar and start fresh in a new one.',
+    coworkOutputLimitNewChatHint: 'Keep this conversation in the sidebar — the new one picks up what is already done.',
     coworkErrorTechnicalDetails: 'Technical details',
     coworkErrorModelLabel: 'Model',
     coworkErrorModelSourceNextWorkPlan: 'NextWork plan',

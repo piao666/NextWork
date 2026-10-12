@@ -128,6 +128,20 @@ export const hasStructuredCoworkErrorCause = (errorDetail: unknown): boolean =>
   hasBalanceEvidence(errorDetail) || classifyRateLimitDetail(errorDetail) !== null;
 
 /**
+ * errorDetail 里有没有**余额不足**的结构化证据（判据见上面 hasBalanceEvidence）。
+ *
+ * 单独开一个出口，是因为「欠费」在展示层除了「弹不弹错误条」，还要回答第二个问题：
+ * **这一轮算不算「任务执行失败」**。余额用完不是任务失败 —— 用户什么都做对了，
+ * 只是账号没钱，底部再挂一行「任务执行失败」只会让人以为活儿干砸了
+ *（2026-10-12 用户反馈：余额用完的定时任务，会话里既有充值提示又有「任务执行失败」）。
+ *
+ * 刻意与 hasStructuredCoworkErrorCause 分开：那个把限流也算「有原因」，而限流轮
+ * 显示「任务执行失败」是合适的 —— 那是这一次真的没跑成，等下个周期会重跑。
+ */
+export const hasCoworkBalanceEvidence = (errorDetail: unknown): boolean =>
+  hasBalanceEvidence(errorDetail);
+
+/**
  * 引擎跑失败时会把兜底文案合成一条**普通 assistant 消息**写进转录（不是
  * `metadata.error`），所以上面那条错误文案链 —— 它只覆盖 system 消息与错误
  * 横幅 —— 碰不到它，英文原文会原样出现在会话正文里（2026-09-23 实证：

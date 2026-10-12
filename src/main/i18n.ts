@@ -158,10 +158,13 @@ browserCredentialApprovalHeader: '保存的登录信息',
     coworkErrorOAuthInvalid: 'OAuth 授权已失效或权限不足，请重新授权后重试。',
     coworkErrorModelAccessDenied: '当前账号无权访问该模型，请切换模型或检查服务商账号权限。',
     coworkErrorModelUnavailable: '当前模型已不可用，请重新选择',
-    coworkErrorQuotaExhausted:
-      '积分额度已用完，请升级套餐后继续使用。[立即升级/充值](https://lobsterai.youdao.com/portal#/pricing)',
-    coworkErrorFreeQuotaExhausted:
-      '积分额度已用完，请升级套餐后继续使用。[立即升级/充值](https://lobsterai.youdao.com/portal#/pricing)',
+    // 「余额用完」只有一种说法（2026-10-12 用户拍板）。原先的
+    // 「积分额度已用完，请升级套餐后继续使用。[立即升级/充值]…」有两个问题：
+    // 产品里没有「积分」这个概念；带充值链接，而企业员工的余额由管理员充值。
+    // 现在与下面的 coworkErrorEnterpriseInsufficientBalance 同句 —— 对话页、
+    // IM 回执、定时任务运行历史三处说的是同一句话。
+    coworkErrorQuotaExhausted: '当前余额不足，请企业管理员充值后继续使用',
+    coworkErrorFreeQuotaExhausted: '当前余额不足，请企业管理员充值后继续使用',
     coworkErrorInsufficientBalance: 'API 余额不足，请充值后重试。',
     // 引擎把套餐 provider 的接入凭证熔断了（不是余额问题）。2026-10-10 诊断包
     // c4de398a：账上有 54,435.71 却被告知「当前余额不足」，真因是引擎那句
@@ -182,8 +185,11 @@ browserCredentialApprovalHeader: '保存的登录信息',
       '企业成员周期额度已用完，请联系企业管理员提升额度或等待下个周期重置。',
     coworkErrorEnterprisePoolExhausted:
       '企业共享额度已用完，请联系企业管理员充值后继续使用。',
+    // 不再说「积分包」（2026-10-12 用户拍板：报错里一律不出现「积分」，产品里
+    // 用户看得见的额度就叫额度）。语义照旧是过期而不是余额不足 —— 这条要靠管理员
+    // **续期**，并进「请充值」那句反而把人领到错路上。
     coworkErrorEnterpriseCreditBatchesExpired:
-      '企业积分包已过期，请联系企业管理员续期后继续使用。',
+      '企业额度已过期，请联系企业管理员续期后继续使用。',
     coworkErrorImageAttachmentTooLarge: '图片过大，超出当前模型可接收的范围。请压缩图片后再发送。',
     coworkErrorInputTooLong: '输入内容过长，超出模型上下文限制。',
     coworkErrorMessageTooLarge:
@@ -680,10 +686,8 @@ browserCredentialApprovalHeader: 'Saved login',
     coworkErrorOAuthInvalid: 'OAuth authorization is invalid or missing required access. Re-authenticate and try again.',
     coworkErrorModelAccessDenied: 'This account is not allowed to access the selected model. Switch models or check provider account permissions.',
     coworkErrorModelUnavailable: 'Model unavailable. Please select another',
-    coworkErrorQuotaExhausted:
-      'Your credits have been used up. Upgrade your plan to continue.\n\n[Upgrade or recharge](https://lobsterai.youdao.com/portal#/pricing)',
-    coworkErrorFreeQuotaExhausted:
-      'Your credits have been used up. Upgrade your plan to continue.\n\n[Upgrade or recharge](https://lobsterai.youdao.com/portal#/pricing)',
+    coworkErrorQuotaExhausted: 'Insufficient balance. Ask your enterprise administrator to recharge and try again.',
+    coworkErrorFreeQuotaExhausted: 'Insufficient balance. Ask your enterprise administrator to recharge and try again.',
     coworkErrorInsufficientBalance: 'Insufficient API balance. Please top up and try again.',
     // Upstream cooled down this model's access credential — NOT a balance problem.
     // See CoworkErrorI18nKey.ProviderCooldown in common/coworkErrorClassify.ts
@@ -701,8 +705,9 @@ browserCredentialApprovalHeader: 'Saved login',
       'Your member quota for this cycle has been used up. Ask your enterprise admin to raise the quota, or wait for the next cycle.',
     coworkErrorEnterprisePoolExhausted:
       'The enterprise shared quota has been used up. Ask your enterprise admin to top up to continue.',
+    // Not "credit batches": the product never shows users a credit concept.
     coworkErrorEnterpriseCreditBatchesExpired:
-      'The enterprise credit batches have expired. Ask your enterprise admin to renew them.',
+      'The enterprise quota has expired. Ask your enterprise admin to renew it.',
     coworkErrorImageAttachmentTooLarge:
       'The image is too large for the current model. Compress it and try again.',
     coworkErrorInputTooLong: 'Input too long, exceeding model context limit.',

@@ -716,13 +716,13 @@ test('resolveOpenClawRuntimeErrorMessage restores recent quota error hidden by O
   });
 
   expect(resolveOpenClawRuntimeErrorMessage('LLM request failed.')).toContain(
-    '积分额度已用完',
+    '当前余额不足',
   );
   expect(consumeRecentOpenClawTokenProxyQuotaError()).toBeNull();
 });
 
 test('resolveOpenClawRuntimeErrorMessage classifies raw LobsterAI quota errors', () => {
-  expect(resolveOpenClawRuntimeErrorMessage('本月积分已用完')).toContain('积分额度已用完');
+  expect(resolveOpenClawRuntimeErrorMessage('本月积分已用完')).toContain('当前余额不足');
 });
 
 // 2026-10-08：「欠费优先于模型不可用」，口径与定时任务侧
@@ -6329,8 +6329,10 @@ test('chat error can consume quota signal after lifecycle error schedules fallba
 
     const persistedError = session.messages.find((message) => message.type === 'system');
     expect(session.status).toBe('error');
-    expect(errorSpy).toHaveBeenCalledWith(session.id, expect.stringContaining('积分额度已用完'));
-    expect(persistedError?.content).toContain('立即升级/充值');
+    expect(errorSpy).toHaveBeenCalledWith(session.id, expect.stringContaining('当前余额不足'));
+    // 2026-10-12 起文案统一成企业版余额不足，不再带升级/充值链接
+    //（企业员工的余额由管理员充值，用户手上没有充值入口）。
+    expect(persistedError?.content).toContain('当前余额不足');
     expect(abortRequest).not.toHaveBeenCalled();
     expect(consumeRecentOpenClawTokenProxyQuotaError()).toBeNull();
   } finally {

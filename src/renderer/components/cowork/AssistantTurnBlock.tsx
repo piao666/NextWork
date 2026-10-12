@@ -15,10 +15,10 @@ import {
 import type { CoworkGoal } from '../../../shared/cowork/goal';
 import { dedupeArtifactsForDisplay } from '../../services/artifactParser';
 import {
+  hasCoworkBalanceEvidence,
   localizeEngineFallbackAssistantText,
   resolveFriendlyCoworkErrorText,
 } from '../../services/coworkErrorDisplay';
-import { getPortalPricingUrl } from '../../services/endpoints';
 import { i18nService } from '../../services/i18n';
 import { containsChinese, translateService } from '../../services/translate';
 import type { Artifact } from '../../types/artifact';
@@ -216,50 +216,15 @@ const isCreditQuotaExhaustedKey = (key: string | null): boolean => (
   || key === CoworkErrorI18nKey.FreeQuotaExhausted
 );
 
-const logCreditQuotaBannerEvent = (
-  level: 'debug' | 'warn',
-  message: string,
-  error?: unknown,
-): void => {
-  if (level === 'warn') {
-    if (error === undefined) {
-      console.warn(`[CreditQuotaBanner] ${message}`);
-    } else {
-      console.warn(`[CreditQuotaBanner] ${message}`, error);
-    }
-  } else {
-    console.debug(`[CreditQuotaBanner] ${message}`);
-  }
-
-  try {
-    const errorSuffix = error instanceof Error ? `: ${error.message}` : '';
-    window.electron?.log?.fromRenderer?.(
-      level,
-      'CreditQuotaBanner',
-      `${message}${errorSuffix}`.slice(0, 500),
-    );
-  } catch {
-    // Renderer diagnostics must never interrupt the conversation UI.
-  }
-};
-
+/**
+ * 余额用完时的会话内提示条。
+ *
+ * **没有「去购买」按钮**（2026-10-12 用户拍板）：企业账号的余额由管理员充值，
+ * 员工自己点了也买不了 —— 原先那颗按钮指向 portal 的定价页，文案还写着
+ * 「积分已用尽，请及时充值」，两处都和产品口径对不上。现在只把「余额不足、
+ * 找管理员」这件事说清楚；个人版的自助充值入口在设置/账号菜单里，不靠这条横幅。
+ */
 const CreditQuotaExhaustedBanner: React.FC = () => {
-  const handlePurchase = async () => {
-    const pricingUrl = getPortalPricingUrl();
-    logCreditQuotaBannerEvent('debug', 'purchase action clicked');
-    try {
-      const result = await window.electron?.shell?.openExternal(pricingUrl);
-      if (!result?.success) {
-        logCreditQuotaBannerEvent(
-          'warn',
-          `pricing page open failed: ${result?.error ?? 'unknown error'}`,
-        );
-      }
-    } catch (error) {
-      logCreditQuotaBannerEvent('warn', 'pricing page open threw an error', error);
-    }
-  };
-
   return (
     <div className="rounded-lg border border-border bg-background px-4 py-3 shadow-sm">
       <div className="flex items-center gap-3">
@@ -274,13 +239,6 @@ const CreditQuotaExhaustedBanner: React.FC = () => {
             {i18nService.t('coworkCreditQuotaBannerDescription')}
           </div>
         </div>
-        <button
-          type="button"
-          onClick={handlePurchase}
-          className="ml-2 inline-flex h-8 flex-shrink-0 items-center justify-center rounded-full bg-foreground px-5 text-xs font-medium text-background transition-opacity hover:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
-        >
-          {i18nService.t('coworkCreditQuotaBannerAction')}
-        </button>
       </div>
     </div>
   );
@@ -661,6 +619,36 @@ const AssistantTurnBlock: React.FC<{
     ),
     [turn.assistantItems],
   );
+  /**
+   * 本轮是不是「余额用完」那种失败。
+   *
+   * 余额用完**不是任务失败**：用户什么都没做错，只是账号没钱了。可失败行
+   * （RuntimeActivityTimeline 底部那句「任务执行失败」）只看「跑完没跑成」，余额
+   * 用完同样满足，于是会和充值提示同屏出现（2026-10-12 用户反馈的截图：会话里
+   * 「积分已用尽」横幅下面紧跟着一行「任务执行失败」）。错误条已弹时这行本来就被
+   * 收掉（suppressFailureActivity），但欠费走的是充值横幅那条路，错误条不一定弹 ——
+   * 两种情况都要收。
+   *
+   * 判据与错误条/横幅同源，不另立一套：结构化余额证据（errorDetail 里的 402/403 +
+   * 余额文案），或文案落进余额那三个 key（Quota/FreeQuota/InsufficientBalance）。
+   */
+  const turnHasQuotaExhaustion = useMemo(() => {
+    const balanceKeys: ReadonlySet<string> = new Set([
+      CoworkErrorI18nKey.QuotaExhausted,
+      CoworkErrorI18nKey.FreeQuotaExhausted,
+      CoworkErrorI18nKey.InsufficientBalance,
+    ]);
+    return turn.assistantItems.some((item) => {
+      if (!('message' in item)) return false;
+      const message = item.message;
+      if (hasCoworkBalanceEvidence(message.metadata?.errorDetail)) return true;
+      const errorText = typeof message.metadata?.error === 'string' ? message.metadata.error : null;
+      const key = errorText
+        ? (classifyErrorKey(errorText) ?? classifyErrorKey(message.content))
+        : classifyErrorKey(message.content);
+      return key !== null && balanceKeys.has(key);
+    });
+  }, [turn.assistantItems]);
   const consolidatedItems = useMemo(
     () => consolidateMediaPolling(visibleAssistantItems),
     [visibleAssistantItems],
@@ -1277,7 +1265,7 @@ const AssistantTurnBlock: React.FC<{
                 entries={activityTimeline}
                 messages={activityMessages}
                 subagents={subagents}
-                suppressFailure={suppressFailureActivity}
+                suppressFailure={suppressFailureActivity || turnHasQuotaExhaustion}
               />
             ) : enginePreparing ? (
               <EnginePreparingPanel />
