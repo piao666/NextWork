@@ -52,6 +52,7 @@ test('scheduled task rows show a localized accessible clock marker without marki
     expect(zhScheduledHtml).toContain('aria-label="定时任务"');
     expect(zhScheduledHtml).toContain('title="定时任务"');
     expect(zhScheduledHtml).toContain('role="img"');
+    expect(zhScheduledHtml).toContain('icon-icon_renwu__dingshirenwu h-4 w-4');
     expect(zhScheduledHtml).toMatch(/role="img"[^>]*>\s*<svg/);
     expect(zhScheduledHtml).toContain('Daily summary');
     expect(zhScheduledHtml).not.toContain('[定时]');
@@ -73,17 +74,20 @@ test('task rows and hidden action controls remain keyboard reachable', () => {
   expect(html).toContain('focus-visible:opacity-[0.46]');
 });
 
-test('task titles stay normal with hover feedback but no selected background', () => {
-  const idleHtml = renderTask(false);
-  const selectedHtml = renderTask(false, { isSelected: true });
+test.each([false, true])('task selection increases title weight by 100 and enables the shared background (pinned=%s)', (pinned) => {
+  const idleHtml = renderTask(false, { pinned });
+  const selectedHtml = renderTask(false, { isSelected: true, pinned });
 
   expect(idleHtml).toContain('text-[#181818]');
   expect(selectedHtml).toContain('text-[#181818]');
   expect(idleHtml).toContain('class="truncate font-[400]">Regular task</span>');
-  expect(selectedHtml).toContain('class="truncate font-[400]">Regular task</span>');
+  expect(selectedHtml).toContain('class="truncate font-[500]">Regular task</span>');
+  expect(idleHtml).toContain('aria-selected="false"');
+  expect(selectedHtml).toContain('aria-selected="true"');
   for (const html of [idleHtml, selectedHtml]) {
     const row = html.match(/<div[^>]*role="treeitem"[^>]*>/)?.[0];
     expect(row).toContain('sidebar-interactive-row');
+    expect(row).toContain('sidebar-task-row');
     expect(row).not.toContain('bg-surface-raised');
     expect(row).not.toContain('sidebar-navigation-item-selected');
   }
@@ -169,10 +173,44 @@ test('IM task rows show platform icons and hide matching title prefixes', () => 
       imPlatform: 'weixin',
     });
     expect(html).toContain('src="weixin.png"');
+    expect(html).toContain('h-4 w-4 rounded-full object-contain');
+    expect(html).toContain('items-center justify-center overflow-hidden rounded-full');
     expect(html).toContain('aria-label="微信"');
     expect(html).toContain('group:o9cq');
     expect(html).not.toContain('[微信]');
   } finally {
     i18nService.setLanguage(originalLanguage, { persist: false });
+  }
+});
+
+test.each([
+  ['wecom', '[企业微信] task', 'icon-NW_icon_qiyeweixin'],
+  ['feishu', '[飞书] task', 'icon-NW_icon_feishu'],
+  ['qq', '[QQ] task', 'icon-NW_icon_QQ'],
+  ['dingtalk', '[钉钉] task', 'icon-NW_icon_dingding'],
+] as const)('uses the requested iconfont artwork for %s task rows', (imPlatform, title, iconName) => {
+  const html = renderTask(false, { imPlatform, title });
+  expect(html).toContain(iconName);
+  expect(html).toContain('h-4 w-4');
+  expect(html).not.toContain(`src="${imPlatform}`);
+});
+
+test.each([false, true])('keeps pinned markers visible and reserves title space (pinned=%s)', (pinned) => {
+  const html = renderTask(false, { pinned });
+  const button = html.match(/<button[^>]*class="group\/pin [^"]*"[^>]*>/)?.[0];
+  expect(button).toContain('text-[#8D8D8D]');
+  expect(button).toContain('hover:text-[#181818]');
+  expect(html).toContain('icon-NW_icon_zhiding');
+  if (pinned) {
+    expect(button).toContain('opacity-100');
+    expect(button).not.toContain('opacity-0');
+    expect(html).toContain('pr-[50px]');
+    expect(html).toContain('icon-NW_icon_quxiaozhiding');
+    expect(html).toContain('group-hover/pin:block');
+    expect(html).not.toContain('text-foreground/45');
+  } else {
+    expect(button).toContain('opacity-0 group-hover:pointer-events-auto group-hover:opacity-100');
+    expect(html).not.toContain('icon-NW_icon_quxiaozhiding');
+    expect(html).toContain('text-foreground/45');
   }
 });

@@ -17,7 +17,7 @@ test.each([false, true])('task section keeps muted normal text and a six-pixel i
   const button = html.match(/<button[^>]*>/)?.[0];
 
   expect(button).toContain('gap-1.5');
-  expect(button).toContain('font-normal leading-[18px] text-[#797979]');
+  expect(button).toContain('font-[400] leading-[18px] text-[#797979]');
   expect(button).toContain('py-0');
   expect(html).toContain('h-[18px]');
   expect(html).toContain('agent-sidebar-section-mask');
@@ -44,11 +44,19 @@ test('pinned tasks use the same sticky gap mask as my tasks', () => {
   expect(pinnedHeader).toBeDefined();
   expect(pinnedHeader).toContain('agent-sidebar-section-mask');
   expect(pinnedHeader).toContain('sticky top-0 z-30 h-[18px]');
+  expect(source).toContain('font-[400] leading-[18px] text-[#797979]');
 });
-test('section headings and employee task lists each have a six-pixel gap', () => {
+test('the four-pixel section gap and sticky offset stay covered by the section mask', () => {
   const tree = readFileSync(path.resolve('src/renderer/components/agentSidebar/MyAgentSidebarTree.tsx'), 'utf8');
   const employee = readFileSync(path.resolve('src/renderer/components/agentSidebar/AgentTreeNode.tsx'), 'utf8');
-  expect(tree).toContain('className="w-full min-w-0 pt-[6px]"');
+  expect(tree).toContain('className="w-full min-w-0 pt-[4px]"');
+  expect(employee).toContain('group sticky top-[22px]');
+  expect(employee).not.toContain('top-[28px]');
+  const headerHeight = 18;
+  const sectionGap = 4;
+  const maskHeight = 6;
+  expect(headerHeight + sectionGap).toBe(22);
+  expect(headerHeight + maskHeight).toBeGreaterThanOrEqual(22);
   expect(employee).toContain('flex-col gap-0 pt-[6px]');
   expect(tree).not.toContain('pt-[10px]');
   expect(employee).not.toContain('pt-[10px]');

@@ -466,7 +466,7 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
   );
 
   const renderSortableAgentGroup = (agents: AgentSidebarAgentNode[]) => (
-    <div className="w-full min-w-0 pt-[6px]">
+    <div className="w-full min-w-0 pt-[4px]">
       <DndContext
         sensors={sensors}
         collisionDetection={closestCenter}
@@ -516,7 +516,7 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
             <button
               type="button"
               onClick={() => setIsPinnedSectionExpanded((isExpanded) => !isExpanded)}
-              className="sidebar-interactive-row flex h-full w-full items-center gap-1.5 rounded-md py-0 pl-2.5 text-left text-[12px] font-normal leading-[18px] text-[#797979] transition-colors"
+              className="sidebar-interactive-row flex h-full w-full items-center gap-1.5 rounded-md py-0 pl-2.5 text-left text-[12px] font-[400] leading-[18px] text-[#797979] transition-colors"
               aria-expanded={isPinnedSectionExpanded}
             >
               <span className="truncate">{i18nService.t('myAgentSidebarPinned')}</span>

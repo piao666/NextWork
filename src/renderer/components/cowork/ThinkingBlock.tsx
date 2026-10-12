@@ -111,7 +111,7 @@ const ThinkingBlock: React.FC<{
     : displayContent;
 
   return (
-    <div className="overflow-hidden py-1">
+    <div className="overflow-hidden">
       <div className="flex items-center gap-2">
         <button
           type="button"
@@ -135,7 +135,7 @@ const ThinkingBlock: React.FC<{
         </button>
         {action && <div className="ml-auto flex shrink-0 items-center">{action}</div>}
       </div>
-      {(isCurrentlyStreaming || isExpanded) && (
+      {isExpanded && (
         <div className="cowork-scrollbar ml-2 mt-1 max-h-[207px] overflow-y-auto border-l-4 border-border pl-4 pr-3 pb-2">
           <div className="text-[15px] leading-relaxed text-[#868686] whitespace-pre-wrap pt-2">
             {renderContentWithLinks(renderedContent)}

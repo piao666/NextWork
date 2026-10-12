@@ -1882,8 +1882,8 @@ const CoworkView: React.FC<CoworkViewProps> = ({
           {homeHeader}
 
           {/* Main content */}
-          <div className="relative z-10 flex-1 overflow-y-auto min-h-0">
-            <div className="cowork-home-content cowork-home-main-layout relative flex min-h-full w-full min-w-[320px] flex-col items-center justify-center px-4">
+          <div className="cowork-home-scroll-container relative z-10 flex-1 overflow-y-auto min-h-0">
+            <div className="cowork-home-content cowork-home-main-layout relative flex min-h-full w-full min-w-[320px] flex-col items-center justify-start px-4">
               {/* Welcome Section - staggered entrance animation */}
               <div data-skin-home-copy="true" className="w-full max-w-3xl text-left">
                 <div className="cowork-home-heading flex min-h-[60px] items-center gap-[18px] animate-fade-in-up">

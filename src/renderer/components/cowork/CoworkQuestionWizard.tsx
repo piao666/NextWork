@@ -461,10 +461,10 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
     <span
       className={`flex h-6 w-6 shrink-0 items-center justify-center tabular-nums transition-colors ${
         selected
-          ? 'rounded-[6px] bg-primary text-[11px] font-medium text-primary-foreground dark:bg-primary'
+          ? 'rounded-[6px] bg-primary text-[11px] font-[400] text-primary-foreground dark:bg-primary'
           : options?.checkbox
-            ? 'rounded-lg bg-[#E1E3E8]/50 group-hover:bg-white dark:bg-surface-raised dark:group-hover:bg-surface text-[11px] font-normal text-secondary'
-            : 'rounded-lg bg-[#E1E3E8]/50 group-hover:bg-white dark:bg-surface-raised dark:group-hover:bg-surface text-[14px] font-normal leading-6 text-foreground'
+            ? 'rounded-lg bg-[#E1E3E8]/50 group-hover:bg-white dark:bg-surface-raised dark:group-hover:bg-surface text-[11px] font-[400] text-secondary'
+            : 'rounded-lg bg-[#E1E3E8]/50 group-hover:bg-white dark:bg-surface-raised dark:group-hover:bg-surface text-[14px] font-[400] leading-6 text-foreground'
       }`}
     >
       {options?.icon ?? (options?.checkbox ? null : index + 1)}
@@ -586,7 +586,7 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
                           : undefined,
                       })}
                       <span className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2.5">
-                        <span className="text-[14px] font-normal leading-6 text-foreground">{option.label}</span>
+                        <span className="text-[14px] font-[400] leading-6 text-foreground">{option.label}</span>
                         {option.description && (
                           <span className="text-[14px] font-[400] leading-6 text-[#868686]">{option.description}</span>
                         )}

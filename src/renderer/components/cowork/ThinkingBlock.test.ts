@@ -1,9 +1,41 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 
 import { i18nService } from '../../services/i18n';
 import ThinkingBlock from './ThinkingBlock';
+
+vi.mock('react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react')>();
+  return { ...actual, useState: vi.fn(actual.useState) };
+});
+
+test('hides streaming content when collapsed and shows the latest text when reopened', () => {
+  const stateSpy = vi.mocked(useState);
+  try {
+    for (const isExpanded of [false, true]) {
+      stateSpy.mockReturnValueOnce([isExpanded, vi.fn()]);
+      const html = renderToStaticMarkup(React.createElement(ThinkingBlock, {
+        message: {
+          id: 'streaming-thinking',
+          type: 'assistant',
+          content: '最新思考内容',
+          timestamp: 1,
+          metadata: { isThinking: true, isStreaming: true },
+        },
+      }));
+      expect(html).toContain(`aria-expanded="${isExpanded}"`);
+      if (isExpanded) {
+        expect(html).toContain('最新思考内容');
+      } else {
+        expect(html).not.toContain('最新思考内容');
+        expect(html).not.toContain('rotate-90');
+      }
+    }
+  } finally {
+    stateSpy.mockRestore();
+  }
+});
 
 test.each([true, false])('keeps exactly one deep thinking header while streaming is %s', (isStreaming) => {
   const html = renderToStaticMarkup(React.createElement(ThinkingBlock, {

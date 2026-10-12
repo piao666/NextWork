@@ -230,7 +230,7 @@ const KitsPopover: React.FC<KitsPopoverProps> = ({
                 onClick={() => handleSelectKit(kit.id)}
                 className={`w-full flex items-start gap-2.5 rounded-lg px-2.5 py-1.5 text-left transition-colors ${
                   isActive
-                    ? 'bg-surface-raised'
+                    ? 'bg-[rgba(41,74,251,0.1)] dark:bg-primary/15 hover:bg-[rgba(225,227,232,0.5)] dark:hover:bg-white/[0.08]'
                     : 'hover:bg-surface-raised'
                 }`}
               >
@@ -257,7 +257,9 @@ const KitsPopover: React.FC<KitsPopoverProps> = ({
                   </p>
                 </div>
                 {isActive && (
-                  <CheckIcon className="mt-1 h-3.5 w-3.5 flex-shrink-0 text-primary" />
+                  <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded bg-[#294AFB]">
+                    <CheckIcon className="h-3 w-3 text-white" strokeWidth={3} />
+                  </span>
                 )}
               </button>
             );

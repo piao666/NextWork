@@ -5,6 +5,12 @@ export const CONVERSATION_AUTO_SCROLL_THRESHOLD = 120;
 export const CONVERSATION_AUTO_SCROLL_REATTACH_THRESHOLD = 2;
 export const CONVERSATION_PAGINATION_EDGE_THRESHOLD = 80;
 
+export const shouldShowConversationScrollFade = (
+  scrollHeight: number,
+  scrollTop: number,
+  clientHeight: number,
+): boolean => scrollHeight - scrollTop - clientHeight > CONVERSATION_AUTO_SCROLL_REATTACH_THRESHOLD;
+
 export const isWheelScrollingAwayFromBottom = (deltaY: number): boolean => deltaY < 0;
 
 export const canScrollElementInWheelDirection = (

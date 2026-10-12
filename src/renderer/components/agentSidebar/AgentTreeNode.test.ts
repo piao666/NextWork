@@ -64,7 +64,7 @@ test.each([false, true])('employee selected=%s keeps hover-only appearance and t
   expect(icon).not.toContain('text-');
   expect(html).toContain('opacity-0 group-hover:opacity-100');
   expect(html).toContain('sidebar-interactive-row');
-  expect(html).toContain('truncate font-normal text-[#191A1A]');
+  expect(html).toContain('truncate font-[400] text-[#191A1A]');
   expect(html).not.toContain('font-medium');
   expect(html).not.toContain('sidebar-navigation-item-selected');
 });

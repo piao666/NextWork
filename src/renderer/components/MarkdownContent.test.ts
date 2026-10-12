@@ -1,3 +1,7 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+
+import postcss from 'postcss';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { expect, test } from 'vitest';
@@ -9,15 +13,25 @@ import MarkdownContent, {
   shouldUseLargeMarkdownPreview,
 } from './MarkdownContent';
 
-test('renders local document links with a 12 percent blue background without changing web links', () => {
+test('file link text inherits its format color instead of overriding it with theme blue', () => {
+  const css = postcss.parse(readFileSync(path.resolve('src/renderer/index.css'), 'utf8'));
+  const colors: string[] = [];
+  css.walkRules('.markdown-file-link', rule => {
+    rule.walkDecls('color', declaration => { colors.push(declaration.value); });
+  });
+  expect(colors).toEqual(['inherit']);
+});
+
+test('renders local document links with format-specific colors without changing web links', () => {
   const html = renderToStaticMarkup(React.createElement(MarkdownContent, {
     content: '[report.docx](file:///C:/project/report.docx) [website](https://example.com)',
   }));
   const fileLink = html.match(/<a[^>]*href="file:[^>]*>/)?.[0];
   const webLink = html.match(/<a[^>]*href="https:[^>]*>/)?.[0];
 
-  expect(fileLink).toContain('rounded-[4px] bg-[#294AFB]/[0.12]');
-  expect(fileLink).toContain('text-[#294AFB]');
+  expect(fileLink).toContain('rounded-[4px]');
+  expect(fileLink).toContain('color:#4E8FE0');
+  expect(fileLink).toContain('background-color:rgba(78, 143, 224, 0.12)');
   expect(fileLink).not.toContain('text-white');
   expect(html).not.toContain('brightness-0 invert');
   expect(webLink).not.toContain('bg-[#294AFB]');
@@ -34,7 +48,61 @@ test('keeps the file icon beside a wrapping long path in narrow conversation col
   expect(fileLink).not.toContain('flex-wrap');
   expect(fileLink).toContain('h-3.5 w-3.5 shrink-0');
   expect(fileLink).toContain('markdown-file-link min-w-0 flex-1 break-words [overflow-wrap:anywhere]');
-  expect(fileLink).toContain('bg-[#294AFB]/[0.12]');
+  expect(fileLink).toContain('background-color:rgba(78, 143, 224, 0.12)');
+});
+
+test.each([
+  ['jpg', 'icon-icon_tupian', '#F06EAC', '240, 110, 172'],
+  ['svg', 'icon-icon_tupian', '#F06EAC', '240, 110, 172'],
+  ['mp4', 'icon-icon_tupian', '#F06EAC', '240, 110, 172'],
+  ['mmd', 'icon-icon_mermaidtubiao', '#20AA98', '32, 170, 152'],
+  ['md', 'icon-icon_Markdown', '#20AA98', '32, 170, 152'],
+  ['txt', 'icon-icon_wenben', '#20AA98', '32, 170, 152'],
+  ['xlsx', 'icon-icon_biaoge', '#3FA46A', '63, 164, 106'],
+  ['docx', 'icon-icon_word', '#4E8FE0', '78, 143, 224'],
+  ['pptx', 'icon-icon_PPT', '#4E8FE0', '78, 143, 224'],
+  ['pdf', 'icon-icon_PDF', '#E05252', '224, 82, 82'],
+  ['zip', 'icon-icon_qitaofficegeshi', '#5B9BF5', '91, 155, 245'],
+  ['SVG', 'icon-icon_tupian', '#F06EAC', '240, 110, 172'],
+])('matches the resolved file extension %s rather than the link label', (extension, icon, color, rgb) => {
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, {
+    content: `[download](file:///C:/project/report.${extension})`,
+  }));
+  const fileLink = html.match(/<a[^>]*href="file:[\s\S]*?<\/a>/)?.[0];
+  expect(fileLink).toContain(`iconfont ${icon}`);
+  expect(fileLink).toContain(`color:${color}`);
+  expect(fileLink).toContain(`background-color:rgba(${rgb}, 0.12)`);
+  expect(fileLink).not.toContain('nwIcon.webp');
+});
+
+test.each(['css', 'html', 'htm', 'CSS', 'HTML'])('preserves the original blue file style and icon for %s', (extension) => {
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, {
+    content: `[download](file:///C:/project/page.${extension})`,
+  }));
+  expect(html).toContain('color:#294AFB');
+  expect(html).toContain('background-color:rgba(41, 74, 251, 0.12)');
+  expect(html).toContain('iconImg/nwIcon.webp');
+  expect(html).not.toContain('icon-icon_qitaofficegeshi');
+});
+
+test.each(['http://localhost:3000', 'http://localhost:5175/index.html', 'http://127.0.0.1:3000'])('preserves existing web link styling for %s', (url) => {
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, {
+    content: `[preview](${url})`,
+  }));
+  const link = html.match(/<a[^>]*>/)?.[0];
+  expect(link).toContain(`href="${url}"`);
+  expect(link).toContain('text-primary hover:text-primary-hover');
+  expect(link).not.toContain('background-color');
+  expect(html).not.toContain('icon-icon_qitaofficegeshi');
+});
+
+test('keeps directory link icons and colors unchanged', () => {
+  const html = renderToStaticMarkup(React.createElement(MarkdownContent, {
+    content: '[project](file:///C:/project/)',
+  }));
+  expect(html).toContain('bg-[#294AFB]/[0.12] text-[#294AFB]');
+  expect(html).toContain('<svg');
+  expect(html).not.toContain('icon-icon_qitaofficegeshi');
 });
 
 test.each([

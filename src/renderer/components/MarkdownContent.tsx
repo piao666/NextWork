@@ -15,6 +15,7 @@ import { i18nService } from '../services/i18n';
 import { type ShellActionResult, showShellFailureToast, showToast } from '../utils/localFileActions';
 import { preprocessMarkdown, REMARK_GFM_NO_SINGLE_TILDE } from './artifacts/share/markdownPreprocess';
 import CodeBlock from './CodeBlock';
+import { getMarkdownFileLinkAppearance } from './markdownFileLinkAppearance';
 
 // DingTalk's client deep-link scheme (dingtalk://dingtalkclient/...) arrives in
 // tool output — e.g. the 日报/日志 receipt's "在钉钉中查看" link — and has to
@@ -634,6 +635,7 @@ const createMarkdownComponents = (
       const decodedPath = safeDecodeURIComponent(rawPath);
       const filePath = decodedPath || rawPath;
       const isDirectoryLink = looksLikeDirectory(filePath);
+      const fileAppearance = getMarkdownFileLinkAppearance(filePath);
       const shouldShowRevealInFolderAction = showRevealInFolderAction && !isDirectoryLink;
 
       const handleClick = async (e: React.MouseEvent<HTMLAnchorElement>) => {
@@ -709,19 +711,26 @@ const createMarkdownComponents = (
           <a
             href={toFileHref(filePath)}
             onClick={handleClick}
-            className="cursor-pointer inline-flex min-w-0 max-w-full flex-nowrap items-center gap-1 rounded-[4px] bg-[#294AFB]/[0.12] px-1 py-0.5 text-[#294AFB] hover:text-[#294AFB] no-underline break-words [overflow-wrap:anywhere]"
+            className={`cursor-pointer inline-flex min-w-0 max-w-full flex-nowrap items-center gap-1 rounded-[4px] px-1 py-0.5 no-underline break-words [overflow-wrap:anywhere] ${isDirectoryLink ? 'bg-[#294AFB]/[0.12] text-[#294AFB] hover:text-[#294AFB]' : ''}`}
+            style={isDirectoryLink ? undefined : { color: fileAppearance.color, backgroundColor: fileAppearance.backgroundColor }}
             title={filePath}
             {...props}
           >
             {isDirectoryLink ? (
               <FolderIcon className="h-3.5 w-3.5 shrink-0" />
-            ) : (
+            ) : !fileAppearance.icon ? (
               <img
                 src={`${import.meta.env.BASE_URL}iconImg/nwIcon.webp`}
                 alt=""
                 aria-hidden="true"
                 draggable={false}
                 className="my-0 h-3.5 w-3.5 shrink-0 object-contain"
+              />
+            ) : (
+              <i
+                aria-hidden="true"
+                className={`iconfont ${fileAppearance.icon} inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center`}
+                style={{ fontSize: 14, lineHeight: 1 }}
               />
             )}
             <span className="markdown-file-link min-w-0 flex-1 break-words [overflow-wrap:anywhere]">{children}</span>

@@ -31,6 +31,8 @@ import { getAgentDisplayName } from '../../utils/agentDisplay';
 import { revealLocalPathWithToast } from '../../utils/localFileActions';
 import { ArtifactPreviewCard } from '../artifacts';
 import AbnormalIcon from '../icons/AbnormalIcon';
+import ExecutionIcon from '../icons/ExecutionIcon';
+import { ExecutionIconName } from '../icons/executionIconPaths';
 import MarkdownContent from '../MarkdownContent';
 import ActivityGroupBlock from './ActivityGroupBlock';
 import AgentContextAvatar, { type AgentSelectorOption } from './AgentContextAvatar';
@@ -960,11 +962,7 @@ const AssistantTurnBlock: React.FC<{
       <div className="py-1">
         <div className="flex items-start gap-2">
           {/* 与工具行同构：语义图标 + 状态圆点，孤儿结果行也不留空位。 */}
-          <i
-            className="iconfont icon-NW_icon_duihua_moren -mr-0.5 mt-0.5 flex-shrink-0 text-[16px] text-secondary"
-            style={{ lineHeight: 1 }}
-            aria-hidden="true"
-          />
+          <ExecutionIcon name={ExecutionIconName.Default} className="-mr-0.5 mt-0.5 text-secondary" />
           <span className={`mt-1.5 w-2 h-2 rounded-full flex-shrink-0 ${
             isToolError ? 'bg-red-500' : 'bg-surface-raised'
           }`} />
@@ -1194,7 +1192,7 @@ const AssistantTurnBlock: React.FC<{
                 action={showThinkingAction ? null : translateAction}
               />
             ) : null}
-            <div className={headerAgent ? 'mt-4 space-y-3' : 'space-y-3'}>
+            <div className={`flex flex-col gap-4${headerAgent ? ' mt-4' : ''}`}>
             {!headerAgent && !showThinkingAction && translateAction && (
               <div className="flex items-center justify-end">{translateAction}</div>
             )}

@@ -38,17 +38,9 @@ describe('workspace background theme isolation', () => {
     expect(sharedBackgroundRules[0]).toContain('[data-skin-presentation="immersive_shell"]');
   });
 
-  test('hides default-color scroll fades only in immersive skins', () => {
-    const css = postcss.parse(readFileSync(new URL('./skinPresentation.css', import.meta.url), 'utf8'));
-    const fadeRules: string[] = [];
-    css.walkRules(rule => {
-      if (!rule.selector.includes('data-skin-sidebar-scroll-fade')) return;
-      rule.walkDecls('display', declaration => {
-        expect(declaration.value).toBe('none');
-        fadeRules.push(rule.selector);
-      });
-    });
-    expect(fadeRules).toEqual(['[data-skin-presentation="immersive_shell"] [data-skin-sidebar-scroll-fade="true"]']);
+  test('does not need theme exceptions for removed sidebar scroll fades', () => {
+    const css = readFileSync(new URL('./skinPresentation.css', import.meta.url), 'utf8');
+    expect(css).not.toContain('data-skin-sidebar-scroll-fade');
   });
 
   test('does not mark the default appearance as a custom skin', () => {
@@ -119,10 +111,25 @@ describe('workspace background theme isolation', () => {
     expect(selectors).toHaveLength(1);
     expect(selectors[0]).toContain('html:where([data-theme="classic-light"]):not(.dark)');
     expect(selectors[0]).toContain('[data-skin-app-titlebar="true"]');
-    expect(selectors[0]).toContain('[data-skin-session-titlebar="true"]');
+    expect(selectors[0]).not.toContain('[data-skin-session-titlebar="true"]');
     expect(selectors[0]).toContain('[data-skin-prompt-context-footer="true"]');
     expect(selectors[0]).toContain(':not(:where([data-skin-active="true"] *))');
     expect(selectors[0]).not.toContain('data-skin-cowork-frame');
     expect(selectors[0]).not.toContain('data-skin-management-frame');
+  });
+
+  test('uses white for the conversation title bar only outside dark and custom themes', () => {
+    const css = postcss.parse(readFileSync(new URL('./skinPresentation.css', import.meta.url), 'utf8'));
+    const selectors: string[] = [];
+    css.walkRules(rule => {
+      rule.walkDecls('background-color', declaration => {
+        if (declaration.value === '#ffffff' && rule.selector.includes('data-skin-session-titlebar')) {
+          selectors.push(rule.selector);
+        }
+      });
+    });
+    expect(selectors).toEqual([
+      'html:not(.dark) [data-skin-session-titlebar="true"]:not(:where([data-skin-active="true"] *))',
+    ]);
   });
 });

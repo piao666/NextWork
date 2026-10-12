@@ -86,6 +86,7 @@ test.each([true, false])('renders 16px card titles with and without an open menu
     const actions = html.match(/<button[^>]*class="artifact-preview-card-action[^>]*>/g) ?? [];
     expect(actions).toHaveLength(2);
     for (const action of actions) {
+      expect(action).toContain('border-[0.5px]');
       expect(action).toContain('border-[#B5B5B5] dark:border-border');
     }
   }

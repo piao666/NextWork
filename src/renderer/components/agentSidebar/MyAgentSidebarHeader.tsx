@@ -23,7 +23,7 @@ const MyAgentSidebarHeader: React.FC<MyAgentSidebarHeaderProps> = ({
       <button
         type="button"
         onClick={onToggleExpanded}
-        className="sidebar-interactive-row flex h-full min-w-0 flex-1 items-center gap-1.5 rounded-md py-0 pl-2.5 text-left text-[12px] font-normal leading-[18px] text-[#797979] transition-colors"
+        className="sidebar-interactive-row flex h-full min-w-0 flex-1 items-center gap-1.5 rounded-md py-0 pl-2.5 text-left text-[12px] font-[400] leading-[18px] text-[#797979] transition-colors"
         aria-expanded={isExpanded}
       >
         <span className="truncate">{i18nService.t('myAgentSidebarTitle')}</span>

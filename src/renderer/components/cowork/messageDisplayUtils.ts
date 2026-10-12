@@ -14,12 +14,12 @@ import {
   CoworkActivityStage,
   type CoworkActivityStage as CoworkActivityStageValue,
 } from '../../../shared/cowork/constants';
-import { LIBRARY_PREVIEWABLE_EXTENSIONS } from '../../../shared/library/constants';
 import { getBrandedToolDisplayName } from '../../../shared/toolDisplayName';
 import { hasToolResultMediaAssets, normalizeFilePathForDedup } from '../../services/artifactParser';
 import { i18nService } from '../../services/i18n';
 import type { Artifact } from '../../types/artifact';
 import type { CoworkMessage, CoworkMessageMetadata } from '../../types/cowork';
+import { ExecutionIconName } from '../icons/executionIconPaths';
 import { stripCronMetadataPrefix } from '../scheduledTasks/utils';
 import type { MediaPollingGroup } from './MediaPollingIndicator';
 
@@ -2007,13 +2007,6 @@ const getFileBasename = (value: string): string => {
   return lastSlash >= 0 ? normalized.slice(lastSlash + 1) : normalized;
 };
 
-/** 取小写扩展名（含点）；隐藏文件（.gitignore）不算扩展名，返回空串。 */
-const getFileExtension = (value: string): string => {
-  const basename = getFileBasename(value);
-  const dotIndex = basename.lastIndexOf('.');
-  return dotIndex > 0 ? basename.slice(dotIndex).toLowerCase() : '';
-};
-
 /**
  * 工具行的语义类型，图标专用。判定顺序与 getCommandSemanticActivityText 严格一致，
  * 改一处必须同时改另一处：文案和图标同语义，否则会出现「已删除 xxx」配搜索图标。
@@ -2092,50 +2085,27 @@ export const isViewSemanticTool = (
 ): boolean => getToolSemanticKind(rawToolName, toolInput) === 'view';
 
 const TOOL_SEMANTIC_ICONS: Record<ToolSemanticKind, string> = {
-  view: 'icon-NW_icon_duihua_chakan',
-  create: 'icon-NW_icon_duihua_chuangjian',
+  view: ExecutionIconName.View,
+  create: ExecutionIconName.Create,
   edit: 'icon-NW_icon_duihua_bianjixiugai',
   analyze: 'icon-NW_icon_duihua_fenxi',
-  fetch: 'icon-NW_icon_duihua_huoqu',
+  fetch: ExecutionIconName.Fetch,
   browse: 'icon-NC_icon_wangzhan',
   search: 'icon-NC_icon_sousuo',
   delete: 'icon-NC_icon_shanchu',
   copy: 'icon-NW_icon_fuzhi',
-  run: 'icon-NW_icon_duihua_zhihang',
+  run: ExecutionIconName.Run,
   // 字体包里暂时没有「移动」「执行任务」字形，先落到默认图标；字形导进来后换名字即可。
-  move: 'icon-NW_icon_duihua_moren',
-  task: 'icon-NW_icon_duihua_moren',
+  move: ExecutionIconName.Default,
+  task: ExecutionIconName.Default,
 };
 
-const DEFAULT_TOOL_ICON = 'icon-NW_icon_duihua_moren';
+const DEFAULT_TOOL_ICON = ExecutionIconName.Default;
 
-/**
- * 工具行最左的纯展示图标（只做状态提示，没有点击行为）。判定走「生成优先级」：
- * 1. 本次新生成的可预览产物（图片、pdf、文档表格、网页…）→ 查看图标，产物到手先要「看」；
- * 2. 其余按行自身的语义（读取=查看、修改=修改、删除=删除、开网页=网站…）；
- * 3. 认不出语义的兜底给默认图标，不留空位。
- * 能否预览与文件库共用同一份扩展名白名单，避免两套口径。
- */
 export const getToolRowStatusIcon = (
   rawToolName: string | undefined,
   toolInput: Record<string, unknown> | undefined,
 ): string => {
-  const normalized = rawToolName ? normalizeToolName(rawToolName) : '';
-  if (normalized === 'write' || normalized === 'writefile') {
-    const target = toolInput
-      ? getToolInputString(toolInput, [
-        'file_path',
-        'path',
-        'filePath',
-        'target_file',
-        'targetFile',
-      ]) ?? ''
-      : '';
-    if (target && LIBRARY_PREVIEWABLE_EXTENSIONS.has(getFileExtension(target))) {
-      return TOOL_SEMANTIC_ICONS.view;
-    }
-    return TOOL_SEMANTIC_ICONS.create;
-  }
   const kind = getToolSemanticKind(rawToolName, toolInput);
   return kind ? TOOL_SEMANTIC_ICONS[kind] : DEFAULT_TOOL_ICON;
 };
@@ -2250,7 +2220,6 @@ export const getActivityGroupHeaderLabel = (items: ConsolidatedItem[]): string =
 
 /**
  * 折叠头的展示图标：取组内语义得分最高那条步骤的图标（与组头文案同一个候选），
- * 所以「已生成 xxx.pdf」配的就是「查看」、「已删除 xxx」配的就是「删除」。
  * 组里没有工具步骤（纯思考组）时返回 null，由调用方决定用思考图标。
  */
 export const getActivityGroupStatusIcon = (items: ConsolidatedItem[]): string | null => {

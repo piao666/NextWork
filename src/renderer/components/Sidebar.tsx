@@ -175,7 +175,6 @@ const Sidebar: React.FC<SidebarProps> = ({
   const [showBatchDeleteConfirm, setShowBatchDeleteConfirm] = useState(false);
   const [sidebarWidth, setSidebarWidth] = useState(DEFAULT_SIDEBAR_WIDTH);
   const [isResizing, setIsResizing] = useState(false);
-  const [agentScrollEdges, setAgentScrollEdges] = useState({ top: false, bottom: false });
   const [isLoggingOut, setIsLoggingOut] = useState(false);
   const [showUserMenu, setShowUserMenu] = useState(false);
   const [userMenuPosition, setUserMenuPosition] = useState<{ left: number; bottom: number } | null>(null);
@@ -186,7 +185,6 @@ const Sidebar: React.FC<SidebarProps> = ({
   const isResizingRef = useRef(false);
   const resizeStartXRef = useRef(0);
   const resizeStartWidthRef = useRef(DEFAULT_SIDEBAR_WIDTH);
-  const agentScrollContainerRef = useRef<HTMLDivElement>(null);
   const userMenuTriggerRef = useRef<HTMLDivElement>(null);
   const userMenuCardRef = useRef<HTMLDivElement>(null);
   const skillsMenuTriggerRef = useRef<HTMLButtonElement>(null);
@@ -410,32 +408,6 @@ const Sidebar: React.FC<SidebarProps> = ({
     });
   }, [batchAgentId]);
 
-  const updateAgentScrollEdges = useCallback((element: HTMLDivElement | null) => {
-    if (!element) {
-      setAgentScrollEdges((previousEdges) => (
-        previousEdges.top || previousEdges.bottom ? { top: false, bottom: false } : previousEdges
-      ));
-      return;
-    }
-
-    const maxScrollTop = Math.max(0, element.scrollHeight - element.clientHeight);
-    const nextEdges = {
-      top: element.scrollTop > 1,
-      bottom: maxScrollTop - element.scrollTop > 1,
-    };
-
-    setAgentScrollEdges((previousEdges) => {
-      if (previousEdges.top === nextEdges.top && previousEdges.bottom === nextEdges.bottom) {
-        return previousEdges;
-      }
-      return nextEdges;
-    });
-  }, []);
-
-  const handleAgentScroll = useCallback((event: React.UIEvent<HTMLDivElement>) => {
-    updateAgentScrollEdges(event.currentTarget);
-  }, [updateAgentScrollEdges]);
-
   const handleToggleSelection = useCallback((selectionKey: string, agentId: string) => {
     if (batchAgentId && normalizeAgentId(agentId) !== batchAgentId) return;
     setSelectedKeys(prev => {
@@ -597,23 +569,6 @@ const Sidebar: React.FC<SidebarProps> = ({
     };
   }, []);
 
-  useEffect(() => {
-    const element = agentScrollContainerRef.current;
-    if (!element) return;
-
-    updateAgentScrollEdges(element);
-
-    const resizeObserver = new ResizeObserver(() => updateAgentScrollEdges(element));
-    resizeObserver.observe(element);
-    if (element.firstElementChild) {
-      resizeObserver.observe(element.firstElementChild);
-    }
-
-    return () => {
-      resizeObserver.disconnect();
-    };
-  }, [updateAgentScrollEdges]);
-
   return (
     <aside
       data-skin-sidebar="true"
@@ -725,7 +680,7 @@ const Sidebar: React.FC<SidebarProps> = ({
               aria-label={i18nService.t('skillsAndConnectors')}
               title={i18nService.t('skillsAndConnectors')}
             >
-              <SkillSelectionIcon className={sidebarMenuIconClassName} />
+              <SkillSelectionIcon className={sidebarMenuIconClassName} fitToBounds />
               <span className="min-w-0 truncate">{i18nService.t('skillsAndConnectors')}</span>
             </button>
             {skillsMenuPosition && (
@@ -816,9 +771,7 @@ const Sidebar: React.FC<SidebarProps> = ({
         {/* 侧边栏底部广告位（client banner）已于 2026-09-29 整体下线，
             这里固定 pb-10 即可，不再需要按广告可见性动态预留底部内边距。 */}
         <div
-          ref={agentScrollContainerRef}
           className="scrollbar-hidden h-full overflow-y-auto px-2.5 pb-10"
-          onScroll={handleAgentScroll}
         >
           <MyAgentSidebarTree
             isBatchMode={isBatchMode}
@@ -847,18 +800,6 @@ const Sidebar: React.FC<SidebarProps> = ({
             onBatchSelectableItemsChange={handleBatchSelectableItemsChange}
           />
         </div>
-        <div
-          data-skin-sidebar-scroll-fade="true"
-          className={`pointer-events-none absolute inset-x-0 top-0 z-10 h-24 bg-gradient-to-b from-[var(--sidebar-background)] to-transparent transition-opacity duration-150 ${
-            agentScrollEdges.top ? 'opacity-100' : 'opacity-0'
-          }`}
-        />
-        <div
-          data-skin-sidebar-scroll-fade="true"
-          className={`pointer-events-none absolute inset-x-0 top-[68px] z-10 h-3 bg-gradient-to-b from-[var(--sidebar-background)] to-transparent transition-opacity duration-150 ${
-            agentScrollEdges.top ? 'opacity-40' : 'opacity-0'
-          }`}
-        />
       </div>
       {!isCollapsed && (
         <div
