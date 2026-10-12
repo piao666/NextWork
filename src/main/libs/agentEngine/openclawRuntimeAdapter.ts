@@ -11221,25 +11221,14 @@ this.logAssistantModelLabel(
         this.holdSelfHealingCronFailure(sessionId, runError, payload);
         return;
       }
-      // 「操作者亲手把任务停用了」不是失败 —— 见
-      // CoworkErrorI18nKey.CronRunDisabledByOperator。引擎中止这一轮只是停用动作的
-      // 副作用，所以静默结算：不落错误消息、不置 error。用户刚点了停用开关，落一条
-      // 「模型请求失败。可以点『重试』」既误导（重试什么？任务已经停了）又和模型
-      // 毫无关系。2026-10-10 客户诊断包 b5cf3031 实机。
-      if (this.isOperatorStoppedCronRunError(runError)) {
-        this.settleCronTurnForRun(sessionId, sessionKey);
-        if (session.status !== 'idle') {
-          this.store.updateSession(sessionId, { status: 'idle' });
-        }
-        this.notifySessionsChanged(sessionId);
-        console.log(
-          '[CronRunStatus] operator disabled the cron job mid-run; settling the session silently.',
-          `Session ${sessionId}.`,
-          `Job ${typeof payload.jobId === 'string' ? payload.jobId : '(unknown)'}.`,
-          `Status ${session.status} -> idle.`,
-        );
-        return;
-      }
+      // 「操作者亲手把任务停用了」（CoworkErrorI18nKey.CronRunDisabledByOperator）
+      // 曾经在这里**静默结算**：不落错误消息、不置 error（2026-10-10 客户诊断包
+      // b5cf3031 的处置）。2026-10-12 用户拍板收回 —— 静默的后果是会话里一点痕迹
+      // 都没有，用户盯着对话记录看不到这一轮为什么没结果，而定时任务详情页 /
+      // 运行历史明明写着「任务已暂停，正在执行的本次运行已取消。」，两边对不上。
+      // 现在与其它 cron 失败走**同一条**路径：置 error + 落一条错误消息，文案由
+      // ERROR_RULES 的归类结果给出（与详情页同一句，见 main/i18n.ts 的
+      // coworkErrorCronRunDisabledByOperator）。
       if (session.status !== 'error') {
         this.store.updateSession(sessionId, { status: 'error' });
         this.emitSessionStatus(sessionId, 'error');
@@ -11428,23 +11417,6 @@ this.logAssistantModelLabel(
     const key = classifyErrorKey(rawError);
     return key === CoworkErrorI18nKey.RuntimeReloaded
       || key === CoworkErrorI18nKey.AuthMissing;
-  }
-
-  /**
-   * 这类 cron 失败是不是「操作者在界面上把任务停用了」。
-   *
-   * 判据取**归类结果**（同 isSelfHealingCronRunError 的理由）：引擎原文
-   * `Cron job disabled by operator.` 的措辞归 coworkErrorClassify 的 ERROR_RULES 管，
-   * 规则集中在那边，别在这里匹配原文。
-   *
-   * 处置和其它 cron 失败**相反** —— 它不该报错，该静默结算。2026-10-10 客户诊断包
-   * b5cf3031 实机：15:45:42.472 界面埋点 `lobsterai_scheduled_task_action` →
-   * 15:45:42.531 `[ws] ⇄ res ✓ cron.update`(enabled:false) → 在跑的 run 被引擎中止，
-   * cron 终态给出这句话。旧行为把它归成「模型请求失败，可以点『重试』」落进会话
-   * （messages.jsonl seq=442），用户刚亲手停的任务被告知去重试。
-   */
-  private isOperatorStoppedCronRunError(rawError: string): boolean {
-    return classifyErrorKey(rawError) === CoworkErrorI18nKey.CronRunDisabledByOperator;
   }
 
   /**

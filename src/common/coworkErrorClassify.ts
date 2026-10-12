@@ -114,13 +114,17 @@ export const CoworkErrorI18nKey = {
    * 15:45:42.566 客户端把 `Cron job disabled by operator.` 归成「模型请求失败」
    * 落进会话（messages.jsonl seq=442）。
    *
-   * ⚠️ cron 路径上**不渲染**这条文案：markCronSessionFinished 认出这个 key 后
-   * 静默结算（不落错误消息）—— 用户主动停的任务不该弹错误条。文案是给其它出口
-   * 兜底的（万一同一次失败从 handleChatError 的 chat.error 终态到达）。
+   * ⚠️ 2026-10-12 起 cron 路径上**照常渲染**这条文案：markCronSessionFinished
+   * 曾对这个 key 静默结算（不落错误消息、不置 error），当天被用户收回 —— 静默的
+   * 后果是对话记录里一点痕迹都没有，而定时任务详情页 / 运行历史写着
+   * 「任务已暂停，正在执行的本次运行已取消。」，同一个事件在界面上有了两种说法
+   *（2026-10-12 用户对着暂停后的会话截图反馈）。现在它与其它 cron 失败走同一条
+   * 路径，文案也与详情页同句（见三个 i18n 文件里这个 key 的兄弟条目
+   * scheduledTasksRunCancelledJobPaused）。
    *
    * 别并进 CronRunInterruptedByRestart：那条是**必须立刻报出来**的终态（没有任何
-   * 东西会替用户补跑，见该 key 与 isSelfHealingCronRunError 的注释），并进来会把
-   * 「重启打断」也一起静默掉 —— 用户重启 app 打断的任务会既没结果也不报错。
+   * 东西会替用户补跑，见该 key 与 isSelfHealingCronRunError 的注释），并进去会把
+   * 「重启打断」和「用户亲手暂停」混成一件事 —— 两者的成因、用户该做什么都不同。
    */
   CronRunDisabledByOperator: 'coworkErrorCronRunDisabledByOperator',
   /**

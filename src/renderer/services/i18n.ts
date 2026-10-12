@@ -2271,9 +2271,12 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // 别顺手把「自动重试」这半句改没。
     coworkErrorRuntimeReloaded: '刚更新了配置或插件，AI 引擎重启了一下，这一轮被中断。稍后会自动重试，无需操作。',
     coworkErrorCronRunInterruptedByRestart: '应用重启导致这次任务被中断，没有产生结果。重新运行一次即可。',
-    // 兜底文案：cron 路径上不渲染（markCronSessionFinished 认出这个 key 后静默结算，
-    // 用户主动停的任务不该弹错误条），这里只是防止同一次失败从别的出口透出。
-    coworkErrorCronRunDisabledByOperator: '任务已被停用，本轮运行已中止。',
+    // 操作者把任务停用/暂停，正在跑的那一轮被引擎中止。2026-10-12 起这条会落进
+    // 会话并点亮错误条（此前是静默结算，用户拍板收回；见 openclawRuntimeAdapter
+    // 的 markCronSessionFinished）。文案与定时任务详情页 / 运行历史一字不差
+    // （scheduledTasksRunCancelledJobPaused 与之同句）—— 同一个事件在界面上只有
+    // 一种说法。
+    coworkErrorCronRunDisabledByOperator: '任务已暂停，正在执行的本次运行已取消。',
     // 输出长度上限的**交互提醒卡片**上的按钮与文案（2026-10-10）。这一种的出口不是
     //「重发上一条用户消息」，而是「接着做」或「换个上下文重来」，判定与理由见
     // coworkActiveError 的 outputLimitStopped / outputLimitNoSpace。
@@ -6445,10 +6448,11 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkErrorRuntimeReloaded:
       'The AI engine restarted after a configuration or plugin update, so this run was interrupted. It will retry automatically — no action needed.',
     coworkErrorCronRunInterruptedByRestart: 'The app restarted while this task was running, so it was interrupted and produced no result. Just run it again.',
-    // Fallback copy only: the cron path never renders this (markCronSessionFinished
-    // settles silently when it recognises the key — a task the user disabled
-    // themselves should not raise an error banner).
-    coworkErrorCronRunDisabledByOperator: 'The task was disabled, so this run was stopped.',
+    // Settled as a normal failure since 2026-10-12 (it used to be settled
+    // silently, which left the conversation with no trace at all). Same wording
+    // as the scheduled-task detail page / run history
+    // (scheduledTasksRunCancelledJobPaused).
+    coworkErrorCronRunDisabledByOperator: 'The task was paused, so this run was cancelled.',
     // Buttons and copy for the output-limit **interactive reminder card** (2026-10-10).
     // See coworkActiveError.outputLimitStopped / outputLimitNoSpace for why this case
     // exits differently. The "outputLimit" in the first three keys is a leftover: they

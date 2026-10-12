@@ -123,8 +123,8 @@ test('lifecycle: a run cut off by an app restart maps to the restart-interrupted
 // `lobsterai_scheduled_task_action` → 15:45:42.531 `cron.update`(enabled:false) →
 // 15:45:42.566 会话里落的却是「模型请求失败」（messages.jsonl seq=442）。
 //
-// 归类到这里只为拿到一个准确判据 —— cron 路径上并不渲染它：
-// markCronSessionFinished 认出这个 key 后静默结算（见
+// 归类到这里为的是拿到一个准确判据与一句对的文案 —— 2026-10-12 起 cron 路径上
+// **照常渲染**它（此前当天短暂地静默结算过，被用户收回；见
 // CoworkErrorI18nKey.CronRunDisabledByOperator 的注释）。
 test('lifecycle: a run stopped by the operator disabling the job maps to its own key', () => {
   expect(classifyError('Cron job disabled by operator.')).toBe(
@@ -137,8 +137,9 @@ test('lifecycle: a run stopped by the operator disabling the job maps to its own
   expect(classifyError('disabled by operator')).toBe('coworkErrorCronRunDisabledByOperator');
 });
 
-// 反证：这条新规则不能把「重启打断」抢走。两者的处置**正好相反** —— 这条静默
-// 结算（不落错误消息），那条是必须立刻报出来的终态（没有任何东西会替用户补跑）。
+// 反证：这条新规则不能把「重启打断」抢走。两者是两回事 —— 前者是用户亲手暂停
+// 任务（引擎中止在跑的那一轮），后者是应用重启打断了任务（没有任何东西会替用户
+// 补跑）。
 // 抢错了，用户重启 app 打断的任务会既没结果也不报错。
 test('lifecycle: the operator-disabled rule does not swallow the restart-interrupted copy', () => {
   expect(classifyError('cron: job interrupted by gateway restart')).toBe(
