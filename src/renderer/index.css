@@ -285,10 +285,11 @@ body {
 
 .cowork-home-scroll-container {
   container-type: size;
+  overflow-anchor: none;
 }
 
 .cowork-home-content.cowork-home-main-layout {
-  padding-top: max(24px, calc(50cqh - 180px));
+  padding-top: max(72px, calc(50cqh - 90px - var(--cowork-home-prompt-height, 180px) / 2));
 }
 
 .cowork-home-main-layout .cowork-home-heading .cowork-home-avatar {
@@ -402,6 +403,10 @@ html:where([data-theme="classic-light"]):not(.dark)
   background-color: var(--sidebar-row-selected);
 }
 
+html.platform-win32 .sidebar-task-row[aria-selected="true"]:not([aria-disabled="true"]) .sidebar-task-title {
+  font-weight: 700;
+}
+
 .sidebar-navigation-item {
   font-weight: 400;
 }
@@ -412,8 +417,7 @@ html:where([data-theme="classic-light"]):not(.dark)
   font-weight: 600;
 }
 
-.agent-sidebar-section-mask::after,
-.agent-sidebar-sticky-mask::after {
+.agent-sidebar-section-mask::after {
   position: absolute;
   right: 0;
   bottom: -6px;

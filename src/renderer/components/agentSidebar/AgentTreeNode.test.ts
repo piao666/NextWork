@@ -8,14 +8,14 @@ import { i18nService } from '../../services/i18n';
 import AgentTreeNode from './AgentTreeNode';
 import type { AgentSidebarAgentNode } from './types';
 
-test.each([false, true])('employee selected=%s keeps hover-only appearance and theme-aware actions', (isSelected) => {
+test.each([[false, false], [false, true], [true, false], [true, true]])('employee selected=%s expanded=%s keeps hover-only appearance without covering tasks', (isSelected, isExpanded) => {
   const agent: AgentSidebarAgentNode = {
     id: 'test-agent',
     name: 'Test agent',
     icon: '',
     enabled: true,
     pinned: false,
-    isExpanded: false,
+    isExpanded,
     isTaskListExpanded: false,
     canExpandTasks: false,
     canCollapseTasks: false,
@@ -67,4 +67,8 @@ test.each([false, true])('employee selected=%s keeps hover-only appearance and t
   expect(html).toContain('truncate font-[400] text-[#191A1A]');
   expect(html).not.toContain('font-medium');
   expect(html).not.toContain('sidebar-navigation-item-selected');
+  expect(html).not.toContain('agent-sidebar-sticky-mask');
+  if (isExpanded) {
+    expect(html).toContain('flex-col gap-0 pt-0');
+  }
 });

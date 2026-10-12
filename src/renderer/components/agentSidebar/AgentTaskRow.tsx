@@ -279,7 +279,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
 
   return (
     <div
-      className={`agent-sidebar-row-box sidebar-task-row group relative flex items-center gap-1.5 rounded-md ${
+      className={`agent-sidebar-row-box sidebar-task-row group group/task relative flex items-center gap-1.5 rounded-md ${
         isActivityRow ? 'min-h-[48px] py-1.5' : 'h-[30px]'
       } ${
         isBatchMode ? 'pl-2.5' : 'pl-[30px]'
@@ -369,7 +369,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
               title={scheduledTaskLabel}
               aria-label={scheduledTaskLabel}
             >
-              <SidebarMenuIcon name={SidebarMenuIconName.ScheduledTask} className="h-4 w-4" />
+              <SidebarMenuIcon name={SidebarMenuIconName.ScheduledTask} className="h-3.5 w-3.5" />
             </span>
           )}
           {imPlatformLogo && imPlatformLabel && showTypeMarker && (
@@ -401,7 +401,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
             </span>
           )}
           <span className={`min-w-0 flex-1 ${isActivityRow ? 'flex flex-col gap-0.5' : 'truncate'}`}>
-            <span className={`truncate ${task.isSelected && !isSelectionDisabled ? 'font-[500]' : 'font-[400]'}`}>{displayTitle}</span>
+            <span className={`sidebar-task-title truncate ${task.isSelected && !isSelectionDisabled ? 'font-[500]' : 'font-[400]'}`}>{displayTitle}</span>
             {contextLabel && (
               <span className="flex min-w-0 items-center gap-1 text-[11px] font-[400] leading-4 text-secondary">
                 {contextIcon && (
@@ -440,8 +440,8 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
             ref={actionButtonRef}
             type="button"
             onClick={toggleMenu}
-            className={`inline-flex h-5 w-5 items-center justify-center rounded text-foreground transition-opacity hover:opacity-[0.46] ${
-              isMenuOpen ? 'opacity-[0.46]' : 'opacity-0 group-hover:opacity-[0.3] focus-visible:opacity-[0.46]'
+            className={`inline-flex h-5 w-5 items-center justify-center rounded transition-[color,opacity] hover:text-[#181818] dark:hover:text-foreground focus-visible:text-[#181818] dark:focus-visible:text-foreground ${
+              isMenuOpen ? 'text-[#181818] dark:text-foreground opacity-100' : 'text-[#8D8D8D] opacity-0 group-hover:opacity-100 focus-visible:opacity-100'
             }`}
             aria-label={i18nService.t('coworkSessionActions')}
           >
@@ -466,9 +466,9 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
             aria-label={pinLabel}
             title={pinLabel}
           >
-            <PushPinIcon className={`h-4 w-4 ${task.pinned ? 'group-hover/pin:hidden group-focus-visible/pin:hidden' : ''}`} />
+            <PushPinIcon className={`h-4 w-4 ${task.pinned ? 'group-hover/task:hidden group-focus-visible/pin:hidden' : ''}`} />
             {task.pinned && (
-              <PushPinIcon slashed className="hidden h-4 w-4 group-hover/pin:block group-focus-visible/pin:block" />
+              <PushPinIcon slashed className="hidden h-4 w-4 group-hover/task:block group-focus-visible/pin:block" />
             )}
           </button>
         </div>

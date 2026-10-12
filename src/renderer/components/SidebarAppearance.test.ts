@@ -60,13 +60,36 @@ test('new task uses the selected navigation appearance only on the main agent ho
   expect(button).toContain("aria-current={isNewTaskSelected ? 'page' : undefined}");
 });
 
-test('sidebar scrolling does not fade the first task below sticky employee headers', () => {
+test('sticky employee headers do not cover the first task with a gap mask', () => {
   const source = readFileSync(path.resolve('src/renderer/components/Sidebar.tsx'), 'utf8');
   expect(source).not.toContain('data-skin-sidebar-scroll-fade');
   expect(source).not.toContain('agentScrollEdges');
   expect(source).toContain('scrollbar-hidden h-full overflow-y-auto px-2.5 pb-10');
   const tree = readFileSync(path.resolve('src/renderer/components/agentSidebar/AgentTreeNode.tsx'), 'utf8');
-  expect(tree).toContain('agent-sidebar-sticky-mask');
+  expect(tree).not.toContain('agent-sidebar-sticky-mask');
+  expect(tree).toContain('flex-col gap-0 pt-0');
+  expect(tree).toContain('group sticky top-[22px]');
+  expect(declarationsFor('.agent-sidebar-sticky-mask::after')).toEqual({});
+  expect(declarationsFor('.agent-sidebar-section-mask::after')).toMatchObject({
+    height: '6px',
+    'pointer-events': 'none',
+  });
+});
+
+test('Windows selected task titles use bold without replacing the font or adding strokes', () => {
+  const selector = 'html.platform-win32 .sidebar-task-row[aria-selected="true"]:not([aria-disabled="true"]) .sidebar-task-title';
+  expect(declarationsFor(selector)).toEqual({
+    'font-weight': '700',
+  });
+  const taskRow = readFileSync(path.resolve('src/renderer/components/agentSidebar/AgentTaskRow.tsx'), 'utf8');
+  expect(taskRow).toContain("task.isSelected && !isSelectionDisabled ? 'font-[500]' : 'font-[400]'");
+  const titleSelectors: string[] = [];
+  css.walkRules(rule => {
+    if (rule.selector.includes('.sidebar-task-title')) titleSelectors.push(rule.selector);
+  });
+  expect(titleSelectors).toEqual([selector]);
+  const app = readFileSync(path.resolve('src/renderer/App.tsx'), 'utf8');
+  expect(app).toContain('document.documentElement.classList.add(`platform-${window.electron.platform}`)');
 });
 
 test('selected task rows share the navigation background without changing employee headers', () => {
@@ -84,7 +107,7 @@ test('macOS native controls use the same left edge and centerline as the preview
 test('sidebar menu and settings glyphs are 16px without resizing the profile avatar', () => {
   const source = readFileSync(path.resolve('src/renderer/components/Sidebar.tsx'), 'utf8');
   expect(source).toContain("const sidebarMenuIconClassName = 'h-4 w-4 shrink-0");
-  expect(source).toContain('<SkillSelectionIcon className={sidebarMenuIconClassName} fitToBounds />');
+  expect(source).toContain('className={`${sidebarMenuIconClassName} bg-current`}');
   expect(source).toContain("style={{ color: '#6B6B6B', fontSize: 16, lineHeight: 1 }}");
   expect(source).toContain('style={{ fontSize: 16, lineHeight: 1 }}');
   expect(source).toContain('width: 32, height: 32');
@@ -93,6 +116,33 @@ test('sidebar menu and settings glyphs are 16px without resizing the profile ava
     height: '16px',
     'font-size': '16px',
   });
+});
+
+test('only the sidebar navigation uses the requested scheduled task icon', () => {
+  const source = readFileSync(path.resolve('src/renderer/components/Sidebar.tsx'), 'utf8');
+  expect(source).toContain('<SidebarScheduledTaskIcon className={sidebarMenuIconClassName} />');
+  expect(source).not.toContain('iconfont icon-NW_icon_dingshi');
+  expect(source).not.toContain('SidebarMenuIconName.ScheduledTask');
+  const taskRow = readFileSync(path.resolve('src/renderer/components/agentSidebar/AgentTaskRow.tsx'), 'utf8');
+  expect(taskRow).toContain('name={SidebarMenuIconName.ScheduledTask}');
+});
+
+test('sidebar file and skill icons use the supplied SVG assets at their original 16px size', () => {
+  const source = readFileSync(path.resolve('src/renderer/components/Sidebar.tsx'), 'utf8');
+  for (const filename of ['NW_icon_file.svg', 'NW_icon_skill.svg']) {
+    const mask = 'url("${import.meta.env.BASE_URL}new/' + filename + '") center / contain no-repeat';
+    expect(source).toContain('WebkitMask: `' + mask + '`');
+    expect(source).toContain('mask: `' + mask + '`');
+    const asset = readFileSync(path.resolve('public/new', filename), 'utf8');
+    expect(asset).toContain('viewBox="0 0 16 16"');
+    expect(asset).toContain('fill-rule="evenodd"');
+  }
+  expect(source.match(/className=\{`\$\{sidebarMenuIconClassName\} bg-current`\}/g)).toHaveLength(2);
+  expect(source).not.toContain('SidebarMenuIconName.File');
+  expect(source).not.toContain('SkillSelectionIcon');
+  expect(source).not.toContain('${sidebarMenuIconClassName} p-px');
+  expect(source).toContain('<SidebarMenuIcon name={SidebarMenuIconName.NewTask} className={sidebarMenuIconClassName} />');
+  expect(source).toContain('<SidebarMenuIcon name={SidebarMenuIconName.DigitalEmployee} className={sidebarMenuIconClassName} />');
 });
 
 test('my tasks has a 26px gap whether preceded by navigation or pinned employees', () => {
