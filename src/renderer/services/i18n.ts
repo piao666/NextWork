@@ -2322,6 +2322,12 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // 2026-10-12 起这条出路**真的建一个新会话**并带着上下文切过去（原来只是回首页），
     // 所以小字要说清「带过去什么」，不然用户以为又是白板重开。
     coworkOutputLimitNewChatHint: '这次对话留在侧边栏，新对话会带上已完成的部分接着做。',
+    // 「新建对话」落到新会话里的那条小结（见 CoworkSessionDetail 的
+    // buildOutputLimitHandoffSummary）：把上一段对话的落点摆出来，再问一句要不要接着做。
+    coworkHandoffSummaryIntro: '上一段对话已经到了模型能处理的长度上限，我把要点整理到这条新对话里接着做：',
+    coworkHandoffSummaryLastRequest: '你最近的要求：',
+    coworkHandoffSummaryLastWork: '我已经做到的：',
+    coworkHandoffSummaryAsk: '要接着往下做吗？回复「继续」我就开工；也可以直接告诉我新的方向。',
     coworkErrorTechnicalDetails: '技术详情',
     coworkErrorModelLabel: '模型',
     coworkErrorModelSourceNextWorkPlan: 'NextWork 平台',
@@ -6502,6 +6508,10 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkContextOverflowCompactHint: 'Tidy up the earlier process log first — only then does "continue" mean anything.',
     coworkOutputLimitContinueHint: 'Pick up where it stopped; finished work is not redone.',
     coworkOutputLimitNewChatHint: 'Keep this conversation in the sidebar — the new one picks up what is already done.',
+    coworkHandoffSummaryIntro: 'The previous conversation hit the length limit — here is the gist, carried into this new one:',
+    coworkHandoffSummaryLastRequest: 'Your latest request: ',
+    coworkHandoffSummaryLastWork: 'What I got done: ',
+    coworkHandoffSummaryAsk: 'Shall I keep going? Reply "Continue" and I will start; or just tell me the new direction.',
     coworkErrorTechnicalDetails: 'Technical details',
     coworkErrorModelLabel: 'Model',
     coworkErrorModelSourceNextWorkPlan: 'NextWork platform',
