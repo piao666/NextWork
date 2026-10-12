@@ -145,8 +145,7 @@ html:not(.dark) [data-agent-form-field="true"]:not(:where([data-skin-active="tru
 
 [data-skin-presentation="immersive_shell"] [data-skin-sidebar],
 [data-skin-presentation="immersive_shell"] [data-skin-sidebar] [data-skin-sidebar-section],
-[data-skin-presentation="immersive_shell"] [data-skin-sidebar] .agent-sidebar-section-mask::after,
-[data-skin-presentation="immersive_shell"] [data-skin-sidebar] .agent-sidebar-sticky-mask::after {
+[data-skin-presentation="immersive_shell"] [data-skin-sidebar] .agent-sidebar-section-mask::after {
   background: var(--sidebar-skin-background) 0 0 / var(--sidebar-skin-width, 260px) 100vh no-repeat fixed !important;
 }
 

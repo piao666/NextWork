@@ -31,8 +31,8 @@ import CoworkSearchModal from './cowork/CoworkSearchModal';
 import { WebpLogo } from './EnterpriseLogo';
 import AliSearchIcon from './icons/AliSearchIcon';
 import SidebarMenuIcon, { SidebarMenuIconName } from './icons/SidebarMenuIcon';
+import SidebarScheduledTaskIcon from './icons/SidebarScheduledTaskIcon';
 import SidebarToggleIcon from './icons/SidebarToggleIcon';
-import SkillSelectionIcon from './icons/SkillSelectionIcon';
 // [网站功能已注释] 联系人侧边栏入口隐藏站点管理
 // import SidebarSitesIcon from './icons/SidebarSitesIcon';
 import TrashIcon from './icons/TrashIcon';
@@ -651,7 +651,7 @@ const Sidebar: React.FC<SidebarProps> = ({
             className={activeView === 'scheduledTasks' ? activeSidebarNavItemClassName : sidebarNavItemClassName}
             aria-current={activeView === 'scheduledTasks' ? 'page' : undefined}
           >
-            <SidebarMenuIcon name={SidebarMenuIconName.ScheduledTask} className={sidebarMenuIconClassName} />
+            <SidebarScheduledTaskIcon className={sidebarMenuIconClassName} />
             {i18nService.t('scheduledTasks')}
           </button>
           <div
@@ -680,7 +680,14 @@ const Sidebar: React.FC<SidebarProps> = ({
               aria-label={i18nService.t('skillsAndConnectors')}
               title={i18nService.t('skillsAndConnectors')}
             >
-              <SkillSelectionIcon className={sidebarMenuIconClassName} fitToBounds />
+              <span
+                aria-hidden="true"
+                className={`${sidebarMenuIconClassName} bg-current`}
+                style={{
+                  WebkitMask: `url("${import.meta.env.BASE_URL}new/NW_icon_skill.svg") center / contain no-repeat`,
+                  mask: `url("${import.meta.env.BASE_URL}new/NW_icon_skill.svg") center / contain no-repeat`,
+                }}
+              />
               <span className="min-w-0 truncate">{i18nService.t('skillsAndConnectors')}</span>
             </button>
             {skillsMenuPosition && (
@@ -762,7 +769,14 @@ const Sidebar: React.FC<SidebarProps> = ({
             className={activeView === 'library' ? activeSidebarNavItemClassName : sidebarNavItemClassName}
             aria-current={activeView === 'library' ? 'page' : undefined}
           >
-            <SidebarMenuIcon name={SidebarMenuIconName.File} className={sidebarMenuIconClassName} />
+            <span
+              aria-hidden="true"
+              className={`${sidebarMenuIconClassName} bg-current`}
+              style={{
+                WebkitMask: `url("${import.meta.env.BASE_URL}new/NW_icon_file.svg") center / contain no-repeat`,
+                mask: `url("${import.meta.env.BASE_URL}new/NW_icon_file.svg") center / contain no-repeat`,
+              }}
+            />
             <span className="min-w-0 truncate">{i18nService.t('librarySidebarTitle')}</span>
           </button>
         </div>

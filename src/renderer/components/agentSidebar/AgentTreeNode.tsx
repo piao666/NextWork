@@ -348,9 +348,7 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
     <div className="w-full min-w-0">
       <div
         data-skin-sidebar-section="agent"
-        className={`agent-sidebar-row-box group sticky top-[22px] ${isMenuOpen ? 'z-50' : 'z-20'} h-[30px] rounded-md bg-[var(--sidebar-background)] ${
-          shouldRenderTasks ? 'agent-sidebar-sticky-mask' : ''
-        }`}
+        className={`agent-sidebar-row-box group sticky top-[22px] ${isMenuOpen ? 'z-50' : 'z-20'} h-[30px] rounded-md bg-[var(--sidebar-background)]`}
       >
         <div
           role="treeitem"
@@ -517,7 +515,7 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
             role="group"
             aria-hidden={!agent.isExpanded}
           >
-            <div className="flex min-w-0 max-w-full w-full flex-col gap-0 pt-[6px]">
+            <div className="flex min-w-0 max-w-full w-full flex-col gap-0 pt-0">
               {agent.hasLoadError && !hasVisibleTasks && (
                 <button
                   type="button"

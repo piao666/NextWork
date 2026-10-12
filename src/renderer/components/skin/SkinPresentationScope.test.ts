@@ -34,7 +34,7 @@ describe('workspace background theme isolation', () => {
     expect(sharedBackgroundRules[0]).toContain('[data-skin-sidebar],');
     expect(sharedBackgroundRules[0]).toContain('[data-skin-sidebar-section]');
     expect(sharedBackgroundRules[0]).toContain('.agent-sidebar-section-mask::after');
-    expect(sharedBackgroundRules[0]).toContain('.agent-sidebar-sticky-mask::after');
+    expect(sharedBackgroundRules[0]).not.toContain('.agent-sidebar-sticky-mask::after');
     expect(sharedBackgroundRules[0]).toContain('[data-skin-presentation="immersive_shell"]');
   });
 

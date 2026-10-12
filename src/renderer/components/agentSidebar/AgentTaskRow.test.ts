@@ -4,6 +4,7 @@ import { expect, test, vi } from 'vitest';
 
 import { i18nService } from '../../services/i18n';
 import { CoworkSessionStatusValue } from '../../types/cowork';
+import { SidebarMenuIconName } from '../icons/SidebarMenuIcon';
 import AgentTaskRow from './AgentTaskRow';
 import { AgentSidebarIndicator } from './constants';
 import type { AgentSidebarTaskNode } from './types';
@@ -29,11 +30,13 @@ const makeTask = (
 const renderTask = (
   isScheduledTask: boolean,
   overrides: Partial<AgentSidebarTaskNode> = {},
+  isSelectionDisabled = false,
 ) => renderToStaticMarkup(
   React.createElement(AgentTaskRow, {
     task: makeTask(isScheduledTask, overrides),
     isBatchMode: false,
     isSelected: false,
+    isSelectionDisabled,
     onSelect: vi.fn(),
     onDelete: vi.fn(async () => {}),
     onShare: vi.fn(async () => {}),
@@ -52,7 +55,7 @@ test('scheduled task rows show a localized accessible clock marker without marki
     expect(zhScheduledHtml).toContain('aria-label="定时任务"');
     expect(zhScheduledHtml).toContain('title="定时任务"');
     expect(zhScheduledHtml).toContain('role="img"');
-    expect(zhScheduledHtml).toContain('icon-icon_renwu__dingshirenwu h-4 w-4');
+    expect(zhScheduledHtml).toContain(`${SidebarMenuIconName.ScheduledTask} h-3.5 w-3.5`);
     expect(zhScheduledHtml).toMatch(/role="img"[^>]*>\s*<svg/);
     expect(zhScheduledHtml).toContain('Daily summary');
     expect(zhScheduledHtml).not.toContain('[定时]');
@@ -67,11 +70,24 @@ test('scheduled task rows show a localized accessible clock marker without marki
   }
 });
 
+test('scheduled clocks match the error marker visual size inside the unchanged leading slot', () => {
+  const scheduledHtml = renderTask(true);
+  const scheduledMarker = scheduledHtml.match(/<span[^>]*role="img"[^>]*>\s*<svg[^>]*>/)?.[0];
+  expect(scheduledMarker).toContain('inline-flex h-4 w-4');
+  expect(scheduledMarker).toContain('items-center justify-center');
+  expect(scheduledMarker).toContain(`${SidebarMenuIconName.ScheduledTask} h-3.5 w-3.5`);
+
+  const errorHtml = renderTask(false, { status: CoworkSessionStatusValue.Error });
+  const errorIcon = errorHtml.match(/<svg\b[^>]*class="[^"]*text-\[#F00E0E\][^"]*"[^>]*>/)?.[0];
+  expect(errorIcon).toContain('h-4 w-4');
+  expect(errorIcon).toContain('viewBox="0 0 1088 1024"');
+});
+
 test('task rows and hidden action controls remain keyboard reachable', () => {
   const html = renderTask(false);
   expect(html).toContain('role="treeitem"');
   expect(html).toContain('tabindex="0"');
-  expect(html).toContain('focus-visible:opacity-[0.46]');
+  expect(html).toContain('focus-visible:opacity-100');
 });
 
 test.each([false, true])('task selection increases title weight by 100 and enables the shared background (pinned=%s)', (pinned) => {
@@ -80,8 +96,8 @@ test.each([false, true])('task selection increases title weight by 100 and enabl
 
   expect(idleHtml).toContain('text-[#181818]');
   expect(selectedHtml).toContain('text-[#181818]');
-  expect(idleHtml).toContain('class="truncate font-[400]">Regular task</span>');
-  expect(selectedHtml).toContain('class="truncate font-[500]">Regular task</span>');
+  expect(idleHtml).toContain('class="sidebar-task-title truncate font-[400]">Regular task</span>');
+  expect(selectedHtml).toContain('class="sidebar-task-title truncate font-[500]">Regular task</span>');
   expect(idleHtml).toContain('aria-selected="false"');
   expect(selectedHtml).toContain('aria-selected="true"');
   for (const html of [idleHtml, selectedHtml]) {
@@ -91,6 +107,14 @@ test.each([false, true])('task selection increases title weight by 100 and enabl
     expect(row).not.toContain('bg-surface-raised');
     expect(row).not.toContain('sidebar-navigation-item-selected');
   }
+});
+
+test('a disabled selected task keeps normal title weight and opts out of the Windows override', () => {
+  const html = renderTask(false, { isSelected: true }, true);
+  expect(html).toContain('aria-selected="true"');
+  expect(html).toContain('aria-disabled="true"');
+  expect(html).toContain('class="sidebar-task-title truncate font-[400]">Regular task</span>');
+  expect(html).not.toContain('font-[500]');
 });
 
 test('task rows render running, completed, and error status markers in the fixed leading slot', () => {
@@ -184,7 +208,6 @@ test('IM task rows show platform icons and hide matching title prefixes', () => 
 });
 
 test.each([
-  ['wecom', '[企业微信] task', 'icon-NW_icon_qiyeweixin'],
   ['feishu', '[飞书] task', 'icon-NW_icon_feishu'],
   ['qq', '[QQ] task', 'icon-NW_icon_QQ'],
   ['dingtalk', '[钉钉] task', 'icon-NW_icon_dingding'],
@@ -193,6 +216,19 @@ test.each([
   expect(html).toContain(iconName);
   expect(html).toContain('h-4 w-4');
   expect(html).not.toContain(`src="${imPlatform}`);
+});
+
+test('WeCom tasks use the supplied SVG while keeping error status markers higher priority', () => {
+  const html = renderTask(false, { imPlatform: 'wecom' });
+  expect(html).toContain('src="/new/NW_icon_wecom.svg"');
+  expect(html).toContain('h-4 w-4 object-contain');
+  expect(html).toContain('items-center justify-center overflow-hidden rounded-full');
+  const errorHtml = renderTask(false, {
+    imPlatform: 'wecom',
+    status: CoworkSessionStatusValue.Error,
+  });
+  expect(errorHtml).toContain('text-[#F00E0E]');
+  expect(errorHtml).not.toContain('NW_icon_wecom.svg');
 });
 
 test.each([false, true])('keeps pinned markers visible and reserves title space (pinned=%s)', (pinned) => {
@@ -206,11 +242,27 @@ test.each([false, true])('keeps pinned markers visible and reserves title space 
     expect(button).not.toContain('opacity-0');
     expect(html).toContain('pr-[50px]');
     expect(html).toContain('icon-NW_icon_quxiaozhiding');
-    expect(html).toContain('group-hover/pin:block');
+    const row = html.match(/<div[^>]*role="treeitem"[^>]*>/)?.[0];
+    expect(row).toContain('group/task');
+    expect(html).toContain('group-hover/task:hidden');
+    expect(html).toContain('group-hover/task:block');
+    expect(html).toContain('group-focus-visible/pin:block');
+    expect(html).not.toContain('group-hover/pin:');
     expect(html).not.toContain('text-foreground/45');
   } else {
     expect(button).toContain('opacity-0 group-hover:pointer-events-auto group-hover:opacity-100');
     expect(html).not.toContain('icon-NW_icon_quxiaozhiding');
     expect(html).toContain('text-foreground/45');
   }
+});
+
+test.each([false, true])('the task menu button highlights like the pin button (pinned=%s)', (pinned) => {
+  const html = renderTask(false, { pinned });
+  const menuButton = html.match(/<button[^>]*class="inline-flex h-5 w-5 [^"]*"[^>]*>/)?.[0];
+  expect(menuButton).toContain('text-[#8D8D8D]');
+  expect(menuButton).toContain('hover:text-[#181818]');
+  expect(menuButton).toContain('dark:hover:text-foreground');
+  expect(menuButton).toContain('focus-visible:text-[#181818]');
+  expect(menuButton).toContain('opacity-0 group-hover:opacity-100 focus-visible:opacity-100');
+  expect(menuButton).not.toMatch(/\shover:opacity-/);
 });

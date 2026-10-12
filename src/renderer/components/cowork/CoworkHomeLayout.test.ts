@@ -4,7 +4,7 @@ import path from 'node:path';
 import postcss from 'postcss';
 import { expect, test } from 'vitest';
 
-test('anchors the home composer to viewport height instead of recentering expanded prompt examples', () => {
+test('centers home composer growth with a 72px top limit without measuring prompt examples', () => {
   const source = readFileSync(path.resolve('src/renderer/components/cowork/CoworkView.tsx'), 'utf8');
   const css = postcss.parse(readFileSync(path.resolve('src/renderer/index.css'), 'utf8'));
   const declarations: Record<string, string> = {};
@@ -17,5 +17,30 @@ test('anchors the home composer to viewport height instead of recentering expand
   expect(source).toContain('cowork-home-scroll-container relative z-10 flex-1 overflow-y-auto min-h-0');
   expect(source).toContain('cowork-home-content cowork-home-main-layout relative flex min-h-full w-full min-w-[320px] flex-col items-center justify-start');
   expect(declarations['container-type']).toBe('size');
-  expect(declarations['padding-top']).toBe('max(24px, calc(50cqh - 180px))');
+  expect(declarations['overflow-anchor']).toBe('none');
+  expect(declarations['padding-top']).toBe('max(72px, calc(50cqh - 90px - var(--cowork-home-prompt-height, 180px) / 2))');
+  expect(source).toContain('const homePromptLayoutRef = useHomePromptLayout();');
+  expect(source).toMatch(/ref=\{homePromptLayoutRef\}\s+className="cowork-home-prompt /);
+  expect(source.match(/ref=\{homePromptLayoutRef\}/g)).toHaveLength(1);
+});
+
+test('aligns the home add button with the folder icon and shifts the media controls together', () => {
+  const source = readFileSync(path.resolve('src/renderer/components/cowork/CoworkPromptInput.tsx'), 'utf8');
+  const homePrompt = source.slice(source.indexOf('<div data-onboarding-target="home-prompt"'));
+  const toolbar = homePrompt.match(/<div ref=\{largeToolbarRef\}[^>]*>/)?.[0];
+  expect(toolbar).toContain('pl-3 pr-4 pb-2 pt-1');
+  expect(homePrompt).toContain('{voiceRecordingUiState.showLargeInputControls && largeInputToolActions}');
+  expect(source).toContain('rounded-b-2xl pl-[22px] pr-4');
+
+  const css = postcss.parse(readFileSync(path.resolve('src/renderer/index.css'), 'utf8'));
+  let addButtonWidth = 0;
+  css.walkRules('.prompt-toolbar-btn', rule => {
+    rule.walkDecls('width', declaration => { addButtonWidth = Number.parseFloat(declaration.value); });
+  });
+  const surfaceBorder = 1;
+  const toolbarLeftPadding = 12;
+  const footerLeftPadding = 22;
+  const folderIconWidth = 16;
+  expect(surfaceBorder + toolbarLeftPadding + addButtonWidth / 2).toBe(footerLeftPadding + folderIconWidth / 2);
+  expect(source).toContain('className={`relative flex items-center justify-between ${largeToolbarGapClass} px-4 pb-2 pt-1`}');
 });

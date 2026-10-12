@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { expect, test } from 'vitest';
 
 import SidebarMenuIcon, { SidebarMenuIconName } from './SidebarMenuIcon';
+import SidebarScheduledTaskIcon from './SidebarScheduledTaskIcon';
 import SkillSelectionIcon from './SkillSelectionIcon';
 
 test('scheduled tasks render the requested Alibaba icon in a theme-aware 16px slot', () => {
@@ -17,6 +18,24 @@ test('scheduled tasks render the requested Alibaba icon in a theme-aware 16px sl
   expect(html).toContain('M53.312 512q0-190.016');
   expect(html).toContain('M544.192 256v242.944');
   expect(html).not.toContain('<script');
+});
+
+test('sidebar scheduled icon uses the original alarm contours without the solid font rectangle', () => {
+  const html = renderToStaticMarkup(React.createElement(SidebarScheduledTaskIcon, {
+    className: 'h-4 w-4 shrink-0',
+  }));
+  expect(html).toContain('icon-NW_icon_dingshi h-4 w-4 shrink-0');
+  expect(html).toContain('viewBox="0 0 1024 1024"');
+  expect(html).toContain('fill="currentColor"');
+  expect(html).not.toContain('iconfont');
+  const path = html.match(/<path d="([^"]+)"/)?.[1] ?? '';
+  expect(path.match(/M/g)).toHaveLength(5);
+  expect(path).toContain('M285 161');
+  expect(path).toContain('M789 92');
+  expect(path).toContain('M117 547');
+  expect(path).toContain('M203 547');
+  expect(path).toContain('M550 343');
+  expect(path).not.toContain('H960');
 });
 
 test('sidebar skill icon removes internal padding while preserving other skill icons', () => {

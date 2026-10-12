@@ -245,7 +245,7 @@ const CoworkModelErrorNotice: React.FC<CoworkModelErrorNoticeProps> = ({
               </div>
             </div>
             {/* 复用对话流里的复制按钮：同一套 hover 态与复制成功打勾反馈。定位留在容器上，详情滚动时不跟着跑。 */}
-            <div className="absolute" style={{ top: 8, right: 8 }}>
+            <div className="absolute [&>button:hover]:bg-[#F7CFCF]" style={{ top: 8, right: 8 }}>
               <MessageCopyButton
                 content={detailText}
                 visible={detailExpanded}

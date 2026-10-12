@@ -22,6 +22,14 @@ test('aligns technical detail text with the title and model summary', () => {
   expect(html).toContain('服务商: test-provider');
 });
 
+test('uses the requested hover background only for the technical detail copy button', () => {
+  const html = renderToStaticMarkup(
+    <CoworkModelErrorNotice title="Error" detailText="Technical details" />,
+  );
+  expect(html).toContain('class="absolute [&amp;&gt;button:hover]:bg-[#F7CFCF]"');
+  expect(html).toContain('text-[#8F5858]');
+});
+
 test('extends the error background underneath the composer rounded corners', () => {
   const html = renderToStaticMarkup(<CoworkModelErrorNotice title="请求超时" />);
   expect(html).toContain('class="-mb-4"');

@@ -81,6 +81,7 @@ import { createDirectTypewriter } from './directTypewriter';
 import EnginePreparingPanel from './EnginePreparingPanel';
 import { reportPromptTemplateAction } from './promptAnalytics';
 import { buildCoworkSystemPrompt } from './skillSystemPrompt';
+import { useHomePromptLayout } from './useHomePromptLayout';
 
 /**
  * 过滤掉指向已下架模型的陈旧引用：可用则原样返回，失效则返回空串。
@@ -219,6 +220,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   } | null>(null);
   // Ref for CoworkPromptInput
   const promptInputRef = useRef<CoworkPromptInputRef>(null);
+  const homePromptLayoutRef = useHomePromptLayout();
   const [brandSkillsDownloading, setBrandSkillsDownloading] = useState<Set<string>>(new Set());
   const autoDownloadInitialized = useRef(false);
 
@@ -1911,6 +1913,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
 
               {/* Prompt Input Area - Large version with folder selector */}
               <div
+                ref={homePromptLayoutRef}
                 className="cowork-home-prompt relative z-30 w-full max-w-3xl animate-fade-in-up"
                 style={{ animationDelay: '180ms', animationFillMode: 'both' }}
               >
