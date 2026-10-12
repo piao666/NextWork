@@ -119,6 +119,22 @@ export async function planCronModelFallback(params: {
    * id，引擎按 `<provider>/<id>` 匹配时会拒掉，等于换个姿势继续失败。
    */
   providerPrefixWhenCurrentRefMissing?: string;
+  /**
+   * 任务这一轮是被**上游**（推理网关）拒的：对方回 404 / model_not_found，
+   * 明说没有这个模型。判据见 `isUpstreamModelMissingError`。
+   *
+   * 为 true 时**跳过 `retry-current`**：那条分支的前提是「目录就是真相，刷新完
+   * 拿同一个模型再跑一次就好」，而上游 404 正好证伪了这个前提 —— 目录（服务端
+   * 模型**列表**接口）与推理网关是两条链路，列表里列着一个推理侧根本不认的模型
+   * 时，「它还在目录里」恰恰就是那次失败的原因。2026-10-12 客户实测：测试网关
+   * 对 glm-4.7 每轮回 `404 Model not exist`，而列表里有它，于是任务连续失败
+   * 7 次、每轮都只有 `auto-retried ... after model catalog refresh`，模型名
+   * 从头到尾没变过。给 true 才能把这种「列表与上游不一致」从自旋里捞出来。
+   *
+   * keep 的默认（不传 = false）仍然是既有语义：allowlist 拒绝那种请求没出本机
+   * 的失败，刷新目录/配置后重跑同一模型是有意义的。
+   */
+  currentModelRejectedUpstream?: boolean;
 }): Promise<CronModelFallbackPlan> {
   const rawRef = params.currentModelRef?.trim() ?? '';
   const currentId = normalizeModelIdForFailover(rawRef);
@@ -137,9 +153,12 @@ export async function planCronModelFallback(params: {
     return { action: 'give-up', reason: 'no-catalog' };
   }
 
-  // 刷新目录后模型还在 → 保持既有行为（拿同一个模型重跑一次）。空 ref 没有
-  // "还在不在"可言，跳过这一判。
-  if (currentId && catalog.has(currentId)) {
+  // （`currentId &&` 那一半照旧：空 ref 没有"还在不在"可言，跳过这一判。）
+  // 刷新目录后模型还在 → 保持既有行为（拿同一个模型重跑一次）。但**上游已经
+  // 明说没有这个模型**时这个前提不成立：目录是列表接口给的，上游是推理网关，
+  // 两者不一致时「目录里有它」正是失败的原因，再重跑只是把同一个死模型再喂一次
+  // （判据与实测见 `currentModelRejectedUpstream`）。
+  if (!params.currentModelRejectedUpstream && currentId && catalog.has(currentId)) {
     return { action: 'retry-current' };
   }
 

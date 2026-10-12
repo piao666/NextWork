@@ -21,6 +21,9 @@ const CRON_MODEL_OVERRIDE_REJECTION_RE =
 /**
  * 是否为“任务模型不可用”类失败：目录/allowlist stale、模型被下架或访问
  * 被收回。main 侧用它触发自动重试，renderer 侧用它归类 UI 文案。
+ *
+ * 宽判据，不区分「谁拒的」。要区分时用下面的 isUpstreamModelMissingError
+ * （兜底决议需要知道是引擎 allowlist 拒的，还是上游网关说没有）。
  */
 export function isScheduledTaskModelUnavailableError(lastError: string | null | undefined): boolean {
   if (!lastError) return false;
@@ -38,4 +41,33 @@ export function isScheduledTaskModelUnavailableError(lastError: string | null | 
     errorKey === 'coworkErrorModelNotFound'
     || errorKey === CoworkErrorI18nKey.ModelAccessDenied
   );
+}
+
+/**
+ * 上游（推理网关）明确回答「没有这个模型」—— 请求**发出去了**，是对方回 404 /
+ * model_not_found 打回来的。
+ *
+ * 与 isScheduledTaskModelUnavailableError 的分工：后者是「该不该提示用户重新选
+ * 模型」的宽判据（allowlist 拒绝、访问被收回、上游 404 都算在内）；本条只挑出
+ * **上游 404** 这一种，用途是给兜底决议提供「模型目录已经不可信」的证据 ——
+ * 见 cronModelFallback 的 `currentModelRejectedUpstream`。
+ *
+ * 为什么必须和 allowlist 拒绝分开（2026-10-12 客户实测）：
+ * 引擎 allowlist 拒绝时请求根本没出本机，刷新一次目录/配置再拿同一个模型重跑，
+ * 完全可能就通了 —— 这正是兜底里 `retry-current` 存在的理由。而上游已经明说没有
+ * 这个模型时，**服务端的模型列表接口却还列着它**（列表与推理网关两条链路不一致），
+ * 于是「目录里有它 → 判重跑」会变成永久自旋：那一晚测试网关
+ * model-api-test.maas.com.cn 对 glm-4.7 每轮回 `404 Model not exist`，任务连续
+ * 失败 7 次，日志里只有一串 `auto-retried ... after model catalog refresh`，
+ * 从来没有 `switched the job to`。判据要能把这两种失败分开，兜底才敢在目录说
+ * 「它还在」的时候照样换掉它。
+ */
+export function isUpstreamModelMissingError(lastError: string | null | undefined): boolean {
+  if (!lastError) return false;
+  // allowlist 拒绝：请求没出本机，不属于「上游说没有」，保留重跑那条路。
+  if (CRON_MODEL_OVERRIDE_REJECTION_RE.test(lastError)) return false;
+  // 引擎的 failover 决策行（`reason=model_not_found`）与最终报错文案（404
+  // Model not exist.）都可能落进 lastError，两种都认，不锚定单一措辞。
+  if (/model_not_found|Model not exist/i.test(lastError)) return true;
+  return classifyErrorKey(lastError) === 'coworkErrorModelNotFound';
 }
