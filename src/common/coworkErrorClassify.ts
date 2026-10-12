@@ -22,6 +22,35 @@ export const CoworkErrorI18nKey = {
   FreeQuotaExhausted: 'coworkErrorFreeQuotaExhausted',
   InsufficientBalance: 'coworkErrorInsufficientBalance',
   /**
+   * 余额**够别的、只是不够这一轮** —— 上游的 pre-deduction 拒绝：
+   *
+   *     HTTP 403: 预扣费额度失败, 用户剩余额度: ¥5.558049, 需要预扣费额度: ¥7.216267
+   *
+   * 和 InsufficientBalance 分开，是因为**该给用户的动作完全不同**：
+   *  - InsufficientBalance（`用户额度不足, 剩余额度: ¥0.000000`）：账上真没钱，
+   *    换哪个模型都跑不动，只能充值；
+   *  - 本 key：账上还有 ¥5.56，只是这一轮按模型单价预算出的预扣要 ¥7.22。**换个
+   *    消耗更低的模型立刻就能跑。**
+   *
+   * 2026-10-12 客户机实证（测试提的「关掉模型后报余额不足」）：同一个任务、同一段
+   * 时间、一分钱没充，g-5.5（预扣 ¥7.216267）报这条 403，切到
+   * deepseek-v4-pro-0813 当场跑通。测试的原话是「我当时这个模型是关闭的，你应该
+   * 给我切换啊，你第一次咋没切换呢」—— 换成本 key 之前，它被下面 billing 规则里的
+   * `预扣费` / `额度失败` 两个词抢答成 InsufficientBalance，于是
+   * `isScheduledTaskModelUnavailableError` 判成「不是模型不可用」返回 false，
+   * **自动换模型整条路失效**，用户被钉在「余额不足，请充值」上，而充值并不是唯一解。
+   *
+   * 判据是**两个金额的数值比较**：`剩余额度 < 需要预扣费额度` 才算本 key（见
+   * isPreDeductionShortOfBalanceError）。余额为 0 时上游回的是同一句话，含义却完全
+   * 不同 —— 那种仍归 InsufficientBalance；两个金额缺任何一个时也保守归它（信息不足
+   * 就指去充值，比指去换一个同样跑不动的模型强）。**别把这条放宽成「认预扣费字样」**：
+   * 余额 0.11 时，换成预扣 ¥3.9 的便宜档照样跑不动。
+   *
+   * ⚠️ 文案刻意不写「请充值」四个字就完事：本 key 的主线动作是**先换模型**，
+   * 充值只是备选。见 renderer/main 两侧 i18n 的同名条目。
+   */
+  InsufficientBalanceForModelCost: 'coworkErrorInsufficientBalanceForModelCost',
+  /**
    * 引擎把 NextWork 套餐 provider 的**接入凭证熔断**了（冷却窗口内请求在出门前被拒）。
    *
    * ⚠️ 名字**对齐上游**：有道 `ec08d9193`（2026-09-16，PR #2688）用的就是
@@ -228,6 +257,41 @@ const QUOTA_INSUFFICIENT_EVIDENCE_PATTERN =
 const MODEL_CAPACITY_OVERLOAD_PATTERN =
   /overloaded_error|\boverloaded\b|(?:selected\s+)?model\s+(?:is\s+)?at capacity|system capacity(?: limits?)?|(?:service|model).*(?:high demand|high load)|服务过载|当前负载过高|系统容量(?:不足|限制)?/i;
 
+/**
+ * 「预扣费额度失败，但账上还有钱」—— 上游 pre-deduction 拒绝里，余额不足以覆盖
+ * **这一轮按模型单价预算出来的预扣额**那种：
+ *
+ *     HTTP 403: 预扣费额度失败, 用户剩余额度: ¥5.558049, 需要预扣费额度: ¥7.216267
+ *
+ * ⚠️ 判据是**两个金额的数值比较**（剩余 < 需要），不是「出现了预扣费字样」。上游对
+ * **真的没钱**回的是同一段话术（既有用例 `预扣费额度失败，用户剩余额度：￥0.000000`
+ * 即此形，另一条 `…￥0.117648，需要预扣费` 是余额非零但极小），认字样就会把「该充值」
+ * 说成「该换模型」——而余额 0.11 时换成预扣 ¥3.9 的便宜档照样跑不动。
+ *
+ * 为什么单独写成函数、不进 ERROR_RULES：那张表是 `[RegExp, key]` 的纯正则映射，
+ * 表达不了数值比较（`classifyErrorKey` 只做 `pattern.test()`）。所以这条判据由
+ * classifyErrorKey 在遍历表之前前置调用，见那里的注释。
+ *
+ * 两个金额缺任何一个（上游只回余额、或文案被截断）→ 返回 false，落回 billing 规则的
+ * InsufficientBalance，也就是「请充值」。**信息不足时保守指去充值**，比指去换一个
+ * 同样跑不动的模型强。
+ *
+ * 金额与冒号半角（`¥` `:`）全角（`￥` `：`）都认，上游两种都发过。
+ */
+const PREDUCTION_AMOUNTS_RE =
+  /预扣费额度失败[\s\S]{0,200}?剩余额度[:：]?\s*[¥￥]?\s*([\d.]+)[\s\S]{0,200}?需要预扣费额度[:：]?\s*[¥￥]?\s*([\d.]+)/;
+
+/** 见上面 PREDUCTION_AMOUNTS_RE 的注释：上游预扣费拒绝，且余额够别的、只是不够这一轮。 */
+export function isPreDeductionShortOfBalanceError(error: string): boolean {
+  const match = PREDUCTION_AMOUNTS_RE.exec(error);
+  if (!match) return false;
+  const remaining = Number.parseFloat(match[1]);
+  const required = Number.parseFloat(match[2]);
+  if (!Number.isFinite(remaining) || !Number.isFinite(required)) return false;
+  // 余额本身为 0：真的是没钱，换哪个模型都救不了。
+  return remaining > 0 && remaining < required;
+}
+
 const API_KEY_PATTERN = String.raw`(?:api\s*key|api[_-]?key|apikey)`;
 const OAUTH_TOKEN_PATTERN = String.raw`(?:oauth|access|refresh|bearer|id)[_ -]?token`;
 const UNAVAILABLE_NETWORK_CODE_PATTERN = String.raw`(?:ECONNREFUSED|ECONNRESET|ECONNABORTED|ENOTFOUND|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|EAI_AGAIN|UND_ERR_[A-Z_]+)`;
@@ -318,6 +382,12 @@ const ERROR_RULES: Array<[RegExp, string]> = [
   // 用户账上有 54,435.71 却被告知「当前余额不足，请企业管理员充值」。已由本表
   // **第一条** ProviderCooldown 规则拦截；改这条时别把那条规则挪下去，也别
   // 指望在这里靠收窄 `billing` 解决 —— 真欠费的文案形态太多，收窄会漏判欠费。
+  // 预扣费「余额够别的、只是不够这一轮」**不在这张表里** —— 它的判据是两个金额的
+  // 数值比较，纯正则表达不了，改由 classifyErrorKey 在遍历本表之前前置调用
+  // isPreDeductionShortOfBalanceError。位置仍然关键：必须抢在下面那条 billing 规则
+  // （含裸词 `预扣费` / `额度失败`）之前判，否则这类错误会被它抢答成
+  // InsufficientBalance —— 余额为 0 / 极小、金额缺失的那几种本来就该归 billing，所以
+  // 那条规则原样留着，两道判据并存。
   [/\b403\b.*(insufficient|balance|quota|credits|Arrearage|billing)|insufficient.*(balance|quota|credits)|billing|quota[_ ]exceeded|Arrearage|account.*not.*in.*good.*standing|(?:余额|额度)不足|用户额度不足|预扣费|额度失败|\b402\b/i, CoworkErrorI18nKey.InsufficientBalance],
   // Image input failures: provider-specific per-image limits and attachment rejections.
   [/attachment.*image.*exceeds size limit|image exceeds size limit|image attachment .* exceeds the .* limit|single image.*too large|图片.*超过.*限制/i, 'coworkErrorImageAttachmentTooLarge'],
@@ -396,8 +466,23 @@ const ERROR_RULES: Array<[RegExp, string]> = [
   // 真正的原因（插件世代被取代）被 formatScheduledTaskLastError 的兜底吃掉，
   // 用户连问三次「报错呢」「到底哪里干没了」。归到这一类后，用户看到的是
   // 「刚更新过配置/插件，重试即可」，而不是被支去查模型配置。
+  //
+  // 「bundle-mcp runtime disposed」是同一个动作的另一种说法（2026-10-12 客户机
+  // 实证）。网关配置热重载时，只要变动里含 `mcp.*` 或 `plugins.*`，引擎就调
+  // `disposeAllSessionMcpRuntimes()` 清掉**全场** MCP runtime（不看谁在用，见
+  // gateway/config-reload-plan.ts 的前缀规则表），正在跑的轮次当场被
+  // lifecycleAbortController 打断成这句。与插件世代被取代同源 —— 都是「配置/世代
+  // 切换打断正在跑的轮次」，也同样会自愈（下一轮重建 runtime），所以并进同一类。
+  //
+  // 不并的后果正是那次现场：归类落 GENERIC → 落库 metadata 里 `errorDetail:null`
+  // → 渲染侧 hasNamedCause 六道闸全假 → 对话页 `return null` 一声不吭，用户在任务
+  // 详情页只看到兜底的「任务执行出错」。并进来之后，落库文案变成本类的译文，
+  // 渲染侧 isNamedCauseCopy 能按译文反查出这一类，错误条才弹得出来。
+  //
+  // 单 session 的同类出口（agent-bundle-mcp-manager-install 的 installRequesterRuntime
+  // 复用条件不满足时 dispose 旧的）报的也是这一句，一并覆盖。
   [
-    /prepared model runtime plugin generation was superseded|PreparedModelRuntimeOwnerNotPublished/i,
+    /prepared model runtime plugin generation was superseded|PreparedModelRuntimeOwnerNotPublished|bundle-mcp runtime disposed/i,
     CoworkErrorI18nKey.RuntimeReloaded,
   ],
   // 操作者把定时任务停用了，正在跑的那一轮被引擎中止（见
@@ -521,6 +606,14 @@ export function classifyErrorKey(error: string): string | null {
   // 没有任何网络信息，却会被判成"网络异常"。剥掉前缀让真原因（403 / 超时 /
   // …）决定结论；剥完仍无规则命中的，交给调用方按「未分类」处理。
   const candidate = error.replace(/web_fetch failed[:：]\s*/i, '');
+  // 「预扣费失败、但账上还有钱」要**先于整张表**判：它的判据是两个金额的数值比较
+  // （剩余额度 < 需要预扣费额度），正则表表达不了，所以不进 ERROR_RULES。抢在表前
+  // 判是因为下面 billing 规则里有裸词 `预扣费` / `额度失败`，会把它抢答成
+  // InsufficientBalance。判别不出金额（余额为 0、或文案缺字段）时返回 false，
+  // 让表去判 —— 那种该说「请充值」。判据全在 isPreDeductionShortOfBalanceError。
+  if (isPreDeductionShortOfBalanceError(candidate)) {
+    return CoworkErrorI18nKey.InsufficientBalanceForModelCost;
+  }
   for (const [pattern, key] of ERROR_RULES) {
     if (pattern.test(candidate)) return key;
   }

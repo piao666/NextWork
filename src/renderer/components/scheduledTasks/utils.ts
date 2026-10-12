@@ -79,7 +79,17 @@ export function resolveScheduledTaskOnlyErrorKey(raw: string): string | null {
   if (LOCAL_PROVIDER_PRECHECK_SKIPPED_RE.test(raw)) {
     return 'scheduledTasksLocalProviderRetrying';
   }
-  if (isScheduledTaskModelUnavailableError(raw)) {
+  // ⚠️ 「余额够别的、只是不够这一轮」（上游预扣费 403）**不走这条**：模型本身是好的，
+  // 只是这一轮按它的单价预算出来的预扣额超过了余额。说成「当前任务模型已不可用，请重新
+  // 选择」会把用户支去找模型，而对话页走 classifyErrorKey 说的是「本轮预计消耗超出当前
+  // 余额，可改用消耗更低的模型继续」—— 同一个事件在界面上不能有两种说法（2026-10-12
+  // 测试报的正是「模型被关掉后提示余额不足」，两边都指错方向）。
+  // 注意 isScheduledTaskModelUnavailableError 本身对这个 key 返回 true（main 侧自动换
+  // 模型要用它），这里只是**文案归类**这一处收窄，不改那个判据。
+  if (
+    isScheduledTaskModelUnavailableError(raw)
+    && classifyErrorKey(raw) !== CoworkErrorI18nKey.InsufficientBalanceForModelCost
+  ) {
     return 'scheduledTasksFormValidationModelUnavailable';
   }
   // 限流在定时任务里有自己的说法（`scheduledTasksModelTemporarilyUnavailable`），
@@ -940,8 +950,19 @@ export function isScheduledTaskModelUnavailable(
   // engine's allowlist, so the engine's own error text is the strongest signal —
   // show the "re-pick the model" guidance even while the catalog still lists
   // the model. Success nulls out lastError, so this never contradicts a green run.
+  //
+  // 例外：`InsufficientBalanceForModelCost`（预扣费「余额够别的、只是不够这一轮」）不算
+  // 「模型不可用」—— 模型是好的，是这一轮跑不起，横幅该说的是换一个便宜档而不是重选
+  // 模型（与上面 resolveScheduledTaskOnlyErrorKey 同一口径，也别改
+  // isScheduledTaskModelUnavailableError 本身：main 侧换模型要用它）。
   const lastError = task.state.lastError;
-  if (lastError && isScheduledTaskModelUnavailableError(lastError)) return true;
+  if (
+    lastError
+    && isScheduledTaskModelUnavailableError(lastError)
+    && classifyErrorKey(lastError) !== CoworkErrorI18nKey.InsufficientBalanceForModelCost
+  ) {
+    return true;
+  }
 
   // 服务端原因优先：lastError 已经明说是欠费/额度用尽，就不要再落到下面的目录判定
   // —— 那时「ref 不在目录里」只是套餐随充值状态变化的表征（没钱 → 服务端不返回该

@@ -240,6 +240,34 @@ test('billing: 额度失败 without HTTP code', () => {
   expect(classifyError('预扣费额度失败，用户剩余额度：￥0.000000')).toBe('coworkErrorInsufficientBalance');
 });
 
+// ⚠️ 回归闸（2026-10-12 客户机，测试提的「关掉模型后报余额不足」）：**余额够别的、
+// 只是不够这一轮**的预扣费拒绝。上游对「真没钱」和「不够这轮」回同一段话术，给用户的
+// 动作却完全相反（充值 vs 换模型），所以判据只能是两个金额的**数值比较**。三条真实
+// 原文都出自同一次故障的三个任务（main-2026-10-12.log 的 job 5ae2d03a / e063ea24）。
+test('billing: pre-deduction short of this run\'s budget is NOT "please top up"', () => {
+  expect(classifyError('HTTP 403: 预扣费额度失败, 用户剩余额度: ¥5.558049, 需要预扣费额度: ¥7.216267'))
+    .toBe('coworkErrorInsufficientBalanceForModelCost');
+  expect(classifyError('HTTP 403: 预扣费额度失败, 用户剩余额度: ¥3.732524, 需要预扣费额度: ¥3.905735'))
+    .toBe('coworkErrorInsufficientBalanceForModelCost');
+  // 全角金额与冒号也要认（上游两种都发过）。
+  expect(classifyError('预扣费额度失败，用户剩余额度：￥2.839348，需要预扣费额度：￥3.905735'))
+    .toBe('coworkErrorInsufficientBalanceForModelCost');
+});
+
+// 反证：同一句话在「余额换哪个档都跑不动」时**不能**改判 —— 那正是把用户支去换模型、
+// 而他换哪个都失败的误报形态。判据看金额比较结果，不看字样。
+test('billing: pre-deduction stays "top up" when no cheaper model could run either', () => {
+  // 余额 0：真的没钱。
+  expect(classifyError('预扣费额度失败，用户剩余额度：￥0.000000'))
+    .toBe('coworkErrorInsufficientBalance');
+  // 余额非零但极小（￥0.117648）：便宜的档预扣也要 ¥3.9，照样跑不动，仍该指去充值。
+  expect(classifyError('403预扣费额度失败，用户剩余额度：￥0.117648，需要预扣费'))
+    .toBe('coworkErrorInsufficientBalance');
+  // 等价边界：剩余 == 需要。上游不会拒这种，真收到也不该说成「换模型能解决」。
+  expect(classifyError('预扣费额度失败, 剩余额度: ¥7.216267, 需要预扣费额度: ¥7.216267'))
+    .toBe('coworkErrorInsufficientBalance');
+});
+
 // ⚠️ 回归闸（2026-10-10 诊断包 c4de398a）：**有余额却被报「余额不足」**的那次误报。
 // 引擎原文里的 `auth/billing failure` 会被下面 billing 规则的裸词 `billing` 命中，
 // 所以 ProviderCooldown 规则一旦被挪到 billing 规则后面，这条立刻复发。上游

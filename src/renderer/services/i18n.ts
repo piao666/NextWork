@@ -2167,6 +2167,15 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // Cowork 错误消息
     coworkErrorAuthInvalid: 'API 密钥无效或已过期，请在设置中检查并更新您的 API 密钥。',
     coworkErrorAuthMissing: '模型凭证未同步成功，请重启应用或重新登录后再试。',
+    // 与下面的 coworkErrorNextWorkLoginExpired 刻意同句：枚举里的 key 是
+    // CoworkErrorI18nKey.LobsterAILoginExpired（归类链产出的是它），而历史上 renderer
+    // 只登记了品牌定制版那条 —— t() 对缺失 key 会原样返回 key 字面量，于是界面上直接
+    // 显示 `coworkErrorLobsterAILoginExpired`，且 coworkActiveError 的 isNamedCauseCopy
+    // 是按整句比对落库文本的，缺词条就永远比不中 → 错误条不弹。两条都留：这条供归类
+    // 链的 key 使用，那条供 auth.ts 的品牌 toast 使用。写 NextWork 而不是 LobsterAI
+    // 是因为 renderer 的 t() 出口会把 LobsterAI 替换掉，而 main 落库那份不替换 ——
+    // 只有两边写同一个品牌名，逐字比对才成立（见 shared/branding/openClawBrandText）。
+    coworkErrorLobsterAILoginExpired: '登录状态已过期，请重新登录后继续使用 NextWork 平台模型。',
     coworkErrorNextWorkLoginExpired: '登录状态已过期，请重新登录后继续使用 NextWork 平台模型。',
     coworkErrorOAuthInvalid: 'OAuth 授权已失效或权限不足，请重新授权后重试。',
     coworkErrorModelAccessDenied: '当前账号无权访问该模型，请切换模型或检查服务商账号权限。',
@@ -2182,6 +2191,14 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkErrorQuotaExhausted: '当前余额不足，请企业管理员充值后继续使用',
     coworkErrorFreeQuotaExhausted: '当前余额不足，请企业管理员充值后继续使用',
     coworkErrorInsufficientBalance: 'API 余额不足，请充值后重试。',
+    // 「余额够别的、只是不够这一轮」。⚠️ 这与上面那句 InsufficientBalance 是两个病：
+    // 账上是**有钱**的，只是不足以覆盖本轮按模型单价预算出来的预扣额（上游原文
+    // `HTTP 403: 预扣费额度失败, 用户剩余额度: ¥5.558049, 需要预扣费额度: ¥7.216267`）。
+    // 所以文案的主线动作必须是**换模型**（降到便宜档当场就能跑），充值只是备选 ——
+    // 和上面「请充值后重试」不同，别照抄。判据、现场与完整分歧见
+    // common/coworkErrorClassify.ts 的 CoworkErrorI18nKey.InsufficientBalanceForModelCost。
+    coworkErrorInsufficientBalanceForModelCost:
+      '本轮预计消耗超出当前余额，可改用消耗更低的模型继续，或请企业管理员充值。',
     // 引擎把套餐 provider 的接入凭证熔断了（不是余额问题）。2026-10-10 诊断包
     // c4de398a：账上有 54,435.71 却被告知「当前余额不足」，真因是引擎那句
     // `…temporarily disabled after a provider auth/billing failure…` 被判进 billing。
@@ -6375,6 +6392,9 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
       'Invalid or expired API key. Please check and update your API key in settings.',
     coworkErrorAuthMissing:
       'Model credentials did not sync. Restart the app or sign in again, then retry.',
+    // Same sentence as the key below on purpose — see the note on the Chinese entry.
+    coworkErrorLobsterAILoginExpired:
+      'Your login session has expired. Sign in again to continue using NextWork platform models.',
     coworkErrorNextWorkLoginExpired:
       'Your login session has expired. Sign in again to continue using NextWork platform models.',
     coworkErrorOAuthInvalid:
@@ -6385,6 +6405,13 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkErrorQuotaExhausted: 'Insufficient balance. Ask your enterprise administrator to recharge and try again.',
     coworkErrorFreeQuotaExhausted: 'Insufficient balance. Ask your enterprise administrator to recharge and try again.',
     coworkErrorInsufficientBalance: 'Insufficient API balance. Please top up and try again.',
+    // Not the same fault as the line above: the account does have funds, just not
+    // enough to cover this run's pre-deduction estimate at the model's unit price
+    // (upstream: `HTTP 403: 预扣费额度失败, 用户剩余额度: ¥5.55, 需要预扣费额度: ¥7.21`).
+    // Switching to a cheaper model is the primary fix, so don't echo "top up".
+    // See CoworkErrorI18nKey.InsufficientBalanceForModelCost in common/coworkErrorClassify.ts.
+    coworkErrorInsufficientBalanceForModelCost:
+      "This run's estimated cost exceeds the current balance. Switch to a lower-cost model, or ask your enterprise admin to top up.",
     // Upstream cooled down this model's access credential — NOT a balance problem.
     // See CoworkErrorI18nKey.ProviderCooldown in common/coworkErrorClassify.ts
     // (2026-10-10 diagnostics bundle c4de398a).

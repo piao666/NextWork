@@ -153,8 +153,23 @@ browserCredentialApprovalHeader: '保存的登录信息',
     feishuVerifyFailed: '验证失败',
 
     // Cowork error messages (shared with renderer via classifyErrorKey)
-    coworkErrorAuthInvalid: 'API 密钥无效或已过期，请检查配置。',
-    coworkErrorLobsterAILoginExpired: '登录状态已过期，请重新登录后继续使用 LobsterAI 平台模型。',
+    coworkErrorAuthInvalid: 'API 密钥无效或已过期，请在设置中检查并更新您的 API 密钥。',
+    // ⚠️ 这条与 renderer 侧必须**一字不差**，别当普通词条随手改。本进程的 t() 对
+    // 缺失 key 会**原样返回 key 字面量**（见文件末尾的 t()），而错误归类链落库用的
+    // 就是这个 t() —— 缺词条就会把 `coworkErrorAuthMissing` 这个名字写进会话内容。
+    // 渲染侧判断「这条错误说没说出原因」用的是 isNamedCauseCopy：拿 renderer 的
+    // i18nService.t(key)（中文句子）去比落库文本，字面量永远比不中 → hasNamedCause
+    // 假 → 错误条一次都不弹，用户只看到「任务执行失败」+ 没有原因。
+    // 本条更冤：它是 isSelfHealingCronRunError 收的「自愈型」失败，平时被挂起不落库，
+    // 所以一直没暴露出缺词条 —— 可 5 分钟持有窗口走完仍无补跑时，flush 会走
+    // surfaceCronRunFailureMessage 落库，那一刻就暴露了。
+    coworkErrorAuthMissing: '模型凭证未同步成功，请重启应用或重新登录后再试。',
+    // 必须与 renderer 侧同 key 条目一字不差。⚠️ 品牌名这里是**故意**写 NextWork 的：
+    // 本进程的 t() 不做品牌替换，而 renderer 的 t() 会把 `LobsterAI` 换掉
+    // （shared/branding/openClawBrandText 的 replaceUserVisibleEngineBrandText）——
+    // 一边写 LobsterAI、一边被换成 NextWork，isNamedCauseCopy 就永远比不中，错误条
+    // 弹不出来。写 NextWork 两边都不再被替换，逐字相同。
+    coworkErrorLobsterAILoginExpired: '登录状态已过期，请重新登录后继续使用 NextWork 平台模型。',
     coworkErrorOAuthInvalid: 'OAuth 授权已失效或权限不足，请重新授权后重试。',
     coworkErrorModelAccessDenied: '当前账号无权访问该模型，请切换模型或检查服务商账号权限。',
     coworkErrorModelUnavailable: '当前模型已不可用，请重新选择',
@@ -166,6 +181,13 @@ browserCredentialApprovalHeader: '保存的登录信息',
     coworkErrorQuotaExhausted: '当前余额不足，请企业管理员充值后继续使用',
     coworkErrorFreeQuotaExhausted: '当前余额不足，请企业管理员充值后继续使用',
     coworkErrorInsufficientBalance: 'API 余额不足，请充值后重试。',
+    // 「余额够别的、只是不够这一轮」。⚠️ 与上面那句是两个病：账上有钱，只是不足以
+    // 覆盖本轮按模型单价预算的预扣额（上游原文 `HTTP 403: 预扣费额度失败, 用户剩余
+    // 额度: ¥5.558049, 需要预扣费额度: ¥7.216267`）。主线动作是**换模型**，充值只是
+    // 备选，所以别照抄上面那句「请充值后重试」。判据与完整分歧见
+    // common/coworkErrorClassify.ts 的 CoworkErrorI18nKey.InsufficientBalanceForModelCost。
+    coworkErrorInsufficientBalanceForModelCost:
+      '本轮预计消耗超出当前余额，可改用消耗更低的模型继续，或请企业管理员充值。',
     // 引擎把套餐 provider 的接入凭证熔断了（不是余额问题）。2026-10-10 诊断包
     // c4de398a：账上有 54,435.71 却被告知「当前余额不足」，真因是引擎那句
     // `…temporarily disabled after a provider auth/billing failure…` 被 billing
@@ -215,7 +237,7 @@ browserCredentialApprovalHeader: '保存的登录信息',
     coworkErrorServiceRestart: 'AI 引擎正在重启，请稍后重试。',
     coworkErrorGatewayDraining: 'AI 引擎正在重启中，请稍等片刻后重试。',
     coworkErrorModelResponseTimeout: '模型响应超时，请稍后重试。',
-    coworkErrorNetworkError: '网络连接失败，请检查网络设置。',
+    coworkErrorNetworkError: '网络连接失败，请检查网络设置后重试。',
     coworkErrorRateLimit: '访问流量太密集啦，短暂等待后重试，或者切换其他模型',
     coworkErrorModelOverloaded: '模型服务当前繁忙或容量不足，请稍后重试。',
     coworkErrorFileWriteFailed: '文件写入失败，请检查保存路径是否存在，或换一个文件名后重试。',
@@ -256,6 +278,12 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // 引擎判「这一跑没有产出可见回复」（incomplete turn）。刻意不说「检查模型配置」：
     // 这不是模型配置问题，用户该做的只是回复「继续」或把问题重发。
     coworkErrorModelNoVisibleReply: '模型这一轮没有生成回复（思考已完成，但没有输出内容）。可以直接回复「继续」，或把问题重新发一次。',
+    // 配置/插件热重载打断了正在跑的那一轮。文案与 renderer 一字不差（同
+    // coworkErrorAuthMissing 的 ⚠️：本进程 t() 缺词条会落 key 字面量 → 错误条不弹）。
+    // 2026-10-12 前缺这一条时，「娱乐新闻」那条 10 分钟任务被 mcp 热重载的
+    // `bundle-mcp runtime disposed` 掐死，flush 落库的就是
+    // `coworkErrorRuntimeReloaded` 这串名字，对话页因此什么都不显示。
+    coworkErrorRuntimeReloaded: '刚更新了配置或插件，AI 引擎重启了一下，这一轮被中断。稍后会自动重试，无需操作。',
     coworkErrorCronRunInterruptedByRestart: '应用重启导致这次任务被中断，没有产生结果。重新运行一次即可。',
     // 操作者把任务停用/暂停，正在跑的那一轮被引擎中止（引擎原文
     // `Cron job disabled by operator.`）。2026-10-12 起这条**会**落进会话并点亮
@@ -700,15 +728,29 @@ browserCredentialApprovalHeader: 'Saved login',
     feishuVerifyFailed: 'Verification failed',
 
     // Cowork error messages
-    coworkErrorAuthInvalid: 'Invalid or expired API key. Please check your configuration.',
+    coworkErrorAuthInvalid: 'Invalid or expired API key. Please check and update your API key in settings.',
+    // Must match the renderer copy word for word — see the ⚠️ note on the Chinese
+    // coworkErrorAuthMissing entry above (a missing key here lands in the session as
+    // the literal key name, and the renderer's isNamedCauseCopy can't match it, so
+    // the error banner never appears).
+    coworkErrorAuthMissing:
+      'Model credentials did not sync. Restart the app or sign in again, then retry.',
+    // Keep the brand as NextWork — see the note on the Chinese entry above.
     coworkErrorLobsterAILoginExpired:
-      'Your login session has expired. Sign in again to continue using LobsterAI platform models.',
+      'Your login session has expired. Sign in again to continue using NextWork platform models.',
     coworkErrorOAuthInvalid: 'OAuth authorization is invalid or missing required access. Re-authenticate and try again.',
     coworkErrorModelAccessDenied: 'This account is not allowed to access the selected model. Switch models or check provider account permissions.',
     coworkErrorModelUnavailable: 'Model unavailable. Please select another',
     coworkErrorQuotaExhausted: 'Insufficient balance. Ask your enterprise administrator to recharge and try again.',
     coworkErrorFreeQuotaExhausted: 'Insufficient balance. Ask your enterprise administrator to recharge and try again.',
     coworkErrorInsufficientBalance: 'Insufficient API balance. Please top up and try again.',
+    // Not the same fault as the line above: the account does have funds, just not
+    // enough to cover this run's pre-deduction estimate at the model's unit price
+    // (upstream: `HTTP 403: 预扣费额度失败, 用户剩余额度: ¥5.55, 需要预扣费额度: ¥7.21`).
+    // Switching to a cheaper model is the primary fix, so don't echo "top up".
+    // See CoworkErrorI18nKey.InsufficientBalanceForModelCost in common/coworkErrorClassify.ts.
+    coworkErrorInsufficientBalanceForModelCost:
+      "This run's estimated cost exceeds the current balance. Switch to a lower-cost model, or ask your enterprise admin to top up.",
     // Upstream cooled down this model's access credential — NOT a balance problem.
     // See CoworkErrorI18nKey.ProviderCooldown in common/coworkErrorClassify.ts
     // (2026-10-10 diagnostics bundle c4de398a). Keep the "not a balance issue"
@@ -749,7 +791,7 @@ browserCredentialApprovalHeader: 'Saved login',
     coworkErrorServiceRestart: 'AI engine is restarting. Please try again later.',
     coworkErrorGatewayDraining: 'AI engine is restarting. Please wait a moment and try again.',
     coworkErrorModelResponseTimeout: 'The model response timed out. Please try again.',
-    coworkErrorNetworkError: 'Network connection failed. Please check your network settings.',
+    coworkErrorNetworkError: 'Network connection failed. Please check your network settings and try again.',
     coworkErrorFileWriteFailed: 'File write failed. Check that the save path exists, or try another file name.',
     coworkErrorRateLimit: 'Too many requests. Please try again later.',
     coworkErrorModelOverloaded:
@@ -791,6 +833,19 @@ browserCredentialApprovalHeader: 'Saved login',
       'The model request failed. Tap "Retry" to send that message again; if it keeps failing, expand "Technical details" to see the cause.',
     coworkErrorModelNoVisibleReply:
       'The model finished thinking but produced no reply. Reply "continue" or resend your question to try again.',
+    // All four must match the renderer copy word for word — a key missing here lands
+    // in the session as the literal key name and the renderer's isNamedCauseCopy
+    // can't match it, so the error banner never shows (see the ⚠️ on the Chinese
+    // coworkErrorAuthMissing entry).
+    coworkErrorRuntimeReloaded:
+      'The AI engine restarted after a configuration or plugin update, so this run was interrupted. It will retry automatically — no action needed.',
+    coworkErrorCronRunInterruptedByRestart: 'The app restarted while this task was running, so it was interrupted and produced no result. Just run it again.',
+    // Settled as a normal failure since 2026-10-12 (it used to be settled
+    // silently, which left the conversation with no trace at all). Same wording
+    // as the scheduled-task detail page / run history
+    // (scheduledTasksRunCancelledJobPaused).
+    coworkErrorCronRunDisabledByOperator: 'The task was paused, so this run was cancelled.',
+    coworkErrorCronRunCancelledByOperator: 'This run was cancelled.',
     coworkErrorToolLoopBlocked: 'The model repeatedly called the same tool, so the task was stopped to prevent a loop. Retry or rephrase the request.',
     // Plain and clipped, mirroring the zh note above (2026-10-10): keep the
     //   original verdict, then just the action. No chit-chat phrasing, no

@@ -560,6 +560,11 @@ const SWITCH_MODEL_ERROR_KEYS: ReadonlySet<string> = new Set([
   // 归到 RECHARGE（充值）是 2026-10-10 之前的误报形态，绝不能再回去：那次用户
   // 账上 54,435.71，被指去「请企业管理员充值」——照着做永远修不好。
   CoworkErrorI18nKey.ProviderCooldown,
+  // 「余额够别的、只是不够这一轮」（上游 pre-deduction 拒绝，2026-10-12 客户机）。
+  // 归到**换模型**这一类而不是充值类，理由与上面 ProviderCooldown 同构：原样重发
+  // 必然得到同一句 403 —— 余额不会因为重发而变化，得换一个消耗更低的模型才跑得起来。
+  // 归到 RECHARGE 就成了「账上还有钱却被告知去充值」，正是本次测试报的那个 bug。
+  CoworkErrorI18nKey.InsufficientBalanceForModelCost,
 ]);
 
 /**

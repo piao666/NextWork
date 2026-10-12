@@ -37,6 +37,14 @@ export function isScheduledTaskModelUnavailableError(lastError: string | null | 
   // 复用 token proxy 收集欠费证据的同一个判定，不另立正则。
   if (isLobsterAIQuotaExhaustedError(lastError)) return false;
   const errorKey = classifyErrorKey(lastError);
+  // 预扣费「余额够别的、只是不够这一轮」要**放行换模型**，理由见该 key 的注释
+  // （2026-10-12 客户机实证：g-5.5 报这条 403，切到消耗更低的模型当场跑通，全程
+  // 一分钱没充）。它和上面那句「欠费优先」不冲突 —— 那道闸拦的是**真没钱**那族
+  // 措辞（isLobsterAIQuotaExhaustedError 认「余额/额度不足」，读不出「预扣费额度
+  // 失败, 用户剩余额度: ¥5.55」里的金额），本来就拦不住这条，所以必须在这里明确
+  // 放行，否则它会掉进下面「既不是 ModelNotFound 也不是 ModelAccessDenied」的兜底
+  // 里返回 false，自动换模型整条路失效（测试原话：「你第一次咋没切换呢」）。
+  if (errorKey === CoworkErrorI18nKey.InsufficientBalanceForModelCost) return true;
   return (
     errorKey === 'coworkErrorModelNotFound'
     || errorKey === CoworkErrorI18nKey.ModelAccessDenied
@@ -70,4 +78,33 @@ export function isUpstreamModelMissingError(lastError: string | null | undefined
   // Model not exist.）都可能落进 lastError，两种都认，不锚定单一措辞。
   if (/model_not_found|Model not exist/i.test(lastError)) return true;
   return classifyErrorKey(lastError) === 'coworkErrorModelNotFound';
+}
+
+/**
+ * 给兜底决议的 `currentModelRejectedUpstream` 用：这一轮的失败是**上游**（推理
+ * 网关）明确把「这个模型 + 这一轮」拒掉了 —— 刷新目录之后拿同一个模型重跑没有
+ * 意义，`retry-current` 的前提（「目录就是真相，刷新完再跑一次就好」）不成立。
+ *
+ * 与 isUpstreamModelMissingError 的分工：后者只挑「上游说没有这个模型」，是
+ * `404 Model not exist` 那一种；本条是它加上**预扣费拒绝**后的宽口径，因为两者
+ * 对兜底决议的含义完全相同、判据却不同源。反过来，引擎 allowlist 拒绝的
+ * （`CRON_MODEL_OVERRIDE_REJECTION_RE`，请求根本没出本机）**不算** —— 刷新配置
+ * 后重跑同一模型确实有意义，那正是 retry-current 存在的理由。
+ *
+ * 为什么必须把预扣费也算进来（2026-10-12 客户机实证，测试原话「你第一次咋没
+ * 切换呢」）：任务钉着 g-5.5，上游回
+ * `HTTP 403: 预扣费额度失败, 用户剩余额度: ¥5.558049, 需要预扣费额度: ¥7.216267`。
+ * 这个模型**还在服务端目录里**（被关的只是这一档的可用性，不是模型条目本身），
+ * 于是 `catalog.has(currentId)` 为真、`currentModelRejectedUpstream` 为假 ⇒
+ * 判成 retry-current ⇒ 拿同一个 g-5.5 再跑 ⇒ 余额一分没变、必然再回同一句 403，
+ * 自动兜底整条自旋。余额是**账户状态**，刷新目录动不了它，重跑注定复现 ——
+ * 与「上游 404」是同一种「目录说它还在，但重跑救不了」。给 true 才敢跳过
+ * retry-current，换成候选链里跑得起的具体便宜模型。
+ */
+export function isUpstreamModelRejectionError(lastError: string | null | undefined): boolean {
+  if (!lastError) return false;
+  // allowlist 拒绝：请求没出本机，保留 retry-current（同 isUpstreamModelMissingError）。
+  if (CRON_MODEL_OVERRIDE_REJECTION_RE.test(lastError)) return false;
+  if (isUpstreamModelMissingError(lastError)) return true;
+  return classifyErrorKey(lastError) === CoworkErrorI18nKey.InsufficientBalanceForModelCost;
 }

@@ -30,7 +30,7 @@ import {
   migrateScheduledTaskRunsToOpenclaw,
   migrateScheduledTasksToOpenclaw,
 } from '../scheduledTask/migrate';
-import { isUpstreamModelMissingError } from '../scheduledTask/modelUnavailable';
+import { isUpstreamModelRejectionError } from '../scheduledTask/modelUnavailable';
 import type { ScheduledTask } from '../scheduledTask/types';
 import {
   AgentId,
@@ -7129,12 +7129,16 @@ if (!gotTheLock) {
     const plan = await planCronModelFallback({
       currentModelRef: taskModelRef,
       availableModelIds: getAutoFailoverAvailableModelIds(),
-      // 上一轮是**上游**说「没有这个模型」时，模型目录已经不可信：目录（列表
-      // 接口）里列着它，恰恰就是那一轮 404 的原因，再判「它还在 → 重跑一次」
-      // 只会把同一个死模型继续喂下去（2026-10-12 glm-4.7 自旋 7 轮）。给这个
-      // 信号才敢跳过 retry-current，换成候选链里的具体模型。判据见
-      // isUpstreamModelMissingError；allowlist 拒绝那种请求没出本机的不在此列。
-      currentModelRejectedUpstream: isUpstreamModelMissingError(task?.state?.lastError),
+      // 上一轮是**上游**（推理网关）明确拒了这个模型的 —— 那模型目录已经不可信：
+      // 目录（列表接口）里列着它，恰恰就是那一轮失败的原因，再判「它还在 → 重跑
+      // 一次」只会把同一个死模型继续喂下去。两种形态：①上游 404
+      // `Model not exist`（2026-10-12 glm-4.7 自旋 7 轮）；②上游 403 预扣费额度
+      // 失败但账上还有钱 —— 模型条目还在目录里、被关的只是这一档的可用性，可
+      // **余额是账户状态，刷新目录动不了它**，拿同一个贵模型重跑必然再回同一句
+      // 403（2026-10-12 客户机 g-5.5 实测：测试原话「你第一次咋没切换呢」）。
+      // 给这个信号才敢跳过 retry-current，换成候选链里的具体模型。判据见
+      // isUpstreamModelRejectionError；allowlist 拒绝那种请求没出本机的不在此列。
+      currentModelRejectedUpstream: isUpstreamModelRejectionError(task?.state?.lastError),
       triedModelIds: cronModelFallbackTried.get(options.jobId) ?? [],
       resolvePromptTier: () =>
         resolveCronPromptTier(task?.payload?.kind === 'agentTurn' ? task.payload.message ?? '' : ''),
