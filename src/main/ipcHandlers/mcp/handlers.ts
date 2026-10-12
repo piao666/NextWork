@@ -163,6 +163,38 @@ function ensureDingtalkConnectorRecord(store: McpStore): void {
 export function registerMcpHandlers(deps: McpHandlerDeps): void {
   const { getMcpRuntime, syncOpenClawConfig } = deps;
 
+  /**
+   * 钉钉的「重置授权」与「卸载连接器」是同一个动作：把本机两条链路的授权数据一次清干净。
+   *   A 轨 = <userData>/dingtalk-token.enc —— clearDingtalkToken 只 unlink 这一个文件；
+   *   B 轨 = dws 自己的令牌存储（dws auth logout + 旧版 ~/.dws/.data）。
+   * 登录态、其他连接器配置（mcpStore）、技能、云端缓存一概不动。
+   *
+   * 卸载必须走这里，不能只删 store 里那条标记记录：记录删了、A 轨令牌还在，
+   * 渲染端「已链接但没记录」的自愈逻辑会立刻把记录补回来（用户看到的就是
+   * 「删了还在」）；引擎侧也会继续按令牌注入 dingtalk-mcp-gateway，
+   * 界面卸载了、对话里钉钉工具却还活着。
+   *
+   * 回读校验：清完立刻重新探测，把**真实**状态交给调用方，不做假定。
+   */
+  const disconnectDingtalkAuthTracks = async (reason: string) => {
+    clearDingtalkToken();
+    const dwsReset = await resetDingtalkDwsAuth();
+    // 重算配置：A 轨没了就不再注入 dingtalk-mcp-gateway，引擎侧钉钉工具随即消失。
+    syncMcpConfig(syncOpenClawConfig, reason);
+    const aAfter = getDingtalkAuthStatus();
+    const dwsAfter = getDingtalkDwsAuth();
+    coworkLog(
+      'INFO',
+      'dingtalk-connect',
+      `${reason}：A轨令牌已清 → 校验 authenticated=${aAfter.authenticated} | B轨 ${dwsReset.message} → 校验 authenticated=${dwsAfter.authenticated}`,
+    );
+    return {
+      aTrackAuthenticated: aAfter.authenticated,
+      dwsAuthenticated: dwsAfter.authenticated,
+      dws: dwsReset,
+    };
+  };
+
   ipcMain.handle(McpIpcChannel.List, () => {
     try {
       const servers = getMcpRuntime().getStore().listServers();
@@ -247,9 +279,17 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
   ipcMain.handle(McpIpcChannel.Delete, async (_event, id: string) => {
     try {
       const mcpRuntime = getMcpRuntime();
-      mcpRuntime.getStore().deleteServer(id);
-      const servers = mcpRuntime.getStore().listServers();
-      syncMcpConfig(syncOpenClawConfig, 'mcp-server-deleted');
+      const store = mcpRuntime.getStore();
+      // 删之前先认一下删的是不是钉钉那条标记记录：是的话删完要连带断两轨授权，
+      // 否则记录会被渲染端自愈逻辑补回来、引擎侧也仍在注入钉钉工具。
+      const target = store.listServers().find(server => server.id === id);
+      store.deleteServer(id);
+      const servers = store.listServers();
+      if (target?.registryId === DINGTALK_REGISTRY_ID) {
+        await disconnectDingtalkAuthTracks('dingtalk-mcp-uninstalled');
+      } else {
+        syncMcpConfig(syncOpenClawConfig, 'mcp-server-deleted');
+      }
       return { success: true, servers };
     } catch (error) {
       return {
@@ -274,7 +314,13 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
         store.deleteServer(server.id);
       }
       const servers = store.listServers();
-      syncMcpConfig(syncOpenClawConfig, 'mcp-registry-deleted');
+      // 「已安装」tab 里把钉钉整卡卸载走的就是这条：把卡片代表的连接器一次删干净，
+      // 连带断两轨授权，否则删了还会被自愈逻辑补回来。
+      if (normalizedRegistryId === DINGTALK_REGISTRY_ID) {
+        await disconnectDingtalkAuthTracks('dingtalk-mcp-uninstalled');
+      } else {
+        syncMcpConfig(syncOpenClawConfig, 'mcp-registry-deleted');
+      }
       return { success: true, servers };
     } catch (error) {
       return {
@@ -689,31 +735,16 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
   ipcMain.handle(McpIpcChannel.ResetDingtalkAuth, async () => {
     // 连接器卡片右上角「重置」（仅已链接 + hover 时出现）——上线救援入口：
     // 把本机两条钉钉链路的授权数据一次清干净，让卡片回到「连接」、用户能重新扫码。
-    //
-    // 删除范围严格限定在钉钉自己的两处凭证，绝不碰任何其他数据：
-    //   A 轨 = <userData>/dingtalk-token.enc —— clearDingtalkToken 只 unlink 这一个文件；
-    //   B 轨 = dws 自己的令牌存储（dws auth logout + 旧版 ~/.dws/.data）。
-    // 登录态、其他连接器配置（mcpStore）、技能、云端缓存一概不动。
+    // 清理范围、同步配置与回读校验都在 disconnectDingtalkAuthTracks 里
+    // （「已安装」tab 卸载钉钉走的是同一段）。B 轨 dws 若无 auth logout 子命令，
+    // 它会如实带回 dwsAuthenticated=true，卡片与已清掉的 A 轨一起决定最终显示。
     try {
-      clearDingtalkToken();
-      const dwsReset = await resetDingtalkDwsAuth();
-      // 重算配置：A 轨没了就不再注入 dingtalk-mcp-gateway，引擎侧钉钉工具随即消失。
-      syncMcpConfig(syncOpenClawConfig, 'dingtalk-mcp-auth-reset');
-      // 回读校验：清完立刻重新探测，把**真实**状态返回给渲染端，而不是假定清成功。
-      // B 轨 dws 若无 auth logout 子命令，这里会如实带回 dwsAuthenticated=true，
-      // 卡片和被清掉的 A 轨一起决定最终显示。
-      const aAfter = getDingtalkAuthStatus();
-      const dwsAfter = getDingtalkDwsAuth();
-      coworkLog(
-        'INFO',
-        'dingtalk-connect',
-        `重置钉钉授权：A轨令牌已清 → 校验 authenticated=${aAfter.authenticated} | B轨 ${dwsReset.message} → 校验 authenticated=${dwsAfter.authenticated}`,
-      );
+      const tracks = await disconnectDingtalkAuthTracks('dingtalk-mcp-auth-reset');
       return {
         success: true,
-        aTrackAuthenticated: aAfter.authenticated,
-        dwsAuthenticated: dwsAfter.authenticated,
-        dws: dwsReset,
+        aTrackAuthenticated: tracks.aTrackAuthenticated,
+        dwsAuthenticated: tracks.dwsAuthenticated,
+        dws: tracks.dws,
       };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);

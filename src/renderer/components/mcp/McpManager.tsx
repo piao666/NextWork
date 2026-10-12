@@ -340,6 +340,10 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
   // 操作。主进程的 ConnectDingtalk 成功分支也会补，这里只是让不经过连接动作的机器
   // （本次启动时令牌本就有效）也能对齐。installDingtalk 幂等，补完 dingtalkInstalled
   // 变 true，本 effect 不再跑。
+  //
+  // 这条件**不认识**「用户刚把钉钉卸载了」——所以卸载连接器必须连带清掉 A 轨令牌
+  // （见主进程 DeleteByRegistryId 分支）。只要令牌还在，这个 effect 就会把记录原样
+  // 补回来，用户看到的是「删了还在、反复删反复回来」。
   useEffect(() => {
     if (!dingtalkLinked || dingtalkInstalled) return;
     let active = true;
@@ -627,6 +631,13 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
       return;
     }
     if (result.servers) {
+      // 卸载钉钉连接器时，主进程会连带清掉 A/B 两轨授权（记录删了、令牌还在的话
+      // 就白删了）。刷新的顺序要紧：先把「已链接」状态刷成 false，再落空列表——
+      // 反过来的话，列表一空 dingtalkInstalled 立刻变 false，下面那条自愈 effect
+      // 会趁 dingtalkLinked 还是旧值 true 的间隙把记录补回来，卡片看着又回来了。
+      if (pendingDelete.kind === 'registryGroup' && pendingDelete.registryId === DINGTALK_REGISTRY_ID) {
+        await refreshDingtalkAuth();
+      }
       dispatch(setMcpServers(result.servers));
     }
     reportMcpAction('delete_success', {
