@@ -432,10 +432,12 @@ const buildOutputLimitHandoffSummary = (messages?: readonly CoworkMessage[] | nu
     return null;
   };
   const lastRequest = findLast(message => message.type === 'user' && Boolean(message.content?.trim()));
+  // 门槛 10 个字不是随手取的：转录尾部常常挂着「用户」「好的」这类两个字的消息
+  //（标题行、被拆碎的片段），摘进去会变成「我已经做到的：用户」，比不写还难看。
   const lastWork = findLast(
     message => message.type === 'assistant'
       && !message.metadata?.errorDetail
-      && Boolean(message.content?.trim()),
+      && (message.content?.trim().length ?? 0) >= 10,
   );
 
   const lines = [i18nService.t('coworkHandoffSummaryIntro'), ''];
