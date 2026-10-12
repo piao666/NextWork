@@ -3293,7 +3293,7 @@ const IMSettings: React.FC = () => {
           <Modal
             onClose={() => setConnectivityModalPlatform(null)}
             onEscape={() => setConnectivityModalPlatform(null)}
-            // Must outrank the Settings shell (z-[3000]): Modal portals to body,
+            // Must outrank the Settings shell (z-[100]): Modal portals to body,
             // so a plain z-50 here renders the report underneath its own parent.
             overlayClassName="fixed inset-0 z-[3100] bg-black/40 flex items-center justify-center p-4"
             className="w-full max-w-2xl bg-surface rounded-2xl shadow-modal border border-border overflow-hidden"

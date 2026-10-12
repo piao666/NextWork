@@ -5578,7 +5578,12 @@ const Settings: React.FC<SettingsProps> = ({
   return (
     <Modal
       onClose={guardedClose}
-      overlayClassName="fixed inset-0 z-[3000] modal-backdrop flex items-center justify-center p-3 sm:p-4"
+      // 设置窗口只需要盖住主界面 shell（常驻元素最高 z-60：侧栏浮层、
+      // 标题栏 z-55），所以取 100 就够。再往上会盖住本该浮在设置之上的
+      // 全局模态（签到 z-[110]、登录 z-[200]、活动 z-[210]、确认框 z-[9999]、
+      // Toast z-[10000]）；往下则会被主界面的定位元素盖住。
+      // 设置内部的子弹窗统一用 z-[3100]，远高于这里。
+      overlayClassName="fixed inset-0 z-[100] modal-backdrop flex items-center justify-center p-3 sm:p-4"
       className="w-[calc(100vw-1.5rem)] min-w-0 sm:w-[85vw] max-w-[1200px]"
     >
       <SkinPresentationScope
