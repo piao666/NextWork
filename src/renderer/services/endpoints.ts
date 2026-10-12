@@ -3,10 +3,15 @@
  * 后续新增的业务接口也应在此文件中配置。
  */
 
-import { normalizeNextworkApiEnv } from '../../shared/runtimeEnvironment';
+import { normalizeNextworkApiEnv, normalizeNextworkAppProfile } from '../../shared/runtimeEnvironment';
 import { configService } from './config';
 
 const getExplicitApiEnv = () => normalizeNextworkApiEnv(process.env.NEXTWORK_API_ENV);
+
+// 与主进程 endpoints.ts 的 APP_PROFILE 同口径。vite.config.ts 通过 define 把
+// 构建期的 NEXTWORK_APP_PROFILE 注入渲染进程；未注入时按打包/开发兜底。
+const APP_PROFILE = normalizeNextworkAppProfile(process.env.NEXTWORK_APP_PROFILE)
+  ?? (import.meta.env.DEV ? 'dev' : 'prod');
 
 // isTestMode() is invoked on every endpoint resolution, so its diagnostics
 // must fire once instead of on every call (otherwise the renderer console
@@ -27,6 +32,13 @@ const isTestMode = () => {
   if (explicitApiEnv) {
     logEndpointsEnvOnce('[Endpoints] Using NEXTWORK_API_ENV:', explicitApiEnv);
     return explicitApiEnv === 'test';
+  }
+
+  // 生产包不吃持久化的 testMode，与主进程 isTestModeEnabled() 的保护对齐。
+  // 否则一份本地残留会把生产前端整个拽到测试域名（2026-10-12 客户现场）。
+  if (APP_PROFILE === 'prod') {
+    logEndpointsEnvOnce('[Endpoints] Production profile ignores the persisted testMode');
+    return false;
   }
 
   const config = configService.getConfig();
