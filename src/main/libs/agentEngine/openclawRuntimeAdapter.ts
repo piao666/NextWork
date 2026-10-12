@@ -120,6 +120,7 @@ import {
   extractOpenClawAssistantStreamDelta,
   extractOpenClawAssistantStreamParts,
   extractOpenClawAssistantStreamText,
+  stripToolCallXmlFromAssistantText,
 } from '../openclawAssistantText';
 import {
   buildManagedSessionKey,
@@ -1175,6 +1176,16 @@ type ActiveTurn = {
    * 「已完成 · 正文为空」——用户看到的就是「显示已完成但什么都没有输出」。
    */
   finalHistorySyncErrored?: boolean;
+  /**
+   * 兜底的历史里，本轮确实有 assistant 原文 —— 剥掉工具调用 XML 之后却什么都不剩。
+   *
+   * 这是「引擎那边有东西、但展示不出来」的信号：模型把调用写成正文 XML
+   * （`<invoke>…</invoke></minimax:tool_call>`），引擎的显示投影剥掉了它、所以
+   * chat.final 是空的，而 chat.history 的原始 transcript 还留着。它要和真静默
+   * 分开：真静默时历史里连 assistant 消息都没有（NO_REPLY 被引擎从 transcript
+   * 抹掉，只剩 user 一条）。
+   */
+  finalHistorySawAssistantText?: boolean;
   /**
    * 渲染层处于手选模型模式（按**会话**判定后下发，见 renderer
    * services/modelModePreference.ts）。2026-10-09 起首页手选不再写 agent 默认
@@ -14056,14 +14067,19 @@ this.logAssistantModelLabel(
       // isHeartbeatAckText / isSilentReplyText 两个分支），这里补的是第三条路径：
       // 文本已被引擎抹掉、连字面量都拿不到的那种静默。
       if (!syncedVisibleText && isUnattendedCronRunSessionKey(turn.sessionKey)) {
-        // 兜底那次 chat.history 请求自己就失败了 —— 我们并不知道引擎那边到底有没有
-        // 产出，不能替它宣布「静默完成」，否则定时任务会停在「已完成 · 正文为空」，
-        // 界面上就是一张空白卡片。如实报「未收到有效回复」，让运行状态落在 error 上。
-        if (turn.finalHistorySyncErrored) {
+        // 两种「我们没拿到东西」都不能当成静默完成：
+        //   ① 兜底那次 chat.history 请求自己失败了 —— 根本不知道引擎那边有没有产出；
+        //   ② 历史里本轮确有 assistant 原文，剥掉工具调用 XML 之后一无所剩 —— 引擎
+        //      判它不可见是对的，但「已完成 · 空正文」一样是骗人的。
+        // 只有真静默（历史里连 assistant 消息都没有，NO_REPLY 被引擎从 transcript
+        // 抹掉、只剩 user 一条）才走下面那条路。
+        if (turn.finalHistorySyncErrored || turn.finalHistorySawAssistantText) {
           console.warn(
-            '[OpenClawRuntime] chat.history fallback failed on an empty cron final; reporting an empty response instead of a silent completion.',
+            '[OpenClawRuntime] empty cron final cannot be resolved to visible text; reporting an empty response instead of a silent completion.',
             `sessionId=${sessionId}`,
             `runId=${payload.runId ?? turn.runId}`,
+            `historySyncErrored=${Boolean(turn.finalHistorySyncErrored)}`,
+            `historyHadToolCallOnlyText=${Boolean(turn.finalHistorySawAssistantText)}`,
           );
           this.failPureEmptyResponse(sessionId, turn);
           return;
@@ -16216,7 +16232,14 @@ this.logAssistantModelLabel(
         // Use turn-aware extraction for ALL session types.
         // The previous non-channel backward scan could return stale assistant text
         // from a prior turn when the gateway rejected the current run (empty final).
-        canonicalText = extractCurrentTurnAssistantText(history.messages);
+        const rawCanonicalText = extractCurrentTurnAssistantText(history.messages);
+        // chat.history 是原始 transcript，模型写成正文的工具调用 XML 还在里面
+        // （引擎的显示投影剥掉了它，所以 chat.final 才是空的）。不在这剥一层，
+        // `</minimax:tool_call>` 这类残渣会跟着正文落库、一路漏到界面上。
+        canonicalText = stripToolCallXmlFromAssistantText(rawCanonicalText);
+        if (rawCanonicalText.trim()) {
+          turn.finalHistorySawAssistantText = true;
+        }
 
         if (!canonicalText && historyTailLooksLikeContextMaintenance(history.messages)) {
           turn.hasContextMaintenanceTool = true;
