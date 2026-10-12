@@ -5122,6 +5122,32 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       if (this.isCronRunInFlight(coworkSessionId)) return false;
       if (session.status !== 'running') return false;
 
+      // 会话上挂着的这一轮如果是**用户自己发起的**（点「重试」、在输入框里继续
+      // 对话），它跟 cron run 毫无关系，归 turn 生命周期管 —— 别把人家判成
+      // 「cron run 丢了终态」。
+      //
+      // 2026-10-13 客户机实证（会话 da7f4b16 / e3f78708，main-2026-10-12.log）：
+      //   00:12:15.336 [OpenClawRuntimeTiming] turn started. Session da7f4b16.  ← 操作者点重试
+      //   00:12:17.192 [ChannelSync] settled stale cron session run status. running -> error
+      // 间隔 1.9s = 紧跟着的那个轮询周期（10s 一轮）。用户侧看到的是「正文正常出、
+      // 底下却盖一条『这一轮没有跑完』」，于是反复点重试；而每次重试都把状态置回
+      // running，下个周期再判一次 —— 同一个会话一晚弹了 6 次
+      //（00:10:31 / 00:11:05 / 00:12:14 / 00:12:17 / 00:12:50 / 00:13:15），
+      // 把本该显示的「403 预扣费额度失败」真报错整片盖住。
+      //
+      // 判据沿用 settleCronTurnForRun 的：**非 cron 轮解析不出 cronKey**。普通轮的
+      // sessionKey 是 `agent:main:lobsterai:<sessionId>`，cron 注入的轮才是
+      // `agent:main:cron:<jobId>:run:<runId>`。所以这里**不能**图省事写成
+      // `if (this.activeTurns.has(coworkSessionId)) return false;` —— 那会把引擎
+      // 自己注入的 cron 轮一并挡住，让它退回去等 turn watchdog 的 3630s 假超时
+      //（见 settleCronTurnForRun 文件头记的 2026-10-10 b5cf3031 那次）。
+      //
+      // 时序上安全：turn 收尾是**先置 completed、再清 activeTurns**（见其清理处），
+      // 所以挡住的一定是「turn 还在跑」的窗口，turn 一结束状态已是 completed，
+      // 下一轮走到这里会被上面那句 status 判断收掉。
+      const activeTurn = this.activeTurns.get(coworkSessionId);
+      if (activeTurn && !parseOpenClawCronSessionKey(activeTurn.sessionKey)) return false;
+
       // 走到这里 = 会话还挂着 执行中，而这一轮 cron run 的追踪已经没了。两条来路，
       // 落到的却是同一种处境：**这一轮没有任何结果可以给用户看**。注意两者都不是
       // 「引擎给了失败原文」——那种走 markCronSessionFinished 的失败分支，由
@@ -13447,7 +13473,19 @@ this.logAssistantModelLabel(
     if (turn.isPrewarmTurn) {
       return '';
     }
-    const normalizedFullText = fullText.trim();
+    // 模型把工具调用写成正文 XML（`<invoke>…</invoke></minimax:tool_call>`）时，
+    // 引擎的显示投影会剥掉它，但客户端落库的正文有**四条**来路 —— agent 流式
+    // （processAgentAssistantText）、chat.delta、chat.final、以及 final 为空时翻
+    // chat.history 的兜底。四条都汇到本函数，只要有一条不剥，`</minimax:tool_call>`
+    // 残渣就会跟着正文落库、一路漏到界面上。
+    //
+    // 2026-10-12 的第一版只补在兜底那一条（canonicalText），实机复现没挡住：客户机
+    // 2026-10-13 00:12/00:13/00:17 三轮 chat.final 的 finalLen 是 763/600/2444，全都
+    // 不是 0 —— 压根没走兜底，补丁一次都没触发。改为在这里收口，四条路一起盖。
+    //
+    // 放在前缀裁剪之前：committedAssistantText 是从 store 里已落库的内容累积的
+    // （见 splitAssistantSegmentBeforeTool），落库时已经剥过，两边一致，前缀比对不受影响。
+    const normalizedFullText = stripToolCallXmlFromAssistantText(fullText).trim();
     const committed = turn.committedAssistantText;
     if (!normalizedFullText) {
       return '';
