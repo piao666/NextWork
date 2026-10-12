@@ -2,6 +2,14 @@ const FILE_PATH_CONTEXT_LIMIT = 4096;
 const FILE_PATH_ROOT =
   /^(?:file:\/\/\/(?:[A-Za-z]:\/)?|[A-Za-z]:[\\/]|\\\\|\/(?!\/)|~\/|\$(?:HOME|\{HOME\})\/|\.{1,2}\/)/;
 const PATH_ARGUMENT_DELIMITERS = /[\s"'`()[\]{}<>;|&=]/;
+/**
+ * Delimiters that introduce a path argument rather than ordinary prose. A token
+ * starting immediately after one of these can still be the path itself, which is
+ * what a Unix root (`/Users/...`) or a `MEDIA:<path>` directive needs. A token
+ * after a space, quote, or backtick stays ambiguous and must keep being treated
+ * as a credential — see the `bare <secret>` cases in redact-file-path.test.ts.
+ */
+const PATH_OPENING_DELIMITERS = /[:(<[{]/;
 
 /** Exempt only a fragment of a rooted filename, never an ambiguous complete AWS token. */
 export function isAwsSecretFilePathMatch(input: string, offset: number, token: string): boolean {
@@ -21,9 +29,13 @@ export function isAwsSecretFilePathMatch(input: string, offset: number, token: s
   const tokenStart = offset - floor;
   const end = tokenEnd - floor;
   const isPath = (start: number, stop: number): boolean => {
+    const allowedStart =
+      start < tokenStart ||
+      (start === tokenStart &&
+        (tokenStart === 0 || PATH_OPENING_DELIMITERS.test(context.charAt(tokenStart - 1))));
     if (
       start < 0 ||
-      start >= tokenStart ||
+      !allowedStart ||
       stop < end ||
       stop > context.length ||
       (start === 0 && floor > 0) ||
@@ -56,11 +68,18 @@ export function isAwsSecretFilePathMatch(input: string, offset: number, token: s
   }
   let start = tokenStart;
   let stop = end;
-  while (start > 0 && !PATH_ARGUMENT_DELIMITERS.test(context.charAt(start - 1))) {
-    start -= 1;
-  }
   while (stop < context.length && !PATH_ARGUMENT_DELIMITERS.test(context.charAt(stop))) {
     stop += 1;
+  }
+  // Try the token itself as the start of the argument before rewinding. A Unix
+  // root sits at the token with no prefix for the backward scan to absorb, and a
+  // `MEDIA:` style prefix is not an argument delimiter, so rewinding would drag
+  // that prefix into the candidate and fail the root match.
+  if (isPath(tokenStart, stop)) {
+    return true;
+  }
+  while (start > 0 && !PATH_ARGUMENT_DELIMITERS.test(context.charAt(start - 1))) {
+    start -= 1;
   }
   // A truncated scan cannot establish an argument boundary.
   return isPath(start, stop);

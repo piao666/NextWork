@@ -14,11 +14,19 @@ diff --git a/src/logging/redact-file-path.ts b/src/logging/redact-file-path.ts
 new file mode 100644
 --- /dev/null
 +++ b/src/logging/redact-file-path.ts
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,86 @@
 +const FILE_PATH_CONTEXT_LIMIT = 4096;
 +const FILE_PATH_ROOT =
 +  /^(?:file:\/\/\/(?:[A-Za-z]:\/)?|[A-Za-z]:[\\/]|\\\\|\/(?!\/)|~\/|\$(?:HOME|\{HOME\})\/|\.{1,2}\/)/;
 +const PATH_ARGUMENT_DELIMITERS = /[\s"'`()[\]{}<>;|&=]/;
++/**
++ * Delimiters that introduce a path argument rather than ordinary prose. A token
++ * starting immediately after one of these can still be the path itself, which is
++ * what a Unix root (`/Users/...`) or a `MEDIA:<path>` directive needs. A token
++ * after a space, quote, or backtick stays ambiguous and must keep being treated
++ * as a credential — see the `bare <secret>` cases in redact-file-path.test.ts.
++ */
++const PATH_OPENING_DELIMITERS = /[:(<[{]/;
 +
 +/** Exempt only a fragment of a rooted filename, never an ambiguous complete AWS token. */
 +export function isAwsSecretFilePathMatch(input: string, offset: number, token: string): boolean {
@@ -38,9 +46,13 @@ new file mode 100644
 +  const tokenStart = offset - floor;
 +  const end = tokenEnd - floor;
 +  const isPath = (start: number, stop: number): boolean => {
++    const allowedStart =
++      start < tokenStart ||
++      (start === tokenStart &&
++        (tokenStart === 0 || PATH_OPENING_DELIMITERS.test(context.charAt(tokenStart - 1))));
 +    if (
 +      start < 0 ||
-+      start >= tokenStart ||
++      !allowedStart ||
 +      stop < end ||
 +      stop > context.length ||
 +      (start === 0 && floor > 0) ||
@@ -73,11 +85,18 @@ new file mode 100644
 +  }
 +  let start = tokenStart;
 +  let stop = end;
-+  while (start > 0 && !PATH_ARGUMENT_DELIMITERS.test(context.charAt(start - 1))) {
-+    start -= 1;
-+  }
 +  while (stop < context.length && !PATH_ARGUMENT_DELIMITERS.test(context.charAt(stop))) {
 +    stop += 1;
++  }
++  // Try the token itself as the start of the argument before rewinding. A Unix
++  // root sits at the token with no prefix for the backward scan to absorb, and a
++  // `MEDIA:` style prefix is not an argument delimiter, so rewinding would drag
++  // that prefix into the candidate and fail the root match.
++  if (isPath(tokenStart, stop)) {
++    return true;
++  }
++  while (start > 0 && !PATH_ARGUMENT_DELIMITERS.test(context.charAt(start - 1))) {
++    start -= 1;
 +  }
 +  // A truncated scan cannot establish an argument boundary.
 +  return isPath(start, stop);
@@ -250,7 +269,7 @@ diff --git a/src/logging/redact-file-path.test.ts b/src/logging/redact-file-path
 new file mode 100644
 --- /dev/null
 +++ b/src/logging/redact-file-path.test.ts
-@@ -0,0 +1,106 @@
+@@ -0,0 +1,118 @@
 +import { afterEach, describe, expect, it } from "vitest";
 +import { AWS_SECRET_ACCESS_KEY_VALUE_REDACT_PATTERN } from "./redact-patterns.js";
 +import {
@@ -266,6 +285,14 @@ new file mode 100644
 +const macPath = "/Users/tester/Library/Application Support/LobsterAI/openclaw/state/gateway-token";
 +const linuxPath = "/home/tester/Application-Support/LobsterAI/openclaw/state/gateway-token";
 +const windowsPath = "C:/Users/tester/lobsterai/project/chinajoy-ppt/deck.pptx";
++/**
++ * A Unix absolute path whose first 40-character `[A-Za-z0-9/+=]` run lands exactly
++ * on a segment break — `/Users/wutata/NextWork/project/generated` is 40 chars and is
++ * followed by `-`, which is what let the AWS-secret heuristic swallow it. The paths
++ * above never hit this because they contain spaces and hyphens that break the run
++ * earlier, so this shape needs its own coverage.
++ */
++const macMediaPath = "/Users/wutata/NextWork/project/generated-image-20261012-100940-1.jpg";
 +const pathFragment = "Support/LobsterAI/openclaw/state/gateway";
 +const secret = "Wj7/".repeat(10);
 +const fileComponent = "Gx9Q".repeat(10);
@@ -287,6 +314,10 @@ new file mode 100644
 +    String.raw`C:\Users\tester\${fileComponent}.json`,
 +    String.raw`C:\Users\tester\${fileComponent}\next.txt`,
 +    `/tmp/report-${fileComponent}.txt`,
++    macMediaPath,
++    `MEDIA:${macMediaPath}`,
++    `[generated-image.jpg](${macMediaPath})`,
++    `MEDIA:C:/Users/tester/lobsterai/project/chinajoy-ppt/deck.pptx`,
 +    `before\n${"x".repeat(32_760)} cat "${macPath}"\nafter`,
 +  ])("preserves the complete path in case %#", (input) => {
 +    expect(redactSensitiveText(input, { mode: "tools" })).toBe(input);

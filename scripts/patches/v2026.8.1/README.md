@@ -1036,6 +1036,39 @@ Weak 容器与 `mergeRedactPatterns`，在**两处**脱敏路径上对 bare-AWS 
 - `RETAINED_PATCHES` 无需改（patch 文件名未变）
 - 复跑 `Applied: 0, Skipped: 66` 幂等；`vitest run redact-file-path.test.ts redact.test.ts` = 213 passed
 
+## Unix 根路径仍被误当 AWS 密钥 redact（1002 强化版漏网 / 1012 补充）
+
+**现象**：上面的强化版只挡住了 Windows 盘符与 `file:///` 形态。**macOS/Linux 绝对路径**只要开头那段
+`[A-Za-z0-9/+=]` 恰好 40 字符（实测 `/Users/wutata/NextWork/project/generated`，断开点正好是
+`generated` 后的 `-`），仍会被 mask 成 `/Users…ated`。生图产物的 `MEDIA:<path>` 行与
+`📁 文件链接：[x](/Users/...)` 因此都带 `…`，用户点击报「文件不存在，可能已被移动或删除」；而
+**同一条消息**里 `file:///Users/...` 形态反而是完整的（两者豁免路径不同，照着日志会看岔）。
+
+**为什么原测试没拦住**：`redact-file-path.test.ts` 里的 `macPath` / `linuxPath` 含空格与连字符，
+40 字符段根本不会形成，正则压根不触发；真正命中正则的只有 `windowsPath`，而它靠盘符 `C:` 回退一格
+豁免。**Unix 分支从未被测到**——文档里那句「mac 上路径不可读就是这个」当时并不成立。
+
+**根因**：`isPath()` 的守卫 `start >= tokenStart` 要求候选起点**严格早于** token 起点，而线性扫描的
+起点就是 `tokenStart`。Windows 靠盘符（`:` 不在 `PATH_ARGUMENT_DELIMITERS` 里）回退一格够得着根；
+Unix 路径起于行首、`(` 或 `MEDIA:` 时无处可退 → 恒 false。另 `MEDIA:` 的冒号同样不是参数分隔符，
+回退会把前缀拖进候选（`MEDIA:/Users/...`）导致 `FILE_PATH_ROOT` 匹配失败。
+
+**修法（2 文件，均在既有 patch 内）**：
+- `redact-file-path.ts`：新增 `PATH_OPENING_DELIMITERS = /[:(<[{]/`；`isPath` 守卫由
+  `start >= tokenStart` 改为 `allowedStart`（`start < tokenStart`，或 `start === tokenStart` 且 token
+  起于输入开头或紧跟 `:`/`(`/`<`/`[`/`{`）；线性扫描前先试一次 `isPath(tokenStart, stop)`。
+- `redact-file-path.test.ts`：新增 `macMediaPath`（40 字符段路径）与 4 个 case——裸路径、`MEDIA:<path>`、
+  markdown 链接 `[...](/Users/...)`、`MEDIA:C:/...`。
+
+**刻意保留的边界**：token 跟在**空格、引号、反引号**后时维持原判（继续 mask）——`bare <secret>`、
+`x:${secret}`、`echo "/tmp/a" "${secret}"` 等既有安全断言全绿。`<冒号>/<40字符>` 这类形态
+（如 `x:/Ab7…`）现在会豁免，是本次主动留出的空隙，与 Windows 盘符的既有宽松度一致。
+
+**我方落盘**：树内改动重建进 patch（421 → **452 行**）；`v20260801StrongPatchValidators` 里
+`start >= tokenStart` 换成 `const PATH_OPENING_DELIMITERS = /[:(<[{]/` 与 `if (isPath(tokenStart, stop))`
+两条；`Applied: 0, Skipped: 85` 幂等；三处 `tsgo:core` 报错均在 `gateway/` `infra/` `plugins/` 的既有
+红基线上，`redact-file-path.ts` 无错。
+
 ## Active exec sessions 移出 system prompt 缓存边界（0922 上游 / 1002 落盘）
 
 **上游 commit**：`1bc4d0930`（`fix(openclaw): keep active exec sessions below system prompt cache

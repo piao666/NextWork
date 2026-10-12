@@ -1245,7 +1245,8 @@ const v20260801StrongPatchValidators = {
         'export function isAwsSecretFilePathMatch',
         'const FILE_PATH_CONTEXT_LIMIT = 4096',
         'const hasFilenameContinuation =',
-        'start >= tokenStart',
+        'const PATH_OPENING_DELIMITERS = /[:(<[{]/',
+        'if (isPath(tokenStart, stop))',
       ],
     },
     {
