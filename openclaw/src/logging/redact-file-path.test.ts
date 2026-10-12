@@ -79,12 +79,23 @@ describe("file paths in credential redaction", () => {
     `/tmp/a ${secret}.json`,
     `"/tmp/a" ${secret}-suffix`,
     `echo "/tmp/a" "${secret}"`,
+    // A token that starts the argument is exempt only for a named root, so a
+    // base64 run leading with a bare `/` stays masked wherever it appears.
+    `api_key:${"/Ab7".repeat(10)}-suffix`,
+    `${"/Ab7".repeat(10)}-suffix`,
+    `(${"/Ab7".repeat(10)}-x)`,
+    // Deliberate tradeoff, locked in so a future widening has to be intentional:
+    // a perfectly path-shaped root outside the named list is still masked. An
+    // unresolved `…` is recoverable; a leaked key is not.
+    `/myapp/wutata/NextWork/project/generated-image-20261012-100940-1.jpg`,
   ])("still masks credentials in case %#", (input) => {
-    const credential = input.includes(secret)
-      ? secret
-      : input.includes(pathFragment)
-        ? pathFragment
-        : "/Ab7".repeat(10);
+    const credential =
+      [
+        secret,
+        pathFragment,
+        "/myapp/wutata/NextWork/project/generated",
+        "/Ab7".repeat(10),
+      ].find((candidate) => input.includes(candidate)) ?? "/Ab7".repeat(10);
     expect(redactSensitiveText(input, { mode: "tools" })).not.toContain(credential);
     expect(redactToolPayloadTextWithConfig(input)).not.toContain(credential);
     expect(

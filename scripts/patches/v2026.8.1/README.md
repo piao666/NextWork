@@ -1057,17 +1057,39 @@ Unix 路径起于行首、`(` 或 `MEDIA:` 时无处可退 → 恒 false。另 `
 - `redact-file-path.ts`：新增 `PATH_OPENING_DELIMITERS = /[:(<[{]/`；`isPath` 守卫由
   `start >= tokenStart` 改为 `allowedStart`（`start < tokenStart`，或 `start === tokenStart` 且 token
   起于输入开头或紧跟 `:`/`(`/`<`/`[`/`{`）；线性扫描前先试一次 `isPath(tokenStart, stop)`。
-- `redact-file-path.test.ts`：新增 `macMediaPath`（40 字符段路径）与 4 个 case——裸路径、`MEDIA:<path>`、
+- 同文件新增 `STRONG_FILE_PATH_ROOT`（**具名根白名单**）：`file://`、`~/`、`$HOME/`、`./`、`../`、
+  盘符、UNC，以及 `/Users|home|root|tmp|var|opt|etc|usr|mnt|media|srv|data|run|bin|sbin|lib|boot|proc|
+  sys|dev|Applications|Volumes|private|System|Library|Network|workspace(s)|work(s)|projects?|output|
+  build|Downloads|Desktop|Documents/`。`isPath()` 里**候选起点恰为 token 起点**时（即没有前缀可作
+  参数证据），额外要求候选命中该白名单。
+- `redact-file-path.test.ts`：新增 `macMediaPath`（40 字符段路径）与正例 4 个——裸路径、`MEDIA:<path>`、
   markdown 链接 `[...](/Users/...)`、`MEDIA:C:/...`。
 
-**刻意保留的边界**：token 跟在**空格、引号、反引号**后时维持原判（继续 mask）——`bare <secret>`、
-`x:${secret}`、`echo "/tmp/a" "${secret}"` 等既有安全断言全绿。`<冒号>/<40字符>` 这类形态
-（如 `x:/Ab7…`）现在会豁免，是本次主动留出的空隙，与 Windows 盘符的既有宽松度一致。
+**为什么必须再收一道**：第一版把豁免放宽成「任意 `/` 开头的 40 字符 + 前导 `:`/`(`/行首」。但
+`FILE_PATH_ROOT` 的 Unix 分支是 `\/(?!\/)`——只要求首字符是 `/`，而 base64 字符表**本来就含 `/`**，
+于是 `api_key:/Ab7…（恰好 40 字符）`、行首 `/Ab7…` 这类会整条被放过。Windows 侧之所以宽松可接受，
+是因为它要求**盘符根**（`C:` 后必须跟 `/` 或 `\`），base64 拼不出盘符；Unix 侧没有这个强结构，
+必须用「具名根」补上。随机 40 字符 base64 恰好拼出 `/Users/` 这类词的概率约 `(1/64)^6`，可以忽略。
 
-**我方落盘**：树内改动重建进 patch（421 → **452 行**）；`v20260801StrongPatchValidators` 里
-`start >= tokenStart` 换成 `const PATH_OPENING_DELIMITERS = /[:(<[{]/` 与 `if (isPath(tokenStart, stop))`
-两条；`Applied: 0, Skipped: 85` 幂等；三处 `tsgo:core` 报错均在 `gateway/` `infra/` `plugins/` 的既有
-红基线上，`redact-file-path.ts` 无错。
+**刻意保留的边界**：
+- token 跟在**空格、引号、反引号**后时维持原判（继续 mask）——`bare <secret>`、`x:${secret}`、
+  `echo "/tmp/a" "${secret}"` 等既有安全断言全绿。
+- **白名单外的具名根仍会被吞**（如 `/myapp/wutata/NextWork/project/generated-image-….jpg`）。这是
+  主动取舍：路径里留个 `…` 是可见、可恢复的；密钥漏进日志/模型上下文不是。该取舍已写成 mask 断言
+  （`still masks credentials` 最后一条），将来若有人想放宽，测试会先红一次逼他想清楚。
+- **白名单判定放在 `isPath()` 内部**（而非新增的那次调用旁边），因此括号分支同样受约束：markdown
+  链接 `(/Users/...)` 里 `(` 后就是 token 起点，走 `start === tokenStart` 这条，一样要过白名单。
+  `(/Ab7…-x)` 已写成 mask 断言并实测为 mask。
+- **候选起点早于 token 起点时（`start < tokenStart`）不查白名单**——这是本次**未改动**的既有行为
+  （`/tmp/report-<40字符>.txt` 就靠它保留）。理论上 `/usr/local/<40字符base64>-suffix` 这种「密钥紧贴
+  路径前缀」的形态仍会豁免，但它本来就是路径歧义形态，且不在本次放宽的范围内。
+
+**我方落盘**：树内改动重建进 patch（421 → **486 行**）；`v20260801StrongPatchValidators` 里
+`start >= tokenStart` 换成 `const PATH_OPENING_DELIMITERS = /[:(<[{]/`、
+`const STRONG_FILE_PATH_ROOT =`、`if (start === tokenStart && !STRONG_FILE_PATH_ROOT.test(candidate)) {`、
+`if (isPath(tokenStart, stop))` 四条；`Applied: 0, Skipped: 85` 幂等；
+`redact-file-path.test.ts` 42 passed ＋ `redact.test.ts` 179 passed；`tsgo:core` 三处报错均在
+`gateway/` `infra/` `plugins/` 的既有红基线上，`redact-file-path.ts` 无错。
 
 ## Active exec sessions 移出 system prompt 缓存边界（0922 上游 / 1002 落盘）
 

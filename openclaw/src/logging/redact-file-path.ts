@@ -10,6 +10,18 @@ const PATH_ARGUMENT_DELIMITERS = /[\s"'`()[\]{}<>;|&=]/;
  * as a credential — see the `bare <secret>` cases in redact-file-path.test.ts.
  */
 const PATH_OPENING_DELIMITERS = /[:(<[{]/;
+/**
+ * Roots that are unambiguous enough to accept the token itself as the start of a
+ * path argument. This deliberately excludes the bare `/` form that FILE_PATH_ROOT
+ * accepts: base64 credentials routinely contain `/`, so treating any leading slash
+ * as a path here would let `api_key:/Ab7…` and a line-leading `/Ab7…` through.
+ * Real Unix paths hang off a named root instead, and a random 40-character base64
+ * run spelling one of these is effectively impossible. Roots outside this list keep
+ * their previous (masked) behaviour — an unresolved `…` in a path is a visible,
+ * recoverable annoyance, a leaked key is not.
+ */
+const STRONG_FILE_PATH_ROOT =
+  /^(?:file:\/\/|~\/|\$(?:HOME|\{HOME\})\/|\.{1,2}\/|[A-Za-z]:[\\/]|\\\\|\/(?:Users|home|root|tmp|var|opt|etc|usr|mnt|media|srv|data|run|bin|sbin|lib|boot|proc|sys|dev|Applications|Volumes|private|System|Library|Network|workspace|workspaces|work|works|projects|project|output|build|Downloads|Desktop|Documents)\/)/;
 
 /** Exempt only a fragment of a rooted filename, never an ambiguous complete AWS token. */
 export function isAwsSecretFilePathMatch(input: string, offset: number, token: string): boolean {
@@ -45,8 +57,18 @@ export function isAwsSecretFilePathMatch(input: string, offset: number, token: s
     }
     const candidate = context.slice(start, stop);
     const root = candidate.match(FILE_PATH_ROOT);
+    if (root === null) {
+      return false;
+    }
+    // A candidate that starts at the token itself has no prefix proving it is an
+    // argument, and FILE_PATH_ROOT accepts a bare `/`, which base64 credentials
+    // contain all the time. Only a named root earns that trust, so `api_key:/Ab7…`
+    // and a line-leading `/Ab7…` stay masked.
+    if (start === tokenStart && !STRONG_FILE_PATH_ROOT.test(candidate)) {
+      return false;
+    }
     // Do not span commands, fields, prose quotes, or URL credentials/query parameters.
-    return root !== null && !/[\r\n"'`<>;|&=?:]/.test(candidate.slice(root[0].length));
+    return !/[\r\n"'`<>;|&=?:]/.test(candidate.slice(root[0].length));
   };
 
   // Spaces belong to a path only inside its own enclosing argument; nearby prose is not a path.
@@ -74,7 +96,8 @@ export function isAwsSecretFilePathMatch(input: string, offset: number, token: s
   // Try the token itself as the start of the argument before rewinding. A Unix
   // root sits at the token with no prefix for the backward scan to absorb, and a
   // `MEDIA:` style prefix is not an argument delimiter, so rewinding would drag
-  // that prefix into the candidate and fail the root match.
+  // that prefix into the candidate and fail the root match. `isPath` holds this
+  // start to the named-root list, which is what keeps credentials masked.
   if (isPath(tokenStart, stop)) {
     return true;
   }

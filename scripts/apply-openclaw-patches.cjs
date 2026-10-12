@@ -1246,6 +1246,8 @@ const v20260801StrongPatchValidators = {
         'const FILE_PATH_CONTEXT_LIMIT = 4096',
         'const hasFilenameContinuation =',
         'const PATH_OPENING_DELIMITERS = /[:(<[{]/',
+        'const STRONG_FILE_PATH_ROOT =',
+        'if (start === tokenStart && !STRONG_FILE_PATH_ROOT.test(candidate)) {',
         'if (isPath(tokenStart, stop))',
       ],
     },
