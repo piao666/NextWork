@@ -6,6 +6,7 @@ import { useSelector } from 'react-redux';
 import mediaGeneratingAnimation from '../../assets/lottie/media-generating.json';
 import { i18nService } from '../../services/i18n';
 import { selectIsStreaming } from '../../store/selectors/coworkSelectors';
+import ExecutionIcon from '../icons/ExecutionIcon';
 import {
   bucketLength,
   getMessageLineCount,
@@ -258,11 +259,7 @@ const ToolCallGroup: React.FC<{
     <div className="min-w-0 max-w-full">
       <div className="flex items-center gap-2">
         {/* 语义图标：纯展示，不响应点击；认不出语义的行落到默认图标，不留空位。 */}
-        <i
-          className={`iconfont ${rowStatusIcon} inline-flex h-4 w-4 shrink-0 items-center justify-center text-[16px] -mr-0.5`}
-          style={{ lineHeight: 1 }}
-          aria-hidden="true"
-        />
+        <ExecutionIcon name={rowStatusIcon} className="-mr-0.5" />
         {/* 进行中的蓝点已隐藏（原实现留档备查），成功态也不再打点。失败态红点同样
             撤下（2026-10-09）：失败语义已由行文案「xxx 执行失败」+ 下方红色摘要
             表达，左侧再顶一个红点是重复信号。原实现留档备查。
@@ -308,7 +305,7 @@ const ToolCallGroup: React.FC<{
   );
 
   return (
-    <div className="relative py-1">
+    <div className="relative">
       {/* 常规行与组内紧凑行只差 group hover 语义，点击行为一致：都能展开详情。 */}
       <button
         onClick={() => {

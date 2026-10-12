@@ -11,12 +11,13 @@ import {
   getIMSessionPlatformLogo,
 } from '../cowork/imSessionDisplay';
 import AliTaskErrorIcon from '../icons/AliTaskErrorIcon';
-import ClockIcon from '../icons/ClockIcon';
 import EditIcon from '../icons/EditIcon';
 import EllipsisHorizontalIcon from '../icons/EllipsisHorizontalIcon';
+import IMTaskPlatformIcon, { hasIMTaskPlatformIcon } from '../icons/IMTaskPlatformIcon';
 import ListChecksIcon from '../icons/ListChecksIcon';
 import LoadingIcon from '../icons/LoadingIcon';
 import PushPinIcon from '../icons/PushPinIcon';
+import SidebarMenuIcon, { SidebarMenuIconName } from '../icons/SidebarMenuIcon';
 import TrashIcon from '../icons/TrashIcon';
 import { AgentSidebarIndicator } from './constants';
 import {
@@ -258,7 +259,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
     'flex w-full items-center gap-2 whitespace-nowrap px-2.5 py-1.5 text-left text-[13px] text-foreground transition-colors hover:bg-surface-raised';
   const menuIconClassName = 'h-4 w-4';
   const relativeTime = formatAgentTaskRelativeTime(task.updatedAt || task.createdAt);
-  const showRelativeTime = !contextLabel && task.indicator !== AgentSidebarIndicator.PendingPermission;
+  const showRelativeTime = !task.pinned && !contextLabel && task.indicator !== AgentSidebarIndicator.PendingPermission;
   const pinLabel = task.pinned ? i18nService.t('coworkUnpinSession') : i18nService.t('coworkPinSession');
   const isActivityRow = !!contextLabel;
   const scheduledTaskLabel = i18nService.t('myAgentSidebarScheduledTask');
@@ -278,11 +279,11 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
 
   return (
     <div
-      className={`agent-sidebar-row-box group relative flex items-center gap-1.5 rounded-md ${
+      className={`agent-sidebar-row-box sidebar-task-row group relative flex items-center gap-1.5 rounded-md ${
         isActivityRow ? 'min-h-[48px] py-1.5' : 'h-[30px]'
       } ${
         isBatchMode ? 'pl-2.5' : 'pl-[30px]'
-      } ${isActivityRow ? 'pr-2.5' : 'pr-2.5'} text-sm font-[400] transition-colors ${
+      } ${task.pinned && !isActivityRow && !isBatchMode ? 'pr-[50px]' : 'pr-2.5'} text-sm font-[400] transition-colors ${
         isSelectionDisabled
           ? 'cursor-default text-foreground/30'
           : 'sidebar-interactive-row cursor-pointer text-[#181818] dark:text-foreground'
@@ -368,22 +369,26 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
               title={scheduledTaskLabel}
               aria-label={scheduledTaskLabel}
             >
-              <ClockIcon className="h-4 w-4" aria-hidden="true" />
+              <SidebarMenuIcon name={SidebarMenuIconName.ScheduledTask} className="h-4 w-4" />
             </span>
           )}
           {imPlatformLogo && imPlatformLabel && showTypeMarker && (
             <span
-              className="absolute left-2.5 top-1/2 inline-flex h-4 w-4 -translate-y-1/2 items-center justify-center"
+              className="absolute left-2.5 top-1/2 inline-flex h-4 w-4 -translate-y-1/2 items-center justify-center overflow-hidden rounded-full"
               role="img"
               title={imPlatformLabel}
               aria-label={imPlatformLabel}
             >
-              <img
-                src={imPlatformLogo}
-                alt=""
-                className="h-4 w-4 rounded-sm object-contain"
-                draggable={false}
-              />
+              {hasIMTaskPlatformIcon(task.imPlatform) ? (
+                <IMTaskPlatformIcon platform={task.imPlatform} className="h-4 w-4" />
+              ) : (
+                <img
+                  src={imPlatformLogo}
+                  alt=""
+                  className="h-4 w-4 rounded-full object-contain"
+                  draggable={false}
+                />
+              )}
             </span>
           )}
           {isActivityRow && task.indicator === AgentSidebarIndicator.Running && (
@@ -396,7 +401,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
             </span>
           )}
           <span className={`min-w-0 flex-1 ${isActivityRow ? 'flex flex-col gap-0.5' : 'truncate'}`}>
-            <span className="truncate font-[400]">{displayTitle}</span>
+            <span className={`truncate ${task.isSelected && !isSelectionDisabled ? 'font-[500]' : 'font-[400]'}`}>{displayTitle}</span>
             {contextLabel && (
               <span className="flex min-w-0 items-center gap-1 text-[11px] font-[400] leading-4 text-secondary">
                 {contextIcon && (
@@ -451,15 +456,20 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
               event.currentTarget.blur();
               void onTogglePin(nextPinned);
             }}
-            className={`inline-flex h-5 w-5 items-center justify-center rounded text-foreground transition-opacity hover:opacity-[0.46] focus:outline-none ${
-              suppressPinHover
+            className={`group/pin inline-flex h-5 w-5 items-center justify-center rounded text-[#8D8D8D] transition-colors hover:text-[#181818] dark:hover:text-foreground focus-visible:text-[#181818] dark:focus-visible:text-foreground focus:outline-none ${
+              task.pinned
+                ? 'opacity-100'
+                : suppressPinHover
                 ? 'pointer-events-none opacity-0'
-                : 'pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-[0.3] focus-visible:pointer-events-auto focus-visible:opacity-[0.46]'
+                : 'pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100'
             }`}
             aria-label={pinLabel}
             title={pinLabel}
           >
-            <PushPinIcon slashed={task.pinned} className="h-4 w-4" />
+            <PushPinIcon className={`h-4 w-4 ${task.pinned ? 'group-hover/pin:hidden group-focus-visible/pin:hidden' : ''}`} />
+            {task.pinned && (
+              <PushPinIcon slashed className="hidden h-4 w-4 group-hover/pin:block group-focus-visible/pin:block" />
+            )}
           </button>
         </div>
       )}
@@ -522,10 +532,10 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
               closeMenu();
               void onTogglePin(!task.pinned);
             }}
-            className={menuItemClassName}
+            className={`${menuItemClassName} group/pin-menu`}
             role="menuitem"
           >
-            <PushPinIcon slashed={task.pinned} className={menuIconClassName} />
+            <PushPinIcon slashed={task.pinned} className={`${menuIconClassName} text-[#8D8D8D] group-hover/pin-menu:text-[#181818] dark:group-hover/pin-menu:text-foreground`} />
             {task.pinned ? i18nService.t('coworkUnpinSession') : i18nService.t('coworkPinSession')}
           </button>
           <button

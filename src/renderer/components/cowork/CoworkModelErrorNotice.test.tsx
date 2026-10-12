@@ -15,7 +15,9 @@ test('aligns technical detail text with the title and model summary', () => {
   expect(html).toContain('flex items-start gap-2');
   expect(html).toContain('flex h-6 w-4 shrink-0 items-center');
   expect(html).toContain('margin-left:14px');
-  expect(html).toContain('padding:8px 24px 8px 10px');
+  expect(html).toContain('padding:8px 24px 4px 10px');
+  expect(html).toContain('max-height:88px');
+  expect(html).not.toMatch(/(?:style="|;)height:88px/);
   expect(html).toContain('background:#FCEDED');
   expect(html).toContain('服务商: test-provider');
 });

@@ -64,7 +64,7 @@ describe('CoworkQuestionWizard（输入框槽位的提问卡片）', () => {
     expect(html).toContain('你想做哪种类型的性格测试？');
     expect(html).not.toContain('icon-NW_icon_duihua_tiwen');
     expect(html).not.toContain('测试类型');
-    expect(html).toContain('text-[14px] font-normal leading-6 text-foreground');
+    expect(html).toContain('text-[14px] font-[400] leading-6 text-foreground');
     expect(html).toContain('text-[14px] font-[400] leading-6 text-[#868686]');
     expect(html).toContain('hover:bg-[#F3F4F6]');
   });
@@ -81,6 +81,8 @@ describe('CoworkQuestionWizard（输入框槽位的提问卡片）', () => {
     const badges = html.match(/<span class="flex h-6 w-6[^>]*>/g) ?? [];
     expect(badges.length).toBeGreaterThan(0);
     for (const badge of badges) {
+      expect(badge).toContain('font-[400]');
+      expect(badge).not.toContain('font-medium');
       expect(badge).toContain('bg-[#E1E3E8]/50');
       expect(badge).toContain('group-hover:bg-white');
       expect(badge).toContain('dark:group-hover:bg-surface');

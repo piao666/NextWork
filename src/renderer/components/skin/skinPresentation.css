@@ -94,10 +94,13 @@ html:where([data-theme="classic-light"]):not(.dark)
 html:where([data-theme="classic-light"]):not(.dark)
   :is(
     [data-skin-app-titlebar="true"],
-    [data-skin-session-titlebar="true"],
     [data-skin-prompt-context-footer="true"]
   ):not(:where([data-skin-active="true"] *)) {
   background-color: #F3F4F6;
+}
+
+html:not(.dark) [data-skin-session-titlebar="true"]:not(:where([data-skin-active="true"] *)) {
+  background-color: #ffffff;
 }
 
 html:not(.dark) [data-agent-form-field="true"]:not(:where([data-skin-active="true"] *)) {
@@ -145,10 +148,6 @@ html:not(.dark) [data-agent-form-field="true"]:not(:where([data-skin-active="tru
 [data-skin-presentation="immersive_shell"] [data-skin-sidebar] .agent-sidebar-section-mask::after,
 [data-skin-presentation="immersive_shell"] [data-skin-sidebar] .agent-sidebar-sticky-mask::after {
   background: var(--sidebar-skin-background) 0 0 / var(--sidebar-skin-width, 260px) 100vh no-repeat fixed !important;
-}
-
-[data-skin-presentation="immersive_shell"] [data-skin-sidebar-scroll-fade="true"] {
-  display: none;
 }
 
 [data-skin-presentation="immersive_shell"] [data-skin-sidebar-header] {

@@ -165,6 +165,7 @@ import {
   canScrollElementInWheelDirection,
   isWheelScrollingAwayFromBottom,
   shouldAutoScrollForPosition,
+  shouldShowConversationScrollFade,
 } from './conversationScrollPolicy';
 import { type ActiveCoworkError,resolveActiveCoworkError } from './coworkActiveError';
 import CoworkBtwFloatingPanel from './CoworkBtwFloatingPanel';
@@ -1436,6 +1437,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const promptInputRef = useRef<CoworkPromptInputRef>(null);
   const compactConfirmRef = useRef<HTMLDivElement>(null);
   const [shouldAutoScroll, setShouldAutoScroll] = useState(true);
+  const [showConversationScrollFade, setShowConversationScrollFade] = useState(false);
   const shouldAutoScrollRef = useRef(true);
   const userDetachedFromBottomRef = useRef(false);
   const [isLoadingMoreMessages, setIsLoadingMoreMessages] = useState(false);
@@ -4430,10 +4432,21 @@ if (isAgentBrowserPreviewTabOpen) {
     thumb.style.top = `calc(${fraction} * (100% - ${RAIL_THUMB_HEIGHT}px))`;
   }, []);
 
+  const syncConversationScrollFade = useCallback(() => {
+    const container = scrollContainerRef.current;
+    const visible = Boolean(container && shouldShowConversationScrollFade(
+      container.scrollHeight,
+      container.scrollTop,
+      container.clientHeight,
+    ));
+    setShowConversationScrollFade(previous => previous === visible ? previous : visible);
+  }, []);
+
   const handleMessagesScroll = useCallback(() => {
     const container = scrollContainerRef.current;
     if (!container) return;
     syncRailThumb(container);
+    syncConversationScrollFade();
     const distanceToBottom = container.scrollHeight - container.scrollTop - container.clientHeight;
     const nextShouldAutoScroll = shouldAutoScrollForPosition(
       distanceToBottom,
@@ -4540,6 +4553,7 @@ if (isAgentBrowserPreviewTabOpen) {
     currentSession?.messagesOffset,
     currentSession?.totalMessages,
     syncRailThumb,
+    syncConversationScrollFade,
     updateShouldAutoScroll,
   ]);
 
@@ -5660,6 +5674,16 @@ if (isAgentBrowserPreviewTabOpen) {
   }, [messagesLength, lastMessageContent, isContextCompacting, isStreaming, shouldAutoScroll, turns.length]);
 
 
+  useLayoutEffect(() => {
+    syncConversationScrollFade();
+    const container = scrollContainerRef.current;
+    if (!container || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(syncConversationScrollFade);
+    observer.observe(container);
+    Array.from(container.children).forEach(child => observer.observe(child));
+    return () => observer.disconnect();
+  }, [currentSession?.id, messagesLength, lastMessageContent, isArtifactPanelExpanded, syncConversationScrollFade]);
+
   if (!currentSession) {
     return null;
   }
@@ -6541,7 +6565,7 @@ if (isAgentBrowserPreviewTabOpen) {
           </div>,
           document.body
         )}
-        {!isArtifactPanelExpanded && (
+        {!isArtifactPanelExpanded && showConversationScrollFade && (
           <div
             aria-hidden="true"
             data-skin-conversation-scroll-fade="true"

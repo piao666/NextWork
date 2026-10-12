@@ -283,6 +283,14 @@ body {
   }
 }
 
+.cowork-home-scroll-container {
+  container-type: size;
+}
+
+.cowork-home-content.cowork-home-main-layout {
+  padding-top: max(24px, calc(50cqh - 180px));
+}
+
 .cowork-home-main-layout .cowork-home-heading .cowork-home-avatar {
   width: 60.54px;
   height: 48px;
@@ -387,6 +395,11 @@ html:where([data-theme="classic-light"]):not(.dark)
 
 .sidebar-interactive-row:hover {
   background-color: var(--sidebar-row-hover);
+}
+
+.sidebar-task-row[aria-selected="true"]:not([aria-disabled="true"]),
+.sidebar-task-row[aria-selected="true"]:not([aria-disabled="true"]):hover {
+  background-color: var(--sidebar-row-selected);
 }
 
 .sidebar-navigation-item {
@@ -1423,7 +1436,6 @@ body.model-dropdown-open .draggable {
   border-bottom: 1px solid var(--lobster-border);
 }
 
-/* 文件链接文字（设计稿）：PingFang SC、15px、字重 500、行高 16px、主色 #294AFB → 主题主色 */
 .markdown-file-link {
   display: flex;
   align-items: center;
@@ -1433,7 +1445,7 @@ body.model-dropdown-open .draggable {
   font-weight: 500;
   line-height: 16px;
   letter-spacing: normal;
-  color: var(--lobster-primary);
+  color: inherit;
 }
 
 /* 「深度思考」折叠态标题那条 15px/#868686 的独立样式已停用（2026-09-24）：

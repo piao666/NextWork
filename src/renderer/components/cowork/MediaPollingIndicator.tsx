@@ -70,7 +70,7 @@ const MediaPollingIndicator: React.FC<{
   };
 
   return (
-    <div className="relative py-1">
+    <div className="relative">
       <div className="group/media-heading w-full flex items-center gap-2 relative z-10 text-[15px] text-[#868686] hover:text-foreground transition-colors">
         <span className="w-[36px] h-[36px] flex-shrink-0 flex items-center justify-center">
           {group.isComplete ? (
@@ -84,7 +84,7 @@ const MediaPollingIndicator: React.FC<{
             />
           )}
         </span>
-        <div className="flex-1 min-w-0 py-1">
+        <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2 flex-wrap">
             <span className="font-[400]">
               {label}

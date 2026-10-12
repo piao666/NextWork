@@ -60,6 +60,21 @@ test('new task uses the selected navigation appearance only on the main agent ho
   expect(button).toContain("aria-current={isNewTaskSelected ? 'page' : undefined}");
 });
 
+test('sidebar scrolling does not fade the first task below sticky employee headers', () => {
+  const source = readFileSync(path.resolve('src/renderer/components/Sidebar.tsx'), 'utf8');
+  expect(source).not.toContain('data-skin-sidebar-scroll-fade');
+  expect(source).not.toContain('agentScrollEdges');
+  expect(source).toContain('scrollbar-hidden h-full overflow-y-auto px-2.5 pb-10');
+  const tree = readFileSync(path.resolve('src/renderer/components/agentSidebar/AgentTreeNode.tsx'), 'utf8');
+  expect(tree).toContain('agent-sidebar-sticky-mask');
+});
+
+test('selected task rows share the navigation background without changing employee headers', () => {
+  expect(declarationsFor('.sidebar-task-row[aria-selected="true"]:not([aria-disabled="true"]),\n.sidebar-task-row[aria-selected="true"]:not([aria-disabled="true"]):hover')).toEqual({
+    'background-color': 'var(--sidebar-row-selected)',
+  });
+});
+
 test('macOS native controls use the same left edge and centerline as the preview', () => {
   const source = readFileSync(path.resolve('src/main/main.ts'), 'utf8');
   expect(source).toContain('trafficLightPosition: { x: 20, y: 22 }');
@@ -69,7 +84,7 @@ test('macOS native controls use the same left edge and centerline as the preview
 test('sidebar menu and settings glyphs are 16px without resizing the profile avatar', () => {
   const source = readFileSync(path.resolve('src/renderer/components/Sidebar.tsx'), 'utf8');
   expect(source).toContain("const sidebarMenuIconClassName = 'h-4 w-4 shrink-0");
-  expect(source).toContain('icon-Nw_icon_jinengguanli h-4 w-4');
+  expect(source).toContain('<SkillSelectionIcon className={sidebarMenuIconClassName} fitToBounds />');
   expect(source).toContain("style={{ color: '#6B6B6B', fontSize: 16, lineHeight: 1 }}");
   expect(source).toContain('style={{ fontSize: 16, lineHeight: 1 }}');
   expect(source).toContain('width: 32, height: 32');

@@ -348,7 +348,7 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
     <div className="w-full min-w-0">
       <div
         data-skin-sidebar-section="agent"
-        className={`agent-sidebar-row-box group sticky top-[28px] ${isMenuOpen ? 'z-50' : 'z-20'} h-[30px] rounded-md bg-[var(--sidebar-background)] ${
+        className={`agent-sidebar-row-box group sticky top-[22px] ${isMenuOpen ? 'z-50' : 'z-20'} h-[30px] rounded-md bg-[var(--sidebar-background)] ${
           shouldRenderTasks ? 'agent-sidebar-sticky-mask' : ''
         }`}
       >
@@ -372,7 +372,7 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
           </span>
           <span className="flex min-w-0 flex-1 items-center gap-1.5 text-left">
             <span className="flex items-center min-w-0 flex-1 gap-1.5">
-              <span className="truncate font-normal text-[#191A1A] dark:text-foreground">{agentName}</span>
+              <span className="truncate font-[400] text-[#191A1A] dark:text-foreground">{agentName}</span>
               {isUnusedCustomAgent && (
                 <span className="h-2 w-2 shrink-0 rounded-full border border-white bg-[#F00E0E]" />
               )}

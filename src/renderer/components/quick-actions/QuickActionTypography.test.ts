@@ -31,7 +31,7 @@ describe('quick action typography', () => {
     expect(html).not.toMatch(/font-(medium|semibold|bold)/);
   });
 
-  test.each([false, true])('keeps prompt card titles normal when selected=%s', (isSelected) => {
+  test.each([false, true])('emphasizes prompt titles but not descriptions when selected=%s', (isSelected) => {
     const store = configureStore({ reducer: { quickAction: quickActionReducer } });
     if (isSelected) store.dispatch(selectPrompt(action.prompts[0].id));
     const html = renderToStaticMarkup(React.createElement(Provider, {
@@ -42,7 +42,7 @@ describe('quick action typography', () => {
       }),
     }));
 
-    expect(html).toContain('text-sm font-[400] text-foreground');
+    expect(html).toContain('text-sm font-[600] text-foreground');
     expect(html).toContain('text-[13px] font-[400] text-secondary');
     expect(html).not.toContain('font-normal');
     expect(html).not.toMatch(/font-(medium|semibold|bold)/);

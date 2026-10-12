@@ -2,6 +2,7 @@ import { ChevronRightIcon } from '@heroicons/react/24/outline';
 import React, { useEffect, useMemo, useState } from 'react';
 
 import { i18nService } from '../../services/i18n';
+import ExecutionIcon from '../icons/ExecutionIcon';
 import { bucketCount, reportConversationBlockAction } from './conversationAnalytics';
 import { computeDiffStats, type DiffStats, extractDiffFromToolInput } from './DiffView';
 import {
@@ -101,7 +102,7 @@ const ActivityGroupBlock: React.FC<{
   }, [isStreamingTail]);
 
   return (
-    <div className="py-1">
+    <div>
       <button
         onClick={handleToggle}
         className="flex max-w-full items-center gap-1.5 text-left text-[15px] font-[400] leading-6 text-[#868686] hover:text-foreground transition-colors group/activity-heading"
@@ -114,11 +115,7 @@ const ActivityGroupBlock: React.FC<{
             aria-hidden="true"
           />
         ) : statusIcon && (
-          <i
-            className={`iconfont ${statusIcon} inline-flex h-4 w-4 shrink-0 items-center justify-center text-[16px]`}
-            style={{ lineHeight: 1 }}
-            aria-hidden="true"
-          />
+          <ExecutionIcon name={statusIcon} />
         )}
         <span className="min-w-0 truncate">
           {headerLabel}
@@ -143,7 +140,7 @@ const ActivityGroupBlock: React.FC<{
       {isExpanded && (
         // 这里不再统一套左灰线：竖线只属于「思考过程」块自己（它已经不在这里
         // 渲染，整轮思考并进了顶部那一个块），工具行不该被步骤条包着（2026-09-23）。
-        <div className="mt-2 space-y-1">
+        <div className="mt-4 flex flex-col gap-4">
           {entries.map((entry) => renderEntry(entry, { compact: true }))}
         </div>
       )}

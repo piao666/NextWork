@@ -217,8 +217,8 @@ const CoworkModelErrorNotice: React.FC<CoworkModelErrorNoticeProps> = ({
               // 滚动条滑块单独定色，hover 也保持同色（否则会被全局 ::-webkit-scrollbar-thumb:hover 抢走）
               className="[&::-webkit-scrollbar-thumb]:bg-black/10 [&::-webkit-scrollbar-thumb:hover]:bg-black/10"
               style={{
-                height: 88,
-                padding: '8px 24px 8px 10px',
+                maxHeight: 88,
+                padding: '8px 24px 4px 10px',
                 borderRadius: 8,
                 background: '#FCEDED',
                 overflowY: 'auto',

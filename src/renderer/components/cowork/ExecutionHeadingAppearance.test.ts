@@ -58,8 +58,9 @@ test.each([true, false])('gives compact=%s tool rows their own hover target', (c
   expect(html).toContain('font-[400]');
   expect(html).toContain('flex items-center gap-2');
   expect(html).not.toContain('items-start');
-  const icon = html.match(/<i\b[^>]*class="[^"]*iconfont[^"]*"[^>]*>/)?.[0];
-  expect(icon).toContain('inline-flex h-4 w-4 shrink-0 items-center justify-center');
+  const icon = html.match(/<svg\b[^>]*data-execution-icon="[^"]*"[^>]*>/)?.[0];
+  expect(icon).toContain('h-4 w-4 shrink-0');
+  expect(icon).toContain('fill="currentColor"');
   expect(icon).not.toContain('text-secondary');
   expect(icon).not.toContain('mt-0.5');
   const arrow = html.match(/<svg\b[^>]*class="[^"]*opacity-0[^"]*"[^>]*>/)?.[0];
