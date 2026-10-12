@@ -2342,6 +2342,24 @@ class CoworkService {
   }
 
   /**
+   * 交接一个新会话：capsule-only fork + 切过去。
+   *
+   * **两个入口共用**：长会话「开新对话」卡片（handleSessionHandoff），以及「上下文
+   * 写满」那张卡片的第二条出路（CoworkSessionDetail 的 handleOutputLimitNewChat）。
+   * 后者是在**没压缩过**的状态下走的，胶囊桥的锚点在 store 侧补齐（见
+   * coworkStore.copyContinuityCapsuleToFork 的 anchorBridge）。
+   *
+   * 返回 null 表示没建成（源会话仍在跑、IPC 不可用、fork 被拒）—— 调用方据此决定
+   * 要不要保住那张卡片让用户稍后重试；forkSession 内部已经 toast 过了。
+   */
+  async startHandoffSession(sessionId: string): Promise<CoworkSession | null> {
+    const result = await this.forkSession({ sessionId, handoff: true });
+    if (!result.session) return null;
+    await this.loadSession(result.session.id);
+    return result.session;
+  }
+
+  /**
    * 处理「开新对话」卡片（长会话换车）。
    *
    * 用户要求「不管同意不同意都要关闭选择」：两个分支都会 dismiss + 落盘，
@@ -2359,9 +2377,8 @@ class CoworkService {
     const { sessionId, compactionCount, accepted } = options;
 
     if (accepted) {
-      const result = await this.forkSession({ sessionId, handoff: true });
-      if (!result.session) return;
-      await this.loadSession(result.session.id);
+      const session = await this.startHandoffSession(sessionId);
+      if (!session) return;
     }
 
     store.dispatch(dismissSessionHandoff({ sessionId, compactionCount }));

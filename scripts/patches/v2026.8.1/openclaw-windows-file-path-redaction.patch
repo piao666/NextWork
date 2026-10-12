@@ -14,11 +14,31 @@ diff --git a/src/logging/redact-file-path.ts b/src/logging/redact-file-path.ts
 new file mode 100644
 --- /dev/null
 +++ b/src/logging/redact-file-path.ts
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,109 @@
 +const FILE_PATH_CONTEXT_LIMIT = 4096;
 +const FILE_PATH_ROOT =
 +  /^(?:file:\/\/\/(?:[A-Za-z]:\/)?|[A-Za-z]:[\\/]|\\\\|\/(?!\/)|~\/|\$(?:HOME|\{HOME\})\/|\.{1,2}\/)/;
 +const PATH_ARGUMENT_DELIMITERS = /[\s"'`()[\]{}<>;|&=]/;
++/**
++ * Delimiters that introduce a path argument rather than ordinary prose. A token
++ * starting immediately after one of these can still be the path itself, which is
++ * what a Unix root (`/Users/...`) or a `MEDIA:<path>` directive needs. A token
++ * after a space, quote, or backtick stays ambiguous and must keep being treated
++ * as a credential — see the `bare <secret>` cases in redact-file-path.test.ts.
++ */
++const PATH_OPENING_DELIMITERS = /[:(<[{]/;
++/**
++ * Roots that are unambiguous enough to accept the token itself as the start of a
++ * path argument. This deliberately excludes the bare `/` form that FILE_PATH_ROOT
++ * accepts: base64 credentials routinely contain `/`, so treating any leading slash
++ * as a path here would let `api_key:/Ab7…` and a line-leading `/Ab7…` through.
++ * Real Unix paths hang off a named root instead, and a random 40-character base64
++ * run spelling one of these is effectively impossible. Roots outside this list keep
++ * their previous (masked) behaviour — an unresolved `…` in a path is a visible,
++ * recoverable annoyance, a leaked key is not.
++ */
++const STRONG_FILE_PATH_ROOT =
++  /^(?:file:\/\/|~\/|\$(?:HOME|\{HOME\})\/|\.{1,2}\/|[A-Za-z]:[\\/]|\\\\|\/(?:Users|home|root|tmp|var|opt|etc|usr|mnt|media|srv|data|run|bin|sbin|lib|boot|proc|sys|dev|Applications|Volumes|private|System|Library|Network|workspace|workspaces|work|works|projects|project|output|build|Downloads|Desktop|Documents)\/)/;
 +
 +/** Exempt only a fragment of a rooted filename, never an ambiguous complete AWS token. */
 +export function isAwsSecretFilePathMatch(input: string, offset: number, token: string): boolean {
@@ -38,9 +58,13 @@ new file mode 100644
 +  const tokenStart = offset - floor;
 +  const end = tokenEnd - floor;
 +  const isPath = (start: number, stop: number): boolean => {
++    const allowedStart =
++      start < tokenStart ||
++      (start === tokenStart &&
++        (tokenStart === 0 || PATH_OPENING_DELIMITERS.test(context.charAt(tokenStart - 1))));
 +    if (
 +      start < 0 ||
-+      start >= tokenStart ||
++      !allowedStart ||
 +      stop < end ||
 +      stop > context.length ||
 +      (start === 0 && floor > 0) ||
@@ -50,8 +74,18 @@ new file mode 100644
 +    }
 +    const candidate = context.slice(start, stop);
 +    const root = candidate.match(FILE_PATH_ROOT);
++    if (root === null) {
++      return false;
++    }
++    // A candidate that starts at the token itself has no prefix proving it is an
++    // argument, and FILE_PATH_ROOT accepts a bare `/`, which base64 credentials
++    // contain all the time. Only a named root earns that trust, so `api_key:/Ab7…`
++    // and a line-leading `/Ab7…` stay masked.
++    if (start === tokenStart && !STRONG_FILE_PATH_ROOT.test(candidate)) {
++      return false;
++    }
 +    // Do not span commands, fields, prose quotes, or URL credentials/query parameters.
-+    return root !== null && !/[\r\n"'`<>;|&=?:]/.test(candidate.slice(root[0].length));
++    return !/[\r\n"'`<>;|&=?:]/.test(candidate.slice(root[0].length));
 +  };
 +
 +  // Spaces belong to a path only inside its own enclosing argument; nearby prose is not a path.
@@ -73,11 +107,19 @@ new file mode 100644
 +  }
 +  let start = tokenStart;
 +  let stop = end;
-+  while (start > 0 && !PATH_ARGUMENT_DELIMITERS.test(context.charAt(start - 1))) {
-+    start -= 1;
-+  }
 +  while (stop < context.length && !PATH_ARGUMENT_DELIMITERS.test(context.charAt(stop))) {
 +    stop += 1;
++  }
++  // Try the token itself as the start of the argument before rewinding. A Unix
++  // root sits at the token with no prefix for the backward scan to absorb, and a
++  // `MEDIA:` style prefix is not an argument delimiter, so rewinding would drag
++  // that prefix into the candidate and fail the root match. `isPath` holds this
++  // start to the named-root list, which is what keeps credentials masked.
++  if (isPath(tokenStart, stop)) {
++    return true;
++  }
++  while (start > 0 && !PATH_ARGUMENT_DELIMITERS.test(context.charAt(start - 1))) {
++    start -= 1;
 +  }
 +  // A truncated scan cannot establish an argument boundary.
 +  return isPath(start, stop);
@@ -250,7 +292,7 @@ diff --git a/src/logging/redact-file-path.test.ts b/src/logging/redact-file-path
 new file mode 100644
 --- /dev/null
 +++ b/src/logging/redact-file-path.test.ts
-@@ -0,0 +1,106 @@
+@@ -0,0 +1,129 @@
 +import { afterEach, describe, expect, it } from "vitest";
 +import { AWS_SECRET_ACCESS_KEY_VALUE_REDACT_PATTERN } from "./redact-patterns.js";
 +import {
@@ -266,6 +308,14 @@ new file mode 100644
 +const macPath = "/Users/tester/Library/Application Support/LobsterAI/openclaw/state/gateway-token";
 +const linuxPath = "/home/tester/Application-Support/LobsterAI/openclaw/state/gateway-token";
 +const windowsPath = "C:/Users/tester/lobsterai/project/chinajoy-ppt/deck.pptx";
++/**
++ * A Unix absolute path whose first 40-character `[A-Za-z0-9/+=]` run lands exactly
++ * on a segment break — `/Users/wutata/NextWork/project/generated` is 40 chars and is
++ * followed by `-`, which is what let the AWS-secret heuristic swallow it. The paths
++ * above never hit this because they contain spaces and hyphens that break the run
++ * earlier, so this shape needs its own coverage.
++ */
++const macMediaPath = "/Users/wutata/NextWork/project/generated-image-20261012-100940-1.jpg";
 +const pathFragment = "Support/LobsterAI/openclaw/state/gateway";
 +const secret = "Wj7/".repeat(10);
 +const fileComponent = "Gx9Q".repeat(10);
@@ -287,6 +337,10 @@ new file mode 100644
 +    String.raw`C:\Users\tester\${fileComponent}.json`,
 +    String.raw`C:\Users\tester\${fileComponent}\next.txt`,
 +    `/tmp/report-${fileComponent}.txt`,
++    macMediaPath,
++    `MEDIA:${macMediaPath}`,
++    `[generated-image.jpg](${macMediaPath})`,
++    `MEDIA:C:/Users/tester/lobsterai/project/chinajoy-ppt/deck.pptx`,
 +    `before\n${"x".repeat(32_760)} cat "${macPath}"\nafter`,
 +  ])("preserves the complete path in case %#", (input) => {
 +    expect(redactSensitiveText(input, { mode: "tools" })).toBe(input);
@@ -320,12 +374,23 @@ new file mode 100644
 +    `/tmp/a ${secret}.json`,
 +    `"/tmp/a" ${secret}-suffix`,
 +    `echo "/tmp/a" "${secret}"`,
++    // A token that starts the argument is exempt only for a named root, so a
++    // base64 run leading with a bare `/` stays masked wherever it appears.
++    `api_key:${"/Ab7".repeat(10)}-suffix`,
++    `${"/Ab7".repeat(10)}-suffix`,
++    `(${"/Ab7".repeat(10)}-x)`,
++    // Deliberate tradeoff, locked in so a future widening has to be intentional:
++    // a perfectly path-shaped root outside the named list is still masked. An
++    // unresolved `…` is recoverable; a leaked key is not.
++    `/myapp/wutata/NextWork/project/generated-image-20261012-100940-1.jpg`,
 +  ])("still masks credentials in case %#", (input) => {
-+    const credential = input.includes(secret)
-+      ? secret
-+      : input.includes(pathFragment)
-+        ? pathFragment
-+        : "/Ab7".repeat(10);
++    const credential =
++      [
++        secret,
++        pathFragment,
++        "/myapp/wutata/NextWork/project/generated",
++        "/Ab7".repeat(10),
++      ].find((candidate) => input.includes(candidate)) ?? "/Ab7".repeat(10);
 +    expect(redactSensitiveText(input, { mode: "tools" })).not.toContain(credential);
 +    expect(redactToolPayloadTextWithConfig(input)).not.toContain(credential);
 +    expect(

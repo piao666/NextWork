@@ -11,6 +11,49 @@ official: true
 
 This guide covers essential PDF processing operations using Python libraries and command-line tools. For advanced features, JavaScript libraries, and detailed examples, see reference.md. If you need to fill out a PDF form, read forms.md and follow its instructions.
 
+## Generating a PDF in this environment
+
+**Use `pdf-lib` from a Node script.** The Python libraries and command-line tools this
+guide describes are not installed here, and nothing can be installed — customer machines
+are often offline, and `pip install`, `apt-get` and `npm install -g` are all unavailable.
+
+`pdf-lib` and `@pdf-lib/fontkit` are bundled and resolve from any script run with `node`:
+
+```js
+const fs = require('fs');
+const { PDFDocument, rgb } = require('pdf-lib');
+const fontkit = require('@pdf-lib/fontkit');
+
+(async () => {
+  const pdf = await PDFDocument.create();
+  pdf.registerFontkit(fontkit);
+
+  // Chinese/Japanese/Korean text needs an embedded Unicode font, and it MUST be a
+  // single-file .ttf/.otf: .ttc collections (msyh.ttc, simsun.ttc, PingFang.ttc, …)
+  // cannot be embedded and fail with "this.font.layout is not a function".
+  const fontPath = [
+    'C:/Windows/Fonts/simhei.ttf',            // Windows
+    '/Library/Fonts/Arial Unicode.ttf',       // macOS
+    '/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttf',
+  ].find((f) => fs.existsSync(f));
+  if (!fontPath) throw new Error('No single-file CJK font on this machine');
+
+  // subset: true is required — pdf-lib defaults to false, which embeds the entire
+  // font and turns every report into a ~5 MB file (subsetting brings it to a few KB).
+  // Draw everything before save(): the subset is generated on save().
+  const font = await pdf.embedFont(fs.readFileSync(fontPath), { subset: true });
+
+  const page = pdf.addPage([595, 842]); // A4
+  page.drawText('2026年十一出行数据盘点', { x: 50, y: 780, size: 20, font, color: rgb(0, 0, 0) });
+
+  fs.writeFileSync('report.pdf', await pdf.save());
+})();
+```
+
+Save it as a `.js` file and run it with `node your-script.js`. For the full font-scan
+helper, text wrapping, tables and more drawing APIs, read
+[reference.md](reference.md) before building anything non-trivial.
+
 ## Quick Start
 
 ```python

@@ -5,8 +5,9 @@ Generate .docx files with JavaScript/TypeScript.
 **Important: Read this entire document before starting.** Critical formatting rules and common pitfalls are covered throughout - skipping sections may result in corrupted files or rendering issues.
 
 ## Setup
-Assumes docx is already installed globally
-If not installed: `npm install -g docx`
+`docx` is already bundled with this product — never install it. Write your script to a
+`.js` file and run it with `node your-script.js`; `require('docx')` resolves to the bundled
+package. The same applies to `jszip`, which ships alongside it.
 
 ```javascript
 const { Document, Packer, Paragraph, TextRun, Table, TableRow, TableCell, ImageRun, Media, 

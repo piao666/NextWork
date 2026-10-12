@@ -52,6 +52,10 @@ import { hasText, isScheduledTaskTurnStart } from './messageDisplayUtils';
  * 上限的两种形态都改走输入框槽位的**提问卡片**（复用 CoworkQuestionWizard，题意拼装
  * 见 outputLimitPrompt.ts），错误条这边一行没留（理由见 CoworkModelErrorNotice 的
  * 组件注释）。所以现在**没有例外**：错误条上的按钮就是「重试」。
+   *
+   * 2026-10-12 再补：同一条路当天又收下第三种形态 —— 上下文溢出、引擎的自动整理没能
+   * 腾出空间（下面 ActiveCoworkError.contextOverflow）。它同样是「先挪出错误条」而不是
+   *「在错误条上换一个按钮」，「没有例外」这句依然成立。
  *
  * 例外当时也**不走这个 action 类型**，走的是 ActiveCoworkError.outputLimitStopped
  * —— 那个字段现在改喂提问形态（见 resolveOutputLimitPromptMode），action 仍然只用于
@@ -99,6 +103,21 @@ export interface ActiveCoworkError {
    * 卡片（「开新对话」）接手（coworkService 的 evaluateSessionHandoff）。
    */
   outputLimitNoSpace: boolean;
+  /**
+   * 这一轮是被**上下文溢出**顶掉的 —— 引擎自己报了 `Auto-compaction failed
+   * (Context overflow: prompt too large for the model (precheck).)`，它的**自动**
+   * 整理没能把窗口腾出来（2026-10-12 诊断包 698a3a45 现场）。
+   *
+   * 为什么与上面两个字段分开：来路不同（那两个是 stopReason 这条**机器判据**，
+   * 这个是引擎原文里的自主判词），出路也不同 —— 它比 `outputLimitNoSpace` 更靠后
+   * 一步：那边是「还没试过整理」，这边是「整理已经失败过一次」。
+   *
+   * 这个字段现在只喂给 resolveOutputLimitPromptMode（→ 提问卡片的 `compactionFailed`
+   * 形态），与那两个字段一样**不走错误条**：三者回答的是同一个问题
+   *（「这段对话装不下了，怎么办」），2026-10-10 用户拍板这类属于「上下文交互提醒」
+   * 而不是报错，统一在输入框槽位问一句。判据见 isContextOverflowMessage。
+   */
+  contextOverflow: boolean;
   /**
    * 错误之前最近一条 user 消息的原文，重试就是把它原样再发一次。
    * 错误条按钮恒为重试（见 CoworkErrorActionKind），所以它始终是重试载荷；
@@ -263,6 +282,28 @@ const resolveScheduledTaskOwnErrorKey = (message: CoworkMessage): string | null 
 };
 
 /**
+ * 这一轮是不是被**上下文溢出**顶掉的（引擎的自动整理没能腾出空间）。
+ *
+ * 判据是引擎原文，两种形态都落在 `CoworkErrorI18nKey.ContextOverflow` 上（规则见
+ * common/coworkErrorClassify.ts，2026-10-12 诊断包 698a3a45 补）：
+ *   - `⚠️ Auto-compaction could not recover this turn. …`（chat.error 终态）
+ *   - `Auto-compaction failed (Context overflow: prompt too large for the model (precheck).)`
+ *     （引擎 stderr 那条）
+ *
+ * 用 `messageRawErrorTexts` 全扫而不是只认 `errorDetail.rawErrorMessage`：这条错误的
+ * 原文同时落在 errorDetail 与 metadata.error 两处，只认一处等于把覆盖面砍掉一半。让
+ * 中文判词也过一遍分类表没有副作用 —— ERROR_RULES 认的全是英文形态，对中文返回 null。
+ *
+ * 放在这个位置（`messageRawErrorTexts` 之后、`#resolveActiveCoworkError` 之前）是因为
+ * 它依赖前者，而上面那两个 outputLimit 判据只认结构化的 stopReason，不依赖原文。
+ */
+const isContextOverflowMessage = (message: CoworkMessage): boolean => (
+  messageRawErrorTexts(message).some(
+    text => classifyErrorKey(text) === CoworkErrorI18nKey.ContextOverflow,
+  )
+);
+
+/**
  * 一组错误里由谁定标题。
  *
  * 默认取组尾 —— 它通常是最具体的那条。但引擎兜底 assistant 消息
@@ -284,7 +325,7 @@ const resolveTitleSourceMessage = (group: CoworkMessage[]): CoworkMessage => {
  * 一组错误的友好主文案。
  *
  * 「模型不可用」压过组内其他任何一条：同一轮里引擎判定 `model not allowed` 之后，
- * 往往还跟着一条主进程前置校验落下的「套餐模型信息暂不可用」，只按尾部那条取文案的话
+ * 往往还跟着一条主进程前置校验落下的「平台模型信息暂不可用」，只按尾部那条取文案的话
  * 用户看到的就是后者 —— 而真正该做的动作是换模型，跟「刷新后重试」毫无关系
  *（2026-09-24 用户实证截图）。这里统一到模型选择器下面那句
  * `agentModelInvalidHint`，同一个模型问题在界面上只有一种说法。
@@ -347,7 +388,7 @@ const UNNAMED_CAUSE_ERROR_KEYS: ReadonlySet<string> = new Set([
  * `hasNamedCause` 看到的 content **已经是译文** —— 而 classifyErrorKey 只认引擎原文，
  * 对译文一无所知，一句说得清清楚楚的错误会被判成「说不出原因」→ 错误条整个不弹。
  * 2026-10-09 用户实测「选 kimi k3 报错，没返回报错 warning 的组件」正是这个形状：
- * 对话流里躺着「该套餐模型的任务兼容配置不受当前版本支持。」，warning 条却没出来。
+ * 对话流里躺着「该平台模型的任务兼容配置不受当前版本支持。」，warning 条却没出来。
  *
  * 判据刻意与 UNNAMED_CAUSE_ERROR_KEYS 对齐：只有**非兜底** key 的译文才算「有原因」，
  * 「模型请求失败…」「任务执行出错…」这两句自己的兜底文案照旧不算。
@@ -401,6 +442,13 @@ const isNamedCauseText = (text?: string | null): boolean => {
  */
 const hasNamedCause = (message: CoworkMessage, scheduledTaskTurn = false): boolean => {
   if (isOutputLimitStopMessage(message)) return true;
+  // 上下文溢出（引擎的自动整理没成功）同理：它是**引擎自己给出的处置判词**，
+  // 不是我们猜的。这一行还兼一个接线作用 —— resolveActiveCoworkError 在本函数为假时
+  // 直接 return null，那 contextOverflow 字段根本轮不到计算：一条本可以走提问卡片的
+  // 错误会被当成「引擎说不出原因」整条吞掉（正是 2026-10-12 诊断包 698a3a45 的前半段）。
+  // 两个判据必须同源：isContextOverflowMessage 全扫、本函数只认严格路径，不同源就会有
+  // 「算得出 contextOverflow 却已经在上面 return null 了」的缝。
+  if (isContextOverflowMessage(message)) return true;
   if (scheduledTaskTurn && resolveScheduledTaskOwnErrorKey(message)) return true;
   const detail = parseCoworkErrorDetail(message.metadata?.errorDetail);
   if (hasStructuredCoworkErrorCause(detail)) return true;
@@ -756,7 +804,7 @@ interface ErrorDetailBlock {
   text: string;
   /**
    * 该块只是把我们自己的中文文案当成「原始错误」又摊了一遍 —— 消息上没有结构化
-   * detail，原文本身就是写给用户看的那句话（「套餐模型信息暂不可用，请刷新后重试。」）。
+   * detail，原文本身就是写给用户看的那句话（「平台模型信息暂不可用，请刷新后重试。」）。
    * 它已经在错误条标题上出现过，对排查零增量，同一组里另有块可看时不该再复读。
    */
   plainCopy: boolean;
@@ -817,7 +865,7 @@ const mergeGroupErrorDetailLine = (group: CoworkMessage[]): string | null => {
  *
  * 纯文案块（`plainCopy`）只在没有别的块可看时才留最后一条：否则技术详情就成了
  * 同一句话的复读 —— 2026-09-24 用户实证的「原始错误: 模型不可用: nextwork-server/
- * qwen3.6-flash」后面又跟一条「原始错误: 套餐模型信息暂不可用，请刷新后重试。」，
+ * qwen3.6-flash」后面又跟一条「原始错误: 平台模型信息暂不可用，请刷新后重试。」，
  * 后者是错误条标题，摊在这里没有任何技术信息。
  */
 const mergeGroupErrorDetailText = (group: CoworkMessage[]): string | null => {
@@ -921,6 +969,7 @@ export const resolveActiveCoworkError = (
       action,
       outputLimitStopped: errorGroup.some(isOutputLimitStopMessage),
       outputLimitNoSpace: errorGroup.some(isOutputLimitNoSpaceMessage),
+      contextOverflow: errorGroup.some(isContextOverflowMessage),
       retryPrompt: retrySource && hasText(retrySource.content) ? retrySource.content : null,
       retryPayload: {
         skillIds: retrySource?.metadata?.skillIds,

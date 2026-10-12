@@ -18,8 +18,9 @@ import { appendPythonRuntimeToEnv } from '../libs/pythonRuntime';
 import { mergeReports, scanMultipleSkillDirs, SkillSourceLinkError } from '../libs/skillSecurity/skillSecurityScanner';
 import type { SecurityReportAction,SkillSecurityReport } from '../libs/skillSecurity/skillSecurityTypes';
 import { SqliteStore } from '../sqliteStore';
-import { type SkillCatalogEntry, writeSkillCatalog } from './skillCatalog';
+import { resolveBundledSkillsRoot } from './bundledSkillsRoot';
 import { isArkApiKeyAvailableForEngine, isSkillHiddenFromModel } from './mediaSkillVisibility';
+import { type SkillCatalogEntry, writeSkillCatalog } from './skillCatalog';
 import { readSkillWatchSnapshot, type SkillWatchSnapshot } from './skillWatchSnapshot';
 
 /**
@@ -3660,32 +3661,7 @@ export class SkillManager {
   }
 
   private getBundledSkillsRoot(): string {
-    if (app.isPackaged) {
-      // In production, bundled SKILLs should be in Resources/SKILLs.
-      const resourcesRoot = path.resolve(process.resourcesPath, SKILLS_DIR_NAME);
-      if (fs.existsSync(resourcesRoot)) {
-        return resourcesRoot;
-      }
-
-      // Fallback for older packages where SKILLs are inside app.asar.
-      return path.resolve(app.getAppPath(), SKILLS_DIR_NAME);
-    }
-
-    const candidates = [
-      path.resolve(app.getAppPath(), SKILLS_DIR_NAME),
-      path.resolve(process.cwd(), SKILLS_DIR_NAME),
-      path.resolve(__dirname, '..', SKILLS_DIR_NAME),
-      path.resolve(__dirname, '..', '..', SKILLS_DIR_NAME),
-      path.resolve(__dirname, '..', '..', '..', SKILLS_DIR_NAME),
-    ];
-
-    for (const candidate of candidates) {
-      if (fs.existsSync(candidate)) {
-        return candidate;
-      }
-    }
-
-    return candidates[0];
+    return resolveBundledSkillsRoot();
   }
 
   getBundledSkillSource(skillId: string): string | null {

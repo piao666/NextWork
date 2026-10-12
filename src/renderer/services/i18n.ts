@@ -178,8 +178,8 @@ const translations: Record<LanguageType, Record<string, string>> = {
       '以 JSON 格式填写需要透传给模型的额外参数，如 {"reasoning_effort": "high"}。这些参数将直接传递给模型 API。',
     customParamsInvalidJson: '自定义参数格式不正确，请输入合法的 JSON 对象',
     kimiK3CustomParamsConflict: '以下参数由 Kimi K3 自动配置管理，请从自定义参数中移除：{keys}',
-    serverModelMetadataUnavailable: '套餐模型信息暂不可用，请刷新后重试',
-    serverModelRuntimeProfileUnsupported: '套餐模型兼容配置不受支持',
+    serverModelMetadataUnavailable: '平台模型信息暂不可用，请刷新后重试',
+    serverModelRuntimeProfileUnsupported: '平台模型兼容配置不受支持',
     serverModelToolCallingUnavailable: '该模型尚未开放任务工具调用',
     serverModelAgenticNotReady: '该模型正在进行任务能力验证',
     imageInput: '图像',
@@ -2161,16 +2161,20 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // Cowork 错误消息
     coworkErrorAuthInvalid: 'API 密钥无效或已过期，请在设置中检查并更新您的 API 密钥。',
     coworkErrorAuthMissing: '模型凭证未同步成功，请重启应用或重新登录后再试。',
-    coworkErrorNextWorkLoginExpired: '登录状态已过期，请重新登录后继续使用 NextWork 套餐模型。',
+    coworkErrorNextWorkLoginExpired: '登录状态已过期，请重新登录后继续使用 NextWork 平台模型。',
     coworkErrorOAuthInvalid: 'OAuth 授权已失效或权限不足，请重新授权后重试。',
     coworkErrorModelAccessDenied: '当前账号无权访问该模型，请切换模型或检查服务商账号权限。',
     // 与 agentModelInvalidHint 共用同一句话：模型下架 / 账号拿不到模型时，界面上
     // 只能有一种说法（2026-09-22 用户要求统一）。
     coworkErrorModelUnavailable: '当前模型已不可用，请重新选择',
-    coworkErrorQuotaExhausted:
-      '积分额度已用完，请升级套餐后继续使用。[立即升级/充值](https://lobsterai.youdao.com/portal#/pricing)',
-    coworkErrorFreeQuotaExhausted:
-      '当前模型的免费额度已用完，升级套餐后可继续使用。\n\n[立即升级](https://lobsterai.youdao.com/portal)',
+    // 「余额用完」只有一种说法（2026-10-12 用户拍板）。原先这里是
+    // 「积分额度已用完，请升级套餐后继续使用。[立即升级/充值]…」——两个问题：
+    //   ① 产品里没有「积分」这个概念，用户看到「积分」不知道说的是什么；
+    //   ② 带升级/充值链接，而企业员工的账号由管理员充值，自己没有入口。
+    // 现在与 coworkErrorEnterpriseInsufficientBalance 同句，和定时任务详情页、
+    // IM 回执说的是同一句话（那里的口径本来就是企业版，2026-09-26 已统一过）。
+    coworkErrorQuotaExhausted: '当前余额不足，请企业管理员充值后继续使用',
+    coworkErrorFreeQuotaExhausted: '当前余额不足，请企业管理员充值后继续使用',
     coworkErrorInsufficientBalance: 'API 余额不足，请充值后重试。',
     // 引擎把套餐 provider 的接入凭证熔断了（不是余额问题）。2026-10-10 诊断包
     // c4de398a：账上有 54,435.71 却被告知「当前余额不足」，真因是引擎那句
@@ -2179,11 +2183,24 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // CoworkErrorI18nKey.ProviderCooldown。⚠️「与账号余额无关」这句别删。
     coworkErrorProviderCooldown:
       '该模型的接入凭证被上游临时停用（与账号余额无关），稍后会自动恢复。可先切换其他模型继续。',
-    coworkCreditQuotaBannerTitle: '积分已用尽，请及时充值。',
-    coworkCreditQuotaBannerDescription: '已达到使用上限，需购买 token 继续使用。',
-    coworkCreditQuotaBannerAction: '去购买',
+    // 同 coworkErrorQuotaExhausted 的口径：不出现「积分」，也不给用户一个
+    // 他自己用不了的充值入口 —— 企业员工的余额由管理员充值（2026-10-12）。
+    coworkCreditQuotaBannerTitle: '当前余额不足，请企业管理员充值后继续使用',
+    coworkCreditQuotaBannerDescription: '如需继续使用，请联系企业管理员充值。',
     coworkErrorEnterpriseInsufficientBalance: '当前余额不足，请企业管理员充值后继续使用',
     coworkErrorImageAttachmentTooLarge: '图片过大，超出当前模型可接收的范围。请压缩图片后再发送。',    coworkErrorInputTooLong: '输入内容过长，超出模型上下文限制，请缩短对话内容后重试。',
+    // 会话上下文溢出、自动整理（auto-compaction）也救不回来。判据与现场见
+    // common/coworkErrorClassify.ts 的 CoworkErrorI18nKey.ContextOverflow
+    //（2026-10-12 诊断包 698a3a45）。
+    //
+    // 与上面 InputTooLong 分开写，是因为**动作相反**：那条是「这次发出去的东西太大」，
+    // 缩一缩再发；这条是「这段对话本身装不下」，用户手里没有可缩的东西 —— 唯一出路是
+    // 新建对话。「自动整理」沿用提问卡片那套既定说法（coworkContextOverflowCardDescription
+    // 的「先整理一下前面的过程记录」），不再另造词。
+    //
+    // ⚠️ 不提「重试」：原样重发必然再撞同一堵墙（撑爆窗口的是历史，不是这一句）。
+    coworkErrorContextOverflow:
+      '当前对话内容已超出模型可处理的上下文，自动整理也没能继续。请新建对话重新开始，原对话记录仍会保留。',
     coworkErrorMessageTooLarge:
       '本次消息过大，请减少附件、压缩图片或拆分提交。（单次整体需小于 30MB）',
     coworkErrorImageInputNotSupported: '当前模型不支持读图，请切换到支持图像输入的模型后再试。',
@@ -2254,9 +2271,16 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // 别顺手把「自动重试」这半句改没。
     coworkErrorRuntimeReloaded: '刚更新了配置或插件，AI 引擎重启了一下，这一轮被中断。稍后会自动重试，无需操作。',
     coworkErrorCronRunInterruptedByRestart: '应用重启导致这次任务被中断，没有产生结果。重新运行一次即可。',
-    // 兜底文案：cron 路径上不渲染（markCronSessionFinished 认出这个 key 后静默结算，
-    // 用户主动停的任务不该弹错误条），这里只是防止同一次失败从别的出口透出。
-    coworkErrorCronRunDisabledByOperator: '任务已被停用，本轮运行已中止。',
+    // 操作者把任务停用/暂停，正在跑的那一轮被引擎中止。2026-10-12 起这条会落进
+    // 会话并点亮错误条（此前是静默结算，用户拍板收回；见 openclawRuntimeAdapter
+    // 的 markCronSessionFinished）。文案与定时任务详情页 / 运行历史一字不差
+    // （scheduledTasksRunCancelledJobPaused 与之同句）—— 同一个事件在界面上只有
+    // 一种说法。
+    coworkErrorCronRunDisabledByOperator: '任务已暂停，正在执行的本次运行已取消。',
+    // 操作者删除任务 / 直接取消某次运行，正在跑的那一轮被引擎中止。与上一条刻意
+    // 分开（暂停与取消是两句，定时任务运行历史亦然）；文案与详情页的
+    // scheduledTasksRunCancelled 一字不差。
+    coworkErrorCronRunCancelledByOperator: '本次运行已取消。',
     // 输出长度上限的**交互提醒卡片**上的按钮与文案（2026-10-10）。这一种的出口不是
     //「重发上一条用户消息」，而是「接着做」或「换个上下文重来」，判定与理由见
     // coworkActiveError 的 outputLimitStopped / outputLimitNoSpace。
@@ -2280,15 +2304,33 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // 它跟上下文写满的处置不同 —— 不用整理，接着写就行，所以标题与说明各写一套。
     coworkReplyTruncatedCardTitle: '这次回复还没写完',
     coworkReplyTruncatedCardDescription: '接着往下写就行，已经做好的部分不会丢。',
+    // 同一种提醒的**第三形态**（contextOverflow）：上下文溢出，引擎的**自动**整理没能
+    // 腾出空间。它比第一形态更靠后一步 —— 那边是「还没试过整理」，这边是「整理已经
+    // 失败过一次」。措辞与第一形态同一口径（中性、不写「错误」「超限」），但得先承认
+    // 这次没成，否则用户会以为卡片在自说自话；第二句仍旧打消「成果会不会没了」这个
+    // 真实顾虑。用户报的原话就是「模型请求失败…展示不全」—— 那一轮真正发生的事是
+    // 这里说的这件（2026-10-12 诊断包 698a3a45）。
+    coworkCompactionFailedCardTitle: '这次对话已经装不下了',
+    coworkCompactionFailedCardDescription:
+      '自动整理没能把前面的过程记录收下来，可以再整理一次。整理只压缩过程记录，你的结论和产出不会丢。',
+    coworkCompactionFailedCompactHint: '自动整理没成功，再手动整理一次，腾出空间后才能接着往下做。',
     // 三个选项各自的小字说明（挂在对提问卡片复用出来的那份 options 上，见
     // renderer/components/cowork/outputLimitPrompt.ts）。前两条对应两个形态的主出路，
     // 措辞要与那个形态的处置一致：写满要先整理，没写完直接续。
     coworkContextOverflowCompactHint: '先把前面的过程记录收拢一下，同一句话才有意义。',
     coworkOutputLimitContinueHint: '从中断的地方接着做，已经做好的部分不会重跑。',
-    coworkOutputLimitNewChatHint: '这次对话留在侧边栏，另开一个新对话重新开始。',
+    // 2026-10-12 起这条出路**真的建一个新会话**并带着上下文切过去（原来只是回首页），
+    // 所以小字要说清「带过去什么」，不然用户以为又是白板重开。
+    coworkOutputLimitNewChatHint: '这次对话留在侧边栏，新对话会带上已完成的部分接着做。',
+    // 「新建对话」落到新会话里的那条小结（见 CoworkSessionDetail 的
+    // buildOutputLimitHandoffSummary）：把上一段对话的落点摆出来，再问一句要不要接着做。
+    coworkHandoffSummaryIntro: '上一段对话已经到了模型能处理的长度上限，我把要点整理到这条新对话里接着做：',
+    coworkHandoffSummaryLastRequest: '你最近的要求：',
+    coworkHandoffSummaryLastWork: '我已经做到的：',
+    coworkHandoffSummaryAsk: '要接着往下做吗？回复「继续」我就开工；也可以直接告诉我新的方向。',
     coworkErrorTechnicalDetails: '技术详情',
     coworkErrorModelLabel: '模型',
-    coworkErrorModelSourceNextWorkPlan: 'NextWork 套餐',
+    coworkErrorModelSourceNextWorkPlan: 'NextWork 平台',
     coworkErrorModelSourceCustomModel: '自定义模型',
     coworkSessionLockLongRunning: '任务仍在后台执行，你可以继续等待或开始新对话。',
     coworkSessionLockNewConversation: '新开对话',
@@ -4217,8 +4259,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     customParamsInvalidJson: 'Invalid JSON format. Please enter a valid JSON object.',
     kimiK3CustomParamsConflict:
       'These parameters are managed automatically for Kimi K3. Remove them from Custom Params: {keys}',
-    serverModelMetadataUnavailable: 'Package model information is temporarily unavailable. Refresh and try again.',
-    serverModelRuntimeProfileUnsupported: 'The package model compatibility profile is not supported.',
+    serverModelMetadataUnavailable: 'Platform model information is temporarily unavailable. Refresh and try again.',
+    serverModelRuntimeProfileUnsupported: 'The platform model compatibility profile is not supported.',
     serverModelToolCallingUnavailable: 'Task tool calling is not yet available for this model.',
     serverModelAgenticNotReady: 'This model is still undergoing task capability validation.',
     imageInput: 'Image',
@@ -6320,30 +6362,35 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkErrorAuthMissing:
       'Model credentials did not sync. Restart the app or sign in again, then retry.',
     coworkErrorNextWorkLoginExpired:
-      'Your login session has expired. Sign in again to continue using NextWork plan models.',
+      'Your login session has expired. Sign in again to continue using NextWork platform models.',
     coworkErrorOAuthInvalid:
       'OAuth authorization is invalid or missing required access. Re-authenticate and try again.',
     coworkErrorModelAccessDenied:
       'This account is not allowed to access the selected model. Switch models or check provider account permissions.',
     coworkErrorModelUnavailable: 'Model unavailable. Please select another',
-    coworkErrorQuotaExhausted:
-      'Your credits have been used up. Upgrade your plan to continue.\n\n[Upgrade or recharge](https://lobsterai.youdao.com/portal#/pricing)',
-    coworkErrorFreeQuotaExhausted:
-      'The current model\'s free quota has been used up. Upgrade your plan to continue.\n\n[Upgrade now](https://lobsterai.youdao.com/portal)',
+    coworkErrorQuotaExhausted: 'Insufficient balance. Ask your enterprise administrator to recharge and try again.',
+    coworkErrorFreeQuotaExhausted: 'Insufficient balance. Ask your enterprise administrator to recharge and try again.',
     coworkErrorInsufficientBalance: 'Insufficient API balance. Please top up and try again.',
     // Upstream cooled down this model's access credential — NOT a balance problem.
     // See CoworkErrorI18nKey.ProviderCooldown in common/coworkErrorClassify.ts
     // (2026-10-10 diagnostics bundle c4de398a).
     coworkErrorProviderCooldown:
       'This model\'s access credential has been temporarily disabled upstream (not a balance issue). It will recover automatically — switch to another model in the meantime.',
-    coworkCreditQuotaBannerTitle: 'Credits used up. Please recharge.',
-    coworkCreditQuotaBannerDescription: 'You have reached the usage limit. Purchase tokens to continue.',
-    coworkCreditQuotaBannerAction: 'Buy',
+    // No «Buy» action: the balance is topped up by the enterprise administrator,
+    // not by the user reading this banner (2026-10-12).
+    coworkCreditQuotaBannerTitle: 'Insufficient balance. Ask your enterprise administrator to recharge and continue.',
+    coworkCreditQuotaBannerDescription: 'Please ask your enterprise administrator to top up to continue.',
     coworkErrorEnterpriseInsufficientBalance:
       'Insufficient balance. Ask your enterprise administrator to recharge and try again.',
     coworkErrorImageAttachmentTooLarge:
       'The image is too large for the current model. Compress it and try again.',    coworkErrorInputTooLong:
       'Input too long, exceeding model context limit. Please shorten the conversation and try again.',
+    // See CoworkErrorI18nKey.ContextOverflow in common/coworkErrorClassify.ts
+    // (2026-10-12 diagnostics bundle 698a3a45). Distinct from InputTooLong above:
+    // that one is "what you sent was too big", this one is "this conversation no
+    // longer fits" — nothing to shrink, so a new chat is the only way out.
+    coworkErrorContextOverflow:
+      'This conversation has outgrown the model\'s context window, and automatic tidy-up could not recover it. Start a new chat to continue — this conversation will be preserved.',
     coworkErrorMessageTooLarge:
       'This message is too large. Reduce attachments, compress images, or split it up. (Keep each message under about 30 MB.)',
     coworkErrorImageInputNotSupported:
@@ -6411,10 +6458,15 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkErrorRuntimeReloaded:
       'The AI engine restarted after a configuration or plugin update, so this run was interrupted. It will retry automatically — no action needed.',
     coworkErrorCronRunInterruptedByRestart: 'The app restarted while this task was running, so it was interrupted and produced no result. Just run it again.',
-    // Fallback copy only: the cron path never renders this (markCronSessionFinished
-    // settles silently when it recognises the key — a task the user disabled
-    // themselves should not raise an error banner).
-    coworkErrorCronRunDisabledByOperator: 'The task was disabled, so this run was stopped.',
+    // Settled as a normal failure since 2026-10-12 (it used to be settled
+    // silently, which left the conversation with no trace at all). Same wording
+    // as the scheduled-task detail page / run history
+    // (scheduledTasksRunCancelledJobPaused).
+    coworkErrorCronRunDisabledByOperator: 'The task was paused, so this run was cancelled.',
+    // Same split as the Chinese copy: pausing and cancelling are two different
+    // things (the scheduled-task run history says so too). Matches
+    // scheduledTasksRunCancelled.
+    coworkErrorCronRunCancelledByOperator: 'This run was cancelled.',
     // Buttons and copy for the output-limit **interactive reminder card** (2026-10-10).
     // See coworkActiveError.outputLimitStopped / outputLimitNoSpace for why this case
     // exits differently. The "outputLimit" in the first three keys is a leftover: they
@@ -6439,16 +6491,30 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkReplyTruncatedCardTitle: 'This reply was cut off',
     coworkReplyTruncatedCardDescription:
       'Just keep writing — nothing you have produced so far is lost.',
+    // Third shape of the same reminder (contextOverflow): the context overflowed and the
+    // engine's *automatic* tidy-up could not make room. One step later than the first shape
+    // — that one is "tidy-up has not been tried yet", this one is "it already failed once".
+    // Same neutral register (no "error"/"exceeded"), but it has to own the failed attempt
+    // first, or the card reads as if nothing went wrong; the second sentence still answers
+    // the real worry about losing results.
+    coworkCompactionFailedCardTitle: 'This conversation no longer fits',
+    coworkCompactionFailedCardDescription:
+      'Tidy-up ran on its own and could not make room, but you can run it once more. It only compresses the process log — your conclusions and output are kept.',
+    coworkCompactionFailedCompactHint: 'The automatic tidy-up did not get through — run it once more by hand to make room and carry on.',
     // Per-option blurbs, mounted on the options of the ask-user card this case is folded
     // into (see renderer/components/cowork/outputLimitPrompt.ts). The first two follow
     // whichever shape's remedy applies: context-full tidies up first, truncated just
     // keeps going.
     coworkContextOverflowCompactHint: 'Tidy up the earlier process log first — only then does "continue" mean anything.',
     coworkOutputLimitContinueHint: 'Pick up where it stopped; finished work is not redone.',
-    coworkOutputLimitNewChatHint: 'Keep this conversation in the sidebar and start fresh in a new one.',
+    coworkOutputLimitNewChatHint: 'Keep this conversation in the sidebar — the new one picks up what is already done.',
+    coworkHandoffSummaryIntro: 'The previous conversation hit the length limit — here is the gist, carried into this new one:',
+    coworkHandoffSummaryLastRequest: 'Your latest request: ',
+    coworkHandoffSummaryLastWork: 'What I got done: ',
+    coworkHandoffSummaryAsk: 'Shall I keep going? Reply "Continue" and I will start; or just tell me the new direction.',
     coworkErrorTechnicalDetails: 'Technical details',
     coworkErrorModelLabel: 'Model',
-    coworkErrorModelSourceNextWorkPlan: 'NextWork plan',
+    coworkErrorModelSourceNextWorkPlan: 'NextWork platform',
     coworkErrorModelSourceCustomModel: 'Custom model',
     coworkSessionLockLongRunning: 'The task is still running in the background. You can keep waiting or start a new conversation.',
     coworkSessionLockNewConversation: 'New conversation',

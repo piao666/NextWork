@@ -69,7 +69,33 @@ A user may ask you to create, edit, or analyze the contents of an .xlsx file. Yo
 
 ## Important Requirements
 
-**LibreOffice Required for Formula Recalculation**: You can assume LibreOffice is installed for recalculating formula values using the `recalc.py` script. The script automatically configures LibreOffice on first run
+**Use Node, not Python.** `pandas`, `openpyxl` and LibreOffice are all absent from this
+environment and cannot be installed — `pip install` and `apt-get` are unavailable on
+customer machines, which are frequently offline. The `xlsx` package (SheetJS) is bundled
+and resolves from any script run with `node`:
+
+```js
+const XLSX = require('xlsx');
+
+const ws = XLSX.utils.aoa_to_sheet([
+  ['排名', '城市', '售票量'],
+  [1, '北京', 1234567],
+  [2, '广州', 1100000],
+]);
+const wb = XLSX.utils.book_new();
+XLSX.utils.book_append_sheet(wb, ws, '热门城市');
+XLSX.writeFile(wb, 'report.xlsx');
+
+// Reading back: XLSX.readFile('report.xlsx').Sheets['热门城市']['B2'].v
+```
+
+Save it as a `.js` file and run it with `node your-script.js`. SheetJS handles Chinese
+sheet names and cell text with no extra setup.
+
+**Formula recalculation is not available.** `recalc.py` shells out to `soffice`, which is
+not present here, so cached formula values cannot be computed. Write literal values rather
+than relying on Excel to evaluate a formula, or tell the user the workbook needs to be
+opened in Excel to compute them.
 
 ## Reading and analyzing data
 
@@ -128,19 +154,18 @@ sheet['D20'] = '=AVERAGE(D2:D19)'
 This applies to ALL calculations - totals, percentages, ratios, differences, etc. The spreadsheet should be able to recalculate when source data changes.
 
 ## Common Workflow
-1. **Choose tool**: pandas for data, openpyxl for formulas/formatting
+1. **Choose tool**: SheetJS (`require('xlsx')`) — see "Important Requirements" above. The
+   pandas/openpyxl steps below are kept for reference but cannot run in this environment.
 2. **Create/Load**: Create new workbook or load existing file
 3. **Modify**: Add/edit data, formulas, and formatting
 4. **Save**: Write to file
-5. **Recalculate formulas (MANDATORY IF USING FORMULAS)**: Use the recalc.py script
-   ```bash
-   python recalc.py output.xlsx
-   ```
+5. **Recalculate formulas**: Not possible here — `recalc.py` needs LibreOffice, which is
+   absent. Prefer literal values (see "Important Requirements"), otherwise tell the user
+   the workbook must be opened in Excel to compute the cached results.
 6. **Verify and fix any errors**: 
-   - The script returns JSON with error details
-   - If `status` is `errors_found`, check `error_summary` for specific error types and locations
-   - Fix the identified errors and recalculate again
-   - Common errors to fix:
+   - Read the saved file back with `XLSX.readFile(...)` and check the cells you wrote
+   - Fix anything that does not round-trip, then verify again
+   - Common errors to watch for:
      - `#REF!`: Invalid cell references
      - `#DIV/0!`: Division by zero
      - `#VALUE!`: Wrong data type in formula
@@ -204,6 +229,13 @@ wb.save('modified.xlsx')
 
 ## Recalculating formulas
 
+**Not possible in this environment.** `recalc.py` drives LibreOffice through `soffice`,
+which is not installed and cannot be installed, so this section is a dead end — do not run
+it or look for a workaround. Write literal values instead of formulas whenever you can, and
+otherwise tell the user the workbook must be opened in Excel to compute the cached values.
+
+Kept for environments that do bundle LibreOffice:
+
 Excel files created or modified by openpyxl contain formulas as strings but not calculated values. Use the provided `recalc.py` script to recalculate formulas:
 
 ```bash
@@ -263,6 +295,8 @@ The script returns JSON with error details:
 ## Best Practices
 
 ### Library Selection
+These are the Python options the original guide assumes — **none of them run in this
+environment**, use SheetJS instead (see "Important Requirements"):
 - **pandas**: Best for data analysis, bulk operations, and simple data export
 - **openpyxl**: Best for complex formatting, formulas, and Excel-specific features
 

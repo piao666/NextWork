@@ -11,11 +11,33 @@ let storeInstance: SqliteStore | null = null;
 /**
  * Read testMode from store and cache it.
  * Call once at startup and again whenever app_config changes.
+ *
+ * Production builds additionally normalize the persisted flag back to false:
+ * a leftover testMode (written by an older build, or carried over from a test
+ * home) is what drags a production install onto the test backends in the first
+ * place — and once the update source follows it, the app auto-upgrades itself
+ * to the test package and no amount of reinstalling fixes it (2026-10-12 field
+ * case). `isTestModeEnabled()` already ignores the flag on prod; writing it back
+ * also keeps the settings toggle locked and stops a downgrade or a home
+ * migration from resurrecting it.
  */
 export function refreshEndpointsTestMode(store: SqliteStore): void {
   storeInstance = store;
   const appConfig = store.get<any>('app_config');
   cachedTestMode = appConfig?.app?.testMode === true;
+
+  if (APP_PROFILE === 'prod' && cachedTestMode) {
+    try {
+      store.set('app_config', {
+        ...appConfig,
+        app: { ...appConfig.app, testMode: false },
+      });
+      cachedTestMode = false;
+      console.warn('[Endpoints] Production profile reset a persisted testMode to false.');
+    } catch (error) {
+      console.error('[Endpoints] Failed to reset the persisted testMode:', error);
+    }
+  }
 }
 
 export const getExplicitApiEnv = () => {
@@ -27,13 +49,23 @@ export const getExplicitApiEnv = () => {
 
 /**
  * Whether the app is in test mode.
- * NEXTWORK_API_ENV wins when provided. Persisted testMode is kept as a legacy
- * fallback for existing installs and manual settings.
+ * NEXTWORK_API_ENV wins when provided. Production builds (APP_PROFILE==='prod')
+ * ignore the persisted testMode outright; every other profile keeps it as a
+ * legacy fallback for existing installs and manual settings.
  */
 export const isTestModeEnabled = (): boolean => {
   const explicitApiEnv = getExplicitApiEnv();
   if (explicitApiEnv) {
     return explicitApiEnv === 'test';
+  }
+
+  // 生产包不吃持久化的 testMode。一份本地残留（老版本写下的，或从测试 home
+  // 带过来的）会把整个生产包拽到测试域名——更新源也在其中，于是"检查更新"
+  // 从测试服务器拉回测试包并自动装上，此后删缓存、卸载重装都解不开，只有
+  // 升级才能跳出（2026-10-12 客户现场）。这里与 isEnterpriseAuthTestMode()
+  // 的保护对齐；dev / dev-prod / test 三种 profile 行为不变。
+  if (APP_PROFILE === 'prod') {
+    return false;
   }
 
   return cachedTestMode ?? !app.isPackaged;

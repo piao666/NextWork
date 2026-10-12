@@ -716,13 +716,13 @@ test('resolveOpenClawRuntimeErrorMessage restores recent quota error hidden by O
   });
 
   expect(resolveOpenClawRuntimeErrorMessage('LLM request failed.')).toContain(
-    '积分额度已用完',
+    '当前余额不足',
   );
   expect(consumeRecentOpenClawTokenProxyQuotaError()).toBeNull();
 });
 
 test('resolveOpenClawRuntimeErrorMessage classifies raw LobsterAI quota errors', () => {
-  expect(resolveOpenClawRuntimeErrorMessage('本月积分已用完')).toContain('积分额度已用完');
+  expect(resolveOpenClawRuntimeErrorMessage('本月积分已用完')).toContain('当前余额不足');
 });
 
 // 2026-10-08：「欠费优先于模型不可用」，口径与定时任务侧
@@ -6329,8 +6329,10 @@ test('chat error can consume quota signal after lifecycle error schedules fallba
 
     const persistedError = session.messages.find((message) => message.type === 'system');
     expect(session.status).toBe('error');
-    expect(errorSpy).toHaveBeenCalledWith(session.id, expect.stringContaining('积分额度已用完'));
-    expect(persistedError?.content).toContain('立即升级/充值');
+    expect(errorSpy).toHaveBeenCalledWith(session.id, expect.stringContaining('当前余额不足'));
+    // 2026-10-12 起文案统一成企业版余额不足，不再带升级/充值链接
+    //（企业员工的余额由管理员充值，用户手上没有充值入口）。
+    expect(persistedError?.content).toContain('当前余额不足');
     expect(abortRequest).not.toHaveBeenCalled();
     expect(consumeRecentOpenClawTokenProxyQuotaError()).toBeNull();
   } finally {
@@ -7398,15 +7400,18 @@ test('finished isolated cron event syncs the stable scheduled-task conversation'
 
 // 2026-10-10 客户诊断包 b5cf3031：操作者在界面上把定时任务停用了，引擎中止在跑的
 // 那一轮并给出 `Cron job disabled by operator.`。旧行为把它归成「模型请求失败。可以
-// 点『重试』把这条消息再发一次」落进会话 —— 可用户刚亲手点的停用开关，模型没事，
-// 「重试」也没有对象。现在要的是**静默结算**：不落错误消息、不置 error。
+// 点『重试』把这条消息再发一次」落进会话。当天改成静默结算（不落错误消息、不置
+// error）；2026-10-12 用户又把它**收回来** —— 静默之后对话记录里一点痕迹都没有，
+// 而定时任务详情页 / 运行历史写着「任务已暂停，正在执行的本次运行已取消。」，
+// 同一个事件两边对不上。现在与其它 cron 失败完全同路：置 error + 落错误消息，
+// 只是文案由 ERROR_RULES 给出（与详情页同句）。
 //
 // payload 刻意用真实形态：isolated 任务的 finish 事件里没有 job.sessionKey，引擎只给
 // jobId —— extractCronRunSessionKey 据此**重建**出 `agent:main:cron:<jobId>`（不带
 // run），而同一 job 在 agent 事件流里的写法是带 run 的
 // `agent:main:cron:<jobId>:run:<runId>`（客户端 turn 的 sessionKey 就是这一种）。
 // 两种写法都必须能对上，判据靠 cacheKey。
-test('cron finished: a job the operator disabled is settled silently, not reported', () => {
+test('cron finished: a job the operator disabled is reported like any other failure', () => {
   const { session, store } = createReconcileStore([], { sessionId: 'cron-session-1' });
   session.status = 'running';
   const adapter = new OpenClawRuntimeAdapter(store, {});
@@ -7433,8 +7438,12 @@ test('cron finished: a job the operator disabled is settled silently, not report
     },
   });
 
-  expect(session.messages.filter((message) => message.type === 'system')).toHaveLength(0);
-  expect(session.status).toBe('idle');
+  const systemMessages = session.messages.filter((message) => message.type === 'system');
+  expect(systemMessages).toHaveLength(1);
+  // 与定时任务详情页 / 运行历史同一句话 —— 这是这次改动的全部要点。
+  expect(systemMessages[0].content).toBe('任务已暂停，正在执行的本次运行已取消。');
+  expect(systemMessages[0].metadata?.error).toBe('任务已暂停，正在执行的本次运行已取消。');
+  expect(session.status).toBe('error');
   // 两种写法对上了，这一轮的 turn 也就收掉了。
   expect(adapter.activeTurns.has(session.id)).toBe(false);
 });

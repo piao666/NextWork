@@ -154,14 +154,17 @@ browserCredentialApprovalHeader: '保存的登录信息',
 
     // Cowork error messages (shared with renderer via classifyErrorKey)
     coworkErrorAuthInvalid: 'API 密钥无效或已过期，请检查配置。',
-    coworkErrorLobsterAILoginExpired: '登录状态已过期，请重新登录后继续使用 LobsterAI 套餐模型。',
+    coworkErrorLobsterAILoginExpired: '登录状态已过期，请重新登录后继续使用 LobsterAI 平台模型。',
     coworkErrorOAuthInvalid: 'OAuth 授权已失效或权限不足，请重新授权后重试。',
     coworkErrorModelAccessDenied: '当前账号无权访问该模型，请切换模型或检查服务商账号权限。',
     coworkErrorModelUnavailable: '当前模型已不可用，请重新选择',
-    coworkErrorQuotaExhausted:
-      '积分额度已用完，请升级套餐后继续使用。[立即升级/充值](https://lobsterai.youdao.com/portal#/pricing)',
-    coworkErrorFreeQuotaExhausted:
-      '积分额度已用完，请升级套餐后继续使用。[立即升级/充值](https://lobsterai.youdao.com/portal#/pricing)',
+    // 「余额用完」只有一种说法（2026-10-12 用户拍板）。原先的
+    // 「积分额度已用完，请升级套餐后继续使用。[立即升级/充值]…」有两个问题：
+    // 产品里没有「积分」这个概念；带充值链接，而企业员工的余额由管理员充值。
+    // 现在与下面的 coworkErrorEnterpriseInsufficientBalance 同句 —— 对话页、
+    // IM 回执、定时任务运行历史三处说的是同一句话。
+    coworkErrorQuotaExhausted: '当前余额不足，请企业管理员充值后继续使用',
+    coworkErrorFreeQuotaExhausted: '当前余额不足，请企业管理员充值后继续使用',
     coworkErrorInsufficientBalance: 'API 余额不足，请充值后重试。',
     // 引擎把套餐 provider 的接入凭证熔断了（不是余额问题）。2026-10-10 诊断包
     // c4de398a：账上有 54,435.71 却被告知「当前余额不足」，真因是引擎那句
@@ -182,10 +185,23 @@ browserCredentialApprovalHeader: '保存的登录信息',
       '企业成员周期额度已用完，请联系企业管理员提升额度或等待下个周期重置。',
     coworkErrorEnterprisePoolExhausted:
       '企业共享额度已用完，请联系企业管理员充值后继续使用。',
+    // 不再说「积分包」（2026-10-12 用户拍板：报错里一律不出现「积分」，产品里
+    // 用户看得见的额度就叫额度）。语义照旧是过期而不是余额不足 —— 这条要靠管理员
+    // **续期**，并进「请充值」那句反而把人领到错路上。
     coworkErrorEnterpriseCreditBatchesExpired:
-      '企业积分包已过期，请联系企业管理员续期后继续使用。',
+      '企业额度已过期，请联系企业管理员续期后继续使用。',
     coworkErrorImageAttachmentTooLarge: '图片过大，超出当前模型可接收的范围。请压缩图片后再发送。',
     coworkErrorInputTooLong: '输入内容过长，超出模型上下文限制。',
+    // 会话上下文溢出、自动整理（auto-compaction）也救不回来。判据与现场见
+    // common/coworkErrorClassify.ts 的 CoworkErrorI18nKey.ContextOverflow
+    //（2026-10-12 诊断包 698a3a45）。
+    //
+    // ⚠️ 这一条**必须与 renderer 侧逐字相同**（同上 coworkErrorModelRequestFailed
+    // 那段注释的理由）：它经由 resolveOpenClawRuntimeError 落库成会话里的 system
+    // 消息，同时错误条又会用 renderer 的文案渲染一遍 —— 不一致时同一次失败会在
+    // 两个位置说成两句话。上面 InputTooLong 那种纯提示型的短文案不适用这个约束。
+    coworkErrorContextOverflow:
+      '当前对话内容已超出模型可处理的上下文，自动整理也没能继续。请新建对话重新开始，原对话记录仍会保留。',
     coworkErrorMessageTooLarge:
       '本次消息过大，请减少附件、压缩图片或拆分提交。（单次整体需小于 30MB）',
     coworkErrorImageInputNotSupported: '当前模型不支持读图，请切换到支持图像输入的模型后再试。',
@@ -218,8 +234,8 @@ browserCredentialApprovalHeader: '保存的登录信息',
     coworkErrorServerError: '服务端出现错误，请稍后重试。',
     coworkErrorEngineNotReady: 'AI 引擎正在启动中，请稍等几秒后重试。',
     coworkErrorAgentMissing: '这个数字员工已被删除，对话无法继续。请在左侧新建对话再试。',
-    serverModelMetadataUnavailable: '套餐模型信息暂不可用，请刷新后重试。',
-    serverModelRuntimeProfileUnsupported: '该套餐模型的任务兼容配置不受当前版本支持。',
+    serverModelMetadataUnavailable: '平台模型信息暂不可用，请刷新后重试。',
+    serverModelRuntimeProfileUnsupported: '该平台模型的任务兼容配置不受当前版本支持。',
     serverModelToolCallingUnavailable: '该模型尚未开放任务工具调用。',
     serverModelAgenticNotReady: '该模型正在进行任务能力验证，请稍后再试。',
     coworkErrorModelStreamEmptySseData:
@@ -241,14 +257,24 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // 这不是模型配置问题，用户该做的只是回复「继续」或把问题重发。
     coworkErrorModelNoVisibleReply: '模型这一轮没有生成回复（思考已完成，但没有输出内容）。可以直接回复「继续」，或把问题重新发一次。',
     coworkErrorCronRunInterruptedByRestart: '应用重启导致这次任务被中断，没有产生结果。重新运行一次即可。',
-    // 兜底文案：cron 路径上不渲染（markCronSessionFinished 认出这个 key 后静默结算，
-    // 用户主动停的任务不该弹错误条），这里只是防止同一次失败从别的出口透出。
-    coworkErrorCronRunDisabledByOperator: '任务已被停用，本轮运行已中止。',
+    // 操作者把任务停用/暂停，正在跑的那一轮被引擎中止（引擎原文
+    // `Cron job disabled by operator.`）。2026-10-12 起这条**会**落进会话并点亮
+    // 错误条（此前是静默结算，用户拍板收回；见 openclawRuntimeAdapter 的
+    // markCronSessionFinished）。文案与定时任务详情页 / 运行历史一字不差 —— 同一
+    // 个事件在界面上只有一种说法（renderer 侧同 key 的兄弟条目
+    // scheduledTasksRunCancelledJobPaused 与它同句）。
+    coworkErrorCronRunDisabledByOperator: '任务已暂停，正在执行的本次运行已取消。',
+    // 操作者把任务删了 / 直接取消了某次运行，正在跑的那一轮被引擎中止（引擎原文
+    // `Cron job removed by operator.` 或 `Cancelled by operator.`，见
+    // CoworkErrorI18nKey.CronRunCancelledByOperator）。与上一条分开是**刻意的**：
+    // 暂停说的是「任务没了这一轮」，这条说的是「这一轮被取消」，定时任务运行历史
+    // 也是两句（scheduledTasksRunCancelled）。这里与那句一字不差。
+    coworkErrorCronRunCancelledByOperator: '本次运行已取消。',
     coworkErrorToolLoopBlocked: '模型重复调用了同一工具，任务已停止以避免无效循环。请重试或换一种说法。',
     // 输出长度上限（stopReason=length）从「未完成」兜底里拆出来单独成条：兜底文案只说
     // 「没有产出」，用户不知道该做什么。两条按**能否调到设置**分叉，判定见
     // resolveOpenClawOutputLimitErrorMessage —— 只有用户自配的 provider 才有
-    // 「最大输出 Token」这一项，套餐模型（LobsterAIPlan）没有，所以那条不能提设置。
+    // 「最大输出 Token」这一项，平台模型（LobsterAIPlan）没有，所以那条不能提设置。
     //
     // 2026-10-10 措辞定稿（当天来回改过三轮，别再往口语化上改）：
     //   ① **书面、精简**。用户原话「不要口语化」「不要说一些奇怪的话」——
@@ -676,14 +702,12 @@ browserCredentialApprovalHeader: 'Saved login',
     // Cowork error messages
     coworkErrorAuthInvalid: 'Invalid or expired API key. Please check your configuration.',
     coworkErrorLobsterAILoginExpired:
-      'Your login session has expired. Sign in again to continue using LobsterAI plan models.',
+      'Your login session has expired. Sign in again to continue using LobsterAI platform models.',
     coworkErrorOAuthInvalid: 'OAuth authorization is invalid or missing required access. Re-authenticate and try again.',
     coworkErrorModelAccessDenied: 'This account is not allowed to access the selected model. Switch models or check provider account permissions.',
     coworkErrorModelUnavailable: 'Model unavailable. Please select another',
-    coworkErrorQuotaExhausted:
-      'Your credits have been used up. Upgrade your plan to continue.\n\n[Upgrade or recharge](https://lobsterai.youdao.com/portal#/pricing)',
-    coworkErrorFreeQuotaExhausted:
-      'Your credits have been used up. Upgrade your plan to continue.\n\n[Upgrade or recharge](https://lobsterai.youdao.com/portal#/pricing)',
+    coworkErrorQuotaExhausted: 'Insufficient balance. Ask your enterprise administrator to recharge and try again.',
+    coworkErrorFreeQuotaExhausted: 'Insufficient balance. Ask your enterprise administrator to recharge and try again.',
     coworkErrorInsufficientBalance: 'Insufficient API balance. Please top up and try again.',
     // Upstream cooled down this model's access credential — NOT a balance problem.
     // See CoworkErrorI18nKey.ProviderCooldown in common/coworkErrorClassify.ts
@@ -701,11 +725,16 @@ browserCredentialApprovalHeader: 'Saved login',
       'Your member quota for this cycle has been used up. Ask your enterprise admin to raise the quota, or wait for the next cycle.',
     coworkErrorEnterprisePoolExhausted:
       'The enterprise shared quota has been used up. Ask your enterprise admin to top up to continue.',
+    // Not "credit batches": the product never shows users a credit concept.
     coworkErrorEnterpriseCreditBatchesExpired:
-      'The enterprise credit batches have expired. Ask your enterprise admin to renew them.',
+      'The enterprise quota has expired. Ask your enterprise admin to renew it.',
     coworkErrorImageAttachmentTooLarge:
       'The image is too large for the current model. Compress it and try again.',
     coworkErrorInputTooLong: 'Input too long, exceeding model context limit.',
+    // Must match the renderer verbatim — see the zh entry above and
+    // CoworkErrorI18nKey.ContextOverflow.
+    coworkErrorContextOverflow:
+      'This conversation has outgrown the model\'s context window, and automatic tidy-up could not recover it. Start a new chat to continue — this conversation will be preserved.',
     coworkErrorMessageTooLarge:
       'This message is too large. Reduce attachments, compress images, or split it up. (Keep each message under about 30 MB.)',
     coworkErrorImageInputNotSupported:
@@ -741,9 +770,9 @@ browserCredentialApprovalHeader: 'Saved login',
     coworkErrorAgentMissing:
       'This digital employee has been deleted, so this conversation cannot continue. Start a new conversation from the sidebar.',
     serverModelMetadataUnavailable:
-      'Package model information is temporarily unavailable. Refresh and try again.',
+      'Platform model information is temporarily unavailable. Refresh and try again.',
     serverModelRuntimeProfileUnsupported:
-      'This package model task profile is not supported by the current version.',
+      'This platform model task profile is not supported by the current version.',
     serverModelToolCallingUnavailable:
       'Agent tool calling is not enabled for this model yet.',
     serverModelAgenticNotReady:

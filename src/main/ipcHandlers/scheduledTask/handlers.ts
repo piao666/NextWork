@@ -3,9 +3,15 @@ import { ipcMain } from 'electron';
 import {
   classifyErrorKey,
   CoworkErrorI18nKey,
+  isLobsterAIQuotaExhaustedError,
   isUpstreamContentInspectionError,
+  looksLikeLocalizedErrorCopy,
 } from '../../../common/coworkErrorClassify';
-import { peekRecentOpenClawTokenProxyContentInspectionError } from '../../libs/openclawTokenProxy';
+import {
+  peekRecentOpenClawTokenProxyContentInspectionError,
+  peekRecentOpenClawTokenProxyQuotaError,
+} from '../../libs/openclawTokenProxy';
+import { peekQuotaExhaustionEvidence } from '../../libs/quotaExhaustionEvidence';
 import {
   DeliveryMode as STDeliveryMode,
   IpcChannel as ScheduledTaskIpc,
@@ -83,6 +89,92 @@ const annotateRunsWithContentInspection = <T extends { error?: string | null }>(
     const rejected = peekRecentOpenClawTokenProxyContentInspectionError();
     if (!rejected) return run;
     return { ...run, error: `${raw} (${rejected.message})` };
+  });
+};
+
+/**
+ * 把「上游因额度不足拒了请求」这条证据补到 cron 的报错上
+ *（run 的 `error`、任务级 `state.lastError` 都走它）。
+ *
+ * 与上面那条 content inspection 是同一个套路、同一个理由，只是换了证据：
+ * 引擎记在 cron run 上的 error 是**它自己 failover 层的结论**，欠费时它只说
+ * `LLM request failed.`（上游那句 `403 用户额度不足, 剩余额度: ¥0.000000` 一个字
+ * 都没带过来）。渲染层拿这句一问三不知的模板只能归类成「模型请求失败。可以点
+ * 「重试」把这条消息再发一次…」——**重试必然再撞同一堵墙**，真正该做的是让管理员
+ * 充值。2026-10-12 用户反馈正是此形：账号余额用完，定时任务详情页的运行历史里
+ * 几条失败全写着「模型请求失败」，同一时刻会话里说的却是余额不足。
+ *
+ * 唯一见过上游原文的是同进程的 token proxy，所以只有这一层能翻案。
+ *
+ * ⚠️ 只**追加**判词，绝不把 error 换成友好文案：渲染层的「技术详情」靠
+ * `原文 !== 友好文案` 决定要不要展开原文（resolveScheduledTaskErrorDetail），
+ * 换成文案等于把原文吞了。追加后原文更完整（多了上游原话），技术详情里能看到
+ * 真正的原因。
+ *
+ * 判据四重收窄，避免把「真的模型失败」误报成欠费：
+ *   1. 这条 error 得是**引擎说不出原因**的那种兜底 —— 引擎但凡给出具体原因
+ *      （网络 / 限流 / 模型不允许 / schema 不符…），都轮不到欠费来解释；
+ *   2. error 里还没有欠费证据（有就说明别处已经带上了，不重复追加）；
+ *   3. 同进程的 token proxy 在 TTL 内确实收到过上游的欠费原文（瞬时型），
+ *      或服务端最近下发的平台模型清单是空的（状态型：额度耗尽服务端就不下发
+ *      模型目录，此时引擎连一次请求都发不出去，proxy 那条证据赶不上）；
+ *   4. 追加后的文本必定命中渲染层的余额规则 —— 上游原话本身带「额度不足」，
+ *      状态型那条由我们自己把话说明白。
+ */
+const UNINFORMATIVE_RUN_ERROR_KEYS: ReadonlySet<string> = new Set([
+  // 引擎的通用 LLM 失败模板（ERROR_RULES 表尾那族）。
+  CoworkErrorI18nKey.ModelRequestFailed,
+  // 「模型想完了但一个字没吐出来」—— 引擎同样给不出原因，是不是欠费只有证据知道。
+  CoworkErrorI18nKey.ModelNoVisibleReply,
+  // 未分类的兜底（渲染层那句「任务执行出错。可以点「重试」…」）。
+  'coworkErrorUnknown',
+]);
+
+/** 平台模型清单为空时的判词 —— 见本函数注释第 3 条。 */
+const EMPTY_PLAN_CATALOG_QUOTA_NOTICE =
+  '账号余额不足：服务端已不再下发任何平台模型';
+
+const annotateErrorWithQuotaExhaustion = (raw: string): string | null => {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  // 已经带了欠费证据：不重复追加。
+  if (isLobsterAIQuotaExhaustedError(trimmed)) return null;
+
+  const key = classifyErrorKey(trimmed);
+  const isUninformative = key === null
+    // 未分类也可能是引擎自己写的中文友好文案（那种有信息量，别动它）。
+    ? !looksLikeLocalizedErrorCopy(trimmed)
+    : UNINFORMATIVE_RUN_ERROR_KEYS.has(key);
+  if (!isUninformative) return null;
+
+  const proxyEvidence = peekRecentOpenClawTokenProxyQuotaError();
+  if (proxyEvidence) {
+    // 上游原话原样追加，技术详情里能看到真正被拒的原因。
+    return `${trimmed} (${proxyEvidence.message})`;
+  }
+  if (peekQuotaExhaustionEvidence()) {
+    return `${trimmed} (${EMPTY_PLAN_CATALOG_QUOTA_NOTICE})`;
+  }
+  return null;
+};
+
+const annotateRunsWithQuotaExhaustion = <T extends { error?: string | null }>(runs: T[]): T[] => {
+  return runs.map((run) => {
+    const raw = typeof run.error === 'string' ? run.error : '';
+    const annotated = annotateErrorWithQuotaExhaustion(raw);
+    return annotated ? { ...run, error: annotated } : run;
+  });
+};
+
+/** 任务级 `state.lastError` —— 详情页顶部那块红色失败原因走的是它。 */
+const annotateTasksWithQuotaExhaustion = (tasks: ScheduledTask[]): ScheduledTask[] => {
+  return tasks.map((task) => {
+    const lastError = task.state?.lastError;
+    const annotated = typeof lastError === 'string'
+      ? annotateErrorWithQuotaExhaustion(lastError)
+      : null;
+    if (!annotated) return task;
+    return { ...task, state: { ...task.state, lastError: annotated } };
   });
 };
 
@@ -649,10 +741,10 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
         } catch (error) {
           console.warn('[ScheduledTask] failed to read the task list snapshot:', error);
         }
-        return { success: true, ready: false, tasks: snapshot };
+        return { success: true, ready: false, tasks: annotateTasksWithQuotaExhaustion(snapshot) };
       }
       const tasks = await getCronJobService().listJobs();
-      return { success: true, ready: true, tasks };
+      return { success: true, ready: true, tasks: annotateTasksWithQuotaExhaustion(tasks) };
     } catch (error) {
       return {
         success: false,
@@ -664,7 +756,7 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
   ipcMain.handle(ScheduledTaskIpc.Get, async (_event, id: string) => {
     try {
       const task = await getCronJobService().getJob(id);
-      return { success: true, task };
+      return { success: true, task: task ? annotateTasksWithQuotaExhaustion([task])[0] : task };
     } catch (error) {
       return {
         success: false,
@@ -795,8 +887,10 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
           console.debug('[ScheduledTask] list job run history deferred; gateway is not ready.');
           return { success: true, ready: false, runs: [] };
         }
-        const runs = annotateRunsWithContentInspection(
-          await getCronJobService().listRuns(taskId, limit, offset, filter),
+        const runs = annotateRunsWithQuotaExhaustion(
+          annotateRunsWithContentInspection(
+            await getCronJobService().listRuns(taskId, limit, offset, filter),
+          ),
         );
         console.debug('[ScheduledTask] list job run history result:', JSON.stringify({
           taskId,
@@ -851,8 +945,10 @@ export function registerScheduledTaskHandlers(deps: ScheduledTaskHandlerDeps): v
           console.debug('[ScheduledTask] list all run history deferred; gateway is not ready.');
           return { success: true, ready: false, runs: [] };
         }
-        const runs = annotateRunsWithContentInspection(
-          await getCronJobService().listAllRuns(limit, offset, filter),
+        const runs = annotateRunsWithQuotaExhaustion(
+          annotateRunsWithContentInspection(
+            await getCronJobService().listAllRuns(limit, offset, filter),
+          ),
         );
         console.debug('[ScheduledTask] list all run history result:', JSON.stringify({
           limit,

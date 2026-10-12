@@ -63,6 +63,11 @@ import { localizeEngineFallbackAssistantText } from '../../services/coworkErrorD
 import { i18nService } from '../../services/i18n';
 import { getInstalledKitSkillIds } from '../../services/kitCapability';
 import { readLocalServiceProjectDirectoryCandidate } from '../../services/localServiceProjectDirectoryCache';
+import {
+  type OutputLimitPromptResolution,
+  readOutputLimitPromptResolutions,
+  writeOutputLimitPromptResolution,
+} from '../../services/outputLimitPromptPreference';
 import { RootState } from '../../store';
 import {
   selectCoworkConfig,
@@ -394,6 +399,57 @@ const findLatestProposedPlan = (messages: CoworkMessage[]): LatestProposedPlan |
     };
   }
   return null;
+};
+
+/** 小结里每条素材的截断长度。 */
+const HANDOFF_SUMMARY_CLIP = 160;
+
+/** 压成一行再截断 —— 原文里的换行会把小结撑成一大块，看着就不像「一句概括」。 */
+const clipForHandoffSummary = (text: string): string => {
+  const flattened = text.replace(/\s+/g, ' ').trim();
+  return flattened.length > HANDOFF_SUMMARY_CLIP
+    ? `${flattened.slice(0, HANDOFF_SUMMARY_CLIP)}…`
+    : flattened;
+};
+
+/**
+ * 「新建对话」之后摆在新对话里的那段小结：把上一段对话的落点摘出来，再问一句要不要
+ * 接着做。
+ *
+ * 新对话是**空的** —— capsule-only 交接只搬连续性胶囊、不搬转录，用户切过去如果只见
+ * 一片空白，还得自己回忆「刚才做到哪了、接下来要干什么」。这条小结就是替他回忆那一下
+ *（2026-10-12 用户要求：「开新对话的时候要给用户发一个概括的信息，问是否继续」）。
+ *
+ * 取材只取尾部两条：最后一条用户消息（最近的诉求）与最后一条有正文的 assistant 消息
+ *（做到哪了）。**必须截断** —— 这个会话走到这里本来就是因为内容太长，原样搬过去只会
+ * 把新对话也顶穿，那就白开这个新对话了。
+ */
+const buildOutputLimitHandoffSummary = (messages?: readonly CoworkMessage[] | null): string => {
+  const list = messages ?? [];
+  const findLast = (predicate: (message: CoworkMessage) => boolean): CoworkMessage | null => {
+    for (let index = list.length - 1; index >= 0; index -= 1) {
+      if (predicate(list[index])) return list[index];
+    }
+    return null;
+  };
+  const lastRequest = findLast(message => message.type === 'user' && Boolean(message.content?.trim()));
+  // 门槛 10 个字不是随手取的：转录尾部常常挂着「用户」「好的」这类两个字的消息
+  //（标题行、被拆碎的片段），摘进去会变成「我已经做到的：用户」，比不写还难看。
+  const lastWork = findLast(
+    message => message.type === 'assistant'
+      && !message.metadata?.errorDetail
+      && (message.content?.trim().length ?? 0) >= 10,
+  );
+
+  const lines = [i18nService.t('coworkHandoffSummaryIntro'), ''];
+  if (lastRequest) {
+    lines.push(`- ${i18nService.t('coworkHandoffSummaryLastRequest')}${clipForHandoffSummary(lastRequest.content)}`);
+  }
+  if (lastWork) {
+    lines.push(`- ${i18nService.t('coworkHandoffSummaryLastWork')}${clipForHandoffSummary(lastWork.content)}`);
+  }
+  lines.push('', i18nService.t('coworkHandoffSummaryAsk'));
+  return lines.join('\n');
 };
 
 type RailItem = {
@@ -4987,10 +5043,59 @@ if (isAgentBrowserPreviewTabOpen) {
   //（2026-09-28 用户要求：重试过程不属于对话状态，要干净）。
   // 只增不减：重试可能连点多次、每次的组不一样，旧的也该一直藏着。
   const [dismissedErrorGroupIds, setDismissedErrorGroupIds] = useState<readonly string[]>([]);
+  // 「上下文写满」那张提问卡片已经处理过的记录（点过 ❌ 或「新建对话」）。
+  // 组件内那两个 dismissed* state 是内存态、换会话即清零，单靠它们的话，用户处理完
+  // 卡片、从侧边栏点回这个会话，卡片会原样复活（2026-10-12 用户反馈）。所以这份记录
+  // 落 localStorage、按会话分表，换会话时重新读回来（见下面那个 effect）。
+  //
+  // state 里连**会话 id** 一起存，不是为了省一次读，而是因为「新建对话」那条路是
+  // **先切走会话、再记账**的：那时组件已经在新会话上了，光看条目会把它错算到新会话
+  // 头上（见 recordOutputLimitResolution 的守卫）。
+  const [outputLimitResolutions, setOutputLimitResolutions] = useState<{
+    sessionId: string;
+    entries: readonly OutputLimitPromptResolution[];
+  }>({ sessionId: '', entries: [] });
+  /**
+   * 「这个会话还在超限里」的那份快照 —— 超限形态要**粘住**，不能被同一轮的后续失败顶掉。
+   *
+   * 「压缩并继续」是两步路：压缩成功之后原样再发一句「继续」，而那一轮**经常仍以失败
+   * 收场**（窗口刚压到临界、引擎状态还没缓过来）。那次失败落下来的错误消息与超限那条
+   * **形状不同** —— 它的 metadata 里没有 stopReason=length，于是
+   * `resolveOutputLimitPromptMode` 返回 null，卡片被「任务执行失败」错误条顶掉：
+   * 用户面前只剩一个「重试」按钮，他真正想要的那条「新建对话」出路反而消失了
+   *（2026-10-12 用户反馈：「我说开新对话，为啥要报错失败？不需要展示这块的报错啊」）。
+   *
+   * 所以只要**还没走出超限**（没续上、没开新对话、没点 ❌），形态就一直按超限算。
+   * 清掉它的只有四处，都在「用户真的走出了这个状态」的那一刻：
+   *   1. recordOutputLimitResolution（点了 ❌ / 开成了新对话）；
+   *   2. 换会话（这份记录本来就带着 sessionId，清掉更干净）；
+   *   3. 两条主出路真的续上了（onContinue 没返回 false）；
+   *   4. 用户自己发了新消息（handleSubmitPrompt）。
+   *
+   * 刻意**不**在「activeError 变 null」时清 —— beginErrorBarResend 收错误组时
+   * activeError 本来就会短暂变 null，那一刻清了，紧接着的失败就又冒错误条了，
+   * 正好把这条修复抵消掉。
+   */
+  const [stickyOutputLimit, setStickyOutputLimit] = useState<{
+    sessionId: string;
+    error: ActiveCoworkError;
+  } | null>(null);
   useEffect(() => {
     setDismissedErrorMessageId(null);
     setDismissedErrorGroupIds([]);
+    setStickyOutputLimit(null);
+    // 换会话时把「已处理的超限卡片」重新读回来 —— 这一步就是「切走再点回来不许复活」
+    // 的全部实现。读的是该会话自己那份记录，不会串到别的会话上。
+    setOutputLimitResolutions({
+      sessionId: currentSession?.id ?? '',
+      entries: currentSession?.id ? readOutputLimitPromptResolutions(currentSession.id) : [],
+    });
   }, [currentSession?.id]);
+  /** 已处理过的那几条超限错误 id —— activeError 见到它们就当没这条错误条。 */
+  const resolvedOutputLimitMessageIds = useMemo(
+    () => new Set(outputLimitResolutions.entries.map(resolution => resolution.messageId)),
+    [outputLimitResolutions],
+  );
   // 会话内模型切换落库失败的提示（CoworkPromptInput 上报）。**本地 UI 态，不进
   // 转录**：切换失败是「这次操作没成」，不是「这一轮任务挂了」，落一条 isError
   // 消息会污染对话流，还会被解析成「当前错误」等于凭空多一轮失败的对话。
@@ -5020,16 +5125,39 @@ if (isAgentBrowserPreviewTabOpen) {
     // 自身的标识，一个会话内不变，不会引起多余重算。
     const resolved = resolveActiveCoworkError(messages, { sessionId: currentSession?.id });
     if (resolved && resolved.messageId === dismissedErrorMessageId) return null;
+    // 已经处理过的超限错误（点过 ❌ 或「新建对话」）不再当活动错误 —— 这是「切换会话
+    // 再点回来，卡片不许复活」的判据。与上面那条 dismissedErrorMessageId 分工不同：
+    // 那条是本次挂载期的乐观收起（重试失败要回滚），这条是跨会话切换的持久记录。
+    if (resolved && resolvedOutputLimitMessageIds.has(resolved.messageId)) return null;
     return resolved;
-  }, [currentSession?.id, dismissedErrorMessageId, messages]);
+  }, [currentSession?.id, dismissedErrorMessageId, messages, resolvedOutputLimitMessageIds]);
+  // 只要当前这条活动错误是超限形状，就把这次超限记下来 —— 后面同一轮的失败顶上来的
+  // 时候，靠这份快照把形态钉回去（判据与理由见 stickyOutputLimit 的说明）。
+  // 用**压制后**的 activeError 而不是原始 resolved：用户处置过的超限本来就不该再粘。
+  useEffect(() => {
+    const sessionId = currentSession?.id;
+    if (!sessionId || !activeError) return;
+    if (!resolveOutputLimitPromptMode(activeError)) return;
+    setStickyOutputLimit(previous => (
+      previous?.sessionId === sessionId && previous.error.messageId === activeError.messageId
+        ? previous
+        : { sessionId, error: activeError }
+    ));
+  }, [activeError, currentSession?.id]);
   // 对话流里要被错误条收掉的那些错误消息（尾部连着挂的一组，不止一条），查表用。
   // 除了当前错误条接管的那组，还包括点过重试、错误条已经收掉的那些组（见
   // dismissedErrorGroupIds）—— 重试期间对话里不该再挂着上一轮的报错卡片。
   const suppressedErrorIds = useMemo(() => {
     const ids = new Set(activeError?.suppressedMessageIds ?? []);
     for (const id of dismissedErrorGroupIds) ids.add(id);
+    // 已处理的超限错误：它被 resolvedOutputLimitMessageIds 压掉之后，activeError 就
+    // 不再是这组 id 的来源了，不在这里补回来的话，转录里那组报错卡片会冒回来
+    //（错误条没了、对话里却挂着报错，比不处理还乱）。
+    for (const resolution of outputLimitResolutions.entries) {
+      for (const id of resolution.suppressedMessageIds) ids.add(id);
+    }
     return ids;
-  }, [activeError, dismissedErrorGroupIds]);
+  }, [activeError, dismissedErrorGroupIds, outputLimitResolutions]);
 
   /**
    * 输出长度上限的两种形态**不走错误条**，改成在输入框槽位问用户一句
@@ -5037,15 +5165,41 @@ if (isAgentBrowserPreviewTabOpen) {
    * 是上下文交互提醒」；随后又对着截图定了呈现方式：「我们这块有设计稿啊……
    * agent 交互，替换 data-skin-prompt-input 这个部分的」）。
    *
+   * 2026-10-12 补**第三种形态**：引擎的自动整理没能腾出空间（`contextOverflow`，
+   * 诊断包 698a3a45）。它和那两个回答的是同一个问题 ——「这段对话装不下了，怎么办」，
+   * 所以并到同一个槽位、同一张卡片上（那时它在错误条上只挂得住一个点下去必然失败的
+   * 「重试」）。三种形态的来路与出路见 outputLimitPrompt.ts 的 resolveOutputLimitPromptMode。
+   *
    * 所以它复用**已有的提问卡片**（CoworkQuestionWizard：题面 + 选项 + 跳过/提交），
    * 而不是另造一张专用卡片 —— 超限要不要接着做，本质上就是一次问用户，那套交互
    * 早就做好了、设计稿也在。题意拼装见 outputLimitPrompt.ts，这里只做接线。
    *
-   * 判据全在 resolveOutputLimitPromptMode 里（含两种形态的先后次序），这里只留一句：
-   * 裁剪的是这两个形态的**呈现方式**，不是 resolveActiveCoworkError 的判定本身 ——
+   * 判据全在 resolveOutputLimitPromptMode 里（含三种形态的先后次序），这里只留一句：
+   * 裁剪的是这三个形态的**呈现方式**，不是 resolveActiveCoworkError 的判定本身 ——
    * 错误条该不该弹、标题怎么起，仍旧全归那边。
    */
-  const outputLimitPromptMode = resolveOutputLimitPromptMode(activeError);
+  const outputLimitPromptMode = useMemo(() => {
+    const live = resolveOutputLimitPromptMode(activeError);
+    if (live) return live;
+    // 当前这条错误不是超限形状，但这个会话**还在超限里**（主出路续写又失败了）——
+    // 按粘住的那份算：卡片留着、错误条被互斥逻辑挡在外面。理由见 stickyOutputLimit。
+    // activeError 为空时不粘：那时对话已经回到正常流，该收的都收掉了。
+    if (!activeError || !stickyOutputLimit || stickyOutputLimit.sessionId !== currentSession?.id) return null;
+    const allMessages = messages ?? [];
+    const stickyIndex = allMessages.findIndex(message => message.id === stickyOutputLimit.error.messageId);
+    // 那条超限错误消息已经不在转录里了（被压缩吞掉）—— 上下文整理过，超限已经走出。
+    if (stickyIndex < 0) return null;
+    // 它**之后**出现过正常 assistant 回复（有正文、没 errorDetail）= 这一轮真续上了，
+    // 后面再冒出来的错误就是**新问题**，得照常弹错误条，不能再粘着旧超限。
+    // 这是比「onContinue 有没有返回 false」硬得多的判据：请求发出去不等于成功了。
+    const recovered = allMessages
+      .slice(stickyIndex + 1)
+      .some(message => message.type === 'assistant'
+        && !message.metadata?.errorDetail
+        && Boolean((message.content ?? '').trim()));
+    if (recovered) return null;
+    return resolveOutputLimitPromptMode(stickyOutputLimit.error);
+  }, [activeError, currentSession?.id, messages, stickyOutputLimit]);
 
   /**
    * 喂给 CoworkQuestionWizard 的那份「提问」，由 renderer **自己合成**：引擎那侧没有
@@ -5300,17 +5454,81 @@ if (isAgentBrowserPreviewTabOpen) {
   ]);
 
   /**
-   * 提问卡片上的回答。两条出路：
+   * 记下「这条超限卡片已经处理过」：落 localStorage（跨会话切换、重启都不复活）+
+   * 同步进组件 state（本次挂载期立刻生效，不用等重读）。
+   *
+   * 用**点下去那一刻扣下的错误快照**，不用当下的 activeError —— 「新建对话」那条路
+   * 会先切走会话，回来时 activeError 早就是别的会话的了。
+   */
+  const recordOutputLimitResolution = useCallback((sessionId: string, error: ActiveCoworkError) => {
+    const resolution: OutputLimitPromptResolution = {
+      messageId: error.messageId,
+      suppressedMessageIds: [...error.suppressedMessageIds],
+    };
+    writeOutputLimitPromptResolution(sessionId, resolution);
+    // 用户已经处置过这次超限（点了 ❌ 或开成了新对话）—— 粘性记录到此为止。
+    setStickyOutputLimit(null);
+    setOutputLimitResolutions(previous => {
+      // 已经切走了（「新建对话」那条路）：内存这份是给当前视图用的，记的是别的会话
+      // 的事，塞进来就串味了。持久层已经写好，下次切回那个会话时 effect 会读回来。
+      if (previous.sessionId !== sessionId) return previous;
+      if (previous.entries.some(entry => entry.messageId === resolution.messageId)) return previous;
+      return { sessionId, entries: [...previous.entries, resolution] };
+    });
+  }, []);
+
+  /**
+   * 超限卡片上的「新建对话」：**真的建一个新会话**并切过去，而不是像以前那样只回首页。
+   *
+   * 走的是长会话「开新对话」那一套（coworkService.startHandoffSession → capsule-only
+   * fork），所以新会话带着源会话的连续性胶囊（当前目标 / 最近请求 / 决策 / 已完成 /
+   * 涉及文件 / 下一步）接着做，转录里不会堆一坨历史。
+   *
+   * 源会话**没压缩过**是这条路的常态（用户明确要求点 ❌ 不压缩，这条路同理），所以
+   * 胶囊桥的锚点在 store 侧补 —— 见 coworkStore.copyContinuityCapsuleToFork。
+   *
+   * fork 失败（源会话还在跑等）时不记账、也不收盘：用户没有做出有效选择，卡片得留着
+   * 让他稍后重试；forkSession 内部已经 toast 过了。
+   */
+  const handleOutputLimitNewChat = useCallback(async () => {
+    const sessionId = currentSession?.id;
+    const pendingError = activeError;
+    if (!sessionId || !pendingError) return;
+    const created = await coworkService.startHandoffSession(sessionId);
+    if (!created) return;
+    // 切到新会话之后才记账，记的是**源会话**的账：这样从侧边栏点回原会话，
+    // 卡片不会再冒出来。
+    recordOutputLimitResolution(sessionId, pendingError);
+    // 新对话落地前是**空的**（capsule-only 不搬转录），先摆一条小结 + 一句问话进去：
+    // 用户切过去就有东西可看、可回（2026-10-12 用户要求）。
+    //
+    // 走 appendDirectReply 而不是当场发一条用户消息：这条是**给用户看的小结**，
+    // 不该被引擎当成新指令去执行。它只在本地落库、不进引擎上下文 —— 新对话的上下文
+    // 由连续性胶囊负责，这里多塞一份反而会把刚腾出来的空间又占回去。
+    // 失败也不拦路：小结没写成，新对话本身仍然是好的。
+    await coworkService
+      .appendDirectReply(created.id, buildOutputLimitHandoffSummary(messages))
+      .catch(() => undefined);
+    // 上面那条只**写库**（main 侧就是 coworkStore.addMessage，不广播），界面不会自己
+    // 长出来 —— 重新载一次这个会话，小结才是可见的。失败照样不拦路：新对话本身还是好的。
+    await coworkService.loadSession(created.id).catch(() => undefined);
+  }, [activeError, currentSession?.id, messages, recordOutputLimitResolution]);
+
+  /**
+   * 提问卡片上的回答。三条出路：
    *
    * - **主出路**（整理后继续 / 直接继续）：就地开工，卡片交给 activeError 的自然变化
    *   收拾 —— 压缩成功会往会话里补一条系统消息，尾部那条错误不再算「最新」，activeError
    *   变 null，卡片自己消失；压不动则把卡片留着（用户还能改选「新建对话」）。
-   * - **「新建对话」**：回首页，原会话留在侧边栏。
+   *   `compactionFailed`（引擎的自动整理已经失败过一次）走的也是这条：手动整理与自动
+   *   整理不是同一个触发时机，再试一次有意义 —— 引擎那条原文自己就把 `/compact` 列为
+   *   出路之一。
+   * - **「新建对话」**：建一个带着胶囊上下文的新会话并切过去，原会话留在侧边栏。
+   * - **关掉卡片（右上角 ❌）**：这轮到此为止，什么都不做 —— 不压缩、不续写。
    *
-   * **跳过 / 关掉卡片走主出路**（2026-10-10 用户拍板：「他这块回头要是跳过就按照默认
-   * 继续的来」）—— 判据与理由都在 resolveOutputLimitChoice 里，这里不重复。
+   * 判据与理由都在 resolveOutputLimitChoice 里，这里不重复。
    *
-   * 两条路都 **await 到底再返回**：`onRespond` 的 Promise 只要没结，提问卡片自己就是
+   * 三条路都 **await 到底再返回**：`onRespond` 的 Promise 只要没结，提问卡片自己就是
    * 进行中态。压缩那段实测能跑 221 秒，没有这层反馈用户只会以为点空了。
    */
   const handleOutputLimitQuestionResponse = useCallback(
@@ -5318,16 +5536,36 @@ if (isAgentBrowserPreviewTabOpen) {
       const mode = outputLimitPromptMode;
       if (!mode) return false;
 
-      if (resolveOutputLimitChoice(result, mode) === 'newChat') {
-        onNewChat?.();
+      const choice = resolveOutputLimitChoice(result, mode);
+
+      // 关掉卡片：结束本轮。卡片靠这份记账消失（activeError 被压掉），而不是靠
+      // 会话被清空 —— 用户还在这个会话里，接着发消息就该接着这个会话走。
+      if (choice === 'dismiss') {
+        const sessionId = currentSession?.id;
+        if (sessionId && activeError) recordOutputLimitResolution(sessionId, activeError);
         return true;
       }
-      // 两个形态的处置不同：写满要先整理再接着做，没写完直接续。
-      if (mode === 'contextFull') await handleCompactAndContinue();
-      else await handleContinueAfterOutputLimit();
+
+      if (choice === 'newChat') {
+        await handleOutputLimitNewChat();
+        return true;
+      }
+
+      // 三个形态的处置：写满要先整理再接着做，自动整理失败过的再手动试一次整理
+      //（同一条路），没写完的直接续。
+      if (mode === 'replyTruncated') await handleContinueAfterOutputLimit();
+      else await handleCompactAndContinue();
       return true;
     },
-    [handleCompactAndContinue, handleContinueAfterOutputLimit, onNewChat, outputLimitPromptMode],
+    [
+      activeError,
+      currentSession?.id,
+      handleCompactAndContinue,
+      handleContinueAfterOutputLimit,
+      handleOutputLimitNewChat,
+      outputLimitPromptMode,
+      recordOutputLimitResolution,
+    ],
   );
 
   /**
@@ -5361,6 +5599,8 @@ if (isAgentBrowserPreviewTabOpen) {
   const handleSubmitPrompt = useCallback(
     (...args: Parameters<typeof onContinue>): ReturnType<typeof onContinue> => {
       setModelSwitchFailed(false);
+      // 用户自己发了新消息 = 这一轮重新开张，超限粘性到此为止（见 stickyOutputLimit）。
+      setStickyOutputLimit(null);
       clearScrollToBottomSettleTimers();
       if (navigatingTimerRef.current) {
         clearTimeout(navigatingTimerRef.current);
@@ -6728,7 +6968,7 @@ if (isAgentBrowserPreviewTabOpen) {
               那次操作的结果，旧错误还在的话切换成功后就露回来了。这条不带重试：
               没有可重发的上一条消息，重试按钮只会误导。
 
-              输出长度上限的两种形态**不在这里**：它们改到下面那个交互槽位去问了
+              「这段对话装不下」的三种形态**不在这里**：它们改到下面那个交互槽位去问了
               （见 outputLimitQuestionPermission）。所以只要 outputLimitPromptMode 非空，
               就算 activeError 还挂着也不出错误条 —— 它不是报错。 */}
           {modelSwitchFailed ? (
@@ -6740,7 +6980,7 @@ if (isAgentBrowserPreviewTabOpen) {
               title={activeError.title}
               detailLine={activeError.detailLine}
               detailText={activeError.detailText}
-              // 输出长度上限的两种形态已挪到下面的交互槽位去问（走提问卡片），
+              // 上下文装不下的三种形态已挪到下面的交互槽位去问（走提问卡片），
               // 走到这里的都是其余错误 —— 照旧「重试」。
               onRetry={handleRetryActiveError}
               // 判据与 handleRetryActiveError 同源：错误条可见就说明这一轮已经终态，

@@ -247,12 +247,12 @@ test('组里只要有一条说得清原因，错误条照旧弹', () => {
   expect(result?.action).toBe('recharge');
 });
 
-test('套餐模型 gate 拦下的一轮：本地判词也要点亮错误条，两条路径同一句话', () => {
-  // 2026-10-09 用户实测：本地选 kimi k3，报错「该套餐模型的任务兼容配置不受当前版本
+test('平台模型 gate 拦下的一轮：本地判词也要点亮错误条，两条路径同一句话', () => {
+  // 2026-10-09 用户实测：本地选 kimi k3，报错「该平台模型的任务兼容配置不受当前版本
   // 支持。」，界面上却没有 warning 组件。这几句 gate 文案是**主进程自己**下的判词
   //（引擎压根没被调用），原先 classifyErrorKey 一条都不认 → hasNamedCause 判成
   //「引擎说不出原因」→ 错误条整个不弹。
-  const gateCopy = '该套餐模型的任务兼容配置不受当前版本支持。';
+  const gateCopy = '该平台模型的任务兼容配置不受当前版本支持。';
 
   // 路径一：主进程落库的那条（persistCoworkRunErrorMessage），content 就是 gate 原话。
   const persisted = resolveActiveCoworkError([
@@ -546,4 +546,55 @@ test('历史卡片：拿不到轮次起点时不误判成定时任务轮次', ()
   const display = resolveCoworkErrorGroupDisplay([rawError('e1', CHANNEL_REQUIRED_RAW)]);
 
   expect(display?.title ?? '').not.toBe(i18nService.t('scheduledTasksDeliveryChannelRequired'));
+});
+
+// ── 用户亲手暂停任务中止的那一轮：对话侧照常报错，文案与详情页同句（2026-10-12） ──
+//
+// 2026-10-10 这条走的是**静默结算**（不落错误消息），用户当天对着暂停后的会话截图
+// 反馈「对话记录里一点提示都没有，定时任务那边写着『任务已暂停，正在执行的本次运行
+// 已取消。』」—— 同一个事件两处说法不一致。现在与其它 cron 失败同路，这里钉住两点：
+//   ① 这条能点亮错误条；
+//   ② 标题与定时任务详情页 / 运行历史一字不差。
+//
+// 落库形态刻意用真实的那一种：**只有一行中文 displayMessage，没有 errorDetail**。
+// cron 终态只给一个 error 字符串（走不到 buildOpenClawErrorDetail），所以专属表
+//（认引擎英文原文的那张）一条都命不中，原因只能靠「像不像我们自己给出的判词」
+// 那一路（isNamedCauseCopy）认出来 —— 认不出的后果正是「引擎说不出原因」→ 整组
+// 被吞、错误条根本不弹。这条用例就是挡这个的。
+test('暂停任务中止的一轮：错误条照弹，且与定时任务详情页同一句话', () => {
+  const PAUSED_COPY = i18nService.t('coworkErrorCronRunDisabledByOperator');
+  const result = resolveActiveCoworkError([
+    cronTurnUser('u1', '每天发一条英语口语对话'),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: PAUSED_COPY,
+      metadata: { error: PAUSED_COPY },
+    }),
+  ]);
+
+  expect(result).not.toBeNull();
+  expect(result?.title).toBe(PAUSED_COPY);
+  expect(result?.title).toBe(i18nService.t('scheduledTasksRunCancelledJobPaused'));
+});
+
+// 同一支的另一半：用户**删除任务 / 取消某次运行**时，引擎中止在跑的那一轮
+// （`Cron job removed by operator.` / `Cancelled by operator.`）。它与暂停是两句不同的话
+//（详情页亦然：scheduledTasksRunCancelled vs ...JobPaused），所以这里连「不能显示成
+// 暂停那句」一起钉住。
+test('删除任务/取消运行中止的一轮：文案与详情页的「本次运行已取消。」同句', () => {
+  const CANCELLED_COPY = i18nService.t('coworkErrorCronRunCancelledByOperator');
+  const result = resolveActiveCoworkError([
+    cronTurnUser('u1', '每天发一条英语口语对话'),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: CANCELLED_COPY,
+      metadata: { error: CANCELLED_COPY },
+    }),
+  ]);
+
+  expect(result).not.toBeNull();
+  expect(result?.title).toBe(i18nService.t('scheduledTasksRunCancelled'));
+  expect(result?.title).not.toBe(i18nService.t('scheduledTasksRunCancelledJobPaused'));
 });

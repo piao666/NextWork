@@ -2456,7 +2456,7 @@ const getEnterpriseQuotaErrorMessage = (
  * （imGatewayManager）说的都是企业版那句，会话错误条没有理由说另一句。
  *
  * 2026-09-28 测试反馈：同一个余额不足，会话错误条说「登录状态已过期，请重新登录后
- * 继续使用 NextWork 套餐模型。」、定时任务详情页说「当前余额不足，请企业管理员充值后
+ * 继续使用 NextWork 平台模型。」、定时任务详情页说「当前余额不足，请企业管理员充值后
  * 继续使用」，并排看是两句不同的话。归类归归类，文案只有一句。
  *
  * 只换文案，不动判定：企业配额那三种精确文案（成员周期额度/共享额度/积分包过期）
@@ -11221,25 +11221,14 @@ this.logAssistantModelLabel(
         this.holdSelfHealingCronFailure(sessionId, runError, payload);
         return;
       }
-      // 「操作者亲手把任务停用了」不是失败 —— 见
-      // CoworkErrorI18nKey.CronRunDisabledByOperator。引擎中止这一轮只是停用动作的
-      // 副作用，所以静默结算：不落错误消息、不置 error。用户刚点了停用开关，落一条
-      // 「模型请求失败。可以点『重试』」既误导（重试什么？任务已经停了）又和模型
-      // 毫无关系。2026-10-10 客户诊断包 b5cf3031 实机。
-      if (this.isOperatorStoppedCronRunError(runError)) {
-        this.settleCronTurnForRun(sessionId, sessionKey);
-        if (session.status !== 'idle') {
-          this.store.updateSession(sessionId, { status: 'idle' });
-        }
-        this.notifySessionsChanged(sessionId);
-        console.log(
-          '[CronRunStatus] operator disabled the cron job mid-run; settling the session silently.',
-          `Session ${sessionId}.`,
-          `Job ${typeof payload.jobId === 'string' ? payload.jobId : '(unknown)'}.`,
-          `Status ${session.status} -> idle.`,
-        );
-        return;
-      }
+      // 「操作者亲手把任务停用了」（CoworkErrorI18nKey.CronRunDisabledByOperator）
+      // 曾经在这里**静默结算**：不落错误消息、不置 error（2026-10-10 客户诊断包
+      // b5cf3031 的处置）。2026-10-12 用户拍板收回 —— 静默的后果是会话里一点痕迹
+      // 都没有，用户盯着对话记录看不到这一轮为什么没结果，而定时任务详情页 /
+      // 运行历史明明写着「任务已暂停，正在执行的本次运行已取消。」，两边对不上。
+      // 现在与其它 cron 失败走**同一条**路径：置 error + 落一条错误消息，文案由
+      // ERROR_RULES 的归类结果给出（与详情页同一句，见 main/i18n.ts 的
+      // coworkErrorCronRunDisabledByOperator）。
       if (session.status !== 'error') {
         this.store.updateSession(sessionId, { status: 'error' });
         this.emitSessionStatus(sessionId, 'error');
@@ -11328,10 +11317,11 @@ this.logAssistantModelLabel(
     // producing a reply.」) / 147(同一条错误，来自 handleChatError)，尾条永远是
     // 146，`last.type === 'system'` 为假 —— 这条去重整个没起作用，用户读到两遍。
     // 两边都放宽之后，谁先落到都挡得住（另一个出口那条已同步加了同样的判据）。
-    const alreadySurfaced = this.store.getRecentSessionMessages(sessionId, 5).some(
-      (message) => message.type === 'system' && message.content.trim() === resolvedError.message,
-    );
-    if (alreadySurfaced) return;
+    //
+    // 2026-10-12 起判据收进 findAlreadySurfacedError：除了「5 条内同文案」，
+    // 还要**其后没有新的用户消息** —— 否则「用户重试 → 又撞同一堵墙」会被当成
+    // 同一次失败的第二条出口吞掉（欠费文案统一之后必然命中，见那个方法的注释）。
+    if (this.findAlreadySurfacedError(sessionId, resolvedError.message)) return;
 
     const errorMsg = this.store.addMessage(sessionId, {
       type: 'system',
@@ -11346,6 +11336,54 @@ this.logAssistantModelLabel(
     );
     this.emit('message', sessionId, errorMsg);
     this.emit('error', sessionId, resolvedError.message);
+  }
+
+  /**
+   * 这一轮里是否已经报过同一条错误（同一次失败的多条出口合并）。
+   *
+   * 判据两层：
+   *   1. 最近 5 条消息里有一条**落库文案相同**的 `system` 错误 —— 比的是归类后的
+   *      content，不是引擎原文：同一次失败的两条出口拿到的原文形态本来就不同
+   *      （cron 终态只给一个 error 字符串、chat.error 那条带完整 errorDetail），
+   *      比原文永远不相等（2026-09-27 踩过，见 surfaceCronRunFailureMessage 的注释）；
+   *   2. 那条错误**之后没有新的用户消息** —— 有就说明这是用户又发起的一轮撞了同一堵
+   *      墙，不是同一次失败的第二条出口。
+   *
+   * 第 2 层是 2026-10-12 补的，之前只有第 1 层，缺了它**跨轮**的同文案失败会被整条
+   * 吞掉：余额不足的第一轮落了一条 system 错误 → 用户点「重试」（renderer 同时把这条
+   * 错误记进 dismissed，错误条和对话流里的报错卡片一起收起）→ 新一轮以同样方式失败 →
+   * 这里命中「5 条内同文案」→ 不落消息、不 emit message / error → 界面上既没有错误条
+   *（旧的被 dismissed 压着）也没有新消息，用户看到的是「点了重试，什么反应都没有」。
+   * 2026-10-12 下午把三处欠费文案统一成同一句（QuotaExhausted / FreeQuotaExhausted /
+   * EnterpriseInsufficientBalance），这条去重的命中率从「几乎不会」变成「必然」，
+   * 当天就撞上了这个形态。
+   *
+   * 同一次失败的多条出口之间**不会有用户消息**（最多夹一条 assistant 兜底，2026-09-28
+   * 实机 seq 145(system) / 146(assistant) / 147(system)），所以第 2 层并不削弱去重本身，
+   * 它只把「新一轮撞同样的墙」从重复里摘出来。
+   */
+  private findAlreadySurfacedError(
+    sessionId: string,
+    displayMessage: string,
+  ): CoworkMessage | null {
+    const target = displayMessage.trim();
+    if (!target) return null;
+    const recent = this.store.getRecentSessionMessages(sessionId, 5);
+    // 从尾部倒着找最近的那条同文案 —— 更早的同文案必然在它前面、且必然也隔着用户消息，
+    // 判定与它一致，不必再看。
+    for (let index = recent.length - 1; index >= 0; index -= 1) {
+      const message = recent[index];
+      if (message.type !== 'system' || message.content.trim() !== target) continue;
+      const sameTurn = !recent.slice(index + 1).some(later => later.type === 'user');
+      if (sameTurn) return message;
+      console.log(
+        '[OpenClawRuntime] the same error copy is already in this session but a newer user message follows it; treating this failure as a new turn.',
+        `Session ${sessionId}.`,
+        `Message ${message.id}.`,
+      );
+      return null;
+    }
+    return null;
   }
 
   /**
@@ -11379,23 +11417,6 @@ this.logAssistantModelLabel(
     const key = classifyErrorKey(rawError);
     return key === CoworkErrorI18nKey.RuntimeReloaded
       || key === CoworkErrorI18nKey.AuthMissing;
-  }
-
-  /**
-   * 这类 cron 失败是不是「操作者在界面上把任务停用了」。
-   *
-   * 判据取**归类结果**（同 isSelfHealingCronRunError 的理由）：引擎原文
-   * `Cron job disabled by operator.` 的措辞归 coworkErrorClassify 的 ERROR_RULES 管，
-   * 规则集中在那边，别在这里匹配原文。
-   *
-   * 处置和其它 cron 失败**相反** —— 它不该报错，该静默结算。2026-10-10 客户诊断包
-   * b5cf3031 实机：15:45:42.472 界面埋点 `lobsterai_scheduled_task_action` →
-   * 15:45:42.531 `[ws] ⇄ res ✓ cron.update`(enabled:false) → 在跑的 run 被引擎中止，
-   * cron 终态给出这句话。旧行为把它归成「模型请求失败，可以点『重试』」落进会话
-   * （messages.jsonl seq=442），用户刚亲手停的任务被告知去重试。
-   */
-  private isOperatorStoppedCronRunError(rawError: string): boolean {
-    return classifyErrorKey(rawError) === CoworkErrorI18nKey.CronRunDisabledByOperator;
   }
 
   /**
@@ -13967,7 +13988,7 @@ this.logAssistantModelLabel(
       //
       // modelSource 的取法与 buildTurnErrorDetail 同源（turn.model → provider →
       // resolveModelSourceForOpenClawProvider）：取不到 provider 时给 undefined，
-      // 函数会退到不提「最大输出 Token」的那条 —— 套餐模型没有这个设置项。
+      // 函数会退到不提「最大输出 Token」的那条 —— 平台模型没有这个设置项。
       let outputLimitModelRef = turn.model?.trim() || '';
       if (!outputLimitModelRef) {
         try {
@@ -15402,14 +15423,10 @@ this.logAssistantModelLabel(
     // 插着一条 assistant 消息（seq 146「The agent run failed before producing a
     // reply.」，chat.final 兜底落的），尾条永远是它，比不中。所以取最近 5 条找。
     //
-    // 比的是**归类后的文案**（errorMessage），不是引擎原文 —— 两条出口拿到的原文
-    // 形态本来就不同（cron 终态只给一个 error 字符串、这条带完整 errorDetail），
-    // 拿原文比永远不相等，去重会形同虚设。这是 2026-09-27
-    // surfaceCronRunFailureMessage 踩过的坑（注释见该函数），别在这里重犯。
-    const recentSystemMessages = this.store.getRecentSessionMessages(sessionId, 5);
-    const alreadySurfaced = recentSystemMessages.find(
-      (message) => message.type === 'system' && message.content.trim() === errorMessage.trim(),
-    );
+    // 比的是**归类后的文案**（errorMessage），不是引擎原文，而且只在**这一轮**里找
+    //（其后还有新的用户消息就是新的一轮，那属于「又撞了一次同样的墙」，必须照实报）
+    // —— 判据与理由都收在 findAlreadySurfacedError 里，别在这里重写一遍。
+    const alreadySurfaced = this.findAlreadySurfacedError(sessionId, errorMessage);
 
     if (alreadySurfaced) {
       // 已经有同文案的错误条：**不再新增一条**，只把这次才拿到的技术详情补上去

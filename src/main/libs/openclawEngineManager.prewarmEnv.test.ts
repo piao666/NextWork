@@ -35,6 +35,7 @@ vi.mock('./openclawGatewayProcess', () => ({
 // doStartGateway's env build also touches these module helpers; stub them so
 // no real electron/python paths are resolved.
 vi.mock('./coworkUtil', () => ({
+  appendSkillNodeLibsToEnv: () => undefined,
   ensureElectronNodeShim: () => null,
   getElectronNodeRuntimePath: () => '/fake/electron.exe',
   getSkillsRoot: () => '/fake/skills',

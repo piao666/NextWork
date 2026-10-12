@@ -16,7 +16,7 @@ import {
 } from '../../shared/openclawEngine/constants';
 import { OPENCLAW_ENGINE_HOME_DIRNAME } from '../../shared/openclawEngineHome';
 import { configureGatewayConnectionDiagnostics } from './agentEngine/gatewayConnectionDiagnostics';
-import { ensureElectronNodeShim, getElectronNodeRuntimePath, getSkillsRoot } from './coworkUtil';
+import { appendSkillNodeLibsToEnv, ensureElectronNodeShim, getElectronNodeRuntimePath, getSkillsRoot } from './coworkUtil';
 import {
   formatGatewayLogDateKey,
   type GatewayLogEntry,
@@ -1445,6 +1445,16 @@ export class OpenClawEngineManager extends EventEmitter {
     // Prepend bundled/user Python runtime paths so gateway exec commands
     // find the LobsterAI-managed Python instead of the Windows Store stub.
     appendPythonRuntimeToEnv(env as Record<string, string | undefined>);
+
+    // Let gateway exec commands resolve the dependencies each skill ships with
+    // (SKILLs/<skill>/node_modules, installed at build time and materialized into
+    // userData). Without this a skill script would hit MODULE_NOT_FOUND on any
+    // machine that cannot reach npm — see appendSkillNodeLibsToEnv.
+    //
+    // This does not set env.NODE_PATH: the engine deletes that on the way to host exec.
+    // It supplies LOBSTERAI_SKILL_NODE_PATH, which the node/npm/npx shims below convert
+    // into a real NODE_PATH inside the child process — after the engine's filter.
+    appendSkillNodeLibsToEnv(env as Record<string, string | undefined>);
 
     // Inject node/npm/npx shims so gateway exec commands can use them.
     // The shims wrap Electron as a Node.js runtime via ELECTRON_RUN_AS_NODE=1.

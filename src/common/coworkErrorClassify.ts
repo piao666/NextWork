@@ -114,15 +114,46 @@ export const CoworkErrorI18nKey = {
    * 15:45:42.566 客户端把 `Cron job disabled by operator.` 归成「模型请求失败」
    * 落进会话（messages.jsonl seq=442）。
    *
-   * ⚠️ cron 路径上**不渲染**这条文案：markCronSessionFinished 认出这个 key 后
-   * 静默结算（不落错误消息）—— 用户主动停的任务不该弹错误条。文案是给其它出口
-   * 兜底的（万一同一次失败从 handleChatError 的 chat.error 终态到达）。
+   * ⚠️ 2026-10-12 起 cron 路径上**照常渲染**这条文案：markCronSessionFinished
+   * 曾对这个 key 静默结算（不落错误消息、不置 error），当天被用户收回 —— 静默的
+   * 后果是对话记录里一点痕迹都没有，而定时任务详情页 / 运行历史写着
+   * 「任务已暂停，正在执行的本次运行已取消。」，同一个事件在界面上有了两种说法
+   *（2026-10-12 用户对着暂停后的会话截图反馈）。现在它与其它 cron 失败走同一条
+   * 路径，文案也与详情页同句（见三个 i18n 文件里这个 key 的兄弟条目
+   * scheduledTasksRunCancelledJobPaused）。
    *
    * 别并进 CronRunInterruptedByRestart：那条是**必须立刻报出来**的终态（没有任何
-   * 东西会替用户补跑，见该 key 与 isSelfHealingCronRunError 的注释），并进来会把
-   * 「重启打断」也一起静默掉 —— 用户重启 app 打断的任务会既没结果也不报错。
+   * 东西会替用户补跑，见该 key 与 isSelfHealingCronRunError 的注释），并进去会把
+   * 「重启打断」和「用户亲手暂停」混成一件事 —— 两者的成因、用户该做什么都不同。
    */
   CronRunDisabledByOperator: 'coworkErrorCronRunDisabledByOperator',
+  /**
+   * 操作者把定时任务**删掉**（或直接取消某次运行），正在跑的那一轮被引擎中止。
+   * 引擎有两条原文都落在这里（见 ERROR_RULES 里那条合并规则）：
+   *   - `Cron job removed by operator.` —— 删除任务时取消在跑的 job
+   *     （openclaw/src/cron/active-jobs.ts）；
+   *   - `Cancelled by operator.` —— 取消运行的**默认兜底原因**，任何「中止在跑的
+   *     run」动作没给出更具体的原因时都用它
+   *     （openclaw/src/cron/service/active-run-cancellation.ts）。
+   *
+   * 与 CronRunDisabledByOperator 分开：那句说的是「任务被暂停，这一轮跟着没了」，
+   * 这句说的是「这一轮被取消」—— 定时任务详情页 / 运行历史也是两句
+   *（scheduledTasksRunCancelledJobPaused vs scheduledTasksRunCancelled），
+   * 对话侧照抄，别合并成一句。
+   *
+   * 为什么必须有这条：这两句原文在 ERROR_RULES 里一个词都认不出来，整条落到
+   * CoworkErrorI18nKey.Unknown 的「任务执行出错。可以点『重试』把这条消息再发一次」
+   * —— 可这是用户自己删除/取消的动作，不是故障，而「重试」更是没有对象（那一轮
+   * 已经不跑了）。2026-10-12 用户要求把定时任务详情页与对话记录两边的说法统一，
+   * 连同上一支一起收（详情页那边由 scheduledTasks/utils.ts 的
+   * CRON_JOB_REMOVED_BY_OPERATOR_RE 负责，两条链路认的是同一批原文）。
+   *
+   * 普通对话里也会出现 `Cancelled by operator.`（subagent 被 kill、exec 任务被取消
+   * —— openclaw/src/agents/bash-tools.exec-task-tracking.ts）。那句话的语义在所有
+   * 语境下都是「操作者主动中止了这一轮」，归到这里比落到「任务执行出错，请重试」
+   * 准确：用户点的是停止，不是撞了故障。
+   */
+  CronRunCancelledByOperator: 'coworkErrorCronRunCancelledByOperator',
   /**
    * 引擎「这一跑没有产出任何可见回复」的兜底模板（incomplete turn：
    * `Agent couldn't generate a response.` / `The agent run failed before
@@ -135,6 +166,38 @@ export const CoworkErrorI18nKey = {
    * 用户看到的却是「模型请求失败，请重试…」，照着「检查模型配置」查完全是白费。
    */
   ModelNoVisibleReply: 'coworkErrorModelNoVisibleReply',
+  /**
+   * 会话上下文溢出 —— 这一轮的 prompt 已经超出模型的上下文窗口，引擎的
+   * **自动整理（auto-compaction）也没能救回来**。
+   *
+   * 为什么必须是独立 key，而不是并进 coworkErrorInputTooLong：两者的**动作相反**。
+   * InputTooLong 那一族（HTTP 413 / payload too large / max_tokens）说的是「这次发
+   * 出去的东西太大」，缩一缩再发就行；这条说的是「**这段对话本身**已经装不下」，
+   * 用户手里没有任何可缩的东西 —— 正确出路只有新建对话（原样重发必然再撞同一堵墙，
+   * 因为撑爆窗口的是历史，不是这一句）。
+   *
+   * 现场（2026-10-12 客户诊断包 698a3a45，会话「以我上传的素材为唯一数据来源…」，
+   * 客户机 ZSKJ）：用户把 1MB 日志、5 万行 CSV/XLSX、5000 条 JSON 会话记录一股脑
+   * 喂进同一个会话（445 条消息）。引擎 stderr 落的是
+   *   `Auto-compaction failed (Context overflow: prompt too large for the model
+   *    (precheck).)`，
+   * chat.error 终态给出 `⚠️ Auto-compaction could not recover this turn. I kept this
+   * conversation mapped to the current session. Please try again, use /compact, or
+   * use /new to start a fresh session.`
+   *
+   * 这句话本表**一条规则都认不出**（`context.*length.*exceeded` / `payload.*too.*large`
+   * 全不匹配），于是整条落到兜底 ModelRequestFailed —— 用户读到「模型请求失败。可以点
+   * 「重试」…」，被支去重试/换模型，而这两个动作在这个场景下**必然失败**。
+   * 更糟的是 hasNamedCause 判「引擎说不出原因」→ 输入框上方的错误条**根本不弹**
+   * （日志三处留痕：`[Renderer][CoworkError] 错误条未弹（引擎未给出可识别原因）`），
+   * 用户连一个提示都看不到。
+   *
+   * ⚠️ 与提问卡片的 `coworkContextOverflow*` 那族文案（outputLimitPrompt 里的
+   * 「这次对话的内容已经很长了 / 压缩并继续 / 新建对话」）**不是一回事**：那族走的是
+   * `stopReason=length` 的判据（isOutputLimitStopMessage），治的是「模型还有输出额度、
+   * 只是写不完」；这条走 chat.error 终态，说的是「连整理都失败了」。名字相近，别合并。
+   */
+  ContextOverflow: 'coworkErrorContextOverflow',
 } as const;
 
 export function isCoworkErrorI18nKey(value: string): value is string {
@@ -260,6 +323,26 @@ const ERROR_RULES: Array<[RegExp, string]> = [
   [/attachment.*image.*exceeds size limit|image exceeds size limit|image attachment .* exceeds the .* limit|single image.*too large|图片.*超过.*限制/i, 'coworkErrorImageAttachmentTooLarge'],
   // Oversized Cowork/OpenClaw gateway message payloads.
   [/chat\.send payload too large|max payload size exceeded|gateway closed \(1009\)|message too big/i, 'coworkErrorMessageTooLarge'],
+  // 会话上下文溢出、自动整理（auto-compaction）也没救回来 —— 见
+  // CoworkErrorI18nKey.ContextOverflow 的注释（2026-10-12 诊断包 698a3a45）。
+  //
+  // 必须排在下面 Input too long 那条**之前**：`Context overflow: prompt too large
+  // for the model` 里的 `prompt too large` 会命中下面 `/payload.*too.*large/` 之外的
+  // 词吗？不会 —— 但引擎另一条措辞 `Context overflow: this conversation is too large
+  // for the model.` 里的 `too large` 同样逃得过。两条正则本不重叠，前置是因为这条
+  // **更具体**：它点名了 auto-compaction / context overflow 这两个引擎侧专有词，
+  // 而 InputTooLong 那条认的是泛化的「输入太长」。
+  //
+  // 三条分支各对应一种已实证的措辞：
+  //   ① `Auto-compaction could not recover this turn.`（chat.error 终态原文）；
+  //   ② `Auto-compaction failed (Context overflow: …)`（引擎 stderr）；
+  //   ③ `Context overflow: this conversation is too large for the model.`
+  //      （引擎的 refusal 模板，同样在 coworkErrorDisplay 的
+  //       ENGINE_ASSISTANT_FALLBACK_TEMPLATES 里出现过）。
+  [
+    /auto-?compaction\s+(?:could\s+not\s+recover|failed)|context\s+overflow|prompt\s+too\s+large\s+for\s+the\s+model/i,
+    CoworkErrorI18nKey.ContextOverflow,
+  ],
   // Input too long: context length, HTTP 413, Qwen, payload too large
   [/input.*too.*long|context.*length.*exceeded|range of input length|\b413\b|payload.*too.*large|request.*entity.*too.*large|max[_ ]tokens/i, 'coworkErrorInputTooLong'],
   // Selected model does not actually accept images even though the client attempted image input.
@@ -279,7 +362,7 @@ const ERROR_RULES: Array<[RegExp, string]> = [
   [/Function tools with reasoning_effort are not supported.*use \/v1\/responses/i, CoworkErrorI18nKey.ApiModeUnsupported],
   [/['"]name['"] is a required property\s*-\s*['"]tools\.|invalid value:\s*web_search,?\s*value must be [`'\"]?function[`'\"]?/i, CoworkErrorI18nKey.ToolCallingUnsupported],
   [/encrypted content.*could not be (?:verified|decrypted|parsed)/i, CoworkErrorI18nKey.ConversationContentInvalid],
-  // 套餐模型前置校验的判定文案（main 的 `evaluateServerModelRunGate` →
+  // 平台模型前置校验的判定文案（main 的 `evaluateServerModelRunGate` →
   // `getServerModelRunGateError`，文案是 main/i18n.ts 的 `serverModel*` 一族）。
   //
   // 这几句的特殊之处：**引擎压根没被调用**，判定是主进程自己下的。而
@@ -292,8 +375,12 @@ const ERROR_RULES: Array<[RegExp, string]> = [
   //
   // 映射口径：都归到「这个模型这一轮用不了」那一族。用户能做的动作完全一样
   //（换模型 / 等一会儿），而原生文案里「请刷新后重试」这类说法反而把人支错方向。
-  [/套餐模型的任务兼容配置不受当前版本支持/, CoworkErrorI18nKey.ModelParameterUnsupported],
-  [/套餐模型信息暂不可用/, CoworkErrorI18nKey.ResourceUnavailable],
+  // ⚠️ 这两条同时保留**新旧两种措辞**：2026-10-12 用户拍板产品里不出现「套餐」
+  //（那是上游的订阅概念，我们没有），文案统一改成「平台模型」。但历史会话里
+  // 已经落库的旧文案还要能被认出来 —— 只认新词的话，用户翻旧对话时那几条本地
+  // 判词会掉出这张表，错误条又不弹了。
+  [/套餐模型的任务兼容配置不受当前版本支持|平台模型的任务兼容配置不受当前版本支持/, CoworkErrorI18nKey.ModelParameterUnsupported],
+  [/套餐模型信息暂不可用|平台模型信息暂不可用/, CoworkErrorI18nKey.ResourceUnavailable],
   [/该模型尚未开放任务工具调用/, CoworkErrorI18nKey.ToolCallingUnsupported],
   [/该模型正在进行任务能力验证/, CoworkErrorI18nKey.ModelUnavailable],
   // Gateway / connection issues
@@ -323,6 +410,18 @@ const ERROR_RULES: Array<[RegExp, string]> = [
   [
     /cron\s+job\s+disabled\s+by\s+operator|disabled\s+by\s+operator/i,
     CoworkErrorI18nKey.CronRunDisabledByOperator,
+  ],
+  // 操作者把定时任务删了（或直接取消某次运行），正在跑的那一轮被引擎中止
+  // （见 CoworkErrorI18nKey.CronRunCancelledByOperator）。这里合并两条原文：
+  //   - `Cron job removed by operator.`（删除任务时取消在跑的 job）；
+  //   - `Cancelled by operator.`（取消运行的默认兜底原因）。
+  // 排在上面 disabled 那条之后：正则互不重叠（`disabled` 与 `removed`/`cancelled`
+  // 是不同的词），顺序只为读起来清楚。
+  // 也排在下面 restart 那条之前 —— `job interrupted by gateway restart` 里没有
+  // `operator`，两条同样不重叠。
+  [
+    /cron\s+job\s+removed\s+by\s+operator|removed\s+by\s+operator|cancelled\s+by\s+operator/i,
+    CoworkErrorI18nKey.CronRunCancelledByOperator,
   ],
   // 应用（gateway）重启打断了正在跑的 cron run（见
   // CoworkErrorI18nKey.CronRunInterruptedByRestart）。2026-09-27 23:25 实机：
@@ -389,7 +488,11 @@ const ERROR_RULES: Array<[RegExp, string]> = [
   // 模型配置。现在按**用户该做什么**分两组 —— incomplete turn 那组见
   // CoworkErrorI18nKey.ModelNoVisibleReply 的注释，剩下的通用失败仍在
   // ModelRequestFailed。两组都保持在表尾不动。
-  [/context overflow/i, 'coworkErrorInputTooLong'],
+  //
+  // 原先这里还有一条 `/context overflow/i → 'coworkErrorInputTooLong'`（2026-10-12
+  // 删）：它认的是同一个病因，却指向「缩短对话内容后重试」那个**动作相反**的 key。
+  // 现在由上面那条 ContextOverflow 规则统一接管（`context\s+overflow` 是它的分支
+  // 之一，位置更靠前，必然先命中）—— 留着只会让同一句话在表里有两处出处。
   // 引擎「这一跑没有产出任何可见回复」（incomplete turn）—— 见
   // CoworkErrorI18nKey.ModelNoVisibleReply 的注释。必须与下面那条通用失败分开：
   // 归到 ModelRequestFailed 会把用户支去查模型配置，而实际只需要回复「继续」

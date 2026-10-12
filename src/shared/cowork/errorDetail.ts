@@ -155,9 +155,9 @@ export const sanitizeCoworkErrorBrandText = (value: string): string => (
  */
 const COWORK_ERROR_DETAIL_VALUE_ZH: Record<string, string> = {
   // modelSource
-  'lobsterai-plan': '平台套餐',
-  'nextwork-plan': '平台套餐',
-  'coding-plan': 'Coding Plan 套餐',
+  'lobsterai-plan': '平台模型',
+  'nextwork-plan': '平台模型',
+  'coding-plan': 'Coding Plan',
   'custom-provider': '自建服务商',
   'builtin-oauth': '内置登录',
   'builtin-provider': '内置服务商',

@@ -123,8 +123,8 @@ test('lifecycle: a run cut off by an app restart maps to the restart-interrupted
 // `lobsterai_scheduled_task_action` → 15:45:42.531 `cron.update`(enabled:false) →
 // 15:45:42.566 会话里落的却是「模型请求失败」（messages.jsonl seq=442）。
 //
-// 归类到这里只为拿到一个准确判据 —— cron 路径上并不渲染它：
-// markCronSessionFinished 认出这个 key 后静默结算（见
+// 归类到这里为的是拿到一个准确判据与一句对的文案 —— 2026-10-12 起 cron 路径上
+// **照常渲染**它（此前当天短暂地静默结算过，被用户收回；见
 // CoworkErrorI18nKey.CronRunDisabledByOperator 的注释）。
 test('lifecycle: a run stopped by the operator disabling the job maps to its own key', () => {
   expect(classifyError('Cron job disabled by operator.')).toBe(
@@ -137,8 +137,9 @@ test('lifecycle: a run stopped by the operator disabling the job maps to its own
   expect(classifyError('disabled by operator')).toBe('coworkErrorCronRunDisabledByOperator');
 });
 
-// 反证：这条新规则不能把「重启打断」抢走。两者的处置**正好相反** —— 这条静默
-// 结算（不落错误消息），那条是必须立刻报出来的终态（没有任何东西会替用户补跑）。
+// 反证：这条新规则不能把「重启打断」抢走。两者是两回事 —— 前者是用户亲手暂停
+// 任务（引擎中止在跑的那一轮），后者是应用重启打断了任务（没有任何东西会替用户
+// 补跑）。
 // 抢错了，用户重启 app 打断的任务会既没结果也不报错。
 test('lifecycle: the operator-disabled rule does not swallow the restart-interrupted copy', () => {
   expect(classifyError('cron: job interrupted by gateway restart')).toBe(
@@ -154,6 +155,29 @@ test('lifecycle: the operator-disabled rule does not swallow the restart-interru
 test('lifecycle: the restart-interrupted rule does not swallow the other restart copy', () => {
   expect(classifyError('OpenClaw service restart detected')).toBe('coworkErrorServiceRestart');
   expect(classifyError('gateway is draining before restart')).toBe('coworkErrorGatewayDraining');
+});
+
+// 2026-10-12：操作者删除任务 / 直接取消某次运行时，正在跑的那一轮被引擎中止。引擎
+// 有两条原文（`Cron job removed by operator.` 来自 active-jobs.ts 的删除路径，
+// `Cancelled by operator.` 是 active-run-cancellation.ts 的默认兜底原因）。两者在表里
+// 一个词都认不出来，整条落到「任务执行出错。可以点『重试』」—— 可这是用户自己的动作，
+// 而那一轮已经不跑了，重试没有对象。与暂停那条（CronRunDisabledByOperator）一起，
+// 让对话侧和定时任务详情页说同一句话。
+test('lifecycle: a run cancelled by the operator maps to its own key', () => {
+  expect(classifyError('Cron job removed by operator.')).toBe('coworkErrorCronRunCancelledByOperator');
+  expect(classifyError('cron job removed by operator')).toBe('coworkErrorCronRunCancelledByOperator');
+  expect(classifyError('Cancelled by operator.')).toBe('coworkErrorCronRunCancelledByOperator');
+  expect(classifyError('agent run cancelled by operator')).toBe('coworkErrorCronRunCancelledByOperator');
+});
+
+// 反证：删任务那条不能把「暂停」抢走 —— 两者是两句话（「任务已暂停，正在执行的本次
+// 运行已取消。」vs「本次运行已取消。」），合并了定时任务详情页与对话侧就又对不上。
+test('lifecycle: the operator-cancelled rule does not swallow the operator-disabled copy', () => {
+  expect(classifyError('Cron job disabled by operator.')).toBe('coworkErrorCronRunDisabledByOperator');
+  // 反过来，「重启打断」也不该被这条吃掉。
+  expect(classifyError('cron: job interrupted by gateway restart')).toBe(
+    'coworkErrorCronRunInterruptedByRestart',
+  );
 });
 
 // ==================== Billing errors ====================
@@ -259,6 +283,42 @@ test('input: payload too large', () => {
 
 test('input: max_tokens', () => {
   expect(classifyError('max_tokens exceeded')).toBe('coworkErrorInputTooLong');
+});
+
+// ==================== Context overflow / auto-compaction ====================
+//
+// 现场是 2026-10-12 客户诊断包 698a3a45（会话「以我上传的素材为唯一数据来源…」）：
+// 引擎 stderr 落 `Auto-compaction failed (Context overflow: prompt too large for the
+// model (precheck).)`，chat.error 终态落下面第一句。本表原先一条规则都不认，
+// 整组落到兜底 ModelRequestFailed —— 错误条因此**一次都不弹**
+//（`[Renderer][CoworkError] 错误条未弹（引擎未给出可识别原因）`），
+// 用户读到的是「模型请求失败，可以点重试」。见 CoworkErrorI18nKey.ContextOverflow。
+
+test('context overflow: chat.error 终态原文（诊断包 698a3a45）', () => {
+  expect(classifyError(
+    '⚠️ Auto-compaction could not recover this turn. I kept this conversation mapped to the '
+    + 'current session. Please try again, use /compact, or use /new to start a fresh session.'
+    + '\n\nTry starting a fresh session or using a model with a larger context window.',
+  )).toBe('coworkErrorContextOverflow');
+});
+
+test('context overflow: 引擎 stderr 形态', () => {
+  expect(classifyError('Auto-compaction failed (Context overflow: prompt too large for the model (precheck).)'))
+    .toBe('coworkErrorContextOverflow');
+});
+
+test('context overflow: 引擎 refusal 模板（原先落 InputTooLong）', () => {
+  expect(classifyError('Context overflow: this conversation is too large for the model.'))
+    .toBe('coworkErrorContextOverflow');
+});
+
+// 新规则**不能**吃掉 InputTooLong 那族的既有语义：那些说的是「这次发出去的东西太大」，
+// 缩一缩再发就行，动作与上下文溢出相反（见 CoworkErrorI18nKey.ContextOverflow 注释）。
+test('context overflow: 不抢 InputTooLong 的既有判据', () => {
+  expect(classifyError("This model's maximum context length is 8192 tokens. context length exceeded"))
+    .toBe('coworkErrorInputTooLong');
+  expect(classifyError('payload too large')).toBe('coworkErrorInputTooLong');
+  expect(classifyError('Request failed with status 413')).toBe('coworkErrorInputTooLong');
 });
 
 // ==================== PDF ====================
