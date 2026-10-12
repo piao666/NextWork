@@ -1,6 +1,9 @@
+import fs from 'node:fs';
+import path from 'node:path';
+
 import { expect,test } from 'vitest';
 
-import { classifyErrorKey, isLobsterAIQuotaExhaustedError, isProviderRateLimitText } from './coworkErrorClassify';
+import { classifyErrorKey, COWORK_ERROR_UI_LABEL_KEYS, CoworkErrorI18nKey, isLobsterAIQuotaExhaustedError, isProviderRateLimitText } from './coworkErrorClassify';
 
 const classifyError = (error: string) => classifyErrorKey(error) ?? error;
 
@@ -681,4 +684,46 @@ test('isProviderRateLimitText: 空值 → false', () => {
   expect(isProviderRateLimitText('   ')).toBe(false);
   expect(isProviderRateLimitText(null)).toBe(false);
   expect(isProviderRateLimitText(undefined)).toBe(false);
+});
+
+// ==================== 枚举与两份 i18n 表的一致性 ====================
+
+/**
+ * 2026-10-12 客户机会话 e3f78708（17:01 那轮定时任务）「引擎报了错、界面一个字都不弹」的
+ * 根因：CoworkErrorI18nKey 长期**漏收** —— 只有 34 个成员，而两份 i18n 表里各有
+ * 56（renderer）/ 57（main）个 coworkError* 条目。
+ *
+ * 麻烦在于两处判定都是**遍历这个枚举**干的活：
+ *   - renderer 侧 isNamedCauseCopy：回答「这条错误说没说清原因」→ 不在枚举里就判成
+ *     「引擎说不出原因」，错误条整条不弹；
+ *   - main 侧 resolveCoworkErrorKeyFromCopy：回答「这句落库文案对应哪个 key」→ 不在
+ *     枚举里就写不进 metadata.errorKey，渲染侧又退回靠不住的文案整句比对。
+ * 于是漏在枚举外的 key（ModelNotFound、CouldNotProcessPdf、GatewayDisconnected、
+ * InputTooLong 全在其中）静默失效，给 isNamedCauseCopy 补「前缀匹配」也救不回来：
+ * 循环根本轮不到它们。
+ *
+ * 这条测试把「枚举 ⊇ 表」钉死：新增文案却忘了登记枚举，这里立刻红。
+ * 例外只有 UI 标签与附带建议（「模型」「技术详情」…），见 COWORK_ERROR_UI_LABEL_KEYS ——
+ * 它们是**刻意**不收的，因为渲染侧对枚举成员做前缀比对，两字标签会把兜底文案前缀命中。
+ */
+test('一致性：两份 i18n 表里每个 coworkError* key 都在枚举或 UI 标签白名单里', () => {
+  const keyPattern = /(coworkError\w+):\s*'((?:[^'\\]|\\.)*)'/g;
+  const keysIn = (relative: string): string[] => {
+    const text = fs.readFileSync(path.resolve(process.cwd(), relative), 'utf8');
+    const found = new Set<string>();
+    let match: RegExpExecArray | null;
+    keyPattern.lastIndex = 0;
+    while ((match = keyPattern.exec(text)) !== null) found.add(match[1]);
+    return [...found];
+  };
+
+  const allowed = new Set<string>([
+    ...Object.values(CoworkErrorI18nKey),
+    ...COWORK_ERROR_UI_LABEL_KEYS,
+  ]);
+
+  for (const relative of ['src/renderer/services/i18n.ts', 'src/main/i18n.ts']) {
+    const unregistered = keysIn(relative).filter(key => !allowed.has(key)).sort();
+    expect(unregistered, `${relative} 里这些 coworkError* key 既不在枚举、也不在 UI 标签白名单里`).toEqual([]);
+  }
 });

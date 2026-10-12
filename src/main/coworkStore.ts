@@ -2503,6 +2503,28 @@ this.writeSessionProjections([id], () => {
         }
       }
 
+      // 保留消息（tool_use / tool_result / system）的现有号与时间 —— 重排的输入之一。
+      // 必须在 DELETE 之前取：下面要把它们和新条目**一起**按 created_at 重发号。
+      //
+      // 为什么非带上它们不可（2026-10-12 实机取证：[钉钉] 私聊 b5cf3031）：
+      // 原来只给 user/assistant 从「剩余消息 MAX(sequence)+1」连续发号，system 留在旧号不动。
+      // user/assistant 每轮对账都重发一次号、号码越滚越大（该会话 214 条消息、sequence 排到
+      // 1507），而报错还停在 625 —— 相对位置被越挤越前。用户滚到对话底部，要往上翻 178 条
+      // 对话才看得到那条「模型请求失败」，表现为「定时任务执行出错，对话框页面没有任何提示」。
+      // 同一条链还让 user 与 assistant 的号段彻底分家（49 条回复挤在 1330..1378、128 条提问
+      // 挤在 1379..1506），界面按 sequence 排出来就是一整片空白。
+      // 读出来的顺序即重排时的稳定次序（同 created_at 时保持原有相对位置）。
+      const preservedRows = this.db
+        .prepare(
+          `
+          SELECT id, created_at, COALESCE(sequence, 0) as sequence
+          FROM cowork_messages
+          WHERE session_id = ? AND type NOT IN ('user', 'assistant')
+          ORDER BY COALESCE(sequence, created_at) ASC, created_at ASC, ROWID ASC
+        `,
+        )
+        .all(sessionId) as Array<{ id: string; created_at: number; sequence: number }>;
+
       // Delete all existing user/assistant messages for this session
       this.db
         .prepare(
@@ -2510,14 +2532,14 @@ this.writeSessionProjections([id], () => {
         )
         .run(sessionId);
 
-      // Re-insert authoritative messages with correct sequence numbers
-      // First, get the current max sequence from remaining messages (tool_use, tool_result, system)
-      const seqRow = this.db
-        .prepare(
-          'SELECT COALESCE(MAX(sequence), 0) as max_seq FROM cowork_messages WHERE session_id = ?',
-        )
-        .get(sessionId) as { max_seq: number } | undefined;
-      let nextSeq = (seqRow?.max_seq ?? 0) + 1;
+      // 待插入的新条目先攒起来，不在这里发号 —— 循环结束后与 preservedRows 合并重排。
+      const pendingInserts: Array<{
+        id: string;
+        role: 'user' | 'assistant';
+        text: string;
+        metadata: Record<string, unknown>;
+        timestamp: number;
+      }> = [];
       let lastUserMessageAt: number | null = null;
       // 诊断计数器：落到末级 `?? now` 兜底的消息数 + 样例（见循环后的那条日志）。
       // 加它的原因见下方 messageTimestamp 处的注释。
@@ -2575,22 +2597,66 @@ this.writeSessionProjections([id], () => {
         if (entry.role === 'user') {
           lastUserMessageAt = Math.max(lastUserMessageAt ?? 0, messageTimestamp);
         }
-        this.db
-          .prepare(
-            `
+        pendingInserts.push({
+          id,
+          role: entry.role,
+          text: entry.text,
+          metadata: finalMetadata,
+          timestamp: messageTimestamp,
+        });
+      }
+
+      // ── 按 created_at 统一重排整个会话的 sequence ──
+      // 保留消息与新条目合并后一次性连续发号（1..N），让 sequence 恒等于真实时间序。
+      // 于是报错（system）落回它真正发生的位置、user 与 assistant 自然交错，
+      // 号段也不再随每轮对账膨胀。同 created_at 时保留消息在前（它们先落库）。
+      const updateSequence = this.db.prepare(
+        'UPDATE cowork_messages SET sequence = ? WHERE id = ? AND session_id = ?',
+      );
+      const insertMessage = this.db.prepare(
+        `
           INSERT INTO cowork_messages (id, session_id, type, content, metadata, created_at, sequence)
           VALUES (?, ?, ?, ?, ?, ?, ?)
         `,
-          )
-          .run(
-            id,
+      );
+      const rebuildOrder: Array<
+        | { kind: 'preserved'; id: string; ts: number; tie: number; sequence: number }
+        | { kind: 'new'; row: (typeof pendingInserts)[number]; ts: number; tie: number }
+      > = [
+        ...preservedRows.map((row, index) => ({
+          kind: 'preserved' as const,
+          id: row.id,
+          ts: row.created_at,
+          tie: index,
+          sequence: row.sequence,
+        })),
+        ...pendingInserts.map((row, index) => ({
+          kind: 'new' as const,
+          row,
+          ts: row.timestamp,
+          tie: 1e9 + index,
+        })),
+      ];
+      rebuildOrder.sort((a, b) => a.ts - b.ts || a.tie - b.tie);
+      let nextSeq = 1;
+      for (const item of rebuildOrder) {
+        if (item.kind === 'preserved') {
+          // 号没变的不写，省掉绝大多数 UPDATE（长会话可达数千条）。
+          if (item.sequence !== nextSeq) {
+            updateSequence.run(nextSeq, item.id, sessionId);
+          }
+        } else {
+          insertMessage.run(
+            item.row.id,
             sessionId,
-            entry.role,
-            entry.text,
-            JSON.stringify(finalMetadata),
-            messageTimestamp,
-            nextSeq++,
+            item.row.role,
+            item.row.text,
+            JSON.stringify(item.row.metadata),
+            item.row.timestamp,
+            nextSeq,
           );
+        }
+        nextSeq += 1;
       }
 
       // 诊断日志：只在**真的**有消息落到末级兜底时打，正常路径（引擎给了时间戳，
@@ -2623,38 +2689,93 @@ this.writeSessionProjections([id], () => {
     const now = Date.now();
 
     this.writeSessionProjections([sessionId], () => {
+      // 与 replaceConversationMessages 同源的问题、同一套修法：保留的 system 消息
+      // （报错）也要纳入 created_at 重排，否则它留在旧号上被越挤越前，用户看不到。
+      // 判据与实测见 replaceConversationMessages 里 preservedRows 的注释。
+      const preservedRows = this.db
+        .prepare(
+          `
+          SELECT id, created_at, COALESCE(sequence, 0) as sequence
+          FROM cowork_messages
+          WHERE session_id = ? AND type NOT IN ('user', 'assistant', 'tool_use', 'tool_result')
+          ORDER BY COALESCE(sequence, created_at) ASC, created_at ASC, ROWID ASC
+        `,
+        )
+        .all(sessionId) as Array<{ id: string; created_at: number; sequence: number }>;
+
       this.db
         .prepare(
           "DELETE FROM cowork_messages WHERE session_id = ? AND type IN ('user', 'assistant', 'tool_use', 'tool_result')",
         )
         .run(sessionId);
 
+      const updateSequence = this.db.prepare(
+        'UPDATE cowork_messages SET sequence = ? WHERE id = ? AND session_id = ?',
+      );
       const insert = this.db.prepare(`
         INSERT INTO cowork_messages (id, session_id, type, content, metadata, created_at, sequence)
         VALUES (?, ?, ?, ?, ?, ?, ?)
       `);
 
-      const seqRow = this.db
-        .prepare(
-          'SELECT COALESCE(MAX(sequence), 0) as max_seq FROM cowork_messages WHERE session_id = ?',
-        )
-        .get(sessionId) as { max_seq: number } | undefined;
-      let sequence = (seqRow?.max_seq ?? 0) + 1;
+      const prepared: Array<{
+        id: string;
+        type: string;
+        content: string;
+        metadata: string | null;
+        timestamp: number;
+      }> = [];
       let lastUserMessageAt: number | null = null;
       for (const message of messages) {
         const messageTimestamp = normalizeMessageTimestamp(message.timestamp) ?? now;
         if (message.type === 'user') {
           lastUserMessageAt = Math.max(lastUserMessageAt ?? 0, messageTimestamp);
         }
-        insert.run(
-          uuidv4(),
-          sessionId,
-          message.type,
-          message.content,
-          message.metadata ? JSON.stringify(message.metadata) : null,
-          messageTimestamp,
-          sequence++,
-        );
+        prepared.push({
+          id: uuidv4(),
+          type: message.type,
+          content: message.content,
+          metadata: message.metadata ? JSON.stringify(message.metadata) : null,
+          timestamp: messageTimestamp,
+        });
+      }
+
+      const rebuildOrder: Array<
+        | { kind: 'preserved'; id: string; ts: number; tie: number; sequence: number }
+        | { kind: 'new'; row: (typeof prepared)[number]; ts: number; tie: number }
+      > = [
+        ...preservedRows.map((row, index) => ({
+          kind: 'preserved' as const,
+          id: row.id,
+          ts: row.created_at,
+          tie: index,
+          sequence: row.sequence,
+        })),
+        ...prepared.map((row, index) => ({
+          kind: 'new' as const,
+          row,
+          ts: row.timestamp,
+          tie: 1e9 + index,
+        })),
+      ];
+      rebuildOrder.sort((a, b) => a.ts - b.ts || a.tie - b.tie);
+      let sequence = 1;
+      for (const item of rebuildOrder) {
+        if (item.kind === 'preserved') {
+          if (item.sequence !== sequence) {
+            updateSequence.run(sequence, item.id, sessionId);
+          }
+        } else {
+          insert.run(
+            item.row.id,
+            sessionId,
+            item.row.type,
+            item.row.content,
+            item.row.metadata,
+            item.row.timestamp,
+            sequence,
+          );
+        }
+        sequence += 1;
       }
 
       if (lastUserMessageAt != null) {

@@ -2815,18 +2815,61 @@ export function buildOpenClawRuntimeErrorDetail(
   });
 }
 
+/**
+ * 这条落库文案对应哪个 `CoworkErrorI18nKey`。
+ *
+ * 为什么必须把 key 一起落进 metadata（2026-10-12 客户机实证，会话 e3f78708
+ * 17:01 那轮定时任务）：渲染侧判断「错误条弹不弹」靠 hasNamedCause，而它一直
+ * 拿**文案**做比对 —— 本进程（src/main/i18n.ts）与渲染侧
+ * （src/renderer/services/i18n.ts）各持一份 coworkError* 文案表，两张表之间
+ * **没有任何同步机制**，措辞一旦分叉，比对就永远为假，错误条一次都不弹，
+ * 用户只看到任务卡住（日志留痕「错误条未弹（引擎未给出可识别原因）」）。
+ * 实测已漂移 4 处（ModelNotFound / CouldNotProcessPdf / GatewayDisconnected /
+ * InputTooLong，全是「主进程写简称、渲染侧写全句」），另有 9 个 key 渲染侧表里
+ * 也没有 —— `t()` 对缺失 key 原样返回 key 字面量（这 9 条 2026-10-12 已连同枚举
+ * 一起补齐，见 src/renderer/services/i18n.ts 里 coworkErrorAgentMissing 那段注释）。
+ * 文案这一层靠不住，机器判据才靠得住。
+ *
+ * 反查用的是**本进程自己的 t()** —— 与落库时生成 message 的是同一张表，
+ * 所以必然自洽，不会出现「写出去了自己却认不出」。渲染侧只认 key、
+ * 不认文案，从此不受两边措辞分叉的影响。
+ *
+ * ⚠️ 候选集合是 `CoworkErrorI18nKey` 枚举，而 2026-10-12 之前它只有 34 个成员、
+ * 本表却有 57 个 coworkError* 条目：漏在枚举外的那些（ModelNotFound、OutputLimit*、
+ * AgentMissing…）**永远反查不到**，metadata 里就不写 errorKey，渲染侧照样退回那条
+ * 靠不住的文案比对 —— 等于这个补丁当年只对枚举里那 34 条生效。枚举已于同日补全至
+ * 60 个成员，覆盖本表全部判词（见 common/coworkErrorClassify.ts 尾部的说明）。
+ *
+ * 反查不到（message 不是任何 coworkError* 的译文，比如内联构造的那些）时
+ * 返回 null，metadata 里就不写这个字段 —— 渲染侧退回原来的文案比对。
+ * 历史消息同样没有这个字段，走的也是那条老路。
+ */
+const resolveCoworkErrorKeyFromCopy = (message: string): string | null => {
+  const trimmed = message.trim();
+  if (!trimmed) return null;
+  for (const key of Object.values(CoworkErrorI18nKey)) {
+    if (t(key) === trimmed) return key;
+  }
+  return null;
+};
+
 export const buildRuntimeErrorMetadata = (
   resolvedError: ResolvedOpenClawRuntimeError & { errorDetail?: CoworkErrorDetail },
-): CoworkMessageMetadata => ({
-  error: resolvedError.message,
-  ...(resolvedError.errorDetail ? { errorDetail: resolvedError.errorDetail } : {}),
-  ...(resolvedError.enterpriseQuotaError
-    ? {
-      [EnterpriseQuotaMessageMetadataKey.ErrorCode]: resolvedError.enterpriseQuotaError.code,
-      [EnterpriseQuotaMessageMetadataKey.Reason]: resolvedError.enterpriseQuotaError.reason,
-    }
-    : {}),
-});
+): CoworkMessageMetadata => {
+  // 文案与 key 一起落库：文案给用户看，key 给渲染侧判定用（见上面那段）。
+  const errorKey = resolveCoworkErrorKeyFromCopy(resolvedError.message);
+  return {
+    error: resolvedError.message,
+    ...(errorKey ? { errorKey } : {}),
+    ...(resolvedError.errorDetail ? { errorDetail: resolvedError.errorDetail } : {}),
+    ...(resolvedError.enterpriseQuotaError
+      ? {
+        [EnterpriseQuotaMessageMetadataKey.ErrorCode]: resolvedError.enterpriseQuotaError.code,
+        [EnterpriseQuotaMessageMetadataKey.Reason]: resolvedError.enterpriseQuotaError.reason,
+      }
+      : {}),
+  };
+};
 
 const extractTextBlocksAndSignals = (
   message: unknown,
@@ -5074,17 +5117,35 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     // and the session still reads 执行中, the tracking was lost (a dropped finish
     // event, or a stale flag from an earlier version) and the run is over.
     if (isCronRun) {
+      // 先读起始时间再问：isCronRunInFlight 一旦判定过期，会顺手把标记删掉。
+      const cronRunStartedAtMs = this.cronRunsInFlight.get(coworkSessionId);
       if (this.isCronRunInFlight(coworkSessionId)) return false;
       if (session.status !== 'running') return false;
 
-      this.store.updateSession(coworkSessionId, { status: 'completed' });
+      // 走到这里 = 会话还挂着 执行中，而这一轮 cron run 的追踪已经没了。两条来路，
+      // 落到的却是同一种处境：**这一轮没有任何结果可以给用户看**。注意两者都不是
+      // 「引擎给了失败原文」——那种走 markCronSessionFinished 的失败分支，由
+      // surfaceCronRunFailureMessage 按 ERROR_RULES 归类出文案。
+      //   ① 有追踪标记 → 引擎从头到尾没回报过终态。2026-10-12 客户机会话 da7f4b16
+      //      的 21:35 那轮：用户守了一个半小时，界面上既没有结果、也没有报错，连
+      //     「执行中」都自己滑走了（原话：「没有执行中也没有任何返回的正文结果，
+      //      哪怕是报错也行阿？」）。
+      //   ② 无追踪标记 → 进程重启把 cronRunsInFlight 这个内存 Map 清空了，留下的是
+      //      上一个进程的 执行中。同一天客户机会话 5f7d9d94 的「科技早报」（8:30 那
+      //      轮被重启打断）：新进程 09:36:38 把它静默收成 completed，同样一个字没写。
+      // 两条原先都一律静默置 completed，用户侧看到的都是「跑了，但什么都没有」。
+      // 既然确实没结果，就得说出来 —— 这也是本轮把 ② 从静默改成报错的原因。
+      this.store.updateSession(coworkSessionId, { status: 'error' });
       console.log(
         '[ChannelSync] settled stale cron session run status.',
         `Session ${coworkSessionId}.`,
         `OpenClaw key ${openClawSessionKey}.`,
-        'Status running -> completed.',
+        cronRunStartedAtMs === undefined
+          ? 'Status running -> error (stale running left by a previous process).'
+          : 'Status running -> error (run never reported back).',
       );
-      this.emitSessionStatus(coworkSessionId, 'completed');
+      this.emitSessionStatus(coworkSessionId, 'error');
+      this.surfaceDroppedCronRunNotice(coworkSessionId, cronRunStartedAtMs);
       return true;
     }
 
@@ -11360,6 +11421,51 @@ this.logAssistantModelLabel(
     );
     this.emit('message', sessionId, errorMsg);
     this.emit('error', sessionId, resolvedError.message);
+  }
+
+  /**
+   * 把「这一轮定时任务从未回报过结果」写进会话。
+   *
+   * 为什么必须写（2026-10-12 客户机实证，会话 da7f4b16「[定时] 查询北京天气」）：
+   * 21:35 那轮日志里有 `cron action=started`、任务提示词、`embedded run start`，
+   * 之后再无任何 cron 终态。客户端等满追踪窗口（agentTimeoutSeconds 3600 + 宽限
+   * 60s = 3660s）后由 isCronRunInFlight 清掉标记，syncChannelSessionRunStatus 随即
+   * 把会话从 执行中 静默改回 completed —— 全程一个字都没落到会话里，而输入框上方
+   * 错误条的唯一数据源就是转录里的错误消息（见 coworkActiveError 的文件头注释）。
+   * 用户守了一个半小时，界面上既没有结果、也没有报错、连「执行中」都自己消失了，
+   * 原话：「没有执行中也没有任何返回的正文结果，哪怕是报错也行阿？」
+   *
+   * 与 surfaceCronRunFailureMessage 的分工：那条处理「引擎给了失败原文」的情况，
+   * 走 ERROR_RULES 归类出文案；这条处理**引擎连终态都没给**的情况 —— 没有原文可
+   * 归类，所以文案直接取 coworkErrorCronRunNoResult，并显式带上 errorKey：渲染侧
+   * hasNamedCause 首行读它，不依赖两份 i18n 表之间的整句比对。
+   *
+   * 去重沿用 findAlreadySurfacedError：标记在 isCronRunInFlight 里已经被删，这条
+   * 路径每个会话至多走到一次；万一别的出口先报过同一句，也不会重复落。
+   *
+   * @param sessionId 本地会话 id（调用方已确认存在）。
+   * @param startedAtMs 这一轮 cron run 开始的时间戳，仅用于日志。进程重启丢标记的
+   *   那种（cronRunsInFlight 是内存 Map）拿不到，传 undefined，日志记 unknown。
+   */
+  private surfaceDroppedCronRunNotice(
+    sessionId: string,
+    startedAtMs: number | undefined,
+  ): void {
+    const content = t(CoworkErrorI18nKey.CronRunNoResult);
+    if (this.findAlreadySurfacedError(sessionId, content)) return;
+
+    const errorMsg = this.store.addMessage(sessionId, {
+      type: 'system',
+      content,
+      metadata: { error: content, errorKey: CoworkErrorI18nKey.CronRunNoResult },
+    });
+    console.log(
+      '[CronRunStatus] cron run never reported back; surfacing a dropped-run notice.',
+      `Session ${sessionId}.`,
+      `Started ${startedAtMs === undefined ? 'unknown' : new Date(startedAtMs).toISOString()}.`,
+    );
+    this.emit('message', sessionId, errorMsg);
+    this.emit('error', sessionId, content);
   }
 
   /**

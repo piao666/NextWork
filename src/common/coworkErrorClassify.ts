@@ -227,7 +227,90 @@ export const CoworkErrorI18nKey = {
    * 只是写不完」；这条走 chat.error 终态，说的是「连整理都失败了」。名字相近，别合并。
    */
   ContextOverflow: 'coworkErrorContextOverflow',
+  /*
+   * ───────── 2026-10-12 补入：枚举此前漏收的 26 个**判词** key ─────────
+   *
+   * 起因（客户机会话 e3f78708，17:01 那轮定时任务）：引擎判明了原因、主进程也把
+   * `请求的模型不存在或不可用。` 落进了库，界面上的错误条却整条不弹，日志只留一句
+   *   `[Renderer][CoworkError] 错误条未弹（引擎未给出可识别原因）| filtered=1`
+   *
+   * 根因是**这个枚举自己就是不完整的**：它只有 34 个成员，而两份 i18n 表里各有
+   * 56（渲染侧）/ 57（主进程）个 coworkError* 条目。coworkActiveError 的
+   * isNamedCauseCopy 与 openclawRuntimeAdapter 的 resolveCoworkErrorKeyFromCopy
+   * 都是**遍历本枚举**回答「这句话对应哪个 key」，于是落在枚举外的那些 key
+   * 既不参与比对、也反查不到 —— 而 ModelNotFound / CouldNotProcessPdf /
+   * GatewayDisconnected / InputTooLong **恰好全在漏掉的那一侧**。这也解释了为什么
+   * 给 isNamedCauseCopy 加「前缀匹配」不解决问题：它们压根不在候选集合里。
+   *
+   * 下面这批**全是错误判词**（引擎或主进程会说给用户听的整句原因），补进来让上面
+   * 两处遍历都覆盖到。⚠️ 唯独**不收** UI 标签与附带建议 —— 见紧随枚举之后的
+   * COWORK_ERROR_UI_LABEL_KEYS，那里写了不收的原因（两字标签会前缀命中兜底文案）。
+   * coworkErrorClassify.test.ts 会断言「两份表里每个 coworkError* key 要么在本
+   * 枚举里、要么在白名单里」，防止日后再出现「表加了 key、枚举忘了加」。
+   */
+  CouldNotProcessPdf: 'coworkErrorCouldNotProcessPdf',
+  EngineNotReady: 'coworkErrorEngineNotReady',
+  EnterpriseInsufficientBalance: 'coworkErrorEnterpriseInsufficientBalance',
+  GatewayDisconnected: 'coworkErrorGatewayDisconnected',
+  GatewayDraining: 'coworkErrorGatewayDraining',
+  ImageAttachmentTooLarge: 'coworkErrorImageAttachmentTooLarge',
+  ImageInputNotSupported: 'coworkErrorImageInputNotSupported',
+  InputTooLong: 'coworkErrorInputTooLong',
+  MessageTooLarge: 'coworkErrorMessageTooLarge',
+  ModelNotFound: 'coworkErrorModelNotFound',
+  NextWorkLoginExpired: 'coworkErrorNextWorkLoginExpired',
+  ServiceRestart: 'coworkErrorServiceRestart',
+  SessionContinueFailed: 'coworkErrorSessionContinueFailed',
+  SessionFileLocked: 'coworkErrorSessionFileLocked',
+  SessionStartFailed: 'coworkErrorSessionStartFailed',
+  ToolLoopBlocked: 'coworkErrorToolLoopBlocked',
+  Unknown: 'coworkErrorUnknown',
+  AgentMissing: 'coworkErrorAgentMissing',
+  EnterpriseCreditBatchesExpired: 'coworkErrorEnterpriseCreditBatchesExpired',
+  EnterpriseMemberQuotaExhausted: 'coworkErrorEnterpriseMemberQuotaExhausted',
+  EnterprisePoolExhausted: 'coworkErrorEnterprisePoolExhausted',
+  ModelStreamEmptySseData: 'coworkErrorModelStreamEmptySseData',
+  ModelStreamOnlyEmptySseData: 'coworkErrorModelStreamOnlyEmptySseData',
+  OutputLimitNoSpace: 'coworkErrorOutputLimitNoSpace',
+  OutputLimitReached: 'coworkErrorOutputLimitReached',
+  OutputLimitReachedWithSettings: 'coworkErrorOutputLimitReachedWithSettings',
+  /**
+   * 一轮定时任务**从头到尾没回报过任何终态** —— 引擎既没给结果、也没给失败原文。
+   *
+   * 与 CronRunInterruptedByRestart 分开：那条是「引擎重启打断，稍后自动补跑」，有
+   * 明确的失败原文可归类；这条是**连终态事件都没到**，客户端等满追踪窗口
+   * （agentTimeoutSeconds 3600 + 宽限 60s）后只能判定这一轮丢了。
+   *
+   * 现场（2026-10-12 客户机，会话 da7f4b16「[定时] 查询北京天气」，21:35 那轮）：
+   * 日志里有 `cron action=started`、任务提示词、`embedded run start`，之后再无任何
+   * cron 终态。客户端 3660s 后把会话从「执行中」**静默**改回 completed —— 用户守了
+   * 一个半小时，界面上既没有结果、也没有报错，连「执行中」都自己消失了。原话：
+   * 「没有执行中也没有任何返回的正文结果，哪怕是报错也行阿？」
+   * 落点在 openclawRuntimeAdapter 的 surfaceDroppedCronRunNotice。
+   */
+  CronRunNoResult: 'coworkErrorCronRunNoResult',
 } as const;
+
+/**
+ * coworkError* 里**不是判词**的那几条 —— UI 标签（模型、技术详情、模型来源…）
+ * 与附带的重复失败建议。
+ *
+ * 它们**刻意不进** `CoworkErrorI18nKey`：渲染侧 isNamedCauseCopy 对枚举成员做的是
+ * 「去标点后一方是另一方的前缀即算同一句」的宽松比对（治两份文案表的跨进程漂移），
+ * 而「模型」这种两字标签一旦参与，`模型请求失败。可以点「重试」…` 会被它前缀命中
+ * —— 一条**引擎说不出原因**的兜底文案反被判成「有原因」，错误条乱弹。
+ *
+ * 导出是为了让测试能断言「两份 i18n 表里每个 coworkError* key 要么在枚举里、
+ * 要么在这张白名单里」：新增文案时忘了登记，测试就会红，而不是像 2026-10-12
+ * 这次一样静默失效三个月。
+ */
+export const COWORK_ERROR_UI_LABEL_KEYS: readonly string[] = [
+  'coworkErrorModelLabel',
+  'coworkErrorModelSourceCustomModel',
+  'coworkErrorModelSourceNextWorkPlan',
+  'coworkErrorTechnicalDetails',
+  'coworkErrorRepeatedFailureHint',
+];
 
 export function isCoworkErrorI18nKey(value: string): value is string {
   return value.startsWith('coworkError')

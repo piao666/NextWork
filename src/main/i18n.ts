@@ -298,6 +298,11 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // 暂停说的是「任务没了这一轮」，这条说的是「这一轮被取消」，定时任务运行历史
     // 也是两句（scheduledTasksRunCancelled）。这里与那句一字不差。
     coworkErrorCronRunCancelledByOperator: '本次运行已取消。',
+    // 引擎连终态事件都没给，客户端补报。两种来路：① 等满追踪窗口（2026-10-12 客户机会话
+    // da7f4b16 的 21:35 那轮，应用在跑的中途就停了）；② 进程重启后发现上一个进程遗留的
+    // 「执行中」。两种用户看到的都只有一条空白，所以文案直说失败 + 点出常见原因，不能只说
+    //「没有结果」——用户原话：「失败就是失败？提示啊？」。⚠️ 与 renderer 侧一字不差。
+    coworkErrorCronRunNoResult: '本次定时任务运行失败：这一轮没有跑完，也没有任何结果。常见原因是运行过程中应用退出或被重启。',
     coworkErrorToolLoopBlocked: '模型重复调用了同一工具，任务已停止以避免无效循环。请重试或换一种说法。',
     // 输出长度上限（stopReason=length）从「未完成」兜底里拆出来单独成条：兜底文案只说
     // 「没有产出」，用户不知道该做什么。两条按**能否调到设置**分叉，判定见
@@ -846,6 +851,10 @@ browserCredentialApprovalHeader: 'Saved login',
     // (scheduledTasksRunCancelledJobPaused).
     coworkErrorCronRunDisabledByOperator: 'The task was paused, so this run was cancelled.',
     coworkErrorCronRunCancelledByOperator: 'This run was cancelled.',
+    // The engine never sent a terminal event; the client reports it either once the
+    // run tracking window expires or after a restart finds a stale 执行中 left by the
+    // previous process. See CoworkErrorI18nKey.CronRunNoResult.
+    coworkErrorCronRunNoResult: 'This scheduled run failed: it did not finish and produced no result. The usual cause is the app being closed or restarted while it was running.',
     coworkErrorToolLoopBlocked: 'The model repeatedly called the same tool, so the task was stopped to prevent a loop. Retry or rephrase the request.',
     // Plain and clipped, mirroring the zh note above (2026-10-10): keep the
     //   original verdict, then just the action. No chit-chat phrasing, no

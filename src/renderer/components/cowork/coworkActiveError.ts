@@ -377,8 +377,22 @@ const resolveErrorTitle = (group: CoworkMessage[], scheduledTaskTurn: boolean): 
  */
 const UNNAMED_CAUSE_ERROR_KEYS: ReadonlySet<string> = new Set([
   CoworkErrorI18nKey.ModelRequestFailed,
-  'coworkErrorUnknown',
+  // 用成员名而不是字面量 'coworkErrorUnknown'：2026-10-12 之前这条 key 不在
+  // CoworkErrorI18nKey 里，只能写字面量；补全枚举后走成员名，改错会编译期报错。
+  CoworkErrorI18nKey.Unknown,
 ]);
+
+/**
+ * 错误文案的**比对形式** —— 抹掉标点、空白与引号。
+ *
+ * 主进程（src/main/i18n.ts）与渲染侧（src/renderer/services/i18n.ts）各自维护
+ * 一份 coworkError* 文案，同一句话的收尾常有出入：
+ *   主进程落库 `请求的模型不存在或不可用。`
+ *   渲染侧表里 `请求的模型不存在或不可用，请在设置中检查模型配置。`
+ * 这些字符不承载语义，比对前先统一抹掉。
+ */
+const normalizeCoworkErrorCopy = (text: string): string =>
+  text.replace(/[\s。，、；：！？.,;:!?「」『』（）()[\]【】“”‘’"']/g, '');
 
 /**
  * 这段文本是不是**我们自己**给出的具体判词（而不是「引擎说不出原因」那种兜底）。
@@ -392,11 +406,35 @@ const UNNAMED_CAUSE_ERROR_KEYS: ReadonlySet<string> = new Set([
  *
  * 判据刻意与 UNNAMED_CAUSE_ERROR_KEYS 对齐：只有**非兜底** key 的译文才算「有原因」，
  * 「模型请求失败…」「任务执行出错…」这两句自己的兜底文案照旧不算。
+ *
+ * ⚠️ 2026-10-12 客户机实证（会话 e3f78708，17:01 那轮定时任务）—— 错误条整条不弹。
+ * 现场落库的是主进程那句 `请求的模型不存在或不可用。`，查下来是**两个**毛病叠在一起，
+ * 少修哪个都不行：
+ *
+ *   ① 跨表措辞漂移：这两份文案表**没有任何同步机制**，同一 key 一侧写简称、另一侧
+ *      写全句（实测 4 处，方向都是「主进程写简称、渲染侧写全句」），严格 `===` 恒假
+ *      → 下面改成「去标点后一方是另一方的前缀即算同一句话」。
+ *   ② 遍历来源残缺：这里原先遍历 `Object.values(CoworkErrorI18nKey)`，而那个枚举
+ *      长期只有 34 个成员、渲染侧表里却有 56 个 coworkError* 条目 ——
+ *      ModelNotFound / CouldNotProcessPdf / GatewayDisconnected / InputTooLong
+ *      **全都落在枚举外**，压根不在候选集合里。也就是说：光加前缀判定救不了它们，
+ *      因为循环根本轮不到这几个 key。② 已在 common/coworkErrorClassify.ts 补全
+ *      （34 → 60，含主进程独有的那 9 个；见该文件尾部的说明），渲染侧表也同步补了
+ *      那 9 条文案。
+ *
+ * 两道合起来才成立：**枚举覆盖全**（候选集合不再漏）+ **前缀抗漂移**（措辞分叉仍能
+ * 认出同一句）。兜底 key 由上面那道闸排除，放宽不会把「模型请求失败…」误判成有原因。
  */
-const isNamedCauseCopy = (text: string): boolean =>
-  Object.values(CoworkErrorI18nKey).some(key => (
-    !UNNAMED_CAUSE_ERROR_KEYS.has(key) && i18nService.t(key) === text
-  ));
+const isNamedCauseCopy = (text: string): boolean => {
+  const target = normalizeCoworkErrorCopy(text);
+  if (!target) return false;
+  return Object.values(CoworkErrorI18nKey).some(key => {
+    if (UNNAMED_CAUSE_ERROR_KEYS.has(key)) return false;
+    const copy = normalizeCoworkErrorCopy(i18nService.t(key));
+    if (!copy) return false;
+    return copy === target || copy.startsWith(target) || target.startsWith(copy);
+  });
+};
 
 /** 一段文本能不能分类出**非兜底**的原因。 */
 const isNamedCauseText = (text?: string | null): boolean => {
@@ -441,6 +479,24 @@ const isNamedCauseText = (text?: string | null): boolean => {
  * 说得出话，对话侧一声不吭）。所以定时任务轮次先把专属表过一遍。
  */
 const hasNamedCause = (message: CoworkMessage, scheduledTaskTurn = false): boolean => {
+  // 落库时算好的机器判据，压过下面一切文案比对。
+  //
+  // 为什么它必须排在最前：下面所有判据都在拿**文案**认原因，而主进程
+  // （src/main/i18n.ts）与渲染侧（services/i18n.ts）各持一份 coworkError* 文案表，
+  // 两张表之间没有任何同步机制，措辞一分叉就永远比不中。2026-10-12 客户机实证
+  //（会话 e3f78708，17:01 那轮定时任务失败）：落库的是主进程那句
+  // `请求的模型不存在或不可用。`，渲染侧表里却是「…，请在设置中检查模型配置。」，
+  // 严格相等恒假 → 判「引擎说不出原因」→ 错误条一次都不弹，用户只看到任务卡住。
+  // 实测漂移 4 处，另有 9 个 key 渲染侧根本不存在（`t()` 只能回落成 key 字面量）。
+  //
+  // 主进程现在把归类出的 key 一并落进 metadata（buildRuntimeErrorMetadata）——
+  // **文案会漂移，key 不会**。历史消息没有这个字段，继续走下面的老路。
+  // 兜底 key 照样排除，否则降级成「一律都弹」，又把用户 2026-09-29 拍板删掉的
+  // 兜底行为装了回来。
+  const metadataErrorKey = typeof message.metadata?.errorKey === 'string'
+    ? message.metadata.errorKey
+    : '';
+  if (metadataErrorKey && !UNNAMED_CAUSE_ERROR_KEYS.has(metadataErrorKey)) return true;
   if (isOutputLimitStopMessage(message)) return true;
   // 上下文溢出（引擎的自动整理没成功）同理：它是**引擎自己给出的处置判词**，
   // 不是我们猜的。这一行还兼一个接线作用 —— resolveActiveCoworkError 在本函数为假时

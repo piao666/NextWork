@@ -2229,6 +2229,25 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkErrorImageInputNotSupported: '当前模型不支持读图，请切换到支持图像输入的模型后再试。',
     coworkErrorCouldNotProcessPdf: '无法处理 PDF 文件。请尝试将 PDF 转换为文本格式后重新发送。',
     coworkErrorModelNotFound: '请求的模型不存在或不可用，请在设置中检查模型配置。',
+    // 以下 9 条此前只登记在 main 侧（src/main/i18n.ts），renderer 表里没有。两个后果
+    // 正好凑成 2026-10-12 客户机那条「引擎报了错、界面一个字都不弹」（会话 e3f78708
+    // 17:01 定时任务轮）：
+    //   ① t() 对缺失 key 原样返回 key 字面量（同上面 coworkErrorLobsterAILoginExpired
+    //      那段注释描述的老问题）；
+    //   ② isNamedCauseCopy 拿 CoworkErrorI18nKey **枚举**去遍历比对，而这几个 key
+    //      当时不在枚举里 —— 于是连「比不中」这一步都走不到，直接不在候选集合内。
+    // 2026-10-12 已把这批一并补进枚举（见 common/coworkErrorClassify.ts 尾部那段说明）。
+    // ⚠️ 文案必须与 src/main/i18n.ts 的同名条目**一字不差**：渲染侧就是靠整句比对
+    // 判定「这条错误说没说出原因」的。
+    coworkErrorAgentMissing: '这个数字员工已被删除，对话无法继续。请在左侧新建对话再试。',
+    coworkErrorEnterpriseCreditBatchesExpired: '企业额度已过期，请联系企业管理员续期后继续使用。',
+    coworkErrorEnterpriseMemberQuotaExhausted: '企业成员周期额度已用完，请联系企业管理员提升额度或等待下个周期重置。',
+    coworkErrorEnterprisePoolExhausted: '企业共享额度已用完，请联系企业管理员充值后继续使用。',
+    coworkErrorModelStreamEmptySseData: '模型流式响应格式异常：模型服务返回了空的 SSE data 帧。请稍后重试，或检查当前模型代理配置。',
+    coworkErrorModelStreamOnlyEmptySseData: '模型流式响应一直为空：模型服务连续返回空的 SSE data 帧。请稍后重试，或检查当前模型代理配置。',
+    coworkErrorOutputLimitNoSpace: '这次对话的内容已经超出模型能处理的长度，模型没有空间生成回复。请新建对话继续。',
+    coworkErrorOutputLimitReached: '模型单次回复达到了输出长度上限，任务没有完成。点「继续」让它接着写。',
+    coworkErrorOutputLimitReachedWithSettings: '模型单次回复达到了输出长度上限，任务没有完成。点「继续」让它接着写，或在模型设置里调大「最大输出 Token」。',
     coworkGatewaySessionSyncTimeout: 'NextWork 引擎响应缓慢，消息尚未发送。请等待 1~2 分钟后重新发送；若频繁出现，请检查系统内存与磁盘占用，并将 NextWork 加入杀毒软件白名单。',
     coworkErrorTranscriptOversized: '该任务的历史记录过大。为保护 AI 引擎，本次消息未发送；请新建任务继续，原任务记录仍会保留。',
     coworkErrorGatewayHeapOutOfMemory: '本地 AI 引擎内存不足并已自动重启。当前任务可能过大，请等待恢复后在新任务中继续。',
@@ -2304,6 +2323,11 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // 分开（暂停与取消是两句，定时任务运行历史亦然）；文案与详情页的
     // scheduledTasksRunCancelled 一字不差。
     coworkErrorCronRunCancelledByOperator: '本次运行已取消。',
+    // 引擎连终态事件都没给，客户端补报。两种来路：① 等满追踪窗口；② 进程重启后发现上一个
+    // 进程遗留的「执行中」（2026-10-12 客户机会话 da7f4b16 的 21:35 那轮属前者）。两种
+    // 用户看到的都只有一条空白，所以文案直说失败 + 点出常见原因。⚠️ 与 main 侧一字不差：
+    // 渲染侧判「这条错误说没说清原因」是整句比对，分叉就永远比不中。
+    coworkErrorCronRunNoResult: '本次定时任务运行失败：这一轮没有跑完，也没有任何结果。常见原因是运行过程中应用退出或被重启。',
     // 输出长度上限的**交互提醒卡片**上的按钮与文案（2026-10-10）。这一种的出口不是
     //「重发上一条用户消息」，而是「接着做」或「换个上下文重来」，判定与理由见
     // coworkActiveError 的 outputLimitStopped / outputLimitNoSpace。
@@ -6440,6 +6464,28 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
       'Unable to process the PDF file. Please try converting the PDF to text format and resend.',
     coworkErrorModelNotFound:
       'The requested model does not exist or is unavailable. Please check the model configuration in settings.',
+    // Nine entries that used to live only in src/main/i18n.ts — see the note on the
+    // Chinese entries above. Keep them character-for-character identical to the main
+    // process copy: the renderer decides "did this error name a cause?" by comparing
+    // whole sentences.
+    coworkErrorAgentMissing:
+      'This digital employee has been deleted, so this conversation cannot continue. Start a new conversation from the sidebar.',
+    coworkErrorEnterpriseCreditBatchesExpired:
+      'The enterprise quota has expired. Ask your enterprise admin to renew it.',
+    coworkErrorEnterpriseMemberQuotaExhausted:
+      'Your member quota for this cycle has been used up. Ask your enterprise admin to raise the quota, or wait for the next cycle.',
+    coworkErrorEnterprisePoolExhausted:
+      'The enterprise shared quota has been used up. Ask your enterprise admin to top up to continue.',
+    coworkErrorModelStreamEmptySseData:
+      'Model stream format error: the model service returned an empty SSE data frame. Please retry later or check the current model proxy configuration.',
+    coworkErrorModelStreamOnlyEmptySseData:
+      'Model stream stayed empty: the model service kept returning empty SSE data frames. Please retry later or check the current model proxy configuration.',
+    coworkErrorOutputLimitNoSpace:
+      'This conversation has grown beyond the length the model can handle, leaving no room for a reply. Start a new chat to continue.',
+    coworkErrorOutputLimitReached:
+      'The model hit its output length limit before finishing this task. Click Continue to let it resume.',
+    coworkErrorOutputLimitReachedWithSettings:
+      'The model hit its output length limit before finishing this task. Click Continue to let it resume, or raise Max Output Tokens in the model settings.',
     coworkGatewaySessionSyncTimeout:
       'The NextWork engine is responding slowly and your message has not been sent. Please wait a minute or two and resend. If this happens frequently, check system memory and disk usage, and add NextWork to your antivirus allowlist.',
     coworkErrorTranscriptOversized:
@@ -6508,6 +6554,10 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // things (the scheduled-task run history says so too). Matches
     // scheduledTasksRunCancelled.
     coworkErrorCronRunCancelledByOperator: 'This run was cancelled.',
+    // The engine never sent a terminal event; the client reports it either once the
+    // run tracking window expires or after a restart finds a stale 执行中 leftover.
+    // Keep identical to the main-process copy.
+    coworkErrorCronRunNoResult: 'This scheduled run failed: it did not finish and produced no result. The usual cause is the app being closed or restarted while it was running.',
     // Buttons and copy for the output-limit **interactive reminder card** (2026-10-10).
     // See coworkActiveError.outputLimitStopped / outputLimitNoSpace for why this case
     // exits differently. The "outputLimit" in the first three keys is a leftover: they
