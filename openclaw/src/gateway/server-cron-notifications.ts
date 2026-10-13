@@ -151,7 +151,7 @@ function appendCronRunStarted(
   const timestamp = formatZonedTimestamp(new Date(runAtMs), {
     timeZone: resolveUserTimezone(config.agents?.defaults?.userTimezone),
   });
-  return timestamp ? `${message}\nRun started: ${timestamp}` : message;
+  return timestamp ? `${message}\n开始时间：${timestamp}` : message;
 }
 
 function appendCronFailureAlertDetails(
@@ -165,7 +165,7 @@ function appendCronFailureAlertDetails(
     jobId,
     runId: runAtMs ? createCronExecutionId(jobId, runAtMs) : undefined,
   });
-  return inspectUrl ? `${withRunStarted}\nInspect: ${inspectUrl}` : withRunStarted;
+  return inspectUrl ? `${withRunStarted}\n查看详情：${inspectUrl}` : withRunStarted;
 }
 
 function buildCronFinishedWebhookPayload(evt: CronEvent) {

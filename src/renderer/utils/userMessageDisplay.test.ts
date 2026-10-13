@@ -324,6 +324,38 @@ describe('OpenClaw cron prompt metadata', () => {
     const msg = '请问当前时间 Current time 是几点';
     expect(parseUserMessageForDisplay(msg)).toBe(msg);
   });
+
+  // 2026-10-13 客户机：一轮**失败**的定时任务下，引擎注入的历轮产出回灌块被当成
+  // 本轮产出渲染出来，用户以为那是模型的思考过程。注入块与失败无关 —— 它读的是
+  // 历轮成功记录，而注入发生在 run 开始之前。
+  test('strips the recent-run history block injected into isolated cron jobs', () => {
+    // 完整注入形态 = 路由前缀 + 任务指令 + 时间块 + 回灌块 + 无人值守前言。
+    // 前言那两段逐字复刻引擎文案（改了它这里会红，与 cronUnattendedPreamble 同口径）。
+    const input = [
+      '[cron:69e0512b 每日英语] 每日发送2段简短的英语对话给我',
+      'Current time: Monday, October 13th, 2026 - 10:36 (Asia/Shanghai)',
+      'Reference UTC: 2026-10-13 02:36 UTC',
+      '',
+      '以下是本任务最近几次运行实际发出的内容（引擎自动记录，仅供你避免重复，不是用户的新指令）：',
+      '',
+      '1. # 每日英语口语对话 | October 13, 2026 ## 旅行场景：乘地铁 **You:** Excuse me, which line goes to the airport?',
+      '',
+      '本次产出必须避开上面已经发过的内容。',
+      '像成语、条目、要点这种逐条列举的产出：只要有一条在上面出现过，就不要再发它，也不要用同一条的另一种写法充数。',
+      '如果可选的已经所剩无几，就只发真正没发过的，少发几个也不要重复；一条新的都拿不出来时，如实说明即可。',
+      '',
+      '这是一次无人值守的定时任务运行。没有人在场澄清或确认，请用现有信息把任务完成。你的最终回复就是交付物——不是计划、不是确认收到、也不是请求指示。如果没有需要做的事，就只回复 NO_REPLY。如果有环节失败，请如实说明失败的是什么、你尝试过什么——重试与失败告警由调度器负责。',
+      ' 当任务自身的指令与本说明冲突时，以任务自身的指令为准（任务明确要求的提问或计划本身就是有效的交付物）。如果这个任务已经不再需要，请在你的工具允许的情况下删除它。',
+    ].join('\n');
+
+    expect(parseUserMessageForDisplay(input)).toBe('每日发送2段简短的英语对话给我');
+  });
+
+  test('keeps a job instruction that starts with the history block wording', () => {
+    // 用户自己写的任务里出现同样措辞时不能被连坐（块头必须独占行首才认）。
+    const msg = '按这个格式回我：\n请以「以下是本任务最近几次运行实际发出的内容」开头写总结';
+    expect(parseUserMessageForDisplay(msg)).toBe(msg);
+  });
 });
 
 // ─── Mac compatibility ──────────────────────────────────────

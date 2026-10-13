@@ -443,7 +443,7 @@ describe("cron failure alert account routing", () => {
         startedAt: 1_000,
         endedAt: 2_000,
       },
-      expectedText: 'Automation "Topic-routed job" delivery failed',
+      expectedText: '定时任务「Topic-routed job」投递失败',
       expectAlert: true,
     },
     {
@@ -454,7 +454,7 @@ describe("cron failure alert account routing", () => {
         startedAt: 1_000,
         endedAt: 2_000,
       },
-      expectedText: 'Automation "Topic-routed job" failed 1 times',
+      expectedText: '定时任务「Topic-routed job」已连续失败 1 次',
       expectAlert: true,
     },
     {
@@ -528,7 +528,7 @@ describe("cron failure alert account routing", () => {
         threadId: undefined,
         inheritSessionThread: false,
         payload: expect.objectContaining({
-          text: `${expectedText}\nCheck automation history for details.`,
+          text: `${expectedText}\n请到定时任务运行历史查看详情。`,
         }),
       }),
     );
@@ -598,7 +598,7 @@ describe("cron failure alert account routing", () => {
       expect(sendCronFailureAlert).toHaveBeenCalledWith(
         expect.objectContaining({
           payload: {
-            text: 'Automation "Recorded delivery" delivery failed\nLast error: recorded transport failure',
+            text: '定时任务「Recorded delivery」投递失败\n最近错误：recorded transport failure',
           },
         }),
       );

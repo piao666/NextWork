@@ -100,6 +100,25 @@ describe('resolveNextAutoFailoverModel 候选解析', () => {
     })).toBe('qwen3.6-flash');
   });
 
+  // 能力证伪清单（AUTO_FAILOVER_UNFIT_MODELS）：MiniMax-M2.5 不会用引擎的
+  // tool-search 目录机制，挑中它等于把整轮任务交给一个必然空转的模型
+  // （2026-10-13 定时任务实证，见该常量注释）。因为它在 default 链头，空 tried
+  // 时也必须跳过 —— 这正是「兜底每轮都挑同一个哑巴模型」的入口。
+  test('能力证伪的模型不进候选：空 tried 也跳过链头的 MiniMax-M2.5', () => {
+    expect(resolveNextAutoFailoverModel({
+      tier: 'default',
+      triedModels: [],
+    })).toBe('qwen3.6-flash');
+  });
+
+  test('能力证伪的模型即使目录里有、没试过，也不补位', () => {
+    expect(resolveNextAutoFailoverModel({
+      tier: 'default',
+      triedModels: [],
+      availableModelIds: new Set(['MiniMax-M2.5', 'doubao-seed-2-0-lite-260215']),
+    })).toBe('doubao-seed-2-0-lite-260215');
+  });
+
   test('ref 归一化：lobsterai-server/ 前缀的 tried 同样命中', () => {
     expect(resolveNextAutoFailoverModel({
       tier: 'strong',

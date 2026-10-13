@@ -459,8 +459,8 @@ describe("cron batch outcome finalization", () => {
     );
     expect(enqueueSystemEvent.mock.calls[0]?.[0]).toContain("Recurring report");
     expect(enqueueSystemEvent.mock.calls[0]?.[0]).toContain(job.id);
-    expect(enqueueSystemEvent.mock.calls[0]?.[0]).toContain("10 consecutive run failures");
-    expect(enqueueSystemEvent.mock.calls[0]?.[0]).toContain("Cause: timeout");
+    expect(enqueueSystemEvent.mock.calls[0]?.[0]).toContain("10 次运行失败");
+    expect(enqueueSystemEvent.mock.calls[0]?.[0]).toContain("原因：请求超时");
     expect(enqueueSystemEvent.mock.calls[0]?.[0]).not.toContain("/private/agent/work");
     expect(resolveOriginDeliveryContext).toHaveBeenCalledWith({
       agentId: "main",
@@ -539,7 +539,7 @@ describe("cron batch outcome finalization", () => {
     expect(order).toEqual(["notify", "heartbeat"]);
     expect(enqueueSystemEvent).toHaveBeenCalledOnce();
     expect(enqueueSystemEvent.mock.calls[0]?.[0]).toContain(
-      "Check automation history for details.",
+      "请到定时任务运行历史查看详情。",
     );
     expect(enqueueSystemEvent.mock.calls[0]?.[0]).not.toContain(
       "next run is outside the supported Date range",

@@ -247,8 +247,8 @@ describe("cron stream trigger composition", () => {
       expect(alert?.to).toBe("19098680");
       expect(alert?.payload).toEqual({
         text:
-          'Automation "failing stream payload" failed 1 times\n' +
-          "Check automation history for details.",
+          '定时任务「failing stream payload」已连续失败 1 次\n' +
+          "请到定时任务运行历史查看详情。",
       });
       expect(alert?.job.state.lastError).toBe("boom");
     } finally {

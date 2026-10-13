@@ -15,8 +15,34 @@ const WEEKDAY_NAMES = ['星期日', '星期一', '星期二', '星期三', '星�
 
 const pad2 = (value: number): string => String(value).padStart(2, '0');
 
+// 未来两周的「日期 → 星期」对照表，与引擎路径（openclawLocalTimeContextPrompt）
+// 同一套口径，计算方式对齐 SKILLs/chinese-calendar/scripts/workdays.js：按 UTC
+// 构造、getUTCDay() 取星期，避免本地时区把日期推前/推后一天。
+// 2026-10-13 实测：只给"今天"时，模型仍把 10月18日（周日）标成周六，索性把表
+// 直接给它，禁止推算。表只依赖年月日，同一天内恒定，不破坏 system prompt 的
+// 前缀缓存。
+const FORECAST_WEEKDAY_DAYS = 14;
+
+const formatUpcomingWeekdays = (now: Date): string[] => {
+  const lines: string[] = [];
+  const baseYear = now.getFullYear();
+  const baseMonth = now.getMonth() + 1;
+  const baseDate = now.getDate();
+  for (let offset = 0; offset < FORECAST_WEEKDAY_DAYS; offset += 1) {
+    const cursor = new Date(Date.UTC(baseYear, baseMonth - 1, baseDate + offset));
+    const date = `${cursor.getUTCFullYear()}-${pad2(cursor.getUTCMonth() + 1)}-${pad2(cursor.getUTCDate())}`;
+    const suffix = offset === 0 ? '（今天）' : '';
+    lines.push(`  ${date} ${WEEKDAY_NAMES[cursor.getUTCDay()]}${suffix}`);
+  }
+  return lines;
+};
+
 export const buildDateAnchorInstruction = (now: Date = new Date()): string => {
   const date = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`;
   const weekday = WEEKDAY_NAMES[now.getDay()];
-  return `[Date anchor] 今天是 ${date} ${weekday}。涉及日期/星期的换算一律以本行为准，不要凭记忆推。`;
+  return [
+    `[Date anchor] 今天是 ${date} ${weekday}。涉及日期/星期的换算一律以本行为准，不要凭记忆推。`,
+    '[Date anchor] 未来两周日期与星期的对照表——照抄，不要自己推算：',
+    ...formatUpcomingWeekdays(now),
+  ].join('\n');
 };

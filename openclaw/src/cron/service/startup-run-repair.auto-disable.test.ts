@@ -84,7 +84,7 @@ describe("startup run repair auto-disable", () => {
     deferredNotifications[0]?.();
     expect(enqueueSystemEvent).toHaveBeenCalledOnce();
     expect(enqueueSystemEvent.mock.calls[0]?.[0]).toContain(
-      "Check automation history for details.",
+      "请到定时任务运行历史查看详情。",
     );
     expect(enqueueSystemEvent.mock.calls[0]?.[0]).not.toContain("timeout");
     expect(requestHeartbeat).toHaveBeenCalledOnce();
@@ -207,8 +207,8 @@ describe("startup run repair auto-disable", () => {
           reason: "wake",
         }),
       );
-      expect(prompts[0]).toContain('Automation "Important report" was auto-disabled');
-      expect(prompts[0]).toContain("10 consecutive run failures");
+      expect(prompts[0]).toContain('定时任务「Important report」已连续 10 次运行失败');
+      expect(prompts[0]).toContain("10 次运行失败");
       expect(prompts[0]).toContain("openclaw automations enable restart-auto-disable-notification");
       expect(prompts[0]).toContain("Please relay this reminder to the user");
     } finally {

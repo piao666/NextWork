@@ -1,7 +1,7 @@
 import { net } from 'electron';
 import http from 'http';
 
-import { isLobsterAIQuotaExhaustedError, isUpstreamContentInspectionError } from '../../common/coworkErrorClassify';
+import { isLobsterAIQuotaExhaustedError, isPreDeductionShortOfBalanceError, isUpstreamContentInspectionError } from '../../common/coworkErrorClassify';
 import {
   AuthRefreshOutcome,
   AuthRefreshReason,
@@ -149,10 +149,34 @@ export type OpenClawTokenProxyConfig = {
   onUnexpectedClose?: () => void;
 };
 
+/**
+ * 上游因「额度不足」拒了请求的现场证据。
+ *
+ * 这个 proxy 是引擎与上游之间的中间层，**上游的响应体只在这里完整出现过一次** ——
+ * 引擎的 failover 层会把原文洗成 `LLM request failed.`（见 openclawRuntimeAdapter
+ * 的 resolveOpenClawRuntimeError），下游再想判「到底是哪一种余额不足」就只能靠这份证据。
+ */
 type OpenClawTokenProxyQuotaError = {
   message: string;
   code?: string | number;
   capturedAt: number;
+  /**
+   * 「账上还有钱，只是不够**这一轮**」这一面。
+   *
+   * ⚠️ 上游对「真没钱」和「余额够别的、只是不够这轮」回的是**同一段预扣费话术**
+   * （`预扣费额度失败, 用户剩余额度: ¥x, 需要预扣费额度: ¥y`），字面上分不出来，
+   * 只有两个金额的数值比较能分开 —— 判据在 common/coworkErrorClassify 的
+   * isPreDeductionShortOfBalanceError，这里只负责把结论留住。
+   *
+   * 为什么要落在取证当场、而不是让每个下游自己拿 message 再判一遍：可搜文本是
+   * `message + code + 整段 payload` 拼出来的，而 `message` 字段本身可能被上游
+   * 截断（金额只剩一半时就退化成「真没钱」，判出相反的结论）。留成布尔值最稳。
+   *
+   * 消费方（2026-10-13 起）：resolveOpenClawRuntimeError 用它决定会话/详情页该说
+   * 「换便宜模型」还是「请充值」；modelUnavailable 的两个换模型判据用它放行。
+   * 两面文案的完整分歧见 docs/error/2026-10-13-定时任务余额不足两面文案不一致.md。
+   */
+  preDeductionShortOfBalance?: boolean;
 };
 
 /**
@@ -1018,15 +1042,32 @@ function extractQuotaErrorFromProxyErrorPayload(
     const code = getErrorCode(parsed);
     const isErrorPayload = event === 'error' || parsed.type === 'error' || parsed.error != null;
     const searchable = `${message} ${code ?? ''} ${payload}`;
-    if (isErrorPayload && isLobsterAIQuotaExhaustedError(searchable)) {
+    // ⚠️ 预扣费拒付必须**单独开一条门**，不能指望 isLobsterAIQuotaExhaustedError 兜住：
+    // 它的宽判据认的是「余额/额度 + 不足」，而预扣费那段的措辞是
+    // 「预扣费额度失败, 用户剩余额度: ¥0.04, 需要预扣费额度: ¥0.11」——「额度」后面
+    // 跟的是「失败」和冒号，一个 pattern 都命中不了（2026-10-13 实测）。
+    // 上游带 4020x 业务码时才会被窄判据接住，带不带码上游自己也不稳定，所以两条
+    // 并集判定，缺一条就会有整类失败在 proxy 侧不留痕。
+    const preDeductionShortOfBalance = isPreDeductionShortOfBalanceError(searchable);
+    if (
+      isErrorPayload
+      && (isLobsterAIQuotaExhaustedError(searchable) || preDeductionShortOfBalance)
+    ) {
       return {
         message: message || payload,
         ...(code !== undefined ? { code } : {}),
+        ...(preDeductionShortOfBalance ? { preDeductionShortOfBalance: true } : {}),
       };
     }
   } catch {
-    if (event === 'error' && isLobsterAIQuotaExhaustedError(payload)) {
-      return { message: payload };
+    if (event === 'error') {
+      const preDeductionShortOfBalance = isPreDeductionShortOfBalanceError(payload);
+      if (isLobsterAIQuotaExhaustedError(payload) || preDeductionShortOfBalance) {
+        return {
+          message: payload,
+          ...(preDeductionShortOfBalance ? { preDeductionShortOfBalance: true } : {}),
+        };
+      }
     }
   }
 

@@ -92,7 +92,7 @@ describe.sequential("CronService silent failure alerts", () => {
           expect(persisted?.state.lastFailureAlertAtMs).toBeDefined();
           expect(sendCronFailureAlert).toHaveBeenCalledOnce();
           expect(sendCronFailureAlert.mock.calls[0]?.[0].payload.text).toContain(
-            'Automation "mount check" failed 1 times',
+            '定时任务「mount check」已连续失败 1 次',
           );
         } finally {
           cron.stop();

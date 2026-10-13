@@ -87,6 +87,40 @@ describe('isScheduledTaskModelUnavailableError / pre-deduction shortage', () => 
   });
 });
 
+// proxy 手里的面别证据 —— 上面那些用例吃的都是**带原文**的 lastError，而引擎还有一条
+// 出口把同一份 403 洗成 `LLM request failed.`（2026-10-13 客户机「娱乐新闻」
+// Job 69e0512b 相邻两轮就跑出了两种出口），那种 lastError 里两个金额一个字都不剩，
+// 文本判据整条读不出面别，换模型环节因此失效。而 token proxy 两次都见过上游原文，
+// 它存下来的那个布尔是唯一能救回这一轮的东西。只有 main 进程拿得到（proxy 在 main 里），
+// renderer 那几个调用点不传即可、行为与从前一字不差。
+describe('proxy 的预扣费面别证据', () => {
+  const SCRUBBED = 'LLM request failed.';
+  const evidence = { preDeductionShortOfBalance: true };
+
+  test('放行被引擎洗掉原文的那一轮', () => {
+    expect(isScheduledTaskModelUnavailableError(SCRUBBED)).toBe(false);
+    expect(isScheduledTaskModelUnavailableError(SCRUBBED, evidence)).toBe(true);
+  });
+
+  test('兜底决议同样认它，否则会判成 retry-current 拿同一个贵模型重跑', () => {
+    expect(isUpstreamModelRejectionError(SCRUBBED)).toBe(false);
+    expect(isUpstreamModelRejectionError(SCRUBBED, evidence)).toBe(true);
+  });
+
+  test('翻不了「真欠费」的案 —— 那种换哪个模型都跑不动', () => {
+    const genuinelyEmpty = '403 用户额度不足, 剩余额度: ¥0.000000';
+    expect(isScheduledTaskModelUnavailableError(genuinelyEmpty, evidence)).toBe(false);
+    expect(isUpstreamModelRejectionError(genuinelyEmpty, evidence)).toBe(false);
+  });
+
+  test('不传证据时行为与从前一字不差', () => {
+    expect(isScheduledTaskModelUnavailableError(SCRUBBED)).toBe(false);
+    expect(isUpstreamModelRejectionError(SCRUBBED)).toBe(false);
+    expect(isScheduledTaskModelUnavailableError('agent timeout')).toBe(false);
+    expect(isUpstreamModelRejectionError('agent timeout')).toBe(false);
+  });
+});
+
 // 兜底决议的第二道闸：这一轮是不是**上游**把模型拒了。为真才跳过 retry-current ——
 // 否则「模型还在目录里 → 拿同一个模型重跑一次」，而余额不会因为刷新目录而变，必然
 // 再回同一句 403（现场那三个任务每轮都这么自旋）。

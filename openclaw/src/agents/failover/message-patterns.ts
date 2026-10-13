@@ -237,6 +237,15 @@ const ERROR_PATTERNS = {
     "账户余额不足",
     "欠费",
     "账户已欠费",
+    // LobsterAI patch: our gateway rejects a run up front when the remaining
+    // balance cannot cover this turn's pre-deduction (HTTP 403, not 402):
+    //   "403 预扣费额度失败, 用户剩余额度: ¥0.04, 需要预扣费额度: ¥0.11"
+    // Without these the text falls through to the auth lane on its bare "403"
+    // (see the ordering in failover/classify.ts) and the failure notice tells
+    // the user to re-authenticate instead of topping up. Keep ahead of the
+    // rate-limit lane, which also lists 额度不足.
+    "预扣费额度失败",
+    "额度不足",
     // Volcengine Coding Plan entitlement failure. Official Ark error code:
     // HTTP 400 + InvalidSubscription means the plan is missing or expired.
     VOLCENGINE_INVALID_SUBSCRIPTION_RE,

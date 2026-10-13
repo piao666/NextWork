@@ -22,13 +22,15 @@ test('原模型还在目录里：照旧重跑，不换', async () => {
 test('原模型没了但在 default 档：同档换，保留原 provider 前缀', async () => {
   const plan = await planCronModelFallback({
     currentModelRef: 'lobsterai-server/qwen3.6-flash',
-    availableModelIds: catalog('MiniMax-M2.5'),
+    availableModelIds: catalog('doubao-seed-2-0-lite-260215'),
     resolvePromptTier: promptTier('strong'),
   });
-  // qwen3.6-flash 自己也死了（不在快照里），链往下走到 MiniMax-M2.5。
+  // qwen3.6-flash 自己也死了（不在快照里），链往下走到 doubao-seed-2-0-lite。
+  // （default 链头虽是 MiniMax-M2.5，但它在 AUTO_FAILOVER_UNFIT_MODELS 里，
+  // 不当候选 —— 所以代表模型取链上下一个真正会被选中的。）
   expect(plan).toEqual({
     action: 'switch',
-    modelRef: 'lobsterai-server/MiniMax-M2.5',
+    modelRef: 'lobsterai-server/doubao-seed-2-0-lite-260215',
     tier: 'default',
     decidedBy: 'same-tier',
   });
@@ -109,12 +111,12 @@ test('原 ref 已丢失：按任务内容判档换一个，并补回服务端前
 test('原 ref 已丢失且判不出档：按 default 档处理', async () => {
   const plan = await planCronModelFallback({
     currentModelRef: '   ',
-    availableModelIds: catalog('MiniMax-M2.5'),
+    availableModelIds: catalog('qwen3.6-flash'),
     resolvePromptTier: promptTier(null),
   });
   expect(plan).toEqual({
     action: 'switch',
-    modelRef: 'lobsterai-server/MiniMax-M2.5',
+    modelRef: 'lobsterai-server/qwen3.6-flash',
     tier: 'default',
     decidedBy: 'prompt-tier',
   });
@@ -133,11 +135,11 @@ test('原 ref 已丢失：显式退回旧语义（放弃）', async () => {
 test('原 ref 已丢失：前缀可由调用方覆盖', async () => {
   const plan = await planCronModelFallback({
     currentModelRef: '',
-    availableModelIds: catalog('MiniMax-M2.5'),
+    availableModelIds: catalog('qwen3.6-flash'),
     resolvePromptTier: promptTier('default'),
     providerPrefixWhenCurrentRefMissing: 'custom-provider/',
   });
-  expect(plan).toMatchObject({ action: 'switch', modelRef: 'custom-provider/MiniMax-M2.5' });
+  expect(plan).toMatchObject({ action: 'switch', modelRef: 'custom-provider/qwen3.6-flash' });
 });
 
 test('原 ref 已丢失：没有目录照样放弃', async () => {
@@ -167,9 +169,11 @@ test('原 ref 已丢失：tried 里的空串不干扰挑选', async () => {
     triedModelIds: ['', '   '],
     resolvePromptTier: promptTier('default'),
   });
+  // 快照里的 MiniMax-M2.5 是链头但已在 AUTO_FAILOVER_UNFIT_MODELS 里 —— 就算
+  // 没试过也不补位，于是选中链上下一个 qwen3.6-flash。空串不会误伤它。
   expect(plan).toEqual({
     action: 'switch',
-    modelRef: 'lobsterai-server/MiniMax-M2.5',
+    modelRef: 'lobsterai-server/qwen3.6-flash',
     tier: 'default',
     decidedBy: 'prompt-tier',
   });

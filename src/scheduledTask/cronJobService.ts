@@ -6,6 +6,7 @@ import {
   isManagedSessionKey,
   parseChannelSessionKey,
 } from '../main/libs/openclawChannelSessionSync';
+import { peekRecentOpenClawTokenProxyQuotaError } from '../main/libs/openclawTokenProxy';
 import { OPENCLAW_ENGINE_HOME_DIRNAME } from '../shared/openclawEngineHome';
 import { PlatformRegistry } from '../shared/platform';
 import type {
@@ -1781,7 +1782,15 @@ export class CronJobService {
     const hook = this.onModelUnavailableFailure;
     if (!hook || !job.enabled) return;
     const lastError = task.state.lastError;
-    if (!lastError || !isScheduledTaskModelUnavailableError(lastError)) return;
+    // proxy 的证据与 lastError 是同一次失败的两种记录：引擎把上游 403 原文洗成
+    // `LLM request failed.` 的那一轮（出口见 resolveOpenClawRuntimeError），只有
+    // proxy 还留着「余额够别的、只是不够这一轮」这个事实。不传它，整个换模型环节
+    // 对那一轮就是失效的 —— 2026-10-13 客户机实测：同一任务相邻两轮，拿到原文的
+    // 那轮自动换了便宜模型并跑通，只拿到 `LLM request failed.` 的那轮直接失败。
+    if (!lastError || !isScheduledTaskModelUnavailableError(lastError, {
+      preDeductionShortOfBalance:
+        peekRecentOpenClawTokenProxyQuotaError()?.preDeductionShortOfBalance === true,
+    })) return;
     // 这里**不**放宽空 model（对比 maybeCheckModelBeforeRun 那一处）：这个钩子
     // 只在任务报了"模型不可用"之后才接手，而空 model 的任务走的是引擎的 auto
     // 路由 —— 那一轮不会报 model not allowed（实机：成语任务被清空后每轮都跑

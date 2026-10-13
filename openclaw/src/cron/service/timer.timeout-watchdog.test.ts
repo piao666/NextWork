@@ -820,8 +820,8 @@ describe("cron service timer regressions", () => {
         }),
         payload: {
           text:
-            'Automation "before agent reply unhandled regression" failed 1 times\n' +
-            "Check automation history for details.",
+            '定时任务「before agent reply unhandled regression」已连续失败 1 次\n' +
+            "请到定时任务运行历史查看详情。",
         },
         runAtMs: expect.any(Number),
         channel: "telegram",

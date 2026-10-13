@@ -12,7 +12,11 @@ import { normalizeAnyChannelId } from "../../channels/registry-normalize.js";
 import { resolveTargetPrefixedChannel } from "../../infra/outbound/channel-target-prefix.js";
 import { normalizeTargetForProvider } from "../../infra/outbound/target-normalization.js";
 import { resolveCronDeliveryPlan, resolveFailureDestination } from "../delivery-plan.js";
-import { cronFailureDetailLines } from "../failure-notification-text.js";
+import {
+  cronFailureDetailLines,
+  formatFailoverReasonText,
+  stripErrorClassPrefix,
+} from "../failure-notification-text.js";
 import type {
   CronFailureNotificationDelivery,
   CronFailureNotificationDetail,
@@ -251,17 +255,20 @@ function emitFailureAlert(
   const errorReason = params.status === "error" ? params.errorReason : undefined;
   // Keep alert bodies compact because they may route through chat channels
   // with notification previews and provider-specific message limits.
-  const statusVerb = params.status === "skipped" ? "skipped" : "failed";
-  const detailLabel = params.status === "skipped" ? "Skip reason" : "Last error";
+  const statusLabel = params.status === "skipped" ? "已连续跳过" : "已连续失败";
+  const detailLabel = params.status === "skipped" ? "跳过原因" : "最近错误";
   const detailLines =
     params.route.mode === "webhook"
       ? [
-          ...(errorReason ? [`Cause: ${errorReason}`] : []),
-          `${detailLabel}: ${truncateUtf16Safe(params.error?.trim() || "unknown reason", 200)}`,
+          ...(errorReason ? [`原因：${formatFailoverReasonText(errorReason, params.error)}`] : []),
+          `${detailLabel}：${truncateUtf16Safe(
+            stripErrorClassPrefix(params.error?.trim() || "unknown reason") || "unknown reason",
+            200,
+          )}`,
         ]
-      : cronFailureDetailLines(errorReason, params.failureNotificationDetail);
+      : cronFailureDetailLines(errorReason, params.failureNotificationDetail, params.error);
   const text = [
-    `Automation "${safeJobName}" ${statusVerb} ${params.consecutiveErrors} times`,
+    `定时任务「${safeJobName}」${statusLabel} ${params.consecutiveErrors} 次`,
     ...detailLines,
   ].join("\n");
   const oauthRefreshFailure = params.error ? classifyOAuthRefreshFailure(params.error) : null;
@@ -403,11 +410,15 @@ export function finalizeCronFailureNotifications(
     const detailLines =
       route.mode === "webhook"
         ? [
-            `Last error: ${truncateUtf16Safe(job.state.lastDeliveryError?.trim() || "unknown reason", 200)}`,
+            `最近错误：${truncateUtf16Safe(
+              stripErrorClassPrefix(job.state.lastDeliveryError?.trim() || "unknown reason") ||
+                "unknown reason",
+              200,
+            )}`,
           ]
         : cronFailureDetailLines(job.state.lastErrorReason);
     const payload: ReplyPayload = {
-      text: [`Automation "${job.name || job.id}" delivery failed`, ...detailLines].join("\n"),
+      text: [`定时任务「${job.name || job.id}」投递失败`, ...detailLines].join("\n"),
     };
     const notify = () =>
       transportFailureAlert(state, {

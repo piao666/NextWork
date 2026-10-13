@@ -1,5 +1,84 @@
 # OpenClaw v2026.8.1 patch notes
 
+## ⚠️ 6.1 有、8.1 未落地且未退役的 3 个 patch（2026-10-13 核实）
+
+这三条 patch 在 `scripts/patches/v2026.6.1/` 里存在，8.1 树里**没有**，而且**既不在
+`RETAINED_PATCHES` 也不在 `RETIRED_PATCHES`**。没有任何机制会发现这件事 ——
+`v20260801UpgradeDecisions.test.ts` 的 `ships exactly the reviewed patch set` 只把 **8.1 目录**
+与白名单做集合相等，「6.1 目录里有没有 patch 没被处置」不在检查范围内，漏掉不报错。
+本节存在的唯一目的：**别让下次升级的人把它们当「疑似缺失」从头再查一遍。**
+
+**完整判据**（复核用）：
+
+```sh
+comm -23 <(ls scripts/patches/v2026.6.1/*.patch | xargs -n1 basename | sort) \
+         <(ls scripts/patches/v2026.8.1/*.patch | xargs -n1 basename | sort)
+```
+
+17 个差集里 13 个在 `RETIRED_PATCHES`（明确退役），1 个是 1013 当天的
+`zz-openclaw-cjk-billing-failure-copy.patch`（已由 `openclaw-cron-failure-copy-zh.patch`
+重新落地，见下一节），剩下就是本节这三条。
+
+**定性方法**（三步，缺一不可）：① 反向 `git apply -R --check --directory=openclaw` ——
+能打上说明树里已有等效 post-image；② 把 patch 里新增的**特征符号**在 `openclaw/src/` 里 grep
+—— 零命中说明上游没有原样保留；③ 逐条读语义比对，因为上游可能换了实现形态。
+⚠️ 第②步必须有对照组：这三条查的时候，同批查的 `REASONING_ONLY_RETRY_INSTRUCTION` 与
+`hasAttemptTerminalState` 在 8.1 树里**都有**，证明 grep 不是假阴性。
+
+### `openclaw-cron-yield-descendant-finalization.patch` —— 部分吸收，残留风险小
+
+- **已吸收的那半**：「后代结算」。8.1 的
+  `cron/isolated-agent/delivery-dispatch-policy.ts:119-175` 的 `resolveDescendantSubagentFollowup`
+  + `spawnOnlyHandoff` 门禁 + `CronRunContinuationSession`（`run-session-state.ts:70`）配合
+  `agents/subagents/completion/subagent-completion-delivery.ts:113-158` 的 agentTurn 恢复父会话，
+  **形态比 patch 更宽**。patch 里只被 mock 的两个函数在 8.1 是真实代码：
+  `cron/isolated-agent/subagent-followup.ts:25` `readDescendantSubagentFallbackReply`、
+  `:92` `waitForDescendantSubagentSummary`。
+- **缺的那半**：显式 yield 续跑循环 —— `MAX_CRON_YIELD_CONTINUATIONS = 6`、
+  `buildCronYieldContinuationPrompt`，以及 `attempt.ts` 的排队 steering 守卫（8.1 改成
+  `sessions_yield` 立即 abort 当前 run）。
+- **影响**：小。8.1 靠「每次子代完成 → enqueue agentTurn」覆盖了「恢复同一 run 继续干活」，
+  只是没有 6 次的封顶循环；**没有实证缺陷**。唯一残余不确定：8.1 剩的那条 interim 重试明确
+  排除有后代的 run（`run-executor.ts:1037-1090`，`!hasFreshDescendants && !hasActiveDescendants`）。
+
+### `openclaw-dashscope-context-cache.patch` —— 部分吸收，**有实际影响**
+
+- **能力本体还在**：把 `cache_control` 打到 openai-completions payload 的逻辑搬到了
+  `packages/ai/src/transports/openai-completions-params.ts:300-384`
+  （`resolveAnthropicCacheControl` / `applyAnthropicCacheControl`，在 `:504-506` 调用）。
+- **缺口 1**：运行时开关 `contextCacheProvider` / `contextCacheMode` 消失（全树 grep 不到）。
+  8.1 里等价声明只能靠 **config 级**的 `model.compat.cacheControlFormat: "anthropic"`
+  （`src/config/zod-schema.core.ts:354`）—— per-model，不是运行时 params。
+- **缺口 2（致命）**：`src/agents/embedded-agent-runner/prompt-cache-retention.ts:49` 的显式旁路
+  没了，仍是 `if (!family && !googleEligible && !cacheKeyEligible) return undefined;`，末尾 `:66`
+  也只 `family === "anthropic-direct"` 才返回 short。**自建 openai-completions provider 的
+  `cacheRetention` 仍会被直接丢弃** —— 这正是该 patch 当初存在的理由。
+- **影响**：lobsterai-server 上的 DashScope/Qwen 与 `claude-sonnet-4-6-YoudaoInner` 代理
+  **拿不到 prompt 缓存**（成本 / 延迟，不是故障）。8.1 仅有的两条自动 anthropic 标记路径
+  （OpenRouter 的 `openai-completions-compat.ts:161-164`、各 extension 自建 wrapper）都命中不了
+  这两个场景。
+
+### `openclaw-kimi-k3-length-continuation.patch` —— 部分吸收，**且上游反向变了**
+
+- **已吸收**：config `thinkingLevelMap`（`src/config/zod-schema.core.ts:465-478`，连注释都逐字
+  相同）、`hasAttemptTerminalState`（重构进
+  `run/attempt-terminal-evidence.ts:76-98`）、incomplete-turn 的可见性分类。
+- **缺的**：length 截断后的**自动续写重试**（`DEFAULT_LENGTH_LIMITED_RETRY_LIMIT = 1`、
+  `LENGTH_LIMITED_RETRY_INSTRUCTION`、`resolveLengthLimitedRetryInstruction`）——
+  `run.ts` 里没有任何 length 续写计数。
+- **上游是反向选择的**（这条最关键）：8.1 的
+  `run/incomplete-turn-classification.ts:65-68` 判 `stopReason === "length" && !hasTerminalOutput
+  && !hasAssistantVisibleText` —— 比 6.1 patch 版多了 `&& !hasAssistantVisibleText`。即
+  **6.1 patch 认为「length + 有可见文本」仍是 incomplete（该续写）；8.1 认为那是已完成的半截
+  答案，直接投递并附 `TRUNCATED_REPLY_NOTICE_TEXT`（`run/incomplete-turn-resolution.ts:251`），
+  不重试。** `run/terminal-resolution.ts:605` 就是「投递半截文本 + 截断提示」那条分支。
+- ⚠️ 因此 patch 里那条测试（`surfaces token-limited partial text as an incomplete turn after
+  retries`）在 8.1 的语义下**不成立** —— 若要迁这条，是在推翻上游的取舍，以后每次合上游都要对拉。
+
+**处置（用户 2026-10-13 拍板）**：**先记档，不迁移、不标退役**。日后要处理时的落点分别是 ——
+dashscope 那条收益最实（重加运行时开关 + retention 旁路）；kimi 那条需要产品先确认「确实要
+截断后自动续写」；cron yield 那条基本不用动。
+
 ## 本地 skip-worktree 标记（0920）
 
 `openclaw-antml-tool-call-sanitizer.patch`、`openclaw-chat-send-tools-allow.patch`、
@@ -1883,3 +1962,71 @@ apiKey 是真凭证（登录 accessToken），熔断有语义；NextWork 迁到 
 `openclaw:runtime:*`）。已发布的 1.0 / 1.0.1 不受本 patch 影响，要发新包才生效。
 
 **退役条件**：上游 `isAuthCooldownBypassedForProvider` 自带 `lobsterai-server` 时删掉本 patch。
+
+## 定时任务失败通报中文化 + 余额文案与 App 逐字对齐（1013）
+
+`openclaw-cron-failure-copy-zh.patch` 把定时任务失败通报整条中文化，并让 `billing`
+这一种原因的说法与 App 界面**逐字一致**。
+
+**为什么需要**：失败通报由引擎直发渠道（钉钉），**完全不经过客户端**的
+`classifyErrorKey` / i18n 链（2026-10-13 核对：`src/main/` 与 `src/common/` 里没有任何
+拦截 cron 失败通报的出口，`sendCronFailureAlert` 只出现在两处无关的注释与日志串里）。
+于是同一次失败在钉钉上是英文引擎原文，在对话页和运行历史上却是中文界面文案。
+用户原话：「im报错信息跟定时任务报错信息统一一下」。
+
+**两处同源病因**（2026-10-13 用户报告）：
+
+1. **文案英文** —— 6.1 的 `zz-openclaw-cjk-billing-failure-copy.patch` 没有随 8.1 迁移
+   （既不在 `RETAINED_PATCHES` 也不在 `RETIRED_PATCHES`），中文化整体丢失。8.1 的通报壳是
+   `Automation "…" failed N times` / `Cause: …` / `Last error: …`（上游已把 6.1 时代的
+   `Cron job` 改称 `Automation`），老 patch 的 hunk 上下文对不上，照搬打不上 —— 本次按 8.1
+   结构重写。
+2. **原因判错** —— 同一个 patch 给 `ERROR_PATTERNS.billing` 补的中文关键词也丢了。于是
+   `403 预扣费额度失败, 用户剩余额度: ¥0.048022, 需要预扣费额度: ¥0.116437` 里的裸 `403`
+   命中 `COMMON_AUTH_ERROR_PATTERNS`（`failover/classify.ts` 的 billing 车道在 154 行、auth 在
+   206 行，billing 本应先判，但它的表里没有这条中文）→ 通报说「登录失败」，而客户端保留了
+   判定、对话页说余额不足。**同一次失败，两处说法不同。**
+
+**改动面**：
+
+- `src/cron/failure-notification-text.ts` —— 新增原因短标签表、脚本文案表，
+  `cronFailureDetailLines` 全中文化；`billing` 单独走 `formatFailoverReasonText` 的显式分支。
+- `src/cron/service/failure-alerts.ts` —— `emitFailureAlert` 与
+  `finalizeCronFailureNotifications` 的通报壳中文化，并向下透传上游原文 `rawError`。
+- `src/cron/service/auto-disable.ts` —— 自动停用通知中文化。
+- `src/gateway/server-cron-notifications.ts` —— `开始时间：` / `查看详情：`。
+- `src/agents/failover/message-patterns.ts` —— `billing` 表补 `预扣费额度失败` / `额度不足`
+  两条中文。**必须排在 rate-limit 车道之前**，那条也列了 `额度不足`。
+
+**billing 逐字对齐**（本次核心）：通报的「原因」行不再说「额度不足」这类短标签，直接落 App
+的两句原文之一：
+
+- 预扣费「账上有钱、只是不够这一轮」→
+  `本轮预计消耗超出当前余额，可改用消耗更低的模型继续，或请企业管理员充值。`
+- 其余（真欠费，或拿不到上游原文）→ `当前余额不足，请企业管理员充值后继续使用`
+
+这两句是 `src/common/coworkErrorClassify.ts` 的 `InsufficientBalanceForModelCost` 与
+`InsufficientBalance` 在 App i18n（渲染侧 `src/renderer/services/i18n.ts`、主进程
+`src/main/i18n.ts`）里的原文。**引擎侧是副本** —— 改那边必须同步改这边，否则又漂移，而漂移
+正是本次要修的 bug（`failure-notification-text.ts` 的注释里点名了这三个文件）。
+
+判据复刻了客户端那个**数值比较**（`isPreDeductionShortOfBalanceError`：`剩余 < 需要` 且
+`剩余 > 0`），**不是**「认预扣费字样」—— 上游对真的没钱回的是同一段话术，认字样会把「该充值」
+说成「该换模型」，而余额 0.11 时换成预扣 ¥3.9 的便宜档照样跑不动。两个金额缺任何一个时保守
+落「请充值」，与客户端一致。
+
+**范围边界**：只有 `billing` 逐字对齐。其余 failover reason（timeout / rate_limit / auth…）
+仍是引擎自己的中文短标签 —— 全量搬成 App 原文等于把整张客户端 i18n 表变成引擎的第二份副本，
+漂移面太大（本仓已有「客户端错误分类表落后引擎表」的先例）。若日后要求全量对齐，落点仍在这里。
+
+**测试**：`failure-notification-text.test.ts` +3（预扣费换模型句 / 余额为零充值句 / 无原文兜底），
+`classify.message-predicates.test.ts` +3（预扣费 403 判 billing、不被 rate-limit 抢答、通用
+「额度不足」散文）。15 个既有 cron / gateway 测试文件里的英文断言同步成中文。
+
+**逐字一致，所以刻意不写「额度不足」四个字**：本 patch 的文案与 App 文案是同一句话，
+别为了通报「更像通报」把它改短。
+
+**生效条件**：改的是引擎源码 → **必须重建 runtime**（`openclaw:runtime:*`）。已发布的包不受
+本 patch 影响，要发新包才生效。
+
+**退役条件**：上游自带中文失败通报，或 App 侧接管 cron 失败通报渲染时删掉本 patch。

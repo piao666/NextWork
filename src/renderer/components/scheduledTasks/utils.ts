@@ -1,6 +1,7 @@
 import cronstrue from 'cronstrue/i18n';
 
 import { classifyErrorKey, CoworkErrorI18nKey, isLobsterAIQuotaExhaustedError, looksLikeLocalizedErrorCopy } from '../../../common/coworkErrorClassify';
+import { stripCronRecentRunHistoryBlock } from '../../../common/cronRecentRunHistory';
 import { stripCronUnattendedPreamble } from '../../../common/cronUnattendedPreamble';
 import { isScheduledTaskModelUnavailableError } from '../../../scheduledTask/modelUnavailable';
 import type {
@@ -491,10 +492,17 @@ export function isEngineInternalSessionKey(sessionKey: string | null | undefined
  * It is agent-facing boilerplate, not user input: leaving it in the transcript the
  * user reads makes the run look broken and buries the job's own instructions.
  * Runs recorded before that copy was localized still carry its English original.
+ *
+ * And the recent-run history block the engine injects on isolated jobs (so the
+ * model avoids repeating earlier runs): agent-facing input too, and on a failed
+ * run it is the only thing left after the prefix/time-block/preamble are gone,
+ * so it reads like the run produced output when it did not (2026-10-13).
  */
 export function stripCronMetadataPrefix(text: string): string {
-  return stripCronUnattendedPreamble(
-    text.replace(/^\s*\[cron:[^\]\n]*\]\s*/, '').replace(CRON_TIME_CONTEXT_LINES_RE, ''),
+  return stripCronRecentRunHistoryBlock(
+    stripCronUnattendedPreamble(
+      text.replace(/^\s*\[cron:[^\]\n]*\]\s*/, '').replace(CRON_TIME_CONTEXT_LINES_RE, ''),
+    ),
   )
     .replace(/\n{3,}/g, '\n\n')
     .trim();

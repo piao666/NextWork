@@ -176,6 +176,29 @@ describe("Volcengine Coding Plan subscription errors", () => {
   });
 });
 
+// LobsterAI patch: our gateway rejects a run up front when the remaining balance
+// cannot cover this turn's pre-deduction. The text carries a bare "403", which
+// the auth predicates match, so without an explicit billing rule the reason
+// resolves to `auth` and the cron failure notice tells the user to
+// re-authenticate instead of topping up.
+describe("Chinese gateway pre-deduction balance rejections", () => {
+  const raw =
+    "403 预扣费额度失败, 用户剩余额度: ¥0.048022, 需要预扣费额度: ¥0.116437 (request id: 202609170642059842062358268d9d6zCr3b1Op)";
+
+  it("classifies the HTTP 403 pre-deduction text as billing", () => {
+    expect(isBillingErrorMessage(raw)).toBe(true);
+  });
+
+  it("resolves the reason as billing rather than auth or rate limit", () => {
+    expect(isRateLimitErrorMessage(raw)).toBe(false);
+    expect(classifyFailoverReason(raw)).toBe("billing");
+  });
+
+  it("classifies generic 额度不足 prose as billing", () => {
+    expect(classifyFailoverReason("额度不足，无法发起请求")).toBe("billing");
+  });
+});
+
 describe("agent harness provider mismatch (#91710)", () => {
   it("classifies harness provider rejection as format error", () => {
     expect(

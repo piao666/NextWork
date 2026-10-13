@@ -19,13 +19,34 @@ const CRON_MODEL_OVERRIDE_REJECTION_RE =
   /(?:cron payload\.model|automation model override)[\s\S]{0,300}?\brejected\b[\s\S]{0,300}?(?:is not in \[|model not allowed|allowlist)/i;
 
 /**
+ * proxy 侧握着、`lastError` 文本里**读不出来**的那份证据。
+ *
+ * 为什么需要它（2026-10-13 客户机，定时任务「娱乐新闻」Job `69e0512b`）：引擎有两条
+ * 出口把同一次上游 403 送到 app，一条保留原文、一条把它洗成 `LLM request failed.`
+ * （完整根因见 docs/error/2026-10-13-定时任务余额不足两面文案不一致.md）。洗过的那一轮
+ * `job.state.lastError` 里两个金额一个字都不剩，光看文本判不出面别 —— 于是相邻两轮
+ * 里，拿到原文的那轮自动换了便宜模型并跑通，另一轮直接失败。而 token proxy 在两次
+ * 都见过上游原文，它手里的面别是唯一能把这一轮救回来的东西。
+ *
+ * 只有 main 进程拿得到（proxy 在 main 里）；renderer 侧那几个调用点不传即可，
+ * 行为与从前完全一致。
+ */
+export type ScheduledTaskQuotaEvidence = {
+  /** 见 openclawTokenProxy 的 OpenClawTokenProxyQuotaError.preDeductionShortOfBalance。 */
+  preDeductionShortOfBalance?: boolean;
+};
+
+/**
  * 是否为“任务模型不可用”类失败：目录/allowlist stale、模型被下架或访问
  * 被收回。main 侧用它触发自动重试，renderer 侧用它归类 UI 文案。
  *
  * 宽判据，不区分「谁拒的」。要区分时用下面的 isUpstreamModelMissingError
  * （兜底决议需要知道是引擎 allowlist 拒的，还是上游网关说没有）。
  */
-export function isScheduledTaskModelUnavailableError(lastError: string | null | undefined): boolean {
+export function isScheduledTaskModelUnavailableError(
+  lastError: string | null | undefined,
+  evidence?: ScheduledTaskQuotaEvidence,
+): boolean {
   if (!lastError) return false;
   if (CRON_MODEL_OVERRIDE_REJECTION_RE.test(lastError)) return true;
   // 欠费优先于「模型不可用」。上游对余额耗尽常回带 forbidden / 无权访问 字样的
@@ -36,6 +57,9 @@ export function isScheduledTaskModelUnavailableError(lastError: string | null | 
   // 2026-09-27 账号 17800000012 实测（测试反馈：以前提示余额不足，现在提示模型不可用）。
   // 复用 token proxy 收集欠费证据的同一个判定，不另立正则。
   if (isLobsterAIQuotaExhaustedError(lastError)) return false;
+  // 文本判不出来的那一种：引擎已经把原文洗掉，面别只剩下 proxy 手里这一份。
+  // 真欠费（余额为 0）在 proxy 那边不会被标成这一面，所以与上面那条不冲突。
+  if (evidence?.preDeductionShortOfBalance) return true;
   const errorKey = classifyErrorKey(lastError);
   // 预扣费「余额够别的、只是不够这一轮」要**放行换模型**，理由见该 key 的注释
   // （2026-10-12 客户机实证：g-5.5 报这条 403，切到消耗更低的模型当场跑通，全程
@@ -101,10 +125,20 @@ export function isUpstreamModelMissingError(lastError: string | null | undefined
  * 与「上游 404」是同一种「目录说它还在，但重跑救不了」。给 true 才敢跳过
  * retry-current，换成候选链里跑得起的具体便宜模型。
  */
-export function isUpstreamModelRejectionError(lastError: string | null | undefined): boolean {
+export function isUpstreamModelRejectionError(
+  lastError: string | null | undefined,
+  evidence?: ScheduledTaskQuotaEvidence,
+): boolean {
   if (!lastError) return false;
   // allowlist 拒绝：请求没出本机，保留 retry-current（同 isUpstreamModelMissingError）。
   if (CRON_MODEL_OVERRIDE_REJECTION_RE.test(lastError)) return false;
   if (isUpstreamModelMissingError(lastError)) return true;
+  // 真欠费不算「上游拒了这一档」：余额为 0 时换哪个模型都跑不动，拉进兜底只是把
+  // 同一个账户状态再撞一遍（与上面那条判据同口径）。
+  if (isLobsterAIQuotaExhaustedError(lastError)) return false;
+  // 引擎把原文洗掉的那一轮（`LLM request failed.`）：文本里判不出面别，但 proxy
+  // 见过上游原文 —— 不认这份证据，兜底就会判成 retry-current，拿同一个贵模型重跑，
+  // 必然再回同一句 403。
+  if (evidence?.preDeductionShortOfBalance) return true;
   return classifyErrorKey(lastError) === CoworkErrorI18nKey.InsufficientBalanceForModelCost;
 }

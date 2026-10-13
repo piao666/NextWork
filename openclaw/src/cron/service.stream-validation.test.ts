@@ -208,7 +208,7 @@ describe("cron stream schedule validation", () => {
         streamRestartExhausted: true,
       });
       expect(enqueueSystemEvent).toHaveBeenCalledWith(
-        'Automation "stream" failed 5 times\nCheck automation history for details.',
+        '定时任务「stream」已连续失败 5 次\n请到定时任务运行历史查看详情。',
         expect.any(Object),
       );
       expect(historyAtAlert).toEqual([

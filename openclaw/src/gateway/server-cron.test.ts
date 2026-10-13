@@ -2301,7 +2301,7 @@ describe("buildGatewayCronService", () => {
       );
       const announce = requireRecord(announceRequest.payload, "script failure announce");
       expect(announce.text).toContain(
-        'Automation "script failure detail" failed 1 times\nCause: automation script failed internally',
+        '定时任务「script failure detail」已连续失败 1 次\n原因：自动化脚本内部错误',
       );
       expect(announce.text).not.toContain(rawError);
 

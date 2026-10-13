@@ -224,7 +224,7 @@ describe("CronService failure alerts", () => {
         await cron.run(job.id, "force");
 
         expect(enqueueSystemEvent).toHaveBeenCalledWith(
-          expect.stringContaining('Automation "work-owned failure" failed 1 times'),
+          expect.stringContaining('定时任务「work-owned failure」已连续失败 1 次'),
           { agentId: "work", sessionKey, contextKey: `cron:${job.id}:failure-alert` },
         );
         expect(requestHeartbeat).toHaveBeenCalledWith({
@@ -319,7 +319,7 @@ describe("CronService failure alerts", () => {
           to: "19098680",
         });
         expect((firstAlert.job as { id?: string } | undefined)?.id).toBe(job.id);
-        expectAlertTextContaining(sendCronFailureAlert, 'Automation "daily report" failed 2 times');
+        expectAlertTextContaining(sendCronFailureAlert, '定时任务「daily report」已连续失败 2 次');
 
         await cron.run(job.id, "force");
         expect(sendCronFailureAlert).toHaveBeenCalledTimes(1);
@@ -327,7 +327,7 @@ describe("CronService failure alerts", () => {
         vi.advanceTimersByTime(60_000);
         await cron.run(job.id, "force");
         expect(sendCronFailureAlert).toHaveBeenCalledTimes(2);
-        expectAlertTextContaining(sendCronFailureAlert, 'Automation "daily report" failed 4 times');
+        expectAlertTextContaining(sendCronFailureAlert, '定时任务「daily report」已连续失败 4 次');
       },
     );
   });
@@ -410,7 +410,7 @@ describe("CronService failure alerts", () => {
         });
         expectAlertTextContaining(
           sendCronFailureAlert,
-          'Automation "updated skipped alert job" skipped 1 times',
+          '定时任务「updated skipped alert job」已连续跳过 1 次',
         );
       },
     );
@@ -667,7 +667,7 @@ describe("CronService failure alerts", () => {
       expectAlertFields(sendCronFailureAlert, expected);
       expectAlertTextContaining(
         sendCronFailureAlert,
-        'Automation "globally routed failure alert" failed 1 times',
+        '定时任务「globally routed failure alert」已连续失败 1 次',
       );
     });
   });
@@ -745,7 +745,7 @@ describe("CronService failure alerts", () => {
         });
         expectAlertTextContaining(
           sendCronFailureAlert,
-          'Automation "explicit job alert with a failure destination" failed 1 times',
+          '定时任务「explicit job alert with a failure destination」已连续失败 1 次',
         );
       },
     );
@@ -782,7 +782,7 @@ describe("CronService failure alerts", () => {
         });
         expectAlertTextContaining(
           sendCronFailureAlert,
-          'Automation "skipped job with a failure destination" skipped 1 times',
+          '定时任务「skipped job with a failure destination」已连续跳过 1 次',
         );
       },
     );
@@ -820,8 +820,8 @@ describe("CronService failure alerts", () => {
           throw new Error("expected failure alert text");
         }
         expect(alertText).toBe(
-          'Automation "gateway restart" skipped 2 times\n' +
-            "Check automation history for details.",
+          '定时任务「gateway restart」已连续跳过 2 次\n' +
+            "请到定时任务运行历史查看详情。",
         );
 
         const skippedJob = cron.getJob(job.id);
@@ -846,7 +846,9 @@ describe("CronService failure alerts", () => {
         await cron.run(job.id, "force");
         expect(sendCronFailureAlert).toHaveBeenCalledTimes(1);
         const alertText = alertCallArg(sendCronFailureAlert).text;
-        expect(alertText).toBe('Automation "timeout cause alert" failed 1 times\nCause: timeout');
+        expect(alertText).toBe(
+          '定时任务「timeout cause alert」已连续失败 1 次\n原因：请求超时',
+        );
       },
     );
   });
@@ -871,7 +873,7 @@ describe("CronService failure alerts", () => {
         await cron.run(job.id, "force");
 
         const alert = alertCallArg(sendCronFailureAlert);
-        expect(alert.text).toContain("Cause: auth_permanent");
+        expect(alert.text).toContain("原因：登录已失效");
         expect(alert.text).toContain("/login codex");
         expect(alert.presentation).toEqual({
           blocks: [
@@ -914,7 +916,7 @@ describe("CronService failure alerts", () => {
     {
       name: "command exit",
       detail: { kind: "command-exit" as const, exitCode: 23 },
-      expected: "Cause: command exited with code 23",
+      expected: "原因：命令以退出码 23 结束",
     },
     {
       name: "script failure",
@@ -923,7 +925,7 @@ describe("CronService failure alerts", () => {
         source: "payload" as const,
         code: "tool_budget_exceeded" as const,
       },
-      expected: "Cause: automation script exceeded its tool budget",
+      expected: "原因：自动化脚本超出工具调用预算",
     },
   ])("renders a closed $name fact in threshold alerts", async ({ detail, expected }) => {
     await withFailureAlertCron(
@@ -945,7 +947,7 @@ describe("CronService failure alerts", () => {
         await cron.run(job.id, "force");
         expect(sendCronFailureAlert).toHaveBeenCalledTimes(1);
         expect(alertCallArg(sendCronFailureAlert).text).toBe(
-          `Automation "closed detail alert" failed 1 times\n${expected}`,
+          `定时任务「closed detail alert」已连续失败 1 次\n${expected}`,
         );
       },
     );
@@ -971,8 +973,8 @@ describe("CronService failure alerts", () => {
         expect(sendCronFailureAlert).toHaveBeenCalledTimes(1);
         const alertText = alertCallArg(sendCronFailureAlert).text;
         expect(alertText).toBe(
-          'Automation "permanent failure" failed 1 times\n' +
-            "Check automation history for details.",
+          '定时任务「permanent failure」已连续失败 1 次\n' +
+            "请到定时任务运行历史查看详情。",
         );
       },
     );

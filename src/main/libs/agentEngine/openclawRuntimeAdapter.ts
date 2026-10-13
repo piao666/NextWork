@@ -2642,6 +2642,13 @@ export function resolveOpenClawRuntimeError(
           enterpriseQuotaError,
         );
       }
+      // 「够别的、不够这轮」时主线动作是换便宜模型，不是充值 —— 与下面
+      // LLM-request-failed 分支同一句，同一份失败在两处出口不能说两句话。
+      if (recentQuotaError?.preDeductionShortOfBalance) {
+        return buildResolvedRuntimeError(
+          resolveCoworkErrorCopy(CoworkErrorI18nKey.InsufficientBalanceForModelCost),
+        );
+      }
       console.log(
         '[OpenClawRuntime] managed package model lookup failed while the account is '
         + 'quota-exhausted; classifying it as InsufficientBalance instead of ModelNotFound.',
@@ -2672,6 +2679,19 @@ export function resolveOpenClawRuntimeError(
     // 只取一次：欠费证据在这一整个分支里是共享的（原来三处各 consume 一次，
     // 前一处取走后两处必然拿到 null，本就只可能命中一条）。
     const recentQuotaError = consumeRecentOpenClawTokenProxyQuotaError();
+    // 「余额够别的、只是不够这一轮」这一面由 proxy 在取证当场标好
+    // （见 OpenClawTokenProxyQuotaError.preDeductionShortOfBalance）—— 引擎把上游
+    // 403 原文洗成 `LLM request failed.` 之后，那两个金额只剩 proxy 手里这一份，
+    // 而「换便宜模型」和「请管理员充值」两句文案全看它。同一份失败在本分支里有好几个
+    // 出口（auth 粗归类 / 引擎已归类 / 只剩 proxy 证据），必须都说同一句，所以先在
+    // 这里算好、各出口共用。
+    //
+    // ⚠️ 不要改成拿 `recentQuotaError.message` 现跑一遍 isPreDeductionShortOfBalanceError：
+    // 可搜文本是 `message + code + 整段 payload` 拼出来的，`message` 可能被上游截断，
+    // 下游再判会退化成「真没钱」。判定只认 proxy 存下来的那个布尔。
+    const preDeductionCopy = recentQuotaError?.preDeductionShortOfBalance
+      ? resolveCoworkErrorCopy(CoworkErrorI18nKey.InsufficientBalanceForModelCost)
+      : null;
     const explicitTokenFailure = isExplicitTokenFailureMetadata(metadata);
     // 只有引擎**明确**说凭证失效（HTTP 401 / `auth_refresh` / `auth_invalid_token`）
     // 才请用户重新登录。单凭 `failoverReason:"auth"` 不足以判登录过期 —— 那是引擎
@@ -2714,7 +2734,10 @@ export function resolveOpenClawRuntimeError(
           enterpriseQuotaError,
         );
       }
-      return buildResolvedRuntimeError(resolveCoworkErrorCopy(CoworkErrorI18nKey.InsufficientBalance));
+      // 引擎说是 auth 类错、又一条硬证据都没有 —— 现场就是上游 403，面别由 proxy 定。
+      return buildResolvedRuntimeError(
+        preDeductionCopy ?? resolveCoworkErrorCopy(CoworkErrorI18nKey.InsufficientBalance),
+      );
     }
     if (metadataClassifiedKey) {
       if (metadataClassifiedKey === CoworkErrorI18nKey.QuotaExhausted) {
@@ -2727,6 +2750,11 @@ export function resolveOpenClawRuntimeError(
             getEnterpriseQuotaErrorMessage(enterpriseQuotaError),
             enterpriseQuotaError,
           );
+        }
+        // 同样是「余额不足」那一族：引擎只给出粗归类 QuotaExhausted，读不出
+        // 「够别的、不够这轮」，面别照旧由 proxy 定。
+        if (preDeductionCopy) {
+          return buildResolvedRuntimeError(preDeductionCopy);
         }
       }
       return buildResolvedRuntimeError(resolveCoworkErrorCopy(metadataClassifiedKey));
@@ -2742,7 +2770,12 @@ export function resolveOpenClawRuntimeError(
           enterpriseQuotaError,
         );
       }
-      return buildResolvedRuntimeError(t(CoworkErrorI18nKey.QuotaExhausted));
+      // 2026-10-13 客户机那条路的落点：cron 终态走的是本函数的**单参数**调用
+      // （surfaceCronRunFailureMessage），没有 metadata 可归类，到这里时只剩
+      // `LLM request failed.` + proxy 的证据。原先不管面别一律说「请充值」，
+      // 于是同一任务的相邻两轮，拿到原文的那轮自动换了便宜模型并跑通，这一轮
+      // 直接失败 —— 用户看到的就是「同样的余额不足，两句话」。
+      return buildResolvedRuntimeError(preDeductionCopy ?? t(CoworkErrorI18nKey.QuotaExhausted));
     }
     // Nothing classified it (the offline case: the engine only knows the request
     // died). Fall back to localized copy instead of leaking the English template;
@@ -3653,6 +3686,21 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    */
   private readonly cronRunsInFlight = new Map<string, number>();
   /**
+   * 用户手动发起的一轮「已起跑、但 activeTurns 还没登记」的窗口，key = 本地
+   * 会话 id，value = turn started 的时刻（见 syncChannelSessionRunStatus 的
+   * cron 分支）。
+   *
+   * 存在的唯一理由：runTurn 里 `turn started` 与 `activeTurns.set()` 之间隔着
+   * prompt 构建与 gateway 预热（见那里 turn-slot race guard 的注释），客户机
+   * 实测 3.3s。这段窗口里 activeTurns 查不到该会话，10s 一轮的渠道轮询就会把
+   * 「正在跑的用户轮」当成「cron run 丢了终态」，弹出假的『这一轮没有跑完』。
+   *
+   * 只在 runTurn 里登记，所以**只代表用户发起的轮**；引擎自己注入的 cron 轮走
+   * agent event 路径、不经过这里 —— 这正是守卫需要的语义。读的时候一律带
+   * USER_TURN_START_GRACE_MS 保鲜期，不做显式清理，过期即等同于不存在。
+   */
+  private readonly userTurnStartedAtMs = new Map<string, number>();
+  /**
    * 被挂起的「自愈中」定时任务失败，key = 本地会话 id（见
    * holdSelfHealingCronFailure）。持有窗口由 `timer` 兜底；窗口内同会话下一轮
    * started 到达即整项丢弃（引擎确实补跑了，那条错误永不展示）。
@@ -3685,6 +3733,13 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   private static readonly CHANNEL_POLL_MAX_BACKOFF_MS = 60_000;
   private static readonly CHANNEL_EVENT_RECONCILE_DELAY_MS = 250;
   private static readonly CHANNEL_LIFECYCLE_RUN_GRACE_MS = 60_000;
+  /**
+   * userTurnStartedAtMs（见字段声明）的保鲜期。取 15s 的两个理由：必须盖住
+   * turn started → activeTurns.set() 的整个启动窗口（客户机实测 3.3s，慢机更
+   * 久），同时跨过一个轮询周期（CHANNEL_POLL_INTERVAL_MS = 10s），保证守卫一定
+   * 赶在判定之前生效。过期只是让判定回到旧行为，不会漏判 —— 下一轮轮询还会再判。
+   */
+  private static readonly USER_TURN_START_GRACE_MS = 15_000;
   private static readonly REPORTED_CHANNEL_PROMPT_RUN_ID_LIMIT = 2_000;
   private static readonly EMPTY_POLLED_MAIN_SESSION_CACHE_LIMIT = 64;
   private static readonly GATEWAY_SESSION_SUBSCRIBE_TIMEOUT_MS = 5_000;
@@ -5163,6 +5218,32 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       // 下一轮走到这里会被上面那句 status 判断收掉。
       const activeTurn = this.activeTurns.get(coworkSessionId);
       if (activeTurn && !parseOpenClawCronSessionKey(activeTurn.sessionKey)) return false;
+
+      // 上面那句只盖得住「activeTurns 已登记」的轮，**盖不住用户轮的启动窗口**。
+      // runTurn 打完 `turn started` 之后还要跑 prompt 构建与 gateway 预热才登记
+      // activeTurn（见那里 turn-slot race guard 的注释），客户机实测 3.3s；而会话
+      // 状态在操作者点下去的那一刻就被置成了 running。10s 一轮的轮询只要落进这
+      // 段窗口，上面三句全部穿过去，判出一个假「cron run 丢了终态」。
+      //
+      // 2026-10-13 客户机会话 e3f78708 全程实证（main-2026-10-13.log）：
+      //   10:13:53.393 [OpenClawRuntimeTiming] turn started.        ← 操作者第三次点重试
+      //   10:13:55.301 [ChannelSync] settled stale cron session run status. running -> error
+      //   10:13:55.306 [CronRunStatus] cron run never reported back; surfacing a dropped-run notice.  ← 假错条
+      //   10:13:56.712 chat.send acknowledged                        ← run a1c794b0 这时才被引擎收下
+      // 同一次会话的前两次重试（10:11:57 / 10:13:21）因为落在轮询周期的另一个相
+      // 位、ack 赶在下一轮 poll 之前到达而躲过了 —— 所以它是「相位碰撞」，用户反
+      // 复点重试时必现：2026-10-12 晚同一个会话弹了 6 次（00:10:31 / 00:11:05 /
+      // 00:12:14 / 00:12:17 / 00:12:50 / 00:13:15），把真实 403 整片盖住。
+      //
+      // 判据是 runTurn 里登记的时间戳，引擎自己注入的 cron 轮不经过 runTurn，所以
+      // 这里只会挡用户发起的轮 —— 与上面那条守卫同一语义，只是把窗口补全。
+      const userTurnStartedAtMs = this.userTurnStartedAtMs.get(coworkSessionId);
+      if (
+        userTurnStartedAtMs !== undefined
+        && Date.now() - userTurnStartedAtMs <= OpenClawRuntimeAdapter.USER_TURN_START_GRACE_MS
+      ) {
+        return false;
+      }
 
       // 走到这里 = 会话还挂着 执行中，而这一轮 cron run 的追踪已经没了。两条来路，
       // 落到的却是同一种处境：**这一轮没有任何结果可以给用户看**。注意两者都不是
@@ -6946,6 +7027,10 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     }
     const firstResponseTiming: FirstResponseTiming = { turnStartedAtMs: Date.now() };
     markCoworkTurnStart(sessionId);
+    // 从这一刻起就算「用户正在这个会话上跑一轮」，尽管 activeTurns 要到 prompt
+    // 构建与 gateway 预热之后才登记。渠道轮询的 cron 分支靠这个时间戳，才不会
+    // 把启动中的用户轮判成「cron run 丢了终态」。见 syncChannelSessionRunStatus。
+    this.userTurnStartedAtMs.set(sessionId, firstResponseTiming.turnStartedAtMs);
     console.log(
       '[OpenClawRuntimeTiming] turn started.',
       `Session ${sessionId}.`,

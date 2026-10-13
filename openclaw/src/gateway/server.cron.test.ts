@@ -458,7 +458,7 @@ function expectFailureAnnounceCall(params: {
     const lines = expectDefined(payload.text, "failure reply text").split("\n");
     expect(lines).toEqual([
       ...params.message.split("\n"),
-      expect.stringMatching(/^Run started: \d{4}-\d{2}-\d{2} \d{2}:\d{2}(?::\d{2})? \S+$/),
+      expect.stringMatching(/^开始时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?::\d{2})? \S+$/),
     ]);
   } else {
     expect(payload).toEqual({ text: params.message });
@@ -2212,7 +2212,7 @@ describe("gateway server cron", () => {
       expect(failureDestCall.url).toBe("https://example.invalid/failure-destination");
       const failureDestBody = failureDestCall.body;
       expect(failureDestBody.message).toBe(
-        'Automation "failure destination webhook" failed 1 times\nLast error: unknown reason',
+        '定时任务「failure destination webhook」已连续失败 1 次\n最近错误：unknown reason',
       );
 
       fetchWithSsrFGuardMock.mockClear();
@@ -2405,8 +2405,8 @@ describe("gateway server cron", () => {
         channel: "last",
         sessionKey: "agent:main:telegram:direct:123:thread:99",
         message:
-          'Automation "primary delivery fallback" failed 1 times\n' +
-          "Check automation history for details.",
+          '定时任务「primary delivery fallback」已连续失败 1 次\n' +
+          "请到定时任务运行历史查看详情。",
         includeRunStarted: true,
       });
     } finally {
@@ -2467,8 +2467,8 @@ describe("gateway server cron", () => {
         sessionKey: undefined,
         inheritSessionThread: false,
         message:
-          'Automation "channel fd no mode" failed 1 times\n' +
-          "Check automation history for details.",
+          '定时任务「channel fd no mode」已连续失败 1 次\n' +
+          "请到定时任务运行历史查看详情。",
         includeRunStarted: true,
       });
       expect(fetchWithSsrFGuardMock).not.toHaveBeenCalled();
@@ -2523,8 +2523,8 @@ describe("gateway server cron", () => {
         channel: "last",
         sessionKey: "agent:avery:feishu:direct:ou_founder",
         message:
-          'Automation "session target failure fallback" failed 1 times\n' +
-          "Check automation history for details.",
+          '定时任务「session target failure fallback」已连续失败 1 次\n' +
+          "请到定时任务运行历史查看详情。",
         includeRunStarted: true,
       });
     } finally {

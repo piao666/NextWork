@@ -175,7 +175,7 @@ describe("CronService failure notification delivery", () => {
             reason: "wake",
           }),
         );
-        expect(observed[0]?.prompt).toContain('Automation "Important report" failed 1 times');
+        expect(observed[0]?.prompt).toContain('定时任务「Important report」已连续失败 1 次');
         expect(observed[0]?.prompt).toContain("Please relay this reminder to the user");
         expect(observed[0]?.deliveryContext).toEqual(
           testCase.carriesOrigin ? deliveryContext : undefined,

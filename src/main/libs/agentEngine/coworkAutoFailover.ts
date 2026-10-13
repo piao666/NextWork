@@ -196,6 +196,36 @@ export const AUTO_FAILOVER_CANDIDATE_CHAINS: Record<AutoFailoverTier, readonly s
   ],
 };
 
+/**
+ * 已实证**不会用引擎 tool-search 目录机制**的模型：不进兜底候选。
+ *
+ * 为什么不直接把它们从链里删掉：链还担着**判档**的职责
+ * （tierOfChainMember / resolveTierForModel 按链成员归类），删掉入口会让这些模型的
+ * 任务掉进 `resolvePromptTier`（按任务内容分类）的分支，档位判定跟着漂。链保留
+ * 评分位置，这里单独排除「当候选」这一件事。
+ *
+ * 2026-10-13 实机（NextWork 1.0.1，定时任务 job 7a8de524「测试12334」）：
+ * 该任务原模型 qwen3.6-flash（default 档），三轮余额 403 触发自动兜底，而兜底
+ * 每轮都从 default **链头**开始挑 —— 链头正是 MiniMax-M2.5 —— 于是任务被钉在它
+ * 身上（09:48 → 11:07 → 11:40 的切换日志见 cronModelFallback 的 tried 记忆）。
+ * 而引擎这一版把 40+ 个工具收在 `tool_search` 目录之后
+ * （config `tools.toolSearch = { enabled: true, mode: 'directory' }`，即
+ * src/main/libs/openclawConfigSync.ts 的 MANAGED_TOOL_SEARCH），
+ * MiniMax-M2.5 **连续三轮一次 tool_search 都没调**，只输出一句
+ * 「…先进行搜索：」就 `run_completed`，引擎按成功收尾 —— 空转被判成功，
+ * 任务再也不会触发下一次兜底，永远卡在这个模型上。
+ * 同一时刻 strong 档的 job（27822e75）在同一个引擎、同一份工具面下
+ * `tool_search → web_search` 一路正常，所以这不是 cron 场景的问题，是模型差异。
+ *
+ * ⚠️ 这是**能力证伪**清单，不是「低分模型」清单：加进来必须有「同一环境下别的
+ * 模型会调工具、它不调」的对照证据。评分榜的位置由链顺序表达，两件事别混。
+ * 排除只作用于「挑兜底候选」这一件事 —— 用户手选的模型不受影响（手选态本来
+ * 就不换模型），档位判定、读图路由、档位升级各走各的，均不读这份清单。
+ */
+const AUTO_FAILOVER_UNFIT_MODELS: ReadonlySet<string> = new Set([
+  'MiniMax-M2.5',
+]);
+
 /** 'lobsterai-server/deepseek-v4-pro-0813' → 'deepseek-v4-pro-0813' (a bare
  * short id passes through) so chain ids and engine model refs compare on
  * the same axis. */
@@ -270,6 +300,9 @@ export function resolveNextAutoFailoverModel(input: {
   );
   const chain = AUTO_FAILOVER_CANDIDATE_CHAINS[input.tier] ?? [];
   for (const candidate of chain) {
+    // 能力证伪的模型（见 AUTO_FAILOVER_UNFIT_MODELS）连候选都不当 —— 它不会
+    // 用 tool-search 目录，挑中它等于把整轮任务交给一个必然空转的模型。
+    if (AUTO_FAILOVER_UNFIT_MODELS.has(candidate)) continue;
     if (tried.has(candidate)) continue;
     if (input.availableModelIds && !input.availableModelIds.has(candidate)) continue;
     return candidate;

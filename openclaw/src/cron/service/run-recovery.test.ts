@@ -446,7 +446,7 @@ describe("atomic cron run recovery", () => {
       expect.objectContaining({
         runAtMs: startedAtMs,
         payload: expect.objectContaining({
-          text: expect.stringContaining("failed 2 times"),
+          text: expect.stringContaining("已连续失败 2 次"),
         }),
       }),
     );

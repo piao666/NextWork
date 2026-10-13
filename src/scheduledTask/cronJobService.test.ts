@@ -13,6 +13,10 @@ vi.mock('../main/libs/claudeSettings', () => ({
 
 import { getAllServerModelMetadata } from '../main/libs/claudeSettings';
 import {
+  consumeRecentOpenClawTokenProxyQuotaError,
+  __openClawTokenProxyTestUtils,
+} from '../main/libs/openclawTokenProxy';
+import {
   DeliveryMode,
   GatewayStatus,
   OpenClawSystemPayloadKind,
@@ -1067,6 +1071,59 @@ describe('CronJobService model-unavailable auto retry', () => {
     const { service } = makePollingService({ jobs: () => [job], onModelUnavailableFailure: hook });
 
     service.startPolling();
+    await new Promise(resolve => setTimeout(resolve, 20));
+
+    expect(hook).not.toHaveBeenCalled();
+    service.stopPolling();
+  });
+
+  test('auto-retries a scrubbed 403 using the proxy pre-deduction evidence', async () => {
+    // 2026-10-13 客户机现场（定时任务「娱乐新闻」Job 69e0512b 相邻两轮）：引擎把上游
+    // 403 洗成 `LLM request failed.` 的那一轮，job.state.lastError 里两个金额一个字
+    // 都不剩，光看文本判不出面别，整个换模型环节失效 —— 而拿到原文的相邻那轮自动换了
+    // 便宜模型并跑通。proxy 见过上游原文，它手里的面别是唯一能救回这一轮的东西。
+    let job = makeGatewayJob({
+      id: 'job-1',
+      payload: { kind: PayloadKind.AgentTurn, message: 'Report', model: 'qwen3.6-flash' },
+      state: { lastRunAtMs: 1, lastRunStatus: GatewayStatus.Ok },
+    });
+    const hook = vi.fn(async () => true);
+    const { service, request } = makePollingService({ jobs: () => [job], onModelUnavailableFailure: hook });
+
+    consumeRecentOpenClawTokenProxyQuotaError();
+    __openClawTokenProxyTestUtils.rememberQuotaError({
+      message: '预扣费额度失败, 用户剩余额度: ¥0.250996, 需要预扣费额度: ¥0.255785',
+      preDeductionShortOfBalance: true,
+    });
+
+    service.startPolling();
+    await vi.waitFor(() => expect(request).toHaveBeenCalled());
+    job = { ...job, state: { lastRunAtMs: 2, lastRunStatus: GatewayStatus.Error, lastError: 'LLM request failed.' } };
+    service.notifyGatewayReady();
+
+    await vi.waitFor(() =>
+      expect(hook).toHaveBeenCalledWith({ jobId: 'job-1', modelRef: 'qwen3.6-flash' }),
+    );
+    service.stopPolling();
+    // 模块级证据，别漏给下面的用例。
+    consumeRecentOpenClawTokenProxyQuotaError();
+  });
+
+  test('a scrubbed 403 with no proxy evidence is still left alone', async () => {
+    // 反向：没有这份证据时行为一个字不变 —— 「引擎说不出原因」整类不能被拉进换模型。
+    consumeRecentOpenClawTokenProxyQuotaError();
+    let job = makeGatewayJob({
+      id: 'job-2',
+      payload: { kind: PayloadKind.AgentTurn, message: 'Report', model: 'qwen3.6-flash' },
+      state: { lastRunAtMs: 1, lastRunStatus: GatewayStatus.Ok },
+    });
+    const hook = vi.fn(async () => true);
+    const { service, request } = makePollingService({ jobs: () => [job], onModelUnavailableFailure: hook });
+
+    service.startPolling();
+    await vi.waitFor(() => expect(request).toHaveBeenCalled());
+    job = { ...job, state: { lastRunAtMs: 2, lastRunStatus: GatewayStatus.Error, lastError: 'LLM request failed.' } };
+    service.notifyGatewayReady();
     await new Promise(resolve => setTimeout(resolve, 20));
 
     expect(hook).not.toHaveBeenCalled();

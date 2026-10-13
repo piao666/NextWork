@@ -725,6 +725,24 @@ test('resolveOpenClawRuntimeErrorMessage classifies raw LobsterAI quota errors',
   expect(resolveOpenClawRuntimeErrorMessage('本月积分已用完')).toContain('当前余额不足');
 });
 
+// 「余额够别的、只是不够这一轮」和「真没钱」要说两句不同的话：前者主线动作是换便宜
+// 模型。2026-10-13 客户机：cron 终态走的是**单参数**调用（surfaceCronRunFailureMessage
+// 根本不传 metadata），到这里时只剩 `LLM request failed.` + proxy 的证据，原先一律说
+// 「请充值」—— 于是同一个任务相邻两轮，一句「请充值」、一句「换模型」，而说「请充值」
+// 的那一轮正是没换模型、直接失败的那一轮。
+test('resolveOpenClawRuntimeErrorMessage keeps the pre-deduction face behind the generic template', () => {
+  consumeRecentOpenClawTokenProxyQuotaError();
+  __openClawTokenProxyTestUtils.rememberQuotaError({
+    message: '预扣费额度失败, 用户剩余额度: ¥0.250996, 需要预扣费额度: ¥0.255785',
+    preDeductionShortOfBalance: true,
+  });
+
+  expect(resolveOpenClawRuntimeErrorMessage('LLM request failed.'))
+    .toContain('本轮预计消耗超出当前余额');
+
+  consumeRecentOpenClawTokenProxyQuotaError();
+});
+
 // 2026-10-08：「欠费优先于模型不可用」，口径与定时任务侧
 // （src/scheduledTask/modelUnavailable.ts:28-35）一致。
 //
@@ -11784,13 +11802,14 @@ test('刀2: chat.send flushed during tolerant mode is held, re-checked, and re-s
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// cron 会话「丢终态」判定的四个角落（syncChannelSessionRunStatus 的 cron 分支）
+// cron 会话「丢终态」判定的六个角落（syncChannelSessionRunStatus 的 cron 分支）
 //
 // 2026-10-13 客户机回归：用户点「重试」发起的**普通轮**（activeTurns 里有、而
 // cronRunsInFlight 里没有）被这个分支当成「cron run 丢了终态」，紧跟的轮询周期
 //（实测间隔 1.9s）就把会话从 running 置成 error —— 正文正常出、底下却盖一条
-//「这一轮没有跑完」。四条用例把这个判定的四个角落钉住：用户轮不许碰、cron 轮
-// 与无轮时照旧收掉、追踪还在时一律不动。
+//「这一轮没有跑完」。六条用例把这个判定的六个角落钉住：用户轮不许碰（activeTurns
+// 已登记的，以及刚打完 turn started、activeTurns 尚未登记的启动窗口）、cron 轮与
+// 无轮时照旧收掉、追踪还在时一律不动、过了保鲜期的用户轮起点不再挡判定。
 // ─────────────────────────────────────────────────────────────────────────────
 
 const syncCronRunStatus = (adapter: OpenClawRuntimeAdapter, sessionId: string): boolean =>
@@ -11811,6 +11830,16 @@ const syncCronRunStatus = (adapter: OpenClawRuntimeAdapter, sessionId: string): 
 const setCronRunInFlight = (adapter: OpenClawRuntimeAdapter, sessionId: string): void => {
   (adapter as unknown as { cronRunsInFlight: Map<string, number> })
     .cronRunsInFlight.set(sessionId, Date.now());
+};
+
+/** runTurn 打完 `turn started` 就写这个，早于 activeTurns.set()。 */
+const setUserTurnStartedAt = (
+  adapter: OpenClawRuntimeAdapter,
+  sessionId: string,
+  atMs: number,
+): void => {
+  (adapter as unknown as { userTurnStartedAtMs: Map<string, number> })
+    .userTurnStartedAtMs.set(sessionId, atMs);
 };
 
 test('a user-initiated turn on a cron session is never settled as a dropped cron run', () => {
@@ -11862,4 +11891,31 @@ test('a fresh cron run in flight leaves the session alone', () => {
   expect(syncCronRunStatus(adapter, session.id)).toBe(false);
   expect(session.status).toBe('running');
   expect(getUpdateSessionCalls()).toHaveLength(0);
+});
+
+// 2026-10-13 客户机会话 e3f78708 那条假错条的正身：操作者 10:13:53.393 点下第三次
+// 重试，10:13:55.301 轮询就判了「cron run 丢了终态」—— 中间这 1.9s 里 runTurn 还在
+// 跑 prompt 构建与 gateway 预热，activeTurns 是空的（chat.send 直到 10:13:56.712 才
+// ack），check 全部穿过去。靠的就是这条 turn started 时间戳把窗口补上。
+test('a user turn still starting up is not settled before activeTurns registers it', () => {
+  const { session, store, getUpdateSessionCalls } = createReconcileStore([]);
+  session.status = 'running';
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.on('error', vi.fn());
+  setUserTurnStartedAt(adapter, session.id, Date.now());
+
+  expect(syncCronRunStatus(adapter, session.id)).toBe(false);
+  expect(session.status).toBe('running');
+  expect(getUpdateSessionCalls()).toHaveLength(0);
+});
+
+test('a user turn start older than the grace window stops shielding the session', () => {
+  const { session, store } = createReconcileStore([]);
+  session.status = 'running';
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.on('error', vi.fn());
+  setUserTurnStartedAt(adapter, session.id, Date.now() - 60_000);
+
+  expect(syncCronRunStatus(adapter, session.id)).toBe(true);
+  expect(session.status).toBe('error');
 });

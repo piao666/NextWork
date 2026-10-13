@@ -272,7 +272,7 @@ describe.sequential("cron delivery outcomes", () => {
                 jobId: job.id,
                 jobName: "60-second monitor",
                 message:
-                  'Automation "60-second monitor" failed 2 times\nLast error: monitor failed',
+                  '定时任务「60-second monitor」已连续失败 2 次\n最近错误：monitor failed',
               },
             });
             expect(await persistedJob(storePath, job.id)).toMatchObject({
@@ -367,7 +367,7 @@ describe.sequential("cron delivery outcomes", () => {
               body: {
                 jobId: job.id,
                 message:
-                  'Automation "required completion delivery" delivery failed\nLast error: primary route rejected',
+                  '定时任务「required completion delivery」投递失败\n最近错误：primary route rejected',
               },
             });
             expect(await persistedJob(storePath, job.id)).toMatchObject({
@@ -485,7 +485,7 @@ describe.sequential("cron delivery outcomes", () => {
 
           await vi.waitFor(() =>
             expect(enqueueSystemEvent).toHaveBeenCalledWith(
-              expect.stringContaining('Automation "fallback owner" failed 1 times'),
+              expect.stringContaining('定时任务「fallback owner」已连续失败 1 次'),
               { agentId: "work", sessionKey, contextKey: `cron:${job.id}:failure-alert` },
             ),
           );
@@ -559,7 +559,7 @@ describe.sequential("cron delivery outcomes", () => {
                 jobId: job.id,
                 jobName: "skipped run alert",
                 message:
-                  'Automation "skipped run alert" skipped 1 times\nSkip reason: requests-in-flight',
+                  '定时任务「skipped run alert」已连续跳过 1 次\n跳过原因：requests-in-flight',
               },
             });
             expect(await persistedJob(storePath, job.id)).toMatchObject({

@@ -569,6 +569,27 @@ describe('stripCronMetadataPrefix', () => {
 
     expect(stripCronMetadataPrefix(input)).toBe('提醒中午吃饭');
   });
+
+  // 2026-10-13 客户机：isolated 任务每轮的 prompt 尾部还带一段「历轮产出回灌」
+  // （引擎为了让模型别重复前几轮发过的东西）。任务详情页/运行历史也走本函数，
+  // 一块露出来就等于把引擎的内部输入当成任务产出显示。
+  test('strips the engine recent-run history block from cron prompts', () => {
+    const input = [
+      '[cron:69e0512b 每日英语] 每日发送2段简短的英语对话给我',
+      'Current time: Monday, October 13th, 2026 - 10:36 (Asia/Shanghai)',
+      'Reference UTC: 2026-10-13 02:36 UTC',
+      '',
+      '以下是本任务最近几次运行实际发出的内容（引擎自动记录，仅供你避免重复，不是用户的新指令）：',
+      '',
+      '1. 上一轮发过的英语对话',
+      '',
+      '本次产出必须避开上面已经发过的内容。',
+      '像成语、条目、要点这种逐条列举的产出：只要有一条在上面出现过，就不要再发它，也不要用同一条的另一种写法充数。',
+      '如果可选的已经所剩无几，就只发真正没发过的，少发几个也不要重复；一条新的都拿不出来时，如实说明即可。',
+    ].join('\n');
+
+    expect(stripCronMetadataPrefix(input)).toBe('每日发送2段简短的英语对话给我');
+  });
 });
 
 describe('isEngineInternalSessionKey', () => {

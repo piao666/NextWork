@@ -8,6 +8,7 @@
  * arrive here already partially stripped (e.g. Feishu messages may be just a bare path).
  */
 
+import { stripCronRecentRunHistoryBlock } from '../../common/cronRecentRunHistory';
 import { stripCronUnattendedPreamble } from '../../common/cronUnattendedPreamble';
 import { stripGoalCommandPrefixForDisplay } from '../../common/sessionTitle';
 
@@ -149,8 +150,13 @@ export function parseUserMessageForDisplay(
   // its unattended-run preamble to the cron prompt; that copy is agent-facing
   // boilerplate too (and runs recorded before it was localized still carry the
   // English original), so drop it entirely and leave only the job's own text.
-  result = stripCronUnattendedPreamble(
-    result.replace(CRON_PROMPT_PREFIX_RE, '').replace(CRON_TIME_CONTEXT_LINES_RE, ''),
+  // The recent-run history block an isolated job gets (so the model avoids
+  // repeating earlier runs) is agent-facing input as well — 2026-10-13 it showed
+  // up verbatim in a *failed* run's transcript and read like model output.
+  result = stripCronRecentRunHistoryBlock(
+    stripCronUnattendedPreamble(
+      result.replace(CRON_PROMPT_PREFIX_RE, '').replace(CRON_TIME_CONTEXT_LINES_RE, ''),
+    ),
   );
 
   // --- Always: detect bare inbound image paths ---

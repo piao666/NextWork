@@ -26,7 +26,7 @@ describe("sendGatewayCronFailureAlert presentation", () => {
     {
       name: "without a public origin",
       gateway: undefined,
-      expectedText: "cron failed\nRun started: 2026-01-15 10:30 EST",
+      expectedText: "cron failed\n开始时间：2026-01-15 10:30 EST",
     },
     {
       name: "with a public origin",
@@ -35,7 +35,7 @@ describe("sendGatewayCronFailureAlert presentation", () => {
         controlUi: { basePath: "/control" },
       },
       expectedText:
-        "cron failed\nRun started: 2026-01-15 10:30 EST\nInspect: https://gateway.example/control/automations?job=job-1&run=cron%3Ajob-1%3A1768491000000",
+        "cron failed\n开始时间：2026-01-15 10:30 EST\n查看详情：https://gateway.example/control/automations?job=job-1&run=cron%3Ajob-1%3A1768491000000",
     },
   ])(
     "composes failure alert details $name without dropping presentation",

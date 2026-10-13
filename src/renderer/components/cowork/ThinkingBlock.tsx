@@ -136,7 +136,10 @@ const ThinkingBlock: React.FC<{
         {action && <div className="ml-auto flex shrink-0 items-center">{action}</div>}
       </div>
       {isExpanded && (
-        <div className="cowork-scrollbar ml-2 mt-1 max-h-[207px] overflow-y-auto border-l-4 border-border pl-4 pr-3 pb-2">
+        // 不再限高内滚（2026-10-13）：原先 max-h-[207px] + overflow-y-auto 让思考区
+        // 自成一条滚动条，用户在它里面滚时会和外层会话滚动打架，看着像错位。
+        // 思考内容跟其它块一样，随整条会话自然展开。
+        <div className="ml-2 mt-1 border-l-4 border-border pl-4 pr-3 pb-2">
           <div className="text-[15px] leading-relaxed text-[#868686] whitespace-pre-wrap pt-2">
             {renderContentWithLinks(renderedContent)}
           </div>

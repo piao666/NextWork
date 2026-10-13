@@ -33,6 +33,7 @@ const RETAINED_PATCHES = [
   'openclaw-chat-send-tools-allow.patch',
   'openclaw-cli-startup-metadata-windows-timeout.patch',
   'openclaw-control-ui-asset-retention-skip-rehash.patch',
+  'openclaw-cron-failure-copy-zh.patch',
   'openclaw-cron-none-no-outbound-messaging.patch',
   'openclaw-cron-notification-best-effort.patch',
   'openclaw-cron-on-demand-skill-filter.patch',

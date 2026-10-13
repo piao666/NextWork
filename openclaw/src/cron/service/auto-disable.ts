@@ -14,7 +14,7 @@ type CronAutoDisableReason = NonNullable<CronJobState["autoDisabled"]>["reason"]
 const MAX_CONSECUTIVE_RUN_FAILURES = 10;
 
 function autoDisableReasonLabel(reason: CronAutoDisableReason): string {
-  return reason === "consecutive-failures" ? "run failures" : "schedule errors";
+  return reason === "consecutive-failures" ? "运行失败" : "调度错误";
 }
 
 /** Records one canonical auto-disable fact and queues its owning-agent notification. */
@@ -47,9 +47,9 @@ export function autoDisableCronJob(params: {
   const errorReason =
     params.reason === "consecutive-failures" ? job.state.lastErrorReason : undefined;
   const text = [
-    `⚠️ Automation "${name}" was auto-disabled after ${params.consecutiveErrors} consecutive ${autoDisableReasonLabel(params.reason)}.`,
+    `⚠️ 定时任务「${name}」已连续 ${params.consecutiveErrors} 次${autoDisableReasonLabel(params.reason)}，已自动停用。`,
     ...cronFailureDetailLines(errorReason),
-    `Fix the underlying cause, then run \`openclaw automations enable ${job.id}\` to re-enable it.`,
+    `修复后运行 \`openclaw automations enable ${job.id}\` 可重新启用。`,
   ].join("\n");
   const notify = () => enqueueCronNotification(state, job, text, "auto-disabled");
 

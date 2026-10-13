@@ -534,6 +534,7 @@ import { collectReferencedEnvVarNames, pickReferencedSecretEnvVars } from './lib
 import {
   getOpenClawTokenProxyPort,
   isOpenClawTokenProxyRunning,
+  peekRecentOpenClawTokenProxyQuotaError,
   restartOpenClawTokenProxy,
   startOpenClawTokenProxy,
   stopOpenClawTokenProxy,
@@ -7167,7 +7168,14 @@ if (!gotTheLock) {
       // 403（2026-10-12 客户机 g-5.5 实测：测试原话「你第一次咋没切换呢」）。
       // 给这个信号才敢跳过 retry-current，换成候选链里的具体模型。判据见
       // isUpstreamModelRejectionError；allowlist 拒绝那种请求没出本机的不在此列。
-      currentModelRejectedUpstream: isUpstreamModelRejectionError(task?.state?.lastError),
+      //
+      // proxy 的证据一起传：引擎把 403 原文洗成 `LLM request failed.` 的那一轮
+      // （2026-10-13 客户机里「娱乐新闻」相邻两轮就跑出了两种出口），
+      // `task.state.lastError` 里判不出面别，只有它见过上游原文。
+      currentModelRejectedUpstream: isUpstreamModelRejectionError(task?.state?.lastError, {
+        preDeductionShortOfBalance:
+          peekRecentOpenClawTokenProxyQuotaError()?.preDeductionShortOfBalance === true,
+      }),
       triedModelIds: cronModelFallbackTried.get(options.jobId) ?? [],
       resolvePromptTier: () =>
         resolveCronPromptTier(task?.payload?.kind === 'agentTurn' ? task.payload.message ?? '' : ''),

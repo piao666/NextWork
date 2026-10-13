@@ -135,6 +135,49 @@ test('ignores generic HTTP 402 without LobsterAI quota code or message', () => {
   expect(testUtils.extractQuotaErrorFromProxySSEPacket(packet)).toBeNull();
 });
 
+// 预扣费拒付必须**单独开一条门**才留得住：上游那句话（「预扣费额度失败, 用户剩余额度:
+// ¥x, 需要预扣费额度: ¥y」）一个 isLobsterAIQuotaExhaustedError 的 pattern 都不命中 ——
+// 「额度」后面跟的是「失败」和冒号，不是「不足」。上游带不带 4020x 业务码并不稳定，
+// 所以下面三条分别钉住：有码、无码、以及余额为 0 时不许标面别。
+test('captures a pre-deduction refusal that carries no 4020x code', () => {
+  const packet = [
+    'event: error',
+    'data: {"error":{"message":"预扣费额度失败, 用户剩余额度: ¥0.250996, 需要预扣费额度: ¥0.255785"}}',
+  ].join('\n');
+
+  expect(testUtils.extractQuotaErrorFromProxySSEPacket(packet)).toEqual({
+    message: '预扣费额度失败, 用户剩余额度: ¥0.250996, 需要预扣费额度: ¥0.255785',
+    preDeductionShortOfBalance: true,
+  });
+});
+
+test('captures the pre-deduction face together with the 4020x code', () => {
+  const packet = [
+    'event: error',
+    'data: {"error":{"message":"预扣费额度失败, 用户剩余额度: ¥0.048022, 需要预扣费额度: ¥0.116437","code":40201}}',
+  ].join('\n');
+
+  expect(testUtils.extractQuotaErrorFromProxySSEPacket(packet)).toEqual({
+    message: '预扣费额度失败, 用户剩余额度: ¥0.048022, 需要预扣费额度: ¥0.116437',
+    code: 40201,
+    preDeductionShortOfBalance: true,
+  });
+});
+
+test('an empty balance stays on the plain quota face (switching models cannot help)', () => {
+  // 上游对「真没钱」回的是同一段话术。判据是两个金额的**数值比较**，认字样就会把
+  // 「该充值」说成「该换模型」—— 而余额 0 时换成便宜档照样跑不动。
+  const packet = [
+    'event: error',
+    'data: {"error":{"message":"预扣费额度失败, 用户剩余额度: ¥0.000000, 需要预扣费额度: ¥0.116437","code":40201}}',
+  ].join('\n');
+
+  expect(testUtils.extractQuotaErrorFromProxySSEPacket(packet)).toEqual({
+    message: '预扣费额度失败, 用户剩余额度: ¥0.000000, 需要预扣费额度: ¥0.116437',
+    code: 40201,
+  });
+});
+
 test('scans split SSE chunks and stores a recent quota error', () => {
   const now = 1_000;
   let buffer = testUtils.scanProxySSEBufferForQuotaError(
