@@ -1970,10 +1970,36 @@ const buildCompleteAgentModelDefaults = (
 
   // Defensive fallback: customDefaults is normally derived while inserting into
   // providers, but preserve any entry if a future provider path diverges.
+  //
+  // 一个例外：provider 本身在 providers 里，但这个 model 不在它的 models[]
+  // 里。这是「悬空 ref」—— 引擎见到 agents.defaults.models 指向一个
+  // models.providers[...].models[] 里不存在的模型时，会直接拒绝整个 turn 并
+  // 报「Found agents.defaults.models[...], but no matching
+  // models.providers[...].models[] entry」（见
+  // openclaw/src/agents/embedded-agent-runner/model.ts）。典型来路是全局
+  // 默认模型被服务端下架后仍被 addExplicitContextCacheDefault 记了一笔。
+  // 保留它不会让任何模型变得可用，只会连累同配置下本来正常的模型，所以在
+  // 这里丢弃。provider 整个不在 providers 里的情况仍按上面原意保留。
   for (const [modelKey, entry] of Object.entries(customDefaults)) {
-    if (!modelDefaults[modelKey]) {
-      modelDefaults[modelKey] = cloneAgentModelDefault(entry);
+    if (modelDefaults[modelKey]) continue;
+
+    const separatorIndex = modelKey.indexOf('/');
+    if (separatorIndex > 0) {
+      const providerId = modelKey.slice(0, separatorIndex);
+      const modelId = modelKey.slice(separatorIndex + 1);
+      const providerConfig = providers[providerId];
+      const registered = providerConfig?.models.some(
+        model => (model.id?.trim() ?? '') === modelId,
+      );
+      if (providerConfig && !registered) {
+        console.warn(
+          `[OpenClawConfigSync] Dropped dangling agent model default "${modelKey}": provider "${providerId}" does not expose this model.`,
+        );
+        continue;
+      }
     }
+
+    modelDefaults[modelKey] = cloneAgentModelDefault(entry);
   }
 
   return modelDefaults;

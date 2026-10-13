@@ -7296,23 +7296,20 @@ test('late lifecycle fallback event does not reopen a completed managed session'
   expect(adapter.sessionIdByRunId.has('late-run')).toBe(false);
 });
 
-test('delivered cron event syncs the resolved delivery mirror conversation', async () => {
+// 2026-10-13 取舍反转：投递到 IM 的 cron run 不再把结果镜像进那条 IM 会话
+// （scheduleImConversationSyncAfterCronDelivery 已下线），而是和其它 run 一样同步到
+// 自己那本本地 "[定时]" 会话 —— 运行记录归它，投递由引擎自己负责。
+test('delivered cron event syncs the run into its own local cron session', async () => {
   vi.useFakeTimers();
   try {
     const { session, store } = createReconcileStore([]);
     const adapter = new OpenClawRuntimeAdapter(store, {});
-    const mirrorSessionKey =
-      'agent:agent-feishu-bot-1:feishu:feishu-bot-1:direct:oc_zhangsan_group';
-    const resolveMirrorConversation = vi.fn(() => ({
-      sessionId: session.id,
-      sessionKey: mirrorSessionKey,
-    }));
+    const cronSessionKey = 'agent:agent-feishu-bot-1:cron:job-1:run:run-1';
     const syncSessionHistory = vi.fn().mockResolvedValue(undefined);
 
     adapter.channelSessionSync = {
-      findExistingCronSessionId: vi.fn(() => null),
-      resolveOrCreateCronSession: vi.fn(() => null),
-      resolveOrCreateConversationForDeliveryMirror: resolveMirrorConversation,
+      findExistingCronSessionId: vi.fn(() => session.id),
+      resolveOrCreateCronSession: vi.fn(() => session.id),
     } as never;
     adapter.syncSessionHistoryFromGateway = syncSessionHistory;
 
@@ -7322,7 +7319,7 @@ test('delivered cron event syncs the resolved delivery mirror conversation', asy
         action: 'finished',
         delivered: true,
         job: { agentId: 'agent-feishu-bot-1' },
-        sessionKey: 'agent:agent-feishu-bot-1:cron:job-1:run:run-1',
+        sessionKey: cronSessionKey,
         delivery: {
           delivered: true,
           resolved: {
@@ -7334,17 +7331,11 @@ test('delivered cron event syncs the resolved delivery mirror conversation', asy
       },
     });
 
-    expect(resolveMirrorConversation).toHaveBeenCalledWith(
-      'feishu',
-      'oc_zhangsan_group',
-      'feishu-bot-1',
-      'agent-feishu-bot-1',
-    );
     expect(syncSessionHistory).not.toHaveBeenCalled();
 
     await vi.advanceTimersByTimeAsync(2_000);
 
-    expect(syncSessionHistory).toHaveBeenCalledWith(session.id, mirrorSessionKey);
+    expect(syncSessionHistory).toHaveBeenCalledWith(session.id, cronSessionKey);
   } finally {
     vi.useRealTimers();
   }

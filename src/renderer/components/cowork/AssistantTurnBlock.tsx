@@ -1,7 +1,7 @@
 import { ChevronDownIcon, ChevronRightIcon, ChevronUpIcon, FolderIcon, LanguageIcon } from '@heroicons/react/24/outline';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 
-import { classifyErrorKey, CoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
+import { classifyErrorKey, CoworkErrorI18nKey, isCoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
 import { ContextCompactionStatus } from '../../../common/coworkSystemMessages';
 import { getScheduledReminderDisplayText } from '../../../scheduledTask/reminderText';
 import type { CoworkActivityTimelineEntry } from '../../../shared/cowork/constants';
@@ -15,6 +15,7 @@ import {
 import type { CoworkGoal } from '../../../shared/cowork/goal';
 import { dedupeArtifactsForDisplay } from '../../services/artifactParser';
 import {
+  classifyRateLimitDetail,
   hasCoworkBalanceEvidence,
   localizeEngineFallbackAssistantText,
   resolveFriendlyCoworkErrorText,
@@ -208,14 +209,39 @@ const getSystemMessageDisplayContent = (message: CoworkMessage, content: string)
 };
 
 const getSystemMessageErrorKey = (message: CoworkMessage, content: string): string | null => {
+  // 落库时判定的 key 优先 —— 文本反推**不可靠**，因为多条余额文案共用同一句话。
+  // 2026-10-13 `1f1ce103a` 把 QuotaExhausted / FreeQuotaExhausted / InsufficientBalance
+  // 三族统一成「当前余额不足，请企业管理员充值后继续使用」，而 ERROR_RULES 的 billing
+  // 规则里 `(?:余额|额度)不足` 排在前面，于是这条文本一律被反推成 InsufficientBalance，
+  // 只认前两族的余额横幅再也不渲染（客户机 17:15 那次 cron 失败实证：消息 metadata 里
+  // errorKey 明明是 coworkErrorQuotaExhausted，界面却什么都不出）。
+  const stored = typeof message.metadata?.errorKey === 'string'
+    ? message.metadata.errorKey.trim()
+    : '';
+  if (stored && isCoworkErrorI18nKey(stored)) return stored;
+
   const errorText = typeof message.metadata?.error === 'string' ? message.metadata.error : null;
   if (!errorText) return classifyErrorKey(content);
   return classifyErrorKey(errorText) ?? classifyErrorKey(content);
 };
 
+/**
+ * 余额横幅的 key 判据 = 「余额不足，找管理员充值」这一族。
+ *
+ * 2026-10-13 补进 `InsufficientBalance`：`1f1ce103a` 已把这一族的译文统一成同一句
+ * 「当前余额不足，请企业管理员充值后继续使用」，`coworkActiveError` 的
+ * `RECHARGE_ERROR_KEYS` 也一直把三个 key 当同一族（都走「找管理员/充值」动作），
+ * 只有这里漏了一个。同一天主进程改成直传真实 key（不再从文案反推）之后，
+ * 原本被反推伪装成 QuotaExhausted 的那些出口会如实落 InsufficientBalance ——
+ * 判据不跟着补齐，横幅又会消失。
+ *
+ * ⚠️ 调用方必须再拿 `classifyRateLimitDetail` 复核一遍：errorDetail 里的 429 /
+ * 限流是硬证据，压过 key（见下面两处 call site）。
+ */
 const isCreditQuotaExhaustedKey = (key: string | null): boolean => (
   key === CoworkErrorI18nKey.QuotaExhausted
   || key === CoworkErrorI18nKey.FreeQuotaExhausted
+  || key === CoworkErrorI18nKey.InsufficientBalance
 );
 
 /**
@@ -640,6 +666,7 @@ const AssistantTurnBlock: React.FC<{
    *
    * 判据与错误条/横幅同源，不另立一套：结构化余额证据（errorDetail 里的 402/403 +
    * 余额文案），或文案落进余额那三个 key（Quota/FreeQuota/InsufficientBalance）。
+   * errorDetail 里的限流证据同样优先 —— 429 这一轮是真没跑成，「任务执行失败」该留着。
    */
   const turnHasQuotaExhaustion = useMemo(() => {
     const balanceKeys: ReadonlySet<string> = new Set([
@@ -650,11 +677,10 @@ const AssistantTurnBlock: React.FC<{
     return turn.assistantItems.some((item) => {
       if (!('message' in item)) return false;
       const message = item.message;
-      if (hasCoworkBalanceEvidence(message.metadata?.errorDetail)) return true;
-      const errorText = typeof message.metadata?.error === 'string' ? message.metadata.error : null;
-      const key = errorText
-        ? (classifyErrorKey(errorText) ?? classifyErrorKey(message.content))
-        : classifyErrorKey(message.content);
+      const errorDetail = message.metadata?.errorDetail;
+      if (hasCoworkBalanceEvidence(errorDetail)) return true;
+      if (classifyRateLimitDetail(errorDetail)) return false;
+      const key = getSystemMessageErrorKey(message, message.content);
       return key !== null && balanceKeys.has(key);
     });
   }, [turn.assistantItems]);
@@ -895,7 +921,9 @@ const AssistantTurnBlock: React.FC<{
     }
     const normalizedContent = getScheduledReminderDisplayText(rawContent) ?? rawContent;
     const errorKey = getSystemMessageErrorKey(message, normalizedContent);
-    if (isCreditQuotaExhaustedKey(errorKey)) {
+    // 429/限流是 errorDetail 里的硬证据：文案或 key 说是余额不足也不认，
+    // 交给下面的系统消息渲染走限流那条路（2026-08-10 起由测试钉住）。
+    if (isCreditQuotaExhaustedKey(errorKey) && !classifyRateLimitDetail(message.metadata?.errorDetail)) {
       return <CreditQuotaExhaustedBanner />;
     }
     const displayContent = groupError

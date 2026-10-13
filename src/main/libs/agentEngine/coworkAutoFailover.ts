@@ -100,6 +100,31 @@ export const PROVIDER_LOBSTERAI_SERVER = 'lobsterai-server';
 const HTTP_FORBIDDEN = '403';
 
 /**
+ * 引擎在**模型注册表**层拒绝一个 ref 的原文 —— 这个模型已被服务端下架。
+ *
+ * 现场（诊断包 2026-10-13 d7a23739，macOS 生产 1.0.1）：
+ *   `Unknown model: lobsterai-server/deepseek-v4.1-flash. Found
+ *    agents.defaults.models["lobsterai-server/deepseek-v4.1-flash"], but no
+ *    matching models.providers["lobsterai-server"].models[] entry.`
+ * errorDetail 里只有 `{provider, model, modelSource, rawErrorMessage}` ——
+ * 没有 httpCode、没有 failoverReason、没有 providerRuntimeFailureKind，
+ * 上面三条结构化判据一条都不中，于是 auto 模式**完全不换模型**，把引擎报错
+ * 原样扔给用户（用户原话："auto 模式应该要切换"）。
+ *
+ * 与限流那条同族：形态**明确可归类**（不属于"未知形态"），且换一个还在清单
+ * 里的模型必然解决 —— 所以补这条文本判据不违反"未知形态不换模型"的纪律。
+ *
+ * 两条片段同时命中才算：单独的 `Unknown model` 可能出现在别的文案里，
+ * `no matching models.providers` 才是引擎源码
+ * （openclaw/src/agents/embedded-agent-runner/model.ts）里那段诊断的稳定特征。
+ */
+export const isRetiredServerModelText = (text: string | null | undefined): boolean => {
+  const value = text?.trim();
+  if (!value) return false;
+  return /Unknown model/i.test(value) && /no matching models\.providers/i.test(value);
+};
+
+/**
  * True when a failed turn with this metadata should try the next auto
  * candidate instead of failing the turn. Absent metadata (unclassifiable
  * engine failures) does NOT fail over — an unknown shape gets the honest
@@ -144,6 +169,12 @@ export function isAutoFailoverEligibleError(
 
   // 文本兜底：引擎没给结构化字段，但原文明确是上游限流。
   if (isProviderRateLimitText(errorText)) {
+    return true;
+  }
+
+  // 文本兜底之二：模型已被服务端下架，引擎在注册表层直接拒绝（判据见
+  // isRetiredServerModelText）。同理 —— 换模型必能绕开。
+  if (isRetiredServerModelText(errorText)) {
     return true;
   }
 

@@ -278,6 +278,27 @@ export function resolveQualifiedAgentModelRef(options: {
 }
 
 /**
+ * 判断一个已限定（provider/model）的 ref 是否悬空 —— provider 在本机目录里，
+ * 但这个模型不在它的 models[] 里。服务端把模型下架后，别处（agents 表的默认
+ * 模型、会话 override）攥着的旧 ref 就是这个形态；它会原样写进 openclaw.json，
+ * 引擎随即判它不在 models.providers[...].models[] 里并拒绝整个 turn
+ * （见 openclaw/src/agents/embedded-agent-runner/model.ts）。
+ *
+ * provider 整个不在目录里的情况**不算**悬空：ref 可能指向尚未注册的
+ * provider，该语义由 resolveQualifiedAgentModelRef 的 fallback 刻意保留。
+ */
+export function isDanglingAgentModelRef(
+  modelRef: string,
+  availableProviders: ProviderModelCatalog,
+): boolean {
+  const target = parsePrimaryModelRef(modelRef.trim());
+  if (!target) return false;
+  const providerModels = availableProviders[target.providerId]?.models;
+  if (!providerModels) return false;
+  return !providerModels.some((model) => model.id === target.modelId);
+}
+
+/**
  * Resolve whether a run model reference belongs to lobsterai-server without
  * silently assigning a historical bare id to the wrong provider.
  *
@@ -367,7 +388,15 @@ export function buildAgentEntry(
     agentModel: agent.model,
     availableProviders: options?.availableProviders ?? {},
   });
-  const primaryModel = qualified.status === 'qualified' ? qualified.primaryModel : fallbackPrimaryModel;
+  // 悬空 ref 回退：provider 在目录里、但这个模型不在它的 models[] 里（服务端
+  // 已下架）。resolveQualifiedAgentModelRef 对带斜杠的 ref 一律判 qualified
+  // 并原样保留，于是这个悬空 ref 会被写进 agents[].model.primary，引擎随即判
+  // 它不在 providers 清单里而拒绝整个 turn。回退到有效默认模型。
+  const qualifiedPrimaryModel = qualified.status === 'qualified' ? qualified.primaryModel : '';
+  const primaryModel = qualifiedPrimaryModel
+    && !isDanglingAgentModelRef(qualifiedPrimaryModel, options?.availableProviders ?? {})
+    ? qualifiedPrimaryModel
+    : fallbackPrimaryModel;
   const legacyIcon = isDesignedAgentAvatarIcon(agent.icon) ? '' : agent.icon;
   const subagentConfig = buildSubagentConfig(agent);
   const normalizedSkillIds = agent.skillIds
@@ -460,6 +489,24 @@ export function migrateAgentModelRefs(options: {
       console.warn(
         `[Main] Skipped ambiguous agent model migration for "${agent.id}" because "${qualification.modelId}" matches multiple providers: ${qualification.providerIds.join(', ')}`,
       );
+      continue;
+    }
+
+    // 悬空 ref 纠正：这是 agent 级默认模型唯一的清道夫。session 级 override
+    // 由 openclawRuntimeAdapter 的 isRetiredServerModelRef 清理，agents 表里
+    // 这份没人管 —— 新会话 override 为空，本轮模型落到的正是它，于是「auto
+    // 报错后开新对话仍然报错」（诊断包 2026-10-13 d7a23739：agent.model =
+    // lobsterai-server/deepseek-v4.1-flash，而服务端清单已无此模型）。
+    if (
+      qualification.status === 'qualified'
+      && isDanglingAgentModelRef(qualification.primaryModel, availableProviders)
+    ) {
+      console.warn(
+        `[Main] Agent "${agent.id}" pinned the retired model "${agent.model.trim()}"; `
+        + `falling back to "${defaultModelRef}".`,
+      );
+      updateAgent(agent.id, { model: defaultModelRef });
+      changed += 1;
       continue;
     }
 

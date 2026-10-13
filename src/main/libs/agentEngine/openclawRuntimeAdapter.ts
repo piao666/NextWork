@@ -187,6 +187,7 @@ import {
   isAutoFailoverEnabled,
   isModelNotAllowedError,
   isRetiredServerModelRef,
+  isRetiredServerModelText,
   isStrongTierUpgradeAllowed,
   normalizeModelIdForFailover,
   resolveMidTurnUpgrade,
@@ -213,7 +214,6 @@ import {
 } from './coworkTurnRecovery';
 import { buildCoworkWorkspaceRehydrationBridge } from './coworkWorkspaceRehydration';
 import {
-  extractCronDeliveredTarget,
   extractCronFinishedSessionKey,
   extractCronRunSessionKey,
   isSystemOwnedCronJob,
@@ -2470,6 +2470,21 @@ export function resolveOpenClawRuntimeErrorMessage(
 export type ResolvedOpenClawRuntimeError = {
   message: string;
   enterpriseQuotaError: EnterpriseQuotaErrorDetails | null;
+  /**
+   * 这条文案属于哪个 `CoworkErrorI18nKey`，由**本来就知道自己在说哪句话**的出口
+   * 直接带下来，落库时写进 `metadata.errorKey`（见 buildRuntimeErrorMetadata）。
+   *
+   * 2026-10-13 之前这里没有这个字段：key 在出口处被算出来、渲染成文案之后就丢了，
+   * 落库时再用 `resolveCoworkErrorKeyFromCopy` 从文案**反推**回去。反推在
+   * 「多条 key 共用同一句译文」时按**枚举顺序**裁决 —— 而 `1f1ce103a`（同日）恰好
+   * 把 QuotaExhausted / FreeQuotaExhausted / InsufficientBalance 三族统一成了同一句
+   * 「当前余额不足，请企业管理员充值后继续使用」，于是这三族里的真实 key 一律被反推成
+   * 枚举里排最前的 `QuotaExhausted`（客户机 17:15 那条 cron 失败就是这样落库的）。
+   *
+   * 留空表示这条 message 是自由文案（引擎自己的中文友好文案、内联构造的字符串），
+   * 没有对应的 key —— 那时才回落到反推。
+   */
+  errorKey?: string;
 };
 
 const getEnterpriseQuotaErrorMessage = (
@@ -2511,7 +2526,21 @@ const resolveCoworkErrorCopy = (key: string): string => (
 const buildResolvedRuntimeError = (
   message: string,
   enterpriseQuotaError: EnterpriseQuotaErrorDetails | null = null,
-): ResolvedOpenClawRuntimeError => ({ message, enterpriseQuotaError });
+  errorKey?: string,
+): ResolvedOpenClawRuntimeError => ({ message, enterpriseQuotaError, ...(errorKey ? { errorKey } : {}) });
+
+/**
+ * 出口知道自己是哪个 key 时走这条：文案由 key 渲染，**key 一并带出去**。
+ *
+ * 别再把 `message` 交回 `resolveCoworkErrorKeyFromCopy` 反推 —— 三族余额文案同句，
+ * 反推只能按枚举顺序猜（详见 `ResolvedOpenClawRuntimeError.errorKey` 的注释）。
+ */
+const buildResolvedRuntimeErrorFromKey = (
+  key: string,
+  enterpriseQuotaError: EnterpriseQuotaErrorDetails | null = null,
+): ResolvedOpenClawRuntimeError => (
+  buildResolvedRuntimeError(resolveCoworkErrorCopy(key), enterpriseQuotaError, key)
+);
 
 /**
  * 引擎「这个账号拿不到这个模型」的报错里，被拒的 ref 挂在 NextWork 套餐 provider 上。
@@ -2550,7 +2579,7 @@ export function resolveOpenClawRuntimeError(
   // preserved raw metadata identifies a provider-capacity failure.
   if (metadataClassifiedKey === CoworkErrorI18nKey.ModelOverloaded) {
     consumeRecentOpenClawTokenProxyQuotaError();
-    return buildResolvedRuntimeError(resolveCoworkErrorCopy(metadataClassifiedKey));
+    return buildResolvedRuntimeErrorFromKey(metadataClassifiedKey);
   }
 
   // 上游内容安全审核拒了这次请求的翻案（2026-09-28 定时任务「科技早报」同一天 5 次，
@@ -2591,7 +2620,7 @@ export function resolveOpenClawRuntimeError(
         '[OpenClawRuntime] upstream content inspection rejected this request; '
         + 'classifying it as ContentFiltered instead of RequestParameterInvalid.',
       );
-      return buildResolvedRuntimeError(resolveCoworkErrorCopy(CoworkErrorI18nKey.ContentFiltered));
+      return buildResolvedRuntimeErrorFromKey(CoworkErrorI18nKey.ContentFiltered);
     }
   }
 
@@ -2645,17 +2674,13 @@ export function resolveOpenClawRuntimeError(
       // 「够别的、不够这轮」时主线动作是换便宜模型，不是充值 —— 与下面
       // LLM-request-failed 分支同一句，同一份失败在两处出口不能说两句话。
       if (recentQuotaError?.preDeductionShortOfBalance) {
-        return buildResolvedRuntimeError(
-          resolveCoworkErrorCopy(CoworkErrorI18nKey.InsufficientBalanceForModelCost),
-        );
+        return buildResolvedRuntimeErrorFromKey(CoworkErrorI18nKey.InsufficientBalanceForModelCost);
       }
       console.log(
         '[OpenClawRuntime] managed package model lookup failed while the account is '
         + 'quota-exhausted; classifying it as InsufficientBalance instead of ModelNotFound.',
       );
-      return buildResolvedRuntimeError(
-        resolveCoworkErrorCopy(CoworkErrorI18nKey.InsufficientBalance),
-      );
+      return buildResolvedRuntimeErrorFromKey(CoworkErrorI18nKey.InsufficientBalance);
     }
   }
   // OpenClaw's generic "LLM request failed." template names no cause of its own,
@@ -2674,7 +2699,7 @@ export function resolveOpenClawRuntimeError(
     // 都改判成 ProviderCooldown，这里只管让它别被后面的分支截胡。
     // 同样只读不消费：冷却不是欠费，不能把 token proxy 的欠费证据带走。
     if (metadataClassifiedKey === CoworkErrorI18nKey.ProviderCooldown) {
-      return buildResolvedRuntimeError(resolveCoworkErrorCopy(metadataClassifiedKey));
+      return buildResolvedRuntimeErrorFromKey(metadataClassifiedKey);
     }
     // 只取一次：欠费证据在这一整个分支里是共享的（原来三处各 consume 一次，
     // 前一处取走后两处必然拿到 null，本就只可能命中一条）。
@@ -2689,8 +2714,8 @@ export function resolveOpenClawRuntimeError(
     // ⚠️ 不要改成拿 `recentQuotaError.message` 现跑一遍 isPreDeductionShortOfBalanceError：
     // 可搜文本是 `message + code + 整段 payload` 拼出来的，`message` 可能被上游截断，
     // 下游再判会退化成「真没钱」。判定只认 proxy 存下来的那个布尔。
-    const preDeductionCopy = recentQuotaError?.preDeductionShortOfBalance
-      ? resolveCoworkErrorCopy(CoworkErrorI18nKey.InsufficientBalanceForModelCost)
+    const preDeductionKey = recentQuotaError?.preDeductionShortOfBalance
+      ? CoworkErrorI18nKey.InsufficientBalanceForModelCost
       : null;
     const explicitTokenFailure = isExplicitTokenFailureMetadata(metadata);
     // 只有引擎**明确**说凭证失效（HTTP 401 / `auth_refresh` / `auth_invalid_token`）
@@ -2709,7 +2734,7 @@ export function resolveOpenClawRuntimeError(
     // 判据不该依赖「谁先消费」这种时序运气：真·登录过期有那三条硬证据兜着，
     // 剩下的模糊 auth 按实证归到余额不足。
     if (isLobsterAILoginExpiredMetadata(metadata) && explicitTokenFailure) {
-      return buildResolvedRuntimeError(t(CoworkErrorI18nKey.LobsterAILoginExpired));
+      return buildResolvedRuntimeErrorFromKey(CoworkErrorI18nKey.LobsterAILoginExpired);
     }
     // 走到这里 = 引擎说这是 auth 类的错，但一条硬证据都没有：要么是按
     // `failoverReason:"auth"` 粗归类，要么是 httpCode 传上来了 403 被
@@ -2735,8 +2760,8 @@ export function resolveOpenClawRuntimeError(
         );
       }
       // 引擎说是 auth 类错、又一条硬证据都没有 —— 现场就是上游 403，面别由 proxy 定。
-      return buildResolvedRuntimeError(
-        preDeductionCopy ?? resolveCoworkErrorCopy(CoworkErrorI18nKey.InsufficientBalance),
+      return buildResolvedRuntimeErrorFromKey(
+        preDeductionKey ?? CoworkErrorI18nKey.InsufficientBalance,
       );
     }
     if (metadataClassifiedKey) {
@@ -2753,11 +2778,11 @@ export function resolveOpenClawRuntimeError(
         }
         // 同样是「余额不足」那一族：引擎只给出粗归类 QuotaExhausted，读不出
         // 「够别的、不够这轮」，面别照旧由 proxy 定。
-        if (preDeductionCopy) {
-          return buildResolvedRuntimeError(preDeductionCopy);
+        if (preDeductionKey) {
+          return buildResolvedRuntimeErrorFromKey(preDeductionKey);
         }
       }
-      return buildResolvedRuntimeError(resolveCoworkErrorCopy(metadataClassifiedKey));
+      return buildResolvedRuntimeErrorFromKey(metadataClassifiedKey);
     }
     if (recentQuotaError) {
       const enterpriseQuotaError = resolveEnterpriseQuotaError(
@@ -2775,12 +2800,12 @@ export function resolveOpenClawRuntimeError(
       // `LLM request failed.` + proxy 的证据。原先不管面别一律说「请充值」，
       // 于是同一任务的相邻两轮，拿到原文的那轮自动换了便宜模型并跑通，这一轮
       // 直接失败 —— 用户看到的就是「同样的余额不足，两句话」。
-      return buildResolvedRuntimeError(preDeductionCopy ?? t(CoworkErrorI18nKey.QuotaExhausted));
+      return buildResolvedRuntimeErrorFromKey(preDeductionKey ?? CoworkErrorI18nKey.QuotaExhausted);
     }
     // Nothing classified it (the offline case: the engine only knows the request
     // died). Fall back to localized copy instead of leaking the English template;
     // the raw text stays in the technical-details disclosure.
-    return buildResolvedRuntimeError(t(CoworkErrorI18nKey.ModelRequestFailed));
+    return buildResolvedRuntimeErrorFromKey(CoworkErrorI18nKey.ModelRequestFailed);
   }
 
   const classifiedKey = classifyErrorKey(normalized);
@@ -2793,7 +2818,7 @@ export function resolveOpenClawRuntimeError(
         || classifiedKey === CoworkErrorI18nKey.OAuthInvalid
       )
     ) {
-      return buildResolvedRuntimeError(t(CoworkErrorI18nKey.LobsterAILoginExpired));
+      return buildResolvedRuntimeErrorFromKey(CoworkErrorI18nKey.LobsterAILoginExpired);
     }
     if (classifiedKey === CoworkErrorI18nKey.QuotaExhausted) {
       const recentQuotaError = consumeRecentOpenClawTokenProxyQuotaError();
@@ -2808,7 +2833,7 @@ export function resolveOpenClawRuntimeError(
         );
       }
     }
-    return buildResolvedRuntimeError(resolveCoworkErrorCopy(classifiedKey));
+    return buildResolvedRuntimeErrorFromKey(classifiedKey);
   }
 
   // Last line of defence: engine copy that already reads as Chinese (its own
@@ -2816,7 +2841,7 @@ export function resolveOpenClawRuntimeError(
   // template we have no rule for becomes localized copy rather than leaking
   // upstream wording to the user. The original stays in the technical detail.
   if (!looksLikeLocalizedErrorCopy(normalized)) {
-    return buildResolvedRuntimeError(t(CoworkErrorI18nKey.ModelRequestFailed));
+    return buildResolvedRuntimeErrorFromKey(CoworkErrorI18nKey.ModelRequestFailed);
   }
 
   return buildResolvedRuntimeError(normalized);
@@ -2889,6 +2914,15 @@ export function buildOpenClawRuntimeErrorDetail(
  * 靠不住的文案比对 —— 等于这个补丁当年只对枚举里那 34 条生效。枚举已于同日补全至
  * 60 个成员，覆盖本表全部判词（见 common/coworkErrorClassify.ts 尾部的说明）。
  *
+ * ⚠️ 2026-10-13 起这只是**兜底**：知道自己是哪个 key 的出口一律走
+ * `buildResolvedRuntimeErrorFromKey`，把 key 直接带下去交落库（见
+ * buildRuntimeErrorMetadata），只有自由文案（引擎的中文友好文案、内联构造的字符串）
+ * 才落到这里。原因是这个反查拿**译文比对**做，而多条 key 可以共用同一句译文 ——
+ * `1f1ce103a` 把 QuotaExhausted / FreeQuotaExhausted / InsufficientBalance 三族
+ * 统一成「当前余额不足，请企业管理员充值后继续使用」之后，这三族无论真实是哪个，
+ * 反查都只会挑到枚举里排最前的 QuotaExhausted。**猜出来的 key 会骗渲染侧**，
+ * 而渲染侧已经改成只认 key（不再比文案）了。
+ *
  * 反查不到（message 不是任何 coworkError* 的译文，比如内联构造的那些）时
  * 返回 null，metadata 里就不写这个字段 —— 渲染侧退回原来的文案比对。
  * 历史消息同样没有这个字段，走的也是那条老路。
@@ -2906,7 +2940,11 @@ export const buildRuntimeErrorMetadata = (
   resolvedError: ResolvedOpenClawRuntimeError & { errorDetail?: CoworkErrorDetail },
 ): CoworkMessageMetadata => {
   // 文案与 key 一起落库：文案给用户看，key 给渲染侧判定用（见上面那段）。
-  const errorKey = resolveCoworkErrorKeyFromCopy(resolvedError.message);
+  //
+  // 出口自己带下来的 key 优先 —— 那是**算出来的**，反推是**猜出来的**。
+  // 只有自由文案（引擎的中文友好文案、内联构造的字符串）没有 key，才回落反推。
+  const errorKey = resolvedError.errorKey
+    ?? resolveCoworkErrorKeyFromCopy(resolvedError.message);
   return {
     error: resolvedError.message,
     ...(errorKey ? { errorKey } : {}),
@@ -5071,8 +5109,13 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   }
 
   /**
-   * auto 会话在 turn 启动的模型同步阶段被网关拒掉（"model not allowed"）时，
-   * 返回下一个候选模型；不该换、换不了时返回 null（调用方回到原路径：报错）。
+   * auto 会话在 turn 启动的模型同步阶段被网关拒掉时，返回下一个候选模型；
+   * 不该换、换不了时返回 null（调用方回到原路径：报错）。
+   *
+   * 两种可判的拒绝形态，都是文本判据（见下面两行）：
+   *   - "model not allowed" —— 网关侧不允许这个 ref（含陈旧 override）；
+   *   - 注册表层 "Unknown model … no matching models.providers" —— 模型已被
+   *     服务端下架（形态与判据见 isRetiredServerModelText 的注释）。
    *
    * 为什么不复用 isAutoFailoverEligibleError：那一层吃的是 chat.final 载荷里的
    * error metadata，而这里是 sessions.patch 的 RPC 错误，只有文本可判。
@@ -5094,7 +5137,12 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     if (!isAutoFailoverEnabled() || !isEngineRouteTierEnabled()) return null;
     if (options.manualModelSelection === true) return null;
     if (this.isSessionModelUserPicked(options.session)) return null;
-    if (!isModelNotAllowedError(options.errorMessage)) return null;
+    if (
+      !isModelNotAllowedError(options.errorMessage)
+      && !isRetiredServerModelText(options.errorMessage)
+    ) {
+      return null;
+    }
     return resolveNextAutoFailoverModel({
       tier: resolveTierForModel(options.failedModel),
       triedModels: [...options.triedModels, options.failedModel],
@@ -5328,6 +5376,29 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       currentStatus: session.status,
     });
 
+    // ⚠️ 2026-10-13 客户机（NextWorkTest 1.0.1）17:15 那次 cron 失败的遗留。这次只修了
+    // 「失败已经落库、界面却一个字都不出」（见 buildRuntimeErrorMetadata 与
+    // AssistantTurnBlock.tsx 的 getSystemMessageErrorKey），下面三条**没查完**，下次接着看。
+    // 取证包 nwt-cron-20261013-172443.zip → logs/main-2026-10-13.log + data/nextclaw.sqlite。
+    //
+    //   ① 下面那条日志把**钉钉私聊会话**的状态从 error 抹成了 completed：
+    //      Session b5cf3031-61c3-4f3d-a530-543be413d136
+    //      （OpenClaw key `agent:main:dingtalk-connector:bfefa552:direct:060600286821508330`），
+    //      `Status error -> completed. Active run false.`，main-2026-10-13.log:154105，17:15:31.747 ——
+    //      紧跟在 `[CronRunStatus] cron run failed`（同秒 .597，job e063ea24）之后 150ms。
+    //      两者不是同一个会话（cron 那个是 `agent:main:cron:e063ea24-…`），但失败态就是在这条
+    //      路上没的。待查：这里 `hasActiveRun` 为什么是 false —— 上面那道守卫只在
+    //      activeTurns 里挂了这个会话时才挡住非 running 的目标态；以及 cron 会话自己的失败态
+    //      是不是也走同一条路被覆盖。
+    //
+    //   ② 同一轮准备期有 30 秒卡在工具搜索（`tool-search:30058ms`）。**这不是那次故障的原因**：
+    //      引擎每一轮都这样，08:30 / 08:31 / 10:10 的 `prep stages` 里同样是 `tool-search:300xx ms`。
+    //      要治得进引擎（`[agent/embedded] tool-search: cataloged N tools behind compact directory
+    //      surface`），本仓搜不到这条计时。
+    //
+    //   ③ 17:15:31 → 17:24:43（诊断包导出时刻）之间**没有重试的 IPC 记录**，只有 17:16:35 /
+    //      17:16:43 两次 list job run history。用户说的是「点了重试没反应」，日志里却看不到
+    //      这次点击。待查：是点击压根没进 main，还是进了但没打日志。
     if (!nextStatus || session.status === nextStatus) return false;
     if (nextStatus !== 'running' && this.activeTurns.has(coworkSessionId)) {
       return false;
@@ -11032,7 +11103,6 @@ this.logAssistantModelLabel(
       this.rememberSystemOwnedCronJob(event.payload);
       this.markCronSessionRunning(event.payload);
       this.markCronSessionFinished(event.payload);
-      this.scheduleImConversationSyncAfterCronDelivery(event.payload);
       this.scheduleCronSessionSyncAfterFinish(event.payload);
     }
   }
@@ -11159,59 +11229,6 @@ this.logAssistantModelLabel(
   }
 
   /**
-   * Cron announce deliveries mirror into the target conversation's gateway
-   * transcript without bumping the session's activity timestamp, so the
-   * active-window incremental poll never picks them up. Pull the mirrored
-   * message into the mapped IM conversation record right after a delivered
-   * run instead.
-   */
-  private scheduleImConversationSyncAfterCronDelivery(payload: unknown): void {
-    const target = extractCronDeliveredTarget(payload);
-    if (!target || !this.channelSessionSync) return;
-    let conversation: { sessionId: string; sessionKey: string } | null;
-    try {
-      conversation = this.channelSessionSync.resolveOrCreateConversationForDeliveryMirror(
-        target.channel,
-        target.to,
-        target.accountId,
-        target.agentId,
-      );
-    } catch (error) {
-      console.warn('[ChannelSync] failed to resolve IM conversation after cron delivery:', error);
-      return;
-    }
-    if (!conversation) {
-      console.debug(
-        '[ChannelSync] no local conversation mapped for cron delivery target:',
-        target.channel,
-        target.to,
-      );
-      return;
-    }
-    // Delay so the gateway finishes flushing the delivery mirror into the
-    // transcript before we reconcile against chat.history.
-    setTimeout(() => {
-      void this.syncSessionHistoryFromGateway(conversation.sessionId, conversation.sessionKey)
-        .then(() => {
-          // The delivered mirror is assistant-only and message writes
-          // deliberately never advance updated_at (streaming reorder guard),
-          // so surface the fresh delivery in the session list explicitly.
-          this.store.updateSession(conversation.sessionId, {}, { touchUpdatedAt: true });
-          this.notifySessionsChanged(conversation.sessionId);
-          console.log(
-            '[ChannelSync] synced IM conversation after cron delivery.',
-            `Session ${conversation.sessionId}.`,
-            `SessionKey ${conversation.sessionKey}.`,
-            `Channel ${target.channel}.`,
-          );
-        })
-        .catch((error) => {
-          console.warn('[ChannelSync] failed to sync IM conversation after cron delivery:', error);
-        });
-    }, OpenClawRuntimeAdapter.CRON_DELIVERY_SYNC_DELAY_MS);
-  }
-
-  /**
    * Surfaces a cron run as 执行中 the moment the gateway reports it started.
    *
    * Cron runs are invisible to the real-time `sessions.changed` path — their
@@ -11264,17 +11281,12 @@ this.logAssistantModelLabel(
     if (!sessionKey || !isCronSessionKey(sessionKey)) return;
 
     // A local session that already exists in the sidebar keeps reporting its run
-    // status no matter where the job delivers its result — delivery routing only
-    // decides whether such a session is created at all.
+    // status. Delivery routing no longer enters into it: every scheduled task
+    // owns a local "[定时]" session, IM-announcing jobs included (2026-10-13,
+    // see OpenClawChannelSessionSync.resolveOrCreateCronSession).
     let sessionId = this.channelSessionSync.findExistingCronSessionId(sessionKey);
 
     if (!sessionId) {
-      // Jobs announcing their result into an IM conversation own no local
-      // "[定时]" session — resolveOrCreateCronSession attributes those runs to
-      // the IM conversation that receives the result. This used to return early
-      // for them, which left a run's start with no local state at all: the
-      // conversation stayed silent until the delivery mirror was reconciled
-      // after the run finished, and the sidebar never showed 执行中.
       sessionId = this.channelSessionSync.resolveOrCreateCronSession(sessionKey, payload);
     }
     if (!sessionId) return;
@@ -11401,11 +11413,9 @@ this.logAssistantModelLabel(
     const sessionKey = extractCronRunSessionKey(payload);
     if (!sessionKey || !isCronSessionKey(sessionKey)) return;
 
-    // Jobs announcing into an IM conversation own no local "[定时]" session, so
-    // `findExistingCronSessionId` has nothing to return for them. Resolve the
-    // same way the run's start did: the delivery conversation is what carries
-    // 执行中, and nothing else would ever settle it back (the polling fallback
-    // deliberately stands down while the in-flight marker is held).
+    // Resolve the same way the run's start did, so 执行中 settles on the very
+    // session that raised it (the polling fallback deliberately stands down
+    // while the in-flight marker is held).
     const sessionId = this.channelSessionSync.findExistingCronSessionId(sessionKey)
       ?? this.channelSessionSync.resolveOrCreateCronSession(sessionKey, payload);
     if (!sessionId) return;

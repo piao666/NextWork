@@ -257,8 +257,11 @@ export interface ScheduledTaskJobDelivery {
   channel?: string;
   /**
    * IM 投递目标（peer id）与账号。
-   * `resolveOrCreateCronSession` 靠它把「结果投递到 IM」的 run 归属到那条会话，
-   * 从而让 run 的实时事件落到用户正在看的对话里；只留 mode/channel 就没法定位。
+   *
+   * 2026-10-13：`resolveOrCreateCronSession` 不再靠它把 run 归属到 IM 会话 ——
+   * 播报到 IM 的任务同样有自己的本地 "[定时]" 会话，投递镜像随之下线，所以这两个
+   * 字段目前没有消费方。保留是因为它们本来就是投递配置的一部分，
+   * `getJobDeliverySync` 照常从引擎的 delivery 配置里读出来。
    */
   to?: string;
   accountId?: string;

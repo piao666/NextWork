@@ -5,7 +5,6 @@
  * to local Cowork sessions so that conversations are visible in the LobsterAI UI.
  */
 
-import { DeliveryMode as ScheduledTaskDeliveryMode } from '../../scheduledTask/constants';
 import type { ScheduledTaskJobDelivery } from '../../scheduledTask/cronJobService';
 import {
   isOpenClawCronSessionKey,
@@ -17,10 +16,8 @@ import { t } from '../i18n';
 import type { IMStore } from '../im/imStore';
 import type { Platform } from '../im/types';
 import {
-  extractCronAnnounceImTarget,
   extractCronJobName,
   hasCronJobDeliverySnapshot,
-  isCronRunAnnouncedToIm,
 } from './agentEngine/cronDeliveryTarget';
 
 const LOBSTERAI_SESSION_PREFIX = 'lobsterai:';
@@ -677,6 +674,10 @@ export class OpenClawChannelSessionSync {
    * Matches the peer id case-insensitively because conversation ids derive
    * from lowercased session keys while delivery targets keep native casing.
    * Returns null when no mapping with a usable OpenClaw session key exists.
+   *
+   * 2026-10-13：投递镜像下线后，本方法与下面的 resolveOrCreateConversationForDeliveryMirror
+   * 都没有生产调用者了。保留是因为它们就是「按投递目标定位本地会话」这条通用
+   * 能力，与镜像的去留无关，测试也还在覆盖。
    */
   resolveConversationByDeliveryTarget(
     channel: string,
@@ -831,88 +832,17 @@ export class OpenClawChannelSessionSync {
    * (polling recovery) omit it and rely on those caches.
    */
   /**
-   * 这个 job 是不是「把结果播报到 IM 会话」。只看轮询缓存里的 delivery 配置
-   * （事件里带了任务快照时调用方另有 isCronRunAnnouncedToIm 可判）。
+   * 回收某个 cron job 名下多余的本地 "[定时]" 会话，`keepSessionId` 那条除外。
    *
-   * 缓存未热时返回 false —— 判不出来不等于不是，调用方各自按自己的窗口语义兜底：
-   * resolveOrCreateCronSession 用「快照 / 缓存都判不出就别建会话」挡住，
-   * findExistingCronSessionId 则维持原行为（命中旧绑定就继续用）。
-   */
-  private cronJobAnnouncesToIm(jobId: string): boolean {
-    const delivery = this.resolveJobDelivery?.(jobId) ?? null;
-    return delivery?.mode === ScheduledTaskDeliveryMode.Announce
-      && Boolean(delivery.channel)
-      && PlatformRegistry.isIMChannel(delivery.channel as string);
-  }
-
-  /**
-   * Resolves the IM conversation a cron run's result is announced into, so the
-   * run can be attributed to the conversation the user is actually watching.
+   * 唯一调用点是「复用已持久化的本地会话」：一个 job 的本地会话是批量扫出来的，
+   * getSessionIdByScheduledTaskId 只认最近一条（ORDER BY created_at DESC LIMIT 1），
+   * 于是更旧的那些既不会被复用、也永远不会被清理，侧边栏就永久多挂着一条点进去
+   * 没有归属的旧壳。这里推翻了原先「只摘绑定，不删会话」的取舍 —— 那条取舍的前提
+   * 是「旧会话只安静地留在侧边栏」，而前提本身不成立。
    *
-   * Prefers the event's job snapshot — a run admitted while the polling caches
-   * are still cold (right after a restart) still resolves from it — then falls
-   * back to the polling delivery cache.
-   */
-  private resolveImDeliverySession(jobSnapshot: unknown, jobId: string): string | null {
-    const snapshot = extractCronAnnounceImTarget(jobSnapshot);
-    const cached = this.resolveJobDelivery?.(jobId) ?? null;
-
-    const cachedChannelIsIm = Boolean(
-      cached?.channel && PlatformRegistry.isIMChannel(cached.channel),
-    );
-    const channel = snapshot?.channel ?? (cachedChannelIsIm ? cached?.channel ?? '' : '');
-    const to = snapshot?.to ?? cached?.to ?? '';
-    if (!channel || !to) {
-      console.debug(
-        '[ChannelSessionSync] announcing cron run has no resolvable IM target yet:',
-        { jobId, channel, hasTo: Boolean(to) },
-      );
-      return null;
-    }
-
-    const conversation = this.resolveOrCreateConversationForDeliveryMirror(
-      channel,
-      to,
-      snapshot?.accountId ?? cached?.accountId,
-      snapshot?.agentId,
-    );
-    if (!conversation) {
-      console.debug(
-        '[ChannelSessionSync] no IM conversation mapped for announcing cron run:',
-        { jobId, channel, to },
-      );
-      return null;
-    }
-
-    // 记下这个 IM 会话承载的是哪个任务：用户盯着的就是这个会话，输入框底部要
-    // 显示任务真正用的模型，而 IM 会话自己的 model_override 是空的 → 不记归属
-    // 就只能显示 Auto（2026-09-28 用户报障：科技早报跑完，底部写着 Auto）。
-    // 独立列而不复用 scheduled_task_id，理由见 CoworkStore 的同名方法。
-    this.coworkStore.setSessionAttributedTaskId(conversation.sessionId, jobId);
-
-    console.log(
-      '[ChannelSessionSync] cron run attributed to its IM conversation.',
-      `Job ${jobId}.`,
-      `Session ${conversation.sessionId}.`,
-      `SessionKey ${conversation.sessionKey}.`,
-    );
-    return conversation.sessionId;
-  }
-
-  /**
-   * 回收某个 cron job 名下遗留的本地 "[定时]" 会话，`keepSessionId` 那条除外。
-   *
-   * 两个调用点，对应同一个现象的两个出口：
-   *   1. 确认这个 job 是 IM 播报 —— 它整个不再需要本地会话，不传 keep，全删；
-   *   2. 复用已持久化的本地会话 —— 只有最近那条会被复用，其余的是死壳，
-   *      传 keep 保住正在用的那条。
-   *
-   * 这里推翻了原先「只摘绑定，不删会话」的取舍。那条取舍的前提是「旧会话只安静地
-   * 留在侧边栏」，但前提本身就不成立：一个 job 的本地会话是批量扫出来的，
-   * getSessionIdByScheduledTaskId 又只认最近一条，于是更旧的那些既不会被复用、
-   * 也永远不会被清理。客户看见的就是「同一个定时任务多出来一个对话」
-   * （2026-10-13 报障：英语对话任务同时挂着 "[钉钉] 私聊" 和 "[定时] e063ea24"，
-   * 且它还在被启动同步刷新时间戳，于是顶在侧边栏前排）。
+   * 原先还有一个「确认这个 job 是 IM 播报就全删，不传 keep」的调用点，已随
+   * 2026-10-13 的取舍反转一起去掉：播报到 IM 的 job 现在同样保留自己的本地会话，
+   * 客户看见的「[钉钉] 私聊 + [定时] e063ea24 同时挂着」不再靠删本地会话解决。
    *
    * 运行记录不会丢：定时任务的运行历史另有一份，不依赖这个会话。
    */
@@ -945,50 +875,20 @@ export class OpenClawChannelSessionSync {
     const cronKey = parseOpenClawCronSessionKey(sessionKey);
     if (!cronKey) return null;
 
-    // Jobs that announce their result into an IM conversation don't get a
-    // local "[定时]" session: the delivered message lands in the IM
-    // conversation record, and a per-job session here would duplicate it.
-    // Run transcripts stay accessible from the scheduled-task run history.
+    // 播报到 IM 的 job 同样要一条本地 "[定时]" 会话：运行记录归它，结果由引擎
+    // 自己投递到 IM，两边各司其职。
     //
-    // They do, however, need to be attributed to that IM conversation. The
-    // engine broadcasts a run's chat/agent events only under the run's own
-    // session key, so returning null here left those events with no local
-    // session to land in — the app dropped every one of them and the result
-    // surfaced only once the delivery mirror was reconciled after the run
-    // finished («整轮跑完才一次性冒出»).
+    // 原先这里对这类 job 直接返回 IM 会话（还顺手删掉已经建出来的本地会话），
+    // 依据是「同一份正文落两处算重复」。2026-10-13 用户拍板推翻：客户要的是
+    // 「客户端执行 + IM 机器人执行」两边都有，而按旧取舍，客户端侧一条独立的
+    // 运行记录都不剩 —— 英语对话任务的全部运行堆在 "[钉钉] 私聊" 里，侧边栏
+    // 找不到任务自己的会话（客户原话「客户端没执行任务，但机器人发到钉钉了，
+    // 要求客户端也要执行」）。
     //
-    // Routing is read off the event's job snapshot first (when the caller has
-    // it): both polling caches are empty until the first `cron.list` lands and
-    // are cleared by stopPolling, so a run that finishes inside that window
-    // used to slip past this guard and create a session the job never wanted.
-    const cachedAnnouncesToIm = this.cronJobAnnouncesToIm(cronKey.scheduledTaskId);
-    if (isCronRunAnnouncedToIm(jobSnapshot) || cachedAnnouncesToIm) {
-      // Deliberately no fallback to a local "[定时]" session: when the target
-      // cannot be resolved the run stays untracked rather than duplicating the
-      // conversation it delivers into.
-      //
-      // 顺手把这个 job 的本地绑定从缓存里摘掉 —— IM 分支不写 syncedSessionKeys，
-      // 不摘的话陈旧绑定会一直活着，等下一次「判不出 IM」的调用翻出来用。
-      // 2026-09-27 22:32 实测：started 事件归属 fadf60a7（IM），3 秒后同一个 run 的
-      // finished 事件归属 f26561a6（本地 "[定时]"），同一份科技早报正文落了两个
-      // 会话 —— 引擎那边只跑了一次，界面上却像「两个对话都执行了」。
-      // finished 事件的 payload 不带投递目标，而此时轮询缓存又冷，IM 判定必然失效，
-      // 所以这里不摘，这条路径就永远有这个漏。
-      //
-      // 摘绑定，并回收历史上已经建出来的旧 "[定时]" 会话 —— 缓存冷时先建、
-      // 之后确认是 IM 播报的那些，就靠这里收尾。见 reclaimLocalCronSessions。
-      this.syncedSessionKeys.delete(cronKey.cacheKey);
-      this.syncedSessionKeys.delete(sessionKey);
-      this.reclaimLocalCronSessions(
-        cronKey.scheduledTaskId,
-        cronKey.agentId || DEFAULT_MANAGED_AGENT_ID,
-      );
-      return this.resolveImDeliverySession(jobSnapshot, cronKey.scheduledTaskId);
-    }
-
-    // 走到这里说明「确定不是 IM 投递」或「此刻判不出来」。先复用已有会话 ——
-    // 复用不受缓存冷热影响，缓存冷的那几十秒里已存在的会话照常收事件；
-    // 真要新建一个时才会撞上下面那道闸（判不出路由就不建）。
+    // 「正文只落一处」改由投递镜像下线来保证：IM 会话不再被任务内容灌入。
+    //
+    // 先复用已有会话 —— 复用不受缓存冷热影响，缓存冷的那几十秒里已存在的
+    // 会话照常收事件；真要新建一个时才会撞上下面那道闸（判不出路由就不建）。
 
     const cached = this.syncedSessionKeys.get(cronKey.cacheKey)
       ?? this.syncedSessionKeys.get(sessionKey);
@@ -1088,26 +988,19 @@ export class OpenClawChannelSessionSync {
    * Look up the local session already bound to a cron job, without creating one
    * and without consulting delivery routing.
    *
-   * Delivery routing only decides whether a job gets a local "[定时]" session in
-   * the first place. A session that already exists in the sidebar — e.g. one
-   * created before the delivery cache was warm — must keep reporting its run
-   * status wherever the job happens to announce its result, so status paths use
-   * this lookup instead of resolveOrCreateCronSession.
+   * 路由彻底不参与本函数：播报到 IM 的 job 现在也有本地 "[定时]" 会话
+   * （2026-10-13 取舍反转，见 resolveOrCreateCronSession），而侧边栏里已经存在的
+   * 会话本来就必须继续报自己的运行状态 —— 这条从来没变过。
    *
-   * 例外：播报到 IM 的 job 一律不认本地 "[定时]" 会话，哪怕它已经存在 ——
-   * 「已存在的会话继续报状态」这条取舍已被推翻。2026-09-27 实测：同一个 job 两边
-   * 同时写（本地会话收实时事件、IM 会话收投递镜像），同一份播报正文落两处；
-   * 更重的是 handleAgentEvent 的防串台闸看到「按 runId 解析」与「按 sessionKey
-   * 解析」分属两个会话，把整轮流式事件逐条丢掉（当天 749 次）。
-   *
-   * 这里返回 null 之后，调用方随即走 resolveOrCreateCronSession，把 run 归属到
-   * IM 会话；那里会顺手把历史上已经建出来的旧 "[定时]" 会话回收掉。
-   * （原先写的是「留在侧边栏不动」—— 那条取舍已推翻，见 reclaimLocalCronSessions。）
+   * 曾经的例外是「播报到 IM 的 job 一律不认本地会话（哪怕已存在）」，依据是
+   * 2026-09-27 实测的双写：同一个 job 两边同时写，handleAgentEvent 的防串台闸
+   * 看到「按 runId 解析」与「按 sessionKey 解析」分属两个会话，把整轮流式事件
+   * 逐条丢掉。那个问题的根因是**同一个 run 被两条路解析**，而不是本地会话本身
+   * 存在 —— 现在 run 只归本地 "[定时]" 会话一条路，投递镜像也已下线。
    */
   findExistingCronSessionId(sessionKey: string): string | null {
     const cronKey = parseOpenClawCronSessionKey(sessionKey);
     if (!cronKey) return null;
-    if (this.cronJobAnnouncesToIm(cronKey.scheduledTaskId)) return null;
 
     const cached = this.syncedSessionKeys.get(cronKey.cacheKey)
       ?? this.syncedSessionKeys.get(sessionKey);

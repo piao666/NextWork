@@ -79,6 +79,33 @@ describe('isAutoFailoverEligibleError 可切换错误判定', () => {
     expect(isAutoFailoverEligibleError(undefined, 'LLM request failed.')).toBe(false);
     expect(isAutoFailoverEligibleError(undefined, 'some random failure')).toBe(false);
   });
+
+  // 2026-10-13 诊断包 d7a23739（macOS 生产 1.0.1）：服务端把
+  // deepseek-v4.1-flash 下架后，引擎在模型注册表层直接拒绝整个 turn，
+  // errorDetail 里只有 {provider, model, modelSource, rawErrorMessage} ——
+  // 与上面那条限流同病：三条结构化判据一条都不中，于是 auto 完全没换模型，
+  // 把引擎报错原样扔给用户（用户原话「auto 模式应该要切换」）。
+  const RETIRED_SERVER_MODEL_MESSAGE =
+    'Unknown model: lobsterai-server/deepseek-v4.1-flash. '
+    + 'Found agents.defaults.models["lobsterai-server/deepseek-v4.1-flash"], '
+    + 'but no matching models.providers["lobsterai-server"].models[] entry.';
+
+  test('引擎注册表拒收（模型已下架）原文 → 可切换（文本兜底之二）', () => {
+    expect(isAutoFailoverEligibleError(
+      { provider: 'lobsterai-server' },
+      RETIRED_SERVER_MODEL_MESSAGE,
+    )).toBe(true);
+    expect(isAutoFailoverEligibleError(undefined, RETIRED_SERVER_MODEL_MESSAGE)).toBe(true);
+    expect(isAutoFailoverEligibleError({}, RETIRED_SERVER_MODEL_MESSAGE)).toBe(true);
+  });
+
+  test('半截文本不算 —— 两条片段得同时命中', () => {
+    expect(isAutoFailoverEligibleError(undefined, 'Unknown model: foo')).toBe(false);
+    expect(isAutoFailoverEligibleError(
+      undefined,
+      'no matching models.providers["x"].models[] entry',
+    )).toBe(false);
+  });
 });
 
 describe('resolveNextAutoFailoverModel 候选解析', () => {

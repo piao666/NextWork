@@ -6,6 +6,8 @@ import { DefaultAgentAvatarIcon } from '../../shared/agent/avatar';
 import {
   buildAgentEntry,
   buildManagedAgentEntries,
+  isDanglingAgentModelRef,
+  migrateAgentModelRefs,
   parsePrimaryModelRef,
   resolveManagedSessionModelTarget,
   resolveQualifiedAgentModelRef,
@@ -68,6 +70,38 @@ describe('buildAgentEntry', () => {
     expect(result).toMatchObject({
       id: 'main',
       model: { primary: 'openai/gpt-5.3-codex' },
+    });
+  });
+
+  // 2026-10-13 诊断包 d7a23739：agent 默认模型指向已下架的服务端模型时，
+  // resolveQualifiedAgentModelRef 仍判 qualified 并原样保留，这个悬空 ref 会被
+  // 写进 openclaw.json 的 agents[].model.primary → 引擎拒绝整个 turn。这里锁住
+  // 「回退到 fallbackPrimaryModel」这一条。
+  test('falls back when the pinned server model is no longer in the catalog', () => {
+    const result = buildAgentEntry({
+      id: 'main',
+      name: 'main',
+      description: '',
+      systemPrompt: '',
+      identity: '',
+      model: 'lobsterai-server/deepseek-v4.1-flash',
+      workingDirectory: '',
+      icon: '',
+      skillIds: [],
+      enabled: true,
+      isDefault: true,
+      source: 'custom',
+      presetId: '',
+      createdAt: 0,
+      updatedAt: 0,
+    }, 'lobsterai-server/qwen3.6-flash', {
+      availableProviders: {
+        'lobsterai-server': { models: [{ id: 'qwen3.6-flash' }] },
+      },
+    });
+
+    expect(result).toMatchObject({
+      model: { primary: 'lobsterai-server/qwen3.6-flash' },
     });
   });
 
@@ -643,5 +677,98 @@ describe('shouldSyncServerModelConfig', () => {
       metadataChanged: false,
       modelsMissingFromConfig: false,
     })).toBe(false);
+  });
+});
+
+/**
+ * 悬空 ref：provider 在目录里、但模型不在它的 models[] 里。
+ *
+ * 2026-10-13 诊断包 d7a23739 的形态 —— 服务端下架 deepseek-v4.1-flash 后，
+ * agents 表里攥着的旧 ref 没有任何一处会清（session override 有
+ * isRetiredServerModelRef 兜着，agent.model 没有），新会话 override 为空、
+ * 落到的正是它，于是「auto 报错之后开新对话仍然报错」。
+ */
+describe('isDanglingAgentModelRef 悬空 ref 判定', () => {
+  const providers = {
+    'lobsterai-server': { models: [{ id: 'qwen3.6-flash' }, { id: 'glm-5.3' }] },
+  };
+
+  test('provider 在目录里、模型不在它的 models[] 里 → 悬空', () => {
+    expect(isDanglingAgentModelRef('lobsterai-server/deepseek-v4.1-flash', providers)).toBe(true);
+  });
+
+  test('provider 与模型都在目录里 → 不悬空', () => {
+    expect(isDanglingAgentModelRef('lobsterai-server/qwen3.6-flash', providers)).toBe(false);
+  });
+
+  test('provider 整个不在目录里 → 不算悬空（可能尚未注册，该语义刻意保留）', () => {
+    expect(isDanglingAgentModelRef('some-unregistered-provider/x', providers)).toBe(false);
+  });
+
+  test('非限定 ref → 不算悬空', () => {
+    expect(isDanglingAgentModelRef('qwen3.6-flash', providers)).toBe(false);
+  });
+});
+
+describe('migrateAgentModelRefs 悬空 agent 默认模型纠正', () => {
+  const makeAgent = (model: string) => ({
+    id: 'main',
+    name: 'main',
+    description: '',
+    systemPrompt: '',
+    identity: '',
+    model,
+    workingDirectory: '',
+    icon: '',
+    skillIds: [],
+    enabled: true,
+    isDefault: true,
+    source: 'custom',
+    presetId: '',
+    createdAt: 0,
+    updatedAt: 0,
+  });
+
+  const serverProviders = {
+    'lobsterai-server': { models: [{ id: 'qwen3.6-flash' }] },
+  };
+
+  test('agent 默认模型已被服务端下架 → 回退到有效默认模型并写回', () => {
+    const updated: Array<{ id: string; model: string }> = [];
+    const changed = migrateAgentModelRefs({
+      defaultModelRef: 'lobsterai-server/qwen3.6-flash',
+      availableProviders: serverProviders,
+      agents: [makeAgent('lobsterai-server/deepseek-v4.1-flash')],
+      updateAgent: (id, patch) => updated.push({ id, model: patch.model }),
+    });
+
+    expect(changed).toBe(1);
+    expect(updated).toEqual([{ id: 'main', model: 'lobsterai-server/qwen3.6-flash' }]);
+  });
+
+  test('agent 默认模型仍在目录里 → 一个字不动', () => {
+    const updated: Array<{ id: string; model: string }> = [];
+    const changed = migrateAgentModelRefs({
+      defaultModelRef: 'lobsterai-server/qwen3.6-flash',
+      availableProviders: serverProviders,
+      agents: [makeAgent('lobsterai-server/qwen3.6-flash')],
+      updateAgent: (id, patch) => updated.push({ id, model: patch.model }),
+    });
+
+    expect(changed).toBe(0);
+    expect(updated).toEqual([]);
+  });
+
+  test('provider 整个不在目录里 → 不动（保留「可能尚未注册」的原语义）', () => {
+    const updated: Array<{ id: string; model: string }> = [];
+    const changed = migrateAgentModelRefs({
+      defaultModelRef: 'lobsterai-server/qwen3.6-flash',
+      availableProviders: serverProviders,
+      agents: [makeAgent('openai-codex/gpt-5.3-codex')],
+      updateAgent: (id, patch) => updated.push({ id, model: patch.model }),
+    });
+
+    expect(updated).toEqual([]);
+    expect(changed).toBe(0);
   });
 });

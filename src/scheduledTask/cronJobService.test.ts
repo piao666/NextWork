@@ -459,10 +459,10 @@ describe('CronJobService delivery cache', () => {
       payload: { kind: PayloadKind.AgentTurn, message: 'brief' },
       delivery: { mode: DeliveryMode.Announce, channel: 'openclaw-weixin', to: 'x@im.wechat' },
     });
-    // `to` 也要跟着缓存：IM 播报型定时任务的运行结果要归属到「用户正在看的那个
-    // 会话」，而归属判定（OpenClawChannelSessionSync.resolveImDeliverySession）
-    // 只有 channel 没有 to 是解析不出会话的 —— 缺 to 时它会直接返回 null，结果是
-    // 任务跑完了但界面上什么都看不到。这里如实断言缓存带着它。
+    // `to` 也要跟着缓存：它是投递配置本身的一部分，缓存里缺了就和引擎那边的
+    // delivery 配置对不上（2026-10-13 之前，归属判定 OpenClawChannelSessionSync
+    // 的 resolveImDeliverySession 还要靠它解析目标会话；那条路已随投递镜像下线，
+    // 但字段照旧如实带出来）。
     expect(service.getJobDeliverySync('wx-job')).toEqual({
       mode: DeliveryMode.Announce,
       channel: 'openclaw-weixin',

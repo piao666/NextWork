@@ -33,7 +33,14 @@ const hasBalanceEvidence = (errorDetail: unknown): boolean => {
     && (detail.httpCode?.trim() === '402' || detail.httpCode?.trim() === '403' || !detail.httpCode?.trim());
 };
 
-const classifyRateLimitDetail = (errorDetail: unknown): string | null => {
+/**
+ * errorDetail 里的**限流**证据（429 / provider 自报 rate limit）。
+ *
+ * 2026-10-13 由内部判据改为导出：余额横幅与「算不算任务失败」两处都要在
+ * 「key 说是余额不足」之后再拿它复核一遍 —— 余额文案与 429 硬证据同时出现时，
+ * 硬证据说了算（同一个失败，横幅与错误条不能说两句话）。
+ */
+export const classifyRateLimitDetail = (errorDetail: unknown): string | null => {
   const detail = parseCoworkErrorDetail(errorDetail);
   if (!detail) return null;
 

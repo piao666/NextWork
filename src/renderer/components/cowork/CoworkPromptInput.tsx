@@ -4633,10 +4633,11 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     const session = currentSession;
     // currentSession 还没切到本会话时不判定，免得把上一个会话的任务信息显示出来。
     if (!session || session.id !== sessionId) return null;
-    // 两条来路。其一：本会话就是任务自己的会话。其二：本会话只是被任务播报过
-    // 一次（钉钉/企微等 IM 会话，主进程在归属时把任务 id 记在 attributedTaskId
-    // 上，见 openclawChannelSessionSync 的 resolveImDeliverySession）—— 用户看的
-    // 就是那个 IM 会话，同样要显示任务真正在跑的模型。
+    // 两条来路。其一：本会话就是任务自己的会话 —— 播报到 IM 的任务现在也走这条
+    // （2026-10-13 起它们同样有自己的本地 "[定时]" 会话，见 openclawChannelSessionSync
+    // 的 resolveOrCreateCronSession），这一条已覆盖绝大多数情况。其二：本会话只是被
+    // 任务播报过一次（主进程把任务 id 记在 attributedTaskId 上的 IM 会话）—— 这条
+    // 来路的写入方已随投递镜像一起下线，判定留着只为兼容库里已有的历史值。
     //
     // 第二条来路刻意**不**并进 isScheduledTaskSession：那是「本会话属于这个任务」
     // 的判定，为 true 会让侧边栏把它渲染成任务行、顺手去掉 IM 平台的图标和标签

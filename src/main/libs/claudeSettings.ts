@@ -439,6 +439,18 @@ export function evaluateServerModelRunGate(modelId: string): ServerModelRunGateR
   return { allowed: true, metadata };
 }
 
+/**
+ * 服务端模型清单里最合适的兜底文本模型。口径与 main.ts 的 resolveDirectModel
+ * 保持一致：优先服务端标记的默认文本模型，其次清单首个。清单为空时返回 null。
+ */
+function resolveCatalogFallbackModelId(): string | null {
+  const models = getAllServerModelMetadata();
+  if (models.length === 0) return null;
+  return models.find(model => model.isDefaultText === 1)?.modelId
+    ?? models[0]?.modelId
+    ?? null;
+}
+
 function buildServerFallbackModels(effectiveModelId: string): NonNullable<LocalProviderConfig['models']> {
   const models = getAllServerModelMetadata().map((model) => ({
     id: model.modelId,
@@ -450,8 +462,10 @@ function buildServerFallbackModels(effectiveModelId: string): NonNullable<LocalP
     maxTokens: model.maxTokens,
   }));
 
-  if (!models.some(model => model.id === effectiveModelId)) {
-    const cachedMeta = serverModelMetadataCache.get(effectiveModelId);
+  // 只在清单里确实有这个模型（有元数据）时才补一条。模型已被服务端下架时
+  // 补进去等于把一个服务端不认的模型报给引擎，调用必然失败。
+  const cachedMeta = serverModelMetadataCache.get(effectiveModelId);
+  if (cachedMeta && !models.some(model => model.id === effectiveModelId)) {
     models.unshift({
       id: effectiveModelId,
       name: cachedMeta?.modelName || effectiveModelId,
@@ -636,7 +650,26 @@ function tryLobsteraiServerFallback(modelId?: string): MatchedProvider | null {
     return null;
   }
   
-  const cachedMeta = serverModelMetadataCache.get(effectiveModelId);
+  // 悬空模型守卫：全局默认模型（或用户上次选的模型）已被服务端下架时，
+  // 不能再把这个名字往下传。它会经 openclawConfigSync 的
+  // addExplicitContextCacheDefault 落进 agents.defaults.models，而
+  // models.providers["lobsterai-server"].models 只由服务端清单构建 —— 引擎
+  // 随即抛「Found agents.defaults.models[...], but no matching
+  // models.providers[...].models[] entry」并拒绝整个 turn，用户看到的是
+  // 模型不可用。回退到清单里的默认文本模型，让 primary 与 allowlist 都落在
+  // 可用模型上。
+  let cachedMeta = serverModelMetadataCache.get(effectiveModelId);
+  if (!cachedMeta && serverModelMetadataCache.size > 0) {
+    const fallbackModelId = resolveCatalogFallbackModelId();
+    if (fallbackModelId) {
+      console.warn(
+        `[ClaudeSettings] server model "${effectiveModelId}" is no longer in the server catalog; falling back to "${fallbackModelId}".`,
+      );
+      effectiveModelId = fallbackModelId;
+      cachedMeta = serverModelMetadataCache.get(effectiveModelId);
+    }
+  }
+
   const effectiveApiFormat = cachedMeta?.apiFormat
     ? normalizeProviderApiFormat(cachedMeta.apiFormat)
     : 'openai';

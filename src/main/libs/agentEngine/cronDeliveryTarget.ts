@@ -81,10 +81,16 @@ function extractCronEventSessionKey(payload: Record<string, unknown>): string | 
   return jobSessionKey || null;
 }
 
-/** Returns the execution transcript key that should be reconciled after a cron run. */
+/**
+ * Returns the execution transcript key that should be reconciled after a cron run.
+ *
+ * 不再因「结果已投递到 IM」而返回 null（2026-10-13 用户拍板）：播报到 IM 的
+ * job 也有本地 "[定时]" 会话，它的转录照样要拉回来。原先的互斥判据取自
+ * extractCronDeliveredTarget —— 那条路（投递镜像）已经下线，正文只落本地会话
+ * 这一处，IM 会话只负责引擎自己发出去的那条消息。
+ */
 export function extractCronFinishedSessionKey(payload: unknown): string | null {
   if (!isRecord(payload) || payload.action !== 'finished') return null;
-  if (extractCronDeliveredTarget(payload)) return null;
 
   return extractCronEventSessionKey(payload);
 }

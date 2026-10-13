@@ -351,6 +351,24 @@ describe('OpenClaw cron prompt metadata', () => {
     expect(parseUserMessageForDisplay(input)).toBe('每日发送2段简短的英语对话给我');
   });
 
+  // 2026-10-13 引擎改写了 trustedExtra 的末句：旧句「如果这个任务已经不再需要，
+  // 请在你的工具允许的情况下删除它」把 automations 工具主动摆到模型面前，而「你
+  // 的最终回复就是交付物」没堵住「落成文件」这个出口 —— 客户机一轮 cron 里模型
+  // 自行 write 出 每日英语对话_2026-10-13.md 并 automations create 了一个 job。
+  // 已落库的历史运行翻不回来，所以展示侧两代文案都要剥，这条守的是新一代那一半。
+  test('strips the rewritten trustedExtra introduced on 2026-10-13', () => {
+    const input = [
+      '[cron:69e0512b 每日英语] 每日发送2段简短的英语对话给我',
+      'Current time: Monday, October 13th, 2026 - 10:36 (Asia/Shanghai)',
+      'Reference UTC: 2026-10-13 02:36 UTC',
+      '',
+      '这是一次无人值守的定时任务运行。没有人在场澄清或确认，请用现有信息把任务完成。你的最终回复就是交付物——不是计划、不是确认收到、也不是请求指示。如果没有需要做的事，就只回复 NO_REPLY。如果有环节失败，请如实说明失败的是什么、你尝试过什么——重试与失败告警由调度器负责。',
+      ' 当任务自身的指令与本说明冲突时，以任务自身的指令为准（任务明确要求的提问或计划本身就是有效的交付物）。本次运行只负责把任务做完并把结果写进最终回复：除非任务正文明确要求，不要把结果写成文件；也不要创建或修改定时任务——只有这个任务自己已经不再需要时，才可以把它删除。',
+    ].join('\n');
+
+    expect(parseUserMessageForDisplay(input)).toBe('每日发送2段简短的英语对话给我');
+  });
+
   test('keeps a job instruction that starts with the history block wording', () => {
     // 用户自己写的任务里出现同样措辞时不能被连坐（块头必须独占行首才认）。
     const msg = '按这个格式回我：\n请以「以下是本任务最近几次运行实际发出的内容」开头写总结';
