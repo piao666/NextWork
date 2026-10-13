@@ -1224,6 +1224,31 @@ this.writeSessionProjections([id], () => {
   }
 
   /**
+   * 该定时任务名下**全部**本地 "[定时]" 会话的 id。
+   *
+   * 与 getSessionIdByScheduledTaskId 的差别只在「全部」：那个方法只取最近一条
+   * （ORDER BY created_at DESC LIMIT 1），所以一个任务留下过两条会话时，旧的那些
+   * 既不会被复用、也从来没被回收过 —— 侧边栏就一直多挂着点进去没有归属的壳。
+   *
+   * 任务改走 IM 播报后要回收本地会话，必须按这个口径删干净。
+   */
+  listSessionIdsByScheduledTaskId(scheduledTaskId: string, agentId: string): string[] {
+    const normalizedTaskId = scheduledTaskId.trim();
+    const normalizedAgentId = agentId.trim() || AgentId.Main;
+    if (!normalizedTaskId) return [];
+
+    const rows = this.getAll<{ id: string }>(
+      `SELECT id
+       FROM cowork_sessions
+       WHERE scheduled_task_id = ?
+         AND parent_session_id IS NULL
+         AND COALESCE(NULLIF(TRIM(agent_id), ''), ?) = ?`,
+      [normalizedTaskId, AgentId.Main, normalizedAgentId],
+    );
+    return rows.map((row) => row.id);
+  }
+
+  /**
    * 记下「本会话承载了哪个定时任务的结果」—— 任务把结果播报进一个 IM 会话时调用。
    *
    * 只写归属，**不碰 scheduled_task_id**：那个列的意思是「本会话就是任务自己的

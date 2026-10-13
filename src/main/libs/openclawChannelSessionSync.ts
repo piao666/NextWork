@@ -16,7 +16,12 @@ import type { CoworkSession, CoworkStore } from '../coworkStore';
 import { t } from '../i18n';
 import type { IMStore } from '../im/imStore';
 import type { Platform } from '../im/types';
-import { extractCronAnnounceImTarget, extractCronJobName, isCronRunAnnouncedToIm } from './agentEngine/cronDeliveryTarget';
+import {
+  extractCronAnnounceImTarget,
+  extractCronJobName,
+  hasCronJobDeliverySnapshot,
+  isCronRunAnnouncedToIm,
+} from './agentEngine/cronDeliveryTarget';
 
 const LOBSTERAI_SESSION_PREFIX = 'lobsterai:';
 const FEISHU_GROUP_CHAT_ID_RE = /^oc_/i;
@@ -894,6 +899,48 @@ export class OpenClawChannelSessionSync {
     return conversation.sessionId;
   }
 
+  /**
+   * 回收某个 cron job 名下遗留的本地 "[定时]" 会话，`keepSessionId` 那条除外。
+   *
+   * 两个调用点，对应同一个现象的两个出口：
+   *   1. 确认这个 job 是 IM 播报 —— 它整个不再需要本地会话，不传 keep，全删；
+   *   2. 复用已持久化的本地会话 —— 只有最近那条会被复用，其余的是死壳，
+   *      传 keep 保住正在用的那条。
+   *
+   * 这里推翻了原先「只摘绑定，不删会话」的取舍。那条取舍的前提是「旧会话只安静地
+   * 留在侧边栏」，但前提本身就不成立：一个 job 的本地会话是批量扫出来的，
+   * getSessionIdByScheduledTaskId 又只认最近一条，于是更旧的那些既不会被复用、
+   * 也永远不会被清理。客户看见的就是「同一个定时任务多出来一个对话」
+   * （2026-10-13 报障：英语对话任务同时挂着 "[钉钉] 私聊" 和 "[定时] e063ea24"，
+   * 且它还在被启动同步刷新时间戳，于是顶在侧边栏前排）。
+   *
+   * 运行记录不会丢：定时任务的运行历史另有一份，不依赖这个会话。
+   */
+  private reclaimLocalCronSessions(jobId: string, agentId: string, keepSessionId?: string): void {
+    const list = (
+      this.coworkStore as {
+        listSessionIdsByScheduledTaskId?: CoworkStore['listSessionIdsByScheduledTaskId'];
+      }
+    ).listSessionIdsByScheduledTaskId;
+    if (typeof list !== 'function') return;
+
+    const ids: string[] = list.call(this.coworkStore, jobId, agentId);
+    const reclaimable = ids.filter((id) => {
+      if (id === keepSessionId) return false;
+      // 正在跑的 run 不能连会话一起删掉：下一轮还会往它写，界面会瞬间闪空。
+      const session = this.coworkStore.getSession(id, 0);
+      return Boolean(session) && session.status !== 'running';
+    });
+    if (reclaimable.length === 0) return;
+
+    for (const id of reclaimable) this.onSessionDeleted(id);
+    console.log(
+      '[ChannelSessionSync] reclaimed stale local cron session(s):',
+      { jobId, agentId, sessionIds: reclaimable },
+    );
+    this.coworkStore.deleteSessions(reclaimable);
+  }
+
   resolveOrCreateCronSession(sessionKey: string, jobSnapshot?: unknown): string | null {
     const cronKey = parseOpenClawCronSessionKey(sessionKey);
     if (!cronKey) return null;
@@ -928,20 +975,20 @@ export class OpenClawChannelSessionSync {
       // finished 事件的 payload 不带投递目标，而此时轮询缓存又冷，IM 判定必然失效，
       // 所以这里不摘，这条路径就永远有这个漏。
       //
-      // 只摘绑定，不删会话：历史上已经建出来的旧 "[定时]" 会话留在侧边栏不动。
+      // 摘绑定，并回收历史上已经建出来的旧 "[定时]" 会话 —— 缓存冷时先建、
+      // 之后确认是 IM 播报的那些，就靠这里收尾。见 reclaimLocalCronSessions。
       this.syncedSessionKeys.delete(cronKey.cacheKey);
       this.syncedSessionKeys.delete(sessionKey);
+      this.reclaimLocalCronSessions(
+        cronKey.scheduledTaskId,
+        cronKey.agentId || DEFAULT_MANAGED_AGENT_ID,
+      );
       return this.resolveImDeliverySession(jobSnapshot, cronKey.scheduledTaskId);
     }
 
-    // 走到这里说明「确定不是 IM 投递」或「此刻判不出来」。两种情况都继续往下建本地
-    // "[定时]" 会话 —— 判不出来时也建，是刻意的：delivery 路由要等轮询缓存热了才查
-    // 得到，而缓存冷（重启后的头几轮）恰恰是任务最可能被补跑的时候。若在这里挂起，
-    // 一个非 IM 的任务会因为「缓存还没热」而永远建不出会话，任务面板里什么都看不到。
-    // 代价是 announce→IM 的任务在这个窗口里也会先建出一个本地会话（2026-09-27
-    // 18:24 那次启动补跑就是），但那个会话之后再也不会被写：跑起来之后
-    // findExistingCronSessionId 对 IM 播报型 job 一律返回 null，run 归属到 IM 会话，
-    // 本地这个只安静地留在侧边栏。
+    // 走到这里说明「确定不是 IM 投递」或「此刻判不出来」。先复用已有会话 ——
+    // 复用不受缓存冷热影响，缓存冷的那几十秒里已存在的会话照常收事件；
+    // 真要新建一个时才会撞上下面那道闸（判不出路由就不建）。
 
     const cached = this.syncedSessionKeys.get(cronKey.cacheKey)
       ?? this.syncedSessionKeys.get(sessionKey);
@@ -960,6 +1007,11 @@ export class OpenClawChannelSessionSync {
       if (persistedSession) {
         this.updateLocalSessionCwdIfNeeded(persistedSession, agentId);
         this.syncedSessionKeys.set(cronKey.cacheKey, persistedSessionId);
+        // 同一个任务名下留下过多条本地会话时，只有最近这条会被复用，其余的是死壳
+        // —— getSessionIdByScheduledTaskId 的 ORDER BY created_at DESC LIMIT 1。
+        // 不回收的话侧边栏就永远多挂着一条点进去没有归属的旧 "[定时]"，
+        // 和 IM 播报型的残留是同一个现象的两个出口。
+        this.reclaimLocalCronSessions(jobId, agentId, persistedSessionId);
         console.debug(
           '[ChannelSessionSync] reusing persisted cron session:',
           { jobId, agentId, sessionId: persistedSessionId },
@@ -970,6 +1022,32 @@ export class OpenClawChannelSessionSync {
         '[ChannelSessionSync] ignored stale persisted cron session lookup:',
         { jobId, agentId, sessionId: persistedSessionId },
       );
+    }
+
+    // 新建前的最后一道闸：投递路由必须判得出来。
+    //
+    // 判不出只有两种可能（getJobDeliverySync 返回 null）：轮询缓存还没热，或者这个
+    // job 根本不在 cron.list 里。两种都不该建 —— 此刻建出来的是个赌注：announce→IM
+    // 的任务会被误建一个本地壳，而标题是**写一次就定死**的（没有第二遍会去改名），
+    // 于是它永远叫 "[定时] <jobId 前 8 位>"，和任务名对不上，用户根本认不出这是谁
+    // （2026-10-13 客户报障的 [定时] e063ea24 就是这么来的，且同一秒并发了另一个）。
+    //
+    // 原先这里的取舍是「判不出来时也建，是刻意的」，理由是「挂起会让非 IM 的任务
+    // 因缓存没热而永远建不出会话」。那个前提不成立：轮询是周期性的（实测 10 秒一轮），
+    // 缓存热了下一轮自然就建出来 —— 代价只是这个任务的首个 run 晚几十秒才有本地会话，
+    // 而它的消息在引擎 transcript 里，轮到时会一并拉回来。
+    //
+    // resolveJobDelivery 没接线时保持原行为（照建）：不能让一条缺失的依赖把会话全饿死。
+    const routingKnown =
+      hasCronJobDeliverySnapshot(jobSnapshot)
+      || this.resolveJobDelivery === null
+      || this.resolveJobDelivery(jobId) !== null;
+    if (!routingKnown) {
+      console.debug(
+        '[ChannelSessionSync] deferring cron session until delivery routing is known:',
+        { jobId, agentId },
+      );
+      return null;
     }
 
     // Prefer the human-readable job name for the session title; fall back to a
@@ -1023,7 +1101,8 @@ export class OpenClawChannelSessionSync {
    * 解析」分属两个会话，把整轮流式事件逐条丢掉（当天 749 次）。
    *
    * 这里返回 null 之后，调用方随即走 resolveOrCreateCronSession，把 run 归属到
-   * IM 会话。历史上已经建出来的旧 "[定时]" 会话留在侧边栏不动，只是不再被写。
+   * IM 会话；那里会顺手把历史上已经建出来的旧 "[定时]" 会话回收掉。
+   * （原先写的是「留在侧边栏不动」—— 那条取舍已推翻，见 reclaimLocalCronSessions。）
    */
   findExistingCronSessionId(sessionKey: string): string | null {
     const cronKey = parseOpenClawCronSessionKey(sessionKey);

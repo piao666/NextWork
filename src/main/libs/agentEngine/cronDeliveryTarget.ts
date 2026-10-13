@@ -240,3 +240,18 @@ export function extractCronJobName(payload: unknown): string | null {
   const name = typeof job?.name === 'string' ? job.name.trim() : '';
   return name || null;
 }
+
+/**
+ * 事件快照里是否带了投递配置。带了就是引擎给的真值（`delivery.mode` 一定在），
+ * 不必再等轮询缓存热起来。
+ *
+ * isCronRunAnnouncedToIm 只在「是 IM 播报」时返回 true，判不出「不是」——
+ * 快照里压根没有 delivery 字段时它也返回 false。调用方需要区分这两种情况：
+ * 「快照明确说不是 IM」（可以放心建本地会话）和「这条事件不足以判断路由」
+ * （不该建，见 OpenClawChannelSessionSync.resolveOrCreateCronSession 的延迟建会话）。
+ */
+export function hasCronJobDeliverySnapshot(payload: unknown): boolean {
+  if (!isRecord(payload)) return false;
+  const job = isRecord(payload.job) ? payload.job : null;
+  return job !== null && isRecord(job.delivery);
+}

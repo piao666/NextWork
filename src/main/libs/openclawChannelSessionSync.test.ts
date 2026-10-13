@@ -593,10 +593,11 @@ test('channel sync suppresses local cron sessions for IM-announce jobs', () => {
   expect(sync.resolveOrCreateCronSession('agent:main:cron:plain-job:run:run-1')).toBe(
     'cron-session-2',
   );
-  // Jobs unknown to the cache (e.g. before the first poll) also keep one.
-  expect(sync.resolveOrCreateCronSession('agent:main:cron:unknown-job:run:run-1')).toBe(
-    'cron-session-3',
-  );
+  // Jobs the cache hasn't learned about yet (before the first poll) get no local
+  // session either: routing is unknown, and a session created on that guess is
+  // never renamed — it stays stuck on a "[定时] <jobId 前 8 位>" title that names
+  // no task the user can recognize. The next poll resolves it.
+  expect(sync.resolveOrCreateCronSession('agent:main:cron:unknown-job:run:run-1')).toBe(null);
 });
 
 // 场景（2026-09-28 用户报障）：科技早报的投递是 announce → 钉钉，结果落进一个 IM
@@ -681,9 +682,10 @@ test('channel sync drops the stale local cron binding once the job is known to a
     createdAt: 1,
     updatedAt: 1,
   }));
-  // 第一次问的时候轮询缓存还是冷的 —— 这正是 finished 事件到达时的处境（它的
-  // payload 不带投递目标），判不出 IM；之后轮询把投递目标补上，才判出是 IM 播报。
-  let deliveryCacheWarm = false;
+  // 投递路由的三个阶段：轮询还没跑过（未知）→ 第一轮落地（本地投递）→ 任务改成
+  // 播报到 IM。2026-09-27 22:32 那个漏就出在第二阶段建出来的会话上：同一份正文
+  // 后来在两个会话各落一次，看起来像「两个对话都执行了」。
+  let deliveryPhase: 'unknown' | 'local' | 'im' = 'unknown';
   const sync = new OpenClawChannelSessionSync({
     coworkStore: {
       getSession: () => null,
@@ -699,22 +701,126 @@ test('channel sync drops the stale local cron binding once the job is known to a
     resolveJobName: () => 'Tech brief',
     resolveJobDelivery: (jobId: string) => {
       if (jobId !== 'tech-brief') return null;
-      if (!deliveryCacheWarm) return null;
+      if (deliveryPhase === 'unknown') return null;
+      if (deliveryPhase === 'local') return { mode: DeliveryMode.None };
       return { mode: DeliveryMode.Announce, channel: 'openclaw-weixin' };
     },
   });
 
-  // 缓存冷：判不出投递目标，按现状建本地会话（不然非 IM 的任务在重启后的头几轮
-  // 会永远建不出会话，任务面板里什么都看不到）。
+  // 1. 缓存冷：投递路由还判不出来，**不建** —— 宁可这一轮空着，也不赌一个可能被
+  //    误建的本地壳（标题写一次就定死，误建出来就永远和任务名对不上）。
+  //    轮询是恢复路径，下一轮自然会重试。
+  expect(sync.resolveOrCreateCronSession('cron:tech-brief')).toBe(null);
+  expect(createSession).not.toHaveBeenCalled();
+
+  // 2. 第一轮轮询落地，确认是本地投递：建本地 "[定时]" 会话，这是正常形态。
+  deliveryPhase = 'local';
   expect(sync.resolveOrCreateCronSession('cron:tech-brief')).toBe('cron-session-1');
 
-  deliveryCacheWarm = true;
-
-  // 缓存热了：判出是 IM 播报，不再建本地会话，同时把上面那条陈旧绑定摘掉。
+  // 3. 任务改成播报到 IM：不再建，并把第 2 步那条陈旧绑定摘掉。
+  deliveryPhase = 'im';
   expect(sync.resolveOrCreateCronSession('cron:tech-brief')).toBe(null);
 
   const internalState = sync as unknown as { syncedSessionKeys: Map<string, string> };
   expect(internalState.syncedSessionKeys.has('cron:tech-brief')).toBe(false);
+});
+
+// 同一个任务名下有多条本地 "[定时]" 会话时（冷缓存窗口反复误建留下的），只有最近
+// 那条会被复用，其余是永远清不掉的死壳 —— getSessionIdByScheduledTaskId 只取
+// ORDER BY created_at DESC LIMIT 1。2026-10-13 客户库里就有两组：「小妙招分享」
+// 和「成语」各两条，taskId 完全相同，侧边栏看起来就是「一个任务两个对话」。
+test('channel sync reclaims the extra local cron sessions of a job that keeps a local one', () => {
+  const deleteSessions = vi.fn(() => []);
+  const listSessionIdsByScheduledTaskId = vi.fn(() => ['live-session', 'stale-session']);
+  const getSession = vi.fn((id: string) => ({
+    id,
+    title: '[定时] 小妙招分享',
+    claudeSessionId: null,
+    scheduledTaskId: 'fanout-job',
+    status: 'idle' as const,
+    pinned: false,
+    cwd: '/repo/main',
+    systemPrompt: '',
+    modelOverride: '',
+    executionMode: 'local' as const,
+    activeSkillIds: [],
+    agentId: 'main',
+    messages: [],
+    createdAt: 1,
+    updatedAt: 1,
+  }));
+
+  const sync = new OpenClawChannelSessionSync({
+    coworkStore: {
+      getSession,
+      createSession: () => {
+        throw new Error('createSession should not be called: the job already has a session');
+      },
+      getSessionIdByScheduledTaskId: () => 'live-session',
+      listSessionIdsByScheduledTaskId,
+      deleteSessions,
+    },
+    imStore: {
+      getSessionMapping: () => null,
+      updateSessionLastActive: () => {},
+      deleteSessionMapping: () => {},
+      createSessionMapping: () => {},
+    },
+    getDefaultCwd: () => '/repo/main',
+    resolveJobName: () => '小妙招分享',
+    resolveJobDelivery: () => ({ mode: DeliveryMode.None }),
+  });
+
+  // 复用的还是最近那条；回收的只有死壳 —— 正在用的那条绝不能被删。
+  expect(sync.resolveOrCreateCronSession('cron:fanout-job')).toBe('live-session');
+  expect(listSessionIdsByScheduledTaskId).toHaveBeenCalledWith('fanout-job', 'main');
+  expect(deleteSessions).toHaveBeenCalledWith(['stale-session']);
+});
+
+// 正在跑的 run 不能被回收掉：下一轮还会往它写，界面会瞬间闪空。
+test('channel sync keeps a reclaimable cron session that is still running', () => {
+  const deleteSessions = vi.fn(() => []);
+  const getSession = vi.fn((id: string) => ({
+    id,
+    title: '[定时] 小妙招分享',
+    claudeSessionId: null,
+    scheduledTaskId: 'fanout-job',
+    status: (id === 'live-session' ? 'running' : 'idle') as 'running' | 'idle',
+    pinned: false,
+    cwd: '/repo/main',
+    systemPrompt: '',
+    modelOverride: '',
+    executionMode: 'local' as const,
+    activeSkillIds: [],
+    agentId: 'main',
+    messages: [],
+    createdAt: 1,
+    updatedAt: 1,
+  }));
+
+  const sync = new OpenClawChannelSessionSync({
+    coworkStore: {
+      getSession,
+      createSession: () => {
+        throw new Error('createSession should not be called: the job already has a session');
+      },
+      getSessionIdByScheduledTaskId: () => 'live-session',
+      listSessionIdsByScheduledTaskId: () => ['live-session'],
+      deleteSessions,
+    },
+    imStore: {
+      getSessionMapping: () => null,
+      updateSessionLastActive: () => {},
+      deleteSessionMapping: () => {},
+      createSessionMapping: () => {},
+    },
+    getDefaultCwd: () => '/repo/main',
+    resolveJobName: () => '小妙招分享',
+    resolveJobDelivery: () => ({ mode: DeliveryMode.None }),
+  });
+
+  expect(sync.resolveOrCreateCronSession('cron:fanout-job')).toBe('live-session');
+  expect(deleteSessions).not.toHaveBeenCalled();
 });
 
 test('channel sync treats stale agent ids as non-current after platform binding changes', () => {
