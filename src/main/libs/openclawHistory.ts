@@ -8,6 +8,7 @@ import {
   parseSimpleScheduledReminderText,
 } from '../../scheduledTask/reminderText';
 import { parseAssistantInlineThinking, stripAssistantInlineThinking } from './assistantVisibleText';
+import { stripToolCallXmlFromAssistantText } from './openclawAssistantText';
 
 type GatewayHistoryRole = 'user' | 'assistant' | 'system';
 
@@ -146,7 +147,7 @@ const extractGatewayMediaAttachments = (message: Record<string, unknown>): Gatew
   return attachments.length > 0 ? attachments : undefined;
 };
 
-export const extractGatewayMessageText = (message: unknown): string => {
+const extractGatewayMessageTextRaw = (message: unknown): string => {
   if (typeof message === 'string') {
     return message;
   }
@@ -175,6 +176,24 @@ export const extractGatewayMessageText = (message: unknown): string => {
   }
   return '';
 };
+
+/**
+ * 网关消息 → 可见正文。**所有 chat.history 回灌链的公共取字口**：
+ * 定时任务（syncCronRunHistory）、子代理（historyBackfill / childHistorySync /
+ * subagentTracker）、渠道会话对账（reconcileWithHistory）、以及聊天落库兜底
+ * （syncFinalAssistantWithHistory）全都从这里取正文。
+ *
+ * 引擎侧 chat.history 的显示投影（gateway/chat-display-projection.sanitize.ts）
+ * **只做截断**，不做 assistant 可见文本投影 —— 它不剥模型「把工具调用写成正文 XML」
+ * 留下的 `<invoke …></invoke></minimax:tool_call>`。客户端原先默认 history 是干净的，
+ * 于是定时任务把残渣原样落库、一路漏到界面（2026-10-13 客户机复现；正文四条来路
+ * 已在 resolveAssistantSegmentText 收口、thinking 侧另有 sanitizeThinkingText）。
+ *
+ * 收在这里最彻底：下游不必各自记得剥。剥完的第一批同步还会把**已经落库的脏行**
+ * 按权威文本覆写回去，历史遗留残渣随下一次 cron 对账自愈。
+ */
+export const extractGatewayMessageText = (message: unknown): string =>
+  stripToolCallXmlFromAssistantText(extractGatewayMessageTextRaw(message));
 
 const collectThinkingChunks = (value: unknown): string[] => {
   if (typeof value === 'string') {

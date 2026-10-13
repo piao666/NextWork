@@ -769,8 +769,22 @@ const sanitizeGeneratedSkillCatalogThinking = (text: string): string => {
   return sanitized;
 };
 
+/**
+ * thinking（思考过程）文本的完整清洗入口：先做技能目录脱敏，再剥掉模型以正文
+ * XML 形式泄漏的工具调用。
+ *
+ * 模型（MiniMax）把工具调用写成正文 XML 时，引擎只剥 chat.final / chat.history
+ * 那两条显示投影；thinking 这一路是原样透传的，客户端此前只做了技能目录脱敏，
+ * 于是 `</minimax:tool_call>` 会跟着思考内容落库、在「思考过程」面板里露出来
+ * （2026-10-13 客户机复现；正文侧已在 resolveAssistantSegmentText 收口）。
+ * 引擎那边同名函数的快速短路要求整段含 `minimax:tool_call` 字面串，形态差一点
+ * 就整段放过，这里用我们自己更宽的判据。
+ */
+const sanitizeThinkingText = (text: string): string =>
+  stripToolCallXmlFromAssistantText(sanitizeGeneratedSkillCatalogThinking(text));
+
 const sanitizeGeneratedSkillCatalogThinkingHistory = (value: unknown): unknown => {
-  if (typeof value === 'string') return sanitizeGeneratedSkillCatalogThinking(value);
+  if (typeof value === 'string') return sanitizeThinkingText(value);
   if (Array.isArray(value)) return value.map(sanitizeGeneratedSkillCatalogThinkingHistory);
   if (!isRecord(value)) return value;
   return Object.fromEntries(Object.entries(value).map(([key, nested]) => (
@@ -12045,10 +12059,10 @@ this.logAssistantModelLabel(
       const thinkingData = isRecord(agentPayload.data) ? { ...agentPayload.data } : agentPayload.data;
       if (isRecord(thinkingData)) {
         if (typeof thinkingData.text === 'string') {
-          thinkingData.text = sanitizeGeneratedSkillCatalogThinking(thinkingData.text);
+          thinkingData.text = sanitizeThinkingText(thinkingData.text);
         }
         if (typeof thinkingData.delta === 'string') {
-          thinkingData.delta = sanitizeGeneratedSkillCatalogThinking(thinkingData.delta);
+          thinkingData.delta = sanitizeThinkingText(thinkingData.delta);
         }
       }
       this.thinkingController.handleStream(sessionId, turn, thinkingData);
@@ -13402,7 +13416,7 @@ this.logAssistantModelLabel(
         `extendsPrevious=${Boolean(previousThinkingText && thinkingText.startsWith(previousThinkingText))}`,
         summarizeThinkingMessageForDiagnostics(message),
       );
-      turn.thinking.currentText = sanitizeGeneratedSkillCatalogThinking(thinkingText);
+      turn.thinking.currentText = sanitizeThinkingText(thinkingText);
     }
 
     if (contentText) {
@@ -13482,6 +13496,10 @@ this.logAssistantModelLabel(
     // 2026-10-12 的第一版只补在兜底那一条（canonicalText），实机复现没挡住：客户机
     // 2026-10-13 00:12/00:13/00:17 三轮 chat.final 的 finalLen 是 763/600/2444，全都
     // 不是 0 —— 压根没走兜底，补丁一次都没触发。改为在这里收口，四条路一起盖。
+    //
+    // 这一层只管「流式四条来路」；**第五条来路**是纯 chat.history 回灌（定时任务
+    // syncCronRunHistory、子代理、渠道对账），它压根不走本函数 —— 收口点在对侧的
+    // openclawHistory.extractGatewayMessageText，见那里的注释。
     //
     // 放在前缀裁剪之前：committedAssistantText 是从 store 里已落库的内容累积的
     // （见 splitAssistantSegmentBeforeTool），落库时已经剥过，两边一致，前缀比对不受影响。
@@ -13578,7 +13596,7 @@ this.logAssistantModelLabel(
 
     // Sync thinking message if thinking content is available
     if (parts.thinking && turn && sessionId) {
-      const sanitizedThinking = sanitizeGeneratedSkillCatalogThinking(parts.thinking);
+      const sanitizedThinking = sanitizeThinkingText(parts.thinking);
       if (sanitizedThinking !== turn.thinking.currentText) {
         turn.thinking.currentText = sanitizedThinking;
         this.thinkingController.sync(sessionId, turn);

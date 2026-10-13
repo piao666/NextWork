@@ -452,4 +452,33 @@ If nothing to store, reply with NO_REPLY.`)).toBe(true);
     });
     expect(entry).toBeNull();
   });
+
+  // 2026-10-13 客户机复现：定时任务正文里 `</minimax:tool_call>` 残留。
+  // 定时任务走 syncCronRunHistory，正文全部来自 chat.history，而引擎的
+  // chat.history 显示投影只做截断、不做 assistant 可见文本投影 —— 残渣原样回灌，
+  // 落库上屏。收口点在 extractGatewayMessageText，这里锁住它，防止再回退。
+  describe('strips tool-call XML leaked into assistant body text', () => {
+    test('extractGatewayMessageText strips a minimax tool-call envelope', () => {
+      const text = extractGatewayMessageText({
+        role: 'assistant',
+        content: '以下是今天的科技动态。\n\n<invoke name="web_search">\n<parameter name="query">AI</parameter>\n</invoke>\n</minimax:tool_call>',
+      });
+      expect(text).not.toContain('minimax:tool_call');
+      expect(text).not.toContain('<invoke');
+      expect(text).toContain('以下是今天的科技动态。');
+    });
+
+    test('extractGatewayHistoryEntry returns clean assistant text for a cron run', () => {
+      const entry = extractGatewayHistoryEntry({
+        role: 'assistant',
+        content: [{ type: 'text', text: '已完成检索。\n</minimax:tool_call>' }],
+      });
+      expect(entry).toEqual({ role: 'assistant', text: '已完成检索。' });
+    });
+
+    test('leaves code-fenced tool-call samples untouched', () => {
+      const fenced = '示例：\n```\n</minimax:tool_call>\n```';
+      expect(extractGatewayMessageText({ role: 'assistant', content: fenced })).toBe(fenced);
+    });
+  });
 });
