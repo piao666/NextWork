@@ -19,6 +19,43 @@ test('原模型还在目录里：照旧重跑，不换', async () => {
   expect(plan).toEqual({ action: 'retry-current' });
 });
 
+test('原模型还在目录里但已被能力证伪：照样换掉，不判重跑', async () => {
+  // 「已下架」与「能力证伪」是两种失效形态：后者在目录里、也不报错，于是
+  // `catalog.has(currentId)` 恒为真、上面那条 retry-current 会一直命中 —— 而它
+  // 一次 tool_search 都不调，定时任务只会空转，引擎还按成功收尾（失败钩子永远
+  // 等不到错误）。判据与实机证据见 coworkAutoFailover 的 isAutoFailoverUnfitModel
+  // （2026-10-13：job 7a8de524「测试12334」与 d0eb3a45「成语」被兜底写成
+  // MiniMax-M2.5 后，连续四轮只输出一句「…先进行搜索：」）。
+  const plan = await planCronModelFallback({
+    currentModelRef: 'lobsterai-server/MiniMax-M2.5',
+    availableModelIds: catalog('MiniMax-M2.5', 'doubao-seed-2-0-lite-260215'),
+    resolvePromptTier: promptTier('strong'),
+  });
+  // 仍然留在原档（MiniMax-M2.5 是 default 链成员），只是换掉它自己 ——
+  // 候选过滤会跳过证伪模型，所以落到链上下一个。
+  expect(plan).toEqual({
+    action: 'switch',
+    modelRef: 'lobsterai-server/doubao-seed-2-0-lite-260215',
+    tier: 'default',
+    decidedBy: 'same-tier',
+  });
+});
+
+test('证伪判定对裸 id 与带前缀的 ref 同口径', async () => {
+  const plan = await planCronModelFallback({
+    currentModelRef: 'MiniMax-M2.5',
+    availableModelIds: catalog('MiniMax-M2.5', 'doubao-seed-2-0-lite-260215'),
+    resolvePromptTier: promptTier('strong'),
+  });
+  // 原 ref 没有 provider 前缀 → 新 ref 也不补（前缀由任务自己决定，不由这里造）。
+  expect(plan).toEqual({
+    action: 'switch',
+    modelRef: 'doubao-seed-2-0-lite-260215',
+    tier: 'default',
+    decidedBy: 'same-tier',
+  });
+});
+
 test('原模型没了但在 default 档：同档换，保留原 provider 前缀', async () => {
   const plan = await planCronModelFallback({
     currentModelRef: 'lobsterai-server/qwen3.6-flash',

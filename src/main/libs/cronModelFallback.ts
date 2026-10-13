@@ -1,6 +1,7 @@
 import {
   AUTO_FAILOVER_CANDIDATE_CHAINS,
   PROVIDER_LOBSTERAI_SERVER,
+  isAutoFailoverUnfitModel,
   normalizeModelIdForFailover,
   resolveNextAutoFailoverModel,
   type AutoFailoverTier,
@@ -158,7 +159,23 @@ export async function planCronModelFallback(params: {
   // 明说没有这个模型**时这个前提不成立：目录是列表接口给的，上游是推理网关，
   // 两者不一致时「目录里有它」正是失败的原因，再重跑只是把同一个死模型再喂一次
   // （判据与实测见 `currentModelRejectedUpstream`）。
-  if (!params.currentModelRejectedUpstream && currentId && catalog.has(currentId)) {
+  //
+  // 「在目录里」还有第二种失效形态：模型**能力证伪**（不会用引擎的 tool-search
+  // 目录，见 coworkAutoFailover 的 AUTO_FAILOVER_UNFIT_MODELS）。它在目录里、
+  // 也不报错，所以这一判会恒成立 —— 但它一次工具都不会调，定时任务钉在它身上
+  // 只会空转，而引擎把空转按成功收尾，失败钩子永远等不到错误。2026-10-13 客户机
+  // 实证：job 7a8de524「测试12334」与 d0eb3a45「成语」在 09:48 被兜底写成
+  // `lobsterai-server/MiniMax-M2.5` 后，09:48 → 11:07 → 11:40 → 14:01 每轮都只
+  // 输出一句「…先进行搜索：」就 run_completed，任务里显示的却一直是"已完成"。
+  // 候选过滤（resolveNextAutoFailoverModel 里那道 UNFIT 检查）只管**别挑它**，
+  // 管不住**已经写进任务**的这一种，所以这一判必须自己再看一眼。
+  const currentModelUnfit = isAutoFailoverUnfitModel(rawRef);
+  if (
+    !params.currentModelRejectedUpstream
+    && !currentModelUnfit
+    && currentId
+    && catalog.has(currentId)
+  ) {
     return { action: 'retry-current' };
   }
 

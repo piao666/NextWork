@@ -236,6 +236,28 @@ export function normalizeModelIdForFailover(modelRef: string): string {
 }
 
 /**
+ * 该模型是否已被**能力证伪**（见 AUTO_FAILOVER_UNFIT_MODELS）。
+ *
+ * 与 `resolveNextAutoFailoverModel` 里那道过滤分工不同：那里管「**别挑它**当
+ * 候选」，这里管「**任务已经钉在它身上**了怎么办」。
+ *
+ * 为什么需要后者（2026-10-13 客户机实证）：兜底把任务改成 UNFIT 模型是**写回
+ * payload.model** 的，一旦写成，任务就不再处于「挑候选」的路径上 —— 之后每轮
+ * 走的都是「当前模型还在目录里吗」这一判，而它在（目录里列着、也不报错），于是
+ * 恒判 retry-current，永远拿同一个模型重跑。这条路径上没有任何地方读得到 UNFIT
+ * 名单，光靠候选过滤挡不住，任务就被永久钉死。
+ *
+ * 实证：job 7a8de524「测试12334」与 d0eb3a45「成语」在 09:48 被写成
+ * `lobsterai-server/MiniMax-M2.5`，此后每轮（09:48 → 11:07 → 11:40 → 14:01）
+ * 都只输出一句「…先进行搜索：」就 run_completed —— 模型不调 tool_search，
+ * 引擎按成功收尾，失败钩子拿不到任何错误可依。
+ */
+export function isAutoFailoverUnfitModel(modelRef: string | undefined | null): boolean {
+  const id = normalizeModelIdForFailover(modelRef ?? '');
+  return id ? AUTO_FAILOVER_UNFIT_MODELS.has(id) : false;
+}
+
+/**
  * 会话里攥着的、已被服务端下架的模型引用。
  *
  * 2026-09-22 用户实测（"当前模型已不可用，请重新选择"，auto 模式也报）：
