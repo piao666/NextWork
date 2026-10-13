@@ -137,3 +137,26 @@ test('shows the model response status instead of typing dots for a pending btw r
   expect(html).toContain('data-pending-activity-status');
   expect(html).not.toContain('animate-bounce');
 });
+
+test.each(['最终答案。', '- 第一条结果\n- 最后一条结果。'])(
+  'uses turn spacing without adding a second margin above the final metadata (%j)',
+  (content) => {
+    const turn: ConversationTurn = {
+      id: 'turn-completed',
+      userMessage: null,
+      assistantItems: [{
+        type: 'assistant',
+        message: { id: 'answer-completed', type: 'assistant', content, timestamp: 1 },
+      }],
+    };
+    const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, { turn }));
+    const metaClasses = Array.from(
+      html.matchAll(/class="([^"]*cowork-assistant-message-meta[^"]*)"/g),
+      (match) => match[1].split(' '),
+    );
+
+    expect(html).toContain('class="flex flex-col gap-4"');
+    expect(metaClasses).toHaveLength(1);
+    expect(metaClasses[0]).not.toContain('mt-4');
+  },
+);

@@ -93,6 +93,7 @@ const AssistantMessageMeta: React.FC<{
   /** 当前显示的译文（null = 显示原文）。复制按钮跟随界面所见。 */
   displayOverride?: string | null;
   onFork?: (messageId: string) => void;
+  withTopMargin?: boolean;
 }> = ({
   message,
   turnMetadata,
@@ -101,6 +102,7 @@ const AssistantMessageMeta: React.FC<{
   mapDisplayText,
   displayOverride,
   onFork,
+  withTopMargin = true,
 }) => {
   const overrideLabel = typeof modelOverride === 'string' ? modelOverride.trim() : '';
   const modelLabel = overrideLabel || getMessageModelLabel(turnMetadata);
@@ -115,7 +117,7 @@ const AssistantMessageMeta: React.FC<{
 
   return (
     <div
-      className={`${messageMetaClassName(true, 'left', 'gap-2', 'mt-4')} cowork-assistant-message-meta`}
+      className={`${messageMetaClassName(true, 'left', 'gap-2', withTopMargin ? 'mt-4' : '')} cowork-assistant-message-meta`}
       data-cowork-search-exclude="true"
     >
       {goalCompletionLabel && (
