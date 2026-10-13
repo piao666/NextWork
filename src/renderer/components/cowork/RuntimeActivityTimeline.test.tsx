@@ -124,8 +124,10 @@ test('shows a retrying status instead of the failure row while a failed run is b
   expect(html).not.toContain('任务执行失败');
   expect(html).not.toContain('icon-ico_error');
   expect(html).toContain('animate-spin');
-  // 重试也是进行中：这行照进行中的规矩贴住视口底部。
-  expect(html).toContain('sticky bottom-0');
+  // 重试也是进行中：这一行照进行中的规矩报读屏。
+  // 不再吸附视口底部 —— 2026-10-13 用户要求去掉（它浮在正文之上，用户滚正文时
+  // 看着像错位），改成随整条会话自然排布，所以这里反过来钉住「没有吸附」。
+  expect(html).not.toContain('sticky bottom-0');
   expect(html).toContain('role="status"');
 });
 

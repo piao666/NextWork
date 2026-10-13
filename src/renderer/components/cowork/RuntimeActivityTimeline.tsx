@@ -142,14 +142,17 @@ const RuntimeActivityTimeline: React.FC<{
     && latestEntry.stage === CoworkActivityStage.Failed
     && runningSubagents.length === 0;
   const isCompleted = latestEntry.stage === CoworkActivityStage.Completed;
-  // 重试也是「进行中」：这行该照进行中的规矩来 —— 贴着视口底部，并对读屏播报。
+  // 重试也是「进行中」：这一行照进行中的规矩来 —— 对读屏播报。
+  // （原先还要「贴着视口底部」，2026-10-13 用户要求去掉，见下面 className 的注释。）
   const isActive = !isFinished || runningSubagents.length > 0 || isRetrying;
 
   return (
+    // 不再贴视口底部（2026-10-13）：原先进行中时挂 `sticky bottom-0 z-10` 加一层
+    // 不透明底色，这行会浮在会话正文之上 —— 用户在正文里滚动时它压着内容不动，
+    // 看着像错位（与 ThinkingBlock 去掉限高内滚是同一类问题）。现在跟其它块一样
+    // 随整条会话自然排布。role/aria-live 照旧：读屏播报与「是否悬浮」无关。
     <div
-      className={`flex min-h-7 items-center gap-2 py-1 pl-1 ${
-        isActive ? 'sticky bottom-0 z-10 bg-background' : ''
-      }`}
+      className="flex min-h-7 items-center gap-2 py-1 pl-1"
       data-runtime-activity-timeline
       role={isActive ? 'status' : undefined}
       aria-live={isActive ? 'polite' : undefined}
