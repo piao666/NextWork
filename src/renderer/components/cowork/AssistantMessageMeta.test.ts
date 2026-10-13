@@ -106,3 +106,14 @@ test('does not invent a model label when model metadata is missing', () => {
 
   expect(html).not.toContain('<img');
 });
+
+test.each([undefined, true, false])('adds its own top margin only when enabled (%s)', (withTopMargin) => {
+  const html = renderToStaticMarkup(React.createElement(AssistantMessageMeta, {
+    message: { id: 'message-1', type: 'assistant', content: 'Done', timestamp: 1 },
+    withTopMargin,
+  }));
+  const metaClasses = html.match(/class="([^"]*cowork-assistant-message-meta[^"]*)"/)?.[1].split(' ') ?? [];
+
+  expect(metaClasses).toContain('cowork-assistant-message-meta');
+  expect(metaClasses.includes('mt-4')).toBe(withTopMargin !== false);
+});

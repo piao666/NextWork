@@ -1291,6 +1291,7 @@ const AssistantTurnBlock: React.FC<{
                 mapDisplayText={mapDisplayText}
                 displayOverride={resolveMessageTranslation(deferredMetaTarget.message.id)}
                 onFork={onForkMessage}
+                withTopMargin={false}
               />
             )}
             {activityTimeline.length > 0 ? (

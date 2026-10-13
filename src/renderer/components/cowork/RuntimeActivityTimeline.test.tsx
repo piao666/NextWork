@@ -8,6 +8,30 @@ import {
 } from '../../../shared/cowork/constants';
 import RuntimeActivityTimeline from './RuntimeActivityTimeline';
 
+const expectInFlowStatus = (html: string) => {
+  const containerClassName = html.match(/^<div class="([^"]*)"/)?.[1];
+  expect(containerClassName).toBeDefined();
+  expect(containerClassName).not.toMatch(/\b(?:sticky|fixed|absolute)\b/);
+  expect(html).toContain('role="status"');
+  expect(html).toContain('aria-live="polite"');
+};
+
+test.each(Object.values(CoworkActivityStage).filter(stage => (
+  stage !== CoworkActivityStage.Completed && stage !== CoworkActivityStage.Failed
+)))('keeps the active %s status in the message flow when scrolling', (stage) => {
+  const html = renderToStaticMarkup(React.createElement(RuntimeActivityTimeline, {
+    entries: [{
+      sessionId: 'session-1',
+      runId: 'run-1',
+      stage,
+      timestamp: 100,
+    }],
+    messages: [],
+  }));
+
+  expectInFlowStatus(html);
+});
+
 test('renders a truthful current runtime stage without elapsed time', () => {
   const entries: CoworkActivityTimelineEntry[] = [{
     sessionId: 'session-1',
@@ -102,6 +126,7 @@ test('maps running subagents to the bottom execution status', () => {
   expect(html).toContain('1 个子 Agent 正在后台执行');
   expect(html).not.toContain('任务已完成');
   expect(html).not.toContain('tabular-nums');
+  expectInFlowStatus(html);
 });
 
 test('shows a retrying status instead of the failure row while a failed run is being re-run', () => {
@@ -127,8 +152,7 @@ test('shows a retrying status instead of the failure row while a failed run is b
   // 重试也是进行中：这一行照进行中的规矩报读屏。
   // 不再吸附视口底部 —— 2026-10-13 用户要求去掉（它浮在正文之上，用户滚正文时
   // 看着像错位），改成随整条会话自然排布，所以这里反过来钉住「没有吸附」。
-  expect(html).not.toContain('sticky bottom-0');
-  expect(html).toContain('role="status"');
+  expectInFlowStatus(html);
 });
 
 test('keeps the failure row when nothing is being re-run', () => {

@@ -6669,10 +6669,7 @@ if (isAgentBrowserPreviewTabOpen) {
           onScroll={handleMessagesScroll}
           onWheel={handleMessagesWheel}
           onMouseUp={handleAssistantTextSelection}
-          // pb-16 与底部那层 h-16 的淡化遮罩等高：遮罩只在 isArtifactPanelExpanded 时
-          // 才关掉，滚到哪儿都盖着，底缘是最不透明的一段；没有这段留白的话，
-          // 最后一条消息紧贴容器底，正好被吃掉一截，看起来就是「内容滚不到底」。
-          className="cowork-scrollbar relative h-full min-h-0 overflow-y-auto pt-3 pb-16"
+          className="cowork-scrollbar relative h-full min-h-0 overflow-y-auto pt-3"
           style={{ scrollbarGutter: 'stable both-edges' }}
         >
           {selectedTextAction && (
