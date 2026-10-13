@@ -444,8 +444,9 @@ const translations: Record<LanguageType, Record<string, string>> = {
     chatLoginExperiencePromoLine2: '登录后，获取积分可使用套餐模型。',
     chatLoginExperienceStart: '开始体验',
     chatLoginExperienceStarting: '正在打开...',
+    // 报错里不出现「积分」（2026-10-13 口径）：原先写的是「购买套餐或积分包」。
     authQuotaExhausted:
-      '今日免费额度已用完。您可以登录 NextWork Portal 购买套餐或积分包继续使用，或在设置中配置自己的 API Key。',
+      '今日免费额度已用完。您可以登录 NextWork Portal 购买套餐继续使用，或在设置中配置自己的 API Key。',
     authTopUpLink: '充值',
     authSettingsLink: '设置',
     authLoginToChat: '登录后即可开始聊天',
@@ -2190,12 +2191,14 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // IM 回执说的是同一句话（那里的口径本来就是企业版，2026-09-26 已统一过）。
     coworkErrorQuotaExhausted: '当前余额不足，请企业管理员充值后继续使用',
     coworkErrorFreeQuotaExhausted: '当前余额不足，请企业管理员充值后继续使用',
-    coworkErrorInsufficientBalance: 'API 余额不足，请充值后重试。',
+    // 2026-10-13 统一到企业版口径：原先这条写「API 余额不足，请充值后重试。」——
+    // 本产品是企业版，员工手上没有自助充值入口，所以和上面两句说同一句话。
+    coworkErrorInsufficientBalance: '当前余额不足，请企业管理员充值后继续使用',
     // 「余额够别的、只是不够这一轮」。⚠️ 这与上面那句 InsufficientBalance 是两个病：
     // 账上是**有钱**的，只是不足以覆盖本轮按模型单价预算出来的预扣额（上游原文
     // `HTTP 403: 预扣费额度失败, 用户剩余额度: ¥5.558049, 需要预扣费额度: ¥7.216267`）。
     // 所以文案的主线动作必须是**换模型**（降到便宜档当场就能跑），充值只是备选 ——
-    // 和上面「请充值后重试」不同，别照抄。判据、现场与完整分歧见
+    // 别照抄上面那句的模板。判据、现场与完整分歧见
     // common/coworkErrorClassify.ts 的 CoworkErrorI18nKey.InsufficientBalanceForModelCost。
     coworkErrorInsufficientBalanceForModelCost:
       '本轮预计消耗超出当前余额，可改用消耗更低的模型继续，或请企业管理员充值。',
@@ -2397,7 +2400,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     mediaModelPicker: '选择生成模型',
     mediaImageModels: '图片模型',
     mediaVideoModels: '视频模型',
-    mediaQuotaExhausted: '积分不足',
+    mediaQuotaExhausted: '余额不足',
     mediaSubscriptionRequired: '媒体生成为订阅会员专属权益',
     mediaDailyLimitReached: '今日额度已用完，将于明天重置',
     mediaCycleLimitReached: '本周期额度已用完，将于下个订阅周期重置',
@@ -4604,7 +4607,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     chatLoginExperienceStart: 'Start',
     chatLoginExperienceStarting: 'Opening...',
     authQuotaExhausted:
-      'Daily free quota exhausted. Visit NextWork Portal to purchase a plan or credits, or configure your own API Key in Settings.',
+      'Daily free quota exhausted. Visit NextWork Portal to purchase a plan, or configure your own API Key in Settings.',
     authTopUpLink: 'Top Up',
     authSettingsLink: 'Settings',
     authLoginToChat: 'Log in to start chatting',
@@ -6428,11 +6431,13 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkErrorModelUnavailable: 'Model unavailable. Please select another',
     coworkErrorQuotaExhausted: 'Insufficient balance. Ask your enterprise administrator to recharge and try again.',
     coworkErrorFreeQuotaExhausted: 'Insufficient balance. Ask your enterprise administrator to recharge and try again.',
-    coworkErrorInsufficientBalance: 'Insufficient API balance. Please top up and try again.',
+    // Same enterprise wording as the two lines above (2026-10-13): employees have
+    // no self-serve top-up entry of their own.
+    coworkErrorInsufficientBalance: 'Insufficient balance. Ask your enterprise administrator to recharge and continue.',
     // Not the same fault as the line above: the account does have funds, just not
     // enough to cover this run's pre-deduction estimate at the model's unit price
     // (upstream: `HTTP 403: 预扣费额度失败, 用户剩余额度: ¥5.55, 需要预扣费额度: ¥7.21`).
-    // Switching to a cheaper model is the primary fix, so don't echo "top up".
+    // Switching to a cheaper model is the primary fix — don't reuse the line above.
     // See CoworkErrorI18nKey.InsufficientBalanceForModelCost in common/coworkErrorClassify.ts.
     coworkErrorInsufficientBalanceForModelCost:
       "This run's estimated cost exceeds the current balance. Switch to a lower-cost model, or ask your enterprise admin to top up.",
@@ -6625,7 +6630,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     mediaModelPicker: 'Select generation model',
     mediaImageModels: 'Image Models',
     mediaVideoModels: 'Video Models',
-    mediaQuotaExhausted: 'Insufficient credits',
+    mediaQuotaExhausted: 'Insufficient balance',
     mediaSubscriptionRequired: 'Media generation is a subscriber-only feature',
     mediaDailyLimitReached: 'Daily limit reached, resets tomorrow',
     mediaCycleLimitReached: 'Period limit reached, resets next billing cycle',

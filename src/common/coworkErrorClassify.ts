@@ -327,7 +327,7 @@ const LOBSTERAI_QUOTA_EXHAUSTED_PATTERN =
  * （经 `isLobsterAIQuotaExhaustedError`），刻意不并进上面那条
  * `LOBSTERAI_QUOTA_EXHAUSTED_PATTERN`：后者还挂在 ERROR_RULES 的 QuotaExhausted 规则上、
  * 且排在 billing 规则**之前**，并进去会把「用户额度不足」抢答成 QuotaExhausted，
- * 把这条 billing 规则里本来正确的 `/ (?:余额|额度)不足 /`（→「API 余额不足，请充值后重试。」）
+ * 把这条 billing 规则里本来正确的 `/ (?:余额|额度)不足 /`（→ InsufficientBalance）
  * 永远压在下面。两条 pattern 分工：窄的是引擎/业务码口径，宽的是上游直回的欠费文案口径。
  *
  * 2026-09-26 客户机实证：NewAPI 对令牌额度用尽的返回是
@@ -356,8 +356,8 @@ const MODEL_CAPACITY_OVERLOAD_PATTERN =
  * classifyErrorKey 在遍历表之前前置调用，见那里的注释。
  *
  * 两个金额缺任何一个（上游只回余额、或文案被截断）→ 返回 false，落回 billing 规则的
- * InsufficientBalance，也就是「请充值」。**信息不足时保守指去充值**，比指去换一个
- * 同样跑不动的模型强。
+ * InsufficientBalance，也就是「余额不足，请联系管理员充值」。**信息不足时保守指去充值**，
+ * 比指去换一个同样跑不动的模型强。
  *
  * 金额与冒号半角（`¥` `:`）全角（`￥` `：`）都认，上游两种都发过。
  */
@@ -388,9 +388,8 @@ const ERROR_RULES: Array<[RegExp, string]> = [
   //
   // 为什么必须最前：这句话里的 `auth/billing failure` 会被下面 billing 规则里那个
   // **裸词 `billing`** 命中（见 ERROR_RULES 的 billing 行），于是「凭证被临时停用」
-  // 被说成「API 余额不足」，最终经 resolveCoworkErrorCopy 换成「当前余额不足，请
-  // 企业管理员充值后继续使用」——用户账号里明明有钱。排在第一位就不给那条宽规则
-  // 抢答的机会。
+  // 被说成「余额不足，请企业管理员充值后继续使用」——用户账号里明明有钱。排在第一位
+  // 就不给那条宽规则抢答的机会。
   //
   // 为什么不并进上面的 OAuth 规则：`auth profile/API key` 这些词不会命中 OAuth 的
   // 正则（它认的是 oauth/refresh/token expired 那一族），而且这两件事该给用户的

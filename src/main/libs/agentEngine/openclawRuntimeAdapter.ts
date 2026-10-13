@@ -2488,16 +2488,18 @@ const getEnterpriseQuotaErrorMessage = (
 /**
  * 余额不足对外只有一句话。
  *
- * `CoworkErrorI18nKey.InsufficientBalance` 的译文是「API 余额不足，请充值后重试。」——
+ * `CoworkErrorI18nKey.InsufficientBalance` 的译文原先写「API 余额不足，请充值后重试。」，
  * 那是给「自己就能充值」的场景写的。本产品是企业版：员工手上没有充值入口，这句对他
- * 不可执行。定时任务运行历史（renderer 的 formatScheduledTaskLastError）与 IM 回执
+ * 不可执行。**2026-10-13 起那条译文本身也已统一成企业版那句**，所以下面这个映射现在
+ * 是同值替换 —— 保留它作为兜底：只要有人把那条译文改回自助充值口吻，会话错误条仍然
+ * 说企业版那句。定时任务运行历史（renderer 的 formatScheduledTaskLastError）与 IM 回执
  * （imGatewayManager）说的都是企业版那句，会话错误条没有理由说另一句。
  *
  * 2026-09-28 测试反馈：同一个余额不足，会话错误条说「登录状态已过期，请重新登录后
  * 继续使用 NextWork 平台模型。」、定时任务详情页说「当前余额不足，请企业管理员充值后
  * 继续使用」，并排看是两句不同的话。归类归归类，文案只有一句。
  *
- * 只换文案，不动判定：企业配额那三种精确文案（成员周期额度/共享额度/积分包过期）
+ * 只换文案，不动判定：企业配额那三种精确文案（成员周期额度/共享额度/企业额度过期）
  * 各有自己的 key，不经过这里。
  */
 const resolveCoworkErrorCopy = (key: string): string => (
@@ -2628,7 +2630,7 @@ export function resolveOpenClawRuntimeError(
     // 直接不下发模型目录」，后者覆盖「目录还在、只是每次请求都被额度挡回来」。
     const recentQuotaError = peekRecentOpenClawTokenProxyQuotaError();
     if (recentQuotaError || peekQuotaExhaustionEvidence()) {
-      // 企业配额那三种精确原因（成员周期额度 / 共享额度 / 积分包过期）各有自己的
+      // 企业配额那三种精确原因（成员周期额度 / 共享额度 / 企业额度过期）各有自己的
       // 文案，proxy 握着上游原文时优先用它 —— 与上面 LLM-request-failed 分支同一套。
       const enterpriseQuotaError = resolveEnterpriseQuotaError(
         recentQuotaError?.code,

@@ -180,11 +180,14 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // IM 回执、定时任务运行历史三处说的是同一句话。
     coworkErrorQuotaExhausted: '当前余额不足，请企业管理员充值后继续使用',
     coworkErrorFreeQuotaExhausted: '当前余额不足，请企业管理员充值后继续使用',
-    coworkErrorInsufficientBalance: 'API 余额不足，请充值后重试。',
+    // 2026-10-13 统一到企业版口径：原先这条写「API 余额不足，请充值后重试。」——
+    // 本产品是企业版，员工手上没有自助充值入口。文案与 renderer 侧同名条目一字不差
+    //（渲染侧靠整句比对判定「这条错误说没说出原因」）。
+    coworkErrorInsufficientBalance: '当前余额不足，请企业管理员充值后继续使用',
     // 「余额够别的、只是不够这一轮」。⚠️ 与上面那句是两个病：账上有钱，只是不足以
     // 覆盖本轮按模型单价预算的预扣额（上游原文 `HTTP 403: 预扣费额度失败, 用户剩余
     // 额度: ¥5.558049, 需要预扣费额度: ¥7.216267`）。主线动作是**换模型**，充值只是
-    // 备选，所以别照抄上面那句「请充值后重试」。判据与完整分歧见
+    // 备选，别照抄上面那句的模板。判据与完整分歧见
     // common/coworkErrorClassify.ts 的 CoworkErrorI18nKey.InsufficientBalanceForModelCost。
     coworkErrorInsufficientBalanceForModelCost:
       '本轮预计消耗超出当前余额，可改用消耗更低的模型继续，或请企业管理员充值。',
@@ -748,7 +751,7 @@ browserCredentialApprovalHeader: 'Saved login',
     coworkErrorModelUnavailable: 'Model unavailable. Please select another',
     coworkErrorQuotaExhausted: 'Insufficient balance. Ask your enterprise administrator to recharge and try again.',
     coworkErrorFreeQuotaExhausted: 'Insufficient balance. Ask your enterprise administrator to recharge and try again.',
-    coworkErrorInsufficientBalance: 'Insufficient API balance. Please top up and try again.',
+    coworkErrorInsufficientBalance: 'Insufficient balance. Ask your enterprise administrator to recharge and continue.',
     // Not the same fault as the line above: the account does have funds, just not
     // enough to cover this run's pre-deduction estimate at the model's unit price
     // (upstream: `HTTP 403: 预扣费额度失败, 用户剩余额度: ¥5.55, 需要预扣费额度: ¥7.21`).
