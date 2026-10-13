@@ -838,7 +838,14 @@ class CoworkService {
   }
 
   private isStillRunningError(error: string): boolean {
-    return /session .* is still running/i.test(error);
+    // 两处判据必须与主进程的 isSessionStillRunningErrorMessage（src/main/main.ts）
+    // 保持一致：除应用侧 activeTurns 的 `is still running`，还要认引擎 placement
+    // 互斥锁的 `already has an active turn claim`（ActiveTurnClaimError，见
+    // openclaw/src/gateway/worker-environments/placement-turn-claims.ts）。
+    // 2026-10-13 客户机会话 19f4780b：只认旧文案 → 这种情况被当成普通失败，
+    // 走错误分类又认不出原文，最终「错误条未弹」且重试必然继续撞锁。
+    return /session .* is still running/i.test(error)
+      || /session .* already has an active turn claim/i.test(error);
   }
 
   /**

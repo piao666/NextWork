@@ -3079,7 +3079,13 @@ const isLobsteraiServerModelRef = (modelRef: string): boolean => {
  * `tailIsVisibleError` 命中 → 直接 return）。
  */
 const isSessionStillRunningErrorMessage = (message: string): boolean =>
-  /session .* is still running/i.test(message);
+  /session .* is still running/i.test(message)
+  // 引擎侧 placement 的互斥锁文案（placement-turn-claims.ts 的 ActiveTurnClaimError）。
+  // 与 `is still running` 说的是同一件事：「这个会话上还挂着一轮」，只是抛错的位置不同
+  // —— 一个在应用侧 activeTurns，一个在引擎的 worker_session_placements.turn_claim。
+  // 2026-10-13 客户机会话 19f4780b 实证：上一轮被 chat.abort 打断后 claim 没释放，
+  // 之后每一轮都撞这句，而判据只认旧文案 → 既不提示「没发出去」、也不清僵尸轮。
+  || /session .* already has an active turn claim/i.test(message);
 
 /**
  * 把一条流式错误推给所有渲染窗口（`cowork:stream:error`）。
