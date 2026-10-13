@@ -9149,6 +9149,32 @@ if (!gotTheLock) {
       clearDingtalkCredentials('登出清理');
     }
 
+    // newapi 凭证（登录时服务端下发的 apiKey/apiUrl，落 sqlite 的 `newapi_config`）
+    // 同样只跟登出走，理由同钉钉：token 过期时用户是要重登**同一个账号**，此刻清掉
+    // 没有意义（重登会重新下发）。
+    //
+    // 为什么非清不可：`saveNewapiConfig` 是**双写**（renderer localStore + 这里这份
+    // sqlite），而 renderer 的 `clearNewapiConfig` 此前只删了自己那份 —— sqlite 这份
+    // 一直活到下次登录把它覆盖。token proxy 在 NewAPI 模式下是**直接**拿它当上游
+    // key 的（openclawTokenProxy.ts:498-503，不经过 accessToken），于是换账号、或新
+    // 账号没重新下发 newapi 配置时，代理会拿上一个账号的 key 打上游。
+    //
+    // ⚠️ 别把这条当成「登出后报 401」的解药：请求进代理前先要过 accessToken 那道闸
+    //（同文件 479-485，缺 token 直接 503 `No auth tokens available`），登出后根本走
+    // 不到用 newapi key 那一步。它治的是跨账号残留，不是那条 401。
+    if (options.reason === AuthSessionChangeReason.UserLogout) {
+      try {
+        getStore().delete('newapi_config');
+        coworkLog('INFO', 'auth', '登出清理：已删除 sqlite 中的 newapi_config');
+      } catch (error) {
+        coworkLog(
+          'WARN',
+          'auth',
+          `登出清理 newapi_config 失败：${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+
     const quotaGateSyncScheduled = syncOpenClawConfigIfAuthQuotaGateChanged(previousQuotaGateState);
     if (!quotaGateSyncScheduled) {
       const syncReason = options.reason === AuthSessionChangeReason.RefreshRejected

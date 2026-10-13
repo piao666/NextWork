@@ -151,6 +151,17 @@ describe('isOpenClawGatewayNonRetryableStartupFailure', () => {
     )).toBe(true);
   });
 
+  // 启动收敛竞态与插件校验失败共用同一句 "refusing to report the gateway ready"，
+  // 但处置相反：前者是并发竞态、引擎自己在话里写了「Restart OpenClaw」，重启即好；
+  // 判死会让启动后首次发送无回复、只能手动重试（2026-10-13 报）。
+  test('does not treat the startup-convergence migration race as non-retryable', () => {
+    expect(isOpenClawGatewayNonRetryableStartupFailure(
+      '[stderr] OpenClaw plugin migration inputs changed during startup convergence; '
+      + 'refusing to report the gateway ready. Restart OpenClaw so state migrations run '
+      + 'against the final config and plugin inventory.'
+    )).toBe(false);
+  });
+
   test('does not match config validation failures', () => {
     expect(isOpenClawGatewayNonRetryableStartupFailure(
       '[stderr] Config validation failed: plugins.allow: unknown plugin id'

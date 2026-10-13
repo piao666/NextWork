@@ -62,6 +62,7 @@ import {
 import { getPortalPricingUrl } from '../../services/endpoints';
 import { i18nService } from '../../services/i18n';
 import { getInstalledKitSkillIds } from '../../services/kitCapability';
+import { isLoginRequiredModel } from '../../services/loginRequiredModel';
 import {
   LogReporterAction,
   LogReporterEntry,
@@ -1643,7 +1644,14 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   const modelSupportsImage = !!effectiveSelectedModel?.supportsImage
     || autoVisionModelAvailable;
   const hasAccessibleUserModel = useMemo(
-    () => availableModels.some(model => !model.isServerModel && model.accessible !== false),
+    () => availableModels.some(model => (
+      !model.isServerModel
+      && model.accessible !== false
+      // 企业配置下发的 provider **不算**「自己的模型」：它的凭证跟着企业部署/账号走，
+      // 登出后本地残留的那把 key 打上游只会换回 401（见 loginRequiredModel.ts）。
+      // 不排掉的话，企业版用户登出后这里仍为 true，于是走不到下面的「请登录」。
+      && !isLoginRequiredModel(model)
+    )),
     [availableModels],
   );
   const shouldShowVisionHintForCurrentState = useMemo(
@@ -1653,6 +1661,19 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
 
   const resolveSubmitModelAccessPrompt = useCallback((): ModelAccessPromptKind | null => {
     if (!isLoggedIn && !hasAccessibleUserModel) {
+      return ModelAccessPromptKind.Login;
+    }
+    // 选中的这个模型自己就要求登录（平台套餐 / 企业下发的 provider）。
+    //
+    // 2026-10-13 现场：企业版用户登出后在这个对话里继续发消息，引擎拿本地残留的
+    // 企业凭证打上游换回 401，错误条写着「API 密钥无效或已过期，请在设置中检查并
+    // 更新您的 API 密钥」—— 那把 key 是企业下发的，用户根本改不了。发出去本身
+    // 就不可能成功，所以在**发送前**就换成「请登录」。
+    //
+    // 平台模型这条此前只处理 `accessible === false` 的形态；未登录时它的凭证
+    // （session accessToken）必然不存在 —— tryLobsteraiServerFallback 第一行就
+    // `if (!tokens?.accessToken) return null`（claudeSettings.ts），所以这里一律拦。
+    if (!isLoggedIn && isLoginRequiredModel(effectiveSelectedModel)) {
       return ModelAccessPromptKind.Login;
     }
     if (isModelAgenticBlocked(effectiveSelectedModel)) {
@@ -3074,7 +3095,13 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     // 可直接重发。附件/选中文本/批注不乐观清空：失败时留在原处、成功后才
     // 摘——拒绝场景用户上下文完整，重发体验反而更好。
     const optimisticPromptText = promptPayload.finalPrompt;
-    const messagesLengthBeforeSubmit = store.getState().cowork.currentSession?.messages?.length ?? 0;
+    // 判「消息是否已进对话」必须一并看会话身份，不能只数 length：home 页首条消息提交后，
+    // currentSession 会从临时会话换成正式会话（main log「replacing temp session temp-… with
+    // started session …」），两次数 length 极易相等 —— 临时会话已经带着那条乐观消息、正式
+    // 会话也正好一条 —— 判据失效就落进回填分支，表现是「发送成功了输入框却还有内容」
+    // （2026-10-13 用户报，重发一次仍复现）。会话被替换本身就是提交已被接受的信号。
+    const sessionBeforeSubmit = store.getState().cowork.currentSession;
+    const messagesLengthBeforeSubmit = sessionBeforeSubmit?.messages?.length ?? 0;
     setValue('');
     dispatch(setDraftPrompt({ sessionId: draftKey, draft: '' }));
 
@@ -3101,9 +3128,10 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       // 对话、用户看到"发出去了"，再回填就是同一句话在对话和输入框里各留一份 ——
       // 表现就是"发送成功了输入框却还有内容"（2026-09-24 用户报）。已进对话的
       // 一律保持清空；只有连对话都没进的（提交在到达引擎前就被拒）才还给用户，
-      // 保住"白打的字不丢"。
-      const messagesLengthNow = store.getState().cowork.currentSession?.messages?.length ?? 0;
-      if (messagesLengthNow > messagesLengthBeforeSubmit) {
+      // 保住"白打的字不丢"。会话被替换（home 页 temp → 正式）同样算已进对话。
+      const sessionNow = store.getState().cowork.currentSession;
+      const messagesLengthNow = sessionNow?.messages?.length ?? 0;
+      if (sessionNow?.id !== sessionBeforeSubmit?.id || messagesLengthNow > messagesLengthBeforeSubmit) {
         console.debug(
           `[CoworkPromptInput] submit rejected after the message landed in the conversation `
           + `(${messagesLengthBeforeSubmit} → ${messagesLengthNow} messages); keeping the input cleared.`,

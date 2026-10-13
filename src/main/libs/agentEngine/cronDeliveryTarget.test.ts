@@ -113,12 +113,8 @@ describe('extractCronFinishedSessionKey', () => {
     })).toBe('agent:main:cron:job-1:run:run-1');
   });
 
-  test('keeps syncing a delivered IM run to its own local cron session', () => {
-    // 2026-10-13 取舍反转：播报到 IM 的 run 同样有本地 "[定时]" 会话，它的转录
-    // 照样要拉回来。原先这里靠 extractCronDeliveredTarget 短路成 null，判据是
-    // 「正文已经落到 IM 会话，别再同步一份」——投递镜像下线后这条不再成立。
-    expect(extractCronFinishedSessionKey(finishedPayload()))
-      .toBe('agent:main:cron:job-1:run:run-1');
+  test('skips a delivered IM run to avoid duplicate conversation sync', () => {
+    expect(extractCronFinishedSessionKey(finishedPayload())).toBeNull();
   });
 
   test('uses the legacy managed job session key when the event omits one', () => {

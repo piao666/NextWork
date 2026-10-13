@@ -6,6 +6,7 @@ import {
 } from '../../common/coworkErrorClassify';
 import { parseCoworkErrorDetail, sanitizeCoworkErrorBrandText } from '../../shared/cowork/errorDetail';
 import { i18nService } from './i18n';
+import { isManagedProviderKey } from './loginRequiredModel';
 
 type FriendlyCoworkErrorInput = {
   content?: string;
@@ -73,9 +74,29 @@ export const classifyRateLimitDetail = (errorDetail: unknown): string | null => 
   return null;
 };
 
-const translateCoworkErrorKey = (key: string): string => {
+/**
+ * 鉴权类失败里「用哪个账号/什么凭证」说了算的那几个 key。
+ *
+ * 它们目前的默认文案是「API 密钥无效或已过期，请在设置中检查并更新您的 API 密钥。」
+ * —— 这句话只对**用户自己配的** provider 成立。平台套餐与企业配置下发的 provider，
+ * 凭证是登录 session / 企业部署给的，用户在设置里既看不到也改不了这把 key
+ * （2026-10-13 现场：企业版用户登出后发消息撞 401，被指向「请检查并更新您的 API 密钥」，
+ * 那把 key 根本不是他配的）。所以按 provider 归属分叉，与主进程
+ * `isLobsterAILoginExpiredMetadata`、渲染侧 RELOGIN 动作归类
+ * （coworkActiveError 的 RELOGIN_ERROR_KEYS）说的是同一件事。
+ */
+const LOGIN_SCOPED_AUTH_ERROR_KEYS: ReadonlySet<string> = new Set([
+  CoworkErrorI18nKey.AuthInvalid,
+  CoworkErrorI18nKey.AuthMissing,
+  CoworkErrorI18nKey.OAuthInvalid,
+]);
+
+const translateCoworkErrorKey = (key: string, providerKey?: string): string => {
   if (key === CoworkErrorI18nKey.InsufficientBalance) {
     return i18nService.t('coworkErrorEnterpriseInsufficientBalance');
+  }
+  if (LOGIN_SCOPED_AUTH_ERROR_KEYS.has(key) && isManagedProviderKey(providerKey)) {
+    return i18nService.t(CoworkErrorI18nKey.LobsterAILoginExpired);
   }
   return i18nService.t(key);
 };
@@ -86,11 +107,13 @@ const buildFriendlyCoworkErrorText = ({
   errorDetail,
   localizeUnclassified = false,
 }: FriendlyCoworkErrorInput): string => {
+  // 受管 provider 的判据只用得到 provider 归属，先取出来给 translateCoworkErrorKey。
+  const detailProviderKey = parseCoworkErrorDetail(errorDetail)?.provider;
   if (hasBalanceEvidence(errorDetail)) {
-    return translateCoworkErrorKey(CoworkErrorI18nKey.InsufficientBalance);
+    return translateCoworkErrorKey(CoworkErrorI18nKey.InsufficientBalance, detailProviderKey);
   }
   const detailKey = classifyRateLimitDetail(errorDetail);
-  if (detailKey) return translateCoworkErrorKey(detailKey);
+  if (detailKey) return translateCoworkErrorKey(detailKey, detailProviderKey);
 
   const normalizedContent = content?.trim() ?? '';
   const normalizedError = error?.trim() ?? '';
@@ -101,7 +124,7 @@ const buildFriendlyCoworkErrorText = ({
     ?? (normalizedError ? classifyErrorKey(normalizedError) : null)
     ?? (normalizedContent ? classifyErrorKey(normalizedContent) : null);
 
-  if (key) return translateCoworkErrorKey(key);
+  if (key) return translateCoworkErrorKey(key, detailProviderKey);
 
   // Nothing classified the text. Engine copy that already reads as Chinese (its
   // own friendly messages) is shown as-is either way. Anything else is a raw
@@ -113,7 +136,7 @@ const buildFriendlyCoworkErrorText = ({
   if (localizedCandidate) return localizedCandidate;
   if (!localizeUnclassified) return content ?? error ?? '';
   if (!normalizedError && !normalizedContent) return content ?? error ?? '';
-  return translateCoworkErrorKey(CoworkErrorI18nKey.ModelRequestFailed);
+  return translateCoworkErrorKey(CoworkErrorI18nKey.ModelRequestFailed, detailProviderKey);
 };
 
 /**

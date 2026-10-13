@@ -168,6 +168,39 @@ export const mergePendingScheduledTaskRunEntries = (
 };
 
 /**
+ * 本地独有的**尾部**条目 —— 从本地末尾往前连续收集「gateway 窗口里没有对应项」
+ * 的消息，遇到第一个能对上的就停。
+ *
+ * 为什么需要它（2026-10-13 客户机实证）：channel 会话的对账是「拿 gateway 的
+ * chat.history 覆盖本地」，而当 gateway 窗口与本地完全对不上时走 full replace，
+ * 本地比窗口多出来的内容会被整段抹掉。客户机的现场是
+ * `[Reconcile] full replace — local: 237 → auth: 50`：用户在同一个会话里点了
+ * 「重试」，那一轮的产出走的是 `lobsterai: webchat` 通道，永远不在钉钉 session
+ * 的 gateway history 里 —— 于是内容刚出现几秒就被拉回一小时前的样子
+ * （录屏 17:30 → 17:00）。
+ *
+ * 边界两条，都是为了不把脏数据当成新增捞回来：
+ *   1. 必须是**连续尾部** —— 中间任一条能对上就停，历史错位不会被整段保留；
+ *   2. 遇到「定时任务已发起」这类 pending 标记条目也停 —— 那类条目的插回位置
+ *      有专门的口径（见 mergePendingScheduledTaskRunEntries，要插在最后一条
+ *      assistant 之前），这里不管，免得把它挤到回复后面去。
+ */
+export const collectLocalOnlyTailEntries = (
+  authoritative: ReadonlyArray<ReconciledConversationEntry>,
+  local: ReadonlyArray<ReconciledConversationEntry>,
+): ReconciledConversationEntry[] => {
+  const present = new Set(authoritative.map((entry) => `${entry.role}\x1f${entry.text}`));
+  const tail: ReconciledConversationEntry[] = [];
+  for (let idx = local.length - 1; idx >= 0; idx -= 1) {
+    const entry = local[idx];
+    if (isPendingScheduledTaskRunEntry(entry)) break;
+    if (present.has(`${entry.role}\x1f${entry.text}`)) break;
+    tail.unshift(entry);
+  }
+  return tail;
+};
+
+/**
  * Find the tail-alignment point between local and authoritative entries.
  *
  * `chat.history` can return a bounded tail window that starts in the middle of

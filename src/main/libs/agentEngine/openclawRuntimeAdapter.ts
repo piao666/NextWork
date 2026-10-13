@@ -214,6 +214,7 @@ import {
 } from './coworkTurnRecovery';
 import { buildCoworkWorkspaceRehydrationBridge } from './coworkWorkspaceRehydration';
 import {
+  extractCronDeliveredTarget,
   extractCronFinishedSessionKey,
   extractCronRunSessionKey,
   isSystemOwnedCronJob,
@@ -247,6 +248,7 @@ import { OpenClawApprovalController } from './openclawApprovalController';
 import {
   applyLocalTimestampsToEntries,
   buildGatewayMediaMetadata,
+  collectLocalOnlyTailEntries,
   findTailAlignment,
   getLocalMediaAttachmentsKey,
   isSameReconciledEntry,
@@ -11103,6 +11105,7 @@ this.logAssistantModelLabel(
       this.rememberSystemOwnedCronJob(event.payload);
       this.markCronSessionRunning(event.payload);
       this.markCronSessionFinished(event.payload);
+      this.scheduleImConversationSyncAfterCronDelivery(event.payload);
       this.scheduleCronSessionSyncAfterFinish(event.payload);
     }
   }
@@ -11884,6 +11887,69 @@ this.logAssistantModelLabel(
       clearTimeout(pending.timer);
     }
     this.pendingSelfHealingCronFailures.clear();
+  }
+
+  /**
+   * Cron announce deliveries mirror into the target conversation's gateway
+   * transcript without bumping the session's activity timestamp, so the
+   * active-window incremental poll never picks them up. Pull the mirrored
+   * message into the mapped IM conversation record right after a delivered
+   * run instead.
+   *
+   * 2026-10-13 二次反转：这条路径在当晚 18:10 被整体下线过（改因是它每 10 秒触发
+   * 一次 `[Reconcile] full replace`，把用户点重试产出的内容抹掉），但下线同时把
+   * 「任务结果归属回机器人对话渠道」也一并砍了 —— 客户机上就成了「选了钉钉机器人，
+   * 结果只落本地『[定时]』会话，机器人对话渠道里一条都没有」（客户原话：「我选择了
+   * 机器人，按道理应该到对应的机器人对话渠道里面，结果成了定时任务普通对话」）。
+   *
+   * 客户要的是「客户端执行 + 机器人执行」两边都有，而不是用砍掉一边来避免重复。
+   * 因此本路径恢复，抹内容那件事改由 reconcileWithHistory 正面解决（见那里的
+   * 「本地独有尾部」保护）。
+   */
+  private scheduleImConversationSyncAfterCronDelivery(payload: unknown): void {
+    const target = extractCronDeliveredTarget(payload);
+    if (!target || !this.channelSessionSync) return;
+    let conversation: { sessionId: string; sessionKey: string } | null;
+    try {
+      conversation = this.channelSessionSync.resolveOrCreateConversationForDeliveryMirror(
+        target.channel,
+        target.to,
+        target.accountId,
+        target.agentId,
+      );
+    } catch (error) {
+      console.warn('[ChannelSync] failed to resolve IM conversation after cron delivery:', error);
+      return;
+    }
+    if (!conversation) {
+      console.debug(
+        '[ChannelSync] no local conversation mapped for cron delivery target:',
+        target.channel,
+        target.to,
+      );
+      return;
+    }
+    // Delay so the gateway finishes flushing the delivery mirror into the
+    // transcript before we reconcile against chat.history.
+    setTimeout(() => {
+      void this.syncSessionHistoryFromGateway(conversation.sessionId, conversation.sessionKey)
+        .then(() => {
+          // The delivered mirror is assistant-only and message writes
+          // deliberately never advance updated_at (streaming reorder guard),
+          // so surface the fresh delivery in the session list explicitly.
+          this.store.updateSession(conversation.sessionId, {}, { touchUpdatedAt: true });
+          this.notifySessionsChanged(conversation.sessionId);
+          console.log(
+            '[ChannelSync] synced IM conversation after cron delivery.',
+            `Session ${conversation.sessionId}.`,
+            `SessionKey ${conversation.sessionKey}.`,
+            `Channel ${target.channel}.`,
+          );
+        })
+        .catch((error) => {
+          console.warn('[ChannelSync] failed to sync IM conversation after cron delivery:', error);
+        });
+    }, OpenClawRuntimeAdapter.CRON_DELIVERY_SYNC_DELAY_MS);
   }
 
   private scheduleCronSessionSyncAfterFinish(payload: unknown): void {
@@ -16352,12 +16418,21 @@ this.logAssistantModelLabel(
         );
       } else {
         // alignment.localIdx === 0 (gateway covers full range) or no overlap
-        // In both cases: full replace to ensure dashboard consistency
-        entriesToStore = authoritativeEntries;
+        // In both cases: full replace to ensure dashboard consistency —— 但本地
+        // 独有的**尾部**必须保住：它可能刚从另一条通道写进来、还来不及进 gateway
+        // 的 history（2026-10-13 客户机实证：同一会话点「重试」走的是
+        // `lobsterai: webchat` 通道，永远不在钉钉 session 的 gateway history 里，
+        // 全量替换把刚出现的内容几秒后抹回一小时前 —— 判据与边界见
+        // collectLocalOnlyTailEntries）。
+        const localOnlyTail = collectLocalOnlyTailEntries(authoritativeEntries, localEntries);
+        entriesToStore = localOnlyTail.length > 0
+          ? [...authoritativeEntries, ...localOnlyTail]
+          : authoritativeEntries;
         console.log(
           '[Reconcile] full replace — sessionId:', sessionId,
           'local:', localEntries.length, '→ auth:', authoritativeEntries.length,
           'alignIdx:', alignment?.localIdx ?? -1,
+          'preservedLocalTail:', localOnlyTail.length,
         );
       }
 

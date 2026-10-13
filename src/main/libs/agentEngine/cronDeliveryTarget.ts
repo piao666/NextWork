@@ -84,13 +84,20 @@ function extractCronEventSessionKey(payload: Record<string, unknown>): string | 
 /**
  * Returns the execution transcript key that should be reconciled after a cron run.
  *
- * 不再因「结果已投递到 IM」而返回 null（2026-10-13 用户拍板）：播报到 IM 的
- * job 也有本地 "[定时]" 会话，它的转录照样要拉回来。原先的互斥判据取自
- * extractCronDeliveredTarget —— 那条路（投递镜像）已经下线，正文只落本地会话
- * 这一处，IM 会话只负责引擎自己发出去的那条消息。
+ * 投递到 IM 的 job 没有本地 "[定时]" 会话（见
+ * OpenClawChannelSessionSync.resolveOrCreateCronSession），它的 run 属于那个 IM
+ * 会话 —— 所以这里返回 null，别把正文再同步一份到本地会话去。
+ *
+ * 2026-10-13 二次反转：当晚 18:10 曾删掉这道互斥判据（连带把 IM 归属路径整体
+ * 下线），改因是投递镜像同步每 10 秒触发一次 `[Reconcile] full replace`、抹掉
+ * 用户重试产出的内容。但那个改法同时砍掉了「任务结果归属回机器人对话渠道」，
+ * 客户机上变成「选了钉钉机器人却只落本地『[定时]』会话」。客户要的是两边都有，
+ * 重复用「正文只落一处」保证即可 —— 投递镜像那条路现在只负责把引擎已投递的
+ * 消息拉进 IM 会话记录，本地 "[定时]" 会话则由本函数挡住不再产生。
  */
 export function extractCronFinishedSessionKey(payload: unknown): string | null {
   if (!isRecord(payload) || payload.action !== 'finished') return null;
+  if (extractCronDeliveredTarget(payload)) return null;
 
   return extractCronEventSessionKey(payload);
 }

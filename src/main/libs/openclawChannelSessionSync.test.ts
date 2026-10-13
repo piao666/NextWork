@@ -77,6 +77,35 @@ test('channel sync still recognizes real channel session keys', () => {
   expect(sync.isChannelSessionKey('agent:main:main')).toBe(true);
 });
 
+test('parseChannelSessionKey rejects keys whose peer id is the channel name itself', () => {
+  // 2026-10-13 客户机实证：模型在定时任务里自己调 message 工具往钉钉发，引擎拿渠道名
+  // 兜底填进 peerId 并真的投递出去（引擎的 message 闸门只校验「有没有传 target」，
+  // 不校验目标是不是真实会话）。这类 key 每投递一次就让 Sidebar 多出一对空会话。
+  expect(parseChannelSessionKey('agent:main:dingtalk-connector:group:dingtalk')).toBe(null);
+  expect(parseChannelSessionKey('agent:main:dingtalk-connector:default:direct:dingtalk')).toBe(null);
+  expect(parseChannelSessionKey('agent:main:dingtalk-connector:group:dingtalk-connector')).toBe(null);
+  // 别把渠道别名当垃圾漏掉：wecom 的别名是 wecom-openclaw-plugin。
+  expect(parseChannelSessionKey('agent:main:wecom-openclaw-plugin:group:wecom-openclaw-plugin')).toBe(null);
+
+  // 真实钉钉私聊必须照旧：peerId 是真实 userId，不是渠道名。
+  expect(parseChannelSessionKey(
+    'agent:main:dingtalk-connector:bfefa552:direct:060600286821508330',
+  )).toEqual({
+    platform: 'dingtalk',
+    conversationId: 'bfefa552:direct:060600286821508330',
+  });
+});
+
+test('channel sync does not create sessions for channel-name placeholder targets', () => {
+  const sync = createSync();
+
+  expect(sync.isChannelSessionKey('agent:main:dingtalk-connector:group:dingtalk')).toBe(false);
+  expect(sync.resolveOrCreateSession('agent:main:dingtalk-connector:group:dingtalk')).toBe(null);
+  expect(sync.resolveOrCreateSession(
+    'agent:main:dingtalk-connector:default:direct:dingtalk',
+  )).toBe(null);
+});
+
 test('channel sync recognizes OpenClaw cron run-scoped session keys', () => {
   const sync = createSync();
 
@@ -582,19 +611,16 @@ test('channel sync suppresses local cron sessions for IM-announce jobs', () => {
     },
   });
 
-  // 播报到 IM 的任务同样有本地 "[定时]" 会话（2026-10-13 取舍反转）：运行记录归它，
-  // 结果另由引擎投递到 IM，两条路不再互斥。
-  expect(sync.resolveOrCreateCronSession('agent:main:cron:wx-job:run:run-1')).toBe(
-    'cron-session-1',
-  );
-  expect(createSession).toHaveBeenCalledTimes(1);
+  // IM-announce jobs deliver into the IM conversation record instead.
+  expect(sync.resolveOrCreateCronSession('agent:main:cron:wx-job:run:run-1')).toBe(null);
+  expect(createSession).not.toHaveBeenCalled();
 
   // Non-IM announce targets and delivery-less jobs keep their local session.
   expect(sync.resolveOrCreateCronSession('agent:main:cron:last-job:run:run-1')).toBe(
-    'cron-session-2',
+    'cron-session-1',
   );
   expect(sync.resolveOrCreateCronSession('agent:main:cron:plain-job:run:run-1')).toBe(
-    'cron-session-3',
+    'cron-session-2',
   );
   // Jobs the cache hasn't learned about yet (before the first poll) get no local
   // session either: routing is unknown, and a session created on that guess is
@@ -603,43 +629,20 @@ test('channel sync suppresses local cron sessions for IM-announce jobs', () => {
   expect(sync.resolveOrCreateCronSession('agent:main:cron:unknown-job:run:run-1')).toBe(null);
 });
 
-// 场景（2026-10-13 用户拍板反转）：播报到 IM 的任务同样要一条**自己的**本地
-// "[定时]" 会话 —— 运行记录归它，结果由引擎自己投递到钉钉。
-//
-// 原先这条路把 run 归属到用户正在看的那个 IM 会话（还把任务 id 记在它身上，好让
-// 输入框底部显示对的模型）。后果是客户端侧一条独立的运行记录都不剩：客户那个
-// 「每日发送英语口语对话」任务的 72 条运行、111 条正文全堆在 "[钉钉] 私聊" 里，
-// 侧边栏找不到任务自己的会话。客户原话「客户端没执行任务，但机器人发到钉钉了，
-// 要求客户端也要执行」——要的是两边都有，不是二选一。
-test('IM-announce cron run still gets its own local cron session', () => {
-  const createSession = vi.fn((
-    title: string,
-    cwd: string,
-    systemPrompt: string,
-    executionMode: 'local',
-    activeSkillIds: string[],
-    agentId: string,
-  ) => ({
-    id: 'cron-session-new',
-    title,
-    claudeSessionId: null,
-    scheduledTaskId: null,
-    status: 'idle' as const,
-    pinned: false,
-    cwd,
-    systemPrompt,
-    modelOverride: '',
-    executionMode,
-    activeSkillIds,
-    agentId,
-    messages: [],
-    createdAt: 1,
-    updatedAt: 1,
-  }));
+// 场景（2026-09-28 用户报障）：科技早报的投递是 announce → 钉钉，结果落进一个 IM
+// 会话。那个会话自己不属于这个任务（scheduled_task_id 必须留空，否则侧边栏把它
+// 当任务会话渲染、丢掉钉钉图标），可用户在钉钉里看的就是它 —— 输入框底部要显示
+// 任务真正在跑的模型，否则「消息里跑 deepseek、底部写着 Auto」照旧对不上。所以
+// 归属那一刻顺手把任务 id 记下来。
+test('IM-announce cron run records which task the IM session is carrying', () => {
+  const setSessionAttributedTaskId = vi.fn();
   const sync = new OpenClawChannelSessionSync({
     coworkStore: {
-      getSession: () => null,
-      createSession,
+      getSession: (id: string) => (id === 'dingtalk-live' ? { id } : null),
+      createSession: () => {
+        throw new Error('the IM conversation already exists; createSession should not be called');
+      },
+      setSessionAttributedTaskId,
     },
     imStore: {
       getSessionMapping: () => null,
@@ -647,7 +650,7 @@ test('IM-announce cron run still gets its own local cron session', () => {
       deleteSessionMapping: () => {},
       createSessionMapping: () => {},
       // 真实的钉钉私聊映射（2026-09-28 实机）：账号 49f7dd23 下的 peer
-      // 300249264926180255，正是任务的 delivery.to。现在它不再参与归属。
+      // 300249264926180255，正是任务的 delivery.to。
       listSessionMappings: () => [{
         imConversationId: '49f7dd23:direct:300249264926180255',
         platform: 'dingtalk',
@@ -660,7 +663,6 @@ test('IM-announce cron run still gets its own local cron session', () => {
       }],
     },
     getDefaultCwd: () => '/tmp',
-    resolveJobName: () => '每日发送英语口语对话',
     resolveJobDelivery: () => ({
       mode: DeliveryMode.Announce,
       channel: 'dingtalk-connector',
@@ -669,17 +671,21 @@ test('IM-announce cron run still gets its own local cron session', () => {
     }),
   });
 
+  // 这一轮的事件归到用户真正在看的那个 IM 会话，而不是另建一个本地 "[定时]" 会话
+  // —— createSession 的替身是抛错的，真建了这里就炸。
   expect(sync.resolveOrCreateCronSession('agent:main:cron:keji-job:run:run-1'))
-    .toBe('cron-session-new');
-  expect(createSession).toHaveBeenCalledTimes(1);
-  // 标题用任务名，而不是 jobId 前 8 位 —— 侧边栏要能认出这是谁。
-  expect(createSession.mock.calls[0]?.[0]).toBe('[定时] 每日发送英语口语对话');
+    .toBe('dingtalk-live');
+  // 同时把任务 id 记在那个会话上，界面才知道该显示哪个模型。
+  expect(setSessionAttributedTaskId).toHaveBeenCalledWith('dingtalk-live', 'keji-job');
 });
 
-// 场景：投递路由要等轮询缓存热了才查得到。缓存冷的头几轮，「判不出路由」的任务
-// 先不建会话；缓存热了之后按真路由建。2026-10-13 取舍反转后，announce→IM 的任务
-// 与本地投递的任务走的是**同一条**路 —— 都保留自己的本地 "[定时]" 会话。
-test('channel sync keeps the local cron session once the job starts announcing to IM', () => {
+// 场景：投递路由要等轮询缓存热了才查得到。缓存冷的头几轮，announce→IM 的任务会
+// 被当成「判不出投递目标」而先建出一个本地 "[定时]" 会话；缓存热了之后必须把那条
+// 绑定摘掉 —— IM 分支不写 syncedSessionKeys，不摘的话陈旧绑定会一直活着，等下一次
+// 「判不出 IM」的调用翻出来用。2026-09-27 22:32 实测就是这个漏：started 事件归属
+// fadf60a7（IM 私聊），3 秒后同一个 run 的 finished 事件归属 f26561a6（本地
+// "[定时]"），一份科技早报正文落了两个会话，看起来像「两个对话都执行了」。
+test('channel sync drops the stale local cron binding once the job is known to announce to IM', () => {
   let nextId = 0;
   const createSession = vi.fn((
     title: string,
@@ -740,14 +746,12 @@ test('channel sync keeps the local cron session once the job starts announcing t
   deliveryPhase = 'local';
   expect(sync.resolveOrCreateCronSession('cron:tech-brief')).toBe('cron-session-1');
 
-  // 3. 任务改成播报到 IM：本地会话原样保留 —— 复用第 2 步那条，既不再摘绑定，
-  //    也不再回收。运行记录归它，结果由引擎投递到 IM（2026-10-13 取舍反转）。
+  // 3. 任务改成播报到 IM：不再建，并把第 2 步那条陈旧绑定摘掉。
   deliveryPhase = 'im';
-  expect(sync.resolveOrCreateCronSession('cron:tech-brief')).toBe('cron-session-1');
-  expect(createSession).toHaveBeenCalledTimes(1);
+  expect(sync.resolveOrCreateCronSession('cron:tech-brief')).toBe(null);
 
   const internalState = sync as unknown as { syncedSessionKeys: Map<string, string> };
-  expect(internalState.syncedSessionKeys.get('cron:tech-brief')).toBe('cron-session-1');
+  expect(internalState.syncedSessionKeys.has('cron:tech-brief')).toBe(false);
 });
 
 // 同一个任务名下有多条本地 "[定时]" 会话时（冷缓存窗口反复误建留下的），只有最近

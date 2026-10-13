@@ -17,6 +17,8 @@
  *
  * 2026-09-26 起,「不投递」运行还会在最末尾追加一段外发禁令(ZH_SUPPRESSED_RE);
  * 该段只在交付方式非 announce 时出现,所以它是可选片、不能并进 core 的正则里。
+ * 2026-10-13 起,投递(announce)运行同样在最末尾追加一段「结果由调度器投递」
+ * (ZH_ANNOUNCED_RE),与前者互斥;两段都是可选片,各自单独一条正则。
  *
  * 处置口径与「操作者取消」报错一致:历史落库的旧文案由展示侧规则处理
  * (见 src/renderer/components/scheduledTasks/utils.ts 里的同类注释),
@@ -61,6 +63,17 @@ const ZH_TRUSTED_V2_RE =
 const ZH_SUPPRESSED_RE =
   /\n\n本次运行不对外投递：调度器不会把你的输出送到任何消息渠道，你也不要主动向任何会话或渠道发送消息（不要调用[^）]*）。把结果写进最终回复即可。/;
 
+/**
+ * 投递运行（delivery.mode = announce）末尾追加的「结果由调度器投递」段，同样整段
+ * 前言的最末尾。2026-10-13 新增：此前只有「不投递」有约束，投递模式下前言对「谁
+ * 负责发」只字未提，模型便自己调 message 工具再发一遍，并在最终回复里照抄托管
+ * 钉钉纪律那套回执（客户机实证：钉钉私聊里正文后面挂着「消息已成功发送。收件人：
+ * user:0606002868… 发送状态：成功 AI标识：已带「通过AI发送」角标」）。与上面那段
+ * 一样，这是可选片、不能并进 core 的正则里；工具名列举同样用宽松捕获。
+ */
+const ZH_ANNOUNCED_RE =
+  /\n\n本次运行的结果由调度器投递：你收尾之后，调度器会把你的最终回复原样送到任务配置的消息渠道，所以你不需要自己调用任何外发工具（不要调用[^）]*）。最终回复的正文就是要送给对方的内容本身[^。]*。/;
+
 /** 快速守卫:不含任一锚点的普通消息直接返回,不给正则做功。 */
 const EN_ANCHOR = 'This is an unattended scheduled run.';
 const ZH_ANCHOR = '这是一次无人值守的定时任务运行。';
@@ -77,5 +90,6 @@ export function stripCronUnattendedPreamble(text: string): string {
     .replace(ZH_CORE_RE, '')
     .replace(ZH_TRUSTED_RE, '')
     .replace(ZH_TRUSTED_V2_RE, '')
-    .replace(ZH_SUPPRESSED_RE, '');
+    .replace(ZH_SUPPRESSED_RE, '')
+    .replace(ZH_ANNOUNCED_RE, '');
 }

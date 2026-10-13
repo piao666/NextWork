@@ -469,6 +469,28 @@ function syncModelConfig(configPath: string, store: SqliteStore): void {
         defaultModelProvider,
       },
       providers: appProviders,
+      // 企业下发的 provider 名单（就是上面 appProviders 的 key）。
+      //
+      // 为什么需要这份名单：这些 provider 是**企业**配的，它们的可用性跟着企业
+      // 部署与账号走，而登出链**刻意不清 `app_config.providers`**（清了就没法
+      // 恢复 —— 本函数只在启动时跑一次，见 main.ts 启动流程里的
+      // syncEnterpriseConfig 调用）。两头夹出来的结果：用户登出后，本地仍留着
+      // 明文 apiKey、界面上这些模型也仍算「自己的模型」被放行，于是一条消息照常
+      // 下发给引擎、拿企业旧凭证打上游，换回一个 401
+      // `Authentication Fails, Your api key: ****xxxx is invalid`
+      //（2026-10-13 现场：登出后发消息，错误条说「API 密钥无效或已过期，请在设置中
+      // 检查并更新您的 API 密钥」——可笑的是那把 key 根本不是用户配的）。
+      //
+      // 所以名单单独存一份**顶层字段**，而不是往每个 providerConfig 上打标记：
+      // `hydrateStoredConfig` 会按 provider 重建对象（renderer/services/config.ts
+      // 的 mergedProviders），用户在设置页改一次模型就可能把标记洗掉；顶层字段
+      // 则原样跟着 spread 走。判据的用法见 renderer 的
+      // isLoginRequiredModel / 主进程的登录态闸门。
+      //
+      // 名单随本次 sync 整体刷新：企业配置里删掉的 provider 不会残留在名单里。
+      // 没有企业配置的普通客户端根本不会执行到这里，名单缺失 = 没有受管 provider，
+      // 未登录时用户自配的 provider 照常可用。
+      enterpriseManagedProviders: Object.keys(appProviders),
     };
 
     store.set('app_config', appConfig);

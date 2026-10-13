@@ -575,6 +575,10 @@ export async function prepareCronRunContext(params: {
       // 只有 deliver=announce 才算「投递」；none / webhook 的运行结果都不会自动
       // 送到消息渠道，因此一并禁止模型自行外发（见 appendCronUnattendedRunPreamble）。
       deliverySuppressed: deliveryPlan.mode !== "announce",
+      // 反过来，announce 要明说「谁负责发」——否则模型会自己再发一遍，并在最终回复
+      // 里带上「消息已成功发送／收件人／发送状态／AI标识」那套回执（2026-10-13
+      // 客户机实证，见 appendCronUnattendedRunPreamble 的 announced 段）。
+      deliveryAnnounced: deliveryPlan.mode === "announce",
     });
 
     const skillsSnapshot = await resolveCronSkillsSnapshot({

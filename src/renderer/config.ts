@@ -114,6 +114,16 @@ export interface AppConfig {
     defaultModelProvider?: string;
   };
   providers?: Record<string, ProviderConfig>;
+  /**
+   * 由企业配置下发（`enterprise-config/openclaw.json` 的 `models.providers`）的
+   * provider 名单，写入点见 main/libs/enterpriseConfigSync.ts 的 syncModelConfig。
+   *
+   * 只用来回答一个问题：「未登录时还能不能用这个 provider 发消息」。登出链刻意
+   * 不清 `app_config.providers`（清了没法恢复：这份配置只在启动时写一次），于是
+   * 界面上这些模型仍算「自己的模型」被放行 —— 2026-10-13 现场就是登出后继续发消息、
+   * 拿旧凭证换回一个 401。用户自己加的 provider 不在名单里，未登录时照常可用。
+   */
+  enterpriseManagedProviders?: string[];
   providerModelMigrationVersions?: Record<string, number>;
   // 主题配置
   theme: 'light' | 'dark' | 'system';

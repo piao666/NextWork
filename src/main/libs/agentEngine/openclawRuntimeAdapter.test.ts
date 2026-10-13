@@ -7299,17 +7299,20 @@ test('late lifecycle fallback event does not reopen a completed managed session'
 // 2026-10-13 取舍反转：投递到 IM 的 cron run 不再把结果镜像进那条 IM 会话
 // （scheduleImConversationSyncAfterCronDelivery 已下线），而是和其它 run 一样同步到
 // 自己那本本地 "[定时]" 会话 —— 运行记录归它，投递由引擎自己负责。
-test('delivered cron event syncs the run into its own local cron session', async () => {
+test('delivered cron event syncs the run into its IM conversation, not a local cron session', async () => {
   vi.useFakeTimers();
   try {
     const { session, store } = createReconcileStore([]);
     const adapter = new OpenClawRuntimeAdapter(store, {});
     const cronSessionKey = 'agent:agent-feishu-bot-1:cron:job-1:run:run-1';
+    const imSessionKey = 'agent:agent-feishu-bot-1:feishu:feishu-bot-1:group:oc_zhangsan_group';
     const syncSessionHistory = vi.fn().mockResolvedValue(undefined);
+    const resolveMirror = vi.fn(() => ({ sessionId: session.id, sessionKey: imSessionKey }));
 
     adapter.channelSessionSync = {
       findExistingCronSessionId: vi.fn(() => session.id),
       resolveOrCreateCronSession: vi.fn(() => session.id),
+      resolveOrCreateConversationForDeliveryMirror: resolveMirror,
     } as never;
     adapter.syncSessionHistoryFromGateway = syncSessionHistory;
 
@@ -7331,11 +7334,22 @@ test('delivered cron event syncs the run into its own local cron session', async
       },
     });
 
+    // 靶标在事件分发时立刻解析；历史同步延迟到 gateway 把投递镜像刷进 transcript 之后。
+    expect(resolveMirror).toHaveBeenCalledWith(
+      'feishu',
+      'oc_zhangsan_group',
+      'feishu-bot-1',
+      'agent-feishu-bot-1',
+    );
     expect(syncSessionHistory).not.toHaveBeenCalled();
 
     await vi.advanceTimersByTimeAsync(2_000);
 
-    expect(syncSessionHistory).toHaveBeenCalledWith(session.id, cronSessionKey);
+    // 结果归投递到的那条 IM 会话（2026-10-13 口径：选了机器人就该落机器人对话渠道）。
+    expect(syncSessionHistory).toHaveBeenCalledTimes(1);
+    expect(syncSessionHistory).toHaveBeenCalledWith(session.id, imSessionKey);
+    // 投递到 IM 的 run 不再另建本地「[定时]」会话（extractCronFinishedSessionKey 的互斥判据）。
+    expect(syncSessionHistory).not.toHaveBeenCalledWith(session.id, cronSessionKey);
   } finally {
     vi.useRealTimers();
   }
@@ -10978,7 +10992,7 @@ test('reconcileWithHistory: long conversation — preserves prefix, replaces tai
   expect((args.authoritative[19] as Record<string, unknown>).text).toBe('Answer 10 updated');
 });
 
-test('reconcileWithHistory: no overlap — full replace for dashboard consistency', async () => {
+test('reconcileWithHistory: no overlap — full replace keeps the local-only tail', async () => {
   const { session, store, getReplaceCallCount, getLastReplaceArgs } = createReconcileStore([
     { id: 'msg-1', type: 'user', content: 'Old message 1', timestamp: 1, metadata: {} },
     { id: 'msg-2', type: 'assistant', content: 'Old reply 1', timestamp: 2, metadata: {} },
@@ -10998,11 +11012,17 @@ test('reconcileWithHistory: no overlap — full replace for dashboard consistenc
 
   await adapter.reconcileWithHistory(session.id, 'managed:session-1');
 
-  // No overlap: full replace to match dashboard
   expect(getReplaceCallCount()).toBe(1);
   const args = getLastReplaceArgs()!;
-  expect(args.authoritative.length).toBe(2);
+  // gateway 的 2 条在前，本地独有的尾部 2 条跟在后面 —— 本地那 2 条与 gateway
+  // 完全对不上，正是「刚由另一条通道写进来、还来不及进 gateway history」的形态，
+  // 全量替换必须把它们保住（2026-10-13 客户机：重试产出走 `lobsterai: webchat`，
+  // 被 full replace 抹回一小时前）。边界见 collectLocalOnlyTailEntries。
+  expect(args.authoritative.length).toBe(4);
   expect((args.authoritative[0] as Record<string, unknown>).text).toBe('Completely new message');
+  expect((args.authoritative[1] as Record<string, unknown>).text).toBe('Completely new reply');
+  expect((args.authoritative[2] as Record<string, unknown>).text).toBe('Old message 1');
+  expect((args.authoritative[3] as Record<string, unknown>).text).toBe('Old reply 1');
 });
 
 test('reconcileWithHistory: identical user messages — aligns to latest match', async () => {

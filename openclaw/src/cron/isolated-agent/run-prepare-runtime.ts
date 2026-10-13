@@ -147,7 +147,7 @@ export async function retireRolledCronSessionMcpRuntime(params: {
 
 export function appendCronUnattendedRunPreamble(
   commandBody: string,
-  opts: { externalHook: boolean; deliverySuppressed?: boolean },
+  opts: { externalHook: boolean; deliverySuppressed?: boolean; deliveryAnnounced?: boolean },
 ) {
   const core = `这是一次无人值守的定时任务运行。没有人在场澄清或确认，请用现有信息把任务完成。你的最终回复就是交付物——不是计划、不是确认收到、也不是请求指示。如果没有需要做的事，就只回复 ${SILENT_REPLY_TOKEN}。如果有环节失败，请如实说明失败的是什么、你尝试过什么——重试与失败告警由调度器负责。`;
   // 「最终回复就是交付物」这句话本身没有堵住两个出口，2026-10-13 客户机实证：
@@ -169,5 +169,17 @@ export function appendCronUnattendedRunPreamble(
   const suppressed = opts.deliverySuppressed
     ? "\n\n本次运行不对外投递：调度器不会把你的输出送到任何消息渠道，你也不要主动向任何会话或渠道发送消息（不要调用 message、conversations、sessions_send 这类外发工具）。把结果写进最终回复即可。"
     : "";
-  return `${commandBody}\n\n${core}${opts.externalHook ? "" : trustedExtra}${suppressed}`;
+  // announce（deliver=announce）缺的正是这段：suppressed 管的是「不投递时也不许
+  // 自己发」，而投递模式下前言对「由谁来发」只字未提 —— 模型于是为了兑现「最终
+  // 回复就是交付物」自己调 message 工具把结果发一遍，而且照抄托管钉钉纪律那套
+  // 「发送完成后如实回显」写出回执。2026-10-13 客户机实证：「每日英语口语对话」
+  // 任务的钉钉私聊里，正文后面挂着「消息已成功发送。收件人：user:0606002868…
+  // 消息内容：… 发送状态：成功 AI标识：已带「通过AI发送」角标」——收件人还是个
+  // 引擎内部 ID。同一轮里模型自己发的那条与调度器投递的那条互相顶替，用户看到
+  // 的就是「推送完成，自己不执行」。回执禁令两种模式都该生效：即便任务正文明确
+  // 要求写文件/提问，也不代表可以在最终回复里附带发送状态清单。
+  const announced = opts.deliveryAnnounced
+    ? "\n\n本次运行的结果由调度器投递：你收尾之后，调度器会把你的最终回复原样送到任务配置的消息渠道，所以你不需要自己调用任何外发工具（不要调用 message、conversations、sessions_send，也不要用钉钉发送类工具）。最终回复的正文就是要送给对方的内容本身——不要附加任何发送回执或状态说明：「消息已成功发送」「已推送」「收件人」「消息内容」「发送状态」「发送者」「AI标识」这类字段一律不写。"
+    : "";
+  return `${commandBody}\n\n${core}${opts.externalHook ? "" : trustedExtra}${suppressed}${announced}`;
 }

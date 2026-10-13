@@ -971,7 +971,15 @@ class AuthService {
     try {
       console.log('[AuthService] Clearing newapi config');
       await localStore.removeItem(NEWAPI_CONFIG_KEY);
-      console.log('[AuthService] Newapi config cleared');
+      // ⚠️ 主进程那份必须一起删。
+      //
+      // saveNewapiConfig 是**双写**（上面 :952 同时写 localStore 与 sqlite），登出
+      // 只删 localStore 那份等于没删：主进程的 token proxy 在 NewAPI 模式下是直接拿
+      // 这份 apiKey 当上游 key 的（openclawTokenProxy.ts:498-503），它会一直活到下
+      // 次登录把它覆盖 —— 换账号、或新账号没重新下发 newapi 配置时，代理会拿上一个
+      // 账号的 key 打上游。
+      await window.electron.store.remove('newapi_config');
+      console.log('[AuthService] Newapi config cleared (local + main-process store)');
     } catch (error) {
       console.error('[AuthService] Failed to clear newapi config:', error);
     }

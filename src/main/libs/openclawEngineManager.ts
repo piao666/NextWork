@@ -110,6 +110,17 @@ const OPENCLAW_GATEWAY_NON_RETRYABLE_STARTUP_FAILURE_PATTERNS = [
   /refusing to report the gateway ready/i,
   /unsafe plugin manifest path/i,
 ];
+// 「refusing to report the gateway ready」有两种来路，处置相反：
+//  - 插件校验失败 / manifest 路径被拒 —— 重启会重跑同一份失败的收敛，判死是对的；
+//  - 启动收敛期 config 与插件清单仍在变（upgrade convergence 与 config-sync 并发，
+//    首次启动必现在这个窗口里）—— 引擎在**同一句**里就给了药方：「Restart OpenClaw
+//    so state migrations run against the final config and plugin inventory」。重启后
+//    输入已稳定，一次即好。若一并判死，用户看到的是「插件校验未通过，网关启动已停止」
+//    且只能手动点重试；表现为启动后首次发送无回复、重发才成功（2026-10-13 报，
+//    历史命中 10-08 / 10-10×2 / 10-12×2 均属此类，全是偶发而非每次启动）。
+// 此豁免必须先于上表判定：竞态文案里同样含有 "refusing to report the gateway ready"。
+const OPENCLAW_GATEWAY_MIGRATION_INPUTS_RACE_PATTERN =
+  /plugin migration inputs changed during startup convergence/i;
 const OPENCLAW_GATEWAY_HEAP_OOM_PATTERNS = [
   /JavaScript heap out of memory/i,
   /Ineffective mark-compacts near heap limit/i,
@@ -155,9 +166,16 @@ export const isOpenClawConfigStartupFailure = (text: string | null | undefined):
  * selfheal (D1). Restarting cannot fix these — each retry re-runs the same
  * failing upgrade convergence — so callers should enter the error state
  * instead of auto-restarting.
+ *
+ * `OPENCLAW_GATEWAY_MIGRATION_INPUTS_RACE_PATTERN` is the one exception carved
+ * out of that rule: it is a startup-convergence race, not a persistent
+ * verification failure, and the engine's own message prescribes the restart.
  */
 export const isOpenClawGatewayNonRetryableStartupFailure = (text: string | null | undefined): boolean => {
   if (!text) return false;
+  // Must run before the pattern table: the race message is wrapped around the
+  // same "refusing to report the gateway ready" sentence the table matches on.
+  if (OPENCLAW_GATEWAY_MIGRATION_INPUTS_RACE_PATTERN.test(text)) return false;
   return OPENCLAW_GATEWAY_NON_RETRYABLE_STARTUP_FAILURE_PATTERNS.some((pattern) => pattern.test(text));
 };
 
