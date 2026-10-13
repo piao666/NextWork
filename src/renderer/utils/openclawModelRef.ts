@@ -18,6 +18,11 @@ function resolveModelOpenClawProviderId(model: ModelRefInput): string {
 }
 
 export function toOpenClawModelRef(model: ModelRefInput): string {
+  // 空 id 是「服务端没有下发任何模型」的占位（见 modelSlice 的 unavailableFallbackModel），
+  // 不是真的模型。这类占位必须转成空串 —— 否则会拼出 `"/"` 这种畸形 ref，被下面那些
+  // `model ? toOpenClawModelRef(model) : ''` 的调用点当成有效模型写进定时任务定义、
+  // 数字员工默认模型、agent 设置（2026-10-13）。空串在所有调用点的语义都是"无模型"。
+  if (!model.id) return '';
   return `${resolveModelOpenClawProviderId(model)}/${model.id}`;
 }
 

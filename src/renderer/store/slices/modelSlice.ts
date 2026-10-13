@@ -115,7 +115,26 @@ function buildInitialModels(): Model[] {
 // 初始可用模型列表（会在运行时更新）
 export let availableModels: Model[] = buildInitialModels();
 const defaultModelProvider = defaultConfig.model.defaultModelProvider;
-const fallbackSelectedModel: Model = defaultConfig.model.availableModels[0];
+/**
+ * 服务端**没有返回任何可用模型**时的占位。
+ *
+ * 这里曾经是 `defaultConfig.model.availableModels[0]`，即写死的 `deepseek-reasoner`
+ * —— 它的 provider 是内置 `deepseek`，引擎会直接拿 `app_config.providers.deepseek.apiKey`
+ * 去打 api.deepseek.com。2026-10-13 现场：用户登出（服务端清单为空）后在会话里发消息，
+ * auto 选中了这个兜底模型，用她早年自配、早已失效的 key（尾号 029c）换回 401
+ * 「API 密钥无效或已过期」，错误横幅还把它标成「自定义模型（DeepSeek）」—— 她压根
+ * 没配过这个模型，那是代码里的默认值。
+ *
+ * auto 的语义是**按服务端返回的模型列表挑**。服务端没返回，就是"没有可走的模型"，
+ * 不该硬塞一个必然失败的本地模型。这个占位刻意不可用、id 为空：CoworkPromptInput 的
+ * `effectiveModelIsAvailable` 判它不在 availableModels 里，发送前就会被拦下并提示
+ * （见那里的 `!effectiveModelIsAvailable` 分支）。
+ */
+const unavailableFallbackModel: Model = {
+  id: '',
+  name: '',
+  accessible: false,
+};
 
 interface ModelState {
   // Backward-compatible app-level selected model used by older NextClaw flows.
@@ -178,11 +197,11 @@ const initialState: ModelState = {
   selectedModel: availableModels.find(
     model => model.id === defaultConfig.model.defaultModel
       && (!defaultModelProvider || model.providerKey === defaultModelProvider)
-  ) || availableModels[0] || fallbackSelectedModel,
+  ) || availableModels[0] || unavailableFallbackModel,
   defaultSelectedModel: availableModels.find(
     model => model.id === defaultConfig.model.defaultModel
       && (!defaultModelProvider || model.providerKey === defaultModelProvider)
-  ) || availableModels[0] || fallbackSelectedModel,
+  ) || availableModels[0] || unavailableFallbackModel,
   selectedModelByAgent: {},
   availableModels: availableModels,
 };

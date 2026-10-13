@@ -275,9 +275,16 @@ const CreditQuotaExhaustedBanner: React.FC = () => {
 // ── SystemErrorTechnicalDetail ───────────────────────────────────────────────
 
 /**
- * User-facing model source label. Users only need two buckets — the LobsterAI
- * plan vs. a model they configured themselves; finer detail (provider name,
- * Coding Plan, OAuth) goes into the parenthesized qualifier.
+ * User-facing model source label. Two buckets by origin — the LobsterAI plan vs.
+ * a model outside it; finer detail (provider name, Coding Plan, OAuth) goes into
+ * the parenthesized qualifier.
+ *
+ * 2026-10-13：对外只有「套餐 vs 非套餐」两档，但非套餐那一档不能都叫「自定义模型」
+ * —— 内置服务商（`builtin-provider`，deepseek / 智谱 / Anthropic …）不是用户自己加的
+ * provider，而「自定义模型」在模型列表里已经有主（`modelGroupUser`，指用户自己配的
+ * 非套餐模型）。现场用户看到「自定义模型（DeepSeek）」去那一组里找，找不到。
+ * 按 `modelSource` 分流：builtin 两档说「内置服务商」，只有 `custom-provider`
+ * 才是「自定义模型」。
  */
 const buildErrorModelSourceLabel = (detail: CoworkErrorDetail): string | null => {
   if (!detail.modelSource) return null;
@@ -290,7 +297,14 @@ const buildErrorModelSourceLabel = (detail: CoworkErrorDetail): string | null =>
   if (detail.modelSource === CoworkErrorModelSource.CodingPlan) qualifiers.push('Coding Plan');
   if (detail.modelSource === CoworkErrorModelSource.BuiltinOAuth) qualifiers.push('OAuth');
 
-  const base = i18nService.t('coworkErrorModelSourceCustomModel');
+  const isBuiltinProvider =
+    detail.modelSource === CoworkErrorModelSource.BuiltinProvider
+    || detail.modelSource === CoworkErrorModelSource.BuiltinOAuth;
+  const base = i18nService.t(
+    isBuiltinProvider
+      ? 'coworkErrorModelSourceBuiltinProvider'
+      : 'coworkErrorModelSourceCustomModel',
+  );
   return qualifiers.length > 0 ? `${base} (${qualifiers.join(' · ')})` : base;
 };
 

@@ -325,6 +325,10 @@ export const CoworkErrorI18nKey = {
 export const COWORK_ERROR_UI_LABEL_KEYS: readonly string[] = [
   'coworkErrorModelLabel',
   'coworkErrorModelSourceCustomModel',
+  // 2026-10-13：内置服务商（deepseek/智谱…）从「自定义模型」里分出来的独立标签，
+  // 产生点 AssistantTurnBlock.buildErrorModelSourceLabel。新增 coworkError* 文案
+  // 必须登记，否则下面那条同步测试会红。
+  'coworkErrorModelSourceBuiltinProvider',
   'coworkErrorModelSourceNextWorkPlan',
   'coworkErrorTechnicalDetails',
   'coworkErrorRepeatedFailureHint',

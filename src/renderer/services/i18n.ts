@@ -2390,6 +2390,11 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkErrorModelLabel: '模型',
     coworkErrorModelSourceNextWorkPlan: 'NextWork 平台',
     coworkErrorModelSourceCustomModel: '自定义模型',
+    // 2026-10-13：内置服务商（deepseek / 智谱 / Anthropic …）过去也套用上面那条
+    // 「自定义模型」，与模型列表里「自定义模型」分组（modelGroupUser，指的是用户
+    // 自己加的非套餐模型）撞名不同物 —— 现场用户看到「自定义模型（DeepSeek）」，
+    // 去那一组里找，根本找不到。内置的就是内置的，单独给一条。
+    coworkErrorModelSourceBuiltinProvider: '内置服务商',
     coworkSessionLockLongRunning: '任务仍在后台执行，你可以继续等待或开始新对话。',
     coworkSessionLockNewConversation: '新开对话',
     coworkSessionLockTerminateAndRecover: '终止任务并恢复',
@@ -6627,6 +6632,10 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkErrorModelLabel: 'Model',
     coworkErrorModelSourceNextWorkPlan: 'NextWork platform',
     coworkErrorModelSourceCustomModel: 'Custom model',
+    // 2026-10-13: built-in providers (DeepSeek / Zhipu / Anthropic …) used to reuse
+    // the "Custom model" copy above, colliding with the selector's own "Custom Models"
+    // group (modelGroupUser = user-added non-plan models). See the zh entry.
+    coworkErrorModelSourceBuiltinProvider: 'Built-in provider',
     coworkSessionLockLongRunning: 'The task is still running in the background. You can keep waiting or start a new conversation.',
     coworkSessionLockNewConversation: 'New conversation',
     coworkSessionLockTerminateAndRecover: 'End tasks and recover',
