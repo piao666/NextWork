@@ -140,6 +140,39 @@ test('lifecycle: a run stopped by the operator disabling the job maps to its own
   expect(classifyError('disabled by operator')).toBe('coworkErrorCronRunDisabledByOperator');
 });
 
+// 定时任务「这一轮压根没跑」：引擎在发起模型调用之前先探活本地模型代理
+// （`http://127.0.0.1:47880/v1/models`，2.5 秒超时），探不通就放弃这一轮，终态是
+// `status:"skipped"` **外加**一段完整原因。规则表原本一个词都不认这段文本，它经
+// resolveOpenClawRuntimeError 落到 ModelRequestFailed（「模型请求失败…检查模型配置」）
+// —— 模型、账号、余额全都没问题（2026-10-13 客户机实证：同一份日志里 47880 的
+// `POST /v1/chat/completions` 全程正常，失败的是引擎自己的计时器）。
+test('cron: a run dropped by the local provider preflight maps to its own key', () => {
+  // 客户机 2026-10-13 15:00:00.732 逐字。
+  const raw =
+    '[cron:69e0512b-373b-4698-9a3d-4542fce4a839] This automation uses '
+    + 'lobsterai-server/kimi-k2.5 but the local provider preflight failed at '
+    + 'http://127.0.0.1:47880/v1. The candidate is unavailable for this run; OpenClaw '
+    + 'will retry its provider preflight on a later scheduled run. Last error: Local '
+    + 'provider preflight exceeded its configured 2500ms deadline | request timed out';
+  expect(classifyError(raw)).toBe('coworkErrorCronModelPreflightSkipped');
+  // 引擎换过措辞（旧形的主语是 `Agent cron job uses ...`），特征词组那一头也要认。
+  expect(
+    classifyError(
+      'Agent cron job uses ollama/qwen3:32b but the local provider preflight failed at http://127.0.0.1:11434.',
+    ),
+  ).toBe('coworkErrorCronModelPreflightSkipped');
+});
+
+// 反证：这条规则靠 `preflight` 这个固定主语立足，不能靠 `unavailable` / `timed out`
+// 这类宽词 —— 否则会把「模型下架」和「限流」两族抢过来，用户被指去等下一次调度，
+// 而这两件事该做的动作完全不同（重新选模型 / 稍后重发）。
+test('cron: the preflight rule only claims text that names a provider preflight', () => {
+  expect(classifyError('model not allowed: lobsterai-server/qwen3.6-flash')).toBe(
+    'coworkErrorModelUnavailable',
+  );
+  expect(classifyError('HTTP 429 too many requests')).not.toBe('coworkErrorCronModelPreflightSkipped');
+});
+
 // 反证：这条新规则不能把「重启打断」抢走。两者是两回事 —— 前者是用户亲手暂停
 // 任务（引擎中止在跑的那一轮），后者是应用重启打断了任务（没有任何东西会替用户
 // 补跑）。

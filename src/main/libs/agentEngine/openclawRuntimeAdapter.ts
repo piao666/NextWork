@@ -11376,8 +11376,10 @@ this.logAssistantModelLabel(
    *     resolveOrCreateCronSession 解析本地会话，本函数不直接解释；
    *   - `status`：引擎 CronRunStatus，`'ok' | 'error' | 'skipped'`；
    *   - `error`：失败时的引擎原文（引擎在 ops-run.ts / ops-lifecycle.ts 的
-   *     finished emit 里带上的 `error` 字段）。只有 `status === 'error'` 且它非空
-   *     才算一次失败。
+   *     finished emit 里带上的 `error` 字段）。`status === 'error'` 且它非空算一次
+   *     失败；**`status === 'skipped'` 且它归到 CronModelPreflightSkipped 也算**
+   *     （2026-10-13 补：那一类不是「没跑成」，是「压根没开始跑」，成因见下面判据
+   *     处的注释）。
    *
    * @returns 无（`void`）。以下情况提前返回、不做任何结算：
    *   - 没有 channelSessionSync；
@@ -11424,7 +11426,21 @@ this.logAssistantModelLabel(
     // 三者叠加 = 会话里只剩开头那条任务提示词，输入框上方的错误条没有任何数据源，
     // 用户看到「任务失败了但啥报错也没有」（2026-09-27 21:04 实机，用户连问三次）。
     const runError = typeof payload.error === 'string' ? payload.error.trim() : '';
-    if (payload.status === 'error' && runError) {
+    // 引擎对「这一轮没跑成」有两种报法（2026-10-13 补第二种）：
+    //   - `status:'error'` + error —— 真失败，照旧走下面这个分支；
+    //   - `status:'skipped'` + error —— **本轮在发起模型调用之前就被放弃了**。
+    //     唯一实证来路是本地模型代理 preflight 失败（run-prepare.ts 返回
+    //     `status: "skipped", error: preflight.reason`）。这一种原先掉进下面的
+    //     completed 分支：界面「已完成」、会话一个字没有、用户看不到任何原因。
+    //     客户机实测（14:56:17 与 15:00:00 两批共 4 个任务）：95ms 秒退 +
+    //     `[CronHistorySync] empty history`，用户连问三次「为啥没结果也没报错」。
+    // 判据用**归类结果**而不是裸 status：skipped 另有正常来路（并发闸门让路、
+    // 批次定时器取消等），一律当失败报会把「按设计跳过」说成故障。
+    const skippedPreflightFailure =
+      payload.status === 'skipped'
+      && runError.length > 0
+      && classifyErrorKey(runError) === CoworkErrorI18nKey.CronModelPreflightSkipped;
+    if ((payload.status === 'error' || skippedPreflightFailure) && runError) {
       // 「引擎自己会补跑」的那类失败先挂起：不置 error 状态、不落错误消息，
       // 让界面上这一轮维持「执行中」= 事实上的「还在自动重试」。用户要的是
       // 「加载过程中不要展示刚才的异常，除非报错停止了」，正常失败仍然照下面

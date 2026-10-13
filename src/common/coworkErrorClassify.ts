@@ -184,6 +184,24 @@ export const CoworkErrorI18nKey = {
    */
   CronRunCancelledByOperator: 'coworkErrorCronRunCancelledByOperator',
   /**
+   * 定时任务**这一轮压根没跑**：引擎在发起模型调用之前，先探活本地模型代理
+   * （`http://127.0.0.1:47880/v1/models`，超时 2.5 秒），探不通就放弃这一轮。
+   *
+   * 引擎给的终态是 `status:"skipped"` **外加**一段完整原因（原文见 ERROR_RULES
+   * 里这条规则），但 markCronSessionFinished 原先只认 `status === 'error'`，
+   * 于是「跳过 + 带原因」掉进 completed 分支 —— 界面上「已完成」、会话里一个字
+   * 都没有。2026-10-13 客户机实证：14:56:17 与 15:00:00 两批共 4 个任务全是这个
+   * 形态（`CronHistorySync empty history`，界面 95ms「已完成」），用户原话
+   * 「发送了好几个都没返回结果啊？这块啥情况」。
+   *
+   * ⚠️ 说「模型服务暂时无响应」而不是「模型服务不可用」：那次探活的失败原因写在
+   * 引擎日志里 —— `timer delayed 12085ms, likely event-loop starvation`
+   * （同一时刻 `lane=cron active=3`，三个定时任务并发），**代理本身是好的**，
+   * 同一份日志里 47880 的 `POST /v1/chat/completions` 全程正常。照「不可用」去
+   * 排查会指错方向；这条错误的成因是并发把事件循环堵住，探活的计时器跟着被推迟。
+   */
+  CronModelPreflightSkipped: 'coworkErrorCronModelPreflightSkipped',
+  /**
    * 引擎「这一跑没有产出任何可见回复」的兜底模板（incomplete turn：
    * `Agent couldn't generate a response.` / `The agent run failed before
    * producing a reply.`）。刻意与 ModelRequestFailed 分开 —— 那条说的是
@@ -380,7 +398,29 @@ const OAUTH_TOKEN_PATTERN = String.raw`(?:oauth|access|refresh|bearer|id)[_ -]?t
 const UNAVAILABLE_NETWORK_CODE_PATTERN = String.raw`(?:ECONNREFUSED|ECONNRESET|ECONNABORTED|ENOTFOUND|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|EAI_AGAIN|UND_ERR_[A-Z_]+)`;
 
 const ERROR_RULES: Array<[RegExp, string]> = [
-  // 引擎的「凭证被熔断」提示。**必须排在本表第一位**（2026-10-10 加）。
+  // 定时任务「这一轮压根没跑」（引擎的本地模型代理 preflight 失败）。
+  //
+  // 引擎原文（客户机 2026-10-13 15:00:00.732 逐字）：
+  //   `This automation uses lobsterai-server/kimi-k2.5 but the local provider
+  //    preflight failed at http://127.0.0.1:47880/v1. The candidate is unavailable
+  //    for this run; OpenClaw will retry its provider preflight on a later
+  //    scheduled run. Last error: Local provider preflight exceeded its configured
+  //    2500ms deadline | request timed out`
+  //
+  // **必须排在本表最前**：这段文本里有 `unavailable`、`timed out`、`Retry` 三族词，
+  // 越靠后的宽规则（限流 / 模型不可用 / 网关无响应）越可能抢答，而它们给的动作全
+  // 不对 —— 这是「本轮跳过、下次调度自动重试」，用户不需要换模型也不需要重发。
+  //
+  // 判据取特征词组而非整句：引擎会改措辞（`Agent cron job uses ...` 是它的旧形），
+  // 两个分支各认一头。`local provider preflight` 是这条错误的固定主语，普通对话里
+  // 不会出现（用户输入、模型回复都不带这种词），不存在抢答真失败的风险。
+  [
+    /local\s+provider\s+preflight|provider\s+preflight\s+failed/i,
+    CoworkErrorI18nKey.CronModelPreflightSkipped,
+  ],
+  // 引擎的「凭证被熔断」提示。**必须排在 billing 宽规则之前**（2026-10-10 加；
+  // 2026-10-13 在表首插入了上面那条 preflight 规则，它不再是第一位，但本条要避开
+  // 的对手没变 —— 下面 billing 规则里的裸词 `billing`）。
   //
   // 现场（诊断包 c4de398a）：`Inline API key for provider "lobsterai-server" is
   // temporarily disabled after a provider auth/billing failure. Retry after about

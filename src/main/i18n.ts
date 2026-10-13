@@ -301,6 +301,18 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // 暂停说的是「任务没了这一轮」，这条说的是「这一轮被取消」，定时任务运行历史
     // 也是两句（scheduledTasksRunCancelled）。这里与那句一字不差。
     coworkErrorCronRunCancelledByOperator: '本次运行已取消。',
+    // 定时任务**这一轮压根没跑**：引擎在发起模型调用之前探活本地模型代理
+    // （47880，2.5 秒超时），探不通就放弃这一轮。2026-10-13 客户机实证 —— 引擎给
+    // 的是 `status:"skipped"` **外加**一段完整原因，而会话侧原先只认
+    // `status === 'error'`，于是「跳过 + 带原因」被静默结算成「已完成」：界面上
+    // 95ms 就显示完成、会话里一个字都没有（CronHistorySync empty history），
+    // 用户连问三次「为啥没返回结果，也没报错」。现在它和其它 cron 失败走同一条
+    // 路径落进会话并点亮错误条（见 openclawRuntimeAdapter 的 markCronSessionFinished）。
+    //
+    // 说「暂时无响应」而不是「不可用」：那次探活的失败原因是引擎进程事件循环被
+    // 饿死（日志 `timer delayed 12085ms, likely event-loop starvation`，同时
+    // `lane=cron active=3`），代理本身是好的。成因是并发，不是模型或账号。
+    coworkErrorCronModelPreflightSkipped: '本轮定时任务未执行：模型服务暂时无响应，将在下一次调度时自动重试。',
     // 引擎连终态事件都没给，客户端补报。两种来路：① 等满追踪窗口（2026-10-12 客户机会话
     // da7f4b16 的 21:35 那轮，应用在跑的中途就停了）；② 进程重启后发现上一个进程遗留的
     // 「执行中」。两种用户看到的都只有一条空白，所以文案直说失败 + 点出常见原因，不能只说
@@ -854,6 +866,14 @@ browserCredentialApprovalHeader: 'Saved login',
     // (scheduledTasksRunCancelledJobPaused).
     coworkErrorCronRunDisabledByOperator: 'The task was paused, so this run was cancelled.',
     coworkErrorCronRunCancelledByOperator: 'This run was cancelled.',
+    // The run never started: the engine probes the local model proxy (47880) before
+    // every scheduled run and drops the run when that probe fails. It reports
+    // `status:"skipped"` **plus** a full reason, but this side used to settle only on
+    // `status === 'error'`, so a skipped run with a reason was reported as completed
+    // with no trace (2026-10-13, customer machine). "Temporarily unresponsive", not
+    // "unavailable": the probe failed because the engine's event loop was starved
+    // (`timer delayed 12085ms`), the proxy itself was fine.
+    coworkErrorCronModelPreflightSkipped: 'This scheduled run did not start: the model service was temporarily unresponsive. It will retry on the next schedule.',
     // The engine never sent a terminal event; the client reports it either once the
     // run tracking window expires or after a restart finds a stale 执行中 left by the
     // previous process. See CoworkErrorI18nKey.CronRunNoResult.

@@ -2327,6 +2327,13 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // 分开（暂停与取消是两句，定时任务运行历史亦然）；文案与详情页的
     // scheduledTasksRunCancelled 一字不差。
     coworkErrorCronRunCancelledByOperator: '本次运行已取消。',
+    // 定时任务这一轮压根没跑：引擎在发起模型调用之前探活本地模型代理，探不通就
+    // 放弃这一轮。2026-10-13 客户机实证，引擎给的是 `status:"skipped"` + 完整原因，
+    // 会话侧原先只认 `status === 'error'`，于是被静默结算成「已完成」——界面上 95ms
+    // 显示完成、会话里一个字都没有。现在与其它 cron 失败同路径落库并点亮错误条。
+    // 与 main/i18n.ts 同 key 一字不差（两侧表没有同步机制，措辞分叉会让
+    // hasNamedCause 判假、错误条不弹）。
+    coworkErrorCronModelPreflightSkipped: '本轮定时任务未执行：模型服务暂时无响应，将在下一次调度时自动重试。',
     // 引擎连终态事件都没给，客户端补报。两种来路：① 等满追踪窗口；② 进程重启后发现上一个
     // 进程遗留的「执行中」（2026-10-12 客户机会话 da7f4b16 的 21:35 那轮属前者）。两种
     // 用户看到的都只有一条空白，所以文案直说失败 + 点出常见原因。⚠️ 与 main 侧一字不差：
@@ -6561,6 +6568,12 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // things (the scheduled-task run history says so too). Matches
     // scheduledTasksRunCancelled.
     coworkErrorCronRunCancelledByOperator: 'This run was cancelled.',
+    // The run never started: the engine probes the local model proxy before every
+    // scheduled run and drops the run when that probe fails. Engine reports
+    // `status:"skipped"` + a full reason; this side used to settle only on
+    // `status === 'error'`, so it showed up as completed with no trace (2026-10-13).
+    // Keep identical to the main-process copy.
+    coworkErrorCronModelPreflightSkipped: 'This scheduled run did not start: the model service was temporarily unresponsive. It will retry on the next schedule.',
     // The engine never sent a terminal event; the client reports it either once the
     // run tracking window expires or after a restart finds a stale 执行中 leftover.
     // Keep identical to the main-process copy.

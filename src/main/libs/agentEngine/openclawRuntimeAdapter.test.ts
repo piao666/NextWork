@@ -7466,6 +7466,73 @@ test('cron finished: a job the operator disabled is reported like any other fail
   expect(adapter.activeTurns.has(session.id)).toBe(false);
 });
 
+// 引擎对「这一轮压根没跑」报的是 `status:"skipped"` **加上**一段完整原因（唯一实证
+// 来路是本地模型代理 preflight 失败，见 openclaw/src/cron/isolated-agent/run-prepare.ts）。
+// 这一种原先只满足 `status === 'error'` 才进失败分支，于是掉进 completed —— 界面
+// 「已完成」、会话一个字没有。2026-10-13 客户机实证：14:56:17 与 15:00:00 两批共
+// 4 个任务全是 95ms 秒退 + `[CronHistorySync] empty history`，用户连问三次
+// 「为啥没返回结果，也没报错」。现在它与其它 cron 失败走同一条路径落库。
+test('cron finished: a preflight-skipped run surfaces its reason instead of settling silently', () => {
+  const { session, store } = createReconcileStore([], { sessionId: 'cron-session-skipped' });
+  session.status = 'running';
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.on('error', vi.fn());
+  adapter.channelSessionSync = {
+    findExistingCronSessionId: vi.fn(() => null),
+    resolveOrCreateCronSession: vi.fn(() => session.id),
+  } as never;
+
+  adapter.handleGatewayEvent({
+    event: 'cron',
+    payload: {
+      action: 'finished',
+      status: 'skipped',
+      error:
+        '[cron:job-3] This automation uses lobsterai-server/kimi-k2.5 but the local '
+        + 'provider preflight failed at http://127.0.0.1:47880/v1. The candidate is '
+        + 'unavailable for this run; OpenClaw will retry its provider preflight on a '
+        + 'later scheduled run. Last error: Local provider preflight exceeded its '
+        + 'configured 2500ms deadline | request timed out',
+      jobId: 'job-3',
+      job: { id: 'job-3', sessionTarget: 'isolated', agentId: 'main' },
+    },
+  });
+
+  const systemMessages = session.messages.filter((message) => message.type === 'system');
+  expect(systemMessages).toHaveLength(1);
+  expect(systemMessages[0].content).toBe(
+    '本轮定时任务未执行：模型服务暂时无响应，将在下一次调度时自动重试。',
+  );
+  expect(session.status).toBe('error');
+});
+
+// 反证：`skipped` 的正常来路不能被这条改动连坐。引擎在并发闸门让路、批次定时器
+// 取消时同样发 `status:"skipped"`，带的是内部英文（`cron reservation released
+// before completion` 之类）—— 那是「按设计跳过」，报成故障会让错误条乱弹。
+test('cron finished: an ordinary skipped run without a preflight reason still settles as completed', () => {
+  const { session, store } = createReconcileStore([], { sessionId: 'cron-session-skip-2' });
+  session.status = 'running';
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  adapter.channelSessionSync = {
+    findExistingCronSessionId: vi.fn(() => null),
+    resolveOrCreateCronSession: vi.fn(() => session.id),
+  } as never;
+
+  adapter.handleGatewayEvent({
+    event: 'cron',
+    payload: {
+      action: 'finished',
+      status: 'skipped',
+      error: 'cron reservation released before completion',
+      jobId: 'job-4',
+      job: { id: 'job-4', sessionTarget: 'isolated', agentId: 'main' },
+    },
+  });
+
+  expect(session.messages.filter((message) => message.type === 'system')).toHaveLength(0);
+  expect(session.status).toBe('completed');
+});
+
 // 同一事件的两条出口都得能把这一轮的 turn 收掉 —— 不然它的 client-side timeout
 // watchdog 会原地等满 3600s + 30s 后补一条假的「任务超时」。现场就是这条：
 // 15:45:42 停用中止了 run，16:46:01 watchdog 补刀落进 messages.jsonl seq=443。
