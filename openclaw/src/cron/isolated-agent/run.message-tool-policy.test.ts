@@ -1722,7 +1722,7 @@ describe("runCronIsolatedAgentTurn delivery instruction", () => {
     expect(runEmbeddedAgentMock).toHaveBeenCalledTimes(1);
     const prompt = expectEmbeddedRunPrompt();
     const unattendedPreamble =
-      "这是一次无人值守的定时任务运行。没有人在场澄清或确认，请用现有信息把任务完成。你的最终回复就是交付物——不是计划、不是确认收到、也不是请求指示。如果没有需要做的事，就只回复 NO_REPLY。如果有环节失败，请如实说明失败的是什么、你尝试过什么——重试与失败告警由调度器负责。 当任务自身的指令与本说明冲突时，以任务自身的指令为准（任务明确要求的提问或计划本身就是有效的交付物）。如果这个任务已经不再需要，请在你的工具允许的情况下删除它。";
+      "这是一次无人值守的定时任务运行。没有人在场澄清或确认，请用现有信息把任务完成。你的最终回复就是交付物——不是计划、不是确认收到、也不是请求指示。如果没有需要做的事，就只回复 NO_REPLY。如果有环节失败，请如实说明失败的是什么、你尝试过什么——重试与失败告警由调度器负责。 当任务自身的指令与本说明冲突时，以任务自身的指令为准（任务明确要求的提问或计划本身就是有效的交付物）。本次运行只负责把任务做完并把结果写进最终回复：除非任务正文明确要求，不要把结果写成文件；也不要创建或修改定时任务——只有这个任务自己已经不再需要时，才可以把它删除。\n\n本次运行的结果由调度器投递：你收尾之后，调度器会把你的最终回复原样送到任务配置的消息渠道，所以你不需要自己调用任何外发工具（不要调用 message、conversations、sessions_send，也不要用钉钉发送类工具）。最终回复的正文就是要送给对方的内容本身——不要附加任何发送回执或状态说明：「消息已成功发送」「已推送」「收件人」「消息内容」「发送状态」「发送者」「AI标识」这类字段一律不写。";
     expect(prompt).toContain(unattendedPreamble);
     expect(prompt).not.toContain("Use the message tool");
     expect(prompt).toContain("Your response will be delivered automatically");
@@ -1899,8 +1899,11 @@ describe("runCronIsolatedAgentTurn delivery instruction", () => {
       }
       const prompt = expectEmbeddedRunPrompt(messageToolAvailable);
       expect(prompt).toContain(
-        "如果这个任务已经不再需要，请在你的工具允许的情况下删除它。",
+        "只有这个任务自己已经不再需要时，才可以把它删除。",
       );
+      // announce 运行的结果由调度器投递，模型不应再自行外发、也不该写发送回执。
+      expect(prompt).toContain("本次运行的结果由调度器投递");
+      expect(prompt).toContain("「消息已成功发送」");
       expect(prompt).not.toContain("automations tool");
       expect(prompt).toMatch(/write only the exact user-facing message to send/i);
       expect(prompt).toMatch(

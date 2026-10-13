@@ -39,6 +39,7 @@ const RETAINED_PATCHES = [
   'openclaw-cron-notification-best-effort.patch',
   'openclaw-cron-on-demand-skill-filter.patch',
   'openclaw-cron-preparation-failure-state.patch',
+  'openclaw-cron-recent-run-no-restate.patch',
   'openclaw-cron-skip-missed-jobs.patch',
   'openclaw-cron-unattended-preamble-zh.patch',
   'openclaw-device-identity-preservation.patch',
