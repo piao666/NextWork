@@ -542,6 +542,12 @@ const AssistantTurnBlock: React.FC<{
   suppressedMessageIds?: ReadonlySet<string> | null;
   /** 这轮的失败已由错误条接管时，底部的「任务执行失败」行不再重复占位。 */
   suppressFailureActivity?: boolean;
+  /**
+   * 这轮失败之后又被跑起来了（定时任务的兜底换模型重跑）。底部状态行由
+   * 「任务执行失败」换成进行中的「正在重试」，判据与来路见 RuntimeActivityTimeline
+   * 的 retrying。
+   */
+  retryingActivity?: boolean;
 }> = ({
   turn,
   artifacts,
@@ -565,6 +571,7 @@ const AssistantTurnBlock: React.FC<{
   completedGoal,
   suppressedMessageIds = null,
   suppressFailureActivity = false,
+  retryingActivity = false,
 }) => {
   const [artifactCardsExpanded, setArtifactCardsExpanded] = useState(false);
   // 过程区（思考过程 + 工具调用）收起状态：流式中恒展开，跑完自动收起一次。
@@ -1264,6 +1271,7 @@ const AssistantTurnBlock: React.FC<{
                 messages={activityMessages}
                 subagents={subagents}
                 suppressFailure={suppressFailureActivity || turnHasQuotaExhaustion}
+                retrying={retryingActivity}
               />
             ) : enginePreparing ? (
               <EnginePreparingPanel />

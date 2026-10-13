@@ -6,6 +6,7 @@ import {
 } from '../../../shared/cowork/constants';
 import { i18nService } from '../../services/i18n';
 import type { CoworkMessage, SubagentSessionSummary } from '../../types/cowork';
+import LoadingIcon from '../icons/LoadingIcon';
 import {
   getActivityStageStatusText,
   getStreamingActivityStatusText,
@@ -45,11 +46,26 @@ const RuntimeActivityTimeline: React.FC<{
    * 时照常显示，免得失败彻底没痕迹。
    */
   suppressFailure?: boolean;
+  /**
+   * 这一轮**失败之后又被跑起来了**：定时任务撞错（模型不可用 / 上游 403）时，
+   * 主进程会换一个模型把任务重新跑一遍（见 main.ts 的 handleCronModelUnavailableFailure），
+   * 引擎随即广播新一轮的 cron started —— 会话回到「执行中」，可活动时间线还停在
+   * 上一条 Failed 上（定时任务的轮次不走 cowork 的活动事件通道，`setActivity` 的
+   * 「上一轮已终态」守卫也不会放新条目进来）。
+   *
+   * 不认这个信号的话，重试那几分钟里用户看到的是「明明在加载、底下却写着
+   * 任务执行失败」，以为又挂了一次（2026-10-13 用户实证截图：定时任务「娱乐新闻」
+   * 失败后自动换模型重跑，底部一直挂着 ⊗ 任务执行失败）。
+   *
+   * 判据由调用方算（会话处于 running + 本方时间线末条是 Failed），组件只负责呈现。
+   */
+  retrying?: boolean;
 }> = ({
   entries,
   messages,
   subagents = [],
   suppressFailure = false,
+  retrying = false,
 }) => {
   const [showLongWaitHint, setShowLongWaitHint] = useState(false);
   const latestEntry = entries[entries.length - 1];
@@ -103,6 +119,12 @@ const RuntimeActivityTimeline: React.FC<{
   const failedSubagents = subagents.filter(subagent => (
     subagent.status === 'error' && subagent.createdAt >= runStartedAt
   ));
+  // 「失败之后又被跑起来了」：终态是 Failed，但会话在跑（见 retrying 的说明）。
+  // 只认这一种组合 —— 末条不是 Failed 时这一轮本来就有自己的进行中/已完成状态，
+  // 不由这里改写。
+  const isRetrying = retrying
+    && latestEntry.stage === CoworkActivityStage.Failed
+    && runningSubagents.length === 0;
   const statusText = runningSubagents.length > 0
     ? i18nService.t(
         runningSubagents.length === 1
@@ -111,12 +133,17 @@ const RuntimeActivityTimeline: React.FC<{
       ).replace('{count}', String(runningSubagents.length))
     : failedSubagents.length > 0 && !isFinished
       ? i18nService.t('coworkActivitySubagentFailedContinuing')
-      : isFinished
-        ? getActivityStageStatusText(latestEntry.stage) ?? ''
-        : getStreamingActivityStatusText(messages, false, showLongWaitHint, latestEntry.stage);
-  const isFailed = latestEntry.stage === CoworkActivityStage.Failed && runningSubagents.length === 0;
+      : isRetrying
+        ? i18nService.t('coworkActivityRetrying')
+        : isFinished
+          ? getActivityStageStatusText(latestEntry.stage) ?? ''
+          : getStreamingActivityStatusText(messages, false, showLongWaitHint, latestEntry.stage);
+  const isFailed = !isRetrying
+    && latestEntry.stage === CoworkActivityStage.Failed
+    && runningSubagents.length === 0;
   const isCompleted = latestEntry.stage === CoworkActivityStage.Completed;
-  const isActive = !isFinished || runningSubagents.length > 0;
+  // 重试也是「进行中」：这行该照进行中的规矩来 —— 贴着视口底部，并对读屏播报。
+  const isActive = !isFinished || runningSubagents.length > 0 || isRetrying;
 
   return (
     <div
@@ -133,6 +160,10 @@ const RuntimeActivityTimeline: React.FC<{
           style={{ lineHeight: 1 }}
           aria-hidden="true"
         />
+      ) : isRetrying ? (
+        // 失败之后又在跑的这段窗口：换成转圈，别让「加载中」和红叉同时挂在
+        // 屏幕上（用户 2026-10-13 的原话：「不然加载中显示报错，以为出错了」）。
+        <LoadingIcon className="h-4 w-4 shrink-0 animate-spin text-secondary" aria-hidden="true" />
       ) : isActive ? (
         // 进行中的蓝点已隐藏，原实现留档备查。
         // <span className="activity-indicator-dot ml-1 h-2 w-2 shrink-0 rounded-full bg-primary" aria-hidden="true" />

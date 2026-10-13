@@ -1490,6 +1490,25 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   // delegated subagent is still working. Keep the UI active until that child
   // reaches a terminal state, without changing the persisted parent status.
   const isSessionBusy = isStreaming || isContextMaintenance || hasRunningSubagents;
+  /**
+   * 这一轮的失败**正在被重跑**（定时任务的兜底换模型重跑）。
+   *
+   * 定时任务撞上模型不可用 / 上游 403 时，主进程会换一个模型把任务重新跑一遍
+   * （main.ts 的 handleCronModelUnavailableFailure），引擎随即广播新一轮的
+   * cron started —— 会话回到「执行中」，可活动时间线还停在上一条 Failed 上
+   *（定时任务的轮次不走 cowork 的活动事件通道，coworkSlice 的 setActivity 又有
+   * 「上一轮已终态」守卫）。不认这个窗口，用户看到的就是「明明在加载、底下却写着
+   * 任务执行失败」，以为又挂了一次（2026-10-13 用户实证）。
+   *
+   * 两个判据都由权威来源给出，不靠猜：
+   *   - 会话 running：引擎 cron started 事件推来的状态（openclawRuntimeAdapter 的
+   *     markCronSessionRunning），不是「看起来像在跑」；
+   *   - 活动时间线末条是 Failed：本会话最近一次的终态。
+   * 重试跑完（成功或再失败）会话都会离开 running，这条自然失效；成功后正文落下来，
+   * 失败行本来就由 RuntimeActivityTimeline 的 hasAssistantOutput 收掉。
+   */
+  const isTurnRetrying = currentSession?.status === CoworkSessionStatusValue.Running
+    && currentActivityTimeline[currentActivityTimeline.length - 1]?.stage === CoworkActivityStage.Failed;
   const detailRootRef = useRef<HTMLDivElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const promptInputRef = useRef<CoworkPromptInputRef>(null);
@@ -6145,6 +6164,7 @@ if (isAgentBrowserPreviewTabOpen) {
                 onDeployLocalService={handleDeployLocalServiceArtifact}
                 suppressedMessageIds={suppressedErrorIds}
                 suppressFailureActivity={Boolean(activeError)}
+                retryingActivity={isLastTurn && isTurnRetrying}
                 onOpenHtmlFile={handleOpenHtmlFileInBrowser}
                 onForkMessage={remoteManaged ? undefined : handleForkMessage}
                 renderToolGroupFooter={(group) => {

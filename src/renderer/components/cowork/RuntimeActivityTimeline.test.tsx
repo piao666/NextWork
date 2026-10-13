@@ -103,3 +103,66 @@ test('maps running subagents to the bottom execution status', () => {
   expect(html).not.toContain('任务已完成');
   expect(html).not.toContain('tabular-nums');
 });
+
+test('shows a retrying status instead of the failure row while a failed run is being re-run', () => {
+  const entries: CoworkActivityTimelineEntry[] = [{
+    sessionId: 'session-1',
+    runId: 'run-1',
+    stage: CoworkActivityStage.Failed,
+    timestamp: Date.now() - 10_000,
+  }];
+
+  const html = renderToStaticMarkup(React.createElement(RuntimeActivityTimeline, {
+    entries,
+    messages: [],
+    retrying: true,
+  }));
+
+  // 用户在重试窗口里看到的必须是「正在重试」，不能还是那条 ⊗ 任务执行失败
+  //（2026-10-13 用户实证：加载中显示报错，以为又出错了）。
+  expect(html).toContain('正在重试…');
+  expect(html).not.toContain('任务执行失败');
+  expect(html).not.toContain('icon-ico_error');
+  expect(html).toContain('animate-spin');
+  // 重试也是进行中：这行照进行中的规矩贴住视口底部。
+  expect(html).toContain('sticky bottom-0');
+  expect(html).toContain('role="status"');
+});
+
+test('keeps the failure row when nothing is being re-run', () => {
+  const entries: CoworkActivityTimelineEntry[] = [{
+    sessionId: 'session-1',
+    runId: 'run-1',
+    stage: CoworkActivityStage.Failed,
+    timestamp: Date.now() - 10_000,
+  }];
+
+  const html = renderToStaticMarkup(React.createElement(RuntimeActivityTimeline, {
+    entries,
+    messages: [],
+  }));
+
+  expect(html).toContain('任务执行失败');
+  expect(html).toContain('icon-ico_error');
+  expect(html).not.toContain('正在重试…');
+  expect(html).not.toContain('animate-spin');
+});
+
+test('ignores the retrying flag once the timeline is no longer on a failure', () => {
+  const entries: CoworkActivityTimelineEntry[] = [{
+    sessionId: 'session-1',
+    runId: 'run-1',
+    stage: CoworkActivityStage.WaitingForModel,
+    timestamp: Date.now() - 1_000,
+  }];
+
+  const html = renderToStaticMarkup(React.createElement(RuntimeActivityTimeline, {
+    entries,
+    messages: [],
+    retrying: true,
+  }));
+
+  // 末条是进行中的阶段时，这一轮本来就有自己的状态，不由重试标记改写。
+  expect(html).toContain('正在等待模型响应');
+  expect(html).not.toContain('正在重试…');
+});
