@@ -5873,11 +5873,46 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    * Called before the OpenClaw gateway process is restarted so that the old
    * client's async `onClose` handler cannot interfere with a subsequently
    * created client.
+   *
+   * 收尾不能指望 onClose：本方法先让 stopGatewayClient 置位
+   * `gatewayStoppingIntentionally`，onClose 一进来就撞在守卫上 return
+   * （见「gateway WS disconnected」那条路径的开头）。那里注释写的
+   * "the caller is already handling cleanup" 对硬重启并不成立——
+   * syncOpenClawConfig 断开之后直接 restartGateway，SIGTERM 掉的是整个引擎
+   * 进程，在跑的 run 既收不到终局、activeTurns 也不清，会话就一直停在 running，
+   * 直到 1 小时看门狗（CLIENT_TIMEOUT_GRACE_MS + agentTimeoutSeconds）才醒。
+   * 2026-10-14 实录：钉钉 MCP 配置变更撞上 deferred 的 5 分钟硬超时，
+   * 数字员工会话转了 64 分钟。
+   *
+   * 只挂在这里、不挂 stopGatewayClient：reconnectGateway（换连接、引擎进程还活着）
+   * 走的是 stopGatewayClient，不该被误杀 turn。
    */
   disconnectGatewayClient(): void {
     console.log('[ChannelSync] disconnectGatewayClient: explicitly tearing down gateway client');
+    this.settleActiveTurnsForGatewayStop('OpenClaw gateway client disconnected');
     this.gatewayReconnectSuppressed = true;
     this.stopGatewayClient();
+  }
+
+  /**
+   * 停网关前把仍在跑的 turn 结算掉，动作与 onClose 里那段完全同构
+   * （置 error → 发 error 事件 → cleanupSessionTurn → reject 未决 promise），
+   * 保证引擎进程消失后 UI 不会永远停在 running。
+   */
+  private settleActiveTurnsForGatewayStop(reason: string): void {
+    const activeSessionIds = Array.from(this.activeTurns.keys());
+    if (activeSessionIds.length === 0) return;
+    console.warn(
+      `[OpenClawRuntime] gateway teardown with ${activeSessionIds.length} active turn(s) — `
+      + 'finalizing them so the UI does not stay stuck on running.',
+    );
+    const error = new Error(reason);
+    activeSessionIds.forEach((sessionId) => {
+      this.store.updateSession(sessionId, { status: 'error' });
+      this.emit('error', sessionId, error.message);
+      this.cleanupSessionTurn(sessionId);
+      this.rejectTurn(sessionId, error);
+    });
   }
 
 
@@ -9043,13 +9078,9 @@ this.logAssistantModelLabel(
             ? (reason || 'gateway closed (1009):')
             : (reason || 'OpenClaw gateway client disconnected');
         const disconnectedError = new Error(disconnectedMessage);
-        const activeSessionIds = Array.from(this.activeTurns.keys());
-        activeSessionIds.forEach((sessionId) => {
-          this.store.updateSession(sessionId, { status: 'error' });
-          this.emit('error', sessionId, disconnectedError.message);
-          this.cleanupSessionTurn(sessionId);
-          this.rejectTurn(sessionId, disconnectedError);
-        });
+        // 与主动断连（disconnectGatewayClient）共用同一份收尾，免得两条路径
+        // 各自演化、下次只有一条被修到。语义差异只在「谁来触发」。
+        this.settleActiveTurnsForGatewayStop(disconnectedMessage);
         this.stopGatewayClient();
         this.gatewayReadyPromise = Promise.reject(disconnectedError);
         this.gatewayReadyPromise.catch(() => {
