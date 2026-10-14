@@ -46,7 +46,9 @@ describe('isAutoFailoverEligibleError 可切换错误判定', () => {
     expect(isAutoFailoverEligibleError({ failoverReason: 'billing' })).toBe(false);
   });
 
-  test('timeout → 不切（引擎 watchdog 自有恢复，切了会抖）', () => {
+  // 断言的是「不切模型」，不是「不用兜」——同模型重试由 coworkTurnRecovery 负责，
+  // 而引擎侧那条 idle 重试在长工具链后的收尾超时里不触发（见 coworkAutoFailover 文件头）。
+  test('timeout → 不切（换模型只会抖；不指望引擎替我们兜）', () => {
     expect(isAutoFailoverEligibleError({ failoverReason: 'timeout' })).toBe(false);
   });
 

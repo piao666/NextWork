@@ -10,9 +10,19 @@
  *   (model disabled/removed server-side — the "后端把模型关了" case).
  * - NOT switchable: auth / billing (account problems follow the account,
  *   not the model), 400-class parameter errors (a different model mostly
- *   fails the same way), and timeouts (the engine watchdog already owns
- *   timeout recovery; most timeouts are network, not model, and switching
- *   would just thrash candidates).
+ *   fails the same way), and timeouts (most timeouts are network or context
+ *   size, not model, and switching would just thrash candidates).
+ *
+ *   "Not switchable" does NOT mean the engine recovers timeouts for us
+ *   (corrected 2026-10-14 after the production "模型响应超时" report). The
+ *   engine's own same-model idle retry (`MAX_SAME_MODEL_IDLE_TIMEOUT_RETRIES
+ *   = 1`) additionally requires `canRestartForLiveSwitch` — zero tool calls
+ *   and zero assistant text **within the current attempt** — so the common
+ *   shape (a long tool chain, then silence while the model writes the
+ *   answer) never reaches it. And the `models.providers.<id>.timeoutSeconds`
+ *   ceiling that would lift the 120s cloud default only exists from engine
+ *   2026.8.1 on. App-side same-model retries are therefore the only backstop
+ *   we control; see coworkTurnRecovery.ts.
  * - Candidates are DOMESTIC ONLY (0914 review #1 red line: auto mode never
  *   routes to overseas models). Ordered chains measured from the 0911/0914
  *   probes (docs/复杂度路由/问题统计与处置台账.md §三) plus the 2026-09-17

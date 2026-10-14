@@ -1,5 +1,5 @@
 import { ApiFormat, ProviderName } from '@shared/providers';
-import { expect, test } from 'vitest';
+import { afterEach, describe, expect, test, vi } from 'vitest';
 
 import {
   defaultConfig,
@@ -130,4 +130,46 @@ test('defaultConfig leaves agent shortcuts unset', () => {
   expect(defaultConfig.shortcuts?.[ShortcutAction.OpenAgentTask7]).toBe('');
   expect(defaultConfig.shortcuts?.[ShortcutAction.OpenAgentTask8]).toBe('');
   expect(defaultConfig.shortcuts?.[ShortcutAction.OpenAgentTask9]).toBe('');
+});
+
+/**
+ * 默认 testMode 也听主进程注入的身份（config.ts 的 resolveDefaultTestMode）。
+ * 它只在「持久化配置读不到 / 读晚了」时才轮到，所以判错是静默的 ——
+ * 2026-10-13 那条链路（test 包打生产域名 → 401 → 强制登出 → 定时任务没凭证）
+ * 的起点就在这儿。`defaultConfig` 在模块加载时求值，每个用例都要重新 import。
+ */
+describe('defaultConfig.app.testMode 跟随注入的环境身份', () => {
+  const setInjectedAppProfile = (appProfile: string | undefined): void => {
+    // `globalThis.window` 的真实类型是 `Window & typeof globalThis`（其 electron 是完整
+    // 的 IElectronAPI），这里只需要能塞一个 appProfile 进去，用 unknown 中转。
+    const global = globalThis as unknown as { window?: { electron?: Record<string, unknown> } };
+    global.window = global.window ?? {};
+    if (appProfile === undefined) {
+      delete global.window.electron;
+      return;
+    }
+    global.window.electron = { ...global.window.electron, appProfile };
+  };
+
+  const loadDefaultTestMode = async (injectedAppProfile: string | undefined) => {
+    setInjectedAppProfile(injectedAppProfile);
+    vi.resetModules();
+    const module = await import('./config');
+    return module.defaultConfig.app.testMode;
+  };
+
+  afterEach(() => {
+    vi.resetModules();
+    setInjectedAppProfile(undefined);
+  });
+
+  test('注入 test 身份 → 默认 testMode 为 true', async () => {
+    delete process.env.NEXTWORK_API_ENV;
+    expect(await loadDefaultTestMode('test')).toBe(true);
+  });
+
+  test('注入 prod 身份 → 默认 testMode 为 false', async () => {
+    delete process.env.NEXTWORK_API_ENV;
+    expect(await loadDefaultTestMode('prod')).toBe(false);
+  });
 });

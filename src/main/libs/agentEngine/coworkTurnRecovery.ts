@@ -294,9 +294,15 @@ export type TurnRetryPlanInput = TurnRetryEligibilityInput & {
   /** 本会话累计的自动重发步数（同模型重试与换模型都算一步）。 */
   totalStepsUsed: number;
   /**
-   * 该形态允不允许换模型。缺省 true；timeout 一类传 false（引擎 watchdog 自有
-   * 恢复，同模型可以重试，但换模型只会抖 —— 见 coworkAutoFailover 文件头
-   * 的「NOT switchable: … timeouts」，那条纪律没动）。
+   * 该形态允不允许换模型。缺省 true；timeout 一类传 false（换模型只会抖 ——
+   * 见 coworkAutoFailover 文件头的「NOT switchable: … timeouts」，那条纪律没动）。
+   *
+   * **别把这句读成「超时不用管」**（2026-10-14 线上「模型响应超时」复盘改）：
+   * `switchAllowed: false` 只在**预算用尽后的 switch 分支**生效 —— timeout 形态照样
+   * 会先在本模型上重试满 3 次，用尽才落到 `give-up reason=switch-not-allowed`。
+   * 引擎侧那条同模型 idle 重试（`MAX_SAME_MODEL_IDLE_TIMEOUT_RETRIES = 1`）另有
+   * `canRestartForLiveSwitch` 门槛 —— 要求本次 attempt 零工具调用、零文本输出 ——
+   * 长工具链跑完再收尾超时的形态**不满足**，指望不上它。
    */
   switchAllowed?: boolean;
   /** 空响应：直接换模型，不走同模型重试（D5）。 */

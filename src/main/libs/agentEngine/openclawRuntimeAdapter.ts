@@ -1251,6 +1251,19 @@ type ActiveTurn = {
    * 「执行中」扫光上；用户点停止或新 turn 顶掉时由 cleanupSessionTurn 清掉它。
    */
   turnRecoveryTimer?: ReturnType<typeof setTimeout>;
+  /**
+   * 本次失败的自愈**已经排定**（立即重驱或延迟重驱），后续同一次失败的终态出口
+   * 必须原样接管、不能再扣一次预算。
+   *
+   * 为什么会有后续出口：同一次 run 失败会从两条终态各来一遍 —— 引擎先发
+   * `agent lifecycle phase=error` 再发 `chat state=error`，两次都进
+   * maybeAutoRetryTurn，中间只隔几十毫秒。实测（2026-10-14 真机注入 500）第二遍
+   * 打出的还是同一句 `model retry 1/3`，但步数被记成 `session step 2/6`；三次重试
+   * 因此吃满 6 步预算，**第 4 次该换模型时直接 total-budget 停**，换模型永远轮不到。
+   * 另外第二遍还会把第一遍的延迟定时器重新计一遍（scheduleTurnRecoveryReDrive 里
+   * 先 clearTimeout 再设新的），等待时间也跟着被拉长。
+   */
+  turnRecoveryInFlight?: boolean;
   /** Timestamp when this turn was created (for abort diagnostics). */
   startedAtMs: number;
   firstResponseTiming: FirstResponseTiming;
@@ -15589,6 +15602,10 @@ this.logAssistantModelLabel(
       errorMetadata?: OpenClawSafeRuntimeErrorMetadata | null;
     },
   ): boolean {
+    // 同一次失败的第二条终态出口（字段注释里有实测经过）：第一遍已经把自愈排定，
+    // 这里原样接管 —— 返回 true 让调用点别再走终态，且**不再扣预算、不再排定时器**。
+    if (turn.turnRecoveryInFlight) return true;
+
     // 两个既有回退开关各管一半：COWORK_TURN_RECOVERY=0 关「同模型重试」，
     // COWORK_AUTO_FAILOVER=0 关「换模型」。
     const retryEnabled = isTurnRecoveryEnabled();
@@ -15630,8 +15647,10 @@ this.logAssistantModelLabel(
       failure,
       sameModelAttempts: turn.turnRetrySameModelAttempts ?? 0,
       totalStepsUsed: this.turnRecoveryStepCounters.get(sessionId) ?? 0,
-      // timeout 一类不换模型：引擎 watchdog 自有恢复，切了只会抖（coworkAutoFailover
-      // 文件头的「NOT switchable: … timeouts」）。同模型重试不受这条影响。
+      // timeout 一类不换模型：切了只会抖（coworkAutoFailover 文件头的
+      // 「NOT switchable: … timeouts」）。**这只关掉「换模型」那一半** ——
+      // 同模型重试照走，别读成「超时不用兜」（引擎那条同模型 idle 重试有
+      // canRestartForLiveSwitch 门槛，长工具链后的收尾超时不满足）。
       switchAllowed: !this.isEngineWatchdogOwnedTimeout(input.errorMessage),
       emptyResponse: input.emptyResponse === true,
     });
@@ -15662,7 +15681,15 @@ this.logAssistantModelLabel(
   }
 
   /**
-   * 该错误文本是不是「模型响应超时」那一类 —— 引擎 watchdog 自己会恢复它。
+   * 该错误文本是不是「模型响应超时」那一类（引擎的 stream idle watchdog 掐的）。
+   *
+   * 名字里的 "engine-owned" 只表示**换模型对这类错误没意义**（切了只会抖），
+   * **不表示引擎替我们兜了**（2026-10-14 复盘改）：引擎侧的同模型 idle 重试有
+   * `canRestartForLiveSwitch` 门槛 —— 要求本次 attempt 零工具调用、零文本输出 ——
+   * 长工具链跑完再收尾超时的形态不满足；而抬升它的
+   * `models.providers.<id>.timeoutSeconds` 链路要 2026.8.1 起才有，老引擎一律 120s。
+   * 所以本函数只用来关掉「换模型」这一半，同模型重试照走。
+   *
    * 文本判据与 isProviderRuntimeFailureChatError 的兜底那一条完全相同（同一条规则表）。
    */
   private isEngineWatchdogOwnedTimeout(errorMessage: string | null | undefined): boolean {
@@ -15769,9 +15796,13 @@ this.logAssistantModelLabel(
     plan: { attempt: number; maxAttempts: number; delayMs: number },
     input: { errorMessage?: string | null; stopReason?: string | null },
   ): boolean {
+    // 预算在这一步**只读不写**：真正扣费落在 performTurnRecoveryReDrive。写在这里会有
+    // 两处错 —— ①同一次失败的第二条终态出口会再扣一次（turnRecoveryInFlight 那段注释
+    // 里那笔账就是这么错的）；②延迟重驱的定时器可能因为用户点停止/新 turn 顶掉而不执行，
+    // 那种情况一步都没发出去，不该白扣。
     const usedSteps = this.turnRecoveryStepCounters.get(sessionId) ?? 0;
     const maxSteps = resolveTurnRecoveryMaxSteps();
-    this.turnRecoveryStepCounters.set(sessionId, usedSteps + 1);
+    turn.turnRecoveryInFlight = true;
     const recoveryPrompt = buildTurnRecoveryPrompt(resendPayload.prompt);
     console.warn(
       `[CoworkTurnRecovery] session=${sessionId} turn failed `
@@ -15814,6 +15845,12 @@ this.logAssistantModelLabel(
     options: RunTurnOptions,
     sameModelAttempt: number,
   ): void {
+    // 到这里才是「一步真的发出去了」：扣费收口在唯一的重发出口上，与
+    // reDriveFailedTurnOnSameModel 那段注释配套（预算只读→只在这里写）。
+    this.turnRecoveryStepCounters.set(
+      sessionId,
+      (this.turnRecoveryStepCounters.get(sessionId) ?? 0) + 1,
+    );
     this.cleanupSessionTurn(sessionId);
     this.resolveTurn(sessionId);
     // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。

@@ -14108,7 +14108,14 @@ if (sessionAgentId !== 'main') {
       });
       // 环境证据与会话无关（整机一份），但正是它解释得了「会话里只有一句
       // 凭证同步失败」的那类故障 —— 见 environment.ts 的文件头注释。
-      const environment = collectEnvironmentEvidence();
+      // 引擎根目录与 config 路径由 engineManager 解析（它已经处理了 packaged 的
+      // resources/cfmind、dev 的 vendor 软链，以及 Win32 命名空间路径的拒收），
+      // 这里不另起一套；拿不到就如实写进包，不阻断导出。
+      const engineManager = getOpenClawEngineManager();
+      const environment = collectEnvironmentEvidence({
+        runtimeRoot: engineManager.getRuntimeRoot(),
+        configPath: engineManager.getConfigPath(),
+      });
       return {
         entries: [...engine.entries, ...appSide.entries, ...environment.entries],
         sections: [...engine.sections, ...appSide.sections, ...environment.sections],
