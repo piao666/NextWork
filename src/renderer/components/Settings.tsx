@@ -1,4 +1,5 @@
 import { ArchiveBoxIcon, ArrowPathIcon, ArrowPathRoundedSquareIcon, ChatBubbleLeftIcon, CpuChipIcon, CubeIcon, EnvelopeIcon, ExclamationTriangleIcon, GlobeAltIcon, InformationCircleIcon, MagnifyingGlassIcon, SignalIcon, SunIcon, TrashIcon, WrenchScrewdriverIcon, XMarkIcon } from '@heroicons/react/24/outline';
+import { replaceOpenClawBrandText } from '@shared/branding/openClawBrandText';
 import React, { useCallback,useEffect, useMemo, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 
@@ -17,7 +18,6 @@ import {
   TaskCompletionNotificationMode,
 } from '../../shared/notifications/constants';
 import { OpenClawGatewayRepairErrorCode } from '../../shared/openclawEngine/constants';
-import { replaceOpenClawBrandText } from '@shared/branding/openClawBrandText';
 import {
   applyModelRuntimeProfileMetadata,
   findKimiK3ReservedCustomParamKeys,
@@ -951,6 +951,7 @@ export type SettingsOpenOptions = {
 
 interface SettingsProps extends SettingsOpenOptions {
   onClose: () => void;
+  onShowAccountSecurity?: () => void;
   onStartAiSkin?: (text: string, kitId: string) => void;
   initialTabRequestId?: number;
   onUpdateFound?: (info: AppUpdateInfo) => void;
@@ -1385,6 +1386,7 @@ const SettingsNumberInputRow: React.FC<{
 
 const Settings: React.FC<SettingsProps> = ({
   onClose,
+  onShowAccountSecurity,
   onStartAiSkin,
   initialTab,
   initialTabRequestId,
@@ -4715,6 +4717,26 @@ const Settings: React.FC<SettingsProps> = ({
                 />
               </SettingsRow>
             </SettingsGroup>
+
+            {onShowAccountSecurity && (
+              <SettingsGroup title={i18nService.t('enterpriseAuthAccountSecurity')}>
+                <SettingsRow>
+                  <div className="flex items-center justify-between gap-4">
+                    <div className="min-w-0 flex-1">
+                      <h4 className="text-sm font-medium text-foreground">{i18nService.t('enterpriseAuthPasswordTitle')}</h4>
+                      <p className="mt-1 text-sm text-secondary">{i18nService.t('enterpriseAuthPasswordRules')}</p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={onShowAccountSecurity}
+                      className="shrink-0 rounded-lg border border-border px-3 py-1.5 text-sm font-medium text-foreground transition-colors hover:bg-surface-raised"
+                    >
+                      {i18nService.t('enterpriseAuthChangePassword')}
+                    </button>
+                  </div>
+                </SettingsRow>
+              </SettingsGroup>
+            )}
 
             {/* Group: Notifications */}
             <SettingsGroup

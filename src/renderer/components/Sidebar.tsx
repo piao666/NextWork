@@ -13,7 +13,7 @@ import {
   selectCoworkSessions,
   selectCurrentSessionId,
 } from '../store/selectors/coworkSelectors';
-import { loginSuccess, logout as logoutAction } from '../store/slices/loginSlice';
+import { logout as logoutAction, updateUserInfo } from '../store/slices/loginSlice';
 import type { CoworkSessionSummary } from '../types/cowork';
 import { getAgentDisplayNameById } from '../utils/agentDisplay';
 import { isEnterpriseAdminRole } from '../utils/enterpriseRole';
@@ -276,11 +276,16 @@ const Sidebar: React.FC<SidebarProps> = ({
         );
 
         if (balanceResult.success && balanceResult.balance !== undefined) {
+          const currentUser = authService.getUserInfo();
+          if (!currentUser
+            || currentUser.token !== userInfo.token
+            || currentUser.id !== userInfo.id
+            || currentUser.deptId !== userInfo.deptId) return;
           const nextUserInfo = {
-            ...userInfo,
+            ...currentUser,
             computeBalance: balanceResult.balance,
           };
-          dispatch(loginSuccess(nextUserInfo));
+          dispatch(updateUserInfo({ computeBalance: balanceResult.balance }));
           authService.saveUserToConfig(nextUserInfo);
         }
       } catch (error) {
@@ -883,7 +888,15 @@ const Sidebar: React.FC<SidebarProps> = ({
                   <>
                     <div
                       ref={userMenuTriggerRef}
+                      role="button"
+                      tabIndex={0}
+                      aria-expanded={showUserMenu}
                       className="flex cursor-pointer items-center gap-2 rounded-lg py-2 pr-2"
+                      onKeyDown={event => {
+                        if (event.key !== 'Enter' && event.key !== ' ') return;
+                        event.preventDefault();
+                        void handleUserMenuClick();
+                      }}
                       onClick={() => {
                         void handleUserMenuClick();
                       }}
@@ -930,7 +943,7 @@ const Sidebar: React.FC<SidebarProps> = ({
                                     lineHeight: '22px',
                                   }}
                                 >
-                                  {userInfo.userName || userInfo.nickname || '用户'}
+                                  {userInfo.userName || userInfo.nickname || userInfo.username || i18nService.t('user')}
                                 </span>
                                 <span
                                   className="truncate text-secondary"
@@ -941,7 +954,7 @@ const Sidebar: React.FC<SidebarProps> = ({
                                     lineHeight: '18px',
                                   }}
                                 >
-                                  {userInfo.phone}
+                                  {userInfo.phone || userInfo.username}
                                 </span>
                               </div>
                               {userInfo.role && (

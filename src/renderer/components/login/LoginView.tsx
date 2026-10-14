@@ -1,13 +1,17 @@
-import { ArrowLeftIcon, CheckCircleIcon,ExclamationCircleIcon } from '@heroicons/react/24/solid';
-import React, { useCallback, useEffect, useRef,useState } from 'react';
+import { ArrowLeftIcon, CheckCircleIcon, ExclamationCircleIcon } from '@heroicons/react/24/solid';
+import { EnterpriseLoginMethod, EnterpriseLoginNextAction } from '@shared/auth/enterpriseAuth';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 
-import { authService } from '../../services/auth';
+import { authService, type EnterpriseIdentity, type LoginResponse } from '../../services/auth';
 import { getEnterpriseRegisterUrl } from '../../services/endpoints';
-import { RootState } from '../../store';
-import { clearError, EnterpriseIdentity,loginFailure, loginSuccess, setCountdown, setLoading } from '../../store/slices/loginSlice';
+import { createEnterpriseAuthTrace, EnterpriseAuthOperation, EnterpriseAuthOutcome, EnterpriseAuthStage } from '../../services/enterpriseAuthDiagnostics';
+import { i18nService } from '../../services/i18n';
+import type { RootState } from '../../store';
+import { clearError, loginFailure, loginSuccess, setCountdown, setLoading } from '../../store/slices/loginSlice';
 import { getEnterpriseRoleDisplayLabel } from '../../utils/enterpriseRole';
 import DocumentModal from './DocumentModal';
+import PasswordLoginForm from './PasswordLoginForm';
 
 interface LoginViewProps {
   isSidebarCollapsed: boolean;
@@ -16,270 +20,253 @@ interface LoginViewProps {
   onLoginSuccess?: () => void;
 }
 
-const LoginView: React.FC<LoginViewProps> = ({
-  isSidebarCollapsed: _isSidebarCollapsed,
-  onToggleSidebar: _onToggleSidebar,
-  onBack: _onBack,
-  onLoginSuccess,
-}) => {
+const AgreementDocument = {
+  User: { title: 'enterpriseAuthUserAgreement', path: '/UserAgreement.md' },
+  Privacy: { title: 'enterpriseAuthPrivacyPolicy', path: '/PrivacyPolicy.md' },
+} as const;
+const inputClassName = 'w-full px-4 py-3 rounded-xl bg-surface border border-border text-foreground text-sm placeholder-muted focus:outline-none focus:ring-2 focus:ring-primary/50 focus:border-primary disabled:opacity-50 transition-colors';
+
+export default function LoginView({ onLoginSuccess }: LoginViewProps) {
   const dispatch = useDispatch();
   const { isLoading, error, countdown } = useSelector((state: RootState) => state.login);
-
+  const [method, setMethod] = useState<EnterpriseLoginMethod>(EnterpriseLoginMethod.Sms);
   const [phone, setPhone] = useState('');
   const [code, setCode] = useState('');
   const [codeSent, setCodeSent] = useState(false);
   const [sendSuccess, setSendSuccess] = useState(false);
+  const [sentPhone, setSentPhone] = useState('');
   const [agreedToTerms, setAgreedToTerms] = useState(true);
-  const [showDocumentModal, setShowDocumentModal] = useState(false);
-  const [documentType, setDocumentType] = useState<'user-agreement' | 'privacy-policy'>('user-agreement');
-  const phoneInputRef = useRef<HTMLInputElement>(null);
-  
-  // 多企业选择相关状态
-  const [viewMode, setViewMode] = useState<'login' | 'selectEnterprise'>('login');
+  const [document, setDocument] = useState<typeof AgreementDocument[keyof typeof AgreementDocument] | null>(null);
   const [enterprises, setEnterprises] = useState<EnterpriseIdentity[]>([]);
-  const [preLoginToken, setPreLoginToken] = useState<string>('');
-  const [selectedDeptId, setSelectedDeptId] = useState<number | null>(null);
-  const [selectedRoleId, setSelectedRoleId] = useState<number | null>(null);
+  const [preLoginToken, setPreLoginToken] = useState('');
+  const [selectedEnterpriseKey, setSelectedEnterpriseKey] = useState<string | null>(null);
   const [hoveredKey, setHoveredKey] = useState<string | null>(null);
+  const phoneRef = useRef<HTMLInputElement>(null);
+  const smsTabRef = useRef<HTMLButtonElement>(null);
+  const passwordTabRef = useRef<HTMLButtonElement>(null);
+  const mountedRef = useRef(false);
+  const busyRef = useRef(false);
+  const selectingEnterprise = enterprises.length > 0;
 
   useEffect(() => {
-    phoneInputRef.current?.focus();
-  }, []);
-
-  useEffect(() => {
+    mountedRef.current = true;
+    dispatch(clearError());
+    dispatch(setLoading(false));
     return () => {
+      mountedRef.current = false;
+      authService.cancelEnterpriseLogin();
       authService.clearCountdown();
       dispatch(setCountdown(0));
+      dispatch(setLoading(false));
     };
   }, [dispatch]);
 
-  const handleSendCode = useCallback(async () => {
-    if (!authService.isValidPhone(phone)) {
-      dispatch(loginFailure('请输入正确的手机号'));
+  useEffect(() => {
+    if (method === EnterpriseLoginMethod.Sms && !selectingEnterprise) phoneRef.current?.focus();
+  }, [method, selectingEnterprise]);
+
+  useEffect(() => {
+    if (!sendSuccess) return;
+    const timer = window.setTimeout(() => setSendSuccess(false), 2000);
+    return () => window.clearTimeout(timer);
+  }, [sendSuccess]);
+
+  const setError = useCallback((message: string | null) => {
+    dispatch(message ? loginFailure(message) : clearError());
+  }, [dispatch]);
+
+  const finishLogin = useCallback((response: LoginResponse) => {
+    if (!mountedRef.current || response.cancelled) return;
+    if (!response.success || !response.user) {
+      setError(response.message || i18nService.t('enterpriseAuthLoginFailed'));
       return;
     }
+    void authService.completeAccountSwitch();
+    dispatch(loginSuccess(response.user));
+    onLoginSuccess?.();
+    void authService.triggerModelLoad().catch(() => {
+      console.warn('[EnterpriseAuth] Background model loading failed');
+    });
+  }, [dispatch, onLoginSuccess, setError]);
 
+  const beginSubmit = () => {
+    if (busyRef.current) return false;
+    busyRef.current = true;
     dispatch(setLoading(true));
     dispatch(clearError());
+    return true;
+  };
+  const rejectInput = (message: string) => {
+    const operation = method === EnterpriseLoginMethod.Password ? EnterpriseAuthOperation.PasswordLogin : EnterpriseAuthOperation.SmsLogin;
+    createEnterpriseAuthTrace(operation).log(EnterpriseAuthStage.Input, EnterpriseAuthOutcome.Failed, { message });
+    setError(message);
+  };
+  const endSubmit = () => {
+    busyRef.current = false;
+    if (mountedRef.current) dispatch(setLoading(false));
+  };
 
+  const handleSendCode = async () => {
+    if (countdown > 0 || !authService.isValidPhone(phone) || !beginSubmit()) return;
     try {
-      const response = await authService.sendCode(phone);
-
-      if (response.success) {
+      const result = await authService.sendCode(phone);
+      if (!mountedRef.current) return;
+      if (result.success) {
         setCodeSent(true);
         setSendSuccess(true);
-        dispatch(setLoading(false));
-        authService.startCountdown((count) => {
-          dispatch(setCountdown(count));
-        });
-        setTimeout(() => setSendSuccess(false), 2000);
+        setSentPhone(phone);
+        authService.startCountdown(count => { if (mountedRef.current) dispatch(setCountdown(count)); });
       } else {
-        dispatch(loginFailure(response.message || '发送验证码失败，请重试'));
+        setError(result.message);
       }
-    } catch (error) {
-      console.error('[LoginView] Send code error:', error);
-      dispatch(loginFailure(error instanceof Error ? error.message : '发送验证码失败，请重试'));
-    }
-  }, [phone, dispatch]);
-
-  const handleLogin = useCallback(async () => {
-    console.log('[LoginView] handleLogin called', { phone, code, codeSent });
-    
-    if (!authService.isValidPhone(phone)) {
-      console.log('[LoginView] Invalid phone');
-      dispatch(loginFailure('请输入正确的手机号'));
-      return;
-    }
-
-    if (!/^\d{4}$/.test(code)) {
-      console.log('[LoginView] Invalid code:', code);
-      dispatch(loginFailure('请输入4位数字验证码'));
-      return;
-    }
-
-    if (!agreedToTerms) {
-      console.log('[LoginView] Terms not agreed');
-      dispatch(loginFailure('请勾选用户协议/隐私协议'));
-      return;
-    }
-
-    console.log('[LoginView] Starting login...');
-    dispatch(setLoading(true));
-    dispatch(clearError());
-
-    try {
-      // 🔥 使用多企业登录接口
-      const response = await authService.smsLoginMultiEnterprise(phone, code);
-      console.log('[LoginView] Login response:', response);
-
-      if (response.success) {
-        if (response.nextAction === 'select_enterprise') {
-          // 🔥 需要选择企业 - 切换到企业选择视图
-          console.log('[LoginView] 需要选择企业');
-          dispatch(setLoading(false));
-          setPreLoginToken(response.preLoginToken!);
-          setEnterprises(response.enterprises!);
-          setViewMode('selectEnterprise');
-        } else {
-          // 🔥 直接登录成功（单企业）
-          console.log('[LoginView] Login success, dispatching...');
-          console.log('[LoginView] Token:', response.user?.token);
-          dispatch(loginSuccess(response.user!));
-
-          // 登录成功立即进对话界面，不等引擎/模型加载（模型同步放后台异步执行，
-          // 失败有降级路径，不再让登录页卡在网关重启上）
-          onLoginSuccess?.();
-          // 账号收敛：等登录态落盘后按新账号重拉会话列表。登出时列表已被清空，
-          // 不在这里重拉的话切账号后侧边栏一直是空的（只走门户 OAuth 的老路径会漏）。
-          void authService.completeAccountSwitch(response.user!);
-          void authService.triggerModelLoad().catch((error) => {
-            console.warn('[LoginView] Background model load failed (non-blocking):', error);
-          });
-        }
-      } else {
-        console.log('[LoginView] Login failed:', response.message);
-        dispatch(loginFailure(response.message || '登录失败，请重试'));
-      }
-    } catch (error) {
-      console.error('[LoginView] Login error:', error);
-      dispatch(loginFailure(error instanceof Error ? error.message : '登录失败，请重试'));
-    }
-  }, [phone, code, codeSent, agreedToTerms, dispatch, onLoginSuccess]);
-
-  const handlePhoneChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
-    const value = e.target.value.replace(/\D/g, '').slice(0, 11);
-    setPhone(value);
-    dispatch(clearError());
-  }, [dispatch]);
-
-  const handleCodeChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
-    const value = e.target.value.replace(/\D/g, '').slice(0, 4);
-    setCode(value);
-    dispatch(clearError());
-  }, [dispatch]);
-
-  const handleKeyDown = useCallback((e: React.KeyboardEvent, action: 'send' | 'login') => {
-    if (e.key === 'Enter') {
-      if (action === 'send' && !codeSent) {
-        void handleSendCode();
-      } else if (action === 'login' && codeSent) {
-        void handleLogin();
-      }
-    }
-  }, [handleSendCode, handleLogin, codeSent]);
-
-  // 处理企业选择确认
-  const handleEnterpriseConfirm = useCallback(async (deptId?: number, roleId?: number) => {
-    // 使用传入的 deptId 或当前 selectedDeptId
-    const targetDeptId = deptId ?? selectedDeptId;
-    if (!targetDeptId) return;
-    
-    console.log('[LoginView] Enterprise confirmed:', targetDeptId);
-    dispatch(setLoading(true));
-    dispatch(clearError());
-
-    try {
-      // 找到选中的企业信息
-      const selectedEnterprise = enterprises.find(e => (
-        e.deptId === targetDeptId && (roleId == null || e.roleId === roleId)
-      )) ?? enterprises.find(e => e.deptId === targetDeptId);
-      
-      // 调用确认接口
-      const response = await authService.confirmEnterpriseSelection(
-        preLoginToken,
-        targetDeptId
-      );
-
-      if (response.success && response.user) {
-        console.log('[LoginView] Enterprise selection confirmed');
-        console.log('[LoginView] Response user before supplement:', JSON.stringify(response.user));
-        console.log('[LoginView] Selected enterprise:', JSON.stringify(selectedEnterprise));
-        
-        // 补充企业信息到用户对象
-        if (selectedEnterprise) {
-          response.user.phone = phone; // 使用登录时的手机号
-          response.user.nickname = selectedEnterprise.nickname;
-          response.user.userName = selectedEnterprise.nickname;
-          response.user.enterpriseName = selectedEnterprise.enterpriseName;
-          response.user.role = getEnterpriseRoleDisplayLabel(selectedEnterprise.roleId, selectedEnterprise.role);
-          response.user.roleId = selectedEnterprise.roleId;
-          
-          console.log('[LoginView] Response user after supplement:', JSON.stringify(response.user));
-          
-          // 补充完整后落盘并收敛账号视图（写配置 + 按新账号重拉会话列表）
-          void authService.completeAccountSwitch(response.user);
-          console.log('[LoginView] 完整用户信息已保存:', response.user);
-        }
-        
-        dispatch(loginSuccess(response.user));
-
-        console.log('[LoginView] Token:', response.user?.token);
-
-        // 🔥 初始化 WebSocket 连接（企业选择确认后立即连接）
-        console.log('[LoginView] ✅ Initializing WebSocket connection after enterprise selection...');
-        const { websocketService } = await import('../../services/websocket');
-        websocketService.disconnect(); // 先断开旧连接（如果存在）
-        websocketService.connect(response.user.token!);
-
-        // 登录成功立即进对话界面；模型加载放后台异步执行，不再让登录页等网关重启
-        onLoginSuccess?.();
-        void authService.triggerModelLoad().catch((error) => {
-          console.warn('[LoginView] Background model load failed (non-blocking):', error);
-        });
-      } else {
-        console.log('[LoginView] Enterprise selection failed:', response.message);
-        
-        // 检查是否是 token 过期错误
-        const needRelogin = (response as any).needRelogin;
-        if (needRelogin) {
-          // Token 过期，显示 Toast 提示并返回登录页
-          window.dispatchEvent(new CustomEvent('app:showToast', { 
-            detail: '身份认证已过期，请重新登录' 
-          }));
-          
-          // 重置状态，回到登录页面
-          setViewMode('login');
-          setPhone('');
-          setCode('');
-          setPreLoginToken('');
-          setEnterprises([]);
-          setSelectedDeptId(null);
-          setSelectedRoleId(null);
-          dispatch(clearError());
-        } else {
-          // 其他错误，正常显示错误信息
-          dispatch(loginFailure(response.message || '确认失败，请重试'));
-        }
-      }
-    } catch (error) {
-      console.error('[LoginView] Enterprise selection error:', error);
-      dispatch(loginFailure(error instanceof Error ? error.message : '确认失败，请重试'));
+    } catch {
+      if (mountedRef.current) setError(i18nService.t('enterpriseAuthSendCodeFailed'));
     } finally {
-      dispatch(setLoading(false));
+      endSubmit();
     }
-  }, [selectedDeptId, preLoginToken, phone, enterprises, dispatch, onLoginSuccess]);
+  };
+
+  const handleSmsLogin = async () => {
+    if (!authService.isValidPhone(phone)) { rejectInput(i18nService.t('enterpriseAuthPhoneInvalid')); return; }
+    if (!/^\d{4}$/.test(code) || !codeSent || sentPhone !== phone) { rejectInput(i18nService.t('enterpriseAuthCodeInvalid')); return; }
+    if (!agreedToTerms) { rejectInput(i18nService.t('enterpriseAuthTermsRequired')); return; }
+    if (!beginSubmit()) return;
+    try {
+      const result = await authService.smsLoginMultiEnterprise(phone, code);
+      if (!mountedRef.current || result.cancelled) return;
+      if (result.success && result.nextAction === EnterpriseLoginNextAction.SelectEnterprise && result.enterprises && result.preLoginToken) {
+        setEnterprises(result.enterprises);
+        setPreLoginToken(result.preLoginToken);
+      } else {
+        finishLogin(result);
+      }
+    } catch {
+      if (mountedRef.current) setError(i18nService.t('enterpriseAuthLoginFailed'));
+    } finally {
+      endSubmit();
+    }
+  };
+
+  const handlePasswordLogin = async (username: string, password: string) => {
+    if (!agreedToTerms) { rejectInput(i18nService.t('enterpriseAuthTermsRequired')); return; }
+    if (!beginSubmit()) return;
+    try {
+      finishLogin(await authService.passwordLogin(username, password));
+    } catch {
+      if (mountedRef.current) setError(i18nService.t('enterpriseAuthLoginFailed'));
+    } finally {
+      endSubmit();
+    }
+  };
+
+  const backToLogin = () => {
+    setEnterprises([]);
+    setPreLoginToken('');
+    setSelectedEnterpriseKey(null);
+    setHoveredKey(null);
+    dispatch(clearError());
+  };
+
+  const handleSelectEnterprise = async (enterprise: EnterpriseIdentity, key: string) => {
+    if (!beginSubmit()) return;
+    setSelectedEnterpriseKey(key);
+    try {
+      const result = await authService.confirmEnterpriseSelection(preLoginToken, enterprise.deptId, { phone, enterprise });
+      if (!mountedRef.current || result.cancelled) return;
+      if (result.needRelogin) {
+        backToLogin();
+        setCode('');
+        setError(result.message || i18nService.t('enterpriseAuthLoginExpired'));
+      } else {
+        finishLogin(result);
+      }
+    } catch {
+      if (mountedRef.current) setError(i18nService.t('enterpriseAuthLoginFailed'));
+    } finally {
+      endSubmit();
+    }
+  };
+
+  const switchMethod = (nextMethod: EnterpriseLoginMethod) => {
+    if (busyRef.current) return;
+    setMethod(nextMethod);
+    setCode('');
+    dispatch(clearError());
+  };
 
   const isPhoneValid = authService.isValidPhone(phone);
   const isCodeValid = /^\d{4}$/.test(code);
+  const feedbackAndTerms = (
+    <>
+              {error && (
+                <div id="enterprise-login-error" role="alert" className="flex items-center gap-2 p-2 rounded-xl bg-red-50 border border-red-200">
+                  <ExclamationCircleIcon className="h-4 w-4 text-red-500 shrink-0" />
+                  <span className="text-xs text-red-600 truncate">{error}</span>
+                </div>
+              )}
 
-  // 从企业选择返回登录表单
-  const handleBackToLogin = useCallback(() => {
-    setViewMode('login');
-    setPreLoginToken('');
-    setEnterprises([]);
-    setSelectedDeptId(null);
-    setSelectedRoleId(null);
-    setHoveredKey(null);
-    dispatch(clearError());
-  }, [dispatch]);
+              <div
+                className="items-start"
+                style={{
+                  fontFamily: 'PingFang SC, -apple-system, BlinkMacSystemFont, sans-serif',
+                  fontSize: '12px',
+                  fontWeight: 'normal',
+                  lineHeight: '18px',
+                  letterSpacing: '0em',
+                  fontVariationSettings: '"opsz" auto',
+                  zIndex: 1,
+                  display: 'flex',
+                  alignItems: 'start',
+                  gap: '8px'
+                }}
+              >
+                <input
+                  id="enterprise-login-terms"
+                  type="checkbox"
+                  disabled={isLoading}
+                  className="mt-[1px] w-4 h-4 shrink-0"
+                  checked={agreedToTerms}
+                  onChange={(event) => {
+                    setAgreedToTerms(event.target.checked);
+                    if (event.target.checked) {
+                      dispatch(clearError());
+                    }
+                  }}
+                />
+                <span className="block pt-[1px]">
+                  <label htmlFor="enterprise-login-terms" style={{ color: 'var(--lobster-foreground)' }}>{i18nService.t('enterpriseAuthTermsPrefix')}</label>
+                  <a
+                    href="#"
+                    style={{ color: 'var(--lobster-primary-hover)', textDecoration: 'none', cursor: 'pointer' }}
+                    onClick={(event) => {
+                      event.preventDefault();
+                      setDocument(AgreementDocument.User);
+                    }}
+                  >
+                    {i18nService.t('enterpriseAuthUserAgreement')}
+                  </a>
+                  <span style={{ color: 'var(--lobster-foreground)' }}>{i18nService.t('enterpriseAuthTermsJoin')}</span>
+                  <a
+                    href="#"
+                    style={{ color: 'var(--lobster-primary-hover)', textDecoration: 'none', cursor: 'pointer' }}
+                    onClick={(event) => {
+                      event.preventDefault();
+                      setDocument(AgreementDocument.Privacy);
+                    }}
+                  >
+                    {i18nService.t('enterpriseAuthPrivacyPolicy')}
+                  </a>
+                </span>
+              </div>
+
+    </>
+  );
 
   return (
-    // z-[200] keeps the login view above every in-app overlay (onboarding
-    // spotlight, permission modals, engine overlays) — nothing may cover login.
-    <div className="fixed inset-0 z-[200] overflow-hidden">
-      <div 
+    <div className="non-draggable fixed inset-0 z-[200] overflow-hidden">
+      <div
         className="absolute inset-0"
-        style={{ 
+        style={{
           backdropFilter: 'blur(15px)',
           WebkitBackdropFilter: 'blur(10px)',
           background: 'linear-gradient(123deg, rgba(36, 75, 255, 0.2) 28%, rgba(145, 36, 255, 0.2) 117%)'
@@ -287,24 +274,24 @@ const LoginView: React.FC<LoginViewProps> = ({
       />
 
       <div className="relative h-full flex items-center justify-center">
-        <div 
+        <div
           className="bg-surface rounded-[24px] shadow-2xl overflow-hidden flex"
-          style={{ 
-            width: '900px', 
+          style={{
+            width: '900px',
             height: '540px'
           }}
         >
-          
-          <div 
+
+          <div
             className="flex flex-col relative overflow-hidden"
-            style={{ width: viewMode === 'selectEnterprise' ? '360px' : '480px', height: '540px', transition: 'width 0.3s ease' }}
+            style={{ width: selectingEnterprise ? '360px' : '480px', height: '540px', transition: 'width 0.3s ease' }}
           >
             <div style={{ padding: '48px 40px 0 40px' }}>
               <div className="mb-8">
                 <img
                   src={`${import.meta.env.BASE_URL}secondaryhomeicon-white.png`}
                   alt="NextWork"
-                  style={{ 
+                  style={{
                     height: '36px',
                     width: 'auto',
                     objectFit: 'contain',
@@ -316,7 +303,7 @@ const LoginView: React.FC<LoginViewProps> = ({
               </div>
 
               <div className="mb-12">
-                <h2 
+                <h2
                   className="font-medium mb-2"
                   style={{
                     fontFamily: 'PingFang SC, -apple-system, BlinkMacSystemFont, sans-serif',
@@ -326,9 +313,9 @@ const LoginView: React.FC<LoginViewProps> = ({
                     color: 'var(--lobster-foreground)'
                   }}
                 >
-                  企业级AI工作台
+                  {i18nService.t('enterpriseAuthWorkspaceTitle')}
                 </h2>
-                <p 
+                <p
                   className="font-medium"
                   style={{
                     fontFamily: 'PingFang SC, -apple-system, BlinkMacSystemFont, sans-serif',
@@ -338,26 +325,26 @@ const LoginView: React.FC<LoginViewProps> = ({
                     color: 'var(--lobster-foreground)'
                   }}
                 >
-                  本地安全、数据不外泄
+                  {i18nService.t('enterpriseAuthWorkspacePrivacy')}
                 </p>
               </div>
             </div>
 
-            <div 
-              className="relative mt-auto flex items-end justify-center" 
-              style={{ 
-                height: '326px', 
-                paddingBottom: viewMode === 'selectEnterprise' ? '80px' : '30px',
+            <div
+              className="relative mt-auto flex items-end justify-center"
+              style={{
+                height: '326px',
+                paddingBottom: selectingEnterprise ? '80px' : '30px',
                 transition: 'padding-bottom 0.3s ease'
               }}
             >
               <img
                 src={`${import.meta.env.BASE_URL}loginbottom.png`}
                 alt="Lobster"
-                style={{ 
-                  width: viewMode === 'selectEnterprise' ? '300px' : '424px', 
-                  height: viewMode === 'selectEnterprise' ? '227px' : '320px', 
-                  marginBottom: 12, 
+                style={{
+                  width: selectingEnterprise ? '300px' : '424px',
+                  height: selectingEnterprise ? '227px' : '320px',
+                  marginBottom: 12,
                   display: 'block',
                   transition: 'width 0.3s ease, height 0.3s ease'
                 }}
@@ -366,20 +353,20 @@ const LoginView: React.FC<LoginViewProps> = ({
             </div>
           </div>
 
-          <div 
+          <div
             className="flex flex-col bg-gradient-to-br from-surface-raised/30 to-surface border-l border-border-subtle"
-            style={{ 
-              width: viewMode === 'selectEnterprise' ? '540px' : '420px', 
-              height: '540px', 
+            style={{
+              width: selectingEnterprise ? '540px' : '420px',
+              height: '540px',
               padding: '48px 40px',
               transition: 'width 0.3s ease'
             }}
           >
-            {viewMode === 'login' ? (
-              // 登录表单视图
+            {!selectingEnterprise ? (
               <div className="w-full space-y-5">
               <div className="mb-8">
-                <h3 
+                <div className="flex items-center justify-between gap-3">
+                <h3
                   style={{
                     fontFamily: 'PingFang SC, -apple-system, BlinkMacSystemFont, sans-serif',
                     fontSize: '24px',
@@ -393,9 +380,26 @@ const LoginView: React.FC<LoginViewProps> = ({
                     zIndex: 0
                   }}
                 >
-                  欢迎登录
+                  {i18nService.t('enterpriseAuthWelcome')}
                 </h3>
-                <p 
+              <div role="tablist" aria-label={i18nService.t('enterpriseAuthLogin')} className="flex shrink-0 items-center gap-3">
+                {[EnterpriseLoginMethod.Sms, EnterpriseLoginMethod.Password].map(tab => (
+                  <button key={tab} ref={tab === EnterpriseLoginMethod.Sms ? smsTabRef : passwordTabRef} id={`enterprise-login-tab-${tab}`} type="button" role="tab" aria-selected={method === tab} aria-controls="enterprise-login-panel" tabIndex={method === tab ? 0 : -1} disabled={isLoading} onClick={() => switchMethod(tab)}
+                    onKeyDown={event => {
+                      if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+                      event.preventDefault();
+                      const next = tab === EnterpriseLoginMethod.Sms ? EnterpriseLoginMethod.Password : EnterpriseLoginMethod.Sms;
+                      switchMethod(next);
+                      (next === EnterpriseLoginMethod.Sms ? smsTabRef : passwordTabRef).current?.focus();
+                    }}
+                    className={`h-6 border-b-2 text-sm font-medium leading-5 transition-colors disabled:opacity-50 ${method === tab ? 'border-primary text-primary' : 'border-transparent text-secondary hover:text-foreground'}`}
+                  >
+                    {i18nService.t(tab === EnterpriseLoginMethod.Sms ? 'enterpriseAuthSmsLoginTab' : 'enterpriseAuthPasswordLoginTab')}
+                  </button>
+                ))}
+              </div>
+                </div>
+                <p
                   style={{
                     fontFamily: 'AlibabaPuHuiTi, -apple-system, BlinkMacSystemFont, sans-serif',
                     fontSize: '14px',
@@ -411,12 +415,11 @@ const LoginView: React.FC<LoginViewProps> = ({
                     marginTop: '8px'
                   }}
                 >
-                  <span>还没有账号？</span>
+                  <span>{i18nService.t('enterpriseAuthRegisterPrompt')}</span>
                   <a
                     href="#"
-                    onClick={(e) => {
-                      e.preventDefault();
-                      // 🔥 临时修改：强制走测试环境（用于测试打包）
+                    onClick={(event) => {
+                      event.preventDefault();
                       window.electron.shell.openExternal(getEnterpriseRegisterUrl());
                     }}
                     style={{
@@ -426,25 +429,34 @@ const LoginView: React.FC<LoginViewProps> = ({
                       cursor: 'pointer'
                     }}
                   >
-                    企业注册
+                    {i18nService.t('enterpriseAuthRegister')}
                   </a>
                 </p>
               </div>
 
+              <div role="tabpanel" id="enterprise-login-panel" aria-labelledby={`enterprise-login-tab-${method}`} aria-busy={isLoading}>
+                {method === EnterpriseLoginMethod.Password ? (
+                  <PasswordLoginForm isLoading={isLoading} error={error} onError={setError} onSubmit={handlePasswordLogin}>
+                    {feedbackAndTerms}
+                  </PasswordLoginForm>
+                ) : (
+                  <form className="space-y-5" onSubmit={event => { event.preventDefault(); void handleSmsLogin(); }}>
               <div className="space-y-2">
-                <label className="block text-sm font-medium text-secondary">
-                  手机号
+                <label htmlFor="enterprise-login-phone" className="block text-sm font-medium text-secondary">
+                  {i18nService.t('enterpriseAuthPhone')}
                 </label>
                 <div className="relative">
                   <input
-                    ref={phoneInputRef}
+                    id="enterprise-login-phone"
+                    ref={phoneRef}
+                    autoComplete="tel-national"
                     type="tel"
                     value={phone}
-                    onChange={handlePhoneChange}
-                    onKeyDown={(e) => handleKeyDown(e, 'send')}
-                    placeholder="请输入手机号"
+                    onChange={event => { setPhone(event.target.value.replace(/\D/g, '').slice(0, 11)); setCode(''); setSendSuccess(false); dispatch(clearError()); }}
+                    onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); void handleSendCode(); } }}
+                    placeholder={i18nService.t('enterpriseAuthPhonePlaceholder')}
                     disabled={isLoading}
-                    className="w-full px-4 py-3 rounded-xl bg-surface border border-border text-foreground text-sm placeholder-muted focus:outline-none focus:ring-2 focus:ring-primary/50 focus:border-primary disabled:opacity-50 transition-colors"
+                    className={inputClassName}
                   />
                   {sendSuccess && (
                     <div className="absolute right-3 top-1/2 -translate-y-1/2">
@@ -455,23 +467,25 @@ const LoginView: React.FC<LoginViewProps> = ({
               </div>
 
               <div className="space-y-2">
-                <label className="block text-sm font-medium text-secondary">
-                  验证码
+                <label htmlFor="enterprise-login-code" className="block text-sm font-medium text-secondary">
+                  {i18nService.t('enterpriseAuthCode')}
                 </label>
                 <div className="flex gap-3">
                   <input
+                    id="enterprise-login-code"
                     type="text"
                     inputMode="numeric"
+                    autoComplete="one-time-code"
                     value={code}
-                    onChange={handleCodeChange}
-                    onKeyDown={(e) => handleKeyDown(e, 'login')}
-                    placeholder="请输入验证码"
-                    disabled={isLoading || !codeSent}
-                    className="flex-1 px-4 py-3 rounded-xl bg-surface border border-border text-foreground text-sm placeholder-muted focus:outline-none focus:ring-2 focus:ring-primary/50 focus:border-primary disabled:opacity-50 disabled:bg-surface-raised transition-colors"
+                    onChange={event => { setCode(event.target.value.replace(/\D/g, '').slice(0, 4)); dispatch(clearError()); }}
+                    placeholder={i18nService.t('enterpriseAuthCodePlaceholder')}
+                    disabled={isLoading || !codeSent || sentPhone !== phone}
+                    className={`${inputClassName} min-w-0 flex-1 disabled:bg-surface-raised`}
                     maxLength={4}
                   />
                   <button
-                    onClick={handleSendCode}
+                    type="button"
+                    onClick={() => void handleSendCode()}
                     disabled={isLoading || countdown > 0 || !isPhoneValid}
                     style={{
                       backgroundColor: (isLoading || countdown > 0 || !isPhoneValid) ? 'var(--lobster-surface-raised)' : 'var(--lobster-primary-hover)',
@@ -479,76 +493,16 @@ const LoginView: React.FC<LoginViewProps> = ({
                     }}
                     className="px-4 py-3 rounded-xl text-sm font-medium hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed transition-all whitespace-nowrap"
                   >
-                    {countdown > 0 ? `${countdown}s` : '获取验证码'}
+                    {countdown > 0 ? `${countdown}s` : i18nService.t('enterpriseAuthSendCode')}
                   </button>
                 </div>
               </div>
 
-              {error && (
-                <div className="flex items-center gap-2 p-2 rounded-xl bg-red-50 border border-red-200">
-                  <ExclamationCircleIcon className="h-4 w-4 text-red-500 shrink-0" />
-                  <span className="text-xs text-red-600 truncate">{error}</span>
-                </div>
-              )}
-
-              <div 
-                className="items-start"
-                style={{
-                  fontFamily: 'PingFang SC, -apple-system, BlinkMacSystemFont, sans-serif',
-                  fontSize: '12px',
-                  fontWeight: 'normal',
-                  lineHeight: '18px',
-                  letterSpacing: '0em',
-                  fontVariationSettings: '"opsz" auto',
-                  zIndex: 1,
-                  display: 'flex',
-                  alignItems: 'start',
-                  gap: '8px'
-                }}
-              >
-                <input 
-                  type="checkbox" 
-                  className="mt-[1px] w-4 h-4 shrink-0" 
-                  checked={agreedToTerms}
-                  onChange={(e) => {
-                    setAgreedToTerms(e.target.checked);
-                    if (e.target.checked) {
-                      dispatch(clearError());
-                    }
-                  }}
-                />
-                <span className="block pt-[1px]">
-                  <span style={{ color: 'var(--lobster-foreground)' }}>您已阅读并同意 </span>
-                  <a 
-                    href="#" 
-                    style={{ color: 'var(--lobster-primary-hover)', textDecoration: 'none', cursor: 'pointer' }}
-                    onClick={(e) => {
-                      e.preventDefault();
-                      setDocumentType('user-agreement');
-                      setShowDocumentModal(true);
-                    }}
-                  >
-                    《用户协议》
-                  </a>
-                  <span style={{ color: 'var(--lobster-foreground)' }}> 和 </span>
-                  <a 
-                    href="#" 
-                    style={{ color: 'var(--lobster-primary-hover)', textDecoration: 'none', cursor: 'pointer' }}
-                    onClick={(e) => {
-                      e.preventDefault();
-                      setDocumentType('privacy-policy');
-                      setShowDocumentModal(true);
-                    }}
-                  >
-                    《隐私政策》
-                  </a>
-                </span>
-              </div>
-
+                    {feedbackAndTerms}
               <div className="pt-2">
                 <button
-                  onClick={handleLogin}
-                  disabled={isLoading || !codeSent || !isCodeValid}
+                  type="submit"
+                  disabled={isLoading || !codeSent || sentPhone !== phone || !isCodeValid}
                   style={{ backgroundColor: 'var(--lobster-primary-hover)' }}
                   className="w-full py-3 px-4 rounded-xl hover:opacity-90 text-white text-base font-medium transition-all disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
                 >
@@ -558,19 +512,23 @@ const LoginView: React.FC<LoginViewProps> = ({
                         <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" fill="none" />
                         <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z" />
                       </svg>
-                      <span>登录中...</span>
+                      <span>{i18nService.t('enterpriseAuthLoggingIn')}</span>
                     </>
                   ) : (
-                    <span>登 录</span>
+                    <span>{i18nService.t('enterpriseAuthLoginButton')}</span>
                   )}
                 </button>
               </div>
 
-              <div 
+                  </form>
+                )}
+              </div>
+
+              <div
                 className="flex items-center gap-3"
                 style={{ paddingTop: '8px' }}
               >
-                <div 
+                <div
                   style={{
                     flex: 1,
                     height: '1px',
@@ -578,7 +536,7 @@ const LoginView: React.FC<LoginViewProps> = ({
                     zIndex: 2
                   }}
                 />
-                <p 
+                <p
                   style={{
                     fontFamily: 'PingFang SC, -apple-system, BlinkMacSystemFont, sans-serif',
                     fontSize: '14px',
@@ -594,9 +552,9 @@ const LoginView: React.FC<LoginViewProps> = ({
                     whiteSpace: 'nowrap'
                   }}
                 >
-                  让企业AI化从焦虑变为机遇
+                  {i18nService.t('enterpriseAuthWorkspaceTagline')}
                 </p>
-                <div 
+                <div
                   style={{
                     flex: 1,
                     height: '1px',
@@ -607,7 +565,6 @@ const LoginView: React.FC<LoginViewProps> = ({
               </div>
             </div>
             ) : (
-              // 企业选择视图
               <div className="w-full h-full flex flex-col">
                 <div className="mb-6 flex flex-col" style={{ gap: '8px' }}>
                   <h3
@@ -619,10 +576,12 @@ const LoginView: React.FC<LoginViewProps> = ({
                       color: 'var(--lobster-foreground)'
                     }}
                   >
-                    选择要登录的企业
+                    {i18nService.t('enterpriseAuthSelectEnterprise')}
                   </h3>
                   <button
-                    onClick={handleBackToLogin}
+                    type="button"
+                    disabled={isLoading}
+                    onClick={backToLogin}
                     className="flex items-center gap-1"
                     style={{
                       backgroundColor: 'transparent',
@@ -636,27 +595,27 @@ const LoginView: React.FC<LoginViewProps> = ({
                     }}
                   >
                     <ArrowLeftIcon className="h-4 w-4" />
-                    <span>返回</span>
+                    <span>{i18nService.t('back')}</span>
                   </button>
                 </div>
 
-                {/* 企业列表 - 支持滚动，撑满剩余空间 */}
-                <div 
+
+                <div
                   className="flex-1 overflow-y-auto enterprise-list-scroll"
                   style={{
-                    marginRight: '-30px', // 向右扩展 30px，让滚动条更靠右
-                    paddingRight: '30px', // 恢复内容区域的正常位置
+                    marginRight: '-30px',
+                    paddingRight: '30px',
                     display: 'flex',
                     flexDirection: 'column',
                     gap: '16px',
-                    minHeight: 0 // 允许 flex-1 正常工作
+                    minHeight: 0
                   }}
                 >
                   {enterprises.map((enterprise, index) => {
                     const enterpriseKey = `${enterprise.userId}-${enterprise.deptId}-${enterprise.roleId ?? index}`;
                     const isHovered = hoveredKey === enterpriseKey;
-                    const isProcessing = isLoading && selectedDeptId === enterprise.deptId && selectedRoleId === enterprise.roleId;
-                    
+                    const isProcessing = isLoading && selectedEnterpriseKey === enterpriseKey;
+
                     return (
                     <div
                       key={enterpriseKey}
@@ -665,9 +624,7 @@ const LoginView: React.FC<LoginViewProps> = ({
                       <div
                         onClick={() => {
                           if (!isLoading) {
-                            setSelectedDeptId(enterprise.deptId);
-                            setSelectedRoleId(enterprise.roleId ?? null);
-                            handleEnterpriseConfirm(enterprise.deptId, enterprise.roleId);
+                            void handleSelectEnterprise(enterprise, enterpriseKey);
                           }
                         }}
                         onMouseEnter={() => setHoveredKey(enterpriseKey)}
@@ -676,12 +633,12 @@ const LoginView: React.FC<LoginViewProps> = ({
                         style={{
                           width: '100%',
                           maxWidth: '460px',
-                          height: '98px', // 高度减少 2px
+                          height: '98px',
                           borderRadius: '12px',
                           opacity: 1,
                           background: isHovered ? 'rgba(36, 75, 255, 0.05)' : '#FFFFFF',
-                          border: isHovered 
-                            ? '2px solid #244BFF' 
+                          border: isHovered
+                            ? '2px solid #244BFF'
                             : '1px solid #EAEAEA',
                           padding: '16px 20px',
                           display: 'flex',
@@ -690,7 +647,7 @@ const LoginView: React.FC<LoginViewProps> = ({
                           pointerEvents: isLoading ? 'none' : 'auto'
                         }}
                       >
-                        {/* 企业图标 - 统一使用 user 头像 */}
+
                         <div
                           style={{
                             width: '56px',
@@ -714,7 +671,7 @@ const LoginView: React.FC<LoginViewProps> = ({
                           />
                         </div>
 
-                        {/* 企业信息 */}
+
                         <div className="flex-1 min-w-0">
                           <div
                             style={{
@@ -758,7 +715,7 @@ const LoginView: React.FC<LoginViewProps> = ({
                           </div>
                         </div>
 
-                        {/* 进入按钮和箭头容器 */}
+
                         <div
                           style={{
                             display: 'flex',
@@ -767,14 +724,12 @@ const LoginView: React.FC<LoginViewProps> = ({
                             flexShrink: 0
                           }}
                         >
-                          {/* 进入按钮 - 根据卡片悬停状态切换样式 */}
+
                           <button
-                            onClick={(e) => {
-                              e.stopPropagation();
+                            onClick={(event) => {
+                              event.stopPropagation();
                               if (!isLoading) {
-                                setSelectedDeptId(enterprise.deptId);
-                                setSelectedRoleId(enterprise.roleId ?? null);
-                                handleEnterpriseConfirm(enterprise.deptId, enterprise.roleId);
+                                void handleSelectEnterprise(enterprise, enterpriseKey);
                               }
                             }}
                             disabled={isLoading}
@@ -795,14 +750,14 @@ const LoginView: React.FC<LoginViewProps> = ({
                               justifyContent: 'center',
                               flexShrink: 0
                             }}
-                            onMouseEnter={(e) => {
+                            onMouseEnter={(event) => {
                               if (!isLoading && !isHovered) {
-                                e.currentTarget.style.backgroundColor = '#F5F7FF';
+                                event.currentTarget.style.backgroundColor = '#F5F7FF';
                               }
                             }}
-                            onMouseLeave={(e) => {
+                            onMouseLeave={(event) => {
                               if (!isHovered) {
-                                e.currentTarget.style.backgroundColor = '#FFFFFF';
+                                event.currentTarget.style.backgroundColor = '#FFFFFF';
                               }
                             }}
                           >
@@ -812,26 +767,26 @@ const LoginView: React.FC<LoginViewProps> = ({
                                   <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" fill="none" />
                                   <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z" />
                                 </svg>
-                                <span>进入中</span>
+                                <span>{i18nService.t('enterpriseAuthEnteringEnterprise')}</span>
                               </>
                             ) : (
-                              <span>进入企业</span>
+                              <span>{i18nService.t('enterpriseAuthEnterEnterprise')}</span>
                             )}
                           </button>
 
-                          {/* 箭头图标 - 在按钮旁边 */}
-                          <svg 
-                            width="20" 
-                            height="20" 
-                            viewBox="0 0 16 16" 
-                            fill="none" 
+
+                          <svg
+                            width="20"
+                            height="20"
+                            viewBox="0 0 16 16"
+                            fill="none"
                             xmlns="http://www.w3.org/2000/svg"
                           >
-                            <path 
-                              d="M6 12L10 8L6 4" 
-                              stroke={isHovered ? 'var(--lobster-primary-hover)' : '#808183'} 
-                              strokeWidth="1.5" 
-                              strokeLinecap="round" 
+                            <path
+                              d="M6 12L10 8L6 4"
+                              stroke={isHovered ? 'var(--lobster-primary-hover)' : '#808183'}
+                              strokeWidth="1.5"
+                              strokeLinecap="round"
                               strokeLinejoin="round"
                             />
                           </svg>
@@ -843,7 +798,7 @@ const LoginView: React.FC<LoginViewProps> = ({
                 </div>
 
                 {error && (
-                  <div className="mt-4 flex items-center gap-2 p-3 rounded-xl bg-red-50 border border-red-200">
+                  <div id="enterprise-login-error" role="alert" className="mt-4 flex items-center gap-2 p-3 rounded-xl bg-red-50 border border-red-200">
                     <ExclamationCircleIcon className="h-5 w-5 text-red-500 shrink-0" />
                     <span className="text-sm text-red-600">{error}</span>
                   </div>
@@ -854,14 +809,7 @@ const LoginView: React.FC<LoginViewProps> = ({
         </div>
       </div>
 
-      <DocumentModal
-        isOpen={showDocumentModal}
-        onClose={() => setShowDocumentModal(false)}
-        title={documentType === 'user-agreement' ? '用户协议' : '隐私政策'}
-        documentPath={documentType === 'user-agreement' ? '/UserAgreement.md' : '/PrivacyPolicy.md'}
-      />
+      <DocumentModal isOpen={document !== null} onClose={() => setDocument(null)} title={document ? i18nService.t(document.title) : ''} documentPath={document?.path ?? ''} />
     </div>
   );
-};
-
-export default LoginView;
+}

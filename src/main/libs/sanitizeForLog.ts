@@ -1,4 +1,5 @@
 import { LogReporterEndpoint } from '../../shared/analytics/constants';
+import { EnterpriseAuthEndpoint } from '../../shared/auth/enterpriseAuth';
 
 const LOG_PREVIEW_MAX_CHARS = 400;
 const MAX_LOG_ARRAY_ITEMS = 10;
@@ -136,6 +137,28 @@ export function serializeForLog(value: unknown, maxChars = LOG_PREVIEW_MAX_CHARS
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     return truncateForLog(`"[log-serialization-failed:${message}]"`, maxChars);
+  }
+}
+
+export function serializeApiPayloadForLog(url: string, payload: unknown): string {
+  try {
+    const pathname = new URL(url).pathname;
+    if (pathname.startsWith('/admin-api/system/auth/')
+      || pathname.startsWith('/api/auth/')
+      || pathname === EnterpriseAuthEndpoint.UpdateOwnPassword
+      || pathname === EnterpriseAuthEndpoint.User) {
+      return REDACTED_VALUE;
+    }
+    if (typeof payload === 'string') {
+      try {
+        return serializeForLog(JSON.parse(payload));
+      } catch {
+        return REDACTED_VALUE;
+      }
+    }
+    return serializeForLog(payload);
+  } catch {
+    return REDACTED_VALUE;
   }
 }
 

@@ -94,7 +94,6 @@ class WebSocketService {
     const wsUrl = getWebSocketUrl();
     console.log('[WebSocket] 🔌 准备连接 WebSocket');
     console.log('[WebSocket] URL:', wsUrl);
-    console.log('[WebSocket] Token (前10位):', token.substring(0, 10) + '...');
     
     // P0: 对 token 进行 URL 编码，防止特殊字符导致后端解析失败
     const encodedToken = encodeURIComponent(token);

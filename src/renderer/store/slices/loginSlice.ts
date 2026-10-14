@@ -1,13 +1,15 @@
 import { createSlice, PayloadAction } from '@reduxjs/toolkit';
+import type { EnterpriseTokenExpiry } from '@shared/auth/enterpriseAuth';
 
 export interface UserInfo {
   id: string;
   phone: string;
+  username?: string;
   nickname?: string;
   avatar?: string;
   token?: string;
   refreshToken?: string;
-  expiresTime?: string;
+  expiresTime?: EnterpriseTokenExpiry;
   deptId?: string; // 部门ID
   
   // 多企业登录新增字段
@@ -51,7 +53,7 @@ const loginSlice = createSlice({
   reducers: {
     setLoading: (state, action: PayloadAction<boolean>) => {
       state.isLoading = action.payload;
-      state.error = null;
+      if (action.payload) state.error = null;
     },
     loginSuccess: (state, action: PayloadAction<UserInfo>) => {
       state.isLoggedIn = true;

@@ -5,6 +5,16 @@ import {
   type AuthSessionChangedEvent,
   AuthSessionStatus,
 } from '@shared/auth/constants';
+import {
+  ENTERPRISE_AUTH_TIMEOUT_MS,
+  EnterpriseAuthCode,
+  EnterpriseAuthStorageKey,
+  type EnterpriseLoginCredentials,
+  EnterpriseLoginNextAction,
+  type EnterpriseTokenExpiry,
+  type UpdateOwnPasswordRequest,
+  type UpdateOwnPasswordResult,
+} from '@shared/auth/enterpriseAuth';
 import { parseModelThinkingConfig, ProviderName } from '@shared/providers';
 import { parseLobsterAIRequestCapabilities } from '@shared/providers/lobsterAIRequestOptions';
 import type { ModelRuntimeProfile } from '@shared/providers/modelRuntimeProfiles';
@@ -32,13 +42,29 @@ import {
   getEnterpriseRoleDisplayLabel,
   pickPrimaryEnterpriseRole,
 } from '../utils/enterpriseRole';
+import {
+  createEnterpriseAuthTrace,
+  EnterpriseAuthOperation,
+  EnterpriseAuthOutcome,
+  EnterpriseAuthStage,
+  type EnterpriseAuthTrace,
+} from './enterpriseAuthDiagnostics';
+import {
+  completeEnterpriseLoginSession,
+  type EnterpriseLoginProfile,
+  EnterpriseLoginSessionError,
+  type EnterpriseLoginSessionInput,
+  EnterpriseLoginSessionIssue,
+  getMissingEnterpriseUserFields,
+} from './enterpriseLoginSession';
 import { i18nService } from './i18n';
 import { LogReporterAction, reportYdAnalyzer } from './logReporter';
+import { getAuthResponseFailure, requestOwnPasswordUpdate, requestPasswordLogin } from './passwordAuth';
 import { localStore } from './store';
 import { websocketService } from './websocket';
 
-const USER_CONFIG_KEY = 'user_config';
-const NEWAPI_CONFIG_KEY = 'newapi_config';
+const USER_CONFIG_KEY = EnterpriseAuthStorageKey.UserConfig;
+const NEWAPI_CONFIG_KEY = EnterpriseAuthStorageKey.NewapiConfig;
 
 /**
  * api:fetch 失败时的用户提示。超时（AbortSignal.timeout 触发，main 侧 statusText/error
@@ -48,8 +74,8 @@ const NEWAPI_CONFIG_KEY = 'newapi_config';
 const describeFetchFailure = (response: { statusText?: string; error?: string }): string => {
   const detail = `${response.statusText || ''} ${response.error || ''}`;
   return /abort|timeout|timed out/i.test(detail)
-    ? '登录请求超时，请重试'
-    : '网络连接失败，请检查网络后重试';
+    ? i18nService.t('enterpriseAuthLoginTimeout')
+    : i18nService.t('enterpriseAuthNetworkError');
 };
 
 interface AuthStateRefreshResult {
@@ -91,6 +117,8 @@ export interface LoginResponse {
   message: string;
   user?: UserInfo;
   token?: string;
+  cancelled?: boolean;
+  needRelogin?: boolean;
 }
 
 export interface SmsLoginResponse {
@@ -103,7 +131,7 @@ export interface SmsLoginData {
   userId: number;
   accessToken: string;
   refreshToken: string;
-  expiresTime: string;
+  expiresTime: EnterpriseTokenExpiry;
 }
 
 // ==================== 多企业登录相关类型 ====================
@@ -123,8 +151,9 @@ export interface MultiEnterpriseSmsLoginData {
   userId: number | null;
   accessToken: string | null;
   refreshToken: string | null;
-  expiresTime: string | null;
-  nextAction: 'direct_login' | 'select_enterprise' | null;
+  expiresTime: EnterpriseTokenExpiry | null;
+  nextAction: EnterpriseLoginNextAction | null;
+  deptId?: number;
   preLoginToken: string | null;
   enterprises: EnterpriseIdentity[] | null;
 }
@@ -140,7 +169,7 @@ export interface LoginConfirmData {
   userId: number;
   accessToken: string;
   refreshToken: string;
-  expiresTime: string;
+  expiresTime: EnterpriseTokenExpiry;
 }
 
 // 企业余额响应
@@ -395,6 +424,8 @@ export function mapAvailableServerModelsToModels(
 }
 
 class AuthService {
+  private enterpriseLoginSequence = 0;
+  private enterpriseSessionTask: Promise<void> = Promise.resolve();
   private unsubCallback: (() => void) | null = null;
   private unsubLifecycleEvent: (() => void) | null = null;
   private unsubQuotaChanged: (() => void) | null = null;
@@ -744,6 +775,8 @@ class AuthService {
    * Logout.
    */
   async logout() {
+    this.cancelEnterpriseLogin();
+    await this.enterpriseSessionTask;
     console.log('[AuthService] logout called');
     try {
       // 获取保存的 token
@@ -811,29 +844,7 @@ class AuthService {
    * 校验用户信息是否完整（包含所有必需字段）
    */
   private validateUserInfo(userInfo: UserInfo | null): boolean {
-    if (!userInfo) {
-      return false;
-    }
-
-    // 必需字段列表
-    const requiredFields: (keyof UserInfo)[] = [
-      'id',
-      'phone',
-      'token',
-      'refreshToken',
-      'deptId', // 新增的必需字段
-    ];
-
-    // 检查所有必需字段是否存在且不为空
-    for (const field of requiredFields) {
-      const value = userInfo[field];
-      if (value === undefined || value === null || value === '') {
-        console.warn(`[AuthService] 缺少必需字段: ${String(field)}`);
-        return false;
-      }
-    }
-
-    return true;
+    return getMissingEnterpriseUserFields(userInfo).length === 0;
   }
 
   /**
@@ -862,27 +873,14 @@ class AuthService {
    * 获取缺失的字段列表（用于调试）
    */
   private getMissingFields(userInfo: UserInfo | null): string[] {
-    if (!userInfo) {
-      return ['userInfo is null'];
-    }
-
-    const requiredFields: (keyof UserInfo)[] = ['id', 'phone', 'token', 'refreshToken', 'deptId'];
-    const missing: string[] = [];
-
-    for (const field of requiredFields) {
-      const value = userInfo[field];
-      if (value === undefined || value === null || value === '') {
-        missing.push(String(field));
-      }
-    }
-
-    return missing;
+    return getMissingEnterpriseUserFields(userInfo);
   }
 
   /**
    * 强制登出并清理所有状态（用于参数校验失败或 401 错误）
    */
   async forceLogout(reason: string = '登录已过期，请重新登录') {
+    this.cancelEnterpriseLogin();
     console.log('[AuthService] Force logout:', reason);
     
     // 断开 WebSocket 连接
@@ -945,7 +943,7 @@ class AuthService {
 
   async saveNewapiConfig(config: NewapiConfig): Promise<void> {
     try {
-      console.log('[AuthService] Saving newapi config:', config);
+      console.debug('[AuthService] Saving model access configuration');
       // 保存到前端 localStore
       await localStore.setItem(NEWAPI_CONFIG_KEY, config);
       // 同时保存到后端 sqliteStore，供 OpenClaw 配置同步使用
@@ -1108,13 +1106,6 @@ class AuthService {
       // 从 Redux store 获取（SMS 登录的 token）
       const loginState = state.login;
       
-      console.log('[AuthService] getAccessToken - loginState:', {
-        isLoggedIn: loginState?.isLoggedIn,
-        hasUserInfo: !!loginState?.userInfo,
-        hasToken: !!loginState?.userInfo?.token,
-        tokenPreview: loginState?.userInfo?.token ? `${loginState.userInfo.token.substring(0, 20)}...` : 'null'
-      });
-      
       if (loginState?.isLoggedIn && loginState?.userInfo?.token) {
         return loginState.userInfo.token;
       }
@@ -1144,6 +1135,7 @@ class AuthService {
   }
 
   destroy() {
+    this.cancelEnterpriseLogin();
     this.unsubCallback?.();
     this.unsubCallback = null;
     this.unsubLifecycleEvent?.();
@@ -1162,6 +1154,7 @@ class AuthService {
 
   private async handleSessionChanged(event: AuthSessionChangedEvent): Promise<void> {
     if (event.status !== AuthSessionStatus.Expired) return;
+    this.cancelEnterpriseLogin();
     writeAuthRendererLog('warn', `login session expired (${event.reason})`);
     const cleanup = this.applyLoggedOutState(true);
     window.dispatchEvent(new CustomEvent('app:showToast', {
@@ -1353,411 +1346,249 @@ class AuthService {
   
   private countdownInterval: number | null = null;
 
-  /**
-   * 发送短信验证码
-   */
-  async sendCode(phone: string, captchaVerification: string = ''): Promise<{ success: boolean; message: string; expireSeconds?: number }> {
-    console.log('[AuthService] sendCode called with phone:', phone);
+  cancelEnterpriseLogin(): void {
+    this.enterpriseLoginSequence += 1;
+  }
+
+  private async completeEnterpriseLogin(input: EnterpriseLoginSessionInput, attempt: number, trace: EnterpriseAuthTrace): Promise<LoginResponse> {
+    trace.protect(input.credentials.accessToken, input.credentials.refreshToken);
+    trace.log(EnterpriseAuthStage.Session, EnterpriseAuthOutcome.Started);
+    let stage: EnterpriseAuthStage = EnterpriseAuthStage.Response;
+    let profileFailure: EnterpriseLoginProfile | undefined;
+    const enterStage = (nextStage: EnterpriseAuthStage) => {
+      if (stage === nextStage) return;
+      stage = nextStage;
+      trace.log(stage, EnterpriseAuthOutcome.Started);
+    };
+    const task = this.enterpriseSessionTask.then(() => completeEnterpriseLoginSession(input, {
+      isCurrent: () => attempt === this.enterpriseLoginSequence,
+      getProfile: async (userId, token) => {
+        enterStage(EnterpriseAuthStage.Profile);
+        const profile = await this.getUserNewapiConfig(userId, token);
+        trace.protect(profile.apiKey);
+        if (!profile.success) profileFailure = profile;
+        return profile;
+      },
+      getBalance: (deptId, token) => {
+        enterStage(EnterpriseAuthStage.Balance);
+        return this.getEnterpriseBalance(deptId, token);
+      },
+      getTokens: () => window.electron.store.get(EnterpriseAuthStorageKey.Tokens),
+      set: (key, value) => {
+        if (stage === EnterpriseAuthStage.Balance) enterStage(EnterpriseAuthStage.Persistence);
+        return window.electron.store.set(key, value);
+      },
+      loadModels: () => {
+        enterStage(EnterpriseAuthStage.Models);
+        return this.loadServerModels();
+      },
+      connect: token => {
+        enterStage(EnterpriseAuthStage.WebSocket);
+        websocketService.disconnect();
+        websocketService.connect(token);
+      },
+    }));
+    this.enterpriseSessionTask = task.then(() => undefined, () => undefined);
     try {
-      // 该接口无需携带 token，先清除缓存的 token，避免被网关自动注入 Authorization 导致报错
-      await window.electron.store.set('auth_tokens', null);
-
-      const { getSendSmsCodeUrl } = await import('./endpoints');
-      const url = getSendSmsCodeUrl();
-      console.log('[AuthService] Request URL:', url);
-
-      const response = await window.electron.api.fetch({
-        url,
-        method: 'POST',
-        noAuth: true,
-        timeoutMs: 15_000,
-        headers: {
-          'Content-Type': 'application/json',
-          'tenant-id': '1',
-        },
-        body: JSON.stringify({
-          captchaVerification,
-          mobile: phone,
-          scene: 21,
-        }),
-      });
-
-      console.log('[AuthService] Response received:', response);
-
-      // 处理网络错误（data 为 null 或 response 不成功）
-      if (!response.ok || !response.data) {
-        console.log('[AuthService] Network error or empty response, status:', response.status);
-        return {
-          success: false,
-          message: '网络连接失败，请检查网络后重试',
-        };
-      }
-
-      const data = response.data as { code: number; msg: string; data: boolean };
-      console.log('[AuthService] Parsed data:', data);
-
-      if (data.code === 0 && data.data === true) {
-        console.log('[AuthService] Send code success');
-        return {
-          success: true,
-          message: '验证码已发送',
-          expireSeconds: 60,
-        };
-      } else {
-        console.log('[AuthService] Send code failed:', data.msg);
-        return {
-          success: false,
-          message: data.msg || '发送验证码失败',
-        };
-      }
+      const user = await task;
+      trace.log(EnterpriseAuthStage.Session, EnterpriseAuthOutcome.Succeeded, { userId: user.id, deptId: user.deptId });
+      return { success: true, message: i18nService.t('enterpriseAuthLoginSuccess'), user, token: user.token };
     } catch (error) {
-      console.error('[AuthService] sendCode error:', error);
-      return {
-        success: false,
-        message: '网络错误，请稍后重试',
-      };
+      const issue = error instanceof EnterpriseLoginSessionError ? error.issue : EnterpriseLoginSessionIssue.Profile;
+      trace.log(stage, issue === EnterpriseLoginSessionIssue.Cancelled ? EnterpriseAuthOutcome.Cancelled : EnterpriseAuthOutcome.Failed, {
+        code: profileFailure?.code,
+        httpStatus: profileFailure?.httpStatus,
+        message: profileFailure?.message || i18nService.t(issue),
+        error: error instanceof EnterpriseLoginSessionError ? error.originalError : error,
+      });
+      return { success: false, message: i18nService.t(issue), cancelled: issue === EnterpriseLoginSessionIssue.Cancelled };
     }
   }
 
-  /**
-   * 手机号验证码登录（多企业版本）
-   * @param phone 手机号
-   * @param code 验证码
-   */
-  async smsLoginMultiEnterprise(
-    phone: string, 
-    code: string
-  ): Promise<{ 
-    success: boolean; 
-    message: string; 
-    nextAction?: 'direct_login' | 'select_enterprise';
-    user?: UserInfo;
-    token?: string;
+  async passwordLogin(username: string, password: string): Promise<LoginResponse> {
+    const attempt = ++this.enterpriseLoginSequence;
+    const trace = createEnterpriseAuthTrace(EnterpriseAuthOperation.PasswordLogin, [username.trim(), password]);
+    const result = await requestPasswordLogin({ username, password }, trace);
+    if (attempt !== this.enterpriseLoginSequence) {
+      trace.log(EnterpriseAuthStage.Session, EnterpriseAuthOutcome.Cancelled);
+      return { success: false, message: '', cancelled: true };
+    }
+    if (!result.success) return result;
+    return this.completeEnterpriseLogin({ credentials: result.data, username: username.trim() }, attempt, trace);
+  }
+
+  async updateOwnPassword(request: UpdateOwnPasswordRequest): Promise<UpdateOwnPasswordResult> {
+    const trace = createEnterpriseAuthTrace(EnterpriseAuthOperation.UpdatePassword);
+    const user = this.getUserInfo();
+    const accessToken = user?.token;
+    trace.protect(request.oldPassword, request.newPassword, user?.username, accessToken);
+    if (!accessToken) {
+      const failure = { success: false as const, code: EnterpriseAuthCode.Unauthorized, message: i18nService.t('enterpriseAuthLoginExpired') };
+      trace.log(EnterpriseAuthStage.Input, EnterpriseAuthOutcome.Failed, failure);
+      return failure;
+    }
+    const attempt = this.enterpriseLoginSequence;
+    trace.log(EnterpriseAuthStage.PasswordUpdate, EnterpriseAuthOutcome.Started, { userId: user.id, deptId: user.deptId });
+    const result = await requestOwnPasswordUpdate(request, accessToken, trace);
+    const currentUser = this.getUserInfo();
+    if (attempt !== this.enterpriseLoginSequence || currentUser?.token !== accessToken || currentUser.id !== user.id || currentUser.deptId !== user.deptId) {
+      trace.log(EnterpriseAuthStage.PasswordUpdate, EnterpriseAuthOutcome.Cancelled, { userId: user.id, deptId: user.deptId });
+      return { success: false, message: '', cancelled: true };
+    }
+    if (result.success) {
+      trace.log(EnterpriseAuthStage.PasswordUpdate, EnterpriseAuthOutcome.Succeeded, { userId: user.id, deptId: user.deptId });
+    } else if (result.code === EnterpriseAuthCode.Unauthorized) {
+      await this.forceLogout(i18nService.t('enterpriseAuthLoginExpired'));
+    }
+    return result;
+  }
+
+  async sendCode(phone: string, captchaVerification = ''): Promise<SendCodeResponse> {
+    try {
+      const { getSendSmsCodeUrl } = await import('./endpoints');
+      const response = await window.electron.api.fetch({
+        url: getSendSmsCodeUrl(),
+        method: 'POST',
+        noAuth: true,
+        timeoutMs: ENTERPRISE_AUTH_TIMEOUT_MS,
+        headers: { 'Content-Type': 'application/json', 'tenant-id': '1' },
+        body: JSON.stringify({ captchaVerification, mobile: phone, scene: 21 }),
+      });
+      const failure = getAuthResponseFailure(response, 'enterpriseAuthSendCodeFailed');
+      if (failure) return failure;
+      const body = response.data as SendSmsCodeResponse;
+      if (body.data !== true) return { success: false, message: i18nService.t('enterpriseAuthSendCodeFailed') };
+      return { success: true, message: i18nService.t('enterpriseAuthCodeSent'), expireSeconds: 60 };
+    } catch {
+      return { success: false, message: i18nService.t('enterpriseAuthNetworkError') };
+    }
+  }
+
+  async smsLoginMultiEnterprise(phone: string, code: string): Promise<LoginResponse & {
+    nextAction?: EnterpriseLoginNextAction;
     preLoginToken?: string;
     enterprises?: EnterpriseIdentity[];
   }> {
-    console.log('[AuthService] smsLoginMultiEnterprise called with phone:', phone, 'code:', code);
-    
+    const attempt = ++this.enterpriseLoginSequence;
+    const trace = createEnterpriseAuthTrace(EnterpriseAuthOperation.SmsLogin, [phone, code]);
     try {
       const { getSmsLoginUrl } = await import('./endpoints');
       const url = getSmsLoginUrl();
-      console.log('[AuthService] Request URL:', url);
-
+      trace.log(EnterpriseAuthStage.Request, EnterpriseAuthOutcome.Started, { endpoint: url });
       const response = await window.electron.api.fetch({
         url,
         method: 'POST',
         noAuth: true,
-        // 登录链路必须限时：main 侧 fetch 在读 body 阶段可能僵死（body 流既不结束也
-        // 不报错），不限时会让按钮永远停在「登录中...」。与 sendCode 保持同一个值。
-        timeoutMs: 15_000,
-        headers: {
-          'Content-Type': 'application/json',
-          'tenant-id': '1',
-        },
-        body: JSON.stringify({
-          mobile: phone,
-          code: code,
-          loginChannel: '3', // 多企业登录渠道
-        }),
+        timeoutMs: ENTERPRISE_AUTH_TIMEOUT_MS,
+        headers: { 'Content-Type': 'application/json', 'tenant-id': '1' },
+        body: JSON.stringify({ mobile: phone, code, loginChannel: '3' }),
       });
-
-      console.log('[AuthService] ========== SMS Login Response ==========');
-      console.log('[AuthService] HTTP Status:', response.status);
-      console.log('[AuthService] Response OK:', response.ok);
-      console.log('[AuthService] Full Response Data:', JSON.stringify(response.data, null, 2));
-      console.log('[AuthService] ==========================================');
-
-      // 处理网络错误（data 为 null 或 response 不成功）
-      if (!response.ok || !response.data) {
-        console.log('[AuthService] Network error or empty response');
+      if (attempt !== this.enterpriseLoginSequence) {
+        trace.log(EnterpriseAuthStage.Request, EnterpriseAuthOutcome.Cancelled);
+        return { success: false, message: '', cancelled: true };
+      }
+      const responseCode = (response.data as { code?: unknown } | null)?.code;
+      const diagnostics = { httpStatus: response.status, code: typeof responseCode === 'number' ? responseCode : undefined, response: response.data };
+      if (response.status === 0) {
+        const message = describeFetchFailure(response);
+        trace.log(EnterpriseAuthStage.Request, EnterpriseAuthOutcome.Failed, { ...diagnostics, message });
+        return { success: false, message };
+      }
+      const failure = getAuthResponseFailure(response, 'enterpriseAuthLoginFailed');
+      if (failure) {
+        trace.log(EnterpriseAuthStage.Request, EnterpriseAuthOutcome.Failed, { ...diagnostics, message: failure.message });
+        return failure;
+      }
+      const loginData = (response.data as { data: MultiEnterpriseSmsLoginData | null }).data;
+      if (!loginData) {
+        trace.log(EnterpriseAuthStage.Response, EnterpriseAuthOutcome.Failed, { ...diagnostics, invalidFields: ['data'] });
+        return { success: false, message: i18nService.t('enterpriseAuthInvalidResponse') };
+      }
+      if (loginData.nextAction === EnterpriseLoginNextAction.SelectEnterprise) {
+        if (!loginData.preLoginToken || !Array.isArray(loginData.enterprises) || loginData.enterprises.length === 0) {
+          trace.log(EnterpriseAuthStage.Response, EnterpriseAuthOutcome.Failed, diagnostics);
+          return { success: false, message: i18nService.t('enterpriseAuthInvalidResponse') };
+        }
+        trace.log(EnterpriseAuthStage.EnterpriseSelection, EnterpriseAuthOutcome.Required, diagnostics);
         return {
-          success: false,
-          message: describeFetchFailure(response),
+          success: true,
+          message: i18nService.t('enterpriseAuthSelectEnterprise'),
+          nextAction: EnterpriseLoginNextAction.SelectEnterprise,
+          preLoginToken: loginData.preLoginToken,
+          enterprises: loginData.enterprises,
         };
       }
-
-      const data = response.data as {
-        code: number;
-        msg: string;
-        data: MultiEnterpriseSmsLoginData | null
-      };
-
-      console.log('[AuthService] Parsed Response Code:', data.code);
-      console.log('[AuthService] Parsed Response Msg:', data.msg);
-      console.log('[AuthService] Parsed Response Data:', JSON.stringify(data.data, null, 2));
-
-      if (data.code === 0 && data.data) {
-        const loginData = data.data;
-        
-        console.log('[AuthService] ========== Login Data Details ==========');
-        console.log('[AuthService] userId:', loginData.userId);
-        console.log('[AuthService] accessToken:', loginData.accessToken ? `${loginData.accessToken.substring(0, 20)}...` : 'null');
-        console.log('[AuthService] refreshToken:', loginData.refreshToken ? `${loginData.refreshToken.substring(0, 20)}...` : 'null');
-        console.log('[AuthService] expiresTime:', loginData.expiresTime);
-        console.log('[AuthService] nextAction:', loginData.nextAction);
-        console.log('[AuthService] preLoginToken:', loginData.preLoginToken ? `${loginData.preLoginToken.substring(0, 20)}...` : 'null');
-        console.log('[AuthService] enterprises count:', loginData.enterprises ? loginData.enterprises.length : 0);
-        if (loginData.enterprises && loginData.enterprises.length > 0) {
-          console.log('[AuthService] enterprises:', JSON.stringify(loginData.enterprises, null, 2));
-        }
-        console.log('[AuthService] ==========================================');
-        
-        // 判断 nextAction
-        if (loginData.nextAction === 'select_enterprise') {
-          // 需要选择企业
-          console.log('[AuthService] 需要选择企业');
-          return {
-            success: true,
-            message: '请选择企业',
-            nextAction: 'select_enterprise',
-            preLoginToken: loginData.preLoginToken!,
-            enterprises: loginData.enterprises!,
-          };
-        } else {
-          // 直接登录成功（单企业）
-          console.log('[AuthService] 直接登录成功');
-          
-          const user: UserInfo = {
-            id: String(loginData.userId),
-            phone: phone,
-            nickname: `用户${phone.slice(-4)}`,
-            token: loginData.accessToken!,
-            refreshToken: loginData.refreshToken!,
-            expiresTime: loginData.expiresTime!,
-          };
-          
-          // 保存用户信息
-          this.saveUserToConfig(user);
-          
-          // 保存 token 到 sqliteStore
-          await window.electron.store.set('auth_tokens', {
-            accessToken: user.token,
-            refreshToken: user.refreshToken,
-          });
-          
-          // 🔥 初始化 WebSocket 连接（登录成功后立即连接）
-          console.log('[AuthService] Initializing WebSocket connection with new token...');
-          websocketService.disconnect(); // 先断开旧连接（如果存在）
-          websocketService.connect(loginData.accessToken!);
-          
-          // 获取 newapi 配置（包括 deptId）
-          console.log('[AuthService] Fetching newapi config for direct login...');
-          const newapiConfig = await this.getUserNewapiConfig(loginData.userId!, loginData.accessToken!);
-          console.log('[AuthService] Newapi config result:', newapiConfig);
-          
-          if (newapiConfig.success && newapiConfig.deptId) {
-            user.deptId = String(newapiConfig.deptId);
-            
-            // 🔥 更新用户昵称和企业名称（使用后端返回的真实数据）
-            if (newapiConfig.nickname) {
-              user.nickname = newapiConfig.nickname;
-              user.userName = newapiConfig.nickname;
-              console.log('[AuthService] Updated nickname:', newapiConfig.nickname);
-            }
-            if (newapiConfig.enterpriseName) {
-              user.enterpriseName = newapiConfig.enterpriseName;
-              console.log('[AuthService] Updated enterpriseName:', newapiConfig.enterpriseName);
-            }
-            // 🔥 更新用户角色（从 /admin-api/system/user/get 接口获取）
-            if (newapiConfig.role) {
-              user.role = newapiConfig.role;
-              user.roleId = newapiConfig.roleId;
-              console.log('[AuthService] Updated role from user/get:', newapiConfig.role);
-            } else {
-              console.warn('[AuthService] Role not found in user/get response, defaulting to 普通角色');
-              user.role = getEnterpriseRoleDisplayLabel(undefined);
-              user.roleId = undefined;
-            }
-            
-            // 🔥 保存 NewAPI 配置（对话功能必需）
-            if (newapiConfig.apiKey && newapiConfig.apiUrl) {
-              console.log('[AuthService] Newapi config available, saving...');
-              await this.saveNewapiConfig({
-                apiKey: newapiConfig.apiKey,
-                apiUrl: newapiConfig.apiUrl,
-              });
-              console.log('[AuthService] Newapi config saved successfully');
-            } else {
-              console.log('[AuthService] Newapi config incomplete - apiKey:', !!newapiConfig.apiKey, 'apiUrl:', !!newapiConfig.apiUrl);
-            }
-            
-            // 获取企业余额
-            const balanceResult = await this.getEnterpriseBalance(newapiConfig.deptId, loginData.accessToken!);
-            if (balanceResult.success && balanceResult.balance !== undefined) {
-              user.computeBalance = balanceResult.balance;
-              console.log('[AuthService] 企业余额:', balanceResult.balance);
-            }
-            
-            this.saveUserToConfig(user);
-          }
-          
-          // 🔥 加载服务器模型列表（传入token，避免依赖Redux状态）
-          const canContinueLogin = await this.loadServerModels(loginData.accessToken!);
-          if (!canContinueLogin) {
-            return {
-              success: false,
-              message: '模型配置同步失败，请稍后重试',
-            };
-          }
-          
-          return {
-            success: true,
-            message: '登录成功',
-            nextAction: 'direct_login',
-            user: user,
-            token: user.token,
-          };
-        }
-      } else {
-        console.log('[AuthService] Login failed:', data.msg);
-        return {
-          success: false,
-          message: data.msg || '登录失败',
-        };
+      if (loginData.nextAction != null && loginData.nextAction !== EnterpriseLoginNextAction.DirectLogin) {
+        trace.log(EnterpriseAuthStage.Response, EnterpriseAuthOutcome.Failed, { ...diagnostics, invalidFields: ['nextAction'] });
+        return { success: false, message: i18nService.t('enterpriseAuthInvalidResponse') };
       }
+      trace.log(EnterpriseAuthStage.Response, EnterpriseAuthOutcome.Succeeded, diagnostics);
+      const result = await this.completeEnterpriseLogin({
+        credentials: loginData as EnterpriseLoginCredentials,
+        phone,
+      }, attempt, trace);
+      return { ...result, nextAction: EnterpriseLoginNextAction.DirectLogin };
     } catch (error) {
-      console.error('[AuthService] smsLoginMultiEnterprise error:', error);
-      return {
-        success: false,
-        message: '网络错误，请稍后重试',
-      };
+      const message = i18nService.t('enterpriseAuthNetworkError');
+      trace.log(EnterpriseAuthStage.Request, EnterpriseAuthOutcome.Failed, { message, error });
+      return { success: false, message };
     }
   }
 
-  /**
-   * 确认选择企业（多企业登录第二步）
-   * @param preLoginToken 预登录 token
-   * @param deptId 选择的企业 ID
-   */
   async confirmEnterpriseSelection(
     preLoginToken: string,
-    deptId: number
-  ): Promise<{ 
-    success: boolean; 
-    message: string; 
-    user?: UserInfo;
-    token?: string;
-  }> {
-    console.log('[AuthService] confirmEnterpriseSelection called with deptId:', deptId);
-    
+    deptId: number,
+    identity?: { phone: string; enterprise: EnterpriseIdentity },
+  ): Promise<LoginResponse> {
+    const attempt = ++this.enterpriseLoginSequence;
+    const trace = createEnterpriseAuthTrace(EnterpriseAuthOperation.ConfirmEnterprise, [preLoginToken, identity?.phone ?? '']);
     try {
       const { getSmsLoginConfirmUrl } = await import('./endpoints');
       const url = getSmsLoginConfirmUrl();
-      console.log('[AuthService] Confirm URL:', url);
-
+      trace.log(EnterpriseAuthStage.Request, EnterpriseAuthOutcome.Started, { endpoint: url, deptId });
       const response = await window.electron.api.fetch({
         url,
         method: 'POST',
         noAuth: true,
-        // 同 smsLogin：企业确认这一步也在登录链上，必须限时，不能让 UI 无限转圈。
-        timeoutMs: 15_000,
-        headers: {
-          'Content-Type': 'application/json',
-          'tenant-id': '1',
-        },
-        body: JSON.stringify({
-          preLoginToken: preLoginToken,
-          deptId: deptId,
-        }),
+        timeoutMs: ENTERPRISE_AUTH_TIMEOUT_MS,
+        headers: { 'Content-Type': 'application/json', 'tenant-id': '1' },
+        body: JSON.stringify({ preLoginToken, deptId }),
       });
-
-      // 处理网络错误（data 为 null 或 response 不成功）
-      if (!response.ok || !response.data) {
-        console.log('[AuthService] Network error or empty response');
+      if (attempt !== this.enterpriseLoginSequence) {
+        trace.log(EnterpriseAuthStage.Request, EnterpriseAuthOutcome.Cancelled);
+        return { success: false, message: '', cancelled: true };
+      }
+      const responseCode = (response.data as { code?: unknown } | null)?.code;
+      const diagnostics = { httpStatus: response.status, code: typeof responseCode === 'number' ? responseCode : undefined, response: response.data };
+      if (response.status === 0) {
+        const message = describeFetchFailure(response);
+        trace.log(EnterpriseAuthStage.Request, EnterpriseAuthOutcome.Failed, { ...diagnostics, message });
+        return { success: false, message };
+      }
+      const failure = getAuthResponseFailure(response, 'enterpriseAuthLoginFailed');
+      if (failure) {
+        trace.log(EnterpriseAuthStage.Request, EnterpriseAuthOutcome.Failed, { ...diagnostics, message: failure.message });
         return {
-          success: false,
-          message: describeFetchFailure(response),
+          ...failure,
+          needRelogin: failure.code === EnterpriseAuthCode.PreLoginExpired || failure.code === EnterpriseAuthCode.Unauthorized,
         };
       }
-
-      const data = response.data as {
-        code: number;
-        msg: string;
-        data: LoginConfirmData | null
-      };
-
-      if (data.code === 0 && data.data) {
-        console.log('[AuthService] 企业选择确认成功');
-        
-        const user: UserInfo = {
-          id: String(data.data.userId),
-          phone: '', // 由 LoginView 补充
-          nickname: '', // 由 LoginView 补充
-          userName: '', // 由 LoginView 补充
-          token: data.data.accessToken,
-          refreshToken: data.data.refreshToken,
-          expiresTime: data.data.expiresTime,
-          deptId: String(deptId),
-          enterpriseId: deptId,
-        };
-        
-        // 获取企业余额
-        const balanceResult = await this.getEnterpriseBalance(deptId, data.data.accessToken);
-        if (balanceResult.success && balanceResult.balance !== undefined) {
-          user.computeBalance = balanceResult.balance;
-          console.log('[AuthService] 企业余额:', balanceResult.balance);
-        }
-        
-        // 🔥 获取 newapi 配置（对话功能必需）
-        console.log('[AuthService] Fetching newapi config...');
-        const newapiConfig = await this.getUserNewapiConfig(data.data.userId, data.data.accessToken);
-        console.log('[AuthService] Newapi config result:', newapiConfig);
-        
-        if (newapiConfig.success) {
-          // 只有当 apiKey 和 apiUrl 都有值时才保存配置
-          if (newapiConfig.apiKey && newapiConfig.apiUrl) {
-            console.log('[AuthService] Newapi config available, saving...');
-            await this.saveNewapiConfig({
-              apiKey: newapiConfig.apiKey,
-              apiUrl: newapiConfig.apiUrl,
-            });
-            console.log('[AuthService] Newapi config saved successfully');
-          } else {
-            console.log('[AuthService] Newapi config incomplete - apiKey:', !!newapiConfig.apiKey, 'apiUrl:', !!newapiConfig.apiUrl);
-          }
-        } else {
-          console.log('[AuthService] Failed to get newapi config:', newapiConfig.message);
-        }
-        
-        // 注意：此处返回的 user 对象会在 LoginView 中补充完整信息后再保存
-        // 所以这里不立即保存到 config，而是返回给调用方
-        
-        // 保存 token 到 sqliteStore
-        await window.electron.store.set('auth_tokens', {
-          accessToken: user.token,
-          refreshToken: user.refreshToken,
-        });
-        
-        return {
-          success: true,
-          message: '登录成功',
-          user: user,
-          token: user.token,
-        };
-      } else {
-        console.log('[AuthService] Confirm failed, code:', data.code, 'msg:', data.msg);
-        
-        // 检查是否是 token 过期错误（错误码 1_002_000_016）
-        const isTokenExpired = data.msg && (
-          data.msg.includes('1_002_000_016') ||
-          data.msg.includes('token') ||
-          data.msg.includes('过期') ||
-          data.msg.includes('失效')
-        );
-        
-        return {
-          success: false,
-          message: data.msg || '确认失败',
-          // 添加一个标记表示是否需要重新登录
-          needRelogin: isTokenExpired
-        } as any;
+      const loginData = (response.data as { data: LoginConfirmData | null }).data;
+      if (!loginData) {
+        trace.log(EnterpriseAuthStage.Response, EnterpriseAuthOutcome.Failed, { ...diagnostics, invalidFields: ['data'] });
+        return { success: false, message: i18nService.t('enterpriseAuthInvalidResponse') };
       }
+      trace.log(EnterpriseAuthStage.Response, EnterpriseAuthOutcome.Succeeded, diagnostics);
+      return this.completeEnterpriseLogin({
+        credentials: { ...loginData, deptId },
+        phone: identity?.phone,
+        enterprise: identity?.enterprise,
+        waitForModels: false,
+      }, attempt, trace);
     } catch (error) {
-      console.error('[AuthService] confirmEnterpriseSelection error:', error);
-      return {
-        success: false,
-        message: '网络错误，请稍后重试',
-      };
+      const message = i18nService.t('enterpriseAuthNetworkError');
+      trace.log(EnterpriseAuthStage.Request, EnterpriseAuthOutcome.Failed, { message, error });
+      return { success: false, message };
     }
   }
 
@@ -1796,7 +1627,7 @@ class AuthService {
           userId: number; 
           accessToken: string; 
           refreshToken: string; 
-          expiresTime: string;
+          expiresTime: EnterpriseTokenExpiry;
         } | null 
       };
     
@@ -1900,6 +1731,7 @@ class AuthService {
    * @param token 访问令牌
    */
   async getEnterpriseBalance(deptId: number, token: string): Promise<{ success: boolean; balance?: number; message?: string }> {
+    const attempt = this.enterpriseLoginSequence;
     console.log('[AuthService] getEnterpriseBalance called with deptId:', deptId);
     try {
       const { getEnterpriseBalanceUrl } = await import('./endpoints');
@@ -1909,6 +1741,7 @@ class AuthService {
       const response = await window.electron.api.fetch({
         url,
         method: 'GET',
+        timeoutMs: ENTERPRISE_AUTH_TIMEOUT_MS,
         headers: {
           'Content-Type': 'application/json',
           'tenant-id': '1',
@@ -1916,6 +1749,7 @@ class AuthService {
         },
       });
 
+      if (attempt !== this.enterpriseLoginSequence) return { success: false };
       console.log('[AuthService] getEnterpriseBalance response:', response);
 
       // 处理网络错误（data 为 null）
@@ -2061,98 +1895,41 @@ class AuthService {
   /**
    * 获取用户的 newapi 配置
    */
-  async getUserNewapiConfig(userId: number, token: string): Promise<{ 
-    success: boolean; 
-    apiKey?: string; 
-    apiUrl?: string; 
-    deptId?: number; 
-    nickname?: string;
-    enterpriseName?: string;
-    role?: string; // 展示给用户的角色名称
-    roleId?: number; // 角色ID（用于权限判断）
-    message?: string 
-  }> {
-    console.log('[AuthService] getUserNewapiConfig called with userId:', userId);
+  async getUserNewapiConfig(userId: number, token: string): Promise<EnterpriseLoginProfile> {
     try {
       const { getUserNewapiConfigUrl } = await import('./endpoints');
-      const url = `${getUserNewapiConfigUrl()}?id=${userId}`;
-      console.log('[AuthService] Request URL:', url);
-
-      // 直接使用传入的 token，不使用 apiGet（因为此时 Redux Store 还没有更新）
       const response = await window.electron.api.fetch({
-        url,
+        url: getUserNewapiConfigUrl() + '?id=' + userId,
         method: 'GET',
+        timeoutMs: ENTERPRISE_AUTH_TIMEOUT_MS,
         headers: {
           'Content-Type': 'application/json',
           'tenant-id': '1',
-          'Authorization': `Bearer ${token}`,
+          Authorization: 'Bearer ' + token,
         },
       });
-
-      console.log('[AuthService] getUserNewapiConfig response:', response);
-      console.log('[AuthService] Full response.data:', JSON.stringify(response.data, null, 2));
-
-      // 处理网络错误（data 为 null 或 response 不成功）
-      if (!response.ok || !response.data) {
-        console.log('[AuthService] Network error or empty response');
-        return {
-          success: false,
-          message: '网络连接失败，请检查网络后重试',
-        };
+      const failure = getAuthResponseFailure(response, 'enterpriseAuthProfileFailed');
+      if (failure) return { ...failure, httpStatus: response.status };
+      const body = response.data as UserNewapiConfigResponse;
+      if (!body.data || typeof body.data !== 'object') {
+        return { success: false, code: body.code, httpStatus: response.status, message: i18nService.t('enterpriseAuthProfileFailed') };
       }
-
-      const data = response.data as UserNewapiConfigResponse;
-      console.log('[AuthService] Parsed data:', data);
-
-      // 🔥 检查 401 错误（账号未登录）
-      if (data.code === 401 || (data.msg && data.msg.includes('未登录'))) {
-        console.log('[AuthService] Get newapi config failed: 账号未登录 (401)');
-        return {
-          success: false,
-          message: '账号未登录',
-        };
-      }
-
-      if (data.code === 0 && data.data) {
-        console.log('[AuthService] Get newapi config success');
-        console.log('[AuthService] apiKey:', data.data.apiKey);
-        console.log('[AuthService] apiUrl:', data.data.apiUrl);
-        console.log('[AuthService] deptId:', data.data.deptId);
-        console.log('[AuthService] nickname:', data.data.nickname);
-        console.log('[AuthService] deptName:', data.data.deptName);
-        console.log('[AuthService] roles:', data.data.roles);
-        
-        const selectedRole = pickPrimaryEnterpriseRole(data.data.roles);
-        const roleId = selectedRole?.id;
-        const roleName = selectedRole
-          ? getEnterpriseRoleDisplayLabel(roleId, selectedRole.name)
-          : undefined;
-        console.log('[AuthService] extracted role by id:', { roleId, roleName });
-        
-        return {
-          success: true,
-          apiKey: data.data.apiKey ?? undefined,
-          apiUrl: data.data.apiUrl ?? undefined,
-          deptId: data.data.deptId, // 返回部门ID
-          nickname: data.data.nickname ?? undefined, // 返回昵称
-          enterpriseName: data.data.deptName ?? undefined, // 返回企业名称
-          role: roleName,
-          roleId,
-        };
-      } else {
-        console.log('[AuthService] Get newapi config failed:', data.msg);
-        return {
-          success: false,
-          message: data.msg || '获取配置失败',
-        };
-      }
-    } catch (error) {
-      console.error('[AuthService] getUserNewapiConfig error:', error);
-      // 如果是 401 错误，已经在 apiClient 中处理了
+      const profile = body.data;
+      const selectedRole = pickPrimaryEnterpriseRole(profile.roles);
       return {
-        success: false,
-        message: '网络错误，请稍后重试',
+        success: true,
+        apiKey: typeof profile.apiKey === 'string' ? profile.apiKey : undefined,
+        apiUrl: typeof profile.apiUrl === 'string' ? profile.apiUrl : undefined,
+        deptId: profile.deptId,
+        username: typeof profile.username === 'string' ? profile.username : undefined,
+        phone: typeof profile.mobile === 'string' ? profile.mobile : typeof profile.phone === 'string' ? profile.phone : undefined,
+        nickname: typeof profile.nickname === 'string' ? profile.nickname : undefined,
+        enterpriseName: typeof profile.deptName === 'string' ? profile.deptName : undefined,
+        role: selectedRole ? getEnterpriseRoleDisplayLabel(selectedRole.id, selectedRole.name) : undefined,
+        roleId: selectedRole?.id,
       };
+    } catch {
+      return { success: false, message: i18nService.t('enterpriseAuthNetworkError') };
     }
   }
 

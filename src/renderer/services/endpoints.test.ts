@@ -1,13 +1,17 @@
 import { afterEach, expect, test, vi } from 'vitest';
 
+import { EnterpriseAuthEndpoint } from '../../shared/auth/enterpriseAuth';
 import { configService } from './config';
 import {
   getEmployeeCascadeUrl,
+  getPasswordLoginUrl,
   getPortalCreditsResetActivityUrl,
   getPortalInvitationUrl,
   getPortalPricingUrl,
   getPortalProfileUrl,
   getPortalRechargeUrl,
+  getSmsLoginUrl,
+  getUpdateOwnPasswordUrl,
   PortalPricingKeyfrom,
 } from './endpoints';
 
@@ -19,6 +23,22 @@ const mockTestMode = (testMode: boolean) => {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+});
+
+test.each([
+  ['test', 'zs-admin-test.maas.com.cn'],
+  ['prod', 'zs-admin.maas.com.cn'],
+])('password endpoints follow the SMS authentication environment %s', (environment, hostname) => {
+  vi.stubEnv('NEXTWORK_API_ENV', environment);
+  const login = new URL(getPasswordLoginUrl());
+  const update = new URL(getUpdateOwnPasswordUrl());
+  const sms = new URL(getSmsLoginUrl());
+  expect(login.hostname).toBe(hostname);
+  expect(update.origin).toBe(sms.origin);
+  expect(login.origin).toBe(sms.origin);
+  expect(login.pathname).toBe(EnterpriseAuthEndpoint.PasswordLogin);
+  expect(update.pathname).toBe(EnterpriseAuthEndpoint.UpdateOwnPassword);
 });
 
 test('portal account urls use production base when test mode is disabled', () => {

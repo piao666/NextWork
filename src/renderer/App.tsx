@@ -18,6 +18,7 @@ import {
 } from '../shared/library/constants';
 import type { LibrarySessionRef } from '../shared/library/types';
 import { ProviderAuthType, ProviderName, ProviderRegistry } from '../shared/providers';
+import AccountSecurityDialog from './components/account/AccountSecurityDialog';
 import AgentsView from './components/agent/AgentsView';
 import { DEFAULT_SIDEBAR_WIDTH } from './components/agentSidebar/constants';
 import ForceExitDialog from './components/commandDispatcher/ForceExitDialog';
@@ -179,6 +180,7 @@ const App: React.FC = () => {
   const platform = electronApi?.platform ?? 'unknown';
   const [showSettings, setShowSettings] = useState(false);
   const [showLoginView, setShowLoginView] = useState(false);
+  const [showAccountSecurity, setShowAccountSecurity] = useState(false);
   const [welcomeLoginPending, setWelcomeLoginPending] = useState(false);
   const [settingsOptions, setSettingsOptions] = useState<SettingsOpenOptions & { requestId: number }>({ requestId: 0 });
 const [mainView, setMainView] = useState<'cowork' | 'skills' | 'scheduledTasks' | 'kits' | 'mcp' | 'agents' | 'sites' | 'library'>('cowork');
@@ -238,7 +240,12 @@ const initPassRunningRef = useRef(false);
   const isPortalLoggedIn = useSelector((state: RootState) => state.auth.isLoggedIn);
   const authUser = useSelector((state: RootState) => state.auth.user);
   const isCustomLoggedIn = useSelector((state: RootState) => state.login.isLoggedIn);
+  const enterpriseLoginUser = useSelector((state: RootState) => state.login.userInfo);
   const isLoggedIn = isPortalLoggedIn || isCustomLoggedIn;
+
+  useEffect(() => {
+    setShowAccountSecurity(false);
+  }, [isCustomLoggedIn, enterpriseLoginUser?.id, enterpriseLoginUser?.deptId, enterpriseLoginUser?.token]);
 
   const { logoUrl, systemName } = useEnterpriseLogo();
   const [appVersion, setAppVersion] = useState('');
@@ -1743,6 +1750,7 @@ useEffect(() => {
   }, [isInitialized, runUpdateCheck, enterpriseConfig]);
 
   const isOverlayActive = showSettings
+    || showAccountSecurity
     || showUpdateModal
     || showUpdateInstallConfirm
     || isUpdateInteractionBlocked
@@ -2014,6 +2022,7 @@ if (ENABLE_OFFICIAL_FIRST_RUN_WELCOME && privacyAgreed === false) {
       {showSettings && (
         <Settings
           onClose={handleCloseSettings}
+          onShowAccountSecurity={isCustomLoggedIn ? () => setShowAccountSecurity(true) : undefined}
           onStartAiSkin={handleStartAiSkinFromSettings}
           initialTab={settingsOptions.initialTab}
           initialTabRequestId={settingsOptions.requestId}
@@ -2038,6 +2047,13 @@ if (ENABLE_OFFICIAL_FIRST_RUN_WELCOME && privacyAgreed === false) {
         <AppUpdateInstallConfirmDialog
           onCancel={() => setShowUpdateInstallConfirm(false)}
           onConfirm={() => void installReadyUpdate()}
+        />
+      )}
+      {showAccountSecurity && isCustomLoggedIn && !showLoginView && (
+        <AccountSecurityDialog
+          key={`${enterpriseLoginUser?.id}:${enterpriseLoginUser?.deptId}`}
+          onClose={() => setShowAccountSecurity(false)}
+          onSuccess={showToast}
         />
       )}
       {showLoginView && (

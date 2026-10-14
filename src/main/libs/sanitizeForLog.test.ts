@@ -1,14 +1,47 @@
 import { describe, expect, test } from 'vitest';
 
 import { LogReporterEndpoint } from '../../shared/analytics/constants';
+import { EnterpriseAuthEndpoint } from '../../shared/auth/enterpriseAuth';
 import {
   isAnalyticsEndpointUrl,
   sanitizeLogArguments,
   sanitizeTextForLog,
   sanitizeUrlForLog,
   SENSITIVE_LOG_KEY_PATTERN,
+  serializeApiPayloadForLog,
   serializeForLog,
 } from './sanitizeForLog';
+
+describe('API authentication payload logging', () => {
+  test.each(Object.values(EnterpriseAuthEndpoint))('omits request and response payloads for %s', endpoint => {
+    const payload = {
+      username: 'private-username',
+      password: 'secret-password',
+      oldPassword: 'old-password',
+      newPassword: 'new-password',
+      accessToken: 'access-token-value',
+      refreshToken: 'refresh-token-value',
+      code: '1234',
+      apiKey: 'model-key',
+    };
+    const url = 'https://auth.example.test' + endpoint;
+    expect(serializeApiPayloadForLog(url, payload)).toBe('[redacted]');
+    expect(serializeApiPayloadForLog(url, JSON.stringify(payload))).toBe('[redacted]');
+    expect(serializeApiPayloadForLog(url, '{broken password body')).toBe('[redacted]');
+  });
+
+  test('sanitizes JSON bodies structurally without leaking escaped or nested credentials', () => {
+    const result = serializeApiPayloadForLog('https://example.test/other', JSON.stringify({
+      status: 'ok',
+      config: { oldPassword: 'old-secret', newPassword: 'new-"secret', accessToken: 'access-secret' },
+    }));
+    expect(result).toContain('ok');
+    expect(result).not.toContain('old-secret');
+    expect(result).not.toContain('new-');
+    expect(result).not.toContain('access-secret');
+    expect(serializeApiPayloadForLog('invalid url', 'sensitive text')).toBe('[redacted]');
+  });
+});
 
 // ---------------------------------------------------------------------------
 // SENSITIVE_LOG_KEY_PATTERN — make sure every expected key variant matches
