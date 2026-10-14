@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+
 import { configureStore } from '@reduxjs/toolkit';
 import { EnterpriseLoginMethod } from '@shared/auth/enterpriseAuth';
 import { createElement } from 'react';
@@ -37,7 +39,7 @@ describe('enterprise authentication UI structure', () => {
     expect(html).toContain('loginbottom.png');
     expect(html).toContain('width:900px;height:540px');
     expect(html).toContain('width:480px;height:540px');
-    expect(html).toContain('width:420px;height:540px;padding:48px 40px');
+    expect(html).toContain('width:420px;height:540px;padding:40px 39px 40px 40px');
     expect(html).toContain('focus:ring-primary/50');
     expect(html).toContain('border-l border-border-subtle');
     expect(html).toContain(i18nService.t('enterpriseAuthWorkspaceTitle'));
@@ -45,6 +47,40 @@ describe('enterprise authentication UI structure', () => {
     expect(html).toContain(i18nService.t('enterpriseAuthWorkspaceTagline'));
     expect(html).toContain(i18nService.t('enterpriseAuthWelcome'));
     expect(html).not.toContain('max-w-[480px]');
+  });
+
+  test('places the 340 by 48 tabs below registration with the specified widths and colors', () => {
+    const html = renderLogin();
+    const tabs = html.match(/<div role="tablist"[^>]*>/)?.[0] ?? '';
+    const smsTab = html.match(new RegExp(`<button[^>]*id="enterprise-login-tab-${EnterpriseLoginMethod.Sms}"[^>]*>`))?.[0] ?? '';
+    const passwordTab = html.match(new RegExp(`<button[^>]*id="enterprise-login-tab-${EnterpriseLoginMethod.Password}"[^>]*>`))?.[0] ?? '';
+    for (const className of ['h-[48px]', 'w-[340px]', 'gap-[32px]', 'border-b', 'border-solid', 'border-[#EBEBEB]']) expect(tabs).toContain(className);
+    expect(smsTab).toContain('width:70px');
+    expect(passwordTab).toContain('width:56px');
+    for (const tab of [smsTab, passwordTab]) {
+      for (const className of ['h-[48px]', 'py-[12px]', 'px-0', 'text-[14px]', 'font-medium', 'border-b-2']) expect(tab).toContain(className);
+    }
+    expect(smsTab).toContain('border-[#294AFB] text-[#294AFB]');
+    expect(passwordTab).toContain('text-[#585858]');
+    expect(html.indexOf(i18nService.t('enterpriseAuthRegister'))).toBeLessThan(html.indexOf('role="tablist"'));
+    expect(html.indexOf('role="tablist"')).toBeLessThan(html.indexOf('id="enterprise-login-phone"'));
+    expect(html).toContain('账号登录');
+  });
+
+  test('uses the design spacing and placeholder-only fields without removing accessible labels', () => {
+    const html = renderLogin();
+    expect(html).toContain('margin-top:12px');
+    expect(html).toContain('class="mb-[28px]"');
+    expect(html).toMatch(/role="tabpanel"[^>]*class="flex flex-1 flex-col mt-\[28px\]"/);
+    expect(html).toContain('class="flex flex-1 flex-col gap-[24px]"');
+    expect(html).toContain('class="mt-auto pb-[22px]"');
+    expect(html).toMatch(/class="mt-\[28px\]"><button type="submit"/);
+    expect(html).toContain('class="flex min-h-full w-[340px] shrink-0 flex-col"');
+    expect(html).toContain('class="mt-[28px] flex h-[24px] shrink-0 items-center gap-3"');
+    expect(html).toContain('for="enterprise-login-phone" class="sr-only"');
+    expect(html).toContain('for="enterprise-login-code" class="sr-only"');
+    expect(html).toContain('block h-[44px] w-full');
+    expect(html.indexOf('id="enterprise-login-terms"')).toBeLessThan(html.indexOf('type="submit"'));
   });
 
   test('starts on SMS login with both tabs and no password recovery entry', () => {
@@ -56,6 +92,34 @@ describe('enterprise authentication UI structure', () => {
     expect(html).not.toContain('id="enterprise-login-password"');
     expect(html).not.toContain('忘记密码');
     expect(html).not.toContain('找回密码');
+    expect(html).toContain('id="enterprise-login-terms"');
+    expect(html).toContain(i18nService.t('enterpriseAuthUserAgreement'));
+    expect(html).toContain(i18nService.t('enterpriseAuthPrivacyPolicy'));
+  });
+
+  test('uses the requested separate backgrounds for the artwork and login panels', () => {
+    const html = renderLogin();
+    expect(html).toContain('background:linear-gradient(180deg, #f3f3fd00 0%, #f3f3fd 100%)');
+    expect(html).toContain('background-color:#FFFFFF');
+    expect(html).not.toContain('bg-gradient-to-br from-surface-raised/30 to-surface');
+  });
+
+  test('password login shows an administrator hint rather than a hidden agreement requirement', () => {
+    const html = renderToStaticMarkup(createElement(PasswordLoginForm, {
+      isLoading: false, error: null, onError: () => {}, onSubmit: async () => {},
+    }));
+    expect(html).toContain('placeholder="请输入账号"');
+    expect(html).toContain('placeholder="请输入密码"');
+    expect(html).toContain('忘记密码请联系管理员！');
+    expect(html).toContain('mt-auto pb-[22px] text-[12px] leading-[18px] text-[#2B2B2B]');
+    expect(html).not.toContain('type="checkbox"');
+    expect(html).not.toContain(i18nService.t('enterpriseAuthUserAgreement'));
+    expect(html).not.toContain(i18nService.t('enterpriseAuthPrivacyPolicy'));
+    const source = readFileSync('src/renderer/components/login/LoginView.tsx', 'utf8');
+    const passwordHandler = source.split('const handlePasswordLogin =')[1].split('const backToLogin =')[0];
+    expect(passwordHandler).not.toContain('agreedToTerms');
+    expect(source.match(/<PasswordLoginForm[\s\S]*?<\/PasswordLoginForm>/)?.[0]).toContain('{loginError}');
+    expect(source.match(/<PasswordLoginForm[\s\S]*?<\/PasswordLoginForm>/)?.[0]).not.toContain('{feedbackAndTerms}');
   });
 
   test('renders backend messages as text in an alert without rewriting them', () => {
@@ -63,6 +127,41 @@ describe('enterprise authentication UI structure', () => {
     expect(html).toContain('role="alert"');
     expect(html).toContain('后端消息 &lt;script&gt;not executable&lt;/script&gt;');
     expect(html).not.toContain('<script>');
+  });
+
+  test('restores the padded error row with compact error-state spacing and unchanged footer spacing', () => {
+    const message = '登录失败，账号密码不正确'.repeat(20);
+    const html = renderLogin(message);
+    const alert = html.match(/<div id="enterprise-login-error"[^>]*>[\s\S]*?<\/div>/)?.[0] ?? '';
+    expect(alert).toContain('rounded-xl');
+    expect(alert).toContain('bg-red-50 p-2');
+    expect(alert).not.toContain('absolute');
+    expect(alert).not.toContain('h-[20px]');
+    expect(alert).toContain('min-w-0 flex-1 truncate');
+    expect(alert).toContain(`title="${message}"`);
+    expect(html).toContain('aria-describedby="enterprise-login-error"');
+    expect(html).toContain('class="mt-auto pb-[22px]"');
+    expect(html).toContain('class="mt-[28px] flex h-[24px] shrink-0 items-center gap-3"');
+    expect(html).toContain('class="mb-[16px]"');
+    expect(html).toContain('class="flex flex-1 flex-col mt-[18px]"');
+    expect(html).toContain('class="flex flex-1 flex-col gap-[12px]"');
+    expect(html).toMatch(/class="mt-\[28px\]"><button type="submit"/);
+    expect(html).toContain('height:540px;padding:40px 39px 40px 40px');
+    expect(renderLogin()).toContain('class="mb-[28px]"');
+    expect(renderLogin()).toContain('class="flex flex-1 flex-col mt-[28px]"');
+    expect(renderLogin()).toContain('class="flex flex-1 flex-col gap-[24px]"');
+  });
+
+  test('places password feedback in its own row before the administrator hint', () => {
+    const feedback = createElement('div', { id: 'enterprise-login-error', role: 'alert' }, 'Login failed');
+    const html = renderToStaticMarkup(createElement(PasswordLoginForm, {
+      isLoading: false, error: 'Login failed', onError: () => {}, onSubmit: async () => {}, children: feedback,
+    }));
+    expect(html).toMatch(/<label class="sr-only" for="enterprise-login-password">[\s\S]*?<input[^>]*\/><\/div><div id="enterprise-login-error"[^>]*>Login failed<\/div><p/);
+    expect(html).toContain('class="flex flex-1 flex-col gap-[12px]"');
+    expect(html).toContain('aria-describedby="enterprise-login-error"');
+    expect(html).toContain('mt-auto pb-[22px]');
+    expect(html).toMatch(/class="mt-\[28px\]"><button type="submit"/);
   });
 
   test('password login is not blocked by an SMS code or new-password length rule', () => {
@@ -84,15 +183,21 @@ describe('enterprise authentication UI structure', () => {
     expect(html.match(/ disabled=""/g)).toHaveLength(3);
   });
 
-  test('password login uses the original input and button style with terms before submit', () => {
+  test('password login preserves input and button styling with feedback and help before submit', () => {
     const html = renderToStaticMarkup(createElement(PasswordLoginForm, {
       isLoading: false, error: null, onError: () => {}, onSubmit: async () => {},
-      children: createElement('div', { id: 'shared-login-terms' }, 'Terms'),
+      children: createElement('div', { id: 'login-feedback' }, 'Error'),
     }));
     expect(html).toContain('focus:ring-primary/50');
     expect(html).toContain('background-color:var(--lobster-primary-hover)');
+    expect(html).toContain('class="flex flex-1 flex-col gap-[24px]"');
+    expect(html).toMatch(/class="mt-\[28px\]"><button type="submit"/);
+    expect(html).toContain('block h-[44px] w-full');
+    expect(html).toContain('class="h-[48px] w-full');
+    expect(html.match(/class="sr-only"/g)).toHaveLength(2);
     expect(html).toContain(i18nService.t('enterpriseAuthLoginButton'));
-    expect(html.indexOf('shared-login-terms')).toBeLessThan(html.indexOf('type="submit"'));
+    expect(html.indexOf('login-feedback')).toBeLessThan(html.indexOf(i18nService.t('enterpriseAuthPasswordHelp')));
+    expect(html.indexOf(i18nService.t('enterpriseAuthPasswordHelp'))).toBeLessThan(html.indexOf('type="submit"'));
   });
 
   test('password settings only asks for old, new and confirmed passwords', () => {
@@ -122,5 +227,6 @@ describe('enterprise authentication UI structure', () => {
     expect(markup).toContain(i18nService.t('enterpriseAuthWorkspacePrivacy'));
     expect(markup).toContain(i18nService.t('enterpriseAuthWorkspaceTagline'));
     expect(markup).toContain(i18nService.t('enterpriseAuthPasswordRules'));
+    expect(markup).toContain(i18nService.t('enterpriseAuthPasswordHelp'));
   });
 });

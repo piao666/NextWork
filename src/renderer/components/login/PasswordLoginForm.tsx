@@ -12,7 +12,7 @@ interface PasswordLoginFormProps {
   children?: ReactNode;
 }
 
-const inputClassName = 'w-full px-4 py-3 rounded-xl bg-surface border border-border text-foreground text-sm placeholder-muted focus:outline-none focus:ring-2 focus:ring-primary/50 focus:border-primary disabled:opacity-50 transition-colors';
+const inputClassName = 'block h-[44px] w-full px-4 rounded-lg bg-surface border border-[#EBEBEB] dark:border-border text-foreground text-[14px] leading-[20px] placeholder-muted focus:outline-none focus:ring-2 focus:ring-primary/50 focus:border-primary disabled:opacity-50 transition-colors';
 
 export default function PasswordLoginForm({ isLoading, error, onError, onSubmit, children }: PasswordLoginFormProps) {
   const [username, setUsername] = useState('');
@@ -30,7 +30,7 @@ export default function PasswordLoginForm({ isLoading, error, onError, onSubmit,
 
   return (
     <form
-      className="space-y-5"
+      className="flex flex-1 flex-col"
       onSubmit={async event => {
         event.preventDefault();
         if (isLoading || submittingRef.current) return;
@@ -53,8 +53,9 @@ export default function PasswordLoginForm({ isLoading, error, onError, onSubmit,
         }
       }}
     >
-      <label className="block space-y-2" htmlFor="enterprise-login-username">
-        <span className="block text-sm font-medium text-secondary">{i18nService.t('enterpriseAuthUsername')}</span>
+      <div className={`flex flex-1 flex-col ${error ? 'gap-[12px]' : 'gap-[24px]'}`}>
+      <label className="block" htmlFor="enterprise-login-username">
+        <span className="sr-only">{i18nService.t('enterpriseAuthUsername')}</span>
         <input
           id="enterprise-login-username"
           ref={usernameRef}
@@ -68,8 +69,8 @@ export default function PasswordLoginForm({ isLoading, error, onError, onSubmit,
           className={inputClassName}
         />
       </label>
-      <label className="block space-y-2" htmlFor="enterprise-login-password">
-        <span className="block text-sm font-medium text-secondary">{i18nService.t('enterpriseAuthPassword')}</span>
+      <div>
+        <label className="sr-only" htmlFor="enterprise-login-password">{i18nService.t('enterpriseAuthPassword')}</label>
         <input
           id="enterprise-login-password"
           ref={passwordRef}
@@ -83,10 +84,14 @@ export default function PasswordLoginForm({ isLoading, error, onError, onSubmit,
           aria-describedby={error ? 'enterprise-login-error' : undefined}
           className={inputClassName}
         />
-      </label>
+      </div>
       {children}
-      <div className="pt-2">
-        <button type="submit" disabled={isLoading} style={{ backgroundColor: 'var(--lobster-primary-hover)' }} className="w-full py-3 px-4 rounded-xl hover:opacity-90 text-white text-base font-medium transition-all disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2">
+      <p className="mt-auto pb-[22px] text-[12px] leading-[18px] text-[#2B2B2B]">
+        {i18nService.t('enterpriseAuthPasswordHelp')}
+      </p>
+      </div>
+      <div className="mt-[28px]">
+        <button type="submit" disabled={isLoading} style={{ backgroundColor: 'var(--lobster-primary-hover)' }} className="h-[48px] w-full px-4 rounded-lg hover:opacity-90 text-white text-[16px] leading-[24px] font-medium transition-all disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2">
           {isLoading ? (
             <>
               <svg className="animate-spin h-5 w-5" viewBox="0 0 24 24" aria-hidden="true">

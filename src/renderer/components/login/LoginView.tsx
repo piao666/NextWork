@@ -24,7 +24,7 @@ const AgreementDocument = {
   User: { title: 'enterpriseAuthUserAgreement', path: '/UserAgreement.md' },
   Privacy: { title: 'enterpriseAuthPrivacyPolicy', path: '/PrivacyPolicy.md' },
 } as const;
-const inputClassName = 'w-full px-4 py-3 rounded-xl bg-surface border border-border text-foreground text-sm placeholder-muted focus:outline-none focus:ring-2 focus:ring-primary/50 focus:border-primary disabled:opacity-50 transition-colors';
+const inputClassName = 'block h-[44px] w-full px-4 rounded-lg bg-surface border border-[#EBEBEB] dark:border-border text-foreground text-[14px] leading-[20px] placeholder-muted focus:outline-none focus:ring-2 focus:ring-primary/50 focus:border-primary disabled:opacity-50 transition-colors';
 
 export default function LoginView({ onLoginSuccess }: LoginViewProps) {
   const dispatch = useDispatch();
@@ -148,7 +148,6 @@ export default function LoginView({ onLoginSuccess }: LoginViewProps) {
   };
 
   const handlePasswordLogin = async (username: string, password: string) => {
-    if (!agreedToTerms) { rejectInput(i18nService.t('enterpriseAuthTermsRequired')); return; }
     if (!beginSubmit()) return;
     try {
       finishLogin(await authService.passwordLogin(username, password));
@@ -196,17 +195,16 @@ export default function LoginView({ onLoginSuccess }: LoginViewProps) {
 
   const isPhoneValid = authService.isValidPhone(phone);
   const isCodeValid = /^\d{4}$/.test(code);
+  const loginError = error && (
+    <div id="enterprise-login-error" role="alert" title={error} className="flex min-w-0 shrink-0 items-center gap-2 rounded-xl border border-red-200 bg-red-50 p-2">
+      <ExclamationCircleIcon className="h-4 w-4 text-red-500 shrink-0" />
+      <span className="min-w-0 flex-1 truncate text-[12px] leading-[16px] text-red-600">{error}</span>
+    </div>
+  );
   const feedbackAndTerms = (
     <>
-              {error && (
-                <div id="enterprise-login-error" role="alert" className="flex items-center gap-2 p-2 rounded-xl bg-red-50 border border-red-200">
-                  <ExclamationCircleIcon className="h-4 w-4 text-red-500 shrink-0" />
-                  <span className="text-xs text-red-600 truncate">{error}</span>
-                </div>
-              )}
-
               <div
-                className="items-start"
+                className="mt-auto pb-[22px]"
                 style={{
                   fontFamily: 'PingFang SC, -apple-system, BlinkMacSystemFont, sans-serif',
                   fontSize: '12px',
@@ -233,7 +231,7 @@ export default function LoginView({ onLoginSuccess }: LoginViewProps) {
                     }
                   }}
                 />
-                <span className="block pt-[1px]">
+                <span className="block">
                   <label htmlFor="enterprise-login-terms" style={{ color: 'var(--lobster-foreground)' }}>{i18nService.t('enterpriseAuthTermsPrefix')}</label>
                   <a
                     href="#"
@@ -284,7 +282,7 @@ export default function LoginView({ onLoginSuccess }: LoginViewProps) {
 
           <div
             className="flex flex-col relative overflow-hidden"
-            style={{ width: selectingEnterprise ? '360px' : '480px', height: '540px', transition: 'width 0.3s ease' }}
+            style={{ width: selectingEnterprise ? '360px' : '480px', height: '540px', transition: 'width 0.3s ease', background: 'linear-gradient(180deg, #f3f3fd00 0%, #f3f3fd 100%)' }}
           >
             <div style={{ padding: '48px 40px 0 40px' }}>
               <div className="mb-8">
@@ -354,18 +352,18 @@ export default function LoginView({ onLoginSuccess }: LoginViewProps) {
           </div>
 
           <div
-            className="flex flex-col bg-gradient-to-br from-surface-raised/30 to-surface border-l border-border-subtle"
+            className="flex shrink-0 flex-col overflow-y-auto border-l border-border-subtle"
             style={{
               width: selectingEnterprise ? '540px' : '420px',
               height: '540px',
-              padding: '48px 40px',
+              padding: selectingEnterprise ? '48px 40px' : '40px 39px 40px 40px',
+              backgroundColor: '#FFFFFF',
               transition: 'width 0.3s ease'
             }}
           >
             {!selectingEnterprise ? (
-              <div className="w-full space-y-5">
-              <div className="mb-8">
-                <div className="flex items-center justify-between gap-3">
+              <div className="flex min-h-full w-[340px] shrink-0 flex-col">
+              <div className={error ? 'mb-[16px]' : 'mb-[28px]'}>
                 <h3
                   style={{
                     fontFamily: 'PingFang SC, -apple-system, BlinkMacSystemFont, sans-serif',
@@ -382,23 +380,6 @@ export default function LoginView({ onLoginSuccess }: LoginViewProps) {
                 >
                   {i18nService.t('enterpriseAuthWelcome')}
                 </h3>
-              <div role="tablist" aria-label={i18nService.t('enterpriseAuthLogin')} className="flex shrink-0 items-center gap-3">
-                {[EnterpriseLoginMethod.Sms, EnterpriseLoginMethod.Password].map(tab => (
-                  <button key={tab} ref={tab === EnterpriseLoginMethod.Sms ? smsTabRef : passwordTabRef} id={`enterprise-login-tab-${tab}`} type="button" role="tab" aria-selected={method === tab} aria-controls="enterprise-login-panel" tabIndex={method === tab ? 0 : -1} disabled={isLoading} onClick={() => switchMethod(tab)}
-                    onKeyDown={event => {
-                      if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
-                      event.preventDefault();
-                      const next = tab === EnterpriseLoginMethod.Sms ? EnterpriseLoginMethod.Password : EnterpriseLoginMethod.Sms;
-                      switchMethod(next);
-                      (next === EnterpriseLoginMethod.Sms ? smsTabRef : passwordTabRef).current?.focus();
-                    }}
-                    className={`h-6 border-b-2 text-sm font-medium leading-5 transition-colors disabled:opacity-50 ${method === tab ? 'border-primary text-primary' : 'border-transparent text-secondary hover:text-foreground'}`}
-                  >
-                    {i18nService.t(tab === EnterpriseLoginMethod.Sms ? 'enterpriseAuthSmsLoginTab' : 'enterpriseAuthPasswordLoginTab')}
-                  </button>
-                ))}
-              </div>
-                </div>
                 <p
                   style={{
                     fontFamily: 'AlibabaPuHuiTi, -apple-system, BlinkMacSystemFont, sans-serif',
@@ -412,7 +393,7 @@ export default function LoginView({ onLoginSuccess }: LoginViewProps) {
                     fontFeatureSettings: '"kern" on',
                     color: 'var(--lobster-text-muted)',
                     zIndex: 1,
-                    marginTop: '8px'
+                    marginTop: '12px'
                   }}
                 >
                   <span>{i18nService.t('enterpriseAuthRegisterPrompt')}</span>
@@ -434,15 +415,34 @@ export default function LoginView({ onLoginSuccess }: LoginViewProps) {
                 </p>
               </div>
 
-              <div role="tabpanel" id="enterprise-login-panel" aria-labelledby={`enterprise-login-tab-${method}`} aria-busy={isLoading}>
+              <div role="tablist" aria-label={i18nService.t('enterpriseAuthLogin')} className="relative flex h-[48px] w-[340px] items-start gap-[32px] border-b border-solid border-[#EBEBEB] dark:border-border">
+                {[EnterpriseLoginMethod.Sms, EnterpriseLoginMethod.Password].map(tab => (
+                  <button key={tab} ref={tab === EnterpriseLoginMethod.Sms ? smsTabRef : passwordTabRef} id={`enterprise-login-tab-${tab}`} type="button" role="tab" aria-selected={method === tab} aria-controls="enterprise-login-panel" tabIndex={method === tab ? 0 : -1} disabled={isLoading} onClick={() => switchMethod(tab)}
+                    onKeyDown={event => {
+                      if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+                      event.preventDefault();
+                      const next = tab === EnterpriseLoginMethod.Sms ? EnterpriseLoginMethod.Password : EnterpriseLoginMethod.Sms;
+                      switchMethod(next);
+                      (next === EnterpriseLoginMethod.Sms ? smsTabRef : passwordTabRef).current?.focus();
+                    }}
+                    style={{ width: i18nService.getLanguage() === 'zh' ? (tab === EnterpriseLoginMethod.Sms ? 70 : 56) : undefined }}
+                    className={`flex h-[48px] shrink-0 items-center justify-center whitespace-nowrap border-b-2 border-solid px-0 py-[12px] text-[14px] font-medium leading-[22px] transition-colors disabled:opacity-50 ${method === tab ? 'border-[#294AFB] text-[#294AFB]' : 'border-transparent text-[#585858] dark:text-secondary'}`}
+                  >
+                    {i18nService.t(tab === EnterpriseLoginMethod.Sms ? 'enterpriseAuthSmsLoginTab' : 'enterpriseAuthPasswordLoginTab')}
+                  </button>
+                ))}
+              </div>
+
+              <div role="tabpanel" id="enterprise-login-panel" aria-labelledby={`enterprise-login-tab-${method}`} aria-busy={isLoading} className={`flex flex-1 flex-col ${error ? 'mt-[18px]' : 'mt-[28px]'}`}>
                 {method === EnterpriseLoginMethod.Password ? (
                   <PasswordLoginForm isLoading={isLoading} error={error} onError={setError} onSubmit={handlePasswordLogin}>
-                    {feedbackAndTerms}
+                    {loginError}
                   </PasswordLoginForm>
                 ) : (
-                  <form className="space-y-5" onSubmit={event => { event.preventDefault(); void handleSmsLogin(); }}>
-              <div className="space-y-2">
-                <label htmlFor="enterprise-login-phone" className="block text-sm font-medium text-secondary">
+                  <form className="flex flex-1 flex-col" onSubmit={event => { event.preventDefault(); void handleSmsLogin(); }}>
+                    <div className={`flex flex-1 flex-col ${error ? 'gap-[12px]' : 'gap-[24px]'}`}>
+              <div>
+                <label htmlFor="enterprise-login-phone" className="sr-only">
                   {i18nService.t('enterpriseAuthPhone')}
                 </label>
                 <div className="relative">
@@ -466,11 +466,11 @@ export default function LoginView({ onLoginSuccess }: LoginViewProps) {
                 </div>
               </div>
 
-              <div className="space-y-2">
-                <label htmlFor="enterprise-login-code" className="block text-sm font-medium text-secondary">
+              <div>
+                <label htmlFor="enterprise-login-code" className="sr-only">
                   {i18nService.t('enterpriseAuthCode')}
                 </label>
-                <div className="flex gap-3">
+                <div className="flex gap-[8px]">
                   <input
                     id="enterprise-login-code"
                     type="text"
@@ -480,7 +480,9 @@ export default function LoginView({ onLoginSuccess }: LoginViewProps) {
                     onChange={event => { setCode(event.target.value.replace(/\D/g, '').slice(0, 4)); dispatch(clearError()); }}
                     placeholder={i18nService.t('enterpriseAuthCodePlaceholder')}
                     disabled={isLoading || !codeSent || sentPhone !== phone}
-                    className={`${inputClassName} min-w-0 flex-1 disabled:bg-surface-raised`}
+                    aria-invalid={Boolean(error)}
+                    aria-describedby={error ? 'enterprise-login-error' : undefined}
+                    className={`${inputClassName} min-w-0 flex-1`}
                     maxLength={4}
                   />
                   <button
@@ -491,20 +493,22 @@ export default function LoginView({ onLoginSuccess }: LoginViewProps) {
                       backgroundColor: (isLoading || countdown > 0 || !isPhoneValid) ? 'var(--lobster-surface-raised)' : 'var(--lobster-primary-hover)',
                       color: (isLoading || countdown > 0 || !isPhoneValid) ? 'var(--lobster-text-muted)' : '#FFFFFF'
                     }}
-                    className="px-4 py-3 rounded-xl text-sm font-medium hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed transition-all whitespace-nowrap"
+                    className="h-[44px] min-w-[100px] shrink-0 px-3 rounded-lg text-[14px] font-medium leading-[20px] hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed transition-all whitespace-nowrap"
                   >
                     {countdown > 0 ? `${countdown}s` : i18nService.t('enterpriseAuthSendCode')}
                   </button>
                 </div>
               </div>
 
+                    {loginError}
                     {feedbackAndTerms}
-              <div className="pt-2">
+                    </div>
+              <div className="mt-[28px]">
                 <button
                   type="submit"
                   disabled={isLoading || !codeSent || sentPhone !== phone || !isCodeValid}
                   style={{ backgroundColor: 'var(--lobster-primary-hover)' }}
-                  className="w-full py-3 px-4 rounded-xl hover:opacity-90 text-white text-base font-medium transition-all disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
+                  className="h-[48px] w-full px-4 rounded-lg hover:opacity-90 text-white text-[16px] leading-[24px] font-medium transition-all disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
                 >
                   {isLoading ? (
                     <>
@@ -525,8 +529,7 @@ export default function LoginView({ onLoginSuccess }: LoginViewProps) {
               </div>
 
               <div
-                className="flex items-center gap-3"
-                style={{ paddingTop: '8px' }}
+                className="mt-[28px] flex h-[24px] shrink-0 items-center gap-3"
               >
                 <div
                   style={{
