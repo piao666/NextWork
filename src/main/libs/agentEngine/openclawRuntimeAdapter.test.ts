@@ -8587,6 +8587,7 @@ function createTurnRecoveryHarness(runId: string) {
     runTurn(sessionId: string, prompt: string, options: Record<string, unknown>): Promise<void>;
     syncFinalAssistantWithHistory(): Promise<void>;
     turnRecoveryStepCounters: Map<string, number>;
+    handleAgentLifecycleEvent(sessionId: string, data: unknown, eventRunId?: string): void;
   };
   const runTurnSpy = vi.spyOn(inner, 'runTurn').mockResolvedValue();
   vi.spyOn(inner, 'syncFinalAssistantWithHistory').mockResolvedValue();
@@ -8697,6 +8698,56 @@ test('chat final error stops auto-healing once the session step budget is spent'
     expect(h.runTurnSpy).not.toHaveBeenCalled();
     expect(h.errorSpy).toHaveBeenCalled();
     expect(h.session.status).toBe('error');
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+// 同一次 run 失败会从两条终态各来一遍（lifecycle phase=error 先到、chat state=error
+// 后到，中间隔几十毫秒到几十秒）。限流那一轮第一遍**只排定时器不 cleanup**，所以
+// turn 与 knownRunIds 都还活着，lifecycle 的 20s 兜底回调会**再进一次**
+// maybeAutoRetryTurn —— 没有 turnRecoveryInFlight 守卫时它把同一笔账再记一次
+// （step 1→2）、并把限流等待重新计时；三步重试就白吃六步预算，第 4 步该换模型时
+// 直接 total-budget 停，换模型永远轮不到（2026-10-14 真机注入 500 实测到的缺陷）。
+test('the same failed run reported twice spends only one recovery step', async () => {
+  vi.useFakeTimers();
+  try {
+    const h = createTurnRecoveryHarness('run-error-double-exit');
+    // 限流判据走结构化字段：第一遍排的是延迟重驱（turn 不 cleanup），这正是守卫要兜的场景。
+    const failure = {
+      state: 'final',
+      runId: h.turn.runId,
+      sessionKey: h.sessionKey,
+      stopReason: 'error',
+      errorMessage: 'Rate limit exceeded.',
+      failoverReason: 'rate_limit',
+      message: { role: 'assistant', content: '' },
+    };
+
+    // 出口 1：lifecycle phase=error（引擎先发的那条）。它自己只置状态位 + 排 20s 兜底。
+    h.inner.handleAgentLifecycleEvent(
+      h.session.id,
+      { phase: 'error', error: 'Rate limit exceeded.' },
+      h.turn.runId,
+    );
+    // 出口 2：chat state=error —— 真正排定自愈的那一遍。
+    h.adapter.handleChatEvent(failure, 1);
+    await Promise.resolve();
+    await Promise.resolve();
+    // 延迟重驱：此刻只有定时器在等，一步都还没发出去，预算也还没扣。
+    expect(h.runTurnSpy).not.toHaveBeenCalled();
+    expect(h.inner.turnRecoveryStepCounters.get(h.session.id)).toBeUndefined();
+
+    // lifecycle 的 20s 兜底回调 = 同一次失败的第三条来路，必须被守卫原样接管。
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(h.inner.turnRecoveryStepCounters.get(h.session.id)).toBeUndefined();
+    expect(h.runTurnSpy).not.toHaveBeenCalled();
+
+    // 到点只发一次重驱、只记一步 —— 换模型的第 4 步预算还在。
+    await vi.advanceTimersByTimeAsync(41_000);
+    expect(h.runTurnSpy).toHaveBeenCalledOnce();
+    expect(h.runTurnSpy.mock.calls[0][2]).toMatchObject({ turnRetrySameModelAttempts: 1 });
+    expect(h.inner.turnRecoveryStepCounters.get(h.session.id)).toBe(1);
   } finally {
     vi.useRealTimers();
   }
