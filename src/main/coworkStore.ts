@@ -570,6 +570,15 @@ export interface CoworkMessageMetadata {
   toolUseId?: string | null;
   error?: string;
   errorDetail?: CoworkErrorDetail;
+  /**
+   * 这条错误消息来自哪次定时任务运行（引擎 cron finished 事件里的 `jobId`）。
+   *
+   * 渲染侧据此把错误条按钮从「重试」（= 原样重发上一条用户消息，走普通对话轮，
+   * 没有 job 上下文，引擎不会按 `delivery.mode` 投递到钉钉）换成「重新运行该任务」
+   * （走 ScheduledTaskIpc.RunManually → cronJobService.runJob，投递照常）。
+   * 只有 cron 出口会写它，普通对话失败一律没有。
+   */
+  cronJobId?: string;
   isError?: boolean;
   isStreaming?: boolean;
   isFinal?: boolean;

@@ -145,10 +145,21 @@ import { NimQrLoginIpc } from './ipcHandlers/nimQrLogin';
 import { OpenClawSessionIpc } from './openclawSession/constants';
 import { OpenClawSessionPolicyIpc } from './openclawSessionPolicy/constants';
 
+// 主进程通过 webPreferences.additionalArguments 注入的环境身份。渲染进程页面
+// 上下文里没有 process（nodeIntegration=false），构建期烘焙的那份
+// NEXTWORK_APP_PROFILE 一旦为空就会让 test 包落到 prod 域名，所以这里把主进程
+// 已经解析好的值原样交给 renderer（见 main.ts 的 additionalArguments）。
+const readInjectedAppProfile = (): string => {
+  const prefix = '--nextwork-app-profile=';
+  const matched = process.argv.find((arg) => arg.startsWith(prefix));
+  return matched ? matched.slice(prefix.length) : '';
+};
+
 // 暴露安全的 API 到渲染进程
 contextBridge.exposeInMainWorld('electron', {
   platform: process.platform,
   arch: process.arch,
+  appProfile: readInjectedAppProfile(),
   store: {
     get: (key: string) => ipcRenderer.invoke('store:get', key),
     set: (key: string, value: any) => ipcRenderer.invoke('store:set', key, value),

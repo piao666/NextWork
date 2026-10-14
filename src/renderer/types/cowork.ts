@@ -89,6 +89,8 @@ export interface CoworkMessageMetadata {
   toolUseId?: string | null;
   error?: string;
   errorDetail?: CoworkErrorDetail;
+  /** 这条错误来自哪次定时任务运行（cron 出口才写）；按钮据此换成「重新运行该任务」。 */
+  cronJobId?: string;
   isError?: boolean;
   isStreaming?: boolean;
   isFinal?: boolean;

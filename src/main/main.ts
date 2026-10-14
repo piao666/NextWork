@@ -198,7 +198,7 @@ import type { ShellOpenFailureReason as ShellOpenFailureReasonType } from '../sh
 import { type ShellGetBrowserAppsInput, ShellIpc, ShellOpenFailureReason } from '../shared/shell/constants';
 import { buildAccountOwnerKey, LOCAL_ACCOUNT_OWNER_KEY } from './accountOwner';
 import { AgentManager } from './agentManager';
-import { APP_NAME, APP_USER_MODEL_ID, DB_FILENAME, DEEP_LINK_PROTOCOLS, PRODUCT_NAME } from './appConstants';
+import { APP_NAME, APP_PROFILE, APP_USER_MODEL_ID, DB_FILENAME, DEEP_LINK_PROTOCOLS, PRODUCT_NAME } from './appConstants';
 import { applyMacAppMenu } from './appMenu';
 import { createLocalFileProtocolResponse } from './artifactLocalFileProtocol';
 import { authQuotaGateStateFromQuota, AuthSubscriptionStatus, createDefaultAuthQuotaGateState, normalizeAuthQuota } from './authQuota';
@@ -612,6 +612,7 @@ import { registerVoiceInputPermissionHandler } from './permissions/voiceInputPer
 import { isHiddenUserPluginId, PluginManager } from './plugins/pluginManager';
 import { collectAppEvidence } from './sessionDiagnostics/appEvidence';
 import { collectEngineEvidence } from './sessionDiagnostics/engineEvidence';
+import { collectEnvironmentEvidence } from './sessionDiagnostics/environment';
 import { collectMachineLogEntries, type LogSourceSpec } from './sessionDiagnostics/logManifest';
 import { type OpenClawSkillStatusEntry, SkillManager } from './skills/skillManager';
 import { getSkillServiceManager } from './skills/skillServices';
@@ -14105,9 +14106,12 @@ if (sessionAgentId !== 'main') {
         userDataPath: app.getPath('userData'),
         sessionId: session.id,
       });
+      // 环境证据与会话无关（整机一份），但正是它解释得了「会话里只有一句
+      // 凭证同步失败」的那类故障 —— 见 environment.ts 的文件头注释。
+      const environment = collectEnvironmentEvidence();
       return {
-        entries: [...engine.entries, ...appSide.entries],
-        sections: [...engine.sections, ...appSide.sections],
+        entries: [...engine.entries, ...appSide.entries, ...environment.entries],
+        sections: [...engine.sections, ...appSide.sections, ...environment.sections],
       };
     },
   });
@@ -17503,6 +17507,13 @@ if (sessionAgentId !== 'main') {
         sandbox: false,
         webSecurity: true,
         preload: PRELOAD_PATH,
+        // 渲染进程的环境身份由主进程给出，而不是构建期烘焙进 renderer bundle。
+        // renderer 自己推断时只有 import.meta.env.DEV（打包后恒 false）可兜底，
+        // 于是 test 包会静默落到 prod 域名：拿测试环境 token 打生产接口 → 401 →
+        // 强制登出 → 定时任务没有凭证（2026-10-13 现场，main-2026-10-13.log
+        // 15:10:39 那条 enterprise/logo 401）。主进程的 APP_PROFILE 有
+        // inferPackagedAppProfile() 兜底，这里把同一个值交给 preload。
+        additionalArguments: [`--nextwork-app-profile=${APP_PROFILE}`],
         backgroundThrottling: false,
         devTools: isDev,
         spellcheck: false,

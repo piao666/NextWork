@@ -354,8 +354,12 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // 所以这条**绝不能复用上面两条**（它们都指向「继续」）：点「继续」发出去的
     // 还是那 200k 上下文，还是被夹到 1，用户会原地撞墙撞到放弃。正解是新建对话。
     //
-    // 判据只看引擎证据：stopReason=length **且**引擎原文归类为 ModelNoVisibleReply
-    //（见 resolveOpenClawOutputLimitErrorMessage 的第三参数）。
+    // 判据只看引擎证据：stopReason=length **且**这一轮几乎没有可见输出。两条来路
+    //（见 resolveOpenClawOutputLimitErrorMessage 的第三参数）：① 一个字都没吐，
+    // 引擎原文归类为 ModelNoVisibleReply；② 吐了 1 个 token 就撞 length
+    //（isOutputLimitNoSpaceVisibleText，2026-10-14 诊断包 7edb406b 补）——
+    // 后者原先从 chat.final 那条出口漏过去，被当成「模型话太多写不完」，卡片只给
+    // 「继续」，点一次撞一次。
     coworkErrorOutputLimitNoSpace:
       '这次对话的内容已经超出模型能处理的长度，模型没有空间生成回复。请新建对话继续。',
     coworkBtwDisconnected: 'AI 引擎连接中断，顺便问问未能完成。',

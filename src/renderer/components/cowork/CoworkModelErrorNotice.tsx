@@ -26,6 +26,11 @@ import { MessageCopyButton } from './MessageActionButton';
  * 2026-10-12 再收一种：上下文溢出、引擎自动整理没腾出空间（`contextOverflow`）——
  * 它挂在这里时唯一的按钮是「重试」，而这条错误原样重发必然再撞同一堵墙。处置仍是
  * **挪出错误条**（进上面那张提问卡片），不是在这里换一个按钮。
+ *
+ * 2026-10-13：按钮的**文案**可由调用方替换（`retryLabel`），动作也随之换 —— 定时
+ * 任务会话里换成「重新运行该任务」（重跑 job，投递钉钉 + 记一条运行历史），因为
+ * 「重试」= 重发上一条用户消息，没有 job 上下文。这是文案层的最小开口，不是把
+ * 「按错误类型换动作」那套加回来。
  */
 interface CoworkModelErrorNoticeProps {
   /** 友好主文案（复用 cowork 错误分类的 i18n 文案）。 */
@@ -49,6 +54,17 @@ interface CoworkModelErrorNoticeProps {
    * 唯一的出口藏掉，用户看到的就是「一直卡死」（2026-09-28 用户实证）。
    */
   retryDisabled?: boolean;
+  /**
+   * 主按钮文案，默认「重试」。
+   *
+   * 2026-10-13 用户现场开的第二个例外（第一个见上面那段「输出长度上限」）：
+   * 定时任务会话里的失败，按钮不是把上一条用户消息重发一次，而是**重跑那个任务**
+   *（ScheduledTaskIpc.RunManually → cronJobService.runJob）。重发走的是普通对话轮，
+   * 没有 job 上下文，引擎不会按 `delivery.mode = announce` 投递钉钉，任务记录也不会
+   * 多一条 —— 用户点完的原话是「对话页面确实重试了，但消息没有推送到钉钉机器人」。
+   * 文案由调用方给（`coworkErrorRerunScheduledTask`），组件不判会话类型。
+   */
+  retryLabel?: string;
 }
 
 /**
@@ -81,6 +97,7 @@ const CoworkModelErrorNotice: React.FC<CoworkModelErrorNoticeProps> = ({
   detailText: rawDetailText,
   onRetry,
   retryDisabled = false,
+  retryLabel,
 }) => {
   // 最后一道闸：报错文案里不允许出现内部引擎名/旧品牌名（OpenClaw、LobsterAI，
   // 大小写都不算）。派生链路各自清洗过一轮，这里兜的是以后新接的错误来源 ——
@@ -196,9 +213,11 @@ const CoworkModelErrorNotice: React.FC<CoworkModelErrorNoticeProps> = ({
           >
             {/* 错误条只有一个动作：把上一条用户消息重发一次。2026-10-08 用户拍板
                 「永远都是重试」—— 此前欠费 / 认证 / 模型类换成「去充值」「重新登录」
-                「切换模型」的那版已取消；2026-10-10 又给输出长度上限开了唯一的例外
-                （换成「继续 / 新建对话」，见上面那个分支）。 */}
-            {i18nService.t('retry')}
+                「切换模型」的那版已取消；2026-10-10 给输出长度上限开了唯一的例外
+                （换成「继续 / 新建对话」，见上面那个分支）；2026-10-13 再开一个：
+                定时任务会话换成「重新运行该任务」（retryLabel，见该 prop 的注释），
+                因为重发普通对话轮不会投递钉钉、也不会留下任务记录。 */}
+            {retryLabel ?? i18nService.t('retry')}
           </button>
         ) : null}
       </div>

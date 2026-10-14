@@ -68,6 +68,7 @@ import {
   readOutputLimitPromptResolutions,
   writeOutputLimitPromptResolution,
 } from '../../services/outputLimitPromptPreference';
+import { scheduledTaskService } from '../../services/scheduledTask';
 import { RootState } from '../../store';
 import {
   selectCoworkConfig,
@@ -5218,6 +5219,9 @@ if (isAgentBrowserPreviewTabOpen) {
     if (resolved && resolvedOutputLimitMessageIds.has(resolved.messageId)) return null;
     return resolved;
   }, [currentSession?.id, dismissedErrorMessageId, messages, resolvedOutputLimitMessageIds]);
+  // 这条活动错误是不是定时任务跑出来的（有 jobId）。有的话错误条按钮走「重新运行
+  // 该任务」（见 handleRerunScheduledTask），没有才是普通的「重试」。
+  const errorBarCronJobId = activeError?.cronJobId ?? null;
   // 只要当前这条活动错误是超限形状，就把这次超限记下来 —— 后面同一轮的失败顶上来的
   // 时候，靠这份快照把形态钉回去（判据与理由见 stickyOutputLimit 的说明）。
   // 用**压制后**的 activeError 而不是原始 resolved：用户处置过的超限本来就不该再粘。
@@ -5452,6 +5456,24 @@ if (isAgentBrowserPreviewTabOpen) {
   }, [activeError, beginErrorBarResend, buildSkillRoutingFromSelection, onContinue]);
 
   /**
+   * 定时任务会话里错误条的主按钮：**重跑那个任务**，不是重发上一条用户消息。
+   *
+   * 2026-10-13 用户现场（会话 `[钉钉] 060600286821508330`）：点「重试」后对话页确实
+   * 重发了一轮，但钉钉没收到、定时任务的运行历史也没多一条。原因是重试走
+   * `onContinue`（= continueSession，普通对话轮），没有 job 上下文，引擎不会按
+   * `delivery.mode = announce` 投递。走 ScheduledTaskIpc.RunManually →
+   * cronJobService.runJob 才是「重新运行该任务」：投递照常、运行记录照常。
+   *
+   * 失败时 runManually 自己已经 toast + 解锁按钮（见 services/scheduledTask.ts），
+   * 这里不再补一层提示；`.catch` 只为吞掉未处理的 rejection。
+   */
+  const handleRerunScheduledTask = useCallback((jobId: string) => {
+    void scheduledTaskService.runManually(jobId).catch(() => {
+      // 失败原因已由 runManually 提示（toast），这里不重复。
+    });
+  }, []);
+
+  /**
    * 输出长度上限的「继续」：在**当前会话**里补发一句「继续」，让模型从中断处接着做。
    *
    * 为什么不复用重试：重试发的是 `retryPrompt`（本轮最初那条用户消息），等于把
@@ -5509,8 +5531,15 @@ if (isAgentBrowserPreviewTabOpen) {
     // 压缩期间刻意不收卡片：这段 Promise 没结完，提问卡片自己就是进行中态（按钮禁用 +
     // 转圈）—— 那次实测压了 221 秒，收掉用户只能干瞪眼。压缩没成也把卡片留着，
     // 用户还能改选「新建对话」。
-    const compacted = await coworkService.compactContext(sessionId).catch(() => false);
-    if (!compacted) return;
+    //
+    // ⚠️ 「压不动」（ok=true 但 compacted=false，引擎回的 Noop）**不算压成**：那时
+    // 上下文一点没变，接着发出去的「继续」还是那份顶穿窗口的上下文，必然原地再撞
+    // 一次 —— 用户看到的就是「点了没反应、卡片又弹回来」。2026-10-14 诊断包
+    // 7edb406b 的会话 `toolResultReducibleChars=0`，正是压不动的那种。
+    // 这一支不用额外收卡片：Noop 会往会话里补一条「未能压缩出更多空间」的系统消息，
+    // 尾部那条错误因此不再算「最新非噪声消息」，错误条与卡片都会自己消失。
+    const compaction = await coworkService.compactContext(sessionId).catch(() => null);
+    if (!compaction?.ok || !compaction.compacted) return;
     // 压缩会往会话里补一条系统消息，尾部那条错误因此不再算「最新非噪声消息」，
     // 错误条与卡片都会自己消失 —— 所以用点下去那一刻扣下的快照走公共前置
     //（收错误组 + 点亮「正在准备请求…」）。
@@ -7081,14 +7110,25 @@ if (isAgentBrowserPreviewTabOpen) {
               detailLine={activeError.detailLine}
               detailText={activeError.detailText}
               // 上下文装不下的三种形态已挪到下面的交互槽位去问（走提问卡片），
-              // 走到这里的都是其余错误 —— 照旧「重试」。
-              onRetry={handleRetryActiveError}
+              // 走到这里的都是其余错误 —— 照旧「重试」；唯一的例外是定时任务
+              // 跑出来的那一轮，按钮换成「重新运行该任务」（见 errorBarCronJobId）。
+              onRetry={
+                errorBarCronJobId
+                  ? () => handleRerunScheduledTask(errorBarCronJobId)
+                  : handleRetryActiveError
+              }
+              retryLabel={
+                errorBarCronJobId
+                  ? i18nService.t('coworkErrorRerunScheduledTask')
+                  : undefined
+              }
               // 判据与 handleRetryActiveError 同源：错误条可见就说明这一轮已经终态，
               // 此时 isSessionBusy 只可能是残留位（终态事件没送到 renderer）。拿它
               // 置灰等于把重试入口直接藏掉 —— 用户看到的就是「一直卡死」。
               // 唯一会置灰的情况：尾部的错误前面没有可重发的 user 消息
-              //（`retryPrompt` 为空），重试没有载荷可发。
-              retryDisabled={!activeError.retryPrompt}
+              //（`retryPrompt` 为空），重试没有载荷可发。重跑任务不吃这个载荷
+              //（jobId 就是全部所需），所以定时任务那条分支不置灰。
+              retryDisabled={!errorBarCronJobId && !activeError.retryPrompt}
             />
           ) : null}
           {/* 系统交互槽位：停下来等用户回答的几类交互（提问 / 执行权限 / 计划确认 /

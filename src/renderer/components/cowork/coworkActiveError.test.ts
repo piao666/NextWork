@@ -389,6 +389,34 @@ test('输出上限·上下文写满：引擎原文是「没有可见回复」时
   expect(result?.title).toBe(OUTPUT_LIMIT_NO_SPACE_COPY);
 });
 
+test('输出上限·上下文写满：chat.final 出口只带 errorKey、没有引擎原文时同样只给「新建对话」', () => {
+  // 2026-10-14 诊断包 7edb406b 的真实现场：定时任务复用同一个会话跑到 265k tokens
+  // 顶穿 200k 窗口，transport 把输出额度夹成 1 个 token，模型每轮只吐两三个字就撞
+  // length —— 终态于是走 chat.final 而不是 chat.error，**引擎原文根本不存在**
+  //（技术详情里只有「停止原因: length」）。只认 rawErrorMessage 的那条判据在这里
+  // 全部落空，会被判成「模型话太多写不完」→ 卡片只给「继续」→ 点一次撞一次。
+  // 主进程从 chat.final 出口补落 errorKey 之后，这条必须认出来。
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '继续' }),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: OUTPUT_LIMIT_NO_SPACE_COPY,
+      metadata: {
+        error: OUTPUT_LIMIT_NO_SPACE_COPY,
+        errorKey: 'coworkErrorOutputLimitNoSpace',
+        isIncomplete: true,
+        isTruncated: true,
+        stopReason: 'length',
+      },
+    }),
+  ]);
+
+  expect(result).not.toBeNull();
+  expect(result?.outputLimitStopped).toBe(true);
+  expect(result?.outputLimitNoSpace).toBe(true);
+});
+
 test('限流、超时等其它错误不标记可「继续」（仍是重试）', () => {
   const rateLimited = resolveActiveCoworkError([
     message({ id: 'u1', type: 'user', content: '更新下数据看板sheet数据' }),
@@ -597,4 +625,52 @@ test('删除任务/取消运行中止的一轮：文案与详情页的「本次�
   expect(result).not.toBeNull();
   expect(result?.title).toBe(i18nService.t('scheduledTasksRunCancelled'));
   expect(result?.title).not.toBe(i18nService.t('scheduledTasksRunCancelledJobPaused'));
+});
+
+// ── 定时任务会话里的按钮分派（2026-10-13 现场）───────────────────────────────
+// 定时任务那一轮失败时，错误条按钮不是「重试」（= 重发上一条用户消息，没有 job
+// 上下文，引擎不会投递钉钉）而是「重新运行该任务」。判据就是这里的 cronJobId：
+// 有它 → 调用方走 ScheduledTaskIpc.RunManually；没有 → 照旧重试。
+
+test('cron 出口写下的 cronJobId 会被带出来', () => {
+  const jobId = '91716a7e-d766-495f-aca0-8edeb0e85e20';
+  const result = resolveActiveCoworkError([
+    cronTurnUser('u1', '每天发一条英语口语对话'),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: '模型凭证未同步成功，请重启应用或重新登录后再试。',
+      metadata: {
+        error: '模型凭证未同步成功，请重启应用或重新登录后再试。',
+        isError: true,
+        cronJobId: jobId,
+      },
+    }),
+  ]);
+
+  expect(result?.cronJobId).toBe(jobId);
+});
+
+test('错误消息没带 cronJobId 时，回落到这一轮入口的 cron sessionKey', () => {
+  const jobId = '91716a7e-d766-495f-aca0-8edeb0e85e20';
+  const result = resolveActiveCoworkError([
+    message({
+      id: 'u1',
+      type: 'user',
+      content: '每天发一条英语口语对话',
+      metadata: { openclawCronRunSessionKey: `agent:main:cron:${jobId}:run:run-1` },
+    }),
+    idleTimeoutError('e1'),
+  ]);
+
+  expect(result?.cronJobId).toBe(jobId);
+});
+
+test('普通对话失败没有 cronJobId，按钮照旧是「重试」', () => {
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '帮我看下这个' }),
+    idleTimeoutError('e1'),
+  ]);
+
+  expect(result?.cronJobId).toBeNull();
 });

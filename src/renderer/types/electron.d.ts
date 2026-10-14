@@ -649,6 +649,8 @@ interface HtmlShareResult {
 interface IElectronAPI {
   platform: string;
   arch: string;
+  /** 主进程解析好的 APP_PROFILE（dev | dev-prod | test | prod）；未注入时为空串。 */
+  appProfile: string;
   store: {
     get: (key: string) => Promise<any>;
     set: (key: string, value: any) => Promise<void>;

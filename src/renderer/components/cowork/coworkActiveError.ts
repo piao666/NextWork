@@ -11,6 +11,7 @@ import {
   parseCoworkErrorDetail,
   sanitizeCoworkErrorBrandText,
 } from '../../../shared/cowork/errorDetail';
+import { parseOpenClawCronSessionKey } from '../../../shared/cowork/openclawCronSessionKey';
 import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
 import {
   hasStructuredCoworkErrorCause,
@@ -132,6 +133,21 @@ export interface ActiveCoworkError {
     selectedTextSnippets?: CoworkSelectedTextSnippet[];
     browserAnnotations?: CoworkBrowserAnnotationMessageBatch[];
   };
+  /**
+   * 这一轮的失败来自哪次定时任务运行（引擎 cron finished 事件里的 jobId）。
+   *
+   * 2026-10-13 用户现场：定时任务会话里点「重试」只是把上一条用户消息再发一次
+   *（普通对话轮，没有 job 上下文），引擎不会按 `delivery.mode = announce` 投递，
+   * 于是「对话页重试了、钉钉没收到、任务本身也没重跑」。有 jobId 时按钮改走
+   * ScheduledTaskIpc.RunManually 重跑该任务，投递与记录才跟着回来。
+   *
+   * 两个来路，前者优先：
+   *   1. 错误消息 metadata.cronJobId —— 主进程 cron 失败出口直接写下的；
+   *   2. 这一轮入口那条 user 消息的 openclawCronRunSessionKey
+   *     （`agent:<agentId>:cron:<jobId>:run:<runId>`）里解析出来的。
+   * 普通对话失败两个都没有，恒为 null（按钮照旧「重试」）。
+   */
+  cronJobId: string | null;
 }
 
 const DETAIL_LINE_MAX_CHARS = 240;
@@ -201,18 +217,29 @@ const isOutputLimitStopMessage = (message: CoworkMessage): boolean => {
 /**
  * 这条输出上限是**上下文窗口写满**的形态吗。
  *
- * 判据是引擎原文：`handleChatError` 的输出上限分支会把上一轮那条通用失败文案
- *（"Agent couldn't generate a response."）作为 rawErrorMessage 归一进技术详情
- *（见该分支的注释 ③），而这句话本身就是引擎「只出思考、没有可见输出」那条出口
- *（reasoning-only retries exhausted）的签名 —— 也就是输出额度被夹到极小的现场。
+ * 判据一（优先）：主进程落库的 `metadata.errorKey`。文案会漂移、key 不会，理由与
+ * `hasNamedCause` 里那段完全相同。**这条是 2026-10-14 补的**：在此之前只认下面那条
+ * 引擎原文，而那份原文只在 chat.error 那条出口上（见判据二），从 chat.final 来的
+ * 上下文写满一个都漏。
  *
- * 只认 errorDetail 里那条原文，不看落库后的正文：正文已经被换成我们自己的判词，
- * 拿它分类等于自己认自己。诊断包 b8c1ad37 的形态正是如此（errorDetail.stopReason
- * = "length" + rawErrorMessage = 那句原文），完整推演见 main/i18n.ts 的
- * coworkErrorOutputLimitNoSpace。
+ * 判据二（历史消息）：`handleChatError` 的输出上限分支会把上一轮那条通用失败文案
+ *（"Agent couldn't generate a response."）作为 rawErrorMessage 归一进技术详情，
+ * 而这句话本身就是引擎「只出思考、没有可见输出」那条出口（reasoning-only retries
+ * exhausted）的签名。只认 errorDetail 里那条原文，不看落库后的正文：正文已经被换成
+ * 我们自己的判词，拿它分类等于自己认自己。诊断包 b8c1ad37 的形态正是如此。
+ *
+ * 两种形态的差别只在**这一轮吐没吐出可见字符**，处置却是同一条（新建对话）：
+ *   - 一个字都没吐 → chat.error 出口 → 靠判据二命中；
+ *   - 吐了 1 个 token 就撞 length → chat.final 出口，引擎原话根本不存在
+ *     → 只能靠判据一。
+ *
+ * 2026-10-14 诊断包 7edb406b 就是后者：上下文 265k 顶穿 200k 窗口，transport 把
+ * 输出额度夹成 1，三轮各吐「这是一个」「用户」「用户」—— 漏判成「模型话太多写不完」
+ * 之后卡片只给「继续」，点一次撞一次，成了死循环。
  */
 const isOutputLimitNoSpaceMessage = (message: CoworkMessage): boolean => {
   if (!isOutputLimitStopMessage(message)) return false;
+  if (message.metadata?.errorKey === CoworkErrorI18nKey.OutputLimitNoSpace) return true;
   const rawErrorMessage = parseCoworkErrorDetail(message.metadata?.errorDetail)?.rawErrorMessage;
   if (!rawErrorMessage) return false;
   return classifyErrorKey(rawErrorMessage) === CoworkErrorI18nKey.ModelNoVisibleReply;
@@ -970,6 +997,32 @@ const mergeGroupErrorDetailText = (group: CoworkMessage[]): string | null => {
  * `context.sessionId` 只喂给下面那条「未弹条」日志（见 logUnnamedCauseSuppression），
  * 不参与任何判断：日志里不带上会话 id，下次回收就没法跟用户报的那次对上。
  */
+/**
+ * 这一轮失败对应的定时任务 jobId，没有则 null（见 ActiveCoworkError.cronJobId）。
+ *
+ * 先看错误消息自己带的 `metadata.cronJobId`（主进程 cron 失败出口写下的，最直接）；
+ * 没有就回落到**这一轮入口那条 user 消息**的 `openclawCronRunSessionKey` ——
+ * 引擎回灌的任务提示词带这个 key（`agent:<agentId>:cron:<jobId>:run:<runId>`），
+ * 它覆盖的是「错误消息不是 cron 出口写的」那些形态（lifecycle 兜底、chat.error
+ * 终态等），靠它才不至于漏掉后半段。
+ */
+const resolveCronJobId = (
+  errorGroup: CoworkMessage[],
+  retrySource: CoworkMessage | null,
+): string | null => {
+  for (const entry of errorGroup) {
+    const jobId = entry.metadata?.cronJobId;
+    if (typeof jobId === 'string' && jobId.trim()) return jobId.trim();
+  }
+
+  const cronSessionKey = retrySource?.metadata?.openclawCronRunSessionKey;
+  if (typeof cronSessionKey === 'string' && cronSessionKey.trim()) {
+    return parseOpenClawCronSessionKey(cronSessionKey.trim())?.scheduledTaskId ?? null;
+  }
+
+  return null;
+};
+
 export const resolveActiveCoworkError = (
   messages?: CoworkMessage[] | null,
   context?: { sessionId?: string },
@@ -1039,6 +1092,7 @@ export const resolveActiveCoworkError = (
         selectedTextSnippets: retrySource?.metadata?.selectedTextSnippets,
         browserAnnotations: retrySource?.metadata?.browserAnnotations,
       },
+      cronJobId: resolveCronJobId(errorGroup, retrySource),
     };
   }
 

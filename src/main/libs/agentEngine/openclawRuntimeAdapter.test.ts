@@ -436,6 +436,47 @@ test('length final preserves partial output and tool results without completing 
   });
 });
 
+test('length final with almost no visible output reports the context-full copy, not "continue"', async () => {
+  // 2026-10-14 诊断包 7edb406b（定时任务会话）：上下文 265k 顶穿 200k 窗口，
+  // transport 把输出额度夹成 `Math.max(1, …)` = 1 个 token，模型每轮只吐两三个字
+  // 就撞 length（实测「这是一个」「用户」「用户」）。终态是 chat.final 而不是
+  // chat.error，**引擎原文 "Agent couldn't generate a response." 根本不存在** ——
+  // 只认原文那套判据在这里全部落空，会被当成「模型话太多写不完」给出「继续」；
+  // 而继续发出去的还是那份顶穿窗口的上下文，点一次撞一次，界面上的「继续」和
+  // 那张卡片互相弹回成了死循环。
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: '继续', timestamp: 1, metadata: {} },
+  ]);
+  session.status = 'running';
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  const turn = createActiveTurn(session.id, sessionKey, 'run-no-space-length');
+  adapter.on('error', vi.fn());
+  adapter.activeTurns.set(session.id, turn);
+  adapter.sessionIdByRunId.set('run-no-space-length', session.id);
+
+  await adapter.handleChatFinal(session.id, turn, {
+    state: 'final',
+    runId: 'run-no-space-length',
+    sessionKey,
+    message: {
+      role: 'assistant',
+      content: '用户',
+      stopReason: 'length',
+    },
+  });
+
+  const systemMessage = session.messages.find((message) => message.type === 'system');
+  expect(systemMessage?.content).toBe(t('coworkErrorOutputLimitNoSpace'));
+  // errorKey 一并落库 —— 渲染侧的形态判定认的是它（文案会漂移，key 不会）。
+  expect(systemMessage?.metadata).toMatchObject({
+    errorKey: 'coworkErrorOutputLimitNoSpace',
+    isIncomplete: true,
+    isTruncated: true,
+    stopReason: 'length',
+  });
+});
+
 test('length final marks a thinking-only partial response as truncated', async () => {
   const { session, store } = createReconcileStore([
     { id: 'msg-1', type: 'user', content: 'analyze this task', timestamp: 1, metadata: {} },
@@ -4908,7 +4949,7 @@ function createActiveTurn(sessionId: string, sessionKey: string, runId: string) 
     runId,
     model: '',
     turnToken: 1,
-    emptyResponseRetryAttempt: 0,
+    turnRetrySameModelAttempts: 0,
     startedAtMs: 1,
     knownRunIds: new Set([runId]),
     assistantMessageId: undefined,
@@ -8349,7 +8390,7 @@ test('chat final completes after the retry grace window', async () => {
   }
 });
 
-test('pure empty chat final retries once after the completion grace window', async () => {
+test('pure empty chat final re-sends the turn on the next candidate', async () => {
   vi.useFakeTimers();
   try {
     const { session, store } = createReconcileStore([
@@ -8358,6 +8399,9 @@ test('pure empty chat final retries once after the completion grace window', asy
     const adapter = new OpenClawRuntimeAdapter(store, {});
     const sessionKey = `agent:main:lobsterai:${session.id}`;
     const turn = createActiveTurn(session.id, sessionKey, 'run-empty-first');
+    // 真实轮次上 turn.model 一定是模型 ref —— 换模型的重发靠「已失败的模型进了
+    // triedModels」驱动（runTurn 的 failover 段据此把 effectiveModel 换成下一个候选）。
+    turn.model = 'lobsterai-server/deepseek-v4.1-flash';
     turn.autoFailover = {
       prompt: 'summarize the dashboard method',
       options: {},
@@ -8388,13 +8432,16 @@ test('pure empty chat final retries once after the completion grace window', asy
     await Promise.resolve();
     await vi.advanceTimersByTimeAsync(800);
 
+    // 2026-10-14：空响应不再「同模型重试 1 次」，而是直接换模型重发（D5）——
+    // 失败模型进 triedModels，本模型计数归零（新模型是新的 3 次）。
     expect(runTurnSpy).toHaveBeenCalledOnce();
     expect(runTurnSpy).toHaveBeenCalledWith(
       session.id,
       expect.stringContaining('summarize the dashboard method'),
       expect.objectContaining({
         skipInitialUserMessage: true,
-        emptyResponseRetryAttempt: 1,
+        autoFailoverTriedModels: ['lobsterai-server/deepseek-v4.1-flash'],
+        turnRetrySameModelAttempts: 0,
       }),
     );
     expect(session.status).toBe('running');
@@ -8406,8 +8453,10 @@ test('pure empty chat final retries once after the completion grace window', asy
   }
 });
 
-test('pure empty chat final fails visibly after its single automatic retry', async () => {
+test('pure empty chat final fails visibly when the retry budget is spent', async () => {
   vi.useFakeTimers();
+  const originalEnv = process.env;
+  process.env = { ...originalEnv, COWORK_TURN_RECOVERY_MAX_STEPS: '0' };
   try {
     const { session, store } = createReconcileStore([
       { id: 'msg-1', type: 'user', content: 'summarize the dashboard method', timestamp: 1, metadata: {} },
@@ -8415,10 +8464,11 @@ test('pure empty chat final fails visibly after its single automatic retry', asy
     const adapter = new OpenClawRuntimeAdapter(store, {});
     const sessionKey = `agent:main:lobsterai:${session.id}`;
     const turn = createActiveTurn(session.id, sessionKey, 'run-empty-retry');
-    turn.emptyResponseRetryAttempt = 1;
+    turn.turnRetrySameModelAttempts = 2;
+    turn.model = 'lobsterai-server/deepseek-v4.1-flash';
     turn.autoFailover = {
       prompt: 'summarize the dashboard method',
-      options: { emptyResponseRetryAttempt: 1 },
+      options: {},
       triedModels: [],
     };
     const retryAdapter = adapter as unknown as {
@@ -8454,9 +8504,231 @@ test('pure empty chat final fails visibly after its single automatic retry', asy
       type: 'system',
       metadata: {
         reason: 'empty_model_response',
-        retryAttempt: 1,
+        retryAttempt: 2,
       },
     });
+  } finally {
+    process.env = originalEnv;
+    vi.useRealTimers();
+  }
+});
+
+// 2026-10-14 用户拍板：「非 auto 模式不要重试」—— 手选模型的两把刀（渲染层
+// manualModelSelection / 数据层 isSessionModelUserPicked）任一命中，整条自愈链路
+// （换模型 + 同模型重试 + 空响应重试）都不参与，引擎报错原样展示。
+test('user-picked sessions never auto-retry an empty response', async () => {
+  vi.useFakeTimers();
+  try {
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: 'summarize the dashboard method', timestamp: 1, metadata: {} },
+    ]);
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    const turn = createActiveTurn(session.id, sessionKey, 'run-empty-picked');
+    turn.manualModelSelection = true;
+    turn.autoFailover = {
+      prompt: 'summarize the dashboard method',
+      options: {},
+      triedModels: [],
+    };
+    const retryAdapter = adapter as unknown as {
+      runTurn(sessionId: string, prompt: string, options: Record<string, unknown>): Promise<void>;
+      syncFinalAssistantWithHistory(): Promise<void>;
+    };
+    const runTurnSpy = vi.spyOn(retryAdapter, 'runTurn').mockResolvedValue();
+    vi.spyOn(retryAdapter, 'syncFinalAssistantWithHistory').mockResolvedValue();
+    const errorSpy = vi.fn();
+
+    session.status = 'running';
+    adapter.on('error', errorSpy);
+    adapter.activeTurns.set(session.id, turn);
+    adapter.sessionIdByRunId.set(turn.runId, session.id);
+
+    adapter.handleChatEvent({
+      state: 'final',
+      runId: turn.runId,
+      sessionKey,
+      message: { role: 'assistant', content: '' },
+    }, 1);
+    await Promise.resolve();
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(800);
+
+    expect(runTurnSpy).not.toHaveBeenCalled();
+    expect(errorSpy).toHaveBeenCalledWith(session.id, t('taskEmptyModelResponse'));
+    expect(session.status).toBe('error');
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+/**
+ * 错误终态（chat.final + stopReason=error）这条入口的自愈接线台架。
+ *
+ * 预算矩阵本身在 coworkTurnRecovery.test.ts 里穷举；这里锁的是**接线**：同一模型先
+ * 重试（计数写回 turn）、用尽才换候选（追加 triedModels、计数归零）、会话总步数用尽
+ * 落诚实终态、结构化判据确实走「直接换」。
+ */
+function createTurnRecoveryHarness(runId: string) {
+  const { session, store } = createReconcileStore([
+    { id: 'msg-1', type: 'user', content: 'summarize the dashboard method', timestamp: 1, metadata: {} },
+  ]);
+  const adapter = new OpenClawRuntimeAdapter(store, {});
+  const sessionKey = `agent:main:lobsterai:${session.id}`;
+  const turn = createActiveTurn(session.id, sessionKey, runId);
+  // 真实轮次上 turn.model 一定是模型 ref —— 换模型靠「已失败的模型进了 triedModels」驱动。
+  turn.model = 'lobsterai-server/deepseek-v4.1-flash';
+  turn.autoFailover = {
+    prompt: 'summarize the dashboard method',
+    options: {},
+    triedModels: [],
+  };
+  const inner = adapter as unknown as {
+    runTurn(sessionId: string, prompt: string, options: Record<string, unknown>): Promise<void>;
+    syncFinalAssistantWithHistory(): Promise<void>;
+    turnRecoveryStepCounters: Map<string, number>;
+  };
+  const runTurnSpy = vi.spyOn(inner, 'runTurn').mockResolvedValue();
+  vi.spyOn(inner, 'syncFinalAssistantWithHistory').mockResolvedValue();
+  const errorSpy = vi.fn();
+
+  session.status = 'running';
+  adapter.on('error', errorSpy);
+  adapter.activeTurns.set(session.id, turn);
+  adapter.sessionIdByRunId.set(turn.runId, session.id);
+  adapter.latestTurnTokenBySession.set(session.id, turn.turnToken);
+
+  return { session, store, adapter, sessionKey, turn, inner, runTurnSpy, errorSpy };
+}
+
+test('chat final error re-drives the same model first and writes the count back to the turn', async () => {
+  vi.useFakeTimers();
+  const originalEnv = process.env;
+  // 退避基数压到 1ms，免得每条用例都要推进真实的 1s / 2s / 4s。
+  process.env = { ...originalEnv, COWORK_TURN_RETRY_BACKOFF_MS: '1' };
+  try {
+    const h = createTurnRecoveryHarness('run-error-same-model');
+
+    h.adapter.handleChatEvent({
+      state: 'final',
+      runId: h.turn.runId,
+      sessionKey: h.sessionKey,
+      stopReason: 'error',
+      errorMessage: 'LLM request failed.',
+      message: { role: 'assistant', content: '' },
+    }, 1);
+    await Promise.resolve();
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(1_200);
+
+    // 第 1 次失败 → 同模型重发（不是换模型）：计数写回 turn，下一轮才知道是第几次。
+    expect(h.runTurnSpy).toHaveBeenCalledOnce();
+    const [sessionIdArg, promptArg, optionsArg] = h.runTurnSpy.mock.calls[0];
+    expect(sessionIdArg).toBe(h.session.id);
+    expect(optionsArg).toMatchObject({
+      skipInitialUserMessage: true,
+      turnRetrySameModelAttempts: 1,
+    });
+    expect(optionsArg).not.toHaveProperty('autoFailoverTriedModels');
+    // 同模型重试包一层恢复提示（带原始任务），换模型那条用的是原始 prompt。
+    expect(promptArg).toContain('summarize the dashboard method');
+    expect(promptArg).not.toBe('summarize the dashboard method');
+    // 用户无感：不落 error、不置 error 态。
+    expect(h.errorSpy).not.toHaveBeenCalled();
+    expect(h.session.status).toBe('running');
+  } finally {
+    process.env = originalEnv;
+    vi.useRealTimers();
+  }
+});
+
+test('chat final error switches the candidate once the same-model attempts are spent', async () => {
+  vi.useFakeTimers();
+  try {
+    const h = createTurnRecoveryHarness('run-error-switch-model');
+    h.turn.turnRetrySameModelAttempts = 3;
+
+    h.adapter.handleChatEvent({
+      state: 'final',
+      runId: h.turn.runId,
+      sessionKey: h.sessionKey,
+      stopReason: 'error',
+      errorMessage: 'LLM request failed.',
+      message: { role: 'assistant', content: '' },
+    }, 1);
+    await Promise.resolve();
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(1_200);
+
+    expect(h.runTurnSpy).toHaveBeenCalledOnce();
+    const [, promptArg, optionsArg] = h.runTurnSpy.mock.calls[0];
+    // 换模型用原始 prompt，并把失败的模型交给 triedModels 驱动候选选择。
+    expect(promptArg).toBe('summarize the dashboard method');
+    expect(optionsArg).toMatchObject({
+      autoFailoverTriedModels: ['lobsterai-server/deepseek-v4.1-flash'],
+      turnRetrySameModelAttempts: 0,
+    });
+    expect(h.errorSpy).not.toHaveBeenCalled();
+    expect(h.session.status).toBe('running');
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('chat final error stops auto-healing once the session step budget is spent', async () => {
+  vi.useFakeTimers();
+  try {
+    const h = createTurnRecoveryHarness('run-error-session-budget');
+    h.inner.turnRecoveryStepCounters.set(h.session.id, 6);
+
+    h.adapter.handleChatEvent({
+      state: 'final',
+      runId: h.turn.runId,
+      sessionKey: h.sessionKey,
+      stopReason: 'error',
+      errorMessage: 'LLM request failed.',
+      message: { role: 'assistant', content: '' },
+    }, 1);
+    await Promise.resolve();
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(1_200);
+
+    // 总步数用尽 = 唯一一次让用户看见的地方。
+    expect(h.runTurnSpy).not.toHaveBeenCalled();
+    expect(h.errorSpy).toHaveBeenCalled();
+    expect(h.session.status).toBe('error');
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+// 结构化判据必须真的接进来：`providerRuntimeFailureKind=empty_response` 这类形态
+// 往往没有可读的错误文本，只看文本会掉进「形态未知、不盲重试」—— 比改动前更窄。
+test('structured empty-response metadata switches the model without a same-model retry', async () => {
+  vi.useFakeTimers();
+  try {
+    const h = createTurnRecoveryHarness('run-error-structured-switch');
+
+    h.adapter.handleChatEvent({
+      state: 'final',
+      runId: h.turn.runId,
+      sessionKey: h.sessionKey,
+      stopReason: 'error',
+      errorMessage: "Agent couldn't generate a response.",
+      providerRuntimeFailureKind: 'empty_response',
+      message: { role: 'assistant', content: '' },
+    }, 1);
+    await Promise.resolve();
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(1_200);
+
+    expect(h.runTurnSpy).toHaveBeenCalledOnce();
+    const [, , optionsArg] = h.runTurnSpy.mock.calls[0];
+    expect(optionsArg).toMatchObject({
+      autoFailoverTriedModels: ['lobsterai-server/deepseek-v4.1-flash'],
+      turnRetrySameModelAttempts: 0,
+    });
+    expect(h.errorSpy).not.toHaveBeenCalled();
   } finally {
     vi.useRealTimers();
   }

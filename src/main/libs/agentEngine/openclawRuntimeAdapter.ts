@@ -9,7 +9,6 @@ import {
   classifyErrorKey,
   CoworkErrorI18nKey,
   isGenericLlmRequestFailedText,
-  isProviderRateLimitText,
   looksLikeLocalizedErrorCopy,
 } from '../../../common/coworkErrorClassify';
 import {
@@ -183,7 +182,6 @@ import {
 } from './clarifyGate';
 import { AgentLifecyclePhase, type AgentLifecyclePhase as AgentLifecyclePhaseValue } from './constants';
 import {
-  isAutoFailoverEligibleError,
   isAutoFailoverEnabled,
   isModelNotAllowedError,
   isRetiredServerModelRef,
@@ -207,10 +205,10 @@ import { buildCoworkTopKEvidenceBridgeResult } from './coworkTopKEvidence';
 import { coworkTrace, finishCoworkTurn, markCoworkTurnStart } from './coworkTrace';
 import {
   buildTurnRecoveryPrompt,
-  isTurnRecoveryEligibleError,
+  classifyTurnRetryFailure,
   isTurnRecoveryEnabled,
-  resolveTurnRecoveryDelayMs,
   resolveTurnRecoveryMaxSteps,
+  resolveTurnRetryPlan,
 } from './coworkTurnRecovery';
 import { buildCoworkWorkspaceRehydrationBridge } from './coworkWorkspaceRehydration';
 import {
@@ -1107,8 +1105,12 @@ const OpenClawHistoryRole = {
  * (which adds the tried-model list and re-uses the original payload). */
 type RunTurnOptions = {
   skipInitialUserMessage?: boolean;
-  /** Internal loop guard for retrying a terminal response with no visible content or tool work. */
-  emptyResponseRetryAttempt?: number;
+  /**
+   * 本模型上已经重试过几次（2026-10-14 统一重试预算，见 coworkTurnRecovery）。
+   * 只有 auto 的同模型重发会带它 —— 换模型那一版把它写回 0（新模型是新的 3 次，
+   * D7），startSession / continueSession 从不设置。
+   */
+  turnRetrySameModelAttempts?: number;
   /** 标记这是隐藏的预热 ping 轮（app 侧预热已停用，守卫契约见 isPrewarmTurnActive）。 */
   isPrewarmTurn?: boolean;
   /** Opt in to the adapter-level city-clarification gate (app cowork turns only). */
@@ -1177,8 +1179,12 @@ type ActiveTurn = {
    * 误伤就是只判了 session.id，把用户正在跑的天气轮杀了。
    */
   isPrewarmTurn?: boolean;
-  /** Number of app-level pure-empty response retries already attempted for this user turn. */
-  emptyResponseRetryAttempt?: number;
+  /**
+   * 本模型在本轮已经重试过几次（2026-10-14 统一重试预算）。挂在 turn 上而不是
+   * 会话上是有意的：换模型会起新一轮 turn，计数天然归零 —— 每个模型独立 3 次；
+   * 会话级另有 resolveTurnRecoveryMaxSteps 的总步数硬闸兜底（防烧钱）。
+   */
+  turnRetrySameModelAttempts?: number;
   /**
    * chat.final 不带正文时那次兜底的 chat.history 同步，**请求本身就失败了**
    * （没有网关客户端 / 请求被网关打回），而不是「成功读到历史、历史里确实没有正文」。
@@ -2225,19 +2231,60 @@ export function resolveOpenClawOutputLimitErrorMessage(
   stopReason: string | undefined,
   modelSource: CoworkErrorModelSource | undefined,
   /**
-   * 这一轮**一个字都没吐出来**（引擎原文 "Agent couldn't generate a response."
-   * 归类为 ModelNoVisibleReply）。真身是上下文窗口被写满、输出额度被夹到 1 个
-   * token，而不是「模型话太多写不完」—— 处置完全不同（新建对话 vs 继续），
-   * 所以在这里分叉。判据与理由见 main/i18n.ts 的 coworkErrorOutputLimitNoSpace。
+   * 这一轮**几乎没有可见输出** —— 真身是上下文窗口被写满、输出额度被夹到 1 个
+   * token，而不是「模型话太多写不完」。处置完全不同（新建对话 vs 继续），所以在
+   * 这里分叉。判据与理由见 main/i18n.ts 的 coworkErrorOutputLimitNoSpace。
+   *
+   * 两种来路都算（2026-10-14 起）：
+   *   - 一个字都没吐：引擎原文 "Agent couldn't generate a response." 归类为
+   *     ModelNoVisibleReply（chat.error 出口）；
+   *   - 吐了 1 个 token 就撞 length：夹额度的现场（chat.final 出口），判据是
+   *     isOutputLimitNoSpaceVisibleText。
    */
   options?: { noVisibleReply?: boolean },
 ): string | null {
-  if (!isIncompleteStopReason(stopReason)) return null;
-  if (options?.noVisibleReply) return t('coworkErrorOutputLimitNoSpace');
-  return modelSource && modelSource !== CoworkErrorModelSource.LobsterAIPlan
-    ? t('coworkErrorOutputLimitReachedWithSettings')
-    : t('coworkErrorOutputLimitReached');
+  const key = resolveOpenClawOutputLimitErrorKey(stopReason, modelSource, options);
+  return key ? t(key) : null;
 }
+
+/**
+ * 「输出额度被夹到极小」时这一轮还会吐出来的可见文本上限（字符）。
+ *
+ * 真身见 main/i18n.ts 的 coworkErrorOutputLimitNoSpace：输入顶穿上下文窗口后，
+ * transport 把 max_tokens 夹成 `Math.max(1, 窗口 - 输入 - 1)`，也就是 **1 个 token**
+ * —— 模型只来得及吐几个字就撞 length。
+ *
+ * 取 16 而不是「等于 0」：夹到 1 时落地的是 1 个 token，中文 1~4 字、英文 1 个词。
+ * 2026-10-14 诊断包 7edb406b 实测三轮分别是「这是一个」「用户」「用户」；留一个
+ * 数量级的余量。反过来，真正的「模型话太多一次写不完」吐的是满额内容（默认
+ * 32768 token，数万字符）—— 差着三个数量级，这条线怎么划都不会误伤。只有用户
+ * 亲手把模型设置里的「最大输出 Token」调到个位数才可能撞上，那不是要保护的场景。
+ */
+const OUTPUT_LIMIT_NO_SPACE_MAX_VISIBLE_CHARS = 16;
+
+/** 这一轮的可见输出是不是「几乎没有」—— 输出额度被夹到极小的现场判据。 */
+export const isOutputLimitNoSpaceVisibleText = (text: string | null | undefined): boolean =>
+  (text ?? '').trim().length <= OUTPUT_LIMIT_NO_SPACE_MAX_VISIBLE_CHARS;
+
+/**
+ * 上面那份文案对应的 **key** —— 与 `resolveOpenClawOutputLimitErrorMessage` 的分叉
+ * 一一对应，两个函数共用这一个分叉点，文案与 key 永远不会漂。
+ *
+ * 为什么落库要带上 key 而不能只靠 `resolveCoworkErrorKeyFromCopy` 反推：渲染侧的
+ * 形态判定（coworkActiveError 的 isOutputLimitNoSpaceMessage）认的就是 key ——
+ * 反推是猜出来的，算出来才作数（见 buildRuntimeErrorMetadata 的说明）。
+ */
+const resolveOpenClawOutputLimitErrorKey = (
+  stopReason: string | undefined,
+  modelSource: CoworkErrorModelSource | undefined,
+  options?: { noVisibleReply?: boolean },
+): string | null => {
+  if (!isIncompleteStopReason(stopReason)) return null;
+  if (options?.noVisibleReply) return CoworkErrorI18nKey.OutputLimitNoSpace;
+  return modelSource && modelSource !== CoworkErrorModelSource.LobsterAIPlan
+    ? CoworkErrorI18nKey.OutputLimitReachedWithSettings
+    : CoworkErrorI18nKey.OutputLimitReached;
+};
 
 export function normalizeOpenClawRuntimeErrorMessage(errorMessage: string): string {
   const normalized = errorMessage.trim();
@@ -3618,10 +3665,12 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
    */
   private readonly stoppedSessions = new Map<string, number>();
   /**
-   * 0918 外层兜底（coworkTurnRecovery）：会话级自动重试步数计数。运行时态，
-   * 不落库——进程重启清零（重启后不应盲目续跑失败轮）。累计制：一个会话从
-   * 启动起最多 resolveTurnRecoveryMaxSteps() 次自动恢复（防死循环的硬闸），
-   * 不在恢复成功时清零（累计上限即可，语义更保守也更安全）。
+   * 会话级自动重发步数计数（0918 外层兜底起，2026-10-14 语义升级为**总步数**）。
+   *
+   * 运行时态，不落库 —— 进程重启清零（重启后不应盲目续跑失败轮）。累计制：一个
+   * 会话从启动起最多 resolveTurnRecoveryMaxSteps() 次自动重发（**同模型重试与换
+   * 模型各算一步**，这是防烧钱的天花板），不在恢复成功时清零（保守）。
+   * 每模型各自 3 次的预算则挂在 turn 上（turnRetrySameModelAttempts）。
    */
   private readonly turnRecoveryStepCounters = new Map<string, number>();
   private static readonly STOP_COOLDOWN_MS = 10_000; // 10 seconds
@@ -3631,7 +3680,6 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   private static readonly TERMINAL_BTW_RUN_ID_LIMIT = 1000;
   private static readonly LIFECYCLE_ERROR_FALLBACK_DELAY_MS = 20_000;
   private static readonly CHAT_FINAL_COMPLETION_GRACE_MS = 800;
-  private static readonly EMPTY_RESPONSE_RETRY_LIMIT = 1;
   private static readonly PLAN_MODE_RECOVERY_FOLLOWUP_GRACE_MS = 15_000;
   private static readonly TOOL_USE_FINAL_LIFECYCLE_END_GRACE_MS = 45_000;
   private static readonly SILENT_MAINTENANCE_FOLLOWUP_GRACE_MS = 60_000;
@@ -8370,7 +8418,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
       // 同上：错误后 failover 也在 chat.final 里判，媒体轮必须在那里就认得出来
       // （媒体轮不换模型）。见 RunTurnOptions.mediaGenerationTurn。
       mediaGenerationTurn: options.mediaGenerationTurn === true,
-      emptyResponseRetryAttempt: options.emptyResponseRetryAttempt ?? 0,
+      turnRetrySameModelAttempts: options.turnRetrySameModelAttempts ?? 0,
       // Re-send payload for the auto failover path (2026-09-17): real turns
       // only — the prewarm ping never fails a user turn over. The options
       // object is reused verbatim on re-send; skipInitialUserMessage is
@@ -11567,7 +11615,15 @@ this.logAssistantModelLabel(
     const errorMsg = this.store.addMessage(sessionId, {
       type: 'system',
       content: resolvedError.message,
-      metadata: buildRuntimeErrorMetadata(resolvedError),
+      // 带上 jobId：渲染侧的错误条据此把按钮从「重试」换成「重新运行该任务」。
+      // 重试走的是普通对话轮（continueSession），没有 job 上下文，引擎不会按
+      // `delivery.mode = announce` 再投一次钉钉——2026-10-13 用户现场问题②③。
+      metadata: {
+        ...buildRuntimeErrorMetadata(resolvedError),
+        ...(typeof payload.jobId === 'string' && payload.jobId
+          ? { cronJobId: payload.jobId }
+          : {}),
+      },
     });
     console.log(
       '[CronRunStatus] cron run failed, surfacing error message.',
@@ -12748,9 +12804,9 @@ this.logAssistantModelLabel(
         if (!turn) return; // Already handled by handleChatError
         // If a different run started while the fallback was pending, leave it alone.
         if (errorRunId && !turn.knownRunIds.has(errorRunId)) return;
-        // 0918 外层兜底入口 2/3：lifecycle error 兜底杀 run 前先过 turn
-        // recovery——能自愈就不用 abort+终态。
-        if (this.maybeTurnRecovery(sessionId, turn, { errorMessage: rawErrorMessage })) {
+        // 2026-10-14 统一自愈入口 2/4：lifecycle error 兜底杀 run 前先过重试
+        // 预算（同模型 3 次 → 换候选）——能自愈就不用 abort + 终态。
+        if (this.maybeAutoRetryTurn(sessionId, turn, { errorMessage: rawErrorMessage, errorMetadata })) {
           return;
         }
         const resolved = this.resolveTurnErrorMessageWithToolLoopContext(turn, rawErrorMessage, errorMetadata);
@@ -14321,28 +14377,29 @@ this.logAssistantModelLabel(
         sessionId,
         turn.assistantMessageId,
       );
-      if (truncatedMessageId) {
-        const session = this.store.getSession(sessionId);
-        const truncatedMessage = session?.messages.find((message) => message.id === truncatedMessageId);
-        if (truncatedMessage) {
-          const truncatedMetadata = {
-            ...(truncatedMessage.metadata ?? {}),
-            isStreaming: false,
-            isFinal: true,
-            isTruncated: true,
-            stopReason: GatewayStopReason.Length,
-          };
-          this.store.updateMessage(sessionId, truncatedMessageId, {
-            metadata: truncatedMetadata,
-          });
-          this.emit(
-            'messageUpdate',
-            sessionId,
-            truncatedMessageId,
-            truncatedMessage.content,
-            truncatedMetadata,
-          );
-        }
+      // 取一次、两处共用：① 下面打截断标记；② 再下面判「这一轮是不是几乎没有
+      // 可见输出」—— 那是输出额度被夹到极小的现场（isOutputLimitNoSpaceVisibleText）。
+      const truncatedMessage = truncatedMessageId
+        ? this.store.getSession(sessionId)?.messages.find((message) => message.id === truncatedMessageId)
+        : undefined;
+      if (truncatedMessageId && truncatedMessage) {
+        const truncatedMetadata = {
+          ...(truncatedMessage.metadata ?? {}),
+          isStreaming: false,
+          isFinal: true,
+          isTruncated: true,
+          stopReason: GatewayStopReason.Length,
+        };
+        this.store.updateMessage(sessionId, truncatedMessageId, {
+          metadata: truncatedMetadata,
+        });
+        this.emit(
+          'messageUpdate',
+          sessionId,
+          truncatedMessageId,
+          truncatedMessage.content,
+          truncatedMetadata,
+        );
       }
 
       // 输出长度上限原先用的是最初导入的通用兜底文案（taskOutputTruncated：
@@ -14366,14 +14423,37 @@ this.logAssistantModelLabel(
       const outputLimitModelSource = outputLimitProvider
         ? resolveModelSourceForOpenClawProvider(outputLimitProvider)?.source
         : undefined;
-      const incompleteMessage = resolveOpenClawOutputLimitErrorMessage(stopReason, outputLimitModelSource)
-        ?? t('taskOutputTruncated');
+      // 这条出口原先**认不出**「窗口写满」那种形态：它只认 stopReason=length，而
+      // 那条判据（引擎原文 "Agent couldn't generate a response."）只出现在 chat.error
+      // 那条路上。可夹额度的现场并不总是「一个字都没吐」—— 模型常常先吐 1 个 token
+      // 再撞 length，终态于是走 chat.final 而不是 chat.error，落到这里被判成「模型话
+      // 太多写不完」→ 卡片只给「继续」；而继续发出去的还是那份顶穿窗口的上下文，
+      // 点一次撞一次。
+      //
+      //   2026-10-14 诊断包 7edb406b（定时任务会话）就是这个形态：三轮
+      //   `clamp_max_tokens … output=1`，模型各吐「这是一个」「用户」「用户」，
+      //   界面「继续」点了两次、每轮都原地弹回同一张卡。
+      //
+      // 所以这里补一条**不依赖引擎原文**的判据：stopReason=length 且本轮可见输出
+      // 几乎没有（见 isOutputLimitNoSpaceVisibleText 的阈值依据）。
+      const outputLimitNoSpace = isOutputLimitNoSpaceVisibleText(truncatedMessage?.content);
+      // 文案与 key 同源取出，key 一并落库 —— 渲染侧的形态判定认的是 key（见
+      // resolveOpenClawOutputLimitErrorKey 与 buildRuntimeErrorMetadata 的说明）。
+      const outputLimitErrorKey = resolveOpenClawOutputLimitErrorKey(
+        stopReason,
+        outputLimitModelSource,
+        { noVisibleReply: outputLimitNoSpace },
+      );
+      const incompleteMessage = outputLimitErrorKey
+        ? t(outputLimitErrorKey)
+        : t('taskOutputTruncated');
       this.store.updateSession(sessionId, { status: 'error' });
       const systemMessage = this.store.addMessage(sessionId, {
         type: 'system',
         content: incompleteMessage,
         metadata: {
           error: incompleteMessage,
+          ...(outputLimitErrorKey ? { errorKey: outputLimitErrorKey } : {}),
           isFinal: true,
           isIncomplete: true,
           isTruncated: true,
@@ -14422,7 +14502,11 @@ this.logAssistantModelLabel(
             `historySyncErrored=${Boolean(turn.finalHistorySyncErrored)}`,
             `historyHadToolCallOnlyText=${Boolean(turn.finalHistorySawAssistantText)}`,
           );
-          this.failPureEmptyResponse(sessionId, turn);
+          // 2026-10-14 统一自愈入口 4/4：先过重试预算（空响应 → 换模型），
+          // 预算用尽才落诚实终态。
+          if (!this.maybeAutoRetryTurn(sessionId, turn, { emptyResponse: true })) {
+            this.failPureEmptyResponse(sessionId, turn);
+          }
           return;
         }
         turn.currentText = '';
@@ -14495,105 +14579,15 @@ this.logAssistantModelLabel(
         || errorMessageFromMessage?.trim()
         || 'OpenClaw run failed';
       const errorMetadata = normalizeOpenClawSafeRuntimeErrorMetadata(payload);
-      // Auto failover (2026-09-17 leader decision ①: "auto 模式不能写死，
-      // 需要有保底"): an auto-routed turn that died on a SWITCHABLE model
-      // failure (backend-disabled model / overload / rate limit / 5xx)
-      // re-sends on the next domestic candidate instead of surfacing the
-      // error. Excluded: user-picked models (an explicit pick is the user's
-      // call — they see the error and choose), prewarm turns, manual stops
-      // racing the failure, unclassifiable failures (no metadata → honest
-      // error), and an exhausted candidate chain (never loop).
-      const failoverSession = this.store.getSession(sessionId);
-      if (
-        isAutoFailoverEnabled()
-        && isEngineRouteTierEnabled()
-        && failoverSession
-        && !this.isSessionModelUserPicked(failoverSession)
-        // 手选模型绝不被 failover 换掉：停下来让用户看到错误、自己决定换哪个
-        // （2026-09-22 用户要求）。2026-10-09 起首页手选不再写 agent 默认模型，
-        // 所以「两者相等」只在 agent 默认被改过 / 换过基线时成立，这条标志仍是
-        // 那道兜底。媒体轮同理不换（2026-10-10）：本轮驱动模型本就是 agent 默认，
-        // 换到别的候选反而可能跑不了图，如实报错即可。
-        && !turn.manualModelSelection
-        && !turn.mediaGenerationTurn
-        && turn.autoFailover
-        && !turn.isPrewarmTurn
-        && !this.stoppedSessions.has(sessionId)
-        && !this.manuallyStoppedSessions.has(sessionId)
-        && isAutoFailoverEligibleError(errorMetadata, rawErrorMessage)
-      ) {
-        const failedModel = turn.model || '';
-        const triedModels = [...turn.autoFailover.triedModels, failedModel].filter(Boolean);
-        // 图轮的候选池与入口（runTurn 的 vision/failover 段）同判据：带图的
-        // 轮次不许把候选落到读不了图的模型上。这里判的是「还有没有下一轮可
-        // 发」，若仍用全量清单，一个读不了图的候选会让本分支误判「链没耗尽」
-        // 而多发一轮 —— 入口拿到它重算时又会按可读图清单否掉它，于是白跑一
-        // 轮同模型重试，还把「链耗尽」这个诚实结论盖掉。拿不到清单就传空集，
-        // resolveNextAutoFailoverModel 选不出候选 → 直接走下面的诚实报错。
-        const failoverTurnImageCount = turn.autoFailover.options?.imageAttachments?.length ?? 0;
-        const failoverVisionIds = failoverTurnImageCount > 0
-          ? this.options.getVisionCapableModelIds?.() ?? null
-          : null;
-        const failoverAvailableModelIds = failoverTurnImageCount > 0
-          ? new Set(
-              (failoverVisionIds ?? [])
-                .map(id => normalizeModelIdForFailover(id))
-                .filter(Boolean),
-            )
-          : this.options.getAutoFailoverAvailableModelIds?.() ?? null;
-        const nextModel = resolveNextAutoFailoverModel({
-          tier: resolveTierForModel(failedModel),
-          triedModels,
-          availableModelIds: failoverAvailableModelIds,
-        });
-        if (nextModel) {
-          const switchReason = errorMetadata.failoverReason
-            || errorMetadata.providerRuntimeFailureKind
-            || errorMetadata.httpCode
-            // 结构化字段全空、靠原文判出限流（2026-10-09 的 TPM 形状）——
-            // 让线上日志能区分「结构化字段」与「文本兜底」两条来路。
-            || (isProviderRateLimitText(rawErrorMessage) ? 'rate_limit(text)' : '')
-            || 'unknown';
-          console.warn(
-            `[CoworkAutoFailover] session=${sessionId} model "${failedModel}" failed `
-            + `(reason=${switchReason}); re-sending the turn on "${nextModel}" `
-            + `(tried: ${triedModels.map(normalizeModelIdForFailover).join(', ')}).`,
-          );
-          this.cleanupSessionTurn(sessionId);
-          this.resolveTurn(sessionId);
-          // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
-          // 这里本来就被上面的 !turn.isPrewarmTurn 条件挡住，守卫是防御性的。
-          if (!this.isPrewarmTurnActive(turn)) {
-            this.store.updateSession(sessionId, { status: 'running' });
-            this.emitSessionStatus(sessionId, 'running');
-          }
-          void this.runTurn(sessionId, turn.autoFailover.prompt, {
-            ...turn.autoFailover.options,
-            // The user message is already persisted from the first attempt.
-            skipInitialUserMessage: true,
-            autoFailoverTriedModels: triedModels,
-          }).catch(retryError => {
-            const retryMessage = retryError instanceof Error ? retryError.message : String(retryError);
-            console.error(
-              `[CoworkAutoFailover] re-send failed for session ${sessionId}:`,
-              retryError,
-            );
-            this.store.updateSession(sessionId, { status: 'error' });
-            this.emit('error', sessionId, retryMessage);
-          });
-          return;
-        }
-        console.warn(
-          `[CoworkAutoFailover] session=${sessionId} model "${failedModel}" failed with a switchable error, `
-          + `but the candidate chain is exhausted (tried: ${triedModels.map(normalizeModelIdForFailover).join(', ')}); surfacing the error.`,
-        );
-      }
-      // 0918 外层兜底入口 3/3：failover 换模型优先（上面分支 return 了）；
-      // 链耗尽 / 非 auto 会话 / 形态不 eligible 时，这里做同模型重试——月饼
-      // 案例的 "LLM request failed."（stopReason=error）形态就在这一层兜住。
-      if (this.maybeTurnRecovery(sessionId, turn, {
+      // 2026-10-14 统一自愈入口（原「failover 换模型 + 同模型重试」两层合并）。
+      // auto 会话说先把这一轮在本模型上重试（3 次，带退避），用尽再换下一个候选；
+      // 手选 / 媒体轮 / 用户停止 / prewarm 一律不参与。判据、预算与护栏清单见
+      // coworkTurnRecovery.ts 的文件头。返回 true = 已接管（重发中），调用方必须
+      // return —— 这条路**不落 error、不给用户看见**。
+      if (this.maybeAutoRetryTurn(sessionId, turn, {
         errorMessage: rawErrorMessage,
         stopReason: payload.stopReason,
+        errorMetadata,
       })) {
         return;
       }
@@ -14984,7 +14978,10 @@ this.logAssistantModelLabel(
         && !turn.pendingRecoverableFollowup
         && !turn.pendingOpenClawRetry
       ) {
-        if (this.retryPureEmptyResponse(sessionId, turn)) return;
+        // 2026-10-14 统一自愈入口 3/4：终态无可见内容也算「这一轮没拿到结果」，
+        // 走同一条重试预算（空响应按 D5 直接换模型）。**无感是硬要求** —— 只有
+        // 预算用尽才落到 failPureEmptyResponse 那条诚实终态。
+        if (this.maybeAutoRetryTurn(sessionId, turn, { emptyResponse: true })) return;
         this.failPureEmptyResponse(sessionId, turn);
         return;
       }
@@ -15005,61 +15002,21 @@ this.logAssistantModelLabel(
     this.resolveTurn(sessionId);
   }
 
-  private retryPureEmptyResponse(sessionId: string, turn: ActiveTurn): boolean {
-    if (
-      turn.isPrewarmTurn
-      || (turn.emptyResponseRetryAttempt ?? 0) >= OpenClawRuntimeAdapter.EMPTY_RESPONSE_RETRY_LIMIT
-      || this.stoppedSessions.has(sessionId)
-      || this.manuallyStoppedSessions.has(sessionId)
-    ) {
-      return false;
-    }
-
-    const resendPayload = turn.autoFailover;
-    if (!resendPayload) return false;
-
-    const nextAttempt = (turn.emptyResponseRetryAttempt ?? 0) + 1;
-    const recoveryPrompt = buildTurnRecoveryPrompt(resendPayload.prompt);
-    console.warn(
-      '[OpenClawRuntime] retrying a terminal response with no visible content.',
-      `sessionId=${sessionId}`,
-      `runId=${turn.runId}`,
-      `attempt=${nextAttempt}/${OpenClawRuntimeAdapter.EMPTY_RESPONSE_RETRY_LIMIT}`,
-    );
-
-    this.cleanupSessionTurn(sessionId);
-    this.resolveTurn(sessionId);
-    // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
-    // 本函数开头已有 turn.isPrewarmTurn 早退，守卫是防御性的。
-    if (!this.isPrewarmTurnActive(turn)) {
-      this.store.updateSession(sessionId, { status: 'running' });
-      this.emitSessionStatus(sessionId, 'running');
-    }
-    void this.runTurn(sessionId, recoveryPrompt, {
-      ...resendPayload.options,
-      skipInitialUserMessage: true,
-      emptyResponseRetryAttempt: nextAttempt,
-    }).catch((retryError) => {
-      const retryMessage = retryError instanceof Error ? retryError.message : String(retryError);
-      console.error(
-        `[OpenClawRuntime] pure-empty response retry failed for session ${sessionId}:`,
-        retryError,
-      );
-      if (this.store.getSession(sessionId)?.status !== 'error') {
-        this.store.updateSession(sessionId, { status: 'error' });
-        this.emit('error', sessionId, retryMessage);
-      }
-    });
-    return true;
-  }
-
+  /**
+   * 终态空响应的**诚实收尾** —— 只在重试预算用尽（或形态不可自愈）时才走到这里，
+   * 由 maybeAutoRetryTurn（入口 3/4）负责把关。
+   *
+   * 2026-10-14 之前这里还有一层「同模型重试 1 次」（retryPureEmptyResponse +
+   * EMPTY_RESPONSE_RETRY_LIMIT），已并入统一预算：空响应现在直接换模型（D5），
+   * 预算耗尽再落这条终态。**落 error 是唯一一次让用户看见**。
+   */
   private failPureEmptyResponse(sessionId: string, turn: ActiveTurn): void {
     const emptyResponseMessage = t('taskEmptyModelResponse');
     console.warn(
       '[OpenClawRuntime] terminal model response remained empty and cannot be retried.',
       `sessionId=${sessionId}`,
       `runId=${turn.runId}`,
-      `retryAttempt=${turn.emptyResponseRetryAttempt ?? 0}`,
+      `retryAttempt=${turn.turnRetrySameModelAttempts ?? 0}`,
     );
     this.store.updateSession(sessionId, { status: 'error' });
     const errorMessage = this.store.addMessage(sessionId, {
@@ -15068,7 +15025,7 @@ this.logAssistantModelLabel(
       metadata: {
         error: emptyResponseMessage,
         reason: 'empty_model_response',
-        retryAttempt: turn.emptyResponseRetryAttempt ?? 0,
+        retryAttempt: turn.turnRetrySameModelAttempts ?? 0,
       },
     });
     this.emit('message', sessionId, errorMessage);
@@ -15601,60 +15558,247 @@ this.logAssistantModelLabel(
   }
 
   /**
-   * 0918 外层兜底（改动 B）：会话 error 终态时的同模型自动重驱动。
+   * auto 会话终态失败的**统一自愈入口**（2026-10-14 用户口径：「这块 auto 模式，
+   * 如果 fallback，任何报错尝试三次，自动切换其他模型」「非 auto 模式不要重试」）。
    *
-   * 分工（与 autoFailover 层叠）：failover 管「换模型」（服务不可用类错误，
-   * 白名单窄）；本方法管「同模型重试」——通用 LLM 失败形态，含 0917 月饼案例
-   * 的 stopReason=error 死亡链（输出截断→工具调用收敛失败→引擎 agent-loop 零
-   * 恢复）。入口三处（handleChatError / lifecycle error fallback /
-   * chat.final+stoppedByError），后者在 autoFailover 之后判定：换模型优先于
-   * 同模型重试，链耗尽或形态不 eligible 才轮到这里。
+   * 这条链路把原先分开的两层合并成一条带预算的状态机，并把顺序**倒过来**：
+   * 先在本模型重试（3 次，带退避），用尽再换下一个候选。旧形态是 failover
+   * 一击即换、同模型重试垫底（auto 会话几乎轮不到那条限流等待逻辑）。判据、
+   * 预算与归属纪律全部收在 coworkTurnRecovery.ts 的文件头，本方法只管接线与护栏。
    *
-   * 恢复 prompt 用 buildTurnRecoveryPrompt 包一层「从中断处继续」——引擎
-   * session 历史还在，原样重发会让模型把整个任务重做一遍（重复工具调用）。
-   * 重发形态仿 autoFailover：cleanup → resolve → status running → runTurn
-   * skipInitialUserMessage（用户消息已持久化）。
+   * 入口四处，语义一致（chat.final+stoppedByError / chat.error / lifecycle error
+   * fallback / 终态空响应）—— 四处护栏相同，差别只在传进来的错误形态（空响应那条
+   * 没有 errorMessage，走 `emptyResponse: true`）。
    *
-   * 防死循环：turnRecoveryStepCounters 累计硬上限（默认 2，
-   * COWORK_TURN_RECOVERY_MAX_STEPS）；COWORK_TURN_RECOVERY=0 一键回退。
-   * 用户主动停止（stoppedSessions / manuallyStoppedSessions）与 prewarm 轮
-   * 永不恢复；无 autoFailover 重发载荷的 turn（异常形态）不恢复，走原终态。
+   * **用户无感知是硬要求**：这条路不落 error、不写 system 消息、不发
+   * emit('error')，界面停在既有「正在思考」状态上。只有预算用尽（或形态明确不可
+   * 自愈）才返回 false，让调用方走原来的诚实终态 —— 那次是唯一一次让用户看见。
+   *
+   * 返回 true = 已接管（重发已发起或已排队），调用方必须立刻 return。
    */
-  private maybeTurnRecovery(
+  private maybeAutoRetryTurn(
     sessionId: string,
     turn: ActiveTurn,
-    input: { errorMessage?: string | null; stopReason?: string | null },
+    input: {
+      errorMessage?: string | null;
+      stopReason?: string | null;
+      emptyResponse?: boolean;
+      /** chat 载荷里的结构化失败字段（failoverReason / 403 / failureKind / stopReason）
+       *  —— 归类优先看它。用本文件的 OpenClawSafeRuntimeErrorMetadata：它比
+       *  coworkAutoFailover 的结构子集多带 stopReason，调用点直接传归一化结果即可。 */
+      errorMetadata?: OpenClawSafeRuntimeErrorMetadata | null;
+    },
   ): boolean {
-    if (!isTurnRecoveryEnabled()) return false;
+    // 两个既有回退开关各管一半：COWORK_TURN_RECOVERY=0 关「同模型重试」，
+    // COWORK_AUTO_FAILOVER=0 关「换模型」。
+    const retryEnabled = isTurnRecoveryEnabled();
+    const switchEnabled = isAutoFailoverEnabled() && isEngineRouteTierEnabled();
+    if (!retryEnabled && !switchEnabled) return false;
+
+    // ── 护栏（一条都不能少；出处见 coworkAutoFailover.ts 文件头的《必读》）──
     if (turn.isPrewarmTurn) return false;
     if (this.stoppedSessions.has(sessionId) || this.manuallyStoppedSessions.has(sessionId)) {
       return false;
     }
-    const usedSteps = this.turnRecoveryStepCounters.get(sessionId) ?? 0;
-    const maxSteps = resolveTurnRecoveryMaxSteps();
-    if (usedSteps >= maxSteps) return false;
-    if (!isTurnRecoveryEligibleError(input)) return false;
-
+    // 手选态与媒体轮：一个字都不动（2026-10-14 用户拍板「非 auto 模式不要重试」）
+    // —— 既不换模型，也不同模型重试，引擎报错原样展示。手选两把刀必须双判：陈旧
+    // override 会被 isSessionModelUserPicked 误判成手选，而那个脏数据是系统自己写的。
+    if (turn.manualModelSelection || turn.mediaGenerationTurn) return false;
+    const session = this.store.getSession(sessionId);
+    if (!session || this.isSessionModelUserPicked(session)) return false;
     const resendPayload = turn.autoFailover;
     if (!resendPayload) return false;
-    const recoveryPrompt = buildTurnRecoveryPrompt(resendPayload.prompt);
 
+    // 引擎的结构化字段比调用点手传的更全（normalize 保留 13 个字段，含 stopReason），
+    // 所以 stopReason 缺省时从 metadata 里取 —— 调用点不必每处都抄一遍。
+    const stopReason = input.stopReason ?? input.errorMetadata?.stopReason ?? null;
+    const failure = input.emptyResponse === true
+      ? 'retryable' as const
+      : classifyTurnRetryFailure({
+        errorMessage: input.errorMessage,
+        stopReason,
+        // 结构化字段优先于文本：`providerRuntimeFailureKind=empty_response`
+        // 这类形态根本没有可读错误文本，只看文本会掉进「不盲重试」。
+        failoverReason: input.errorMetadata?.failoverReason,
+        providerRuntimeFailureKind: input.errorMetadata?.providerRuntimeFailureKind,
+        provider: input.errorMetadata?.provider,
+        httpCode: input.errorMetadata?.httpCode,
+      });
+    const plan = resolveTurnRetryPlan({
+      errorMessage: input.errorMessage,
+      stopReason,
+      failure,
+      sameModelAttempts: turn.turnRetrySameModelAttempts ?? 0,
+      totalStepsUsed: this.turnRecoveryStepCounters.get(sessionId) ?? 0,
+      // timeout 一类不换模型：引擎 watchdog 自有恢复，切了只会抖（coworkAutoFailover
+      // 文件头的「NOT switchable: … timeouts」）。同模型重试不受这条影响。
+      switchAllowed: !this.isEngineWatchdogOwnedTimeout(input.errorMessage),
+      emptyResponse: input.emptyResponse === true,
+    });
+
+    if (plan.action === 'give-up') {
+      if (plan.reason !== 'not-eligible') {
+        console.warn(
+          `[CoworkTurnRetry] session=${sessionId} not auto-retrying (reason=${plan.reason}); `
+          + 'surfacing the terminal state.',
+        );
+      }
+      return false;
+    }
+
+    if (plan.action === 'switch-model') {
+      if (!switchEnabled) return false;
+      return this.switchFailedTurnModel(
+        sessionId,
+        turn,
+        resendPayload,
+        plan.reason,
+        input.errorMessage,
+      );
+    }
+
+    if (!retryEnabled) return false;
+    return this.reDriveFailedTurnOnSameModel(sessionId, turn, resendPayload, plan, input);
+  }
+
+  /**
+   * 该错误文本是不是「模型响应超时」那一类 —— 引擎 watchdog 自己会恢复它。
+   * 文本判据与 isProviderRuntimeFailureChatError 的兜底那一条完全相同（同一条规则表）。
+   */
+  private isEngineWatchdogOwnedTimeout(errorMessage: string | null | undefined): boolean {
+    const text = errorMessage?.trim();
+    if (!text) return false;
+    return classifyErrorKey(text) === CoworkErrorI18nKey.ModelResponseTimeout;
+  }
+
+  /**
+   * 换模型重发（原 autoFailover 分支，2026-10-14 并入统一入口）。
+   *
+   * 候选**只**从 resolveNextAutoFailoverModel 取：档位链按序、跳过已试过的、按实时
+   * 清单滤掉已下架的、跳过能力证伪的（AUTO_FAILOVER_UNFIT_MODELS）；图轮的候选池
+   * 换成可读图清单（换到读不了图的候选等于白跑一轮）。**自造候选或循环重发都是
+   * 禁止的** —— 选不出候选就返回 false，回诚实终态。
+   */
+  private switchFailedTurnModel(
+    sessionId: string,
+    turn: ActiveTurn,
+    resendPayload: { prompt: string; options: RunTurnOptions; triedModels: string[] },
+    reason: string,
+    errorMessage: string | null | undefined,
+  ): boolean {
+    const failedModel = turn.model || '';
+    const triedModels = [...resendPayload.triedModels, failedModel].filter(Boolean);
+    // 图轮的候选池与 runTurn 的 failover 段同判据：带图的轮次不许把候选落到读不了图
+    // 的模型上。这里判的是「还有没有下一轮可发」，若仍用全量清单，一个读不了图的候选
+    // 会让本分支误判「链没耗尽」而多发一轮 —— 入口拿到它重算时又会按可读图清单否掉它，
+    // 于是白跑一轮同模型重试，还把「链耗尽」这个诚实结论盖掉。拿不到清单就传空集，
+    // resolveNextAutoFailoverModel 选不出候选 → 回诚实终态。
+    const failoverTurnImageCount = resendPayload.options?.imageAttachments?.length ?? 0;
+    const failoverVisionIds = failoverTurnImageCount > 0
+      ? this.options.getVisionCapableModelIds?.() ?? null
+      : null;
+    const failoverAvailableModelIds = failoverTurnImageCount > 0
+      ? new Set(
+          (failoverVisionIds ?? [])
+            .map(id => normalizeModelIdForFailover(id))
+            .filter(Boolean),
+        )
+      : this.options.getAutoFailoverAvailableModelIds?.() ?? null;
+    const nextModel = resolveNextAutoFailoverModel({
+      tier: resolveTierForModel(failedModel),
+      triedModels,
+      availableModelIds: failoverAvailableModelIds,
+    });
+    if (!nextModel) {
+      console.warn(
+        `[CoworkAutoFailover] session=${sessionId} model "${failedModel}" failed `
+        + `(reason=${reason}), but no untried candidate is left `
+        + `(tried: ${triedModels.map(normalizeModelIdForFailover).join(', ')}); surfacing the error.`,
+      );
+      return false;
+    }
+
+    const usedSteps = this.turnRecoveryStepCounters.get(sessionId) ?? 0;
     this.turnRecoveryStepCounters.set(sessionId, usedSteps + 1);
-    // 限流轮要等窗口过去才能重驱（见 resolveTurnRecoveryDelayMs）；其余形态保持
-    // 原有的「立刻重驱」语义不变。
-    const delayMs = resolveTurnRecoveryDelayMs(input, usedSteps + 1);
+    console.warn(
+      `[CoworkAutoFailover] session=${sessionId} model "${failedModel}" failed `
+      + `(reason=${reason}); re-sending the turn on "${nextModel}" `
+      + `(retry step ${usedSteps + 1}/${resolveTurnRecoveryMaxSteps()}; `
+      + `error=${String(errorMessage ?? '').slice(0, 120)}; `
+      + `tried: ${triedModels.map(normalizeModelIdForFailover).join(', ')}).`,
+    );
+    this.cleanupSessionTurn(sessionId);
+    this.resolveTurn(sessionId);
+    // 同上：预热 ping 轮零可见（契约与出口清单见 isPrewarmTurnActive）。
+    // 这里本来就被上面的 !turn.isPrewarmTurn 条件挡住，守卫是防御性的。
+    if (!this.isPrewarmTurnActive(turn)) {
+      this.store.updateSession(sessionId, { status: 'running' });
+      this.emitSessionStatus(sessionId, 'running');
+    }
+    void this.runTurn(sessionId, resendPayload.prompt, {
+      ...resendPayload.options,
+      // The user message is already persisted from the first attempt.
+      skipInitialUserMessage: true,
+      autoFailoverTriedModels: triedModels,
+      // 换模型 = 新的一次机会：本模型的重试计数归零（每个模型独立 3 次）。
+      turnRetrySameModelAttempts: 0,
+    }).catch(retryError => {
+      const retryMessage = retryError instanceof Error ? retryError.message : String(retryError);
+      console.error(
+        `[CoworkAutoFailover] re-send failed for session ${sessionId}:`,
+        retryError,
+      );
+      this.store.updateSession(sessionId, { status: 'error' });
+      this.emit('error', sessionId, retryMessage);
+    });
+    return true;
+  }
+
+  /**
+   * 同模型重发（原 maybeTurnRecovery 的下半段）。
+   *
+   * 恢复 prompt 用 buildTurnRecoveryPrompt 包一层「从中断处继续」—— 引擎 session
+   * 历史还在，原样重发会让模型把整个任务重做一遍（重复工具调用）。重发形态与换模型
+   * 那条一致：cleanup → resolve → status running → runTurn skipInitialUserMessage
+   * （用户消息已持久化）。
+   */
+  private reDriveFailedTurnOnSameModel(
+    sessionId: string,
+    turn: ActiveTurn,
+    resendPayload: { prompt: string; options: RunTurnOptions; triedModels: string[] },
+    plan: { attempt: number; maxAttempts: number; delayMs: number },
+    input: { errorMessage?: string | null; stopReason?: string | null },
+  ): boolean {
+    const usedSteps = this.turnRecoveryStepCounters.get(sessionId) ?? 0;
+    const maxSteps = resolveTurnRecoveryMaxSteps();
+    this.turnRecoveryStepCounters.set(sessionId, usedSteps + 1);
+    const recoveryPrompt = buildTurnRecoveryPrompt(resendPayload.prompt);
     console.warn(
       `[CoworkTurnRecovery] session=${sessionId} turn failed `
       + `(error=${String(input.errorMessage ?? input.stopReason ?? '').slice(0, 120)}); `
-      + (delayMs > 0
-        ? `upstream rate limit — waiting ~${Math.round(delayMs / 1000)}s before re-driving `
-          + `(recovery step ${usedSteps + 1}/${maxSteps}).`
-        : `auto re-driving the turn (recovery step ${usedSteps + 1}/${maxSteps}).`),
+      + (plan.delayMs > 0
+        ? `upstream rate limit — waiting ~${Math.round(plan.delayMs / 1000)}s before re-driving `
+          + `(model retry ${plan.attempt}/${plan.maxAttempts}, session step ${usedSteps + 1}/${maxSteps}).`
+        : 'auto re-driving the turn '
+          + `(model retry ${plan.attempt}/${plan.maxAttempts}, session step ${usedSteps + 1}/${maxSteps}).`),
     );
-    if (delayMs > 0) {
-      this.scheduleTurnRecoveryReDrive(sessionId, turn, recoveryPrompt, resendPayload.options, delayMs);
+    if (plan.delayMs > 0) {
+      this.scheduleTurnRecoveryReDrive(
+        sessionId,
+        turn,
+        recoveryPrompt,
+        resendPayload.options,
+        plan.delayMs,
+        plan.attempt,
+      );
     } else {
-      this.performTurnRecoveryReDrive(sessionId, turn, recoveryPrompt, resendPayload.options);
+      this.performTurnRecoveryReDrive(
+        sessionId,
+        turn,
+        recoveryPrompt,
+        resendPayload.options,
+        plan.attempt,
+      );
     }
     return true;
   }
@@ -15668,6 +15812,7 @@ this.logAssistantModelLabel(
     turn: ActiveTurn,
     recoveryPrompt: string,
     options: RunTurnOptions,
+    sameModelAttempt: number,
   ): void {
     this.cleanupSessionTurn(sessionId);
     this.resolveTurn(sessionId);
@@ -15681,6 +15826,8 @@ this.logAssistantModelLabel(
       ...options,
       // The user message is already persisted from the first attempt.
       skipInitialUserMessage: true,
+      // 计数跟着 turn 走：下一轮再失败时才知道这是本模型的第几次重试。
+      turnRetrySameModelAttempts: sameModelAttempt,
     }).catch(retryError => {
       const retryMessage = retryError instanceof Error ? retryError.message : String(retryError);
       console.error(
@@ -15710,6 +15857,7 @@ this.logAssistantModelLabel(
     recoveryPrompt: string,
     options: RunTurnOptions,
     delayMs: number,
+    sameModelAttempt: number,
   ): void {
     if (turn.turnRecoveryTimer) {
       clearTimeout(turn.turnRecoveryTimer);
@@ -15722,7 +15870,13 @@ this.logAssistantModelLabel(
       if (this.stoppedSessions.has(sessionId) || this.manuallyStoppedSessions.has(sessionId)) {
         return;
       }
-      this.performTurnRecoveryReDrive(sessionId, currentTurn, recoveryPrompt, options);
+      this.performTurnRecoveryReDrive(
+        sessionId,
+        currentTurn,
+        recoveryPrompt,
+        options,
+        sameModelAttempt,
+      );
     }, delayMs);
   }
 
@@ -15769,9 +15923,9 @@ this.logAssistantModelLabel(
     }
 
     const erroredSessionKey = turn.sessionKey;
-    // 0918 外层兜底入口 1/3：chat.error 终态先过 turn recovery（同模型重驱，
-    // 有步数硬闸），恢复不了再走原终态（行为与现状一致）。
-    if (this.maybeTurnRecovery(sessionId, turn, { errorMessage: rawErrorMessage })) {
+    // 2026-10-14 统一自愈入口 1/4：chat.error 终态先过重试预算（同模型 3 次 →
+    // 换候选），恢复不了再走原终态（行为与现状一致）。
+    if (this.maybeAutoRetryTurn(sessionId, turn, { errorMessage: rawErrorMessage, errorMetadata })) {
       return;
     }
     this.clearContextMaintenanceState(sessionId, turn, 'chat error');

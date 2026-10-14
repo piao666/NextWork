@@ -1,56 +1,94 @@
 /**
- * Turn-level error recovery (2026-09-18 外层兜底方案改动 B).
+ * Turn-level error auto-retry & model switch budget.
  *
- * 0917 月饼 PDF 案例证明的死亡链：reasoning 吃满输出窗口 → 工具调用 JSON 截断
- * → stopReason=error → 引擎 agent-loop 零恢复直接 agent_end（openclaw
- * agent-loop.ts:406-413），用户看到 "LLM request failed" 任务全丢。算法侧的
- * 引擎级恢复策略（error 分叉重试 / 白名单扩容）未落地——本模块是 app 外层的
- * 自愈兜底：会话 error 终态时自动重新驱动一轮，带最大重试步数防死循环。
+ * 起点是 2026-09-18 的外层兜底（改动 B）：0917 月饼 PDF 案例证明的死亡链 ——
+ * reasoning 吃满输出窗口 → 工具调用 JSON 截断 → stopReason=error → 引擎
+ * agent-loop 零恢复直接 agent_end（openclaw agent-loop.ts:406-413），用户看到
+ * "LLM request failed" 任务全丢。当时本模块只做「同模型重驱 + 步数硬闸」。
  *
- * 与 autoFailover（coworkAutoFailover.ts）的分工：failover 管「换模型」
- * （服务不可用类错误，eligible 白名单很窄）；turnRecovery 管「同模型重试」
- * （通用 LLM 失败形态，含输出截断收敛失败）。两者层叠时 failover 先走
- * （换模型优先于同模型重试），链耗尽或形态不 eligible 再轮到本模块。
+ * 2026-10-14 用户口径（原话：「这块 auto 模式，如果 fallback，任何报错尝试三次，
+ * 自动切换其他模型」「非 auto 模式不要重试」）把它和 coworkAutoFailover 合并成
+ * **一条带预算的状态机**，并**把顺序倒过来**：
+ *
+ *   一轮失败
+ *    ├─ 账号类（quota / billing / auth / 登录 / 配额 / 余额）→ 停，如实报错
+ *    ├─ 模型类（model not allowed / 已下架）→ 直接换模型（重试必然同败）
+ *    └─ 其余任何报错（含 429 / 空响应 / 5xx / stopReason=error / 未知形态）
+ *          ├─ 本模型重试次数 < 3 → 退避等待 → 同模型重发
+ *          └─ 次数用尽 → 换下一个候选（计数归零，新模型是新的 3 次）
+ *                       候选耗尽 / 总步数用尽 → 停，如实报错
+ *
+ * 合并前的旧形态（别再照它改回去）：
+ *   - coworkAutoFailover 的白名单很窄（限流 / 过载 / 5xx / 403 / 已下架），且
+ *     **一击即换、零重试**，429 那 60s 等待逻辑实际永远轮不到；
+ *   - 本模块的同模型重试排在 failover **之后**，auto 会话几乎碰不到它。
+ *
+ * 三条硬约束（用户「在用户无感知的情况下」的要求）：
+ *   1) 重试与换模型期间**不落 error**、不写 system 消息、不发 emit('error')；
+ *   2) 界面维持原有「正在思考」状态；
+ *   3) 预算用尽才把诚实错误交出去 —— 那是唯一一次让用户看见。
+ *
+ * 归属纪律（coworkAutoFailover.ts 文件头那份《改这条链路之前必读》对**本模块
+ * 同样有效**）：这套自愈**只属于 auto 模式**。手选模型（渲染层的
+ * manualModelSelection 或数据层的 isSessionModelUserPicked）**一个字都不动** ——
+ * 既不换模型，也不同模型重试，引擎报错原样展示。2026-10-14 用户拍板，这条
+ * **推翻**了 0918~1013 期间「手选态仍会静默同模型重驱 2 步 / 空响应重试 1 次」
+ * 的旧行为；同时把 1003 文档里「非 auto 第一时间停止」的口径扩到全部自愈动作。
  *
  * Pure module: no fs, no electron imports — unit-testable, mirroring
  * coworkAutoFailover.ts.
  */
 
 import { isProviderRateLimitText } from '../../../common/coworkErrorClassify';
+import { isRetiredServerModelText, PROVIDER_LOBSTERAI_SERVER } from './coworkAutoFailover';
 
-/** Turn recovery is on by default (兜底要的就是默认生效). Opt out for an
- * incident with COWORK_TURN_RECOVERY=0 — same shape as COWORK_AUTO_FAILOVER. */
+/** Auto retry is on by default (兜底要的就是默认生效). Opt out for an
+ * incident with COWORK_TURN_RECOVERY=0 — same shape as COWORK_AUTO_FAILOVER.
+ * 这个开关管「同模型重试」那一半；换模型那一半仍归 COWORK_AUTO_FAILOVER。 */
 export function isTurnRecoveryEnabled(): boolean {
   return process.env.COWORK_TURN_RECOVERY !== '0';
 }
 
 /**
- * Max auto-retry steps per session (runtime counter, not persisted — a fresh
- * start must not blindly resume a failing turn). Numeric env precedent:
- * COWORK_MAX_TOOL_CALLS_PER_TURN. Default 2 = one original attempt plus two
- * recoveries; the counter is the hard loop guard (retry rounds that error
- * again re-enter the gate and increment until the cap falls through to the
- * original terminal state).
+ * 会话级**总步数硬闸** —— 本方案的天花板（2026-10-14 D2）。
+ *
+ * 每模型 3 次 × 强链 11 个候选 = 最坏 33 次模型调用，烧钱与等待都不可接受，
+ * 所以除「每模型 3 次」之外再加一道会话级累计上限：**同模型重试与换模型各算
+ * 一步**，累计到上限就停、把诚实错误交出去。
+ *
+ * 默认 6 = 两个候选模型各跑满一轮（3 + 3，含切换本身占的那一步）。runtime
+ * counter，不落库 —— 进程重启清零（重启后不应盲目续跑失败轮）。累计制，不在
+ * 成功时清零（保守；一个会话的总自动重发次数不该无限）。
+ *
+ * 数值 env：`COWORK_TURN_RECOVERY_MAX_STEPS`（沿用 0918 的既有键，语义从「同模型
+ * 重试步数」升级为「总步数」；`0` = 关闭全部自动重发）。
  */
 export function resolveTurnRecoveryMaxSteps(): number {
   const raw = Number(process.env.COWORK_TURN_RECOVERY_MAX_STEPS);
-  return Number.isFinite(raw) && raw >= 0 ? Math.trunc(raw) : 2;
+  return Number.isFinite(raw) && raw >= 0 ? Math.trunc(raw) : 6;
+}
+
+/**
+ * 单个模型上的重试次数上限（D1：需求原话的「三次」）。
+ *
+ * 计数挂在 turn 上而不是会话上 —— 换模型就是新的一轮 turn，计数天然归零，正好
+ * 对上 D7「每个模型独立 3 次」。会话级的天花板由 resolveTurnRecoveryMaxSteps 兜。
+ */
+export function resolveTurnRetryMaxAttemptsPerModel(): number {
+  const raw = Number(process.env.COWORK_TURN_RETRY_MAX_ATTEMPTS_PER_MODEL);
+  return Number.isFinite(raw) && raw >= 0 ? Math.trunc(raw) : 3;
 }
 
 /**
  * 限流轮的等待时长 —— 默认 60s（TPM 是**每分钟**窗口），随重试步数递增，封顶 5 分钟。
  *
  * 为什么非要等（2026-10-09 反馈包 01a9b4bb）：模型跑完 9 次工具调用、只差收尾时撞上
- * `⚠️ ⚠️ ⚠️ TPM (Tokens Per Minute) limit is exceeded for model: <id>`，而本模块原先
- * **零延迟**地立刻同模型重驱 —— 分钟窗口还没过去，必然撞回同一堵墙，两次用尽后整轮落
- * `status='error'`，用户一个字的结果都没拿到。
+ * `⚠️ ⚠️ ⚠️ TPM (Tokens Per Minute) limit is exceeded for model: <id>`，零延迟地
+ * 立刻同模型重驱 —— 分钟窗口还没过去，必然撞回同一堵墙。TPM 按**模型**计，换一个
+ * 模型能绕开窗口；但同一模型上必须先等窗口过去。
  *
- * 分工：auto 会话优先走 coworkAutoFailover 换模型（`isAutoFailoverEligibleError` 的
- * 限流文本兜底会把这条路打开），**换不了**（候选链耗尽 / 候选不在服务端 catalog）才轮到
- * 这里的等待重驱。两条都不落 error、都不让用户看见「任务执行失败」。
- *
- * 非限流一律返回 0，保持既有的「立刻重驱」语义不变；用户主动停止也返回 0（调用方本来
- * 就被 `userAborted` 挡住，这里再挡一次是防御）。
+ * 非限流一律返回 0（由 resolveTurnRetryDelayMs 改走指数退避）；用户主动停止也返回 0
+ * （调用方本来就被 userAborted 挡住，这里再挡一次是防御）。
  *
  * 数值 env：`COWORK_TURN_RECOVERY_RATE_LIMIT_DELAY_MS`（语义同 MAX_STEPS）。
  */
@@ -62,26 +100,66 @@ function resolveRateLimitRecoveryBaseDelayMs(): number {
   return Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : DEFAULT_RATE_LIMIT_RECOVERY_DELAY_MS;
 }
 
-/** 本次重驱前该等多久。`step` 从 1 起（第几次重驱）。 */
+/**
+ * 这是不是一次限流 —— 文本与**结构化**两路判据取或（2026-10-14）。
+ *
+ * 文本路认 `isProviderRateLimitText`（TPM / rate limit 那几句引擎原话）；结构化路认
+ * chat 载荷直接给的 `failoverReason` / `providerRuntimeFailureKind`。两路都必须有：
+ * 有些限流只带结构化字段、错误文本是一句通用兜底，只看文本就会退化成秒级退避 ——
+ * 分钟窗口没过去，等于白等一次重试（本模块开头那条 0917/1009 教训）。
+ */
+function isRateLimitSignal(input: TurnRetryEligibilityInput): boolean {
+  if (isProviderRateLimitText(input.errorMessage)) return true;
+  return input.failoverReason?.trim() === 'rate_limit'
+    || input.providerRuntimeFailureKind?.trim() === 'rate_limit';
+}
+
+/** 本次重驱前该等多久（限流专用）。`step` 从 1 起（本模型第几次重试）。 */
 export function resolveTurnRecoveryDelayMs(
-  input: TurnRecoveryEligibilityInput,
+  input: TurnRetryEligibilityInput,
   step = 1,
 ): number {
   if (input.userAborted) return 0;
-  if (!isProviderRateLimitText(input.errorMessage)) return 0;
+  if (!isRateLimitSignal(input)) return 0;
   const safeStep = Number.isFinite(step) && step > 0 ? Math.trunc(step) : 1;
   return Math.min(resolveRateLimitRecoveryBaseDelayMs() * safeStep, MAX_RATE_LIMIT_RECOVERY_DELAY_MS);
 }
 
-/** The generic engine failure surface ("LLM request failed.") that the
- * 0917 mooncake case actually hit. Kept in sync with the adapter's
- * isOpenClawGenericLlmRequestFailed constant. */
-const GENERIC_LLM_REQUEST_FAILED = 'LLM request failed.';
+/**
+ * 普通报错的退避 —— 指数 1s / 2s / 4s（D4）。
+ *
+ * 瞬时抖动（连接被掐、上游打嗝、5xx 抖动）立即重试往往就恢复了，等 60s 级完全
+ * 没必要；而连撞三次才说明这不是抖动。封顶 30s 防攻击性重试。
+ *
+ * 数值 env：`COWORK_TURN_RETRY_BACKOFF_MS`（基数，默认 1000）。
+ */
+const DEFAULT_TURN_RETRY_BACKOFF_MS = 1_000;
+const MAX_TURN_RETRY_BACKOFF_MS = 30_000;
 
-/** Error shapes where a same-model retry is pointless — they have their own
- * surfaces (failover / billing copy / user intent). Lowercase substring match
- * because the adapter translates provider errors into mixed-case variants. */
-const NON_RETRYABLE_MARKERS = [
+export function resolveTurnRetryBackoffMs(attempt = 1): number {
+  const raw = Number(process.env.COWORK_TURN_RETRY_BACKOFF_MS);
+  const base = Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : DEFAULT_TURN_RETRY_BACKOFF_MS;
+  const safeAttempt = Number.isFinite(attempt) && attempt > 0 ? Math.trunc(attempt) : 1;
+  return Math.min(base * 2 ** (safeAttempt - 1), MAX_TURN_RETRY_BACKOFF_MS);
+}
+
+/**
+ * 重发前该等多久 —— 限流走分钟窗口等待，其余走指数退避。
+ * `attempt` 从 1 起（本模型第几次重试）。
+ */
+export function resolveTurnRetryDelayMs(input: TurnRetryEligibilityInput, attempt = 1): number {
+  if (input.userAborted) return 0;
+  if (isRateLimitSignal(input)) {
+    return resolveTurnRecoveryDelayMs(input, attempt);
+  }
+  return resolveTurnRetryBackoffMs(attempt);
+}
+
+/**
+ * 账号类阻断词 —— 重试与换模型**都**无意义（问题跟着账号走，不跟着模型走），
+ * 命中即停、如实报错。留着各自文案体系的入口（欠费 / 登录 / 配额）。
+ */
+const ACCOUNT_BLOCKING_MARKERS = [
   'quota',
   'billing',
   'auth',
@@ -89,45 +167,189 @@ const NON_RETRYABLE_MARKERS = [
   '登录',
   '配额',
   '余额',
-  // 「这个账号拿不到这个模型」的引擎判定（上游下架模型时出现）。重试必然同样
-  // 失败，重驱只会让用户以为任务还在跑 —— 直接停下来报错，让用户换模型
-  // （2026-09-22 用户要求：非 auto 模式第一时间停止）。
+];
+
+/**
+ * 模型类阻断词 —— 「这个账号拿不到这个模型」的引擎判定（上游下架模型时出现）。
+ * 同模型重试必然同败，但**换一个还在清单里的模型必解**，所以结论是「直接换」而
+ * 不是「停」（D8）。小写子串匹配，因为 adapter 会把 provider 错误转成混合大小写。
+ */
+const MODEL_REPLACEMENT_MARKERS = [
   'model not allowed',
 ];
 
-export type TurnRecoveryEligibilityInput = {
+/**
+ * 「换模型必解」的**结构化**判据（2026-10-14 补）—— 引擎在 chat 载荷里直接给的，
+ * 比文本判据可靠，不能因为改看文本就把它丢了。
+ *
+ * 原先这套判据在 `isAutoFailoverEligibleError`（coworkAutoFailover.ts）里，与新状态机
+ * 的关系是「命中即立刻换、零重试」。现在只有**换模型必解**的那几条留在这里：
+ *   - `server_error` / `overloaded` —— 上游这次不行，换个模型（多半换了个上游）就行；
+ *   - `empty_response` / `upstream_html` —— 上游吐了空/吐了 HTML，同模型重试收益低；
+ *   - `lobsterai-server` + `403` —— 后端把这个模型下线了（2026-09-16 的 pro-403 形态）。
+ *
+ * **限流刻意不在这一组**：`rate_limit` 先走同模型重试（带分钟窗口等待），
+ * 用尽才换 —— TPM 是按模型的分钟窗口，等窗口往往比换模型更快见效（2026-10-09
+ * 反馈包 01a9b4bb 的教训）。
+ *
+ * **两表对照（改任一张之前先看这里）**：本组与 `isAutoFailoverEligibleError`
+ * 的白名单是**同一个集合的划分**，不是两张独立表 ——
+ *
+ *   老表（可切换）= 本组（换模型必解）+ {rate_limit：先重试} + {已下架：本组也认}
+ *   本表额外认：文本 `model not allowed`（老表不认，它在旧 turnRecovery 的排除名单里）
+ *
+ * 老表现在**已无生产调用方**（只剩自己的单测）：它的结构化判据到此为止就是本组的
+ * 权威出处。上游若给引擎新增一个失败字段，两处都要动 —— 漏一处的症状是「本该直接换
+ * 的形态掉进重试」，正好是本方案要消灭的窄白名单问题。
+ */
+const SWITCH_NOW_FAILOVER_REASONS = new Set(['server_error', 'overloaded']);
+const SWITCH_NOW_FAILURE_KINDS = new Set(['empty_response', 'upstream_html']);
+
+function isSwitchImmediatelyStructural(input: TurnRetryEligibilityInput): boolean {
+  const reason = input.failoverReason?.trim();
+  if (reason && SWITCH_NOW_FAILOVER_REASONS.has(reason)) return true;
+  const kind = input.providerRuntimeFailureKind?.trim();
+  if (kind && SWITCH_NOW_FAILURE_KINDS.has(kind)) return true;
+  if (
+    input.provider?.trim() === PROVIDER_LOBSTERAI_SERVER
+    && input.httpCode?.trim() === '403'
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export type TurnRetryEligibilityInput = {
   errorMessage?: string | null;
   stopReason?: string | null;
   /** True when the turn ended because the user pressed stop. */
   userAborted?: boolean;
+  /** 引擎给的失败归类（chat 载荷的 failoverReason）；结构化，优先于文本。 */
+  failoverReason?: string | null;
+  /** provider 运行期失败种类（providerRuntimeFailureKind）。 */
+  providerRuntimeFailureKind?: string | null;
+  /** provider 名（如 lobsterai-server）与 HTTP 码，用于识别「后端下线模型」。 */
+  provider?: string | null;
+  httpCode?: string | null;
 };
 
 /**
- * True when a terminal error should re-drive the turn: the generic
- * "LLM request failed." shape (mooncake case: output truncation → tool-call
- * convergence failure) or any stopReason=error that is not a user abort /
- * account problem. Absent error info is NOT eligible — an unknown shape gets
- * the honest terminal state, not a blind retry (same conservatism as
- * isAutoFailoverEligibleError).
+ * 这一轮失败的归类（2026-10-14 起取代 isTurnRecoveryEligibleError 的布尔判定）：
+ *
+ *   - `'account'`    —— 账号类，停；
+ *   - `'switch-now'` —— 换模型必解（模型被拿走 / 下游结构性失败），**直接换，不重试**；
+ *   - `'retryable'`  —— 其余任何**有错误信息**的形态（含 429 / 5xx / 未知文本），
+ *                       先重试、用尽再换；
+ *   - `null`         —— 不参与：用户主动停止，或完全拿不到错误信息
+ *                       （既没有错误文本、stopReason 也不是 error）—— 形态未知，
+ *                       给它诚实终态，不做盲重试（与 isAutoFailoverEligibleError
+ *                       同一种保守）。
+ *
+ * 与旧判据的区别就是 G3「范围大一点」：旧版只认 `LLM request failed.` 与
+ * stopReason=error 两种形态，429 之外的报错全被漏掉；新版反过来 —— **默认重试，
+ * 只在明确知道「重试无意义」时才排除**。结构化字段（failoverReason 等）优先于文本。
  */
-export function isTurnRecoveryEligibleError(input: TurnRecoveryEligibilityInput): boolean {
-  if (input.userAborted) return false;
+export type TurnRetryFailureKind = 'account' | 'switch-now' | 'retryable';
 
-  const stopReason = input.stopReason?.trim();
+export function classifyTurnRetryFailure(
+  input: TurnRetryEligibilityInput,
+): TurnRetryFailureKind | null {
+  if (input.userAborted) return null;
+
   const message = input.errorMessage?.trim() ?? '';
+  const lowered = message.toLowerCase();
 
-  if (NON_RETRYABLE_MARKERS.some((marker) => message.toLowerCase().includes(marker))) {
-    return false;
+  if (ACCOUNT_BLOCKING_MARKERS.some((marker) => lowered.includes(marker))) {
+    return 'account';
+  }
+  if (
+    isSwitchImmediatelyStructural(input)
+    || MODEL_REPLACEMENT_MARKERS.some((marker) => lowered.includes(marker))
+    || isRetiredServerModelText(message)
+  ) {
+    return 'switch-now';
   }
 
-  if (message === GENERIC_LLM_REQUEST_FAILED) {
-    return true;
-  }
-  if (message.includes(GENERIC_LLM_REQUEST_FAILED)) {
-    return true;
+  if (message) return 'retryable';
+  if (input.stopReason?.trim() === 'error') return 'retryable';
+  return null;
+}
+
+/** 放弃自动自愈的原因 —— 只用来写日志，让线上能区分「为什么没兜」。 */
+export type TurnRetryGiveUpReason =
+  | 'not-eligible'
+  | 'account'
+  | 'total-budget'
+  | 'switch-not-allowed';
+
+export type TurnRetryPlan =
+  | { action: 'retry-same-model'; attempt: number; maxAttempts: number; delayMs: number }
+  | { action: 'switch-model'; reason: 'switch-now' | 'attempts-exhausted' | 'empty-response' }
+  | { action: 'give-up'; reason: TurnRetryGiveUpReason };
+
+export type TurnRetryPlanInput = TurnRetryEligibilityInput & {
+  failure: TurnRetryFailureKind | null;
+  /** 本模型在本轮已重试的次数（换模型后归零）。 */
+  sameModelAttempts: number;
+  /** 本会话累计的自动重发步数（同模型重试与换模型都算一步）。 */
+  totalStepsUsed: number;
+  /**
+   * 该形态允不允许换模型。缺省 true；timeout 一类传 false（引擎 watchdog 自有
+   * 恢复，同模型可以重试，但换模型只会抖 —— 见 coworkAutoFailover 文件头
+   * 的「NOT switchable: … timeouts」，那条纪律没动）。
+   */
+  switchAllowed?: boolean;
+  /** 空响应：直接换模型，不走同模型重试（D5）。 */
+  emptyResponse?: boolean;
+};
+
+/**
+ * 统一决策：这一轮失败该「同模型重试」还是「换模型」还是「停」。
+ *
+ * 调用方（adapter 的 maybeAutoRetryTurn）负责护栏、候选解析与真正的重发；
+ * 本函数只回答「按预算该怎么走」，因此是纯函数、可穷举单测。
+ *
+ * 注意 `switch-model` 只表示「预算上该换」——**候选必须由调用方从
+ * resolveNextAutoFailoverModel 取**（只走路由链、跳过已试过的、按实时清单滤掉
+ * 已下架的），选不出候选就回落到诚实终态。候选绝不在这里自造。
+ */
+export function resolveTurnRetryPlan(input: TurnRetryPlanInput): TurnRetryPlan {
+  if (input.failure === null) return { action: 'give-up', reason: 'not-eligible' };
+  if (input.failure === 'account') return { action: 'give-up', reason: 'account' };
+
+  const totalStepsUsed = Math.max(0, Math.trunc(input.totalStepsUsed) || 0);
+  if (totalStepsUsed >= resolveTurnRecoveryMaxSteps()) {
+    return { action: 'give-up', reason: 'total-budget' };
   }
 
-  return stopReason === 'error';
+  const maxAttempts = resolveTurnRetryMaxAttemptsPerModel();
+  const sameModelAttempts = Math.max(0, Math.trunc(input.sameModelAttempts) || 0);
+
+  // 只有三种情况跳过同模型重试、直接换：
+  //   ① 换模型必解（模型被拿走 / 下游结构性失败）—— 重试必然同样失败；
+  //   ② 空响应 —— 多为模型能力 / 上游问题，同模型重试收益低（D5）；
+  //   ③ 本模型重试预算用尽。
+  const switchReason: 'switch-now' | 'attempts-exhausted' | 'empty-response' | null =
+    input.failure === 'switch-now'
+      ? 'switch-now'
+      : input.emptyResponse === true
+        ? 'empty-response'
+        : sameModelAttempts >= maxAttempts
+          ? 'attempts-exhausted'
+          : null;
+
+  if (switchReason) {
+    if (input.switchAllowed === false) return { action: 'give-up', reason: 'switch-not-allowed' };
+    return { action: 'switch-model', reason: switchReason };
+  }
+
+  const attempt = sameModelAttempts + 1;
+  return {
+    action: 'retry-same-model',
+    attempt,
+    maxAttempts,
+    delayMs: resolveTurnRetryDelayMs(input, attempt),
+  };
 }
 
 /**

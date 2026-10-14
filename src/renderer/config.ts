@@ -1,5 +1,5 @@
 import { type ProviderConfig, ProviderRegistry } from '@shared/providers';
-import { normalizeNextworkApiEnv } from '@shared/runtimeEnvironment';
+import { normalizeNextworkApiEnv, normalizeNextworkAppProfile } from '@shared/runtimeEnvironment';
 
 import {
   type BrowserWebAccessConfig,
@@ -184,6 +184,18 @@ const buildDefaultProviders = (): AppConfig['providers'] => {
 const resolveDefaultTestMode = (): boolean => {
   const explicitApiEnv = normalizeNextworkApiEnv(process.env.NEXTWORK_API_ENV);
   if (explicitApiEnv) return explicitApiEnv === 'test';
+  // 与 services/endpoints.ts 的 APP_PROFILE 同口径：test 包的环境身份由主进程
+  // 注入（window.electron.appProfile），不能被构建期烘焙值（打包时可能烘成空串）
+  // 和 NODE_ENV（打包后恒非 development）带偏。否则这份默认配置里的
+  // testMode=false 会在「持久化配置读不到/读晚了」时把整个 renderer 送到生产
+  // 域名——2026-10-13 现场那次 401 强制登出就是这么来的。
+  const injectedProfile = typeof window === 'undefined'
+    ? null
+    : normalizeNextworkAppProfile(
+        (window as { electron?: { appProfile?: unknown } }).electron?.appProfile,
+      );
+  if (injectedProfile === 'test') return true;
+  if (injectedProfile === 'prod') return false;
   return process.env.NODE_ENV === 'development';
 };
 

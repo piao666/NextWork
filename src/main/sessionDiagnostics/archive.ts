@@ -25,7 +25,9 @@ const MAX_SESSION_ID_FILE_NAME_CHARS = 8;
  * Bumped to 2 when `logs/` entries joined the package, to 3 when the logs were
  * regrouped under per-source subdirectories and `engine/` + `app/` evidence
  * joined them. Readers keying off the version must treat 3 as "logs paths are
- * `logs/<source>/<file>` now".
+ * `logs/<source>/<file>` now". `environment.json` (the process identity and the
+ * resolved endpoints) rides the same evidence mechanism added in 3, so it needs
+ * no bump of its own.
  */
 const SESSION_DIAGNOSTICS_SCHEMA_VERSION = 3;
 

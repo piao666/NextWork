@@ -2388,6 +2388,10 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkHandoffSummaryLastWork: '我已经做到的：',
     coworkHandoffSummaryAsk: '要接着往下做吗？回复「继续」我就开工；也可以直接告诉我新的方向。',
     coworkErrorTechnicalDetails: '技术详情',
+    // 定时任务会话里错误条的主按钮：重跑那个任务（而不是重发上一条用户消息）。
+    // 重发走普通对话轮，没有 job 上下文，引擎不会投递钉钉、运行历史也不记一条
+    //（2026-10-13 用户现场）。
+    coworkErrorRerunScheduledTask: '重新运行该任务',
     coworkErrorModelLabel: '模型',
     coworkErrorModelSourceNextWorkPlan: 'NextWork 平台',
     coworkErrorModelSourceCustomModel: '自定义模型',
@@ -6631,6 +6635,10 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkHandoffSummaryLastWork: 'What I got done: ',
     coworkHandoffSummaryAsk: 'Shall I keep going? Reply "Continue" and I will start; or just tell me the new direction.',
     coworkErrorTechnicalDetails: 'Technical details',
+    // Primary button on the error bar inside a scheduled-task session: re-run the job
+    // itself (a plain resend has no job context, so the engine never delivers to the
+    // channel and no run is recorded).
+    coworkErrorRerunScheduledTask: 'Run this task again',
     coworkErrorModelLabel: 'Model',
     coworkErrorModelSourceNextWorkPlan: 'NextWork platform',
     coworkErrorModelSourceCustomModel: 'Custom model',

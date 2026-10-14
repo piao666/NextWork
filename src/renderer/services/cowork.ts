@@ -213,6 +213,18 @@ const restoreCurrentAgentDefaultSkills = (): void => {
   }
 };
 
+/**
+ * 手动压缩的结果 —— 两个布尔缺一不可，理由见 compactContext 的说明。
+ *
+ *   - `ok=false`：这次调用压根没走通（没有 API、引擎报错、超时）。卡片该留着，
+ *     用户还能改选「新建对话」。
+ *   - `ok=true, compacted=false`：**Noop** —— 引擎跑完了，但没腾出空间。
+ */
+export type ManualContextCompactionOutcome = {
+  ok: boolean;
+  compacted: boolean;
+};
+
 class CoworkService {
   private streamListenerCleanups: Array<() => void> = [];
   private initialized = false;
@@ -1180,11 +1192,19 @@ class CoworkService {
     return request;
   }
 
-  async compactContext(sessionId: string): Promise<boolean> {
+  /**
+   * 手动压缩的**两种失败**必须分得开，所以返回值不是一个 boolean。
+   *
+   * 「压缩之后接着做」那条路（超限卡片的主出路）拿到 `ok=true` 就往下发，可
+   * `compacted=false` 时引擎压根没腾出空间 —— 发出去的「继续」还是那份顶穿窗口的
+   * 上下文，必然原地再撞一次，用户看到的就是「点了没反应、卡片又弹回来」。
+   * 2026-10-14 诊断包 7edb406b 的会话 `toolResultReducibleChars=0`，正是压不动的那种。
+   */
+  async compactContext(sessionId: string): Promise<ManualContextCompactionOutcome> {
     const cowork = window.electron?.cowork;
     if (!cowork?.compactContext) {
       console.warn('[CoworkService] manual context compaction is unavailable.');
-      return false;
+      return { ok: false, compacted: false };
     }
 
     console.log(`[CoworkService] manual context compaction started for session ${sessionId}.`);
@@ -1223,7 +1243,7 @@ class CoworkService {
             },
           },
         }));
-        return true;
+        return { ok: true, compacted: result.compacted === true };
       }
       console.warn(`[CoworkService] manual context compaction failed for session ${sessionId}: ${result.error ?? 'Unknown error'}`);
       if (result.error) {
@@ -1231,13 +1251,13 @@ class CoworkService {
           detail: classifyError(result.error),
         }));
       }
-      return false;
+      return { ok: false, compacted: false };
     } catch (error) {
       console.warn(`[CoworkService] manual context compaction failed for session ${sessionId}:`, error);
       window.dispatchEvent(new CustomEvent('app:showToast', {
         detail: error instanceof Error ? classifyError(error.message) : classifyError('Failed to compact context'),
       }));
-      return false;
+      return { ok: false, compacted: false };
     } finally {
       this.clearContextCompactionWatchdog(sessionId);
       store.dispatch(setContextCompacting({ sessionId, compacting: false }));

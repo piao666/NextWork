@@ -3,15 +3,47 @@
  * 后续新增的业务接口也应在此文件中配置。
  */
 
-import { normalizeNextworkApiEnv, normalizeNextworkAppProfile } from '../../shared/runtimeEnvironment';
+import {
+  normalizeNextworkApiEnv,
+  normalizeNextworkAppProfile,
+  type NextworkAppProfile,
+} from '../../shared/runtimeEnvironment';
 import { configService } from './config';
 
-const getExplicitApiEnv = () => normalizeNextworkApiEnv(process.env.NEXTWORK_API_ENV);
+/**
+ * 主进程注入的环境身份（main.ts 的 webPreferences.additionalArguments → preload
+ * 暴露成 window.electron.appProfile）。
+ *
+ * 运行时值必须优先于构建期烘焙值：vite.config.ts 的 define 在打包时若没拿到
+ * NEXTWORK_APP_PROFILE 就烘成空串，renderer 只能靠 `import.meta.env.DEV` 兜底，
+ * 打包后恒为 false → test 包静默落到 'prod'。后果是拿测试环境的 token 打生产
+ * 域名（nextclaw-server.maas.com.cn）→ 401 → 渲染进程强制登出 → 主进程清空凭证
+ * → 定时任务报「模型凭证未同步成功」（2026-10-13 现场）。主进程那份 APP_PROFILE
+ * 有 inferPackagedAppProfile() 按 execPath 兜底，以它为准。
+ */
+const readInjectedAppProfile = (): NextworkAppProfile | null => {
+  if (typeof window === 'undefined') return null;
+  const injected = (window as { electron?: { appProfile?: unknown } }).electron?.appProfile;
+  return normalizeNextworkAppProfile(injected);
+};
 
-// 与主进程 endpoints.ts 的 APP_PROFILE 同口径。vite.config.ts 通过 define 把
-// 构建期的 NEXTWORK_APP_PROFILE 注入渲染进程；未注入时按打包/开发兜底。
-const APP_PROFILE = normalizeNextworkAppProfile(process.env.NEXTWORK_APP_PROFILE)
+// 与主进程 appConstants.ts 的 APP_PROFILE 同口径。
+const APP_PROFILE = readInjectedAppProfile()
+  ?? normalizeNextworkAppProfile(process.env.NEXTWORK_APP_PROFILE)
   ?? (import.meta.env.DEV ? 'dev' : 'prod');
+
+/**
+ * 与主进程 libs/endpoints.ts 的 getExplicitApiEnv() 保持逐字同口径：test 包直接
+ * 当 test 环境，不看本地持久化的 testMode。少了这条短路，打包后的 renderer 一旦
+ * 读不到（或读晚了）那份持久化配置，就会用 defaultConfig 的 `testMode: false`
+ * 判定成生产域名——2026-10-13 现场 15:10:39 那次 401 就是这么来的。
+ */
+const getExplicitApiEnv = () => {
+  const explicitApiEnv = normalizeNextworkApiEnv(process.env.NEXTWORK_API_ENV);
+  if (explicitApiEnv) return explicitApiEnv;
+  if (APP_PROFILE === 'test') return 'test';
+  return null;
+};
 
 // isTestMode() is invoked on every endpoint resolution, so its diagnostics
 // must fire once instead of on every call (otherwise the renderer console
@@ -24,6 +56,20 @@ const logEndpointsEnvOnce = (message: string, extra?: unknown) => {
     console.log(message, extra);
   } else {
     console.log(message);
+  }
+  // renderer 的 console 只有 error 级别会被主进程转发落盘（main.ts 的
+  // console-message 那处），log/warn 出不去。环境判定是「为什么打到了生产域名」
+  // 唯一的现场证据，必须显式发 log:fromRenderer，否则诊断包里查不到。
+  try {
+    if (typeof window === 'undefined') return;
+    const detail = extra === undefined ? '' : ` ${JSON.stringify(extra) ?? '<unserializable>'}`;
+    window.electron?.log?.fromRenderer(
+      'info',
+      'Endpoints',
+      `${message}${detail} appProfile=${APP_PROFILE}`,
+    );
+  } catch {
+    // 测试环境（vitest node）没有 window，跳过即可
   }
 };
 
@@ -66,6 +112,12 @@ export const isTestModeEnabled = () => isTestMode();
 
 // 企业鉴权接口在打包环境中不应跟随持久化的 testMode。
 // 否则生产包可能因为本地配置残留而继续调用测试服务。
+//
+// 与主进程 libs/endpoints.ts 的 isEnterpriseAuthTestMode() 同口径：
+// getExplicitApiEnv() 认 APP_PROFILE（test 包 → 'test'，prod 包 → null），
+// 剩下只有源码开发才吃持久化 testMode（对应主进程的 !app.isPackaged）。
+// 少了前半段，打包后的 test 包会把 zs-admin 打到生产域名，拿测试环境的账号体系
+// 去换 token，环境与主进程整条链路对不上（2026-10-13 现场）。
 const isEnterpriseAuthTestMode = () => {
   const explicitApiEnv = getExplicitApiEnv();
   if (explicitApiEnv) {
