@@ -7,8 +7,12 @@ import {
   buildSessionDiagnosticsDefaultFileName,
   exportSessionDiagnosticsZip,
 } from '../../sessionDiagnostics/archive';
+import type { LogCollectionResult } from '../../sessionDiagnostics/logManifest';
 import { readSessionDiagnosticsData } from '../../sessionDiagnostics/repository';
-import type { CoworkSessionDiagnosticsLogEntry } from '../../sessionDiagnostics/types';
+import type {
+  CoworkSessionDiagnosticsEvidenceCollection,
+  CoworkSessionDiagnosticsSessionRow,
+} from '../../sessionDiagnostics/types';
 
 export interface SessionDiagnosticsHandlerDeps {
   getDatabase: () => Database.Database;
@@ -20,11 +24,19 @@ export interface SessionDiagnosticsHandlerDeps {
    */
   isSessionAccessibleForCurrentAccount: (sessionId: string | null | undefined) => boolean;
   /**
-   * 采集随包带走的机器日志。日志是全机的（main / cowork / 网关 / 引擎），含所有
-   * 会话的文本，外泄面比会话数据本身更大；仍随包走，是因为日志只保留 7 天，
-   * 反馈回来时现场往往已经轮转没了，不打包就无法自证。
+   * 采集随包带走的机器日志（整机全量，含每类日志目录的采集结果）。
+   * 日志是全机的（main / cowork / 网关 / 引擎），含所有会话的文本，外泄面比
+   * 会话数据本身更大；仍随包走，是因为日志会被轮转清理，反馈回来时现场往往
+   * 已经没了，不打包就无法自证。
    */
-  collectLogEntries?: () => CoworkSessionDiagnosticsLogEntry[];
+  collectLogEntries?: () => LogCollectionResult;
+  /**
+   * 采集本会话的引擎侧原始证据与应用库补充表。失败由实现方在 sections 里如实
+   * 标注，不抛异常——证据缺一类不该让整个导出失败。
+   */
+  collectEvidence?: (
+    session: CoworkSessionDiagnosticsSessionRow,
+  ) => CoworkSessionDiagnosticsEvidenceCollection;
 }
 
 const ensureZipFileName = (value: string): string => (
@@ -74,11 +86,16 @@ export function registerSessionDiagnosticsHandlers(
         }
 
         const outputPath = ensureZipFileName(saveResult.filePath);
+        const logCollection = deps.collectLogEntries?.() ?? { entries: [], sources: [] };
+        const evidence = deps.collectEvidence?.(diagnosticsData.session) ?? { entries: [], sections: [] };
         await exportSessionDiagnosticsZip(outputPath, {
           data: diagnosticsData,
           appVersion: deps.getAppVersion(),
           exportedAt: new Date().toISOString(),
-          logEntries: deps.collectLogEntries?.() ?? [],
+          logEntries: logCollection.entries,
+          logSources: logCollection.sources,
+          evidenceEntries: evidence.entries,
+          evidenceSections: evidence.sections,
         });
 
         return { success: true, canceled: false, path: outputPath };

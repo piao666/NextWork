@@ -182,8 +182,11 @@ describe('sessionDiagnosticsArchive', () => {
     const manifest = JSON.parse(
       entries.find((entry) => entry.archiveName === 'manifest.json')?.content ?? '{}',
     );
-    expect(manifest.schemaVersion).toBe(2);
+    expect(manifest.schemaVersion).toBe(3);
     expect(manifest.logs).toEqual([]);
+    expect(manifest.logSources).toEqual([]);
+    expect(manifest.evidence).toEqual([]);
+    expect(manifest.evidenceFiles).toEqual([]);
   });
 
   test('lists attached machine logs under logs/ in the manifest', () => {
@@ -192,17 +195,35 @@ describe('sessionDiagnosticsArchive', () => {
       appVersion: '1.2.3',
       exportedAt: '2026-07-03T00:00:00.000Z',
       logEntries: [
-        { archiveName: 'main-2026-09-30.log', filePath: '/nowhere/main-2026-09-30.log' },
-        { archiveName: 'openclaw-2026-09-30.log', filePath: '/nowhere/openclaw-2026-09-30.log' },
+        { archiveName: 'logs/app/main-2026-09-30.log', filePath: '/nowhere/main-2026-09-30.log' },
+        { archiveName: 'logs/engine/openclaw-2026-09-30.log', filePath: '/nowhere/openclaw-2026-09-30.log' },
       ],
+      logSources: [
+        { source: 'app', dir: '/nowhere', status: 'ok', files: ['main-2026-09-30.log'] },
+        { source: 'engine-runtime-sys-tmp', dir: '/nowhere/tmp', status: 'missing', files: [] },
+      ],
+      evidenceEntries: [{ archiveName: 'engine/transcript-events.jsonl', content: '{}\n' }],
+      evidenceSections: [{ name: 'engine.transcript-events', status: 'ok', rows: 1, bytes: 3 }],
     });
 
     const manifest = JSON.parse(
       entries.find((entry) => entry.archiveName === 'manifest.json')?.content ?? '{}',
     );
+    // The manifest carries the in-zip path as handed over, so a reader can open
+    // the entry directly instead of guessing a prefix.
     expect(manifest.logs).toEqual([
-      'logs/main-2026-09-30.log',
-      'logs/openclaw-2026-09-30.log',
+      'logs/app/main-2026-09-30.log',
+      'logs/engine/openclaw-2026-09-30.log',
+    ]);
+    expect(manifest.evidenceFiles).toEqual(['engine/transcript-events.jsonl']);
+    // Sources that held nothing are reported too: "there was no log directory"
+    // has to be distinguishable from "we never looked".
+    expect(manifest.logSources).toEqual([
+      { source: 'app', dir: '/nowhere', status: 'ok', files: ['main-2026-09-30.log'] },
+      { source: 'engine-runtime-sys-tmp', dir: '/nowhere/tmp', status: 'missing', files: [] },
+    ]);
+    expect(manifest.evidence).toEqual([
+      { name: 'engine.transcript-events', status: 'ok', rows: 1, bytes: 3 },
     ]);
   });
 
@@ -220,8 +241,8 @@ describe('sessionDiagnosticsArchive', () => {
         appVersion: '1.2.3',
         exportedAt: '2026-07-03T00:00:00.000Z',
         logEntries: [
-          { archiveName: 'main-2026-09-30.log', filePath: logPath },
-          { archiveName: 'gone.log', filePath: path.join(dir, 'gone.log') },
+          { archiveName: 'logs/app/main-2026-09-30.log', filePath: logPath },
+          { archiveName: 'logs/app/gone.log', filePath: path.join(dir, 'gone.log') },
         ],
       });
 

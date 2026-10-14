@@ -72,3 +72,42 @@ export interface CoworkSessionDiagnosticsLogEntry {
   archiveName: string;
   filePath: string;
 }
+
+/**
+ * Packet layout of one evidence artifact. Small, generated payloads carry
+ * `content`; raw files (engine transcripts, copied logs) carry `filePath` and
+ * are streamed into the zip so a large file never enters memory.
+ */
+export interface CoworkSessionDiagnosticsArtifactEntry {
+  /** Full path inside the zip, e.g. `engine/transcript-events.jsonl`. */
+  archiveName: string;
+  content?: string;
+  filePath?: string;
+}
+
+/**
+ * Per-section collection outcome. This is what makes the package self-serving:
+ * a report reader can tell "the engine had no records for this session" from
+ * "we could not read the engine database", instead of filing another request
+ * for the same evidence.
+ */
+export type CoworkSessionDiagnosticsEvidenceStatus =
+  | 'ok'
+  | 'empty'
+  | 'truncated'
+  | 'failed'
+  | 'skipped';
+
+export interface CoworkSessionDiagnosticsEvidenceSection {
+  name: string;
+  status: CoworkSessionDiagnosticsEvidenceStatus;
+  /** Present for non-`ok` statuses; human-readable, safe to surface. */
+  reason?: string;
+  rows?: number;
+  bytes?: number;
+}
+
+export interface CoworkSessionDiagnosticsEvidenceCollection {
+  entries: CoworkSessionDiagnosticsArtifactEntry[];
+  sections: CoworkSessionDiagnosticsEvidenceSection[];
+}

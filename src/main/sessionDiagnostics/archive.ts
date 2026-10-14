@@ -3,22 +3,31 @@ import { pipeline } from 'stream/promises';
 import yazl from 'yazl';
 
 import type {
+  CoworkSessionDiagnosticsArtifactEntry,
   CoworkSessionDiagnosticsData,
+  CoworkSessionDiagnosticsEvidenceSection,
   CoworkSessionDiagnosticsLogEntry,
   CoworkSessionDiagnosticsMessageRow,
 } from './types';
+import type { LogSourceReport } from './logManifest';
 
 /**
  * Data-only packages are a few hundred KB. Once the machine logs ride along the
- * zip can reach hundreds of MB (a busy day of main-*.log alone is ~80 MB), so
- * the watchdog has to scale with what we actually asked it to write.
+ * zip reaches tens of MB (a busy day of main-*.log alone is ~80 MB) and the
+ * engine evidence adds a compressed pass over every log, so the watchdog has to
+ * scale with what we actually asked it to write.
  */
 const DATA_ONLY_EXPORT_TIMEOUT_MS = 30_000;
-const EXPORT_WITH_LOGS_TIMEOUT_MS = 180_000;
+const FULL_EXPORT_TIMEOUT_MS = 600_000;
 const MAX_TITLE_FILE_NAME_CHARS = 40;
 const MAX_SESSION_ID_FILE_NAME_CHARS = 8;
-/** Bumped from 1 when `logs/` entries joined the package. */
-const SESSION_DIAGNOSTICS_SCHEMA_VERSION = 2;
+/**
+ * Bumped to 2 when `logs/` entries joined the package, to 3 when the logs were
+ * regrouped under per-source subdirectories and `engine/` + `app/` evidence
+ * joined them. Readers keying off the version must treat 3 as "logs paths are
+ * `logs/<source>/<file>` now".
+ */
+const SESSION_DIAGNOSTICS_SCHEMA_VERSION = 3;
 
 export interface SessionDiagnosticsArchiveInput {
   data: CoworkSessionDiagnosticsData;
@@ -28,10 +37,16 @@ export interface SessionDiagnosticsArchiveInput {
    * Machine logs to bundle under `logs/`. They are machine-wide (main / cowork /
    * gateway / engine) and therefore carry every session's text, which is a wider
    * blast radius than the session data itself — but they ride along anyway,
-   * because logs are pruned after 7 days and a report that arrives later can no
-   * longer prove anything without them.
+   * because logs are pruned and a report that arrives later can no longer prove
+   * anything without them.
    */
   logEntries?: CoworkSessionDiagnosticsLogEntry[];
+  /** What each log directory contained, so a reader can spot a missing source. */
+  logSources?: LogSourceReport[];
+  /** Raw engine/app evidence for this session (`engine/`, `app/`). */
+  evidenceEntries?: CoworkSessionDiagnosticsArtifactEntry[];
+  /** Per-section outcomes, including the ones that produced nothing. */
+  evidenceSections?: CoworkSessionDiagnosticsEvidenceSection[];
 }
 
 export interface SessionDiagnosticsArchiveEntry {
@@ -167,7 +182,14 @@ export function buildSessionDiagnosticsArchiveEntries(
       'agent.json',
       'stats.json',
     ],
-    logs: (input.logEntries ?? []).map((entry) => `logs/${entry.archiveName}`),
+    // Full in-zip paths: log entries carry `logs/<source>/<file>` since v3.
+    logs: (input.logEntries ?? []).map((entry) => entry.archiveName),
+    // Per-directory outcome, including directories that held nothing — the
+    // difference between "no logs were there" and "we never collected them".
+    logSources: input.logSources ?? [],
+    // Per-section outcome for the engine/app evidence, same reasoning.
+    evidence: input.evidenceSections ?? [],
+    evidenceFiles: (input.evidenceEntries ?? []).map((entry) => entry.archiveName),
   };
   const messagesJsonl = input.data.messages.map((message) => JSON.stringify(message)).join('\n');
 
@@ -199,6 +221,33 @@ export function buildSessionDiagnosticsArchiveEntries(
   ];
 }
 
+/**
+ * Add a file to the zip as a bounded snapshot. yazl stats eagerly but reads
+ * lazily, so a log being appended to (today's main-*.log during an active
+ * session) would otherwise trip a size-mismatch error that pipeline() cannot
+ * catch, leaving a corrupt zip behind.
+ *
+ * A file that vanished between listing and packaging is skipped rather than
+ * failing the whole export; the manifest's per-source report still records that
+ * it was expected.
+ */
+function addFileSnapshot(zipFile: yazl.ZipFile, archiveName: string, filePath: string): void {
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile()) return;
+    if (stat.size > 0) {
+      zipFile.addReadStream(
+        fs.createReadStream(filePath, { start: 0, end: stat.size - 1 }),
+        archiveName,
+      );
+    } else {
+      zipFile.addBuffer(Buffer.alloc(0), archiveName);
+    }
+  } catch {
+    // Ignore: see doc comment.
+  }
+}
+
 export async function exportSessionDiagnosticsZip(
   outputPath: string,
   input: SessionDiagnosticsArchiveInput,
@@ -213,35 +262,26 @@ export async function exportSessionDiagnosticsZip(
     zipFile.addBuffer(Buffer.from(entry.content, 'utf8'), entry.archiveName);
   }
 
-  for (const logEntry of input.logEntries ?? []) {
-    const archiveName = `logs/${logEntry.archiveName}`;
-    try {
-      // Same bounded-read snapshot as logExport.ts: yazl stats eagerly but reads
-      // lazily, so a log being appended to (today's main-*.log during an active
-      // session) would otherwise trip a size-mismatch error that pipeline()
-      // cannot catch, leaving a corrupt zip behind.
-      const stat = fs.statSync(logEntry.filePath);
-      if (!stat.isFile()) continue;
-      if (stat.size > 0) {
-        zipFile.addReadStream(
-          fs.createReadStream(logEntry.filePath, { start: 0, end: stat.size - 1 }),
-          archiveName,
-        );
-      } else {
-        zipFile.addBuffer(Buffer.alloc(0), archiveName);
-      }
-    } catch {
-      // The log vanished between listing and packaging — skip it instead of
-      // failing the whole export over one missing file.
+  for (const artifact of input.evidenceEntries ?? []) {
+    if (typeof artifact.content === 'string') {
+      zipFile.addBuffer(Buffer.from(artifact.content, 'utf8'), artifact.archiveName);
+      continue;
     }
+    if (artifact.filePath) {
+      addFileSnapshot(zipFile, artifact.archiveName, artifact.filePath);
+    }
+  }
+
+  for (const logEntry of input.logEntries ?? []) {
+    addFileSnapshot(zipFile, logEntry.archiveName, logEntry.filePath);
   }
 
   const outputStream = fs.createWriteStream(outputPath);
   const pipelinePromise = pipeline(zipFile.outputStream, outputStream);
   zipFile.end();
 
-  const timeoutMs = (input.logEntries?.length ?? 0) > 0
-    ? EXPORT_WITH_LOGS_TIMEOUT_MS
+  const timeoutMs = (input.logEntries?.length ?? 0) > 0 || (input.evidenceEntries?.length ?? 0) > 0
+    ? FULL_EXPORT_TIMEOUT_MS
     : DATA_ONLY_EXPORT_TIMEOUT_MS;
 
   let timer: ReturnType<typeof setTimeout> | undefined;

@@ -1,7 +1,14 @@
 import fs from 'fs';
 import path from 'path';
 
-export const GATEWAY_LOG_RETENTION_DAYS = 3;
+/**
+ * Kept in step with the other log sources (main / cowork / engine-stdout /
+ * computer-use all retain 7 days). It used to be 3, which meant a diagnostics
+ * package exported on day 4 shipped an empty gateway log — the very evidence a
+ * connection fault report needs — even though every other source still had its
+ * files.
+ */
+export const GATEWAY_LOG_RETENTION_DAYS = 7;
 export const GATEWAY_LOG_PREFIX = 'gateway';
 export const GATEWAY_LOG_SUFFIX = '.log';
 export const LEGACY_GATEWAY_LOG_FILE_NAME = 'gateway.log';

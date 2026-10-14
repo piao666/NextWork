@@ -205,7 +205,7 @@ import { authQuotaGateStateFromQuota, AuthSubscriptionStatus, createDefaultAuthQ
 import { type AutoLaunchStatus, getAutoLaunchStatus, isAutoLaunched, setAutoLaunchEnabled } from './autoLaunchManager';
 import { BrowserCredentialApprovalService } from './browserCredentials/browserCredentialApprovalService';
 import { BrowserCredentialService } from './browserCredentials/browserCredentialService';
-import { getRecentComputerUseLogEntries } from './computerUse/computerUseLogs';
+import { getComputerUseLogDir, getRecentComputerUseLogEntries } from './computerUse/computerUseLogs';
 import { type CoworkForkContextMessage, type CoworkMessage, type CoworkSession, CoworkStore } from './coworkStore';
 import { setLanguage, t } from './i18n';
 import { IMGatewayConfig, IMGatewayManager } from './im';
@@ -610,6 +610,9 @@ import {
 } from './openclawSessionPolicy/store';
 import { registerVoiceInputPermissionHandler } from './permissions/voiceInputPermission';
 import { isHiddenUserPluginId, PluginManager } from './plugins/pluginManager';
+import { collectAppEvidence } from './sessionDiagnostics/appEvidence';
+import { collectEngineEvidence } from './sessionDiagnostics/engineEvidence';
+import { collectMachineLogEntries, type LogSourceSpec } from './sessionDiagnostics/logManifest';
 import { type OpenClawSkillStatusEntry, SkillManager } from './skills/skillManager';
 import { getSkillServiceManager } from './skills/skillServices';
 import {
@@ -14043,26 +14046,69 @@ if (sessionAgentId !== 'main') {
     getAppVersion: () => app.getVersion(),
     getDownloadsPath: () => app.getPath('downloads'),
     isSessionAccessibleForCurrentAccount,
-    // Same log manifest the "export logs" handler ships. Logs are pruned after 7
-    // days, so a diagnostics package that leaves them out can arrive too late to
-    // prove anything — which is exactly how a 09-30 report lost its evidence.
+    // Whole-machine logs. Earlier revisions cherry-picked them with per-source
+    // date regexes and mtime windows, which silently dropped exactly the
+    // evidence a report needs: gateway-connection-diagnostics.log never matched
+    // the dated gateway pattern and cowork.log.old was never listed. Retention
+    // is each source's own business now (its pruner already enforces it), so the
+    // package enumerates what is on disk instead of re-filtering it.
     collectLogEntries: () => {
       const manager = getOpenClawEngineManager();
-      const windowsInstallTimingLogEntries = process.platform === 'win32'
-        ? Array.from(new Set([APP_NAME, 'NextWork', 'NextWorkTest', 'LobsterAI']))
-          .map((dirName) => ({
-            archiveName: `${dirName}-install-timing.log`,
-            filePath: path.join(app.getPath('appData'), dirName, 'install-timing.log'),
-          }))
-        : [];
-      return [
-        ...getRecentMainLogEntries(),
-        { archiveName: 'cowork.log', filePath: getCoworkLogPath() },
-        ...getRecentComputerUseLogEntries(),
-        ...manager.getRecentGatewayLogEntries(),
-        ...getRecentOpenClawDailyLogEntries(manager.getOpenClawDailyLogDir()),
-        ...windowsInstallTimingLogEntries,
+      // The engine's stdout log can sit in the drive-root tmp (the historical
+      // preference) or in the system temp dir. Taking whichever "preferred" dir
+      // exists first loses the real log whenever a stale root dir survives — on
+      // this machine D:\tmp\openclaw holds a lone June file while the live log
+      // is under %TEMP%. Scan both; the slugs keep same-named files apart.
+      const systemTempLogDir = path.join(os.tmpdir(), 'openclaw');
+      const runtimeLogDirs = Array.from(new Set(
+        [manager.getOpenClawDailyLogDir(), systemTempLogDir]
+          .filter((dir): dir is string => Boolean(dir)),
+      ));
+
+      const specs: LogSourceSpec[] = [
+        { kind: 'dir', source: 'app', dir: path.dirname(getLogFilePath()) },
+        { kind: 'dir', source: 'engine', dir: path.dirname(manager.getGatewayLogPath()) },
+        ...runtimeLogDirs.map((dir, index) => ({
+          kind: 'dir' as const,
+          source: index === 0 ? 'engine-runtime' : 'engine-runtime-sys-tmp',
+          dir,
+        })),
+        { kind: 'dir', source: 'computer-use', dir: getComputerUseLogDir() },
       ];
+
+      if (process.platform === 'win32') {
+        for (const dirName of Array.from(new Set([APP_NAME, 'NextWork', 'NextWorkTest', 'LobsterAI']))) {
+          specs.push({
+            kind: 'file',
+            source: 'install',
+            archiveName: `logs/install/${dirName}-install-timing.log`,
+            filePath: path.join(app.getPath('appData'), dirName, 'install-timing.log'),
+          });
+        }
+      }
+
+      return collectMachineLogEntries(specs);
+    },
+    // Raw engine-side evidence (transcript_events, trajectories, transcript
+    // files) plus the app tables the conversation rail never shows. The package
+    // used to carry only cowork_messages, so "what the model actually received"
+    // could not be proven from a report at all.
+    collectEvidence: (session) => {
+      const engine = collectEngineEvidence({
+        stateDir: getOpenClawEngineManager().getStateDir(),
+        agentId: session.agent_id || 'main',
+        coworkSessionId: session.id,
+        persistedSessionKey: session.claude_session_id,
+      });
+      const appSide = collectAppEvidence({
+        db: getStore().getDatabase(),
+        userDataPath: app.getPath('userData'),
+        sessionId: session.id,
+      });
+      return {
+        entries: [...engine.entries, ...appSide.entries],
+        sections: [...engine.sections, ...appSide.sections],
+      };
     },
   });
 

@@ -1794,6 +1794,10 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   // Export states
   const [isExportingImage, setIsExportingImage] = useState(false);
   const [isExportingText, setIsExportingText] = useState(false);
+  // The diagnostics package now bundles whole-machine logs and raw engine
+  // evidence, so it runs for up to a minute after the save dialog closes. An
+  // unmarked minute invites a second click.
+  const [isExportingDiagnostics, setIsExportingDiagnostics] = useState(false);
   const [showExportOptions, setShowExportOptions] = useState(false);
 
   const getConversationControlAnalyticsParams = useCallback(() => ({
@@ -4288,29 +4292,40 @@ if (isAgentBrowserPreviewTabOpen) {
   }, [currentSession, getConversationControlAnalyticsParams, isExportingText, loadTextExportMessages]);
 
   const handleExportDiagnostics = useCallback(async () => {
-    if (!currentSession?.id) return;
+    if (!currentSession?.id || isExportingDiagnostics) return;
     reportConversationNavigationAction({
       actionType: 'export_diagnostics_submit',
       params: getConversationControlAnalyticsParams(),
     });
 
-    const result = await coworkService.exportSessionDiagnostics({ sessionId: currentSession.id });
-    const outcome = result.canceled ? 'cancelled' : result.success ? 'success' : 'failed';
-    reportConversationNavigationAction({
-      actionType: 'export_diagnostics_result',
-      params: {
-        ...getConversationControlAnalyticsParams(),
-        result: outcome,
-      },
-    });
-    if (result.canceled) return;
-
+    setIsExportingDiagnostics(true);
+    // Announced up front: the export keeps running for up to a minute after the
+    // save dialog closes, and an unannounced wait is what produces repeat clicks.
     window.dispatchEvent(new CustomEvent('app:showToast', {
-      detail: result.success
-        ? i18nService.t('coworkExportDiagnosticsSuccess')
-        : result.error || i18nService.t('coworkExportDiagnosticsFailed'),
+      detail: i18nService.t('coworkExportDiagnosticsInProgress'),
     }));
-  }, [currentSession?.id, getConversationControlAnalyticsParams]);
+
+    try {
+      const result = await coworkService.exportSessionDiagnostics({ sessionId: currentSession.id });
+      const outcome = result.canceled ? 'cancelled' : result.success ? 'success' : 'failed';
+      reportConversationNavigationAction({
+        actionType: 'export_diagnostics_result',
+        params: {
+          ...getConversationControlAnalyticsParams(),
+          result: outcome,
+        },
+      });
+      if (result.canceled) return;
+
+      window.dispatchEvent(new CustomEvent('app:showToast', {
+        detail: result.success
+          ? i18nService.t('coworkExportDiagnosticsSuccess')
+          : result.error || i18nService.t('coworkExportDiagnosticsFailed'),
+      }));
+    } finally {
+      setIsExportingDiagnostics(false);
+    }
+  }, [currentSession?.id, getConversationControlAnalyticsParams, isExportingDiagnostics]);
 
   const handleShareClick = (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -6642,11 +6657,16 @@ if (isAgentBrowserPreviewTabOpen) {
               <button
                 type="button"
                 onClick={() => { setShowExportOptions(false); void handleExportDiagnostics(); }}
-                className="w-full flex items-center gap-3 px-5 py-3 text-left text-sm dark:text-claude-darkText text-claude-text hover:bg-claude-surfaceHover dark:hover:bg-claude-darkSurfaceHover transition-colors"
+                disabled={isExportingDiagnostics}
+                className="w-full flex items-center gap-3 px-5 py-3 text-left text-sm dark:text-claude-darkText text-claude-text hover:bg-claude-surfaceHover dark:hover:bg-claude-darkSurfaceHover transition-colors disabled:opacity-50"
               >
                 <ArchiveBoxArrowDownIcon className="h-5 w-5 dark:text-claude-darkTextSecondary text-claude-textSecondary" />
                 <div>
-                  <div className="font-medium">{i18nService.t('coworkExportDiagnostics')}</div>
+                  <div className="font-medium">
+                    {isExportingDiagnostics
+                      ? i18nService.t('coworkExportDiagnosticsInProgress')
+                      : i18nService.t('coworkExportDiagnostics')}
+                  </div>
                   <div className="text-xs dark:text-claude-darkTextSecondary text-claude-textSecondary">{i18nService.t('coworkExportDiagnosticsDesc')}</div>
                 </div>
               </button>
