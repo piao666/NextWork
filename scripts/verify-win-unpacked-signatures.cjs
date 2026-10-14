@@ -7,6 +7,7 @@ const path = require('path');
 const { checkPortableGitHealth } = require('./setup-mingit.js');
 
 const repoRoot = path.join(__dirname, '..');
+const packageVersion = require('../package.json').version;
 const unpackedDir = path.join(repoRoot, 'release', 'win-unpacked');
 const productExe = 'NextWork.exe';
 const portableGitRoot = path.join(unpackedDir, 'resources', 'mingit');
@@ -52,7 +53,7 @@ function readSignatures(files) {
       `$files = Get-Content -LiteralPath '${payloadPath.replace(/'/g, "''")}' -Raw | ConvertFrom-Json`,
       '$files | ForEach-Object {',
       '  $sig = Get-AuthenticodeSignature -LiteralPath $_',
-      '  [PSCustomObject]@{ Path = $_; Status = [string]$sig.Status; StatusMessage = [string]$sig.StatusMessage }',
+      '  [PSCustomObject]@{ Path = $_; Status = [string]$sig.Status; StatusMessage = [string]$sig.StatusMessage; Timestamped = [bool]$sig.TimeStamperCertificate }',
       '} | ConvertTo-Json -Depth 3',
     ].join('; ');
 
@@ -112,6 +113,7 @@ if (!fs.existsSync(productExePath)) {
 
 const signatures = readSignatures(binaries);
 const invalid = signatures.filter((signature) => signature.Status !== 'Valid');
+const missingTimestamps = signatures.filter((signature) => !signature.Timestamped);
 
 if (invalid.length > 0) {
   console.error('[VerifyWinSign] unsigned or invalid Windows binaries:');
@@ -119,6 +121,27 @@ if (invalid.length > 0) {
     console.error(`  - ${path.relative(repoRoot, signature.Path)}: ${signature.Status} ${signature.StatusMessage}`);
   }
   fail('win-unpacked must be fully signed before building the installer.');
+}
+
+if (missingTimestamps.length > 0) {
+  console.error('[VerifyWinSign] Windows binaries missing timestamps:');
+  for (const signature of missingTimestamps) {
+    console.error(`  - ${path.relative(repoRoot, signature.Path)}`);
+  }
+  fail('win-unpacked must be fully timestamped before building the installer.');
+}
+
+const versionInfo = JSON.parse(execFileSync(
+  'powershell.exe',
+  [
+    '-NoProfile', '-NonInteractive', '-Command',
+    `$info = (Get-Item -LiteralPath '${productExePath.replace(/'/g, "''")}').VersionInfo; [PSCustomObject]@{ FileDescription = $info.FileDescription; ProductName = $info.ProductName; CompanyName = $info.CompanyName; FileVersion = $info.FileVersion } | ConvertTo-Json`,
+  ],
+  { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+));
+if (versionInfo.FileDescription !== 'NextWork' || versionInfo.ProductName !== 'NextWork'
+  || versionInfo.CompanyName !== 'NextWork' || versionInfo.FileVersion !== `${packageVersion}.0`) {
+  fail(`NextWork.exe has incorrect release metadata: ${JSON.stringify(versionInfo)}`);
 }
 
 console.log(`[VerifyWinSign] verified ${signatures.length} signed exe/dll file(s) in release/win-unpacked.`);

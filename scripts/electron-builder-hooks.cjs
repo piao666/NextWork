@@ -15,6 +15,7 @@ const { syncLocalOpenClawExtensions } = require('./sync-local-openclaw-extension
 const { packMultipleSources } = require('./pack-openclaw-tar.cjs');
 const { DIST_DIFFS_EXTENSION_DIR, DIST_EXTENSIONS_DIR, summarizeGatewayAsarEntries } = require('./openclaw-runtime-packaging.cjs');
 const { collectHostPeerLeftovers, measureDirectorySize } = require('./openclaw-plugin-host-peer-leftovers.cjs');
+const { editWindowsExecutableResources } = require('./edit-win-executable-resources.cjs');
 
 function isWindowsTarget(context) {
   return context?.electronPlatformName === 'win32';
@@ -1048,6 +1049,16 @@ async function afterPack(context) {
     // afterPack runs after extraResources are in place and before the NSIS
     // targets archive appOutDir, so the sizes measured here are exactly what
     // the installer will stage at install time.
+    if (process.env.NEXTWORK_MANUAL_WIN_SIGN === '1') {
+      const appInfo = context.packager.appInfo;
+      editWindowsExecutableResources(path.join(context.appOutDir, `${appInfo.productFilename}.exe`), {
+        productName: appInfo.productName,
+        version: appInfo.version,
+        companyName: appInfo.companyName || appInfo.productName,
+        copyright: appInfo.copyright,
+        iconPath: path.join(__dirname, '..', 'build', 'icons', 'win', 'icon.ico'),
+      });
+    }
     writeWindowsPayloadSizeFragment(context);
   }
 
@@ -1064,10 +1075,9 @@ async function afterPack(context) {
     }
   }
 
-  // Windows binaries need no extra handling here: with win.sign configured,
-  // electron-builder routes the app exe, uninstaller and installer through
-  // scripts/win-sign.cjs, and the NSIS target's CopyElevateHelper signs
-  // resources/elevate.exe itself (see app-builder-lib nsisUtil.js).
+  // The manual Windows signing flow edits the exe above before signing.
+  // Other Windows builds continue using electron-builder's resource editor
+  // and scripts/win-sign.cjs for signing.
 }
 
 module.exports = {
