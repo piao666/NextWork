@@ -674,3 +674,66 @@ test('普通对话失败没有 cronJobId，按钮照旧是「重试」', () => {
 
   expect(result?.cronJobId).toBeNull();
 });
+
+/**
+ * 2026-10-14 现场：定时任务读了 `daily-trending/SKILL.md`，文档正文里就有
+ * "To avoid context overflow, fetch in batches with character limits!"。
+ *
+ * 原先 isContextOverflowMessage 扫六个文本位、**含 message.content**，于是模型
+ * 复述一句（或这条消息本身就是带 isError 的 assistant 正文）就把整组判成上下文
+ * 溢出，卡片弹「这次对话已经装不下了」；而引擎那一侧对同一会话 `sessions.compact`
+ * 回的是 Noop（「当前上下文无需压缩」，日志 `route=fits estimatedPromptTokens=39340
+ * overflowTokens=0`）。全库 7482 条消息命中该正则的只有 5 条，其中 4 条就是这份
+ * 技能文档的正文。
+ *
+ * 这条钉住修法：**模型自己的可见正文永远不算引擎判词**。
+ */
+test('assistant 正文里出现 context overflow 字样不算上下文溢出', () => {
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '发一条今天的娱乐新闻' }),
+    message({
+      id: 'a1',
+      type: 'assistant',
+      content: 'To avoid context overflow, fetch in batches with character limits!',
+      metadata: { isError: true },
+    }),
+  ]);
+
+  expect(result?.contextOverflow).toBe(false);
+});
+
+test('引擎兜底 assistant 消息（正文就是引擎原文）仍判为上下文溢出', () => {
+  // 兜底模板②：这条的 content **就是**引擎原话，所以 content 位对它仍然有效
+  //（见 coworkActiveError 的 canScanMessageContent）。
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '继续' }),
+    message({
+      id: 'a1',
+      type: 'assistant',
+      content: 'Context overflow: this conversation is too large for the model.',
+    }),
+  ]);
+
+  expect(result?.contextOverflow).toBe(true);
+});
+
+test('metadata.errorKey 是权威判据：真溢出现场仍判为上下文溢出', () => {
+  // 诊断包 698a3a45 的形状：主进程算出来的 key + 引擎原文一起落库。
+  const rawErrorMessage = '⚠️ Auto-compaction could not recover this turn.';
+  const result = resolveActiveCoworkError([
+    message({ id: 'u1', type: 'user', content: '继续' }),
+    message({
+      id: 'e1',
+      type: 'system',
+      content: '这次对话已经装不下了',
+      metadata: {
+        error: '这次对话已经装不下了',
+        isError: true,
+        errorKey: CoworkErrorI18nKey.ContextOverflow,
+        errorDetail: { rawErrorMessage },
+      },
+    }),
+  ]);
+
+  expect(result?.contextOverflow).toBe(true);
+});

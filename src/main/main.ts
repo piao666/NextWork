@@ -115,6 +115,10 @@ import {
   normalizeCoworkSelectedTextSnippets,
 } from '../shared/cowork/selectedText';
 import {
+  getScheduledTaskDisplayTitle,
+  hasLegacyScheduledTaskTitle,
+} from '../shared/cowork/scheduledTaskSessionTitle';
+import {
   CoworkSteerRejectReason,
   CoworkSteerStatus,
 } from '../shared/cowork/steer';
@@ -6416,6 +6420,10 @@ if (!gotTheLock) {
     const previousAppConfig = key === 'app_config'
       ? getStore().get<AppConfigSettings>('app_config')
       : undefined;
+    // auth_tokens 的前一版：下面那条登录补同步要判断这笔是不是「从无 token 到有 token」。
+    const previousAuthTokens = key === 'auth_tokens'
+      ? getStore().get<{ accessToken?: string }>('auth_tokens')
+      : undefined;
     getStore().set(key, value);
     if (key === 'app_config') {
       const nextAppConfig = value as AppConfigSettings | undefined;
@@ -6494,6 +6502,36 @@ if (!gotTheLock) {
       });
       if (!syncResult.success) {
         console.error('[OpenClaw] Failed to sync config after newapi_config update:', syncResult.error);
+      }
+    } else if (key === 'auth_tokens') {
+      // 登录落地的那一刻补一次 config sync。
+      //
+      // 为什么光靠上面 newapi_config 那次同步不够：引擎侧
+      // `models.providers["lobsterai-server"].apiKey` 是从 auth_tokens /
+      // newapi_config 解析出来的（claudeSettings.ts 的 tryLobsteraiServerFallback，
+      // 第一道门槛就是 accessToken），而登出时 clearLocalAuthSession 已经先跑过一次
+      // sync —— 那次没有凭证，落到 writeMinimalConfig，它**刻意不保留 models 段**
+      //（openclawConfigSync.ts:5224），引擎侧 providers 因此被整段抹掉。登录后
+      // 必须有一次带着凭证的同步把它写回来，否则引擎一重启就报
+      // `No API key found for provider "lobsterai-server"`（2026-10-14 现场：
+      // 16:48:00 登出 → 16:48:09 登录 → 16:48:10 引擎重启 → 16:48:30 发消息失败）。
+      // 只依赖 newapi_config 那次的副作用并不可靠：服务端没下发 newapi 配置时
+      // renderer 根本不会写库，也就没有那次同步。
+      //
+      // 只在「无 token → 有 token」这一步补，不是每次写都补：token 刷新走的是主进程
+      // 内部的 saveAuthTokens（不经过这个 IPC handler），天然被挡在外面；登出清零时
+      // nextAccessToken 为空，同样不进这条分支。
+      const nextAccessToken = (value as { accessToken?: string } | null)?.accessToken?.trim() ?? '';
+      const hadAccessToken = Boolean(previousAuthTokens?.accessToken?.trim());
+      if (nextAccessToken && !hadAccessToken) {
+        console.log('[Main] auth tokens saved (logged in), syncing OpenClaw config...');
+        const syncResult = await syncOpenClawConfig({
+          reason: 'auth-tokens-login',
+          restartGatewayIfRunning: false,
+        });
+        if (!syncResult.success) {
+          console.error('[OpenClaw] Failed to sync config after auth tokens saved:', syncResult.error);
+        }
       }
     }
   });
@@ -7153,6 +7191,13 @@ if (!gotTheLock) {
      * 两者走同一套决议，区分开只是为了排查时能一眼看出是哪条路切的。
      */
     source?: 'failure' | 'preflight';
+    /**
+     * 这一轮失败是**上下文撑爆**（`Context overflow: prompt too large for the
+     * model.`），不是模型不可用（2026-10-15 加）。传给 planCronModelFallback 让它
+     * **跳过 retry-current**：撑爆窗口的是会话自己的历史，拿同一个模型重跑必然
+     * 撞回同一堵墙，只有换个 contextWindow 更大的候选才有救。
+     */
+    contextOverflow?: boolean;
   }): Promise<
     | { action: 'keep' }
     | { action: 'switched'; modelRef: string }
@@ -7186,6 +7231,9 @@ if (!gotTheLock) {
         preDeductionShortOfBalance:
           peekRecentOpenClawTokenProxyQuotaError()?.preDeductionShortOfBalance === true,
       }),
+      // 上下文溢出与上面那条同一种「目录说它还在，但重跑救不了」：见
+      // planCronModelFallback 里这个参数的注释。
+      currentModelFailedByContextOverflow: options.contextOverflow === true,
       triedModelIds: cronModelFallbackTried.get(options.jobId) ?? [],
       resolvePromptTier: () =>
         resolveCronPromptTier(task?.payload?.kind === 'agentTurn' ? task.payload.message ?? '' : ''),
@@ -7231,12 +7279,16 @@ if (!gotTheLock) {
   const handleCronModelUnavailableFailure = async (options: {
     jobId: string;
     modelRef: string;
+    /** 见 CronJobServiceDeps.onModelUnavailableFailure：两种形态共用这条出口。 */
+    reason?: 'model-unavailable' | 'context-overflow';
   }): Promise<boolean> => {
+    const contextOverflow = options.reason === 'context-overflow';
     try {
       const result = await applyCronModelFallback({
         jobId: options.jobId,
         fallbackModelRef: options.modelRef,
         refreshCatalogFirst: true,
+        ...(contextOverflow ? { contextOverflow: true } : {}),
       });
       if (result.action === 'give-up') {
         console.warn(
@@ -13536,6 +13588,23 @@ if (sessionAgentId !== 'main') {
          * 不复制源历史、不继承 ForkCompactionSummary。
          */
         handoff?: boolean;
+        /**
+         * 换绑定时任务的会话归属（超限卡片「新建对话」那条路）。
+         *
+         * 为真且**源会话确实是某定时任务的会话**时：
+         *   1. **先停掉源会话在引擎侧的运行**（`runtime.stopSession`）—— 换绑只改
+         *      「以后往哪写」，拦不住一个已经启动的 run，那一轮跑完仍会把结果落回源
+         *      会话。2026-10-15 用户实证：点了「新建对话」，老的又执行了一次。
+         *   2. fork 之后在同一个同步回合里把任务的三层绑定一起换到新会话上：内存
+         *      `cron:<jobId>` 缓存 + `cowork_sessions.scheduled_task_id` 列 + 引擎的
+         *      sessionIdBySessionKey。
+         * 不换绑的话，用户开了新对话，任务下一次运行还是落回那个已经装不下的旧会话
+         *（2026-10-14 用户实证）。
+         *
+         * 默认 false：通用 fork（长会话「换车」、侧边栏复制对话）不该顺手改任务归属，
+         * 更不该停别人的运行。
+         */
+        rebindScheduledTask?: boolean;
       },
     ) => {
       try {
@@ -13551,11 +13620,36 @@ if (sessionAgentId !== 'main') {
 
         const runtime = getCoworkEngineRouter();
         const coworkStoreInstance = getCoworkStore();
-        const sourceSession = coworkStoreInstance.getSession(sessionId);
+        let sourceSession = coworkStoreInstance.getSession(sessionId);
         if (!sourceSession) {
           console.warn('[CoworkFork] fork request referenced a missing session');
           return { success: false, error: 'Session not found' };
         }
+
+        // 换绑（超限卡片「新建对话」）要**先停掉源会话在引擎侧的运行**。
+        //
+        // 换绑只改「以后往哪写」——内存 `cron:<jobId>` 缓存 + `scheduled_task_id` 列 +
+        // 引擎的 sessionIdBySessionKey —— 拦不住一个**已经启动**的 run：引擎的 run 在
+        // 创建时就把 sessionKey 绑死了，事件照那个 key 广播回来。而用户在超限时刻点
+        // 「新建对话」，源会话恰恰常有一轮在跑：引擎报错后会在同一个 sessionKey 上自己
+        // 重试（先自动压缩、再续跑），本地那一刻却早已是终态。
+        // 2026-10-15 现场（会话 da69d32e，job 7a8de524）：10:39:04 换绑完成，
+        // 10:39:09 那个自动重试轮才刚开跑（turn c64fd611），10:39:17 把结果落回源会话
+        // —— 用户看到的就是「说了新建继续执行，结果老的也执行了一次」。
+        //
+        // 放在守卫**之前**是刻意的：「新建对话」的意图本来就是「这一轮别在老会话里接着
+        // 跑了」，让它因为「还在跑」而被拒才是反的。stopSessionForScheduledTaskHandoff
+        // 在本地已经没有活跃 turn 时也会按 sessionKey 停（见 openclawRuntimeAdapter 里
+        // 的同名实现），并会把该会话标成手动停止 —— 之后 late event 不会再把它拉活，
+        // 正是用户要的「老的不执行」。
+        const shouldRebindScheduledTask = options?.rebindScheduledTask === true
+          && Boolean(sourceSession.scheduledTaskId);
+        if (shouldRebindScheduledTask) {
+          runtime.stopSessionForScheduledTaskHandoff(sessionId);
+          // 重新读一次：上面那次停止刚把状态置成 idle，这份对象还是停止前的旧值。
+          sourceSession = coworkStoreInstance.getSession(sessionId) ?? sourceSession;
+        }
+
         if (sourceSession.status === 'running' || runtime.isSessionActive(sessionId)) {
           console.warn('[CoworkFork] fork request was rejected because the session is still running');
           return { success: false, error: 'Please stop the current task before forking it.' };
@@ -13612,6 +13706,42 @@ if (sessionAgentId !== 'main') {
             ? `[SessionHandoff] created handoff session ${session.id} (capsule-only, ${session.messages.length} messages)`
             : `[CoworkFork] created local conversation fork ${session.id} successfully`,
         );
+
+        // 换绑：超限卡片「新建对话」那条路 —— 任务以后往**这条新会话**写。
+        // 三层绑定一起换，理由见 coworkStore.rebindScheduledTaskSession 的说明。
+        // 在同一个同步回合里做完，渲染侧一次通知就看到最终状态。
+        if (shouldRebindScheduledTask && sourceSession.scheduledTaskId) {
+          const jobId = sourceSession.scheduledTaskId;
+          const previousSessionId = coworkStoreInstance.rebindScheduledTaskSession({
+            scheduledTaskId: jobId,
+            agentId: session.agentId,
+            newSessionId: session.id,
+          });
+          // 旧会话**保留为普通历史**（用户拍板，不删对话），但得把 `[定时] ` 前缀
+          // 摘掉 —— 不摘的话它仍会被认作定时任务会话，侧边栏同时挂着两行。
+          // `touchUpdatedAt: false`：这次改名不该把它顶到会话列表最前面。
+          if (previousSessionId && previousSessionId !== session.id) {
+            const previousSession = coworkStoreInstance.getSession(previousSessionId);
+            if (previousSession && hasLegacyScheduledTaskTitle(previousSession.title)) {
+              coworkStoreInstance.updateSession(
+                previousSessionId,
+                { title: getScheduledTaskDisplayTitle(previousSession.title) },
+                { touchUpdatedAt: false },
+              );
+            }
+          }
+          openClawRuntimeAdapter?.rebindCronSession(jobId, session.id);
+          console.log('[CoworkFork] rebound scheduled task binding:', {
+            jobId,
+            previousSessionId,
+            newSessionId: session.id,
+          });
+          // 返回**重新读一次**的会话：换绑改了 scheduled_task_id 与
+          // parent_session_id，把 fork 那一刻的对象交给渲染侧，侧边栏会带着
+          // 换绑前的空值挂上去（要等投影通知才纠正，中间那一瞬是错的）。
+          return { success: true, session: coworkStoreInstance.getSession(session.id) ?? session };
+        }
+
         return { success: true, session };
       } catch (error) {
         console.error('[CoworkFork] failed to fork session:', error);

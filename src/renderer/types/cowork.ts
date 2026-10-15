@@ -378,6 +378,14 @@ export interface CoworkForkSessionOptions {
    * 不复制源历史、不继承 ForkCompactionSummary。
    */
   handoff?: boolean;
+  /**
+   * 换绑定时任务的会话归属（超限卡片「新建对话」那条路）。
+   *
+   * 源会话是某个定时任务的会话时，fork 之后把任务的三层绑定一起换到新会话上 ——
+   * 任务下一次运行才落进新对话，而不是回到那个已经装不下的旧会话
+   *（2026-10-14 用户实证）。旧会话保留为普通历史，只摘掉 `[定时] ` 标题前缀。
+   */
+  rebindScheduledTask?: boolean;
 }
 
 // Subagent session summary for sidebar display

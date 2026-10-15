@@ -221,6 +221,19 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // common/coworkErrorClassify.ts 的 CoworkErrorI18nKey.ContextOverflow
     //（2026-10-12 诊断包 698a3a45）。
     //
+    // 与上面 InputTooLong 分开写，是因为**动作相反**：那条是「这次发出去的东西太大」，
+    // 缩一缩再发；这条是「这段对话本身装不下」，用户手里没有可缩的东西 —— 出路是整理
+    // 上下文或新建对话，两条都在提问卡片上（见 renderer 侧 outputLimitPrompt 的
+    // resolveOutputLimitPromptMode，compactionFailed 形态）。
+    //
+    // ⚠️ 不提「重试」：原样重发必然再撞同一堵墙（撑爆窗口的是历史，不是这一句）。
+    //
+    // 2026-10-15 当天这句一度被改成与 coworkErrorModelRequestFailed 一字不差、并顺带
+    // 把提问卡片摘掉（当时记的理由是用户那句「按照普通报错显示」）；**当天恢复** ——
+    // 用户澄清那句话被读反了：「要弹，我之前描述的有问题，这块本身是跟 agent 进行的
+    // 交互功能，进行拆分用的。我是说对话过程中的上下文压缩失败的报错**要处理**懂么」。
+    //「要处理」= 别把引擎的技术判词原样摆给用户，用那张现成卡片接住它。
+    //
     // ⚠️ 这一条**必须与 renderer 侧逐字相同**（同上 coworkErrorModelRequestFailed
     // 那段注释的理由）：它经由 resolveOpenClawRuntimeError 落库成会话里的 system
     // 消息，同时错误条又会用 renderer 的文案渲染一遍 —— 不一致时同一次失败会在
@@ -318,6 +331,17 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // 「执行中」。两种用户看到的都只有一条空白，所以文案直说失败 + 点出常见原因，不能只说
     //「没有结果」——用户原话：「失败就是失败？提示啊？」。⚠️ 与 renderer 侧一字不差。
     coworkErrorCronRunNoResult: '本次定时任务运行失败：这一轮没有跑完，也没有任何结果。常见原因是运行过程中应用退出或被重启。',
+    // 定时任务**这一轮跑完了、引擎报 ok，却一个字产出都没有**。与上一条的分界是
+    // 「跑没跑完」：上一条连终态事件都没等到（客户端等满追踪窗口后补判），这条**有**
+    // 终态、引擎认为成功、状态也按成功结算成了 completed —— 只是产出是空的。
+    // 现场（2026-10-15 用户报障，会话 d9d12f67 / job 7a8de524「科技早报」）：
+    //   11:08:27 [CronRunStatus] … Status running -> completed.
+    //   11:09:11 [CronHistorySync] empty history
+    // 定时任务页写「已完成」、会话里没有正文。用户原话：「任务你说完成，应该有结果，
+    // 但是现在没返回结果懂么？」。成因是**结算顺序**：finished 一到就写 completed，
+    // 产出要等延迟同步拉历史才知道，拉到空时没人回头改状态。落点在
+    // openclawRuntimeAdapter 的 settleCronRunWithoutOutput。
+    coworkErrorCronRunNoOutput: '本次定时任务跑完了，但没有产生任何结果。请重新运行一次。',
     coworkErrorToolLoopBlocked: '模型重复调用了同一工具，任务已停止以避免无效循环。请重试或换一种说法。',
     // 输出长度上限（stopReason=length）从「未完成」兜底里拆出来单独成条：兜底文案只说
     // 「没有产出」，用户不知道该做什么。两条按**能否调到设置**分叉，判定见
@@ -798,7 +822,10 @@ browserCredentialApprovalHeader: 'Saved login',
       'The image is too large for the current model. Compress it and try again.',
     coworkErrorInputTooLong: 'Input too long, exceeding model context limit.',
     // Must match the renderer verbatim — see the zh entry above and
-    // CoworkErrorI18nKey.ContextOverflow.
+    // CoworkErrorI18nKey.ContextOverflow. Back to the context verdict 2026-10-15: the
+    // copy had briefly become identical to coworkErrorModelRequestFailed, with the
+    // question card pulled at the same time; both were reverted the same day once
+    // the user clarified that "show it as an ordinary error" was not "drop the card".
     coworkErrorContextOverflow:
       'This conversation has outgrown the model\'s context window, and automatic tidy-up could not recover it. Start a new chat to continue — this conversation will be preserved.',
     coworkErrorMessageTooLarge:
@@ -882,6 +909,7 @@ browserCredentialApprovalHeader: 'Saved login',
     // run tracking window expires or after a restart finds a stale 执行中 left by the
     // previous process. See CoworkErrorI18nKey.CronRunNoResult.
     coworkErrorCronRunNoResult: 'This scheduled run failed: it did not finish and produced no result. The usual cause is the app being closed or restarted while it was running.',
+    coworkErrorCronRunNoOutput: 'This scheduled run finished but produced no result. Please run it again.',
     coworkErrorToolLoopBlocked: 'The model repeatedly called the same tool, so the task was stopped to prevent a loop. Retry or rephrase the request.',
     // Plain and clipped, mirroring the zh note above (2026-10-10): keep the
     //   original verdict, then just the action. No chit-chat phrasing, no

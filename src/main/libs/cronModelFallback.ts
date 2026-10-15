@@ -136,6 +136,25 @@ export async function planCronModelFallback(params: {
    * 的失败，刷新目录/配置后重跑同一模型是有意义的。
    */
   currentModelRejectedUpstream?: boolean;
+  /**
+   * 这一轮失败是**上下文撑爆**（`Context overflow: prompt too large for the
+   * model.`，2026-10-15 加）。
+   *
+   * 与 `currentModelRejectedUpstream` 同一种「目录说它还在，但重跑救不了」，
+   * 所以走同一支：**跳过 `retry-current`**。区别只在为什么救不了 ——
+   * 上游那条是「网关不认这个模型」，本条是「这个模型的窗口装不下这一轮的 prompt」。
+   * 撑爆窗口的是**会话自己的历史**（同一个定时任务会话每轮只增不减），刷新目录、
+   * 换个姿势重跑同一模型，prompt 一个 token 都不会少，必然撞回同一堵墙。引擎那侧
+   * 自己的结论也一样：三次 auto-compaction 之后仍是
+   * `context-overflow-recovery ... livenessState=blocked suggestedAction=reset_or_new`。
+   *
+   * 现场（会话 97eccf36 / 任务 7a8de524，2026-10-15 手动运行那一轮）：33 秒整轮
+   * 落 error，任务钉的 qwen3.6-flash（contextWindow=45000）装不下 26250 tokens 的
+   * prompt，而任务侧的两条钩子谁都不认这条失败 —— 自动重试整个没发生。给 true 才
+   * 能让兜底挑一个窗口更大的候选把它跑起来（用户口径：「对定时任务都有自动重试3次
+   * 不行，自动切换其他模型的啊」）。
+   */
+  currentModelFailedByContextOverflow?: boolean;
 }): Promise<CronModelFallbackPlan> {
   const rawRef = params.currentModelRef?.trim() ?? '';
   const currentId = normalizeModelIdForFailover(rawRef);
@@ -172,6 +191,7 @@ export async function planCronModelFallback(params: {
   const currentModelUnfit = isAutoFailoverUnfitModel(rawRef);
   if (
     !params.currentModelRejectedUpstream
+    && !params.currentModelFailedByContextOverflow
     && !currentModelUnfit
     && currentId
     && catalog.has(currentId)

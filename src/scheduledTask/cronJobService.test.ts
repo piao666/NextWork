@@ -1054,7 +1054,11 @@ describe('CronJobService model-unavailable auto retry', () => {
     service.notifyGatewayReady();
 
     await vi.waitFor(() =>
-      expect(hook).toHaveBeenCalledWith({ jobId: 'job-1', modelRef: 'qwen3.6-plus' }),
+      expect(hook).toHaveBeenCalledWith({
+        jobId: 'job-1',
+        modelRef: 'qwen3.6-plus',
+        reason: 'model-unavailable',
+      }),
     );
     service.stopPolling();
   });
@@ -1074,6 +1078,46 @@ describe('CronJobService model-unavailable auto retry', () => {
     await new Promise(resolve => setTimeout(resolve, 20));
 
     expect(hook).not.toHaveBeenCalled();
+    service.stopPolling();
+  });
+
+  test('auto-retries a context-overflow failure by switching the job to another model', async () => {
+    // 2026-10-15 现场（会话 97eccf36 / 任务 7a8de524「科技早报」手动运行的那一轮）：
+    // 33 秒整轮落 error，原文 `Context overflow: prompt too large for the model.`。
+    // 它既不是「模型不可用」（模型好端端躺在目录里）也不是限流 —— 两条既有钩子各自
+    // 静默早退，自动重试整个没发生，任务就躺着失败（用户原话：「对定时任务都有自动
+    // 重试3次不行，自动切换其他模型的啊」）。撑爆窗口的是会话自己的历史，同模型重跑
+    // 必然同败，所以走的是**换模型**那条路：reason 一路传到 main 侧，由
+    // applyCronModelFallback 转成 planCronModelFallback 的
+    // currentModelFailedByContextOverflow（跳过 retry-current）。
+    let job = makeGatewayJob({
+      id: 'job-1',
+      payload: { kind: PayloadKind.AgentTurn, message: 'Report', model: 'qwen3.6-flash' },
+      state: { lastRunAtMs: 1, lastRunStatus: GatewayStatus.Ok },
+    });
+    const hook = vi.fn(async () => true);
+    const { service, request } = makePollingService({ jobs: () => [job], onModelUnavailableFailure: hook });
+
+    service.startPolling();
+    await vi.waitFor(() => expect(request).toHaveBeenCalled());
+    job = {
+      ...job,
+      state: {
+        lastRunAtMs: 2,
+        lastRunStatus: GatewayStatus.Error,
+        lastError: 'Context overflow: prompt too large for the model.'
+          + ' Try /reset (or /new) to start a fresh session, or use a larger-context model.',
+      },
+    };
+    service.notifyGatewayReady();
+
+    await vi.waitFor(() =>
+      expect(hook).toHaveBeenCalledWith({
+        jobId: 'job-1',
+        modelRef: 'qwen3.6-flash',
+        reason: 'context-overflow',
+      }),
+    );
     service.stopPolling();
   });
 
@@ -1102,7 +1146,11 @@ describe('CronJobService model-unavailable auto retry', () => {
     service.notifyGatewayReady();
 
     await vi.waitFor(() =>
-      expect(hook).toHaveBeenCalledWith({ jobId: 'job-1', modelRef: 'qwen3.6-flash' }),
+      expect(hook).toHaveBeenCalledWith({
+        jobId: 'job-1',
+        modelRef: 'qwen3.6-flash',
+        reason: 'model-unavailable',
+      }),
     );
     service.stopPolling();
     // 模块级证据，别漏给下面的用例。

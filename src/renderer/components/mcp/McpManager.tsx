@@ -134,9 +134,6 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
   const [editingServer, setEditingServer] = useState<McpServerConfig | null>(null);
   const [installingRegistry, setInstallingRegistry] = useState<McpRegistryEntry | null>(null);
   const [connectingRegistryId, setConnectingRegistryId] = useState<string | null>(null);
-  // 钉钉「安装」的动作态：只往 store 落一条记录（不扫码），与 connectingRegistryId
-  // （扫码连接的等待态）分开，两者在卡片上是不同的按钮。
-  const [isInstallingDingtalk, setIsInstallingDingtalk] = useState(false);
   // 钉钉卡片右上角的「重置」：悬停已链接卡片时出现，点了直接清本机 A/B 两轨
   // 授权数据（产品要求一键直达，不做二次确认弹窗）。
   const [isResettingDingtalk, setIsResettingDingtalk] = useState(false);
@@ -152,6 +149,19 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
   const refreshDingtalkAuth = useCallback(async () => {
     try {
       const status = await mcpService.dingtalkAuthStatus();
+      // [临时调试] 卡片状态的唯一来源。连完扫码后卡片没翻时，看这一行：是后端真的
+      // 还在说 authenticated=false（判定过时），还是拿到了 true 却没落地。
+      console.log('[DingTalk] auth-status →', {
+        at: new Date().toISOString(),
+        success: status.success,
+        authenticated: status.authenticated,
+        engineInjected: status.engineInjected,
+        engineInjectReason: status.engineInjectReason,
+        source: status.source,
+        dwsAuthenticated: status.dwsAuthenticated,
+        serverProbe: status.serverProbe,
+        expired: status.expired,
+      });
       setDingtalkLinked(status.success && status.authenticated);
       setDingtalkExpired(Boolean(status.success && status.expired));
     } catch {
@@ -427,6 +437,9 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
   const filteredMarketplace = useMemo(() => {
     const query = searchQuery.trim().replace(/\s+/g, ' ').toLowerCase();
     let entries = [...dynamicRegistry];
+    // 已授权的钉钉从市场退场：它已经躺在「已安装」里了，市场只承接「去授权」这个
+    // 动作本身。断开之后（卡片还在已安装、只是授权被清）它会重新出现，可再点「安装」。
+    entries = entries.filter(e => !(isDingtalkRegistryEntry(e) && dingtalkLinked));
     if (query) {
       entries = entries.filter(e =>
         e.name.toLowerCase().includes(query)
@@ -437,7 +450,7 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
       entries = entries.filter(e => e.category === activeCategory);
     }
     return entries;
-  }, [searchQuery, activeCategory, dynamicRegistry, getRegistryEntryDescription]);
+  }, [searchQuery, activeCategory, dynamicRegistry, getRegistryEntryDescription, dingtalkLinked]);
 
   useEffect(() => {
     const query = searchQuery.trim();
@@ -589,10 +602,21 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
     setPendingDelete(null);
   };
 
+  /**
+   * 钉钉「重置授权」（已链接卡片右上角那颗小圆钮）：清 A/B 两轨授权，**不动
+   * store 记录**——卡片留在「已安装」里，只翻回「连接」，用户原地重连即可
+   * （卸载走垃圾桶，才连记录一起删、回市场）。
+   *
+   * 乐观反馈：点下就当场把卡片翻回「连接」，不等 IPC 回来。`dws auth logout`
+   * 超时上限 15s，此前同类「点了十几秒界面纹丝不动」会被用户判定成「没生效」。
+   * 返回后无论成败都回读一次真值校正——重置失败要如实翻回「已链接」。
+   */
   const handleResetDingtalkAuth = async () => {
     if (isResettingDingtalk) return;
     setIsResettingDingtalk(true);
     setActionError('');
+    setDingtalkLinked(false);
+    setDingtalkExpired(false);
     const result = await mcpService.resetDingtalkAuth();
     setIsResettingDingtalk(false);
     if (!result.success) {
@@ -600,7 +624,6 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
       // "No handler registered" 这类工程细节，用户看不懂也不该看——只留控制台
       // 与主进程 cowork.log（那边有 dingtalk-connect 的清理明细可查）。
       console.error('[DingTalk] reset auth failed:', result.error);
-      return;
     }
     // 回读校验：后端清完会带回 A/B 两轨的真实状态，这里刷新卡片，
     // 让「已链接」当场翻回「连接」（失败/残留的情况后端也已如实回读）。
@@ -738,46 +761,11 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
   };
 
   /**
-   * 钉钉的「安装」：只把它落进 MCP store（「已安装」tab 里立刻出现一张卡），
-   * 不当场扫码——连接是那张卡上的独立动作。市场 tab 的「安装」按钮走这里，
-   * 「连接 / 已链接」按钮走 handleInstallFromRegistry。
+   * 市场里钉钉的「安装」走这里（与企查查同一入口）：`isOAuthRegistryEntry` 为真时
+   * 直接起授权流程，扫码成功才算装上——主进程 ConnectDingtalk 成功分支会补那条
+   * store 记录（ensureDingtalkConnectorRecord），卡片随即出现在「已安装」并显示
+   * 「已链接」，不需要用户再跑一趟「已安装」点第二次连接。
    */
-  const handleInstallDingtalkConnector = async (entry: McpRegistryEntry) => {
-    if (isInstallingDingtalk) return;
-    reportMcpAction('dingtalk_install_submit', {
-      source: 'mcp_manager',
-      activeTab,
-      activeCategory,
-      ...getRegistryAnalyticsParams(entry),
-    });
-    setActionError('');
-    setIsInstallingDingtalk(true);
-    const result = await mcpService.installDingtalk();
-    setIsInstallingDingtalk(false);
-    if (!result.success) {
-      setActionError(result.error || i18nService.t('mcpCreateFailed'));
-      reportMcpAction('dingtalk_install_failed', {
-        source: 'mcp_manager',
-        activeTab,
-        activeCategory,
-        result: 'failed',
-        errorCode: 'dingtalk_install_failed',
-        ...getRegistryAnalyticsParams(entry),
-      });
-      return;
-    }
-    if (result.servers) {
-      dispatch(setMcpServers(result.servers));
-    }
-    reportMcpAction('dingtalk_install_success', {
-      source: 'mcp_manager',
-      activeTab,
-      activeCategory,
-      result: 'success',
-      ...getRegistryAnalyticsParams(entry),
-    });
-  };
-
   const handleInstallFromRegistry = (entry: McpRegistryEntry) => {
     reportMcpAction('marketplace_install_open', {
       source: 'mcp_manager',
@@ -802,19 +790,27 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
           // asked repeatedly for the scan-cancel case to stay quiet, and the
           // transient first-connect fetch/load failures self-resolve on retry.
           // Real errors are logged + reported for debugging.
-          console.error(`[MCP] ${actionBase} failed:`, result.error ?? failedKey);
+          // 用户主动关掉授权窗 = 正常退出，不是故障：这时后端只回 cancelled、不带
+          // error，若照旧走 console.error 打「xx_failed」，日志里就只剩一个兜底文案
+          // key，排查时会被误读成「连接坏了」（实际是用户自己关的窗）。
+          const cancelled = Boolean((result as { cancelled?: boolean }).cancelled);
+          if (cancelled) {
+            console.log(`[MCP] ${actionBase} cancelled by user (授权窗在完成前被关闭)`);
+          } else {
+            console.error(`[MCP] ${actionBase} failed:`, result.error ?? failedKey);
+          }
           reportMcpAction(`${actionBase}_failed`, {
             source: 'mcp_manager',
             activeTab,
             activeCategory,
             result: 'failed',
-            errorCode: `${actionBase}_failed`,
+            errorCode: `${actionBase}_${cancelled ? 'cancelled' : 'failed'}`,
             ...getRegistryAnalyticsParams(entry),
           });
           // 钉钉两轨（应用扫码 + dws CLI 授权）全部走不通时，光靠卡片状态
           // 用户不知道为什么连不上——弹出强提示说明两条路的结果，并给出重试/
           // 换浏览器授权入口。扫码主动取消（cancelled）除外，那是正常退出。
-          if (isDingtalk && !(result as { cancelled?: boolean }).cancelled) {
+          if (isDingtalk && !cancelled) {
             setDingtalkConnectFailed(
               `两种方式都没连上：\n· 应用内扫码：${result.error || failedKey}\n· dws 工作台授权：未完成\n\n可稍后重试连接；网络走代理时请检查代理是否可用。`,
             );
@@ -1003,10 +999,8 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
   /**
    * 钉钉的「连接 / 已链接」状态按钮 —— 只在「已安装」tab 的钉钉卡片上用。
    *
-   * 这套交互原先是长在**市场**卡片上的，现在整体搬到「已安装」：市场里只留
-   * 「安装 / 已安装」两个静态状态（安装完了就是一枚绿标签，不带 hover），
-   * 连接（扫码）和它的全部悬停效果都在已安装那张卡上做，不用每次跑回市场。
-   * 三态：
+   * 市场只承接「去授权」这一个动作：点「安装」直接弹扫码/授权窗，装完那张卡就从
+   * 市场退场（见 filteredMarketplace），不用每次跑回市场。三态：
    *   - 已链接：绿色胶囊，悬停变「去对话」
    *   - 授权已过期：琥珀色「重新连接」
    *   - 未链接：主色「连接」/ 连接中
@@ -1471,32 +1465,26 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
                     </div>
                     <div className="flex items-center gap-1.5 flex-shrink-0">
                       {isDingtalkRegistryEntry(entry) ? (
-                        // 钉钉的安装与连接是两个动作：市场里只负责「安装 / 已安装」，
-                        // 安装（落进 store）后这里就只剩一个静态的「已安装」标签——
-                        // 连接（扫码）与它的全部 hover 交互都在「已安装」tab 那张卡上，
-                        // 不在市场里重复一遍。
-                        dingtalkInstalled ? (
-                          <span className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-medium rounded-lg text-green-600 dark:text-green-400 bg-green-500/10">
-                            <CheckCircleIcon className="h-3.5 w-3.5" />
-                            {i18nService.t('mcpInstalled')}
-                          </span>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => handleInstallDingtalkConnector(entry)}
-                            disabled={isInstallingDingtalk}
-                            className="px-[8px] py-1 text-xs rounded-lg bg-primary/[0.12] dark:bg-surface text-primary hover:bg-primary dark:hover:bg-primary hover:text-white dark:border dark:border-primary transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
-                          >
-                            {isInstallingDingtalk ? (
-                              <span className="inline-flex items-center gap-1.5">
-                                <span className="h-3 w-3 inline-block animate-spin rounded-full border-2 border-primary/30 border-t-[#294AFB] dark:border-white/20 dark:border-t-white" />
-                                {i18nService.t('mcpInstalling')}
-                              </span>
-                            ) : (
-                              i18nService.t('mcpInstall')
-                            )}
-                          </button>
-                        )
+                        // 钉钉的「安装」就是授权：点下去直接弹扫码/授权窗（与企查查同一
+                        // 入口），扫码成功主进程才补那条标记记录，卡片随即现身「已安装」
+                        // 并显示「已链接」——不需要用户再跑一趟点第二次连接。
+                        // 授权成功后这张卡就从市场退场（见 filteredMarketplace），所以
+                        // 这里只剩「未授权」一种形态；按钮按要求不带 hover 效果。
+                        <button
+                          type="button"
+                          onClick={() => handleInstallFromRegistry(entry)}
+                          disabled={connectingRegistryId === entry.id}
+                          className="px-[8px] py-1 text-xs rounded-lg bg-primary/[0.12] dark:bg-surface text-primary dark:border dark:border-primary disabled:opacity-60 disabled:cursor-not-allowed"
+                        >
+                          {connectingRegistryId === entry.id ? (
+                            <span className="inline-flex items-center gap-1.5">
+                              <span className="h-3 w-3 inline-block animate-spin rounded-full border-2 border-primary/30 border-t-[#294AFB] dark:border-white/20 dark:border-t-white" />
+                              {i18nService.t('mcpDingtalkConnecting')}
+                            </span>
+                          ) : (
+                            i18nService.t('mcpInstall')
+                          )}
+                        </button>
                       ) : isEntryLinked(entry) ? (
                         isOAuthRegistryEntry(entry) ? (
                           <button

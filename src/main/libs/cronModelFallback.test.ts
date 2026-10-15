@@ -261,3 +261,36 @@ test('没有上游信号（默认）：目录里还在就照旧重跑，不换',
   });
   expect(plan).toEqual({ action: 'retry-current' });
 });
+
+test('上下文撑爆：即使目录里还列着它，也换掉（同模型重跑必然撞回同一堵墙）', async () => {
+  // 2026-10-15 现场（会话 97eccf36 / 任务 7a8de524 手动运行那一轮）：撑爆窗口的是
+  // **会话自己的历史**（同一个定时任务会话每轮只增不减），刷新目录再拿同一个模型
+  // 重跑，prompt 一个 token 都不会少；引擎那侧自己三次 auto-compaction 之后的结论
+  // 也是 `suggestedAction=reset_or_new`。所以这一形态必须跳过 retry-current，直接
+  // 在同档链上换一个窗口更大的（qwen3.6-flash 属 default 档，链首 MiniMax-M2.5
+  // 不在目录里，顺位到 doubao-seed-2-0-lite-260215）。
+  const plan = await planCronModelFallback({
+    currentModelRef: 'lobsterai-server/qwen3.6-flash',
+    availableModelIds: catalog('qwen3.6-flash', 'doubao-seed-2-0-lite-260215'),
+    resolvePromptTier: promptTier('default'),
+    currentModelFailedByContextOverflow: true,
+  });
+  expect(plan).toEqual({
+    action: 'switch',
+    modelRef: 'lobsterai-server/doubao-seed-2-0-lite-260215',
+    tier: 'default',
+    decidedBy: 'same-tier',
+  });
+});
+
+test('上下文撑爆但没别人可换时照样放弃，不空转', async () => {
+  // 同一条分支的另一头：候选链走完也没活着的模型，就老老实实 give-up 交回 UI，
+  // 而不是把同一个装不下的模型再喂一次。
+  const plan = await planCronModelFallback({
+    currentModelRef: 'lobsterai-server/qwen3.6-flash',
+    availableModelIds: catalog('qwen3.6-flash'),
+    resolvePromptTier: promptTier('default'),
+    currentModelFailedByContextOverflow: true,
+  });
+  expect(plan).toEqual({ action: 'give-up', reason: 'chain-exhausted' });
+});

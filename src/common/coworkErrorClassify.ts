@@ -307,6 +307,25 @@ export const CoworkErrorI18nKey = {
    * 落点在 openclawRuntimeAdapter 的 surfaceDroppedCronRunNotice。
    */
   CronRunNoResult: 'coworkErrorCronRunNoResult',
+  /**
+   * 定时任务这一轮**跑完了、引擎报 ok**，但同步回来的历史里一个字产出都没有。
+   *
+   * 与 CronRunNoResult 的分界是「跑没跑完」：那条连终态事件都没等到（客户端等满追踪
+   * 窗口后补判）；这条**有**终态、引擎认为成功、客户端也已按成功结算成 completed ——
+   * 只是产出是空的。所以两条不能合并：一条该说「没跑完」，这条该说「跑完了但没结果」。
+   *
+   * 现场（2026-10-15 用户报障，会话 d9d12f67，job 7a8de524「科技早报」）：
+   *   11:08:27.582 [CronRunStatus] cron run finished … Status running -> completed.
+   *   11:09:11.557 [CronHistorySync] empty history
+   * 定时任务页写「已完成」，会话里没有正文。用户原话：「任务你说完成，应该有结果，
+   * 但是现在没返回结果懂么？」（截图那行是「已完成 · 22s」，22 秒根本不够跑完这个任务）。
+   *
+   * 成因是**结算顺序**：finished 事件一到就立刻写 completed（markCronSessionFinished），
+   * 而产出是延迟 CRON_DELIVERY_SYNC_DELAY_MS 之后从 gateway 拉历史才知道的 ——
+   * 拉到空的时候状态已经落地，没人回头改。落点在 openclawRuntimeAdapter 的
+   * settleCronRunWithoutOutput。
+   */
+  CronRunNoOutput: 'coworkErrorCronRunNoOutput',
 } as const;
 
 /**

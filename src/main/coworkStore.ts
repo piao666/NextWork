@@ -31,6 +31,9 @@ import {
   type CoworkSelectedTextSnippet,
   CoworkSelectedTextSource,
 } from '../shared/cowork/selectedText';
+// 续接会话的标题生成：「（续）」会累积成「（续）（续）」，改为编号（续1）/(续2)。
+// 判据与理由见该文件头。
+import { buildContinuationSessionTitle } from '../shared/cowork/sessionContinuationTitle';
 // 「这一条消息属于哪一轮定时任务 run」。同一个 run 的全部 assistant 消息共用同一个值，
 // 权威 entry 由 openclawCronRunHistorySync.withCronRunHistoryMetadata 打上、本地行由
 // app 落库时打上 —— 两侧同源同名（见 shared/cowork/openclawCronSessionKey.ts）。
@@ -1293,6 +1296,75 @@ this.writeSessionProjections([id], () => {
     });
   }
 
+  /**
+   * 把某个定时任务的「归属会话」换成另一条会话（超限卡片「新建对话」那条路）。
+   *
+   * 为什么需要换绑：任务结果落到哪条本地会话由两条绑定决定 —— 内存里
+   * ChannelSessionSync 的 `cron:<jobId>` 与这一列 `scheduled_task_id`；解析入口
+   * `getSessionIdByScheduledTaskId` **要求 `parent_session_id IS NULL`**（见上面那条 SQL）。
+   * 而 fork 出来的新会话 parent 非空、scheduled_task_id 为空，天然不被认作该任务的会话
+   * —— 不换绑的话，用户开了新对话，任务下一次运行还是落回那个已经装不下的旧会话
+   *（2026-10-14 用户实证）。
+   *
+   * 与 `setSessionAttributedTaskId` 的区别：那个写 `attributed_task_id`（IM 会话的播报
+   * 归属），**不碰**这一列 —— 这一列的意思是「本会话就是任务自己的会话」。
+   *
+   * 三件事必须一起做，少一件就会在某个时机退回旧行为：
+   *   1. 新会话接任：写 scheduled_task_id；
+   *   2. **提升**：把 `parent_session_id` 清空 —— 不清的话进程重启后内存缓存转冷，
+   *      `getSessionIdByScheduledTaskId` 查不到它，任务会**再建一个 `[定时]` 壳**；
+   *      血缘不丢，`fork_mode` / `forked_at` / `forked_from_message_id` 三列仍在；
+   *   3. 同一 (jobId, agentId) 名下**其余**会话一律摘掉绑定（用户可能连点两次
+   *      「新建对话」），否则那几条仍会在缓存转冷后参与解析。
+   *
+   * 旧会话本身**保留**（用户拍板：留作普通历史，不删对话），标题的 `[定时] ` 前缀
+   * 由调用方降级 —— 否则侧边栏会同时出现两行定时任务。
+   *
+   * @returns 接任前的会话 id（从来没有过则为 null），调用方据此定位要降级的旧会话。
+   */
+  rebindScheduledTaskSession(params: {
+    scheduledTaskId: string;
+    agentId: string;
+    newSessionId: string;
+  }): string | null {
+    const normalizedTaskId = params.scheduledTaskId.trim();
+    const normalizedSessionId = params.newSessionId.trim();
+    const normalizedAgentId = params.agentId.trim() || AgentId.Main;
+    if (!normalizedTaskId || !normalizedSessionId) return null;
+
+    const previousSessionId = this.getSessionIdByScheduledTaskId(
+      normalizedTaskId,
+      normalizedAgentId,
+    );
+    if (previousSessionId === normalizedSessionId) return previousSessionId;
+
+    const affectedSessionIds = [
+      ...this.listSessionIdsByScheduledTaskId(normalizedTaskId, normalizedAgentId),
+      normalizedSessionId,
+    ];
+    this.writeSessionProjections(affectedSessionIds, () => {
+      // 1 + 3：同一 (任务, agent) 名下的旧会话一律摘掉绑定。
+      this.db
+        .prepare(
+          `UPDATE cowork_sessions
+           SET scheduled_task_id = NULL
+           WHERE scheduled_task_id = ?
+             AND COALESCE(NULLIF(TRIM(agent_id), ''), ?) = ?
+             AND id <> ?`,
+        )
+        .run(normalizedTaskId, AgentId.Main, normalizedAgentId, normalizedSessionId);
+      // 2：新会话接任，并**提升**（清 parent_session_id）—— 见上面第 2 点。
+      this.db
+        .prepare(
+          `UPDATE cowork_sessions
+           SET scheduled_task_id = ?, parent_session_id = NULL, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(normalizedTaskId, Date.now(), normalizedSessionId);
+    });
+    return previousSessionId;
+  }
+
   getContinuityCapsule(sessionId: string): CoworkContinuityCapsule | null {
     const row = this.getOne<CoworkContinuityCapsuleRow>(
       `
@@ -1456,7 +1528,11 @@ this.writeSessionProjections([id], () => {
     const capsuleOnly = forkMode === CoworkForkMode.CapsuleOnly;
     const id = uuidv4();
     const now = Date.now();
-    const title = options.title?.trim() || (capsuleOnly ? `${source.title}（续）` : `${source.title} (分支)`);
+    // 交接模式（超限卡片「新建对话」）的标题走编号，别再拼「（续）」——
+    // 连点两次就会长出「（续）（续）」，见 buildContinuationSessionTitle 的文件头。
+    const title =
+      options.title?.trim()
+      || (capsuleOnly ? buildContinuationSessionTitle(source.title) : `${source.title} (分支)`);
     const cwd = options.cwdOverride ?? source.cwd;
     const forkedFromMessageId = options.forkedFromMessageId?.trim() || null;
     const forkBoundary = forkedFromMessageId

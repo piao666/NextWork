@@ -1185,6 +1185,11 @@ export class IMGatewayManager extends EventEmitter {
     return false;
   }
 
+  /**
+   * ⚠️ 本文件里没有调用方（2026-10-14 grep 确认，只有 nimGateway.ts 的同名方法
+   * 是另一个类）。且与 sendNotificationWithMedia 一样，对 dingtalk 等平台是空壳、
+   * 假成功（`return true`）。留着不动，别当成"钉钉通知的可用入口"。
+   */
   async sendNotification(platform: Platform, _text: string): Promise<boolean> {
     if (!this.isConnected(platform)) {
       console.warn(`[IMGatewayManager] Cannot send notification: ${platform} is not connected`);
@@ -1218,6 +1223,22 @@ export class IMGatewayManager extends EventEmitter {
     }
   }
 
+  /**
+   * ⚠️ 对 dingtalk 而言这是个**空壳**：下面那串 `not yet supported` 分支只覆盖
+   * nim / qq / wecom / weixin / popo / netease-bee，dingtalk **一个都不匹配**，
+   * 于是直接落到 `return true` —— 一行日志都不打，消息一个字也没发出去，却向调用方
+   * 报告"发送成功"。2026-10-14 查证（当时在追"定时任务重试没推钉钉"）。
+   *
+   * 调用方是 IMCoworkHandler 的后台投递（sendAsyncReply → sendConversationReply），
+   * 它按返回值决定要不要告警，于是静默通过。见 imCoworkHandler.ts 里那道
+   * isReminderSystemTurn 闸的注释：钉钉投递由**引擎侧渠道**负责，这条客户端通道
+   * 在 NextWork 从未真正发出过消息。
+   *
+   * 将来真要启用某平台：在下面补分支，**并把 `return true` 改掉**（现在这个 true
+   * 只代表"函数走完了"，不代表"发出去了"）。别据它判断钉钉通道可用。
+   *
+   * 与之孪生的 sendNotification 同样没有任何调用方（见其注释），本文件里两处一起看。
+   */
   async sendNotificationWithMedia(platform: Platform, _text: string): Promise<boolean> {
     if (!this.isConnected(platform)) {
       console.warn(`[IMGatewayManager] Cannot send notification: ${platform} is not connected`);
@@ -2413,6 +2434,16 @@ export class IMGatewayManager extends EventEmitter {
   }
 
 
+  /**
+   * IM 后台投递的落地函数 —— IMCoworkHandler 的 sendAsyncReply 绑到这里
+   *（见 createCoworkHandler）。
+   *
+   * ⚠️ 两处现状，2026-10-14 查证，动之前先看：
+   *  1) `conversationId` 收下了但**没用**：只把 platform + text 交给下游，目标不是
+   *     原会话。真要做定向投递，得连下游一起改。
+   *  2) 下游 sendNotificationWithMedia 对 dingtalk 是空壳、假成功（见该函数注释），
+   *     所以这条通道当前**发不出任何钉钉消息**，返回值不能当投递凭证。
+   */
   async sendConversationReply(platform: Platform, conversationId: string, text: string): Promise<boolean> {
     try {
       switch (platform) {

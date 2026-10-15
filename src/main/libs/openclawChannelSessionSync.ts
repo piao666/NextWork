@@ -8,6 +8,7 @@
 import { DeliveryMode as ScheduledTaskDeliveryMode } from '../../scheduledTask/constants';
 import type { ScheduledTaskJobDelivery } from '../../scheduledTask/cronJobService';
 import {
+  buildOpenClawCronCacheKey,
   isOpenClawCronSessionKey,
   parseOpenClawCronSessionKey,
 } from '../../shared/cowork/openclawCronSessionKey';
@@ -1168,6 +1169,41 @@ export class OpenClawChannelSessionSync {
   clearCache(): void {
     this.syncedSessionKeys.clear();
     this.rejectedKeys.clear();
+  }
+
+  /**
+   * 把某个定时任务的本地会话绑定**换到另一条会话**上（超限卡片「新建对话」那条路）。
+   *
+   * 绑定有两层，这是内存那一层；SQLite 的 `scheduled_task_id` 那一层由调用方的
+   * `coworkStore.rebindScheduledTaskSession` 负责，必须一起换 —— 只换一层的话，
+   * 缓存热时走内存、缓存冷时走库（resolveOrCreateCronSession 先查缓存再查库），
+   * 同一个任务会一会儿落新会话、一会儿落旧会话。
+   *
+   * 必须先**清掉该 job 名下所有写法**再写规范键：同一个 job 的 key 有两种写法
+   *（`cron:<jobId>` 与 `agent:<agentId>:cron:<jobId>:run:<runId>`），归一后 cacheKey
+   * 只有一种，但 `syncedSessionKeys` 里两种写法都可能躺着旧会话的条目 ——
+   * resolveOrCreateCronSession 的 `get(cacheKey) ?? get(sessionKey)` 两条路都会 set。
+   * 只覆盖规范键的话，残留下来的那种写法下一次照样把事件引回旧会话。
+   *
+   * `rejectedKeys` 只记「试过、不认」，不影响命中；但既然这里明确知道该 job 是有效的，
+   * 留着它只会让后续判定走弯路，一并删掉。
+   */
+  rebindCronSession(jobId: string, newSessionId: string): void {
+    const normalizedJobId = jobId.trim();
+    const normalizedSessionId = newSessionId.trim();
+    if (!normalizedJobId || !normalizedSessionId) return;
+
+    const canonicalKey = buildOpenClawCronCacheKey(normalizedJobId);
+    for (const key of [...this.syncedSessionKeys.keys()]) {
+      const parsed = parseOpenClawCronSessionKey(key);
+      if (parsed?.cacheKey === canonicalKey) this.syncedSessionKeys.delete(key);
+    }
+    this.syncedSessionKeys.set(canonicalKey, normalizedSessionId);
+    this.rejectedKeys.delete(canonicalKey);
+    console.log('[ChannelSessionSync] rebound cron session binding:', {
+      jobId: normalizedJobId,
+      sessionId: normalizedSessionId,
+    });
   }
 
   /**

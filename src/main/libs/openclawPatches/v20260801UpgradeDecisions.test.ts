@@ -60,6 +60,7 @@ const RETAINED_PATCHES = [
   'openclaw-managed-npm-junction-cleanup.patch',
   'openclaw-memory-sidecar-archive-generations.patch',
   'openclaw-message-dingtalk-connector-routing-gate.patch',
+  'openclaw-midturn-precheck-no-terminal-error.patch',
   'openclaw-omit-default-model-from-system-prompt.patch',
   'openclaw-openai-compatible-cache-control.patch',
   'openclaw-openai-completions-tool-call-repair.patch',

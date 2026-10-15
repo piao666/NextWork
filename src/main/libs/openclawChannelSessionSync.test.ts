@@ -193,6 +193,73 @@ test('channel sync reuses one local session for run-scoped cron session keys', (
   expect(internalState.rejectedKeys.size).toBe(0);
 });
 
+test('rebindCronSession 把该 job 的所有写法都指到新会话，缓存转冷后也不退回', () => {
+  const sessionRecord = (id: string) => ({
+    id,
+    title: '[定时] Daily Monitor',
+    claudeSessionId: null,
+    scheduledTaskId: 'daily-monitor',
+    status: 'completed' as const,
+    pinned: false,
+    cwd: '/tmp',
+    systemPrompt: '',
+    modelOverride: '',
+    executionMode: 'local' as const,
+    activeSkillIds: [],
+    agentId: 'main',
+    messages: [],
+    messagesOffset: 0,
+    totalMessages: 0,
+    createdAt: 1,
+    updatedAt: 1,
+  });
+  const getSessionIdByScheduledTaskId = vi.fn(() => 'old-cron-session');
+  const sync = new OpenClawChannelSessionSync({
+    coworkStore: {
+      getSession: (id: string) => sessionRecord(id),
+      getSessionIdByScheduledTaskId,
+      updateSession: () => {},
+      createSession: () => {
+        throw new Error('createSession should not be called in this test');
+      },
+    },
+    imStore: {
+      getSessionMapping: () => null,
+      updateSessionLastActive: () => {},
+      deleteSessionMapping: () => {},
+      createSessionMapping: () => {},
+    },
+    getDefaultCwd: () => '/tmp',
+  });
+
+  // 引擎对同一个 job 会同时用两种写法广播事件，两种都得先认到旧会话。
+  expect(sync.resolveOrCreateCronSession('cron:daily-monitor')).toBe('old-cron-session');
+  expect(sync.resolveOrCreateCronSession('agent:ops:cron:daily-monitor:run:run-1'))
+    .toBe('old-cron-session');
+
+  sync.rebindCronSession('daily-monitor', 'new-cron-session');
+
+  expect(sync.resolveOrCreateCronSession('cron:daily-monitor')).toBe('new-cron-session');
+  expect(sync.resolveOrCreateCronSession('agent:ops:cron:daily-monitor:run:run-2'))
+    .toBe('new-cron-session');
+
+  const internalState = sync as unknown as {
+    syncedSessionKeys: Map<string, string>;
+    rejectedKeys: Set<string>;
+  };
+  // 所有写法都清掉、只留规范那一条 —— 残留任何一种写法，下一次事件仍会被引回旧会话。
+  expect(Array.from(internalState.syncedSessionKeys.entries())).toEqual([
+    ['cron:daily-monitor', 'new-cron-session'],
+  ]);
+  expect(internalState.rejectedKeys.size).toBe(0);
+
+  // 缓存转冷（重启 / clearCache）后解析只能走库。库那一层由
+  // coworkStore.rebindScheduledTaskSession 负责，这里模拟它已经改过。
+  sync.clearCache();
+  getSessionIdByScheduledTaskId.mockReturnValue('new-cron-session');
+  expect(sync.resolveOrCreateCronSession('cron:daily-monitor')).toBe('new-cron-session');
+});
+
 test('channel sync reuses a persisted scheduled task session after restart', () => {
   const getSessionIdByScheduledTaskId = vi.fn(() => 'persisted-cron-session');
   const getSession = vi.fn(() => ({

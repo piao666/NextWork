@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-page-node-id="hHI8az5JYbFUVxfVyUu5WD">
+<head data-page-node-id="gt9D3h59znXwtb7DoFgAbW">
+<meta charset="UTF-8" data-page-node-id="Qkh9u1jpd2MIKwpBrkGyKV">
+<title>nextclaw Plan-Execute 执行段链路图（主 agent 派发 · 工具调用 · 失败回灌重判别 · 无数字员工版）</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: "PingFang SC", "Microsoft YaHei", sans-serif; background: #f6f7fb; color: #1f2430; padding: 24px; line-height: 1.55; }
+  .wrap { max-width: 1180px; margin: 0 auto; }
+  h1 { font-size: 22px; text-align: center; margin-bottom: 6px; }
+  .subtitle { text-align: center; color: #6b7280; font-size: 13px; margin-bottom: 20px; }
+  .section { background: #fff; border: 1px solid #e3e6ef; border-radius: 12px; padding: 18px 20px; margin-bottom: 18px; box-shadow: 0 1px 3px rgba(20,30,60,.05); }
+  .section h2 { font-size: 16px; margin-bottom: 4px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .section .desc { font-size: 12.5px; color: #5b6472; margin-bottom: 12px; }
+  .badge { font-size: 11px; padding: 1px 8px; border-radius: 99px; font-weight: 600; white-space: nowrap; }
+  .b-have { background: #e3f6e8; color: #14743c; border: 1px solid #b5e2c3; }
+  .b-new  { background: #e8effc; color: #2456c4; border: 1px solid #c3d4f4; }
+  .b-todo { background: #fff3d9; color: #96660a; border: 1px solid #f2ddb0; }
+  .b-park { background: #ececf0; color: #585c69; border: 1px solid #d5d7e0; }
+  .b-main { background: #ede9fe; color: #5b21b6; border: 1px solid #d9cffc; }
+  .b-oc   { background: #e0f2f1; color: #00695c; border: 1px solid #b8e0dc; }
+  .flowrow { display: flex; align-items: stretch; gap: 10px; flex-wrap: wrap; }
+  .node { background: #fafbfe; border: 1.5px solid #c9d1e0; border-radius: 10px; padding: 10px 12px; min-width: 150px; flex: 1; }
+  .node.core { border-color: #7c9bd8; background: #f0f5ff; }
+  .node.warn { border-color: #e0b352; background: #fffaf0; }
+  .node.good { border-color: #7cc79c; background: #f2fbf5; }
+  .node h4 { font-size: 12.5px; margin-bottom: 4px; }
+  .node .file { font-family: Consolas, monospace; font-size: 10.5px; color: #46536b; word-break: break-all; }
+  .node .note { font-size: 11px; color: #6b7280; margin-top: 4px; }
+  .arrow { align-self: center; color: #8892a6; font-size: 18px; font-weight: 700; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 10px; }
+  th, td { border: 1px solid #dfe3ec; padding: 6px 9px; text-align: left; vertical-align: top; }
+  th { background: #eef1f7; font-weight: 600; }
+  code { font-family: Consolas, monospace; background: #eef1f6; padding: 1px 5px; border-radius: 4px; font-size: 11px; word-break: break-all; }
+  .legend { display: flex; gap: 14px; justify-content: center; flex-wrap: wrap; margin-bottom: 18px; font-size: 12px; }
+  .pill-row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
+  .kv { font-size: 11px; color: #37404f; }
+  .feedback { border: 1.5px dashed #c26ed6; border-radius: 10px; background: #fcf4fe; padding: 10px 12px; font-size: 12px; }
+  .feedback b { color: #86219c; }
+</style>
+</head>
+<body data-page-node-id="LSEME0txfr7tBrKDPu8hlU">
+<div class="wrap" data-page-node-id="CN6HaLfb9ULWbmqebO2GTQ">
+<h1 data-page-node-id="jCiAAmlZt6pznJc2iuGFtb">nextclaw Plan-Execute 执行段链路图（无数字员工版）</h1>
+<div class="subtitle" data-page-node-id="Pm0e7Kdc8RCcO2Z8FY5gTP">sub agent 派发全部由主 agent 决定（inline / self-spawn） · 工具调用双层准入 · 失败回灌大模型重判别 · 2026-10-14 修订（数字员工路径已撤出，代码休眠） · 前提：Plan 阶段（分类→规划→编译）已完成</div>
+
+<div class="legend" data-page-node-id="XKAHIQUT31xjmLv8p9AtBH">
+  <span class="badge b-have" data-page-node-id="UPtbshUWN8IEiQHFPkUTLN">✅ 已有代码</span>
+  <span class="badge b-new" data-page-node-id="wkXroC8R5df5f4bkWailxJ">🔧 本轮已落地</span>
+  <span class="badge b-todo" data-page-node-id="PJLql0Dprnn0FHUgwBssZi">⏳ 待补</span>
+  <span class="badge b-park" data-page-node-id="vmrwYKEv9kWaTWSqB4XWRa">⏸ 员工路径暂停（可随时恢复）</span>
+  <span class="badge b-main" data-page-node-id="ErebBVAoEIvRjVchLlQ8Ys">M 编排层（Electron）</span>
+  <span class="badge b-oc" data-page-node-id="XAI15ALe5XMEHJml0tMXur">C vendored OpenClaw</span>
+</div>
+
+<!-- 图 0 -->
+<div class="section" data-page-node-id="ISsqGdPREy8jMoHVAN0BjU">
+  <h2 data-page-node-id="kFlJuabIZ7BbcejVSNKDZ7">图 0 · 执行段全程一屏总览 <span class="badge b-main" data-page-node-id="t0L0F5Ku2ypeVSt2dSfK1f">M</span></h2>
+  <div class="desc" data-page-node-id="uSCK9zIv7RmF9XXmIrHP8x">计划编译通过（PlanReady）之后的完整执行链。两条主线交叉：① 派发线（谁来干——只有主 agent 自己与它的克隆分身）② 工具线（怎么干、失败了怎么回灌重判别）。</div>
+  <div class="flowrow" data-page-node-id="2dC1S9H1cD84kpalbWbFg2">
+    <div class="node" data-page-node-id="2OzRK7cQZBLyhWOc1P2Fcp"><h4 data-page-node-id="d3mFv01dOQpE52ixdRtHSL">① 调度决策</h4><div class="file" data-page-node-id="k5j1tVsT98l5Iy8HVDk78G">taskPlanController / adapter</div><div class="note" data-page-node-id="5cycdOAcgtPEPwlAgAUXQp">选 Ready 步骤，按 executionMode 分两路</div></div>
+    <div class="arrow" data-page-node-id="98BoSxSmuY9t6CKJLCaCK7">→</div>
+    <div class="node core" data-page-node-id="F07oRK2ZNaYhE5iCIFA97a"><h4 data-page-node-id="bPwcAOSAifoOkbPg8rU6G4">② 派发</h4><div class="file" data-page-node-id="iEiK1Q8rGHbXhF3gH5Zp12">inline / self-spawn（主 agent 决定）</div><div class="note" data-page-node-id="g0ogUgEyivHMZHFb75kb37">fan-out 批量并行 sessions_spawn（父克隆）</div></div>
+    <div class="arrow" data-page-node-id="5oH1C4aQTqhsllIy26ZOP0">→</div>
+    <div class="node" data-page-node-id="Nwy4UTEjApYH3m3ijuL9sD"><h4 data-page-node-id="wZRCENXnEbfl3Fdh9mAHro">③ 工具执行</h4><div class="file" data-page-node-id="7GBmgyVeQCQIDFbFOJxawL">双层准入</div><div class="note" data-page-node-id="Anjf3yZFRpcU3HTEhf8k8A">adapter 任务计划准入 + vendored 原生准入</div></div>
+    <div class="arrow" data-page-node-id="yV3zdWsgrgeCHjYHSaqqVi">→</div>
+    <div class="node core" data-page-node-id="plIXoEdGIdUoNtVHEzTBCu"><h4 data-page-node-id="C3dCmTB6AbnFqmwF915VLL">④ 结果归一化</h4><div class="file" data-page-node-id="q914fmZZNbxY9rFZ94BdEe">outcomeNormalizer</div><div class="note" data-page-node-id="bnAqr7cclPR5pPw3liZGqz">failureCode + recoveryHint + 防重复 hash</div></div>
+    <div class="arrow" data-page-node-id="GeDyNWhEAHydIexfAu1KUs">→</div>
+    <div class="node" data-page-node-id="F1mtTEBBSx4HFz1f6rHkLZ"><h4 data-page-node-id="8OHFz0B8c0K1YwOedPnwi5">⑤ 步骤验证</h4><div class="file" data-page-node-id="6Z8IgcEEEkCTFCEYv8hYLx">verifyTaskPlanStep 三态</div><div class="note" data-page-node-id="Sv0oCuBUFMKCYJjGjpqrBH">Passed / Failed / Incomplete</div></div>
+    <div class="arrow" data-page-node-id="MIzq0e3QNJnOyXTKqPJ1ut">→</div>
+    <div class="node warn" data-page-node-id="hwOvY4RFoV4PcL0SHFJ0cE"><h4 data-page-node-id="RGjIb2xwDI1MpCXiNY3Pd8">⑥ 失败回灌重判别</h4><div class="file" data-page-node-id="mLTpJfZ6vbhDEs0keeZwly">retry turn 注入 previousFailures</div><div class="note" data-page-node-id="t6PtpVNdCH3oi5CnBOkbn8">错误信息带回大模型重新决策</div></div>
+    <div class="arrow" data-page-node-id="PrGNd2t9o8mMoDo0a9bE1N">→</div>
+    <div class="node good" data-page-node-id="E4JEZNxLnFy85H1J7kORIR"><h4 data-page-node-id="xQINUkqYXHEWaMQ5tVnNSk">⑦ 收敛</h4><div class="file" data-page-node-id="D7ZzAQw3aEn3q6qaKuXlRw">completion gate</div><div class="note" data-page-node-id="1GTwtGlbJMJoLaLx4udsYN">Retry / Replan / 成功缓存 / 终态</div></div>
+  </div>
+</div>
+
+<!-- 图 1 -->
+<div class="section" data-page-node-id="55LFO4YDzJjIEYCpSa28N8">
+  <h2 data-page-node-id="jpywVzqUv8hiJxrk1kkmzT">图 1 · 派发决策：一个步骤的两条路（主 agent 全权决定） <span class="badge b-have" data-page-node-id="Etb8WLUAXoHoxAZfEXS4cs">✅ 已有代码</span></h2>
+  <div class="desc" data-page-node-id="jPbFpgL7D9dMOKN5O4txZj">调度器每次只取一个 Ready 步骤（fan-out 例外：一批无依赖 subagent 步骤同 turn 并行）。路由依据是编译期定稿的 <code data-page-node-id="KDMK45RUFQaAuO2LvZGwcQ">executionMode</code>；<b data-page-node-id="LWyG1CVZd6fVXJjC40OqrW">数字员工路径已撤出</b>——<code data-page-node-id="e5lgUxpvXntU4gVpDRJZJ1">subagentSpec.agentId</code> 恒为空（写任何员工 id 会被编译期直接拒绝，见 图 2）。</div>
+  <table data-page-node-id="KKVK1P3sr4oozH1Z3T80Gz">
+    <tr data-page-node-id="Nf1JBUI8RWI8NRD6yCo1VF"><th data-page-node-id="TeXltb7CnJDh7cx4nSQewy">路径</th><th data-page-node-id="iLUTgSQ7AN97VKTUXXERPD">触发条件</th><th data-page-node-id="2072IOjeiDVbhcD2ZHh7HD">实际执行者</th><th data-page-node-id="OM8qCw1bWcnPlR7XjzfnIX">上下文 / workspace</th><th data-page-node-id="oUFt2KFz5xDtfVwaNWFQxD">典型场景</th></tr>
+    <tr data-page-node-id="m5SXbDtDNCfGI3MwqQKukf"><td data-page-node-id="S686Y1wCLNnCOeeJqbpKfh"><b data-page-node-id="WyMHJrbwTZo55pQfU0CMiX">inline</b>（父自己做）</td><td data-page-node-id="ZHYVPKKhU5xFAeiolTYuuh"><code data-page-node-id="VjPWCsF4im8iBKYjPvEo2e">executionMode</code> 缺省；或高副作用步骤（编译期强制）</td><td data-page-node-id="fwhnwJUthvKVjKLpdYTl5I">主 agent 当前会话</td><td data-page-node-id="CiTw3G9MF5qeIKXzvPnHOa">会话全部上下文 + 当前 cwd</td><td data-page-node-id="cdDfZ8Nl6jwRNCCyZYTVDz">串行关键步骤、写共享状态、删除/发送/部署</td></tr>
+    <tr data-page-node-id="N4I6ivECcHVGINAGBJBsgb"><td data-page-node-id="65T1SkumQdHPSoCt7Ev9JP"><b data-page-node-id="wL9AJu0ksk6h9pRoGcEYxe">self-spawn</b>（父的克隆分身）</td><td data-page-node-id="pWI9sy1JhlYKuzdeW3l7Ue"><code data-page-node-id="nuJp6lyjly0FtfIJMC5gPH">executionMode="subagent"</code> 且 <code data-page-node-id="BcuLEh0NHKRcH2fBVVAq5N">subagentSpec.agentId</code> 省略</td><td data-page-node-id="R21tVsP6eO7sQGewNdTMc4">主 agent 的<b data-page-node-id="cSuhUGx2WYYTTknP0hRLDi">克隆子会话</b>（同人格/技能/模型）</td><td data-page-node-id="5QbWm4N9wHNJFxUTR4Sbtw">干净上下文（只带 task+parentObjective）；<b data-page-node-id="qlsiOxHcvc2HvvnCvYGly7">继承父 workspace</b>（subagent-spawn-child-plan.ts:170）</td><td data-page-node-id="Ww1HW9ve9cg5CGv6DsjlXh">独立可并行的批量劳动（研究/搜索/资料收集）</td></tr>
+  </table>
+  <div class="feedback" style="margin-top:10px" data-page-node-id="M92J43XmLA0uvt1DFx0qn2"><b data-page-node-id="CKgL0hstmK08eHDdwxHuEU">选择权归属（本版语义）：</b>写 <code data-page-node-id="Sk89MVRCWMM8ecGLzQwQox">executionMode</code> 的是<b data-page-node-id="UpYjqLMSExgLtsWbrLoPEr">规划阶段的主 agent（大模型）</b>，执行 turn 里调 <code data-page-node-id="dlmVRCpyHU3uZ2w2eJsRpG">sessions_spawn</code> 的是<b data-page-node-id="WE7koVAHLaUXzAcJClSl7X">执行阶段的主 agent</b>——派发权 100% 在主 agent 手里，没有任何外部角色介入。数字员工作为可选执行者的路径已暂停（见 图 2 底部说明）。</div>
+</div>
+
+<!-- 图 1b -->
+<div class="section">
+  <h2>图 1b · 派发时点：从规划 turn 到 sessions_spawn 的精确时间线 <span class="badge b-have">✅ 已有代码</span> <span class="badge b-main">M</span><span class="badge b-oc">C</span></h2>
+  <div class="desc">回答"sub agent 到底在哪一步被派发"：<b>派发发生在每个（批）Ready 步骤的专属"派发 turn"里</b>——实际派发动作是父 agent 在该 turn 中调用 <code>sessions_spawn</code> 的那一刻。规划 turn 本身不派发任何 sub agent。</div>
+  <table>
+    <tr><th>阶段</th><th>发生了什么</th><th>代码落点</th></tr>
+    <tr><td><b>S0 · 规划 turn</b></td><td>autoPlanRequired → 注入规划提示词（含 subagent 使用准则）。<b>此 turn 禁止副作用、不派发任何 sub agent</b>，只产出计划 JSON</td><td>adapter :6548-6550 / :1155</td></tr>
+    <tr><td><b>S1 · 编译与自动批准</b></td><td>规划 turn 结束（handleChatFinal）→ 编译校验 → approveAndStart → 首批 Ready 步骤 StepStarted，执行上下文挂起待启</td><td>adapter :11448-11497 / coordinator :167/:399</td></tr>
+    <tr><td><b>S2 · 派发 turn 诞生</b></td><td>规划 turn 完全结束后，编排层 continueSession 开启派发 turn（手动 Plan Mode 对应用户批准入口）</td><td>adapter startPendingTaskPlanExecution :14171-14192</td></tr>
+    <tr><td><b>S3 · 执行契约注入</b></td><td>fan-out 批（&gt;1 并行步骤）→ fan-out 契约提示词；单个 subagent 步骤 → 步骤提示词（spawn 恰好一次 / resume 轮询 / child 结果=证据）。工具面收敛为该批 allowedToolCalls 并集</td><td>adapter :6535-6547 / :6574-6586</td></tr>
+    <tr><td><b>S4 · 实际派发动作 ⭐</b></td><td>父 agent 调 <code>sessions_spawn(task, label)</code> → vendored 解析目标（agentId 缺省 = self-spawn 克隆子会话），子会话独立运行原生 loop</td><td>vendored subagent-target-policy.ts:94 / spawn-child-plan.ts:170</td></tr>
+    <tr><td><b>S5 · 轮询归因验证</b></td><td>父收齐子会话终态 → 按 stepId 归因写回证据 → 三态验证 → 状态机推进 → <b>continuation 自动开下一批的派发 turn（回到 S2）</b>，直到 completion gate</td><td>adapter :14133-14169</td></tr>
+  </table>
+  <div class="pill-row">
+    <span class="badge b-have">✅ 重试再派发：RetryStep → 全新派发 turn 注入 previousFailures → 重新 spawn 全新子会话（旧子会话不复活）</span>
+  </div>
+
+  <h2 style="margin-top:14px">图 1c · 派发条件判定链：什么情况下派发 sub agent <span class="badge b-have">✅ 已有代码</span></h2>
+  <div class="desc">两级判定：计划期由<b>规划大模型</b>按提示词准则写进合同（编译期硬校验兜底）；运行期由<b>确定性代码</b>按状态机事实执行——写不写 subagent 是模型的判断，能不能进并行批是调度器说了算。</div>
+  <table>
+    <tr><th>层</th><th>判定规则</th><th>代码落点</th></tr>
+    <tr><td rowspan="4"><b>计划期<br>（模型准则）</b></td><td>① 可并行 ∧ 与其他步骤无共享输出（deliverable target 不相交）→ 标 <code>executionMode="subagent"</code></td><td rowspan="4">规划提示词原文<br>adapter:1169-1170</td></tr>
+    <tr><td>② dependsOn 为空或与同批互不相交 → 可进 fan-out 批</td></tr>
+    <tr><td>③ 高副作用（写共享状态/删除/发送/部署）→ <b>禁止 subagent</b>，必须 inline 串行</td></tr>
+    <tr><td>④ 输出被下游依赖步骤消费 → 不标 subagent（依赖已串行化，fan-out 无收益）</td></tr>
+    <tr><td rowspan="3"><b>编译期<br>（硬校验兜底）</b></td><td>executionMode 缺省 → 一律按 Inline 编译</td><td>compiler :487</td></tr>
+    <tr><td>agentId 非空 ∉ 白名单 → SubagentAgentNotAllowed 拒编译（无员工模式白名单为空集 → 只能 self-spawn）</td><td>compiler :362-368</td></tr>
+    <tr><td>步骤 allowedToolCalls 必须过工具合同校验（subagent 步骤应写 sessions_spawn/resume/read）</td><td>compiler 步骤校验段</td></tr>
+    <tr><td rowspan="3"><b>运行期<br>（纯代码判定）</b></td><td>派发前提：计划 Executing ∧ 步骤 Ready（<b>全部依赖步骤已 Succeeded</b>）∧ 无进行中 turn</td><td rowspan="3">selectReadyTaskPlanSteps<br>controller :256<br>+ isParallelSafe :223</td></tr>
+    <tr><td>无 subagent 步骤 Ready → 只取 order 最小的单个步骤（inline 串行，一次一批）</td></tr>
+    <tr><td>有 subagent 步骤 Ready → 过三条件成批：executionMode=subagent ∧ sideEffectLevel≠High ∧ 与批内已选步骤无共享 deliverable target；批 &gt;1 即 fan-out</td></tr>
+  </table>
+  <div class="feedback" style="margin-top:10px"><b>不派发的情形汇总：</b>inline 步骤（父自己干）/ 依赖未完成（等待 Ready）/ 规划 turn 自身（只产计划）/ Replan 中（旧批作废）/ 成功缓存命中（已验证产物直接继承，不再派发重做）。</div>
+</div>
+
+<!-- 图 2 -->
+<div class="section" data-page-node-id="wDIc1FtOWu2YFCvd7TQ9bF">
+  <h2 data-page-node-id="wXn13tAZh14CGENAnJjMJc">图 2 · self-spawn 派发边界与准入 <span class="badge b-have" data-page-node-id="kvW9OulfKJlJG0KYeq6rqL">✅ 已有代码</span> <span class="badge b-main" data-page-node-id="Aa8Gbi0iUK8jABFEmk3ZtL">M</span><span class="badge b-oc" data-page-node-id="KcD51nLf2EuFjJrwxEVFaM">C</span></h2>
+  <div class="desc" data-page-node-id="CqM9lGaEAxcwgte3hrJZ7V">无员工模式下，subagent 派发收敛为单一目标：spawn 请求者自身。边界由三层机制固定：</div>
+  <div class="flowrow" data-page-node-id="kGPWwru6HVKBCszKRuLoUb">
+    <div class="node core" data-page-node-id="ZVmsFcTNl7HI1RO04APx4a"><h4 data-page-node-id="P5OlK1kyAENJGgEFZrgh45">边界 1 · vendored 默认准入</h4><div class="file" data-page-node-id="wmi38kGxdJqcFLup9Jg6Qz">openclaw: subagent-target-policy.ts</div><div class="note" data-page-node-id="WBXRFvCem6lE6Xu7l25elU">openclaw.json 中 main 无 <code data-page-node-id="7GA1ohHSsgV8UlMeNXfLUz">subagents.allowAgents</code>（空白名单 → sync 省略该键）→ vendored 策略<b data-page-node-id="stgJ4BgmnRK1WHDDeJxvkZ">只允许 self-spawn</b>；requestedAgentId 为空且 target==requester 直接放行</div></div>
+    <div class="arrow" data-page-node-id="uRlyGpegOWi1hEmdYSjqPi">→</div>
+    <div class="node" data-page-node-id="1wzgy2B0PGilTl7tWyPVrG"><h4 data-page-node-id="mgvZ0AmY9Mbs3ywYEQyLhw">边界 2 · 编译期硬校验</h4><div class="file" data-page-node-id="NVPOvCgZGD4v7YX8QYz2en">taskPlanCompiler.ts · SubagentAgentNotAllowed</div><div class="note" data-page-node-id="Bk1KXBE5XhfBr0BpVfkCKJ">白名单为空集 → 任何非空 agentId 都拒编译（可修复错误）；agentId 缺省 = self-spawn 合法。规划器即使幻觉出员工 id 也到不了 spawn</div></div>
+    <div class="arrow" data-page-node-id="Sp42hvuCV3aj90AXdD3CvT">→</div>
+    <div class="node" data-page-node-id="DIOIw7HvOIChayalo4CzPt"><h4 data-page-node-id="tBGr2Bd8UzCC1dAHB9q36O">边界 3 · 深度与并发限制</h4><div class="file" data-page-node-id="LMffuyNR3zUesAJoJjht84">openclaw spawn 深度限制</div><div class="note" data-page-node-id="oPJgCboOR1IMnNEGDCqvg9">子会话不能再无限递归派孙会话；fan-out 提示词要求每个步骤恰好 spawn 一个 child、同一工具批次并发</div></div>
+  </div>
+  <div class="feedback" style="margin-top:10px" data-page-node-id="LC3iahhnkpVx7fAdwq0zCz"><b data-page-node-id="CTMr81u93GO9sSkz0arzWc">本版额外收益（撤出员工后自动消失的风险）：</b>self-spawn 继承父 workspace（同一 cwd），产物路径与交付物验证基目录天然一致——原 Gap 4「跨 workspace 产物路径归属」问题<b data-page-node-id="jOZYehU2WujtrbUJBqXOXE">在本模式下不存在</b>。</div>
+  <div class="pill-row" data-page-node-id="Q4UnHSwolliVyGZBUEBzGB">
+    <span class="badge b-park" data-page-node-id="g7npnWBlU1M70NqXIOyeCQ">⏸ 数字员工路径暂停：Gap 1 清单注入 / Gap 2 白名单校验代码保留休眠（空白名单 → 规划提示词字节级不变、编译只放行 self-spawn），恢复仅需在员工设置面板勾选白名单</span>
+  </div>
+</div>
+
+<!-- 图 3 -->
+<div class="section" data-page-node-id="VxPkJLGGbnU3DxikTbaFDJ">
+  <h2 data-page-node-id="20ukf3paABCrp5ylgvD1Qp">图 3 · fan-out 执行契约：并行派发 + 状态反馈 <span class="badge b-have" data-page-node-id="HJu2WqmD8BUKP7Dscb912u">✅ 已有代码</span></h2>
+  <div class="desc" data-page-node-id="lztR8BFwBV0sn49jLo7rCw">一批独立 subagent 步骤在同一 turn 并行。主 agent 的职责被提示词契约固定为「spawn → 轮询 → 归因」，不许替孩子干活。</div>
+  <div class="flowrow" data-page-node-id="vUsNYDTJXQlxYd60gECjyy">
+    <div class="node core" data-page-node-id="7yF8wlHJMyzp7fAwx9TbZ3"><h4 data-page-node-id="6DUWc2zKDNfoGSIpmZCspr">fan-out 提示词</h4><div class="file" data-page-node-id="aqFpWUhWWROxS7AYuL4z0R">taskPlanStepPrompt.ts · buildTaskPlanFanoutExecutionPrompt</div><div class="note" data-page-node-id="qIkgdnywFc4599uYcfQMcg">逐 child 列出 task/label/successCriteria/evidenceSpec（agentId 行缺省=克隆）；"所有 spawn 调用放同一工具批次并发"</div></div>
+    <div class="arrow" data-page-node-id="SePbE5n4lFjR4FDKT018Dd">→</div>
+    <div class="node" data-page-node-id="4UpbbQU1Kp5U229J7MoXIA"><h4 data-page-node-id="B2faaooE6DisXvCIPkUNSa">parentObjective 锚定 <span class="badge b-have" data-page-node-id="BpomIvJFvdOgYUOd0gtEf7">✅</span></h4><div class="note" data-page-node-id="lhT1swCbf0Mz2Y4khLwOP5">task 前置主目标；"child 结果偏离主目标必须报 failed 而非 success"</div></div>
+    <div class="arrow" data-page-node-id="ltNmZrvReCItockHu2CyLp">→</div>
+    <div class="node" data-page-node-id="2DKHgpz1TrQQoL1DKOHGRM"><h4 data-page-node-id="XsxTOQkFXKLmDEyYP4xQhM">状态反馈三层 <span class="badge b-have" data-page-node-id="BVQg2c691AzoF14uSnrbPL">✅</span></h4><div class="note" data-page-node-id="TEq0FxC2IBIwhPLCRyEgt3">subagentTracker（spawn/result/done 事件）→ sessionMaterializer（子会话落库 UI 可见）→ stepId 归因（label 前缀匹配 → stepUpdated/stepEvidence IPC）</div></div>
+    <div class="arrow" data-page-node-id="pifnT380mTtXiPEuYCdBRH">→</div>
+    <div class="node" data-page-node-id="dEGQjPIMzQUPlGOU3cuv1s"><h4 data-page-node-id="kee4r2UKurhQGGLkfHvfp9">子会话终态 = 步骤权威证据</h4><div class="note" data-page-node-id="TDBj3JJYnH3PprosBpXADi">父用 sessions_resume/read 收齐终态；孩子结果按 stepId 归因写回 evidence</div></div>
+  </div>
+  <div class="pill-row" data-page-node-id="oqLOo4hT4SP8AIgBYB3y2y">
+    <span class="badge b-oc" data-page-node-id="oBKpwlz9hduuIyjmdOdOtL">C 子会话跑 vendored 原生 loop，不嵌套 plan-execute（无递归规划）</span>
+    <span class="badge b-have" data-page-node-id="HJsHjofdoG6P3gcjUHOUSn">✅ 兄弟隔离：一个 child 失败不拖垮同批其他 child</span>
+  </div>
+</div>
+
+<!-- 图 4 -->
+<div class="section" data-page-node-id="tIiYXzNIxbfBN8pTDWlK8T">
+  <h2 data-page-node-id="CjkHTy6A6D7OuZUTTVr6uP">图 4 · 工具调用双层准入（inline 与子会话都过） <span class="badge b-have" data-page-node-id="5xgcc7cZ7lIKYl87h1Dccy">✅ 已有代码</span></h2>
+  <div class="desc" data-page-node-id="8jRxaIsvleHxK51yCxj9bA">步骤执行 turn 里每个工具调用都要过两道闸 + 一道上限：</div>
+  <table data-page-node-id="70ORU8gSMxueDbRzyyZpSg">
+    <tr data-page-node-id="PWYjaaorhrVAEvoRLzdObw"><th data-page-node-id="ecTfYo3mqUa9LuqYEEBj8P">层</th><th data-page-node-id="7durGOq6rmGLfi3tv8PzAU">机制</th><th data-page-node-id="RRgAZLZzFqcLE5xcx6kZPB">代码落点</th><th data-page-node-id="gbTGwiGEooyqKhluSliUbH">拒绝行为</th></tr>
+    <tr data-page-node-id="TGPGcFGWTBAdtLVsepObTf"><td data-page-node-id="HHQYvLEL7fvcVMAKl0zp7u"><b data-page-node-id="WhnaHQej76D4Xy7LWNPxFD">编排层准入</b> <span class="badge b-main" data-page-node-id="0jWWE3LECdjUja4dfe0ozF">M</span></td><td data-page-node-id="03KdloYKcXm9vCkZIGC1pp">toolAllow = 步骤 allowedToolCalls（编译期已过工具合同校验）∩ 运行时授权</td><td data-page-node-id="rOQS2Ru6Bp7seTd7qjfBfn">adapter:6558 toolsAllow / resolveTaskPlanToolContext（fan-out 按 spawn 归属到具体 step 的工具面）</td><td data-page-node-id="IfXVudIBYqwLMHsQH1YG3l">工具不在面内 → 拒绝并把"not-allowed"作为证据回灌</td></tr>
+    <tr data-page-node-id="uGoCqduyHOL8tnEWf0yFyK"><td data-page-node-id="OHVb8yGznuoEslzIU1uMNS"><b data-page-node-id="OV8EHR4VPVnwrzMGyZlVPN">vendored 准入</b> <span class="badge b-oc" data-page-node-id="SIHguiMG5jxDkU5MeL5Hav">C</span></td><td data-page-node-id="OtLKyyTD4C4VQFImeMe1e4">agent-loop beforeToolBatch 准入钩子 + 会话级工具配置</td><td data-page-node-id="iENNrJqAC15IOT5TVELjII">openclaw agent-core/agent-loop.ts</td><td data-page-node-id="p0hBc71qlXyWCy5pbTnzaO">统一按 vendored 策略拒绝/改写</td></tr>
+    <tr data-page-node-id="ENyKNZnT4VRYvCkoUzmFNX"><td data-page-node-id="PqBM0jVr8QbgTbU4SCMQ7p"><b data-page-node-id="yW8AGgxRMXhts1EaANkPaG">失控上限</b> <span class="badge b-main" data-page-node-id="V6uJBVVJRjCJYHDbG2Z7iv">M</span></td><td data-page-node-id="WbGR0mUUF9yzV5wFySjJHp">同一 turn 内不重复工具调用计数 &gt; <code data-page-node-id="BZHx6yn91Hvj7L2RVgBFmA">COWORK_MAX_TOOL_CALLS_PER_TURN</code>(默认60) → 外部掐停</td><td data-page-node-id="swIOqFm12UtbFmBcrm7ppo">adapter:10434（事件观察者，调 stopSession）</td><td data-page-node-id="03bPozj7QKfuijpMmyfojk">向用户输出解释性消息；<b data-page-node-id="AIWjSlNr7VHk8i1bokILI7">注意：只计父 turn 的调用，子会话内部不计入</b></td></tr>
+  </table>
+</div>
+
+<!-- 图 5 -->
+<div class="section" data-page-node-id="R2cjNmEnJybnvgG5wuUTX4">
+  <h2 data-page-node-id="BJED07zr5yMAnlzmAocrHp">图 5 · 工具结果归一化：失败诊断三元组 <span class="badge b-have" data-page-node-id="maXUWmMkECFQDtSpmvcVSK">✅ 已有代码</span> <span class="badge b-main" data-page-node-id="SQYeGNrFf7gLL1U4oj1gh5">M</span></h2>
+  <div class="desc" data-page-node-id="axwTZYiNM1LbIgL1DnPoJu">这是"失败回灌重判别"的数据基础：每个工具结果（无论成功失败）都归一成结构化证据，失败时附带可执行的诊断信息。</div>
+  <div class="flowrow" data-page-node-id="nvF6j3WKKBWYJUEBDA2Rii">
+    <div class="node" data-page-node-id="FM9G6IEAmp6S4uYhm6FOUf"><h4 data-page-node-id="ZJ4DD0vl9nJD5BsupRM3yP">原始工具结果</h4><div class="note" data-page-node-id="IXGLZXIzgWyrec633ICn1k">isError / 隐藏失败（exitCode≠0、PowerShell 内嵌失败、缺运行时） / 生命周期（Running≠成功）</div></div>
+    <div class="arrow" data-page-node-id="fEskf7R3Mzqqqlw9wefKu7">→</div>
+    <div class="node core" data-page-node-id="t28s1bCzUbr2rjBpySUkPA"><h4 data-page-node-id="rdgLOwsf33JlCvIP2rUDnb">normalizeTaskPlanToolOutcome</h4><div class="file" data-page-node-id="cwt2TmDQdU74PzTAXUFduW">outcomeNormalizer.ts:316</div><div class="note" data-page-node-id="3NPEURNmw9MZivIYl52UQR">effectiveIsError → classifyFailure(text) → 诊断三元组</div></div>
+    <div class="arrow" data-page-node-id="CWrHh174fsvkTGWSRo4VIB">→</div>
+    <div class="node" data-page-node-id="zGcthR1orHa2MdP5aPDaCt"><h4 data-page-node-id="JRHspKnjgUkqctYNPu6OZE">权威证据</h4><div class="note" data-page-node-id="1FOGDkKMOYzHkWcb8ZDHnU">values: toolSucceeded / exitCode / researchDataPresent / 诊断字段；authoritative=true, complete=terminal</div></div>
+  </div>
+  <table data-page-node-id="5DwxdeB2Bs8gvc0ajIh4fE">
+    <tr data-page-node-id="H7iqFFkvToFBy4QWTa2RSG"><th data-page-node-id="wTUFJoHAuRm7whGHP0sk9S">诊断字段</th><th data-page-node-id="V1k5cQDKYDq4Ubzx4tqoh0">取值</th><th data-page-node-id="yEbRogXIZyLh4H3vLHOkAU">用途</th></tr>
+    <tr data-page-node-id="6XssYwF88IHeHlCfSP3Q0T"><td data-page-node-id="C4YsCw8sg9pZ8bQEuAEccp"><code data-page-node-id="qcYbBYI2a6Lcg5E8frEKTz">failureCode</code></td><td data-page-node-id="qXdR9xA3O7Z0grKntikJ7U">12 类：transport_error / validation_error / permission_denied / cwd_invalid / command_not_found / dependency_missing / resource_stale / test_failed / business_rejected / <b data-page-node-id="3A2NorkvtaNI6sjIORkV9u">side_effect_unknown</b> / evidence_missing / pending</td><td data-page-node-id="SbJe7yY4MMARXiJFdQt2Gc">告诉大模型"错在哪一类"</td></tr>
+    <tr data-page-node-id="Nb8BFk0g8xTg2FXPABJsDS"><td data-page-node-id="pFGuVoQxuMZmYeOSW6VLgc"><code data-page-node-id="feOHxMFJ637FnOFbjeKI5t">recoveryHint</code></td><td data-page-node-id="cm7JUA4yWxDEMXJpjAIzJu">5 指令：retry / repair_then_retry / replan / <b data-page-node-id="JOodsW8iFza6UN6nb0bJnz">reconcile（副作用未知，先对账再动）</b> / require_user</td><td data-page-node-id="ybeCj19tT6Emj4Ar8UDGOs">告诉大模型"下一步该怎么改"</td></tr>
+    <tr data-page-node-id="RY4EkEAGZsjlb1GjkXGl75"><td data-page-node-id="iA0TsH0nyF6dRwW485hcfV"><code data-page-node-id="rwsRO87ZhlofGmVx7O7bNI">failureIdentityHash</code></td><td data-page-node-id="M7X3xbhzkstb9fYrGbBYZC">sha256(toolName + kind + 结果前 2KB)</td><td data-page-node-id="p6ujaKJNshBpG1oJVHIoOs"><b data-page-node-id="aPcDvyJUzA9xucECi7CbhF">防重复失败</b>：同一失败指纹再现 → 状态机禁止原样重放，强制换策略</td></tr>
+    <tr data-page-node-id="vHdaIgD12JaQkHst9G2m9y"><td data-page-node-id="xxcKWBg6oQ5SU4czAdS8UV"><code data-page-node-id="KWlRB21H8CYL5w3MLCwGKd">failurePhase</code></td><td data-page-node-id="fdSyJxNwcdhUYb0SgGgFuj">preflight / startup / execution / commit / postcheck</td><td data-page-node-id="Tfj7V4AzH55QptVBSEAHWg">区分"没执行就失败"（可安全重放）与"执行后失败"</td></tr>
+  </table>
+</div>
+
+<!-- 图 6 -->
+<div class="section" data-page-node-id="hHrReK1xkAB0CubLKta6AN">
+  <h2 data-page-node-id="06obWhcbEUbyAXXlgtSrPh">图 6 · 失败回灌大模型重判别（两级） <span class="badge b-have" data-page-node-id="zgmFUz71DvYi6Rl5mN5L6e">✅ 已有代码</span> <span class="badge b-main" data-page-node-id="DkjRzqna1cPVpeQLOS8Hyq">M</span></h2>
+  <div class="desc" data-page-node-id="2pf4ZxBZAyVQtWyDNOXvhs">回答核心问题："同一个任务工具调用几次失败之后，会不会携带错误信息返回给大模型重新判别？" —— 会，且分两级发生：</div>
+  <table data-page-node-id="2Fg2wktKVWhDYDUHClduEs">
+    <tr data-page-node-id="i9aukCsM9HY4stugkms4x6"><th data-page-node-id="v7LesjQM1LRifJzGxFzmRm">级别</th><th data-page-node-id="y9MDVICyGdJzQFGpzI8TwE">触发时机</th><th data-page-node-id="ie8CTX74ZZVF4ZgAOrUDY8">回灌内容</th><th data-page-node-id="8jPFaxPQEVGTBONVET4jz3">大模型收到什么</th><th data-page-node-id="QC4S0WmxrnZvWqFzAB7ocF">代码落点</th></tr>
+    <tr data-page-node-id="doKAgbMEP6Ob5YqfIVOEH4"><td data-page-node-id="97oFiIMcpq6F9eQwhnYs1b"><b data-page-node-id="DeBQ7d2Fd7VbwfzlEWesWn">第 1 级 · turn 内即判</b></td><td data-page-node-id="Cx9iLTD7Pv9DHAYBEAEAHU">单个工具调用失败（同一执行 turn 内）</td><td data-page-node-id="FcMjMGNMLkO7GQpSVxeJVd">错误结果原文 + not-allowed 拒绝说明</td><td data-page-node-id="vJEQ0CCXrp89lBCSmBPmXb">vendored loop 把工具错误作为 tool result 喂回，模型<b data-page-node-id="olFwJuhG93TB9x3zfJwjrd">立即</b>在下一步自行调整参数/换工具（无编排层介入）</td><td data-page-node-id="7NxI27vAqwZQiByCftKkqu">openclaw agent-loop 原生行为</td></tr>
+    <tr data-page-node-id="NaNT0g9G1mUDCMePLEPdjA"><td data-page-node-id="0y3Wgk6C1Nnm4iZCWILQtf"><b data-page-node-id="RjlbiujxOJ67cgQuOzo57c">第 2 级 · 步骤重判</b>（核心机制）</td><td data-page-node-id="DQNAdlF54IgmwG0HieHT9y">步骤验证 Failed 且状态机判定可重试 → <b data-page-node-id="ucejEXlBw0q4lfDKzDEbfc">重启一个全新执行 turn</b></td><td data-page-node-id="D0xSRDaGOGpotZfCno49AW"><code data-page-node-id="ipy3AglK2WrdEdPUV3EfWG">previousFailures</code> 段（最近 3 条）：<code data-page-node-id="n6sQI84iBGBPZlssncGuNa">- {failureCode}; recovery={recoveryHint}; {失败摘要前600字}</code></td><td data-page-node-id="EkHoeMLHbxi8AhyTrAPoPK">重试提示词明示："<b data-page-node-id="Bb7lRYjpwco9BQLCzlKzDV">Do not repeat identical failed arguments. Apply the recovery hint, repair prerequisites, reacquire stale resources, or choose an allowed alternative.</b>" + lastError 纠正指令</td><td data-page-node-id="L1VmcmGgefVaFg2k9a7Tm6">taskPlanStepPrompt.ts:69-87（注入）+ 状态机调度新 turn</td></tr>
+  </table>
+  <div class="feedback" style="margin-top:10px" data-page-node-id="FK8GbTftaYlEXJuajdPART">
+    <b data-page-node-id="ikNGalkOewxOExVFNTb7pf">精确语义澄清（对照用户提问）：</b>"调用几次之后失败才回灌"的计数器是<b data-page-node-id="7A4oXAEajNWsXSFoGyAAla">步骤级 attempts vs retryPolicy.maxAttempts</b>（编译期合同里每个步骤自带，非全局固定数）。工具失败<b data-page-node-id="axqk4ywOs020A8Tn2ePKd1">当场</b>就被第 1 级回灌（模型 turn 内即改）；只有当整个步骤的验证判定 Failed，才走第 2 级——attempts 未用尽且可安全重放 → RetryStep（新 turn 带 previousFailures）；<b data-page-node-id="RHGVPxBElSNXnNXwz3rQUr">同一失败指纹重复出现</b> → 不允许原样重试，直接升级 Replan（错误信息："The same failure repeated; change strategy"）。
+  </div>
+  <div class="pill-row" data-page-node-id="aUiZGHsprM6DQ2c0HMGpwa">
+    <span class="badge b-have" data-page-node-id="19LNZi3sju65LCfzHCN82y">✅ turn 级可恢复等待：context 压缩/OpenClaw 内部重试/续写（isWaitingForRecoverableFollowup）不误杀半途 turn</span>
+  </div>
+</div>
+
+<!-- 图 7 -->
+<div class="section" data-page-node-id="ldkfDUZDoH9rg3MavVHEcG">
+  <h2 data-page-node-id="JmVK3dWcmhgbYVkZaAX4eW">图 7 · 步骤验证与状态机决策表 <span class="badge b-have" data-page-node-id="9v2BSNYPZkMe33AhjRZVe8">✅ 已有代码</span> <span class="badge b-main" data-page-node-id="d8gbBkadUkWTzjG0AeK71y">M</span></h2>
+  <div class="desc" data-page-node-id="bC5gxOEEiBfIgznao4Xrlh">证据齐了之后由确定性代码（不是模型）判定步骤命运——taskPlanController.ts:410-481 的精确分支：</div>
+  <table data-page-node-id="F1KDiMlNjG0CE6Av18Cf4X">
+    <tr data-page-node-id="aYcHoRe3DmRuE5wrDFqOC0"><th data-page-node-id="8UPpAkJokgHsNMAZGsbyll">验证结果</th><th data-page-node-id="UThIR0gTBICAYRaZRZ8zBk">后续判定（按序求值）</th><th data-page-node-id="CCskFcmcOk7KhJdZMYEdzn">状态转移</th><th data-page-node-id="ZZwiRPb29K9HcRoXBJ5JP1">说明</th></tr>
+    <tr data-page-node-id="lEoU4m67T7L4UPJvnG4GXZ"><td data-page-node-id="zmz0DEuneY0SYXpcCKDNyM"><b data-page-node-id="A96wXDPg93uqUFCxe5gm9u">Incomplete</b>（证据缺 key / unknown）</td><td data-page-node-id="YstypIay9R8L5PN9JomTC3">继续取证</td><td data-page-node-id="1Zc2vWdHspxCF8GbBvd98j">CollectEvidence（步骤保持执行中）</td><td data-page-node-id="xNhOzwujzg2hRoT79UZ95E">三态验证器：unknown 不算成功也不算失败</td></tr>
+    <tr data-page-node-id="0O1PQHupepaCFsPDN1o5b8"><td rowspan="4" data-page-node-id="jECzAscMSMBIEWo9ladq0l"><b data-page-node-id="AGoURK5dD9MYJAgkZZT79U">Failed</b></td><td data-page-node-id="uIfOQyiozWtSMbm3FLDe0G">① attempts &lt; maxAttempts <b data-page-node-id="98rcZFXGoIbDeTtXh1GO6k">∧</b> isReplaySafe <b data-page-node-id="z9mDW8Q2VIEyQWT6DQYij0">∧</b> ¬hasRepeatedFailure</td><td data-page-node-id="YBy1kIF8AUftWIqKEXPDf8"><b data-page-node-id="Z7Ppyh3bAetk32O3q5lEVa">RetryStep</b> → Ready，attempts+1，新 turn 带 previousFailures</td><td data-page-node-id="X2KBAbLmkaF506EFJA6XEO">isReplaySafe：副作用未知(SideEffectUnknown) 或不可重放 → 跳过此分支</td></tr>
+    <tr data-page-node-id="XpAm5BpmH4LAcsZBp4rIBf"><td data-page-node-id="ChTaxyXFcZGkGh8pai0QgX">② 失败指纹重复出现</td><td data-page-node-id="LEUfXoiBTi8l9cvHjXOINW">跳过① → 若 allowReplan → <b data-page-node-id="BLi5cdEavXdbyecwwAoEsU">Replan</b>（NeedsReplan）</td><td data-page-node-id="9ap4wqB285deTdGLytoUFU">lastError="change strategy instead of replaying the same call"</td></tr>
+    <tr data-page-node-id="INGZxI7yPVaeGkCD0autly"><td data-page-node-id="xe4USFaBJEFcGb301HZDHf">③ attempts 用尽 / 不可重放 → allowReplan</td><td data-page-node-id="rYvxMYDpRljtm6z2BXBM10"><b data-page-node-id="FzmqYZPtbrzn4ljsZstpcp">Replan</b>：计划回到 Replanning，规划器重写计划</td><td data-page-node-id="VyyX3JBVrUcUmu96OfKiIH">重规划继承已验证产物（见 图 8）</td></tr>
+    <tr data-page-node-id="lTmjHffv9xME2ZHhhcCGpx"><td data-page-node-id="EDfCI7EWniQ4MddRklMHCp">④ allowReplan=false</td><td data-page-node-id="sFFvNgpW9fi6FXHFIDq9dd"><b data-page-node-id="b0kd1iI4zJC038pt02YjRk">Failed</b>（步骤与计划同时终态失败）</td><td data-page-node-id="8G1aeNPjSZTY9Yf6JGeO21">terminalReason=RuntimeError</td></tr>
+    <tr data-page-node-id="X9mjpKO9HPofDAWoeBXOcs"><td data-page-node-id="1RtWYhqACGEeuxCimBT1f2"><b data-page-node-id="fUxKyzuRmAgtopFQqaMTJS">Passed</b></td><td data-page-node-id="zFxAwv8dGxHL2AZO3L800L">刷新下游 Ready → 检查全局收敛</td><td data-page-node-id="ykRHfTeCYbldM5QVCCfOEG">StepSucceeded → completion gate</td><td data-page-node-id="rFqQQF5CSkpb48wxHeLMe1">依赖该步骤的下游步骤解锁</td></tr>
+  </table>
+</div>
+
+<!-- 图 8 -->
+<div class="section" data-page-node-id="X0fKTGLPNE8YbgOQrFIpZU">
+  <h2 data-page-node-id="GICCqUucstEZaof2tnK16d">图 8 · Replan 与成功缓存 · 最终收敛 <span class="badge b-have" data-page-node-id="iwHBR0SEossyQmLPIOGBWc">✅ 已有代码</span> <span class="badge b-main" data-page-node-id="GQwvu8G1b3U6vXH5yeg89C">M</span></h2>
+  <div class="flowrow" data-page-node-id="KFj0l4trejoBnclzWGoIPq">
+    <div class="node" data-page-node-id="l3IuRl4V6Qs9PGJIUpQClb"><h4 data-page-node-id="eNaz6UIXP14ZideNuZXQoS">成功缓存（继承）</h4><div class="file" data-page-node-id="OJpizF7PhDjz9i6Gvgrhaa">compileTaskPlan · inheritCompletedDeliverables</div><div class="note" data-page-node-id="otQtG1zfCwVOzfFFTkzkLL">按 <b data-page-node-id="X7Saz4gZialoZ7fUmFTGfz">target 绝对路径</b>匹配（不看 stepId/执行者）：已验证产物在新计划中标记 Succeeded+1，<b data-page-node-id="d3GGy1EGNkQnhtE8aTXU6I">不重新派发重做</b></div></div>
+    <div class="arrow" data-page-node-id="LN1RZiYTlZnmF28NkKJbmj">→</div>
+    <div class="node" data-page-node-id="fnJ8MmKk9JitFlrpjim91o"><h4 data-page-node-id="FfbRZiF121Ag1pktcTyFpQ">Replan 循环上限</h4><div class="note" data-page-node-id="b08KqiOWA6DLkMG8cqayC9">markReplanExhausted：重规划次数耗尽 → 终态失败，不再无限循环</div></div>
+    <div class="arrow" data-page-node-id="gxgNHEYbVc4OMzw37Z6QrC">→</div>
+    <div class="node good" data-page-node-id="SSyFbI39C2nR76HYVoF1Fr"><h4 data-page-node-id="1C0zmBuQA6hXEtlcN2DUs7">completion gate</h4><div class="note" data-page-node-id="TjVJLaNpWkeDRhCMNg5yVa">所有 required 步骤 Succeeded ∧ 交付物系统校验全过（exists/size/parseable/item_count/content_coverage）∧ 全局验收 → 才输出"任务完成"；模型总结不能替代</div></div>
+  </div>
+</div>
+
+<!-- 图 9 -->
+<div class="section" data-page-node-id="794FuplgomiGMXzCripZjF">
+  <h2 data-page-node-id="Z47VRywLMbJhjnqOw2i9oN">图 9 · 本方案范围：已实现 / 待补 / 暂停总表</h2>
+  <table data-page-node-id="ltFMVLonmpg1K4JRsFUD67">
+    <tr data-page-node-id="MWvrycuu4izQRpWJ2HW6RE"><th data-page-node-id="lsCpPa0SpGVJk1pkXz5BpJ">能力</th><th data-page-node-id="zx1ZxMESJmA1OeqlInNOLH">状态</th><th data-page-node-id="ADJ5MH0spCnnAV6zG4sg3Q">代码落点</th><th data-page-node-id="0DWqH0HfDsST2UeAJSBkYu">备注</th></tr>
+    <tr data-page-node-id="tSjpIyvN9hhlZmWgDXDRlB"><td data-page-node-id="BbGzIzcd4CUFSuFRU3Xtxv">调度两路路由（inline / self-spawn，主 agent 决定）</td><td data-page-node-id="D8FEByQtMnHFMpV9raaoVx"><span class="badge b-have" data-page-node-id="hbgRr66OIngbA5yPjOlBOh">✅</span></td><td data-page-node-id="B18ps8wMOM19hUubMFNKQS">adapter 执行 turn 构造</td><td data-page-node-id="j1FO13Xm2sVdzUpbSsMqRx">编译期合同驱动；员工路由已从计划合同中排除</td></tr>
+    <tr data-page-node-id="0BI8PyMiE3YkD9a9JwLp7w"><td data-page-node-id="rWBOVmfSw7bKcnjhKrGn2Q">vendored self-spawn 准入（无 allowAgents → 只允许自身克隆）</td><td data-page-node-id="5n5GIiJylyaSUsnxWqSq5U"><span class="badge b-have" data-page-node-id="uE0jmBkIfFQ8WE2kHeaF87">✅</span></td><td data-page-node-id="CDkCDu6SZgHP3DHQiY9mOE">openclaw subagent-target-policy.ts 默认策略</td><td data-page-node-id="TWYFhBswMNgpwPr37gxE8l">DB 白名单已清空 + openclaw.json subagents 键已移除（与 sync 空白名单产物一致）</td></tr>
+    <tr data-page-node-id="gAD9aH90MxYcgz27bxgpjn"><td data-page-node-id="c3Ec9qMUgKjzgnl12ekCs7">工具双层准入 + 60 失控上限</td><td data-page-node-id="v1YGuA601NXF7BxtyXprfT"><span class="badge b-have" data-page-node-id="DJGcLxVBSsbWG1DeZKJxBd">✅</span></td><td data-page-node-id="LI7MDOc9uqbpCs7xNnKfOj">adapter toolsAllow / :10434</td><td data-page-node-id="DGbDbkb2b8GFvvrZUT9dA6">上限只覆盖父 turn</td></tr>
+    <tr data-page-node-id="cMHgE3kqPGs8xGkb4tOHRw"><td data-page-node-id="cWACvXfrnbX6egAKTqXJFS">失败诊断三元组（code/hint/hash）</td><td data-page-node-id="Wdfdseu8uIB7O1HPugrfFX"><span class="badge b-have" data-page-node-id="hgAPL676mPz5Oexbbh18B7">✅</span></td><td data-page-node-id="YtJ4uum0765Zbw3fRIH5Eh">outcomeNormalizer.ts</td><td data-page-node-id="fD3sZudn4IAvZMpfAHK4uO">回灌重判别的数据基础</td></tr>
+    <tr data-page-node-id="a7DBeQAajI7iHW2cRvf2qb"><td data-page-node-id="9p6NWLJnDRGRN6dIzKGJMB">两级失败回灌重判别</td><td data-page-node-id="wGvz0UV7zbe3I62bR3wFzL"><span class="badge b-have" data-page-node-id="3z14OaFqUdm6tNGQeB9bzY">✅</span></td><td data-page-node-id="hQ9PdM17rCsQpTisyrvmbs">turn 内原生 + taskPlanStepPrompt previousFailures</td><td data-page-node-id="JxHPUJA3haieT8iBFwCngA">用户问的核心机制，完整存在</td></tr>
+    <tr data-page-node-id="dWRUntzbNVDoxNemj3V6Do"><td data-page-node-id="c3yP5T3V59ACJ5jqT2569j">状态机 Retry/Replan/Failed 决策</td><td data-page-node-id="iTwJE20igRqkckhHu781gk"><span class="badge b-have" data-page-node-id="aM7Gy6tEiW7WT4HeILLzal">✅</span></td><td data-page-node-id="hF4EWIZawxrcXfTgI9PoyO">taskPlanController.ts:434-480</td><td data-page-node-id="9D6NIHDPOpzUXCh32WS91M">含防重复指纹与 replay-safe 门槛</td></tr>
+    <tr data-page-node-id="BkOWwAiXU62ZvYMdpv9t0x"><td data-page-node-id="qJhT4gItEqB8udMbMuoySc">成功缓存与 completion gate</td><td data-page-node-id="4Lu7Fx1s4EdDkZ99gwK1mI"><span class="badge b-have" data-page-node-id="Jdlxj0VdscLGEDOyNt7TWk">✅</span></td><td data-page-node-id="y2L9qFkEhrWpeCmB0vndnD">compiler 继承逻辑 + evaluateCompletion</td><td data-page-node-id="srdQNq9pBj0dZ4xT6VCdcw">按 target 匹配，与执行者无关</td></tr>
+    <tr data-page-node-id="DW6Sa1sKjUXCfaDAmJpEHO"><td data-page-node-id="dvDC9O96B7Mg1ixOwZzj7E">端到端实测（真实 DB 驱动 · 无员工模式）</td><td data-page-node-id="0eKd7DdmvLqiTao7GEwdgj"><span class="badge b-new" data-page-node-id="RBiqjpEH1WdPmIPy66180U">🔧</span></td><td data-page-node-id="rEB6lIZiEQyF3EUwbwA55g">taskPlanLiveDispatch.test.ts（4 用例改写）</td><td data-page-node-id="WogfCHzGJeAOl5xs2GgA7u">断言：白名单空 / 提示词字节兼容 / self-spawn 编译过 / 员工 id 被拒</td></tr>
+    <tr data-page-node-id="3queZyBCrxJTdbxcxUtdCs"><td data-page-node-id="1XU0jm5QcBEZrDZtz7GCK1">UI 实机验证（重启应用发复杂任务）</td><td data-page-node-id="Iyv1r0uJwPI7UzLUBadukP"><span class="badge b-todo" data-page-node-id="dx8e80a5kJ0WloafezvS1Q">⏳</span></td><td data-page-node-id="xAqQdPDvbQNa3vaFjwpbHj">—</td><td data-page-node-id="Ta7u7ULkcQgfz7lvdQdi3M">需人工在应用内跑一次自然任务，观察 self-spawn 派发与 retry 回灌</td></tr>
+    <tr data-page-node-id="AF4NlkcltK68Z7D5c97Bfo"><td data-page-node-id="iHwOrtkOCMNT2GKTumeCaS">数字员工派发路径（清单注入/白名单校验/vendored allowAgents）</td><td data-page-node-id="ZQmT50vh5LgBCYDuI0N5f1"><span class="badge b-park" data-page-node-id="wm34GA5MAbt3cqRHJSc68G">⏸</span></td><td data-page-node-id="SqAPHmyEV2uedRXUSTWkEh">taskPlanSubagentListing.ts / taskPlanCompiler.ts / openclaw.json</td><td data-page-node-id="OYh5rOxpOkhnPJ0UrHAQTs">代码保留休眠：空白名单下提示词不变、编译只放行 self-spawn；恢复 = 员工设置面板勾选白名单即可，无代码改动</td></tr>
+    <tr data-page-node-id="DFwJdWHHdElQJMFHJhbFls"><td data-page-node-id="6mVYiBCi13xEXA7E26TqIK">跨 workspace 产物路径归属（原 Gap 4）</td><td data-page-node-id="QYo3byRmDAHsD3U9udoXdR"><span class="badge b-park" data-page-node-id="rPHwjFjHqqRBvq5Fcec0Fm">⏸</span></td><td data-page-node-id="cg7BNoRtHqbEO4bPcnFb1H">—（员工路径暂停后本模式无此风险）</td><td data-page-node-id="F5HwpMJEjecHUFOdWT4qOn">self-spawn 继承父 cwd，产物与验证基目录天然一致；仅恢复员工路径时需处理</td></tr>
+  </table>
+  <div class="desc" style="margin-top:10px" data-page-node-id="eliW5lOGAP86nR1As2SK5H">下一步优先级建议：① UI 实机验证 self-spawn 派发 + 失败回灌重判别（应用内自然任务全链路）→ ② 方案二（LLM 兜底复核）按"输入隔离+反转检查+小模型"三点升级后挂到 content_coverage 不可枚举场景 → ③ 数字员工路径按需恢复（勾选白名单即可，代码零改动）。</div>
+</div>
+</div>
+</body>
+</html>

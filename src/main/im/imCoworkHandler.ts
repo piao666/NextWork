@@ -29,6 +29,15 @@ interface MessageAccumulator {
   turnStartedAt?: number;
   inboundMessageId?: string;
   seenMessageIds?: Set<string>;
+  /**
+   * 这一轮 Cowork 会话结束时 IM 侧**没有**人在等回复时的标记（用户不在场：定时
+   * 任务在后台跑，或在应用内对某个 IM 会话发起了轮次）。由 ensureBackgroundAccumulator
+   * 补建，handleComplete 见到它就试图把结果投回 IM。
+   *
+   * ⚠️ 见到这个标记**不等于**结果真会发出去 —— 能不能发还取决于 handleComplete 里
+   * 那道 isReminderSystemTurn 闸，以及下游 IMGatewayManager 的发送通道（对 dingtalk
+   * 是空壳）。这三处是一件事，动之前先一起读，见各自注释（2026-10-14 查证）。
+   */
   backgroundDelivery?: {
     conversationId: string;
     platform: Platform;
@@ -873,6 +882,11 @@ export class IMCoworkHandler extends EventEmitter {
     // For cron-triggered background deliveries (scheduled task executions),
     // skip the reminder guard — the assistant text IS the scheduled reminder
     // itself, not a promise to create one.
+    //
+    // 注意这里跳过的只是 formatReply 内部的**回复守卫**（imReplyGuard 的
+    // analyzeIMReply：防"嘴上说建了定时任务、实际没建"），**不是**下面 900 行附近
+    // 那道 isReminderSystemTurn —— 那道仍然生效。两处措辞相近，2026-10-14 我就是
+    // 照着这句推出"守卫已被跳过"的错误结论，别再踩。
     const replyText = accumulator.backgroundDelivery
       ? this.formatReplyRaw(messages)
       : this.formatReply(sessionId, messages);
@@ -897,6 +911,22 @@ export class IMCoworkHandler extends EventEmitter {
         console.warn('[IMCoworkHandler] cannot send async IM reminder reply', replyText);
         return;
       }
+      // ⚠️ 这道闸看起来像 bug —— NextWork 的 cron prompt 是中文自然语言
+      //（"提醒用户今天是周几…"），而 isReminderSystemTurn 只认三种形态（英文
+      //  "A scheduled reminder has been triggered…"、"System: [..] ⏰"、"⏰" 开头），
+      // 于是后台轮次恒被跳过，只留一行 log。**但它必须留着**，2026-10-14 查证如下：
+      //
+      //  1) 它是**防重复投递**的闸。IM 会话的结果本来就由引擎侧渠道直接投递，
+      //     这条客户端路径是与引擎并行的影子。实证：2026-10-12 17:30 引擎 cron
+      //     投递成功（[ChannelSync] synced IM conversation after cron delivery）的
+      //     同一次，这里也 complete 了一次并被本闸拦下 —— 拆掉 = 同一条发两遍。
+      //  2) 而且拆了也发不出去：下游 this.sendAsyncReply → IMGatewayManager
+      //     .sendConversationReply → sendNotificationWithMedia 对 dingtalk 是空壳
+      //     （只 return true 假成功，见该函数注释）。
+      //
+      // 要让"定时任务失败后补投钉钉"，正路不是这条，而是错误条上的「重新运行该任务」
+      //（ScheduledTaskIpc.RunManually → cronJobService.runJob），由引擎按
+      // delivery.mode 重投、运行历史也记（见 coworkActiveError.ts 的 cronJobId）。
       if (!isReminderSystemTurn(messages)) {
         console.log('[IMCoworkHandler] not a reminder system turn, skipping async reply');
         return;

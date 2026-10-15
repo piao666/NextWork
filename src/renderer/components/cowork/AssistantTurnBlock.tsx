@@ -67,6 +67,7 @@ import {
   hasText,
   isContextCompactionMessage,
   isDuplicateGeneratedVideoAssistantMessage,
+  shouldHideContextCompactionMessage,
   type ToolGroupItem,
 } from './messageDisplayUtils';
 import RuntimeActivityTimeline from './RuntimeActivityTimeline';
@@ -921,6 +922,10 @@ const AssistantTurnBlock: React.FC<{
     // 既不出错误卡片（含技术详情），也不退化成普通系统气泡。这轮的用户可见结果
     // 就是那条最终回复。
     if (supersededErrorIds.has(message.id)) return null;
+    // 「上下文压缩未完成」这条内部分隔线整条不展示（判据与理由见
+    // shouldHideContextCompactionMessage）：压缩成没成是引擎的事，用户手里没有动作可做，
+    // 2026-10-15 用户口径「这块其他的报错不要展示」。
+    if (shouldHideContextCompactionMessage(message)) return null;
     // 本轮的报错走整组收敛的判词与详情源，与输入框上方的 warning 条同源
     //（`turnErrorDisplay` 与 `resolveActiveCoworkError` 共用一套判据）。
     const groupError = turnErrorDisplay && isCoworkErrorBearingMessage(message)

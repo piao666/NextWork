@@ -219,10 +219,17 @@ const restoreCurrentAgentDefaultSkills = (): void => {
  *   - `ok=false`：这次调用压根没走通（没有 API、引擎报错、超时）。卡片该留着，
  *     用户还能改选「新建对话」。
  *   - `ok=true, compacted=false`：**Noop** —— 引擎跑完了，但没腾出空间。
+ *   - `reason`：引擎给的**没压成的原因**（`sessions.compact` 的 `result.reason`）。
+ *     2026-10-15 新增。原先这一支不管什么原因都算进上面那条 Noop，界面统一说
+ *     「当前上下文无需压缩」——其中 `no sessionId`（引擎里根本没有这个会话，
+ *     刚换绑出来的新会话就是这种）**说反了**：它不是「无需压缩」，是「找不到会话」。
+ *     带上 reason 才分得开，也才谈得上按原因分流（见 CoworkSessionDetail 的
+ *     handleCompactAndContinue：`no sessionId` 直接跳过压缩接着发）。
  */
 export type ManualContextCompactionOutcome = {
   ok: boolean;
   compacted: boolean;
+  reason?: string;
 };
 
 class CoworkService {
@@ -1218,32 +1225,48 @@ class CoworkService {
     try {
       const result = await cowork.compactContext(sessionId);
       if (result.success) {
-        console.log(`[CoworkService] manual context compaction completed for session ${sessionId}, compacted=${result.compacted === true}.`);
+        const reason = typeof result.reason === 'string' && result.reason.trim()
+          ? result.reason.trim()
+          : undefined;
+        console.log(`[CoworkService] manual context compaction completed for session ${sessionId}, compacted=${result.compacted === true}, reason=${reason ?? 'none'}.`);
         if (result.usage) {
           this.handleContextUsageUpdate(result.usage, false);
         } else {
           await this.refreshContextUsage(sessionId);
         }
-        store.dispatch(addMessage({
-          sessionId,
-          message: {
-            id: `context-compaction-manual-${sessionId}-${Date.now()}`,
-            type: 'system',
-            content: result.compacted
-              ? i18nService.t('coworkContextManualCompacted')
-              : i18nService.t('coworkContextManualCompactNoop'),
-            timestamp: Date.now(),
-            metadata: {
-              kind: CoworkSystemMessageKind.ContextCompaction,
-              mode: ContextCompactionMode.Manual,
-              status: result.compacted
-                ? ContextCompactionStatus.Completed
-                : ContextCompactionStatus.Failed,
-              compacted: result.compacted === true,
+        // 只有**真的压成了**才往对话里写一条。
+        //
+        // 原先 `compacted=false` 也写「当前上下文无需压缩」，2026-10-15 用户要求不要
+        // 再展示它 —— 那句话把两种完全不同的情形说成了一句：① 真 Noop（引擎跑完了、
+        // 确实没有可压的）；② 引擎压根不认识这个会话（`reason=no sessionId`，刚换绑
+        // 出来的新会话一次都还没跑过）。后者说「无需压缩」是错的，用户点「继续」时
+        // 看到它只会更困惑（当天现场：换绑到 63742b5c 后点继续，日志正是
+        // `compacted=false, reason=no sessionId`）。
+        //
+        // 不写这条消息的代价是：尾部那条错误不再被它挤掉，卡片会留着 —— 那正是想要的
+        //（用户还能改选「新建对话」，见 CoworkSessionDetail 里 handleCompactAndContinue
+        // 上方那段注释）。而 `no sessionId` 那支现在根本走不到这里，调用方会直接跳过
+        // 压缩接着发。
+        if (result.compacted) {
+          store.dispatch(addMessage({
+            sessionId,
+            message: {
+              id: `context-compaction-manual-${sessionId}-${Date.now()}`,
+              type: 'system',
+              content: i18nService.t('coworkContextManualCompacted'),
+              timestamp: Date.now(),
+              metadata: {
+                kind: CoworkSystemMessageKind.ContextCompaction,
+                mode: ContextCompactionMode.Manual,
+                status: ContextCompactionStatus.Completed,
+                compacted: true,
+              },
             },
-          },
-        }));
-        return { ok: true, compacted: result.compacted === true };
+          }));
+        } else {
+          console.log(`[CoworkService] manual context compaction was a no-op for session ${sessionId}, reason=${reason ?? 'none'}; not surfacing a system message.`);
+        }
+        return { ok: true, compacted: result.compacted === true, ...(reason ? { reason } : {}) };
       }
       console.warn(`[CoworkService] manual context compaction failed for session ${sessionId}: ${result.error ?? 'Unknown error'}`);
       if (result.error) {
@@ -2382,6 +2405,42 @@ class CoworkService {
    */
   async startHandoffSession(sessionId: string): Promise<CoworkSession | null> {
     const result = await this.forkSession({ sessionId, handoff: true });
+    if (!result.session) return null;
+    await this.loadSession(result.session.id);
+    return result.session;
+  }
+
+  /**
+   * 交接一个新会话，并**把定时任务的归属一起换过去**（上下文写满卡片的
+   * 「新建对话」在定时任务会话里走这条）。
+   *
+   * 相比 startHandoffSession，主进程在这个标志下多做两件事，都在 fork 那一个同步
+   * 回合里（见 main.ts 的 ForkSession handler）：
+   *   1. **先停掉源会话在引擎侧的运行**（`stopSessionForScheduledTaskHandoff`）——
+   *      换绑只改「以后往哪写」，拦不住一个已经启动的 run（引擎的 run 创建时就把
+   *      sessionKey 绑死了）。超限时刻源会话常恰好有一轮在跑：引擎报错后会在同一个
+   *      sessionKey 上自己重试（先自动压缩、再续跑），本地却早已是终态。不停的话
+   *      那一轮跑完仍落回源会话 —— 2026-10-15 用户实证：「说了新建继续执行，结果
+   *      老的也执行了一次」。
+   *   2. 把任务的三层绑定换到新会话上（内存 `cron:<jobId>` 缓存 +
+   *      `scheduled_task_id` 列 + 引擎的 sessionIdBySessionKey）。不换的话，用户
+   *      明明开了新对话，任务下一次运行还是落回那个已经装不下的旧会话
+   *     （2026-10-14 用户报的 bug 3）。
+   *
+   * 旧会话保留为普通历史（用户拍板），主进程顺手把它标题的 `[定时] ` 前缀摘掉，
+   * 并给它补一句「任务已转到新对话」的收尾（调用方写，见 handleOutputLimitNewChat）。
+   * 源会话不是定时任务会话时这个标志没有副作用 —— 主进程只在它确实挂着
+   * scheduledTaskId 时才动手。
+   *
+   * 返回 null 表示没建成（源会话仍在跑、IPC 不可用、fork 被拒）—— 调用方据此决定
+   * 要不要保住那张卡片让用户稍后重试；forkSession 内部已经 toast 过了。
+   */
+  async startScheduledTaskHandoff(sessionId: string): Promise<CoworkSession | null> {
+    const result = await this.forkSession({
+      sessionId,
+      handoff: true,
+      rebindScheduledTask: true,
+    });
     if (!result.session) return null;
     await this.loadSession(result.session.id);
     return result.session;

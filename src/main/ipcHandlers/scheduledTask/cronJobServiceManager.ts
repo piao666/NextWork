@@ -14,11 +14,14 @@ export interface CronJobServiceDeps {
     getGatewayClient: () => GatewayClientLike | null;
     ensureReady: () => Promise<void>;
   } | null;
-  /** Auto-retry hook for model-unavailable run failures; mirrors the manual
-   *  retry (refresh model catalog + config sync, then re-run the job). */
+  /** Auto-retry hook for run failures a model switch can rescue; mirrors the manual
+   *  retry (refresh model catalog + config sync, then re-run the job). `reason`
+   *  tells the host which shape it is — `context-overflow` must skip the
+   *  retry-current branch and switch models outright (2026-10-15). */
   onModelUnavailableFailure?: (info: {
     jobId: string;
     modelRef: string;
+    reason?: 'model-unavailable' | 'context-overflow';
   }) => Promise<boolean>;
   /** Pre-run model check hook; runs shortly BEFORE a job's next scheduled run so
    *  an unavailable model is switched to a usable one before the run can fail. */

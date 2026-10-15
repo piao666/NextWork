@@ -392,6 +392,19 @@ async function scheduleMacPostQuitInstall(options: {
   const replaceCommand = buildMacReplaceCommand(options.sourceApp, options.targetApp, options.cleanupApps);
   const appleScript = `do shell script ${JSON.stringify(replaceCommand)} with administrator privileges`;
 
+  // macOS 把每个 app 的图标位图缓存进 Dock 自己的文件：
+  // DARWIN_USER_CACHE_DIR/com.apple.dock.iconcache。DARWIN_USER_CACHE_DIR 就是
+  // /private/var/folders/<xx>/<yyy>/ 下与 "T" 同级的 "C" 目录，而 app.getPath('temp')
+  // 正是 "T"，所以同级推导即可，不必去扫目录树。
+  //
+  // 为什么非清不可：替换 bundle 之后这条缓存仍是旧的，Dock 会把 app 画成一块空白
+  // 白色占位；而 Finder 和 NSWorkspace 都能正常解析出图标 —— 现场看起来完全像
+  // 「打包把图标弄丢了」，会把人耗在 icns / Info.plist / LaunchServices 上。
+  // 另外 `killall Dock` 单独不管用：缓存文件不随 Dock 进程退出而重建，必须先删文件。
+  // 2026-10-14 线上更新后 Dock 图标变白即此因。
+  const darwinUserCacheDir = path.join(path.dirname(app.getPath('temp')), 'C');
+  const dockIconCachePath = path.join(darwinUserCacheDir, 'com.apple.dock.iconcache');
+
   const script = [
     '#!/bin/sh',
     'set +e',
@@ -445,6 +458,14 @@ async function scheduleMacPostQuitInstall(options: {
     'sleep 2',
     'hdiutil detach "$MOUNT_POINT" -force >> "$LOG" 2>&1',
     'rm -f "$DMG_PATH" >> "$LOG" 2>&1',
+    // Bumping the bundle while leaving Dock's cached icon bitmap in place makes
+    // the new app show up as a blank white placeholder. Drop the cache file and
+    // restart the Dock before relaunching so the fresh icon gets picked up.
+    `DOCK_ICON_CACHE=${shellEscape(dockIconCachePath)}`,
+    'log "clearing Dock icon cache: $DOCK_ICON_CACHE"',
+    'rm -f "$DOCK_ICON_CACHE" >> "$LOG" 2>&1',
+    'killall Dock >> "$LOG" 2>&1',
+    'sleep 1',
     'RELAUNCH_EXECUTABLE="$TARGET_APP/Contents/MacOS/$TARGET_EXECUTABLE"',
     'log "relaunching app executable: $RELAUNCH_EXECUTABLE"',
     '"$RELAUNCH_EXECUTABLE" >> "$LOG" 2>&1 &',

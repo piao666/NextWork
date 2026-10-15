@@ -1698,7 +1698,29 @@ class AuthService {
           deptId: String(deptId),
           enterpriseId: deptId,
         };
-        
+
+        // 保存 token 到 sqliteStore。
+        //
+        // ⚠️ 必须早于下面的 saveNewapiConfig，不能像以前那样放在函数末尾。
+        // saveNewapiConfig 会写 sqlite 的 `newapi_config`，主进程据此触发一次
+        // syncOpenClawConfig（main.ts 的 store:set handler）；而引擎侧
+        // `models.providers["lobsterai-server"].apiKey` 正是从 auth_tokens /
+        // newapi_config 解析出来的（claudeSettings.ts 的 tryLobsteraiServerFallback，
+        // 第一道门槛就是 `if (!tokens?.accessToken) return null`）。顺序反了的话，
+        // 这次 sync 在凭证落地之前跑，会判定「无可用模型」而落到 writeMinimalConfig
+        // —— 它**刻意不保留 models 段**（openclawConfigSync.ts:5224 的注释），
+        // 引擎侧 providers 被整段抹掉；随后引擎一重启就报
+        // `No API key found for provider "lobsterai-server"`。
+        // 2026-10-14 现场：16:48:00 登出 → 16:48:09 本函数确认企业（sync 读到
+        // hasTokens:false，日志原样）→ 16:48:09.32 才写 auth_tokens（此后无任何
+        // sync）→ 16:48:10 引擎重启 → 16:48:30 用户发消息即失败。
+        // 另外三条登录路径（smsLogin / smsLoginMultiEnterprise 直登 / 单企业）
+        // 都是先写 auth_tokens 再 saveNewapiConfig，这里对齐它们。
+        await window.electron.store.set('auth_tokens', {
+          accessToken: user.token,
+          refreshToken: user.refreshToken,
+        });
+
         // 获取企业余额
         const balanceResult = await this.getEnterpriseBalance(deptId, data.data.accessToken);
         if (balanceResult.success && balanceResult.balance !== undefined) {
@@ -1729,13 +1751,8 @@ class AuthService {
         
         // 注意：此处返回的 user 对象会在 LoginView 中补充完整信息后再保存
         // 所以这里不立即保存到 config，而是返回给调用方
-        
-        // 保存 token 到 sqliteStore
-        await window.electron.store.set('auth_tokens', {
-          accessToken: user.token,
-          refreshToken: user.refreshToken,
-        });
-        
+        //（auth_tokens 已在上面写入，见那段注释说明为什么必须早于 saveNewapiConfig）
+
         return {
           success: true,
           message: '登录成功',

@@ -13,6 +13,7 @@ vi.mock('./openclawLocalExtensions', () => ({
   listLocalOpenClawExtensionIds: () => [],
   ensureThirdPartyPluginPeerLinks: () => [],
   healThirdPartyPluginSdkSubpaths: () => [],
+  healBrokenThirdPartyExtensionDirs: () => [],
 }));
 
 import { OpenClawEngineManager, type OpenClawEngineStatus } from './openclawEngineManager';

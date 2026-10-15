@@ -154,6 +154,26 @@ export class CoworkEngineRouter extends EventEmitter implements CoworkRuntime {
     this.clearRequestEngineBySession(sessionId);
   }
 
+  /**
+   * 交接换绑专用（超限卡片「新建对话」）—— 见 CoworkRuntime 上的同名声明。
+   *
+   * 与 stopSession 的差别只在「本地已经没有活跃 turn、引擎那一轮却还在跑」时也按
+   * sessionKey 停：换绑只改「以后往哪写」，拦不住一个已经启动的 run，那一轮跑完会把
+   * 结果又落回源会话（2026-10-15 用户实证：点了「新建对话」，老的又执行了一次）。
+   */
+  stopSessionForScheduledTaskHandoff(sessionId: string): void {
+    const handoff = this.runtime.stopSessionForScheduledTaskHandoff;
+    if (typeof handoff === 'function') {
+      handoff.call(this.runtime, sessionId);
+    } else {
+      // 运行时没实现这条时退回通用停止 —— 交接路径不该整个失效，至多是停不掉上面那种
+      // 「本地已结算、引擎还在跑」的轮次。
+      this.runtime.stopSession(sessionId);
+    }
+    this.sessionEngine.delete(sessionId);
+    this.clearRequestEngineBySession(sessionId);
+  }
+
   stopAllSessions(): void {
     this.runtime.stopAllSessions();
     this.sessionEngine.clear();

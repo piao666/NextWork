@@ -45,6 +45,13 @@ type QuestionItem = {
   options: QuestionOption[];
   multiSelect?: boolean;
   isOther?: boolean;
+  /**
+   * 允许空答案：本题不参与「每题必答」的本地自查，跳过即视为交卷。
+   *
+   * 只有**调用方自己合成**的提问才该用它（如超限卡片那张单题二选一），
+   * 引擎下达的提问一律必答 —— 引擎侧 validateAnswers 也是每题必查。
+   */
+  optional?: boolean;
   isSecret?: boolean;
   secretStore?: {
     name: string;
@@ -127,6 +134,7 @@ export const parseQuestionItems = (
         options,
         multiSelect: Boolean(record.multiSelect),
         isOther: typeof record.isOther === 'boolean' ? record.isOther : undefined,
+        optional: record.optional === true,
         isSecret: record.isSecret === true,
         secretStore: record.secretStore && typeof record.secretStore === 'object'
           && typeof (record.secretStore as Record<string, unknown>).name === 'string'
@@ -226,8 +234,18 @@ const CoworkQuestionWizard: React.FC<CoworkQuestionWizardProps> = ({
       .filter(Boolean);
   };
 
+  /**
+   * 这一题算不算答过。
+   *
+   * `optional` 的题恒算答过：它没有「必答」约束，空答案本身就是一次有效选择，
+   * 由调用方按默认出路处置（超限卡片就是如此，见 outputLimitPrompt 的
+   * resolveOutputLimitChoice）。不放行的话，「跳过」在最后一题会掉进下面的本地
+   * 自查，换来一句「还有题目未作答，请作答后再提交」—— 而用户点「跳过」的意思
+   * 恰恰是「你按默认来」（2026-10-15 用户报障：点跳过只回了句报错，任务没发出去）。
+   */
   const hasAnswer = (index: number): boolean => {
     const question = questions[index];
+    if (question?.optional) return true;
     return Boolean(answers[getAnswerKey(question)]?.trim()) || Boolean(otherInputs[index]?.trim());
   };
 

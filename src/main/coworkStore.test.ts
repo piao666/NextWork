@@ -303,6 +303,116 @@ test('scheduled task sessions preserve their task id in session details and list
   expect(store.getSessionIdByScheduledTaskId('job-daily-summary', 'other-agent')).toBeNull();
 });
 
+const sessionParentId = (id: string): string | null => {
+  const row = db
+    .prepare('SELECT parent_session_id AS parent FROM cowork_sessions WHERE id = ?')
+    .get(id) as { parent: string | null } | undefined;
+  return row?.parent ?? null;
+};
+
+/**
+ * 2026-10-14 用户报的 bug 3：超限卡片上选了「新建对话」，任务下一次运行却还是落回
+ * 那个已经装不下的旧会话 —— 因为 fork 出来的会话 parent 非空、scheduled_task_id
+ * 为空，`getSessionIdByScheduledTaskId`（要求 parent IS NULL）根本不认它。
+ */
+test('rebindScheduledTaskSession 把任务归属换到新会话，并把它提升为顶层会话', () => {
+  const source = store.createSession(
+    '[定时] 娱乐新闻',
+    '/tmp',
+    '',
+    'local',
+    [],
+    'main',
+    '',
+    { scheduledTaskId: 'job-ent' },
+  );
+  const forked = store.forkSession({
+    sourceSessionId: source.id,
+    forkMode: CoworkForkMode.CapsuleOnly,
+  });
+
+  // fork 出来的形状：parent 指向源会话、没有任务绑定 —— 换绑前它不算任务的会话。
+  expect(sessionParentId(forked.id)).toBe(source.id);
+  expect(forked.scheduledTaskId).toBeNull();
+  expect(store.getSessionIdByScheduledTaskId('job-ent', 'main')).toBe(source.id);
+
+  const previousSessionId = store.rebindScheduledTaskSession({
+    scheduledTaskId: 'job-ent',
+    agentId: 'main',
+    newSessionId: forked.id,
+  });
+
+  expect(previousSessionId).toBe(source.id);
+  expect(store.getSessionIdByScheduledTaskId('job-ent', 'main')).toBe(forked.id);
+  // **必须提升**（清 parent_session_id）：重启后内存缓存转冷，解析只能走这条 SQL，
+  // 没清的话它查不到新会话，会再建一个 `[定时]` 壳 —— 正是这个 bug。
+  expect(sessionParentId(forked.id)).toBeNull();
+  // 旧会话**保留**（用户拍板：留作普通历史），只是不再挂这个任务。
+  expect(store.getSession(source.id)).not.toBeNull();
+  expect(store.getSession(source.id)?.scheduledTaskId ?? null).toBeNull();
+});
+
+test('再次换绑会把上一次接任的会话一并摘掉绑定', () => {
+  const source = store.createSession(
+    '[定时] 娱乐新闻',
+    '/tmp',
+    '',
+    'local',
+    [],
+    'main',
+    '',
+    { scheduledTaskId: 'job-ent' },
+  );
+  const first = store.forkSession({
+    sourceSessionId: source.id,
+    forkMode: CoworkForkMode.CapsuleOnly,
+  });
+  store.rebindScheduledTaskSession({
+    scheduledTaskId: 'job-ent',
+    agentId: 'main',
+    newSessionId: first.id,
+  });
+
+  // 用户又点了一次「新建对话」：第二次的源会话就是第一次接任的那个。
+  const second = store.forkSession({
+    sourceSessionId: first.id,
+    forkMode: CoworkForkMode.CapsuleOnly,
+  });
+  const previousSessionId = store.rebindScheduledTaskSession({
+    scheduledTaskId: 'job-ent',
+    agentId: 'main',
+    newSessionId: second.id,
+  });
+
+  expect(previousSessionId).toBe(first.id);
+  expect(store.getSessionIdByScheduledTaskId('job-ent', 'main')).toBe(second.id);
+  // 第一次接任的那个已经被摘掉：留着它，缓存转冷时仍可能被解析回来。
+  expect(store.getSession(first.id)?.scheduledTaskId ?? null).toBeNull();
+  expect(store.listSessionIdsByScheduledTaskId('job-ent', 'main')).toEqual([second.id]);
+});
+
+test('换绑到同一条会话时不改动任何东西', () => {
+  const source = store.createSession(
+    '[定时] 娱乐新闻',
+    '/tmp',
+    '',
+    'local',
+    [],
+    'main',
+    '',
+    { scheduledTaskId: 'job-ent' },
+  );
+
+  const previousSessionId = store.rebindScheduledTaskSession({
+    scheduledTaskId: 'job-ent',
+    agentId: 'main',
+    newSessionId: source.id,
+  });
+
+  expect(previousSessionId).toBe(source.id);
+  expect(store.getSessionIdByScheduledTaskId('job-ent', 'main')).toBe(source.id);
+});
+
 test('list and search session summaries include IM platform from mappings', () => {
   insertSession('weixin-session', 'main', '[微信] group:o9cq', 2_000);
   insertSession('regular-session', 'main', '[微信] user-written title', 1_000);
@@ -559,7 +669,7 @@ test('forkSession in capsule-only mode carries the capsule but no history', () =
 
   // 历史与压缩桥一律不带：新任务只有胶囊。
   expect(forked.messages).toHaveLength(0);
-  expect(forked.title).toBe('Week-long task（续）');
+  expect(forked.title).toBe('Week-long task（续1）');
   expect(forked.forkMode).toBe(CoworkForkMode.CapsuleOnly);
 
   // 精华随胶囊过去，且 lastCompactedAt 保留 —— 新任务首轮注入胶囊的放行依据。
@@ -567,6 +677,43 @@ test('forkSession in capsule-only mode carries the capsule but no history', () =
   expect(capsule?.currentObjective).toBe('Finish the week-long migration.');
   expect(capsule?.lastCompactedAt).toBe(3000);
   expect(capsule?.lastSource).toBe(ContinuityCapsuleSource.Fork);
+});
+
+test('续接会话的标题按编号递增，不再叠加「（续）」', () => {
+  // 2026-10-15 用户报障：超限卡片上连点两次「新建对话」，侧边栏长出「科技早报（续）（续）」。
+  const source = store.createSession('科技早报', '/tmp');
+
+  const first = store.forkSession({
+    sourceSessionId: source.id,
+    forkMode: CoworkForkMode.CapsuleOnly,
+  });
+  expect(first.title).toBe('科技早报（续1）');
+
+  const second = store.forkSession({
+    sourceSessionId: first.id,
+    forkMode: CoworkForkMode.CapsuleOnly,
+  });
+  expect(second.title).toBe('科技早报（续2）');
+
+  const third = store.forkSession({
+    sourceSessionId: second.id,
+    forkMode: CoworkForkMode.CapsuleOnly,
+  });
+  expect(third.title).toBe('科技早报（续3）');
+});
+
+test('旧版「（续）」累积出来的脏标题会被剥掉再编号', () => {
+  // 老库里现存两种形态：单层「（续）」（旧版第一次续接写的）与多层「（续）（续）」。
+  // 从它们再 fork 时必须收敛，否则编号会跟着脏标题一起变长。
+  const single = store.createSession('竞品雷达（续）', '/tmp');
+  expect(
+    store.forkSession({ sourceSessionId: single.id, forkMode: CoworkForkMode.CapsuleOnly }).title,
+  ).toBe('竞品雷达（续2）');
+
+  const multi = store.createSession('竞品雷达（续）（续）', '/tmp');
+  expect(
+    store.forkSession({ sourceSessionId: multi.id, forkMode: CoworkForkMode.CapsuleOnly }).title,
+  ).toBe('竞品雷达（续2）');
 });
 
 test('main agent lists legacy sessions with null agent id', () => {

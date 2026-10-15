@@ -113,10 +113,17 @@ export interface ActiveCoworkError {
    * 这个是引擎原文里的自主判词），出路也不同 —— 它比 `outputLimitNoSpace` 更靠后
    * 一步：那边是「还没试过整理」，这边是「整理已经失败过一次」。
    *
-   * 这个字段现在只喂给 resolveOutputLimitPromptMode（→ 提问卡片的 `compactionFailed`
-   * 形态），与那两个字段一样**不走错误条**：三者回答的是同一个问题
-   *（「这段对话装不下了，怎么办」），2026-10-10 用户拍板这类属于「上下文交互提醒」
-   * 而不是报错，统一在输入框槽位问一句。判据见 isContextOverflowMessage。
+   * ⚠️ 2026-10-15 当天摘过又装回：摘的时候记的理由是用户那句「这块上下文压缩失败，
+   * 重试，如果还是失败按照普通报错显示懂么？不然人家不理解」，**当天用户澄清那句话
+   * 被读反了** ——「要弹……这块本身是跟 agent 进行的交互功能，进行拆分用的。我是说
+   * 对话过程中的上下文压缩失败的报错**要处理**懂么」。所以它照旧喂给
+   * resolveOutputLimitPromptMode 的 `compactionFailed` 形态，与其他两种同款。
+   *
+   * 它同时被下面 `hasNamedCause` 当作「这一轮有结构化原因」的判据之一。
+   *
+   * 历史（2026-10-10 拍板）：原先它只喂给提问卡片的 `compactionFailed` 形态，与那两个
+   * 字段一样**不走错误条** ——「这段对话装不下了，怎么办」被归成「上下文交互提醒」而不是
+   * 报错，统一在输入框槽位问一句。判据见 isContextOverflowMessage。
    */
   contextOverflow: boolean;
   /**
@@ -282,17 +289,42 @@ const messageErrorText = (message: CoworkMessage): string => {
  * 引擎英文原文，只扫前两位会一条都命不中，白改。所以两处都给。反过来，中文文案过一遍
  * 专属表没有副作用：那几条正则只认英文形态，`classifyErrorKey` 对中文也返回 null。
  */
-const messageRawErrorTexts = (message: CoworkMessage): string[] => {
+const messageRawErrorTexts = (
+  message: CoworkMessage,
+  options: { includeContent?: boolean } = {},
+): string[] => {
   const detail = parseCoworkErrorDetail(message.metadata?.errorDetail);
-  return [
+  const texts = [
     detail?.rawErrorMessage,
     detail?.rawErrorPreview,
     detail?.providerErrorMessagePreview,
     detail?.providerErrorType,
     typeof message.metadata?.error === 'string' ? message.metadata.error : undefined,
-    message.content,
-  ].filter((text): text is string => hasText(text));
+  ];
+  // content 位默认**不扫** —— 它大多不是引擎的话，谁有资格扫见 canScanMessageContent。
+  if (options.includeContent) texts.push(message.content);
+  return texts.filter((text): text is string => hasText(text));
 };
+
+/**
+ * 这条消息的 `content` 位能不能当引擎原文扫。
+ *
+ * 只有**引擎失败兜底 assistant 消息**算 —— 那种消息的 content 就是引擎原话
+ *（`Context overflow: this conversation is too large for the model.` 等模板，见
+ * coworkErrorDisplay 的 ENGINE_ASSISTANT_FALLBACK_TEMPLATES）。其余一律不算：
+ *   - system 消息的 content 是我们自己写的中文 displayMessage（「模型请求失败，请重试。」），
+ *     拿它过一次分类表等于自己认自己；
+ *   - **模型自己的可见回复**更不能扫。2026-10-14 现场：定时任务读了
+ *     `daily-trending/SKILL.md`，文档正文里就有 "To avoid context overflow, fetch in
+ *     batches with character limits!"，模型复述一句就把整组判成上下文溢出，卡片弹出
+ *     「这次对话已经装不下了」；而引擎那一侧对同一会话 `sessions.compact` 回的是 Noop
+ *     （「当前上下文无需压缩」，引擎日志 `route=fits estimatedPromptTokens=39340
+ *     overflowTokens=0`）。全库 7482 条消息命中 ContextOverflow 正则的只有 5 条，
+ *     其中 4 条就是这份技能文档的正文。
+ */
+const canScanMessageContent = (message: CoworkMessage): boolean => (
+  isEngineFailureFallbackMessage(message)
+);
 
 /**
  * 这条消息命中定时任务专属报错表吗（命中则给出 i18n key）。
@@ -301,7 +333,9 @@ const messageRawErrorTexts = (message: CoworkMessage): string[] => {
  * 「只有定时任务这条链路才会产生」的形态（见 scheduledTasks/utils 的说明）。
  */
 const resolveScheduledTaskOwnErrorKey = (message: CoworkMessage): string | null => {
-  for (const text of messageRawErrorTexts(message)) {
+  for (const text of messageRawErrorTexts(message, {
+    includeContent: canScanMessageContent(message),
+  })) {
     const key = resolveScheduledTaskOnlyErrorKey(text);
     if (key) return key;
   }
@@ -311,24 +345,31 @@ const resolveScheduledTaskOwnErrorKey = (message: CoworkMessage): string | null 
 /**
  * 这一轮是不是被**上下文溢出**顶掉的（引擎的自动整理没能腾出空间）。
  *
- * 判据是引擎原文，两种形态都落在 `CoworkErrorI18nKey.ContextOverflow` 上（规则见
- * common/coworkErrorClassify.ts，2026-10-12 诊断包 698a3a45 补）：
+ * 判据一（优先）：主进程落库的 `metadata.errorKey` —— 与
+ * `isOutputLimitNoSpaceMessage` 同一条纪律：文案会漂移、key 不会。
+ *
+ * 判据二（历史消息）：引擎原文，两种形态都落在 `CoworkErrorI18nKey.ContextOverflow`
+ * 上（规则见 common/coworkErrorClassify.ts，2026-10-12 诊断包 698a3a45 补）：
  *   - `⚠️ Auto-compaction could not recover this turn. …`（chat.error 终态）
  *   - `Auto-compaction failed (Context overflow: prompt too large for the model (precheck).)`
  *     （引擎 stderr 那条）
+ * 这条错误的原文同时落在 errorDetail 与 metadata.error 两处，所以两个位都扫 ——
+ * 只认 `errorDetail.rawErrorMessage` 等于把覆盖面砍掉一半。中文判词过一遍分类表
+ * 没有副作用：ERROR_RULES 认的全是英文形态，对中文返回 null。
  *
- * 用 `messageRawErrorTexts` 全扫而不是只认 `errorDetail.rawErrorMessage`：这条错误的
- * 原文同时落在 errorDetail 与 metadata.error 两处，只认一处等于把覆盖面砍掉一半。让
- * 中文判词也过一遍分类表没有副作用 —— ERROR_RULES 认的全是英文形态，对中文返回 null。
+ * ⚠️ **`content` 位要卡资格**（`canScanMessageContent`）：从前是六个位全扫，于是
+ * 模型复述一句技能文档里的 "context overflow" 就能把这组判成溢出 —— 2026-10-14
+ * 现场见 canScanMessageContent 的注释。只有引擎失败兜底 assistant 消息的正文
+ * 才算引擎原文。
  *
  * 放在这个位置（`messageRawErrorTexts` 之后、`#resolveActiveCoworkError` 之前）是因为
  * 它依赖前者，而上面那两个 outputLimit 判据只认结构化的 stopReason，不依赖原文。
  */
-const isContextOverflowMessage = (message: CoworkMessage): boolean => (
-  messageRawErrorTexts(message).some(
-    text => classifyErrorKey(text) === CoworkErrorI18nKey.ContextOverflow,
-  )
-);
+const isContextOverflowMessage = (message: CoworkMessage): boolean => {
+  if (message.metadata?.errorKey === CoworkErrorI18nKey.ContextOverflow) return true;
+  return messageRawErrorTexts(message, { includeContent: canScanMessageContent(message) })
+    .some(text => classifyErrorKey(text) === CoworkErrorI18nKey.ContextOverflow);
+};
 
 /**
  * 一组错误里由谁定标题。

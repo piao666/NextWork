@@ -194,8 +194,10 @@ import {
 } from './messageDisplayUtils';
 import {
   buildOutputLimitPermission,
+  buildScheduledTaskTurnOutputLimitError,
   resolveOutputLimitChoice,
   resolveOutputLimitPromptMode,
+  silenceCronOverflowPrompt,
 } from './outputLimitPrompt';
 import { isPdfFilePath, renderPdfPagesForVision } from './pdfVisionRender';
 import PlanConfirmationCard from './PlanConfirmationCard';
@@ -232,6 +234,14 @@ interface CoworkSessionDetailProps {
     collaborationMode?: CoworkCollaborationModeType,
     capabilitySelectionOverride?: CoworkCapabilitySelectionOverride,
     skillPlacements?: CoworkSkillPlacement[],
+    /**
+     * 这一轮打在哪个会话上。省略 = 当前视图那个。
+     *
+     * 只有「刚 fork 出新会话、当场就要在里面续跑」那条路需要显式给 —— 那一刻 React
+     * 还没重渲染，CoworkView 闭包里的 currentSession 仍是**源会话**（见
+     * handleOutputLimitNewChat）。
+     */
+    targetSessionId?: string,
   ) => boolean | void | Promise<boolean | void>;
   onStop: () => void;
   isSidebarCollapsed?: boolean;
@@ -5204,10 +5214,12 @@ if (isAgentBrowserPreviewTabOpen) {
     // resolveOpenClawModelRef 一定返回 null（见 utils/openclawModelRef 的
     // launch-noise 说明），于是模型好端端的就弹卡片。判据已删 —— warning 一律由
     // 转录里本轮落下的报错消息驱动（resolveActiveCoworkError）。
-    // 2026-09-29：不再传 sessionStatus —— resolveActiveCoworkError 里那条「会话停在
+    // 2026-09-29：不再把 sessionStatus 传给 resolveActiveCoworkError —— 那条「会话停在
     // error + 尾部挂着一条没人回的用户消息就弹兜底报错」的出口已被用户拍板删除（纯靠
-    // 状态硬造，会把「其实已经干完了」的轮次也报成失败）。所以下面 useMemo 的依赖里
-    // 也一并去掉了 currentSession?.status：它不再影响这条 warning 的算路。
+    // 状态硬造，会把「其实已经干完了」的轮次也报成失败）。
+    // 2026-10-15：依赖里又把 currentSession?.status 加回来了，但**只喂给下面那条定时
+    // 任务的合成判据**（要等这一轮真的跑完才弹卡片，理由见那段），resolveActiveCoworkError
+    // 仍然不读它。
     // 2026-09-29 补：sessionId 只喂给「错误条没弹」那条日志（用户要求方便下次报错
     // 回收、快速定位），不参与判断。所以依赖里加上 currentSession?.id —— 它是会话
     // 自身的标识，一个会话内不变，不会引起多余重算。
@@ -5217,8 +5229,40 @@ if (isAgentBrowserPreviewTabOpen) {
     // 再点回来，卡片不许复活」的判据。与上面那条 dismissedErrorMessageId 分工不同：
     // 那条是本次挂载期的乐观收起（重试失败要回滚），这条是跨会话切换的持久记录。
     if (resolved && resolvedOutputLimitMessageIds.has(resolved.messageId)) return null;
-    return resolved;
-  }, [currentSession?.id, dismissedErrorMessageId, messages, resolvedOutputLimitMessageIds]);
+    if (resolved) return resolved;
+    // 定时任务轮次**必弹**岔路口（2026-10-15 用户拍板）：这一轮的起点是定时任务跑出来的
+    // 就弹「这段对话还要不要接着做」的卡片 —— 判据与形态见 outputLimitPrompt 的
+    // buildScheduledTaskTurnOutputLimitError（不看错误）。它要求这一轮**已经落定**，
+    // 与真超限卡片同一时刻出现：四条出路（压缩 / 新建对话 / 关闭 / 跳过）全都要求当前
+    // 轮次已结束，轮次还在跑时弹出来，条条都会失败。那条函数的文档里记了当天来回试的
+    // 全过程。
+    //
+    // 挂在**调试开关**后面（COWORK_CRON_OVERFLOW_PROMPT=1，见 preload 的
+    // scheduledTaskOverflowPromptEnabled）：用户原话「我跑环境变量的时候执行这个，
+    // 我正常跑测试不执行」—— 不带这个变量时这一段恒为 null，行为与改动前逐字相同。
+    //
+    // 位置必须在 resolved 之后：真的报了错时以真实错误为准（它的文案具体得多）；
+    // 这条只在「这一轮没留下任何错误」时兜住定时任务。上面两道压制对合成出来的这份
+    // 同样成立 —— 否则用户点过 ❌、切走再点回来，卡片会复活。
+    //
+    // **必须等这一轮真的跑完**（status 落成 completed / error）才弹。
+    //
+    // 光靠 buildScheduledTaskTurnOutputLimitError 里那道「起点不是消息表最后一条」是
+    // 假的落定判据：轮次跑的过程中引擎会不断写入思考与工具消息，起点之后**很快就有了
+    // 消息**，卡片于是在这一轮还在跑的时候就冒出来 —— 2026-10-15 用户报障「定时任务
+    // 执行的时候我点击弹窗关闭，按道理应该结束的啊？为啥还在执行呢？」就是这个：
+    // 关闭那一支要去停用任务、取消活跃 run，可卡片弹得太早，那一轮根本还没结束。
+    // 会话状态由引擎在 run 收尾时置位（`[CronRunStatus] cron run finished, settling
+    // session state … running -> completed`），这才是「这一轮结束了」的判据。
+    const cronTurn = window.electron?.cowork?.scheduledTaskOverflowPromptEnabled === true
+      && (currentSession?.status === 'completed' || currentSession?.status === 'error')
+      ? buildScheduledTaskTurnOutputLimitError(messages, currentSession?.id)
+      : null;
+    if (!cronTurn) return null;
+    if (cronTurn.messageId === dismissedErrorMessageId) return null;
+    if (resolvedOutputLimitMessageIds.has(cronTurn.messageId)) return null;
+    return cronTurn;
+  }, [currentSession?.id, currentSession?.status, dismissedErrorMessageId, messages, resolvedOutputLimitMessageIds]);
   // 这条活动错误是不是定时任务跑出来的（有 jobId）。有的话错误条按钮走「重新运行
   // 该任务」（见 handleRerunScheduledTask），没有才是普通的「重试」。
   const errorBarCronJobId = activeError?.cronJobId ?? null;
@@ -5259,14 +5303,21 @@ if (isAgentBrowserPreviewTabOpen) {
    * 2026-10-12 补**第三种形态**：引擎的自动整理没能腾出空间（`contextOverflow`，
    * 诊断包 698a3a45）。它和那两个回答的是同一个问题 ——「这段对话装不下了，怎么办」，
    * 所以并到同一个槽位、同一张卡片上（那时它在错误条上只挂得住一个点下去必然失败的
-   * 「重试」）。三种形态的来路与出路见 outputLimitPrompt.ts 的 resolveOutputLimitPromptMode。
+   * 「重试」）。
+   *
+   * ⚠️ 2026-10-15 第三种形态当天摘过又装回（用户原话：「这块上下文压缩失败，重试，
+   * 如果还是失败按照普通报错显示懂么？不然人家不理解。」—— 当天用户澄清那句被读反了：
+   * 「要弹，我之前描述的有问题，这块本身是跟 agent 进行的交互功能，进行拆分用的。我是说
+   * 对话过程中的上下文压缩失败的报错**要处理**懂么」）。所以三种形态照旧同槽位、同卡片；
+   * 「要处理」= 别把引擎的技术判词直接摆给用户，用这套交互接住。
+   * 三种形态的来路与出路仍见 outputLimitPrompt.ts 的 resolveOutputLimitPromptMode。
    *
    * 所以它复用**已有的提问卡片**（CoworkQuestionWizard：题面 + 选项 + 跳过/提交），
    * 而不是另造一张专用卡片 —— 超限要不要接着做，本质上就是一次问用户，那套交互
    * 早就做好了、设计稿也在。题意拼装见 outputLimitPrompt.ts，这里只做接线。
    *
-   * 判据全在 resolveOutputLimitPromptMode 里（含三种形态的先后次序），这里只留一句：
-   * 裁剪的是这三个形态的**呈现方式**，不是 resolveActiveCoworkError 的判定本身 ——
+   * 判据全在 resolveOutputLimitPromptMode 里（含形态的先后次序），这里只留一句：
+   * 裁剪的是这些形态的**呈现方式**，不是 resolveActiveCoworkError 的判定本身 ——
    * 错误条该不该弹、标题怎么起，仍旧全归那边。
    */
   const outputLimitPromptMode = useMemo(() => {
@@ -5456,6 +5507,77 @@ if (isAgentBrowserPreviewTabOpen) {
   }, [activeError, beginErrorBarResend, buildSkillRoutingFromSelection, onContinue]);
 
   /**
+   * 气泡操作区的「重新发送」：把这一条用户消息**以当前时间**再发一次 —— 重跑这一轮。
+   *
+   * 与错误条上的重试共用同一条发送链路（`onContinue` → continueSession →
+   * `store.addMessage({type:'user'})`），主进程那条 addMessage 不传时间戳 =
+   * `Date.now()`，所以落定后界面上是一条**新气泡**，时间是此刻。载荷也从这条
+   * 消息自己的 metadata 还原，与错误条重试取 `retryPayload` 的口径一致。
+   *
+   * 为什么不复用 `beginErrorBarResend`：它要拿 `activeError` 才能收错误条、清
+   * dismissed 标记，这里的按钮恰恰要在**没有错误**时（会话正常结束，也就是用户
+   * 真正会用到它的场合）也能点。所以只借用它「先把正在准备请求点亮」那半段，
+   * 收尾一致 —— 没送到就撤回 streaming 位与刚补的那条 PreparingRequest 活动，
+   * 否则底部状态行会永远停在「正在准备请求…」扫光、秒数一直涨。
+   *
+   * 2026-10-14 客户现场（会话 `3fc63920`）：对话里能重跑的入口原本只有错误条，
+   * 而它只在尾部是错误时出现；会话正常结束时用户点无可点，只能去点旁边那颗
+   * 铅笔（「重新编辑」只回填输入框），于是「点了没反应、底下时间还是旧的」。
+   */
+  const handleResendMessage = useCallback((message: CoworkMessage) => {
+    const metadata = message.metadata as CoworkMessageMetadata | undefined;
+    const skillIds = metadata?.skillIds ?? [];
+    const kitIds = metadata?.kitIds ?? [];
+    const resendSkillPrompt = buildSkillRoutingFromSelection(skillIds, kitIds);
+    const resendSessionId = currentSession?.id;
+    const resendRunId = currentActivity?.runId;
+    const finishResend = () => {
+      dispatch(setStreaming(false));
+      if (!resendSessionId) return;
+      dispatch(setActivity({
+        sessionId: resendSessionId,
+        runId: resendRunId,
+        stage: CoworkActivityStage.Completed,
+        timestamp: Date.now(),
+      }));
+    };
+    if (resendSessionId) {
+      dispatch(setActivity({
+        sessionId: resendSessionId,
+        runId: resendRunId,
+        stage: CoworkActivityStage.PreparingRequest,
+        timestamp: Date.now(),
+      }));
+      dispatch(setStreaming(true));
+    }
+    void (async () => {
+      try {
+        const started = await onContinue(
+          message.content,
+          resendSkillPrompt,
+          metadata?.imageAttachments,
+          // mediaReferences 不在消息 metadata 里，无法还原
+          undefined,
+          metadata?.selectedTextSnippets,
+          metadata?.browserAnnotations,
+          undefined,
+          { skillIds, kitIds },
+        );
+        // 没发出去就把 loading 撤回来，别让它一直转。
+        if (started === false) finishResend();
+      } catch {
+        finishResend();
+      }
+    })();
+  }, [
+    buildSkillRoutingFromSelection,
+    currentActivity?.runId,
+    currentSession?.id,
+    dispatch,
+    onContinue,
+  ]);
+
+  /**
    * 定时任务会话里错误条的主按钮：**重跑那个任务**，不是重发上一条用户消息。
    *
    * 2026-10-13 用户现场（会话 `[钉钉] 060600286821508330`）：点「重试」后对话页确实
@@ -5536,10 +5658,19 @@ if (isAgentBrowserPreviewTabOpen) {
     // 上下文一点没变，接着发出去的「继续」还是那份顶穿窗口的上下文，必然原地再撞
     // 一次 —— 用户看到的就是「点了没反应、卡片又弹回来」。2026-10-14 诊断包
     // 7edb406b 的会话 `toolResultReducibleChars=0`，正是压不动的那种。
-    // 这一支不用额外收卡片：Noop 会往会话里补一条「未能压缩出更多空间」的系统消息，
-    // 尾部那条错误因此不再算「最新非噪声消息」，错误条与卡片都会自己消失。
+    // 这一支也不用额外收卡片 —— 卡片留着，用户还能改选「新建对话」。
+    // （原先这里写着「Noop 会往会话里补一条系统消息，错误条与卡片都会自己消失」，
+    // 那句自 2026-10-15 起失效：用户要求不再展示「当前上下文无需压缩」，
+    // coworkService.compactContext 已经不写那条消息了。）
     const compaction = await coworkService.compactContext(sessionId).catch(() => null);
-    if (!compaction?.ok || !compaction.compacted) return;
+    // 引擎里**根本没有这个会话**时，压缩必然回 `reason=no sessionId` —— 那不是失败、
+    // 也不是「无需压缩」，是**没有东西可压**：刚换绑出来的新会话（超限卡片「新建
+    // 对话」fork 出来的那个）一次都还没跑过，引擎侧的历史是空的。这种会话直接接着
+    // 发就行，拿它当「压不成」拦下来，用户看到的就是「点了没反应、还多一句报错」
+    //（2026-10-15 现场：换绑到 63742b5c 后点「继续」，主进程日志
+    // `compacted=false, reason=no sessionId`）。
+    const engineHasNoSession = compaction?.reason === 'no sessionId';
+    if (!engineHasNoSession && (!compaction?.ok || !compaction.compacted)) return;
     // 压缩会往会话里补一条系统消息，尾部那条错误因此不再算「最新非噪声消息」，
     // 错误条与卡片都会自己消失 —— 所以用点下去那一刻扣下的快照走公共前置
     //（收错误组 + 点亮「正在准备请求…」）。
@@ -5603,6 +5734,11 @@ if (isAgentBrowserPreviewTabOpen) {
    * 源会话**没压缩过**是这条路的常态（用户明确要求点 ❌ 不压缩，这条路同理），所以
    * 胶囊桥的锚点在 store 侧补 —— 见 coworkStore.copyContinuityCapsuleToFork。
    *
+   * 三件事在一条流水线上，缺哪一件用户都会卡住（2026-10-14 用户实证）：
+   *   1. **建会话**（上面那套）；
+   *   2. **就地开跑** —— 光建会话不会发生任何事，用户得自己回一句「继续」（bug 2）；
+   *   3. 定时任务会话还要**换绑任务归属** —— 否则任务下一次运行仍落回旧会话（bug 3）。
+   *
    * fork 失败（源会话还在跑等）时不记账、也不收盘：用户没有做出有效选择，卡片得留着
    * 让他稍后重试；forkSession 内部已经 toast 过了。
    */
@@ -5610,11 +5746,32 @@ if (isAgentBrowserPreviewTabOpen) {
     const sessionId = currentSession?.id;
     const pendingError = activeError;
     if (!sessionId || !pendingError) return;
-    const created = await coworkService.startHandoffSession(sessionId);
+    // 定时任务会话走**带换绑**的那条：新对话建出来后，任务的下一次运行要落进它，
+    // 而不是回到这个已经装不下的源会话（2026-10-14 用户报的 bug 3）。
+    // 判据是源会话自己的 scheduledTaskId —— 引擎侧的定时任务会话都带这一列。
+    const rebindsScheduledTask = Boolean(currentSession?.scheduledTaskId);
+    const created = rebindsScheduledTask
+      ? await coworkService.startScheduledTaskHandoff(sessionId)
+      : await coworkService.startHandoffSession(sessionId);
     if (!created) return;
     // 切到新会话之后才记账，记的是**源会话**的账：这样从侧边栏点回原会话，
     // 卡片不会再冒出来。
     recordOutputLimitResolution(sessionId, pendingError);
+    // 新会话也一并静音：用户刚在这张卡片上做完选择，而任务归属已经换到新会话
+    //（它下一次运行会落进去）—— 不静音的话新对话里立刻又冒一张，正是用户说的
+    //「新对话里面正常执行懂么？不要再弹出了」。
+    silenceCronOverflowPrompt(created.id);
+    // 源会话里补一句收尾。换绑那条路做了两件用户看不见的事 —— 任务归属挪到新会话、
+    // 源会话在引擎侧的运行被停掉（main 侧 ForkSession → openclawRuntimeAdapter
+    // .stopSession）—— 于是这条对话从此不会再被这个任务写入。用户点回来时得看到「任务
+    // 去哪了」，否则只剩一段戛然而止的记录（2026-10-15 用户要求：「老的应该显示已在某个
+    // 对话里面新执行了」）。与落到新会话的那条小结对称，同样走 appendDirectReply：
+    // 只落库、不进引擎上下文，失败不拦路。
+    if (rebindsScheduledTask) {
+      await coworkService
+        .appendDirectReply(sessionId, i18nService.t('coworkOutputLimitRebindNotice'))
+        .catch(() => undefined);
+    }
     // 新对话落地前是**空的**（capsule-only 不搬转录），先摆一条小结 + 一句问话进去：
     // 用户切过去就有东西可看、可回（2026-10-12 用户要求）。
     //
@@ -5628,7 +5785,45 @@ if (isAgentBrowserPreviewTabOpen) {
     // 上面那条只**写库**（main 侧就是 coworkStore.addMessage，不广播），界面不会自己
     // 长出来 —— 重新载一次这个会话，小结才是可见的。失败照样不拦路：新对话本身还是好的。
     await coworkService.loadSession(created.id).catch(() => undefined);
-  }, [activeError, currentSession?.id, messages, recordOutputLimitResolution]);
+
+    // 然后**真的把这一轮开起来**。上面那条小结只写库、不进引擎上下文，光有它什么
+    // 都不会发生 —— 用户看到新对话建好了却停在原地，得自己回一句「继续」
+    //（2026-10-14 用户报的 bug 2）。
+    //
+    // 发的是既有的「继续」提示词，**不是任务原文**：新会话是 capsule-only fork，
+    // 上下文由连续性胶囊（含当前目标）提供；重灌原文等于把刚腾出的空间又占回去。
+    // 技能路由照抄 handleCompactAndContinue 的形状，行为与「压缩并继续」一致。
+    //
+    // ⚠️ 最后那个参数（targetSessionId）必须给：此刻 React 还没重渲染，
+    // CoworkView 闭包里的 currentSession 仍是**源会话**，不显式指定就会把这一轮打回
+    // 那个已经装不下的旧会话 —— 那正是 bug 3 的另一面。
+    const skillIds = pendingError.retryPayload.skillIds ?? [];
+    const kitIds = pendingError.retryPayload.kitIds ?? [];
+    try {
+      await onContinue(
+        i18nService.t('coworkOutputLimitContinuePrompt'),
+        buildSkillRoutingFromSelection(skillIds, kitIds),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { skillIds, kitIds },
+        undefined,
+        created.id,
+      );
+    } catch {
+      // 开跑失败不拦路：新对话与小结都已经落好，用户在新会话里发一句照样能继续。
+    }
+  }, [
+    activeError,
+    buildSkillRoutingFromSelection,
+    currentSession?.id,
+    currentSession?.scheduledTaskId,
+    messages,
+    onContinue,
+    recordOutputLimitResolution,
+  ]);
 
   /**
    * 提问卡片上的回答。三条出路：
@@ -5639,8 +5834,10 @@ if (isAgentBrowserPreviewTabOpen) {
    *   `compactionFailed`（引擎的自动整理已经失败过一次）走的也是这条：手动整理与自动
    *   整理不是同一个触发时机，再试一次有意义 —— 引擎那条原文自己就把 `/compact` 列为
    *   出路之一。
-   * - **「新建对话」**：建一个带着胶囊上下文的新会话并切过去，原会话留在侧边栏。
-   * - **关掉卡片（右上角 ❌）**：这轮到此为止，什么都不做 —— 不压缩、不续写。
+   * - **「新建对话」**：建一个带着胶囊上下文的新会话、**就地继续这一轮**并切过去；
+   *   定时任务会话还要把任务归属换绑到新会话，原会话降为普通历史。
+   * - **关掉卡片（右上角 ❌）**：这轮到此为止 —— 不压缩、不续写。定时任务会话里
+   *   还要**停掉任务本身**（停用）并补一句结束语，见下面那段的说明。
    *
    * 判据与理由都在 resolveOutputLimitChoice 里，这里不重复。
    *
@@ -5654,11 +5851,35 @@ if (isAgentBrowserPreviewTabOpen) {
 
       const choice = resolveOutputLimitChoice(result, mode);
 
+      // 处置过就把这个会话的岔路口**静音**（用户需求「就定时任务第一次执行的时候约束，
+      // 有个测试功能，后面都正常执行」）：不静音的话后面每个执行周期都要再问一遍。
+      // 普通对话（没有定时任务轮次）也会记一笔，但那条路恒不命中，没有副作用。
+      silenceCronOverflowPrompt(currentSession?.id);
+
       // 关掉卡片：结束本轮。卡片靠这份记账消失（activeError 被压掉），而不是靠
       // 会话被清空 —— 用户还在这个会话里，接着发消息就该接着这个会话走。
+      //
+      // **定时任务会话例外**（2026-10-14 用户要求）：❌ 不只是「结束本轮」，还要
+      // 停掉任务本身 + 给一句结束语 —— 否则用户以为点了叉任务还在跑。
+      // 「停掉任务」= **停用**（enabled=false，任务定义保留，可在定时任务页重新启用），
+      // 不是删除；引擎在 disable 时会 requestActiveCronJobCancellation，正在执行的
+      // 那一轮被当场取消 —— 这正是「定时任务结束」。
+      // jobId 取不到（普通对话）时维持原样：本来就没有任务可停，也没有结束语好说。
       if (choice === 'dismiss') {
         const sessionId = currentSession?.id;
         if (sessionId && activeError) recordOutputLimitResolution(sessionId, activeError);
+        const jobId = activeError?.cronJobId ?? null;
+        if (sessionId && jobId) {
+          // 失败不拦路：停不掉也不该把用户的选择吞掉（toggleTask 内部已经 toast 过）。
+          await scheduledTaskService.toggleTask(jobId, false).catch(() => undefined);
+          // 结束语只**写库**、不进引擎上下文（main 侧就是 coworkStore.addMessage），
+          // 复用引擎侧同义的那句，同一件事在界面上只有一种说法。
+          // 写库不广播，界面不会自己长出来 —— 重新 load 一次才看得见；同失败不拦路。
+          await coworkService
+            .appendDirectReply(sessionId, i18nService.t('coworkErrorCronRunDisabledByOperator'))
+            .catch(() => undefined);
+          await coworkService.loadSession(sessionId).catch(() => undefined);
+        }
         return true;
       }
 
@@ -6187,6 +6408,7 @@ if (isAgentBrowserPreviewTabOpen) {
                 skills={skills}
                 marketplaceKits={marketplaceKits}
                 onReEdit={remoteManaged ? undefined : handleReEdit}
+                onResend={remoteManaged || isSessionBusy ? undefined : handleResendMessage}
                 onLocateSelectedText={handleLocateSelectedText}
               />
             </div>

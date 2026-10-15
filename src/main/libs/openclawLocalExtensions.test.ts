@@ -125,6 +125,53 @@ describe('OpenClaw local extension syncing', () => {
     expect(fs.readFileSync(path.join(targetDir, 'legacy-tool.js'), 'utf8')).toBe('pre-existing user file');
   });
 
+  test('heals a dir whose manifest survived but a declared entry file is gone', () => {
+    // 2026-10-15 线上事故的精确形态：双向同步中断后 openclaw-lark 的 manifest 与
+    // index.js 都在，唯独 setup-entry.js 没了。引擎报
+    // `setup entry not found: setup-entry.js` 并把整份 openclaw.json 判为 invalid，
+    // 网关拒绝启动。旧判据只看 openclaw.plugin.json 在不在 → 直接跳过、自愈失效。
+    const bundledDir = path.join(process.resourcesPath, 'cfmind', 'third-party-extensions');
+    const sourcePluginDir = path.join(bundledDir, 'openclaw-lark');
+    const manifest = JSON.stringify({ id: 'openclaw-lark' });
+    const pluginPackageJson = JSON.stringify({
+      openclaw: { extensions: ['./index.js'], setupEntry: './setup-entry.js' },
+    });
+    fs.mkdirSync(sourcePluginDir, { recursive: true });
+    fs.writeFileSync(path.join(sourcePluginDir, 'openclaw.plugin.json'), manifest, 'utf8');
+    fs.writeFileSync(path.join(sourcePluginDir, 'package.json'), pluginPackageJson, 'utf8');
+    fs.writeFileSync(path.join(sourcePluginDir, 'index.js'), 'lark entry', 'utf8');
+    fs.writeFileSync(path.join(sourcePluginDir, 'setup-entry.js'), 'lark setup entry', 'utf8');
+
+    const targetPluginDir = path.join(electronMock.userData, 'third-party-extensions', 'openclaw-lark');
+    fs.mkdirSync(targetPluginDir, { recursive: true });
+    fs.writeFileSync(path.join(targetPluginDir, 'openclaw.plugin.json'), manifest, 'utf8');
+    fs.writeFileSync(path.join(targetPluginDir, 'package.json'), pluginPackageJson, 'utf8');
+    fs.writeFileSync(path.join(targetPluginDir, 'index.js'), 'lark entry', 'utf8');
+
+    const healed = healBrokenThirdPartyExtensionDirs();
+
+    expect(healed).toEqual(['openclaw-lark']);
+    expect(fs.readFileSync(path.join(targetPluginDir, 'setup-entry.js'), 'utf8')).toBe('lark setup entry');
+    // Existing files stay untouched — a heal never rewrites what is already there.
+    expect(fs.readFileSync(path.join(targetPluginDir, 'index.js'), 'utf8')).toBe('lark entry');
+  });
+
+  test('heal is a no-op when every declared entry of every bundled plugin is present', () => {
+    const bundledDir = path.join(process.resourcesPath, 'cfmind', 'third-party-extensions');
+    const sourcePluginDir = path.join(bundledDir, 'lark-like');
+    fs.mkdirSync(sourcePluginDir, { recursive: true });
+    fs.writeFileSync(path.join(sourcePluginDir, 'openclaw.plugin.json'), JSON.stringify({ id: 'lark-like' }), 'utf8');
+    fs.writeFileSync(path.join(sourcePluginDir, 'package.json'), JSON.stringify({
+      openclaw: { extensions: ['./index.js'], setupEntry: './setup-entry.js' },
+    }), 'utf8');
+    fs.writeFileSync(path.join(sourcePluginDir, 'index.js'), 'entry', 'utf8');
+    fs.writeFileSync(path.join(sourcePluginDir, 'setup-entry.js'), 'setup entry', 'utf8');
+    // Complete mirror already in place, including both declared entries.
+    fs.cpSync(bundledDir, path.join(electronMock.userData, 'third-party-extensions'), { recursive: true });
+
+    expect(healBrokenThirdPartyExtensionDirs()).toEqual([]);
+  });
+
   test('heal is a no-op when all bundled plugin dirs are complete', () => {
     const bundledDir = path.join(process.resourcesPath, 'cfmind', 'third-party-extensions');
     const targetDir = path.join(electronMock.userData, 'third-party-extensions');

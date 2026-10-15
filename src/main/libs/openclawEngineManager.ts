@@ -45,7 +45,7 @@ import {
 import { describeOpenClawGatewayStall, parseOpenClawGatewayStall } from './openclawGatewayStall';
 import { migrateOpenClaw6xAgentDatabasesTo81Home } from './openclawHomeAgentDbMigration';
 import { adoptLegacyOpenClawHome } from './openclawLegacyHomeAdoption';
-import { cleanupStaleThirdPartyPluginsFromBundledDir, ensureThirdPartyPluginPeerLinks, healThirdPartyPluginSdkSubpaths, listLocalOpenClawExtensionIds,syncLocalOpenClawExtensionsIntoRuntime } from './openclawLocalExtensions';
+import { cleanupStaleThirdPartyPluginsFromBundledDir, ensureThirdPartyPluginPeerLinks, healBrokenThirdPartyExtensionDirs, healThirdPartyPluginSdkSubpaths, listLocalOpenClawExtensionIds,syncLocalOpenClawExtensionsIntoRuntime } from './openclawLocalExtensions';
 import { migrateAllFtsOnlyMemoryIndexes } from './openclawMemoryIndexMigration';
 import { migrateLegacySessionStorageWithDoctor } from './openclawSessionLegacyMigration';
 import { ensureOpenClawWorkerShims } from './openclawWorkerShims';
@@ -1070,6 +1070,24 @@ export class OpenClawEngineManager extends EventEmitter {
     const localExtensionSync = syncLocalOpenClawExtensionsIntoRuntime(runtime.root);
     if (localExtensionSync.copied.length > 0) {
       console.log(`[OpenClaw] synced local extensions: ${localExtensionSync.copied.join(', ')}`);
+    }
+
+    // Heal any bundled third-party plugin dir left incomplete by an interrupted
+    // copy BEFORE the gateway reads openclaw.json: one missing entry file makes
+    // the engine reject the whole config and stop startup, and it never reaches
+    // `running` — where the lazy bundled sync would have run. Recovery therefore
+    // has to live on the startup path itself; this must stay before startGateway.
+    // Cheap in the common case (a few existsSync per bundled plugin dir).
+    // 2026-10-15 线上事故：客户机 third-party-extensions/openclaw-lark 的 manifest
+    // 在、setup-entry.js 丢 → `setup entry not found: setup-entry.js` → 界面报
+    // 「引擎配置无效，网关启动已停止」，一键修复无效，只能人工 robocopy 恢复。
+    try {
+      const healed = healBrokenThirdPartyExtensionDirs();
+      if (healed.length > 0) {
+        console.warn(`[OpenClaw] healed incomplete third-party extension dirs: ${healed.join(', ')}`);
+      }
+    } catch (err) {
+      console.warn('[OpenClaw] failed to heal broken extension dirs:', err);
     }
 
     // Runtime-tree rebuilds drop the market-installed plugins' openclaw peer

@@ -163,6 +163,10 @@ describe('OpenClawConfigSync runtime config output', () => {
   let stateDir: string;
 
   beforeEach(() => {
+    // 窗口上限显式关掉：这里测的是**线上最终语义**（窗口按声明值原样透传）。
+    // 源码里那个 OPENCLAW_DEBUG_CONTEXT_WINDOW_CEILING 是测「这次对话已经装不下了」
+    // 压缩卡片用的临时值，将来改回 undefined 时下面的断言一行都不用动。
+    vi.stubEnv('NEXTWORK_DEBUG_CONTEXT_WINDOW_CEILING', '0');
     mockRuntimeState.proxyPort = null;
     mockRuntimeState.bundledThirdPartyExtensionsDir = null;
     mockRuntimeState.runtimeBundledExtensionIds = new Set(['xai']);
@@ -195,6 +199,7 @@ describe('OpenClawConfigSync runtime config output', () => {
       throw new Error('Refusing to clean up outside the temporary fixture directory');
     }
     fs.rmSync(tmpDir, { recursive: true, force: true });
+    vi.unstubAllEnvs();
     const { restoreOriginalProxyEnv, setSystemProxyEnabled } = await import('./systemProxy');
     setSystemProxyEnabled(false);
     restoreOriginalProxyEnv();
@@ -1330,8 +1335,8 @@ describe('OpenClawConfigSync runtime config output', () => {
         api: 'anthropic-messages',
         input: ['text', 'image'],
         reasoning: true,
-        // 官方声明 1_000_000，下发引擎前被 OPENCLAW_ENGINE_CONTEXT_WINDOW_CEILING 钳到 20 万。
-        contextWindow: 200_000,
+        // 官方声明 1_000_000 原样下发（20 万钳制已于 2026-10-15 撤销）。
+        contextWindow: 1_000_000,
       }),
       expect.objectContaining({
         id: 'claude-opus-4-YoudaoInner',
@@ -1344,8 +1349,8 @@ describe('OpenClawConfigSync runtime config output', () => {
         api: 'openai-completions',
         input: ['text', 'image'],
         reasoning: true,
-        // 同上：官方 1_000_000 → 钳到 20 万。
-        contextWindow: 200_000,
+        // 同上：官方 1_000_000 原样下发。
+        contextWindow: 1_000_000,
         compat: expect.objectContaining({ cacheControlFormat: 'anthropic' }),
       }),
       expect.objectContaining({
@@ -1655,12 +1660,12 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(config.models.providers.deepseek.models).toEqual(expect.arrayContaining([
       expect.objectContaining({
         id: 'deepseek-v4-flash',
-        // 官方声明 1_000_000 → 钳到 20 万。
-        contextWindow: 200_000,
+        // 静态注册 1_000_000 原样下发。
+        contextWindow: 1_000_000,
       }),
       expect.objectContaining({
         id: 'deepseek-v4-pro',
-        contextWindow: 200_000,
+        contextWindow: 1_000_000,
       }),
     ]));
     expect(config.models.providers.custom_0.models).toEqual(expect.arrayContaining([
@@ -1780,9 +1785,9 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(customK3).toMatchObject({
       reasoning: true,
       input: ['text', 'image', 'video'],
-      // runtime-profile 短路分支（moonshot-kimi-k3 声明 1_048_576）也被钳到 20 万；
-      // maxTokens 仍按声明值校验（1_048_576），输出上限与压缩触发窗口是两件事。
-      contextWindow: 200_000,
+      // runtime-profile 短路分支（moonshot-kimi-k3 声明 1_048_576）原样下发；
+      // maxTokens 也按声明值校验（1_048_576），输出上限与压缩触发窗口是两件事。
+      contextWindow: 1_048_576,
       maxTokens: 1_048_576,
       thinkingLevelMap: {
         off: null,
@@ -1805,7 +1810,8 @@ describe('OpenClawConfigSync runtime config output', () => {
       api: 'openai-completions',
       reasoning: true,
       input: ['text', 'image', 'video'],
-      contextWindow: 200_000,
+      // 声明值原样下发。
+      contextWindow: 1_048_576,
       maxTokens: 1_048_576,
     });
     expect(config.agents.defaults.models['custom_0/kimi-k3']).toEqual({
@@ -2486,14 +2492,17 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(selection.providerConfig.models[0].maxTokens).toBe(32_000);
   });
 
-  // 引擎的自动压缩贴着「声明窗口 − reserve」触发，而服务端清单给这些模型声明 100 万，
-  // 会让长会话一直拖到末尾才压（实测 99 轮、53.5 万 token 仍未压过）。下发给引擎的
-  // 窗口统一钳到 OPENCLAW_ENGINE_CONTEXT_WINDOW_CEILING，完整理由见该常量块注释。
-  test('clamps the engine-facing context window to the ceiling', async () => {
+  // 下发给引擎的窗口按声明值原样透传。2026-10-08 曾统一钳到 20 万，为的是让引擎的
+  // 自动压缩真的触发（压缩贴着「声明窗口 − reserve」启动，而服务端清单给这些模型
+  // 声明 100 万，实测 99 轮、53.5 万 token 仍未压过）。2026-10-15 撤销该钳制（用户
+  // 拍板）：20 万远小于后端声明的真实窗口，落到用户侧就是「没执行一点内容就说这次
+  // 对话已经装不下了」—— 诊断包 a382a471 的日报任务会话，deepseek-v4.1-flash 后端
+  // 声明 1_000_000，引擎却按 contextTokenBudget=200000 判溢。
+  test('passes the engine-facing context window through unchanged', async () => {
     const { ProviderName } = await import('../../shared/providers');
-    const { buildProviderSelection, OPENCLAW_ENGINE_CONTEXT_WINDOW_CEILING } = await import('./openclawConfigSync');
+    const { buildProviderSelection } = await import('./openclawConfigSync');
 
-    // 调用方显式声明 100 万 → 钳到上限
+    // 调用方显式声明 100 万 → 原样下发
     const explicit = buildProviderSelection({
       apiKey: '',
       baseURL: 'https://api.lobsterai.com/v1',
@@ -2502,9 +2511,9 @@ describe('OpenClawConfigSync runtime config output', () => {
       providerName: ProviderName.LobsteraiServer,
       contextWindow: 1_000_000,
     });
-    expect(explicit.providerConfig.models[0].contextWindow).toBe(OPENCLAW_ENGINE_CONTEXT_WINDOW_CEILING);
+    expect(explicit.providerConfig.models[0].contextWindow).toBe(1_000_000);
 
-    // 服务端清单静态注册值（constants.ts 给 qwen3.6-flash 注册的就是 1_000_000）同样被钳——
+    // 服务端清单静态注册值（constants.ts 给 qwen3.6-flash 注册的就是 1_000_000）同样原样——
     // 真实长会话走的正是这条：调用方不传 contextWindow，由 registry 兜出静态值。
     const fromCatalog = buildProviderSelection({
       apiKey: '',
@@ -2513,10 +2522,10 @@ describe('OpenClawConfigSync runtime config output', () => {
       apiType: 'openai',
       providerName: ProviderName.LobsteraiServer,
     });
-    expect(fromCatalog.providerConfig.models[0].contextWindow).toBe(OPENCLAW_ENGINE_CONTEXT_WINDOW_CEILING);
+    expect(fromCatalog.providerConfig.models[0].contextWindow).toBe(1_000_000);
 
-    // 小于上限的声明值原样透传（不引入魔法下调）
-    const belowCeiling = buildProviderSelection({
+    // 小窗口模型原样透传（不引入魔法上调）
+    const smallWindow = buildProviderSelection({
       apiKey: '',
       baseURL: 'https://api.lobsterai.com/v1',
       modelId: 'qwen3.6-flash',
@@ -2524,7 +2533,38 @@ describe('OpenClawConfigSync runtime config output', () => {
       providerName: ProviderName.LobsteraiServer,
       contextWindow: 128_000,
     });
-    expect(belowCeiling.providerConfig.models[0].contextWindow).toBe(128_000);
+    expect(smallWindow.providerConfig.models[0].contextWindow).toBe(128_000);
+  });
+
+  // 调试开关（NEXTWORK_DEBUG_CONTEXT_WINDOW_CEILING）用来压窗口、复现「这次对话已经
+  // 装不下了」的压缩卡片。三种取值：正数＝按它压；显式 0 或非数字＝明确不夹（等于
+  // 线上最终态，也是本文件 beforeEach 的桩）；不设＝走源码里的临时常量。
+  test('NEXTWORK_DEBUG_CONTEXT_WINDOW_CEILING controls the engine-facing ceiling', async () => {
+    const { ProviderName } = await import('../../shared/providers');
+    const { buildProviderSelection } = await import('./openclawConfigSync');
+
+    const build = (contextWindow: number) => buildProviderSelection({
+      apiKey: '',
+      baseURL: 'https://api.lobsterai.com/v1',
+      modelId: 'qwen3.6-flash',
+      apiType: 'openai',
+      providerName: ProviderName.LobsteraiServer,
+      contextWindow,
+    });
+
+    vi.stubEnv('NEXTWORK_DEBUG_CONTEXT_WINDOW_CEILING', '8000');
+    expect(build(1_000_000).providerConfig.models[0].contextWindow).toBe(8_000);
+
+    // 显式 0：明确「不夹」，优先级高于源码里的临时常量。
+    vi.stubEnv('NEXTWORK_DEBUG_CONTEXT_WINDOW_CEILING', '0');
+    expect(build(1_000_000).providerConfig.models[0].contextWindow).toBe(1_000_000);
+
+    // 非数字同样按「不夹」处理
+    vi.stubEnv('NEXTWORK_DEBUG_CONTEXT_WINDOW_CEILING', 'not-a-number');
+    expect(build(1_000_000).providerConfig.models[0].contextWindow).toBe(1_000_000);
+
+    // 小窗口模型永不被上调
+    expect(build(128_000).providerConfig.models[0].contextWindow).toBe(128_000);
   });
 
   test('non-LobsterAI completions providers keep their own maxTokens defaults', async () => {
@@ -2603,7 +2643,7 @@ describe('OpenClawConfigSync runtime config output', () => {
     [ProviderName.OpenAI, 'gpt-5.6-luna', 'https://api.openai.com/v1', 1_050_000],
     [ProviderName.Xai, 'grok-4.5', 'https://api.x.ai/v1', 500_000],
   ])('writes official context metadata for %s/%s', async (providerName, modelId, baseURL, contextWindow) => {
-    const { buildProviderSelection, OPENCLAW_ENGINE_CONTEXT_WINDOW_CEILING } = await import('./openclawConfigSync');
+    const { buildProviderSelection } = await import('./openclawConfigSync');
 
     const selection = buildProviderSelection({
       apiKey: 'test-key',
@@ -2618,13 +2658,12 @@ describe('OpenClawConfigSync runtime config output', () => {
       modelName: modelId,
     });
 
-    // 官方声明的 50–105 万窗口，下发引擎前统一被钳到上限（理由见常量块注释）：
-    // 引擎的自动压缩贴着声明窗口触发，长会话会一直拖到末尾才压。
+    // 官方声明的 50–105 万窗口原样下发；maxTokens 不受影响。
     expect(selection.providerConfig.models[0]).toMatchObject({
       id: modelId,
       input: ['text', 'image'],
       reasoning: true,
-      contextWindow: Math.min(contextWindow, OPENCLAW_ENGINE_CONTEXT_WINDOW_CEILING),
+      contextWindow,
     });
   });
 
@@ -2648,8 +2687,8 @@ describe('OpenClawConfigSync runtime config output', () => {
     expect(selection.primaryModel).toBe(`${OpenClawProviderId.Minimax}/MiniMax-M2.7`);
     expect(selection.providerConfig.api).toBe(OpenClawApi.AnthropicMessages);
     expect(selection.providerConfig.auth).toBe(AuthType.ApiKey);
-    // MiniMax 官方声明 204_800 → 钳到 20 万；maxTokens 不受影响。
-    expect(selection.providerConfig.models[0].contextWindow).toBe(200_000);
+    // MiniMax 官方声明 204_800 原样下发；maxTokens 不受影响。
+    expect(selection.providerConfig.models[0].contextWindow).toBe(204_800);
     expect(selection.providerConfig.models[0].maxTokens).toBe(131_072);
   });
 
@@ -2680,8 +2719,8 @@ describe('OpenClawConfigSync runtime config output', () => {
     });
 
     expect(selection.providerConfig.api).toBe(OpenClawApi.AnthropicMessages);
-    // 输入声明 1_000_000 → 钳到 20 万；maxTokens 不受影响。
-    expect(selection.providerConfig.models[0].contextWindow).toBe(200_000);
+    // 输入声明 1_000_000 原样下发；maxTokens 不受影响。
+    expect(selection.providerConfig.models[0].contextWindow).toBe(1_000_000);
     expect(selection.providerConfig.models[0].maxTokens).toBe(8192);
   });
 
@@ -2703,8 +2742,8 @@ describe('OpenClawConfigSync runtime config output', () => {
     });
 
     expect(selection.providerConfig.api).toBe(OpenClawApi.AnthropicMessages);
-    // 输入声明 1_000_000 → 钳到 20 万；maxTokens 不受影响。
-    expect(selection.providerConfig.models[0].contextWindow).toBe(200_000);
+    // registry 兜出的声明值 1_000_000 原样下发；maxTokens 不受影响。
+    expect(selection.providerConfig.models[0].contextWindow).toBe(1_000_000);
     expect(selection.providerConfig.models[0].maxTokens).toBe(8192);
   });
 

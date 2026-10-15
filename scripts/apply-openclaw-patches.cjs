@@ -1466,6 +1466,39 @@ v20260801StrongPatchValidators['openclaw-windows-spawn-denied-hint.patch'] = [
   },
 ];
 
+// Mid-turn precheck stops the attempt with a synthetic assistant error, then
+// truncates the oversized tool results and resumes the SAME run. The lifecycle
+// publisher used to report that internal retry as a terminal `error`, so the
+// desktop sidebar and cron settlement marked a live run as failed while it kept
+// working under the same runId. The marker predicate moves next to the signal it
+// describes so the publisher and the transcript cleanup share one definition.
+v20260801StrongPatchValidators['openclaw-midturn-precheck-no-terminal-error.patch'] = [
+  {
+    file: 'src/agents/embedded-agent-subscribe.handlers.lifecycle.ts',
+    snippets: [
+      'isMidTurnPrecheckAssistantError(lastAssistant)',
+      'suppressed a terminal lifecycle event for a mid-turn precheck retry',
+    ],
+  },
+  {
+    file: 'src/agents/embedded-agent-runner/run/midturn-precheck.ts',
+    snippets: [
+      'export function isMidTurnPrecheckAssistantError(message: AgentMessage | undefined): boolean {',
+      'message.errorMessage === MID_TURN_PRECHECK_ERROR_MESSAGE',
+    ],
+  },
+  {
+    file: 'src/agents/embedded-agent-runner/run/attempt-transcript-helpers.ts',
+    snippets: [
+      'import { isMidTurnPrecheckAssistantError } from "./midturn-precheck.js";',
+      'const removedActiveError = isMidTurnPrecheckAssistantError(messages.at(-1));',
+    ],
+    forbiddenSnippets: [
+      'function isMidTurnPrecheckAssistantError(message: AgentMessage | undefined): boolean {',
+    ],
+  },
+];
+
 v20260801StrongPatchValidators['openclaw-channel-pairing-list-details.patch'] = [
   {
     file: 'packages/gateway-protocol/src/schema/channel-pairing.ts',

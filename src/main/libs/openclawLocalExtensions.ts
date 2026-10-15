@@ -885,18 +885,149 @@ export const syncBundledThirdPartyOpenClawExtensionsIntoThirdPartyDir = async ()
   return { sourceDir, targetDir, copied };
 };
 
+/** True for source entrypoints that need compiled JavaScript to be usable. */
+const isTypeScriptPluginEntry = (entry: string): boolean =>
+  ['.ts', '.mts', '.cts'].includes(path.extname(entry).toLowerCase());
+
 /**
- * Heal third-party plugin dirs left incomplete by an interrupted
- * `copyExtensionDirCleanly` (rm + full re-copy can be cut short by a full disk
- * or a killed process, leaving a dir whose files exist but whose
- * `openclaw.plugin.json` is gone). The gateway then rejects the whole config
- * as invalid and startup dies BEFORE the background lazy sync gets a chance to
- * run — so recovery must live on the startup path itself.
+ * Built runtime candidates for a TypeScript package entry — mirrored from the
+ * engine's `listBuiltRuntimeEntryCandidates`
+ * (openclaw/src/plugins/package-entrypoints.ts). Kept in sync by hand: the
+ * engine owns the contract, this copy only has to answer "is this entry
+ * satisfiable in the target dir".
+ */
+const listBuiltRuntimeEntryCandidates = (entry: string): string[] => {
+  if (!isTypeScriptPluginEntry(entry)) {
+    return [];
+  }
+  const normalized = entry.replace(/\\/g, '/');
+  const withoutExtension = normalized.replace(/\.[^.]+$/u, '');
+  const normalizedRelative = normalized.replace(/^\.\//u, '');
+  const distWithoutExtension = normalizedRelative.startsWith('src/')
+    ? `./dist/${normalizedRelative.slice('src/'.length).replace(/\.[^.]+$/u, '')}`
+    : `./dist/${withoutExtension.replace(/^\.\//u, '')}`;
+  const withJavaScriptExtensions = (basePath: string) => [
+    `${basePath}.js`,
+    `${basePath}.mjs`,
+    `${basePath}.cjs`,
+  ];
+  const candidates = [
+    ...withJavaScriptExtensions(distWithoutExtension),
+    ...withJavaScriptExtensions(withoutExtension),
+  ];
+  return [...new Set(candidates)].filter((candidate) => candidate !== normalized);
+};
+
+const readPluginManifestMetadata = (pluginDir: string): Record<string, unknown> | null => {
+  try {
+    const parsed = JSON.parse(
+      fs.readFileSync(path.join(pluginDir, 'package.json'), 'utf8'),
+    ) as { openclaw?: unknown } | null;
+    const openclaw = parsed?.openclaw;
+    return openclaw && typeof openclaw === 'object' && !Array.isArray(openclaw)
+      ? (openclaw as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+};
+
+const readManifestStringList = (value: unknown): string[] =>
+  Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+    : [];
+
+const readManifestString = (value: unknown): string | null =>
+  typeof value === 'string' && value.trim().length > 0 ? value.trim() : null;
+
+/** A source entry → the set of paths of which at least ONE must exist. */
+const pluginEntryCandidateGroup = (entry: string): string[] => {
+  const built = listBuiltRuntimeEntryCandidates(entry);
+  return built.length > 0 ? built : [entry];
+};
+
+/**
+ * Entry files the engine INSISTS on finding, as "at least one of these" groups.
  *
- * This is deliberately cheap in the common case: one `existsSync` per bundled
- * plugin dir (microseconds). A copy only fires for the rare dir that is
+ * Mirrors `validatePackageExtensionEntriesForInstall`
+ * (openclaw/src/plugins/package-entry-resolution.ts): `openclaw.runtimeExtensions[i]`
+ * and `openclaw.runtimeSetupEntry` are `requireExisting: true`; without a runtime
+ * pair the engine falls back to the source entry `openclaw.extensions[i]` /
+ * `openclaw.setupEntry` and accepts it when the file itself exists (TypeScript
+ * source instead needs one of its built candidates).
+ *
+ * One missing entry is enough for the engine to declare the WHOLE openclaw.json
+ * invalid and refuse to start the gateway — which is why this list, not the
+ * mere presence of `openclaw.plugin.json`, is the right completeness check.
+ */
+const listRequiredPluginEntryGroups = (pluginDir: string): string[][] => {
+  const openclaw = readPluginManifestMetadata(pluginDir);
+  if (!openclaw) {
+    return [];
+  }
+
+  const extensions = readManifestStringList(openclaw.extensions);
+  const runtimeExtensions = readManifestStringList(openclaw.runtimeExtensions);
+
+  const groups: string[][] = [];
+  extensions.forEach((entry, index) => {
+    const runtimeEntry = runtimeExtensions[index];
+    groups.push(runtimeEntry ? [runtimeEntry] : pluginEntryCandidateGroup(entry));
+  });
+
+  const setupEntry = readManifestString(openclaw.setupEntry);
+  if (setupEntry) {
+    const runtimeSetupEntry = readManifestString(openclaw.runtimeSetupEntry);
+    groups.push(runtimeSetupEntry ? [runtimeSetupEntry] : pluginEntryCandidateGroup(setupEntry));
+  }
+
+  return groups;
+};
+
+/**
+ * Which of the source plugin dir's engine-required files the target is missing.
+ * Empty array = the target is good enough for the gateway to accept the config.
+ */
+const findMissingPluginFiles = (sourceEntry: string, targetEntry: string): string[] => {
+  const missing: string[] = [];
+
+  // Without the manifest the plugin is not even discovered — the pre-2026-10-15
+  // failure mode, still covered.
+  if (!fs.existsSync(path.join(targetEntry, 'openclaw.plugin.json'))) {
+    missing.push('openclaw.plugin.json');
+  }
+
+  for (const group of listRequiredPluginEntryGroups(sourceEntry)) {
+    if (!group.some((relative) => fs.existsSync(path.join(targetEntry, relative)))) {
+      missing.push(group.join(' | '));
+    }
+  }
+
+  return missing;
+};
+
+/**
+ * Heal third-party plugin dirs left incomplete by an interrupted copy
+ * (`copyExtensionDirCleanly` / `syncBundledThirdPartyOpenClawExtensionsIntoThirdPartyDir`
+ * rm first and re-copy second; a killed process or a full disk cuts that pair
+ * short, leaving a dir with SOME files but not all). The gateway then rejects
+ * the whole config as invalid and startup dies BEFORE the background lazy sync
+ * gets a chance to run — so recovery must live on the startup path itself.
+ *
+ * The completeness check is `findMissingPluginFiles`: it asks for every entry
+ * the engine demands, not just for the manifest. 2026-10-15 现场驱动 —— 客户机
+ * `third-party-extensions/openclaw-lark` 的 manifest 与 index.js 都在、唯独
+ * `setup-entry.js` 丢了，引擎报 `plugins.entries.openclaw-lark: plugin
+ * openclaw-lark: setup entry not found: setup-entry.js` 并拒绝启动。旧判据只看
+ * `openclaw.plugin.json` 在不在，正好把这一整类「manifest 在、入口丢」的残骸
+ * 全部跳过 —— 那次自愈因此没生效，只能人工 robocopy。
+ *
+ * Deliberately cheap in the common case: a `readFileSync` + an `existsSync` per
+ * declared entry, per bundled plugin dir. A copy only fires for a dir that is
  * actually broken, and it never rm's — missing files are copied in, existing
- * ones preserved, so an interrupted heal cannot make things worse.
+ * ones preserved, so an interrupted heal cannot make things worse. Being a
+ * little eager is safe for the same reason: a false positive just backfills
+ * files that the bundled copy was supposed to own anyway.
  *
  * See docs/engine-diagnostics/2026-08-14-bundled-plugin-sync-lazy-fix.md §2.5.
  */
@@ -913,7 +1044,12 @@ export const healBrokenThirdPartyExtensionDirs = (): string[] => {
   // Critical manifests must come fresh from source even when partially written;
   // everything else is backfilled only if missing (no overwrite), so healing a
   // broken dir never rewrites e.g. a full node_modules tree on the startup path.
-  const healOne = (sourceEntry: string, targetEntry: string, name: string): boolean => {
+  const healOne = (
+    sourceEntry: string,
+    targetEntry: string,
+    name: string,
+    missing: string[],
+  ): boolean => {
     try {
       for (const critical of ['openclaw.plugin.json', 'package.json']) {
         const s = path.join(sourceEntry, critical);
@@ -924,6 +1060,9 @@ export const healBrokenThirdPartyExtensionDirs = (): string[] => {
         }
       }
       cpRecursiveSync(sourceEntry, targetEntry, { force: false });
+      console.log(
+        `[OpenClaw] healed incomplete third-party extension dir ${name} (was missing: ${missing.join(', ')})`,
+      );
       return true;
     } catch (err) {
       console.warn(`[OpenClaw] failed to heal broken extension dir ${name}:`, err);
@@ -936,14 +1075,14 @@ export const healBrokenThirdPartyExtensionDirs = (): string[] => {
     if (!entry.isDirectory()) {
       continue;
     }
-    if (!fs.existsSync(path.join(sourceDir, entry.name, 'openclaw.plugin.json'))) {
+    const sourceEntry = path.join(sourceDir, entry.name);
+    if (!fs.existsSync(path.join(sourceEntry, 'openclaw.plugin.json'))) {
       continue;
     }
     const targetEntry = path.join(targetDir, entry.name);
-    if (!fs.existsSync(path.join(targetEntry, 'openclaw.plugin.json'))) {
-      if (healOne(path.join(sourceDir, entry.name), targetEntry, entry.name)) {
-        healed.push(entry.name);
-      }
+    const missing = findMissingPluginFiles(sourceEntry, targetEntry);
+    if (missing.length > 0 && healOne(sourceEntry, targetEntry, entry.name, missing)) {
+      healed.push(entry.name);
     }
   }
   return healed;

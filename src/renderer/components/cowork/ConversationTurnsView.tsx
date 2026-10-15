@@ -30,6 +30,8 @@ export interface ConversationTurnsViewProps {
   localServiceDirectory?: string;
   onOpenLocalService?: (artifact: Artifact) => void;
   onReEdit?: (message: CoworkMessage) => void;
+  /** 以当前时间重发这一条（重跑这一轮）。readOnly 时由本组件置空。 */
+  onResend?: (message: CoworkMessage) => void;
   /** When true, hides re-edit buttons and other interactive elements */
   readOnly?: boolean;
   className?: string;
@@ -59,6 +61,7 @@ const ConversationTurnsView: React.FC<ConversationTurnsViewProps> = ({
   localServiceDirectory,
   onOpenLocalService,
   onReEdit,
+  onResend,
   readOnly = false,
   className,
   headerAgent = null,
@@ -123,6 +126,7 @@ const ConversationTurnsView: React.FC<ConversationTurnsViewProps> = ({
                   skills={skills}
                   marketplaceKits={marketplaceKits}
                   onReEdit={readOnly ? undefined : onReEdit}
+                  onResend={readOnly ? undefined : onResend}
                 />
               </div>
             )}

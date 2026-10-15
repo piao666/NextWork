@@ -544,6 +544,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     copyToClipboard: '复制到剪贴板',
     copySucceeded: '复制成功',
     coworkReEdit: '重新编辑',
+    coworkResend: '重新发送',
     coworkSelectedTextAddToChat: '添加到对话',
     coworkSelectedTextAskInSideChat: '在侧边聊天中提问',
     coworkSelectedTextSnippetCount: '{count} 个已选文本片段',
@@ -2222,11 +2223,25 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     //（2026-10-12 诊断包 698a3a45）。
     //
     // 与上面 InputTooLong 分开写，是因为**动作相反**：那条是「这次发出去的东西太大」，
-    // 缩一缩再发；这条是「这段对话本身装不下」，用户手里没有可缩的东西 —— 唯一出路是
-    // 新建对话。「自动整理」沿用提问卡片那套既定说法（coworkContextOverflowCardDescription
-    // 的「先整理一下前面的过程记录」），不再另造词。
+    // 缩一缩再发；这条是「这段对话本身装不下」，用户手里没有可缩的东西 —— 出路是整理
+    // 上下文或新建对话，两条都在提问卡片上（见 outputLimitPrompt 的
+    // resolveOutputLimitPromptMode，compactionFailed 形态）。
     //
     // ⚠️ 不提「重试」：原样重发必然再撞同一堵墙（撑爆窗口的是历史，不是这一句）。
+    //
+    // 2026-10-15 当天这句一度被改成与 coworkErrorModelRequestFailed 一字不差、并顺带
+    // 把提问卡片摘掉（当时记的理由是用户那句「按照普通报错显示」）；**当天恢复** ——
+    // 用户澄清那句话被读反了：「要弹，我之前描述的有问题，这块本身是跟 agent 进行的
+    // 交互功能，进行拆分用的。我是说对话过程中的上下文压缩失败的报错**要处理**懂么」。
+    //「要处理」= 别把引擎的技术判词原样摆给用户，用那张现成卡片接住它。于是文案跟着
+    // 卡片一起回到上下文判词，「自动整理」沿用卡片那套既定说法
+    //（coworkContextOverflowCardDescription 的「先整理一下前面的过程记录」），不另造词。
+    //
+    // 它现在的落点是**历史轮次卡片**（以及卡片没能出场时）：本轮有卡片在输入框槽位接住，
+    // 翻回旧轮次看到的就是这句判词。
+    //
+    // ⚠️ 改这句时**两份表必须同步**（这里与 src/main/i18n.ts）：coworkActiveError 的
+    // isNamedCauseCopy 是按落库的整句比对的。
     coworkErrorContextOverflow:
       '当前对话内容已超出模型可处理的上下文，自动整理也没能继续。请新建对话重新开始，原对话记录仍会保留。',
     coworkErrorMessageTooLarge:
@@ -2340,6 +2355,15 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // 用户看到的都只有一条空白，所以文案直说失败 + 点出常见原因。⚠️ 与 main 侧一字不差：
     // 渲染侧判「这条错误说没说清原因」是整句比对，分叉就永远比不中。
     coworkErrorCronRunNoResult: '本次定时任务运行失败：这一轮没有跑完，也没有任何结果。常见原因是运行过程中应用退出或被重启。',
+    // 定时任务**跑完了、引擎报 ok，却一个字产出都没有**。与上一条的分界是「跑没跑完」：
+    // 上一条连终态事件都没等到（客户端等满追踪窗口后补判），这条**有**终态、引擎认为
+    // 成功、状态也已结算成 completed，只是产出是空的。
+    // 现场（2026-10-15 用户报障，会话 d9d12f67 / job 7a8de524「科技早报」）：11:08:27
+    // 结算成 completed、11:09:11 同步回来是 empty history —— 定时任务页写「已完成」、
+    // 会话里没有正文。用户原话：「任务你说完成，应该有结果，但是现在没返回结果懂么？」。
+    // 落点在 openclawRuntimeAdapter 的 settleCronRunWithoutOutput。
+    // ⚠️ 与 main 侧一字不差：渲染侧判「这条错误说没说清原因」是整句比对，分叉就永远比不中。
+    coworkErrorCronRunNoOutput: '本次定时任务跑完了，但没有产生任何结果。请重新运行一次。',
     // 输出长度上限的**交互提醒卡片**上的按钮与文案（2026-10-10）。这一种的出口不是
     //「重发上一条用户消息」，而是「接着做」或「换个上下文重来」，判定与理由见
     // coworkActiveError 的 outputLimitStopped / outputLimitNoSpace。
@@ -2381,6 +2405,13 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // 2026-10-12 起这条出路**真的建一个新会话**并带着上下文切过去（原来只是回首页），
     // 所以小字要说清「带过去什么」，不然用户以为又是白板重开。
     coworkOutputLimitNewChatHint: '这次对话留在侧边栏，新对话会带上已完成的部分接着做。',
+    // 源会话里的收尾通知（见 CoworkSessionDetail 的 handleOutputLimitNewChat）。
+    // **只在定时任务会话上出现**：那条路会把任务的归属换绑到新会话、并停掉源会话在
+    // 引擎侧的运行（`openclawRuntimeAdapter.stopSession`），于是这条对话从此不再被这个
+    // 任务写入了。不写这一句的话，用户点回侧边栏里这条已经降级成普通历史的会话，只看
+    // 到一段戛然而止的记录，不知道任务去了哪 —— 他要的原话就是「老的应该显示已在某个
+    // 对话里面新执行了」。普通会话没有归属可换，也就不需要这条。
+    coworkOutputLimitRebindNotice: '这个任务已在新的对话里继续执行，本对话不再运行它。',
     // 「新建对话」落到新会话里的那条小结（见 CoworkSessionDetail 的
     // buildOutputLimitHandoffSummary）：把上一段对话的落点摆出来，再问一句要不要接着做。
     coworkHandoffSummaryIntro: '上一段对话已经到了模型能处理的长度上限，我把要点整理到这条新对话里接着做：',
@@ -4725,6 +4756,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     copyToClipboard: 'Copy to Clipboard',
     copySucceeded: 'Copied',
     coworkReEdit: 'Re-edit',
+    coworkResend: 'Resend',
     coworkSelectedTextAddToChat: 'Add to chat',
     coworkSelectedTextAskInSideChat: 'Ask in side chat',
     coworkSelectedTextSnippetCount: '{count} selected text excerpt(s)',
@@ -6476,9 +6508,32 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
       'The image is too large for the current model. Compress it and try again.',    coworkErrorInputTooLong:
       'Input too long, exceeding model context limit. Please shorten the conversation and try again.',
     // See CoworkErrorI18nKey.ContextOverflow in common/coworkErrorClassify.ts
-    // (2026-10-12 diagnostics bundle 698a3a45). Distinct from InputTooLong above:
-    // that one is "what you sent was too big", this one is "this conversation no
-    // longer fits" — nothing to shrink, so a new chat is the only way out.
+    // (2026-10-12 diagnostics bundle 698a3a45).
+    //
+    // Distinct from InputTooLong above: that one is "what you sent was too big", this
+    // one is "this conversation no longer fits" — nothing to shrink, so tidying up the
+    // context or starting a new chat is the way out. Both live on the question card
+    // (see resolveOutputLimitPromptMode, the compactionFailed shape).
+    //
+    // ⚠️ Never say "Retry": resending the same message walks straight back into the
+    // same wall — what blew the window is the history, not that one message.
+    //
+    // On 2026-10-15 this copy briefly became word-for-word identical to
+    // coworkErrorModelRequestFailed and the card was pulled at the same time (the
+    // reason recorded then was the user's "just show it as an ordinary error").
+    // Reverted the same day — the user clarified that line had been read backwards:
+    // "要弹 … 我是说对话过程中的上下文压缩失败的报错要处理懂么" ("it should pop up …
+    // I mean the context-compaction failure *during a conversation* has to be
+    // handled"). Handling it means not dumping the engine's verdict on the user but
+    // catching it with that existing card, so the copy went back to the context
+    // verdict too. "Automatic tidy-up" follows the card's own wording
+    // (coworkContextOverflowCardDescription), no new coinage.
+    //
+    // Its remaining surface is the **history-turn card** (and any case where the card
+    // cannot take the slot); the live turn is caught by the card itself.
+    //
+    // Keep in sync with src/main/i18n.ts: isNamedCauseCopy compares whole
+    // sentences against what was written to the database.
     coworkErrorContextOverflow:
       'This conversation has outgrown the model\'s context window, and automatic tidy-up could not recover it. Start a new chat to continue — this conversation will be preserved.',
     coworkErrorMessageTooLarge:
@@ -6589,6 +6644,7 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // run tracking window expires or after a restart finds a stale 执行中 leftover.
     // Keep identical to the main-process copy.
     coworkErrorCronRunNoResult: 'This scheduled run failed: it did not finish and produced no result. The usual cause is the app being closed or restarted while it was running.',
+    coworkErrorCronRunNoOutput: 'This scheduled run finished but produced no result. Please run it again.',
     // Buttons and copy for the output-limit **interactive reminder card** (2026-10-10).
     // See coworkActiveError.outputLimitStopped / outputLimitNoSpace for why this case
     // exits differently. The "outputLimit" in the first three keys is a leftover: they
@@ -6630,6 +6686,10 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkContextOverflowCompactHint: 'Tidy up the earlier process log first — only then does "continue" mean anything.',
     coworkOutputLimitContinueHint: 'Pick up where it stopped; finished work is not redone.',
     coworkOutputLimitNewChatHint: 'Keep this conversation in the sidebar — the new one picks up what is already done.',
+    // Closing notice left in the *source* conversation; see handleOutputLimitNewChat.
+    // Scheduled-task sessions only: that path rebinds the job to the new conversation and
+    // stops the source conversation's engine-side run, so nothing writes here any more.
+    coworkOutputLimitRebindNotice: 'This task now continues in a new conversation; it will no longer run here.',
     coworkHandoffSummaryIntro: 'The previous conversation hit the length limit — here is the gist, carried into this new one:',
     coworkHandoffSummaryLastRequest: 'Your latest request: ',
     coworkHandoffSummaryLastWork: 'What I got done: ',

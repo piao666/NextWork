@@ -1351,6 +1351,31 @@ export const messageMetaClassName = (
 
 // ── Context compaction helpers ───────────────────────────────────────────────
 
+/**
+ * 这条上下文压缩消息该不该出现在对话流里。
+ *
+ * 目前只挡 `Failed` 一种（2026-10-15 用户口径）：「上下文压缩对于用户来说他不知道怎么压缩，
+ * 你知道告诉他成功、压缩中就行了。这块其他的报错不要展示懂么？上下文压缩报错他不理解。
+ * 有报错就是bug，咱自己修懂么？」—— 所以这条内部分隔线只留三种可见形态：
+ * 压缩中、压缩已完成（含「已完成，正在继续任务」），没有「未完成」。
+ *
+ * 为什么隐藏是安全的，而不是掩盖问题：压缩是引擎的内部动作，用户既不能重试也修不了它。
+ * 把「未完成」摆出来，用户手里没有任何动作可做；真正需要让用户知道的是压缩没成功**之后**
+ * 会发生什么（下一轮照样溢出），而那件事自有另一条链路的报错去说，不该由这条内部状态替它发声。
+ *
+ * ⚠️ 隐藏**只发生在展示层**，落库的 `status: failed` 一个字都不动
+ * （产生侧 openclawRuntimeAdapter 的 handleAgentCompactionEvent 与 :17656 那条
+ * Running -> Failed 收尾兜底都不改）：诊断包与现场取证要靠它，「引擎到底压没压成」
+ * 是排查溢出类故障的第一手证据，删掉就再也查不了了。
+ *
+ * 与下面 getContextCompactionMessageLabel 的分工：那条只负责「这条消息显示成什么字」，
+ * 判「这条消息还要不要显示」在这一层，所以调用方要先问这里、再问那里。
+ */
+export const shouldHideContextCompactionMessage = (message: CoworkMessage): boolean => (
+  isContextCompactionMessage(message)
+  && message.metadata?.status === ContextCompactionStatus.Failed
+);
+
 export const getContextCompactionMessageLabel = (message: CoworkMessage, fallbackContent: string): string => {
   if (message.metadata?.mode === ContextCompactionMode.Manual && fallbackContent.trim()) {
     return fallbackContent;
@@ -1362,6 +1387,9 @@ export const getContextCompactionMessageLabel = (message: CoworkMessage, fallbac
     case ContextCompactionStatus.Retrying:
       return i18nService.t('coworkContextCompactionRetrying');
     case ContextCompactionStatus.Failed:
+      // 到不了这里：shouldHideContextCompactionMessage 已经把 Failed 挡在渲染之前。
+      // 留着这一支是为了 —— 万一将来 Failed 又需要可见，改的是上面那一个判据，
+      // 而不是在这里临时换一句文案（换文案等于对用户撒谎说「已完成」）。
       return i18nService.t('coworkContextCompactionFailed');
     case ContextCompactionStatus.Completed:
       return i18nService.t('coworkContextCompactionCompleted');

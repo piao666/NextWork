@@ -28,6 +28,11 @@ import {
  * 的是同一个问题「这段对话装不下了怎么办」，所以并到同一个槽位。守的东西一样：①形态与
  * 出路不能写反；②合成出来的东西**真的能被那套组件吃下去**。后半条用
  * `parseQuestionItems` 加真渲染来守，光断言「我拼了个对象」没有意义。
+ *
+ * ⚠️ 第三种形态 2026-10-15 当天摘过又装回：摘的时候记的是用户那句「按照普通报错显示」，
+ * 当天用户澄清那句被读反了 ——「要弹，我之前描述的有问题，这块本身是跟 agent 进行的
+ * 交互功能，进行拆分用的。我是说对话过程中的上下文压缩失败的报错**要处理**懂么」。
+ * 所以下面那条判定用例照旧断言 `compactionFailed`（一度断言过 null）。
  */
 
 // ── 形态判定 ────────────────────────────────────────────────────────────────
@@ -52,7 +57,12 @@ test('resolveOutputLimitPromptMode：只是没写完 → replyTruncated', () => 
   })).toBe('replyTruncated');
 });
 
-test('resolveOutputLimitPromptMode：自动整理失败 → compactionFailed', () => {
+test('resolveOutputLimitPromptMode：自动整理失败 → compactionFailed（要弹卡片）', () => {
+  // 2026-10-15 当天这条一度断言 null（口径「按照普通报错显示」，见本文件头的说明），
+  // 同一天恢复 —— 用户澄清那句话被读反了：「要弹，我之前描述的有问题，这块本身是跟
+  // agent 进行的交互功能，进行拆分用的。我是说对话过程中的上下文压缩失败的报错**要处理**
+  // 懂么」。所谓「处理」= 别把引擎的技术判词直接摆给用户，用这张现成卡片接住它。
+  // 判据一个字没动：仍然是 isContextOverflowMessage 认出来的那个字段。
   expect(resolveOutputLimitPromptMode({
     outputLimitNoSpace: false,
     outputLimitStopped: false,
@@ -89,6 +99,25 @@ test('合成出来的 permission 能被 parseQuestionItems 解开，且解析结
   expect(items[0]?.options).toHaveLength(2);
   // 岔路口只有两条出路，不该给「其他 请输入自定义答案」—— 自由文本在这里没有意义。
   expect(items[0]?.isOther).toBe(false);
+  // 必须允许空答案：组件里 `hasAnswer` 对 optional 的题直接放行，这是「点跳过不再被
+  // 拦成『还有题目未作答』」的充分条件（2026-10-15 用户报障）。
+  expect(items[0]?.optional).toBe(true);
+});
+
+test('跳过（空答案）落回默认主出路，不会被当成「答了别的」', () => {
+  // 跳过的回执形状：behavior=allow，但一个答案都没带（卡片上没勾任何选项）。
+  // 三条出路里 default 必须是 primary —— 用户点「跳过」的意思就是「你按默认来」。
+  const empty = { behavior: 'allow' as const, updatedInput: { answers: {} } };
+  for (const mode of ['contextFull', 'replyTruncated', 'compactionFailed'] as const) {
+    expect(resolveOutputLimitChoice(empty, mode)).toBe('primary');
+  }
+  // 认不出的答复（答了别的）同样落 primary —— 两条出路里「继续做」永远是安全的那条。
+  expect(
+    resolveOutputLimitChoice(
+      { behavior: 'allow', updatedInput: { answers: { [OUTPUT_LIMIT_QUESTION_ID]: '随便写的' } } },
+      'contextFull',
+    ),
+  ).toBe('primary');
 });
 
 test('requestId 由 (会话, 形态) 决定 —— 重渲染不会让卡片重挂载、勾选被打回', () => {
@@ -293,12 +322,15 @@ test('端到端 · 只是没写完：有可见输出的那一轮 → 提问卡�
 
 /**
  * 诊断包 698a3a45 第 444 条的现场：上下文溢出，引擎的**自动**整理也没能救回来。
- * 引擎原文落在 `errorDetail.rawErrorMessage`（主进程还会把分类后的中文判词写进
- * `metadata.error` 与 content —— 这里照原样用当时那条兜底文案，好还原「原文认不出、
- * 整条落到 ModelRequestFailed」的落库形态）。
+ * 引擎原文落在 `errorDetail.rawErrorMessage`；content 与 `metadata.error` 用的是当时
+ * 主进程落库的那句兜底文案 —— 这里**照原样保留**，顺便守住「这条现场不靠文案认」：
+ * 文案 2026-10-15 改过一版又改回来，判据始终是引擎原文与 `metadata.errorKey`
+ *（见 coworkActiveError 的 isContextOverflowMessage）。
  *
- * 用户当时的感受是「模型请求失败」，跟模型一点关系都没有：撑爆窗口的是前面那 445 条
- * 消息（五个大素材）。
+ * 撑爆窗口的是前面那 445 条消息（五个大素材），跟模型一点关系都没有，可当时用户看到的
+ * 感受就是「模型请求失败」。2026-10-15 这句感受一度被当成正解 —— 文案改成与
+ * ModelRequestFailed 一字不差、提问卡片一并摘掉；**当天恢复**：用户澄清那句被读反了，
+ *「要弹，我之前描述的有问题……我是说对话过程中的上下文压缩失败的报错要处理懂么」。
  */
 const compactionFailedTurn: CoworkMessage[] = [
   { id: 'u1', type: 'user', content: '生成一份 30 页以上的 Word 报告', timestamp: 1 },
@@ -320,9 +352,10 @@ const compactionFailedTurn: CoworkMessage[] = [
   },
 ];
 
-test('端到端 · 自动整理失败：转录消息 → 提问卡片先承认这次没成，主出路仍是「压缩并继续」', () => {
+test('端到端 · 自动整理失败：转录消息 → 提问卡片是「压缩并继续」', () => {
   const activeError = resolveActiveCoworkError(compactionFailedTurn);
   expect(activeError).not.toBeNull();
+  // 判据本身一个字没动：仍旧认得出「这是引擎的自动整理没救回来」。
   expect(activeError?.contextOverflow).toBe(true);
   // 它不是输出长度上限那两形态：引擎连 stopReason 都没给，判据全在那句原文上。
   expect(activeError?.outputLimitStopped).toBe(false);
@@ -333,16 +366,16 @@ test('端到端 · 自动整理失败：转录消息 → 提问卡片先承认�
 
   const html = renderToStaticMarkup(
     <CoworkQuestionWizard
-      permission={buildOutputLimitPermission('s1', 'compactionFailed')}
+      permission={buildOutputLimitPermission('s1', mode as 'compactionFailed')}
       onRespond={() => true}
     />,
   );
+  // 题面先承认「自动整理没成」，主出路仍与 contextFull 同一条：自动整理过的再手动整理
+  // 一次有意义（触发时机不同、这时用户已经知道发生了什么）。
   expect(html).toContain(i18nService.t('coworkCompactionFailedCardTitle'));
-  expect(html).toContain(i18nService.t('coworkCompactionFailedCardDescription'));
   expect(html).toContain(i18nService.t('coworkContextOverflowCompactAndContinue'));
   expect(html).toContain(i18nService.t('coworkOutputLimitNewChat'));
-  // 这条错误原来在错误条上挂着一个点下去必然失败的「重试」（撑爆窗口的是历史，
-  // 原样再发还是那份历史）—— 迁到卡片之后那个按钮就该消失。
+  // 这一形态同样**不给「重试」**：原样重发 = 那份顶穿窗口的历史再走一遍，必然再撞。
   expect(html).not.toContain(`>${i18nService.t('retry')}<`);
 });
 

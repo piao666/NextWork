@@ -18,6 +18,7 @@ import {
 } from "./embedded-agent-helpers.js";
 import { hasCommittedMessagingToolDeliveryEvidence } from "./embedded-agent-runner/delivery-evidence.js";
 import { hasAttemptTerminalState } from "./embedded-agent-runner/run/attempt-terminal-evidence.js";
+import { isMidTurnPrecheckAssistantError } from "./embedded-agent-runner/run/midturn-precheck.js";
 import { resolveFinalAssistantVisibleText } from "./embedded-agent-runner/run/helpers.js";
 import { isIncompleteTerminalAssistantTurn } from "./embedded-agent-runner/run/incomplete-turn-classification.js";
 import { runBestEffortCallback } from "./embedded-agent-subscribe.callback.js";
@@ -404,6 +405,23 @@ export function handleAgentEnd(
     }
     emitLifecycleTerminal();
   };
+
+  // Mid-turn precheck ends the attempt with a synthetic assistant error so the
+  // attempt runner can truncate tool results and resume the SAME run (see
+  // isMidTurnPrecheckAssistantError). That error is not a terminal outcome:
+  // publishing it as lifecycle `error` tells every consumer — the desktop
+  // sidebar, cron settlement — that a live run has failed, while the run keeps
+  // working under the same runId and finishes successfully moments later.
+  // Suppress the terminal here and drop the marker so that a later agent_end
+  // reports its own result instead of inheriting this one.
+  if (isMidTurnPrecheckAssistantError(lastAssistant)) {
+    ctx.log.debug(
+      `embedded run agent end: suppressed a terminal lifecycle event for a mid-turn precheck retry: runId=${ctx.params.runId}`,
+    );
+    suppressTerminalDelivery();
+    ctx.state.lastAssistant = undefined;
+    return;
+  }
 
   let beforeTerminalDelivery:
     | BeforeTerminalDeliveryDecision

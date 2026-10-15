@@ -1201,8 +1201,17 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     collaborationMode: CoworkCollaborationModeType = CoworkCollaborationMode.Default,
     capabilitySelectionOverride?: { skillIds: string[]; kitIds: string[] },
     skillPlacements?: CoworkSkillPlacement[],
+    targetSessionId?: string,
   ) => {
     if (!currentSession) return false;
+    // 这一轮打在哪个会话上。平时就是当前视图那个；**超限卡片「新建对话」**那条路
+    // 会显式给出刚 fork 出来的新会话 id —— 那一刻 React 还没重渲染，闭包里的
+    // currentSession 仍是**源会话**，照它发出去等于把「继续」打回那个已经装不下的
+    // 旧会话（2026-10-14 用户报的 bug 3），卡片会原地再弹一次。
+    // 只覆盖 id：模型 / agent 沿用源会话，fork 出来的新会话本来就继承它们。
+    const targetSession = targetSessionId && targetSessionId !== currentSession.id
+      ? { ...currentSession, id: targetSessionId }
+      : currentSession;
     // Prevent duplicate submissions
     if (isContinuingRef.current) return false;
     if (openClawStatus?.phase === 'error') {
@@ -1211,7 +1220,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     }
 
     isContinuingRef.current = true;
-    const continueAgentId = getSessionAgentId(currentSession.agentId || currentAgentId);
+    const continueAgentId = getSessionAgentId(targetSession.agentId || currentAgentId);
     if (continueAgentId !== 'main') {
       await agentService.markAgentAsUsed(continueAgentId);
     }
@@ -1246,7 +1255,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       const directPending = directPendingRef.current;
       // 不再要求 `temp-` 前缀：直连会话现在会先落库（真 id），交接必须照样发生，
       // 否则引擎侧看不到这段上下文。
-      if (directPending && currentSession.id === directPending.tempSessionId) {
+      if (directPending && targetSession.id === directPending.tempSessionId) {
         const enginePhaseNow = coworkService.getOpenClawEngineStatusSnapshot()?.phase ?? 'unknown';
         const engineReadyNow = enginePhaseNow === 'running' || enginePhaseNow === 'ready';
         if (engineReadyNow) {
@@ -1255,21 +1264,21 @@ const CoworkView: React.FC<CoworkViewProps> = ({
           const promoteStartedAtMs = Date.now();
           isContinuingRef.current = true;
           try {
-            if (!currentSession.id.startsWith('temp-')) {
+            if (!targetSession.id.startsWith('temp-')) {
               // 就地接管：会话已经在库里，直接在同一个 id 上把转录作为一条组合
               // 消息发给引擎（引擎侧第一次见到这个 sessionId，没有历史，靠它
               // 衔接上下文）。读消息时 expandDirectReplayMessages 会把组合消息
               // 展开成逐条气泡，并与库里已有的直连消息按指纹去重。
               // 这样 id 稳定、列表不跳动，也不需要"新建一条再删掉旧的一条"。
               console.log(
-                `[CoworkDirect] handing persisted session ${currentSession.id} over to the engine at +${promoteStartedAtMs}ms`,
+                `[CoworkDirect] handing persisted session ${targetSession.id} over to the engine at +${promoteStartedAtMs}ms`,
               );
               // continueSession 不返回会话对象，而引擎回显的是那条组合消息
               // （coworkService 会整条跳过，避免把转录当成一坨气泡渲染）——
               // 所以这一轮的 user 气泡要在这里补上，否则用户刚发的话在当前视图里
               // 不显示。刷新/重进后由 expandDirectReplayMessages 还原成同样的形状。
               dispatch(addMessage({
-                sessionId: currentSession.id,
+                sessionId: targetSession.id,
                 message: {
                   id: `direct-handoff-user-${Date.now()}`,
                   type: 'user',
@@ -1278,7 +1287,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
                 },
               }));
               const handedOver = await coworkService.continueSession({
-                sessionId: currentSession.id,
+                sessionId: targetSession.id,
                 prompt: replayPrompt,
               });
               console.log(`[CoworkDirect] handoff finished at +${Date.now() - promoteStartedAtMs}ms ok=${Boolean(handedOver)}`);
@@ -1325,11 +1334,11 @@ const CoworkView: React.FC<CoworkViewProps> = ({
           // 直连轮是 stateless 的 chat/completions 调用，主进程读不到 session
           // 的 systemPrompt（那条兜底只对引擎轮有效），所以本轮选中的能力上下文
           // 必须自己带上。产品与 Agent 指令已改由 OpenClaw workspace 加载。
-          return runDirectStart(currentSession, {
+          return runDirectStart(targetSession, {
             prompt,
             systemPrompt: buildCoworkSystemPrompt(skillPrompt),
-            modelOverride: resolveUsableModelRef(currentSession.modelOverride || toOpenClawModelRef(currentAgentSelectedModel), availableModels) || undefined,
-            agentId: currentSession.agentId || currentAgentId,
+            modelOverride: resolveUsableModelRef(targetSession.modelOverride || toOpenClawModelRef(currentAgentSelectedModel), availableModels) || undefined,
+            agentId: targetSession.agentId || currentAgentId,
           });
         }
       }
@@ -1338,9 +1347,9 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       // `Session <id> not found`，被包成"模型请求失败，请检查网络后重试"——用户
       // 反复点"重试"永远无效就是这么来的（2026-09-21 主进程日志实测）。这里改走
       // 新建：等价于把这一轮重发一次，成功后会拿到真会话 id 并替换掉这条 temp。
-      if (currentSession.id.startsWith('temp-')) {
+      if (targetSession.id.startsWith('temp-')) {
         logCoworkViewModel(
-          `continue on unpersisted session ${currentSession.id}; restarting as a new session instead`,
+          `continue on unpersisted session ${targetSession.id}; restarting as a new session instead`,
         );
         return Boolean(await handleStartSession(
           prompt,
@@ -1366,7 +1375,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       const combinedSystemPrompt = buildCoworkSystemPrompt(skillPrompt);
 
       const sent = await coworkService.continueSession({
-        sessionId: currentSession.id,
+        sessionId: targetSession.id,
         prompt,
         systemPrompt: combinedSystemPrompt,
         activeSkillIds: displayDirectSkillIds.length > 0 ? displayDirectSkillIds : undefined,
@@ -1391,8 +1400,8 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         const defaultSkillIds = agents.find(agent => agent.id === continueAgentId)?.skillIds ?? [];
         dispatch(setActiveSkillIds(defaultSkillIds));
         dispatch(clearActiveKits());
-        dispatch(setDraftKitIds({ draftKey: currentSession.id, kitIds: [] }));
-        dispatch(setDraftSkillIds({ draftKey: currentSession.id, skillIds: defaultSkillIds }));
+        dispatch(setDraftKitIds({ draftKey: targetSession.id, kitIds: [] }));
+        dispatch(setDraftSkillIds({ draftKey: targetSession.id, skillIds: defaultSkillIds }));
       }
       return sent;
     } finally {

@@ -63,6 +63,8 @@ import {
   isGeneratedSkillCatalogRead,
   isIncompleteStopReason,
   isOpenClawToolLoopBlockedResultText,
+  isOutputLimitNoSpaceTurn,
+  isOutputLimitNoSpaceVisibleText,
   isPlanModeResponseComplete,
   isPlanModeSafeExecCommand,
   isSignificantAssistantStreamReset,
@@ -7420,7 +7422,10 @@ test('finished cron event syncs its persistent managed UI session', async () => 
 
     expect(syncSessionHistory).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(2_000);
-    expect(syncSessionHistory).toHaveBeenCalledWith(session.id, sessionKey);
+    // 第三个参数是 2026-10-15 加的：cron finish 的这一趟收尾同步要自带标记，拉了
+    // 空历史才能回头把 markCronSessionFinished 写下的 completed 改成 error
+    //（见 settleCronRunWithoutOutput / syncCronRunHistory 的 isCronRunFinish）。
+    expect(syncSessionHistory).toHaveBeenCalledWith(session.id, sessionKey, { isCronRunFinish: true });
   } finally {
     vi.useRealTimers();
   }
@@ -7456,7 +7461,7 @@ test('finished isolated cron event syncs the stable scheduled-task conversation'
       expect.objectContaining({ action: 'finished', status: 'ok' }),
     );
     await vi.advanceTimersByTimeAsync(2_000);
-    expect(syncSessionHistory).toHaveBeenCalledWith(session.id, cronSessionKey);
+    expect(syncSessionHistory).toHaveBeenCalledWith(session.id, cronSessionKey, { isCronRunFinish: true });
   } finally {
     vi.useRealTimers();
   }
@@ -12319,4 +12324,23 @@ test('a user turn start older than the grace window stops shielding the session'
 
   expect(syncCronRunStatus(adapter, session.id)).toBe(true);
   expect(session.status).toBe('error');
+});
+
+// 输出额度被夹到 1 个 token 时，模型只来得及吐几个字就撞 length（诊断包 7edb406b
+// 实测三轮「这是一个」「用户」「用户」）。这几个字符以下算「几乎没有吐字」。
+test('isOutputLimitNoSpaceTurn 认「几乎没有可见输出」', () => {
+  expect(isOutputLimitNoSpaceVisibleText('用户')).toBe(true);
+  expect(isOutputLimitNoSpaceVisibleText('')).toBe(true);
+  expect(isOutputLimitNoSpaceVisibleText('这是一段完整的回答，模型正常写完了。')).toBe(false);
+});
+
+// ⚠️ 这一条钉住 2026-10-14 修的假阳性：取不到那条消息时 `?.content` 给 undefined，
+// 而 isOutputLimitNoSpaceVisibleText 对 undefined 回落空串、长度 0 ≤ 16 **恒真** ——
+// 等于把「取不到消息」判成「模型几乎没吐字」，白送一张「装不下」卡片。
+// resolveAssistantMessageIdForUsage 在会话里没有可见 assistant 消息时正是返回 undefined。
+test('取不到那条 assistant 消息时不判为「几乎没有可见输出」', () => {
+  expect(isOutputLimitNoSpaceTurn(undefined)).toBe(false);
+  expect(isOutputLimitNoSpaceTurn(null)).toBe(false);
+  // 消息在、正文是空串：这才是真的「一个字都没吐」。
+  expect(isOutputLimitNoSpaceTurn({ content: '' })).toBe(true);
 });

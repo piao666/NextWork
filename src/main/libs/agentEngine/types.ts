@@ -205,6 +205,14 @@ export interface CoworkRuntime {
   compactContext?(sessionId: string): Promise<{ compacted: boolean; reason?: string; usage?: CoworkContextUsage | null }>;
   getForkCompactionSummary?(sessionId: string, beforeCreatedAt?: number): Promise<CoworkForkCompactionSummary | null>;
   stopSession(sessionId: string): void;
+  /**
+   * 交接换绑专用（超限卡片「新建对话」）：把源会话在引擎侧的一切运行停掉，并让它彻底
+   * 闭嘴。与 stopSession 的差别只在「本地已经没有活跃 turn、引擎那一轮却还在跑」时
+   * 也按 sessionKey 停 —— 详见 openclawRuntimeAdapter 里的同名实现。
+   *
+   * 可选：别的 runtime 实现没有这条时，router 会退回 stopSession。
+   */
+  stopSessionForScheduledTaskHandoff?(sessionId: string): void;
   stopAllSessions(): void;
   respondToPermission(requestId: string, result: PermissionResult): void | Promise<void>;
   isSessionActive(sessionId: string): boolean;

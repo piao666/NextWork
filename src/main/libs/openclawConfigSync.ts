@@ -232,30 +232,114 @@ const OPENCLAW_DEEPSEEK_FALLBACK_REASONING_EFFORTS: readonly string[] = [
   'minimal', 'low', 'medium', 'high',
 ];
 /**
- * 下发给引擎的模型上下文窗口上限，对齐引擎自身的保守兜底
- * `DEFAULT_CONTEXT_TOKENS = 200_000`（openclaw/src/agents/defaults.ts）。
+ * 下发给引擎的模型上下文窗口**默认不设上限**，按声明值（服务端清单 / registry /
+ * runtime profile）原样透传。undefined 与非正数同样原样透传（判定语义同
+ * isValidContextWindow）。
  *
- * 为什么需要它：引擎的自动压缩只在 prompt 顶到「模型窗口 − reserve」时才触发
- * （preemptive-compaction.ts 的 `overflowTokens > 0`），而服务端清单给这些模型
- * 声明了 100 万窗口（constants.ts 中多处 1_000_000 / 1_048_576 / 1_050_000）。
- * 实测一个 99 轮长会话涨到 53.5 万 token 仍从未压过（诊断包 capsule.json 的
- * lastCompactedAt 为 undefined），每轮都把整部历史重送一遍，吐字明显变慢。
- * 压缩后由客户端连续性胶囊（coworkContinuityCapsule）接管上下文——该闭环
- * （引擎压缩事件 → refreshContinuityCapsule(PostCompaction) → 胶囊注入）已存在，
- * 只是从未被触发。
+ * 2026-10-08（commit 97ddd4fec）曾在这里钳到 20 万，动机是让引擎的自动压缩真的
+ * 触发：压缩只在 prompt 顶到「模型窗口 − reserve」时才启动（preemptive-compaction.ts
+ * 的 `overflowTokens > 0`），而服务端清单给这些模型声明了 100 万窗口
+ * （constants.ts 中多处 1_000_000 / 1_048_576 / 1_050_000），实测一个 99 轮长会话
+ * 涨到 53.5 万 token 仍从未压过，每轮都把整部历史重送一遍，吐字明显变慢。
  *
- * 只在「声明值 > 上限」时下调，undefined 与非正数原样透传（判定语义同
- * isValidContextWindow）。注意：maxTokens 的合法上界仍按**声明值**校验
- * （见 buildProviderSelection），不受此钳制影响——输出上限与压缩触发窗口是两件事。
+ * 2026-10-15 撤销该钳制（用户拍板）：**20 万远小于模型的真实能力，代价落在用户
+ * 头上就是「这次对话已经装不下了」。** 诊断包 a382a471（日报任务会话）即现场——
+ * 主线模型 lobsterai-server/deepseek-v4.1-flash，后端 `/api/models` 明码声明
+ * `contextWindow=1000000`（main 日志 `[Auth:getModels]` 原文），引擎侧却是
+ * `contextTokenBudget=200000 / promptBudgetBeforeReserve=180000`，会话涨到
+ * 200387 token 就判 overflow，用户看到的是「没执行一点内容就说放不下了」。
+ *
+ * **知情代价**：窗口恢复声明值后，压缩触发线随之回到「声明值 − reserve」
+ * （100 万窗口约 98 万），长会话的自动压缩基本不再触发。97ddd4fec 要修的
+ *「每轮重送全史、越聊越慢」若再现，正解是给引擎补一条**独立于窗口的压缩触发
+ * 水位**（双水位），而不是继续把窗口压小。
+ *
+ * 注意：maxTokens 的合法上界按**声明值**校验（见 buildProviderSelection），
+ * 与这里无关——输出上限与压缩触发窗口是两件事。
  */
-export const OPENCLAW_ENGINE_CONTEXT_WINDOW_CEILING = 200_000;
 
-const clampEngineContextWindow = (declared: number | undefined): number | undefined =>
-  typeof declared === 'number'
-  && Number.isFinite(declared)
-  && declared > OPENCLAW_ENGINE_CONTEXT_WINDOW_CEILING
-    ? OPENCLAW_ENGINE_CONTEXT_WINDOW_CEILING
-    : declared;
+/**
+ * **已回退的临时调试值**（2026-10-15 当天设、当天撤）：一度是 `45_000`，用来把
+ * 下发给引擎的窗口压小，专门测「这次对话已经装不下了」提问卡片上的**上下文压缩**组件。
+ *
+ * **为什么撤**（同一天，用户报障「每次定时任务都报错，触发概率太大了」）：钳制是
+ * **全局**的 —— 一旦给上界，**所有**模型（qwen3.6-flash / deepseek-v4-pro-0813 /
+ * doubao… 二十多个）的窗口全被压成 45_000，预算只剩 25_000。而定时任务一轮里要读
+ * 技能文档 + 抓网页，工具结果一灌进来就 26_556~39_104 token，于是「科技早报」这类
+ * 任务**每轮必爆**：现场 job 7a8de524 在 10:36 / 12:02 / 12:15 / 12:36 / 13:27 /
+ * 13:46 / 14:19 各轮全部落 error（引擎判词 Context overflow: prompt too large for
+ * the model），比这个调试值设成 30_000 之前密得多。调试目的（让它弹卡片）已经达到，
+ * 代价却落在**所有**任务和会话上，所以按原计划改回 `undefined`。
+ *
+ * 现在的语义 = 上面块注释写的「按声明值原样透传」：deepseek-v4.1-flash 会拿到后端
+ * 声明的 1_000_000。`openclawConfigSync.runtime.test.ts` 里那条断言写的是
+ * `OPENCLAW_DEBUG_CONTEXT_WINDOW_CEILING ?? 1_000_000`，跟着常量走，没有手改。
+ * 还要临时夹窗口复现卡片时**别再改这里**，用环境变量
+ * `NEXTWORK_DEBUG_CONTEXT_WINDOW_CEILING`（见下面 resolveEngineContextWindowCeiling），
+ * 只影响本机、不改线上代码。
+ *
+ * **预算是怎么算出来的**（2026-10-15 两档实测钉死，别再按比例外推）：
+ * 引擎 `promptBudget = 窗口 − reserve`，而 reserve 有个**引擎硬编码地板**
+ * `DEFAULT_AGENT_COMPACTION_RESERVE_TOKENS_FLOOR = 20_000`（agent-settings.ts:9
+ * 的 `requestedReserveTokens = Math.max(currentReserveTokens, 20_000)` ——配置只能
+ * 往上抬、压不下去）。于是：窗口 100_000 → 预算 **80_000**（日志里
+ * `promptBudgetBeforeReserve=80000`）；窗口 20_000 → 预算被夹到绝对地板 **8_000**
+ *（`=8000`）。两档都实测过。
+ * （本注释上一版写成「100_000 下预算约 40_000」，是错的，已按实测改正。）
+ *
+ * **当时怎么选到 45_000 的**（2026-10-15，**已废弃，仅存档**）：先前取的是 30_000
+ *（预算 10_000），卡片确实一跑就弹出来了，但**任务跑不完** —— 那个定时任务每轮都
+ * `route=compact_only`，引擎压缩成功后仍报 `estimatedPromptTokens≈23116`（这类会话光是
+ * 系统提示词就有 30314 字符），于是「压缩 → 仍超 → 再压」转圈，重试 6 步耗尽后落成
+ *「模型这一轮没有生成回复」（`coworkErrorModelNoVisibleReply`）。45_000 → 预算 25_000，
+ * 高于上面那条 20_300 的实测压缩地板：卡片照样弹得出来，压完能收敛、任务跑得完一轮。
+ * 代价是要先把某个会话的历史堆到约 2.5 万 token 才撞线 —— 而「约 2.5 万」正是普通
+ * 定时任务一轮的量（见本常量上方那段现场），所以它当天就被撤了。
+ * 试值不必改代码 —— 设 `NEXTWORK_DEBUG_CONTEXT_WINDOW_CEILING` 起应用就行
+ *（见下面 resolveEngineContextWindowCeiling）。
+ */
+export const OPENCLAW_DEBUG_CONTEXT_WINDOW_CEILING: number | undefined = undefined;
+
+/**
+ * **调试开关**（临时压低窗口，专门用来复现/调试超限卡片）。
+ *
+ * 为什么它能复现：「这次对话已经装不下了」（compactionFailed）要求引擎的**自动整理
+ * 先失败一次**，而整理失败那句 `Context overflow: prompt too large for the model
+ * (precheck)` 是引擎**本地 precheck** 判的 —— precheck 量的是我们自己下发的窗口。
+ * 所以窗口越小，「整理请求本身超窗」来得越早，卡片越容易弹出来。
+ *
+ * 用法：`NEXTWORK_DEBUG_CONTEXT_WINDOW_CEILING=8000` 起应用（开发模式）。
+ * 不设 → 走 `OPENCLAW_DEBUG_CONTEXT_WINDOW_CEILING`（当前是 `undefined` ＝不夹）；
+ * 显式给 `0` → 明确「不夹」（等于线上最终态），优先级最高。
+ * 调值只改环境变量、不改代码，但改完要重启应用让配置重新下发。
+ */
+/**
+ * 上限解析：环境变量优先，其次 `OPENCLAW_DEBUG_CONTEXT_WINDOW_CEILING`。
+ *
+ * 环境变量**显式给 0 / 负数 / 非数字**时返回 `undefined` ＝「明确不夹」——这条比
+ * 常量优先级高，用来在不改代码的前提下恢复「按声明值原样透传」。单测就是靠它钉住
+ * **线上最终语义**（`openclawConfigSync.runtime.test.ts` 的 beforeEach 里 stub 成 '0'），
+ * 这样那个临时调试常量将来改回 `undefined` 时，测试一行都不用动。
+ */
+const resolveEngineContextWindowCeiling = (): number | undefined => {
+  const raw = process.env.NEXTWORK_DEBUG_CONTEXT_WINDOW_CEILING;
+  if (raw !== undefined && raw.trim() !== '') {
+    const parsed = Number.parseInt(raw, 10);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+  }
+  return OPENCLAW_DEBUG_CONTEXT_WINDOW_CEILING;
+};
+
+/** 有上限就夹，没有就恒等返回声明值。 */
+const clampEngineContextWindow = (declared: number | undefined): number | undefined => {
+  const ceiling = resolveEngineContextWindowCeiling();
+  return ceiling !== undefined
+    && typeof declared === 'number'
+    && Number.isFinite(declared)
+    && declared > ceiling
+      ? ceiling
+      : declared;
+};
 const CHROME_PROXY_SERVER_ARG_PREFIX = '--proxy-server=';
 
 const EXPLICIT_CONTEXT_CACHE_LOG_PREFIX = '********************';
@@ -1776,8 +1860,8 @@ export const buildProviderSelection = (options: {
   }
   const hasModelCompat = Object.keys(modelCompatFields).length > 0;
   // 模型窗口的声明值（服务端清单 / registry / runtime profile）。
-  // maxTokens 的合法上界仍按它校验——输出上限与「压缩触发窗口」是两件事，
-  // 不应因下面对引擎窗口的钳制而改变（kimi-k3 的 1_048_576 maxTokens 属另一条线）。
+  // maxTokens 的合法上界也按它校验——输出上限与「压缩触发窗口」是两件事，
+  // 不随下面给引擎窗口加的任何上限而变（kimi-k3 的 1_048_576 maxTokens 属另一条线）。
   const declaredContextWindow = runtimeProfileDefinition?.contextWindow
     ?? ProviderRegistry.resolveModelContextWindow(
       providerName,
@@ -1785,7 +1869,8 @@ export const buildProviderSelection = (options: {
       options.contextWindow,
     )
     ?? descriptor.modelDefaults?.contextWindow;
-  // 下发给引擎的窗口过一道上限，让引擎的自动压缩在合理位置触发（完整理由见常量的块注释）。
+  // 窗口按声明值原样下发；只有调试开关（NEXTWORK_DEBUG_CONTEXT_WINDOW_CEILING）
+  // 在场时才过一道上限（20 万钳制为何被撤销，见上面的块注释）。
   const contextWindow = clampEngineContextWindow(declaredContextWindow);
   const resolvedMaxTokens = runtimeProfileDefinition?.maxTokens
     ?? ProviderRegistry.resolveModelMaxTokens(

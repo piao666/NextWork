@@ -12,6 +12,17 @@ export const OpenClawCronRunMetadataKey = {
 const LEGACY_CRON_SESSION_KEY_RE = /^cron:([^:\s]+)$/i;
 const AGENT_CRON_SESSION_KEY_RE = /^agent:([^:]+):cron:([^:\s]+)(?::run:(.+))?$/i;
 
+/**
+ * 一个 job 的规范 cacheKey —— 「同一个 job 的身份」只有这一种写法。
+ *
+ * 单独导出是因为它还有一个**反向**用途：换绑（超限卡片「新建对话」）时要先按这个键
+ * 把该 job 的绑定写进去，而调用方手里只有 jobId、没有 sessionKey。键的拼法只留这一处
+ * 定义，免得两边各写一份字面量、哪天改了其中一处就静默各认各的。
+ */
+export const buildOpenClawCronCacheKey = (scheduledTaskId: string): string => (
+  `cron:${scheduledTaskId.trim()}`
+);
+
 /** Parse the OpenClaw session keys used for isolated scheduled-task runs. */
 export const parseOpenClawCronSessionKey = (
   sessionKey: string,
@@ -22,7 +33,7 @@ export const parseOpenClawCronSessionKey = (
     return {
       agentId: null,
       scheduledTaskId,
-      cacheKey: `cron:${scheduledTaskId}`,
+      cacheKey: buildOpenClawCronCacheKey(scheduledTaskId),
     };
   }
 
@@ -51,7 +62,7 @@ export const parseOpenClawCronSessionKey = (
   return {
     agentId,
     scheduledTaskId,
-    cacheKey: `cron:${scheduledTaskId}`,
+    cacheKey: buildOpenClawCronCacheKey(scheduledTaskId),
   };
 };
 

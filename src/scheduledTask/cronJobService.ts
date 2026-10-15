@@ -1,5 +1,6 @@
 import { BrowserWindow } from 'electron';
 
+import { classifyErrorKey, CoworkErrorI18nKey } from '../common/coworkErrorClassify';
 import { normalizeModelIdForFailover } from '../main/libs/agentEngine/coworkAutoFailover';
 import { getAllServerModelMetadata } from '../main/libs/claudeSettings';
 import {
@@ -28,6 +29,7 @@ import {
   SessionTarget,
   TaskStatus,
 } from './constants';
+import { isScheduledTaskContextOverflowError } from './contextOverflowFailure';
 import { isScheduledTaskModelUnavailableError } from './modelUnavailable';
 import { isScheduledTaskRateLimitError } from './rateLimitFailure';
 import { resolveCronSessionTargetFix } from './sessionTargetPolicy';
@@ -232,10 +234,19 @@ interface CronJobServiceDeps {
   appDataName?: string;
   /** 列表的本地快照；缺席 = 引擎没起来时列表仍为空。见 ScheduledTaskSnapshotStore。 */
   taskSnapshot?: ScheduledTaskSnapshotStore;
-  /** Auto-retry hook for model-unavailable run failures (see field docs). */
+  /**
+   * Auto-retry hook for run failures that a model switch can rescue. 2026-10-15 起
+   * 它认**两种**形态（`reason` 区分）：
+   *   - `model-unavailable`：模型被拿走 / 目录 stale（原语义）；
+   *   - `context-overflow`：这一轮的 prompt 撑爆了模型的上下文窗口。同模型重跑
+   *     必然同败（撑爆的是会话历史），所以调用方必须让它**跳过 retry-current**、
+   *     直接换一个候选（见 main 侧 applyCronModelFallback 的同名参数）。
+   */
   onModelUnavailableFailure?: (info: {
     jobId: string;
     modelRef: string;
+    /** 缺省（不传）= `model-unavailable`，与加这个字段之前的行为完全一致。 */
+    reason?: 'model-unavailable' | 'context-overflow';
   }) => Promise<boolean>;
   /** Pre-run model check hook (see field docs): invoked shortly BEFORE a job's
    *  next scheduled run so a model that is already known to be unavailable gets
@@ -928,6 +939,7 @@ export class CronJobService {
   private readonly onModelUnavailableFailure?: (info: {
     jobId: string;
     modelRef: string;
+    reason?: 'model-unavailable' | 'context-overflow';
   }) => Promise<boolean>;
   /** Pre-run model check hook: invoked while polling sees a job's next run
    *  approaching, so an unavailable model is switched to a usable one BEFORE the
@@ -978,6 +990,10 @@ export class CronJobService {
    *  most one automatic re-run, and a retry that fails again (model genuinely
    *  gone) stays quiet for this window instead of looping. */
   private static readonly MODEL_RETRY_COOLDOWN_MS = 10 * 60_000;
+  /** 上下文溢出那条换模型重跑的冷却（2026-10-15 加）：60 秒只够确认「上一轮换
+   *  模型之后的那次运行确实已经跑起来并再次失败」，不拖成「失败之后半天没动静」。
+   *  与 MODEL_RETRY_COOLDOWN_MS 的差别与理由见 maybeAutoRetryModelUnavailable。 */
+  private static readonly CONTEXT_OVERFLOW_RETRY_COOLDOWN_MS = 60_000;
   /** 限流轮的自动重试间隔（2026-10-10 用户拍板：**5 分钟一次**）。TPM 是每分钟
    *  窗口，等待本身就是这套兜底的要点 —— 立刻重驱必然撞回同一堵墙。 */
   private static readonly RATE_LIMIT_RETRY_DELAY_MS = 5 * 60_000;
@@ -1602,6 +1618,10 @@ export class CronJobService {
           if (previousHash !== undefined) {
             const task = mapGatewayJob(job);
             this.emitStatusUpdate(task.id, task.state);
+            // 先集中打一条「这一轮失败了，谁接手」的结论，再让三条钩子各自决定。
+            // 顺序不能倒：钩子会改任务状态（换模型写回 payload），事后算判据就不是
+            // 当时那一轮的原貌了。
+            this.logAutoRetryDecision(job, task);
             this.maybeAutoRetryModelUnavailable(job, task);
             // 限流那条与上面两条同源：都只在**观察到状态跳变**时动手 —— app 启动后
             // 才看到的历史失败不重跑（首轮 `previousHash === undefined` 那道闸已经
@@ -1774,12 +1794,77 @@ export class CronJobService {
   }
 
   /**
-   * Mirror the manual retry path when a run fails with a model-unavailable
-   * error: the engine's config-synced allowlist can lag behind the server
-   * model catalog, so engine-triggered runs keep failing while a manual retry
-   * (which refreshes the catalog + syncs config first) succeeds. Hand the job
-   * to the hook once per cooldown window so the system performs that retry
-   * itself; a genuinely dead model is left to the existing UI guidance.
+   * 定时任务失败后的**自动重试判定汇总**（2026-10-15 加，纯日志，不改行为）。
+   *
+   * 为什么需要它：这一轮「定时任务报错了、为什么没有自动重试」查了很久，症结就是
+   * 判据散在下面几条钩子里、而且**全是静默早退** ——
+   *   - maybeAutoRetryModelUnavailable：`if (!lastError || !isScheduledTaskModelUnavailableError(...)) return;`
+   *   - maybeScheduleRateLimitRetry：`if (!isScheduledTaskRateLimitError(...)) return;`
+   * 一条 context overflow 的失败（模型在目录里、不限流、不欠费）**两条钩子都不认**，
+   * 于是日志里一个字都没有，任务就那么躺着失败，看起来像「自动重试整个没生效」。
+   * 实际现场（会话 97eccf36 / job 7a8de524，2026-10-15 13:46）：
+   *
+   *   cron run started → 33s 后 chat.error（Context overflow: prompt too large for
+   *   the model.）→ 界面落错误条。之后翻日志才看出引擎自己又压了三次上下文
+   *   （13:47:17 / 39 / 47 各一次 auto-compaction），84.6s 才真正失败。
+   *
+   * 所以这里在**状态跳变到失败的那一刻**集中打一次：三条判据各自的结论 +
+   * errorKey + 原文，一条日志说明「谁接手了 / 谁都没接手」。将来再加第四条钩子，
+   * **务必回到这里补一行**，否则又会出现「明明加了兜底，日志里还是判不出它为什么
+   * 没跑」。
+   */
+  private logAutoRetryDecision(job: GatewayJob, task: ScheduledTask): void {
+    if (task.state.lastStatus !== TaskStatus.Error) return;
+    const lastError = task.state.lastError ?? '';
+    const lastErrorReason = job.state.lastErrorReason ?? null;
+    // 判据与两条钩子**逐字同源**（同一对函数、同一份 proxy 证据），不另立一套 ——
+    // 这里算出来的结论必须就是钩子会算出来的结论，否则日志会撒谎。
+    const quotaEvidence = {
+      preDeductionShortOfBalance:
+        peekRecentOpenClawTokenProxyQuotaError()?.preDeductionShortOfBalance === true,
+    };
+    const modelUnavailable = !!lastError
+      && isScheduledTaskModelUnavailableError(lastError, quotaEvidence);
+    const rateLimit = isScheduledTaskRateLimitError(lastError, lastErrorReason);
+    const contextOverflow = !!lastError && isScheduledTaskContextOverflowError(lastError);
+    const errorKey = classifyErrorKey(lastError);
+    const handled = modelUnavailable || rateLimit || contextOverflow;
+    console.log(
+      `[CronJobService] job ${job.id} run failed → auto-retry decision: `
+      + `handled=${handled} modelUnavailable=${modelUnavailable} rateLimit=${rateLimit} `
+      + `contextOverflow=${contextOverflow} `
+      + `errorKey=${errorKey ?? 'none'} lastErrorReason=${lastErrorReason ?? 'none'} `
+      + `lastRunAtMs=${task.state.lastRunAtMs ?? 0} `
+      + `lastError="${lastError.replace(/\s+/g, ' ').slice(0, 300)}"`,
+    );
+    if (!handled) {
+      console.warn(
+        `[CronJobService] job ${job.id} run failed and NO auto-retry hook claims this `
+        + `failure (errorKey=${errorKey ?? 'none'}, lastErrorReason=${lastErrorReason ?? 'none'}); `
+        + 'the run stays error until the user re-runs it or the next schedule cycle fires.',
+      );
+    }
+  }
+
+  /**
+   * Mirror the manual retry path when a run fails with an error **a model switch can
+   * rescue**: the engine's config-synced allowlist can lag behind the server model
+   * catalog, so engine-triggered runs keep failing while a manual retry (which
+   * refreshes the catalog + syncs config first) succeeds. Hand the job to the hook
+   * once per cooldown window so the system performs that retry itself; a genuinely
+   * dead model is left to the existing UI guidance.
+   *
+   * 2026-10-15 起这条钩子收**两种**形态（判据见下面两条，互不重叠）：
+   *   ① `model-unavailable`：模型被拿走 / 目录 stale（原语义）；
+   *   ② `context-overflow`：这一轮的 prompt 撑爆了模型的上下文窗口。
+   * ② 的现场（会话 97eccf36 / 任务 7a8de524，手动运行的那一轮）：33 秒落 error，
+   * 错误原文 `Context overflow: prompt too large for the model.`，之后**两条既有
+   * 钩子都不认它**（模型在目录里、也没限流），自动重试整个没发生 —— 用户原话：
+   * 「对定时任务都有自动重试3次不行，自动切换其他模型的啊」。② 与 ① 共用这条
+   * 换模型骨架是刻意的：撑爆窗口的是会话自己的历史，同模型重跑必然同败，能救的
+   * 只有换一个 contextWindow 更大的候选（引擎那侧的结论也是
+   * `suggestedAction=reset_or_new`）。所以调用方必须让它跳过 retry-current
+   *（reason 一路传到 main 侧 applyCronModelFallback）。
    */
   private maybeAutoRetryModelUnavailable(job: GatewayJob, task: ScheduledTask): void {
     const hook = this.onModelUnavailableFailure;
@@ -1790,10 +1875,16 @@ export class CronJobService {
     // proxy 还留着「余额够别的、只是不够这一轮」这个事实。不传它，整个换模型环节
     // 对那一轮就是失效的 —— 2026-10-13 客户机实测：同一任务相邻两轮，拿到原文的
     // 那轮自动换了便宜模型并跑通，只拿到 `LLM request failed.` 的那轮直接失败。
-    if (!lastError || !isScheduledTaskModelUnavailableError(lastError, {
+    const modelUnavailable = !!lastError && isScheduledTaskModelUnavailableError(lastError, {
       preDeductionShortOfBalance:
         peekRecentOpenClawTokenProxyQuotaError()?.preDeductionShortOfBalance === true,
-    })) return;
+    });
+    // 两种形态互斥（上下文溢出的原文既不是 ModelNotFound 也不是限流），所以谁先谁后
+    // 无所谓；写成两段只为让「它为什么接手」在日志里一眼可辨（reason 会一起打出去）。
+    const contextOverflow = !modelUnavailable
+      && isScheduledTaskContextOverflowError(lastError);
+    if (!modelUnavailable && !contextOverflow) return;
+    const reason = contextOverflow ? 'context-overflow' as const : 'model-unavailable' as const;
     // 这里**不**放宽空 model（对比 maybeCheckModelBeforeRun 那一处）：这个钩子
     // 只在任务报了"模型不可用"之后才接手，而空 model 的任务走的是引擎的 auto
     // 路由 —— 那一轮不会报 model not allowed（实机：成语任务被清空后每轮都跑
@@ -1803,11 +1894,32 @@ export class CronJobService {
     // skillCollectionReview）不掺和这条模型路径。
     const modelRef = task.payload.kind === 'agentTurn' ? task.payload.model?.trim() || '' : '';
     if (!modelRef) return;
+    // 上下文溢出用**短冷却**：它要的是「换一个候选马上再跑一次」，而换模型本身要
+    // 花一轮运行的时间（几十秒）—— 10 分钟那样等下去，用户看到的还是「任务失败
+    // 之后半天没动静」。10 分钟那条保留给模型不可用：那种形态下候选链常要连着
+    // 换好几个，慢一点是刻意的（避免短时间内把任务模型反复改写）。
+    const cooldownMs = contextOverflow
+      ? CronJobService.CONTEXT_OVERFLOW_RETRY_COOLDOWN_MS
+      : CronJobService.MODEL_RETRY_COOLDOWN_MS;
     const lastRetryAtMs = this.lastModelAutoRetryAtMs.get(job.id) ?? 0;
-    if (Date.now() - lastRetryAtMs < CronJobService.MODEL_RETRY_COOLDOWN_MS) return;
+    if (Date.now() - lastRetryAtMs < cooldownMs) {
+      // 判据命中了、却被冷却挡下 —— 这也是「为什么没自动重试」的一种答案，
+      // 而且是最容易被误读成「兜底没生效」的一种（汇总日志里 handled=true 却
+      // 什么都没发生）。记下还剩多久，别让它继续静默。
+      const waitMs = cooldownMs - (Date.now() - lastRetryAtMs);
+      console.log(
+        `[CronJobService] job ${job.id} failed with ${reason} but is inside the auto-retry cooldown `
+        + `(${Math.ceil(waitMs / 1000)}s left); not triggering another re-run.`,
+      );
+      return;
+    }
     this.lastModelAutoRetryAtMs.set(job.id, Date.now());
-    void hook({ jobId: job.id, modelRef }).catch(error => {
-      console.warn('[CronJobService] model-unavailable auto retry failed:', job.id, error);
+    console.log(
+      `[CronJobService] job ${job.id} failed with ${reason} → asking the host to refresh the catalog `
+      + `and re-run it on another model (current model "${modelRef}").`,
+    );
+    void hook({ jobId: job.id, modelRef, reason }).catch(error => {
+      console.warn(`[CronJobService] ${reason} auto retry failed:`, job.id, error);
     });
   }
 

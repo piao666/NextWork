@@ -20,6 +20,7 @@ vi.mock('./openclawLocalExtensions', () => ({
   listLocalOpenClawExtensionIds: () => [],
   ensureThirdPartyPluginPeerLinks: () => [],
   healThirdPartyPluginSdkSubpaths: () => [],
+  healBrokenThirdPartyExtensionDirs: () => [],
 }));
 
 // Capture the spawn env so the first-boot vs restart prewarm split (刀3) is

@@ -1,6 +1,7 @@
 /**
  * Signals mid-turn prechecks that require preemptive compaction routing.
  */
+import type { AgentMessage } from "../../runtime/index.js";
 import type { PreemptiveCompactionRoute } from "./preemptive-compaction.types.js";
 
 /**
@@ -38,4 +39,18 @@ export class MidTurnPrecheckSignal extends Error {
 /** Narrows unknown errors to the mid-turn overflow signal used by attempt cleanup. */
 export function isMidTurnPrecheckSignal(error: unknown): error is MidTurnPrecheckSignal {
   return error instanceof MidTurnPrecheckSignal;
+}
+
+/**
+ * Narrows the synthetic assistant error mid-turn precheck leaves behind in the
+ * session. The attempt runner answers it by truncating tool results and
+ * resuming the SAME run, so it marks an internal retry rather than a terminal
+ * turn failure. The transcript cleanup path already removes it on that basis;
+ * the lifecycle publisher must recognize it for the same reason.
+ */
+export function isMidTurnPrecheckAssistantError(message: AgentMessage | undefined): boolean {
+  if (!message || message.role !== "assistant") {
+    return false;
+  }
+  return message.stopReason === "error" && message.errorMessage === MID_TURN_PRECHECK_ERROR_MESSAGE;
 }

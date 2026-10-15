@@ -1,4 +1,4 @@
-import { ChatBubbleLeftIcon, PhotoIcon } from '@heroicons/react/24/outline';
+import { ArrowPathIcon, ChatBubbleLeftIcon, PhotoIcon } from '@heroicons/react/24/outline';
 import type { CoworkBrowserAnnotationMessageBatch } from '@shared/cowork/browserAnnotations';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 
@@ -118,6 +118,39 @@ const ReEditButton: React.FC<{
   );
 };
 
+// ── ResendButton ─────────────────────────────────────────────────────────────
+
+/**
+ * 「重新发送」：把这一条用户消息原样再发一次，也就是重跑这一轮。
+ *
+ * 与「重新编辑」的分工：重新编辑只把内容回填输入框（见 handleReEditClick 的
+ * 调用方），用户还得自己按发送；这里直接发出去，落定后是一条**以当前时间
+ * 落库的新气泡**。
+ *
+ * 2026-10-14 客户现场（会话 `3fc63920`）：对话里唯一能重跑的入口原本只有
+ * 「输入框上方的错误条」，而那条只在尾部是错误时才出现 —— 会话正常结束时
+ * 用户点无可点，只看到旁边那颗铅笔（它其实只回填输入框），于是「点了没反应、
+ * 底下时间还是旧的」。这颗按钮补上那个缺口。
+ */
+const ResendButton: React.FC<{
+  onClick: () => void;
+}> = ({ onClick }) => {
+  return (
+    <button
+      type="button"
+      onClick={(e) => {
+        e.stopPropagation();
+        onClick();
+      }}
+      className="p-1.5 rounded-md hover:bg-surface-raised transition-all duration-200"
+      title={i18nService.t('coworkResend')}
+      aria-label={i18nService.t('coworkResend')}
+    >
+      <ArrowPathIcon className="h-4 w-4 text-secondary" aria-hidden="true" />
+    </button>
+  );
+};
+
 // ── UserMessageSkillBadges ───────────────────────────────────────────────────
 
 const UserMessageSkillBadge: React.FC<{ skill: Skill; className?: string }> = ({ skill, className }) => {
@@ -193,8 +226,10 @@ const UserMessageItem: React.FC<{
   skills: Skill[];
   marketplaceKits?: MarketplaceKit[];
   onReEdit?: (message: CoworkMessage) => void;
+  /** 以当前时间重发这一条（重跑这一轮）。不传则不显示按钮。 */
+  onResend?: (message: CoworkMessage) => void;
   onLocateSelectedText?: (sourceMessageId: string) => void;
-}> = React.memo(({ message, skills, marketplaceKits = [], onReEdit, onLocateSelectedText }) => {
+}> = React.memo(({ message, skills, marketplaceKits = [], onReEdit, onResend, onLocateSelectedText }) => {
   const [expandedImage, setExpandedImage] = useState<ImagePreviewSource | null>(null);
   const [, setDescriptionTranslationTick] = useState(0);
   // 市场描述缓存落地后强制重渲染，让技能徽标 tooltip 里出现中文字幕
@@ -269,6 +304,13 @@ const UserMessageItem: React.FC<{
     });
     onReEdit?.(message);
   }, [message, onReEdit]);
+  const handleResendClick = useCallback(() => {
+    reportConversationMessageAction({
+      actionType: 'resend_user_message',
+      message,
+    });
+    onResend?.(message);
+  }, [message, onResend]);
 
   return (
     <div
@@ -380,6 +422,9 @@ const UserMessageItem: React.FC<{
                 <div className={messageMetaClassName(true, 'right', 'gap-3', 'mt-0')}>
                   <span className="cowork-user-message-time">{formatMessageDateTime(message.timestamp)}</span>
                   {modelLabel && <span>{modelLabel}</span>}
+                  {onResend && (
+                    <ResendButton onClick={handleResendClick} />
+                  )}
                   {onReEdit && (
                     <ReEditButton
                       onClick={handleReEditClick}

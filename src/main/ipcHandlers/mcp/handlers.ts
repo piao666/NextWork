@@ -605,6 +605,38 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
       // 他们已链接却没有记录，卡片只会在市场里出现，「已安装」tab 是空的。
       ensureDingtalkConnectorRecord(mcpRuntime.getStore());
       const servers = mcpRuntime.getStore().listServers();
+      // 先把「引擎侧有没有注入 dingtalk-mcp-gateway」这个判定就地重算一次，再触发
+      // 配置同步。dingtalkInjectState 只在配置同步时才算，而同步要等网关重启跑完
+      // （实测 11:26:16 连接成功 → 11:26:33 才重算）。渲染端是在连接成功的 then 里
+      // 立刻刷卡片的——不先算这一次，它读到的还是上一轮的旧判定（reason=
+      // no-local-token，即「那次同步跑的时候本地还没有有效令牌」），刚扫码成功的
+      // 卡片当场就翻回「连接」，用户以为白扫了（客户机实测复现）。
+      //
+      // 调两次是有意的：refreshResolvedServersCache 会把并发调用合并成同一轮解析，
+      // 而此刻可能正挂着一轮「令牌写进来之前」启动的解析（点重置授权时触发的那次
+      // 就是），await 它等于复用那条过时判定，白改。settle 之后闸门清空，第二次调用
+      // 必然是当场重算，拿到的才是「令牌已就位」的结论。第二次调用命中已解析的
+      // 服务器列表，成本是几十毫秒的一次本地遍历。
+      try {
+        const injectRecomputeStartedAt = Date.now();
+        await mcpRuntime.refreshResolvedServersCache();
+        await mcpRuntime.refreshResolvedServersCache();
+        // [临时调试] 渲染端会在本次 IPC 返回的 then 里立刻读这个判定——这一行就是
+        // 它当时会读到的值。若这里已是 injected，卡片却不翻，问题在渲染端读的时机；
+        // 若这里仍是 no-local-token，说明重算没生效。
+        coworkLog(
+          'INFO',
+          'dingtalk-connect',
+          `注入判定就地重算完成（${Date.now() - injectRecomputeStartedAt}ms）· 返回前状态=${JSON.stringify(mcpRuntime.getDingtalkInjectState())}`,
+        );
+      } catch (error) {
+        // 重算失败不影响连接本身：下面 syncMcpConfig 还会再算一次并覆盖。
+        coworkLog(
+          'WARN',
+          'dingtalk-connect',
+          `注入判定就地重算失败（不影响本次连接）：${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
       syncMcpConfig(syncOpenClawConfig, 'dingtalk-mcp-connected');
       // 成功返回也记账：客户端报「卡片显示已连接但对话里说未连接」时，要能对上
       // 本次连接到底通了哪条轨、dws 授权是否真的完成。
