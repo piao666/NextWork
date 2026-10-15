@@ -12,7 +12,7 @@ interface PasswordLoginFormProps {
   children?: ReactNode;
 }
 
-const inputClassName = 'block h-[44px] w-full px-4 rounded-lg bg-surface border border-[#EBEBEB] dark:border-border text-foreground text-[14px] leading-[20px] placeholder-muted focus:outline-none focus:ring-2 focus:ring-primary/50 focus:border-primary disabled:opacity-50 transition-colors';
+const inputClassName = 'block h-[44px] w-full px-4 rounded-lg bg-surface border text-foreground text-[14px] leading-[20px] placeholder-muted focus:outline-none disabled:opacity-50 transition-colors';
 
 export default function PasswordLoginForm({ isLoading, error, onError, onSubmit, children }: PasswordLoginFormProps) {
   const [username, setUsername] = useState('');
@@ -21,6 +21,7 @@ export default function PasswordLoginForm({ isLoading, error, onError, onSubmit,
   const passwordRef = useRef<HTMLInputElement>(null);
   const mountedRef = useRef(false);
   const submittingRef = useRef(false);
+  const fieldClassName = `${inputClassName} ${error ? 'border-[#F00E0E] focus:border-[#F00E0E] focus:ring-0' : 'border-[#EBEBEB] dark:border-border focus:ring-2 focus:ring-primary/50 focus:border-primary'}`;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -53,7 +54,7 @@ export default function PasswordLoginForm({ isLoading, error, onError, onSubmit,
         }
       }}
     >
-      <div className={`flex flex-1 flex-col ${error ? 'gap-[12px]' : 'gap-[24px]'}`}>
+      <div className="flex flex-1 flex-col">
       <label className="block" htmlFor="enterprise-login-username">
         <span className="sr-only">{i18nService.t('enterpriseAuthUsername')}</span>
         <input
@@ -66,10 +67,12 @@ export default function PasswordLoginForm({ isLoading, error, onError, onSubmit,
           onChange={event => { setUsername(event.target.value); onError(null); }}
           placeholder={i18nService.t('enterpriseAuthUsernamePlaceholder')}
           disabled={isLoading}
-          className={inputClassName}
+          aria-invalid={Boolean(error)}
+          aria-describedby={error ? 'enterprise-login-error' : undefined}
+          className={fieldClassName}
         />
       </label>
-      <div>
+      <div className="mt-[24px]">
         <label className="sr-only" htmlFor="enterprise-login-password">{i18nService.t('enterpriseAuthPassword')}</label>
         <input
           id="enterprise-login-password"
@@ -82,13 +85,17 @@ export default function PasswordLoginForm({ isLoading, error, onError, onSubmit,
           disabled={isLoading}
           aria-invalid={Boolean(error)}
           aria-describedby={error ? 'enterprise-login-error' : undefined}
-          className={inputClassName}
+          className={fieldClassName}
         />
       </div>
-      {children}
-      <p className="mt-auto pb-[22px] text-[12px] leading-[18px] text-[#2B2B2B]">
-        {i18nService.t('enterpriseAuthPasswordHelp')}
-      </p>
+      <div className={`mt-auto pb-[22px] ${error ? 'pt-[18px]' : 'pt-[24px]'}`}>
+        <div className={`flex min-w-0 items-center justify-between gap-2 ${error ? 'h-[24px]' : 'min-h-[18px]'}`}>
+          {children}
+          <p className={`ml-auto shrink-0 text-right text-[12px] text-[#2B2B2B] ${error ? 'leading-[24px]' : 'leading-[18px]'}`}>
+            {i18nService.t('enterpriseAuthPasswordHelp')}
+          </p>
+        </div>
+      </div>
       </div>
       <div className="mt-[28px]">
         <button type="submit" disabled={isLoading} style={{ backgroundColor: 'var(--lobster-primary-hover)' }} className="h-[48px] w-full px-4 rounded-lg hover:opacity-90 text-white text-[16px] leading-[24px] font-medium transition-all disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2">

@@ -18,7 +18,6 @@ import {
 } from '../shared/library/constants';
 import type { LibrarySessionRef } from '../shared/library/types';
 import { ProviderAuthType, ProviderName, ProviderRegistry } from '../shared/providers';
-import AccountSecurityDialog from './components/account/AccountSecurityDialog';
 import AgentsView from './components/agent/AgentsView';
 import { DEFAULT_SIDEBAR_WIDTH } from './components/agentSidebar/constants';
 import ForceExitDialog from './components/commandDispatcher/ForceExitDialog';
@@ -35,6 +34,7 @@ import NewUserOnboardingOverlay, {
 } from './components/NewUserOnboardingOverlay';
 import { ScheduledTasksView } from './components/scheduledTasks';
 import Settings, { type SettingsOpenOptions } from './components/Settings';
+import AccountSecuritySuccessToast from './components/settings/AccountSecuritySuccessToast';
 import Sidebar from './components/Sidebar';
 // import { SitesView } from './components/sites'; // [网站功能已注释]
 import { SkillsAndConnectorsView, SkillsConnectorsSection } from './components/skillsAndConnectors';
@@ -180,7 +180,6 @@ const App: React.FC = () => {
   const platform = electronApi?.platform ?? 'unknown';
   const [showSettings, setShowSettings] = useState(false);
   const [showLoginView, setShowLoginView] = useState(false);
-  const [showAccountSecurity, setShowAccountSecurity] = useState(false);
   const [welcomeLoginPending, setWelcomeLoginPending] = useState(false);
   const [settingsOptions, setSettingsOptions] = useState<SettingsOpenOptions & { requestId: number }>({ requestId: 0 });
 const [mainView, setMainView] = useState<'cowork' | 'skills' | 'scheduledTasks' | 'kits' | 'mcp' | 'agents' | 'sites' | 'library'>('cowork');
@@ -196,6 +195,8 @@ const [mainView, setMainView] = useState<'cowork' | 'skills' | 'scheduledTasks' 
   const [initError, setInitError] = useState<string | null>(null);
   const [initErrorDetail, setInitErrorDetail] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [accountSecuritySuccessMessage, setAccountSecuritySuccessMessage] = useState<string | null>(null);
+  const closeAccountSecuritySuccess = useCallback(() => setAccountSecuritySuccessMessage(null), []);
   const [, forceLanguageRefresh] = useState(0);
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
   const [sidebarWidth, setSidebarWidth] = useState(DEFAULT_SIDEBAR_WIDTH);
@@ -242,10 +243,6 @@ const initPassRunningRef = useRef(false);
   const isCustomLoggedIn = useSelector((state: RootState) => state.login.isLoggedIn);
   const enterpriseLoginUser = useSelector((state: RootState) => state.login.userInfo);
   const isLoggedIn = isPortalLoggedIn || isCustomLoggedIn;
-
-  useEffect(() => {
-    setShowAccountSecurity(false);
-  }, [isCustomLoggedIn, enterpriseLoginUser?.id, enterpriseLoginUser?.deptId, enterpriseLoginUser?.token]);
 
   const { logoUrl, systemName } = useEnterpriseLogo();
   const [appVersion, setAppVersion] = useState('');
@@ -1750,7 +1747,6 @@ useEffect(() => {
   }, [isInitialized, runUpdateCheck, enterpriseConfig]);
 
   const isOverlayActive = showSettings
-    || showAccountSecurity
     || showUpdateModal
     || showUpdateInstallConfirm
     || isUpdateInteractionBlocked
@@ -1914,6 +1910,9 @@ if (ENABLE_OFFICIAL_FIRST_RUN_WELCOME && privacyAgreed === false) {
             data-skin-management-frame={mainView !== 'cowork' ? 'true' : undefined}
             className="relative h-full min-h-0 rounded-xl border border-border bg-white dark:bg-[#0F1117] overflow-hidden"
           >
+            {accountSecuritySuccessMessage && (
+              <AccountSecuritySuccessToast message={accountSecuritySuccessMessage} onClose={closeAccountSecuritySuccess} />
+            )}
             <div className="flex h-full flex-col">
               <div className="flex-1 min-h-0">
                 {mainView !== 'cowork' && (
@@ -2022,7 +2021,8 @@ if (ENABLE_OFFICIAL_FIRST_RUN_WELCOME && privacyAgreed === false) {
       {showSettings && (
         <Settings
           onClose={handleCloseSettings}
-          onShowAccountSecurity={isCustomLoggedIn ? () => setShowAccountSecurity(true) : undefined}
+          accountSecurityUserKey={isCustomLoggedIn && !showLoginView ? `${enterpriseLoginUser?.id}:${enterpriseLoginUser?.deptId}` : undefined}
+          onAccountSecuritySuccess={setAccountSecuritySuccessMessage}
           onStartAiSkin={handleStartAiSkinFromSettings}
           initialTab={settingsOptions.initialTab}
           initialTabRequestId={settingsOptions.requestId}
@@ -2047,13 +2047,6 @@ if (ENABLE_OFFICIAL_FIRST_RUN_WELCOME && privacyAgreed === false) {
         <AppUpdateInstallConfirmDialog
           onCancel={() => setShowUpdateInstallConfirm(false)}
           onConfirm={() => void installReadyUpdate()}
-        />
-      )}
-      {showAccountSecurity && isCustomLoggedIn && !showLoginView && (
-        <AccountSecurityDialog
-          key={`${enterpriseLoginUser?.id}:${enterpriseLoginUser?.deptId}`}
-          onClose={() => setShowAccountSecurity(false)}
-          onSuccess={showToast}
         />
       )}
       {showLoginView && (

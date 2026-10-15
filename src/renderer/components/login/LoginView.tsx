@@ -196,9 +196,8 @@ export default function LoginView({ onLoginSuccess }: LoginViewProps) {
   const isPhoneValid = authService.isValidPhone(phone);
   const isCodeValid = /^\d{4}$/.test(code);
   const loginError = error && (
-    <div id="enterprise-login-error" role="alert" title={error} className="flex min-w-0 shrink-0 items-center gap-2 rounded-xl border border-red-200 bg-red-50 p-2">
-      <ExclamationCircleIcon className="h-4 w-4 text-red-500 shrink-0" />
-      <span className="min-w-0 flex-1 truncate text-[12px] leading-[16px] text-red-600">{error}</span>
+    <div id="enterprise-login-error" role="alert" title={error} className="h-[24px] min-w-0 flex-1 truncate text-[12px] leading-[24px] text-[#F00E0E]">
+      {error}
     </div>
   );
   const feedbackAndTerms = (
@@ -363,7 +362,7 @@ export default function LoginView({ onLoginSuccess }: LoginViewProps) {
           >
             {!selectingEnterprise ? (
               <div className="flex min-h-full w-[340px] shrink-0 flex-col">
-              <div className={error ? 'mb-[16px]' : 'mb-[28px]'}>
+              <div className="mb-[28px]">
                 <h3
                   style={{
                     fontFamily: 'PingFang SC, -apple-system, BlinkMacSystemFont, sans-serif',
@@ -433,14 +432,14 @@ export default function LoginView({ onLoginSuccess }: LoginViewProps) {
                 ))}
               </div>
 
-              <div role="tabpanel" id="enterprise-login-panel" aria-labelledby={`enterprise-login-tab-${method}`} aria-busy={isLoading} className={`flex flex-1 flex-col ${error ? 'mt-[18px]' : 'mt-[28px]'}`}>
+              <div role="tabpanel" id="enterprise-login-panel" aria-labelledby={`enterprise-login-tab-${method}`} aria-busy={isLoading} className="flex flex-1 flex-col mt-[28px]">
                 {method === EnterpriseLoginMethod.Password ? (
                   <PasswordLoginForm isLoading={isLoading} error={error} onError={setError} onSubmit={handlePasswordLogin}>
                     {loginError}
                   </PasswordLoginForm>
                 ) : (
                   <form className="flex flex-1 flex-col" onSubmit={event => { event.preventDefault(); void handleSmsLogin(); }}>
-                    <div className={`flex flex-1 flex-col ${error ? 'gap-[12px]' : 'gap-[24px]'}`}>
+                    <div className="flex flex-1 flex-col">
               <div>
                 <label htmlFor="enterprise-login-phone" className="sr-only">
                   {i18nService.t('enterpriseAuthPhone')}
@@ -466,7 +465,7 @@ export default function LoginView({ onLoginSuccess }: LoginViewProps) {
                 </div>
               </div>
 
-              <div>
+              <div className="mt-[24px]">
                 <label htmlFor="enterprise-login-code" className="sr-only">
                   {i18nService.t('enterpriseAuthCode')}
                 </label>
@@ -500,10 +499,12 @@ export default function LoginView({ onLoginSuccess }: LoginViewProps) {
                 </div>
               </div>
 
-                    {loginError}
-                    {feedbackAndTerms}
+                    <div className={`mt-auto ${error ? 'pt-[12px]' : 'pt-[24px]'}`}>
+                      {error && <div className="pb-[4px]">{loginError}</div>}
+                      {feedbackAndTerms}
                     </div>
-              <div className="mt-[28px]">
+                    </div>
+              <div className={error ? 'mt-[12px]' : 'mt-[28px]'}>
                 <button
                   type="submit"
                   disabled={isLoading || !codeSent || sentPhone !== phone || !isCodeValid}
