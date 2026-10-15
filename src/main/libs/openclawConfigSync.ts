@@ -259,16 +259,17 @@ const OPENCLAW_DEEPSEEK_FALLBACK_REASONING_EFFORTS: readonly string[] = [
  */
 
 /**
- * ⚠️ **临时测试值 —— 上线前必须改回 `undefined`**
- *（2026-10-15 用户原话：「常量只是咱测试的，回头咱还是用后端下发的懂么？」）。
+ * **已撤销的临时调试值**（2026-10-15：当天设成 `45_000`，测试完按约定撤回复原）。
  *
- * **它做了什么**：把下发给引擎的上下文窗口压小，让「这次对话已经装不下了」在很短的
- * 会话里就真实触发（用户要求：「把定时任务上来就触发的功能删了，改成常量控制触发懂么
- * ……我大概 3 个对话内容就触发」）。
+ * 撤销后的语义 = 上面块注释写的「按声明值原样透传」：引擎拿到的是**后端下发的
+ * per-model 窗口**（`declaredContextWindow` —— runtimeProfile / ProviderRegistry /
+ * descriptor，源头是 `/api/models` 逐模型给的 `contextWindow`）。**切换模型时窗口跟着
+ * 切**，这条链路本来就是好的，这个常量是唯一会把它压平的东西。
  *
- * 取值 `45_000`：引擎 `promptBudget = 窗口 − reserve`，而 reserve 有个**引擎硬编码
- * 地板** `20_000`（见下面「预算是怎么算出来的」），所以实际预算 **25_000** —— 会话堆到
- * 约 2.5 万 token 就撞线，普通对话大概 3 轮，然后弹出上下文卡片。
+ * **它当时为什么是 `45_000`**（仅存档）：用户要一个「3 个对话内容就触发上下文超限卡片」
+ * 的测试入口，做法是把窗口压小 —— 引擎 `promptBudget = 窗口 − reserve`，而 reserve 有个
+ * **引擎硬编码地板** `20_000`（见下面「预算是怎么算出来的」），于是窗口 45_000 →
+ * 预算 **25_000**，会话堆到约 2.5 万 token 就撞真超限（普通对话大概 3 轮）。
  *
  * **为什么不再压更小**：`30_000`（预算被夹到绝对地板 10_000）当天实测过，卡片确实一跑
  * 就弹，但**任务跑不完** —— 引擎压缩成功后仍报 `estimatedPromptTokens≈23116`（这类会话
@@ -278,13 +279,13 @@ const OPENCLAW_DEEPSEEK_FALLBACK_REASONING_EFFORTS: readonly string[] = [
  * 用环境变量 `NEXTWORK_DEBUG_CONTEXT_WINDOW_CEILING`（优先级更高，见下面
  * resolveEngineContextWindowCeiling），显式给 `0` = 不夹。
  *
- * **知情代价**（这是它 2026-10-15 被撤销过一次的原因，本次是用户明确要回来的）：钳制是
- * **全局**的 —— 一旦给上界，**所有**模型（qwen3.6-flash / deepseek-v4-pro-0813 / doubao…
- * 二十多个）的窗口全被压成 45_000。定时任务一轮要读技能文档 + 抓网页，工具结果一灌就是
- * 26_556~39_104 token，于是「科技早报」这类任务会**每轮必爆**（现场 job 7a8de524 在
- * 10:36 / 12:02 / 12:15 / 12:36 / 13:27 / 13:46 / 14:19 各轮全部落 error，引擎判词
- * Context overflow: prompt too large for the model）—— 这正是要的效果（弹卡片），
- * 但代价落在所有任务和会话上。调试完毕想恢复线上语义，把这里改回 `undefined`。
+ * **撤销的原因**（用户 2026-10-15 拍板，原话「常量只是咱测试的，回头咱还是用后端下发的
+ * 懂么？」）：钳制是**全局**的 —— 一旦给上界，**所有**模型（qwen3.6-flash /
+ * deepseek-v4-pro-0813 / doubao… 二十多个）的窗口全被压成同一个值，而定时任务一轮要读
+ * 技能文档 + 抓网页、工具结果一灌就是 26_556~39_104 token，于是「科技早报」这类任务会
+ * **每轮必爆**（现场 job 7a8de524 在 10:36 / 12:02 / 12:15 / 12:36 / 13:27 / 13:46 /
+ * 14:19 各轮全部落 error，引擎判词 Context overflow: prompt too large for the model）。
+ * 它同时把后端**逐模型下发**的差异一并抹平 —— 这正是用户要求撤掉的。
  *
  * 测试**不受这个值影响**：`openclawConfigSync.runtime.test.ts` 全靠环境变量显式桩住
  *（beforeEach 给 `'0'` ＝明确不夹），常量只作用于**不设环境变量**的运行 —— 改这个值
@@ -299,7 +300,7 @@ const OPENCLAW_DEEPSEEK_FALLBACK_REASONING_EFFORTS: readonly string[] = [
  *（`=8000`）。两档都实测过。
  * （本注释上一版写成「100_000 下预算约 40_000」，是错的，已按实测改正。）
  */
-export const OPENCLAW_DEBUG_CONTEXT_WINDOW_CEILING: number | undefined = 45_000;
+export const OPENCLAW_DEBUG_CONTEXT_WINDOW_CEILING: number | undefined = undefined;
 
 /**
  * **调试开关**（临时压低窗口，专门用来复现/调试超限卡片）。
