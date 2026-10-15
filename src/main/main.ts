@@ -2160,6 +2160,37 @@ const normalizeCaptureRect = (rect?: Partial<CaptureRect> | null): CaptureRect |
   return normalized.width > 0 && normalized.height > 0 ? normalized : null;
 };
 
+// 应用级兜底工作目录。initApp 启动时会确保它存在（见那边的注释），
+// resolveTaskWorkingDirectory 建不出目标目录时也回退到它 —— 两处必须同源，
+// 各写一份路径迟早会漂。
+const resolveDefaultProjectDirectory = (): string => path.join(os.homedir(), 'NextWork', 'project');
+
+const isUsableWorkingDirectory = (dir: string): boolean => {
+  try {
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    return fs.statSync(dir).isDirectory();
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * 把会话的工作目录落成一个**真实可用**的路径。
+ *
+ * 2026-10-15 现场：库里 `cowork_config.workingDirectory` 与各 `agents.working_directory`
+ * 存的还是另一台机器的 `C:\Users\12315\projects`（那台机器的 home 被整个导进来当测试
+ * 数据），本机既没有这个用户、也没有这个目录，`mkdirSync` 便直接抛 EPERM —— 异常冒到
+ * startSession 出口，用户看到的是「模型请求失败」，一路往模型和钉钉 MCP 上找，而真正
+ * 卡住的是这里建不出目录。
+ *
+ * 注意 EPERM 而非 ENOENT 是**上级不可写**的签名：递归建 `C:\Users\<别人>\projects`
+ * 要先建 `C:\Users\<别人>`，而普通进程无权在 `C:\Users` 下新建用户目录。
+ *
+ * 所以建不出就回退到应用自己的默认项目目录，而不是让整轮会话死在这一步：
+ * 产物落在兜底目录里，远好过消息根本发不出去。
+ */
 const resolveTaskWorkingDirectory = (workspaceRoot: string): string => {
   const resolvedWorkspaceRoot = path.resolve(workspaceRoot);
   // Reject bare Windows drive roots (e.g. "D:\") — mkdir on drive roots causes EPERM,
@@ -2169,13 +2200,18 @@ const resolveTaskWorkingDirectory = (workspaceRoot: string): string => {
       `Cannot use a drive root as the working directory (${resolvedWorkspaceRoot}). Please select a subfolder instead, for example: ${resolvedWorkspaceRoot}Projects`,
     );
   }
-  if (!fs.existsSync(resolvedWorkspaceRoot)) {
-    fs.mkdirSync(resolvedWorkspaceRoot, { recursive: true });
+  if (isUsableWorkingDirectory(resolvedWorkspaceRoot)) {
+    return resolvedWorkspaceRoot;
   }
-  if (!fs.statSync(resolvedWorkspaceRoot).isDirectory()) {
-    throw new Error(`Selected workspace is not a directory: ${resolvedWorkspaceRoot}`);
+
+  const fallbackDirectory = resolveDefaultProjectDirectory();
+  if (resolvedWorkspaceRoot !== fallbackDirectory && isUsableWorkingDirectory(fallbackDirectory)) {
+    console.warn(
+      `[Cowork] working directory "${resolvedWorkspaceRoot}" is unusable; falling back to "${fallbackDirectory}".`,
+    );
+    return fallbackDirectory;
   }
-  return resolvedWorkspaceRoot;
+  throw new Error(`Selected workspace is not usable: ${resolvedWorkspaceRoot}`);
 };
 
 const getDefaultExportImageName = (defaultFileName?: string): string => {
@@ -18518,7 +18554,8 @@ if (errorCode === MainWindowLoadErrorCode.Aborted) {
     // We don't trigger permission dialogs at startup to avoid annoying users
 
     // Ensure the new branded default working directory exists for new tasks.
-    const defaultProjectDir = path.join(os.homedir(), 'NextWork', 'project');
+    // 与 resolveTaskWorkingDirectory 的回退共用同一个来源，别各写一份。
+    const defaultProjectDir = resolveDefaultProjectDirectory();
     if (!fs.existsSync(defaultProjectDir)) {
       fs.mkdirSync(defaultProjectDir, { recursive: true });
       console.log('Created default project directory:', defaultProjectDir);
