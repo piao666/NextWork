@@ -434,12 +434,27 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
     );
   }, [servers, searchQuery]);
 
+  /**
+   * 市场全集（未搜索、未分类过滤）。
+   *
+   * 已安装的条目一律从这里退场：同一台服务器只能待在「已安装」里，市场只承接
+   * 「安装 / 去授权」这个动作本身。关掉开关不是卸载——卡片照样留在「已安装」，
+   * 因此也照样不出现在市场；只有真正卸载之后才回到市场。
+   *
+   * 钉钉另看授权令牌这条独立判据：扫码可能早于「安装」按钮上线，或自愈 effect
+   * 还没把那条标记记录补进 store，此刻它已经躺在「已安装」里了，市场不能再出现一份。
+   */
+  const marketplaceEntries = useMemo(
+    () => dynamicRegistry.filter(e => (
+      !installedRegistryIds.has(e.id)
+      && !(isDingtalkRegistryEntry(e) && dingtalkLinked)
+    )),
+    [dynamicRegistry, installedRegistryIds, dingtalkLinked],
+  );
+
   const filteredMarketplace = useMemo(() => {
     const query = searchQuery.trim().replace(/\s+/g, ' ').toLowerCase();
-    let entries = [...dynamicRegistry];
-    // 已授权的钉钉从市场退场：它已经躺在「已安装」里了，市场只承接「去授权」这个
-    // 动作本身。断开之后（卡片还在已安装、只是授权被清）它会重新出现，可再点「安装」。
-    entries = entries.filter(e => !(isDingtalkRegistryEntry(e) && dingtalkLinked));
+    let entries = marketplaceEntries;
     if (query) {
       entries = entries.filter(e =>
         e.name.toLowerCase().includes(query)
@@ -450,7 +465,7 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
       entries = entries.filter(e => e.category === activeCategory);
     }
     return entries;
-  }, [searchQuery, activeCategory, dynamicRegistry, getRegistryEntryDescription, dingtalkLinked]);
+  }, [marketplaceEntries, searchQuery, activeCategory, getRegistryEntryDescription]);
 
   useEffect(() => {
     const query = searchQuery.trim();
@@ -1076,9 +1091,11 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
    * Listen for MCP bridge sync events from the main process.
    * Main process broadcasts syncStart/syncDone after server config changes.
    */
+  // 徽标数的是市场里真正还剩几张卡（已安装的已退场），不能拿全量 registry 充数，
+  // 否则会出现「写着 15、点进去只有 14 张」。
   const marketplaceCount = useMemo(
-    () => isMarketplaceResolved ? dynamicRegistry.length : null,
-    [dynamicRegistry, isMarketplaceResolved]
+    () => isMarketplaceResolved ? marketplaceEntries.length : null,
+    [marketplaceEntries, isMarketplaceResolved]
   );
 
   const customCount = useMemo(
@@ -1468,7 +1485,7 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
                         // 钉钉的「安装」就是授权：点下去直接弹扫码/授权窗（与企查查同一
                         // 入口），扫码成功主进程才补那条标记记录，卡片随即现身「已安装」
                         // 并显示「已链接」——不需要用户再跑一趟点第二次连接。
-                        // 授权成功后这张卡就从市场退场（见 filteredMarketplace），所以
+                        // 授权成功后这张卡就从市场退场（见 marketplaceEntries），所以
                         // 这里只剩「未授权」一种形态；按钮按要求不带 hover 效果。
                         <button
                           type="button"
@@ -1485,27 +1502,6 @@ const McpManager: React.FC<{ onOpenAgentConversation?: () => void }> = ({ onOpen
                             i18nService.t('mcpInstall')
                           )}
                         </button>
-                      ) : isEntryLinked(entry) ? (
-                        isOAuthRegistryEntry(entry) ? (
-                          <button
-                            type="button"
-                            onClick={() => onOpenAgentConversation?.()}
-                            className="group relative inline-flex items-center gap-1 px-[8px] py-1 text-xs font-medium rounded-lg text-green-600 dark:text-green-400 bg-green-500/10 hover:bg-primary hover:text-white transition-colors"
-                          >
-                            <span className="inline-flex items-center gap-1 group-hover:opacity-0 transition-opacity">
-                              <CheckCircleIcon className="h-3.5 w-3.5" />
-                              {i18nService.t('mcpLinked')}
-                            </span>
-                            <span className="absolute inset-0 inline-flex items-center justify-center px-[8px] opacity-0 group-hover:opacity-100 transition-opacity whitespace-nowrap">
-                              {i18nService.t('mcpGoToChat')}
-                            </span>
-                          </button>
-                        ) : (
-                          <span className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-medium rounded-lg text-green-600 dark:text-green-400 bg-green-500/10">
-                            <CheckCircleIcon className="h-3.5 w-3.5" />
-                            {i18nService.t('mcpInstalled')}
-                          </span>
-                        )
                       ) : isOAuthRegistryEntry(entry) ? (
                         <button
                           type="button"
