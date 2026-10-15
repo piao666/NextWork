@@ -194,10 +194,8 @@ import {
 } from './messageDisplayUtils';
 import {
   buildOutputLimitPermission,
-  buildScheduledTaskTurnOutputLimitError,
   resolveOutputLimitChoice,
   resolveOutputLimitPromptMode,
-  silenceCronOverflowPrompt,
 } from './outputLimitPrompt';
 import { isPdfFilePath, renderPdfPagesForVision } from './pdfVisionRender';
 import PlanConfirmationCard from './PlanConfirmationCard';
@@ -5217,9 +5215,6 @@ if (isAgentBrowserPreviewTabOpen) {
     // 2026-09-29：不再把 sessionStatus 传给 resolveActiveCoworkError —— 那条「会话停在
     // error + 尾部挂着一条没人回的用户消息就弹兜底报错」的出口已被用户拍板删除（纯靠
     // 状态硬造，会把「其实已经干完了」的轮次也报成失败）。
-    // 2026-10-15：依赖里又把 currentSession?.status 加回来了，但**只喂给下面那条定时
-    // 任务的合成判据**（要等这一轮真的跑完才弹卡片，理由见那段），resolveActiveCoworkError
-    // 仍然不读它。
     // 2026-09-29 补：sessionId 只喂给「错误条没弹」那条日志（用户要求方便下次报错
     // 回收、快速定位），不参与判断。所以依赖里加上 currentSession?.id —— 它是会话
     // 自身的标识，一个会话内不变，不会引起多余重算。
@@ -5230,39 +5225,8 @@ if (isAgentBrowserPreviewTabOpen) {
     // 那条是本次挂载期的乐观收起（重试失败要回滚），这条是跨会话切换的持久记录。
     if (resolved && resolvedOutputLimitMessageIds.has(resolved.messageId)) return null;
     if (resolved) return resolved;
-    // 定时任务轮次**必弹**岔路口（2026-10-15 用户拍板）：这一轮的起点是定时任务跑出来的
-    // 就弹「这段对话还要不要接着做」的卡片 —— 判据与形态见 outputLimitPrompt 的
-    // buildScheduledTaskTurnOutputLimitError（不看错误）。它要求这一轮**已经落定**，
-    // 与真超限卡片同一时刻出现：四条出路（压缩 / 新建对话 / 关闭 / 跳过）全都要求当前
-    // 轮次已结束，轮次还在跑时弹出来，条条都会失败。那条函数的文档里记了当天来回试的
-    // 全过程。
-    //
-    // 挂在**调试开关**后面（COWORK_CRON_OVERFLOW_PROMPT=1，见 preload 的
-    // scheduledTaskOverflowPromptEnabled）：用户原话「我跑环境变量的时候执行这个，
-    // 我正常跑测试不执行」—— 不带这个变量时这一段恒为 null，行为与改动前逐字相同。
-    //
-    // 位置必须在 resolved 之后：真的报了错时以真实错误为准（它的文案具体得多）；
-    // 这条只在「这一轮没留下任何错误」时兜住定时任务。上面两道压制对合成出来的这份
-    // 同样成立 —— 否则用户点过 ❌、切走再点回来，卡片会复活。
-    //
-    // **必须等这一轮真的跑完**（status 落成 completed / error）才弹。
-    //
-    // 光靠 buildScheduledTaskTurnOutputLimitError 里那道「起点不是消息表最后一条」是
-    // 假的落定判据：轮次跑的过程中引擎会不断写入思考与工具消息，起点之后**很快就有了
-    // 消息**，卡片于是在这一轮还在跑的时候就冒出来 —— 2026-10-15 用户报障「定时任务
-    // 执行的时候我点击弹窗关闭，按道理应该结束的啊？为啥还在执行呢？」就是这个：
-    // 关闭那一支要去停用任务、取消活跃 run，可卡片弹得太早，那一轮根本还没结束。
-    // 会话状态由引擎在 run 收尾时置位（`[CronRunStatus] cron run finished, settling
-    // session state … running -> completed`），这才是「这一轮结束了」的判据。
-    const cronTurn = window.electron?.cowork?.scheduledTaskOverflowPromptEnabled === true
-      && (currentSession?.status === 'completed' || currentSession?.status === 'error')
-      ? buildScheduledTaskTurnOutputLimitError(messages, currentSession?.id)
-      : null;
-    if (!cronTurn) return null;
-    if (cronTurn.messageId === dismissedErrorMessageId) return null;
-    if (resolvedOutputLimitMessageIds.has(cronTurn.messageId)) return null;
-    return cronTurn;
-  }, [currentSession?.id, currentSession?.status, dismissedErrorMessageId, messages, resolvedOutputLimitMessageIds]);
+    return null;
+  }, [currentSession?.id, dismissedErrorMessageId, messages, resolvedOutputLimitMessageIds]);
   // 这条活动错误是不是定时任务跑出来的（有 jobId）。有的话错误条按钮走「重新运行
   // 该任务」（见 handleRerunScheduledTask），没有才是普通的「重试」。
   const errorBarCronJobId = activeError?.cronJobId ?? null;
@@ -5757,10 +5721,8 @@ if (isAgentBrowserPreviewTabOpen) {
     // 切到新会话之后才记账，记的是**源会话**的账：这样从侧边栏点回原会话，
     // 卡片不会再冒出来。
     recordOutputLimitResolution(sessionId, pendingError);
-    // 新会话也一并静音：用户刚在这张卡片上做完选择，而任务归属已经换到新会话
-    //（它下一次运行会落进去）—— 不静音的话新对话里立刻又冒一张，正是用户说的
-    //「新对话里面正常执行懂么？不要再弹出了」。
-    silenceCronOverflowPrompt(created.id);
+    // 新会话不再额外记账：超限卡片只由真实的引擎报错驱动（见 outputLimitPrompt），
+    // 没有「合成卡片要静音」这回事。
     // 源会话里补一句收尾。换绑那条路做了两件用户看不见的事 —— 任务归属挪到新会话、
     // 源会话在引擎侧的运行被停掉（main 侧 ForkSession → openclawRuntimeAdapter
     // .stopSession）—— 于是这条对话从此不会再被这个任务写入。用户点回来时得看到「任务
@@ -5850,11 +5812,6 @@ if (isAgentBrowserPreviewTabOpen) {
       if (!mode) return false;
 
       const choice = resolveOutputLimitChoice(result, mode);
-
-      // 处置过就把这个会话的岔路口**静音**（用户需求「就定时任务第一次执行的时候约束，
-      // 有个测试功能，后面都正常执行」）：不静音的话后面每个执行周期都要再问一遍。
-      // 普通对话（没有定时任务轮次）也会记一笔，但那条路恒不命中，没有副作用。
-      silenceCronOverflowPrompt(currentSession?.id);
 
       // 关掉卡片：结束本轮。卡片靠这份记账消失（activeError 被压掉），而不是靠
       // 会话被清空 —— 用户还在这个会话里，接着发消息就该接着这个会话走。

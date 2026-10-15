@@ -667,15 +667,6 @@ contextBridge.exposeInMainWorld('electron', {
      * 需要做对照实验时设 COWORK_DIRECT_TIER1=1 后重启。
      */
     directTier1Enabled: process.env.COWORK_DIRECT_TIER1 === '1',
-    /**
-     * 定时任务「上下文岔路口」的调试开关（2026-10-15 用户要求）。
-     *
-     * 打开后，定时任务跑完的那一轮会把「这段对话还要不要接着做」的提问卡片**无条件**
-     * 弹出来（判据见 renderer outputLimitPrompt 的
-     * buildScheduledTaskTurnOutputLimitError），不必等引擎真的报上下文溢出 ——
-     * 那是调这条卡片链路用的，正常跑不带这个变量就不会有任何行为变化。
-     */
-    scheduledTaskOverflowPromptEnabled: process.env.COWORK_CRON_OVERFLOW_PROMPT === '1',
     getSessionSearchMessages: (options: {
       sessionId: string;
       limit?: number;

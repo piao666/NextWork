@@ -259,24 +259,36 @@ const OPENCLAW_DEEPSEEK_FALLBACK_REASONING_EFFORTS: readonly string[] = [
  */
 
 /**
- * **已回退的临时调试值**（2026-10-15 当天设、当天撤）：一度是 `45_000`，用来把
- * 下发给引擎的窗口压小，专门测「这次对话已经装不下了」提问卡片上的**上下文压缩**组件。
+ * ⚠️ **临时测试值 —— 上线前必须改回 `undefined`**
+ *（2026-10-15 用户原话：「常量只是咱测试的，回头咱还是用后端下发的懂么？」）。
  *
- * **为什么撤**（同一天，用户报障「每次定时任务都报错，触发概率太大了」）：钳制是
- * **全局**的 —— 一旦给上界，**所有**模型（qwen3.6-flash / deepseek-v4-pro-0813 /
- * doubao… 二十多个）的窗口全被压成 45_000，预算只剩 25_000。而定时任务一轮里要读
- * 技能文档 + 抓网页，工具结果一灌进来就 26_556~39_104 token，于是「科技早报」这类
- * 任务**每轮必爆**：现场 job 7a8de524 在 10:36 / 12:02 / 12:15 / 12:36 / 13:27 /
- * 13:46 / 14:19 各轮全部落 error（引擎判词 Context overflow: prompt too large for
- * the model），比这个调试值设成 30_000 之前密得多。调试目的（让它弹卡片）已经达到，
- * 代价却落在**所有**任务和会话上，所以按原计划改回 `undefined`。
+ * **它做了什么**：把下发给引擎的上下文窗口压小，让「这次对话已经装不下了」在很短的
+ * 会话里就真实触发（用户要求：「把定时任务上来就触发的功能删了，改成常量控制触发懂么
+ * ……我大概 3 个对话内容就触发」）。
  *
- * 现在的语义 = 上面块注释写的「按声明值原样透传」：deepseek-v4.1-flash 会拿到后端
- * 声明的 1_000_000。`openclawConfigSync.runtime.test.ts` 里那条断言写的是
- * `OPENCLAW_DEBUG_CONTEXT_WINDOW_CEILING ?? 1_000_000`，跟着常量走，没有手改。
- * 还要临时夹窗口复现卡片时**别再改这里**，用环境变量
- * `NEXTWORK_DEBUG_CONTEXT_WINDOW_CEILING`（见下面 resolveEngineContextWindowCeiling），
- * 只影响本机、不改线上代码。
+ * 取值 `45_000`：引擎 `promptBudget = 窗口 − reserve`，而 reserve 有个**引擎硬编码
+ * 地板** `20_000`（见下面「预算是怎么算出来的」），所以实际预算 **25_000** —— 会话堆到
+ * 约 2.5 万 token 就撞线，普通对话大概 3 轮，然后弹出上下文卡片。
+ *
+ * **为什么不再压更小**：`30_000`（预算被夹到绝对地板 10_000）当天实测过，卡片确实一跑
+ * 就弹，但**任务跑不完** —— 引擎压缩成功后仍报 `estimatedPromptTokens≈23116`（这类会话
+ * 光是系统提示词就有 30314 字符），于是「压缩 → 仍超 → 再压」转圈，重试 6 步耗尽后落成
+ *「模型这一轮没有生成回复」（`coworkErrorModelNoVisibleReply`）。25_000 高于那条 20_300
+ * 的实测压缩地板：卡片照样弹，压完能收敛、任务跑得完一轮。临时试别的值**别改这里**，
+ * 用环境变量 `NEXTWORK_DEBUG_CONTEXT_WINDOW_CEILING`（优先级更高，见下面
+ * resolveEngineContextWindowCeiling），显式给 `0` = 不夹。
+ *
+ * **知情代价**（这是它 2026-10-15 被撤销过一次的原因，本次是用户明确要回来的）：钳制是
+ * **全局**的 —— 一旦给上界，**所有**模型（qwen3.6-flash / deepseek-v4-pro-0813 / doubao…
+ * 二十多个）的窗口全被压成 45_000。定时任务一轮要读技能文档 + 抓网页，工具结果一灌就是
+ * 26_556~39_104 token，于是「科技早报」这类任务会**每轮必爆**（现场 job 7a8de524 在
+ * 10:36 / 12:02 / 12:15 / 12:36 / 13:27 / 13:46 / 14:19 各轮全部落 error，引擎判词
+ * Context overflow: prompt too large for the model）—— 这正是要的效果（弹卡片），
+ * 但代价落在所有任务和会话上。调试完毕想恢复线上语义，把这里改回 `undefined`。
+ *
+ * 测试**不受这个值影响**：`openclawConfigSync.runtime.test.ts` 全靠环境变量显式桩住
+ *（beforeEach 给 `'0'` ＝明确不夹），常量只作用于**不设环境变量**的运行 —— 改这个值
+ * 不会让任何断言变红。
  *
  * **预算是怎么算出来的**（2026-10-15 两档实测钉死，别再按比例外推）：
  * 引擎 `promptBudget = 窗口 − reserve`，而 reserve 有个**引擎硬编码地板**
@@ -286,19 +298,8 @@ const OPENCLAW_DEEPSEEK_FALLBACK_REASONING_EFFORTS: readonly string[] = [
  * `promptBudgetBeforeReserve=80000`）；窗口 20_000 → 预算被夹到绝对地板 **8_000**
  *（`=8000`）。两档都实测过。
  * （本注释上一版写成「100_000 下预算约 40_000」，是错的，已按实测改正。）
- *
- * **当时怎么选到 45_000 的**（2026-10-15，**已废弃，仅存档**）：先前取的是 30_000
- *（预算 10_000），卡片确实一跑就弹出来了，但**任务跑不完** —— 那个定时任务每轮都
- * `route=compact_only`，引擎压缩成功后仍报 `estimatedPromptTokens≈23116`（这类会话光是
- * 系统提示词就有 30314 字符），于是「压缩 → 仍超 → 再压」转圈，重试 6 步耗尽后落成
- *「模型这一轮没有生成回复」（`coworkErrorModelNoVisibleReply`）。45_000 → 预算 25_000，
- * 高于上面那条 20_300 的实测压缩地板：卡片照样弹得出来，压完能收敛、任务跑得完一轮。
- * 代价是要先把某个会话的历史堆到约 2.5 万 token 才撞线 —— 而「约 2.5 万」正是普通
- * 定时任务一轮的量（见本常量上方那段现场），所以它当天就被撤了。
- * 试值不必改代码 —— 设 `NEXTWORK_DEBUG_CONTEXT_WINDOW_CEILING` 起应用就行
- *（见下面 resolveEngineContextWindowCeiling）。
  */
-export const OPENCLAW_DEBUG_CONTEXT_WINDOW_CEILING: number | undefined = undefined;
+export const OPENCLAW_DEBUG_CONTEXT_WINDOW_CEILING: number | undefined = 45_000;
 
 /**
  * **调试开关**（临时压低窗口，专门用来复现/调试超限卡片）。

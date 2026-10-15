@@ -3998,6 +3998,26 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
   private static readonly CONTEXT_USAGE_LIST_LIMIT = 120;
   private static readonly CONTEXT_USAGE_TARGETED_TIMEOUT_MS = 2_000;
   private static readonly CONTEXT_USAGE_LIST_TIMEOUT_MS = 5_000;
+  /**
+   * 手动压缩（`sessions.compact`）的 RPC 等待上限。
+   *
+   * 原先是就地写死的 `120_000`，2026-10-15 用户报障「压缩执行半天没反应？还在
+   * 加载」时提成常量并抬高。根因：压缩本质是**再调一次模型做总结**，耗时随会话
+   * 大小变化极大 —— 实测单次 173ms ~ 242s，常态 17~58s。现场会话 97eccf36 的两次
+   * 手动压缩，引擎侧 `[compaction-diag] end` 记的是 `durationMs=216608` 与
+   * `242346`，**都超过**原来那 120s。
+   *
+   * 于是每次都必然在第 120.0 秒收到 `GatewayClientRequestTimeoutError: gateway
+   * request timeout for sessions.compact`（日志里两条恰好对称：16:58:56 发起 →
+   * 17:00:56 超时，16:59:16 发起 → 17:01:16 超时），而引擎还在后台接着压、直到
+   * 17:02:34 才真正压完。用户面前就是「点了没反应、一直转圈」，而且**同一条路
+   * 在那个会话上一次都不可能成功**。
+   *
+   * 取 300_000：实测最慢 242s 之上留约 25% 余量。再长没有意义 —— 用户等不了；
+   * 而且超时只是**客户端撒手**，引擎并不会因此停下，值只要小于真实压缩耗时，
+   * 重试就会撞上同一次仍在进行中的压缩。
+   */
+  private static readonly MANUAL_COMPACTION_TIMEOUT_MS = 300_000;
   private static readonly GATEWAY_RPC_DEGRADED_MS = 30_000;
   private static readonly SESSION_MODEL_PATCH_CONFIRMED_TTL_MS = 10 * 60_000;
   private static readonly SESSION_PATCH_TIMEOUT_MS = 30_000;
@@ -4809,7 +4829,7 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     this.refreshContinuityCapsule(sessionId, ContinuityCapsuleSource.PreCompaction);
     const result = await client.request<Record<string, unknown>>('sessions.compact', {
       key: sessionKey,
-    }, { timeoutMs: 120_000 });
+    }, { timeoutMs: OpenClawRuntimeAdapter.MANUAL_COMPACTION_TIMEOUT_MS });
     const compacted = result?.compacted === true;
     const reason = typeof result?.reason === 'string' ? result.reason : undefined;
     const usage = await this.getContextUsage(sessionId);

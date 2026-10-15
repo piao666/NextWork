@@ -1193,12 +1193,6 @@ interface IElectronAPI {
      * 任务程度判定交给引擎侧的意图分类器。对照实验时设 COWORK_DIRECT_TIER1=1 重启。
      */
     directTier1Enabled: boolean;
-    /**
-     * 定时任务「上下文岔路口」的调试开关（COWORK_CRON_OVERFLOW_PROMPT=1 时开）。
-     * 打开后定时任务跑完的那一轮会无条件弹出超限提问卡片，用于调这条链路；
-     * 判据与形态见 renderer 的 outputLimitPrompt.buildScheduledTaskTurnOutputLimitError。
-     */
-    scheduledTaskOverflowPromptEnabled: boolean;
     captureImageChunk: (options: {
       rect: { x: number; y: number; width: number; height: number };
     }) => Promise<{
