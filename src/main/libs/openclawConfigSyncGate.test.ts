@@ -10,8 +10,10 @@ vi.mock('electron', () => ({
 import {
   getHardRestartInFlightReason,
   isHardRestartInFlight,
+  onHardRestartSettled,
   withHardRestartGate,
 } from './openclawConfigSyncGate';
+import { ServerModelSyncRecovery } from './serverModelSyncRecovery';
 
 // The gate holds module-level state; reset deterministically between tests by
 // running each scenario to completion (finally always releases).
@@ -52,4 +54,40 @@ test('刀4: gate is held across awaits inside the wrapped restart', async () => 
     return null;
   });
   expect(sawHeldAfterAwait).toBe(true);
+});
+
+test.each([false, true])('notifies queued model recovery after restart settles (failed=%s)', async failed => {
+  const sync = vi.fn().mockResolvedValue(undefined);
+  const recovery = new ServerModelSyncRecovery({
+    getScope: () => 'account',
+    isBlocked: isHardRestartInFlight,
+    needsSync: () => true,
+    sync,
+    onError: vi.fn(),
+  });
+  const unsubscribe = onHardRestartSettled(() => recovery.notifyReady());
+  try {
+    const restart = withHardRestartGate('model-recovery', async () => {
+      recovery.request({ modelIds: ['qwen3.6-flash'], force: false });
+      await Promise.resolve();
+      recovery.notifyReady();
+      expect(sync).not.toHaveBeenCalled();
+      if (failed) throw new Error('restart failed');
+    });
+    if (failed) await expect(restart).rejects.toThrow('restart failed');
+    else await restart;
+    await vi.waitFor(() => expect(sync).toHaveBeenCalledOnce());
+    expect(isHardRestartInFlight()).toBe(false);
+  } finally {
+    unsubscribe();
+    recovery.dispose();
+  }
+});
+
+test('unsubscribes restart completion listeners', async () => {
+  const listener = vi.fn();
+  const unsubscribe = onHardRestartSettled(listener);
+  unsubscribe();
+  await withHardRestartGate('unsubscribed', async () => {});
+  expect(listener).not.toHaveBeenCalled();
 });

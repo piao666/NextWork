@@ -654,6 +654,22 @@ describe('resolveServerModelRefForRun', () => {
 });
 
 describe('shouldSyncServerModelConfig', () => {
+  test('restores missing config after re-login even when the model catalog is unchanged', async () => {
+    const sync = vi.fn().mockResolvedValue({ success: true });
+    await expect(syncServerModelConfigIfNeeded({
+      metadataChanged: false,
+      modelsMissingFromConfig: true,
+      sync,
+    })).resolves.toBe(true);
+    expect(sync).toHaveBeenCalledOnce();
+    await expect(syncServerModelConfigIfNeeded({
+      metadataChanged: false,
+      modelsMissingFromConfig: false,
+      sync,
+    })).resolves.toBe(false);
+    expect(sync).toHaveBeenCalledOnce();
+  });
+
   test('forces a second sync attempt after the first failed even when cache and model ids are unchanged', async () => {
     const sync = vi.fn()
       .mockResolvedValueOnce({ success: false, error: 'first sync failed' })

@@ -24,6 +24,63 @@ describe('model sync login gate', () => {
   });
 });
 
+describe('enterprise selection credential sync', () => {
+  test('persists login tokens before saving NewAPI config can trigger engine sync', async () => {
+    const credentials = { accessToken: 'test-access-token', refreshToken: 'test-refresh-token' };
+    let tokensPersisted = false;
+    const set = vi.fn().mockImplementation(async () => {
+      await new Promise(resolve => setTimeout(resolve, 0));
+      tokensPersisted = true;
+    });
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.stubGlobal('window', {
+      electron: {
+        store: { set },
+        api: { fetch: vi.fn().mockResolvedValue({
+          ok: true,
+          data: { code: 0, data: { userId: 405, ...credentials, expiresTime: 1799828580703 } },
+        }) },
+      },
+    });
+    vi.spyOn(authService, 'getEnterpriseBalance').mockResolvedValue({ success: true, balance: 100 });
+    vi.spyOn(authService, 'getUserNewapiConfig').mockResolvedValue({
+      success: true, apiKey: 'test-model-key', apiUrl: 'https://models.example.test',
+    });
+    const saveNewapiConfig = vi.spyOn(authService, 'saveNewapiConfig').mockImplementation(async () => {
+      expect(set).toHaveBeenCalledExactlyOnceWith('auth_tokens', credentials);
+      expect(tokensPersisted).toBe(true);
+    });
+
+    const result = await authService.confirmEnterpriseSelection('test-pre-login-token', 187);
+
+    expect(result.success).toBe(true);
+    expect(saveNewapiConfig).toHaveBeenCalledOnce();
+    expect(set).toHaveBeenCalledExactlyOnceWith('auth_tokens', credentials);
+  });
+
+  test('does not save model credentials when persisting login tokens fails', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.stubGlobal('window', {
+      electron: {
+        store: { set: vi.fn().mockRejectedValue(new Error('store unavailable')) },
+        api: { fetch: vi.fn().mockResolvedValue({
+          ok: true,
+          data: { code: 0, data: { userId: 405, accessToken: 'test-token', refreshToken: 'test-refresh' } },
+        }) },
+      },
+    });
+    const getUserNewapiConfig = vi.spyOn(authService, 'getUserNewapiConfig');
+    const saveNewapiConfig = vi.spyOn(authService, 'saveNewapiConfig');
+
+    const result = await authService.confirmEnterpriseSelection('test-pre-login-token', 187);
+
+    expect(result.success).toBe(false);
+    expect(getUserNewapiConfig).not.toHaveBeenCalled();
+    expect(saveNewapiConfig).not.toHaveBeenCalled();
+  });
+});
+
 afterEach(() => {
   authService.destroy();
   vi.restoreAllMocks();
