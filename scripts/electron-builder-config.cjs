@@ -184,6 +184,11 @@ config.win = {
   sign: path.join(__dirname, 'win-sign.cjs'),
 };
 
+if (process.env.NEXTWORK_MANUAL_WIN_SIGN === '1') {
+  config.win.signAndEditExecutable = false;
+  console.log('[electron-builder-config] Editing Windows executable resources in afterPack; manual signing is expected.');
+}
+
 delete config.extraResources;
 
 if (isTestProfile) {
