@@ -88,7 +88,7 @@ const isDarkMode = (): boolean => document.documentElement.classList.contains('d
     setErrorToast(null);
   };
 
-  // 关闭（取消/遮罩/关闭按钮/创建成功）时清空表单，
+  // 关闭（取消/关闭按钮/创建成功）时清空表单，
   // 避免组件常驻挂载导致下次打开残留上次输入的内容。
   useEffect(() => {
     if (!isOpen) {
@@ -236,7 +236,7 @@ const isDarkMode = (): boolean => document.documentElement.classList.contains('d
     <div
       className={`${inline ? 'absolute' : 'fixed'} inset-0 z-[999] flex items-center justify-center`}
       style={{ backgroundColor: 'rgba(0, 0, 0, 0.5)' }}
-      onClick={onClose}
+      onClick={(event) => event.stopPropagation()}
     >
       <div
         className="w-full max-w-2xl mx-4 rounded-xl shadow-xl bg-surface border border-border flex flex-col"

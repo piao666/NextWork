@@ -43,7 +43,7 @@ const makeItem = (index: number): LocalArtifactItem => ({
   relatedSessionCount: 1,
 });
 
-const makeGroup = (count: number, expanded = false, visibleCount = LibraryGridLimits.ItemPageSize): LibrarySessionGroup => ({
+const makeGroup = (count: number, expanded = false, visibleCount: number = LibraryGridLimits.ItemPageSize): LibrarySessionGroup => ({
   key: 'task',
   title: 'Task',
   sortTime: 1,
@@ -79,6 +79,31 @@ const expectNeutralControls = (html: string): void => {
 };
 
 describe('LibraryVirtualizedGroups', () => {
+  test('counts loaded files across dates when rendering task controls', () => {
+    const group = makeGroup(30, true, 2);
+    group.disclosure!.loadedFileCount = 24;
+    const html = renderControls(group);
+    expect(getRemainingText(html)).toBe(i18nService.t('libraryGridRemainingFiles').replace('{count}', '6'));
+    expect(html).toContain(i18nService.t('libraryGridLoadMore').replace('{count}', '6'));
+    group.disclosure!.loadedFileCount = 30;
+    expect(getButtons(renderControls(group))).toHaveLength(1);
+  });
+
+  test('uses unique row keys for a task spanning dates and anchors to its newest section', () => {
+    const newest = makeGroup(2);
+    newest.key = '2026-10-13:task';
+    const oldest = makeGroup(2);
+    oldest.key = '2026-10-08:task';
+    oldest.items = [makeItem(2), makeItem(3)];
+    const rows = createVirtualRows([
+      { key: '2026-10-13', title: '10月13日', sessionGroups: [newest] },
+      { key: '2026-10-08', title: '10月8日', sessionGroups: [oldest] },
+    ], LibraryViewMode.Grid, 3);
+    expect(new Set(rows.map(row => row.key)).size).toBe(rows.length);
+    expect(getLibraryAnchorRowIndices(rows).get(getLibrarySessionAnchorKey('task'))).toBe(1);
+    expect(getLibraryItemRowIndices(rows).size).toBe(4);
+  });
+
   test.each([
     [0, 1],
     [220, 1],

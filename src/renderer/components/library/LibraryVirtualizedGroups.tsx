@@ -20,6 +20,7 @@ import {
 export interface LibrarySessionDisclosure {
   expanded: boolean;
   matchedFileCount: number;
+  loadedFileCount?: number;
   loading: boolean;
   disabled?: boolean;
   error?: string;
@@ -148,7 +149,8 @@ export const getLibraryAnchorRowIndices = (rows: readonly LibraryVirtualRow[]): 
   const indices = getLibraryItemRowIndices(rows);
   rows.forEach((row, index) => {
     if (row.kind === LibraryVirtualRowKind.SessionHeader && row.group.session) {
-      indices.set(getLibrarySessionAnchorKey(row.group.session.sessionId), index);
+      const key = getLibrarySessionAnchorKey(row.group.session.sessionId);
+      if (!indices.has(key)) indices.set(key, index);
     }
   });
   return indices;
@@ -179,7 +181,7 @@ export const LibrarySessionDisclosureControls: React.FC<{
 }> = ({ group, contentId, header = false }) => {
   const disclosure = group.disclosure;
   if (!disclosure || disclosure.matchedFileCount <= LibraryGridLimits.PreviewCount) return null;
-  const remaining = Math.max(0, disclosure.matchedFileCount - group.items.length);
+  const remaining = Math.max(0, disclosure.matchedFileCount - (disclosure.loadedFileCount ?? group.items.length));
   const canCollapse = disclosure.expanded || disclosure.loading;
   const collapse = canCollapse ? (
     <button
