@@ -15,7 +15,15 @@ const { syncLocalOpenClawExtensions } = require('./sync-local-openclaw-extension
 const { packMultipleSources } = require('./pack-openclaw-tar.cjs');
 const { DIST_DIFFS_EXTENSION_DIR, DIST_EXTENSIONS_DIR, summarizeGatewayAsarEntries } = require('./openclaw-runtime-packaging.cjs');
 const { collectHostPeerLeftovers, measureDirectorySize } = require('./openclaw-plugin-host-peer-leftovers.cjs');
-const { editWindowsExecutableResources } = require('./edit-win-executable-resources.cjs');
+
+// resedit only serves the manual Windows signing flow (NEXTWORK_MANUAL_WIN_SIGN=1).
+// Requiring it at file scope made every platform — including macOS and Linux, which
+// never call this — fail during electron-builder's config load with
+// "Cannot find module 'resedit'" whenever the package was absent from node_modules.
+// Load it lazily so only the Win32 manual-sign path depends on it.
+function editWindowsExecutableResources(exePath, options) {
+  return require('./edit-win-executable-resources.cjs').editWindowsExecutableResources(exePath, options);
+}
 
 function isWindowsTarget(context) {
   return context?.electronPlatformName === 'win32';
