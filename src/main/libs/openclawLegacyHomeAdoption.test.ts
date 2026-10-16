@@ -409,6 +409,176 @@ describe('adoptLegacyOpenClawHome', () => {
     expect(fs.existsSync(path.join(newWorkspaceState, 'workspace-state.json'))).toBe(false);
   });
 
+  // Regression for 2026-10-16. On a machine that upgraded across the ledger
+  // handover, the runs made before `task_runs` was being written survived only
+  // in `cron_run_receipts`, and `cron.runs` reads `task_runs` — so the run
+  // history pane showed nothing while the receipts proved the runs happened.
+  // A customer saw exactly this after rebuilding to 1.0.4 and 64 rows had to be
+  // reconstructed by hand before the fix below existed.
+  it('reconstructs cron run history that only ever reached the receipts table', async () => {
+    const userData = path.join(tempRoot, 'receipts-backfill');
+    const storeKey = newCronStoreKey(userData);
+    const db = createStateDb(newDbPath(userData));
+    try {
+      db.exec(`
+        CREATE TABLE cron_run_receipts (
+          receipt_id TEXT NOT NULL PRIMARY KEY,
+          store_key TEXT NOT NULL,
+          job_id TEXT NOT NULL,
+          config_revision TEXT NOT NULL,
+          agent_id TEXT NOT NULL,
+          request_run_id TEXT,
+          status TEXT NOT NULL,
+          owner_pid INTEGER NOT NULL,
+          owner_start_time INTEGER,
+          started_at_ms INTEGER NOT NULL,
+          finished_at_ms INTEGER,
+          error_text TEXT
+        );
+        CREATE TABLE task_runs (
+          task_id TEXT NOT NULL PRIMARY KEY,
+          runtime TEXT NOT NULL,
+          task_kind TEXT,
+          source_id TEXT,
+          requester_session_key TEXT,
+          owner_key TEXT NOT NULL,
+          scope_kind TEXT NOT NULL,
+          child_session_key TEXT,
+          parent_flow_id TEXT,
+          parent_task_id TEXT,
+          agent_id TEXT,
+          requester_agent_id TEXT,
+          run_id TEXT,
+          label TEXT,
+          task TEXT NOT NULL,
+          status TEXT NOT NULL,
+          delivery_status TEXT NOT NULL,
+          notify_policy TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          started_at INTEGER,
+          ended_at INTEGER,
+          last_event_at INTEGER,
+          cleanup_after INTEGER,
+          tool_use_count INTEGER,
+          last_tool_name TEXT,
+          error TEXT,
+          progress_summary TEXT,
+          terminal_summary TEXT,
+          terminal_outcome TEXT,
+          detail_json TEXT
+        );
+      `);
+      insertCronJob(db, storeKey, 'job-heartbeat', '每日古诗');
+      const receipt = db.prepare(
+        `INSERT INTO cron_run_receipts
+           (receipt_id, store_key, job_id, config_revision, agent_id, status, owner_pid,
+            started_at_ms, finished_at_ms, error_text)
+         VALUES (?, ?, 'job-heartbeat', 'rev-1', 'main', ?, 4242, ?, ?, ?)`,
+      );
+      receipt.run('r-ok', storeKey, 'ok', 1_700_000_000_000, 1_700_000_030_000, null);
+      receipt.run(
+        'r-timeout',
+        storeKey,
+        'error',
+        1_700_000_100_000,
+        1_700_000_130_000,
+        'cron: job execution timed out (last phase: model-call-started)',
+      );
+      receipt.run('r-dead', storeKey, 'error', 1_700_000_200_000, 1_700_000_230_000, 'HTTP 502: Token proxy upstream error');
+      // A live lease is not history and must stay out.
+      receipt.run('r-live', storeKey, 'running', 1_700_000_300_000, null, null);
+
+      const insertRun = db.prepare(
+        `INSERT INTO task_runs (task_id, runtime, source_id, owner_key, scope_kind, run_id, label, task,
+                                status, delivery_status, notify_policy, created_at, started_at, ended_at,
+                                detail_json)
+         VALUES (?, 'cron', 'job-heartbeat', '', 'system', ?, '每日古诗', 'job-heartbeat',
+                 'succeeded', 'not_applicable', 'silent', ?, ?, ?, ?)`,
+      );
+      // Natively written row: its receipt id is the engine's own discriminator
+      // inside `run_id`, and its `ended_at` is a few ms off the receipt's — so
+      // only the `instr(run_id, receipt_id)` signal can find it.
+      insertRun.run(
+        'cron:job-heartbeat:1700000400000:r-already',
+        'cron:job-heartbeat:1700000400000:r-already',
+        1_700_000_400_000,
+        1_700_000_400_000,
+        1_700_000_430_100,
+        JSON.stringify({ kind: 'cron-run', storeKey, runId: 'cron:job-heartbeat:1700000400000:r-already' }),
+      );
+      receipt.run('r-already', storeKey, 'ok', 1_700_000_400_000, 1_700_000_430_000, null);
+      // Row reconstructed by hand during the incident: the import task-id shape
+      // carries no receipt id, so only `started_at` can match it.
+      insertRun.run(
+        'cron-runlog-import:job-heartbeat:1700000530500:1',
+        'cron-runlog-import:job-heartbeat:1700000530500:1',
+        1_700_000_500_000,
+        1_700_000_500_000,
+        1_700_000_530_500,
+        JSON.stringify({ kind: 'cron-run', storeKey, runId: 'cron-runlog-import:job-heartbeat:1700000530500:1' }),
+      );
+      receipt.run('r-manual', storeKey, 'ok', 1_700_000_500_000, 1_700_000_530_000, null);
+    } finally {
+      db.close();
+    }
+    // The home already carries a marker, so adoption itself is a no-op — which
+    // is exactly the state the repair has to survive, same as the other two
+    // in-place passes.
+    fs.writeFileSync(path.join(newHome(userData), MARKER), '{}', 'utf8');
+
+    const adopt = () =>
+      adoptLegacyOpenClawHome({
+        userDataPath: userData,
+        newHomeDir: newHome(userData),
+        runtimeRoot: tempRoot,
+        electronNodeRuntimePath: process.execPath,
+        env: {},
+      });
+
+    expect((await adopt()).status).toBe(LegacyHomeAdoptionStatus.NotNeeded);
+
+    const check = new Database(newDbPath(userData), { readonly: true });
+    try {
+      const rows = check
+        .prepare("SELECT task_id, status, label, detail_json FROM task_runs WHERE runtime = 'cron' ORDER BY ended_at")
+        .all() as Array<{ task_id: string; status: string; label: string; detail_json: string }>;
+      // 2 pre-existing + 3 reconstructed: the live lease and the two receipts
+      // already present in another form stay out.
+      expect(rows).toHaveLength(5);
+      const byId = new Map(rows.map((row) => [row.task_id, row]));
+      expect(byId.get('cron-runlog-import:job-heartbeat:1700000030000:1')?.status).toBe('succeeded');
+      expect(byId.get('cron-runlog-import:job-heartbeat:1700000130000:1')?.status).toBe('timed_out');
+      expect(byId.get('cron-runlog-import:job-heartbeat:1700000230000:1')?.status).toBe('failed');
+      // The job name, so the row is identifiable in the history pane.
+      expect(byId.get('cron-runlog-import:job-heartbeat:1700000030000:1')?.label).toBe('每日古诗');
+      // Only the three genuinely missing runs came back, and the exact id set
+      // proves it: a row reconstructed for the live lease, the natively-written
+      // run or the hand-repaired one would show up here under a timestamp of
+      // its own.
+      const reconstructed = rows
+        .filter((row) => row.task_id.startsWith('cron-runlog-import:'))
+        .map((row) => row.task_id);
+      expect(reconstructed).toEqual([
+        'cron-runlog-import:job-heartbeat:1700000030000:1',
+        'cron-runlog-import:job-heartbeat:1700000130000:1',
+        'cron-runlog-import:job-heartbeat:1700000230000:1',
+        // Present before the pass ran — matched by `started_at`, not re-added.
+        'cron-runlog-import:job-heartbeat:1700000530500:1',
+      ]);
+      // storeKey is what the run-history pane filters on; a carried-over one
+      // would leave every reconstructed row invisible again.
+      for (const row of rows) {
+        expect((JSON.parse(row.detail_json) as { storeKey?: string }).storeKey).toBe(storeKey);
+      }
+    } finally {
+      check.close();
+    }
+
+    // Idempotent: a second boot must not duplicate the user's history.
+    await adopt();
+    expect(countRows(userData, 'task_runs')).toBe(5);
+  });
+
   it('clears transient runtime state when seeding a fresh 8.1 database', async () => {
     const userData = path.join(tempRoot, 'seed-transient');
     // No new home exists at all, so this exercises the seeding branch.

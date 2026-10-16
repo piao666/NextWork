@@ -765,6 +765,217 @@ function repairLegacyCronStoreKeys(params: {
   return repaired;
 }
 
+// Kept in sync with the engine's `cron/execution-error-constants.ts`. Only the
+// timeout prefixes are reproduced here: a receipt stores the raw error text and
+// nothing else, so re-deriving "this run timed out" is the single classification
+// the reconstructed row needs. Importing the engine module is not an option —
+// `openclaw/src` is outside this project's main-process tsconfig.
+const CRON_TIMEOUT_ERROR_PREFIXES = [
+  'cron: job execution timed out',
+  'cron: isolated agent setup timed out before runner start',
+  'cron: isolated agent run stalled before execution start',
+];
+
+function isCronTimeoutErrorText(error: unknown): error is string {
+  return (
+    typeof error === 'string'
+    && CRON_TIMEOUT_ERROR_PREFIXES.some(
+      (prefix) => error === prefix || error.startsWith(`${prefix} `),
+    )
+  );
+}
+
+/**
+ * Maps a run receipt's terminal status onto the task ledger's, for the
+ * reconstructed rows below.
+ *
+ * Deliberately NOT the engine's `cronRunStatusToTaskStatus`: that function reads
+ * a `cron_run_logs` entry, whose `completionStatus`/`delivered`/`deliveryStatus`
+ * decide whether an `ok` run counts as success. A receipt has none of those
+ * three columns, so feeding it through would leave every `ok` run with an
+ * `unknown` completion and mark every successfully completed run as `failed`.
+ * A receipt's own `status` is already terminal — the engine writes `ok` only
+ * after execution and its admitted delivery policy have both settled.
+ */
+function receiptStatusToTaskStatus(
+  status: string,
+  errorText: string | null,
+): 'succeeded' | 'failed' | 'timed_out' {
+  if (status === 'ok') return 'succeeded';
+  if (status === 'error' && isCronTimeoutErrorText(errorText)) return 'timed_out';
+  return 'failed';
+}
+
+type CronReceiptBackfillRow = {
+  receipt_id: string;
+  job_id: string;
+  status: string;
+  agent_id: string | null;
+  started_at_ms: number;
+  finished_at_ms: number;
+  error_text: string | null;
+  job_name: string | null;
+};
+
+/**
+ * Reconstructs cron run history that only ever reached `cron_run_receipts`.
+ *
+ * A receipt is the engine's run-reservation row: written when a run starts,
+ * finalized with its outcome, and deleted/aged out on its own schedule. On a
+ * machine that upgraded across the ledger handover those receipts are the only
+ * surviving record of the runs made before the unified `task_runs` ledger was
+ * being written — `cron.runs`, the data source behind the run-history pane,
+ * reads `task_runs` and filters it by `detail_json.storeKey`, so the older runs
+ * are unreachable from the UI even though the receipts prove they ran. That is
+ * exactly what "my scheduled task run history is gone" looks like.
+ *
+ * The engine imports the *other* legacy ledger itself
+ * (`migrateLegacyCronRunLogsToTaskRuns`, folded in during state migration) but
+ * receipts are deliberately not part of it: they were a lease record, never a
+ * history store, so nothing ever carries them across. This pass is that missing
+ * move. The `cron-runlog-import:` task-id shape and the column semantics mirror
+ * that engine importer, so reconstructed rows are indistinguishable in form
+ * from natively written ones.
+ *
+ * What a receipt cannot carry — and therefore what these rows do not have: no
+ * task output, no summary, no model, no token usage, no delivery outcome. A
+ * reconstructed row shows when the run happened and whether it succeeded, and
+ * opens to an empty detail. That is strictly better than the run being
+ * invisible, but it is not the original record.
+ *
+ * It runs ahead of the marker check for the same reason as
+ * `repairLegacyCronStoreKeys`: the homes it repairs are precisely the ones that
+ * already carry a marker, so the marker would otherwise short-circuit it. Every
+ * write is `INSERT OR IGNORE` behind an existence check, so repeated boots are
+ * a no-op — which also means a machine already repaired by hand (the 1.0.4
+ * incident on 2026-10-16, where 64 rows were inserted for `NextWork`) is
+ * recognized rather than duplicated.
+ */
+function backfillCronTaskRunsFromReceipts(params: { newHomeDir: string }): number {
+  const newDbPath = path.join(params.newHomeDir, LEGACY_DB_RELATIVE_PATH);
+  if (!fs.existsSync(newDbPath)) return 0;
+  const newStateDir = path.join(params.newHomeDir, 'state');
+  const storeKey = path.resolve(path.join(newStateDir, 'cron', 'jobs.json'));
+  let inserted = 0;
+  const db = new Database(newDbPath);
+  try {
+    const tables = listTables(db);
+    if (!tables.includes('cron_run_receipts') || !tables.includes('task_runs')) return 0;
+
+    // Three existence signals, OR'd, because the identity a receipt maps onto
+    // is not the same in both kinds of row that can already be present:
+    //   - `started_at_ms`/`finished_at_ms` match a row this module wrote by hand
+    //     (started_at = started_at_ms, ended_at = finished_at_ms);
+    //   - `instr(run_id, receipt_id)` matches a natively written row, whose
+    //     task id is `cron:<jobId>:<startedAt>:<receiptId>` — the receipt id is
+    //     the engine's own discriminator, so it is embedded verbatim.
+    // Erring toward "already present" only ever loses a row that a later engine
+    // version could still import itself; erring the other way duplicates user
+    // history, which is not recoverable by the user.
+    const receipts = db
+      .prepare(
+        `SELECT r.receipt_id, r.job_id, r.status, r.agent_id, r.started_at_ms, r.finished_at_ms,
+                r.error_text,
+                (SELECT j.name FROM cron_jobs j WHERE j.job_id = r.job_id LIMIT 1) AS job_name
+         FROM cron_run_receipts r
+         WHERE r.finished_at_ms IS NOT NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM task_runs t
+             WHERE t.runtime = 'cron'
+               AND t.source_id = r.job_id
+               AND (
+                 t.started_at = r.started_at_ms
+                 OR t.ended_at = r.finished_at_ms
+                 OR (t.run_id IS NOT NULL AND instr(t.run_id, r.receipt_id) > 0)
+               )
+           )
+         ORDER BY r.job_id, r.finished_at_ms, r.receipt_id`,
+      )
+      .all() as CronReceiptBackfillRow[];
+    if (receipts.length === 0) return 0;
+
+    const insert = db.prepare(
+      `INSERT OR IGNORE INTO task_runs (
+         task_id, runtime, task_kind, source_id, requester_session_key, owner_key, scope_kind,
+         child_session_key, parent_flow_id, parent_task_id, agent_id, requester_agent_id, run_id,
+         label, task, status, delivery_status, notify_policy, created_at, started_at, ended_at,
+         last_event_at, cleanup_after, error, progress_summary, terminal_summary, terminal_outcome,
+         detail_json
+       ) VALUES (
+         @task_id, 'cron', NULL, @source_id, '', '', 'system', NULL, NULL, NULL,
+         @agent_id, NULL, @run_id, @label, @task, @status, 'not_applicable', 'silent',
+         @created_at, @started_at, @ended_at, @ended_at, NULL, @error, NULL, NULL,
+         @terminal_outcome, @detail_json
+       )`,
+    );
+    const ordinals = new Map<string, number>();
+    db.transaction((rows: CronReceiptBackfillRow[]) => {
+      for (const row of rows) {
+        // Same (job, timestamp) ordinal rule the engine's importer uses, so two
+        // receipts landing on the same millisecond stay distinct.
+        const ordinalKey = `${row.job_id}\0${row.finished_at_ms}`;
+        const ordinal = (ordinals.get(ordinalKey) ?? 0) + 1;
+        ordinals.set(ordinalKey, ordinal);
+        const taskId = `cron-runlog-import:${row.job_id}:${row.finished_at_ms}:${ordinal}`;
+        const status = receiptStatusToTaskStatus(row.status, row.error_text);
+        insert.run({
+          task_id: taskId,
+          source_id: row.job_id,
+          agent_id: row.agent_id ?? null,
+          run_id: taskId,
+          label: row.job_name ?? null,
+          // The engine's importer stores the job id here, not the display name.
+          task: row.job_id,
+          status,
+          created_at: row.started_at_ms,
+          started_at: row.started_at_ms,
+          ended_at: row.finished_at_ms,
+          error: row.error_text ?? null,
+          terminal_outcome: status === 'succeeded' ? 'succeeded' : null,
+          // `storeKey` is the whole point: it is what `cron.runs` filters on, so
+          // it must be the new home's resolved key, never a carried-over one.
+          detail_json: JSON.stringify({
+            kind: 'cron-run',
+            status: row.status,
+            completionStatus: status === 'succeeded' ? 'succeeded' : 'failed',
+            error: row.error_text ?? null,
+            summary: null,
+            storeKey,
+            errorReason: null,
+            diagnostics: null,
+            delivered: null,
+            deliveryStatus: null,
+            sessionId: null,
+            runId: taskId,
+            runAtMs: row.started_at_ms,
+            durationMs: row.finished_at_ms > row.started_at_ms
+              ? row.finished_at_ms - row.started_at_ms
+              : null,
+            nextRunAtMs: null,
+          }),
+        });
+        inserted += 1;
+      }
+    })(receipts);
+  } catch (error) {
+    // Same contract as the rest of this module: log and carry on, so a backfill
+    // failure cannot keep the gateway from starting.
+    console.warn(
+      '[OpenClaw] legacy home adoption: cron run-history backfill from receipts failed:',
+      error,
+    );
+    return inserted;
+  } finally {
+    db.close();
+  }
+  if (inserted > 0) {
+    console.log(
+      `[OpenClaw] legacy home adoption: reconstructed ${inserted} cron run(s) from run receipts`,
+    );
+  }
+  return inserted;
+}
+
 function writeMarker(markerPath: string, report: unknown): void {
   try {
     // On a fresh install the new home may not exist yet, and the "no legacy
@@ -815,6 +1026,7 @@ export async function adoptLegacyOpenClawHome(params: {
     legacyHomeDir,
     newHomeDir,
   });
+  backfillCronTaskRunsFromReceipts({ newHomeDir });
 
   if (fs.existsSync(markerPath)) {
     return { status: LegacyHomeAdoptionStatus.NotNeeded, reason: 'marker-present' };
