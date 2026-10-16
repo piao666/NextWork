@@ -850,7 +850,17 @@ type CronReceiptBackfillRow = {
  * a no-op — which also means a machine already repaired by hand (the 1.0.4
  * incident on 2026-10-16, where 64 rows were inserted for `NextWork`) is
  * recognized rather than duplicated.
+ *
+ * `cleanup_after` is written far in the future rather than left NULL. NULL makes
+ * `resolveEffectiveTaskCleanupAfter` fall back to `endedAt + 7d`, so every
+ * reconstructed run older than a week is deleted on the next maintenance pass:
+ * the backfill runs on every boot and the user still sees only the last week.
+ * That is the second half of the 2026-10-16 incident — boots reconstructed
+ * 59/53/52 rows that were pruned again before the user could read them. The
+ * engine's `collectCronHistoryOverflowTaskIds` still caps each job at
+ * CRON_HISTORY_KEEP_PER_JOB rows, so a far-future bound stays bounded.
  */
+const RECONSTRUCTED_RUN_CLEANUP_AFTER_MS = 4102444800000; // 2100-01-01T00:00:00Z
 function backfillCronTaskRunsFromReceipts(params: { newHomeDir: string }): number {
   const newDbPath = path.join(params.newHomeDir, LEGACY_DB_RELATIVE_PATH);
   if (!fs.existsSync(newDbPath)) return 0;
@@ -904,7 +914,7 @@ function backfillCronTaskRunsFromReceipts(params: { newHomeDir: string }): numbe
        ) VALUES (
          @task_id, 'cron', NULL, @source_id, '', '', 'system', NULL, NULL, NULL,
          @agent_id, NULL, @run_id, @label, @task, @status, 'not_applicable', 'silent',
-         @created_at, @started_at, @ended_at, @ended_at, NULL, @error, NULL, NULL,
+         @created_at, @started_at, @ended_at, @ended_at, @cleanup_after, @error, NULL, NULL,
          @terminal_outcome, @detail_json
        )`,
     );
@@ -930,6 +940,7 @@ function backfillCronTaskRunsFromReceipts(params: { newHomeDir: string }): numbe
           created_at: row.started_at_ms,
           started_at: row.started_at_ms,
           ended_at: row.finished_at_ms,
+          cleanup_after: RECONSTRUCTED_RUN_CLEANUP_AFTER_MS,
           error: row.error_text ?? null,
           terminal_outcome: status === 'succeeded' ? 'succeeded' : null,
           // `storeKey` is the whole point: it is what `cron.runs` filters on, so
