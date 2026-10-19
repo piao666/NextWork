@@ -1,6 +1,6 @@
 import { BrowserWindow } from 'electron';
 
-import { classifyErrorKey, CoworkErrorI18nKey } from '../common/coworkErrorClassify';
+import { classifyErrorKey } from '../common/coworkErrorClassify';
 import { normalizeModelIdForFailover } from '../main/libs/agentEngine/coworkAutoFailover';
 import { getAllServerModelMetadata } from '../main/libs/claudeSettings';
 import {
@@ -437,10 +437,10 @@ function matchesRunFilter(run: ScheduledTaskRun, filter?: RunFilter): boolean {
 }
 
 // Engine delivery-channel resolution failure text (channel-selection.ts):
-// "Channel is required (no configured channels detected). ...". For jobs
-// without an explicit delivery target the engine never fills lastDeliveryError
-// (delivery is "not-requested" in engine state), so the error===deliveryError
-// check in isDeliveryOnlyError can never fire; match the text directly instead.
+// "Channel is required (no configured channels detected). ...". This is the only
+// delivery-failure shape a target-less job can legitimately surface, so it is
+// matched by text. The former error===deliveryError heuristic in
+// isNoTargetDeliveryFailure was removed on 2026-10-19 — see its JSDoc.
 const DELIVERY_CHANNEL_FAILURE_RE = /Channel is required|no configured channels detected/i;
 
 /**
@@ -484,21 +484,43 @@ function resolveDeliveryFailureContext(
 /**
  * True when a gateway error is a delivery failure that should NOT count as a
  * task failure because the job has no explicit delivery target (the user
- * never picked a channel/conversation). Two shapes:
- * - the engine's channel-resolution failure text (none-mode jobs and
- *   no-target announce jobs never get deliveryError filled);
- * - error === deliveryError (delivery fields filled — pure delivery failure).
- * For jobs WITH an explicit target this returns false: the user asked for a
- * notification that never arrived, which must stay visible as a failure.
+ * never picked a channel/conversation). For jobs WITH an explicit target this
+ * returns false: the user asked for a notification that never arrived, which
+ * must stay visible as a failure.
+ *
+ * 只认引擎那条明确的渠道解析失败文本（= DELIVERY_CHANNEL_FAILURE_RE）。
+ * **不再用「error === deliveryError」推断「这只是投递失败」** —— 2026-10-19
+ * 查明那条判据没有任何一种形态能正确支持降级，整条删除：
+ *
+ * ① 真·纯投递失败（agent 跑完、通知没送出）两槽**不会**相等。引擎写
+ *    lastDeliveryError 的来源是
+ *    resolveDeliveryState({ error: result.deliveryError ?? result.error })
+ *    （openclaw/src/cron/service/timer-outcomes.ts 与 timer-job-runner.ts 的
+ *    authorCronRunCompletion）；agent 跑完 ⇒ result.error 为空 ⇒ lastError
+ *    为空，而 lastDeliveryError 取的是那最后一句非空投递文本，两边必然不等。
+ * ② 两槽真相等时，讲的**全都是运行失败**，两种形态：
+ *    - mode=none 的 job 被应用重启硬打断：emitInterruptedRun
+ *      （openclaw/src/cron/service/ops-lifecycle.ts）手工构造事件，绕开
+ *      resolveDeliveryState，把 STARTUP_INTERRUPTED_ERROR 这个**同一常量**
+ *      显式填进 error 与 deliveryError 两槽 —— 2026-10-14「娱乐新闻」记成
+ *      成功/16m、2026-10-16「每日古诗」记成成功/7m 即此，界面呈现为
+ *      「绿勾 + 无模型名 + 耗时 = 挂起时长」；
+ *    - announce 但无显式目标（channel=last）的 job **运行失败**：
+ *      resolveCronDeliveryPlan 对 announce 恒 requested=true
+ *      （openclaw/src/cron/delivery-plan.ts），于是走得到
+ *      resolveDeliveryState 的 runStatus==="error" 分支，把 result.error
+ *      原样回填进 lastDeliveryError → 两槽相等。
+ *    这两种的语义都与投递无关，降级即「把运行失败记成成功」。
+ *
+ * 因此修法是**删判据**而不是加白名单：白名单只能堵住已知的那个常量，
+ * 上面第二种形态会从旁边漏过去。
  */
 function isNoTargetDeliveryFailure(opts: {
   error?: string | null;
   ctx: DeliveryFailureContext;
-  deliveryOnlyError: boolean;
 }): boolean {
   if (opts.ctx.mode === DeliveryMode.Webhook) return false;
   if (opts.ctx.hasExplicitTarget) return false;
-  if (opts.deliveryOnlyError) return true;
   return Boolean(opts.error) && DELIVERY_CHANNEL_FAILURE_RE.test(opts.error ?? '');
 }
 
@@ -721,15 +743,10 @@ export function mapGatewayTaskState(
   // explicit target keep the failure: the user asked for a notification that
   // never arrived.
   const ctx = resolveDeliveryFailureContext(delivery);
-  const deliveryOnly = Boolean(
-    state.lastError &&
-    (state.lastRunStatus ?? state.lastStatus) === GatewayStatus.Error &&
-    state.lastError === state.lastDeliveryError,
-  );
   let suppressedToSuccess = false;
   if (
     lastStatus === TaskStatus.Error &&
-    isNoTargetDeliveryFailure({ error: state.lastError, ctx, deliveryOnlyError: deliveryOnly })
+    isNoTargetDeliveryFailure({ error: state.lastError, ctx })
   ) {
     lastStatus = TaskStatus.Success;
     suppressedToSuccess = true;
@@ -855,14 +872,9 @@ export function mapGatewayRun(
   // and the user never picked a channel to be notified through. Jobs with an
   // explicit target keep the failure and the raw error text.
   const ctx = resolveDeliveryFailureContext(delivery);
-  const deliveryOnly = Boolean(
-    entry.error &&
-    entry.status === GatewayStatus.Error &&
-    entry.error === entry.deliveryError,
-  );
   if (
     status === TaskStatus.Error &&
-    isNoTargetDeliveryFailure({ error: entry.error, ctx, deliveryOnlyError: deliveryOnly })
+    isNoTargetDeliveryFailure({ error: entry.error, ctx })
   ) {
     status = TaskStatus.Success;
   }

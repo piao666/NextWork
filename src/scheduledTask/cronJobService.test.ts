@@ -259,12 +259,15 @@ describe('CronJobService run history filtering', () => {
       { ts: 4, jobId: 'job-1', status: GatewayStatus.Skipped, runAtMs: 4 },
       { ts: 3, jobId: 'job-1', status: GatewayStatus.Ok, runAtMs: 3 },
       {
+        // 这条样本要的是「原始 Error、映射后 Success」来验证 status 过滤发生在
+        // 映射**之后**。2026-10-19 起「error === deliveryError」不再构成降级
+        // 理由（见 isNoTargetDeliveryFailure），于是改用无显式目标的任务上
+        // 唯一仍会降级的形态：引擎的渠道解析失败文本。
         ts: 2,
         jobId: 'job-1',
         status: GatewayStatus.Error,
         runAtMs: 2,
-        error: 'delivery failed',
-        deliveryError: 'delivery failed',
+        error: 'Channel is required (no configured channels detected).',
       },
       { ts: 1, jobId: 'job-1', status: GatewayStatus.Error, runAtMs: 1, error: 'agent failed' },
     ];
@@ -621,8 +624,14 @@ describe('mapGatewayRun', () => {
     expect(run.status).toBe(TaskStatus.Running);
   });
 
-  test('suppresses delivery-only error to success', () => {
-    const deliveryError = '鈿狅笍 鉁夛笍 Message failed';
+  test('does not treat matching error/deliveryError slots as a delivery-only failure', () => {
+    // 2026-10-19 删掉了「error === deliveryError ⇒ 这只是投递失败」这条判据：
+    // 真·纯投递失败（agent 跑完、通知没送出）两槽**不会**相等 —— 引擎写
+    // lastDeliveryError 的来源是 resolveDeliveryState({ error:
+    // result.deliveryError ?? result.error })，跑完的那轮 result.error 为空，
+    // 两边必然不等。两槽相等只出现在**运行失败**上，降级即把失败记成成功。
+    // 详见 isNoTargetDeliveryFailure 的 JSDoc。
+    const deliveryError = 'Message delivery failed';
     const run = mapGatewayRun({
       ...baseEntry,
       status: GatewayStatus.Error,
@@ -631,10 +640,52 @@ describe('mapGatewayRun', () => {
       deliveryError,
       summary: 'Agent produced a valid summary',
     });
-    expect(run.status).toBe(TaskStatus.Success);
-    expect(run.error).toBeNull();
-    expect(run.summary).toBe('Agent produced a valid summary');
+    expect(run.status).toBe(TaskStatus.Error);
+    expect(run.error).toBe(deliveryError);
     expect(run.deliveryError).toBe(deliveryError);
+  });
+
+  test('never downgrades a run interrupted by an app restart, even when both slots match', () => {
+    // 引擎启动恢复（markInterruptedStartupRun）把同一常量同时填进 error 与
+    // deliveryError —— 在这里「两槽相等」不代表投递失败，而是**硬中断**：
+    // 这轮根本没跑完，没有 model，耗时是挂起时长。
+    // 2026-10-16「每日古诗」16:35 那轮实测：绿勾 + 无模型名 + 7m。
+    const interrupted = 'cron: job interrupted by gateway restart';
+    const run = mapGatewayRun(
+      {
+        ...baseEntry,
+        status: GatewayStatus.Error,
+        error: interrupted,
+        deliveryStatus: 'unknown',
+        deliveryError: interrupted,
+        durationMs: 414000,
+      },
+      DeliveryMode.None,
+    );
+    expect(run.status).toBe(TaskStatus.Error);
+    expect(run.error).toBe(interrupted);
+    expect(run.model).toBeNull();
+    expect(run.durationMs).toBe(414000);
+  });
+
+  test('never downgrades a plain run failure on an announce job without an explicit target', () => {
+    // 同族的第二种形态，与上面那条一并堵住：引擎 resolveCronDeliveryPlan 对
+    // announce 恒 requested=true（openclaw/src/cron/delivery-plan.ts），于是
+    // 运行失败那轮会走到 resolveDeliveryState 的 runStatus==="error" 分支，
+    // 把 result.error 原样回填进 lastDeliveryError → 两槽相等。删掉「两槽相等
+    // ⇒ 纯投递失败」这条判据后，它不再被降级成成功。
+    const run = mapGatewayRun(
+      {
+        ...baseEntry,
+        status: GatewayStatus.Error,
+        error: 'agent crashed mid-turn',
+        deliveryStatus: 'not-delivered',
+        deliveryError: 'agent crashed mid-turn',
+      },
+      { mode: DeliveryMode.Announce },
+    );
+    expect(run.status).toBe(TaskStatus.Error);
+    expect(run.error).toBe('agent crashed mid-turn');
   });
 
   test('downgrades engine channel-required failure for a none-mode job run', () => {
@@ -902,18 +953,20 @@ describe('mapGatewayTaskState', () => {
     expect(state.lastStatus).toBe(TaskStatus.Running);
   });
 
-  test('suppresses delivery-only error when delivery mode is none', () => {
+  test('does not downgrade matching error/deliveryError slots for mode none', () => {
+    // 同 mapGatewayRun：两槽相等不构成投递证据。mode=none 上唯一会两槽同填的
+    // 路径是应用重启的硬中断（emitInterruptedRun 手工构造事件的形态）。
     const state = mapGatewayTaskState(
       {
         lastRunStatus: GatewayStatus.Error,
-        lastError: '鈿狅笍 鉁夛笍 Message failed',
+        lastError: 'Message delivery failed',
         lastDeliveryStatus: 'not-delivered',
-        lastDeliveryError: '鈿狅笍 鉁夛笍 Message failed',
+        lastDeliveryError: 'Message delivery failed',
       },
       DeliveryMode.None,
     );
-    expect(state.lastStatus).toBe(TaskStatus.Success);
-    expect(state.lastError).toBeNull();
+    expect(state.lastStatus).toBe(TaskStatus.Error);
+    expect(state.lastError).toBe('Message delivery failed');
   });
 
   test('does not suppress delivery error when delivery mode is announce', () => {
@@ -940,6 +993,28 @@ describe('mapGatewayTaskState', () => {
     );
     expect(state.lastStatus).toBe(TaskStatus.Error);
     expect(state.lastError).toBe('agent timeout');
+  });
+
+  test('never downgrades an app-restart interruption to success', () => {
+    // 两例同源：2026-10-14「娱乐新闻」（记成成功 / 16m）与 2026-10-16
+    // 「每日古诗」（记成成功 / 7m）。两槽里是同一句常量，旧判据据此判成
+    // 「纯投递失败」→ 绿勾 + 错误文案被抹掉。consecutiveErrors 也不能跟着清零：
+    // 那些失败是真实的，清零会让「连续失败将自动停用」的提示说谎。
+    const interrupted = 'cron: job interrupted by gateway restart';
+    const state = mapGatewayTaskState(
+      {
+        lastRunStatus: GatewayStatus.Error,
+        lastError: interrupted,
+        lastDeliveryStatus: 'unknown',
+        lastDeliveryError: interrupted,
+        lastDurationMs: 414000,
+        consecutiveErrors: 1,
+      },
+      DeliveryMode.None,
+    );
+    expect(state.lastStatus).toBe(TaskStatus.Error);
+    expect(state.lastError).toBe(interrupted);
+    expect(state.consecutiveErrors).toBe(1);
   });
 
   test('downgrades engine channel-required failure to success for mode none', () => {
