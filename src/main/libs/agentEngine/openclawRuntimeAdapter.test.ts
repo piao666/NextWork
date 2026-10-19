@@ -12095,13 +12095,15 @@ const createTolerantAdapter = async (
 ): Promise<{
   adapter: OpenClawRuntimeAdapter;
   clientHelpers: ReturnType<typeof createTolerantTestClient>;
+  selfRestartNotes: string[];
 }> => {
   const clientHelpers = createTolerantTestClient();
+  const selfRestartNotes: string[] = [];
   const adapter = new OpenClawRuntimeAdapter({
     updateSession: () => {},
   } as never, {
     getGatewayProcessPid: () => gatewayPid,
-    noteGatewaySelfRestart: () => {},
+    noteGatewaySelfRestart: (reason: string) => { selfRestartNotes.push(reason); },
     getLastGatewayFailure: () => null,
   } as never);
   adapter.loadGatewayClientCtor = async () => clientHelpers.TestGatewayClient as never;
@@ -12115,7 +12117,7 @@ const createTolerantAdapter = async (
     generation: 4,
   });
   await adapter.gatewayReadyPromise;
-  return { adapter, clientHelpers };
+  return { adapter, clientHelpers, selfRestartNotes };
 };
 
 test('刀2: transient close with live gateway process keeps turns alive and the client running', async () => {
@@ -12194,8 +12196,46 @@ test('刀2: re-handshake within the window recovers and clears the fallback time
   }
 });
 
-test('刀2: terminal close codes (1012) skip tolerant mode and use the legacy path', async () => {
-  const { adapter, clientHelpers } = await createTolerantAdapter(4242);
+test('刀2: service restart close (1012) is transient — keeps turns alive and flags the supervisor', async () => {
+  vi.useFakeTimers();
+  try {
+    const { adapter, clientHelpers, selfRestartNotes } = await createTolerantAdapter(4242);
+    const internals = adapter as unknown as AdapterInternalsForTolerant;
+    const clientInstance = (adapter as unknown as { gatewayClient: { stopped: boolean } }).gatewayClient;
+    internals.activeTurns.set('session-1', {
+      sessionId: 'session-1',
+      sessionKey: 'agent:main:lobsterai:session-1',
+      runId: 'run-1',
+      knownRunIds: new Set(['run-1']),
+    });
+    const errorEvents: unknown[] = [];
+    adapter.on('error', (sessionId: string) => errorEvents.push(sessionId));
+
+    // 引擎自重启（in-process SIGUSR1）：pid 不变，实测 9～14s 就重新握手。
+    // 这不是终局，当场判死会把用户正在跑的 turn 打断、界面推回「引擎准备中」。
+    clientHelpers.triggerClose(1012, 'service restart');
+
+    expect(errorEvents).toEqual([]);
+    expect(internals.activeTurns.size).toBe(1);
+    expect(clientInstance.stopped).toBe(false);
+    expect(internals.tolerantDisconnectStartedAt).not.toBeNull();
+    // 护栏与 turn 策略正交：即使走容忍路径，supervisor 也必须收到自重启信号，
+    // 否则它会在重启中途杀掉进程（Windows 上留下被污染的空锁文件）。
+    expect(selfRestartNotes).toEqual(['service restart']);
+
+    await vi.advanceTimersByTimeAsync(14_000);
+    clientHelpers.triggerHello();
+
+    expect(errorEvents).toEqual([]);
+    expect(internals.activeTurns.size).toBe(1);
+    expect(internals.tolerantDisconnectStartedAt).toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('刀2: service restart close (1012) with a dead process still uses the legacy path', async () => {
+  const { adapter, clientHelpers, selfRestartNotes } = await createTolerantAdapter(null);
   const internals = adapter as unknown as AdapterInternalsForTolerant;
   internals.activeTurns.set('session-1', {
     sessionId: 'session-1',
@@ -12203,12 +12243,13 @@ test('刀2: terminal close codes (1012) skip tolerant mode and use the legacy pa
     runId: 'run-1',
     knownRunIds: new Set(['run-1']),
   });
-  const errorEvents: unknown[] = [];
-  adapter.on('error', (sessionId: string) => errorEvents.push(sessionId));
+  adapter.on('error', () => {});
 
   clientHelpers.triggerClose(1012, 'service restart');
 
-  expect(errorEvents).toEqual(['session-1']);
+  // 把 1012 纳入瞬时集合不放松安全性：进程真死了仍旧走旧路径。
+  // 护栏照记 —— 进程死活的判断留在 supervisor 侧（isGatewaySelfRestartActive 自会失效）。
+  expect(selfRestartNotes).toEqual(['service restart']);
   expect(internals.activeTurns.size).toBe(0);
   await expect(adapter.gatewayReadyPromise).rejects.toThrow();
 });

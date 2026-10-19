@@ -3952,6 +3952,12 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     1005, // no status code received
     1006, // abnormal closure (TCP drop — the classic network blip)
     1011, // server error (often recoverable on retry)
+    // 1012 Service Restart —— 引擎自重启回的就是它，不是 1001（2026-10-19 实测：
+    // 10-13 两次自重启均回 1012，随后 218～732ms 进入 in-process restart，pid 不变）。
+    // 自重启是预期内的临时态、进程始终活着；判成「终局」会当场打断在跑的 turn、
+    // 把界面推回「引擎准备中」——正是「引擎突发重启，页面加载中」的另一半。
+    // 进程真死时下面的 gatewayPid == null 闸会把它挡回旧路径，放进这里不放松安全性。
+    WebSocketCloseCode.ServiceRestart,
     4000, // engine client tick timeout (its own watchdog; process usually alive)
   ]);
   /** 非零 = 容忍模式激活中；值 = 进入时间戳（用于诊断）。 */
@@ -9186,23 +9192,29 @@ this.logAssistantModelLabel(
           return;
         }
 
-        // 刀2：瞬时类 close（网络闪断/TCP 掉线/引擎自回收）且进程活着 → 容忍模式。
-        // 不杀 turn、不改 session 状态、不 stopGatewayClient——引擎客户端自带无限
-        // 内部重连（1s→30s 退避），onHelloOk 重握手时现有逻辑自动重订阅、重置健康
-        // 状态。兜底定时器 60s 无握手才走下方旧的破坏性路径。终局类 close code
-        // （1009 payload 超限、1012 ServiceRestart、1008 鉴权）与旧路径完全一致。
-        if (this.canTolerateDisconnect(_code)) {
-          this.enterTolerantDisconnect(_code, reason);
-          return;
-        }
-
-        console.warn('[OpenClawRuntime] gateway WS disconnected — code:', _code, 'reason:', reason);
+        // 引擎自重启发出的 1012 是「进程马上回来」的信号，supervisor 必须知道 ——
+        // 这件事与「WS 断了怎么处理 turn」正交，所以先记护栏，再挑 turn 策略。
+        // 原先这一步排在容忍判定之后：1012 一旦被纳入容忍集合就会在那儿 return，
+        // 护栏反而永远设不上。顺序在此固定，别再挪回去。
         if (_code === WebSocketCloseCode.ServiceRestart) {
           // The gateway is restarting itself after a config reload. Flag the
           // window so the supervisor doesn't kill the process mid-restart
           // (which poisons the single-instance lock file on Windows).
           this.engineManager.noteGatewaySelfRestart(reason || 'service restart');
         }
+
+        // 刀2：瞬时类 close（网络闪断/TCP 掉线/引擎自重启）且进程活着 → 容忍模式。
+        // 不杀 turn、不改 session 状态、不 stopGatewayClient——引擎客户端自带无限
+        // 内部重连（1s→30s 退避），onHelloOk 重握手时现有逻辑自动重订阅、重置健康
+        // 状态。兜底定时器 60s 无握手才走下方旧的破坏性路径。
+        // 终局类 close code（1009 payload 超限、1008 鉴权）与旧路径完全一致；
+        // 1012 不在此列，理由见 TRANSIENT_CLOSE_CODES 上的注释。
+        if (this.canTolerateDisconnect(_code)) {
+          this.enterTolerantDisconnect(_code, reason);
+          return;
+        }
+
+        console.warn('[OpenClawRuntime] gateway WS disconnected — code:', _code, 'reason:', reason);
         const gatewayFailure = typeof this.engineManager.getLastGatewayFailure === 'function'
           ? this.engineManager.getLastGatewayFailure()
           : null;
@@ -10491,7 +10503,7 @@ this.logAssistantModelLabel(
     }
     if (!OpenClawRuntimeAdapter.TRANSIENT_CLOSE_CODES.has(code)) {
       console.log(
-        `[TolerantDisconnect] close NOT tolerated — code=${code} is not in the transient set (1000/1001/1005/1006/1011/4000), using legacy destructive path`,
+        `[TolerantDisconnect] close NOT tolerated — code=${code} is not in the transient set (${[...OpenClawRuntimeAdapter.TRANSIENT_CLOSE_CODES].join('/')}), using legacy destructive path`,
       );
       return false;
     }
