@@ -76,9 +76,13 @@ const runLibraryBackfill = async (): Promise<void> => {
 
   while (true) {
     await waitForIdle();
+    // 这里是逐页遍历**全部**会话抽产物入库，不是展示口径：列表接口默认会隐藏被
+    // 物化的子 agent 会话（VISIBLE_SESSION_PREDICATE），跟着隐藏就会漏掉子会话里的
+    // 历史产物。故显式要回它们。
     const sessionsResult = await window.electron.cowork.listSessions({
       limit: SESSION_BATCH_SIZE,
       offset: cursor.offset,
+      includeSubagentChildren: true,
     });
     if (!sessionsResult.success || !sessionsResult.sessions) return;
 

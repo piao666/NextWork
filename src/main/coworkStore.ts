@@ -60,6 +60,37 @@ import {
 import { sanitizeUserVisibleBrandText } from './libs/userVisibleBranding';
 
 
+/**
+ * 面向用户的会话列表只显示「顶层会话」，不显示被物化的子 agent 会话。
+ *
+ * 来由（2026-10-19 用户报障）：主 agent 派发的子 agent 会以平级会话的身份出现在
+ * 左侧对话任务列表里。根因是 `upsertSubagentChildSession` 把它物化成了一条真实的
+ * `cowork_sessions` 行，而列表查询只按 agent_id 过滤、不看 parent_session_id。
+ * 子 agent 本来就该只在主会话的右侧「子智能体」面板里看（见
+ * specs/features/subagent-artifact-panel 的 FR-6）。
+ *
+ * 判据为什么带 fork_mode：`parent_session_id` 这一列身兼三义，只有第一种要排除 ——
+ *   1. 物化的子 agent 会话：parent 非空 + fork_mode='none'（INSERT/UPDATE 都没写该列，
+ *      走 schema 的 `TEXT NOT NULL DEFAULT 'none'`）→ **排除**；
+ *   2. fork 出来的会话：parent 非空 + fork_mode ∈ {conversation,worktree,capsule-only}
+ *      （forkSession 写入）→ 保留，那是用户主动建的；
+ *   3. 定时任务接任会话：rebindScheduledTaskSession 会把 parent 提升回 NULL → 保留。
+ * 已穷举 src/main 下对 parent_session_id 的写入，只有 upsertSubagentChildSession 能
+ * 产出第 1 种行。
+ *
+ * 残余风险（可接受，勿轻易改判据）：a) forkSession 若被传入 forkMode:'none' 会误伤，
+ * 当前生产路径只传 conversation/capsule-only；b) 老库中 parent_session_id 与 fork_mode
+ * 两列的引入先后无法从压平的历史判定（本仓对话数据不迁移，风险低）。
+ *
+ * 刻意**不**用 `NOT EXISTS (SELECT 1 FROM subagent_runs …)` 作判据：父会话被删时
+ * tracker 会先删 subagent_runs，孤儿物化子行会因此重新漏回列表。
+ *
+ * 该谓词只约束展示口径，不删数据：右侧子智能体面板、子会话续聊、删子 agent 等链路
+ * 仍依赖这些行。将来若复活 recentChats / conversationSearch（当前零调用者），需一并加。
+ */
+const VISIBLE_SESSION_PREDICATE =
+  "(s.parent_session_id IS NULL OR COALESCE(s.fork_mode, 'none') <> 'none')";
+
 const DEFAULT_PROJECT_DIR_CANDIDATES = [
   path.join(os.homedir(), 'NextWork', 'project'),
   path.join(os.homedir(), 'nextwork', 'project'),
@@ -576,9 +607,11 @@ export interface CoworkMessageMetadata {
   /**
    * 这条错误消息来自哪次定时任务运行（引擎 cron finished 事件里的 `jobId`）。
    *
-   * 渲染侧据此把错误条按钮从「重试」（= 原样重发上一条用户消息，走普通对话轮，
-   * 没有 job 上下文，引擎不会按 `delivery.mode` 投递到钉钉）换成「重新运行该任务」
+   * 渲染侧据此把错误条按钮的**动作**从「原样重发上一条用户消息」（走普通对话轮，
+   * 没有 job 上下文，引擎不会按 `delivery.mode` 投递到钉钉）换成「重跑那个任务」
    * （走 ScheduledTaskIpc.RunManually → cronJobService.runJob，投递照常）。
+   * ⚠️ 两条路的按钮**文案完全相同**（都是「重试」，2026-10-19 用户拍板统一，
+   * 原为「重新运行该任务」），所以别拿文案认路，认这个 cronJobId。
    * 只有 cron 出口会写它，普通对话失败一律没有。
    */
   cronJobId?: string;
@@ -1993,27 +2026,45 @@ this.writeSessionProjections([id], () => {
   countSessions(agentId?: string): number {
     if (agentId) {
       const row = this.db
-        .prepare("SELECT COUNT(*) as count FROM cowork_sessions WHERE COALESCE(NULLIF(TRIM(agent_id), ''), 'main') = ?")
+        .prepare(
+          `SELECT COUNT(*) as count FROM cowork_sessions s
+           WHERE COALESCE(NULLIF(TRIM(s.agent_id), ''), 'main') = ?
+             AND ${VISIBLE_SESSION_PREDICATE}`,
+        )
         .get(agentId) as { count: number } | undefined;
       return row?.count || 0;
     }
     const row = this.db
-      .prepare('SELECT COUNT(*) as count FROM cowork_sessions')
+      .prepare(`SELECT COUNT(*) as count FROM cowork_sessions s WHERE ${VISIBLE_SESSION_PREDICATE}`)
       .get() as
       | { count: number }
       | undefined;
     return row?.count || 0;
   }
 
-  listSessions(limit = COWORK_SESSION_PAGE_SIZE, offset = 0, agentId?: string): CoworkSessionSummary[] {
+  /**
+   * 列出面向用户的会话（默认隐藏物化子会话，见 VISIBLE_SESSION_PREDICATE）。
+   *
+   * `includeSubagentChildren` 只给 library 的历史回填用：那条路径要逐页遍历**全部**
+   * 会话抽取产物入库，不是展示口径；若跟着过滤，子会话里的历史产物会漏回填
+   * （实时索引走投影通知，不受影响，但升级/重建索引这条路径会漏）。
+   */
+  listSessions(
+    limit = COWORK_SESSION_PAGE_SIZE,
+    offset = 0,
+    agentId?: string,
+    options?: { includeSubagentChildren?: boolean },
+  ): CoworkSessionSummary[] {
     let rows: CoworkSessionSummaryRow[];
     const summaryColumns = this.getSessionSummaryColumns();
+    const visibility = options?.includeSubagentChildren ? '1=1' : VISIBLE_SESSION_PREDICATE;
     if (agentId) {
       rows = this.getAll<CoworkSessionSummaryRow>(
         `
         SELECT ${summaryColumns}
         FROM cowork_sessions s
         WHERE COALESCE(NULLIF(TRIM(s.agent_id), ''), 'main') = ?
+          AND ${visibility}
         ORDER BY s.pinned DESC,
           CASE WHEN s.pinned = 1 THEN COALESCE(s.pin_order, s.updated_at, s.created_at) END ASC,
           CASE WHEN s.pinned = 0 THEN s.updated_at END DESC,
@@ -2027,6 +2078,7 @@ this.writeSessionProjections([id], () => {
         `
         SELECT ${summaryColumns}
         FROM cowork_sessions s
+        WHERE ${visibility}
         ORDER BY s.pinned DESC,
           CASE WHEN s.pinned = 1 THEN COALESCE(s.pin_order, s.updated_at, s.created_at) END ASC,
           CASE WHEN s.pinned = 0 THEN s.updated_at END DESC,
@@ -2050,9 +2102,10 @@ this.writeSessionProjections([id], () => {
         .prepare(
           `
           SELECT COUNT(*) as count
-          FROM cowork_sessions
-          WHERE title LIKE ? ESCAPE '\\'
-            AND COALESCE(NULLIF(TRIM(agent_id), ''), 'main') = ?
+          FROM cowork_sessions s
+          WHERE s.title LIKE ? ESCAPE '\\'
+            AND COALESCE(NULLIF(TRIM(s.agent_id), ''), 'main') = ?
+            AND ${VISIBLE_SESSION_PREDICATE}
         `,
         )
         .get(pattern, options.agentId) as { count: number } | undefined;
@@ -2063,8 +2116,9 @@ this.writeSessionProjections([id], () => {
       .prepare(
         `
         SELECT COUNT(*) as count
-        FROM cowork_sessions
-        WHERE title LIKE ? ESCAPE '\\'
+        FROM cowork_sessions s
+        WHERE s.title LIKE ? ESCAPE '\\'
+          AND ${VISIBLE_SESSION_PREDICATE}
       `,
       )
       .get(pattern) as { count: number } | undefined;
@@ -2087,6 +2141,7 @@ this.writeSessionProjections([id], () => {
         FROM cowork_sessions s
         WHERE s.title LIKE ? ESCAPE '\\'
           AND COALESCE(NULLIF(TRIM(s.agent_id), ''), 'main') = ?
+          AND ${VISIBLE_SESSION_PREDICATE}
         ORDER BY s.pinned DESC,
           CASE WHEN s.pinned = 1 THEN COALESCE(s.pin_order, s.updated_at, s.created_at) END ASC,
           CASE WHEN s.pinned = 0 THEN s.updated_at END DESC,
@@ -2101,6 +2156,7 @@ this.writeSessionProjections([id], () => {
         SELECT ${summaryColumns}
         FROM cowork_sessions s
         WHERE s.title LIKE ? ESCAPE '\\'
+          AND ${VISIBLE_SESSION_PREDICATE}
         ORDER BY s.pinned DESC,
           CASE WHEN s.pinned = 1 THEN COALESCE(s.pin_order, s.updated_at, s.created_at) END ASC,
           CASE WHEN s.pinned = 0 THEN s.updated_at END DESC,

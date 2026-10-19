@@ -8,6 +8,7 @@ import {
   parseSubagentGatewayHistoryMessages,
   type SubagentCoworkMessage,
 } from './historyParser';
+import { parseAgentIdFromSubagentSessionKey } from './sessionKeys';
 
 const resolveSpawnDisplayLabel = (...sources: Array<Record<string, unknown> | null | undefined>): string | null => {
   for (const source of sources) {
@@ -603,9 +604,11 @@ export class SubagentTracker {
     if (typeof args?.agentId === 'string' && args.agentId.trim()) {
       return args.agentId.trim();
     }
-    const match = childSessionKey.match(/^agent:([^:]+):subagent:/);
-    if (match?.[1]) {
-      return match[1];
+    // 与 sessionMaterializer.shouldMaterialize 共用同一个解析口径，别再各写一份正则：
+    // 写死 `:subagent:` 会让 `agent:main:dashboard:<id>` 这类 key 解析失败（见 sessionKeys.ts）。
+    const parsedAgentId = parseAgentIdFromSubagentSessionKey(childSessionKey);
+    if (parsedAgentId) {
+      return parsedAgentId;
     }
     if (typeof args?.taskName === 'string' && args.taskName.trim()) {
       return args.taskName.trim();

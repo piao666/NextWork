@@ -29,12 +29,17 @@ function countRows(db: Database, table: string, where = '1=1', params: (string |
   return (result[0]?.values[0]?.[0] as number) || 0;
 }
 
+/** Mirror of coworkStore.ts VISIBLE_SESSION_PREDICATE（别名固定为 s）。 */
+const VISIBLE_SESSION_PREDICATE =
+  "(s.parent_session_id IS NULL OR COALESCE(s.fork_mode, 'none') <> 'none')";
+
 /** Mirror of listSessions(limit, offset) */
 function listSessions(db: Database, limit: number, offset: number) {
   return getAll<{ id: string; title: string; status: string; pinned: number; pin_order: number | null; updated_at: number }>(
     db,
     `SELECT id, title, status, pinned, pin_order, updated_at
-     FROM cowork_sessions
+     FROM cowork_sessions s
+     WHERE ${VISIBLE_SESSION_PREDICATE}
      ORDER BY pinned DESC,
        CASE WHEN pinned = 1 THEN COALESCE(pin_order, updated_at, created_at) END ASC,
        CASE WHEN pinned = 0 THEN updated_at END DESC,
@@ -46,7 +51,7 @@ function listSessions(db: Database, limit: number, offset: number) {
 
 /** Mirror of countSessions() */
 function countSessions(db: Database): number {
-  return countRows(db, 'cowork_sessions');
+  return countRows(db, 'cowork_sessions s', VISIBLE_SESSION_PREDICATE);
 }
 
 /** Mirror of countSessionMessages() */
@@ -123,6 +128,8 @@ const SESSION_SCHEMA = `
     cwd TEXT NOT NULL,
     system_prompt TEXT NOT NULL DEFAULT '',
     execution_mode TEXT,
+    parent_session_id TEXT,
+    fork_mode TEXT NOT NULL DEFAULT 'none',
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
   );

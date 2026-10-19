@@ -49,6 +49,39 @@ describe('SubagentSessionMaterializer', () => {
     })).toBe(false);
   });
 
+  // 客户端 1.0.3 时期引擎给 sessions_spawn 的 childSessionKey 用的是 dashboard namespace。
+  // 旧正则只认 `:subagent:` → 解析不出 agentId → fail-open 物化 → 子会话与主会话并列出现在
+  // 左侧列表（客户报障）。详见 sessionKeys.ts 的注释。
+  test('does not materialize dashboard-namespace child sessions of the same agent', () => {
+    const { materializer } = createMaterializer();
+
+    expect(materializer.shouldMaterialize({
+      runId: 'functions.sessions_spawn:1',
+      parentSessionId: 'parent-main',
+      childSessionKey: 'agent:main:dashboard:fcdfa9a8-d800-443b-9535-1bf2f2b8660a',
+      agentId: 'main',
+      task: '扩充文档',
+      label: 'expand-doc-1',
+      status: 'running',
+      createdAt: 1,
+    })).toBe(false);
+  });
+
+  test('still materializes dashboard-namespace child sessions delegated to another agent', () => {
+    const { materializer } = createMaterializer();
+
+    expect(materializer.shouldMaterialize({
+      runId: 'functions.sessions_spawn:2',
+      parentSessionId: 'parent-main',
+      childSessionKey: 'agent:product-analyst:dashboard:3f507418-0f0f-4375-a314-5b7445821d39',
+      agentId: 'product-analyst',
+      task: 'analyze product',
+      label: 'analysis',
+      status: 'running',
+      createdAt: 1,
+    })).toBe(true);
+  });
+
   test('materializes delegated subagent sessions and starts history sync', async () => {
     const { deps, store, materializer } = createMaterializer();
 

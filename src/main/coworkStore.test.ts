@@ -1547,6 +1547,51 @@ test('subagent upsert notifies creation and actual repeated running timestamp wr
   expect(listener.mock.calls.map(call => call[0].changedSessionIds)).toEqual([[options.id], [options.id]]);
 });
 
+/**
+ * 物化的子 agent 会话只应活在主会话的右侧「子智能体」面板里，不该以平级会话的
+ * 身份出现在会话列表（见 coworkStore.ts 的 VISIBLE_SESSION_PREDICATE）。
+ */
+test('materialized subagent child sessions are hidden from the session lists', () => {
+  insertSession('visible-parent', 'main', 'Parent task');
+  insertSession('visible-plain', 'main', 'Plain task');
+  store.upsertSubagentChildSession({
+    id: 'hidden-child',
+    parentSessionId: 'visible-parent',
+    childSessionKey: 'agent:helper:subagent:run-1',
+    title: 'Child task',
+    agentId: 'main',
+  });
+
+  // 无 agentId 分支
+  const allIds = store.listSessions(50, 0).map(session => session.id);
+  expect(allIds).toEqual(expect.arrayContaining(['visible-parent', 'visible-plain']));
+  expect(allIds).not.toContain('hidden-child');
+  expect(store.countSessions()).toBe(2);
+  // 带 agentId 分支
+  expect(store.listSessions(50, 0, 'main').map(session => session.id)).not.toContain('hidden-child');
+  expect(store.countSessions('main')).toBe(2);
+  // 搜索两个分支
+  expect(store.searchSessions({ query: 'Child', limit: 50, offset: 0 })).toEqual([]);
+  expect(store.searchSessions({ query: 'Child', limit: 50, offset: 0, agentId: 'main' })).toEqual([]);
+  expect(store.countSearchSessions({ query: 'Child' })).toBe(0);
+  expect(store.countSearchSessions({ query: 'Child', agentId: 'main' })).toBe(0);
+  // library 历史回填走的是遍历口径，仍要能拿到它
+  expect(
+    store.listSessions(50, 0, undefined, { includeSubagentChildren: true }).map(session => session.id),
+  ).toContain('hidden-child');
+});
+
+/** fork 出来的会话同样 parent 非空，但它是用户主动建的，必须留在列表里。 */
+test('forked sessions stay visible in the session lists', () => {
+  insertSession('fork-source', 'main', 'Fork source');
+  const fork = store.forkSession({ sourceSessionId: 'fork-source' });
+
+  expect(store.listSessions(50, 0).map(session => session.id)).toContain(fork.id);
+  expect(store.countSessions()).toBe(2);
+  expect(store.searchSessions({ query: '分支', limit: 50, offset: 0 }).map(session => session.id))
+    .toContain(fork.id);
+});
+
 test('outer session transaction publishes final values once and drops rollback or reverted writes', () => {
   insertSession('transaction-projection', 'main', 'Original', 1000);
   const listener = vi.fn();
