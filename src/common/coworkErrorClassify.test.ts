@@ -645,6 +645,18 @@ test('network: socket hang up', () => {
   expect(classifyError('request failed: socket hang up')).toBe('coworkErrorNetworkError');
 });
 
+test('network: 本机断网经 proxy 出口带上了原始码', () => {
+  // 引擎把 proxy 的 message 抄成 `HTTP 502: <message>`，而 proxy 现在会把 Chromium
+  // 的原始码缀在 message 尾巴上（原先只放进结构化 code 字段，引擎不透传）。
+  // 少了这段后缀，这条就只剩裸 `502`，会被下面 ServerError 的 \b50[023]\b 抢走
+  // —— 说成「服务端出现错误，请稍后重试。」，把用户送去怀疑后端。
+  // 现场：2026-10-19 客户诊断包 992153c9，机器睡眠 39 分钟唤醒后网卡未恢复。
+  expect(classifyError('HTTP 502: Token proxy upstream error: ERR_INTERNET_DISCONNECTED'))
+    .toBe('coworkErrorNetworkError');
+  expect(classifyError('HTTP 502: Token proxy upstream error: ERR_NETWORK_CHANGED'))
+    .toBe('coworkErrorNetworkError');
+});
+
 // ==================== Server errors ====================
 
 test('server: internal server error', () => {

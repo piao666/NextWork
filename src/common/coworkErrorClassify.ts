@@ -479,7 +479,21 @@ export function isPreDeductionShortOfBalanceError(error: string): boolean {
 
 const API_KEY_PATTERN = String.raw`(?:api\s*key|api[_-]?key|apikey)`;
 const OAUTH_TOKEN_PATTERN = String.raw`(?:oauth|access|refresh|bearer|id)[_ -]?token`;
-const UNAVAILABLE_NETWORK_CODE_PATTERN = String.raw`(?:ECONNREFUSED|ECONNRESET|ECONNABORTED|ENOTFOUND|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|EAI_AGAIN|UND_ERR_[A-Z_]+)`;
+/**
+ * 「本机侧」网络失败的码，命中处见下面 ERROR_RULES 的 NetworkError 行。
+ *
+ * `ERR_INTERNET_DISCONNECTED` / `ERR_NETWORK_CHANGED` 是 2026-10-19 补的，来路是
+ * proxy 出口 —— openclawTokenProxy 现在会把 Chromium 的原始码抄进 message 尾巴
+ * （原先只放进结构化的 `code` 字段，而引擎不透传它，见那里的注释）。这两个码是
+ * 「机器刚从睡眠醒来、网卡还没回来」的典型表现，而本仓最容易撞上的场景正是
+ * **唤醒窗口撞上定时任务**。
+ *
+ * 补之前，同一次失败在客户端只剩一个裸 `502` 可判 → 落进下面的 `\b50[023]\b`
+ * → 说成「服务端出现错误，请稍后重试。」，把用户和对接方一起送去查后端；后端
+ * 翻完消费记录才发现那个时段一笔请求都没有（2026-10-19 客户诊断包 992153c9，
+ * 为此来回查了两轮）。
+ */
+const UNAVAILABLE_NETWORK_CODE_PATTERN = String.raw`(?:ECONNREFUSED|ECONNRESET|ECONNABORTED|ENOTFOUND|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|EAI_AGAIN|ERR_INTERNET_DISCONNECTED|ERR_NETWORK_CHANGED|UND_ERR_[A-Z_]+)`;
 
 const ERROR_RULES: Array<[RegExp, string]> = [
   // 定时任务「这一轮压根没跑」（引擎的本地模型代理 preflight 失败）。

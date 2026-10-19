@@ -62,6 +62,18 @@ test('recognizes Chromium connect errors reported only in the message', () => {
   expect(testUtils.getTransportErrorCode(chromiumError)).toBe('ERR_NAME_NOT_RESOLVED');
 });
 
+test('recognizes the sleep/wake disconnect codes', () => {
+  // 机器睡眠唤醒后网卡还没回来时，Chromium 在任何 TCP/TLS 之前就判「断网」，
+  // 报出的正是这两个码 —— 比 NAME_NOT_RESOLVED 更贴「本机断网」这个事实。
+  // 2026-10-19 客户诊断包 992153c9：原先两个码都不在名单里，于是既不重试、
+  // 状态码又落 502，getTransportErrorCode 也取不到码，下游只剩一个裸 502 可判。
+  for (const code of ['ERR_INTERNET_DISCONNECTED', 'ERR_NETWORK_CHANGED']) {
+    const err = new Error(`net::${code}`);
+    expect(testUtils.isTransientUpstreamConnectError(err)).toBe(true);
+    expect(testUtils.getTransportErrorCode(err)).toBe(code);
+  }
+});
+
 type MockProxyResponse = {
   write: ReturnType<typeof vi.fn>;
   end: ReturnType<typeof vi.fn>;

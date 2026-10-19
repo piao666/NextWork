@@ -32,6 +32,21 @@ const PROXY_BIND_HOST = '127.0.0.1';
  */
 const RECENT_QUOTA_ERROR_TTL_MS = 300_000;
 const GEMINI_FALLBACK_THOUGHT_SIGNATURE = 'skip_thought_signature_validator';
+/**
+ * 「本机侧」的传输失败 —— 重试一次有意义，也据此给下游 `retryable` 与 503。
+ *
+ * `ERR_INTERNET_DISCONNECTED` / `ERR_NETWORK_CHANGED` 是 2026-10-19 补的：客户机
+ * 睡眠 39 分钟后唤醒、网卡还没恢复，Chromium 在任何 TCP/TLS 之前就判「断网」，
+ * 于是这两个码成了**「唤醒窗口撞上定时任务」**时最常见的一对。原先它们不在名单里，
+ * 后果有三层（同日客户诊断包 992153c9 实机）：
+ *   ① 不重试、不给 `Retry-After`；
+ *   ② 状态码落到 502（而非 503），下游只能按 HTTP 语义猜；
+ *   ③ `getTransportErrorCode` 同样取不到码（下面这条正则也漏了它们），于是响应体里
+ *      连 `code` 字段都没有，只剩一句 'Token proxy upstream error' —— **「本机断网」
+ *      这个事实就是在出口这一步丢的**：引擎随后把它判成 `reason=timeout`，客户端再按
+ *      `\b50[023]\b` 判成「服务端出现错误，请稍后重试。」，把用户送去怀疑后端（那一次
+ *      真的来回查了两轮，后端翻遍消费记录才发现 09:00–09:16 一笔都没有）。
+ */
 const TRANSIENT_UPSTREAM_CONNECT_ERROR_CODES = new Set([
   'EAI_AGAIN',
   'ECONNREFUSED',
@@ -40,10 +55,12 @@ const TRANSIENT_UPSTREAM_CONNECT_ERROR_CODES = new Set([
   'ERR_ADDRESS_UNREACHABLE',
   'ERR_CONNECTION_REFUSED',
   'ERR_CONNECTION_TIMED_OUT',
+  'ERR_INTERNET_DISCONNECTED',
   'ERR_NAME_NOT_RESOLVED',
+  'ERR_NETWORK_CHANGED',
   'UND_ERR_CONNECT_TIMEOUT',
 ]);
-const CHROMIUM_CONNECT_ERROR_CODE_RE = /\b(ERR_(?:ADDRESS_UNREACHABLE|CONNECTION_REFUSED|CONNECTION_TIMED_OUT|NAME_NOT_RESOLVED))\b/i;
+const CHROMIUM_CONNECT_ERROR_CODE_RE = /\b(ERR_(?:ADDRESS_UNREACHABLE|CONNECTION_REFUSED|CONNECTION_TIMED_OUT|INTERNET_DISCONNECTED|NAME_NOT_RESOLVED|NETWORK_CHANGED))\b/i;
 
 let proxyServer: http.Server | null = null;
 let proxyPort: number | null = null;
@@ -633,7 +650,15 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
       });
       res.end(JSON.stringify({
         error: {
-          message: 'Token proxy upstream error',
+          // 码要**同时**进 message，不能只放 `code` 字段：引擎只把 message 抄进
+          // 最终错误文本（`HTTP 502: <message>`），结构化的 `code` 它一个字节都不
+          // 透传 —— 2026-10-19 客户机实测引擎日志只有
+          // `rawError=502 Token proxy upstream error`，响应体里的 code 没露面。
+          // 少了这一段，客户端 classifyErrorKey 就只剩 `502` 三个字符可判，
+          // 本机断网照样被说成「服务端出现错误」。
+          message: errorCode
+            ? `Token proxy upstream error: ${errorCode}`
+            : 'Token proxy upstream error',
           type: 'upstream_transport_error',
           ...(errorCode ? { code: errorCode } : {}),
           retryable: isTransient,
