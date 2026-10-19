@@ -18,6 +18,12 @@ export const OpenClawConfigImpactReason = {
   CoworkOpenClawConfig: 'cowork.openclaw',
   CoworkDreamingConfig: 'cowork.dreaming',
   ImConfig: 'im.config',
+  /**
+   * IM 配置里只有「渠道显示名」变了（例如给钉钉机器人改名）。这类变更要写进
+   * openclaw.json 的 `channels.*.accounts.*.name`，但渠道运行状态毫无变化，
+   * 因此只做热投递、不做整进程重启。
+   */
+  ImDisplayOnlyConfig: 'im.displayOnlyConfig',
   ImForceRestart: 'im.forceRestart',
   PluginInstall: 'plugin.install',
   PluginUninstall: 'plugin.uninstall',
@@ -118,6 +124,57 @@ const normalizeStable = (value: unknown): unknown => {
 export const createStableConfigFingerprint = (value: unknown): string => {
   return JSON.stringify(normalizeStable(value));
 };
+
+/**
+ * IM 配置里只决定「渠道显示名」的字段。它们会同步进 openclaw.json 的
+ * `channels.*.accounts.*.name`（纯展示，不参与渠道运行），所以改这些字段
+ * 没有理由重启整个 gateway 进程。
+ *
+ * 背景：IM 配置指纹原先对任何字段变化都判 Restart，于是「给机器人改个名字 +
+ * 点保存」会把 gateway 整进程杀掉重启，用户侧表现为保存按钮转十几秒
+ * （实测 ~13s，日志判据 `syncOpenClawConfig START reason=im-config-change
+ * restartIfRunning=true` 紧跟 `HARD RESTART EXECUTING`）。改成把展示字段从
+ * 「运行时指纹」里剔除后，改名只触发热投递（config.set），配置照样落盘同步。
+ */
+export const IM_DISPLAY_ONLY_FIELDS: ReadonlySet<string> = new Set(['instanceName']);
+
+const stripDisplayOnlyFields = (value: unknown, fields: ReadonlySet<string>): unknown => {
+  if (Array.isArray(value)) {
+    return value.map(item => stripDisplayOnlyFields(item, fields));
+  }
+  if (!isPlainObject(value)) {
+    return value;
+  }
+
+  const stripped: JsonLikeObject = {};
+  for (const key of Object.keys(value)) {
+    if (fields.has(key)) {
+      continue;
+    }
+    stripped[key] = stripDisplayOnlyFields(value[key], fields);
+  }
+  return stripped;
+};
+
+/** 剔除渠道显示名后的 IM 配置副本，用于判定是否真的需要重启引擎。 */
+export const stripImDisplayOnlyFields = (config: unknown): unknown => {
+  return stripDisplayOnlyFields(config, IM_DISPLAY_ONLY_FIELDS);
+};
+
+/**
+ * IM 配置指纹快照：`full` 覆盖每个字段（决定「要不要同步」），`runtime` 剔除
+ * 展示字段（决定「要不要重启」）。两者放在一起，才能把「只改名」从「改了渠道
+ * 凭证/开关」里区分出来。
+ */
+export type ImConfigFingerprintSnapshot = {
+  full: string;
+  runtime: string;
+};
+
+export const createImConfigFingerprintSnapshot = (config: unknown): ImConfigFingerprintSnapshot => ({
+  full: createStableConfigFingerprint(config),
+  runtime: createStableConfigFingerprint(stripImDisplayOnlyFields(config)),
+});
 
 export const mergeImpactDecision = (...decisions: ImpactDecision[]): ImpactDecision => {
   let mergedImpact: OpenClawConfigImpact = OpenClawConfigImpact.None;
@@ -285,7 +342,16 @@ export const classifyCoworkConfigChange = (
 export const classifyImOpenClawConfigChange = (
   previousFingerprint: string | null,
   nextFingerprint: string,
-  options: { forceRestart?: boolean } = {},
+  options: {
+    forceRestart?: boolean;
+    /**
+     * 剔除渠道显示名后的运行时指纹。两侧都给到时，"指纹变了但运行时指纹没变"
+     * 会被判成 Sync（写盘 + 热投递）而不是 Restart（整进程重启）。
+     * 调用方不做区分时省略即可，行为与从前一致（一律 Restart）。
+     */
+    previousRuntimeFingerprint?: string | null;
+    nextRuntimeFingerprint?: string | null;
+  } = {},
 ): ImpactDecision => {
   if (options.forceRestart) {
     return decision(OpenClawConfigImpact.Restart, OpenClawConfigImpactReason.ImForceRestart);
@@ -293,6 +359,16 @@ export const classifyImOpenClawConfigChange = (
   if (previousFingerprint === null || previousFingerprint === nextFingerprint) {
     return noImpact();
   }
+
+  const runtimeFingerprintsComparable =
+    options.previousRuntimeFingerprint != null && options.nextRuntimeFingerprint != null;
+  if (
+    runtimeFingerprintsComparable
+    && options.previousRuntimeFingerprint === options.nextRuntimeFingerprint
+  ) {
+    return decision(OpenClawConfigImpact.Sync, OpenClawConfigImpactReason.ImDisplayOnlyConfig);
+  }
+
   return decision(OpenClawConfigImpact.Restart, OpenClawConfigImpactReason.ImConfig);
 };
 

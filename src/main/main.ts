@@ -498,7 +498,8 @@ import {
   classifyAppConfigChange,
   classifyCoworkConfigChange,
   classifyImOpenClawConfigChange,
-  createStableConfigFingerprint,
+  createImConfigFingerprintSnapshot,
+  type ImConfigFingerprintSnapshot,
   OpenClawConfigImpact,
   OpenClawConfigImpactReason,
   removeImpactDecisionReasons,
@@ -15085,7 +15086,7 @@ if (sessionAgentId !== 'main') {
   let imConfigSyncRunning = false;
   let imConfigSyncPending = false;
   let imConfigSyncRestartGatewayIfRunning = false;
-  let lastSyncedImOpenClawConfigFingerprint: string | null = null;
+  let lastSyncedImOpenClawConfigFingerprint: ImConfigFingerprintSnapshot | null = null;
   const IM_CONFIG_SYNC_DEBOUNCE_MS = 600;
   type IMConfigSyncOptions = {
     restartGatewayIfRunning?: boolean;
@@ -15101,11 +15102,30 @@ if (sessionAgentId !== 'main') {
   };
   let imConfigRestartOnNextSettingsSave = false;
 
-  const getCurrentImOpenClawConfigFingerprint = () => {
-    return createStableConfigFingerprint(getIMGatewayManager().getConfig());
+  const getCurrentImOpenClawConfigFingerprint = (): ImConfigFingerprintSnapshot => {
+    return createImConfigFingerprintSnapshot(getIMGatewayManager().getConfig());
   };
 
-  const ensureLastSyncedImOpenClawConfigFingerprint = (fallbackFingerprint?: string) => {
+  /**
+   * IM 配置指纹比对。`full` 决定要不要同步，`runtime`（剔除渠道显示名）决定
+   * 要不要重启：只给机器人改个名字不该把整条 gateway 重启一遍（用户侧要等
+   * 十几秒）。forceRestart 由调用方按「渠道开关/凭证」等真实生效动作给出。
+   */
+  const classifyImFingerprintChange = (
+    previous: ImConfigFingerprintSnapshot,
+    next: ImConfigFingerprintSnapshot,
+    options: { forceRestart?: boolean } = {},
+  ) => {
+    return classifyImOpenClawConfigChange(previous.full, next.full, {
+      forceRestart: options.forceRestart,
+      previousRuntimeFingerprint: previous.runtime,
+      nextRuntimeFingerprint: next.runtime,
+    });
+  };
+
+  const ensureLastSyncedImOpenClawConfigFingerprint = (
+    fallbackFingerprint?: ImConfigFingerprintSnapshot,
+  ) => {
     if (lastSyncedImOpenClawConfigFingerprint === null) {
       lastSyncedImOpenClawConfigFingerprint = fallbackFingerprint ?? getCurrentImOpenClawConfigFingerprint();
     }
@@ -15186,15 +15206,15 @@ if (sessionAgentId !== 'main') {
   };
 
   const recordImOpenClawConfigMutation = (
-    previousFingerprint: string,
-    nextFingerprint: string,
+    previousFingerprint: ImConfigFingerprintSnapshot,
+    nextFingerprint: ImConfigFingerprintSnapshot,
     options: IMConfigSetOptions = {},
   ) => {
     ensureLastSyncedImOpenClawConfigFingerprint(previousFingerprint);
     if (options.markRestartOnSave) {
       imConfigRestartOnNextSettingsSave = true;
     }
-    const impactDecision = classifyImOpenClawConfigChange(previousFingerprint, nextFingerprint, {
+    const impactDecision = classifyImFingerprintChange(previousFingerprint, nextFingerprint, {
       forceRestart: options.restartGatewayIfRunning === true,
     });
     if (impactDecision.impact === OpenClawConfigImpact.None) {
@@ -15246,11 +15266,19 @@ if (sessionAgentId !== 'main') {
   // persisted locally without gateway sync.
   ipcMain.handle('im:config:sync', async () => {
     try {
+      const startedAtMs = Date.now();
       const nextFingerprint = getCurrentImOpenClawConfigFingerprint();
       const previousFingerprint = ensureLastSyncedImOpenClawConfigFingerprint(nextFingerprint);
-      const impactDecision = classifyImOpenClawConfigChange(previousFingerprint, nextFingerprint, {
+      const impactDecision = classifyImFingerprintChange(previousFingerprint, nextFingerprint, {
         forceRestart: imConfigRestartOnNextSettingsSave,
       });
+      // 判据：改名这类「只动了渠道显示名」的保存必须是 impact=sync
+      // reason=im.displayOnlyConfig，且 elapsedMs 在百毫秒级；若这里仍是
+      // restart，说明展示字段之外还有东西变了（看 reasons）。
+      console.log(
+        `[IM] config sync impact=${impactDecision.impact}`
+        + ` reasons=[${impactDecision.reasons.join(',')}]`,
+      );
       if (impactDecision.impact === OpenClawConfigImpact.None) {
         lastSyncedImOpenClawConfigFingerprint = nextFingerprint;
         return { success: true, skipped: true };
@@ -15258,6 +15286,10 @@ if (sessionAgentId !== 'main') {
       const syncResult = await runImConfigSyncNow({
         restartGatewayIfRunning: impactDecision.impact === OpenClawConfigImpact.Restart,
       });
+      console.log(
+        `[IM] config sync finished impact=${impactDecision.impact}`
+        + ` elapsedMs=${Date.now() - startedAtMs} pending=${!!syncResult.pending}`,
+      );
       if (!syncResult.success) {
         return { success: false, error: syncResult.error };
       }

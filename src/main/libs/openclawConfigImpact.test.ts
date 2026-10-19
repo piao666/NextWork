@@ -6,12 +6,14 @@ import {
   classifyCoworkConfigChange,
   classifyImOpenClawConfigChange,
   classifyPluginConfigChange,
+  createImConfigFingerprintSnapshot,
   createStableConfigFingerprint,
   mergeImpactDecision,
   OpenClawConfigImpact,
   OpenClawConfigImpactReason,
   OpenClawPluginChangeAction,
   removeImpactDecisionReasons,
+  stripImDisplayOnlyFields,
 } from './openclawConfigImpact';
 
 describe('OpenClaw config impact classification', () => {
@@ -239,6 +241,80 @@ describe('OpenClaw config impact classification', () => {
     expect(classifyImOpenClawConfigChange(fingerprint, fingerprint, { forceRestart: true })).toEqual({
       impact: OpenClawConfigImpact.Restart,
       reasons: [OpenClawConfigImpactReason.ImForceRestart],
+    });
+  });
+
+  test('strips channel display names from the runtime fingerprint', () => {
+    const config = {
+      dingtalk: {
+        enabled: true,
+        instances: [
+          { instanceId: 'a', instanceName: '阿雷克斯', clientId: 'ding1' },
+          { instanceId: 'b', instanceName: 'Bot 2', clientId: 'ding2' },
+        ],
+      },
+      email: { instances: [{ instanceId: 'e', instanceName: 'Work Email' }] },
+    };
+
+    expect(stripImDisplayOnlyFields(config)).toEqual({
+      dingtalk: {
+        enabled: true,
+        instances: [
+          { instanceId: 'a', clientId: 'ding1' },
+          { instanceId: 'b', clientId: 'ding2' },
+        ],
+      },
+      email: { instances: [{ instanceId: 'e' }] },
+    });
+  });
+
+  test('classifies a channel rename as sync instead of a full gateway restart', () => {
+    const before = createImConfigFingerprintSnapshot({
+      dingtalk: { instances: [{ instanceId: 'a', instanceName: '阿雷克斯', clientId: 'ding1' }] },
+    });
+    const after = createImConfigFingerprintSnapshot({
+      dingtalk: { instances: [{ instanceId: 'a', instanceName: '新名字', clientId: 'ding1' }] },
+    });
+
+    expect(before.full).not.toBe(after.full);
+    expect(before.runtime).toBe(after.runtime);
+    expect(classifyImOpenClawConfigChange(before.full, after.full, {
+      previousRuntimeFingerprint: before.runtime,
+      nextRuntimeFingerprint: after.runtime,
+    })).toEqual({
+      impact: OpenClawConfigImpact.Sync,
+      reasons: [OpenClawConfigImpactReason.ImDisplayOnlyConfig],
+    });
+  });
+
+  test('keeps a rename plus a credential change classified as restart', () => {
+    const before = createImConfigFingerprintSnapshot({
+      dingtalk: { instances: [{ instanceId: 'a', instanceName: '阿雷克斯', clientId: 'ding1' }] },
+    });
+    const after = createImConfigFingerprintSnapshot({
+      dingtalk: { instances: [{ instanceId: 'a', instanceName: '新名字', clientId: 'ding2' }] },
+    });
+
+    expect(classifyImOpenClawConfigChange(before.full, after.full, {
+      previousRuntimeFingerprint: before.runtime,
+      nextRuntimeFingerprint: after.runtime,
+    })).toEqual({
+      impact: OpenClawConfigImpact.Restart,
+      reasons: [OpenClawConfigImpactReason.ImConfig],
+    });
+  });
+
+  test('falls back to restart when runtime fingerprints are not supplied', () => {
+    const before = createImConfigFingerprintSnapshot({
+      dingtalk: { instances: [{ instanceId: 'a', instanceName: '阿雷克斯' }] },
+    });
+    const after = createImConfigFingerprintSnapshot({
+      dingtalk: { instances: [{ instanceId: 'a', instanceName: '新名字' }] },
+    });
+
+    expect(classifyImOpenClawConfigChange(before.full, after.full)).toEqual({
+      impact: OpenClawConfigImpact.Restart,
+      reasons: [OpenClawConfigImpactReason.ImConfig],
     });
   });
 
