@@ -13854,7 +13854,7 @@ if (sessionAgentId !== 'main') {
 
   ipcMain.handle(
     'cowork:session:list',
-    async (_event, options?: { limit?: number; offset?: number; agentId?: string; searchQuery?: string }) => {
+    async (_event, options?: { limit?: number; offset?: number; agentId?: string; searchQuery?: string; includeSubagentChildren?: boolean }) => {
       try {
         const limit = options?.limit ?? COWORK_SESSION_PAGE_SIZE;
         const offset = options?.offset ?? 0;
@@ -13862,9 +13862,13 @@ if (sessionAgentId !== 'main') {
         const searchQuery = options?.searchQuery?.trim() ?? '';
         const store = getCoworkStore();
         const startedAt = searchQuery ? Date.now() : 0;
+        // includeSubagentChildren 只给 library 历史回填（逐页遍历全部会话抽产物）；
+        // 搜索是展示口径，永远不带它。详见 coworkStore 的 VISIBLE_SESSION_PREDICATE。
         const sessions = searchQuery
           ? store.searchSessions({ query: searchQuery, limit, offset, agentId })
-          : store.listSessions(limit, offset, agentId);
+          : store.listSessions(limit, offset, agentId, {
+            includeSubagentChildren: options?.includeSubagentChildren,
+          });
         const total = searchQuery
           ? store.countSearchSessions({ query: searchQuery, agentId })
           : store.countSessions(agentId);
