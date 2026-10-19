@@ -924,9 +924,10 @@ export class IMCoworkHandler extends EventEmitter {
       //     .sendConversationReply → sendNotificationWithMedia 对 dingtalk 是空壳
       //     （只 return true 假成功，见该函数注释）。
       //
-      // 要让"定时任务失败后补投钉钉"，正路不是这条，而是错误条上的「重新运行该任务」
-      //（ScheduledTaskIpc.RunManually → cronJobService.runJob），由引擎按
-      // delivery.mode 重投、运行历史也记（见 coworkActiveError.ts 的 cronJobId）。
+      // 要让"定时任务失败后补投钉钉"，正路不是这条，而是错误条上那个**重跑任务**的
+      // 按钮（文案是「重试」，动作走 ScheduledTaskIpc.RunManually →
+      // cronJobService.runJob），由引擎按 delivery.mode 重投、运行历史也记
+      //（见 coworkActiveError.ts 的 cronJobId）。
       if (!isReminderSystemTurn(messages)) {
         console.log('[IMCoworkHandler] not a reminder system turn, skipping async reply');
         return;
