@@ -37,7 +37,7 @@ test.each(['', '正在分析问题'])('keeps a single deep thinking header when 
   }
 });
 
-test('renders translation once in the completed thinking title row', () => {
+test('renders translation once for the turn now that thinking rows no longer carry it', () => {
   const turn: ConversationTurn = {
     id: 'turn-thinking-completed',
     userMessage: null,
@@ -56,9 +56,63 @@ test('renders translation once in the completed thinking title row', () => {
   const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, { turn }));
 
   expect(html).toContain(`${i18nService.t('coworkActivityThoughtProcess')}</span><svg`);
-  expect(html).toContain('</button><div class="ml-auto flex shrink-0 items-center"><button');
+  // 思考块不再各自带一颗「译成中文」（一轮一颗）：没有头像行时它落在内容顶部的右端。
+  expect(html).toContain('class="flex items-center justify-end"');
+  expect(html).not.toContain('ml-auto flex shrink-0 items-center');
   expect(html.split(i18nService.t('thinkingTranslate'))).toHaveLength(2);
-  expect(html).not.toContain('class="flex items-center justify-end"');
+});
+
+test('keeps every thinking segment in place instead of merging them into one top block', () => {
+  const thinkingItem = (id: string, content: string, timestamp: number) => ({
+    type: 'assistant' as const,
+    message: {
+      id,
+      type: 'assistant' as const,
+      content,
+      timestamp,
+      metadata: { isThinking: true, isStreaming: true },
+    },
+  });
+  const toolItem = (id: string) => ({
+    type: 'tool_group' as const,
+    group: {
+      type: 'tool_group' as const,
+      toolUse: {
+        id: `${id}-use`,
+        type: 'tool_use' as const,
+        content: '',
+        timestamp: 2,
+        metadata: { toolName: 'run_command', toolUseId: id },
+      },
+      toolResult: {
+        id: `${id}-result`,
+        type: 'tool_result' as const,
+        content: 'ok',
+        timestamp: 3,
+        metadata: { toolUseId: id },
+      },
+    },
+  });
+
+  const turn: ConversationTurn = {
+    id: 'turn-thinking-segments',
+    userMessage: null,
+    assistantItems: [
+      thinkingItem('thinking-a', 'First thought.', 1),
+      toolItem('run-1'),
+      thinkingItem('thinking-b', 'Second thought.', 4),
+    ],
+  };
+
+  const html = renderToStaticMarkup(React.createElement(AssistantTurnBlock, {
+    turn,
+    isStreamingTurn: true,
+  }));
+
+  // 两段思考 = 两行「深度思考」，中间夹着那一步工具调用，不再并成顶部一整块。
+  expect(html.split(i18nService.t('coworkActivityThoughtProcess'))).toHaveLength(3);
+  expect(html.indexOf('First thought.')).toBeGreaterThan(-1);
+  expect(html.indexOf('First thought.')).toBeLessThan(html.indexOf('Second thought.'));
 });
 
 test('system message file links resolve against the session working directory', () => {

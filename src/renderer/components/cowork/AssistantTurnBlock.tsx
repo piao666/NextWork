@@ -52,6 +52,7 @@ import {
   collectMediaPollCounts,
   collectTurnMediaDisplayModel,
   consolidateMediaPolling,
+  type ConsolidatedItem,
   type ConversationTurn,
   COWORK_DETAIL_CONTENT_CLASS,
   COWORK_DETAIL_GUTTER_CLASS,
@@ -65,6 +66,7 @@ import {
   getVideoPathArtifacts,
   getVisibleAssistantItems,
   hasText,
+  isActivityConsolidatedItem,
   isContextCompactionMessage,
   isDuplicateGeneratedVideoAssistantMessage,
   shouldHideContextCompactionMessage,
@@ -73,6 +75,11 @@ import {
 import RuntimeActivityTimeline from './RuntimeActivityTimeline';
 import ThinkingBlock, { isMostlyChinese } from './ThinkingBlock';
 import ToolCallGroup from './ToolCallGroup';
+
+/** 这一段是不是「思考」项（逐条成块在原位渲染，不参与活动分组）。 */
+const isThinkingConsolidatedItem = (item: ConsolidatedItem): boolean => (
+  item.type === 'assistant' && item.message.metadata?.isThinking === true
+);
 
 const encodeLocalPathForUrl = (filePath: string): string => {
   return filePath
@@ -703,8 +710,10 @@ const AssistantTurnBlock: React.FC<{
     () => consolidateMediaPolling(visibleAssistantItems),
     [visibleAssistantItems],
   );
-  // 一个话题只给一颗「译成中文」：本轮的思考内容一次性全翻，活动组头和思考块
-  // 内都不再各出一个（2026-09-23）。
+  // 本轮的所有思考段。每段各自成块、在原位渲染（2026-10-19 改回逐条），这里
+  // 只用来回答「本轮有没有思考内容」：过程区的折叠入口与那颗「译成中文」据此决定。
+  // 一个话题只给一颗「译成中文」：本轮的思考内容一次性全翻，思考块内不再各出一个
+  // （2026-09-23）。
   const thinkingMessages = useMemo(
     () => consolidatedItems.flatMap((item) => (
       item.type === 'assistant' && item.message.metadata?.isThinking ? [item.message] : []
@@ -726,35 +735,7 @@ const AssistantTurnBlock: React.FC<{
     }),
     [consolidatedItems, mapDisplayText],
   );
-  const thinkingSourceTexts = useMemo(
-    () => thinkingMessages.map((msg) => (mapDisplayText ? mapDisplayText(msg.content) : msg.content)),
-    [thinkingMessages, mapDisplayText],
-  );
   const canTranslate = translatableMessages.some((entry) => !isMostlyChinese(entry.text));
-
-  // 一段话题里所有思考内容并成一条，交给顶部那一个「思考过程」块渲染：用户要的是
-  // 「所有思考过程内容放在一个思考过程下面」，而不是每段思考各占一行（2026-09-24）。
-  const mergedThinkingMessage = useMemo<CoworkMessage | null>(() => {
-    if (thinkingMessages.length === 0) return null;
-    const content = thinkingMessages.map((msg) => msg.content).join('\n\n').trim();
-    if (!content) return null;
-    const first = thinkingMessages[0];
-    return {
-      ...first,
-      content,
-      metadata: { ...first.metadata, isStreaming: isStreamingTurn },
-    };
-  }, [thinkingMessages, isStreamingTurn]);
-  // 合并后的译文按段落拼起来：有译文的段落用译文，没有译文（本来就是中文）的
-  // 段落用原文顶上 —— ThinkingBlock 是整块替换显示，缺段就会丢内容。
-  // 翻不翻由外部那颗「译成中文」的开关说了算（externalShowTranslation ← showTranslation，
-  // 与正文/评论共用同一颗开关）。
-  const mergedThinkingTranslation = useMemo(() => {
-    if (thinkingMessages.length === 0) return null;
-    return thinkingMessages
-      .map((msg, index) => translations[msg.id] ?? thinkingSourceTexts[index] ?? msg.content)
-      .join('\n\n');
-  }, [thinkingMessages, translations, thinkingSourceTexts]);
 
   const handleTranslate = async () => {
     if (isTranslating || !canTranslate) return;
@@ -824,17 +805,25 @@ const AssistantTurnBlock: React.FC<{
       )}
     </button>
   ) : null;
-  // 思考项不再各占一行 —— 全部并进顶部那一个「思考过程」块（2026-09-24 用户
-  // 要求），所以先从渲染列表里剔除，剩下的（工具调用 / 评论 / 正文 / 系统消息）
-  // 照旧按活动阶段分组、照旧按原顺序渲染。
+  // 思考项不再从渲染列表里剔除：它按原顺序逐条成块、跟在它对应的步骤附近
+  // （2026-10-19 用户要求还回 09-24 之前的逐条形态）。只丢掉内容为空的思考项 ——
+  // 它渲染出来只是一行没有正文的「深度思考」，还会把前后两段工具调用切成两组。
   const renderItems = useMemo(
     () => consolidatedItems.filter((item) => !(
-      item.type === 'assistant' && item.message.metadata?.isThinking === true
+      item.type === 'assistant'
+      && item.message.metadata?.isThinking === true
+      && !hasText(item.message.content)
     )),
     [consolidatedItems],
   );
+  // 思考项不参与活动分组：并进组里会被组头收起来，得展开两层才看得到那一段思考，
+  // 「每段思考跟在它对应的步骤附近」就没了。它自己成一个 chunk，穿插在组之间。
+  // 其余项（工具调用 / 评论 / 正文 / 系统消息）照旧按活动阶段分组、照旧按原顺序渲染。
   const displayChunks = useMemo(
-    () => chunkConsolidatedItemsForDisplay(renderItems),
+    () => chunkConsolidatedItemsForDisplay(
+      renderItems,
+      (item) => isActivityConsolidatedItem(item) && !isThinkingConsolidatedItem(item),
+    ),
     [renderItems],
   );
   const inlineChunks = displayChunks.map((chunk, index) => ({ chunk, index }));
@@ -1101,10 +1090,27 @@ const AssistantTurnBlock: React.FC<{
     }
 
     if (item.type === 'assistant') {
-      // 思考项已从 renderItems 里剔除、统一由顶部那个「思考过程」合并块输出，
-      // 这里只兜底：真漏进来一条也不再单独渲染，免得同一段思考出现两次。
+      // 每一段思考各自一行，落在它原本的顺序位置上（2026-10-19 改回逐条）。
+      // 译文由本轮那颗「译成中文」统一下发：翻哪一段由消息 id 查表决定，
+      // 没译文（本来就是中文）的段照旧显示原文。
       if (item.message.metadata?.isThinking) {
-        return null;
+        // 展开与否按「本轮在跑 且 这一段还在长」算，不直接信消息自带的 isStreaming：
+        // 逐条渲染后，任何一段残留 true 都会让它在跑完后仍摊开着（原来合并块用的是
+        // 整轮标记，跑完必收起，所以没这问题）。判据与 turnHasSelfIndicatingActivity 同源。
+        const isSegmentStreaming = isStreamingTurn
+          && item.message.metadata?.isStreaming === true;
+        return (
+          <ThinkingBlock
+            key={item.message.id}
+            message={{
+              ...item.message,
+              metadata: { ...item.message.metadata, isStreaming: isSegmentStreaming },
+            }}
+            mapDisplayText={mapDisplayText}
+            externalTranslation={resolveMessageTranslation(item.message.id)}
+            externalShowTranslation={showTranslation}
+          />
+        );
       }
 
       if (isDuplicateGeneratedVideoAssistantMessage(item.message, videoPathArtifacts)) {
@@ -1210,25 +1216,16 @@ const AssistantTurnBlock: React.FC<{
     />
   );
 
-  // 过程区 = 合并后的思考过程块 + 所有活动组（工具调用 / 评论）。跑完自动收起，
+  // 过程区 = 逐条思考块 + 所有活动组（工具调用 / 评论）。跑完自动收起，
   // 点顶部「已完成 · Xs」这行展开；流式中恒展开。正文、系统消息与产物不受影响。
   // 折叠入口挂在头像名字下面那行上 —— 没有那行（headerAgent 缺省）时不许折叠，
   // 否则内容会被收起来却找不到展开的地方。
-  const hasProcessContent = Boolean(mergedThinkingMessage)
+  const hasThinkingContent = thinkingMessages.some((msg) => hasText(msg.content));
+  const hasProcessContent = hasThinkingContent
     || displayChunks.some((chunk) => chunk.kind === 'activity_group');
   const canToggleProcess = Boolean(headerAgent) && !isStreamingTurn && hasProcessContent;
   const isProcessCollapsed = canToggleProcess && !isProcessExpanded;
   const showProcessContent = hasProcessContent && !isProcessCollapsed;
-  const showThinkingAction = showProcessContent && Boolean(mergedThinkingMessage);
-  const mergedThinkingBlock = mergedThinkingMessage ? (
-    <ThinkingBlock
-      message={mergedThinkingMessage}
-      mapDisplayText={mapDisplayText}
-      externalTranslation={mergedThinkingTranslation}
-      externalShowTranslation={showTranslation}
-      action={translateAction}
-    />
-  ) : null;
 
   return (
     <div className={`py-2 ${COWORK_DETAIL_GUTTER_CLASS}`}>
@@ -1243,18 +1240,22 @@ const AssistantTurnBlock: React.FC<{
                 isProcessCollapsed={isProcessCollapsed}
                 canToggleProcess={canToggleProcess}
                 onToggleProcess={() => setIsProcessExpanded((value) => !value)}
-                action={showThinkingAction ? null : translateAction}
+                action={translateAction}
               />
             ) : null}
             <div className={`flex flex-col gap-4${headerAgent ? ' mt-4' : ''}`}>
-            {!headerAgent && !showThinkingAction && translateAction && (
+            {!headerAgent && translateAction && (
               <div className="flex items-center justify-end">{translateAction}</div>
             )}
-            {showProcessContent && mergedThinkingBlock}
             {inlineChunks.map(({ chunk, index: chunkIndex }) => (
               chunk.kind === 'activity_group'
                 ? (showProcessContent ? renderActivityGroupChunk(chunk, chunkIndex) : null)
-                : renderConversationItem(chunk.item, chunk.index, renderItems)
+                // 思考块跟活动组一样属于过程区：跑完一起收起，展开这行才重新看到。
+                : isThinkingConsolidatedItem(chunk.item)
+                  ? (showProcessContent
+                    ? renderConversationItem(chunk.item, chunk.index, renderItems)
+                    : null)
+                  : renderConversationItem(chunk.item, chunk.index, renderItems)
             ))}
             {artifacts && artifacts.length > 0 && (
               <div className="space-y-2 pt-1">

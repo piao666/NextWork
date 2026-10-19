@@ -1859,6 +1859,9 @@ export const ACTIVITY_GROUP_MIN_ITEMS = 1;
  * content: tool calls, orphan tool results, and thinking. Media polling
  * groups stay standalone — their indicator carries live progress and a
  * cancel action that must not disappear behind a collapsed header.
+ *
+ * 思考算不算「活动项」由调用方定：对话流（AssistantTurnBlock）会另行把思考项
+ * 排除掉，让它逐条成块、穿插在步骤之间，而不是被收进组头（2026-10-19）。
  */
 export const isActivityConsolidatedItem = (item: ConsolidatedItem): boolean => {
   if (item.type === 'tool_group' || item.type === 'tool_result') {

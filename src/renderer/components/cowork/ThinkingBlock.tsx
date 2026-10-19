@@ -59,8 +59,9 @@ const renderContentWithLinks = (text: string): React.ReactNode => {
 };
 
 /**
- * 整轮思考的合并块（2026-09-24 起一个话题只有这一个思考块，各段思考内容
- * 在 AssistantTurnBlock 里拼成一条再交进来）。外观与步骤条里那些行同构：
+ * 单段思考的折叠块：按它在本轮里的原始位置逐条渲染，跟在它对应的步骤附近
+ * （2026-10-19 改回 —— 09-24 起曾把整轮思考并成顶部一个块，用户要求还回
+ * 逐条穿插的形态）。外观与步骤条里那些行同构：
  */
 const ThinkingBlock: React.FC<{
   message: CoworkMessage;
@@ -136,10 +137,11 @@ const ThinkingBlock: React.FC<{
         {action && <div className="ml-auto flex shrink-0 items-center">{action}</div>}
       </div>
       {isExpanded && (
-        // 不再限高内滚（2026-10-13）：原先 max-h-[207px] + overflow-y-auto 让思考区
-        // 自成一条滚动条，用户在它里面滚时会和外层会话滚动打架，看着像错位。
-        // 思考内容跟其它块一样，随整条会话自然展开。
-        <div className="ml-2 mt-1 border-l-4 border-border pl-4 pr-3 pb-2">
+        // 展开区限高 420px、超出块内滚动（2026-10-19 用户要求「设置最大的查看窗口」）：
+        // 10-13 曾因「块内滚动条与外层会话滚动打架」整条去掉限高（原 207px），长思考
+        // 于是把整条会话撑得很长。420px 约 20 行，比 207px 宽松得多 —— 只有极长的
+        // 思考才出现内部滚动条，兼顾两边。
+        <div className="cowork-scrollbar ml-2 mt-1 max-h-[420px] overflow-y-auto border-l-4 border-border pl-4 pr-3 pb-2">
           <div className="text-[15px] leading-relaxed text-[#868686] whitespace-pre-wrap pt-2">
             {renderContentWithLinks(renderedContent)}
           </div>

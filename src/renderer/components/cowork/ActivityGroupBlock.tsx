@@ -56,7 +56,8 @@ const getActivityGroupDiffStats = (items: ConsolidatedItem[]): DiffStats | null 
  * row can be expanded again for full detail — 组内行同样是可点开的（2026-09-24
  * 用户报「说有输出但点不开」，此前它们被写死为只读）。Tool errors stay on their
  * own step row (Codex app behavior); they do not color or expand this header.
- * 思考内容不再走这里：整轮所有思考并进顶部那一个「思考过程」块。
+ * 思考内容不再走这里：它各自成块在原位渲染（2026-10-19 改回逐条），调用方
+ * 传进来的分组器已把思考项排除，下面的 isThoughtGroup 分支是历史兜底。
  */
 const ActivityGroupBlock: React.FC<{
   entries: ActivityChunkEntry[];
