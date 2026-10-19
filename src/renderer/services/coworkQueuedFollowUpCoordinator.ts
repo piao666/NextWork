@@ -4,6 +4,7 @@ import {
   CoworkSteerRejectReason,
   CoworkSteerStatus,
 } from '../../shared/cowork/steer';
+import { isScheduledTaskSession } from '../components/agentSidebar/scheduledTaskSession';
 import { buildCoworkSystemPrompt } from '../components/cowork/skillSystemPrompt';
 import type { AppDispatch, RootState } from '../store';
 import {
@@ -294,10 +295,21 @@ export class CoworkQueuedFollowUpCoordinator {
       this.dependencies.dispatch(removePendingSteer({ sessionId, steerId: queuedSteer.id }));
       if ((queuedSteer.selectedSkillIds?.length ?? 0) > 0 || (queuedSteer.kitIds?.length ?? 0) > 0) {
         const state = this.dependencies.getState();
-        const sessionAgentId = state.cowork.currentSession?.id === sessionId
-          ? state.cowork.currentSession.agentId
-          : state.cowork.sessions.find(session => session.id === sessionId)?.agentId;
-        const defaultSkillIds = state.agent?.agents.find(agent => agent.id === sessionAgentId)?.skillIds ?? [];
+        const session = state.cowork.currentSession?.id === sessionId
+          ? state.cowork.currentSession
+          : state.cowork.sessions.find(item => item.id === sessionId);
+        // 定时任务会话一律不带技能（口径与 CoworkPromptInput 的
+        // draftIsScheduledTaskSession 一致，见那里的注释）：这里重置成「空」，
+        // 不套数字员工的绑定技能 —— 否则排队跟进的下一轮输入框又会亮出员工技能，
+        // 并把它们当成 Selected skills 注进引擎。
+        const sessionIsScheduledTask = isScheduledTaskSession(
+          session?.scheduledTaskId,
+          session?.title ?? '',
+          session?.parentSessionId,
+        );
+        const defaultSkillIds = sessionIsScheduledTask
+          ? []
+          : (state.agent?.agents.find(agent => agent.id === session?.agentId)?.skillIds ?? []);
         this.dependencies.dispatch(setDraftSkillIds({ draftKey: sessionId, skillIds: defaultSkillIds }));
         this.dependencies.dispatch(setDraftKitIds({ draftKey: sessionId, kitIds: [] }));
         if (state.cowork.currentSession?.id === sessionId) {

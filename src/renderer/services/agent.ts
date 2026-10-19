@@ -5,6 +5,7 @@ import {
 } from '@shared/agent';
 import { DefaultAgentAvatarIcon } from '@shared/agent/avatar';
 
+import { isScheduledTaskSession } from '../components/agentSidebar/scheduledTaskSession';
 import { store } from '../store';
 import {
   addAgent,
@@ -88,7 +89,18 @@ const syncActiveSkillsForCurrentAgent = (agentId: string, skillIds: string[]): v
     return;
   }
 
-  if (skillIds.length > 0) {
+  // 定时任务会话一律不带技能（口径与 CoworkPromptInput 的 draftIsScheduledTaskSession
+  // 一致，见那里的注释）：哪怕用户刚在「我的员工」页改了这个员工的技能配置，
+  // 只要当前视图是定时任务会话，就不能把绑定技能推给输入框 —— 那会在界面上
+  // 凭空亮出技能 chip，并作为 Selected skills 注进引擎。
+  const currentSession = store.getState().cowork.currentSession;
+  const inScheduledTaskSession = isScheduledTaskSession(
+    currentSession?.scheduledTaskId,
+    currentSession?.title ?? '',
+    currentSession?.parentSessionId,
+  );
+
+  if (skillIds.length > 0 && !inScheduledTaskSession) {
     store.dispatch(setActiveSkillIds(skillIds));
   } else {
     store.dispatch(clearActiveSkills());

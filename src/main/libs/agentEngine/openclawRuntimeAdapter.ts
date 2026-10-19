@@ -78,6 +78,7 @@ import {
   isPlanImplementationApproval,
   PLAN_MODE_EXECUTION_OVERRIDE_MARKER,
 } from '../../../shared/cowork/planMode';
+import { isScheduledTaskSession } from '../../../shared/cowork/scheduledTaskSessionTitle';
 import {
   buildSelectedTextPromptSection,
   type CoworkSelectedTextSnippet,
@@ -7531,7 +7532,21 @@ export class OpenClawRuntimeAdapter extends EventEmitter implements CoworkRuntim
     //   （注：Phase 3 原本把「维度接线」与「技能直选」写在同一条里，2026-10-01 只
     //     交付了维度接线那一半，技能直选拆出来记为 Phase 3a。）
     const systemPromptText = options.systemPrompt ?? session.systemPrompt ?? '';
-    const requestedSkillIds = options.skillIds ?? agent?.skillIds;
+    // 定时任务会话一律不带技能（2026-10-19 用户口径，判据见
+    // shared/cowork/scheduledTaskSessionTitle）。`?? agent?.skillIds` 这条回落会把数字
+    // 员工绑定的技能塞进本轮 —— 渲染侧已经把输入框的技能 chip 清掉了，这里不拦就等于
+    // 「界面看着是空的，引擎那轮照样带着员工的技能跑」。
+    //
+    // 给 `[]` 而不是 `undefined`：三态在 resolveTurnSkillIds 里是有区别的 ——
+    // undefined = 不给 skillFilter（全量技能面对模型可见），`[]` = 本轮显式无技能。
+    // 用户当轮手选技能时 options.skillIds 非空，走原来的分支，不受影响。
+    const sessionIsScheduledTask = isScheduledTaskSession(
+      session.scheduledTaskId,
+      session.title ?? '',
+      session.parentSessionId,
+    );
+    const requestedSkillIds = options.skillIds
+      ?? (sessionIsScheduledTask ? [] : agent?.skillIds);
     // ── 显式媒体技能增强（chenjin 侧，2026-09-22）──────────────────────────
     // 用户点名某个媒体技能（seedream/seedance…）或在 skillFilter 里带上时，把它
     // 并入本轮 skillFilter；并告知 mediaGenerationTurnInstruction「这是显式技能

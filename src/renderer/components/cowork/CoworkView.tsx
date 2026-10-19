@@ -58,6 +58,7 @@ import { applyOptimisticGoalCommand } from '../../utils/goalCommand';
 import { toOpenClawModelRef } from '../../utils/openclawModelRef';
 import AgentAvatarIcon from '../agent/AgentAvatarIcon';
 import RecoverableAgentImageAvatar from '../agent/RecoverableAgentImageAvatar';
+import { isScheduledTaskSession } from '../agentSidebar/scheduledTaskSession';
 import CreditsResetCampaignFloat from '../CreditsResetCampaignFloat';
 import SidebarMenuIcon, { SidebarMenuIconName } from '../icons/SidebarMenuIcon';
 import SidebarToggleIcon from '../icons/SidebarToggleIcon';
@@ -1397,7 +1398,18 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         browserAnnotations,
       });
       if (sent && (sessionSkillIds.length > 0 || sessionKitIds.length > 0)) {
-        const defaultSkillIds = agents.find(agent => agent.id === continueAgentId)?.skillIds ?? [];
+        // 定时任务会话一律不带技能（口径与 CoworkPromptInput 的
+        // draftIsScheduledTaskSession 一致，见那里的注释）：发送后要重置成「空」，
+        // 而不是数字员工的绑定技能 —— 后者会让下一轮输入框又亮出员工技能，
+        // 并把它当成 Selected skills 注进引擎，正是用户 2026-10-18 报的那个现象。
+        const targetIsScheduledTaskSession = isScheduledTaskSession(
+          targetSession.scheduledTaskId,
+          targetSession.title ?? '',
+          targetSession.parentSessionId,
+        );
+        const defaultSkillIds = targetIsScheduledTaskSession
+          ? []
+          : (agents.find(agent => agent.id === continueAgentId)?.skillIds ?? []);
         dispatch(setActiveSkillIds(defaultSkillIds));
         dispatch(clearActiveKits());
         dispatch(setDraftKitIds({ draftKey: targetSession.id, kitIds: [] }));

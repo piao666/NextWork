@@ -314,6 +314,21 @@ const reportModelSelected = (
 // so that attachment state survives view switches (cowork �?skills, etc.)
 type CoworkAttachment = DraftAttachment;
 
+/**
+ * 把会话对象摊平喂给 agentSidebar 的 `isScheduledTaskSession(scheduledTaskId, title,
+ * parentSessionId)` —— 会话本体（CoworkSession）与列表摘要（CoworkSessionSummary）
+ * 三个字段都有，所以两种来源可以走同一个判据。
+ */
+const matchesScheduledTaskSession = (
+  session: {
+    scheduledTaskId?: string | null;
+    title?: string;
+    parentSessionId?: string | null;
+  } | null | undefined,
+): boolean => (session
+  ? isScheduledTaskSession(session.scheduledTaskId, session.title ?? '', session.parentSessionId)
+  : false);
+
 const IMAGE_ATTACHMENT_PREVIEW_MAX_DIMENSION = 512;
 const IMAGE_ATTACHMENT_PREVIEW_QUALITY = 0.78;
 const IMAGE_ATTACHMENT_RUNTIME_SAFE_MAX_DIMENSION = 2048;
@@ -1337,6 +1352,24 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   const hasActiveKits = activeKitIds.length > 0;
   const draftKitIdsForKey = useSelector((state: RootState) => state.cowork.draftKitIds[draftKey]);
   const draftSkillIdsForKey = useSelector((state: RootState) => state.cowork.draftSkillIds[draftKey]);
+  const draftSessionSummary = useSelector((state: RootState) => (
+    state.cowork.sessions.find(session => session.id === draftKey)
+  ));
+  /**
+   * 当前输入框所在的会话是不是「定时任务跑出来的会话」。
+   *
+   * 2026-10-19 用户口径：**定时任务会话一律不带技能**。任务本体在引擎侧执行时不带
+   * 技能，会话行自己的 `active_skill_ids` 也恒为空（见 main 侧
+   * openclawChannelSessionSync.resolveOrCreateCronSession 的 createSession(…, [], agentId)），
+   * 而下面那几处「技能跟当前数字员工走」的兜底会把员工绑定的技能灌进输入框 ——
+   * 在界面上伪装成「已选」，用户接着聊的那一轮还会真的作为 Selected skills 注入引擎。
+   *
+   * 会话本体与列表摘要都查一道：切换会话的第一帧 `currentSession` 可能还没挂上来，
+   * 只认本体的话，兜底分支会先把员工技能灌进来，此后 effect 不再重跑，技能就留下了。
+   */
+  const draftIsScheduledTaskSession = matchesScheduledTaskSession(
+    currentSession && currentSession.id === draftKey ? currentSession : draftSessionSummary,
+  );
   const draftCollaborationMode = useSelector(
     (state: RootState) => state.cowork.draftCollaborationModes[draftKey] || CoworkCollaborationMode.Default
   );
@@ -2232,10 +2265,11 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       dispatch(clearDraftSelectedTextSnippets(draftKey));
       setImageVisionHint(false);
       // 技能随员工切换重置为当前员工的绑定技能，不沿用上个员工的勾选（未配置则为空）
+      // 定时任务会话是例外：一律不带技能（口径见 draftIsScheduledTaskSession 的注释）。
       const bindAgent = agents.find((a) => a.id === currentAgentId);
-      dispatch(setActiveSkillIds(bindAgent?.skillIds ?? []));
+      dispatch(setActiveSkillIds(draftIsScheduledTaskSession ? [] : (bindAgent?.skillIds ?? [])));
     }
-  }, [agents, currentAgentId, dispatch, draftKey]);
+  }, [agents, currentAgentId, dispatch, draftKey, draftIsScheduledTaskSession]);
 
   useEffect(() => {
     setImageVisionHint(shouldShowVisionHintForCurrentState);
@@ -2266,6 +2300,14 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
 
   // Restore active kit/skill IDs from draft when draftKey changes
   useEffect(() => {
+    // 定时任务会话一律不带技能：既不读该会话草稿里可能残留的技能，也不套当前员工的
+    // 绑定技能（理由见 draftIsScheduledTaskSession 的注释）。
+    if (draftIsScheduledTaskSession) {
+      agentSkillSwitchRef.current = false;
+      dispatch(setActiveSkillIds([]));
+      dispatch(setActiveKitIds(draftKitIdsForKey || []));
+      return;
+    }
     // 刚切换过数字员工：忽略旧会话草稿技能，以当前员工绑定技能为准（未配置则为空）
     if (agentSkillSwitchRef.current) {
       agentSkillSwitchRef.current = false;
@@ -2287,7 +2329,9 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     }
     dispatch(setActiveKitIds(draftKitIdsForKey || []));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [draftKey]); // intentionally only trigger on session/draft switch
+    // draftIsScheduledTaskSession 入依赖是刻意的：会话摘要/会话本体晚于 draftKey 挂上时
+    // 要重跑一次，把第一帧误灌进来的员工技能清掉。
+  }, [draftKey, draftIsScheduledTaskSession]); // intentionally only trigger on session/draft switch
 
   // Persist active kit IDs to draft store
   useEffect(() => {
@@ -2296,8 +2340,12 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
 
   // Persist active skill IDs to draft store
   useEffect(() => {
-    dispatch(setDraftSkillIds({ draftKey, skillIds: activeSkillIds }));
-  }, [activeSkillIds, draftKey, dispatch]);
+    // 定时任务会话不落技能草稿：它的技能本就该恒为空，写进去只会让下次打开时又被恢复。
+    dispatch(setDraftSkillIds({
+      draftKey,
+      skillIds: draftIsScheduledTaskSession ? [] : activeSkillIds,
+    }));
+  }, [activeSkillIds, draftKey, dispatch, draftIsScheduledTaskSession]);
 
   const activeTextareaValue = steerInputActive ? steerValue : value;
   const mediaLabels = useMemo(() => computeMediaLabels(attachments), [attachments]);
@@ -3213,8 +3261,12 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     dispatch(toggleActiveSkill(skill.skillKey));
     // 标准源 = Agent 绑定的技能：修改弹窗勾选时即时写回当前 agent，
     // 让「我的员工」技能列表与拨号弹窗保持同步，仅对非 main 的数字员工持久化。
+    //
+    // 定时任务会话里不写回：那种会话的技能本就该恒为空（口径见
+    // draftIsScheduledTaskSession 的注释），在这里勾一下就把数字员工的技能配置改掉，
+    // 是把「这一轮想用一下」误当成「这个员工以后都要用」。
     const bindAgent = agents.find((a) => a.id === currentAgentId);
-    if (bindAgent && bindAgent.id !== 'main') {
+    if (bindAgent && bindAgent.id !== 'main' && !draftIsScheduledTaskSession) {
       const nextIds = willSelect
         ? [...activeSkillIds, skill.skillKey]
         : activeSkillIds.filter((skillKey) => skillKey !== skill.skillKey);
@@ -3224,7 +3276,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       });
       void agentService.updateAgent(bindAgent.id, { skillIds: nextIds });
     }
-  }, [activeSkillIds, agents, currentAgentId, dispatch, reportPromptControl]);
+  }, [activeSkillIds, agents, currentAgentId, dispatch, draftIsScheduledTaskSession, reportPromptControl]);
 
   const handleManageSkills = useCallback(() => {
     reportPromptControl('manage_skills_click', {
