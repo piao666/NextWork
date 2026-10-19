@@ -395,9 +395,10 @@ export const COWORK_ERROR_UI_LABEL_KEYS: readonly string[] = [
   'coworkErrorTechnicalDetails',
   'coworkErrorRepeatedFailureHint',
   // 2026-10-19：定时任务错误条上的**动作按钮**文案（CoworkSessionDetail 的
-  // 「重新运行该任务」），由调用方传入 —— 见 CoworkModelErrorNotice 的
-  // 「文案由调用方给，组件不判会话类型」。它是动作标签、不是原因文案，进枚举
-  // 会被渲染侧的前缀比对命中兜底文案，所以登记在这里而非枚举。
+  // 「重试」—— 2026-10-19 用户拍板，与默认文案相同，差别只在动作是重跑 job），
+  // 由调用方传入 —— 见 CoworkModelErrorNotice 的「文案由调用方给，组件不判会话
+  // 类型」。它是动作标签、不是原因文案，进枚举会被渲染侧的前缀比对命中兜底文案，
+  // 所以登记在这里而非枚举。
   'coworkErrorRerunScheduledTask',
 ];
 

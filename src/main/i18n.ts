@@ -342,6 +342,20 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // 产出要等延迟同步拉历史才知道，拉到空时没人回头改状态。落点在
     // openclawRuntimeAdapter 的 settleCronRunWithoutOutput。
     coworkErrorCronRunNoOutput: '本次定时任务跑完了，但没有产生任何结果。请重新运行一次。',
+    // 定时任务撞上游限流、自动重试额度用尽。与上面那条的分界是「失败之后还能不能
+    // 自己做点什么」：上面几条都在说「这次没成，再跑一次」；这一条要说的恰恰相反 ——
+    // 客户端已经自动重跑了 3 次（cronJobService 的 RATE_LIMIT_RETRY_MAX_ATTEMPTS），
+    // 再让用户「稍后重试」等于让他把那 3 次从头再撞一遍。所以文案的落点是**换模型**。
+    // 2026-10-19 用户拍板：「先自动重试3次，失败再友好提示」，提示要「说清状况 +
+    // 建议换模型」。为什么不换模型见 CoworkErrorI18nKey.CronRateLimitExhausted。
+    // 2026-10-19 二次返工：原句「被限流 / 自动重试 3 次仍未成功 / 稍后手动运行」是公文腔，
+    // 用户原话「你提示信息这块人家看的懂么？…大白话你改好几遍？」。改后与既有的
+    // coworkErrorRateLimit（普通对话里撞限流那条）共用同一句开头「访问流量太密集啦」——
+    // 用户在别处见过这词，认出是同一件事，不至于以为是新毛病。
+    // ⚠️ 与 renderer 侧一字不差：渲染侧判「这条错误说没说清原因」是整句比对，分叉就
+    // 永远比不中（2026-10-12 踩过）。也**刻意不带任何插值** —— 主进程的 t() 支持
+    // 参数、渲染侧的 t(key) 不支持，带参数会在渲染侧露出占位符。
+    coworkErrorCronRateLimitExhausted: '访问流量太密集啦，这个任务自动重试 3 次也没成功。可以给这个任务换个模型，或者晚点再跑一次。',
     coworkErrorToolLoopBlocked: '模型重复调用了同一工具，任务已停止以避免无效循环。请重试或换一种说法。',
     // 输出长度上限（stopReason=length）从「未完成」兜底里拆出来单独成条：兜底文案只说
     // 「没有产出」，用户不知道该做什么。两条按**能否调到设置**分叉，判定见
@@ -910,6 +924,15 @@ browserCredentialApprovalHeader: 'Saved login',
     // previous process. See CoworkErrorI18nKey.CronRunNoResult.
     coworkErrorCronRunNoResult: 'This scheduled run failed: it did not finish and produced no result. The usual cause is the app being closed or restarted while it was running.',
     coworkErrorCronRunNoOutput: 'This scheduled run finished but produced no result. Please run it again.',
+    // Cron run hit an upstream rate limit and burned through the automatic retry budget.
+    // Unlike the copy above ("it did not finish, run it again"), this one must NOT tell
+    // the user to retry: the client already re-ran it three times on its own, so retrying
+    // is the one thing that is known not to work. The action is switching models.
+    // 2026-10-19 rework: the first draft read like a memo ("was rate-limited", "consider
+    // switching", "run it manually"). Plain-language pass: opens with the same phrase as the
+    // existing coworkErrorRateLimit (the ordinary in-conversation rate-limit notice) so the
+    // user recognises it as the same problem, not a new one.
+    coworkErrorCronRateLimitExhausted: 'Too many requests — this task retried 3 times on its own and still did not get through. Try giving this task a different model, or run it again later.',
     coworkErrorToolLoopBlocked: 'The model repeatedly called the same tool, so the task was stopped to prevent a loop. Retry or rephrase the request.',
     // Plain and clipped, mirroring the zh note above (2026-10-10): keep the
     //   original verdict, then just the action. No chit-chat phrasing, no

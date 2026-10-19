@@ -33,9 +33,12 @@ import { MessageCopyButton } from './MessageActionButton';
  * **挪出错误条**（进上面那张提问卡片），不是在这里换一个按钮。
  *
  * 2026-10-13：按钮的**文案**可由调用方替换（`retryLabel`），动作也随之换 —— 定时
- * 任务会话里换成「重新运行该任务」（重跑 job，投递钉钉 + 记一条运行历史），因为
- * 「重试」= 重发上一条用户消息，没有 job 上下文。这是文案层的最小开口，不是把
- * 「按错误类型换动作」那套加回来。
+ * 任务会话里换成重跑 job（投递钉钉 + 记一条运行历史），因为「重试」= 重发上一条
+ * 用户消息，没有 job 上下文。这是文案层的最小开口，不是把「按错误类型换动作」那套
+ * 加回来。
+ * ⚠️ 2026-10-19 用户把定时任务那条的**文案**统一回了「重试」（值恰好等于默认），
+ * 所以这个口子眼下只体现在结构上 —— 动作分支仍在 CoworkSessionDetail 的
+ * errorBarCronJobId，将来要再区分文案不必重开。
  */
 interface CoworkModelErrorNoticeProps {
   /** 友好主文案（复用 cowork 错误分类的 i18n 文案）。 */
@@ -68,6 +71,10 @@ interface CoworkModelErrorNoticeProps {
    * 没有 job 上下文，引擎不会按 `delivery.mode = announce` 投递钉钉，任务记录也不会
    * 多一条 —— 用户点完的原话是「对话页面确实重试了，但消息没有推送到钉钉机器人」。
    * 文案由调用方给（`coworkErrorRerunScheduledTask`），组件不判会话类型。
+   *
+   * ⚠️ 2026-10-19 用户把定时任务那条的文案统一回了「重试」，于是它和默认值一字不差。
+   * 传参照旧保留：这个 prop 表达的是「文案与动作解耦」，**不是**「这个场景必须换个
+   * 说法」—— 动作差异本身（重跑 job）仍在 CoworkSessionDetail 的 errorBarCronJobId。
    */
   retryLabel?: string;
 }
@@ -220,8 +227,9 @@ const CoworkModelErrorNotice: React.FC<CoworkModelErrorNoticeProps> = ({
                 「永远都是重试」—— 此前欠费 / 认证 / 模型类换成「去充值」「重新登录」
                 「切换模型」的那版已取消；2026-10-10 给输出长度上限开了唯一的例外
                 （换成「继续 / 新建对话」，见上面那个分支）；2026-10-13 再开一个：
-                定时任务会话换成「重新运行该任务」（retryLabel，见该 prop 的注释），
-                因为重发普通对话轮不会投递钉钉、也不会留下任务记录。 */}
+                定时任务会话换动作 —— 重跑那个任务（retryLabel，见该 prop 的注释），
+                因为重发普通对话轮不会投递钉钉、也不会留下任务记录。那条的**文案**在
+                2026-10-19 按用户要求统一成了「重试」，与默认一致。 */}
             {retryLabel ?? i18nService.t('retry')}
           </button>
         ) : null}

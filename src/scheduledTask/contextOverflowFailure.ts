@@ -9,7 +9,8 @@ import { classifyErrorKey, CoworkErrorI18nKey } from '../common/coworkErrorClass
  *   Context overflow: prompt too large for the model. Try /reset (or /new) to start
  *   a fresh session, or use a larger-context model.
  *
- * 之后**没有任何自动重试**，任务就那么躺着失败，只能人工点「重新运行该任务」。
+ * 之后**没有任何自动重试**，任务就那么躺着失败，只能人工点错误条上那个重跑任务的
+ * 按钮（文案是「重试」）。
  *
  * 为什么它一条钩子都不命中（这就是本轮要补的缺口）：
  *   - `isScheduledTaskModelUnavailableError`：判的是「模型被拿走 / 目录 stale」——

@@ -14984,6 +14984,18 @@ if (sessionAgentId !== 'main') {
     getOpenClawRuntimeAdapter: () => openClawRuntimeAdapter,
     onModelUnavailableFailure: handleCronModelUnavailableFailure,
     onRunPreflightModelCheck: handleCronRunPreflightModelCheck,
+    /**
+     * 限流重试额度用尽 → 往该任务的会话里补一条「建议换模型」的提示。
+     *
+     * 2026-10-19 用户拍板：「先自动重试 3 次，失败再友好提示」，提示要「说清状况 +
+     * 建议换模型」。为什么不换模型见 CronJobServiceDeps.onRateLimitRetriesExhausted。
+     *
+     * 钩子本身同步、按契约不许抛（它在 15s 轮询的尾段被调用）；adapter 那侧自己
+     * 找不到会话（IM 播报的任务、本地会话已回收）时静默跳过，这里不必兜。
+     */
+    onRateLimitRetriesExhausted: ({ jobId }) => {
+      openClawRuntimeAdapter.surfaceCronRateLimitRetriesExhausted(jobId);
+    },
     // 列表的本地快照（2026-09-27）：引擎冷启要 20~30s，这段时间定时任务页只能显示
     // 「服务正在启动...」，而用户对这块的预期是"打开就有"。存一份上次读到的列表，
     // 引擎没就绪时先显示它，gateway client 连上后由轮询刷新覆盖。

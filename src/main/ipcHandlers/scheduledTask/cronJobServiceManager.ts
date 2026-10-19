@@ -29,6 +29,14 @@ export interface CronJobServiceDeps {
     jobId: string;
     modelRef: string;
   }) => Promise<boolean>;
+  /** Rate-limit retry budget exhausted — the host writes a "switch model" notice into
+   *  the job's session (2026-10-19). Mirrors the field of the same name on
+   *  CronJobService's own deps; this layer is a plain passthrough, so a new hook must
+   *  be added in BOTH interfaces and threaded through the constructor below. */
+  onRateLimitRetriesExhausted?: (info: {
+    jobId: string;
+    attempts: number;
+  }) => void;
   /**
    * 列表的本地快照。引擎没就绪时 list 先把上一份显示出来，避免每次冷启动都退成
    * 「定时任务服务正在启动...」。见 ScheduledTaskSnapshotStore。
@@ -58,6 +66,7 @@ export function getCronJobService(): CronJobService {
       appDataName: APP_NAME,
       onModelUnavailableFailure: deps.onModelUnavailableFailure,
       onRunPreflightModelCheck: deps.onRunPreflightModelCheck,
+      onRateLimitRetriesExhausted: deps.onRateLimitRetriesExhausted,
       taskSnapshot: deps.taskSnapshot,
     });
   }

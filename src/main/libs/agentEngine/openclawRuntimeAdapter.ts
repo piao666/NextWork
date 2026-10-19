@@ -11747,6 +11747,10 @@ this.logAssistantModelLabel(
    *   正常路径副作用：往会话追加一条 `type: 'system'` 消息，metadata 带
    *   `error`（友好文案）与可选 `errorDetail`（技术详情），并 emit `message` /
    *   `error` 两个事件 —— 错误条就靠这条消息点亮。
+   *
+   * 2026-10-19 返回值收成 void：唯一读它的是那天的一次性调试面板（它要看「是被去重
+   * 挡了、还是根本没落成」），面板已随调试资产一起删掉；生产两个调用点本来就都是
+   *「发出去就不管」。留着 `CoworkMessage | null` 只会让人以为还有人在读它。
    */
   private surfaceCronRunFailureMessage(
     sessionId: string,
@@ -11784,9 +11788,10 @@ this.logAssistantModelLabel(
     const errorMsg = this.store.addMessage(sessionId, {
       type: 'system',
       content: resolvedError.message,
-      // 带上 jobId：渲染侧的错误条据此把按钮从「重试」换成「重新运行该任务」。
-      // 重试走的是普通对话轮（continueSession），没有 job 上下文，引擎不会按
-      // `delivery.mode = announce` 再投一次钉钉——2026-10-13 用户现场问题②③。
+      // 带上 jobId：渲染侧的错误条据此把按钮的动作从「重发上一条用户消息」换成
+      // 「重跑那个任务」。⚠️ 文案一律是「重试」（2026-10-19 统一，原「重新运行该任务」），
+      // 差别只在动作 —— 重发走的是普通对话轮（continueSession），没有 job 上下文，
+      // 引擎不会按 `delivery.mode = announce` 再投一次钉钉——2026-10-13 用户现场问题②③。
       metadata: {
         ...buildRuntimeErrorMetadata(resolvedError),
         ...(typeof payload.jobId === 'string' && payload.jobId
@@ -11908,6 +11913,91 @@ this.logAssistantModelLabel(
       `Source ${source}.`,
     );
     this.emitSessionStatus(sessionId, 'error');
+    this.emit('message', sessionId, errorMsg);
+    this.emit('error', sessionId, content);
+    this.notifySessionsChanged(sessionId);
+  }
+
+  /**
+   * 定时任务撞上游限流、**自动重试额度已用尽** → 往会话写一条「请换模型」的提示。
+   *
+   * 为什么要有这条（2026-10-19 客户机现场，会话里的 kimi-k2.6「[定时] 今天的科技动态」）：
+   * 任务钉的是用户**自己选的**模型，客户端不会替他换（纪律见
+   * cronJobService.maybeScheduleRateLimitRetry 的文件注释），所以那条链路的兜底只有
+   * 「等 5 分钟原样重跑，最多 3 次」。三次都撞在同一堵墙上之后，原先只
+   * `console.warn` 一句就交回调度周期 —— 每次重试失败写下的都是
+   * `coworkErrorRateLimit`（「访问流量太密集啦，短暂等待后重试，或者切换其他模型」）。
+   * 用户读到的最后一句话是在劝他**再试一次**，可那正是刚刚自动做过三遍、且已知不灵的
+   * 那件事。用户口径（原话）：「先自动重试3次，失败再友好提示」，提示要「说清状况 +
+   * 建议换模型」。
+   *
+   * 与另外三条 cron 失败出口的分工（都在本文件）：
+   *   - surfaceCronRunFailureMessage：引擎给了失败原文 → ERROR_RULES 归类出文案；
+   *   - surfaceDroppedCronRunNotice：引擎连终态都没给 → 补一条「这一轮丢了」；
+   *   - settleCronRunWithoutOutput：跑完了但一个字产出都没有；
+   *   - 本条：**客户端自己那条重试链路走完了**，引擎那边其实每轮都正常报过失败
+   *     （所以会话里早有 `coworkErrorRateLimit` 的条），这条是补一个结论。
+   *
+   * 入口只有 CronJobService 的 deps.onRateLimitRetriesExhausted —— 它是重试账本
+   *（rateLimitRetries）唯一的持有者，也就只有它知道「额度真的用完了」。三处判定条件
+   * 缺一不可：① 这一轮确实是限流失败；② 账上已经用掉 3 次；③ 本方法是**已结算**的
+   *（countedRunAtMs 挡住 15s 轮询的重复观察），所以这里不必再做「同一次失败只写一条」
+   * 的账 —— findAlreadySurfacedError 那层去重只是防线，不是主判据。
+   *
+   * 会话从哪来：**没有 sessionKey 可用**（这一刻不在处理任何 cron 事件），所以走
+   * channelSessionSync.findCronSessionIdByJobId 按 jobId 找现存的本地会话；播报到 IM
+   * 的任务、或本地会话已被回收的任务，该方法返回 null，本条静默跳过 —— 不建会话、
+   * 不碰 IM。
+   *
+   * 为什么**不**顺带把会话状态改成 error：这一轮失败早就由限流那条出口结算过了
+   *（会话状态、定时任务页的失败计数都在那条路上），这里只是补一句人能读懂的话；
+   * 再动一次状态会把「重试期间」的中间态覆盖成终态。同理也不带 errorDetail ——
+   * 模型、HTTP 码那些技术细节在限流那条条目的「技术详情」里已经全有了。
+   */
+  surfaceCronRateLimitRetriesExhausted(jobId: string): void {
+    const normalizedJobId = jobId.trim();
+    if (!normalizedJobId) return;
+
+    const sessionId = this.channelSessionSync.findCronSessionIdByJobId(normalizedJobId);
+    if (!sessionId) return;
+
+    this.writeRateLimitExhaustedNotice(sessionId, normalizedJobId);
+  }
+
+  /**
+   * 往指定会话写「额度用尽」那条。
+   *
+   * 2026-10-19 返回值收成 void：唯一读它的是开发构建那个调试面板，面板已随那一轮调试
+   * 一起删掉；生产调用点本来就是「发出去就不管」。留着那个结构只会让人以为还有人在读。
+   * `cronJobId` 随之变成必填 —— 生产这条路上**一定**知道是哪个任务（它就是被 jobId
+   * 找过来的），原来那个「可能是 null」的口子只服务于调试面板。
+   */
+  private writeRateLimitExhaustedNotice(
+    sessionId: string,
+    cronJobId: string,
+  ): void {
+    const content = t(CoworkErrorI18nKey.CronRateLimitExhausted);
+    if (this.findAlreadySurfacedError(sessionId, content)) return;
+
+    const errorMsg = this.store.addMessage(sessionId, {
+      type: 'system',
+      content,
+      // cronJobId 眼下**没有消费方** —— 这条消息被 coworkActiveError 的
+      // CONVERSATION_ONLY_ERROR_KEYS 挡在错误条之外（2026-10-19 用户要的格式是
+      // 对话流里那张卡片），而它原本的用途就是错误条上那个「重跑任务」的按钮
+      //（文案是「重试」）。
+      // 留着是为了这条消息哪天回到错误条上时还认得出是哪个任务。
+      metadata: {
+        error: content,
+        errorKey: CoworkErrorI18nKey.CronRateLimitExhausted,
+        cronJobId,
+      },
+    });
+    console.log(
+      '[CronRunStatus] rate-limit retry budget exhausted, surfacing switch-model notice.',
+      `Session ${sessionId}.`,
+      `Job ${cronJobId}.`,
+    );
     this.emit('message', sessionId, errorMsg);
     this.emit('error', sessionId, content);
     this.notifySessionsChanged(sessionId);
@@ -16314,6 +16404,22 @@ this.logAssistantModelLabel(
     // 才发真正的终态 error —— 中间三次 auto-compaction 重试（13:47:17 / 39 / 47）
     // 一个字都没进客户端日志。当时没有任何一条日志说明「客户端关早了」，只能靠
     // 时间戳把两个进程的日志拼起来看。
+    // ⚠️ 这条 warn 是「客户端关早了」唯一的客户端侧痕迹，而且它同时是一个**能力
+    // 上限的提示**：从这里往下，这一轮的失败只剩两条出口，谁都没接住的那些就成了
+    // 「任务失败了，没有任何自动重试，也没人解释为什么」。2026-10-19 客户机实证
+    //（任务「热门的AI项目」/ job 97ac8c7c / 会话 ef6c5f96）：09:36:01 走到这里、
+    // 界面错误条亮起，而 CronJobService 的限流重试账本一直没动静 —— 因为它等的
+    // 是 job.state 跳变到 Error，而引擎还在同一个 runId 里跑自己的恢复，job.state
+    // 全程 running（完整判据见 cronJobService 的 maybeScheduleRateLimitRetry 注释）。
+    //
+    // 这里之所以是**将来要修那种形态的首选落点**：本分支是三处里唯一同时握着
+    // jobId（藏在 sessionKey 里，形如 `agent:main:cron:<jobId>:run:<runId>`）、
+    // errorKey 和 runId 的地方 —— surfaceCronRunFailureMessage 只有 cron 终态才走，
+    // 而那一轮压根没有 cron 终态。要接的话就在这个 if 里通知 CronJobService 记账，
+    // 别去 pollOnce 里加轮询：状态没跳变就是没跳变。
+    //
+    // 注意 **不是**在这里直接排重试：重试的记账、冷却、三次额度、成功后清零全在
+    // CronJobService 的账本里，这里再算一遍必然对不上（同一轮会被两条路各记一次）。
     if (isCronSessionKey(turn.sessionKey)) {
       console.warn(
         '[CronRunStatus] cron run surfaced a chat error — the client settles this turn as '

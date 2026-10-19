@@ -30,6 +30,7 @@ import type {
 } from '../../types/cowork';
 import { getAgentDisplayName } from '../../utils/agentDisplay';
 import { revealLocalPathWithToast } from '../../utils/localFileActions';
+import { isMostlyChinese } from '../../utils/textLanguage';
 import { ArtifactPreviewCard } from '../artifacts';
 import AbnormalIcon from '../icons/AbnormalIcon';
 import ExecutionIcon from '../icons/ExecutionIcon';
@@ -40,6 +41,7 @@ import AgentContextAvatar, { type AgentSelectorOption } from './AgentContextAvat
 import AssistantMessageItem from './AssistantMessageItem';
 import AssistantMessageMeta from './AssistantMessageMeta';
 import {
+  isConversationOnlyError,
   isCoworkErrorBearingMessage,
   resolveCoworkErrorGroupDisplay,
   resolveSupersededCoworkErrorIds,
@@ -73,7 +75,7 @@ import {
   type ToolGroupItem,
 } from './messageDisplayUtils';
 import RuntimeActivityTimeline from './RuntimeActivityTimeline';
-import ThinkingBlock, { isMostlyChinese } from './ThinkingBlock';
+import ThinkingBlock from './ThinkingBlock';
 import ToolCallGroup from './ToolCallGroup';
 
 /** 这一段是不是「思考」项（逐条成块在原位渲染，不参与活动分组）。 */
@@ -659,7 +661,14 @@ const AssistantTurnBlock: React.FC<{
   const turnErrorDisplay = useMemo(() => {
     const errorMessages: CoworkMessage[] = [];
     for (const item of turn.assistantItems) {
-      if ('message' in item && isCoworkErrorBearingMessage(item.message)) {
+      // 「只在对话流里讲」的那条（限流重试额度用尽）不进这一组：它不是「这一轮失败了」
+      // 的判词，跟引擎那条错误不是同一条信息，并进来只会被当成组内重复而丢掉
+      //（2026-10-19，见 isConversationOnlyError 的注释）。
+      if (
+        'message' in item
+        && isCoworkErrorBearingMessage(item.message)
+        && !isConversationOnlyError(item.message)
+      ) {
         errorMessages.push(item.message);
       }
     }
@@ -1059,11 +1068,16 @@ const AssistantTurnBlock: React.FC<{
     // 本轮的报错：组内只在第一条错误消息的位置渲染一张卡片，判词与技术详情取整组收敛的
     // 结果（`turnErrorDisplay`，与警告条同源）。其余同组错误消息不重复渲染 —— 引擎兜底
     // 消息即使落在 assistant 分支，也并到这张卡片里讲。
+    //
+    // 「只在对话流里讲」的那条不并组、单独成卡（`!isConversationOnlyError`）：限流重试
+    // 额度用尽时，引擎那轮早落过一条 429 错误，两条若并成一组就只剩第一条渲染 —— 这条
+    // 提示会连影子都没有（2026-10-19）。它落到下面 `item.type === 'system'` 的分支。
     if (
       itemMessageId
       && turnErrorDisplay
       && 'message' in item
       && isCoworkErrorBearingMessage(item.message)
+      && !isConversationOnlyError(item.message)
     ) {
       if (itemMessageId !== turnErrorDisplay.messageIds[0]) return null;
       const errorCard = renderSystemMessage(item.message);

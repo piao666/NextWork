@@ -1166,6 +1166,37 @@ export class OpenClawChannelSessionSync {
     return persistedSessionId;
   }
 
+  /**
+   * 按 jobId 找该任务**当前那条本地会话**（没有则 null）。
+   *
+   * 与 findExistingCronSessionId 的差别只在入参：那条要一个
+   * `agent:<id>:cron:<jobId>` 形态的 sessionKey（调用方都在处理 cron 事件，手上
+   * 就有），这条只吃 jobId —— 给**没有 sessionKey 可用**的出口用。目前唯一的调用方是
+   * OpenClawRuntimeAdapter.surfaceCronRateLimitRetriesExhausted：限流重试额度用尽是
+   * CronJobService 的账本说了算的（它按 jobId 记账），那一刻没有任何 run 上下文。
+   *
+   * 口径与 findExistingCronSessionId 保持一致：播报到 IM 的 job 一律返回 null
+   *（理由见那条的说明）—— 这类任务的失败提示该走 IM 自己的投递链路，不在本地
+   *「[定时]」会话里另开一处说法。
+   *
+   * 只读不建：找不到就返回 null，绝不顺手 resolveOrCreate —— 这个出口的语义是
+   *「往已有会话里补一条说明」，没有会话可补时静默跳过，不该因为一条提示凭空造出一个
+   * 会话来。也刻意不写 syncedSessionKeys 缓存：额度用尽只结算一次（见 CronJobService
+   * 的 countedRunAtMs），一次任务运行最多走到这里一次，没有热路径可言。
+   */
+  findCronSessionIdByJobId(jobId: string): string | null {
+    const normalizedJobId = jobId.trim();
+    if (!normalizedJobId) return null;
+    if (this.cronJobAnnouncesToIm(normalizedJobId)) return null;
+
+    const persistedSessionId = typeof this.coworkStore.getSessionIdByScheduledTaskId === 'function'
+      ? this.coworkStore.getSessionIdByScheduledTaskId(normalizedJobId, DEFAULT_MANAGED_AGENT_ID)
+      : null;
+    if (!persistedSessionId) return null;
+    if (!this.coworkStore.getSession(persistedSessionId, 0)) return null;
+    return persistedSessionId;
+  }
+
   clearCache(): void {
     this.syncedSessionKeys.clear();
     this.rejectedKeys.clear();

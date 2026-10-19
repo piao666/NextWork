@@ -5669,7 +5669,8 @@ if (isAgentBrowserPreviewTabOpen) {
    * 重发了一轮，但钉钉没收到、定时任务的运行历史也没多一条。原因是重试走
    * `onContinue`（= continueSession，普通对话轮），没有 job 上下文，引擎不会按
    * `delivery.mode = announce` 投递。走 ScheduledTaskIpc.RunManually →
-   * cronJobService.runJob 才是「重新运行该任务」：投递照常、运行记录照常。
+   * cronJobService.runJob 才是「重跑任务」那条路（按钮文案 2026-10-19 起就叫
+   * 「重试」，与默认相同 —— 差别在动作）：投递照常、运行记录照常。
    *
    * 失败时 runManually 自己已经 toast + 解锁按钮（见 services/scheduledTask.ts），
    * 这里不再补一层提示；`.catch` 只为吞掉未处理的 rejection。
@@ -7437,7 +7438,9 @@ if (isAgentBrowserPreviewTabOpen) {
               detailText={activeError.detailText}
               // 上下文装不下的三种形态已挪到下面的交互槽位去问（走提问卡片），
               // 走到这里的都是其余错误 —— 照旧「重试」；唯一的例外是定时任务
-              // 跑出来的那一轮，按钮换成「重新运行该任务」（见 errorBarCronJobId）。
+              // 跑出来的那一轮，按钮的**动作**换成重跑那个任务（见 errorBarCronJobId）。
+              // 文案 2026-10-19 起也统一是「重试」（原「重新运行该任务」），所以两处
+              // 传给 retryLabel 的值与默认一致 —— 别据此删掉这条分支，动作不同。
               onRetry={
                 errorBarCronJobId
                   ? () => handleRerunScheduledTask(errorBarCronJobId)

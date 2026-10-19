@@ -2364,6 +2364,15 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // 落点在 openclawRuntimeAdapter 的 settleCronRunWithoutOutput。
     // ⚠️ 与 main 侧一字不差：渲染侧判「这条错误说没说清原因」是整句比对，分叉就永远比不中。
     coworkErrorCronRunNoOutput: '本次定时任务跑完了，但没有产生任何结果。请重新运行一次。',
+    // 定时任务撞上游限流、自动重试额度用尽（2026-10-19 用户拍板：「先自动重试3次，
+    // 失败再友好提示」，提示要「说清状况 + 建议换模型」）。
+    // 2026-10-19 二次返工：原句「被限流 / 自动重试 3 次仍未成功 / 稍后手动运行」是公文腔，
+    // 用户原话「你提示信息这块人家看的懂么？…大白话你改好几遍？」。改后与既有的
+    // coworkErrorRateLimit（普通对话里撞限流那条）共用同一句开头「访问流量太密集啦」——
+    // 用户在别处见过这词，认出是同一件事，不至于以为是新毛病。
+    // ⚠️ 与 main 侧一字不差：渲染侧判「这条错误说没说清原因」是整句比对，分叉就永远
+    // 比不中。详见 CoworkErrorI18nKey.CronRateLimitExhausted。
+    coworkErrorCronRateLimitExhausted: '访问流量太密集啦，这个任务自动重试 3 次也没成功。可以给这个任务换个模型，或者晚点再跑一次。',
     // 输出长度上限的**交互提醒卡片**上的按钮与文案（2026-10-10）。这一种的出口不是
     //「重发上一条用户消息」，而是「接着做」或「换个上下文重来」，判定与理由见
     // coworkActiveError 的 outputLimitStopped / outputLimitNoSpace。
@@ -2419,10 +2428,15 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkHandoffSummaryLastWork: '我已经做到的：',
     coworkHandoffSummaryAsk: '要接着往下做吗？回复「继续」我就开工；也可以直接告诉我新的方向。',
     coworkErrorTechnicalDetails: '技术详情',
-    // 定时任务会话里错误条的主按钮：重跑那个任务（而不是重发上一条用户消息）。
-    // 重发走普通对话轮，没有 job 上下文，引擎不会投递钉钉、运行历史也不记一条
-    //（2026-10-13 用户现场）。
-    coworkErrorRerunScheduledTask: '重新运行该任务',
+    // 定时任务会话里错误条的主按钮：**动作**是重跑那个任务（而不是重发上一条用户
+    // 消息）—— 重发走普通对话轮，没有 job 上下文，引擎不会投递钉钉、运行历史也不
+    // 记一条（2026-10-13 用户现场）。
+    //
+    // ⚠️ 文案与动作**刻意不再一一对应**：2026-10-19 用户看诊断包时拍板统一成
+    //「重试」（原为「重新运行该任务」）。点下去仍走重跑 job（见 CoworkSessionDetail
+    // 的 errorBarCronJobId 分支），只是按钮不再为此换一个说法 —— 保持不变的是
+    // **文案槽位**本身，将来若要再区分，改这一个值即可，别动那边的动作分支。
+    coworkErrorRerunScheduledTask: '重试',
     coworkErrorModelLabel: '模型',
     coworkErrorModelSourceNextWorkPlan: 'NextWork 平台',
     coworkErrorModelSourceCustomModel: '自定义模型',
@@ -6645,6 +6659,9 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // Keep identical to the main-process copy.
     coworkErrorCronRunNoResult: 'This scheduled run failed: it did not finish and produced no result. The usual cause is the app being closed or restarted while it was running.',
     coworkErrorCronRunNoOutput: 'This scheduled run finished but produced no result. Please run it again.',
+    // Cron run hit an upstream rate limit and burned through the automatic retry budget.
+    // Keep identical to the main-process copy. See CoworkErrorI18nKey.CronRateLimitExhausted.
+    coworkErrorCronRateLimitExhausted: 'Too many requests — this task retried 3 times on its own and still did not get through. Try giving this task a different model, or run it again later.',
     // Buttons and copy for the output-limit **interactive reminder card** (2026-10-10).
     // See coworkActiveError.outputLimitStopped / outputLimitNoSpace for why this case
     // exits differently. The "outputLimit" in the first three keys is a leftover: they
@@ -6695,10 +6712,13 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkHandoffSummaryLastWork: 'What I got done: ',
     coworkHandoffSummaryAsk: 'Shall I keep going? Reply "Continue" and I will start; or just tell me the new direction.',
     coworkErrorTechnicalDetails: 'Technical details',
-    // Primary button on the error bar inside a scheduled-task session: re-run the job
-    // itself (a plain resend has no job context, so the engine never delivers to the
-    // channel and no run is recorded).
-    coworkErrorRerunScheduledTask: 'Run this task again',
+    // Primary button on the error bar inside a scheduled-task session: the **action** is
+    // to re-run the job itself (a plain resend has no job context, so the engine never
+    // delivers to the channel and no run is recorded).
+    //
+    // The label deliberately no longer spells that out: 2026-10-19 the user unified it
+    // to "Retry" (was "Run this task again"). The click still re-runs the job.
+    coworkErrorRerunScheduledTask: 'Retry',
     coworkErrorModelLabel: 'Model',
     coworkErrorModelSourceNextWorkPlan: 'NextWork platform',
     coworkErrorModelSourceCustomModel: 'Custom model',

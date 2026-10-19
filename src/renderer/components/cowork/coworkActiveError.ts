@@ -196,6 +196,34 @@ export const isCoworkErrorBearingMessage = (message: CoworkMessage): boolean => 
 ) || isEngineFailureFallbackMessage(message);
 
 /**
+ * 只在对话流里讲、**不上升为输入框上方错误条**的错误。
+ *
+ * 2026-10-19 用户拍板（原话：「报错信息按照我发的这种格式展示」——指的是对话流里
+ * 那种圆角框 + 图标 + 一行文案的样子，不是输入框上方那颗带红按钮的错误条）。
+ *
+ * 为什么它跟别的错误反着来：这是一条**告知**，不是待办。「这一轮挂了、你重试一下」
+ * 才该占住输入框上方那个位置；而限流重试额度用尽说的是「这个任务该换个模型了」——
+ * 本轮失败早由限流那条出口结算过，顶上再挂一颗「重试」（真点下去会重跑那个任务）
+ * 只会把同一堵墙再撞一次。留在对话流里，用户翻回去还能看见当时的判词。
+ *
+ * 只有一个 key，别把它当成「以后报错都往对话流里塞」的口子：按 key 精确命中，
+ * 而不是按文案或按轮次类型。
+ */
+const CONVERSATION_ONLY_ERROR_KEYS: ReadonlySet<string> = new Set<string>([
+  CoworkErrorI18nKey.CronRateLimitExhausted,
+]);
+
+/**
+ * 导出给渲染侧用：AssistantTurnBlock 要把它从「本轮报错组」里摘出去 —— 它跟引擎那条
+ * 「这一轮失败了」不是同一条信息，并进同一组就只剩第一条渲染，这条又没了。
+ * 2026-10-19 由调试面板发现（见 isSupersedableCoworkError 的注释）。
+ */
+export const isConversationOnlyError = (message: CoworkMessage): boolean => (
+  typeof message.metadata?.errorKey === 'string'
+  && CONVERSATION_ONLY_ERROR_KEYS.has(message.metadata.errorKey.trim())
+);
+
+/**
  * 引擎表示「这一轮输出被长度上限截断」的 stopReason 取值。
  *
  * 与主进程的 `GatewayStopReason.Length` 是同一个字面量（那个常量定义在
@@ -890,15 +918,32 @@ const EMPTY_ERROR_ID_SET: ReadonlySet<string> = new Set<string>();
  * 说明）是失败前的铺垫，不是覆盖信号。也刻意不认 user 消息 —— turn 内不该有，
  * 真有新 user 消息就是新一轮，错误自然归上一轮。
  */
+/**
+ * 这一条错误值不值得被「本轮后来跑成了」覆盖 —— 参与 superseded 判定的错误。
+ *
+ * 排除掉只在对话流里讲的那条（CONVERSATION_ONLY_ERROR_KEYS，目前只有「限流重试额度
+ * 用尽」）：上面那套语义说的是「**这一轮**后来又跑成了，那句『这轮失败』的判词已经
+ * 过时」，而这条讲的根本不是这一轮 —— 它说的是「这个定时任务该换个模型了」。后面那条
+ * 成功回复是用户在会话里另发的一句话，并没有把「任务该换模型」解决掉，凭什么把提示
+ * 收走。
+ *
+ * 2026-10-19 调试面板上一眼看出（用户原话：「点击一个报错按钮，显示之前的末尾报错
+ * 信息，这块是啥啊？」）：写入后界面什么都不显示。查库发现消息在，`sequence` 是 2，
+ * 后面还跟着同轮的思考和最终回复 —— 正好落进上面那条覆盖规则，被整条吞掉。
+ */
+const isSupersedableCoworkError = (message: CoworkMessage): boolean => (
+  isCoworkErrorBearingMessage(message) && !isConversationOnlyError(message)
+);
+
 export const resolveSupersededCoworkErrorIds = (
   messages: readonly CoworkMessage[],
 ): ReadonlySet<string> => {
-  const group = messages.filter(isCoworkErrorBearingMessage);
+  const group = messages.filter(isSupersedableCoworkError);
   if (group.length === 0) return EMPTY_ERROR_ID_SET;
 
   let lastErrorIndex = -1;
   for (let index = messages.length - 1; index >= 0; index -= 1) {
-    if (isCoworkErrorBearingMessage(messages[index])) {
+    if (isSupersedableCoworkError(messages[index])) {
       lastErrorIndex = index;
       break;
     }
@@ -1092,6 +1137,15 @@ export const resolveActiveCoworkError = (
       // 不变，不再参与判断。
       return null;
     }
+
+    // 只在对话流里讲的错误（目前只有「限流重试额度用尽」，见
+    // CONVERSATION_ONLY_ERROR_KEYS）到这里就交回对话流 —— 它照样被
+    // AssistantTurnBlock 的 renderSystemMessage 渲染成一张系统消息卡片，
+    // 只是不进错误条、也就不会顺带把那条从对话流里收走。
+    //
+    // 刻意放在 hasNamedCause 之前：那不是「说不出原因」的情形，不该跟着
+    // logUnnamedCauseSuppression 在日志里报一次。
+    if (isConversationOnlyError(message)) return null;
 
     const retrySourceIndex = findRetrySourceIndex(messages, index);
     const retrySource = retrySourceIndex >= 0 ? messages[retrySourceIndex] : null;
