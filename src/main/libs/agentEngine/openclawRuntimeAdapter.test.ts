@@ -1230,6 +1230,21 @@ test('output-limit copy is shown verbatim instead of being reclassified by error
   }
 });
 
+// 同一件事的第二处：静默完成那句**说明**也不能被 ERROR_RULES 归纳。渲染侧
+// buildFriendlyCoworkErrorText 拿到 content 会先 classifyErrorKey 一次，命中就把
+// 它换成那条规则的文案 —— 界面上那句「为什么什么都没有」会当场消失，而它的
+// errorKey 又不在 CONVERSATION_ONLY_ERROR_KEYS 里，没有豁免层能救回来。
+test('silent cron completion copy is shown verbatim instead of being reclassified by error rules', () => {
+  try {
+    for (const language of ['zh', 'en'] as const) {
+      setLanguage(language);
+      expect(classifyErrorKey(t('coworkErrorCronSilentCompletion')), language).toBeNull();
+    }
+  } finally {
+    setLanguage('zh');
+  }
+});
+
 test('estimateOpenClawChatSendFrameBytes measures the full RPC frame as UTF-8 JSON', () => {
   const params = {
     sessionKey: 'agent:main:lobsterai:session-1',
@@ -6899,6 +6914,115 @@ test('chat final repairs managed session assistant text from history', async () 
 
     await vi.advanceTimersByTimeAsync(800);
     expect(session.status).toBe('completed');
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+// cron 无人值守 run 的**静默完成**：模型按前言回了 NO_REPLY，引擎的 silent-reply
+// cleanup 把它从 transcript 里抹掉，于是 chat.final 不带正文、chat.history 也只剩
+// user 一条。客户端按会话键认出这种 run，判成「正常地什么都没说」。
+//
+// 2026-10-16 客户机诊断包（会话 6bb38eed「[定时] 1」，job 11cdc30b，任务提示词是
+// 「你好」）现场只有绿勾「已完成 · 4s」和一个空的正文区，与该包里另外两条**真失败**
+// 长得一模一样。2026-10-19 用户拍板「现在修，界面留痕」：静默照旧静默（状态仍是
+// completed、不进错误链路），但要落一句说明。判据与分工见 surfaceSilentCronCompletion。
+test('chat final: a silent unattended cron run leaves one notice and stays completed', async () => {
+  vi.useFakeTimers();
+  // 日志断言用：这条出口必须一行打齐四个 id（见下方断言），先把它截下来。
+  const debugSpy = vi.spyOn(console, 'debug').mockImplementation(() => {});
+  try {
+    // 下面这几个 uuid 逐字抄自 2026-10-16 那个客户诊断包（`…-6bb38eed-…zip`）：
+    // 会话 6bb38eed（「[定时] 1」）、job 11cdc30b、run 2e1cf2a5。真机日志里客户端
+    // 手上的 `sessionKey` 就是这一串完整形态 —— **不是** `[CronRunStatus]` 打印的
+    // 短形态 `cron:<jobId>`。判据命不命中全看它，所以用真机原串钉住，别拿
+    // `job-1`/`run-1` 这类占位串测。
+    const { session, store } = createReconcileStore(
+      [{ id: 'msg-1', type: 'user', content: '你好', timestamp: 1, metadata: {} }],
+      { sessionId: '6bb38eed-a2b4-4797-b2a2-587020fd272e' },
+    );
+
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey =
+      'agent:main:cron:11cdc30b-55e0-49e4-9d9d-23cd813ff70c:run:2e1cf2a5-6cfe-4fb1-a97e-c11b6c158af0';
+    const runId = '2e1cf2a5-6cfe-4fb1-a97e-c11b6c158af0';
+    adapter.gatewayClient = {
+      start: () => {},
+      stop: () => {},
+      // 真静默：引擎把这一轮的 NO_REPLY 抹掉了，历史里只剩 user 一条。
+      request: async () => ({ messages: [{ role: 'user', content: '你好' }] }),
+    };
+
+    const turn = createActiveTurn(session.id, sessionKey, runId);
+    adapter.sessionIdByRunId.set(runId, session.id);
+    adapter.activeTurns.set(session.id, turn);
+    adapter.latestTurnTokenBySession.set(session.id, turn.turnToken);
+
+    adapter.handleChatEvent({ state: 'final', runId, sessionKey }, 1);
+    // 兜底那次 history 同步自带一个 [0, 120, 250, 500]ms 的重试窗口（拉不到 canonical
+    // 正文就再试）。跑完它整轮判定才会继续 —— 只 flush 微任务会永久停在第二档 sleep 上。
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    const notices = session.messages.filter((message) => message.type === 'system');
+    expect(notices).toHaveLength(1);
+    expect(notices[0].content).toBe(t('coworkErrorCronSilentCompletion'));
+    expect(notices[0].metadata?.errorKey).toBe('coworkErrorCronSilentCompletion');
+    // 关键的一条：**不带 metadata.error**。isCoworkErrorBearingMessage 认的是
+    // （type + isError/metadata.error），**不看 errorKey** —— 带上 error 就等于把
+    // 「正常完成」报成错误，错误条、失败计数、重试按钮会一起跟着来。
+    expect(notices[0].metadata?.error).toBeUndefined();
+    expect(session.status).toBe('completed');
+
+    // 落消息不能把会话从 completed 上带跑（它只解说、不改状态）。
+    await vi.advanceTimersByTimeAsync(800);
+    expect(session.status).toBe('completed');
+
+    // 日志是这条出口唯一的事后取证入口 —— 会话里那条消息用户看得见，但排查时要在
+    // 日志里对到「具体哪次 run」。四个 id 一行打齐、形状与判决行对齐（`key=value`
+    // 空格分隔），所以 grep 一串两条都出来。
+    const surfacing = debugSpy.mock.calls
+      .map((call) => call.join(' '))
+      .find((line) => line.includes('surfaced a silent-completion notice'));
+    expect(surfacing).toBeDefined();
+    expect(surfacing).toContain(`sessionId=${session.id}`);
+    expect(surfacing).toContain('jobId=11cdc30b-55e0-49e4-9d9d-23cd813ff70c');
+    expect(surfacing).toContain(`runId=${runId}`);
+  } finally {
+    debugSpy.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+// 同一件事的**反面**：不是无人值守 run 的会话，零可见仍要落「空回复故障」，不能被
+// 上面那条静默出口连坐 —— 判据是会话键（`:cron:<jobId>:run:`），不是「空」本身。
+test('chat final: an empty final outside a cron run is not treated as a silent completion', async () => {
+  vi.useFakeTimers();
+  try {
+    const { session, store } = createReconcileStore([
+      { id: 'msg-1', type: 'user', content: '你好', timestamp: 1, metadata: {} },
+    ]);
+
+    const adapter = new OpenClawRuntimeAdapter(store, {});
+    const sessionKey = `agent:main:lobsterai:${session.id}`;
+    adapter.gatewayClient = {
+      start: () => {},
+      stop: () => {},
+      request: async () => ({ messages: [{ role: 'user', content: '你好' }] }),
+    };
+
+    const turn = createActiveTurn(session.id, sessionKey, 'run-1');
+    adapter.sessionIdByRunId.set('run-1', session.id);
+    adapter.activeTurns.set(session.id, turn);
+    adapter.latestTurnTokenBySession.set(session.id, turn.turnToken);
+
+    adapter.handleChatEvent({ state: 'final', runId: 'run-1', sessionKey }, 1);
+    // 同第一条：兜底 history 同步的重试窗口要跑完，判定才会落到终态。
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    // 普通会话的零可见**不是**静默完成：不该出现那条解释静默的说明。
+    expect(session.messages.some(
+      (message) => message.content === t('coworkErrorCronSilentCompletion'),
+    )).toBe(false);
   } finally {
     vi.useRealTimers();
   }

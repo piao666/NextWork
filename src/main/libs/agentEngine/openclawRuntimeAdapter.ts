@@ -1649,9 +1649,18 @@ export function isPlanModeResponseComplete(text: string): boolean {
  * cleanup 会把该 token 从 transcript 里一起抹掉，于是 app 手上连一个字面量都
  * 拿不到。只能按会话键认出它们，才能把「零可见但正常结束」判成静默完成，而不是
  * 空回复故障。
+ *
+ * 解析出的 jobId 还给日志用（surfaceSilentCronCompletion 一行就能对到具体哪个定时
+ * 任务）。**判据只此一份** —— 别在调用处再抄一个同义正则：第 8 条踩过「两处各写
+ * 一份、口径一分叉就出现必败组合」。
  */
+function parseUnattendedCronRunSessionKey(sessionKey: string): { jobId: string } | null {
+  const match = /:cron:([^:]+):run:/.exec(sessionKey);
+  return match ? { jobId: match[1] } : null;
+}
+
 function isUnattendedCronRunSessionKey(sessionKey: string): boolean {
-  return /:cron:[^:]+:run:/.test(sessionKey);
+  return parseUnattendedCronRunSessionKey(sessionKey) !== null;
 }
 
 function isOpenClawFailureFinalText(text: string): boolean {
@@ -12019,6 +12028,65 @@ this.logAssistantModelLabel(
   }
 
   /**
+   * cron 无人值守 run **正常地什么都没说**（模型回了 NO_REPLY）→ 往会话里补一句说明。
+   *
+   * 为什么要有这条（2026-10-16 客户机诊断包
+   * `发送定时任务消息后无回复内容展示-6bb38eed-20261016-181738.zip`，会话「[定时] 1」，
+   * job 11cdc30b，任务提示词是「你好」/「hi」/`sdvtsxbrb` 这类没有交付物的词）：
+   * 前言允许「没有需要做的事就只回复 NO_REPLY」→ 模型照做 → 引擎的 silent-reply cleanup
+   * 把这一轮从 transcript 抹掉 → 客户端按会话键判成静默完成。走完整条链，界面上只剩
+   * 绿勾「已完成 · 4s」和一个空的正文区 —— 与**真失败**长得一模一样（结算状态与会话
+   * 实际状态两条链各走各的，见 docs/2026-10-19-定时任务改动连锁问题汇总.md 第五节第 7 点）。
+   * 2026-10-19 用户拍板「现在修，界面留痕」。
+   *
+   * 与相邻三条 cron 出口的分工（都在本文件）：
+   *   - settleCronRunWithoutOutput：终态有了、引擎说成功，**跑完了但该有产出却没有** →
+   *     会话改 error，文案让用户重跑。本条与它**必须分开**：这一轮本来就没有要交付的
+   *     东西，重跑多少次都是同一个结果，把状态改成 error 等于替引擎宣布一次失败；
+   *   - surfaceCronRunFailureMessage / surfaceDroppedCronRunNotice：各自有失败原文 / 没终态；
+   *   - writeRateLimitExhaustedNotice：客户端自己那条重试链路走完了。
+   *
+   * 落库形态刻意是「`type:'system'` + 只带 errorKey、**不带 `metadata.error`**」：
+   * `isCoworkErrorBearingMessage` 认的是 type 加上（`isError` 或 `metadata.error`），
+   * **不看 errorKey**，所以这条消息永远进不了错误组、错误条与失败计数，只会渲染成
+   * 对话流里一条中性的提示条（渲染侧 `renderSystemMessage` 在无 error 时用提示图标）。
+   * 带 errorKey 是为了让渲染侧不必从文案反推 —— 见 getSystemMessageErrorKey 的注释。
+   *
+   * 去重用 findAlreadySurfacedError：它只在「同一条用户消息之后」命中，所以**跨轮不会
+   * 误吞** —— 每轮 cron 任务消息之间隔着 user 消息，第 N 轮的静默各留各的说明。
+   *
+   * @param sessionId 本地会话 id（本方法内再确认存在）。
+   * @param sessionKey 本轮的 sessionKey —— 既用来解出 jobId 打日志，也是判据的一环。
+   * @param runId 本轮的 runId，仅用于日志（拿不到时打 unknown）。
+   */
+  private surfaceSilentCronCompletion(sessionId: string, sessionKey: string, runId?: string): void {
+    if (!this.store.getSession(sessionId)) return;
+
+    const content = t(CoworkErrorI18nKey.CronSilentCompletion);
+    if (this.findAlreadySurfacedError(sessionId, content)) return;
+
+    const noticeMessage = this.store.addMessage(sessionId, {
+      type: 'system',
+      content,
+      metadata: { errorKey: CoworkErrorI18nKey.CronSilentCompletion },
+    });
+    // 四个 id 一行打齐，后续只看日志就能对到具体哪次 run —— 不必再翻诊断包（诊断包
+    // 的日志会被 7 天保留 + 单文件 crop 吃掉，见 docs/2026-10-19-修复留痕与判据索引.md
+    // 第 9 条）。形状与上面那条判决行对齐（`sessionId=… runId=…`），grep 一次两个都出来。
+    // jobId 走与判据同一个解析函数，别在这儿另抄正则。
+    const jobId = parseUnattendedCronRunSessionKey(sessionKey)?.jobId ?? 'unknown';
+    console.debug(
+      '[OpenClawRuntime] surfaced a silent-completion notice for an unattended cron run.',
+      `sessionId=${sessionId}`,
+      `jobId=${jobId}`,
+      `runId=${runId ?? 'unknown'}`,
+      `sessionKey=${sessionKey}`,
+    );
+    this.emit('message', sessionId, noticeMessage);
+    this.notifySessionsChanged(sessionId);
+  }
+
+  /**
    * 这一轮里是否已经报过同一条错误（同一次失败的多条出口合并）。
    *
    * 判据两层：
@@ -14963,6 +15031,11 @@ this.logAssistantModelLabel(
         if (!this.isPrewarmTurnActive(turn)) {
           this.store.updateSession(sessionId, { status: 'completed' });
           this.emit('complete', sessionId, payload.runId ?? turn.runId);
+          // 2026-10-19 用户拍板「现在修，界面留痕」：静默仍然静默（状态照旧是
+          // completed、不进错误链路），但别再让绿色「已完成」孤零零地对着空白正文。
+          // 落点写在结算之后，与另外两条 cron 补录出口（settleCronRunWithoutOutput /
+          // writeRateLimitExhaustedNotice）保持一致 —— 这条只解说，不改状态。
+          this.surfaceSilentCronCompletion(sessionId, turn.sessionKey, payload.runId ?? turn.runId);
         }
         this.cleanupSessionTurn(sessionId);
         this.resolveTurn(sessionId);
