@@ -244,6 +244,7 @@ import { registerNimQrLoginHandlers } from './ipcHandlers/nimQrLogin';
 import { registerPermissionIpcHandlers } from './ipcHandlers/permissions/handlers';
 import { registerPluginHandlers } from './ipcHandlers/plugins';
 import {
+  downgradeJobsWithMissingDeliveryChannels,
   getCronJobService,
   initCronJobServiceManager,
   initScheduledTaskHelpers,
@@ -15238,6 +15239,28 @@ if (sessionAgentId !== 'main') {
     mutate();
     const nextFingerprint = getCurrentImOpenClawConfigFingerprint();
     recordImOpenClawConfigMutation(previousFingerprint, nextFingerprint, options);
+    // 增删 IM 实例会直接改变定时任务投递靶标能不能解析：删掉最后一个机器人
+    // → openclawConfigSync 同步给引擎的渠道配置整个消失 → 引用它的 announce
+    // 投递必然失败（nwdiag-8d79c069 实测 `Invalid DingtalkConfig: clientId is
+    // required`），而任务到点是引擎自己调度的，客户端不在链路上 —— 配置变更这
+    // 一刻是唯一能赶在下一次触发前拦住它的时点。2026-10-19 用户拍板：机器人
+    // 被删不能连带把任务搞废，直接降级走普通的定时任务发送。
+    //
+    // fire-and-forget：不阻塞 IM 配置保存那条链，失败只写日志（下一次配置变更
+    // 或启动迁移 migrateScheduledTaskAnnounceJobs 还会补）。
+    //
+    // 失败重试两次：上面 recordImOpenClawConfigMutation 在 syncGateway 那条路会异步
+    // 调度网关同步，重启窗口里 listJobs 这条 RPC 会直接失败。只靠「下一次配置变更」
+    // 兜底太晚 —— 用户刚删完机器人，下次到点那一轮仍会撞在死渠道上。8s / 20s 两档
+    // 覆盖引擎冷启动（实测 21~24s）。
+    const runDeliveryDowngrade = (attempt: number) => {
+      void downgradeJobsWithMissingDeliveryChannels(scheduledTaskHandlerDeps).catch((error) => {
+        console.warn(`[IM] scheduled task delivery downgrade failed (attempt ${attempt}):`, error);
+        if (attempt >= 3) return;
+        setTimeout(() => runDeliveryDowngrade(attempt + 1), attempt === 1 ? 8_000 : 20_000);
+      });
+    };
+    runDeliveryDowngrade(1);
   };
 
   ipcMain.handle('im:config:set', async (_event, config: Partial<IMGatewayConfig>, options?: IMConfigSetOptions) => {
