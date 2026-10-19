@@ -30,15 +30,29 @@ afterEach(() => {
 });
 
 describe('getNextclawAdminBaseUrl', () => {
-  test('follows the enterprise auth environment, not the persisted testMode', () => {
+  test('follows the enterprise auth environment, not the persisted testMode', async () => {
     // 与登录链路(zs-admin 的 send-sms-code / sms-login / logout)保持同一判定。
     // 打包版里残留的本地 testMode 不能把 CLI 指向测试域名 —— 那样 token 与实际
     // 站点不匹配,CLI 会以权限/登录失败告终。
     appState.isPackaged = true;
     expect(getNextclawAdminBaseUrl()).toBe('https://zs-admin.maas.com.cn');
 
-    appState.isPackaged = false;
-    expect(getNextclawAdminBaseUrl()).toBe('https://zs-admin-test.maas.com.cn');
+    // 「未打包 → 测试域名」只在**非 prod profile** 下成立:isTestModeEnabled() 对
+    // APP_PROFILE === 'prod' 直接短路成 false(那道「生产包不被残留 testMode 拽走」
+    // 的保护,2026-10-12 客户现场)。vitest 里 NEXTWORK_APP_PROFILE 未设,appConstants
+    // 会落到 'prod'(IS_LOCAL_DEV 为假),所以这里得自己造出真实 dev 运行的环境。
+    // ⚠️ APP_PROFILE 是模块级常量、import 时就定死,光改 env 不生效 —— 必须连模块
+    // 一起重建(vi.resetModules + 动态 import),否则量到的还是上面那份 prod 实例。
+    vi.stubEnv('NEXTWORK_APP_PROFILE', 'dev');
+    vi.resetModules();
+    try {
+      appState.isPackaged = false;
+      const { getNextclawAdminBaseUrl: reloaded } = await import('./endpoints');
+      expect(reloaded()).toBe('https://zs-admin-test.maas.com.cn');
+    } finally {
+      vi.unstubAllEnvs();
+      vi.resetModules();
+    }
   });
 
   test('NEXTWORK_API_ENV wins over packaging state', () => {

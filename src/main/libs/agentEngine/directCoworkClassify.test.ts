@@ -23,7 +23,7 @@ import {
   classifyDirectComplexityRace,
   resolveClassifyExtraBody,
 } from './directCoworkClassify';
-import { AUTO_FAILOVER_CANDIDATE_CHAINS } from './coworkAutoFailover';
+import { resolveNextAutoFailoverModel } from './coworkAutoFailover';
 
 type FetchCall = { url: string; init: RequestInit };
 
@@ -225,11 +225,19 @@ describe('classifyDirectComplexityRace 候选链化（0917 领导跟进：分类
   const FALLBACK = 'doubao-seed-2-0-lite';
   // 双 null 后的补跑候选 = default 链上第一个不在双腿里的模型，由
   // classifyDirectComplexityRace 经 resolveNextAutoFailoverModel(tier:'default')
-  // 选出。⚠️ 不要写成固定名字：这条测试写于 0917，当时链头是 qwen3.6-flash，
-  // 2026-09-21 链按综合分重排后链头成了 MiniMax-M2.5 —— 写死名字会在每次
-  // 产品重排候选链时静默变红（实测漂移过一次）。按实现的选法动态取。
-  const CHAIN_NEXT = AUTO_FAILOVER_CANDIDATE_CHAINS.default
-    .find(model => model !== PRIMARY && model !== FALLBACK) ?? '';
+  // 选出。⚠️ 不要自己重算这个候选，两种写法都踩过：
+  //   - 写死名字：0917 写死 qwen3.6-flash，0921 链按综合分重排后链头成了
+  //     MiniMax-M2.5，静默变红一次；
+  //   - 自己拼 find 表达式：2026-10-13 加了 AUTO_FAILOVER_UNFIT_MODELS
+  //     （MiniMax-M2.5，能力证伪）过滤后，实现跳过链头改挑 qwen3.6-flash，
+  //     这里却还算出 MiniMax-M2.5 —— mock 按请求体的 model 取响应，键对不上
+  //     就返回空数组、解析成 null，两条用例再次静默变红（2026-10-19 定位）。
+  // 直接问实现要，链与过滤怎么变都不会再漂。
+  const CHAIN_NEXT = resolveNextAutoFailoverModel({
+    tier: 'default',
+    triedModels: [PRIMARY, FALLBACK],
+    availableModelIds: null,
+  }) ?? '';
   const TRUNCATED = [chunkEvent('截断')]; // 无 [DONE] 无 JSON → null
   const VALID = [chunkEvent('{"category": "chitchat", "complexity": "simple"}'), DONE];
 
