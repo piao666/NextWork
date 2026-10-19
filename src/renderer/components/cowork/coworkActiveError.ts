@@ -85,9 +85,12 @@ export interface ActiveCoworkError {
   /**
    * 这一轮是被模型**输出长度上限**截断的（引擎 `stopReason=length`）。
    *
-   * 这个字段现在只喂给 resolveOutputLimitPromptMode（→ 提问卡片的 `replyTruncated`
-   * 形态，即「这一轮有可见输出、只是没写完」）。2026-10-10 用户拍板它不再是错误：
-   * 错误条上那个「继续 / 新建对话」按钮当天下线，改走输入框槽位的提问卡片。
+   * 这个字段现在只喂给 resolveOutputLimitPromptMode（→ `replyTruncated` 形态，即
+   *「这一轮有可见输出、只是没写完」）。2026-10-10 用户拍板它不再是错误：错误条上那个
+   *「继续 / 新建对话」按钮当天下线，改走输入框槽位的提问卡片；**2026-10-19 用户再拍板
+   * 那张卡片也不弹了** —— 检测到这个形态直接**自动重发上一条用户消息**（与手动点错误条上
+   * 的「重试」同一个动作，整轮重跑），跑满三次还撞才把决定权交回给用户（判据与理由见
+   * CoworkSessionDetail 的 autoContinueState）。
    * 判定见 isOutputLimitStopMessage。
    */
   outputLimitStopped: boolean;

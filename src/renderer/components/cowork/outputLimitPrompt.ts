@@ -11,7 +11,16 @@ import type { ActiveCoworkError } from './coworkActiveError';
  *
  *   - `contextFull`：上下文窗口写满（引擎一个字都没吐出来）。**先整理，再接着做**。
  *   - `replyTruncated`：输出额度够、只是这一轮一口气写不完（这一轮有可见输出）。
- *     接着往下写就行，不需要整理。
+ *
+ *     ⚠️ 2026-10-19 用户拍板：**这一种不再出下面那张卡片** —— 没必要问（原话「为什么要
+ *     展示这块的选择？默认走重试，不要走新建对话」）。它的处置改在 CoworkSessionDetail
+ *     的自动重试 effect 里：**直接重发上一条用户消息**（与手动点错误条上的「重试」同一个
+ *     动作，整轮重跑，共用 retryActiveErrorOnce）—— 用户当天把「补发一句『继续』」那版也
+ *     否了：「我们三次重试要能直接类似人家手动重试的效果懂么？而不是直接重新调用，那没有
+ *     意义」。自动跑满三次上限之后停手，改由那边的 **warning 错误条**出面，按钮是同一个
+ *     「重试」。所以本文件 `OUTPUT_LIMIT_CARD_COPY` 里它那三句文案现在只有 `title` 还被
+ *     复用（那条 warning 的标题），题目与选项都不再渲染给这个形态。另两种形态照旧弹卡片。
+ *
  *   - `compactionFailed`：引擎的**自动**整理没能腾出空间（`Auto-compaction could not
  *     recover this turn.`）。比 `contextFull` 更靠后一步 —— 那边是「还没试过整理」，
  *     这边是「整理已经失败过一次」。出路仍是「再整理一次 / 新建对话」，但题面得先
@@ -30,7 +39,8 @@ export type OutputLimitPromptMode = 'contextFull' | 'replyTruncated' | 'compacti
  * 顺序不能颠倒：`outputLimitNoSpace` 是 `outputLimitStopped` 的**子集**（两者都要求
  * stopReason=length），先判前者才不会把「窗口写满」当成「没写完」—— 它们的出路相反。
  *
- * 三种形态**都出卡片**。`contextOverflow`（→ `compactionFailed`）在 2026-10-15 当天
+ * 三种形态原本**都出卡片**（2026-10-19 起 `replyTruncated` 是例外 —— 它改走自动重试，
+ * 见本文件顶部那个形态说明）。`contextOverflow`（→ `compactionFailed`）在 2026-10-15 当天
  * 被摘掉过一个下午，当时记下的理由是用户那句「这块上下文压缩失败，重试，如果还是失败
  * 按照普通报错显示懂么？不然人家不理解。」—— 同一天用户澄清**那句话被读反了**：
  *

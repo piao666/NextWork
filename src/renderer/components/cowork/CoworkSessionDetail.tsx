@@ -412,6 +412,21 @@ const findLatestProposedPlan = (messages: CoworkMessage[]): LatestProposedPlan |
   return null;
 };
 
+/**
+ * 「这次回复还没写完」（`replyTruncated`）连续**自动重试**的上限。
+ *
+ * 2026-10-19 用户拍板：这个形态不再弹「继续 / 新建对话」的二选一卡片（原话：「为什么要
+ * 展示这块的选择？默认走重试，不要走新建对话」）；同一天连「补发一句『继续』」那版也被
+ * 否掉 ——「我们三次重试要能直接类似人家手动重试的效果懂么？而不是直接重新调用，那没有
+ * 意义」。所以自动发出去的就是**重试载荷**（上一条用户消息 + 技能 / 附件 / 选文，整轮
+ * 重跑）。详见 autoContinueState 的说明。
+ *
+ * 上限的用处是**防死循环**：整轮重跑、又撞上限、又落一条新的超限错误（新 messageId），
+ * 照单全收就是无限自动重跑下去、静默烧 token。撞满这么多次之后停手，改由 **warning
+ * 错误条**接手，按钮是同一个「重试」—— 要不要再跑一遍，交回给用户决定。
+ */
+const REPLY_TRUNCATED_AUTO_CONTINUE_LIMIT = 3;
+
 /** 小结里每条素材的截断长度。 */
 const HANDOFF_SUMMARY_CLIP = 160;
 
@@ -5176,10 +5191,59 @@ if (isAgentBrowserPreviewTabOpen) {
     sessionId: string;
     error: ActiveCoworkError;
   } | null>(null);
+  /**
+   * 本会话**连续自动重试**过几次 —— 「这次回复还没写完」那一形态专用。
+   *
+   * ⚠️ 2026-10-19 用户拍板**推翻**了 2026-10-10 定的「走提问卡片」：`replyTruncated`
+   *（模型被输出长度上限截断、但这一轮**有可见输出**）不再弹那张「继续 / 新建对话」的
+   * 卡片 —— 没必要问。用户原话：「为什么要展示这块的选择？默认走重试，不要走新建对话」，
+   * 现场视频里就是这张卡片（标题「这次回复还没写完」）。
+   *
+   * 同一天用户把「补发一句『继续』」那版也否了：「我们三次重试要能直接类似人家手动重试的
+   * 效果懂么？而不是直接重新调用，那没有意义」。所以自动那几次发出去的**就是重试载荷**
+   *（上一条 user 消息原文 + 技能 / 附件 / 选文，整轮重跑），与手动点错误条上的「重试」
+   * 共用 retryActiveErrorOnce，一字不差。
+   *
+   * ⚠️ 只改 `replyTruncated` 这一种形态。另两种（`contextFull` 上下文写满、
+   * `compactionFailed` 自动整理没腾出空间）**照旧弹卡片**：它们真有「要不要新建对话」
+   * 的分歧，而且原样重发必然再撞一次，不是重发一遍就能过去的。
+   *
+   * 为什么还要数次数：自动重试**可能连续撞墙**（重跑、又撞上限、又落一条超限错误）。
+   * 撞满 REPLY_TRUNCATED_AUTO_CONTINUE_LIMIT 次就停手，改由 warning 错误条接手
+   *（按钮是手动重试，见 replyTruncatedFallback）。
+   *
+   * 计数在四处归零，都是「这一轮从头再来」的那一刻：换会话（见下面那个 effect）、
+   * 用户自己发了新消息（handleSubmitPrompt）、点错误条上的重试（handleRetryActiveError）、
+   * 点气泡上的「重新发送」（handleResendMessage）。后两处是 2026-10-19 补的 ——
+   * 它们不走 handleSubmitPrompt，漏掉就会让「撞满上限 → 点重试」之后计数仍留在上限，
+   * 重试后的新回合再撞一次就又被推到 warning 上，自动重试等于被永久关掉。
+   * 刻意不按「成功一次就归零」—— 连续撞墙正是要数的那种形态。
+   *
+   * 命名里的「continue」是历史遗留（`autoContinueState` / `autoContinueCount` /
+   * `autoContinuedErrorIdsRef` / `REPLY_TRUNCATED_AUTO_CONTINUE_LIMIT`）：早先这里发的
+   * 是「继续」，2026-10-19 改成重发上一条用户消息 —— 语义变了、名字没跟着动，别照着名字
+   * 理解成「续写」。
+   */
+  const [autoContinueState, setAutoContinueState] = useState<{ sessionId: string; count: number }>(
+    { sessionId: '', count: 0 },
+  );
+  /**
+   * 已经自动重试过的超限错误消息 id。
+   *
+   * 这个 effect 每帧（流式每来一条消息）都会重算，不设这道闸就会把「继续」连发几十遍。
+   * 发送**失败**时（引擎没接住、IPC 出错）不靠它重试：那种情况直接把计数顶到上限、
+   * 把卡片放回来，比原地连打更可预测（见下面 effect 里那一段）。
+   */
+  const autoContinuedErrorIdsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     setDismissedErrorMessageId(null);
     setDismissedErrorGroupIds([]);
     setStickyOutputLimit(null);
+    // 换会话 = 换了一条连续线，自动重试的次数从头数（见 autoContinueState）。
+    // 那份「已经自动过谁」的记录同样按会话清 —— 它只在一次挂载内防重入，
+    // 跨会话留着会白白吃掉新会话第一次自动重试的资格。
+    setAutoContinueState({ sessionId: currentSession?.id ?? '', count: 0 });
+    autoContinuedErrorIdsRef.current = new Set();
     // 换会话时把「已处理的超限卡片」重新读回来 —— 这一步就是「切走再点回来不许复活」
     // 的全部实现。读的是该会话自己那份记录，不会串到别的会话上。
     setOutputLimitResolutions({
@@ -5307,6 +5371,35 @@ if (isAgentBrowserPreviewTabOpen) {
     return resolveOutputLimitPromptMode(stickyOutputLimit.error);
   }, [activeError, currentSession?.id, messages, stickyOutputLimit]);
 
+  /** 本会话已连续自动重试的次数；记录属于别的会话时按 0 算（换会话那刻已重置，这里是兜底）。 */
+  const autoContinueCount = autoContinueState.sessionId === currentSession?.id
+    ? autoContinueState.count
+    : 0;
+
+  /**
+   * 「这次回复还没写完」这一形态 —— 2026-10-19 用户拍板它**再也不用 ask_user 卡片**：
+   * 「为什么要展示这块的选择？默认走重试，不要走新建对话」「要么就报错，有那个 warning
+   * 的弹出」。理由全在 autoContinueState 的注释里。
+   */
+  const replyTruncatedMode = outputLimitPromptMode === 'replyTruncated';
+
+  /**
+   * 自动重试用满次数之后的落点 —— 这个形态改由 **warning 错误条**接手。
+   *
+   * 按钮是**重试**（`handleRetryActiveError`）—— 与自动那几次**同一个动作**：把上一条
+   * 用户消息原样重发、整轮重跑。自动跑满三次还撞墙，就把「要不要再跑一遍」交回给用户。
+   *
+   * 与自动重试**互斥**：要么还在自动重跑（没撞满），要么 warning 条出面（撞满了）。
+   * 中间没有「弹卡片问一句」这一档。
+   *
+   * 刻意**不动** `outputLimitPromptMode` 本身：错误条那边的互斥条件写的是
+   * `activeError && !outputLimitPromptMode`，把它置空会让引擎那条通用失败文案
+   *（「模型请求失败…」）的「重试」在原位置弹出来，标题就跑偏了。这里的条由下面单独的
+   * 渲染分支给，标题与动作都另写（标题取超限专属文案，详情仍用引擎给的那份）。
+   */
+  const replyTruncatedFallback = replyTruncatedMode
+    && autoContinueCount >= REPLY_TRUNCATED_AUTO_CONTINUE_LIMIT;
+
   /**
    * 喂给 CoworkQuestionWizard 的那份「提问」，由 renderer **自己合成**：引擎那侧没有
    * 人在等这个回答，所以回执不走 respondToPermission（那条路会去找引擎的待答问题，
@@ -5318,8 +5411,10 @@ if (isAgentBrowserPreviewTabOpen) {
   const outputLimitQuestionPermission = useMemo(() => {
     const sessionId = currentSession?.id;
     if (!outputLimitPromptMode || !sessionId) return null;
+    // 「这次回复还没写完」永远不弹卡片 —— 自动重试接手，撞满了走 warning 错误条（2026-10-19）。
+    if (replyTruncatedMode) return null;
     return buildOutputLimitPermission(sessionId, outputLimitPromptMode);
-  }, [currentSession?.id, outputLimitPromptMode]);
+  }, [currentSession?.id, outputLimitPromptMode, replyTruncatedMode]);
 
   // 错误条的「重试」：把出错之前最近一条用户消息原样再发一次（含当时带的图片/
   // 选文）。**不看输入框里的草稿** —— 2026-09-22 用户明确改回这条规则：模型不可用
@@ -5428,47 +5523,70 @@ if (isAgentBrowserPreviewTabOpen) {
   }, [installedKits, marketplaceKits, skills]);
 
   /**
-   * 错误条上的重试：把上一条用户消息**原样再发一次**。
+   * 错误条上「重发上一条用户消息」的实际动作 —— **「重试」（错误条按钮）与「这次回复
+   * 还没写完」的自动重试**（见下面那个 effect）共用它，两条路发出去的东西**一模一样**：
+   * 上一条 user 消息原文 + 当时带的技能 / kit / 图片 / 选文 / 批注，整轮重跑。
    *
    * 2026-10-08 用户拍板「这块没有去充值，永远都是重试」—— 2026-09-28 那版在欠费 /
    * 认证 / 模型类错误上把按钮换成「去充值 / 重新登录 / 切换模型」的动作按钮，现已取消。
    * `coworkActiveError` 派生的 `action` 仍保留：它还在驱动「同一类错误反复出现
    *（≥3 轮）时在技术详情末尾补一句提醒」，只是不再决定按钮的文案与行为。
    *
-   * 唯一的例外是输出长度上限（见下面的 handleContinueAfterOutputLimit）：那一轮
-   * 已经有产物、重试等于把整轮工具调用推倒重来，所以换成「继续 / 新建对话」。分支
-   * 点在渲染错误条的地方（`activeError.outputLimitStopped`）。
+   * 2026-10-19 用户拍板把「这次回复还没写完」（stopReason=length）**也并进这条路** ——
+   * 它原本是补发一句「继续」（`coworkOutputLimitContinuePrompt`，上下文不动、从断点接着
+   * 写），被用户否掉，原话：「我们三次重试要能直接类似人家手动重试的效果懂么？而不是
+   * 直接重新调用，那没有意义」。所以自动那三次发出去的就是这份重试载荷，与手动点重试
+   * 完全同路；撞满三次之后交给 warning 错误条上的同一个「重试」。
    */
-  const handleRetryActiveError = useCallback(() => {
+  const retryActiveErrorOnce = useCallback(async (): Promise<boolean> => {
     // 「没有可重发的上一条消息」时按钮本来就是灰的，这里再挡一道 —— 顺带保证
     // 不会白白把这组错误收起来。
-    if (!activeError?.retryPrompt) return;
+    if (!activeError?.retryPrompt) return false;
     const pending = beginErrorBarResend();
-    if (!pending) return;
+    if (!pending) return false;
     const { pendingError, finishResend } = pending;
     const retrySkillIds = pendingError.retryPayload.skillIds ?? [];
     const retryKitIds = pendingError.retryPayload.kitIds ?? [];
     const retrySkillPrompt = buildSkillRoutingFromSelection(retrySkillIds, retryKitIds);
-    void (async () => {
-      try {
-        const started = await onContinue(
-          pendingError.retryPrompt as string,
-          retrySkillPrompt,
-          pendingError.retryPayload.imageAttachments,
-          // mediaReferences 不在消息 metadata 里，无法还原
-          undefined,
-          pendingError.retryPayload.selectedTextSnippets,
-          pendingError.retryPayload.browserAnnotations,
-          undefined,
-          { skillIds: retrySkillIds, kitIds: retryKitIds },
-        );
-        // 没发出去就把 loading 撤回来，别让它一直转。
-        if (started === false) finishResend();
-      } catch {
+    try {
+      const started = await onContinue(
+        pendingError.retryPrompt as string,
+        retrySkillPrompt,
+        pendingError.retryPayload.imageAttachments,
+        // mediaReferences 不在消息 metadata 里，无法还原
+        undefined,
+        pendingError.retryPayload.selectedTextSnippets,
+        pendingError.retryPayload.browserAnnotations,
+        undefined,
+        { skillIds: retrySkillIds, kitIds: retryKitIds },
+      );
+      // 没发出去就把 loading 撤回来，别让它一直转。
+      if (started === false) {
         finishResend();
+        return false;
       }
-    })();
+      return true;
+    } catch {
+      finishResend();
+      return false;
+    }
   }, [activeError, beginErrorBarResend, buildSkillRoutingFromSelection, onContinue]);
+
+  /**
+   * 错误条上的「重试」按钮：点一下 = 把上一条用户消息原样再发一次（动作本身全在
+   * retryActiveErrorOnce 里，与自动重试共用一个）。
+   */
+  const handleRetryActiveError = useCallback(() => {
+    // 手动点重试 = 这一轮从头再来，**连续自动重试的账也从头数** —— 与用户自己敲一句话
+    // 同一条口径（见 handleSubmitPrompt）。不归零的话，重试后的新回合只要再撞一次输出
+    // 上限，计数还是满的，用户会被直接推到那条 warning 上：自动重试对这条会话再也起不来，
+    // 等于「点完重试，这个功能就废了」。
+    //
+    // ⚠️ 归零只留在这一层，别挪进 retryActiveErrorOnce —— 自动重试走的也是那个函数，
+    // 在里面归零会让计数永远回到 0，变成一次都停不下来的无限自动重跑。
+    setAutoContinueState(previous => ({ sessionId: previous.sessionId, count: 0 }));
+    void retryActiveErrorOnce();
+  }, [retryActiveErrorOnce]);
 
   /**
    * 气泡操作区的「重新发送」：把这一条用户消息**以当前时间**再发一次 —— 重跑这一轮。
@@ -5495,6 +5613,9 @@ if (isAgentBrowserPreviewTabOpen) {
     const resendSkillPrompt = buildSkillRoutingFromSelection(skillIds, kitIds);
     const resendSessionId = currentSession?.id;
     const resendRunId = currentActivity?.runId;
+    // 同上：重跑这一轮 = 连续自动重试的账从头数。这条路在**没有错误**时也能点
+    //（会话正常结束时的「重新发送」），那时计数本来就该是 0，顺手归零没有副作用。
+    setAutoContinueState(previous => ({ sessionId: previous.sessionId, count: 0 }));
     const finishResend = () => {
       dispatch(setStreaming(false));
       if (!resendSessionId) return;
@@ -5560,39 +5681,48 @@ if (isAgentBrowserPreviewTabOpen) {
   }, []);
 
   /**
-   * 输出长度上限的「继续」：在**当前会话**里补发一句「继续」，让模型从中断处接着做。
+   * 「这次回复还没写完」的自动重试 —— 2026-10-19 用户拍板取消那张「继续 / 新建对话」
+   * 卡片之后的落地（判据与理由全在 autoContinueState 的注释里）。
    *
-   * 为什么不复用重试：重试发的是 `retryPrompt`（本轮最初那条用户消息），等于把
-   * 已经跑过的整轮工具调用推倒重来 —— 对「对照通讯录筛人」这类任务就是白跑几十秒。
-   * 继续只补一句话，引擎手里的上下文（上一条 user 消息 + 全部工具结果）原封不动，
-   * 模型接着往下做。
+   * **发出去的东西与手动点重试一模一样**（共用 retryActiveErrorOnce）：用户原话
+   * 「我们三次重试要能直接类似人家手动重试的效果懂么？而不是直接重新调用，那没有意义」
+   * —— 早先那版补发的是一句光秃秃的「继续」（`coworkOutputLimitContinuePrompt`），
+   * 被用户否掉。所以这里不做「补一句话接着写」那一套，直接把上一条 user 消息连同它当时
+   * 带的技能 / 附件 / 选文重发一遍，整轮重跑。
    *
-   * 只带能力选择（skillIds / kitIds），**不带附件**：原消息连同附件仍在会话历史里，
-   * 引擎看得见，重复发一遍只会让这一轮的载荷变重。
+   * 触发面刻意收得很窄：
+   *   - 只认**活的**超限错误（拿 activeError 现算），不认 sticky 粘住的那份 ——
+   *     粘性记录是「压缩并继续之后又失败」的兜底，那时该让用户看见，不该再自动发一轮；
+   *   - 同一个错误消息 id 只发一次（autoContinuedErrorIdsRef）—— 这个 effect 每帧都会
+   *     重算，不设这道闸会把重试连发几十遍。
+   *
+   * 不拿 `isSessionBusy` 当闸：错误条那边专门记过这个坑 —— 终态事件没送到 renderer 时
+   * `isStreaming` 会留着残留位，拿它当条件等于把唯一的出口焊死，用户看到的就是「一直卡死」
+   *（见 CoworkModelErrorNotice 的 retryDisabled 注释）。activeError 非空本身就说明这一轮
+   * 已经落了终态（判据同 resolveActiveCoworkError）。
+   *
+   * 发送失败**不重发**：直接把计数顶到上限，让 warning 条立刻回来 —— 比原地连打三次
+   * 好懂得多，也保证用户永远有一个看得见、点得动的出口。（超限形态既不弹卡片、也不走
+   * 普通错误条那条分支，计数不顶上去的话这一屏上会什么都没有。）
    */
-  const handleContinueAfterOutputLimit = useCallback(async () => {
-    const pending = beginErrorBarResend();
-    if (!pending) return;
-    const { pendingError, finishResend } = pending;
-    const skillIds = pendingError.retryPayload.skillIds ?? [];
-    const kitIds = pendingError.retryPayload.kitIds ?? [];
-    const skillPrompt = buildSkillRoutingFromSelection(skillIds, kitIds);
-    try {
-      const started = await onContinue(
-        i18nService.t('coworkOutputLimitContinuePrompt'),
-        skillPrompt,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        { skillIds, kitIds },
-      );
-      if (started === false) finishResend();
-    } catch {
-      finishResend();
-    }
-  }, [beginErrorBarResend, buildSkillRoutingFromSelection, onContinue]);
+  useEffect(() => {
+    if (!replyTruncatedMode || replyTruncatedFallback) return;
+    const sessionId = currentSession?.id;
+    if (!sessionId || !activeError) return;
+    // 只看活的超限错误：粘住的那份、以及另外两种形态都不走自动这条路。
+    if (resolveOutputLimitPromptMode(activeError) !== 'replyTruncated') return;
+    if (autoContinuedErrorIdsRef.current.has(activeError.messageId)) return;
+    autoContinuedErrorIdsRef.current.add(activeError.messageId);
+    // 计数在**发之前**先加：万一开始那一帧就抛错，也不至于原地无限重试。
+    setAutoContinueState(previous => ({
+      sessionId,
+      count: (previous.sessionId === sessionId ? previous.count : 0) + 1,
+    }));
+    void retryActiveErrorOnce().then(sent => {
+      if (sent) return;
+      setAutoContinueState({ sessionId, count: REPLY_TRUNCATED_AUTO_CONTINUE_LIMIT });
+    });
+  }, [activeError, currentSession?.id, replyTruncatedFallback, replyTruncatedMode, retryActiveErrorOnce]);
 
   /**
    * 上下文写满那张提醒卡片上的「压缩并继续」。
@@ -5845,17 +5975,16 @@ if (isAgentBrowserPreviewTabOpen) {
         return true;
       }
 
-      // 三个形态的处置：写满要先整理再接着做，自动整理失败过的再手动试一次整理
-      //（同一条路），没写完的直接续。
-      if (mode === 'replyTruncated') await handleContinueAfterOutputLimit();
-      else await handleCompactAndContinue();
+      // 能走到这儿的只剩两种形态 —— 写满的先整理再接着做，自动整理失败过的再手动试一次
+      // 整理（同一条路）。`replyTruncated` 不会来：它压根不出卡片（见
+      // outputLimitQuestionPermission），处置在「自动重试」那个 effect 里。
+      await handleCompactAndContinue();
       return true;
     },
     [
       activeError,
       currentSession?.id,
       handleCompactAndContinue,
-      handleContinueAfterOutputLimit,
       handleOutputLimitNewChat,
       outputLimitPromptMode,
       recordOutputLimitResolution,
@@ -5895,6 +6024,9 @@ if (isAgentBrowserPreviewTabOpen) {
       setModelSwitchFailed(false);
       // 用户自己发了新消息 = 这一轮重新开张，超限粘性到此为止（见 stickyOutputLimit）。
       setStickyOutputLimit(null);
+      // 连续自动重试的账也从头数：用户自己插了一句话，就不再是「模型一直撞上限」那条线了
+      //（见 autoContinueState）。
+      setAutoContinueState(previous => ({ sessionId: previous.sessionId, count: 0 }));
       clearScrollToBottomSettleTimers();
       if (navigatingTimerRef.current) {
         clearTimeout(navigatingTimerRef.current);
@@ -7282,6 +7414,21 @@ if (isAgentBrowserPreviewTabOpen) {
           {modelSwitchFailed ? (
             <CoworkModelErrorNotice
               title={i18nService.t('coworkModelSwitchFailed')}
+            />
+          ) : replyTruncatedFallback && activeError ? (
+            /* 「这次回复还没写完」自动重试撞满上限之后的落点（2026-10-19 用户拍板）：
+               不弹 ask_user 卡片，改在这儿报一次。**按钮是重试**，跟刚才自动跑的那三次
+               是同一个动作 —— 自动跑满三次还撞墙，就不替用户再决定了（判据见
+               replyTruncatedFallback）。标题取超限专属文案而不是 activeError.title：
+               后者是引擎那条通用失败模板归类出来的兜底句，说不清「为什么停在这儿」；
+               详情仍用引擎给的那份。 */
+            <CoworkModelErrorNotice
+              title={i18nService.t('coworkReplyTruncatedCardTitle')}
+              detailLine={activeError.detailLine}
+              detailText={activeError.detailText}
+              onRetry={handleRetryActiveError}
+              // 与普通错误条同源：尾部的错误前面没有可重发的 user 消息时才置灰。
+              retryDisabled={!activeError.retryPrompt}
             />
           ) : activeError && !outputLimitPromptMode ? (
             <CoworkModelErrorNotice
