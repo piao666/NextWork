@@ -69,6 +69,10 @@ import {
   writeOutputLimitPromptResolution,
 } from '../../services/outputLimitPromptPreference';
 import { scheduledTaskService } from '../../services/scheduledTask';
+import {
+  markSubagentPanelDismissed,
+  shouldAutoOpenSubagentPanel,
+} from '../../services/subagentAutoOpenPreference';
 import { RootState } from '../../store';
 import {
   selectCoworkConfig,
@@ -2831,6 +2835,40 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     }
   }, [sessionId]);
 
+  /**
+   * 派发子智能体时自动掀开右侧「子智能体」面板（2026-10-19 用户反馈：子任务页面
+   * 入口太深 —— 要么从产物面板的「+」菜单里翻，要么展开工具组点底部那个名字胶囊，
+   * 用户根本找不到）。
+   *
+   * 这里的职责只有「掀面板」；判据（每条会话一个 notBefore 时间戳）收在
+   * shouldAutoOpenSubagentPanel 里。它为什么必须落 localStorage、为什么存的不是
+   * 「已弹过的 run id」，见 subagentAutoOpenPreference.ts 顶部注释。
+   *
+   * 那个判断有副作用（首次见到本会话时会写下基线），所以只能放在 effect 里，不能在
+   * render 里调。面板已经开着就直接返回 —— 用户看得见，不必再 dispatch 一次。
+   *
+   * 用户亲手关掉面板会把 notBefore 推到当下（见 handleCloseArtifactSubagentTab），
+   * 所以关掉之后不会立刻又被掀开；但晚于 notBefore 的新派发 run 照旧会弹。
+   */
+  useEffect(() => {
+    if (!sessionId) return;
+
+    if (!shouldAutoOpenSubagentPanel(sessionId, subagents)) return;
+
+    if (isSubagentPreviewTabOpen) return;
+    setSelectedSubagent(null);
+    setSessionSubagentPreviewTabOpen(true);
+    setSessionActiveSpecialPreviewTab(ArtifactSpecialTab.Subagents);
+    dispatch(activateArtifactSubagentTab({ sessionId }));
+  }, [
+    dispatch,
+    isSubagentPreviewTabOpen,
+    sessionId,
+    setSessionActiveSpecialPreviewTab,
+    setSessionSubagentPreviewTabOpen,
+    subagents,
+  ]);
+
   useEffect(() => {
     const syncBrowserDisplayMode = () => {
       const mode = normalizeBrowserWebAccessConfig(
@@ -3596,6 +3634,8 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
         tabCount: artifactTabsWithArtifacts.length,
       },
     });
+    // 用户亲手关掉 —— 把 notBefore 推到当下，此刻之前的 run 别再自动跳出来。
+    markSubagentPanelDismissed(sessionId);
     setSessionSubagentPreviewTabOpen(false);
     setSelectedSubagent(null);
     if (!sessionId) {
