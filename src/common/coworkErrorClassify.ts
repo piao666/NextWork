@@ -251,6 +251,7 @@ export const CoworkErrorI18nKey = {
   CouldNotProcessPdf: 'coworkErrorCouldNotProcessPdf',
   EngineNotReady: 'coworkErrorEngineNotReady',
   EnterpriseInsufficientBalance: 'coworkErrorEnterpriseInsufficientBalance',
+  EnterpriseInsufficientCredit: 'coworkErrorEnterpriseInsufficientCredit',
   GatewayDisconnected: 'coworkErrorGatewayDisconnected',
   GatewayDraining: 'coworkErrorGatewayDraining',
   ImageAttachmentTooLarge: 'coworkErrorImageAttachmentTooLarge',

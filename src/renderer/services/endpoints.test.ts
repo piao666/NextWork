@@ -3,6 +3,7 @@ import { afterEach, expect, test, vi } from 'vitest';
 import { EnterpriseAuthEndpoint } from '../../shared/auth/enterpriseAuth';
 import { configService } from './config';
 import {
+  getCurrentEnterprisePaymentUrl,
   getEmployeeCascadeUrl,
   getPasswordLoginUrl,
   getPortalCreditsResetActivityUrl,
@@ -24,6 +25,14 @@ const mockTestMode = (testMode: boolean) => {
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
+});
+
+test.each(['test', 'prod'])('enterprise payment configuration uses the login backend in %s', environment => {
+  vi.stubEnv('NEXTWORK_API_ENV', environment);
+  const payment = new URL(getCurrentEnterprisePaymentUrl());
+  expect(payment.origin).toBe(new URL(getSmsLoginUrl()).origin);
+  expect(payment.pathname).toBe('/admin-api/contract/payment/current');
+  expect(payment.search).toBe('');
 });
 
 test.each([

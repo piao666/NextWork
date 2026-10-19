@@ -3,9 +3,11 @@ import { AgentId } from '@shared/agent';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 
+import { selectIsPostpaidEnterpriseAccount, selectShowEnterpriseComputeBalance } from '../features/enterpriseAccount/selectors';
 import { agentService } from '../services/agent';
 import { authService } from '../services/auth';
 import { coworkService } from '../services/cowork';
+import { fetchEnterprisePaymentConfig } from '../services/enterprisePayment';
 import { i18nService } from '../services/i18n';
 import { LogReporterAction, reportYdAnalyzer } from '../services/logReporter';
 import { RootState } from '../store';
@@ -13,7 +15,7 @@ import {
   selectCoworkSessions,
   selectCurrentSessionId,
 } from '../store/selectors/coworkSelectors';
-import { logout as logoutAction, updateUserInfo } from '../store/slices/loginSlice';
+import { logout as logoutAction, updateUserInfo, type UserInfo } from '../store/slices/loginSlice';
 import type { CoworkSessionSummary } from '../types/cowork';
 import { getAgentDisplayNameById } from '../utils/agentDisplay';
 import { isEnterpriseAdminRole } from '../utils/enterpriseRole';
@@ -36,6 +38,7 @@ import SidebarToggleIcon from './icons/SidebarToggleIcon';
 // [网站功能已注释] 联系人侧边栏入口隐藏站点管理
 // import SidebarSitesIcon from './icons/SidebarSitesIcon';
 import TrashIcon from './icons/TrashIcon';
+import PostpaidUserMenu from './PostpaidUserMenu';
 
 interface SidebarProps {
   onShowSettings: () => void;
@@ -164,6 +167,8 @@ const Sidebar: React.FC<SidebarProps> = ({
     && normalizeAgentId(currentAgentId) === AgentId.Main;
   const isEnterpriseLoggedIn = useSelector((state: RootState) => state.login.isLoggedIn);
   const userInfo = useSelector((state: RootState) => state.login.userInfo);
+  const isPostpaid = useSelector(selectIsPostpaidEnterpriseAccount);
+  const showComputeBalance = useSelector(selectShowEnterpriseComputeBalance);
   const isLoggedIn = isPortalLoggedIn || isEnterpriseLoggedIn;
   const dispatch = useDispatch();
   const [isSearchOpen, setIsSearchOpen] = useState(false);
@@ -270,23 +275,23 @@ const Sidebar: React.FC<SidebarProps> = ({
     if (willShow && userInfo?.deptId && userInfo.token && !isRefreshingBalance) {
       setIsRefreshingBalance(true);
       try {
-        const balanceResult = await authService.getEnterpriseBalance(
-          parseInt(userInfo.deptId, 10),
-          userInfo.token,
-        );
-
+        const [balanceResult, paymentConfig] = await Promise.all([
+          authService.getEnterpriseBalance(parseInt(userInfo.deptId, 10), userInfo.token),
+          fetchEnterprisePaymentConfig(userInfo.token),
+        ]);
+        const currentUser = authService.getUserInfo();
+        if (!currentUser
+          || currentUser.token !== userInfo.token
+          || currentUser.id !== userInfo.id
+          || currentUser.deptId !== userInfo.deptId) return;
+        const updates: Partial<UserInfo> = {};
         if (balanceResult.success && balanceResult.balance !== undefined) {
-          const currentUser = authService.getUserInfo();
-          if (!currentUser
-            || currentUser.token !== userInfo.token
-            || currentUser.id !== userInfo.id
-            || currentUser.deptId !== userInfo.deptId) return;
-          const nextUserInfo = {
-            ...currentUser,
-            computeBalance: balanceResult.balance,
-          };
-          dispatch(updateUserInfo({ computeBalance: balanceResult.balance }));
-          authService.saveUserToConfig(nextUserInfo);
+          updates.computeBalance = balanceResult.balance;
+        }
+        if (paymentConfig) updates.paymentConfig = paymentConfig;
+        if (Object.keys(updates).length > 0) {
+          dispatch(updateUserInfo(updates));
+          void authService.saveUserToConfig({ ...currentUser, ...updates });
         }
       } catch (error) {
         console.error('[Sidebar] Failed to refresh enterprise balance:', error);
@@ -309,6 +314,7 @@ const Sidebar: React.FC<SidebarProps> = ({
   }, [dispatch, isLoggingOut]);
 
   const handleRecharge = useCallback(async () => {
+    if (!showComputeBalance) return;
     if (!userInfo?.token) {
       window.dispatchEvent(
         new CustomEvent('app:showToast', { detail: '用户信息不完整，请重新登录' }),
@@ -341,7 +347,7 @@ const Sidebar: React.FC<SidebarProps> = ({
         setIsRecharging(false);
       }, 2000);
     }
-  }, [electronApi, isRecharging, userInfo]);
+  }, [electronApi, isRecharging, showComputeBalance, userInfo]);
 
   useEffect(() => {
     const handleSearch = () => {
@@ -917,7 +923,17 @@ const Sidebar: React.FC<SidebarProps> = ({
                         )}
                       </div>
                     </div>
-                    {showUserMenu && userMenuPosition && (
+                    {showUserMenu && userMenuPosition && isPostpaid && (
+                      <PostpaidUserMenu
+                        ref={userMenuCardRef}
+                        userInfo={userInfo}
+                        logoUrl={logoUrl}
+                        position={userMenuPosition}
+                        isLoggingOut={isLoggingOut}
+                        onLogout={handleLogout}
+                      />
+                    )}
+                    {showUserMenu && userMenuPosition && !isPostpaid && (
                       <div
                         ref={userMenuCardRef}
                         className="fixed z-50 rounded-xl border border-[#E5E5E5] bg-white shadow-xl dark:border-border dark:bg-surface"
@@ -1006,7 +1022,7 @@ const Sidebar: React.FC<SidebarProps> = ({
                           </div>
                         </div>
 
-                        {typeof userInfo.computeBalance === 'number' && (
+                        {showComputeBalance && typeof userInfo.computeBalance === 'number' && (
                           <div
                             className="flex items-center justify-between dark:!bg-[linear-gradient(270deg,#2f3342_0%,#1e232f_100%)]"
                             style={{
@@ -1051,7 +1067,7 @@ const Sidebar: React.FC<SidebarProps> = ({
                         )}
 
                         <div className="flex w-full gap-3">
-                          {isEnterpriseAdminRole(userInfo.roleId) && (
+                          {showComputeBalance && isEnterpriseAdminRole(userInfo.roleId) && (
                             <button
                               type="button"
                               onClick={() => {

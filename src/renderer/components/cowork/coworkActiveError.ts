@@ -338,7 +338,7 @@ const resolveTitleSourceMessage = (group: CoworkMessage[]): CoworkMessage => {
  * 组内**倒序**逐条试（与 hasNamedCause 的 some 同向）：组尾通常是最具体的那条，
  * 与下方 resolveTitleSourceMessage 的口径一致。
  */
-const resolveErrorTitle = (group: CoworkMessage[], scheduledTaskTurn: boolean): string => {
+const resolveErrorTitle = (group: CoworkMessage[], scheduledTaskTurn: boolean, isPostpaid = false): string => {
   if (scheduledTaskTurn) {
     for (let index = group.length - 1; index >= 0; index -= 1) {
       const ownKey = resolveScheduledTaskOwnErrorKey(group[index]);
@@ -359,6 +359,7 @@ const resolveErrorTitle = (group: CoworkMessage[], scheduledTaskTurn: boolean): 
     content: message.content,
     error: typeof message.metadata?.error === 'string' ? message.metadata.error : undefined,
     errorDetail: message.metadata?.errorDetail,
+    isPostpaid,
     localizeUnclassified: true,
   });
   if (friendly.trim()) return friendly.trim();
@@ -779,7 +780,7 @@ export interface CoworkErrorGroupDisplay {
  */
 export const resolveCoworkErrorGroupDisplay = (
   messages: readonly CoworkMessage[],
-  context?: { turnStart?: CoworkMessage | null },
+  context?: { turnStart?: CoworkMessage | null; isPostpaid?: boolean },
 ): CoworkErrorGroupDisplay | null => {
   const group = messages.filter(isCoworkErrorBearingMessage);
   if (group.length === 0) return null;
@@ -787,7 +788,7 @@ export const resolveCoworkErrorGroupDisplay = (
   const turnStart = context?.turnStart
     ?? (fallbackStartIndex >= 0 ? messages[fallbackStartIndex] : null);
   return {
-    title: resolveErrorTitle(group, isScheduledTaskTurnStart(turnStart)),
+    title: resolveErrorTitle(group, isScheduledTaskTurnStart(turnStart), context?.isPostpaid),
     detailSource: resolveTitleSourceMessage(group),
     messageIds: group.map(message => message.id),
   };
@@ -972,7 +973,7 @@ const mergeGroupErrorDetailText = (group: CoworkMessage[]): string | null => {
  */
 export const resolveActiveCoworkError = (
   messages?: CoworkMessage[] | null,
-  context?: { sessionId?: string },
+  context?: { sessionId?: string; isPostpaid?: boolean },
 ): ActiveCoworkError | null => {
   if (!messages?.length) return null;
 
@@ -1023,7 +1024,7 @@ export const resolveActiveCoworkError = (
     const action = resolveErrorAction(errorGroup);
     return {
       messageId: message.id,
-      title: resolveErrorTitle(errorGroup, scheduledTaskTurn),
+      title: resolveErrorTitle(errorGroup, scheduledTaskTurn, context?.isPostpaid),
       detailLine: mergeGroupErrorDetailLine(errorGroup),
       detailText: withRepeatHint(mergeGroupErrorDetailText(errorGroup), messages, action),
       suppressedMessageIds: errorGroup.map(grouped => grouped.id),

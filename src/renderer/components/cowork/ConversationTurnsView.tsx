@@ -21,6 +21,7 @@ import UserMessageItem from './UserMessageItem';
 
 export interface ConversationTurnsViewProps {
   messages: CoworkMessage[];
+  isPostpaid?: boolean;
   isStreaming?: boolean;
   skills?: Skill[];
   marketplaceKits?: MarketplaceKit[];
@@ -50,6 +51,7 @@ const EMPTY_ARTIFACTS: Artifact[] = [];
 
 const ConversationTurnsView: React.FC<ConversationTurnsViewProps> = ({
   messages,
+  isPostpaid = false,
   isStreaming = false,
   skills = EMPTY_SKILLS,
   marketplaceKits = EMPTY_KITS,
@@ -75,6 +77,7 @@ const ConversationTurnsView: React.FC<ConversationTurnsViewProps> = ({
     return (
       <div className={className} data-export-role="assistant-block">
         <AssistantTurnBlock
+          isPostpaid={isPostpaid}
           turn={{
             id: 'streaming-only',
             userMessage: null,
@@ -130,6 +133,7 @@ const ConversationTurnsView: React.FC<ConversationTurnsViewProps> = ({
               <div data-export-role="assistant-block" className={isLastTurn ? 'animate-message-in' : undefined}>
                 <AssistantTurnBlock
                   turn={turn}
+                  isPostpaid={isPostpaid}
                   artifacts={turnArtifacts}
                   resolveLocalFilePath={resolveLocalFilePath}
                   mapDisplayText={mapDisplayText}

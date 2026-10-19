@@ -1,4 +1,6 @@
 import { EnterpriseAuthStorageKey } from '@shared/auth/enterpriseAuth';
+import { EnterprisePaymentMethod } from '@shared/enterpriseAccount/constants';
+import type { EnterprisePaymentConfig } from '@shared/enterpriseAccount/types';
 import { describe, expect, test, vi } from 'vitest';
 
 import type { UserInfo } from '../store/slices/loginSlice';
@@ -16,6 +18,10 @@ function createDependencies() {
     isCurrent: vi.fn(() => true),
     getProfile: vi.fn(async () => ({ success: true, deptId: 216, username: 'employee_216', nickname: 'Employee', enterpriseName: 'Enterprise', apiKey: 'model-api-key', apiUrl: 'https://model.example.test' })),
     getBalance: vi.fn(async () => ({ success: true, balance: 42 })),
+    getPaymentConfig: vi.fn(async (): Promise<EnterprisePaymentConfig | null> => ({
+      paymentMethod: EnterprisePaymentMethod.Prepaid,
+      showComputeBalance: true,
+    })),
     getTokens: vi.fn(async () => values.get(EnterpriseAuthStorageKey.Tokens) as { accessToken?: string } | null),
     set: vi.fn(async (key: string, value: unknown) => { values.set(key, value); }),
     loadModels: vi.fn(async () => true),
@@ -25,6 +31,46 @@ function createDependencies() {
 }
 
 describe('enterprise session completion', () => {
+  test.each([
+    [EnterprisePaymentMethod.Prepaid, true],
+    [EnterprisePaymentMethod.Postpaid, false],
+  ] as const)('persists payment method %s with the authenticated enterprise', async (paymentMethod, showComputeBalance) => {
+    const { dependencies, values } = createDependencies();
+    const paymentConfig = { paymentMethod, showComputeBalance };
+    dependencies.getPaymentConfig.mockResolvedValue(paymentConfig);
+
+    const user = await completeEnterpriseLoginSession({ credentials }, dependencies);
+
+    expect(dependencies.getPaymentConfig).toHaveBeenCalledExactlyOnceWith(credentials.accessToken);
+    expect(user.paymentConfig).toEqual(paymentConfig);
+    expect(user.computeBalance).toBe(42);
+    expect(values.get(EnterpriseAuthStorageKey.UserConfig)).toMatchObject({
+      isLoggedIn: true,
+      userInfo: { deptId: String(credentials.deptId), paymentConfig },
+    });
+  });
+
+  test('keeps the existing login and balance flow when payment configuration is unavailable', async () => {
+    const { dependencies } = createDependencies();
+    dependencies.getPaymentConfig.mockResolvedValue(null);
+    const user = await completeEnterpriseLoginSession({ credentials }, dependencies);
+    expect(user.computeBalance).toBe(42);
+    expect(user.paymentConfig).toBeUndefined();
+    expect(dependencies.connect).toHaveBeenCalledExactlyOnceWith(credentials.accessToken);
+  });
+
+  test('does not persist payment configuration from a cancelled login attempt', async () => {
+    const { dependencies } = createDependencies();
+    dependencies.getPaymentConfig.mockImplementation(async () => {
+      dependencies.isCurrent.mockReturnValue(false);
+      return { paymentMethod: EnterprisePaymentMethod.Postpaid, showComputeBalance: false };
+    });
+    await expect(completeEnterpriseLoginSession({ credentials }, dependencies))
+      .rejects.toMatchObject({ issue: EnterpriseLoginSessionIssue.Cancelled });
+    expect(dependencies.set).not.toHaveBeenCalled();
+    expect(dependencies.connect).not.toHaveBeenCalled();
+  });
+
   test.each([credentials.expiresTime, 1_791_972_000_000, 1_791_972_000])('persists expiry %s unchanged through session completion', async expiresTime => {
     const { dependencies, values } = createDependencies();
     const user = await completeEnterpriseLoginSession({ credentials: { ...credentials, expiresTime } }, dependencies);

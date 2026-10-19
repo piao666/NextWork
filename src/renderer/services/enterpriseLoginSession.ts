@@ -1,4 +1,5 @@
 import { EnterpriseAuthStorageKey, type EnterpriseLoginCredentials, isValidEnterpriseTokenExpiry } from '@shared/auth/enterpriseAuth';
+import type { EnterprisePaymentConfig } from '@shared/enterpriseAccount/types';
 
 import type { EnterpriseIdentity, UserInfo } from '../store/slices/loginSlice';
 import { getEnterpriseRoleDisplayLabel } from '../utils/enterpriseRole';
@@ -45,6 +46,7 @@ interface EnterpriseLoginSessionDependencies {
   isCurrent: () => boolean;
   getProfile: (userId: number, token: string) => Promise<EnterpriseLoginProfile>;
   getBalance: (deptId: number, token: string) => Promise<{ success: boolean; balance?: number }>;
+  getPaymentConfig: (token: string) => Promise<EnterprisePaymentConfig | null>;
   getTokens: () => Promise<{ accessToken?: string } | null>;
   set: (key: string, value: unknown) => Promise<unknown>;
   loadModels: () => Promise<boolean>;
@@ -95,9 +97,13 @@ export async function completeEnterpriseLoginSession(
     refreshToken: credentials.refreshToken,
     expiresTime: credentials.expiresTime,
   };
-  const balance = await dependencies.getBalance(deptId, credentials.accessToken);
+  const [balance, paymentConfig] = await Promise.all([
+    dependencies.getBalance(deptId, credentials.accessToken),
+    dependencies.getPaymentConfig(credentials.accessToken),
+  ]);
   ensureCurrent();
   if (balance.success && balance.balance !== undefined) user.computeBalance = balance.balance;
+  if (paymentConfig) user.paymentConfig = paymentConfig;
 
   let persistenceStarted = false;
   let loadingModels = false;

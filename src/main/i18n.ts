@@ -204,6 +204,7 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // 「请企业管理员充值」，IM 回执与定时任务运行历史也要跟它说同一句 —— 2026-09-26
     // 用户反馈同一个余额不足，运行历史和任务对话页并排看是两句不同的话。
     coworkErrorEnterpriseInsufficientBalance: '当前余额不足，请企业管理员充值后继续使用',
+    coworkErrorEnterpriseInsufficientCredit: '您的企业使用授信额度不足，请联系商务人员',
     // 企业套餐额度耗尽（41606~41608）。缺失这三条时 getEnterpriseQuotaErrorMessage
     // 会把 i18n key 原样透出到对话里，用户看到 coworkErrorEnterprise... 这种裸 key。
     coworkErrorEnterpriseMemberQuotaExhausted:
@@ -769,6 +770,8 @@ browserCredentialApprovalHeader: 'Saved login',
     // page and the IM / scheduled-task surfaces say the same thing.
     coworkErrorEnterpriseInsufficientBalance:
       'Insufficient balance. Ask your enterprise administrator to recharge and try again.',
+    coworkErrorEnterpriseInsufficientCredit:
+      'Your enterprise has insufficient available credits. Please contact your sales representative.',
     // Enterprise plan quota exhaustion (41606~41608). Without these entries
     // getEnterpriseQuotaErrorMessage leaks the raw i18n key into the chat.
     coworkErrorEnterpriseMemberQuotaExhausted:

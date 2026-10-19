@@ -1,5 +1,6 @@
 import { createSlice, PayloadAction } from '@reduxjs/toolkit';
 import type { EnterpriseTokenExpiry } from '@shared/auth/enterpriseAuth';
+import type { EnterprisePaymentConfig } from '@shared/enterpriseAccount/types';
 
 export interface UserInfo {
   id: string;
@@ -19,6 +20,7 @@ export interface UserInfo {
   role?: string;               // 当前角色（如：企业管理、普通角色、财务管理等）
   roleId?: number;             // 当前角色ID（用于权限判断）
   computeBalance?: number;     // 企业算力余额
+  paymentConfig?: EnterprisePaymentConfig;
 }
 
 // 企业身份信息

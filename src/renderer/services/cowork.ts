@@ -33,6 +33,7 @@ import {
   createDirectTypewriter,
   type DirectTypewriter,
 } from '../components/cowork/directTypewriter';
+import { selectIsPostpaidEnterpriseAccount } from '../features/enterpriseAccount/selectors';
 import { store } from '../store';
 import {
   addMessage,
@@ -139,7 +140,11 @@ const classifyError = (error: string): string => {
     ? normalized
     : classifyErrorKey(normalized);
   maybeHandleAuthError(key);
-  return resolveFriendlyCoworkErrorText({ error, localizeUnclassified: true });
+  return resolveFriendlyCoworkErrorText({
+    error,
+    isPostpaid: selectIsPostpaidEnterpriseAccount(store.getState()),
+    localizeUnclassified: true,
+  });
 };
 
 const normalizeErrorText = (text: string): string => text.trim();

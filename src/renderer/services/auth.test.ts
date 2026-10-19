@@ -3,11 +3,15 @@ import {
   AuthSessionChangeReason,
   AuthSessionStatus,
 } from '@shared/auth/constants';
+import { EnterpriseAuthCode } from '@shared/auth/enterpriseAuth';
+import { EnterprisePaymentMethod } from '@shared/enterpriseAccount/constants';
+import type { EnterprisePaymentConfig } from '@shared/enterpriseAccount/types';
 import { ProviderName } from '@shared/providers';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
 import { store } from '../store';
 import { setLoggedIn } from '../store/slices/authSlice';
+import { logout, type UserInfo } from '../store/slices/loginSlice';
 import {
   authService,
   canEnterAppAfterModelSync,
@@ -15,6 +19,86 @@ import {
   mapPricingCatalogTextModelsToServerModels,
   mapPricingCatalogToPublicServerModels,
 } from './auth';
+import { localStore } from './store';
+import { websocketService } from './websocket';
+
+describe('enterprise payment configuration restoration', () => {
+  afterEach(() => {
+    store.dispatch(logout());
+  });
+
+  const restoreEnterprise = async (cached: EnterprisePaymentConfig | undefined, remote: EnterprisePaymentConfig | null) => {
+    const userInfo: UserInfo = {
+      id: '1024',
+      phone: '',
+      deptId: '216',
+      enterpriseId: 216,
+      enterpriseName: 'Enterprise',
+      userName: 'Employee',
+      nickname: 'Employee',
+      role: 'Member',
+      roleId: 1,
+      token: 'restore-token',
+      refreshToken: 'restore-refresh-token',
+      paymentConfig: cached,
+    };
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(localStore, 'getItem').mockResolvedValue({ isLoggedIn: true, userInfo });
+    const persist = vi.spyOn(localStore, 'setItem').mockResolvedValue(undefined);
+    vi.spyOn(websocketService, 'connect').mockImplementation(() => {});
+    vi.spyOn(websocketService, 'disconnect').mockImplementation(() => {});
+    vi.spyOn(authService as unknown as { loadServerModels: () => Promise<boolean> }, 'loadServerModels')
+      .mockResolvedValue(true);
+    vi.spyOn(authService, 'fetchProfileSummary').mockResolvedValue(undefined);
+    vi.spyOn(authService, 'refreshQuota').mockResolvedValue(undefined);
+    vi.spyOn(authService, 'refreshAuthState').mockResolvedValue({ isLoggedIn: true, user: null, quota: null });
+    const fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      data: { code: EnterpriseAuthCode.Success, data: remote },
+    });
+    const subscribe = () => vi.fn();
+    vi.stubGlobal('window', {
+      electron: {
+        api: { fetch },
+        store: { set: vi.fn().mockResolvedValue(undefined) },
+        auth: {
+          onCallback: subscribe,
+          onSessionChanged: subscribe,
+          onLifecycleEvent: subscribe,
+          onQuotaChanged: subscribe,
+        },
+        window: { onStateChanged: subscribe },
+      },
+    });
+    await authService.init();
+    return { fetch, persist };
+  };
+
+  test('loads postpaid configuration for a previously saved session without payment fields', async () => {
+    const paymentConfig = { paymentMethod: EnterprisePaymentMethod.Postpaid, showComputeBalance: false };
+    const { fetch, persist } = await restoreEnterprise(undefined, paymentConfig);
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(store.getState().login.userInfo?.paymentConfig).toEqual(paymentConfig);
+    expect(persist).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+      userInfo: expect.objectContaining({ paymentConfig }),
+    }));
+  });
+
+  test('refreshes a saved postpaid session when the enterprise becomes prepaid', async () => {
+    const paymentConfig = { paymentMethod: EnterprisePaymentMethod.Prepaid, showComputeBalance: true };
+    await restoreEnterprise({ paymentMethod: EnterprisePaymentMethod.Postpaid, showComputeBalance: false }, paymentConfig);
+    expect(store.getState().login.userInfo?.paymentConfig).toEqual(paymentConfig);
+  });
+
+  test('retains known postpaid configuration if the payment service is unavailable', async () => {
+    const paymentConfig = { paymentMethod: EnterprisePaymentMethod.Postpaid, showComputeBalance: false };
+    await restoreEnterprise(paymentConfig, null);
+    expect(store.getState().login.isLoggedIn).toBe(true);
+    expect(store.getState().login.userInfo?.paymentConfig).toEqual(paymentConfig);
+  });
+});
 
 describe('model sync login gate', () => {
   test('allows entering the app only when models were loaded', () => {

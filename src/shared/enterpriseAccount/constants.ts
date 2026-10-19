@@ -6,6 +6,14 @@ export const EnterpriseAccountMode = {
 export type EnterpriseAccountMode =
   typeof EnterpriseAccountMode[keyof typeof EnterpriseAccountMode];
 
+export const EnterprisePaymentMethod = {
+  Prepaid: 0,
+  Postpaid: 1,
+} as const;
+
+export type EnterprisePaymentMethod =
+  typeof EnterprisePaymentMethod[keyof typeof EnterprisePaymentMethod];
+
 export const EnterpriseMemberRole = {
   SuperAdmin: 'super_admin',
   Member: 'member',

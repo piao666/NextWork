@@ -195,12 +195,13 @@ const CommentaryBlock: React.FC<{
   );
 };
 
-const getSystemMessageDisplayContent = (message: CoworkMessage, content: string): string => {
+const getSystemMessageDisplayContent = (message: CoworkMessage, content: string, isPostpaid: boolean): string => {
   const errorText = typeof message.metadata?.error === 'string' ? message.metadata.error : undefined;
   return resolveFriendlyCoworkErrorText({
     content,
     error: errorText,
     errorDetail: message.metadata?.errorDetail,
+    isPostpaid,
     // Only error-bearing messages get the localized fallback. Ordinary system
     // messages (links, notices, English content) keep their text untouched.
     localizeUnclassified: message.metadata?.isError === true || Boolean(errorText?.trim()),
@@ -226,7 +227,7 @@ const isCreditQuotaExhaustedKey = (key: string | null): boolean => (
  * 「积分已用尽，请及时充值」，两处都和产品口径对不上。现在只把「余额不足、
  * 找管理员」这件事说清楚；个人版的自助充值入口在设置/账号菜单里，不靠这条横幅。
  */
-const CreditQuotaExhaustedBanner: React.FC = () => {
+const CreditQuotaExhaustedBanner: React.FC<{ isPostpaid: boolean }> = ({ isPostpaid }) => {
   return (
     <div className="rounded-lg border border-border bg-background px-4 py-3 shadow-sm">
       <div className="flex items-center gap-3">
@@ -235,10 +236,14 @@ const CreditQuotaExhaustedBanner: React.FC = () => {
         </div>
         <div className="min-w-0 flex-1">
           <div className="text-sm font-semibold leading-5 text-foreground">
-            {i18nService.t('coworkCreditQuotaBannerTitle')}
+            {isPostpaid
+              ? resolveFriendlyCoworkErrorText({ content: CoworkErrorI18nKey.QuotaExhausted, isPostpaid })
+              : i18nService.t('coworkCreditQuotaBannerTitle')}
           </div>
           <div className="mt-1 text-xs leading-5 text-secondary">
-            {i18nService.t('coworkCreditQuotaBannerDescription')}
+            {i18nService.t(isPostpaid
+              ? 'coworkEnterpriseCreditBannerDescription'
+              : 'coworkCreditQuotaBannerDescription')}
           </div>
         </div>
       </div>
@@ -507,6 +512,7 @@ const AssistantTurnHeader: React.FC<{
 
 const AssistantTurnBlock: React.FC<{
   turn: ConversationTurn;
+  isPostpaid?: boolean;
   artifacts?: Artifact[];
   resolveLocalFilePath?: (href: string, text: string) => string | null;
   mapDisplayText?: (value: string) => string;
@@ -550,6 +556,7 @@ const AssistantTurnBlock: React.FC<{
   retryingActivity?: boolean;
 }> = ({
   turn,
+  isPostpaid = false,
   artifacts,
   resolveLocalFilePath,
   mapDisplayText,
@@ -615,8 +622,8 @@ const AssistantTurnBlock: React.FC<{
         errorMessages.push(item.message);
       }
     }
-    return resolveCoworkErrorGroupDisplay(errorMessages, { turnStart: turn.userMessage });
-  }, [turn.assistantItems, turn.userMessage]);
+    return resolveCoworkErrorGroupDisplay(errorMessages, { turnStart: turn.userMessage, isPostpaid });
+  }, [isPostpaid, turn.assistantItems, turn.userMessage]);
   // 「这一轮后来又跑成了」时，错误整组连普通系统气泡都不再渲染 —— 否则同一轮里
   // 先欠费失败、账号充值后继续跑出最终回复的定时任务，会同时显示错误卡片和成功
   // 回复，用户看到一轮「既失败又成功」并问「执行过程中为啥还有之前的报错信息？
@@ -896,11 +903,11 @@ const AssistantTurnBlock: React.FC<{
     const normalizedContent = getScheduledReminderDisplayText(rawContent) ?? rawContent;
     const errorKey = getSystemMessageErrorKey(message, normalizedContent);
     if (isCreditQuotaExhaustedKey(errorKey)) {
-      return <CreditQuotaExhaustedBanner />;
+      return <CreditQuotaExhaustedBanner isPostpaid={isPostpaid} />;
     }
     const displayContent = groupError
       ? groupError.title
-      : getSystemMessageDisplayContent(message, normalizedContent);
+      : getSystemMessageDisplayContent(message, normalizedContent, isPostpaid);
     const content = mapDisplayText ? mapDisplayText(displayContent) : displayContent;
     if (!content.trim() && !isContextCompactionMessage(message)) return null;
 

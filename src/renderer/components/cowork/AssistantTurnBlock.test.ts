@@ -2,10 +2,41 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { expect, test } from 'vitest';
 
+import { CoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
 import { i18nService } from '../../services/i18n';
 import type { CoworkMessage } from '../../types/cowork';
 import AssistantTurnBlock, { ActivityIndicator } from './AssistantTurnBlock';
 import type { ConversationTurn } from './messageDisplayUtils';
+
+test.each([
+  CoworkErrorI18nKey.InsufficientBalance,
+  CoworkErrorI18nKey.EnterpriseInsufficientBalance,
+  CoworkErrorI18nKey.EnterpriseInsufficientCredit,
+  CoworkErrorI18nKey.QuotaExhausted,
+  CoworkErrorI18nKey.FreeQuotaExhausted,
+])('postpaid %s preserves the ordinary error markup and only changes the copy', content => {
+  const systemMessage: CoworkMessage = {
+    id: 'payment-error',
+    type: 'system',
+    content,
+    timestamp: 1,
+    metadata: { isError: true },
+  };
+  const turn: ConversationTurn = {
+    id: 'payment-turn',
+    userMessage: null,
+    assistantItems: [{ type: 'system', message: systemMessage }],
+  };
+  const prepaid = renderToStaticMarkup(React.createElement(AssistantTurnBlock, { turn }));
+  const postpaid = renderToStaticMarkup(React.createElement(AssistantTurnBlock, { turn, isPostpaid: true }));
+
+  expect(prepaid).toContain(i18nService.t('coworkErrorEnterpriseInsufficientBalance'));
+  expect(postpaid).toContain('您的企业使用授信额度不足，请联系商务人员');
+  expect(postpaid).not.toContain('充值');
+  expect(postpaid).toBe(prepaid
+    .replace(i18nService.t('coworkErrorEnterpriseInsufficientBalance'), i18nService.t('coworkErrorEnterpriseInsufficientCredit'))
+    .replace(i18nService.t('coworkCreditQuotaBannerDescription'), i18nService.t('coworkEnterpriseCreditBannerDescription')));
+});
 
 test.each(['', '正在分析问题'])('keeps a single deep thinking header when streaming content exists (%j)', (content) => {
   const turn: ConversationTurn = {

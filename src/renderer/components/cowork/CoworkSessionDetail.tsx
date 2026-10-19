@@ -43,6 +43,7 @@ import {
 import type { CoworkSkillPlacement } from '../../../shared/cowork/skillPlacement';
 import { ShareDeploymentCandidateSource } from '../../../shared/shareDeployment/constants';
 import { resolveArtifactAutoPreviewEnabled } from '../../config';
+import { selectIsPostpaidEnterpriseAccount } from '../../features/enterpriseAccount/selectors';
 import { agentService } from '../../services/agent';
 import {
   collectSessionArtifacts,
@@ -1377,6 +1378,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const isWindows = window.electron?.platform === 'win32';
   const currentSession = useSelector(selectCurrentSession);
   const isStreaming = useSelector(selectIsStreaming);
+  const isPostpaid = useSelector(selectIsPostpaidEnterpriseAccount);
   const currentActivity = useSelector(selectCurrentActivity);
   const currentActivityTimeline = useSelector(selectCurrentActivityTimeline);
   // 「需要用户确认」的三类系统交互（提问 / 执行权限 / 计划确认）统一内联在
@@ -5195,14 +5197,14 @@ if (isAgentBrowserPreviewTabOpen) {
     // 2026-09-29 补：sessionId 只喂给「错误条没弹」那条日志（用户要求方便下次报错
     // 回收、快速定位），不参与判断。所以依赖里加上 currentSession?.id —— 它是会话
     // 自身的标识，一个会话内不变，不会引起多余重算。
-    const resolved = resolveActiveCoworkError(messages, { sessionId: currentSession?.id });
+    const resolved = resolveActiveCoworkError(messages, { sessionId: currentSession?.id, isPostpaid });
     if (resolved && resolved.messageId === dismissedErrorMessageId) return null;
     // 已经处理过的超限错误（点过 ❌ 或「新建对话」）不再当活动错误 —— 这是「切换会话
     // 再点回来，卡片不许复活」的判据。与上面那条 dismissedErrorMessageId 分工不同：
     // 那条是本次挂载期的乐观收起（重试失败要回滚），这条是跨会话切换的持久记录。
     if (resolved && resolvedOutputLimitMessageIds.has(resolved.messageId)) return null;
     return resolved;
-  }, [currentSession?.id, dismissedErrorMessageId, messages, resolvedOutputLimitMessageIds]);
+  }, [currentSession?.id, dismissedErrorMessageId, isPostpaid, messages, resolvedOutputLimitMessageIds]);
   // 只要当前这条活动错误是超限形状，就把这次超限记下来 —— 后面同一轮的失败顶上来的
   // 时候，靠这份快照把形态钉回去（判据与理由见 stickyOutputLimit 的说明）。
   // 用**压制后**的 activeError 而不是原始 resolved：用户处置过的超限本来就不该再粘。
@@ -6078,6 +6080,7 @@ if (isAgentBrowserPreviewTabOpen) {
       return (
         <div data-export-role="assistant-block">
           <AssistantTurnBlock
+            isPostpaid={isPostpaid}
             turn={{
               id: 'streaming-only',
               userMessage: null,
@@ -6156,6 +6159,7 @@ if (isAgentBrowserPreviewTabOpen) {
             >
               <AssistantTurnBlock
                 turn={turn}
+                isPostpaid={isPostpaid}
                 artifacts={turnArtifacts}
                 resolveLocalFilePath={resolveLocalFilePath}
                 mapDisplayText={mapDisplayText}

@@ -507,6 +507,11 @@ const translations: Record<LanguageType, Record<string, string>> = {
     authSubscribe: '订阅',
     authCurrentPlan: '当前套餐',
     authLogout: '退出登录',
+    authLoggingOut: '退出中...',
+    enterpriseProfileInfo: '企业信息',
+    enterpriseProfileId: 'ID {id}',
+    enterpriseProfileCopyId: '复制ID',
+    enterpriseProfileCopyIdTooltip: '点击复制ID',
     authLoginRequired: '请先登录后再开始对话。',
     authLoginRequiredBtn: '登录',
     chatLoginExperienceTitlePrefix: '欢迎使用',
@@ -2285,6 +2290,8 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkCreditQuotaBannerTitle: '当前余额不足，请企业管理员充值后继续使用',
     coworkCreditQuotaBannerDescription: '如需继续使用，请联系企业管理员充值。',
     coworkErrorEnterpriseInsufficientBalance: '当前余额不足，请企业管理员充值后继续使用',
+    coworkErrorEnterpriseInsufficientCredit: '您的企业使用授信额度不足，请联系商务人员',
+    coworkEnterpriseCreditBannerDescription: '授信额度恢复后，再重试这条消息即可。',
     coworkErrorImageAttachmentTooLarge: '图片过大，超出当前模型可接收的范围。请压缩图片后再发送。',    coworkErrorInputTooLong: '输入内容过长，超出模型上下文限制，请缩短对话内容后重试。',
     // 会话上下文溢出、自动整理（auto-compaction）也救不回来。判据与现场见
     // common/coworkErrorClassify.ts 的 CoworkErrorI18nKey.ContextOverflow
@@ -4740,6 +4747,11 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     authSubscribe: 'Subscribe',
     authCurrentPlan: 'Current Plan',
     authLogout: 'Log Out',
+    authLoggingOut: 'Logging out...',
+    enterpriseProfileInfo: 'Enterprise information',
+    enterpriseProfileId: 'ID {id}',
+    enterpriseProfileCopyId: 'Copy ID',
+    enterpriseProfileCopyIdTooltip: 'Click to copy ID',
     authLoginRequired: 'Please log in to start a conversation.',
     authLoginRequiredBtn: 'Log In',
     chatLoginExperienceTitlePrefix: 'Welcome to',
@@ -6594,6 +6606,10 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkCreditQuotaBannerDescription: 'Please ask your enterprise administrator to top up to continue.',
     coworkErrorEnterpriseInsufficientBalance:
       'Insufficient balance. Ask your enterprise administrator to recharge and try again.',
+    coworkErrorEnterpriseInsufficientCredit:
+      'Your enterprise has insufficient available credits. Please contact your sales representative.',
+    coworkEnterpriseCreditBannerDescription:
+      'Retry this message once your enterprise credit is available again.',
     coworkErrorImageAttachmentTooLarge:
       'The image is too large for the current model. Compress it and try again.',    coworkErrorInputTooLong:
       'Input too long, exceeding model context limit. Please shorten the conversation and try again.',

@@ -57,6 +57,7 @@ import {
   EnterpriseLoginSessionIssue,
   getMissingEnterpriseUserFields,
 } from './enterpriseLoginSession';
+import { fetchEnterprisePaymentConfig } from './enterprisePayment';
 import { i18nService } from './i18n';
 import { LogReporterAction, reportYdAnalyzer } from './logReporter';
 import { getAuthResponseFailure, requestOwnPasswordUpdate, requestPasswordLogin } from './passwordAuth';
@@ -586,11 +587,21 @@ class AuthService {
           websocketService.connect(userConfig.userInfo.token);
         }
         
-        const canContinueLogin = await this.loadServerModels();
+        const restoreSequence = this.enterpriseLoginSequence;
+        const [canContinueLogin, paymentConfig] = await Promise.all([
+          this.loadServerModels(),
+          fetchEnterprisePaymentConfig(userConfig.userInfo.token!),
+        ]);
+        if (restoreSequence !== this.enterpriseLoginSequence) return;
         if (!canContinueLogin) {
           store.dispatch(setLoggedOut());
           store.dispatch(setAuthLoading(false));
           return;
+        }
+        if (paymentConfig) {
+          userConfig.userInfo = { ...userConfig.userInfo, paymentConfig };
+          await this.saveUserToConfig(userConfig.userInfo);
+          if (restoreSequence !== this.enterpriseLoginSequence) return;
         }
         store.dispatch(loginSuccess(userConfig.userInfo));
         store.dispatch(setAuthLoading(false));
@@ -1373,6 +1384,7 @@ class AuthService {
         enterStage(EnterpriseAuthStage.Balance);
         return this.getEnterpriseBalance(deptId, token);
       },
+      getPaymentConfig: fetchEnterprisePaymentConfig,
       getTokens: () => window.electron.store.get(EnterpriseAuthStorageKey.Tokens),
       set: (key, value) => {
         if (stage === EnterpriseAuthStage.Balance) enterStage(EnterpriseAuthStage.Persistence);

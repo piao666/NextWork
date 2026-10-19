@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 
 import { copyTextToClipboard } from '../../services/clipboard';
 import CopyIcon from '../icons/CopyIcon';
@@ -15,6 +15,9 @@ interface CopyButtonProps {
   /** Accessible label for the button. Falls back to tooltipText. */
   ariaLabel?: string;
   disabled?: boolean;
+  icon?: React.ReactNode;
+  hoverTooltipText?: string;
+  tooltipClassName?: string;
 }
 
 const CopyButton: React.FC<CopyButtonProps> = ({
@@ -24,9 +27,19 @@ const CopyButton: React.FC<CopyButtonProps> = ({
   iconClassName = 'copy-button-icon',
   ariaLabel,
   disabled = false,
+  icon,
+  hoverTooltipText,
+  tooltipClassName = 'copy-tooltip',
 }) => {
   const [isCopied, setIsCopied] = useState(false);
+  const [isHovered, setIsHovered] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
+  const tooltipId = useId();
+  const showTooltip = !disabled && (isCopied || (isHovered && Boolean(hoverTooltipText)));
+
+  useEffect(() => () => {
+    if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+  }, []);
 
   const handleClick = () => {
     if (disabled) return;
@@ -45,13 +58,32 @@ const CopyButton: React.FC<CopyButtonProps> = ({
         onClick={handleClick}
         disabled={disabled}
         aria-label={ariaLabel ?? tooltipText}
+        aria-describedby={showTooltip ? tooltipId : undefined}
+        onMouseEnter={() => {
+          if (hoverTooltipText && !disabled) setIsHovered(true);
+        }}
+        onMouseLeave={() => setIsHovered(false)}
+        onFocus={() => {
+          if (hoverTooltipText && !disabled) setIsHovered(true);
+        }}
+        onBlur={() => setIsHovered(false)}
+        onKeyDown={(event) => {
+          if (event.key === 'Escape') {
+            setIsHovered(false);
+            setIsCopied(false);
+          }
+        }}
         className="inline-flex items-center border-0 bg-transparent p-0"
       >
-        <CopyIcon className={iconClassName} />
+        {icon ?? <CopyIcon className={iconClassName} />}
       </button>
-      {isCopied && (
-        <span className="copy-tooltip absolute bottom-full left-1/2 mb-1 -translate-x-1/2 z-[100] pointer-events-none whitespace-nowrap shadow-sm">
-          {tooltipText}
+      {showTooltip && (
+        <span
+          id={tooltipId}
+          role="tooltip"
+          className={`${tooltipClassName} absolute bottom-full left-1/2 mb-1 -translate-x-1/2 z-[100] pointer-events-none whitespace-nowrap shadow-sm`}
+        >
+          {isCopied ? tooltipText : hoverTooltipText}
         </span>
       )}
     </div>

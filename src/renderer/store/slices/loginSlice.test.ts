@@ -1,8 +1,24 @@
+import { EnterprisePaymentMethod } from '@shared/enterpriseAccount/constants';
 import { describe, expect, test } from 'vitest';
 
 import loginReducer, { clearError, loginFailure, loginSuccess, logout, setLoading, updateUserInfo } from './loginSlice';
 
 describe('enterprise login loading state', () => {
+  test('does not retain postpaid configuration when switching accounts or logging out', () => {
+    const user = {
+      id: '1024',
+      phone: '',
+      deptId: '216',
+      paymentConfig: { paymentMethod: EnterprisePaymentMethod.Postpaid, showComputeBalance: false },
+    };
+    const loggedIn = loginReducer(undefined, loginSuccess(user));
+    const switched = loginReducer(loggedIn, loginSuccess({ id: '2048', phone: '', deptId: '512' }));
+    expect(switched.userInfo?.paymentConfig).toBeUndefined();
+    const loggedOut = loginReducer(loggedIn, logout());
+    expect(loggedOut.userInfo).toBeNull();
+    expect(loginReducer(loggedOut, updateUserInfo({ paymentConfig: user.paymentConfig }))).toEqual(loggedOut);
+  });
+
   test('preserves a backend error when request cleanup finishes', () => {
     const loading = loginReducer(undefined, setLoading(true));
     const failed = loginReducer(loading, loginFailure('登录失败，账号密码不正确'));
