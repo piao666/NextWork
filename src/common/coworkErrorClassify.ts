@@ -326,6 +326,49 @@ export const CoworkErrorI18nKey = {
    * settleCronRunWithoutOutput。
    */
   CronRunNoOutput: 'coworkErrorCronRunNoOutput',
+  /**
+   * 定时任务撞上**上游限流**，CronJobService 的自动重试额度已经用尽。
+   *
+   * 为什么必须单开一条而不是复用 coworkErrorRateLimit（2026-10-19 用户拍板）：
+   * 限流那条文案（「访问流量太密集啦，短暂等待后重试，或者切换其他模型」）说的是
+   * **单次失败**该怎么办；而额度用尽之后，客户端已经把能做的都做完了 —— 再让用户
+   * 「短暂等待后重试」等于让他自己把那 3 次重试从头再撞一遍。所以这一条要说的是
+   * 另一件事：**重试这条路到此为止，请换模型**。
+   *
+   * 用户口径原话：「先自动重试3次，失败再友好提示」，提示要「说清状况 + 建议换模型」。
+   *
+   * ⚠️ 为什么不换模型（与 coworkAutoFailover 那条 auto 链路的区别）：任务里钉的是
+   * 用户**自己选的**模型，换掉它等于替用户改配置 —— 这条纪律在
+   * cronJobService.maybeScheduleRateLimitRetry 的文件注释里有完整说明。所以出口只剩
+   * 「把话说清楚，让用户自己决定换不换」。
+   *
+   * 落点在 openclawRuntimeAdapter 的 surfaceCronRateLimitRetriesExhausted，由
+   * CronJobService 的重试额度用尽分支经 deps.onRateLimitRetriesExhausted 唤起。
+   */
+  CronRateLimitExhausted: 'coworkErrorCronRateLimitExhausted',
+  /**
+   * 引擎拒收了一条**没有 agent 归属**的会话 key。
+   *
+   * 引擎原文（客户机 2026-10-19 16:22:59 逐字）：
+   *   `Multiple agents are configured, but session key "5e7e7ccc-…" has no explicit
+   *    owner. Use an agent-prefixed session key or select an agent explicitly.`
+   *
+   * 为什么会发生：早期会话的 `cowork_sessions.claude_session_id` 里存的是**裸 uuid**
+   * （不带 `agent:` 命名空间，该列是遗留列 —— 全库只有 2 条有值），发送时被当成引擎
+   * sessionKey 原样透传。而客户端一律写 `agents.ownership = "explicit"`（见
+   * openclawConfigSync），引擎对显式归属的配置**不给任何兜底**
+   *（tryResolveRawLegacyDefaultAgentId 命中这个分支直接 return undefined），于是裸 key
+   * 一律抛 AGENT_SELECTION_REQUIRED → 网关 INVALID_REQUEST。
+   *
+   * 后果是整轮在 1s 内失败、且**重试必然复现**（key 每轮都从同一列重建）。发送侧已由
+   * resolveEngineSessionKey 归一（openclawChannelSessionSync），本条规则负责让界面把话
+   * 说清楚、并露出重试入口 —— 在此之前这句话落进兜底档被判成「引擎说不出原因」，错误
+   * 条整条不弹，用户只看到「模型请求失败。可以点「重试」…」却找不到那个按钮
+   *（2026-10-19 用户报障原话：「这块报错提醒重试，结果没显示重试的组件」）。
+   *
+   * 与 ModelUnavailable 分开：那条要用户**换模型**，这条与模型无关，重发就行。
+   */
+  AgentSelectionRequired: 'coworkErrorAgentSelectionRequired',
 } as const;
 
 /**
@@ -351,6 +394,11 @@ export const COWORK_ERROR_UI_LABEL_KEYS: readonly string[] = [
   'coworkErrorModelSourceNextWorkPlan',
   'coworkErrorTechnicalDetails',
   'coworkErrorRepeatedFailureHint',
+  // 2026-10-19：定时任务错误条上的**动作按钮**文案（CoworkSessionDetail 的
+  // 「重新运行该任务」），由调用方传入 —— 见 CoworkModelErrorNotice 的
+  // 「文案由调用方给，组件不判会话类型」。它是动作标签、不是原因文案，进枚举
+  // 会被渲染侧的前缀比对命中兜底文案，所以登记在这里而非枚举。
+  'coworkErrorRerunScheduledTask',
 ];
 
 export function isCoworkErrorI18nKey(value: string): value is string {
@@ -374,9 +422,21 @@ const LOBSTERAI_QUOTA_EXHAUSTED_PATTERN =
  * 2026-09-26 客户机实证：NewAPI 对令牌额度用尽的返回是
  * `HTTP 403: 用户额度不足, 剩余额度: ¥0.000000` —— 窄 pattern 一个词都不认，代理层因此
  * 从不记证据，下游只能盲信引擎给的 `failoverReason: "auth"`，把欠费说成登录过期。
+ *
+ * ⚠️ 2026-10-19：`quota` 这一支**收窄到必须带 `user`**（`insufficient_user_quota` /
+ * `insufficient user quota`），裸 `insufficient_quota` 不再算欠费。它是 **OpenAI 的
+ * HTTP 429 错误类型**（`error.type = insufficient_quota`，正文就是那句 `You exceeded
+ * your current quota, please check your plan and billing details`），说的是「上游渠道
+ * 这一档的请求额度超了」，**不是「你的账户没钱」**。原先 `(?:user[_ ])?` 把 `user`
+ * 写成可选，于是这条 429 被判成持续性欠费：对话侧说成「请企业管理员充值」（现场账号
+ * 余额 34,166.53，后端也确认这条就该按 429 处理），定时任务侧还会被
+ * isScheduledTaskModelUnavailableError 的「欠费优先」闸拦下，自动换模型整条路失效 ——
+ * 用户实测手动指定模型就能跑通，正说明换模型这条路本来是通的。
+ * `balance` / `credits` 两支保持原样，那才是真欠费口径（`insufficient_balance`、
+ * `insufficient credits`）。
  */
 const QUOTA_INSUFFICIENT_EVIDENCE_PATTERN =
-  /(?:用户|账户|账号|企业)?(?:余额|额度|积分|配额)\s*(?:不足|已用尽|已耗尽)|insufficient[_ ]?(?:user[_ ])?(?:quota|balance|credits?)|(?:令牌|密钥|token|key)[^\n]{0,12}(?:额度|quota)[^\n]{0,12}(?:用尽|耗尽|不足)/i;
+  /(?:用户|账户|账号|企业)?(?:余额|额度|积分|配额)\s*(?:不足|已用尽|已耗尽)|insufficient[_ ]?(?:user[_ ])?(?:balance|credits?)|insufficient[_ ]?user[_ ]quota|(?:令牌|密钥|token|key)[^\n]{0,12}(?:额度|quota)[^\n]{0,12}(?:用尽|耗尽|不足)/i;
 
 const MODEL_CAPACITY_OVERLOAD_PATTERN =
   /overloaded_error|\boverloaded\b|(?:selected\s+)?model\s+(?:is\s+)?at capacity|system capacity(?: limits?)?|(?:service|model).*(?:high demand|high load)|服务过载|当前负载过高|系统容量(?:不足|限制)?/i;
@@ -465,6 +525,26 @@ const ERROR_RULES: Array<[RegExp, string]> = [
     /temporarily\s+disabled\s+after\s+a\s+provider\s+(?:auth\/billing|billing\/auth)\s+failure|switch\s+to\s+a\s+different\s+auth\s+profile/i,
     CoworkErrorI18nKey.ProviderCooldown,
   ],
+  // 引擎拒收「没有 agent 归属的会话 key」—— 多 agent 机器上那些还是裸 uuid 的老会话。
+  //
+  // 现场（客户机 2026-10-19 16:22:59 网关逐字）：
+  //   `Multiple agents are configured, but session key "5e7e7ccc-…" has no explicit
+  //    owner. Use an agent-prefixed session key or select an agent explicitly.`
+  //
+  // 这是一类**容易不显眼**的错误：客户端一律把 agents.ownership 写成 "explicit"，
+  // 而引擎对显式归属的配置不给 sessionKey 任何兜底，于是任何不带 agent 命名空间的
+  // key 都会撞上它。发送侧已在 resolveEngineSessionKey 归一形态（见
+  // openclawChannelSessionSync），这里只负责让界面认得出这句话 —— 认不出它就落进
+  // 兜底档被判成「引擎说不出原因」，错误条整条不弹，用户看到「可以点「重试」」却
+  // 找不到按钮（2026-10-19 用户报障原话：「这块报错提醒重试，结果没显示重试的组件」）。
+  //
+  // 判据取特征词组而非整句：`no explicit owner` 与 `agent-prefixed session key` 是这条
+  // 错误的固定措辞，普通对话（用户输入、模型回复）不会出现，不存在抢答风险。句中的
+  // `session key` 也不会命中上面那条 API_KEY_PATTERN（它只认 api key）。
+  [
+    /no\s+explicit\s+owner|agent-prefixed\s+session\s+key|select\s+an\s+agent\s+explicitly/i,
+    CoworkErrorI18nKey.AgentSelectionRequired,
+  ],
   // OAuth / token refresh failures. Must precede generic auth handling.
   [new RegExp(`oauth.*(invalid|expired|failed|error|scope|token|callback|authorization|not completed)|auth[_ ]refresh|refresh[_ ]timeout|callback[_ ](timeout|validation)|${OAUTH_TOKEN_PATTERN}.*(expired|invalid)|invalid.*${OAUTH_TOKEN_PATTERN}|\\btoken\\b(?:\\s+has)?\\s+expired|\\binvalid\\s+token\\b|authorization method`, 'i'), CoworkErrorI18nKey.OAuthInvalid],
   // 欠费优先于「权限」与「限流」（2026-09-27）。`forbidden` / `access denied` 这类
@@ -514,11 +594,47 @@ const ERROR_RULES: Array<[RegExp, string]> = [
   // 于是**引擎已经判成限流**的错误在这里被降级成「模型请求失败。可以点「重试」…」：
   // 用户被支去重试，而 TPM 超限时立刻重试必然撞回同一堵墙（正确动作是等一会儿或换模型）。
   //
-  // 只搬引擎表里**与欠费无歧义**的三条。`exceeded your current quota` /
-  // `quota exceeded` / `usage limit` 与中文「额度不足」那几条刻意不搬 ——
-  // 它们必须先落上面的 billing 规则，搬过来会把欠费抢答成限流
-  // （见 QUOTA_INSUFFICIENT_EVIDENCE_PATTERN 上方那段注释）。
+  // 只搬引擎表里**与欠费无歧义**的三条。`quota exceeded` / `usage limit` 与中文
+  // 「额度不足」那几条刻意不搬 —— 它们必须先落下面的 billing 规则，搬过来会把欠费
+  // 抢答成限流（见 QUOTA_INSUFFICIENT_EVIDENCE_PATTERN 上方那段注释）。
+  //（`exceeded your current quota` 原先也在这条不搬的名单里，2026-10-19 已按下面
+  //  那条更窄的规则单独认领 —— 它**不是**欠费口径，是 OpenAI 的 429，理由见那里。）
   [/\b429\b|rate[_ ]limit|too many requests|RESOURCE_EXHAUSTED|\btpm\b|tokens per minute|tokens per day/i, CoworkErrorI18nKey.RateLimit],
+  // OpenAI 系「请求额度超限」（HTTP 429）的两句固定文案 + 它的错误类型名：
+  //   `You exceeded your current quota, please check your plan and billing details.`
+  //   `error.type = "insufficient_quota"`
+  //
+  // **必须排在下面 billing 规则之前。** 这句里没有 `429`、没有 `rate limit`、也没有
+  // `insufficient balance` 那种欠费措辞，本表上面所有规则一个都认不出它；而它带着
+  // `check your plan and billing details`，那个**裸词 `billing`** 会让下面那条宽规则
+  // 抢答成 InsufficientBalance。这是裸词 `billing` 咬的**第二个人** —— 第一个人是引擎
+  // 的 `auth/billing failure`（见 ProviderCooldown 的注释，2026-10-10 诊断包 c4de398a）；
+  // 那颗地雷的注释当时就预警过「别指望靠收窄 `billing` 解决」，这次栽的是另一个方向上
+  // 没人接住的措辞。
+  //
+  // 2026-10-19 用户现场（auto 模式跑 kimi-k2.5）：界面报「当前余额不足，请企业管理员
+  // 充值后继续使用」，而同屏的调试面板里 `status_code=429`、企业算力余额 34,166.53。
+  // 两句话只能有一句是真的，余额那句是假的 —— 后端也确认这条就该按 429 处理
+  // （用户原话：「429 兜错了，后端说这块就是 429 报错」）。
+  //
+  // 归限流而不是余额，三条理由：
+  //  - 平台链路上这是**上游渠道**的额度拒绝（NewAPI 把渠道侧的 429 透传下来），用户
+  //    自己的余额充足，「请管理员充值」是事实性错误，而且充值也解决不了；
+  //  - 引擎**其实已经判成限流**：它给这句拼的 `⚠ ` 前缀就是 rate-limit user-copy 的
+  //    标记（extractProviderRateLimitMessage），本表再把它翻回欠费，等于推翻引擎的判断
+  //    —— 与上面 TPM 那条是同一个坑（2026-10-09 反馈包 0c866609）；
+  //  - 归进限流，`isProviderRateLimitText` 才认得出它，auto 模式的自动换模型
+  //    （coworkAutoFailover）才会生效 —— 用户「手动指定模型后正常运行」正说明换模型这条
+  //    路是通的，只是被「余额不足」这个错判堵死了。这与 2026-10-12
+  //    InsufficientBalanceForModelCost 那次「自动换模型整条路失效」是同一个病灶
+  //    （测试原话：「你第一次咋没切换呢」）。定时任务侧同样受益：这条现在归
+  //    isScheduledTaskRateLimitError，从「整轮躺平等下个调度周期」变成 5 分钟后重跑。
+  //
+  // 刻意**不认** `quota exceeded` 与中文「额度不足」：那两条是 NewAPI / 上游自回真欠费
+  // 的口径（`403 用户额度不足, 剩余额度: ¥0.000000`），仍要落下面的 billing 规则。也别把
+  // 这条放宽成认 `quota` 这个词 —— 一放宽就会把真欠费抢成限流，正是
+  // insufficient-balance-vs-model-unavailable-0927 踩过的坑。
+  [/exceeded your current quota|check your plan and billing details|insufficient[_ ]quota/i, CoworkErrorI18nKey.RateLimit],
   // Billing: DeepSeek 402, OpenAI, OpenRouter, Qwen, StepFun, 企业AI工作台 pre-deduction
   //
   // ⚠️ 这条里的**裸词 `billing`** 咬过一次人（2026-10-10 诊断包 c4de398a）：引擎的
@@ -533,7 +649,10 @@ const ERROR_RULES: Array<[RegExp, string]> = [
   // （含裸词 `预扣费` / `额度失败`）之前判，否则这类错误会被它抢答成
   // InsufficientBalance —— 余额为 0 / 极小、金额缺失的那几种本来就该归 billing，所以
   // 那条规则原样留着，两道判据并存。
-  [/\b403\b.*(insufficient|balance|quota|credits|Arrearage|billing)|insufficient.*(balance|quota|credits)|billing|quota[_ ]exceeded|Arrearage|account.*not.*in.*good.*standing|(?:余额|额度)不足|用户额度不足|预扣费|额度失败|\b402\b/i, CoworkErrorI18nKey.InsufficientBalance],
+  // 2026-10-19：`insufficient.*(balance|quota|credits)` 收窄成 `.*(balance|credits)`
+  // 加显式的 `insufficient[_ ]?user[_ ]quota` —— 裸 `insufficient_quota` 是 OpenAI 的
+  // 429 错误类型，已由上面那条限流规则认领，别在这里把它抢回来（理由见那条）。
+  [/\b403\b.*(insufficient|balance|quota|credits|Arrearage|billing)|insufficient.*(balance|credits)|insufficient[_ ]?user[_ ]quota|billing|quota[_ ]exceeded|Arrearage|account.*not.*in.*good.*standing|(?:余额|额度)不足|用户额度不足|预扣费|额度失败|\b402\b/i, CoworkErrorI18nKey.InsufficientBalance],
   // Image input failures: provider-specific per-image limits and attachment rejections.
   [/attachment.*image.*exceeds size limit|image exceeds size limit|image attachment .* exceeds the .* limit|single image.*too large|图片.*超过.*限制/i, 'coworkErrorImageAttachmentTooLarge'],
   // Oversized Cowork/OpenClaw gateway message payloads.

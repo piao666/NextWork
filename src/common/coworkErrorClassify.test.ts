@@ -222,8 +222,26 @@ test('billing: DeepSeek insufficient_balance', () => {
   expect(classifyError('insufficient_balance: Your account does not have enough balance')).toBe('coworkErrorInsufficientBalance');
 });
 
-test('billing: OpenAI insufficient_quota', () => {
-  expect(classifyError('You exceeded your current quota, please check your plan and billing details. insufficient_quota')).toBe('coworkErrorInsufficientBalance');
+// 2026-10-19 翻案：这两句原先登记成欠费，后端口径是「这块就是 429」。裸
+// `insufficient_quota` 是 OpenAI 的 HTTP 429 错误类型，说的是上游渠道这一档的请求
+// 额度超了，不是用户账户没钱 —— 现场账号余额 34,166.53，界面却说「请管理员充值」。
+// 详见 coworkErrorClassify 里那条 OpenAI 429 规则的注释。
+test('rate: OpenAI insufficient_quota is a 429, not a balance problem', () => {
+  expect(classifyError(
+    'You exceeded your current quota, please check your plan and billing details. insufficient_quota',
+  )).toBe('coworkErrorRateLimit');
+  expect(classifyError(
+    '⚠ You exceeded your current quota, please check your plan and billing details. '
+      + 'For details, see: https://example.com/docs/errors',
+  )).toBe('coworkErrorRateLimit');
+  expect(classifyError('insufficient_quota')).toBe('coworkErrorRateLimit');
+  // 反证：真欠费的口径一个都不许被这条抢走。
+  expect(classifyError('insufficient_user_quota')).toBe('coworkErrorInsufficientBalance');
+  expect(classifyError('用户额度不足, 剩余额度: ¥0.000000')).toBe('coworkErrorInsufficientBalance');
+  expect(classifyError('insufficient balance')).toBe('coworkErrorInsufficientBalance');
+  // 定时任务侧同一条证据源：429 不再是欠费证据，才放得过「自动换模型」那道闸。
+  expect(isLobsterAIQuotaExhaustedError('insufficient_quota')).toBe(false);
+  expect(isLobsterAIQuotaExhaustedError('insufficient_user_quota')).toBe(true);
 });
 
 test('billing: LobsterAI free quota exhausted', () => {
@@ -759,4 +777,37 @@ test('一致性：两份 i18n 表里每个 coworkError* key 都在枚举或 UI �
     const unregistered = keysIn(relative).filter(key => !allowed.has(key)).sort();
     expect(unregistered, `${relative} 里这些 coworkError* key 既不在枚举、也不在 UI 标签白名单里`).toEqual([]);
   }
+});
+
+// ==================== 引擎拒收「无 agent 归属的会话 key」 ====================
+
+/**
+ * 2026-10-19 客户报障（会话「销售实战讲堂 双周分享会预告」，16:22:59 网关逐字）。
+ *
+ * 老会话的 `claude_session_id` 里是裸 uuid（无 `agent:` 命名空间），多 agent 机器上
+ * 引擎一律拒收。这句话原先 ERROR_RULES 里一条规则都认不出 → 落进兜底档 → 渲染侧判
+ * 「引擎说不出原因」→ 错误条整条不弹，用户看到「可以点「重试」」却找不到那个按钮。
+ */
+const AGENT_SELECTION_ENGINE_COPY =
+  'Multiple agents are configured, but session key "5e7e7ccc-e7d9-4b43-a607-8a87aed271ef" '
+  + 'has no explicit owner. Use an agent-prefixed session key or select an agent explicitly.';
+
+test('会话 key：引擎原句 → AgentSelectionRequired', () => {
+  expect(classifyErrorKey(AGENT_SELECTION_ENGINE_COPY)).toBe(CoworkErrorI18nKey.AgentSelectionRequired);
+});
+
+test('会话 key：引擎改措辞也认得出（两个特征词组各认一头）', () => {
+  expect(classifyErrorKey('Session key "abc" has no explicit owner.'))
+    .toBe(CoworkErrorI18nKey.AgentSelectionRequired);
+  expect(classifyErrorKey('Use an agent-prefixed session key, or select an agent explicitly.'))
+    .toBe(CoworkErrorI18nKey.AgentSelectionRequired);
+});
+
+test('会话 key：不误伤带 key 字样的其它错误，也不抢答模型族', () => {
+  // `session key` 不能被 API_KEY_PATTERN 吃掉（它只认 api key / apikey）。
+  expect(classifyErrorKey('Incorrect API key provided: sk-xxx')).toBe(CoworkErrorI18nKey.AuthInvalid);
+  // 规则只认「没有明确归属」这件事，别把普通的 session key 字样也收进来。
+  expect(classifyErrorKey('Session key rotation is required for this agent')).toBeNull();
+  expect(classifyErrorKey('model not allowed: lobsterai-server/deepseek-v4-pro'))
+    .toBe(CoworkErrorI18nKey.ModelUnavailable);
 });

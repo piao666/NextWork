@@ -170,7 +170,10 @@ const COWORK_ERROR_DETAIL_VALUE_ZH: Record<string, string> = {
   api_error: '服务端错误',
   overloaded_error: '服务过载',
   context_length_exceeded: '上下文超长',
-  insufficient_quota: '额度不足',
+  // OpenAI 的 `insufficient_quota` 是 **HTTP 429**（上游渠道这一档的请求额度超了），
+  // 不是账户没钱 —— 别跟着字面译成「额度不足」，那会和主文案（限流）说两句话。
+  // 2026-10-19 翻案，详见 coworkErrorClassify 里那条 OpenAI 429 规则的注释。
+  insufficient_quota: '请求额度超限',
   // failoverReason / providerRuntimeFailureKind
   timeout: '超时',
   'rate-limit': '触发频率限制',
@@ -202,7 +205,8 @@ const COWORK_ERROR_DETAIL_TEXT_ZH: Array<[RegExp, string]> = [
   [/\btoo many requests\b/gi, '请求过于频繁'],
   [/\bcontext length exceeded\b/gi, '上下文超长'],
   [/\bmaximum context length\b/gi, '上下文长度上限'],
-  [/\binsufficient quota\b/gi, '额度不足'],
+  // 同 COWORK_ERROR_DETAIL_VALUE_ZH 的 insufficient_quota：这是 429 语义，不是欠费。
+  [/\binsufficient quota\b/gi, '请求额度超限'],
   [/\bquota exceeded\b/gi, '额度已用尽'],
   [/\binvalid api key\b/gi, 'API 密钥无效'],
   [/\bunauthorized\b/gi, '未授权'],

@@ -15,6 +15,22 @@ test('prefers upstream 429 detail over stale insufficient balance copy', () => {
   })).toBe('访问流量太密集啦，短暂等待后重试，或者切换其他模型');
 });
 
+// 2026-10-19 现场（auto 模式跑 kimi-k2.5）：content 与文案都已经是「余额不足」，但
+// errorDetail 里带着上游原文，**而 httpCode 是缺失的**（引擎没落这个字段）。
+// 上面那条 429 测试靠 httpCode==='429' 兜住，这条走的是纯文本通路 —— 上游那句
+// `You exceeded your current quota, please check your plan and billing details` 必须
+// 自己能被判成限流，否则 hasBalanceEvidence 的「没有 httpCode 就算余额证据」分支会
+// 抢先 return，把一条 429 说成「请企业管理员充值」（现场企业算力余额 34,166.53）。
+test('recovers the upstream 429 from the raw text even when httpCode is missing', () => {
+  expect(resolveFriendlyCoworkErrorText({
+    content: 'coworkErrorInsufficientBalance',
+    error: '当前余额不足，请企业管理员充值后继续使用',
+    errorDetail: {
+      rawErrorMessage: '⚠ You exceeded your current quota, please check your plan and billing details.',
+    },
+  })).toBe(i18nService.t('coworkErrorRateLimit'));
+});
+
 test('keeps genuine insufficient balance copy when no rate-limit evidence exists', () => {
   expect(resolveFriendlyCoworkErrorText({
     content: 'coworkErrorInsufficientBalance',
