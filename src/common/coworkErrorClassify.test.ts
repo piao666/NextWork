@@ -710,6 +710,22 @@ test('llm request failed: a named timeout still wins over the generic family', (
   expect(classifyError('LLM request timed out.')).toBe('coworkErrorModelResponseTimeout');
 });
 
+// 2026-10-19 现场（job 8ad028c5「每日发送英语口语对话」）：任务已跑完、正文 2791 字符
+// 完整落库，只有「投递到钉钉」失败 —— 引擎 cron 终态带的是
+// `Unsupported channel: dingtalk-connector`。这句原文在表里一个词都认不出，原先落到
+// 兜底 ModelRequestFailed，错误条于是对用户说「模型请求失败」。判据取特征串
+// `unsupported channel:` + 渠道名，别放宽成裸 `unsupported channel`。
+test('cron delivery: an unregistered target channel is not a model request failure', () => {
+  expect(classifyError('Unsupported channel: dingtalk-connector')).toBe(
+    'coworkErrorCronDeliveryTargetUnavailable',
+  );
+  expect(classifyError('Unsupported channel: openclaw-weixin')).toBe(
+    'coworkErrorCronDeliveryTargetUnavailable',
+  );
+  // 不带渠道名的残缺串不该被这条吃掉（留给兜底）。
+  expect(classifyError('Unsupported channel')).not.toBe('coworkErrorCronDeliveryTargetUnavailable');
+});
+
 // ==================== Unrecognized errors (passthrough) ====================
 
 test('unknown: returns original error string', () => {

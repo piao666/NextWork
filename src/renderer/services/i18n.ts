@@ -2333,6 +2333,10 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     // 别顺手把「自动重试」这半句改没。
     coworkErrorRuntimeReloaded: '刚更新了配置或插件，AI 引擎重启了一下，这一轮被中断。稍后会自动重试，无需操作。',
     coworkErrorCronRunInterruptedByRestart: '应用重启导致这次任务被中断，没有产生结果。重新运行一次即可。',
+    // 投递阶段的目标渠道没启用：任务**已经跑完、正文也落进会话了**，只有「发到渠道」
+    // 这一步失败（引擎原文 `Unsupported channel: dingtalk-connector`，2026-10-19 现场）。
+    // 与 main 侧同句，改一处必须改另一处。
+    coworkErrorCronDeliveryTargetUnavailable: '本次任务已执行完成，结果未能发送到目标渠道（该渠道未启用或未配置）。模型和网络均正常，请在渠道设置中启用该渠道。',
     // 操作者把任务停用/暂停，正在跑的那一轮被引擎中止。2026-10-12 起这条会落进
     // 会话并点亮错误条（此前是静默结算，用户拍板收回；见 openclawRuntimeAdapter
     // 的 markCronSessionFinished）。文案与定时任务详情页 / 运行历史一字不差
@@ -6639,6 +6643,9 @@ coworkOpenClawError: 'NextWork 引擎网关启动失败。',
     coworkErrorRuntimeReloaded:
       'The AI engine restarted after a configuration or plugin update, so this run was interrupted. It will retry automatically — no action needed.',
     coworkErrorCronRunInterruptedByRestart: 'The app restarted while this task was running, so it was interrupted and produced no result. Just run it again.',
+    // Delivery-stage channel unavailable: the task DID run to completion and its reply
+    // is already in the conversation — only "send it to the channel" failed.
+    coworkErrorCronDeliveryTargetUnavailable: 'This task ran to completion, but its result could not be delivered to the target channel (it is disabled or not configured). The model and network are fine — enable the channel in channel settings.',
     // Settled as a normal failure since 2026-10-12 (it used to be settled
     // silently, which left the conversation with no trace at all). Same wording
     // as the scheduled-task detail page / run history

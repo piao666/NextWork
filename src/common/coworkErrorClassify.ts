@@ -184,6 +184,33 @@ export const CoworkErrorI18nKey = {
    */
   CronRunCancelledByOperator: 'coworkErrorCronRunCancelledByOperator',
   /**
+   * 定时任务**已经跑完并产出了正文**，只有最后一步「把结果投递到目标渠道」失败。
+   * 引擎原文固定形如 `Unsupported channel: <channelId>`
+   * （openclaw/src/infra/outbound/targets.ts 的 onMissingPlugin 与末尾兜底两个出口），
+   * 2026-10-19 现场是 `Unsupported channel: dingtalk-connector`。
+   *
+   * 为什么必须单独立一条：这句话里没有任何 ERROR_RULES 认得的词（`unsupported` /
+   * `channel` 全表都不存在），整条落到兜底 ModelRequestFailed → 用户读到「模型请求
+   * 失败。可以点『重试』把这条消息再发一次」。可**模型和网络全部正常，正文也已经
+   * 落进会话了** —— 用户看到的正是「任务明明跑完了，为什么还报错」。
+   * 「重试」这个动作更没有对象：错误条那个重试走的是普通对话轮（continueSession），
+   * 没有 job 上下文，引擎不会照 `delivery` 再投一次（同 CronRunDisabledByOperator
+   * 附近对重试语义的说明）。
+   *
+   * 现场（2026-10-19 19:22 job 8ad028c5「每日发送英语口语对话」）：任务配着投递给
+   * 钉钉（`delivery.mode=announce` + `channel=dingtalk-connector`），而该渠道插件当时
+   * 没被启用（openclawConfigSync 按 im_config 里的实例开关写
+   * `plugins.entries["dingtalk-connector"].enabled`）→ `resolveOutboundTarget` 拿不到
+   * 已注册的 channel plugin → 抛这句。同一批还有 job 27822e75（科技早报）同因失败；
+   * 三个 `delivery.mode=none` 的任务全部 `not-requested` 正常，判据是「有没有配投递」。
+   *
+   * ⚠️ 这条只治「文案说不清」。**治本在引擎侧**：投递失败不该把已经产出正文的 run
+   * 标成 error —— run 与 delivery 是两件事（delivery-dispatch 的 failDeliveryTarget
+   * 返回 `status:"error"`，才是错误条盖在一条完整成功回复下面的原因）。引擎代码本仓
+   * 此轮不动。
+   */
+  CronDeliveryTargetUnavailable: 'coworkErrorCronDeliveryTargetUnavailable',
+  /**
    * 定时任务**这一轮压根没跑**：引擎在发起模型调用之前，先探活本地模型代理
    * （`http://127.0.0.1:47880/v1/models`，超时 2.5 秒），探不通就放弃这一轮。
    *
@@ -346,6 +373,35 @@ export const CoworkErrorI18nKey = {
    * CronJobService 的重试额度用尽分支经 deps.onRateLimitRetriesExhausted 唤起。
    */
   CronRateLimitExhausted: 'coworkErrorCronRateLimitExhausted',
+  /**
+   * cron 无人值守 run **正常地什么都没说**（模型回了 NO_REPLY），会话里需要留一句说明。
+   *
+   * ⚠️ 这**不是错误**，是成功的一种形态 —— 与上面 CronRunNoOutput 那条的分界正在这里：
+   * 那条是「跑完了但该有产出却没有」，让用户重跑；这条是「这一轮本来就没有要交付的
+   * 东西」，重跑多少次都是同一个结果，所以文案**不能**出现「重新运行」。
+   *
+   * 为什么需要它（2026-10-16 客户机诊断包 `…-6bb38eed-20261016-181738.zip`，会话
+   * 「[定时] 1」，job 11cdc30b，任务提示词是「你好」「hi」这类没有交付物的词）：
+   *   1. 定时任务的无人值守前言明确允许「没有需要做的事，就只回复 NO_REPLY」；
+   *   2. 模型照做（该包 6 条思考的尾巴全是 `So reply NO_REPLY.`）；
+   *   3. 引擎的 silent-reply cleanup 把这一轮从 transcript 里抹掉 —— `chat.final` 不带
+   *      正文，`chat.history` 也只剩 user 一条；
+   *   4. 客户端按会话键认出这是无人值守 run，判成**静默完成**（openclawRuntimeAdapter
+   *      `isUnattendedCronRunSessionKey` 那条出口，日志逐字
+   *      `treated an empty unattended cron run as a silent completion`，那个包里 9 条，
+   *      其中本会话独占 6 条 —— 同一出口在同一台机器上反复被走到，不是孤例）。
+   *
+   * 走完这条链，界面上剩下的只有绿勾「已完成 · 4s」和一个空的正文区 —— 与**真失败**
+   * 在现场长得一模一样（结算状态与会话实际状态两条链各走各的，见
+   * docs/2026-10-19-定时任务改动连锁问题汇总.md 第五节第 7 点）。2026-10-19 用户拍板
+   * 「现在修，界面留痕」：静默仍然静默，但要把「为什么什么都没有」写出来。
+   *
+   * 落点在 openclawRuntimeAdapter 的 surfaceSilentCronCompletion。落的是 `type:'system'`
+   * 且**只带 errorKey、不带 `metadata.error`** —— 这是刻意的：`isCoworkErrorBearingMessage`
+   * 判据是 `type` +（`isError` 或 `metadata.error`），不看 errorKey，所以这条永远不会
+   * 进错误组、错误条、失败计数，只会渲染成对话流里一条中性的提示条。
+   */
+  CronSilentCompletion: 'coworkErrorCronSilentCompletion',
   /**
    * 引擎拒收了一条**没有 agent 归属**的会话 key。
    *
@@ -797,6 +853,18 @@ const ERROR_RULES: Array<[RegExp, string]> = [
   [
     /job interrupted by gateway restart|interrupted by (?:a )?gateway restart/i,
     CoworkErrorI18nKey.CronRunInterruptedByRestart,
+  ],
+  // 定时任务在**投递阶段**解析目标渠道失败（见
+  // CoworkErrorI18nKey.CronDeliveryTargetUnavailable）。引擎原文固定形如
+  // `Unsupported channel: <channelId>` —— 两个出口都在
+  // openclaw/src/infra/outbound/targets.ts（onMissingPlugin 与末尾兜底），
+  // 2026-10-19 现场是 `Unsupported channel: dingtalk-connector`。
+  // 必须排在兜底 ModelRequestFailed 之前：跑到兜底用户就被支去查一个完全没出问题
+  // 的模型（这正是 2026-10-19 现场「任务明明跑完了却报模型请求失败」的成因）。
+  // 正则要求冒号后带渠道名，避免把 `Unsupported channel` 这种不完整串也吃进来。
+  [
+    /unsupported channel:\s*\S+/i,
+    CoworkErrorI18nKey.CronDeliveryTargetUnavailable,
   ],
   // Local file write/tool validation failures. Must precede generic network handling.
   [/Validation failed for tool ["']write["'][\s\S]*(path|must have required properties path)|write failed|failed to write/i, CoworkErrorI18nKey.FileWriteFailed],

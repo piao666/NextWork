@@ -301,6 +301,11 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // `coworkErrorRuntimeReloaded` 这串名字，对话页因此什么都不显示。
     coworkErrorRuntimeReloaded: '刚更新了配置或插件，AI 引擎重启了一下，这一轮被中断。稍后会自动重试，无需操作。',
     coworkErrorCronRunInterruptedByRestart: '应用重启导致这次任务被中断，没有产生结果。重新运行一次即可。',
+    // 投递阶段的目标渠道没启用：任务**已经跑完、正文也落进会话了**，只有「发到渠道」
+    // 这一步失败（引擎原文 `Unsupported channel: dingtalk-connector`，2026-10-19 现场）。
+    // 所以文案必须先说清「已经执行完成」，再指出渠道问题，并明说不是模型的问题 ——
+    // 兜底那句「模型请求失败」正是用户被支错方向的原因。
+    coworkErrorCronDeliveryTargetUnavailable: '本次任务已执行完成，结果未能发送到目标渠道（该渠道未启用或未配置）。模型和网络均正常，请在渠道设置中启用该渠道。',
     // 操作者把任务停用/暂停，正在跑的那一轮被引擎中止（引擎原文
     // `Cron job disabled by operator.`）。2026-10-12 起这条**会**落进会话并点亮
     // 错误条（此前是静默结算，用户拍板收回；见 openclawRuntimeAdapter 的
@@ -356,6 +361,12 @@ browserCredentialApprovalHeader: '保存的登录信息',
     // 永远比不中（2026-10-12 踩过）。也**刻意不带任何插值** —— 主进程的 t() 支持
     // 参数、渲染侧的 t(key) 不支持，带参数会在渲染侧露出占位符。
     coworkErrorCronRateLimitExhausted: '访问流量太密集啦，这个任务自动重试 3 次也没成功。可以给这个任务换个模型，或者晚点再跑一次。',
+    // cron 无人值守 run 正常静默（模型回 NO_REPLY），会话里补一句说明。**不是错误**：
+    // 这一轮本来就没有要交付的东西，所以文案**刻意不提「重新运行」**（那是 CronRunNoOutput
+    // 那条的落点 —— 那条是「该有产出却没有」，重跑有意义；这条重跑还是同一个结果）。
+    // 要说清的是「为什么界面上什么都没有」：模型判断无需回复，所以这轮正常结束了。
+    // 落点与判据见 CoworkErrorI18nKey.CronSilentCompletion。
+    coworkErrorCronSilentCompletion: '这个任务这一轮没有需要发送的内容，模型判断无需回复，已正常完成。',
     coworkErrorToolLoopBlocked: '模型重复调用了同一工具，任务已停止以避免无效循环。请重试或换一种说法。',
     // 输出长度上限（stopReason=length）从「未完成」兜底里拆出来单独成条：兜底文案只说
     // 「没有产出」，用户不知道该做什么。两条按**能否调到设置**分叉，判定见
@@ -905,6 +916,9 @@ browserCredentialApprovalHeader: 'Saved login',
     coworkErrorRuntimeReloaded:
       'The AI engine restarted after a configuration or plugin update, so this run was interrupted. It will retry automatically — no action needed.',
     coworkErrorCronRunInterruptedByRestart: 'The app restarted while this task was running, so it was interrupted and produced no result. Just run it again.',
+    // Delivery-stage channel unavailable: the task DID run to completion and its reply
+    // is already in the conversation — only "send it to the channel" failed.
+    coworkErrorCronDeliveryTargetUnavailable: 'This task ran to completion, but its result could not be delivered to the target channel (it is disabled or not configured). The model and network are fine — enable the channel in channel settings.',
     // Settled as a normal failure since 2026-10-12 (it used to be settled
     // silently, which left the conversation with no trace at all). Same wording
     // as the scheduled-task detail page / run history
@@ -933,6 +947,11 @@ browserCredentialApprovalHeader: 'Saved login',
     // existing coworkErrorRateLimit (the ordinary in-conversation rate-limit notice) so the
     // user recognises it as the same problem, not a new one.
     coworkErrorCronRateLimitExhausted: 'Too many requests — this task retried 3 times on its own and still did not get through. Try giving this task a different model, or run it again later.',
+    // An unattended cron run ended silently on purpose (the model replied NO_REPLY), so the
+    // conversation gets one line explaining the blank. Deliberately does NOT suggest running
+    // the task again — there was nothing to deliver, so a rerun lands in the same place. See
+    // CoworkErrorI18nKey.CronSilentCompletion.
+    coworkErrorCronSilentCompletion: 'This run had nothing to send. The model judged no reply was needed, so it finished normally.',
     coworkErrorToolLoopBlocked: 'The model repeatedly called the same tool, so the task was stopped to prevent a loop. Retry or rephrase the request.',
     // Plain and clipped, mirroring the zh note above (2026-10-10): keep the
     //   original verdict, then just the action. No chit-chat phrasing, no
